@@ -38,21 +38,10 @@ void vox_render_resolve_palette(const VoxConfig *cfg, const VoxTheme *theme, Vox
 
 /* Paint one unified, continuously flowing 3-color wash anchored to the active screen edge. */
 void vox_render_ambient_glow(
-    cairo_t          *cr,
+    cairo_t            *cr,
     const VoxGlowFrame *frame,
-    const VoxConfig  *cfg,
-    const VoxTheme   *theme
-);
-
-/* Paint left status glyph (recording pulse, pause bars, M3 morphing loader, check, warning). */
-void vox_render_glyph(
-    cairo_t        *cr,
-    double          w,
-    double          h,
-    VoxDisplayMode  mode,
-    double          anim_time,
-    double          voice_level,
-    const VoxTheme *theme
+    const VoxConfig    *cfg,
+    const VoxTheme     *theme
 );
 
 /* Paint 26 rounded spring-animated waveform bars (or flowing ribbon while transcribing). */

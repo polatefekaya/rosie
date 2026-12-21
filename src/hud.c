@@ -34,8 +34,15 @@
 #include <unistd.h>
 
 #define NUM_BARS             26
-#define HORIZ_STRIP_HEIGHT   270
-#define VERT_STRIP_WIDTH     680
+/* Compact Wayland layer surfaces (centered via layer-shell anchors instead of full-monitor
+ * strips -> ~2.5x less texture upload & compositor damage on 1440p/4K monitors!).
+ */
+#define HORIZ_SURF_WIDTH     1120
+#define HORIZ_SURF_HEIGHT    250
+#define VERT_SURF_WIDTH      640
+#define VERT_SURF_HEIGHT     440
+#define CENTER_SURF_WIDTH    960
+#define CENTER_SURF_HEIGHT   360
 #define CAPTION_WIDTH_MULT   1.50
 
 typedef struct {
@@ -60,7 +67,6 @@ typedef struct {
     GtkWidget      *glow_area;
     GtkWidget      *wrapper;
     GtkWidget      *shell;
-    GtkWidget      *glyph_area;
     GtkWidget      *timer_label;
     GtkWidget      *status_label;
     GtkWidget      *wave_area;
@@ -76,6 +82,8 @@ typedef struct {
     guint         audio_watch_id;
     guint         audio_reconnect_id;
     guint         tick_id;
+    gint64        last_frame_us;
+    int           last_timer_sec;
     guint         preview_timer_id;
     int           preview_step;
 
@@ -201,12 +209,12 @@ static void hud_apply_position(HudApp *h) {
 
     if (pos == VOX_POS_BOTTOM_CENTER || pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_BOTTOM_RIGHT) {
         gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   TRUE);
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  TRUE);
-        gtk_widget_set_size_request(h->overlay, -1, HORIZ_STRIP_HEIGHT);
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), 0);
-        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), HORIZ_STRIP_HEIGHT);
-        gtk_window_set_default_size(win, -1, HORIZ_STRIP_HEIGHT);
+        if (pos == VOX_POS_BOTTOM_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
+        if (pos == VOX_POS_BOTTOM_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        gtk_widget_set_size_request(h->overlay, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
+        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), HORIZ_SURF_WIDTH);
+        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), HORIZ_SURF_HEIGHT);
+        gtk_window_set_default_size(win, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_widget_set_valign(h->wrapper, GTK_ALIGN_END);
         gtk_widget_set_margin_bottom(h->wrapper, em);
         if (pos == VOX_POS_BOTTOM_LEFT) {
@@ -220,13 +228,13 @@ static void hud_apply_position(HudApp *h) {
         }
 
     } else if (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT) {
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,   TRUE);
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
-        gtk_widget_set_size_request(h->overlay, -1, HORIZ_STRIP_HEIGHT);
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), 0);
-        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), HORIZ_STRIP_HEIGHT);
-        gtk_window_set_default_size(win, -1, HORIZ_STRIP_HEIGHT);
+        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+        if (pos == VOX_POS_TOP_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
+        if (pos == VOX_POS_TOP_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        gtk_widget_set_size_request(h->overlay, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
+        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), HORIZ_SURF_WIDTH);
+        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), HORIZ_SURF_HEIGHT);
+        gtk_window_set_default_size(win, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_widget_set_valign(h->wrapper, GTK_ALIGN_START);
         gtk_widget_set_margin_top(h->wrapper, em);
         if (pos == VOX_POS_TOP_LEFT) {
@@ -241,12 +249,10 @@ static void hud_apply_position(HudApp *h) {
 
     } else if (pos == VOX_POS_CENTER_LEFT || pos == VOX_POS_CENTER_RIGHT) {
         gtk_layer_set_anchor(win, pos == VOX_POS_CENTER_LEFT ? GTK_LAYER_SHELL_EDGE_LEFT : GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,    TRUE);
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-        gtk_widget_set_size_request(h->overlay, VERT_STRIP_WIDTH, -1);
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), VERT_STRIP_WIDTH);
-        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), 0);
-        gtk_window_set_default_size(win, VERT_STRIP_WIDTH, -1);
+        gtk_widget_set_size_request(h->overlay, VERT_SURF_WIDTH, VERT_SURF_HEIGHT);
+        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), VERT_SURF_WIDTH);
+        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), VERT_SURF_HEIGHT);
+        gtk_window_set_default_size(win, VERT_SURF_WIDTH, VERT_SURF_HEIGHT);
         gtk_widget_set_valign(h->wrapper, GTK_ALIGN_CENTER);
         if (pos == VOX_POS_CENTER_LEFT) {
             gtk_widget_set_halign(h->wrapper, GTK_ALIGN_START);
@@ -257,14 +263,10 @@ static void hud_apply_position(HudApp *h) {
         }
 
     } else {
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,    TRUE);
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   TRUE);
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  TRUE);
-        gtk_widget_set_size_request(h->overlay, -1, -1);
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), 0);
-        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), 0);
-        gtk_window_set_default_size(win, -1, -1);
+        gtk_widget_set_size_request(h->overlay, CENTER_SURF_WIDTH, CENTER_SURF_HEIGHT);
+        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), CENTER_SURF_WIDTH);
+        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), CENTER_SURF_HEIGHT);
+        gtk_window_set_default_size(win, CENTER_SURF_WIDTH, CENTER_SURF_HEIGHT);
         gtk_widget_set_halign(h->wrapper, GTK_ALIGN_CENTER);
         gtk_widget_set_valign(h->wrapper, GTK_ALIGN_CENTER);
     }
@@ -426,6 +428,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         hud_set_mode_css(h, VOX_MODE_RECORDING);
         char tbuf[16];
         int total = (int)h->accumulated_secs;
+        h->last_timer_sec = total;
         snprintf(tbuf, sizeof(tbuf), "%d:%02d", total / 60, total % 60);
         gtk_label_set_text(GTK_LABEL(h->timer_label), tbuf);
         gtk_widget_remove_css_class(h->timer_label, "warn-near");
@@ -665,10 +668,19 @@ static void hud_schedule_audio_reconnect(HudApp *h) {
     h->audio_reconnect_id = g_timeout_add_seconds(2, try_connect_audio_sock, h);
 }
 
-/* 60 FPS frame tick — ONLY active while HUD is visible/fading, detached at idle! */
-static gboolean on_frame_tick(gpointer userdata) {
+/* Compositor VSync frame tick — locks cleanly to the monitor refresh rate (60–240 Hz)
+ * and detaches completely when hidden so idle CPU stays literally 0.00%!
+ */
+static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer userdata) {
+    (void)widget;
     HudApp *h = (HudApp *)userdata;
-    const double dt = 0.016;
+
+    gint64 frame_us = clock ? gdk_frame_clock_get_frame_time(clock) : g_get_monotonic_time();
+    double dt = 0.016;
+    if (h->last_frame_us > 0 && frame_us > h->last_frame_us) {
+        dt = CLAMP((double)(frame_us - h->last_frame_us) / 1e6, 0.001, 0.05);
+    }
+    h->last_frame_us = frame_us;
     h->anim_time += dt;
     int64_t now = g_get_monotonic_time();
 
@@ -686,8 +698,8 @@ static gboolean on_frame_tick(gpointer userdata) {
         gtk_widget_set_visible(h->win, FALSE);
         vox_caption_clear(h->caption);
         h->mode = VOX_MODE_HIDDEN;
-        /* Detach timer so idle CPU usage drops to literally 0.00%! */
         h->tick_id = 0;
+        h->last_frame_us = 0;
         return G_SOURCE_REMOVE;
     }
 
@@ -697,26 +709,30 @@ static gboolean on_frame_tick(gpointer userdata) {
 
     if (h->mode == VOX_MODE_RECORDING) {
         double seg = fmax(0.0, (double)(now - h->record_started_us) / 1e6);
-        double total = h->accumulated_secs + seg;
-        char tbuf[16];
-        snprintf(tbuf, sizeof(tbuf), "%d:%02d", (int)total / 60, (int)total % 60);
-        gtk_label_set_text(GTK_LABEL(h->timer_label), tbuf);
+        int total_sec = (int)(h->accumulated_secs + seg);
+        /* Only touch GtkLabel once per second instead of every VSync frame. */
+        if (total_sec != h->last_timer_sec) {
+            h->last_timer_sec = total_sec;
+            char tbuf[16];
+            snprintf(tbuf, sizeof(tbuf), "%d:%02d", total_sec / 60, total_sec % 60);
+            gtk_label_set_text(GTK_LABEL(h->timer_label), tbuf);
 
-        if (!h->preview_mode) {
-            double rem = (double)h->max_duration_secs - seg;
-            if (rem > 0.0 && rem <= 15.0) {
-                char wbuf[64];
-                snprintf(wbuf, sizeof(wbuf), "Recording limit in %ds", (int)ceil(rem));
-                gtk_widget_add_css_class(h->timer_label, "warn-near");
-                gtk_label_set_text(GTK_LABEL(h->warn_label), wbuf);
-                gtk_widget_set_visible(h->warn_label, TRUE);
-            } else if (rem <= 0.0) {
-                gtk_widget_add_css_class(h->timer_label, "warn-near");
-                gtk_label_set_text(GTK_LABEL(h->warn_label), "Recording limit reached — transcribing");
-                gtk_widget_set_visible(h->warn_label, TRUE);
+            if (!h->preview_mode) {
+                double rem = (double)h->max_duration_secs - seg;
+                if (rem > 0.0 && rem <= 15.0) {
+                    char wbuf[64];
+                    snprintf(wbuf, sizeof(wbuf), "Recording limit in %ds", (int)ceil(rem));
+                    gtk_widget_add_css_class(h->timer_label, "warn-near");
+                    gtk_label_set_text(GTK_LABEL(h->warn_label), wbuf);
+                    gtk_widget_set_visible(h->warn_label, TRUE);
+                } else if (rem <= 0.0) {
+                    gtk_widget_add_css_class(h->timer_label, "warn-near");
+                    gtk_label_set_text(GTK_LABEL(h->warn_label), "Recording limit reached — transcribing");
+                    gtk_widget_set_visible(h->warn_label, TRUE);
+                }
             }
-        } else {
-            /* Synthetic organic voice wave for `voxglow preview`. */
+        }
+        if (h->preview_mode) {
             double synth = 0.42 + 0.38 * sin(h->anim_time * 5.2) * cos(h->anim_time * 2.1);
             memmove(&h->raw_levels[0], &h->raw_levels[1], (NUM_BARS - 1) * sizeof(double));
             h->raw_levels[NUM_BARS - 1] = CLAMP(fabs(synth), 0.10, 0.96);
@@ -739,16 +755,11 @@ static gboolean on_frame_tick(gpointer userdata) {
         double v = CLAMP(vox_spring_step(&h->vol_spring, vt, dt), 0.0, 1.0);
         h->vol_spring.value = v;
 
-        gtk_widget_queue_draw(h->glyph_area);
         gtk_widget_queue_draw(h->wave_area);
 
-    } else if (h->mode == VOX_MODE_TRANSCRIBING || h->mode == VOX_MODE_PAUSED) {
-        gtk_widget_queue_draw(h->glyph_area);
-        if (h->mode == VOX_MODE_TRANSCRIBING) {
-            gtk_widget_queue_draw(h->wave_area);
-        }
+    } else if (h->mode == VOX_MODE_TRANSCRIBING) {
+        gtk_widget_queue_draw(h->wave_area);
     } else if (h->mode == VOX_MODE_DONE || h->mode == VOX_MODE_WARNING) {
-        gtk_widget_queue_draw(h->glyph_area);
         gtk_widget_queue_draw(h->progress_area);
     }
 
@@ -756,15 +767,17 @@ static gboolean on_frame_tick(gpointer userdata) {
 }
 
 static void hud_ensure_ticking(HudApp *h) {
-    if (!h->tick_id) {
-        h->tick_id = g_timeout_add(16, on_frame_tick, h);
+    if (!h->tick_id && h->win) {
+        h->last_frame_us = 0;
+        h->tick_id = gtk_widget_add_tick_callback(h->win, on_frame_tick, h, NULL);
     }
 }
 
 static void hud_stop_ticking(HudApp *h) {
-    if (h->tick_id) {
-        g_source_remove(h->tick_id);
+    if (h->tick_id && h->win) {
+        gtk_widget_remove_tick_callback(h->win, h->tick_id);
         h->tick_id = 0;
+        h->last_frame_us = 0;
     }
 }
 
@@ -805,17 +818,11 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     };
     vox_render_ambient_glow(cr, &frame, &h->cfg, &h->theme);
 
-    /* Render 60 FPS spring-animated kinetic caption floating cleanly above (or below) the pill! */
+    /* Render spring-animated kinetic caption floating cleanly above (or below) the pill! */
     VoxPosition pos = h->cfg.position;
     bool place_above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
     double max_cap_w = fmax(pw, 360.0) * CAPTION_WIDTH_MULT;
     vox_caption_draw(h->caption, cr, cx, place_above ? pill_top : pill_bot, max_cap_w, place_above);
-}
-
-static void on_draw_glyph(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
-    (void)area;
-    HudApp *h = (HudApp *)userdata;
-    vox_render_glyph(cr, (double)w, (double)h_px, h->mode, h->anim_time, h->vol_spring.value, &h->theme);
 }
 
 static void on_draw_wave(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
@@ -914,14 +921,8 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_add_css_class(h->shell, "hud-shell");
     gtk_widget_set_halign(h->shell, GTK_ALIGN_CENTER);
 
-    GtkWidget *top_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *top_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
     gtk_widget_set_valign(top_row, GTK_ALIGN_CENTER);
-
-    h->glyph_area = gtk_drawing_area_new();
-    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glyph_area), 24);
-    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glyph_area), 24);
-    gtk_widget_set_valign(h->glyph_area, GTK_ALIGN_CENTER);
-    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->glyph_area), on_draw_glyph, h, NULL);
 
     h->timer_label = gtk_label_new("0:00");
     gtk_widget_add_css_class(h->timer_label, "hud-timer");
@@ -933,7 +934,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_set_visible(h->status_label, FALSE);
 
     h->wave_area = gtk_drawing_area_new();
-    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->wave_area), 184);
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->wave_area), 204);
     gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->wave_area), 30);
     gtk_widget_set_valign(h->wave_area, GTK_ALIGN_CENTER);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->wave_area), on_draw_wave, h, NULL);
@@ -942,7 +943,6 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_add_css_class(h->chip_label, "hud-chip");
     gtk_widget_set_valign(h->chip_label, GTK_ALIGN_CENTER);
 
-    gtk_box_append(GTK_BOX(top_row), h->glyph_area);
     gtk_box_append(GTK_BOX(top_row), h->timer_label);
     gtk_box_append(GTK_BOX(top_row), h->status_label);
     gtk_box_append(GTK_BOX(top_row), h->wave_area);
