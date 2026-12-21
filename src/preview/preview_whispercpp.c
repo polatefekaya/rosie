@@ -1,13 +1,13 @@
 /* Local whisper.cpp live-caption preview backend (PREVIEW_BACKEND=whispercpp).
  *
  * Design notes (C17 + GLib):
- *  - Loads the configured preview model lazily on first recording so daemon startup stays instant
- *    and idle memory stays low until you actually dictate.
- *  - Captures 16 kHz mono PCM through the pluggable VoxAudioBackend (PipeWire or PulseAudio)
- *    into a mutex-protected rolling buffer (up to 16 seconds, ~1 MB RAM).
- *  - Every cfg->preview_interval_ms, copies the buffer snapshot, releases the lock immediately,
- *    and runs greedy Whisper inference on a background worker thread, writing live words
- *    atomically to paths->live_preview.
+ *  - Lazy-loads the configured preview model on first recording and requires a real GPU
+ *    backend when use_gpu = true (prevents silent CPU-only spikes on desktops without ggml-vulkan).
+ *  - Stabilizes live words across rolling Whisper passes (prefix lock) so earlier words never
+ *    flicker or rewrite once spoken.
+ *  - Stamps & LOCKS each newly spoken word's vocal intensity envelope (start/peak/end) once
+ *    from the live PipeWire PCM audio when the word arrives, producing smooth, zero-jitter
+ *    character-wave ("char") or whole-word ("word") kinetic typography.
  */
 #include "preview.h"
 
@@ -25,9 +25,26 @@
 #define PREVIEW_MAX_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 12)
 /* Need at least 0.50s of audio before attempting the first live preview. */
 #define PREVIEW_MIN_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 50 / 100)
-/* Minimum fresh samples (~0.25s) before re-running inference so we don't waste GPU on pauses. */
+/* Minimum fresh samples (~0.25s) before re-running inference. */
 #define PREVIEW_MIN_DELTA     (VOX_AUDIO_SAMPLE_RATE / 4)
 #define PREVIEW_NO_SPEECH_MAX 0.50f
+
+typedef struct {
+    char *text;
+    char *norm;
+    float u_start;
+    float u_peak;
+    float u_end;
+    int   stable_hits;
+} LockedWord;
+
+static void locked_word_free(gpointer ptr) {
+    LockedWord *w = (LockedWord *)ptr;
+    if (!w) return;
+    g_free(w->text);
+    g_free(w->norm);
+    g_free(w);
+}
 
 struct VoxPreviewEngine {
     struct whisper_context *ctx;
@@ -43,7 +60,7 @@ struct VoxPreviewEngine {
 
     float                  *pcm_buf;
     size_t                  pcm_len;
-    uint64_t                total_samples;       /* monotonic count — never stalls when ring fills! */
+    uint64_t                total_samples;       /* monotonic count — never stalls when ring fills */
     uint64_t                last_inferred_total;
 
     /* Per-session snapshot copied from config & paths on start() */
@@ -69,14 +86,12 @@ static void whisper_quiet_log(enum ggml_log_level level, const char *text, void 
     (void)userdata;
 }
 
-/* Resolve either a short model name ("tiny", "base", "small") or an absolute path. */
 static char *resolve_model_path(const char *spec) {
     if (!spec || !*spec) return NULL;
     if (g_path_is_absolute(spec)) {
         return g_strdup(spec);
     }
     const char *data_dir = g_get_user_data_dir();
-    /* Try ~/.local/share/voxtype/models/ggml-<name>.bin first (shared with Voxtype). */
     g_autofree char *fname = g_str_has_suffix(spec, ".bin")
         ? g_strdup(spec)
         : g_strdup_printf("ggml-%s.bin", spec);
@@ -85,12 +100,10 @@ static char *resolve_model_path(const char *spec) {
         return voxtype_path;
     }
     g_free(voxtype_path);
-
-    /* Fallback: ~/.local/share/voxglow/models/ggml-<name>.bin */
     return g_build_filename(data_dir, "voxglow", "models", fname, NULL);
 }
 
-/* Audio capture thread callback: append new samples into the rolling 16s buffer. */
+/* Audio capture thread callback: append new samples into the rolling 12s buffer. */
 static void on_audio_samples(const float *samples, size_t count, void *userdata) {
     VoxPreviewEngine *e = (VoxPreviewEngine *)userdata;
     if (!atomic_load(&e->active) || !samples || count == 0) return;
@@ -103,7 +116,6 @@ static void on_audio_samples(const float *samples, size_t count, void *userdata)
         memcpy(e->pcm_buf + e->pcm_len, samples, count * sizeof(float));
         e->pcm_len += count;
     } else {
-        /* Slide buffer left so we always hold the freshest 12 seconds of speech. */
         size_t overflow = (e->pcm_len + count) - PREVIEW_MAX_SAMPLES;
         memmove(e->pcm_buf, e->pcm_buf + overflow, (e->pcm_len - overflow) * sizeof(float));
         memcpy(e->pcm_buf + (e->pcm_len - overflow), samples, count * sizeof(float));
@@ -129,13 +141,24 @@ static float compute_audio_stats(const float *buf, size_t n, float *peak_out) {
     return (float)sqrt(sum / (double)n);
 }
 
-/* Sanitize raw Whisper BPE segment bytes into guaranteed valid, printable UTF-8.
- * Returns NULL if the segment is noise, control chars, or contains invalid UTF-8/replacement glyphs.
- */
+static float slice_norm_u(
+    const float *buf,
+    size_t       n,
+    double       gate_db,
+    double       ceil_db,
+    double       gain
+) {
+    if (!buf || n == 0) return 0.42f;
+    float peak = 0.0f;
+    float rms  = compute_audio_stats(buf, n, &peak);
+    double db  = 20.0 * log10((double)rms + 1e-6);
+    double span = fmax(6.0, ceil_db - gate_db);
+    return (float)CLAMP(((db - gate_db) / span) * gain, 0.0, 1.0);
+}
+
+/* Sanitize raw Whisper segment bytes into guaranteed valid, printable UTF-8. */
 static char *sanitize_preview_segment(const char *raw) {
     if (!raw || !*raw) return NULL;
-
-    /* If Whisper emitted a split/broken multi-byte UTF-8 BPE token, repair safely and drop U+FFFD. */
     g_autofree char *valid = g_utf8_validate(raw, -1, NULL)
         ? g_strdup(raw)
         : g_utf8_make_valid(raw, -1);
@@ -161,10 +184,17 @@ static char *sanitize_preview_segment(const char *raw) {
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
+static char *normalize_word_key(const char *word) {
+    g_autofree char *lower = g_utf8_strdown(word, -1);
+    g_autoptr(GString) out = g_string_new(NULL);
+    for (const char *p = lower; *p; p = g_utf8_next_char(p)) {
+        gunichar ch = g_utf8_get_char(p);
+        if (g_unichar_isalnum(ch)) g_string_append_unichar(out, ch);
+    }
+    return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
 static void ensure_ggml_loaded(void) {
-    /* Arch/CachyOS packages libggml with GGML_BACKEND_DL=ON (dynamic backend plugins
-     * under /usr/lib/ggml). Register backends once before querying devices or loading models.
-     */
     static bool g_ggml_loaded = false;
     if (!g_ggml_loaded) {
         ggml_backend_load_all();
@@ -201,16 +231,10 @@ static bool ensure_model_loaded(VoxPreviewEngine *e) {
 
     whisper_log_set(whisper_quiet_log, NULL);
     ensure_ggml_loaded();
-    if (ggml_backend_dev_count() == 0) {
-        return false;
-    }
+    if (ggml_backend_dev_count() == 0) return false;
 
-    /* Safety guard: when use_gpu = true, never silently fall back to CPU-only inference
-     * (running whisper-small on CPU every 500ms spikes CPU usage and stutters the desktop).
-     */
-    if (e->use_gpu && !find_gpu_device()) {
-        return false;
-    }
+    /* Safety guard: when use_gpu = true, never silently fall back to CPU-only inference. */
+    if (e->use_gpu && !find_gpu_device()) return false;
 
     struct whisper_context_params cparams = whisper_context_default_params();
     cparams.use_gpu    = e->use_gpu;
@@ -224,195 +248,145 @@ static bool ensure_model_loaded(VoxPreviewEngine *e) {
     return true;
 }
 
-/* Convert a slice of 16 kHz mono float PCM into normalized vocal intensity [0.0, 1.0]. */
-static float slice_intensity(
-    const float *pcm,
-    size_t       pcm_len,
-    size_t       s0,
-    size_t       s1,
-    double       gate_db,
-    double       ceil_db,
-    double       gain
+/* Reconcile fresh Whisper words against our locked prefix, stamping live audio loudness ONCE
+ * for brand-new words so earlier words NEVER jump in size, weight, or wording.
+ */
+static void update_locked_words(
+    GPtrArray        *locked,
+    const char       *fresh_text,
+    const float      *recent_pcm,
+    size_t            recent_n,
+    const VoxPreviewEngine *e
 ) {
-    if (!pcm || pcm_len == 0) return 0.35f;
-    if (s0 >= pcm_len) s0 = pcm_len - 1;
-    if (s1 > pcm_len)  s1 = pcm_len;
-    if (s1 <= s0 + 64) {
-        size_t half = 640; /* 40 ms half-window around instantaneous token timestamp */
-        s0 = (s0 > half) ? (s0 - half) : 0;
-        s1 = MIN(pcm_len, s0 + half * 2);
+    g_auto(GStrv) raw_words = g_strsplit_set(fresh_text, " \t\n\r", -1);
+    g_autoptr(GPtrArray) words = g_ptr_array_new();
+    for (size_t i = 0; raw_words && raw_words[i]; i++) {
+        if (*raw_words[i]) g_ptr_array_add(words, raw_words[i]);
     }
-    float peak = 0.0f;
-    float rms  = compute_audio_stats(pcm + s0, s1 - s0, &peak);
-    double db  = 20.0 * log10((double)rms + 1e-6);
-    double span = fmax(6.0, ceil_db - gate_db);
-    double norm = CLAMP(((db - gate_db) / span) * gain, 0.0, 1.0);
-    return (float)norm;
+    if (words->len == 0) return;
+
+    /* Measure 3-point vocal envelope (start, mid, end) of the freshest speech slice. */
+    size_t third = recent_n / 3;
+    float u0 = slice_norm_u(recent_pcm,                     third > 0 ? third : recent_n, e->gate_db, e->ceil_db, e->gain);
+    float u1 = slice_norm_u(recent_pcm + third,             third > 0 ? third : recent_n, e->gate_db, e->ceil_db, e->gain);
+    float u2 = slice_norm_u(recent_pcm + third * 2,         recent_n - third * 2,         e->gate_db, e->ceil_db, e->gain);
+    float u_max = fmaxf(u0, fmaxf(u1, u2));
+
+    /* Compute how many prefix words match or are already firmly locked. */
+    guint common = MIN(locked->len, words->len);
+    for (guint i = 0; i < common; i++) {
+        LockedWord *lw = (LockedWord *)g_ptr_array_index(locked, i);
+        const char *nw = (const char *)g_ptr_array_index(words, i);
+        g_autofree char *nk = normalize_word_key(nw);
+
+        if (g_strcmp0(lw->norm, nk) == 0) {
+            /* Same word: increment stability and NEVER touch its locked loudness! */
+            lw->stable_hits++;
+            if (lw->stable_hits < 2) {
+                g_free(lw->text);
+                lw->text = g_strdup(nw);
+            }
+        } else if (lw->stable_hits >= 2 && i + 2 < words->len) {
+            /* Firmly locked earlier word: ignore Whisper jitter on old prefix words. */
+            continue;
+        } else {
+            /* Tail word revised while still being spoken: update text, keep locked envelope. */
+            g_free(lw->text);
+            g_free(lw->norm);
+            lw->text = g_strdup(nw);
+            lw->norm = g_steal_pointer(&nk);
+            lw->stable_hits = 1;
+        }
+    }
+
+    /* Trim any uncommitted tail words if Whisper shortened the trailing fragment. */
+    while (locked->len > words->len) {
+        LockedWord *tail = (LockedWord *)g_ptr_array_index(locked, locked->len - 1);
+        if (tail->stable_hits >= 2) break;
+        g_ptr_array_remove_index(locked, locked->len - 1);
+    }
+
+    /* Append brand-new words and stamp their locked vocal envelope ONCE! */
+    guint new_count = (words->len > locked->len) ? (words->len - locked->len) : 0;
+    for (guint k = 0; k < new_count; k++) {
+        const char *nw = (const char *)g_ptr_array_index(words, locked->len);
+        /* Give each new word in a multi-word burst its own gentle slice of the recent envelope. */
+        float frac = (new_count > 1) ? ((float)k / (float)(new_count - 1)) : 0.5f;
+        float base_u = (frac < 0.5f)
+            ? (u0 + (u1 - u0) * (frac * 2.0f))
+            : (u1 + (u2 - u1) * ((frac - 0.5f) * 2.0f));
+        float peak_u = CLAMP(0.55f * base_u + 0.45f * u_max, 0.0f, 1.0f);
+
+        LockedWord *lw = g_new0(LockedWord, 1);
+        lw->text        = g_strdup(nw);
+        lw->norm        = normalize_word_key(nw);
+        lw->u_start     = CLAMP(base_u * 0.86f, 0.0f, 1.0f);
+        lw->u_peak      = peak_u;
+        lw->u_end       = CLAMP(base_u * 0.90f, 0.0f, 1.0f);
+        lw->stable_hits = 1;
+        g_ptr_array_add(locked, lw);
+    }
 }
 
-typedef struct {
-    gunichar ch;
-    float    u;
-} ExprChar;
-
-/* Build both plain UTF-8 text and smooth volume-expressive Pango markup from Whisper tokens. */
-static void build_expressive_preview(
-    const VoxPreviewEngine *e,
-    const float            *snapshot,
-    size_t                  snap_len,
-    GString                *plain_out,
-    GString                *markup_out
+/* Render locked words into plain UTF-8 + tasteful, smooth Pango markup (13.5pt..17.5pt). */
+static void render_locked_words(
+    const GPtrArray   *locked,
+    VoxExpressiveMode  mode,
+    GString           *plain_out,
+    GString           *markup_out
 ) {
-    whisper_token eot = whisper_token_eot(e->ctx);
-    int n_seg = whisper_full_n_segments(e->ctx);
+    /* Keep the last ~18 words so the 3-line floating caption stays clean and current. */
+    guint start = (locked->len > 18) ? (locked->len - 18) : 0;
 
-    /* Step 1: Collect raw token bytes + per-byte audio intensity (keeps split UTF-8 intact). */
-    g_autoptr(GString) raw_bytes = g_string_new(NULL);
-    g_autoptr(GArray)  byte_u    = g_array_new(FALSE, FALSE, sizeof(float));
-
-    for (int i = 0; i < n_seg; i++) {
-        if (whisper_full_get_segment_no_speech_prob(e->ctx, i) >= PREVIEW_NO_SPEECH_MAX) {
-            continue;
+    for (guint i = start; i < locked->len; i++) {
+        const LockedWord *lw = (const LockedWord *)g_ptr_array_index(locked, i);
+        if (i > start) {
+            g_string_append_c(plain_out, ' ');
+            if (mode != VOX_EXPR_OFF) g_string_append_c(markup_out, ' ');
         }
-        /* Reject whole-segment non-speech bracket markers like [BLANK_AUDIO] or (music). */
-        g_autofree char *seg_clean = sanitize_preview_segment(whisper_full_get_segment_text(e->ctx, i));
-        if (!seg_clean) continue;
+        g_string_append(plain_out, lw->text);
+        if (mode == VOX_EXPR_OFF) continue;
 
-        int n_tok = whisper_full_n_tokens(e->ctx, i);
-        for (int j = 0; j < n_tok; j++) {
-            whisper_token_data td = whisper_full_get_token_data(e->ctx, i, j);
-            if (td.id >= eot) continue;
+        if (mode == VOX_EXPR_WORD) {
+            float u = lw->u_peak;
+            double pt = 13.5 + 4.0 * (double)u; /* tasteful 13.5pt..17.5pt range */
+            int size_pango = ((int)lrint(pt * 2.0)) * 512;
+            int weight = (u >= 0.78f) ? 700 : ((u >= 0.50f) ? 600 : ((u >= 0.22f) ? 500 : 400));
+            g_autofree char *esc = g_markup_escape_text(lw->text, -1);
+            g_string_append_printf(markup_out, "<span size=\"%d\" weight=\"%d\">%s</span>",
+                                   size_pango, weight, esc);
+        } else {
+            /* Smooth character-by-character vocal arch inside each locked word. */
+            long nchars = g_utf8_strlen(lw->text, -1);
+            if (nchars <= 0) continue;
 
-            const char *tok = whisper_full_get_token_text(e->ctx, i, j);
-            if (!tok || !*tok) continue;
-            size_t tlen = strlen(tok);
+            int cur_size = -1;
+            int cur_weight = -1;
+            long idx = 0;
+            for (const char *p = lw->text; *p; p = g_utf8_next_char(p), idx++) {
+                const char *next = g_utf8_next_char(p);
+                double t = (nchars > 1) ? ((double)idx / (double)(nchars - 1)) : 0.5;
+                /* Smooth cosine arch peaking near the stressed center of the word. */
+                double arch = sin(t * G_PI);
+                double edge = lw->u_start * (1.0 - t) + lw->u_end * t;
+                double u = CLAMP(edge * (1.0 - 0.55 * arch) + lw->u_peak * (0.55 * arch), 0.0, 1.0);
 
-            /* Token timestamps are in 10 ms units (160 samples @ 16 kHz). */
-            size_t s0 = (td.t0 > 0) ? (size_t)td.t0 * 160ULL : 0;
-            size_t s1 = (td.t1 > td.t0) ? (size_t)td.t1 * 160ULL : s0;
+                double pt = 13.5 + 4.0 * u; /* smooth 13.5pt..17.5pt (zero violent line jumps) */
+                int size_pango = ((int)lrint(pt * 2.0)) * 512;
+                int weight = (u >= 0.78) ? 700 : ((u >= 0.50) ? 600 : ((u >= 0.22) ? 500 : 400));
 
-            for (size_t k = 0; k < tlen; k++) {
-                size_t cs0 = s0 + ((s1 > s0) ? ((s1 - s0) * k) / tlen : 0);
-                size_t cs1 = s0 + ((s1 > s0) ? ((s1 - s0) * (k + 1)) / tlen : 0);
-                float u = slice_intensity(snapshot, snap_len, cs0, cs1,
-                                          e->gate_db, e->ceil_db, e->gain);
-                g_string_append_c(raw_bytes, tok[k]);
-                g_array_append_val(byte_u, u);
+                if (size_pango != cur_size || weight != cur_weight) {
+                    if (cur_size != -1) g_string_append(markup_out, "</span>");
+                    g_string_append_printf(markup_out, "<span size=\"%d\" weight=\"%d\">",
+                                           size_pango, weight);
+                    cur_size = size_pango;
+                    cur_weight = weight;
+                }
+                g_autofree char *esc = g_markup_escape_text(p, (gssize)(next - p));
+                g_string_append(markup_out, esc);
             }
-        }
-    }
-
-    if (raw_bytes->len == 0) return;
-
-    /* Step 2: Decode complete valid UTF-8 characters (handles multi-byte Turkish glyphs cleanly). */
-    g_autoptr(GArray) chars = g_array_new(FALSE, FALSE, sizeof(ExprChar));
-    const char *base = raw_bytes->str;
-    const char *end  = base + raw_bytes->len;
-    const char *p    = base;
-    bool has_alnum   = false;
-
-    while (p < end) {
-        gunichar ch = g_utf8_get_char_validated(p, (gssize)(end - p));
-        if (ch == (gunichar)-1 || ch == (gunichar)-2) {
-            p++;
-            continue;
-        }
-        const char *next = g_utf8_next_char(p);
-        size_t idx = (size_t)(p - base);
-        float u = (idx < byte_u->len) ? g_array_index(byte_u, float, idx) : 0.4f;
-        p = next;
-
-        if (ch == 0xFFFD || g_unichar_iscntrl(ch)) continue;
-        if (g_unichar_isalnum(ch)) has_alnum = true;
-        ExprChar ec = { .ch = ch, .u = u };
-        g_array_append_val(chars, ec);
-    }
-
-    if (!has_alnum || chars->len == 0) return;
-
-    /* Trim leading & trailing whitespace. */
-    guint start = 0;
-    while (start < chars->len && g_unichar_isspace(g_array_index(chars, ExprChar, start).ch)) {
-        start++;
-    }
-    guint stop = chars->len;
-    while (stop > start && g_unichar_isspace(g_array_index(chars, ExprChar, stop - 1).ch)) {
-        stop--;
-    }
-    if (stop <= start) return;
-
-    /* Step 3: Smooth intensity into an organic wave ("char") or per-word weight ("word"). */
-    guint count = stop - start;
-    ExprChar *arr = &g_array_index(chars, ExprChar, start);
-
-    if (e->expressive == VOX_EXPR_CHAR) {
-        g_autofree float *tmp = g_new0(float, count);
-        for (int pass = 0; pass < 2; pass++) {
-            for (guint i = 0; i < count; i++) {
-                float prev = (i > 0) ? arr[i - 1].u : arr[i].u;
-                float curr = arr[i].u;
-                float next = (i + 1 < count) ? arr[i + 1].u : arr[i].u;
-                tmp[i] = 0.25f * prev + 0.50f * curr + 0.25f * next;
-            }
-            for (guint i = 0; i < count; i++) arr[i].u = tmp[i];
-        }
-    } else if (e->expressive == VOX_EXPR_WORD) {
-        guint i = 0;
-        while (i < count) {
-            while (i < count && g_unichar_isspace(arr[i].ch)) i++;
-            guint w0 = i;
-            float sum = 0.0f;
-            while (i < count && !g_unichar_isspace(arr[i].ch)) {
-                sum += arr[i].u;
-                i++;
-            }
-            if (i > w0) {
-                float avg = sum / (float)(i - w0);
-                for (guint k = w0; k < i; k++) arr[k].u = avg;
-            }
-        }
-    }
-
-    /* Step 4: Emit plain UTF-8 + compact Pango markup (merging identical adjacent spans). */
-    int cur_size   = -1;
-    int cur_weight = -1;
-    char utf8_buf[8];
-
-    for (guint i = 0; i < count; i++) {
-        int nbytes = g_unichar_to_utf8(arr[i].ch, utf8_buf);
-        utf8_buf[nbytes] = '\0';
-        g_string_append_len(plain_out, utf8_buf, nbytes);
-
-        if (e->expressive == VOX_EXPR_OFF) continue;
-
-        /* Map normalized volume [0, 1] -> 11.5pt..20.5pt (quantized to 0.5pt steps) + weight. */
-        float u = CLAMP(arr[i].u, 0.0f, 1.0f);
-        double pt = 11.5 + 9.0 * pow((double)u, 0.85);
-        int size_pango = ((int)lrint(pt * 2.0)) * 512; /* 512 = 0.5 pt in Pango units */
-        int weight = (u >= 0.82f) ? 700 : ((u >= 0.58f) ? 600 : ((u >= 0.28f) ? 500 : 400));
-
-        if (g_unichar_isspace(arr[i].ch)) {
-            if (cur_size != -1) {
-                g_string_append(markup_out, "</span>");
-                cur_size = -1;
-                cur_weight = -1;
-            }
-            g_string_append_c(markup_out, ' ');
-            continue;
-        }
-
-        if (size_pango != cur_size || weight != cur_weight) {
             if (cur_size != -1) g_string_append(markup_out, "</span>");
-            g_string_append_printf(markup_out, "<span size=\"%d\" weight=\"%d\">", size_pango, weight);
-            cur_size   = size_pango;
-            cur_weight = weight;
         }
-        g_autofree char *esc = g_markup_escape_text(utf8_buf, nbytes);
-        g_string_append(markup_out, esc);
-    }
-
-    if (cur_size != -1) {
-        g_string_append(markup_out, "</span>");
     }
 }
 
@@ -423,15 +397,16 @@ static gpointer preview_worker_thread(gpointer arg) {
     }
 
     g_autofree float *snapshot = g_new0(float, PREVIEW_MAX_SAMPLES);
+    g_autoptr(GPtrArray) locked_words = g_ptr_array_new_with_free_func(locked_word_free);
+    g_autofree char *last_written_plain = NULL;
     int n_threads = e->threads > 0 ? e->threads : CLAMP((int)g_get_num_processors() / 2, 2, 6);
 
     while (atomic_load(&e->active)) {
-        /* Sleep until next interval OR immediate wakeup from stop(). */
         gint64 end_time = g_get_monotonic_time() + (gint64)e->interval_ms * 1000LL;
         g_mutex_lock(&e->wake_lock);
         while (atomic_load(&e->active)) {
             if (!g_cond_wait_until(&e->wake_cond, &e->wake_lock, end_time)) {
-                break; /* Interval elapsed */
+                break;
             }
         }
         g_mutex_unlock(&e->wake_lock);
@@ -452,15 +427,12 @@ static gpointer preview_worker_thread(gpointer arg) {
 
         if (n == 0) continue;
 
-        /* Check voice activity strictly on the newest ~0.5s slice so pausing immediately
-         * stops re-running Whisper on silent/room-noise frames.
-         */
+        /* Gate strictly on newest ~0.5s slice so pauses immediately stop inference. */
         size_t tail_n = (size_t)MIN((uint64_t)n, MAX(delta, (uint64_t)(VOX_AUDIO_SAMPLE_RATE / 2)));
         float tail_peak = 0.0f;
         float tail_rms  = compute_audio_stats(snapshot + (n - tail_n), tail_n, &tail_peak);
         if (tail_rms < e->min_rms || tail_peak < e->min_peak) continue;
 
-        /* Shrink encoder audio_ctx proportionally to clip duration (4-6x faster on short clips). */
         int audio_ctx = (int)((n * 1500ULL) / (VOX_AUDIO_SAMPLE_RATE * 30ULL)) + 128;
         audio_ctx = CLAMP(audio_ctx, 256, 1500);
 
@@ -470,8 +442,7 @@ static gpointer preview_worker_thread(gpointer arg) {
         wparams.language         = (e->language && *e->language) ? e->language : "auto";
         wparams.translate        = false;
         wparams.no_context       = true;
-        wparams.no_timestamps    = (e->expressive == VOX_EXPR_OFF);
-        wparams.token_timestamps = (e->expressive != VOX_EXPR_OFF);
+        wparams.no_timestamps    = true; /* fast & stable — loudness comes from locked live PCM! */
         wparams.single_segment   = false;
         wparams.print_special    = false;
         wparams.print_progress   = false;
@@ -480,8 +451,8 @@ static gpointer preview_worker_thread(gpointer arg) {
         wparams.suppress_blank   = true;
         wparams.suppress_nst     = true;
         wparams.temperature      = 0.0f;
-        wparams.temperature_inc  = 0.0f; /* disable high-temp fallback gibberish on pauses */
-        wparams.entropy_thold    = 2.0f; /* reject repetitive hallucination loops */
+        wparams.temperature_inc  = 0.0f;
+        wparams.entropy_thold    = 2.0f;
         wparams.logprob_thold    = -0.8f;
         wparams.no_speech_thold  = PREVIEW_NO_SPEECH_MAX;
         wparams.initial_prompt   = NULL;
@@ -491,25 +462,31 @@ static gpointer preview_worker_thread(gpointer arg) {
         }
         if (!atomic_load(&e->active)) break;
 
-        g_autoptr(GString) text   = g_string_new(NULL);
-        g_autoptr(GString) markup = g_string_new(NULL);
-        if (e->expressive != VOX_EXPR_OFF) {
-            build_expressive_preview(e, snapshot, n, text, markup);
-        } else {
-            int n_seg = whisper_full_n_segments(e->ctx);
-            for (int i = 0; i < n_seg; i++) {
-                if (whisper_full_get_segment_no_speech_prob(e->ctx, i) >= PREVIEW_NO_SPEECH_MAX) {
-                    continue;
-                }
-                g_autofree char *clean = sanitize_preview_segment(whisper_full_get_segment_text(e->ctx, i));
-                if (!clean) continue;
-                if (text->len > 0) g_string_append_c(text, ' ');
-                g_string_append(text, clean);
+        g_autoptr(GString) fresh = g_string_new(NULL);
+        int n_seg = whisper_full_n_segments(e->ctx);
+        for (int i = 0; i < n_seg; i++) {
+            if (whisper_full_get_segment_no_speech_prob(e->ctx, i) >= PREVIEW_NO_SPEECH_MAX) {
+                continue;
             }
+            g_autofree char *clean = sanitize_preview_segment(whisper_full_get_segment_text(e->ctx, i));
+            if (!clean) continue;
+            if (fresh->len > 0) g_string_append_c(fresh, ' ');
+            g_string_append(fresh, clean);
         }
 
-        if (text->len > 0 && atomic_load(&e->active)) {
-            vox_write_atomic(e->output_path, text->str);
+        if (fresh->len == 0 || !atomic_load(&e->active)) continue;
+
+        update_locked_words(locked_words, fresh->str, snapshot + (n - tail_n), tail_n, e);
+
+        g_autoptr(GString) plain  = g_string_new(NULL);
+        g_autoptr(GString) markup = g_string_new(NULL);
+        render_locked_words(locked_words, e->expressive, plain, markup);
+
+        /* Skip redundant disk/HUD updates when the visible caption hasn't changed. */
+        if (plain->len > 0 && g_strcmp0(plain->str, last_written_plain) != 0 && atomic_load(&e->active)) {
+            g_free(last_written_plain);
+            last_written_plain = g_strdup(plain->str);
+            vox_write_atomic(e->output_path, plain->str);
             if (e->expressive != VOX_EXPR_OFF && markup->len > 0 && e->markup_path) {
                 vox_write_atomic(e->markup_path, markup->str);
             }
@@ -530,17 +507,13 @@ static VoxPreviewEngine *whispercpp_create(void) {
 
 static void whispercpp_stop(VoxPreviewEngine *e) {
     if (!e) return;
-    if (!atomic_exchange(&e->active, false)) {
-        return;
-    }
+    if (!atomic_exchange(&e->active, false)) return;
 
-    /* Stop mic capture immediately so the device is released the instant recording stops. */
     if (e->audio) {
         vox_audio_backend()->stop(e->audio);
         e->audio = NULL;
     }
 
-    /* Wake worker thread immediately and join cleanly. */
     g_mutex_lock(&e->wake_lock);
     g_cond_signal(&e->wake_cond);
     g_mutex_unlock(&e->wake_lock);
@@ -558,9 +531,7 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
     whispercpp_stop(e);
 
     g_autofree char *mpath = resolve_model_path(cfg->preview_model);
-    if (!mpath || !g_file_test(mpath, G_FILE_TEST_EXISTS)) {
-        return;
-    }
+    if (!mpath || !g_file_test(mpath, G_FILE_TEST_EXISTS)) return;
 
     g_free(e->model_path);
     g_free(e->output_path);
