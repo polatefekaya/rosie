@@ -106,9 +106,7 @@ char *vox_theme_build_css(const VoxTheme *t) {
         "  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);\n"
         "  transition: background-color 260ms ease, border-radius 260ms ease;\n"
         "}\n"
-        ".hud-shell.done { border-radius: 26px; padding: 13px 20px 11px 20px; }\n"
-        ".hud-shell.has-text { border-radius: 26px; padding: 12px 20px 12px 18px; }\n"
-        ".hud-shell.paused { border-radius: 26px; padding: 11px 18px; }\n"
+        ".hud-shell.paused { border-radius: 999px; padding: 10px 18px 10px 14px; }\n"
         ".hud-shell.warning {\n"
         "  background-color: rgba(%d, %d, %d, 0.94);\n"
         "  border-radius: 24px;\n"
@@ -142,17 +140,21 @@ char *vox_theme_build_css(const VoxTheme *t) {
         "  font-size: 11px;\n"
         "  font-weight: 500;\n"
         "}\n"
-        ".hud-message {\n"
-        "  color: %s;\n"
+        ".hud-caption {\n"
+        "  color: #f6f8f7;\n"
+        "  background-color: transparent;\n"
+        "  border: none;\n"
         "  font-family: %s;\n"
-        "  font-size: 15px;\n"
-        "  font-weight: 400;\n"
-        "  margin-top: 6px;\n"
+        "  font-size: 19px;\n"
+        "  font-weight: 500;\n"
+        "  letter-spacing: 0.1px;\n"
+        "  padding: 2px 12px;\n"
+        "  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.95), 0 0 30px rgba(0, 0, 0, 0.82), 0 1px 4px rgba(0, 0, 0, 0.98);\n"
         "  transition: opacity 180ms ease;\n"
         "}\n"
-        ".hud-message.preview-live { opacity: 0.86; }\n"
-        ".hud-message.preview-settling { opacity: 0.62; }\n"
-        ".hud-message.preview-streaming { opacity: 0.98; }\n"
+        ".hud-caption.preview-live { opacity: 0.94; }\n"
+        ".hud-caption.preview-settling { opacity: 0.72; }\n"
+        ".hud-caption.preview-streaming { opacity: 1.0; }\n"
         ".hud-warning-banner {\n"
         "  color: %s;\n"
         "  background-color: rgba(%d, %d, %d, 0.88);\n"
@@ -186,7 +188,7 @@ char *vox_theme_build_css(const VoxTheme *t) {
         (int)(t->surface_container_highest.g * 255),
         (int)(t->surface_container_highest.b * 255),
         sans,
-        t->hex_on_surface, sans,
+        sans,
         t->hex_on_error_container,
         (int)(t->error_container.r * 255),
         (int)(t->error_container.g * 255),

@@ -33,8 +33,9 @@
 #include <unistd.h>
 
 #define NUM_BARS             26
-#define HORIZ_STRIP_HEIGHT   190
-#define VERT_STRIP_WIDTH     560
+#define HORIZ_STRIP_HEIGHT   240
+#define VERT_STRIP_WIDTH     640
+#define CAPTION_WIDTH_MULT   1.50
 
 typedef struct {
     /* Options & config */
@@ -129,17 +130,16 @@ static void hud_set_msg_style(HudApp *h, const char *cls, bool visible) {
     gtk_widget_remove_css_class(h->msg_label, "preview-streaming");
     if (cls) {
         gtk_widget_add_css_class(h->msg_label, cls);
-        /* While live previewing or streaming, ellipsize the START so newest words stay visible. */
-        gtk_label_set_ellipsize(GTK_LABEL(h->msg_label), PANGO_ELLIPSIZE_START);
-    } else {
-        gtk_label_set_ellipsize(GTK_LABEL(h->msg_label), PANGO_ELLIPSIZE_END);
     }
+    /* Always show newest spoken/streamed words centered over the voice card. */
+    gtk_label_set_ellipsize(GTK_LABEL(h->msg_label), PANGO_ELLIPSIZE_START);
+
+    /* Size caption width to ~1.5x the compact voice pill so text can overflow wider than the card. */
+    int pill_w = gtk_widget_get_width(h->shell);
+    if (pill_w < 340) pill_w = 380;
+    int target_w = (int)((double)pill_w * CAPTION_WIDTH_MULT);
+    gtk_widget_set_size_request(h->msg_label, visible ? target_w : -1, -1);
     gtk_widget_set_visible(h->msg_label, visible);
-    if (visible) {
-        gtk_widget_add_css_class(h->shell, "has-text");
-    } else {
-        gtk_widget_remove_css_class(h->shell, "has-text");
-    }
 }
 
 static void hud_set_mode_css(HudApp *h, VoxDisplayMode mode) {
@@ -253,6 +253,18 @@ static void hud_apply_position(HudApp *h) {
         gtk_widget_set_halign(h->wrapper, GTK_ALIGN_CENTER);
         gtk_widget_set_valign(h->wrapper, GTK_ALIGN_CENTER);
     }
+
+    /* Place floating caption ABOVE the pill by default, or BELOW when anchored to top edge. */
+    bool is_top = (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
+    if (is_top) {
+        gtk_box_reorder_child_after(GTK_BOX(h->wrapper), h->msg_label, h->shell);
+        gtk_widget_set_margin_top(h->msg_label, 12);
+        gtk_widget_set_margin_bottom(h->msg_label, 0);
+    } else {
+        gtk_box_reorder_child_after(GTK_BOX(h->wrapper), h->shell, h->msg_label);
+        gtk_widget_set_margin_top(h->msg_label, 0);
+        gtk_widget_set_margin_bottom(h->msg_label, 12);
+    }
 }
 
 static void hud_reload_configs_if_changed(HudApp *h) {
@@ -311,10 +323,11 @@ static void hud_enter_paused(HudApp *h) {
 
     g_autofree char *buf = vox_read_trimmed(h->paths.pause_buffer);
     if (buf) {
-        gtk_label_set_text(GTK_LABEL(h->msg_label), buf);
-        gtk_widget_set_visible(h->msg_label, TRUE);
+        g_autofree char *safe = g_utf8_make_valid(buf, -1);
+        gtk_label_set_text(GTK_LABEL(h->msg_label), safe);
+        hud_set_msg_style(h, "preview-settling", true);
     } else {
-        gtk_widget_set_visible(h->msg_label, FALSE);
+        hud_set_msg_style(h, NULL, false);
     }
     hud_show_window(h);
 }
@@ -330,7 +343,7 @@ static void hud_show_warning(HudApp *h, const char *title, const char *detail) {
     gtk_widget_set_visible(h->wave_area, FALSE);
     gtk_widget_set_visible(h->vol_area, FALSE);
     gtk_widget_set_visible(h->chip_label, FALSE);
-    gtk_widget_set_visible(h->msg_label, FALSE);
+    hud_set_msg_style(h, NULL, false);
     if (detail && *detail) {
         gtk_label_set_text(GTK_LABEL(h->warn_label), detail);
         gtk_widget_set_visible(h->warn_label, TRUE);
@@ -374,7 +387,6 @@ static void hud_check_routed_notice(HudApp *h) {
 }
 
 static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
-    VoxAsrState prev = h->asr_state;
     h->asr_state = next;
     int64_t now = g_get_monotonic_time();
     hud_reload_configs_if_changed(h);
@@ -485,39 +497,13 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             hud_enter_paused(h);
             return;
         }
-        bool was_edit   = h->edit_mode;
-        bool was_submit = h->submit_mode;
         h->edit_mode     = false;
         h->submit_mode   = false;
         h->has_live_text = false;
         h->streaming_llm = false;
         h->accumulated_secs = 0.0;
-        if (prev == VOX_ASR_TRANSCRIBING) {
-            int64_t mt = vox_file_mtime_us(h->paths.last_text);
-            g_autofree char *text = (mt > h->transcribe_start_mtime)
-                ? vox_read_trimmed(h->paths.last_text)
-                : NULL;
-            if (text) {
-                h->mode = VOX_MODE_DONE;
-                h->mode_started_us = now;
-                h->auto_hide_secs = h->cfg.auto_hide_secs;
-                hud_set_mode_css(h, VOX_MODE_DONE);
-                gtk_widget_set_visible(h->timer_label, FALSE);
-                gtk_label_set_text(GTK_LABEL(h->status_label),
-                                   was_edit ? "Edited" : (was_submit ? "Sent" : "Dictated"));
-                gtk_widget_set_visible(h->status_label, TRUE);
-                gtk_widget_set_visible(h->wave_area, FALSE);
-                gtk_widget_set_visible(h->vol_area, FALSE);
-                gtk_widget_set_visible(h->chip_label, FALSE);
-                gtk_widget_set_visible(h->warn_label, FALSE);
-                gtk_label_set_text(GTK_LABEL(h->msg_label), text);
-                hud_set_msg_style(h, NULL, true);
-                gtk_widget_set_visible(h->progress_area, TRUE);
-                hud_show_window(h);
-            } else if (h->mode != VOX_MODE_WARNING) {
-                h->target_opacity = 0.0;
-            }
-        } else if (h->mode != VOX_MODE_DONE && h->mode != VOX_MODE_WARNING) {
+        /* Once transcription/paste finishes, dismiss cleanly — no post-session notification box! */
+        if (h->mode != VOX_MODE_WARNING) {
             h->target_opacity = 0.0;
         }
     } else {
@@ -832,6 +818,19 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
         .voice_level = h->vol_spring.value,
         .mode        = h->mode,
     };
+
+    /* Compute floating caption bounds so Cairo paints a soft blurry readability mist behind it. */
+    if (gtk_widget_get_visible(h->msg_label)) {
+        graphene_rect_t cb;
+        if (gtk_widget_compute_bounds(h->msg_label, h->glow_area, &cb) && cb.size.width > 4.0f) {
+            frame.caption_visible = true;
+            frame.caption_cx      = (double)cb.origin.x + (double)cb.size.width * 0.5;
+            frame.caption_cy      = (double)cb.origin.y + (double)cb.size.height * 0.5;
+            frame.caption_w       = (double)cb.size.width;
+            frame.caption_h       = (double)cb.size.height;
+            frame.caption_alpha   = gtk_widget_has_css_class(h->msg_label, "preview-settling") ? 0.78 : 1.0;
+        }
+    }
     vox_render_ambient_glow(cr, &frame, &h->cfg, &h->theme);
 }
 
@@ -870,30 +869,22 @@ static gboolean on_preview_step(gpointer userdata) {
     switch (h->preview_step++) {
         case 0:
             hud_on_asr_state(h, VOX_ASR_RECORDING);
+            gtk_label_set_text(GTK_LABEL(h->msg_label),
+                               "Live caption floating cleanly above the voice pill at 1.5x card width");
+            h->has_live_text = true;
+            hud_set_msg_style(h, "preview-live", true);
             return G_SOURCE_CONTINUE;
         case 1:
             hud_enter_paused(h);
             gtk_label_set_text(GTK_LABEL(h->msg_label), "Buffered segment while paused...");
-            gtk_widget_set_visible(h->msg_label, TRUE);
+            hud_set_msg_style(h, "preview-settling", true);
             return G_SOURCE_CONTINUE;
         case 2:
             hud_on_asr_state(h, VOX_ASR_TRANSCRIBING);
-            return G_SOURCE_CONTINUE;
-        case 3:
-            h->mode = VOX_MODE_DONE;
-            h->mode_started_us = g_get_monotonic_time();
-            h->auto_hide_secs = 2.8;
-            hud_set_mode_css(h, VOX_MODE_DONE);
-            gtk_widget_set_visible(h->timer_label, FALSE);
-            gtk_label_set_text(GTK_LABEL(h->status_label), "Dictated");
-            gtk_widget_set_visible(h->status_label, TRUE);
-            gtk_widget_set_visible(h->wave_area, FALSE);
-            gtk_widget_set_visible(h->vol_area, FALSE);
-            gtk_widget_set_visible(h->chip_label, FALSE);
-            gtk_label_set_text(GTK_LABEL(h->msg_label), "Preview complete — clean, fast, native C17 dictation.");
-            gtk_widget_set_visible(h->msg_label, TRUE);
-            gtk_widget_set_visible(h->progress_area, TRUE);
-            hud_show_window(h);
+            gtk_label_set_text(GTK_LABEL(h->status_label), "Polishing");
+            gtk_label_set_text(GTK_LABEL(h->msg_label),
+                               "Live caption floating cleanly above the voice pill — readable over any window.");
+            hud_set_msg_style(h, "preview-streaming", true);
             return G_SOURCE_CONTINUE;
         default:
             g_application_quit(G_APPLICATION(gtk_window_get_application(GTK_WINDOW(h->win))));
@@ -937,6 +928,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     h->wrapper = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     h->shell   = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(h->shell, "hud-shell");
+    gtk_widget_set_halign(h->shell, GTK_ALIGN_CENTER);
 
     GtkWidget *top_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_set_valign(top_row, GTK_ALIGN_CENTER);
@@ -979,14 +971,17 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_box_append(GTK_BOX(top_row), h->vol_area);
     gtk_box_append(GTK_BOX(top_row), h->chip_label);
 
+    /* Floating caption label — lives OUTSIDE the voice card, centered at 1.5x card width. */
     h->msg_label = gtk_label_new("");
-    gtk_widget_add_css_class(h->msg_label, "hud-message");
+    gtk_widget_add_css_class(h->msg_label, "hud-caption");
+    gtk_widget_set_halign(h->msg_label, GTK_ALIGN_CENTER);
     gtk_label_set_wrap(GTK_LABEL(h->msg_label), TRUE);
     gtk_label_set_wrap_mode(GTK_LABEL(h->msg_label), PANGO_WRAP_WORD_CHAR);
-    gtk_label_set_max_width_chars(GTK_LABEL(h->msg_label), 62);
+    gtk_label_set_max_width_chars(GTK_LABEL(h->msg_label), 54);
     gtk_label_set_lines(GTK_LABEL(h->msg_label), 3);
-    gtk_label_set_ellipsize(GTK_LABEL(h->msg_label), PANGO_ELLIPSIZE_END);
-    gtk_label_set_xalign(GTK_LABEL(h->msg_label), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(h->msg_label), PANGO_ELLIPSIZE_START);
+    gtk_label_set_justify(GTK_LABEL(h->msg_label), GTK_JUSTIFY_CENTER);
+    gtk_label_set_xalign(GTK_LABEL(h->msg_label), 0.5f);
     gtk_widget_set_visible(h->msg_label, FALSE);
 
     h->warn_label = gtk_label_new("");
@@ -1005,10 +1000,10 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_set_visible(h->progress_area, FALSE);
 
     gtk_box_append(GTK_BOX(h->shell), top_row);
-    gtk_box_append(GTK_BOX(h->shell), h->msg_label);
     gtk_box_append(GTK_BOX(h->shell), h->warn_label);
     gtk_box_append(GTK_BOX(h->shell), h->progress_area);
 
+    gtk_box_append(GTK_BOX(h->wrapper), h->msg_label);
     gtk_box_append(GTK_BOX(h->wrapper), h->shell);
     gtk_overlay_add_overlay(GTK_OVERLAY(h->overlay), h->wrapper);
     gtk_overlay_set_clip_overlay(GTK_OVERLAY(h->overlay), h->wrapper, FALSE);

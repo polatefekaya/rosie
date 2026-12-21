@@ -224,6 +224,29 @@ void vox_render_ambient_glow(
         paint_unified_wash(cr, ox, oy, vertical ? depth : along, vertical ? along : depth,
                            vertical, warn, f->anim_time * 0.30, fmin(0.72, 0.56 * k));
     }
+
+    /* Ultra-soft, borderless blurry dark shadow behind the floating caption text so it
+     * remains effortlessly legible over bright white pages, terminals, or bright wallpapers.
+     */
+    if (f->caption_visible && f->caption_w > 4.0 && f->caption_h > 4.0 && f->caption_alpha > 0.01) {
+        double rx = f->caption_w * 0.72 + 58.0;
+        double ry = f->caption_h * 0.95 + 30.0;
+        double a  = 0.76 * f->caption_alpha;
+
+        cairo_save(cr);
+        cairo_translate(cr, f->caption_cx, f->caption_cy);
+        cairo_scale(cr, rx, ry);
+        cairo_pattern_t *mist = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.02, 0.03, 0.05, a);
+        cairo_pattern_add_color_stop_rgba(mist, 0.40, 0.02, 0.03, 0.05, a * 0.82);
+        cairo_pattern_add_color_stop_rgba(mist, 0.72, 0.02, 0.03, 0.05, a * 0.32);
+        cairo_pattern_add_color_stop_rgba(mist, 0.90, 0.02, 0.03, 0.05, a * 0.06);
+        cairo_pattern_add_color_stop_rgba(mist, 1.00, 0.02, 0.03, 0.05, 0.0);
+        cairo_set_source(cr, mist);
+        cairo_paint(cr);
+        cairo_pattern_destroy(mist);
+        cairo_restore(cr);
+    }
 }
 
 static double m3_shape_radius(double theta, int idx) {
