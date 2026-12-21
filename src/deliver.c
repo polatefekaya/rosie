@@ -278,6 +278,21 @@ char *vox_deliver_process_transcript(
         }
     }
 
+    /* Defensive post-LLM standalone command check (in case Whisper fillers hid "Send it." pre-LLM). */
+    if (!selection && cfg->commands_enabled && final_text && strlen(final_text) <= 28) {
+        VoxVoiceCmdResult post_cmd = vox_voice_cmd_match(cfg, final_text);
+        if (post_cmd.kind == VOX_VCMD_SEND_ONLY) {
+            vox_voice_cmd_clear(&post_cmd);
+            g_unlink(paths->live_preview);
+            g_unlink(paths->live_preview_json);
+            g_unlink(paths->stream_text);
+            if (auto_submit_out) *auto_submit_out = true;
+            vox_compositor_clear(&wctx);
+            return NULL;
+        }
+        vox_voice_cmd_clear(&post_cmd);
+    }
+
     char *result = g_strdup(final_text);
     vox_write_atomic(paths->last_text, result);
     vox_history_append(paths, cfg, result, hist_tag);

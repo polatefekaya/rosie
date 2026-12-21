@@ -224,10 +224,44 @@ VollyVoiceCmdResult volly_voice_cmd_match(const VollyConfig *cfg, const char *te
     VollyVoiceCmdResult res = { .kind = VOLLY_VCMD_NONE, .stripped_text = NULL };
     if (!cfg || !cfg->commands_enabled || !text || !*text) return res;
 
-    char *folded = fold_cmd_text(text);
-    if (!folded || !*folded) {
-        free(folded);
+    char *folded_raw = fold_cmd_text(text);
+    if (!folded_raw || !*folded_raw) {
+        free(folded_raw);
         return res;
+    }
+
+    /* Strip leading fillers ("um", "uh", "hey volly", "okay") & trailing Whisper phantoms ("thank you")
+     * from standalone command checks so "Uh, send it. Thank you." still fires cleanly at 0 ms!
+     */
+    const char *f = folded_raw;
+    static const char *const kLeadFillers[] = {
+        "hey volly ", "hey volley ", "volly ", "volley ",
+        "okay ", "ok ", "um ", "uh ", "uhh ", "er ", "please ",
+    };
+    bool stripped_lead = true;
+    while (stripped_lead) {
+        stripped_lead = false;
+        for (size_t i = 0; i < VOLLY_ARRAY_LEN(kLeadFillers); i++) {
+            size_t len = strlen(kLeadFillers[i]);
+            if (volly_str_starts_with(f, kLeadFillers[i])) {
+                f += len;
+                stripped_lead = true;
+                break;
+            }
+        }
+    }
+    char *folded = volly_strdup(f);
+    free(folded_raw);
+    static const char *const kTrailPhantoms[] = {
+        " thank you", " thanks", " teşekkürler", " teşekkür ederim",
+    };
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kTrailPhantoms); i++) {
+        size_t tlen = strlen(kTrailPhantoms[i]);
+        size_t flen = strlen(folded);
+        if (flen > tlen && volly_str_ends_with(folded, kTrailPhantoms[i])) {
+            folded[flen - tlen] = '\0';
+            break;
+        }
     }
 
     /* 1. Exact standalone toggle-language commands */

@@ -1085,11 +1085,11 @@ static void snapshot_unified_wash(
         { 1.00f, { 1.0f, 1.0f, 1.0f, 0.00f } },
     };
 
-    /* GPU alpha mask pass: source = scrolling 3-color linear gradient, mask = elliptical falloff. */
+    /* GPU alpha mask pass: GTK4 records MASK first (until 1st pop), then SOURCE (until 2nd pop)! */
     gtk_snapshot_push_mask(snap, GSK_MASK_MODE_ALPHA);
-    gtk_snapshot_append_linear_gradient(snap, &bounds, &p0, &p1, lin_stops, 7);
-    gtk_snapshot_pop(snap);
     gtk_snapshot_append_radial_gradient(snap, &bounds, &center, rx, ry, 0.0f, 1.0f, mask_stops, 5);
+    gtk_snapshot_pop(snap);
+    gtk_snapshot_append_linear_gradient(snap, &bounds, &p0, &p1, lin_stops, 7);
     gtk_snapshot_pop(snap);
 }
 

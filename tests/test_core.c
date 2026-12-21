@@ -162,10 +162,14 @@ static bool test_core_hallucination_and_voice_cmds(void) {
     ASSERT_STR_EQ(r1.stripped_text, "Go on with phase 1");
     volly_voice_cmd_clear(&r1);
 
-    /* Standalone send cue */
+    /* Standalone send cue (including with spoken filler / Whisper "Thank you." phantom!) */
     VollyVoiceCmdResult r2 = volly_voice_cmd_match(&cfg, "Send it.");
     ASSERT_EQ_INT(r2.kind, VOLLY_VCMD_SEND_ONLY);
     volly_voice_cmd_clear(&r2);
+
+    VollyVoiceCmdResult r2b = volly_voice_cmd_match(&cfg, "Uh, send it. Thank you.");
+    ASSERT_EQ_INT(r2b.kind, VOLLY_VCMD_SEND_ONLY);
+    volly_voice_cmd_clear(&r2b);
 
     /* Normal sentence must never hijack */
     VollyVoiceCmdResult r3 = volly_voice_cmd_match(&cfg, "I will send it tomorrow.");
