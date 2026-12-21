@@ -45,11 +45,17 @@ detect_distro_cmd() {
 check_deps() {
     local missing=()
     local pkgs=(gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0)
-    if [[ " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=llamacpp" ]]; then
+    local want_llm="llamacpp"
+    if [[ " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=openai" ]]; then
+        want_llm="openai"
+    elif [[ " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=none" ]]; then
+        want_llm="none"
+    fi
+    if [[ "$want_llm" == "llamacpp" ]]; then
         if ! pkg-config --exists llama 2>/dev/null && [[ ! -f /usr/include/llama.h ]]; then
             missing+=(llama-cpp)
         fi
-    elif [[ ! " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=none" ]]; then
+    elif [[ "$want_llm" == "openai" ]]; then
         pkgs+=(libcurl)
     fi
     if [[ " ${MAKE_ARGS[*]} " =~ "AUDIO_BACKEND=pulse" ]]; then

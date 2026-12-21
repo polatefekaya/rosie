@@ -100,6 +100,7 @@ char *volly_llm_sanitize_output(const char *content) {
 
     strip_delimited_blocks(out, "<think>", "</think>");
     strip_delimited_blocks(out, "<|thought|>", "<|end_thought|>");
+    strip_delimited_blocks(out, "<|channel>thought", "<channel|>");
 
     volly_str_trim_inplace(out);
 

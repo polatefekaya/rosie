@@ -252,9 +252,24 @@ static bool ensure_loaded_locked(const VollyConfig *cfg) {
 
 static char *format_chat_prompt(
     const struct llama_model *model,
+    const VollyConfig        *cfg,
     const char               *system_prompt,
     const char               *user_content
 ) {
+    char arch[64] = {0};
+    llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+
+    /* Native Gemma 4 canonical turn format: omit <|think|> in system turn when disable_thinking=true. */
+    if (volly_str_starts_with(arch, "gemma4")) {
+        bool want_think = (cfg && !cfg->llm_disable_thinking);
+        return volly_asprintf(
+            "<|turn>system\n%s%s<turn|>\n<|turn>user\n%s<turn|>\n<|turn>model\n",
+            want_think ? "<|think|>\n" : "",
+            system_prompt,
+            user_content
+        );
+    }
+
     const char *tmpl = llama_model_chat_template(model, NULL);
     struct llama_chat_message msgs[2] = {
         { .role = "system", .content = system_prompt },
@@ -283,6 +298,27 @@ static char *format_chat_prompt(
     );
 }
 
+static bool decode_tokens_ext(
+    struct llama_context   *ctx,
+    struct llama_batch_ext *batch,
+    const llama_token      *tokens,
+    int32_t                 count,
+    llama_pos               start_pos,
+    bool                    want_last_logits
+) {
+    llama_batch_ext_clear(batch);
+    for (int32_t i = 0; i < count; i++) {
+        int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        if (idx < 0) return false;
+        llama_pos pos = start_pos + (llama_pos)i;
+        llama_batch_ext_set_pos(batch, idx, &pos);
+        if (want_last_logits && i + 1 == count) {
+            llama_batch_ext_set_output_logits(batch, idx, true);
+        }
+    }
+    return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
+}
+
 static char *llamacpp_generate(
     const VollyConfig *cfg,
     const char        *system_prompt,
@@ -302,7 +338,7 @@ static char *llamacpp_generate(
     }
 
     const struct llama_vocab *vocab = llama_model_get_vocab(g_model);
-    char *prompt = format_chat_prompt(g_model, system_prompt, user_content);
+    char *prompt = format_chat_prompt(g_model, cfg, system_prompt, user_content);
     if (!prompt) {
         volly_mutex_unlock(&g_llm_lock);
         return NULL;
@@ -350,18 +386,27 @@ static char *llamacpp_generate(
         llama_memory_seq_rm(mem, 0, -1, -1);
     }
 
-    /* Decode only the uncached suffix tokens in batches of 512. */
+    struct llama_batch_ext *batch = llama_batch_ext_init(g_ctx);
+    if (!batch) {
+        reset_prefix_cache_locked();
+        free(tokens);
+        volly_mutex_unlock(&g_llm_lock);
+        return NULL;
+    }
+
+    /* Decode only the uncached suffix tokens in batches of 512 using the modern extended batch API. */
     bool decode_ok = true;
     for (int32_t pos = (int32_t)common; pos < actual; pos += 512) {
         int32_t chunk = (actual - pos > 512) ? 512 : (actual - pos);
-        struct llama_batch batch = llama_batch_get_one(tokens + pos, chunk);
-        if (llama_decode(g_ctx, batch) != 0) {
+        bool is_last  = (pos + chunk >= actual);
+        if (!decode_tokens_ext(g_ctx, batch, tokens + pos, chunk, (llama_pos)pos, is_last)) {
             decode_ok = false;
             break;
         }
     }
 
     if (!decode_ok) {
+        llama_batch_ext_free(batch);
         reset_prefix_cache_locked();
         free(tokens);
         volly_mutex_unlock(&g_llm_lock);
@@ -388,13 +433,14 @@ static char *llamacpp_generate(
     int64_t last_emit_us = 0;
     int32_t max_gen = g_loaded_n_ctx - actual - 8;
     if (max_gen > 512) max_gen = 512;
+    llama_pos cur_pos = (llama_pos)actual;
 
     for (int32_t step = 0; step < max_gen; step++) {
         llama_token tok = llama_sampler_sample(smpl, g_ctx, -1);
         if (llama_vocab_is_eog(vocab, tok)) break;
 
         char piece[256];
-        int32_t n_piece = llama_token_to_piece(vocab, tok, piece, (int32_t)sizeof(piece), 0, true);
+        int32_t n_piece = llama_token_to_piece(vocab, tok, piece, (int32_t)sizeof(piece), 0, false);
         if (n_piece > 0) {
             volly_str_append_len(&accum, piece, (size_t)n_piece);
             int64_t now = volly_time_monotonic_us();
@@ -408,11 +454,11 @@ static char *llamacpp_generate(
             }
         }
 
-        struct llama_batch next = llama_batch_get_one(&tok, 1);
-        if (llama_decode(g_ctx, next) != 0) break;
+        if (!decode_tokens_ext(g_ctx, batch, &tok, 1, cur_pos++, true)) break;
     }
 
     llama_sampler_free(smpl);
+    llama_batch_ext_free(batch);
 
     char *final_out = volly_llm_sanitize_output(accum.data);
     volly_str_clear(&accum);
@@ -555,6 +601,16 @@ static bool llamacpp_check_health(const VoxConfig *cfg, char *detail_out, size_t
     }
     free(path);
 
+    /* Call 1 loads model + populates system-prompt KV prefix cache; Call 2 measures warm daemon latency! */
+    int64_t t_cold = volly_time_monotonic_us();
+    char *warm = llamacpp_cleanup(cfg, "hello volley", "prose", NULL, NULL);
+    double cold_ms = (double)(volly_time_monotonic_us() - t_cold) / 1000.0;
+    if (!warm) {
+        snprintf(detail_out, detail_cap, "built-in llama.cpp failed loading %s", cfg->llm_model);
+        return false;
+    }
+    free(warm);
+
     int64_t t0 = volly_time_monotonic_us();
     char *out = llamacpp_cleanup(
         cfg,
@@ -565,11 +621,12 @@ static bool llamacpp_check_health(const VoxConfig *cfg, char *detail_out, size_t
     );
     double ms = (double)(volly_time_monotonic_us() - t0) / 1000.0;
     if (!out) {
-        snprintf(detail_out, detail_cap, "built-in llama.cpp failed loading %s", cfg->llm_model);
+        snprintf(detail_out, detail_cap, "built-in llama.cpp failed running %s", cfg->llm_model);
         return false;
     }
-    snprintf(detail_out, detail_cap, "native llama.cpp (%s, ctx=%d, no mmproj) in %.0f ms -> \"%s\"",
-             cfg->llm_model, cfg->llm_n_ctx, ms, out);
+    snprintf(detail_out, detail_cap,
+             "native llama.cpp (%s, ctx=%d, no mmproj) warm=%.0f ms (cold=%.0f ms) -> \"%s\"",
+             cfg->llm_model, cfg->llm_n_ctx, ms, cold_ms, out);
     free(out);
     return true;
 }
