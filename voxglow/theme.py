@@ -85,6 +85,11 @@ window {{
     padding: 13px 20px 11px 20px;
 }}
 
+.hud-shell.paused {{
+    border-radius: 26px;
+    padding: 11px 18px;
+}}
+
 .hud-shell.warning {{
     background-color: {rgba_css(rgb["error_container"], 0.94)};
     border-radius: 24px;

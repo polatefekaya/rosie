@@ -26,16 +26,17 @@ hl.bind("CTRL + SHIFT + code:105", vox_ptt_start, { desc = "Voxtype push-to-talk
 hl.bind("code:62",  vox_ptt_stop, { release = true, ignore_mods = true, submap_universal = true, non_consuming = true, desc = "Voxtype push-to-talk stop" })
 hl.bind("code:105", vox_ptt_stop, { release = true, ignore_mods = true, submap_universal = true, non_consuming = true, desc = "Voxtype push-to-talk stop" })
 
-hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxtype record toggle"), { desc = "Voxtype toggle recording (US)" })
-hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxtype record toggle"), { desc = "Voxtype toggle recording (AltGr / TR)" })
+hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxglow-pause toggle"), { desc = "Voxtype toggle recording (US)" })
+hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxglow-pause toggle"), { desc = "Voxtype toggle recording (AltGr / TR)" })
+hl.bind("CTRL + code:105",        hl.dsp.exec_cmd("voxglow-pause rctrl-tap"), { submap_universal = true, non_consuming = true, desc = "Voxtype double-tap Right Ctrl pause/resume" })
 hl.bind("CTRL + ALT + V",         hl.dsp.exec_cmd("voxtype paste-last"),    { desc = "Voxtype paste last dictation" })
 
 hl.define_submap("voxtype_recording", function()
-    hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxtype record toggle"))
-    hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxtype record toggle"))
+    hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxglow-pause toggle"))
+    hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxglow-pause toggle"))
     hl.bind("F12", function()
         vox_ptt_active = false
-        hl.exec_cmd("voxtype record cancel")
+        hl.exec_cmd("voxglow-pause cancel")
         hl.dispatch(hl.dsp.submap("reset"))
     end)
 end)
@@ -51,5 +52,5 @@ hl.layer_rule({
     name         = "voxtype-hud",
     match        = { namespace = "voxtype-hud" },
     blur         = true,
-    ignore_alpha = 0.48,
+    ignore_alpha = 0.88,
 })

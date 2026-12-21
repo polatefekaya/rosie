@@ -65,6 +65,7 @@ paru -S --needed voxtype-bin wtype wl-clipboard gtk4 gtk4-layer-shell python-gob
    Drop [`examples/hyprland-lua.lua`](examples/hyprland-lua.lua) into your `~/.config/hypr/hyprland.lua` and run `hyprctl reload`.
    - **Hold-to-talk:** `Right Ctrl + Right Shift` (works regardless of press/release order, layout, or submap)
    - **Tap-to-toggle:** `Right Ctrl + Right Alt` (supports both US `Alt_R` and Turkish/international `AltGr`)
+   - **Pause / Resume:** Rapidly double-tap `Right Ctrl` while recording to pause (buffers what you said so far without burning the recording timer), and double-tap `Right Ctrl` again to resume. Tap `Right Ctrl + Right Alt` while paused to finish and paste right away.
    - **Re-paste last dictation:** `Ctrl + Alt + V`
    - **Cancel:** `F12`
 

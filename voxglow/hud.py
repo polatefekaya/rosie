@@ -1,10 +1,11 @@
-"""GTK4 + gtk4-layer-shell floating ambient-glow overlay HUD."""
+"""GTK4 + gtk4-layer-shell full-width bottom-edge ambient-glow overlay HUD."""
 
 import json
 import math
 import re
 import time
 
+import cairo
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -23,8 +24,10 @@ from .render import (
 from .streams import (
     LAST_NOTICE_PATH,
     LAST_TEXT_PATH,
+    PAUSE_BUFFER_PATH,
     AudioStreamState,
     file_mtime,
+    is_paused,
     load_max_duration_secs,
     read_text_file,
     start_audio_follower,
@@ -33,10 +36,11 @@ from .streams import (
 from .theme import COLORS_CONF_PATH, build_css, load_m3_tokens
 
 NUM_BARS = 26
+OVERLAY_HEIGHT_PX = 185
 
 
 class VoxglowHud(Gtk.Application):
-    """Borderless floating Wayland overlay with ambient glow painted behind the pill."""
+    """Full-width bottom-anchored Wayland overlay with vibrant horizon glow and click-through input."""
 
     def __init__(self):
         super().__init__(application_id="io.github.voxglow.Hud")
@@ -59,12 +63,14 @@ class VoxglowHud(Gtk.Application):
         self.progress_area = None
 
         self.daemon_state = "idle"
-        self.display_mode = "hidden"  # hidden | recording | transcribing | done | warning
+        self.display_mode = "hidden"  # hidden | recording | paused | transcribing | done | warning
         self.mode_started_at = 0.0
         self.record_started_at = 0.0
+        self.accumulated_secs = 0.0
         self.auto_hide_duration = 0.0
         self.transcribe_start_mtime = 0.0
         self.last_notice_mtime = file_mtime(LAST_NOTICE_PATH)
+        self.last_pause_buf_mtime = file_mtime(PAUSE_BUFFER_PATH)
 
         self.opacity_spring = Spring(0.0, stiffness=210.0, damping=24.0)
         self.target_opacity = 0.0
@@ -82,6 +88,14 @@ class VoxglowHud(Gtk.Application):
             self.tokens, self.rgb = load_m3_tokens()
             self.css_provider.load_from_string(build_css(self.tokens, self.rgb))
 
+    def _apply_click_through(self, *_args) -> None:
+        """Make the entire full-width overlay surface 100% click-through on Wayland."""
+        if self.win is None:
+            return
+        surface = self.win.get_surface()
+        if surface is not None:
+            surface.set_input_region(cairo.Region())
+
     def do_activate(self) -> None:
         self.css_provider = Gtk.CssProvider()
         self.css_provider.load_from_string(build_css(self.tokens, self.rgb))
@@ -93,34 +107,40 @@ class VoxglowHud(Gtk.Application):
 
         self.win = Gtk.ApplicationWindow(application=self)
         self.win.set_decorated(False)
-        self.win.set_resizable(False)
+        # Resizable must be True so Wayland/Hyprland stretches LEFT+RIGHT anchors to full monitor width
+        self.win.set_resizable(True)
+        self.win.set_default_size(-1, OVERLAY_HEIGHT_PX)
         self.win.set_focusable(False)
+        self.win.connect("map", self._apply_click_through)
+        self.win.connect("realize", self._apply_click_through)
 
+        # Anchor flush to the bottom edge across the full monitor width so the glow
+        # radiates naturally upward from the bottom of the screen with zero hard edges.
         Gtk4LayerShell.init_for_window(self.win)
         Gtk4LayerShell.set_namespace(self.win, "voxtype-hud")
         Gtk4LayerShell.set_layer(self.win, Gtk4LayerShell.Layer.OVERLAY)
         Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, True)
-        Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.BOTTOM, 6)
+        Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
+        Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.RIGHT, True)
+        Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.BOTTOM, 0)
         Gtk4LayerShell.set_keyboard_mode(self.win, Gtk4LayerShell.KeyboardMode.NONE)
         Gtk4LayerShell.set_exclusive_zone(self.win, -1)
 
-        # Gtk.Overlay lets the ambient glow canvas paint literally BEHIND the floating pill
         overlay = Gtk.Overlay()
+        overlay.set_size_request(-1, OVERLAY_HEIGHT_PX)
 
         self.glow_area = Gtk.DrawingArea()
         self.glow_area.set_hexpand(True)
         self.glow_area.set_vexpand(True)
+        self.glow_area.set_content_height(OVERLAY_HEIGHT_PX)
         self.glow_area.set_draw_func(self._on_draw_glow)
         overlay.set_child(self.glow_area)
 
-        # Padding wrapper gives the diffused ambient aura room to breathe around the pill
+        # Floating pill centered horizontally near the bottom, rising above the horizon glow
         wrapper = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        wrapper.set_margin_top(26)
-        wrapper.set_margin_bottom(22)
-        wrapper.set_margin_start(36)
-        wrapper.set_margin_end(36)
         wrapper.set_halign(Gtk.Align.CENTER)
-        wrapper.set_valign(Gtk.Align.CENTER)
+        wrapper.set_valign(Gtk.Align.END)
+        wrapper.set_margin_bottom(26)
 
         self.shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.shell.add_css_class("hud-shell")
@@ -150,7 +170,7 @@ class VoxglowHud(Gtk.Application):
         self.wave_area.set_draw_func(self._on_draw_waveform)
 
         self.vol_area = Gtk.DrawingArea()
-        self.vol_area.set_content_width(52)
+        self.vol_area.set_content_width(54)
         self.vol_area.set_content_height(10)
         self.vol_area.set_valign(Gtk.Align.CENTER)
         self.vol_area.set_draw_func(self._on_draw_volume)
@@ -170,8 +190,8 @@ class VoxglowHud(Gtk.Application):
         self.msg_label.add_css_class("hud-message")
         self.msg_label.set_wrap(True)
         self.msg_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.msg_label.set_max_width_chars(60)
-        self.msg_label.set_lines(4)
+        self.msg_label.set_max_width_chars(62)
+        self.msg_label.set_lines(3)
         self.msg_label.set_ellipsize(Pango.EllipsizeMode.END)
         self.msg_label.set_xalign(0.0)
         self.msg_label.set_visible(False)
@@ -198,7 +218,6 @@ class VoxglowHud(Gtk.Application):
 
         wrapper.append(self.shell)
         overlay.add_overlay(wrapper)
-        overlay.set_measure_overlay(wrapper, True)
         overlay.set_clip_overlay(wrapper, False)
 
         self.win.set_child(overlay)
@@ -210,12 +229,47 @@ class VoxglowHud(Gtk.Application):
         GLib.timeout_add(16, self._frame_tick)
 
     def _set_mode_css(self, mode: str) -> None:
-        for cls in ("recording", "transcribing", "done", "warning"):
+        for cls in ("recording", "paused", "transcribing", "done", "warning"):
             self.shell.remove_css_class(cls)
             self.status_label.remove_css_class(cls)
-        if mode in ("recording", "transcribing", "done", "warning"):
+        if mode in ("recording", "paused", "transcribing", "done", "warning"):
             self.shell.add_css_class(mode)
             self.status_label.add_css_class(mode)
+
+    def _enter_paused_view(self) -> None:
+        now = time.monotonic()
+        if self.display_mode == "recording":
+            self.accumulated_secs += max(0.0, now - self.record_started_at)
+        self.display_mode = "paused"
+        self.mode_started_at = now
+        self.auto_hide_duration = 0.0
+        self._set_mode_css("paused")
+
+        mins = int(self.accumulated_secs) // 60
+        secs = int(self.accumulated_secs) % 60
+        self.timer_label.set_text(f"{mins}:{secs:02d}")
+        self.timer_label.remove_css_class("warn-near")
+        self.timer_label.set_visible(True)
+
+        self.status_label.set_text("Paused")
+        self.status_label.set_visible(True)
+        self.wave_area.set_visible(False)
+        self.vol_area.set_visible(False)
+        self.chip_label.set_text("2× RCtrl resume")
+        self.chip_label.set_visible(True)
+        self.warn_label.set_visible(False)
+        self.progress_area.set_visible(False)
+
+        buffered = read_text_file(PAUSE_BUFFER_PATH)
+        if buffered:
+            self.msg_label.set_text(buffered)
+            self.msg_label.set_visible(True)
+        else:
+            self.msg_label.set_visible(False)
+
+        self.target_opacity = 1.0
+        self.win.set_visible(True)
+        self._apply_click_through()
 
     def _show_warning(self, title: str, detail: str, duration: float = 4.2) -> None:
         self.display_mode = "warning"
@@ -237,6 +291,7 @@ class VoxglowHud(Gtk.Application):
         self.progress_area.set_visible(True)
         self.target_opacity = 1.0
         self.win.set_visible(True)
+        self._apply_click_through()
 
     def _poll_routed_notice(self) -> None:
         mtime = file_mtime(LAST_NOTICE_PATH)
@@ -268,6 +323,9 @@ class VoxglowHud(Gtk.Application):
         self._reload_colors_if_changed()
 
         if new_state == "recording":
+            resuming = (self.display_mode == "paused") or bool(read_text_file(PAUSE_BUFFER_PATH))
+            if not resuming:
+                self.accumulated_secs = 0.0
             self.max_duration_secs = load_max_duration_secs()
             self.display_mode = "recording"
             self.record_started_at = now
@@ -281,20 +339,27 @@ class VoxglowHud(Gtk.Application):
             self.peak_vol = 0.0
 
             self._set_mode_css("recording")
-            self.timer_label.set_text("0:00")
+            mins = int(self.accumulated_secs) // 60
+            secs = int(self.accumulated_secs) % 60
+            self.timer_label.set_text(f"{mins}:{secs:02d}")
             self.timer_label.remove_css_class("warn-near")
             self.timer_label.set_visible(True)
             self.status_label.set_visible(False)
             self.wave_area.set_visible(True)
             self.vol_area.set_visible(True)
+            self.chip_label.set_text("F12")
             self.chip_label.set_visible(True)
             self.msg_label.set_visible(False)
             self.warn_label.set_visible(False)
             self.progress_area.set_visible(False)
             self.target_opacity = 1.0
             self.win.set_visible(True)
+            self._apply_click_through()
 
         elif new_state == "transcribing":
+            if is_paused():
+                self._enter_paused_view()
+                return False
             self.display_mode = "transcribing"
             self.mode_started_at = now
             self.auto_hide_duration = 0.0
@@ -309,8 +374,13 @@ class VoxglowHud(Gtk.Application):
             self.progress_area.set_visible(False)
             self.target_opacity = 1.0
             self.win.set_visible(True)
+            self._apply_click_through()
 
         elif new_state == "idle":
+            if is_paused():
+                self._enter_paused_view()
+                return False
+            self.accumulated_secs = 0.0
             if prev == "transcribing":
                 mtime = file_mtime(LAST_TEXT_PATH)
                 text = read_text_file(LAST_TEXT_PATH) if mtime > self.transcribe_start_mtime else ""
@@ -331,6 +401,7 @@ class VoxglowHud(Gtk.Application):
                     self.progress_area.set_visible(True)
                     self.target_opacity = 1.0
                     self.win.set_visible(True)
+                    self._apply_click_through()
                 elif self.display_mode != "warning":
                     self.target_opacity = 0.0
             elif self.display_mode not in ("done", "warning"):
@@ -346,6 +417,20 @@ class VoxglowHud(Gtk.Application):
         now = time.monotonic()
 
         self._poll_routed_notice()
+
+        # Sync paused buffer preview if updated asynchronously right after pausing
+        if self.display_mode == "paused":
+            if not is_paused() and self.daemon_state == "idle":
+                self.accumulated_secs = 0.0
+                self.target_opacity = 0.0
+            else:
+                mt = file_mtime(PAUSE_BUFFER_PATH)
+                if mt > self.last_pause_buf_mtime:
+                    self.last_pause_buf_mtime = mt
+                    buffered = read_text_file(PAUSE_BUFFER_PATH)
+                    if buffered:
+                        self.msg_label.set_text(buffered)
+                        self.msg_label.set_visible(True)
 
         if self.display_mode in ("done", "warning") and self.auto_hide_duration > 0:
             if (now - self.mode_started_at) >= self.auto_hide_duration:
@@ -368,12 +453,13 @@ class VoxglowHud(Gtk.Application):
         self.glow_area.queue_draw()
 
         if self.display_mode == "recording":
-            elapsed = max(0.0, now - self.record_started_at)
-            mins = int(elapsed) // 60
-            secs = int(elapsed) % 60
+            seg_elapsed = max(0.0, now - self.record_started_at)
+            total_elapsed = self.accumulated_secs + seg_elapsed
+            mins = int(total_elapsed) // 60
+            secs = int(total_elapsed) % 60
             self.timer_label.set_text(f"{mins}:{secs:02d}")
 
-            remaining = self.max_duration_secs - elapsed
+            remaining = self.max_duration_secs - seg_elapsed
             if 0 < remaining <= 15:
                 self.timer_label.add_css_class("warn-near")
                 self.warn_label.set_text(f"Recording limit in {int(math.ceil(remaining))}s")
@@ -400,9 +486,10 @@ class VoxglowHud(Gtk.Application):
             self.wave_area.queue_draw()
             self.vol_area.queue_draw()
 
-        elif self.display_mode == "transcribing":
+        elif self.display_mode in ("transcribing", "paused"):
             self.glyph_area.queue_draw()
-            self.wave_area.queue_draw()
+            if self.display_mode == "transcribing":
+                self.wave_area.queue_draw()
 
         elif self.display_mode in ("done", "warning"):
             self.glyph_area.queue_draw()
@@ -411,7 +498,17 @@ class VoxglowHud(Gtk.Application):
         return True
 
     def _on_draw_glow(self, _area, cr, w, h):
-        draw_ambient_glow(cr, w, h, self.display_mode, self.anim_time, self.vol_spring.value, self.rgb)
+        pill_w = float(self.shell.get_width() or 420)
+        draw_ambient_glow(
+            cr,
+            w,
+            h,
+            self.display_mode,
+            self.anim_time,
+            self.vol_spring.value,
+            self.rgb,
+            pill_width=pill_w,
+        )
 
     def _on_draw_glyph(self, _area, cr, w, h):
         draw_glyph(cr, w, h, self.display_mode, self.anim_time, self.vol_spring.value, self.rgb)

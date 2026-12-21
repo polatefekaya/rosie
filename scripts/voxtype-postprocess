@@ -2,18 +2,45 @@
 set -euo pipefail
 
 RAW_INPUT="$(cat)"
-if [[ -z "${RAW_INPUT// /}" ]]; then
-    exit 0
-fi
 
 OLLAMA_URL="${VOXGLOW_OLLAMA_URL:-http://127.0.0.1:11434/v1/chat/completions}"
 OLLAMA_MODEL="${VOXGLOW_OLLAMA_MODEL:-qwen3.5:4b}"
 STATE_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/voxtype"
+PAUSED_FLAG="$STATE_DIR/paused"
+PAUSE_BUF="$STATE_DIR/pause_buffer.txt"
 mkdir -p "$STATE_DIR"
+
+# If paused via double-tap Right Ctrl, buffer this segment and skip pasting for now
+if [[ -f "$PAUSED_FLAG" ]]; then
+    if [[ -n "${RAW_INPUT// /}" ]]; then
+        if [[ -s "$PAUSE_BUF" ]]; then
+            printf ' %s' "$RAW_INPUT" >> "$PAUSE_BUF"
+        else
+            printf '%s' "$RAW_INPUT" > "$PAUSE_BUF"
+        fi
+    fi
+    exit 0
+fi
+
+# Combine any previously paused segments with the final segment
+FULL_INPUT="$RAW_INPUT"
+if [[ -s "$PAUSE_BUF" ]]; then
+    BUFFERED="$(cat "$PAUSE_BUF")"
+    rm -f "$PAUSE_BUF"
+    if [[ -n "${RAW_INPUT// /}" ]]; then
+        FULL_INPUT="$BUFFERED $RAW_INPUT"
+    else
+        FULL_INPUT="$BUFFERED"
+    fi
+fi
+
+if [[ -z "${FULL_INPUT// /}" ]]; then
+    exit 0
+fi
 
 PROMPT='Rewrite this raw voice dictation into clean, natural text. Remove filler words (um, uh, like, yani, şey), fix grammar and punctuation, and apply mid-sentence self-corrections (e.g., "wait no", "actually", "pardon"). Preserve the original language (English or Turkish), technical terms, and tone. Output ONLY the final cleaned text with no quotes, markdown, or commentary.'
 
-PAYLOAD="$(printf '%s' "$RAW_INPUT" | jq -Rs \
+PAYLOAD="$(printf '%s' "$FULL_INPUT" | jq -Rs \
     --arg model "$OLLAMA_MODEL" \
     --arg prompt "$PROMPT" \
     '{
@@ -32,12 +59,10 @@ RESPONSE="$(curl -sS --fail --max-time 9 \
     -d "$PAYLOAD" || true)"
 
 CLEANED="$(printf '%s' "$RESPONSE" | jq -r '.choices[0].message.content // empty' 2>/dev/null || true)"
-FINAL_TEXT="${CLEANED:-$RAW_INPUT}"
+FINAL_TEXT="${CLEANED:-$FULL_INPUT}"
 
 if [[ -n "${FINAL_TEXT// /}" ]]; then
     printf '%s' "$FINAL_TEXT" > "$STATE_DIR/last_text.tmp"
     mv -f "$STATE_DIR/last_text.tmp" "$STATE_DIR/last_text"
-    if [[ -n "${CLEANED// /}" ]]; then
-        printf '%s' "$CLEANED"
-    fi
+    printf '%s' "$FINAL_TEXT"
 fi

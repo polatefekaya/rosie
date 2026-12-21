@@ -1,4 +1,4 @@
-"""Background streams connecting to Voxtype's status CLI and audio.sock IPC."""
+"""Background streams connecting to Voxtype's status CLI, audio.sock IPC, and pause state."""
 
 import collections
 import json
@@ -16,6 +16,8 @@ VOXTYPE_DIR = os.path.join(RUNTIME_DIR, "voxtype")
 AUDIO_SOCK_PATH = os.path.join(VOXTYPE_DIR, "audio.sock")
 LAST_TEXT_PATH = os.path.join(VOXTYPE_DIR, "last_text")
 LAST_NOTICE_PATH = os.path.join(VOXTYPE_DIR, "last_notice.json")
+PAUSED_FLAG_PATH = os.path.join(VOXTYPE_DIR, "paused")
+PAUSE_BUFFER_PATH = os.path.join(VOXTYPE_DIR, "pause_buffer.txt")
 VOXTYPE_CONF_PATH = os.path.expanduser("~/.config/voxtype/config.toml")
 
 
@@ -32,6 +34,10 @@ def read_text_file(path: str) -> str:
             return f.read().strip()
     except OSError:
         return ""
+
+
+def is_paused() -> bool:
+    return os.path.exists(PAUSED_FLAG_PATH)
 
 
 def load_max_duration_secs(path: str = VOXTYPE_CONF_PATH) -> int:
