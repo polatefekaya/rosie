@@ -73,13 +73,34 @@ paru -S --needed voxtype-bin wtype wl-clipboard gtk4 gtk4-layer-shell python-gob
    - Waybar module and styling: [`examples/waybar-module.jsonc`](examples/waybar-module.jsonc) and [`examples/waybar-style.css`](examples/waybar-style.css)
    - Route Voxtype notifications into the bottom HUD instead of top-right popups: [`examples/swaync-snippet.json`](examples/swaync-snippet.json)
 
+## Configuration (`~/.config/voxglow/config.toml`)
+
+Copy [`examples/voxglow-config.toml`](examples/voxglow-config.toml) to `~/.config/voxglow/config.toml` to customize placement and colors (changes hot-reload automatically):
+
+- **9 anchorable screen positions** (with edge-aware glow direction so nothing ever clips):
+  - Bottom edge: `bottom-center` *(default)*, `bottom-left`, `bottom-right`
+  - Top edge: `top-center`, `top-left`, `top-right`
+  - Side edges & center: `center-left`, `center-right`, `center`
+- **5 glow palettes:**
+  - `gemini` *(default)* — 4-color Google AI spectrum (electric blue, luminous violet, warm coral-rose, solar gold)
+  - `matugen` — full 4-tone wallpaper-derived Material 3 palette from `~/.config/hypr/colors.conf`
+  - `aurora` — emerald, arctic cyan, deep indigo, ultraviolet
+  - `sunset` — coral, tangerine gold, rose magenta, twilight plum
+  - `custom` — provide any 3–4 hex colors via `custom_colors = [...]`
+
+You can also override position or palette directly via CLI (`voxglow --position bottom-right --palette aurora`) or environment variables.
+
 ## Environment Variables
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
+| `VOXGLOW_CONFIG` | `~/.config/voxglow/config.toml` | Path to `voxglow` config file |
+| `VOXGLOW_POSITION` | `bottom-center` | Override HUD screen anchor (any of the 9 positions) |
+| `VOXGLOW_PALETTE` | `gemini` | Override glow palette (`gemini`, `matugen`, `aurora`, `sunset`, `custom`) |
 | `VOXGLOW_COLORS_CONF` | `~/.config/hypr/colors.conf` | Path to Matugen Material 3 color definitions |
 | `VOXGLOW_OLLAMA_URL` | `http://127.0.0.1:11434/v1/chat/completions` | Local OpenAI-compatible chat endpoint |
 | `VOXGLOW_OLLAMA_MODEL` | `qwen3.5:4b` | Model used by `voxtype-postprocess` |
+| `VOXGLOW_DOUBLE_TAP_MS` | `420` | Double-tap window (ms) for Right Ctrl pause/resume |
 
 ## License
 

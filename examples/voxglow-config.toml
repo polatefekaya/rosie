@@ -1,0 +1,29 @@
+# voxglow user configuration (~/.config/voxglow/config.toml)
+
+[hud]
+# Screen anchor position (9 supported positions):
+#   "bottom-center" (default) | "bottom-left" | "bottom-right"
+#   "top-center"              | "top-left"    | "top-right"
+#   "center-left"             | "center-right"| "center"
+position = "bottom-center"
+
+# Ambient glow color palette:
+#   "gemini"  (default — 4-color electric blue, violet, coral-rose, and warm gold/cyan)
+#   "matugen" (wallpaper-derived Material 3 tokens from ~/.config/hypr/colors.conf)
+#   "aurora"  (emerald, cyan, deep indigo, electric violet)
+#   "sunset"  (coral, tangerine gold, rose magenta, twilight plum)
+#   "custom"  (uses custom_colors below)
+palette = "gemini"
+
+# Glow brightness multiplier (0.0 disables glow, 1.0 = default, up to 1.8)
+glow_intensity = 1.0
+
+# Distance from the anchored screen edge to the floating pill (logical pixels)
+edge_margin_px = 26
+side_margin_px = 28
+
+# Seconds to keep the delivered transcript card visible before auto-hiding
+auto_hide_secs = 4.0
+
+# Used only when palette = "custom" (3-4 hex colors)
+# custom_colors = ["#4285f4", "#9b72cb", "#ff4d6d", "#fbbc04"]

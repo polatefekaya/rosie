@@ -1,7 +1,9 @@
-"""Cairo renderers for the bottom-edge ambient horizon glow, morphing shapes, waveform, and progress."""
+"""Cairo renderers for 9-position edge-aware multi-color ambient glow, shapes, waveform, and progress."""
 
 import math
 import cairo
+
+from .theme import hex_to_rgb
 
 
 def draw_rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -17,8 +19,8 @@ def draw_rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> N
     cr.close_path()
 
 
-def _draw_horizon_orb(cr, cx: float, cy: float, rx: float, ry: float, rgb, alpha: float) -> None:
-    """Paint a rich, feathered elliptical light cloud anchored to the bottom horizon."""
+def _draw_orb(cr, cx: float, cy: float, rx: float, ry: float, rgb, alpha: float) -> None:
+    """Paint a rich, feathered elliptical light cloud."""
     if rx <= 1.0 or ry <= 1.0 or alpha <= 0.002:
         return
     cr.save()
@@ -27,9 +29,9 @@ def _draw_horizon_orb(cr, cx: float, cy: float, rx: float, ry: float, rgb, alpha
     grad = cairo.RadialGradient(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     r, g, b = rgb
     grad.add_color_stop_rgba(0.00, r, g, b, alpha)
-    grad.add_color_stop_rgba(0.32, r, g, b, alpha * 0.68)
-    grad.add_color_stop_rgba(0.62, r, g, b, alpha * 0.24)
-    grad.add_color_stop_rgba(0.85, r, g, b, alpha * 0.05)
+    grad.add_color_stop_rgba(0.30, r, g, b, alpha * 0.68)
+    grad.add_color_stop_rgba(0.60, r, g, b, alpha * 0.24)
+    grad.add_color_stop_rgba(0.84, r, g, b, alpha * 0.05)
     grad.add_color_stop_rgba(1.00, r, g, b, 0.0)
     cr.set_source(grad)
     cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * math.pi)
@@ -37,8 +39,7 @@ def _draw_horizon_orb(cr, cx: float, cy: float, rx: float, ry: float, rgb, alpha
     cr.restore()
 
 
-def _saturate(rgb: tuple[float, float, float], boost: float = 1.35) -> tuple[float, float, float]:
-    """Push a Material 3 color toward higher chroma for luminous glow rendering."""
+def _saturate(rgb: tuple[float, float, float], boost: float = 1.4) -> tuple[float, float, float]:
     r, g, b = rgb
     lum = 0.299 * r + 0.587 * g + 0.114 * b
     return (
@@ -46,6 +47,70 @@ def _saturate(rgb: tuple[float, float, float], boost: float = 1.35) -> tuple[flo
         max(0.0, min(1.0, lum + (g - lum) * boost)),
         max(0.0, min(1.0, lum + (b - lum) * boost)),
     )
+
+
+def resolve_glow_palette(
+    palette_name: str,
+    rgb: dict,
+    custom_colors: list[str] | None = None,
+) -> tuple[tuple[float, float, float], ...]:
+    """Return a 4-color luminous spectrum for the selected glow palette."""
+    if palette_name == "custom" and custom_colors:
+        parsed = [hex_to_rgb(c) for c in custom_colors[:4]]
+        while len(parsed) < 4:
+            parsed.append(parsed[-1])
+        return tuple(parsed)
+
+    if palette_name == "matugen":
+        return (
+            _saturate(rgb["primary"], 1.55),
+            _saturate(rgb["tertiary"], 1.55),
+            _saturate(rgb["error"], 1.45),
+            _saturate(rgb["secondary"], 1.65),
+        )
+
+    if palette_name == "aurora":
+        return (
+            (0.08, 0.90, 0.62),  # aurora emerald
+            (0.06, 0.84, 0.98),  # arctic cyan
+            (0.30, 0.44, 1.00),  # deep indigo
+            (0.68, 0.30, 1.00),  # ultraviolet
+        )
+
+    if palette_name == "sunset":
+        return (
+            (1.00, 0.30, 0.36),  # coral red
+            (1.00, 0.68, 0.18),  # tangerine gold
+            (0.98, 0.24, 0.58),  # rose magenta
+            (0.56, 0.30, 0.94),  # twilight plum
+        )
+
+    # Default: "gemini" — Google AI 4-color luminous spectrum
+    return (
+        (0.22, 0.52, 1.00),  # electric blue
+        (0.62, 0.36, 1.00),  # luminous violet
+        (1.00, 0.28, 0.44),  # warm coral-rose
+        (1.00, 0.72, 0.18),  # solar amber-gold
+    )
+
+
+def _anchor_origin(
+    position: str,
+    w: float,
+    h: float,
+    pill_cx: float,
+    pill_cy: float,
+) -> tuple[float, float, str]:
+    """Return (origin_x, origin_y, axis) where axis is 'horiz', 'vert', or 'center'."""
+    if position.startswith("bottom"):
+        return pill_cx, h + 6.0, "horiz"
+    if position.startswith("top"):
+        return pill_cx, -6.0, "horiz"
+    if position == "center-left":
+        return -6.0, pill_cy, "vert"
+    if position == "center-right":
+        return w + 6.0, pill_cy, "vert"
+    return pill_cx, pill_cy, "center"
 
 
 def draw_ambient_glow(
@@ -56,108 +121,112 @@ def draw_ambient_glow(
     anim_time: float,
     voice_level: float,
     rgb: dict,
+    position: str = "bottom-center",
+    palette_name: str = "gemini",
+    custom_colors: list[str] | None = None,
+    intensity: float = 1.0,
     pill_width: float = 420.0,
+    pill_height: float = 52.0,
+    pill_cx: float | None = None,
+    pill_cy: float | None = None,
 ) -> None:
-    """Paint a vibrant Gemini-style bottom-edge horizon glow rising up behind the floating pill.
+    """Paint a rich 4-color edge-aware ambient glow behind the floating pill."""
+    if intensity <= 0.01:
+        return
 
-    Because the layer surface spans the full monitor width and sits flush with the
-    bottom edge (y = h), the light blooms smoothly upward and outward with zero hard edges.
-    """
-    cx = w / 2.0
-    bottom = h
+    pcx = w / 2.0 if pill_cx is None else pill_cx
+    pcy = h / 2.0 if pill_cy is None else pill_cy
+    ox, oy, axis = _anchor_origin(position, w, h, pcx, pcy)
+
+    c0, c1, c2, c3 = resolve_glow_palette(palette_name, rgb, custom_colors)
     span = max(pill_width, 360.0)
+    reach = max(145.0, min(h, w) * 0.90) if axis != "center" else max(pill_height * 2.4, 155.0)
 
-    vivid_primary = _saturate(rgb["primary"], 1.45)
-    gemini_blue = (0.18, 0.52, 1.0)
-    gemini_violet = (0.62, 0.34, 1.0)
-    gemini_cyan = (0.04, 0.88, 0.84)
-    vivid_coral = (1.0, 0.22, 0.36)
-    vivid_magenta = (1.0, 0.26, 0.62)
-    vivid_amber = (1.0, 0.68, 0.16)
-    calm_indigo = (0.38, 0.46, 1.0)
+    def paint_orbs(specs):
+        """specs: list of (along_offset, cross_shift, along_r, cross_r, color, alpha)."""
+        for along, cross, ar, cr_rad, col, alpha in specs:
+            a = max(0.0, min(0.95, alpha * intensity))
+            if axis == "horiz":
+                sign = -1.0 if position.startswith("bottom") else 1.0
+                _draw_orb(cr, ox + along, oy + sign * cross, ar, cr_rad, col, a)
+            elif axis == "vert":
+                sign = 1.0 if position == "center-left" else -1.0
+                _draw_orb(cr, ox + sign * cross, oy + along, cr_rad, ar, col, a)
+            else:
+                _draw_orb(cr, ox + along, oy + cross, ar, cr_rad, col, a)
 
-    # Use additive-like bright layering with normal OVER compositing so colors stay luminous
     if mode == "recording":
-        energy = 0.85 + 0.55 * voice_level
-        drift = math.sin(anim_time * 1.6) * (span * 0.22)
-        height_scale = 0.82 + 0.26 * voice_level
+        energy = 0.88 + 0.52 * voice_level
+        drift = math.sin(anim_time * 1.55) * (span * 0.20)
+        sway = math.cos(anim_time * 1.15) * (span * 0.14)
+        depth = reach * (0.86 + 0.22 * voice_level)
 
-        # Wide atmospheric bloom rising from the bottom edge
-        _draw_horizon_orb(
-            cr,
-            cx - span * 0.34 + drift * 0.7,
-            bottom + 8.0,
-            span * 0.78,
-            h * 0.92 * height_scale,
-            vivid_coral,
-            min(0.72, 0.46 * energy),
-        )
-        _draw_horizon_orb(
-            cr,
-            cx + span * 0.34 - drift * 0.6,
-            bottom + 8.0,
-            span * 0.78,
-            h * 0.88 * height_scale,
-            vivid_primary,
-            min(0.62, 0.38 * energy),
-        )
-        _draw_horizon_orb(
-            cr,
-            cx + drift * 0.9,
-            bottom + 6.0,
-            span * 0.62,
-            h * 0.84 * height_scale,
-            vivid_magenta,
-            min(0.56, 0.34 * energy),
-        )
-        # Intense bright rim right along the bottom edge of the screen
-        _draw_horizon_orb(
-            cr,
-            cx + drift * 0.4,
-            bottom + 4.0,
-            span * 0.68,
-            h * 0.34,
-            (1.0, 0.38, 0.52),
-            min(0.86, 0.56 * energy),
-        )
+        # Spread all 4 spectral hues cleanly across the horizon so every color shines
+        paint_orbs([
+            (-span * 0.56 + drift * 0.6, 0.0, span * 0.56, depth * 0.96, c0, 0.52 * energy),
+            (-span * 0.16 - sway * 0.7,  0.0, span * 0.52, depth * 1.02, c2, 0.56 * energy),
+            ( span * 0.22 + sway * 0.6,  0.0, span * 0.52, depth * 0.98, c1, 0.50 * energy),
+            ( span * 0.58 - drift * 0.5, 0.0, span * 0.54, depth * 0.92, c3, 0.48 * energy),
+            # Bright luminous horizon rim closest to the screen edge
+            ( drift * 0.45,              0.0, span * 0.72, depth * 0.36, c2, 0.62 * energy),
+            (-drift * 0.35,              0.0, span * 0.58, depth * 0.30, c0, 0.48 * energy),
+        ])
 
     elif mode == "transcribing":
-        sweep = math.sin(anim_time * 2.4) * (span * 0.42)
-        counter = math.cos(anim_time * 1.9) * (span * 0.32)
+        # Fluid 4-color Gemini AI energy sweep
+        sweep = math.sin(anim_time * 2.3) * (span * 0.42)
+        counter = math.cos(anim_time * 1.85) * (span * 0.34)
+        depth = reach * 0.94
 
-        _draw_horizon_orb(cr, cx - span * 0.32 + sweep, bottom + 6.0, span * 0.82, h * 0.92, gemini_blue, 0.62)
-        _draw_horizon_orb(cr, cx + span * 0.30 - sweep, bottom + 6.0, span * 0.80, h * 0.90, gemini_violet, 0.58)
-        _draw_horizon_orb(cr, cx + counter, bottom + 8.0, span * 0.66, h * 0.82, gemini_cyan, 0.50)
-        # Bright sweeping bottom edge highlight
-        _draw_horizon_orb(cr, cx + sweep * 0.75, bottom + 3.0, span * 0.55, h * 0.30, (0.55, 0.78, 1.0), 0.78)
+        paint_orbs([
+            (-span * 0.44 + sweep,       0.0, span * 0.62, depth,        c0, 0.62),
+            (-span * 0.08 - counter,     0.0, span * 0.58, depth * 0.96, c1, 0.58),
+            ( span * 0.26 + counter,     0.0, span * 0.56, depth * 0.92, c3, 0.48),
+            ( span * 0.48 - sweep * 0.8, 0.0, span * 0.58, depth * 0.90, c2, 0.46),
+            ( sweep * 0.65,              0.0, span * 0.56, depth * 0.32, (0.58, 0.82, 1.0), 0.72),
+        ])
 
     elif mode == "paused":
         breathe = 0.88 + 0.12 * math.sin(anim_time * 1.8)
-        _draw_horizon_orb(cr, cx - span * 0.25, bottom + 8.0, span * 0.74, h * 0.80, calm_indigo, 0.44 * breathe)
-        _draw_horizon_orb(cr, cx + span * 0.25, bottom + 8.0, span * 0.74, h * 0.78, gemini_violet, 0.38 * breathe)
-        _draw_horizon_orb(cr, cx, bottom + 4.0, span * 0.58, h * 0.28, (0.64, 0.70, 1.0), 0.52 * breathe)
+        depth = reach * 0.82
+        calm_blue = (0.32, 0.48, 1.0)
+        calm_violet = (0.58, 0.36, 1.0)
+        paint_orbs([
+            (-span * 0.30, 0.0, span * 0.66, depth,        calm_blue,   0.46 * breathe),
+            ( span * 0.30, 0.0, span * 0.66, depth * 0.94, calm_violet, 0.42 * breathe),
+            ( 0.0,         0.0, span * 0.55, depth * 0.30, (0.66, 0.74, 1.0), 0.54 * breathe),
+        ])
 
     elif mode == "done":
-        breathe = 0.92 + 0.08 * math.sin(anim_time * 2.2)
-        _draw_horizon_orb(cr, cx - span * 0.22, bottom + 8.0, span * 0.82, h * 0.86, vivid_primary, 0.48 * breathe)
-        _draw_horizon_orb(cr, cx + span * 0.24, bottom + 8.0, span * 0.76, h * 0.82, gemini_cyan, 0.40 * breathe)
-        _draw_horizon_orb(cr, cx, bottom + 3.0, span * 0.62, h * 0.30, vivid_primary, 0.62 * breathe)
+        breathe = 0.92 + 0.08 * math.sin(anim_time * 2.1)
+        depth = reach * 0.86
+        vivid_p = _saturate(rgb["primary"], 1.45)
+        paint_orbs([
+            (-span * 0.34, 0.0, span * 0.68, depth,        vivid_p, 0.48 * breathe),
+            ( 0.0,         0.0, span * 0.64, depth * 0.92, c0,      0.38 * breathe),
+            ( span * 0.34, 0.0, span * 0.62, depth * 0.88, c3,      0.32 * breathe),
+            ( 0.0,         0.0, span * 0.58, depth * 0.32, vivid_p, 0.58 * breathe),
+        ])
 
     elif mode == "warning":
-        _draw_horizon_orb(cr, cx - span * 0.22, bottom + 8.0, span * 0.80, h * 0.86, vivid_amber, 0.54)
-        _draw_horizon_orb(cr, cx + span * 0.22, bottom + 8.0, span * 0.78, h * 0.84, vivid_coral, 0.48)
-        _draw_horizon_orb(cr, cx, bottom + 3.0, span * 0.60, h * 0.30, vivid_amber, 0.68)
+        depth = reach * 0.88
+        amber = (1.0, 0.68, 0.16)
+        coral = (1.0, 0.28, 0.34)
+        paint_orbs([
+            (-span * 0.28, 0.0, span * 0.70, depth,        amber, 0.56),
+            ( span * 0.28, 0.0, span * 0.70, depth * 0.94, coral, 0.50),
+            ( 0.0,         0.0, span * 0.58, depth * 0.32, amber, 0.68),
+        ])
 
 
 def m3_shape_radius(theta: float, shape_idx: int) -> float:
-    """Canonical Material 3 Expressive morphing polygon radii."""
     if shape_idx == 0:
-        return 0.78 + 0.22 * math.cos(4.0 * theta)  # soft 4-lobe clover
+        return 0.78 + 0.22 * math.cos(4.0 * theta)
     if shape_idx == 1:
-        return 0.84 + 0.16 * math.cos(8.0 * theta)  # 8-scallop cookie
+        return 0.84 + 0.16 * math.cos(8.0 * theta)
     if shape_idx == 2:
-        return 0.80 + 0.20 * math.cos(6.0 * theta)  # 6-petal flower
-    return 0.82 + 0.18 * math.cos(3.0 * theta)      # expressive soft triangle
+        return 0.80 + 0.20 * math.cos(6.0 * theta)
+    return 0.82 + 0.18 * math.cos(3.0 * theta)
 
 
 def draw_glyph(cr, w: float, h: float, mode: str, anim_time: float, voice_level: float, rgb: dict) -> None:
@@ -174,11 +243,10 @@ def draw_glyph(cr, w: float, h: float, mode: str, anim_time: float, voice_level:
         cr.fill()
 
     elif mode == "paused":
-        # Clean rounded pause bars inside a soft tonal indigo circle
-        cr.set_source_rgba(0.38, 0.46, 1.0, 0.26)
+        cr.set_source_rgba(0.38, 0.48, 1.0, 0.28)
         cr.arc(cx, cy, 11.0, 0, 2 * math.pi)
         cr.fill()
-        cr.set_source_rgba(0.84, 0.88, 1.0, 0.98)
+        cr.set_source_rgba(0.86, 0.90, 1.0, 0.98)
         draw_rounded_rect(cr, cx - 4.4, cy - 4.8, 3.0, 9.6, 1.5)
         cr.fill()
         draw_rounded_rect(cr, cx + 1.4, cy - 4.8, 3.0, 9.6, 1.5)
@@ -245,13 +313,26 @@ def draw_glyph(cr, w: float, h: float, mode: str, anim_time: float, voice_level:
         cr.fill()
 
 
-def draw_waveform(cr, w: float, h: float, mode: str, anim_time: float, bar_values: list[float], rgb: dict) -> None:
+def draw_waveform(
+    cr,
+    w: float,
+    h: float,
+    mode: str,
+    anim_time: float,
+    bar_values: list[float],
+    rgb: dict,
+    palette_name: str = "gemini",
+    custom_colors: list[str] | None = None,
+) -> None:
+    c0, c1, c2, c3 = resolve_glow_palette(palette_name, rgb, custom_colors)
+
     if mode == "transcribing":
         mid_y = h / 2.0
         grad = cairo.LinearGradient(0, 0, w, 0)
-        grad.add_color_stop_rgba(0.0, 0.22, 0.56, 1.0, 0.92)
-        grad.add_color_stop_rgba(0.5, 0.68, 0.42, 1.0, 0.98)
-        grad.add_color_stop_rgba(1.0, 0.08, 0.92, 0.86, 0.95)
+        grad.add_color_stop_rgba(0.00, *c0, 0.94)
+        grad.add_color_stop_rgba(0.38, *c1, 0.98)
+        grad.add_color_stop_rgba(0.72, *c2, 0.96)
+        grad.add_color_stop_rgba(1.00, *c3, 0.96)
         cr.set_source(grad)
         cr.set_line_width(3.2)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
@@ -273,25 +354,37 @@ def draw_waveform(cr, w: float, h: float, mode: str, anim_time: float, bar_value
     bar_w = max(2.8, (w - gap * (n - 1)) / n)
     mid_y = h / 2.0
     max_bar_h = h - 4.0
-    p_r, p_g, p_b = _saturate(rgb["primary"], 1.35)
+
+    # Smooth horizontal spectral gradient across the waveform bars
+    grad = cairo.LinearGradient(0, 0, w, 0)
+    grad.add_color_stop_rgba(0.00, *c0, 0.95)
+    grad.add_color_stop_rgba(0.35, *c1, 0.95)
+    grad.add_color_stop_rgba(0.70, *c2, 0.98)
+    grad.add_color_stop_rgba(1.00, *c3, 0.95)
 
     for i, raw in enumerate(bar_values):
         val = max(0.06, min(1.0, raw))
         bh = max(4.0, val * max_bar_h)
         x = i * (bar_w + gap)
         y = mid_y - bh / 2.0
-
-        t = max(0.0, min(1.0, (val - 0.14) / 0.70))
-        r = 1.0 * t + p_r * (1.0 - t)
-        g = 0.28 * t + p_g * (1.0 - t)
-        b = 0.46 * t + p_b * (1.0 - t)
-        alpha = 0.48 + 0.52 * val
-        cr.set_source_rgba(r, g, b, alpha)
+        cr.save()
         draw_rounded_rect(cr, x, y, bar_w, bh, bar_w / 2.0)
-        cr.fill()
+        cr.set_source(grad)
+        cr.paint_with_alpha(0.45 + 0.55 * val)
+        cr.restore()
 
 
-def draw_volume_bar(cr, w: float, h: float, level: float, peak: float, rgb: dict) -> None:
+def draw_volume_bar(
+    cr,
+    w: float,
+    h: float,
+    level: float,
+    peak: float,
+    rgb: dict,
+    palette_name: str = "gemini",
+    custom_colors: list[str] | None = None,
+) -> None:
+    c0, c1, c2, c3 = resolve_glow_palette(palette_name, rgb, custom_colors)
     tr_r, tr_g, tr_b = rgb["surface_container_highest"]
     cr.set_source_rgba(tr_r, tr_g, tr_b, 1.0)
     draw_rounded_rect(cr, 0, 1, w, h - 2, (h - 2) / 2.0)
@@ -299,11 +392,11 @@ def draw_volume_bar(cr, w: float, h: float, level: float, peak: float, rgb: dict
 
     fill_w = max(0.0, level * w)
     if fill_w > 2.0:
-        p_r, p_g, p_b = _saturate(rgb["primary"], 1.35)
         grad = cairo.LinearGradient(0, 0, w, 0)
-        grad.add_color_stop_rgba(0.0, p_r, p_g, p_b, 0.98)
-        grad.add_color_stop_rgba(0.68, 1.0, 0.62, 0.28, 0.98)
-        grad.add_color_stop_rgba(1.0, 1.0, 0.24, 0.42, 1.0)
+        grad.add_color_stop_rgba(0.00, *c0, 0.98)
+        grad.add_color_stop_rgba(0.50, *c1, 0.98)
+        grad.add_color_stop_rgba(0.82, *c3, 0.98)
+        grad.add_color_stop_rgba(1.00, *c2, 1.00)
         cr.set_source(grad)
         draw_rounded_rect(cr, 0, 1, fill_w, h - 2, (h - 2) / 2.0)
         cr.fill()
@@ -330,7 +423,7 @@ def draw_wavy_progress(cr, w: float, h: float, frac: float, anim_time: float, mo
         cr.stroke()
 
     if split_x > 4.0:
-        ar, ag, ab = rgb["error"] if mode == "warning" else _saturate(rgb["primary"], 1.25)
+        ar, ag, ab = rgb["error"] if mode == "warning" else _saturate(rgb["primary"], 1.3)
         cr.set_source_rgba(ar, ag, ab, 0.95)
         cr.set_line_width(2.6)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)

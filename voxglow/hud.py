@@ -1,8 +1,10 @@
-"""GTK4 + gtk4-layer-shell full-width bottom-edge ambient-glow overlay HUD."""
+"""GTK4 + gtk4-layer-shell 9-position ambient-glow overlay HUD."""
 
+import argparse
 import json
 import math
 import re
+import sys
 import time
 
 import cairo
@@ -13,6 +15,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell, Pango  # noqa: E402
 
+from .config import CONFIG_PATH, VALID_PALETTES, VALID_POSITIONS, load_config
 from .physics import Spring
 from .render import (
     draw_ambient_glow,
@@ -36,21 +39,35 @@ from .streams import (
 from .theme import COLORS_CONF_PATH, build_css, load_m3_tokens
 
 NUM_BARS = 26
-OVERLAY_HEIGHT_PX = 185
+HORIZ_STRIP_HEIGHT_PX = 190
+VERT_STRIP_WIDTH_PX = 560
 
 
 class VoxglowHud(Gtk.Application):
-    """Full-width bottom-anchored Wayland overlay with vibrant horizon glow and click-through input."""
+    """9-position anchorable Wayland overlay with vibrant edge-aware multi-color glow."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        config_path: str = CONFIG_PATH,
+        position_override: str | None = None,
+        palette_override: str | None = None,
+    ):
         super().__init__(application_id="io.github.voxglow.Hud")
+        self.config_path = config_path
+        self.position_override = position_override
+        self.palette_override = palette_override
+
+        self.cfg = load_config(config_path, position_override, palette_override)
+        self.config_mtime = file_mtime(config_path)
         self.tokens, self.rgb = load_m3_tokens()
         self.colors_mtime = file_mtime(COLORS_CONF_PATH)
         self.max_duration_secs = load_max_duration_secs()
 
         self.css_provider = None
         self.win = None
+        self.overlay = None
         self.glow_area = None
+        self.wrapper = None
         self.shell = None
         self.glyph_area = None
         self.timer_label = None
@@ -81,20 +98,152 @@ class VoxglowHud(Gtk.Application):
         self.vol_spring = Spring(0.0, stiffness=250.0, damping=21.0)
         self.peak_vol = 0.0
 
-    def _reload_colors_if_changed(self) -> None:
-        mt = file_mtime(COLORS_CONF_PATH)
-        if mt > self.colors_mtime and self.css_provider is not None:
-            self.colors_mtime = mt
+    def _reload_runtime_configs(self) -> None:
+        mt_colors = file_mtime(COLORS_CONF_PATH)
+        if mt_colors > self.colors_mtime and self.css_provider is not None:
+            self.colors_mtime = mt_colors
             self.tokens, self.rgb = load_m3_tokens()
             self.css_provider.load_from_string(build_css(self.tokens, self.rgb))
 
+        mt_cfg = file_mtime(self.config_path)
+        if mt_cfg > self.config_mtime:
+            self.config_mtime = mt_cfg
+            old_pos = self.cfg.position
+            self.cfg = load_config(self.config_path, self.position_override, self.palette_override)
+            if self.win is not None and self.cfg.position != old_pos:
+                self._apply_position_layout()
+
     def _apply_click_through(self, *_args) -> None:
-        """Make the entire full-width overlay surface 100% click-through on Wayland."""
         if self.win is None:
             return
         surface = self.win.get_surface()
         if surface is not None:
             surface.set_input_region(cairo.Region())
+
+    def _apply_position_layout(self) -> None:
+        """Configure Wayland layer-shell anchors and pill alignment for all 9 positions."""
+        pos = self.cfg.position
+        em = self.cfg.edge_margin_px
+        sm = self.cfg.side_margin_px
+
+        # Reset all 4 edge anchors and margins first
+        for edge in (
+            Gtk4LayerShell.Edge.TOP,
+            Gtk4LayerShell.Edge.BOTTOM,
+            Gtk4LayerShell.Edge.LEFT,
+            Gtk4LayerShell.Edge.RIGHT,
+        ):
+            Gtk4LayerShell.set_anchor(self.win, edge, False)
+            Gtk4LayerShell.set_margin(self.win, edge, 0)
+
+        self.wrapper.set_margin_top(0)
+        self.wrapper.set_margin_bottom(0)
+        self.wrapper.set_margin_start(0)
+        self.wrapper.set_margin_end(0)
+
+        if pos.startswith("bottom"):
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, True)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.RIGHT, True)
+            self.overlay.set_size_request(-1, HORIZ_STRIP_HEIGHT_PX)
+            self.glow_area.set_content_width(0)
+            self.glow_area.set_content_height(HORIZ_STRIP_HEIGHT_PX)
+            self.win.set_default_size(-1, HORIZ_STRIP_HEIGHT_PX)
+            self.wrapper.set_valign(Gtk.Align.END)
+            self.wrapper.set_margin_bottom(em)
+            if pos == "bottom-left":
+                self.wrapper.set_halign(Gtk.Align.START)
+                self.wrapper.set_margin_start(sm)
+            elif pos == "bottom-right":
+                self.wrapper.set_halign(Gtk.Align.END)
+                self.wrapper.set_margin_end(sm)
+            else:
+                self.wrapper.set_halign(Gtk.Align.CENTER)
+
+        elif pos.startswith("top"):
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.TOP, True)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.RIGHT, True)
+            self.overlay.set_size_request(-1, HORIZ_STRIP_HEIGHT_PX)
+            self.glow_area.set_content_width(0)
+            self.glow_area.set_content_height(HORIZ_STRIP_HEIGHT_PX)
+            self.win.set_default_size(-1, HORIZ_STRIP_HEIGHT_PX)
+            self.wrapper.set_valign(Gtk.Align.START)
+            self.wrapper.set_margin_top(em)
+            if pos == "top-left":
+                self.wrapper.set_halign(Gtk.Align.START)
+                self.wrapper.set_margin_start(sm)
+            elif pos == "top-right":
+                self.wrapper.set_halign(Gtk.Align.END)
+                self.wrapper.set_margin_end(sm)
+            else:
+                self.wrapper.set_halign(Gtk.Align.CENTER)
+
+        elif pos == "center-left":
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.TOP, True)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, True)
+            self.overlay.set_size_request(VERT_STRIP_WIDTH_PX, -1)
+            self.glow_area.set_content_width(VERT_STRIP_WIDTH_PX)
+            self.glow_area.set_content_height(0)
+            self.win.set_default_size(VERT_STRIP_WIDTH_PX, -1)
+            self.wrapper.set_halign(Gtk.Align.START)
+            self.wrapper.set_valign(Gtk.Align.CENTER)
+            self.wrapper.set_margin_start(em)
+
+        elif pos == "center-right":
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.RIGHT, True)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.TOP, True)
+            Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, True)
+            self.overlay.set_size_request(VERT_STRIP_WIDTH_PX, -1)
+            self.glow_area.set_content_width(VERT_STRIP_WIDTH_PX)
+            self.glow_area.set_content_height(0)
+            self.win.set_default_size(VERT_STRIP_WIDTH_PX, -1)
+            self.wrapper.set_halign(Gtk.Align.END)
+            self.wrapper.set_valign(Gtk.Align.CENTER)
+            self.wrapper.set_margin_end(em)
+
+        else:  # "center"
+            for edge in (
+                Gtk4LayerShell.Edge.TOP,
+                Gtk4LayerShell.Edge.BOTTOM,
+                Gtk4LayerShell.Edge.LEFT,
+                Gtk4LayerShell.Edge.RIGHT,
+            ):
+                Gtk4LayerShell.set_anchor(self.win, edge, True)
+            self.overlay.set_size_request(-1, -1)
+            self.glow_area.set_content_width(0)
+            self.glow_area.set_content_height(0)
+            self.win.set_default_size(-1, -1)
+            self.wrapper.set_halign(Gtk.Align.CENTER)
+            self.wrapper.set_valign(Gtk.Align.CENTER)
+
+    def _pill_center(self, canvas_w: float, canvas_h: float) -> tuple[float, float, float, float]:
+        pw = float(self.shell.get_width() or 420)
+        ph = float(self.shell.get_height() or 52)
+        ok, rect = self.shell.compute_bounds(self.glow_area)
+        if ok and rect.get_width() > 1:
+            return (
+                rect.get_x() + rect.get_width() / 2.0,
+                rect.get_y() + rect.get_height() / 2.0,
+                rect.get_width(),
+                rect.get_height(),
+            )
+        # Fallback before first allocation
+        pos = self.cfg.position
+        sm = self.cfg.side_margin_px
+        em = self.cfg.edge_margin_px
+        cx = canvas_w / 2.0
+        if pos.endswith("-left"):
+            cx = sm + pw / 2.0
+        elif pos.endswith("-right"):
+            cx = canvas_w - sm - pw / 2.0
+        cy = canvas_h / 2.0
+        if pos.startswith("bottom"):
+            cy = canvas_h - em - ph / 2.0
+        elif pos.startswith("top"):
+            cy = em + ph / 2.0
+        return cx, cy, pw, ph
 
     def do_activate(self) -> None:
         self.css_provider = Gtk.CssProvider()
@@ -107,41 +256,26 @@ class VoxglowHud(Gtk.Application):
 
         self.win = Gtk.ApplicationWindow(application=self)
         self.win.set_decorated(False)
-        # Resizable must be True so Wayland/Hyprland stretches LEFT+RIGHT anchors to full monitor width
         self.win.set_resizable(True)
-        self.win.set_default_size(-1, OVERLAY_HEIGHT_PX)
         self.win.set_focusable(False)
         self.win.connect("map", self._apply_click_through)
         self.win.connect("realize", self._apply_click_through)
 
-        # Anchor flush to the bottom edge across the full monitor width so the glow
-        # radiates naturally upward from the bottom of the screen with zero hard edges.
         Gtk4LayerShell.init_for_window(self.win)
         Gtk4LayerShell.set_namespace(self.win, "voxtype-hud")
         Gtk4LayerShell.set_layer(self.win, Gtk4LayerShell.Layer.OVERLAY)
-        Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.BOTTOM, True)
-        Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.LEFT, True)
-        Gtk4LayerShell.set_anchor(self.win, Gtk4LayerShell.Edge.RIGHT, True)
-        Gtk4LayerShell.set_margin(self.win, Gtk4LayerShell.Edge.BOTTOM, 0)
         Gtk4LayerShell.set_keyboard_mode(self.win, Gtk4LayerShell.KeyboardMode.NONE)
         Gtk4LayerShell.set_exclusive_zone(self.win, -1)
 
-        overlay = Gtk.Overlay()
-        overlay.set_size_request(-1, OVERLAY_HEIGHT_PX)
+        self.overlay = Gtk.Overlay()
 
         self.glow_area = Gtk.DrawingArea()
         self.glow_area.set_hexpand(True)
         self.glow_area.set_vexpand(True)
-        self.glow_area.set_content_height(OVERLAY_HEIGHT_PX)
         self.glow_area.set_draw_func(self._on_draw_glow)
-        overlay.set_child(self.glow_area)
+        self.overlay.set_child(self.glow_area)
 
-        # Floating pill centered horizontally near the bottom, rising above the horizon glow
-        wrapper = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        wrapper.set_halign(Gtk.Align.CENTER)
-        wrapper.set_valign(Gtk.Align.END)
-        wrapper.set_margin_bottom(26)
-
+        self.wrapper = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.shell.add_css_class("hud-shell")
 
@@ -216,11 +350,13 @@ class VoxglowHud(Gtk.Application):
         self.shell.append(self.warn_label)
         self.shell.append(self.progress_area)
 
-        wrapper.append(self.shell)
-        overlay.add_overlay(wrapper)
-        overlay.set_clip_overlay(wrapper, False)
+        self.wrapper.append(self.shell)
+        self.overlay.add_overlay(self.wrapper)
+        self.overlay.set_clip_overlay(self.wrapper, False)
 
-        self.win.set_child(overlay)
+        self._apply_position_layout()
+
+        self.win.set_child(self.overlay)
         self.win.set_opacity(0.0)
         self.win.set_visible(False)
 
@@ -320,7 +456,7 @@ class VoxglowHud(Gtk.Application):
         prev = self.daemon_state
         self.daemon_state = new_state
         now = time.monotonic()
-        self._reload_colors_if_changed()
+        self._reload_runtime_configs()
 
         if new_state == "recording":
             resuming = (self.display_mode == "paused") or bool(read_text_file(PAUSE_BUFFER_PATH))
@@ -387,7 +523,7 @@ class VoxglowHud(Gtk.Application):
                 if text:
                     self.display_mode = "done"
                     self.mode_started_at = now
-                    self.auto_hide_duration = 4.0
+                    self.auto_hide_duration = self.cfg.auto_hide_secs
                     self._set_mode_css("done")
                     self.timer_label.set_visible(False)
                     self.status_label.set_text("Dictated")
@@ -418,7 +554,6 @@ class VoxglowHud(Gtk.Application):
 
         self._poll_routed_notice()
 
-        # Sync paused buffer preview if updated asynchronously right after pausing
         if self.display_mode == "paused":
             if not is_paused() and self.daemon_state == "idle":
                 self.accumulated_secs = 0.0
@@ -498,7 +633,7 @@ class VoxglowHud(Gtk.Application):
         return True
 
     def _on_draw_glow(self, _area, cr, w, h):
-        pill_w = float(self.shell.get_width() or 420)
+        pcx, pcy, pw, ph = self._pill_center(w, h)
         draw_ambient_glow(
             cr,
             w,
@@ -507,7 +642,14 @@ class VoxglowHud(Gtk.Application):
             self.anim_time,
             self.vol_spring.value,
             self.rgb,
-            pill_width=pill_w,
+            position=self.cfg.position,
+            palette_name=self.cfg.palette,
+            custom_colors=self.cfg.custom_colors,
+            intensity=self.cfg.glow_intensity,
+            pill_width=pw,
+            pill_height=ph,
+            pill_cx=pcx,
+            pill_cy=pcy,
         )
 
     def _on_draw_glyph(self, _area, cr, w, h):
@@ -522,10 +664,21 @@ class VoxglowHud(Gtk.Application):
             self.anim_time,
             [sp.value for sp in self.bar_springs],
             self.rgb,
+            palette_name=self.cfg.palette,
+            custom_colors=self.cfg.custom_colors,
         )
 
     def _on_draw_volume(self, _area, cr, w, h):
-        draw_volume_bar(cr, w, h, self.vol_spring.value, self.peak_vol, self.rgb)
+        draw_volume_bar(
+            cr,
+            w,
+            h,
+            self.vol_spring.value,
+            self.peak_vol,
+            self.rgb,
+            palette_name=self.cfg.palette,
+            custom_colors=self.cfg.custom_colors,
+        )
 
     def _on_draw_progress(self, _area, cr, w, h):
         if self.auto_hide_duration <= 0:
@@ -534,6 +687,19 @@ class VoxglowHud(Gtk.Application):
         draw_wavy_progress(cr, w, h, frac, self.anim_time, self.display_mode, self.rgb)
 
 
-def main() -> int:
-    app = VoxglowHud()
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="voxglow",
+        description="Ambient-glow Wayland overlay HUD for Voxtype.",
+    )
+    parser.add_argument("--config", default=CONFIG_PATH, help="Path to voxglow config.toml")
+    parser.add_argument("--position", choices=VALID_POSITIONS, help="Anchor position on screen")
+    parser.add_argument("--palette", choices=VALID_PALETTES, help="Glow color palette")
+    args = parser.parse_args(argv)
+
+    app = VoxglowHud(
+        config_path=args.config,
+        position_override=args.position,
+        palette_override=args.palette,
+    )
     return app.run(None)
