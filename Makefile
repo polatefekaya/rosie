@@ -71,6 +71,7 @@ SRCS := src/main.c \
         src/state.c \
         src/theme.c \
         src/physics.c \
+        src/caption.c \
         src/render.c \
         src/hud.c \
         src/compositor/compositor.c \

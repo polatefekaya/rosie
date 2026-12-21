@@ -31,14 +31,6 @@ typedef struct {
     double anim_time;
     double voice_level;
     VoxDisplayMode mode;
-
-    /* Floating caption bounds (relative to glow_area) for painting the soft readability shadow. */
-    bool   caption_visible;
-    double caption_cx;
-    double caption_cy;
-    double caption_w;
-    double caption_h;
-    double caption_alpha;
 } VoxGlowFrame;
 
 /* Resolve the active 3-color luminous spectrum for the configured palette. */

@@ -1,16 +1,16 @@
 /* Local whisper.cpp live-caption preview backend (PREVIEW_BACKEND=whispercpp).
  *
- * Streaming stability architecture (Phrase-Commit + Strict Longest-Common-Prefix):
- *  - Whisper is non-causal: re-decoding a long sliding window causes earlier words to jump.
- *  - Instead, we separate IMMUTABLE `committed[]` words from the short active phrase `pcm_buf`:
- *      1. When you take a brief breath pause (>= 380 ms below noise_gate_db), the active phrase
- *         is finalized once into `committed[]` and `pcm_buf` resets to 0. Committed words are
- *         carved in stone — Whisper never re-decodes them, so the start and middle NEVER flicker.
- *      2. Within an active phrase (usually 1-4 seconds -> ~25ms on Vulkan0!), only words that
- *         agree across consecutive passes keep their locked vocal envelope; no shifted index
- *         interleaving ever occurs.
- *      3. Dramatic volume-expressive sizing (11.5pt..20.5pt, weight 400..700) is stamped ONCE
- *         from the live PipeWire PCM envelope when each word first arrives, then locked forever.
+ * Streaming stability + real vocal energy architecture:
+ *  - Separates IMMUTABLE `committed[]` words from the short active phrase `pcm_buf`:
+ *      1. Only commits a phrase on a TRUE breath pause (>= 750 ms below noise_gate_db)
+ *         or when the 9-second phrase cap is reached — never mid-word on consonant gaps.
+ *      2. Within the active phrase, maps each word to its proportional slice of the ACTUAL
+ *         spoken speech span [first_speech .. last_speech] (ignoring trailing silence!),
+ *         blending RMS + peak dB across [noise_gate_db .. -1.5 dB] so whispers stay tiny,
+ *         normal speech sits in the middle, and yelling hits 1.0 (38px extra-bold!).
+ *      3. Locks each confirmed prefix word's text and vocal envelope via strict LCP so
+ *         earlier words NEVER flicker, then writes structured JSON (`live_preview.json`)
+ *         for the 60 FPS PangoCairo spring caption renderer.
  */
 #include "preview.h"
 
@@ -18,21 +18,21 @@
 
 #include <ggml-backend.h>
 #include <glib.h>
+#include <json-glib/json-glib.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <whisper.h>
 
-/* Max single uninterrupted phrase before soft-commit (~8 seconds @ 16 kHz = 512 KB). */
-#define PHRASE_MAX_SAMPLES    (VOX_AUDIO_SAMPLE_RATE * 8)
-/* Need at least 0.40s of speech before the first partial decode of a phrase. */
-#define PHRASE_MIN_SAMPLES    (VOX_AUDIO_SAMPLE_RATE * 40 / 100)
-/* Minimum fresh samples (~0.20s) before decoding again. */
-#define PHRASE_MIN_DELTA      (VOX_AUDIO_SAMPLE_RATE / 5)
-/* Silence duration (~380 ms) that finalizes & locks the active phrase into committed[]. */
-#define PAUSE_COMMIT_SAMPLES  (VOX_AUDIO_SAMPLE_RATE * 38 / 100)
+#define PHRASE_MAX_SAMPLES    (VOX_AUDIO_SAMPLE_RATE * 9)
+#define PHRASE_MIN_SAMPLES    (VOX_AUDIO_SAMPLE_RATE * 45 / 100)
+#define PHRASE_MIN_DELTA      (VOX_AUDIO_SAMPLE_RATE / 4)
+/* True breath pause (750 ms) — never chops mid-word on normal syllable/consonant gaps! */
+#define PAUSE_COMMIT_SAMPLES  (VOX_AUDIO_SAMPLE_RATE * 75 / 100)
 #define PREVIEW_NO_SPEECH_MAX 0.50f
+/* Wide dynamic ceiling (-1.5 dB) so shouting/yelling reaches full 1.0 dramatic scale. */
+#define YELL_CEILING_DB       (-1.5)
 
 typedef struct {
     char *text;
@@ -72,7 +72,6 @@ struct VoxPreviewEngine {
     GCond                   wake_cond;
     atomic_bool             active;
 
-    /* Active phrase PCM buffer (reset cleanly to 0 on every breath/pause commit!). */
     float                  *pcm_buf;
     size_t                  pcm_len;
     size_t                  silence_tail_samples;
@@ -80,17 +79,15 @@ struct VoxPreviewEngine {
     uint64_t                phrase_total_samples;
     uint64_t                last_inferred_total;
 
-    /* Per-session snapshot copied from config & paths on start() */
     char                   *model_path;
     char                   *output_path;
-    char                   *markup_path;
+    char                   *json_path;
     char                   *language;
     VoxExpressiveMode       expressive;
     int                     interval_ms;
     int                     threads;
     bool                    use_gpu;
     double                  gate_db;
-    double                  ceil_db;
     double                  gain;
     float                   min_rms;
     float                   min_peak;
@@ -131,19 +128,20 @@ static float compute_audio_stats(const float *buf, size_t n, float *peak_out) {
     return (float)sqrt(sum / (double)n);
 }
 
-static float slice_norm_u(
-    const float *buf,
-    size_t       n,
-    double       gate_db,
-    double       ceil_db,
-    double       gain
-) {
+/* Measure perceptual loudness [0.0..1.0] of an audio slice, blending RMS and peak dB
+ * across [gate_db .. -1.5 dB] so soft whispers (~0.1), normal speech (~0.45), and
+ * loud yelling (~1.0) separate cleanly across the full dynamic range.
+ */
+static float measure_slice_u(const float *buf, size_t n, double gate_db, double gain) {
     if (!buf || n == 0) return 0.42f;
     float peak = 0.0f;
     float rms  = compute_audio_stats(buf, n, &peak);
-    double db  = 20.0 * log10((double)rms + 1e-6);
-    double span = fmax(6.0, ceil_db - gate_db);
-    return (float)CLAMP(((db - gate_db) / span) * gain, 0.0, 1.0);
+    double rms_db  = 20.0 * log10((double)rms  + 1e-6);
+    double peak_db = 20.0 * log10((double)peak + 1e-6);
+    /* Blend 60% RMS + 40% peak so explosive emphasis/yelling registers sharply. */
+    double eff_db  = 0.60 * rms_db + 0.40 * (peak_db - 4.0);
+    double span    = fmax(12.0, YELL_CEILING_DB - gate_db);
+    return (float)CLAMP(((eff_db - gate_db) / span) * gain, 0.0, 1.0);
 }
 
 /* Audio capture thread callback: appends into active phrase buffer & tracks silence tail. */
@@ -157,8 +155,7 @@ static void on_audio_samples(const float *samples, size_t count, void *userdata)
 
     g_mutex_lock(&e->pcm_lock);
     if (!e->phrase_has_speech && !is_speech) {
-        /* Drop leading silence before speech starts so Whisper gets crisp speech from sample 0. */
-        size_t keep = MIN(count, (size_t)(VOX_AUDIO_SAMPLE_RATE / 8)); /* keep 125ms pre-roll */
+        size_t keep = MIN(count, (size_t)(VOX_AUDIO_SAMPLE_RATE / 8));
         memcpy(e->pcm_buf, samples + (count - keep), keep * sizeof(float));
         e->pcm_len = keep;
         g_mutex_unlock(&e->pcm_lock);
@@ -172,7 +169,7 @@ static void on_audio_samples(const float *samples, size_t count, void *userdata)
         e->silence_tail_samples += count;
     }
 
-    size_t space = (e->pcm_len < PHRASE_MAX_SAMPLES) ? (PHRASE_MAX_SAMPLES - e->pcm_len) : 0;
+    size_t space   = (e->pcm_len < PHRASE_MAX_SAMPLES) ? (PHRASE_MAX_SAMPLES - e->pcm_len) : 0;
     size_t to_copy = MIN(count, space);
     if (to_copy > 0) {
         memcpy(e->pcm_buf + e->pcm_len, samples, to_copy * sizeof(float));
@@ -310,15 +307,46 @@ static char *run_whisper_phrase(VoxPreviewEngine *e, const float *pcm, size_t n,
     return g_string_free(g_steal_pointer(&fresh), FALSE);
 }
 
-/* Update ONLY the short active phrase using strict Longest-Common-Prefix matching.
- * Words matching the previous pass keep their exact locked vocal envelope; brand-new
- * words get their vocal envelope stamped ONCE from the live PipeWire PCM slice.
+/* Locate the active speech boundaries [start_out, end_out] inside snapshot[] using 50ms frames,
+ * so word loudness maps onto ACTUAL spoken audio rather than leading/trailing silence!
+ */
+static void find_speech_span(
+    const float *pcm,
+    size_t       n,
+    float        min_rms,
+    size_t      *start_out,
+    size_t      *end_out
+) {
+    const size_t frame = VOX_AUDIO_SAMPLE_RATE / 20; /* 50 ms = 800 samples */
+    size_t first = n;
+    size_t last  = 0;
+
+    for (size_t pos = 0; pos + frame <= n; pos += frame) {
+        float pk = 0.0f;
+        float r  = compute_audio_stats(pcm + pos, frame, &pk);
+        if (r >= min_rms * 0.7f) {
+            if (first == n) first = pos;
+            last = pos + frame;
+        }
+    }
+    if (first >= last) {
+        *start_out = 0;
+        *end_out   = n;
+    } else {
+        *start_out = first;
+        *end_out   = last;
+    }
+}
+
+/* Reconcile fresh Whisper words against prev_phrase via strict LCP.
+ * Unchanged prefix words keep their locked vocal envelope; brand-new words sample their
+ * exact proportional slice of the phrase's 50ms speech-energy timeline!
  */
 static GPtrArray *build_active_phrase_words(
     const GPtrArray        *prev_phrase,
     const char             *fresh_text,
-    const float            *recent_pcm,
-    size_t                  recent_n,
+    const float            *snapshot,
+    size_t                  snap_len,
     const VoxPreviewEngine *e
 ) {
     GPtrArray *next = g_ptr_array_new_with_free_func(styled_word_free);
@@ -331,7 +359,6 @@ static GPtrArray *build_active_phrase_words(
     }
     if (tokens->len == 0) return next;
 
-    /* Compute strict Longest Common Prefix with prev_phrase (stops at first mismatch!). */
     guint lcp = 0;
     guint limit = prev_phrase ? MIN(prev_phrase->len, tokens->len) : 0;
     while (lcp < limit) {
@@ -342,102 +369,92 @@ static GPtrArray *build_active_phrase_words(
         lcp++;
     }
 
-    /* Keep LCP words verbatim with their ORIGINAL locked loudness (zero jitter!). */
     for (guint i = 0; i < lcp; i++) {
-        const StyledWord *pw = (const StyledWord *)g_ptr_array_index(prev_phrase, i);
-        g_ptr_array_add(next, styled_word_clone(pw));
+        g_ptr_array_add(next, styled_word_clone(g_ptr_array_index(prev_phrase, i)));
     }
 
-    /* Stamp vocal intensity ONCE for the newly arrived tail words from recent PCM. */
-    size_t third = recent_n / 3;
-    float u0 = slice_norm_u(recent_pcm,             third > 0 ? third : recent_n, e->gate_db, e->ceil_db, e->gain);
-    float u1 = slice_norm_u(recent_pcm + third,     third > 0 ? third : recent_n, e->gate_db, e->ceil_db, e->gain);
-    float u2 = slice_norm_u(recent_pcm + third * 2, recent_n - third * 2,         e->gate_db, e->ceil_db, e->gain);
-    float u_max = fmaxf(u0, fmaxf(u1, u2));
+    /* Map new words proportionally across the ACTUAL spoken span [sp0..sp1] (zero silence lag!). */
+    size_t sp0 = 0, sp1 = snap_len;
+    find_speech_span(snapshot, snap_len, e->min_rms, &sp0, &sp1);
+    size_t sp_len = (sp1 > sp0) ? (sp1 - sp0) : 1;
 
-    guint new_n = tokens->len - lcp;
-    for (guint k = 0; k < new_n; k++) {
-        const char *nt = (const char *)g_ptr_array_index(tokens, lcp + k);
-        float frac = (new_n > 1) ? ((float)k / (float)(new_n - 1)) : 0.5f;
-        float base_u = (frac < 0.5f)
-            ? (u0 + (u1 - u0) * (frac * 2.0f))
-            : (u1 + (u2 - u1) * ((frac - 0.5f) * 2.0f));
-        float peak_u = CLAMP(0.50f * base_u + 0.50f * u_max, 0.0f, 1.0f);
-
-        StyledWord *sw = g_new0(StyledWord, 1);
-        sw->text    = g_strdup(nt);
-        sw->norm    = normalize_word_key(nt);
-        sw->u_start = CLAMP(base_u * 0.80f, 0.0f, 1.0f);
-        sw->u_peak  = peak_u;
-        sw->u_end   = CLAMP(base_u * 0.86f, 0.0f, 1.0f);
-        g_ptr_array_add(next, sw);
+    /* Weight each word's slice by its character count so longer words span more audio time. */
+    size_t total_chars = 0;
+    for (guint i = 0; i < tokens->len; i++) {
+        total_chars += (size_t)MAX(1L, g_utf8_strlen((const char *)g_ptr_array_index(tokens, i), -1));
     }
+
+    size_t char_cursor = 0;
+    for (guint i = 0; i < tokens->len; i++) {
+        const char *nt = (const char *)g_ptr_array_index(tokens, i);
+        size_t wchars = (size_t)MAX(1L, g_utf8_strlen(nt, -1));
+
+        if (i >= lcp) {
+            size_t s0 = sp0 + (sp_len * char_cursor) / total_chars;
+            size_t s1 = sp0 + (sp_len * (char_cursor + wchars)) / total_chars;
+            if (s1 <= s0 + 160) {
+                s1 = MIN(sp1, s0 + 800);
+            }
+            size_t wlen  = (s1 > s0) ? (s1 - s0) : 1;
+            size_t third = wlen / 3;
+
+            float u0 = measure_slice_u(snapshot + s0,             third > 0 ? third : wlen, e->gate_db, e->gain);
+            float u1 = measure_slice_u(snapshot + s0 + third,     third > 0 ? third : wlen, e->gate_db, e->gain);
+            float u2 = measure_slice_u(snapshot + s0 + third * 2, wlen - third * 2,         e->gate_db, e->gain);
+            float u_pk = fmaxf(u0, fmaxf(u1, u2));
+
+            StyledWord *sw = g_new0(StyledWord, 1);
+            sw->text    = g_strdup(nt);
+            sw->norm    = normalize_word_key(nt);
+            sw->u_start = u0;
+            sw->u_peak  = u_pk;
+            sw->u_end   = u2;
+            g_ptr_array_add(next, sw);
+        }
+        char_cursor += wchars;
+    }
+
     return next;
 }
 
-static void render_word_list(
-    const GPtrArray   *committed,
-    const GPtrArray   *active_phrase,
-    VoxExpressiveMode  mode,
-    GString           *plain_out,
-    GString           *markup_out
+/* Serialize committed[] + active_phrase[] to both plain UTF-8 and structured JSON. */
+static void serialize_preview(
+    const GPtrArray *committed,
+    const GPtrArray *active_phrase,
+    GString         *plain_out,
+    char           **json_out
 ) {
-    /* Combine immutable committed[] + short active_phrase[], showing newest ~18 words. */
     guint total = committed->len + (active_phrase ? active_phrase->len : 0);
-    guint start = (total > 18) ? (total - 18) : 0;
+    guint start = (total > 26) ? (total - 26) : 0;
+
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_array(b);
 
     for (guint idx = start; idx < total; idx++) {
         const StyledWord *w = (idx < committed->len)
             ? (const StyledWord *)g_ptr_array_index(committed, idx)
             : (const StyledWord *)g_ptr_array_index(active_phrase, idx - committed->len);
 
-        if (idx > start) {
-            g_string_append_c(plain_out, ' ');
-            if (mode != VOX_EXPR_OFF) g_string_append_c(markup_out, ' ');
-        }
+        if (idx > start) g_string_append_c(plain_out, ' ');
         g_string_append(plain_out, w->text);
-        if (mode == VOX_EXPR_OFF) continue;
 
-        /* Expressive scale: 11.5pt (soft whisper) .. 15pt (normal) .. 20.5pt (bold emphasis). */
-        if (mode == VOX_EXPR_WORD) {
-            float u = w->u_peak;
-            double pt = 11.5 + 9.0 * pow((double)u, 0.85);
-            int size_pango = ((int)lrint(pt * 2.0)) * 512;
-            int weight = (u >= 0.80f) ? 700 : ((u >= 0.55f) ? 600 : ((u >= 0.25f) ? 500 : 400));
-            g_autofree char *esc = g_markup_escape_text(w->text, -1);
-            g_string_append_printf(markup_out, "<span size=\"%d\" weight=\"%d\">%s</span>",
-                                   size_pango, weight, esc);
-        } else {
-            long nchars = g_utf8_strlen(w->text, -1);
-            if (nchars <= 0) continue;
-
-            int cur_size = -1;
-            int cur_weight = -1;
-            long ci = 0;
-            for (const char *p = w->text; *p; p = g_utf8_next_char(p), ci++) {
-                const char *next = g_utf8_next_char(p);
-                double t = (nchars > 1) ? ((double)ci / (double)(nchars - 1)) : 0.5;
-                double arch = sin(t * G_PI);
-                double edge = w->u_start * (1.0 - t) + w->u_end * t;
-                double u = CLAMP(edge * (1.0 - 0.60 * arch) + w->u_peak * (0.60 * arch), 0.0, 1.0);
-
-                double pt = 11.5 + 9.0 * pow(u, 0.85);
-                int size_pango = ((int)lrint(pt * 2.0)) * 512;
-                int weight = (u >= 0.80f) ? 700 : ((u >= 0.55f) ? 600 : ((u >= 0.25f) ? 500 : 400));
-
-                if (size_pango != cur_size || weight != cur_weight) {
-                    if (cur_size != -1) g_string_append(markup_out, "</span>");
-                    g_string_append_printf(markup_out, "<span size=\"%d\" weight=\"%d\">",
-                                           size_pango, weight);
-                    cur_size = size_pango;
-                    cur_weight = weight;
-                }
-                g_autofree char *esc = g_markup_escape_text(p, (gssize)(next - p));
-                g_string_append(markup_out, esc);
-            }
-            if (cur_size != -1) g_string_append(markup_out, "</span>");
-        }
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "t");
+        json_builder_add_string_value(b, w->text);
+        json_builder_set_member_name(b, "a");
+        json_builder_add_double_value(b, (double)w->u_start);
+        json_builder_set_member_name(b, "p");
+        json_builder_add_double_value(b, (double)w->u_peak);
+        json_builder_set_member_name(b, "b");
+        json_builder_add_double_value(b, (double)w->u_end);
+        json_builder_end_object(b);
     }
+    json_builder_end_array(b);
+
+    g_autoptr(JsonNode) root = json_builder_get_root(b);
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    json_generator_set_root(gen, root);
+    *json_out = json_generator_to_data(gen, NULL);
 }
 
 static gpointer preview_worker_thread(gpointer arg) {
@@ -461,21 +478,16 @@ static gpointer preview_worker_thread(gpointer arg) {
 
         if (!atomic_load(&e->active)) break;
 
-        size_t   n = 0;
-        uint64_t delta = 0;
-        bool     should_commit_phrase = false;
+        size_t n = 0;
+        bool   should_commit_phrase = false;
 
         g_mutex_lock(&e->pcm_lock);
         bool pause_reached = e->phrase_has_speech && (e->silence_tail_samples >= PAUSE_COMMIT_SAMPLES);
         bool buf_full      = e->phrase_has_speech && (e->pcm_len >= PHRASE_MAX_SAMPLES);
 
         if (pause_reached || buf_full) {
-            /* Finalize this phrase once, then reset pcm_buf to 0 so earlier words NEVER change! */
             n = e->pcm_len;
             if (n > 0) memcpy(snapshot, e->pcm_buf, n * sizeof(float));
-            delta = (e->phrase_total_samples > e->last_inferred_total)
-                ? (e->phrase_total_samples - e->last_inferred_total)
-                : (uint64_t)n;
             e->pcm_len              = 0;
             e->silence_tail_samples = 0;
             e->phrase_has_speech    = false;
@@ -486,7 +498,6 @@ static gpointer preview_worker_thread(gpointer arg) {
                    e->pcm_len >= PHRASE_MIN_SAMPLES &&
                    e->phrase_total_samples >= e->last_inferred_total + PHRASE_MIN_DELTA) {
             n = e->pcm_len;
-            delta = e->phrase_total_samples - e->last_inferred_total;
             memcpy(snapshot, e->pcm_buf, n * sizeof(float));
             e->last_inferred_total = e->phrase_total_samples;
         }
@@ -506,32 +517,30 @@ static gpointer preview_worker_thread(gpointer arg) {
         if (!atomic_load(&e->active)) break;
 
         if (fresh) {
-            size_t tail_n = (size_t)MIN((uint64_t)n, MAX(delta, (uint64_t)(VOX_AUDIO_SAMPLE_RATE / 2)));
             GPtrArray *next_phrase = build_active_phrase_words(
-                active_phrase, fresh, snapshot + (n - tail_n), tail_n, e
+                active_phrase, fresh, snapshot, n, e
             );
             g_ptr_array_unref(active_phrase);
             active_phrase = next_phrase;
         }
 
         if (should_commit_phrase && active_phrase->len > 0) {
-            /* Permanently lock every word from this completed breath/phrase into committed[]! */
             for (guint i = 0; i < active_phrase->len; i++) {
                 g_ptr_array_add(committed, styled_word_clone(g_ptr_array_index(active_phrase, i)));
             }
             g_ptr_array_set_size(active_phrase, 0);
         }
 
-        g_autoptr(GString) plain  = g_string_new(NULL);
-        g_autoptr(GString) markup = g_string_new(NULL);
-        render_word_list(committed, active_phrase, e->expressive, plain, markup);
+        g_autoptr(GString) plain = g_string_new(NULL);
+        g_autofree char   *json  = NULL;
+        serialize_preview(committed, active_phrase, plain, &json);
 
         if (plain->len > 0 && g_strcmp0(plain->str, last_written) != 0 && atomic_load(&e->active)) {
             g_free(last_written);
             last_written = g_strdup(plain->str);
             vox_write_atomic(e->output_path, plain->str);
-            if (e->expressive != VOX_EXPR_OFF && markup->len > 0 && e->markup_path) {
-                vox_write_atomic(e->markup_path, markup->str);
+            if (json && e->json_path) {
+                vox_write_atomic(e->json_path, json);
             }
         }
     }
@@ -580,21 +589,20 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
 
     g_free(e->model_path);
     g_free(e->output_path);
-    g_free(e->markup_path);
+    g_free(e->json_path);
     g_free(e->language);
-    e->model_path     = g_steal_pointer(&mpath);
-    e->output_path    = g_strdup(paths->live_preview);
-    e->markup_path    = g_strdup(paths->live_preview_markup);
-    e->language       = g_strdup(cfg->preview_language ? cfg->preview_language : "auto");
-    e->expressive     = cfg->preview_expressive;
-    e->interval_ms    = cfg->preview_interval_ms;
-    e->threads        = cfg->preview_threads;
-    e->use_gpu        = cfg->preview_use_gpu;
-    e->gate_db        = cfg->audio_noise_gate_db;
-    e->ceil_db        = cfg->audio_ceiling_db;
-    e->gain           = cfg->audio_gain;
-    e->min_rms        = (float)pow(10.0, cfg->audio_noise_gate_db / 20.0);
-    e->min_peak       = fmaxf(e->min_rms * 3.0f, 0.03f);
+    e->model_path  = g_steal_pointer(&mpath);
+    e->output_path = g_strdup(paths->live_preview);
+    e->json_path   = g_strdup(paths->live_preview_json);
+    e->language    = g_strdup(cfg->preview_language ? cfg->preview_language : "auto");
+    e->expressive  = cfg->preview_expressive;
+    e->interval_ms = cfg->preview_interval_ms;
+    e->threads     = cfg->preview_threads;
+    e->use_gpu     = cfg->preview_use_gpu;
+    e->gate_db     = cfg->audio_noise_gate_db;
+    e->gain        = cfg->audio_gain;
+    e->min_rms     = (float)pow(10.0, cfg->audio_noise_gate_db / 20.0);
+    e->min_peak    = fmaxf(e->min_rms * 2.8f, 0.03f);
 
     g_mutex_lock(&e->pcm_lock);
     e->pcm_len              = 0;
@@ -624,7 +632,7 @@ static void whispercpp_destroy(VoxPreviewEngine *e) {
     g_free(e->loaded_model_path);
     g_free(e->model_path);
     g_free(e->output_path);
-    g_free(e->markup_path);
+    g_free(e->json_path);
     g_free(e->language);
     g_free(e->pcm_buf);
     g_mutex_clear(&e->pcm_lock);

@@ -70,7 +70,7 @@ int vox_cmd_postprocess(const char *config_path) {
     /* If paused via double-tap Right Ctrl, buffer this segment and skip pasting for now. */
     if (vox_is_paused(&paths)) {
         g_unlink(paths.live_preview);
-        g_unlink(paths.live_preview_markup);
+        g_unlink(paths.live_preview_json);
         g_unlink(paths.stream_text);
         if (raw && *raw) {
             vox_append_pause_buffer(&paths, raw);
@@ -96,7 +96,7 @@ int vox_cmd_postprocess(const char *config_path) {
     if (!full_input || !*full_input) {
         g_unlink(paths.edit_selection);
         g_unlink(paths.live_preview);
-        g_unlink(paths.live_preview_markup);
+        g_unlink(paths.live_preview_json);
         g_unlink(paths.stream_text);
         g_unlink(paths.auto_submit);
         vox_config_clear(&cfg);
@@ -144,7 +144,7 @@ int vox_cmd_postprocess(const char *config_path) {
     vox_write_atomic(paths.last_text, final_text);
     vox_history_append(&paths, final_text, hist_tag);
     g_unlink(paths.live_preview);
-    g_unlink(paths.live_preview_markup);
+    g_unlink(paths.live_preview_json);
     g_unlink(paths.stream_text);
     fputs(final_text, stdout);
     fflush(stdout);
@@ -166,7 +166,7 @@ int vox_cmd_edit(const char *config_path, const char *action) {
     if (g_strcmp0(act, "cancel") == 0) {
         g_unlink(paths.edit_selection);
         g_unlink(paths.live_preview);
-        g_unlink(paths.live_preview_markup);
+        g_unlink(paths.live_preview_json);
         g_unlink(paths.stream_text);
         asr->cancel_recording();
         vox_compositor_reset_submap();
@@ -340,7 +340,7 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         g_unlink(paths.tap_timestamp);
         g_unlink(paths.edit_selection);
         g_unlink(paths.live_preview);
-        g_unlink(paths.live_preview_markup);
+        g_unlink(paths.live_preview_json);
         g_unlink(paths.stream_text);
         g_unlink(paths.auto_submit);
         asr->cancel_recording();

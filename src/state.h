@@ -20,11 +20,11 @@ typedef struct {
     char *pause_buffer;
     char *tap_timestamp;
     char *history_file;
-    char *edit_selection;      /* Highlighted Wayland text captured by `voxglow edit` */
-    char *live_preview;        /* Plain UTF-8 live partial speech preview while recording */
-    char *live_preview_markup; /* Volume-expressive Pango markup for live preview */
-    char *stream_text;         /* Token-by-token cleaned LLM output streamed during post-process */
-    char *auto_submit;         /* Flag set by Enter (`voxglow pause submit`) to press Return after paste */
+    char *edit_selection;    /* Highlighted Wayland text captured by `voxglow edit` */
+    char *live_preview;      /* Plain UTF-8 live partial speech preview while recording */
+    char *live_preview_json; /* Structured word+loudness JSON for 60 FPS kinetic caption engine */
+    char *stream_text;       /* Token-by-token cleaned LLM output streamed during post-process */
+    char *auto_submit;       /* Flag set by Enter (`voxglow pause submit`) to press Return after paste */
 } VoxPaths;
 
 /* Populate all runtime paths and ensure the runtime directory exists. */

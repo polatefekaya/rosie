@@ -8,6 +8,7 @@
 #include "hud.h"
 
 #include "asr/asr.h"
+#include "caption.h"
 #include "config.h"
 #include "llm/llm.h"
 #include "physics.h"
@@ -33,8 +34,8 @@
 #include <unistd.h>
 
 #define NUM_BARS             26
-#define HORIZ_STRIP_HEIGHT   240
-#define VERT_STRIP_WIDTH     640
+#define HORIZ_STRIP_HEIGHT   270
+#define VERT_STRIP_WIDTH     680
 #define CAPTION_WIDTH_MULT   1.50
 
 typedef struct {
@@ -65,11 +66,11 @@ typedef struct {
     GtkWidget      *wave_area;
     GtkWidget      *vol_area;
     GtkWidget      *chip_label;
-    GtkWidget      *msg_label;
     GtkWidget      *warn_label;
     GtkWidget      *progress_area;
 
     /* Event sources (all cleaned up on exit; tick_id == 0 when idle -> 0% CPU!) */
+    VoxCaption       *caption;
     VoxPreviewEngine *preview;
     GFileMonitor     *dir_monitor;
     GIOChannel   *audio_chan;
@@ -84,7 +85,6 @@ typedef struct {
     VoxDisplayMode mode;
     bool           edit_mode;
     bool           submit_mode;
-    bool           has_live_text;
     bool           streaming_llm;
     int64_t        mode_started_us;
     int64_t        record_started_us;
@@ -124,22 +124,39 @@ static void hud_apply_click_through(GtkWidget *win, gpointer userdata) {
     cairo_region_destroy(empty);
 }
 
-static void hud_set_msg_style(HudApp *h, const char *cls, bool visible) {
-    gtk_widget_remove_css_class(h->msg_label, "preview-live");
-    gtk_widget_remove_css_class(h->msg_label, "preview-settling");
-    gtk_widget_remove_css_class(h->msg_label, "preview-streaming");
-    if (cls) {
-        gtk_widget_add_css_class(h->msg_label, cls);
-    }
-    /* Always show newest spoken/streamed words centered over the voice card. */
-    gtk_label_set_ellipsize(GTK_LABEL(h->msg_label), PANGO_ELLIPSIZE_START);
+/* Parse live_preview.json ([{"t":"word","a":0.3,"p":0.6,"b":0.4},...]) into VoxCaption. */
+static void hud_load_kinetic_json(HudApp *h) {
+    g_autofree char *raw = vox_read_trimmed(h->paths.live_preview_json);
+    if (!raw) return;
 
-    /* Size caption width to ~1.5x the compact voice pill so text can overflow wider than the card. */
-    int pill_w = gtk_widget_get_width(h->shell);
-    if (pill_w < 340) pill_w = 380;
-    int target_w = (int)((double)pill_w * CAPTION_WIDTH_MULT);
-    gtk_widget_set_size_request(h->msg_label, visible ? target_w : -1, -1);
-    gtk_widget_set_visible(h->msg_label, visible);
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, raw, -1, NULL)) return;
+    JsonNode *root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_ARRAY(root)) return;
+    JsonArray *arr = json_node_get_array(root);
+    guint len = json_array_get_length(arr);
+    if (len == 0) return;
+
+    g_autoptr(GArray) items = g_array_sized_new(FALSE, FALSE, sizeof(VoxCaptionWordInput), len);
+    for (guint i = 0; i < len; i++) {
+        JsonObject *o = json_array_get_object_element(arr, i);
+        if (!o || !json_object_has_member(o, "t")) continue;
+        VoxCaptionWordInput w = {
+            .text    = json_object_get_string_member(o, "t"),
+            .u_start = json_object_has_member(o, "a") ? (float)json_object_get_double_member(o, "a") : 0.45f,
+            .u_peak  = json_object_has_member(o, "p") ? (float)json_object_get_double_member(o, "p") : 0.45f,
+            .u_end   = json_object_has_member(o, "b") ? (float)json_object_get_double_member(o, "b") : 0.45f,
+        };
+        if (w.text && *w.text) g_array_append_val(items, w);
+    }
+    if (items->len > 0) {
+        vox_caption_set_kinetic(
+            h->caption,
+            &g_array_index(items, VoxCaptionWordInput, 0),
+            items->len,
+            h->cfg.preview_expressive
+        );
+    }
 }
 
 static void hud_set_mode_css(HudApp *h, VoxDisplayMode mode) {
@@ -253,18 +270,6 @@ static void hud_apply_position(HudApp *h) {
         gtk_widget_set_halign(h->wrapper, GTK_ALIGN_CENTER);
         gtk_widget_set_valign(h->wrapper, GTK_ALIGN_CENTER);
     }
-
-    /* Place floating caption ABOVE the pill by default, or BELOW when anchored to top edge. */
-    bool is_top = (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
-    if (is_top) {
-        gtk_box_reorder_child_after(GTK_BOX(h->wrapper), h->msg_label, h->shell);
-        gtk_widget_set_margin_top(h->msg_label, 12);
-        gtk_widget_set_margin_bottom(h->msg_label, 0);
-    } else {
-        gtk_box_reorder_child_after(GTK_BOX(h->wrapper), h->shell, h->msg_label);
-        gtk_widget_set_margin_top(h->msg_label, 0);
-        gtk_widget_set_margin_bottom(h->msg_label, 12);
-    }
 }
 
 static void hud_reload_configs_if_changed(HudApp *h) {
@@ -323,11 +328,9 @@ static void hud_enter_paused(HudApp *h) {
 
     g_autofree char *buf = vox_read_trimmed(h->paths.pause_buffer);
     if (buf) {
-        g_autofree char *safe = g_utf8_make_valid(buf, -1);
-        gtk_label_set_text(GTK_LABEL(h->msg_label), safe);
-        hud_set_msg_style(h, "preview-settling", true);
+        vox_caption_set_plain(h->caption, buf, VOX_CAP_SETTLING);
     } else {
-        hud_set_msg_style(h, NULL, false);
+        vox_caption_clear(h->caption);
     }
     hud_show_window(h);
 }
@@ -343,7 +346,7 @@ static void hud_show_warning(HudApp *h, const char *title, const char *detail) {
     gtk_widget_set_visible(h->wave_area, FALSE);
     gtk_widget_set_visible(h->vol_area, FALSE);
     gtk_widget_set_visible(h->chip_label, FALSE);
-    hud_set_msg_style(h, NULL, false);
+    vox_caption_clear(h->caption);
     if (detail && *detail) {
         gtk_label_set_text(GTK_LABEL(h->warn_label), detail);
         gtk_widget_set_visible(h->warn_label, TRUE);
@@ -400,12 +403,12 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             vox_llm_backend()->warmup(&h->cfg);
         }
         g_unlink(h->paths.live_preview);
-        g_unlink(h->paths.live_preview_markup);
+        g_unlink(h->paths.live_preview_json);
         g_unlink(h->paths.stream_text);
         g_unlink(h->paths.auto_submit);
         h->submit_mode   = false;
-        h->has_live_text = false;
         h->streaming_llm = false;
+        vox_caption_clear(h->caption);
 
         g_autofree char *pbuf = vox_read_trimmed(h->paths.pause_buffer);
         if (h->mode != VOX_MODE_PAUSED && !pbuf) {
@@ -442,7 +445,6 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         gtk_widget_set_visible(h->vol_area, TRUE);
         gtk_label_set_text(GTK_LABEL(h->chip_label), "F12");
         gtk_widget_set_visible(h->chip_label, TRUE);
-        hud_set_msg_style(h, NULL, false);
         gtk_widget_set_visible(h->warn_label, FALSE);
         gtk_widget_set_visible(h->progress_area, FALSE);
         hud_show_window(h);
@@ -453,7 +455,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         }
 
     } else if (next == VOX_ASR_TRANSCRIBING) {
-        /* Release mic immediately, keeping the last live preview visible until LLM tokens stream! */
+        /* Release mic immediately, keeping the last kinetic preview calmly visible until LLM streams! */
         if (h->preview) {
             vox_preview_backend()->stop(h->preview);
         }
@@ -474,18 +476,9 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         gtk_widget_set_visible(h->wave_area, TRUE);
         gtk_widget_set_visible(h->vol_area, FALSE);
         gtk_widget_set_visible(h->chip_label, FALSE);
-        /* Zero-flicker handoff: keep last live preview subtly dimmed until 1st LLM token arrives. */
-        if (h->has_live_text) {
-            hud_set_msg_style(h, "preview-settling", true);
-        } else {
-            g_autofree char *live = vox_read_trimmed(h->paths.live_preview);
-            if (live) {
-                gtk_label_set_text(GTK_LABEL(h->msg_label), live);
-                h->has_live_text = true;
-                hud_set_msg_style(h, "preview-settling", true);
-            } else {
-                hud_set_msg_style(h, NULL, false);
-            }
+        /* Zero-flicker handoff: gently dim existing kinetic caption until 1st LLM token arrives. */
+        if (vox_caption_has_text(h->caption)) {
+            vox_caption_set_mode(h->caption, VOX_CAP_SETTLING);
         }
         gtk_widget_set_visible(h->progress_area, FALSE);
         hud_show_window(h);
@@ -500,7 +493,6 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         }
         h->edit_mode     = false;
         h->submit_mode   = false;
-        h->has_live_text = false;
         h->streaming_llm = false;
         h->accumulated_secs = 0.0;
         /* Once transcription/paste finishes, dismiss cleanly — no post-session notification box! */
@@ -550,41 +542,25 @@ static void on_runtime_dir_changed(
     } else if (g_strcmp0(name, "pause_buffer.txt") == 0 && h->mode == VOX_MODE_PAUSED) {
         g_autofree char *buf = vox_read_trimmed(h->paths.pause_buffer);
         if (buf) {
-            gtk_label_set_text(GTK_LABEL(h->msg_label), buf);
-            gtk_widget_set_visible(h->msg_label, TRUE);
+            vox_caption_set_plain(h->caption, buf, VOX_CAP_SETTLING);
         }
-    } else if (g_strcmp0(name, "live_preview.pango") == 0 && h->mode == VOX_MODE_RECORDING) {
-        /* Volume-expressive kinetic Pango markup (validated before rendering so GTK never warns). */
-        g_autofree char *markup = vox_read_trimmed(h->paths.live_preview_markup);
-        if (markup && pango_parse_markup(markup, -1, 0, NULL, NULL, NULL, NULL)) {
-            gtk_label_set_markup(GTK_LABEL(h->msg_label), markup);
-            h->has_live_text = true;
-            hud_set_msg_style(h, "preview-live", true);
-        }
+    } else if (g_strcmp0(name, "live_preview.json") == 0 && h->mode == VOX_MODE_RECORDING) {
+        hud_load_kinetic_json(h);
     } else if (g_strcmp0(name, "live_preview.txt") == 0 && h->mode == VOX_MODE_RECORDING) {
-        /* Plain-text live caption fallback (used when expressive_text = "off" or external source). */
-        if (h->cfg.preview_expressive == VOX_EXPR_OFF ||
-            !g_file_test(h->paths.live_preview_markup, G_FILE_TEST_EXISTS)) {
+        /* Plain-text fallback when an external tool writes live_preview.txt without JSON. */
+        if (!g_file_test(h->paths.live_preview_json, G_FILE_TEST_EXISTS)) {
             g_autofree char *live = vox_read_trimmed(h->paths.live_preview);
-            if (live) {
-                g_autofree char *safe = g_utf8_make_valid(live, -1);
-                gtk_label_set_text(GTK_LABEL(h->msg_label), safe);
-                h->has_live_text = true;
-                hud_set_msg_style(h, "preview-live", true);
-            }
+            if (live) vox_caption_set_plain(h->caption, live, VOX_CAP_KINETIC);
         }
     } else if (g_strcmp0(name, "stream_text.txt") == 0 && h->mode == VOX_MODE_TRANSCRIBING) {
-        /* Seamless handoff: replace live preview the instant the 1st LLM token streams in! */
+        /* Seamless handoff: smoothly replace kinetic preview the instant 1st LLM token arrives! */
         g_autofree char *streamed = vox_read_trimmed(h->paths.stream_text);
         if (streamed) {
-            g_autofree char *safe = g_utf8_make_valid(streamed, -1);
             if (!h->streaming_llm) {
                 h->streaming_llm = true;
                 gtk_label_set_text(GTK_LABEL(h->status_label), h->edit_mode ? "Editing" : "Polishing");
             }
-            gtk_label_set_text(GTK_LABEL(h->msg_label), safe);
-            h->has_live_text = true;
-            hud_set_msg_style(h, "preview-streaming", true);
+            vox_caption_set_plain(h->caption, streamed, VOX_CAP_STREAMING);
         }
     } else if (g_strcmp0(name, "audio.sock") == 0 && !h->audio_chan) {
         hud_schedule_audio_reconnect(h);
@@ -715,12 +691,14 @@ static gboolean on_frame_tick(gpointer userdata) {
         vox_spring_reset(&h->opacity_spring, 0.0);
         gtk_widget_set_opacity(h->win, 0.0);
         gtk_widget_set_visible(h->win, FALSE);
+        vox_caption_clear(h->caption);
         h->mode = VOX_MODE_HIDDEN;
         /* Detach timer so idle CPU usage drops to literally 0.00%! */
         h->tick_id = 0;
         return G_SOURCE_REMOVE;
     }
 
+    vox_caption_step(h->caption, dt);
     gtk_widget_set_opacity(h->win, clamped);
     gtk_widget_queue_draw(h->glow_area);
 
@@ -812,11 +790,15 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     double cx = (double)w * 0.5;
     double cy = (double)h_px * 0.5;
     graphene_rect_t bounds;
+    double pill_top = cy - ph * 0.5;
+    double pill_bot = cy + ph * 0.5;
     if (gtk_widget_compute_bounds(h->shell, h->glow_area, &bounds) && bounds.size.width > 1.0f) {
-        cx = (double)bounds.origin.x + (double)bounds.size.width * 0.5;
-        cy = (double)bounds.origin.y + (double)bounds.size.height * 0.5;
-        pw = (double)bounds.size.width;
-        ph = (double)bounds.size.height;
+        cx       = (double)bounds.origin.x + (double)bounds.size.width * 0.5;
+        cy       = (double)bounds.origin.y + (double)bounds.size.height * 0.5;
+        pw       = (double)bounds.size.width;
+        ph       = (double)bounds.size.height;
+        pill_top = (double)bounds.origin.y;
+        pill_bot = (double)bounds.origin.y + ph;
     }
 
     VoxGlowFrame frame = {
@@ -830,20 +812,13 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
         .voice_level = h->vol_spring.value,
         .mode        = h->mode,
     };
-
-    /* Compute floating caption bounds so Cairo paints a soft blurry readability mist behind it. */
-    if (gtk_widget_get_visible(h->msg_label)) {
-        graphene_rect_t cb;
-        if (gtk_widget_compute_bounds(h->msg_label, h->glow_area, &cb) && cb.size.width > 4.0f) {
-            frame.caption_visible = true;
-            frame.caption_cx      = (double)cb.origin.x + (double)cb.size.width * 0.5;
-            frame.caption_cy      = (double)cb.origin.y + (double)cb.size.height * 0.5;
-            frame.caption_w       = (double)cb.size.width;
-            frame.caption_h       = (double)cb.size.height;
-            frame.caption_alpha   = gtk_widget_has_css_class(h->msg_label, "preview-settling") ? 0.78 : 1.0;
-        }
-    }
     vox_render_ambient_glow(cr, &frame, &h->cfg, &h->theme);
+
+    /* Render 60 FPS spring-animated kinetic caption floating cleanly above (or below) the pill! */
+    VoxPosition pos = h->cfg.position;
+    bool place_above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
+    double max_cap_w = fmax(pw, 360.0) * CAPTION_WIDTH_MULT;
+    vox_caption_draw(h->caption, cr, cx, place_above ? pill_top : pill_bot, max_cap_w, place_above);
 }
 
 static void on_draw_glyph(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
@@ -878,33 +853,37 @@ static void on_draw_progress(GtkDrawingArea *area, cairo_t *cr, int w, int h_px,
 /* Built-in visual showcase for `voxglow preview`. */
 static gboolean on_preview_step(gpointer userdata) {
     HudApp *h = (HudApp *)userdata;
+    static const VoxCaptionWordInput kDemo1[] = {
+        { "whisper", 0.05f, 0.08f, 0.06f },
+        { "softly,", 0.10f, 0.14f, 0.12f },
+        { "speak",   0.40f, 0.48f, 0.44f },
+        { "normal,", 0.42f, 0.50f, 0.45f },
+    };
+    static const VoxCaptionWordInput kDemo2[] = {
+        { "whisper", 0.05f, 0.08f, 0.06f },
+        { "softly,", 0.10f, 0.14f, 0.12f },
+        { "speak",   0.40f, 0.48f, 0.44f },
+        { "normal,", 0.42f, 0.50f, 0.45f },
+        { "or",      0.52f, 0.62f, 0.58f },
+        { "SHOUT",   0.92f, 1.00f, 0.94f },
+        { "LOUD!",   0.95f, 1.00f, 0.90f },
+    };
     switch (h->preview_step++) {
         case 0:
             hud_on_asr_state(h, VOX_ASR_RECORDING);
-            gtk_label_set_markup(
-                GTK_LABEL(h->msg_label),
-                "<span size=\"12288\" weight=\"400\">softly </span>"
-                "<span size=\"14848\" weight=\"500\">speaking, then </span>"
-                "<span size=\"17408\" weight=\"600\">em</span>"
-                "<span size=\"19968\" weight=\"700\">pha</span>"
-                "<span size=\"20992\" weight=\"700\">si</span>"
-                "<span size=\"18432\" weight=\"600\">zing</span>"
-                "<span size=\"14848\" weight=\"500\"> key words live</span>"
-            );
-            h->has_live_text = true;
-            hud_set_msg_style(h, "preview-live", true);
+            vox_caption_set_kinetic(h->caption, kDemo1, G_N_ELEMENTS(kDemo1), h->cfg.preview_expressive);
             return G_SOURCE_CONTINUE;
         case 1:
-            hud_enter_paused(h);
-            gtk_label_set_text(GTK_LABEL(h->msg_label), "Buffered segment while paused...");
-            hud_set_msg_style(h, "preview-settling", true);
+            vox_caption_set_kinetic(h->caption, kDemo2, G_N_ELEMENTS(kDemo2), h->cfg.preview_expressive);
             return G_SOURCE_CONTINUE;
         case 2:
             hud_on_asr_state(h, VOX_ASR_TRANSCRIBING);
             gtk_label_set_text(GTK_LABEL(h->status_label), "Polishing");
-            gtk_label_set_text(GTK_LABEL(h->msg_label),
-                               "Live caption floating cleanly above the voice pill — readable over any window.");
-            hud_set_msg_style(h, "preview-streaming", true);
+            vox_caption_set_plain(
+                h->caption,
+                "Whisper softly, speak normal, or shout loud — buttery 60 FPS spring captions.",
+                VOX_CAP_STREAMING
+            );
             return G_SOURCE_CONTINUE;
         default:
             g_application_quit(G_APPLICATION(gtk_window_get_application(GTK_WINDOW(h->win))));
@@ -991,19 +970,6 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_box_append(GTK_BOX(top_row), h->vol_area);
     gtk_box_append(GTK_BOX(top_row), h->chip_label);
 
-    /* Floating caption label — lives OUTSIDE the voice card, centered at 1.5x card width. */
-    h->msg_label = gtk_label_new("");
-    gtk_widget_add_css_class(h->msg_label, "hud-caption");
-    gtk_widget_set_halign(h->msg_label, GTK_ALIGN_CENTER);
-    gtk_label_set_wrap(GTK_LABEL(h->msg_label), TRUE);
-    gtk_label_set_wrap_mode(GTK_LABEL(h->msg_label), PANGO_WRAP_WORD_CHAR);
-    gtk_label_set_max_width_chars(GTK_LABEL(h->msg_label), 54);
-    gtk_label_set_lines(GTK_LABEL(h->msg_label), 3);
-    gtk_label_set_ellipsize(GTK_LABEL(h->msg_label), PANGO_ELLIPSIZE_START);
-    gtk_label_set_justify(GTK_LABEL(h->msg_label), GTK_JUSTIFY_CENTER);
-    gtk_label_set_xalign(GTK_LABEL(h->msg_label), 0.5f);
-    gtk_widget_set_visible(h->msg_label, FALSE);
-
     h->warn_label = gtk_label_new("");
     gtk_widget_add_css_class(h->warn_label, "hud-warning-banner");
     gtk_label_set_wrap(GTK_LABEL(h->warn_label), TRUE);
@@ -1023,7 +989,6 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_box_append(GTK_BOX(h->shell), h->warn_label);
     gtk_box_append(GTK_BOX(h->shell), h->progress_area);
 
-    gtk_box_append(GTK_BOX(h->wrapper), h->msg_label);
     gtk_box_append(GTK_BOX(h->wrapper), h->shell);
     gtk_overlay_add_overlay(GTK_OVERLAY(h->overlay), h->wrapper);
     gtk_overlay_set_clip_overlay(GTK_OVERLAY(h->overlay), h->wrapper, FALSE);
@@ -1071,6 +1036,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     h.last_notice_mtime    = vox_file_mtime_us(h.paths.last_notice);
     h.last_pause_buf_mtime = vox_file_mtime_us(h.paths.pause_buffer);
     h.max_duration_secs    = vox_asr_backend()->max_duration_secs();
+    h.caption              = vox_caption_new();
     h.preview              = opts->preview_mode ? NULL : vox_preview_backend()->create();
 
     vox_spring_init(&h.opacity_spring, 0.0, 210.0, 24.0);
@@ -1093,6 +1059,8 @@ int vox_hud_run(const VoxHudOptions *opts) {
         vox_preview_backend()->destroy(h.preview);
         h.preview = NULL;
     }
+    vox_caption_free(h.caption);
+    h.caption = NULL;
     if (h.audio_reconnect_id) g_source_remove(h.audio_reconnect_id);
     if (h.preview_timer_id)   g_source_remove(h.preview_timer_id);
     g_clear_object(&h.dir_monitor);

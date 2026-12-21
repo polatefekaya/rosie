@@ -140,21 +140,6 @@ char *vox_theme_build_css(const VoxTheme *t) {
         "  font-size: 11px;\n"
         "  font-weight: 500;\n"
         "}\n"
-        ".hud-caption {\n"
-        "  color: #f6f8f7;\n"
-        "  background-color: transparent;\n"
-        "  border: none;\n"
-        "  font-family: %s;\n"
-        "  font-size: 19px;\n"
-        "  font-weight: 500;\n"
-        "  letter-spacing: 0.1px;\n"
-        "  padding: 2px 12px;\n"
-        "  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.95), 0 0 30px rgba(0, 0, 0, 0.82), 0 1px 4px rgba(0, 0, 0, 0.98);\n"
-        "  transition: opacity 180ms ease;\n"
-        "}\n"
-        ".hud-caption.preview-live { opacity: 0.94; }\n"
-        ".hud-caption.preview-settling { opacity: 0.72; }\n"
-        ".hud-caption.preview-streaming { opacity: 1.0; }\n"
         ".hud-warning-banner {\n"
         "  color: %s;\n"
         "  background-color: rgba(%d, %d, %d, 0.88);\n"
@@ -187,7 +172,6 @@ char *vox_theme_build_css(const VoxTheme *t) {
         (int)(t->surface_container_highest.r * 255),
         (int)(t->surface_container_highest.g * 255),
         (int)(t->surface_container_highest.b * 255),
-        sans,
         sans,
         t->hex_on_error_container,
         (int)(t->error_container.r * 255),
