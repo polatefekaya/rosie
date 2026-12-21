@@ -28,7 +28,7 @@ A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation comp
 - **Faithful Local Cleanup, App-Aware Context & Personal Vocabulary:**
   - Strict copy-editor mode (`cleanup_mode = "faithful" | "minimal" | "off"`, `temperature = 0.0`) removes spoken fillers and applies self-corrections **without** translating, paraphrasing, or altering technical terms or mixed-language speech (e.g. English + Turkish).
   - Detects the focused window across **Hyprland**, **Sway**, and **Niri** (`code`, `terminal`, `chat`, `prose`) and preserves your custom terms (`vocabulary = [...]`).
-  - Sends `"reasoning_effort": "none"` so thinking models like `qwen3.5:4b` respond in ~0.25s on GPU with zero `<think>` chatter.
+  - Sends `"reasoning_effort": "none"` (plus defensive `<think>` stripping) so modern edge models like `gemma4:e2b` respond in ~0.28s on GPU with zero reasoning chatter.
 - **Cross-distro & cross-compositor:**
   - Works on any Linux distro and any `wlr-layer-shell` Wayland compositor (Hyprland, Sway, Niri, River, Labwc, KDE Wayland).
 - **Compile-time modular (`build.conf`):**
@@ -39,7 +39,7 @@ A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation comp
 Huge credit to the open-source projects that make local Linux voice dictation possible:
 
 - [**Voxtype**](https://voxtype.io) by Peter Jackson (MIT) — local push-to-talk Whisper ASR & Wayland text injection.
-- [**Ollama**](https://ollama.com) & [**Qwen 3.5**](https://qwenlm.github.io) — fast local text cleanup over OpenAI-compatible HTTP.
+- [**Ollama**](https://ollama.com) & [**Gemma 4**](https://ai.google.dev/gemma) — fast local text cleanup & Voice Edit over OpenAI-compatible HTTP.
 - [**gtk4-layer-shell**](https://github.com/wmww/gtk4-layer-shell), [**GTK4**](https://gtk.org), & [**Cairo**](https://cairographics.org) — native Wayland `wlr-layer-shell` overlay rendering.
 - [**Hyprland**](https://hyprland.org) — compositor-level hotkeys and submaps.
 
@@ -85,7 +85,7 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
    Adapt [`examples/voxtype-config.toml`](examples/voxtype-config.toml) into `~/.config/voxtype/config.toml` (setting `command = "/home/YOUR_USER/.local/bin/voxglow postprocess"`). If using Ollama:
 
    ```bash
-   ollama pull qwen3.5:4b
+   ollama pull gemma4:e2b
    ```
 
 4. **Add Compositor Keybindings & Optional Integrations:**
@@ -140,7 +140,7 @@ Available options in [`build.conf`](build.conf):
 | `ENABLE_HYPRLAND` / `ENABLE_SWAY` / `ENABLE_NIRI` | `1`, `0` | `1` |
 | `DEFAULT_POSITION` | Any of the 9 positions | `bottom-center` |
 | `DEFAULT_PALETTE` | `gemini`, `matugen`, `aurora`, `sunset`, `custom` | `gemini` |
-| `DEFAULT_LLM_URL` / `DEFAULT_LLM_MODEL` | Endpoint URL / model string | Ollama `qwen3.5:4b` |
+| `DEFAULT_LLM_URL` / `DEFAULT_LLM_MODEL` | Endpoint URL / model string | Ollama `gemma4:e2b` |
 | `BUILD_PROFILE` | `release` (`-O2 -flto`), `debug` (ASan + UBSan) | `release` |
 
 ## Runtime Configuration (`~/.config/voxglow/config.toml`)

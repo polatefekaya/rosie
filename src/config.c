@@ -16,7 +16,7 @@
 #define VOXGLOW_DEFAULT_LLM_URL "http://127.0.0.1:11434/v1/chat/completions"
 #endif
 #ifndef VOXGLOW_DEFAULT_LLM_MODEL
-#define VOXGLOW_DEFAULT_LLM_MODEL "qwen3.5:4b"
+#define VOXGLOW_DEFAULT_LLM_MODEL "gemma4:e2b"
 #endif
 
 static const char *const kPositionNames[] = {
@@ -304,7 +304,7 @@ void vox_config_load(
         .app_aware            = true,
         .llm_url              = g_strdup(VOXGLOW_DEFAULT_LLM_URL),
         .llm_model            = g_strdup(VOXGLOW_DEFAULT_LLM_MODEL),
-        .llm_timeout_ms       = 9000,
+        .llm_timeout_ms       = 15000,
         .llm_disable_thinking = true,
         .vocabulary           = g_ptr_array_new_with_free_func(g_free),
         .snippets             = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),

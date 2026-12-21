@@ -35,13 +35,13 @@ double_tap_ms = 420
 [llm]
 # Local or remote OpenAI-compatible chat completions endpoint
 url = "http://127.0.0.1:11434/v1/chat/completions"
-model = "qwen3.5:4b"
+model = "gemma4:e2b"
 # Cleanup strictness:
 #   "faithful" (default — strict copy-editor, never translates or paraphrases)
 #   "minimal"  (punctuation & capitalization only)
 #   "off"      (raw ASR output; Voice Edit still uses the LLM)
 cleanup_mode = "faithful"
-timeout_ms = 9000
+timeout_ms = 15000
 
 # Sends reasoning_effort = "none" so thinking models (like qwen3.5) respond in ~0.2s
 disable_thinking = true

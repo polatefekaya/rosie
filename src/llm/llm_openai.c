@@ -31,7 +31,7 @@ char *vox_llm_build_prompt(const VoxConfig *cfg, const char *app_profile) {
             "Rules: "
             "1. Remove verbal fillers (um, uh, uhh, er, eee, hımm). "
             "2. Fix punctuation and capitalization. "
-            "3. Apply explicit self-corrections (e.g., 'at 5 wait no actually 6:30' -> 'at 6:30'; 'yarın pardon cuma' -> 'cuma'). "
+            "3. Apply explicit mid-sentence self-corrections by keeping only the speaker's final corrected choice (e.g., when the speaker says 'wait no', 'actually', 'pardon', or 'hayır'). "
             "4. NEVER translate between languages — keep English, Turkish, or mixed Turkish+English exactly as spoken. "
             "5. NEVER paraphrase, summarize, or answer questions — only clean the transcript itself. "
             "6. Preserve every technical term, filename, command, and identifier verbatim. "
@@ -68,10 +68,26 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
     return total;
 }
 
-/* Strip accidental wrapping tags or outer quotes if a small model echoes them. */
+/* Strip accidental <think>...</think> blocks or wrapping <transcript> tags if a model emits them. */
 static char *sanitize_llm_output(const char *content) {
     if (!content) return NULL;
     char *out = g_strdup(content);
+
+    /* Remove any <think>...</think> reasoning blocks cleanly in-place. */
+    for (;;) {
+        char *open = strstr(out, "<think>");
+        if (!open) break;
+        char *close = strstr(open + 7, "</think>");
+        if (close) {
+            close += 8;
+            memmove(open, close, strlen(close) + 1);
+        } else {
+            /* Unclosed <think> tag: discard trailing incomplete reasoning. */
+            *open = '\0';
+            break;
+        }
+    }
+
     g_strstrip(out);
 
     static const char *const kOpenTag  = "<transcript>";
@@ -301,7 +317,7 @@ static void warmup_thread_func(GTask *task, gpointer src, gpointer task_data, GC
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_discard_cb);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 15000L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 30000L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     (void)curl_easy_perform(curl);
 
