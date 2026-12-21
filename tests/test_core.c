@@ -4,6 +4,7 @@
  */
 #include "core/volly_base.h"
 #include "core/volly_config.h"
+#include "core/volly_glow.h"
 #include "core/volly_hallucination.h"
 #include "core/volly_history.h"
 #include "core/volly_physics.h"
@@ -214,6 +215,33 @@ static bool test_core_history_ring(void) {
     return true;
 }
 
+static bool test_core_glow_renderer(void) {
+    uint8_t buf[64 * 16 * 4];
+    VollyGlowParams gp = {
+        .surf_w         = 1440.0,
+        .surf_h         = 320.0,
+        .pill_w         = 290.0,
+        .pill_h         = 50.0,
+        .pill_cx        = 720.0,
+        .pill_cy        = 270.0,
+        .position       = VOLLY_POS_BOTTOM_CENTER,
+        .mode           = VOLLY_GLOW_RECORDING,
+        .palette        = { {0.24, 0.52, 1.0}, {0.60, 0.36, 1.0}, {0.08, 0.88, 0.84} },
+        .glow_intensity = 1.0,
+        .enter_progress = 1.0,
+        .voice_level    = 0.6,
+        .anim_time      = 1.2,
+        .edit_mode      = false,
+    };
+    volly_glow_render_bgra(buf, 64, 16, &gp);
+    /* Bottom-center pixel near anchored edge must be luminous & < 0.83 Hyprland blur alpha */
+    const uint8_t *mid = buf + (15 * 64 + 32) * 4;
+    ASSERT_TRUE(mid[3] > 80 && mid[3] < 215);
+    /* Top-left far corner must be completely transparent */
+    ASSERT_EQ_INT(buf[3], 0);
+    return true;
+}
+
 int main(void) {
     printf("Volly Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -222,6 +250,7 @@ int main(void) {
     run_case("config+prompt: TOML, [llm], snippets & Volly",   test_core_config_and_prompts);
     run_case("hallucination+vcmd: trailing send + phantom",    test_core_hallucination_and_voice_cmds);
     run_case("history: pure-C17 JSONL RAM + disk rings",       test_core_history_ring);
+    run_case("glow: pure-C17 portable GPU BGRA renderer",      test_core_glow_renderer);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

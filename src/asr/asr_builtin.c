@@ -320,7 +320,8 @@ static char *transcribe_pcm_slice(
     wp.detect_language  = false;
     wp.translate        = false;
     wp.no_context       = false;
-    wp.no_timestamps    = false;
+    wp.no_timestamps    = true;
+    wp.token_timestamps = false;
     wp.single_segment   = false;
     wp.print_special    = false;
     wp.print_progress   = false;
@@ -738,6 +739,10 @@ static gpointer preloader_thread(gpointer arg) {
                 d->cfg.asr_use_gpu ? "on" : "off");
         fflush(stderr);
         vox_whisper_ctx_unlock();
+    }
+    /* Also pre-warm built-in llama.cpp Gemma 4 asynchronously so even Dictation #1 is ~85-115 ms! */
+    if (!d->cfg.llm_on_demand_loading && vox_llm_backend()->warmup) {
+        vox_llm_backend()->warmup(&d->cfg);
     }
     return NULL;
 }

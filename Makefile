@@ -101,7 +101,8 @@ CORE_SRCS := src/core/volly_base.c \
              src/core/volly_hallucination.c \
              src/core/volly_voice_cmd.c \
              src/core/volly_history.c \
-             src/core/volly_prompt.c
+             src/core/volly_prompt.c \
+             src/core/volly_glow.c
 
 # Linux shell + compile-time selected backend implementations (zero #ifdef soup)
 SRCS := $(CORE_SRCS) \

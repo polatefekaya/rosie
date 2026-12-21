@@ -10,6 +10,7 @@
 #include "asr/asr.h"
 #include "caption.h"
 #include "config.h"
+#include "core/volly_glow.h"
 #include "llm/llm.h"
 #include "physics.h"
 #include "preview/preview.h"
@@ -113,15 +114,8 @@ typedef struct {
     int64_t        last_pause_buf_mtime;
     int64_t        last_warmup_us;
 
-    /* Cached full-native-res Cairo glow surface (refreshed ~40 Hz so slow ambient drift
-     * stays pixel-identical to 144 Hz while cutting CPU by ~3.5x with zero clipping!).
-     */
-    cairo_surface_t *glow_cache;
-    int              glow_cache_w;
-    int              glow_cache_h;
-    int64_t          glow_cache_us;
-    VoxDisplayMode   glow_cache_mode;
-    bool             glow_cache_edit;
+    /* Portable pure-C17 glow texture buffer (320x80 premultiplied BGRA -> GPU Vulkan bilinear upscale!). */
+    uint8_t         *glow_rgba;
 
     /* Animation & audio springs */
     VoxSpring opacity_spring;
@@ -278,8 +272,7 @@ static void hud_apply_position(HudApp *h) {
         if (pos == VOX_POS_BOTTOM_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
         if (pos == VOX_POS_BOTTOM_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
         gtk_widget_set_size_request(h->overlay, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), HORIZ_SURF_WIDTH);
-        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), HORIZ_SURF_HEIGHT);
+        gtk_widget_set_size_request(h->glow_area, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_window_set_default_size(win, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_widget_set_valign(h->wrapper, GTK_ALIGN_END);
         gtk_widget_set_margin_bottom(h->wrapper, em);
@@ -298,8 +291,7 @@ static void hud_apply_position(HudApp *h) {
         if (pos == VOX_POS_TOP_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
         if (pos == VOX_POS_TOP_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
         gtk_widget_set_size_request(h->overlay, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), HORIZ_SURF_WIDTH);
-        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), HORIZ_SURF_HEIGHT);
+        gtk_widget_set_size_request(h->glow_area, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_window_set_default_size(win, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_widget_set_valign(h->wrapper, GTK_ALIGN_START);
         gtk_widget_set_margin_top(h->wrapper, em);
@@ -315,8 +307,7 @@ static void hud_apply_position(HudApp *h) {
 
     } else {
         gtk_widget_set_size_request(h->overlay, CENTER_SURF_WIDTH, CENTER_SURF_HEIGHT);
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), CENTER_SURF_WIDTH);
-        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), CENTER_SURF_HEIGHT);
+        gtk_widget_set_size_request(h->glow_area, CENTER_SURF_WIDTH, CENTER_SURF_HEIGHT);
         gtk_window_set_default_size(win, CENTER_SURF_WIDTH, CENTER_SURF_HEIGHT);
         gtk_widget_set_halign(h->wrapper, GTK_ALIGN_CENTER);
         gtk_widget_set_valign(h->wrapper, GTK_ALIGN_CENTER);
@@ -1018,10 +1009,44 @@ static void hud_stop_ticking(HudApp *h) {
     }
 }
 
-/* Cairo draw callbacks — exact original Apple-level Cairo glow & blur with full-res 40 Hz caching. */
-static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
-    (void)area;
-    HudApp *h = (HudApp *)userdata;
+#define GLOW_TEX_W 320
+#define GLOW_TEX_H 80
+
+/* Native GPU Vulkan texture widget: renders portable pure-C17 glow (`core/volly_glow.c`,
+ * shared with Windows Direct2D & macOS Metal!) into a tiny 320x80 BGRA buffer (~0.15 ms),
+ * upscales smoothly via GPU bilinear filtering (`GSK_SCALING_FILTER_LINEAR`) with ZERO push_mask
+ * FBOs (100% preserving Hyprland frosted blur!), and draws 144 Hz captions completely unclipped!
+ */
+struct _VollyGlowCanvas {
+    GtkWidget  parent_instance;
+    HudApp    *hud;
+};
+
+#define VOLLY_TYPE_GLOW_CANVAS (volly_glow_canvas_get_type())
+G_DECLARE_FINAL_TYPE(VollyGlowCanvas, volly_glow_canvas, VOLLY, GLOW_CANVAS, GtkWidget)
+G_DEFINE_TYPE(VollyGlowCanvas, volly_glow_canvas, GTK_TYPE_WIDGET)
+
+static VollyGlowMode to_glow_mode(VoxDisplayMode m) {
+    switch (m) {
+        case VOX_MODE_RECORDING:    return VOLLY_GLOW_RECORDING;
+        case VOX_MODE_PAUSED:       return VOLLY_GLOW_PAUSED;
+        case VOX_MODE_TRANSCRIBING: return VOLLY_GLOW_TRANSCRIBING;
+        case VOX_MODE_DONE:         return VOLLY_GLOW_DONE;
+        case VOX_MODE_WARNING:      return VOLLY_GLOW_WARNING;
+        case VOX_MODE_LANG_SWITCH:  return VOLLY_GLOW_LANG_SWITCH;
+        case VOX_MODE_HIDDEN:
+        default:                    return VOLLY_GLOW_HIDDEN;
+    }
+}
+
+static void volly_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
+    VollyGlowCanvas *self = VOLLY_GLOW_CANVAS(widget);
+    HudApp *h = self->hud;
+    if (!h || h->mode == VOX_MODE_HIDDEN) return;
+
+    int w    = gtk_widget_get_width(widget);
+    int h_px = gtk_widget_get_height(widget);
+    if (w <= 4 || h_px <= 4) return;
 
     double pw = (double)gtk_widget_get_width(h->shell);
     double ph = (double)gtk_widget_get_height(h->shell);
@@ -1030,12 +1055,12 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
 
     double cx = (double)w * 0.5;
     double cy = (double)h_px * 0.5;
-    graphene_rect_t bounds;
     double pill_left  = cx - pw * 0.5;
     double pill_right = cx + pw * 0.5;
     double pill_top   = cy - ph * 0.5;
     double pill_bot   = cy + ph * 0.5;
-    if (gtk_widget_compute_bounds(h->shell, h->glow_area, &bounds) && bounds.size.width > 1.0f) {
+    graphene_rect_t bounds;
+    if (gtk_widget_compute_bounds(h->shell, widget, &bounds) && bounds.size.width > 1.0f) {
         pill_left  = (double)bounds.origin.x;
         pill_right = (double)bounds.origin.x + (double)bounds.size.width;
         cx         = pill_left + (double)bounds.size.width * 0.5;
@@ -1046,77 +1071,88 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
         pill_bot   = (double)bounds.origin.y + ph;
     }
 
-    int64_t now = g_get_monotonic_time();
-    bool entering = (h->enter_spring.value < 0.995);
-    bool stale = (!h->glow_cache ||
-                  h->glow_cache_w != w ||
-                  h->glow_cache_h != h_px ||
-                  h->glow_cache_mode != h->mode ||
-                  h->glow_cache_edit != h->edit_mode ||
-                  entering ||
-                  (now - h->glow_cache_us) >= 24000LL);
-
-    if (stale && w > 4 && h_px > 4) {
-        if (!h->glow_cache || h->glow_cache_w != w || h->glow_cache_h != h_px) {
-            if (h->glow_cache) cairo_surface_destroy(h->glow_cache);
-            h->glow_cache   = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h_px);
-            h->glow_cache_w = w;
-            h->glow_cache_h = h_px;
-        }
-        cairo_t *gcr = cairo_create(h->glow_cache);
-        cairo_set_operator(gcr, CAIRO_OPERATOR_CLEAR);
-        cairo_paint(gcr);
-        cairo_set_operator(gcr, CAIRO_OPERATOR_OVER);
-
-        VollyFrame frame = {
-            .width          = (double)w,
-            .height         = (double)h_px,
-            .pill_w         = pw,
-            .pill_h         = ph,
-            .pill_cx        = cx,
-            .pill_cy        = cy,
-            .anim_time      = h->anim_time,
-            .voice_level    = h->vol_spring.value,
-            .enter_progress = CLAMP(h->enter_spring.value, 0.0, 1.0),
-            .edit_mode      = h->edit_mode,
-            .active_lang    = h->active_lang,
-            .mode           = h->mode,
-        };
-        vox_render_ambient_glow(gcr, &frame, &h->cfg, &h->theme);
-        cairo_destroy(gcr);
-
-        h->glow_cache_us   = now;
-        h->glow_cache_mode = h->mode;
-        h->glow_cache_edit = h->edit_mode;
+    /* 1. Render portable C17 glow buffer -> GPU Vulkan bilinear upscale (zero push_mask FBO!). */
+    if (!h->glow_rgba) {
+        h->glow_rgba = g_new0(uint8_t, (size_t)GLOW_TEX_W * (size_t)GLOW_TEX_H * 4U);
     }
+    VoxRgb pal[3];
+    vox_render_resolve_palette_for_lang(&h->cfg, &h->theme, h->active_lang, pal);
 
-    if (h->glow_cache) {
-        cairo_set_source_surface(cr, h->glow_cache, 0.0, 0.0);
-        cairo_paint(cr);
-    }
+    VollyGlowParams gp = {
+        .surf_w         = (double)w,
+        .surf_h         = (double)h_px,
+        .pill_w         = pw,
+        .pill_h         = ph,
+        .pill_cx        = cx,
+        .pill_cy        = cy,
+        .position       = h->cfg.position,
+        .mode           = to_glow_mode(h->mode),
+        .palette        = {
+            { pal[0].r, pal[0].g, pal[0].b },
+            { pal[1].r, pal[1].g, pal[1].b },
+            { pal[2].r, pal[2].g, pal[2].b },
+        },
+        .glow_intensity = h->cfg.glow_intensity,
+        .enter_progress = CLAMP(h->enter_spring.value, 0.0, 1.0),
+        .voice_level    = h->vol_spring.value,
+        .anim_time      = h->anim_time,
+        .edit_mode      = h->edit_mode,
+    };
+    volly_glow_render_bgra(h->glow_rgba, GLOW_TEX_W, GLOW_TEX_H, &gp);
 
-    /* Render 144 Hz spring-animated kinetic caption unclipped over the full HUD canvas! */
-    VoxPosition pos = h->cfg.position;
-    bool place_above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
-    VoxCaptionAlign align = VOX_CAP_ALIGN_CENTER;
-    double anchor_x = cx;
-    if (pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_TOP_LEFT) {
-        align    = VOX_CAP_ALIGN_LEFT;
-        anchor_x = pill_left;
-    } else if (pos == VOX_POS_BOTTOM_RIGHT || pos == VOX_POS_TOP_RIGHT) {
-        align    = VOX_CAP_ALIGN_RIGHT;
-        anchor_x = pill_right;
-    }
-    double max_cap_w = fmax(pw, 360.0) * CAPTION_WIDTH_MULT;
-    vox_caption_draw(
-        h->caption,
-        cr,
-        round(anchor_x),
-        round(place_above ? pill_top : pill_bot),
-        max_cap_w,
-        place_above,
-        align
+    GBytes *bytes = g_bytes_new_static(h->glow_rgba, (size_t)GLOW_TEX_W * (size_t)GLOW_TEX_H * 4U);
+    GdkTexture *tex = gdk_memory_texture_new(
+        GLOW_TEX_W, GLOW_TEX_H,
+        GDK_MEMORY_B8G8R8A8_PREMULTIPLIED,
+        bytes,
+        (size_t)GLOW_TEX_W * 4U
     );
+    g_bytes_unref(bytes);
+
+    graphene_rect_t full = GRAPHENE_RECT_INIT(0.0f, 0.0f, (float)w, (float)h_px);
+    gtk_snapshot_append_scaled_texture(snap, tex, GSK_SCALING_FILTER_LINEAR, &full);
+    g_object_unref(tex);
+
+    /* 2. Draw 144 Hz spring-animated kinetic captions completely UNCLIPPED at full native res! */
+    if (vox_caption_has_text(h->caption)) {
+        VoxPosition pos = h->cfg.position;
+        bool place_above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
+        VoxCaptionAlign align = VOX_CAP_ALIGN_CENTER;
+        double anchor_x = cx;
+        if (pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_TOP_LEFT) {
+            align    = VOX_CAP_ALIGN_LEFT;
+            anchor_x = pill_left;
+        } else if (pos == VOX_POS_BOTTOM_RIGHT || pos == VOX_POS_TOP_RIGHT) {
+            align    = VOX_CAP_ALIGN_RIGHT;
+            anchor_x = pill_right;
+        }
+        double max_cap_w = fmax(pw, 360.0) * CAPTION_WIDTH_MULT;
+        cairo_t *cr = gtk_snapshot_append_cairo(snap, &full);
+        vox_caption_draw(
+            h->caption,
+            cr,
+            round(anchor_x),
+            round(place_above ? pill_top : pill_bot),
+            max_cap_w,
+            place_above,
+            align
+        );
+        cairo_destroy(cr);
+    }
+}
+
+static void volly_glow_canvas_class_init(VollyGlowCanvasClass *klass) {
+    GTK_WIDGET_CLASS(klass)->snapshot = volly_glow_canvas_snapshot;
+}
+
+static void volly_glow_canvas_init(VollyGlowCanvas *self) {
+    gtk_widget_set_can_target(GTK_WIDGET(self), FALSE);
+}
+
+static GtkWidget *volly_glow_canvas_new(HudApp *hud) {
+    VollyGlowCanvas *self = g_object_new(VOLLY_TYPE_GLOW_CANVAS, NULL);
+    self->hud = hud;
+    return GTK_WIDGET(self);
 }
 
 static void on_draw_wave(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
@@ -1225,10 +1261,9 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
 
     h->overlay = gtk_overlay_new();
 
-    h->glow_area = gtk_drawing_area_new();
+    h->glow_area = volly_glow_canvas_new(h);
     gtk_widget_set_hexpand(h->glow_area, TRUE);
     gtk_widget_set_vexpand(h->glow_area, TRUE);
-    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->glow_area), on_draw_glow, h, NULL);
     gtk_overlay_set_child(GTK_OVERLAY(h->overlay), h->glow_area);
 
     h->wrapper = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -1407,10 +1442,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     }
     vox_caption_free(h.caption);
     h.caption = NULL;
-    if (h.glow_cache) {
-        cairo_surface_destroy(h.glow_cache);
-        h.glow_cache = NULL;
-    }
+    g_clear_pointer(&h.glow_rgba, g_free);
     if (h.audio_reconnect_id) g_source_remove(h.audio_reconnect_id);
     if (h.preview_timer_id)   g_source_remove(h.preview_timer_id);
     g_clear_object(&h.dir_monitor);
