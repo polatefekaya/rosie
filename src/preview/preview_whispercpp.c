@@ -21,11 +21,11 @@
 #include <string.h>
 #include <whisper.h>
 
-/* Rolling 16-second audio window at 16 kHz mono float (~1 MB RAM). */
-#define PREVIEW_MAX_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 16)
-/* Need at least 0.55s of audio before attempting the first live preview. */
-#define PREVIEW_MIN_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 55 / 100)
-/* Skip inference on near-silent mic noise to save CPU/GPU and prevent hallucinated markers. */
+/* Rolling 10-second audio window at 16 kHz mono float (~640 KB RAM). */
+#define PREVIEW_MAX_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 10)
+/* Need at least 0.50s of audio before attempting the first live preview. */
+#define PREVIEW_MIN_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 50 / 100)
+/* Skip inference on near-silent mic noise to save GPU/CPU and prevent hallucinated markers. */
 #define PREVIEW_MIN_RMS       0.008f
 
 struct VoxPreviewEngine {
@@ -134,6 +134,29 @@ static bool is_noise_segment(const char *s) {
     return false;
 }
 
+static void ensure_ggml_loaded(void) {
+    /* Arch/CachyOS packages libggml with GGML_BACKEND_DL=ON (dynamic backend plugins
+     * under /usr/lib/ggml). Register backends once before querying devices or loading models.
+     */
+    static bool g_ggml_loaded = false;
+    if (!g_ggml_loaded) {
+        ggml_backend_load_all();
+        if (ggml_backend_dev_count() == 0) {
+            ggml_backend_load_all_from_path("/usr/lib/ggml");
+        }
+        g_ggml_loaded = true;
+    }
+}
+
+static ggml_backend_dev_t find_gpu_device(void) {
+    ensure_ggml_loaded();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    }
+    return dev;
+}
+
 static bool ensure_model_loaded(VoxPreviewEngine *e) {
     if (!e->model_path || !g_file_test(e->model_path, G_FILE_TEST_EXISTS)) {
         return false;
@@ -150,24 +173,21 @@ static bool ensure_model_loaded(VoxPreviewEngine *e) {
     g_clear_pointer(&e->loaded_model_path, g_free);
 
     whisper_log_set(whisper_quiet_log, NULL);
-
-    /* Arch/CachyOS packages libggml with GGML_BACKEND_DL=ON (dynamic backend plugins
-     * under /usr/lib/ggml). Register backends before whisper_init so ggml never aborts.
-     */
-    static bool g_ggml_loaded = false;
-    if (!g_ggml_loaded) {
-        ggml_backend_load_all();
-        if (ggml_backend_dev_count() == 0) {
-            ggml_backend_load_all_from_path("/usr/lib/ggml");
-        }
-        g_ggml_loaded = true;
-    }
+    ensure_ggml_loaded();
     if (ggml_backend_dev_count() == 0) {
         return false;
     }
 
+    /* Safety guard: when use_gpu = true, never silently fall back to CPU-only inference
+     * (running whisper-small on CPU every 500ms spikes CPU usage and stutters the desktop).
+     */
+    if (e->use_gpu && !find_gpu_device()) {
+        return false;
+    }
+
     struct whisper_context_params cparams = whisper_context_default_params();
-    cparams.use_gpu = e->use_gpu;
+    cparams.use_gpu    = e->use_gpu;
+    cparams.flash_attn = e->use_gpu;
 
     e->ctx = whisper_init_from_file_with_params(e->model_path, cparams);
     if (!e->ctx) return false;
@@ -211,8 +231,13 @@ static gpointer preview_worker_thread(gpointer arg) {
         if (n == 0) continue;
         if (compute_rms(snapshot, n) < PREVIEW_MIN_RMS) continue;
 
+        /* Shrink encoder audio_ctx proportionally to clip duration (4-6x faster on short clips). */
+        int audio_ctx = (int)((n * 1500ULL) / (VOX_AUDIO_SAMPLE_RATE * 30ULL)) + 128;
+        audio_ctx = CLAMP(audio_ctx, 256, 1500);
+
         struct whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
         wparams.n_threads        = n_threads;
+        wparams.audio_ctx        = audio_ctx;
         wparams.language         = "auto";
         wparams.translate        = false;
         wparams.no_context       = true;
@@ -346,16 +371,27 @@ static bool whispercpp_check_health(const VoxConfig *cfg, char *detail_out, size
         return true;
     }
     g_autofree char *mpath = resolve_model_path(cfg->preview_model);
-    if (mpath && g_file_test(mpath, G_FILE_TEST_EXISTS)) {
-        snprintf(detail_out, detail_cap, "audio=%s | model=%s (%s) | interval=%dms",
-                 vox_audio_backend()->name, cfg->preview_model, mpath, cfg->preview_interval_ms);
-        return true;
+    if (!mpath || !g_file_test(mpath, G_FILE_TEST_EXISTS)) {
+        snprintf(detail_out, detail_cap, "model '%s' not found (expected %s; run: voxtype setup --download --model %s)",
+                 cfg->preview_model ? cfg->preview_model : "small",
+                 mpath ? mpath : "unset",
+                 cfg->preview_model ? cfg->preview_model : "small");
+        return false;
     }
-    snprintf(detail_out, detail_cap, "model '%s' not found (expected %s; run: voxtype setup --download --model %s)",
-             cfg->preview_model ? cfg->preview_model : "small",
-             mpath ? mpath : "unset",
-             cfg->preview_model ? cfg->preview_model : "small");
-    return false;
+
+    ggml_backend_dev_t gpu = find_gpu_device();
+    if (cfg->preview_use_gpu && !gpu) {
+        snprintf(detail_out, detail_cap,
+                 "GPU backend missing (install ggml-vulkan on Arch/CachyOS, or set use_gpu=false with model=tiny)");
+        return false;
+    }
+
+    snprintf(detail_out, detail_cap, "audio=%s | device=%s | model=%s | interval=%dms",
+             vox_audio_backend()->name,
+             (cfg->preview_use_gpu && gpu) ? ggml_backend_dev_name(gpu) : "CPU",
+             cfg->preview_model,
+             cfg->preview_interval_ms);
+    return true;
 }
 
 static const VoxPreviewBackend kWhisperCppPreview = {

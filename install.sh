@@ -27,7 +27,7 @@ done
 
 detect_distro_cmd() {
     if command -v pacman >/dev/null 2>&1; then
-        echo "sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl pipewire whisper-cpp wtype wl-clipboard"
+        echo "sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl pipewire whisper-cpp ggml-vulkan wtype wl-clipboard"
     elif command -v dnf >/dev/null 2>&1; then
         echo "sudo dnf install -y gcc make pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel json-glib-devel libcurl-devel pipewire-devel wtype wl-clipboard"
     elif command -v apt-get >/dev/null 2>&1; then

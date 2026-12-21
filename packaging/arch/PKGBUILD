@@ -9,6 +9,7 @@ license=('MIT')
 depends=('gtk4' 'gtk4-layer-shell' 'cairo' 'glib2' 'json-glib' 'curl' 'pipewire' 'whisper-cpp' 'wtype' 'wl-clipboard')
 makedepends=('git' 'gcc' 'make' 'pkgconf')
 optdepends=(
+    'ggml-vulkan: GPU-accelerated real-time live preview via Vulkan (strongly recommended)'
     'voxtype-bin: local Whisper push-to-talk ASR & Wayland injection daemon'
     'ollama: fast local LLM post-processing & Voice Edit'
     'matugen: dynamic Material 3 wallpaper colors'
