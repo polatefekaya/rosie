@@ -20,8 +20,6 @@ typedef enum {
     VOX_POS_TOP_CENTER,
     VOX_POS_TOP_LEFT,
     VOX_POS_TOP_RIGHT,
-    VOX_POS_CENTER_LEFT,
-    VOX_POS_CENTER_RIGHT,
     VOX_POS_CENTER,
 } VoxPosition;
 

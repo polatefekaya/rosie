@@ -2,10 +2,10 @@
 # Changes to [hud] settings hot-reload automatically.
 
 [hud]
-# Screen anchor position (9 supported positions):
+# Screen anchor position (7 supported positions):
 #   "bottom-center" (default) | "bottom-left" | "bottom-right"
 #   "top-center"              | "top-left"    | "top-right"
-#   "center-left"             | "center-right"| "center"
+#   "center"
 position = "bottom-center"
 
 # Ambient glow color palette (max 3 harmonious flowing hues):

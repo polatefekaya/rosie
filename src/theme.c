@@ -104,7 +104,7 @@ char *vox_theme_build_css(const VoxTheme *t) {
     return g_strdup_printf(
         "window { background-color: transparent; }\n"
         ".hud-shell {\n"
-        "  background-color: rgba(%d, %d, %d, 0.84);\n"
+        "  background-color: rgba(%d, %d, %d, 0.87);\n"
         "  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.055) 0%%, rgba(255, 255, 255, 0.01) 42%%, rgba(0, 0, 0, 0.16) 100%%);\n"
         "  border: none;\n"
         "  border-radius: 999px;\n"
@@ -114,7 +114,7 @@ char *vox_theme_build_css(const VoxTheme *t) {
         "}\n"
         ".hud-shell.paused { border-radius: 999px; padding: 10px 18px 10px 18px; }\n"
         ".hud-shell.warning {\n"
-        "  background-color: rgba(%d, %d, %d, 0.86);\n"
+        "  background-color: rgba(%d, %d, %d, 0.88);\n"
         "  border-radius: 999px;\n"
         "  padding: 10px 20px 8px 20px;\n"
         "}\n"

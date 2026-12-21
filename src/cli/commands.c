@@ -471,7 +471,7 @@ int vox_cmd_init(const char *config_path) {
         const char *starter =
             "# voxglow configuration (~/.config/voxglow/config.toml)\n\n"
             "[hud]\n"
-            "# Positions: bottom-center | bottom-left | bottom-right | top-center | top-left | top-right | center-left | center-right | center\n"
+            "# Positions: bottom-center | bottom-left | bottom-right | top-center | top-left | top-right | center\n"
             "position = \"bottom-center\"\n"
             "# Palettes (max 3 colors): gemini | matugen | aurora | sunset | custom\n"
             "palette = \"gemini\"\n"

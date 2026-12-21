@@ -29,8 +29,6 @@ static const char *const kPositionNames[] = {
     [VOX_POS_TOP_CENTER]    = "top-center",
     [VOX_POS_TOP_LEFT]      = "top-left",
     [VOX_POS_TOP_RIGHT]     = "top-right",
-    [VOX_POS_CENTER_LEFT]   = "center-left",
-    [VOX_POS_CENTER_RIGHT]  = "center-right",
     [VOX_POS_CENTER]        = "center",
 };
 

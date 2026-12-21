@@ -29,8 +29,7 @@ static void print_help(void) {
         "Options (daemon / preview / doctor / init / postprocess / pause):\n"
         "  --config <path>         Path to voxglow config.toml\n"
         "  --position <pos>        bottom-center | bottom-left | bottom-right |\n"
-        "                          top-center | top-left | top-right |\n"
-        "                          center-left | center-right | center\n"
+        "                          top-center | top-left | top-right | center\n"
         "  --palette <name>        gemini | matugen | aurora | sunset | custom\n"
         "  -h, --help              Show this help\n",
         vox_asr_backend()->name,

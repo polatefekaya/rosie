@@ -14,7 +14,7 @@ A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation comp
   - Inspired by Google's AI-era Material 3 / Gemini overlay aesthetic, `voxglow` paints a continuously flowing 3-color light wash emerging seamlessly from the anchored screen edge behind a borderless tonal pill on Wayland's `overlay` layer (above fullscreen apps, 100% click-through, never stealing focus).
   - Clean humanist sans-serif typography (`Adwaita Sans` / `Fira Sans` / `Noto Sans`) and live Matugen wallpaper color sync (`~/.config/hypr/colors.conf`) with a dark Material 3 fallback.
 - **9 anchorable positions & 5 curated palettes (max 3 colors):**
-  - Stick the HUD to `bottom-center`, `bottom-left`, `bottom-right`, `top-center`, `top-left`, `top-right`, `center-left`, `center-right`, or `center` — with automatic edge-aware glow direction.
+  - Stick the HUD to `bottom-center`, `bottom-left`, `bottom-right`, `top-center`, `top-left`, `top-right`, or `center` — with automatic edge-aware glow & caption alignment.
   - Palettes: `gemini` *(default)*, `matugen`, `aurora`, `sunset`, or `custom` (up to 3 hex colors). Changes in `~/.config/voxglow/config.toml` hot-reload live.
 - **Real-time waveform, live captions & token-by-token polishing:**
   - Reads binary audio frames directly from Voxtype's `audio.sock` Unix socket at 60 FPS with damped spring physics (26 crisp rounded bars + smooth level bar).
@@ -143,7 +143,7 @@ Available options in [`build.conf`](build.conf):
 | `AUDIO_BACKEND` | `pipewire`, `pulse`, `none` | `pipewire` |
 | `PREVIEW_BACKEND` | `whispercpp`, `none` *(drops `libwhisper`)* | `whispercpp` |
 | `ENABLE_HYPRLAND` / `ENABLE_SWAY` / `ENABLE_NIRI` | `1`, `0` | `1` |
-| `DEFAULT_POSITION` | Any of the 9 positions | `bottom-center` |
+| `DEFAULT_POSITION` | Any of the 7 positions | `bottom-center` |
 | `DEFAULT_PALETTE` | `gemini`, `matugen`, `aurora`, `sunset`, `custom` | `gemini` |
 | `DEFAULT_LLM_URL` / `DEFAULT_LLM_MODEL` | Endpoint URL / model string | Ollama `gemma4:e2b` |
 | `DEFAULT_PREVIEW_MODEL` | `tiny`, `base`, `small`, or `.bin` path | `small` |

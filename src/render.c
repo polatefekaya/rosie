@@ -134,18 +134,51 @@ static void paint_unified_wash(
     cairo_restore(cr);
 }
 
+/* Paint a wide, ultra-soft dark ambient scrim BEHIND the colored glow so the glow, pill,
+ * and floating captions stay effortlessly readable even over bright white windows or dense text.
+ */
+static void paint_dark_scrim(
+    cairo_t *cr,
+    double   ox,
+    double   oy,
+    double   rx,
+    double   ry,
+    double   peak_alpha
+) {
+    if (rx <= 2.0 || ry <= 2.0 || peak_alpha <= 0.002) return;
+
+    cairo_save(cr);
+    cairo_rectangle(cr, ox - rx, oy - ry, rx * 2.0, ry * 2.0);
+    cairo_clip(cr);
+
+    cairo_translate(cr, ox, oy);
+    cairo_scale(cr, rx, ry);
+    cairo_pattern_t *scrim = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    cairo_pattern_add_color_stop_rgba(scrim, 0.00, 0.012, 0.016, 0.028, peak_alpha);
+    cairo_pattern_add_color_stop_rgba(scrim, 0.34, 0.012, 0.016, 0.028, peak_alpha * 0.78);
+    cairo_pattern_add_color_stop_rgba(scrim, 0.64, 0.012, 0.016, 0.028, peak_alpha * 0.34);
+    cairo_pattern_add_color_stop_rgba(scrim, 0.86, 0.012, 0.016, 0.028, peak_alpha * 0.08);
+    cairo_pattern_add_color_stop_rgba(scrim, 1.00, 0.012, 0.016, 0.028, 0.00);
+    cairo_set_source(cr, scrim);
+    cairo_paint(cr);
+    cairo_pattern_destroy(scrim);
+    cairo_restore(cr);
+}
+
 void vox_render_ambient_glow(
     cairo_t            *cr,
     const VoxGlowFrame *f,
     const VoxConfig    *cfg,
     const VoxTheme     *theme
 ) {
-    if (cfg->glow_intensity <= 0.01 || f->mode == VOX_MODE_HIDDEN) return;
+    if (f->mode == VOX_MODE_HIDDEN) return;
     if (f->width <= 4.0 || f->height <= 4.0) return;
+
+    double enter = clamp01(f->enter_progress);
+    if (enter <= 0.005) return;
 
     double ox = f->pill_cx;
     double oy = f->pill_cy;
-    bool vertical = false;
     bool centered = false;
 
     switch (cfg->position) {
@@ -159,81 +192,77 @@ void vox_render_ambient_glow(
         case VOX_POS_TOP_RIGHT:
             oy = 0.0;
             break;
-        case VOX_POS_CENTER_LEFT:
-            ox = 0.0;
-            vertical = true;
-            break;
-        case VOX_POS_CENTER_RIGHT:
-            ox = f->width;
-            vertical = true;
-            break;
         case VOX_POS_CENTER:
         default:
             centered = true;
             break;
     }
 
+    double span  = fmax(f->pill_w, 340.0) * (0.72 + 0.28 * enter);
+    double reach = (centered ? fmax(f->pill_h * 3.1, 185.0)
+                             : fmin(f->height * 0.94, 295.0))
+                   * (0.38 + 0.62 * enter);
+
+    /* Layer 1 (very back): wide dark contrast veil behind the colored glow & widget.
+     * Kept <= 0.56 so combined (scrim OVER glow) stays strictly below Hyprland's
+     * ignore_alpha=0.83 and never causes a blur-edge ring outside the frosted pill.
+     */
+    double scrim_rx = fmin(span * 1.68, f->width * 0.48);
+    double scrim_ry = fmin(reach * 1.02, centered ? f->height * 0.48 : f->height * 0.96);
+    paint_dark_scrim(cr, ox, oy, scrim_rx, scrim_ry, 0.56 * enter);
+
+    if (cfg->glow_intensity <= 0.01) return;
+
     VoxRgb base[3];
     vox_render_resolve_palette(cfg, theme, base);
-
-    double enter = clamp01(f->enter_progress);
-    if (enter <= 0.005) return;
-
-    double span  = fmax(f->pill_w, 340.0) * (0.72 + 0.28 * enter);
-    double reach = (centered ? fmax(f->pill_h * 2.6, 155.0)
-                             : fmax(145.0, fmin(f->height, f->width) * 0.94))
-                   * (0.38 + 0.62 * enter);
     double k = cfg->glow_intensity * enter;
 
     if (f->mode == VOX_MODE_RECORDING) {
         double phase  = f->anim_time * 0.28;
         double energy = 0.88 + 0.42 * f->voice_level;
-        double along  = span * (1.28 + 0.14 * f->voice_level);
-        double depth  = reach * (0.90 + 0.14 * f->voice_level);
-        /* Cap wash alpha <= 0.68 so Hyprland's frosted-glass blur (ignore_alpha=0.72)
-         * blurs ONLY the pill surface and leaves the ambient glow razor-smooth.
-         */
-        paint_unified_wash(cr, ox, oy, vertical ? depth : along, vertical ? along : depth,
-                           vertical, base, phase, fmin(0.64, 0.48 * energy * k));
+        double along  = fmin(span * (1.36 + 0.14 * f->voice_level), f->width * 0.46);
+        double depth  = fmin(reach * (0.86 + 0.12 * f->voice_level), f->height * 0.92);
+        paint_unified_wash(cr, ox, oy, along, depth,
+                           false, base, phase, fmin(0.48, 0.38 * energy * k));
 
-        double rim_a = span * 0.92;
+        double rim_a = fmin(span * 0.98, f->width * 0.42);
         double rim_d = reach * 0.34;
-        paint_unified_wash(cr, ox, oy, vertical ? rim_d : rim_a, vertical ? rim_a : rim_d,
-                           vertical, base, phase * 1.45 + 0.18, fmin(0.68, 0.54 * energy * k));
+        paint_unified_wash(cr, ox, oy, rim_a, rim_d,
+                           false, base, phase * 1.45 + 0.18, fmin(0.54, 0.44 * energy * k));
 
     } else if (f->mode == VOX_MODE_TRANSCRIBING) {
         double phase = f->anim_time * 0.62;
-        double along = span * 1.32;
-        double depth = reach * 0.94;
-        paint_unified_wash(cr, ox, oy, vertical ? depth : along, vertical ? along : depth,
-                           vertical, base, phase, fmin(0.66, 0.54 * k));
+        double along = fmin(span * 1.40, f->width * 0.46);
+        double depth = fmin(reach * 0.88, f->height * 0.92);
+        paint_unified_wash(cr, ox, oy, along, depth,
+                           false, base, phase, fmin(0.50, 0.42 * k));
 
-        double rim_a = span * 0.95;
+        double rim_a = fmin(span * 1.00, f->width * 0.42);
         double rim_d = reach * 0.32;
-        paint_unified_wash(cr, ox, oy, vertical ? rim_d : rim_a, vertical ? rim_a : rim_d,
-                           vertical, base, phase * 1.35 + 0.25, fmin(0.68, 0.58 * k));
+        paint_unified_wash(cr, ox, oy, rim_a, rim_d,
+                           false, base, phase * 1.35 + 0.25, fmin(0.54, 0.46 * k));
 
     } else if (f->mode == VOX_MODE_PAUSED) {
         VoxRgb paused[3] = {{0.30, 0.48, 1.0}, {0.56, 0.36, 1.0}, {0.24, 0.64, 0.96}};
         double breathe = 0.88 + 0.12 * sin(f->anim_time * 1.8);
-        double along = span * 1.18;
-        double depth = reach * 0.82;
-        paint_unified_wash(cr, ox, oy, vertical ? depth : along, vertical ? along : depth,
-                           vertical, paused, f->anim_time * 0.12, fmin(0.60, 0.46 * breathe * k));
+        double along = fmin(span * 1.24, f->width * 0.46);
+        double depth = fmin(reach * 0.78, f->height * 0.90);
+        paint_unified_wash(cr, ox, oy, along, depth,
+                           false, paused, f->anim_time * 0.12, fmin(0.46, 0.38 * breathe * k));
 
     } else if (f->mode == VOX_MODE_DONE) {
         double breathe = 0.92 + 0.08 * sin(f->anim_time * 2.0);
-        double along = span * 1.22;
-        double depth = reach * 0.86;
-        paint_unified_wash(cr, ox, oy, vertical ? depth : along, vertical ? along : depth,
-                           vertical, base, f->anim_time * 0.20, fmin(0.62, 0.48 * breathe * k));
+        double along = fmin(span * 1.28, f->width * 0.46);
+        double depth = fmin(reach * 0.82, f->height * 0.90);
+        paint_unified_wash(cr, ox, oy, along, depth,
+                           false, base, f->anim_time * 0.20, fmin(0.48, 0.40 * breathe * k));
 
     } else if (f->mode == VOX_MODE_WARNING) {
         VoxRgb warn[3] = {{1.0, 0.30, 0.36}, {1.0, 0.56, 0.22}, {0.98, 0.26, 0.52}};
-        double along = span * 1.20;
-        double depth = reach * 0.88;
-        paint_unified_wash(cr, ox, oy, vertical ? depth : along, vertical ? along : depth,
-                           vertical, warn, f->anim_time * 0.30, fmin(0.68, 0.54 * k));
+        double along = fmin(span * 1.26, f->width * 0.46);
+        double depth = fmin(reach * 0.84, f->height * 0.90);
+        paint_unified_wash(cr, ox, oy, along, depth,
+                           false, warn, f->anim_time * 0.30, fmin(0.52, 0.44 * k));
     }
 }
 

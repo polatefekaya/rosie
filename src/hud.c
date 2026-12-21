@@ -34,15 +34,13 @@
 #include <unistd.h>
 
 #define NUM_BARS             26
-/* Compact Wayland layer surfaces (centered via layer-shell anchors instead of full-monitor
- * strips -> ~2.5x less texture upload & compositor damage on 1440p/4K monitors!).
+/* Generous centered Wayland layer surfaces so the dark contrast scrim + 3-color ambient
+ * glow fade cleanly to 0% alpha with zero edge clipping across all 7 screen positions.
  */
-#define HORIZ_SURF_WIDTH     1120
-#define HORIZ_SURF_HEIGHT    250
-#define VERT_SURF_WIDTH      640
-#define VERT_SURF_HEIGHT     440
-#define CENTER_SURF_WIDTH    960
-#define CENTER_SURF_HEIGHT   360
+#define HORIZ_SURF_WIDTH     1440
+#define HORIZ_SURF_HEIGHT    320
+#define CENTER_SURF_WIDTH    1160
+#define CENTER_SURF_HEIGHT   420
 #define CAPTION_WIDTH_MULT   1.50
 
 typedef struct {
@@ -251,21 +249,6 @@ static void hud_apply_position(HudApp *h) {
             gtk_widget_set_halign(h->wrapper, GTK_ALIGN_CENTER);
         }
 
-    } else if (pos == VOX_POS_CENTER_LEFT || pos == VOX_POS_CENTER_RIGHT) {
-        gtk_layer_set_anchor(win, pos == VOX_POS_CENTER_LEFT ? GTK_LAYER_SHELL_EDGE_LEFT : GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
-        gtk_widget_set_size_request(h->overlay, VERT_SURF_WIDTH, VERT_SURF_HEIGHT);
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), VERT_SURF_WIDTH);
-        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->glow_area), VERT_SURF_HEIGHT);
-        gtk_window_set_default_size(win, VERT_SURF_WIDTH, VERT_SURF_HEIGHT);
-        gtk_widget_set_valign(h->wrapper, GTK_ALIGN_CENTER);
-        if (pos == VOX_POS_CENTER_LEFT) {
-            gtk_widget_set_halign(h->wrapper, GTK_ALIGN_START);
-            gtk_widget_set_margin_start(h->wrapper, em);
-        } else {
-            gtk_widget_set_halign(h->wrapper, GTK_ALIGN_END);
-            gtk_widget_set_margin_end(h->wrapper, em);
-        }
-
     } else {
         gtk_widget_set_size_request(h->overlay, CENTER_SURF_WIDTH, CENTER_SURF_HEIGHT);
         gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->glow_area), CENTER_SURF_WIDTH);
@@ -303,10 +286,6 @@ static void hud_apply_edge_margin(HudApp *h, int margin_px) {
         gtk_widget_set_margin_bottom(h->wrapper, margin_px);
     } else if (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT) {
         gtk_widget_set_margin_top(h->wrapper, margin_px);
-    } else if (pos == VOX_POS_CENTER_LEFT) {
-        gtk_widget_set_margin_start(h->wrapper, margin_px);
-    } else if (pos == VOX_POS_CENTER_RIGHT) {
-        gtk_widget_set_margin_end(h->wrapper, margin_px);
     }
 }
 
@@ -892,10 +871,10 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     bool place_above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
     VoxCaptionAlign align = VOX_CAP_ALIGN_CENTER;
     double anchor_x = cx;
-    if (pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_CENTER_LEFT) {
+    if (pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_TOP_LEFT) {
         align    = VOX_CAP_ALIGN_LEFT;
         anchor_x = pill_left;
-    } else if (pos == VOX_POS_BOTTOM_RIGHT || pos == VOX_POS_TOP_RIGHT || pos == VOX_POS_CENTER_RIGHT) {
+    } else if (pos == VOX_POS_BOTTOM_RIGHT || pos == VOX_POS_TOP_RIGHT) {
         align    = VOX_CAP_ALIGN_RIGHT;
         anchor_x = pill_right;
     }
