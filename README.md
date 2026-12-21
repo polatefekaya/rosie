@@ -81,12 +81,12 @@ Copy [`examples/voxglow-config.toml`](examples/voxglow-config.toml) to `~/.confi
   - Bottom edge: `bottom-center` *(default)*, `bottom-left`, `bottom-right`
   - Top edge: `top-center`, `top-left`, `top-right`
   - Side edges & center: `center-left`, `center-right`, `center`
-- **5 glow palettes:**
-  - `gemini` *(default)* — 4-color Google AI spectrum (electric blue, luminous violet, warm coral-rose, solar gold)
-  - `matugen` — full 4-tone wallpaper-derived Material 3 palette from `~/.config/hypr/colors.conf`
-  - `aurora` — emerald, arctic cyan, deep indigo, ultraviolet
-  - `sunset` — coral, tangerine gold, rose magenta, twilight plum
-  - `custom` — provide any 3–4 hex colors via `custom_colors = [...]`
+- **5 glow palettes (max 3 harmonious flowing hues):**
+  - `gemini` *(default)* — electric blue, luminous violet, vivid cyan-teal
+  - `matugen` — wallpaper-derived Material 3 palette (`primary`, `tertiary`, `secondary`) from `~/.config/hypr/colors.conf`
+  - `aurora` — emerald, sky cyan, ultraviolet
+  - `sunset` — coral, rose magenta, twilight violet
+  - `custom` — provide up to 3 hex colors via `custom_colors = [...]`
 
 You can also override position or palette directly via CLI (`voxglow --position bottom-right --palette aurora`) or environment variables.
 

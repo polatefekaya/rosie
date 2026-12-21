@@ -7,12 +7,12 @@
 #   "center-left"             | "center-right"| "center"
 position = "bottom-center"
 
-# Ambient glow color palette:
-#   "gemini"  (default — 4-color electric blue, violet, coral-rose, and warm gold/cyan)
-#   "matugen" (wallpaper-derived Material 3 tokens from ~/.config/hypr/colors.conf)
-#   "aurora"  (emerald, cyan, deep indigo, electric violet)
-#   "sunset"  (coral, tangerine gold, rose magenta, twilight plum)
-#   "custom"  (uses custom_colors below)
+# Ambient glow color palette (max 3 harmonious flowing hues):
+#   "gemini"  (default — electric blue, luminous violet, vivid cyan-teal)
+#   "matugen" (wallpaper-derived Material 3 primary, tertiary, secondary)
+#   "aurora"  (emerald, sky cyan, ultraviolet)
+#   "sunset"  (coral, rose magenta, twilight violet)
+#   "custom"  (uses custom_colors below — up to 3 hex colors)
 palette = "gemini"
 
 # Glow brightness multiplier (0.0 disables glow, 1.0 = default, up to 1.8)

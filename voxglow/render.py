@@ -1,4 +1,4 @@
-"""Cairo renderers for 9-position edge-aware multi-color ambient glow, shapes, waveform, and progress."""
+"""Cairo renderers for unified 3-color flowing ambient glow, shapes, waveform, and progress."""
 
 import math
 import cairo
@@ -19,27 +19,7 @@ def draw_rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> N
     cr.close_path()
 
 
-def _draw_orb(cr, cx: float, cy: float, rx: float, ry: float, rgb, alpha: float) -> None:
-    """Paint a rich, feathered elliptical light cloud."""
-    if rx <= 1.0 or ry <= 1.0 or alpha <= 0.002:
-        return
-    cr.save()
-    cr.translate(cx, cy)
-    cr.scale(rx, ry)
-    grad = cairo.RadialGradient(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-    r, g, b = rgb
-    grad.add_color_stop_rgba(0.00, r, g, b, alpha)
-    grad.add_color_stop_rgba(0.30, r, g, b, alpha * 0.68)
-    grad.add_color_stop_rgba(0.60, r, g, b, alpha * 0.24)
-    grad.add_color_stop_rgba(0.84, r, g, b, alpha * 0.05)
-    grad.add_color_stop_rgba(1.00, r, g, b, 0.0)
-    cr.set_source(grad)
-    cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * math.pi)
-    cr.fill()
-    cr.restore()
-
-
-def _saturate(rgb: tuple[float, float, float], boost: float = 1.4) -> tuple[float, float, float]:
+def _saturate(rgb: tuple[float, float, float], boost: float = 1.45) -> tuple[float, float, float]:
     r, g, b = rgb
     lum = 0.299 * r + 0.587 * g + 0.114 * b
     return (
@@ -49,48 +29,69 @@ def _saturate(rgb: tuple[float, float, float], boost: float = 1.4) -> tuple[floa
     )
 
 
+def _lerp_rgb(
+    a: tuple[float, float, float],
+    b: tuple[float, float, float],
+    t: float,
+) -> tuple[float, float, float]:
+    t = max(0.0, min(1.0, t))
+    return (
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    )
+
+
+def _sample_cycle(colors: tuple[tuple[float, float, float], ...], u: float) -> tuple[float, float, float]:
+    """Smoothly sample a cyclic 3-color spectrum at normalized position u."""
+    n = len(colors)
+    pos = (u % 1.0) * n
+    idx = int(pos) % n
+    nxt = (idx + 1) % n
+    frac = pos - math.floor(pos)
+    # Cosine ease for silky transitions
+    smooth = 0.5 - 0.5 * math.cos(frac * math.pi)
+    return _lerp_rgb(colors[idx], colors[nxt], smooth)
+
+
 def resolve_glow_palette(
     palette_name: str,
     rgb: dict,
     custom_colors: list[str] | None = None,
-) -> tuple[tuple[float, float, float], ...]:
-    """Return a 4-color luminous spectrum for the selected glow palette."""
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    """Return a cohesive 3-color luminous spectrum (maximum 3 hues)."""
     if palette_name == "custom" and custom_colors:
-        parsed = [hex_to_rgb(c) for c in custom_colors[:4]]
-        while len(parsed) < 4:
+        parsed = [hex_to_rgb(c) for c in custom_colors[:3]]
+        while len(parsed) < 3:
             parsed.append(parsed[-1])
-        return tuple(parsed)
+        return (parsed[0], parsed[1], parsed[2])
 
     if palette_name == "matugen":
         return (
-            _saturate(rgb["primary"], 1.55),
+            _saturate(rgb["primary"], 1.50),
             _saturate(rgb["tertiary"], 1.55),
-            _saturate(rgb["error"], 1.45),
-            _saturate(rgb["secondary"], 1.65),
+            _saturate(rgb["secondary"], 1.60),
         )
 
     if palette_name == "aurora":
         return (
-            (0.08, 0.90, 0.62),  # aurora emerald
-            (0.06, 0.84, 0.98),  # arctic cyan
-            (0.30, 0.44, 1.00),  # deep indigo
-            (0.68, 0.30, 1.00),  # ultraviolet
+            (0.08, 0.90, 0.66),  # emerald
+            (0.14, 0.72, 1.00),  # sky cyan
+            (0.54, 0.34, 1.00),  # ultraviolet
         )
 
     if palette_name == "sunset":
         return (
-            (1.00, 0.30, 0.36),  # coral red
-            (1.00, 0.68, 0.18),  # tangerine gold
-            (0.98, 0.24, 0.58),  # rose magenta
-            (0.56, 0.30, 0.94),  # twilight plum
+            (1.00, 0.32, 0.42),  # coral
+            (0.96, 0.28, 0.68),  # rose magenta
+            (0.56, 0.32, 0.98),  # twilight violet
         )
 
-    # Default: "gemini" — Google AI 4-color luminous spectrum
+    # Default: "gemini" — clean 3-color luminous AI spectrum (blue -> violet -> cyan)
     return (
-        (0.22, 0.52, 1.00),  # electric blue
-        (0.62, 0.36, 1.00),  # luminous violet
-        (1.00, 0.28, 0.44),  # warm coral-rose
-        (1.00, 0.72, 0.18),  # solar amber-gold
+        (0.24, 0.52, 1.00),  # electric blue
+        (0.60, 0.36, 1.00),  # luminous violet
+        (0.08, 0.88, 0.84),  # vivid cyan-teal
     )
 
 
@@ -101,16 +102,60 @@ def _anchor_origin(
     pill_cx: float,
     pill_cy: float,
 ) -> tuple[float, float, str]:
-    """Return (origin_x, origin_y, axis) where axis is 'horiz', 'vert', or 'center'."""
     if position.startswith("bottom"):
-        return pill_cx, h + 6.0, "horiz"
+        return pill_cx, h, "horiz"
     if position.startswith("top"):
-        return pill_cx, -6.0, "horiz"
+        return pill_cx, 0.0, "horiz"
     if position == "center-left":
-        return -6.0, pill_cy, "vert"
+        return 0.0, pill_cy, "vert"
     if position == "center-right":
-        return w + 6.0, pill_cy, "vert"
+        return w, pill_cy, "vert"
     return pill_cx, pill_cy, "center"
+
+
+def _paint_unified_wash(
+    cr,
+    ox: float,
+    oy: float,
+    rx: float,
+    ry: float,
+    axis: str,
+    colors: tuple[tuple[float, float, float], ...],
+    phase: float,
+    peak_alpha: float,
+) -> None:
+    """Paint ONE continuous flowing 3-color gradient masked by a single silky elliptical falloff."""
+    if rx <= 2.0 or ry <= 2.0 or peak_alpha <= 0.002:
+        return
+
+    cr.save()
+
+    # Flowing 3-color linear gradient along the pill's main axis (colors visibly glide!)
+    if axis == "vert":
+        color_grad = cairo.LinearGradient(ox, oy - ry, ox, oy + ry)
+    else:
+        color_grad = cairo.LinearGradient(ox - rx, oy, ox + rx, oy)
+
+    # 7 smooth stops sampled from the continuously shifting 3-color ring
+    for idx in range(7):
+        stop = idx / 6.0
+        r, g, b = _sample_cycle(colors, stop * 0.95 - phase)
+        color_grad.add_color_stop_rgba(stop, r, g, b, 1.0)
+
+    cr.set_source(color_grad)
+
+    # Single unified radial alpha mask -> zero separate circles, zero hard edges
+    cr.translate(ox, oy)
+    cr.scale(rx, ry)
+    mask = cairo.RadialGradient(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    mask.add_color_stop_rgba(0.00, 1.0, 1.0, 1.0, peak_alpha)
+    mask.add_color_stop_rgba(0.30, 1.0, 1.0, 1.0, peak_alpha * 0.72)
+    mask.add_color_stop_rgba(0.60, 1.0, 1.0, 1.0, peak_alpha * 0.28)
+    mask.add_color_stop_rgba(0.84, 1.0, 1.0, 1.0, peak_alpha * 0.06)
+    mask.add_color_stop_rgba(1.00, 1.0, 1.0, 1.0, 0.0)
+    cr.mask(mask)
+
+    cr.restore()
 
 
 def draw_ambient_glow(
@@ -130,7 +175,7 @@ def draw_ambient_glow(
     pill_cx: float | None = None,
     pill_cy: float | None = None,
 ) -> None:
-    """Paint a rich 4-color edge-aware ambient glow behind the floating pill."""
+    """Paint one unified, living, continuously flowing 3-color glow from the anchored screen edge."""
     if intensity <= 0.01:
         return
 
@@ -138,85 +183,53 @@ def draw_ambient_glow(
     pcy = h / 2.0 if pill_cy is None else pill_cy
     ox, oy, axis = _anchor_origin(position, w, h, pcx, pcy)
 
-    c0, c1, c2, c3 = resolve_glow_palette(palette_name, rgb, custom_colors)
-    span = max(pill_width, 360.0)
-    reach = max(145.0, min(h, w) * 0.90) if axis != "center" else max(pill_height * 2.4, 155.0)
+    base_colors = resolve_glow_palette(palette_name, rgb, custom_colors)
+    span = max(pill_width, 380.0)
+    reach = max(150.0, min(h, w) * 0.94) if axis != "center" else max(pill_height * 2.6, 165.0)
 
-    def paint_orbs(specs):
-        """specs: list of (along_offset, cross_shift, along_r, cross_r, color, alpha)."""
-        for along, cross, ar, cr_rad, col, alpha in specs:
-            a = max(0.0, min(0.95, alpha * intensity))
-            if axis == "horiz":
-                sign = -1.0 if position.startswith("bottom") else 1.0
-                _draw_orb(cr, ox + along, oy + sign * cross, ar, cr_rad, col, a)
-            elif axis == "vert":
-                sign = 1.0 if position == "center-left" else -1.0
-                _draw_orb(cr, ox + sign * cross, oy + along, cr_rad, ar, col, a)
-            else:
-                _draw_orb(cr, ox + along, oy + cross, ar, cr_rad, col, a)
+    def make_radii(along_radius: float, depth_radius: float) -> tuple[float, float]:
+        if axis == "vert":
+            return depth_radius, along_radius
+        return along_radius, depth_radius
 
     if mode == "recording":
-        energy = 0.88 + 0.52 * voice_level
-        drift = math.sin(anim_time * 1.55) * (span * 0.20)
-        sway = math.cos(anim_time * 1.15) * (span * 0.14)
-        depth = reach * (0.86 + 0.22 * voice_level)
+        # Smooth continuous color drift + voice-reactive swell (max 3 colors)
+        phase = anim_time * 0.28
+        energy = 0.88 + 0.42 * voice_level
+        rx, ry = make_radii(span * (1.28 + 0.14 * voice_level), reach * (0.90 + 0.14 * voice_level))
+        _paint_unified_wash(cr, ox, oy, rx, ry, axis, base_colors, phase, min(0.72, 0.54 * energy * intensity))
 
-        # Spread all 4 spectral hues cleanly across the horizon so every color shines
-        paint_orbs([
-            (-span * 0.56 + drift * 0.6, 0.0, span * 0.56, depth * 0.96, c0, 0.52 * energy),
-            (-span * 0.16 - sway * 0.7,  0.0, span * 0.52, depth * 1.02, c2, 0.56 * energy),
-            ( span * 0.22 + sway * 0.6,  0.0, span * 0.52, depth * 0.98, c1, 0.50 * energy),
-            ( span * 0.58 - drift * 0.5, 0.0, span * 0.54, depth * 0.92, c3, 0.48 * energy),
-            # Bright luminous horizon rim closest to the screen edge
-            ( drift * 0.45,              0.0, span * 0.72, depth * 0.36, c2, 0.62 * energy),
-            (-drift * 0.35,              0.0, span * 0.58, depth * 0.30, c0, 0.48 * energy),
-        ])
+        # Brighter concentrated horizon rim along the very screen edge (slightly faster phase)
+        rim_rx, rim_ry = make_radii(span * 0.92, reach * 0.34)
+        _paint_unified_wash(cr, ox, oy, rim_rx, rim_ry, axis, base_colors, phase * 1.45 + 0.18, min(0.88, 0.62 * energy * intensity))
 
     elif mode == "transcribing":
-        # Fluid 4-color Gemini AI energy sweep
-        sweep = math.sin(anim_time * 2.3) * (span * 0.42)
-        counter = math.cos(anim_time * 1.85) * (span * 0.34)
-        depth = reach * 0.94
+        # Faster fluid color glide during AI processing
+        phase = anim_time * 0.62
+        rx, ry = make_radii(span * 1.32, reach * 0.94)
+        _paint_unified_wash(cr, ox, oy, rx, ry, axis, base_colors, phase, min(0.78, 0.60 * intensity))
 
-        paint_orbs([
-            (-span * 0.44 + sweep,       0.0, span * 0.62, depth,        c0, 0.62),
-            (-span * 0.08 - counter,     0.0, span * 0.58, depth * 0.96, c1, 0.58),
-            ( span * 0.26 + counter,     0.0, span * 0.56, depth * 0.92, c3, 0.48),
-            ( span * 0.48 - sweep * 0.8, 0.0, span * 0.58, depth * 0.90, c2, 0.46),
-            ( sweep * 0.65,              0.0, span * 0.56, depth * 0.32, (0.58, 0.82, 1.0), 0.72),
-        ])
+        rim_rx, rim_ry = make_radii(span * 0.95, reach * 0.32)
+        _paint_unified_wash(cr, ox, oy, rim_rx, rim_ry, axis, base_colors, phase * 1.35 + 0.25, min(0.90, 0.70 * intensity))
 
     elif mode == "paused":
+        phase = anim_time * 0.12
         breathe = 0.88 + 0.12 * math.sin(anim_time * 1.8)
-        depth = reach * 0.82
-        calm_blue = (0.32, 0.48, 1.0)
-        calm_violet = (0.58, 0.36, 1.0)
-        paint_orbs([
-            (-span * 0.30, 0.0, span * 0.66, depth,        calm_blue,   0.46 * breathe),
-            ( span * 0.30, 0.0, span * 0.66, depth * 0.94, calm_violet, 0.42 * breathe),
-            ( 0.0,         0.0, span * 0.55, depth * 0.30, (0.66, 0.74, 1.0), 0.54 * breathe),
-        ])
+        paused_colors = ((0.30, 0.48, 1.0), (0.56, 0.36, 1.0), (0.24, 0.64, 0.96))
+        rx, ry = make_radii(span * 1.18, reach * 0.82)
+        _paint_unified_wash(cr, ox, oy, rx, ry, axis, paused_colors, phase, min(0.62, 0.46 * breathe * intensity))
 
     elif mode == "done":
-        breathe = 0.92 + 0.08 * math.sin(anim_time * 2.1)
-        depth = reach * 0.86
-        vivid_p = _saturate(rgb["primary"], 1.45)
-        paint_orbs([
-            (-span * 0.34, 0.0, span * 0.68, depth,        vivid_p, 0.48 * breathe),
-            ( 0.0,         0.0, span * 0.64, depth * 0.92, c0,      0.38 * breathe),
-            ( span * 0.34, 0.0, span * 0.62, depth * 0.88, c3,      0.32 * breathe),
-            ( 0.0,         0.0, span * 0.58, depth * 0.32, vivid_p, 0.58 * breathe),
-        ])
+        phase = anim_time * 0.20
+        breathe = 0.92 + 0.08 * math.sin(anim_time * 2.0)
+        rx, ry = make_radii(span * 1.22, reach * 0.86)
+        _paint_unified_wash(cr, ox, oy, rx, ry, axis, base_colors, phase, min(0.64, 0.48 * breathe * intensity))
 
     elif mode == "warning":
-        depth = reach * 0.88
-        amber = (1.0, 0.68, 0.16)
-        coral = (1.0, 0.28, 0.34)
-        paint_orbs([
-            (-span * 0.28, 0.0, span * 0.70, depth,        amber, 0.56),
-            ( span * 0.28, 0.0, span * 0.70, depth * 0.94, coral, 0.50),
-            ( 0.0,         0.0, span * 0.58, depth * 0.32, amber, 0.68),
-        ])
+        phase = anim_time * 0.30
+        warn_colors = ((1.0, 0.30, 0.36), (1.0, 0.56, 0.22), (0.98, 0.26, 0.52))
+        rx, ry = make_radii(span * 1.20, reach * 0.88)
+        _paint_unified_wash(cr, ox, oy, rx, ry, axis, warn_colors, phase, min(0.72, 0.56 * intensity))
 
 
 def m3_shape_radius(theta: float, shape_idx: int) -> float:
@@ -324,15 +337,16 @@ def draw_waveform(
     palette_name: str = "gemini",
     custom_colors: list[str] | None = None,
 ) -> None:
-    c0, c1, c2, c3 = resolve_glow_palette(palette_name, rgb, custom_colors)
+    colors = resolve_glow_palette(palette_name, rgb, custom_colors)
 
     if mode == "transcribing":
         mid_y = h / 2.0
+        phase = anim_time * 0.55
         grad = cairo.LinearGradient(0, 0, w, 0)
-        grad.add_color_stop_rgba(0.00, *c0, 0.94)
-        grad.add_color_stop_rgba(0.38, *c1, 0.98)
-        grad.add_color_stop_rgba(0.72, *c2, 0.96)
-        grad.add_color_stop_rgba(1.00, *c3, 0.96)
+        for idx in range(5):
+            stop = idx / 4.0
+            r, g, b = _sample_cycle(colors, stop * 0.85 - phase)
+            grad.add_color_stop_rgba(stop, r, g, b, 0.96)
         cr.set_source(grad)
         cr.set_line_width(3.2)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
@@ -354,24 +368,18 @@ def draw_waveform(
     bar_w = max(2.8, (w - gap * (n - 1)) / n)
     mid_y = h / 2.0
     max_bar_h = h - 4.0
-
-    # Smooth horizontal spectral gradient across the waveform bars
-    grad = cairo.LinearGradient(0, 0, w, 0)
-    grad.add_color_stop_rgba(0.00, *c0, 0.95)
-    grad.add_color_stop_rgba(0.35, *c1, 0.95)
-    grad.add_color_stop_rgba(0.70, *c2, 0.98)
-    grad.add_color_stop_rgba(1.00, *c3, 0.95)
+    phase = anim_time * 0.28
 
     for i, raw in enumerate(bar_values):
-        val = max(0.06, min(1.0, raw))
-        bh = max(4.0, val * max_bar_h)
+        val = max(0.08, min(1.0, raw))
+        bh = max(4.2, val * max_bar_h)
         x = i * (bar_w + gap)
         y = mid_y - bh / 2.0
-        cr.save()
+
+        r, g, b = _sample_cycle(colors, (i / max(1, n - 1)) * 0.85 - phase)
+        cr.set_source_rgba(r, g, b, 0.50 + 0.50 * val)
         draw_rounded_rect(cr, x, y, bar_w, bh, bar_w / 2.0)
-        cr.set_source(grad)
-        cr.paint_with_alpha(0.45 + 0.55 * val)
-        cr.restore()
+        cr.fill()
 
 
 def draw_volume_bar(
@@ -384,7 +392,7 @@ def draw_volume_bar(
     palette_name: str = "gemini",
     custom_colors: list[str] | None = None,
 ) -> None:
-    c0, c1, c2, c3 = resolve_glow_palette(palette_name, rgb, custom_colors)
+    c0, c1, c2 = resolve_glow_palette(palette_name, rgb, custom_colors)
     tr_r, tr_g, tr_b = rgb["surface_container_highest"]
     cr.set_source_rgba(tr_r, tr_g, tr_b, 1.0)
     draw_rounded_rect(cr, 0, 1, w, h - 2, (h - 2) / 2.0)
@@ -394,8 +402,7 @@ def draw_volume_bar(
     if fill_w > 2.0:
         grad = cairo.LinearGradient(0, 0, w, 0)
         grad.add_color_stop_rgba(0.00, *c0, 0.98)
-        grad.add_color_stop_rgba(0.50, *c1, 0.98)
-        grad.add_color_stop_rgba(0.82, *c3, 0.98)
+        grad.add_color_stop_rgba(0.55, *c1, 0.98)
         grad.add_color_stop_rgba(1.00, *c2, 1.00)
         cr.set_source(grad)
         draw_rounded_rect(cr, 0, 1, fill_w, h - 2, (h - 2) / 2.0)
