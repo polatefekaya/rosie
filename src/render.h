@@ -30,6 +30,7 @@ typedef struct {
     double pill_cy;
     double anim_time;
     double voice_level;
+    double enter_progress; /* 0..1 smooth edge bloom (never detaches from screen bezel!) */
     VoxDisplayMode mode;
 } VoxGlowFrame;
 

@@ -176,10 +176,14 @@ void vox_render_ambient_glow(
     VoxRgb base[3];
     vox_render_resolve_palette(cfg, theme, base);
 
-    double span  = fmax(f->pill_w, 340.0);
-    double reach = centered ? fmax(f->pill_h * 2.6, 155.0)
-                            : fmax(145.0, fmin(f->height, f->width) * 0.94);
-    double k = cfg->glow_intensity;
+    double enter = clamp01(f->enter_progress);
+    if (enter <= 0.005) return;
+
+    double span  = fmax(f->pill_w, 340.0) * (0.72 + 0.28 * enter);
+    double reach = (centered ? fmax(f->pill_h * 2.6, 155.0)
+                             : fmax(145.0, fmin(f->height, f->width) * 0.94))
+                   * (0.38 + 0.62 * enter);
+    double k = cfg->glow_intensity * enter;
 
     if (f->mode == VOX_MODE_RECORDING) {
         double phase  = f->anim_time * 0.28;
@@ -303,33 +307,20 @@ void vox_render_wavy_progress(
     VoxDisplayMode  mode,
     const VoxTheme *theme
 ) {
-    double split_x = w * clamp01(frac);
-    double mid_y = h * 0.5;
+    (void)anim_time;
+    double clamped  = clamp01(frac);
+    double mid_y    = h * 0.5;
+    double active_w = w * clamped;
 
-    if (split_x < w - 4.0) {
-        VoxRgb bg = theme->surface_container_highest;
-        cairo_set_source_rgba(cr, bg.r, bg.g, bg.b, 0.88);
-        cairo_set_line_width(cr, 2.4);
-        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-        cairo_move_to(cr, fmin(w - 2.0, split_x + 4.0), mid_y);
-        cairo_line_to(cr, w - 2.0, mid_y);
-        cairo_stroke(cr);
-    }
+    /* Whisper-thin sleek hairline progress bar matching the dark smoked-glass pill. */
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.12);
+    draw_rounded_rect(cr, 0.0, mid_y - 1.0, w, 2.0, 1.0);
+    cairo_fill(cr);
 
-    if (split_x > 4.0) {
+    if (active_w > 2.0) {
         VoxRgb ac = (mode == VOX_MODE_WARNING) ? theme->error : saturate_rgb(theme->primary, 1.30);
-        cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.95);
-        cairo_set_line_width(cr, 2.6);
-        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-        cairo_new_path(cr);
-        int steps = (int)(split_x / 3.0);
-        if (steps < 8) steps = 8;
-        for (int i = 0; i <= steps; i++) {
-            double x = 2.0 + (split_x - 4.0) * ((double)i / (double)steps);
-            double y = mid_y + sin(x * 0.24 - anim_time * 4.5) * 1.9;
-            if (i == 0) cairo_move_to(cr, x, y);
-            else        cairo_line_to(cr, x, y);
-        }
-        cairo_stroke(cr);
+        cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.85);
+        draw_rounded_rect(cr, 0.0, mid_y - 1.0, active_w, 2.0, 1.0);
+        cairo_fill(cr);
     }
 }

@@ -10,7 +10,7 @@ enabled = false
 [audio]
 device = "default"
 sample_rate = 16000
-max_duration_secs = 180
+max_duration_secs = 600
 external_trigger_stop_command = "hyprctl dispatch 'hl.dsp.submap(\"reset\")'"
 
 [whisper]
@@ -40,7 +40,7 @@ post_output_command = "/home/YOUR_USER/.local/bin/voxglow post-output"
 on_recording_start = false
 on_recording_stop = false
 on_transcription = false
-on_no_speech = true
+on_no_speech = false
 show_edits = false
 
 [osd]

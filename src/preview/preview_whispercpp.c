@@ -31,8 +31,10 @@
 /* True breath pause (750 ms) — never chops mid-word on normal syllable/consonant gaps! */
 #define PAUSE_COMMIT_SAMPLES  (VOX_AUDIO_SAMPLE_RATE * 75 / 100)
 #define PREVIEW_NO_SPEECH_MAX 0.50f
-/* Wide dynamic ceiling (-1.5 dB) so shouting/yelling reaches full 1.0 dramatic scale. */
-#define YELL_CEILING_DB       (-1.5)
+/* Realistic desk-mic shout ceiling (-6.0 dB) so whispers (~0.1), normal speech (~0.45),
+ * and loud shouting (~0.95-1.0) map cleanly across the full dynamic range without mic clipping.
+ */
+#define YELL_CEILING_DB       (-6.0)
 
 typedef struct {
     char *text;

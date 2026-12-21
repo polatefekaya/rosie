@@ -104,10 +104,12 @@ typedef struct {
 
     /* Animation & audio springs */
     VoxSpring opacity_spring;
+    VoxSpring enter_spring; /* 0..1 critically damped pill rise + edge-welded glow bloom */
     double    target_opacity;
     double    anim_time;
     VoxSpring pill_w_spring;
     int       last_pill_req_w;
+    int       last_edge_margin;
 
     double    raw_levels[NUM_BARS];
     VoxSpring bar_springs[NUM_BARS];
@@ -293,9 +295,30 @@ static void hud_reload_configs_if_changed(HudApp *h) {
     }
 }
 
+static void hud_apply_edge_margin(HudApp *h, int margin_px) {
+    if (margin_px == h->last_edge_margin) return;
+    h->last_edge_margin = margin_px;
+    VoxPosition pos = h->cfg.position;
+    if (pos == VOX_POS_BOTTOM_CENTER || pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_BOTTOM_RIGHT) {
+        gtk_widget_set_margin_bottom(h->wrapper, margin_px);
+    } else if (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT) {
+        gtk_widget_set_margin_top(h->wrapper, margin_px);
+    } else if (pos == VOX_POS_CENTER_LEFT) {
+        gtk_widget_set_margin_start(h->wrapper, margin_px);
+    } else if (pos == VOX_POS_CENTER_RIGHT) {
+        gtk_widget_set_margin_end(h->wrapper, margin_px);
+    }
+}
+
 static void hud_show_window(HudApp *h) {
     h->target_opacity = 1.0;
     if (!gtk_widget_get_visible(h->win)) {
+        /* Start gently tucked near the screen edge so the pill glides up out of the
+         * bezel-welded bloom with zero cut line!
+         */
+        vox_spring_reset(&h->enter_spring, 0.0);
+        h->last_edge_margin = -1;
+        hud_apply_edge_margin(h, MAX(4, h->cfg.edge_margin_px - 20));
         gtk_widget_set_visible(h->win, TRUE);
     }
     hud_apply_click_through(h->win, NULL);
@@ -693,8 +716,16 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
 
     double op = vox_spring_step(&h->opacity_spring, h->target_opacity, dt);
     double clamped = CLAMP(op, 0.0, 1.0);
+    double enter_target = (h->target_opacity > 0.5) ? 1.0 : 0.0;
+    double enter = CLAMP(vox_spring_step(&h->enter_spring, enter_target, dt), 0.0, 1.0);
+    if (fabs(enter_target - enter) < 0.003 && fabs(h->enter_spring.velocity) < 0.05) {
+        vox_spring_reset(&h->enter_spring, enter_target);
+        enter = enter_target;
+    }
+
     if (h->target_opacity == 0.0 && clamped <= 0.015 && fabs(h->opacity_spring.velocity) < 0.2) {
         vox_spring_reset(&h->opacity_spring, 0.0);
+        vox_spring_reset(&h->enter_spring,   0.0);
         gtk_widget_set_opacity(h->win, 0.0);
         gtk_widget_set_visible(h->win, FALSE);
         vox_caption_clear(h->caption);
@@ -703,6 +734,10 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
         h->last_frame_us = 0;
         return G_SOURCE_REMOVE;
     }
+
+    /* Smoothly glide ONLY the pill out from the screen edge while the glow stays welded to y=height! */
+    int target_m = (int)lrint((double)h->cfg.edge_margin_px - 20.0 * (1.0 - enter));
+    hud_apply_edge_margin(h, MAX(4, target_m));
 
     vox_caption_step(h->caption, dt);
     gtk_widget_set_opacity(h->win, clamped);
@@ -835,15 +870,16 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     }
 
     VoxGlowFrame frame = {
-        .width       = (double)w,
-        .height      = (double)h_px,
-        .pill_w      = pw,
-        .pill_h      = ph,
-        .pill_cx     = cx,
-        .pill_cy     = cy,
-        .anim_time   = h->anim_time,
-        .voice_level = h->vol_spring.value,
-        .mode        = h->mode,
+        .width          = (double)w,
+        .height         = (double)h_px,
+        .pill_w         = pw,
+        .pill_h         = ph,
+        .pill_cx        = cx,
+        .pill_cy        = cy,
+        .anim_time      = h->anim_time,
+        .voice_level    = h->vol_spring.value,
+        .enter_progress = CLAMP(h->enter_spring.value, 0.0, 1.0),
+        .mode           = h->mode,
     };
     vox_render_ambient_glow(cr, &frame, &h->cfg, &h->theme);
 
@@ -1048,10 +1084,12 @@ int vox_hud_run(const VoxHudOptions *opts) {
     h.caption              = vox_caption_new();
     h.preview              = opts->preview_mode ? NULL : vox_preview_backend()->create();
 
-    vox_spring_init(&h.opacity_spring, 0.0, 210.0, 24.0);
+    vox_spring_init(&h.opacity_spring, 0.0, 210.0, 29.0);
+    vox_spring_init(&h.enter_spring,   0.0, 220.0, 31.0);
     vox_spring_init(&h.vol_spring,     0.0, 250.0, 21.0);
     vox_spring_init(&h.pill_w_spring,  282.0, 240.0, 32.0);
-    h.last_pill_req_w = -1;
+    h.last_pill_req_w  = -1;
+    h.last_edge_margin = -1;
     for (size_t i = 0; i < NUM_BARS; i++) {
         vox_spring_init(&h.bar_springs[i], 0.08, 330.0, 22.0);
     }

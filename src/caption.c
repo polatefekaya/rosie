@@ -85,26 +85,24 @@ static char *norm_key(const char *s) {
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
-/* Map vocal intensity [0.0..1.0] via a perceptual logarithmic curve (Weber-Fechner law)
- * so every volume level stays crisp and readable without extreme tiny/giant gaps:
- *   0.00 (whisper)  -> 15.5 px (regular 400 — clearly softer, always legible)
- *   0.25 (soft)     -> 19.5 px (medium 500)
- *   0.50 (normal)   -> 21.8 px (medium 500)
- *   0.75 (emphasis) -> 23.6 px (semibold 600)
- *   1.00 (YELL!)    -> 27.0 px (extra-bold 800 — punchy & bold without breaking legibility)
+/* Balanced perceptual S-curve (gentle log + subtle top shoulder) across 16.0..29.0 px:
+ *   0.00 (whisper)  -> 16.0 px (regular 400 — soft & always legible)
+ *   0.20 (soft)     -> 19.0 px (medium 500)
+ *   0.45 (normal)   -> 22.3 px (medium 500)
+ *   0.70 (emphasis) -> 25.4 px (semibold 600)
+ *   1.00 (YELL!)    -> 29.0 px (extra-bold 800 — punchy without shattering line readability)
  */
 static double intensity_to_px(double u) {
     double c = CLAMP(u, 0.0, 1.0);
-    double log_norm = log1p(4.0 * c) / log1p(4.0);
-    double yell_lift = (c > 0.85) ? ((c - 0.85) / 0.15) * 1.6 : 0.0;
-    return 15.5 + 9.9 * log_norm + yell_lift;
+    double s = 0.55 * (log1p(2.5 * c) / log1p(2.5)) + 0.45 * pow(c, 1.35);
+    return 16.0 + 13.0 * s;
 }
 
 static int intensity_to_weight(double u) {
-    if (u >= 0.88) return 800;
-    if (u >= 0.72) return 700;
-    if (u >= 0.56) return 600;
-    if (u >= 0.18) return 500;
+    if (u >= 0.85) return 800;
+    if (u >= 0.68) return 700;
+    if (u >= 0.52) return 600;
+    if (u >= 0.22) return 500;
     return 400;
 }
 

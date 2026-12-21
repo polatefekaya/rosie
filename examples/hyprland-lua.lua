@@ -60,4 +60,5 @@ hl.layer_rule({
     match        = { namespace = "voxtype-hud" },
     blur         = true,
     ignore_alpha = 0.72,
+    no_anim      = true,
 })

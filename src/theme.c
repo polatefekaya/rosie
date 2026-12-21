@@ -114,9 +114,9 @@ char *vox_theme_build_css(const VoxTheme *t) {
         "}\n"
         ".hud-shell.paused { border-radius: 999px; padding: 10px 18px 10px 18px; }\n"
         ".hud-shell.warning {\n"
-        "  background-color: rgba(%d, %d, %d, 0.88);\n"
-        "  border-radius: 24px;\n"
-        "  padding: 12px 18px 10px 18px;\n"
+        "  background-color: rgba(%d, %d, %d, 0.86);\n"
+        "  border-radius: 999px;\n"
+        "  padding: 10px 20px 8px 20px;\n"
         "}\n"
         ".hud-timer {\n"
         "  color: %s;\n"
@@ -135,7 +135,7 @@ char *vox_theme_build_css(const VoxTheme *t) {
         "}\n"
         ".hud-status.transcribing { color: %s; }\n"
         ".hud-status.done { color: %s; font-size: 13px; font-weight: 600; }\n"
-        ".hud-status.warning { color: %s; font-weight: 600; }\n"
+        ".hud-status.warning { color: %s; font-size: 13px; font-weight: 600; }\n"
         ".hud-chip {\n"
         "  color: %s;\n"
         "  background-color: rgba(%d, %d, %d, 0.55);\n"
@@ -148,39 +148,34 @@ char *vox_theme_build_css(const VoxTheme *t) {
         "}\n"
         ".hud-warning-banner {\n"
         "  color: %s;\n"
-        "  background-color: rgba(%d, %d, %d, 0.88);\n"
+        "  background-color: transparent;\n"
         "  border: none;\n"
-        "  border-radius: 14px;\n"
-        "  padding: 6px 12px;\n"
+        "  padding: 0;\n"
         "  font-family: %s;\n"
-        "  font-size: 13px;\n"
+        "  font-size: 12px;\n"
         "  font-weight: 500;\n"
-        "  margin-top: 8px;\n"
+        "  margin-top: 4px;\n"
         "}\n"
         ".hud-shell.warning .hud-warning-banner {\n"
-        "  background-color: transparent;\n"
-        "  padding: 0;\n"
-        "  margin-top: 4px;\n"
+        "  color: %s;\n"
+        "  font-size: 13px;\n"
+        "  margin-top: 2px;\n"
         "}\n",
         bg_r, bg_g, bg_b,
-        (int)(t->error_container.r * 255),
-        (int)(t->error_container.g * 255),
-        (int)(t->error_container.b * 255),
+        bg_r, bg_g, bg_b,
         t->hex_on_surface, sans,
         t->hex_error,
         t->hex_on_surface, sans,
         t->hex_on_tertiary_container,
         t->hex_primary,
-        t->hex_on_error_container,
+        t->hex_error,
         t->hex_on_surface_variant,
         (int)(t->surface_container_highest.r * 255),
         (int)(t->surface_container_highest.g * 255),
         (int)(t->surface_container_highest.b * 255),
         sans,
-        t->hex_on_error_container,
-        (int)(t->error_container.r * 255),
-        (int)(t->error_container.g * 255),
-        (int)(t->error_container.b * 255),
-        sans
+        t->hex_error,
+        sans,
+        t->hex_on_surface_variant
     );
 }
