@@ -23,6 +23,7 @@ typedef struct {
     char *edit_selection; /* Highlighted Wayland text captured by `voxglow edit` */
     char *live_preview;   /* Real-time partial speech preview while recording */
     char *stream_text;    /* Token-by-token cleaned LLM output streamed during post-process */
+    char *auto_submit;    /* Flag set by Enter (`voxglow pause submit`) to press Return after paste */
 } VoxPaths;
 
 /* Populate all runtime paths and ensure the runtime directory exists. */

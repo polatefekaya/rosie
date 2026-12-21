@@ -36,6 +36,11 @@ hl.define_submap("voxtype_recording", function()
     hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxglow pause toggle"))
     hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxglow pause toggle"))
     hl.bind("CTRL + ALT + E",         hl.dsp.exec_cmd("voxglow edit toggle"))
+    hl.bind("Return", function()
+        if not vox_ptt_active then
+            hl.exec_cmd("voxglow pause submit")
+        end
+    end)
     hl.bind("F12", function()
         vox_ptt_active = false
         hl.exec_cmd("voxglow pause cancel")

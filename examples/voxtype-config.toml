@@ -34,7 +34,7 @@ restore_clipboard_delay_ms = 200
 wait_for_modifier_release = true
 pre_recording_command = "hyprctl dispatch 'hl.dsp.submap(\"voxtype_recording\")'"
 pre_output_command = "hyprctl dispatch 'hl.dsp.submap(\"voxtype_suppress\")'"
-post_output_command = "hyprctl dispatch 'hl.dsp.submap(\"reset\")'"
+post_output_command = "/home/YOUR_USER/.local/bin/voxglow post-output"
 
 [output.notification]
 on_recording_start = false

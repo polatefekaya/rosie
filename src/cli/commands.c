@@ -96,6 +96,7 @@ int vox_cmd_postprocess(const char *config_path) {
         g_unlink(paths.edit_selection);
         g_unlink(paths.live_preview);
         g_unlink(paths.stream_text);
+        g_unlink(paths.auto_submit);
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 0;
@@ -231,6 +232,30 @@ static void paste_text_via_wayland(const char *text) {
                  NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
+static void send_return_key(void) {
+    /* Brief settle so the focused app finishes handling Ctrl+V before Enter submits. */
+    g_usleep(80000);
+    const char *ret_argv[] = {"wtype", "-k", "Return", NULL};
+    g_spawn_sync(NULL, (char **)ret_argv, NULL,
+                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                 NULL, NULL, NULL, NULL, NULL, NULL);
+}
+
+int vox_cmd_post_output(void) {
+    VoxPaths paths = {0};
+    vox_paths_init(&paths);
+
+    vox_compositor_reset_submap();
+
+    if (g_file_test(paths.auto_submit, G_FILE_TEST_EXISTS)) {
+        g_unlink(paths.auto_submit);
+        send_return_key();
+    }
+
+    vox_paths_clear(&paths);
+    return 0;
+}
+
 int vox_cmd_pause(const char *config_path, const char *action) {
     VoxPaths paths = {0};
     VoxConfig cfg = {0};
@@ -260,12 +285,14 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         }
     } else if (g_strcmp0(action, "pause-toggle") == 0) {
         pause_toggle_now(&paths);
-    } else if (g_strcmp0(action, "toggle") == 0) {
+    } else if (g_strcmp0(action, "toggle") == 0 || g_strcmp0(action, "submit") == 0) {
+        bool want_submit = (g_strcmp0(action, "submit") == 0);
         VoxAsrState st = asr->get_state(&paths);
         if (vox_is_paused(&paths) && st == VOX_ASR_IDLE) {
-            /* Finish paused session immediately by cleaning & pasting buffered text. */
+            /* Finish paused session immediately by cleaning, pasting, and optionally pressing Return. */
             g_unlink(paths.paused_flag);
             g_unlink(paths.tap_timestamp);
+            g_unlink(paths.auto_submit);
             g_autofree char *buf = vox_read_trimmed(paths.pause_buffer);
             g_unlink(paths.pause_buffer);
             if (buf) {
@@ -282,13 +309,25 @@ int vox_cmd_pause(const char *config_path, const char *action) {
                 g_unlink(paths.live_preview);
                 g_unlink(paths.stream_text);
                 paste_text_via_wayland(final_text);
+                if (want_submit) {
+                    send_return_key();
+                }
                 vox_compositor_clear(&wctx);
             }
             vox_compositor_reset_submap();
+        } else if (want_submit) {
+            /* Speak & Send: arm auto_submit and stop recording cleanly. */
+            if (st == VOX_ASR_RECORDING) {
+                g_unlink(paths.paused_flag);
+                g_unlink(paths.tap_timestamp);
+                vox_write_atomic(paths.auto_submit, "1");
+                asr->stop_recording();
+            }
         } else {
             g_unlink(paths.paused_flag);
             g_unlink(paths.tap_timestamp);
             g_unlink(paths.edit_selection);
+            g_unlink(paths.auto_submit);
             asr->toggle_recording();
         }
     } else if (g_strcmp0(action, "cancel") == 0) {
@@ -298,10 +337,11 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         g_unlink(paths.edit_selection);
         g_unlink(paths.live_preview);
         g_unlink(paths.stream_text);
+        g_unlink(paths.auto_submit);
         asr->cancel_recording();
         vox_compositor_reset_submap();
     } else {
-        fprintf(stderr, "Usage: voxglow pause {rctrl-tap|pause-toggle|toggle|cancel}\n");
+        fprintf(stderr, "Usage: voxglow pause {rctrl-tap|pause-toggle|toggle|submit|cancel}\n");
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 1;

@@ -20,7 +20,8 @@ static void print_help(void) {
         "  preview                 Visually showcase all HUD states without recording\n"
         "  postprocess             Clean raw dictation from stdin (snippets + edit + faithful LLM)\n"
         "  edit [toggle|start|cancel]  Voice Edit: transform highlighted selection by voice\n"
-        "  pause <action>          Session control: rctrl-tap | pause-toggle | toggle | cancel\n"
+        "  pause <action>          Session control: rctrl-tap | pause-toggle | toggle | submit | cancel\n"
+        "  post-output             Reset compositor submap and press Return when submitted via Enter\n"
         "  notice [title] [body]   Route a notification (or SWAYNC_* env) to the HUD\n"
         "  history                 Show RAM-only recent dictations from this session\n"
         "  doctor                  Check ASR, LLM latency, Wayland tools, and config\n"
@@ -82,6 +83,7 @@ int main(int argc, char **argv) {
     if (strcmp(subcmd, "postprocess") == 0) return vox_cmd_postprocess(cfg_path);
     if (strcmp(subcmd, "edit") == 0)        return vox_cmd_edit(cfg_path, extra1);
     if (strcmp(subcmd, "pause") == 0)       return vox_cmd_pause(cfg_path, extra1);
+    if (strcmp(subcmd, "post-output") == 0) return vox_cmd_post_output();
     if (strcmp(subcmd, "notice") == 0)      return vox_cmd_notice(extra1, extra2, NULL);
     if (strcmp(subcmd, "history") == 0)     return vox_cmd_history();
     if (strcmp(subcmd, "doctor") == 0)      return vox_cmd_doctor(cfg_path);

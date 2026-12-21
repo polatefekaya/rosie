@@ -8,8 +8,11 @@ int vox_cmd_postprocess(const char *config_path);
 /* Voice Edit (Transform Selection): capture highlighted text and record a spoken edit instruction. */
 int vox_cmd_edit(const char *config_path, const char *action);
 
-/* Pause / resume / double-tap / toggle / cancel session control. */
+/* Pause / resume / double-tap / toggle / submit / cancel session control. */
 int vox_cmd_pause(const char *config_path, const char *action);
+
+/* Called by ASR post_output_command: resets compositor submap and sends Return if armed. */
+int vox_cmd_post_output(void);
 
 /* Receive a notification (via SWAYNC_* env or args) and route it to the bottom HUD. */
 int vox_cmd_notice(const char *summary, const char *body, const char *urgency);

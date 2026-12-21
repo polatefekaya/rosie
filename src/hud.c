@@ -82,6 +82,7 @@ typedef struct {
     VoxAsrState    asr_state;
     VoxDisplayMode mode;
     bool           edit_mode;
+    bool           submit_mode;
     bool           has_live_text;
     bool           streaming_llm;
     int64_t        mode_started_us;
@@ -388,6 +389,8 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         }
         g_unlink(h->paths.live_preview);
         g_unlink(h->paths.stream_text);
+        g_unlink(h->paths.auto_submit);
+        h->submit_mode   = false;
         h->has_live_text = false;
         h->streaming_llm = false;
 
@@ -449,9 +452,11 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->mode_started_us = now;
         h->auto_hide_secs = 0.0;
         h->streaming_llm = false;
+        h->submit_mode = g_file_test(h->paths.auto_submit, G_FILE_TEST_EXISTS);
         hud_set_mode_css(h, VOX_MODE_TRANSCRIBING);
         gtk_widget_set_visible(h->timer_label, FALSE);
-        gtk_label_set_text(GTK_LABEL(h->status_label), h->edit_mode ? "Editing" : "Transcribing");
+        gtk_label_set_text(GTK_LABEL(h->status_label),
+                           h->edit_mode ? "Editing" : (h->submit_mode ? "Sending" : "Transcribing"));
         gtk_widget_set_visible(h->status_label, TRUE);
         gtk_widget_set_visible(h->wave_area, TRUE);
         gtk_widget_set_visible(h->vol_area, FALSE);
@@ -480,8 +485,10 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             hud_enter_paused(h);
             return;
         }
-        bool was_edit = h->edit_mode;
-        h->edit_mode = false;
+        bool was_edit   = h->edit_mode;
+        bool was_submit = h->submit_mode;
+        h->edit_mode     = false;
+        h->submit_mode   = false;
         h->has_live_text = false;
         h->streaming_llm = false;
         h->accumulated_secs = 0.0;
@@ -496,7 +503,8 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
                 h->auto_hide_secs = h->cfg.auto_hide_secs;
                 hud_set_mode_css(h, VOX_MODE_DONE);
                 gtk_widget_set_visible(h->timer_label, FALSE);
-                gtk_label_set_text(GTK_LABEL(h->status_label), was_edit ? "Edited" : "Dictated");
+                gtk_label_set_text(GTK_LABEL(h->status_label),
+                                   was_edit ? "Edited" : (was_submit ? "Sent" : "Dictated"));
                 gtk_widget_set_visible(h->status_label, TRUE);
                 gtk_widget_set_visible(h->wave_area, FALSE);
                 gtk_widget_set_visible(h->vol_area, FALSE);

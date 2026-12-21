@@ -94,8 +94,9 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
 
    - **Hyprland 0.57+ Lua:** Drop [`examples/hyprland-lua.lua`](examples/hyprland-lua.lua) into `~/.config/hypr/hyprland.lua` and run `hyprctl reload`:
      - **Hold-to-talk:** `Right Ctrl + Right Shift` (works regardless of press/release order or layout)
-     - **Tap-to-toggle:** `Right Ctrl + Right Alt` (supports both US `Alt_R` and international `AltGr`)
-     - **Pause / Resume:** Double-tap `Right Ctrl` while recording (tap `Right Ctrl + Right Alt` while paused to finish and paste)
+     - **Tap-to-toggle:** `Right Ctrl + Right Alt` (supports both US `Alt_R` and international `AltGr`) — tap again to stop & paste without sending
+     - **Speak & Send:** Press `Enter` while recording in toggle mode to stop, paste, and press `Enter` automatically to send the message
+     - **Pause / Resume:** Double-tap `Right Ctrl` while recording (tap `Right Ctrl + Right Alt` to paste, or `Enter` to paste & send)
      - **Voice Edit (Transform Selection):** Highlight text → `Ctrl + Alt + E` → speak instruction → `Ctrl + Alt + E`
      - **Re-paste last dictation:** `Ctrl + Alt + V`
      - **Cancel:** `F12`
