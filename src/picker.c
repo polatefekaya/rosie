@@ -81,8 +81,14 @@ typedef struct {
     guint                 tick_id;
     gint64                last_frame_us;
     double                anim_time;
+    double                last_dt;
     VoxSpring             enter_spring;
     VoxSpring             scroll_spring;
+    VoxSpring             mist_cx_s;
+    VoxSpring             mist_cy_s;
+    VoxSpring             mist_rx_s;
+    VoxSpring             mist_ry_s;
+    bool                  mist_init;
     int                   selected_idx;
     int                   last_edge_margin;
 
@@ -292,10 +298,11 @@ static void paint_list_mist(
     double     ry,
     double     alpha
 ) {
-    int qw = MAX(8, (int)ceil(rx * 0.5) + 2);
-    int qh = MAX(8, (int)ceil(ry * 0.5) + 2);
-    if (!p->mist_surf || p->mist_qw != qw || p->mist_qh != qh) {
-        g_clear_pointer(&p->mist_surf, cairo_surface_destroy);
+    /* Build ONE fixed 256x128 radial gradient surface ONCE and scale bilinearly —
+     * zero reallocation and zero popping while scrolling!
+     */
+    const int qw = 256, qh = 128;
+    if (!p->mist_surf) {
         p->mist_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, qw, qh);
         p->mist_qw   = qw;
         p->mist_qh   = qh;
@@ -304,10 +311,10 @@ static void paint_list_mist(
         cairo_translate(mcr, (double)qw * 0.5, (double)qh * 0.5);
         cairo_scale(mcr, (double)qw * 0.5, (double)qh * 0.5);
         cairo_pattern_t *mist = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-        /* Stays <= 0.66 so Hyprland blurs ONLY the frosted search pill, never the mist. */
-        cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.015, 0.020, 0.032, 0.66);
-        cairo_pattern_add_color_stop_rgba(mist, 0.42, 0.015, 0.020, 0.032, 0.50);
-        cairo_pattern_add_color_stop_rgba(mist, 0.74, 0.015, 0.020, 0.032, 0.20);
+        /* Stays <= 0.64 so Hyprland blurs ONLY the frosted search pill, never the mist. */
+        cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.015, 0.020, 0.032, 0.64);
+        cairo_pattern_add_color_stop_rgba(mist, 0.42, 0.015, 0.020, 0.032, 0.48);
+        cairo_pattern_add_color_stop_rgba(mist, 0.74, 0.015, 0.020, 0.032, 0.18);
         cairo_pattern_add_color_stop_rgba(mist, 1.00, 0.015, 0.020, 0.032, 0.00);
         cairo_set_source(mcr, mist);
         cairo_paint(mcr);
@@ -510,6 +517,7 @@ static gboolean on_picker_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer
         dt = CLAMP((double)(frame_us - p->last_frame_us) / 1e6, 0.001, 0.05);
     }
     p->last_frame_us = frame_us;
+    p->last_dt   = dt;
     p->anim_time += dt;
 
     double enter = CLAMP(vox_spring_step(&p->enter_spring, 1.0, dt), 0.0, 1.0);
@@ -607,35 +615,52 @@ static void on_draw_picker(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, g
     int i_min = MAX(0, (int)floor(s_pos) - 2);
     int i_max = MIN((int)p->filtered->len - 1, (int)ceil(s_pos) + PICKER_VIS_RADIUS);
 
-    /* Pre-measure visible items and compute bounding mist envelope */
-    double max_vis_w = 180.0;
-    double min_y = 1e9, max_y = -1e9;
+    /* Ensure bitmaps for visible window and compute a CONTINUOUS, non-popping mist envelope
+     * (weighted smoothly by item visibility instead of hard integer threshold cutoffs!).
+     */
+    double weighted_w_num = 0.0, weighted_w_den = 0.0;
     for (int i = i_min; i <= i_max; i++) {
         PickerItem *it = (PickerItem *)g_ptr_array_index(p->filtered, (guint)i);
         ensure_item_surfaces(p, it, dev_scale);
         double d = fabs((double)i - s_pos);
-        if (d > 4.2) continue;
-        double slot = ((double)i - s_pos) + focus_slot;
-        if (slot < -0.5) continue;
-
-        double y_center = place_above
-            ? (pill_top - PICKER_GAP_FROM_PILL - 12.0 - slot * PICKER_ROW_STEP)
-            : (pill_bot + PICKER_GAP_FROM_PILL + 12.0 + slot * PICKER_ROW_STEP);
-        if (it->width > max_vis_w) max_vis_w = it->width;
-        if (y_center - 16.0 < min_y) min_y = y_center - 16.0;
-        if (y_center + 16.0 > max_y) max_y = y_center + 16.0;
+        double wgt = exp(-0.7 * d * d);
+        weighted_w_num += it->width * wgt;
+        weighted_w_den += wgt;
     }
 
-    /* 2. Ultra-soft readability mist floating directly behind the history stack (no card!). */
-    if (min_y < max_y) {
-        double mist_cx = anchor_x;
-        if (align < 0)      mist_cx = anchor_x + max_vis_w * 0.5;
-        else if (align > 0) mist_cx = anchor_x - max_vis_w * 0.5;
-        double mist_cy = (min_y + max_y) * 0.5;
-        double mist_rx = fmax(140.0, max_vis_w * 0.64 + 72.0);
-        double mist_ry = fmax(56.0,  (max_y - min_y) * 0.68 + 44.0);
-        paint_list_mist(p, cr, mist_cx, mist_cy, mist_rx, mist_ry, enter);
+    double smooth_w = (weighted_w_den > 1e-4) ? fmax(220.0, weighted_w_num / weighted_w_den) : 320.0;
+    double vis_rows = fmin((double)p->filtered->len, 4.2);
+    double span_h   = vis_rows * PICKER_ROW_STEP;
+    double target_mcx = anchor_x;
+    if (align < 0)      target_mcx = anchor_x + smooth_w * 0.5;
+    else if (align > 0) target_mcx = anchor_x - smooth_w * 0.5;
+    double target_mcy = place_above
+        ? (pill_top - PICKER_GAP_FROM_PILL - span_h * 0.48)
+        : (pill_bot + PICKER_GAP_FROM_PILL + span_h * 0.48);
+    double target_mrx = fmax(180.0, smooth_w * 0.68 + 86.0);
+    double target_mry = fmax(68.0,  span_h * 0.72 + 54.0);
+
+    double mdt = (p->last_dt > 0.0) ? p->last_dt : 0.016;
+    if (!p->mist_init) {
+        vox_spring_reset(&p->mist_cx_s, target_mcx);
+        vox_spring_reset(&p->mist_cy_s, target_mcy);
+        vox_spring_reset(&p->mist_rx_s, target_mrx);
+        vox_spring_reset(&p->mist_ry_s, target_mry);
+        p->mist_init = true;
+    } else {
+        vox_spring_step(&p->mist_cx_s, target_mcx, mdt);
+        vox_spring_step(&p->mist_cy_s, target_mcy, mdt);
+        vox_spring_step(&p->mist_rx_s, target_mrx, mdt);
+        vox_spring_step(&p->mist_ry_s, target_mry, mdt);
     }
+
+    /* 2. Ultra-soft, completely steady readability mist floating behind the history wheel. */
+    paint_list_mist(
+        p, cr,
+        p->mist_cx_s.value, p->mist_cy_s.value,
+        p->mist_rx_s.value, p->mist_ry_s.value,
+        enter
+    );
 
     /* 3. Paint floating items with smooth depth-of-field scale, opacity, and optical blur! */
     for (int i = i_min; i <= i_max; i++) {
@@ -826,6 +851,11 @@ static void on_picker_activate(GtkApplication *app, gpointer userdata) {
 
     vox_spring_init(&p->enter_spring,  0.0, 220.0, 31.0);
     vox_spring_init(&p->scroll_spring, 0.0, 250.0, 33.0);
+    vox_spring_init(&p->mist_cx_s,     0.0, 140.0, 26.0);
+    vox_spring_init(&p->mist_cy_s,     0.0, 140.0, 26.0);
+    vox_spring_init(&p->mist_rx_s,     0.0, 140.0, 26.0);
+    vox_spring_init(&p->mist_ry_s,     0.0, 140.0, 26.0);
+    p->last_dt = 0.016;
     p->tick_id = gtk_widget_add_tick_callback(p->win, on_picker_tick, p, NULL);
 }
 
