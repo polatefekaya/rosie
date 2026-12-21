@@ -239,14 +239,22 @@ static bool entry_matches_query(const VoxHistoryEntry *e, const char *query) {
     return any_tok ? true : true;
 }
 
-/* Build Pango markup highlighting every word matching any query token with a luminous
- * palette accent color + crisp bold weight (NO ugly background highlight box!).
+/* Build Pango markup tinting every matched word in the palette's luminous accent (same clean
+ * weight, NO underline, NO yellow box). Records byte ranges of matched words in `match_ranges`
+ * (pairs of [start, end] plain-text byte offsets) so we can paint a soft luminous glow aura
+ * directly behind each matched word using pango_layout_index_to_pos()!
  */
+typedef struct {
+    int byte_start;
+    int byte_end;
+} MatchRange;
+
 static char *build_highlighted_markup(
     const char      *preview,
     const char      *query,
     const char      *accent_hex,
-    int              base_weight
+    int              base_weight,
+    GArray          *match_ranges_out
 ) {
     bool has_query = false;
     g_autofree char *qlow = NULL;
@@ -271,14 +279,13 @@ static char *build_highlighted_markup(
     g_autoptr(GString) out = g_string_new(NULL);
     const char *p = preview;
     while (*p) {
-        /* Copy non-alphanumeric separator run dimly so matching words pop cleanly. */
         const char *sep_start = p;
         while (*p && !g_unichar_isalnum(g_utf8_get_char(p))) {
             p = g_utf8_next_char(p);
         }
         if (p > sep_start) {
             g_autofree char *esc = g_markup_escape_text(sep_start, (gssize)(p - sep_start));
-            g_string_append_printf(out, "<span size=\"14336\" weight=\"%d\" alpha=\"72%%\">%s</span>", base_weight, esc);
+            g_string_append_printf(out, "<span size=\"14336\" weight=\"%d\" alpha=\"74%%\">%s</span>", base_weight, esc);
         }
 
         const char *ws = p;
@@ -295,15 +302,22 @@ static char *build_highlighted_markup(
             }
             g_autofree char *esc = g_markup_escape_text(ws, (gssize)(p - ws));
             if (matched) {
+                if (match_ranges_out) {
+                    MatchRange mr = {
+                        .byte_start = (int)(ws - preview),
+                        .byte_end   = (int)(p  - preview),
+                    };
+                    g_array_append_val(match_ranges_out, mr);
+                }
                 g_string_append_printf(
                     out,
-                    "<span size=\"14336\" weight=\"700\" foreground=\"%s\" underline=\"low\" underline_color=\"%s\">%s</span>",
-                    accent_hex, accent_hex, esc
+                    "<span size=\"14336\" weight=\"%d\" foreground=\"%s\">%s</span>",
+                    base_weight, accent_hex, esc
                 );
             } else {
                 g_string_append_printf(
                     out,
-                    "<span size=\"14336\" weight=\"%d\" alpha=\"72%%\">%s</span>",
+                    "<span size=\"14336\" weight=\"%d\" alpha=\"74%%\">%s</span>",
                     base_weight, esc
                 );
             }
@@ -312,15 +326,67 @@ static char *build_highlighted_markup(
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
-static void resolve_picker_accent_hex(const VoxConfig *cfg, const VoxTheme *theme, char out[8]) {
+static VoxRgb resolve_picker_accent_rgb(const VoxConfig *cfg, const VoxTheme *theme, char hex_out[8]) {
     VoxRgb cols[3];
     vox_render_resolve_palette(cfg, theme, cols);
-    /* Lift the palette's brightest accent slightly toward luminous pastel so it shines over dark obsidian. */
     VoxRgb c = cols[2];
-    int r = CLAMP((int)lrint((c.r * 0.72 + 0.28) * 255.0), 0, 255);
-    int g = CLAMP((int)lrint((c.g * 0.72 + 0.28) * 255.0), 0, 255);
-    int b = CLAMP((int)lrint((c.b * 0.72 + 0.28) * 255.0), 0, 255);
-    snprintf(out, 8, "#%02x%02x%02x", r, g, b);
+    VoxRgb lifted = {
+        .r = CLAMP(c.r * 0.72 + 0.28, 0.0, 1.0),
+        .g = CLAMP(c.g * 0.72 + 0.28, 0.0, 1.0),
+        .b = CLAMP(c.b * 0.72 + 0.28, 0.0, 1.0),
+    };
+    if (hex_out) {
+        snprintf(hex_out, 8, "#%02x%02x%02x",
+                 (int)lrint(lifted.r * 255.0),
+                 (int)lrint(lifted.g * 255.0),
+                 (int)lrint(lifted.b * 255.0));
+    }
+    return lifted;
+}
+
+/* Paint a soft, feathered luminous aura directly underneath each matched word in `layout`. */
+static void paint_match_glows(
+    cairo_t       *cr,
+    PangoLayout   *layout,
+    const GArray  *ranges,
+    VoxRgb         accent
+) {
+    if (!ranges || ranges->len == 0) return;
+    const char *plain = pango_layout_get_text(layout);
+    int plain_len = plain ? (int)strlen(plain) : 0;
+
+    for (guint i = 0; i < ranges->len; i++) {
+        MatchRange mr = g_array_index(ranges, MatchRange, i);
+        if (mr.byte_start < 0 || mr.byte_end > plain_len || mr.byte_end <= mr.byte_start) continue;
+
+        PangoRectangle r0 = {0}, r1 = {0};
+        pango_layout_index_to_pos(layout, mr.byte_start, &r0);
+        pango_layout_index_to_pos(layout, mr.byte_end,   &r1);
+
+        double x0 = ITEM_SURF_PAD + (double)r0.x / (double)PANGO_SCALE;
+        double x1 = ITEM_SURF_PAD + (double)r1.x / (double)PANGO_SCALE;
+        if (x1 <= x0 + 2.0) continue;
+
+        double y0 = ITEM_SURF_PAD + (double)r0.y / (double)PANGO_SCALE;
+        double h  = (double)r0.height / (double)PANGO_SCALE;
+        double cx = (x0 + x1) * 0.5;
+        double cy = y0 + h * 0.62;
+        double rx = (x1 - x0) * 0.62 + 12.0;
+        double ry = h * 0.56 + 4.0;
+
+        cairo_save(cr);
+        cairo_translate(cr, cx, cy);
+        cairo_scale(cr, rx, ry);
+        cairo_pattern_t *glow = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        cairo_pattern_add_color_stop_rgba(glow, 0.00, accent.r, accent.g, accent.b, 0.36);
+        cairo_pattern_add_color_stop_rgba(glow, 0.45, accent.r, accent.g, accent.b, 0.18);
+        cairo_pattern_add_color_stop_rgba(glow, 0.80, accent.r, accent.g, accent.b, 0.04);
+        cairo_pattern_add_color_stop_rgba(glow, 1.00, accent.r, accent.g, accent.b, 0.00);
+        cairo_set_source(cr, glow);
+        cairo_paint(cr);
+        cairo_pattern_destroy(glow);
+        cairo_restore(cr);
+    }
 }
 
 static bool picker_places_above(const PickerApp *p) {
@@ -403,10 +469,11 @@ static void ensure_item_surfaces(PickerApp *p, PickerItem *it, double dev_scale)
     pango_layout_set_height(layout, -1);
 
     char accent_hex[8];
-    resolve_picker_accent_hex(p->cfg, &p->theme, accent_hex);
+    VoxRgb accent_rgb = resolve_picker_accent_rgb(p->cfg, &p->theme, accent_hex);
+    g_autoptr(GArray) match_ranges = g_array_new(FALSE, FALSE, sizeof(MatchRange));
 
-    g_autofree char *body_sharp = build_highlighted_markup(it->preview, p->active_query, accent_hex, 600);
-    g_autofree char *body_soft  = build_highlighted_markup(it->preview, p->active_query, accent_hex, 400);
+    g_autofree char *body_sharp = build_highlighted_markup(it->preview, p->active_query, accent_hex, 600, match_ranges);
+    g_autofree char *body_soft  = build_highlighted_markup(it->preview, p->active_query, accent_hex, 400, NULL);
     g_autofree char *esc_time   = g_markup_escape_text(it->time_str, -1);
 
     g_autofree char *mk_sharp = *esc_time
@@ -428,10 +495,11 @@ static void ensure_item_surfaces(PickerApp *p, PickerItem *it, double dev_scale)
     int sw = (int)ceil((it->width  + ITEM_SURF_PAD * 2.0) * dev_scale);
     int sh = (int)ceil((it->height + ITEM_SURF_PAD * 2.0) * dev_scale);
 
-    /* 1. Crisp focused surface */
+    /* 1. Crisp focused surface (soft luminous glow under matched words + drop shadow + glyphs) */
     it->sharp_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, MAX(1, sw), MAX(1, sh));
     cairo_surface_set_device_scale(it->sharp_surf, dev_scale, dev_scale);
     cairo_t *scr = cairo_create(it->sharp_surf);
+    paint_match_glows(scr, layout, match_ranges, accent_rgb);
     cairo_move_to(scr, ITEM_SURF_PAD, ITEM_SURF_PAD + 1.8);
     cairo_set_source_rgba(scr, 0.0, 0.0, 0.0, 0.72);
     pango_cairo_show_layout(scr, layout);
@@ -440,11 +508,12 @@ static void ensure_item_surfaces(PickerApp *p, PickerItem *it, double dev_scale)
     pango_cairo_show_layout(scr, layout);
     cairo_destroy(scr);
 
-    /* 2. Softly blurred distant surface (thinner 400 weight + real optical box blur) */
+    /* 2. Softly blurred distant surface (thinner 400 weight + subtle match glow + optical blur) */
     pango_layout_set_markup(layout, mk_soft, -1);
     it->blur_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, MAX(1, sw), MAX(1, sh));
     cairo_surface_set_device_scale(it->blur_surf, dev_scale, dev_scale);
     cairo_t *bcr = cairo_create(it->blur_surf);
+    paint_match_glows(bcr, layout, match_ranges, accent_rgb);
     cairo_move_to(bcr, ITEM_SURF_PAD, ITEM_SURF_PAD + 1.5);
     cairo_set_source_rgba(bcr, 0.0, 0.0, 0.0, 0.55);
     pango_cairo_show_layout(bcr, layout);
