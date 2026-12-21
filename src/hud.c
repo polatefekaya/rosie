@@ -858,15 +858,19 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     double cx = (double)w * 0.5;
     double cy = (double)h_px * 0.5;
     graphene_rect_t bounds;
-    double pill_top = cy - ph * 0.5;
-    double pill_bot = cy + ph * 0.5;
+    double pill_left  = cx - pw * 0.5;
+    double pill_right = cx + pw * 0.5;
+    double pill_top   = cy - ph * 0.5;
+    double pill_bot   = cy + ph * 0.5;
     if (gtk_widget_compute_bounds(h->shell, h->glow_area, &bounds) && bounds.size.width > 1.0f) {
-        cx       = (double)bounds.origin.x + (double)bounds.size.width * 0.5;
-        cy       = (double)bounds.origin.y + (double)bounds.size.height * 0.5;
-        pw       = (double)bounds.size.width;
-        ph       = (double)bounds.size.height;
-        pill_top = (double)bounds.origin.y;
-        pill_bot = (double)bounds.origin.y + ph;
+        pill_left  = (double)bounds.origin.x;
+        pill_right = (double)bounds.origin.x + (double)bounds.size.width;
+        cx         = pill_left + (double)bounds.size.width * 0.5;
+        cy         = (double)bounds.origin.y + (double)bounds.size.height * 0.5;
+        pw         = (double)bounds.size.width;
+        ph         = (double)bounds.size.height;
+        pill_top   = (double)bounds.origin.y;
+        pill_bot   = (double)bounds.origin.y + ph;
     }
 
     VoxGlowFrame frame = {
@@ -883,11 +887,28 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     };
     vox_render_ambient_glow(cr, &frame, &h->cfg, &h->theme);
 
-    /* Render spring-animated kinetic caption floating cleanly above (or below) the pill! */
+    /* Render spring-animated kinetic caption aligned cleanly to the anchored screen edge! */
     VoxPosition pos = h->cfg.position;
     bool place_above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
+    VoxCaptionAlign align = VOX_CAP_ALIGN_CENTER;
+    double anchor_x = cx;
+    if (pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_CENTER_LEFT) {
+        align    = VOX_CAP_ALIGN_LEFT;
+        anchor_x = pill_left;
+    } else if (pos == VOX_POS_BOTTOM_RIGHT || pos == VOX_POS_TOP_RIGHT || pos == VOX_POS_CENTER_RIGHT) {
+        align    = VOX_CAP_ALIGN_RIGHT;
+        anchor_x = pill_right;
+    }
     double max_cap_w = fmax(pw, 360.0) * CAPTION_WIDTH_MULT;
-    vox_caption_draw(h->caption, cr, round(cx), round(place_above ? pill_top : pill_bot), max_cap_w, place_above);
+    vox_caption_draw(
+        h->caption,
+        cr,
+        round(anchor_x),
+        round(place_above ? pill_top : pill_bot),
+        max_cap_w,
+        place_above,
+        align
+    );
 }
 
 static void on_draw_wave(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {

@@ -58,18 +58,25 @@ bool vox_caption_has_text(const VoxCaption *cap);
 /* Advance all word springs and layout glide by dt seconds (called at 60 FPS). */
 void vox_caption_step(VoxCaption *cap, double dt);
 
+typedef enum {
+    VOX_CAP_ALIGN_CENTER = 0,
+    VOX_CAP_ALIGN_LEFT,
+    VOX_CAP_ALIGN_RIGHT,
+} VoxCaptionAlign;
+
 /* Paint blurry readability mist + spring-animated kinetic words directly onto Cairo canvas.
- *  - center_x: horizontal center of the voice pill
+ *  - anchor_x: pill center (ALIGN_CENTER), pill left edge (ALIGN_LEFT), or pill right edge (ALIGN_RIGHT)
  *  - anchor_y: top edge of pill (when place_above=true) or bottom edge (when place_above=false)
  *  - max_width: maximum wrapping width (~1.5x voice pill width)
  */
 void vox_caption_draw(
-    VoxCaption *cap,
-    cairo_t    *cr,
-    double      center_x,
-    double      anchor_y,
-    double      max_width,
-    bool        place_above
+    VoxCaption     *cap,
+    cairo_t        *cr,
+    double          anchor_x,
+    double          anchor_y,
+    double          max_width,
+    bool            place_above,
+    VoxCaptionAlign align
 );
 
 #endif /* VOXGLOW_CAPTION_H */

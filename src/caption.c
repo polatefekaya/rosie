@@ -461,12 +461,13 @@ typedef struct {
 } CaptionLine;
 
 void vox_caption_draw(
-    VoxCaption *cap,
-    cairo_t    *cr,
-    double      center_x,
-    double      anchor_y,
-    double      max_width,
-    bool        place_above
+    VoxCaption     *cap,
+    cairo_t        *cr,
+    double          anchor_x,
+    double          anchor_y,
+    double          max_width,
+    bool            place_above,
+    VoxCaptionAlign align
 ) {
     if (!cap || cap->words->len == 0) return;
     double global_a = CLAMP(cap->mode_alpha.value, 0.0, 1.0);
@@ -520,7 +521,9 @@ void vox_caption_draw(
     if (top_y < 10.0) top_y = 10.0;
 
     double dt = cap->last_dt;
-    double target_mcx = center_x;
+    double target_mcx = anchor_x;
+    if (align == VOX_CAP_ALIGN_LEFT)       target_mcx = anchor_x + max_line_w * 0.5;
+    else if (align == VOX_CAP_ALIGN_RIGHT) target_mcx = anchor_x - max_line_w * 0.5;
     double target_mcy = top_y + total_h * 0.5;
     double target_mw  = max_line_w;
     double target_mh  = total_h;
@@ -541,12 +544,14 @@ void vox_caption_draw(
     double ry = fmax(28.0, cap->mist_h.value * 0.92 + 34.0);
     paint_readability_mist(cap, cr, cap->mist_cx.value, cap->mist_cy.value, rx, ry, global_a);
 
-    /* Fast cached bitmap blit for every visible word — zero Pango/HarfBuzz per frame! */
+    /* Fast cached bitmap blit for every visible word — aligned to left, center, or right edge! */
     double cursor_y = top_y;
     for (guint li = first_line; li < lines->len; li++) {
         CaptionLine *ln = &g_array_index(lines, CaptionLine, li);
         double base_y = cursor_y + ln->ascent;
-        double cur_x  = center_x - ln->width * 0.5;
+        double cur_x  = anchor_x - ln->width * 0.5;
+        if (align == VOX_CAP_ALIGN_LEFT)       cur_x = anchor_x;
+        else if (align == VOX_CAP_ALIGN_RIGHT) cur_x = anchor_x - ln->width;
 
         for (guint wi = ln->start; wi < ln->end; wi++) {
             AnimWord *w = (AnimWord *)g_ptr_array_index(cap->words, wi);
