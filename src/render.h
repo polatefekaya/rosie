@@ -31,6 +31,7 @@ typedef struct {
     double anim_time;
     double voice_level;
     double enter_progress; /* 0..1 smooth edge bloom (never detaches from screen bezel!) */
+    bool   edit_mode;      /* distinct warm gold-rose spectrum during Voice Edit */
     VoxDisplayMode mode;
 } VoxGlowFrame;
 
@@ -45,12 +46,15 @@ void vox_render_ambient_glow(
     const VoxTheme     *theme
 );
 
-/* Paint 26 rounded spring-animated waveform bars (or flowing ribbon while transcribing). */
+/* Paint 26 rounded spring-animated waveform bars (or full-width ribbon + center dark scrim
+ * while transcribing/polishing/editing).
+ */
 void vox_render_waveform(
     cairo_t          *cr,
     double            w,
     double            h,
     VoxDisplayMode    mode,
+    bool              edit_mode,
     double            anim_time,
     const double     *bar_values,
     size_t            bar_count,

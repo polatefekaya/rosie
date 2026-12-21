@@ -316,6 +316,16 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         }
     }
 
+    if (g_strcmp0(section, "history") == 0) {
+        if (g_strcmp0(key, "ram_limit") == 0) {
+            cfg->history_ram_limit = CLAMP((int)strtol(val, NULL, 10), 0, 10000);
+        } else if (g_strcmp0(key, "disk_enabled") == 0) {
+            cfg->history_disk_enabled = (g_ascii_strcasecmp(val, "true") == 0);
+        } else if (g_strcmp0(key, "disk_limit") == 0) {
+            cfg->history_disk_limit = CLAMP((int)strtol(val, NULL, 10), 0, 50000);
+        }
+    }
+
     if (g_strcmp0(section, "snippets") == 0) {
         g_autofree char *raw_key = unquote_string(key);
         char *norm_key = normalize_trigger(raw_key);
@@ -374,6 +384,9 @@ void vox_config_load(
         .preview_interval_ms  = 550,
         .preview_threads      = 0,
         .preview_use_gpu      = true,
+        .history_ram_limit    = 20,
+        .history_disk_enabled = false,
+        .history_disk_limit   = 100,
         .vocabulary           = g_ptr_array_new_with_free_func(g_free),
         .snippets             = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),
     };

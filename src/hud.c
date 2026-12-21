@@ -67,7 +67,9 @@ typedef struct {
     GtkWidget      *shell;
     GtkWidget      *timer_label;
     GtkWidget      *status_label;
+    GtkWidget      *wave_overlay;
     GtkWidget      *wave_area;
+    GtkWidget      *proc_label;
     GtkWidget      *chip_label;
     GtkWidget      *warn_label;
     GtkWidget      *progress_area;
@@ -322,8 +324,10 @@ static void hud_enter_paused(HudApp *h) {
     gtk_widget_set_visible(h->timer_label, TRUE);
 
     gtk_label_set_text(GTK_LABEL(h->status_label), "Paused");
+    gtk_widget_remove_css_class(h->status_label, "edit");
     gtk_widget_set_visible(h->status_label, TRUE);
-    gtk_widget_set_visible(h->wave_area, FALSE);
+    gtk_widget_set_visible(h->wave_overlay, FALSE);
+    gtk_widget_set_visible(h->proc_label, FALSE);
     gtk_label_set_text(GTK_LABEL(h->chip_label), "2× RCtrl resume");
     gtk_widget_set_visible(h->chip_label, TRUE);
     gtk_widget_set_visible(h->warn_label, FALSE);
@@ -345,8 +349,10 @@ static void hud_show_warning(HudApp *h, const char *title, const char *detail) {
     hud_set_mode_css(h, VOX_MODE_WARNING);
     gtk_widget_set_visible(h->timer_label, FALSE);
     gtk_label_set_text(GTK_LABEL(h->status_label), (title && *title) ? title : "Notice");
+    gtk_widget_remove_css_class(h->status_label, "edit");
     gtk_widget_set_visible(h->status_label, TRUE);
-    gtk_widget_set_visible(h->wave_area, FALSE);
+    gtk_widget_set_visible(h->wave_overlay, FALSE);
+    gtk_widget_set_visible(h->proc_label, FALSE);
     gtk_widget_set_visible(h->chip_label, FALSE);
     vox_caption_clear(h->caption);
     if (detail && *detail) {
@@ -439,11 +445,14 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         gtk_widget_set_visible(h->timer_label, TRUE);
         if (h->edit_mode) {
             gtk_label_set_text(GTK_LABEL(h->status_label), "Edit");
+            gtk_widget_add_css_class(h->status_label, "edit");
             gtk_widget_set_visible(h->status_label, TRUE);
         } else {
+            gtk_widget_remove_css_class(h->status_label, "edit");
             gtk_widget_set_visible(h->status_label, FALSE);
         }
-        gtk_widget_set_visible(h->wave_area, TRUE);
+        gtk_widget_set_visible(h->wave_overlay, TRUE);
+        gtk_widget_set_visible(h->proc_label, FALSE);
         gtk_widget_set_visible(h->chip_label, FALSE);
         gtk_widget_set_visible(h->warn_label, FALSE);
         gtk_widget_set_visible(h->progress_area, FALSE);
@@ -470,10 +479,13 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->submit_mode = g_file_test(h->paths.auto_submit, G_FILE_TEST_EXISTS);
         hud_set_mode_css(h, VOX_MODE_TRANSCRIBING);
         gtk_widget_set_visible(h->timer_label, FALSE);
-        gtk_label_set_text(GTK_LABEL(h->status_label),
+        gtk_widget_set_visible(h->status_label, FALSE);
+        gtk_widget_set_visible(h->wave_overlay, TRUE);
+        gtk_label_set_text(GTK_LABEL(h->proc_label),
                            h->edit_mode ? "Editing" : (h->submit_mode ? "Sending" : "Transcribing"));
-        gtk_widget_set_visible(h->status_label, TRUE);
-        gtk_widget_set_visible(h->wave_area, TRUE);
+        if (h->edit_mode) gtk_widget_add_css_class(h->proc_label, "edit");
+        else              gtk_widget_remove_css_class(h->proc_label, "edit");
+        gtk_widget_set_visible(h->proc_label, TRUE);
         gtk_widget_set_visible(h->chip_label, FALSE);
         /* Zero-flicker handoff: gently dim existing kinetic caption until 1st LLM token arrives. */
         if (vox_caption_has_text(h->caption)) {
@@ -557,7 +569,7 @@ static void on_runtime_dir_changed(
         if (streamed) {
             if (!h->streaming_llm) {
                 h->streaming_llm = true;
-                gtk_label_set_text(GTK_LABEL(h->status_label), h->edit_mode ? "Editing" : "Polishing");
+                gtk_label_set_text(GTK_LABEL(h->proc_label), h->edit_mode ? "Editing" : "Polishing");
             }
             vox_caption_set_plain(h->caption, streamed, VOX_CAP_STREAMING);
         }
@@ -735,7 +747,8 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
             double base_w = h->edit_mode ? 324.0 : 282.0;
             target_pw = base_w + 26.0 * CLAMP(h->vol_spring.value, 0.0, 1.0);
         } else if (h->mode == VOX_MODE_TRANSCRIBING) {
-            target_pw = 256.0;
+            /* Generous full-width pill so the flowing ribbon + centered scrim label breathe cleanly. */
+            target_pw = 286.0;
         } else if (h->mode == VOX_MODE_PAUSED) {
             target_pw = 288.0;
         }
@@ -862,6 +875,7 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
         .anim_time      = h->anim_time,
         .voice_level    = h->vol_spring.value,
         .enter_progress = CLAMP(h->enter_spring.value, 0.0, 1.0),
+        .edit_mode      = h->edit_mode,
         .mode           = h->mode,
     };
     vox_render_ambient_glow(cr, &frame, &h->cfg, &h->theme);
@@ -895,7 +909,7 @@ static void on_draw_wave(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     HudApp *h = (HudApp *)userdata;
     double vals[NUM_BARS];
     for (size_t i = 0; i < NUM_BARS; i++) vals[i] = h->bar_springs[i].value;
-    vox_render_waveform(cr, (double)w, (double)h_px, h->mode, h->anim_time, vals, NUM_BARS, &h->cfg, &h->theme);
+    vox_render_waveform(cr, (double)w, (double)h_px, h->mode, h->edit_mode, h->anim_time, vals, NUM_BARS, &h->cfg, &h->theme);
 }
 
 static void on_draw_progress(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
@@ -935,10 +949,20 @@ static gboolean on_preview_step(gpointer userdata) {
             return G_SOURCE_CONTINUE;
         case 2:
             hud_on_asr_state(h, VOX_ASR_TRANSCRIBING);
-            gtk_label_set_text(GTK_LABEL(h->status_label), "Polishing");
+            gtk_label_set_text(GTK_LABEL(h->proc_label), "Polishing");
             vox_caption_set_plain(
                 h->caption,
-                "Whisper softly, speak normal, or shout loud — buttery 60 FPS spring captions.",
+                "Whisper softly, speak normal, or shout loud — buttery 144 Hz spring captions.",
+                VOX_CAP_STREAMING
+            );
+            return G_SOURCE_CONTINUE;
+        case 3:
+            h->edit_mode = true;
+            hud_on_asr_state(h, VOX_ASR_TRANSCRIBING);
+            gtk_label_set_text(GTK_LABEL(h->proc_label), "Editing");
+            vox_caption_set_plain(
+                h->caption,
+                "Voice Edit mode shifts to a warm gold-rose glow so you always know you're transforming text.",
                 VOX_CAP_STREAMING
             );
             return G_SOURCE_CONTINUE;
@@ -998,12 +1022,24 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_set_valign(h->status_label, GTK_ALIGN_CENTER);
     gtk_widget_set_visible(h->status_label, FALSE);
 
+    h->wave_overlay = gtk_overlay_new();
+    gtk_widget_set_hexpand(h->wave_overlay, TRUE);
+    gtk_widget_set_valign(h->wave_overlay, GTK_ALIGN_CENTER);
+
     h->wave_area = gtk_drawing_area_new();
     gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->wave_area), 140);
     gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->wave_area), 30);
     gtk_widget_set_hexpand(h->wave_area, TRUE);
     gtk_widget_set_valign(h->wave_area, GTK_ALIGN_CENTER);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->wave_area), on_draw_wave, h, NULL);
+    gtk_overlay_set_child(GTK_OVERLAY(h->wave_overlay), h->wave_area);
+
+    h->proc_label = gtk_label_new("");
+    gtk_widget_add_css_class(h->proc_label, "hud-proc-label");
+    gtk_widget_set_halign(h->proc_label, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(h->proc_label, GTK_ALIGN_CENTER);
+    gtk_widget_set_visible(h->proc_label, FALSE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(h->wave_overlay), h->proc_label);
 
     h->chip_label = gtk_label_new("");
     gtk_widget_add_css_class(h->chip_label, "hud-chip");
@@ -1012,7 +1048,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
 
     gtk_box_append(GTK_BOX(top_row), h->timer_label);
     gtk_box_append(GTK_BOX(top_row), h->status_label);
-    gtk_box_append(GTK_BOX(top_row), h->wave_area);
+    gtk_box_append(GTK_BOX(top_row), h->wave_overlay);
     gtk_box_append(GTK_BOX(top_row), h->chip_label);
 
     h->warn_label = gtk_label_new("");

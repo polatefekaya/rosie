@@ -214,7 +214,14 @@ void vox_render_ambient_glow(
     if (cfg->glow_intensity <= 0.01) return;
 
     VoxRgb base[3];
-    vox_render_resolve_palette(cfg, theme, base);
+    if (f->edit_mode) {
+        /* Distinct warm gold -> rose -> violet spectrum so Voice Edit is immediately recognizable. */
+        base[0] = (VoxRgb){1.00, 0.72, 0.22};
+        base[1] = (VoxRgb){0.96, 0.36, 0.62};
+        base[2] = (VoxRgb){0.74, 0.42, 1.00};
+    } else {
+        vox_render_resolve_palette(cfg, theme, base);
+    }
     double k = cfg->glow_intensity * enter;
 
     if (f->mode == VOX_MODE_RECORDING) {
@@ -271,6 +278,7 @@ void vox_render_waveform(
     double           w,
     double           h,
     VoxDisplayMode   mode,
+    bool             edit_mode,
     double           anim_time,
     const double    *bar_values,
     size_t           bar_count,
@@ -278,31 +286,64 @@ void vox_render_waveform(
     const VoxTheme  *theme
 ) {
     VoxRgb colors[3];
-    vox_render_resolve_palette(cfg, theme, colors);
+    if (edit_mode) {
+        colors[0] = (VoxRgb){1.00, 0.72, 0.22};
+        colors[1] = (VoxRgb){0.96, 0.36, 0.62};
+        colors[2] = (VoxRgb){0.74, 0.42, 1.00};
+    } else {
+        vox_render_resolve_palette(cfg, theme, colors);
+    }
 
     if (mode == VOX_MODE_TRANSCRIBING) {
         double mid_y = h * 0.5;
-        double phase = anim_time * 0.55;
+        double phase = anim_time * 0.58;
         cairo_pattern_t *grad = cairo_pattern_create_linear(0.0, 0.0, w, 0.0);
-        for (int i = 0; i <= 4; i++) {
-            double stop = (double)i / 4.0;
-            VoxRgb c = sample_cycle(colors, stop * 0.85 - phase);
-            cairo_pattern_add_color_stop_rgba(grad, stop, c.r, c.g, c.b, 0.96);
+        for (int i = 0; i <= 5; i++) {
+            double stop = (double)i / 5.0;
+            VoxRgb c = sample_cycle(colors, stop * 0.90 - phase);
+            double edge_a = sin(stop * M_PI);
+            cairo_pattern_add_color_stop_rgba(grad, stop, c.r, c.g, c.b, 0.32 + 0.68 * edge_a);
         }
-        cairo_set_source(cr, grad);
+
+        /* Wide full-pill luminous dual-wave ribbon running cleanly edge to edge. */
+        for (int layer = 0; layer < 2; layer++) {
+            double amp   = (layer == 0) ? 7.8 : 4.6;
+            double freq  = (layer == 0) ? 0.068 : 0.105;
+            double speed = (layer == 0) ? 4.8 : -3.4;
+            cairo_set_source(cr, grad);
+            cairo_set_line_width(cr, layer == 0 ? 3.2 : 2.0);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_new_path(cr);
+            const int pts = 64;
+            for (int i = 0; i <= pts; i++) {
+                double u = (double)i / (double)pts;
+                double x = 2.0 + (w - 4.0) * u;
+                double env = sin(u * M_PI);
+                double y = mid_y + sin(x * freq - anim_time * speed) * amp * env;
+                if (i == 0) cairo_move_to(cr, x, y);
+                else        cairo_line_to(cr, x, y);
+            }
+            cairo_stroke(cr);
+        }
         cairo_pattern_destroy(grad);
-        cairo_set_line_width(cr, 3.2);
-        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-        cairo_new_path(cr);
-        const int pts = 64;
-        for (int i = 0; i <= pts; i++) {
-            double u = (double)i / (double)pts;
-            double x = 4.0 + (w - 8.0) * u;
-            double y = mid_y + sin((double)i * 0.34 - anim_time * 7.4) * 5.8 * sin(u * M_PI);
-            if (i == 0) cairo_move_to(cr, x, y);
-            else        cairo_line_to(cr, x, y);
-        }
-        cairo_stroke(cr);
+
+        /* Soft dark elliptical gradient scrim centered over the ribbon so "Polishing" /
+         * "Transcribing" / "Editing" sits crisply on top with effortless contrast!
+         */
+        double rx = fmin(w * 0.44, 108.0);
+        double ry = fmax(h * 0.72, 16.0);
+        cairo_save(cr);
+        cairo_translate(cr, w * 0.5, mid_y);
+        cairo_scale(cr, rx, ry);
+        cairo_pattern_t *scrim = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        cairo_pattern_add_color_stop_rgba(scrim, 0.00, 0.025, 0.032, 0.048, 0.88);
+        cairo_pattern_add_color_stop_rgba(scrim, 0.48, 0.025, 0.032, 0.048, 0.68);
+        cairo_pattern_add_color_stop_rgba(scrim, 0.80, 0.025, 0.032, 0.048, 0.24);
+        cairo_pattern_add_color_stop_rgba(scrim, 1.00, 0.025, 0.032, 0.048, 0.00);
+        cairo_set_source(cr, scrim);
+        cairo_paint(cr);
+        cairo_pattern_destroy(scrim);
+        cairo_restore(cr);
         return;
     }
 

@@ -134,8 +134,18 @@ char *vox_theme_build_css(const VoxTheme *t) {
         "  font-weight: 500;\n"
         "}\n"
         ".hud-status.transcribing { color: %s; }\n"
+        ".hud-status.edit { color: #ffca66; font-weight: 600; }\n"
         ".hud-status.done { color: %s; font-size: 13px; font-weight: 600; }\n"
         ".hud-status.warning { color: %s; font-size: 13px; font-weight: 600; }\n"
+        ".hud-proc-label {\n"
+        "  color: rgba(246, 249, 250, 0.96);\n"
+        "  font-family: %s;\n"
+        "  font-size: 13.5px;\n"
+        "  font-weight: 600;\n"
+        "  letter-spacing: 0.2px;\n"
+        "  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85);\n"
+        "}\n"
+        ".hud-proc-label.edit { color: #ffd685; }\n"
         ".hud-chip {\n"
         "  color: %s;\n"
         "  background-color: rgba(%d, %d, %d, 0.55);\n"
@@ -169,6 +179,7 @@ char *vox_theme_build_css(const VoxTheme *t) {
         t->hex_on_tertiary_container,
         t->hex_primary,
         t->hex_error,
+        sans,
         t->hex_on_surface_variant,
         (int)(t->surface_container_highest.r * 255),
         (int)(t->surface_container_highest.g * 255),

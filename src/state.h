@@ -1,10 +1,13 @@
-/* Runtime state directory paths, atomic file writes, pause buffer, and RAM history.
+/* Runtime state directory paths, atomic file writes, pause buffer, and RAM/disk history.
  *
- * All runtime files live in $XDG_RUNTIME_DIR/voxtype/ (tmpfs / RAM-only), so
- * dictation transcripts and pause buffers are fast and automatically wiped on reboot.
+ * Runtime files live in $XDG_RUNTIME_DIR/voxtype/ (tmpfs / RAM-only), so transient
+ * state and RAM history are fast and wiped automatically on reboot. Optional persistent
+ * disk history lives in $XDG_DATA_HOME/voxglow/history.jsonl (enabled via [history]).
  */
 #ifndef VOXGLOW_STATE_H
 #define VOXGLOW_STATE_H
+
+#include "config.h"
 
 #include <glib.h>
 #include <stdbool.h>
@@ -19,13 +22,20 @@ typedef struct {
     char *paused_flag;
     char *pause_buffer;
     char *tap_timestamp;
-    char *history_file;
+    char *history_file;      /* RAM-only session history (tmpfs) */
+    char *disk_history_file; /* Optional persistent disk history (~/.local/share/voxglow/history.jsonl) */
     char *edit_selection;    /* Highlighted Wayland text captured by `voxglow edit` */
     char *live_preview;      /* Plain UTF-8 live partial speech preview while recording */
-    char *live_preview_json; /* Structured word+loudness JSON for 60 FPS kinetic caption engine */
+    char *live_preview_json; /* Structured word+loudness JSON for 144 Hz kinetic caption engine */
     char *stream_text;       /* Token-by-token cleaned LLM output streamed during post-process */
     char *auto_submit;       /* Flag set by Enter (`voxglow pause submit`) to press Return after paste */
 } VoxPaths;
+
+typedef struct {
+    int64_t ts;
+    char   *profile;
+    char   *text;
+} VoxHistoryEntry;
 
 /* Populate all runtime paths and ensure the runtime directory exists. */
 void vox_paths_init(VoxPaths *p);
@@ -44,7 +54,10 @@ int64_t vox_file_mtime_us(const char *path);
 bool vox_is_paused(const VoxPaths *p);
 bool vox_append_pause_buffer(const VoxPaths *p, const char *segment);
 
-/* Append a cleaned dictation entry to RAM-only history (keeps last 20 entries). */
-void vox_history_append(const VoxPaths *p, const char *text, const char *app_profile);
+/* History helpers (configurable RAM + optional persistent disk ring buffers). */
+void       vox_history_entry_free(gpointer ptr);
+void       vox_history_append(const VoxPaths *p, const VoxConfig *cfg, const char *text, const char *app_profile);
+GPtrArray *vox_history_load(const VoxPaths *p, const VoxConfig *cfg); /* newest-first VoxHistoryEntry* */
+void       vox_history_clear(const VoxPaths *p, bool include_disk);
 
 #endif /* VOXGLOW_STATE_H */

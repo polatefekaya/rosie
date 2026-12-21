@@ -31,6 +31,7 @@ hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxglow pause toggle"),    { 
 hl.bind("CTRL + code:105",        hl.dsp.exec_cmd("voxglow pause rctrl-tap"), { submap_universal = true, non_consuming = true, desc = "Voxtype double-tap Right Ctrl pause/resume" })
 hl.bind("CTRL + ALT + E",         hl.dsp.exec_cmd("voxglow edit toggle"),     { desc = "Voxglow Voice Edit (transform selection)" })
 hl.bind("CTRL + ALT + V",         hl.dsp.exec_cmd("voxtype paste-last"),      { desc = "Voxtype paste last dictation" })
+hl.bind("CTRL + ALT + H",         hl.dsp.exec_cmd("voxglow history pick"),    { desc = "Voxglow interactive history picker" })
 
 hl.define_submap("voxtype_recording", function()
     hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxglow pause toggle"))

@@ -84,6 +84,11 @@ typedef struct {
     int            preview_threads;     /* 0 = auto */
     bool           preview_use_gpu;
 
+    /* Dictation history retention ([history] in config.toml). */
+    int            history_ram_limit;    /* RAM-only session entries (default 20, 0 disables) */
+    bool           history_disk_enabled; /* Optional persistent disk history (default false) */
+    int            history_disk_limit;   /* Max entries persisted to disk (default 100) */
+
     /* Personal terms (project names, libraries, bilingual words) fed to LLM cleanup. */
     GPtrArray     *vocabulary; /* owns heap char* entries */
 

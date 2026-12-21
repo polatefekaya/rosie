@@ -142,7 +142,7 @@ int vox_cmd_postprocess(const char *config_path) {
     }
 
     vox_write_atomic(paths.last_text, final_text);
-    vox_history_append(&paths, final_text, hist_tag);
+    vox_history_append(&paths, &cfg, final_text, hist_tag);
     g_unlink(paths.live_preview);
     g_unlink(paths.live_preview_json);
     g_unlink(paths.stream_text);
@@ -309,7 +309,7 @@ int vox_cmd_pause(const char *config_path, const char *action) {
                 );
                 const char *final_text = snip ? snip : ((cleaned && *cleaned) ? cleaned : buf);
                 vox_write_atomic(paths.last_text, final_text);
-                vox_history_append(&paths, final_text, snip ? "snippet" : wctx.profile);
+                vox_history_append(&paths, &cfg, final_text, snip ? "snippet" : wctx.profile);
                 g_unlink(paths.live_preview);
                 g_unlink(paths.stream_text);
                 paste_text_via_wayland(final_text);
@@ -385,26 +385,245 @@ int vox_cmd_notice(const char *summary, const char *body, const char *urgency) {
     return ok ? 0 : 1;
 }
 
-int vox_cmd_history(void) {
+static bool copy_to_wayland_clipboard(const char *text) {
+    if (!text || !*text) return false;
+    static const char *const kCmd[] = {"wl-copy", NULL};
+    gint stdin_fd = -1;
+    GPid pid = 0;
+    if (!g_spawn_async_with_pipes(
+            NULL, (char **)kCmd, NULL,
+            G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+            NULL, NULL, &pid, &stdin_fd, NULL, NULL, NULL)) {
+        return false;
+    }
+    size_t len = strlen(text);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t nw = write(stdin_fd, text + off, len - off);
+        if (nw <= 0) break;
+        off += (size_t)nw;
+    }
+    close(stdin_fd);
+    g_spawn_close_pid(pid);
+    return (off == len);
+}
+
+static void paste_into_focused_window(void) {
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    bool is_term = (g_strcmp0(wctx.profile, "terminal") == 0);
+    vox_compositor_clear(&wctx);
+
+    g_usleep(90000); /* 90 ms for launcher window to close and previous window to regain focus */
+    const char *const kPasteNorm[] = {"wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl", NULL};
+    const char *const kPasteTerm[] = {"wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl", NULL};
+    g_spawn_sync(
+        NULL,
+        (char **)(is_term ? kPasteTerm : kPasteNorm),
+        NULL,
+        G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+        NULL, NULL, NULL, NULL, NULL, NULL
+    );
+}
+
+static char *format_history_time(int64_t ts) {
+    if (ts <= 0) return g_strdup("--:--");
+    g_autoptr(GDateTime) dt = g_date_time_new_from_unix_local(ts);
+    if (!dt) return g_strdup("--:--");
+    return g_date_time_format(dt, "%H:%M");
+}
+
+/* Collapse newlines/tabs into a single clean preview line for dmenu/rofi/fuzzel. */
+static char *single_line_preview(const char *text, size_t max_chars) {
+    g_autoptr(GString) out = g_string_new(NULL);
+    size_t nchars = 0;
+    bool prev_space = false;
+    for (const char *p = text; p && *p; p = g_utf8_next_char(p)) {
+        gunichar ch = g_utf8_get_char(p);
+        if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ') {
+            if (!prev_space && out->len > 0) {
+                g_string_append_c(out, ' ');
+                nchars++;
+            }
+            prev_space = true;
+        } else {
+            g_string_append_unichar(out, ch);
+            nchars++;
+            prev_space = false;
+        }
+        if (nchars >= max_chars) {
+            g_string_append(out, "…");
+            break;
+        }
+    }
+    return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+static int run_history_picker(const GPtrArray *entries, bool copy_only) {
+    if (!entries || entries->len == 0) {
+        fprintf(stderr, "voxglow: history is empty.\n");
+        return 1;
+    }
+
+    const char *const kFuzzel[] = {"fuzzel", "--dmenu", "--prompt", "voxglow ▸ ", NULL};
+    const char *const kRofi[]   = {"rofi", "-dmenu", "-i", "-p", "voxglow", NULL};
+    const char *const kWofi[]   = {"wofi", "--dmenu", "--prompt", "voxglow", NULL};
+    const char *const kWalker[] = {"walker", "--dmenu", NULL};
+    const char *const kTofi[]   = {"tofi", "--prompt-text", "voxglow: ", NULL};
+    const char *const *launchers[] = {kFuzzel, kRofi, kWofi, kWalker, kTofi};
+
+    const char *const *chosen_cmd = NULL;
+    for (size_t i = 0; i < G_N_ELEMENTS(launchers); i++) {
+        g_autofree char *bin = g_find_program_in_path(launchers[i][0]);
+        if (bin) {
+            chosen_cmd = launchers[i];
+            break;
+        }
+    }
+    if (!chosen_cmd) {
+        fprintf(stderr, "voxglow: no Wayland menu launcher found (install fuzzel, rofi, or wofi).\n");
+        return 1;
+    }
+
+    g_autoptr(GString) menu = g_string_new(NULL);
+    for (guint i = 0; i < entries->len; i++) {
+        const VoxHistoryEntry *e = (const VoxHistoryEntry *)g_ptr_array_index(entries, i);
+        g_autofree char *hm   = format_history_time(e->ts);
+        g_autofree char *prev = single_line_preview(e->text, 110);
+        g_string_append_printf(menu, "%u\t[%s · %s] %s\n", i + 1U, hm, e->profile, prev);
+    }
+
+    gint stdin_fd = -1, stdout_fd = -1;
+    GPid pid = 0;
+    if (!g_spawn_async_with_pipes(
+            NULL, (char **)chosen_cmd, NULL,
+            G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+            NULL, NULL, &pid, &stdin_fd, &stdout_fd, NULL, NULL)) {
+        return 1;
+    }
+
+    size_t off = 0;
+    while (off < menu->len) {
+        ssize_t nw = write(stdin_fd, menu->str + off, menu->len - off);
+        if (nw <= 0) break;
+        off += (size_t)nw;
+    }
+    close(stdin_fd);
+
+    g_autoptr(GString) sel = g_string_new(NULL);
+    char buf[512];
+    ssize_t nr = 0;
+    while ((nr = read(stdout_fd, buf, sizeof(buf))) > 0) {
+        g_string_append_len(sel, buf, nr);
+    }
+    close(stdout_fd);
+    g_spawn_close_pid(pid);
+
+    g_strstrip(sel->str);
+    if (sel->len == 0) return 0; /* user cancelled with Esc */
+
+    char *endptr = NULL;
+    unsigned long idx = strtoul(sel->str, &endptr, 10);
+    if (endptr == sel->str || idx == 0 || idx > entries->len) return 1;
+
+    const VoxHistoryEntry *picked = (const VoxHistoryEntry *)g_ptr_array_index(entries, (guint)(idx - 1));
+    if (!copy_to_wayland_clipboard(picked->text)) {
+        fprintf(stderr, "voxglow: wl-copy failed.\n");
+        return 1;
+    }
+    if (!copy_only) {
+        paste_into_focused_window();
+    }
+    return 0;
+}
+
+int vox_cmd_history(const char *config_path, const char *action, const char *arg) {
     VoxPaths paths = {0};
+    VoxConfig cfg  = {0};
     vox_paths_init(&paths);
-    g_autofree char *raw = NULL;
-    if (!g_file_get_contents(paths.history_file, &raw, NULL, NULL) || !*raw) {
-        puts("No dictations recorded in this session yet (history is RAM-only).");
+    g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
+    vox_config_load(&cfg, cfg_file, NULL, NULL);
+
+    if (g_strcmp0(action, "clear") == 0) {
+        bool inc_disk = (g_strcmp0(arg, "--all") == 0 || g_strcmp0(arg, "all") == 0);
+        vox_history_clear(&paths, inc_disk);
+        printf("Cleared %s dictation history.\n", inc_disk ? "RAM and disk" : "RAM");
+        vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 0;
     }
 
-    g_auto(GStrv) lines = g_strsplit(raw, "\n", -1);
-    for (size_t i = 0; lines && lines[i]; i++) {
-        if (!*lines[i]) continue;
-        g_autoptr(JsonParser) p = json_parser_new();
-        if (!json_parser_load_from_data(p, lines[i], -1, NULL)) continue;
-        JsonObject *o = json_node_get_object(json_parser_get_root(p));
-        const char *prof = json_object_has_member(o, "profile") ? json_object_get_string_member(o, "profile") : "prose";
-        const char *text = json_object_has_member(o, "text")    ? json_object_get_string_member(o, "text")    : "";
-        printf("[%s] %s\n", prof, text);
+    g_autoptr(GPtrArray) entries = vox_history_load(&paths, &cfg);
+
+    if (g_strcmp0(action, "pick") == 0) {
+        bool copy_only = (g_strcmp0(arg, "--copy") == 0);
+        int rc = run_history_picker(entries, copy_only);
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return rc;
     }
+
+    if (g_strcmp0(action, "paste") == 0) {
+        unsigned long idx = (arg && *arg) ? strtoul(arg, NULL, 10) : 1UL;
+        if (idx == 0 || idx > entries->len) {
+            fprintf(stderr, "voxglow: history index %lu out of range (have %u entries).\n", idx, entries->len);
+            vox_config_clear(&cfg);
+            vox_paths_clear(&paths);
+            return 1;
+        }
+        const VoxHistoryEntry *e = (const VoxHistoryEntry *)g_ptr_array_index(entries, (guint)(idx - 1));
+        bool ok = copy_to_wayland_clipboard(e->text);
+        if (ok) paste_into_focused_window();
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return ok ? 0 : 1;
+    }
+
+    if (g_strcmp0(action, "--json") == 0 || g_strcmp0(action, "json") == 0) {
+        g_autoptr(JsonBuilder) b = json_builder_new();
+        json_builder_begin_array(b);
+        for (guint i = 0; i < entries->len; i++) {
+            const VoxHistoryEntry *e = (const VoxHistoryEntry *)g_ptr_array_index(entries, i);
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ts");
+            json_builder_add_int_value(b, e->ts);
+            json_builder_set_member_name(b, "profile");
+            json_builder_add_string_value(b, e->profile);
+            json_builder_set_member_name(b, "text");
+            json_builder_add_string_value(b, e->text);
+            json_builder_end_object(b);
+        }
+        json_builder_end_array(b);
+        g_autoptr(JsonNode) root = json_builder_get_root(b);
+        g_autoptr(JsonGenerator) gen = json_generator_new();
+        json_generator_set_pretty(gen, TRUE);
+        json_generator_set_root(gen, root);
+        g_autofree char *json = json_generator_to_data(gen, NULL);
+        puts(json ? json : "[]");
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return 0;
+    }
+
+    if (entries->len == 0) {
+        puts("No dictations recorded yet.");
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return 0;
+    }
+
+    guint limit = entries->len;
+    if (action && *action) {
+        unsigned long n = strtoul(action, NULL, 10);
+        if (n > 0 && n < limit) limit = (guint)n;
+    }
+    for (guint i = 0; i < limit; i++) {
+        const VoxHistoryEntry *e = (const VoxHistoryEntry *)g_ptr_array_index(entries, i);
+        g_autofree char *hm = format_history_time(e->ts);
+        printf("%2u. [%s · %s] %s\n", i + 1U, hm, e->profile, e->text);
+    }
+
+    vox_config_clear(&cfg);
     vox_paths_clear(&paths);
     return 0;
 }
@@ -433,6 +652,10 @@ int vox_cmd_doctor(const char *config_path) {
            cfg.app_aware ? "on" : "off",
            cfg.vocabulary ? cfg.vocabulary->len : 0U,
            cfg.snippets ? g_hash_table_size(cfg.snippets) : 0U);
+    printf("  History        : ram=%d | disk=%s (%d)\n",
+           cfg.history_ram_limit,
+           cfg.history_disk_enabled ? "on" : "off",
+           cfg.history_disk_limit);
 
     char detail[256] = {0};
     bool asr_ok = vox_asr_backend()->check_health(detail, sizeof(detail));
@@ -495,6 +718,11 @@ int vox_cmd_init(const char *config_path) {
             "model = \"" VOXGLOW_DEFAULT_PREVIEW_MODEL "\"\n"
             "interval_ms = 550\n"
             "use_gpu = true\n\n"
+            "[history]\n"
+            "# RAM-only session history (wiped on reboot) + optional persistent disk history\n"
+            "ram_limit = 20\n"
+            "disk_enabled = false\n"
+            "disk_limit = 100\n\n"
             "[snippets]\n"
             "# Instant 0ms voice macros (case-insensitive, ignores trailing punctuation)\n"
             "# \"my github\" = \"https://github.com/yourname\"\n";

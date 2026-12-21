@@ -71,6 +71,14 @@ expressive_text = "char"
 interval_ms = 350
 use_gpu = true
 
+[history]
+# RAM-only session history ($XDG_RUNTIME_DIR/voxtype/history.jsonl — wiped on reboot)
+ram_limit = 20
+# Optional persistent disk history (~/.local/share/voxglow/history.jsonl)
+# Set disk_enabled = true and pick any limit (e.g. 100 or 1000) to keep history across reboots.
+disk_enabled = false
+disk_limit = 100
+
 [snippets]
 # Deterministic 0ms voice macros checked before hitting the LLM
 # "my github" = "https://github.com/yourname"

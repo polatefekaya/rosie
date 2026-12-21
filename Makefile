@@ -84,7 +84,7 @@ SRCS := src/main.c \
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info
+.PHONY: all clean install uninstall info test
 
 all: $(TARGET)
 
@@ -107,6 +107,31 @@ uninstall:
 
 clean:
 	rm -rf build
+
+TEST_BIN  := build/voxglow-tests
+TEST_SRCS := tests/test_main.c \
+             src/config.c \
+             src/state.c \
+             src/theme.c \
+             src/physics.c \
+             src/caption.c \
+             src/render.c
+TEST_PKGS := cairo pangocairo glib-2.0 gio-2.0 json-glib-1.0
+TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
+               -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
+               -Isrc $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(TEST_PKGS))) \
+               -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+               -DVOXGLOW_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
+               -DVOXGLOW_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+               -DVOXGLOW_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
+               -DVOXGLOW_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+               -DVOXGLOW_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
+TEST_LIBS := -fsanitize=address,undefined $(shell pkg-config --libs $(TEST_PKGS)) -lm
+
+test:
+	@mkdir -p build
+	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $(TEST_BIN) $(TEST_LIBS)
+	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
 
 info:
 	@echo "ASR_BACKEND     = $(ASR_BACKEND)"

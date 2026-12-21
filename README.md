@@ -97,7 +97,8 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
      - **Tap-to-toggle:** `Right Ctrl + Right Alt` (supports both US `Alt_R` and international `AltGr`) — tap again to stop & paste without sending
      - **Speak & Send:** Press `Enter` while recording in toggle mode to stop, paste, and press `Enter` automatically to send the message
      - **Pause / Resume:** Double-tap `Right Ctrl` while recording (tap `Right Ctrl + Right Alt` to paste, or `Enter` to paste & send)
-     - **Voice Edit (Transform Selection):** Highlight text → `Ctrl + Alt + E` → speak instruction → `Ctrl + Alt + E`
+     - **Voice Edit (Transform Selection):** Highlight text → `Ctrl + Alt + E` → speak instruction → `Ctrl + Alt + E` *(warm gold-rose glow)*
+     - **Interactive History Picker:** `Ctrl + Alt + H` (fuzzy-pick & paste via `fuzzel` / `rofi` / `wofi`)
      - **Re-paste last dictation:** `Ctrl + Alt + V`
      - **Cancel:** `ESC`
    - **Waybar:** [`examples/waybar-module.jsonc`](examples/waybar-module.jsonc) & [`examples/waybar-style.css`](examples/waybar-style.css)
@@ -115,7 +116,7 @@ Everything lives in one binary:
 | `voxglow edit [toggle\|start\|cancel]` | Transform highlighted Wayland text by speaking an instruction |
 | `voxglow pause {rctrl-tap\|pause-toggle\|toggle\|cancel}` | Control recording toggle, double-tap pause/resume, or cancel |
 | `voxglow notice [summary] [body]` | Push a notice to the HUD (reads `SWAYNC_*` env vars automatically) |
-| `voxglow history` | Print recent dictations from this session (RAM-only under `$XDG_RUNTIME_DIR`, never written to disk) |
+| `voxglow history [pick\|paste <N>\|--json\|clear]` | Browse, fuzzy-pick & paste, export JSON, or clear configurable RAM + optional disk history |
 | `voxglow doctor` | Verify compiled backends, compositor detection, ASR health, LLM response time, and Wayland tools |
 | `voxglow init` | Generate a starter `~/.config/voxglow/config.toml` |
 
