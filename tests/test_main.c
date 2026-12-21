@@ -10,10 +10,12 @@
  */
 #include "caption.h"
 #include "config.h"
+#include "hallucination.h"
 #include "physics.h"
 #include "render.h"
 #include "state.h"
 #include "theme.h"
+#include "voice_cmd.h"
 
 #include <cairo.h>
 #include <glib.h>
@@ -325,14 +327,115 @@ static bool test_caption_and_headless_render(void) {
     return true;
 }
 
+static bool test_hallucination_guard(void) {
+    /* Turkish tail hallucination stripped while preserving real speech */
+    g_autofree char *tr1 = vox_strip_whisper_hallucinations("Döner kebap Döner Kebap Altyazı M.K.", false);
+    ASSERT_STR_EQ(tr1, "Döner kebap Döner Kebap");
+
+    /* Real Turkish sentence mentioning "altyazı" must NOT be stripped */
+    g_autofree char *tr2 = vox_strip_whisper_hallucinations("Videoya yeni altyazı ekledim.", false);
+    ASSERT_STR_EQ(tr2, "Videoya yeni altyazı ekledim.");
+
+    /* Pure Turkish YouTube outro -> empty (NULL) */
+    g_autofree char *tr3 = vox_strip_whisper_hallucinations("İzlediğiniz için teşekkürler.", false);
+    ASSERT_TRUE(tr3 == NULL);
+
+    /* English tail hallucination stripped cleanly */
+    g_autofree char *en1 = vox_strip_whisper_hallucinations("Push the PR at 6:30. Thank you for watching!", false);
+    ASSERT_STR_EQ(en1, "Push the PR at 6:30.");
+
+    /* Short-clip phantom rejected when short_clip=true, kept on real full utterance */
+    g_autofree char *sh1 = vox_strip_whisper_hallucinations("Teşekkürler.", true);
+    ASSERT_TRUE(sh1 == NULL);
+    g_autofree char *sh2 = vox_strip_whisper_hallucinations("Teşekkürler.", false);
+    ASSERT_STR_EQ(sh2, "Teşekkürler.");
+    return true;
+}
+
+static bool test_voice_commands_and_wake_config(void) {
+    g_autofree char *tmp_dir = g_dir_make_tmp("volly-test-vcmd-XXXXXX", NULL);
+    ASSERT_TRUE(tmp_dir != NULL);
+    g_autofree char *toml_path = g_build_filename(tmp_dir, "config.toml", NULL);
+
+    const char *sample =
+        "[language]\n"
+        "primary = \"en\"\n"
+        "secondary = \"tr\"\n"
+        "[wake]\n"
+        "enabled = true\n"
+        "model = \"hey_volly\"\n"
+        "threshold = 0.62\n"
+        "auto_stop = true\n"
+        "auto_stop_silence_ms = 2200\n"
+        "auto_stop_on_toggle = true\n"
+        "[commands]\n"
+        "enabled = false\n"
+        "trailing_send = true\n";
+    ASSERT_TRUE(g_file_set_contents(toml_path, sample, -1, NULL));
+
+    VoxConfig cfg = {0};
+    vox_config_load(&cfg, toml_path, NULL, NULL);
+    ASSERT_TRUE(cfg.wake_enabled);
+    ASSERT_STR_EQ(cfg.wake_model, "hey_volly");
+    ASSERT_NEAR(cfg.wake_threshold, 0.62, 0.001);
+    ASSERT_TRUE(cfg.auto_stop_enabled);
+    ASSERT_EQ_INT(cfg.auto_stop_silence_ms, 2200);
+    ASSERT_TRUE(cfg.auto_stop_on_toggle);
+    ASSERT_TRUE(!cfg.commands_enabled);
+
+    /* When opt-in commands are disabled, nothing triggers */
+    VoxVoiceCmdResult r0 = vox_voice_cmd_match(&cfg, "Switch language.");
+    ASSERT_EQ_INT(r0.kind, VOX_VCMD_NONE);
+    vox_voice_cmd_clear(&r0);
+
+    /* Enable opt-in voice commands */
+    cfg.commands_enabled = true;
+    VoxVoiceCmdResult r1 = vox_voice_cmd_match(&cfg, "Switch language!");
+    ASSERT_EQ_INT(r1.kind, VOX_VCMD_LANG_TOGGLE);
+    vox_voice_cmd_clear(&r1);
+
+    VoxVoiceCmdResult r2 = vox_voice_cmd_match(&cfg, "Türkçe.");
+    ASSERT_EQ_INT(r2.kind, VOX_VCMD_LANG_SECONDARY);
+    vox_voice_cmd_clear(&r2);
+
+    VoxVoiceCmdResult r3 = vox_voice_cmd_match(&cfg, "English");
+    ASSERT_EQ_INT(r3.kind, VOX_VCMD_LANG_PRIMARY);
+    vox_voice_cmd_clear(&r3);
+
+    VoxVoiceCmdResult r4 = vox_voice_cmd_match(&cfg, "İptal et.");
+    ASSERT_EQ_INT(r4.kind, VOX_VCMD_CANCEL);
+    vox_voice_cmd_clear(&r4);
+
+    VoxVoiceCmdResult r5 = vox_voice_cmd_match(&cfg, "See you at 5, send it.");
+    ASSERT_EQ_INT(r5.kind, VOX_VCMD_SEND_TRAILING);
+    ASSERT_STR_EQ(r5.stripped_text, "See you at 5");
+    vox_voice_cmd_clear(&r5);
+
+    /* Normal sentences must NEVER be hijacked as commands */
+    VoxVoiceCmdResult r6 = vox_voice_cmd_match(&cfg, "I want to cancel the meeting tomorrow.");
+    ASSERT_EQ_INT(r6.kind, VOX_VCMD_NONE);
+    vox_voice_cmd_clear(&r6);
+
+    VoxVoiceCmdResult r7 = vox_voice_cmd_match(&cfg, "Bugün Türkçe konuşuyorum.");
+    ASSERT_EQ_INT(r7.kind, VOX_VCMD_NONE);
+    vox_voice_cmd_clear(&r7);
+
+    vox_config_clear(&cfg);
+    g_unlink(toml_path);
+    g_rmdir(tmp_dir);
+    return true;
+}
+
 int main(void) {
-    printf("volly C17 unit test suite\n");
+    printf("Volly C17 unit test suite\n");
     printf("===========================\n");
     run_test("physics: overdamped spring convergence & reset",    test_physics_springs);
     run_test("theme: hex parser, Matugen load & borderless CSS", test_theme_and_matugen);
     run_test("config: TOML, [history], snippets & overrides",    test_config_toml_and_snippets);
     run_test("state: atomic I/O, pause buffer & RAM/disk rings", test_state_atomic_and_history_rings);
     run_test("caption+render: headless PangoCairo & Edit glow",  test_caption_and_headless_render);
+    run_test("hallucination: multilingual Whisper tail guard",   test_hallucination_guard);
+    run_test("voice_cmd+wake: opt-in commands & wake config",    test_voice_commands_and_wake_config);
 
     printf("---------------------------\n");
     printf("Result: %d/%d passed\n", g_tests_run - g_tests_failed, g_tests_run);

@@ -105,6 +105,29 @@ ram_limit = 20
 disk_enabled = false
 disk_limit = 100
 
+[wake]
+# Opt-in Siri-style local wake-word listener (~1-2% CPU when enabled, 0.00% when disabled).
+# Requires building with WAKE_BACKEND=openwakeword (needs onnxruntime-cpu) + `volly wake setup`.
+enabled = false
+# Built-in openWakeWord names ("hey_jarvis", "hey_mycroft", "alexa") or custom .onnx path (e.g. "hey_volly")
+model = "hey_jarvis"
+threshold = 0.55
+cooldown_ms = 2000
+# Configurable Auto-Stop on Silence (automatically ends hands-free recordings after trailing silence):
+auto_stop = true
+auto_stop_silence_ms = 1800
+auto_stop_max_wait_ms = 6000
+# Set true to also auto-stop keyboard toggle sessions (Right Ctrl + Right Alt) after silence:
+auto_stop_on_toggle = false
+
+[commands]
+# Opt-in hands-free voice commands (never hijacks normal sentences — only exact short cues):
+#   Language : "switch language" / "dil değiştir" / "türkçe" / "english"
+#   Cancel   : "cancel dictation" / "never mind" / "iptal et" / "vazgeç"
+#   Send     : end any dictation with "send it" / "volly send" / "gönder bunu" (pastes + presses Enter)
+enabled = false
+trailing_send = true
+
 [snippets]
 # Deterministic 0ms voice macros checked before hitting the LLM
 # "my github" = "https://github.com/yourname"

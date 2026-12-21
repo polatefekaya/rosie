@@ -32,6 +32,8 @@ typedef struct {
     char *active_lang;       /* Active spoken language code ("en" / "tr") set by `volly lang` */
     char *lang_chord;        /* Monotonic timestamp (us) of latest 3-key language chord (chord disambiguation) */
     char *ptt_release;       /* Monotonic timestamp (us) of latest PTT key release */
+    char *wake_session;      /* Flag set while recording was started hands-free by wake-word */
+    char *wake_muted;        /* Flag set by `volly wake off|toggle` to mute wake-word listening */
 } VoxPaths;
 
 typedef struct {

@@ -16,6 +16,7 @@
 #include "render.h"
 #include "state.h"
 #include "theme.h"
+#include "wake/wake.h"
 
 #include <cairo.h>
 #include <errno.h>
@@ -78,6 +79,8 @@ typedef struct {
     /* Event sources (all cleaned up on exit; tick_id == 0 when idle -> 0% CPU!) */
     VoxCaption       *caption;
     VoxPreviewEngine *preview;
+    VoxWakeEngine    *wake;
+    bool              wake_running;
     GFileMonitor     *dir_monitor;
     GIOChannel   *audio_chan;
     guint         audio_watch_id;
@@ -94,6 +97,10 @@ typedef struct {
     bool           edit_mode;
     bool           submit_mode;
     bool           streaming_llm;
+    bool           auto_stop_active;
+    bool           auto_stop_heard_speech;
+    bool           auto_stop_fired;
+    int64_t        auto_stop_last_speech_us;
     char          *active_lang;
     char          *prev_lang;
     int64_t        mode_started_us;
@@ -127,6 +134,46 @@ typedef struct {
 static void hud_ensure_ticking(HudApp *h);
 static void hud_stop_ticking(HudApp *h);
 static void hud_schedule_audio_reconnect(HudApp *h);
+static void hud_sync_wake_listener(HudApp *h);
+
+static gboolean on_wake_trigger_main(gpointer userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || h->preview_mode) return G_SOURCE_REMOVE;
+    const VoxAsrBackend *asr = vox_asr_backend();
+    if (asr->get_state(&h->paths) == VOX_ASR_IDLE && !vox_is_paused(&h->paths)) {
+        /* Pause wake listener cleanly before handing the mic to Voxtype + live preview. */
+        if (h->wake && h->wake_running) {
+            vox_wake_backend()->stop(h->wake);
+            h->wake_running = false;
+        }
+        g_unlink(h->paths.paused_flag);
+        g_unlink(h->paths.tap_timestamp);
+        g_unlink(h->paths.edit_selection);
+        g_unlink(h->paths.auto_submit);
+        vox_write_atomic(h->paths.wake_session, "1");
+        asr->start_recording();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void on_wake_triggered(float score, void *userdata) {
+    fprintf(stderr, "volly: wake-word triggered (score=%.2f)\n", (double)score);
+    fflush(stderr);
+    g_idle_add(on_wake_trigger_main, userdata);
+}
+
+static void hud_sync_wake_listener(HudApp *h) {
+    if (!h || h->preview_mode || !h->wake) return;
+    bool muted = g_file_test(h->paths.wake_muted, G_FILE_TEST_EXISTS);
+    bool should_run = h->cfg.wake_enabled && !muted &&
+                      h->asr_state == VOX_ASR_IDLE && !vox_is_paused(&h->paths);
+    if (should_run && !h->wake_running) {
+        h->wake_running = vox_wake_backend()->start(h->wake, &h->cfg, on_wake_triggered, h);
+    } else if (!should_run && h->wake_running) {
+        vox_wake_backend()->stop(h->wake);
+        h->wake_running = false;
+    }
+}
 
 static void hud_apply_click_through(GtkWidget *win, gpointer userdata) {
     (void)userdata;
@@ -481,6 +528,14 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->auto_hide_secs = 0.0;
         h->transcribe_start_mtime = vox_file_mtime_us(h->paths.last_text);
 
+        /* Arm auto-stop on silence for wake-word sessions (and toggle sessions if configured). */
+        bool is_wake_sess = g_file_test(h->paths.wake_session, G_FILE_TEST_EXISTS);
+        h->auto_stop_active       = h->cfg.auto_stop_enabled && (is_wake_sess || h->cfg.auto_stop_on_toggle);
+        h->auto_stop_heard_speech = false;
+        h->auto_stop_fired        = false;
+        h->auto_stop_last_speech_us = now;
+        hud_sync_wake_listener(h);
+
         memset(h->raw_levels, 0, sizeof(h->raw_levels));
         for (size_t i = 0; i < NUM_BARS; i++) vox_spring_reset(&h->bar_springs[i], 0.08);
         vox_spring_reset(&h->vol_spring, 0.0);
@@ -555,19 +610,31 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             hud_enter_paused(h);
             return;
         }
-        h->edit_mode     = false;
-        h->submit_mode   = false;
-        h->streaming_llm = false;
+        h->edit_mode        = false;
+        h->submit_mode      = false;
+        h->streaming_llm    = false;
+        h->auto_stop_active = false;
+        h->auto_stop_fired  = false;
         h->accumulated_secs = 0.0;
-        /* Once transcription/paste finishes, dismiss cleanly — keep language toast & warnings visible! */
-        if (h->mode != VOX_MODE_WARNING && h->mode != VOX_MODE_LANG_SWITCH) {
+        g_unlink(h->paths.wake_session);
+
+        /* If an opt-in voice command switched language during post-processing, play the flip now! */
+        g_autofree char *disk_lang = vox_read_trimmed(h->paths.active_lang);
+        if (disk_lang && g_strcmp0(disk_lang, h->active_lang) != 0) {
+            g_autofree char *old = g_strdup(h->active_lang ? h->active_lang : h->cfg.primary_language);
+            hud_show_lang_switch(h, old, disk_lang);
+        } else if (h->mode != VOX_MODE_WARNING && h->mode != VOX_MODE_LANG_SWITCH) {
+            /* Once transcription/paste finishes, dismiss cleanly — keep language toast & warnings visible! */
             h->target_opacity = 0.0;
         }
+        hud_sync_wake_listener(h);
     } else {
         if (h->preview) {
             vox_preview_backend()->stop(h->preview);
         }
+        h->auto_stop_active = false;
         h->target_opacity = 0.0;
+        hud_sync_wake_listener(h);
     }
 }
 
@@ -637,6 +704,9 @@ static void on_runtime_dir_changed(
             }
             vox_caption_set_plain(h->caption, streamed, VOX_CAP_STREAMING);
         }
+    } else if (g_strcmp0(name, "wake_muted") == 0) {
+        hud_reload_configs_if_changed(h);
+        hud_sync_wake_listener(h);
     } else if (g_strcmp0(name, "audio.sock") == 0 && !h->audio_chan) {
         hud_schedule_audio_reconnect(h);
     }
@@ -877,6 +947,23 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
             : 0.0;
         double v = CLAMP(vox_spring_step(&h->vol_spring, vt, dt), 0.0, 1.0);
         h->vol_spring.value = v;
+
+        /* Configurable hands-free auto-stop on silence (for wake-word and optional toggle sessions). */
+        if (h->auto_stop_active && !h->auto_stop_fired && !h->preview_mode) {
+            if (h->current_db > gate_db) {
+                h->auto_stop_heard_speech   = true;
+                h->auto_stop_last_speech_us = now;
+            } else if (h->auto_stop_heard_speech &&
+                       (now - h->auto_stop_last_speech_us) >= (int64_t)h->cfg.auto_stop_silence_ms * 1000LL) {
+                h->auto_stop_fired = true;
+                vox_asr_backend()->stop_recording();
+            } else if (!h->auto_stop_heard_speech &&
+                       (now - h->record_started_us) >= (int64_t)h->cfg.auto_stop_max_wait_ms * 1000LL) {
+                h->auto_stop_fired = true;
+                g_unlink(h->paths.wake_session);
+                vox_asr_backend()->cancel_recording();
+            }
+        }
 
         gtk_widget_queue_draw(h->wave_area);
 
@@ -1187,6 +1274,8 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         VoxAsrState st = vox_asr_backend()->get_state(&h->paths);
         if (st != VOX_ASR_IDLE) {
             hud_on_asr_state(h, st);
+        } else {
+            hud_sync_wake_listener(h);
         }
     }
 }
@@ -1210,6 +1299,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     h.max_duration_secs    = vox_asr_backend()->max_duration_secs();
     h.caption              = vox_caption_new();
     h.preview              = opts->preview_mode ? NULL : vox_preview_backend()->create();
+    h.wake                 = opts->preview_mode ? NULL : vox_wake_backend()->create();
     h.active_lang          = vox_active_language(&h.paths, &h.cfg);
 
     vox_spring_init(&h.opacity_spring, 0.0, 210.0, 29.0);
@@ -1236,6 +1326,11 @@ int vox_hud_run(const VoxHudOptions *opts) {
     if (h.preview) {
         vox_preview_backend()->destroy(h.preview);
         h.preview = NULL;
+    }
+    if (h.wake) {
+        vox_wake_backend()->destroy(h.wake);
+        h.wake = NULL;
+        h.wake_running = false;
     }
     vox_caption_free(h.caption);
     h.caption = NULL;

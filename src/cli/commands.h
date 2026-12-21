@@ -20,8 +20,11 @@ int vox_cmd_notice(const char *summary, const char *body, const char *urgency);
 /* Switch active spoken language between primary and secondary (triggers HUD switch animation). */
 int vox_cmd_lang(const char *config_path, const char *action);
 
-/* Query, pick interactively (rofi/fuzzel/wofi), paste, export JSON, or clear history. */
+/* Query, pick interactively (native Volly glass wheel), paste, export JSON, or clear history. */
 int vox_cmd_history(const char *config_path, const char *action, const char *arg);
+
+/* Manage opt-in local wake-word engine (setup [model], toggle, on, off, status). */
+int vox_cmd_wake(const char *config_path, const char *action, const char *arg);
 
 /* Run full system diagnostics (backends, GPU/Vulkan, ASR, LLM latency, Wayland tools). */
 int vox_cmd_doctor(const char *config_path);

@@ -27,7 +27,7 @@ done
 
 detect_distro_cmd() {
     if command -v pacman >/dev/null 2>&1; then
-        echo "sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl pipewire whisper-cpp ggml-vulkan wtype wl-clipboard"
+        echo "sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl pipewire whisper-cpp ggml-vulkan onnxruntime-cpu wtype wl-clipboard"
     elif command -v dnf >/dev/null 2>&1; then
         echo "sudo dnf install -y gcc make pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel json-glib-devel libcurl-devel pipewire-devel wtype wl-clipboard"
     elif command -v apt-get >/dev/null 2>&1; then
@@ -91,17 +91,28 @@ check_deps() {
 check_deps
 mkdir -p "$BIN_DIR" "$SYSTEMD_DIR"
 
+# Auto-enable WAKE_BACKEND=openwakeword when libonnxruntime headers are present (unless overridden)
+if [[ ! " ${MAKE_ARGS[*]} " =~ "WAKE_BACKEND=" ]]; then
+    if pkg-config --exists libonnxruntime 2>/dev/null || [[ -f /usr/include/onnxruntime/onnxruntime_c_api.h ]] || [[ -f /usr/include/onnxruntime_c_api.h ]]; then
+        MAKE_ARGS+=("WAKE_BACKEND=openwakeword")
+    fi
+fi
+
 cd "$REPO_DIR"
 make -j"$(nproc)" "${MAKE_ARGS[@]}"
 make install "${MAKE_ARGS[@]}"
 
-# Clean up legacy Python/Bash prototype symlinks if upgrading from v0.x
+# Clean up legacy voxglow / Python prototype artifacts if upgrading
 rm -f \
     "$BIN_DIR/voxtype-postprocess" \
     "$BIN_DIR/voxtype-notice-bridge" \
+    "$BIN_DIR/voxglow" \
+    "$BIN_DIR/voxglow-pause" \
     "$BIN_DIR/volly-pause"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+    systemctl --user disable --now voxglow.service >/dev/null 2>&1 || true
+    rm -f "$SYSTEMD_DIR/voxglow.service"
     systemctl --user daemon-reload
     systemctl --user enable --now volly.service
     systemctl --user restart volly.service

@@ -102,6 +102,20 @@ typedef struct {
     bool           history_disk_enabled; /* Optional persistent disk history (default false) */
     int            history_disk_limit;   /* Max entries persisted to disk (default 100) */
 
+    /* Opt-in Siri-style voice wake-word & auto-stop on silence ([wake] in config.toml). */
+    bool           wake_enabled;          /* Default false (opt-in; preserves 0.00% idle CPU) */
+    char          *wake_model;            /* Name in ~/.local/share/volly/wake/ or .onnx path */
+    double         wake_threshold;        /* Trigger probability [0.10..0.99] (default 0.55) */
+    int            wake_cooldown_ms;      /* Min ms between triggers (default 2000) */
+    bool           auto_stop_enabled;     /* Auto-stop on trailing silence (default true for wake) */
+    int            auto_stop_silence_ms;  /* Silence after speech before stopping (default 1800) */
+    int            auto_stop_max_wait_ms; /* Cancel if woken and no speech starts (default 6000) */
+    bool           auto_stop_on_toggle;   /* Also auto-stop keyboard toggle sessions (default false) */
+
+    /* Opt-in hands-free voice commands ([commands] in config.toml). */
+    bool           commands_enabled;       /* Default false (opt-in) */
+    bool           commands_trailing_send; /* Strip trailing "send it"/"gönder bunu" & press Enter */
+
     /* Personal terms (project names, libraries, bilingual words) fed to LLM cleanup. */
     GPtrArray     *vocabulary; /* owns heap char* entries */
 

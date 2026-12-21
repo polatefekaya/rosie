@@ -378,6 +378,35 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         }
     }
 
+    if (g_strcmp0(section, "wake") == 0) {
+        if (g_strcmp0(key, "enabled") == 0) {
+            cfg->wake_enabled = (g_ascii_strcasecmp(val, "true") == 0);
+        } else if (g_strcmp0(key, "model") == 0) {
+            g_free(cfg->wake_model);
+            cfg->wake_model = unquote_string(val);
+        } else if (g_strcmp0(key, "threshold") == 0) {
+            cfg->wake_threshold = CLAMP(g_ascii_strtod(val, NULL), 0.10, 0.99);
+        } else if (g_strcmp0(key, "cooldown_ms") == 0) {
+            cfg->wake_cooldown_ms = CLAMP((int)strtol(val, NULL, 10), 500, 10000);
+        } else if (g_strcmp0(key, "auto_stop") == 0 || g_strcmp0(key, "auto_stop_enabled") == 0) {
+            cfg->auto_stop_enabled = (g_ascii_strcasecmp(val, "true") == 0);
+        } else if (g_strcmp0(key, "auto_stop_silence_ms") == 0) {
+            cfg->auto_stop_silence_ms = CLAMP((int)strtol(val, NULL, 10), 400, 15000);
+        } else if (g_strcmp0(key, "auto_stop_max_wait_ms") == 0) {
+            cfg->auto_stop_max_wait_ms = CLAMP((int)strtol(val, NULL, 10), 1500, 30000);
+        } else if (g_strcmp0(key, "auto_stop_on_toggle") == 0) {
+            cfg->auto_stop_on_toggle = (g_ascii_strcasecmp(val, "true") == 0);
+        }
+    }
+
+    if (g_strcmp0(section, "commands") == 0) {
+        if (g_strcmp0(key, "enabled") == 0) {
+            cfg->commands_enabled = (g_ascii_strcasecmp(val, "true") == 0);
+        } else if (g_strcmp0(key, "trailing_send") == 0) {
+            cfg->commands_trailing_send = (g_ascii_strcasecmp(val, "true") == 0);
+        }
+    }
+
     if (g_strcmp0(section, "snippets") == 0) {
         g_autofree char *raw_key = unquote_string(key);
         char *norm_key = normalize_trigger(raw_key);
@@ -403,6 +432,7 @@ void vox_config_clear(VoxConfig *cfg) {
     g_clear_pointer(&cfg->preview_language, g_free);
     g_clear_pointer(&cfg->primary_language, g_free);
     g_clear_pointer(&cfg->secondary_language, g_free);
+    g_clear_pointer(&cfg->wake_model, g_free);
     g_clear_pointer(&cfg->named_themes, g_hash_table_unref);
     g_clear_pointer(&cfg->lang_themes, g_hash_table_unref);
     g_clear_pointer(&cfg->vocabulary, g_ptr_array_unref);
@@ -447,6 +477,16 @@ void vox_config_load(
         .history_ram_limit    = 20,
         .history_disk_enabled = false,
         .history_disk_limit   = 100,
+        .wake_enabled           = false,
+        .wake_model             = g_strdup("hey_jarvis"),
+        .wake_threshold         = 0.55,
+        .wake_cooldown_ms       = 2000,
+        .auto_stop_enabled      = true,
+        .auto_stop_silence_ms   = 1800,
+        .auto_stop_max_wait_ms  = 6000,
+        .auto_stop_on_toggle    = false,
+        .commands_enabled       = false,
+        .commands_trailing_send = true,
         .vocabulary           = g_ptr_array_new_with_free_func(g_free),
         .snippets             = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),
     };

@@ -20,6 +20,9 @@ endif
 ifeq ($(filter $(PREVIEW_BACKEND),whispercpp none),)
   $(error Unsupported PREVIEW_BACKEND='$(PREVIEW_BACKEND)'. Expected: whispercpp or none)
 endif
+ifeq ($(filter $(WAKE_BACKEND),openwakeword none),)
+  $(error Unsupported WAKE_BACKEND='$(WAKE_BACKEND)'. Expected: openwakeword or none)
+endif
 
 # Package dependencies via pkg-config (only linked when the matching backend is enabled)
 PKGS := gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0
@@ -36,9 +39,20 @@ ifeq ($(PREVIEW_BACKEND),whispercpp)
   PKGS += whisper
 endif
 
+EXTRA_CFLAGS :=
+EXTRA_LIBS   :=
+ifeq ($(WAKE_BACKEND),openwakeword)
+  ifeq ($(shell pkg-config --exists libonnxruntime && echo yes),yes)
+    PKGS += libonnxruntime
+  else
+    EXTRA_CFLAGS += -isystem /usr/include/onnxruntime
+    EXTRA_LIBS   += -lonnxruntime
+  endif
+endif
+
 # Mark pkg-config include dirs as system headers so -Wpedantic flags only our own C17 code
-PKG_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(PKGS)))
-PKG_LIBS   := $(shell pkg-config --libs $(PKGS))
+PKG_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(PKGS))) $(EXTRA_CFLAGS)
+PKG_LIBS   := $(shell pkg-config --libs $(PKGS)) $(EXTRA_LIBS)
 
 # Strict C17 warnings + compile-time feature defines
 BASE_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
@@ -48,6 +62,7 @@ BASE_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                -DVOLLY_LLM_NAME=\"$(LLM_BACKEND)\" \
                -DVOLLY_AUDIO_NAME=\"$(AUDIO_BACKEND)\" \
                -DVOLLY_PREVIEW_NAME=\"$(PREVIEW_BACKEND)\" \
+               -DVOLLY_WAKE_NAME=\"$(WAKE_BACKEND)\" \
                -DVOLLY_ENABLE_HYPRLAND=$(ENABLE_HYPRLAND) \
                -DVOLLY_ENABLE_SWAY=$(ENABLE_SWAY) \
                -DVOLLY_ENABLE_NIRI=$(ENABLE_NIRI) \
@@ -71,6 +86,8 @@ SRCS := src/main.c \
         src/state.c \
         src/theme.c \
         src/physics.c \
+        src/hallucination.c \
+        src/voice_cmd.c \
         src/caption.c \
         src/render.c \
         src/picker.c \
@@ -80,7 +97,8 @@ SRCS := src/main.c \
         src/asr/asr_$(ASR_BACKEND).c \
         src/llm/llm_$(LLM_BACKEND).c \
         src/audio/audio_$(AUDIO_BACKEND).c \
-        src/preview/preview_$(PREVIEW_BACKEND).c
+        src/preview/preview_$(PREVIEW_BACKEND).c \
+        src/wake/wake_$(WAKE_BACKEND).c
 
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
@@ -92,7 +110,7 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(OBJS) -o $@ $(LDFLAGS)
-	@echo "Built $@ (ASR=$(ASR_BACKEND), LLM=$(LLM_BACKEND), AUDIO=$(AUDIO_BACKEND), PREVIEW=$(PREVIEW_BACKEND), profile=$(BUILD_PROFILE))"
+	@echo "Built $@ (ASR=$(ASR_BACKEND), LLM=$(LLM_BACKEND), AUDIO=$(AUDIO_BACKEND), PREVIEW=$(PREVIEW_BACKEND), WAKE=$(WAKE_BACKEND), profile=$(BUILD_PROFILE))"
 
 $(OBJDIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
@@ -115,6 +133,8 @@ TEST_SRCS := tests/test_main.c \
              src/state.c \
              src/theme.c \
              src/physics.c \
+             src/hallucination.c \
+             src/voice_cmd.c \
              src/caption.c \
              src/render.c
 TEST_PKGS := cairo pangocairo glib-2.0 gio-2.0 json-glib-1.0
@@ -139,6 +159,7 @@ info:
 	@echo "LLM_BACKEND     = $(LLM_BACKEND)"
 	@echo "AUDIO_BACKEND   = $(AUDIO_BACKEND)"
 	@echo "PREVIEW_BACKEND = $(PREVIEW_BACKEND)"
+	@echo "WAKE_BACKEND    = $(WAKE_BACKEND)"
 	@echo "ENABLE_HYPRLAND = $(ENABLE_HYPRLAND)"
 	@echo "ENABLE_SWAY     = $(ENABLE_SWAY)"
 	@echo "ENABLE_NIRI     = $(ENABLE_NIRI)"

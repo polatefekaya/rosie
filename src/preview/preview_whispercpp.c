@@ -15,6 +15,7 @@
 #include "preview.h"
 
 #include "audio/audio.h"
+#include "hallucination.h"
 
 #include <ggml-backend.h>
 #include <glib.h>
@@ -272,22 +273,6 @@ static bool ensure_model_loaded(VoxPreviewEngine *e) {
     return true;
 }
 
-/* Reject common Whisper silence hallucinations when total spoken audio is tiny. */
-static bool is_silence_hallucination(const char *text, size_t speech_ms) {
-    if (speech_ms >= 500) return false;
-    g_autofree char *low = g_utf8_strdown(text, -1);
-    g_strstrip(low);
-    static const char *const kHalluc[] = {
-        "thank you", "thank you.", "thanks for watching", "thanks for watching.",
-        "you", "you.", "bye", "bye.", "bye-bye.", "i am", "i am.", "i'm", "mbc",
-        "subtitles by", "amara.org"
-    };
-    for (size_t i = 0; i < G_N_ELEMENTS(kHalluc); i++) {
-        if (g_strcmp0(low, kHalluc[i]) == 0) return true;
-    }
-    return false;
-}
-
 /* Strip 1..3-word loops (>= 3 repeats) AND 4..6-word phrase hallucinations (>= 2 repeats)
  * such as "the end of the day is the end of the day".
  */
@@ -438,8 +423,8 @@ static char *run_whisper_phrase(VoxPreviewEngine *e, const float *pcm, size_t n,
 
     if (fresh->len == 0) return NULL;
     g_autofree char *deduped = strip_repetition_loops(fresh->str);
-    if (!deduped || is_silence_hallucination(deduped, speech_ms)) return NULL;
-    return g_steal_pointer(&deduped);
+    if (!deduped) return NULL;
+    return vox_strip_whisper_hallucinations(deduped, speech_ms < 600);
 }
 
 /* Reconcile fresh Whisper words against prev_phrase via strict LCP.

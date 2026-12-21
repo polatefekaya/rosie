@@ -5,10 +5,13 @@
 #include "audio/audio.h"
 #include "compositor/compositor.h"
 #include "config.h"
+#include "hallucination.h"
 #include "llm/llm.h"
 #include "picker.h"
 #include "preview/preview.h"
 #include "state.h"
+#include "voice_cmd.h"
+#include "wake/wake.h"
 
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -66,7 +69,9 @@ int vox_cmd_postprocess(const char *config_path) {
     g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_config_load(&cfg, cfg_file, NULL, NULL);
 
-    g_autofree char *raw = read_all_stdin();
+    g_autofree char *raw_stdin = read_all_stdin();
+    /* Strip multilingual Whisper subtitle/outro hallucinations ("Altyazı M.K.", "Thanks for watching", etc.). */
+    g_autofree char *raw = vox_strip_whisper_hallucinations(raw_stdin, false);
 
     /* If paused via double-tap Right Ctrl, buffer this segment and skip pasting for now. */
     if (vox_is_paused(&paths)) {
@@ -84,6 +89,7 @@ int vox_cmd_postprocess(const char *config_path) {
     /* Stitch any previously buffered segments with the final segment. */
     g_autofree char *buffered = vox_read_trimmed(paths.pause_buffer);
     g_unlink(paths.pause_buffer);
+    g_unlink(paths.wake_session);
 
     g_autofree char *full_input = NULL;
     if (buffered && raw && *raw) {
@@ -116,6 +122,53 @@ int vox_cmd_postprocess(const char *config_path) {
     /* 1. Voice Edit mode: if edit_selection.txt exists, apply spoken instruction to it. */
     g_autofree char *selection = vox_read_trimmed(paths.edit_selection);
     g_unlink(paths.edit_selection);
+
+    /* 1b. Opt-in hands-free Voice Commands ([commands] enabled = true, non-Edit mode only). */
+    if (!selection && cfg.commands_enabled) {
+        VoxVoiceCmdResult vcmd = vox_voice_cmd_match(&cfg, full_input);
+        if (vcmd.kind == VOX_VCMD_CANCEL) {
+            vox_voice_cmd_clear(&vcmd);
+            g_unlink(paths.live_preview);
+            g_unlink(paths.live_preview_json);
+            g_unlink(paths.stream_text);
+            g_unlink(paths.auto_submit);
+            vox_compositor_clear(&wctx);
+            vox_config_clear(&cfg);
+            vox_paths_clear(&paths);
+            return 0;
+        }
+        if (vcmd.kind == VOX_VCMD_LANG_TOGGLE ||
+            vcmd.kind == VOX_VCMD_LANG_PRIMARY ||
+            vcmd.kind == VOX_VCMD_LANG_SECONDARY) {
+            const char *primary   = (cfg.primary_language   && *cfg.primary_language)   ? cfg.primary_language   : "en";
+            const char *secondary = (cfg.secondary_language && *cfg.secondary_language) ? cfg.secondary_language : "tr";
+            g_autofree char *cur  = vox_active_language(&paths, &cfg);
+            const char *next = primary;
+            if (vcmd.kind == VOX_VCMD_LANG_SECONDARY) {
+                next = secondary;
+            } else if (vcmd.kind == VOX_VCMD_LANG_TOGGLE) {
+                next = (g_ascii_strcasecmp(cur, primary) == 0) ? secondary : primary;
+            }
+            vox_write_atomic(paths.active_lang, next);
+            const VoxAsrBackend *asr = vox_asr_backend();
+            if (asr->set_language) asr->set_language(&paths, next);
+            vox_voice_cmd_clear(&vcmd);
+            g_unlink(paths.live_preview);
+            g_unlink(paths.live_preview_json);
+            g_unlink(paths.stream_text);
+            g_unlink(paths.auto_submit);
+            vox_compositor_clear(&wctx);
+            vox_config_clear(&cfg);
+            vox_paths_clear(&paths);
+            return 0;
+        }
+        if (vcmd.kind == VOX_VCMD_SEND_TRAILING && vcmd.stripped_text) {
+            g_free(full_input);
+            full_input = g_steal_pointer(&vcmd.stripped_text);
+            vox_write_atomic(paths.auto_submit, "1");
+        }
+        vox_voice_cmd_clear(&vcmd);
+    }
 
     g_autofree char *llm_out = NULL;
     const char *final_text = NULL;
@@ -691,6 +744,112 @@ int vox_cmd_history(const char *config_path, const char *action, const char *arg
     return 0;
 }
 
+static bool download_wake_asset(const char *url, const char *dest_path) {
+    if (g_file_test(dest_path, G_FILE_TEST_EXISTS)) {
+        printf("  [exists] %s\n", dest_path);
+        return true;
+    }
+    printf("  [fetch]  %s -> %s\n", url, dest_path);
+    fflush(stdout);
+    g_autofree char *tmp = g_strdup_printf("%s.tmp", dest_path);
+    const char *argv[] = {"curl", "-fsSL", "-o", tmp, url, NULL};
+    int status = 0;
+    if (!g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH,
+                      NULL, NULL, NULL, NULL, &status, NULL) || status != 0) {
+        g_unlink(tmp);
+        fprintf(stderr, "volly: failed to download %s\n", url);
+        return false;
+    }
+    if (g_rename(tmp, dest_path) != 0) {
+        g_unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
+    const char *act = (action && *action) ? action : "status";
+
+    VoxPaths paths = {0};
+    VoxConfig cfg  = {0};
+    vox_paths_init(&paths);
+    g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
+    vox_config_load(&cfg, cfg_file, NULL, NULL);
+
+    if (g_strcmp0(act, "on") == 0) {
+        g_unlink(paths.wake_muted);
+        puts("Wake-word listening: unmuted");
+    } else if (g_strcmp0(act, "off") == 0 || g_strcmp0(act, "mute") == 0) {
+        vox_write_atomic(paths.wake_muted, "1");
+        puts("Wake-word listening: muted");
+    } else if (g_strcmp0(act, "toggle") == 0) {
+        if (g_file_test(paths.wake_muted, G_FILE_TEST_EXISTS)) {
+            g_unlink(paths.wake_muted);
+            puts("Wake-word listening: unmuted");
+        } else {
+            vox_write_atomic(paths.wake_muted, "1");
+            puts("Wake-word listening: muted");
+        }
+    } else if (g_strcmp0(act, "setup") == 0) {
+        const char *model = (arg && *arg) ? arg : (cfg.wake_model ? cfg.wake_model : "hey_jarvis");
+        g_autofree char *dir = vox_wake_models_dir();
+        g_mkdir_with_parents(dir, 0755);
+
+        static const char *const kBase = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1";
+        g_autofree char *mel_url = g_strdup_printf("%s/melspectrogram.onnx", kBase);
+        g_autofree char *emb_url = g_strdup_printf("%s/embedding_model.onnx", kBase);
+        g_autofree char *mel_dst = g_build_filename(dir, "melspectrogram.onnx", NULL);
+        g_autofree char *emb_dst = g_build_filename(dir, "embedding_model.onnx", NULL);
+
+        g_autofree char *mfile = g_str_has_suffix(model, ".onnx")
+            ? g_strdup(model)
+            : g_strdup_printf("%s_v0.1.onnx", model);
+        g_autofree char *m_url = g_strdup_printf("%s/%s", kBase, mfile);
+        g_autofree char *m_dst = g_build_filename(dir, mfile, NULL);
+
+        printf("Setting up openWakeWord models in %s...\n", dir);
+        bool ok = download_wake_asset(mel_url, mel_dst) &&
+                  download_wake_asset(emb_url, emb_dst) &&
+                  download_wake_asset(m_url, m_dst);
+        if (ok) {
+            printf("\nDone! To enable Siri-style wake-word:\n");
+            printf("  1. Ensure built with WAKE_BACKEND=openwakeword (needs onnxruntime-cpu)\n");
+            printf("  2. Set [wake] enabled = true and model = \"%s\" in %s\n", model, cfg_file);
+            printf("  3. Or drop any custom trained hey_volly.onnx into %s\n", dir);
+        }
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return ok ? 0 : 1;
+    } else if (g_strcmp0(act, "status") == 0) {
+        char detail[256] = {0};
+        bool ok = vox_wake_backend()->check_health(&cfg, detail, sizeof(detail));
+        bool muted = g_file_test(paths.wake_muted, G_FILE_TEST_EXISTS);
+        g_autofree char *dir = vox_wake_models_dir();
+        printf("Volly wake-word status\n");
+        printf("  Backend    : %s\n", vox_wake_backend()->name);
+        printf("  Config     : enabled=%s | model=%s | threshold=%.2f | cooldown=%dms\n",
+               cfg.wake_enabled ? "true" : "false",
+               cfg.wake_model ? cfg.wake_model : "hey_jarvis",
+               cfg.wake_threshold, cfg.wake_cooldown_ms);
+        printf("  Auto-stop  : enabled=%s | silence=%dms | max_wait=%dms | on_toggle=%s\n",
+               cfg.auto_stop_enabled ? "true" : "false",
+               cfg.auto_stop_silence_ms, cfg.auto_stop_max_wait_ms,
+               cfg.auto_stop_on_toggle ? "true" : "false");
+        printf("  Runtime    : %s\n", muted ? "muted" : "active");
+        printf("  Models dir : %s\n", dir);
+        printf("  [%s] Health : %s\n", ok ? "OK" : "WARN", detail);
+    } else {
+        fprintf(stderr, "Usage: volly wake [status|toggle|on|off|setup [hey_jarvis|hey_mycroft|alexa|hey_rhasspy]]\n");
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return 1;
+    }
+
+    vox_config_clear(&cfg);
+    vox_paths_clear(&paths);
+    return 0;
+}
+
 int vox_cmd_doctor(const char *config_path) {
     VoxPaths paths = {0};
     VoxConfig cfg = {0};
@@ -698,23 +857,25 @@ int vox_cmd_doctor(const char *config_path) {
     g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_config_load(&cfg, cfg_file, NULL, NULL);
 
-    printf("volly doctor (C17 native)\n");
+    printf("Volly doctor (C17 native)\n");
     printf("===========================\n");
-    printf("  Build backends : ASR=%s | LLM=%s | AUDIO=%s | PREVIEW=%s\n",
+    printf("  Build backends : ASR=%s | LLM=%s | AUDIO=%s | PREVIEW=%s | WAKE=%s\n",
            vox_asr_backend()->name,
            vox_llm_backend()->name,
            vox_audio_backend()->name,
-           vox_preview_backend()->name);
+           vox_preview_backend()->name,
+           vox_wake_backend()->name);
     printf("  Compositor     : %s\n", vox_compositor_name());
     printf("  Config file    : %s (%s)\n", cfg_file,
            g_file_test(cfg_file, G_FILE_TEST_EXISTS) ? "loaded" : "using defaults");
     printf("  HUD layout     : position=%s | palette=%s | intensity=%.2f\n",
            vox_position_name(cfg.position), vox_palette_name(cfg.palette), cfg.glow_intensity);
-    printf("  LLM cleanup    : mode=%s | app-aware=%s | vocab=%u | snippets=%u\n",
+    printf("  LLM cleanup    : mode=%s | app-aware=%s | vocab=%u | snippets=%u | voice-cmds=%s\n",
            vox_cleanup_mode_name(cfg.cleanup_mode),
            cfg.app_aware ? "on" : "off",
            cfg.vocabulary ? cfg.vocabulary->len : 0U,
-           cfg.snippets ? g_hash_table_size(cfg.snippets) : 0U);
+           cfg.snippets ? g_hash_table_size(cfg.snippets) : 0U,
+           cfg.commands_enabled ? "on" : "off");
     printf("  History        : ram=%d | disk=%s (%d)\n",
            cfg.history_ram_limit,
            cfg.history_disk_enabled ? "on" : "off",
@@ -735,6 +896,10 @@ int vox_cmd_doctor(const char *config_path) {
     detail[0] = '\0';
     bool prev_ok = vox_preview_backend()->check_health(&cfg, detail, sizeof(detail));
     printf("  [%s] Preview    : %s\n", prev_ok ? "OK" : "WARN", detail);
+
+    detail[0] = '\0';
+    bool wake_ok = vox_wake_backend()->check_health(&cfg, detail, sizeof(detail));
+    printf("  [%s] Wake-word  : %s\n", wake_ok ? "OK" : "WARN", detail);
 
     g_autofree char *wtype   = g_find_program_in_path("wtype");
     g_autofree char *wlcopy  = g_find_program_in_path("wl-copy");
@@ -805,6 +970,20 @@ int vox_cmd_init(const char *config_path) {
             "ram_limit = 20\n"
             "disk_enabled = false\n"
             "disk_limit = 100\n\n"
+            "[wake]\n"
+            "# Opt-in Siri-style local wake-word (requires WAKE_BACKEND=openwakeword + `volly wake setup`)\n"
+            "enabled = false\n"
+            "model = \"hey_jarvis\"\n"
+            "threshold = 0.55\n"
+            "cooldown_ms = 2000\n"
+            "auto_stop = true\n"
+            "auto_stop_silence_ms = 1800\n"
+            "auto_stop_max_wait_ms = 6000\n"
+            "auto_stop_on_toggle = false\n\n"
+            "[commands]\n"
+            "# Opt-in hands-free voice commands (\"switch language\", \"türkçe\", \"english\", \"cancel dictation\", trailing \"send it\")\n"
+            "enabled = false\n"
+            "trailing_send = true\n\n"
             "[snippets]\n"
             "# Instant 0ms voice macros (case-insensitive, ignores trailing punctuation)\n"
             "# \"my github\" = \"https://github.com/yourname\"\n";

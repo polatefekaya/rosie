@@ -29,6 +29,8 @@ void vox_paths_init(VoxPaths *p) {
     p->active_lang       = g_build_filename(p->dir, "active_lang", NULL);
     p->lang_chord        = g_build_filename(p->dir, "lang_chord_us", NULL);
     p->ptt_release       = g_build_filename(p->dir, "ptt_release_us", NULL);
+    p->wake_session      = g_build_filename(p->dir, "wake_session", NULL);
+    p->wake_muted        = g_build_filename(p->dir, "wake_muted", NULL);
 
     g_mkdir_with_parents(p->dir, 0700);
 }
@@ -53,6 +55,8 @@ void vox_paths_clear(VoxPaths *p) {
     g_clear_pointer(&p->active_lang, g_free);
     g_clear_pointer(&p->lang_chord, g_free);
     g_clear_pointer(&p->ptt_release, g_free);
+    g_clear_pointer(&p->wake_session, g_free);
+    g_clear_pointer(&p->wake_muted, g_free);
 }
 
 bool vox_write_atomic(const char *path, const char *data) {
