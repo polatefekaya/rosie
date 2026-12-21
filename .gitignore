@@ -1,4 +1,16 @@
+# Build artifacts
+build/
+voxglow
+*.o
+*.d
+
+# Local agent instructions (keep out of public repo)
+AGENTS.md
+agents.md
+
+# Editor / OS clutter
+.vscode/
+.cache/
+.DS_Store
 __pycache__/
 *.py[cod]
-.venv/
-.DS_Store

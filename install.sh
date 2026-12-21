@@ -7,20 +7,20 @@ SYSTEMD_DIR="${HOME}/.config/systemd/user"
 
 mkdir -p "$BIN_DIR" "$SYSTEMD_DIR"
 
-chmod +x \
-    "$REPO_DIR/bin/voxglow" \
-    "$REPO_DIR/scripts/voxtype-postprocess" \
-    "$REPO_DIR/scripts/voxtype-notice-bridge" \
-    "$REPO_DIR/scripts/voxglow-pause"
+cd "$REPO_DIR"
+make -j"$(nproc)"
+make install
 
-ln -sfn "$REPO_DIR/bin/voxglow" "$BIN_DIR/voxglow"
-ln -sfn "$REPO_DIR/scripts/voxtype-postprocess" "$BIN_DIR/voxtype-postprocess"
-ln -sfn "$REPO_DIR/scripts/voxtype-notice-bridge" "$BIN_DIR/voxtype-notice-bridge"
-ln -sfn "$REPO_DIR/scripts/voxglow-pause" "$BIN_DIR/voxglow-pause"
-cp -f "$REPO_DIR/systemd/voxglow.service" "$SYSTEMD_DIR/voxglow.service"
+# Clean up legacy Python/Bash prototype symlinks if upgrading from v0.x
+rm -f \
+    "$BIN_DIR/voxtype-postprocess" \
+    "$BIN_DIR/voxtype-notice-bridge" \
+    "$BIN_DIR/voxglow-pause"
 
 systemctl --user daemon-reload
 systemctl --user enable --now voxglow.service
+systemctl --user restart voxglow.service
 
-echo "voxglow installed and running."
-echo "Next: check examples/ for Hyprland, Voxtype, Waybar, and SwayNC snippets."
+echo ""
+echo "voxglow built and installed to $BIN_DIR/voxglow."
+echo "Run 'voxglow doctor' to verify your ASR, LLM, and Wayland setup, or 'voxglow preview' to inspect the HUD."

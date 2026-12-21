@@ -1,0 +1,87 @@
+/* voxglow — Thin CLI entrypoint dispatching to HUD daemon or utility subcommands. */
+#include "asr/asr.h"
+#include "cli/commands.h"
+#include "config.h"
+#include "hud.h"
+#include "llm/llm.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static void print_help(void) {
+    printf(
+        "voxglow — Native C17 ambient-glow Wayland HUD & local dictation companion\n"
+        "Compiled backends: ASR=%s | LLM=%s\n\n"
+        "Usage: voxglow [SUBCOMMAND] [OPTIONS]\n\n"
+        "Subcommands:\n"
+        "  daemon                  Run the floating Wayland overlay HUD (default)\n"
+        "  preview                 Visually showcase all HUD states without recording\n"
+        "  postprocess             Clean raw dictation from stdin (app-aware + pause buffer)\n"
+        "  pause <action>          Session control: rctrl-tap | pause-toggle | toggle | cancel\n"
+        "  notice [title] [body]   Route a notification (or SWAYNC_* env) to the HUD\n"
+        "  history                 Show RAM-only recent dictations from this session\n"
+        "  doctor                  Check ASR, LLM latency, Wayland tools, and config\n"
+        "  init                    Generate ~/.config/voxglow/config.toml & print next steps\n\n"
+        "Options (daemon / preview / doctor / init / postprocess / pause):\n"
+        "  --config <path>         Path to voxglow config.toml\n"
+        "  --position <pos>        bottom-center | bottom-left | bottom-right |\n"
+        "                          top-center | top-left | top-right |\n"
+        "                          center-left | center-right | center\n"
+        "  --palette <name>        gemini | matugen | aurora | sunset | custom\n"
+        "  -h, --help              Show this help\n",
+        vox_asr_backend()->name,
+        vox_llm_backend()->name
+    );
+}
+
+int main(int argc, char **argv) {
+    const char *subcmd   = "daemon";
+    const char *cfg_path = NULL;
+    const char *pos_ovr  = NULL;
+    const char *pal_ovr  = NULL;
+    const char *extra1   = NULL;
+    const char *extra2   = NULL;
+    int arg_start        = 1;
+
+    if (argc > 1 && argv[1][0] != '-') {
+        subcmd = argv[1];
+        arg_start = 2;
+    }
+
+    for (int i = arg_start; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_help();
+            return 0;
+        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            cfg_path = argv[++i];
+        } else if (strcmp(argv[i], "--position") == 0 && i + 1 < argc) {
+            pos_ovr = argv[++i];
+        } else if (strcmp(argv[i], "--palette") == 0 && i + 1 < argc) {
+            pal_ovr = argv[++i];
+        } else if (!extra1) {
+            extra1 = argv[i];
+        } else if (!extra2) {
+            extra2 = argv[i];
+        }
+    }
+
+    if (strcmp(subcmd, "daemon") == 0 || strcmp(subcmd, "preview") == 0) {
+        VoxHudOptions opts = {
+            .config_path       = cfg_path,
+            .position_override = pos_ovr,
+            .palette_override  = pal_ovr,
+            .preview_mode      = (strcmp(subcmd, "preview") == 0),
+        };
+        return vox_hud_run(&opts);
+    }
+    if (strcmp(subcmd, "postprocess") == 0) return vox_cmd_postprocess(cfg_path);
+    if (strcmp(subcmd, "pause") == 0)       return vox_cmd_pause(cfg_path, extra1);
+    if (strcmp(subcmd, "notice") == 0)      return vox_cmd_notice(extra1, extra2, NULL);
+    if (strcmp(subcmd, "history") == 0)     return vox_cmd_history();
+    if (strcmp(subcmd, "doctor") == 0)      return vox_cmd_doctor(cfg_path);
+    if (strcmp(subcmd, "init") == 0)        return vox_cmd_init(cfg_path);
+
+    fprintf(stderr, "Unknown subcommand: %s\n", subcmd);
+    print_help();
+    return 1;
+}

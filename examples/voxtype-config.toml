@@ -45,7 +45,7 @@ enabled = false
 
 [output.post_process]
 backend = "command"
-command = "/home/YOUR_USER/.local/bin/voxtype-postprocess"
+command = "/home/YOUR_USER/.local/bin/voxglow postprocess"
 timeout_ms = 10000
 trim = true
 fallback_on_empty = false

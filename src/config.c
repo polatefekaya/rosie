@@ -1,0 +1,276 @@
+/* Minimalist, leak-free TOML configuration reader for voxglow. */
+#include "config.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef VOXGLOW_DEFAULT_POSITION
+#define VOXGLOW_DEFAULT_POSITION "bottom-center"
+#endif
+#ifndef VOXGLOW_DEFAULT_PALETTE
+#define VOXGLOW_DEFAULT_PALETTE "gemini"
+#endif
+#ifndef VOXGLOW_DEFAULT_LLM_URL
+#define VOXGLOW_DEFAULT_LLM_URL "http://127.0.0.1:11434/v1/chat/completions"
+#endif
+#ifndef VOXGLOW_DEFAULT_LLM_MODEL
+#define VOXGLOW_DEFAULT_LLM_MODEL "qwen3.5:4b"
+#endif
+
+static const char *const kPositionNames[] = {
+    [VOX_POS_BOTTOM_CENTER] = "bottom-center",
+    [VOX_POS_BOTTOM_LEFT]   = "bottom-left",
+    [VOX_POS_BOTTOM_RIGHT]  = "bottom-right",
+    [VOX_POS_TOP_CENTER]    = "top-center",
+    [VOX_POS_TOP_LEFT]      = "top-left",
+    [VOX_POS_TOP_RIGHT]     = "top-right",
+    [VOX_POS_CENTER_LEFT]   = "center-left",
+    [VOX_POS_CENTER_RIGHT]  = "center-right",
+    [VOX_POS_CENTER]        = "center",
+};
+
+static const char *const kPaletteNames[] = {
+    [VOX_PAL_GEMINI]  = "gemini",
+    [VOX_PAL_MATUGEN] = "matugen",
+    [VOX_PAL_AURORA]  = "aurora",
+    [VOX_PAL_SUNSET]  = "sunset",
+    [VOX_PAL_CUSTOM]  = "custom",
+};
+
+bool vox_position_parse(const char *name, VoxPosition *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < G_N_ELEMENTS(kPositionNames); i++) {
+        if (g_ascii_strcasecmp(name, kPositionNames[i]) == 0) {
+            *out = (VoxPosition)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *vox_position_name(VoxPosition pos) {
+    if ((size_t)pos < G_N_ELEMENTS(kPositionNames)) {
+        return kPositionNames[pos];
+    }
+    return "bottom-center";
+}
+
+bool vox_palette_parse(const char *name, VoxPalette *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < G_N_ELEMENTS(kPaletteNames); i++) {
+        if (g_ascii_strcasecmp(name, kPaletteNames[i]) == 0) {
+            *out = (VoxPalette)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *vox_palette_name(VoxPalette pal) {
+    if ((size_t)pal < G_N_ELEMENTS(kPaletteNames)) {
+        return kPaletteNames[pal];
+    }
+    return "gemini";
+}
+
+char *vox_config_default_path(void) {
+    const char *env = g_getenv("VOXGLOW_CONFIG");
+    if (env && *env) return g_strdup(env);
+    return g_build_filename(g_get_user_config_dir(), "voxglow", "config.toml", NULL);
+}
+
+/* Strip inline # comments outside double/single quotes and trim whitespace in-place. */
+static char *strip_comment_and_trim(char *line) {
+    bool in_double = false;
+    bool in_single = false;
+    for (char *p = line; *p; p++) {
+        if (*p == '"' && !in_single && (p == line || p[-1] != '\\')) {
+            in_double = !in_double;
+        } else if (*p == '\'' && !in_double) {
+            in_single = !in_single;
+        } else if (*p == '#' && !in_double && !in_single) {
+            *p = '\0';
+            break;
+        }
+    }
+    return g_strstrip(line);
+}
+
+/* Return a newly allocated unquoted copy of a TOML string literal. */
+static char *unquote_string(const char *raw) {
+    size_t len = strlen(raw);
+    if (len >= 2 && ((raw[0] == '"' && raw[len - 1] == '"') ||
+                     (raw[0] == '\'' && raw[len - 1] == '\''))) {
+        return g_strndup(raw + 1, len - 2);
+    }
+    return g_strdup(raw);
+}
+
+/* Parse a simple TOML string array like `["foo", "bar"]` into a GPtrArray. */
+static void parse_string_array(const char *val, GPtrArray *dest, size_t max_items) {
+    const char *p = strchr(val, '[');
+    if (!p) return;
+    p++;
+    while (*p && *p != ']' && dest->len < max_items) {
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (*p == ']' || *p == '\0') break;
+        char quote = (*p == '"' || *p == '\'') ? *p++ : '\0';
+        const char *start = p;
+        if (quote) {
+            while (*p && *p != quote) {
+                if (*p == '\\' && quote == '"' && p[1]) p++;
+                p++;
+            }
+        } else {
+            while (*p && *p != ',' && *p != ']' && !isspace((unsigned char)*p)) p++;
+        }
+        if (p > start) {
+            g_ptr_array_add(dest, g_strndup(start, (size_t)(p - start)));
+        }
+        if (quote && *p == quote) p++;
+    }
+}
+
+static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const char *val) {
+    if (g_strcmp0(section, "") == 0 || g_strcmp0(section, "hud") == 0) {
+        if (g_strcmp0(key, "position") == 0) {
+            g_autofree char *s = unquote_string(val);
+            vox_position_parse(s, &cfg->position);
+        } else if (g_strcmp0(key, "palette") == 0) {
+            g_autofree char *s = unquote_string(val);
+            vox_palette_parse(s, &cfg->palette);
+        } else if (g_strcmp0(key, "glow_intensity") == 0) {
+            cfg->glow_intensity = CLAMP(g_ascii_strtod(val, NULL), 0.0, 1.8);
+        } else if (g_strcmp0(key, "edge_margin_px") == 0) {
+            cfg->edge_margin_px = CLAMP((int)strtol(val, NULL, 10), 8, 200);
+        } else if (g_strcmp0(key, "side_margin_px") == 0) {
+            cfg->side_margin_px = CLAMP((int)strtol(val, NULL, 10), 8, 200);
+        } else if (g_strcmp0(key, "auto_hide_secs") == 0) {
+            cfg->auto_hide_secs = CLAMP(g_ascii_strtod(val, NULL), 1.0, 15.0);
+        } else if (g_strcmp0(key, "double_tap_ms") == 0) {
+            cfg->double_tap_ms = CLAMP((int)strtol(val, NULL, 10), 150, 900);
+        } else if (g_strcmp0(key, "custom_colors") == 0) {
+            g_autoptr(GPtrArray) tmp = g_ptr_array_new_with_free_func(g_free);
+            parse_string_array(val, tmp, VOX_MAX_CUSTOM_COLORS);
+            for (size_t i = 0; i < cfg->custom_color_count; i++) {
+                g_clear_pointer(&cfg->custom_colors[i], g_free);
+            }
+            cfg->custom_color_count = tmp->len;
+            for (size_t i = 0; i < tmp->len; i++) {
+                cfg->custom_colors[i] = g_strdup((const char *)g_ptr_array_index(tmp, i));
+            }
+        }
+    }
+
+    if (g_strcmp0(section, "llm") == 0 || g_strcmp0(section, "postprocess") == 0) {
+        if (g_strcmp0(key, "url") == 0) {
+            g_free(cfg->llm_url);
+            cfg->llm_url = unquote_string(val);
+        } else if (g_strcmp0(key, "model") == 0) {
+            g_free(cfg->llm_model);
+            cfg->llm_model = unquote_string(val);
+        } else if (g_strcmp0(key, "timeout_ms") == 0) {
+            cfg->llm_timeout_ms = CLAMP((int)strtol(val, NULL, 10), 1000, 60000);
+        } else if (g_strcmp0(key, "disable_thinking") == 0) {
+            cfg->llm_disable_thinking = (g_ascii_strcasecmp(val, "true") == 0);
+        } else if (g_strcmp0(key, "app_aware") == 0) {
+            cfg->app_aware = (g_ascii_strcasecmp(val, "true") == 0);
+        } else if (g_strcmp0(key, "vocabulary") == 0) {
+            g_ptr_array_set_size(cfg->vocabulary, 0);
+            parse_string_array(val, cfg->vocabulary, VOX_MAX_VOCAB_ITEMS);
+        }
+    }
+}
+
+void vox_config_clear(VoxConfig *cfg) {
+    if (!cfg) return;
+    for (size_t i = 0; i < VOX_MAX_CUSTOM_COLORS; i++) {
+        g_clear_pointer(&cfg->custom_colors[i], g_free);
+    }
+    cfg->custom_color_count = 0;
+    g_clear_pointer(&cfg->llm_url, g_free);
+    g_clear_pointer(&cfg->llm_model, g_free);
+    g_clear_pointer(&cfg->vocabulary, g_ptr_array_unref);
+}
+
+void vox_config_load(
+    VoxConfig  *cfg,
+    const char *config_path,
+    const char *position_override,
+    const char *palette_override
+) {
+    vox_config_clear(cfg);
+    *cfg = (VoxConfig){
+        .position             = VOX_POS_BOTTOM_CENTER,
+        .palette              = VOX_PAL_GEMINI,
+        .glow_intensity       = 1.0,
+        .edge_margin_px       = 26,
+        .side_margin_px       = 28,
+        .auto_hide_secs       = 4.0,
+        .double_tap_ms        = 420,
+        .app_aware            = true,
+        .llm_url              = g_strdup(VOXGLOW_DEFAULT_LLM_URL),
+        .llm_model            = g_strdup(VOXGLOW_DEFAULT_LLM_MODEL),
+        .llm_timeout_ms       = 9000,
+        .llm_disable_thinking = true,
+        .vocabulary           = g_ptr_array_new_with_free_func(g_free),
+    };
+    vox_position_parse(VOXGLOW_DEFAULT_POSITION, &cfg->position);
+    vox_palette_parse(VOXGLOW_DEFAULT_PALETTE, &cfg->palette);
+
+    g_autofree char *contents = NULL;
+    if (config_path && g_file_get_contents(config_path, &contents, NULL, NULL)) {
+        g_auto(GStrv) lines = g_strsplit(contents, "\n", -1);
+        char section[64] = "";
+        for (size_t i = 0; lines && lines[i]; i++) {
+            char *line = strip_comment_and_trim(lines[i]);
+            if (*line == '\0') continue;
+
+            if (line[0] == '[') {
+                char *end = strchr(line, ']');
+                if (end) {
+                    *end = '\0';
+                    g_strlcpy(section, g_strstrip(line + 1), sizeof(section));
+                }
+                continue;
+            }
+
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char *key = g_strstrip(line);
+            char *val = g_strstrip(eq + 1);
+            apply_kv(cfg, section, key, val);
+        }
+    }
+
+    /* Environment overrides */
+    const char *env_pos = g_getenv("VOXGLOW_POSITION");
+    if (env_pos && *env_pos) vox_position_parse(env_pos, &cfg->position);
+
+    const char *env_pal = g_getenv("VOXGLOW_PALETTE");
+    if (env_pal && *env_pal) vox_palette_parse(env_pal, &cfg->palette);
+
+    const char *env_url = g_getenv("VOXGLOW_OLLAMA_URL");
+    if (env_url && *env_url) {
+        g_free(cfg->llm_url);
+        cfg->llm_url = g_strdup(env_url);
+    }
+
+    const char *env_model = g_getenv("VOXGLOW_OLLAMA_MODEL");
+    if (env_model && *env_model) {
+        g_free(cfg->llm_model);
+        cfg->llm_model = g_strdup(env_model);
+    }
+
+    const char *env_dt = g_getenv("VOXGLOW_DOUBLE_TAP_MS");
+    if (env_dt && *env_dt) {
+        cfg->double_tap_ms = CLAMP((int)strtol(env_dt, NULL, 10), 150, 900);
+    }
+
+    /* Explicit CLI flag overrides win last */
+    if (position_override) vox_position_parse(position_override, &cfg->position);
+    if (palette_override) vox_palette_parse(palette_override, &cfg->palette);
+}

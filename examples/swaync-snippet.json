@@ -1,7 +1,7 @@
 {
   "scripts": {
     "voxtype-to-hud": {
-      "exec": "/home/YOUR_USER/.local/bin/voxtype-notice-bridge",
+      "exec": "/home/YOUR_USER/.local/bin/voxglow notice",
       "app-name": "(?i)voxtype"
     }
   },

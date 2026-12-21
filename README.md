@@ -1,46 +1,63 @@
 # voxglow
 
-A lightweight, ambient-glow floating HUD and Hyprland companion for [**Voxtype**](https://voxtype.io).
+A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation companion built to sit alongside [**Voxtype**](https://voxtype.io) (or any custom ASR pipeline) and local LLMs like [**Ollama**](https://ollama.com).
 
-`voxglow` does not replace Voxtype — it sits alongside it. Voxtype handles all speech capture, local Whisper transcription, and Wayland text injection; `voxglow` brings together the floating overlay UI, live audio waveform and volume meter, fast local LLM cleanup via Ollama, and Hyprland + Waybar + SwayNC glue so local voice dictation feels effortless on Linux.
+`voxglow` does not replace Voxtype — it complements it. Voxtype handles speech capture, local Whisper transcription, and Wayland text injection; `voxglow` compiles into a single **~100 KB native binary** that renders the floating Material 3 ambient-glow overlay, streams real-time audio waveforms, routes notifications, manages pause/resume recording segments, and cleans transcripts through a fast local LLM with app-aware formatting and personal vocabulary.
 
-## What it looks like & does
+## Highlights
 
-- **Ambient glow behind a borderless floating bar:** Inspired by Google's AI-era Material 3 / Gemini overlay aesthetic, `voxglow` paints soft, drifting light clouds *behind* a borderless tonal pill on Wayland's `overlay` layer (above fullscreen apps, never stealing keyboard focus).
-- **Dynamic Material 3 colors:** Reads your live Matugen tokens from `~/.config/hypr/colors.conf` and hot-reloads when your wallpaper changes (with a clean dark fallback if you don't use Matugen).
-- **Real-time waveform & volume level:** Connects straight to Voxtype's `audio.sock` Unix socket and renders 26 spring-animated bars alongside a smooth volume meter at 60 FPS — no extra PipeWire stream.
-- **Clear state transitions:**
-  - **Recording:** Voice-reactive red dot, elapsed timer on the left, live waveform, volume meter, and a quiet `F12` cancel hint.
-  - **Transcribing:** Flowing multi-hue ambient glow, Material 3 Expressive morphing shape loader, and a sinusoidal progress wave.
-  - **Delivered:** Smoothly shows your cleaned text right in the bottom card with a wavy auto-hide track.
-  - **Warnings & limits:** Routes Voxtype warnings (like approaching the recording limit or no speech detected) directly into the bottom pill instead of cluttering your notification corner.
-- **Fast local LLM post-processing (`scripts/voxtype-postprocess`):** Talks directly to Ollama's local `/v1/chat/completions` endpoint with `reasoning_effort: "none"` so models like `qwen3.5:4b` clean filler words and mid-sentence self-corrections in ~0.2s on GPU without `<think>` chatter.
+- **Native C17 single binary — zero runtime bloat:**
+  - Links `gtk4-layer-shell` directly (no `LD_PRELOAD` hack, no Python interpreter, no Bash/`jq`/`curl` wrapper scripts).
+  - **0.00% idle CPU:** When hidden, the 60 FPS frame timer is completely detached and the daemon sleeps on Linux `inotify` (`GFileMonitor`) and non-blocking Unix socket I/O.
+  - Strictly compiled with `-std=c17 -Wall -Wextra -Wpedantic -Wshadow` and verified clean under AddressSanitizer + UndefinedBehaviorSanitizer (`BUILD_PROFILE=debug`).
+- **Ambient edge-anchored glow behind a borderless pill:**
+  - Inspired by Google's AI-era Material 3 / Gemini overlay aesthetic, `voxglow` paints a continuously flowing 3-color light wash emerging seamlessly from the anchored screen edge behind a borderless tonal pill on Wayland's `overlay` layer (above fullscreen apps, 100% click-through, never stealing focus).
+  - Clean humanist sans-serif typography (`Adwaita Sans` / `Fira Sans` / `Noto Sans`) and live Matugen wallpaper color sync (`~/.config/hypr/colors.conf`) with a dark Material 3 fallback.
+- **9 anchorable positions & 5 curated palettes (max 3 colors):**
+  - Stick the HUD to `bottom-center`, `bottom-left`, `bottom-right`, `top-center`, `top-left`, `top-right`, `center-left`, `center-right`, or `center` — with automatic edge-aware glow direction.
+  - Palettes: `gemini` *(default)*, `matugen`, `aurora`, `sunset`, or `custom` (up to 3 hex colors). Changes in `~/.config/voxglow/config.toml` hot-reload live.
+- **Real-time waveform & smooth state transitions:**
+  - Reads binary audio frames directly from Voxtype's `audio.sock` Unix socket at 60 FPS with damped spring physics (26 crisp rounded bars + smooth level bar — no extra PipeWire stream).
+  - Clear visual states for **Recording** (voice-reactive pulse, left-aligned timer, live waveform, quiet `F12` chip), **Paused**, **Transcribing** (flowing multi-hue wash + morphing Material 3 shape loader), **Delivered** (cleaned transcript card with wavy auto-hide track), and **Notices** (routes Voxtype warnings/limits out of your notification corner into the HUD).
+- **Pause & resume mid-thought:**
+  - Rapidly double-tap `Right Ctrl` while recording to pause without burning your recording timer; double-tap `Right Ctrl` again to resume. `voxglow` buffers segments in RAM and stitches everything into one unified LLM cleanup pass at the end.
+- **App-Aware Rewriting & Personal Vocabulary:**
+  - Detects the currently focused window across **Hyprland**, **Sway**, and **Niri** (`code`, `terminal`, `chat`, `prose`) so dictation adapts naturally to where your cursor is, while preserving your custom terms (`vocabulary = [...]`).
+  - Sends `"reasoning_effort": "none"` so thinking models like `qwen3.5:4b` clean filler words and mid-sentence self-corrections in ~0.25s on GPU with zero `<think>` chatter.
+- **Cross-distro & cross-compositor:**
+  - Works on any Linux distro and any `wlr-layer-shell` Wayland compositor (Hyprland, Sway, Niri, River, Labwc, KDE Wayland).
+- **Compile-time modular (`build.conf`):**
+  - Swap the ASR backend, disable the LLM / drop `libcurl` entirely, or change defaults by editing [`build.conf`](build.conf) and rebuilding — zero `.c` file edits required.
 
 ## Built on top of
 
-Huge credit to the open-source tools that make this possible:
+Huge credit to the open-source projects that make local Linux voice dictation possible:
 
-- [**Voxtype**](https://voxtype.io) by Peter Jackson (MIT) — the core push-to-talk ASR & Wayland injection daemon.
-- [**Ollama**](https://ollama.com) & [**Qwen 3.5**](https://qwenlm.github.io) — fast, fully local text cleanup.
-- [**Hyprland**](https://hyprland.org) & [**gtk4-layer-shell**](https://github.com/wmww/gtk4-layer-shell) — native Wayland overlay rendering and compositor-level hotkeys.
+- [**Voxtype**](https://voxtype.io) by Peter Jackson (MIT) — local push-to-talk Whisper ASR & Wayland text injection.
+- [**Ollama**](https://ollama.com) & [**Qwen 3.5**](https://qwenlm.github.io) — fast local text cleanup over OpenAI-compatible HTTP.
+- [**gtk4-layer-shell**](https://github.com/wmww/gtk4-layer-shell), [**GTK4**](https://gtk.org), & [**Cairo**](https://cairographics.org) — native Wayland `wlr-layer-shell` overlay rendering.
+- [**Hyprland**](https://hyprland.org) — compositor-level hotkeys and submaps.
 
-## Requirements
+## Dependencies
 
-- Linux with Wayland (tested on CachyOS / Arch + Hyprland 0.57+)
-- `voxtype` (1.3+ recommended, with GPU backend enabled)
-- `python3`, `python-gobject`, `python-cairo`, `gtk4`, `gtk4-layer-shell`
-- `wtype`, `wl-clipboard`, `curl`, `jq`
-- Optional: `ollama` (for local LLM post-processing), `waybar`, `swaync`, `matugen`
+Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk4-layer-shell`, `cairo`, `glib-2.0`, `json-glib`, and `libcurl` (only required when `LLM_BACKEND=openai`). Optional runtime tools: `voxtype`, `wtype`, `wl-clipboard`, `ollama`, `waybar`, `swaync`, `matugen`.
 
-On Arch / CachyOS:
-
-```bash
-paru -S --needed voxtype-bin wtype wl-clipboard gtk4 gtk4-layer-shell python-gobject python-cairo jq curl
-```
+- **Arch / CachyOS:**
+  ```bash
+  paru -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl voxtype-bin wtype wl-clipboard
+  ```
+- **Fedora:**
+  ```bash
+  sudo dnf install gcc make pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel json-glib-devel libcurl-devel wtype wl-clipboard
+  ```
+- **Debian / Ubuntu:**
+  ```bash
+  sudo apt install build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev libjson-glib-dev libcurl4-openssl-dev wtype wl-clipboard
+  ```
 
 ## Quick Start
 
-1. **Clone and install:**
+1. **Clone, build, and install:**
 
    ```bash
    git clone https://github.com/polatefekaya/voxglow.git
@@ -48,59 +65,80 @@ paru -S --needed voxtype-bin wtype wl-clipboard gtk4 gtk4-layer-shell python-gob
    ./install.sh
    ```
 
-   This symlinks `voxglow`, `voxtype-postprocess`, and `voxtype-notice-bridge` into `~/.local/bin`, installs the `voxglow.service` user unit, and starts it.
+   This builds `./build/voxglow`, installs it to `~/.local/bin/voxglow`, installs the systemd user unit `voxglow.service`, and starts it.
 
-2. **Configure Voxtype:**
+2. **Initialize config & verify your setup:**
 
-   Copy or adapt [`examples/voxtype-config.toml`](examples/voxtype-config.toml) into `~/.config/voxtype/config.toml` (replace `YOUR_USER` with your username). If you use Ollama:
+   ```bash
+   voxglow init       # creates starter ~/.config/voxglow/config.toml if missing
+   voxglow doctor     # checks ASR daemon, LLM latency, compositor, wtype/wl-copy
+   voxglow preview    # cycles live demo states on screen (no mic needed)
+   ```
+
+3. **Configure Voxtype & Ollama:**
+
+   Adapt [`examples/voxtype-config.toml`](examples/voxtype-config.toml) into `~/.config/voxtype/config.toml` (setting `command = "/home/YOUR_USER/.local/bin/voxglow postprocess"`). If using Ollama:
 
    ```bash
    ollama pull qwen3.5:4b
    ```
 
-   You can override the model or endpoint anytime with `VOXGLOW_OLLAMA_MODEL` and `VOXGLOW_OLLAMA_URL`.
+4. **Add Compositor Keybindings & Optional Integrations:**
 
-3. **Add Hyprland keybindings & blur rule:**
+   - **Hyprland 0.57+ Lua:** Drop [`examples/hyprland-lua.lua`](examples/hyprland-lua.lua) into `~/.config/hypr/hyprland.lua` and run `hyprctl reload`:
+     - **Hold-to-talk:** `Right Ctrl + Right Shift` (works regardless of press/release order or layout)
+     - **Tap-to-toggle:** `Right Ctrl + Right Alt` (supports both US `Alt_R` and international `AltGr`)
+     - **Pause / Resume:** Double-tap `Right Ctrl` while recording (tap `Right Ctrl + Right Alt` while paused to finish and paste)
+     - **Re-paste last dictation:** `Ctrl + Alt + V`
+     - **Cancel:** `F12`
+   - **Waybar:** [`examples/waybar-module.jsonc`](examples/waybar-module.jsonc) & [`examples/waybar-style.css`](examples/waybar-style.css)
+   - **SwayNC warning routing:** [`examples/swaync-snippet.json`](examples/swaync-snippet.json)
 
-   Drop [`examples/hyprland-lua.lua`](examples/hyprland-lua.lua) into your `~/.config/hypr/hyprland.lua` and run `hyprctl reload`.
-   - **Hold-to-talk:** `Right Ctrl + Right Shift` (works regardless of press/release order, layout, or submap)
-   - **Tap-to-toggle:** `Right Ctrl + Right Alt` (supports both US `Alt_R` and Turkish/international `AltGr`)
-   - **Pause / Resume:** Rapidly double-tap `Right Ctrl` while recording to pause (buffers what you said so far without burning the recording timer), and double-tap `Right Ctrl` again to resume. Tap `Right Ctrl + Right Alt` while paused to finish and paste right away.
-   - **Re-paste last dictation:** `Ctrl + Alt + V`
-   - **Cancel:** `F12`
+## CLI Subcommands
 
-4. **Optional — Waybar & SwayNC:**
-   - Waybar module and styling: [`examples/waybar-module.jsonc`](examples/waybar-module.jsonc) and [`examples/waybar-style.css`](examples/waybar-style.css)
-   - Route Voxtype notifications into the bottom HUD instead of top-right popups: [`examples/swaync-snippet.json`](examples/swaync-snippet.json)
+Everything lives in one binary:
 
-## Configuration (`~/.config/voxglow/config.toml`)
+| Command | Purpose |
+| :--- | :--- |
+| `voxglow daemon` *(default)* | Run the Wayland overlay HUD daemon |
+| `voxglow preview [--position ...] [--palette ...]` | Cycle demo states (`recording → transcribing → delivered → paused → warning`) on screen |
+| `voxglow postprocess` | Read raw transcript on `stdin`, apply app-aware LLM cleanup & pause stitching, print to `stdout` |
+| `voxglow pause {rctrl-tap\|pause-toggle\|toggle\|cancel}` | Control recording toggle, double-tap pause/resume, or cancel |
+| `voxglow notice [summary] [body]` | Push a notice to the HUD (reads `SWAYNC_*` env vars automatically) |
+| `voxglow history` | Print recent dictations from this session (RAM-only under `$XDG_RUNTIME_DIR`, never written to disk) |
+| `voxglow doctor` | Verify compiled backends, compositor detection, ASR health, LLM response time, and Wayland tools |
+| `voxglow init` | Generate a starter `~/.config/voxglow/config.toml` |
 
-Copy [`examples/voxglow-config.toml`](examples/voxglow-config.toml) to `~/.config/voxglow/config.toml` to customize placement and colors (changes hot-reload automatically):
+## Compile-Time Configuration (`build.conf`)
 
-- **9 anchorable screen positions** (with edge-aware glow direction so nothing ever clips):
-  - Bottom edge: `bottom-center` *(default)*, `bottom-left`, `bottom-right`
-  - Top edge: `top-center`, `top-left`, `top-right`
-  - Side edges & center: `center-left`, `center-right`, `center`
-- **5 glow palettes (max 3 harmonious flowing hues):**
-  - `gemini` *(default)* — electric blue, luminous violet, vivid cyan-teal
-  - `matugen` — wallpaper-derived Material 3 palette (`primary`, `tertiary`, `secondary`) from `~/.config/hypr/colors.conf`
-  - `aurora` — emerald, sky cyan, ultraviolet
-  - `sunset` — coral, rose magenta, twilight violet
-  - `custom` — provide up to 3 hex colors via `custom_colors = [...]`
+Team members or packagers can swap components at build time without touching any C source files. Edit [`build.conf`](build.conf) or pass overrides directly to `make`:
 
-You can also override position or palette directly via CLI (`voxglow --position bottom-right --palette aurora`) or environment variables.
+```bash
+# Example: drop Ollama/OpenAI & libcurl completely, using raw transcription + generic stdin ASR
+make clean && make ASR_BACKEND=stdin LLM_BACKEND=none
 
-## Environment Variables
+# Example: build with AddressSanitizer + UndefinedBehaviorSanitizer for development
+make clean && make BUILD_PROFILE=debug
 
-| Variable | Default | Purpose |
+# Inspect active build configuration & linked pkg-config libraries
+make info
+```
+
+Available options in [`build.conf`](build.conf):
+
+| Option | Values | Default |
 | :--- | :--- | :--- |
-| `VOXGLOW_CONFIG` | `~/.config/voxglow/config.toml` | Path to `voxglow` config file |
-| `VOXGLOW_POSITION` | `bottom-center` | Override HUD screen anchor (any of the 9 positions) |
-| `VOXGLOW_PALETTE` | `gemini` | Override glow palette (`gemini`, `matugen`, `aurora`, `sunset`, `custom`) |
-| `VOXGLOW_COLORS_CONF` | `~/.config/hypr/colors.conf` | Path to Matugen Material 3 color definitions |
-| `VOXGLOW_OLLAMA_URL` | `http://127.0.0.1:11434/v1/chat/completions` | Local OpenAI-compatible chat endpoint |
-| `VOXGLOW_OLLAMA_MODEL` | `qwen3.5:4b` | Model used by `voxtype-postprocess` |
-| `VOXGLOW_DOUBLE_TAP_MS` | `420` | Double-tap window (ms) for Right Ctrl pause/resume |
+| `ASR_BACKEND` | `voxtype`, `stdin` | `voxtype` |
+| `LLM_BACKEND` | `openai`, `none` *(drops `libcurl`)* | `openai` |
+| `ENABLE_HYPRLAND` / `ENABLE_SWAY` / `ENABLE_NIRI` | `1`, `0` | `1` |
+| `DEFAULT_POSITION` | Any of the 9 positions | `bottom-center` |
+| `DEFAULT_PALETTE` | `gemini`, `matugen`, `aurora`, `sunset`, `custom` | `gemini` |
+| `DEFAULT_LLM_URL` / `DEFAULT_LLM_MODEL` | Endpoint URL / model string | Ollama `qwen3.5:4b` |
+| `BUILD_PROFILE` | `release` (`-O2 -flto`), `debug` (ASan + UBSan) | `release` |
+
+## Runtime Configuration (`~/.config/voxglow/config.toml`)
+
+See [`examples/voxglow-config.toml`](examples/voxglow-config.toml) for all options (`[hud]` layout/palette/margins/timers and `[llm]` endpoint/model/`disable_thinking`/`app_aware`/`vocabulary`). Environment overrides are also supported: `VOXGLOW_CONFIG`, `VOXGLOW_POSITION`, `VOXGLOW_PALETTE`, `VOXGLOW_COLORS_CONF`, `VOXGLOW_OLLAMA_URL`, `VOXGLOW_OLLAMA_MODEL`, `VOXGLOW_DOUBLE_TAP_MS`.
 
 ## License
 

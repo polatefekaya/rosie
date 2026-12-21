@@ -1,4 +1,5 @@
 # voxglow user configuration (~/.config/voxglow/config.toml)
+# Changes to [hud] settings hot-reload automatically.
 
 [hud]
 # Screen anchor position (9 supported positions):
@@ -25,5 +26,23 @@ side_margin_px = 28
 # Seconds to keep the delivered transcript card visible before auto-hiding
 auto_hide_secs = 4.0
 
-# Used only when palette = "custom" (3-4 hex colors)
-# custom_colors = ["#4285f4", "#9b72cb", "#ff4d6d", "#fbbc04"]
+# Double-tap window (milliseconds) for Right Ctrl pause/resume
+double_tap_ms = 420
+
+# Used only when palette = "custom" (up to 3 hex colors)
+# custom_colors = ["#4285f4", "#9b72cb", "#2dd4bf"]
+
+[llm]
+# Local or remote OpenAI-compatible chat completions endpoint
+url = "http://127.0.0.1:11434/v1/chat/completions"
+model = "qwen3.5:4b"
+timeout_ms = 9000
+
+# Sends reasoning_effort = "none" so thinking models (like qwen3.5) respond in ~0.2s
+disable_thinking = true
+
+# Automatically adapt formatting style to the focused window (code, terminal, chat, prose)
+app_aware = true
+
+# Custom spelling/casing hints preserved during LLM cleanup (e.g. project names, people, jargon)
+vocabulary = ["voxglow", "Voxtype", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama"]
