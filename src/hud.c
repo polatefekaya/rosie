@@ -106,6 +106,8 @@ typedef struct {
     VoxSpring opacity_spring;
     double    target_opacity;
     double    anim_time;
+    VoxSpring pill_w_spring;
+    int       last_pill_req_w;
 
     double    raw_levels[NUM_BARS];
     VoxSpring bar_springs[NUM_BARS];
@@ -705,6 +707,33 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
 
     vox_caption_step(h->caption, dt);
     gtk_widget_set_opacity(h->win, clamped);
+
+    /* Dynamic spring pill width morphing: breathes wider when speaking loudly and glides
+     * smoothly into a sleek compact capsule when transcribing/polishing or paused!
+     */
+    if (h->mode == VOX_MODE_WARNING) {
+        if (h->last_pill_req_w != -1) {
+            h->last_pill_req_w = -1;
+            gtk_widget_set_size_request(h->shell, -1, -1);
+        }
+    } else {
+        double target_pw = 330.0;
+        if (h->mode == VOX_MODE_RECORDING) {
+            double base_w = h->edit_mode ? 372.0 : 330.0;
+            target_pw = base_w + 26.0 * CLAMP(h->vol_spring.value, 0.0, 1.0);
+        } else if (h->mode == VOX_MODE_TRANSCRIBING) {
+            target_pw = 276.0;
+        } else if (h->mode == VOX_MODE_PAUSED) {
+            target_pw = 288.0;
+        }
+        double pw = vox_spring_step(&h->pill_w_spring, target_pw, dt);
+        int req_w = (int)lrint(CLAMP(pw, 220.0, 440.0));
+        if (req_w != h->last_pill_req_w) {
+            h->last_pill_req_w = req_w;
+            gtk_widget_set_size_request(h->shell, req_w, -1);
+        }
+    }
+
     gtk_widget_queue_draw(h->glow_area);
 
     if (h->mode == VOX_MODE_RECORDING) {
@@ -934,8 +963,9 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_set_visible(h->status_label, FALSE);
 
     h->wave_area = gtk_drawing_area_new();
-    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->wave_area), 204);
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->wave_area), 140);
     gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->wave_area), 30);
+    gtk_widget_set_hexpand(h->wave_area, TRUE);
     gtk_widget_set_valign(h->wave_area, GTK_ALIGN_CENTER);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->wave_area), on_draw_wave, h, NULL);
 
@@ -1019,6 +1049,8 @@ int vox_hud_run(const VoxHudOptions *opts) {
 
     vox_spring_init(&h.opacity_spring, 0.0, 210.0, 24.0);
     vox_spring_init(&h.vol_spring,     0.0, 250.0, 21.0);
+    vox_spring_init(&h.pill_w_spring,  330.0, 220.0, 24.0);
+    h.last_pill_req_w = -1;
     for (size_t i = 0; i < NUM_BARS; i++) {
         vox_spring_init(&h.bar_springs[i], 0.08, 330.0, 22.0);
     }

@@ -77,7 +77,9 @@ struct VoxPreviewEngine {
     size_t                  silence_tail_samples;
     bool                    phrase_has_speech;
     uint64_t                phrase_total_samples;
+    uint64_t                last_speech_total;
     uint64_t                last_inferred_total;
+    uint64_t                last_inferred_speech_total;
 
     char                   *model_path;
     char                   *output_path;
@@ -176,6 +178,9 @@ static void on_audio_samples(const float *samples, size_t count, void *userdata)
         e->pcm_len += to_copy;
     }
     e->phrase_total_samples += (uint64_t)count;
+    if (is_speech) {
+        e->last_speech_total = e->phrase_total_samples;
+    }
     g_mutex_unlock(&e->pcm_lock);
 }
 
@@ -280,8 +285,8 @@ static bool is_silence_hallucination(const char *text, size_t speech_ms) {
     return false;
 }
 
-/* Strip any 1-, 2-, or 3-word repetition loop (>= 3 consecutive repeats) so a decoder
- * stutter can never flood the HUD with repeated words like "I am, I am, I am...".
+/* Strip 1..3-word loops (>= 3 repeats) AND 4..6-word phrase hallucinations (>= 2 repeats)
+ * such as "the end of the day is the end of the day".
  */
 static char *strip_repetition_loops(const char *text) {
     if (!text || !*text) return NULL;
@@ -297,18 +302,21 @@ static char *strip_repetition_loops(const char *text) {
     if (words->len == 0) return NULL;
 
     guint keep_len = words->len;
-    for (guint n = 1; n <= 3; n++) {
-        for (guint i = 0; i + n * 3 <= keep_len; i++) {
-            bool rep2 = true, rep3 = true;
-            for (guint k = 0; k < n; k++) {
-                const char *a = (const char *)g_ptr_array_index(norms, i + k);
-                const char *b = (const char *)g_ptr_array_index(norms, i + n + k);
-                const char *c = (const char *)g_ptr_array_index(norms, i + 2 * n + k);
-                if (!*a || g_strcmp0(a, b) != 0) rep2 = false;
-                if (!*a || g_strcmp0(a, c) != 0) rep3 = false;
+    for (guint n = 1; n <= 6; n++) {
+        guint min_reps = (n <= 3) ? 3 : 2;
+        for (guint i = 0; i + n * min_reps <= keep_len; i++) {
+            bool matched = true;
+            for (guint r = 1; r < min_reps && matched; r++) {
+                for (guint k = 0; k < n; k++) {
+                    const char *a = (const char *)g_ptr_array_index(norms, i + k);
+                    const char *b = (const char *)g_ptr_array_index(norms, i + r * n + k);
+                    if (!*a || g_strcmp0(a, b) != 0) {
+                        matched = false;
+                        break;
+                    }
+                }
             }
-            if (rep2 && rep3) {
-                /* Truncate right at the start of the loop (keeping 1 clean copy if preceded by speech). */
+            if (matched) {
                 keep_len = (i == 0) ? 0 : (i + n);
                 break;
             }
@@ -322,6 +330,35 @@ static char *strip_repetition_loops(const char *text) {
         g_string_append(out, (const char *)g_ptr_array_index(words, i));
     }
     return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+/* Locate active speech boundaries [start_out, end_out] using 50 ms frames. */
+static void find_speech_span(
+    const float *pcm,
+    size_t       n,
+    float        min_rms,
+    size_t      *start_out,
+    size_t      *end_out
+) {
+    const size_t frame = VOX_AUDIO_SAMPLE_RATE / 20; /* 50 ms = 800 samples */
+    size_t first = n;
+    size_t last  = 0;
+
+    for (size_t pos = 0; pos + frame <= n; pos += frame) {
+        float pk = 0.0f;
+        float r  = compute_audio_stats(pcm + pos, frame, &pk);
+        if (r >= min_rms * 0.75f) {
+            if (first == n) first = pos;
+            last = pos + frame;
+        }
+    }
+    if (first >= last) {
+        *start_out = 0;
+        *end_out   = n;
+    } else {
+        *start_out = first;
+        *end_out   = last;
+    }
 }
 
 /* Count milliseconds of audio above the noise gate inside pcm[0..n). */
@@ -340,7 +377,20 @@ static char *run_whisper_phrase(VoxPreviewEngine *e, const float *pcm, size_t n,
     size_t speech_ms = count_speech_ms(pcm, n, e->min_rms);
     if (speech_ms < 200) return NULL;
 
-    double secs = (double)n / (double)VOX_AUDIO_SAMPLE_RATE;
+    /* Trim leading/trailing dead silence before Whisper sees it! Feeding 750ms+ of trailing
+     * silence at the end of a phrase is what causes Whisper to invent trailing hallucinations.
+     */
+    size_t sp0 = 0, sp1 = n;
+    find_speech_span(pcm, n, e->min_rms, &sp0, &sp1);
+    const size_t lead_pad  = VOX_AUDIO_SAMPLE_RATE * 8 / 100;  /*  80 ms */
+    const size_t trail_pad = VOX_AUDIO_SAMPLE_RATE * 12 / 100; /* 120 ms */
+    size_t trim_start = (sp0 > lead_pad) ? (sp0 - lead_pad) : 0;
+    size_t trim_end   = MIN(n, sp1 + trail_pad);
+    if (trim_end <= trim_start + (VOX_AUDIO_SAMPLE_RATE / 5)) return NULL;
+
+    const float *trimmed = pcm + trim_start;
+    size_t       trim_n  = trim_end - trim_start;
+    double       secs    = (double)trim_n / (double)VOX_AUDIO_SAMPLE_RATE;
 
     struct whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     wparams.n_threads        = n_threads;
@@ -368,7 +418,7 @@ static char *run_whisper_phrase(VoxPreviewEngine *e, const float *pcm, size_t n,
     wparams.no_speech_thold  = PREVIEW_NO_SPEECH_MAX;
     wparams.initial_prompt   = NULL;
 
-    if (whisper_full(e->ctx, wparams, pcm, (int)n) != 0) return NULL;
+    if (whisper_full(e->ctx, wparams, trimmed, (int)trim_n) != 0) return NULL;
 
     g_autoptr(GString) fresh = g_string_new(NULL);
     int n_seg = whisper_full_n_segments(e->ctx);
@@ -386,37 +436,6 @@ static char *run_whisper_phrase(VoxPreviewEngine *e, const float *pcm, size_t n,
     g_autofree char *deduped = strip_repetition_loops(fresh->str);
     if (!deduped || is_silence_hallucination(deduped, speech_ms)) return NULL;
     return g_steal_pointer(&deduped);
-}
-
-/* Locate the active speech boundaries [start_out, end_out] inside snapshot[] using 50ms frames,
- * so word loudness maps onto ACTUAL spoken audio rather than leading/trailing silence!
- */
-static void find_speech_span(
-    const float *pcm,
-    size_t       n,
-    float        min_rms,
-    size_t      *start_out,
-    size_t      *end_out
-) {
-    const size_t frame = VOX_AUDIO_SAMPLE_RATE / 20; /* 50 ms = 800 samples */
-    size_t first = n;
-    size_t last  = 0;
-
-    for (size_t pos = 0; pos + frame <= n; pos += frame) {
-        float pk = 0.0f;
-        float r  = compute_audio_stats(pcm + pos, frame, &pk);
-        if (r >= min_rms * 0.7f) {
-            if (first == n) first = pos;
-            last = pos + frame;
-        }
-    }
-    if (first >= last) {
-        *start_out = 0;
-        *end_out   = n;
-    } else {
-        *start_out = first;
-        *end_out   = last;
-    }
 }
 
 /* Reconcile fresh Whisper words against prev_phrase via strict LCP.
@@ -565,22 +584,32 @@ static gpointer preview_worker_thread(gpointer arg) {
         g_mutex_lock(&e->pcm_lock);
         bool pause_reached = e->phrase_has_speech && (e->silence_tail_samples >= PAUSE_COMMIT_SAMPLES);
         bool buf_full      = e->phrase_has_speech && (e->pcm_len >= PHRASE_MAX_SAMPLES);
+        bool has_unseen_speech = (e->last_speech_total > e->last_inferred_speech_total);
 
         if (pause_reached || buf_full) {
-            n = e->pcm_len;
-            if (n > 0) memcpy(snapshot, e->pcm_buf, n * sizeof(float));
-            e->pcm_len              = 0;
-            e->silence_tail_samples = 0;
-            e->phrase_has_speech    = false;
-            e->phrase_total_samples = 0;
-            e->last_inferred_total  = 0;
-            should_commit_phrase    = true;
+            /* Only re-run Whisper on commit if new speech actually arrived since the last pass!
+             * Otherwise commit active_phrase directly (0 ms latency, zero trailing-silence hallucination).
+             */
+            if (has_unseen_speech && e->pcm_len >= PHRASE_MIN_SAMPLES) {
+                n = e->pcm_len;
+                memcpy(snapshot, e->pcm_buf, n * sizeof(float));
+            }
+            e->pcm_len                    = 0;
+            e->silence_tail_samples       = 0;
+            e->phrase_has_speech          = false;
+            e->phrase_total_samples       = 0;
+            e->last_speech_total          = 0;
+            e->last_inferred_total        = 0;
+            e->last_inferred_speech_total = 0;
+            should_commit_phrase          = true;
         } else if (e->phrase_has_speech &&
+                   has_unseen_speech &&
                    e->pcm_len >= PHRASE_MIN_SAMPLES &&
                    e->phrase_total_samples >= e->last_inferred_total + PHRASE_MIN_DELTA) {
             n = e->pcm_len;
             memcpy(snapshot, e->pcm_buf, n * sizeof(float));
-            e->last_inferred_total = e->phrase_total_samples;
+            e->last_inferred_total        = e->phrase_total_samples;
+            e->last_inferred_speech_total = e->last_speech_total;
         }
         g_mutex_unlock(&e->pcm_lock);
 
@@ -686,11 +715,13 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
     e->min_peak    = fmaxf(e->min_rms * 2.8f, 0.03f);
 
     g_mutex_lock(&e->pcm_lock);
-    e->pcm_len              = 0;
-    e->silence_tail_samples = 0;
-    e->phrase_has_speech    = false;
-    e->phrase_total_samples = 0;
-    e->last_inferred_total  = 0;
+    e->pcm_len                    = 0;
+    e->silence_tail_samples       = 0;
+    e->phrase_has_speech          = false;
+    e->phrase_total_samples       = 0;
+    e->last_speech_total          = 0;
+    e->last_inferred_total        = 0;
+    e->last_inferred_speech_total = 0;
     g_mutex_unlock(&e->pcm_lock);
 
     atomic_store(&e->active, true);

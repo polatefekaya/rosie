@@ -85,23 +85,27 @@ static char *norm_key(const char *s) {
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
-/* Map vocal intensity [0.0..1.0] to a dramatic, expressive pixel size:
- *   0.00 (whisper)  -> 12.5 px (light 300)
- *   0.45 (normal)   -> 19.0 px (medium 500)
- *   0.78 (emphasis) -> 27.5 px (bold 700)
- *   1.00 (YELL!)    -> 38.0 px (extra-bold 800)
+/* Map vocal intensity [0.0..1.0] via a perceptual logarithmic curve (Weber-Fechner law)
+ * so every volume level stays crisp and readable without extreme tiny/giant gaps:
+ *   0.00 (whisper)  -> 15.5 px (regular 400 — clearly softer, always legible)
+ *   0.25 (soft)     -> 19.5 px (medium 500)
+ *   0.50 (normal)   -> 21.8 px (medium 500)
+ *   0.75 (emphasis) -> 23.6 px (semibold 600)
+ *   1.00 (YELL!)    -> 27.0 px (extra-bold 800 — punchy & bold without breaking legibility)
  */
 static double intensity_to_px(double u) {
     double c = CLAMP(u, 0.0, 1.0);
-    return 12.5 + 14.0 * c + 11.5 * (c * c);
+    double log_norm = log1p(4.0 * c) / log1p(4.0);
+    double yell_lift = (c > 0.85) ? ((c - 0.85) / 0.15) * 1.6 : 0.0;
+    return 15.5 + 9.9 * log_norm + yell_lift;
 }
 
 static int intensity_to_weight(double u) {
     if (u >= 0.88) return 800;
-    if (u >= 0.68) return 700;
-    if (u >= 0.48) return 600;
-    if (u >= 0.22) return 500;
-    return 300;
+    if (u >= 0.72) return 700;
+    if (u >= 0.56) return 600;
+    if (u >= 0.18) return 500;
+    return 400;
 }
 
 static char *build_word_markup(const AnimWord *w, VoxCaptionMode mode, VoxExpressiveMode expr) {
@@ -132,7 +136,8 @@ static char *build_word_markup(const AnimWord *w, VoxCaptionMode mode, VoxExpres
         double t    = (nchars > 1) ? ((double)idx / (double)(nchars - 1)) : 0.5;
         double arch = sin(t * G_PI);
         double edge = (double)w->u_start * (1.0 - t) + (double)w->u_end * t;
-        double u    = CLAMP(edge * (1.0 - 0.65 * arch) + (double)w->u_peak * (0.65 * arch), 0.0, 1.0);
+        /* Gentle intra-word arch so letters flow smoothly without jagged height jumps. */
+        double u    = CLAMP(edge * (1.0 - 0.42 * arch) + (double)w->u_peak * (0.42 * arch), 0.0, 1.0);
 
         double px = intensity_to_px(u);
         int size_pango = ((int)lrint(px * 0.75 * 2.0)) * 512;
@@ -416,9 +421,10 @@ static void paint_readability_mist(
         cairo_translate(mcr, (double)qw * 0.5, (double)qh * 0.5);
         cairo_scale(mcr, (double)qw * 0.5, (double)qh * 0.5);
         cairo_pattern_t *mist = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-        cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.02, 0.03, 0.05, 0.78);
-        cairo_pattern_add_color_stop_rgba(mist, 0.38, 0.02, 0.03, 0.05, 0.66);
-        cairo_pattern_add_color_stop_rgba(mist, 0.70, 0.02, 0.03, 0.05, 0.27);
+        /* Keep peak alpha <= 0.68 so Hyprland's frosted pill blur (ignore_alpha=0.72) never blurs the mist. */
+        cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.02, 0.03, 0.05, 0.68);
+        cairo_pattern_add_color_stop_rgba(mist, 0.38, 0.02, 0.03, 0.05, 0.56);
+        cairo_pattern_add_color_stop_rgba(mist, 0.70, 0.02, 0.03, 0.05, 0.24);
         cairo_pattern_add_color_stop_rgba(mist, 0.90, 0.02, 0.03, 0.05, 0.05);
         cairo_pattern_add_color_stop_rgba(mist, 1.00, 0.02, 0.03, 0.05, 0.00);
         cairo_set_source(mcr, mist);
