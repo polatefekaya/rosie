@@ -52,6 +52,9 @@ check_deps() {
     fi
     if [[ ! " ${MAKE_ARGS[*]} " =~ "PREVIEW_BACKEND=none" ]]; then
         pkgs+=(whisper)
+        if command -v pacman >/dev/null 2>&1 && [[ ! -f /usr/lib/ggml/libggml-vulkan.so ]]; then
+            missing+=(ggml-vulkan)
+        fi
     fi
 
     if ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then

@@ -18,6 +18,8 @@ model = "large-v3-turbo"
 language = "auto"
 translate = false
 on_demand_loading = false
+flash_attention = true
+context_window_optimization = true
 # Bias Whisper toward your project names & technical jargon
 initial_prompt = "voxglow, Voxtype, Hyprland, Wayland, CachyOS, Matugen, Ollama, C17."
 
