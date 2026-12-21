@@ -73,6 +73,7 @@ SRCS := src/main.c \
         src/physics.c \
         src/caption.c \
         src/render.c \
+        src/picker.c \
         src/hud.c \
         src/compositor/compositor.c \
         src/cli/commands.c \

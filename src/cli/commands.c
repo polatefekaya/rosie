@@ -6,6 +6,7 @@
 #include "compositor/compositor.h"
 #include "config.h"
 #include "llm/llm.h"
+#include "picker.h"
 #include "preview/preview.h"
 #include "state.h"
 
@@ -433,105 +434,22 @@ static char *format_history_time(int64_t ts) {
     return g_date_time_format(dt, "%H:%M");
 }
 
-/* Collapse newlines/tabs into a single clean preview line for dmenu/rofi/fuzzel. */
-static char *single_line_preview(const char *text, size_t max_chars) {
-    g_autoptr(GString) out = g_string_new(NULL);
-    size_t nchars = 0;
-    bool prev_space = false;
-    for (const char *p = text; p && *p; p = g_utf8_next_char(p)) {
-        gunichar ch = g_utf8_get_char(p);
-        if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ') {
-            if (!prev_space && out->len > 0) {
-                g_string_append_c(out, ' ');
-                nchars++;
-            }
-            prev_space = true;
-        } else {
-            g_string_append_unichar(out, ch);
-            nchars++;
-            prev_space = false;
-        }
-        if (nchars >= max_chars) {
-            g_string_append(out, "…");
-            break;
-        }
-    }
-    return g_string_free(g_steal_pointer(&out), FALSE);
-}
-
-static int run_history_picker(const GPtrArray *entries, bool copy_only) {
+static int run_history_picker(const VoxConfig *cfg, const GPtrArray *entries, bool copy_only) {
     if (!entries || entries->len == 0) {
         fprintf(stderr, "voxglow: history is empty.\n");
         return 1;
     }
 
-    const char *const kFuzzel[] = {"fuzzel", "--dmenu", "--prompt", "voxglow ▸ ", NULL};
-    const char *const kRofi[]   = {"rofi", "-dmenu", "-i", "-p", "voxglow", NULL};
-    const char *const kWofi[]   = {"wofi", "--dmenu", "--prompt", "voxglow", NULL};
-    const char *const kWalker[] = {"walker", "--dmenu", NULL};
-    const char *const kTofi[]   = {"tofi", "--prompt-text", "voxglow: ", NULL};
-    const char *const *launchers[] = {kFuzzel, kRofi, kWofi, kWalker, kTofi};
+    /* Native voxglow frosted-obsidian glass picker UI (zero external rofi/wofi dependency!). */
+    bool ui_copy_only = false;
+    g_autofree char *picked = vox_picker_select(cfg, entries, &ui_copy_only);
+    if (!picked || !*picked) return 0; /* cancelled with Esc */
 
-    const char *const *chosen_cmd = NULL;
-    for (size_t i = 0; i < G_N_ELEMENTS(launchers); i++) {
-        g_autofree char *bin = g_find_program_in_path(launchers[i][0]);
-        if (bin) {
-            chosen_cmd = launchers[i];
-            break;
-        }
-    }
-    if (!chosen_cmd) {
-        fprintf(stderr, "voxglow: no Wayland menu launcher found (install fuzzel, rofi, or wofi).\n");
-        return 1;
-    }
-
-    g_autoptr(GString) menu = g_string_new(NULL);
-    for (guint i = 0; i < entries->len; i++) {
-        const VoxHistoryEntry *e = (const VoxHistoryEntry *)g_ptr_array_index(entries, i);
-        g_autofree char *hm   = format_history_time(e->ts);
-        g_autofree char *prev = single_line_preview(e->text, 110);
-        g_string_append_printf(menu, "%u\t[%s · %s] %s\n", i + 1U, hm, e->profile, prev);
-    }
-
-    gint stdin_fd = -1, stdout_fd = -1;
-    GPid pid = 0;
-    if (!g_spawn_async_with_pipes(
-            NULL, (char **)chosen_cmd, NULL,
-            G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
-            NULL, NULL, &pid, &stdin_fd, &stdout_fd, NULL, NULL)) {
-        return 1;
-    }
-
-    size_t off = 0;
-    while (off < menu->len) {
-        ssize_t nw = write(stdin_fd, menu->str + off, menu->len - off);
-        if (nw <= 0) break;
-        off += (size_t)nw;
-    }
-    close(stdin_fd);
-
-    g_autoptr(GString) sel = g_string_new(NULL);
-    char buf[512];
-    ssize_t nr = 0;
-    while ((nr = read(stdout_fd, buf, sizeof(buf))) > 0) {
-        g_string_append_len(sel, buf, nr);
-    }
-    close(stdout_fd);
-    g_spawn_close_pid(pid);
-
-    g_strstrip(sel->str);
-    if (sel->len == 0) return 0; /* user cancelled with Esc */
-
-    char *endptr = NULL;
-    unsigned long idx = strtoul(sel->str, &endptr, 10);
-    if (endptr == sel->str || idx == 0 || idx > entries->len) return 1;
-
-    const VoxHistoryEntry *picked = (const VoxHistoryEntry *)g_ptr_array_index(entries, (guint)(idx - 1));
-    if (!copy_to_wayland_clipboard(picked->text)) {
+    if (!copy_to_wayland_clipboard(picked)) {
         fprintf(stderr, "voxglow: wl-copy failed.\n");
         return 1;
     }
-    if (!copy_only) {
+    if (!copy_only && !ui_copy_only) {
         paste_into_focused_window();
     }
     return 0;
@@ -557,7 +475,7 @@ int vox_cmd_history(const char *config_path, const char *action, const char *arg
 
     if (g_strcmp0(action, "pick") == 0) {
         bool copy_only = (g_strcmp0(arg, "--copy") == 0);
-        int rc = run_history_picker(entries, copy_only);
+        int rc = run_history_picker(&cfg, entries, copy_only);
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return rc;

@@ -98,7 +98,7 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
      - **Speak & Send:** Press `Enter` while recording in toggle mode to stop, paste, and press `Enter` automatically to send the message
      - **Pause / Resume:** Double-tap `Right Ctrl` while recording (tap `Right Ctrl + Right Alt` to paste, or `Enter` to paste & send)
      - **Voice Edit (Transform Selection):** Highlight text → `Ctrl + Alt + E` → speak instruction → `Ctrl + Alt + E` *(warm gold-rose glow)*
-     - **Interactive History Picker:** `Ctrl + Alt + H` (fuzzy-pick & paste via `fuzzel` / `rofi` / `wofi`)
+     - **Interactive History Picker:** `Ctrl + Alt + H` (native frosted-glass search & paste overlay)
      - **Re-paste last dictation:** `Ctrl + Alt + V`
      - **Cancel:** `ESC`
    - **Waybar:** [`examples/waybar-module.jsonc`](examples/waybar-module.jsonc) & [`examples/waybar-style.css`](examples/waybar-style.css)
