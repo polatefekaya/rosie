@@ -94,22 +94,27 @@ void vox_theme_load(VoxTheme *t, const char *colors_conf_path) {
 }
 
 char *vox_theme_build_css(const VoxTheme *t) {
-    /* Pure borderless Material 3 tonal surfaces + humanist sans-serif typography. */
+    /* Deep smoked-obsidian borderless glass surface (tinted subtly by wallpaper hue, never grey)
+     * + humanist sans-serif typography.
+     */
     const char *sans = "\"Adwaita Sans\", \"Fira Sans\", \"Noto Sans\", sans-serif";
+    int bg_r = (int)(t->surface_container_high.r * 255.0 * 0.28 + 5.0);
+    int bg_g = (int)(t->surface_container_high.g * 255.0 * 0.28 + 6.0);
+    int bg_b = (int)(t->surface_container_high.b * 255.0 * 0.28 + 8.0);
     return g_strdup_printf(
         "window { background-color: transparent; }\n"
         ".hud-shell {\n"
-        "  background-color: rgba(%d, %d, %d, 0.79);\n"
-        "  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%%, rgba(255, 255, 255, 0.02) 44%%, rgba(0, 0, 0, 0.08) 100%%);\n"
+        "  background-color: rgba(%d, %d, %d, 0.84);\n"
+        "  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.055) 0%%, rgba(255, 255, 255, 0.01) 42%%, rgba(0, 0, 0, 0.16) 100%%);\n"
         "  border: none;\n"
         "  border-radius: 999px;\n"
         "  padding: 10px 18px 10px 18px;\n"
-        "  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34);\n"
+        "  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.44);\n"
         "  transition: background-color 260ms ease, border-radius 260ms ease;\n"
         "}\n"
         ".hud-shell.paused { border-radius: 999px; padding: 10px 18px 10px 18px; }\n"
         ".hud-shell.warning {\n"
-        "  background-color: rgba(%d, %d, %d, 0.86);\n"
+        "  background-color: rgba(%d, %d, %d, 0.88);\n"
         "  border-radius: 24px;\n"
         "  padding: 12px 18px 10px 18px;\n"
         "}\n"
@@ -133,7 +138,7 @@ char *vox_theme_build_css(const VoxTheme *t) {
         ".hud-status.warning { color: %s; font-weight: 600; }\n"
         ".hud-chip {\n"
         "  color: %s;\n"
-        "  background-color: rgba(%d, %d, %d, 0.88);\n"
+        "  background-color: rgba(%d, %d, %d, 0.55);\n"
         "  border: none;\n"
         "  border-radius: 999px;\n"
         "  padding: 3px 10px;\n"
@@ -157,9 +162,7 @@ char *vox_theme_build_css(const VoxTheme *t) {
         "  padding: 0;\n"
         "  margin-top: 4px;\n"
         "}\n",
-        (int)(t->surface_container_high.r * 255),
-        (int)(t->surface_container_high.g * 255),
-        (int)(t->surface_container_high.b * 255),
+        bg_r, bg_g, bg_b,
         (int)(t->error_container.r * 255),
         (int)(t->error_container.g * 255),
         (int)(t->error_container.b * 255),

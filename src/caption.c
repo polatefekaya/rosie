@@ -164,11 +164,14 @@ static AnimWord *anim_word_new(const char *text, float u_start, float u_peak, fl
     w->u_peak  = CLAMP(u_peak,  0.0f, 1.0f);
     w->u_end   = CLAMP(u_end,   0.0f, 1.0f);
 
-    vox_spring_init(&w->alpha, 0.0,  260.0, 26.0);
-    vox_spring_init(&w->y_off, 11.0, 290.0, 23.0);
-    vox_spring_init(&w->pop,   0.74, 340.0, 20.0);
-    vox_spring_init(&w->x_pos, 0.0,  220.0, 25.0);
-    vox_spring_init(&w->y_pos, 0.0,  220.0, 25.0);
+    /* Overdamped / critically damped springs (damping >= 2*sqrt(k)) so words glide smoothly
+     * into position with ZERO bounce, ZERO overshoot, and ZERO left-right pixel juggling!
+     */
+    vox_spring_init(&w->alpha, 0.0,  260.0, 34.0);
+    vox_spring_init(&w->y_off, 8.0,  260.0, 34.0);
+    vox_spring_init(&w->pop,   0.86, 300.0, 36.0);
+    vox_spring_init(&w->x_pos, 0.0,  240.0, 33.0);
+    vox_spring_init(&w->y_pos, 0.0,  240.0, 33.0);
     w->pos_init = false;
     w->dirty    = true;
     return w;
@@ -341,8 +344,17 @@ void vox_caption_step(VoxCaption *cap, double dt) {
     for (guint i = 0; i < cap->words->len; i++) {
         AnimWord *w = (AnimWord *)g_ptr_array_index(cap->words, i);
         vox_spring_step(&w->alpha, 1.0, cap->last_dt);
+        if (fabs(1.0 - w->alpha.value) < 0.004 && fabs(w->alpha.velocity) < 0.05) {
+            vox_spring_reset(&w->alpha, 1.0);
+        }
         vox_spring_step(&w->y_off, 0.0, cap->last_dt);
+        if (fabs(w->y_off.value) < 0.15 && fabs(w->y_off.velocity) < 1.5) {
+            vox_spring_reset(&w->y_off, 0.0);
+        }
         vox_spring_step(&w->pop,   1.0, cap->last_dt);
+        if (fabs(1.0 - w->pop.value) < 0.002 && fabs(w->pop.velocity) < 0.05) {
+            vox_spring_reset(&w->pop, 1.0);
+        }
     }
 }
 
@@ -540,8 +552,9 @@ void vox_caption_draw(
 
         for (guint wi = ln->start; wi < ln->end; wi++) {
             AnimWord *w = (AnimWord *)g_ptr_array_index(cap->words, wi);
-            double target_x = cur_x;
-            double target_y = base_y - w->baseline;
+            /* Lock targets to integer pixels so settled words sit razor-sharp with zero jitter. */
+            double target_x = round(cur_x);
+            double target_y = round(base_y - w->baseline);
 
             if (!w->pos_init) {
                 vox_spring_reset(&w->x_pos, target_x);
@@ -550,6 +563,12 @@ void vox_caption_draw(
             } else {
                 vox_spring_step(&w->x_pos, target_x, dt);
                 vox_spring_step(&w->y_pos, target_y, dt);
+                if (fabs(target_x - w->x_pos.value) < 0.35 && fabs(w->x_pos.velocity) < 2.0) {
+                    vox_spring_reset(&w->x_pos, target_x);
+                }
+                if (fabs(target_y - w->y_pos.value) < 0.35 && fabs(w->y_pos.velocity) < 2.0) {
+                    vox_spring_reset(&w->y_pos, target_y);
+                }
             }
 
             if (w->surface) {
@@ -559,22 +578,31 @@ void vox_caption_draw(
                     : 1.0;
                 wa *= vol_opacity;
 
-                double sc = CLAMP(w->pop.value, 0.5, 1.25);
+                double sc = CLAMP(w->pop.value, 0.5, 1.15);
                 double draw_x = w->x_pos.value;
                 double draw_y = w->y_pos.value + w->y_off.value;
+                bool is_scaling = (fabs(sc - 1.0) > 0.002);
+                bool is_subpixel = is_scaling ||
+                                   fabs(draw_x - round(draw_x)) > 0.01 ||
+                                   fabs(draw_y - round(draw_y)) > 0.01;
 
                 cairo_save(cr);
-                double piv_x = draw_x + w->width * 0.5;
-                double piv_y = draw_y + w->baseline;
-                cairo_translate(cr, piv_x, piv_y);
-                if (fabs(sc - 1.0) > 0.002) {
+                if (is_scaling) {
+                    double piv_x = draw_x + w->width * 0.5;
+                    double piv_y = draw_y + w->baseline;
+                    cairo_translate(cr, piv_x, piv_y);
                     cairo_scale(cr, sc, sc);
+                    cairo_translate(cr, -w->width * 0.5 - WORD_SURF_PAD, -w->baseline - WORD_SURF_PAD);
+                } else {
+                    cairo_translate(cr, draw_x - WORD_SURF_PAD, draw_y - WORD_SURF_PAD);
                 }
-                cairo_translate(cr, -w->width * 0.5 - WORD_SURF_PAD, -w->baseline - WORD_SURF_PAD);
                 cairo_set_source_surface(cr, w->surface, 0.0, 0.0);
+                /* Bilinear during subpixel glide/scale prevents 1px nearest-neighbor juggling;
+                 * exact 1:1 NEAREST once locked on integer pixels gives razor-sharp FreeType glyphs!
+                 */
                 cairo_pattern_set_filter(
                     cairo_get_source(cr),
-                    fabs(sc - 1.0) > 0.002 ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_FAST
+                    is_subpixel ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_NEAREST
                 );
                 cairo_paint_with_alpha(cr, wa);
                 cairo_restore(cr);

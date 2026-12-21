@@ -442,8 +442,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             gtk_widget_set_visible(h->status_label, FALSE);
         }
         gtk_widget_set_visible(h->wave_area, TRUE);
-        gtk_label_set_text(GTK_LABEL(h->chip_label), "ESC");
-        gtk_widget_set_visible(h->chip_label, TRUE);
+        gtk_widget_set_visible(h->chip_label, FALSE);
         gtk_widget_set_visible(h->warn_label, FALSE);
         gtk_widget_set_visible(h->progress_area, FALSE);
         hud_show_window(h);
@@ -717,17 +716,18 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
             gtk_widget_set_size_request(h->shell, -1, -1);
         }
     } else {
-        double target_pw = 330.0;
+        double target_pw = 282.0;
         if (h->mode == VOX_MODE_RECORDING) {
-            double base_w = h->edit_mode ? 372.0 : 330.0;
+            double base_w = h->edit_mode ? 324.0 : 282.0;
             target_pw = base_w + 26.0 * CLAMP(h->vol_spring.value, 0.0, 1.0);
         } else if (h->mode == VOX_MODE_TRANSCRIBING) {
-            target_pw = 276.0;
+            target_pw = 256.0;
         } else if (h->mode == VOX_MODE_PAUSED) {
             target_pw = 288.0;
         }
         double pw = vox_spring_step(&h->pill_w_spring, target_pw, dt);
-        int req_w = (int)lrint(CLAMP(pw, 220.0, 440.0));
+        /* Snap to EVEN integer widths so the centered pill expands symmetrically (0px center wobble!). */
+        int req_w = ((int)lrint(CLAMP(pw, 210.0, 420.0)) + 1) & ~1;
         if (req_w != h->last_pill_req_w) {
             h->last_pill_req_w = req_w;
             gtk_widget_set_size_request(h->shell, req_w, -1);
@@ -851,7 +851,7 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     VoxPosition pos = h->cfg.position;
     bool place_above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
     double max_cap_w = fmax(pw, 360.0) * CAPTION_WIDTH_MULT;
-    vox_caption_draw(h->caption, cr, cx, place_above ? pill_top : pill_bot, max_cap_w, place_above);
+    vox_caption_draw(h->caption, cr, round(cx), round(place_above ? pill_top : pill_bot), max_cap_w, place_above);
 }
 
 static void on_draw_wave(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
@@ -969,9 +969,10 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_set_valign(h->wave_area, GTK_ALIGN_CENTER);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->wave_area), on_draw_wave, h, NULL);
 
-    h->chip_label = gtk_label_new("ESC");
+    h->chip_label = gtk_label_new("");
     gtk_widget_add_css_class(h->chip_label, "hud-chip");
     gtk_widget_set_valign(h->chip_label, GTK_ALIGN_CENTER);
+    gtk_widget_set_visible(h->chip_label, FALSE);
 
     gtk_box_append(GTK_BOX(top_row), h->timer_label);
     gtk_box_append(GTK_BOX(top_row), h->status_label);
@@ -1049,7 +1050,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
 
     vox_spring_init(&h.opacity_spring, 0.0, 210.0, 24.0);
     vox_spring_init(&h.vol_spring,     0.0, 250.0, 21.0);
-    vox_spring_init(&h.pill_w_spring,  330.0, 220.0, 24.0);
+    vox_spring_init(&h.pill_w_spring,  282.0, 240.0, 32.0);
     h.last_pill_req_w = -1;
     for (size_t i = 0; i < NUM_BARS; i++) {
         vox_spring_init(&h.bar_springs[i], 0.08, 330.0, 22.0);
