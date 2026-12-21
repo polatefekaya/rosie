@@ -63,6 +63,7 @@ typedef struct {
     VoxTheme              theme;
 
     GPtrArray            *filtered; /* owns PickerItem* */
+    char                 *active_query;
     PangoFontDescription *font_desc;
     cairo_surface_t      *mist_surf;
     int                   mist_qw;
@@ -113,43 +114,213 @@ static char *format_entry_time(int64_t ts) {
     return g_date_time_format(dt, "%H:%M");
 }
 
-static char *make_single_line(const char *text, size_t max_chars) {
-    g_autoptr(GString) out = g_string_new(NULL);
-    size_t nchars = 0;
+static bool word_matches_token(const char *word_start, gsize byte_len, const char *qtok);
+
+/* Collapse whitespace to single line; if `query` matches deeper inside a long dictation,
+ * slide the preview window cleanly onto a word boundary around the first matching word so
+ * the highlighted match is ALWAYS visible!
+ */
+static char *make_preview_for_query(const char *text, const char *query, size_t max_chars) {
+    g_autoptr(GString) flat = g_string_new(NULL);
     bool prev_sp = false;
     for (const char *p = text; p && *p; p = g_utf8_next_char(p)) {
         gunichar ch = g_utf8_get_char(p);
         if (ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ') {
-            if (!prev_sp && out->len > 0) {
-                g_string_append_c(out, ' ');
-                nchars++;
-            }
+            if (!prev_sp && flat->len > 0) g_string_append_c(flat, ' ');
             prev_sp = true;
         } else {
-            g_string_append_unichar(out, ch);
-            nchars++;
+            g_string_append_unichar(flat, ch);
             prev_sp = false;
         }
-        if (nchars >= max_chars) {
-            g_string_append(out, "…");
-            break;
+    }
+
+    long total_chars = g_utf8_strlen(flat->str, -1);
+    if ((size_t)total_chars <= max_chars) {
+        return g_string_free(g_steal_pointer(&flat), FALSE);
+    }
+
+    /* Locate first matching word offset if a query is active. */
+    long match_char = -1;
+    if (query && *query) {
+        g_autofree char *qlow = g_utf8_strdown(query, -1);
+        g_auto(GStrv) tokens  = g_strsplit_set(qlow, " \t", -1);
+        const char *p = flat->str;
+        long cidx = 0;
+        while (*p && match_char < 0) {
+            while (*p && !g_unichar_isalnum(g_utf8_get_char(p))) {
+                p = g_utf8_next_char(p);
+                cidx++;
+            }
+            const char *ws = p;
+            long ws_char = cidx;
+            while (*p && g_unichar_isalnum(g_utf8_get_char(p))) {
+                p = g_utf8_next_char(p);
+                cidx++;
+            }
+            if (p > ws) {
+                for (size_t i = 0; tokens && tokens[i]; i++) {
+                    if (*tokens[i] && word_matches_token(ws, (gsize)(p - ws), tokens[i])) {
+                        match_char = ws_char;
+                        break;
+                    }
+                }
+            }
         }
     }
+
+    long start_char = 0;
+    if (match_char > (long)(max_chars / 2)) {
+        start_char = MAX(0L, match_char - 22L);
+        /* Snap forward to next space so we don't chop a word in half on the left. */
+        const char *sp = g_utf8_offset_to_pointer(flat->str, start_char);
+        while (*sp && *sp != ' ') {
+            sp = g_utf8_next_char(sp);
+            start_char++;
+        }
+        if (*sp == ' ') start_char++;
+        if (start_char >= match_char) start_char = MAX(0L, match_char - 18L);
+    }
+
+    const char *slice_start = g_utf8_offset_to_pointer(flat->str, start_char);
+    long rem = g_utf8_strlen(slice_start, -1);
+    bool clip_left  = (start_char > 0);
+    bool clip_right = ((size_t)rem > max_chars);
+    size_t take = clip_right ? max_chars : (size_t)rem;
+    const char *slice_end = g_utf8_offset_to_pointer(slice_start, (glong)take);
+
+    g_autoptr(GString) out = g_string_new(clip_left ? "…" : "");
+    g_string_append_len(out, slice_start, (gssize)(slice_end - slice_start));
+    if (clip_right) g_string_append(out, "…");
     return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+/* Check whether a single UTF-8 word (length byte_len) starts with lowercase token `qtok`. */
+static bool word_matches_token(const char *word_start, gsize byte_len, const char *qtok) {
+    if (!qtok || !*qtok || byte_len == 0) return false;
+    g_autofree char *w    = g_strndup(word_start, byte_len);
+    g_autofree char *wlow = g_utf8_strdown(w, -1);
+    return g_str_has_prefix(wlow, qtok);
+}
+
+/* Check whether any word in `text` starts with `qtok` (word-boundary prefix matching, so
+ * typing "why" matches "why"/"Why" and never random substrings inside unrelated words).
+ */
+static bool text_has_word_match(const char *text, const char *qtok) {
+    if (!text || !*text || !qtok || !*qtok) return false;
+    const char *p = text;
+    while (*p) {
+        while (*p && !g_unichar_isalnum(g_utf8_get_char(p))) {
+            p = g_utf8_next_char(p);
+        }
+        const char *ws = p;
+        while (*p && g_unichar_isalnum(g_utf8_get_char(p))) {
+            p = g_utf8_next_char(p);
+        }
+        if (p > ws && word_matches_token(ws, (gsize)(p - ws), qtok)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool entry_matches_query(const VoxHistoryEntry *e, const char *query) {
     if (!query || !*query) return true;
     g_autofree char *qlow = g_utf8_strdown(query, -1);
-    g_autofree char *tlow = g_utf8_strdown(e->text ? e->text : "", -1);
-    g_autofree char *plow = g_utf8_strdown(e->profile ? e->profile : "", -1);
-
-    g_auto(GStrv) words = g_strsplit_set(qlow, " \t", -1);
-    for (size_t i = 0; words && words[i]; i++) {
-        if (!*words[i]) continue;
-        if (!strstr(tlow, words[i]) && !strstr(plow, words[i])) return false;
+    g_auto(GStrv) tokens  = g_strsplit_set(qlow, " \t", -1);
+    bool any_tok = false;
+    for (size_t i = 0; tokens && tokens[i]; i++) {
+        if (!*tokens[i]) continue;
+        any_tok = true;
+        if (!text_has_word_match(e->text, tokens[i]) &&
+            !text_has_word_match(e->profile, tokens[i])) {
+            return false;
+        }
     }
-    return true;
+    return any_tok ? true : true;
+}
+
+/* Build Pango markup highlighting every word matching any query token with a luminous
+ * palette accent color + crisp bold weight (NO ugly background highlight box!).
+ */
+static char *build_highlighted_markup(
+    const char      *preview,
+    const char      *query,
+    const char      *accent_hex,
+    int              base_weight
+) {
+    bool has_query = false;
+    g_autofree char *qlow = NULL;
+    g_auto(GStrv) tokens  = NULL;
+
+    if (query && *query) {
+        qlow   = g_utf8_strdown(query, -1);
+        tokens = g_strsplit_set(qlow, " \t", -1);
+        for (size_t i = 0; tokens && tokens[i]; i++) {
+            if (*tokens[i]) {
+                has_query = true;
+                break;
+            }
+        }
+    }
+
+    if (!has_query) {
+        g_autofree char *esc = g_markup_escape_text(preview, -1);
+        return g_strdup_printf("<span size=\"14336\" weight=\"%d\">%s</span>", base_weight, esc);
+    }
+
+    g_autoptr(GString) out = g_string_new(NULL);
+    const char *p = preview;
+    while (*p) {
+        /* Copy non-alphanumeric separator run dimly so matching words pop cleanly. */
+        const char *sep_start = p;
+        while (*p && !g_unichar_isalnum(g_utf8_get_char(p))) {
+            p = g_utf8_next_char(p);
+        }
+        if (p > sep_start) {
+            g_autofree char *esc = g_markup_escape_text(sep_start, (gssize)(p - sep_start));
+            g_string_append_printf(out, "<span size=\"14336\" weight=\"%d\" alpha=\"72%%\">%s</span>", base_weight, esc);
+        }
+
+        const char *ws = p;
+        while (*p && g_unichar_isalnum(g_utf8_get_char(p))) {
+            p = g_utf8_next_char(p);
+        }
+        if (p > ws) {
+            bool matched = false;
+            for (size_t i = 0; tokens && tokens[i]; i++) {
+                if (*tokens[i] && word_matches_token(ws, (gsize)(p - ws), tokens[i])) {
+                    matched = true;
+                    break;
+                }
+            }
+            g_autofree char *esc = g_markup_escape_text(ws, (gssize)(p - ws));
+            if (matched) {
+                g_string_append_printf(
+                    out,
+                    "<span size=\"14336\" weight=\"700\" foreground=\"%s\" underline=\"low\" underline_color=\"%s\">%s</span>",
+                    accent_hex, accent_hex, esc
+                );
+            } else {
+                g_string_append_printf(
+                    out,
+                    "<span size=\"14336\" weight=\"%d\" alpha=\"72%%\">%s</span>",
+                    base_weight, esc
+                );
+            }
+        }
+    }
+    return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+static void resolve_picker_accent_hex(const VoxConfig *cfg, const VoxTheme *theme, char out[8]) {
+    VoxRgb cols[3];
+    vox_render_resolve_palette(cfg, theme, cols);
+    /* Lift the palette's brightest accent slightly toward luminous pastel so it shines over dark obsidian. */
+    VoxRgb c = cols[2];
+    int r = CLAMP((int)lrint((c.r * 0.72 + 0.28) * 255.0), 0, 255);
+    int g = CLAMP((int)lrint((c.g * 0.72 + 0.28) * 255.0), 0, 255);
+    int b = CLAMP((int)lrint((c.b * 0.72 + 0.28) * 255.0), 0, 255);
+    snprintf(out, 8, "#%02x%02x%02x", r, g, b);
 }
 
 static bool picker_places_above(const PickerApp *p) {
@@ -231,22 +402,22 @@ static void ensure_item_surfaces(PickerApp *p, PickerItem *it, double dev_scale)
     pango_layout_set_single_paragraph_mode(layout, TRUE);
     pango_layout_set_height(layout, -1);
 
-    g_autofree char *esc_txt  = g_markup_escape_text(it->preview, -1);
-    g_autofree char *esc_time = g_markup_escape_text(it->time_str, -1);
+    char accent_hex[8];
+    resolve_picker_accent_hex(p->cfg, &p->theme, accent_hex);
+
+    g_autofree char *body_sharp = build_highlighted_markup(it->preview, p->active_query, accent_hex, 600);
+    g_autofree char *body_soft  = build_highlighted_markup(it->preview, p->active_query, accent_hex, 400);
+    g_autofree char *esc_time   = g_markup_escape_text(it->time_str, -1);
 
     g_autofree char *mk_sharp = *esc_time
-        ? g_strdup_printf(
-              "<span size=\"14336\" weight=\"600\">%s</span>"
-              "<span size=\"10240\" weight=\"400\" alpha=\"55%%\">   %s</span>",
-              esc_txt, esc_time)
-        : g_strdup_printf("<span size=\"14336\" weight=\"600\">%s</span>", esc_txt);
+        ? g_strdup_printf("%s<span size=\"10240\" weight=\"400\" alpha=\"55%%\">   %s</span>",
+                          body_sharp, esc_time)
+        : g_strdup(body_sharp);
 
     g_autofree char *mk_soft = *esc_time
-        ? g_strdup_printf(
-              "<span size=\"14336\" weight=\"400\">%s</span>"
-              "<span size=\"10240\" weight=\"400\" alpha=\"45%%\">   %s</span>",
-              esc_txt, esc_time)
-        : g_strdup_printf("<span size=\"14336\" weight=\"400\">%s</span>", esc_txt);
+        ? g_strdup_printf("%s<span size=\"10240\" weight=\"400\" alpha=\"45%%\">   %s</span>",
+                          body_soft, esc_time)
+        : g_strdup(body_soft);
 
     pango_layout_set_markup(layout, mk_sharp, -1);
     int pw = 0, ph = 0;
@@ -399,6 +570,8 @@ static void picker_apply_position(PickerApp *p) {
 }
 
 static void picker_rebuild_filtered(PickerApp *p, const char *query) {
+    g_free(p->active_query);
+    p->active_query = g_strdup(query ? query : "");
     g_ptr_array_set_size(p->filtered, 0);
 
     for (guint i = 0; i < p->entries->len; i++) {
@@ -407,7 +580,7 @@ static void picker_rebuild_filtered(PickerApp *p, const char *query) {
 
         PickerItem *it = g_new0(PickerItem, 1);
         it->entry    = e;
-        it->preview  = make_single_line(e->text, 82);
+        it->preview  = make_preview_for_query(e->text, p->active_query, 82);
         it->time_str = format_entry_time(e->ts);
         g_ptr_array_add(p->filtered, it);
     }
@@ -885,6 +1058,7 @@ char *vox_picker_select(
         p.tick_id = 0;
     }
     g_clear_pointer(&p.filtered, g_ptr_array_unref);
+    g_clear_pointer(&p.active_query, g_free);
     g_clear_pointer(&p.font_desc, pango_font_description_free);
     g_clear_pointer(&p.mist_surf, cairo_surface_destroy);
     g_clear_object(&p.css_provider);
