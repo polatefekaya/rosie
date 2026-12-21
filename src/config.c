@@ -18,6 +18,9 @@
 #ifndef VOXGLOW_DEFAULT_LLM_MODEL
 #define VOXGLOW_DEFAULT_LLM_MODEL "gemma4:e2b"
 #endif
+#ifndef VOXGLOW_DEFAULT_PREVIEW_MODEL
+#define VOXGLOW_DEFAULT_PREVIEW_MODEL "small"
+#endif
 
 static const char *const kPositionNames[] = {
     [VOX_POS_BOTTOM_CENTER] = "bottom-center",
@@ -260,6 +263,21 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         }
     }
 
+    if (g_strcmp0(section, "preview") == 0) {
+        if (g_strcmp0(key, "enabled") == 0) {
+            cfg->preview_enabled = (g_ascii_strcasecmp(val, "true") == 0);
+        } else if (g_strcmp0(key, "model") == 0) {
+            g_free(cfg->preview_model);
+            cfg->preview_model = unquote_string(val);
+        } else if (g_strcmp0(key, "interval_ms") == 0) {
+            cfg->preview_interval_ms = CLAMP((int)strtol(val, NULL, 10), 250, 3000);
+        } else if (g_strcmp0(key, "threads") == 0) {
+            cfg->preview_threads = CLAMP((int)strtol(val, NULL, 10), 0, 32);
+        } else if (g_strcmp0(key, "use_gpu") == 0) {
+            cfg->preview_use_gpu = (g_ascii_strcasecmp(val, "true") == 0);
+        }
+    }
+
     if (g_strcmp0(section, "snippets") == 0) {
         g_autofree char *raw_key = unquote_string(key);
         char *norm_key = normalize_trigger(raw_key);
@@ -281,6 +299,7 @@ void vox_config_clear(VoxConfig *cfg) {
     cfg->custom_color_count = 0;
     g_clear_pointer(&cfg->llm_url, g_free);
     g_clear_pointer(&cfg->llm_model, g_free);
+    g_clear_pointer(&cfg->preview_model, g_free);
     g_clear_pointer(&cfg->vocabulary, g_ptr_array_unref);
     g_clear_pointer(&cfg->snippets, g_hash_table_unref);
 }
@@ -306,6 +325,11 @@ void vox_config_load(
         .llm_model            = g_strdup(VOXGLOW_DEFAULT_LLM_MODEL),
         .llm_timeout_ms       = 15000,
         .llm_disable_thinking = true,
+        .preview_enabled      = true,
+        .preview_model        = g_strdup(VOXGLOW_DEFAULT_PREVIEW_MODEL),
+        .preview_interval_ms  = 550,
+        .preview_threads      = 0,
+        .preview_use_gpu      = true,
         .vocabulary           = g_ptr_array_new_with_free_func(g_free),
         .snippets             = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),
     };
@@ -377,6 +401,18 @@ void vox_config_load(
     const char *env_dt = g_getenv("VOXGLOW_DOUBLE_TAP_MS");
     if (env_dt && *env_dt) {
         cfg->double_tap_ms = CLAMP((int)strtol(env_dt, NULL, 10), 150, 900);
+    }
+
+    const char *env_prev_model = g_getenv("VOXGLOW_PREVIEW_MODEL");
+    if (env_prev_model && *env_prev_model) {
+        g_free(cfg->preview_model);
+        cfg->preview_model = g_strdup(env_prev_model);
+    }
+
+    const char *env_prev_en = g_getenv("VOXGLOW_PREVIEW_ENABLED");
+    if (env_prev_en && *env_prev_en) {
+        cfg->preview_enabled = (g_ascii_strcasecmp(env_prev_en, "true") == 0 ||
+                                strcmp(env_prev_en, "1") == 0);
     }
 
     /* Explicit CLI flag overrides win last */

@@ -2,9 +2,11 @@
 #include "commands.h"
 
 #include "asr/asr.h"
+#include "audio/audio.h"
 #include "compositor/compositor.h"
 #include "config.h"
 #include "llm/llm.h"
+#include "preview/preview.h"
 #include "state.h"
 
 #include <glib.h>
@@ -48,6 +50,14 @@ static char *read_wayland_selection(void) {
     return NULL;
 }
 
+/* Stream cleaned LLM tokens atomically to stream_text.txt so the HUD displays them live. */
+static void on_llm_stream_token(const char *partial_text, void *userdata) {
+    const VoxPaths *paths = (const VoxPaths *)userdata;
+    if (paths && partial_text && *partial_text) {
+        vox_write_atomic(paths->stream_text, partial_text);
+    }
+}
+
 int vox_cmd_postprocess(const char *config_path) {
     VoxPaths paths = {0};
     VoxConfig cfg = {0};
@@ -56,10 +66,11 @@ int vox_cmd_postprocess(const char *config_path) {
     vox_config_load(&cfg, cfg_file, NULL, NULL);
 
     g_autofree char *raw = read_all_stdin();
-    g_unlink(paths.live_preview);
 
     /* If paused via double-tap Right Ctrl, buffer this segment and skip pasting for now. */
     if (vox_is_paused(&paths)) {
+        g_unlink(paths.live_preview);
+        g_unlink(paths.stream_text);
         if (raw && *raw) {
             vox_append_pause_buffer(&paths, raw);
         }
@@ -83,6 +94,8 @@ int vox_cmd_postprocess(const char *config_path) {
 
     if (!full_input || !*full_input) {
         g_unlink(paths.edit_selection);
+        g_unlink(paths.live_preview);
+        g_unlink(paths.stream_text);
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 0;
@@ -105,7 +118,9 @@ int vox_cmd_postprocess(const char *config_path) {
     const char *hist_tag = wctx.profile;
 
     if (selection) {
-        llm_out = vox_llm_backend()->transform(&cfg, selection, full_input, wctx.profile);
+        llm_out = vox_llm_backend()->transform(
+            &cfg, selection, full_input, wctx.profile, on_llm_stream_token, &paths
+        );
         final_text = (llm_out && *llm_out) ? llm_out : selection;
         hist_tag = "edit";
     } else {
@@ -115,14 +130,18 @@ int vox_cmd_postprocess(const char *config_path) {
             final_text = snippet;
             hist_tag = "snippet";
         } else {
-            /* 3. Faithful LLM copy-editing (never translates or paraphrases). */
-            llm_out = vox_llm_backend()->cleanup(&cfg, full_input, wctx.profile);
+            /* 3. Faithful LLM copy-editing streaming tokens live into the HUD. */
+            llm_out = vox_llm_backend()->cleanup(
+                &cfg, full_input, wctx.profile, on_llm_stream_token, &paths
+            );
             final_text = (llm_out && *llm_out) ? llm_out : full_input;
         }
     }
 
     vox_write_atomic(paths.last_text, final_text);
     vox_history_append(&paths, final_text, hist_tag);
+    g_unlink(paths.live_preview);
+    g_unlink(paths.stream_text);
     fputs(final_text, stdout);
     fflush(stdout);
 
@@ -143,6 +162,7 @@ int vox_cmd_edit(const char *config_path, const char *action) {
     if (g_strcmp0(act, "cancel") == 0) {
         g_unlink(paths.edit_selection);
         g_unlink(paths.live_preview);
+        g_unlink(paths.stream_text);
         asr->cancel_recording();
         vox_compositor_reset_submap();
         vox_paths_clear(&paths);
@@ -253,10 +273,14 @@ int vox_cmd_pause(const char *config_path, const char *action) {
                 if (cfg.app_aware) vox_compositor_query_active(&wctx);
                 else               wctx.profile = "prose";
                 const char *snip = vox_config_match_snippet(&cfg, buf);
-                g_autofree char *cleaned = snip ? NULL : vox_llm_backend()->cleanup(&cfg, buf, wctx.profile);
+                g_autofree char *cleaned = snip ? NULL : vox_llm_backend()->cleanup(
+                    &cfg, buf, wctx.profile, on_llm_stream_token, &paths
+                );
                 const char *final_text = snip ? snip : ((cleaned && *cleaned) ? cleaned : buf);
                 vox_write_atomic(paths.last_text, final_text);
                 vox_history_append(&paths, final_text, snip ? "snippet" : wctx.profile);
+                g_unlink(paths.live_preview);
+                g_unlink(paths.stream_text);
                 paste_text_via_wayland(final_text);
                 vox_compositor_clear(&wctx);
             }
@@ -273,6 +297,7 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         g_unlink(paths.tap_timestamp);
         g_unlink(paths.edit_selection);
         g_unlink(paths.live_preview);
+        g_unlink(paths.stream_text);
         asr->cancel_recording();
         vox_compositor_reset_submap();
     } else {
@@ -348,7 +373,11 @@ int vox_cmd_doctor(const char *config_path) {
 
     printf("voxglow doctor (C17 native)\n");
     printf("===========================\n");
-    printf("  Build backends : ASR=%s | LLM=%s\n", vox_asr_backend()->name, vox_llm_backend()->name);
+    printf("  Build backends : ASR=%s | LLM=%s | AUDIO=%s | PREVIEW=%s\n",
+           vox_asr_backend()->name,
+           vox_llm_backend()->name,
+           vox_audio_backend()->name,
+           vox_preview_backend()->name);
     printf("  Compositor     : %s\n", vox_compositor_name());
     printf("  Config file    : %s (%s)\n", cfg_file,
            g_file_test(cfg_file, G_FILE_TEST_EXISTS) ? "loaded" : "using defaults");
@@ -367,6 +396,10 @@ int vox_cmd_doctor(const char *config_path) {
     detail[0] = '\0';
     bool llm_ok = vox_llm_backend()->check_health(&cfg, detail, sizeof(detail));
     printf("  [%s] LLM        : %s\n", llm_ok ? "OK" : "FAIL", detail);
+
+    detail[0] = '\0';
+    bool prev_ok = vox_preview_backend()->check_health(&cfg, detail, sizeof(detail));
+    printf("  [%s] Preview    : %s\n", prev_ok ? "OK" : "WARN", detail);
 
     g_autofree char *wtype   = g_find_program_in_path("wtype");
     g_autofree char *wlcopy  = g_find_program_in_path("wl-copy");
@@ -411,6 +444,12 @@ int vox_cmd_init(const char *config_path) {
             "disable_thinking = true\n"
             "app_aware = true\n"
             "vocabulary = [\"voxglow\", \"Voxtype\", \"Hyprland\", \"CachyOS\", \"Wayland\", \"Matugen\", \"Ollama\"]\n\n"
+            "[preview]\n"
+            "# Real-time live words while speaking (set model = \"tiny\"/\"base\"/\"small\" or enabled = false on low-spec hardware)\n"
+            "enabled = true\n"
+            "model = \"" VOXGLOW_DEFAULT_PREVIEW_MODEL "\"\n"
+            "interval_ms = 550\n"
+            "use_gpu = true\n\n"
             "[snippets]\n"
             "# Instant 0ms voice macros (case-insensitive, ignores trailing punctuation)\n"
             "# \"my github\" = \"https://github.com/yourname\"\n";

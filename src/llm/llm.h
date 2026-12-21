@@ -7,22 +7,34 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+/* Optional streaming callback invoked with cleaned cumulative text as LLM tokens arrive. */
+typedef void (*VoxLlmStreamCb)(const char *partial_text, void *userdata);
+
 typedef struct {
     const char *name;
 
     /* Faithfully clean raw_text using cfg + active app_profile ("code"|"terminal"|"chat"|"prose").
+     * When on_partial != NULL, streams tokens live as they arrive.
      * Never translates or paraphrases. Returns heap string (g_free()), or NULL on failure.
      */
-    char *(*cleanup)(const VoxConfig *cfg, const char *raw_text, const char *app_profile);
+    char *(*cleanup)(
+        const VoxConfig *cfg,
+        const char      *raw_text,
+        const char      *app_profile,
+        VoxLlmStreamCb   on_partial,
+        void            *userdata
+    );
 
     /* Voice Edit: apply a spoken instruction to highlighted selection text.
-     * Returns heap string (g_free()), or NULL on failure.
+     * When on_partial != NULL, streams transformed tokens live as they arrive.
      */
     char *(*transform)(
         const VoxConfig *cfg,
         const char      *selection,
         const char      *instruction,
-        const char      *app_profile
+        const char      *app_profile,
+        VoxLlmStreamCb   on_partial,
+        void            *userdata
     );
 
     /* Fire-and-forget async warm-up ping when recording starts so the model is hot in VRAM

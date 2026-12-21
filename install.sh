@@ -27,13 +27,13 @@ done
 
 detect_distro_cmd() {
     if command -v pacman >/dev/null 2>&1; then
-        echo "sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl wtype wl-clipboard"
+        echo "sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl pipewire whisper-cpp wtype wl-clipboard"
     elif command -v dnf >/dev/null 2>&1; then
-        echo "sudo dnf install -y gcc make pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel json-glib-devel libcurl-devel wtype wl-clipboard"
+        echo "sudo dnf install -y gcc make pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel json-glib-devel libcurl-devel pipewire-devel wtype wl-clipboard"
     elif command -v apt-get >/dev/null 2>&1; then
-        echo "sudo apt-get update && sudo apt-get install -y build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev libjson-glib-dev libcurl4-openssl-dev wtype wl-clipboard"
+        echo "sudo apt-get update && sudo apt-get install -y build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev libjson-glib-dev libcurl4-openssl-dev libpipewire-0.3-dev wtype wl-clipboard"
     elif command -v zypper >/dev/null 2>&1; then
-        echo "sudo zypper install -y gcc make pkg-config gtk4-devel gtk4-layer-shell-devel json-glib-devel libcurl-devel wtype wl-clipboard"
+        echo "sudo zypper install -y gcc make pkg-config gtk4-devel gtk4-layer-shell-devel json-glib-devel libcurl-devel pipewire-devel wtype wl-clipboard"
     else
         echo ""
     fi
@@ -44,6 +44,14 @@ check_deps() {
     local pkgs=(gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0)
     if [[ ! " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=none" ]]; then
         pkgs+=(libcurl)
+    fi
+    if [[ " ${MAKE_ARGS[*]} " =~ "AUDIO_BACKEND=pulse" ]]; then
+        pkgs+=(libpulse-simple)
+    elif [[ ! " ${MAKE_ARGS[*]} " =~ "AUDIO_BACKEND=none" ]]; then
+        pkgs+=(libpipewire-0.3)
+    fi
+    if [[ ! " ${MAKE_ARGS[*]} " =~ "PREVIEW_BACKEND=none" ]]; then
+        pkgs+=(whisper)
     fi
 
     if ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then

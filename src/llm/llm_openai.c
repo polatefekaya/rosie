@@ -4,7 +4,8 @@
  * Key design choices:
  *  - Uses temperature=0.0 and explicit <transcript>...</transcript> delimiters so small
  *    local models never paraphrase, translate, alter technical terms, or answer spoken questions.
- *  - Supports Voice Edit (`transform`) for editing highlighted Wayland selections by voice.
+ *  - Supports Server-Sent Events (`stream: true`) so cleaned tokens stream live into the HUD.
+ *  - Supports Voice Edit (`transform`) and fire-and-forget async `warmup` on record start.
  */
 #include "llm.h"
 
@@ -61,19 +62,11 @@ char *vox_llm_build_prompt(const VoxConfig *cfg, const char *app_profile) {
     return g_string_free(g_steal_pointer(&s), FALSE);
 }
 
-static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
-    GString *buf = (GString *)userdata;
-    size_t total = size * nmemb;
-    g_string_append_len(buf, ptr, (gssize)total);
-    return total;
-}
-
 /* Strip accidental <think>...</think> blocks or wrapping <transcript> tags if a model emits them. */
 static char *sanitize_llm_output(const char *content) {
     if (!content) return NULL;
     char *out = g_strdup(content);
 
-    /* Remove any <think>...</think> reasoning blocks cleanly in-place. */
     for (;;) {
         char *open = strstr(out, "<think>");
         if (!open) break;
@@ -82,7 +75,7 @@ static char *sanitize_llm_output(const char *content) {
             close += 8;
             memmove(open, close, strlen(close) + 1);
         } else {
-            /* Unclosed <think> tag: discard trailing incomplete reasoning. */
+            /* Unclosed <think> tag: hide incomplete reasoning from the user. */
             *open = '\0';
             break;
         }
@@ -110,21 +103,100 @@ static char *sanitize_llm_output(const char *content) {
     return out;
 }
 
-/* Shared OpenAI-compatible HTTP POST helper used by both cleanup() and transform(). */
+static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    GString *buf = (GString *)userdata;
+    size_t total = size * nmemb;
+    g_string_append_len(buf, ptr, (gssize)total);
+    return total;
+}
+
+typedef struct {
+    GString       *line_buf;
+    GString       *accum;
+    VoxLlmStreamCb on_partial;
+    void          *userdata;
+    int64_t        last_emit_us;
+} SseContext;
+
+static void sse_handle_line(SseContext *ctx, const char *line) {
+    if (!g_str_has_prefix(line, "data:")) return;
+    const char *json_str = line + 5;
+    while (*json_str == ' ' || *json_str == '\t') json_str++;
+    if (*json_str == '\0' || strcmp(json_str, "[DONE]") == 0) return;
+
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, json_str, -1, NULL)) return;
+    JsonNode *root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return;
+
+    JsonObject *obj = json_node_get_object(root);
+    if (!json_object_has_member(obj, "choices")) return;
+    JsonArray *choices = json_object_get_array_member(obj, "choices");
+    if (!choices || json_array_get_length(choices) == 0) return;
+
+    JsonObject *first = json_array_get_object_element(choices, 0);
+    if (!first || !json_object_has_member(first, "delta")) return;
+    JsonObject *delta = json_object_get_object_member(first, "delta");
+    if (!delta || !json_object_has_member(delta, "content")) return;
+
+    JsonNode *cnode = json_object_get_member(delta, "content");
+    if (!cnode || JSON_NODE_HOLDS_NULL(cnode)) return;
+    const char *chunk = json_node_get_string(cnode);
+    if (!chunk || !*chunk) return;
+
+    g_string_append(ctx->accum, chunk);
+
+    /* Throttle HUD updates to ~25ms so fast 100+ tok/s streams stay smooth without thrashing disk. */
+    int64_t now = g_get_monotonic_time();
+    if (ctx->on_partial && (now - ctx->last_emit_us) >= 25000LL) {
+        g_autofree char *clean = sanitize_llm_output(ctx->accum->str);
+        if (clean && *clean) {
+            ctx->on_partial(clean, ctx->userdata);
+            ctx->last_emit_us = now;
+        }
+    }
+}
+
+static size_t curl_sse_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    SseContext *ctx = (SseContext *)userdata;
+    size_t total = size * nmemb;
+    g_string_append_len(ctx->line_buf, ptr, (gssize)total);
+
+    for (;;) {
+        char *nl = strchr(ctx->line_buf->str, '\n');
+        if (!nl) break;
+        size_t len = (size_t)(nl - ctx->line_buf->str);
+        g_autofree char *line = g_strndup(ctx->line_buf->str, len);
+        g_string_erase(ctx->line_buf, 0, (gssize)(len + 1));
+        g_strstrip(line);
+        if (*line) sse_handle_line(ctx, line);
+    }
+    return total;
+}
+
+/* Shared OpenAI-compatible HTTP POST helper supporting both SSE streaming and batch JSON. */
 static char *openai_chat_request(
     const VoxConfig *cfg,
     const char      *system_prompt,
     const char      *user_content,
-    double           temperature
+    double           temperature,
+    VoxLlmStreamCb   on_partial,
+    void            *userdata
 ) {
     if (!cfg || !cfg->llm_url || !cfg->llm_model || !system_prompt || !user_content) {
         return NULL;
     }
 
+    bool use_stream = (on_partial != NULL);
+
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "model");
     json_builder_add_string_value(b, cfg->llm_model);
+    if (use_stream) {
+        json_builder_set_member_name(b, "stream");
+        json_builder_add_boolean_value(b, TRUE);
+    }
     if (cfg->llm_disable_thinking) {
         json_builder_set_member_name(b, "reasoning_effort");
         json_builder_add_string_value(b, "none");
@@ -159,16 +231,51 @@ static char *openai_chat_request(
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
 
-    g_autoptr(GString) response = g_string_new(NULL);
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
-
     curl_easy_setopt(curl, CURLOPT_URL, cfg->llm_url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, response);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)cfg->llm_timeout_ms);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    if (use_stream) {
+        SseContext sctx = {
+            .line_buf     = g_string_new(NULL),
+            .accum        = g_string_new(NULL),
+            .on_partial   = on_partial,
+            .userdata     = userdata,
+            .last_emit_us = 0,
+        };
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_sse_write_cb);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sctx);
+
+        CURLcode rc = curl_easy_perform(curl);
+        long http_code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+        curl_slist_free_all(headers);
+        curl_easy_cleanup(curl);
+
+        /* Flush any trailing line without newline. */
+        if (sctx.line_buf->len > 0) {
+            g_strstrip(sctx.line_buf->str);
+            sse_handle_line(&sctx, sctx.line_buf->str);
+        }
+
+        char *final_out = NULL;
+        if (rc == CURLE_OK && http_code >= 200 && http_code < 300 && sctx.accum->len > 0) {
+            final_out = sanitize_llm_output(sctx.accum->str);
+            if (final_out && on_partial) {
+                on_partial(final_out, userdata);
+            }
+        }
+        g_string_free(sctx.line_buf, TRUE);
+        g_string_free(sctx.accum, TRUE);
+        return final_out;
+    }
+
+    g_autoptr(GString) response = g_string_new(NULL);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, response);
 
     CURLcode rc = curl_easy_perform(curl);
     long http_code = 0;
@@ -201,7 +308,13 @@ static char *openai_chat_request(
     return sanitize_llm_output(json_object_get_string_member(msg, "content"));
 }
 
-static char *openai_cleanup(const VoxConfig *cfg, const char *raw_text, const char *app_profile) {
+static char *openai_cleanup(
+    const VoxConfig *cfg,
+    const char      *raw_text,
+    const char      *app_profile,
+    VoxLlmStreamCb   on_partial,
+    void            *userdata
+) {
     if (!cfg || !raw_text || !*raw_text) return NULL;
     if (cfg->cleanup_mode == VOX_CLEANUP_OFF) {
         char *copy = g_strdup(raw_text);
@@ -211,14 +324,16 @@ static char *openai_cleanup(const VoxConfig *cfg, const char *raw_text, const ch
 
     g_autofree char *prompt  = vox_llm_build_prompt(cfg, app_profile);
     g_autofree char *wrapped = g_strdup_printf("<transcript>\n%s\n</transcript>", raw_text);
-    return openai_chat_request(cfg, prompt, wrapped, 0.0);
+    return openai_chat_request(cfg, prompt, wrapped, 0.0, on_partial, userdata);
 }
 
 static char *openai_transform(
     const VoxConfig *cfg,
     const char      *selection,
     const char      *instruction,
-    const char      *app_profile
+    const char      *app_profile,
+    VoxLlmStreamCb   on_partial,
+    void            *userdata
 ) {
     if (!cfg || !selection || !*selection || !instruction || !*instruction) return NULL;
 
@@ -236,7 +351,7 @@ static char *openai_transform(
         instruction,
         selection
     );
-    return openai_chat_request(cfg, sys->str, user, 0.1);
+    return openai_chat_request(cfg, sys->str, user, 0.1, on_partial, userdata);
 }
 
 typedef struct {
@@ -258,10 +373,6 @@ static size_t curl_discard_cb(char *ptr, size_t size, size_t nmemb, void *userda
     return size * nmemb;
 }
 
-/* Worker thread: pre-loads the model into GPU VRAM while the user is speaking.
- * For Ollama endpoints, uses `/api/generate` with an empty prompt (0 tokens generated,
- * just loads weights & refreshes keep_alive). Falls back cleanly if not Ollama.
- */
 static void warmup_thread_func(GTask *task, gpointer src, gpointer task_data, GCancellable *canc) {
     (void)task;
     (void)src;
@@ -269,7 +380,6 @@ static void warmup_thread_func(GTask *task, gpointer src, gpointer task_data, GC
     const WarmupTaskData *d = (const WarmupTaskData *)task_data;
     if (!d || !d->url || !d->model) return;
 
-    /* Derive Ollama's `/api/generate` URL if configured URL ends in `/v1/chat/completions`. */
     const char *v1_suffix = strstr(d->url, "/v1/chat/completions");
     g_autofree char *target_url = NULL;
     g_autofree char *payload    = NULL;
@@ -347,7 +457,9 @@ static bool openai_check_health(const VoxConfig *cfg, char *detail_out, size_t d
     g_autofree char *out = openai_cleanup(
         cfg,
         "uhh tell him I'll push the PR at 5 wait no actually 6:30",
-        "prose"
+        "prose",
+        NULL,
+        NULL
     );
     double ms = (double)(g_get_monotonic_time() - t0) / 1000.0;
     if (!out) {

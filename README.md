@@ -16,9 +16,11 @@ A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation comp
 - **9 anchorable positions & 5 curated palettes (max 3 colors):**
   - Stick the HUD to `bottom-center`, `bottom-left`, `bottom-right`, `top-center`, `top-left`, `top-right`, `center-left`, `center-right`, or `center` — with automatic edge-aware glow direction.
   - Palettes: `gemini` *(default)*, `matugen`, `aurora`, `sunset`, or `custom` (up to 3 hex colors). Changes in `~/.config/voxglow/config.toml` hot-reload live.
-- **Real-time waveform & smooth state transitions:**
-  - Reads binary audio frames directly from Voxtype's `audio.sock` Unix socket at 60 FPS with damped spring physics (26 crisp rounded bars + smooth level bar — no extra PipeWire stream).
-  - Clear visual states for **Recording** (voice-reactive pulse, left-aligned timer, live waveform, quiet `F12` chip), **Paused**, **Transcribing** (flowing multi-hue wash + morphing Material 3 shape loader), **Delivered** (cleaned transcript card with wavy auto-hide track), and **Notices** (routes Voxtype warnings/limits out of your notification corner into the HUD).
+- **Real-time waveform, live captions & token-by-token polishing:**
+  - Reads binary audio frames directly from Voxtype's `audio.sock` Unix socket at 60 FPS with damped spring physics (26 crisp rounded bars + smooth level bar).
+  - **Live preview while speaking (`PREVIEW_BACKEND=whispercpp`):** Passively taps your mic via pluggable `AUDIO_BACKEND=pipewire|pulse|none` to display live partial words directly under the waveform while Voxtype records `large-v3-turbo` in parallel. Choose `model = "small"`, `"base"`, `"tiny"`, or `enabled = false` in `config.toml` to match your hardware.
+  - **Zero-flicker LLM token streaming (`stream: true` SSE):** When you stop speaking, the live preview stays calmly visible until the very first cleaned `gemma4:e2b` token streams in, smoothly polishing your text token by token right inside the pill before pasting.
+  - Clear visual states for **Recording**, **Paused**, **Transcribing / Polishing**, **Delivered**, and **Notices** (routes Voxtype warnings/limits out of your notification corner into the HUD).
 - **Pause & resume mid-thought:**
   - Rapidly double-tap `Right Ctrl` while recording to pause without burning your recording timer; double-tap `Right Ctrl` again to resume. `voxglow` buffers segments in RAM and stitches everything into one unified LLM cleanup pass at the end.
 - **Voice Edit (Transform Selection):**
@@ -137,10 +139,13 @@ Available options in [`build.conf`](build.conf):
 | :--- | :--- | :--- |
 | `ASR_BACKEND` | `voxtype`, `stdin` | `voxtype` |
 | `LLM_BACKEND` | `openai`, `none` *(drops `libcurl`)* | `openai` |
+| `AUDIO_BACKEND` | `pipewire`, `pulse`, `none` | `pipewire` |
+| `PREVIEW_BACKEND` | `whispercpp`, `none` *(drops `libwhisper`)* | `whispercpp` |
 | `ENABLE_HYPRLAND` / `ENABLE_SWAY` / `ENABLE_NIRI` | `1`, `0` | `1` |
 | `DEFAULT_POSITION` | Any of the 9 positions | `bottom-center` |
 | `DEFAULT_PALETTE` | `gemini`, `matugen`, `aurora`, `sunset`, `custom` | `gemini` |
 | `DEFAULT_LLM_URL` / `DEFAULT_LLM_MODEL` | Endpoint URL / model string | Ollama `gemma4:e2b` |
+| `DEFAULT_PREVIEW_MODEL` | `tiny`, `base`, `small`, or `.bin` path | `small` |
 | `BUILD_PROFILE` | `release` (`-O2 -flto`), `debug` (ASan + UBSan) | `release` |
 
 ## Runtime Configuration (`~/.config/voxglow/config.toml`)

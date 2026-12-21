@@ -21,7 +21,8 @@ typedef struct {
     char *tap_timestamp;
     char *history_file;
     char *edit_selection; /* Highlighted Wayland text captured by `voxglow edit` */
-    char *live_preview;   /* Optional partial live transcript stream watched by HUD */
+    char *live_preview;   /* Real-time partial speech preview while recording */
+    char *stream_text;    /* Token-by-token cleaned LLM output streamed during post-process */
 } VoxPaths;
 
 /* Populate all runtime paths and ensure the runtime directory exists. */

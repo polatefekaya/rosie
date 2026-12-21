@@ -1,9 +1,11 @@
 /* voxglow — Thin CLI entrypoint dispatching to HUD daemon or utility subcommands. */
 #include "asr/asr.h"
+#include "audio/audio.h"
 #include "cli/commands.h"
 #include "config.h"
 #include "hud.h"
 #include "llm/llm.h"
+#include "preview/preview.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -11,7 +13,7 @@
 static void print_help(void) {
     printf(
         "voxglow — Native C17 ambient-glow Wayland HUD & local dictation companion\n"
-        "Compiled backends: ASR=%s | LLM=%s\n\n"
+        "Compiled backends: ASR=%s | LLM=%s | AUDIO=%s | PREVIEW=%s\n\n"
         "Usage: voxglow [SUBCOMMAND] [OPTIONS]\n\n"
         "Subcommands:\n"
         "  daemon                  Run the floating Wayland overlay HUD (default)\n"
@@ -31,7 +33,9 @@ static void print_help(void) {
         "  --palette <name>        gemini | matugen | aurora | sunset | custom\n"
         "  -h, --help              Show this help\n",
         vox_asr_backend()->name,
-        vox_llm_backend()->name
+        vox_llm_backend()->name,
+        vox_audio_backend()->name,
+        vox_preview_backend()->name
     );
 }
 

@@ -63,6 +63,13 @@ typedef struct {
     int            llm_timeout_ms;
     bool           llm_disable_thinking;
 
+    /* Real-time live caption preview settings ([preview] in config.toml). */
+    bool           preview_enabled;
+    char          *preview_model;       /* "tiny", "base", "small", or full path to .bin */
+    int            preview_interval_ms; /* rolling inference cadence while speaking */
+    int            preview_threads;     /* 0 = auto */
+    bool           preview_use_gpu;
+
     /* Personal terms (project names, libraries, bilingual words) fed to LLM cleanup. */
     GPtrArray     *vocabulary; /* owns heap char* entries */
 

@@ -52,6 +52,15 @@ app_aware = true
 # Custom spelling/casing hints preserved during LLM cleanup (e.g. project names, people, jargon)
 vocabulary = ["voxglow", "Voxtype", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama", "C17"]
 
+[preview]
+# Real-time live caption preview while speaking (passively taps mic alongside Voxtype)
+# Pick "small" (best multilingual/Turkish), "base" (142 MB), "tiny" (75 MB), a full .bin path,
+# or set enabled = false on low-spec hardware.
+enabled = true
+model = "small"
+interval_ms = 550
+use_gpu = true
+
 [snippets]
 # Deterministic 0ms voice macros checked before hitting the LLM
 # "my github" = "https://github.com/yourname"

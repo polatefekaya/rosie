@@ -11,6 +11,7 @@
 #include "config.h"
 #include "llm/llm.h"
 #include "physics.h"
+#include "preview/preview.h"
 #include "render.h"
 #include "state.h"
 #include "theme.h"
@@ -19,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
+#include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <gtk4-layer-shell.h>
 #include <json-glib/json-glib.h>
@@ -67,7 +69,8 @@ typedef struct {
     GtkWidget      *progress_area;
 
     /* Event sources (all cleaned up on exit; tick_id == 0 when idle -> 0% CPU!) */
-    GFileMonitor *dir_monitor;
+    VoxPreviewEngine *preview;
+    GFileMonitor     *dir_monitor;
     GIOChannel   *audio_chan;
     guint         audio_watch_id;
     guint         audio_reconnect_id;
@@ -79,6 +82,8 @@ typedef struct {
     VoxAsrState    asr_state;
     VoxDisplayMode mode;
     bool           edit_mode;
+    bool           has_live_text;
+    bool           streaming_llm;
     int64_t        mode_started_us;
     int64_t        record_started_us;
     double         accumulated_secs;
@@ -115,6 +120,21 @@ static void hud_apply_click_through(GtkWidget *win, gpointer userdata) {
     cairo_region_t *empty = cairo_region_create();
     gdk_surface_set_input_region(surface, empty);
     cairo_region_destroy(empty);
+}
+
+static void hud_set_msg_style(HudApp *h, const char *cls, bool visible) {
+    gtk_widget_remove_css_class(h->msg_label, "preview-live");
+    gtk_widget_remove_css_class(h->msg_label, "preview-settling");
+    gtk_widget_remove_css_class(h->msg_label, "preview-streaming");
+    if (cls) {
+        gtk_widget_add_css_class(h->msg_label, cls);
+    }
+    gtk_widget_set_visible(h->msg_label, visible);
+    if (visible) {
+        gtk_widget_add_css_class(h->shell, "has-text");
+    } else {
+        gtk_widget_remove_css_class(h->shell, "has-text");
+    }
 }
 
 static void hud_set_mode_css(HudApp *h, VoxDisplayMode mode) {
@@ -362,6 +382,11 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             h->last_warmup_us = now;
             vox_llm_backend()->warmup(&h->cfg);
         }
+        g_unlink(h->paths.live_preview);
+        g_unlink(h->paths.stream_text);
+        h->has_live_text = false;
+        h->streaming_llm = false;
+
         g_autofree char *pbuf = vox_read_trimmed(h->paths.pause_buffer);
         if (h->mode != VOX_MODE_PAUSED && !pbuf) {
             h->accumulated_secs = 0.0;
@@ -397,12 +422,21 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         gtk_widget_set_visible(h->vol_area, TRUE);
         gtk_label_set_text(GTK_LABEL(h->chip_label), "F12");
         gtk_widget_set_visible(h->chip_label, TRUE);
-        gtk_widget_set_visible(h->msg_label, FALSE);
+        hud_set_msg_style(h, NULL, false);
         gtk_widget_set_visible(h->warn_label, FALSE);
         gtk_widget_set_visible(h->progress_area, FALSE);
         hud_show_window(h);
 
+        /* Start passive live-caption preview tap (PipeWire/Pulse -> whisper.cpp) if enabled. */
+        if (!h->preview_mode && h->preview) {
+            vox_preview_backend()->start(h->preview, &h->cfg, &h->paths);
+        }
+
     } else if (next == VOX_ASR_TRANSCRIBING) {
+        /* Release mic immediately, keeping the last live preview visible until LLM tokens stream! */
+        if (h->preview) {
+            vox_preview_backend()->stop(h->preview);
+        }
         if (vox_is_paused(&h->paths)) {
             hud_enter_paused(h);
             return;
@@ -410,6 +444,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->mode = VOX_MODE_TRANSCRIBING;
         h->mode_started_us = now;
         h->auto_hide_secs = 0.0;
+        h->streaming_llm = false;
         hud_set_mode_css(h, VOX_MODE_TRANSCRIBING);
         gtk_widget_set_visible(h->timer_label, FALSE);
         gtk_label_set_text(GTK_LABEL(h->status_label), h->edit_mode ? "Editing" : "Transcribing");
@@ -417,17 +452,34 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         gtk_widget_set_visible(h->wave_area, TRUE);
         gtk_widget_set_visible(h->vol_area, FALSE);
         gtk_widget_set_visible(h->chip_label, FALSE);
-        gtk_widget_set_visible(h->msg_label, FALSE);
+        /* Zero-flicker handoff: keep last live preview subtly dimmed until 1st LLM token arrives. */
+        if (h->has_live_text) {
+            hud_set_msg_style(h, "preview-settling", true);
+        } else {
+            g_autofree char *live = vox_read_trimmed(h->paths.live_preview);
+            if (live) {
+                gtk_label_set_text(GTK_LABEL(h->msg_label), live);
+                h->has_live_text = true;
+                hud_set_msg_style(h, "preview-settling", true);
+            } else {
+                hud_set_msg_style(h, NULL, false);
+            }
+        }
         gtk_widget_set_visible(h->progress_area, FALSE);
         hud_show_window(h);
 
     } else if (next == VOX_ASR_IDLE) {
+        if (h->preview) {
+            vox_preview_backend()->stop(h->preview);
+        }
         if (vox_is_paused(&h->paths)) {
             hud_enter_paused(h);
             return;
         }
         bool was_edit = h->edit_mode;
         h->edit_mode = false;
+        h->has_live_text = false;
+        h->streaming_llm = false;
         h->accumulated_secs = 0.0;
         if (prev == VOX_ASR_TRANSCRIBING) {
             int64_t mt = vox_file_mtime_us(h->paths.last_text);
@@ -447,7 +499,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
                 gtk_widget_set_visible(h->chip_label, FALSE);
                 gtk_widget_set_visible(h->warn_label, FALSE);
                 gtk_label_set_text(GTK_LABEL(h->msg_label), text);
-                gtk_widget_set_visible(h->msg_label, TRUE);
+                hud_set_msg_style(h, NULL, true);
                 gtk_widget_set_visible(h->progress_area, TRUE);
                 hud_show_window(h);
             } else if (h->mode != VOX_MODE_WARNING) {
@@ -457,6 +509,9 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             h->target_opacity = 0.0;
         }
     } else {
+        if (h->preview) {
+            vox_preview_backend()->stop(h->preview);
+        }
         h->target_opacity = 0.0;
     }
 }
@@ -500,13 +555,24 @@ static void on_runtime_dir_changed(
             gtk_widget_set_visible(h->msg_label, TRUE);
         }
     } else if (g_strcmp0(name, "live_preview.txt") == 0 && h->mode == VOX_MODE_RECORDING) {
-        /* Render live partial captions smoothly inside the pill whenever updated. */
+        /* Render live partial captions smoothly inside the pill while speaking. */
         g_autofree char *live = vox_read_trimmed(h->paths.live_preview);
         if (live) {
             gtk_label_set_text(GTK_LABEL(h->msg_label), live);
-            gtk_widget_set_visible(h->msg_label, TRUE);
-        } else {
-            gtk_widget_set_visible(h->msg_label, FALSE);
+            h->has_live_text = true;
+            hud_set_msg_style(h, "preview-live", true);
+        }
+    } else if (g_strcmp0(name, "stream_text.txt") == 0 && h->mode == VOX_MODE_TRANSCRIBING) {
+        /* Seamless handoff: replace live preview the instant the 1st LLM token streams in! */
+        g_autofree char *streamed = vox_read_trimmed(h->paths.stream_text);
+        if (streamed) {
+            if (!h->streaming_llm) {
+                h->streaming_llm = true;
+                gtk_label_set_text(GTK_LABEL(h->status_label), h->edit_mode ? "Editing" : "Polishing");
+            }
+            gtk_label_set_text(GTK_LABEL(h->msg_label), streamed);
+            h->has_live_text = true;
+            hud_set_msg_style(h, "preview-streaming", true);
         }
     } else if (g_strcmp0(name, "audio.sock") == 0 && !h->audio_chan) {
         hud_schedule_audio_reconnect(h);
@@ -961,6 +1027,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     h.last_notice_mtime    = vox_file_mtime_us(h.paths.last_notice);
     h.last_pause_buf_mtime = vox_file_mtime_us(h.paths.pause_buffer);
     h.max_duration_secs    = vox_asr_backend()->max_duration_secs();
+    h.preview              = opts->preview_mode ? NULL : vox_preview_backend()->create();
 
     vox_spring_init(&h.opacity_spring, 0.0, 210.0, 24.0);
     vox_spring_init(&h.vol_spring,     0.0, 250.0, 21.0);
@@ -978,6 +1045,10 @@ int vox_hud_run(const VoxHudOptions *opts) {
 
     hud_stop_ticking(&h);
     hud_close_audio_socket(&h);
+    if (h.preview) {
+        vox_preview_backend()->destroy(h.preview);
+        h.preview = NULL;
+    }
     if (h.audio_reconnect_id) g_source_remove(h.audio_reconnect_id);
     if (h.preview_timer_id)   g_source_remove(h.preview_timer_id);
     g_clear_object(&h.dir_monitor);
