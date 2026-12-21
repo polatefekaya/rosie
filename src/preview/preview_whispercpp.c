@@ -25,8 +25,10 @@
 #define PREVIEW_MAX_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 10)
 /* Need at least 0.50s of audio before attempting the first live preview. */
 #define PREVIEW_MIN_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 50 / 100)
-/* Skip inference on near-silent mic noise to save GPU/CPU and prevent hallucinated markers. */
-#define PREVIEW_MIN_RMS       0.008f
+/* Voice-activity thresholds: ignore room/fan noise so Whisper never hallucinates on silence. */
+#define PREVIEW_MIN_RMS       0.015f
+#define PREVIEW_MIN_PEAK      0.055f
+#define PREVIEW_NO_SPEECH_MAX 0.55f
 
 struct VoxPreviewEngine {
     struct whisper_context *ctx;
@@ -47,7 +49,6 @@ struct VoxPreviewEngine {
     /* Per-session snapshot copied from config & paths on start() */
     char                   *model_path;
     char                   *output_path;
-    char                   *initial_prompt;
     int                     interval_ms;
     int                     threads;
     bool                    use_gpu;
@@ -81,17 +82,6 @@ static char *resolve_model_path(const char *spec) {
     return g_build_filename(data_dir, "voxglow", "models", fname, NULL);
 }
 
-/* Build a short vocabulary hint string for Whisper's initial_prompt. */
-static char *build_vocab_prompt(const VoxConfig *cfg) {
-    if (!cfg || !cfg->vocabulary || cfg->vocabulary->len == 0) return NULL;
-    g_autoptr(GString) s = g_string_new(NULL);
-    for (guint i = 0; i < cfg->vocabulary->len; i++) {
-        if (i > 0) g_string_append(s, ", ");
-        g_string_append(s, (const char *)g_ptr_array_index(cfg->vocabulary, i));
-    }
-    return g_string_free(g_steal_pointer(&s), FALSE);
-}
-
 /* Audio capture thread callback: append new samples into the rolling 16s buffer. */
 static void on_audio_samples(const float *samples, size_t count, void *userdata) {
     VoxPreviewEngine *e = (VoxPreviewEngine *)userdata;
@@ -114,24 +104,40 @@ static void on_audio_samples(const float *samples, size_t count, void *userdata)
     g_mutex_unlock(&e->pcm_lock);
 }
 
-static float compute_rms(const float *buf, size_t n) {
-    if (!buf || n == 0) return 0.0f;
-    double sum = 0.0;
-    for (size_t i = 0; i < n; i++) {
-        double v = (double)buf[i];
-        sum += v * v;
+static float compute_audio_stats(const float *buf, size_t n, float *peak_out) {
+    if (!buf || n == 0) {
+        if (peak_out) *peak_out = 0.0f;
+        return 0.0f;
     }
+    double sum = 0.0;
+    float peak = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        float a = fabsf(buf[i]);
+        if (a > peak) peak = a;
+        sum += (double)buf[i] * (double)buf[i];
+    }
+    if (peak_out) *peak_out = peak;
     return (float)sqrt(sum / (double)n);
 }
 
-/* Strip Whisper's bracketed non-speech artifacts like [BLANK_AUDIO], (music), [silence]. */
+/* Strip Whisper's bracketed non-speech artifacts & punctuation-only silence hallucinations. */
 static bool is_noise_segment(const char *s) {
     if (!s || !*s) return true;
-    if ((s[0] == '[' && s[strlen(s) - 1] == ']') ||
-        (s[0] == '(' && s[strlen(s) - 1] == ')')) {
+    size_t len = strlen(s);
+    if ((s[0] == '[' && s[len - 1] == ']') ||
+        (s[0] == '(' && s[len - 1] == ')') ||
+        (s[0] == '*' && s[len - 1] == '*')) {
         return true;
     }
-    return false;
+    /* Reject segments containing zero alphanumeric characters (e.g. "...", "♪", "!"). */
+    bool has_alnum = false;
+    for (const char *p = s; *p; p = g_utf8_next_char(p)) {
+        if (g_unichar_isalnum(g_utf8_get_char(p))) {
+            has_alnum = true;
+            break;
+        }
+    }
+    return !has_alnum;
 }
 
 static void ensure_ggml_loaded(void) {
@@ -229,7 +235,9 @@ static gpointer preview_worker_thread(gpointer arg) {
         g_mutex_unlock(&e->pcm_lock);
 
         if (n == 0) continue;
-        if (compute_rms(snapshot, n) < PREVIEW_MIN_RMS) continue;
+        float peak = 0.0f;
+        float rms  = compute_audio_stats(snapshot, n, &peak);
+        if (rms < PREVIEW_MIN_RMS || peak < PREVIEW_MIN_PEAK) continue;
 
         /* Shrink encoder audio_ctx proportionally to clip duration (4-6x faster on short clips). */
         int audio_ctx = (int)((n * 1500ULL) / (VOX_AUDIO_SAMPLE_RATE * 30ULL)) + 128;
@@ -248,7 +256,12 @@ static gpointer preview_worker_thread(gpointer arg) {
         wparams.print_realtime   = false;
         wparams.print_timestamps = false;
         wparams.suppress_blank   = true;
-        wparams.initial_prompt   = e->initial_prompt;
+        wparams.suppress_nst     = true;
+        wparams.no_speech_thold  = PREVIEW_NO_SPEECH_MAX;
+        /* Deliberately do NOT pass initial_prompt to live preview: on silence/low noise,
+         * Whisper-small hallucinates words straight out of initial_prompt (like "C17").
+         */
+        wparams.initial_prompt   = NULL;
 
         if (whisper_full(e->ctx, wparams, snapshot, (int)n) != 0) {
             continue;
@@ -258,6 +271,9 @@ static gpointer preview_worker_thread(gpointer arg) {
         g_autoptr(GString) text = g_string_new(NULL);
         int n_seg = whisper_full_n_segments(e->ctx);
         for (int i = 0; i < n_seg; i++) {
+            if (whisper_full_get_segment_no_speech_prob(e->ctx, i) >= PREVIEW_NO_SPEECH_MAX) {
+                continue;
+            }
             const char *seg = whisper_full_get_segment_text(e->ctx, i);
             if (!seg) continue;
             g_autofree char *clean = g_strdup(seg);
@@ -320,10 +336,8 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
 
     g_free(e->model_path);
     g_free(e->output_path);
-    g_free(e->initial_prompt);
     e->model_path     = g_steal_pointer(&mpath);
     e->output_path    = g_strdup(paths->live_preview);
-    e->initial_prompt = build_vocab_prompt(cfg);
     e->interval_ms    = cfg->preview_interval_ms;
     e->threads        = cfg->preview_threads;
     e->use_gpu        = cfg->preview_use_gpu;
@@ -353,7 +367,6 @@ static void whispercpp_destroy(VoxPreviewEngine *e) {
     g_free(e->loaded_model_path);
     g_free(e->model_path);
     g_free(e->output_path);
-    g_free(e->initial_prompt);
     g_free(e->pcm_buf);
     g_mutex_clear(&e->pcm_lock);
     g_mutex_clear(&e->wake_lock);
