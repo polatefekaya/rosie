@@ -9,6 +9,7 @@
 #include "llm.h"
 
 #include <curl/curl.h>
+#include <gio/gio.h>
 #include <glib.h>
 #include <json-glib/json-glib.h>
 #include <stdio.h>
@@ -222,6 +223,105 @@ static char *openai_transform(
     return openai_chat_request(cfg, sys->str, user, 0.1);
 }
 
+typedef struct {
+    char *url;
+    char *model;
+} WarmupTaskData;
+
+static void warmup_task_data_free(gpointer ptr) {
+    WarmupTaskData *d = (WarmupTaskData *)ptr;
+    if (!d) return;
+    g_free(d->url);
+    g_free(d->model);
+    g_free(d);
+}
+
+static size_t curl_discard_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    (void)ptr;
+    (void)userdata;
+    return size * nmemb;
+}
+
+/* Worker thread: pre-loads the model into GPU VRAM while the user is speaking.
+ * For Ollama endpoints, uses `/api/generate` with an empty prompt (0 tokens generated,
+ * just loads weights & refreshes keep_alive). Falls back cleanly if not Ollama.
+ */
+static void warmup_thread_func(GTask *task, gpointer src, gpointer task_data, GCancellable *canc) {
+    (void)task;
+    (void)src;
+    (void)canc;
+    const WarmupTaskData *d = (const WarmupTaskData *)task_data;
+    if (!d || !d->url || !d->model) return;
+
+    /* Derive Ollama's `/api/generate` URL if configured URL ends in `/v1/chat/completions`. */
+    const char *v1_suffix = strstr(d->url, "/v1/chat/completions");
+    g_autofree char *target_url = NULL;
+    g_autofree char *payload    = NULL;
+
+    g_autoptr(JsonBuilder) b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "model");
+    json_builder_add_string_value(b, d->model);
+
+    if (v1_suffix) {
+        g_autofree char *base = g_strndup(d->url, (size_t)(v1_suffix - d->url));
+        target_url = g_strdup_printf("%s/api/generate", base);
+        json_builder_set_member_name(b, "prompt");
+        json_builder_add_string_value(b, "");
+        json_builder_set_member_name(b, "stream");
+        json_builder_add_boolean_value(b, FALSE);
+        json_builder_set_member_name(b, "keep_alive");
+        json_builder_add_string_value(b, "10m");
+    } else {
+        target_url = g_strdup(d->url);
+        json_builder_set_member_name(b, "max_tokens");
+        json_builder_add_int_value(b, 1);
+        json_builder_set_member_name(b, "messages");
+        json_builder_begin_array(b);
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "role");
+        json_builder_add_string_value(b, "user");
+        json_builder_set_member_name(b, "content");
+        json_builder_add_string_value(b, "hi");
+        json_builder_end_object(b);
+        json_builder_end_array(b);
+    }
+    json_builder_end_object(b);
+
+    g_autoptr(JsonNode) root = json_builder_get_root(b);
+    g_autoptr(JsonGenerator) gen = json_generator_new();
+    json_generator_set_root(gen, root);
+    payload = json_generator_to_data(gen, NULL);
+
+    CURL *curl = curl_easy_init();
+    if (!curl) return;
+
+    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
+    curl_easy_setopt(curl, CURLOPT_URL, target_url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_discard_cb);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 15000L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    (void)curl_easy_perform(curl);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+}
+
+static void openai_warmup(const VoxConfig *cfg) {
+    if (!cfg || cfg->cleanup_mode == VOX_CLEANUP_OFF || !cfg->llm_url || !cfg->llm_model) {
+        return;
+    }
+    WarmupTaskData *d = g_new0(WarmupTaskData, 1);
+    d->url   = g_strdup(cfg->llm_url);
+    d->model = g_strdup(cfg->llm_model);
+
+    g_autoptr(GTask) task = g_task_new(NULL, NULL, NULL, NULL);
+    g_task_set_task_data(task, d, warmup_task_data_free);
+    g_task_run_in_thread(task, warmup_thread_func);
+}
+
 static bool openai_check_health(const VoxConfig *cfg, char *detail_out, size_t detail_cap) {
     if (cfg->cleanup_mode == VOX_CLEANUP_OFF) {
         snprintf(detail_out, detail_cap, "cleanup_mode=off in config (Voice Edit still uses %s)", cfg->llm_model);
@@ -247,6 +347,7 @@ static const VoxLlmBackend kOpenAiBackend = {
     .name         = "openai",
     .cleanup      = openai_cleanup,
     .transform    = openai_transform,
+    .warmup       = openai_warmup,
     .check_health = openai_check_health,
 };
 

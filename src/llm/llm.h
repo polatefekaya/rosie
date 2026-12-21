@@ -25,6 +25,11 @@ typedef struct {
         const char      *app_profile
     );
 
+    /* Fire-and-forget async warm-up ping when recording starts so the model is hot in VRAM
+     * by the time the user finishes speaking (never blocks the GTK main loop).
+     */
+    void  (*warmup)(const VoxConfig *cfg);
+
     /* Run a fast latency & health probe; writes human-readable result into detail_out. */
     bool  (*check_health)(const VoxConfig *cfg, char *detail_out, size_t detail_cap);
 } VoxLlmBackend;

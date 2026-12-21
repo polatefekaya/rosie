@@ -9,6 +9,7 @@
 
 #include "asr/asr.h"
 #include "config.h"
+#include "llm/llm.h"
 #include "physics.h"
 #include "render.h"
 #include "state.h"
@@ -85,6 +86,7 @@ typedef struct {
     int64_t        transcribe_start_mtime;
     int64_t        last_notice_mtime;
     int64_t        last_pause_buf_mtime;
+    int64_t        last_warmup_us;
 
     /* Animation & audio springs */
     VoxSpring opacity_spring;
@@ -353,6 +355,13 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
     hud_reload_configs_if_changed(h);
 
     if (next == VOX_ASR_RECORDING) {
+        /* Async warm-up ping on a background thread (rate-limited to every 30s) so the
+         * LLM is already hot in VRAM by the time the user finishes speaking.
+         */
+        if (!h->preview_mode && (now - h->last_warmup_us) >= 30LL * 1000000LL) {
+            h->last_warmup_us = now;
+            vox_llm_backend()->warmup(&h->cfg);
+        }
         g_autofree char *pbuf = vox_read_trimmed(h->paths.pause_buffer);
         if (h->mode != VOX_MODE_PAUSED && !pbuf) {
             h->accumulated_secs = 0.0;

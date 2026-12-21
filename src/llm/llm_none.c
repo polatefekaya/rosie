@@ -34,6 +34,10 @@ static char *none_transform(
     return selection ? g_strdup(selection) : NULL;
 }
 
+static void none_warmup(const VoxConfig *cfg) {
+    (void)cfg;
+}
+
 static bool none_check_health(const VoxConfig *cfg, char *detail_out, size_t detail_cap) {
     (void)cfg;
     snprintf(detail_out, detail_cap, "LLM post-processing disabled at compile time (LLM_BACKEND=none)");
@@ -44,6 +48,7 @@ static const VoxLlmBackend kNoneBackend = {
     .name         = "none",
     .cleanup      = none_cleanup,
     .transform    = none_transform,
+    .warmup       = none_warmup,
     .check_health = none_check_health,
 };
 
