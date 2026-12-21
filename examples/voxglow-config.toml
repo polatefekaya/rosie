@@ -55,7 +55,7 @@ vocabulary = ["voxglow", "Voxtype", "Hyprland", "Wayland", "CachyOS", "Matugen",
 [audio]
 # Microphone noise gate & visual gain (calibrates BOTH waveform bars and live preview VAD)
 # Raise noise_gate_db toward -30.0 if room/fan noise still moves bars; lower to -45.0 for quieter mics
-noise_gate_db = -38.0
+noise_gate_db = -32.0
 ceiling_db = -8.0
 gain = 1.0
 
@@ -65,6 +65,7 @@ gain = 1.0
 # or set enabled = false on low-spec hardware.
 enabled = true
 model = "small"
+language = "auto"
 interval_ms = 550
 use_gpu = true
 

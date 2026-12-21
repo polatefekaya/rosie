@@ -562,7 +562,8 @@ static void on_runtime_dir_changed(
         /* Render live partial captions smoothly inside the pill while speaking. */
         g_autofree char *live = vox_read_trimmed(h->paths.live_preview);
         if (live) {
-            gtk_label_set_text(GTK_LABEL(h->msg_label), live);
+            g_autofree char *safe = g_utf8_make_valid(live, -1);
+            gtk_label_set_text(GTK_LABEL(h->msg_label), safe);
             h->has_live_text = true;
             hud_set_msg_style(h, "preview-live", true);
         }
@@ -570,11 +571,12 @@ static void on_runtime_dir_changed(
         /* Seamless handoff: replace live preview the instant the 1st LLM token streams in! */
         g_autofree char *streamed = vox_read_trimmed(h->paths.stream_text);
         if (streamed) {
+            g_autofree char *safe = g_utf8_make_valid(streamed, -1);
             if (!h->streaming_llm) {
                 h->streaming_llm = true;
                 gtk_label_set_text(GTK_LABEL(h->status_label), h->edit_mode ? "Editing" : "Polishing");
             }
-            gtk_label_set_text(GTK_LABEL(h->msg_label), streamed);
+            gtk_label_set_text(GTK_LABEL(h->msg_label), safe);
             h->has_live_text = true;
             hud_set_msg_style(h, "preview-streaming", true);
         }

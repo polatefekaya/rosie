@@ -279,6 +279,9 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         } else if (g_strcmp0(key, "model") == 0) {
             g_free(cfg->preview_model);
             cfg->preview_model = unquote_string(val);
+        } else if (g_strcmp0(key, "language") == 0) {
+            g_free(cfg->preview_language);
+            cfg->preview_language = unquote_string(val);
         } else if (g_strcmp0(key, "interval_ms") == 0) {
             cfg->preview_interval_ms = CLAMP((int)strtol(val, NULL, 10), 250, 3000);
         } else if (g_strcmp0(key, "threads") == 0) {
@@ -310,6 +313,7 @@ void vox_config_clear(VoxConfig *cfg) {
     g_clear_pointer(&cfg->llm_url, g_free);
     g_clear_pointer(&cfg->llm_model, g_free);
     g_clear_pointer(&cfg->preview_model, g_free);
+    g_clear_pointer(&cfg->preview_language, g_free);
     g_clear_pointer(&cfg->vocabulary, g_ptr_array_unref);
     g_clear_pointer(&cfg->snippets, g_hash_table_unref);
 }
@@ -335,11 +339,12 @@ void vox_config_load(
         .llm_model            = g_strdup(VOXGLOW_DEFAULT_LLM_MODEL),
         .llm_timeout_ms       = 15000,
         .llm_disable_thinking = true,
-        .audio_noise_gate_db  = -38.0,
+        .audio_noise_gate_db  = -32.0,
         .audio_ceiling_db     = -8.0,
         .audio_gain           = 1.0,
         .preview_enabled      = true,
         .preview_model        = g_strdup(VOXGLOW_DEFAULT_PREVIEW_MODEL),
+        .preview_language     = g_strdup("auto"),
         .preview_interval_ms  = 550,
         .preview_threads      = 0,
         .preview_use_gpu      = true,

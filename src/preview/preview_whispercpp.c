@@ -27,7 +27,7 @@
 #define PREVIEW_MIN_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 50 / 100)
 /* Minimum fresh samples (~0.25s) before re-running inference so we don't waste GPU on pauses. */
 #define PREVIEW_MIN_DELTA     (VOX_AUDIO_SAMPLE_RATE / 4)
-#define PREVIEW_NO_SPEECH_MAX 0.55f
+#define PREVIEW_NO_SPEECH_MAX 0.50f
 
 struct VoxPreviewEngine {
     struct whisper_context *ctx;
@@ -49,6 +49,7 @@ struct VoxPreviewEngine {
     /* Per-session snapshot copied from config & paths on start() */
     char                   *model_path;
     char                   *output_path;
+    char                   *language;
     int                     interval_ms;
     int                     threads;
     bool                    use_gpu;
@@ -123,24 +124,36 @@ static float compute_audio_stats(const float *buf, size_t n, float *peak_out) {
     return (float)sqrt(sum / (double)n);
 }
 
-/* Strip Whisper's bracketed non-speech artifacts & punctuation-only silence hallucinations. */
-static bool is_noise_segment(const char *s) {
-    if (!s || !*s) return true;
-    size_t len = strlen(s);
-    if ((s[0] == '[' && s[len - 1] == ']') ||
-        (s[0] == '(' && s[len - 1] == ')') ||
-        (s[0] == '*' && s[len - 1] == '*')) {
-        return true;
-    }
-    /* Reject segments containing zero alphanumeric characters (e.g. "...", "♪", "!"). */
+/* Sanitize raw Whisper BPE segment bytes into guaranteed valid, printable UTF-8.
+ * Returns NULL if the segment is noise, control chars, or contains invalid UTF-8/replacement glyphs.
+ */
+static char *sanitize_preview_segment(const char *raw) {
+    if (!raw || !*raw) return NULL;
+
+    /* If Whisper emitted a split/broken multi-byte UTF-8 BPE token, repair safely and drop U+FFFD. */
+    g_autofree char *valid = g_utf8_validate(raw, -1, NULL)
+        ? g_strdup(raw)
+        : g_utf8_make_valid(raw, -1);
+
+    g_autoptr(GString) out = g_string_new(NULL);
     bool has_alnum = false;
-    for (const char *p = s; *p; p = g_utf8_next_char(p)) {
-        if (g_unichar_isalnum(g_utf8_get_char(p))) {
-            has_alnum = true;
-            break;
-        }
+    for (const char *p = valid; *p; p = g_utf8_next_char(p)) {
+        gunichar ch = g_utf8_get_char(p);
+        if (ch == 0xFFFD || g_unichar_iscntrl(ch)) continue;
+        if (g_unichar_isalnum(ch)) has_alnum = true;
+        g_string_append_unichar(out, ch);
     }
-    return !has_alnum;
+
+    g_strstrip(out->str);
+    if (!has_alnum || out->len == 0) return NULL;
+
+    size_t len = out->len;
+    if ((out->str[0] == '[' && out->str[len - 1] == ']') ||
+        (out->str[0] == '(' && out->str[len - 1] == ')') ||
+        (out->str[0] == '*' && out->str[len - 1] == '*')) {
+        return NULL;
+    }
+    return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
 static void ensure_ggml_loaded(void) {
@@ -242,10 +255,10 @@ static gpointer preview_worker_thread(gpointer arg) {
 
         if (n == 0) continue;
 
-        /* Check voice activity on the freshest slice (~1.5s) so silent pauses skip redundant
-         * inference, while resuming speech immediately resumes live caption updates!
+        /* Check voice activity strictly on the newest ~0.5s slice so pausing immediately
+         * stops re-running Whisper on silent/room-noise frames.
          */
-        size_t tail_n = (size_t)MIN((uint64_t)n, MAX(delta, (uint64_t)(VOX_AUDIO_SAMPLE_RATE * 3 / 2)));
+        size_t tail_n = (size_t)MIN((uint64_t)n, MAX(delta, (uint64_t)(VOX_AUDIO_SAMPLE_RATE / 2)));
         float tail_peak = 0.0f;
         float tail_rms  = compute_audio_stats(snapshot + (n - tail_n), tail_n, &tail_peak);
         if (tail_rms < e->min_rms || tail_peak < e->min_peak) continue;
@@ -257,7 +270,7 @@ static gpointer preview_worker_thread(gpointer arg) {
         struct whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
         wparams.n_threads        = n_threads;
         wparams.audio_ctx        = audio_ctx;
-        wparams.language         = "auto";
+        wparams.language         = (e->language && *e->language) ? e->language : "auto";
         wparams.translate        = false;
         wparams.no_context       = true;
         wparams.no_timestamps    = true;
@@ -268,10 +281,11 @@ static gpointer preview_worker_thread(gpointer arg) {
         wparams.print_timestamps = false;
         wparams.suppress_blank   = true;
         wparams.suppress_nst     = true;
+        wparams.temperature      = 0.0f;
+        wparams.temperature_inc  = 0.0f; /* disable high-temp fallback gibberish on pauses */
+        wparams.entropy_thold    = 2.0f; /* reject repetitive hallucination loops */
+        wparams.logprob_thold    = -0.8f;
         wparams.no_speech_thold  = PREVIEW_NO_SPEECH_MAX;
-        /* Deliberately do NOT pass initial_prompt to live preview: on silence/low noise,
-         * Whisper-small hallucinates words straight out of initial_prompt (like "C17").
-         */
         wparams.initial_prompt   = NULL;
 
         if (whisper_full(e->ctx, wparams, snapshot, (int)n) != 0) {
@@ -285,11 +299,8 @@ static gpointer preview_worker_thread(gpointer arg) {
             if (whisper_full_get_segment_no_speech_prob(e->ctx, i) >= PREVIEW_NO_SPEECH_MAX) {
                 continue;
             }
-            const char *seg = whisper_full_get_segment_text(e->ctx, i);
-            if (!seg) continue;
-            g_autofree char *clean = g_strdup(seg);
-            g_strstrip(clean);
-            if (is_noise_segment(clean)) continue;
+            g_autofree char *clean = sanitize_preview_segment(whisper_full_get_segment_text(e->ctx, i));
+            if (!clean) continue;
             if (text->len > 0) g_string_append_c(text, ' ');
             g_string_append(text, clean);
         }
@@ -347,8 +358,10 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
 
     g_free(e->model_path);
     g_free(e->output_path);
+    g_free(e->language);
     e->model_path     = g_steal_pointer(&mpath);
     e->output_path    = g_strdup(paths->live_preview);
+    e->language       = g_strdup(cfg->preview_language ? cfg->preview_language : "auto");
     e->interval_ms    = cfg->preview_interval_ms;
     e->threads        = cfg->preview_threads;
     e->use_gpu        = cfg->preview_use_gpu;
@@ -381,6 +394,7 @@ static void whispercpp_destroy(VoxPreviewEngine *e) {
     g_free(e->loaded_model_path);
     g_free(e->model_path);
     g_free(e->output_path);
+    g_free(e->language);
     g_free(e->pcm_buf);
     g_mutex_clear(&e->pcm_lock);
     g_mutex_clear(&e->wake_lock);

@@ -71,6 +71,7 @@ typedef struct {
     /* Real-time live caption preview settings ([preview] in config.toml). */
     bool           preview_enabled;
     char          *preview_model;       /* "tiny", "base", "small", or full path to .bin */
+    char          *preview_language;    /* "auto", "en", "tr", etc. */
     int            preview_interval_ms; /* rolling inference cadence while speaking */
     int            preview_threads;     /* 0 = auto */
     bool           preview_use_gpu;
