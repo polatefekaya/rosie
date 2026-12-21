@@ -1,6 +1,7 @@
 /* Voxtype ASR backend (selected when ASR_BACKEND=voxtype in build.conf). */
 #include "asr.h"
 
+#include <gio/gio.h>
 #include <glib.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,110 @@ static int voxtype_max_duration(void) {
     return 180;
 }
 
+/* Recursively locate Voxtype's DBusMenu radio item whose label ends with "(<code>)",
+ * e.g. "turkish (tr)", "english (en)", or "Auto (auto)". Returns item ID or -1.
+ */
+static gint32 find_dbusmenu_lang_id(GVariant *node, const char *suffix) {
+    if (!node || !suffix || !*suffix) return -1;
+    if (!g_variant_is_of_type(node, G_VARIANT_TYPE("(ia{sv}av)"))) return -1;
+
+    gint32 item_id = -1;
+    g_autoptr(GVariant) props    = NULL;
+    g_autoptr(GVariant) children = NULL;
+    g_variant_get(node, "(i@a{sv}@av)", &item_id, &props, &children);
+
+    const char *label = NULL;
+    if (props && g_variant_lookup(props, "label", "&s", &label) && label) {
+        size_t llen = strlen(label);
+        size_t slen = strlen(suffix);
+        if (llen >= slen && g_ascii_strcasecmp(label + (llen - slen), suffix) == 0) {
+            return item_id;
+        }
+    }
+
+    if (children) {
+        GVariantIter iter;
+        GVariant *boxed = NULL;
+        g_variant_iter_init(&iter, children);
+        while (g_variant_iter_next(&iter, "v", &boxed)) {
+            gint32 found = find_dbusmenu_lang_id(boxed, suffix);
+            g_variant_unref(boxed);
+            if (found >= 0) return found;
+        }
+    }
+    return -1;
+}
+
+/* Switch Voxtype's whisper.language LIVE via its StatusNotifierItem DBusMenu (~3 ms, zero daemon
+ * restart, zero Vulkan model reload, zero systemd start-limit-hit!). Falls back to config set +
+ * reset-failed restart only if Voxtype was launched with --tray=false.
+ */
+static bool voxtype_set_language(const VoxPaths *paths, const char *lang) {
+    if (!paths || !lang || !*lang) return false;
+
+    g_autofree char *pid_path = g_build_filename(paths->dir, "pid", NULL);
+    g_autofree char *pid_str  = vox_read_trimmed(pid_path);
+
+    if (pid_str && *pid_str) {
+        g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+        if (bus) {
+            g_autofree char *bus_name = g_strdup_printf("org.kde.StatusNotifierItem-%s-1", pid_str);
+            const char *prop_names[] = {"label", NULL};
+            g_autoptr(GVariant) layout = g_dbus_connection_call_sync(
+                bus,
+                bus_name,
+                "/MenuBar",
+                "com.canonical.dbusmenu",
+                "GetLayout",
+                g_variant_new("(ii^as)", (gint32)0, (gint32)-1, prop_names),
+                G_VARIANT_TYPE("(u(ia{sv}av))"),
+                G_DBUS_CALL_FLAGS_NONE,
+                1500,
+                NULL,
+                NULL
+            );
+            if (layout) {
+                g_autoptr(GVariant) root_node = g_variant_get_child_value(layout, 1);
+                g_autofree char *suffix = g_strdup_printf("(%s)", lang);
+                gint32 item_id = find_dbusmenu_lang_id(root_node, suffix);
+                if (item_id >= 0) {
+                    g_autoptr(GVariant) ev_reply = g_dbus_connection_call_sync(
+                        bus,
+                        bus_name,
+                        "/MenuBar",
+                        "com.canonical.dbusmenu",
+                        "Event",
+                        g_variant_new("(isvu)", item_id, "clicked", g_variant_new_string(""), (guint32)0),
+                        NULL,
+                        G_DBUS_CALL_FLAGS_NONE,
+                        1500,
+                        NULL,
+                        NULL
+                    );
+                    if (ev_reply) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Fallback when Voxtype runs without --tray: update config & safely revive/restart daemon. */
+    g_autofree char *qlang = g_shell_quote(lang);
+    g_autofree char *shell_cmd = g_strdup_printf(
+        "voxtype config set whisper.language %s >/dev/null 2>&1 && "
+        "systemctl --user reset-failed voxtype.service >/dev/null 2>&1; "
+        "systemctl --user restart voxtype.service >/dev/null 2>&1",
+        qlang
+    );
+    char *argv[] = {"sh", "-c", shell_cmd, NULL};
+    return g_spawn_async(
+        NULL, argv, NULL,
+        G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+        NULL, NULL, NULL, NULL
+    ) == TRUE;
+}
+
 static bool voxtype_check_health(char *detail_out, size_t detail_cap) {
     g_autofree char *bin = g_find_program_in_path("voxtype");
     if (!bin) {
@@ -81,6 +186,7 @@ static const VoxAsrBackend kVoxtypeBackend = {
     .toggle_recording  = voxtype_toggle,
     .cancel_recording  = voxtype_cancel,
     .max_duration_secs = voxtype_max_duration,
+    .set_language      = voxtype_set_language,
     .check_health      = voxtype_check_health,
 };
 

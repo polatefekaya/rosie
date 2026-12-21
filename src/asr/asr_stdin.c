@@ -57,6 +57,7 @@ static const VoxAsrBackend kStdinBackend = {
     .toggle_recording  = stdin_toggle,
     .cancel_recording  = stdin_cancel,
     .max_duration_secs = stdin_max_duration,
+    .set_language      = NULL,
     .check_health      = stdin_check_health,
 };
 

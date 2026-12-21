@@ -72,8 +72,18 @@ interval_ms = 350
 use_gpu = true
 
 [themes]
-# Define reusable 3-color themes and assign them to languages below (multiple languages can share a theme!).
-turkish = ["#e81e34", "#ff4d5a", "#ff8590"]
+# Define reusable 3-color palettes here (name them by look/mood, e.g. crimson, ocean, amber — never by language!).
+# Each theme takes 3 hex colors: [primary, mid, highlight]
+#   index 0 (primary)   : start of the flowing ambient glow & waveform + language-switch badge accent
+#   index 1 (mid)       : middle bridge color smoothly blending index 0 into index 2
+#   index 2 (highlight) : bright finish of the glow loop + search-match highlight glow in the History Picker
+#
+# Built-in palettes (ready to use in [hud].palette or [language.themes] without defining here):
+#   "gemini"  -> ["#3d85ff", "#995cff", "#14e0d6"]  (electric blue, luminous violet, vivid cyan-teal)
+#   "aurora"  -> ["#14e6a8", "#24b8ff", "#8a57ff"]  (emerald, sky cyan, ultraviolet)
+#   "sunset"  -> ["#ff526b", "#f547ad", "#8f52fa"]  (warm coral, rose magenta, twilight violet)
+#   "matugen" -> wallpaper-derived Material 3 colors (primary, tertiary, secondary)
+crimson = ["#e81e34", "#ff4d5a", "#ff8590"]
 # ocean   = ["#2274ff", "#1cdbf0", "#6862ff"]
 
 [language]
@@ -83,9 +93,9 @@ primary = "en"
 secondary = "tr"
 
 [language.themes]
-# Assign any built-in palette (gemini, aurora, sunset, matugen) or custom [themes] name per language.
+# Assign any built-in palette or custom [themes] name per language (multiple languages can share the same theme).
 en = "gemini"
-tr = "turkish"
+tr = "crimson"
 
 [history]
 # RAM-only session history ($XDG_RUNTIME_DIR/voxtype/history.jsonl — wiped on reboot)

@@ -25,6 +25,7 @@ typedef struct {
     bool        (*toggle_recording)(void);
     bool        (*cancel_recording)(void);
     int         (*max_duration_secs)(void);
+    bool        (*set_language)(const VoxPaths *paths, const char *lang);
     bool        (*check_health)(char *detail_out, size_t detail_cap);
 } VoxAsrBackend;
 

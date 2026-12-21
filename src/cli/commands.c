@@ -518,21 +518,9 @@ int vox_cmd_lang(const char *config_path, const char *action) {
     /* Atomically update active_lang -> wakes HUD daemon via inotify for the minimal flip animation! */
     vox_write_atomic(paths.active_lang, next);
 
-    /* Sync Voxtype's whisper.language asynchronously in the background so both live preview and
-     * Voxtype final ASR stay locked to the exact same language.
-     */
-    if (g_strcmp0(asr->name, "voxtype") == 0) {
-        g_autofree char *qnext = g_shell_quote(next);
-        g_autofree char *shell_cmd = g_strdup_printf(
-            "voxtype config set whisper.language %s >/dev/null 2>&1 && systemctl --user restart voxtype.service >/dev/null 2>&1",
-            qnext
-        );
-        char *argv[] = {"sh", "-c", shell_cmd, NULL};
-        g_spawn_async(
-            NULL, argv, NULL,
-            G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-            NULL, NULL, NULL, NULL
-        );
+    /* Sync the ASR daemon's active language (live over D-Bus on Voxtype -> 0ms, zero restart!). */
+    if (asr->set_language) {
+        asr->set_language(&paths, next);
     }
 
     printf("%s (%s)\n", next, vox_language_display_name(next));
@@ -726,10 +714,21 @@ int vox_cmd_init(const char *config_path) {
             "model = \"" VOXGLOW_DEFAULT_PREVIEW_MODEL "\"\n"
             "interval_ms = 550\n"
             "use_gpu = true\n\n"
+            "[themes]\n"
+            "# Reusable 3-color palettes: [primary, mid, highlight] (name by mood/color, never by language)\n"
+            "#   index 0 (primary)   : glow/waveform start + language-switch badge accent\n"
+            "#   index 1 (mid)       : middle blend bridging index 0 -> index 2\n"
+            "#   index 2 (highlight) : bright glow finish + History Picker search-match glow\n"
+            "# Built-in palettes: gemini | aurora | sunset | matugen\n"
+            "crimson = [\"#e81e34\", \"#ff4d5a\", \"#ff8590\"]\n\n"
             "[language]\n"
-            "# Primary (default) and secondary spoken languages (toggle with Right Ctrl + Right Alt + Right Shift)\n"
+            "# Primary (default) and secondary spoken languages (toggle when idle: Right Ctrl + Right Alt + Right Shift)\n"
             "primary = \"en\"\n"
             "secondary = \"tr\"\n\n"
+            "[language.themes]\n"
+            "# Assign any built-in or [themes] name per language (multiple languages can share one theme)\n"
+            "en = \"gemini\"\n"
+            "tr = \"crimson\"\n\n"
             "[history]\n"
             "# RAM-only session history (wiped on reboot) + optional persistent disk history\n"
             "ram_limit = 20\n"
