@@ -10,14 +10,17 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 INSTALL_DEPS=0
+SETUP_WAKE=0
 MAKE_ARGS=()
 
 for arg in "$@"; do
     case "$arg" in
         --deps) INSTALL_DEPS=1 ;;
+        --wake) SETUP_WAKE=1 ;;
         -h|--help)
-            echo "Usage: ./install.sh [--deps] [KEY=VALUE ...]"
+            echo "Usage: ./install.sh [--deps] [--wake] [KEY=VALUE ...]"
             echo "  --deps       Automatically install missing build packages for your distro"
+            echo "  --wake       Also ensure onnxruntime is installed and download wake-word ONNX models"
             echo "  KEY=VALUE    Optional build.conf overrides (e.g. LLM_BACKEND=none ASR_BACKEND=stdin)"
             exit 0
             ;;
@@ -54,6 +57,11 @@ check_deps() {
         pkgs+=(whisper)
         if command -v pacman >/dev/null 2>&1 && [[ ! -f /usr/lib/ggml/libggml-vulkan.so ]]; then
             missing+=(ggml-vulkan)
+        fi
+    fi
+    if (( SETUP_WAKE == 1 )) || [[ " ${MAKE_ARGS[*]} " =~ "WAKE_BACKEND=openwakeword" ]]; then
+        if ! pkg-config --exists libonnxruntime 2>/dev/null && [[ ! -f /usr/include/onnxruntime/onnxruntime_c_api.h ]]; then
+            missing+=(onnxruntime-cpu)
         fi
     fi
 
@@ -93,7 +101,7 @@ mkdir -p "$BIN_DIR" "$SYSTEMD_DIR"
 
 # Auto-enable WAKE_BACKEND=openwakeword when libonnxruntime headers are present (unless overridden)
 if [[ ! " ${MAKE_ARGS[*]} " =~ "WAKE_BACKEND=" ]]; then
-    if pkg-config --exists libonnxruntime 2>/dev/null || [[ -f /usr/include/onnxruntime/onnxruntime_c_api.h ]] || [[ -f /usr/include/onnxruntime_c_api.h ]]; then
+    if (( SETUP_WAKE == 1 )) || pkg-config --exists libonnxruntime 2>/dev/null || [[ -f /usr/include/onnxruntime/onnxruntime_c_api.h ]] || [[ -f /usr/include/onnxruntime_c_api.h ]]; then
         MAKE_ARGS+=("WAKE_BACKEND=openwakeword")
     fi
 fi
@@ -101,6 +109,10 @@ fi
 cd "$REPO_DIR"
 make -j"$(nproc)" "${MAKE_ARGS[@]}"
 make install "${MAKE_ARGS[@]}"
+
+if (( SETUP_WAKE == 1 )); then
+    "$BIN_DIR/volly" wake setup
+fi
 
 # Clean up legacy voxglow / Python prototype artifacts if upgrading
 rm -f \

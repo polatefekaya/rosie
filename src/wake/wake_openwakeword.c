@@ -83,6 +83,10 @@ struct VoxWakeEngine {
     void            *userdata;
 };
 
+static void ort_release_if_err(const OrtApi *ort, OrtStatus *st) {
+    if (st) ort->ReleaseStatus(st);
+}
+
 static char *session_io_name(const OrtApi *ort, OrtSession *sess, bool is_input) {
     OrtAllocator *alloc = NULL;
     OrtStatus *st = ort->GetAllocatorWithDefaultOptions(&alloc);
@@ -99,7 +103,7 @@ static char *session_io_name(const OrtApi *ort, OrtSession *sess, bool is_input)
         return NULL;
     }
     char *copy = g_strdup(raw);
-    (void)ort->AllocatorFree(alloc, raw);
+    ort_release_if_err(ort, ort->AllocatorFree(alloc, raw));
     return copy;
 }
 
@@ -111,9 +115,9 @@ static OrtSession *load_ort_session(const OrtApi *ort, OrtEnv *env, const char *
         ort->ReleaseStatus(st);
         return NULL;
     }
-    (void)ort->SetIntraOpNumThreads(opts, 1);
-    (void)ort->SetInterOpNumThreads(opts, 1);
-    (void)ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC);
+    ort_release_if_err(ort, ort->SetIntraOpNumThreads(opts, 1));
+    ort_release_if_err(ort, ort->SetInterOpNumThreads(opts, 1));
+    ort_release_if_err(ort, ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC));
 
     OrtSession *sess = NULL;
     st = ort->CreateSession(env, path, opts, &sess);
@@ -189,9 +193,12 @@ static bool run_stage_mel(VoxWakeEngine *e, const float frame[OWW_FRAME_SAMPLES]
 
     OrtTensorTypeAndShapeInfo *info = NULL;
     size_t elem_count = 0;
-    if (e->ort->GetTensorTypeAndShape(out_val, &info) == NULL && info) {
-        (void)e->ort->GetTensorShapeElementCount(info, &elem_count);
+    OrtStatus *info_st = e->ort->GetTensorTypeAndShape(out_val, &info);
+    if (!info_st && info) {
+        ort_release_if_err(e->ort, e->ort->GetTensorShapeElementCount(info, &elem_count));
         e->ort->ReleaseTensorTypeAndShapeInfo(info);
+    } else if (info_st) {
+        e->ort->ReleaseStatus(info_st);
     }
 
     float *mel_data = NULL;
