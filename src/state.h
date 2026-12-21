@@ -16,6 +16,7 @@
 typedef struct {
     char *dir;
     char *state_file;
+    char *ctl_sock;          /* Unix control socket for built-in ASR daemon (start/stop/toggle/cancel) */
     char *audio_sock;
     char *last_text;
     char *last_notice;

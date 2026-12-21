@@ -5,6 +5,7 @@
 #include "audio/audio.h"
 #include "compositor/compositor.h"
 #include "config.h"
+#include "deliver.h"
 #include "hallucination.h"
 #include "llm/llm.h"
 #include "picker.h"
@@ -32,36 +33,6 @@ static char *read_all_stdin(void) {
     return g_string_free(g_steal_pointer(&buf), FALSE);
 }
 
-/* Read text from Wayland selection via wl-paste (primary first, clipboard fallback). */
-static char *read_wayland_selection(void) {
-    static const char *const kPrimary[]   = {"wl-paste", "--primary", "--no-newline", NULL};
-    static const char *const kClipboard[] = {"wl-paste", "--no-newline", NULL};
-    const char *const *cmds[2] = {kPrimary, kClipboard};
-
-    for (size_t i = 0; i < 2; i++) {
-        g_autofree char *out = NULL;
-        gint status = 0;
-        if (g_spawn_sync(NULL, (char **)cmds[i], NULL,
-                         G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
-                         NULL, NULL, &out, NULL, &status, NULL) &&
-            status == 0 && out) {
-            g_strstrip(out);
-            if (*out != '\0') {
-                return g_steal_pointer(&out);
-            }
-        }
-    }
-    return NULL;
-}
-
-/* Stream cleaned LLM tokens atomically to stream_text.txt so the HUD displays them live. */
-static void on_llm_stream_token(const char *partial_text, void *userdata) {
-    const VoxPaths *paths = (const VoxPaths *)userdata;
-    if (paths && partial_text && *partial_text) {
-        vox_write_atomic(paths->stream_text, partial_text);
-    }
-}
-
 int vox_cmd_postprocess(const char *config_path) {
     VoxPaths paths = {0};
     VoxConfig cfg = {0};
@@ -70,143 +41,41 @@ int vox_cmd_postprocess(const char *config_path) {
     vox_config_load(&cfg, cfg_file, NULL, NULL);
 
     g_autofree char *raw_stdin = read_all_stdin();
-    /* Strip multilingual Whisper subtitle/outro hallucinations ("Altyazı M.K.", "Thanks for watching", etc.). */
-    g_autofree char *raw = vox_strip_whisper_hallucinations(raw_stdin, false);
-
-    /* If paused via double-tap Right Ctrl, buffer this segment and skip pasting for now. */
-    if (vox_is_paused(&paths)) {
-        g_unlink(paths.live_preview);
-        g_unlink(paths.live_preview_json);
-        g_unlink(paths.stream_text);
-        if (raw && *raw) {
-            vox_append_pause_buffer(&paths, raw);
-        }
-        vox_config_clear(&cfg);
-        vox_paths_clear(&paths);
-        return 0;
-    }
-
-    /* Stitch any previously buffered segments with the final segment. */
-    g_autofree char *buffered = vox_read_trimmed(paths.pause_buffer);
-    g_unlink(paths.pause_buffer);
-    g_unlink(paths.wake_session);
-
-    g_autofree char *full_input = NULL;
-    if (buffered && raw && *raw) {
-        full_input = g_strdup_printf("%s %s", buffered, raw);
-    } else if (buffered) {
-        full_input = g_strdup(buffered);
-    } else if (raw && *raw) {
-        full_input = g_strdup(raw);
-    }
-
-    if (!full_input || !*full_input) {
-        g_unlink(paths.edit_selection);
-        g_unlink(paths.live_preview);
-        g_unlink(paths.live_preview_json);
-        g_unlink(paths.stream_text);
-        g_unlink(paths.auto_submit);
-        vox_config_clear(&cfg);
-        vox_paths_clear(&paths);
-        return 0;
-    }
-
-    /* Detect focused app for App-Aware Rewriting (fast ~2ms IPC query). */
-    VoxWindowContext wctx = {0};
-    if (cfg.app_aware) {
-        vox_compositor_query_active(&wctx);
-    } else {
-        wctx.profile = "prose";
-    }
-
-    /* 1. Voice Edit mode: if edit_selection.txt exists, apply spoken instruction to it. */
-    g_autofree char *selection = vox_read_trimmed(paths.edit_selection);
-    g_unlink(paths.edit_selection);
-
-    /* 1b. Opt-in hands-free Voice Commands ([commands] enabled = true, non-Edit mode only). */
-    if (!selection && cfg.commands_enabled) {
-        VoxVoiceCmdResult vcmd = vox_voice_cmd_match(&cfg, full_input);
-        if (vcmd.kind == VOX_VCMD_CANCEL) {
-            vox_voice_cmd_clear(&vcmd);
-            g_unlink(paths.live_preview);
-            g_unlink(paths.live_preview_json);
-            g_unlink(paths.stream_text);
-            g_unlink(paths.auto_submit);
-            vox_compositor_clear(&wctx);
-            vox_config_clear(&cfg);
-            vox_paths_clear(&paths);
-            return 0;
-        }
-        if (vcmd.kind == VOX_VCMD_LANG_TOGGLE ||
-            vcmd.kind == VOX_VCMD_LANG_PRIMARY ||
-            vcmd.kind == VOX_VCMD_LANG_SECONDARY) {
-            const char *primary   = (cfg.primary_language   && *cfg.primary_language)   ? cfg.primary_language   : "en";
-            const char *secondary = (cfg.secondary_language && *cfg.secondary_language) ? cfg.secondary_language : "tr";
-            g_autofree char *cur  = vox_active_language(&paths, &cfg);
-            const char *next = primary;
-            if (vcmd.kind == VOX_VCMD_LANG_SECONDARY) {
-                next = secondary;
-            } else if (vcmd.kind == VOX_VCMD_LANG_TOGGLE) {
-                next = (g_ascii_strcasecmp(cur, primary) == 0) ? secondary : primary;
-            }
-            vox_write_atomic(paths.active_lang, next);
-            const VoxAsrBackend *asr = vox_asr_backend();
-            if (asr->set_language) asr->set_language(&paths, next);
-            vox_voice_cmd_clear(&vcmd);
-            g_unlink(paths.live_preview);
-            g_unlink(paths.live_preview_json);
-            g_unlink(paths.stream_text);
-            g_unlink(paths.auto_submit);
-            vox_compositor_clear(&wctx);
-            vox_config_clear(&cfg);
-            vox_paths_clear(&paths);
-            return 0;
-        }
-        if (vcmd.kind == VOX_VCMD_SEND_TRAILING && vcmd.stripped_text) {
-            g_free(full_input);
-            full_input = g_steal_pointer(&vcmd.stripped_text);
+    bool auto_submit = false;
+    g_autofree char *final_text = vox_deliver_process_transcript(&cfg, &paths, raw_stdin, &auto_submit);
+    if (final_text && *final_text) {
+        if (auto_submit) {
+            /* Re-arm auto_submit so external ASR post_output_command (`volly post-output`) sends Return. */
             vox_write_atomic(paths.auto_submit, "1");
         }
-        vox_voice_cmd_clear(&vcmd);
+        fputs(final_text, stdout);
+        fflush(stdout);
     }
 
-    g_autofree char *llm_out = NULL;
-    const char *final_text = NULL;
-    const char *hist_tag = wctx.profile;
-
-    if (selection) {
-        llm_out = vox_llm_backend()->transform(
-            &cfg, selection, full_input, wctx.profile, on_llm_stream_token, &paths
-        );
-        final_text = (llm_out && *llm_out) ? llm_out : selection;
-        hist_tag = "edit";
-    } else {
-        /* 2. Deterministic 0ms Voice Snippets checked BEFORE hitting the LLM. */
-        const char *snippet = vox_config_match_snippet(&cfg, full_input);
-        if (snippet) {
-            final_text = snippet;
-            hist_tag = "snippet";
-        } else {
-            /* 3. Faithful LLM copy-editing streaming tokens live into the HUD. */
-            llm_out = vox_llm_backend()->cleanup(
-                &cfg, full_input, wctx.profile, on_llm_stream_token, &paths
-            );
-            final_text = (llm_out && *llm_out) ? llm_out : full_input;
-        }
-    }
-
-    vox_write_atomic(paths.last_text, final_text);
-    vox_history_append(&paths, &cfg, final_text, hist_tag);
-    g_unlink(paths.live_preview);
-    g_unlink(paths.live_preview_json);
-    g_unlink(paths.stream_text);
-    fputs(final_text, stdout);
-    fflush(stdout);
-
-    vox_compositor_clear(&wctx);
     vox_config_clear(&cfg);
     vox_paths_clear(&paths);
     return 0;
+}
+
+int vox_cmd_paste_last(const char *config_path) {
+    VoxPaths paths = {0};
+    VoxConfig cfg  = {0};
+    vox_paths_init(&paths);
+    g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
+    vox_config_load(&cfg, cfg_file, NULL, NULL);
+
+    g_autofree char *last = vox_read_trimmed(paths.last_text);
+    if (!last || !*last) {
+        fprintf(stderr, "volly: no previous dictation to paste.\n");
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return 1;
+    }
+
+    bool ok = vox_deliver_paste_wayland(last, cfg.asr_restore_clipboard, false);
+    vox_config_clear(&cfg);
+    vox_paths_clear(&paths);
+    return ok ? 0 : 1;
 }
 
 int vox_cmd_edit(const char *config_path, const char *action) {
@@ -237,7 +106,7 @@ int vox_cmd_edit(const char *config_path, const char *action) {
     }
 
     if (g_strcmp0(act, "toggle") == 0 || g_strcmp0(act, "start") == 0) {
-        g_autofree char *sel = read_wayland_selection();
+        g_autofree char *sel = vox_deliver_read_selection();
         if (!sel) {
             vox_cmd_notice("Voice Edit", "Highlight text first, then press Voice Edit", "Normal");
             vox_paths_clear(&paths);
@@ -269,25 +138,6 @@ static void pause_toggle_now(const VoxPaths *paths) {
         g_unlink(paths->paused_flag);
         asr->start_recording();
     }
-}
-
-static void paste_text_via_wayland(const char *text) {
-    if (!text || !*text) return;
-    /* Copy to clipboard with wl-copy, then simulate Ctrl+V with wtype. */
-    int in_fd = -1;
-    const char *copy_argv[] = {"wl-copy", NULL};
-    if (g_spawn_async_with_pipes(NULL, (char **)copy_argv, NULL,
-                                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                                 NULL, NULL, NULL, &in_fd, NULL, NULL, NULL)) {
-        size_t len = strlen(text);
-        ssize_t ignored = write(in_fd, text, len);
-        (void)ignored;
-        close(in_fd);
-    }
-    const char *type_argv[] = {"wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl", NULL};
-    g_spawn_sync(NULL, (char **)type_argv, NULL,
-                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                 NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
 static void send_return_key(void) {
@@ -397,23 +247,11 @@ int vox_cmd_pause(const char *config_path, const char *action) {
             g_autofree char *buf = vox_read_trimmed(paths.pause_buffer);
             g_unlink(paths.pause_buffer);
             if (buf) {
-                VoxWindowContext wctx = {0};
-                if (cfg.app_aware) vox_compositor_query_active(&wctx);
-                else               wctx.profile = "prose";
-                const char *snip = vox_config_match_snippet(&cfg, buf);
-                g_autofree char *cleaned = snip ? NULL : vox_llm_backend()->cleanup(
-                    &cfg, buf, wctx.profile, on_llm_stream_token, &paths
-                );
-                const char *final_text = snip ? snip : ((cleaned && *cleaned) ? cleaned : buf);
-                vox_write_atomic(paths.last_text, final_text);
-                vox_history_append(&paths, &cfg, final_text, snip ? "snippet" : wctx.profile);
-                g_unlink(paths.live_preview);
-                g_unlink(paths.stream_text);
-                paste_text_via_wayland(final_text);
-                if (want_submit) {
-                    send_return_key();
+                bool auto_sub = want_submit;
+                g_autofree char *final_text = vox_deliver_process_transcript(&cfg, &paths, buf, &auto_sub);
+                if (final_text && *final_text) {
+                    vox_deliver_paste_wayland(final_text, cfg.asr_restore_clipboard, want_submit || auto_sub);
                 }
-                vox_compositor_clear(&wctx);
             }
             vox_compositor_reset_submap();
         } else if (want_submit) {
@@ -499,47 +337,6 @@ int vox_cmd_notice(const char *summary, const char *body, const char *urgency) {
     return ok ? 0 : 1;
 }
 
-static bool copy_to_wayland_clipboard(const char *text) {
-    if (!text || !*text) return false;
-    static const char *const kCmd[] = {"wl-copy", NULL};
-    gint stdin_fd = -1;
-    GPid pid = 0;
-    if (!g_spawn_async_with_pipes(
-            NULL, (char **)kCmd, NULL,
-            G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-            NULL, NULL, &pid, &stdin_fd, NULL, NULL, NULL)) {
-        return false;
-    }
-    size_t len = strlen(text);
-    size_t off = 0;
-    while (off < len) {
-        ssize_t nw = write(stdin_fd, text + off, len - off);
-        if (nw <= 0) break;
-        off += (size_t)nw;
-    }
-    close(stdin_fd);
-    g_spawn_close_pid(pid);
-    return (off == len);
-}
-
-static void paste_into_focused_window(void) {
-    VoxWindowContext wctx = {0};
-    vox_compositor_query_active(&wctx);
-    bool is_term = (g_strcmp0(wctx.profile, "terminal") == 0);
-    vox_compositor_clear(&wctx);
-
-    g_usleep(90000); /* 90 ms for launcher window to close and previous window to regain focus */
-    const char *const kPasteNorm[] = {"wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl", NULL};
-    const char *const kPasteTerm[] = {"wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl", NULL};
-    g_spawn_sync(
-        NULL,
-        (char **)(is_term ? kPasteTerm : kPasteNorm),
-        NULL,
-        G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-        NULL, NULL, NULL, NULL, NULL, NULL
-    );
-}
-
 static char *format_history_time(int64_t ts) {
     if (ts <= 0) return g_strdup("--:--");
     g_autoptr(GDateTime) dt = g_date_time_new_from_unix_local(ts);
@@ -558,12 +355,19 @@ static int run_history_picker(const VoxConfig *cfg, const GPtrArray *entries, bo
     g_autofree char *picked = vox_picker_select(cfg, entries, &ui_copy_only);
     if (!picked || !*picked) return 0; /* cancelled with Esc */
 
-    if (!copy_to_wayland_clipboard(picked)) {
-        fprintf(stderr, "volly: wl-copy failed.\n");
-        return 1;
+    if (copy_only || ui_copy_only) {
+        if (!vox_deliver_copy_wayland(picked)) {
+            fprintf(stderr, "volly: wl-copy failed.\n");
+            return 1;
+        }
+        return 0;
     }
-    if (!copy_only && !ui_copy_only) {
-        paste_into_focused_window();
+
+    /* Brief settle so the picker window closes and previous app regains focus before paste. */
+    g_usleep(60000);
+    if (!vox_deliver_paste_wayland(picked, false, false)) {
+        fprintf(stderr, "volly: wl-copy/wtype paste failed.\n");
+        return 1;
     }
     return 0;
 }
@@ -688,8 +492,7 @@ int vox_cmd_history(const char *config_path, const char *action, const char *arg
             return 1;
         }
         const VoxHistoryEntry *e = (const VoxHistoryEntry *)g_ptr_array_index(entries, (guint)(idx - 1));
-        bool ok = copy_to_wayland_clipboard(e->text);
-        if (ok) paste_into_focused_window();
+        bool ok = vox_deliver_paste_wayland(e->text, cfg.asr_restore_clipboard, false);
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return ok ? 0 : 1;
@@ -880,6 +683,12 @@ int vox_cmd_doctor(const char *config_path) {
            g_file_test(cfg_file, G_FILE_TEST_EXISTS) ? "loaded" : "using defaults");
     printf("  HUD layout     : position=%s | palette=%s | intensity=%.2f\n",
            vox_position_name(cfg.position), vox_palette_name(cfg.palette), cfg.glow_intensity);
+    printf("  ASR config     : model=%s | gpu=%s | on_demand=%s | max=%ds | restore_clip=%s\n",
+           cfg.asr_model ? cfg.asr_model : "large-v3-turbo",
+           cfg.asr_use_gpu ? "on" : "off",
+           cfg.asr_on_demand_loading ? "on" : "off",
+           cfg.asr_max_duration_secs,
+           cfg.asr_restore_clipboard ? "on" : "off");
     printf("  LLM cleanup    : mode=%s | app-aware=%s | vocab=%u | snippets=%u | voice-cmds=%s\n",
            vox_cleanup_mode_name(cfg.cleanup_mode),
            cfg.app_aware ? "on" : "off",
@@ -954,6 +763,13 @@ int vox_cmd_init(const char *config_path) {
             "disable_thinking = true\n"
             "app_aware = true\n"
             "vocabulary = [\"volly\", \"Voxtype\", \"Hyprland\", \"CachyOS\", \"Wayland\", \"Matugen\", \"Ollama\"]\n\n"
+            "[asr]\n"
+            "# Built-in native Whisper ASR (used when ASR_BACKEND=builtin; shares VRAM with [preview])\n"
+            "model = \"large-v3-turbo\"\n"
+            "max_duration_secs = 600\n"
+            "use_gpu = true\n"
+            "on_demand_loading = false\n"
+            "restore_clipboard = true\n\n"
             "[preview]\n"
             "# Real-time live words while speaking (set model = \"tiny\"/\"base\"/\"small\" or enabled = false on low-spec hardware)\n"
             "enabled = true\n"
@@ -984,11 +800,11 @@ int vox_cmd_init(const char *config_path) {
             "# Opt-in Siri-style local wake-word (requires WAKE_BACKEND=openwakeword + `volly wake setup`)\n"
             "enabled = false\n"
             "model = \"hey_volly\"\n"
-            "threshold = 0.55\n"
+            "threshold = 0.60\n"
             "cooldown_ms = 2000\n"
             "auto_stop = true\n"
-            "auto_stop_silence_ms = 1800\n"
-            "auto_stop_max_wait_ms = 6000\n"
+            "auto_stop_silence_ms = 3200\n"
+            "auto_stop_max_wait_ms = 8000\n"
             "auto_stop_on_toggle = false\n\n"
             "[commands]\n"
             "# Opt-in hands-free voice commands (\"switch language\", \"türkçe\", \"english\", \"cancel dictation\", trailing \"send it\")\n"

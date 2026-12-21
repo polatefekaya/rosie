@@ -136,6 +136,13 @@ static bool test_config_toml_and_snippets(void) {
         "noise_gate_db = -30.5\n"
         "ceiling_db = -6.0\n"
         "gain = 1.2\n"
+        "[asr]\n"
+        "model = \"small\"\n"
+        "use_gpu = false\n"
+        "on_demand_loading = true\n"
+        "max_duration_secs = 240\n"
+        "threads = 4\n"
+        "restore_clipboard = false\n"
         "[preview]\n"
         "enabled = true\n"
         "model = \"large-v3-turbo\"\n"
@@ -164,6 +171,14 @@ static bool test_config_toml_and_snippets(void) {
     ASSERT_EQ_INT(cfg.palette, VOX_PAL_AURORA);
     ASSERT_NEAR(cfg.glow_intensity, 1.25, 0.001);
     ASSERT_NEAR(cfg.audio_noise_gate_db, -30.5, 0.001);
+    ASSERT_STR_EQ(cfg.asr_model, "small");
+    ASSERT_TRUE(!cfg.asr_use_gpu);
+    ASSERT_TRUE(cfg.asr_on_demand_loading);
+    ASSERT_EQ_INT(cfg.asr_max_duration_secs, 240);
+    ASSERT_EQ_INT(cfg.asr_threads, 4);
+    ASSERT_TRUE(!cfg.asr_restore_clipboard);
+    ASSERT_EQ_INT(cfg.auto_stop_silence_ms, 3200);
+    ASSERT_EQ_INT(cfg.auto_stop_max_wait_ms, 8000);
     ASSERT_STR_EQ(cfg.preview_model, "large-v3-turbo");
     ASSERT_EQ_INT(cfg.preview_expressive, VOX_EXPR_WORD);
     ASSERT_STR_EQ(cfg.primary_language, "en");

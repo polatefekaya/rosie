@@ -6,6 +6,8 @@
 #ifndef VOLLY_ASR_H
 #define VOLLY_ASR_H
 
+#include "config.h"
+#include "preview/preview.h"
 #include "state.h"
 
 #include <stdbool.h>
@@ -17,6 +19,9 @@ typedef enum {
     VOX_ASR_STOPPED,
 } VoxAsrState;
 
+/* Direct in-process audio-level callback for built-in ASR (avoids external audio.sock). */
+typedef void (*VoxAsrAudioLevelCb)(float lo, float hi, float db, void *userdata);
+
 typedef struct {
     const char *name;
     VoxAsrState (*get_state)(const VoxPaths *paths);
@@ -27,6 +32,13 @@ typedef struct {
     int         (*max_duration_secs)(void);
     bool        (*set_language)(const VoxPaths *paths, const char *lang);
     bool        (*check_health)(char *detail_out, size_t detail_cap);
+
+    /* Optional in-process daemon hooks (non-NULL for ASR_BACKEND=builtin). */
+    void       *(*daemon_start)(const VoxConfig *cfg, const VoxPaths *paths,
+                                VoxPreviewEngine *preview,
+                                VoxAsrAudioLevelCb level_cb, void *level_userdata);
+    void        (*daemon_reload)(void *handle, const VoxConfig *cfg);
+    void        (*daemon_stop)(void *handle);
 } VoxAsrBackend;
 
 /* Provided by whichever src/asr/asr_<ASR_BACKEND>.c is compiled in. */

@@ -13,6 +13,7 @@ void vox_paths_init(VoxPaths *p) {
     const char *data    = g_get_user_data_dir();
     p->dir               = g_build_filename(runtime, "voxtype", NULL);
     p->state_file        = g_build_filename(p->dir, "state", NULL);
+    p->ctl_sock          = g_build_filename(p->dir, "volly-ctl.sock", NULL);
     p->audio_sock        = g_build_filename(p->dir, "audio.sock", NULL);
     p->last_text         = g_build_filename(p->dir, "last_text", NULL);
     p->last_notice       = g_build_filename(p->dir, "last_notice.json", NULL);
@@ -39,6 +40,7 @@ void vox_paths_clear(VoxPaths *p) {
     if (!p) return;
     g_clear_pointer(&p->dir, g_free);
     g_clear_pointer(&p->state_file, g_free);
+    g_clear_pointer(&p->ctl_sock, g_free);
     g_clear_pointer(&p->audio_sock, g_free);
     g_clear_pointer(&p->last_text, g_free);
     g_clear_pointer(&p->last_notice, g_free);

@@ -59,6 +59,9 @@ static const VoxAsrBackend kStdinBackend = {
     .max_duration_secs = stdin_max_duration,
     .set_language      = NULL,
     .check_health      = stdin_check_health,
+    .daemon_start      = NULL,
+    .daemon_reload     = NULL,
+    .daemon_stop       = NULL,
 };
 
 const VoxAsrBackend *vox_asr_backend(void) {

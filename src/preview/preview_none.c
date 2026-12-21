@@ -18,13 +18,19 @@ static bool none_check_health(const VoxConfig *cfg, char *detail_out, size_t det
     return true;
 }
 
+static void none_feed(VoxPreviewEngine *e, const float *s, size_t n) {
+    (void)e; (void)s; (void)n;
+}
+
 static const VoxPreviewBackend kNonePreview = {
-    .name         = "none",
-    .create       = none_create,
-    .start        = none_start,
-    .stop         = none_stop,
-    .destroy      = none_destroy,
-    .check_health = none_check_health,
+    .name           = "none",
+    .create         = none_create,
+    .start          = none_start,
+    .start_external = none_start,
+    .feed_pcm       = none_feed,
+    .stop           = none_stop,
+    .destroy        = none_destroy,
+    .check_health   = none_check_health,
 };
 
 const VoxPreviewBackend *vox_preview_backend(void) {

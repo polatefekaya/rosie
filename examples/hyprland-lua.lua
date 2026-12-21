@@ -43,7 +43,7 @@ hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("volly pause toggle"),    { de
 hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("volly pause toggle"),    { desc = "Voxtype toggle recording (AltGr / TR)" })
 hl.bind("CTRL + code:105",        hl.dsp.exec_cmd("volly pause rctrl-tap"), { submap_universal = true, non_consuming = true, desc = "Voxtype double-tap Right Ctrl pause/resume" })
 hl.bind("CTRL + ALT + E",         hl.dsp.exec_cmd("volly edit toggle"),     { desc = "Volly Voice Edit (transform selection)" })
-hl.bind("CTRL + ALT + V",         hl.dsp.exec_cmd("voxtype paste-last"),      { desc = "Voxtype paste last dictation" })
+hl.bind("CTRL + ALT + V",         hl.dsp.exec_cmd("volly paste-last"),        { desc = "Volly paste last dictation" })
 hl.bind("CTRL + ALT + H",         hl.dsp.exec_cmd("volly history pick"),    { desc = "Volly interactive history picker" })
 
 hl.define_submap("voxtype_recording", function()

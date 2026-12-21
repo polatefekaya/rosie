@@ -304,6 +304,23 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         }
     }
 
+    if (g_strcmp0(section, "asr") == 0) {
+        if (g_strcmp0(key, "model") == 0) {
+            g_free(cfg->asr_model);
+            cfg->asr_model = unquote_string(val);
+        } else if (g_strcmp0(key, "max_duration_secs") == 0) {
+            cfg->asr_max_duration_secs = CLAMP((int)strtol(val, NULL, 10), 15, 3600);
+        } else if (g_strcmp0(key, "threads") == 0) {
+            cfg->asr_threads = CLAMP((int)strtol(val, NULL, 10), 0, 32);
+        } else if (g_strcmp0(key, "use_gpu") == 0) {
+            cfg->asr_use_gpu = (g_ascii_strcasecmp(val, "true") == 0);
+        } else if (g_strcmp0(key, "on_demand_loading") == 0) {
+            cfg->asr_on_demand_loading = (g_ascii_strcasecmp(val, "true") == 0);
+        } else if (g_strcmp0(key, "restore_clipboard") == 0) {
+            cfg->asr_restore_clipboard = (g_ascii_strcasecmp(val, "true") == 0);
+        }
+    }
+
     if (g_strcmp0(section, "preview") == 0) {
         if (g_strcmp0(key, "enabled") == 0) {
             cfg->preview_enabled = (g_ascii_strcasecmp(val, "true") == 0);
@@ -428,6 +445,7 @@ void vox_config_clear(VoxConfig *cfg) {
     cfg->custom_color_count = 0;
     g_clear_pointer(&cfg->llm_url, g_free);
     g_clear_pointer(&cfg->llm_model, g_free);
+    g_clear_pointer(&cfg->asr_model, g_free);
     g_clear_pointer(&cfg->preview_model, g_free);
     g_clear_pointer(&cfg->preview_language, g_free);
     g_clear_pointer(&cfg->primary_language, g_free);
@@ -461,10 +479,16 @@ void vox_config_load(
         .llm_model            = g_strdup(VOLLY_DEFAULT_LLM_MODEL),
         .llm_timeout_ms       = 15000,
         .llm_disable_thinking = true,
-        .audio_noise_gate_db  = -32.0,
-        .audio_ceiling_db     = -8.0,
-        .audio_gain           = 1.0,
-        .preview_enabled      = true,
+        .audio_noise_gate_db   = -32.0,
+        .audio_ceiling_db      = -8.0,
+        .audio_gain            = 1.0,
+        .asr_model             = g_strdup("large-v3-turbo"),
+        .asr_max_duration_secs = 600,
+        .asr_threads           = 0,
+        .asr_use_gpu           = true,
+        .asr_on_demand_loading = false,
+        .asr_restore_clipboard = true,
+        .preview_enabled       = true,
         .preview_model        = g_strdup(VOLLY_DEFAULT_PREVIEW_MODEL),
         .preview_language     = g_strdup("auto"),
         .preview_interval_ms  = 550,
@@ -479,11 +503,11 @@ void vox_config_load(
         .history_disk_limit   = 100,
         .wake_enabled           = false,
         .wake_model             = g_strdup("hey_volly"),
-        .wake_threshold         = 0.55,
+        .wake_threshold         = 0.60,
         .wake_cooldown_ms       = 2000,
         .auto_stop_enabled      = true,
-        .auto_stop_silence_ms   = 1800,
-        .auto_stop_max_wait_ms  = 6000,
+        .auto_stop_silence_ms   = 3200,
+        .auto_stop_max_wait_ms  = 8000,
         .auto_stop_on_toggle    = false,
         .commands_enabled       = false,
         .commands_trailing_send = true,

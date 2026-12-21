@@ -188,6 +188,9 @@ static const VoxAsrBackend kVoxtypeBackend = {
     .max_duration_secs = voxtype_max_duration,
     .set_language      = voxtype_set_language,
     .check_health      = voxtype_check_health,
+    .daemon_start      = NULL,
+    .daemon_reload     = NULL,
+    .daemon_stop       = NULL,
 };
 
 const VoxAsrBackend *vox_asr_backend(void) {

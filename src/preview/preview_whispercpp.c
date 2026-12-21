@@ -16,8 +16,8 @@
 
 #include "audio/audio.h"
 #include "hallucination.h"
+#include "whisper_ctx.h"
 
-#include <ggml-backend.h>
 #include <glib.h>
 #include <json-glib/json-glib.h>
 #include <math.h>
@@ -64,10 +64,6 @@ static StyledWord *styled_word_clone(const StyledWord *src) {
 }
 
 struct VoxPreviewEngine {
-    struct whisper_context *ctx;
-    char                   *loaded_model_path;
-    bool                    loaded_use_gpu;
-
     VoxAudioStream         *audio;
     GThread                *worker;
     GMutex                  pcm_lock;
@@ -98,25 +94,6 @@ struct VoxPreviewEngine {
     float                   min_rms;
     float                   min_peak;
 };
-
-static void whisper_quiet_log(enum ggml_log_level level, const char *text, void *userdata) {
-    (void)level;
-    (void)text;
-    (void)userdata;
-}
-
-static char *resolve_model_path(const char *spec) {
-    if (!spec || !*spec) return NULL;
-    if (g_path_is_absolute(spec)) return g_strdup(spec);
-    const char *data_dir = g_get_user_data_dir();
-    g_autofree char *fname = g_str_has_suffix(spec, ".bin")
-        ? g_strdup(spec)
-        : g_strdup_printf("ggml-%s.bin", spec);
-    char *voxtype_path = g_build_filename(data_dir, "voxtype", "models", fname, NULL);
-    if (g_file_test(voxtype_path, G_FILE_TEST_EXISTS)) return voxtype_path;
-    g_free(voxtype_path);
-    return g_build_filename(data_dir, "volly", "models", fname, NULL);
-}
 
 static float compute_audio_stats(const float *buf, size_t n, float *peak_out) {
     if (!buf || n == 0) {
@@ -223,54 +200,6 @@ static char *normalize_word_key(const char *word) {
         if (g_unichar_isalnum(ch)) g_string_append_unichar(out, ch);
     }
     return g_string_free(g_steal_pointer(&out), FALSE);
-}
-
-static void ensure_ggml_loaded(void) {
-    static bool g_ggml_loaded = false;
-    if (!g_ggml_loaded) {
-        ggml_backend_load_all();
-        if (ggml_backend_dev_count() == 0) {
-            ggml_backend_load_all_from_path("/usr/lib/ggml");
-        }
-        g_ggml_loaded = true;
-    }
-}
-
-static ggml_backend_dev_t find_gpu_device(void) {
-    ensure_ggml_loaded();
-    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-    if (!dev) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
-    return dev;
-}
-
-static bool ensure_model_loaded(VoxPreviewEngine *e) {
-    if (!e->model_path || !g_file_test(e->model_path, G_FILE_TEST_EXISTS)) return false;
-    if (e->ctx && g_strcmp0(e->loaded_model_path, e->model_path) == 0 &&
-        e->loaded_use_gpu == e->use_gpu) {
-        return true;
-    }
-
-    if (e->ctx) {
-        whisper_free(e->ctx);
-        e->ctx = NULL;
-    }
-    g_clear_pointer(&e->loaded_model_path, g_free);
-
-    whisper_log_set(whisper_quiet_log, NULL);
-    ensure_ggml_loaded();
-    if (ggml_backend_dev_count() == 0) return false;
-    if (e->use_gpu && !find_gpu_device()) return false;
-
-    struct whisper_context_params cparams = whisper_context_default_params();
-    cparams.use_gpu    = e->use_gpu;
-    cparams.flash_attn = e->use_gpu;
-
-    e->ctx = whisper_init_from_file_with_params(e->model_path, cparams);
-    if (!e->ctx) return false;
-
-    e->loaded_model_path = g_strdup(e->model_path);
-    e->loaded_use_gpu    = e->use_gpu;
-    return true;
 }
 
 /* Strip 1..3-word loops (>= 3 repeats) AND 4..6-word phrase hallucinations (>= 2 repeats)
@@ -407,19 +336,25 @@ static char *run_whisper_phrase(VoxPreviewEngine *e, const float *pcm, size_t n,
     wparams.no_speech_thold  = PREVIEW_NO_SPEECH_MAX;
     wparams.initial_prompt   = NULL;
 
-    if (whisper_full(e->ctx, wparams, trimmed, (int)trim_n) != 0) return NULL;
+    struct whisper_context *ctx = vox_whisper_ctx_lock_and_get(e->model_path, e->use_gpu);
+    if (!ctx) return NULL;
 
+    int rc = whisper_full(ctx, wparams, trimmed, (int)trim_n);
     g_autoptr(GString) fresh = g_string_new(NULL);
-    int n_seg = whisper_full_n_segments(e->ctx);
-    for (int i = 0; i < n_seg; i++) {
-        if (whisper_full_get_segment_no_speech_prob(e->ctx, i) >= PREVIEW_NO_SPEECH_MAX) {
-            continue;
+    if (rc == 0) {
+        int n_seg = whisper_full_n_segments(ctx);
+        for (int i = 0; i < n_seg; i++) {
+            if (whisper_full_get_segment_no_speech_prob(ctx, i) >= PREVIEW_NO_SPEECH_MAX) {
+                continue;
+            }
+            g_autofree char *clean = sanitize_preview_segment(whisper_full_get_segment_text(ctx, i));
+            if (!clean) continue;
+            if (fresh->len > 0) g_string_append_c(fresh, ' ');
+            g_string_append(fresh, clean);
         }
-        g_autofree char *clean = sanitize_preview_segment(whisper_full_get_segment_text(e->ctx, i));
-        if (!clean) continue;
-        if (fresh->len > 0) g_string_append_c(fresh, ' ');
-        g_string_append(fresh, clean);
     }
+    vox_whisper_ctx_unlock();
+    if (rc != 0) return NULL;
 
     if (fresh->len == 0) return NULL;
     g_autofree char *deduped = strip_repetition_loops(fresh->str);
@@ -548,7 +483,10 @@ static void serialize_preview(
 
 static gpointer preview_worker_thread(gpointer arg) {
     VoxPreviewEngine *e = (VoxPreviewEngine *)arg;
-    if (!ensure_model_loaded(e)) return NULL;
+    /* Pre-warm shared model once on thread start so first spoken phrase is instant. */
+    struct whisper_context *warm = vox_whisper_ctx_lock_and_get(e->model_path, e->use_gpu);
+    if (!warm) return NULL;
+    vox_whisper_ctx_unlock();
 
     g_autofree float *snapshot = g_new0(float, PHRASE_MAX_SAMPLES);
     g_autoptr(GPtrArray) committed     = g_ptr_array_new_with_free_func(styled_word_free);
@@ -697,13 +635,18 @@ static void whispercpp_stop(VoxPreviewEngine *e) {
     }
 }
 
-static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const VoxPaths *paths) {
+static void whispercpp_start_impl(
+    VoxPreviewEngine *e,
+    const VoxConfig  *cfg,
+    const VoxPaths   *paths,
+    bool              external_audio
+) {
     if (!e || !cfg || !paths || !cfg->preview_enabled) return;
-    if (g_strcmp0(vox_audio_backend()->name, "none") == 0) return;
+    if (!external_audio && g_strcmp0(vox_audio_backend()->name, "none") == 0) return;
 
     whispercpp_stop(e);
 
-    g_autofree char *mpath = resolve_model_path(cfg->preview_model);
+    g_autofree char *mpath = vox_whisper_resolve_model(cfg->preview_model);
     if (!mpath || !g_file_test(mpath, G_FILE_TEST_EXISTS)) return;
 
     g_free(e->model_path);
@@ -717,9 +660,10 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
     e->pause_buffer_path = g_strdup(paths->pause_buffer);
     /* Respect the active primary/secondary language so live preview never drifts or translates! */
     e->language          = vox_active_language(paths, cfg);
-    fprintf(stderr, "volly: live preview start (lang=%s, model=%s)\n",
+    fprintf(stderr, "volly: live preview start (lang=%s, model=%s, shared_mic=%s)\n",
             e->language ? e->language : "auto",
-            cfg->preview_model ? cfg->preview_model : "default");
+            cfg->preview_model ? cfg->preview_model : "default",
+            external_audio ? "yes" : "no");
     fflush(stderr);
     e->expressive  = cfg->preview_expressive;
     e->interval_ms = cfg->preview_interval_ms;
@@ -741,23 +685,33 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
     g_mutex_unlock(&e->pcm_lock);
 
     atomic_store(&e->active, true);
-    e->audio = vox_audio_backend()->start(on_audio_samples, e);
-    if (!e->audio) {
-        atomic_store(&e->active, false);
-        return;
+    if (!external_audio) {
+        e->audio = vox_audio_backend()->start(on_audio_samples, e);
+        if (!e->audio) {
+            atomic_store(&e->active, false);
+            return;
+        }
     }
 
     e->worker = g_thread_new("volly-preview", preview_worker_thread, e);
 }
 
+static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const VoxPaths *paths) {
+    whispercpp_start_impl(e, cfg, paths, false);
+}
+
+static void whispercpp_start_external(VoxPreviewEngine *e, const VoxConfig *cfg, const VoxPaths *paths) {
+    whispercpp_start_impl(e, cfg, paths, true);
+}
+
+static void whispercpp_feed_pcm(VoxPreviewEngine *e, const float *samples, size_t count) {
+    if (!e || !samples || count == 0) return;
+    on_audio_samples(samples, count, e);
+}
+
 static void whispercpp_destroy(VoxPreviewEngine *e) {
     if (!e) return;
     whispercpp_stop(e);
-    if (e->ctx) {
-        whisper_free(e->ctx);
-        e->ctx = NULL;
-    }
-    g_free(e->loaded_model_path);
     g_free(e->model_path);
     g_free(e->output_path);
     g_free(e->json_path);
@@ -779,17 +733,16 @@ static bool whispercpp_check_health(const VoxConfig *cfg, char *detail_out, size
         snprintf(detail_out, detail_cap, "AUDIO_BACKEND=none (live preview inactive)");
         return true;
     }
-    g_autofree char *mpath = resolve_model_path(cfg->preview_model);
+    g_autofree char *mpath = vox_whisper_resolve_model(cfg->preview_model);
     if (!mpath || !g_file_test(mpath, G_FILE_TEST_EXISTS)) {
-        snprintf(detail_out, detail_cap, "model '%s' not found (expected %s; run: voxtype setup --download --model %s)",
+        snprintf(detail_out, detail_cap, "model '%s' not found (expected %s)",
                  cfg->preview_model ? cfg->preview_model : "small",
-                 mpath ? mpath : "unset",
-                 cfg->preview_model ? cfg->preview_model : "small");
+                 mpath ? mpath : "unset");
         return false;
     }
 
-    ggml_backend_dev_t gpu = find_gpu_device();
-    if (cfg->preview_use_gpu && !gpu) {
+    const char *gpu_name = vox_whisper_gpu_device_name();
+    if (cfg->preview_use_gpu && !gpu_name) {
         snprintf(detail_out, detail_cap,
                  "GPU backend missing (install ggml-vulkan on Arch/CachyOS, or set use_gpu=false with model=tiny)");
         return false;
@@ -797,7 +750,7 @@ static bool whispercpp_check_health(const VoxConfig *cfg, char *detail_out, size
 
     snprintf(detail_out, detail_cap, "audio=%s | device=%s | model=%s | expressive=%s | interval=%dms",
              vox_audio_backend()->name,
-             (cfg->preview_use_gpu && gpu) ? ggml_backend_dev_name(gpu) : "CPU",
+             (cfg->preview_use_gpu && gpu_name) ? gpu_name : "CPU",
              cfg->preview_model,
              vox_expressive_name(cfg->preview_expressive),
              cfg->preview_interval_ms);
@@ -805,12 +758,14 @@ static bool whispercpp_check_health(const VoxConfig *cfg, char *detail_out, size
 }
 
 static const VoxPreviewBackend kWhisperCppPreview = {
-    .name         = "whispercpp",
-    .create       = whispercpp_create,
-    .start        = whispercpp_start,
-    .stop         = whispercpp_stop,
-    .destroy      = whispercpp_destroy,
-    .check_health = whispercpp_check_health,
+    .name           = "whispercpp",
+    .create         = whispercpp_create,
+    .start          = whispercpp_start,
+    .start_external = whispercpp_start_external,
+    .feed_pcm       = whispercpp_feed_pcm,
+    .stop           = whispercpp_stop,
+    .destroy        = whispercpp_destroy,
+    .check_health   = whispercpp_check_health,
 };
 
 const VoxPreviewBackend *vox_preview_backend(void) {

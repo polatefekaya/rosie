@@ -22,6 +22,7 @@ static void print_help(void) {
         "  postprocess             Clean raw dictation from stdin (guard + commands + snippets + LLM)\n"
         "  edit [toggle|start|cancel]  Voice Edit: transform highlighted selection by voice\n"
         "  pause <action>          Session control: ptt-start | ptt-stop | rctrl-tap | toggle | submit | cancel\n"
+        "  paste-last              Re-paste the most recent dictation into the focused window\n"
         "  post-output             Reset compositor submap and press Return when submitted via Enter\n"
         "  notice [title] [body]   Route a notification (or SWAYNC_* env) to the HUD\n"
         "  lang [toggle|primary|secondary|get]    Switch active spoken language with HUD animation\n"
@@ -86,6 +87,7 @@ int main(int argc, char **argv) {
     if (strcmp(subcmd, "postprocess") == 0) return vox_cmd_postprocess(cfg_path);
     if (strcmp(subcmd, "edit") == 0)        return vox_cmd_edit(cfg_path, extra1);
     if (strcmp(subcmd, "pause") == 0)       return vox_cmd_pause(cfg_path, extra1);
+    if (strcmp(subcmd, "paste-last") == 0)  return vox_cmd_paste_last(cfg_path);
     if (strcmp(subcmd, "post-output") == 0) return vox_cmd_post_output();
     if (strcmp(subcmd, "notice") == 0)      return vox_cmd_notice(extra1, extra2, NULL);
     if (strcmp(subcmd, "lang") == 0)        return vox_cmd_lang(cfg_path, extra1);

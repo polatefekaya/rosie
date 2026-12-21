@@ -1,7 +1,7 @@
 [Unit]
-Description=volly — Native C17 Ambient-Glow Wayland Overlay HUD
+Description=Volly — Native C17 Local Voice Dictation & Ambient-Glow Wayland HUD
 PartOf=graphical-session.target
-After=graphical-session.target voxtype.service
+After=graphical-session.target pipewire.service pipewire-pulse.service
 
 [Service]
 Type=simple

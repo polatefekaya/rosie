@@ -121,12 +121,19 @@ void vox_compositor_clear(VoxWindowContext *ctx) {
     ctx->profile = "prose";
 }
 
-void vox_compositor_reset_submap(void) {
+void vox_compositor_set_submap(const char *submap) {
 #if VOLLY_ENABLE_HYPRLAND
-    if (!g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return;
-    const char *argv[] = {"hyprctl", "dispatch", "hl.dsp.submap(\"reset\")", NULL};
+    if (!submap || !*submap || !g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return;
+    g_autofree char *expr = g_strdup_printf("hl.dsp.submap(\"%s\")", submap);
+    const char *argv[] = {"hyprctl", "dispatch", expr, NULL};
     g_spawn_sync(NULL, (char **)argv, NULL,
                  G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
                  NULL, NULL, NULL, NULL, NULL, NULL);
+#else
+    (void)submap;
 #endif
+}
+
+void vox_compositor_reset_submap(void) {
+    vox_compositor_set_submap("reset");
 }

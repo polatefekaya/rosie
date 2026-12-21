@@ -81,6 +81,14 @@ typedef struct {
     double         audio_ceiling_db;    /* dBFS mapped to 100% bar height (default -8.0) */
     double         audio_gain;          /* visual sensitivity multiplier (default 1.0) */
 
+    /* Built-in native Whisper ASR settings ([asr] in config.toml, used when ASR_BACKEND=builtin). */
+    char          *asr_model;            /* "large-v3-turbo", "small", "base", or full .bin path */
+    int            asr_max_duration_secs;/* max single recording length (default 600 = 10 min) */
+    int            asr_threads;          /* 0 = auto */
+    bool           asr_use_gpu;          /* default true (Vulkan/CUDA/Metal) */
+    bool           asr_on_demand_loading;/* true = unload Whisper VRAM between recordings */
+    bool           asr_restore_clipboard;/* true = restore user's clipboard after pasting */
+
     /* Real-time live caption preview settings ([preview] in config.toml). */
     bool           preview_enabled;
     char          *preview_model;       /* "tiny", "base", "small", or full path to .bin */

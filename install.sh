@@ -53,7 +53,14 @@ check_deps() {
     elif [[ ! " ${MAKE_ARGS[*]} " =~ "AUDIO_BACKEND=none" ]]; then
         pkgs+=(libpipewire-0.3)
     fi
+    local need_whisper=0
     if [[ ! " ${MAKE_ARGS[*]} " =~ "PREVIEW_BACKEND=none" ]]; then
+        need_whisper=1
+    fi
+    if [[ ! " ${MAKE_ARGS[*]} " =~ "ASR_BACKEND=voxtype" ]] && [[ ! " ${MAKE_ARGS[*]} " =~ "ASR_BACKEND=stdin" ]]; then
+        need_whisper=1
+    fi
+    if (( need_whisper == 1 )); then
         pkgs+=(whisper)
         if command -v pacman >/dev/null 2>&1 && [[ ! -f /usr/lib/ggml/libggml-vulkan.so ]]; then
             missing+=(ggml-vulkan)

@@ -8,8 +8,8 @@ TARGET  := build/volly
 OBJDIR  := build/obj
 
 # Validate backend choices early with clear error messages
-ifeq ($(filter $(ASR_BACKEND),voxtype stdin),)
-  $(error Unsupported ASR_BACKEND='$(ASR_BACKEND)'. Expected: voxtype or stdin)
+ifeq ($(filter $(ASR_BACKEND),builtin voxtype stdin),)
+  $(error Unsupported ASR_BACKEND='$(ASR_BACKEND)'. Expected: builtin, voxtype, or stdin)
 endif
 ifeq ($(filter $(LLM_BACKEND),openai none),)
   $(error Unsupported LLM_BACKEND='$(LLM_BACKEND)'. Expected: openai or none)
@@ -35,7 +35,14 @@ endif
 ifeq ($(AUDIO_BACKEND),pulse)
   PKGS += libpulse-simple
 endif
+NEED_WHISPER := 0
+ifeq ($(ASR_BACKEND),builtin)
+  NEED_WHISPER := 1
+endif
 ifeq ($(PREVIEW_BACKEND),whispercpp)
+  NEED_WHISPER := 1
+endif
+ifeq ($(NEED_WHISPER),1)
   PKGS += whisper
 endif
 
@@ -88,6 +95,7 @@ SRCS := src/main.c \
         src/physics.c \
         src/hallucination.c \
         src/voice_cmd.c \
+        src/deliver.c \
         src/caption.c \
         src/render.c \
         src/picker.c \
@@ -99,6 +107,9 @@ SRCS := src/main.c \
         src/audio/audio_$(AUDIO_BACKEND).c \
         src/preview/preview_$(PREVIEW_BACKEND).c \
         src/wake/wake_$(WAKE_BACKEND).c
+ifeq ($(NEED_WHISPER),1)
+  SRCS += src/whisper_ctx.c
+endif
 
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)

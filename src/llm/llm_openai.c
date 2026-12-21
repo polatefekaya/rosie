@@ -49,6 +49,12 @@ char *vox_llm_build_prompt(const VoxConfig *cfg, const char *app_profile) {
         }
     }
 
+    g_string_append(
+        s,
+        "This voice dictation app is named Volly (spelled V-o-l-l-y, without an 'e'). "
+        "When the speaker refers to this app or tool (often misheard by speech-to-text as 'volley', 'vally', 'voly', or 'voli'), spell it as Volly. "
+    );
+
     if (cfg && cfg->vocabulary && cfg->vocabulary->len > 0) {
         g_string_append(s, "Exact spelling reference for domain terms (use only if the speaker said that term): ");
         for (guint i = 0; i < cfg->vocabulary->len; i++) {

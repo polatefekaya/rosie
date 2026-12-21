@@ -1,8 +1,8 @@
-# volly
+# Volly
 
-A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation companion built to sit alongside [**Voxtype**](https://voxtype.io) (or any custom ASR pipeline) and local LLMs like [**Ollama**](https://ollama.com).
+A fully standalone native **C17** local voice-dictation engine & ambient-glow Wayland HUD powered by built-in [**whisper.cpp**](https://github.com/ggml-org/whisper.cpp) GPU ASR, [**openWakeWord**](https://github.com/dscripka/openWakeWord) (*"Hey Volly"*), and local LLMs like [**Ollama**](https://ollama.com) (`gemma4:e2b`).
 
-`volly` does not replace Voxtype — it complements it. Voxtype handles speech capture, local Whisper transcription, and Wayland text injection; `volly` compiles into a single **~100 KB native binary** that renders the floating Material 3 ambient-glow overlay, streams real-time audio waveforms, routes notifications, manages pause/resume recording segments, and cleans transcripts through a fast local LLM with app-aware formatting and personal vocabulary.
+`Volly` compiles into a single native C17 binary with **zero external dictation daemon required**: one resident `whisper.cpp` GPU model and one PipeWire/Pulse mic stream drive the 144 Hz Material 3 ambient-glow overlay, kinetic volume-expressive live captions, final Whisper transcription, local LLM copy-editing, Voice Edit, and Wayland clipboard-preserving paste — all in-process. Prefer an external ASR daemon like [**Voxtype**](https://voxtype.io) or a custom pipeline? Switch `ASR_BACKEND=voxtype|stdin` in [`build.conf`](build.conf) and rebuild with zero `.c` edits.
 
 ## Highlights
 
@@ -13,14 +13,18 @@ A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation comp
 - **Ambient edge-anchored glow behind a borderless pill:**
   - Inspired by Google's AI-era Material 3 / Gemini overlay aesthetic, `volly` paints a continuously flowing 3-color light wash emerging seamlessly from the anchored screen edge behind a borderless tonal pill on Wayland's `overlay` layer (above fullscreen apps, 100% click-through, never stealing focus).
   - Clean humanist sans-serif typography (`Adwaita Sans` / `Fira Sans` / `Noto Sans`) and live Matugen wallpaper color sync (`~/.config/hypr/colors.conf`) with a dark Material 3 fallback.
-- **9 anchorable positions & 5 curated palettes (max 3 colors):**
+- **7 anchorable positions & curated palettes (max 3 colors):**
   - Stick the HUD to `bottom-center`, `bottom-left`, `bottom-right`, `top-center`, `top-left`, `top-right`, or `center` — with automatic edge-aware glow & caption alignment.
-  - Palettes: `gemini` *(default)*, `matugen`, `aurora`, `sunset`, or `custom` (up to 3 hex colors). Changes in `~/.config/volly/config.toml` hot-reload live.
-- **Real-time waveform, live captions & token-by-token polishing:**
-  - Reads binary audio frames directly from Voxtype's `audio.sock` Unix socket at 60 FPS with damped spring physics (26 crisp rounded bars + smooth level bar).
-  - **Live preview while speaking (`PREVIEW_BACKEND=whispercpp`):** Passively taps your mic via pluggable `AUDIO_BACKEND=pipewire|pulse|none` to display live partial words directly under the waveform while Voxtype records `large-v3-turbo` in parallel. Choose `model = "small"`, `"base"`, `"tiny"`, or `enabled = false` in `config.toml` to match your hardware.
-  - **Zero-flicker LLM token streaming (`stream: true` SSE):** When you stop speaking, the live preview stays calmly visible until the very first cleaned `gemma4:e2b` token streams in, smoothly polishing your text token by token right inside the pill before pasting.
-  - Clear visual states for **Recording**, **Paused**, **Transcribing / Polishing**, **Delivered**, and **Notices** (routes Voxtype warnings/limits out of your notification corner into the HUD).
+  - Palettes: `gemini` *(default)*, `matugen`, `aurora`, `sunset`, or custom `[themes]` mapped per language (`[language.themes]`). Changes in `~/.config/volly/config.toml` hot-reload live.
+- **Standalone C17 Whisper.cpp ASR + Shared GPU Model & Single Mic Stream (`ASR_BACKEND=builtin`):**
+  - Shares **one** resident `whisper.cpp` GPU context (`large-v3-turbo` on Vulkan/CUDA/ROCm) between live kinetic preview and final transcription — cutting VRAM usage in half (~1.6 GB saved vs running a separate daemon).
+  - Opens **one** PipeWire/Pulse mic stream per session feeding HUD waveform bars, live preview, and the dynamic growable PCM buffer (freed back to 0 bytes immediately on idle, plus optional `on_demand_loading = true` for low-VRAM laptops).
+  - Preserves your Wayland clipboard automatically (`restore_clipboard = true`) and detects terminals (`Ctrl+Shift+V` vs `Ctrl+V`).
+- **Hands-free *"Hey Volly"* Wake-Word + Auto-Stop on Silence + Voice Commands:**
+  - Bundled custom `hey_volly.onnx` wake-word model (`WAKE_BACKEND=openwakeword`, ~1.2% CPU), configurable silence auto-stop (`auto_stop_silence_ms = 3200`), and opt-in bilingual voice commands (`[commands]`).
+- **144 Hz Kinetic Live Captions & Token-by-Token Polishing:**
+  - **Live preview while speaking (`PREVIEW_BACKEND=whispercpp`):** Displays volume-expressive spring-animated words directly above/below the pill while speaking.
+  - **Zero-flicker LLM token streaming (`stream: true` SSE):** When you stop speaking, the live preview stays calmly visible until the very first cleaned `gemma4:e2b` token streams in, smoothly polishing your text token by token before pasting.
 - **Pause & resume mid-thought:**
   - Rapidly double-tap `Right Ctrl` while recording to pause without burning your recording timer; double-tap `Right Ctrl` again to resume. `volly` buffers segments in RAM and stitches everything into one unified LLM cleanup pass at the end.
 - **Voice Edit (Transform Selection):**
@@ -118,6 +122,8 @@ Everything lives in one binary:
 | `volly pause {rctrl-tap\|pause-toggle\|toggle\|cancel}` | Control recording toggle, double-tap pause/resume, or cancel |
 | `volly notice [summary] [body]` | Push a notice to the HUD (reads `SWAYNC_*` env vars automatically) |
 | `volly lang [toggle\|primary\|secondary\|get]` | Switch active spoken language (primary ↔ secondary) and trigger the HUD flip animation |
+| `volly paste-last` | Re-paste the most recent delivered dictation cleanly (clipboard-preserving) |
+| `volly wake [status\|toggle\|on\|off\|setup]` | Inspect, mute/unmute, or install *"Hey Volly"* openWakeWord ONNX assets |
 | `volly history [pick\|paste <N>\|--json\|clear]` | Browse, fuzzy-pick & paste, export JSON, or clear configurable RAM + optional disk history |
 | `volly doctor` | Verify compiled backends, compositor detection, ASR health, LLM response time, and Wayland tools |
 | `volly init` | Generate a starter `~/.config/volly/config.toml` |
@@ -141,10 +147,11 @@ Available options in [`build.conf`](build.conf):
 
 | Option | Values | Default |
 | :--- | :--- | :--- |
-| `ASR_BACKEND` | `voxtype`, `stdin` | `voxtype` |
+| `ASR_BACKEND` | `builtin`, `voxtype`, `stdin` | `builtin` |
 | `LLM_BACKEND` | `openai`, `none` *(drops `libcurl`)* | `openai` |
 | `AUDIO_BACKEND` | `pipewire`, `pulse`, `none` | `pipewire` |
-| `PREVIEW_BACKEND` | `whispercpp`, `none` *(drops `libwhisper`)* | `whispercpp` |
+| `PREVIEW_BACKEND` | `whispercpp`, `none` *(drops `libwhisper` when `ASR_BACKEND != builtin`)* | `whispercpp` |
+| `WAKE_BACKEND` | `openwakeword`, `none` *(drops `libonnxruntime`)* | `none` *(auto-enabled by `install.sh` when `onnxruntime` is installed)* |
 | `ENABLE_HYPRLAND` / `ENABLE_SWAY` / `ENABLE_NIRI` | `1`, `0` | `1` |
 | `DEFAULT_POSITION` | Any of the 7 positions | `bottom-center` |
 | `DEFAULT_PALETTE` | `gemini`, `matugen`, `aurora`, `sunset`, `custom` | `gemini` |

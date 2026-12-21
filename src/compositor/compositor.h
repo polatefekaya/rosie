@@ -14,7 +14,8 @@ typedef struct {
 void vox_compositor_query_active(VoxWindowContext *ctx);
 void vox_compositor_clear(VoxWindowContext *ctx);
 
-/* Reset compositor submap (Hyprland no-op on other compositors). */
+/* Enter or reset a compositor submap (Hyprland no-op on other compositors). */
+void vox_compositor_set_submap(const char *submap);
 void vox_compositor_reset_submap(void);
 
 /* Return detected compositor name ("hyprland", "sway", "niri", or "wayland"). */

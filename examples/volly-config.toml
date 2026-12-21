@@ -49,8 +49,19 @@ disable_thinking = true
 # Automatically adapt formatting style to the focused window (code, terminal, chat, prose)
 app_aware = true
 
-# Custom spelling/casing hints preserved during LLM cleanup (e.g. project names, people, jargon)
-vocabulary = ["volly", "Voxtype", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama", "C17"]
+# Custom spelling/casing hints preserved during ASR + LLM cleanup (e.g. project names, people, jargon)
+vocabulary = ["Volly", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama", "C17"]
+
+[asr]
+# Built-in C17 Whisper.cpp Speech-to-Text engine (shared GPU model with [preview] -> zero duplicate VRAM!)
+# Options: "large-v3-turbo" (default, 1.62 GB), "small", "base", "tiny", or full .bin path
+model = "large-v3-turbo"
+use_gpu = true
+# Keep false (default) for instant <0.3s transcription; set true on low-VRAM laptops to unload when idle
+on_demand_loading = false
+max_duration_secs = 180
+threads = 0
+restore_clipboard = true
 
 [audio]
 # Microphone noise gate & visual gain (calibrates BOTH waveform bars and live preview VAD)
@@ -111,12 +122,12 @@ disk_limit = 100
 enabled = false
 # Bundled "hey_volly" (default), openWakeWord names ("hey_jarvis", "hey_mycroft", "alexa"), or custom .onnx path
 model = "hey_volly"
-threshold = 0.55
+threshold = 0.60
 cooldown_ms = 2000
 # Configurable Auto-Stop on Silence (automatically ends hands-free recordings after trailing silence):
 auto_stop = true
-auto_stop_silence_ms = 1800
-auto_stop_max_wait_ms = 6000
+auto_stop_silence_ms = 3200
+auto_stop_max_wait_ms = 8000
 # Set true to also auto-stop keyboard toggle sessions (Right Ctrl + Right Alt) after silence:
 auto_stop_on_toggle = false
 

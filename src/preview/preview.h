@@ -22,8 +22,14 @@ typedef struct {
     /* Create engine context (model loads lazily on first recording). */
     VoxPreviewEngine *(*create)(void);
 
-    /* Begin tapping the mic and periodically updating paths->live_preview. */
+    /* Begin tapping the mic itself and periodically updating paths->live_preview. */
     void (*start)(VoxPreviewEngine *eng, const VoxConfig *cfg, const VoxPaths *paths);
+
+    /* Start worker WITHOUT opening a second mic stream (builtin ASR pushes PCM via feed_pcm). */
+    void (*start_external)(VoxPreviewEngine *eng, const VoxConfig *cfg, const VoxPaths *paths);
+
+    /* Push 16 kHz mono float PCM samples when started via start_external(). */
+    void (*feed_pcm)(VoxPreviewEngine *eng, const float *samples, size_t count);
 
     /* Stop capturing mic & worker loop (keeps last live_preview.txt on disk for handoff). */
     void (*stop)(VoxPreviewEngine *eng);

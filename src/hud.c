@@ -81,6 +81,7 @@ typedef struct {
     VoxPreviewEngine *preview;
     VoxWakeEngine    *wake;
     bool              wake_running;
+    void             *asr_daemon; /* non-NULL when ASR_BACKEND=builtin runs in-process */
     GFileMonitor     *dir_monitor;
     GIOChannel   *audio_chan;
     guint         audio_watch_id;
@@ -328,6 +329,9 @@ static void hud_reload_configs_if_changed(HudApp *h) {
         if (h->cfg.position != old_pos) {
             hud_apply_position(h);
         }
+        if (h->asr_daemon && vox_asr_backend()->daemon_reload) {
+            vox_asr_backend()->daemon_reload(h->asr_daemon, &h->cfg);
+        }
     }
 }
 
@@ -565,8 +569,10 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         gtk_widget_set_visible(h->progress_area, FALSE);
         hud_show_window(h);
 
-        /* Start passive live-caption preview tap (PipeWire/Pulse -> whisper.cpp) if enabled. */
-        if (!h->preview_mode && h->preview) {
+        /* Start passive live-caption preview tap ONLY when an external ASR daemon (Voxtype)
+         * is used. When ASR_BACKEND=builtin is active, it feeds preview directly from its single mic stream!
+         */
+        if (!h->preview_mode && h->preview && !h->asr_daemon) {
             vox_preview_backend()->start(h->preview, &h->cfg, &h->paths);
         }
 
@@ -707,9 +713,36 @@ static void on_runtime_dir_changed(
     } else if (g_strcmp0(name, "wake_muted") == 0) {
         hud_reload_configs_if_changed(h);
         hud_sync_wake_listener(h);
-    } else if (g_strcmp0(name, "audio.sock") == 0 && !h->audio_chan) {
+    } else if (g_strcmp0(name, "audio.sock") == 0 && !h->audio_chan && !h->asr_daemon) {
         hud_schedule_audio_reconnect(h);
     }
+}
+
+/* Shared waveform & noise-gate audio level updater (used by both builtin ASR and audio.sock). */
+static void hud_push_audio_sample(HudApp *h, float lo, float hi, float db) {
+    double gate_db = h->cfg.audio_noise_gate_db;
+    double ceil_db = fmax(gate_db + 6.0, h->cfg.audio_ceiling_db);
+    double gain    = h->cfg.audio_gain;
+
+    /* Hard noise gate: room/fan noise below gate_db stays cleanly flat at 0.0. */
+    double level = 0.0;
+    if ((double)db > gate_db) {
+        double db_norm  = CLAMP(((double)db - gate_db) / (ceil_db - gate_db), 0.0, 1.0);
+        double gate_amp = pow(10.0, gate_db / 20.0);
+        double amp      = fmax(fabs((double)lo), fabs((double)hi));
+        double amp_norm = (amp > gate_amp)
+            ? CLAMP(pow((amp - gate_amp) * 3.8 * gain, 0.72), 0.0, 1.0)
+            : 0.0;
+        level = CLAMP(fmax(db_norm * gain, amp_norm * 0.85), 0.0, 1.0);
+    }
+
+    memmove(&h->raw_levels[0], &h->raw_levels[1], (NUM_BARS - 1) * sizeof(double));
+    h->raw_levels[NUM_BARS - 1] = level;
+    h->current_db = (double)db;
+}
+
+static void on_builtin_audio_level(float lo, float hi, float db, void *userdata) {
+    hud_push_audio_sample((HudApp *)userdata, lo, hi, db);
 }
 
 /* Non-blocking audio.sock reader: parses 16-byte `<Ifff` (seq, min, max, dB) frames. */
@@ -757,26 +790,7 @@ static gboolean on_audio_sock_event(GIOChannel *src, GIOCondition cond, gpointer
                 memcpy(&hi, h->sock_buf + 8, 4);
                 memcpy(&db, h->sock_buf + 12, 4);
                 h->sock_buf_len = 0;
-
-                double gate_db = h->cfg.audio_noise_gate_db;
-                double ceil_db = fmax(gate_db + 6.0, h->cfg.audio_ceiling_db);
-                double gain    = h->cfg.audio_gain;
-
-                /* Hard noise gate: room/fan noise below gate_db stays cleanly flat at 0.0. */
-                double level = 0.0;
-                if ((double)db > gate_db) {
-                    double db_norm  = CLAMP(((double)db - gate_db) / (ceil_db - gate_db), 0.0, 1.0);
-                    double gate_amp = pow(10.0, gate_db / 20.0);
-                    double amp      = fmax(fabs((double)lo), fabs((double)hi));
-                    double amp_norm = (amp > gate_amp)
-                        ? CLAMP(pow((amp - gate_amp) * 3.8 * gain, 0.72), 0.0, 1.0)
-                        : 0.0;
-                    level = CLAMP(fmax(db_norm * gain, amp_norm * 0.85), 0.0, 1.0);
-                }
-
-                memmove(&h->raw_levels[0], &h->raw_levels[1], (NUM_BARS - 1) * sizeof(double));
-                h->raw_levels[NUM_BARS - 1] = level;
-                h->current_db = (double)db;
+                hud_push_audio_sample(h, lo, hi, db);
             }
         }
     }
@@ -1268,7 +1282,16 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         if (h->dir_monitor) {
             g_signal_connect(h->dir_monitor, "changed", G_CALLBACK(on_runtime_dir_changed), h);
         }
-        try_connect_audio_sock(h);
+        /* Start built-in ASR engine in-process if compiled with ASR_BACKEND=builtin,
+         * otherwise connect to external Voxtype audio.sock.
+         */
+        if (vox_asr_backend()->daemon_start) {
+            h->asr_daemon = vox_asr_backend()->daemon_start(
+                &h->cfg, &h->paths, h->preview, on_builtin_audio_level, h
+            );
+        } else {
+            try_connect_audio_sock(h);
+        }
 
         /* Sync initial state if ASR daemon is already recording when HUD starts. */
         VoxAsrState st = vox_asr_backend()->get_state(&h->paths);
@@ -1323,6 +1346,10 @@ int vox_hud_run(const VoxHudOptions *opts) {
 
     hud_stop_ticking(&h);
     hud_close_audio_socket(&h);
+    if (h.asr_daemon && vox_asr_backend()->daemon_stop) {
+        vox_asr_backend()->daemon_stop(h.asr_daemon);
+        h.asr_daemon = NULL;
+    }
     if (h.preview) {
         vox_preview_backend()->destroy(h.preview);
         h.preview = NULL;

@@ -14,6 +14,9 @@ int vox_cmd_pause(const char *config_path, const char *action);
 /* Called by ASR post_output_command: resets compositor submap and sends Return if armed. */
 int vox_cmd_post_output(void);
 
+/* Re-paste the most recent delivered dictation into the focused Wayland window. */
+int vox_cmd_paste_last(const char *config_path);
+
 /* Receive a notification (via SWAYNC_* env or args) and route it to the bottom HUD. */
 int vox_cmd_notice(const char *summary, const char *body, const char *urgency);
 
