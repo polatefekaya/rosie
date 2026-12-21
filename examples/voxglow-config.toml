@@ -71,11 +71,21 @@ expressive_text = "char"
 interval_ms = 350
 use_gpu = true
 
+[themes]
+# Define reusable 3-color themes and assign them to languages below (multiple languages can share a theme!).
+turkish = ["#e81e34", "#ff4d5a", "#ff8590"]
+# ocean   = ["#2274ff", "#1cdbf0", "#6862ff"]
+
 [language]
 # Primary (default) and secondary spoken languages (ISO-639-1 codes).
-# Press Right Ctrl + Right Alt + Right Shift to toggle between them with a HUD animation.
+# Press Right Ctrl + Right Alt + Right Shift while idle to toggle between them.
 primary = "en"
 secondary = "tr"
+
+[language.themes]
+# Assign any built-in palette (gemini, aurora, sunset, matugen) or custom [themes] name per language.
+en = "gemini"
+tr = "turkish"
 
 [history]
 # RAM-only session history ($XDG_RUNTIME_DIR/voxtype/history.jsonl — wiped on reboot)

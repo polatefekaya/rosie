@@ -176,6 +176,15 @@ static char *unquote_string(const char *raw) {
 }
 
 /* Normalize a snippet trigger: UTF-8 lowercase, collapse spaces, strip outer punctuation. */
+static void named_theme_free(gpointer ptr) {
+    VoxNamedTheme *nt = (VoxNamedTheme *)ptr;
+    if (!nt) return;
+    for (size_t i = 0; i < VOX_MAX_CUSTOM_COLORS; i++) {
+        g_free(nt->colors[i]);
+    }
+    g_free(nt);
+}
+
 static char *normalize_trigger(const char *raw) {
     if (!raw) return g_strdup("");
     g_autofree char *lower = g_utf8_strdown(raw, -1);
@@ -326,6 +335,39 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         }
     }
 
+    if (g_strcmp0(section, "themes") == 0) {
+        g_autofree char *raw_name = unquote_string(key);
+        char *name = g_utf8_strdown(raw_name, -1);
+        g_strstrip(name);
+        g_autoptr(GPtrArray) tmp = g_ptr_array_new_with_free_func(g_free);
+        parse_string_array(val, tmp, VOX_MAX_CUSTOM_COLORS);
+        if (*name && tmp->len > 0) {
+            VoxNamedTheme *nt = g_new0(VoxNamedTheme, 1);
+            nt->count = tmp->len;
+            for (size_t i = 0; i < tmp->len; i++) {
+                nt->colors[i] = g_strdup((const char *)g_ptr_array_index(tmp, i));
+            }
+            g_hash_table_replace(cfg->named_themes, name, nt);
+        } else {
+            g_free(name);
+        }
+    }
+
+    if (g_strcmp0(section, "language.themes") == 0) {
+        g_autofree char *raw_lang = unquote_string(key);
+        g_autofree char *raw_thm  = unquote_string(val);
+        char *lang = g_utf8_strdown(raw_lang, -1);
+        char *thm  = g_utf8_strdown(raw_thm, -1);
+        g_strstrip(lang);
+        g_strstrip(thm);
+        if (*lang && *thm) {
+            g_hash_table_replace(cfg->lang_themes, lang, thm);
+        } else {
+            g_free(lang);
+            g_free(thm);
+        }
+    }
+
     if (g_strcmp0(section, "history") == 0) {
         if (g_strcmp0(key, "ram_limit") == 0) {
             cfg->history_ram_limit = CLAMP((int)strtol(val, NULL, 10), 0, 10000);
@@ -361,6 +403,8 @@ void vox_config_clear(VoxConfig *cfg) {
     g_clear_pointer(&cfg->preview_language, g_free);
     g_clear_pointer(&cfg->primary_language, g_free);
     g_clear_pointer(&cfg->secondary_language, g_free);
+    g_clear_pointer(&cfg->named_themes, g_hash_table_unref);
+    g_clear_pointer(&cfg->lang_themes, g_hash_table_unref);
     g_clear_pointer(&cfg->vocabulary, g_ptr_array_unref);
     g_clear_pointer(&cfg->snippets, g_hash_table_unref);
 }
@@ -398,6 +442,8 @@ void vox_config_load(
         .preview_use_gpu      = true,
         .primary_language     = g_strdup("en"),
         .secondary_language   = g_strdup("tr"),
+        .named_themes         = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, named_theme_free),
+        .lang_themes          = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),
         .history_ram_limit    = 20,
         .history_disk_enabled = false,
         .history_disk_limit   = 100,

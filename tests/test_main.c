@@ -139,9 +139,14 @@ static bool test_config_toml_and_snippets(void) {
         "model = \"large-v3-turbo\"\n"
         "expressive_text = \"word\"\n"
         "interval_ms = 350\n"
+        "[themes]\n"
+        "turkish = [\"#e81e34\", \"#ff4d5a\", \"#ff8590\"]\n"
         "[language]\n"
         "primary = \"en\"\n"
         "secondary = \"tr\"\n"
+        "[language.themes]\n"
+        "en = \"aurora\"\n"
+        "tr = \"turkish\"\n"
         "[history]\n"
         "ram_limit = 100\n"
         "disk_enabled = true\n"
@@ -160,6 +165,14 @@ static bool test_config_toml_and_snippets(void) {
     ASSERT_EQ_INT(cfg.preview_expressive, VOX_EXPR_WORD);
     ASSERT_STR_EQ(cfg.primary_language, "en");
     ASSERT_STR_EQ(cfg.secondary_language, "tr");
+    VoxTheme dummy_t = {0};
+    vox_theme_load(&dummy_t, NULL);
+    VoxRgb tr_cols[3] = {0};
+    vox_render_resolve_palette_for_lang(&cfg, &dummy_t, "tr", tr_cols);
+    ASSERT_NEAR(tr_cols[0].r, 0xe8 / 255.0, 0.005);
+    VoxRgb en_cols[3] = {0};
+    vox_render_resolve_palette_for_lang(&cfg, &dummy_t, "en", en_cols);
+    ASSERT_NEAR(en_cols[0].g, 0.90, 0.005); /* aurora emerald */
     ASSERT_EQ_INT(cfg.history_ram_limit, 100);
     ASSERT_TRUE(cfg.history_disk_enabled);
     ASSERT_EQ_INT(cfg.history_disk_limit, 1000);
@@ -295,9 +308,9 @@ static bool test_caption_and_headless_render(void) {
 
     double bars[26];
     for (int i = 0; i < 26; i++) bars[i] = 0.2 + 0.6 * ((double)i / 25.0);
-    vox_render_waveform(cr, 250.0, 30.0, VOX_MODE_RECORDING,    false, 1.0, bars, 26, &cfg, &theme);
-    vox_render_waveform(cr, 250.0, 30.0, VOX_MODE_TRANSCRIBING, true,  1.0, bars, 26, &cfg, &theme);
-    vox_render_lang_switch(cr, 200.0, 30.0, "en", "tr", "Türkçe", 0.65, 1.0, true, &theme);
+    vox_render_waveform(cr, 250.0, 30.0, VOX_MODE_RECORDING,    false, "en", 1.0, bars, 26, &cfg, &theme);
+    vox_render_waveform(cr, 250.0, 30.0, VOX_MODE_TRANSCRIBING, true,  "tr", 1.0, bars, 26, &cfg, &theme);
+    vox_render_lang_switch(cr, 200.0, 30.0, "en", "tr", "Türkçe", 0.65, &cfg, &theme);
     vox_render_wavy_progress(cr, 250.0, 8.0, 0.5, 1.0, VOX_MODE_WARNING, &theme);
 
     ASSERT_EQ_INT(cairo_status(cr), CAIRO_STATUS_SUCCESS);

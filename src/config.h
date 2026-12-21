@@ -52,6 +52,11 @@ typedef enum {
 } VoxExpressiveMode;
 
 typedef struct {
+    char  *colors[VOX_MAX_CUSTOM_COLORS];
+    size_t count;
+} VoxNamedTheme;
+
+typedef struct {
     VoxPosition       position;
     VoxPalette        palette;
     VoxCleanupMode    cleanup_mode;
@@ -87,6 +92,10 @@ typedef struct {
     /* Primary (default) & secondary spoken languages ([language] in config.toml). */
     char          *primary_language;   /* e.g. "en" */
     char          *secondary_language; /* e.g. "tr" */
+
+    /* Reusable named 3-color themes ([themes]) & per-language theme assignments ([language.themes]). */
+    GHashTable    *named_themes;       /* owns lowercase char* -> VoxNamedTheme* */
+    GHashTable    *lang_themes;        /* owns lowercase char* lang -> char* theme/palette name */
 
     /* Dictation history retention ([history] in config.toml). */
     int            history_ram_limit;    /* RAM-only session entries (default 20, 0 disables) */

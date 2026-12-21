@@ -33,12 +33,18 @@ typedef struct {
     double voice_level;
     double enter_progress; /* 0..1 smooth edge bloom (never detaches from screen bezel!) */
     bool   edit_mode;      /* distinct warm gold-rose spectrum during Voice Edit */
-    bool   secondary_lang; /* distinct crimson-coral bloom when switching to secondary language */
+    const char *active_lang; /* active language code ("en"/"tr") for [language.themes] resolution */
     VoxDisplayMode mode;
 } VoxGlowFrame;
 
-/* Resolve the active 3-color luminous spectrum for the configured palette. */
+/* Resolve the active 3-color luminous spectrum for the configured palette (or language theme). */
 void vox_render_resolve_palette(const VoxConfig *cfg, const VoxTheme *theme, VoxRgb out[3]);
+void vox_render_resolve_palette_for_lang(
+    const VoxConfig *cfg,
+    const VoxTheme  *theme,
+    const char      *lang,
+    VoxRgb           out[3]
+);
 
 /* Paint one unified, continuously flowing 3-color wash anchored to the active screen edge. */
 void vox_render_ambient_glow(
@@ -57,6 +63,7 @@ void vox_render_waveform(
     double            h,
     VoxDisplayMode    mode,
     bool              edit_mode,
+    const char       *active_lang,
     double            anim_time,
     const double     *bar_values,
     size_t            bar_count,
@@ -64,18 +71,17 @@ void vox_render_waveform(
     const VoxTheme   *theme
 );
 
-/* Paint 144 Hz vertical kinetic slot-roller animation for primary <-> secondary language switch. */
+/* Paint minimal 144 Hz vertical kinetic slot-roller animation for language switch. */
 void vox_render_lang_switch(
-    cairo_t        *cr,
-    double          w,
-    double          h,
-    const char     *from_code,
-    const char     *to_code,
-    const char     *to_name,
-    double          progress,
-    double          anim_time,
-    bool            to_secondary,
-    const VoxTheme *theme
+    cairo_t         *cr,
+    double           w,
+    double           h,
+    const char      *from_code,
+    const char      *to_code,
+    const char      *to_name,
+    double           progress,
+    const VoxConfig *cfg,
+    const VoxTheme  *theme
 );
 
 /* Paint Material 3 Expressive wavy active track + flat remaining track for auto-hide cards. */

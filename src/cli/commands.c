@@ -487,32 +487,41 @@ int vox_cmd_lang(const char *config_path, const char *action) {
         next = act;
     }
 
-    /* Chord safety guard: if pressing Right Ctrl + Right Alt + Right Shift accidentally
-     * fired a 2-key recording bind <600 ms ago, cancel that stray micro-recording cleanly!
+    /* Language switching is ONLY allowed when idle (never interrupts an active or paused session!).
+     * Exception: if pressing Right Ctrl + Right Alt + Right Shift from idle accidentally triggered
+     * a 2-key recording bind < 650 ms earlier, cleanly cancel that stray chord artifact and switch.
      */
     const VoxAsrBackend *asr = vox_asr_backend();
     VoxAsrState st = asr->get_state(&paths);
-    bool was_idle = (st == VOX_ASR_IDLE);
+    if (vox_is_paused(&paths) || st == VOX_ASR_TRANSCRIBING) {
+        fprintf(stderr, "voxglow: cannot switch language while a dictation session is active.\n");
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return 1;
+    }
     if (st == VOX_ASR_RECORDING) {
         int64_t age_us = g_get_real_time() - vox_file_mtime_us(paths.state_file);
-        if (age_us >= 0 && age_us < 650000LL) {
+        if (age_us >= 0 && age_us < 650000LL && !g_file_test(paths.pause_buffer, G_FILE_TEST_EXISTS)) {
             g_unlink(paths.paused_flag);
-            g_unlink(paths.pause_buffer);
             g_unlink(paths.edit_selection);
             g_unlink(paths.auto_submit);
             asr->cancel_recording();
             vox_compositor_reset_submap();
-            was_idle = true;
+        } else {
+            fprintf(stderr, "voxglow: cannot switch language while recording is active.\n");
+            vox_config_clear(&cfg);
+            vox_paths_clear(&paths);
+            return 1;
         }
     }
 
-    /* Atomically update active_lang -> wakes HUD daemon via inotify for the 144 Hz animation! */
+    /* Atomically update active_lang -> wakes HUD daemon via inotify for the minimal flip animation! */
     vox_write_atomic(paths.active_lang, next);
 
-    /* Sync Voxtype's whisper.language asynchronously in the background so the HUD animation
-     * starts at 0 ms lag and Voxtype's final ASR uses the exact same locked language!
+    /* Sync Voxtype's whisper.language asynchronously in the background so both live preview and
+     * Voxtype final ASR stay locked to the exact same language.
      */
-    if (was_idle && g_strcmp0(asr->name, "voxtype") == 0) {
+    if (g_strcmp0(asr->name, "voxtype") == 0) {
         g_autofree char *qnext = g_shell_quote(next);
         g_autofree char *shell_cmd = g_strdup_printf(
             "voxtype config set whisper.language %s >/dev/null 2>&1 && systemctl --user restart voxtype.service >/dev/null 2>&1",

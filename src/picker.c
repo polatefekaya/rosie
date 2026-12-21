@@ -61,6 +61,7 @@ typedef struct {
     const VoxConfig      *cfg;
     const GPtrArray      *entries; /* borrowed VoxHistoryEntry* (newest-first) */
     VoxTheme              theme;
+    char                 *active_lang;
 
     GPtrArray            *filtered; /* owns PickerItem* */
     char                 *active_query;
@@ -326,9 +327,14 @@ static char *build_highlighted_markup(
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
-static VoxRgb resolve_picker_accent_rgb(const VoxConfig *cfg, const VoxTheme *theme, char hex_out[8]) {
+static VoxRgb resolve_picker_accent_rgb(
+    const VoxConfig *cfg,
+    const VoxTheme  *theme,
+    const char      *active_lang,
+    char             hex_out[8]
+) {
     VoxRgb cols[3];
-    vox_render_resolve_palette(cfg, theme, cols);
+    vox_render_resolve_palette_for_lang(cfg, theme, active_lang, cols);
     VoxRgb c = cols[2];
     VoxRgb lifted = {
         .r = CLAMP(c.r * 0.72 + 0.28, 0.0, 1.0),
@@ -469,7 +475,7 @@ static void ensure_item_surfaces(PickerApp *p, PickerItem *it, double dev_scale)
     pango_layout_set_height(layout, -1);
 
     char accent_hex[8];
-    VoxRgb accent_rgb = resolve_picker_accent_rgb(p->cfg, &p->theme, accent_hex);
+    VoxRgb accent_rgb = resolve_picker_accent_rgb(p->cfg, &p->theme, p->active_lang, accent_hex);
     g_autoptr(GArray) match_ranges = g_array_new(FALSE, FALSE, sizeof(MatchRange));
 
     g_autofree char *body_sharp = build_highlighted_markup(it->preview, p->active_query, accent_hex, 600, match_ranges);
@@ -821,6 +827,7 @@ static void on_draw_picker(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, g
         .voice_level    = 0.30,
         .enter_progress = enter,
         .edit_mode      = false,
+        .active_lang    = p->active_lang,
         .mode           = VOX_MODE_RECORDING,
     };
     vox_render_ambient_glow(cr, &frame, p->cfg, &p->theme);
@@ -1108,13 +1115,17 @@ char *vox_picker_select(
 ) {
     if (!cfg || !entries || entries->len == 0) return NULL;
 
+    VoxPaths paths = {0};
+    vox_paths_init(&paths);
     PickerApp p = {
         .cfg              = cfg,
         .entries          = entries,
+        .active_lang      = vox_active_language(&paths, cfg),
         .filtered         = g_ptr_array_new_with_free_func(picker_item_free),
         .font_desc        = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans 14"),
         .last_edge_margin = -1,
     };
+    vox_paths_clear(&paths);
     g_autofree char *colors_path = vox_theme_colors_path();
     vox_theme_load(&p.theme, colors_path);
 
@@ -1127,6 +1138,7 @@ char *vox_picker_select(
         p.tick_id = 0;
     }
     g_clear_pointer(&p.filtered, g_ptr_array_unref);
+    g_clear_pointer(&p.active_lang, g_free);
     g_clear_pointer(&p.active_query, g_free);
     g_clear_pointer(&p.font_desc, pango_font_description_free);
     g_clear_pointer(&p.mist_surf, cairo_surface_destroy);

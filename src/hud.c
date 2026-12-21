@@ -94,7 +94,6 @@ typedef struct {
     bool           edit_mode;
     bool           submit_mode;
     bool           streaming_llm;
-    bool           secondary_lang;
     char          *active_lang;
     char          *prev_lang;
     int64_t        mode_started_us;
@@ -351,25 +350,20 @@ static void hud_enter_paused(HudApp *h) {
 
 static void hud_show_lang_switch(HudApp *h, const char *from_code, const char *to_code) {
     if (!to_code || !*to_code) return;
+    /* Language switch is only allowed when no session is active. */
+    if (h->mode == VOX_MODE_RECORDING || h->mode == VOX_MODE_PAUSED || h->mode == VOX_MODE_TRANSCRIBING) {
+        return;
+    }
+
     g_free(h->prev_lang);
     h->prev_lang = g_strdup(from_code ? from_code : "");
     g_free(h->active_lang);
     h->active_lang = g_strdup(to_code);
-
-    const char *sec = (h->cfg.secondary_language && *h->cfg.secondary_language)
-        ? h->cfg.secondary_language : "tr";
-    h->secondary_lang = (g_ascii_strcasecmp(to_code, sec) == 0);
     vox_spring_reset(&h->lang_spring, 0.0);
-
-    /* If currently recording or paused, keep the session intact and restart preview on the new lang! */
-    if (h->mode == VOX_MODE_RECORDING && !h->preview_mode && h->preview) {
-        vox_preview_backend()->start(h->preview, &h->cfg, &h->paths);
-        return;
-    }
 
     h->mode = VOX_MODE_LANG_SWITCH;
     h->mode_started_us = g_get_monotonic_time();
-    h->auto_hide_secs  = 1.65;
+    h->auto_hide_secs  = 1.50;
     hud_set_mode_css(h, VOX_MODE_LANG_SWITCH);
     gtk_widget_set_visible(h->timer_label, FALSE);
     gtk_widget_set_visible(h->status_label, FALSE);
@@ -816,7 +810,7 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
         } else if (h->mode == VOX_MODE_PAUSED) {
             target_pw = 288.0;
         } else if (h->mode == VOX_MODE_LANG_SWITCH) {
-            target_pw = 224.0;
+            target_pw = 196.0;
         }
         double pw = vox_spring_step(&h->pill_w_spring, target_pw, dt);
         /* Snap to EVEN integer widths so the centered pill expands symmetrically (0px center wobble!). */
@@ -945,7 +939,7 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
         .voice_level    = h->vol_spring.value,
         .enter_progress = CLAMP(h->enter_spring.value, 0.0, 1.0),
         .edit_mode      = h->edit_mode,
-        .secondary_lang = h->secondary_lang,
+        .active_lang    = h->active_lang,
         .mode           = h->mode,
     };
     vox_render_ambient_glow(cr, &frame, &h->cfg, &h->theme);
@@ -979,7 +973,7 @@ static void on_draw_wave(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     HudApp *h = (HudApp *)userdata;
     double vals[NUM_BARS];
     for (size_t i = 0; i < NUM_BARS; i++) vals[i] = h->bar_springs[i].value;
-    vox_render_waveform(cr, (double)w, (double)h_px, h->mode, h->edit_mode, h->anim_time, vals, NUM_BARS, &h->cfg, &h->theme);
+    vox_render_waveform(cr, (double)w, (double)h_px, h->mode, h->edit_mode, h->active_lang, h->anim_time, vals, NUM_BARS, &h->cfg, &h->theme);
 }
 
 static void on_draw_lang(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
@@ -989,7 +983,7 @@ static void on_draw_lang(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     vox_render_lang_switch(
         cr, (double)w, (double)h_px,
         h->prev_lang, to_code, vox_language_display_name(to_code),
-        h->lang_spring.value, h->anim_time, h->secondary_lang, &h->theme
+        h->lang_spring.value, &h->cfg, &h->theme
     );
 }
 
