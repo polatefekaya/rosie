@@ -350,8 +350,9 @@ static void hud_enter_paused(HudApp *h) {
 
 static void hud_show_lang_switch(HudApp *h, const char *from_code, const char *to_code) {
     if (!to_code || !*to_code) return;
-    /* Language switch is only allowed when no session is active. */
-    if (h->mode == VOX_MODE_RECORDING || h->mode == VOX_MODE_PAUSED || h->mode == VOX_MODE_TRANSCRIBING) {
+    /* Language switch is only allowed when no session is active on disk. */
+    VoxAsrState real_st = vox_asr_backend()->get_state(&h->paths);
+    if (vox_is_paused(&h->paths) || real_st == VOX_ASR_RECORDING || real_st == VOX_ASR_TRANSCRIBING) {
         return;
     }
 
@@ -439,6 +440,12 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
     hud_reload_configs_if_changed(h);
 
     if (next == VOX_ASR_RECORDING) {
+        /* Always sync active_lang from disk before painting or launching live preview so the
+         * HUD theme color and Whisper preview language are guaranteed 100% identical!
+         */
+        g_free(h->active_lang);
+        h->active_lang = vox_active_language(&h->paths, &h->cfg);
+
         /* Async warm-up ping on a background thread (rate-limited to every 30s) so the
          * LLM is already hot in VRAM by the time the user finishes speaking.
          */

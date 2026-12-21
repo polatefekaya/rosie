@@ -404,6 +404,7 @@ static char *run_whisper_phrase(VoxPreviewEngine *e, const float *pcm, size_t n,
     wparams.audio_ctx        = 0;
     wparams.max_tokens       = CLAMP((int)(secs * 8.0) + 12, 16, 96);
     wparams.language         = (e->language && *e->language) ? e->language : "auto";
+    wparams.detect_language  = false;
     wparams.translate        = false;
     wparams.no_context       = true;
     wparams.no_timestamps    = true;
@@ -729,8 +730,12 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
     e->output_path       = g_strdup(paths->live_preview);
     e->json_path         = g_strdup(paths->live_preview_json);
     e->pause_buffer_path = g_strdup(paths->pause_buffer);
-    /* Respect the active primary/secondary language so live preview never drifts to random languages! */
+    /* Respect the active primary/secondary language so live preview never drifts or translates! */
     e->language          = vox_active_language(paths, cfg);
+    fprintf(stderr, "voxglow: live preview start (lang=%s, model=%s)\n",
+            e->language ? e->language : "auto",
+            cfg->preview_model ? cfg->preview_model : "default");
+    fflush(stderr);
     e->expressive  = cfg->preview_expressive;
     e->interval_ms = cfg->preview_interval_ms;
     e->threads     = cfg->preview_threads;

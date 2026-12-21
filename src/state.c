@@ -27,6 +27,8 @@ void vox_paths_init(VoxPaths *p) {
     p->stream_text       = g_build_filename(p->dir, "stream_text.txt", NULL);
     p->auto_submit       = g_build_filename(p->dir, "auto_submit", NULL);
     p->active_lang       = g_build_filename(p->dir, "active_lang", NULL);
+    p->lang_chord        = g_build_filename(p->dir, "lang_chord_us", NULL);
+    p->ptt_release       = g_build_filename(p->dir, "ptt_release_us", NULL);
 
     g_mkdir_with_parents(p->dir, 0700);
 }
@@ -49,6 +51,8 @@ void vox_paths_clear(VoxPaths *p) {
     g_clear_pointer(&p->stream_text, g_free);
     g_clear_pointer(&p->auto_submit, g_free);
     g_clear_pointer(&p->active_lang, g_free);
+    g_clear_pointer(&p->lang_chord, g_free);
+    g_clear_pointer(&p->ptt_release, g_free);
 }
 
 bool vox_write_atomic(const char *path, const char *data) {

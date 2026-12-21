@@ -30,6 +30,8 @@ typedef struct {
     char *stream_text;       /* Token-by-token cleaned LLM output streamed during post-process */
     char *auto_submit;       /* Flag set by Enter (`voxglow pause submit`) to press Return after paste */
     char *active_lang;       /* Active spoken language code ("en" / "tr") set by `voxglow lang` */
+    char *lang_chord;        /* Monotonic timestamp (us) of latest 3-key language chord (chord disambiguation) */
+    char *ptt_release;       /* Monotonic timestamp (us) of latest PTT key release */
 } VoxPaths;
 
 typedef struct {

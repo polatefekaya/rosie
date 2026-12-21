@@ -63,9 +63,9 @@ gain = 1.0
 # Real-time live caption preview while speaking (passively taps mic alongside Voxtype)
 # Pick "large-v3-turbo" (sharpest & fast on GPU), "small" (466 MB), "base" (142 MB), "tiny" (75 MB),
 # a full .bin path, or set enabled = false on low-spec hardware.
+# Language automatically follows your active [language] primary/secondary selection.
 enabled = true
 model = "large-v3-turbo"
-language = "auto"
 # Volume-expressive live typography: "char" (default, per-letter wave) | "word" | "off"
 expressive_text = "char"
 interval_ms = 350

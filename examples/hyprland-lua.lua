@@ -10,14 +10,14 @@ local vox_ptt_active = false
 local function vox_ptt_start()
     if not vox_ptt_active then
         vox_ptt_active = true
-        hl.exec_cmd("voxtype record start")
+        hl.exec_cmd("voxglow pause ptt-start")
     end
 end
 
 local function vox_ptt_stop()
     if vox_ptt_active then
         vox_ptt_active = false
-        hl.exec_cmd("voxtype record stop")
+        hl.exec_cmd("voxglow pause ptt-stop")
     end
 end
 

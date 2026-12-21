@@ -261,6 +261,25 @@ int vox_cmd_post_output(void) {
     return 0;
 }
 
+static int64_t read_monotonic_ts(const char *path) {
+    g_autofree char *s = vox_read_trimmed(path);
+    return s ? g_ascii_strtoll(s, NULL, 10) : 0;
+}
+
+static void write_monotonic_ts(const char *path, int64_t ts_us) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%" G_GINT64_FORMAT, ts_us);
+    vox_write_atomic(path, buf);
+}
+
+/* True if a 3-key language chord (Right Ctrl + Right Alt + Right Shift) just fired,
+ * meaning a simultaneous 2-key bind (Right Ctrl + Alt/Shift) must stand down.
+ */
+static bool recent_lang_chord(const VoxPaths *paths, int64_t now_us) {
+    int64_t chord_us = read_monotonic_ts(paths->lang_chord);
+    return (chord_us > 0 && (now_us - chord_us) >= 0 && (now_us - chord_us) < 250000LL);
+}
+
 int vox_cmd_pause(const char *config_path, const char *action) {
     VoxPaths paths = {0};
     VoxConfig cfg = {0};
@@ -270,7 +289,31 @@ int vox_cmd_pause(const char *config_path, const char *action) {
 
     const VoxAsrBackend *asr = vox_asr_backend();
 
-    if (g_strcmp0(action, "rctrl-tap") == 0) {
+    if (g_strcmp0(action, "ptt-start") == 0) {
+        if (asr->get_state(&paths) == VOX_ASR_IDLE && !vox_is_paused(&paths)) {
+            int64_t t0 = g_get_monotonic_time();
+            if (!recent_lang_chord(&paths, t0)) {
+                /* Brief 55 ms chord-disambiguation window so holding Right Ctrl and pressing
+                 * Right Alt + Right Shift together never falsely launches a PTT recording.
+                 */
+                g_usleep(55000);
+                int64_t now = g_get_monotonic_time();
+                int64_t rel = read_monotonic_ts(paths.ptt_release);
+                if (!recent_lang_chord(&paths, now) && rel < t0 && asr->get_state(&paths) == VOX_ASR_IDLE) {
+                    g_unlink(paths.paused_flag);
+                    g_unlink(paths.tap_timestamp);
+                    g_unlink(paths.edit_selection);
+                    g_unlink(paths.auto_submit);
+                    asr->start_recording();
+                }
+            }
+        }
+    } else if (g_strcmp0(action, "ptt-stop") == 0) {
+        write_monotonic_ts(paths.ptt_release, g_get_monotonic_time());
+        if (asr->get_state(&paths) == VOX_ASR_RECORDING) {
+            asr->stop_recording();
+        }
+    } else if (g_strcmp0(action, "rctrl-tap") == 0) {
         VoxAsrState st = asr->get_state(&paths);
         if (st != VOX_ASR_RECORDING && !vox_is_paused(&paths)) {
             g_unlink(paths.tap_timestamp);
@@ -329,6 +372,23 @@ int vox_cmd_pause(const char *config_path, const char *action) {
                 asr->stop_recording();
             }
         } else {
+            if (st == VOX_ASR_IDLE && !vox_is_paused(&paths)) {
+                /* Brief 55 ms chord-disambiguation window when starting from idle so holding
+                 * Right Ctrl and pressing Right Alt + Right Shift together switches language
+                 * cleanly instead of racing into a recording session.
+                 */
+                if (recent_lang_chord(&paths, g_get_monotonic_time())) {
+                    vox_config_clear(&cfg);
+                    vox_paths_clear(&paths);
+                    return 0;
+                }
+                g_usleep(55000);
+                if (recent_lang_chord(&paths, g_get_monotonic_time())) {
+                    vox_config_clear(&cfg);
+                    vox_paths_clear(&paths);
+                    return 0;
+                }
+            }
             g_unlink(paths.paused_flag);
             g_unlink(paths.tap_timestamp);
             g_unlink(paths.edit_selection);
@@ -347,7 +407,7 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         asr->cancel_recording();
         vox_compositor_reset_submap();
     } else {
-        fprintf(stderr, "Usage: voxglow pause {rctrl-tap|pause-toggle|toggle|submit|cancel}\n");
+        fprintf(stderr, "Usage: voxglow pause {ptt-start|ptt-stop|rctrl-tap|pause-toggle|toggle|submit|cancel}\n");
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 1;
@@ -502,17 +562,28 @@ int vox_cmd_lang(const char *config_path, const char *action) {
     if (st == VOX_ASR_RECORDING) {
         int64_t age_us = g_get_real_time() - vox_file_mtime_us(paths.state_file);
         if (age_us >= 0 && age_us < 650000LL && !g_file_test(paths.pause_buffer, G_FILE_TEST_EXISTS)) {
+            write_monotonic_ts(paths.lang_chord, g_get_monotonic_time());
             g_unlink(paths.paused_flag);
             g_unlink(paths.edit_selection);
             g_unlink(paths.auto_submit);
             asr->cancel_recording();
             vox_compositor_reset_submap();
+            /* Wait briefly for ASR state to return to idle before updating active_lang so the
+             * HUD daemon receives state=idle before active_lang and never drops the toast!
+             */
+            for (int i = 0; i < 20; i++) {
+                if (asr->get_state(&paths) == VOX_ASR_IDLE) break;
+                g_usleep(10000);
+            }
         } else {
             fprintf(stderr, "voxglow: cannot switch language while recording is active.\n");
             vox_config_clear(&cfg);
             vox_paths_clear(&paths);
             return 1;
         }
+    } else {
+        /* Stamp lang_chord immediately to cancel any in-flight 2-key bind in its 55 ms window. */
+        write_monotonic_ts(paths.lang_chord, g_get_monotonic_time());
     }
 
     /* Atomically update active_lang -> wakes HUD daemon via inotify for the minimal flip animation! */
