@@ -426,6 +426,20 @@ static bool test_voice_commands_and_wake_config(void) {
     ASSERT_STR_EQ(r5.stripped_text, "See you at 5");
     vox_voice_cmd_clear(&r5);
 
+    /* Standalone send commands press Enter without pasting text */
+    VoxVoiceCmdResult r5b = vox_voice_cmd_match(&cfg, "Send it.");
+    ASSERT_EQ_INT(r5b.kind, VOX_VCMD_SEND_ONLY);
+    ASSERT_TRUE(r5b.stripped_text == NULL);
+    vox_voice_cmd_clear(&r5b);
+
+    VoxVoiceCmdResult r5c = vox_voice_cmd_match(&cfg, "Gönder!");
+    ASSERT_EQ_INT(r5c.kind, VOX_VCMD_SEND_ONLY);
+    vox_voice_cmd_clear(&r5c);
+
+    VoxVoiceCmdResult r5d = vox_voice_cmd_match(&cfg, "Please send it tomorrow.");
+    ASSERT_EQ_INT(r5d.kind, VOX_VCMD_NONE);
+    vox_voice_cmd_clear(&r5d);
+
     /* Normal sentences must NEVER be hijacked as commands */
     VoxVoiceCmdResult r6 = vox_voice_cmd_match(&cfg, "I want to cancel the meeting tomorrow.");
     ASSERT_EQ_INT(r6.kind, VOX_VCMD_NONE);

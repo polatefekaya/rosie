@@ -15,6 +15,7 @@ typedef enum {
     VOX_VCMD_LANG_PRIMARY,
     VOX_VCMD_LANG_SECONDARY,
     VOX_VCMD_CANCEL,
+    VOX_VCMD_SEND_ONLY,     /* exact standalone "send it" / "gönder": press Enter without pasting text */
     VOX_VCMD_SEND_TRAILING, /* matched trailing send cue; stripped_text holds text to paste + Enter */
 } VoxVoiceCmdKind;
 

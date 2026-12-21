@@ -349,10 +349,14 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         g_autofree char *final_text = vox_deliver_process_transcript(
             &cfg, &d->paths, raw_text, &auto_submit
         );
-        if (final_text && *final_text && !atomic_load(&d->cancel_requested)) {
-            vox_compositor_set_submap("voxtype_suppress");
-            vox_deliver_paste_wayland(final_text, cfg.asr_restore_clipboard, auto_submit);
-            vox_compositor_reset_submap();
+        if (!atomic_load(&d->cancel_requested)) {
+            if (final_text && *final_text) {
+                vox_compositor_set_submap("voxtype_suppress");
+                vox_deliver_paste_wayland(final_text, cfg.asr_restore_clipboard, auto_submit);
+                vox_compositor_reset_submap();
+            } else if (auto_submit) {
+                vox_deliver_send_return();
+            }
         }
     } else {
         g_unlink(d->paths.live_preview);

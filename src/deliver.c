@@ -92,6 +92,16 @@ static gpointer restore_clipboard_thread(gpointer data) {
     return NULL;
 }
 
+void vox_deliver_send_return(void) {
+    g_usleep(80000);
+    const char *const kRet[] = {"wtype", "-k", "Return", NULL};
+    g_spawn_sync(
+        NULL, (char **)kRet, NULL,
+        G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+        NULL, NULL, NULL, NULL, NULL, NULL
+    );
+}
+
 bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool auto_submit) {
     if (!text || !*text) return false;
 
@@ -121,13 +131,7 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
     );
 
     if (auto_submit) {
-        g_usleep(80000);
-        const char *const kRet[] = {"wtype", "-k", "Return", NULL};
-        g_spawn_sync(
-            NULL, (char **)kRet, NULL,
-            G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-            NULL, NULL, NULL, NULL, NULL, NULL
-        );
+        vox_deliver_send_return();
     }
 
     if (saved_clip) {
@@ -229,6 +233,15 @@ char *vox_deliver_process_transcript(
             g_unlink(paths->live_preview);
             g_unlink(paths->live_preview_json);
             g_unlink(paths->stream_text);
+            vox_compositor_clear(&wctx);
+            return NULL;
+        }
+        if (vcmd.kind == VOX_VCMD_SEND_ONLY) {
+            vox_voice_cmd_clear(&vcmd);
+            g_unlink(paths->live_preview);
+            g_unlink(paths->live_preview_json);
+            g_unlink(paths->stream_text);
+            if (auto_submit_out) *auto_submit_out = true;
             vox_compositor_clear(&wctx);
             return NULL;
         }

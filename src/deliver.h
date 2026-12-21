@@ -34,6 +34,9 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
 /* Copy text to Wayland clipboard only (no paste). */
 bool vox_deliver_copy_wayland(const char *text);
 
+/* Press the Return key cleanly via wtype (used for standalone "Send it" / "Gönder" voice commands). */
+void vox_deliver_send_return(void);
+
 /* Read current Wayland selection (primary first, clipboard fallback). Caller frees with g_free(). */
 char *vox_deliver_read_selection(void);
 

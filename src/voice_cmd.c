@@ -169,10 +169,22 @@ VoxVoiceCmdResult vox_voice_cmd_match(const VoxConfig *cfg, const char *text) {
         }
     }
 
-    /* 4. Optional trailing send cues ("... send it" / "... volly send" / "... gönder bunu") */
+    /* 4. Exact standalone send commands ("Hey Volly -> Send it" / "Gönder" presses Enter without pasting) */
+    static const char *const kStandaloneSend[] = {
+        "send it", "send that", "send message", "volly send",
+        "gönder", "gönder bunu", "mesajı gönder",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(kStandaloneSend); i++) {
+        if (g_strcmp0(folded, kStandaloneSend[i]) == 0) {
+            res.kind = VOX_VCMD_SEND_ONLY;
+            return res;
+        }
+    }
+
+    /* 5. Optional trailing send cues ("... send it" / "... volly send" / "... gönder bunu") */
     if (cfg->commands_trailing_send) {
         static const char *const kTrailingSend[] = {
-            "volly send", "send it", "gönder bunu", "mesajı gönder",
+            "volly send", "send it", "send that", "gönder bunu", "mesajı gönder",
         };
         for (size_t i = 0; i < G_N_ELEMENTS(kTrailingSend); i++) {
             char *trimmed = strip_trailing_cue(text, kTrailingSend[i]);

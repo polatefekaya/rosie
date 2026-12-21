@@ -50,6 +50,8 @@ int vox_cmd_postprocess(const char *config_path) {
         }
         fputs(final_text, stdout);
         fflush(stdout);
+    } else if (auto_submit) {
+        vox_deliver_send_return();
     }
 
     vox_config_clear(&cfg);
@@ -140,15 +142,6 @@ static void pause_toggle_now(const VoxPaths *paths) {
     }
 }
 
-static void send_return_key(void) {
-    /* Brief settle so the focused app finishes handling Ctrl+V before Enter submits. */
-    g_usleep(80000);
-    const char *ret_argv[] = {"wtype", "-k", "Return", NULL};
-    g_spawn_sync(NULL, (char **)ret_argv, NULL,
-                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                 NULL, NULL, NULL, NULL, NULL, NULL);
-}
-
 int vox_cmd_post_output(void) {
     VoxPaths paths = {0};
     vox_paths_init(&paths);
@@ -157,7 +150,7 @@ int vox_cmd_post_output(void) {
 
     if (g_file_test(paths.auto_submit, G_FILE_TEST_EXISTS)) {
         g_unlink(paths.auto_submit);
-        send_return_key();
+        vox_deliver_send_return();
     }
 
     vox_paths_clear(&paths);
