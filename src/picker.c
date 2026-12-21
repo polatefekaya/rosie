@@ -1,10 +1,14 @@
-/* Native GTK4 + gtk4-layer-shell frosted-obsidian History Picker UI for voxglow.
+/* Native 144 Hz PangoCairo History Picker for voxglow — 1st-class companion to the HUD.
  *
- * Designed as a seamless extension of the voice pill:
- *  - Anchors to the EXACT same screen position as the HUD (`cfg->position`), rising smoothly
- *    out of the bezel-welded 3-color ambient glow + dark contrast scrim at 144 Hz VSync.
- *  - Ultra-minimal borderless smoked-obsidian glass card: clean borderless search at top,
- *    crisp single-line dictations with quiet right-aligned timestamps, zero chrome/footer clutter.
+ * Design philosophy (zero nested cards, 100% unified with the voice pill):
+ *  - Renders ONE single pure borderless smoked-obsidian search pill anchored to `cfg->position`,
+ *    blooming smoothly out of the bezel-welded dark contrast scrim + 3-color ambient glow.
+ *  - History items float DIRECTLY in open space above the pill (for bottom/center) or below
+ *    the pill (for top-*), mirroring the exact edge-aware alignment (left / center / right).
+ *  - Chronology mirrors the edge: the MOST RECENT dictation sits closest to the search pill.
+ *  - Depth-of-field kinetic typography at 144 Hz: the focused item is largest, boldest, and
+ *    razor-sharp; items further away smoothly shrink, thin out, dim, and optically blur out
+ *    via a cached premultiplied-alpha separable box blur (zero per-frame blur CPU cost).
  */
 #include "picker.h"
 
@@ -17,39 +21,84 @@
 #include <gtk/gtk.h>
 #include <gtk4-layer-shell.h>
 #include <math.h>
+#include <pango/pangocairo.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-#define PICKER_SURF_W 1160
-#define PICKER_SURF_H 440
-#define PICKER_CARD_W 476
-#define PICKER_CARD_H 310
+#define PICKER_SURF_W        1440
+#define PICKER_SURF_H        440
+#define PICKER_CENTER_W      1160
+#define PICKER_CENTER_H      460
+#define PICKER_PILL_W        344
+#define PICKER_MAX_ITEM_W    560.0
+#define PICKER_GAP_FROM_PILL 24.0
+#define PICKER_ROW_STEP      35.0
+#define PICKER_VIS_RADIUS    4
+#define ITEM_SURF_PAD        10.0
 
 typedef struct {
-    const VoxConfig *cfg;
-    const GPtrArray *entries; /* borrowed GPtrArray of VoxHistoryEntry* (newest-first) */
-    VoxTheme         theme;
+    const VoxHistoryEntry *entry;
+    char                  *preview;
+    char                  *time_str;
 
-    GtkApplication  *app;
-    GtkWidget       *win;
-    GtkWidget       *overlay;
-    GtkWidget       *glow_area;
-    GtkWidget       *wrapper;
-    GtkWidget       *card;
-    GtkWidget       *search_entry;
-    GtkWidget       *list_box;
-    GtkWidget       *count_label;
-    GtkCssProvider  *css_provider;
+    /* Cached HiDPI bitmaps: crisp focused render + subtly blurred depth-of-field render. */
+    cairo_surface_t       *sharp_surf;
+    cairo_surface_t       *blur_surf;
+    double                 surf_scale;
+    double                 width;
+    double                 height;
 
-    guint            tick_id;
-    gint64           last_frame_us;
-    double           anim_time;
-    VoxSpring        enter_spring;
-    int              last_edge_margin;
+    /* Last drawn hit rectangle on glow_area (for direct pointer clicks). */
+    double                 hit_x;
+    double                 hit_y;
+    double                 hit_w;
+    double                 hit_h;
+    bool                   hit_valid;
+} PickerItem;
 
-    char            *selected_text;
-    bool             copy_only;
+typedef struct {
+    const VoxConfig      *cfg;
+    const GPtrArray      *entries; /* borrowed VoxHistoryEntry* (newest-first) */
+    VoxTheme              theme;
+
+    GPtrArray            *filtered; /* owns PickerItem* */
+    PangoFontDescription *font_desc;
+    cairo_surface_t      *mist_surf;
+    int                   mist_qw;
+    int                   mist_qh;
+
+    GtkApplication       *app;
+    GtkWidget            *win;
+    GtkWidget            *overlay;
+    GtkWidget            *glow_area;
+    GtkWidget            *wrapper;
+    GtkWidget            *pill;
+    GtkWidget            *search_entry;
+    GtkWidget            *count_label;
+    GtkCssProvider       *css_provider;
+
+    guint                 tick_id;
+    gint64                last_frame_us;
+    double                anim_time;
+    VoxSpring             enter_spring;
+    VoxSpring             scroll_spring;
+    int                   selected_idx;
+    int                   last_edge_margin;
+
+    char                 *selected_text;
+    bool                  copy_only;
 } PickerApp;
+
+static void picker_item_free(gpointer ptr) {
+    PickerItem *it = (PickerItem *)ptr;
+    if (!it) return;
+    if (it->sharp_surf) cairo_surface_destroy(it->sharp_surf);
+    if (it->blur_surf)  cairo_surface_destroy(it->blur_surf);
+    g_free(it->preview);
+    g_free(it->time_str);
+    g_free(it);
+}
 
 static char *format_entry_time(int64_t ts) {
     if (ts <= 0) return g_strdup("");
@@ -97,6 +146,184 @@ static bool entry_matches_query(const VoxHistoryEntry *e, const char *query) {
     return true;
 }
 
+static bool picker_places_above(const PickerApp *p) {
+    VoxPosition pos = p->cfg->position;
+    return !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
+}
+
+/* Fast O(w*h) 2-pass separable box blur on premultiplied ARGB32 image surfaces.
+ * Run ONCE per cached row bitmap so 144 Hz scrolling pays zero blur CPU cost!
+ */
+static void blur_surface_inplace(cairo_surface_t *surf, int radius) {
+    if (!surf || radius <= 0) return;
+    cairo_surface_flush(surf);
+
+    int w = cairo_image_surface_get_width(surf);
+    int h = cairo_image_surface_get_height(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+    uint8_t *data = cairo_image_surface_get_data(surf);
+    if (!data || w <= 0 || h <= 0) return;
+
+    g_autofree uint8_t *tmp = g_malloc0((size_t)stride * (size_t)h);
+    int diam = radius * 2 + 1;
+
+    for (int pass = 0; pass < 2; pass++) {
+        /* Horizontal pass: data -> tmp */
+        for (int y = 0; y < h; y++) {
+            const uint8_t *src = data + (size_t)y * (size_t)stride;
+            uint8_t       *dst = tmp  + (size_t)y * (size_t)stride;
+            int sum[4] = {0, 0, 0, 0};
+            for (int k = -radius; k <= radius; k++) {
+                int x = CLAMP(k, 0, w - 1);
+                for (int c = 0; c < 4; c++) sum[c] += src[x * 4 + c];
+            }
+            for (int x = 0; x < w; x++) {
+                for (int c = 0; c < 4; c++) dst[x * 4 + c] = (uint8_t)(sum[c] / diam);
+                int x_out = CLAMP(x - radius,     0, w - 1);
+                int x_in  = CLAMP(x + radius + 1, 0, w - 1);
+                for (int c = 0; c < 4; c++) sum[c] += (int)src[x_in * 4 + c] - (int)src[x_out * 4 + c];
+            }
+        }
+        /* Vertical pass: tmp -> data */
+        for (int x = 0; x < w; x++) {
+            int sum[4] = {0, 0, 0, 0};
+            for (int k = -radius; k <= radius; k++) {
+                int y = CLAMP(k, 0, h - 1);
+                const uint8_t *px = tmp + (size_t)y * (size_t)stride + (size_t)x * 4;
+                for (int c = 0; c < 4; c++) sum[c] += px[c];
+            }
+            for (int y = 0; y < h; y++) {
+                uint8_t *out_px = data + (size_t)y * (size_t)stride + (size_t)x * 4;
+                for (int c = 0; c < 4; c++) out_px[c] = (uint8_t)(sum[c] / diam);
+                int y_out = CLAMP(y - radius,     0, h - 1);
+                int y_in  = CLAMP(y + radius + 1, 0, h - 1);
+                const uint8_t *p_out = tmp + (size_t)y_out * (size_t)stride + (size_t)x * 4;
+                const uint8_t *p_in  = tmp + (size_t)y_in  * (size_t)stride + (size_t)x * 4;
+                for (int c = 0; c < 4; c++) sum[c] += (int)p_in[c] - (int)p_out[c];
+            }
+        }
+    }
+
+    cairo_surface_mark_dirty(surf);
+}
+
+/* Render both the crisp focused surface (600-weight) and the softly blurred distant surface
+ * (400-weight + optical box blur) ONCE per visible item so 144 Hz focus transitions are liquid!
+ */
+static void ensure_item_surfaces(PickerApp *p, PickerItem *it, double dev_scale) {
+    if (it->sharp_surf && it->blur_surf && fabs(it->surf_scale - dev_scale) < 0.01) return;
+
+    g_clear_pointer(&it->sharp_surf, cairo_surface_destroy);
+    g_clear_pointer(&it->blur_surf,  cairo_surface_destroy);
+
+    cairo_surface_t *meas = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t *mcr = cairo_create(meas);
+    PangoLayout *layout = pango_cairo_create_layout(mcr);
+    pango_layout_set_font_description(layout, p->font_desc);
+    pango_layout_set_width(layout, (int)lrint(PICKER_MAX_ITEM_W * PANGO_SCALE));
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    pango_layout_set_single_paragraph_mode(layout, TRUE);
+    pango_layout_set_height(layout, -1);
+
+    g_autofree char *esc_txt  = g_markup_escape_text(it->preview, -1);
+    g_autofree char *esc_time = g_markup_escape_text(it->time_str, -1);
+
+    g_autofree char *mk_sharp = *esc_time
+        ? g_strdup_printf(
+              "<span size=\"14336\" weight=\"600\">%s</span>"
+              "<span size=\"10240\" weight=\"400\" alpha=\"55%%\">   %s</span>",
+              esc_txt, esc_time)
+        : g_strdup_printf("<span size=\"14336\" weight=\"600\">%s</span>", esc_txt);
+
+    g_autofree char *mk_soft = *esc_time
+        ? g_strdup_printf(
+              "<span size=\"14336\" weight=\"400\">%s</span>"
+              "<span size=\"10240\" weight=\"400\" alpha=\"45%%\">   %s</span>",
+              esc_txt, esc_time)
+        : g_strdup_printf("<span size=\"14336\" weight=\"400\">%s</span>", esc_txt);
+
+    pango_layout_set_markup(layout, mk_sharp, -1);
+    int pw = 0, ph = 0;
+    pango_layout_get_pixel_size(layout, &pw, &ph);
+    it->width  = (double)MAX(1, pw);
+    it->height = (double)MAX(1, ph);
+
+    int sw = (int)ceil((it->width  + ITEM_SURF_PAD * 2.0) * dev_scale);
+    int sh = (int)ceil((it->height + ITEM_SURF_PAD * 2.0) * dev_scale);
+
+    /* 1. Crisp focused surface */
+    it->sharp_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, MAX(1, sw), MAX(1, sh));
+    cairo_surface_set_device_scale(it->sharp_surf, dev_scale, dev_scale);
+    cairo_t *scr = cairo_create(it->sharp_surf);
+    cairo_move_to(scr, ITEM_SURF_PAD, ITEM_SURF_PAD + 1.8);
+    cairo_set_source_rgba(scr, 0.0, 0.0, 0.0, 0.72);
+    pango_cairo_show_layout(scr, layout);
+    cairo_move_to(scr, ITEM_SURF_PAD, ITEM_SURF_PAD);
+    cairo_set_source_rgba(scr, 0.98, 0.99, 0.99, 1.0);
+    pango_cairo_show_layout(scr, layout);
+    cairo_destroy(scr);
+
+    /* 2. Softly blurred distant surface (thinner 400 weight + real optical box blur) */
+    pango_layout_set_markup(layout, mk_soft, -1);
+    it->blur_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, MAX(1, sw), MAX(1, sh));
+    cairo_surface_set_device_scale(it->blur_surf, dev_scale, dev_scale);
+    cairo_t *bcr = cairo_create(it->blur_surf);
+    cairo_move_to(bcr, ITEM_SURF_PAD, ITEM_SURF_PAD + 1.5);
+    cairo_set_source_rgba(bcr, 0.0, 0.0, 0.0, 0.55);
+    pango_cairo_show_layout(bcr, layout);
+    cairo_move_to(bcr, ITEM_SURF_PAD, ITEM_SURF_PAD);
+    cairo_set_source_rgba(bcr, 0.92, 0.95, 0.95, 1.0);
+    pango_cairo_show_layout(bcr, layout);
+    cairo_destroy(bcr);
+    blur_surface_inplace(it->blur_surf, MAX(2, (int)lrint(2.2 * dev_scale)));
+
+    it->surf_scale = dev_scale;
+    g_object_unref(layout);
+    cairo_destroy(mcr);
+    cairo_surface_destroy(meas);
+}
+
+static void paint_list_mist(
+    PickerApp *p,
+    cairo_t   *cr,
+    double     cx,
+    double     cy,
+    double     rx,
+    double     ry,
+    double     alpha
+) {
+    int qw = MAX(8, (int)ceil(rx * 0.5) + 2);
+    int qh = MAX(8, (int)ceil(ry * 0.5) + 2);
+    if (!p->mist_surf || p->mist_qw != qw || p->mist_qh != qh) {
+        g_clear_pointer(&p->mist_surf, cairo_surface_destroy);
+        p->mist_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, qw, qh);
+        p->mist_qw   = qw;
+        p->mist_qh   = qh;
+
+        cairo_t *mcr = cairo_create(p->mist_surf);
+        cairo_translate(mcr, (double)qw * 0.5, (double)qh * 0.5);
+        cairo_scale(mcr, (double)qw * 0.5, (double)qh * 0.5);
+        cairo_pattern_t *mist = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        /* Stays <= 0.66 so Hyprland blurs ONLY the frosted search pill, never the mist. */
+        cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.015, 0.020, 0.032, 0.66);
+        cairo_pattern_add_color_stop_rgba(mist, 0.42, 0.015, 0.020, 0.032, 0.50);
+        cairo_pattern_add_color_stop_rgba(mist, 0.74, 0.015, 0.020, 0.032, 0.20);
+        cairo_pattern_add_color_stop_rgba(mist, 1.00, 0.015, 0.020, 0.032, 0.00);
+        cairo_set_source(mcr, mist);
+        cairo_paint(mcr);
+        cairo_pattern_destroy(mist);
+        cairo_destroy(mcr);
+    }
+
+    cairo_save(cr);
+    cairo_translate(cr, cx - rx, cy - ry);
+    cairo_scale(cr, (rx * 2.0) / (double)qw, (ry * 2.0) / (double)qh);
+    cairo_set_source_surface(cr, p->mist_surf, 0.0, 0.0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_paint_with_alpha(cr, alpha);
+    cairo_restore(cr);
+}
+
 static void picker_apply_edge_margin(PickerApp *p, int margin_px) {
     if (margin_px == p->last_edge_margin) return;
     p->last_edge_margin = margin_px;
@@ -118,10 +345,13 @@ static void picker_apply_position(PickerApp *p) {
     gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   FALSE);
     gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  FALSE);
 
-    gtk_widget_set_size_request(p->overlay, PICKER_SURF_W, PICKER_SURF_H);
-    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(p->glow_area), PICKER_SURF_W);
-    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(p->glow_area), PICKER_SURF_H);
-    gtk_window_set_default_size(win, PICKER_SURF_W, PICKER_SURF_H);
+    int surf_w = (pos == VOX_POS_CENTER) ? PICKER_CENTER_W : PICKER_SURF_W;
+    int surf_h = (pos == VOX_POS_CENTER) ? PICKER_CENTER_H : PICKER_SURF_H;
+
+    gtk_widget_set_size_request(p->overlay, surf_w, surf_h);
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(p->glow_area), surf_w);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(p->glow_area), surf_h);
+    gtk_window_set_default_size(win, surf_w, surf_h);
 
     if (pos == VOX_POS_BOTTOM_CENTER || pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_BOTTOM_RIGHT) {
         gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
@@ -153,101 +383,59 @@ static void picker_apply_position(PickerApp *p) {
         }
     } else {
         gtk_widget_set_halign(p->wrapper, GTK_ALIGN_CENTER);
-        gtk_widget_set_valign(p->wrapper, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(p->wrapper, GTK_ALIGN_END);
+        gtk_widget_set_margin_bottom(p->wrapper, 90);
     }
 
     p->last_edge_margin = -1;
-    picker_apply_edge_margin(p, MAX(4, p->cfg->edge_margin_px - 22));
+    picker_apply_edge_margin(p, MAX(4, p->cfg->edge_margin_px - 20));
 }
 
-static void picker_confirm_row(PickerApp *p, GtkListBoxRow *row, bool copy_only) {
-    if (!row) return;
-    guint idx = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(row), "entry-idx"));
-    if (idx >= p->entries->len) return;
-
-    const VoxHistoryEntry *e = (const VoxHistoryEntry *)g_ptr_array_index(p->entries, idx);
-    g_free(p->selected_text);
-    p->selected_text = g_strdup(e->text);
-    p->copy_only     = copy_only;
-    g_application_quit(G_APPLICATION(p->app));
-}
-
-static void picker_rebuild_list(PickerApp *p, const char *query) {
-    GtkWidget *child = gtk_widget_get_first_child(p->list_box);
-    while (child) {
-        GtkWidget *next = gtk_widget_get_next_sibling(child);
-        gtk_list_box_remove(GTK_LIST_BOX(p->list_box), child);
-        child = next;
-    }
-
-    guint shown = 0;
-    GtkListBoxRow *first_row = NULL;
+static void picker_rebuild_filtered(PickerApp *p, const char *query) {
+    g_ptr_array_set_size(p->filtered, 0);
 
     for (guint i = 0; i < p->entries->len; i++) {
         const VoxHistoryEntry *e = (const VoxHistoryEntry *)g_ptr_array_index(p->entries, i);
         if (!entry_matches_query(e, query)) continue;
 
-        GtkWidget *row = gtk_list_box_row_new();
-        gtk_widget_add_css_class(row, "picker-row");
-        g_object_set_data(G_OBJECT(row), "entry-idx", GUINT_TO_POINTER(i));
-
-        GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-        gtk_widget_set_margin_top(hbox, 9);
-        gtk_widget_set_margin_bottom(hbox, 9);
-        gtk_widget_set_margin_start(hbox, 12);
-        gtk_widget_set_margin_end(hbox, 12);
-
-        g_autofree char *snip = make_single_line(e->text, 92);
-        GtkWidget *text_lbl = gtk_label_new(snip);
-        gtk_widget_add_css_class(text_lbl, "picker-text");
-        gtk_widget_set_hexpand(text_lbl, TRUE);
-        gtk_label_set_xalign(GTK_LABEL(text_lbl), 0.0f);
-        gtk_label_set_ellipsize(GTK_LABEL(text_lbl), PANGO_ELLIPSIZE_END);
-        gtk_label_set_single_line_mode(GTK_LABEL(text_lbl), TRUE);
-
-        g_autofree char *hm = format_entry_time(e->ts);
-        GtkWidget *time_lbl = gtk_label_new(hm);
-        gtk_widget_add_css_class(time_lbl, "picker-time");
-        gtk_widget_set_valign(time_lbl, GTK_ALIGN_CENTER);
-
-        gtk_box_append(GTK_BOX(hbox), text_lbl);
-        gtk_box_append(GTK_BOX(hbox), time_lbl);
-        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), hbox);
-        gtk_list_box_append(GTK_LIST_BOX(p->list_box), row);
-
-        if (!first_row) first_row = GTK_LIST_BOX_ROW(row);
-        shown++;
+        PickerItem *it = g_new0(PickerItem, 1);
+        it->entry    = e;
+        it->preview  = make_single_line(e->text, 82);
+        it->time_str = format_entry_time(e->ts);
+        g_ptr_array_add(p->filtered, it);
     }
 
-    if (first_row) {
-        gtk_list_box_select_row(GTK_LIST_BOX(p->list_box), first_row);
-    }
+    p->selected_idx = 0;
+    vox_spring_reset(&p->scroll_spring, 0.0);
 
-    char cbuf[32];
-    snprintf(cbuf, sizeof(cbuf), "%u", shown);
+    char cbuf[24];
+    snprintf(cbuf, sizeof(cbuf), "%u", p->filtered->len);
     gtk_label_set_text(GTK_LABEL(p->count_label), cbuf);
+    gtk_widget_queue_draw(p->glow_area);
+}
+
+static void picker_confirm_index(PickerApp *p, int idx, bool copy_only) {
+    if (idx < 0 || (guint)idx >= p->filtered->len) return;
+    PickerItem *it = (PickerItem *)g_ptr_array_index(p->filtered, (guint)idx);
+    g_free(p->selected_text);
+    p->selected_text = g_strdup(it->entry->text);
+    p->copy_only     = copy_only;
+    g_application_quit(G_APPLICATION(p->app));
+}
+
+static void picker_step_selection(PickerApp *p, int visual_delta) {
+    if (p->filtered->len == 0) return;
+    /* Pressing Up (-1 visual) moves INTO older history (+1 index) when floating ABOVE the pill,
+     * and back toward newest (-1 index) when cascading BELOW the pill!
+     */
+    int idx_delta = picker_places_above(p) ? -visual_delta : visual_delta;
+    int next = CLAMP(p->selected_idx + idx_delta, 0, (int)p->filtered->len - 1);
+    p->selected_idx = next;
 }
 
 static void on_search_changed(GtkEditable *editable, gpointer userdata) {
     PickerApp *p = (PickerApp *)userdata;
-    picker_rebuild_list(p, gtk_editable_get_text(editable));
-}
-
-static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer userdata) {
-    (void)box;
-    PickerApp *p = (PickerApp *)userdata;
-    picker_confirm_row(p, row, false);
-}
-
-static void move_selection(PickerApp *p, int delta) {
-    GtkListBoxRow *cur = gtk_list_box_get_selected_row(GTK_LIST_BOX(p->list_box));
-    if (!cur) return;
-    int next_idx = MAX(0, gtk_list_box_row_get_index(cur) + delta);
-    GtkListBoxRow *next = gtk_list_box_get_row_at_index(GTK_LIST_BOX(p->list_box), next_idx);
-    if (next) {
-        gtk_list_box_select_row(GTK_LIST_BOX(p->list_box), next);
-        gtk_widget_grab_focus(GTK_WIDGET(p->search_entry));
-    }
+    picker_rebuild_filtered(p, gtk_editable_get_text(editable));
 }
 
 static gboolean on_key_pressed(
@@ -268,25 +456,48 @@ static gboolean on_key_pressed(
         g_application_quit(G_APPLICATION(p->app));
         return TRUE;
     }
-    if (keyval == GDK_KEY_Down || (ctrl_held && (keyval == GDK_KEY_n || keyval == GDK_KEY_j))) {
-        move_selection(p, +1);
+    if (keyval == GDK_KEY_Up || (ctrl_held && (keyval == GDK_KEY_p || keyval == GDK_KEY_k))) {
+        picker_step_selection(p, -1);
         return TRUE;
     }
-    if (keyval == GDK_KEY_Up || (ctrl_held && (keyval == GDK_KEY_p || keyval == GDK_KEY_k))) {
-        move_selection(p, -1);
+    if (keyval == GDK_KEY_Down || (ctrl_held && (keyval == GDK_KEY_n || keyval == GDK_KEY_j))) {
+        picker_step_selection(p, +1);
         return TRUE;
     }
     if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
-        GtkListBoxRow *cur = gtk_list_box_get_selected_row(GTK_LIST_BOX(p->list_box));
-        picker_confirm_row(p, cur, shift_held);
+        picker_confirm_index(p, p->selected_idx, shift_held);
         return TRUE;
     }
     if (ctrl_held && keyval == GDK_KEY_c) {
-        GtkListBoxRow *cur = gtk_list_box_get_selected_row(GTK_LIST_BOX(p->list_box));
-        picker_confirm_row(p, cur, true);
+        picker_confirm_index(p, p->selected_idx, true);
         return TRUE;
     }
     return FALSE;
+}
+
+static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer userdata) {
+    (void)ctrl;
+    (void)dx;
+    PickerApp *p = (PickerApp *)userdata;
+    if (dy < -0.1)      picker_step_selection(p, -1);
+    else if (dy > 0.1)  picker_step_selection(p, +1);
+    return TRUE;
+}
+
+static void on_click_pressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer userdata) {
+    (void)gesture;
+    (void)n_press;
+    PickerApp *p = (PickerApp *)userdata;
+
+    for (guint i = 0; i < p->filtered->len; i++) {
+        PickerItem *it = (PickerItem *)g_ptr_array_index(p->filtered, i);
+        if (!it->hit_valid) continue;
+        if (x >= it->hit_x - 10.0 && x <= it->hit_x + it->hit_w + 10.0 &&
+            y >= it->hit_y - 6.0  && y <= it->hit_y + it->hit_h + 6.0) {
+            picker_confirm_index(p, (int)i, false);
+            return;
+        }
+    }
 }
 
 static gboolean on_picker_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer userdata) {
@@ -307,44 +518,191 @@ static gboolean on_picker_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer
         enter = 1.0;
     }
 
-    int m = (int)lrint((double)p->cfg->edge_margin_px - 22.0 * (1.0 - enter));
+    vox_spring_step(&p->scroll_spring, (double)p->selected_idx, dt);
+    if (fabs((double)p->selected_idx - p->scroll_spring.value) < 0.003 &&
+        fabs(p->scroll_spring.velocity) < 0.05) {
+        vox_spring_reset(&p->scroll_spring, (double)p->selected_idx);
+    }
+
+    int m = (int)lrint((double)p->cfg->edge_margin_px - 20.0 * (1.0 - enter));
     picker_apply_edge_margin(p, MAX(4, m));
     gtk_widget_set_opacity(p->win, enter);
     gtk_widget_queue_draw(p->glow_area);
     return G_SOURCE_CONTINUE;
 }
 
-/* Paint the EXACT same bezel-welded dark contrast scrim + flowing 3-color ambient glow! */
-static void on_draw_picker_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
+/* Paint bezel-welded dark scrim + 3-color ambient glow + floating depth-of-field history wheel! */
+static void on_draw_picker(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
     (void)area;
     PickerApp *p = (PickerApp *)userdata;
 
+    double pw = (double)PICKER_PILL_W;
+    double ph = 46.0;
     double cx = (double)w * 0.5;
     double cy = (double)h_px * 0.5;
-    double pw = (double)PICKER_CARD_W;
-    double ph = (double)PICKER_CARD_H;
+    double pill_left  = cx - pw * 0.5;
+    double pill_right = cx + pw * 0.5;
+    double pill_top   = cy - ph * 0.5;
+    double pill_bot   = cy + ph * 0.5;
+
     graphene_rect_t bounds;
-    if (gtk_widget_compute_bounds(p->card, p->glow_area, &bounds) && bounds.size.width > 1.0f) {
-        cx = (double)bounds.origin.x + (double)bounds.size.width * 0.5;
-        cy = (double)bounds.origin.y + (double)bounds.size.height * 0.5;
-        pw = (double)bounds.size.width;
-        ph = (double)bounds.size.height;
+    if (gtk_widget_compute_bounds(p->pill, p->glow_area, &bounds) && bounds.size.width > 1.0f) {
+        pill_left  = (double)bounds.origin.x;
+        pill_right = pill_left + (double)bounds.size.width;
+        cx         = pill_left + (double)bounds.size.width * 0.5;
+        cy         = (double)bounds.origin.y + (double)bounds.size.height * 0.5;
+        pw         = (double)bounds.size.width;
+        ph         = (double)bounds.size.height;
+        pill_top   = (double)bounds.origin.y;
+        pill_bot   = pill_top + ph;
     }
 
+    double enter = CLAMP(p->enter_spring.value, 0.0, 1.0);
+
+    /* 1. Signature bezel-welded dark contrast veil + 3-color ambient glow */
     VoxGlowFrame frame = {
         .width          = (double)w,
         .height         = (double)h_px,
         .pill_w         = pw,
-        .pill_h         = fmin(ph, 120.0),
+        .pill_h         = ph,
         .pill_cx        = cx,
         .pill_cy        = cy,
         .anim_time      = p->anim_time,
-        .voice_level    = 0.25,
-        .enter_progress = CLAMP(p->enter_spring.value, 0.0, 1.0),
+        .voice_level    = 0.30,
+        .enter_progress = enter,
         .edit_mode      = false,
         .mode           = VOX_MODE_RECORDING,
     };
     vox_render_ambient_glow(cr, &frame, p->cfg, &p->theme);
+
+    /* Clear hit boxes first */
+    for (guint i = 0; i < p->filtered->len; i++) {
+        ((PickerItem *)g_ptr_array_index(p->filtered, i))->hit_valid = false;
+    }
+    if (p->filtered->len == 0 || enter <= 0.02) return;
+
+    double sx = 1.0, sy = 1.0;
+    cairo_surface_get_device_scale(cairo_get_target(cr), &sx, &sy);
+    double dev_scale = fmax(1.0, fmax(sx, sy));
+
+    bool place_above = picker_places_above(p);
+    VoxPosition pos = p->cfg->position;
+    int align = 0; /* 0=center, -1=left, +1=right */
+    double anchor_x = round(cx);
+    if (pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_TOP_LEFT) {
+        align    = -1;
+        anchor_x = round(pill_left);
+    } else if (pos == VOX_POS_BOTTOM_RIGHT || pos == VOX_POS_TOP_RIGHT) {
+        align    = +1;
+        anchor_x = round(pill_right);
+    }
+
+    /* Smooth continuous wheel index:
+     * When selected == 0 (newest), slot 0 sits right next to the pill (no empty gap!).
+     * As you scroll into older items (>= 1), 1 newer context item stays visible between
+     * the focused item and the search pill while older items float & blur away!
+     */
+    double s_pos      = p->scroll_spring.value;
+    double focus_slot = fmin(s_pos, 1.0); /* smoothly glides 0.0 -> 1.0 */
+    int i_min = MAX(0, (int)floor(s_pos) - 2);
+    int i_max = MIN((int)p->filtered->len - 1, (int)ceil(s_pos) + PICKER_VIS_RADIUS);
+
+    /* Pre-measure visible items and compute bounding mist envelope */
+    double max_vis_w = 180.0;
+    double min_y = 1e9, max_y = -1e9;
+    for (int i = i_min; i <= i_max; i++) {
+        PickerItem *it = (PickerItem *)g_ptr_array_index(p->filtered, (guint)i);
+        ensure_item_surfaces(p, it, dev_scale);
+        double d = fabs((double)i - s_pos);
+        if (d > 4.2) continue;
+        double slot = ((double)i - s_pos) + focus_slot;
+        if (slot < -0.5) continue;
+
+        double y_center = place_above
+            ? (pill_top - PICKER_GAP_FROM_PILL - 12.0 - slot * PICKER_ROW_STEP)
+            : (pill_bot + PICKER_GAP_FROM_PILL + 12.0 + slot * PICKER_ROW_STEP);
+        if (it->width > max_vis_w) max_vis_w = it->width;
+        if (y_center - 16.0 < min_y) min_y = y_center - 16.0;
+        if (y_center + 16.0 > max_y) max_y = y_center + 16.0;
+    }
+
+    /* 2. Ultra-soft readability mist floating directly behind the history stack (no card!). */
+    if (min_y < max_y) {
+        double mist_cx = anchor_x;
+        if (align < 0)      mist_cx = anchor_x + max_vis_w * 0.5;
+        else if (align > 0) mist_cx = anchor_x - max_vis_w * 0.5;
+        double mist_cy = (min_y + max_y) * 0.5;
+        double mist_rx = fmax(140.0, max_vis_w * 0.64 + 72.0);
+        double mist_ry = fmax(56.0,  (max_y - min_y) * 0.68 + 44.0);
+        paint_list_mist(p, cr, mist_cx, mist_cy, mist_rx, mist_ry, enter);
+    }
+
+    /* 3. Paint floating items with smooth depth-of-field scale, opacity, and optical blur! */
+    for (int i = i_min; i <= i_max; i++) {
+        PickerItem *it = (PickerItem *)g_ptr_array_index(p->filtered, (guint)i);
+        double rel  = (double)i - s_pos;
+        double d    = fabs(rel);
+        double slot = rel + focus_slot;
+        if (d > 4.1 || slot < -0.45) continue;
+
+        /* Tasteful, readable focal hierarchy:
+         *   d=0 (selected) : scale 1.00 (18.5px bold), alpha 1.00, 100% sharp
+         *   d=1            : scale 0.87 (16px),        alpha 0.68, slight optical soften
+         *   d=2            : scale 0.78 (14.4px),      alpha 0.42, soft blur
+         *   d=3            : scale 0.72 (13.3px),      alpha 0.22, blended blur
+         *   d=4            : scale 0.68,               alpha 0.05, fades out
+         */
+        double sc    = 0.68 + 0.32 * exp(-0.55 * d);
+        double alpha = exp(-0.46 * d * d) * (1.0 - CLAMP((d - 2.8) / 1.3, 0.0, 1.0)) * enter;
+        if (slot < 0.0) alpha *= CLAMP(1.0 + slot * 2.2, 0.0, 1.0);
+        if (alpha <= 0.015) continue;
+
+        /* Subtle extra vertical breathing room around the focused item */
+        double spread = (rel > 0.0) ? (5.0 * fmin(1.0, rel)) : (5.0 * fmax(-1.0, rel));
+        double y_center = place_above
+            ? (pill_top - PICKER_GAP_FROM_PILL - 13.0 - slot * PICKER_ROW_STEP - spread)
+            : (pill_bot + PICKER_GAP_FROM_PILL + 13.0 + slot * PICKER_ROW_STEP + spread);
+
+        if (y_center < 16.0 || y_center > (double)h_px - 16.0) continue;
+
+        double vis_w = it->width  * sc;
+        double vis_h = it->height * sc;
+        double draw_x = anchor_x - vis_w * 0.5;
+        if (align < 0)      draw_x = anchor_x;
+        else if (align > 0) draw_x = anchor_x - vis_w;
+        double draw_y = y_center - vis_h * 0.5;
+
+        it->hit_x     = draw_x;
+        it->hit_y     = draw_y;
+        it->hit_w     = vis_w;
+        it->hit_h     = vis_h;
+        it->hit_valid = true;
+
+        /* Smoothly crossfade from razor-sharp bold surface -> optically blurred thinner surface! */
+        double blur_mix = CLAMP((d - 0.55) / 1.75, 0.0, 1.0);
+        double sharp_a  = alpha * (1.0 - blur_mix);
+        double blur_a   = alpha * blur_mix;
+
+        bool is_exact = (fabs(sc - 1.0) < 0.002 && blur_mix < 0.002);
+        cairo_filter_t filt = is_exact ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_BILINEAR;
+
+        cairo_save(cr);
+        cairo_translate(cr, is_exact ? round(draw_x) : draw_x, is_exact ? round(draw_y) : draw_y);
+        if (!is_exact) cairo_scale(cr, sc, sc);
+        cairo_translate(cr, -ITEM_SURF_PAD, -ITEM_SURF_PAD);
+
+        if (blur_a > 0.01 && it->blur_surf) {
+            cairo_set_source_surface(cr, it->blur_surf, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+            cairo_paint_with_alpha(cr, blur_a);
+        }
+        if (sharp_a > 0.01 && it->sharp_surf) {
+            cairo_set_source_surface(cr, it->sharp_surf, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(cr), filt);
+            cairo_paint_with_alpha(cr, sharp_a);
+        }
+        cairo_restore(cr);
+    }
 }
 
 static char *build_picker_css(const VoxTheme *t) {
@@ -353,19 +711,16 @@ static char *build_picker_css(const VoxTheme *t) {
     int bg_g = (int)(t->surface_container_high.g * 255.0 * 0.28 + 6.0);
     int bg_b = (int)(t->surface_container_high.b * 255.0 * 0.28 + 8.0);
 
+    /* Exact same pure borderless smoked-obsidian glass pill as the live dictation HUD! */
     return g_strdup_printf(
         "window { background-color: transparent; }\n"
-        ".picker-card {\n"
+        ".picker-pill {\n"
         "  background-color: rgba(%d, %d, %d, 0.87);\n"
-        "  background-image: linear-gradient(180deg, rgba(255,255,255,0.055) 0%%, rgba(255,255,255,0.01) 38%%, rgba(0,0,0,0.16) 100%%);\n"
+        "  background-image: linear-gradient(180deg, rgba(255,255,255,0.055) 0%%, rgba(255,255,255,0.01) 42%%, rgba(0,0,0,0.16) 100%%);\n"
         "  border: none;\n"
-        "  border-radius: 24px;\n"
-        "  padding: 10px 10px 10px 10px;\n"
-        "  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.48);\n"
-        "}\n"
-        ".picker-search-row {\n"
-        "  padding: 2px 6px 8px 6px;\n"
-        "  border-bottom: 1px solid rgba(255, 255, 255, 0.06);\n"
+        "  border-radius: 999px;\n"
+        "  padding: 6px 18px 6px 18px;\n"
+        "  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.44);\n"
         "}\n"
         ".picker-search {\n"
         "  background: transparent;\n"
@@ -374,48 +729,21 @@ static char *build_picker_css(const VoxTheme *t) {
         "  border: none;\n"
         "  outline: none;\n"
         "  box-shadow: none;\n"
-        "  padding: 4px 6px;\n"
+        "  padding: 4px 2px;\n"
         "  font-family: %s;\n"
         "  font-size: 14px;\n"
         "  font-weight: 500;\n"
         "}\n"
         ".picker-search placeholder { color: rgba(225, 232, 229, 0.42); }\n"
         ".picker-count {\n"
-        "  color: rgba(225, 232, 229, 0.38);\n"
+        "  color: rgba(225, 232, 229, 0.44);\n"
         "  font-family: %s;\n"
-        "  font-size: 11.5px;\n"
-        "  font-weight: 500;\n"
-        "  font-feature-settings: \"tnum\";\n"
-        "  padding-right: 6px;\n"
-        "}\n"
-        ".picker-list, listview, scrolledwindow, viewport { background: transparent; border: none; }\n"
-        ".picker-row {\n"
-        "  background: transparent;\n"
-        "  border: none;\n"
-        "  border-radius: 14px;\n"
-        "  margin: 1px 0;\n"
-        "  transition: background-color 110ms ease;\n"
-        "}\n"
-        ".picker-row:hover { background-color: rgba(255, 255, 255, 0.045); }\n"
-        ".picker-row:selected { background-color: rgba(255, 255, 255, 0.095); }\n"
-        ".picker-text {\n"
-        "  color: rgba(244, 247, 246, 0.92);\n"
-        "  font-family: %s;\n"
-        "  font-size: 13.5px;\n"
-        "  font-weight: 400;\n"
-        "}\n"
-        ".picker-row:selected .picker-text { color: rgba(255, 255, 255, 0.99); font-weight: 500; }\n"
-        ".picker-time {\n"
-        "  color: rgba(225, 232, 229, 0.38);\n"
-        "  font-family: %s;\n"
-        "  font-size: 11px;\n"
+        "  font-size: 12px;\n"
         "  font-weight: 500;\n"
         "  font-feature-settings: \"tnum\";\n"
         "}\n",
         bg_r, bg_g, bg_b,
         t->hex_on_surface, t->hex_primary, sans,
-        sans,
-        sans,
         sans
     );
 }
@@ -447,22 +775,28 @@ static void on_picker_activate(GtkApplication *app, gpointer userdata) {
     g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(on_key_pressed), p);
     gtk_widget_add_controller(p->win, key_ctrl);
 
+    GtkEventController *scroll_ctrl = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+    g_signal_connect(scroll_ctrl, "scroll", G_CALLBACK(on_scroll), p);
+    gtk_widget_add_controller(p->win, scroll_ctrl);
+
     p->overlay = gtk_overlay_new();
 
     p->glow_area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(p->glow_area, TRUE);
     gtk_widget_set_vexpand(p->glow_area, TRUE);
-    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(p->glow_area), on_draw_picker_glow, p, NULL);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(p->glow_area), on_draw_picker, p, NULL);
+
+    GtkGesture *click = gtk_gesture_click_new();
+    g_signal_connect(click, "pressed", G_CALLBACK(on_click_pressed), p);
+    gtk_widget_add_controller(p->glow_area, GTK_EVENT_CONTROLLER(click));
+
     gtk_overlay_set_child(GTK_OVERLAY(p->overlay), p->glow_area);
 
+    /* Single sleek borderless smoked-obsidian search pill (NO nested cards!). */
     p->wrapper = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    p->card    = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    gtk_widget_add_css_class(p->card, "picker-card");
-    gtk_widget_set_size_request(p->card, PICKER_CARD_W, PICKER_CARD_H);
-
-    /* Minimal borderless search header */
-    GtkWidget *search_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_widget_add_css_class(search_row, "picker-search-row");
+    p->pill    = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_add_css_class(p->pill, "picker-pill");
+    gtk_widget_set_size_request(p->pill, PICKER_PILL_W, -1);
 
     p->search_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(p->search_entry), "Search history…");
@@ -474,25 +808,10 @@ static void on_picker_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_add_css_class(p->count_label, "picker-count");
     gtk_widget_set_valign(p->count_label, GTK_ALIGN_CENTER);
 
-    gtk_box_append(GTK_BOX(search_row), p->search_entry);
-    gtk_box_append(GTK_BOX(search_row), p->count_label);
+    gtk_box_append(GTK_BOX(p->pill), p->search_entry);
+    gtk_box_append(GTK_BOX(p->pill), p->count_label);
 
-    /* Scrollable single-line list */
-    GtkWidget *scroll = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_vexpand(scroll, TRUE);
-
-    p->list_box = gtk_list_box_new();
-    gtk_widget_add_css_class(p->list_box, "picker-list");
-    gtk_list_box_set_selection_mode(GTK_LIST_BOX(p->list_box), GTK_SELECTION_SINGLE);
-    gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(p->list_box), TRUE);
-    g_signal_connect(p->list_box, "row-activated", G_CALLBACK(on_row_activated), p);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), p->list_box);
-
-    gtk_box_append(GTK_BOX(p->card), search_row);
-    gtk_box_append(GTK_BOX(p->card), scroll);
-
-    gtk_box_append(GTK_BOX(p->wrapper), p->card);
+    gtk_box_append(GTK_BOX(p->wrapper), p->pill);
     gtk_overlay_add_overlay(GTK_OVERLAY(p->overlay), p->wrapper);
     gtk_overlay_set_clip_overlay(GTK_OVERLAY(p->overlay), p->wrapper, FALSE);
 
@@ -501,11 +820,12 @@ static void on_picker_activate(GtkApplication *app, gpointer userdata) {
     gtk_window_set_child(GTK_WINDOW(p->win), p->overlay);
     gtk_widget_set_opacity(p->win, 0.0);
 
-    picker_rebuild_list(p, "");
+    picker_rebuild_filtered(p, "");
     gtk_window_present(GTK_WINDOW(p->win));
     gtk_widget_grab_focus(p->search_entry);
 
-    vox_spring_init(&p->enter_spring, 0.0, 220.0, 31.0);
+    vox_spring_init(&p->enter_spring,  0.0, 220.0, 31.0);
+    vox_spring_init(&p->scroll_spring, 0.0, 250.0, 33.0);
     p->tick_id = gtk_widget_add_tick_callback(p->win, on_picker_tick, p, NULL);
 }
 
@@ -519,6 +839,8 @@ char *vox_picker_select(
     PickerApp p = {
         .cfg              = cfg,
         .entries          = entries,
+        .filtered         = g_ptr_array_new_with_free_func(picker_item_free),
+        .font_desc        = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans 14"),
         .last_edge_margin = -1,
     };
     g_autofree char *colors_path = vox_theme_colors_path();
@@ -532,6 +854,9 @@ char *vox_picker_select(
         gtk_widget_remove_tick_callback(p.win, p.tick_id);
         p.tick_id = 0;
     }
+    g_clear_pointer(&p.filtered, g_ptr_array_unref);
+    g_clear_pointer(&p.font_desc, pango_font_description_free);
+    g_clear_pointer(&p.mist_surf, cairo_surface_destroy);
     g_clear_object(&p.css_provider);
     g_object_unref(p.app);
 
