@@ -26,6 +26,7 @@ void vox_paths_init(VoxPaths *p) {
     p->live_preview_json = g_build_filename(p->dir, "live_preview.json", NULL);
     p->stream_text       = g_build_filename(p->dir, "stream_text.txt", NULL);
     p->auto_submit       = g_build_filename(p->dir, "auto_submit", NULL);
+    p->active_lang       = g_build_filename(p->dir, "active_lang", NULL);
 
     g_mkdir_with_parents(p->dir, 0700);
 }
@@ -47,6 +48,7 @@ void vox_paths_clear(VoxPaths *p) {
     g_clear_pointer(&p->live_preview_json, g_free);
     g_clear_pointer(&p->stream_text, g_free);
     g_clear_pointer(&p->auto_submit, g_free);
+    g_clear_pointer(&p->active_lang, g_free);
 }
 
 bool vox_write_atomic(const char *path, const char *data) {
@@ -98,6 +100,36 @@ bool vox_append_pause_buffer(const VoxPaths *p, const char *segment) {
         ? g_strdup_printf("%s %s", existing, trimmed)
         : g_strdup(trimmed);
     return vox_write_atomic(p->pause_buffer, joined);
+}
+
+char *vox_active_language(const VoxPaths *p, const VoxConfig *cfg) {
+    if (p && p->active_lang) {
+        char *cur = vox_read_trimmed(p->active_lang);
+        if (cur) return cur;
+    }
+    if (cfg && cfg->primary_language && *cfg->primary_language) {
+        return g_strdup(cfg->primary_language);
+    }
+    return g_strdup("en");
+}
+
+const char *vox_language_display_name(const char *code) {
+    if (!code || !*code) return "Auto";
+    if (g_ascii_strcasecmp(code, "en") == 0) return "English";
+    if (g_ascii_strcasecmp(code, "tr") == 0) return "Türkçe";
+    if (g_ascii_strcasecmp(code, "de") == 0) return "Deutsch";
+    if (g_ascii_strcasecmp(code, "fr") == 0) return "Français";
+    if (g_ascii_strcasecmp(code, "es") == 0) return "Español";
+    if (g_ascii_strcasecmp(code, "it") == 0) return "Italiano";
+    if (g_ascii_strcasecmp(code, "pt") == 0) return "Português";
+    if (g_ascii_strcasecmp(code, "ru") == 0) return "Русский";
+    if (g_ascii_strcasecmp(code, "ja") == 0) return "日本語";
+    if (g_ascii_strcasecmp(code, "ko") == 0) return "한국어";
+    if (g_ascii_strcasecmp(code, "zh") == 0) return "中文";
+    if (g_ascii_strcasecmp(code, "nl") == 0) return "Nederlands";
+    if (g_ascii_strcasecmp(code, "pl") == 0) return "Polski";
+    if (g_ascii_strcasecmp(code, "ar") == 0) return "العربية";
+    return code;
 }
 
 void vox_history_entry_free(gpointer ptr) {

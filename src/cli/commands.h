@@ -17,6 +17,9 @@ int vox_cmd_post_output(void);
 /* Receive a notification (via SWAYNC_* env or args) and route it to the bottom HUD. */
 int vox_cmd_notice(const char *summary, const char *body, const char *urgency);
 
+/* Switch active spoken language between primary and secondary (triggers HUD switch animation). */
+int vox_cmd_lang(const char *config_path, const char *action);
+
 /* Query, pick interactively (rofi/fuzzel/wofi), paste, export JSON, or clear history. */
 int vox_cmd_history(const char *config_path, const char *action, const char *arg);
 

@@ -23,6 +23,7 @@ static void print_help(void) {
         "  pause <action>          Session control: rctrl-tap | pause-toggle | toggle | submit | cancel\n"
         "  post-output             Reset compositor submap and press Return when submitted via Enter\n"
         "  notice [title] [body]   Route a notification (or SWAYNC_* env) to the HUD\n"
+        "  lang [toggle|primary|secondary|get]    Switch active spoken language with HUD animation\n"
         "  history [pick|paste <N>|--json|clear]  Browse, fuzzy-pick & paste, or clear history\n"
         "  doctor                  Check ASR, LLM latency, Wayland tools, and config\n"
         "  init                    Generate ~/.config/voxglow/config.toml & print next steps\n\n"
@@ -84,6 +85,7 @@ int main(int argc, char **argv) {
     if (strcmp(subcmd, "pause") == 0)       return vox_cmd_pause(cfg_path, extra1);
     if (strcmp(subcmd, "post-output") == 0) return vox_cmd_post_output();
     if (strcmp(subcmd, "notice") == 0)      return vox_cmd_notice(extra1, extra2, NULL);
+    if (strcmp(subcmd, "lang") == 0)        return vox_cmd_lang(cfg_path, extra1);
     if (strcmp(subcmd, "history") == 0)     return vox_cmd_history(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "doctor") == 0)      return vox_cmd_doctor(cfg_path);
     if (strcmp(subcmd, "init") == 0)        return vox_cmd_init(cfg_path);

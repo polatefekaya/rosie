@@ -70,6 +70,7 @@ typedef struct {
     GtkWidget      *wave_overlay;
     GtkWidget      *wave_area;
     GtkWidget      *proc_label;
+    GtkWidget      *lang_area;
     GtkWidget      *chip_label;
     GtkWidget      *warn_label;
     GtkWidget      *progress_area;
@@ -93,6 +94,9 @@ typedef struct {
     bool           edit_mode;
     bool           submit_mode;
     bool           streaming_llm;
+    bool           secondary_lang;
+    char          *active_lang;
+    char          *prev_lang;
     int64_t        mode_started_us;
     int64_t        record_started_us;
     double         accumulated_secs;
@@ -105,6 +109,7 @@ typedef struct {
     /* Animation & audio springs */
     VoxSpring opacity_spring;
     VoxSpring enter_spring; /* 0..1 critically damped pill rise + edge-welded glow bloom */
+    VoxSpring lang_spring;  /* 0..1 kinetic vertical slot-roller transition for EN <-> TR */
     double    target_opacity;
     double    anim_time;
     VoxSpring pill_w_spring;
@@ -328,6 +333,7 @@ static void hud_enter_paused(HudApp *h) {
     gtk_widget_set_visible(h->status_label, TRUE);
     gtk_widget_set_visible(h->wave_overlay, FALSE);
     gtk_widget_set_visible(h->proc_label, FALSE);
+    gtk_widget_set_visible(h->lang_area, FALSE);
     gtk_label_set_text(GTK_LABEL(h->chip_label), "2× RCtrl resume");
     gtk_widget_set_visible(h->chip_label, TRUE);
     gtk_widget_set_visible(h->warn_label, FALSE);
@@ -336,9 +342,44 @@ static void hud_enter_paused(HudApp *h) {
     g_autofree char *buf = vox_read_trimmed(h->paths.pause_buffer);
     if (buf) {
         vox_caption_set_plain(h->caption, buf, VOX_CAP_SETTLING);
-    } else {
-        vox_caption_clear(h->caption);
+    } else if (vox_caption_has_text(h->caption)) {
+        /* Keep existing live caption gently visible while the paused chunk finishes transcribing! */
+        vox_caption_set_mode(h->caption, VOX_CAP_SETTLING);
     }
+    hud_show_window(h);
+}
+
+static void hud_show_lang_switch(HudApp *h, const char *from_code, const char *to_code) {
+    if (!to_code || !*to_code) return;
+    g_free(h->prev_lang);
+    h->prev_lang = g_strdup(from_code ? from_code : "");
+    g_free(h->active_lang);
+    h->active_lang = g_strdup(to_code);
+
+    const char *sec = (h->cfg.secondary_language && *h->cfg.secondary_language)
+        ? h->cfg.secondary_language : "tr";
+    h->secondary_lang = (g_ascii_strcasecmp(to_code, sec) == 0);
+    vox_spring_reset(&h->lang_spring, 0.0);
+
+    /* If currently recording or paused, keep the session intact and restart preview on the new lang! */
+    if (h->mode == VOX_MODE_RECORDING && !h->preview_mode && h->preview) {
+        vox_preview_backend()->start(h->preview, &h->cfg, &h->paths);
+        return;
+    }
+
+    h->mode = VOX_MODE_LANG_SWITCH;
+    h->mode_started_us = g_get_monotonic_time();
+    h->auto_hide_secs  = 1.65;
+    hud_set_mode_css(h, VOX_MODE_LANG_SWITCH);
+    gtk_widget_set_visible(h->timer_label, FALSE);
+    gtk_widget_set_visible(h->status_label, FALSE);
+    gtk_widget_set_visible(h->wave_overlay, FALSE);
+    gtk_widget_set_visible(h->proc_label, FALSE);
+    gtk_widget_set_visible(h->chip_label, FALSE);
+    gtk_widget_set_visible(h->warn_label, FALSE);
+    gtk_widget_set_visible(h->progress_area, FALSE);
+    gtk_widget_set_visible(h->lang_area, TRUE);
+    vox_caption_clear(h->caption);
     hud_show_window(h);
 }
 
@@ -353,6 +394,7 @@ static void hud_show_warning(HudApp *h, const char *title, const char *detail) {
     gtk_widget_set_visible(h->status_label, TRUE);
     gtk_widget_set_visible(h->wave_overlay, FALSE);
     gtk_widget_set_visible(h->proc_label, FALSE);
+    gtk_widget_set_visible(h->lang_area, FALSE);
     gtk_widget_set_visible(h->chip_label, FALSE);
     vox_caption_clear(h->caption);
     if (detail && *detail) {
@@ -416,11 +458,19 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         g_unlink(h->paths.auto_submit);
         h->submit_mode   = false;
         h->streaming_llm = false;
-        vox_caption_clear(h->caption);
 
+        /* Seamless pause-resume: if pause_buffer.txt exists (or resuming from PAUSED), keep
+         * all previously spoken text on screen and continue the timer instead of starting at 0!
+         */
         g_autofree char *pbuf = vox_read_trimmed(h->paths.pause_buffer);
-        if (h->mode != VOX_MODE_PAUSED && !pbuf) {
+        bool resuming = (h->mode == VOX_MODE_PAUSED || pbuf != NULL);
+        if (!resuming) {
             h->accumulated_secs = 0.0;
+            vox_caption_clear(h->caption);
+        } else if (pbuf) {
+            vox_caption_set_plain(h->caption, pbuf, VOX_CAP_KINETIC);
+        } else if (vox_caption_has_text(h->caption)) {
+            vox_caption_set_mode(h->caption, VOX_CAP_KINETIC);
         }
         h->max_duration_secs = vox_asr_backend()->max_duration_secs();
         h->mode = VOX_MODE_RECORDING;
@@ -453,6 +503,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         }
         gtk_widget_set_visible(h->wave_overlay, TRUE);
         gtk_widget_set_visible(h->proc_label, FALSE);
+        gtk_widget_set_visible(h->lang_area, FALSE);
         gtk_widget_set_visible(h->chip_label, FALSE);
         gtk_widget_set_visible(h->warn_label, FALSE);
         gtk_widget_set_visible(h->progress_area, FALSE);
@@ -486,6 +537,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         if (h->edit_mode) gtk_widget_add_css_class(h->proc_label, "edit");
         else              gtk_widget_remove_css_class(h->proc_label, "edit");
         gtk_widget_set_visible(h->proc_label, TRUE);
+        gtk_widget_set_visible(h->lang_area, FALSE);
         gtk_widget_set_visible(h->chip_label, FALSE);
         /* Zero-flicker handoff: gently dim existing kinetic caption until 1st LLM token arrives. */
         if (vox_caption_has_text(h->caption)) {
@@ -506,8 +558,8 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->submit_mode   = false;
         h->streaming_llm = false;
         h->accumulated_secs = 0.0;
-        /* Once transcription/paste finishes, dismiss cleanly — no post-session notification box! */
-        if (h->mode != VOX_MODE_WARNING) {
+        /* Once transcription/paste finishes, dismiss cleanly — keep language toast & warnings visible! */
+        if (h->mode != VOX_MODE_WARNING && h->mode != VOX_MODE_LANG_SWITCH) {
             h->target_opacity = 0.0;
         }
     } else {
@@ -546,9 +598,20 @@ static void on_runtime_dir_changed(
     } else if (g_strcmp0(name, "last_notice.json") == 0) {
         hud_check_routed_notice(h);
     } else if (g_strcmp0(name, "paused") == 0) {
-        if (!vox_is_paused(&h->paths) && h->mode == VOX_MODE_PAUSED && h->asr_state == VOX_ASR_IDLE) {
+        /* Only clear/hide if pause_buffer was also removed (cancel); when resuming, keep text & timer! */
+        if (!vox_is_paused(&h->paths) &&
+            !g_file_test(h->paths.pause_buffer, G_FILE_TEST_EXISTS) &&
+            h->mode == VOX_MODE_PAUSED &&
+            h->asr_state == VOX_ASR_IDLE) {
             h->accumulated_secs = 0.0;
             h->target_opacity = 0.0;
+        }
+    } else if (g_strcmp0(name, "active_lang") == 0) {
+        g_autofree char *next_lang = vox_read_trimmed(h->paths.active_lang);
+        if (next_lang && g_strcmp0(next_lang, h->active_lang) != 0) {
+            hud_reload_configs_if_changed(h);
+            g_autofree char *old = g_strdup(h->active_lang ? h->active_lang : h->cfg.primary_language);
+            hud_show_lang_switch(h, old, next_lang);
         }
     } else if (g_strcmp0(name, "pause_buffer.txt") == 0 && h->mode == VOX_MODE_PAUSED) {
         g_autofree char *buf = vox_read_trimmed(h->paths.pause_buffer);
@@ -699,7 +762,8 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
     h->anim_time += dt;
     int64_t now = g_get_monotonic_time();
 
-    if ((h->mode == VOX_MODE_DONE || h->mode == VOX_MODE_WARNING) && h->auto_hide_secs > 0.0) {
+    if ((h->mode == VOX_MODE_DONE || h->mode == VOX_MODE_WARNING || h->mode == VOX_MODE_LANG_SWITCH) &&
+        h->auto_hide_secs > 0.0) {
         if ((double)(now - h->mode_started_us) / 1e6 >= h->auto_hide_secs) {
             h->target_opacity = 0.0;
         }
@@ -751,6 +815,8 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
             target_pw = 286.0;
         } else if (h->mode == VOX_MODE_PAUSED) {
             target_pw = 288.0;
+        } else if (h->mode == VOX_MODE_LANG_SWITCH) {
+            target_pw = 224.0;
         }
         double pw = vox_spring_step(&h->pill_w_spring, target_pw, dt);
         /* Snap to EVEN integer widths so the centered pill expands symmetrically (0px center wobble!). */
@@ -815,6 +881,9 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
 
     } else if (h->mode == VOX_MODE_TRANSCRIBING) {
         gtk_widget_queue_draw(h->wave_area);
+    } else if (h->mode == VOX_MODE_LANG_SWITCH) {
+        vox_spring_step(&h->lang_spring, 1.0, dt);
+        gtk_widget_queue_draw(h->lang_area);
     } else if (h->mode == VOX_MODE_DONE || h->mode == VOX_MODE_WARNING) {
         gtk_widget_queue_draw(h->progress_area);
     }
@@ -876,6 +945,7 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
         .voice_level    = h->vol_spring.value,
         .enter_progress = CLAMP(h->enter_spring.value, 0.0, 1.0),
         .edit_mode      = h->edit_mode,
+        .secondary_lang = h->secondary_lang,
         .mode           = h->mode,
     };
     vox_render_ambient_glow(cr, &frame, &h->cfg, &h->theme);
@@ -910,6 +980,17 @@ static void on_draw_wave(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     double vals[NUM_BARS];
     for (size_t i = 0; i < NUM_BARS; i++) vals[i] = h->bar_springs[i].value;
     vox_render_waveform(cr, (double)w, (double)h_px, h->mode, h->edit_mode, h->anim_time, vals, NUM_BARS, &h->cfg, &h->theme);
+}
+
+static void on_draw_lang(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
+    (void)area;
+    HudApp *h = (HudApp *)userdata;
+    const char *to_code = h->active_lang ? h->active_lang : h->cfg.primary_language;
+    vox_render_lang_switch(
+        cr, (double)w, (double)h_px,
+        h->prev_lang, to_code, vox_language_display_name(to_code),
+        h->lang_spring.value, h->anim_time, h->secondary_lang, &h->theme
+    );
 }
 
 static void on_draw_progress(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
@@ -1041,6 +1122,14 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_set_visible(h->proc_label, FALSE);
     gtk_overlay_add_overlay(GTK_OVERLAY(h->wave_overlay), h->proc_label);
 
+    h->lang_area = gtk_drawing_area_new();
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->lang_area), 184);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->lang_area), 30);
+    gtk_widget_set_hexpand(h->lang_area, TRUE);
+    gtk_widget_set_valign(h->lang_area, GTK_ALIGN_CENTER);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->lang_area), on_draw_lang, h, NULL);
+    gtk_widget_set_visible(h->lang_area, FALSE);
+
     h->chip_label = gtk_label_new("");
     gtk_widget_add_css_class(h->chip_label, "hud-chip");
     gtk_widget_set_valign(h->chip_label, GTK_ALIGN_CENTER);
@@ -1049,6 +1138,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_box_append(GTK_BOX(top_row), h->timer_label);
     gtk_box_append(GTK_BOX(top_row), h->status_label);
     gtk_box_append(GTK_BOX(top_row), h->wave_overlay);
+    gtk_box_append(GTK_BOX(top_row), h->lang_area);
     gtk_box_append(GTK_BOX(top_row), h->chip_label);
 
     h->warn_label = gtk_label_new("");
@@ -1119,9 +1209,11 @@ int vox_hud_run(const VoxHudOptions *opts) {
     h.max_duration_secs    = vox_asr_backend()->max_duration_secs();
     h.caption              = vox_caption_new();
     h.preview              = opts->preview_mode ? NULL : vox_preview_backend()->create();
+    h.active_lang          = vox_active_language(&h.paths, &h.cfg);
 
     vox_spring_init(&h.opacity_spring, 0.0, 210.0, 29.0);
     vox_spring_init(&h.enter_spring,   0.0, 220.0, 31.0);
+    vox_spring_init(&h.lang_spring,    1.0, 210.0, 24.0);
     vox_spring_init(&h.vol_spring,     0.0, 250.0, 21.0);
     vox_spring_init(&h.pill_w_spring,  282.0, 240.0, 32.0);
     h.last_pill_req_w  = -1;
@@ -1158,5 +1250,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     g_free(h.position_override);
     g_free(h.palette_override);
     g_free(h.colors_path);
+    g_free(h.active_lang);
+    g_free(h.prev_lang);
     return rc;
 }

@@ -1,7 +1,9 @@
 /* Pure Cairo implementation of voxglow's flowing 3-color ambient glow and HUD visuals. */
 #include "render.h"
 
+#include <glib.h>
 #include <math.h>
+#include <pango/pangocairo.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -264,6 +266,32 @@ void vox_render_ambient_glow(
         paint_unified_wash(cr, ox, oy, along, depth,
                            false, base, f->anim_time * 0.20, fmin(0.48, 0.40 * breathe * k));
 
+    } else if (f->mode == VOX_MODE_LANG_SWITCH) {
+        /* Distinct luminous edge bloom for language toggle:
+         *  - Primary (e.g. EN): crisp electric blue -> ice cyan -> luminous indigo
+         *  - Secondary (e.g. TR): vivid crimson -> warm coral -> luminous rose
+         */
+        VoxRgb lang_pal[3];
+        if (f->secondary_lang) {
+            lang_pal[0] = (VoxRgb){0.96, 0.22, 0.34};
+            lang_pal[1] = (VoxRgb){1.00, 0.44, 0.32};
+            lang_pal[2] = (VoxRgb){0.92, 0.28, 0.62};
+        } else {
+            lang_pal[0] = (VoxRgb){0.22, 0.56, 1.00};
+            lang_pal[1] = (VoxRgb){0.12, 0.86, 0.94};
+            lang_pal[2] = (VoxRgb){0.46, 0.40, 1.00};
+        }
+        double phase = f->anim_time * 0.55;
+        double along = fmin(span * 1.30, f->width * 0.46);
+        double depth = fmin(reach * 0.84, f->height * 0.90);
+        paint_unified_wash(cr, ox, oy, along, depth,
+                           false, lang_pal, phase, fmin(0.52, 0.44 * k));
+
+        double rim_a = fmin(span * 0.96, f->width * 0.42);
+        double rim_d = reach * 0.34;
+        paint_unified_wash(cr, ox, oy, rim_a, rim_d,
+                           false, lang_pal, phase * 1.4 + 0.2, fmin(0.56, 0.48 * k));
+
     } else if (f->mode == VOX_MODE_WARNING) {
         VoxRgb warn[3] = {{1.0, 0.30, 0.36}, {1.0, 0.56, 0.22}, {0.98, 0.26, 0.52}};
         double along = fmin(span * 1.26, f->width * 0.46);
@@ -377,6 +405,162 @@ void vox_render_waveform(
         draw_rounded_rect(cr, x, y, bar_w, bh, bar_w * 0.5);
         cairo_fill(cr);
     }
+}
+
+static void draw_centered_pango_text(
+    cairo_t    *cr,
+    const char *text,
+    const char *font_str,
+    double      x,
+    double      cy,
+    double      r,
+    double      g,
+    double      b,
+    double      a,
+    double     *width_out
+) {
+    if (!text || !*text || a <= 0.01) {
+        if (width_out) *width_out = 0.0;
+        return;
+    }
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    PangoFontDescription *desc = pango_font_description_from_string(font_str);
+    pango_layout_set_font_description(layout, desc);
+    pango_font_description_free(desc);
+    pango_layout_set_text(layout, text, -1);
+
+    int pw = 0, ph = 0;
+    pango_layout_get_pixel_size(layout, &pw, &ph);
+    if (width_out) *width_out = (double)pw;
+
+    cairo_move_to(cr, x, cy - (double)ph * 0.5);
+    cairo_set_source_rgba(cr, r, g, b, a);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
+}
+
+void vox_render_lang_switch(
+    cairo_t        *cr,
+    double          w,
+    double          h,
+    const char     *from_code,
+    const char     *to_code,
+    const char     *to_name,
+    double          progress,
+    double          anim_time,
+    bool            to_secondary,
+    const VoxTheme *theme
+) {
+    (void)theme;
+    double p  = clamp01(progress);
+    double cy = h * 0.5;
+
+    VoxRgb accent = to_secondary
+        ? (VoxRgb){1.00, 0.36, 0.44}  /* luminous crimson-coral for TR / secondary */
+        : (VoxRgb){0.34, 0.78, 1.00}; /* crisp ice-blue for EN / primary */
+
+    /* Soft traveling horizontal sheen sweep during the transition */
+    if (p < 0.98) {
+        double sx = -w * 0.2 + (w * 1.4) * p;
+        double sw = 56.0;
+        double sa = sin(p * M_PI) * 0.22;
+        cairo_save(cr);
+        cairo_pattern_t *sh = cairo_pattern_create_linear(sx - sw, 0.0, sx + sw, 0.0);
+        cairo_pattern_add_color_stop_rgba(sh, 0.0, accent.r, accent.g, accent.b, 0.0);
+        cairo_pattern_add_color_stop_rgba(sh, 0.5, accent.r, accent.g, accent.b, sa);
+        cairo_pattern_add_color_stop_rgba(sh, 1.0, accent.r, accent.g, accent.b, 0.0);
+        cairo_set_source(cr, sh);
+        cairo_paint(cr);
+        cairo_pattern_destroy(sh);
+        cairo_restore(cr);
+    }
+
+    /* Uppercase 2-letter codes for the kinetic slot roller (EN / TR) */
+    g_autofree char *u_from = g_utf8_strup(from_code ? from_code : "", -1);
+    g_autofree char *u_to   = g_utf8_strup(to_code   ? to_code   : "EN", -1);
+    const char      *name   = (to_name && *to_name) ? to_name : u_to;
+
+    /* Measure target width so the entire [ ● EN · English ] group stays dead-centered! */
+    PangoLayout *ml = pango_cairo_create_layout(cr);
+    PangoFontDescription *fd_code = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans Semi-Bold 11");
+    pango_layout_set_font_description(ml, fd_code);
+    pango_layout_set_text(ml, u_to, -1);
+    int code_w = 0, code_h = 0;
+    pango_layout_get_pixel_size(ml, &code_w, &code_h);
+    pango_font_description_free(fd_code);
+
+    PangoFontDescription *fd_name = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans Medium 11");
+    pango_layout_set_font_description(ml, fd_name);
+    pango_layout_set_text(ml, name, -1);
+    int name_w = 0, name_h = 0;
+    pango_layout_get_pixel_size(ml, &name_w, &name_h);
+    pango_font_description_free(fd_name);
+    g_object_unref(ml);
+
+    double dot_w   = 10.0;
+    double pill_bw = fmax(30.0, (double)code_w + 14.0);
+    double sep_w   = 16.0;
+    double total_w = dot_w + 10.0 + pill_bw + sep_w + (double)name_w;
+    double start_x = (w - total_w) * 0.5;
+
+    /* 1. Soft glowing language indicator dot */
+    double dot_cx = start_x + dot_w * 0.5;
+    double pulse  = 0.85 + 0.15 * sin(anim_time * 5.0);
+    cairo_save(cr);
+    cairo_pattern_t *dg = cairo_pattern_create_radial(dot_cx, cy, 0.0, dot_cx, cy, 10.0);
+    cairo_pattern_add_color_stop_rgba(dg, 0.0, accent.r, accent.g, accent.b, 0.55 * pulse);
+    cairo_pattern_add_color_stop_rgba(dg, 1.0, accent.r, accent.g, accent.b, 0.00);
+    cairo_set_source(cr, dg);
+    cairo_arc(cr, dot_cx, cy, 10.0, 0.0, 2.0 * M_PI);
+    cairo_fill(cr);
+    cairo_pattern_destroy(dg);
+    cairo_set_source_rgba(cr, accent.r, accent.g, accent.b, 1.0);
+    cairo_arc(cr, dot_cx, cy, 3.6, 0.0, 2.0 * M_PI);
+    cairo_fill(cr);
+    cairo_restore(cr);
+
+    /* 2. Luminous tinted capsule + vertical drum-roll flip for EN <-> TR */
+    double bx = start_x + dot_w + 10.0;
+    double bh = 22.0;
+    double by = cy - bh * 0.5;
+    cairo_save(cr);
+    draw_rounded_rect(cr, bx, by, pill_bw, bh, bh * 0.5);
+    cairo_set_source_rgba(cr, accent.r, accent.g, accent.b, 0.18);
+    cairo_fill(cr);
+
+    /* Clip inside the badge so the vertical slot roller slides cleanly out & in! */
+    draw_rounded_rect(cr, bx, by, pill_bw, bh, bh * 0.5);
+    cairo_clip(cr);
+
+    double code_x = bx + (pill_bw - (double)code_w) * 0.5;
+    if (*u_from && g_strcmp0(u_from, u_to) != 0 && p < 0.85) {
+        double out_a = clamp01(1.0 - p * 1.45);
+        double out_y = cy - 16.0 * p;
+        draw_centered_pango_text(
+            cr, u_from, "Adwaita Sans, Fira Sans, Noto Sans Semi-Bold 11",
+            code_x, out_y, 0.90, 0.94, 0.96, out_a * 0.85, NULL
+        );
+    }
+    double in_y = cy + 16.0 * (1.0 - p);
+    draw_centered_pango_text(
+        cr, u_to, "Adwaita Sans, Fira Sans, Noto Sans Semi-Bold 11",
+        code_x, in_y, accent.r * 0.55 + 0.45, accent.g * 0.55 + 0.45, accent.b * 0.55 + 0.45,
+        clamp01(p * 1.35), NULL
+    );
+    cairo_restore(cr);
+
+    /* 3. Quiet dot separator + rolling full language name (English / Türkçe) */
+    double sx_dot = bx + pill_bw + sep_w * 0.5;
+    cairo_set_source_rgba(cr, 0.85, 0.89, 0.90, 0.35 * clamp01(p * 1.4));
+    cairo_arc(cr, sx_dot, cy, 1.5, 0.0, 2.0 * M_PI);
+    cairo_fill(cr);
+
+    double nx = bx + pill_bw + sep_w;
+    double name_y = cy + 10.0 * (1.0 - p);
+    draw_centered_pango_text(
+        cr, name, "Adwaita Sans, Fira Sans, Noto Sans Medium 11",
+        nx, name_y, 0.95, 0.97, 0.97, clamp01(p * 1.25), NULL
+    );
 }
 
 void vox_render_wavy_progress(

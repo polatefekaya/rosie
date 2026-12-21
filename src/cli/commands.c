@@ -455,6 +455,83 @@ static int run_history_picker(const VoxConfig *cfg, const GPtrArray *entries, bo
     return 0;
 }
 
+int vox_cmd_lang(const char *config_path, const char *action) {
+    const char *act = (action && *action) ? action : "toggle";
+
+    VoxPaths paths = {0};
+    VoxConfig cfg  = {0};
+    vox_paths_init(&paths);
+    g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
+    vox_config_load(&cfg, cfg_file, NULL, NULL);
+
+    g_autofree char *cur = vox_active_language(&paths, &cfg);
+    if (g_strcmp0(act, "get") == 0) {
+        puts(cur);
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return 0;
+    }
+
+    const char *primary   = (cfg.primary_language   && *cfg.primary_language)   ? cfg.primary_language   : "en";
+    const char *secondary = (cfg.secondary_language && *cfg.secondary_language) ? cfg.secondary_language : "tr";
+
+    const char *next = primary;
+    if (g_strcmp0(act, "secondary") == 0) {
+        next = secondary;
+    } else if (g_strcmp0(act, "primary") == 0) {
+        next = primary;
+    } else if (g_strcmp0(act, "toggle") == 0) {
+        next = (g_ascii_strcasecmp(cur, primary) == 0) ? secondary : primary;
+    } else {
+        /* Allow explicit language code like `voxglow lang de` */
+        next = act;
+    }
+
+    /* Chord safety guard: if pressing Right Ctrl + Right Alt + Right Shift accidentally
+     * fired a 2-key recording bind <600 ms ago, cancel that stray micro-recording cleanly!
+     */
+    const VoxAsrBackend *asr = vox_asr_backend();
+    VoxAsrState st = asr->get_state(&paths);
+    bool was_idle = (st == VOX_ASR_IDLE);
+    if (st == VOX_ASR_RECORDING) {
+        int64_t age_us = g_get_real_time() - vox_file_mtime_us(paths.state_file);
+        if (age_us >= 0 && age_us < 650000LL) {
+            g_unlink(paths.paused_flag);
+            g_unlink(paths.pause_buffer);
+            g_unlink(paths.edit_selection);
+            g_unlink(paths.auto_submit);
+            asr->cancel_recording();
+            vox_compositor_reset_submap();
+            was_idle = true;
+        }
+    }
+
+    /* Atomically update active_lang -> wakes HUD daemon via inotify for the 144 Hz animation! */
+    vox_write_atomic(paths.active_lang, next);
+
+    /* Sync Voxtype's whisper.language asynchronously in the background so the HUD animation
+     * starts at 0 ms lag and Voxtype's final ASR uses the exact same locked language!
+     */
+    if (was_idle && g_strcmp0(asr->name, "voxtype") == 0) {
+        g_autofree char *qnext = g_shell_quote(next);
+        g_autofree char *shell_cmd = g_strdup_printf(
+            "voxtype config set whisper.language %s >/dev/null 2>&1 && systemctl --user restart voxtype.service >/dev/null 2>&1",
+            qnext
+        );
+        char *argv[] = {"sh", "-c", shell_cmd, NULL};
+        g_spawn_async(
+            NULL, argv, NULL,
+            G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+            NULL, NULL, NULL, NULL
+        );
+    }
+
+    printf("%s (%s)\n", next, vox_language_display_name(next));
+    vox_config_clear(&cfg);
+    vox_paths_clear(&paths);
+    return 0;
+}
+
 int vox_cmd_history(const char *config_path, const char *action, const char *arg) {
     VoxPaths paths = {0};
     VoxConfig cfg  = {0};
@@ -574,6 +651,10 @@ int vox_cmd_doctor(const char *config_path) {
            cfg.history_ram_limit,
            cfg.history_disk_enabled ? "on" : "off",
            cfg.history_disk_limit);
+    g_autofree char *act_lang = vox_active_language(&paths, &cfg);
+    printf("  Language       : active=%s (%s) | primary=%s | secondary=%s\n",
+           act_lang, vox_language_display_name(act_lang),
+           cfg.primary_language, cfg.secondary_language);
 
     char detail[256] = {0};
     bool asr_ok = vox_asr_backend()->check_health(detail, sizeof(detail));
@@ -636,6 +717,10 @@ int vox_cmd_init(const char *config_path) {
             "model = \"" VOXGLOW_DEFAULT_PREVIEW_MODEL "\"\n"
             "interval_ms = 550\n"
             "use_gpu = true\n\n"
+            "[language]\n"
+            "# Primary (default) and secondary spoken languages (toggle with Right Ctrl + Right Alt + Right Shift)\n"
+            "primary = \"en\"\n"
+            "secondary = \"tr\"\n\n"
             "[history]\n"
             "# RAM-only session history (wiped on reboot) + optional persistent disk history\n"
             "ram_limit = 20\n"

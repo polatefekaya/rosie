@@ -21,6 +21,19 @@ local function vox_ptt_stop()
     end
 end
 
+local function vox_lang_switch()
+    vox_ptt_active = false
+    hl.exec_cmd("voxglow lang toggle")
+end
+
+-- Switch primary <-> secondary spoken language (Right Ctrl + Right Alt + Right Shift, any order)
+hl.bind("CTRL + ALT + SHIFT + code:62",   vox_lang_switch, { submap_universal = true, desc = "Voxglow switch language" })
+hl.bind("CTRL + ALT + SHIFT + code:108",  vox_lang_switch, { submap_universal = true, desc = "Voxglow switch language" })
+hl.bind("CTRL + ALT + SHIFT + code:105",  vox_lang_switch, { submap_universal = true, desc = "Voxglow switch language" })
+hl.bind("CTRL + MOD5 + SHIFT + code:62",  vox_lang_switch, { submap_universal = true, desc = "Voxglow switch language (AltGr)" })
+hl.bind("CTRL + MOD5 + SHIFT + code:108", vox_lang_switch, { submap_universal = true, desc = "Voxglow switch language (AltGr)" })
+hl.bind("CTRL + MOD5 + SHIFT + code:105", vox_lang_switch, { submap_universal = true, desc = "Voxglow switch language (AltGr)" })
+
 hl.bind("CTRL + SHIFT + code:62",  vox_ptt_start, { desc = "Voxtype push-to-talk start" })
 hl.bind("CTRL + SHIFT + code:105", vox_ptt_start, { desc = "Voxtype push-to-talk start (Shift first)" })
 hl.bind("code:62",  vox_ptt_stop, { release = true, ignore_mods = true, submap_universal = true, non_consuming = true, desc = "Voxtype push-to-talk stop" })

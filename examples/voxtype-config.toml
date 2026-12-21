@@ -15,7 +15,7 @@ external_trigger_stop_command = "hyprctl dispatch 'hl.dsp.submap(\"reset\")'"
 
 [whisper]
 model = "large-v3-turbo"
-language = "auto"
+language = "en"
 translate = false
 on_demand_loading = false
 flash_attention = true

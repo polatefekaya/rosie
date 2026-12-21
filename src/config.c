@@ -316,6 +316,16 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         }
     }
 
+    if (g_strcmp0(section, "language") == 0) {
+        if (g_strcmp0(key, "primary") == 0) {
+            g_free(cfg->primary_language);
+            cfg->primary_language = unquote_string(val);
+        } else if (g_strcmp0(key, "secondary") == 0) {
+            g_free(cfg->secondary_language);
+            cfg->secondary_language = unquote_string(val);
+        }
+    }
+
     if (g_strcmp0(section, "history") == 0) {
         if (g_strcmp0(key, "ram_limit") == 0) {
             cfg->history_ram_limit = CLAMP((int)strtol(val, NULL, 10), 0, 10000);
@@ -349,6 +359,8 @@ void vox_config_clear(VoxConfig *cfg) {
     g_clear_pointer(&cfg->llm_model, g_free);
     g_clear_pointer(&cfg->preview_model, g_free);
     g_clear_pointer(&cfg->preview_language, g_free);
+    g_clear_pointer(&cfg->primary_language, g_free);
+    g_clear_pointer(&cfg->secondary_language, g_free);
     g_clear_pointer(&cfg->vocabulary, g_ptr_array_unref);
     g_clear_pointer(&cfg->snippets, g_hash_table_unref);
 }
@@ -384,6 +396,8 @@ void vox_config_load(
         .preview_interval_ms  = 550,
         .preview_threads      = 0,
         .preview_use_gpu      = true,
+        .primary_language     = g_strdup("en"),
+        .secondary_language   = g_strdup("tr"),
         .history_ram_limit    = 20,
         .history_disk_enabled = false,
         .history_disk_limit   = 100,

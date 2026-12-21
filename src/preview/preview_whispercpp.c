@@ -86,6 +86,7 @@ struct VoxPreviewEngine {
     char                   *model_path;
     char                   *output_path;
     char                   *json_path;
+    char                   *pause_buffer_path;
     char                   *language;
     VoxExpressiveMode       expressive;
     int                     interval_ms;
@@ -568,6 +569,26 @@ static gpointer preview_worker_thread(gpointer arg) {
     GPtrArray           *active_phrase = g_ptr_array_new_with_free_func(styled_word_free);
     g_autofree char     *last_written  = NULL;
 
+    /* Seamless pause-resume: seed committed[] with previously buffered words so resuming
+     * after double-tap Right Ctrl appends directly onto your prior text instead of wiping!
+     */
+    if (e->pause_buffer_path) {
+        g_autofree char *prev_buf = vox_read_trimmed(e->pause_buffer_path);
+        if (prev_buf) {
+            g_auto(GStrv) raw = g_strsplit_set(prev_buf, " \t\n\r", -1);
+            for (size_t i = 0; raw && raw[i]; i++) {
+                if (!*raw[i]) continue;
+                StyledWord *sw = g_new0(StyledWord, 1);
+                sw->text    = g_strdup(raw[i]);
+                sw->norm    = normalize_word_key(raw[i]);
+                sw->u_start = 0.45f;
+                sw->u_peak  = 0.45f;
+                sw->u_end   = 0.45f;
+                g_ptr_array_add(committed, sw);
+            }
+        }
+    }
+
     int n_threads = e->threads > 0 ? e->threads : CLAMP((int)g_get_num_processors() / 2, 2, 6);
 
     while (atomic_load(&e->active)) {
@@ -702,11 +723,14 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
     g_free(e->model_path);
     g_free(e->output_path);
     g_free(e->json_path);
+    g_free(e->pause_buffer_path);
     g_free(e->language);
-    e->model_path  = g_steal_pointer(&mpath);
-    e->output_path = g_strdup(paths->live_preview);
-    e->json_path   = g_strdup(paths->live_preview_json);
-    e->language    = g_strdup(cfg->preview_language ? cfg->preview_language : "auto");
+    e->model_path        = g_steal_pointer(&mpath);
+    e->output_path       = g_strdup(paths->live_preview);
+    e->json_path         = g_strdup(paths->live_preview_json);
+    e->pause_buffer_path = g_strdup(paths->pause_buffer);
+    /* Respect the active primary/secondary language so live preview never drifts to random languages! */
+    e->language          = vox_active_language(paths, cfg);
     e->expressive  = cfg->preview_expressive;
     e->interval_ms = cfg->preview_interval_ms;
     e->threads     = cfg->preview_threads;
@@ -747,6 +771,7 @@ static void whispercpp_destroy(VoxPreviewEngine *e) {
     g_free(e->model_path);
     g_free(e->output_path);
     g_free(e->json_path);
+    g_free(e->pause_buffer_path);
     g_free(e->language);
     g_free(e->pcm_buf);
     g_mutex_clear(&e->pcm_lock);

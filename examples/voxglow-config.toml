@@ -71,6 +71,12 @@ expressive_text = "char"
 interval_ms = 350
 use_gpu = true
 
+[language]
+# Primary (default) and secondary spoken languages (ISO-639-1 codes).
+# Press Right Ctrl + Right Alt + Right Shift to toggle between them with a HUD animation.
+primary = "en"
+secondary = "tr"
+
 [history]
 # RAM-only session history ($XDG_RUNTIME_DIR/voxtype/history.jsonl — wiped on reboot)
 ram_limit = 20

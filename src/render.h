@@ -17,6 +17,7 @@ typedef enum {
     VOX_MODE_RECORDING,
     VOX_MODE_PAUSED,
     VOX_MODE_TRANSCRIBING,
+    VOX_MODE_LANG_SWITCH,
     VOX_MODE_DONE,
     VOX_MODE_WARNING,
 } VoxDisplayMode;
@@ -32,6 +33,7 @@ typedef struct {
     double voice_level;
     double enter_progress; /* 0..1 smooth edge bloom (never detaches from screen bezel!) */
     bool   edit_mode;      /* distinct warm gold-rose spectrum during Voice Edit */
+    bool   secondary_lang; /* distinct crimson-coral bloom when switching to secondary language */
     VoxDisplayMode mode;
 } VoxGlowFrame;
 
@@ -60,6 +62,20 @@ void vox_render_waveform(
     size_t            bar_count,
     const VoxConfig  *cfg,
     const VoxTheme   *theme
+);
+
+/* Paint 144 Hz vertical kinetic slot-roller animation for primary <-> secondary language switch. */
+void vox_render_lang_switch(
+    cairo_t        *cr,
+    double          w,
+    double          h,
+    const char     *from_code,
+    const char     *to_code,
+    const char     *to_name,
+    double          progress,
+    double          anim_time,
+    bool            to_secondary,
+    const VoxTheme *theme
 );
 
 /* Paint Material 3 Expressive wavy active track + flat remaining track for auto-hide cards. */

@@ -84,6 +84,10 @@ typedef struct {
     int            preview_threads;     /* 0 = auto */
     bool           preview_use_gpu;
 
+    /* Primary (default) & secondary spoken languages ([language] in config.toml). */
+    char          *primary_language;   /* e.g. "en" */
+    char          *secondary_language; /* e.g. "tr" */
+
     /* Dictation history retention ([history] in config.toml). */
     int            history_ram_limit;    /* RAM-only session entries (default 20, 0 disables) */
     bool           history_disk_enabled; /* Optional persistent disk history (default false) */

@@ -29,6 +29,7 @@ typedef struct {
     char *live_preview_json; /* Structured word+loudness JSON for 144 Hz kinetic caption engine */
     char *stream_text;       /* Token-by-token cleaned LLM output streamed during post-process */
     char *auto_submit;       /* Flag set by Enter (`voxglow pause submit`) to press Return after paste */
+    char *active_lang;       /* Active spoken language code ("en" / "tr") set by `voxglow lang` */
 } VoxPaths;
 
 typedef struct {
@@ -53,6 +54,10 @@ int64_t vox_file_mtime_us(const char *path);
 /* Pause helpers */
 bool vox_is_paused(const VoxPaths *p);
 bool vox_append_pause_buffer(const VoxPaths *p, const char *segment);
+
+/* Active language helpers (defaults to cfg->primary_language when unset). */
+char       *vox_active_language(const VoxPaths *p, const VoxConfig *cfg);
+const char *vox_language_display_name(const char *code);
 
 /* History helpers (configurable RAM + optional persistent disk ring buffers). */
 void       vox_history_entry_free(gpointer ptr);

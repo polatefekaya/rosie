@@ -97,6 +97,7 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
      - **Tap-to-toggle:** `Right Ctrl + Right Alt` (supports both US `Alt_R` and international `AltGr`) — tap again to stop & paste without sending
      - **Speak & Send:** Press `Enter` while recording in toggle mode to stop, paste, and press `Enter` automatically to send the message
      - **Pause / Resume:** Double-tap `Right Ctrl` while recording (tap `Right Ctrl + Right Alt` to paste, or `Enter` to paste & send)
+     - **Switch Language (Primary ↔ Secondary):** `Right Ctrl + Right Alt + Right Shift` (works even while HUD is sleeping)
      - **Voice Edit (Transform Selection):** Highlight text → `Ctrl + Alt + E` → speak instruction → `Ctrl + Alt + E` *(warm gold-rose glow)*
      - **Interactive History Picker:** `Ctrl + Alt + H` (native frosted-glass search & paste overlay)
      - **Re-paste last dictation:** `Ctrl + Alt + V`
@@ -116,6 +117,7 @@ Everything lives in one binary:
 | `voxglow edit [toggle\|start\|cancel]` | Transform highlighted Wayland text by speaking an instruction |
 | `voxglow pause {rctrl-tap\|pause-toggle\|toggle\|cancel}` | Control recording toggle, double-tap pause/resume, or cancel |
 | `voxglow notice [summary] [body]` | Push a notice to the HUD (reads `SWAYNC_*` env vars automatically) |
+| `voxglow lang [toggle\|primary\|secondary\|get]` | Switch active spoken language (primary ↔ secondary) and trigger the HUD flip animation |
 | `voxglow history [pick\|paste <N>\|--json\|clear]` | Browse, fuzzy-pick & paste, export JSON, or clear configurable RAM + optional disk history |
 | `voxglow doctor` | Verify compiled backends, compositor detection, ASR health, LLM response time, and Wayland tools |
 | `voxglow init` | Generate a starter `~/.config/voxglow/config.toml` |

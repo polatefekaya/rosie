@@ -139,6 +139,9 @@ static bool test_config_toml_and_snippets(void) {
         "model = \"large-v3-turbo\"\n"
         "expressive_text = \"word\"\n"
         "interval_ms = 350\n"
+        "[language]\n"
+        "primary = \"en\"\n"
+        "secondary = \"tr\"\n"
         "[history]\n"
         "ram_limit = 100\n"
         "disk_enabled = true\n"
@@ -155,6 +158,8 @@ static bool test_config_toml_and_snippets(void) {
     ASSERT_NEAR(cfg.audio_noise_gate_db, -30.5, 0.001);
     ASSERT_STR_EQ(cfg.preview_model, "large-v3-turbo");
     ASSERT_EQ_INT(cfg.preview_expressive, VOX_EXPR_WORD);
+    ASSERT_STR_EQ(cfg.primary_language, "en");
+    ASSERT_STR_EQ(cfg.secondary_language, "tr");
     ASSERT_EQ_INT(cfg.history_ram_limit, 100);
     ASSERT_TRUE(cfg.history_disk_enabled);
     ASSERT_EQ_INT(cfg.history_disk_limit, 1000);
@@ -292,6 +297,7 @@ static bool test_caption_and_headless_render(void) {
     for (int i = 0; i < 26; i++) bars[i] = 0.2 + 0.6 * ((double)i / 25.0);
     vox_render_waveform(cr, 250.0, 30.0, VOX_MODE_RECORDING,    false, 1.0, bars, 26, &cfg, &theme);
     vox_render_waveform(cr, 250.0, 30.0, VOX_MODE_TRANSCRIBING, true,  1.0, bars, 26, &cfg, &theme);
+    vox_render_lang_switch(cr, 200.0, 30.0, "en", "tr", "Türkçe", 0.65, 1.0, true, &theme);
     vox_render_wavy_progress(cr, 250.0, 8.0, 0.5, 1.0, VOX_MODE_WARNING, &theme);
 
     ASSERT_EQ_INT(cairo_status(cr), CAIRO_STATUS_SUCCESS);
