@@ -119,7 +119,7 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
     }
 
     /* Brief settle so wl-copy publishes the clipboard offer before Ctrl+V hits the app. */
-    g_usleep(45000);
+    g_usleep(20000);
 
     const char *const kPasteNorm[] = {"wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl", NULL};
     const char *const kPasteTerm[] = {"wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl", NULL};

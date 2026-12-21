@@ -19,6 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __GLIBC__
+  #include <malloc.h>
+#endif
 
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
@@ -186,6 +189,9 @@ static void unload_locked(void) {
     g_loaded_path  = NULL;
     g_loaded_n_ctx = 0;
     g_loaded_gpu   = false;
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
 }
 
 static bool ensure_loaded_locked(const VollyConfig *cfg) {

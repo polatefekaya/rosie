@@ -294,6 +294,8 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             cfg->llm_gpu_layers = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 999);
         } else if (volly_str_eq(key, "threads")) {
             cfg->llm_threads = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 32);
+        } else if (volly_str_eq(key, "idle_unload_secs")) {
+            cfg->llm_idle_unload_secs = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 86400);
         } else if (volly_str_eq(key, "use_gpu")) {
             cfg->llm_use_gpu = volly_str_ieq(val, "true");
         } else if (volly_str_eq(key, "on_demand_loading")) {
@@ -326,6 +328,8 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             cfg->asr_max_duration_secs = VOLLY_CLAMP((int)strtol(val, NULL, 10), 15, 3600);
         } else if (volly_str_eq(key, "threads")) {
             cfg->asr_threads = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 32);
+        } else if (volly_str_eq(key, "idle_unload_secs")) {
+            cfg->asr_idle_unload_secs = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 86400);
         } else if (volly_str_eq(key, "use_gpu")) {
             cfg->asr_use_gpu = volly_str_ieq(val, "true");
         } else if (volly_str_eq(key, "on_demand_loading")) {

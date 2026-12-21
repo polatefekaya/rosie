@@ -84,6 +84,7 @@ typedef struct {
     int                 llm_n_ctx;            /* context window for built-in llama.cpp (default 1536) */
     int                 llm_gpu_layers;       /* GPU layers for built-in llama.cpp (default 99 = all) */
     int                 llm_threads;          /* CPU threads for built-in llama.cpp (0 = auto) */
+    int                 llm_idle_unload_secs; /* 0 = stay resident; >0 = auto-free VRAM after N idle secs */
     bool                llm_use_gpu;          /* default true (Vulkan/CUDA/Metal) */
     bool                llm_on_demand_loading;/* true = unload LLM VRAM after each dictation */
     bool                llm_disable_thinking;
@@ -97,6 +98,7 @@ typedef struct {
     char               *asr_model;
     int                 asr_max_duration_secs;
     int                 asr_threads;
+    int                 asr_idle_unload_secs; /* 0 = stay resident; >0 = auto-free VRAM after N idle secs */
     bool                asr_use_gpu;
     bool                asr_on_demand_loading;
     bool                asr_restore_clipboard;

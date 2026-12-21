@@ -6,6 +6,9 @@
 #include <ggml-backend.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __GLIBC__
+  #include <malloc.h>
+#endif
 
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
@@ -159,5 +162,8 @@ void volly_whisper_ctx_unload(void) {
     free(g_loaded_path);
     g_loaded_path = NULL;
     g_loaded_gpu  = false;
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
     volly_mutex_unlock(&g_ctx_lock);
 }

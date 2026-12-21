@@ -42,6 +42,7 @@ n_ctx = 1536
 gpu_layers = 99
 use_gpu = true
 on_demand_loading = false
+idle_unload_secs = 0
 # Cleanup strictness:
 #   "faithful" (default — strict copy-editor, never translates or paraphrases)
 #   "minimal"  (punctuation & capitalization only)
@@ -60,11 +61,12 @@ vocabulary = ["Volly", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama", "C
 
 [asr]
 # Built-in C17 Whisper.cpp Speech-to-Text engine (shared GPU model with [preview] -> zero duplicate VRAM!)
-# Options: "large-v3-turbo" (default, 1.62 GB), "small", "base", "tiny", or full .bin path
-model = "large-v3-turbo"
+# Options: "large-v3-turbo-q5_0" (548 MB, fastest & lowest VRAM), "large-v3-turbo" (1.62 GB), "small", "base"
+model = "large-v3-turbo-q5_0"
 use_gpu = true
-# Keep false (default) for instant <0.3s transcription; set true on low-VRAM laptops to unload when idle
+# Keep false (default) for instant transcription; set idle_unload_secs = 120 to auto-free VRAM after idle
 on_demand_loading = false
+idle_unload_secs = 0
 max_duration_secs = 180
 threads = 0
 restore_clipboard = true
