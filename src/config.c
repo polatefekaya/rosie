@@ -48,6 +48,12 @@ static const char *const kCleanupModeNames[] = {
     [VOX_CLEANUP_OFF]      = "off",
 };
 
+static const char *const kExpressiveNames[] = {
+    [VOX_EXPR_CHAR] = "char",
+    [VOX_EXPR_WORD] = "word",
+    [VOX_EXPR_OFF]  = "off",
+};
+
 bool vox_position_parse(const char *name, VoxPosition *out) {
     if (!name || !out) return false;
     for (size_t i = 0; i < G_N_ELEMENTS(kPositionNames); i++) {
@@ -100,6 +106,24 @@ const char *vox_cleanup_mode_name(VoxCleanupMode mode) {
         return kCleanupModeNames[mode];
     }
     return "faithful";
+}
+
+bool vox_expressive_parse(const char *name, VoxExpressiveMode *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < G_N_ELEMENTS(kExpressiveNames); i++) {
+        if (g_ascii_strcasecmp(name, kExpressiveNames[i]) == 0) {
+            *out = (VoxExpressiveMode)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *vox_expressive_name(VoxExpressiveMode mode) {
+    if ((size_t)mode < G_N_ELEMENTS(kExpressiveNames)) {
+        return kExpressiveNames[mode];
+    }
+    return "char";
 }
 
 char *vox_config_default_path(void) {
@@ -282,6 +306,9 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         } else if (g_strcmp0(key, "language") == 0) {
             g_free(cfg->preview_language);
             cfg->preview_language = unquote_string(val);
+        } else if (g_strcmp0(key, "expressive_text") == 0) {
+            g_autofree char *s = unquote_string(val);
+            vox_expressive_parse(s, &cfg->preview_expressive);
         } else if (g_strcmp0(key, "interval_ms") == 0) {
             cfg->preview_interval_ms = CLAMP((int)strtol(val, NULL, 10), 250, 3000);
         } else if (g_strcmp0(key, "threads") == 0) {
@@ -329,6 +356,7 @@ void vox_config_load(
         .position             = VOX_POS_BOTTOM_CENTER,
         .palette              = VOX_PAL_GEMINI,
         .cleanup_mode         = VOX_CLEANUP_FAITHFUL,
+        .preview_expressive   = VOX_EXPR_CHAR,
         .glow_intensity       = 1.0,
         .edge_margin_px       = 26,
         .side_margin_px       = 28,

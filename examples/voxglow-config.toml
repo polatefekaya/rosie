@@ -66,6 +66,8 @@ gain = 1.0
 enabled = true
 model = "small"
 language = "auto"
+# Volume-expressive live typography: "char" (default, smooth letter wave) | "word" | "off"
+expressive_text = "char"
 interval_ms = 550
 use_gpu = true
 

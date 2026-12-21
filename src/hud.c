@@ -400,6 +400,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             vox_llm_backend()->warmup(&h->cfg);
         }
         g_unlink(h->paths.live_preview);
+        g_unlink(h->paths.live_preview_markup);
         g_unlink(h->paths.stream_text);
         g_unlink(h->paths.auto_submit);
         h->submit_mode   = false;
@@ -552,14 +553,25 @@ static void on_runtime_dir_changed(
             gtk_label_set_text(GTK_LABEL(h->msg_label), buf);
             gtk_widget_set_visible(h->msg_label, TRUE);
         }
-    } else if (g_strcmp0(name, "live_preview.txt") == 0 && h->mode == VOX_MODE_RECORDING) {
-        /* Render live partial captions smoothly inside the pill while speaking. */
-        g_autofree char *live = vox_read_trimmed(h->paths.live_preview);
-        if (live) {
-            g_autofree char *safe = g_utf8_make_valid(live, -1);
-            gtk_label_set_text(GTK_LABEL(h->msg_label), safe);
+    } else if (g_strcmp0(name, "live_preview.pango") == 0 && h->mode == VOX_MODE_RECORDING) {
+        /* Volume-expressive kinetic Pango markup (validated before rendering so GTK never warns). */
+        g_autofree char *markup = vox_read_trimmed(h->paths.live_preview_markup);
+        if (markup && pango_parse_markup(markup, -1, 0, NULL, NULL, NULL, NULL)) {
+            gtk_label_set_markup(GTK_LABEL(h->msg_label), markup);
             h->has_live_text = true;
             hud_set_msg_style(h, "preview-live", true);
+        }
+    } else if (g_strcmp0(name, "live_preview.txt") == 0 && h->mode == VOX_MODE_RECORDING) {
+        /* Plain-text live caption fallback (used when expressive_text = "off" or external source). */
+        if (h->cfg.preview_expressive == VOX_EXPR_OFF ||
+            !g_file_test(h->paths.live_preview_markup, G_FILE_TEST_EXISTS)) {
+            g_autofree char *live = vox_read_trimmed(h->paths.live_preview);
+            if (live) {
+                g_autofree char *safe = g_utf8_make_valid(live, -1);
+                gtk_label_set_text(GTK_LABEL(h->msg_label), safe);
+                h->has_live_text = true;
+                hud_set_msg_style(h, "preview-live", true);
+            }
         }
     } else if (g_strcmp0(name, "stream_text.txt") == 0 && h->mode == VOX_MODE_TRANSCRIBING) {
         /* Seamless handoff: replace live preview the instant the 1st LLM token streams in! */
@@ -869,8 +881,16 @@ static gboolean on_preview_step(gpointer userdata) {
     switch (h->preview_step++) {
         case 0:
             hud_on_asr_state(h, VOX_ASR_RECORDING);
-            gtk_label_set_text(GTK_LABEL(h->msg_label),
-                               "Live caption floating cleanly above the voice pill at 1.5x card width");
+            gtk_label_set_markup(
+                GTK_LABEL(h->msg_label),
+                "<span size=\"12288\" weight=\"400\">softly </span>"
+                "<span size=\"14848\" weight=\"500\">speaking, then </span>"
+                "<span size=\"17408\" weight=\"600\">em</span>"
+                "<span size=\"19968\" weight=\"700\">pha</span>"
+                "<span size=\"20992\" weight=\"700\">si</span>"
+                "<span size=\"18432\" weight=\"600\">zing</span>"
+                "<span size=\"14848\" weight=\"500\"> key words live</span>"
+            );
             h->has_live_text = true;
             hud_set_msg_style(h, "preview-live", true);
             return G_SOURCE_CONTINUE;

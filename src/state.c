@@ -21,10 +21,11 @@ void vox_paths_init(VoxPaths *p) {
     p->pause_buffer   = g_build_filename(p->dir, "pause_buffer.txt", NULL);
     p->tap_timestamp  = g_build_filename(p->dir, "rctrl_tap_ms", NULL);
     p->history_file   = g_build_filename(p->dir, "history.jsonl", NULL);
-    p->edit_selection = g_build_filename(p->dir, "edit_selection.txt", NULL);
-    p->live_preview   = g_build_filename(p->dir, "live_preview.txt", NULL);
-    p->stream_text    = g_build_filename(p->dir, "stream_text.txt", NULL);
-    p->auto_submit    = g_build_filename(p->dir, "auto_submit", NULL);
+    p->edit_selection      = g_build_filename(p->dir, "edit_selection.txt", NULL);
+    p->live_preview        = g_build_filename(p->dir, "live_preview.txt", NULL);
+    p->live_preview_markup = g_build_filename(p->dir, "live_preview.pango", NULL);
+    p->stream_text         = g_build_filename(p->dir, "stream_text.txt", NULL);
+    p->auto_submit         = g_build_filename(p->dir, "auto_submit", NULL);
 
     g_mkdir_with_parents(p->dir, 0700);
 }
@@ -42,6 +43,7 @@ void vox_paths_clear(VoxPaths *p) {
     g_clear_pointer(&p->history_file, g_free);
     g_clear_pointer(&p->edit_selection, g_free);
     g_clear_pointer(&p->live_preview, g_free);
+    g_clear_pointer(&p->live_preview_markup, g_free);
     g_clear_pointer(&p->stream_text, g_free);
     g_clear_pointer(&p->auto_submit, g_free);
 }

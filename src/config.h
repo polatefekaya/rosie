@@ -44,10 +44,20 @@ typedef enum {
     VOX_CLEANUP_OFF,
 } VoxCleanupMode;
 
+typedef enum {
+    /* Smooth character-by-character font size & weight driven by vocal volume (default). */
+    VOX_EXPR_CHAR = 0,
+    /* Whole-word font size & weight driven by vocal volume. */
+    VOX_EXPR_WORD,
+    /* Uniform static typography for live preview. */
+    VOX_EXPR_OFF,
+} VoxExpressiveMode;
+
 typedef struct {
-    VoxPosition    position;
-    VoxPalette     palette;
-    VoxCleanupMode cleanup_mode;
+    VoxPosition       position;
+    VoxPalette        palette;
+    VoxCleanupMode    cleanup_mode;
+    VoxExpressiveMode preview_expressive;
     double         glow_intensity;
     int            edge_margin_px;
     int            side_margin_px;
@@ -109,5 +119,7 @@ bool        vox_palette_parse(const char *name, VoxPalette *out);
 const char *vox_palette_name(VoxPalette pal);
 bool        vox_cleanup_mode_parse(const char *name, VoxCleanupMode *out);
 const char *vox_cleanup_mode_name(VoxCleanupMode mode);
+bool        vox_expressive_parse(const char *name, VoxExpressiveMode *out);
+const char *vox_expressive_name(VoxExpressiveMode mode);
 
 #endif /* VOXGLOW_CONFIG_H */
