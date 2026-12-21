@@ -264,18 +264,97 @@ static bool ensure_model_loaded(VoxPreviewEngine *e) {
     return true;
 }
 
+/* Reject common Whisper silence hallucinations when total spoken audio is tiny. */
+static bool is_silence_hallucination(const char *text, size_t speech_ms) {
+    if (speech_ms >= 500) return false;
+    g_autofree char *low = g_utf8_strdown(text, -1);
+    g_strstrip(low);
+    static const char *const kHalluc[] = {
+        "thank you", "thank you.", "thanks for watching", "thanks for watching.",
+        "you", "you.", "bye", "bye.", "bye-bye.", "i am", "i am.", "i'm", "mbc",
+        "subtitles by", "amara.org"
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(kHalluc); i++) {
+        if (g_strcmp0(low, kHalluc[i]) == 0) return true;
+    }
+    return false;
+}
+
+/* Strip any 1-, 2-, or 3-word repetition loop (>= 3 consecutive repeats) so a decoder
+ * stutter can never flood the HUD with repeated words like "I am, I am, I am...".
+ */
+static char *strip_repetition_loops(const char *text) {
+    if (!text || !*text) return NULL;
+    g_auto(GStrv) raw = g_strsplit_set(text, " \t\n\r", -1);
+    g_autoptr(GPtrArray) words = g_ptr_array_new();
+    g_autoptr(GPtrArray) norms = g_ptr_array_new_with_free_func(g_free);
+
+    for (size_t i = 0; raw && raw[i]; i++) {
+        if (!*raw[i]) continue;
+        g_ptr_array_add(words, raw[i]);
+        g_ptr_array_add(norms, normalize_word_key(raw[i]));
+    }
+    if (words->len == 0) return NULL;
+
+    guint keep_len = words->len;
+    for (guint n = 1; n <= 3; n++) {
+        for (guint i = 0; i + n * 3 <= keep_len; i++) {
+            bool rep2 = true, rep3 = true;
+            for (guint k = 0; k < n; k++) {
+                const char *a = (const char *)g_ptr_array_index(norms, i + k);
+                const char *b = (const char *)g_ptr_array_index(norms, i + n + k);
+                const char *c = (const char *)g_ptr_array_index(norms, i + 2 * n + k);
+                if (!*a || g_strcmp0(a, b) != 0) rep2 = false;
+                if (!*a || g_strcmp0(a, c) != 0) rep3 = false;
+            }
+            if (rep2 && rep3) {
+                /* Truncate right at the start of the loop (keeping 1 clean copy if preceded by speech). */
+                keep_len = (i == 0) ? 0 : (i + n);
+                break;
+            }
+        }
+    }
+
+    if (keep_len == 0) return NULL;
+    g_autoptr(GString) out = g_string_new(NULL);
+    for (guint i = 0; i < keep_len; i++) {
+        if (i > 0) g_string_append_c(out, ' ');
+        g_string_append(out, (const char *)g_ptr_array_index(words, i));
+    }
+    return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+/* Count milliseconds of audio above the noise gate inside pcm[0..n). */
+static size_t count_speech_ms(const float *pcm, size_t n, float min_rms) {
+    const size_t frame = VOX_AUDIO_SAMPLE_RATE / 20; /* 50 ms */
+    size_t active_frames = 0;
+    for (size_t pos = 0; pos + frame <= n; pos += frame) {
+        float pk = 0.0f;
+        float r  = compute_audio_stats(pcm + pos, frame, &pk);
+        if (r >= min_rms * 0.85f) active_frames++;
+    }
+    return active_frames * 50;
+}
+
 static char *run_whisper_phrase(VoxPreviewEngine *e, const float *pcm, size_t n, int n_threads) {
-    int audio_ctx = (int)((n * 1500ULL) / (VOX_AUDIO_SAMPLE_RATE * 30ULL)) + 96;
-    audio_ctx = CLAMP(audio_ctx, 192, 1500);
+    size_t speech_ms = count_speech_ms(pcm, n, e->min_rms);
+    if (speech_ms < 200) return NULL;
+
+    double secs = (double)n / (double)VOX_AUDIO_SAMPLE_RATE;
 
     struct whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     wparams.n_threads        = n_threads;
-    wparams.audio_ctx        = audio_ctx;
+    /* CRITICAL: Always keep audio_ctx = 0 (full 1500 encoder context). Truncating audio_ctx
+     * on Whisper v3 / large-v3-turbo corrupts positional embeddings and causes severe
+     * repetition loops ("I am, I am, I am...") and mid-sentence truncation on small!
+     */
+    wparams.audio_ctx        = 0;
+    wparams.max_tokens       = CLAMP((int)(secs * 8.0) + 12, 16, 96);
     wparams.language         = (e->language && *e->language) ? e->language : "auto";
     wparams.translate        = false;
     wparams.no_context       = true;
     wparams.no_timestamps    = true;
-    wparams.single_segment   = false;
+    wparams.single_segment   = true;
     wparams.print_special    = false;
     wparams.print_progress   = false;
     wparams.print_realtime   = false;
@@ -304,7 +383,9 @@ static char *run_whisper_phrase(VoxPreviewEngine *e, const float *pcm, size_t n,
     }
 
     if (fresh->len == 0) return NULL;
-    return g_string_free(g_steal_pointer(&fresh), FALSE);
+    g_autofree char *deduped = strip_repetition_loops(fresh->str);
+    if (!deduped || is_silence_hallucination(deduped, speech_ms)) return NULL;
+    return g_steal_pointer(&deduped);
 }
 
 /* Locate the active speech boundaries [start_out, end_out] inside snapshot[] using 50ms frames,

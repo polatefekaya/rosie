@@ -19,7 +19,7 @@ language = "auto"
 translate = false
 on_demand_loading = false
 flash_attention = true
-context_window_optimization = true
+context_window_optimization = false
 # Bias Whisper toward your project names & technical jargon
 initial_prompt = "voxglow, Voxtype, Hyprland, Wayland, CachyOS, Matugen, Ollama, C17."
 

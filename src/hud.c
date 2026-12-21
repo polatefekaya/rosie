@@ -64,7 +64,6 @@ typedef struct {
     GtkWidget      *timer_label;
     GtkWidget      *status_label;
     GtkWidget      *wave_area;
-    GtkWidget      *vol_area;
     GtkWidget      *chip_label;
     GtkWidget      *warn_label;
     GtkWidget      *progress_area;
@@ -104,7 +103,6 @@ typedef struct {
     VoxSpring bar_springs[NUM_BARS];
     double    current_db;
     VoxSpring vol_spring;
-    double    peak_vol;
     uint8_t   sock_buf[64];
     size_t    sock_buf_len;
 } HudApp;
@@ -320,7 +318,6 @@ static void hud_enter_paused(HudApp *h) {
     gtk_label_set_text(GTK_LABEL(h->status_label), "Paused");
     gtk_widget_set_visible(h->status_label, TRUE);
     gtk_widget_set_visible(h->wave_area, FALSE);
-    gtk_widget_set_visible(h->vol_area, FALSE);
     gtk_label_set_text(GTK_LABEL(h->chip_label), "2× RCtrl resume");
     gtk_widget_set_visible(h->chip_label, TRUE);
     gtk_widget_set_visible(h->warn_label, FALSE);
@@ -344,7 +341,6 @@ static void hud_show_warning(HudApp *h, const char *title, const char *detail) {
     gtk_label_set_text(GTK_LABEL(h->status_label), (title && *title) ? title : "Notice");
     gtk_widget_set_visible(h->status_label, TRUE);
     gtk_widget_set_visible(h->wave_area, FALSE);
-    gtk_widget_set_visible(h->vol_area, FALSE);
     gtk_widget_set_visible(h->chip_label, FALSE);
     vox_caption_clear(h->caption);
     if (detail && *detail) {
@@ -426,7 +422,6 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         for (size_t i = 0; i < NUM_BARS; i++) vox_spring_reset(&h->bar_springs[i], 0.08);
         vox_spring_reset(&h->vol_spring, 0.0);
         h->current_db = -90.0;
-        h->peak_vol = 0.0;
 
         hud_set_mode_css(h, VOX_MODE_RECORDING);
         char tbuf[16];
@@ -442,8 +437,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             gtk_widget_set_visible(h->status_label, FALSE);
         }
         gtk_widget_set_visible(h->wave_area, TRUE);
-        gtk_widget_set_visible(h->vol_area, TRUE);
-        gtk_label_set_text(GTK_LABEL(h->chip_label), "F12");
+        gtk_label_set_text(GTK_LABEL(h->chip_label), "ESC");
         gtk_widget_set_visible(h->chip_label, TRUE);
         gtk_widget_set_visible(h->warn_label, FALSE);
         gtk_widget_set_visible(h->progress_area, FALSE);
@@ -474,7 +468,6 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
                            h->edit_mode ? "Editing" : (h->submit_mode ? "Sending" : "Transcribing"));
         gtk_widget_set_visible(h->status_label, TRUE);
         gtk_widget_set_visible(h->wave_area, TRUE);
-        gtk_widget_set_visible(h->vol_area, FALSE);
         gtk_widget_set_visible(h->chip_label, FALSE);
         /* Zero-flicker handoff: gently dim existing kinetic caption until 1st LLM token arrives. */
         if (vox_caption_has_text(h->caption)) {
@@ -745,11 +738,9 @@ static gboolean on_frame_tick(gpointer userdata) {
             : 0.0;
         double v = CLAMP(vox_spring_step(&h->vol_spring, vt, dt), 0.0, 1.0);
         h->vol_spring.value = v;
-        h->peak_vol = (v > h->peak_vol) ? v : fmax(v, h->peak_vol - 0.009);
 
         gtk_widget_queue_draw(h->glyph_area);
         gtk_widget_queue_draw(h->wave_area);
-        gtk_widget_queue_draw(h->vol_area);
 
     } else if (h->mode == VOX_MODE_TRANSCRIBING || h->mode == VOX_MODE_PAUSED) {
         gtk_widget_queue_draw(h->glyph_area);
@@ -833,12 +824,6 @@ static void on_draw_wave(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
     double vals[NUM_BARS];
     for (size_t i = 0; i < NUM_BARS; i++) vals[i] = h->bar_springs[i].value;
     vox_render_waveform(cr, (double)w, (double)h_px, h->mode, h->anim_time, vals, NUM_BARS, &h->cfg, &h->theme);
-}
-
-static void on_draw_vol(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
-    (void)area;
-    HudApp *h = (HudApp *)userdata;
-    vox_render_volume(cr, (double)w, (double)h_px, h->vol_spring.value, h->peak_vol, &h->cfg, &h->theme);
 }
 
 static void on_draw_progress(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpointer userdata) {
@@ -953,13 +938,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_set_valign(h->wave_area, GTK_ALIGN_CENTER);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->wave_area), on_draw_wave, h, NULL);
 
-    h->vol_area = gtk_drawing_area_new();
-    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->vol_area), 54);
-    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->vol_area), 10);
-    gtk_widget_set_valign(h->vol_area, GTK_ALIGN_CENTER);
-    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->vol_area), on_draw_vol, h, NULL);
-
-    h->chip_label = gtk_label_new("F12");
+    h->chip_label = gtk_label_new("ESC");
     gtk_widget_add_css_class(h->chip_label, "hud-chip");
     gtk_widget_set_valign(h->chip_label, GTK_ALIGN_CENTER);
 
@@ -967,7 +946,6 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     gtk_box_append(GTK_BOX(top_row), h->timer_label);
     gtk_box_append(GTK_BOX(top_row), h->status_label);
     gtk_box_append(GTK_BOX(top_row), h->wave_area);
-    gtk_box_append(GTK_BOX(top_row), h->vol_area);
     gtk_box_append(GTK_BOX(top_row), h->chip_label);
 
     h->warn_label = gtk_label_new("");

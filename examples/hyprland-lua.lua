@@ -3,7 +3,7 @@
 --   Hold-to-talk: Right Ctrl + Right Shift (evdev code:105 + code:62)
 --   Tap-to-toggle: Right Ctrl + Right Alt / AltGr (evdev code:108)
 --   Re-paste last: Ctrl + Alt + V
---   Cancel: F12
+--   Cancel: ESC (Escape)
 
 local vox_ptt_active = false
 
@@ -41,7 +41,7 @@ hl.define_submap("voxtype_recording", function()
             hl.exec_cmd("voxglow pause submit")
         end
     end)
-    hl.bind("F12", function()
+    hl.bind("Escape", function()
         vox_ptt_active = false
         hl.exec_cmd("voxglow pause cancel")
         hl.dispatch(hl.dsp.submap("reset"))
@@ -52,7 +52,7 @@ hl.define_submap("voxtype_suppress", function()
     for _, mod in ipairs({ "SUPER_L", "SUPER_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R" }) do
         hl.bind(mod, hl.dsp.exec_cmd("true"))
     end
-    hl.bind("F12", hl.dsp.submap("reset"))
+    hl.bind("Escape", hl.dsp.submap("reset"))
 end)
 
 hl.layer_rule({

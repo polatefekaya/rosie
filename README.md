@@ -99,7 +99,7 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
      - **Pause / Resume:** Double-tap `Right Ctrl` while recording (tap `Right Ctrl + Right Alt` to paste, or `Enter` to paste & send)
      - **Voice Edit (Transform Selection):** Highlight text → `Ctrl + Alt + E` → speak instruction → `Ctrl + Alt + E`
      - **Re-paste last dictation:** `Ctrl + Alt + V`
-     - **Cancel:** `F12`
+     - **Cancel:** `ESC`
    - **Waybar:** [`examples/waybar-module.jsonc`](examples/waybar-module.jsonc) & [`examples/waybar-style.css`](examples/waybar-style.css)
    - **SwayNC warning routing:** [`examples/swaync-snippet.json`](examples/swaync-snippet.json)
 

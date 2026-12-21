@@ -389,44 +389,6 @@ void vox_render_waveform(
     }
 }
 
-void vox_render_volume(
-    cairo_t         *cr,
-    double           w,
-    double           h,
-    double           level,
-    double           peak,
-    const VoxConfig *cfg,
-    const VoxTheme  *theme
-) {
-    VoxRgb colors[3];
-    vox_render_resolve_palette(cfg, theme, colors);
-
-    VoxRgb tr = theme->surface_container_highest;
-    cairo_set_source_rgba(cr, tr.r, tr.g, tr.b, 1.0);
-    draw_rounded_rect(cr, 0.0, 1.0, w, h - 2.0, (h - 2.0) * 0.5);
-    cairo_fill(cr);
-
-    double fill_w = fmax(0.0, clamp01(level) * w);
-    if (fill_w > 2.0) {
-        cairo_pattern_t *grad = cairo_pattern_create_linear(0.0, 0.0, w, 0.0);
-        cairo_pattern_add_color_stop_rgba(grad, 0.00, colors[0].r, colors[0].g, colors[0].b, 0.98);
-        cairo_pattern_add_color_stop_rgba(grad, 0.55, colors[1].r, colors[1].g, colors[1].b, 0.98);
-        cairo_pattern_add_color_stop_rgba(grad, 1.00, colors[2].r, colors[2].g, colors[2].b, 1.00);
-        cairo_set_source(cr, grad);
-        cairo_pattern_destroy(grad);
-        draw_rounded_rect(cr, 0.0, 1.0, fill_w, h - 2.0, (h - 2.0) * 0.5);
-        cairo_fill(cr);
-    }
-
-    if (peak > 0.10) {
-        double px = fmin(w - 3.0, clamp01(peak) * w);
-        VoxRgb os = theme->on_surface;
-        cairo_set_source_rgba(cr, os.r, os.g, os.b, 0.78);
-        draw_rounded_rect(cr, px, 1.0, 2.5, h - 2.0, 1.25);
-        cairo_fill(cr);
-    }
-}
-
 void vox_render_wavy_progress(
     cairo_t        *cr,
     double          w,

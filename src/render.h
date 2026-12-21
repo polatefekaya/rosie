@@ -68,17 +68,6 @@ void vox_render_waveform(
     const VoxTheme   *theme
 );
 
-/* Paint clean borderless audio volume level bar with peak indicator. */
-void vox_render_volume(
-    cairo_t         *cr,
-    double           w,
-    double           h,
-    double           level,
-    double           peak,
-    const VoxConfig *cfg,
-    const VoxTheme  *theme
-);
-
 /* Paint Material 3 Expressive wavy active track + flat remaining track for auto-hide cards. */
 void vox_render_wavy_progress(
     cairo_t        *cr,
