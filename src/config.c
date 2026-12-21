@@ -478,7 +478,7 @@ void vox_config_load(
         .history_disk_enabled = false,
         .history_disk_limit   = 100,
         .wake_enabled           = false,
-        .wake_model             = g_strdup("hey_jarvis"),
+        .wake_model             = g_strdup("hey_volly"),
         .wake_threshold         = 0.55,
         .wake_cooldown_ms       = 2000,
         .auto_stop_enabled      = true,

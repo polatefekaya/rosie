@@ -119,6 +119,10 @@ $(OBJDIR)/%.o: src/%.c
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/volly
 	install -Dm644 systemd/volly.service $(HOME)/.config/systemd/user/volly.service
+	@if [ -f models/wake/hey_volly.onnx ]; then \
+		install -Dm644 models/wake/hey_volly.onnx $(HOME)/.local/share/volly/wake/hey_volly.onnx; \
+		echo "Installed bundled wake model: hey_volly.onnx"; \
+	fi
 	@echo "Installed volly to $(PREFIX)/bin/volly"
 
 uninstall:

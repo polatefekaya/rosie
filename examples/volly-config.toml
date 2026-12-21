@@ -107,10 +107,10 @@ disk_limit = 100
 
 [wake]
 # Opt-in Siri-style local wake-word listener (~1-2% CPU when enabled, 0.00% when disabled).
-# Requires building with WAKE_BACKEND=openwakeword (needs onnxruntime-cpu) + `volly wake setup`.
+# Run `./install.sh --deps --wake` (or `volly wake setup`) to install bundled "hey_volly" + base ONNX models.
 enabled = false
-# Built-in openWakeWord names ("hey_jarvis", "hey_mycroft", "alexa") or custom .onnx path (e.g. "hey_volly")
-model = "hey_jarvis"
+# Bundled "hey_volly" (default), openWakeWord names ("hey_jarvis", "hey_mycroft", "alexa"), or custom .onnx path
+model = "hey_volly"
 threshold = 0.55
 cooldown_ms = 2000
 # Configurable Auto-Stop on Silence (automatically ends hands-free recordings after trailing silence):

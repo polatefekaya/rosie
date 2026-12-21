@@ -791,7 +791,7 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
             puts("Wake-word listening: muted");
         }
     } else if (g_strcmp0(act, "setup") == 0) {
-        const char *model = (arg && *arg) ? arg : (cfg.wake_model ? cfg.wake_model : "hey_jarvis");
+        const char *model = (arg && *arg) ? arg : (cfg.wake_model ? cfg.wake_model : "hey_volly");
         g_autofree char *dir = vox_wake_models_dir();
         g_mkdir_with_parents(dir, 0755);
 
@@ -801,21 +801,31 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
         g_autofree char *mel_dst = g_build_filename(dir, "melspectrogram.onnx", NULL);
         g_autofree char *emb_dst = g_build_filename(dir, "embedding_model.onnx", NULL);
 
-        g_autofree char *mfile = g_str_has_suffix(model, ".onnx")
-            ? g_strdup(model)
-            : g_strdup_printf("%s_v0.1.onnx", model);
-        g_autofree char *m_url = g_strdup_printf("%s/%s", kBase, mfile);
-        g_autofree char *m_dst = g_build_filename(dir, mfile, NULL);
-
         printf("Setting up openWakeWord models in %s...\n", dir);
         bool ok = download_wake_asset(mel_url, mel_dst) &&
-                  download_wake_asset(emb_url, emb_dst) &&
-                  download_wake_asset(m_url, m_dst);
+                  download_wake_asset(emb_url, emb_dst);
+
+        /* Check if the requested wake model is already bundled/installed (e.g. hey_volly.onnx) */
+        g_autofree char *exact_file = g_str_has_suffix(model, ".onnx")
+            ? g_strdup(model)
+            : g_strdup_printf("%s.onnx", model);
+        g_autofree char *exact_dst = g_build_filename(dir, exact_file, NULL);
+
+        if (ok && g_file_test(exact_dst, G_FILE_TEST_EXISTS)) {
+            printf("  [bundled] %s\n", exact_dst);
+        } else if (ok) {
+            g_autofree char *mfile = g_str_has_suffix(model, ".onnx")
+                ? g_strdup(model)
+                : g_strdup_printf("%s_v0.1.onnx", model);
+            g_autofree char *m_url = g_strdup_printf("%s/%s", kBase, mfile);
+            g_autofree char *m_dst = g_build_filename(dir, mfile, NULL);
+            ok = download_wake_asset(m_url, m_dst);
+        }
+
         if (ok) {
-            printf("\nDone! To enable Siri-style wake-word:\n");
+            printf("\nDone! To enable Siri-style \"Hey Volly\" wake-word:\n");
             printf("  1. Ensure built with WAKE_BACKEND=openwakeword (needs onnxruntime-cpu)\n");
             printf("  2. Set [wake] enabled = true and model = \"%s\" in %s\n", model, cfg_file);
-            printf("  3. Or drop any custom trained hey_volly.onnx into %s\n", dir);
         }
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
@@ -829,7 +839,7 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
         printf("  Backend    : %s\n", vox_wake_backend()->name);
         printf("  Config     : enabled=%s | model=%s | threshold=%.2f | cooldown=%dms\n",
                cfg.wake_enabled ? "true" : "false",
-               cfg.wake_model ? cfg.wake_model : "hey_jarvis",
+               cfg.wake_model ? cfg.wake_model : "hey_volly",
                cfg.wake_threshold, cfg.wake_cooldown_ms);
         printf("  Auto-stop  : enabled=%s | silence=%dms | max_wait=%dms | on_toggle=%s\n",
                cfg.auto_stop_enabled ? "true" : "false",
@@ -839,7 +849,7 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
         printf("  Models dir : %s\n", dir);
         printf("  [%s] Health : %s\n", ok ? "OK" : "WARN", detail);
     } else {
-        fprintf(stderr, "Usage: volly wake [status|toggle|on|off|setup [hey_jarvis|hey_mycroft|alexa|hey_rhasspy]]\n");
+        fprintf(stderr, "Usage: volly wake [status|toggle|on|off|setup [hey_volly|hey_jarvis|hey_mycroft|alexa]]\n");
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 1;
@@ -973,7 +983,7 @@ int vox_cmd_init(const char *config_path) {
             "[wake]\n"
             "# Opt-in Siri-style local wake-word (requires WAKE_BACKEND=openwakeword + `volly wake setup`)\n"
             "enabled = false\n"
-            "model = \"hey_jarvis\"\n"
+            "model = \"hey_volly\"\n"
             "threshold = 0.55\n"
             "cooldown_ms = 2000\n"
             "auto_stop = true\n"
