@@ -15,17 +15,11 @@ external_trigger_stop_command = "hyprctl dispatch 'hl.dsp.submap(\"reset\")'"
 
 [whisper]
 model = "large-v3-turbo"
-# Use "auto" or constrain to specific languages (e.g. "en,tr") for accurate code-switching
-language = "en,tr"
+language = "auto"
 translate = false
 on_demand_loading = false
 # Bias Whisper toward your project names & technical jargon
 initial_prompt = "voxglow, Voxtype, Hyprland, Wayland, CachyOS, Matugen, Ollama, C17."
-# Faster GPU inference + chunked transcription while speaking
-flash_attention = true
-context_window_optimization = true
-eager_processing = true
-eager_chunk_secs = 4.0
 
 [output]
 mode = "paste"
