@@ -128,6 +128,10 @@ static void hud_set_msg_style(HudApp *h, const char *cls, bool visible) {
     gtk_widget_remove_css_class(h->msg_label, "preview-streaming");
     if (cls) {
         gtk_widget_add_css_class(h->msg_label, cls);
+        /* While live previewing or streaming, ellipsize the START so newest words stay visible. */
+        gtk_label_set_ellipsize(GTK_LABEL(h->msg_label), PANGO_ELLIPSIZE_START);
+    } else {
+        gtk_label_set_ellipsize(GTK_LABEL(h->msg_label), PANGO_ELLIPSIZE_END);
     }
     gtk_widget_set_visible(h->msg_label, visible);
     if (visible) {
@@ -625,10 +629,21 @@ static gboolean on_audio_sock_event(GIOChannel *src, GIOCondition cond, gpointer
                 memcpy(&db, h->sock_buf + 12, 4);
                 h->sock_buf_len = 0;
 
-                double db_norm = CLAMP(((double)db + 56.0) / 48.0, 0.0, 1.0);
-                double amp = fmax(fabs((double)lo), fabs((double)hi));
-                double amp_norm = CLAMP(pow(amp * 4.4, 0.62), 0.0, 1.0);
-                double level = fmax(db_norm * 0.85, amp_norm);
+                double gate_db = h->cfg.audio_noise_gate_db;
+                double ceil_db = fmax(gate_db + 6.0, h->cfg.audio_ceiling_db);
+                double gain    = h->cfg.audio_gain;
+
+                /* Hard noise gate: room/fan noise below gate_db stays cleanly flat at 0.0. */
+                double level = 0.0;
+                if ((double)db > gate_db) {
+                    double db_norm  = CLAMP(((double)db - gate_db) / (ceil_db - gate_db), 0.0, 1.0);
+                    double gate_amp = pow(10.0, gate_db / 20.0);
+                    double amp      = fmax(fabs((double)lo), fabs((double)hi));
+                    double amp_norm = (amp > gate_amp)
+                        ? CLAMP(pow((amp - gate_amp) * 3.8 * gain, 0.72), 0.0, 1.0)
+                        : 0.0;
+                    level = CLAMP(fmax(db_norm * gain, amp_norm * 0.85), 0.0, 1.0);
+                }
 
                 memmove(&h->raw_levels[0], &h->raw_levels[1], (NUM_BARS - 1) * sizeof(double));
                 h->raw_levels[NUM_BARS - 1] = level;
@@ -737,7 +752,11 @@ static gboolean on_frame_tick(gpointer userdata) {
             h->bar_springs[i].value = CLAMP(v, 0.06, 1.05);
         }
 
-        double vt = CLAMP((h->current_db + 58.0) / 50.0, 0.0, 1.0);
+        double gate_db = h->cfg.audio_noise_gate_db;
+        double ceil_db = fmax(gate_db + 6.0, h->cfg.audio_ceiling_db);
+        double vt = (h->current_db > gate_db)
+            ? CLAMP(((h->current_db - gate_db) / (ceil_db - gate_db)) * h->cfg.audio_gain, 0.0, 1.0)
+            : 0.0;
         double v = CLAMP(vox_spring_step(&h->vol_spring, vt, dt), 0.0, 1.0);
         h->vol_spring.value = v;
         h->peak_vol = (v > h->peak_vol) ? v : fmax(v, h->peak_vol - 0.009);

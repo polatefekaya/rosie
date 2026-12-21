@@ -63,6 +63,11 @@ typedef struct {
     int            llm_timeout_ms;
     bool           llm_disable_thinking;
 
+    /* Microphone visualization & VAD noise gate ([audio] in config.toml). */
+    double         audio_noise_gate_db; /* dBFS below which room noise gates to 0 (default -38.0) */
+    double         audio_ceiling_db;    /* dBFS mapped to 100% bar height (default -8.0) */
+    double         audio_gain;          /* visual sensitivity multiplier (default 1.0) */
+
     /* Real-time live caption preview settings ([preview] in config.toml). */
     bool           preview_enabled;
     char          *preview_model;       /* "tiny", "base", "small", or full path to .bin */

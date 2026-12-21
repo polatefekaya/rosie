@@ -52,6 +52,13 @@ app_aware = true
 # Custom spelling/casing hints preserved during LLM cleanup (e.g. project names, people, jargon)
 vocabulary = ["voxglow", "Voxtype", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama", "C17"]
 
+[audio]
+# Microphone noise gate & visual gain (calibrates BOTH waveform bars and live preview VAD)
+# Raise noise_gate_db toward -30.0 if room/fan noise still moves bars; lower to -45.0 for quieter mics
+noise_gate_db = -38.0
+ceiling_db = -8.0
+gain = 1.0
+
 [preview]
 # Real-time live caption preview while speaking (passively taps mic alongside Voxtype)
 # Pick "small" (best multilingual/Turkish), "base" (142 MB), "tiny" (75 MB), a full .bin path,

@@ -263,6 +263,16 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         }
     }
 
+    if (g_strcmp0(section, "audio") == 0) {
+        if (g_strcmp0(key, "noise_gate_db") == 0) {
+            cfg->audio_noise_gate_db = CLAMP(g_ascii_strtod(val, NULL), -70.0, -10.0);
+        } else if (g_strcmp0(key, "ceiling_db") == 0) {
+            cfg->audio_ceiling_db = CLAMP(g_ascii_strtod(val, NULL), -24.0, 0.0);
+        } else if (g_strcmp0(key, "gain") == 0) {
+            cfg->audio_gain = CLAMP(g_ascii_strtod(val, NULL), 0.2, 4.0);
+        }
+    }
+
     if (g_strcmp0(section, "preview") == 0) {
         if (g_strcmp0(key, "enabled") == 0) {
             cfg->preview_enabled = (g_ascii_strcasecmp(val, "true") == 0);
@@ -325,6 +335,9 @@ void vox_config_load(
         .llm_model            = g_strdup(VOXGLOW_DEFAULT_LLM_MODEL),
         .llm_timeout_ms       = 15000,
         .llm_disable_thinking = true,
+        .audio_noise_gate_db  = -38.0,
+        .audio_ceiling_db     = -8.0,
+        .audio_gain           = 1.0,
         .preview_enabled      = true,
         .preview_model        = g_strdup(VOXGLOW_DEFAULT_PREVIEW_MODEL),
         .preview_interval_ms  = 550,
@@ -413,6 +426,11 @@ void vox_config_load(
     if (env_prev_en && *env_prev_en) {
         cfg->preview_enabled = (g_ascii_strcasecmp(env_prev_en, "true") == 0 ||
                                 strcmp(env_prev_en, "1") == 0);
+    }
+
+    const char *env_gate = g_getenv("VOXGLOW_NOISE_GATE_DB");
+    if (env_gate && *env_gate) {
+        cfg->audio_noise_gate_db = CLAMP(g_ascii_strtod(env_gate, NULL), -70.0, -10.0);
     }
 
     /* Explicit CLI flag overrides win last */

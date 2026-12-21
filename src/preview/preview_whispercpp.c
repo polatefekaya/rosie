@@ -21,13 +21,12 @@
 #include <string.h>
 #include <whisper.h>
 
-/* Rolling 10-second audio window at 16 kHz mono float (~640 KB RAM). */
-#define PREVIEW_MAX_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 10)
+/* Rolling 12-second audio window at 16 kHz mono float (~768 KB RAM). */
+#define PREVIEW_MAX_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 12)
 /* Need at least 0.50s of audio before attempting the first live preview. */
 #define PREVIEW_MIN_SAMPLES   (VOX_AUDIO_SAMPLE_RATE * 50 / 100)
-/* Voice-activity thresholds: ignore room/fan noise so Whisper never hallucinates on silence. */
-#define PREVIEW_MIN_RMS       0.015f
-#define PREVIEW_MIN_PEAK      0.055f
+/* Minimum fresh samples (~0.25s) before re-running inference so we don't waste GPU on pauses. */
+#define PREVIEW_MIN_DELTA     (VOX_AUDIO_SAMPLE_RATE / 4)
 #define PREVIEW_NO_SPEECH_MAX 0.55f
 
 struct VoxPreviewEngine {
@@ -44,7 +43,8 @@ struct VoxPreviewEngine {
 
     float                  *pcm_buf;
     size_t                  pcm_len;
-    size_t                  last_inferred_len;
+    uint64_t                total_samples;       /* monotonic count — never stalls when ring fills! */
+    uint64_t                last_inferred_total;
 
     /* Per-session snapshot copied from config & paths on start() */
     char                   *model_path;
@@ -52,6 +52,8 @@ struct VoxPreviewEngine {
     int                     interval_ms;
     int                     threads;
     bool                    use_gpu;
+    float                   min_rms;             /* derived from [audio] noise_gate_db */
+    float                   min_peak;
 };
 
 /* Silence whisper.cpp's verbose model-load stderr logs so systemd journal stays clean. */
@@ -95,12 +97,13 @@ static void on_audio_samples(const float *samples, size_t count, void *userdata)
         memcpy(e->pcm_buf + e->pcm_len, samples, count * sizeof(float));
         e->pcm_len += count;
     } else {
-        /* Slide buffer left so we always hold the freshest 16 seconds of speech. */
+        /* Slide buffer left so we always hold the freshest 12 seconds of speech. */
         size_t overflow = (e->pcm_len + count) - PREVIEW_MAX_SAMPLES;
         memmove(e->pcm_buf, e->pcm_buf + overflow, (e->pcm_len - overflow) * sizeof(float));
         memcpy(e->pcm_buf + (e->pcm_len - overflow), samples, count * sizeof(float));
         e->pcm_len = PREVIEW_MAX_SAMPLES;
     }
+    e->total_samples += (uint64_t)count;
     g_mutex_unlock(&e->pcm_lock);
 }
 
@@ -226,18 +229,26 @@ static gpointer preview_worker_thread(gpointer arg) {
         if (!atomic_load(&e->active)) break;
 
         size_t n = 0;
+        uint64_t delta = 0;
         g_mutex_lock(&e->pcm_lock);
-        if (e->pcm_len >= PREVIEW_MIN_SAMPLES && e->pcm_len != e->last_inferred_len) {
+        if (e->pcm_len >= PREVIEW_MIN_SAMPLES &&
+            e->total_samples >= e->last_inferred_total + PREVIEW_MIN_DELTA) {
             n = e->pcm_len;
+            delta = e->total_samples - e->last_inferred_total;
             memcpy(snapshot, e->pcm_buf, n * sizeof(float));
-            e->last_inferred_len = n;
+            e->last_inferred_total = e->total_samples;
         }
         g_mutex_unlock(&e->pcm_lock);
 
         if (n == 0) continue;
-        float peak = 0.0f;
-        float rms  = compute_audio_stats(snapshot, n, &peak);
-        if (rms < PREVIEW_MIN_RMS || peak < PREVIEW_MIN_PEAK) continue;
+
+        /* Check voice activity on the freshest slice (~1.5s) so silent pauses skip redundant
+         * inference, while resuming speech immediately resumes live caption updates!
+         */
+        size_t tail_n = (size_t)MIN((uint64_t)n, MAX(delta, (uint64_t)(VOX_AUDIO_SAMPLE_RATE * 3 / 2)));
+        float tail_peak = 0.0f;
+        float tail_rms  = compute_audio_stats(snapshot + (n - tail_n), tail_n, &tail_peak);
+        if (tail_rms < e->min_rms || tail_peak < e->min_peak) continue;
 
         /* Shrink encoder audio_ctx proportionally to clip duration (4-6x faster on short clips). */
         int audio_ctx = (int)((n * 1500ULL) / (VOX_AUDIO_SAMPLE_RATE * 30ULL)) + 128;
@@ -341,10 +352,13 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
     e->interval_ms    = cfg->preview_interval_ms;
     e->threads        = cfg->preview_threads;
     e->use_gpu        = cfg->preview_use_gpu;
+    e->min_rms        = (float)pow(10.0, cfg->audio_noise_gate_db / 20.0);
+    e->min_peak       = fmaxf(e->min_rms * 3.0f, 0.03f);
 
     g_mutex_lock(&e->pcm_lock);
-    e->pcm_len           = 0;
-    e->last_inferred_len = 0;
+    e->pcm_len             = 0;
+    e->total_samples       = 0;
+    e->last_inferred_total = 0;
     g_mutex_unlock(&e->pcm_lock);
 
     atomic_store(&e->active, true);
