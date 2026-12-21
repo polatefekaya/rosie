@@ -13,6 +13,7 @@
 
 #include "audio/audio.h"
 
+#include <ggml-backend.h>
 #include <glib.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -149,6 +150,22 @@ static bool ensure_model_loaded(VoxPreviewEngine *e) {
     g_clear_pointer(&e->loaded_model_path, g_free);
 
     whisper_log_set(whisper_quiet_log, NULL);
+
+    /* Arch/CachyOS packages libggml with GGML_BACKEND_DL=ON (dynamic backend plugins
+     * under /usr/lib/ggml). Register backends before whisper_init so ggml never aborts.
+     */
+    static bool g_ggml_loaded = false;
+    if (!g_ggml_loaded) {
+        ggml_backend_load_all();
+        if (ggml_backend_dev_count() == 0) {
+            ggml_backend_load_all_from_path("/usr/lib/ggml");
+        }
+        g_ggml_loaded = true;
+    }
+    if (ggml_backend_dev_count() == 0) {
+        return false;
+    }
+
     struct whisper_context_params cparams = whisper_context_default_params();
     cparams.use_gpu = e->use_gpu;
 
