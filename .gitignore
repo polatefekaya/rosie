@@ -4,9 +4,11 @@ voxglow
 *.o
 *.d
 
-# Local agent instructions (keep out of public repo)
+# Local agent & private project tracking docs (keep out of public repo)
 AGENTS.md
 agents.md
+ROADMAP.md
+PROGRESS.md
 
 # Editor / OS clutter
 .vscode/

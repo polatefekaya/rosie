@@ -20,6 +20,8 @@ typedef struct {
     char *pause_buffer;
     char *tap_timestamp;
     char *history_file;
+    char *edit_selection; /* Highlighted Wayland text captured by `voxglow edit` */
+    char *live_preview;   /* Optional partial live transcript stream watched by HUD */
 } VoxPaths;
 
 /* Populate all runtime paths and ensure the runtime directory exists. */

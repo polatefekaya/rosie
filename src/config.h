@@ -33,26 +33,41 @@ typedef enum {
     VOX_PAL_CUSTOM,
 } VoxPalette;
 
+typedef enum {
+    /* Strict copy-editor: never translates or paraphrases; fixes fillers, punctuation,
+     * explicit self-corrections, and vocabulary spellings only.
+     */
+    VOX_CLEANUP_FAITHFUL = 0,
+    /* Punctuation & capitalization only; leaves every spoken word untouched. */
+    VOX_CLEANUP_MINIMAL,
+    /* Bypass LLM completely for normal dictation (raw ASR output). */
+    VOX_CLEANUP_OFF,
+} VoxCleanupMode;
+
 typedef struct {
-    VoxPosition position;
-    VoxPalette  palette;
-    double      glow_intensity;
-    int         edge_margin_px;
-    int         side_margin_px;
-    double      auto_hide_secs;
-    int         double_tap_ms;
-    bool        app_aware;
+    VoxPosition    position;
+    VoxPalette     palette;
+    VoxCleanupMode cleanup_mode;
+    double         glow_intensity;
+    int            edge_margin_px;
+    int            side_margin_px;
+    double         auto_hide_secs;
+    int            double_tap_ms;
+    bool           app_aware;
 
-    char       *custom_colors[VOX_MAX_CUSTOM_COLORS];
-    size_t      custom_color_count;
+    char          *custom_colors[VOX_MAX_CUSTOM_COLORS];
+    size_t         custom_color_count;
 
-    char       *llm_url;
-    char       *llm_model;
-    int         llm_timeout_ms;
-    bool        llm_disable_thinking;
+    char          *llm_url;
+    char          *llm_model;
+    int            llm_timeout_ms;
+    bool           llm_disable_thinking;
 
     /* Personal terms (project names, libraries, bilingual words) fed to LLM cleanup. */
-    GPtrArray  *vocabulary; /* owns heap char* entries */
+    GPtrArray     *vocabulary; /* owns heap char* entries */
+
+    /* Deterministic 0ms voice macros: normalized trigger -> exact expansion string. */
+    GHashTable    *snippets;   /* owns heap char* keys & values */
 } VoxConfig;
 
 /* Populate cfg with compile-time defaults, then load file + env + CLI overrides. */
@@ -69,10 +84,17 @@ void vox_config_clear(VoxConfig *cfg);
 /* Resolve the default ~/.config/voxglow/config.toml path. Caller frees with g_free(). */
 char *vox_config_default_path(void);
 
-/* Parse/stringify position and palette names. */
+/* Match spoken text against [snippets] (case-insensitive, ignores trailing punctuation).
+ * Returns borrowed pointer owned by cfg, or NULL if no snippet matched.
+ */
+const char *vox_config_match_snippet(const VoxConfig *cfg, const char *spoken);
+
+/* Parse/stringify enums. */
 bool        vox_position_parse(const char *name, VoxPosition *out);
 const char *vox_position_name(VoxPosition pos);
 bool        vox_palette_parse(const char *name, VoxPalette *out);
 const char *vox_palette_name(VoxPalette pal);
+bool        vox_cleanup_mode_parse(const char *name, VoxCleanupMode *out);
+const char *vox_cleanup_mode_name(VoxCleanupMode mode);
 
 #endif /* VOXGLOW_CONFIG_H */

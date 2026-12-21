@@ -21,9 +21,14 @@ A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation comp
   - Clear visual states for **Recording** (voice-reactive pulse, left-aligned timer, live waveform, quiet `F12` chip), **Paused**, **Transcribing** (flowing multi-hue wash + morphing Material 3 shape loader), **Delivered** (cleaned transcript card with wavy auto-hide track), and **Notices** (routes Voxtype warnings/limits out of your notification corner into the HUD).
 - **Pause & resume mid-thought:**
   - Rapidly double-tap `Right Ctrl` while recording to pause without burning your recording timer; double-tap `Right Ctrl` again to resume. `voxglow` buffers segments in RAM and stitches everything into one unified LLM cleanup pass at the end.
-- **App-Aware Rewriting & Personal Vocabulary:**
-  - Detects the currently focused window across **Hyprland**, **Sway**, and **Niri** (`code`, `terminal`, `chat`, `prose`) so dictation adapts naturally to where your cursor is, while preserving your custom terms (`vocabulary = [...]`).
-  - Sends `"reasoning_effort": "none"` so thinking models like `qwen3.5:4b` clean filler words and mid-sentence self-corrections in ~0.25s on GPU with zero `<think>` chatter.
+- **Voice Edit (Transform Selection):**
+  - Highlight any text anywhere on Wayland, press `Ctrl + Alt + E`, speak an instruction (*"translate to Turkish"*, *"make this shorter"*, *"turn this into a C17 struct"*), and press `Ctrl + Alt + E` again — `voxglow` transforms and replaces the selection in place locally.
+- **Instant Voice Snippets (`[snippets]`):**
+  - Deterministic 0 ms macro expansions handled directly in C before the LLM (URLs, emails, boilerplate templates — never hallucinated).
+- **Faithful Local Cleanup, App-Aware Context & Personal Vocabulary:**
+  - Strict copy-editor mode (`cleanup_mode = "faithful" | "minimal" | "off"`, `temperature = 0.0`) removes spoken fillers and applies self-corrections **without** translating, paraphrasing, or altering technical terms or mixed-language speech (e.g. English + Turkish).
+  - Detects the focused window across **Hyprland**, **Sway**, and **Niri** (`code`, `terminal`, `chat`, `prose`) and preserves your custom terms (`vocabulary = [...]`).
+  - Sends `"reasoning_effort": "none"` so thinking models like `qwen3.5:4b` respond in ~0.25s on GPU with zero `<think>` chatter.
 - **Cross-distro & cross-compositor:**
   - Works on any Linux distro and any `wlr-layer-shell` Wayland compositor (Hyprland, Sway, Niri, River, Labwc, KDE Wayland).
 - **Compile-time modular (`build.conf`):**
@@ -62,10 +67,10 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
    ```bash
    git clone https://github.com/polatefekaya/voxglow.git
    cd voxglow
-   ./install.sh
+   ./install.sh --deps   # auto-detects Arch/Fedora/Debian/openSUSE deps, builds & enables service
    ```
 
-   This builds `./build/voxglow`, installs it to `~/.local/bin/voxglow`, installs the systemd user unit `voxglow.service`, and starts it.
+   On Arch / CachyOS, an AUR-ready [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) is also included (`makepkg -si`).
 
 2. **Initialize config & verify your setup:**
 
@@ -89,6 +94,7 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
      - **Hold-to-talk:** `Right Ctrl + Right Shift` (works regardless of press/release order or layout)
      - **Tap-to-toggle:** `Right Ctrl + Right Alt` (supports both US `Alt_R` and international `AltGr`)
      - **Pause / Resume:** Double-tap `Right Ctrl` while recording (tap `Right Ctrl + Right Alt` while paused to finish and paste)
+     - **Voice Edit (Transform Selection):** Highlight text → `Ctrl + Alt + E` → speak instruction → `Ctrl + Alt + E`
      - **Re-paste last dictation:** `Ctrl + Alt + V`
      - **Cancel:** `F12`
    - **Waybar:** [`examples/waybar-module.jsonc`](examples/waybar-module.jsonc) & [`examples/waybar-style.css`](examples/waybar-style.css)
@@ -102,7 +108,8 @@ Everything lives in one binary:
 | :--- | :--- |
 | `voxglow daemon` *(default)* | Run the Wayland overlay HUD daemon |
 | `voxglow preview [--position ...] [--palette ...]` | Cycle demo states (`recording → transcribing → delivered → paused → warning`) on screen |
-| `voxglow postprocess` | Read raw transcript on `stdin`, apply app-aware LLM cleanup & pause stitching, print to `stdout` |
+| `voxglow postprocess` | Read raw transcript on `stdin`, run Voice Edit, snippets, or faithful LLM cleanup, print to `stdout` |
+| `voxglow edit [toggle\|start\|cancel]` | Transform highlighted Wayland text by speaking an instruction |
 | `voxglow pause {rctrl-tap\|pause-toggle\|toggle\|cancel}` | Control recording toggle, double-tap pause/resume, or cancel |
 | `voxglow notice [summary] [body]` | Push a notice to the HUD (reads `SWAYNC_*` env vars automatically) |
 | `voxglow history` | Print recent dictations from this session (RAM-only under `$XDG_RUNTIME_DIR`, never written to disk) |

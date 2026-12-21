@@ -12,15 +12,17 @@
 
 void vox_paths_init(VoxPaths *p) {
     const char *runtime = g_get_user_runtime_dir();
-    p->dir           = g_build_filename(runtime, "voxtype", NULL);
-    p->state_file    = g_build_filename(p->dir, "state", NULL);
-    p->audio_sock    = g_build_filename(p->dir, "audio.sock", NULL);
-    p->last_text     = g_build_filename(p->dir, "last_text", NULL);
-    p->last_notice   = g_build_filename(p->dir, "last_notice.json", NULL);
-    p->paused_flag   = g_build_filename(p->dir, "paused", NULL);
-    p->pause_buffer  = g_build_filename(p->dir, "pause_buffer.txt", NULL);
-    p->tap_timestamp = g_build_filename(p->dir, "rctrl_tap_ms", NULL);
-    p->history_file  = g_build_filename(p->dir, "history.jsonl", NULL);
+    p->dir            = g_build_filename(runtime, "voxtype", NULL);
+    p->state_file     = g_build_filename(p->dir, "state", NULL);
+    p->audio_sock     = g_build_filename(p->dir, "audio.sock", NULL);
+    p->last_text      = g_build_filename(p->dir, "last_text", NULL);
+    p->last_notice    = g_build_filename(p->dir, "last_notice.json", NULL);
+    p->paused_flag    = g_build_filename(p->dir, "paused", NULL);
+    p->pause_buffer   = g_build_filename(p->dir, "pause_buffer.txt", NULL);
+    p->tap_timestamp  = g_build_filename(p->dir, "rctrl_tap_ms", NULL);
+    p->history_file   = g_build_filename(p->dir, "history.jsonl", NULL);
+    p->edit_selection = g_build_filename(p->dir, "edit_selection.txt", NULL);
+    p->live_preview   = g_build_filename(p->dir, "live_preview.txt", NULL);
 
     g_mkdir_with_parents(p->dir, 0700);
 }
@@ -36,6 +38,8 @@ void vox_paths_clear(VoxPaths *p) {
     g_clear_pointer(&p->pause_buffer, g_free);
     g_clear_pointer(&p->tap_timestamp, g_free);
     g_clear_pointer(&p->history_file, g_free);
+    g_clear_pointer(&p->edit_selection, g_free);
+    g_clear_pointer(&p->live_preview, g_free);
 }
 
 bool vox_write_atomic(const char *path, const char *data) {

@@ -1,4 +1,4 @@
-/* Implementation of voxglow CLI subcommands (postprocess, pause, notice, history, doctor, init). */
+/* Implementation of voxglow CLI subcommands (postprocess, edit, pause, notice, history, doctor, init). */
 #include "commands.h"
 
 #include "asr/asr.h"
@@ -26,6 +26,28 @@ static char *read_all_stdin(void) {
     return g_string_free(g_steal_pointer(&buf), FALSE);
 }
 
+/* Read text from Wayland selection via wl-paste (primary first, clipboard fallback). */
+static char *read_wayland_selection(void) {
+    static const char *const kPrimary[]   = {"wl-paste", "--primary", "--no-newline", NULL};
+    static const char *const kClipboard[] = {"wl-paste", "--no-newline", NULL};
+    const char *const *cmds[2] = {kPrimary, kClipboard};
+
+    for (size_t i = 0; i < 2; i++) {
+        g_autofree char *out = NULL;
+        gint status = 0;
+        if (g_spawn_sync(NULL, (char **)cmds[i], NULL,
+                         G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                         NULL, NULL, &out, NULL, &status, NULL) &&
+            status == 0 && out) {
+            g_strstrip(out);
+            if (*out != '\0') {
+                return g_steal_pointer(&out);
+            }
+        }
+    }
+    return NULL;
+}
+
 int vox_cmd_postprocess(const char *config_path) {
     VoxPaths paths = {0};
     VoxConfig cfg = {0};
@@ -34,6 +56,7 @@ int vox_cmd_postprocess(const char *config_path) {
     vox_config_load(&cfg, cfg_file, NULL, NULL);
 
     g_autofree char *raw = read_all_stdin();
+    g_unlink(paths.live_preview);
 
     /* If paused via double-tap Right Ctrl, buffer this segment and skip pasting for now. */
     if (vox_is_paused(&paths)) {
@@ -59,6 +82,7 @@ int vox_cmd_postprocess(const char *config_path) {
     }
 
     if (!full_input || !*full_input) {
+        g_unlink(paths.edit_selection);
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 0;
@@ -72,11 +96,33 @@ int vox_cmd_postprocess(const char *config_path) {
         wctx.profile = "prose";
     }
 
-    g_autofree char *cleaned = vox_llm_backend()->cleanup(&cfg, full_input, wctx.profile);
-    const char *final_text = (cleaned && *cleaned) ? cleaned : full_input;
+    /* 1. Voice Edit mode: if edit_selection.txt exists, apply spoken instruction to it. */
+    g_autofree char *selection = vox_read_trimmed(paths.edit_selection);
+    g_unlink(paths.edit_selection);
+
+    g_autofree char *llm_out = NULL;
+    const char *final_text = NULL;
+    const char *hist_tag = wctx.profile;
+
+    if (selection) {
+        llm_out = vox_llm_backend()->transform(&cfg, selection, full_input, wctx.profile);
+        final_text = (llm_out && *llm_out) ? llm_out : selection;
+        hist_tag = "edit";
+    } else {
+        /* 2. Deterministic 0ms Voice Snippets checked BEFORE hitting the LLM. */
+        const char *snippet = vox_config_match_snippet(&cfg, full_input);
+        if (snippet) {
+            final_text = snippet;
+            hist_tag = "snippet";
+        } else {
+            /* 3. Faithful LLM copy-editing (never translates or paraphrases). */
+            llm_out = vox_llm_backend()->cleanup(&cfg, full_input, wctx.profile);
+            final_text = (llm_out && *llm_out) ? llm_out : full_input;
+        }
+    }
 
     vox_write_atomic(paths.last_text, final_text);
-    vox_history_append(&paths, final_text, wctx.profile);
+    vox_history_append(&paths, final_text, hist_tag);
     fputs(final_text, stdout);
     fflush(stdout);
 
@@ -84,6 +130,49 @@ int vox_cmd_postprocess(const char *config_path) {
     vox_config_clear(&cfg);
     vox_paths_clear(&paths);
     return 0;
+}
+
+int vox_cmd_edit(const char *config_path, const char *action) {
+    (void)config_path;
+    const char *act = (action && *action) ? action : "toggle";
+
+    VoxPaths paths = {0};
+    vox_paths_init(&paths);
+    const VoxAsrBackend *asr = vox_asr_backend();
+
+    if (g_strcmp0(act, "cancel") == 0) {
+        g_unlink(paths.edit_selection);
+        g_unlink(paths.live_preview);
+        asr->cancel_recording();
+        vox_compositor_reset_submap();
+        vox_paths_clear(&paths);
+        return 0;
+    }
+
+    VoxAsrState st = asr->get_state(&paths);
+    if (g_strcmp0(act, "toggle") == 0 && st == VOX_ASR_RECORDING) {
+        /* Second press stops recording and triggers Voice Edit transform automatically. */
+        asr->stop_recording();
+        vox_paths_clear(&paths);
+        return 0;
+    }
+
+    if (g_strcmp0(act, "toggle") == 0 || g_strcmp0(act, "start") == 0) {
+        g_autofree char *sel = read_wayland_selection();
+        if (!sel) {
+            vox_cmd_notice("Voice Edit", "Highlight text first, then press Voice Edit", "Normal");
+            vox_paths_clear(&paths);
+            return 1;
+        }
+        vox_write_atomic(paths.edit_selection, sel);
+        asr->start_recording();
+        vox_paths_clear(&paths);
+        return 0;
+    }
+
+    fprintf(stderr, "Usage: voxglow edit [toggle|start|cancel]\n");
+    vox_paths_clear(&paths);
+    return 1;
 }
 
 static void pause_toggle_now(const VoxPaths *paths) {
@@ -163,10 +252,11 @@ int vox_cmd_pause(const char *config_path, const char *action) {
                 VoxWindowContext wctx = {0};
                 if (cfg.app_aware) vox_compositor_query_active(&wctx);
                 else               wctx.profile = "prose";
-                g_autofree char *cleaned = vox_llm_backend()->cleanup(&cfg, buf, wctx.profile);
-                const char *final_text = (cleaned && *cleaned) ? cleaned : buf;
+                const char *snip = vox_config_match_snippet(&cfg, buf);
+                g_autofree char *cleaned = snip ? NULL : vox_llm_backend()->cleanup(&cfg, buf, wctx.profile);
+                const char *final_text = snip ? snip : ((cleaned && *cleaned) ? cleaned : buf);
                 vox_write_atomic(paths.last_text, final_text);
-                vox_history_append(&paths, final_text, wctx.profile);
+                vox_history_append(&paths, final_text, snip ? "snippet" : wctx.profile);
                 paste_text_via_wayland(final_text);
                 vox_compositor_clear(&wctx);
             }
@@ -174,12 +264,15 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         } else {
             g_unlink(paths.paused_flag);
             g_unlink(paths.tap_timestamp);
+            g_unlink(paths.edit_selection);
             asr->toggle_recording();
         }
     } else if (g_strcmp0(action, "cancel") == 0) {
         g_unlink(paths.paused_flag);
         g_unlink(paths.pause_buffer);
         g_unlink(paths.tap_timestamp);
+        g_unlink(paths.edit_selection);
+        g_unlink(paths.live_preview);
         asr->cancel_recording();
         vox_compositor_reset_submap();
     } else {
@@ -261,8 +354,11 @@ int vox_cmd_doctor(const char *config_path) {
            g_file_test(cfg_file, G_FILE_TEST_EXISTS) ? "loaded" : "using defaults");
     printf("  HUD layout     : position=%s | palette=%s | intensity=%.2f\n",
            vox_position_name(cfg.position), vox_palette_name(cfg.palette), cfg.glow_intensity);
-    printf("  App-aware LLM  : %s | vocabulary terms: %u\n",
-           cfg.app_aware ? "enabled" : "disabled", cfg.vocabulary ? cfg.vocabulary->len : 0U);
+    printf("  LLM cleanup    : mode=%s | app-aware=%s | vocab=%u | snippets=%u\n",
+           vox_cleanup_mode_name(cfg.cleanup_mode),
+           cfg.app_aware ? "on" : "off",
+           cfg.vocabulary ? cfg.vocabulary->len : 0U,
+           cfg.snippets ? g_hash_table_size(cfg.snippets) : 0U);
 
     char detail[256] = {0};
     bool asr_ok = vox_asr_backend()->check_health(detail, sizeof(detail));
@@ -272,12 +368,14 @@ int vox_cmd_doctor(const char *config_path) {
     bool llm_ok = vox_llm_backend()->check_health(&cfg, detail, sizeof(detail));
     printf("  [%s] LLM        : %s\n", llm_ok ? "OK" : "FAIL", detail);
 
-    g_autofree char *wtype = g_find_program_in_path("wtype");
-    g_autofree char *wlcopy = g_find_program_in_path("wl-copy");
-    printf("  [%s] Wayland    : wtype=%s | wl-copy=%s\n",
-           (wtype && wlcopy) ? "OK" : "WARN",
+    g_autofree char *wtype   = g_find_program_in_path("wtype");
+    g_autofree char *wlcopy  = g_find_program_in_path("wl-copy");
+    g_autofree char *wlpaste = g_find_program_in_path("wl-paste");
+    printf("  [%s] Wayland    : wtype=%s | wl-copy=%s | wl-paste=%s\n",
+           (wtype && wlcopy && wlpaste) ? "OK" : "WARN",
            wtype ? wtype : "missing",
-           wlcopy ? wlcopy : "missing");
+           wlcopy ? wlcopy : "missing",
+           wlpaste ? wlpaste : "missing");
 
     vox_config_clear(&cfg);
     vox_paths_clear(&paths);
@@ -307,10 +405,15 @@ int vox_cmd_init(const char *config_path) {
             "[llm]\n"
             "url = \"" VOXGLOW_DEFAULT_LLM_URL "\"\n"
             "model = \"" VOXGLOW_DEFAULT_LLM_MODEL "\"\n"
+            "# Cleanup mode: \"faithful\" (strict copy-editor, never translates/paraphrases) | \"minimal\" | \"off\"\n"
+            "cleanup_mode = \"faithful\"\n"
             "timeout_ms = 9000\n"
             "disable_thinking = true\n"
             "app_aware = true\n"
-            "vocabulary = [\"Hyprland\", \"CachyOS\", \"Wayland\", \"Matugen\", \"Voxtype\"]\n";
+            "vocabulary = [\"voxglow\", \"Voxtype\", \"Hyprland\", \"CachyOS\", \"Wayland\", \"Matugen\", \"Ollama\"]\n\n"
+            "[snippets]\n"
+            "# Instant 0ms voice macros (case-insensitive, ignores trailing punctuation)\n"
+            "# \"my github\" = \"https://github.com/yourname\"\n";
         if (vox_write_atomic(cfg_file, starter)) {
             printf("Created starter config: %s\n", cfg_file);
         } else {

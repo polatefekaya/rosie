@@ -77,6 +77,7 @@ typedef struct {
     /* State machine */
     VoxAsrState    asr_state;
     VoxDisplayMode mode;
+    bool           edit_mode;
     int64_t        mode_started_us;
     int64_t        record_started_us;
     double         accumulated_secs;
@@ -358,6 +359,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         }
         h->max_duration_secs = vox_asr_backend()->max_duration_secs();
         h->mode = VOX_MODE_RECORDING;
+        h->edit_mode = g_file_test(h->paths.edit_selection, G_FILE_TEST_EXISTS);
         h->record_started_us = now;
         h->mode_started_us = now;
         h->auto_hide_secs = 0.0;
@@ -376,7 +378,12 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         gtk_label_set_text(GTK_LABEL(h->timer_label), tbuf);
         gtk_widget_remove_css_class(h->timer_label, "warn-near");
         gtk_widget_set_visible(h->timer_label, TRUE);
-        gtk_widget_set_visible(h->status_label, FALSE);
+        if (h->edit_mode) {
+            gtk_label_set_text(GTK_LABEL(h->status_label), "Edit");
+            gtk_widget_set_visible(h->status_label, TRUE);
+        } else {
+            gtk_widget_set_visible(h->status_label, FALSE);
+        }
         gtk_widget_set_visible(h->wave_area, TRUE);
         gtk_widget_set_visible(h->vol_area, TRUE);
         gtk_label_set_text(GTK_LABEL(h->chip_label), "F12");
@@ -396,7 +403,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->auto_hide_secs = 0.0;
         hud_set_mode_css(h, VOX_MODE_TRANSCRIBING);
         gtk_widget_set_visible(h->timer_label, FALSE);
-        gtk_label_set_text(GTK_LABEL(h->status_label), "Transcribing");
+        gtk_label_set_text(GTK_LABEL(h->status_label), h->edit_mode ? "Editing" : "Transcribing");
         gtk_widget_set_visible(h->status_label, TRUE);
         gtk_widget_set_visible(h->wave_area, TRUE);
         gtk_widget_set_visible(h->vol_area, FALSE);
@@ -410,6 +417,8 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             hud_enter_paused(h);
             return;
         }
+        bool was_edit = h->edit_mode;
+        h->edit_mode = false;
         h->accumulated_secs = 0.0;
         if (prev == VOX_ASR_TRANSCRIBING) {
             int64_t mt = vox_file_mtime_us(h->paths.last_text);
@@ -422,7 +431,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
                 h->auto_hide_secs = h->cfg.auto_hide_secs;
                 hud_set_mode_css(h, VOX_MODE_DONE);
                 gtk_widget_set_visible(h->timer_label, FALSE);
-                gtk_label_set_text(GTK_LABEL(h->status_label), "Dictated");
+                gtk_label_set_text(GTK_LABEL(h->status_label), was_edit ? "Edited" : "Dictated");
                 gtk_widget_set_visible(h->status_label, TRUE);
                 gtk_widget_set_visible(h->wave_area, FALSE);
                 gtk_widget_set_visible(h->vol_area, FALSE);
@@ -480,6 +489,15 @@ static void on_runtime_dir_changed(
         if (buf) {
             gtk_label_set_text(GTK_LABEL(h->msg_label), buf);
             gtk_widget_set_visible(h->msg_label, TRUE);
+        }
+    } else if (g_strcmp0(name, "live_preview.txt") == 0 && h->mode == VOX_MODE_RECORDING) {
+        /* Render live partial captions smoothly inside the pill whenever updated. */
+        g_autofree char *live = vox_read_trimmed(h->paths.live_preview);
+        if (live) {
+            gtk_label_set_text(GTK_LABEL(h->msg_label), live);
+            gtk_widget_set_visible(h->msg_label, TRUE);
+        } else {
+            gtk_widget_set_visible(h->msg_label, FALSE);
         }
     } else if (g_strcmp0(name, "audio.sock") == 0 && !h->audio_chan) {
         hud_schedule_audio_reconnect(h);

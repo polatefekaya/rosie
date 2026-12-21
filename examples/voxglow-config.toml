@@ -36,6 +36,11 @@ double_tap_ms = 420
 # Local or remote OpenAI-compatible chat completions endpoint
 url = "http://127.0.0.1:11434/v1/chat/completions"
 model = "qwen3.5:4b"
+# Cleanup strictness:
+#   "faithful" (default — strict copy-editor, never translates or paraphrases)
+#   "minimal"  (punctuation & capitalization only)
+#   "off"      (raw ASR output; Voice Edit still uses the LLM)
+cleanup_mode = "faithful"
 timeout_ms = 9000
 
 # Sends reasoning_effort = "none" so thinking models (like qwen3.5) respond in ~0.2s
@@ -45,4 +50,9 @@ disable_thinking = true
 app_aware = true
 
 # Custom spelling/casing hints preserved during LLM cleanup (e.g. project names, people, jargon)
-vocabulary = ["voxglow", "Voxtype", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama"]
+vocabulary = ["voxglow", "Voxtype", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama", "C17"]
+
+[snippets]
+# Deterministic 0ms voice macros checked before hitting the LLM
+# "my github" = "https://github.com/yourname"
+# "meeting note" = "## Summary\n- Decisions:\n- Next steps:\n"

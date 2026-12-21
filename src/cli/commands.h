@@ -2,8 +2,11 @@
 #ifndef VOXGLOW_COMMANDS_H
 #define VOXGLOW_COMMANDS_H
 
-/* Read raw transcript from stdin, handle pause buffering or LLM cleanup, print to stdout. */
+/* Read raw transcript from stdin, handle pause buffer, Voice Edit, snippets, or faithful LLM cleanup. */
 int vox_cmd_postprocess(const char *config_path);
+
+/* Voice Edit (Transform Selection): capture highlighted text and record a spoken edit instruction. */
+int vox_cmd_edit(const char *config_path, const char *action);
 
 /* Pause / resume / double-tap / toggle / cancel session control. */
 int vox_cmd_pause(const char *config_path, const char *action);

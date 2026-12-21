@@ -39,6 +39,12 @@ static const char *const kPaletteNames[] = {
     [VOX_PAL_CUSTOM]  = "custom",
 };
 
+static const char *const kCleanupModeNames[] = {
+    [VOX_CLEANUP_FAITHFUL] = "faithful",
+    [VOX_CLEANUP_MINIMAL]  = "minimal",
+    [VOX_CLEANUP_OFF]      = "off",
+};
+
 bool vox_position_parse(const char *name, VoxPosition *out) {
     if (!name || !out) return false;
     for (size_t i = 0; i < G_N_ELEMENTS(kPositionNames); i++) {
@@ -75,6 +81,24 @@ const char *vox_palette_name(VoxPalette pal) {
     return "gemini";
 }
 
+bool vox_cleanup_mode_parse(const char *name, VoxCleanupMode *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < G_N_ELEMENTS(kCleanupModeNames); i++) {
+        if (g_ascii_strcasecmp(name, kCleanupModeNames[i]) == 0) {
+            *out = (VoxCleanupMode)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *vox_cleanup_mode_name(VoxCleanupMode mode) {
+    if ((size_t)mode < G_N_ELEMENTS(kCleanupModeNames)) {
+        return kCleanupModeNames[mode];
+    }
+    return "faithful";
+}
+
 char *vox_config_default_path(void) {
     const char *env = g_getenv("VOXGLOW_CONFIG");
     if (env && *env) return g_strdup(env);
@@ -98,14 +122,64 @@ static char *strip_comment_and_trim(char *line) {
     return g_strstrip(line);
 }
 
-/* Return a newly allocated unquoted copy of a TOML string literal. */
+/* Return a newly allocated unquoted copy of a TOML string literal (unescaping \n, \t, \", \\). */
 static char *unquote_string(const char *raw) {
     size_t len = strlen(raw);
-    if (len >= 2 && ((raw[0] == '"' && raw[len - 1] == '"') ||
-                     (raw[0] == '\'' && raw[len - 1] == '\''))) {
+    if (len >= 2 && raw[0] == '\'' && raw[len - 1] == '\'') {
         return g_strndup(raw + 1, len - 2);
     }
+    if (len >= 2 && raw[0] == '"' && raw[len - 1] == '"') {
+        g_autoptr(GString) out = g_string_sized_new(len);
+        for (size_t i = 1; i + 1 < len; i++) {
+            if (raw[i] == '\\' && i + 2 < len) {
+                char next = raw[++i];
+                if (next == 'n')       g_string_append_c(out, '\n');
+                else if (next == 't')  g_string_append_c(out, '\t');
+                else if (next == '"')  g_string_append_c(out, '"');
+                else if (next == '\\') g_string_append_c(out, '\\');
+                else {
+                    g_string_append_c(out, '\\');
+                    g_string_append_c(out, next);
+                }
+            } else {
+                g_string_append_c(out, raw[i]);
+            }
+        }
+        return g_string_free(g_steal_pointer(&out), FALSE);
+    }
     return g_strdup(raw);
+}
+
+/* Normalize a snippet trigger: UTF-8 lowercase, collapse spaces, strip outer punctuation. */
+static char *normalize_trigger(const char *raw) {
+    if (!raw) return g_strdup("");
+    g_autofree char *lower = g_utf8_strdown(raw, -1);
+    g_autoptr(GString) out = g_string_new(NULL);
+    bool prev_space = true;
+    for (const char *p = lower; *p; p = g_utf8_next_char(p)) {
+        gunichar ch = g_utf8_get_char(p);
+        if (g_unichar_isspace(ch)) {
+            if (!prev_space) {
+                g_string_append_c(out, ' ');
+                prev_space = true;
+            }
+        } else if (g_unichar_ispunct(ch)) {
+            /* Ignore punctuation so "my email." and "my email!" both match "my email". */
+            continue;
+        } else {
+            g_string_append_unichar(out, ch);
+            prev_space = false;
+        }
+    }
+    g_strstrip(out->str);
+    return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+const char *vox_config_match_snippet(const VoxConfig *cfg, const char *spoken) {
+    if (!cfg || !cfg->snippets || !spoken || !*spoken) return NULL;
+    g_autofree char *norm = normalize_trigger(spoken);
+    if (!*norm) return NULL;
+    return (const char *)g_hash_table_lookup(cfg->snippets, norm);
 }
 
 /* Parse a simple TOML string array like `["foo", "bar"]` into a GPtrArray. */
@@ -171,6 +245,9 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         } else if (g_strcmp0(key, "model") == 0) {
             g_free(cfg->llm_model);
             cfg->llm_model = unquote_string(val);
+        } else if (g_strcmp0(key, "cleanup_mode") == 0) {
+            g_autofree char *s = unquote_string(val);
+            vox_cleanup_mode_parse(s, &cfg->cleanup_mode);
         } else if (g_strcmp0(key, "timeout_ms") == 0) {
             cfg->llm_timeout_ms = CLAMP((int)strtol(val, NULL, 10), 1000, 60000);
         } else if (g_strcmp0(key, "disable_thinking") == 0) {
@@ -180,6 +257,18 @@ static void apply_kv(VoxConfig *cfg, const char *section, const char *key, const
         } else if (g_strcmp0(key, "vocabulary") == 0) {
             g_ptr_array_set_size(cfg->vocabulary, 0);
             parse_string_array(val, cfg->vocabulary, VOX_MAX_VOCAB_ITEMS);
+        }
+    }
+
+    if (g_strcmp0(section, "snippets") == 0) {
+        g_autofree char *raw_key = unquote_string(key);
+        char *norm_key = normalize_trigger(raw_key);
+        char *expanded = unquote_string(val);
+        if (*norm_key && *expanded) {
+            g_hash_table_replace(cfg->snippets, norm_key, expanded);
+        } else {
+            g_free(norm_key);
+            g_free(expanded);
         }
     }
 }
@@ -193,6 +282,7 @@ void vox_config_clear(VoxConfig *cfg) {
     g_clear_pointer(&cfg->llm_url, g_free);
     g_clear_pointer(&cfg->llm_model, g_free);
     g_clear_pointer(&cfg->vocabulary, g_ptr_array_unref);
+    g_clear_pointer(&cfg->snippets, g_hash_table_unref);
 }
 
 void vox_config_load(
@@ -205,6 +295,7 @@ void vox_config_load(
     *cfg = (VoxConfig){
         .position             = VOX_POS_BOTTOM_CENTER,
         .palette              = VOX_PAL_GEMINI,
+        .cleanup_mode         = VOX_CLEANUP_FAITHFUL,
         .glow_intensity       = 1.0,
         .edge_margin_px       = 26,
         .side_margin_px       = 28,
@@ -216,6 +307,7 @@ void vox_config_load(
         .llm_timeout_ms       = 9000,
         .llm_disable_thinking = true,
         .vocabulary           = g_ptr_array_new_with_free_func(g_free),
+        .snippets             = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),
     };
     vox_position_parse(VOXGLOW_DEFAULT_POSITION, &cfg->position);
     vox_palette_parse(VOXGLOW_DEFAULT_PALETTE, &cfg->palette);
@@ -237,7 +329,21 @@ void vox_config_load(
                 continue;
             }
 
-            char *eq = strchr(line, '=');
+            /* Find first '=' outside quotes so quoted snippet keys can contain spaces. */
+            bool in_q = false;
+            char qch = '\0';
+            char *eq = NULL;
+            for (char *p = line; *p; p++) {
+                if (!in_q && (*p == '"' || *p == '\'')) {
+                    in_q = true;
+                    qch = *p;
+                } else if (in_q && *p == qch && (p == line || p[-1] != '\\')) {
+                    in_q = false;
+                } else if (!in_q && *p == '=') {
+                    eq = p;
+                    break;
+                }
+            }
             if (!eq) continue;
             *eq = '\0';
             char *key = g_strstrip(line);
@@ -252,6 +358,9 @@ void vox_config_load(
 
     const char *env_pal = g_getenv("VOXGLOW_PALETTE");
     if (env_pal && *env_pal) vox_palette_parse(env_pal, &cfg->palette);
+
+    const char *env_mode = g_getenv("VOXGLOW_CLEANUP_MODE");
+    if (env_mode && *env_mode) vox_cleanup_mode_parse(env_mode, &cfg->cleanup_mode);
 
     const char *env_url = g_getenv("VOXGLOW_OLLAMA_URL");
     if (env_url && *env_url) {

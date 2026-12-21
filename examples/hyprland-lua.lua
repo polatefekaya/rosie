@@ -29,11 +29,13 @@ hl.bind("code:105", vox_ptt_stop, { release = true, ignore_mods = true, submap_u
 hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxglow pause toggle"),    { desc = "Voxtype toggle recording (US)" })
 hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxglow pause toggle"),    { desc = "Voxtype toggle recording (AltGr / TR)" })
 hl.bind("CTRL + code:105",        hl.dsp.exec_cmd("voxglow pause rctrl-tap"), { submap_universal = true, non_consuming = true, desc = "Voxtype double-tap Right Ctrl pause/resume" })
+hl.bind("CTRL + ALT + E",         hl.dsp.exec_cmd("voxglow edit toggle"),     { desc = "Voxglow Voice Edit (transform selection)" })
 hl.bind("CTRL + ALT + V",         hl.dsp.exec_cmd("voxtype paste-last"),      { desc = "Voxtype paste last dictation" })
 
 hl.define_submap("voxtype_recording", function()
     hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxglow pause toggle"))
     hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxglow pause toggle"))
+    hl.bind("CTRL + ALT + E",         hl.dsp.exec_cmd("voxglow edit toggle"))
     hl.bind("F12", function()
         vox_ptt_active = false
         hl.exec_cmd("voxglow pause cancel")

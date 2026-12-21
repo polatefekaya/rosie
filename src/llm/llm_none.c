@@ -21,6 +21,19 @@ static char *none_cleanup(const VoxConfig *cfg, const char *raw_text, const char
     return copy;
 }
 
+static char *none_transform(
+    const VoxConfig *cfg,
+    const char      *selection,
+    const char      *instruction,
+    const char      *app_profile
+) {
+    (void)cfg;
+    (void)instruction;
+    (void)app_profile;
+    /* Without an LLM backend, return the original selection safely unchanged. */
+    return selection ? g_strdup(selection) : NULL;
+}
+
 static bool none_check_health(const VoxConfig *cfg, char *detail_out, size_t detail_cap) {
     (void)cfg;
     snprintf(detail_out, detail_cap, "LLM post-processing disabled at compile time (LLM_BACKEND=none)");
@@ -30,6 +43,7 @@ static bool none_check_health(const VoxConfig *cfg, char *detail_out, size_t det
 static const VoxLlmBackend kNoneBackend = {
     .name         = "none",
     .cleanup      = none_cleanup,
+    .transform    = none_transform,
     .check_health = none_check_health,
 };
 

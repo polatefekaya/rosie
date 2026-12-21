@@ -1,5 +1,10 @@
 /* OpenAI-compatible HTTP LLM backend (Ollama, llama.cpp, vLLM, LM Studio).
  * Compiled only when LLM_BACKEND=openai in build.conf.
+ *
+ * Key design choices:
+ *  - Uses temperature=0.0 and explicit <transcript>...</transcript> delimiters so small
+ *    local models never paraphrase, translate, alter technical terms, or answer spoken questions.
+ *  - Supports Voice Edit (`transform`) for editing highlighted Wayland selections by voice.
  */
 #include "llm.h"
 
@@ -10,25 +15,40 @@
 #include <string.h>
 
 char *vox_llm_build_prompt(const VoxConfig *cfg, const char *app_profile) {
-    g_autoptr(GString) s = g_string_new(
-        "Rewrite this raw voice dictation into clean, natural text. "
-        "Remove filler words (um, uh, like, yani, şey), fix grammar and punctuation, "
-        "and apply mid-sentence self-corrections (e.g., \"wait no\", \"actually\", \"pardon\"). "
-        "Preserve the original language (English or Turkish), technical terms, and tone. "
-    );
+    g_autoptr(GString) s = NULL;
+
+    if (cfg && cfg->cleanup_mode == VOX_CLEANUP_MINIMAL) {
+        s = g_string_new(
+            "You are a minimal speech-to-text punctuation corrector. "
+            "Fix only punctuation, capitalization, and obvious transcription typos inside <transcript>...</transcript>. "
+            "Do NOT translate, paraphrase, add, remove, or reorder words. "
+            "Preserve exact wording, mixed languages (e.g., English and Turkish), and technical terms verbatim. "
+        );
+    } else {
+        s = g_string_new(
+            "Clean up this raw speech-to-text dictation while keeping the speaker's exact meaning, wording, and language. "
+            "Rules: "
+            "1. Remove verbal fillers (um, uh, uhh, er, eee, hımm). "
+            "2. Fix punctuation and capitalization. "
+            "3. Apply explicit self-corrections (e.g., 'at 5 wait no actually 6:30' -> 'at 6:30'; 'yarın pardon cuma' -> 'cuma'). "
+            "4. NEVER translate between languages — keep English, Turkish, or mixed Turkish+English exactly as spoken. "
+            "5. NEVER paraphrase, summarize, or answer questions — only clean the transcript itself. "
+            "6. Preserve every technical term, filename, command, and identifier verbatim. "
+        );
+    }
 
     if (cfg && cfg->app_aware && app_profile) {
         if (g_strcmp0(app_profile, "code") == 0) {
-            g_string_append(s, "Context: code editor — keep technical identifiers, filenames, and camelCase/snake_case exact. ");
+            g_string_append(s, "Context: code editor — keep symbol names, filenames, flags, and casing exact. ");
         } else if (g_strcmp0(app_profile, "terminal") == 0) {
-            g_string_append(s, "Context: terminal — keep wording concise and preserve CLI flags, paths, and commands accurately. ");
+            g_string_append(s, "Context: terminal — preserve commands, paths, and CLI flags verbatim. ");
         } else if (g_strcmp0(app_profile, "chat") == 0) {
-            g_string_append(s, "Context: chat app — keep the tone natural and conversational, avoid stiff formatting. ");
+            g_string_append(s, "Context: chat — keep the speaker's natural casual phrasing intact. ");
         }
     }
 
     if (cfg && cfg->vocabulary && cfg->vocabulary->len > 0) {
-        g_string_append(s, "Preferred spellings for domain terms: ");
+        g_string_append(s, "Exact spelling reference for domain terms (use only if the speaker said that term): ");
         for (guint i = 0; i < cfg->vocabulary->len; i++) {
             if (i > 0) g_string_append(s, ", ");
             g_string_append(s, (const char *)g_ptr_array_index(cfg->vocabulary, i));
@@ -36,7 +56,7 @@ char *vox_llm_build_prompt(const VoxConfig *cfg, const char *app_profile) {
         g_string_append(s, ". ");
     }
 
-    g_string_append(s, "Output ONLY the final cleaned text with no quotes, markdown, or commentary.");
+    g_string_append(s, "Output ONLY the final cleaned text with no <transcript> tags, quotes, markdown, or commentary.");
     return g_string_free(g_steal_pointer(&s), FALSE);
 }
 
@@ -47,14 +67,43 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
     return total;
 }
 
-static char *openai_cleanup(const VoxConfig *cfg, const char *raw_text, const char *app_profile) {
-    if (!cfg || !cfg->llm_url || !cfg->llm_model || !raw_text || !*raw_text) {
+/* Strip accidental wrapping tags or outer quotes if a small model echoes them. */
+static char *sanitize_llm_output(const char *content) {
+    if (!content) return NULL;
+    char *out = g_strdup(content);
+    g_strstrip(out);
+
+    static const char *const kOpenTag  = "<transcript>";
+    static const char *const kCloseTag = "</transcript>";
+    if (g_str_has_prefix(out, kOpenTag) && g_str_has_suffix(out, kCloseTag)) {
+        size_t open_len  = strlen(kOpenTag);
+        size_t close_len = strlen(kCloseTag);
+        size_t full_len  = strlen(out);
+        if (full_len >= open_len + close_len) {
+            char *inner = g_strndup(out + open_len, full_len - open_len - close_len);
+            g_free(out);
+            out = g_strstrip(inner);
+        }
+    }
+
+    if (*out == '\0') {
+        g_free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* Shared OpenAI-compatible HTTP POST helper used by both cleanup() and transform(). */
+static char *openai_chat_request(
+    const VoxConfig *cfg,
+    const char      *system_prompt,
+    const char      *user_content,
+    double           temperature
+) {
+    if (!cfg || !cfg->llm_url || !cfg->llm_model || !system_prompt || !user_content) {
         return NULL;
     }
 
-    g_autofree char *prompt = vox_llm_build_prompt(cfg, app_profile);
-
-    /* Build JSON request payload cleanly using json-glib (safe UTF-8 escaping). */
     g_autoptr(JsonBuilder) b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "model");
@@ -64,7 +113,7 @@ static char *openai_cleanup(const VoxConfig *cfg, const char *raw_text, const ch
         json_builder_add_string_value(b, "none");
     }
     json_builder_set_member_name(b, "temperature");
-    json_builder_add_double_value(b, 0.1);
+    json_builder_add_double_value(b, temperature);
     json_builder_set_member_name(b, "messages");
     json_builder_begin_array(b);
 
@@ -72,14 +121,14 @@ static char *openai_cleanup(const VoxConfig *cfg, const char *raw_text, const ch
     json_builder_set_member_name(b, "role");
     json_builder_add_string_value(b, "system");
     json_builder_set_member_name(b, "content");
-    json_builder_add_string_value(b, prompt);
+    json_builder_add_string_value(b, system_prompt);
     json_builder_end_object(b);
 
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "role");
     json_builder_add_string_value(b, "user");
     json_builder_set_member_name(b, "content");
-    json_builder_add_string_value(b, raw_text);
+    json_builder_add_string_value(b, user_content);
     json_builder_end_object(b);
 
     json_builder_end_array(b);
@@ -115,7 +164,6 @@ static char *openai_cleanup(const VoxConfig *cfg, const char *raw_text, const ch
         return NULL;
     }
 
-    /* Extract choices[0].message.content safely. */
     g_autoptr(JsonParser) parser = json_parser_new();
     if (!json_parser_load_from_data(parser, response->str, (gssize)response->len, NULL)) {
         return NULL;
@@ -133,19 +181,52 @@ static char *openai_cleanup(const VoxConfig *cfg, const char *raw_text, const ch
     JsonObject *msg = json_object_get_object_member(first, "message");
     if (!msg || !json_object_has_member(msg, "content")) return NULL;
 
-    const char *content = json_object_get_string_member(msg, "content");
-    if (!content) return NULL;
+    return sanitize_llm_output(json_object_get_string_member(msg, "content"));
+}
 
-    char *out = g_strdup(content);
-    g_strstrip(out);
-    if (*out == '\0') {
-        g_free(out);
-        return NULL;
+static char *openai_cleanup(const VoxConfig *cfg, const char *raw_text, const char *app_profile) {
+    if (!cfg || !raw_text || !*raw_text) return NULL;
+    if (cfg->cleanup_mode == VOX_CLEANUP_OFF) {
+        char *copy = g_strdup(raw_text);
+        g_strstrip(copy);
+        return copy;
     }
-    return out;
+
+    g_autofree char *prompt  = vox_llm_build_prompt(cfg, app_profile);
+    g_autofree char *wrapped = g_strdup_printf("<transcript>\n%s\n</transcript>", raw_text);
+    return openai_chat_request(cfg, prompt, wrapped, 0.0);
+}
+
+static char *openai_transform(
+    const VoxConfig *cfg,
+    const char      *selection,
+    const char      *instruction,
+    const char      *app_profile
+) {
+    if (!cfg || !selection || !*selection || !instruction || !*instruction) return NULL;
+
+    g_autoptr(GString) sys = g_string_new(
+        "You are a helpful text editing assistant. "
+        "Edit the user's draft text according to their instruction and return ONLY the revised text, "
+        "with no explanations, quotes, or commentary. "
+    );
+    if (cfg->app_aware && app_profile && g_strcmp0(app_profile, "code") == 0) {
+        g_string_append(sys, "Context: code editor — output clean code without markdown fences unless asked. ");
+    }
+
+    g_autofree char *user = g_strdup_printf(
+        "Instruction: %s\n\nDraft text:\n%s",
+        instruction,
+        selection
+    );
+    return openai_chat_request(cfg, sys->str, user, 0.1);
 }
 
 static bool openai_check_health(const VoxConfig *cfg, char *detail_out, size_t detail_cap) {
+    if (cfg->cleanup_mode == VOX_CLEANUP_OFF) {
+        snprintf(detail_out, detail_cap, "cleanup_mode=off in config (Voice Edit still uses %s)", cfg->llm_model);
+        return true;
+    }
     int64_t t0 = g_get_monotonic_time();
     g_autofree char *out = openai_cleanup(
         cfg,
@@ -157,14 +238,15 @@ static bool openai_check_health(const VoxConfig *cfg, char *detail_out, size_t d
         snprintf(detail_out, detail_cap, "failed calling %s (model=%s)", cfg->llm_url, cfg->llm_model);
         return false;
     }
-    snprintf(detail_out, detail_cap, "%s via %s in %.0f ms -> \"%s\"",
-             cfg->llm_model, cfg->llm_url, ms, out);
+    snprintf(detail_out, detail_cap, "%s (%s) in %.0f ms -> \"%s\"",
+             cfg->llm_model, vox_cleanup_mode_name(cfg->cleanup_mode), ms, out);
     return true;
 }
 
 static const VoxLlmBackend kOpenAiBackend = {
     .name         = "openai",
     .cleanup      = openai_cleanup,
+    .transform    = openai_transform,
     .check_health = openai_check_health,
 };
 
