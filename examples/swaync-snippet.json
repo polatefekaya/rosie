@@ -1,0 +1,14 @@
+{
+  "scripts": {
+    "voxtype-to-hud": {
+      "exec": "/home/YOUR_USER/.local/bin/voxtype-notice-bridge",
+      "app-name": "(?i)voxtype"
+    }
+  },
+  "notification-visibility": {
+    "voxtype-mute": {
+      "state": "ignored",
+      "app-name": "(?i)voxtype"
+    }
+  }
+}

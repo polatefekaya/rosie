@@ -1,0 +1,55 @@
+-- Hyprland 0.57+ native Lua snippet (~/.config/hypr/hyprland.lua)
+-- Dual-mode dictation:
+--   Hold-to-talk: Right Ctrl + Right Shift (evdev code:105 + code:62)
+--   Tap-to-toggle: Right Ctrl + Right Alt / AltGr (evdev code:108)
+--   Re-paste last: Ctrl + Alt + V
+--   Cancel: F12
+
+local vox_ptt_active = false
+
+local function vox_ptt_start()
+    if not vox_ptt_active then
+        vox_ptt_active = true
+        hl.exec_cmd("voxtype record start")
+    end
+end
+
+local function vox_ptt_stop()
+    if vox_ptt_active then
+        vox_ptt_active = false
+        hl.exec_cmd("voxtype record stop")
+    end
+end
+
+hl.bind("CTRL + SHIFT + code:62",  vox_ptt_start, { desc = "Voxtype push-to-talk start" })
+hl.bind("CTRL + SHIFT + code:105", vox_ptt_start, { desc = "Voxtype push-to-talk start (Shift first)" })
+hl.bind("code:62",  vox_ptt_stop, { release = true, ignore_mods = true, submap_universal = true, non_consuming = true, desc = "Voxtype push-to-talk stop" })
+hl.bind("code:105", vox_ptt_stop, { release = true, ignore_mods = true, submap_universal = true, non_consuming = true, desc = "Voxtype push-to-talk stop" })
+
+hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxtype record toggle"), { desc = "Voxtype toggle recording (US)" })
+hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxtype record toggle"), { desc = "Voxtype toggle recording (AltGr / TR)" })
+hl.bind("CTRL + ALT + V",         hl.dsp.exec_cmd("voxtype paste-last"),    { desc = "Voxtype paste last dictation" })
+
+hl.define_submap("voxtype_recording", function()
+    hl.bind("CTRL + ALT + code:108",  hl.dsp.exec_cmd("voxtype record toggle"))
+    hl.bind("CTRL + MOD5 + code:108", hl.dsp.exec_cmd("voxtype record toggle"))
+    hl.bind("F12", function()
+        vox_ptt_active = false
+        hl.exec_cmd("voxtype record cancel")
+        hl.dispatch(hl.dsp.submap("reset"))
+    end)
+end)
+
+hl.define_submap("voxtype_suppress", function()
+    for _, mod in ipairs({ "SUPER_L", "SUPER_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R" }) do
+        hl.bind(mod, hl.dsp.exec_cmd("true"))
+    end
+    hl.bind("F12", hl.dsp.submap("reset"))
+end)
+
+hl.layer_rule({
+    name         = "voxtype-hud",
+    match        = { namespace = "voxtype-hud" },
+    blur         = true,
+    ignore_alpha = 0.48,
+})

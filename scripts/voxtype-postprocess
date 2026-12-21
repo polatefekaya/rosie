@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RAW_INPUT="$(cat)"
+if [[ -z "${RAW_INPUT// /}" ]]; then
+    exit 0
+fi
+
+OLLAMA_URL="${VOXGLOW_OLLAMA_URL:-http://127.0.0.1:11434/v1/chat/completions}"
+OLLAMA_MODEL="${VOXGLOW_OLLAMA_MODEL:-qwen3.5:4b}"
+STATE_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/voxtype"
+mkdir -p "$STATE_DIR"
+
+PROMPT='Rewrite this raw voice dictation into clean, natural text. Remove filler words (um, uh, like, yani, şey), fix grammar and punctuation, and apply mid-sentence self-corrections (e.g., "wait no", "actually", "pardon"). Preserve the original language (English or Turkish), technical terms, and tone. Output ONLY the final cleaned text with no quotes, markdown, or commentary.'
+
+PAYLOAD="$(printf '%s' "$RAW_INPUT" | jq -Rs \
+    --arg model "$OLLAMA_MODEL" \
+    --arg prompt "$PROMPT" \
+    '{
+        model: $model,
+        reasoning_effort: "none",
+        temperature: 0.1,
+        messages: [
+            { role: "system", content: $prompt },
+            { role: "user", content: . }
+        ]
+    }')"
+
+RESPONSE="$(curl -sS --fail --max-time 9 \
+    "$OLLAMA_URL" \
+    -H 'Content-Type: application/json' \
+    -d "$PAYLOAD" || true)"
+
+CLEANED="$(printf '%s' "$RESPONSE" | jq -r '.choices[0].message.content // empty' 2>/dev/null || true)"
+FINAL_TEXT="${CLEANED:-$RAW_INPUT}"
+
+if [[ -n "${FINAL_TEXT// /}" ]]; then
+    printf '%s' "$FINAL_TEXT" > "$STATE_DIR/last_text.tmp"
+    mv -f "$STATE_DIR/last_text.tmp" "$STATE_DIR/last_text"
+    if [[ -n "${CLEANED// /}" ]]; then
+        printf '%s' "$CLEANED"
+    fi
+fi

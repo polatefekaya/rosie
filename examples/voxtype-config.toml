@@ -1,0 +1,57 @@
+# Example ~/.config/voxtype/config.toml for use with voxglow + Ollama
+
+engine = "whisper"
+state_file = "auto"
+
+[hotkey]
+# Let Hyprland handle hotkeys directly (no 'input' group needed)
+enabled = false
+
+[audio]
+device = "default"
+sample_rate = 16000
+max_duration_secs = 180
+external_trigger_stop_command = "hyprctl dispatch 'hl.dsp.submap(\"reset\")'"
+
+[whisper]
+model = "large-v3-turbo"
+language = "auto"
+translate = false
+on_demand_loading = false
+
+[output]
+mode = "paste"
+driver_order = ["hyprland", "wtype"]
+fallback_to_clipboard = true
+paste_keys = "auto"
+paste_keys_terminal = "ctrl+shift+v"
+restore_clipboard = true
+restore_clipboard_delay_ms = 200
+wait_for_modifier_release = true
+pre_recording_command = "hyprctl dispatch 'hl.dsp.submap(\"voxtype_recording\")'"
+pre_output_command = "hyprctl dispatch 'hl.dsp.submap(\"voxtype_suppress\")'"
+post_output_command = "hyprctl dispatch 'hl.dsp.submap(\"reset\")'"
+
+[output.notification]
+on_recording_start = false
+on_recording_stop = false
+on_transcription = false
+on_no_speech = true
+show_edits = false
+
+[osd]
+# Handled by voxglow instead of the standalone waveform-only OSD
+enabled = false
+
+[output.post_process]
+backend = "command"
+command = "/home/YOUR_USER/.local/bin/voxtype-postprocess"
+timeout_ms = 10000
+trim = true
+fallback_on_empty = true
+
+[vad]
+enabled = true
+backend = "energy"
+threshold = 0.5
+min_speech_duration_ms = 100

@@ -1,0 +1,16 @@
+// Add "custom/voxtype" to your Waybar modules-right array and drop this in modules.json
+"custom/voxtype": {
+  "exec": "voxtype status --follow --format json",
+  "return-type": "json",
+  "format": "{icon}",
+  "format-icons": {
+    "idle": "",
+    "recording": " REC",
+    "transcribing": " ...",
+    "stopped": ""
+  },
+  "tooltip": true,
+  "on-click": "voxtype record toggle",
+  "on-click-middle": "voxtype paste-last",
+  "on-click-right": "systemctl --user restart voxtype"
+}
