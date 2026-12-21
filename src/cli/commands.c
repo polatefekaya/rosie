@@ -682,11 +682,11 @@ int vox_cmd_doctor(const char *config_path) {
            cfg.asr_on_demand_loading ? "on" : "off",
            cfg.asr_max_duration_secs,
            cfg.asr_restore_clipboard ? "on" : "off");
-    printf("  LLM cleanup    : mode=%s | app-aware=%s | vocab=%u | snippets=%u | voice-cmds=%s\n",
+    printf("  LLM cleanup    : mode=%s | app-aware=%s | vocab=%zu | snippets=%zu | voice-cmds=%s\n",
            vox_cleanup_mode_name(cfg.cleanup_mode),
            cfg.app_aware ? "on" : "off",
-           cfg.vocabulary ? cfg.vocabulary->len : 0U,
-           cfg.snippets ? g_hash_table_size(cfg.snippets) : 0U,
+           cfg.vocabulary.len,
+           volly_map_count(&cfg.snippets),
            cfg.commands_enabled ? "on" : "off");
     printf("  History        : ram=%d | disk=%s (%d)\n",
            cfg.history_ram_limit,

@@ -1,0 +1,103 @@
+cmake_minimum_required(VERSION 3.16)
+project(volly C)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+# Portable pure-C17 core library (ZERO GLib, ZERO GTK — builds on Linux, Windows MSVC/MinGW, macOS Clang!)
+add_library(volly_core STATIC
+    src/core/volly_base.c
+    src/core/volly_physics.c
+    src/core/volly_config.c
+    src/core/volly_hallucination.c
+    src/core/volly_voice_cmd.c
+    src/core/volly_history.c
+    src/core/volly_prompt.c
+)
+target_include_directories(volly_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(MSVC)
+    target_compile_options(volly_core PRIVATE /W4)
+else()
+    target_compile_options(volly_core PRIVATE -Wall -Wextra -Wpedantic -Wshadow -D_POSIX_C_SOURCE=200809L)
+    target_link_libraries(volly_core PUBLIC m pthread)
+endif()
+
+# Standalone pure-C17 core unit tests (works on every OS with zero UI dependencies)
+enable_testing()
+add_executable(volly_core_tests tests/test_core.c)
+target_link_libraries(volly_core_tests PRIVATE volly_core)
+add_test(NAME volly_core_tests COMMAND volly_core_tests)
+
+# Linux Wayland / GTK4 shell target (delegates to pkg-config just like Makefile)
+if(UNIX AND NOT APPLE)
+    option(VOLLY_BUILD_LINUX_HUD "Build the native Wayland GTK4 Layer-Shell HUD & daemon" ON)
+    set(VOLLY_ASR_BACKEND     "builtin"    CACHE STRING "builtin|voxtype|stdin")
+    set(VOLLY_LLM_BACKEND     "openai"     CACHE STRING "llamacpp|openai|none")
+    set(VOLLY_AUDIO_BACKEND   "pipewire"   CACHE STRING "pipewire|pulse|none")
+    set(VOLLY_PREVIEW_BACKEND "whispercpp" CACHE STRING "whispercpp|none")
+    set(VOLLY_WAKE_BACKEND    "none"       CACHE STRING "openwakeword|none")
+
+    if(VOLLY_BUILD_LINUX_HUD)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0)
+
+        set(VOLLY_LINUX_SRCS
+            src/main.c
+            src/state.c
+            src/theme.c
+            src/deliver.c
+            src/caption.c
+            src/render.c
+            src/picker.c
+            src/hud.c
+            src/compositor/compositor.c
+            src/cli/commands.c
+            src/asr/asr_${VOLLY_ASR_BACKEND}.c
+            src/llm/llm_${VOLLY_LLM_BACKEND}.c
+            src/audio/audio_${VOLLY_AUDIO_BACKEND}.c
+            src/preview/preview_${VOLLY_PREVIEW_BACKEND}.c
+            src/wake/wake_${VOLLY_WAKE_BACKEND}.c
+        )
+
+        set(VOLLY_LINK_LIBS volly_core PkgConfig::GTK4)
+
+        if(VOLLY_ASR_BACKEND STREQUAL "builtin" OR VOLLY_PREVIEW_BACKEND STREQUAL "whispercpp")
+            pkg_check_modules(WHISPER REQUIRED IMPORTED_TARGET whisper)
+            list(APPEND VOLLY_LINUX_SRCS src/core/volly_whisper_ctx.c)
+            list(APPEND VOLLY_LINK_LIBS PkgConfig::WHISPER)
+        endif()
+        if(VOLLY_LLM_BACKEND STREQUAL "openai")
+            pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+            list(APPEND VOLLY_LINK_LIBS PkgConfig::CURL)
+        elseif(VOLLY_LLM_BACKEND STREQUAL "llamacpp")
+            pkg_check_modules(LLAMA REQUIRED IMPORTED_TARGET llama)
+            list(APPEND VOLLY_LINK_LIBS PkgConfig::LLAMA)
+        endif()
+        if(VOLLY_AUDIO_BACKEND STREQUAL "pipewire")
+            pkg_check_modules(PW REQUIRED IMPORTED_TARGET libpipewire-0.3)
+            list(APPEND VOLLY_LINK_LIBS PkgConfig::PW)
+        elseif(VOLLY_AUDIO_BACKEND STREQUAL "pulse")
+            pkg_check_modules(PA REQUIRED IMPORTED_TARGET libpulse-simple)
+            list(APPEND VOLLY_LINK_LIBS PkgConfig::PA)
+        endif()
+        if(VOLLY_WAKE_BACKEND STREQUAL "openwakeword")
+            pkg_check_modules(ORT REQUIRED IMPORTED_TARGET libonnxruntime)
+            list(APPEND VOLLY_LINK_LIBS PkgConfig::ORT)
+        endif()
+
+        add_executable(volly ${VOLLY_LINUX_SRCS})
+        target_link_libraries(volly PRIVATE ${VOLLY_LINK_LIBS})
+        target_compile_definitions(volly PRIVATE
+            VOLLY_ASR_NAME="${VOLLY_ASR_BACKEND}"
+            VOLLY_LLM_NAME="${VOLLY_LLM_BACKEND}"
+            VOLLY_AUDIO_NAME="${VOLLY_AUDIO_BACKEND}"
+            VOLLY_PREVIEW_NAME="${VOLLY_PREVIEW_BACKEND}"
+            VOLLY_WAKE_NAME="${VOLLY_WAKE_BACKEND}"
+            VOLLY_ENABLE_HYPRLAND=1
+            VOLLY_ENABLE_SWAY=1
+            VOLLY_ENABLE_NIRI=1
+        )
+        target_compile_options(volly PRIVATE -Wall -Wextra -Wpedantic -Wshadow -D_POSIX_C_SOURCE=200809L)
+    endif()
+endif()

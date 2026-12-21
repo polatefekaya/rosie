@@ -1,21 +1,13 @@
-/* Damped harmonic spring physics for smooth, organic UI motion. */
+/* Compatibility bridge to pure-C17 core/volly_physics.h. */
 #ifndef VOLLY_PHYSICS_H
 #define VOLLY_PHYSICS_H
 
-typedef struct {
-    double value;
-    double velocity;
-    double stiffness;
-    double damping;
-} VoxSpring;
+#include "core/volly_physics.h"
 
-/* Initialize a spring with a starting value and physical constants. */
-void vox_spring_init(VoxSpring *s, double value, double stiffness, double damping);
+typedef VollySpring VoxSpring;
 
-/* Reset position and zero velocity (used when starting a fresh recording). */
-void vox_spring_reset(VoxSpring *s, double value);
-
-/* Advance the spring by dt seconds toward target and return the new value. */
-double vox_spring_step(VoxSpring *s, double target, double dt);
+#define vox_spring_init  volly_spring_init
+#define vox_spring_reset volly_spring_reset
+#define vox_spring_step  volly_spring_step
 
 #endif /* VOLLY_PHYSICS_H */

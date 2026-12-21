@@ -3,6 +3,7 @@
 #define VOLLY_LLM_H
 
 #include "config.h"
+#include "core/volly_prompt.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -15,7 +16,7 @@ typedef struct {
 
     /* Faithfully clean raw_text using cfg + active app_profile ("code"|"terminal"|"chat"|"prose").
      * When on_partial != NULL, streams tokens live as they arrive.
-     * Never translates or paraphrases. Returns heap string (g_free()), or NULL on failure.
+     * Never translates or paraphrases. Returns heap string (free()), or NULL on failure.
      */
     char *(*cleanup)(
         const VoxConfig *cfg,
@@ -37,10 +38,13 @@ typedef struct {
         void            *userdata
     );
 
-    /* Fire-and-forget async warm-up ping when recording starts so the model is hot in VRAM
-     * by the time the user finishes speaking (never blocks the GTK main loop).
+    /* Fire-and-forget async warm-up when recording starts so the model is hot in VRAM
+     * by the time the user finishes speaking (never blocks the UI main loop).
      */
     void  (*warmup)(const VoxConfig *cfg);
+
+    /* Optional immediate VRAM eviction hook (for on_demand_loading, daemon exit, or Game Mode). */
+    void  (*unload)(void);
 
     /* Run a fast latency & health probe; writes human-readable result into detail_out. */
     bool  (*check_health)(const VoxConfig *cfg, char *detail_out, size_t detail_cap);
@@ -49,7 +53,6 @@ typedef struct {
 /* Provided by src/llm/llm_<LLM_BACKEND>.c selected in build.conf. */
 const VoxLlmBackend *vox_llm_backend(void);
 
-/* Build the strict copy-editor system prompt. Caller frees with g_free(). */
-char *vox_llm_build_prompt(const VoxConfig *cfg, const char *app_profile);
+#define vox_llm_build_prompt volly_llm_build_cleanup_prompt
 
 #endif /* VOLLY_LLM_H */

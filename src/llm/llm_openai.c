@@ -14,99 +14,11 @@
 #include <glib.h>
 #include <json-glib/json-glib.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-char *vox_llm_build_prompt(const VoxConfig *cfg, const char *app_profile) {
-    g_autoptr(GString) s = NULL;
-
-    if (cfg && cfg->cleanup_mode == VOX_CLEANUP_MINIMAL) {
-        s = g_string_new(
-            "You are a minimal speech-to-text punctuation corrector. "
-            "Fix only punctuation, capitalization, and obvious transcription typos inside <transcript>...</transcript>. "
-            "Do NOT translate, paraphrase, add, remove, or reorder words. "
-            "Preserve exact wording, mixed languages (e.g., English and Turkish), and technical terms verbatim. "
-        );
-    } else {
-        s = g_string_new(
-            "Clean up this raw speech-to-text dictation while keeping the speaker's exact meaning, wording, and language. "
-            "Rules: "
-            "1. Remove verbal fillers (um, uh, uhh, er, eee, hımm). "
-            "2. Fix punctuation and capitalization. "
-            "3. Apply explicit mid-sentence self-corrections by keeping only the speaker's final corrected choice (e.g., when the speaker says 'wait no', 'actually', 'pardon', or 'hayır'). "
-            "4. NEVER translate between languages — keep English, Turkish, or mixed Turkish+English exactly as spoken. "
-            "5. NEVER paraphrase, summarize, or answer questions — only clean the transcript itself. "
-            "6. Preserve every technical term, filename, command, and identifier verbatim. "
-        );
-    }
-
-    if (cfg && cfg->app_aware && app_profile) {
-        if (g_strcmp0(app_profile, "code") == 0) {
-            g_string_append(s, "Context: code editor — keep symbol names, filenames, flags, and casing exact. ");
-        } else if (g_strcmp0(app_profile, "terminal") == 0) {
-            g_string_append(s, "Context: terminal — preserve commands, paths, and CLI flags verbatim. ");
-        } else if (g_strcmp0(app_profile, "chat") == 0) {
-            g_string_append(s, "Context: chat — keep the speaker's natural casual phrasing intact. ");
-        }
-    }
-
-    g_string_append(
-        s,
-        "This voice dictation app is named Volly (spelled V-o-l-l-y, without an 'e'). "
-        "When the speaker refers to this app or tool (often misheard by speech-to-text as 'volley', 'vally', 'voly', or 'voli'), spell it as Volly. "
-    );
-
-    if (cfg && cfg->vocabulary && cfg->vocabulary->len > 0) {
-        g_string_append(s, "Exact spelling reference for domain terms (use only if the speaker said that term): ");
-        for (guint i = 0; i < cfg->vocabulary->len; i++) {
-            if (i > 0) g_string_append(s, ", ");
-            g_string_append(s, (const char *)g_ptr_array_index(cfg->vocabulary, i));
-        }
-        g_string_append(s, ". ");
-    }
-
-    g_string_append(s, "Output ONLY the final cleaned text with no <transcript> tags, quotes, markdown, or commentary.");
-    return g_string_free(g_steal_pointer(&s), FALSE);
-}
-
-/* Strip accidental <think>...</think> blocks or wrapping <transcript> tags if a model emits them. */
 static char *sanitize_llm_output(const char *content) {
-    if (!content) return NULL;
-    char *out = g_strdup(content);
-
-    for (;;) {
-        char *open = strstr(out, "<think>");
-        if (!open) break;
-        char *close = strstr(open + 7, "</think>");
-        if (close) {
-            close += 8;
-            memmove(open, close, strlen(close) + 1);
-        } else {
-            /* Unclosed <think> tag: hide incomplete reasoning from the user. */
-            *open = '\0';
-            break;
-        }
-    }
-
-    g_strstrip(out);
-
-    static const char *const kOpenTag  = "<transcript>";
-    static const char *const kCloseTag = "</transcript>";
-    if (g_str_has_prefix(out, kOpenTag) && g_str_has_suffix(out, kCloseTag)) {
-        size_t open_len  = strlen(kOpenTag);
-        size_t close_len = strlen(kCloseTag);
-        size_t full_len  = strlen(out);
-        if (full_len >= open_len + close_len) {
-            char *inner = g_strndup(out + open_len, full_len - open_len - close_len);
-            g_free(out);
-            out = g_strstrip(inner);
-        }
-    }
-
-    if (*out == '\0') {
-        g_free(out);
-        return NULL;
-    }
-    return out;
+    return volly_llm_sanitize_output(content);
 }
 
 static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -343,21 +255,15 @@ static char *openai_transform(
 ) {
     if (!cfg || !selection || !*selection || !instruction || !*instruction) return NULL;
 
-    g_autoptr(GString) sys = g_string_new(
-        "You are a helpful text editing assistant. "
-        "Edit the user's draft text according to their instruction and return ONLY the revised text, "
-        "with no explanations, quotes, or commentary. "
-    );
-    if (cfg->app_aware && app_profile && g_strcmp0(app_profile, "code") == 0) {
-        g_string_append(sys, "Context: code editor — output clean code without markdown fences unless asked. ");
-    }
-
+    char *sys = volly_llm_build_edit_prompt(cfg, app_profile);
     g_autofree char *user = g_strdup_printf(
         "Instruction: %s\n\nDraft text:\n%s",
         instruction,
         selection
     );
-    return openai_chat_request(cfg, sys->str, user, 0.1, on_partial, userdata);
+    char *res = openai_chat_request(cfg, sys, user, 0.1, on_partial, userdata);
+    free(sys);
+    return res;
 }
 
 typedef struct {
@@ -482,6 +388,7 @@ static const VoxLlmBackend kOpenAiBackend = {
     .cleanup      = openai_cleanup,
     .transform    = openai_transform,
     .warmup       = openai_warmup,
+    .unload       = NULL,
     .check_health = openai_check_health,
 };
 

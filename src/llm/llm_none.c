@@ -6,12 +6,6 @@
 #include <glib.h>
 #include <stdio.h>
 
-char *vox_llm_build_prompt(const VoxConfig *cfg, const char *app_profile) {
-    (void)cfg;
-    (void)app_profile;
-    return g_strdup("");
-}
-
 static char *none_cleanup(
     const VoxConfig *cfg,
     const char      *raw_text,
@@ -61,6 +55,7 @@ static const VoxLlmBackend kNoneBackend = {
     .cleanup      = none_cleanup,
     .transform    = none_transform,
     .warmup       = none_warmup,
+    .unload       = NULL,
     .check_health = none_check_health,
 };
 

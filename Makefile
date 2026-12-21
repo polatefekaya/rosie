@@ -11,8 +11,8 @@ OBJDIR  := build/obj
 ifeq ($(filter $(ASR_BACKEND),builtin voxtype stdin),)
   $(error Unsupported ASR_BACKEND='$(ASR_BACKEND)'. Expected: builtin, voxtype, or stdin)
 endif
-ifeq ($(filter $(LLM_BACKEND),openai none),)
-  $(error Unsupported LLM_BACKEND='$(LLM_BACKEND)'. Expected: openai or none)
+ifeq ($(filter $(LLM_BACKEND),llamacpp openai none),)
+  $(error Unsupported LLM_BACKEND='$(LLM_BACKEND)'. Expected: llamacpp, openai, or none)
 endif
 ifeq ($(filter $(AUDIO_BACKEND),pipewire pulse none),)
   $(error Unsupported AUDIO_BACKEND='$(AUDIO_BACKEND)'. Expected: pipewire, pulse, or none)
@@ -28,6 +28,13 @@ endif
 PKGS := gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0
 ifeq ($(LLM_BACKEND),openai)
   PKGS += libcurl
+endif
+ifeq ($(LLM_BACKEND),llamacpp)
+  ifeq ($(shell pkg-config --exists llama && echo yes),yes)
+    PKGS += llama ggml
+  else
+    EXTRA_LIBS += -lllama -lggml -lggml-base
+  endif
 endif
 ifeq ($(AUDIO_BACKEND),pipewire)
   PKGS += libpipewire-0.3
@@ -87,14 +94,20 @@ else
   LDFLAGS := -O2 -flto=auto $(PKG_LIBS) -lm -lpthread
 endif
 
-# Core sources + compile-time selected backend implementations (zero #ifdef soup)
-SRCS := src/main.c \
-        src/config.c \
+# Pure portable C17 core sources (ZERO GLib / ZERO GTK — shared across Linux, Windows, macOS)
+CORE_SRCS := src/core/volly_base.c \
+             src/core/volly_physics.c \
+             src/core/volly_config.c \
+             src/core/volly_hallucination.c \
+             src/core/volly_voice_cmd.c \
+             src/core/volly_history.c \
+             src/core/volly_prompt.c
+
+# Linux shell + compile-time selected backend implementations (zero #ifdef soup)
+SRCS := $(CORE_SRCS) \
+        src/main.c \
         src/state.c \
         src/theme.c \
-        src/physics.c \
-        src/hallucination.c \
-        src/voice_cmd.c \
         src/deliver.c \
         src/caption.c \
         src/render.c \
@@ -108,7 +121,7 @@ SRCS := src/main.c \
         src/preview/preview_$(PREVIEW_BACKEND).c \
         src/wake/wake_$(WAKE_BACKEND).c
 ifeq ($(NEED_WHISPER),1)
-  SRCS += src/whisper_ctx.c
+  SRCS += src/core/volly_whisper_ctx.c
 endif
 
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS))
@@ -142,17 +155,24 @@ uninstall:
 clean:
 	rm -rf build
 
+CORE_TEST_BIN := build/volly-core-tests
+CORE_TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
+                    -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
+                    -Isrc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+                    -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
+                    -DVOLLY_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+                    -DVOLLY_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
+                    -DVOLLY_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+                    -DVOLLY_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
+
 TEST_BIN  := build/volly-tests
 TEST_SRCS := tests/test_main.c \
-             src/config.c \
+             $(CORE_SRCS) \
              src/state.c \
              src/theme.c \
-             src/physics.c \
-             src/hallucination.c \
-             src/voice_cmd.c \
              src/caption.c \
              src/render.c
-TEST_PKGS := cairo pangocairo glib-2.0 gio-2.0 json-glib-1.0
+TEST_PKGS := cairo pangocairo glib-2.0 gio-2.0
 TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
                -Isrc $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(TEST_PKGS))) \
@@ -162,10 +182,12 @@ TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                -DVOLLY_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
                -DVOLLY_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
                -DVOLLY_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
-TEST_LIBS := -fsanitize=address,undefined $(shell pkg-config --libs $(TEST_PKGS)) -lm
+TEST_LIBS := -fsanitize=address,undefined $(shell pkg-config --libs $(TEST_PKGS)) -lm -lpthread
 
 test:
 	@mkdir -p build
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_core.c $(CORE_SRCS) -o $(CORE_TEST_BIN) -fsanitize=address,undefined -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=0 ./$(CORE_TEST_BIN)
 	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $(TEST_BIN) $(TEST_LIBS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
 

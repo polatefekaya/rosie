@@ -1,12 +1,13 @@
-/* Implementation of XDG runtime state paths, atomic I/O, and RAM/disk dictation history. */
+/* Linux runtime state directory paths delegating atomic I/O & JSONL history to pure-C17 core. */
 #include "state.h"
 
-#include <errno.h>
+#include "core/volly_base.h"
+#include "core/volly_history.h"
+#include "core/volly_voice_cmd.h"
+
 #include <glib/gstdio.h>
-#include <json-glib/json-glib.h>
-#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 void vox_paths_init(VoxPaths *p) {
     const char *runtime = g_get_user_runtime_dir();
@@ -63,53 +64,44 @@ void vox_paths_clear(VoxPaths *p) {
 
 bool vox_write_atomic(const char *path, const char *data) {
     if (!path || !data) return false;
-    g_autofree char *tmp = g_strdup_printf("%s.tmp.%d", path, (int)getpid());
-    if (!g_file_set_contents(tmp, data, -1, NULL)) {
-        g_unlink(tmp);
-        return false;
-    }
-    if (g_rename(tmp, path) != 0) {
-        g_unlink(tmp);
-        return false;
-    }
-    return true;
+    return volly_fs_write_atomic(path, data, strlen(data));
 }
 
 char *vox_read_trimmed(const char *path) {
-    char *raw = NULL;
-    if (!path || !g_file_get_contents(path, &raw, NULL, NULL)) {
-        return NULL;
-    }
-    g_strstrip(raw);
+    char *raw = volly_fs_read_file(path, NULL);
+    if (!raw) return NULL;
+    volly_str_trim_inplace(raw);
     if (*raw == '\0') {
-        g_free(raw);
+        free(raw);
         return NULL;
     }
     return raw;
 }
 
 int64_t vox_file_mtime_us(const char *path) {
-    if (!path) return 0;
-    struct stat st;
-    if (stat(path, &st) != 0) return 0;
-    return (int64_t)st.st_mtim.tv_sec * 1000000LL + (int64_t)(st.st_mtim.tv_nsec / 1000LL);
+    return volly_fs_mtime_us(path);
 }
 
 bool vox_is_paused(const VoxPaths *p) {
-    return p && p->paused_flag && g_file_test(p->paused_flag, G_FILE_TEST_EXISTS);
+    return p && p->paused_flag && volly_fs_exists(p->paused_flag);
 }
 
 bool vox_append_pause_buffer(const VoxPaths *p, const char *segment) {
     if (!p || !segment) return false;
-    g_autofree char *trimmed = g_strdup(segment);
-    g_strstrip(trimmed);
-    if (*trimmed == '\0') return true;
-
-    g_autofree char *existing = vox_read_trimmed(p->pause_buffer);
-    g_autofree char *joined = existing
-        ? g_strdup_printf("%s %s", existing, trimmed)
-        : g_strdup(trimmed);
-    return vox_write_atomic(p->pause_buffer, joined);
+    char *trimmed = volly_strdup(segment);
+    if (!trimmed) return false;
+    volly_str_trim_inplace(trimmed);
+    if (*trimmed == '\0') {
+        free(trimmed);
+        return true;
+    }
+    char *existing = vox_read_trimmed(p->pause_buffer);
+    char *joined   = existing ? volly_asprintf("%s %s", existing, trimmed) : volly_strdup(trimmed);
+    free(existing);
+    free(trimmed);
+    bool ok = vox_write_atomic(p->pause_buffer, joined);
+    free(joined);
+    return ok;
 }
 
 char *vox_active_language(const VoxPaths *p, const VoxConfig *cfg) {
@@ -118,63 +110,17 @@ char *vox_active_language(const VoxPaths *p, const VoxConfig *cfg) {
         if (cur) return cur;
     }
     if (cfg && cfg->primary_language && *cfg->primary_language) {
-        return g_strdup(cfg->primary_language);
+        return volly_strdup(cfg->primary_language);
     }
-    return g_strdup("en");
+    return volly_strdup("en");
 }
 
 const char *vox_language_display_name(const char *code) {
-    if (!code || !*code) return "Auto";
-    if (g_ascii_strcasecmp(code, "en") == 0) return "English";
-    if (g_ascii_strcasecmp(code, "tr") == 0) return "Türkçe";
-    if (g_ascii_strcasecmp(code, "de") == 0) return "Deutsch";
-    if (g_ascii_strcasecmp(code, "fr") == 0) return "Français";
-    if (g_ascii_strcasecmp(code, "es") == 0) return "Español";
-    if (g_ascii_strcasecmp(code, "it") == 0) return "Italiano";
-    if (g_ascii_strcasecmp(code, "pt") == 0) return "Português";
-    if (g_ascii_strcasecmp(code, "ru") == 0) return "Русский";
-    if (g_ascii_strcasecmp(code, "ja") == 0) return "日本語";
-    if (g_ascii_strcasecmp(code, "ko") == 0) return "한국어";
-    if (g_ascii_strcasecmp(code, "zh") == 0) return "中文";
-    if (g_ascii_strcasecmp(code, "nl") == 0) return "Nederlands";
-    if (g_ascii_strcasecmp(code, "pl") == 0) return "Polski";
-    if (g_ascii_strcasecmp(code, "ar") == 0) return "العربية";
-    return code;
+    return volly_language_display_name(code);
 }
 
 void vox_history_entry_free(gpointer ptr) {
-    VoxHistoryEntry *e = (VoxHistoryEntry *)ptr;
-    if (!e) return;
-    g_free(e->profile);
-    g_free(e->text);
-    g_free(e);
-}
-
-/* Append one serialized JSONL line to path, trimming to at most `limit` newest lines. */
-static void append_jsonl_ring(const char *path, const char *entry_line, int limit) {
-    if (!path || !entry_line || limit <= 0) return;
-
-    g_autofree char *dir = g_path_get_dirname(path);
-    g_mkdir_with_parents(dir, 0700);
-
-    g_autoptr(GString) out = g_string_new(NULL);
-    g_autofree char *old = NULL;
-    if (g_file_get_contents(path, &old, NULL, NULL)) {
-        g_auto(GStrv) lines = g_strsplit(old, "\n", -1);
-        g_autoptr(GPtrArray) kept = g_ptr_array_new();
-        for (size_t i = 0; lines && lines[i]; i++) {
-            if (*lines[i]) g_ptr_array_add(kept, lines[i]);
-        }
-        size_t max_old = (size_t)(limit - 1);
-        size_t start   = (kept->len > max_old) ? (kept->len - max_old) : 0;
-        for (size_t i = start; i < kept->len; i++) {
-            g_string_append(out, (const char *)g_ptr_array_index(kept, i));
-            g_string_append_c(out, '\n');
-        }
-    }
-    g_string_append(out, entry_line);
-    g_string_append_c(out, '\n');
-    vox_write_atomic(path, out->str);
+    volly_history_entry_free(ptr);
 }
 
 void vox_history_append(
@@ -183,90 +129,33 @@ void vox_history_append(
     const char      *text,
     const char      *app_profile
 ) {
-    if (!p || !text || !*text) return;
-
-    int  ram_limit    = cfg ? cfg->history_ram_limit    : 20;
-    bool disk_enabled = cfg ? cfg->history_disk_enabled : false;
-    int  disk_limit   = cfg ? cfg->history_disk_limit   : 100;
-
-    if (ram_limit <= 0 && (!disk_enabled || disk_limit <= 0)) return;
-
-    g_autoptr(JsonBuilder) b = json_builder_new();
-    json_builder_begin_object(b);
-    json_builder_set_member_name(b, "ts");
-    json_builder_add_int_value(b, g_get_real_time() / 1000000LL);
-    json_builder_set_member_name(b, "profile");
-    json_builder_add_string_value(b, app_profile ? app_profile : "prose");
-    json_builder_set_member_name(b, "text");
-    json_builder_add_string_value(b, text);
-    json_builder_end_object(b);
-
-    g_autoptr(JsonNode) root = json_builder_get_root(b);
-    g_autoptr(JsonGenerator) gen = json_generator_new();
-    json_generator_set_root(gen, root);
-    g_autofree char *entry = json_generator_to_data(gen, NULL);
-
-    if (ram_limit > 0) {
-        append_jsonl_ring(p->history_file, entry, ram_limit);
-    }
-    if (disk_enabled && disk_limit > 0 && p->disk_history_file) {
-        append_jsonl_ring(p->disk_history_file, entry, disk_limit);
-    }
-}
-
-static void load_jsonl_into(const char *path, GPtrArray *arr, GHashTable *seen) {
-    g_autofree char *raw = NULL;
-    if (!path || !g_file_get_contents(path, &raw, NULL, NULL) || !*raw) return;
-
-    g_auto(GStrv) lines = g_strsplit(raw, "\n", -1);
-    for (size_t i = 0; lines && lines[i]; i++) {
-        if (!*lines[i]) continue;
-        g_autoptr(JsonParser) parser = json_parser_new();
-        if (!json_parser_load_from_data(parser, lines[i], -1, NULL)) continue;
-        JsonNode *root = json_parser_get_root(parser);
-        if (!root || !JSON_NODE_HOLDS_OBJECT(root)) continue;
-        JsonObject *o = json_node_get_object(root);
-        const char *text = json_object_has_member(o, "text") ? json_object_get_string_member(o, "text") : NULL;
-        if (!text || !*text) continue;
-        int64_t ts = json_object_has_member(o, "ts") ? json_object_get_int_member(o, "ts") : 0;
-        const char *prof = json_object_has_member(o, "profile") ? json_object_get_string_member(o, "profile") : "prose";
-
-        g_autofree char *dedupe = g_strdup_printf("%" G_GINT64_FORMAT "|%s", ts, text);
-        if (g_hash_table_contains(seen, dedupe)) continue;
-        g_hash_table_add(seen, g_steal_pointer(&dedupe));
-
-        VoxHistoryEntry *e = g_new0(VoxHistoryEntry, 1);
-        e->ts      = ts;
-        e->profile = g_strdup(prof ? prof : "prose");
-        e->text    = g_strdup(text);
-        g_ptr_array_add(arr, e);
-    }
-}
-
-static gint cmp_history_newest_first(gconstpointer a, gconstpointer b) {
-    const VoxHistoryEntry *ea = *(const VoxHistoryEntry *const *)a;
-    const VoxHistoryEntry *eb = *(const VoxHistoryEntry *const *)b;
-    if (ea->ts > eb->ts) return -1;
-    if (ea->ts < eb->ts) return 1;
-    return 0;
+    if (!p) return;
+    volly_history_append(p->history_file, p->disk_history_file, cfg, text, app_profile);
 }
 
 GPtrArray *vox_history_load(const VoxPaths *p, const VoxConfig *cfg) {
     GPtrArray *arr = g_ptr_array_new_with_free_func(vox_history_entry_free);
     if (!p) return arr;
 
-    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    /* Load RAM first, then persistent disk history if enabled (or if file exists). */
-    load_jsonl_into(p->history_file, arr, seen);
-    if ((!cfg || cfg->history_disk_enabled) && p->disk_history_file) {
-        load_jsonl_into(p->disk_history_file, arr, seen);
+    VollyVec vec;
+    volly_history_load(p->history_file, p->disk_history_file, cfg, &vec);
+    for (size_t i = 0; i < vec.len; i++) {
+        VollyHistoryEntry *src = (VollyHistoryEntry *)vec.items[i];
+        VoxHistoryEntry *dst   = (VoxHistoryEntry *)calloc(1, sizeof(VoxHistoryEntry));
+        if (dst) {
+            dst->ts      = src->ts;
+            dst->profile = src->profile;
+            dst->text    = src->text;
+            src->profile = NULL;
+            src->text    = NULL;
+            g_ptr_array_add(arr, dst);
+        }
     }
-    g_ptr_array_sort(arr, cmp_history_newest_first);
+    volly_vec_clear(&vec);
     return arr;
 }
 
 void vox_history_clear(const VoxPaths *p, bool include_disk) {
     if (!p) return;
-    if (p->history_file) g_unlink(p->history_file);
-    if (include_disk && p->disk_history_file) g_unlink(p->disk_history_file);
+    volly_history_clear(p->history_file, p->disk_history_file, include_disk);
 }

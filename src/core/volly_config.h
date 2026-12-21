@@ -1,0 +1,179 @@
+/* Pure C17 Runtime Configuration for Volly (~/.config/volly/config.toml, zero GLib).
+ *
+ * Uses compile-time defaults from build.conf / CMake, then overlays config.toml and
+ * environment / CLI overrides with zero external TOML library.
+ */
+#ifndef VOLLY_CORE_CONFIG_H
+#define VOLLY_CORE_CONFIG_H
+
+#include "volly_base.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define VOLLY_MAX_CUSTOM_COLORS 3
+#define VOLLY_MAX_VOCAB_ITEMS   128
+
+typedef enum {
+    VOLLY_POS_BOTTOM_CENTER = 0,
+    VOLLY_POS_BOTTOM_LEFT,
+    VOLLY_POS_BOTTOM_RIGHT,
+    VOLLY_POS_TOP_CENTER,
+    VOLLY_POS_TOP_LEFT,
+    VOLLY_POS_TOP_RIGHT,
+    VOLLY_POS_CENTER,
+} VollyPosition;
+
+typedef enum {
+    VOLLY_PAL_GEMINI = 0,
+    VOLLY_PAL_MATUGEN,
+    VOLLY_PAL_AURORA,
+    VOLLY_PAL_SUNSET,
+    VOLLY_PAL_CUSTOM,
+} VollyPalette;
+
+typedef enum {
+    /* Strict copy-editor: never translates or paraphrases; fixes fillers, punctuation,
+     * explicit self-corrections, and vocabulary spellings only.
+     */
+    VOLLY_CLEANUP_FAITHFUL = 0,
+    /* Punctuation & capitalization only; leaves every spoken word untouched. */
+    VOLLY_CLEANUP_MINIMAL,
+    /* Bypass LLM completely for normal dictation (raw ASR output). */
+    VOLLY_CLEANUP_OFF,
+} VollyCleanupMode;
+
+typedef enum {
+    /* Smooth character-by-character font size & weight driven by vocal volume (default). */
+    VOLLY_EXPR_CHAR = 0,
+    /* Whole-word font size & weight driven by vocal volume. */
+    VOLLY_EXPR_WORD,
+    /* Uniform static typography for live preview. */
+    VOLLY_EXPR_OFF,
+} VollyExpressiveMode;
+
+typedef struct {
+    char  *colors[VOLLY_MAX_CUSTOM_COLORS];
+    size_t count;
+} VollyNamedTheme;
+
+typedef struct {
+    VollyPosition       position;
+    VollyPalette        palette;
+    VollyCleanupMode    cleanup_mode;
+    VollyExpressiveMode preview_expressive;
+    double              glow_intensity;
+    int                 edge_margin_px;
+    int                 side_margin_px;
+    double              auto_hide_secs;
+    int                 double_tap_ms;
+    bool                app_aware;
+
+    char               *custom_colors[VOLLY_MAX_CUSTOM_COLORS];
+    size_t              custom_color_count;
+
+    /* LLM post-processing settings ([llm] in config.toml — shared by openai & llamacpp backends). */
+    char               *llm_url;
+    char               *llm_model;
+    char               *llm_gguf_path;        /* optional explicit .gguf path for LLM_BACKEND=llamacpp */
+    int                 llm_timeout_ms;
+    int                 llm_n_ctx;            /* context window for built-in llama.cpp (default 1536) */
+    int                 llm_gpu_layers;       /* GPU layers for built-in llama.cpp (default 99 = all) */
+    int                 llm_threads;          /* CPU threads for built-in llama.cpp (0 = auto) */
+    bool                llm_use_gpu;          /* default true (Vulkan/CUDA/Metal) */
+    bool                llm_on_demand_loading;/* true = unload LLM VRAM after each dictation */
+    bool                llm_disable_thinking;
+
+    /* Microphone visualization & VAD noise gate ([audio] in config.toml). */
+    double              audio_noise_gate_db;
+    double              audio_ceiling_db;
+    double              audio_gain;
+
+    /* Built-in native Whisper ASR settings ([asr] in config.toml). */
+    char               *asr_model;
+    int                 asr_max_duration_secs;
+    int                 asr_threads;
+    bool                asr_use_gpu;
+    bool                asr_on_demand_loading;
+    bool                asr_restore_clipboard;
+
+    /* Real-time live caption preview settings ([preview] in config.toml). */
+    bool                preview_enabled;
+    char               *preview_model;
+    char               *preview_language;
+    int                 preview_interval_ms;
+    int                 preview_threads;
+    bool                preview_use_gpu;
+
+    /* Primary (default) & secondary spoken languages ([language] in config.toml). */
+    char               *primary_language;
+    char               *secondary_language;
+
+    /* Reusable named 3-color themes ([themes]) & per-language theme assignments ([language.themes]). */
+    VollyMap            named_themes; /* lowercase key -> VollyNamedTheme* */
+    VollyMap            lang_themes;  /* lowercase lang -> char* theme/palette name */
+
+    /* Dictation history retention ([history] in config.toml). */
+    int                 history_ram_limit;
+    bool                history_disk_enabled;
+    int                 history_disk_limit;
+
+    /* Opt-in Siri-style voice wake-word & auto-stop on silence ([wake] in config.toml). */
+    bool                wake_enabled;
+    char               *wake_model;
+    double              wake_threshold;
+    int                 wake_cooldown_ms;
+    bool                auto_stop_enabled;
+    int                 auto_stop_silence_ms;
+    int                 auto_stop_max_wait_ms;
+    bool                auto_stop_on_toggle;
+
+    /* Opt-in hands-free voice commands ([commands] in config.toml). */
+    bool                commands_enabled;
+    bool                commands_trailing_send;
+
+    /* Personal terms (project names, libraries, bilingual words) fed to ASR + LLM cleanup. */
+    VollyVec            vocabulary; /* owns heap char* entries */
+
+    /* Deterministic 0 ms voice macros: normalized trigger -> exact expansion string. */
+    VollyMap            snippets;   /* owns heap char* values */
+} VollyConfig;
+
+/* Populate cfg with compile-time defaults, then load file + env + CLI overrides. */
+void volly_config_load(
+    VollyConfig *cfg,
+    const char  *config_path,
+    const char  *position_override,
+    const char  *palette_override
+);
+
+/* Release all heap memory inside cfg (safe to call on zero-initialized struct). */
+void volly_config_clear(VollyConfig *cfg);
+
+/* Resolve default config path (~/.config/volly/config.toml). Caller frees with free(). */
+char *volly_config_default_path(void);
+
+/* Match spoken text against [snippets] (case-insensitive, ignores punctuation).
+ * Returns borrowed pointer owned by cfg, or NULL if no snippet matched.
+ */
+const char *volly_config_match_snippet(const VollyConfig *cfg, const char *spoken);
+
+/* Parse / stringify enums. */
+bool        volly_position_parse(const char *name, VollyPosition *out);
+const char *volly_position_name(VollyPosition pos);
+bool        volly_palette_parse(const char *name, VollyPalette *out);
+const char *volly_palette_name(VollyPalette pal);
+bool        volly_cleanup_mode_parse(const char *name, VollyCleanupMode *out);
+const char *volly_cleanup_mode_name(VollyCleanupMode mode);
+bool        volly_expressive_parse(const char *name, VollyExpressiveMode *out);
+const char *volly_expressive_name(VollyExpressiveMode mode);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VOLLY_CORE_CONFIG_H */

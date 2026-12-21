@@ -201,9 +201,9 @@ static void on_builtin_pcm(const float *samples, size_t count, void *userdata) {
 /* Build dynamic Whisper initial_prompt from [llm] vocabulary (always biasing toward "Volly"). */
 static char *build_whisper_prompt(const VoxConfig *cfg) {
     g_autoptr(GString) s = g_string_new("Volly");
-    if (cfg && cfg->vocabulary) {
-        for (guint i = 0; i < cfg->vocabulary->len; i++) {
-            const char *term = (const char *)g_ptr_array_index(cfg->vocabulary, i);
+    if (cfg && cfg->vocabulary.len > 0) {
+        for (size_t i = 0; i < cfg->vocabulary.len; i++) {
+            const char *term = (const char *)cfg->vocabulary.items[i];
             if (!term || !*term || g_ascii_strcasecmp(term, "volly") == 0) continue;
             g_string_append(s, ", ");
             g_string_append(s, term);
@@ -352,8 +352,12 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         if (!atomic_load(&d->cancel_requested)) {
             if (final_text && *final_text) {
                 vox_compositor_set_submap("voxtype_suppress");
-                vox_deliver_paste_wayland(final_text, cfg.asr_restore_clipboard, auto_submit);
+                vox_deliver_paste_wayland(final_text, cfg.asr_restore_clipboard, false);
                 vox_compositor_reset_submap();
+                if (auto_submit) {
+                    /* Send Return AFTER resetting voxtype_suppress so Hyprland/TUI never drops it! */
+                    vox_deliver_send_return();
+                }
             } else if (auto_submit) {
                 vox_deliver_send_return();
             }

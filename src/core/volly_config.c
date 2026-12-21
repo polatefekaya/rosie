@@ -1,0 +1,646 @@
+/* Pure C17 minimalist, leak-free TOML configuration reader for Volly (zero GLib). */
+#include "volly_config.h"
+
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef VOLLY_DEFAULT_POSITION
+#define VOLLY_DEFAULT_POSITION "bottom-center"
+#endif
+#ifndef VOLLY_DEFAULT_PALETTE
+#define VOLLY_DEFAULT_PALETTE "gemini"
+#endif
+#ifndef VOLLY_DEFAULT_LLM_URL
+#define VOLLY_DEFAULT_LLM_URL "http://127.0.0.1:11434/v1/chat/completions"
+#endif
+#ifndef VOLLY_DEFAULT_LLM_MODEL
+#define VOLLY_DEFAULT_LLM_MODEL "gemma4:e2b"
+#endif
+#ifndef VOLLY_DEFAULT_PREVIEW_MODEL
+#define VOLLY_DEFAULT_PREVIEW_MODEL "small"
+#endif
+
+static const char *const kPositionNames[] = {
+    [VOLLY_POS_BOTTOM_CENTER] = "bottom-center",
+    [VOLLY_POS_BOTTOM_LEFT]   = "bottom-left",
+    [VOLLY_POS_BOTTOM_RIGHT]  = "bottom-right",
+    [VOLLY_POS_TOP_CENTER]    = "top-center",
+    [VOLLY_POS_TOP_LEFT]      = "top-left",
+    [VOLLY_POS_TOP_RIGHT]     = "top-right",
+    [VOLLY_POS_CENTER]        = "center",
+};
+
+static const char *const kPaletteNames[] = {
+    [VOLLY_PAL_GEMINI]  = "gemini",
+    [VOLLY_PAL_MATUGEN] = "matugen",
+    [VOLLY_PAL_AURORA]  = "aurora",
+    [VOLLY_PAL_SUNSET]  = "sunset",
+    [VOLLY_PAL_CUSTOM]  = "custom",
+};
+
+static const char *const kCleanupModeNames[] = {
+    [VOLLY_CLEANUP_FAITHFUL] = "faithful",
+    [VOLLY_CLEANUP_MINIMAL]  = "minimal",
+    [VOLLY_CLEANUP_OFF]      = "off",
+};
+
+static const char *const kExpressiveNames[] = {
+    [VOLLY_EXPR_CHAR] = "char",
+    [VOLLY_EXPR_WORD] = "word",
+    [VOLLY_EXPR_OFF]  = "off",
+};
+
+bool volly_position_parse(const char *name, VollyPosition *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kPositionNames); i++) {
+        if (volly_str_ieq(name, kPositionNames[i])) {
+            *out = (VollyPosition)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *volly_position_name(VollyPosition pos) {
+    return ((size_t)pos < VOLLY_ARRAY_LEN(kPositionNames)) ? kPositionNames[pos] : "bottom-center";
+}
+
+bool volly_palette_parse(const char *name, VollyPalette *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kPaletteNames); i++) {
+        if (volly_str_ieq(name, kPaletteNames[i])) {
+            *out = (VollyPalette)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *volly_palette_name(VollyPalette pal) {
+    return ((size_t)pal < VOLLY_ARRAY_LEN(kPaletteNames)) ? kPaletteNames[pal] : "gemini";
+}
+
+bool volly_cleanup_mode_parse(const char *name, VollyCleanupMode *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kCleanupModeNames); i++) {
+        if (volly_str_ieq(name, kCleanupModeNames[i])) {
+            *out = (VollyCleanupMode)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *volly_cleanup_mode_name(VollyCleanupMode mode) {
+    return ((size_t)mode < VOLLY_ARRAY_LEN(kCleanupModeNames)) ? kCleanupModeNames[mode] : "faithful";
+}
+
+bool volly_expressive_parse(const char *name, VollyExpressiveMode *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kExpressiveNames); i++) {
+        if (volly_str_ieq(name, kExpressiveNames[i])) {
+            *out = (VollyExpressiveMode)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *volly_expressive_name(VollyExpressiveMode mode) {
+    return ((size_t)mode < VOLLY_ARRAY_LEN(kExpressiveNames)) ? kExpressiveNames[mode] : "char";
+}
+
+char *volly_config_default_path(void) {
+    const char *env = volly_env("VOLLY_CONFIG");
+    if (env && *env) return volly_strdup(env);
+    char *cfg_dir = volly_user_config_dir();
+    char *path = volly_fs_join3(cfg_dir, "volly", "config.toml");
+    free(cfg_dir);
+    return path;
+}
+
+static char *strip_comment_and_trim(char *line) {
+    bool in_double = false;
+    bool in_single = false;
+    for (char *p = line; *p; p++) {
+        if (*p == '"' && !in_single && (p == line || p[-1] != '\\')) {
+            in_double = !in_double;
+        } else if (*p == '\'' && !in_double) {
+            in_single = !in_single;
+        } else if (*p == '#' && !in_double && !in_single) {
+            *p = '\0';
+            break;
+        }
+    }
+    return volly_str_trim_inplace(line);
+}
+
+static char *unquote_string(const char *raw) {
+    size_t len = strlen(raw);
+    if (len >= 2 && raw[0] == '\'' && raw[len - 1] == '\'') {
+        return volly_strndup(raw + 1, len - 2);
+    }
+    if (len >= 2 && raw[0] == '"' && raw[len - 1] == '"') {
+        VollyStr out;
+        volly_str_init(&out, len);
+        for (size_t i = 1; i + 1 < len; i++) {
+            if (raw[i] == '\\' && i + 2 < len) {
+                char next = raw[++i];
+                if (next == 'n')       volly_str_append_char(&out, '\n');
+                else if (next == 't')  volly_str_append_char(&out, '\t');
+                else if (next == '"')  volly_str_append_char(&out, '"');
+                else if (next == '\\') volly_str_append_char(&out, '\\');
+                else {
+                    volly_str_append_char(&out, '\\');
+                    volly_str_append_char(&out, next);
+                }
+            } else {
+                volly_str_append_char(&out, raw[i]);
+            }
+        }
+        return volly_str_take(&out);
+    }
+    return volly_strdup(raw);
+}
+
+static void named_theme_free(void *ptr) {
+    VollyNamedTheme *nt = (VollyNamedTheme *)ptr;
+    if (!nt) return;
+    for (size_t i = 0; i < VOLLY_MAX_CUSTOM_COLORS; i++) {
+        free(nt->colors[i]);
+    }
+    free(nt);
+}
+
+static char *normalize_trigger(const char *raw) {
+    if (!raw || !*raw) return volly_strdup("");
+    char *lower = volly_utf8_tolower(raw);
+    VollyStr out;
+    volly_str_init(&out, strlen(lower) + 8);
+    bool prev_space = true;
+
+    const char *p = lower;
+    uint32_t cp = 0;
+    while ((cp = volly_utf8_next(&p)) != 0) {
+        if (volly_unichar_is_space(cp)) {
+            if (!prev_space) {
+                volly_str_append_char(&out, ' ');
+                prev_space = true;
+            }
+        } else if (volly_unichar_is_punct(cp)) {
+            continue;
+        } else {
+            volly_str_append_utf8(&out, cp);
+            prev_space = false;
+        }
+    }
+    free(lower);
+    char *res = volly_str_take(&out);
+    return volly_str_trim_inplace(res);
+}
+
+const char *volly_config_match_snippet(const VollyConfig *cfg, const char *spoken) {
+    if (!cfg || !spoken || !*spoken || volly_map_count(&cfg->snippets) == 0) return NULL;
+    char *norm = normalize_trigger(spoken);
+    if (!norm || !*norm) {
+        free(norm);
+        return NULL;
+    }
+    const char *found = (const char *)volly_map_get(&cfg->snippets, norm);
+    free(norm);
+    return found;
+}
+
+static void parse_string_array(const char *val, VollyVec *dest, size_t max_items) {
+    const char *p = strchr(val, '[');
+    if (!p) return;
+    p++;
+    while (*p && *p != ']' && dest->len < max_items) {
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (*p == ']' || *p == '\0') break;
+        char quote = (*p == '"' || *p == '\'') ? *p++ : '\0';
+        const char *start = p;
+        if (quote) {
+            while (*p && *p != quote) {
+                if (*p == '\\' && quote == '"' && p[1]) p++;
+                p++;
+            }
+        } else {
+            while (*p && *p != ',' && *p != ']' && !isspace((unsigned char)*p)) p++;
+        }
+        if (p > start) {
+            volly_vec_push(dest, volly_strndup(start, (size_t)(p - start)));
+        }
+        if (quote && *p == quote) p++;
+    }
+}
+
+static void apply_kv(VollyConfig *cfg, const char *section, const char *key, const char *val) {
+    if (volly_str_eq(section, "") || volly_str_eq(section, "hud")) {
+        if (volly_str_eq(key, "position")) {
+            char *s = unquote_string(val);
+            volly_position_parse(s, &cfg->position);
+            free(s);
+        } else if (volly_str_eq(key, "palette")) {
+            char *s = unquote_string(val);
+            volly_palette_parse(s, &cfg->palette);
+            free(s);
+        } else if (volly_str_eq(key, "glow_intensity")) {
+            cfg->glow_intensity = VOLLY_CLAMP(volly_parse_double_c(val), 0.0, 1.8);
+        } else if (volly_str_eq(key, "edge_margin_px")) {
+            cfg->edge_margin_px = VOLLY_CLAMP((int)strtol(val, NULL, 10), 8, 200);
+        } else if (volly_str_eq(key, "side_margin_px")) {
+            cfg->side_margin_px = VOLLY_CLAMP((int)strtol(val, NULL, 10), 8, 200);
+        } else if (volly_str_eq(key, "auto_hide_secs")) {
+            cfg->auto_hide_secs = VOLLY_CLAMP(volly_parse_double_c(val), 1.0, 15.0);
+        } else if (volly_str_eq(key, "double_tap_ms")) {
+            cfg->double_tap_ms = VOLLY_CLAMP((int)strtol(val, NULL, 10), 150, 900);
+        } else if (volly_str_eq(key, "custom_colors")) {
+            VollyVec tmp;
+            volly_vec_init(&tmp, free);
+            parse_string_array(val, &tmp, VOLLY_MAX_CUSTOM_COLORS);
+            for (size_t i = 0; i < cfg->custom_color_count; i++) {
+                free(cfg->custom_colors[i]);
+                cfg->custom_colors[i] = NULL;
+            }
+            cfg->custom_color_count = tmp.len;
+            for (size_t i = 0; i < tmp.len; i++) {
+                cfg->custom_colors[i] = volly_strdup((const char *)tmp.items[i]);
+            }
+            volly_vec_clear(&tmp);
+        }
+    }
+
+    if (volly_str_eq(section, "llm") || volly_str_eq(section, "postprocess")) {
+        if (volly_str_eq(key, "url")) {
+            free(cfg->llm_url);
+            cfg->llm_url = unquote_string(val);
+        } else if (volly_str_eq(key, "model")) {
+            free(cfg->llm_model);
+            cfg->llm_model = unquote_string(val);
+        } else if (volly_str_eq(key, "gguf_path")) {
+            free(cfg->llm_gguf_path);
+            cfg->llm_gguf_path = unquote_string(val);
+        } else if (volly_str_eq(key, "cleanup_mode")) {
+            char *s = unquote_string(val);
+            volly_cleanup_mode_parse(s, &cfg->cleanup_mode);
+            free(s);
+        } else if (volly_str_eq(key, "timeout_ms")) {
+            cfg->llm_timeout_ms = VOLLY_CLAMP((int)strtol(val, NULL, 10), 1000, 60000);
+        } else if (volly_str_eq(key, "n_ctx")) {
+            cfg->llm_n_ctx = VOLLY_CLAMP((int)strtol(val, NULL, 10), 512, 8192);
+        } else if (volly_str_eq(key, "gpu_layers")) {
+            cfg->llm_gpu_layers = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 999);
+        } else if (volly_str_eq(key, "threads")) {
+            cfg->llm_threads = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 32);
+        } else if (volly_str_eq(key, "use_gpu")) {
+            cfg->llm_use_gpu = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "on_demand_loading")) {
+            cfg->llm_on_demand_loading = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "disable_thinking")) {
+            cfg->llm_disable_thinking = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "app_aware")) {
+            cfg->app_aware = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "vocabulary")) {
+            volly_vec_reset(&cfg->vocabulary);
+            parse_string_array(val, &cfg->vocabulary, VOLLY_MAX_VOCAB_ITEMS);
+        }
+    }
+
+    if (volly_str_eq(section, "audio")) {
+        if (volly_str_eq(key, "noise_gate_db")) {
+            cfg->audio_noise_gate_db = VOLLY_CLAMP(volly_parse_double_c(val), -70.0, -10.0);
+        } else if (volly_str_eq(key, "ceiling_db")) {
+            cfg->audio_ceiling_db = VOLLY_CLAMP(volly_parse_double_c(val), -24.0, 0.0);
+        } else if (volly_str_eq(key, "gain")) {
+            cfg->audio_gain = VOLLY_CLAMP(volly_parse_double_c(val), 0.2, 4.0);
+        }
+    }
+
+    if (volly_str_eq(section, "asr")) {
+        if (volly_str_eq(key, "model")) {
+            free(cfg->asr_model);
+            cfg->asr_model = unquote_string(val);
+        } else if (volly_str_eq(key, "max_duration_secs")) {
+            cfg->asr_max_duration_secs = VOLLY_CLAMP((int)strtol(val, NULL, 10), 15, 3600);
+        } else if (volly_str_eq(key, "threads")) {
+            cfg->asr_threads = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 32);
+        } else if (volly_str_eq(key, "use_gpu")) {
+            cfg->asr_use_gpu = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "on_demand_loading")) {
+            cfg->asr_on_demand_loading = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "restore_clipboard")) {
+            cfg->asr_restore_clipboard = volly_str_ieq(val, "true");
+        }
+    }
+
+    if (volly_str_eq(section, "preview")) {
+        if (volly_str_eq(key, "enabled")) {
+            cfg->preview_enabled = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "model")) {
+            free(cfg->preview_model);
+            cfg->preview_model = unquote_string(val);
+        } else if (volly_str_eq(key, "language")) {
+            free(cfg->preview_language);
+            cfg->preview_language = unquote_string(val);
+        } else if (volly_str_eq(key, "expressive_text")) {
+            char *s = unquote_string(val);
+            volly_expressive_parse(s, &cfg->preview_expressive);
+            free(s);
+        } else if (volly_str_eq(key, "interval_ms")) {
+            cfg->preview_interval_ms = VOLLY_CLAMP((int)strtol(val, NULL, 10), 250, 3000);
+        } else if (volly_str_eq(key, "threads")) {
+            cfg->preview_threads = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 32);
+        } else if (volly_str_eq(key, "use_gpu")) {
+            cfg->preview_use_gpu = volly_str_ieq(val, "true");
+        }
+    }
+
+    if (volly_str_eq(section, "language")) {
+        if (volly_str_eq(key, "primary")) {
+            free(cfg->primary_language);
+            cfg->primary_language = unquote_string(val);
+        } else if (volly_str_eq(key, "secondary")) {
+            free(cfg->secondary_language);
+            cfg->secondary_language = unquote_string(val);
+        }
+    }
+
+    if (volly_str_eq(section, "themes")) {
+        char *raw_name = unquote_string(key);
+        char *name = volly_utf8_tolower(raw_name);
+        free(raw_name);
+        volly_str_trim_inplace(name);
+
+        VollyVec tmp;
+        volly_vec_init(&tmp, free);
+        parse_string_array(val, &tmp, VOLLY_MAX_CUSTOM_COLORS);
+        if (name && *name && tmp.len > 0) {
+            VollyNamedTheme *nt = (VollyNamedTheme *)calloc(1, sizeof(VollyNamedTheme));
+            if (nt) {
+                nt->count = tmp.len;
+                for (size_t i = 0; i < tmp.len; i++) {
+                    nt->colors[i] = volly_strdup((const char *)tmp.items[i]);
+                }
+                volly_map_set(&cfg->named_themes, name, nt);
+            }
+        }
+        volly_vec_clear(&tmp);
+        free(name);
+    }
+
+    if (volly_str_eq(section, "language.themes")) {
+        char *raw_lang = unquote_string(key);
+        char *raw_thm  = unquote_string(val);
+        char *lang = volly_utf8_tolower(raw_lang);
+        char *thm  = volly_utf8_tolower(raw_thm);
+        free(raw_lang);
+        free(raw_thm);
+        volly_str_trim_inplace(lang);
+        volly_str_trim_inplace(thm);
+        if (lang && *lang && thm && *thm) {
+            volly_map_set(&cfg->lang_themes, lang, thm);
+        } else {
+            free(thm);
+        }
+        free(lang);
+    }
+
+    if (volly_str_eq(section, "history")) {
+        if (volly_str_eq(key, "ram_limit")) {
+            cfg->history_ram_limit = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 10000);
+        } else if (volly_str_eq(key, "disk_enabled")) {
+            cfg->history_disk_enabled = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "disk_limit")) {
+            cfg->history_disk_limit = VOLLY_CLAMP((int)strtol(val, NULL, 10), 0, 50000);
+        }
+    }
+
+    if (volly_str_eq(section, "wake")) {
+        if (volly_str_eq(key, "enabled")) {
+            cfg->wake_enabled = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "model")) {
+            free(cfg->wake_model);
+            cfg->wake_model = unquote_string(val);
+        } else if (volly_str_eq(key, "threshold")) {
+            cfg->wake_threshold = VOLLY_CLAMP(volly_parse_double_c(val), 0.10, 0.99);
+        } else if (volly_str_eq(key, "cooldown_ms")) {
+            cfg->wake_cooldown_ms = VOLLY_CLAMP((int)strtol(val, NULL, 10), 500, 10000);
+        } else if (volly_str_eq(key, "auto_stop") || volly_str_eq(key, "auto_stop_enabled")) {
+            cfg->auto_stop_enabled = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "auto_stop_silence_ms")) {
+            cfg->auto_stop_silence_ms = VOLLY_CLAMP((int)strtol(val, NULL, 10), 400, 15000);
+        } else if (volly_str_eq(key, "auto_stop_max_wait_ms")) {
+            cfg->auto_stop_max_wait_ms = VOLLY_CLAMP((int)strtol(val, NULL, 10), 1500, 30000);
+        } else if (volly_str_eq(key, "auto_stop_on_toggle")) {
+            cfg->auto_stop_on_toggle = volly_str_ieq(val, "true");
+        }
+    }
+
+    if (volly_str_eq(section, "commands")) {
+        if (volly_str_eq(key, "enabled")) {
+            cfg->commands_enabled = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "trailing_send")) {
+            cfg->commands_trailing_send = volly_str_ieq(val, "true");
+        }
+    }
+
+    if (volly_str_eq(section, "snippets")) {
+        char *raw_key  = unquote_string(key);
+        char *norm_key = normalize_trigger(raw_key);
+        char *expanded = unquote_string(val);
+        free(raw_key);
+        if (norm_key && *norm_key && expanded && *expanded) {
+            volly_map_set(&cfg->snippets, norm_key, expanded);
+        } else {
+            free(expanded);
+        }
+        free(norm_key);
+    }
+}
+
+void volly_config_clear(VollyConfig *cfg) {
+    if (!cfg) return;
+    for (size_t i = 0; i < VOLLY_MAX_CUSTOM_COLORS; i++) {
+        free(cfg->custom_colors[i]);
+        cfg->custom_colors[i] = NULL;
+    }
+    cfg->custom_color_count = 0;
+    free(cfg->llm_url);            cfg->llm_url = NULL;
+    free(cfg->llm_model);          cfg->llm_model = NULL;
+    free(cfg->llm_gguf_path);      cfg->llm_gguf_path = NULL;
+    free(cfg->asr_model);          cfg->asr_model = NULL;
+    free(cfg->preview_model);      cfg->preview_model = NULL;
+    free(cfg->preview_language);   cfg->preview_language = NULL;
+    free(cfg->primary_language);   cfg->primary_language = NULL;
+    free(cfg->secondary_language); cfg->secondary_language = NULL;
+    free(cfg->wake_model);         cfg->wake_model = NULL;
+    volly_map_clear(&cfg->named_themes);
+    volly_map_clear(&cfg->lang_themes);
+    volly_vec_clear(&cfg->vocabulary);
+    volly_map_clear(&cfg->snippets);
+}
+
+void volly_config_load(
+    VollyConfig *cfg,
+    const char  *config_path,
+    const char  *position_override,
+    const char  *palette_override
+) {
+    volly_config_clear(cfg);
+    *cfg = (VollyConfig){
+        .position               = VOLLY_POS_BOTTOM_CENTER,
+        .palette                = VOLLY_PAL_GEMINI,
+        .cleanup_mode           = VOLLY_CLEANUP_FAITHFUL,
+        .preview_expressive     = VOLLY_EXPR_CHAR,
+        .glow_intensity         = 1.0,
+        .edge_margin_px         = 26,
+        .side_margin_px         = 28,
+        .auto_hide_secs         = 4.0,
+        .double_tap_ms          = 420,
+        .app_aware              = true,
+        .llm_url                = volly_strdup(VOLLY_DEFAULT_LLM_URL),
+        .llm_model              = volly_strdup(VOLLY_DEFAULT_LLM_MODEL),
+        .llm_gguf_path          = NULL,
+        .llm_timeout_ms         = 15000,
+        .llm_n_ctx              = 1536,
+        .llm_gpu_layers         = 99,
+        .llm_threads            = 0,
+        .llm_use_gpu            = true,
+        .llm_on_demand_loading  = false,
+        .llm_disable_thinking   = true,
+        .audio_noise_gate_db    = -32.0,
+        .audio_ceiling_db       = -8.0,
+        .audio_gain             = 1.0,
+        .asr_model              = volly_strdup("large-v3-turbo"),
+        .asr_max_duration_secs  = 600,
+        .asr_threads            = 0,
+        .asr_use_gpu            = true,
+        .asr_on_demand_loading  = false,
+        .asr_restore_clipboard  = true,
+        .preview_enabled        = true,
+        .preview_model          = volly_strdup(VOLLY_DEFAULT_PREVIEW_MODEL),
+        .preview_language       = volly_strdup("auto"),
+        .preview_interval_ms    = 550,
+        .preview_threads        = 0,
+        .preview_use_gpu        = true,
+        .primary_language       = volly_strdup("en"),
+        .secondary_language     = volly_strdup("tr"),
+        .history_ram_limit      = 20,
+        .history_disk_enabled   = false,
+        .history_disk_limit     = 100,
+        .wake_enabled           = false,
+        .wake_model             = volly_strdup("hey_volly"),
+        .wake_threshold         = 0.60,
+        .wake_cooldown_ms       = 2000,
+        .auto_stop_enabled      = true,
+        .auto_stop_silence_ms   = 3200,
+        .auto_stop_max_wait_ms  = 8000,
+        .auto_stop_on_toggle    = false,
+        .commands_enabled       = false,
+        .commands_trailing_send = true,
+    };
+    volly_map_init(&cfg->named_themes, named_theme_free);
+    volly_map_init(&cfg->lang_themes, free);
+    volly_vec_init(&cfg->vocabulary, free);
+    volly_map_init(&cfg->snippets, free);
+
+    volly_position_parse(VOLLY_DEFAULT_POSITION, &cfg->position);
+    volly_palette_parse(VOLLY_DEFAULT_PALETTE, &cfg->palette);
+
+    char *contents = config_path ? volly_fs_read_file(config_path, NULL) : NULL;
+    if (contents) {
+        char section[64] = "";
+        char *cursor = contents;
+        while (cursor && *cursor) {
+            char *nl = strchr(cursor, '\n');
+            if (nl) *nl = '\0';
+            char *line = strip_comment_and_trim(cursor);
+            cursor = nl ? (nl + 1) : NULL;
+
+            if (*line == '\0') continue;
+            if (line[0] == '[') {
+                char *end = strchr(line, ']');
+                if (end) {
+                    *end = '\0';
+                    volly_strlcpy(section, volly_str_trim_inplace(line + 1), sizeof(section));
+                }
+                continue;
+            }
+
+            bool in_q = false;
+            char qch = '\0';
+            char *eq = NULL;
+            for (char *p = line; *p; p++) {
+                if (!in_q && (*p == '"' || *p == '\'')) {
+                    in_q = true;
+                    qch = *p;
+                } else if (in_q && *p == qch && (p == line || p[-1] != '\\')) {
+                    in_q = false;
+                } else if (!in_q && *p == '=') {
+                    eq = p;
+                    break;
+                }
+            }
+            if (!eq) continue;
+            *eq = '\0';
+            char *key = volly_str_trim_inplace(line);
+            char *val = volly_str_trim_inplace(eq + 1);
+            apply_kv(cfg, section, key, val);
+        }
+        free(contents);
+    }
+
+    /* Environment overrides */
+    const char *env_pos = volly_env("VOLLY_POSITION");
+    if (env_pos && *env_pos) volly_position_parse(env_pos, &cfg->position);
+
+    const char *env_pal = volly_env("VOLLY_PALETTE");
+    if (env_pal && *env_pal) volly_palette_parse(env_pal, &cfg->palette);
+
+    const char *env_mode = volly_env("VOLLY_CLEANUP_MODE");
+    if (env_mode && *env_mode) volly_cleanup_mode_parse(env_mode, &cfg->cleanup_mode);
+
+    const char *env_url = volly_env("VOLLY_OLLAMA_URL");
+    if (env_url && *env_url) {
+        free(cfg->llm_url);
+        cfg->llm_url = volly_strdup(env_url);
+    }
+
+    const char *env_model = volly_env("VOLLY_OLLAMA_MODEL");
+    if (env_model && *env_model) {
+        free(cfg->llm_model);
+        cfg->llm_model = volly_strdup(env_model);
+    }
+
+    const char *env_gguf = volly_env("VOLLY_LLM_GGUF");
+    if (env_gguf && *env_gguf) {
+        free(cfg->llm_gguf_path);
+        cfg->llm_gguf_path = volly_strdup(env_gguf);
+    }
+
+    const char *env_dt = volly_env("VOLLY_DOUBLE_TAP_MS");
+    if (env_dt && *env_dt) {
+        cfg->double_tap_ms = VOLLY_CLAMP((int)strtol(env_dt, NULL, 10), 150, 900);
+    }
+
+    const char *env_prev_model = volly_env("VOLLY_PREVIEW_MODEL");
+    if (env_prev_model && *env_prev_model) {
+        free(cfg->preview_model);
+        cfg->preview_model = volly_strdup(env_prev_model);
+    }
+
+    const char *env_prev_en = volly_env("VOLLY_PREVIEW_ENABLED");
+    if (env_prev_en && *env_prev_en) {
+        cfg->preview_enabled = (volly_str_ieq(env_prev_en, "true") || volly_str_eq(env_prev_en, "1"));
+    }
+
+    const char *env_gate = volly_env("VOLLY_NOISE_GATE_DB");
+    if (env_gate && *env_gate) {
+        cfg->audio_noise_gate_db = VOLLY_CLAMP(volly_parse_double_c(env_gate), -70.0, -10.0);
+    }
+
+    if (position_override) volly_position_parse(position_override, &cfg->position);
+    if (palette_override)  volly_palette_parse(palette_override, &cfg->palette);
+}

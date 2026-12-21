@@ -33,9 +33,15 @@ double_tap_ms = 420
 # custom_colors = ["#4285f4", "#9b72cb", "#2dd4bf"]
 
 [llm]
-# Local or remote OpenAI-compatible chat completions endpoint
+# Local or remote OpenAI-compatible chat completions endpoint (used when LLM_BACKEND=openai)
 url = "http://127.0.0.1:11434/v1/chat/completions"
 model = "gemma4:e2b"
+# Built-in llama.cpp options (used when built with LLM_BACKEND=llamacpp — auto-reuses Ollama GGUF without mmproj!):
+# gguf_path = "/path/to/gemma4-e2b.gguf"
+n_ctx = 1536
+gpu_layers = 99
+use_gpu = true
+on_demand_loading = false
 # Cleanup strictness:
 #   "faithful" (default — strict copy-editor, never translates or paraphrases)
 #   "minimal"  (punctuation & capitalization only)

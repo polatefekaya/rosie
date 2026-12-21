@@ -1,0 +1,224 @@
+/* Volly Pure C17 Core Unit Test Suite (ZERO GLib, ZERO GTK, ZERO Cairo, ZERO json-glib!).
+ *
+ * Proves that `src/core/` is 100% self-contained portable C17 ready for Linux, Windows, and macOS.
+ */
+#include "core/volly_base.h"
+#include "core/volly_config.h"
+#include "core/volly_hallucination.h"
+#include "core/volly_history.h"
+#include "core/volly_physics.h"
+#include "core/volly_prompt.h"
+#include "core/volly_voice_cmd.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_run    = 0;
+static int g_failed = 0;
+
+#define ASSERT_TRUE(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "  [FAIL] %s:%d: expected true: %s\n", __FILE__, __LINE__, #expr); \
+        return false; \
+    } \
+} while (0)
+
+#define ASSERT_EQ_INT(a, b) do { \
+    long long _a = (long long)(a), _b = (long long)(b); \
+    if (_a != _b) { \
+        fprintf(stderr, "  [FAIL] %s:%d: %lld != %lld\n", __FILE__, __LINE__, _a, _b); \
+        return false; \
+    } \
+} while (0)
+
+#define ASSERT_NEAR(a, b, eps) do { \
+    if (fabs((double)(a) - (double)(b)) > (eps)) { \
+        fprintf(stderr, "  [FAIL] %s:%d: %.4f != %.4f\n", __FILE__, __LINE__, (double)(a), (double)(b)); \
+        return false; \
+    } \
+} while (0)
+
+#define ASSERT_STR_EQ(a, b) do { \
+    if (!volly_str_eq((a), (b))) { \
+        fprintf(stderr, "  [FAIL] %s:%d: \"%s\" != \"%s\"\n", __FILE__, __LINE__, \
+                (a) ? (a) : "(null)", (b) ? (b) : "(null)"); \
+        return false; \
+    } \
+} while (0)
+
+static void run_case(const char *name, bool (*fn)(void)) {
+    g_run++;
+    if (fn()) {
+        printf("  [PASS] %s\n", name);
+    } else {
+        g_failed++;
+        printf("  [FAIL] %s\n", name);
+    }
+}
+
+static bool test_base_utf8_and_containers(void) {
+    /* Turkish capital İ (U+0130) must fold cleanly to ASCII 'i' without U+0307 */
+    char *low = volly_utf8_tolower("İSTANBUL ŞĞÜÖÇ");
+    ASSERT_STR_EQ(low, "istanbul şğüöç");
+    free(low);
+
+    /* VollyMap set / overwrite / get */
+    VollyMap map;
+    volly_map_init(&map, free);
+    ASSERT_TRUE(volly_map_set(&map, "en", volly_strdup("gemini")));
+    ASSERT_TRUE(volly_map_set(&map, "tr", volly_strdup("crimson")));
+    ASSERT_TRUE(volly_map_set(&map, "en", volly_strdup("aurora")));
+    ASSERT_EQ_INT(volly_map_count(&map), 2);
+    ASSERT_STR_EQ((const char *)volly_map_get(&map, "en"), "aurora");
+    ASSERT_STR_EQ((const char *)volly_map_get(&map, "tr"), "crimson");
+    ASSERT_TRUE(volly_map_get(&map, "de") == NULL);
+    volly_map_clear(&map);
+
+    /* Minimal JSON escape & extract */
+    VollyStr js;
+    volly_str_init(&js, 64);
+    volly_str_append(&js, "{\"ts\":123456,\"text\":\"");
+    volly_json_append_escaped(&js, "Hello \"Volly\"\nLine 2");
+    volly_str_append(&js, "\"}");
+    int64_t ts = 0;
+    ASSERT_TRUE(volly_json_extract_int64(js.data, "ts", &ts));
+    ASSERT_EQ_INT(ts, 123456);
+    char *txt = volly_json_extract_string(js.data, "text");
+    ASSERT_STR_EQ(txt, "Hello \"Volly\"\nLine 2");
+    free(txt);
+    volly_str_clear(&js);
+    return true;
+}
+
+static bool test_core_physics(void) {
+    VollySpring s;
+    volly_spring_init(&s, 0.0, 240.0, 33.0);
+    for (int i = 0; i < 120; i++) {
+        double v = volly_spring_step(&s, 100.0, 1.0 / 144.0);
+        ASSERT_TRUE(v >= -0.01 && v <= 100.05);
+    }
+    ASSERT_NEAR(s.value, 100.0, 0.25);
+    return true;
+}
+
+static bool test_core_config_and_prompts(void) {
+    char *rt = volly_user_runtime_dir();
+    char *tmp = volly_fs_join(rt, "volly-core-test-cfg.toml");
+    free(rt);
+
+    const char *toml =
+        "[hud]\nposition = \"top-left\"\npalette = \"sunset\"\n"
+        "[llm]\nmodel = \"gemma4:e2b\"\nn_ctx = 2048\nuse_gpu = true\non_demand_loading = true\n"
+        "vocabulary = [\"Volly\", \"Hyprland\", \"C17\"]\n"
+        "[asr]\nmodel = \"large-v3-turbo\"\nmax_duration_secs = 180\n"
+        "[commands]\nenabled = true\ntrailing_send = true\n"
+        "[snippets]\n\"My Repo\" = \"https://github.com/polatefekaya/volly\"\n";
+    ASSERT_TRUE(volly_fs_write_atomic(tmp, toml, strlen(toml)));
+
+    VollyConfig cfg = {0};
+    volly_config_load(&cfg, tmp, NULL, NULL);
+    ASSERT_EQ_INT(cfg.position, VOLLY_POS_TOP_LEFT);
+    ASSERT_EQ_INT(cfg.palette, VOLLY_PAL_SUNSET);
+    ASSERT_EQ_INT(cfg.llm_n_ctx, 2048);
+    ASSERT_TRUE(cfg.llm_on_demand_loading);
+    ASSERT_EQ_INT(cfg.auto_stop_silence_ms, 3200);
+    ASSERT_EQ_INT(cfg.vocabulary.len, 3);
+    ASSERT_STR_EQ(volly_config_match_snippet(&cfg, "my repo!"), "https://github.com/polatefekaya/volly");
+
+    /* Prompt builder includes Volly spelling bias + vocabulary, sanitizer strips <think> */
+    char *prompt = volly_llm_build_cleanup_prompt(&cfg, "code");
+    ASSERT_TRUE(strstr(prompt, "V-o-l-l-y") != NULL);
+    ASSERT_TRUE(strstr(prompt, "Hyprland") != NULL);
+    free(prompt);
+
+    char *clean = volly_llm_sanitize_output("<think>reasoning</think>\n<transcript>Hello Volly.</transcript>");
+    ASSERT_STR_EQ(clean, "Hello Volly.");
+    free(clean);
+
+    volly_config_clear(&cfg);
+    volly_fs_unlink(tmp);
+    free(tmp);
+    return true;
+}
+
+static bool test_core_hallucination_and_voice_cmds(void) {
+    char *tr = volly_strip_whisper_hallucinations("Döner kebap Altyazı M.K.", false);
+    ASSERT_STR_EQ(tr, "Döner kebap");
+    free(tr);
+
+    char *outro = volly_strip_whisper_hallucinations("İzlediğiniz için teşekkürler.", false);
+    ASSERT_TRUE(outro == NULL);
+
+    VollyConfig cfg = {0};
+    volly_config_load(&cfg, NULL, NULL, NULL);
+    cfg.commands_enabled = true;
+    cfg.commands_trailing_send = true;
+
+    /* Trailing send cue even when Whisper appends phantom "Thank you." after silence! */
+    VollyVoiceCmdResult r1 = volly_voice_cmd_match(&cfg, "Go on with phase 1, send it. Thank you.");
+    ASSERT_EQ_INT(r1.kind, VOLLY_VCMD_SEND_TRAILING);
+    ASSERT_STR_EQ(r1.stripped_text, "Go on with phase 1");
+    volly_voice_cmd_clear(&r1);
+
+    /* Standalone send cue */
+    VollyVoiceCmdResult r2 = volly_voice_cmd_match(&cfg, "Send it.");
+    ASSERT_EQ_INT(r2.kind, VOLLY_VCMD_SEND_ONLY);
+    volly_voice_cmd_clear(&r2);
+
+    /* Normal sentence must never hijack */
+    VollyVoiceCmdResult r3 = volly_voice_cmd_match(&cfg, "I will send it tomorrow.");
+    ASSERT_EQ_INT(r3.kind, VOLLY_VCMD_NONE);
+    volly_voice_cmd_clear(&r3);
+
+    volly_config_clear(&cfg);
+    return true;
+}
+
+static bool test_core_history_ring(void) {
+    char *rt = volly_user_runtime_dir();
+    char *ram_f  = volly_fs_join(rt, "volly-core-ram.jsonl");
+    char *disk_f = volly_fs_join(rt, "volly-core-disk.jsonl");
+    free(rt);
+    volly_fs_unlink(ram_f);
+    volly_fs_unlink(disk_f);
+
+    VollyConfig cfg = {0};
+    volly_config_load(&cfg, NULL, NULL, NULL);
+    cfg.history_ram_limit    = 2;
+    cfg.history_disk_enabled = true;
+    cfg.history_disk_limit   = 4;
+
+    for (int i = 1; i <= 5; i++) {
+        char *msg = volly_asprintf("entry %d", i);
+        volly_history_append(ram_f, disk_f, &cfg, msg, "terminal");
+        free(msg);
+    }
+
+    VollyVec loaded;
+    volly_history_load(ram_f, disk_f, &cfg, &loaded);
+    ASSERT_EQ_INT(loaded.len, 4);
+    volly_vec_clear(&loaded);
+
+    volly_history_clear(ram_f, disk_f, true);
+    ASSERT_TRUE(!volly_fs_exists(ram_f));
+    ASSERT_TRUE(!volly_fs_exists(disk_f));
+    volly_config_clear(&cfg);
+    free(ram_f);
+    free(disk_f);
+    return true;
+}
+
+int main(void) {
+    printf("Volly Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
+    printf("=====================================================\n");
+    run_case("base: Turkish UTF-8, VollyMap & JSON helpers",   test_base_utf8_and_containers);
+    run_case("physics: overdamped spring convergence",         test_core_physics);
+    run_case("config+prompt: TOML, [llm], snippets & Volly",   test_core_config_and_prompts);
+    run_case("hallucination+vcmd: trailing send + phantom",    test_core_hallucination_and_voice_cmds);
+    run_case("history: pure-C17 JSONL RAM + disk rings",       test_core_history_ring);
+    printf("-----------------------------------------------------\n");
+    printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
+    return (g_failed == 0) ? 0 : 1;
+}

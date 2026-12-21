@@ -93,7 +93,8 @@ static gpointer restore_clipboard_thread(gpointer data) {
 }
 
 void vox_deliver_send_return(void) {
-    g_usleep(80000);
+    /* 180 ms settle ensures terminal bracketed-paste debounce never swallows Return after Ctrl+Shift+V. */
+    g_usleep(180000);
     const char *const kRet[] = {"wtype", "-k", "Return", NULL};
     g_spawn_sync(
         NULL, (char **)kRet, NULL,

@@ -30,7 +30,7 @@ done
 
 detect_distro_cmd() {
     if command -v pacman >/dev/null 2>&1; then
-        echo "sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl pipewire whisper-cpp ggml-vulkan onnxruntime-cpu wtype wl-clipboard"
+        echo "sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl pipewire whisper-cpp llama-cpp ggml-vulkan onnxruntime-cpu wtype wl-clipboard"
     elif command -v dnf >/dev/null 2>&1; then
         echo "sudo dnf install -y gcc make pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel json-glib-devel libcurl-devel pipewire-devel wtype wl-clipboard"
     elif command -v apt-get >/dev/null 2>&1; then
@@ -45,7 +45,11 @@ detect_distro_cmd() {
 check_deps() {
     local missing=()
     local pkgs=(gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0)
-    if [[ ! " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=none" ]]; then
+    if [[ " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=llamacpp" ]]; then
+        if ! pkg-config --exists llama 2>/dev/null && [[ ! -f /usr/include/llama.h ]]; then
+            missing+=(llama-cpp)
+        fi
+    elif [[ ! " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=none" ]]; then
         pkgs+=(libcurl)
     fi
     if [[ " ${MAKE_ARGS[*]} " =~ "AUDIO_BACKEND=pulse" ]]; then

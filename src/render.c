@@ -98,22 +98,21 @@ void vox_render_resolve_palette_for_lang(
     const char      *lang,
     VoxRgb           out[3]
 ) {
-    if (cfg && lang && *lang && cfg->lang_themes) {
-        g_autofree char *lkey = g_utf8_strdown(lang, -1);
-        const char *tname = (const char *)g_hash_table_lookup(cfg->lang_themes, lkey);
+    if (cfg && lang && *lang && volly_map_count(&cfg->lang_themes) > 0) {
+        char *lkey = volly_utf8_tolower(lang);
+        const char *tname = (const char *)volly_map_get(&cfg->lang_themes, lkey);
+        free(lkey);
         if (tname && *tname) {
             /* 1. User-defined reusable theme from [themes] */
-            if (cfg->named_themes) {
-                const VoxNamedTheme *nt = (const VoxNamedTheme *)g_hash_table_lookup(cfg->named_themes, tname);
-                if (nt && nt->count > 0) {
-                    for (size_t i = 0; i < 3; i++) {
-                        const char *hex = nt->colors[i < nt->count ? i : nt->count - 1];
-                        if (!vox_rgb_parse_hex(hex, &out[i])) {
-                            out[i] = (VoxRgb){0.24, 0.52, 1.0};
-                        }
+            const VoxNamedTheme *nt = (const VoxNamedTheme *)volly_map_get(&cfg->named_themes, tname);
+            if (nt && nt->count > 0) {
+                for (size_t i = 0; i < 3; i++) {
+                    const char *hex = nt->colors[i < nt->count ? i : nt->count - 1];
+                    if (!vox_rgb_parse_hex(hex, &out[i])) {
+                        out[i] = (VoxRgb){0.24, 0.52, 1.0};
                     }
-                    return;
                 }
+                return;
             }
             /* 2. Built-in palette name ("gemini", "aurora", "sunset", "matugen", "custom") */
             VoxPalette pal = VOX_PAL_GEMINI;

@@ -1359,6 +1359,9 @@ int vox_hud_run(const VoxHudOptions *opts) {
         h.wake = NULL;
         h.wake_running = false;
     }
+    if (vox_llm_backend()->unload) {
+        vox_llm_backend()->unload();
+    }
     vox_caption_free(h.caption);
     h.caption = NULL;
     if (h.audio_reconnect_id) g_source_remove(h.audio_reconnect_id);
