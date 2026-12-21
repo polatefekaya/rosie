@@ -1,10 +1,10 @@
-/* Native GTK4 + gtk4-layer-shell frosted-obsidian History Picker UI for voxglow.
+/* Native GTK4 + gtk4-layer-shell frosted-obsidian History Picker UI for volly.
  *
- * Replaces external dmenu/rofi/fuzzel popups with voxglow's own borderless dark-glass
+ * Replaces external dmenu/rofi/fuzzel popups with volly's own borderless dark-glass
  * aesthetic + 3-color ambient glow, working identically across Hyprland, Sway, and Niri.
  */
-#ifndef VOXGLOW_PICKER_H
-#define VOXGLOW_PICKER_H
+#ifndef VOLLY_PICKER_H
+#define VOLLY_PICKER_H
 
 #include "config.h"
 #include "state.h"
@@ -22,4 +22,4 @@ char *vox_picker_select(
     bool            *copy_only_out
 );
 
-#endif /* VOXGLOW_PICKER_H */
+#endif /* VOLLY_PICKER_H */

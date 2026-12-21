@@ -1,6 +1,6 @@
-/* Non-GUI CLI subcommands compiled into the single voxglow binary. */
-#ifndef VOXGLOW_COMMANDS_H
-#define VOXGLOW_COMMANDS_H
+/* Non-GUI CLI subcommands compiled into the single volly binary. */
+#ifndef VOLLY_COMMANDS_H
+#define VOLLY_COMMANDS_H
 
 /* Read raw transcript from stdin, handle pause buffer, Voice Edit, snippets, or faithful LLM cleanup. */
 int vox_cmd_postprocess(const char *config_path);
@@ -26,7 +26,7 @@ int vox_cmd_history(const char *config_path, const char *action, const char *arg
 /* Run full system diagnostics (backends, GPU/Vulkan, ASR, LLM latency, Wayland tools). */
 int vox_cmd_doctor(const char *config_path);
 
-/* Create a starter ~/.config/voxglow/config.toml if missing and print compositor setup hints. */
+/* Create a starter ~/.config/volly/config.toml if missing and print compositor setup hints. */
 int vox_cmd_init(const char *config_path);
 
-#endif /* VOXGLOW_COMMANDS_H */
+#endif /* VOLLY_COMMANDS_H */

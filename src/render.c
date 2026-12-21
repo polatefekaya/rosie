@@ -1,4 +1,4 @@
-/* Pure Cairo implementation of voxglow's flowing 3-color ambient glow and HUD visuals. */
+/* Pure Cairo implementation of volly's flowing 3-color ambient glow and HUD visuals. */
 #include "render.h"
 
 #include <glib.h>
@@ -207,7 +207,7 @@ static void paint_dark_scrim(
 
 void vox_render_ambient_glow(
     cairo_t            *cr,
-    const VoxGlowFrame *f,
+    const VollyFrame *f,
     const VoxConfig    *cfg,
     const VoxTheme     *theme
 ) {

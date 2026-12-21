@@ -1,4 +1,4 @@
-/* Minimalist, leak-free TOML configuration reader for voxglow. */
+/* Minimalist, leak-free TOML configuration reader for volly. */
 #include "config.h"
 
 #include <ctype.h>
@@ -6,20 +6,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef VOXGLOW_DEFAULT_POSITION
-#define VOXGLOW_DEFAULT_POSITION "bottom-center"
+#ifndef VOLLY_DEFAULT_POSITION
+#define VOLLY_DEFAULT_POSITION "bottom-center"
 #endif
-#ifndef VOXGLOW_DEFAULT_PALETTE
-#define VOXGLOW_DEFAULT_PALETTE "gemini"
+#ifndef VOLLY_DEFAULT_PALETTE
+#define VOLLY_DEFAULT_PALETTE "gemini"
 #endif
-#ifndef VOXGLOW_DEFAULT_LLM_URL
-#define VOXGLOW_DEFAULT_LLM_URL "http://127.0.0.1:11434/v1/chat/completions"
+#ifndef VOLLY_DEFAULT_LLM_URL
+#define VOLLY_DEFAULT_LLM_URL "http://127.0.0.1:11434/v1/chat/completions"
 #endif
-#ifndef VOXGLOW_DEFAULT_LLM_MODEL
-#define VOXGLOW_DEFAULT_LLM_MODEL "gemma4:e2b"
+#ifndef VOLLY_DEFAULT_LLM_MODEL
+#define VOLLY_DEFAULT_LLM_MODEL "gemma4:e2b"
 #endif
-#ifndef VOXGLOW_DEFAULT_PREVIEW_MODEL
-#define VOXGLOW_DEFAULT_PREVIEW_MODEL "small"
+#ifndef VOLLY_DEFAULT_PREVIEW_MODEL
+#define VOLLY_DEFAULT_PREVIEW_MODEL "small"
 #endif
 
 static const char *const kPositionNames[] = {
@@ -125,9 +125,9 @@ const char *vox_expressive_name(VoxExpressiveMode mode) {
 }
 
 char *vox_config_default_path(void) {
-    const char *env = g_getenv("VOXGLOW_CONFIG");
+    const char *env = g_getenv("VOLLY_CONFIG");
     if (env && *env) return g_strdup(env);
-    return g_build_filename(g_get_user_config_dir(), "voxglow", "config.toml", NULL);
+    return g_build_filename(g_get_user_config_dir(), "volly", "config.toml", NULL);
 }
 
 /* Strip inline # comments outside double/single quotes and trim whitespace in-place. */
@@ -427,15 +427,15 @@ void vox_config_load(
         .auto_hide_secs       = 4.0,
         .double_tap_ms        = 420,
         .app_aware            = true,
-        .llm_url              = g_strdup(VOXGLOW_DEFAULT_LLM_URL),
-        .llm_model            = g_strdup(VOXGLOW_DEFAULT_LLM_MODEL),
+        .llm_url              = g_strdup(VOLLY_DEFAULT_LLM_URL),
+        .llm_model            = g_strdup(VOLLY_DEFAULT_LLM_MODEL),
         .llm_timeout_ms       = 15000,
         .llm_disable_thinking = true,
         .audio_noise_gate_db  = -32.0,
         .audio_ceiling_db     = -8.0,
         .audio_gain           = 1.0,
         .preview_enabled      = true,
-        .preview_model        = g_strdup(VOXGLOW_DEFAULT_PREVIEW_MODEL),
+        .preview_model        = g_strdup(VOLLY_DEFAULT_PREVIEW_MODEL),
         .preview_language     = g_strdup("auto"),
         .preview_interval_ms  = 550,
         .preview_threads      = 0,
@@ -450,8 +450,8 @@ void vox_config_load(
         .vocabulary           = g_ptr_array_new_with_free_func(g_free),
         .snippets             = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),
     };
-    vox_position_parse(VOXGLOW_DEFAULT_POSITION, &cfg->position);
-    vox_palette_parse(VOXGLOW_DEFAULT_PALETTE, &cfg->palette);
+    vox_position_parse(VOLLY_DEFAULT_POSITION, &cfg->position);
+    vox_palette_parse(VOLLY_DEFAULT_PALETTE, &cfg->palette);
 
     g_autofree char *contents = NULL;
     if (config_path && g_file_get_contents(config_path, &contents, NULL, NULL)) {
@@ -494,45 +494,45 @@ void vox_config_load(
     }
 
     /* Environment overrides */
-    const char *env_pos = g_getenv("VOXGLOW_POSITION");
+    const char *env_pos = g_getenv("VOLLY_POSITION");
     if (env_pos && *env_pos) vox_position_parse(env_pos, &cfg->position);
 
-    const char *env_pal = g_getenv("VOXGLOW_PALETTE");
+    const char *env_pal = g_getenv("VOLLY_PALETTE");
     if (env_pal && *env_pal) vox_palette_parse(env_pal, &cfg->palette);
 
-    const char *env_mode = g_getenv("VOXGLOW_CLEANUP_MODE");
+    const char *env_mode = g_getenv("VOLLY_CLEANUP_MODE");
     if (env_mode && *env_mode) vox_cleanup_mode_parse(env_mode, &cfg->cleanup_mode);
 
-    const char *env_url = g_getenv("VOXGLOW_OLLAMA_URL");
+    const char *env_url = g_getenv("VOLLY_OLLAMA_URL");
     if (env_url && *env_url) {
         g_free(cfg->llm_url);
         cfg->llm_url = g_strdup(env_url);
     }
 
-    const char *env_model = g_getenv("VOXGLOW_OLLAMA_MODEL");
+    const char *env_model = g_getenv("VOLLY_OLLAMA_MODEL");
     if (env_model && *env_model) {
         g_free(cfg->llm_model);
         cfg->llm_model = g_strdup(env_model);
     }
 
-    const char *env_dt = g_getenv("VOXGLOW_DOUBLE_TAP_MS");
+    const char *env_dt = g_getenv("VOLLY_DOUBLE_TAP_MS");
     if (env_dt && *env_dt) {
         cfg->double_tap_ms = CLAMP((int)strtol(env_dt, NULL, 10), 150, 900);
     }
 
-    const char *env_prev_model = g_getenv("VOXGLOW_PREVIEW_MODEL");
+    const char *env_prev_model = g_getenv("VOLLY_PREVIEW_MODEL");
     if (env_prev_model && *env_prev_model) {
         g_free(cfg->preview_model);
         cfg->preview_model = g_strdup(env_prev_model);
     }
 
-    const char *env_prev_en = g_getenv("VOXGLOW_PREVIEW_ENABLED");
+    const char *env_prev_en = g_getenv("VOLLY_PREVIEW_ENABLED");
     if (env_prev_en && *env_prev_en) {
         cfg->preview_enabled = (g_ascii_strcasecmp(env_prev_en, "true") == 0 ||
                                 strcmp(env_prev_en, "1") == 0);
     }
 
-    const char *env_gate = g_getenv("VOXGLOW_NOISE_GATE_DB");
+    const char *env_gate = g_getenv("VOLLY_NOISE_GATE_DB");
     if (env_gate && *env_gate) {
         cfg->audio_noise_gate_db = CLAMP(g_ascii_strtod(env_gate, NULL), -70.0, -10.0);
     }

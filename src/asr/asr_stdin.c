@@ -1,6 +1,6 @@
 /* Generic state-file ASR backend (selected when ASR_BACKEND=stdin in build.conf).
  *
- * Allows any custom speech-to-text script or external daemon to drive the voxglow HUD
+ * Allows any custom speech-to-text script or external daemon to drive the volly HUD
  * simply by writing "recording", "transcribing", or "idle" to $XDG_RUNTIME_DIR/voxtype/state
  * without installing Voxtype at all.
  */

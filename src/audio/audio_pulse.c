@@ -46,7 +46,7 @@ static VoxAudioStream *pulse_start(VoxAudioSampleCb cb, void *userdata) {
 
     int err = 0;
     pa_simple *pa = pa_simple_new(
-        NULL, "voxglow", PA_STREAM_RECORD, NULL, "live-preview", &spec, NULL, NULL, &err
+        NULL, "volly", PA_STREAM_RECORD, NULL, "live-preview", &spec, NULL, NULL, &err
     );
     if (!pa) return NULL;
 
@@ -55,7 +55,7 @@ static VoxAudioStream *pulse_start(VoxAudioSampleCb cb, void *userdata) {
     s->cb       = cb;
     s->userdata = userdata;
     atomic_init(&s->running, true);
-    s->thread   = g_thread_new("voxglow-pulse", pulse_reader_thread, s);
+    s->thread   = g_thread_new("volly-pulse", pulse_reader_thread, s);
     return s;
 }
 

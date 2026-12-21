@@ -1,10 +1,10 @@
 # Maintainer: polatefekaya <polatsfekaya@gmail.com>
-pkgname=voxglow-git
+pkgname=volly-git
 pkgver=r1.0
 pkgrel=1
 pkgdesc="Native C17 ambient-glow Wayland overlay HUD and local voice-dictation companion"
 arch=('x86_64' 'aarch64')
-url="https://github.com/polatefekaya/voxglow"
+url="https://github.com/polatefekaya/volly"
 license=('MIT')
 depends=('gtk4' 'gtk4-layer-shell' 'cairo' 'glib2' 'json-glib' 'curl' 'pipewire' 'whisper-cpp' 'wtype' 'wl-clipboard')
 makedepends=('git' 'gcc' 'make' 'pkgconf')
@@ -15,26 +15,26 @@ optdepends=(
     'matugen: dynamic Material 3 wallpaper colors'
     'swaync: route dictation notifications directly into the HUD'
 )
-provides=('voxglow')
-conflicts=('voxglow')
+provides=('volly')
+conflicts=('volly')
 source=("git+${url}.git")
 sha256sums=('SKIP')
 
 pkgver() {
-    cd "${srcdir}/voxglow"
+    cd "${srcdir}/volly"
     printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 build() {
-    cd "${srcdir}/voxglow"
+    cd "${srcdir}/volly"
     make -j"$(nproc)" PREFIX=/usr
 }
 
 package() {
-    cd "${srcdir}/voxglow"
-    install -Dm755 build/voxglow "${pkgdir}/usr/bin/voxglow"
-    sed 's|%h/.local/bin/voxglow|/usr/bin/voxglow|g' systemd/voxglow.service \
-        | install -Dm644 /dev/stdin "${pkgdir}/usr/lib/systemd/user/voxglow.service"
+    cd "${srcdir}/volly"
+    install -Dm755 build/volly "${pkgdir}/usr/bin/volly"
+    sed 's|%h/.local/bin/volly|/usr/bin/volly|g' systemd/volly.service \
+        | install -Dm644 /dev/stdin "${pkgdir}/usr/lib/systemd/user/volly.service"
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
     install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 }

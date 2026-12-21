@@ -1,4 +1,4 @@
-/* Native 144 Hz PangoCairo History Picker for voxglow — 1st-class companion to the HUD.
+/* Native 144 Hz PangoCairo History Picker for volly — 1st-class companion to the HUD.
  *
  * Design philosophy (zero nested cards, 100% unified with the voice pill):
  *  - Renders ONE single pure borderless smoked-obsidian search pill anchored to `cfg->position`,
@@ -816,7 +816,7 @@ static void on_draw_picker(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, g
     double enter = CLAMP(p->enter_spring.value, 0.0, 1.0);
 
     /* 1. Signature bezel-welded dark contrast veil + 3-color ambient glow */
-    VoxGlowFrame frame = {
+    VollyFrame frame = {
         .width          = (double)w,
         .height         = (double)h_px,
         .pill_w         = pw,
@@ -1129,7 +1129,7 @@ char *vox_picker_select(
     g_autofree char *colors_path = vox_theme_colors_path();
     vox_theme_load(&p.theme, colors_path);
 
-    p.app = gtk_application_new("io.github.voxglow.Picker", G_APPLICATION_NON_UNIQUE);
+    p.app = gtk_application_new("io.github.volly.Picker", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(p.app, "activate", G_CALLBACK(on_picker_activate), &p);
     g_application_run(G_APPLICATION(p.app), 0, NULL);
 

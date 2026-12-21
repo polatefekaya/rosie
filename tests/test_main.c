@@ -1,4 +1,4 @@
-/* voxglow — Native C17 Unit Test Suite (`make test`, built with ASan + UBSan).
+/* volly — Native C17 Unit Test Suite (`make test`, built with ASan + UBSan).
  *
  * Tests core logic headlessly (no Wayland compositor or Ollama server required):
  *  - physics.c : spring convergence, critically damped zero-overshoot, reset
@@ -96,7 +96,7 @@ static bool test_theme_and_matugen(void) {
     ASSERT_TRUE(!vox_rgb_parse_hex("#123", &rgb));
     ASSERT_TRUE(!vox_rgb_parse_hex("zzzzzz", &rgb));
 
-    g_autofree char *tmp_dir = g_dir_make_tmp("voxglow-test-theme-XXXXXX", NULL);
+    g_autofree char *tmp_dir = g_dir_make_tmp("volly-test-theme-XXXXXX", NULL);
     ASSERT_TRUE(tmp_dir != NULL);
     g_autofree char *conf = g_build_filename(tmp_dir, "colors.conf", NULL);
     const char *matugen =
@@ -121,7 +121,7 @@ static bool test_theme_and_matugen(void) {
 }
 
 static bool test_config_toml_and_snippets(void) {
-    g_autofree char *tmp_dir = g_dir_make_tmp("voxglow-test-cfg-XXXXXX", NULL);
+    g_autofree char *tmp_dir = g_dir_make_tmp("volly-test-cfg-XXXXXX", NULL);
     ASSERT_TRUE(tmp_dir != NULL);
     g_autofree char *toml_path = g_build_filename(tmp_dir, "config.toml", NULL);
 
@@ -200,7 +200,7 @@ static bool test_config_toml_and_snippets(void) {
 }
 
 static bool test_state_atomic_and_history_rings(void) {
-    g_autofree char *tmp_dir = g_dir_make_tmp("voxglow-test-state-XXXXXX", NULL);
+    g_autofree char *tmp_dir = g_dir_make_tmp("volly-test-state-XXXXXX", NULL);
     ASSERT_TRUE(tmp_dir != NULL);
 
     VoxPaths p = {0};
@@ -288,7 +288,7 @@ static bool test_caption_and_headless_render(void) {
     VoxTheme theme = {0};
     vox_theme_load(&theme, NULL);
 
-    VoxGlowFrame frame = {
+    VollyFrame frame = {
         .width          = 900.0,
         .height         = 320.0,
         .pill_w         = 286.0,
@@ -326,7 +326,7 @@ static bool test_caption_and_headless_render(void) {
 }
 
 int main(void) {
-    printf("voxglow C17 unit test suite\n");
+    printf("volly C17 unit test suite\n");
     printf("===========================\n");
     run_test("physics: overdamped spring convergence & reset",    test_physics_springs);
     run_test("theme: hex parser, Matugen load & borderless CSS", test_theme_and_matugen);

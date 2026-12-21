@@ -1,4 +1,4 @@
-# voxglow user configuration (~/.config/voxglow/config.toml)
+# volly user configuration (~/.config/volly/config.toml)
 # Changes to [hud] settings hot-reload automatically.
 
 [hud]
@@ -50,7 +50,7 @@ disable_thinking = true
 app_aware = true
 
 # Custom spelling/casing hints preserved during LLM cleanup (e.g. project names, people, jargon)
-vocabulary = ["voxglow", "Voxtype", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama", "C17"]
+vocabulary = ["volly", "Voxtype", "Hyprland", "Wayland", "CachyOS", "Matugen", "Ollama", "C17"]
 
 [audio]
 # Microphone noise gate & visual gain (calibrates BOTH waveform bars and live preview VAD)
@@ -100,7 +100,7 @@ tr = "crimson"
 [history]
 # RAM-only session history ($XDG_RUNTIME_DIR/voxtype/history.jsonl — wiped on reboot)
 ram_limit = 20
-# Optional persistent disk history (~/.local/share/voxglow/history.jsonl)
+# Optional persistent disk history (~/.local/share/volly/history.jsonl)
 # Set disk_enabled = true and pick any limit (e.g. 100 or 1000) to keep history across reboots.
 disk_enabled = false
 disk_limit = 100

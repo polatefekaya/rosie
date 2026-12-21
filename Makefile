@@ -1,10 +1,10 @@
-# voxglow — Native C17 Makefile
+# volly — Native C17 Makefile
 # Reads compile-time feature toggles from build.conf (overridable on CLI).
 
 -include build.conf
 
 CC      ?= gcc
-TARGET  := build/voxglow
+TARGET  := build/volly
 OBJDIR  := build/obj
 
 # Validate backend choices early with clear error messages
@@ -44,18 +44,18 @@ PKG_LIBS   := $(shell pkg-config --libs $(PKGS))
 BASE_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
                -Isrc $(PKG_CFLAGS) \
-               -DVOXGLOW_ASR_NAME=\"$(ASR_BACKEND)\" \
-               -DVOXGLOW_LLM_NAME=\"$(LLM_BACKEND)\" \
-               -DVOXGLOW_AUDIO_NAME=\"$(AUDIO_BACKEND)\" \
-               -DVOXGLOW_PREVIEW_NAME=\"$(PREVIEW_BACKEND)\" \
-               -DVOXGLOW_ENABLE_HYPRLAND=$(ENABLE_HYPRLAND) \
-               -DVOXGLOW_ENABLE_SWAY=$(ENABLE_SWAY) \
-               -DVOXGLOW_ENABLE_NIRI=$(ENABLE_NIRI) \
-               -DVOXGLOW_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
-               -DVOXGLOW_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
-               -DVOXGLOW_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
-               -DVOXGLOW_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
-               -DVOXGLOW_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
+               -DVOLLY_ASR_NAME=\"$(ASR_BACKEND)\" \
+               -DVOLLY_LLM_NAME=\"$(LLM_BACKEND)\" \
+               -DVOLLY_AUDIO_NAME=\"$(AUDIO_BACKEND)\" \
+               -DVOLLY_PREVIEW_NAME=\"$(PREVIEW_BACKEND)\" \
+               -DVOLLY_ENABLE_HYPRLAND=$(ENABLE_HYPRLAND) \
+               -DVOLLY_ENABLE_SWAY=$(ENABLE_SWAY) \
+               -DVOLLY_ENABLE_NIRI=$(ENABLE_NIRI) \
+               -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
+               -DVOLLY_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+               -DVOLLY_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
+               -DVOLLY_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+               -DVOLLY_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
 
 ifeq ($(BUILD_PROFILE),debug)
   CFLAGS  := $(BASE_CFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -99,17 +99,17 @@ $(OBJDIR)/%.o: src/%.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 install: $(TARGET)
-	install -Dm755 $(TARGET) $(PREFIX)/bin/voxglow
-	install -Dm644 systemd/voxglow.service $(HOME)/.config/systemd/user/voxglow.service
-	@echo "Installed voxglow to $(PREFIX)/bin/voxglow"
+	install -Dm755 $(TARGET) $(PREFIX)/bin/volly
+	install -Dm644 systemd/volly.service $(HOME)/.config/systemd/user/volly.service
+	@echo "Installed volly to $(PREFIX)/bin/volly"
 
 uninstall:
-	rm -f $(PREFIX)/bin/voxglow
+	rm -f $(PREFIX)/bin/volly
 
 clean:
 	rm -rf build
 
-TEST_BIN  := build/voxglow-tests
+TEST_BIN  := build/volly-tests
 TEST_SRCS := tests/test_main.c \
              src/config.c \
              src/state.c \
@@ -122,11 +122,11 @@ TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
                -Isrc $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(TEST_PKGS))) \
                -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-               -DVOXGLOW_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
-               -DVOXGLOW_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
-               -DVOXGLOW_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
-               -DVOXGLOW_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
-               -DVOXGLOW_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
+               -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
+               -DVOLLY_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+               -DVOLLY_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
+               -DVOLLY_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+               -DVOLLY_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
 TEST_LIBS := -fsanitize=address,undefined $(shell pkg-config --libs $(TEST_PKGS)) -lm
 
 test:

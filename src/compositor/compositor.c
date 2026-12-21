@@ -36,19 +36,19 @@ static const char *classify_profile(const char *app_class, const char *title) {
 }
 
 const char *vox_compositor_name(void) {
-#if VOXGLOW_ENABLE_HYPRLAND
+#if VOLLY_ENABLE_HYPRLAND
     if (g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return "hyprland";
 #endif
-#if VOXGLOW_ENABLE_SWAY
+#if VOLLY_ENABLE_SWAY
     if (g_getenv("SWAYSOCK")) return "sway";
 #endif
-#if VOXGLOW_ENABLE_NIRI
+#if VOLLY_ENABLE_NIRI
     if (g_getenv("NIRI_SOCKET")) return "niri";
 #endif
     return "wayland";
 }
 
-#if VOXGLOW_ENABLE_HYPRLAND
+#if VOLLY_ENABLE_HYPRLAND
 static bool query_hyprland(VoxWindowContext *ctx) {
     const char *argv[] = {"hyprctl", "activewindow", "-j", NULL};
     g_autofree char *out = NULL;
@@ -73,7 +73,7 @@ static bool query_hyprland(VoxWindowContext *ctx) {
 }
 #endif
 
-#if VOXGLOW_ENABLE_NIRI
+#if VOLLY_ENABLE_NIRI
 static bool query_niri(VoxWindowContext *ctx) {
     const char *argv[] = {"niri", "msg", "-j", "focused-window", NULL};
     g_autofree char *out = NULL;
@@ -100,13 +100,13 @@ static bool query_niri(VoxWindowContext *ctx) {
 
 void vox_compositor_query_active(VoxWindowContext *ctx) {
     *ctx = (VoxWindowContext){ .profile = "prose" };
-#if VOXGLOW_ENABLE_HYPRLAND
+#if VOLLY_ENABLE_HYPRLAND
     if (g_getenv("HYPRLAND_INSTANCE_SIGNATURE") && query_hyprland(ctx)) {
         ctx->profile = classify_profile(ctx->app_class, ctx->title);
         return;
     }
 #endif
-#if VOXGLOW_ENABLE_NIRI
+#if VOLLY_ENABLE_NIRI
     if (g_getenv("NIRI_SOCKET") && query_niri(ctx)) {
         ctx->profile = classify_profile(ctx->app_class, ctx->title);
         return;
@@ -122,7 +122,7 @@ void vox_compositor_clear(VoxWindowContext *ctx) {
 }
 
 void vox_compositor_reset_submap(void) {
-#if VOXGLOW_ENABLE_HYPRLAND
+#if VOLLY_ENABLE_HYPRLAND
     if (!g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return;
     const char *argv[] = {"hyprctl", "dispatch", "hl.dsp.submap(\"reset\")", NULL};
     g_spawn_sync(NULL, (char **)argv, NULL,

@@ -1,4 +1,4 @@
-/* Implementation of voxglow's high-FPS PangoCairo Spring-Animated Kinetic Caption Engine.
+/* Implementation of volly's high-FPS PangoCairo Spring-Animated Kinetic Caption Engine.
  *
  * Performance design (runs smoothly at 60–165+ FPS with <0.5 ms CPU/frame):
  *  - Every word's Pango markup + HarfBuzz shaping + dual-pass drop shadow is rasterized

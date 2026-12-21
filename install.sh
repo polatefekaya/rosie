@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Universal cross-distro installer for voxglow (native C17 Wayland HUD & companion).
+# Universal cross-distro installer for volly (native C17 Wayland HUD & companion).
 # Usage:
 #   ./install.sh                  # check deps, build with build.conf, install & enable systemd unit
 #   ./install.sh --deps           # also install missing build/runtime packages via your distro's PM
@@ -99,17 +99,17 @@ make install "${MAKE_ARGS[@]}"
 rm -f \
     "$BIN_DIR/voxtype-postprocess" \
     "$BIN_DIR/voxtype-notice-bridge" \
-    "$BIN_DIR/voxglow-pause"
+    "$BIN_DIR/volly-pause"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     systemctl --user daemon-reload
-    systemctl --user enable --now voxglow.service
-    systemctl --user restart voxglow.service
+    systemctl --user enable --now volly.service
+    systemctl --user restart volly.service
 fi
 
 echo ""
-echo "voxglow built and installed to $BIN_DIR/voxglow."
+echo "volly built and installed to $BIN_DIR/volly."
 echo "Next steps:"
-echo "  voxglow init      # generate starter ~/.config/voxglow/config.toml (if missing)"
-echo "  voxglow doctor    # verify ASR, LLM, and Wayland tools"
-echo "  voxglow preview   # showcase the HUD live on screen"
+echo "  volly init      # generate starter ~/.config/volly/config.toml (if missing)"
+echo "  volly doctor    # verify ASR, LLM, and Wayland tools"
+echo "  volly preview   # showcase the HUD live on screen"

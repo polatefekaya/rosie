@@ -3,8 +3,8 @@
  * Captures 16 kHz mono 32-bit float PCM — the exact native format expected by Whisper —
  * only while recording is active (0.0% idle CPU and mic closed when hidden).
  */
-#ifndef VOXGLOW_AUDIO_H
-#define VOXGLOW_AUDIO_H
+#ifndef VOLLY_AUDIO_H
+#define VOLLY_AUDIO_H
 
 #include <stddef.h>
 
@@ -29,4 +29,4 @@ typedef struct {
 /* Provided by src/audio/audio_<AUDIO_BACKEND>.c selected in build.conf. */
 const VoxAudioBackend *vox_audio_backend(void);
 
-#endif /* VOXGLOW_AUDIO_H */
+#endif /* VOLLY_AUDIO_H */

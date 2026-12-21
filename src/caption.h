@@ -1,4 +1,4 @@
-/* 60 FPS PangoCairo Spring-Animated Kinetic Caption Engine for voxglow.
+/* 60 FPS PangoCairo Spring-Animated Kinetic Caption Engine for volly.
  *
  * Pure rendering + animation module (zero GTK widget dependencies):
  *  - Animates each incoming word with damped springs (fade-in, upward rise, scale pop,
@@ -7,8 +7,8 @@
  *    aligned cleanly on a shared typographic baseline with an ultra-soft readability shadow.
  *  - Smoothly transitions between live kinetic captions, settling, and token-by-token LLM stream.
  */
-#ifndef VOXGLOW_CAPTION_H
-#define VOXGLOW_CAPTION_H
+#ifndef VOLLY_CAPTION_H
+#define VOLLY_CAPTION_H
 
 #include "config.h"
 
@@ -79,4 +79,4 @@ void vox_caption_draw(
     VoxCaptionAlign align
 );
 
-#endif /* VOXGLOW_CAPTION_H */
+#endif /* VOLLY_CAPTION_H */

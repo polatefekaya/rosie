@@ -1,4 +1,4 @@
-# Example ~/.config/voxtype/config.toml for use with voxglow + Ollama
+# Example ~/.config/voxtype/config.toml for use with volly + Ollama
 
 engine = "whisper"
 state_file = "auto"
@@ -21,7 +21,7 @@ on_demand_loading = false
 flash_attention = true
 context_window_optimization = false
 # Bias Whisper toward your project names & technical jargon
-initial_prompt = "voxglow, Voxtype, Hyprland, Wayland, CachyOS, Matugen, Ollama, C17."
+initial_prompt = "volly, Voxtype, Hyprland, Wayland, CachyOS, Matugen, Ollama, C17."
 
 [output]
 mode = "paste"
@@ -34,7 +34,7 @@ restore_clipboard_delay_ms = 200
 wait_for_modifier_release = true
 pre_recording_command = "hyprctl dispatch 'hl.dsp.submap(\"voxtype_recording\")'"
 pre_output_command = "hyprctl dispatch 'hl.dsp.submap(\"voxtype_suppress\")'"
-post_output_command = "/home/YOUR_USER/.local/bin/voxglow post-output"
+post_output_command = "/home/YOUR_USER/.local/bin/volly post-output"
 
 [output.notification]
 on_recording_start = false
@@ -44,12 +44,12 @@ on_no_speech = false
 show_edits = false
 
 [osd]
-# Handled by voxglow instead of the standalone waveform-only OSD
+# Handled by volly instead of the standalone waveform-only OSD
 enabled = false
 
 [output.post_process]
 backend = "command"
-command = "/home/YOUR_USER/.local/bin/voxglow postprocess"
+command = "/home/YOUR_USER/.local/bin/volly postprocess"
 timeout_ms = 10000
 trim = true
 fallback_on_empty = false

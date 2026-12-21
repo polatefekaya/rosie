@@ -3,8 +3,8 @@
  * The active implementation is selected at compile time in build.conf (ASR_BACKEND).
  * Core HUD and CLI modules talk only to this small vtable.
  */
-#ifndef VOXGLOW_ASR_H
-#define VOXGLOW_ASR_H
+#ifndef VOLLY_ASR_H
+#define VOLLY_ASR_H
 
 #include "state.h"
 
@@ -35,4 +35,4 @@ const VoxAsrBackend *vox_asr_backend(void);
 /* Parse a textual state string ("idle", "recording", "transcribing", "stopped"). */
 VoxAsrState vox_asr_parse_state(const char *s);
 
-#endif /* VOXGLOW_ASR_H */
+#endif /* VOLLY_ASR_H */

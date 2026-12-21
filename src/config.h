@@ -1,10 +1,10 @@
-/* Runtime configuration for voxglow (~/.config/voxglow/config.toml).
+/* Runtime configuration for volly (~/.config/volly/config.toml).
  *
  * Uses compile-time defaults from build.conf, then overlays config.toml and
  * environment/CLI overrides without any external TOML dependency.
  */
-#ifndef VOXGLOW_CONFIG_H
-#define VOXGLOW_CONFIG_H
+#ifndef VOLLY_CONFIG_H
+#define VOLLY_CONFIG_H
 
 #include <glib.h>
 #include <stdbool.h>
@@ -120,7 +120,7 @@ void vox_config_load(
 /* Release all heap strings inside cfg (safe to call on zero-initialized struct). */
 void vox_config_clear(VoxConfig *cfg);
 
-/* Resolve the default ~/.config/voxglow/config.toml path. Caller frees with g_free(). */
+/* Resolve the default ~/.config/volly/config.toml path. Caller frees with g_free(). */
 char *vox_config_default_path(void);
 
 /* Match spoken text against [snippets] (case-insensitive, ignores trailing punctuation).
@@ -138,4 +138,4 @@ const char *vox_cleanup_mode_name(VoxCleanupMode mode);
 bool        vox_expressive_parse(const char *name, VoxExpressiveMode *out);
 const char *vox_expressive_name(VoxExpressiveMode mode);
 
-#endif /* VOXGLOW_CONFIG_H */
+#endif /* VOLLY_CONFIG_H */

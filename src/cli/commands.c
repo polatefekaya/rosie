@@ -1,4 +1,4 @@
-/* Implementation of voxglow CLI subcommands (postprocess, edit, pause, notice, history, doctor, init). */
+/* Implementation of volly CLI subcommands (postprocess, edit, pause, notice, history, doctor, init). */
 #include "commands.h"
 
 #include "asr/asr.h"
@@ -196,7 +196,7 @@ int vox_cmd_edit(const char *config_path, const char *action) {
         return 0;
     }
 
-    fprintf(stderr, "Usage: voxglow edit [toggle|start|cancel]\n");
+    fprintf(stderr, "Usage: volly edit [toggle|start|cancel]\n");
     vox_paths_clear(&paths);
     return 1;
 }
@@ -407,7 +407,7 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         asr->cancel_recording();
         vox_compositor_reset_submap();
     } else {
-        fprintf(stderr, "Usage: voxglow pause {ptt-start|ptt-stop|rctrl-tap|pause-toggle|toggle|submit|cancel}\n");
+        fprintf(stderr, "Usage: volly pause {ptt-start|ptt-stop|rctrl-tap|pause-toggle|toggle|submit|cancel}\n");
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 1;
@@ -496,17 +496,17 @@ static char *format_history_time(int64_t ts) {
 
 static int run_history_picker(const VoxConfig *cfg, const GPtrArray *entries, bool copy_only) {
     if (!entries || entries->len == 0) {
-        fprintf(stderr, "voxglow: history is empty.\n");
+        fprintf(stderr, "volly: history is empty.\n");
         return 1;
     }
 
-    /* Native voxglow frosted-obsidian glass picker UI (zero external rofi/wofi dependency!). */
+    /* Native volly frosted-obsidian glass picker UI (zero external rofi/wofi dependency!). */
     bool ui_copy_only = false;
     g_autofree char *picked = vox_picker_select(cfg, entries, &ui_copy_only);
     if (!picked || !*picked) return 0; /* cancelled with Esc */
 
     if (!copy_to_wayland_clipboard(picked)) {
-        fprintf(stderr, "voxglow: wl-copy failed.\n");
+        fprintf(stderr, "volly: wl-copy failed.\n");
         return 1;
     }
     if (!copy_only && !ui_copy_only) {
@@ -543,7 +543,7 @@ int vox_cmd_lang(const char *config_path, const char *action) {
     } else if (g_strcmp0(act, "toggle") == 0) {
         next = (g_ascii_strcasecmp(cur, primary) == 0) ? secondary : primary;
     } else {
-        /* Allow explicit language code like `voxglow lang de` */
+        /* Allow explicit language code like `volly lang de` */
         next = act;
     }
 
@@ -554,7 +554,7 @@ int vox_cmd_lang(const char *config_path, const char *action) {
     const VoxAsrBackend *asr = vox_asr_backend();
     VoxAsrState st = asr->get_state(&paths);
     if (vox_is_paused(&paths) || st == VOX_ASR_TRANSCRIBING) {
-        fprintf(stderr, "voxglow: cannot switch language while a dictation session is active.\n");
+        fprintf(stderr, "volly: cannot switch language while a dictation session is active.\n");
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 1;
@@ -576,7 +576,7 @@ int vox_cmd_lang(const char *config_path, const char *action) {
                 g_usleep(10000);
             }
         } else {
-            fprintf(stderr, "voxglow: cannot switch language while recording is active.\n");
+            fprintf(stderr, "volly: cannot switch language while recording is active.\n");
             vox_config_clear(&cfg);
             vox_paths_clear(&paths);
             return 1;
@@ -629,7 +629,7 @@ int vox_cmd_history(const char *config_path, const char *action, const char *arg
     if (g_strcmp0(action, "paste") == 0) {
         unsigned long idx = (arg && *arg) ? strtoul(arg, NULL, 10) : 1UL;
         if (idx == 0 || idx > entries->len) {
-            fprintf(stderr, "voxglow: history index %lu out of range (have %u entries).\n", idx, entries->len);
+            fprintf(stderr, "volly: history index %lu out of range (have %u entries).\n", idx, entries->len);
             vox_config_clear(&cfg);
             vox_paths_clear(&paths);
             return 1;
@@ -698,7 +698,7 @@ int vox_cmd_doctor(const char *config_path) {
     g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_config_load(&cfg, cfg_file, NULL, NULL);
 
-    printf("voxglow doctor (C17 native)\n");
+    printf("volly doctor (C17 native)\n");
     printf("===========================\n");
     printf("  Build backends : ASR=%s | LLM=%s | AUDIO=%s | PREVIEW=%s\n",
            vox_asr_backend()->name,
@@ -759,7 +759,7 @@ int vox_cmd_init(const char *config_path) {
         printf("Config already exists: %s\n", cfg_file);
     } else {
         const char *starter =
-            "# voxglow configuration (~/.config/voxglow/config.toml)\n\n"
+            "# volly configuration (~/.config/volly/config.toml)\n\n"
             "[hud]\n"
             "# Positions: bottom-center | bottom-left | bottom-right | top-center | top-left | top-right | center\n"
             "position = \"bottom-center\"\n"
@@ -771,18 +771,18 @@ int vox_cmd_init(const char *config_path) {
             "auto_hide_secs = 4.0\n"
             "double_tap_ms = 420\n\n"
             "[llm]\n"
-            "url = \"" VOXGLOW_DEFAULT_LLM_URL "\"\n"
-            "model = \"" VOXGLOW_DEFAULT_LLM_MODEL "\"\n"
+            "url = \"" VOLLY_DEFAULT_LLM_URL "\"\n"
+            "model = \"" VOLLY_DEFAULT_LLM_MODEL "\"\n"
             "# Cleanup mode: \"faithful\" (strict copy-editor, never translates/paraphrases) | \"minimal\" | \"off\"\n"
             "cleanup_mode = \"faithful\"\n"
             "timeout_ms = 9000\n"
             "disable_thinking = true\n"
             "app_aware = true\n"
-            "vocabulary = [\"voxglow\", \"Voxtype\", \"Hyprland\", \"CachyOS\", \"Wayland\", \"Matugen\", \"Ollama\"]\n\n"
+            "vocabulary = [\"volly\", \"Voxtype\", \"Hyprland\", \"CachyOS\", \"Wayland\", \"Matugen\", \"Ollama\"]\n\n"
             "[preview]\n"
             "# Real-time live words while speaking (set model = \"tiny\"/\"base\"/\"small\" or enabled = false on low-spec hardware)\n"
             "enabled = true\n"
-            "model = \"" VOXGLOW_DEFAULT_PREVIEW_MODEL "\"\n"
+            "model = \"" VOLLY_DEFAULT_PREVIEW_MODEL "\"\n"
             "interval_ms = 550\n"
             "use_gpu = true\n\n"
             "[themes]\n"
@@ -819,8 +819,8 @@ int vox_cmd_init(const char *config_path) {
     printf("\nDetected compositor : %s\n", vox_compositor_name());
     printf("Compiled backends   : ASR=%s | LLM=%s\n", vox_asr_backend()->name, vox_llm_backend()->name);
     printf("Next steps:\n");
-    printf("  1. Test visually    : voxglow preview\n");
-    printf("  2. Verify pipeline  : voxglow doctor\n");
-    printf("  3. Enable service   : systemctl --user enable --now voxglow.service\n");
+    printf("  1. Test visually    : volly preview\n");
+    printf("  2. Verify pipeline  : volly doctor\n");
+    printf("  3. Enable service   : systemctl --user enable --now volly.service\n");
     return 0;
 }

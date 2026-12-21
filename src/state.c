@@ -20,7 +20,7 @@ void vox_paths_init(VoxPaths *p) {
     p->pause_buffer      = g_build_filename(p->dir, "pause_buffer.txt", NULL);
     p->tap_timestamp     = g_build_filename(p->dir, "rctrl_tap_ms", NULL);
     p->history_file      = g_build_filename(p->dir, "history.jsonl", NULL);
-    p->disk_history_file = g_build_filename(data, "voxglow", "history.jsonl", NULL);
+    p->disk_history_file = g_build_filename(data, "volly", "history.jsonl", NULL);
     p->edit_selection    = g_build_filename(p->dir, "edit_selection.txt", NULL);
     p->live_preview      = g_build_filename(p->dir, "live_preview.txt", NULL);
     p->live_preview_json = g_build_filename(p->dir, "live_preview.json", NULL);

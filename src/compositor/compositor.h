@@ -1,6 +1,6 @@
 /* Cross-compositor active window detection (Hyprland, Sway, Niri, generic fallback). */
-#ifndef VOXGLOW_COMPOSITOR_H
-#define VOXGLOW_COMPOSITOR_H
+#ifndef VOLLY_COMPOSITOR_H
+#define VOLLY_COMPOSITOR_H
 
 #include <stdbool.h>
 
@@ -20,4 +20,4 @@ void vox_compositor_reset_submap(void);
 /* Return detected compositor name ("hyprland", "sway", "niri", or "wayland"). */
 const char *vox_compositor_name(void);
 
-#endif /* VOXGLOW_COMPOSITOR_H */
+#endif /* VOLLY_COMPOSITOR_H */

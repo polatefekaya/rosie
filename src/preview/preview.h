@@ -5,8 +5,8 @@
  * Stopping preview releases the mic immediately without erasing the last shown text, so
  * the HUD holds it smoothly until the LLM token stream takes over.
  */
-#ifndef VOXGLOW_PREVIEW_H
-#define VOXGLOW_PREVIEW_H
+#ifndef VOLLY_PREVIEW_H
+#define VOLLY_PREVIEW_H
 
 #include "config.h"
 #include "state.h"
@@ -31,11 +31,11 @@ typedef struct {
     /* Free model weights and all engine resources on daemon exit. */
     void (*destroy)(VoxPreviewEngine *eng);
 
-    /* Report model availability for `voxglow doctor`. */
+    /* Report model availability for `volly doctor`. */
     bool (*check_health)(const VoxConfig *cfg, char *detail_out, size_t detail_cap);
 } VoxPreviewBackend;
 
 /* Provided by src/preview/preview_<PREVIEW_BACKEND>.c selected in build.conf. */
 const VoxPreviewBackend *vox_preview_backend(void);
 
-#endif /* VOXGLOW_PREVIEW_H */
+#endif /* VOLLY_PREVIEW_H */

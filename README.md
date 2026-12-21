@@ -1,8 +1,8 @@
-# voxglow
+# volly
 
 A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation companion built to sit alongside [**Voxtype**](https://voxtype.io) (or any custom ASR pipeline) and local LLMs like [**Ollama**](https://ollama.com).
 
-`voxglow` does not replace Voxtype — it complements it. Voxtype handles speech capture, local Whisper transcription, and Wayland text injection; `voxglow` compiles into a single **~100 KB native binary** that renders the floating Material 3 ambient-glow overlay, streams real-time audio waveforms, routes notifications, manages pause/resume recording segments, and cleans transcripts through a fast local LLM with app-aware formatting and personal vocabulary.
+`volly` does not replace Voxtype — it complements it. Voxtype handles speech capture, local Whisper transcription, and Wayland text injection; `volly` compiles into a single **~100 KB native binary** that renders the floating Material 3 ambient-glow overlay, streams real-time audio waveforms, routes notifications, manages pause/resume recording segments, and cleans transcripts through a fast local LLM with app-aware formatting and personal vocabulary.
 
 ## Highlights
 
@@ -11,20 +11,20 @@ A native **C17** ambient-glow Wayland overlay HUD and local voice-dictation comp
   - **0.00% idle CPU:** When hidden, the 60 FPS frame timer is completely detached and the daemon sleeps on Linux `inotify` (`GFileMonitor`) and non-blocking Unix socket I/O.
   - Strictly compiled with `-std=c17 -Wall -Wextra -Wpedantic -Wshadow` and verified clean under AddressSanitizer + UndefinedBehaviorSanitizer (`BUILD_PROFILE=debug`).
 - **Ambient edge-anchored glow behind a borderless pill:**
-  - Inspired by Google's AI-era Material 3 / Gemini overlay aesthetic, `voxglow` paints a continuously flowing 3-color light wash emerging seamlessly from the anchored screen edge behind a borderless tonal pill on Wayland's `overlay` layer (above fullscreen apps, 100% click-through, never stealing focus).
+  - Inspired by Google's AI-era Material 3 / Gemini overlay aesthetic, `volly` paints a continuously flowing 3-color light wash emerging seamlessly from the anchored screen edge behind a borderless tonal pill on Wayland's `overlay` layer (above fullscreen apps, 100% click-through, never stealing focus).
   - Clean humanist sans-serif typography (`Adwaita Sans` / `Fira Sans` / `Noto Sans`) and live Matugen wallpaper color sync (`~/.config/hypr/colors.conf`) with a dark Material 3 fallback.
 - **9 anchorable positions & 5 curated palettes (max 3 colors):**
   - Stick the HUD to `bottom-center`, `bottom-left`, `bottom-right`, `top-center`, `top-left`, `top-right`, or `center` — with automatic edge-aware glow & caption alignment.
-  - Palettes: `gemini` *(default)*, `matugen`, `aurora`, `sunset`, or `custom` (up to 3 hex colors). Changes in `~/.config/voxglow/config.toml` hot-reload live.
+  - Palettes: `gemini` *(default)*, `matugen`, `aurora`, `sunset`, or `custom` (up to 3 hex colors). Changes in `~/.config/volly/config.toml` hot-reload live.
 - **Real-time waveform, live captions & token-by-token polishing:**
   - Reads binary audio frames directly from Voxtype's `audio.sock` Unix socket at 60 FPS with damped spring physics (26 crisp rounded bars + smooth level bar).
   - **Live preview while speaking (`PREVIEW_BACKEND=whispercpp`):** Passively taps your mic via pluggable `AUDIO_BACKEND=pipewire|pulse|none` to display live partial words directly under the waveform while Voxtype records `large-v3-turbo` in parallel. Choose `model = "small"`, `"base"`, `"tiny"`, or `enabled = false` in `config.toml` to match your hardware.
   - **Zero-flicker LLM token streaming (`stream: true` SSE):** When you stop speaking, the live preview stays calmly visible until the very first cleaned `gemma4:e2b` token streams in, smoothly polishing your text token by token right inside the pill before pasting.
   - Clear visual states for **Recording**, **Paused**, **Transcribing / Polishing**, **Delivered**, and **Notices** (routes Voxtype warnings/limits out of your notification corner into the HUD).
 - **Pause & resume mid-thought:**
-  - Rapidly double-tap `Right Ctrl` while recording to pause without burning your recording timer; double-tap `Right Ctrl` again to resume. `voxglow` buffers segments in RAM and stitches everything into one unified LLM cleanup pass at the end.
+  - Rapidly double-tap `Right Ctrl` while recording to pause without burning your recording timer; double-tap `Right Ctrl` again to resume. `volly` buffers segments in RAM and stitches everything into one unified LLM cleanup pass at the end.
 - **Voice Edit (Transform Selection):**
-  - Highlight any text anywhere on Wayland, press `Ctrl + Alt + E`, speak an instruction (*"translate to Turkish"*, *"make this shorter"*, *"turn this into a C17 struct"*), and press `Ctrl + Alt + E` again — `voxglow` transforms and replaces the selection in place locally.
+  - Highlight any text anywhere on Wayland, press `Ctrl + Alt + E`, speak an instruction (*"translate to Turkish"*, *"make this shorter"*, *"turn this into a C17 struct"*), and press `Ctrl + Alt + E` again — `volly` transforms and replaces the selection in place locally.
 - **Instant Voice Snippets (`[snippets]`):**
   - Deterministic 0 ms macro expansions handled directly in C before the LLM (URLs, emails, boilerplate templates — never hallucinated).
 - **Faithful Local Cleanup, App-Aware Context & Personal Vocabulary:**
@@ -67,8 +67,8 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
 1. **Clone, build, and install:**
 
    ```bash
-   git clone https://github.com/polatefekaya/voxglow.git
-   cd voxglow
+   git clone https://github.com/polatefekaya/volly.git
+   cd volly
    ./install.sh --deps   # auto-detects Arch/Fedora/Debian/openSUSE deps, builds & enables service
    ```
 
@@ -77,14 +77,14 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
 2. **Initialize config & verify your setup:**
 
    ```bash
-   voxglow init       # creates starter ~/.config/voxglow/config.toml if missing
-   voxglow doctor     # checks ASR daemon, LLM latency, compositor, wtype/wl-copy
-   voxglow preview    # cycles live demo states on screen (no mic needed)
+   volly init       # creates starter ~/.config/volly/config.toml if missing
+   volly doctor     # checks ASR daemon, LLM latency, compositor, wtype/wl-copy
+   volly preview    # cycles live demo states on screen (no mic needed)
    ```
 
 3. **Configure Voxtype & Ollama:**
 
-   Adapt [`examples/voxtype-config.toml`](examples/voxtype-config.toml) into `~/.config/voxtype/config.toml` (setting `command = "/home/YOUR_USER/.local/bin/voxglow postprocess"`). If using Ollama:
+   Adapt [`examples/voxtype-config.toml`](examples/voxtype-config.toml) into `~/.config/voxtype/config.toml` (setting `command = "/home/YOUR_USER/.local/bin/volly postprocess"`). If using Ollama:
 
    ```bash
    ollama pull gemma4:e2b
@@ -111,16 +111,16 @@ Everything lives in one binary:
 
 | Command | Purpose |
 | :--- | :--- |
-| `voxglow daemon` *(default)* | Run the Wayland overlay HUD daemon |
-| `voxglow preview [--position ...] [--palette ...]` | Cycle demo states (`recording → transcribing → delivered → paused → warning`) on screen |
-| `voxglow postprocess` | Read raw transcript on `stdin`, run Voice Edit, snippets, or faithful LLM cleanup, print to `stdout` |
-| `voxglow edit [toggle\|start\|cancel]` | Transform highlighted Wayland text by speaking an instruction |
-| `voxglow pause {rctrl-tap\|pause-toggle\|toggle\|cancel}` | Control recording toggle, double-tap pause/resume, or cancel |
-| `voxglow notice [summary] [body]` | Push a notice to the HUD (reads `SWAYNC_*` env vars automatically) |
-| `voxglow lang [toggle\|primary\|secondary\|get]` | Switch active spoken language (primary ↔ secondary) and trigger the HUD flip animation |
-| `voxglow history [pick\|paste <N>\|--json\|clear]` | Browse, fuzzy-pick & paste, export JSON, or clear configurable RAM + optional disk history |
-| `voxglow doctor` | Verify compiled backends, compositor detection, ASR health, LLM response time, and Wayland tools |
-| `voxglow init` | Generate a starter `~/.config/voxglow/config.toml` |
+| `volly daemon` *(default)* | Run the Wayland overlay HUD daemon |
+| `volly preview [--position ...] [--palette ...]` | Cycle demo states (`recording → transcribing → delivered → paused → warning`) on screen |
+| `volly postprocess` | Read raw transcript on `stdin`, run Voice Edit, snippets, or faithful LLM cleanup, print to `stdout` |
+| `volly edit [toggle\|start\|cancel]` | Transform highlighted Wayland text by speaking an instruction |
+| `volly pause {rctrl-tap\|pause-toggle\|toggle\|cancel}` | Control recording toggle, double-tap pause/resume, or cancel |
+| `volly notice [summary] [body]` | Push a notice to the HUD (reads `SWAYNC_*` env vars automatically) |
+| `volly lang [toggle\|primary\|secondary\|get]` | Switch active spoken language (primary ↔ secondary) and trigger the HUD flip animation |
+| `volly history [pick\|paste <N>\|--json\|clear]` | Browse, fuzzy-pick & paste, export JSON, or clear configurable RAM + optional disk history |
+| `volly doctor` | Verify compiled backends, compositor detection, ASR health, LLM response time, and Wayland tools |
+| `volly init` | Generate a starter `~/.config/volly/config.toml` |
 
 ## Compile-Time Configuration (`build.conf`)
 
@@ -152,9 +152,9 @@ Available options in [`build.conf`](build.conf):
 | `DEFAULT_PREVIEW_MODEL` | `tiny`, `base`, `small`, or `.bin` path | `small` |
 | `BUILD_PROFILE` | `release` (`-O2 -flto`), `debug` (ASan + UBSan) | `release` |
 
-## Runtime Configuration (`~/.config/voxglow/config.toml`)
+## Runtime Configuration (`~/.config/volly/config.toml`)
 
-See [`examples/voxglow-config.toml`](examples/voxglow-config.toml) for all options (`[hud]` layout/palette/margins/timers and `[llm]` endpoint/model/`disable_thinking`/`app_aware`/`vocabulary`). Environment overrides are also supported: `VOXGLOW_CONFIG`, `VOXGLOW_POSITION`, `VOXGLOW_PALETTE`, `VOXGLOW_COLORS_CONF`, `VOXGLOW_OLLAMA_URL`, `VOXGLOW_OLLAMA_MODEL`, `VOXGLOW_DOUBLE_TAP_MS`.
+See [`examples/volly-config.toml`](examples/volly-config.toml) for all options (`[hud]` layout/palette/margins/timers and `[llm]` endpoint/model/`disable_thinking`/`app_aware`/`vocabulary`). Environment overrides are also supported: `VOLLY_CONFIG`, `VOLLY_POSITION`, `VOLLY_PALETTE`, `VOLLY_COLORS_CONF`, `VOLLY_OLLAMA_URL`, `VOLLY_OLLAMA_MODEL`, `VOLLY_DOUBLE_TAP_MS`.
 
 ## License
 

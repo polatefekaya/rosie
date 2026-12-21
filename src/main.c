@@ -1,4 +1,4 @@
-/* voxglow — Thin CLI entrypoint dispatching to HUD daemon or utility subcommands. */
+/* volly — Thin CLI entrypoint dispatching to HUD daemon or utility subcommands. */
 #include "asr/asr.h"
 #include "audio/audio.h"
 #include "cli/commands.h"
@@ -12,9 +12,9 @@
 
 static void print_help(void) {
     printf(
-        "voxglow — Native C17 ambient-glow Wayland HUD & local dictation companion\n"
+        "volly — Native C17 ambient-glow Wayland HUD & local dictation companion\n"
         "Compiled backends: ASR=%s | LLM=%s | AUDIO=%s | PREVIEW=%s\n\n"
-        "Usage: voxglow [SUBCOMMAND] [OPTIONS]\n\n"
+        "Usage: volly [SUBCOMMAND] [OPTIONS]\n\n"
         "Subcommands:\n"
         "  daemon                  Run the floating Wayland overlay HUD (default)\n"
         "  preview                 Visually showcase all HUD states without recording\n"
@@ -26,9 +26,9 @@ static void print_help(void) {
         "  lang [toggle|primary|secondary|get]    Switch active spoken language with HUD animation\n"
         "  history [pick|paste <N>|--json|clear]  Browse, fuzzy-pick & paste, or clear history\n"
         "  doctor                  Check ASR, LLM latency, Wayland tools, and config\n"
-        "  init                    Generate ~/.config/voxglow/config.toml & print next steps\n\n"
+        "  init                    Generate ~/.config/volly/config.toml & print next steps\n\n"
         "Options (daemon / preview / doctor / init / postprocess / pause):\n"
-        "  --config <path>         Path to voxglow config.toml\n"
+        "  --config <path>         Path to volly config.toml\n"
         "  --position <pos>        bottom-center | bottom-left | bottom-right |\n"
         "                          top-center | top-left | top-right | center\n"
         "  --palette <name>        gemini | matugen | aurora | sunset | custom\n"

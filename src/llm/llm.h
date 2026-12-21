@@ -1,6 +1,6 @@
 /* Pluggable LLM post-processing backend interface (compile-time selectable via LLM_BACKEND). */
-#ifndef VOXGLOW_LLM_H
-#define VOXGLOW_LLM_H
+#ifndef VOLLY_LLM_H
+#define VOLLY_LLM_H
 
 #include "config.h"
 
@@ -52,4 +52,4 @@ const VoxLlmBackend *vox_llm_backend(void);
 /* Build the strict copy-editor system prompt. Caller frees with g_free(). */
 char *vox_llm_build_prompt(const VoxConfig *cfg, const char *app_profile);
 
-#endif /* VOXGLOW_LLM_H */
+#endif /* VOLLY_LLM_H */

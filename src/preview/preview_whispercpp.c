@@ -114,7 +114,7 @@ static char *resolve_model_path(const char *spec) {
     char *voxtype_path = g_build_filename(data_dir, "voxtype", "models", fname, NULL);
     if (g_file_test(voxtype_path, G_FILE_TEST_EXISTS)) return voxtype_path;
     g_free(voxtype_path);
-    return g_build_filename(data_dir, "voxglow", "models", fname, NULL);
+    return g_build_filename(data_dir, "volly", "models", fname, NULL);
 }
 
 static float compute_audio_stats(const float *buf, size_t n, float *peak_out) {
@@ -732,7 +732,7 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
     e->pause_buffer_path = g_strdup(paths->pause_buffer);
     /* Respect the active primary/secondary language so live preview never drifts or translates! */
     e->language          = vox_active_language(paths, cfg);
-    fprintf(stderr, "voxglow: live preview start (lang=%s, model=%s)\n",
+    fprintf(stderr, "volly: live preview start (lang=%s, model=%s)\n",
             e->language ? e->language : "auto",
             cfg->preview_model ? cfg->preview_model : "default");
     fflush(stderr);
@@ -762,7 +762,7 @@ static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const Vo
         return;
     }
 
-    e->worker = g_thread_new("voxglow-preview", preview_worker_thread, e);
+    e->worker = g_thread_new("volly-preview", preview_worker_thread, e);
 }
 
 static void whispercpp_destroy(VoxPreviewEngine *e) {

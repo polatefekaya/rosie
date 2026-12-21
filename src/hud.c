@@ -1,4 +1,4 @@
-/* Event-driven GTK4 + gtk4-layer-shell HUD for voxglow.
+/* Event-driven GTK4 + gtk4-layer-shell HUD for volly.
  *
  * Performance design:
  *  - Uses Linux inotify (GFileMonitor) on $XDG_RUNTIME_DIR/voxtype/ instead of polling.
@@ -935,7 +935,7 @@ static void on_draw_glow(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, gpo
         pill_bot   = (double)bounds.origin.y + ph;
     }
 
-    VoxGlowFrame frame = {
+    VollyFrame frame = {
         .width          = (double)w,
         .height         = (double)h_px,
         .pill_w         = pw,
@@ -1003,7 +1003,7 @@ static void on_draw_progress(GtkDrawingArea *area, cairo_t *cr, int w, int h_px,
     vox_render_wavy_progress(cr, (double)w, (double)h_px, frac, h->anim_time, h->mode, &h->theme);
 }
 
-/* Built-in visual showcase for `voxglow preview`. */
+/* Built-in visual showcase for `volly preview`. */
 static gboolean on_preview_step(gpointer userdata) {
     HudApp *h = (HudApp *)userdata;
     static const VoxCaptionWordInput kDemo1[] = {
@@ -1223,12 +1223,12 @@ int vox_hud_run(const VoxHudOptions *opts) {
         vox_spring_init(&h.bar_springs[i], 0.08, 330.0, 22.0);
     }
 
-    const char *app_id = opts->preview_mode ? "io.github.voxglow.Preview" : "io.github.voxglow.Hud";
+    const char *app_id = opts->preview_mode ? "io.github.volly.Preview" : "io.github.volly.Hud";
     GApplicationFlags flags = opts->preview_mode ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS;
     GtkApplication *app = gtk_application_new(app_id, flags);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &h);
 
-    /* Pass 0 args so GTK does not reject voxglow CLI flags like --position. */
+    /* Pass 0 args so GTK does not reject volly CLI flags like --position. */
     int rc = g_application_run(G_APPLICATION(app), 0, NULL);
 
     hud_stop_ticking(&h);

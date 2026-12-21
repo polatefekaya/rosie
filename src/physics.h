@@ -1,6 +1,6 @@
 /* Damped harmonic spring physics for smooth, organic UI motion. */
-#ifndef VOXGLOW_PHYSICS_H
-#define VOXGLOW_PHYSICS_H
+#ifndef VOLLY_PHYSICS_H
+#define VOLLY_PHYSICS_H
 
 typedef struct {
     double value;
@@ -18,4 +18,4 @@ void vox_spring_reset(VoxSpring *s, double value);
 /* Advance the spring by dt seconds toward target and return the new value. */
 double vox_spring_step(VoxSpring *s, double target, double dt);
 
-#endif /* VOXGLOW_PHYSICS_H */
+#endif /* VOLLY_PHYSICS_H */

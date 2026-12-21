@@ -2,10 +2,10 @@
  *
  * Runtime files live in $XDG_RUNTIME_DIR/voxtype/ (tmpfs / RAM-only), so transient
  * state and RAM history are fast and wiped automatically on reboot. Optional persistent
- * disk history lives in $XDG_DATA_HOME/voxglow/history.jsonl (enabled via [history]).
+ * disk history lives in $XDG_DATA_HOME/volly/history.jsonl (enabled via [history]).
  */
-#ifndef VOXGLOW_STATE_H
-#define VOXGLOW_STATE_H
+#ifndef VOLLY_STATE_H
+#define VOLLY_STATE_H
 
 #include "config.h"
 
@@ -23,13 +23,13 @@ typedef struct {
     char *pause_buffer;
     char *tap_timestamp;
     char *history_file;      /* RAM-only session history (tmpfs) */
-    char *disk_history_file; /* Optional persistent disk history (~/.local/share/voxglow/history.jsonl) */
-    char *edit_selection;    /* Highlighted Wayland text captured by `voxglow edit` */
+    char *disk_history_file; /* Optional persistent disk history (~/.local/share/volly/history.jsonl) */
+    char *edit_selection;    /* Highlighted Wayland text captured by `volly edit` */
     char *live_preview;      /* Plain UTF-8 live partial speech preview while recording */
     char *live_preview_json; /* Structured word+loudness JSON for 144 Hz kinetic caption engine */
     char *stream_text;       /* Token-by-token cleaned LLM output streamed during post-process */
-    char *auto_submit;       /* Flag set by Enter (`voxglow pause submit`) to press Return after paste */
-    char *active_lang;       /* Active spoken language code ("en" / "tr") set by `voxglow lang` */
+    char *auto_submit;       /* Flag set by Enter (`volly pause submit`) to press Return after paste */
+    char *active_lang;       /* Active spoken language code ("en" / "tr") set by `volly lang` */
     char *lang_chord;        /* Monotonic timestamp (us) of latest 3-key language chord (chord disambiguation) */
     char *ptt_release;       /* Monotonic timestamp (us) of latest PTT key release */
 } VoxPaths;
@@ -67,4 +67,4 @@ void       vox_history_append(const VoxPaths *p, const VoxConfig *cfg, const cha
 GPtrArray *vox_history_load(const VoxPaths *p, const VoxConfig *cfg); /* newest-first VoxHistoryEntry* */
 void       vox_history_clear(const VoxPaths *p, bool include_disk);
 
-#endif /* VOXGLOW_STATE_H */
+#endif /* VOLLY_STATE_H */
