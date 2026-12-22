@@ -257,8 +257,9 @@ typedef struct {
     gint64           last_frame_us;
     double           anim_time;
     VoxSpring        enter_spring;
-    VoxSpring        cat_glow[SET_CAT_COUNT]; /* per-category in-place fade-in/out glow (NO X-axis jumping!) */
+    VoxSpring        cat_glow[SET_CAT_COUNT]; /* per-category in-place fade-in/out (NO X-axis jumping!) */
     VoxSpring        cat_swap_spring;         /* 0..1 smooth cross-glide + blur when switching categories */
+    VoxSpring        focus_spring;            /* 0 = bottom rail focused, 1 = upper options focused */
     VoxSpring        opt_spring;
     VoxSpring        edit_spring;   /* 0 = Browse rail, 1 = Morphed live adjuster inside pill! */
     VoxSpring        pill_w_spring; /* silky even-pixel pill width morph */
@@ -824,7 +825,7 @@ static const CachedMask *get_cached_mask(
     pango_cairo_show_layout(tcr, ly);
     cairo_destroy(tcr);
 
-    /* Pre-bake optically blurred twin ONCE for zero-cost 144 Hz horizontal depth-of-field! */
+    /* Pre-bake delicate optical depth-of-field twin ONCE (refined 1.6px radius — readable, not muddy!). */
     cm->blur_mask = cairo_image_surface_create(CAIRO_FORMAT_A8, MAX(1, sw), MAX(1, sh));
     cairo_surface_set_device_scale(cm->blur_mask, dev_scale, dev_scale);
     cairo_t *bcr = cairo_create(cm->blur_mask);
@@ -832,7 +833,7 @@ static const CachedMask *get_cached_mask(
     cairo_set_source_rgba(bcr, 1.0, 1.0, 1.0, 1.0);
     pango_cairo_show_layout(bcr, ly);
     cairo_destroy(bcr);
-    blur_a8_inplace(cm->blur_mask, MAX(2, (int)lrint(2.4 * dev_scale)));
+    blur_a8_inplace(cm->blur_mask, MAX(1, (int)lrint(1.6 * dev_scale)));
 
     g_object_unref(ly);
     cairo_destroy(mcr);
@@ -1062,7 +1063,11 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
                       fabs((s->editing ? 1.0 : 0.0) - s->edit_spring.value) > 0.002;
     bool ch_moving  = fabs(s->choice_spring.velocity) > 0.02;
 
-    /* 1. BROWSE RAIL: Pure calm in-place glow fade per category (ZERO bottom shine, ZERO X-axis jumping!) */
+    double foc = CLAMP(s->focus_spring.value, 0.0, 1.0); /* 0 = rail focused, 1 = options focused */
+    double rail_hi = 1.0 - 0.30 * foc;
+    bool foc_moving = fabs(s->focus_spring.velocity) > 0.02;
+
+    /* 1. BROWSE RAIL: Pure typographic contrast + whisper-clean in-place glowing dot (ZERO smudge, ZERO box!) */
     if (br > 0.01) {
         double slot_w = (double)width / (double)SET_CAT_COUNT;
 
@@ -1071,18 +1076,23 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
             double gw = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
             bool g_moving = fabs(s->cat_glow[i].velocity) > 0.02;
 
-            /* Soft feathered glow blooms smoothly in place under the selected category and fades out smoothly */
-            if (gw > 0.01) {
-                paint_soft_aura(s, cr, cx, cy, 46.0, 18.0, ac, gw * br * ep * (s->focus_rail ? 1.15 : 0.82));
-            }
+            double sc = 0.90 + 0.10 * gw;
+            double a  = (0.36 + 0.64 * gw) * rail_hi * br * ep;
+            double tr = 0.88 + 0.12 * gw;
+            double tg = 0.91 + 0.09 * gw;
+            double tb = 0.95 + 0.05 * gw;
+            draw_text_smooth(s, cr, kCategories[i].name, cx, cy - 2.0 * gw, 0, 12, 600, sc,
+                             tr, tg, tb, a, false, g_moving || ed_moving || foc_moving);
 
-            double sc = 0.88 + 0.12 * gw;
-            double a  = (0.42 + (s->focus_rail ? 0.58 : 0.48) * gw) * br * ep;
-            double tr = 0.86 + 0.14 * gw;
-            double tg = 0.90 + 0.10 * gw;
-            double tb = 0.94 + 0.06 * gw;
-            draw_text_smooth(s, cr, kCategories[i].name, cx, cy, 0, 12, 600, sc,
-                             tr, tg, tb, a, false, g_moving || ed_moving);
+            /* Minimal visionOS-style luminous dot fading smoothly in place right beneath the active label */
+            if (gw > 0.01) {
+                double dot_y = cy + 13.5;
+                paint_soft_aura(s, cr, cx, dot_y, 12.0, 6.0, ac, gw * rail_hi * br * ep * 0.95);
+                cairo_arc(cr, cx, dot_y, 1.85, 0.0, 2.0 * M_PI);
+                cairo_set_source_rgba(cr, ac.r * 0.55 + 0.45, ac.g * 0.55 + 0.45, ac.b * 0.55 + 0.45,
+                                      gw * rail_hi * br * ep * 0.95);
+                cairo_fill(cr);
+            }
         }
     }
 
@@ -1157,10 +1167,11 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
                 double cx = mid_x + rel * SET_CHOICE_SPACING;
                 if (cx < 26.0 || cx > (double)width - 26.0) continue;
                 double edge_fade = CLAMP(fmin(cx - 18.0, (double)width - 18.0 - cx) / 40.0, 0.0, 1.0);
-                double focus_w   = exp(-d * d * 2.4);
-                double sc        = 0.80 + 0.20 * focus_w;
-                double blur_mix  = CLAMP((d - 0.35) / 0.85, 0.0, 1.0);
-                double fade      = exp(-d * 0.55) * edge_fade * ea;
+                double focus_w   = exp(-d * d * 2.2);
+                double sc        = 0.84 + 0.16 * focus_w;
+                /* Delayed blur onset: immediate neighbors stay clear, outer choices soften smoothly */
+                double blur_mix  = CLAMP((d - 0.68) / 1.15, 0.0, 1.0);
+                double fade      = exp(-d * 0.42) * edge_fade * ea;
                 double tr = 0.88 + (ac.r - 0.88) * focus_w;
                 double tg = 0.92 + (ac.g - 0.92) * focus_w;
                 double tb = 0.96 + (ac.b - 0.96) * focus_w;
@@ -1190,7 +1201,7 @@ G_DEFINE_TYPE(SettingsGlowCanvas, settings_glow_canvas, GTK_TYPE_WIDGET)
 static void draw_option_row_pass(
     SettingsApp *s, cairo_t *cr, int cat_idx, double opt_val,
     double opt_cx, double wheel_y, bool above, VoxRgb ac,
-    double alpha, double x_shift, double extra_blur, bool is_moving
+    double alpha, double x_shift, double extra_blur, double row_scale, double foc_a, bool is_moving
 ) {
     if (alpha <= 0.01) return;
     const SettingCat *cat = &kCategories[cat_idx];
@@ -1200,14 +1211,17 @@ static void draw_option_row_pass(
         if (d > 3.2) continue;
 
         double ox       = opt_cx + rel * SET_OPT_SPACING + x_shift;
-        double focus_w  = exp(-d * d * 2.2);
-        double sc       = 0.78 + 0.22 * focus_w;
-        /* Horizontal optical depth-of-field blur (0 = razor sharp center, 1 = smoothly blurred flanks!) */
-        double blur_mix = CLAMP(fmax((d - 0.35) / 0.85, extra_blur), 0.0, 1.0);
-        double fade     = exp(-d * 0.48) * alpha;
+        double focus_w  = exp(-d * d * 2.0);
+        double sc       = (0.82 + 0.18 * focus_w) * row_scale;
+        /* Delayed blur onset: center is razor-sharp, immediate left/right neighbors (~d=1) stay
+         * clearly readable with only ~22% soft focus, and outer flanks smoothly blur out!
+         */
+        double dist_blur = CLAMP((d - 0.72) / 1.25, 0.0, 1.0);
+        double blur_mix  = CLAMP(fmax(dist_blur, extra_blur), 0.0, 1.0);
+        double fade      = exp(-d * 0.34) * alpha;
 
-        if (focus_w > 0.25 && !s->focus_rail && extra_blur < 0.35) {
-            paint_soft_aura(s, cr, ox, wheel_y, 72.0, 22.0, ac, alpha * focus_w * (1.0 - extra_blur));
+        if (focus_w > 0.25 && foc_a > 0.05 && extra_blur < 0.35) {
+            paint_soft_aura(s, cr, ox, wheel_y, 68.0, 20.0, ac, alpha * focus_w * foc_a * (1.0 - extra_blur));
         }
 
         draw_text_dof(s, cr, cat->opts[i].label, ox, wheel_y - (above ? 6.0 : -6.0),
@@ -1215,12 +1229,12 @@ static void draw_option_row_pass(
 
         char vbuf[48];
         opt_format_value(s, &cat->opts[i], vbuf, sizeof(vbuf));
-        double vr = 0.80 + (ac.r - 0.80) * focus_w;
-        double vg = 0.86 + (ac.g - 0.86) * focus_w;
-        double vb = 0.90 + (ac.b - 0.90) * focus_w;
+        double vr = 0.82 + (ac.r - 0.82) * focus_w;
+        double vg = 0.87 + (ac.g - 0.87) * focus_w;
+        double vb = 0.91 + (ac.b - 0.91) * focus_w;
         draw_text_dof(s, cr, vbuf, ox, wheel_y + (above ? 13.0 : -13.0),
-                      0, 10, 600, 0.86 + 0.14 * focus_w, blur_mix, vr, vg, vb,
-                      fade * (0.70 + 0.26 * focus_w), true, is_moving);
+                      0, 10, 600, (0.88 + 0.12 * focus_w) * row_scale, blur_mix, vr, vg, vb,
+                      fade * (0.72 + 0.24 * focus_w), true, is_moving);
     }
 }
 
@@ -1237,53 +1251,52 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
     bool above = settings_places_above(s);
     double dir = above ? -1.0 : 1.0;
     double ed  = CLAMP(s->edit_spring.value, 0.0, 1.0);
+    double foc = CLAMP(s->focus_spring.value, 0.0, 1.0); /* 0 = rail focused, 1 = options focused */
     double br  = (1.0 - ed) * ep;
     double ea  = ed * ep;
     double opt_cx = CLAMP(pill_cx, 280.0, (double)width - 280.0);
     const SettingOpt *opt = current_opt(s);
 
     /* Smooth continuous readability mist (<= 0.66 alpha -> Hyprland blurs ONLY the pill!) */
-    paint_soft_mist(s, cr, opt_cx, pill_cy + dir * 74.0, 500.0, 92.0, 0.92 * ep);
+    paint_soft_mist(s, cr, opt_cx, pill_cy + dir * 64.0, 500.0, 82.0, 0.90 * ep);
 
-    bool opt_moving = fabs(s->opt_spring.velocity) > 0.02 ||
-                      fabs((double)s->opt_idx[s->cat_idx] - s->opt_spring.value) > 0.002;
-    bool ed_moving  = fabs(s->edit_spring.velocity) > 0.02 ||
-                      fabs((s->editing ? 1.0 : 0.0) - s->edit_spring.value) > 0.002;
+    bool opt_moving  = fabs(s->opt_spring.velocity) > 0.02 ||
+                       fabs((double)s->opt_idx[s->cat_idx] - s->opt_spring.value) > 0.002;
+    bool ed_moving   = fabs(s->edit_spring.velocity) > 0.02 ||
+                       fabs((s->editing ? 1.0 : 0.0) - s->edit_spring.value) > 0.002;
+    bool foc_moving  = fabs(s->focus_spring.velocity) > 0.02 ||
+                       fabs((s->focus_rail ? 0.0 : 1.0) - s->focus_spring.value) > 0.002;
     double swap_t    = CLAMP(s->cat_swap_spring.value, 0.0, 1.0);
     bool swap_moving = (swap_t < 0.998);
 
-    /* 2. BROWSE MODE: Horizontal depth-of-field option wheel with silky category cross-glide! */
+    /* 2. BROWSE MODE: Smooth Rail<->Options vertical depth spring + horizontal DoF blur + category glide! */
     if (br > 0.01) {
-        double wheel_y  = pill_cy + dir * (62.0 + ed * 14.0);
-        double dim_opts = s->focus_rail ? 0.56 : 1.0;
+        /* Pressing Up/Down smoothly lifts/settles, sharpens/softens, and brightens/dims the option row! */
+        double wheel_y   = pill_cy + dir * (56.0 + 10.0 * foc + ed * 14.0);
+        double row_alpha = (0.48 + 0.52 * foc) * br;
+        double row_scale = 0.93 + 0.07 * foc;
+        double foc_blur  = 0.42 * (1.0 - foc);
 
-        /* Outgoing category smoothly glides slightly, blurs, and fades out! */
         if (swap_moving && s->prev_cat_idx >= 0 && s->prev_cat_idx != s->cat_idx) {
-            double out_a = pow(1.0 - swap_t, 1.45) * br * dim_opts;
+            double out_a = pow(1.0 - swap_t, 1.45) * row_alpha;
             double out_x = -(double)s->cat_swap_dir * 42.0 * swap_t;
             draw_option_row_pass(s, cr, s->prev_cat_idx, s->prev_opt_val,
                                  opt_cx, wheel_y, above, ac, out_a, out_x,
-                                 CLAMP(swap_t * 1.15, 0.0, 1.0), true);
+                                 fmax(foc_blur, CLAMP(swap_t * 1.15, 0.0, 1.0)),
+                                 row_scale, foc, true);
         }
 
-        /* Incoming / active category smoothly glides in, sharpens, and settles! */
-        double in_a    = (swap_moving ? pow(swap_t, 0.85) : 1.0) * br * dim_opts;
+        double in_a    = (swap_moving ? pow(swap_t, 0.85) : 1.0) * row_alpha;
         double in_x    = swap_moving ? ((double)s->cat_swap_dir * 42.0 * (1.0 - swap_t)) : 0.0;
-        double in_blur = swap_moving ? CLAMP((1.0 - swap_t) * 1.10, 0.0, 1.0) : 0.0;
+        double in_blur = fmax(foc_blur, swap_moving ? CLAMP((1.0 - swap_t) * 1.10, 0.0, 1.0) : 0.0);
         draw_option_row_pass(s, cr, s->cat_idx, s->opt_spring.value,
                              opt_cx, wheel_y, above, ac, in_a, in_x, in_blur,
-                             opt_moving || ed_moving || swap_moving);
-
-        /* Clean 1-line description ONLY (redundant keyboard-hint clutter removed!) */
-        const char *desc = (s->toast[0] && s->anim_time <= s->toast_until) ? s->toast : opt->desc;
-        draw_text_dof(s, cr, desc, opt_cx, wheel_y + dir * 42.0,
-                      0, 10, 500, 1.0, in_blur * 0.6, 0.88, 0.93, 0.96, 0.78 * in_a,
-                      true, ed_moving || swap_moving);
+                             row_scale, foc, opt_moving || ed_moving || swap_moving || foc_moving);
     }
 
-    /* 3. EDIT MODE: Rich Live Visual Preview floating cleanly above the morphed pill! */
+    /* 3. EDIT MODE: Pure live visual previews ONLY (zero redundant slop descriptions!) */
     if (ea > 0.01) {
-        double prev_y = pill_cy + dir * (74.0 - (1.0 - ed) * 14.0);
+        double prev_y = pill_cy + dir * (66.0 - (1.0 - ed) * 14.0);
 
         if (opt->id == OID_EDGE_MARGIN) {
             double edge_y = above ? (double)height : 0.0;
@@ -1297,69 +1310,47 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             cairo_line_to(cr, pill_cx + 6.0, p_edge + (above ? 2.0 : -2.0));
             cairo_stroke(cr);
 
-            char rtxt[64];
-            snprintf(rtxt, sizeof(rtxt), "↕  %d px from screen edge", s->cfg.edge_margin_px);
+            char rtxt[48];
+            snprintf(rtxt, sizeof(rtxt), "↕  %d px", s->cfg.edge_margin_px);
             draw_text_smooth(s, cr, rtxt, opt_cx, prev_y, 0, 14, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
-            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 24.0,
-                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.72 * ea, true, ed_moving);
 
         } else if (opt->id == OID_POSITION) {
             draw_position_preview(s, cr, opt_cx, prev_y + dir * 10.0, s->cfg.position, ac, ea);
-            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 50.0,
-                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.74 * ea, true, ed_moving);
 
         } else if (opt->id == OID_CAPTIONS) {
             draw_captions_preview(cr, opt_cx, prev_y, s->cfg.preview_expressive, ea);
-            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 32.0,
-                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.74 * ea, true, ed_moving);
 
         } else if (opt->id == OID_THEME || opt->id == OID_GLOW_INTENSITY ||
                    opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME) {
             draw_mini_waveform_preview(cr, opt_cx, prev_y, s->anim_time, &s->cfg, &s->theme, s->active_lang, ea);
-            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 28.0,
-                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.74 * ea, true, ed_moving);
 
         } else if (opt->id == OID_CLEANUP_MODE) {
-            draw_text_smooth(s, cr, "Spoken:  \"uh so like, fix the bug\"", opt_cx, prev_y + dir * 26.0,
-                             0, 10, 400, 1.0, 0.78, 0.84, 0.88, 0.68 * ea, true, ed_moving);
             const char *out_ex = (s->cfg.cleanup_mode == VOX_CLEANUP_FAITHFUL)
-                ? "Output:  \"Fix the bug.\""
+                ? "\"uh fix the bug\"  →  \"Fix the bug.\""
                 : ((s->cfg.cleanup_mode == VOX_CLEANUP_MINIMAL)
-                    ? "Output:  \"Uh, so like, fix the bug.\""
-                    : "Output:  \"uh so like fix the bug\"");
+                    ? "\"uh fix the bug\"  →  \"Uh, fix the bug.\""
+                    : "\"uh fix the bug\"  →  \"uh fix the bug\"");
             draw_text_smooth(s, cr, out_ex, opt_cx, prev_y, 0, 13, 600, 1.0, ac.r, ac.g, ac.b, ea, true, ed_moving);
 
         } else if (opt->id == OID_HW_TIER) {
             int ti = current_hw_tier_idx(&s->cfg);
-            const char *detail = (ti == 0)
-                ? "Gemma 4 E4B · ~5.7 GB VRAM · Highest accuracy & punctuation"
-                : ((ti == 1)
-                    ? "Gemma 4 E2B · ~3.4 GB VRAM · Fastest for 8 GB GPUs"
-                    : "Gemma 4 E2B · 0 GB VRAM · Safe CPU fallback for laptops");
-            draw_text_smooth(s, cr, detail, opt_cx, prev_y, 0, 12, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
             char hwline[160];
-            snprintf(hwline, sizeof(hwline), "Detected: %s · %.0f GB VRAM · %d threads (Recommended: %s)",
+            snprintf(hwline, sizeof(hwline), "%s · %.0f GB  —  %s",
                      s->hw.gpu_name, (double)s->hw.vram_total_mb / 1024.0,
-                     s->hw.cpu_threads, volly_hw_tier_name(s->hw.recommended_tier));
-            draw_text_smooth(s, cr, hwline, opt_cx, prev_y + dir * 24.0,
-                             0, 10, 500, 1.0, ac.r, ac.g, ac.b, 0.86 * ea, true, ed_moving);
+                     ti == 0 ? "E4B (~5.7 GB)" : (ti == 1 ? "E2B (~3.4 GB)" : "E2B CPU (0 GB)"));
+            draw_text_smooth(s, cr, hwline, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
         } else if (opt->uses_mic_meter) {
             double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
             bool speech = (live_db >= s->cfg.audio_noise_gate_db);
-            char mline[80];
-            snprintf(mline, sizeof(mline), "Live Mic: %.0f dB  ·  %s", live_db,
-                     speech ? "Speech Detected" : "Gated (Room Noise)");
+            char mline[64];
+            snprintf(mline, sizeof(mline), "%.0f dB  ·  %s", live_db, speech ? "Speech" : "Gated");
             draw_text_smooth(s, cr, mline, opt_cx, prev_y, 0, 13, 600, 1.0,
                              speech ? ac.r : 0.84, speech ? ac.g : 0.89, speech ? ac.b : 0.93,
                              ea, true, ed_moving);
-            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 24.0,
-                             0, 10, 400, 1.0, 0.82, 0.88, 0.92, 0.70 * ea, true, ed_moving);
 
         } else {
             draw_text_smooth(s, cr, opt->label, opt_cx, prev_y, 0, 14, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
-            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 24.0,
-                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.76 * ea, true, ed_moving);
         }
     }
 }
@@ -1551,6 +1542,11 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     if (fabs(1.0 - s->cat_swap_spring.value) < 0.003 && fabs(s->cat_swap_spring.velocity) < 0.02) {
         vox_spring_reset(&s->cat_swap_spring, 1.0);
         s->prev_cat_idx = s->cat_idx;
+    }
+    double target_foc = s->focus_rail ? 0.0 : 1.0;
+    vox_spring_step(&s->focus_spring, target_foc, dt);
+    if (fabs(target_foc - s->focus_spring.value) < 0.002 && fabs(s->focus_spring.velocity) < 0.02) {
+        vox_spring_reset(&s->focus_spring, target_foc);
     }
     vox_spring_step(&s->opt_spring, (double)s->opt_idx[s->cat_idx], dt);
     if (fabs((double)s->opt_idx[s->cat_idx] - s->opt_spring.value) < 0.002 && fabs(s->opt_spring.velocity) < 0.02) {
@@ -1890,6 +1886,7 @@ int vox_settings_run(const char *config_path) {
         vox_spring_init(&s.cat_glow[i], (i == s.cat_idx) ? 1.0 : 0.0, 240.0, 31.0);
     }
     vox_spring_init(&s.cat_swap_spring, 1.0, 290.0, 35.0);
+    vox_spring_init(&s.focus_spring,    1.0, 260.0, 33.0);
     vox_spring_init(&s.opt_spring,    0.0, 260.0, 33.0);
     vox_spring_init(&s.edit_spring,   0.0, 250.0, 32.0);
     vox_spring_init(&s.pill_w_spring, SET_PILL_BROWSE_W, 240.0, 32.0);
