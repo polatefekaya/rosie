@@ -298,8 +298,10 @@ char *vox_deliver_process_transcript_ex(
     }
 
     char *result = NULL;
-    if (!selection && cfg->cleanup_mode == VOLLY_CLEANUP_FAITHFUL && final_text && *final_text) {
-        char *scrubbed = volly_llm_strip_fillers(final_text);
+    if (!selection &&
+        (cfg->cleanup_mode == VOLLY_CLEANUP_FAITHFUL || cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) &&
+        final_text && *final_text) {
+        char *scrubbed = volly_llm_strip_fillers_ex(final_text, cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED);
         result = scrubbed ? g_strdup(scrubbed) : g_strdup(final_text);
         free(scrubbed);
     } else {

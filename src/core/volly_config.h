@@ -45,6 +45,11 @@ typedef enum {
     VOLLY_CLEANUP_MINIMAL,
     /* Bypass LLM completely for normal dictation (raw ASR output). */
     VOLLY_CLEANUP_OFF,
+    /* Aggressive editorial polish: strictly removes fillers, stutters, repeated phrases,
+     * verbal crutches ("like", "you know", "kind of thing", "so yeah", "the thing is"),
+     * and broken restarts into crisp, publication-ready prose.
+     */
+    VOLLY_CLEANUP_POLISHED,
 } VollyCleanupMode;
 
 typedef enum {
@@ -113,6 +118,9 @@ typedef struct {
     int                 preview_interval_ms;
     int                 preview_threads;
     bool                preview_use_gpu;
+    double              preview_expr_min_px;   /* whisper font size in px (default 16.0) */
+    double              preview_expr_max_px;   /* SHOUT font size in px (default 29.0) */
+    double              preview_expr_curve;    /* loudness response curve (0.4..2.0, default 1.0) */
 
     /* Primary (default) & secondary spoken languages ([language] in config.toml). */
     char               *primary_language;
@@ -192,6 +200,10 @@ bool        volly_cleanup_mode_parse(const char *name, VollyCleanupMode *out);
 const char *volly_cleanup_mode_name(VollyCleanupMode mode);
 bool        volly_expressive_parse(const char *name, VollyExpressiveMode *out);
 const char *volly_expressive_name(VollyExpressiveMode mode);
+
+/* Shared vocal-volume -> typography mapping used identically by Linux & Windows HUD/Settings! */
+double volly_expressive_px(double u, double min_px, double max_px, double curve);
+int    volly_expressive_weight(double u, double curve);
 
 #ifdef __cplusplus
 }

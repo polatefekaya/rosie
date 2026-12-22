@@ -59,6 +59,9 @@ struct VollyWinHud {
     int                 edge_margin_px;
     int                 side_margin_px;
     VollyExpressiveMode expr_mode;
+    double              expr_min_px;
+    double              expr_max_px;
+    double              expr_curve;
     VollyGlowRgb        palette[3];
 
     VollyGlowMode       mode;
@@ -95,18 +98,12 @@ static double dclamp(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static float intensity_to_dip(double u) {
-    double c = dclamp(u, 0.0, 1.0);
-    double s = 0.55 * (log1p(2.5 * c) / log1p(2.5)) + 0.45 * pow(c, 1.35);
-    return (float)(16.0 + 13.0 * s);
+static float intensity_to_dip(const VollyWinHud *h, double u) {
+    return (float)volly_expressive_px(u, h->expr_min_px, h->expr_max_px, h->expr_curve);
 }
 
-static int intensity_to_weight(double u) {
-    if (u >= 0.85) return 800;
-    if (u >= 0.68) return 700;
-    if (u >= 0.52) return 600;
-    if (u >= 0.22) return 500;
-    return 400;
+static int intensity_to_weight(const VollyWinHud *h, double u) {
+    return volly_expressive_weight(u, h->expr_curve);
 }
 
 static bool parse_hex_rgb(const char *hex, VollyGlowRgb *out) {
@@ -223,8 +220,8 @@ static void hud_draw_kinetic_captions(VollyWinHud *h, float pill_cx, float pill_
     for (size_t i = 0; i < h->cap_count; i++) {
         const WinCapWord *w = &h->cap_words[i];
         double u = (h->expr_mode == VOLLY_EXPR_OFF) ? 0.35 : (double)w->u_peak;
-        wdip[i] = (h->expr_mode == VOLLY_EXPR_OFF) ? 19.0f : intensity_to_dip(u);
-        wwt[i]  = (h->expr_mode == VOLLY_EXPR_OFF) ? 500   : intensity_to_weight(u);
+        wdip[i] = (h->expr_mode == VOLLY_EXPR_OFF) ? 19.0f : intensity_to_dip(h, u);
+        wwt[i]  = (h->expr_mode == VOLLY_EXPR_OFF) ? 500   : intensity_to_weight(h, u);
         volly_gpu_measure_text(h->gpu, w->text, wdip[i], wwt[i], &ww[i], &wh[i], NULL);
     }
 
@@ -481,6 +478,9 @@ VollyWinHud *volly_win_hud_create(HINSTANCE hinst, const VollyConfig *cfg) {
     h->edge_margin_px = cfg ? cfg->edge_margin_px : 26;
     h->side_margin_px = cfg ? cfg->side_margin_px : 28;
     h->expr_mode      = cfg ? cfg->preview_expressive : VOLLY_EXPR_CHAR;
+    h->expr_min_px    = cfg ? cfg->preview_expr_min_px : 16.0;
+    h->expr_max_px    = cfg ? cfg->preview_expr_max_px : 29.0;
+    h->expr_curve     = cfg ? cfg->preview_expr_curve  : 1.0;
     resolve_palette(cfg, cfg ? cfg->primary_language : "en", h->palette);
 
     WNDCLASSEXW wc;
@@ -624,6 +624,9 @@ void volly_win_hud_reload_config(VollyWinHud *h, const VollyConfig *cfg) {
     h->edge_margin_px = cfg->edge_margin_px;
     h->side_margin_px = cfg->side_margin_px;
     h->expr_mode      = cfg->preview_expressive;
+    h->expr_min_px    = cfg->preview_expr_min_px;
+    h->expr_max_px    = cfg->preview_expr_max_px;
+    h->expr_curve     = cfg->preview_expr_curve;
     resolve_palette(cfg, h->lang_code[0] ? h->lang_code : cfg->primary_language, h->palette);
     hud_reposition(h);
 }

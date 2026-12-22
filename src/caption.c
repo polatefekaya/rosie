@@ -57,6 +57,9 @@ struct VoxCaption {
     int                   mist_qh;
     VoxCaptionMode        mode;
     VoxExpressiveMode     expr_mode;
+    double                expr_min_px;
+    double                expr_max_px;
+    double                expr_curve;
     double                last_dt;
     VoxSpring             mode_alpha;
     VoxSpring             mist_cx;
@@ -85,37 +88,20 @@ static char *norm_key(const char *s) {
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
-/* Balanced perceptual S-curve (gentle log + subtle top shoulder) across 16.0..29.0 px:
- *   0.00 (whisper)  -> 16.0 px (regular 400 — soft & always legible)
- *   0.20 (soft)     -> 19.0 px (medium 500)
- *   0.45 (normal)   -> 22.3 px (medium 500)
- *   0.70 (emphasis) -> 25.4 px (semibold 600)
- *   1.00 (YELL!)    -> 29.0 px (extra-bold 800 — punchy without shattering line readability)
- */
-static double intensity_to_px(double u) {
-    double c = CLAMP(u, 0.0, 1.0);
-    double s = 0.55 * (log1p(2.5 * c) / log1p(2.5)) + 0.45 * pow(c, 1.35);
-    return 16.0 + 13.0 * s;
-}
-
-static int intensity_to_weight(double u) {
-    if (u >= 0.85) return 800;
-    if (u >= 0.68) return 700;
-    if (u >= 0.52) return 600;
-    if (u >= 0.22) return 500;
-    return 400;
-}
-
-static char *build_word_markup(const AnimWord *w, VoxCaptionMode mode, VoxExpressiveMode expr) {
+static char *build_word_markup(const VoxCaption *cap, const AnimWord *w, VoxCaptionMode mode, VoxExpressiveMode expr) {
     if (mode == VOX_CAP_STREAMING || expr == VOX_EXPR_OFF) {
         g_autofree char *esc = g_markup_escape_text(w->text, -1);
         return g_strdup_printf("<span size=\"%d\" weight=\"500\">%s</span>", 14848, esc);
     }
 
+    double min_px = cap ? cap->expr_min_px : 16.0;
+    double max_px = cap ? cap->expr_max_px : 29.0;
+    double curve  = cap ? cap->expr_curve  : 1.0;
+
     if (expr == VOX_EXPR_WORD) {
-        double px = intensity_to_px(w->u_peak);
+        double px = volly_expressive_px(w->u_peak, min_px, max_px, curve);
         int size_pango = (int)lrint(px * 0.75 * 1024.0);
-        int weight = intensity_to_weight(w->u_peak);
+        int weight = volly_expressive_weight(w->u_peak, curve);
         g_autofree char *esc = g_markup_escape_text(w->text, -1);
         return g_strdup_printf("<span size=\"%d\" weight=\"%d\">%s</span>", size_pango, weight, esc);
     }
@@ -137,9 +123,9 @@ static char *build_word_markup(const AnimWord *w, VoxCaptionMode mode, VoxExpres
         /* Gentle intra-word arch so letters flow smoothly without jagged height jumps. */
         double u    = CLAMP(edge * (1.0 - 0.42 * arch) + (double)w->u_peak * (0.42 * arch), 0.0, 1.0);
 
-        double px = intensity_to_px(u);
+        double px = volly_expressive_px(u, min_px, max_px, curve);
         int size_pango = ((int)lrint(px * 0.75 * 2.0)) * 512;
-        int weight = intensity_to_weight(u);
+        int weight = volly_expressive_weight(u, curve);
 
         if (size_pango != cur_size || weight != cur_weight) {
             if (cur_size != -1) g_string_append(out, "</span>");
@@ -179,9 +165,12 @@ VoxCaption *vox_caption_new(void) {
     VoxCaption *cap = g_new0(VoxCaption, 1);
     cap->words     = g_ptr_array_new_with_free_func(anim_word_free);
     cap->font_desc = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans 14");
-    cap->mode      = VOX_CAP_HIDDEN;
-    cap->expr_mode = VOX_EXPR_CHAR;
-    cap->last_dt   = 0.016;
+    cap->mode        = VOX_CAP_HIDDEN;
+    cap->expr_mode   = VOX_EXPR_CHAR;
+    cap->expr_min_px = 16.0;
+    cap->expr_max_px = 29.0;
+    cap->expr_curve  = 1.0;
+    cap->last_dt     = 0.016;
     vox_spring_init(&cap->mode_alpha, 0.0, 210.0, 24.0);
     vox_spring_init(&cap->mist_cx,    0.0, 200.0, 24.0);
     vox_spring_init(&cap->mist_cy,    0.0, 200.0, 24.0);
@@ -204,6 +193,22 @@ void vox_caption_clear(VoxCaption *cap) {
     cap->mode      = VOX_CAP_HIDDEN;
     cap->mist_init = false;
     vox_spring_reset(&cap->mode_alpha, 0.0);
+}
+
+void vox_caption_set_mapping(VoxCaption *cap, double min_px, double max_px, double curve) {
+    if (!cap) return;
+    if (fabs(cap->expr_min_px - min_px) < 0.01 &&
+        fabs(cap->expr_max_px - max_px) < 0.01 &&
+        fabs(cap->expr_curve  - curve)  < 0.01) {
+        return;
+    }
+    cap->expr_min_px = min_px;
+    cap->expr_max_px = max_px;
+    cap->expr_curve  = curve;
+    for (guint i = 0; i < cap->words->len; i++) {
+        AnimWord *w = (AnimWord *)g_ptr_array_index(cap->words, i);
+        w->dirty = true;
+    }
 }
 
 void vox_caption_set_mode(VoxCaption *cap, VoxCaptionMode mode) {
@@ -370,7 +375,7 @@ static void ensure_word_surface(VoxCaption *cap, AnimWord *w, double dev_scale) 
     PangoLayout *layout = pango_cairo_create_layout(mcr);
     pango_layout_set_font_description(layout, cap->font_desc);
 
-    g_autofree char *markup = build_word_markup(w, cap->mode, cap->expr_mode);
+    g_autofree char *markup = build_word_markup(cap, w, cap->mode, cap->expr_mode);
     if (markup && pango_parse_markup(markup, -1, 0, NULL, NULL, NULL, NULL)) {
         pango_layout_set_markup(layout, markup, -1);
     } else {

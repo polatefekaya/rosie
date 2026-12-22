@@ -46,6 +46,9 @@ void vox_caption_set_kinetic(
     VoxExpressiveMode          expr_mode
 );
 
+/* Update expressive voice-to-typography mapping bounds & response curve live. */
+void vox_caption_set_mapping(VoxCaption *cap, double min_px, double max_px, double curve);
+
 /* Update from plain UTF-8 text (e.g. token-by-token LLM stream or paused buffer). */
 void vox_caption_set_plain(VoxCaption *cap, const char *utf8_text, VoxCaptionMode mode);
 

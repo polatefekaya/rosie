@@ -93,7 +93,7 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
     }, 5 },
     { "Model", {
         { WOID_HW_TIER,          "Model",        WOPT_CHOICE,   0.0,    2.0,   1.0, false },
-        { WOID_CLEANUP_MODE,     "Cleanup",      WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_CLEANUP_MODE,     "Cleanup",      WOPT_CHOICE,   0.0,    3.0,   1.0, false },
         { WOID_APP_AWARE,        "App-Aware",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_IDLE_UNLOAD,      "Idle Unload",  WOPT_CHOICE,   0.0,    4.0,   1.0, false },
         { WOID_ON_DEMAND,        "On-Demand",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -128,8 +128,12 @@ static const char *const kStopLabels[]    = { "Start", "Mid", "Glow" };
 static const char *const kChanLabels[]    = { "Hue", "Sat", "Light" };
 static const char *const kCapNames[]      = { "char", "word", "off" };
 static const char *const kCapLabels[]     = { "Per-Char", "Per-Word", "Static" };
-static const char *const kCleanupNames[]  = { "faithful", "minimal", "off" };
-static const char *const kCleanupLabels[] = { "Faithful", "Minimal", "Off" };
+static const char *const kCapRowLabels[]  = { "Style", "Min", "Max", "Curve" };
+static const VollyCleanupMode kCleanupModes[] = {
+    VOLLY_CLEANUP_POLISHED, VOLLY_CLEANUP_FAITHFUL, VOLLY_CLEANUP_MINIMAL, VOLLY_CLEANUP_OFF
+};
+static const char *const kCleanupNames[]  = { "polished", "faithful", "minimal", "off" };
+static const char *const kCleanupLabels[] = { "Polished", "Faithful", "Minimal", "Off" };
 static const int         kIdleVals[]      = { 0, 60, 180, 300, 600 };
 static const char *const kIdleLabels[]    = { "Never", "1 min", "3 min", "5 min", "10 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
@@ -173,6 +177,11 @@ typedef struct {
     double                    custom_h[3], custom_s[3], custom_l[3];
     bool                      custom_dirty;
     double                    custom_save_at;
+
+    /* Interactive Voice-Mapping Tuner inside HUD -> Captions (↑/↓: Style/Min/Max/Curve, ←/→: tune!) */
+    int                       cap_row;
+    bool                      cap_dirty;
+    double                    cap_save_at;
 
     double                    anim_time;
     int64_t                   last_tick_us;
@@ -360,6 +369,44 @@ static void custom_theme_enter(WinSettings *s) {
     s->custom_save_at = s->anim_time + 0.18;
 }
 
+static void cap_tuner_flush_save(WinSettings *s) {
+    if (!s || !s->cap_dirty || !s->cfg) return;
+    s->cap_dirty = false;
+    if (s->config_path) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "\"%s\"", kCapNames[iclamp((int)s->cfg->preview_expressive, 0, 2)]);
+        volly_config_write_key(s->config_path, "preview", "expressive_text", buf);
+        fmt_toml_double(buf, sizeof(buf), "%.1f", s->cfg->preview_expr_min_px);
+        volly_config_write_key(s->config_path, "preview", "expressive_min_px", buf);
+        fmt_toml_double(buf, sizeof(buf), "%.1f", s->cfg->preview_expr_max_px);
+        volly_config_write_key(s->config_path, "preview", "expressive_max_px", buf);
+        fmt_toml_double(buf, sizeof(buf), "%.2f", s->cfg->preview_expr_curve);
+        volly_config_write_key(s->config_path, "preview", "expressive_curve", buf);
+    }
+    if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
+}
+
+static void cap_tuner_step(WinSettings *s, int dir) {
+    if (!s || !s->cfg) return;
+    if (s->cap_row == 0) {
+        int next = ((int)s->cfg->preview_expressive + dir + 3) % 3;
+        s->cfg->preview_expressive = (VollyExpressiveMode)next;
+    } else if (s->cap_row == 1) {
+        double v = dclamp(s->cfg->preview_expr_min_px + (double)dir * 1.0, 10.0, 24.0);
+        if (v > s->cfg->preview_expr_max_px - 3.0) v = s->cfg->preview_expr_max_px - 3.0;
+        s->cfg->preview_expr_min_px = v;
+    } else if (s->cap_row == 2) {
+        double v = dclamp(s->cfg->preview_expr_max_px + (double)dir * 1.0, 18.0, 46.0);
+        if (v < s->cfg->preview_expr_min_px + 3.0) v = s->cfg->preview_expr_min_px + 3.0;
+        s->cfg->preview_expr_max_px = v;
+    } else {
+        s->cfg->preview_expr_curve = dclamp(round((s->cfg->preview_expr_curve + (double)dir * 0.1) * 10.0) / 10.0, 0.4, 2.0);
+    }
+    s->cap_dirty   = true;
+    s->cap_save_at = s->anim_time + 0.16;
+    s->pill_kick.velocity += 75.0;
+}
+
 static void on_win_mic_pcm(const float *samples, size_t count, void *ud) {
     WinSettings *s = (WinSettings *)ud;
     if (!s || !samples || count == 0) return;
@@ -376,6 +423,7 @@ static void sync_mic_meter(WinSettings *s) {
     bool want = s->editing && !s->closing && (
         s->custom_studio || opt->uses_mic_meter ||
         opt->id == WOID_THEME || opt->id == WOID_GLOW_INTENSITY ||
+        opt->id == WOID_CAPTIONS ||
         opt->id == WOID_PRIMARY_THEME || opt->id == WOID_SECONDARY_THEME
     );
     if (want && !s->mic_stream) {
@@ -393,7 +441,8 @@ static int opt_choice_count(WinOptId id) {
     switch (id) {
         case WOID_POSITION: return 7;
         case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return 6;
-        case WOID_CAPTIONS: case WOID_HW_TIER: case WOID_CLEANUP_MODE: return 3;
+        case WOID_CAPTIONS: case WOID_HW_TIER: return 3;
+        case WOID_CLEANUP_MODE: return 4;
         case WOID_IDLE_UNLOAD: return 5;
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return 10;
         case WOID_HIST_RAM: case WOID_HIST_DISK: return 8;
@@ -407,7 +456,7 @@ static const char *opt_choice_label(WinOptId id, int idx) {
         case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return kThemeLabels[iclamp(idx, 0, 5)];
         case WOID_CAPTIONS: return kCapLabels[iclamp(idx, 0, 2)];
         case WOID_HW_TIER: return kTierLabels[iclamp(idx, 0, 2)];
-        case WOID_CLEANUP_MODE: return kCleanupLabels[iclamp(idx, 0, 2)];
+        case WOID_CLEANUP_MODE: return kCleanupLabels[iclamp(idx, 0, 3)];
         case WOID_IDLE_UNLOAD: return kIdleLabels[iclamp(idx, 0, 4)];
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return kLangLabels[iclamp(idx, 0, 9)];
         case WOID_HIST_RAM: return kRamLabels[iclamp(idx, 0, 7)];
@@ -432,7 +481,12 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_CAPTIONS:         return (double)c->preview_expressive;
         case WOID_EDGE_MARGIN:      return (double)c->edge_margin_px;
         case WOID_HW_TIER:          return (double)current_hw_tier_idx(c);
-        case WOID_CLEANUP_MODE:     return (double)c->cleanup_mode;
+        case WOID_CLEANUP_MODE: {
+            for (int i = 0; i < 4; i++) {
+                if (kCleanupModes[i] == c->cleanup_mode) return (double)i;
+            }
+            return 1.0;
+        }
         case WOID_APP_AWARE:        return c->app_aware ? 1.0 : 0.0;
         case WOID_IDLE_UNLOAD: {
             int v = c->asr_idle_unload_secs > 0 ? c->asr_idle_unload_secs : c->llm_idle_unload_secs;
@@ -609,8 +663,8 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             break;
         }
         case WOID_CLEANUP_MODE: {
-            int idx = iclamp((int)lrint(raw_val), 0, 2);
-            s->cfg->cleanup_mode = (VollyCleanupMode)idx;
+            int idx = iclamp((int)lrint(raw_val), 0, 3);
+            s->cfg->cleanup_mode = kCleanupModes[idx];
             snprintf(tval, sizeof(tval), "\"%s\"", kCleanupNames[idx]);
             if (p) volly_config_write_key(p, "llm", "cleanup_mode", tval);
             break;
@@ -768,17 +822,23 @@ static void draw_position_preview(WinSettings *s, float cx, float cy, VollyPosit
 
 static void draw_captions_preview(WinSettings *s, float cx, float cy, VollyExpressiveMode mode, float alpha) {
     static const char *const kWords[] = { "whisper", "softly,", "speak", "normal,", "SHOUT!" };
-    static const double      kVol[]   = { 0.08, 0.14, 0.46, 0.50, 1.00 };
+    double                   kVol[5]  = { 0.08, 0.16, 0.46, 0.54, 1.00 };
+    if (s->mic_stream && s->meter_spring.value > 0.05) {
+        kVol[2] = dclamp(0.10 + 0.90 * s->meter_spring.value, 0.08, 1.0);
+    }
+    double min_px = s->cfg ? s->cfg->preview_expr_min_px : 16.0;
+    double max_px = s->cfg ? s->cfg->preview_expr_max_px : 29.0;
+    double curve  = s->cfg ? s->cfg->preview_expr_curve  : 1.0;
+
     float widths[5] = {0}, total_w = 0.0f, max_b = 14.0f;
 
     for (int i = 0; i < 5; i++) {
-        float dip = 18.0f;
+        float dip = 19.0f;
         int wt = 500;
         if (mode != VOLLY_EXPR_OFF) {
-            double u  = kVol[i];
-            double sc = 0.55 * (log1p(2.5 * u) / log1p(2.5)) + 0.45 * pow(u, 1.35);
-            dip = (float)(14.0 + 13.0 * sc);
-            wt  = (u >= 0.85) ? 800 : ((u >= 0.45) ? 500 : 400);
+            double u = kVol[i];
+            dip = (float)volly_expressive_px(u, min_px, max_px, curve);
+            wt  = volly_expressive_weight(u, curve);
         }
         float b = 14.0f;
         volly_gpu_measure_text(s->gpu, kWords[i], dip, wt, &widths[i], NULL, &b);
@@ -796,9 +856,8 @@ static void draw_captions_preview(WinSettings *s, float cx, float cy, VollyExpre
             for (size_t c = 0; c < len; c++) {
                 double t    = (len > 1) ? ((double)c / (double)(len - 1)) : 0.5;
                 double u    = dclamp(kVol[i] * (0.72 + 0.36 * sin(t * M_PI)), 0.0, 1.0);
-                double sc   = 0.55 * (log1p(2.5 * u) / log1p(2.5)) + 0.45 * pow(u, 1.35);
-                float  dip  = (float)(14.0 + 13.5 * sc);
-                int    wt   = (u >= 0.82) ? 800 : ((u >= 0.42) ? 500 : 400);
+                float  dip  = (float)volly_expressive_px(u, min_px, max_px, curve);
+                int    wt   = volly_expressive_weight(u, curve);
                 char chs[2] = { kWords[i][c], '\0' };
                 float cw = 0.0f;
                 volly_gpu_measure_text(s->gpu, chs, dip, wt, &cw, NULL, NULL);
@@ -807,13 +866,12 @@ static void draw_captions_preview(WinSettings *s, float cx, float cy, VollyExpre
             }
             cur_x = lx + 8.0f;
         } else {
-            float dip = 18.0f;
+            float dip = 19.0f;
             int wt = 500;
             if (mode == VOLLY_EXPR_WORD) {
-                double u  = kVol[i];
-                double sc = 0.55 * (log1p(2.5 * u) / log1p(2.5)) + 0.45 * pow(u, 1.35);
-                dip = (float)(14.0 + 13.0 * sc);
-                wt  = (u >= 0.85) ? 800 : ((u >= 0.45) ? 500 : 400);
+                double u = kVol[i];
+                dip = (float)volly_expressive_px(u, min_px, max_px, curve);
+                wt  = volly_expressive_weight(u, curve);
             }
             volly_gpu_draw_text_baseline(s->gpu, kWords[i], cur_x, base_y, dip, wt, 1.0f, 0.98f, 0.99f, 1.0f, wa, true);
             cur_x += widths[i] + 8.0f;
@@ -1015,9 +1073,13 @@ static void settings_render_frame(WinSettings *s) {
             }
         } else if (opt->id == WOID_CLEANUP_MODE) {
             VollyCleanupMode cm = s->cfg ? s->cfg->cleanup_mode : VOLLY_CLEANUP_FAITHFUL;
-            const char *ex = (cm == VOLLY_CLEANUP_FAITHFUL) ? "\"uh fix the bug\"  \xE2\x86\x92  \"Fix the bug.\""
-                           : ((cm == VOLLY_CLEANUP_MINIMAL) ? "\"uh fix the bug\"  \xE2\x86\x92  \"Uh, fix the bug.\""
-                                                            : "\"uh fix the bug\"  \xE2\x86\x92  \"uh fix the bug\"");
+            const char *ex = (cm == VOLLY_CLEANUP_POLISHED)
+                ? "\"uh the thing is fix the fix the bug, so yeah\"  \xE2\x86\x92  \"Fix the bug.\""
+                : ((cm == VOLLY_CLEANUP_FAITHFUL)
+                    ? "\"uh fix the bug\"  \xE2\x86\x92  \"Fix the bug.\""
+                    : ((cm == VOLLY_CLEANUP_MINIMAL)
+                        ? "\"uh fix the bug\"  \xE2\x86\x92  \"Uh, fix the bug.\""
+                        : "\"uh fix the bug\"  \xE2\x86\x92  \"uh fix the bug\""));
             volly_gpu_draw_text(s->gpu, ex, opt_cx, prev_y, 0, 17.0f, 600, 1.0f, 0.0f, (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
         } else if (opt->id == WOID_HW_TIER) {
             int ti = current_hw_tier_idx(s->cfg);
@@ -1168,6 +1230,65 @@ static void settings_render_frame(WinSettings *s) {
             volly_gpu_draw_text(s->gpu, kPosLabels[iclamp((int)pos, 0, 6)], pill_cx, pill_cy, 0, 16.0f, 700, 1.0f, 0.0f,
                                 0.98f, 0.99f, 1.0f, ea_std, false);
 
+        } else if (ea_std > 0.01f && opt->id == WOID_CAPTIONS) {
+            int cr_i = iclamp(s->cap_row, 0, 3);
+            for (int r = 0; r < 4; r++) {
+                float dy = pill_cy + ((float)r - 1.5f) * 5.2f;
+                bool active_r = (r == cr_i);
+                volly_gpu_fill_circle(s->gpu, px0 + 18.0f, dy, active_r ? 2.2f : 1.3f,
+                                      active_r ? (float)(ac.r * 0.4 + 0.6) : 0.78f,
+                                      active_r ? (float)(ac.g * 0.4 + 0.6) : 0.84f,
+                                      active_r ? (float)(ac.b * 0.4 + 0.6) : 0.90f,
+                                      (active_r ? 0.96f : 0.30f) * ea_std);
+            }
+            volly_gpu_draw_text(s->gpu, kCapRowLabels[cr_i], px0 + 30.0f, pill_cy, -1, 14.5f, 600, 1.0f, 0.0f,
+                                0.96f, 0.98f, 1.0f, ea_std, false);
+
+            char vbuf[32];
+            int expr_m = s->cfg ? iclamp((int)s->cfg->preview_expressive, 0, 2) : 0;
+            double min_px = s->cfg ? s->cfg->preview_expr_min_px : 16.0;
+            double max_px = s->cfg ? s->cfg->preview_expr_max_px : 29.0;
+            double curve  = s->cfg ? s->cfg->preview_expr_curve  : 1.0;
+            if (cr_i == 0)      snprintf(vbuf, sizeof(vbuf), "%s", kCapLabels[expr_m]);
+            else if (cr_i == 1) snprintf(vbuf, sizeof(vbuf), "%.0f px", min_px);
+            else if (cr_i == 2) snprintf(vbuf, sizeof(vbuf), "%.0f px", max_px);
+            else                snprintf(vbuf, sizeof(vbuf), "%.1f\xC3\x97", curve);
+            volly_gpu_draw_text(s->gpu, vbuf, px0 + pill_w - 18.0f, pill_cy, +1, 14.5f, 700, 1.0f, 0.0f,
+                                (float)ac.r, (float)ac.g, (float)ac.b, ea_std, false);
+
+            float tx0 = px0 + 92.0f, tw = fmaxf(90.0f, pill_w - 184.0f);
+            if (cr_i == 0) {
+                volly_gpu_push_pill_clip(s->gpu, px0, py0, pill_w, pill_h);
+                for (int i = 0; i < 3; i++) {
+                    float ix = tx0 + ((float)i + 0.5f) * (tw / 3.0f);
+                    if (i == expr_m) volly_gpu_draw_aura(s->gpu, ix, pill_cy, 34.0f, 14.0f, ac, ea_std * 0.90f);
+                }
+                volly_gpu_pop_pill_clip(s->gpu);
+                for (int i = 0; i < 3; i++) {
+                    float ix = tx0 + ((float)i + 0.5f) * (tw / 3.0f);
+                    bool sel = (i == expr_m);
+                    volly_gpu_draw_text(s->gpu, kCapLabels[i], ix, pill_cy, 0, 14.5f, sel ? 700 : 500,
+                                        sel ? 1.02f : 0.90f, 0.0f,
+                                        sel ? (float)(0.85 + 0.15 * ac.r) : 0.78f,
+                                        sel ? (float)(0.90 + 0.10 * ac.g) : 0.83f,
+                                        sel ? (float)(0.95 + 0.05 * ac.b) : 0.88f,
+                                        ea_std * (sel ? 1.0f : 0.52f), false);
+                }
+            } else {
+                float frac = (cr_i == 1)
+                    ? (float)dclamp((min_px - 10.0) / 14.0, 0.0, 1.0)
+                    : ((cr_i == 2)
+                        ? (float)dclamp((max_px - 18.0) / 28.0, 0.0, 1.0)
+                        : (float)dclamp((curve  - 0.4)  / 1.6,  0.0, 1.0));
+                volly_gpu_fill_rrect(s->gpu, tx0, pill_cy - 2.5f, tw, 5.0f, 2.5f, 1.0f, 1.0f, 1.0f, 0.14f * ea_std);
+                volly_gpu_fill_rrect_3color_grad(s->gpu, tx0, pill_cy - 2.5f, tw, fmaxf(5.0f, tw * frac), 5.0f, 2.5f, cols, ea_std);
+                float thumb_x = tx0 + tw * frac;
+                volly_gpu_push_pill_clip(s->gpu, px0, py0, pill_w, pill_h);
+                volly_gpu_draw_aura(s->gpu, thumb_x, pill_cy, 18.0f, 14.0f, ac, ea_std);
+                volly_gpu_pop_pill_clip(s->gpu);
+                volly_gpu_fill_circle(s->gpu, thumb_x, pill_cy, 5.5f, 0.99f, 0.99f, 1.0f, ea_std);
+            }
+
         } else if (ea_std > 0.01f) {
             int n = opt_choice_count(opt->id);
             double cur = s->choice_spring.value;
@@ -1225,6 +1346,7 @@ static void settings_finish_destroy(WinSettings *s) {
     if (!s) return;
     if (g_settings == s) g_settings = NULL;
     custom_theme_flush_save(s);
+    cap_tuner_flush_save(s);
     if (s->mic_stream) { volly_win_audio_stop(s->mic_stream); s->mic_stream = NULL; }
     HWND prev_fg = s->prev_fg;
     VollyWinSettingsChangedFn on_changed = s->on_changed;
@@ -1248,6 +1370,7 @@ static void settings_finish_destroy(WinSettings *s) {
 static void settings_begin_close(WinSettings *s) {
     if (!s || s->closing) return;
     custom_theme_flush_save(s);
+    cap_tuner_flush_save(s);
     s->closing       = true;
     s->custom_studio = false;
     s->editing       = false;
@@ -1320,11 +1443,13 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 s->anim_time   += dt;
 
                 if (s->custom_dirty && s->anim_time >= s->custom_save_at) custom_theme_flush_save(s);
+                if (s->cap_dirty && s->anim_time >= s->cap_save_at) cap_tuner_flush_save(s);
 
                 const WinSettingOpt *opt = current_opt(s);
                 double target_pw = SET_PILL_BROWSE_W;
                 if (s->editing) {
                     if (s->custom_studio)              target_pw = SET_PILL_STUDIO_W;
+                    else if (opt->id == WOID_CAPTIONS) target_pw = SET_PILL_STUDIO_W;
                     else if (opt->id == WOID_POSITION) target_pw = SET_PILL_POS_W;
                     else if (opt->kind == WOPT_SLIDER) target_pw = SET_PILL_SLIDER_W;
                     else                               target_pw = SET_PILL_CHOICE_W;
@@ -1392,9 +1517,28 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 return 0;
             }
 
+            if (s->editing && current_opt(s)->id == WOID_CAPTIONS) {
+                if (wp == VK_ESCAPE || wp == 'Q' || wp == VK_RETURN) {
+                    cap_tuner_flush_save(s);
+                    s->editing = false;
+                    sync_mic_meter(s);
+                } else if (wp == VK_LEFT || wp == 'H') {
+                    cap_tuner_step(s, -1);
+                } else if (wp == VK_RIGHT || wp == 'L') {
+                    cap_tuner_step(s, +1);
+                } else if (wp == VK_UP || wp == 'K') {
+                    if (s->cap_row < 3) s->cap_row++;
+                } else if (wp == VK_DOWN || wp == 'J') {
+                    if (s->cap_row > 0) s->cap_row--;
+                    else { cap_tuner_flush_save(s); s->editing = false; sync_mic_meter(s); }
+                }
+                return 0;
+            }
+
             if (wp == VK_TAB) {
                 int dir = shift ? -1 : +1;
                 custom_theme_flush_save(s);
+                cap_tuner_flush_save(s);
                 s->custom_studio = false; s->editing = false; s->focus_rail = false;
                 settings_switch_category(s, (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT, dir);
                 sync_mic_meter(s);
@@ -1418,6 +1562,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 else {
                     const WinSettingOpt *opt = current_opt(s);
                     s->editing = true;
+                    if (opt->id == WOID_CAPTIONS) s->cap_row = 0;
                     volly_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
                     sync_mic_meter(s);
                 }
@@ -1431,7 +1576,12 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 } else {
                     const WinSettingOpt *opt = current_opt(s);
                     if (opt->kind == WOPT_BOOL) settings_step_value(s, +1);
-                    else { s->editing = true; volly_spring_reset(&s->choice_spring, opt_get_value(s, opt->id)); sync_mic_meter(s); }
+                    else {
+                        s->editing = true;
+                        if (opt->id == WOID_CAPTIONS) s->cap_row = 0;
+                        volly_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
+                        sync_mic_meter(s);
+                    }
                 }
             } else if (wp == VK_DOWN || wp == 'J') {
                 if (editing_pos) settings_move_position_2d(s, 0, +1);
@@ -1447,6 +1597,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 short dz = GET_WHEEL_DELTA_WPARAM(wp);
                 int dir = (dz < 0) ? +1 : -1;
                 if (s->editing && s->custom_studio) custom_studio_step_channel(s, dir, false);
+                else if (s->editing && current_opt(s)->id == WOID_CAPTIONS) cap_tuner_step(s, dir);
                 else if (s->editing) settings_step_value(s, dir);
                 else if (s->focus_rail) settings_switch_category(s, (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT, dir);
                 else { int n = kCats[s->cat_idx].opt_count; s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n; }
@@ -1484,6 +1635,28 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         } else {
                             s->custom_stop = (s->custom_stop + 1) % 3;
                             custom_theme_flush_save(s);
+                        }
+                    } else if (current_opt(s)->id == WOID_CAPTIONS && s->cfg) {
+                        double tx0 = 92.0, tw = w - 184.0;
+                        if (lx < tx0 || lx > tx0 + tw + 10.0) {
+                            s->cap_row = (s->cap_row + 1) % 4;
+                        } else if (s->cap_row == 0 && tw > 40.0) {
+                            s->cfg->preview_expressive = (VollyExpressiveMode)iclamp((int)((lx - tx0) / (tw / 3.0)), 0, 2);
+                            s->cap_dirty = true; s->cap_save_at = s->anim_time + 0.12;
+                        } else if (tw > 40.0) {
+                            double frac = dclamp((lx - tx0) / tw, 0.0, 1.0);
+                            if (s->cap_row == 1) {
+                                double v = round(10.0 + frac * 14.0);
+                                if (v > s->cfg->preview_expr_max_px - 3.0) v = s->cfg->preview_expr_max_px - 3.0;
+                                s->cfg->preview_expr_min_px = dclamp(v, 10.0, 24.0);
+                            } else if (s->cap_row == 2) {
+                                double v = round(18.0 + frac * 28.0);
+                                if (v < s->cfg->preview_expr_min_px + 3.0) v = s->cfg->preview_expr_min_px + 3.0;
+                                s->cfg->preview_expr_max_px = dclamp(v, 18.0, 46.0);
+                            } else {
+                                s->cfg->preview_expr_curve = dclamp(round((0.4 + frac * 1.6) * 10.0) / 10.0, 0.4, 2.0);
+                            }
+                            s->cap_dirty = true; s->cap_save_at = s->anim_time + 0.12;
                         }
                     } else {
                         const WinSettingOpt *opt = current_opt(s);

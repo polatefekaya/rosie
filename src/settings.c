@@ -164,7 +164,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .opt_count = 5,
         .opts = {
             { OID_HW_TIER,          "Model",        "Local Gemma 4 Audio model",                                   OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_CLEANUP_MODE,     "Cleanup",      "How much filler & punctuation cleanup Gemma 4 applies",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_CLEANUP_MODE,     "Cleanup",      "How much filler & punctuation cleanup Gemma 4 applies",       OPT_CHOICE,   0.0,    3.0,   1.0, false },
             { OID_APP_AWARE,        "App-Aware",    "Adapt formatting for terminals, IDEs, chat, and prose",       OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_IDLE_UNLOAD,      "Idle Unload",  "Automatically free GPU VRAM after being idle",                OPT_CHOICE,   0.0,    4.0,   1.0, false },
             { OID_ON_DEMAND,        "On-Demand",    "Unload model from VRAM immediately after every dictation",    OPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -212,8 +212,12 @@ static const char *const kStopLabels[]    = { "Start", "Mid", "Glow" };
 static const char *const kChanLabels[]    = { "Hue", "Sat", "Light" };
 static const char *const kCapNames[]      = { "char", "word", "off" };
 static const char *const kCapLabels[]     = { "Per-Char", "Per-Word", "Static" };
-static const char *const kCleanupNames[]  = { "faithful", "minimal", "off" };
-static const char *const kCleanupLabels[] = { "Faithful", "Minimal", "Off" };
+static const char *const kCapRowLabels[]  = { "Style", "Min", "Max", "Curve" };
+static const VoxCleanupMode kCleanupModes[] = {
+    VOX_CLEANUP_POLISHED, VOX_CLEANUP_FAITHFUL, VOX_CLEANUP_MINIMAL, VOX_CLEANUP_OFF
+};
+static const char *const kCleanupNames[]  = { "polished", "faithful", "minimal", "off" };
+static const char *const kCleanupLabels[] = { "Polished", "Faithful", "Minimal", "Off" };
 static const int         kIdleVals[]      = { 0, 60, 180, 300, 600 };
 static const char *const kIdleLabels[]    = { "Never", "1 min", "3 min", "5 min", "10 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
@@ -271,6 +275,11 @@ typedef struct {
     double           custom_l[3];      /* 0.20..0.85 */
     bool             custom_dirty;
     double           custom_save_at;
+
+    /* Interactive Voice-Mapping Tuner inside HUD -> Captions (0=Style, 1=Min, 2=Max, 3=Curve) */
+    int              cap_row;
+    bool             cap_dirty;
+    double           cap_save_at;
 
     /* 144 Hz overdamped springs */
     guint            tick_id;
@@ -453,6 +462,7 @@ static bool opt_uses_live_mic(const SettingsApp *s) {
     return opt->uses_mic_meter ||
            opt->id == OID_THEME ||
            opt->id == OID_GLOW_INTENSITY ||
+           opt->id == OID_CAPTIONS ||
            opt->id == OID_PRIMARY_THEME ||
            opt->id == OID_SECONDARY_THEME;
 }
@@ -498,7 +508,7 @@ static int opt_choice_count(OptId id) {
         case OID_THEME:           return 6;
         case OID_CAPTIONS:        return 3;
         case OID_HW_TIER:         return 3;
-        case OID_CLEANUP_MODE:    return 3;
+        case OID_CLEANUP_MODE:    return 4;
         case OID_IDLE_UNLOAD:     return 5;
         case OID_PRIMARY_LANG:    return 10;
         case OID_SECONDARY_LANG:  return 10;
@@ -516,7 +526,7 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_THEME:           return kThemeLabels[CLAMP(idx, 0, 5)];
         case OID_CAPTIONS:        return kCapLabels[CLAMP(idx, 0, 2)];
         case OID_HW_TIER:         return kTierLabels[CLAMP(idx, 0, 2)];
-        case OID_CLEANUP_MODE:    return kCleanupLabels[CLAMP(idx, 0, 2)];
+        case OID_CLEANUP_MODE:    return kCleanupLabels[CLAMP(idx, 0, 3)];
         case OID_IDLE_UNLOAD:     return kIdleLabels[CLAMP(idx, 0, 4)];
         case OID_PRIMARY_LANG:    return kLangLabels[CLAMP(idx, 0, 9)];
         case OID_SECONDARY_LANG:  return kLangLabels[CLAMP(idx, 0, 9)];
@@ -545,7 +555,12 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_EDGE_MARGIN:      return (double)c->edge_margin_px;
 
         case OID_HW_TIER:          return (double)current_hw_tier_idx(c);
-        case OID_CLEANUP_MODE:     return (double)c->cleanup_mode;
+        case OID_CLEANUP_MODE: {
+            for (int i = 0; i < 4; i++) {
+                if (kCleanupModes[i] == c->cleanup_mode) return (double)i;
+            }
+            return 1.0;
+        }
         case OID_APP_AWARE:        return c->app_aware ? 1.0 : 0.0;
         case OID_IDLE_UNLOAD: {
             int v = c->asr_idle_unload_secs > 0 ? c->asr_idle_unload_secs : c->llm_idle_unload_secs;
@@ -738,8 +753,8 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         }
         case OID_CLEANUP_MODE: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 2);
-            s->cfg.cleanup_mode = (VoxCleanupMode)idx;
+            int idx = CLAMP((int)lrint(raw_val), 0, 3);
+            s->cfg.cleanup_mode = kCleanupModes[idx];
             snprintf(tval, sizeof(tval), "\"%s\"", kCleanupNames[idx]);
             volly_config_write_key(p, "llm", "cleanup_mode", tval);
             break;
@@ -1152,11 +1167,59 @@ static void draw_position_preview(SettingsApp *s, cairo_t *cr, double cx, double
     }
 }
 
-/* Live Contextual Preview 2: Real baseline-aligned expressive captions demo for HUD -> Captions! */
-static void draw_captions_preview(cairo_t *cr, double cx, double cy, VoxExpressiveMode mode, double alpha) {
+static void cap_tuner_flush_save(SettingsApp *s) {
+    if (!s || !s->cap_dirty || !s->config_path) return;
+    s->cap_dirty = false;
+    char buf[32];
+    int mode_i = CLAMP((int)s->cfg.preview_expressive, 0, 2);
+    snprintf(buf, sizeof(buf), "\"%s\"", kCapNames[mode_i]);
+    volly_config_write_key(s->config_path, "preview", "expressive_text", buf);
+    fmt_toml_double(buf, sizeof(buf), "%.1f", s->cfg.preview_expr_min_px);
+    volly_config_write_key(s->config_path, "preview", "expressive_min_px", buf);
+    fmt_toml_double(buf, sizeof(buf), "%.1f", s->cfg.preview_expr_max_px);
+    volly_config_write_key(s->config_path, "preview", "expressive_max_px", buf);
+    fmt_toml_double(buf, sizeof(buf), "%.2f", s->cfg.preview_expr_curve);
+    volly_config_write_key(s->config_path, "preview", "expressive_curve", buf);
+}
+
+static void cap_tuner_step(SettingsApp *s, int dir) {
+    if (!s) return;
+    if (s->cap_row == 0) {
+        int next = ((int)s->cfg.preview_expressive + dir + 3) % 3;
+        s->cfg.preview_expressive = (VoxExpressiveMode)next;
+    } else if (s->cap_row == 1) {
+        double v = CLAMP(s->cfg.preview_expr_min_px + (double)dir * 1.0, 10.0, 24.0);
+        if (v > s->cfg.preview_expr_max_px - 3.0) v = s->cfg.preview_expr_max_px - 3.0;
+        s->cfg.preview_expr_min_px = v;
+    } else if (s->cap_row == 2) {
+        double v = CLAMP(s->cfg.preview_expr_max_px + (double)dir * 1.0, 18.0, 46.0);
+        if (v < s->cfg.preview_expr_min_px + 3.0) v = s->cfg.preview_expr_min_px + 3.0;
+        s->cfg.preview_expr_max_px = v;
+    } else {
+        s->cfg.preview_expr_curve = CLAMP(round((s->cfg.preview_expr_curve + (double)dir * 0.1) * 10.0) / 10.0, 0.4, 2.0);
+    }
+    s->cap_dirty   = true;
+    s->cap_save_at = s->anim_time + 0.16;
+    s->pill_kick.velocity += 75.0;
+}
+
+/* Live Contextual Preview 2: Real baseline-aligned expressive captions demo for HUD -> Captions!
+ * Uses the EXACT shared volly_expressive_px / volly_expressive_weight math and reacts live to your mic!
+ */
+static void draw_captions_preview(const SettingsApp *s, cairo_t *cr, double cx, double cy, double alpha) {
     static const char *const kWords[] = { "whisper", "softly,", "speak", "normal,", "SHOUT!" };
-    static const double      kVol[]   = { 0.08, 0.14, 0.46, 0.50, 1.00 };
+    double                   kVol[5]  = { 0.08, 0.16, 0.46, 0.54, 1.00 };
     static const int         kCount   = 5;
+
+    /* Live mic voice reactivity on the middle word ("speak") so you can test with your own voice! */
+    if (s->mic_stream && s->meter_spring.value > 0.05) {
+        kVol[2] = CLAMP(0.10 + 0.90 * s->meter_spring.value, 0.08, 1.0);
+    }
+
+    VoxExpressiveMode mode = s->cfg.preview_expressive;
+    double min_px = s->cfg.preview_expr_min_px;
+    double max_px = s->cfg.preview_expr_max_px;
+    double curve  = s->cfg.preview_expr_curve;
 
     PangoLayout *lys[5];
     int ws[5], hs[5];
@@ -1170,26 +1233,25 @@ static void draw_captions_preview(cairo_t *cr, double cx, double cy, VoxExpressi
         pango_font_description_free(fd);
 
         if (mode == VOX_EXPR_OFF) {
-            g_autofree char *mk = g_strdup_printf("<span size=\"14336\" weight=\"500\">%s</span>", kWords[i]);
+            g_autofree char *mk = g_strdup_printf("<span size=\"14848\" weight=\"500\">%s</span>", kWords[i]);
             pango_layout_set_markup(lys[i], mk, -1);
         } else if (mode == VOX_EXPR_WORD) {
-            double u = kVol[i];
-            double s = 0.55 * (log1p(2.5 * u) / log1p(2.5)) + 0.45 * pow(u, 1.35);
-            int sz = (int)lrint((14.0 + 12.0 * s) * 0.75 * 1024.0);
-            int wt = (u >= 0.85) ? 800 : ((u >= 0.45) ? 500 : 400);
+            double u  = kVol[i];
+            double px = volly_expressive_px(u, min_px, max_px, curve);
+            int sz    = (int)lrint(px * 0.75 * 1024.0);
+            int wt    = volly_expressive_weight(u, curve);
             g_autofree char *mk = g_strdup_printf("<span size=\"%d\" weight=\"%d\">%s</span>", sz, wt, kWords[i]);
             pango_layout_set_markup(lys[i], mk, -1);
         } else {
-            /* Per-char arch demo across letters! */
             g_autoptr(GString) mk = g_string_new(NULL);
             size_t len = strlen(kWords[i]);
             for (size_t c = 0; c < len; c++) {
-                double t = (len > 1) ? ((double)c / (double)(len - 1)) : 0.5;
+                double t    = (len > 1) ? ((double)c / (double)(len - 1)) : 0.5;
                 double arch = sin(t * M_PI);
-                double u = CLAMP(kVol[i] * (0.72 + 0.36 * arch), 0.0, 1.0);
-                double s = 0.55 * (log1p(2.5 * u) / log1p(2.5)) + 0.45 * pow(u, 1.35);
-                int sz = (int)lrint((14.0 + 13.0 * s) * 0.75 * 1024.0);
-                int wt = (u >= 0.82) ? 800 : ((u >= 0.42) ? 500 : 400);
+                double u    = CLAMP(kVol[i] * (0.72 + 0.36 * arch), 0.0, 1.0);
+                double px   = volly_expressive_px(u, min_px, max_px, curve);
+                int sz      = (int)lrint(px * 0.75 * 1024.0);
+                int wt      = volly_expressive_weight(u, curve);
                 g_string_append_printf(mk, "<span size=\"%d\" weight=\"%d\">%c</span>", sz, wt, kWords[i][c]);
             }
             pango_layout_set_markup(lys[i], mk->str, -1);
@@ -1536,6 +1598,81 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
             draw_text_smooth(s, cr, pname, mid_x, cy, 0, 12, 700, 1.0,
                              0.98, 0.99, 1.0, ea_std, false, ed_moving);
 
+        } else if (ea_std > 0.01 && opt->id == OID_CAPTIONS) {
+            /* Interactive Voice-Mapping Tuner inside the single pill (↑/↓: Style / Min / Max / Curve, ←/→: tune!) */
+            int cr_i = CLAMP(s->cap_row, 0, 3);
+
+            /* Left: 4 tiny vertical row dots + active parameter label */
+            for (int r = 0; r < 4; r++) {
+                double dy = cy + ((double)r - 1.5) * 5.2;
+                bool active_r = (r == cr_i);
+                cairo_arc(cr, 18.0, dy, active_r ? 2.2 : 1.3, 0.0, 2.0 * M_PI);
+                cairo_set_source_rgba(cr, active_r ? ac.r * 0.4 + 0.6 : 0.78,
+                                          active_r ? ac.g * 0.4 + 0.6 : 0.84,
+                                          active_r ? ac.b * 0.4 + 0.6 : 0.90,
+                                          (active_r ? 0.96 : 0.30) * ea_std);
+                cairo_fill(cr);
+            }
+            draw_text_smooth(s, cr, kCapRowLabels[cr_i], 30.0, cy, -1, 11, 600, 1.0,
+                             0.96, 0.98, 1.0, ea_std, false, ed_moving);
+
+            char vbuf[32];
+            if (cr_i == 0) {
+                snprintf(vbuf, sizeof(vbuf), "%s", kCapLabels[CLAMP((int)s->cfg.preview_expressive, 0, 2)]);
+            } else if (cr_i == 1) {
+                snprintf(vbuf, sizeof(vbuf), "%.0f px", s->cfg.preview_expr_min_px);
+            } else if (cr_i == 2) {
+                snprintf(vbuf, sizeof(vbuf), "%.0f px", s->cfg.preview_expr_max_px);
+            } else {
+                snprintf(vbuf, sizeof(vbuf), "%.1f×", s->cfg.preview_expr_curve);
+            }
+            draw_text_smooth(s, cr, vbuf, (double)width - 18.0, cy, +1, 11, 700, 1.0,
+                             ac.r, ac.g, ac.b, ea_std, false, ed_moving);
+
+            double tx0 = 92.0;
+            double tw  = (double)width - 184.0;
+            if (tw < 90.0) tw = 90.0;
+
+            if (cr_i == 0) {
+                /* 3 crisp inline mode pills/labels across center */
+                int cur_m = CLAMP((int)s->cfg.preview_expressive, 0, 2);
+                for (int i = 0; i < 3; i++) {
+                    double ix = tx0 + ((double)i + 0.5) * (tw / 3.0);
+                    bool sel = (i == cur_m);
+                    if (sel) paint_soft_aura(s, cr, ix, cy, 34.0, 14.0, ac, ea_std * 0.90);
+                    draw_text_smooth(s, cr, kCapLabels[i], ix, cy, 0, 11, sel ? 700 : 500,
+                                     sel ? 1.02 : 0.90,
+                                     sel ? (0.85 + 0.15 * ac.r) : 0.78,
+                                     sel ? (0.90 + 0.10 * ac.g) : 0.83,
+                                     sel ? (0.95 + 0.05 * ac.b) : 0.88,
+                                     ea_std * (sel ? 1.0 : 0.52), false, ed_moving);
+                }
+            } else {
+                double frac = (cr_i == 1)
+                    ? CLAMP((s->cfg.preview_expr_min_px - 10.0) / 14.0, 0.0, 1.0)
+                    : ((cr_i == 2)
+                        ? CLAMP((s->cfg.preview_expr_max_px - 18.0) / 28.0, 0.0, 1.0)
+                        : CLAMP((s->cfg.preview_expr_curve  - 0.4)  / 1.6,  0.0, 1.0));
+                draw_rounded_rect(cr, tx0, cy - 2.5, tw, 5.0, 2.5);
+                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.14 * ea_std);
+                cairo_fill(cr);
+
+                cairo_pattern_t *fg = cairo_pattern_create_linear(tx0, 0.0, tx0 + tw, 0.0);
+                cairo_pattern_add_color_stop_rgba(fg, 0.0, cols[0].r, cols[0].g, cols[0].b, 0.92 * ea_std);
+                cairo_pattern_add_color_stop_rgba(fg, 0.5, cols[1].r, cols[1].g, cols[1].b, 0.96 * ea_std);
+                cairo_pattern_add_color_stop_rgba(fg, 1.0, cols[2].r, cols[2].g, cols[2].b, 1.00 * ea_std);
+                draw_rounded_rect(cr, tx0, cy - 2.5, fmax(5.0, tw * frac), 5.0, 2.5);
+                cairo_set_source(cr, fg);
+                cairo_fill(cr);
+                cairo_pattern_destroy(fg);
+
+                double thumb_x = tx0 + tw * frac;
+                paint_soft_aura(s, cr, thumb_x, cy, 18.0, 14.0, ac, ea_std);
+                cairo_arc(cr, thumb_x, cy, 5.5, 0.0, 2.0 * M_PI);
+                cairo_set_source_rgba(cr, 0.99, 0.99, 1.0, ea_std);
+                cairo_fill(cr);
+            }
+
         } else if (ea_std > 0.01) {
             /* Choices & Booleans gliding horizontally inside the morphed frosted pill! */
             int n = opt_choice_count(opt->id);
@@ -1702,7 +1839,7 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             draw_position_preview(s, cr, opt_cx, prev_y + dir * 10.0, s->cfg.position, ac, ea);
 
         } else if (opt->id == OID_CAPTIONS) {
-            draw_captions_preview(cr, opt_cx, prev_y, s->cfg.preview_expressive, ea);
+            draw_captions_preview(s, cr, opt_cx, prev_y, ea);
 
         } else if (opt->id == OID_THEME || opt->id == OID_GLOW_INTENSITY ||
                    opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME) {
@@ -1719,11 +1856,13 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             }
 
         } else if (opt->id == OID_CLEANUP_MODE) {
-            const char *out_ex = (s->cfg.cleanup_mode == VOX_CLEANUP_FAITHFUL)
-                ? "\"uh fix the bug\"  →  \"Fix the bug.\""
-                : ((s->cfg.cleanup_mode == VOX_CLEANUP_MINIMAL)
-                    ? "\"uh fix the bug\"  →  \"Uh, fix the bug.\""
-                    : "\"uh fix the bug\"  →  \"uh fix the bug\"");
+            const char *out_ex = (s->cfg.cleanup_mode == VOX_CLEANUP_POLISHED)
+                ? "\"uh the thing is fix the fix the bug, so yeah\"  →  \"Fix the bug.\""
+                : ((s->cfg.cleanup_mode == VOX_CLEANUP_FAITHFUL)
+                    ? "\"uh fix the bug\"  →  \"Fix the bug.\""
+                    : ((s->cfg.cleanup_mode == VOX_CLEANUP_MINIMAL)
+                        ? "\"uh fix the bug\"  →  \"Uh, fix the bug.\""
+                        : "\"uh fix the bug\"  →  \"uh fix the bug\""));
             draw_text_smooth(s, cr, out_ex, opt_cx, prev_y, 0, 13, 600, 1.0, ac.r, ac.g, ac.b, ea, true, ed_moving);
 
         } else if (opt->id == OID_HW_TIER) {
@@ -1920,6 +2059,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     double target_pw = SET_PILL_BROWSE_W;
     if (s->editing) {
         if (s->custom_studio)             target_pw = SET_PILL_STUDIO_W;
+        else if (opt->id == OID_CAPTIONS) target_pw = SET_PILL_STUDIO_W;
         else if (opt->id == OID_POSITION) target_pw = 248.0;
         else if (opt->kind == OPT_SLIDER) target_pw = SET_PILL_SLIDER_W;
         else                              target_pw = SET_PILL_CHOICE_W;
@@ -1927,6 +2067,9 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
 
     if (s->custom_dirty && s->anim_time >= s->custom_save_at) {
         custom_theme_flush_save(s);
+    }
+    if (s->cap_dirty && s->anim_time >= s->cap_save_at) {
+        cap_tuner_flush_save(s);
     }
 
     double target_ep = s->closing ? 0.0 : 1.0;
@@ -2030,6 +2173,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
 
 static void settings_finish_close(SettingsApp *s) {
     custom_theme_flush_save(s);
+    cap_tuner_flush_save(s);
     s->custom_studio = false;
     s->editing = false;
     sync_mic_meter(s);
@@ -2051,6 +2195,7 @@ static void settings_finish_close(SettingsApp *s) {
 static void settings_close(SettingsApp *s) {
     if (s->closing) return;
     custom_theme_flush_save(s);
+    cap_tuner_flush_save(s);
     s->closing = true;
     s->custom_studio = false;
     s->editing = false;
@@ -2178,9 +2323,38 @@ static gboolean on_key_pressed(
         return TRUE;
     }
 
+    /* Interactive Voice-Mapping Tuner controls inside HUD -> Captions (↑/↓ rows, ←/→ live tune!) */
+    if (s->editing && current_opt(s)->id == OID_CAPTIONS) {
+        if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q ||
+            keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+            cap_tuner_flush_save(s);
+            s->editing = false;
+            sync_mic_meter(s);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Left || keyval == GDK_KEY_h)  { cap_tuner_step(s, -1); return TRUE; }
+        if (keyval == GDK_KEY_Right || keyval == GDK_KEY_l) { cap_tuner_step(s, +1); return TRUE; }
+        if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k) {
+            if (s->cap_row < 3) s->cap_row++;
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Down || keyval == GDK_KEY_j) {
+            if (s->cap_row > 0) {
+                s->cap_row--;
+            } else {
+                cap_tuner_flush_save(s);
+                s->editing = false;
+                sync_mic_meter(s);
+            }
+            return TRUE;
+        }
+        return TRUE;
+    }
+
     if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
         int dir = (keyval == GDK_KEY_ISO_Left_Tab || (state & GDK_SHIFT_MASK)) ? -1 : +1;
         custom_theme_flush_save(s);
+        cap_tuner_flush_save(s);
         s->custom_studio = false;
         s->editing       = false;
         s->focus_rail    = false;
@@ -2246,6 +2420,7 @@ static gboolean on_key_pressed(
         }
         const SettingOpt *opt = current_opt(s);
         s->editing = true;
+        if (opt->id == OID_CAPTIONS) s->cap_row = 0;
         vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
         sync_mic_meter(s);
         return TRUE;
@@ -2276,6 +2451,7 @@ static gboolean on_key_pressed(
             settings_step_value(s, +1);
         } else {
             s->editing = true;
+            if (opt->id == OID_CAPTIONS) s->cap_row = 0;
             vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
             sync_mic_meter(s);
         }
@@ -2307,6 +2483,8 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
     int dir = (dy > 0.0 || dx > 0.0) ? +1 : -1;
     if (s->editing && s->custom_studio) {
         custom_studio_step_channel(s, dir, false);
+    } else if (s->editing && current_opt(s)->id == OID_CAPTIONS) {
+        cap_tuner_step(s, dir);
     } else if (s->editing) {
         settings_step_value(s, dir);
     } else if (s->focus_rail) {
@@ -2355,6 +2533,31 @@ static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, g
             /* Clicking right hex cycles Color Stop 1 -> 2 -> 3 */
             s->custom_stop = (s->custom_stop + 1) % 3;
             custom_theme_flush_save(s);
+        }
+    } else if (current_opt(s)->id == OID_CAPTIONS) {
+        double tx0 = 92.0, tw = (double)w - 184.0;
+        if (x < tx0 || x > tx0 + tw + 10.0) {
+            s->cap_row = (s->cap_row + 1) % 4;
+        } else if (s->cap_row == 0 && tw > 40.0) {
+            int idx = CLAMP((int)((x - tx0) / (tw / 3.0)), 0, 2);
+            s->cfg.preview_expressive = (VoxExpressiveMode)idx;
+            s->cap_dirty = true;
+            s->cap_save_at = s->anim_time + 0.12;
+        } else if (tw > 40.0) {
+            double frac = CLAMP((x - tx0) / tw, 0.0, 1.0);
+            if (s->cap_row == 1) {
+                double v = round(10.0 + frac * 14.0);
+                if (v > s->cfg.preview_expr_max_px - 3.0) v = s->cfg.preview_expr_max_px - 3.0;
+                s->cfg.preview_expr_min_px = CLAMP(v, 10.0, 24.0);
+            } else if (s->cap_row == 2) {
+                double v = round(18.0 + frac * 28.0);
+                if (v < s->cfg.preview_expr_min_px + 3.0) v = s->cfg.preview_expr_min_px + 3.0;
+                s->cfg.preview_expr_max_px = CLAMP(v, 18.0, 46.0);
+            } else {
+                s->cfg.preview_expr_curve = CLAMP(round((0.4 + frac * 1.6) * 10.0) / 10.0, 0.4, 2.0);
+            }
+            s->cap_dirty = true;
+            s->cap_save_at = s->anim_time + 0.12;
         }
     } else {
         const SettingOpt *opt = current_opt(s);

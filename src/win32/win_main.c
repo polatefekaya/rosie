@@ -635,8 +635,9 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
         if (snip) {
             final_out = volly_strdup(snip);
             hist_tag  = "snippet";
-        } else if (a->cfg.cleanup_mode == VOLLY_CLEANUP_FAITHFUL) {
-            char *scrub = volly_llm_strip_fillers(full);
+        } else if (a->cfg.cleanup_mode == VOLLY_CLEANUP_FAITHFUL ||
+                   a->cfg.cleanup_mode == VOLLY_CLEANUP_POLISHED) {
+            char *scrub = volly_llm_strip_fillers_ex(full, a->cfg.cleanup_mode == VOLLY_CLEANUP_POLISHED);
             final_out = scrub ? scrub : volly_strdup(full);
         } else {
             final_out = volly_strdup(full);

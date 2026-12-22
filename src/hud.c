@@ -222,6 +222,12 @@ static void hud_load_kinetic_json(HudApp *h) {
         if (w.text && *w.text) g_array_append_val(items, w);
     }
     if (items->len > 0) {
+        vox_caption_set_mapping(
+            h->caption,
+            h->cfg.preview_expr_min_px,
+            h->cfg.preview_expr_max_px,
+            h->cfg.preview_expr_curve
+        );
         vox_caption_set_kinetic(
             h->caption,
             &g_array_index(items, VoxCaptionWordInput, 0),
@@ -333,6 +339,12 @@ static void hud_reload_configs_if_changed(HudApp *h) {
         h->config_mtime = mt_cfg;
         VoxPosition old_pos = h->cfg.position;
         vox_config_load(&h->cfg, h->config_path, h->position_override, h->palette_override);
+        vox_caption_set_mapping(
+            h->caption,
+            h->cfg.preview_expr_min_px,
+            h->cfg.preview_expr_max_px,
+            h->cfg.preview_expr_curve
+        );
         if (h->cfg.position != old_pos) {
             hud_apply_position(h);
         }

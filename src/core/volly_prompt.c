@@ -18,6 +18,17 @@ char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_pro
             "Do NOT translate, paraphrase, add, remove, or reorder words. "
             "Preserve exact wording, mixed languages (e.g., English and Turkish), and technical terms verbatim. "
         );
+    } else if (cfg && cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) {
+        volly_str_append(
+            &s,
+            "You are a strict copy-editor turning raw voice dictation inside <transcript>...</transcript> into crisp, clean written prose while keeping the speaker's exact intent, facts, and language. "
+            "Rules: "
+            "1. Strictly delete ALL verbal fillers, stutters, repeated words/phrases, false starts, and empty conversational crutches (um, uh, er, hmm, like, you know, I mean, kind of thing, sort of thing, the thing is, basically, literally, so yeah, and yeah, yani, şey, işte, hımm). "
+            "2. Merge broken restarts and mid-sentence self-corrections into one clean, direct, grammatically fluent sentence. "
+            "3. Fix punctuation, spacing, and capitalization cleanly. "
+            "4. NEVER translate between languages and NEVER answer questions or invent facts. "
+            "5. Preserve every technical term, filename, command, and identifier verbatim. "
+        );
     } else {
         volly_str_append(
             &s,
@@ -163,6 +174,13 @@ char *volly_llm_build_audio_dictation_prompt_ex(
             "Transcribe the spoken audio faithfully with clean punctuation and capitalization. "
             "Keep exact wording and technical terms intact. "
         );
+    } else if (cfg && cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) {
+        volly_str_append(
+            &s,
+            "Rewrite the spoken voice dictation into crisp, direct, publication-ready written prose preserving the speaker's exact meaning and facts. "
+            "Strictly remove all hesitations, stutters, repeated words or clauses, false starts, and empty verbal crutches (um, uh, like, you know, I mean, kind of thing, the thing is, so yeah, and yeah, basically, yani, şey, işte). "
+            "Collapse self-corrections and broken restarts into clean, concise, well-punctuated sentences; keep filenames, commands, and identifiers verbatim. "
+        );
     } else {
         volly_str_append(
             &s,
@@ -307,7 +325,7 @@ char *volly_llm_sanitize_output(const char *content) {
 
 static bool is_standalone_filler_word(const char *low) {
     static const char *const kFillers[] = {
-        "um", "umm", "ummm", "uh", "uhh", "uhhh", "erm", "er", "hmm", "hmmm", "hımm", "eee",
+        "um", "umm", "ummm", "uh", "uhh", "uhhh", "erm", "er", "hmm", "hmmm", "hımm", "eee", "huh", "uh-huh",
     };
     for (size_t i = 0; i < VOLLY_ARRAY_LEN(kFillers); i++) {
         if (volly_str_eq(low, kFillers[i])) return true;
@@ -315,67 +333,248 @@ static bool is_standalone_filler_word(const char *low) {
     return false;
 }
 
-char *volly_llm_strip_fillers(const char *text) {
+typedef struct {
+    char *raw;      /* original surface word + trailing punctuation */
+    char *word;     /* lowercase alphanumeric stem for stutter/phrase comparison */
+    char  trail[8]; /* trailing punctuation attached to this word (e.g. ",", ".", "?") */
+    bool  keep;
+} StripTok;
+
+static void strip_tok_free(StripTok *t) {
+    free(t->raw);
+    free(t->word);
+}
+
+static bool find_prev_kept(const StripTok *toks, const size_t *idx, size_t pos, size_t *out_ti) {
+    for (size_t j = pos; j > 0; j--) {
+        if (toks[idx[j - 1]].keep) {
+            *out_ti = idx[j - 1];
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool match_seq_idx(const StripTok *toks, const size_t *idx, size_t m, size_t pos,
+                          const char *const *pat, size_t plen) {
+    if (pos + plen > m) return false;
+    for (size_t k = 0; k < plen; k++) {
+        const StripTok *t = &toks[idx[pos + k]];
+        if (!t->keep || strcmp(t->word, pat[k]) != 0) return false;
+    }
+    return true;
+}
+
+char *volly_llm_strip_fillers_ex(const char *text, bool strict) {
     if (!text || !*text) return NULL;
-    VollyStr out;
-    volly_str_init(&out, strlen(text) + 16);
+
+    /* 1. Tokenize whitespace-delimited words, separating leading stray hyphens and trailing punct. */
+    size_t cap = 64, n = 0;
+    StripTok *toks = (StripTok *)calloc(cap, sizeof(StripTok));
+    if (!toks) return NULL;
 
     const char *p = text;
     while (*p) {
-        const char *tok_start = p;
-        uint32_t cp = volly_utf8_next(&p);
-        if (volly_unichar_is_alnum(cp)) {
-            const char *tok_end = p;
-            while (*p) {
-                const char *peek = p;
-                uint32_t ncp = volly_utf8_next(&peek);
-                if (!volly_unichar_is_alnum(ncp)) break;
-                p = peek;
-                tok_end = p;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (!*p) break;
+        const char *st = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+        size_t len = (size_t)(p - st);
+
+        /* Trim leading stray stutter dash like "-huh" */
+        while (len > 1 && st[0] == '-') { st++; len--; }
+
+        char trail[8] = {0};
+        size_t tlen = 0;
+        while (len > 0 && tlen + 1 < sizeof(trail)) {
+            char last = st[len - 1];
+            if (last == ',' || last == '.' || last == '?' || last == '!' || last == ';' || last == ':') {
+                memmove(trail + 1, trail, tlen + 1);
+                trail[0] = last;
+                tlen++;
+                len--;
+            } else {
+                break;
             }
-            char *word = volly_strndup(tok_start, (size_t)(tok_end - tok_start));
-            char *low  = volly_utf8_tolower(word);
-            bool drop  = is_standalone_filler_word(low);
-            free(low);
-            if (drop) {
-                free(word);
-                /* Consume immediately following comma/ellipses and extra whitespace after a dropped filler. */
-                while (*p == ',' || *p == ' ' || *p == '\t') p++;
-                /* Trim any trailing space we already emitted before the dropped filler. */
-                while (out.len > 0 && (out.data[out.len - 1] == ' ' || out.data[out.len - 1] == '\t')) {
-                    out.data[--out.len] = '\0';
+        }
+        if (len == 0) {
+            /* Standalone punctuation: attach to previous kept token if any */
+            if (n > 0 && toks[n - 1].trail[0] == '\0' && tlen > 0) {
+                volly_strlcpy(toks[n - 1].trail, trail, sizeof(toks[n - 1].trail));
+            }
+            continue;
+        }
+
+        if (n >= cap) {
+            size_t nc = cap * 2;
+            StripTok *nb = (StripTok *)realloc(toks, nc * sizeof(StripTok));
+            if (!nb) break;
+            toks = nb;
+            cap  = nc;
+        }
+
+        char *surf = volly_strndup(st, len);
+        char *low  = volly_utf8_tolower(surf);
+        toks[n].raw  = surf;
+        toks[n].word = low ? low : volly_strdup("");
+        volly_strlcpy(toks[n].trail, trail, sizeof(toks[n].trail));
+        toks[n].keep = !is_standalone_filler_word(toks[n].word);
+        /* If a dropped filler carried sentence-ending punctuation, preserve it on the prior token. */
+        if (!toks[n].keep && n > 0 && (trail[0] == '.' || trail[0] == '?' || trail[0] == '!')) {
+            if (toks[n - 1].trail[0] == '\0' || toks[n - 1].trail[0] == ',') {
+                volly_strlcpy(toks[n - 1].trail, trail, sizeof(toks[n - 1].trail));
+            }
+        }
+        n++;
+    }
+
+    /* 2. Collapse consecutive 1-, 2-, and 3-word stutters/repeats!
+     *    e.g., "the thing is the thing is the thing is" -> "the thing is"
+     *          "we should add we should add" -> "we should add"
+     *          "more more" -> "more"
+     */
+    for (int pass = 0; pass < 3; pass++) {
+        /* Compact active indices into a temporary index list */
+        size_t *idx = (size_t *)malloc((n + 1) * sizeof(size_t));
+        if (!idx) break;
+        size_t m = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (toks[i].keep) idx[m++] = i;
+        }
+        bool changed = false;
+        for (size_t span = 3; span >= 1; span--) {
+            for (size_t pos = 0; pos + span * 2 <= m; pos++) {
+                bool dup = true;
+                for (size_t k = 0; k < span; k++) {
+                    if (strcmp(toks[idx[pos + k]].word, toks[idx[pos + span + k]].word) != 0) {
+                        dup = false;
+                        break;
+                    }
+                    /* Don't merge across an explicit sentence boundary (. ? !) unless single-word stutter */
+                    char tr = toks[idx[pos + k]].trail[0];
+                    if (k + 1 < span && (tr == '.' || tr == '?' || tr == '!')) {
+                        dup = false;
+                        break;
+                    }
                 }
-                if (out.len > 0 && *p && *p != '.' && *p != ',' && *p != '?' && *p != '!' && *p != ':' && *p != ';') {
-                    volly_str_append_char(&out, ' ');
+                if (dup) {
+                    /* Preserve sentence capitalization from first copy & trailing punct from second copy */
+                    for (size_t k = 0; k < span; k++) {
+                        toks[idx[pos + k]].keep = false;
+                    }
+                    if (toks[idx[pos]].raw[0] >= 'A' && toks[idx[pos]].raw[0] <= 'Z' &&
+                        toks[idx[pos + span]].raw[0] >= 'a' && toks[idx[pos + span]].raw[0] <= 'z') {
+                        toks[idx[pos + span]].raw[0] = (char)(toks[idx[pos + span]].raw[0] - 'a' + 'A');
+                    }
+                    changed = true;
+                    break;
                 }
-                continue;
             }
-            volly_str_append_len(&out, word, strlen(word));
-            free(word);
-        } else {
-            /* Collapse double spaces. */
-            if ((cp == ' ' || cp == '\t') && out.len > 0 && out.data[out.len - 1] == ' ') {
-                continue;
+            if (changed) break;
+        }
+        free(idx);
+        if (!changed) break;
+    }
+
+    /* 3. Strict / Polished Mode: strip empty verbal crutches & trailing "so yeah" / "and yeah" / "kind of thing" */
+    if (strict) {
+        size_t *idx = (size_t *)malloc((n + 1) * sizeof(size_t));
+        if (idx) {
+            size_t m = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (toks[i].keep) idx[m++] = i;
             }
-            volly_str_append_utf8(&out, cp);
+            static const char *const kP3a[] = { "kind", "of", "thing" };
+            static const char *const kP3b[] = { "sort", "of", "thing" };
+            static const char *const kP3c[] = { "the", "thing", "is" };
+            static const char *const kP2a[] = { "you", "know" };
+            static const char *const kP2b[] = { "i", "mean" };
+            static const char *const kP2c[] = { "so", "yeah" };
+            static const char *const kP2d[] = { "and", "yeah" };
+
+            for (size_t pos = 0; pos < m; pos++) {
+                size_t ti = idx[pos];
+                if (!toks[ti].keep) continue;
+                size_t prev_ti = 0;
+                bool has_prev  = find_prev_kept(toks, idx, pos, &prev_ti);
+                bool at_sent_start = !has_prev ||
+                    (toks[prev_ti].trail[0] == '.' || toks[prev_ti].trail[0] == '?' || toks[prev_ti].trail[0] == '!');
+
+                /* Strip "kind of thing" / "sort of thing" anywhere */
+                if (match_seq_idx(toks, idx, m, pos, kP3a, 3) || match_seq_idx(toks, idx, m, pos, kP3b, 3)) {
+                    char end_tr = toks[idx[pos + 2]].trail[0];
+                    toks[idx[pos]].keep = toks[idx[pos + 1]].keep = toks[idx[pos + 2]].keep = false;
+                    if (has_prev && (end_tr == '.' || end_tr == '?' || end_tr == '!')) {
+                        toks[prev_ti].trail[0] = end_tr;
+                        toks[prev_ti].trail[1] = '\0';
+                    }
+                    continue;
+                }
+                /* Strip sentence-initial "The thing is," / "You know," / "I mean," */
+                if (at_sent_start && match_seq_idx(toks, idx, m, pos, kP3c, 3) &&
+                    (toks[idx[pos + 2]].trail[0] == ',' || pos + 3 < m)) {
+                    toks[idx[pos]].keep = toks[idx[pos + 1]].keep = toks[idx[pos + 2]].keep = false;
+                    if (pos + 3 < m && toks[idx[pos + 3]].raw[0] >= 'a' && toks[idx[pos + 3]].raw[0] <= 'z') {
+                        toks[idx[pos + 3]].raw[0] = (char)(toks[idx[pos + 3]].raw[0] - 'a' + 'A');
+                    }
+                    continue;
+                }
+                if ((match_seq_idx(toks, idx, m, pos, kP2a, 2) || match_seq_idx(toks, idx, m, pos, kP2b, 2)) &&
+                    (at_sent_start || toks[idx[pos + 1]].trail[0] == ',')) {
+                    toks[idx[pos]].keep = toks[idx[pos + 1]].keep = false;
+                    if (at_sent_start && pos + 2 < m && toks[idx[pos + 2]].raw[0] >= 'a' && toks[idx[pos + 2]].raw[0] <= 'z') {
+                        toks[idx[pos + 2]].raw[0] = (char)(toks[idx[pos + 2]].raw[0] - 'a' + 'A');
+                    }
+                    continue;
+                }
+                /* Strip standalone trailing "so yeah." / "and yeah." */
+                if ((pos + 2 == m || toks[idx[pos + 1]].trail[0] == '.' || toks[idx[pos + 1]].trail[0] == '!') &&
+                    (match_seq_idx(toks, idx, m, pos, kP2c, 2) || match_seq_idx(toks, idx, m, pos, kP2d, 2))) {
+                    char end_tr = toks[idx[pos + 1]].trail[0];
+                    toks[idx[pos]].keep = toks[idx[pos + 1]].keep = false;
+                    if (has_prev && (end_tr == '.' || end_tr == '!' || end_tr == '?')) {
+                        if (toks[prev_ti].trail[0] == '\0' || toks[prev_ti].trail[0] == ',' || toks[prev_ti].trail[0] == ';') {
+                            toks[prev_ti].trail[0] = end_tr;
+                            toks[prev_ti].trail[1] = '\0';
+                        }
+                    }
+                    continue;
+                }
+            }
+            free(idx);
         }
     }
 
+    /* 4. Reassemble cleanly with proper sentence capitalization and spacing. */
+    VollyStr out;
+    volly_str_init(&out, strlen(text) + 16);
+    bool cap_next = true;
+    for (size_t i = 0; i < n; i++) {
+        if (!toks[i].keep) continue;
+        if (out.len > 0) volly_str_append_char(&out, ' ');
+        if (cap_next && toks[i].raw[0] >= 'a' && toks[i].raw[0] <= 'z') {
+            toks[i].raw[0] = (char)(toks[i].raw[0] - 'a' + 'A');
+        }
+        volly_str_append(&out, toks[i].raw);
+        if (toks[i].trail[0]) volly_str_append(&out, toks[i].trail);
+        char tr = toks[i].trail[0];
+        cap_next = (tr == '.' || tr == '?' || tr == '!');
+    }
+
+    for (size_t i = 0; i < n; i++) strip_tok_free(&toks[i]);
+    free(toks);
+
     char *res = volly_str_take(&out);
     volly_str_trim_inplace(res);
-    /* Clean leading comma left if a sentence started with "Um, ..." */
-    while (res[0] == ',' || res[0] == ' ') {
-        memmove(res, res + 1, strlen(res));
-    }
-    /* Re-capitalize first ASCII letter if stripping a leading "Um, " left lowercase start. */
-    if (res[0] >= 'a' && res[0] <= 'z' && (text[0] == 'U' || text[0] == 'u' || text[0] == 'E' || text[0] == 'H')) {
-        res[0] = (char)(res[0] - 'a' + 'A');
-    }
     if (*res == '\0') {
         free(res);
         return NULL;
     }
     return res;
+}
+
+char *volly_llm_strip_fillers(const char *text) {
+    return volly_llm_strip_fillers_ex(text, false);
 }
 
 static bool str_in_list(const char *w, const char *const *list, size_t n) {

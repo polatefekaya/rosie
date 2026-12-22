@@ -44,10 +44,13 @@ char *volly_llm_build_audio_raw_prompt(const VollyConfig *cfg, const char *lang)
  */
 char *volly_llm_sanitize_output(const char *content);
 
-/* Deterministic 0 ms safety net for VOLLY_CLEANUP_FAITHFUL: removes any stray standalone
- * hesitation fillers ("um", "uh", "uhh", "umm", "erm", "hımm") that slipped past the LLM,
- * cleaning up leftover double spaces or dangling commas. Caller frees with free().
+/* Deterministic 0 ms safety net for VOLLY_CLEANUP_FAITHFUL & VOLLY_CLEANUP_POLISHED:
+ * removes stray standalone fillers ("um", "uh", "erm", "hımm"), collapses immediate 1-3 word
+ * stutters ("the thing is the thing is", "more more"), and when `strict == true` (Polished mode)
+ * strips empty trailing/leading verbal crutches ("so yeah", "and yeah", "kind of thing").
+ * Caller frees with free().
  */
+char *volly_llm_strip_fillers_ex(const char *text, bool strict);
 char *volly_llm_strip_fillers(const char *text);
 
 /* Stage-2 wake-word phonetic matcher: returns true iff `heard_text` (from Gemma 4 Audio

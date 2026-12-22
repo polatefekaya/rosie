@@ -113,7 +113,8 @@ static bool test_core_config_and_prompts(void) {
 
     const char *toml =
         "[hud]\nposition = \"top-left\"\npalette = \"sunset\"\n"
-        "[llm]\nmodel = \"gemma4:e2b\"\nn_ctx = 2048\nuse_gpu = true\non_demand_loading = true\n"
+        "[preview]\nexpressive_text = \"word\"\nexpressive_min_px = 14.0\nexpressive_max_px = 34.0\nexpressive_curve = 1.4\n"
+        "[llm]\nmodel = \"gemma4:e2b\"\nn_ctx = 2048\nuse_gpu = true\non_demand_loading = true\ncleanup_mode = \"polished\"\n"
         "vocabulary = [\"Volly\", \"Hyprland\", \"C17\"]\n"
         "[asr]\nmodel = \"large-v3-turbo\"\nmax_duration_secs = 180\n"
         "[game_mode]\nenabled = true\nvram_pressure_pct = 80\nprocesses = [\"cs2.exe\", \"valorant.exe\"]\n"
@@ -125,6 +126,11 @@ static bool test_core_config_and_prompts(void) {
     volly_config_load(&cfg, tmp, NULL, NULL);
     ASSERT_EQ_INT(cfg.position, VOLLY_POS_TOP_LEFT);
     ASSERT_EQ_INT(cfg.palette, VOLLY_PAL_SUNSET);
+    ASSERT_EQ_INT(cfg.cleanup_mode, VOLLY_CLEANUP_POLISHED);
+    ASSERT_EQ_INT(cfg.preview_expressive, VOLLY_EXPR_WORD);
+    ASSERT_NEAR(cfg.preview_expr_min_px, 14.0, 0.01);
+    ASSERT_NEAR(cfg.preview_expr_max_px, 34.0, 0.01);
+    ASSERT_NEAR(cfg.preview_expr_curve,  1.4,  0.01);
     ASSERT_EQ_INT(cfg.llm_n_ctx, 2048);
     ASSERT_TRUE(cfg.llm_on_demand_loading);
     ASSERT_EQ_INT(cfg.auto_stop_silence_ms, 3200);
@@ -158,6 +164,24 @@ static bool test_core_config_and_prompts(void) {
     char *nf = volly_llm_strip_fillers("Um, I installed, but um there is a human umbrella problem, uh yes.");
     ASSERT_STR_EQ(nf, "I installed, but there is a human umbrella problem, yes.");
     free(nf);
+
+    /* Strict ("polished") scrubber also collapses 1/2/3-word stutters & strips verbal crutches! */
+    char *st1 = volly_llm_strip_fillers_ex(
+        "-huh, the thing is the thing is we should add we should add more more checks, kind of thing, so yeah.",
+        true
+    );
+    ASSERT_STR_EQ(st1, "We should add more checks.");
+    free(st1);
+
+    /* Expressive voice-mapping curve math respects bounds & reacts to curve exponent */
+    VollyCleanupMode alias_m = VOLLY_CLEANUP_OFF;
+    ASSERT_TRUE(volly_cleanup_mode_parse("strict", &alias_m));
+    ASSERT_EQ_INT(alias_m, VOLLY_CLEANUP_POLISHED);
+    ASSERT_NEAR(volly_expressive_px(0.0, 14.0, 34.0, 1.0), 14.0, 0.01);
+    ASSERT_NEAR(volly_expressive_px(1.0, 14.0, 34.0, 1.0), 34.0, 0.01);
+    ASSERT_TRUE(volly_expressive_px(0.5, 14.0, 34.0, 1.6) < volly_expressive_px(0.5, 14.0, 34.0, 0.6));
+    ASSERT_EQ_INT(volly_expressive_weight(0.05, 1.0), 400);
+    ASSERT_EQ_INT(volly_expressive_weight(0.95, 1.0), 800);
 
     volly_config_clear(&cfg);
     volly_fs_unlink(tmp);

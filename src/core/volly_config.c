@@ -2,6 +2,7 @@
 #include "volly_config.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,6 +44,7 @@ static const char *const kCleanupModeNames[] = {
     [VOLLY_CLEANUP_FAITHFUL] = "faithful",
     [VOLLY_CLEANUP_MINIMAL]  = "minimal",
     [VOLLY_CLEANUP_OFF]      = "off",
+    [VOLLY_CLEANUP_POLISHED] = "polished",
 };
 
 static const char *const kExpressiveNames[] = {
@@ -83,6 +85,10 @@ const char *volly_palette_name(VollyPalette pal) {
 
 bool volly_cleanup_mode_parse(const char *name, VollyCleanupMode *out) {
     if (!name || !out) return false;
+    if (volly_str_ieq(name, "strict")) {
+        *out = VOLLY_CLEANUP_POLISHED;
+        return true;
+    }
     for (size_t i = 0; i < VOLLY_ARRAY_LEN(kCleanupModeNames); i++) {
         if (volly_str_ieq(name, kCleanupModeNames[i])) {
             *out = (VollyCleanupMode)i;
@@ -109,6 +115,26 @@ bool volly_expressive_parse(const char *name, VollyExpressiveMode *out) {
 
 const char *volly_expressive_name(VollyExpressiveMode mode) {
     return ((size_t)mode < VOLLY_ARRAY_LEN(kExpressiveNames)) ? kExpressiveNames[mode] : "char";
+}
+
+double volly_expressive_px(double u, double min_px, double max_px, double curve) {
+    double lo = VOLLY_CLAMP(min_px, 10.0, 26.0);
+    double hi = VOLLY_CLAMP(max_px, lo + 2.0, 48.0);
+    double cv = VOLLY_CLAMP(curve, 0.4, 2.0);
+    double c  = VOLLY_CLAMP(u, 0.0, 1.0);
+    double base_s = 0.55 * (log1p(2.5 * c) / log1p(2.5)) + 0.45 * pow(c, 1.35);
+    double shaped = pow(VOLLY_CLAMP(base_s, 0.0, 1.0), cv);
+    return lo + (hi - lo) * shaped;
+}
+
+int volly_expressive_weight(double u, double curve) {
+    double cv = VOLLY_CLAMP(curve, 0.4, 2.0);
+    double c  = pow(VOLLY_CLAMP(u, 0.0, 1.0), 0.70 + 0.30 * cv);
+    if (c >= 0.85) return 800;
+    if (c >= 0.68) return 700;
+    if (c >= 0.52) return 600;
+    if (c >= 0.22) return 500;
+    return 400;
 }
 
 char *volly_config_default_path(void) {
@@ -360,6 +386,12 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             char *s = unquote_string(val);
             volly_expressive_parse(s, &cfg->preview_expressive);
             free(s);
+        } else if (volly_str_eq(key, "expressive_min_px")) {
+            cfg->preview_expr_min_px = VOLLY_CLAMP(volly_parse_double_c(val), 10.0, 24.0);
+        } else if (volly_str_eq(key, "expressive_max_px")) {
+            cfg->preview_expr_max_px = VOLLY_CLAMP(volly_parse_double_c(val), 18.0, 46.0);
+        } else if (volly_str_eq(key, "expressive_curve")) {
+            cfg->preview_expr_curve = VOLLY_CLAMP(volly_parse_double_c(val), 0.4, 2.0);
         } else if (volly_str_eq(key, "interval_ms")) {
             cfg->preview_interval_ms = VOLLY_CLAMP((int)strtol(val, NULL, 10), 250, 3000);
         } else if (volly_str_eq(key, "threads")) {
@@ -564,6 +596,9 @@ void volly_config_load(
         .preview_interval_ms    = 550,
         .preview_threads        = 0,
         .preview_use_gpu        = true,
+        .preview_expr_min_px    = 16.0,
+        .preview_expr_max_px    = 29.0,
+        .preview_expr_curve     = 1.0,
         .primary_language       = volly_strdup("en"),
         .secondary_language     = volly_strdup("tr"),
         .history_ram_limit      = 20,
