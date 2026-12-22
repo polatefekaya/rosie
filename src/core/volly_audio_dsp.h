@@ -48,6 +48,26 @@ float *volly_audio_dsp_process(
     VollyAudioDspStats      *stats_out
 );
 
+/* 3-Zone Adaptive Pause-Based Background Chunker (shared by Linux & Windows ASR):
+ *  - Zone 1 (0..9 s)  : never splits (short dictations stay 100% atomic)
+ *  - Zone 2 (9..24 s) : splits cleanly on natural sentence pause (>= 700 ms quiet)
+ *  - Zone 3 (24..32 s): aggressively hunts for any clause micro-breath (240 ms -> 120 ms)
+ *  - Hard cap (>=32 s): splits at the quietest 100 ms valley in the last 6 s
+ */
+typedef struct {
+    bool        should_split;
+    size_t      split_sample; /* absolute index into pcm[] where the chunk should end */
+    const char *reason;       /* "sentence-pause" | "aggressive-breath" | "hard-cap" | NULL */
+} VollyChunkDecision;
+
+VollyChunkDecision volly_audio_chunker_check(
+    const float *pcm,
+    size_t       pcm_len,
+    size_t       committed_samples,
+    int          sample_rate,
+    double       noise_gate_db
+);
+
 #ifdef __cplusplus
 }
 #endif

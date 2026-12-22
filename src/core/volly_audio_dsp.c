@@ -307,3 +307,157 @@ float *volly_audio_dsp_process(
     if (stats_out) stats_out->out_secs = (double)dst / (double)sample_rate;
     return out;
 }
+
+/* Locate the quietest 100 ms valley inside pcm[lo..hi] (used for click-free word-boundary cuts). */
+static size_t find_quietest_valley(const float *pcm, size_t lo, size_t hi, int sample_rate) {
+    const size_t win = (size_t)(sample_rate / 10); /* 100 ms */
+    if (hi <= lo + win) return hi;
+    const size_t step = (win / 4 > 0) ? (win / 4) : 1; /* 25 ms stride */
+    double best_e   = 1e30;
+    size_t best_pos = hi;
+    for (size_t pos = lo; pos + win <= hi; pos += step) {
+        double sum_sq = 0.0;
+        for (size_t i = 0; i < win; i++) {
+            double s = (double)pcm[pos + i];
+            sum_sq += s * s;
+        }
+        if (sum_sq < best_e) {
+            best_e   = sum_sq;
+            best_pos = pos + win / 2;
+        }
+    }
+    return best_pos;
+}
+
+VollyChunkDecision volly_audio_chunker_check(
+    const float *pcm,
+    size_t       pcm_len,
+    size_t       committed_samples,
+    int          sample_rate,
+    double       noise_gate_db
+) {
+    VollyChunkDecision dec = { .should_split = false, .split_sample = committed_samples, .reason = NULL };
+    if (!pcm || sample_rate <= 0 || pcm_len <= committed_samples) return dec;
+
+    const size_t span = pcm_len - committed_samples;
+    const double span_s = (double)span / (double)sample_rate;
+
+    /* Zone 1: < 9.0 s -> never interrupt short dictations. */
+    if (span_s < 9.0) return dec;
+
+    const float *seg = pcm + committed_samples;
+    const size_t hop = (size_t)(sample_rate / 50); /* 20 ms frames */
+    const size_t nf  = span / hop;
+    if (nf < 25) return dec;
+
+    /* Measure active speech reference & noise floor in the uncommitted span using 20 ms frames.
+     * Sample up to 640 evenly spaced frames (zero heap allocation!).
+     */
+    double peak_rms = 0.0;
+    double quiet_sum = 0.0;
+    size_t quiet_cnt = 0;
+    double cfg_thr = pow(10.0, ((noise_gate_db >= -70.0 && noise_gate_db <= -10.0) ? (noise_gate_db - 4.0) : -38.0) / 20.0);
+
+    size_t stride = (nf > 400) ? (nf / 400) : 1;
+    for (size_t f = 0; f < nf; f += stride) {
+        double r = frame_rms(seg + f * hop, hop);
+        if (r > peak_rms) peak_rms = r;
+    }
+
+    /* Adaptive silence threshold: safe against quiet mics while ignoring room hum. */
+    double thr = peak_rms * 0.085;
+    if (thr < cfg_thr * 0.55) thr = cfg_thr * 0.55;
+    if (thr > cfg_thr * 1.4)  thr = cfg_thr * 1.4;
+    if (thr < 0.0020)         thr = 0.0020;
+
+    /* Require at least 2.0 s of actual speech in this span before committing a background chunk. */
+    size_t active_f = 0;
+    for (size_t f = 0; f < nf; f += stride) {
+        double r = frame_rms(seg + f * hop, hop);
+        if (r >= thr) {
+            active_f += stride;
+        } else {
+            quiet_sum += r;
+            quiet_cnt++;
+        }
+    }
+    (void)quiet_sum; (void)quiet_cnt;
+    if (active_f < 100) return dec; /* < 2.0 s of speech -> probably silence, don't chunk */
+
+    /* Measure continuous trailing silence at the live edge (scan back up to 2.0 s). */
+    size_t max_scan_f = (nf < 100) ? nf : 100;
+    size_t trail_quiet_f = 0;
+    for (size_t k = 0; k < max_scan_f; k++) {
+        size_t f = nf - 1 - k;
+        double r = frame_rms(seg + f * hop, hop);
+        if (r < thr) trail_quiet_f++;
+        else break;
+    }
+    double trail_ms = (double)trail_quiet_f * 20.0;
+
+    /* Zone 2 (9.0 s .. 24.0 s): Relaxed natural end-of-sentence pause (>= 700 ms). */
+    if (span_s < 24.0) {
+        if (trail_ms >= 700.0) {
+            size_t quiet_start = (trail_quiet_f < nf) ? (committed_samples + (nf - trail_quiet_f) * hop) : committed_samples;
+            /* Cut safely inside the pause (leaving ~160 ms hangover on the committed chunk). */
+            size_t cut = quiet_start + (size_t)(sample_rate * 22 / 100);
+            if (cut > pcm_len) cut = pcm_len;
+            dec.should_split = true;
+            dec.split_sample = cut;
+            dec.reason       = "sentence-pause";
+        }
+        return dec;
+    }
+
+    /* Zone 3 (24.0 s .. 32.0 s): Aggressive micro-breath hunt!
+     * Required pause relaxes smoothly from 260 ms at 24 s down to 120 ms at 32 s,
+     * AND also scans the most recent 2.0 s window for any dip meeting that threshold
+     * so we catch a breath even if the next word already began!
+     */
+    if (span_s < 32.0) {
+        double t = (span_s - 24.0) / 8.0; /* 0.0 -> 1.0 */
+        double need_ms = 260.0 - 140.0 * t; /* 260 ms -> 120 ms */
+        size_t need_f  = (size_t)ceil(need_ms / 20.0);
+
+        /* First check live trailing pause */
+        if (trail_quiet_f >= need_f) {
+            size_t quiet_start = committed_samples + (nf - trail_quiet_f) * hop;
+            size_t cut = quiet_start + (trail_quiet_f * hop) / 2;
+            if (cut > pcm_len) cut = pcm_len;
+            dec.should_split = true;
+            dec.split_sample = cut;
+            dec.reason       = "aggressive-breath";
+            return dec;
+        }
+
+        /* Also scan back up to 2.5 s (125 frames) for the latest micro-breath valley >= need_f */
+        size_t look_f = (nf > 125) ? 125 : nf;
+        size_t run = 0;
+        for (size_t k = 0; k < look_f; k++) {
+            size_t f = nf - 1 - k;
+            double r = frame_rms(seg + f * hop, hop);
+            if (r < thr * 1.25) {
+                run++;
+                if (run >= need_f) {
+                    /* Found a clean micro-breath ending at frame (f + run - 1), centered at (f + run/2). */
+                    size_t mid_f = f + run / 2;
+                    dec.should_split = true;
+                    dec.split_sample = committed_samples + mid_f * hop;
+                    dec.reason       = "aggressive-breath";
+                    return dec;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        return dec;
+    }
+
+    /* Zone 4 (>= 32.0 s): Hard upper-bound safety cap — cut at the quietest 100 ms valley in the last 6 s! */
+    size_t look_back = (size_t)sample_rate * 6;
+    size_t lo = (span > look_back) ? (pcm_len - look_back) : (committed_samples + span / 2);
+    dec.should_split = true;
+    dec.split_sample = find_quietest_valley(pcm, lo, pcm_len, sample_rate);
+    dec.reason       = "hard-cap";
+    return dec;
+}

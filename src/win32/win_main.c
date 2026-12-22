@@ -51,6 +51,8 @@
 #define WM_VOLLY_HUD_KINETIC   (WM_APP + 204)
 #define WM_VOLLY_WAKE_TRIGGER  (WM_APP + 205)
 #define WM_VOLLY_AUTO_STOP     (WM_APP + 206)
+#define WM_VOLLY_BG_CHUNK      (WM_APP + 207)
+#define WIN_CHUNK_POLL_SAMPLES (VOLLY_WIN_SAMPLE_RATE / 5) /* 200 ms */
 
 typedef struct {
     size_t count;
@@ -106,6 +108,16 @@ typedef struct {
     size_t           pcm_len;
     size_t           pcm_cap;
     size_t           max_samples;
+
+    /* 3-zone smart pause-based background chunking (matches Linux asr_gemma4.c!) */
+    size_t           committed_samples;
+    size_t           last_chunk_check_samples;
+    size_t           pending_split_sample;
+    const char      *pending_split_reason;
+    char            *committed_text;
+    bool             chunk_running;
+    bool             chunk_queued;
+    HANDLE           chunk_thread;
 
     atomic_bool      cancel_req;
     atomic_bool      preview_active;
@@ -204,6 +216,7 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
 
     bool trigger_auto_stop = false;
     bool had_speech        = false;
+    bool trigger_bg_chunk  = false;
 
     volly_mutex_lock(&a->pcm_lock);
     if (a->state == WIN_STATE_RECORDING) {
@@ -223,6 +236,22 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
             if (a->pcm && a->pcm_len + take <= a->pcm_cap) {
                 memcpy(a->pcm + a->pcm_len, samples, take * sizeof(float));
                 a->pcm_len += take;
+            }
+        }
+
+        /* 3-zone smart pause-based background chunking (9-24s sentence pause, 24-32s aggressive breath, 32s cap) */
+        if (!a->voice_edit_active && !a->chunk_running && !a->chunk_queued &&
+            a->pcm_len > a->committed_samples &&
+            a->pcm_len >= a->last_chunk_check_samples + WIN_CHUNK_POLL_SAMPLES) {
+            a->last_chunk_check_samples = a->pcm_len;
+            VollyChunkDecision cdec = volly_audio_chunker_check(
+                a->pcm, a->pcm_len, a->committed_samples, VOLLY_WIN_SAMPLE_RATE, a->cfg.audio_noise_gate_db
+            );
+            if (cdec.should_split && cdec.split_sample > a->committed_samples) {
+                a->pending_split_sample = cdec.split_sample;
+                a->pending_split_reason = cdec.reason;
+                a->chunk_queued         = true;
+                trigger_bg_chunk        = true;
             }
         }
 
@@ -251,6 +280,9 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
     }
     volly_mutex_unlock(&a->pcm_lock);
 
+    if (trigger_bg_chunk) {
+        PostMessageW(a->msg_hwnd, WM_VOLLY_BG_CHUNK, 0, 0);
+    }
     if (trigger_auto_stop && !atomic_exchange(&a->auto_stop_posted, true)) {
         PostMessageW(a->msg_hwnd, WM_VOLLY_AUTO_STOP, (WPARAM)(had_speech ? 1 : 0), 0);
     }
@@ -354,8 +386,89 @@ static void on_win_stream_partial(const char *partial, void *userdata) {
 #endif
 
 typedef struct {
+    float      *pcm;
+    size_t      pcm_len;
+    size_t      chunk_end;
+    const char *reason;
+    char        lang[16];
+} WinChunkJob;
+
+static DWORD WINAPI win_chunk_worker(LPVOID arg) {
+    WinChunkJob *job = (WinChunkJob *)arg;
+    WinApp *a = &g_app;
+    char *text = NULL;
+    double enc_ms = 0.0, tot_ms = 0.0;
+
+#ifdef VOLLY_HAS_LLAMA
+    if (!atomic_load(&a->cancel_req) && job->pcm && job->pcm_len > (size_t)(VOLLY_WIN_SAMPLE_RATE / 2)) {
+        const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
+        char win_title[128] = {0};
+        if (a->cfg.app_aware) volly_win_active_window_title(win_title, sizeof(win_title));
+
+        char prev_ctx[200] = {0};
+        volly_mutex_lock(&a->pcm_lock);
+        if (a->committed_text && *a->committed_text) {
+            size_t cl = strlen(a->committed_text);
+            volly_strlcpy(prev_ctx, (cl > 180) ? (a->committed_text + cl - 180) : a->committed_text, sizeof(prev_ctx));
+        } else if (a->last_sentence[0]) {
+            volly_strlcpy(prev_ctx, a->last_sentence, sizeof(prev_ctx));
+        }
+        volly_mutex_unlock(&a->pcm_lock);
+
+        VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(a->cfg.audio_noise_gate_db);
+        VollyAudioDspStats st = {0};
+        size_t dsp_len = 0;
+        float *dsp_pcm = volly_audio_dsp_process(job->pcm, job->pcm_len, VOLLY_WIN_SAMPLE_RATE, &dopts, &dsp_len, &st);
+        if (st.has_speech) {
+            char *sys = volly_llm_build_audio_dictation_prompt_ex(
+                &a->cfg, job->lang, profile,
+                win_title[0] ? win_title : NULL,
+                prev_ctx[0] ? prev_ctx : NULL
+            );
+            if (sys) {
+                const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : job->pcm;
+                size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : job->pcm_len;
+                text = volly_gemma_generate_audio(
+                    &a->cfg, sys, "Transcribe and clean this dictation.",
+                    use_pcm, use_len, 0.0f, 384, &a->cancel_req, false, NULL, NULL, &enc_ms, &tot_ms
+                );
+                free(sys);
+                if (text) a->model_loaded = true;
+            }
+        }
+        free(dsp_pcm);
+    }
+#endif
+
+    volly_mutex_lock(&a->pcm_lock);
+    if (!atomic_load(&a->cancel_req)) {
+        if (text && *text) {
+            if (a->committed_text && *a->committed_text) {
+                char *joined = volly_asprintf("%s %s", a->committed_text, text);
+                if (joined) { free(a->committed_text); a->committed_text = joined; }
+            } else {
+                free(a->committed_text);
+                a->committed_text = volly_strdup(text);
+            }
+            volly_win_log("chunk [%s]: %.1fs -> %.0f ms (enc=%.0f ms)",
+                          job->reason ? job->reason : "pause",
+                          (double)job->pcm_len / (double)VOLLY_WIN_SAMPLE_RATE, tot_ms, enc_ms);
+        }
+        a->committed_samples = job->chunk_end;
+    }
+    a->chunk_running = false;
+    volly_mutex_unlock(&a->pcm_lock);
+
+    free(text);
+    free(job->pcm);
+    free(job);
+    return 0;
+}
+
+typedef struct {
     float *pcm;
     size_t pcm_len;
+    size_t tail_start;
     bool   voice_edit;
     bool   paused_seg;
     bool   auto_submit;
@@ -367,50 +480,96 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     WinJob *job = (WinJob *)arg;
     WinApp *a   = &g_app;
 
+    /* Wait for any in-flight background chunk first so committed_samples & committed_text are final. */
+    volly_mutex_lock(&a->pcm_lock);
+    HANDLE ct = a->chunk_thread;
+    a->chunk_thread = NULL;
+    volly_mutex_unlock(&a->pcm_lock);
+    if (ct) {
+        WaitForSingleObject(ct, 10000);
+        CloseHandle(ct);
+        volly_mutex_lock(&a->pcm_lock);
+        job->tail_start = a->committed_samples;
+        volly_mutex_unlock(&a->pcm_lock);
+    }
+
     const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
     char win_title[128] = {0};
     if (a->cfg.app_aware) volly_win_active_window_title(win_title, sizeof(win_title));
-    char *result = NULL;
+    char *tail_result = NULL;
+
+    char prev_ctx[200] = {0};
+    volly_mutex_lock(&a->pcm_lock);
+    if (a->committed_text && *a->committed_text) {
+        size_t cl = strlen(a->committed_text);
+        volly_strlcpy(prev_ctx, (cl > 180) ? (a->committed_text + cl - 180) : a->committed_text, sizeof(prev_ctx));
+    } else if (a->last_sentence[0]) {
+        volly_strlcpy(prev_ctx, a->last_sentence, sizeof(prev_ctx));
+    }
+    volly_mutex_unlock(&a->pcm_lock);
 
 #ifdef VOLLY_HAS_LLAMA
-    if (!atomic_load(&a->cancel_req) && job->pcm && job->pcm_len > (size_t)(VOLLY_WIN_SAMPLE_RATE / 5)) {
+    size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
+    if (!atomic_load(&a->cancel_req) && job->pcm && tail_len > (size_t)(VOLLY_WIN_SAMPLE_RATE / 5)) {
         VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(a->cfg.audio_noise_gate_db);
+        VollyAudioDspStats st = {0};
         size_t dsp_len = 0;
-        float *dsp_pcm = volly_audio_dsp_process(job->pcm, job->pcm_len, VOLLY_WIN_SAMPLE_RATE, &dopts, &dsp_len, NULL);
-        const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : job->pcm;
-        size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : job->pcm_len;
+        float *dsp_pcm = volly_audio_dsp_process(
+            job->pcm + job->tail_start, tail_len, VOLLY_WIN_SAMPLE_RATE, &dopts, &dsp_len, &st
+        );
+        if (st.has_speech || job->tail_start == 0) {
+            const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : (job->pcm + job->tail_start);
+            size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : tail_len;
 
-        char *sys = job->voice_edit
-            ? volly_llm_build_audio_raw_prompt(&a->cfg, job->lang)
-            : volly_llm_build_audio_dictation_prompt_ex(
-                  &a->cfg, job->lang, profile,
-                  win_title[0] ? win_title : NULL,
-                  a->last_sentence[0] ? a->last_sentence : NULL
-              );
-        if (sys) {
-            result = volly_gemma_generate_audio(
-                &a->cfg,
-                sys,
-                job->voice_edit ? "Transcribe the instruction." : "Transcribe and clean this dictation.",
-                use_pcm,
-                use_len,
-                0.0f,
-                512,
-                &a->cancel_req,
-                false,
-                job->voice_edit ? NULL : on_win_stream_partial,
-                NULL,
-                NULL,
-                NULL
-            );
-            free(sys);
-            if (result) a->model_loaded = true;
+            char *sys = job->voice_edit
+                ? volly_llm_build_audio_raw_prompt(&a->cfg, job->lang)
+                : volly_llm_build_audio_dictation_prompt_ex(
+                      &a->cfg, job->lang, profile,
+                      win_title[0] ? win_title : NULL,
+                      prev_ctx[0] ? prev_ctx : NULL
+                  );
+            if (sys) {
+                tail_result = volly_gemma_generate_audio(
+                    &a->cfg,
+                    sys,
+                    job->voice_edit ? "Transcribe the instruction." : "Transcribe and clean this dictation.",
+                    use_pcm,
+                    use_len,
+                    0.0f,
+                    512,
+                    &a->cancel_req,
+                    false,
+                    job->voice_edit ? NULL : on_win_stream_partial,
+                    NULL,
+                    NULL,
+                    NULL
+                );
+                free(sys);
+                if (tail_result) a->model_loaded = true;
+            }
         }
         free(dsp_pcm);
     }
 #endif
 
     free(job->pcm);
+
+    volly_mutex_lock(&a->pcm_lock);
+    char *bg_prefix = a->committed_text;
+    a->committed_text    = NULL;
+    a->committed_samples = 0;
+    volly_mutex_unlock(&a->pcm_lock);
+
+    char *result = NULL;
+    if (bg_prefix && *bg_prefix && tail_result && *tail_result) {
+        result = volly_asprintf("%s %s", bg_prefix, tail_result);
+    } else if (bg_prefix && *bg_prefix) {
+        result = volly_strdup(bg_prefix);
+    } else if (tail_result && *tail_result) {
+        result = volly_strdup(tail_result);
+    }
+    free(bg_prefix);
+    free(tail_result);
 
     if (atomic_load(&a->cancel_req)) {
         free(result);
@@ -565,6 +724,14 @@ static void start_recording(bool voice_edit, bool from_wake) {
     int64_t now = volly_time_monotonic_us();
     volly_mutex_lock(&g_app.pcm_lock);
     free(g_app.pcm);
+    free(g_app.committed_text);
+    g_app.committed_text           = NULL;
+    g_app.committed_samples        = 0;
+    g_app.last_chunk_check_samples = 0;
+    g_app.pending_split_sample     = 0;
+    g_app.pending_split_reason     = NULL;
+    g_app.chunk_running            = false;
+    g_app.chunk_queued             = false;
     g_app.pcm_cap        = (size_t)(VOLLY_WIN_SAMPLE_RATE * 8);
     g_app.pcm            = (float *)calloc(g_app.pcm_cap, sizeof(float));
     g_app.pcm_len        = 0;
@@ -630,12 +797,13 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
     }
 
     volly_mutex_lock(&g_app.pcm_lock);
-    job->pcm      = g_app.pcm;
-    job->pcm_len  = g_app.pcm_len;
-    g_app.pcm     = NULL;
-    g_app.pcm_len = 0;
-    g_app.pcm_cap = 0;
-    g_app.state   = WIN_STATE_PROCESSING;
+    job->pcm        = g_app.pcm;
+    job->pcm_len    = g_app.pcm_len;
+    job->tail_start = g_app.committed_samples;
+    g_app.pcm       = NULL;
+    g_app.pcm_len   = 0;
+    g_app.pcm_cap   = 0;
+    g_app.state     = WIN_STATE_PROCESSING;
     volly_mutex_unlock(&g_app.pcm_lock);
 
     job->voice_edit  = g_app.voice_edit_active;
@@ -672,11 +840,20 @@ static void cancel_recording(void) {
     volly_gemma_set_preempt_preview(false);
 #endif
     volly_mutex_lock(&g_app.pcm_lock);
+    HANDLE ct = g_app.chunk_thread;
+    g_app.chunk_thread = NULL;
     free(g_app.pcm);
-    g_app.pcm = NULL;
+    free(g_app.committed_text);
+    g_app.pcm               = NULL;
+    g_app.committed_text    = NULL;
+    g_app.committed_samples = 0;
     g_app.pcm_len = g_app.pcm_cap = 0;
     g_app.state = WIN_STATE_IDLE;
     volly_mutex_unlock(&g_app.pcm_lock);
+    if (ct) {
+        WaitForSingleObject(ct, 3000);
+        CloseHandle(ct);
+    }
 
     free(g_app.pause_buffer);   g_app.pause_buffer   = NULL;
     free(g_app.edit_selection); g_app.edit_selection = NULL;
@@ -847,6 +1024,57 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 else    cancel_recording();
             }
             return 0;
+
+        case WM_VOLLY_BG_CHUNK: {
+            WinChunkJob *cj = NULL;
+            HANDLE old_ct = NULL;
+            volly_mutex_lock(&g_app.pcm_lock);
+            g_app.chunk_queued = false;
+            if (g_app.state == WIN_STATE_RECORDING && !g_app.chunk_running) {
+                size_t cut = g_app.pending_split_sample;
+                if (cut > g_app.pcm_len) cut = g_app.pcm_len;
+                if (cut > g_app.committed_samples) {
+                    size_t n = cut - g_app.committed_samples;
+                    cj = (WinChunkJob *)calloc(1, sizeof(WinChunkJob));
+                    if (cj) {
+                        cj->pcm = (float *)malloc(n * sizeof(float));
+                        if (cj->pcm) {
+                            memcpy(cj->pcm, g_app.pcm + g_app.committed_samples, n * sizeof(float));
+                            cj->pcm_len   = n;
+                            cj->chunk_end = cut;
+                            cj->reason    = g_app.pending_split_reason;
+                            volly_strlcpy(cj->lang, g_app.active_lang, sizeof(cj->lang));
+                            g_app.chunk_running = true;
+                            old_ct = g_app.chunk_thread;
+                            g_app.chunk_thread = NULL;
+                        } else {
+                            free(cj);
+                            cj = NULL;
+                        }
+                    }
+                }
+            }
+            volly_mutex_unlock(&g_app.pcm_lock);
+            if (old_ct) {
+                WaitForSingleObject(old_ct, 3000);
+                CloseHandle(old_ct);
+            }
+            if (cj) {
+                HANDLE th = CreateThread(NULL, 0, win_chunk_worker, cj, 0, NULL);
+                if (th) {
+                    volly_mutex_lock(&g_app.pcm_lock);
+                    g_app.chunk_thread = th;
+                    volly_mutex_unlock(&g_app.pcm_lock);
+                } else {
+                    volly_mutex_lock(&g_app.pcm_lock);
+                    g_app.chunk_running = false;
+                    volly_mutex_unlock(&g_app.pcm_lock);
+                    free(cj->pcm);
+                    free(cj);
+                }
+            }
+            return 0;
+        }
 
         case WM_VOLLY_HUD_LEVEL:
             volly_win_hud_set_level(g_app.hud, (float)wp / 1000.0f);

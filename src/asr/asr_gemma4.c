@@ -33,8 +33,7 @@
 #include <unistd.h>
 
 #define GEMMA_ASR_INIT_SECS          8
-#define GEMMA_ASR_CHUNK_MIN_SECS     20
-#define GEMMA_ASR_CHUNK_TRIGGER_SECS 26
+#define GEMMA_ASR_CHUNK_POLL_SAMPLES (VOX_AUDIO_SAMPLE_RATE / 5) /* 200 ms poll */
 
 typedef struct {
     VoxConfig          cfg;
@@ -57,8 +56,11 @@ typedef struct {
     size_t             max_samples;
     bool               limit_hit_queued;
 
-    /* Background chunking (>26s) keeps stop-to-paste fast even on long multi-minute recordings. */
+    /* 3-zone smart pause-based background chunking (9-24s sentence pause, 24-32s aggressive breath, 32s cap). */
     size_t             committed_samples;
+    size_t             last_chunk_check_samples;
+    size_t             pending_split_sample;
+    const char        *pending_split_reason;
     GString           *committed_text;
     char               last_sentence[200];
     bool               chunk_running;
@@ -197,12 +199,19 @@ static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
             memcpy(d->pcm + d->pcm_len, samples, take * sizeof(float));
             d->pcm_len += take;
         }
-        const size_t chunk_trig = (size_t)VOX_AUDIO_SAMPLE_RATE * GEMMA_ASR_CHUNK_TRIGGER_SECS;
         if (!d->chunk_running && !d->chunk_queued &&
             d->pcm_len > d->committed_samples &&
-            (d->pcm_len - d->committed_samples) >= chunk_trig) {
-            d->chunk_queued = true;
-            trigger_chunk   = true;
+            d->pcm_len >= d->last_chunk_check_samples + GEMMA_ASR_CHUNK_POLL_SAMPLES) {
+            d->last_chunk_check_samples = d->pcm_len;
+            VollyChunkDecision cdec = volly_audio_chunker_check(
+                d->pcm, d->pcm_len, d->committed_samples, VOX_AUDIO_SAMPLE_RATE, d->cfg.audio_noise_gate_db
+            );
+            if (cdec.should_split && cdec.split_sample > d->committed_samples) {
+                d->pending_split_sample = cdec.split_sample;
+                d->pending_split_reason = cdec.reason;
+                d->chunk_queued         = true;
+                trigger_chunk           = true;
+            }
         }
         if (d->pcm_len >= d->max_samples && !d->limit_hit_queued) {
             d->limit_hit_queued = true;
@@ -217,26 +226,6 @@ static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
     if (hit_limit) {
         g_idle_add(on_max_duration_reached_main, d);
     }
-}
-
-static size_t find_quiet_split_point(const float *pcm, size_t lo, size_t hi) {
-    const size_t win = VOX_AUDIO_SAMPLE_RATE / 10; /* 100 ms */
-    if (hi <= lo + win) return hi;
-
-    double best_e   = 1e30;
-    size_t best_pos = hi;
-    for (size_t pos = lo; pos + win <= hi; pos += win / 2) {
-        double sum_sq = 0.0;
-        for (size_t i = 0; i < win; i++) {
-            double s = (double)pcm[pos + i];
-            sum_sq += s * s;
-        }
-        if (sum_sq < best_e) {
-            best_e   = sum_sq;
-            best_pos = pos + win / 2;
-        }
-    }
-    return best_pos;
 }
 
 static bool slice_has_speech(const float *pcm, size_t n, double gate_db) {
@@ -268,6 +257,7 @@ typedef struct {
     float          *pcm;
     size_t          pcm_len;
     size_t          chunk_end;
+    const char     *reason;
 } ChunkJob;
 
 static gpointer chunk_worker_thread(gpointer arg) {
@@ -326,8 +316,8 @@ static gpointer chunk_worker_thread(gpointer arg) {
         if (d->committed_text->len > 0) g_string_append_c(d->committed_text, ' ');
         g_string_append(d->committed_text, text);
         d->committed_samples = job->chunk_end;
-        fprintf(stderr, "volly: gemma4 bg chunk done in %.0f ms (enc=%.0f ms, chunk=%.1fs, committed=%.1fs)\n",
-                tot_ms, enc_ms,
+        fprintf(stderr, "volly: gemma4 bg chunk [%s] done in %.0f ms (enc=%.0f ms, chunk=%.1fs, committed=%.1fs)\n",
+                job->reason ? job->reason : "pause", tot_ms, enc_ms,
                 (double)job->pcm_len / (double)VOX_AUDIO_SAMPLE_RATE,
                 (double)job->chunk_end / (double)VOX_AUDIO_SAMPLE_RATE);
         fflush(stderr);
@@ -352,21 +342,17 @@ static gboolean on_chunk_trigger_main(gpointer userdata) {
     g_mutex_lock(&d->lock);
     d->chunk_queued = false;
     if (d->state == VOX_ASR_RECORDING && !d->chunk_running) {
-        const size_t min_span = (size_t)VOX_AUDIO_SAMPLE_RATE * GEMMA_ASR_CHUNK_MIN_SECS;
-        const size_t trig     = (size_t)VOX_AUDIO_SAMPLE_RATE * GEMMA_ASR_CHUNK_TRIGGER_SECS;
-        if (d->pcm_len > d->committed_samples && (d->pcm_len - d->committed_samples) >= trig) {
-            size_t split_lo = d->committed_samples + min_span;
-            size_t split_hi = d->pcm_len;
-            size_t cut      = find_quiet_split_point(d->pcm, split_lo, split_hi);
-            if (cut > d->committed_samples) {
-                size_t n = cut - d->committed_samples;
-                job = g_new0(ChunkJob, 1);
-                job->daemon    = d;
-                job->pcm       = g_memdup2(d->pcm + d->committed_samples, n * sizeof(float));
-                job->pcm_len   = n;
-                job->chunk_end = cut;
-                d->chunk_running = true;
-            }
+        size_t cut = d->pending_split_sample;
+        if (cut > d->pcm_len) cut = d->pcm_len;
+        if (cut > d->committed_samples) {
+            size_t n = cut - d->committed_samples;
+            job = g_new0(ChunkJob, 1);
+            job->daemon    = d;
+            job->pcm       = g_memdup2(d->pcm + d->committed_samples, n * sizeof(float));
+            job->pcm_len   = n;
+            job->chunk_end = cut;
+            job->reason    = d->pending_split_reason;
+            d->chunk_running = true;
         }
     }
     GThread *old_cw = NULL;
@@ -566,8 +552,11 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
     g_clear_pointer(&d->pcm, g_free);
     d->pcm_cap             = (size_t)(VOX_AUDIO_SAMPLE_RATE * GEMMA_ASR_INIT_SECS);
     d->pcm                 = g_new0(float, d->pcm_cap);
-    d->pcm_len             = 0;
-    d->committed_samples   = 0;
+    d->pcm_len                  = 0;
+    d->committed_samples        = 0;
+    d->last_chunk_check_samples = 0;
+    d->pending_split_sample     = 0;
+    d->pending_split_reason     = NULL;
     if (d->committed_text) {
         g_string_free(d->committed_text, TRUE);
         d->committed_text = NULL;
