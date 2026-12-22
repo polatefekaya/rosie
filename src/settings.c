@@ -161,7 +161,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .name = "Model",
         .opt_count = 5,
         .opts = {
-            { OID_HW_TIER,          "Hardware Tier","Local Gemma 4 Audio tier matched to your GPU VRAM",           OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_HW_TIER,          "Model",        "Local Gemma 4 Audio model",                                   OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_CLEANUP_MODE,     "Cleanup",      "How much filler & punctuation cleanup Gemma 4 applies",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_APP_AWARE,        "App-Aware",    "Adapt formatting for terminals, IDEs, chat, and prose",       OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_IDLE_UNLOAD,      "Idle Unload",  "Automatically free GPU VRAM after being idle",                OPT_CHOICE,   0.0,    4.0,   1.0, false },
@@ -214,7 +214,7 @@ static const int         kIdleVals[]      = { 0, 60, 180, 300, 600 };
 static const char *const kIdleLabels[]    = { "Never", "1 min", "3 min", "5 min", "10 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
-static const char *const kTierLabels[]    = { "High · E4B", "Balanced · E2B", "Light · CPU" };
+static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B · CPU" };
 
 typedef struct {
     char            *config_path;
@@ -1067,9 +1067,27 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
     double rail_hi = 1.0 - 0.30 * foc;
     bool foc_moving = fabs(s->focus_spring.velocity) > 0.02;
 
-    /* 1. BROWSE RAIL: Pure typographic contrast + whisper-clean in-place glowing dot (ZERO smudge, ZERO box!) */
+    /* 1. BROWSE RAIL: Miniature bezel-welded bottom-edge glow clipped inside the pill capsule!
+     * Mirrors Volly's signature outer screen-edge glow, blooming smoothly in place under the active item.
+     */
     if (br > 0.01) {
         double slot_w = (double)width / (double)SET_CAT_COUNT;
+
+        cairo_save(cr);
+        draw_rounded_rect(cr, 0.0, 0.0, (double)width, (double)height, (double)height * 0.5);
+        cairo_clip(cr);
+
+        for (int i = 0; i < SET_CAT_COUNT; i++) {
+            double cx = ((double)i + 0.5) * slot_w;
+            double gw = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
+            if (gw <= 0.01) continue;
+
+            /* Clipped half-ellipse rising softly from y = height (exact echo of outer edge glow!) */
+            double ga = gw * rail_hi * br * ep;
+            paint_soft_aura(s, cr, cx, (double)height + 2.0, 46.0, 26.0, cols[0], ga * 0.95);
+            paint_soft_aura(s, cr, cx, (double)height + 2.0, 28.0, 15.0, ac,      ga * 1.05);
+        }
+        cairo_restore(cr);
 
         for (int i = 0; i < SET_CAT_COUNT; i++) {
             double cx = ((double)i + 0.5) * slot_w;
@@ -1077,22 +1095,12 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
             bool g_moving = fabs(s->cat_glow[i].velocity) > 0.02;
 
             double sc = 0.90 + 0.10 * gw;
-            double a  = (0.36 + 0.64 * gw) * rail_hi * br * ep;
+            double a  = (0.38 + 0.62 * gw) * rail_hi * br * ep;
             double tr = 0.88 + 0.12 * gw;
             double tg = 0.91 + 0.09 * gw;
             double tb = 0.95 + 0.05 * gw;
-            draw_text_smooth(s, cr, kCategories[i].name, cx, cy - 2.0 * gw, 0, 12, 600, sc,
+            draw_text_smooth(s, cr, kCategories[i].name, cx, cy, 0, 12, 600, sc,
                              tr, tg, tb, a, false, g_moving || ed_moving || foc_moving);
-
-            /* Minimal visionOS-style luminous dot fading smoothly in place right beneath the active label */
-            if (gw > 0.01) {
-                double dot_y = cy + 13.5;
-                paint_soft_aura(s, cr, cx, dot_y, 12.0, 6.0, ac, gw * rail_hi * br * ep * 0.95);
-                cairo_arc(cr, cx, dot_y, 1.85, 0.0, 2.0 * M_PI);
-                cairo_set_source_rgba(cr, ac.r * 0.55 + 0.45, ac.g * 0.55 + 0.45, ac.b * 0.55 + 0.45,
-                                      gw * rail_hi * br * ep * 0.95);
-                cairo_fill(cr);
-            }
         }
     }
 
@@ -1334,11 +1342,10 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
 
         } else if (opt->id == OID_HW_TIER) {
             int ti = current_hw_tier_idx(&s->cfg);
-            char hwline[160];
-            snprintf(hwline, sizeof(hwline), "%s · %.0f GB  —  %s",
-                     s->hw.gpu_name, (double)s->hw.vram_total_mb / 1024.0,
-                     ti == 0 ? "E4B (~5.7 GB)" : (ti == 1 ? "E2B (~3.4 GB)" : "E2B CPU (0 GB)"));
-            draw_text_smooth(s, cr, hwline, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
+            const char *spec = (ti == 0) ? "~5.7 GB VRAM  ·  6.5 GB"
+                             : ((ti == 1) ? "~3.4 GB VRAM  ·  4.2 GB"
+                                          : "0 GB VRAM  ·  4.2 GB");
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
         } else if (opt->uses_mic_meter) {
             double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
