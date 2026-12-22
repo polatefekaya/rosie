@@ -459,6 +459,12 @@ int vox_cmd_history(const char *config_path, const char *action, const char *arg
     VoxPaths paths = {0};
     VoxConfig cfg  = {0};
     vox_paths_init(&paths);
+    if (g_strcmp0(action, "pick") == 0) {
+        write_monotonic_ts(paths.lang_chord, g_get_monotonic_time());
+        if (vox_asr_backend()->get_state(&paths) == VOX_ASR_RECORDING) {
+            vox_asr_backend()->cancel_recording();
+        }
+    }
     g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_config_load(&cfg, cfg_file, NULL, NULL);
 
