@@ -49,8 +49,16 @@ jobs:
             -DLLAMA_BUILD_SERVER=OFF `
             -DLLAMA_BUILD_TOOLS=ON `
             -DCMAKE_INSTALL_PREFIX="$env:RUNNER_TEMP\llama-install"
-          cmake --build "$env:RUNNER_TEMP\llama-build" --config Release --target llama mtmd --parallel
+          cmake --build "$env:RUNNER_TEMP\llama-build" --config Release --target llama mtmd ggml --parallel
           cmake --install "$env:RUNNER_TEMP\llama-build" --config Release --prefix "$env:RUNNER_TEMP\llama-install"
+          # Ensure mtmd headers & import libs are always present in llama-install across llama.cpp commits
+          Copy-Item "$env:RUNNER_TEMP\llama.cpp\tools\mtmd\mtmd*.h" "$env:RUNNER_TEMP\llama-install\include\" -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "$env:RUNNER_TEMP\llama-build" -Recurse -Filter "mtmd.lib" | ForEach-Object {
+            Copy-Item $_.FullName "$env:RUNNER_TEMP\llama-install\lib\" -Force
+          }
+          Get-ChildItem "$env:RUNNER_TEMP\llama-build" -Recurse -Filter "*.dll" | ForEach-Object {
+            Copy-Item $_.FullName "$env:RUNNER_TEMP\llama-install\bin\" -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Build Volly for Windows (volly.exe + volly_core_tests.exe)
         shell: pwsh

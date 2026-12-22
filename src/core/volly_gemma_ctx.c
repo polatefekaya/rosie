@@ -462,7 +462,7 @@ static char *sample_loop_locked(
     bool aborted = false;
 
     for (int32_t step = 0; step < max_gen; step++) {
-        if ((cancel && atomic_load(cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+        if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
             aborted = true;
             break;
         }
@@ -484,7 +484,7 @@ static char *sample_loop_locked(
             }
         }
 
-        if ((cancel && atomic_load(cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+        if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
             aborted = true;
             break;
         }
@@ -651,7 +651,7 @@ char *volly_gemma_generate_audio(
     return NULL;
 #else
     if (!cfg || !system_prompt || !pcm_16k || n_samples == 0) return NULL;
-    if ((cancel && atomic_load(cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+    if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
         return NULL;
     }
 
@@ -659,7 +659,7 @@ char *volly_gemma_generate_audio(
     ensure_ctx_lock();
     volly_mutex_lock(&g_ctx_lock);
 
-    if ((cancel && atomic_load(cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+    if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
         volly_mutex_unlock(&g_ctx_lock);
         return NULL;
     }
@@ -729,7 +729,7 @@ char *volly_gemma_generate_audio(
     mtmd_input_chunks_free(chunks);
 
     if (eval_rc != 0 ||
-        (cancel && atomic_load(cancel)) ||
+        (cancel && atomic_load((atomic_bool *)cancel)) ||
         (is_preview && atomic_load(&g_preempt_preview))) {
         volly_mutex_unlock(&g_ctx_lock);
         return NULL;

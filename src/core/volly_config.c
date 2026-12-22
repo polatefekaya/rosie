@@ -15,7 +15,7 @@
 #define VOLLY_DEFAULT_LLM_URL "http://127.0.0.1:11434/v1/chat/completions"
 #endif
 #ifndef VOLLY_DEFAULT_LLM_MODEL
-#define VOLLY_DEFAULT_LLM_MODEL "gemma4:e2b"
+#define VOLLY_DEFAULT_LLM_MODEL "gemma4:e4b"
 #endif
 #ifndef VOLLY_DEFAULT_PREVIEW_MODEL
 #define VOLLY_DEFAULT_PREVIEW_MODEL "small"
