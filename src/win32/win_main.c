@@ -15,6 +15,7 @@
 #include "core/volly_config.h"
 #include "core/volly_hallucination.h"
 #include "core/volly_history.h"
+#include "core/volly_media.h"
 #include "core/volly_prompt.h"
 #include "core/volly_voice_cmd.h"
 #ifdef VOLLY_HAS_LLAMA
@@ -27,6 +28,7 @@
 #include "win_hotkeys.h"
 #include "win_hud.h"
 #include "win_picker.h"
+#include "win_settings.h"
 #include "win_tray.h"
 
 #include <math.h>
@@ -471,6 +473,10 @@ static void start_recording(bool voice_edit) {
         return;
     }
 
+    if (g_app.cfg.audio_auto_pause_media) {
+        volly_media_pause_if_playing();
+    }
+
     volly_win_hotkeys_set_recording(true);
     volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_RECORDING, g_app.voice_edit_active);
     update_tray_tooltip();
@@ -565,6 +571,10 @@ static void cancel_recording(void) {
     free(g_app.edit_selection); g_app.edit_selection = NULL;
     g_app.paused = false;
 
+    if (g_app.cfg.audio_auto_pause_media) {
+        volly_media_resume_paused();
+    }
+
     volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_HIDDEN, false);
     update_tray_tooltip();
 }
@@ -597,6 +607,36 @@ static void open_history_picker(void) {
         else           volly_win_paste_text(picked, g_app.cfg.asr_restore_clipboard, false);
     }
     free(picked);
+}
+
+static void on_win_settings_changed(const VollyConfig *cfg, void *userdata) {
+    (void)userdata;
+    if (g_app.hud && cfg) {
+        volly_win_hud_reload_config(g_app.hud, cfg);
+    }
+    update_tray_tooltip();
+}
+
+static void open_quick_settings(void) {
+    if (volly_win_settings_is_open()) {
+        volly_win_settings_request_close();
+        return;
+    }
+    if (g_app.state == WIN_STATE_RECORDING) {
+        cancel_recording();
+    }
+    if (g_app.state != WIN_STATE_IDLE) return;
+    volly_win_settings_run(
+        g_app.hinst,
+        &g_app.cfg,
+        g_app.cfg_path,
+        g_app.active_lang,
+        g_app.active_mic,
+        on_win_settings_changed,
+        NULL
+    );
+    if (g_app.hud) volly_win_hud_reload_config(g_app.hud, &g_app.cfg);
+    update_tray_tooltip();
 }
 
 static void run_guard_and_idle_tick(void) {
@@ -655,6 +695,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case VOLLY_HK_HISTORY_PICK:
                     open_history_picker();
                     break;
+                case VOLLY_HK_SETTINGS:
+                    open_quick_settings();
+                    break;
             }
             return 0;
 
@@ -690,6 +733,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_VOLLY_JOB_DONE:
             g_app.state            = WIN_STATE_IDLE;
             g_app.last_activity_us = volly_time_monotonic_us();
+            if (!g_app.paused && g_app.cfg.audio_auto_pause_media) {
+                volly_media_resume_paused();
+            }
             volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_HIDDEN, false);
             update_tray_tooltip();
             return 0;
@@ -734,6 +780,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     break;
                 case VOLLY_TRAY_CMD_HISTORY_PICK:
                     open_history_picker();
+                    break;
+                case VOLLY_TRAY_CMD_SETTINGS:
+                    open_quick_settings();
                     break;
                 case VOLLY_TRAY_CMD_GAME_MODE:
                     g_app.manual_game_mode = !g_app.manual_game_mode;
@@ -806,6 +855,39 @@ static void ensure_starter_config(const char *path) {
 
 int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     (void)hprev; (void)show;
+
+    /* Quick-Settings HUD 1:1 Linux visual parity snapshot dump (`--settings-dump <dir>`)! */
+    if (cmdline && strstr(cmdline, "--settings-dump")) {
+        SetProcessDPIAware();
+        VollyConfig scfg = {0};
+        volly_config_load(&scfg, NULL, NULL, NULL);
+        scfg.edge_margin_px = 26;
+        const char *dir = strstr(cmdline, "--settings-dump");
+        dir += strlen("--settings-dump");
+        while (*dir == ' ') dir++;
+        char out_dir[260] = ".";
+        if (*dir) volly_strlcpy(out_dir, dir, sizeof(out_dir));
+
+        char b1[320], b2[320], b3[320], b4[320], b5[320], b6[320], b7[320];
+        snprintf(b1, sizeof(b1), "%s\\win_set_browse.bmp",        out_dir);
+        snprintf(b2, sizeof(b2), "%s\\win_set_position.bmp",      out_dir);
+        snprintf(b3, sizeof(b3), "%s\\win_set_theme.bmp",         out_dir);
+        snprintf(b4, sizeof(b4), "%s\\win_set_custom_studio.bmp", out_dir);
+        snprintf(b5, sizeof(b5), "%s\\win_set_captions.bmp",      out_dir);
+        snprintf(b6, sizeof(b6), "%s\\win_set_slider.bmp",        out_dir);
+        snprintf(b7, sizeof(b7), "%s\\win_set_top_right.bmp",     out_dir);
+
+        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_BROWSE,        b1);
+        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_POSITION,      b2);
+        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_THEME,         b3);
+        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_CUSTOM_STUDIO, b4);
+        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_CAPTIONS,      b5);
+        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_SLIDER_MARGIN, b6);
+        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_TOP_RIGHT,     b7);
+
+        volly_config_clear(&scfg);
+        return 0;
+    }
 
     /* Headless/live visual showcase flags (`--preview-dump <dir>` or `--preview`) for testing Windows HUD! */
     if (cmdline && strstr(cmdline, "--preview-dump")) {
@@ -1009,6 +1091,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
 
     KillTimer(g_app.msg_hwnd, GUARD_TIMER_ID);
     cancel_recording();
+    volly_media_reset();
     if (g_app.worker_thread) {
         WaitForSingleObject(g_app.worker_thread, 3000);
         CloseHandle(g_app.worker_thread);

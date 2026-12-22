@@ -237,6 +237,13 @@ static void resolve_palette(const VollyConfig *cfg, const char *lang_code, Volly
             out[2] = (VollyGlowRgb){ 0.56, 0.32, 0.98 };
             return;
         }
+        if (volly_str_ieq(theme_name, "custom") && cfg->custom_color_count > 0) {
+            for (size_t i = 0; i < 3; i++) {
+                const char *hx = cfg->custom_colors[i < cfg->custom_color_count ? i : cfg->custom_color_count - 1];
+                parse_hex_rgb(hx, &out[i]);
+            }
+            return;
+        }
         if (volly_str_ieq(theme_name, "crimson")) {
             out[0] = (VollyGlowRgb){ 0.91, 0.12, 0.20 };
             out[1] = (VollyGlowRgb){ 1.00, 0.30, 0.35 };

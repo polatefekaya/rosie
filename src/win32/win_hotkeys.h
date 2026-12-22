@@ -20,6 +20,7 @@ typedef enum {
     VOLLY_HK_CANCEL        = 5, /* Esc while recording -> cancel without pasting */
     VOLLY_HK_VOICE_EDIT    = 6, /* Ctrl + Alt + E -> capture selection & Voice Edit */
     VOLLY_HK_HISTORY_PICK  = 7, /* Ctrl + Alt + H -> interactive History Picker */
+    VOLLY_HK_SETTINGS      = 8, /* Ctrl + Alt + , -> Quick-Settings HUD & Custom Theme Studio */
 } VollyWinHotkeyAction;
 
 /* Install the global WH_KEYBOARD_LL hook. `target_hwnd` receives WM_VOLLY_HOTKEY messages. */

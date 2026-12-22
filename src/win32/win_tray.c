@@ -111,6 +111,8 @@ void volly_win_tray_show_menu(
                 recording ? L"Stop Dictation\tRCtrl+RAlt" : L"Start Dictation\tRCtrl+RAlt");
     AppendMenuW(menu, MF_STRING, VOLLY_TRAY_CMD_HISTORY_PICK,
                 L"Dictation History...\tCtrl+Alt+H");
+    AppendMenuW(menu, MF_STRING, VOLLY_TRAY_CMD_SETTINGS,
+                L"Quick Settings...\tCtrl+Alt+,");
     AppendMenuW(menu, MF_STRING, VOLLY_TRAY_CMD_SWITCH_LANG, lang_item);
 
     /* Microphone picker submenu (System Default + every connected WASAPI capture device). */

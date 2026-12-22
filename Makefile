@@ -223,12 +223,14 @@ test:
 MINGW_CC := x86_64-w64-mingw32-gcc
 WIN_SRCS := $(CORE_SRCS) \
             src/win32/win_audio.c \
+            src/win32/win_media.c \
             src/win32/win_hotkeys.c \
             src/win32/win_deliver.c \
             src/win32/win_game_guard.c \
             src/win32/win_tray.c \
             src/win32/win_hud.c \
             src/win32/win_picker.c \
+            src/win32/win_settings.c \
             src/win32/win_main.c
 WIN_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
               -Isrc -O2 -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \

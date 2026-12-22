@@ -38,12 +38,14 @@ if(WIN32)
 
     set(VOLLY_WIN_SRCS
         src/win32/win_audio.c
+        src/win32/win_media.c
         src/win32/win_hotkeys.c
         src/win32/win_deliver.c
         src/win32/win_game_guard.c
         src/win32/win_tray.c
         src/win32/win_hud.c
         src/win32/win_picker.c
+        src/win32/win_settings.c
         src/win32/win_main.c
     )
 
