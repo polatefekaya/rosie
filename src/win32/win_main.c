@@ -121,6 +121,8 @@ typedef struct {
 
     atomic_bool      cancel_req;
     atomic_bool      preview_active;
+    atomic_bool      hud_level_pending;
+    atomic_int       hud_level_milli;
     HANDLE           preview_thread;
     HANDLE           worker_thread;
 } WinApp;
@@ -202,17 +204,28 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
     if (!a || !samples || count == 0) return;
 
     double sum_sq = 0.0;
-    for (size_t i = 0; i < count; i++) sum_sq += (double)samples[i] * (double)samples[i];
-    float rms = (float)sqrt(sum_sq / (double)count);
-    double db = (rms > 1e-6f) ? (20.0 * log10((double)rms * a->cfg.audio_gain)) : -90.0;
-    double span = (a->cfg.audio_ceiling_db - a->cfg.audio_noise_gate_db);
+    float  peak   = 0.0f;
+    for (size_t i = 0; i < count; i++) {
+        float aabs = fabsf(samples[i]);
+        if (aabs > peak) peak = aabs;
+        sum_sq += (double)samples[i] * (double)samples[i];
+    }
+    float rms     = (float)sqrt(sum_sq / (double)count);
+    double gain   = a->cfg.audio_gain > 0.1 ? a->cfg.audio_gain : 1.0;
+    double rms_db = (rms  > 1e-6f) ? (20.0 * log10((double)rms  * gain)) : -90.0;
+    double pk_db  = (peak > 1e-6f) ? (20.0 * log10((double)peak * gain)) : -90.0;
+    double eff_db = rms_db * 0.55 + pk_db * 0.45;
+    double span   = (a->cfg.audio_ceiling_db - a->cfg.audio_noise_gate_db);
     if (span < 10.0) span = 10.0;
-    double norm = (db - a->cfg.audio_noise_gate_db) / span;
+    double norm   = (eff_db - a->cfg.audio_noise_gate_db) / span;
     if (norm < 0.0) norm = 0.0;
     if (norm > 1.0) norm = 1.0;
+    norm = pow(norm, 0.80);
 
-    int lvl_milli = (int)(norm * 1000.0);
-    PostMessageW(a->msg_hwnd, WM_VOLLY_HUD_LEVEL, (WPARAM)lvl_milli, 0);
+    atomic_store(&a->hud_level_milli, (int)(norm * 1000.0));
+    if (!atomic_exchange(&a->hud_level_pending, true)) {
+        PostMessageW(a->msg_hwnd, WM_VOLLY_HUD_LEVEL, 0, 0);
+    }
 
     bool trigger_auto_stop = false;
     bool had_speech        = false;
@@ -290,51 +303,116 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
 
 #ifdef VOLLY_HAS_LLAMA
 static float win_slice_energy(const float *pcm, size_t n, size_t s0, size_t s1, const VollyConfig *cfg) {
-    if (!pcm || n == 0 || s1 <= s0) return 0.45f;
+    if (!pcm || n == 0 || s1 <= s0) return 0.40f;
     if (s1 > n) s1 = n;
     double sum = 0.0;
-    for (size_t i = s0; i < s1; i++) sum += (double)pcm[i] * (double)pcm[i];
-    double rms = sqrt(sum / (double)(s1 - s0));
-    double db  = (rms > 1e-6) ? (20.0 * log10(rms * cfg->audio_gain)) : -90.0;
-    double span = cfg->audio_ceiling_db - cfg->audio_noise_gate_db;
-    if (span < 10.0) span = 10.0;
-    double u = (db - cfg->audio_noise_gate_db) / span;
+    float  pk  = 0.0f;
+    for (size_t i = s0; i < s1; i++) {
+        float aabs = fabsf(pcm[i]);
+        if (aabs > pk) pk = aabs;
+        sum += (double)pcm[i] * (double)pcm[i];
+    }
+    double gain   = (cfg && cfg->audio_gain > 0.1) ? cfg->audio_gain : 1.0;
+    double rms    = sqrt(sum / (double)(s1 - s0));
+    double rms_db = (rms > 1e-6) ? (20.0 * log10(rms * gain)) : -90.0;
+    double pk_db  = (pk  > 1e-6f) ? (20.0 * log10((double)pk * gain)) : -90.0;
+    double eff_db = rms_db * 0.45 + pk_db * 0.55;
+    double gate   = cfg ? cfg->audio_noise_gate_db : -32.0;
+    double ceil_d = cfg ? cfg->audio_ceiling_db : -8.0;
+    double span   = ceil_d - gate;
+    if (span < 12.0) span = 12.0;
+    double u = (eff_db - gate) / span;
     if (u < 0.0) u = 0.0;
     if (u > 1.0) u = 1.0;
-    return (float)u;
+    return (float)pow(u, 0.78);
 }
 
-static void post_hud_kinetic(const char *text, const float *pcm, size_t n, const VollyConfig *cfg) {
-    if (!g_app.msg_hwnd || !text || !*text) return;
+static size_t win_find_speech_span(
+    const float *pcm, size_t n, float min_rms, size_t *start_out, size_t *end_out
+) {
+    const size_t frame = VOLLY_WIN_SAMPLE_RATE / 20; /* 50 ms */
+    size_t first = n, last = 0, active = 0;
+    for (size_t pos = 0; pos + frame <= n; pos += frame) {
+        double sq = 0.0;
+        for (size_t i = 0; i < frame; i++) sq += (double)pcm[pos + i] * (double)pcm[pos + i];
+        float r = (float)sqrt(sq / (double)frame);
+        if (r >= min_rms * 0.80f) {
+            if (first == n) first = pos;
+            last = pos + frame;
+            active++;
+        }
+    }
+    if (start_out) *start_out = (first < last) ? first : 0;
+    if (end_out)   *end_out   = (first < last) ? last  : n;
+    return active * 50; /* active speech ms */
+}
+
+static bool win_preview_looks_like_refusal(const char *s) {
+    if (!s || !*s) return true;
+    char *low = volly_utf8_tolower(s);
+    if (!low) return true;
+    bool bad = strstr(low, "no speech") || strstr(low, "cannot transcribe") ||
+               strstr(low, "didn't hear") || strstr(low, "audio is silent") ||
+               strstr(low, "nothing to transcribe") || strstr(low, "short audio clip") ||
+               strstr(low, "domain spelling") || strstr(low, "active window") ||
+               strstr(low, "prior sentence") || strstr(low, "output nothing");
+    free(low);
+    return bad;
+}
+
+typedef struct {
+    char  text[64];
+    float u_start, u_peak, u_end;
+} WinPrevWord;
+
+static void post_hud_kinetic_words(const WinPrevWord *committed, size_t c_cnt, const WinPrevWord *active, size_t a_cnt) {
+    if (!g_app.msg_hwnd) return;
+    size_t total = c_cnt + a_cnt;
+    if (total == 0) return;
     WinKineticMsg *km = (WinKineticMsg *)calloc(1, sizeof(WinKineticMsg));
     if (!km) return;
+    size_t start = (total > 28) ? (total - 28) : 0;
+    for (size_t idx = start; idx < total && km->count < 28; idx++) {
+        const WinPrevWord *w = (idx < c_cnt) ? &committed[idx] : &active[idx - c_cnt];
+        volly_strlcpy(km->words[km->count], w->text, sizeof(km->words[0]));
+        km->u_start[km->count] = w->u_start;
+        km->u_peak[km->count]  = w->u_peak;
+        km->u_end[km->count]   = w->u_end;
+        km->count++;
+    }
+    if (km->count == 0 || !PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_KINETIC, 0, (LPARAM)km)) free(km);
+}
+
+static size_t split_words_with_energy(
+    const char *text, const float *pcm, size_t n, const VollyConfig *cfg, WinPrevWord *out, size_t cap
+) {
+    size_t cnt = 0;
     const char *p = text;
-    while (*p && km->count < 28) {
+    while (*p && cnt < cap) {
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
         if (!*p) break;
         const char *st = p;
         while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
         size_t len = (size_t)(p - st);
-        if (len >= sizeof(km->words[0])) len = sizeof(km->words[0]) - 1;
-        memcpy(km->words[km->count], st, len);
-        km->words[km->count][len] = '\0';
-        km->count++;
+        if (len >= sizeof(out[0].text)) len = sizeof(out[0].text) - 1;
+        memcpy(out[cnt].text, st, len);
+        out[cnt].text[len] = '\0';
+        cnt++;
     }
-    if (km->count == 0) { free(km); return; }
-    for (size_t i = 0; i < km->count; i++) {
-        size_t w0  = (i * n) / km->count;
-        size_t w1  = ((i + 1) * n) / km->count;
+    for (size_t i = 0; i < cnt; i++) {
+        size_t w0  = (i * n) / cnt;
+        size_t w1  = ((i + 1) * n) / cnt;
         size_t wm1 = w0 + (w1 - w0) / 3;
         size_t wm2 = w0 + ((w1 - w0) * 2) / 3;
         float e0 = win_slice_energy(pcm, n, w0, wm1 > w0 ? wm1 : w1, cfg);
         float ep = win_slice_energy(pcm, n, wm1, wm2 > wm1 ? wm2 : w1, cfg);
         float e1 = win_slice_energy(pcm, n, wm2, w1, cfg);
         float pk = (ep > e0 ? ep : e0); if (e1 > pk) pk = e1;
-        km->u_start[i] = e0;
-        km->u_peak[i]  = pk;
-        km->u_end[i]   = e1;
+        out[i].u_start = e0;
+        out[i].u_peak  = pk;
+        out[i].u_end   = e1;
     }
-    if (!PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_KINETIC, 0, (LPARAM)km)) free(km);
+    return cnt;
 }
 
 static DWORD WINAPI win_preview_worker(LPVOID arg) {
@@ -343,36 +421,95 @@ static DWORD WINAPI win_preview_worker(LPVOID arg) {
     float *snap = (float *)malloc(max_win * sizeof(float));
     if (!snap) return 0;
 
-    size_t last_seen = 0;
+    WinPrevWord committed[128];
+    size_t committed_n = 0;
+    WinPrevWord active[32];
+    size_t active_n = 0;
+
+    size_t phrase_start = 0;
+    size_t last_seen    = 0;
+
     while (atomic_load(&a->preview_active)) {
         Sleep((DWORD)(a->cfg.preview_interval_ms >= 250 ? a->cfg.preview_interval_ms : 450));
         if (!atomic_load(&a->preview_active)) break;
 
         size_t n = 0;
+        size_t total_len = 0;
         volly_mutex_lock(&a->pcm_lock);
-        if (a->pcm && a->pcm_len > last_seen + (size_t)(VOLLY_WIN_SAMPLE_RATE / 3)) {
-            size_t start = (a->pcm_len > max_win) ? (a->pcm_len - max_win) : 0;
-            n = a->pcm_len - start;
-            memcpy(snap, a->pcm + start, n * sizeof(float));
-            last_seen = a->pcm_len;
+        total_len = a->pcm_len;
+        if (a->pcm && total_len > phrase_start && total_len > last_seen + (size_t)(VOLLY_WIN_SAMPLE_RATE / 4)) {
+            if (total_len - phrase_start > max_win) {
+                /* Commit previous active phrase words before sliding the window! */
+                for (size_t i = 0; i < active_n; i++) {
+                    if (committed_n >= 128) {
+                        memmove(&committed[0], &committed[1], 127 * sizeof(WinPrevWord));
+                        committed_n = 127;
+                    }
+                    committed[committed_n++] = active[i];
+                }
+                active_n = 0;
+                phrase_start = total_len - (size_t)(VOLLY_WIN_SAMPLE_RATE / 2);
+            }
+            n = total_len - phrase_start;
+            if (n > max_win) n = max_win;
+            memcpy(snap, a->pcm + phrase_start, n * sizeof(float));
+            last_seen = total_len;
         }
         volly_mutex_unlock(&a->pcm_lock);
 
         if (n < (size_t)(VOLLY_WIN_SAMPLE_RATE / 2)) continue;
 
+        double gain = a->cfg.audio_gain > 0.1 ? a->cfg.audio_gain : 1.0;
+        float min_rms = (float)(pow(10.0, a->cfg.audio_noise_gate_db / 20.0) / gain);
+        size_t sp0 = 0, sp1 = n;
+        size_t speech_ms = win_find_speech_span(snap, n, min_rms, &sp0, &sp1);
+        if (speech_ms < 200) continue;
+
+        /* Trim leading/trailing silence (100/140 ms pad) so Gemma 4 never hallucinates on room noise! */
+        const size_t lead_pad  = VOLLY_WIN_SAMPLE_RATE / 10;
+        const size_t trail_pad = (VOLLY_WIN_SAMPLE_RATE * 14) / 100;
+        size_t t0 = (sp0 > lead_pad) ? (sp0 - lead_pad) : 0;
+        size_t t1 = (sp1 + trail_pad < n) ? (sp1 + trail_pad) : n;
+        if (t1 <= t0 + (VOLLY_WIN_SAMPLE_RATE / 5)) continue;
+
+        const float *trimmed = snap + t0;
+        size_t       trim_n  = t1 - t0;
+        double       secs    = (double)trim_n / (double)VOLLY_WIN_SAMPLE_RATE;
+        int          max_tok = (int)(secs * 8.0) + 12;
+        if (max_tok < 16) max_tok = 16;
+        if (max_tok > 72) max_tok = 72;
+
         char *sys = volly_llm_build_audio_preview_prompt(&a->cfg, a->active_lang);
         if (!sys) continue;
-        char *out = volly_gemma_generate_audio(
-            &a->cfg, sys, NULL, snap, n, 0.0f, 64,
+        char *raw = volly_gemma_generate_audio(
+            &a->cfg, sys, NULL, trimmed, trim_n, 0.0f, max_tok,
             &a->cancel_req, true, NULL, NULL, NULL, NULL
         );
         free(sys);
 
-        if (out && *out && atomic_load(&a->preview_active)) {
-            post_hud_kinetic(out, snap, n, &a->cfg);
-            a->model_loaded = true;
+        if (raw && *raw && atomic_load(&a->preview_active) && !win_preview_looks_like_refusal(raw)) {
+            char *clean = volly_strip_whisper_hallucinations(raw, speech_ms < 600);
+            if (clean && *clean) {
+                active_n = split_words_with_energy(clean, trimmed, trim_n, &a->cfg, active, 32);
+                post_hud_kinetic_words(committed, committed_n, active, active_n);
+                a->model_loaded = true;
+
+                /* If speaker paused >= 750 ms after speech, commit this phrase cleanly! */
+                if (n > sp1 + (size_t)(VOLLY_WIN_SAMPLE_RATE * 75 / 100)) {
+                    for (size_t i = 0; i < active_n; i++) {
+                        if (committed_n >= 128) {
+                            memmove(&committed[0], &committed[1], 127 * sizeof(WinPrevWord));
+                            committed_n = 127;
+                        }
+                        committed[committed_n++] = active[i];
+                    }
+                    active_n = 0;
+                    phrase_start = total_len;
+                }
+            }
+            free(clean);
         }
-        free(out);
+        free(raw);
     }
 
     free(snap);
@@ -1065,7 +1202,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         case WM_VOLLY_HUD_LEVEL:
-            volly_win_hud_set_level(g_app.hud, (float)wp / 1000.0f);
+            atomic_store(&g_app.hud_level_pending, false);
+            volly_win_hud_set_level(g_app.hud, (float)atomic_load(&g_app.hud_level_milli) / 1000.0f);
             return 0;
 
         case WM_VOLLY_HUD_CAPTION: {
@@ -1274,7 +1412,8 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
                     TranslateMessage(&pmsg);
                     DispatchMessageW(&pmsg);
                 }
-                Sleep(10);
+                volly_win_dwm_flush();
+                volly_win_hud_tick(phud);
             }
             volly_win_hud_destroy(phud);
         }
@@ -1338,10 +1477,32 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     sync_wake_listener();
     update_tray_tooltip();
 
+    /* Hardware DWM-VSync locked animation loop (144/165/240 Hz when visible, 0.00% idle CPU when hidden!) */
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    for (;;) {
+        bool animating = volly_win_hud_is_animating(g_app.hud)
+                      || volly_win_settings_is_open()
+                      || volly_win_picker_is_open();
+        if (!animating) {
+            BOOL r = GetMessageW(&msg, NULL, 0, 0);
+            if (r <= 0) break;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
+
+        bool quit = false;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { quit = true; break; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (quit) break;
+
+        volly_win_dwm_flush();
+        volly_win_hud_tick(g_app.hud);
+        volly_win_settings_tick();
+        volly_win_picker_tick();
     }
 
     KillTimer(g_app.msg_hwnd, GUARD_TIMER_ID);

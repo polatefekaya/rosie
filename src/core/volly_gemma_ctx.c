@@ -72,9 +72,18 @@ static bool                  g_loaded_gpu        = false;
 static enum ggml_type        g_loaded_kv_type    = GGML_TYPE_F16;
 static bool                  g_backend_inited    = false;
 
-/* System-prompt KV prefix cache for fast consecutive text AND audio/preview calls. */
+/* System-prompt KV prefix cache for fast consecutive text AND audio/preview calls.
+ * Gemma 4 uses hybrid Sliding-Window Attention (n_swa=512) + shared KV layers, so we ONLY reuse
+ * a prefix when:
+ *  - same modality (text<->text or audio<->audio)
+ *  - previous call stayed strictly inside the SWA window (g_last_max_pos < 448)
+ *  - at least 16 tokens matched (never reuse a trivial 4-token <bos><|turn>system header)
+ * Otherwise we call llama_memory_clear(mem, true) for a mathematically spotless KV state!
+ */
 static llama_token          *g_cached_tokens     = NULL;
 static size_t                g_cached_len        = 0;
+static llama_pos             g_last_max_pos      = 0;
+static bool                  g_last_was_audio    = false;
 
 /* Last generation telemetry */
 static VollyGemmaLastStats   g_last_stats        = {0};
@@ -121,8 +130,10 @@ static enum ggml_type resolve_kv_type(const VollyConfig *cfg, const char **name_
 
 static void reset_prefix_cache_locked(void) {
     free(g_cached_tokens);
-    g_cached_tokens = NULL;
-    g_cached_len    = 0;
+    g_cached_tokens  = NULL;
+    g_cached_len     = 0;
+    g_last_max_pos   = 0;
+    g_last_was_audio = false;
 }
 
 static char *extract_ollama_layer_blob(const char *root, const char *manifest, const char *media_type) {
@@ -914,26 +925,28 @@ static int32_t eval_cached_prefix_locked(
     const llama_token *tokens,
     int32_t            actual,
     bool               want_last_logits,
+    bool               is_audio,
     size_t            *cached_reused_out
 ) {
     if (cached_reused_out) *cached_reused_out = 0;
     bool allow_cache = env_flag_enabled("VOLLY_PREFIX_CACHE", true);
     size_t common = 0;
-    if (allow_cache) {
+    if (allow_cache && g_last_was_audio == is_audio && g_last_max_pos < 448) {
         while (common < g_cached_len && common < (size_t)actual && g_cached_tokens[common] == tokens[common]) {
             common++;
         }
         if (want_last_logits && common == (size_t)actual && common > 0) common--;
+        if (common < 16) common = 0;
     }
 
     llama_memory_t mem = llama_get_memory(g_ctx);
     if (common > 0) {
         if (!llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) {
-            llama_memory_seq_rm(mem, 0, -1, -1);
+            llama_memory_clear(mem, true);
             common = 0;
         }
     } else {
-        llama_memory_seq_rm(mem, 0, -1, -1);
+        llama_memory_clear(mem, true);
     }
 
     if ((int32_t)common < actual) {
@@ -953,6 +966,7 @@ static int32_t eval_cached_prefix_locked(
         }
         llama_batch_ext_free(batch);
         if (!ok) {
+            llama_memory_clear(mem, true);
             reset_prefix_cache_locked();
             return -1;
         }
@@ -963,8 +977,10 @@ static int32_t eval_cached_prefix_locked(
         if (copy) {
             memcpy(copy, tokens, (size_t)actual * sizeof(llama_token));
             free(g_cached_tokens);
-            g_cached_tokens = copy;
-            g_cached_len    = (size_t)actual;
+            g_cached_tokens  = copy;
+            g_cached_len     = (size_t)actual;
+            g_last_was_audio = is_audio;
+            g_last_max_pos   = (llama_pos)actual;
         }
     } else {
         reset_prefix_cache_locked();
@@ -1037,7 +1053,7 @@ char *volly_gemma_generate_text(
     }
 
     size_t reused = 0;
-    int32_t p_res = eval_cached_prefix_locked(tokens, actual, true, &reused);
+    int32_t p_res = eval_cached_prefix_locked(tokens, actual, true, false, &reused);
     free(tokens);
     if (p_res < 0) {
         volly_mutex_unlock(&g_ctx_lock);
@@ -1059,6 +1075,7 @@ char *volly_gemma_generate_text(
     char *final_out = sample_loop_locked(
         batch, (llama_pos)actual, temperature, max_gen, NULL, false, on_partial, userdata
     );
+    g_last_max_pos = (llama_pos)(actual + (int32_t)g_last_stats.gen_tokens + 4);
     g_last_stats.decode_ms = (double)(volly_time_monotonic_us() - t_dec0) / 1000.0;
     g_last_stats.total_ms  = (double)(volly_time_monotonic_us() - t0) / 1000.0;
     llama_batch_ext_free(batch);
@@ -1139,7 +1156,7 @@ char *volly_gemma_generate_audio(
             if (ptoks) {
                 int32_t actual = llama_tokenize(vocab, sys_prefix, plen, ptoks, ntok, true, true);
                 size_t reused = 0;
-                if (actual > 0 && eval_cached_prefix_locked(ptoks, actual, false, &reused) == actual) {
+                if (actual > 0 && eval_cached_prefix_locked(ptoks, actual, false, true, &reused) == actual) {
                     start_past = (llama_pos)actual;
                     g_last_stats.prefix_cached_tokens = reused;
                     mtmd_prompt = (user_hint && *user_hint)
@@ -1157,7 +1174,7 @@ char *volly_gemma_generate_audio(
         /* Fallback: full uncached prompt */
         reset_prefix_cache_locked();
         llama_memory_t mem = llama_get_memory(g_ctx);
-        llama_memory_seq_rm(mem, 0, -1, -1);
+        llama_memory_clear(mem, true);
         char *user_body = (user_hint && *user_hint)
             ? volly_asprintf("%s\n%s", marker, user_hint)
             : volly_strdup(marker);
@@ -1217,6 +1234,8 @@ char *volly_gemma_generate_audio(
     if (eval_rc != 0 ||
         (cancel && atomic_load((atomic_bool *)cancel)) ||
         (is_preview && atomic_load(&g_preempt_preview))) {
+        llama_memory_clear(llama_get_memory(g_ctx), true);
+        reset_prefix_cache_locked();
         volly_mutex_unlock(&g_ctx_lock);
         return NULL;
     }
@@ -1236,6 +1255,11 @@ char *volly_gemma_generate_audio(
     char *final_out = sample_loop_locked(
         batch, new_n_past, temperature, max_gen, cancel, is_preview, on_partial, userdata
     );
+    g_last_max_pos = (llama_pos)(new_n_past + (llama_pos)g_last_stats.gen_tokens + 4);
+    if (!final_out && ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview)))) {
+        llama_memory_clear(llama_get_memory(g_ctx), true);
+        reset_prefix_cache_locked();
+    }
     g_last_stats.decode_ms = (double)(volly_time_monotonic_us() - t_dec0) / 1000.0;
     llama_batch_ext_free(batch);
 

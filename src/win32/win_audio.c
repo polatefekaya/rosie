@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include "win_audio.h"
+#include "win_gpu.h"
 
 #include "core/volly_base.h"
 
@@ -213,12 +214,25 @@ static DWORD WINAPI wasapi_worker(LPVOID arg) {
     const uint16_t bits      = mix_fmt->wBitsPerSample;
     const double   step      = (double)src_rate / (double)VOLLY_WIN_SAMPLE_RATE;
 
+    {
+        char opened_name[128] = "Default";
+        get_device_friendly_name_utf8(device, opened_name, sizeof(opened_name));
+        volly_win_log("audio: opened WASAPI '%s' (%u Hz, %u ch, %u-bit %s)",
+                      opened_name, (unsigned)src_rate, (unsigned)n_ch, (unsigned)bits,
+                      use_float ? "float" : "pcm");
+    }
+
     float *mono_buf = NULL;
     size_t mono_cap = 0;
     float *out_buf  = NULL;
     size_t out_cap  = 0;
     double frac_pos = 0.0;
     float  prev_s   = 0.0f;
+    /* Per-channel EMA energy so mono XLR/USB interfaces (signal only on Ch0 or Ch1) never lose -6..-12 dB! */
+    float  ch_ema[8] = {0};
+    /* 1-pole DC blocker (kills USB mic DC offset so waveform & VAD stay rock solid!) */
+    float  dc_prev_x = 0.0f;
+    float  dc_prev_y = 0.0f;
 
     HANDLE waits[2] = { a->stop_event, audio_evt };
 
@@ -242,22 +256,57 @@ static DWORD WINAPI wasapi_worker(LPVOID arg) {
                 bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
                 if (silent) {
                     memset(mono_buf, 0, frames * sizeof(float));
-                } else if (use_float && bits == 32) {
-                    const float *src = (const float *)data;
-                    for (UINT32 i = 0; i < frames; i++) {
-                        float acc = 0.0f;
-                        for (uint16_t c = 0; c < n_ch; c++) acc += src[i * n_ch + c];
-                        mono_buf[i] = acc / (float)n_ch;
-                    }
-                } else if (bits == 16) {
-                    const int16_t *src = (const int16_t *)data;
-                    for (UINT32 i = 0; i < frames; i++) {
-                        float acc = 0.0f;
-                        for (uint16_t c = 0; c < n_ch; c++) acc += (float)src[i * n_ch + c] / 32768.0f;
-                        mono_buf[i] = acc / (float)n_ch;
-                    }
                 } else {
-                    memset(mono_buf, 0, frames * sizeof(float));
+                    /* Select hottest channel when one channel carries >= 3.5x more energy (mono XLR on stereo interface) */
+                    uint16_t track_ch = (n_ch <= 8) ? n_ch : 8;
+                    int solo_ch = -1;
+                    if (track_ch > 1) {
+                        int best_c = 0;
+                        float best_e = ch_ema[0], sum_e = 0.0f;
+                        for (uint16_t c = 0; c < track_ch; c++) {
+                            sum_e += ch_ema[c];
+                            if (ch_ema[c] > best_e) { best_e = ch_ema[c]; best_c = (int)c; }
+                        }
+                        float others_avg = (sum_e - best_e) / (float)(track_ch - 1);
+                        if (best_e > 1e-4f && best_e >= others_avg * 3.5f) solo_ch = best_c;
+                    }
+
+                    float blk_e[8] = {0};
+                    for (UINT32 i = 0; i < frames; i++) {
+                        float acc = 0.0f;
+                        float chosen = 0.0f;
+                        for (uint16_t c = 0; c < n_ch; c++) {
+                            float s = 0.0f;
+                            size_t idx = (size_t)i * (size_t)n_ch + (size_t)c;
+                            if (use_float && bits == 32) {
+                                s = ((const float *)data)[idx];
+                            } else if (bits == 16) {
+                                s = (float)((const int16_t *)data)[idx] / 32768.0f;
+                            } else if (bits == 24) {
+                                const uint8_t *p3 = data + idx * 3U;
+                                int32_t v24 = (int32_t)((uint32_t)p3[0] | ((uint32_t)p3[1] << 8) | ((uint32_t)p3[2] << 16));
+                                if (v24 & 0x800000) v24 |= ~0xFFFFFF;
+                                s = (float)v24 / 8388608.0f;
+                            } else if (bits == 32) {
+                                s = (float)((const int32_t *)data)[idx] / 2147483648.0f;
+                            }
+                            if (c < track_ch) {
+                                float aabs = (s < 0.0f) ? -s : s;
+                                if (aabs > blk_e[c]) blk_e[c] = aabs;
+                            }
+                            if ((int)c == solo_ch) chosen = s;
+                            acc += s;
+                        }
+                        float raw_m = (solo_ch >= 0) ? chosen : (acc / (float)n_ch);
+                        /* 1-pole DC blocker */
+                        float y = raw_m - dc_prev_x + 0.995f * dc_prev_y;
+                        dc_prev_x = raw_m;
+                        dc_prev_y = y;
+                        mono_buf[i] = y;
+                    }
+                    for (uint16_t c = 0; c < track_ch; c++) {
+                        ch_ema[c] = ch_ema[c] * 0.85f + blk_e[c] * 0.15f;
+                    }
                 }
 
                 if (src_rate == VOLLY_WIN_SAMPLE_RATE) {

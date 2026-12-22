@@ -80,6 +80,9 @@ struct VollyWinHud {
     double              badge_until_s;
 
     double              bars[HUD_WAVE_BARS];
+    VollySpring         bar_springs[HUD_WAVE_BARS];
+    double              bar_accum;
+    double              peak_hold;
     int                 bar_head;
 
     WinCapWord          cap_words[MAX_CAP_WORDS];
@@ -377,7 +380,7 @@ static void hud_render_frame(VollyWinHud *h) {
 
         double ordered[HUD_WAVE_BARS];
         for (int i = 0; i < HUD_WAVE_BARS; i++) {
-            ordered[i] = h->bars[(h->bar_head + i) % HUD_WAVE_BARS];
+            ordered[i] = dclamp(h->bar_springs[i].value, 0.0, 1.0);
         }
         volly_gpu_draw_waveform(h->gpu, px0 + 58.0f + (pill_w - 76.0f) * 0.5f, pill_cy,
                                 pill_w - 76.0f, 26.0f, ordered, HUD_WAVE_BARS, cols, h->anim_time, ep);
@@ -402,19 +405,76 @@ static void hud_render_frame(VollyWinHud *h) {
 
 static void hud_start_timer(VollyWinHud *h) {
     if (!h->timer_running && h->hwnd) {
-        timeBeginPeriod(1);
         h->last_tick_us  = volly_time_monotonic_us();
         h->timer_running = true;
-        SetTimer(h->hwnd, HUD_TIMER_ID, HUD_FRAME_MS, NULL);
     }
 }
 
 static void hud_stop_timer(VollyWinHud *h) {
-    if (h->timer_running && h->hwnd) {
-        KillTimer(h->hwnd, HUD_TIMER_ID);
-        timeEndPeriod(1);
+    if (h->timer_running) {
         h->timer_running = false;
     }
+}
+
+bool volly_win_hud_is_animating(const VollyWinHud *h) {
+    return h && h->timer_running;
+}
+
+bool volly_win_hud_tick(VollyWinHud *h) {
+    if (!h || !h->timer_running) return false;
+
+    int64_t now = volly_time_monotonic_us();
+    double dt = (double)(now - h->last_tick_us) / 1000000.0;
+    dt = dclamp(dt, 0.001, 0.05);
+    h->last_tick_us = now;
+    h->anim_time   += dt;
+
+    bool badge_active = (h->anim_time < h->badge_until_s && h->lang_code[0] != '\0');
+    bool want_vis     = (h->mode != VOLLY_GLOW_HIDDEN) || badge_active;
+
+    double target_w = 248.0;
+    if (badge_active)                            target_w = 178.0;
+    else if (h->mode == VOLLY_GLOW_TRANSCRIBING) target_w = 224.0;
+    else                                         target_w = 246.0 + 18.0 * h->level_spring.value;
+
+    volly_spring_step(&h->enter_spring,  want_vis ? 1.0 : 0.0, dt);
+    volly_spring_step(&h->level_spring,  (h->mode == VOLLY_GLOW_RECORDING) ? h->level_target : 0.0, dt);
+    volly_spring_step(&h->pill_w_spring, target_w, dt);
+    volly_spring_step(&h->lang_spring,   1.0, dt);
+
+    /* Smooth 26 Hz tape shift + per-bar spring damping (identical fluid feel to Linux hud.c!) */
+    if (h->mode == VOLLY_GLOW_RECORDING) {
+        if (h->level_target > h->peak_hold) h->peak_hold = h->level_target;
+        h->bar_accum += dt;
+        if (h->bar_accum >= 0.038) {
+            h->bar_accum = 0.0;
+            h->bars[h->bar_head] = dclamp(h->peak_hold, 0.0, 1.0);
+            h->bar_head = (h->bar_head + 1) % HUD_WAVE_BARS;
+            h->peak_hold = h->level_target * 0.45;
+        }
+        for (int i = 0; i < HUD_WAVE_BARS; i++) {
+            double tgt = h->bars[(h->bar_head + i) % HUD_WAVE_BARS];
+            volly_spring_step(&h->bar_springs[i], tgt, dt);
+        }
+    }
+
+    for (size_t i = 0; i < h->cap_count; i++) {
+        volly_spring_step(&h->cap_words[i].alpha, 1.0, dt);
+        volly_spring_step(&h->cap_words[i].y_off, 0.0, dt);
+        volly_spring_step(&h->cap_words[i].pop,   1.0, dt);
+    }
+
+    if (!want_vis && h->enter_spring.value <= 0.006) {
+        volly_spring_reset(&h->enter_spring, 0.0);
+        hud_render_frame(h);
+        ShowWindow(h->hwnd, SW_HIDE);
+        h->visible = false;
+        hud_stop_timer(h);
+        return false;
+    }
+
+    hud_render_frame(h);
+    return true;
 }
 
 static LRESULT CALLBACK hud_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -424,46 +484,6 @@ static LRESULT CALLBACK hud_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     switch (msg) {
         case WM_DPICHANGED:
             hud_reposition(h);
-            return 0;
-
-        case WM_TIMER:
-            if (wp == HUD_TIMER_ID) {
-                int64_t now = volly_time_monotonic_us();
-                double dt = (double)(now - h->last_tick_us) / 1000000.0;
-                dt = dclamp(dt, 0.001, 0.05);
-                h->last_tick_us = now;
-                h->anim_time   += dt;
-
-                bool badge_active = (h->anim_time < h->badge_until_s && h->lang_code[0] != '\0');
-                bool want_vis     = (h->mode != VOLLY_GLOW_HIDDEN) || badge_active;
-
-                double target_w = 248.0;
-                if (badge_active)                        target_w = 178.0;
-                else if (h->mode == VOLLY_GLOW_TRANSCRIBING) target_w = 224.0;
-                else                                     target_w = 246.0 + 18.0 * h->level_spring.value;
-
-                volly_spring_step(&h->enter_spring,  want_vis ? 1.0 : 0.0, dt);
-                volly_spring_step(&h->level_spring,  (h->mode == VOLLY_GLOW_RECORDING) ? h->level_target : 0.0, dt);
-                volly_spring_step(&h->pill_w_spring, target_w, dt);
-                volly_spring_step(&h->lang_spring,   1.0, dt);
-
-                for (size_t i = 0; i < h->cap_count; i++) {
-                    volly_spring_step(&h->cap_words[i].alpha, 1.0, dt);
-                    volly_spring_step(&h->cap_words[i].y_off, 0.0, dt);
-                    volly_spring_step(&h->cap_words[i].pop,   1.0, dt);
-                }
-
-                if (!want_vis && h->enter_spring.value <= 0.006) {
-                    volly_spring_reset(&h->enter_spring, 0.0);
-                    hud_render_frame(h);
-                    ShowWindow(h->hwnd, SW_HIDE);
-                    h->visible = false;
-                    hud_stop_timer(h);
-                    return 0;
-                }
-
-                hud_render_frame(h);
-            }
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -507,6 +527,9 @@ VollyWinHud *volly_win_hud_create(HINSTANCE hinst, const VollyConfig *cfg) {
     volly_spring_init(&h->level_spring,  0.0, 220.0, 24.0);
     volly_spring_init(&h->pill_w_spring, 246.0, 210.0, 28.0);
     volly_spring_init(&h->lang_spring,   1.0, 230.0, 30.0);
+    for (int i = 0; i < HUD_WAVE_BARS; i++) {
+        volly_spring_init(&h->bar_springs[i], 0.0, 260.0, 24.0);
+    }
     return h;
 }
 
@@ -524,7 +547,10 @@ void volly_win_hud_set_mode(VollyWinHud *h, VollyGlowMode mode, bool edit_mode) 
         h->rec_start_us = volly_time_monotonic_us();
         h->cap_count    = 0;
         memset(h->bars, 0, sizeof(h->bars));
-        h->bar_head = 0;
+        for (int i = 0; i < HUD_WAVE_BARS; i++) volly_spring_reset(&h->bar_springs[i], 0.0);
+        h->bar_accum = 0.0;
+        h->peak_hold = 0.0;
+        h->bar_head  = 0;
     }
     h->mode      = mode;
     h->edit_mode = edit_mode;
@@ -545,8 +571,7 @@ void volly_win_hud_set_level(VollyWinHud *h, float voice_level) {
     if (!h) return;
     double v = dclamp((double)voice_level, 0.0, 1.0);
     h->level_target = v;
-    h->bars[h->bar_head] = v;
-    h->bar_head = (h->bar_head + 1) % HUD_WAVE_BARS;
+    if (v > h->peak_hold) h->peak_hold = v;
 }
 
 void volly_win_hud_set_caption(VollyWinHud *h, const char *utf8_text) {

@@ -28,6 +28,7 @@ bool volly_win_settings_open(
 
 bool volly_win_settings_is_open(void);
 void volly_win_settings_request_close(void);
+bool volly_win_settings_tick(void);
 
 #ifdef __cplusplus
 }

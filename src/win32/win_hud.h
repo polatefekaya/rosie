@@ -43,6 +43,10 @@ void volly_win_hud_show_lang_badge(
 );
 void volly_win_hud_reload_config(VollyWinHud *hud, const VollyConfig *cfg);
 
+/* Hardware-VSync animation pump called from WinMain (returns true while animating). */
+bool volly_win_hud_is_animating(const VollyWinHud *hud);
+bool volly_win_hud_tick(VollyWinHud *hud);
+
 #ifdef __cplusplus
 }
 #endif

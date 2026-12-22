@@ -1455,8 +1455,6 @@ static void settings_finish_destroy(WinSettings *s) {
     void *on_changed_ud = s->on_changed_ud;
     const VollyConfig *cfg = s->cfg;
 
-    KillTimer(s->hwnd, SET_TIMER_ID);
-    timeEndPeriod(1);
     volly_gpu_destroy(s->gpu);
     s->gpu = NULL;
     if (s->hwnd) {
@@ -1528,6 +1526,66 @@ static void custom_studio_step_channel(WinSettings *s, int dir, bool fine) {
     s->custom_save_at = s->anim_time + 0.18;
 }
 
+bool volly_win_settings_tick(void) {
+    WinSettings *s = g_settings;
+    if (!s) return false;
+
+    int64_t now = volly_time_monotonic_us();
+    double dt = dclamp((double)(now - s->last_tick_us) / 1000000.0, 0.001, 0.05);
+    s->last_tick_us = now;
+    s->anim_time   += dt;
+
+    if (s->custom_dirty && s->anim_time >= s->custom_save_at) custom_theme_flush_save(s);
+    if (s->cap_dirty && s->anim_time >= s->cap_save_at) cap_tuner_flush_save(s);
+
+    const WinSettingOpt *opt = current_opt(s);
+    double target_pw = SET_PILL_BROWSE_W;
+    if (s->editing) {
+        if (s->custom_studio)              target_pw = SET_PILL_STUDIO_W;
+        else if (opt->id == WOID_CAPTIONS) target_pw = SET_PILL_STUDIO_W;
+        else if (opt->id == WOID_POSITION) target_pw = SET_PILL_POS_W;
+        else if (opt->kind == WOPT_SLIDER) target_pw = SET_PILL_SLIDER_W;
+        else                               target_pw = SET_PILL_CHOICE_W;
+    }
+
+    volly_spring_step(&s->enter_spring, s->closing ? 0.0 : 1.0, dt);
+    if (s->closing && s->enter_spring.value <= 0.008) {
+        settings_finish_destroy(s);
+        return false;
+    }
+
+    for (int i = 0; i < SET_CAT_COUNT; i++) volly_spring_step(&s->cat_glow[i], (i == s->cat_idx) ? 1.0 : 0.0, dt);
+    volly_spring_step(&s->cat_lens,             (double)s->cat_idx, dt);
+    volly_spring_step(&s->pill_kick,            0.0, dt);
+    volly_spring_step(&s->cat_swap_spring,      1.0, dt);
+    volly_spring_step(&s->focus_spring,         s->focus_rail ? 0.0 : 1.0, dt);
+    volly_spring_step(&s->opt_spring,           (double)s->opt_idx[s->cat_idx], dt);
+    volly_spring_step(&s->edit_spring,          s->editing ? 1.0 : 0.0, dt);
+    volly_spring_step(&s->custom_studio_spring, (s->editing && s->custom_studio) ? 1.0 : 0.0, dt);
+    volly_spring_step(&s->custom_stop_lens,     (double)s->custom_stop, dt);
+    volly_spring_step(&s->pill_w_spring,        target_pw, dt);
+    volly_spring_step(&s->choice_spring,        opt_get_value(s, opt->id), dt);
+
+    if (s->mic_stream) {
+        double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
+        double gate = s->cfg ? s->cfg->audio_noise_gate_db : -32.0;
+        double ceil_db = s->cfg ? s->cfg->audio_ceiling_db : -8.0;
+        double norm = dclamp((live_db - gate) / fmax(10.0, ceil_db - gate), 0.0, 1.0);
+        volly_spring_step(&s->meter_spring, norm, dt);
+        s->voice_bar_accum += dt;
+        if (s->voice_bar_accum >= 0.032) {
+            s->voice_bar_accum = 0.0;
+            memmove(&s->voice_bars[0], &s->voice_bars[1], (SET_VOICE_BARS - 1) * sizeof(double));
+            s->voice_bars[SET_VOICE_BARS - 1] = dclamp(s->meter_spring.value, 0.0, 1.0);
+        }
+    } else {
+        volly_spring_step(&s->meter_spring, 0.0, dt);
+    }
+
+    settings_render_frame(s);
+    return true;
+}
+
 static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     WinSettings *s = (WinSettings *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (!s) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1535,64 +1593,6 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     switch (msg) {
         case WM_DPICHANGED:
             settings_reposition(s);
-            return 0;
-
-        case WM_TIMER:
-            if (wp == SET_TIMER_ID) {
-                int64_t now = volly_time_monotonic_us();
-                double dt = dclamp((double)(now - s->last_tick_us) / 1000000.0, 0.001, 0.05);
-                s->last_tick_us = now;
-                s->anim_time   += dt;
-
-                if (s->custom_dirty && s->anim_time >= s->custom_save_at) custom_theme_flush_save(s);
-                if (s->cap_dirty && s->anim_time >= s->cap_save_at) cap_tuner_flush_save(s);
-
-                const WinSettingOpt *opt = current_opt(s);
-                double target_pw = SET_PILL_BROWSE_W;
-                if (s->editing) {
-                    if (s->custom_studio)              target_pw = SET_PILL_STUDIO_W;
-                    else if (opt->id == WOID_CAPTIONS) target_pw = SET_PILL_STUDIO_W;
-                    else if (opt->id == WOID_POSITION) target_pw = SET_PILL_POS_W;
-                    else if (opt->kind == WOPT_SLIDER) target_pw = SET_PILL_SLIDER_W;
-                    else                               target_pw = SET_PILL_CHOICE_W;
-                }
-
-                volly_spring_step(&s->enter_spring, s->closing ? 0.0 : 1.0, dt);
-                if (s->closing && s->enter_spring.value <= 0.008) {
-                    settings_finish_destroy(s);
-                    return 0;
-                }
-
-                for (int i = 0; i < SET_CAT_COUNT; i++) volly_spring_step(&s->cat_glow[i], (i == s->cat_idx) ? 1.0 : 0.0, dt);
-                volly_spring_step(&s->cat_lens,             (double)s->cat_idx, dt);
-                volly_spring_step(&s->pill_kick,            0.0, dt);
-                volly_spring_step(&s->cat_swap_spring,      1.0, dt);
-                volly_spring_step(&s->focus_spring,         s->focus_rail ? 0.0 : 1.0, dt);
-                volly_spring_step(&s->opt_spring,           (double)s->opt_idx[s->cat_idx], dt);
-                volly_spring_step(&s->edit_spring,          s->editing ? 1.0 : 0.0, dt);
-                volly_spring_step(&s->custom_studio_spring, (s->editing && s->custom_studio) ? 1.0 : 0.0, dt);
-                volly_spring_step(&s->custom_stop_lens,     (double)s->custom_stop, dt);
-                volly_spring_step(&s->pill_w_spring,        target_pw, dt);
-                volly_spring_step(&s->choice_spring,        opt_get_value(s, opt->id), dt);
-
-                if (s->mic_stream) {
-                    double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
-                    double gate = s->cfg ? s->cfg->audio_noise_gate_db : -32.0;
-                    double ceil_db = s->cfg ? s->cfg->audio_ceiling_db : -8.0;
-                    double norm = dclamp((live_db - gate) / fmax(10.0, ceil_db - gate), 0.0, 1.0);
-                    volly_spring_step(&s->meter_spring, norm, dt);
-                    s->voice_bar_accum += dt;
-                    if (s->voice_bar_accum >= 0.032) {
-                        s->voice_bar_accum = 0.0;
-                        memmove(&s->voice_bars[0], &s->voice_bars[1], (SET_VOICE_BARS - 1) * sizeof(double));
-                        s->voice_bars[SET_VOICE_BARS - 1] = dclamp(s->meter_spring.value, 0.0, 1.0);
-                    }
-                } else {
-                    volly_spring_step(&s->meter_spring, 0.0, dt);
-                }
-
-                settings_render_frame(s);
-            }
             return 0;
 
         case WM_KEYDOWN: {
@@ -1844,11 +1844,9 @@ bool volly_win_settings_open(
 
     g_settings      = s;
     s->last_tick_us = volly_time_monotonic_us();
-    timeBeginPeriod(1);
     ShowWindow(s->hwnd, SW_SHOW);
     SetForegroundWindow(s->hwnd);
     SetFocus(s->hwnd);
-    SetTimer(s->hwnd, SET_TIMER_ID, SET_FRAME_MS, NULL);
     settings_render_frame(s);
     return true;
 }

@@ -24,6 +24,9 @@ void  volly_win_init_dpi(void);
 float volly_win_get_dpi_scale(HWND hwnd);
 void  volly_win_get_monitor_work_area(HWND ref_hwnd, RECT *out_work_phys, float *out_dpi_scale);
 
+/* Wait for the next Windows DWM hardware VSync (60/120/144/165/240 Hz locked frame pacing!). */
+void  volly_win_dwm_flush(void);
+
 /* Lightweight append-only diagnostic logger (%LOCALAPPDATA%\Volly\volly.log). */
 void  volly_win_log(const char *fmt, ...);
 

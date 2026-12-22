@@ -330,8 +330,6 @@ static void picker_finish_destroy(WinPicker *p) {
     void *ud = p->on_done_ud;
     HWND prev_fg = p->prev_fg;
 
-    KillTimer(p->hwnd, PICK_TIMER_ID);
-    timeEndPeriod(1);
     volly_gpu_destroy(p->gpu);
     p->gpu = NULL;
     if (p->hwnd) {
@@ -373,6 +371,27 @@ static void picker_step(WinPicker *p, int vis_delta) {
     p->selected_idx = nx;
 }
 
+bool volly_win_picker_tick(void) {
+    WinPicker *p = g_picker;
+    if (!p) return false;
+
+    int64_t now = volly_time_monotonic_us();
+    double dt = dclamp((double)(now - p->last_tick_us) / 1000000.0, 0.001, 0.05);
+    p->last_tick_us = now;
+    p->anim_time   += dt;
+
+    double target_ep = p->closing ? 0.0 : 1.0;
+    volly_spring_step(&p->enter_spring,  target_ep, dt);
+    volly_spring_step(&p->scroll_spring, (double)p->selected_idx, dt);
+
+    if (p->closing && p->enter_spring.value <= 0.01) {
+        picker_finish_destroy(p);
+        return false;
+    }
+    picker_render_frame(p);
+    return true;
+}
+
 static LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     WinPicker *p = (WinPicker *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (!p) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -380,25 +399,6 @@ static LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     switch (msg) {
         case WM_DPICHANGED:
             picker_reposition(p);
-            return 0;
-
-        case WM_TIMER:
-            if (wp == PICK_TIMER_ID) {
-                int64_t now = volly_time_monotonic_us();
-                double dt = dclamp((double)(now - p->last_tick_us) / 1000000.0, 0.001, 0.05);
-                p->last_tick_us = now;
-                p->anim_time   += dt;
-
-                double target_ep = p->closing ? 0.0 : 1.0;
-                volly_spring_step(&p->enter_spring,  target_ep, dt);
-                volly_spring_step(&p->scroll_spring, (double)p->selected_idx, dt);
-
-                if (p->closing && p->enter_spring.value <= 0.01) {
-                    picker_finish_destroy(p);
-                    return 0;
-                }
-                picker_render_frame(p);
-            }
             return 0;
 
         case WM_KEYDOWN: {
@@ -537,11 +537,9 @@ bool volly_win_picker_open(
 
     g_picker        = p;
     p->last_tick_us = volly_time_monotonic_us();
-    timeBeginPeriod(1);
     ShowWindow(p->hwnd, SW_SHOW);
     SetForegroundWindow(p->hwnd);
     SetFocus(p->hwnd);
-    SetTimer(p->hwnd, PICK_TIMER_ID, PICK_FRAME_MS, NULL);
     picker_render_frame(p);
     return true;
 }

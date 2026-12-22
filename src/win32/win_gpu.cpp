@@ -24,9 +24,12 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define GPU_FMT_CACHE_CAP  64
-#define GPU_BLUR_BUF_W    960
-#define GPU_BLUR_BUF_H    144
+#define GPU_FMT_CACHE_CAP    64
+#define GPU_LAYOUT_CACHE_CAP 128
+#define GPU_BLUR_BUF_W       960
+#define GPU_BLUR_BUF_H       144
+#define GPU_SHADOW_PAD_X     46.0f
+#define GPU_SHADOW_PAD_Y     40.0f
 
 static const GUID kIID_DCompDevice = {
     0xc37ea93a, 0xe7aa, 0x450d, { 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 }
@@ -56,6 +59,22 @@ typedef UINT    (WINAPI *PFN_GetDpiForWindow)(HWND);
 typedef UINT    (WINAPI *PFN_GetDpiForSystem)(void);
 typedef HRESULT (WINAPI *PFN_D2D1CreateFactory)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS *, void **);
 typedef HRESULT (WINAPI *PFN_DWriteCreateFactory)(DWRITE_FACTORY_TYPE, REFIID, IUnknown **);
+typedef HRESULT (WINAPI *PFN_DwmFlush)(void);
+
+extern "C" void volly_win_dwm_flush(void) {
+    static int s_init = 0;
+    static PFN_DwmFlush s_flush = nullptr;
+    if (!s_init) {
+        s_init = 1;
+        HMODULE mod = LoadLibraryW(L"dwmapi.dll");
+        if (mod) {
+            FARPROC fp = GetProcAddress(mod, "DwmFlush");
+            if (fp) memcpy(&s_flush, &fp, sizeof(s_flush));
+        }
+    }
+    if (s_flush && SUCCEEDED(s_flush())) return;
+    Sleep(7);
+}
 
 /* ---------- Global DPI v2 & Diagnostic Log ---------- */
 
@@ -151,6 +170,19 @@ struct GpuTextFmt {
     IDWriteTextFormat *fmt;
 };
 
+struct GpuLayoutEntry {
+    char               text[96];
+    int                size_x10;
+    int                weight;
+    int                align;
+    bool               near_para;
+    IDWriteTextLayout *ly;
+    float              w;
+    float              h;
+    float              baseline;
+    uint32_t           stamp;
+};
+
 struct VollyWinGpu {
     HWND                  hwnd;
     int                   logical_w;
@@ -172,10 +204,17 @@ struct VollyWinGpu {
     ID2D1DeviceContext   *dc;
     ID2D1Bitmap1         *back_bmp;
     ID2D1SolidColorBrush *solid;
+    ID2D1LinearGradientBrush *sheen_br;
 
     ID2D1Bitmap1         *glow_bmp;
     int                   glow_w;
     int                   glow_h;
+
+    /* Pre-baked 128x64 radial mist texture + cached blurred pill shadow (0 ms/frame!) */
+    ID2D1Bitmap1         *mist_bmp;
+    ID2D1Bitmap1         *shadow_bmp;
+    float                 shadow_w;
+    float                 shadow_h;
 
     ID2D1DeviceContext   *blur_dc;
     ID2D1SolidColorBrush *blur_solid;
@@ -188,6 +227,8 @@ struct VollyWinGpu {
     IDWriteFactory       *dw_fac;
     GpuTextFmt            fmts[GPU_FMT_CACHE_CAP];
     int                   fmt_count;
+    GpuLayoutEntry        layouts[GPU_LAYOUT_CACHE_CAP];
+    uint32_t              layout_tick;
 
     bool                  in_frame;
 };
@@ -289,6 +330,12 @@ static bool gpu_bind_backbuffer(VollyWinGpu *g) {
         g->blur_bmp->Release();
         g->blur_bmp = nullptr;
     }
+    if (g->shadow_bmp) {
+        g->shadow_bmp->Release();
+        g->shadow_bmp = nullptr;
+        g->shadow_w = 0.0f;
+        g->shadow_h = 0.0f;
+    }
     if (g->blur_dc) {
         D2D1_BITMAP_PROPERTIES1 bbp;
         memset(&bbp, 0, sizeof(bbp));
@@ -307,6 +354,7 @@ static bool gpu_bind_backbuffer(VollyWinGpu *g) {
             g->blur_dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             g->blur_dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
+        g->blur_dc->CreateBitmap(bsz, nullptr, 0, &bbp, &g->shadow_bmp);
     }
     return true;
 }
@@ -366,9 +414,9 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
     scd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
     scd.SampleDesc.Count   = 1;
     scd.BufferUsage        = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scd.BufferCount        = 2;
+    scd.BufferCount        = 3;
     scd.Scaling            = DXGI_SCALING_STRETCH;
-    scd.SwapEffect         = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    scd.SwapEffect         = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scd.AlphaMode          = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
     hr = dxgi_fac->CreateSwapChainForComposition(g->d3d_dev, &scd, nullptr, &g->swapchain);
@@ -422,6 +470,56 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
     if (FAILED(g->dc->CreateSolidColorBrush(white, &g->solid))) {
         volly_gpu_destroy(g);
         return nullptr;
+    }
+
+    /* Pre-bake pill specular sheen brush ONCE (zero per-frame gradient collection allocations!). */
+    {
+        D2D1_GRADIENT_STOP sheen_stops[3] = {
+            { 0.00f, { 1.0f, 1.0f, 1.0f, 0.055f } },
+            { 0.42f, { 1.0f, 1.0f, 1.0f, 0.010f } },
+            { 1.00f, { 0.0f, 0.0f, 0.0f, 0.160f } },
+        };
+        ID2D1GradientStopCollection *gsc = nullptr;
+        if (SUCCEEDED(g->dc->CreateGradientStopCollection(sheen_stops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gsc)) && gsc) {
+            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { 0.0f, 0.0f }, { 0.0f, 46.0f } };
+            g->dc->CreateLinearGradientBrush(lgp, gsc, &g->sheen_br);
+            gsc->Release();
+        }
+    }
+
+    /* Pre-bake 128x64 radial mist texture ONCE (zero radial gradient brush allocations per frame!). */
+    {
+        const int mw = 128, mh = 64;
+        uint8_t *mbuf = (uint8_t *)calloc((size_t)mw * (size_t)mh * 4U, 1);
+        if (mbuf) {
+            for (int y = 0; y < mh; y++) {
+                double ny = ((double)y + 0.5) / ((double)mh * 0.5) - 1.0;
+                for (int x = 0; x < mw; x++) {
+                    double nx = ((double)x + 0.5) / ((double)mw * 0.5) - 1.0;
+                    double r  = sqrt(nx * nx + ny * ny);
+                    double a  = 0.0;
+                    if (r < 1.0) {
+                        if      (r < 0.44) a = 0.66 - (0.66 - 0.50) * (r / 0.44);
+                        else if (r < 0.76) a = 0.50 - (0.50 - 0.18) * ((r - 0.44) / 0.32);
+                        else               a = 0.18 * (1.0 - (r - 0.76) / 0.24);
+                    }
+                    uint8_t *px = mbuf + ((size_t)y * (size_t)mw + (size_t)x) * 4U;
+                    px[0] = (uint8_t)lrint(0.030 * a * 255.0);
+                    px[1] = (uint8_t)lrint(0.018 * a * 255.0);
+                    px[2] = (uint8_t)lrint(0.014 * a * 255.0);
+                    px[3] = (uint8_t)lrint(a * 255.0);
+                }
+            }
+            D2D1_BITMAP_PROPERTIES1 mbp;
+            memset(&mbp, 0, sizeof(mbp));
+            mbp.pixelFormat.format    = DXGI_FORMAT_B8G8R8A8_UNORM;
+            mbp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+            mbp.dpiX = 96.0f;
+            mbp.dpiY = 96.0f;
+            D2D1_SIZE_U msz = { (UINT32)mw, (UINT32)mh };
+            g->dc->CreateBitmap(msz, mbuf, (UINT32)(mw * 4), &mbp, &g->mist_bmp);
+            free(mbuf);
+        }
     }
 
     /* Dedicated offscreen DeviceContext on the same ID2D1Device so Gaussian blur passes
@@ -493,12 +591,18 @@ extern "C" float volly_gpu_dpi_scale(const VollyWinGpu *g) {
 
 extern "C" void volly_gpu_destroy(VollyWinGpu *g) {
     if (!g) return;
+    for (int i = 0; i < GPU_LAYOUT_CACHE_CAP; i++) {
+        if (g->layouts[i].ly) g->layouts[i].ly->Release();
+    }
     for (int i = 0; i < g->fmt_count; i++) {
         if (g->fmts[i].fmt) g->fmts[i].fmt->Release();
     }
     if (g->clip_geom)  g->clip_geom->Release();
     if (g->blur_fx)    g->blur_fx->Release();
     if (g->blur_dc)    g->blur_dc->SetTarget(nullptr);
+    if (g->shadow_bmp) g->shadow_bmp->Release();
+    if (g->mist_bmp)   g->mist_bmp->Release();
+    if (g->sheen_br)   g->sheen_br->Release();
     if (g->blur_bmp)   g->blur_bmp->Release();
     if (g->blur_solid) g->blur_solid->Release();
     if (g->blur_dc)    g->blur_dc->Release();
@@ -569,6 +673,12 @@ extern "C" void volly_gpu_draw_glow_bgra(
 
 extern "C" void volly_gpu_draw_mist(VollyWinGpu *g, float cx, float cy, float rx, float ry, float alpha) {
     if (!g || alpha <= 0.008f || rx <= 1.0f || ry <= 1.0f) return;
+    if (g->mist_bmp) {
+        D2D1_RECT_F dst = { cx - rx, cy - ry, cx + rx, cy + ry };
+        D2D1_RECT_F src = { 0.0f, 0.0f, 128.0f, 64.0f };
+        g->dc->DrawBitmap(g->mist_bmp, &dst, alpha, D2D1_INTERPOLATION_MODE_LINEAR, &src, nullptr);
+        return;
+    }
     D2D1_GRADIENT_STOP stops[4] = {
         { 0.00f, { 0.014f, 0.018f, 0.030f, 0.66f * alpha } },
         { 0.44f, { 0.014f, 0.018f, 0.030f, 0.50f * alpha } },
@@ -616,55 +726,66 @@ extern "C" void volly_gpu_draw_frosted_pill(VollyWinGpu *g, float x, float y, fl
     if (!g || alpha <= 0.008f || w <= 2.0f || h <= 2.0f) return;
     float r = h * 0.5f;
 
-    /* 1. True GPU Gaussian-blurred drop shadow (silky CSS 0 10px 28px rgba(0,0,0,0.44), zero hard edge!) */
-    if (g->blur_dc && g->blur_solid && g->blur_bmp && g->blur_fx &&
-        w + 100.0f <= (float)GPU_BLUR_BUF_W && h + 90.0f <= (float)GPU_BLUR_BUF_H) {
-        float pad_x = 46.0f, pad_y = 40.0f;
-        g->blur_dc->BeginDraw();
-        g->blur_dc->SetTransform(mat_identity());
-        D2D1_COLOR_F zero = { 0.0f, 0.0f, 0.0f, 0.0f };
-        g->blur_dc->Clear(zero);
+    /* 1. Cached GPU Gaussian-blurred drop shadow (re-bakes ONLY when pill size changes -> 0.01 ms/frame!) */
+    if (g->blur_dc && g->blur_solid && g->blur_bmp && g->shadow_bmp && g->blur_fx &&
+        w + GPU_SHADOW_PAD_X * 2.0f + 8.0f <= (float)GPU_BLUR_BUF_W &&
+        h + GPU_SHADOW_PAD_Y * 2.0f + 8.0f <= (float)GPU_BLUR_BUF_H) {
+        float pad_x = GPU_SHADOW_PAD_X, pad_y = GPU_SHADOW_PAD_Y;
+        float sw = w + pad_x * 2.0f;
+        float sh = h + pad_y * 2.0f;
+        if (fabsf(w - g->shadow_w) > 1.5f || fabsf(h - g->shadow_h) > 1.5f) {
+            /* Step A: draw unblurred shadow pill into blur_bmp */
+            g->blur_dc->SetTarget(g->blur_bmp);
+            g->blur_dc->BeginDraw();
+            g->blur_dc->SetTransform(mat_identity());
+            D2D1_COLOR_F zero = { 0.0f, 0.0f, 0.0f, 0.0f };
+            g->blur_dc->Clear(zero);
+            D2D1_COLOR_F shc = { 0.0f, 0.0f, 0.0f, 0.44f };
+            g->blur_solid->SetColor(shc);
+            D2D1_ROUNDED_RECT sr = { { pad_x, pad_y, pad_x + w, pad_y + h }, r, r };
+            g->blur_dc->FillRoundedRectangle(sr, g->blur_solid);
+            g->blur_dc->EndDraw();
 
-        D2D1_COLOR_F shc = { 0.0f, 0.0f, 0.0f, 0.44f * alpha };
-        g->blur_solid->SetColor(shc);
-        D2D1_ROUNDED_RECT sr = { { pad_x, pad_y, pad_x + w, pad_y + h }, r, r };
-        g->blur_dc->FillRoundedRectangle(sr, g->blur_solid);
-        g->blur_dc->EndDraw();
-
-        float sigma = 11.5f;
-        g->blur_fx->SetInput(0, g->blur_bmp, TRUE);
-        g->blur_fx->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-                             D2D1_PROPERTY_TYPE_FLOAT, (const BYTE *)&sigma, sizeof(sigma));
-        ID2D1Image *out_img = nullptr;
-        g->blur_fx->GetOutput(&out_img);
-        if (out_img) {
-            D2D1_POINT_2F dst_pt = { x - pad_x, y + 9.0f - pad_y };
-            D2D1_RECT_F src_rc   = { 0.0f, 0.0f, w + pad_x * 2.0f, h + pad_y * 2.0f };
-            g->dc->DrawImage(out_img, &dst_pt, &src_rc, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            out_img->Release();
+            /* Step B: bake Gaussian blur into cached shadow_bmp ONCE! */
+            float sigma = 11.5f;
+            g->blur_fx->SetInput(0, g->blur_bmp, TRUE);
+            g->blur_fx->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+                                 D2D1_PROPERTY_TYPE_FLOAT, (const BYTE *)&sigma, sizeof(sigma));
+            ID2D1Image *out_img = nullptr;
+            g->blur_fx->GetOutput(&out_img);
+            if (out_img) {
+                g->blur_dc->SetTarget(g->shadow_bmp);
+                g->blur_dc->BeginDraw();
+                g->blur_dc->SetTransform(mat_identity());
+                g->blur_dc->Clear(zero);
+                D2D1_POINT_2F origin = { 0.0f, 0.0f };
+                D2D1_RECT_F src_rc   = { 0.0f, 0.0f, sw, sh };
+                g->blur_dc->DrawImage(out_img, &origin, &src_rc, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                g->blur_dc->EndDraw();
+                out_img->Release();
+            }
+            g->blur_dc->SetTarget(g->blur_bmp);
+            g->shadow_w = w;
+            g->shadow_h = h;
         }
+        float csw = g->shadow_w + pad_x * 2.0f;
+        float csh = g->shadow_h + pad_y * 2.0f;
+        D2D1_RECT_F dst_rc = { x - pad_x, y + 9.0f - pad_y, x + w + pad_x, y + 9.0f + h + pad_y };
+        D2D1_RECT_F src_rc = { 0.0f, 0.0f, csw, csh };
+        g->dc->DrawBitmap(g->shadow_bmp, &dst_rc, alpha, D2D1_INTERPOLATION_MODE_LINEAR, &src_rc, nullptr);
     }
 
-    /* 2. Smoked-obsidian glass pill body + top specular glass sheen (exact Linux CSS!) */
+    /* 2. Smoked-obsidian glass pill body + cached top specular glass sheen (0 per-frame allocations!) */
     D2D1_ROUNDED_RECT rr = { { x, y, x + w, y + h }, r, r };
     D2D1_COLOR_F base_c  = { 10.0f / 255.0f, 12.0f / 255.0f, 15.0f / 255.0f, 0.88f * alpha };
     g->solid->SetColor(base_c);
     g->dc->FillRoundedRectangle(rr, g->solid);
 
-    D2D1_GRADIENT_STOP sheen_stops[3] = {
-        { 0.00f, { 1.0f, 1.0f, 1.0f, 0.055f * alpha } },
-        { 0.42f, { 1.0f, 1.0f, 1.0f, 0.010f * alpha } },
-        { 1.00f, { 0.0f, 0.0f, 0.0f, 0.160f * alpha } },
-    };
-    ID2D1GradientStopCollection *gsc = nullptr;
-    if (SUCCEEDED(g->dc->CreateGradientStopCollection(sheen_stops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gsc)) && gsc) {
-        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { x, y }, { x, y + h } };
-        ID2D1LinearGradientBrush *lbr = nullptr;
-        if (SUCCEEDED(g->dc->CreateLinearGradientBrush(lgp, gsc, &lbr)) && lbr) {
-            g->dc->FillRoundedRectangle(rr, lbr);
-            lbr->Release();
-        }
-        gsc->Release();
+    if (g->sheen_br) {
+        g->sheen_br->SetStartPoint({ x, y });
+        g->sheen_br->SetEndPoint({ x, y + h });
+        g->sheen_br->SetOpacity(alpha);
+        g->dc->FillRoundedRectangle(rr, g->sheen_br);
     }
 }
 
@@ -909,6 +1030,64 @@ static IDWriteTextLayout *gpu_make_layout(
     return ly;
 }
 
+static GpuLayoutEntry *gpu_get_cached_layout(
+    VollyWinGpu *g, const char *utf8, float size_dip, int weight, int align, bool near_para
+) {
+    if (!g || !g->dw_fac || !utf8 || !*utf8) return nullptr;
+    size_t ulen = strlen(utf8);
+    if (ulen >= sizeof(g->layouts[0].text)) return nullptr;
+
+    int sx10 = (int)lrintf(size_dip * 10.0f);
+    if (sx10 < 80) sx10 = 80;
+    g->layout_tick++;
+
+    int empty_idx = -1, oldest_idx = 0;
+    uint32_t oldest_st = 0xFFFFFFFFU;
+    for (int i = 0; i < GPU_LAYOUT_CACHE_CAP; i++) {
+        GpuLayoutEntry *e = &g->layouts[i];
+        if (!e->ly) {
+            if (empty_idx < 0) empty_idx = i;
+            continue;
+        }
+        if (e->size_x10 == sx10 && e->weight == weight && e->align == align &&
+            e->near_para == near_para && strcmp(e->text, utf8) == 0) {
+            e->stamp = g->layout_tick;
+            return e;
+        }
+        if (e->stamp < oldest_st) {
+            oldest_st  = e->stamp;
+            oldest_idx = i;
+        }
+    }
+
+    IDWriteTextLayout *ly = gpu_make_layout(g, utf8, size_dip, weight, align, 1400.0f, 128.0f, false);
+    if (!ly) return nullptr;
+    if (near_para) ly->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+    DWRITE_TEXT_METRICS tm;
+    memset(&tm, 0, sizeof(tm));
+    ly->GetMetrics(&tm);
+    DWRITE_LINE_METRICS lm;
+    UINT32 cnt = 0;
+    float base = size_dip * 0.80f;
+    if (SUCCEEDED(ly->GetLineMetrics(&lm, 1, &cnt)) && cnt >= 1) base = lm.baseline;
+
+    int slot = (empty_idx >= 0) ? empty_idx : oldest_idx;
+    if (g->layouts[slot].ly) g->layouts[slot].ly->Release();
+    GpuLayoutEntry *e = &g->layouts[slot];
+    memcpy(e->text, utf8, ulen + 1);
+    e->size_x10  = sx10;
+    e->weight    = weight;
+    e->align     = align;
+    e->near_para = near_para;
+    e->ly        = ly;
+    e->w         = tm.widthIncludingTrailingWhitespace;
+    e->h         = tm.height;
+    e->baseline  = base;
+    e->stamp     = g->layout_tick;
+    return e;
+}
+
 extern "C" void volly_gpu_measure_text(
     VollyWinGpu *g, const char *utf8, float size_dip, int weight,
     float *out_w, float *out_h, float *out_baseline
@@ -916,6 +1095,14 @@ extern "C" void volly_gpu_measure_text(
     if (out_w) *out_w = 0.0f;
     if (out_h) *out_h = size_dip;
     if (out_baseline) *out_baseline = size_dip * 0.80f;
+
+    GpuLayoutEntry *ce = gpu_get_cached_layout(g, utf8, size_dip, weight, -1, false);
+    if (ce) {
+        if (out_w) *out_w = ce->w;
+        if (out_h) *out_h = ce->h;
+        if (out_baseline) *out_baseline = ce->baseline;
+        return;
+    }
 
     IDWriteTextLayout *ly = gpu_make_layout(g, utf8, size_dip, weight, -1, 4096.0f, 256.0f, false);
     if (!ly) return;
@@ -956,14 +1143,24 @@ extern "C" void volly_gpu_draw_text(
 ) {
     if (!g || !utf8 || !*utf8 || a <= 0.008f || scale <= 0.05f) return;
 
-    IDWriteTextLayout *ly = gpu_make_layout(g, utf8, size_dip, weight, -1, 1400.0f, 128.0f, false);
-    if (!ly) return;
-
-    DWRITE_TEXT_METRICS tm;
-    memset(&tm, 0, sizeof(tm));
-    ly->GetMetrics(&tm);
-    float tw = tm.widthIncludingTrailingWhitespace;
-    float th = tm.height;
+    GpuLayoutEntry *ce = gpu_get_cached_layout(g, utf8, size_dip, weight, -1, false);
+    IDWriteTextLayout *owned_ly = nullptr;
+    IDWriteTextLayout *ly = nullptr;
+    float tw = 0.0f, th = size_dip;
+    if (ce) {
+        ly = ce->ly;
+        tw = ce->w;
+        th = ce->h;
+    } else {
+        owned_ly = gpu_make_layout(g, utf8, size_dip, weight, -1, 1400.0f, 128.0f, false);
+        if (!owned_ly) return;
+        ly = owned_ly;
+        DWRITE_TEXT_METRICS tm;
+        memset(&tm, 0, sizeof(tm));
+        ly->GetMetrics(&tm);
+        tw = tm.widthIncludingTrailingWhitespace;
+        th = tm.height;
+    }
 
     /* Paragraph alignment is CENTER inside 128px box -> center is at y = 64.0f! */
     float ax = (align == 0) ? (-tw * 0.5f) : ((align > 0) ? (-tw) : 0.0f);
@@ -978,7 +1175,7 @@ extern "C" void volly_gpu_draw_text(
         g->dc->SetTransform(xf);
         draw_layout_pass(g->dc, g->solid, ly, 0.0f, 0.0f, r, gg, b, a, shadow);
         g->dc->SetTransform(mat_identity());
-        ly->Release();
+        if (owned_ly) owned_ly->Release();
         return;
     }
 
@@ -1014,7 +1211,7 @@ extern "C" void volly_gpu_draw_text(
         out_img->Release();
     }
 
-    ly->Release();
+    if (owned_ly) owned_ly->Release();
 }
 
 extern "C" void volly_gpu_draw_text_box(
@@ -1065,24 +1262,27 @@ extern "C" void volly_gpu_draw_text_baseline(
     float r, float gg, float b, float a, bool shadow
 ) {
     if (!g || !utf8 || !*utf8 || a <= 0.008f || scale <= 0.05f) return;
-    IDWriteTextFormat *fmt = gpu_get_text_format(g, size_dip, weight, -1);
-    if (!fmt) return;
-
-    wchar_t wbuf[256];
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, 256);
-    if (wlen <= 1) return;
-
+    GpuLayoutEntry *ce = gpu_get_cached_layout(g, utf8, size_dip, weight, -1, true);
+    IDWriteTextLayout *owned_ly = nullptr;
     IDWriteTextLayout *ly = nullptr;
-    if (FAILED(g->dw_fac->CreateTextLayout(wbuf, (UINT32)(wlen - 1), fmt, 1400.0f, 128.0f, &ly)) || !ly) {
-        return;
-    }
-    ly->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-
-    DWRITE_LINE_METRICS lm;
-    UINT32 cnt = 0;
     float base = size_dip * 0.80f;
-    if (SUCCEEDED(ly->GetLineMetrics(&lm, 1, &cnt)) && cnt >= 1) {
-        base = lm.baseline;
+    if (ce) {
+        ly   = ce->ly;
+        base = ce->baseline;
+    } else {
+        IDWriteTextFormat *fmt = gpu_get_text_format(g, size_dip, weight, -1);
+        if (!fmt) return;
+        wchar_t wbuf[256];
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, 256);
+        if (wlen <= 1) return;
+        if (FAILED(g->dw_fac->CreateTextLayout(wbuf, (UINT32)(wlen - 1), fmt, 1400.0f, 128.0f, &owned_ly)) || !owned_ly) {
+            return;
+        }
+        owned_ly->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        DWRITE_LINE_METRICS lm;
+        UINT32 cnt = 0;
+        if (SUCCEEDED(owned_ly->GetLineMetrics(&lm, 1, &cnt)) && cnt >= 1) base = lm.baseline;
+        ly = owned_ly;
     }
 
     D2D1_MATRIX_3X2_F xf;
@@ -1093,5 +1293,5 @@ extern "C" void volly_gpu_draw_text_baseline(
     g->dc->SetTransform(xf);
     draw_layout_pass(g->dc, g->solid, ly, 0.0f, 0.0f, r, gg, b, a, shadow);
     g->dc->SetTransform(mat_identity());
-    ly->Release();
+    if (owned_ly) owned_ly->Release();
 }

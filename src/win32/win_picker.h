@@ -26,6 +26,7 @@ bool volly_win_picker_open(
 
 bool volly_win_picker_is_open(void);
 void volly_win_picker_close(void);
+bool volly_win_picker_tick(void);
 
 #ifdef __cplusplus
 }
