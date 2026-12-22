@@ -3,10 +3,8 @@
 
 #include "asr/asr.h"
 #include "compositor/compositor.h"
-#include "core/volly_prompt.h"
-#include "hallucination.h"
+#include "core/volly_pipeline.h"
 #include "llm/llm.h"
-#include "voice_cmd.h"
 
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -145,6 +143,27 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
     return true;
 }
 
+static char *deliver_llm_cleanup(
+    const VollyConfig    *cfg,
+    const char           *raw_text,
+    const char           *app_profile,
+    VollyPipelineStreamCb on_partial,
+    void                 *userdata
+) {
+    return vox_llm_backend()->cleanup(cfg, raw_text, app_profile, on_partial, userdata);
+}
+
+static char *deliver_llm_transform(
+    const VollyConfig    *cfg,
+    const char           *selection,
+    const char           *instruction,
+    const char           *app_profile,
+    VollyPipelineStreamCb on_partial,
+    void                 *userdata
+) {
+    return vox_llm_backend()->transform(cfg, selection, instruction, app_profile, on_partial, userdata);
+}
+
 char *vox_deliver_process_transcript_ex(
     const VoxConfig *cfg,
     const VoxPaths  *paths,
@@ -155,169 +174,89 @@ char *vox_deliver_process_transcript_ex(
     if (auto_submit_out) *auto_submit_out = false;
     if (!cfg || !paths) return NULL;
 
-    /* 1. Multilingual Whisper Hallucination Guard ("Altyazı M.K.", "Thanks for watching", etc.). */
-    g_autofree char *raw = vox_strip_whisper_hallucinations(raw_transcript, false);
-
-    /* 2. If paused via double-tap Right Ctrl, buffer this segment and skip pasting for now. */
-    if (vox_is_paused(paths)) {
-        g_unlink(paths->live_preview);
-        g_unlink(paths->live_preview_json);
-        g_unlink(paths->stream_text);
-        if (raw && *raw) {
-            vox_append_pause_buffer(paths, raw);
-        }
-        return NULL;
-    }
-
-    /* 3. Stitch any previously buffered segments with the final segment. */
+    bool paused = vox_is_paused(paths);
     g_autofree char *buffered = vox_read_trimmed(paths->pause_buffer);
-    g_unlink(paths->pause_buffer);
-    g_unlink(paths->wake_session);
-
-    g_autofree char *full_input = NULL;
-    if (buffered && raw && *raw) {
-        char *stitched = volly_join_transcript_chunks(buffered, raw);
-        full_input = stitched ? g_strdup(stitched) : g_strdup_printf("%s %s", buffered, raw);
-        free(stitched);
-    } else if (buffered) {
-        full_input = g_strdup(buffered);
-    } else if (raw && *raw) {
-        full_input = g_strdup(raw);
+    if (!paused) {
+        g_unlink(paths->pause_buffer);
+        g_unlink(paths->wake_session);
     }
 
-    if (!full_input || !*full_input) {
-        g_unlink(paths->edit_selection);
-        g_unlink(paths->live_preview);
-        g_unlink(paths->live_preview_json);
-        g_unlink(paths->stream_text);
-        g_unlink(paths->auto_submit);
-        return NULL;
-    }
-
-    bool submit_armed = g_file_test(paths->auto_submit, G_FILE_TEST_EXISTS);
-    g_unlink(paths->auto_submit);
-
-    /* 4. Detect focused app for App-Aware Rewriting (~2 ms IPC query). */
+    bool submit_armed = false;
+    g_autofree char *selection = NULL;
     VoxWindowContext wctx = {0};
-    if (cfg->app_aware) {
-        vox_compositor_query_active(&wctx);
-    } else {
-        wctx.profile = "prose";
+    g_autofree char *cur_lang = vox_active_language(paths, cfg);
+
+    if (!paused) {
+        submit_armed = g_file_test(paths->auto_submit, G_FILE_TEST_EXISTS);
+        g_unlink(paths->auto_submit);
+        if (cfg->app_aware) vox_compositor_query_active(&wctx);
+        else                wctx.profile = "prose";
+        selection = vox_read_trimmed(paths->edit_selection);
+        g_unlink(paths->edit_selection);
     }
 
-    g_autofree char *selection = vox_read_trimmed(paths->edit_selection);
-    g_unlink(paths->edit_selection);
+    static const VollyPipelineLlmOps kOps = {
+        .cleanup   = deliver_llm_cleanup,
+        .transform = deliver_llm_transform,
+    };
 
-    /* 5. Opt-in hands-free Voice Commands (non-Edit mode only). */
-    if (!selection && cfg->commands_enabled) {
-        VoxVoiceCmdResult vcmd = vox_voice_cmd_match(cfg, full_input);
-        if (vcmd.kind == VOX_VCMD_CANCEL) {
-            vox_voice_cmd_clear(&vcmd);
-            g_unlink(paths->live_preview);
-            g_unlink(paths->live_preview_json);
-            g_unlink(paths->stream_text);
-            vox_compositor_clear(&wctx);
-            return NULL;
-        }
-        if (vcmd.kind == VOX_VCMD_LANG_TOGGLE ||
-            vcmd.kind == VOX_VCMD_LANG_PRIMARY ||
-            vcmd.kind == VOX_VCMD_LANG_SECONDARY) {
-            const char *primary   = (cfg->primary_language   && *cfg->primary_language)   ? cfg->primary_language   : "en";
-            const char *secondary = (cfg->secondary_language && *cfg->secondary_language) ? cfg->secondary_language : "tr";
-            g_autofree char *cur  = vox_active_language(paths, cfg);
-            const char *next = primary;
-            if (vcmd.kind == VOX_VCMD_LANG_SECONDARY) {
-                next = secondary;
-            } else if (vcmd.kind == VOX_VCMD_LANG_TOGGLE) {
-                next = (g_ascii_strcasecmp(cur, primary) == 0) ? secondary : primary;
-            }
-            vox_write_atomic(paths->active_lang, next);
-            const VoxAsrBackend *asr = vox_asr_backend();
-            if (asr->set_language) asr->set_language(paths, next);
-            vox_voice_cmd_clear(&vcmd);
-            g_unlink(paths->live_preview);
-            g_unlink(paths->live_preview_json);
-            g_unlink(paths->stream_text);
-            vox_compositor_clear(&wctx);
-            return NULL;
-        }
-        if (vcmd.kind == VOX_VCMD_SEND_ONLY) {
-            vox_voice_cmd_clear(&vcmd);
-            g_unlink(paths->live_preview);
-            g_unlink(paths->live_preview_json);
-            g_unlink(paths->stream_text);
-            if (auto_submit_out) *auto_submit_out = true;
-            vox_compositor_clear(&wctx);
-            return NULL;
-        }
-        if (vcmd.kind == VOX_VCMD_SEND_TRAILING && vcmd.stripped_text) {
-            g_free(full_input);
-            full_input = g_steal_pointer(&vcmd.stripped_text);
-            submit_armed = true;
-        }
-        vox_voice_cmd_clear(&vcmd);
-    }
+    VollyPipelineInput pin = {
+        .cfg              = cfg,
+        .raw_transcript   = raw_transcript,
+        .pause_buffer     = buffered,
+        .edit_selection   = selection,
+        .app_profile      = wctx.profile ? wctx.profile : "prose",
+        .active_lang      = cur_lang,
+        .is_paused        = paused,
+        .submit_armed     = submit_armed,
+        .skip_llm_cleanup = already_cleaned,
+        .llm              = &kOps,
+        .on_partial       = on_llm_stream_token,
+        .userdata         = (void *)paths,
+    };
 
-    /* 6. Voice Edit -> deterministic 0 ms Snippets -> Faithful LLM SSE streaming cleanup. */
-    g_autofree char *llm_out = NULL;
-    const char *final_text = NULL;
-    const char *hist_tag = wctx.profile;
+    VollyPipelineResult res;
+    volly_pipeline_process_transcript(&pin, &res);
 
-    if (selection) {
-        llm_out = vox_llm_backend()->transform(
-            cfg, selection, full_input, wctx.profile, on_llm_stream_token, (void *)paths
-        );
-        final_text = (llm_out && *llm_out) ? llm_out : selection;
-        hist_tag = "edit";
-    } else {
-        const char *snippet = vox_config_match_snippet(cfg, full_input);
-        if (snippet) {
-            final_text = snippet;
-            hist_tag = "snippet";
-        } else if (already_cleaned) {
-            final_text = full_input;
-        } else {
-            llm_out = vox_llm_backend()->cleanup(
-                cfg, full_input, wctx.profile, on_llm_stream_token, (void *)paths
-            );
-            final_text = (llm_out && *llm_out) ? llm_out : full_input;
-        }
-    }
-
-    /* Defensive post-LLM standalone command check (in case Whisper fillers hid "Send it." pre-LLM). */
-    if (!selection && cfg->commands_enabled && final_text && strlen(final_text) <= 28) {
-        VoxVoiceCmdResult post_cmd = vox_voice_cmd_match(cfg, final_text);
-        if (post_cmd.kind == VOX_VCMD_SEND_ONLY) {
-            vox_voice_cmd_clear(&post_cmd);
-            g_unlink(paths->live_preview);
-            g_unlink(paths->live_preview_json);
-            g_unlink(paths->stream_text);
-            if (auto_submit_out) *auto_submit_out = true;
-            vox_compositor_clear(&wctx);
-            return NULL;
-        }
-        vox_voice_cmd_clear(&post_cmd);
-    }
-
-    char *result = NULL;
-    if (!selection &&
-        (cfg->cleanup_mode == VOLLY_CLEANUP_FAITHFUL || cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) &&
-        final_text && *final_text) {
-        char *scrubbed = volly_llm_strip_fillers_ex(final_text, cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED);
-        result = scrubbed ? g_strdup(scrubbed) : g_strdup(final_text);
-        free(scrubbed);
-    } else {
-        result = g_strdup(final_text);
-    }
-    vox_write_atomic(paths->last_text, result);
-    vox_history_append(paths, cfg, result, hist_tag);
     g_unlink(paths->live_preview);
     g_unlink(paths->live_preview_json);
     g_unlink(paths->stream_text);
-
-    if (auto_submit_out) *auto_submit_out = submit_armed;
     vox_compositor_clear(&wctx);
-    return result;
+
+    if (res.action == VOLLY_PIPE_BUFFERED) {
+        if (res.new_pause_buffer && *res.new_pause_buffer) {
+            vox_write_atomic(paths->pause_buffer, res.new_pause_buffer);
+        }
+        volly_pipeline_result_clear(&res);
+        return NULL;
+    }
+
+    if (res.action == VOLLY_PIPE_LANG_SWITCH && res.next_lang[0]) {
+        vox_write_atomic(paths->active_lang, res.next_lang);
+        const VoxAsrBackend *asr = vox_asr_backend();
+        if (asr->set_language) asr->set_language(paths, res.next_lang);
+        volly_pipeline_result_clear(&res);
+        return NULL;
+    }
+
+    if (res.action == VOLLY_PIPE_SEND_ONLY) {
+        if (auto_submit_out) *auto_submit_out = true;
+        volly_pipeline_result_clear(&res);
+        return NULL;
+    }
+
+    if (res.action != VOLLY_PIPE_DELIVER || !res.final_text || !*res.final_text) {
+        volly_pipeline_result_clear(&res);
+        return NULL;
+    }
+
+    vox_write_atomic(paths->last_text, res.final_text);
+    vox_history_append(paths, cfg, res.final_text, res.history_tag);
+
+    if (auto_submit_out) *auto_submit_out = res.auto_submit;
+    char *paste_out = g_strdup(res.paste_text ? res.paste_text : res.final_text);
+    volly_pipeline_result_clear(&res);
+    return paste_out;
 }
 
 char *vox_deliver_process_transcript(

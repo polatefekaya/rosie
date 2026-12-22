@@ -10,6 +10,7 @@
 #include "core/volly_history.h"
 #include "core/volly_hw.h"
 #include "core/volly_physics.h"
+#include "core/volly_pipeline.h"
 #include "core/volly_prompt.h"
 #include "core/volly_voice_cmd.h"
 
@@ -468,6 +469,159 @@ static bool test_core_audio_dsp_and_context_prompt(void) {
     return true;
 }
 
+static int g_mock_cleanup_calls   = 0;
+static int g_mock_transform_calls = 0;
+
+static char *mock_llm_cleanup(
+    const VollyConfig *cfg, const char *raw, const char *prof, VollyPipelineStreamCb cb, void *ud
+) {
+    (void)cfg; (void)prof; (void)cb; (void)ud;
+    g_mock_cleanup_calls++;
+    /* Simulate LLM fixing casing + terminal punctuation while preserving trailing cue if any */
+    if (strstr(raw, "on the windows")) {
+        return volly_strdup("Right now, it runs on Windows and Linux.");
+    }
+    return volly_strdup(raw);
+}
+
+static char *mock_llm_transform(
+    const VollyConfig *cfg, const char *sel, const char *ins, const char *prof, VollyPipelineStreamCb cb, void *ud
+) {
+    (void)cfg; (void)sel; (void)ins; (void)prof; (void)cb; (void)ud;
+    g_mock_transform_calls++;
+    return volly_strdup("Rewritten selection.");
+}
+
+static bool test_core_unified_pipeline(void) {
+    VollyConfig cfg = {0};
+    volly_config_load(&cfg, NULL, NULL, NULL);
+    cfg.commands_enabled       = true;
+    cfg.commands_trailing_send = true;
+    cfg.asr_trailing_space     = true;
+    cfg.cleanup_mode           = VOLLY_CLEANUP_POLISHED;
+    volly_map_set(&cfg.snippets, "my repo", volly_strdup("https://github.com/polatefekaya/volly"));
+
+    static const VollyPipelineLlmOps kMock = {
+        .cleanup   = mock_llm_cleanup,
+        .transform = mock_llm_transform,
+    };
+
+    /* 1. Short soft "send it" tail (~150 ms @ -32 dB) MUST be detected by has_speech! */
+    float *short_cue = (float *)calloc(16000 * 3, sizeof(float));
+    ASSERT_TRUE(short_cue != NULL);
+    for (size_t i = 0; i < 2400; i++) {
+        short_cue[16000 + i] = 0.025f * sinf((float)i * 0.22f); /* 150 ms quiet syllable */
+    }
+    ASSERT_TRUE(volly_pipeline_has_speech(short_cue, 16000 * 3, 16000, &cfg));
+    /* Pure -60 dB room noise MUST return false */
+    float *quiet_room = (float *)calloc(16000 * 2, sizeof(float));
+    for (size_t i = 0; i < 16000 * 2; i++) quiet_room[i] = 0.0008f * sinf((float)i * 0.03f);
+    ASSERT_TRUE(!volly_pipeline_has_speech(quiet_room, 16000 * 2, 16000, &cfg));
+    free(short_cue);
+    free(quiet_room);
+
+    /* 2. Hallucination + trailing "sandit" / "Sented" -> strips BOTH, sets auto_submit, NO trailing space! */
+    g_mock_cleanup_calls = 0;
+    VollyPipelineInput in1 = {
+        .cfg = &cfg, .raw_transcript = "Check this on the windows. sandit. Bismillahirrahmanirrahim.",
+        .app_profile = "chat", .active_lang = "en", .llm = &kMock,
+    };
+    VollyPipelineResult r1;
+    volly_pipeline_process_transcript(&in1, &r1);
+    ASSERT_EQ_INT(r1.action, VOLLY_PIPE_DELIVER);
+    ASSERT_TRUE(r1.auto_submit);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 1);
+    ASSERT_STR_EQ(r1.final_text, "Right now, it runs on Windows and Linux.");
+    ASSERT_STR_EQ(r1.paste_text, "Right now, it runs on Windows and Linux."); /* no space before Enter! */
+    volly_pipeline_result_clear(&r1);
+
+    /* 3. Normal prose (no submit) -> trailing space appended to paste_text, clean trimmed final_text! */
+    VollyPipelineInput in2 = {
+        .cfg = &cfg, .raw_transcript = "Running on the windows",
+        .app_profile = "prose", .active_lang = "en", .llm = &kMock,
+    };
+    VollyPipelineResult r2;
+    volly_pipeline_process_transcript(&in2, &r2);
+    ASSERT_EQ_INT(r2.action, VOLLY_PIPE_DELIVER);
+    ASSERT_TRUE(!r2.auto_submit);
+    ASSERT_STR_EQ(r2.final_text, "Right now, it runs on Windows and Linux.");
+    ASSERT_STR_EQ(r2.paste_text, "Right now, it runs on Windows and Linux. ");
+    volly_pipeline_result_clear(&r2);
+
+    /* 4. Standalone "Uh, sandit. Thank you." -> VOLLY_PIPE_SEND_ONLY with 0 LLM calls! */
+    g_mock_cleanup_calls = 0;
+    VollyPipelineInput in3 = {
+        .cfg = &cfg, .raw_transcript = "Uh, sandit. Thank you.",
+        .app_profile = "chat", .active_lang = "en", .llm = &kMock,
+    };
+    VollyPipelineResult r3;
+    volly_pipeline_process_transcript(&in3, &r3);
+    ASSERT_EQ_INT(r3.action, VOLLY_PIPE_SEND_ONLY);
+    ASSERT_TRUE(r3.auto_submit);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 0);
+    volly_pipeline_result_clear(&r3);
+
+    /* 5. Pause-buffer stitch + seam lowercase + OFF mode skips LLM cleanup! */
+    cfg.cleanup_mode = VOLLY_CLEANUP_MINIMAL;
+    g_mock_cleanup_calls = 0;
+    VollyPipelineInput in4p = {
+        .cfg = &cfg, .raw_transcript = "Right now as you can see", .is_paused = true, .llm = &kMock,
+    };
+    VollyPipelineResult r4p;
+    volly_pipeline_process_transcript(&in4p, &r4p);
+    ASSERT_EQ_INT(r4p.action, VOLLY_PIPE_BUFFERED);
+    VollyPipelineInput in4f = {
+        .cfg = &cfg, .raw_transcript = "It works cleanly.", .pause_buffer = r4p.new_pause_buffer, .llm = &kMock,
+    };
+    VollyPipelineResult r4f;
+    volly_pipeline_process_transcript(&in4f, &r4f);
+    ASSERT_EQ_INT(r4f.action, VOLLY_PIPE_DELIVER);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 0);
+    ASSERT_STR_EQ(r4f.final_text, "Right now as you can see it works cleanly.");
+    volly_pipeline_result_clear(&r4p);
+    volly_pipeline_result_clear(&r4f);
+
+    /* 6. Snippet expands URL with 0 LLM calls & NO trailing space! */
+    cfg.cleanup_mode = VOLLY_CLEANUP_POLISHED;
+    g_mock_cleanup_calls = 0;
+    VollyPipelineInput in5 = {
+        .cfg = &cfg, .raw_transcript = "my repo!", .llm = &kMock,
+    };
+    VollyPipelineResult r5;
+    volly_pipeline_process_transcript(&in5, &r5);
+    ASSERT_EQ_INT(r5.action, VOLLY_PIPE_DELIVER);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 0);
+    ASSERT_STR_EQ(r5.history_tag, "snippet");
+    ASSERT_STR_EQ(r5.paste_text, "https://github.com/polatefekaya/volly");
+    volly_pipeline_result_clear(&r5);
+
+    /* 7. Voice Edit transforms selection with hist_tag="edit" & NO trailing space! */
+    g_mock_transform_calls = 0;
+    VollyPipelineInput in6 = {
+        .cfg = &cfg, .raw_transcript = "make it formal", .edit_selection = "hey bro", .llm = &kMock,
+    };
+    VollyPipelineResult r6;
+    volly_pipeline_process_transcript(&in6, &r6);
+    ASSERT_EQ_INT(r6.action, VOLLY_PIPE_DELIVER);
+    ASSERT_EQ_INT(g_mock_transform_calls, 1);
+    ASSERT_STR_EQ(r6.history_tag, "edit");
+    ASSERT_STR_EQ(r6.paste_text, "Rewritten selection.");
+    volly_pipeline_result_clear(&r6);
+
+    /* 8. Language switch voice command */
+    VollyPipelineInput in7 = {
+        .cfg = &cfg, .raw_transcript = "switch language", .active_lang = "en", .llm = &kMock,
+    };
+    VollyPipelineResult r7;
+    volly_pipeline_process_transcript(&in7, &r7);
+    ASSERT_EQ_INT(r7.action, VOLLY_PIPE_LANG_SWITCH);
+    ASSERT_STR_EQ(r7.next_lang, "tr");
+    volly_pipeline_result_clear(&r7);
+
+    volly_config_clear(&cfg);
+    return true;
+}
+
 int main(void) {
     printf("Volly Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -479,6 +633,7 @@ int main(void) {
     run_case("glow: pure-C17 portable GPU BGRA renderer",      test_core_glow_renderer);
     run_case("hw+writer: GPU tier probe & TOML writer",        test_core_hw_and_config_writer);
     run_case("audio_dsp+ctx: HPF, norm, VAD & window context", test_core_audio_dsp_and_context_prompt);
+    run_case("pipeline: unified E2E Linux/Win32/WS suite",     test_core_unified_pipeline);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

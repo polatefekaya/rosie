@@ -528,8 +528,8 @@ char *volly_llm_strip_fillers_ex(const char *text, bool strict) {
                     continue;
                 }
                 /* Strip standalone trailing "so yeah." / "and yeah." */
-                if ((pos + 2 == m || toks[idx[pos + 1]].trail[0] == '.' || toks[idx[pos + 1]].trail[0] == '!') &&
-                    (match_seq_idx(toks, idx, m, pos, kP2c, 2) || match_seq_idx(toks, idx, m, pos, kP2d, 2))) {
+                if ((match_seq_idx(toks, idx, m, pos, kP2c, 2) || match_seq_idx(toks, idx, m, pos, kP2d, 2)) &&
+                    (pos + 2 == m || toks[idx[pos + 1]].trail[0] == '.' || toks[idx[pos + 1]].trail[0] == '!')) {
                     char end_tr = toks[idx[pos + 1]].trail[0];
                     toks[idx[pos]].keep = toks[idx[pos + 1]].keep = false;
                     if (has_prev && (end_tr == '.' || end_tr == '!' || end_tr == '?')) {

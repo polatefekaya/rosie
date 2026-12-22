@@ -18,8 +18,8 @@
 #include "core/volly_hallucination.h"
 #include "core/volly_history.h"
 #include "core/volly_media.h"
+#include "core/volly_pipeline.h"
 #include "core/volly_prompt.h"
-#include "core/volly_voice_cmd.h"
 #ifdef VOLLY_HAS_LLAMA
   #include "core/volly_gemma_ctx.h"
 #endif
@@ -203,25 +203,7 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
     WinApp *a = (WinApp *)userdata;
     if (!a || !samples || count == 0) return;
 
-    double sum_sq = 0.0;
-    float  peak   = 0.0f;
-    for (size_t i = 0; i < count; i++) {
-        float aabs = fabsf(samples[i]);
-        if (aabs > peak) peak = aabs;
-        sum_sq += (double)samples[i] * (double)samples[i];
-    }
-    float rms     = (float)sqrt(sum_sq / (double)count);
-    double gain   = a->cfg.audio_gain > 0.1 ? a->cfg.audio_gain : 1.0;
-    double rms_db = (rms  > 1e-6f) ? (20.0 * log10((double)rms  * gain)) : -90.0;
-    double pk_db  = (peak > 1e-6f) ? (20.0 * log10((double)peak * gain)) : -90.0;
-    double eff_db = rms_db * 0.55 + pk_db * 0.45;
-    double span   = (a->cfg.audio_ceiling_db - a->cfg.audio_noise_gate_db);
-    if (span < 10.0) span = 10.0;
-    double norm   = (eff_db - a->cfg.audio_noise_gate_db) / span;
-    if (norm < 0.0) norm = 0.0;
-    if (norm > 1.0) norm = 1.0;
-    norm = pow(norm, 0.80);
-
+    double norm = volly_pipeline_measure_level(samples, count, &a->cfg);
     atomic_store(&a->hud_level_milli, (int)(norm * 1000.0));
     if (!atomic_exchange(&a->hud_level_pending, true)) {
         PostMessageW(a->msg_hwnd, WM_VOLLY_HUD_LEVEL, 0, 0);
@@ -537,26 +519,13 @@ static DWORD WINAPI win_chunk_worker(LPVOID arg) {
     double enc_ms = 0.0, tot_ms = 0.0;
 
 #ifdef VOLLY_HAS_LLAMA
-    if (!atomic_load(&a->cancel_req) && job->pcm && job->pcm_len > (size_t)(VOLLY_WIN_SAMPLE_RATE / 2)) {
+    if (!atomic_load(&a->cancel_req) && job->pcm && job->pcm_len > 0) {
         const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
-        VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(a->cfg.audio_noise_gate_db);
-        VollyAudioDspStats st = {0};
-        size_t dsp_len = 0;
-        float *dsp_pcm = volly_audio_dsp_process(job->pcm, job->pcm_len, VOLLY_WIN_SAMPLE_RATE, &dopts, &dsp_len, &st);
-        if (st.has_speech) {
-            char *sys = volly_llm_build_audio_dictation_prompt(&a->cfg, job->lang, profile);
-            if (sys) {
-                const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : job->pcm;
-                size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : job->pcm_len;
-                text = volly_gemma_generate_audio(
-                    &a->cfg, sys, "Transcribe and clean this dictation.",
-                    use_pcm, use_len, 0.0f, 384, &a->cancel_req, false, NULL, NULL, &enc_ms, &tot_ms
-                );
-                free(sys);
-                if (text) a->model_loaded = true;
-            }
-        }
-        free(dsp_pcm);
+        text = volly_pipeline_transcribe_audio(
+            &a->cfg, job->pcm, job->pcm_len, job->lang, profile, false, 384,
+            &a->cancel_req, NULL, NULL, &enc_ms, &tot_ms
+        );
+        if (text) a->model_loaded = true;
     }
 #endif
 
@@ -618,41 +587,22 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
 
 #ifdef VOLLY_HAS_LLAMA
     size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
-    if (!atomic_load(&a->cancel_req) && job->pcm && tail_len > (size_t)(VOLLY_WIN_SAMPLE_RATE / 5)) {
-        VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(a->cfg.audio_noise_gate_db);
-        VollyAudioDspStats st = {0};
-        size_t dsp_len = 0;
-        float *dsp_pcm = volly_audio_dsp_process(
-            job->pcm + job->tail_start, tail_len, VOLLY_WIN_SAMPLE_RATE, &dopts, &dsp_len, &st
+    if (!atomic_load(&a->cancel_req) && job->pcm && tail_len > 0) {
+        tail_result = volly_pipeline_transcribe_audio(
+            &a->cfg,
+            job->pcm + job->tail_start,
+            tail_len,
+            job->lang,
+            profile,
+            job->voice_edit,
+            512,
+            &a->cancel_req,
+            job->voice_edit ? NULL : on_win_stream_partial,
+            NULL,
+            NULL,
+            NULL
         );
-        if (st.has_speech || job->tail_start == 0) {
-            const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : (job->pcm + job->tail_start);
-            size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : tail_len;
-
-            char *sys = job->voice_edit
-                ? volly_llm_build_audio_raw_prompt(&a->cfg, job->lang)
-                : volly_llm_build_audio_dictation_prompt(&a->cfg, job->lang, profile);
-            if (sys) {
-                tail_result = volly_gemma_generate_audio(
-                    &a->cfg,
-                    sys,
-                    job->voice_edit ? "Transcribe the instruction." : "Transcribe and clean this dictation.",
-                    use_pcm,
-                    use_len,
-                    0.0f,
-                    512,
-                    &a->cancel_req,
-                    false,
-                    job->voice_edit ? NULL : on_win_stream_partial,
-                    NULL,
-                    NULL,
-                    NULL
-                );
-                free(sys);
-                if (tail_result) a->model_loaded = true;
-            }
-        }
-        free(dsp_pcm);
+        if (tail_result) a->model_loaded = true;
     }
 #endif
 
@@ -664,156 +614,73 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     a->committed_samples = 0;
     volly_mutex_unlock(&a->pcm_lock);
 
-    char *result = NULL;
+    char *combined = NULL;
     if (bg_prefix && *bg_prefix && tail_result && *tail_result) {
-        result = volly_join_transcript_chunks(bg_prefix, tail_result);
+        combined = volly_join_transcript_chunks(bg_prefix, tail_result);
     } else if (bg_prefix && *bg_prefix) {
-        result = volly_strdup(bg_prefix);
+        combined = volly_strdup(bg_prefix);
     } else if (tail_result && *tail_result) {
-        result = volly_strdup(tail_result);
+        combined = volly_strdup(tail_result);
     }
     free(bg_prefix);
     free(tail_result);
 
     if (atomic_load(&a->cancel_req)) {
-        free(result);
+        free(combined);
         free(job->selection);
         free(job);
         PostMessageW(a->msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
         return 0;
     }
 
-    char *clean = volly_strip_whisper_hallucinations(result, false);
-    free(result);
-
-    if (job->paused_seg) {
-        if (clean && *clean) {
-            if (a->pause_buffer && *a->pause_buffer) {
-                char *joined = volly_join_transcript_chunks(a->pause_buffer, clean);
-                free(a->pause_buffer);
-                a->pause_buffer = joined;
-            } else {
-                free(a->pause_buffer);
-                a->pause_buffer = volly_strdup(clean);
-            }
-        }
-        free(clean);
-        free(job->selection);
-        free(job);
-        PostMessageW(a->msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
-        return 0;
-    }
-
-    char *full = NULL;
-    if (a->pause_buffer && *a->pause_buffer && clean && *clean) {
-        full = volly_join_transcript_chunks(a->pause_buffer, clean);
-    } else if (a->pause_buffer && *a->pause_buffer) {
-        full = volly_strdup(a->pause_buffer);
-    } else if (clean && *clean) {
-        full = volly_strdup(clean);
-    }
-    free(a->pause_buffer);
-    a->pause_buffer = NULL;
-    free(clean);
-
-    bool do_submit = job->auto_submit;
-    if (full && *full && !job->voice_edit && a->cfg.commands_enabled) {
-        VollyVoiceCmdResult vcmd = volly_voice_cmd_match(&a->cfg, full);
-        if (vcmd.kind == VOLLY_VCMD_CANCEL) {
-            volly_voice_cmd_clear(&vcmd);
-            free(full);
-            full = NULL;
-            do_submit = false;
-        } else if (vcmd.kind == VOLLY_VCMD_SEND_ONLY) {
-            volly_voice_cmd_clear(&vcmd);
-            free(full);
-            full = NULL;
-            do_submit = true;
-        } else if (vcmd.kind == VOLLY_VCMD_SEND_TRAILING && vcmd.stripped_text) {
-            free(full);
-            full = vcmd.stripped_text;
-            vcmd.stripped_text = NULL;
-            do_submit = true;
-            volly_voice_cmd_clear(&vcmd);
-        } else if (vcmd.kind == VOLLY_VCMD_LANG_TOGGLE ||
-                   vcmd.kind == VOLLY_VCMD_LANG_PRIMARY ||
-                   vcmd.kind == VOLLY_VCMD_LANG_SECONDARY) {
-            const char *p = a->cfg.primary_language ? a->cfg.primary_language : "en";
-            const char *s = a->cfg.secondary_language ? a->cfg.secondary_language : "tr";
-            const char *nx = (vcmd.kind == VOLLY_VCMD_LANG_SECONDARY) ? s
-                           : (vcmd.kind == VOLLY_VCMD_LANG_PRIMARY)   ? p
-                           : (volly_str_ieq(a->active_lang, p) ? s : p);
-            volly_strlcpy(a->active_lang, nx, sizeof(a->active_lang));
-            volly_voice_cmd_clear(&vcmd);
-            free(full);
-            full = NULL;
-        } else {
-            volly_voice_cmd_clear(&vcmd);
-        }
-    }
-
-    char *final_out = NULL;
-    const char *hist_tag = profile;
-    bool is_snippet = false;
-    bool was_edit   = job->voice_edit;
-    if (job->voice_edit && job->selection && full && *full) {
+    /* Execute the EXACT SAME pure-C17 unified pipeline as Linux! */
+    VollyPipelineInput pin = {
+        .cfg              = &a->cfg,
+        .raw_transcript   = combined,
+        .pause_buffer     = a->pause_buffer,
+        .edit_selection   = job->voice_edit ? job->selection : NULL,
+        .app_profile      = profile,
+        .active_lang      = a->active_lang,
+        .is_paused        = job->paused_seg,
+        .submit_armed     = job->auto_submit,
+        .skip_llm_cleanup = false,
+        .llm              = volly_pipeline_gemma_llm_ops(),
 #ifdef VOLLY_HAS_LLAMA
-        char *esys  = volly_llm_build_edit_prompt(&a->cfg, profile);
-        char *euser = volly_asprintf("Instruction: %s\n\nDraft text:\n%s", full, job->selection);
-        final_out = volly_gemma_generate_text(&a->cfg, esys, euser, 0.1f, 512, on_win_stream_partial, NULL);
-        free(esys);
-        free(euser);
+        .on_partial       = on_win_stream_partial,
+#else
+        .on_partial       = NULL,
 #endif
-        if (!final_out || !*final_out) {
-            free(final_out);
-            final_out = volly_strdup(job->selection);
-        }
-        hist_tag = "edit";
-    } else if (full && *full) {
-        const char *snip = volly_config_match_snippet(&a->cfg, full);
-        if (snip) {
-            final_out  = volly_strdup(snip);
-            hist_tag   = "snippet";
-            is_snippet = true;
-        } else if (a->cfg.cleanup_mode == VOLLY_CLEANUP_FAITHFUL ||
-                   a->cfg.cleanup_mode == VOLLY_CLEANUP_POLISHED) {
-            char *polished = NULL;
-#ifdef VOLLY_HAS_LLAMA
-            char *psys  = volly_llm_build_cleanup_prompt(&a->cfg, profile);
-            char *puser = volly_asprintf("<transcript>\n%s\n</transcript>", full);
-            if (psys && puser) {
-                polished = volly_gemma_generate_text(&a->cfg, psys, puser, 0.0f, 512, on_win_stream_partial, NULL);
-            }
-            free(psys);
-            free(puser);
-#endif
-            const char *src_t = (polished && *polished) ? polished : full;
-            char *scrub = volly_llm_strip_fillers_ex(src_t, a->cfg.cleanup_mode == VOLLY_CLEANUP_POLISHED);
-            final_out = scrub ? scrub : volly_strdup(src_t);
-            free(polished);
-        } else {
-            final_out = volly_strdup(full);
-        }
-    }
-
-    free(full);
+        .userdata         = NULL,
+    };
+    VollyPipelineResult pres;
+    volly_pipeline_process_transcript(&pin, &pres);
+    free(combined);
     free(job->selection);
     free(job);
 
-    if (final_out && *final_out) {
-        size_t fl = strlen(final_out);
-        volly_strlcpy(a->last_sentence, (fl > 180) ? (final_out + fl - 180) : final_out, sizeof(a->last_sentence));
-        volly_history_append(a->ram_hist_path, a->disk_hist_path, &a->cfg, final_out, hist_tag);
-        bool looks_url = volly_str_starts_with(final_out, "http://") || volly_str_starts_with(final_out, "https://");
-        bool add_space = a->cfg.asr_trailing_space && !do_submit && !was_edit && !is_snippet &&
-                         !looks_url && fl > 0 && final_out[fl - 1] != ' ' && final_out[fl - 1] != '\n';
-        char *paste_str = add_space ? volly_asprintf("%s ", final_out) : NULL;
-        volly_win_paste_text(paste_str ? paste_str : final_out, a->cfg.asr_restore_clipboard, do_submit);
-        free(paste_str);
-    } else if (do_submit) {
-        volly_win_send_return();
+    if (pres.action == VOLLY_PIPE_BUFFERED) {
+        free(a->pause_buffer);
+        a->pause_buffer = pres.new_pause_buffer;
+        pres.new_pause_buffer = NULL;
+        volly_pipeline_result_clear(&pres);
+        PostMessageW(a->msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+        return 0;
     }
-    free(final_out);
+
+    free(a->pause_buffer);
+    a->pause_buffer = NULL;
+
+    if (pres.action == VOLLY_PIPE_LANG_SWITCH && pres.next_lang[0]) {
+        volly_strlcpy(a->active_lang, pres.next_lang, sizeof(a->active_lang));
+    } else if (pres.action == VOLLY_PIPE_SEND_ONLY) {
+        volly_win_send_return();
+    } else if (pres.action == VOLLY_PIPE_DELIVER && pres.final_text && *pres.final_text) {
+        size_t fl = strlen(pres.final_text);
+        volly_strlcpy(a->last_sentence, (fl > 180) ? (pres.final_text + fl - 180) : pres.final_text, sizeof(a->last_sentence));
+        volly_history_append(a->ram_hist_path, a->disk_hist_path, &a->cfg, pres.final_text, pres.history_tag);
+        volly_win_paste_text(pres.paste_text ? pres.paste_text : pres.final_text, a->cfg.asr_restore_clipboard, pres.auto_submit);
+    }
+    volly_pipeline_result_clear(&pres);
 
     if (a->manual_game_mode || a->auto_game_mode || a->cfg.asr_on_demand_loading) {
         unload_models_now();

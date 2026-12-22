@@ -14,6 +14,7 @@
 #include "compositor/compositor.h"
 #include "core/volly_audio_dsp.h"
 #include "core/volly_gemma_ctx.h"
+#include "core/volly_pipeline.h"
 #include "core/volly_prompt.h"
 #include "deliver.h"
 
@@ -228,23 +229,6 @@ static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
     }
 }
 
-static bool slice_has_speech(const float *pcm, size_t n, double gate_db) {
-    if (!pcm || n < (size_t)(VOX_AUDIO_SAMPLE_RATE / 5)) return false;
-    float min_rms = (float)pow(10.0, gate_db / 20.0) * 0.70f;
-    const size_t frame = VOX_AUDIO_SAMPLE_RATE / 20; /* 50 ms */
-    size_t active_frames = 0;
-    for (size_t pos = 0; pos + frame <= n; pos += frame) {
-        double sum_sq = 0.0;
-        for (size_t i = 0; i < frame; i++) {
-            double s = (double)pcm[pos + i];
-            sum_sq += s * s;
-        }
-        float rms = (float)sqrt(sum_sq / (double)frame);
-        if (rms >= min_rms) active_frames++;
-    }
-    return active_frames >= 3; /* >= 150 ms of speech */
-}
-
 static void on_gemma_stream_token(const char *partial_text, void *userdata) {
     const VoxPaths *paths = (const VoxPaths *)userdata;
     if (paths && partial_text && *partial_text) {
@@ -269,35 +253,12 @@ static gpointer chunk_worker_thread(gpointer arg) {
     vox_config_load(&cfg, cfg_path, NULL, NULL);
 
     g_autofree char *lang = vox_active_language(&d->paths, &cfg);
-    char *sys_prompt = volly_llm_build_audio_dictation_prompt(&cfg, lang, "prose");
 
     double enc_ms = 0.0, tot_ms = 0.0;
-    char *text = NULL;
-    if (!atomic_load(&d->cancel_requested) && sys_prompt &&
-        slice_has_speech(job->pcm, job->pcm_len, cfg.audio_noise_gate_db)) {
-        VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(cfg.audio_noise_gate_db);
-        size_t dsp_len = 0;
-        float *dsp_pcm = volly_audio_dsp_process(job->pcm, job->pcm_len, VOX_AUDIO_SAMPLE_RATE, &dopts, &dsp_len, NULL);
-        const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : job->pcm;
-        size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : job->pcm_len;
-        text = volly_gemma_generate_audio(
-            &cfg,
-            sys_prompt,
-            "Transcribe and clean this dictation.",
-            use_pcm,
-            use_len,
-            0.0f,
-            384,
-            &d->cancel_requested,
-            false,
-            NULL,
-            NULL,
-            &enc_ms,
-            &tot_ms
-        );
-        free(dsp_pcm);
-    }
-    free(sys_prompt);
+    char *text = volly_pipeline_transcribe_audio(
+        &cfg, job->pcm, job->pcm_len, lang, "prose", false, 384,
+        &d->cancel_requested, NULL, NULL, &enc_ms, &tot_ms
+    );
 
     g_mutex_lock(&d->lock);
     if (!atomic_load(&d->cancel_requested) && text && *text) {
@@ -405,44 +366,25 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         wctx.profile = "prose";
     }
 
-    /* Keep final dictation prompt static (no shifting window titles or prior sentences that can bleed
-     * into 4B output or bust the System-Prompt KV Prefix Cache!).
-     */
-    char *sys_prompt = is_voice_edit
-        ? volly_llm_build_audio_raw_prompt(&cfg, lang)
-        : volly_llm_build_audio_dictation_prompt(&cfg, lang, wctx.profile);
-    vox_compositor_clear(&wctx);
-
     double enc_ms = 0.0, tot_ms = 0.0;
     size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
-    char *tail_text = NULL;
-    if (!atomic_load(&d->cancel_requested) && sys_prompt && tail_len > 0 &&
-        slice_has_speech(job->pcm + job->tail_start, tail_len, cfg.audio_noise_gate_db)) {
-        VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(cfg.audio_noise_gate_db);
-        size_t dsp_len = 0;
-        float *dsp_pcm = volly_audio_dsp_process(
-            job->pcm + job->tail_start, tail_len, VOX_AUDIO_SAMPLE_RATE, &dopts, &dsp_len, NULL
-        );
-        const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : (job->pcm + job->tail_start);
-        size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : tail_len;
-        tail_text = volly_gemma_generate_audio(
+    char *tail_text = (tail_len > 0)
+        ? volly_pipeline_transcribe_audio(
             &cfg,
-            sys_prompt,
-            is_voice_edit ? "Transcribe the instruction." : "Transcribe and clean this dictation.",
-            use_pcm,
-            use_len,
-            0.0f,
+            job->pcm + job->tail_start,
+            tail_len,
+            lang,
+            wctx.profile,
+            is_voice_edit,
             512,
             &d->cancel_requested,
-            false,
             is_voice_edit ? NULL : on_gemma_stream_token,
             is_voice_edit ? NULL : &d->paths,
             &enc_ms,
             &tot_ms
-        );
-        free(dsp_pcm);
-    }
-    free(sys_prompt);
+        )
+        : NULL;
+    vox_compositor_clear(&wctx);
 
     g_autofree char *combined = NULL;
     g_mutex_lock(&d->lock);
@@ -488,27 +430,11 @@ static gpointer transcribe_worker_thread(gpointer arg) {
 
     if (!atomic_load(&d->cancel_requested)) {
         bool auto_submit = false;
-        /* Off & Minimal finish in one audio pass (0 ms extra).
-         * Faithful & Polished run a fast KV-cached text-to-text polish pass on the ALREADY-RESIDENT
-         * Gemma 4 + MTP model (~150-240 ms) so grammar, proper-noun/OS casing (Windows/Linux),
-         * multi-chunk seams, and terminal punctuation are genuinely polished!
-         */
-        bool skip_text_polish = is_voice_edit ||
-            (cfg.cleanup_mode == VOLLY_CLEANUP_OFF || cfg.cleanup_mode == VOLLY_CLEANUP_MINIMAL);
-        g_autofree char *final_text = vox_deliver_process_transcript_ex(
-            &cfg, &d->paths, combined, skip_text_polish, &auto_submit
+        g_autofree char *paste_text = vox_deliver_process_transcript_ex(
+            &cfg, &d->paths, combined, false, &auto_submit
         );
         if (!atomic_load(&d->cancel_requested)) {
-            if (final_text && *final_text) {
-                size_t flen = strlen(final_text);
-                bool looks_like_url = volly_str_starts_with(final_text, "http://") ||
-                                      volly_str_starts_with(final_text, "https://");
-                bool add_space = cfg.asr_trailing_space && !auto_submit && !is_voice_edit &&
-                                 !looks_like_url && flen > 0 &&
-                                 final_text[flen - 1] != ' ' && final_text[flen - 1] != '\n';
-                g_autofree char *paste_text = add_space
-                    ? g_strdup_printf("%s ", final_text)
-                    : g_strdup(final_text);
+            if (paste_text && *paste_text) {
                 vox_compositor_set_submap("voxtype_suppress");
                 vox_deliver_paste_wayland(paste_text, cfg.asr_restore_clipboard, false);
                 vox_compositor_reset_submap();
