@@ -7,6 +7,9 @@
 #include "volly_tls.h"
 #include "volly_vwp.h"
 #include "volly_ws.h"
+#if defined(VOLLY_HAS_MTMD) || defined(VOLLY_HAS_LLAMA)
+  #include "volly_gemma_ctx.h"
+#endif
 
 #include <ctype.h>
 #include <math.h>
@@ -131,6 +134,10 @@ typedef struct {
     char              *pause_buffer;
     VollyAudioDecoder *decoder;
 
+    /* Per-session cached host config (loaded ONCE on START -> 0 disk I/O on AUDIO!) */
+    VollyConfig        sess_cfg;
+    bool               has_sess_cfg;
+
     /* Dynamic 16 kHz mono float PCM buffer (allocated only while dictating) */
     float             *pcm;
     size_t             pcm_len;
@@ -138,10 +145,22 @@ typedef struct {
     size_t             committed_samples; /* samples already background-chunked */
     char              *committed_text;    /* background-chunked text prefix */
 
-    /* Coarse loudness envelope (1 uint8 per 50 ms = 800 samples) for expressive PREVIEW */
-    uint8_t           *env_u8;
-    size_t             env_len;
-    size_t             env_cap;
+    /* Phrase-commit + LCP live expressive preview state (mirrors Linux preview_gemma4.c) */
+    size_t             preview_phrase_start;
+    size_t             preview_silence_samples;
+    size_t             preview_last_speech_sample;
+    size_t             preview_last_inferred_len;
+    size_t             preview_last_inferred_speech;
+    bool               preview_phrase_has_speech;
+    float              adaptive_peak_db;
+    float              adaptive_floor_db;
+    VwpPreviewWord    *committed_words;
+    size_t             committed_words_len;
+    size_t             committed_words_cap;
+    VwpPreviewWord    *active_words;
+    size_t             active_words_len;
+    size_t             active_words_cap;
+
     int64_t            last_preview_us;
     atomic_bool        cancel;
     atomic_bool        preview_inflight;
@@ -186,8 +205,9 @@ typedef struct ServerJob {
     char              *committed_prefix;
     float             *pcm;
     size_t             pcm_len;
-    uint8_t           *env_u8;
-    size_t             env_len;
+    bool               commit_phrase;
+    float              peak_db_ref;
+    float              floor_db_ref;
     struct ServerJob  *next;
 } ServerJob;
 
@@ -218,6 +238,33 @@ struct VollyServer {
 
 /* ---------- Session & Job helpers ---------- */
 
+static void preview_words_clear(VwpPreviewWord **arr, size_t *len, size_t *cap) {
+    if (!arr || !*arr) {
+        if (len) *len = 0;
+        if (cap) *cap = 0;
+        return;
+    }
+    for (size_t i = 0; i < *len; i++) free((*arr)[i].text);
+    free(*arr);
+    *arr = NULL;
+    if (len) *len = 0;
+    if (cap) *cap = 0;
+}
+
+static bool preview_words_push(VwpPreviewWord **arr, size_t *len, size_t *cap, const char *text, uint8_t loudness) {
+    if (*len == *cap) {
+        size_t ncap = (*cap) ? (*cap * 2u) : 16u;
+        VwpPreviewWord *nw = (VwpPreviewWord *)realloc(*arr, ncap * sizeof(*nw));
+        if (!nw) return false;
+        *arr = nw;
+        *cap = ncap;
+    }
+    (*arr)[*len].text     = volly_strdup(text ? text : "");
+    (*arr)[*len].loudness = loudness;
+    (*len)++;
+    return true;
+}
+
 static void session_reset_audio(RemoteSession *s) {
     if (!s) return;
     free(s->pcm);             s->pcm = NULL;
@@ -225,9 +272,20 @@ static void session_reset_audio(RemoteSession *s) {
     s->pcm_cap = 0;
     s->committed_samples = 0;
     free(s->committed_text);  s->committed_text = NULL;
-    free(s->env_u8);          s->env_u8 = NULL;
-    s->env_len = 0;
-    s->env_cap = 0;
+    s->preview_phrase_start         = 0;
+    s->preview_silence_samples      = 0;
+    s->preview_last_speech_sample   = 0;
+    s->preview_last_inferred_len    = 0;
+    s->preview_last_inferred_speech = 0;
+    s->preview_phrase_has_speech    = false;
+    s->adaptive_peak_db             = -18.0f;
+    s->adaptive_floor_db            = -52.0f;
+    preview_words_clear(&s->committed_words, &s->committed_words_len, &s->committed_words_cap);
+    preview_words_clear(&s->active_words, &s->active_words_len, &s->active_words_cap);
+    if (s->has_sess_cfg) {
+        volly_config_clear(&s->sess_cfg);
+        s->has_sess_cfg = false;
+    }
     free(s->edit_selection);  s->edit_selection = NULL;
     if (s->decoder) {
         volly_audio_dec_destroy(s->decoder);
@@ -249,7 +307,6 @@ static void job_free(ServerJob *j) {
     free(j->pause_buffer);
     free(j->committed_prefix);
     free(j->pcm);
-    free(j->env_u8);
     free(j);
 }
 
@@ -345,54 +402,244 @@ static void on_pipeline_delta(const char *partial_text, void *userdata) {
     vwp_buf_clear(&buf);
 }
 
-static void send_expressive_preview(
+static void normalize_alnum_key(const char *s, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t j = 0;
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p && j + 1 < cap; p++) {
+            if (*p >= 'A' && *p <= 'Z') {
+                out[j++] = (char)(*p + ('a' - 'A'));
+            } else if ((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p >= 0x80u) {
+                out[j++] = (char)*p;
+            }
+        }
+    }
+    out[j] = '\0';
+}
+
+static size_t count_utf8_codepoints(const char *s) {
+    size_t n = 0;
+    if (!s) return 1;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if ((*p & 0xC0u) != 0x80u) n++;
+    }
+    return n > 0 ? n : 1;
+}
+
+static void pcm_chunk_rms_peak(const float *pcm, size_t n, float *rms_out, float *peak_out) {
+    double sum_sq = 0.0;
+    float  peak   = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        float a = fabsf(pcm[i]);
+        if (a > peak) peak = a;
+        sum_sq += (double)pcm[i] * (double)pcm[i];
+    }
+    if (peak_out) *peak_out = peak;
+    if (rms_out)  *rms_out  = (n > 0) ? (float)sqrt(sum_sq / (double)n) : 0.0f;
+}
+
+static void find_phrase_speech_span(const float *pcm, size_t n, size_t *sp0_out, size_t *sp1_out) {
+    float gr = 0.0f, gp = 0.0f;
+    pcm_chunk_rms_peak(pcm, n, &gr, &gp);
+    float thresh = gr * 0.35f;
+    if (thresh < 0.002f) thresh = 0.002f;
+    const size_t frame = 800u; /* 50 ms @ 16 kHz */
+    size_t first = n, last = 0;
+    for (size_t pos = 0; pos + frame <= n; pos += frame) {
+        float r = 0.0f, p = 0.0f;
+        pcm_chunk_rms_peak(pcm + pos, frame, &r, &p);
+        if (r >= thresh || p >= thresh * 2.5f) {
+            if (first == n) first = pos;
+            last = pos + frame;
+        }
+    }
+    if (first >= last) {
+        *sp0_out = 0;
+        *sp1_out = n;
+    } else {
+        *sp0_out = first;
+        *sp1_out = last;
+    }
+}
+
+static uint8_t measure_word_loudness_u8(const float *pcm, size_t n, float floor_db, float peak_db) {
+    if (!pcm || n == 0) return 96u;
+    float rms = 0.0f, pk = 0.0f;
+    pcm_chunk_rms_peak(pcm, n, &rms, &pk);
+    double rms_db = (rms > 1e-6f) ? (20.0 * log10((double)rms)) : -90.0;
+    double pk_db  = (pk  > 1e-6f) ? (20.0 * log10((double)pk))  : -90.0;
+    double eff_db = rms_db * 0.45 + pk_db * 0.55;
+
+    /* Auto-calibrated dynamic range (works equally well on loud desktop mics & quiet phone AGC!) */
+    double ceil_db = (double)peak_db;
+    if (ceil_db < -28.0) ceil_db = -28.0;
+    double gate_db = (double)floor_db + 4.0;
+    if (gate_db > ceil_db - 14.0) gate_db = ceil_db - 14.0;
+    double span = ceil_db - gate_db;
+    if (span < 14.0) span = 14.0;
+
+    double norm = VOLLY_CLAMP((eff_db - gate_db) / span, 0.0, 1.0);
+    double shaped = pow(norm, 0.78);
+    return (uint8_t)VOLLY_CLAMP((int)lrint(shaped * 255.0), 0, 255);
+}
+
+static void apply_and_send_expressive_preview(
     VollyServer   *srv,
-    uint64_t       conn_id,
-    uint32_t       session_seq,
-    const char    *text,
-    const uint8_t *env_u8,
-    size_t         env_len
+    const ServerJob *j,
+    const char    *text
 ) {
     if (!text || !*text) return;
-    /* Split text into whitespace-delimited words and map each word's loudness from env_u8 */
-    VwpPreviewWord *words = NULL;
-    size_t cap = 0, count = 0;
+
+    /* 1. Tokenize fresh phrase into whitespace-delimited words (keeping live punctuation!) */
+    char **toks = NULL;
+    size_t tok_cap = 0, tok_cnt = 0;
     const char *p = text;
     while (*p) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
         const char *s = p;
         while (*p && !isspace((unsigned char)*p)) p++;
-        if (count == cap) {
-            size_t ncap = cap ? cap * 2 : 32;
-            VwpPreviewWord *nw = (VwpPreviewWord *)realloc(words, ncap * sizeof(*nw));
-            if (!nw) break;
-            words = nw;
-            cap   = ncap;
+        if (tok_cnt == tok_cap) {
+            size_t ncap = tok_cap ? tok_cap * 2u : 32u;
+            char **nt = (char **)realloc(toks, ncap * sizeof(*nt));
+            if (!nt) break;
+            toks = nt;
+            tok_cap = ncap;
         }
-        words[count].text     = volly_strndup(s, (size_t)(p - s));
-        words[count].loudness = 128u;
-        count++;
-        if (count >= 512) break;
+        toks[tok_cnt++] = volly_strndup(s, (size_t)(p - s));
+        if (tok_cnt >= 128) break;
     }
-    if (count > 0) {
-        for (size_t i = 0; i < count; i++) {
-            if (env_u8 && env_len > 0) {
-                size_t idx = (i * env_len) / count;
-                if (idx >= env_len) idx = env_len - 1;
-                words[i].loudness = env_u8[idx];
+    if (tok_cnt == 0) {
+        free(toks);
+        return;
+    }
+
+    /* 2. Compute per-word expressive loudness over the phrase's active speech span */
+    size_t sp0 = 0, sp1 = j->pcm_len;
+    if (j->pcm && j->pcm_len > 0) {
+        find_phrase_speech_span(j->pcm, j->pcm_len, &sp0, &sp1);
+    }
+    size_t sp_len = (sp1 > sp0) ? (sp1 - sp0) : 1u;
+    size_t total_chars = 0;
+    for (size_t i = 0; i < tok_cnt; i++) total_chars += count_utf8_codepoints(toks[i]);
+
+    uint8_t *loud = (uint8_t *)calloc(tok_cnt, sizeof(uint8_t));
+    if (loud) {
+        size_t cursor = 0;
+        for (size_t i = 0; i < tok_cnt; i++) {
+            size_t wch = count_utf8_codepoints(toks[i]);
+            if (j->pcm && j->pcm_len > 0) {
+                size_t s0 = sp0 + (sp_len * cursor) / total_chars;
+                size_t s1 = sp0 + (sp_len * (cursor + wch)) / total_chars;
+                if (s1 <= s0 + 160u) s1 = (s0 + 800u < sp1) ? (s0 + 800u) : sp1;
+                if (s1 > j->pcm_len) s1 = j->pcm_len;
+                size_t wlen = (s1 > s0) ? (s1 - s0) : 0u;
+                loud[i] = measure_word_loudness_u8(j->pcm + s0, wlen, j->floor_db_ref, j->peak_db_ref);
+            } else {
+                loud[i] = 110u;
+            }
+            cursor += wch;
+        }
+    }
+
+    /* 3. Under srv->mu, merge via strict LCP into session's active/committed word lists
+     *    so already-spoken words NEVER jump, rewrite, or flicker in size!
+     */
+    VwpPreviewWord *send_words = NULL;
+    size_t          send_count = 0;
+    uint16_t        send_committed = 0;
+    bool            session_valid = false;
+
+    volly_mutex_lock(&srv->mu);
+    for (int i = 0; i < VOLLY_SERVER_MAX_CLIENTS; i++) {
+        ServerClient *c = &srv->clients[i];
+        if (!c->in_use || c->conn_id != j->conn_id) continue;
+        if (!c->sess.active || c->sess.session_seq != j->session_seq) break;
+        session_valid = true;
+
+        RemoteSession *s = &c->sess;
+        size_t lcp = 0;
+        size_t lim = (s->active_words_len < tok_cnt) ? s->active_words_len : tok_cnt;
+        while (lcp < lim) {
+            char k1[64], k2[64];
+            normalize_alnum_key(s->active_words[lcp].text, k1, sizeof(k1));
+            normalize_alnum_key(toks[lcp], k2, sizeof(k2));
+            if (strcmp(k1, k2) != 0) break;
+            /* Allow punctuation/casing refinements without resetting word loudness! */
+            if (strcmp(s->active_words[lcp].text, toks[lcp]) != 0) {
+                free(s->active_words[lcp].text);
+                s->active_words[lcp].text = volly_strdup(toks[lcp]);
+            }
+            lcp++;
+        }
+
+        /* Replace unstable suffix only */
+        for (size_t k = lcp; k < s->active_words_len; k++) free(s->active_words[k].text);
+        s->active_words_len = lcp;
+        for (size_t k = lcp; k < tok_cnt; k++) {
+            preview_words_push(&s->active_words, &s->active_words_len, &s->active_words_cap,
+                               toks[k], loud ? loud[k] : 110u);
+        }
+
+        /* Commit completed phrase on breath pause or 6s phrase cap */
+        if (j->commit_phrase && s->active_words_len > 0) {
+            for (size_t k = 0; k < s->active_words_len; k++) {
+                preview_words_push(&s->committed_words, &s->committed_words_len, &s->committed_words_cap,
+                                   s->active_words[k].text, s->active_words[k].loudness);
+            }
+            /* Cap committed ring at last 48 words for bounded memory */
+            if (s->committed_words_len > 48u) {
+                size_t drop = s->committed_words_len - 48u;
+                for (size_t k = 0; k < drop; k++) free(s->committed_words[k].text);
+                memmove(s->committed_words, s->committed_words + drop,
+                        (s->committed_words_len - drop) * sizeof(VwpPreviewWord));
+                s->committed_words_len -= drop;
+            }
+            for (size_t k = 0; k < s->active_words_len; k++) free(s->active_words[k].text);
+            s->active_words_len = 0;
+        }
+
+        /* Snapshot last <= 24 words to send over the wire */
+        size_t total = s->committed_words_len + s->active_words_len;
+        size_t start = (total > 24u) ? (total - 24u) : 0u;
+        send_count = total - start;
+        if (send_count > 0) {
+            send_words = (VwpPreviewWord *)calloc(send_count, sizeof(VwpPreviewWord));
+            if (send_words) {
+                for (size_t idx = start; idx < total; idx++) {
+                    const VwpPreviewWord *src = (idx < s->committed_words_len)
+                        ? &s->committed_words[idx]
+                        : &s->active_words[idx - s->committed_words_len];
+                    send_words[idx - start].text     = volly_strdup(src->text);
+                    send_words[idx - start].loudness = src->loudness;
+                }
+                send_committed = (s->committed_words_len > start)
+                    ? (uint16_t)(s->committed_words_len - start)
+                    : 0u;
+            } else {
+                send_count = 0;
             }
         }
+        break;
+    }
+    volly_mutex_unlock(&srv->mu);
+
+    if (session_valid && send_words && send_count > 0) {
         VwpBuf buf;
         vwp_buf_init(&buf, 256);
-        uint16_t committed = (count > 3) ? (uint16_t)(count - 3) : 0u;
-        if (vwp_encode_preview(&buf, session_seq, committed, words, (uint16_t)count)) {
-            client_send_vwp(srv, conn_id, &buf);
+        if (vwp_encode_preview(&buf, j->session_seq, send_committed, send_words, (uint16_t)send_count)) {
+            client_send_vwp(srv, j->conn_id, &buf);
         }
         vwp_buf_clear(&buf);
     }
-    for (size_t i = 0; i < count; i++) free(words[i].text);
-    free(words);
+
+    if (send_words) {
+        for (size_t i = 0; i < send_count; i++) free(send_words[i].text);
+        free(send_words);
+    }
+    free(loud);
+    for (size_t i = 0; i < tok_cnt; i++) free(toks[i]);
+    free(toks);
 }
 
 static char *run_transcribe(
@@ -431,16 +678,36 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
     cfg.commands_trailing_send = j->trailing_send;
 
     if (j->kind == JOB_PREVIEW) {
-        /* Skip stale preview if client already stopped or cancelled */
-        atomic_bool dummy_cancel = false;
-        char *raw = run_transcribe(
-            srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile, j->is_edit,
-            128, &dummy_cancel, NULL, NULL
-        );
-        if (raw && *raw) {
-            send_expressive_preview(srv, j->conn_id, j->session_seq, raw, j->env_u8, j->env_len);
+        /* Skip stale preview immediately if session already stopped or cancelled */
+        bool still_active = false;
+        volly_mutex_lock(&srv->mu);
+        for (int i = 0; i < VOLLY_SERVER_MAX_CLIENTS; i++) {
+            ServerClient *c = &srv->clients[i];
+            if (c->in_use && c->conn_id == j->conn_id &&
+                c->sess.active && c->sess.session_seq == j->session_seq) {
+                still_active = true;
+                break;
+            }
         }
-        free(raw);
+        volly_mutex_unlock(&srv->mu);
+
+        if (still_active) {
+            double ms = 0.0;
+            atomic_bool dummy_cancel = false;
+            char *raw = srv->hooks.transcribe_audio
+                ? run_transcribe(srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile, j->is_edit,
+                                 72, &dummy_cancel, NULL, NULL)
+                : volly_pipeline_transcribe_preview(&cfg, j->pcm, j->pcm_len, j->lang, &dummy_cancel, &ms);
+            if (raw && *raw) {
+                apply_and_send_expressive_preview(srv, j, raw);
+                if (!srv->hooks.transcribe_audio) {
+                    fprintf(stderr, "volly: net preview done in %.0f ms (phrase=%.1fs, commit=%d, peak=%.1fdB)\n",
+                            ms, (double)j->pcm_len / 16000.0, j->commit_phrase ? 1 : 0, (double)j->peak_db_ref);
+                    fflush(stderr);
+                }
+            }
+            free(raw);
+        }
 
         volly_mutex_lock(&srv->mu);
         for (int i = 0; i < VOLLY_SERVER_MAX_CLIENTS; i++) {
@@ -455,6 +722,10 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
     }
 
     /* JOB_FINAL */
+#if defined(VOLLY_HAS_MTMD) || defined(VOLLY_HAS_LLAMA)
+    volly_gemma_set_preempt_preview(false);
+#endif
+    int64_t final_t0 = volly_time_monotonic_us();
     VwpBuf frame;
     vwp_buf_init(&frame, 256);
 
@@ -474,14 +745,21 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
         client_send_vwp(srv, j->conn_id, &frame);
     }
 
+    /* Phone mics often run quieter than desktop mics: widen noise gate floor to -44 dB for remote audio */
+    if (cfg.audio_noise_gate_db > -44.0) cfg.audio_noise_gate_db = -44.0;
+
     StreamDeltaCtx dctx = { .srv = srv, .conn_id = j->conn_id, .session_seq = j->session_seq };
     atomic_bool cancel = false;
     char *raw = NULL;
-    if (j->pcm && j->pcm_len > 0 && volly_pipeline_has_speech(j->pcm, j->pcm_len, 16000, &cfg)) {
-        raw = run_transcribe(
-            srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile, j->is_edit,
-            512, &cancel, on_pipeline_delta, &dctx
-        );
+    float final_rms = 0.0f, final_pk = 0.0f;
+    if (j->pcm && j->pcm_len > 0) {
+        pcm_chunk_rms_peak(j->pcm, j->pcm_len, &final_rms, &final_pk);
+        if (volly_pipeline_has_speech(j->pcm, j->pcm_len, 16000, &cfg)) {
+            raw = run_transcribe(
+                srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile, j->is_edit,
+                512, &cancel, on_pipeline_delta, &dctx
+            );
+        }
     }
 
     /* Join any background-chunked prefix with the final tail seamlessly */
@@ -571,6 +849,15 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
     srv->total_requests++;
     volly_mutex_unlock(&srv->mu);
 
+    if (!srv->hooks.transcribe_audio) {
+        double total_ms = (double)(volly_time_monotonic_us() - final_t0) / 1000.0;
+        double pk_db = (final_pk > 1e-6f) ? (20.0 * log10((double)final_pk)) : -90.0;
+        fprintf(stderr, "volly: net final done in %.0f ms (pcm=%.1fs, peak=%.1fdB, chars=%zu, action=%d)\n",
+                total_ms, (double)j->pcm_len / 16000.0, pk_db,
+                pres.final_text ? strlen(pres.final_text) : 0u, (int)pres.action);
+        fflush(stderr);
+    }
+
     volly_pipeline_result_clear(&pres);
     vwp_buf_clear(&frame);
     volly_config_clear(&cfg);
@@ -595,12 +882,17 @@ static void server_worker_main(void *arg) {
 /* ---------- Protocol Message Handlers (called on I/O thread) ---------- */
 
 static void close_client_slot(VollyServer *srv, int idx) {
+    char peer_copy[64] = "", dev_copy[64] = "";
+    bool was_ready = false;
     volly_mutex_lock(&srv->mu);
     ServerClient *c = &srv->clients[idx];
     if (!c->in_use) {
         volly_mutex_unlock(&srv->mu);
         return;
     }
+    was_ready = (c->state == CLI_STATE_READY);
+    volly_strlcpy(peer_copy, c->peer_ip, sizeof(peer_copy));
+    volly_strlcpy(dev_copy, c->device_name, sizeof(dev_copy));
     volly_mutex_lock(&c->send_mu);
     VollyTlsConn *tls = c->tls;
     c->tls = NULL;
@@ -608,13 +900,17 @@ static void close_client_slot(VollyServer *srv, int idx) {
     c->in_use = false;
     volly_mutex_unlock(&srv->mu);
 
+    if (was_ready && !srv->hooks.transcribe_audio) {
+        fprintf(stderr, "volly: net client disconnected (%s @ %s)\n", dev_copy, peer_copy);
+        fflush(stderr);
+    }
     if (tls) volly_tls_close(tls);
     volly_ws_reader_clear(&c->ws_rx);
     session_clear_all(&c->sess);
     volly_mutex_destroy(&c->send_mu);
 }
 
-static bool append_session_pcm(RemoteSession *s, const float *samples, size_t n, const VollyConfig *cfg) {
+static bool append_session_pcm(RemoteSession *s, const float *samples, size_t n) {
     if (!s || !samples || n == 0) return true;
     /* Cap at 10 minutes (9.6M floats = ~38 MB max per active session) */
     const size_t kMaxSamples = 16000u * 600u;
@@ -633,15 +929,43 @@ static bool append_session_pcm(RemoteSession *s, const float *samples, size_t n,
     memcpy(s->pcm + s->pcm_len, samples, n * sizeof(float));
     s->pcm_len += n;
 
-    /* Record 20 ms loudness sample into compact uint8 envelope for expressive PREVIEW */
-    double lvl = volly_pipeline_measure_level(samples, n, cfg);
-    uint8_t u = (uint8_t)VOLLY_CLAMP((int)lrint(lvl * 255.0), 0, 255);
-    if (s->env_len + 1 > s->env_cap) {
-        size_t ncap = s->env_cap ? s->env_cap * 2u : 256u;
-        uint8_t *nb = (uint8_t *)realloc(s->env_u8, ncap);
-        if (nb) { s->env_u8 = nb; s->env_cap = ncap; }
+    /* Update adaptive loudness floor/peak & speech-pause tracker for phrase-commit preview */
+    float rms = 0.0f, pk = 0.0f;
+    pcm_chunk_rms_peak(samples, n, &rms, &pk);
+    float rms_db = (rms > 1e-6f) ? (float)(20.0 * log10((double)rms)) : -90.0f;
+    float pk_db  = (pk  > 1e-6f) ? (float)(20.0 * log10((double)pk))  : -90.0f;
+    float eff_db = rms_db * 0.45f + pk_db * 0.55f;
+
+    if (eff_db > s->adaptive_peak_db) {
+        s->adaptive_peak_db = s->adaptive_peak_db * 0.35f + eff_db * 0.65f;
+    } else {
+        s->adaptive_peak_db = s->adaptive_peak_db * 0.996f + eff_db * 0.004f;
     }
-    if (s->env_len < s->env_cap) s->env_u8[s->env_len++] = u;
+    if (eff_db < s->adaptive_floor_db) {
+        s->adaptive_floor_db = s->adaptive_floor_db * 0.75f + eff_db * 0.25f;
+    } else if (eff_db < s->adaptive_floor_db + 8.0f) {
+        s->adaptive_floor_db = s->adaptive_floor_db * 0.97f + eff_db * 0.03f;
+    }
+    if (s->adaptive_floor_db < -62.0f) s->adaptive_floor_db = -62.0f;
+    if (s->adaptive_peak_db  < -30.0f) s->adaptive_peak_db  = -30.0f;
+
+    /* Detect active speech using adaptive threshold above noise floor */
+    float speech_thresh_db = s->adaptive_floor_db + 9.0f;
+    if (speech_thresh_db < -46.0f) speech_thresh_db = -46.0f;
+    if (speech_thresh_db > -28.0f) speech_thresh_db = -28.0f;
+    bool is_speech = (eff_db >= speech_thresh_db && pk >= 0.005f);
+
+    if (is_speech) {
+        s->preview_phrase_has_speech  = true;
+        s->preview_silence_samples    = 0;
+        s->preview_last_speech_sample = s->pcm_len;
+    } else if (s->preview_phrase_has_speech) {
+        s->preview_silence_samples += n;
+    } else {
+        /* Trim leading silence before first speech (keep 150 ms pre-roll) */
+        const size_t kPreRoll = 2400u;
+        if (s->pcm_len > kPreRoll) s->preview_phrase_start = s->pcm_len - kPreRoll;
+    }
     return true;
 }
 
@@ -709,6 +1033,11 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
         volly_strlcpy(cli->device_name, am.device_name[0] ? am.device_name : cli->peer_ip,
                       sizeof(cli->device_name));
         cli->state = CLI_STATE_READY;
+        if (!srv->hooks.transcribe_audio) {
+            fprintf(stderr, "volly: net client connected (%s @ %s, lang=%s)\n",
+                    cli->device_name, cli->peer_ip, cli->active_lang);
+            fflush(stderr);
+        }
         return true;
     }
 
@@ -759,7 +1088,12 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
             sm.edit_selection          = NULL;
             cli->sess.decoder          = dec;
             cli->sess.last_preview_us  = volly_time_monotonic_us();
+            fetch_host_config(srv, &cli->sess.sess_cfg);
+            cli->sess.has_sess_cfg     = true;
             atomic_store(&cli->sess.cancel, false);
+#if defined(VOLLY_HAS_MTMD) || defined(VOLLY_HAS_LLAMA)
+            volly_gemma_set_preempt_preview(false);
+#endif
             vwp_start_clear(&sm);
 
             if (vwp_encode_stage(&out, hdr.seq, VWP_STAGE_LISTENING, 0, "Listening")) {
@@ -774,41 +1108,65 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
             int nsamp = volly_audio_dec_frame(cli->sess.decoder, payload, plen, pcm_tmp, VOLLY_ARRAY_LEN(pcm_tmp));
             if (nsamp <= 0) break;
 
-            VollyConfig cfg;
-            fetch_host_config(srv, &cfg);
-            append_session_pcm(&cli->sess, pcm_tmp, (size_t)nsamp, &cfg);
+            /* ZERO disk I/O in hot 50 Hz audio loop — uses cached per-session config! */
+            append_session_pcm(&cli->sess, pcm_tmp, (size_t)nsamp);
 
-            /* Periodic live expressive preview (every ~600 ms when speech >= 0.8s and none inflight) */
+            /* Phrase-commit + rolling 6s live preview (mirrors Linux preview_gemma4.c!) */
+            const size_t kPhraseMinSamples   = 16000u * 50u / 100u; /* 0.50s */
+            const size_t kPhraseMinDelta     = 16000u * 35u / 100u; /* 0.35s new audio */
+            const size_t kPhraseMaxSamples   = 16000u * 6u;         /* 6.0s cap -> commit */
+            const size_t kPauseCommitSamples = 16000u * 75u / 100u; /* 0.75s breath pause -> commit */
+
+            size_t phrase_start = cli->sess.preview_phrase_start;
+            size_t phrase_len   = (cli->sess.pcm_len > phrase_start) ? (cli->sess.pcm_len - phrase_start) : 0u;
+            bool pause_commit   = cli->sess.preview_phrase_has_speech &&
+                                  phrase_len >= kPhraseMinSamples &&
+                                  cli->sess.preview_silence_samples >= kPauseCommitSamples;
+            bool cap_commit     = cli->sess.preview_phrase_has_speech &&
+                                  phrase_len >= kPhraseMaxSamples;
+            bool want_commit    = pause_commit || cap_commit;
+            bool has_new_speech = (cli->sess.preview_last_speech_sample > cli->sess.preview_last_inferred_speech);
+            bool enough_delta   = (cli->sess.pcm_len >= cli->sess.preview_last_inferred_len + kPhraseMinDelta);
+
             int64_t now_us = volly_time_monotonic_us();
-            int64_t interval_us = (int64_t)(cfg.preview_interval_ms > 250 ? cfg.preview_interval_ms : 600) * 1000;
+            int cfg_iv = cli->sess.has_sess_cfg ? cli->sess.sess_cfg.preview_interval_ms : 450;
+            int64_t interval_us = (int64_t)(cfg_iv >= 250 ? cfg_iv : 450) * 1000;
+
             if (cli->sess.preview_enabled &&
-                cli->sess.pcm_len >= 12800u && /* >= 0.8s */
-                (now_us - cli->sess.last_preview_us) >= interval_us &&
+                cli->sess.preview_phrase_has_speech &&
+                phrase_len >= kPhraseMinSamples &&
+                (want_commit || (has_new_speech && enough_delta && (now_us - cli->sess.last_preview_us) >= interval_us)) &&
                 !atomic_exchange(&cli->sess.preview_inflight, true)) {
-                cli->sess.last_preview_us = now_us;
-                /* Snapshot last <= 12 seconds for fast rolling preview */
-                size_t win = (cli->sess.pcm_len > 16000u * 12u) ? (16000u * 12u) : cli->sess.pcm_len;
-                size_t off = cli->sess.pcm_len - win;
+
+                cli->sess.last_preview_us              = now_us;
+                cli->sess.preview_last_inferred_len    = cli->sess.pcm_len;
+                cli->sess.preview_last_inferred_speech = cli->sess.preview_last_speech_sample;
+
+                size_t snap_len = (phrase_len > kPhraseMaxSamples) ? kPhraseMaxSamples : phrase_len;
+                size_t snap_off = phrase_start;
+                if (want_commit) {
+                    /* Advance active phrase window past this committed phrase immediately */
+                    cli->sess.preview_phrase_start      = cli->sess.pcm_len;
+                    cli->sess.preview_silence_samples   = 0;
+                    cli->sess.preview_phrase_has_speech = false;
+                }
+
                 ServerJob *pj = (ServerJob *)calloc(1, sizeof(*pj));
                 if (pj) {
-                    pj->kind        = JOB_PREVIEW;
-                    pj->conn_id     = cli->conn_id;
-                    pj->session_seq = cli->sess.session_seq;
-                    pj->cleanup_mode = cli->sess.cleanup_mode;
-                    pj->is_edit     = cli->sess.is_edit;
+                    pj->kind          = JOB_PREVIEW;
+                    pj->conn_id       = cli->conn_id;
+                    pj->session_seq   = cli->sess.session_seq;
+                    pj->cleanup_mode  = cli->sess.cleanup_mode;
+                    pj->is_edit       = cli->sess.is_edit;
+                    pj->commit_phrase = want_commit;
+                    pj->peak_db_ref   = cli->sess.adaptive_peak_db;
+                    pj->floor_db_ref  = cli->sess.adaptive_floor_db;
                     volly_strlcpy(pj->lang, cli->sess.lang, sizeof(pj->lang));
                     volly_strlcpy(pj->app_profile, cli->sess.app_profile, sizeof(pj->app_profile));
-                    pj->pcm = (float *)malloc(win * sizeof(float));
+                    pj->pcm = (float *)malloc(snap_len * sizeof(float));
                     if (pj->pcm) {
-                        memcpy(pj->pcm, cli->sess.pcm + off, win * sizeof(float));
-                        pj->pcm_len = win;
-                        if (cli->sess.env_len > 0) {
-                            pj->env_u8 = (uint8_t *)malloc(cli->sess.env_len);
-                            if (pj->env_u8) {
-                                memcpy(pj->env_u8, cli->sess.env_u8, cli->sess.env_len);
-                                pj->env_len = cli->sess.env_len;
-                            }
-                        }
+                        memcpy(pj->pcm, cli->sess.pcm + snap_off, snap_len * sizeof(float));
+                        pj->pcm_len = snap_len;
                         job_enqueue(srv, pj);
                     } else {
                         job_free(pj);
@@ -818,12 +1176,14 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
                     atomic_store(&cli->sess.preview_inflight, false);
                 }
             }
-            volly_config_clear(&cfg);
             break;
         }
 
         case VWP_MSG_STOP: {
             if (!cli->sess.active) break;
+#if defined(VOLLY_HAS_MTMD) || defined(VOLLY_HAS_LLAMA)
+            volly_gemma_set_preempt_preview(true); /* Abort any inflight preview in < 8 ms! */
+#endif
             ServerJob *fj = (ServerJob *)calloc(1, sizeof(*fj));
             if (fj) {
                 fj->kind             = JOB_FINAL;
@@ -865,6 +1225,9 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
 
         case VWP_MSG_CANCEL: {
             atomic_store(&cli->sess.cancel, true);
+#if defined(VOLLY_HAS_MTMD) || defined(VOLLY_HAS_LLAMA)
+            volly_gemma_set_preempt_preview(true);
+#endif
             session_clear_all(&cli->sess);
             if (vwp_encode_stage(&out, hdr.seq, VWP_STAGE_IDLE, 0, "Cancelled")) {
                 client_send_vwp_direct(cli, &out);

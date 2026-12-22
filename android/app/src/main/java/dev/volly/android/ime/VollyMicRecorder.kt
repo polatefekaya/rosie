@@ -13,13 +13,19 @@ import kotlin.math.sqrt
 
 /**
  * Low-latency 16 kHz mono 20 ms AudioRecord capture thread.
- * Drives both the 60-120 Hz HUD spring waveform and VWP1 binary streaming.
+ *
+ * Uses an adaptive floor/peak dB envelope so quieter Android VOICE_RECOGNITION
+ * mics drive the HUD waveform cleanly without clipping or going flat, and never
+ * posts onto the UI Handler (the HUD samples the lock-free volatile level on VSync).
  */
 class VollyMicRecorder(
     private val onAudioChunk: (samples: ShortArray, count: Int, level01: Float) -> Unit,
 ) {
     @Volatile private var running = false
     private var thread: Thread? = null
+
+    private var adaptiveFloorDb = -52.0
+    private var adaptivePeakDb = -16.0
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
@@ -47,6 +53,8 @@ class VollyMicRecorder(
             return false
         }
 
+        adaptiveFloorDb = -52.0
+        adaptivePeakDb = -16.0
         running = true
         thread = Thread({
             val buf = ShortArray(VollyAudioEncoder.FRAME_SAMPLES)
@@ -93,12 +101,29 @@ class VollyMicRecorder(
             if (a > peak) peak = a
         }
         val rms = sqrt(sumSq / n.toDouble())
-        val db = if (rms > 1e-6) 20.0 * log10(rms) else -90.0
-        val gateDb = -38.0
-        val ceilDb = -8.0
-        if (db <= gateDb) return 0f
-        val dbNorm = ((db - gateDb) / (ceilDb - gateDb)).coerceIn(0.0, 1.0)
-        val ampNorm = (peak * 3.2).pow(0.72).coerceIn(0.0, 1.0)
-        return max(dbNorm, ampNorm * 0.85).toFloat().coerceIn(0f, 1f)
+        val rmsDb = if (rms > 1e-6) 20.0 * log10(rms) else -90.0
+        val peakDb = if (peak > 1e-6) 20.0 * log10(peak) else -90.0
+        val effDb = rmsDb * 0.50 + peakDb * 0.50
+
+        // Fast-attack, slow-release adaptive dynamic range for any phone mic gain
+        adaptivePeakDb = if (effDb > adaptivePeakDb) {
+            adaptivePeakDb * 0.40 + effDb * 0.60
+        } else {
+            adaptivePeakDb * 0.992 + effDb * 0.008
+        }.coerceIn(-30.0, -4.0)
+
+        adaptiveFloorDb = if (effDb < adaptiveFloorDb) {
+            adaptiveFloorDb * 0.75 + effDb * 0.25
+        } else if (effDb < adaptiveFloorDb + 6.0) {
+            adaptiveFloorDb * 0.96 + effDb * 0.04
+        } else {
+            adaptiveFloorDb
+        }.coerceIn(-62.0, -34.0)
+
+        val gateDb = (adaptiveFloorDb + 5.0).coerceAtMost(adaptivePeakDb - 14.0)
+        if (effDb <= gateDb || peak < 0.004) return 0f
+        val span = max(14.0, adaptivePeakDb - gateDb)
+        val norm = ((effDb - gateDb) / span).coerceIn(0.0, 1.0)
+        return norm.pow(0.75).toFloat().coerceIn(0f, 1f)
     }
 }

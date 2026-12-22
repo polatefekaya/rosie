@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.RectF
@@ -15,7 +16,6 @@ import android.view.MotionEvent
 import android.view.View
 import dev.volly.android.net.VwpProtocol
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.ln1p
 import kotlin.math.max
 import kotlin.math.min
@@ -23,11 +23,14 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * Smoked-Obsidian Volly Voice HUD rendered natively at display refresh rate (60-120 Hz):
- *  - Top 3-color ambient bezel glow (Gemini blue for EN, Crimson for TR, Gold-Rose for Voice Edit)
- *  - Top Live Expressive Caption Bar (per-word loudness scaling + streaming delta handoff)
- *  - Center reactive glass pill with 26-bar critically-damped spring waveform or polishing ribbon
- *  - Zero redraw / 0% CPU when idle and settled!
+ * Locked 60/120 Hz Smoked-Obsidian Volly Voice HUD (zero per-frame shader allocations).
+ *
+ * Parity with Linux Volly (`src/caption.c` + `src/render.c`):
+ *  - Pre-cached ambient glow & gradient shaders animated via Shader.setLocalMatrix (0 allocs/frame)
+ *  - Fixed-geometry frosted pill (zero horizontal jitter) with critically-damped 26-bar waveform
+ *  - Overdamped Kinetic Caption Engine: per-word alpha/rise/pop/x/y springs + LCP word persistence
+ *    + 2-line centered word wrap + expressive loudness typography + live punctuation
+ *  - 0.0% idle CPU: automatically halts Choreographer ticks once all springs settle
  */
 class VollyHudView(context: Context) : View(context) {
 
@@ -42,49 +45,130 @@ class VollyHudView(context: Context) : View(context) {
     private fun spPx(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v, resources.displayMetrics)
 
+    // --- State ---
     private var mode: Mode = Mode.IDLE
     private var editMode: Boolean = false
     private var connected: Boolean = false
     private var activeLang: String = "en"
     private var stageText: String = "Polishing"
     private var statusHint: String = "Tap to speak"
-    private var rttLabel: String = ""
     private var recordStartMs: Long = 0L
 
-    private var previewWords: List<VwpProtocol.PreviewWord> = emptyList()
-    private var committedCount: Int = 0
-    private var streamText: String = ""
+    // Lock-free audio level written by VollyMicRecorder thread & sampled smoothly on VSync
+    @Volatile private var latestMicLevel: Float = 0f
 
+    // --- Overdamped Waveform Physics (zeta >= 1.0 -> zero bounce / zero jitter!) ---
     private val barCount = 26
     private val rawLevels = FloatArray(barCount)
     private val barVals = FloatArray(barCount) { 0.08f }
     private val barVels = FloatArray(barCount)
-    private var volVal = 0f
-    private var volVel = 0f
-    private var glowAlpha = 0.25f
+    private val barEnv = FloatArray(barCount) { i ->
+        sin(Math.PI * i.toDouble() / (barCount - 1).toDouble()).toFloat().pow(0.45f)
+    }
+    private var smoothVol = 0f
+    private var barScrollAccum = 0f
+    private var glowAlpha = 0.24f
     private var animTime = 0f
     private var lastFrameMs = 0L
     private var animating = false
 
+    // --- Kinetic Caption Engine (mirrors Linux src/caption.c!) ---
+    private class Spring(
+        var value: Float,
+        val stiffness: Float,
+        val damping: Float,
+    ) {
+        var vel: Float = 0f
+
+        fun step(target: Float, dt: Float): Boolean {
+            val acc = stiffness * (target - value) - damping * vel
+            vel += acc * dt
+            value += vel * dt
+            if (abs(target - value) < 0.002f && abs(vel) < 0.01f) {
+                value = target
+                vel = 0f
+                return false
+            }
+            return true
+        }
+
+        fun snap(v: Float) {
+            value = v
+            vel = 0f
+        }
+    }
+
+    private class KineticWord(
+        var text: String,
+        val norm: String,
+        var loudness: Float,
+        var committed: Boolean,
+        var textSizePx: Float,
+        var bold: Boolean,
+        var measuredW: Float,
+    ) {
+        // Overdamped springs (c >= 2*sqrt(k)) -> buttery glide, zero overshoot, zero teleporting!
+        val alpha = Spring(0f, 260f, 34f)
+        val yOff = Spring(7f, 260f, 34f)
+        val pop = Spring(0.88f, 280f, 35f)
+        val xPos = Spring(0f, 240f, 33f)
+        val yPos = Spring(0f, 240f, 33f)
+        var targetX = 0f
+        var targetY = 0f
+        var posInit = false
+        var visible = true
+    }
+
+    private val kineticWords = ArrayList<KineticWord>(28)
+    private var streamText: String = ""
+    private var layoutDirty: Boolean = false
+
+    // --- Reusable Paints, Geometry & Pre-Cached Shaders (ZERO per-frame allocs!) ---
     private val pillRect = RectF()
+    private val scrimRect = RectF()
+    private val shaderMatrix = Matrix()
+    private var topGlowShader: RadialGradient? = null
+    private var pillHaloShader: RadialGradient? = null
+    private var waveBarShader: LinearGradient? = null
+    private var cachedPalKey: Int = -1
+    private var cachedW: Int = 0
+    private var cachedH: Int = 0
+    private var cachedPal: IntArray = intArrayOf(
+        Color.rgb(56, 189, 248),
+        Color.rgb(99, 102, 241),
+        Color.rgb(192, 132, 252),
+    )
+    private var lastTimerSec: Long = -1L
+    private var cachedTimerText: String = "0:00"
+
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.0f * dp
+        color = Color.argb(26, 255, 255, 255)
+    }
+    private val topGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private val boldTypeface = Typeface.create("sans-serif", Typeface.BOLD)
     private val medTypeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-    private val regTypeface = Typeface.create("sans-serif", Typeface.NORMAL)
 
-    private fun paletteColors(): IntArray = when {
-        editMode -> intArrayOf(
+    private fun paletteKey(): Int = when {
+        editMode -> 2
+        activeLang.equals("tr", ignoreCase = true) -> 1
+        else -> 0
+    }
+
+    private fun paletteColors(): IntArray = when (paletteKey()) {
+        2 -> intArrayOf(
             Color.rgb(245, 158, 11),
             Color.rgb(244, 114, 182),
             Color.rgb(251, 191, 36),
         )
-        activeLang.equals("tr", ignoreCase = true) -> intArrayOf(
+        1 -> intArrayOf(
             Color.rgb(232, 30, 52),
             Color.rgb(255, 77, 90),
             Color.rgb(255, 133, 144),
@@ -96,9 +180,69 @@ class VollyHudView(context: Context) : View(context) {
         )
     }
 
+    private fun ensureShaders(w: Float, h: Float) {
+        val pk = paletteKey()
+        val iw = w.toInt()
+        val ih = h.toInt()
+        if (pk == cachedPalKey && iw == cachedW && ih == cachedH && topGlowShader != null) return
+        cachedPalKey = pk
+        cachedW = iw
+        cachedH = ih
+
+        // Fixed pill geometry (never resizes horizontally -> ZERO jiggle!)
+        val pillW = min(w - 36f * dp, 268f * dp)
+        val pillH = 52f * dp
+        val pillCy = h - 34f * dp
+        pillRect.set((w - pillW) * 0.5f, pillCy - pillH * 0.5f, (w + pillW) * 0.5f, pillCy + pillH * 0.5f)
+        scrimRect.set(
+            pillRect.centerX() - 48f * dp,
+            pillRect.centerY() - 13f * dp,
+            pillRect.centerX() + 48f * dp,
+            pillRect.centerY() + 13f * dp,
+        )
+
+        val pal = paletteColors()
+        cachedPal = pal
+        val glowR = max(64f, w * 0.58f)
+        topGlowShader = RadialGradient(
+            w * 0.5f,
+            -14f * dp,
+            glowR,
+            intArrayOf(
+                Color.argb(135, Color.red(pal[1]), Color.green(pal[1]), Color.blue(pal[1])),
+                Color.argb(58, Color.red(pal[0]), Color.green(pal[0]), Color.blue(pal[0])),
+                Color.TRANSPARENT,
+            ),
+            floatArrayOf(0f, 0.48f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        topGlowPaint.shader = topGlowShader
+
+        pillHaloShader = RadialGradient(
+            w * 0.5f,
+            pillCy + 4f * dp,
+            max(48f, pillW * 0.60f),
+            intArrayOf(
+                Color.argb(115, Color.red(pal[0]), Color.green(pal[0]), Color.blue(pal[0])),
+                Color.TRANSPARENT,
+            ),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        haloPaint.shader = pillHaloShader
+
+        val waveLeft = pillRect.left + 66f * dp
+        val waveRight = pillRect.right - 20f * dp
+        waveBarShader = LinearGradient(
+            waveLeft, pillRect.top, waveRight, pillRect.bottom,
+            pal, null, Shader.TileMode.CLAMP,
+        )
+        barPaint.shader = waveBarShader
+        layoutDirty = true
+    }
+
     fun setConnectionState(isConnected: Boolean, rttMs: Double, err: String?) {
         connected = isConnected
-        rttLabel = if (isConnected && rttMs > 0.0) String.format("%.0f ms", rttMs) else ""
         statusHint = when {
             !isConnected && !err.isNullOrBlank() -> err
             !isConnected -> "Connecting..."
@@ -110,61 +254,215 @@ class VollyHudView(context: Context) : View(context) {
     }
 
     fun setLanguage(lang: String) {
-        activeLang = lang
-        invalidate()
+        if (activeLang != lang) {
+            activeLang = lang
+            cachedPalKey = -1
+            invalidate()
+        }
     }
 
     fun setMode(newMode: Mode, isEdit: Boolean = false, stage: String = "Polishing") {
+        val palChanged = (editMode != isEdit)
         mode = newMode
         editMode = isEdit
         stageText = stage
-        if (newMode == Mode.RECORDING) {
-            recordStartMs = SystemClock.elapsedRealtime()
-            previewWords = emptyList()
-            streamText = ""
-            rawLevels.fill(0f)
-            startAnim()
-        } else if (newMode == Mode.PROCESSING) {
-            startAnim()
-        } else {
-            previewWords = emptyList()
-            streamText = ""
-            statusHint = when {
-                !connected -> "Connecting..."
-                holdToTalk -> "Hold to speak"
-                else -> "Tap to speak"
+        if (palChanged) cachedPalKey = -1
+
+        when (newMode) {
+            Mode.RECORDING -> {
+                recordStartMs = SystemClock.elapsedRealtime()
+                kineticWords.clear()
+                streamText = ""
+                latestMicLevel = 0f
+                smoothVol = 0f
+                barScrollAccum = 0f
+                rawLevels.fill(0f)
+                startAnim()
             }
-            startAnim() // smooth settle back to idle
+            Mode.PROCESSING -> {
+                latestMicLevel = 0f
+                startAnim()
+            }
+            Mode.IDLE -> {
+                latestMicLevel = 0f
+                kineticWords.clear()
+                streamText = ""
+                statusHint = when {
+                    !connected -> "Connecting..."
+                    holdToTalk -> "Hold to speak"
+                    else -> "Tap to speak"
+                }
+                startAnim()
+            }
         }
         invalidate()
     }
 
     fun setEditReady(hasSelection: Boolean) {
         if (mode == Mode.IDLE) {
-            editMode = hasSelection
+            if (editMode != hasSelection) {
+                editMode = hasSelection
+                cachedPalKey = -1
+            }
             if (connected) {
-                statusHint = if (hasSelection) "Voice Edit selection" else if (holdToTalk) "Hold to speak" else "Tap to speak"
+                statusHint = if (hasSelection) "Voice Edit selection"
+                else if (holdToTalk) "Hold to speak"
+                else "Tap to speak"
             }
             invalidate()
         }
     }
 
-    fun pushAudioLevel(level01: Float) {
-        System.arraycopy(rawLevels, 1, rawLevels, 0, barCount - 1)
-        rawLevels[barCount - 1] = level01.coerceIn(0f, 1f)
-        startAnim()
+    /** Called lock-free from the audio capture thread — ZERO Handler spam! */
+    fun updateLiveLevel(level01: Float) {
+        latestMicLevel = level01.coerceIn(0f, 1f)
     }
 
     fun setPreview(msg: VwpProtocol.PreviewMsg) {
-        previewWords = msg.words
-        committedCount = msg.committedWords
+        if (mode != Mode.RECORDING) return
         streamText = ""
-        invalidate()
+        val incoming = if (msg.words.size > 24) msg.words.takeLast(24) else msg.words
+        val baseOffset = msg.words.size - incoming.size
+        if (incoming.isEmpty()) return
+
+        // 1. Preserve surviving words even when leading words scroll off (exact Linux caption.c LCP!)
+        val firstNorm = normalizeKey(incoming[0].text)
+        if (kineticWords.isNotEmpty()) {
+            var shift = 0
+            for (s in kineticWords.indices) {
+                if (kineticWords[s].norm == firstNorm) {
+                    shift = s
+                    break
+                }
+            }
+            if (shift > 0) {
+                kineticWords.subList(0, shift).clear()
+            }
+        }
+
+        // 2. Keep longest common prefix in-place so surviving words NEVER re-pop or flicker!
+        var lcp = 0
+        val lim = min(kineticWords.size, incoming.size)
+        while (lcp < lim) {
+            val kw = kineticWords[lcp]
+            val iw = incoming[lcp]
+            val nk = normalizeKey(iw.text)
+            if (kw.norm != nk) break
+            kw.committed = (baseOffset + lcp) < msg.committedWords
+            if (kw.text != iw.text) {
+                kw.text = iw.text
+                kw.measuredW = measureWordWidth(kw.text, kw.textSizePx, kw.bold)
+            }
+            lcp++
+        }
+
+        // 3. Replace unstable suffix with freshly sprung words
+        if (kineticWords.size > lcp) {
+            kineticWords.subList(lcp, kineticWords.size).clear()
+        }
+        for (i in lcp until incoming.size) {
+            val iw = incoming[i]
+            val u = iw.loudness.toDouble().coerceIn(0.0, 1.0)
+            val shaped = 0.55 * (ln1p(2.5 * u) / ln1p(2.5)) + 0.45 * u.pow(1.35)
+            val px = spPx((13.0 + 9.5 * shaped).toFloat())
+            val bold = u >= 0.52
+            val w = measureWordWidth(iw.text, px, bold)
+            kineticWords.add(
+                KineticWord(
+                    text = iw.text,
+                    norm = normalizeKey(iw.text),
+                    loudness = iw.loudness,
+                    committed = (baseOffset + i) < msg.committedWords,
+                    textSizePx = px,
+                    bold = bold,
+                    measuredW = w,
+                )
+            )
+        }
+
+        layoutDirty = true
+        startAnim()
     }
 
     fun setStreamDelta(text: String) {
         streamText = text
         invalidate()
+    }
+
+    private fun normalizeKey(s: String): String {
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            if (ch.isLetterOrDigit()) sb.append(ch.lowercaseChar())
+        }
+        return sb.toString()
+    }
+
+    private fun measureWordWidth(text: String, sizePx: Float, bold: Boolean): Float {
+        textPaint.textSize = sizePx
+        textPaint.typeface = if (bold) boldTypeface else medTypeface
+        return textPaint.measureText(text)
+    }
+
+    /** Multi-line centered word layout (up to 2 crisp lines above the pill, never clipping!). */
+    private fun layoutKineticWords(w: Float) {
+        layoutDirty = false
+        if (kineticWords.isEmpty() || w <= 0f) return
+
+        val padX = 18f * dp
+        val maxW = max(80f, w - padX * 2f)
+        val spaceW = 5.5f * dp
+
+        // Greedy wrap into lines, then show the most recent 2 lines smoothly
+        val lines = ArrayList<ArrayList<KineticWord>>(4)
+        var curLine = ArrayList<KineticWord>(8)
+        var curW = 0f
+
+        for (kw in kineticWords) {
+            kw.visible = false
+            val addW = if (curLine.isEmpty()) kw.measuredW else (spaceW + kw.measuredW)
+            if (curLine.isNotEmpty() && curW + addW > maxW) {
+                lines.add(curLine)
+                curLine = ArrayList(8)
+                curLine.add(kw)
+                curW = kw.measuredW
+            } else {
+                curLine.add(kw)
+                curW += addW
+            }
+        }
+        if (curLine.isNotEmpty()) lines.add(curLine)
+
+        val shown = if (lines.size > 2) lines.subList(lines.size - 2, lines.size) else lines
+        val captionTop = 10f * dp
+        val captionBottom = pillRect.top - 12f * dp
+        val captionCenterY = (captionTop + captionBottom) * 0.5f
+        val lineStep = 26f * dp
+        val firstBaseline = if (shown.size == 1) {
+            captionCenterY + 6f * dp
+        } else {
+            captionCenterY - lineStep * 0.5f + 7f * dp
+        }
+
+        for (li in shown.indices) {
+            val line = shown[li]
+            var lineW = 0f
+            for (i in line.indices) {
+                lineW += line[i].measuredW + if (i > 0) spaceW else 0f
+            }
+            var x = (w - lineW) * 0.5f
+            val y = firstBaseline + li * lineStep
+            for (kw in line) {
+                kw.visible = true
+                kw.targetX = x
+                kw.targetY = y
+                if (!kw.posInit) {
+                    kw.xPos.snap(x)
+                    kw.yPos.snap(y)
+                    kw.posInit = true
+                }
+                x += kw.measuredW + spaceW
+            }
+        }
     }
 
     private fun startAnim() {
@@ -175,16 +473,16 @@ class VollyHudView(context: Context) : View(context) {
         }
     }
 
-    private fun stepSpring(v: Float, vel: Float, target: Float, k: Float, c: Float, dt: Float): Pair<Float, Float> {
-        val acc = k * (target - v) - c * vel
-        val nv = vel + acc * dt
-        val nx = v + nv * dt
-        return nx to nv
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        cachedW = 0
+        cachedH = 0
+        layoutDirty = true
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val inPill = pillRect.contains(event.x, event.y) ||
-            (event.y > height * 0.35f && event.y < height * 0.98f)
+            (event.y > height * 0.42f && event.y < height * 0.98f)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (inPill) {
@@ -213,93 +511,86 @@ class VollyHudView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        ensureShaders(w, h)
+        if (layoutDirty) layoutKineticWords(w)
+
         val now = SystemClock.elapsedRealtime()
-        val dt = if (lastFrameMs > 0L) ((now - lastFrameMs) / 1000f).coerceIn(0.001f, 0.05f) else 0.016f
+        val dt = if (lastFrameMs > 0L) ((now - lastFrameMs) / 1000f).coerceIn(0.001f, 0.033f) else 0.016f
         lastFrameMs = now
         animTime += dt
 
-        val pal = paletteColors()
+        // 1. Sample lock-free mic level on VSync & shift waveform smoothly at steady 30 Hz cadence
+        val targetVol = if (mode == Mode.RECORDING) latestMicLevel else 0f
+        smoothVol += (targetVol - smoothVol) * min(1f, dt * 16f)
+        if (mode == Mode.RECORDING) {
+            barScrollAccum += dt
+            while (barScrollAccum >= 0.033f) {
+                barScrollAccum -= 0.033f
+                System.arraycopy(rawLevels, 1, rawLevels, 0, barCount - 1)
+                rawLevels[barCount - 1] = smoothVol
+            }
+        }
 
-        // Step physics springs
-        val targetVol = if (mode == Mode.RECORDING) rawLevels[barCount - 1] else 0f
-        val (nv, nvel) = stepSpring(volVal, volVel, targetVol, 250f, 21f, dt)
-        volVal = nv.coerceIn(0f, 1f)
-        volVel = nvel
-
-        var maxMotion = abs(volVel)
+        // Critically/overdamped bar springs (k=220, c=30 -> zeta=1.01, zero bounce!)
+        var anyMoving = false
         for (i in 0 until barCount) {
-            val target = if (mode == Mode.RECORDING) max(0.08f, rawLevels[i]) else 0.08f
-            val (bx, bv) = stepSpring(barVals[i], barVels[i], target, 320f, 22f, dt)
-            barVals[i] = bx.coerceIn(0.06f, 1f)
-            barVels[i] = bv
-            maxMotion = max(maxMotion, abs(bv))
+            val tgt = if (mode == Mode.RECORDING) max(0.08f, rawLevels[i]) else 0.08f
+            val acc = 220f * (tgt - barVals[i]) - 30f * barVels[i]
+            barVels[i] += acc * dt
+            barVals[i] = (barVals[i] + barVels[i] * dt).coerceIn(0.06f, 1f)
+            if (abs(barVels[i]) > 0.01f || abs(tgt - barVals[i]) > 0.005f) anyMoving = true
+        }
+
+        // Step kinetic caption word springs
+        for (kw in kineticWords) {
+            if (!kw.visible) continue
+            if (kw.alpha.step(1f, dt)) anyMoving = true
+            if (kw.yOff.step(0f, dt)) anyMoving = true
+            if (kw.pop.step(1f, dt)) anyMoving = true
+            if (kw.xPos.step(kw.targetX, dt)) anyMoving = true
+            if (kw.yPos.step(kw.targetY, dt)) anyMoving = true
         }
 
         val targetGlow = when (mode) {
-            Mode.RECORDING -> 0.85f + 0.15f * volVal
-            Mode.PROCESSING -> 0.78f
-            Mode.IDLE -> if (editMode) 0.45f else 0.24f
+            Mode.RECORDING -> 0.80f + 0.20f * smoothVol
+            Mode.PROCESSING -> 0.76f
+            Mode.IDLE -> if (editMode) 0.45f else 0.22f
         }
-        glowAlpha += (targetGlow - glowAlpha) * min(1f, dt * 8f)
+        glowAlpha += (targetGlow - glowAlpha) * min(1f, dt * 7f)
+        if (abs(targetGlow - glowAlpha) > 0.008f) anyMoving = true
 
-        // 1. Top bezel 3-color ambient glow (matches Linux/Windows Volly HUD!)
-        val glowR = w * 0.56f
-        val glowCx = w * 0.5f + sin(animTime * 1.4f) * (w * 0.06f)
-        val glowColor = pal[1]
-        val alphaInt = (glowAlpha * 115f).toInt().coerceIn(0, 180)
-        glowPaint.shader = RadialGradient(
-            glowCx, -12f * dp, glowR,
-            intArrayOf(
-                Color.argb(alphaInt, Color.red(glowColor), Color.green(glowColor), Color.blue(glowColor)),
-                Color.argb((alphaInt * 0.45f).toInt(), Color.red(pal[0]), Color.green(pal[0]), Color.blue(pal[0])),
-                Color.TRANSPARENT,
-            ),
-            floatArrayOf(0f, 0.45f, 1f),
-            Shader.TileMode.CLAMP,
+        // 2. Top bezel ambient glow (zero shader allocations — uses cached shader + local matrix!)
+        val driftX = sin(animTime * 1.15f) * (w * 0.05f)
+        shaderMatrix.setTranslate(driftX, 0f)
+        topGlowShader?.setLocalMatrix(shaderMatrix)
+        topGlowPaint.alpha = (glowAlpha * 255f).toInt().coerceIn(0, 255)
+        canvas.drawRect(0f, 0f, w, h, topGlowPaint)
+
+        // 3. Kinetic Live Expressive Caption Bar (above the pill)
+        drawKineticCaptions(canvas, w)
+
+        // 4. Center Smoked-Obsidian Pill (fixed geometry -> zero jiggle!)
+        haloPaint.alpha = (glowAlpha * 220f).toInt().coerceIn(0, 255)
+        canvas.drawOval(
+            pillRect.left - 18f * dp,
+            pillRect.top - 10f * dp,
+            pillRect.right + 18f * dp,
+            pillRect.bottom + 14f * dp,
+            haloPaint,
         )
-        canvas.drawRect(0f, 0f, w, h, glowPaint)
 
-        // 2. Top Live Expressive Caption Bar (shows real-time preview OR streaming delta!)
-        drawCaptionStrip(canvas, w, pal)
-
-        // 3. Center Frosted Smoked-Obsidian Glass Pill
-        val basePillW = min(w - 36f * dp, if (mode == Mode.RECORDING) 288f * dp + 18f * dp * volVal else 264f * dp)
-        val pillH = 54f * dp
-        val pillCy = h - 38f * dp
-        pillRect.set((w - basePillW) * 0.5f, pillCy - pillH * 0.5f, (w + basePillW) * 0.5f, pillCy + pillH * 0.5f)
-        val radius = pillH * 0.5f
-
-        // Soft under-pill ambient halo
-        glowPaint.shader = RadialGradient(
-            w * 0.5f, pillCy + 4f * dp, basePillW * 0.62f,
-            intArrayOf(
-                Color.argb((glowAlpha * 95f).toInt().coerceIn(0, 140), Color.red(pal[0]), Color.green(pal[0]), Color.blue(pal[0])),
-                Color.TRANSPARENT,
-            ),
-            floatArrayOf(0f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        canvas.drawOval(pillRect.left - 18f * dp, pillRect.top - 10f * dp, pillRect.right + 18f * dp, pillRect.bottom + 14f * dp, glowPaint)
-
-        // Smoked obsidian fill
-        pillPaint.shader = null
+        val radius = pillRect.height() * 0.5f
         pillPaint.color = Color.argb(238, 13, 17, 24)
         canvas.drawRoundRect(pillRect, radius, radius, pillPaint)
-
-        // Subtle smoked-glass hairline (let the ambient glow carry the pill, like Linux Volly!)
-        strokePaint.strokeWidth = 1.0f * dp
-        strokePaint.shader = null
-        strokePaint.color = Color.argb(26, 255, 255, 255)
         canvas.drawRoundRect(pillRect, radius, radius, strokePaint)
 
         when (mode) {
-            Mode.IDLE -> drawIdlePill(canvas, pillRect, pal)
-            Mode.RECORDING -> drawRecordingPill(canvas, pillRect, pal, now)
-            Mode.PROCESSING -> drawProcessingPill(canvas, pillRect, pal)
+            Mode.IDLE -> drawIdlePill(canvas, pillRect)
+            Mode.RECORDING -> drawRecordingPill(canvas, pillRect, now)
+            Mode.PROCESSING -> drawProcessingPill(canvas, pillRect)
         }
 
-        // Keep ticking only while active or settling (0.0% idle CPU!)
-        val keepRunning = (mode != Mode.IDLE) || maxMotion > 0.015f || abs(targetGlow - glowAlpha) > 0.01f
+        val keepRunning = (mode != Mode.IDLE) || anyMoving
         if (keepRunning) {
             postInvalidateOnAnimation()
         } else {
@@ -307,12 +598,10 @@ class VollyHudView(context: Context) : View(context) {
         }
     }
 
-    private fun drawCaptionStrip(canvas: Canvas, w: Float, pal: IntArray) {
-        val cy = 34f * dp
-        val padX = 18f * dp
-        val maxW = w - padX * 2f
-
+    private fun drawKineticCaptions(canvas: Canvas, w: Float) {
         if (streamText.isNotBlank()) {
+            val padX = 18f * dp
+            val maxW = max(80f, w - padX * 2f)
             textPaint.typeface = medTypeface
             textPaint.textSize = spPx(15.5f)
             textPaint.color = Color.argb(245, 242, 247, 255)
@@ -321,67 +610,48 @@ class VollyHudView(context: Context) : View(context) {
             while (disp.length > 10 && textPaint.measureText(disp) > maxW) {
                 disp = "…" + disp.substring(disp.length - (disp.length * 0.85f).toInt())
             }
-            canvas.drawText(disp, w * 0.5f, cy + 5f * dp, textPaint)
+            val cy = (10f * dp + pillRect.top - 12f * dp) * 0.5f + 5f * dp
+            canvas.drawText(disp, w * 0.5f, cy, textPaint)
             return
         }
 
-        if (previewWords.isEmpty()) return
+        if (kineticWords.isEmpty()) return
 
-        // Expressive per-word loudness typography (matches desktop volly_expressive_px!)
-        val tail = if (previewWords.size > 10) previewWords.takeLast(10) else previewWords
-        val spaceW = 6f * dp
-        val widths = FloatArray(tail.size)
-        val sizes = FloatArray(tail.size)
-        var totalW = 0f
-
-        for (i in tail.indices) {
-            val u = tail[i].loudness.toDouble().coerceIn(0.0, 1.0)
-            val shaped = 0.55 * (ln1p(2.5 * u) / ln1p(2.5)) + 0.45 * u.pow(1.35)
-            val px = spPx((13.5 + 10.0 * shaped).toFloat())
-            sizes[i] = px
-            textPaint.textSize = px
-            textPaint.typeface = if (u >= 0.55) boldTypeface else medTypeface
-            widths[i] = textPaint.measureText(tail[i].text)
-            totalW += widths[i] + if (i > 0) spaceW else 0f
-        }
-
-        // Trim oldest words if wider than screen so the latest spoken words stay crisp & centered!
-        var startIdx = 0
-        while (startIdx < tail.size - 1 && totalW > maxW) {
-            totalW -= widths[startIdx] + spaceW
-            startIdx++
-        }
-
-        var x = (w - totalW) * 0.5f
-        val baseline = cy + 7f * dp
+        val pal = cachedPal
+        val activeR = Color.red(pal[2]) / 2 + 127
+        val activeG = Color.green(pal[2]) / 2 + 127
+        val activeB = Color.blue(pal[2]) / 2 + 127
         textPaint.textAlign = Paint.Align.LEFT
-        val baseOffset = previewWords.size - tail.size
-        for (i in startIdx until tail.size) {
-            val word = tail[i]
-            val committed = (baseOffset + i) < committedCount
-            textPaint.textSize = sizes[i]
-            textPaint.typeface = if (word.loudness >= 0.55f) boldTypeface else medTypeface
-            textPaint.color = if (committed) {
-                Color.argb(245, 244, 248, 255)
+
+        for (kw in kineticWords) {
+            if (!kw.visible) continue
+            val a = (kw.alpha.value.coerceIn(0f, 1f) * if (kw.committed) 246f else 222f).toInt()
+            if (a <= 2) continue
+
+            val scale = kw.pop.value.coerceIn(0.75f, 1.05f)
+            val drawX = kw.xPos.value
+            val drawY = kw.yPos.value + kw.yOff.value * dp
+
+            textPaint.textSize = kw.textSizePx * scale
+            textPaint.typeface = if (kw.bold) boldTypeface else medTypeface
+            textPaint.color = if (kw.committed) {
+                Color.argb(a, 244, 248, 255)
             } else {
-                Color.argb(210, Color.red(pal[2]) / 2 + 127, Color.green(pal[2]) / 2 + 127, Color.blue(pal[2]) / 2 + 127)
+                Color.argb(a, activeR, activeG, activeB)
             }
-            canvas.drawText(word.text, x, baseline, textPaint)
-            x += widths[i] + spaceW
+            canvas.drawText(kw.text, drawX, drawY, textPaint)
         }
     }
 
-    private fun drawIdlePill(canvas: Canvas, r: RectF, pal: IntArray) {
-        // Status dot
+    private fun drawIdlePill(canvas: Canvas, r: RectF) {
+        val pal = cachedPal
         dotPaint.color = when {
             connected && editMode -> pal[0]
             connected -> Color.rgb(52, 211, 153)
             else -> Color.rgb(245, 158, 11)
         }
-        val dotX = r.left + 26f * dp
-        canvas.drawCircle(dotX, r.centerY(), 4.5f * dp, dotPaint)
+        canvas.drawCircle(r.left + 26f * dp, r.centerY(), 4.5f * dp, dotPaint)
 
-        // Prompt label
         textPaint.typeface = medTypeface
         textPaint.textSize = spPx(14.5f)
         textPaint.color = Color.argb(235, 238, 244, 252)
@@ -391,9 +661,14 @@ class VollyHudView(context: Context) : View(context) {
         canvas.drawText(statusHint, r.centerX() + 4f * dp, ty, textPaint)
     }
 
-    private fun drawRecordingPill(canvas: Canvas, r: RectF, pal: IntArray, nowMs: Long) {
+    private fun drawRecordingPill(canvas: Canvas, r: RectF, nowMs: Long) {
         val elapsedSec = max(0L, (nowMs - recordStartMs) / 1000L)
-        val timer = String.format("%d:%02d", elapsedSec / 60, elapsedSec % 60)
+        if (elapsedSec != lastTimerSec) {
+            lastTimerSec = elapsedSec
+            val mins = elapsedSec / 60
+            val secs = elapsedSec % 60
+            cachedTimerText = if (secs < 10) "$mins:0$secs" else "$mins:$secs"
+        }
 
         textPaint.typeface = medTypeface
         textPaint.textSize = spPx(13.5f)
@@ -401,44 +676,38 @@ class VollyHudView(context: Context) : View(context) {
         textPaint.textAlign = Paint.Align.LEFT
         val fm = textPaint.fontMetrics
         val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(timer, r.left + 20f * dp, ty, textPaint)
+        canvas.drawText(cachedTimerText, r.left + 20f * dp, ty, textPaint)
 
-        // 26-bar spring-damped gradient waveform
-        val waveLeft = r.left + 68f * dp
-        val waveRight = r.right - 22f * dp
-        val waveW = max(40f, waveRight - waveLeft)
-        val step = waveW / (barCount - 1).toFloat()
+        val waveLeft = r.left + 66f * dp
+        val waveRight = r.right - 20f * dp
+        val step = max(2f, (waveRight - waveLeft) / (barCount - 1).toFloat())
         barPaint.strokeWidth = max(2.2f * dp, step * 0.48f)
-        barPaint.shader = LinearGradient(waveLeft, r.top, waveRight, r.bottom, pal, null, Shader.TileMode.CLAMP)
 
         val maxHalfH = r.height() * 0.34f
         for (i in 0 until barCount) {
-            val env = sin(Math.PI * i.toDouble() / (barCount - 1).toDouble()).toFloat().pow(0.45f)
-            val halfH = max(2.2f * dp, barVals[i] * maxHalfH * (0.45f + 0.55f * env))
+            val halfH = max(2.2f * dp, barVals[i] * maxHalfH * (0.45f + 0.55f * barEnv[i]))
             val x = waveLeft + i * step
             canvas.drawLine(x, r.centerY() - halfH, x, r.centerY() + halfH, barPaint)
         }
     }
 
-    private fun drawProcessingPill(canvas: Canvas, r: RectF, pal: IntArray) {
-        // Flowing 3-color ribbon behind centered stage text
+    private fun drawProcessingPill(canvas: Canvas, r: RectF) {
         val left = r.left + 22f * dp
         val right = r.right - 22f * dp
-        barPaint.strokeWidth = 2.8f * dp
-        barPaint.shader = LinearGradient(left, r.top, right, r.bottom, pal, null, Shader.TileMode.CLAMP)
-        val segs = 28
+        barPaint.strokeWidth = 2.6f * dp
+        val segs = 24
         val step = (right - left) / segs
+        val phase = animTime * 4.8f
         for (i in 0 until segs) {
             val t0 = i.toFloat() / segs
             val t1 = (i + 1).toFloat() / segs
-            val y0 = r.centerY() + sin(t0 * 8f + animTime * 5.2f) * 6f * dp * sin(t0 * Math.PI).toFloat()
-            val y1 = r.centerY() + sin(t1 * 8f + animTime * 5.2f) * 6f * dp * sin(t1 * Math.PI).toFloat()
+            val y0 = r.centerY() + sin(t0 * 8f + phase) * 5.5f * dp * sin(t0 * Math.PI).toFloat()
+            val y1 = r.centerY() + sin(t1 * 8f + phase) * 5.5f * dp * sin(t1 * Math.PI).toFloat()
             canvas.drawLine(left + i * step, y0, left + (i + 1) * step, y1, barPaint)
         }
 
-        // Scrim + crisp stage label
-        pillPaint.color = Color.argb(200, 13, 17, 24)
-        canvas.drawRoundRect(r.centerX() - 48f * dp, r.centerY() - 13f * dp, r.centerX() + 48f * dp, r.centerY() + 13f * dp, 13f * dp, 13f * dp, pillPaint)
+        pillPaint.color = Color.argb(210, 13, 17, 24)
+        canvas.drawRoundRect(scrimRect, 13f * dp, 13f * dp, pillPaint)
 
         textPaint.typeface = boldTypeface
         textPaint.textSize = spPx(13.5f)

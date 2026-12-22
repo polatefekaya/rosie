@@ -146,13 +146,21 @@ class VollyImeService : InputMethodService() {
         super.onDestroy()
     }
 
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onUpdateExtractingVisibility(ei: EditorInfo?) {
+        isExtractViewShown = false
+    }
+
     override fun onCreateInputView(): View {
         val dp = resources.displayMetrics.density
+        val isLandscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        val panelHeight = ((if (isLandscape) 186f else 228f) * dp).toInt()
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.rgb(8, 11, 16))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (234f * dp).toInt(),
+                panelHeight,
             )
         }
 
@@ -349,7 +357,7 @@ class VollyImeService : InputMethodService() {
 
         val recorder = VollyMicRecorder { samples, count, level ->
             cli.feedPcm(samples, count)
-            mainHandler.post { hudView?.pushAudioLevel(level) }
+            hudView?.updateLiveLevel(level) // lock-free volatile write; HUD samples on VSync!
         }
         if (!recorder.start()) {
             cli.cancelSession()

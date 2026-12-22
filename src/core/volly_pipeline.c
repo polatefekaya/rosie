@@ -328,6 +328,177 @@ char *volly_pipeline_transcribe_audio(
 #endif
 }
 
+#if defined(VOLLY_HAS_MTMD)
+static void preview_pcm_stats(const float *pcm, size_t n, float *rms_out, float *peak_out) {
+    double sum_sq = 0.0;
+    float  peak   = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        float a = fabsf(pcm[i]);
+        if (a > peak) peak = a;
+        sum_sq += (double)pcm[i] * (double)pcm[i];
+    }
+    if (peak_out) *peak_out = peak;
+    if (rms_out)  *rms_out  = (n > 0) ? (float)sqrt(sum_sq / (double)n) : 0.0f;
+}
+
+static char *sanitize_preview_ascii_utf8(const char *raw) {
+    if (!raw || !*raw) return NULL;
+    size_t len = strlen(raw);
+    char *buf = (char *)malloc(len + 1);
+    if (!buf) return NULL;
+    size_t out = 0;
+    bool has_alnum = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c < 0x20u && c != ' ') continue;
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || c >= 0x80u) {
+            has_alnum = true;
+        }
+        buf[out++] = (char)c;
+    }
+    buf[out] = '\0';
+
+    /* Trim leading/trailing spaces in-place */
+    size_t lead = 0;
+    while (buf[lead] == ' ') lead++;
+    size_t tlen = out - lead;
+    while (tlen > 0 && buf[lead + tlen - 1] == ' ') tlen--;
+    if (lead > 0 && tlen > 0) memmove(buf, buf + lead, tlen);
+    buf[tlen] = '\0';
+
+    if (!has_alnum || tlen == 0 ||
+        (buf[0] == '[' && buf[tlen - 1] == ']') ||
+        (buf[0] == '(' && buf[tlen - 1] == ')') ||
+        (buf[0] == '*' && buf[tlen - 1] == '*')) {
+        free(buf);
+        return NULL;
+    }
+    char *low = volly_utf8_tolower(buf);
+    bool reject = low && (
+        strstr(low, "no speech") || strstr(low, "cannot transcribe") ||
+        strstr(low, "didn't hear") || strstr(low, "audio is silent") ||
+        strstr(low, "nothing to transcribe") || strstr(low, "short audio clip") ||
+        strstr(low, "domain spelling") || strstr(low, "active window") ||
+        strstr(low, "prior sentence") || strstr(low, "output nothing")
+    );
+    free(low);
+    if (reject) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+#endif
+
+char *volly_pipeline_transcribe_preview(
+    const VollyConfig *cfg,
+    const float       *pcm_16k,
+    size_t             n_samples,
+    const char        *lang,
+    const atomic_bool *cancel,
+    double            *total_ms_out
+) {
+    if (total_ms_out) *total_ms_out = 0.0;
+#if !defined(VOLLY_HAS_MTMD)
+    (void)cfg; (void)pcm_16k; (void)n_samples; (void)lang; (void)cancel;
+    return NULL;
+#else
+    if (!cfg || !pcm_16k || n_samples < 3200u) return NULL; /* >= 200 ms */
+    if (cancel && atomic_load((atomic_bool *)cancel)) return NULL;
+
+    /* Adaptive speech-span detector: works identically for desktop mics AND quieter phone mics! */
+    float global_rms = 0.0f, global_pk = 0.0f;
+    preview_pcm_stats(pcm_16k, n_samples, &global_rms, &global_pk);
+    if (global_pk < 0.004f || global_rms < 0.0012f) return NULL;
+
+    double gain    = (cfg->audio_gain > 0.1) ? cfg->audio_gain : 1.0;
+    double gate_db = cfg->audio_noise_gate_db;
+    float  cfg_rms = (float)(pow(10.0, gate_db / 20.0) / gain) * 0.45f;
+    float  dyn_rms = global_rms * 0.35f;
+    float  min_rms = (dyn_rms < cfg_rms) ? dyn_rms : cfg_rms;
+    if (min_rms < 0.0015f) min_rms = 0.0015f;
+
+    const size_t frame = 800u; /* 50 ms @ 16 kHz */
+    size_t sp0 = n_samples, sp1 = 0, active_frames = 0;
+    for (size_t pos = 0; pos + frame <= n_samples; pos += frame) {
+        float r = 0.0f, pk = 0.0f;
+        preview_pcm_stats(pcm_16k + pos, frame, &r, &pk);
+        if (r >= min_rms || pk >= min_rms * 2.5f) {
+            if (sp0 == n_samples) sp0 = pos;
+            sp1 = pos + frame;
+            active_frames++;
+        }
+    }
+    size_t speech_ms = active_frames * 50u;
+    if (speech_ms < 180u || sp0 >= sp1) return NULL;
+
+    const size_t lead_pad  = 1600u; /* 100 ms */
+    const size_t trail_pad = 2240u; /* 140 ms */
+    size_t t0 = (sp0 > lead_pad) ? (sp0 - lead_pad) : 0;
+    size_t t1 = (sp1 + trail_pad < n_samples) ? (sp1 + trail_pad) : n_samples;
+    if (t1 <= t0 + 3200u) return NULL;
+
+    const float *trimmed = pcm_16k + t0;
+    size_t       trim_n  = t1 - t0;
+
+    /* Mild auto-gain normalization for quiet phone mics so Gemma 4 hears crisp consonants */
+    float *norm_buf = NULL;
+    if (global_pk > 0.004f && global_pk < 0.18f) {
+        float boost = 0.32f / global_pk;
+        if (boost > 6.0f) boost = 6.0f;
+        norm_buf = (float *)malloc(trim_n * sizeof(float));
+        if (norm_buf) {
+            for (size_t i = 0; i < trim_n; i++) {
+                float v = trimmed[i] * boost;
+                if (v > 0.98f) v = 0.98f;
+                else if (v < -0.98f) v = -0.98f;
+                norm_buf[i] = v;
+            }
+            trimmed = norm_buf;
+        }
+    }
+
+    double secs    = (double)trim_n / 16000.0;
+    int    max_tok = (int)(secs * 8.0) + 14;
+    if (max_tok < 18) max_tok = 18;
+    if (max_tok > 72) max_tok = 72;
+
+    char *sys_prompt = volly_llm_build_audio_preview_prompt(cfg, lang);
+    if (!sys_prompt) {
+        free(norm_buf);
+        return NULL;
+    }
+
+    char *raw = volly_gemma_generate_audio(
+        cfg,
+        sys_prompt,
+        NULL,
+        trimmed,
+        trim_n,
+        0.0f,
+        max_tok,
+        cancel,
+        true, /* is_preview = true -> < 8 ms preemption on STOP! */
+        NULL,
+        NULL,
+        NULL,
+        total_ms_out
+    );
+    free(sys_prompt);
+    free(norm_buf);
+    if (!raw) return NULL;
+
+    char *clean = sanitize_preview_ascii_utf8(raw);
+    free(raw);
+    if (!clean) return NULL;
+
+    char *filtered = volly_strip_whisper_hallucinations(clean, speech_ms < 600u);
+    free(clean);
+    return filtered;
+#endif
+}
+
 #if defined(VOLLY_HAS_LLAMA) || defined(VOLLY_HAS_MTMD)
 static char *gemma_llm_cleanup(
     const VollyConfig    *cfg,

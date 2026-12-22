@@ -108,6 +108,19 @@ char *volly_pipeline_transcribe_audio(
     double               *total_ms_out
 );
 
+/* Fast rolling live-preview transcription (Gemma 4 `is_preview=true` with < 8 ms stop preemption,
+ * tight speech trimming, live punctuation, and refusal/hallucination filtering).
+ * Returns heap-allocated preview phrase (caller frees with free()), or NULL on silence / cancel.
+ */
+char *volly_pipeline_transcribe_preview(
+    const VollyConfig *cfg,
+    const float       *pcm_16k,
+    size_t             n_samples,
+    const char        *lang,
+    const atomic_bool *cancel,
+    double            *total_ms_out
+);
+
 /* Default Gemma 4 text LLM ops backed by the shared resident `volly_gemma_ctx` (when compiled with llama.cpp). */
 const VollyPipelineLlmOps *volly_pipeline_gemma_llm_ops(void);
 
