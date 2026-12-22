@@ -21,6 +21,8 @@ data class VollyConfigData(
     val trailingSpace: Boolean = true,
     val holdToTalk: Boolean = false,
     val haptics: Boolean = true,
+    val palette: String = "gemini", // "gemini" | "aurora" | "sunset" | "crimson"
+    val glowIntensity: Float = 1.15f,
 ) {
     val isConfigured: Boolean
         get() = host.isNotBlank() && port in 1..65535 && token.isNotBlank()
@@ -102,6 +104,8 @@ class VollyPrefs(context: Context) {
         trailingSpace = sp.getBoolean("trailing_space", true),
         holdToTalk = sp.getBoolean("hold_to_talk", false),
         haptics = sp.getBoolean("haptics", true),
+        palette = sp.getString("palette", "gemini") ?: "gemini",
+        glowIntensity = sp.getFloat("glow_intensity", 1.15f),
     )
 
     fun save(cfg: VollyConfigData) {
@@ -119,6 +123,8 @@ class VollyPrefs(context: Context) {
             .putBoolean("trailing_space", cfg.trailingSpace)
             .putBoolean("hold_to_talk", cfg.holdToTalk)
             .putBoolean("haptics", cfg.haptics)
+            .putString("palette", cfg.palette)
+            .putFloat("glow_intensity", cfg.glowIntensity)
             .apply()
     }
 

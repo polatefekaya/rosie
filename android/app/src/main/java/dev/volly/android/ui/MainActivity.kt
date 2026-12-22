@@ -10,11 +10,12 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
@@ -40,12 +41,17 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sin
 
 /**
- * Minimalist Smoked-Obsidian Volly Companion App matching Linux Volly's visual language:
- *  - Zero boxed cards, zero stroke borders, zero stock checkboxes, zero explanation clutter
- *  - Soft top-edge 3-color ambient glow over pure OLED obsidian (#06080D)
- *  - Frosted pill actions & clean flat Title / Value rows
+ * Borderless Smoked-Obsidian Volly Companion App — 1:1 visual parity with Linux Volly:
+ *  - Full-bleed animated Linux Cairo 3-color ambient glow (`VollyCairoGlow`)
+ *  - Centered responsive column (`maxWidth = 440dp` -> never stretches awkwardly on tablets!)
+ *  - Live reactive pill preview + instant Theme & Glow selector synced to the Keyboard HUD
+ *  - ZERO borders, ZERO divider lines, ZERO green dots, ZERO boxed cards
  */
 class MainActivity : AppCompatActivity() {
 
@@ -53,12 +59,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: VollyPrefs
     private var cfg: VollyConfigData = VollyConfigData()
 
-    private lateinit var glowBackdrop: AmbientGlowView
-    private lateinit var statusDot: View
+    private lateinit var glowBackdrop: LiveCairoBackdropView
+    private lateinit var previewPill: LivePillPreviewView
     private lateinit var statusText: TextView
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
+    private lateinit var connectBtn: TextView
+    private val themeChips = ArrayList<TextView>(4)
 
+    private lateinit var glowVal: TextView
     private lateinit var kbEnableVal: TextView
     private lateinit var kbSwitchVal: TextView
     private lateinit var micVal: TextView
@@ -78,6 +87,7 @@ class MainActivity : AppCompatActivity() {
         VwpProtocol.CLEANUP_OFF,
     )
     private val codecOrder = arrayOf("auto", "pcm16", "opus")
+    private val glowSteps = floatArrayOf(1.15f, 1.45f, 0.75f, 0.0f)
 
     private val qrLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
@@ -107,7 +117,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        cfg = prefs.load()
         refreshUi()
+        glowBackdrop.setActive(true)
+        previewPill.setActive(true)
+    }
+
+    override fun onPause() {
+        glowBackdrop.setActive(false)
+        previewPill.setActive(false)
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -128,12 +147,11 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.rgb(6, 8, 13))
         }
 
-        // Authentic Volly top-edge 3-color ambient glow
-        glowBackdrop = AmbientGlowView(this).apply {
+        // Full-bleed animated Linux Cairo flowing 3-color ambient wash (ZERO hard cutoff!)
+        glowBackdrop = LiveCairoBackdropView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (260f * dp).toInt(),
-                Gravity.TOP,
+                ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
         frame.addView(glowBackdrop)
@@ -142,68 +160,110 @@ class MainActivity : AppCompatActivity() {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
         }
+
+        // Outer centering wrapper so tablets & landscape screens stay sleek & balanced!
+        val centerWrap = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val maxColW = minOf(resources.displayMetrics.widthPixels, (440f * dp).toInt())
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((24f * dp).toInt(), (44f * dp).toInt(), (24f * dp).toInt(), (40f * dp).toInt())
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((22f * dp).toInt(), (36f * dp).toInt(), (22f * dp).toInt(), (44f * dp).toInt())
+            layoutParams = FrameLayout.LayoutParams(
+                maxColW,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL,
+            )
         }
 
-        // Minimal Hero: centered wordmark + floating glass status pill
+        // 1. Hero: clean wordmark + subtle status subtitle (ZERO green dot!)
         root.addView(TextView(this).apply {
             text = "Volly"
             textSize = 26f
             gravity = Gravity.CENTER
             letterSpacing = 0.03f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Color.rgb(245, 248, 255))
+            setTextColor(Color.rgb(246, 249, 255))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = (14f * dp).toInt() }
+            ).apply { bottomMargin = (4f * dp).toInt() }
         })
 
-        val pillWrap = LinearLayout(this).apply {
+        statusText = TextView(this).apply {
+            text = if (cfg.isConfigured) cfg.host else "Not paired"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            setTextColor(Color.argb(185, 200, 214, 236))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = (20f * dp).toInt() }
+            setOnClickListener { if (cfg.isConfigured) runProbe() }
+        }
+        root.addView(statusText)
+
+        // 2. Live Linux-style Pill Preview (reacts live as you switch themes!)
+        previewPill = LivePillPreviewView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                (236f * dp).toInt(),
+                (46f * dp).toInt(),
+            ).apply { bottomMargin = (18f * dp).toInt() }
+        }
+        root.addView(previewPill)
+
+        // 3. Borderless Horizontal Theme Picker (Gemini · Aurora · Sunset · Crimson)
+        val themeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = (28f * dp).toInt() }
+            ).apply { bottomMargin = (26f * dp).toInt() }
         }
-        val statusPill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((16f * dp).toInt(), (9f * dp).toInt(), (18f * dp).toInt(), (9f * dp).toInt())
-            background = pillBg(dp, Color.argb(225, 16, 21, 30), 24f)
-            setOnClickListener { if (cfg.isConfigured) runProbe() }
-        }
-        statusDot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.rgb(100, 116, 139))
+        themeChips.clear()
+        for (i in VollyPalettes.NAMES.indices) {
+            val name = VollyPalettes.NAMES[i]
+            val label = VollyPalettes.LABELS[i]
+            val chip = TextView(this).apply {
+                text = label
+                gravity = Gravity.CENTER
+                textSize = 13.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding((14f * dp).toInt(), (8f * dp).toInt(), (14f * dp).toInt(), (8f * dp).toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginStart = (4f * dp).toInt()
+                    marginEnd = (4f * dp).toInt()
+                }
+                setOnClickListener {
+                    cfg = cfg.copy(palette = name)
+                    prefs.save(cfg)
+                    refreshUi()
+                }
             }
-            layoutParams = LinearLayout.LayoutParams((7f * dp).toInt(), (7f * dp).toInt()).apply {
-                marginEnd = (9f * dp).toInt()
-            }
+            themeChips.add(chip)
+            themeRow.addView(chip)
         }
-        statusText = TextView(this).apply {
-            text = if (cfg.isConfigured) cfg.host else "Unpaired"
-            textSize = 13f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Color.rgb(220, 232, 248))
-        }
-        statusPill.addView(statusDot)
-        statusPill.addView(statusText)
-        pillWrap.addView(statusPill)
-        root.addView(pillWrap)
+        root.addView(themeRow)
 
-        // Primary Action Pills: Scan QR & Paste Link (zero harsh borders!)
+        // 4. Compact Borderless Pairing Pills (Scan QR · Paste Link)
         val pairRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = (16f * dp).toInt() }
+            ).apply { bottomMargin = (12f * dp).toInt() }
         }
-        pairRow.addView(makePillBtn("Scan QR", dp, accent = true) {
+        pairRow.addView(makeGlassPillBtn("Scan QR", dp) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                 qrLauncher.launch(Intent(this, QrScanActivity::class.java))
             } else {
@@ -212,26 +272,26 @@ class MainActivity : AppCompatActivity() {
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = (10f * dp).toInt()
         })
-        pairRow.addView(makePillBtn("Paste Link", dp, accent = false) {
+        pairRow.addView(makeGlassPillBtn("Paste Link", dp) {
             val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
             applyPairingString(cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString())
         })
         root.addView(pairRow)
 
-        // Sleek borderless destination bar (Host + Port + Connect)
+        // 5. Borderless Destination Pill (Host + Port + Connect)
         val destRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((14f * dp).toInt(), (4f * dp).toInt(), (6f * dp).toInt(), (4f * dp).toInt())
-            background = pillBg(dp, Color.argb(215, 14, 18, 26), 16f)
+            setPadding((16f * dp).toInt(), (4f * dp).toInt(), (6f * dp).toInt(), (4f * dp).toInt())
+            background = pillBg(dp, Color.argb(185, 13, 18, 28), 24f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (48f * dp).toInt(),
-            ).apply { bottomMargin = (28f * dp).toInt() }
+                (44f * dp).toInt(),
+            ).apply { bottomMargin = (24f * dp).toInt() }
         }
         hostInput = EditText(this).apply {
             hint = "Host"
-            setHintTextColor(Color.rgb(88, 102, 124))
+            setHintTextColor(Color.argb(110, 160, 178, 204))
             setTextColor(Color.rgb(236, 243, 252))
             textSize = 14f
             isSingleLine = true
@@ -242,22 +302,21 @@ class MainActivity : AppCompatActivity() {
         portInput = EditText(this).apply {
             hint = "7878"
             inputType = InputType.TYPE_CLASS_NUMBER
-            setHintTextColor(Color.rgb(88, 102, 124))
-            setTextColor(Color.rgb(172, 188, 210))
+            setHintTextColor(Color.argb(110, 160, 178, 204))
+            setTextColor(Color.argb(185, 196, 210, 232))
             textSize = 14f
             gravity = Gravity.CENTER
             isSingleLine = true
             background = null
-            layoutParams = LinearLayout.LayoutParams((56f * dp).toInt(), ViewGroup.LayoutParams.MATCH_PARENT)
+            layoutParams = LinearLayout.LayoutParams((52f * dp).toInt(), ViewGroup.LayoutParams.MATCH_PARENT)
         }
-        val connectBtn = TextView(this).apply {
+        connectBtn = TextView(this).apply {
             text = "Connect"
             gravity = Gravity.CENTER
             textSize = 13f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Color.rgb(138, 198, 255))
-            setPadding((14f * dp).toInt(), (8f * dp).toInt(), (14f * dp).toInt(), (8f * dp).toInt())
-            background = pillBg(dp, Color.argb(220, 22, 32, 48), 12f)
+            setPadding((14f * dp).toInt(), (7f * dp).toInt(), (14f * dp).toInt(), (7f * dp).toInt())
+            background = pillBg(dp, Color.argb(190, 20, 28, 44), 18f)
             setOnClickListener {
                 val h = hostInput.text.toString().trim()
                 val p = portInput.text.toString().toIntOrNull() ?: 7878
@@ -271,53 +330,57 @@ class MainActivity : AppCompatActivity() {
         destRow.addView(connectBtn)
         root.addView(destRow)
 
-        // Clean borderless setting rows — Title left, Value right, ZERO descriptions!
-        root.addView(makeSectionLabel("System", dp))
+        // 6. Clean Borderless Quick-Settings Rows (ZERO divider lines, ZERO borders!)
+        glowVal = addRow(root, "Glow", "", dp) {
+            val idx = glowSteps.indexOfFirst { kotlin.math.abs(it - cfg.glowIntensity) < 0.05f }
+            val next = glowSteps[(if (idx < 0) 0 else idx + 1) % glowSteps.size]
+            cfg = cfg.copy(glowIntensity = next)
+            prefs.save(cfg); refreshUi()
+        }
         kbEnableVal = addRow(root, "Keyboard", "Enable", dp) {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-        }.second
+        }
         kbSwitchVal = addRow(root, "Active Input", "Switch", dp) {
             (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
-        }.second
+        }
         micVal = addRow(root, "Microphone", "Allow", dp) {
             permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-        }.second
-
-        root.addView(makeSectionLabel("Dictation", dp))
+        }
         cleanupVal = addRow(root, "Cleanup", "", dp) {
             val cur = cleanupOrder.indexOf(cfg.cleanupMode).let { if (it < 0) 0 else it }
             cfg = cfg.copy(cleanupMode = cleanupOrder[(cur + 1) % cleanupOrder.size])
             prefs.save(cfg); refreshUi()
-        }.second
-        codecVal = addRow(root, "Codec", "", dp) {
-            val cur = codecOrder.indexOf(cfg.codecPref.lowercase()).let { if (it < 0) 0 else it }
-            cfg = cfg.copy(codecPref = codecOrder[(cur + 1) % codecOrder.size])
-            prefs.save(cfg); refreshUi()
-        }.second
+        }
         langVal = addRow(root, "Language", "", dp) {
             val next = if (cfg.lang.equals("en", ignoreCase = true)) "tr" else "en"
             cfg = cfg.copy(lang = next)
             prefs.save(cfg); refreshUi()
-        }.second
+        }
+        codecVal = addRow(root, "Codec", "", dp) {
+            val cur = codecOrder.indexOf(cfg.codecPref.lowercase()).let { if (it < 0) 0 else it }
+            cfg = cfg.copy(codecPref = codecOrder[(cur + 1) % codecOrder.size])
+            prefs.save(cfg); refreshUi()
+        }
         previewVal = addRow(root, "Captions", "", dp) {
             cfg = cfg.copy(previewEnabled = !cfg.previewEnabled)
             prefs.save(cfg); refreshUi()
-        }.second
+        }
         cmdsVal = addRow(root, "Commands", "", dp) {
             val next = !cfg.commandsEnabled
             cfg = cfg.copy(commandsEnabled = next, trailingSend = next)
             prefs.save(cfg); refreshUi()
-        }.second
+        }
         inputModeVal = addRow(root, "Mic Trigger", "", dp) {
             cfg = cfg.copy(holdToTalk = !cfg.holdToTalk)
             prefs.save(cfg); refreshUi()
-        }.second
+        }
         hapticsVal = addRow(root, "Haptics", "", dp) {
             cfg = cfg.copy(haptics = !cfg.haptics)
             prefs.save(cfg); refreshUi()
-        }.second
+        }
 
-        scroll.addView(root)
+        centerWrap.addView(root)
+        scroll.addView(centerWrap)
         frame.addView(scroll)
         return frame
     }
@@ -325,7 +388,8 @@ class MainActivity : AppCompatActivity() {
     private fun applyPairingString(raw: String?) {
         val parsed = VollyPairUri.parse(raw)
         if (parsed == null) {
-            setStatus("Invalid link", ok = false)
+            statusText.text = "Invalid link"
+            statusText.setTextColor(Color.rgb(248, 113, 113))
             return
         }
         cfg = prefs.applyPairUri(parsed)
@@ -334,27 +398,47 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshUi() {
+        val dp = resources.displayMetrics.density
         if (hostInput.text.toString() != cfg.host) hostInput.setText(cfg.host)
         if (portInput.text.toString() != cfg.port.toString()) portInput.setText(cfg.port.toString())
 
-        val isTr = cfg.lang.equals("tr", ignoreCase = true)
-        glowBackdrop.setCrimson(isTr)
-        val accent = if (isTr) Color.rgb(255, 118, 128) else Color.rgb(122, 186, 255)
-        val dim = Color.rgb(126, 140, 162)
+        glowBackdrop.setTheme(cfg.palette, cfg.glowIntensity)
+        previewPill.setTheme(cfg.palette)
+
+        val accent = VollyPalettes.accentColor(cfg.palette)
+        val dim = Color.argb(150, 170, 186, 210)
+        val ready = Color.rgb(122, 232, 178)
+
+        connectBtn.setTextColor(accent)
+
+        // Update theme selector chips
+        for (i in VollyPalettes.NAMES.indices) {
+            val selected = cfg.palette.equals(VollyPalettes.NAMES[i], ignoreCase = true)
+            val chip = themeChips[i]
+            chip.setTextColor(if (selected) Color.rgb(250, 252, 255) else Color.argb(165, 186, 200, 224))
+            chip.background = if (selected) {
+                pillBg(dp, Color.argb(215, 22, 29, 44), 18f)
+            } else {
+                null
+            }
+        }
+
+        glowVal.text = if (cfg.glowIntensity <= 0.01f) "Off" else "${(cfg.glowIntensity * 100f).toInt()}%"
+        glowVal.setTextColor(if (cfg.glowIntensity > 0.01f) accent else dim)
 
         val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
         val kbEnabled = imm?.enabledInputMethodList?.any { it.packageName == packageName } == true
         kbEnableVal.text = if (kbEnabled) "Enabled" else "Enable"
-        kbEnableVal.setTextColor(if (kbEnabled) Color.rgb(74, 222, 128) else accent)
+        kbEnableVal.setTextColor(if (kbEnabled) ready else accent)
 
         val defIme = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) ?: ""
         val kbActive = defIme.startsWith("$packageName/")
         kbSwitchVal.text = if (kbActive) "Active" else "Switch"
-        kbSwitchVal.setTextColor(if (kbActive) Color.rgb(74, 222, 128) else accent)
+        kbSwitchVal.setTextColor(if (kbActive) ready else accent)
 
         val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         micVal.text = if (micOk) "Ready" else "Allow"
-        micVal.setTextColor(if (micOk) Color.rgb(74, 222, 128) else accent)
+        micVal.setTextColor(if (micOk) ready else accent)
 
         cleanupVal.text = cleanupLabels.getOrElse(cfg.cleanupMode) { "Polished" }
         cleanupVal.setTextColor(accent)
@@ -383,35 +467,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runProbe() {
-        setStatus("Connecting…", ok = null)
+        statusText.text = "Connecting…"
+        statusText.setTextColor(Color.argb(185, 200, 214, 236))
         val snap = cfg
         scope.launch {
             val res = withContext(Dispatchers.IO) { VollyClient.probe(snap, 3500L) }
             if (res.ok) {
-                setStatus(String.format("%s · %.0f ms", res.serverModel.ifBlank { snap.host }, res.rttMs), ok = true)
+                statusText.text = String.format("%s · %.0f ms", res.serverModel.ifBlank { snap.host }, res.rttMs)
+                statusText.setTextColor(Color.argb(215, 210, 226, 248))
             } else {
-                setStatus(res.error.ifBlank { "Offline" }, ok = false)
+                statusText.text = res.error.ifBlank { "Offline" }
+                statusText.setTextColor(Color.rgb(248, 130, 130))
             }
         }
-    }
-
-    private fun setStatus(msg: String, ok: Boolean?) {
-        statusText.text = msg
-        val dotColor = when (ok) {
-            true -> Color.rgb(52, 211, 153)
-            false -> Color.rgb(248, 113, 113)
-            null -> Color.rgb(251, 191, 36)
-        }
-        (statusDot.background as? GradientDrawable)?.setColor(dotColor)
-    }
-
-    private fun makeSectionLabel(title: String, dp: Float): TextView = TextView(this).apply {
-        text = title.uppercase()
-        textSize = 11f
-        letterSpacing = 0.12f
-        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        setTextColor(Color.rgb(96, 110, 132))
-        setPadding((4f * dp).toInt(), (18f * dp).toInt(), 0, (6f * dp).toInt())
     }
 
     private fun addRow(
@@ -420,11 +488,11 @@ class MainActivity : AppCompatActivity() {
         initialVal: String,
         dp: Float,
         onClick: () -> Unit,
-    ): Pair<LinearLayout, TextView> {
+    ): TextView {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((6f * dp).toInt(), (14f * dp).toInt(), (6f * dp).toInt(), (14f * dp).toInt())
+            setPadding((10f * dp).toInt(), (13f * dp).toInt(), (10f * dp).toInt(), (13f * dp).toInt())
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -433,43 +501,29 @@ class MainActivity : AppCompatActivity() {
         }
         val lbl = TextView(this).apply {
             text = title
-            textSize = 15.5f
-            setTextColor(Color.rgb(232, 238, 248))
+            textSize = 15f
+            setTextColor(Color.argb(232, 234, 240, 250))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val valView = TextView(this).apply {
             text = initialVal
             textSize = 14.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Color.rgb(122, 186, 255))
         }
         row.addView(lbl)
         row.addView(valView)
         parent.addView(row)
-
-        // Ultra-subtle 1px obsidian hairline separator (no boxed outlines!)
-        parent.addView(View(this).apply {
-            setBackgroundColor(Color.argb(18, 255, 255, 255))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
-        })
-        return row to valView
+        return valView
     }
 
-    private fun makePillBtn(label: String, dp: Float, accent: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
+    private fun makeGlassPillBtn(label: String, dp: Float, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
         gravity = Gravity.CENTER
-        textSize = 14.5f
+        textSize = 14f
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(if (accent) Color.rgb(248, 251, 255) else Color.rgb(218, 229, 245))
-        setPadding(0, (13f * dp).toInt(), 0, (13f * dp).toInt())
-        background = if (accent) {
-            GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(Color.rgb(37, 99, 235), Color.rgb(99, 102, 241)),
-            ).apply { cornerRadius = 24f * dp }
-        } else {
-            pillBg(dp, Color.argb(230, 17, 22, 32), 24f)
-        }
+        setTextColor(Color.rgb(240, 246, 255))
+        setPadding(0, (11f * dp).toInt(), 0, (11f * dp).toInt())
+        background = pillBg(dp, Color.argb(200, 16, 22, 34), 22f)
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         setOnClickListener { onClick() }
     }
@@ -479,14 +533,26 @@ class MainActivity : AppCompatActivity() {
         cornerRadius = radiusDp * dp
     }
 
-    private class AmbientGlowView(context: Context) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private var crimson = false
+    /** Full-bleed animated Linux Cairo ambient wash behind the settings sheet. */
+    private class LiveCairoBackdropView(context: Context) : View(context) {
+        private val cairoGlow = VollyCairoGlow()
+        private var palette = "gemini"
+        private var intensity = 1.15f
+        private var active = true
+        private var animTime = 0f
+        private var lastMs = 0L
 
-        fun setCrimson(c: Boolean) {
-            if (crimson != c) {
-                crimson = c
-                invalidate()
+        fun setTheme(pal: String, glow: Float) {
+            palette = pal
+            intensity = glow
+            invalidate()
+        }
+
+        fun setActive(a: Boolean) {
+            active = a
+            if (a) {
+                lastMs = SystemClock.elapsedRealtime()
+                postInvalidateOnAnimation()
             }
         }
 
@@ -494,15 +560,108 @@ class MainActivity : AppCompatActivity() {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
-            val c1 = if (crimson) Color.argb(92, 232, 30, 52) else Color.argb(88, 56, 189, 248)
-            val c2 = if (crimson) Color.argb(46, 255, 77, 90) else Color.argb(46, 99, 102, 241)
-            paint.shader = RadialGradient(
-                w * 0.5f, -h * 0.15f, w * 0.78f,
-                intArrayOf(c1, c2, Color.TRANSPARENT),
-                floatArrayOf(0f, 0.45f, 1f),
-                Shader.TileMode.CLAMP,
-            )
-            canvas.drawRect(0f, 0f, w, h, paint)
+
+            val now = SystemClock.elapsedRealtime()
+            val dt = if (lastMs > 0L) ((now - lastMs) / 1000f).coerceIn(0.001f, 0.033f) else 0.016f
+            lastMs = now
+            animTime += dt
+
+            if (intensity > 0.01f) {
+                val phase = animTime * 0.16f
+                val ox = w * 0.5f
+                val rx = min(w * 0.72f, 520f * resources.displayMetrics.density)
+                val ry = min(h * 0.54f, 360f * resources.displayMetrics.density)
+
+                // Top-edge flowing Cairo wash (identical to Linux Quick Settings!)
+                cairoGlow.drawUnifiedWash(
+                    canvas, palette, false,
+                    ox, 0f, rx, ry,
+                    phase, min(0.56f, 0.44f * intensity),
+                )
+                cairoGlow.drawUnifiedWash(
+                    canvas, palette, false,
+                    ox, 0f, rx * 0.68f, ry * 0.45f,
+                    phase * 1.4f + 0.22f, min(0.68f, 0.54f * intensity),
+                )
+            }
+
+            if (active && intensity > 0.01f) {
+                postInvalidateOnAnimation()
+            }
+        }
+    }
+
+    /** Live miniature borderless Volly pill showing the active palette's flowing gradient bars. */
+    private class LivePillPreviewView(context: Context) : View(context) {
+        private val dp = resources.displayMetrics.density
+        private val rect = RectF()
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(226, 10, 14, 21) }
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = 2.4f * dp
+        }
+        private val barCount = 22
+        private val env = FloatArray(barCount) { i ->
+            sin(Math.PI * i.toDouble() / (barCount - 1).toDouble()).toFloat().pow(0.45f)
+        }
+        private var palette = "gemini"
+        private var cachedPal = ""
+        private var cachedW = 0
+        private var active = true
+        private var animTime = 0f
+        private var lastMs = 0L
+
+        fun setTheme(pal: String) {
+            if (palette != pal) {
+                palette = pal
+                cachedPal = ""
+                invalidate()
+            }
+        }
+
+        fun setActive(a: Boolean) {
+            active = a
+            if (a) {
+                lastMs = SystemClock.elapsedRealtime()
+                postInvalidateOnAnimation()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            if (cachedPal != palette || cachedW != width) {
+                cachedPal = palette
+                cachedW = width
+                rect.set(0f, 0f, w, h)
+                barPaint.shader = LinearGradient(
+                    20f * dp, 0f, w - 20f * dp, h,
+                    VollyPalettes.colors(palette), null, Shader.TileMode.CLAMP,
+                )
+            }
+
+            val now = SystemClock.elapsedRealtime()
+            val dt = if (lastMs > 0L) ((now - lastMs) / 1000f).coerceIn(0.001f, 0.033f) else 0.016f
+            lastMs = now
+            animTime += dt
+
+            canvas.drawRoundRect(rect, h * 0.5f, h * 0.5f, bgPaint)
+
+            val left = 26f * dp
+            val right = w - 26f * dp
+            val step = (right - left) / (barCount - 1).toFloat()
+            val maxHalf = h * 0.30f
+            val cy = h * 0.5f
+            for (i in 0 until barCount) {
+                val wave = 0.38f + 0.34f * sin(animTime * 3.1f + i * 0.42f) + 0.16f * sin(animTime * 5.3f - i * 0.7f)
+                val halfH = max(2.2f * dp, wave.coerceIn(0.10f, 1f) * maxHalf * (0.45f + 0.55f * env[i]))
+                val x = left + i * step
+                canvas.drawLine(x, cy - halfH, x, cy + halfH, barPaint)
+            }
+
+            if (active) postInvalidateOnAnimation()
         }
     }
 }

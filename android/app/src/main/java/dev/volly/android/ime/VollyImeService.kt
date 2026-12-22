@@ -14,7 +14,6 @@ import android.os.Vibrator
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -31,14 +30,10 @@ import dev.volly.android.net.VwpProtocol
 import dev.volly.android.ui.MainActivity
 
 /**
- * Volly Pure Voice Input Panel (InputMethodService) — ZERO QWERTY clutter!
+ * Volly Pure Voice Input Panel (InputMethodService) — ZERO QWERTY clutter, ZERO borders.
  *
- * Features:
- *  - Smoked-obsidian HUD with 3-color ambient glow, 26-bar spring waveform, & live expressive captions
- *  - Tap-to-toggle OR Hold-to-talk
- *  - Automatic Voice Edit when text is selected in any Android app
- *  - Instant "send it" via performEditorAction(IME_ACTION_SEND) / Enter
- *  - Compact 5-button utility bar: Globe (switch keyboard), Lang (EN/TR), History drawer, Backspace, Send
+ * Uses `Theme_DeviceDefault_InputMethod` + transparent window + exact fixed panel height so it
+ * floats cleanly at the bottom of any Android app like Linux Volly's Wayland ambient-glow HUD.
  */
 class VollyImeService : InputMethodService() {
 
@@ -49,7 +44,6 @@ class VollyImeService : InputMethodService() {
     private var client: VollyClient? = null
     private var mic: VollyMicRecorder? = null
     private var hudView: VollyHudView? = null
-    private var langBtn: TextView? = null
     private var historyOverlay: FrameLayout? = null
     private var historyList: LinearLayout? = null
 
@@ -78,7 +72,6 @@ class VollyImeService : InputMethodService() {
                     cfg = cfg.copy(lang = hello.activeLang)
                     prefs.setLang(hello.activeLang)
                     hudView?.setLanguage(hello.activeLang)
-                    langBtn?.text = hello.activeLang.uppercase()
                 }
                 hudView?.setConnectionState(connected, rttMs, error)
             }
@@ -112,7 +105,6 @@ class VollyImeService : InputMethodService() {
                 cfg = cfg.copy(lang = lang)
                 prefs.setLang(lang)
                 hudView?.setLanguage(lang)
-                langBtn?.text = lang.uppercase()
                 hapticTick()
             }
         }
@@ -156,21 +148,12 @@ class VollyImeService : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
-        // Keep the IME window background transparent so Volly floats cleanly at the bottom
-        // with a feathered top fade (NEVER hijacking the screen with an opaque wall!).
-        window?.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            navigationBarColor = Color.rgb(8, 11, 16)
-        }
+        window?.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
 
         val dp = resources.displayMetrics.density
         val isLandscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        val hudHeightPx = ((if (isLandscape) 128f else 142f) * dp).toInt()
-        val barHeightPx = (44f * dp).toInt()
-        val totalPanelHeightPx = hudHeightPx + barHeightPx
+        val totalHeightPx = ((if (isLandscape) 168f else 184f) * dp).toInt()
 
-        // CRITICAL: WRAP_CONTENT root + fixed-height children guarantees Android's InputMethodService
-        // NEVER expands mInputFrame to full-screen!
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             layoutParams = ViewGroup.LayoutParams(
@@ -179,137 +162,94 @@ class VollyImeService : InputMethodService() {
             )
         }
 
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Color.TRANSPARENT)
+        val hud = VollyHudView(this, totalHeightPx).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-            )
-        }
-
-        // Top + Center: Reactive Smoked-Obsidian Volly Voice HUD (explicit fixed height!)
-        val hud = VollyHudView(this, hudHeightPx).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                hudHeightPx,
+                totalHeightPx,
             )
             holdToTalk = cfg.holdToTalk
             setLanguage(cfg.lang)
+            setTheme(cfg.palette, cfg.glowIntensity)
             onPillTap = { toggleRecording() }
             onPillPressDown = { if (!recording && !processing) startRecording() }
             onPillReleaseUp = { if (recording) stopRecording() }
-        }
-        hudView = hud
-        col.addView(hud)
-
-        // Bottom Utility Row — dark obsidian base with centered compact icons (balanced on phones & tablets!)
-        val barContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.argb(238, 8, 11, 16))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                barHeightPx,
-            )
-        }
-        val screenW = resources.displayMetrics.widthPixels
-        val barInnerW = minOf(screenW, (360f * dp).toInt())
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((10f * dp).toInt(), (2f * dp).toInt(), (10f * dp).toInt(), (6f * dp).toInt())
-            layoutParams = FrameLayout.LayoutParams(
-                barInnerW,
-                barHeightPx,
-                Gravity.CENTER_HORIZONTAL,
-            )
-        }
-
-        val globeBtn = makeToolBtn("⌨", dp) { switchBackToOtherKeyboard() }
-        val lang = makeToolBtn(cfg.lang.uppercase(), dp) {
-            hapticTick()
-            client?.sendLangToggle()
-        }
-        langBtn = lang
-        val histBtn = makeToolBtn("↺", dp) { toggleHistoryDrawer() }
-        val cfgBtn = makeToolBtn("⚙", dp) { openSettingsApp() }
-        val bsBtn = makeToolBtn("⌫", dp) {}
-        bsBtn.setOnTouchListener { _, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    hapticTick()
-                    deleteOneChar()
-                    bsRepeating = true
-                    mainHandler.postDelayed(bsRepeater, 380L)
-                    true
+            onActionTap = { act ->
+                when (act) {
+                    VollyHudView.Action.KEYBOARD -> switchBackToOtherKeyboard()
+                    VollyHudView.Action.LANG -> {
+                        hapticTick()
+                        client?.sendLangToggle()
+                    }
+                    VollyHudView.Action.HISTORY -> toggleHistoryDrawer()
+                    VollyHudView.Action.SETTINGS -> openSettingsApp()
+                    VollyHudView.Action.SEND -> {
+                        hapticTick()
+                        performSubmitAction()
+                    }
+                    VollyHudView.Action.BACKSPACE -> Unit
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    bsRepeating = false
-                    mainHandler.removeCallbacks(bsRepeater)
-                    true
-                }
-                else -> false
+            }
+            onBackspaceDown = {
+                hapticTick()
+                deleteOneChar()
+                bsRepeating = true
+                mainHandler.postDelayed(bsRepeater, 360L)
+            }
+            onBackspaceUp = {
+                bsRepeating = false
+                mainHandler.removeCallbacks(bsRepeater)
             }
         }
-        val sendBtn = makeToolBtn("↵", dp) {
-            hapticTick()
-            performSubmitAction()
-        }
+        hudView = hud
+        root.addView(hud)
 
-        listOf(globeBtn, lang, histBtn, cfgBtn, bsBtn, sendBtn).forEach { b ->
-            bar.addView(b)
-        }
-        barContainer.addView(bar)
-        col.addView(barContainer)
-        root.addView(col)
-
-        // Inline History Drawer Overlay (exact panel height — never stretches!)
+        // Seamless Smoked-Obsidian History Drawer (borderless, exact panel height)
         val overlay = FrameLayout(this).apply {
             visibility = View.GONE
-            setBackgroundColor(Color.argb(246, 9, 12, 18))
+            setBackgroundColor(Color.argb(244, 8, 11, 16))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                totalPanelHeightPx,
+                totalHeightPx,
             )
         }
         val ovCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
         }
+        val maxColW = minOf(resources.displayMetrics.widthPixels, (480f * dp).toInt())
         val ovHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((16f * dp).toInt(), (10f * dp).toInt(), (12f * dp).toInt(), (8f * dp).toInt())
+            setPadding((18f * dp).toInt(), (10f * dp).toInt(), (14f * dp).toInt(), (6f * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(maxColW, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         ovHeader.addView(TextView(this).apply {
-            text = "Recent Dictations"
-            setTextColor(Color.rgb(232, 240, 250))
+            text = "Recent"
+            setTextColor(Color.rgb(236, 242, 252))
             textSize = 14f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         ovHeader.addView(TextView(this).apply {
-            text = "✕"
-            setTextColor(Color.rgb(160, 175, 195))
-            textSize = 16f
-            setPadding((12f * dp).toInt(), (4f * dp).toInt(), (12f * dp).toInt(), (4f * dp).toInt())
+            text = "Close"
+            setTextColor(Color.rgb(156, 172, 194))
+            textSize = 13.5f
+            setPadding((12f * dp).toInt(), (4f * dp).toInt(), (6f * dp).toInt(), (4f * dp).toInt())
             setOnClickListener { overlay.visibility = View.GONE }
         })
         ovCol.addView(ovHeader)
 
         val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            )
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(maxColW, 0, 1f)
         }
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((12f * dp).toInt(), 0, (12f * dp).toInt(), (12f * dp).toInt())
+            setPadding((14f * dp).toInt(), 0, (14f * dp).toInt(), (10f * dp).toInt())
         }
         historyList = list
         scroll.addView(list)
@@ -330,7 +270,7 @@ class VollyImeService : InputMethodService() {
         activeAppProfile = classifyAppProfile(info)
         hudView?.holdToTalk = cfg.holdToTalk
         hudView?.setLanguage(cfg.lang)
-        langBtn?.text = cfg.lang.uppercase()
+        hudView?.setTheme(cfg.palette, cfg.glowIntensity)
 
         if (hostChanged || (cfg.isConfigured && client?.authenticated != true)) {
             client?.connect(cfg)
@@ -345,6 +285,8 @@ class VollyImeService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        bsRepeating = false
+        mainHandler.removeCallbacks(bsRepeater)
         if (recording) {
             recording = false
             mic?.stop()
@@ -371,7 +313,7 @@ class VollyImeService : InputMethodService() {
         val cli = client
         if (cli == null || !cli.authenticated) {
             cli?.connect(cfg)
-            hudView?.setConnectionState(false, 0.0, "Reconnecting...")
+            hudView?.setConnectionState(false, 0.0, "Reconnecting…")
             return
         }
 
@@ -384,7 +326,7 @@ class VollyImeService : InputMethodService() {
 
         val recorder = VollyMicRecorder { samples, count, level ->
             cli.feedPcm(samples, count)
-            hudView?.updateLiveLevel(level) // lock-free volatile write; HUD samples on VSync!
+            hudView?.updateLiveLevel(level)
         }
         if (!recorder.start()) {
             cli.cancelSession()
@@ -421,21 +363,16 @@ class VollyImeService : InputMethodService() {
                     cfg = cfg.copy(lang = msg.nextLang)
                     prefs.setLang(msg.nextLang)
                     hudView?.setLanguage(msg.nextLang)
-                    langBtn?.text = msg.nextLang.uppercase()
                 }
             }
-            VwpProtocol.PIPE_SEND_ONLY -> {
-                performSubmitAction()
-            }
+            VwpProtocol.PIPE_SEND_ONLY -> performSubmitAction()
             VwpProtocol.PIPE_DELIVER -> {
                 val toPaste = msg.pasteText.ifEmpty { msg.finalText }
                 if (toPaste.isNotEmpty()) {
                     ic?.commitText(toPaste, 1)
                     hapticTick()
                 }
-                if (msg.autoSubmit) {
-                    performSubmitAction()
-                }
+                if (msg.autoSubmit) performSubmitAction()
             }
         }
         hudView?.setMode(VollyHudView.Mode.IDLE)
@@ -499,30 +436,30 @@ class VollyImeService : InputMethodService() {
         list.removeAllViews()
         if (loading) {
             list.addView(TextView(this).apply {
-                text = "Loading history from server..."
-                setTextColor(Color.rgb(140, 155, 175))
-                textSize = 13f
-                setPadding(0, (12f * dp).toInt(), 0, (12f * dp).toInt())
+                text = "Loading…"
+                setTextColor(Color.rgb(138, 152, 174))
+                textSize = 13.5f
+                setPadding((4f * dp).toInt(), (10f * dp).toInt(), 0, (10f * dp).toInt())
             })
             return
         }
         if (items.isEmpty()) {
             list.addView(TextView(this).apply {
-                text = "No recent dictations yet."
-                setTextColor(Color.rgb(140, 155, 175))
-                textSize = 13f
-                setPadding(0, (12f * dp).toInt(), 0, (12f * dp).toInt())
+                text = "No recent dictations"
+                setTextColor(Color.rgb(138, 152, 174))
+                textSize = 13.5f
+                setPadding((4f * dp).toInt(), (10f * dp).toInt(), 0, (10f * dp).toInt())
             })
             return
         }
         for (item in items) {
-            val row = TextView(this).apply {
+            list.addView(TextView(this).apply {
                 text = item.text
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(Color.rgb(232, 240, 250))
                 textSize = 14f
-                setPadding((10f * dp).toInt(), (11f * dp).toInt(), (10f * dp).toInt(), (11f * dp).toInt())
+                setPadding((6f * dp).toInt(), (10f * dp).toInt(), (6f * dp).toInt(), (10f * dp).toInt())
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -532,28 +469,7 @@ class VollyImeService : InputMethodService() {
                     hapticTick()
                     historyOverlay?.visibility = View.GONE
                 }
-            }
-            list.addView(row)
-            list.addView(View(this).apply {
-                setBackgroundColor(Color.argb(18, 255, 255, 255))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
             })
-        }
-    }
-
-    private fun makeToolBtn(label: String, dp: Float, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = label
-            gravity = Gravity.CENTER
-            textSize = if (label.length <= 2) 16f else 12.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Color.argb(200, 214, 226, 242))
-            background = null
-            layoutParams = LinearLayout.LayoutParams(0, (38f * dp).toInt(), 1f).apply {
-                marginStart = (2f * dp).toInt()
-                marginEnd = (2f * dp).toInt()
-            }
-            setOnClickListener { onClick() }
         }
     }
 
