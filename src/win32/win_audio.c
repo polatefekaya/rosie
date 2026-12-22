@@ -318,6 +318,18 @@ static DWORD WINAPI wasapi_worker(LPVOID arg) {
                         out_buf = (float *)realloc(out_buf, out_cap * sizeof(float));
                     }
                     if (out_buf) {
+                        /* Lightweight 3-tap anti-aliasing pre-filter before decimation (e.g. 48 kHz -> 16 kHz)
+                         * prevents high-frequency USB mic hiss (> 8 kHz) from aliasing into ASR/wake bands.
+                         */
+                        if (src_rate > VOLLY_WIN_SAMPLE_RATE && frames >= 3) {
+                            float p0 = prev_s;
+                            for (UINT32 i = 0; i + 1 < frames; i++) {
+                                float cur = mono_buf[i];
+                                mono_buf[i] = 0.25f * p0 + 0.50f * cur + 0.25f * mono_buf[i + 1];
+                                p0 = cur;
+                            }
+                            mono_buf[frames - 1] = 0.25f * p0 + 0.75f * mono_buf[frames - 1];
+                        }
                         size_t n_out = 0;
                         while (frac_pos < (double)frames && n_out < out_cap) {
                             int idx = (int)frac_pos;

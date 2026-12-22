@@ -31,8 +31,8 @@
 
 #define HUD_TIMER_ID    1
 #define HUD_FRAME_MS    8    /* ~125-144 Hz silky frame pacing with timeBeginPeriod(1) when visible */
-#define HUD_GLOW_W      320
-#define HUD_GLOW_H      80
+#define HUD_GLOW_W      240
+#define HUD_GLOW_H      60
 #define HUD_WAVE_BARS   26
 #define HUD_SURF_W      1440
 #define HUD_SURF_H      320
@@ -596,6 +596,17 @@ void volly_win_hud_set_caption(VollyWinHud *h, const char *utf8_text) {
     volly_win_hud_set_kinetic_caption(h, tmp, n, h->expr_mode);
 }
 
+static void hud_norm_word(const char *s, char *out, size_t cap) {
+    size_t j = 0;
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p && j + 1 < cap; p++) {
+            if (*p >= 'A' && *p <= 'Z') out[j++] = (char)(*p + ('a' - 'A'));
+            else if ((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p >= 0x80u) out[j++] = (char)*p;
+        }
+    }
+    out[j] = '\0';
+}
+
 void volly_win_hud_set_kinetic_caption(
     VollyWinHud *h, const VollyWinCaptionWord *words, size_t count, VollyExpressiveMode expr_mode
 ) {
@@ -604,8 +615,28 @@ void volly_win_hud_set_kinetic_caption(
     if (!words || count == 0) { h->cap_count = 0; return; }
     if (count > MAX_CAP_WORDS) count = MAX_CAP_WORDS;
 
+    /* Preserve surviving words via normalized-key LCP even when leading words scroll off! */
+    if (h->cap_count > 0) {
+        char first_nk[64], cur_nk[64];
+        hud_norm_word(words[0].text, first_nk, sizeof(first_nk));
+        size_t shift = 0;
+        for (size_t s = 0; s < h->cap_count; s++) {
+            hud_norm_word(h->cap_words[s].text, cur_nk, sizeof(cur_nk));
+            if (strcmp(cur_nk, first_nk) == 0) { shift = s; break; }
+        }
+        if (shift > 0 && shift < h->cap_count) {
+            memmove(&h->cap_words[0], &h->cap_words[shift], (h->cap_count - shift) * sizeof(WinCapWord));
+            h->cap_count -= shift;
+        }
+    }
+
     size_t keep = 0;
-    while (keep < count && keep < h->cap_count && strcmp(h->cap_words[keep].text, words[keep].text) == 0) {
+    while (keep < count && keep < h->cap_count) {
+        char k1[64], k2[64];
+        hud_norm_word(h->cap_words[keep].text, k1, sizeof(k1));
+        hud_norm_word(words[keep].text, k2, sizeof(k2));
+        if (strcmp(k1, k2) != 0) break;
+        volly_strlcpy(h->cap_words[keep].text, words[keep].text ? words[keep].text : "", sizeof(h->cap_words[keep].text));
         keep++;
     }
     for (size_t i = keep; i < count; i++) {

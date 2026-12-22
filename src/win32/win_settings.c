@@ -41,8 +41,8 @@
 #define SET_FRAME_MS       8
 #define SET_SURF_W         1440
 #define SET_SURF_H         440
-#define SET_GLOW_W         320
-#define SET_GLOW_H         80
+#define SET_GLOW_W         240
+#define SET_GLOW_H         60
 #define SET_PILL_BROWSE_W  620.0
 #define SET_PILL_SLIDER_W  448.0
 #define SET_PILL_CHOICE_W  486.0

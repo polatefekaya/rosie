@@ -29,8 +29,8 @@
 #define PICK_FRAME_MS   8
 #define PICK_SURF_W     1440
 #define PICK_SURF_H     460
-#define PICK_GLOW_W     320
-#define PICK_GLOW_H     80
+#define PICK_GLOW_W     240
+#define PICK_GLOW_H     60
 #define PICK_PILL_W     344.0f
 #define PICK_PILL_H     46.0f
 #define PICK_ROW_STEP   36.0f

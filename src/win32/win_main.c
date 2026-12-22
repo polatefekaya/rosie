@@ -549,19 +549,6 @@ static size_t win_find_speech_span(
     return active * 50; /* active speech ms */
 }
 
-static bool win_preview_looks_like_refusal(const char *s) {
-    if (!s || !*s) return true;
-    char *low = volly_utf8_tolower(s);
-    if (!low) return true;
-    bool bad = strstr(low, "no speech") || strstr(low, "cannot transcribe") ||
-               strstr(low, "didn't hear") || strstr(low, "audio is silent") ||
-               strstr(low, "nothing to transcribe") || strstr(low, "short audio clip") ||
-               strstr(low, "domain spelling") || strstr(low, "active window") ||
-               strstr(low, "prior sentence") || strstr(low, "output nothing");
-    free(low);
-    return bad;
-}
-
 typedef struct {
     char  text[64];
     float u_start, u_peak, u_end;
@@ -585,23 +572,52 @@ static void post_hud_kinetic_words(const WinPrevWord *committed, size_t c_cnt, c
     if (km->count == 0 || !PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_KINETIC, 0, (LPARAM)km)) free(km);
 }
 
-static size_t split_words_with_energy(
-    const char *text, const float *pcm, size_t n, const VollyConfig *cfg, WinPrevWord *out, size_t cap
+static void win_norm_alnum(const char *s, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t j = 0;
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p && j + 1 < cap; p++) {
+            if (*p >= 'A' && *p <= 'Z') out[j++] = (char)(*p + ('a' - 'A'));
+            else if ((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p >= 0x80u) out[j++] = (char)*p;
+        }
+    }
+    out[j] = '\0';
+}
+
+static size_t merge_words_lcp_with_energy(
+    const WinPrevWord *prev, size_t prev_n,
+    const char *text, const float *pcm, size_t n, const VollyConfig *cfg,
+    WinPrevWord *out, size_t cap
 ) {
+    char toks[32][64];
     size_t cnt = 0;
     const char *p = text;
-    while (*p && cnt < cap) {
+    while (*p && cnt < cap && cnt < 32) {
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
         if (!*p) break;
         const char *st = p;
         while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
         size_t len = (size_t)(p - st);
-        if (len >= sizeof(out[0].text)) len = sizeof(out[0].text) - 1;
-        memcpy(out[cnt].text, st, len);
-        out[cnt].text[len] = '\0';
+        if (len >= sizeof(toks[0])) len = sizeof(toks[0]) - 1;
+        memcpy(toks[cnt], st, len);
+        toks[cnt][len] = '\0';
         cnt++;
     }
-    for (size_t i = 0; i < cnt; i++) {
+
+    size_t lcp = 0;
+    size_t lim = (prev_n < cnt) ? prev_n : cnt;
+    while (lcp < lim) {
+        char k1[64], k2[64];
+        win_norm_alnum(prev[lcp].text, k1, sizeof(k1));
+        win_norm_alnum(toks[lcp], k2, sizeof(k2));
+        if (strcmp(k1, k2) != 0) break;
+        out[lcp] = prev[lcp];
+        volly_strlcpy(out[lcp].text, toks[lcp], sizeof(out[lcp].text));
+        lcp++;
+    }
+
+    for (size_t i = lcp; i < cnt; i++) {
+        volly_strlcpy(out[i].text, toks[i], sizeof(out[i].text));
         size_t w0  = (i * n) / cnt;
         size_t w1  = ((i + 1) * n) / cnt;
         size_t wm1 = w0 + (w1 - w0) / 3;
@@ -662,56 +678,42 @@ static DWORD WINAPI win_preview_worker(LPVOID arg) {
         if (n < (size_t)(VOLLY_WIN_SAMPLE_RATE / 2)) continue;
 
         double gain = a->cfg.audio_gain > 0.1 ? a->cfg.audio_gain : 1.0;
-        float min_rms = (float)(pow(10.0, a->cfg.audio_noise_gate_db / 20.0) / gain);
+        float min_rms = (float)(pow(10.0, a->cfg.audio_noise_gate_db / 20.0) / gain) * 0.55f;
         size_t sp0 = 0, sp1 = n;
         size_t speech_ms = win_find_speech_span(snap, n, min_rms, &sp0, &sp1);
-        if (speech_ms < 200) continue;
+        if (speech_ms < 180) continue;
 
-        /* Trim leading/trailing silence (100/140 ms pad) so Gemma 4 never hallucinates on room noise! */
-        const size_t lead_pad  = VOLLY_WIN_SAMPLE_RATE / 10;
-        const size_t trail_pad = (VOLLY_WIN_SAMPLE_RATE * 14) / 100;
-        size_t t0 = (sp0 > lead_pad) ? (sp0 - lead_pad) : 0;
-        size_t t1 = (sp1 + trail_pad < n) ? (sp1 + trail_pad) : n;
-        if (t1 <= t0 + (VOLLY_WIN_SAMPLE_RATE / 5)) continue;
-
-        const float *trimmed = snap + t0;
-        size_t       trim_n  = t1 - t0;
-        double       secs    = (double)trim_n / (double)VOLLY_WIN_SAMPLE_RATE;
-        int          max_tok = (int)(secs * 8.0) + 12;
-        if (max_tok < 16) max_tok = 16;
-        if (max_tok > 72) max_tok = 72;
-
-        char *sys = volly_llm_build_audio_preview_prompt(&a->cfg, a->active_lang);
-        if (!sys) continue;
-        char *raw = volly_gemma_generate_audio(
-            &a->cfg, sys, NULL, trimmed, trim_n, 0.0f, max_tok,
-            &a->cancel_req, true, NULL, NULL, NULL, NULL
+        /* Unified pure-C17 fast preview engine (auto-gain, UTF-8 sanitize, refusal & hallucination guard!) */
+        char *clean = volly_pipeline_transcribe_preview(
+            &a->cfg, snap, n, a->active_lang, &a->cancel_req, NULL
         );
-        free(sys);
 
-        if (raw && *raw && atomic_load(&a->preview_active) && !win_preview_looks_like_refusal(raw)) {
-            char *clean = volly_strip_whisper_hallucinations(raw, speech_ms < 600);
-            if (clean && *clean) {
-                active_n = split_words_with_energy(clean, trimmed, trim_n, &a->cfg, active, 32);
-                post_hud_kinetic_words(committed, committed_n, active, active_n);
-                a->model_loaded = true;
+        if (clean && *clean && atomic_load(&a->preview_active)) {
+            WinPrevWord merged[32];
+            const float *span_pcm = snap + sp0;
+            size_t span_n = (sp1 > sp0) ? (sp1 - sp0) : n;
+            size_t new_n = merge_words_lcp_with_energy(
+                active, active_n, clean, span_pcm, span_n, &a->cfg, merged, 32
+            );
+            memcpy(active, merged, new_n * sizeof(WinPrevWord));
+            active_n = new_n;
+            post_hud_kinetic_words(committed, committed_n, active, active_n);
+            a->model_loaded = true;
 
-                /* If speaker paused >= 750 ms after speech, commit this phrase cleanly! */
-                if (n > sp1 + (size_t)(VOLLY_WIN_SAMPLE_RATE * 75 / 100)) {
-                    for (size_t i = 0; i < active_n; i++) {
-                        if (committed_n >= 128) {
-                            memmove(&committed[0], &committed[1], 127 * sizeof(WinPrevWord));
-                            committed_n = 127;
-                        }
-                        committed[committed_n++] = active[i];
+            /* If speaker paused >= 750 ms after speech, commit this phrase cleanly! */
+            if (n > sp1 + (size_t)(VOLLY_WIN_SAMPLE_RATE * 75 / 100)) {
+                for (size_t i = 0; i < active_n; i++) {
+                    if (committed_n >= 128) {
+                        memmove(&committed[0], &committed[1], 127 * sizeof(WinPrevWord));
+                        committed_n = 127;
                     }
-                    active_n = 0;
-                    phrase_start = total_len;
+                    committed[committed_n++] = active[i];
                 }
+                active_n = 0;
+                phrase_start = total_len;
             }
-            free(clean);
         }
-        free(raw);
+        free(clean);
     }
 
     free(snap);

@@ -26,6 +26,8 @@
 
 #define GPU_FMT_CACHE_CAP    64
 #define GPU_LAYOUT_CACHE_CAP 128
+#define GPU_AURA_CACHE_CAP   8
+#define GPU_BLUR_CACHE_CAP   32
 #define GPU_BLUR_BUF_W       960
 #define GPU_BLUR_BUF_H       144
 #define GPU_SHADOW_PAD_X     46.0f
@@ -42,6 +44,9 @@ static const GUID kIID_DWriteFactory = {
 };
 static const GUID kIID_DXGIDevice = {
     0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c }
+};
+static const GUID kIID_DXGIDevice1 = {
+    0x77db970f, 0x6276, 0x48ba, { 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c }
 };
 static const GUID kIID_DXGIFactory2 = {
     0x50c83a1c, 0xe072, 0x4c48, { 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 }
@@ -183,6 +188,29 @@ struct GpuLayoutEntry {
     uint32_t           stamp;
 };
 
+struct GpuAuraBrush {
+    uint32_t                  rgb_key;
+    uint32_t                  stamp;
+    ID2D1RadialGradientBrush *br;
+};
+
+struct GpuBlurEntry {
+    char          text[64];
+    int           size_x10;
+    int           weight;
+    int           scale_x20;
+    int           sigma_x4;
+    uint32_t      rgb_key;
+    bool          shadow;
+    float         bw;
+    float         bh;
+    float         pad;
+    float         tw;
+    float         th;
+    uint32_t      stamp;
+    ID2D1Bitmap1 *bmp;
+};
+
 struct VollyWinGpu {
     HWND                  hwnd;
     int                   logical_w;
@@ -205,6 +233,17 @@ struct VollyWinGpu {
     ID2D1Bitmap1         *back_bmp;
     ID2D1SolidColorBrush *solid;
     ID2D1LinearGradientBrush *sheen_br;
+    ID2D1StrokeStyle     *round_stroke;
+
+    /* Cached gradient brushes (0 COM allocations per frame!) */
+    GpuAuraBrush          aura_cache[GPU_AURA_CACHE_CAP];
+    uint32_t              aura_tick;
+    ID2D1LinearGradientBrush *grad3_br;
+    uint32_t              grad3_key[3];
+    ID2D1LinearGradientBrush *hsl_br[3];
+    int                   hsl_key_h[3];
+    int                   hsl_key_s[3];
+    int                   hsl_key_l[3];
 
     ID2D1Bitmap1         *glow_bmp;
     int                   glow_w;
@@ -220,8 +259,12 @@ struct VollyWinGpu {
     ID2D1SolidColorBrush *blur_solid;
     ID2D1Bitmap1         *blur_bmp;
     ID2D1Effect          *blur_fx;
+    ID2D1Effect          *blur_fx_off;
+    GpuBlurEntry          blur_cache[GPU_BLUR_CACHE_CAP];
+    uint32_t              blur_tick;
 
     ID2D1RoundedRectangleGeometry *clip_geom;
+    float                          clip_x, clip_y, clip_w, clip_h;
     bool                           clip_active;
 
     IDWriteFactory       *dw_fac;
@@ -336,6 +379,12 @@ static bool gpu_bind_backbuffer(VollyWinGpu *g) {
         g->shadow_w = 0.0f;
         g->shadow_h = 0.0f;
     }
+    for (int i = 0; i < GPU_BLUR_CACHE_CAP; i++) {
+        if (g->blur_cache[i].bmp) {
+            g->blur_cache[i].bmp->Release();
+            g->blur_cache[i].bmp = nullptr;
+        }
+    }
     if (g->blur_dc) {
         D2D1_BITMAP_PROPERTIES1 bbp;
         memset(&bbp, 0, sizeof(bbp));
@@ -393,6 +442,13 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
     IDXGIDevice *dxgi_dev = nullptr;
     hr = g->d3d_dev->QueryInterface(kIID_DXGIDevice, (void **)&dxgi_dev);
     if (FAILED(hr) || !dxgi_dev) { volly_gpu_destroy(g); return nullptr; }
+
+    /* Cap GPU frame latency to 1 frame so DWM never stalls Present(0,0) behind stale frames! */
+    IDXGIDevice1 *dxgi_dev1 = nullptr;
+    if (SUCCEEDED(dxgi_dev->QueryInterface(kIID_DXGIDevice1, (void **)&dxgi_dev1)) && dxgi_dev1) {
+        dxgi_dev1->SetMaximumFrameLatency(1);
+        dxgi_dev1->Release();
+    }
 
     IDXGIAdapter *adapter = nullptr;
     IDXGIFactory2 *dxgi_fac = nullptr;
@@ -472,6 +528,15 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
         return nullptr;
     }
 
+    {
+        D2D1_STROKE_STYLE_PROPERTIES sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.startCap  = D2D1_CAP_STYLE_ROUND;
+        sp.endCap    = D2D1_CAP_STYLE_ROUND;
+        sp.lineJoin  = D2D1_LINE_JOIN_ROUND;
+        g->d2d_fac->CreateStrokeStyle(sp, nullptr, 0, &g->round_stroke);
+    }
+
     /* Pre-bake pill specular sheen brush ONCE (zero per-frame gradient collection allocations!). */
     {
         D2D1_GRADIENT_STOP sheen_stops[3] = {
@@ -538,6 +603,12 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
         g->blur_fx->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,  D2D1_PROPERTY_TYPE_ENUM, (const BYTE *)&bmode, sizeof(bmode));
         g->blur_fx->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_PROPERTY_TYPE_ENUM, (const BYTE *)&optm,  sizeof(optm));
     }
+    if (g->blur_dc && SUCCEEDED(g->blur_dc->CreateEffect(kCLSID_GaussianBlur, &g->blur_fx_off)) && g->blur_fx_off) {
+        UINT32 bmode = 0; /* D2D1_BORDER_MODE_SOFT */
+        UINT32 optm  = 0; /* D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED */
+        g->blur_fx_off->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,  D2D1_PROPERTY_TYPE_ENUM, (const BYTE *)&bmode, sizeof(bmode));
+        g->blur_fx_off->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_PROPERTY_TYPE_ENUM, (const BYTE *)&optm,  sizeof(optm));
+    }
 
     HMODULE dw_mod = LoadLibraryW(L"dwrite.dll");
     PFN_DWriteCreateFactory pfn_dw = nullptr;
@@ -597,8 +668,20 @@ extern "C" void volly_gpu_destroy(VollyWinGpu *g) {
     for (int i = 0; i < g->fmt_count; i++) {
         if (g->fmts[i].fmt) g->fmts[i].fmt->Release();
     }
-    if (g->clip_geom)  g->clip_geom->Release();
-    if (g->blur_fx)    g->blur_fx->Release();
+    for (int i = 0; i < GPU_BLUR_CACHE_CAP; i++) {
+        if (g->blur_cache[i].bmp) g->blur_cache[i].bmp->Release();
+    }
+    for (int i = 0; i < GPU_AURA_CACHE_CAP; i++) {
+        if (g->aura_cache[i].br) g->aura_cache[i].br->Release();
+    }
+    if (g->grad3_br) g->grad3_br->Release();
+    for (int i = 0; i < 3; i++) {
+        if (g->hsl_br[i]) g->hsl_br[i]->Release();
+    }
+    if (g->round_stroke) g->round_stroke->Release();
+    if (g->clip_geom)   g->clip_geom->Release();
+    if (g->blur_fx_off) g->blur_fx_off->Release();
+    if (g->blur_fx)     g->blur_fx->Release();
     if (g->blur_dc)    g->blur_dc->SetTarget(nullptr);
     if (g->shadow_bmp) g->shadow_bmp->Release();
     if (g->mist_bmp)   g->mist_bmp->Release();
@@ -699,27 +782,67 @@ extern "C" void volly_gpu_draw_mist(VollyWinGpu *g, float cx, float cy, float rx
     gsc->Release();
 }
 
+static uint32_t pack_rgb_key(double r, double g, double b) {
+    uint32_t ru = (uint32_t)lrint(dclamp(r, 0.0, 1.0) * 255.0);
+    uint32_t gu = (uint32_t)lrint(dclamp(g, 0.0, 1.0) * 255.0);
+    uint32_t bu = (uint32_t)lrint(dclamp(b, 0.0, 1.0) * 255.0);
+    return (ru << 16) | (gu << 8) | bu;
+}
+
 extern "C" void volly_gpu_draw_aura(VollyWinGpu *g, float cx, float cy, float rx, float ry, VollyGlowRgb col, float alpha) {
     if (!g || alpha <= 0.008f || rx <= 1.0f || ry <= 1.0f) return;
-    float cr = (float)col.r, cg = (float)col.g, cb = (float)col.b;
-    D2D1_GRADIENT_STOP stops[4] = {
-        { 0.00f, { cr, cg, cb, 0.36f * alpha } },
-        { 0.45f, { cr, cg, cb, 0.16f * alpha } },
-        { 0.80f, { cr, cg, cb, 0.03f * alpha } },
-        { 1.00f, { cr, cg, cb, 0.00f } },
-    };
-    ID2D1GradientStopCollection *gsc = nullptr;
-    if (FAILED(g->dc->CreateGradientStopCollection(stops, 4, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gsc)) || !gsc) {
-        return;
-    }
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rgp = { { cx, cy }, { 0.0f, 0.0f }, rx, ry };
+    uint32_t key = pack_rgb_key(col.r, col.g, col.b);
+    g->aura_tick++;
+
     ID2D1RadialGradientBrush *br = nullptr;
-    if (SUCCEEDED(g->dc->CreateRadialGradientBrush(rgp, gsc, &br)) && br) {
-        D2D1_ELLIPSE ell = { { cx, cy }, rx, ry };
-        g->dc->FillEllipse(ell, br);
-        br->Release();
+    int empty_idx = -1, oldest_idx = 0;
+    uint32_t oldest_st = 0xFFFFFFFFU;
+    for (int i = 0; i < GPU_AURA_CACHE_CAP; i++) {
+        if (!g->aura_cache[i].br) {
+            if (empty_idx < 0) empty_idx = i;
+            continue;
+        }
+        if (g->aura_cache[i].rgb_key == key) {
+            g->aura_cache[i].stamp = g->aura_tick;
+            br = g->aura_cache[i].br;
+            break;
+        }
+        if (g->aura_cache[i].stamp < oldest_st) {
+            oldest_st  = g->aura_cache[i].stamp;
+            oldest_idx = i;
+        }
     }
-    gsc->Release();
+
+    if (!br) {
+        float cr = (float)col.r, cg = (float)col.g, cb = (float)col.b;
+        D2D1_GRADIENT_STOP stops[4] = {
+            { 0.00f, { cr, cg, cb, 0.36f } },
+            { 0.45f, { cr, cg, cb, 0.16f } },
+            { 0.80f, { cr, cg, cb, 0.03f } },
+            { 1.00f, { cr, cg, cb, 0.00f } },
+        };
+        ID2D1GradientStopCollection *gsc = nullptr;
+        if (FAILED(g->dc->CreateGradientStopCollection(stops, 4, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gsc)) || !gsc) {
+            return;
+        }
+        D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rgp = { { cx, cy }, { 0.0f, 0.0f }, rx, ry };
+        if (SUCCEEDED(g->dc->CreateRadialGradientBrush(rgp, gsc, &br)) && br) {
+            int slot = (empty_idx >= 0) ? empty_idx : oldest_idx;
+            if (g->aura_cache[slot].br) g->aura_cache[slot].br->Release();
+            g->aura_cache[slot].rgb_key = key;
+            g->aura_cache[slot].stamp   = g->aura_tick;
+            g->aura_cache[slot].br      = br;
+        }
+        gsc->Release();
+        if (!br) return;
+    }
+
+    br->SetCenter({ cx, cy });
+    br->SetRadiusX(rx);
+    br->SetRadiusY(ry);
+    br->SetOpacity(alpha);
+    D2D1_ELLIPSE ell = { { cx, cy }, rx, ry };
+    g->dc->FillEllipse(ell, br);
 }
 
 extern "C" void volly_gpu_draw_frosted_pill(VollyWinGpu *g, float x, float y, float w, float h, float alpha) {
@@ -746,13 +869,14 @@ extern "C" void volly_gpu_draw_frosted_pill(VollyWinGpu *g, float x, float y, fl
             g->blur_dc->FillRoundedRectangle(sr, g->blur_solid);
             g->blur_dc->EndDraw();
 
-            /* Step B: bake Gaussian blur into cached shadow_bmp ONCE! */
+            /* Step B: bake Gaussian blur into cached shadow_bmp ONCE using blur_dc-affine effect! */
+            ID2D1Effect *fx = g->blur_fx_off ? g->blur_fx_off : g->blur_fx;
             float sigma = 11.5f;
-            g->blur_fx->SetInput(0, g->blur_bmp, TRUE);
-            g->blur_fx->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-                                 D2D1_PROPERTY_TYPE_FLOAT, (const BYTE *)&sigma, sizeof(sigma));
+            fx->SetInput(0, g->blur_bmp, TRUE);
+            fx->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+                         D2D1_PROPERTY_TYPE_FLOAT, (const BYTE *)&sigma, sizeof(sigma));
             ID2D1Image *out_img = nullptr;
-            g->blur_fx->GetOutput(&out_img);
+            fx->GetOutput(&out_img);
             if (out_img) {
                 g->blur_dc->SetTarget(g->shadow_bmp);
                 g->blur_dc->BeginDraw();
@@ -791,9 +915,13 @@ extern "C" void volly_gpu_draw_frosted_pill(VollyWinGpu *g, float x, float y, fl
 
 extern "C" void volly_gpu_push_pill_clip(VollyWinGpu *g, float x, float y, float w, float h) {
     if (!g || g->clip_active) return;
-    if (g->clip_geom) { g->clip_geom->Release(); g->clip_geom = nullptr; }
-    D2D1_ROUNDED_RECT rr = { { x, y, x + w, y + h }, h * 0.5f, h * 0.5f };
-    if (FAILED(g->d2d_fac->CreateRoundedRectangleGeometry(rr, &g->clip_geom)) || !g->clip_geom) return;
+    if (!g->clip_geom || fabsf(x - g->clip_x) > 0.25f || fabsf(y - g->clip_y) > 0.25f ||
+        fabsf(w - g->clip_w) > 0.25f || fabsf(h - g->clip_h) > 0.25f) {
+        if (g->clip_geom) { g->clip_geom->Release(); g->clip_geom = nullptr; }
+        D2D1_ROUNDED_RECT rr = { { x, y, x + w, y + h }, h * 0.5f, h * 0.5f };
+        if (FAILED(g->d2d_fac->CreateRoundedRectangleGeometry(rr, &g->clip_geom)) || !g->clip_geom) return;
+        g->clip_x = x; g->clip_y = y; g->clip_w = w; g->clip_h = h;
+    }
 
     D2D1_LAYER_PARAMETERS1 lp;
     memset(&lp, 0, sizeof(lp));
@@ -811,7 +939,6 @@ extern "C" void volly_gpu_pop_pill_clip(VollyWinGpu *g) {
     if (!g || !g->clip_active) return;
     g->dc->PopLayer();
     g->clip_active = false;
-    if (g->clip_geom) { g->clip_geom->Release(); g->clip_geom = nullptr; }
 }
 
 /* ---------- Crisp GPU Vector Shapes ---------- */
@@ -855,24 +982,32 @@ extern "C" void volly_gpu_fill_rrect_3color_grad(
     const VollyGlowRgb cols[3], float alpha
 ) {
     if (!g || alpha <= 0.004f || clip_w <= 0.1f || h <= 0.1f) return;
-    D2D1_GRADIENT_STOP stops[3] = {
-        { 0.0f, { (float)cols[0].r, (float)cols[0].g, (float)cols[0].b, 0.92f * alpha } },
-        { 0.5f, { (float)cols[1].r, (float)cols[1].g, (float)cols[1].b, 0.96f * alpha } },
-        { 1.0f, { (float)cols[2].r, (float)cols[2].g, (float)cols[2].b, 1.00f * alpha } },
-    };
-    ID2D1GradientStopCollection *gsc = nullptr;
-    if (FAILED(g->dc->CreateGradientStopCollection(stops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gsc)) || !gsc) {
-        return;
+    uint32_t k0 = pack_rgb_key(cols[0].r, cols[0].g, cols[0].b);
+    uint32_t k1 = pack_rgb_key(cols[1].r, cols[1].g, cols[1].b);
+    uint32_t k2 = pack_rgb_key(cols[2].r, cols[2].g, cols[2].b);
+    if (!g->grad3_br || g->grad3_key[0] != k0 || g->grad3_key[1] != k1 || g->grad3_key[2] != k2) {
+        if (g->grad3_br) { g->grad3_br->Release(); g->grad3_br = nullptr; }
+        D2D1_GRADIENT_STOP stops[3] = {
+            { 0.0f, { (float)cols[0].r, (float)cols[0].g, (float)cols[0].b, 0.92f } },
+            { 0.5f, { (float)cols[1].r, (float)cols[1].g, (float)cols[1].b, 0.96f } },
+            { 1.0f, { (float)cols[2].r, (float)cols[2].g, (float)cols[2].b, 1.00f } },
+        };
+        ID2D1GradientStopCollection *gsc = nullptr;
+        if (FAILED(g->dc->CreateGradientStopCollection(stops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gsc)) || !gsc) {
+            return;
+        }
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { x, y }, { x + full_w, y } };
+        g->dc->CreateLinearGradientBrush(lgp, gsc, &g->grad3_br);
+        gsc->Release();
+        if (!g->grad3_br) return;
+        g->grad3_key[0] = k0; g->grad3_key[1] = k1; g->grad3_key[2] = k2;
     }
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { x, y }, { x + full_w, y } };
-    ID2D1LinearGradientBrush *lbr = nullptr;
-    if (SUCCEEDED(g->dc->CreateLinearGradientBrush(lgp, gsc, &lbr)) && lbr) {
-        float mr = fminf(r, fminf(clip_w, h) * 0.5f);
-        D2D1_ROUNDED_RECT rr = { { x, y, x + clip_w, y + h }, mr, mr };
-        g->dc->FillRoundedRectangle(rr, lbr);
-        lbr->Release();
-    }
-    gsc->Release();
+    g->grad3_br->SetStartPoint({ x, y });
+    g->grad3_br->SetEndPoint({ x + full_w, y });
+    g->grad3_br->SetOpacity(alpha);
+    float mr = fminf(r, fminf(clip_w, h) * 0.5f);
+    D2D1_ROUNDED_RECT rr = { { x, y, x + clip_w, y + h }, mr, mr };
+    g->dc->FillRoundedRectangle(rr, g->grad3_br);
 }
 
 extern "C" void volly_gpu_fill_rrect_hsl_bar(
@@ -880,46 +1015,59 @@ extern "C" void volly_gpu_fill_rrect_hsl_bar(
     int ch, double cur_h, double cur_s, double cur_l, float alpha
 ) {
     if (!g || alpha <= 0.004f || w <= 1.0f || h <= 0.5f) return;
-    D2D1_GRADIENT_STOP stops[13];
-    UINT32 n_stops = 2;
+    int ci = (ch >= 0 && ch < 3) ? ch : 2;
+    int kh = (int)lrint(cur_h * 2.0);
+    int ks = (int)lrint(cur_s * 100.0);
+    int kl = (int)lrint(cur_l * 100.0);
 
-    if (ch == 0) {
-        n_stops = 13;
-        for (int k = 0; k <= 12; k++) {
-            double t = (double)k / 12.0;
-            VollyGlowRgb rc = volly_gpu_hsl_to_rgb(t * 360.0, fmax(0.55, cur_s), dclamp(cur_l, 0.38, 0.65));
-            stops[k].position = (float)t;
-            stops[k].color    = { (float)rc.r, (float)rc.g, (float)rc.b, 0.96f * alpha };
+    bool dirty = !g->hsl_br[ci] ||
+                 (ci == 0 && (g->hsl_key_s[0] != ks || g->hsl_key_l[0] != kl)) ||
+                 (ci == 1 && (g->hsl_key_h[1] != kh || g->hsl_key_l[1] != kl)) ||
+                 (ci == 2 && (g->hsl_key_h[2] != kh || g->hsl_key_s[2] != ks));
+    if (dirty) {
+        if (g->hsl_br[ci]) { g->hsl_br[ci]->Release(); g->hsl_br[ci] = nullptr; }
+        D2D1_GRADIENT_STOP stops[13];
+        UINT32 n_stops = 2;
+        if (ci == 0) {
+            n_stops = 13;
+            for (int k = 0; k <= 12; k++) {
+                double t = (double)k / 12.0;
+                VollyGlowRgb rc = volly_gpu_hsl_to_rgb(t * 360.0, fmax(0.55, cur_s), dclamp(cur_l, 0.38, 0.65));
+                stops[k].position = (float)t;
+                stops[k].color    = { (float)rc.r, (float)rc.g, (float)rc.b, 0.96f };
+            }
+        } else if (ci == 1) {
+            n_stops = 2;
+            VollyGlowRgb c0 = volly_gpu_hsl_to_rgb(cur_h, 0.0, cur_l);
+            VollyGlowRgb c1 = volly_gpu_hsl_to_rgb(cur_h, 1.0, cur_l);
+            stops[0] = { 0.0f, { (float)c0.r, (float)c0.g, (float)c0.b, 0.92f } };
+            stops[1] = { 1.0f, { (float)c1.r, (float)c1.g, (float)c1.b, 0.98f } };
+        } else {
+            n_stops = 3;
+            VollyGlowRgb c0 = volly_gpu_hsl_to_rgb(cur_h, cur_s, 0.20);
+            VollyGlowRgb c1 = volly_gpu_hsl_to_rgb(cur_h, cur_s, 0.52);
+            VollyGlowRgb c2 = volly_gpu_hsl_to_rgb(cur_h, cur_s, 0.85);
+            stops[0] = { 0.0f, { (float)c0.r, (float)c0.g, (float)c0.b, 0.94f } };
+            stops[1] = { 0.5f, { (float)c1.r, (float)c1.g, (float)c1.b, 0.98f } };
+            stops[2] = { 1.0f, { (float)c2.r, (float)c2.g, (float)c2.b, 0.98f } };
         }
-    } else if (ch == 1) {
-        n_stops = 2;
-        VollyGlowRgb c0 = volly_gpu_hsl_to_rgb(cur_h, 0.0, cur_l);
-        VollyGlowRgb c1 = volly_gpu_hsl_to_rgb(cur_h, 1.0, cur_l);
-        stops[0] = { 0.0f, { (float)c0.r, (float)c0.g, (float)c0.b, 0.92f * alpha } };
-        stops[1] = { 1.0f, { (float)c1.r, (float)c1.g, (float)c1.b, 0.98f * alpha } };
-    } else {
-        n_stops = 3;
-        VollyGlowRgb c0 = volly_gpu_hsl_to_rgb(cur_h, cur_s, 0.20);
-        VollyGlowRgb c1 = volly_gpu_hsl_to_rgb(cur_h, cur_s, 0.52);
-        VollyGlowRgb c2 = volly_gpu_hsl_to_rgb(cur_h, cur_s, 0.85);
-        stops[0] = { 0.0f, { (float)c0.r, (float)c0.g, (float)c0.b, 0.94f * alpha } };
-        stops[1] = { 0.5f, { (float)c1.r, (float)c1.g, (float)c1.b, 0.98f * alpha } };
-        stops[2] = { 1.0f, { (float)c2.r, (float)c2.g, (float)c2.b, 0.98f * alpha } };
+        ID2D1GradientStopCollection *gsc = nullptr;
+        if (FAILED(g->dc->CreateGradientStopCollection(stops, n_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gsc)) || !gsc) {
+            return;
+        }
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { x, y }, { x + w, y } };
+        g->dc->CreateLinearGradientBrush(lgp, gsc, &g->hsl_br[ci]);
+        gsc->Release();
+        if (!g->hsl_br[ci]) return;
+        g->hsl_key_h[ci] = kh; g->hsl_key_s[ci] = ks; g->hsl_key_l[ci] = kl;
     }
 
-    ID2D1GradientStopCollection *gsc = nullptr;
-    if (FAILED(g->dc->CreateGradientStopCollection(stops, n_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gsc)) || !gsc) {
-        return;
-    }
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { x, y }, { x + w, y } };
-    ID2D1LinearGradientBrush *lbr = nullptr;
-    if (SUCCEEDED(g->dc->CreateLinearGradientBrush(lgp, gsc, &lbr)) && lbr) {
-        float mr = fminf(r, fminf(w, h) * 0.5f);
-        D2D1_ROUNDED_RECT rr = { { x, y, x + w, y + h }, mr, mr };
-        g->dc->FillRoundedRectangle(rr, lbr);
-        lbr->Release();
-    }
-    gsc->Release();
+    g->hsl_br[ci]->SetStartPoint({ x, y });
+    g->hsl_br[ci]->SetEndPoint({ x + w, y });
+    g->hsl_br[ci]->SetOpacity(alpha);
+    float mr = fminf(r, fminf(w, h) * 0.5f);
+    D2D1_ROUNDED_RECT rr = { { x, y, x + w, y + h }, mr, mr };
+    g->dc->FillRoundedRectangle(rr, g->hsl_br[ci]);
 }
 
 extern "C" void volly_gpu_draw_waveform(
@@ -947,33 +1095,54 @@ extern "C" void volly_gpu_draw_sine_ribbon(
     VollyWinGpu *g, float x, float y, float w, float h,
     const VollyGlowRgb cols[3], double anim_time, float alpha
 ) {
-    if (!g || w <= 8.0f || alpha <= 0.008f) return;
-    const int segs = 48;
+    if (!g || !g->d2d_fac || w <= 8.0f || alpha <= 0.008f) return;
+
+    /* Exact 1:1 Linux render.c feathered single path ribbon (2 GPU strokes instead of 96 DrawLines!) */
+    ID2D1PathGeometry *path = nullptr;
+    if (FAILED(g->d2d_fac->CreatePathGeometry(&path)) || !path) return;
+    ID2D1GeometrySink *sink = nullptr;
+    if (FAILED(path->Open(&sink)) || !sink) { path->Release(); return; }
+
+    const int pts = 64;
     float cy  = y + h * 0.5f;
-    float amp = h * 0.28f;
-
-    for (int i = 0; i < segs; i++) {
-        float t0  = (float)i / (float)segs;
-        float t1  = (float)(i + 1) / (float)segs;
-        float tm  = (t0 + t1) * 0.5f;
-        float env = powf(sinf(tm * (float)M_PI), 0.75f);
-        float px0 = x + t0 * w;
-        float px1 = x + t1 * w;
-        float py0 = cy + amp * sinf(t0 * (float)(M_PI * 4.0) - (float)(anim_time * 5.2)) * sinf(t0 * (float)M_PI);
-        float py1 = cy + amp * sinf(t1 * (float)(M_PI * 4.0) - (float)(anim_time * 5.2)) * sinf(t1 * (float)M_PI);
-        VollyGlowRgb c = sample_cycle(cols, (double)tm - anim_time * 0.35);
-
-        D2D1_COLOR_F halo = { (float)c.r, (float)c.g, (float)c.b, 0.28f * env * alpha };
-        g->solid->SetColor(halo);
-        g->dc->DrawLine({ px0, py0 }, { px1, py1 }, g->solid, 6.5f, nullptr);
-
-        D2D1_COLOR_F core = {
-            (float)(c.r * 0.75 + 0.25), (float)(c.g * 0.75 + 0.25), (float)(c.b * 0.75 + 0.25),
-            0.96f * env * alpha
-        };
-        g->solid->SetColor(core);
-        g->dc->DrawLine({ px0, py0 }, { px1, py1 }, g->solid, 2.4f, nullptr);
+    float amp = fminf(h * 0.34f, 6.8f);
+    for (int i = 0; i <= pts; i++) {
+        float u   = (float)i / (float)pts;
+        float px  = x + u * w;
+        float env = sinf(u * (float)M_PI);
+        float es  = env * env;
+        float py  = cy + sinf(u * 13.5f - (float)(anim_time * 5.2)) * amp * (0.25f + 0.75f * es);
+        if (i == 0) sink->BeginFigure({ px, py }, D2D1_FIGURE_BEGIN_HOLLOW);
+        else        sink->AddLine({ px, py });
     }
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    sink->Close();
+    sink->Release();
+
+    const float s_pos[7]   = { 0.00f, 0.14f, 0.34f, 0.50f, 0.66f, 0.86f, 1.00f };
+    const float s_alpha[7] = { 0.00f, 0.42f, 0.92f, 1.00f, 0.92f, 0.42f, 0.00f };
+    double phase = anim_time * 0.52;
+    D2D1_GRADIENT_STOP stops[7];
+    for (int i = 0; i < 7; i++) {
+        VollyGlowRgb c = sample_cycle(cols, (double)s_pos[i] * 0.88 - phase);
+        stops[i].position = s_pos[i];
+        stops[i].color    = { (float)c.r, (float)c.g, (float)c.b, s_alpha[i] };
+    }
+
+    ID2D1GradientStopCollection *gsc = nullptr;
+    if (SUCCEEDED(g->dc->CreateGradientStopCollection(stops, 7, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gsc)) && gsc) {
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = { { x, cy }, { x + w, cy } };
+        ID2D1LinearGradientBrush *lbr = nullptr;
+        if (SUCCEEDED(g->dc->CreateLinearGradientBrush(lgp, gsc, &lbr)) && lbr) {
+            lbr->SetOpacity(0.24f * alpha);
+            g->dc->DrawGeometry(path, lbr, 7.5f, g->round_stroke);
+            lbr->SetOpacity(0.98f * alpha);
+            g->dc->DrawGeometry(path, lbr, 2.5f, g->round_stroke);
+            lbr->Release();
+        }
+        gsc->Release();
+    }
+    path->Release();
 }
 
 /* ---------- DirectWrite Vector Typography + Continuous GPU Gaussian DoF Blur ---------- */
@@ -1179,13 +1348,147 @@ extern "C" void volly_gpu_draw_text(
         return;
     }
 
-    /* TRUE continuous floating-point GPU CLSID_D2D1GaussianBlur (zero stepped/binary blur!) */
-    float pad = ceilf(blur_sigma * 3.0f) + 6.0f;
+    /* 32-slot LRU GPU Blurred-Text Bitmap Cache: eliminates up to 12 offscreen blur_dc flushes/frame! */
+    size_t ulen = strlen(utf8);
+    int sx10    = (int)lrintf(size_dip * 10.0f);
+    int sc20    = (int)lrintf(scale * 20.0f);
+    int sig4    = (int)lrintf(blur_sigma * 4.0f);
+    if (sig4 < 1) sig4 = 1;
+    float q_sig = (float)sig4 * 0.25f;
+    uint32_t rgb_key = pack_rgb_key(r, gg, b);
+    bool use_shadow  = shadow && q_sig < 1.4f;
+
+    if (ulen < sizeof(g->blur_cache[0].text)) {
+        g->blur_tick++;
+        int empty_idx = -1, oldest_idx = 0;
+        uint32_t oldest_st = 0xFFFFFFFFU;
+        for (int i = 0; i < GPU_BLUR_CACHE_CAP; i++) {
+            GpuBlurEntry *be = &g->blur_cache[i];
+            if (!be->bmp) {
+                if (empty_idx < 0) empty_idx = i;
+                continue;
+            }
+            if (be->size_x10 == sx10 && be->weight == weight && be->scale_x20 == sc20 &&
+                be->sigma_x4 == sig4 && be->rgb_key == rgb_key && be->shadow == use_shadow &&
+                strcmp(be->text, utf8) == 0) {
+                be->stamp = g->blur_tick;
+                D2D1_RECT_F dst_rc = {
+                    x + ax * scale - be->pad,
+                    cy - be->th * 0.5f * scale - be->pad,
+                    x + ax * scale - be->pad + be->bw,
+                    cy - be->th * 0.5f * scale - be->pad + be->bh,
+                };
+                D2D1_RECT_F src_rc = { 0.0f, 0.0f, be->bw, be->bh };
+                g->dc->DrawBitmap(be->bmp, &dst_rc, a, D2D1_INTERPOLATION_MODE_LINEAR, &src_rc, nullptr);
+                if (owned_ly) owned_ly->Release();
+                return;
+            }
+            if (be->stamp < oldest_st) {
+                oldest_st  = be->stamp;
+                oldest_idx = i;
+            }
+        }
+
+        /* Cache miss: bake tightly cropped blurred bitmap ONCE at alpha=1.0, then blit with `a`! */
+        float pad = ceilf(q_sig * 3.0f) + 6.0f;
+        float bw  = fminf(tw * scale + pad * 2.0f, (float)GPU_BLUR_BUF_W);
+        float bh  = fminf(th * scale + pad * 2.0f, (float)GPU_BLUR_BUF_H);
+        float cw  = fminf(bw + pad, (float)GPU_BLUR_BUF_W);
+        float ch  = fminf(bh + pad, (float)GPU_BLUR_BUF_H);
+        UINT32 px_w = (UINT32)ceilf(bw * g->dpi_scale);
+        UINT32 px_h = (UINT32)ceilf(bh * g->dpi_scale);
+        ID2D1Effect *fx = g->blur_fx_off;
+        if (fx && px_w >= 4 && px_h >= 4) {
+            g->blur_dc->SetTarget(g->blur_bmp);
+            g->blur_dc->BeginDraw();
+            g->blur_dc->SetTransform(mat_identity());
+            D2D1_RECT_F clip_rc = { 0.0f, 0.0f, cw, ch };
+            g->blur_dc->PushAxisAlignedClip(clip_rc, D2D1_ANTIALIAS_MODE_ALIASED);
+            D2D1_COLOR_F zero = { 0.0f, 0.0f, 0.0f, 0.0f };
+            g->blur_dc->Clear(zero);
+
+            D2D1_MATRIX_3X2_F sxf;
+            sxf._11 = scale; sxf._12 = 0.0f;
+            sxf._21 = 0.0f;  sxf._22 = scale;
+            sxf._31 = pad;
+            sxf._32 = pad + (th * 0.5f - 64.0f) * scale;
+            g->blur_dc->SetTransform(sxf);
+            draw_layout_pass(g->blur_dc, g->blur_solid, ly, 0.0f, 0.0f, r, gg, b, 1.0f, use_shadow);
+            g->blur_dc->SetTransform(mat_identity());
+            g->blur_dc->PopAxisAlignedClip();
+            g->blur_dc->EndDraw();
+
+            D2D1_BITMAP_PROPERTIES1 cbp;
+            memset(&cbp, 0, sizeof(cbp));
+            cbp.pixelFormat.format    = DXGI_FORMAT_B8G8R8A8_UNORM;
+            cbp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+            cbp.dpiX                  = g->dpi_scale * 96.0f;
+            cbp.dpiY                  = g->dpi_scale * 96.0f;
+            cbp.bitmapOptions         = D2D1_BITMAP_OPTIONS_TARGET;
+            ID2D1Bitmap1 *baked = nullptr;
+            if (SUCCEEDED(g->blur_dc->CreateBitmap({ px_w, px_h }, nullptr, 0, &cbp, &baked)) && baked) {
+                fx->SetInput(0, g->blur_bmp, TRUE);
+                fx->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+                             D2D1_PROPERTY_TYPE_FLOAT, (const BYTE *)&q_sig, sizeof(q_sig));
+                ID2D1Image *out_img = nullptr;
+                fx->GetOutput(&out_img);
+                if (out_img) {
+                    g->blur_dc->SetTarget(baked);
+                    g->blur_dc->BeginDraw();
+                    g->blur_dc->SetTransform(mat_identity());
+                    g->blur_dc->Clear(zero);
+                    D2D1_POINT_2F orig = { 0.0f, 0.0f };
+                    D2D1_RECT_F src_rc = { 0.0f, 0.0f, bw, bh };
+                    g->blur_dc->DrawImage(out_img, &orig, &src_rc, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                    g->blur_dc->EndDraw();
+                    out_img->Release();
+                }
+                g->blur_dc->SetTarget(g->blur_bmp);
+
+                int slot = (empty_idx >= 0) ? empty_idx : oldest_idx;
+                if (g->blur_cache[slot].bmp) g->blur_cache[slot].bmp->Release();
+                GpuBlurEntry *be = &g->blur_cache[slot];
+                memcpy(be->text, utf8, ulen + 1);
+                be->size_x10  = sx10;
+                be->weight    = weight;
+                be->scale_x20 = sc20;
+                be->sigma_x4  = sig4;
+                be->rgb_key   = rgb_key;
+                be->shadow    = use_shadow;
+                be->bw        = bw;
+                be->bh        = bh;
+                be->pad       = pad;
+                be->tw        = tw;
+                be->th        = th;
+                be->stamp     = g->blur_tick;
+                be->bmp       = baked;
+
+                D2D1_RECT_F dst_rc = {
+                    x + ax * scale - pad,
+                    cy - th * 0.5f * scale - pad,
+                    x + ax * scale - pad + bw,
+                    cy - th * 0.5f * scale - pad + bh,
+                };
+                D2D1_RECT_F src_rc = { 0.0f, 0.0f, bw, bh };
+                g->dc->DrawBitmap(baked, &dst_rc, a, D2D1_INTERPOLATION_MODE_LINEAR, &src_rc, nullptr);
+                if (owned_ly) owned_ly->Release();
+                return;
+            }
+        }
+    }
+
+    /* Fallback for very long uncached strings */
+    float pad = ceilf(q_sig * 3.0f) + 6.0f;
     float bw  = fminf(tw * scale + pad * 2.0f, (float)GPU_BLUR_BUF_W);
     float bh  = fminf(th * scale + pad * 2.0f, (float)GPU_BLUR_BUF_H);
+    float cw  = fminf(bw + pad, (float)GPU_BLUR_BUF_W);
+    float ch  = fminf(bh + pad, (float)GPU_BLUR_BUF_H);
 
+    g->blur_dc->SetTarget(g->blur_bmp);
     g->blur_dc->BeginDraw();
     g->blur_dc->SetTransform(mat_identity());
+    D2D1_RECT_F clip_rc = { 0.0f, 0.0f, cw, ch };
+    g->blur_dc->PushAxisAlignedClip(clip_rc, D2D1_ANTIALIAS_MODE_ALIASED);
     D2D1_COLOR_F zero = { 0.0f, 0.0f, 0.0f, 0.0f };
     g->blur_dc->Clear(zero);
 
@@ -1195,13 +1498,14 @@ extern "C" void volly_gpu_draw_text(
     sxf._31 = pad;
     sxf._32 = pad + (th * 0.5f - 64.0f) * scale;
     g->blur_dc->SetTransform(sxf);
-    draw_layout_pass(g->blur_dc, g->blur_solid, ly, 0.0f, 0.0f, r, gg, b, a, shadow && blur_sigma < 1.4f);
+    draw_layout_pass(g->blur_dc, g->blur_solid, ly, 0.0f, 0.0f, r, gg, b, a, use_shadow);
     g->blur_dc->SetTransform(mat_identity());
+    g->blur_dc->PopAxisAlignedClip();
     g->blur_dc->EndDraw();
 
     g->blur_fx->SetInput(0, g->blur_bmp, TRUE);
     g->blur_fx->SetValue((UINT32)D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-                         D2D1_PROPERTY_TYPE_FLOAT, (const BYTE *)&blur_sigma, sizeof(blur_sigma));
+                         D2D1_PROPERTY_TYPE_FLOAT, (const BYTE *)&q_sig, sizeof(q_sig));
     ID2D1Image *out_img = nullptr;
     g->blur_fx->GetOutput(&out_img);
     if (out_img) {
@@ -1234,6 +1538,7 @@ extern "C" void volly_gpu_draw_text_box(
     float bw  = fminf(w + pad * 2.0f, (float)GPU_BLUR_BUF_W);
     float bh  = fminf(h + pad * 2.0f, (float)GPU_BLUR_BUF_H);
 
+    g->blur_dc->SetTarget(g->blur_bmp);
     g->blur_dc->BeginDraw();
     g->blur_dc->SetTransform(mat_identity());
     D2D1_COLOR_F zero = { 0.0f, 0.0f, 0.0f, 0.0f };
