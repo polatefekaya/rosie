@@ -219,8 +219,10 @@ test:
 	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $(TEST_BIN) $(TEST_LIBS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
 
-# Cross-compile verification of Windows C17 core tests + Win32 platform shell from Linux (requires mingw-w64-gcc)
-MINGW_CC := x86_64-w64-mingw32-gcc
+# Cross-compile verification of Windows C17 core tests + Win32 GPU platform shell from Linux (requires mingw-w64)
+MINGW_CC  := x86_64-w64-mingw32-gcc
+MINGW_CXX := x86_64-w64-mingw32-g++
+WIN_ORT_INC := $(if $(wildcard build/win32-onnx/onnxruntime-win-x64-*/include),-isystem $(firstword $(wildcard build/win32-onnx/onnxruntime-win-x64-*/include)),$(if $(wildcard /usr/include/onnxruntime),-isystem /usr/include/onnxruntime,))
 WIN_SRCS := $(CORE_SRCS) \
             src/win32/win_audio.c \
             src/win32/win_media.c \
@@ -228,23 +230,27 @@ WIN_SRCS := $(CORE_SRCS) \
             src/win32/win_deliver.c \
             src/win32/win_game_guard.c \
             src/win32/win_tray.c \
+            src/win32/win_wake.c \
             src/win32/win_hud.c \
             src/win32/win_picker.c \
             src/win32/win_settings.c \
             src/win32/win_main.c
 WIN_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
-              -Isrc -O2 -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
+              -Isrc $(WIN_ORT_INC) -O2 -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
               -DVOLLY_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
               -DVOLLY_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
               -DVOLLY_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
               -DVOLLY_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
+WIN_CXXFLAGS := -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow -Isrc -O2
+WIN_LIBS := -mwindows -static-libgcc -luser32 -lgdi32 -lshell32 -lole32 -ld3d11 -ldxgi -ld2d1 -ldwrite -lwinmm -lm
 
 .PHONY: win32-check
 win32-check:
 	@mkdir -p build/win32
-	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) -o build/win32/volly_core_tests.exe -lm
-	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) -o build/win32/volly.exe -mwindows -luser32 -lgdi32 -lshell32 -lole32 -lm
-	@echo "Cross-compiled Windows binaries cleanly: build/win32/volly.exe & build/win32/volly_core_tests.exe"
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) -o build/win32/volly_core_tests.exe -static-libgcc -lm
+	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
+	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o -o build/win32/volly.exe $(WIN_LIBS)
+	@echo "Cross-compiled Windows GPU binaries cleanly: build/win32/volly.exe & build/win32/volly_core_tests.exe"
 
 info:
 	@echo "ASR_BACKEND     = $(ASR_BACKEND)"

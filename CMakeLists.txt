@@ -1,9 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
-project(volly C)
+project(volly LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Portable pure-C17 core library (ZERO GLib, ZERO GTK — builds on Linux, Windows MSVC/MinGW, macOS Clang!)
 add_library(volly_core STATIC
@@ -31,18 +34,21 @@ add_executable(volly_core_tests tests/test_core.c)
 target_link_libraries(volly_core_tests PRIVATE volly_core)
 add_test(NAME volly_core_tests COMMAND volly_core_tests)
 
-# Native Windows C17 target (WASAPI + WH_KEYBOARD_LL + 3-layer Game Guard + Layered Ambient-Glow HUD)
+# Native Windows C17 target (WASAPI + DirectComposition GPU HUD + ONNX Wake Word + 3-layer Game Guard)
 if(WIN32)
     option(VOLLY_WIN_ENABLE_LLAMA "Link llama.cpp + libmtmd into volly.exe (requires LLAMA_DIR)" ON)
     set(LLAMA_DIR "" CACHE PATH "Path to llama.cpp install prefix (containing include/ and lib/)")
+    set(ONNXRUNTIME_DIR "" CACHE PATH "Optional path to ONNX Runtime SDK (containing include/onnxruntime_c_api.h)")
 
     set(VOLLY_WIN_SRCS
+        src/win32/win_gpu.cpp
         src/win32/win_audio.c
         src/win32/win_media.c
         src/win32/win_hotkeys.c
         src/win32/win_deliver.c
         src/win32/win_game_guard.c
         src/win32/win_tray.c
+        src/win32/win_wake.c
         src/win32/win_hud.c
         src/win32/win_picker.c
         src/win32/win_settings.c
@@ -50,7 +56,11 @@ if(WIN32)
     )
 
     add_executable(volly WIN32 ${VOLLY_WIN_SRCS})
-    target_link_libraries(volly PRIVATE volly_core user32 gdi32 shell32 ole32)
+    target_link_libraries(volly PRIVATE volly_core user32 gdi32 shell32 ole32 d3d11 dxgi d2d1 dwrite winmm)
+
+    if(ONNXRUNTIME_DIR)
+        target_include_directories(volly PRIVATE "${ONNXRUNTIME_DIR}/include")
+    endif()
 
     if(VOLLY_WIN_ENABLE_LLAMA AND LLAMA_DIR)
         target_sources(volly PRIVATE src/core/volly_gemma_ctx.c)
@@ -61,9 +71,15 @@ if(WIN32)
     endif()
 
     if(MSVC)
-        target_compile_options(volly PRIVATE /W4 /utf-8 /experimental:c11atomics /D_CRT_SECURE_NO_WARNINGS)
+        target_compile_options(volly PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:/W4 /utf-8 /experimental:c11atomics /D_CRT_SECURE_NO_WARNINGS>
+            $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8 /EHs-c- /GR- /D_CRT_SECURE_NO_WARNINGS>
+        )
     else()
-        target_compile_options(volly PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+        target_compile_options(volly PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Wpedantic -Wshadow>
+            $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wshadow -fno-exceptions -fno-rtti>
+        )
     endif()
 endif()
 

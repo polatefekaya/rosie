@@ -51,12 +51,21 @@ Copy-Item $exeSrc "$InstallDir\volly.exe" -Force
 Get-ChildItem -Path $BundleDir -Filter "*.dll" | ForEach-Object {
     Copy-Item $_.FullName "$InstallDir\" -Force
 }
+$wakeSrc = Join-Path $BundleDir "models\wake"
+if (Test-Path $wakeSrc) {
+    $wakeDst = Join-Path $ModelsDir "wake"
+    New-Item -ItemType Directory -Force -Path $wakeDst | Out-Null
+    Get-ChildItem -Path $wakeSrc -Filter "*.onnx" | ForEach-Object {
+        Copy-Item $_.FullName "$wakeDst\" -Force
+    }
+    Write-Host "[OK] Installed bundled 'Hey Volly' ONNX wake-word models to $wakeDst" -ForegroundColor Green
+}
 $uninSrc = Join-Path $BundleDir "uninstall.ps1"
 if (-not (Test-Path $uninSrc)) { $uninSrc = Join-Path $PSScriptRoot "uninstall-windows.ps1" }
 if (Test-Path $uninSrc) {
     Copy-Item $uninSrc "$InstallDir\uninstall.ps1" -Force
 }
-Write-Host "[OK] Installed volly.exe + Vulkan runtime DLLs to $InstallDir" -ForegroundColor Green
+Write-Host "[OK] Installed volly.exe + Vulkan & ONNX runtime DLLs to $InstallDir" -ForegroundColor Green
 
 # 2. Download verified official ggml-org Gemma 4 GGUF + Q8_0 Audio mmproj (skips if already downloaded!)
 if ($Model -eq "e2b") {
@@ -124,6 +133,13 @@ interval_ms = 450
 [language]
 primary = "en"
 secondary = "tr"
+
+[wake]
+enabled = true
+model = "hey_volly"
+threshold = 0.50
+auto_stop = true
+auto_stop_silence_ms = 2200
 
 [game_mode]
 # Automatically unloads model to 0 MB VRAM for fullscreen, windowed, or high-VRAM games

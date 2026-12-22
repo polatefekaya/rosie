@@ -4,10 +4,11 @@
  *  - Pure-C17 portable `src/core/` (config, prompts, voice commands, history, spring physics, glow)
  *  - Unified Gemma 4 Audio + LLM engine (`volly_gemma_ctx` via llama.cpp + libmtmd)
  *  - Native WASAPI 16 kHz mic capture (`win_audio`)
- *  - Global WH_KEYBOARD_LL hotkeys (`win_hotkeys`)
+ *  - Native CPU-only ONNX "Hey Volly" Wake-Word listener (`win_wake`) + Auto-Stop on Silence
+ *  - OS-level RegisterHotKey + AltGr-safe WH_KEYBOARD_LL chord hotkeys (`win_hotkeys`)
  *  - Active-window App-Aware SendInput delivery (`win_deliver`)
  *  - 3-layer windowed/fullscreen/DXGI Game Guard (`win_game_guard`) -> 0 MB VRAM while gaming!
- *  - Borderless layered ambient-glow HUD (`win_hud`) & System Tray (`win_tray`)
+ *  - 144 Hz DirectComposition + Direct2D + DirectWrite GPU HUD, History Picker & Quick Settings
  */
 #define WIN32_LEAN_AND_MEAN
 
@@ -25,11 +26,13 @@
 #include "win_audio.h"
 #include "win_deliver.h"
 #include "win_game_guard.h"
+#include "win_gpu.h"
 #include "win_hotkeys.h"
 #include "win_hud.h"
 #include "win_picker.h"
 #include "win_settings.h"
 #include "win_tray.h"
+#include "win_wake.h"
 
 #include <math.h>
 #include <shellapi.h>
@@ -39,12 +42,14 @@
 #include <string.h>
 #include <windows.h>
 
-#define GUARD_TIMER_ID        2
-#define GUARD_INTERVAL_MS     3000
-#define WM_VOLLY_HUD_LEVEL    (WM_APP + 201)
-#define WM_VOLLY_HUD_CAPTION  (WM_APP + 202)
-#define WM_VOLLY_JOB_DONE     (WM_APP + 203)
-#define WM_VOLLY_HUD_KINETIC  (WM_APP + 204)
+#define GUARD_TIMER_ID         2
+#define GUARD_INTERVAL_MS      3000
+#define WM_VOLLY_HUD_LEVEL     (WM_APP + 201)
+#define WM_VOLLY_HUD_CAPTION   (WM_APP + 202)
+#define WM_VOLLY_JOB_DONE      (WM_APP + 203)
+#define WM_VOLLY_HUD_KINETIC   (WM_APP + 204)
+#define WM_VOLLY_WAKE_TRIGGER  (WM_APP + 205)
+#define WM_VOLLY_AUTO_STOP     (WM_APP + 206)
 
 typedef struct {
     size_t count;
@@ -61,43 +66,54 @@ typedef enum {
 } WinState;
 
 typedef struct {
-    HINSTANCE      hinst;
-    HWND           msg_hwnd;
-    VollyWinHud   *hud;
-    VollyConfig    cfg;
-    char          *cfg_path;
-    char          *ram_hist_path;
-    char          *disk_hist_path;
-    char           active_lang[16];
-    char           active_mic[128]; /* "" = Windows default mic; selectable from Tray or [audio] device */
-    VollyWinMicInfo tray_mics[VOLLY_WIN_MAX_MICS];
-    size_t         tray_mic_count;
+    HINSTANCE        hinst;
+    HWND             msg_hwnd;
+    VollyWinHud     *hud;
+    VollyWinWake    *wake;
+    char             wake_mic_bound[128];
+    VollyConfig      cfg;
+    char            *cfg_path;
+    char            *ram_hist_path;
+    char            *disk_hist_path;
+    char             active_lang[16];
+    char             active_mic[128];
+    VollyWinMicInfo  tray_mics[VOLLY_WIN_MAX_MICS];
+    size_t           tray_mic_count;
 
-    WinState       state;
-    bool           manual_game_mode;
-    bool           auto_game_mode;
-    bool           model_loaded;
-    bool           paused;
-    bool           voice_edit_active;
-    bool           auto_submit_armed;
-    char          *edit_selection;
-    char          *pause_buffer;
-    int64_t        last_activity_us;
+    WinState         state;
+    bool             manual_game_mode;
+    bool             auto_game_mode;
+    bool             model_loaded;
+    bool             paused;
+    bool             voice_edit_active;
+    bool             auto_submit_armed;
+    bool             wake_session;
+    char            *edit_selection;
+    char            *pause_buffer;
+    int64_t          last_activity_us;
 
-    VollyMutex     pcm_lock;
-    VollyWinAudio *audio;
-    float         *pcm;
-    size_t         pcm_len;
-    size_t         pcm_cap;
-    size_t         max_samples;
+    /* Auto-stop on silence tracking (accessed on WASAPI callback thread under pcm_lock) */
+    int64_t          rec_start_us;
+    int64_t          last_speech_us;
+    bool             speech_heard;
+    atomic_bool      auto_stop_posted;
 
-    atomic_bool    cancel_req;
-    atomic_bool    preview_active;
-    HANDLE         preview_thread;
-    HANDLE         worker_thread;
+    VollyMutex       pcm_lock;
+    VollyWinAudio   *audio;
+    float           *pcm;
+    size_t           pcm_len;
+    size_t           pcm_cap;
+    size_t           max_samples;
+
+    atomic_bool      cancel_req;
+    atomic_bool      preview_active;
+    HANDLE           preview_thread;
+    HANDLE           worker_thread;
 } WinApp;
 
 static WinApp g_app;
+
+static void sync_wake_listener(void);
 
 static void update_tray_tooltip(void) {
     wchar_t tip[128];
@@ -107,6 +123,8 @@ static void update_tray_tooltip(void) {
         swprintf(tip, 128, L"Volly — Polishing (%hs)...", g_app.active_lang);
     } else if (g_app.manual_game_mode || g_app.auto_game_mode) {
         swprintf(tip, 128, L"Volly — Game Mode (0 MB VRAM)");
+    } else if (volly_win_wake_is_running(g_app.wake)) {
+        swprintf(tip, 128, L"Volly — Ready (%hs) | \"Hey Volly\" or RCtrl+RAlt", g_app.active_lang);
     } else {
         swprintf(tip, 128, L"Volly — Ready (%hs) | RCtrl+RAlt", g_app.active_lang);
     }
@@ -120,6 +138,40 @@ static void unload_models_now(void) {
     g_app.model_loaded = false;
 }
 
+static void on_win_wake_triggered(float score, void *userdata) {
+    WinApp *a = (WinApp *)userdata;
+    if (!a || !a->msg_hwnd) return;
+    PostMessageW(a->msg_hwnd, WM_VOLLY_WAKE_TRIGGER, (WPARAM)(int)(score * 1000.0f), 0);
+}
+
+static void sync_wake_listener(void) {
+    if (!g_app.wake) return;
+    bool want = g_app.cfg.wake_enabled
+             && g_app.state == WIN_STATE_IDLE
+             && !g_app.manual_game_mode
+             && !g_app.auto_game_mode
+             && !volly_win_settings_is_open()
+             && !volly_win_picker_is_open();
+
+    bool running = volly_win_wake_is_running(g_app.wake);
+    bool mic_changed = strcmp(g_app.wake_mic_bound, g_app.active_mic) != 0;
+
+    if (!want) {
+        if (running) {
+            volly_win_wake_stop(g_app.wake);
+            update_tray_tooltip();
+        }
+        return;
+    }
+
+    if (!running || mic_changed) {
+        if (volly_win_wake_start(g_app.wake, &g_app.cfg, g_app.active_mic, on_win_wake_triggered, &g_app)) {
+            volly_strlcpy(g_app.wake_mic_bound, g_app.active_mic, sizeof(g_app.wake_mic_bound));
+        }
+        update_tray_tooltip();
+    }
+}
+
 #ifdef VOLLY_HAS_LLAMA
 static void post_hud_caption(const char *text) {
     if (!g_app.msg_hwnd) return;
@@ -130,7 +182,7 @@ static void post_hud_caption(const char *text) {
 }
 #endif
 
-/* Real-time WASAPI callback: updates HUD waveform level + appends 16 kHz mono F32 PCM. */
+/* Real-time WASAPI callback: updates HUD waveform level, appends 16 kHz mono PCM, checks auto-stop silence. */
 static void on_win_pcm(const float *samples, size_t count, void *userdata) {
     WinApp *a = (WinApp *)userdata;
     if (!a || !samples || count == 0) return;
@@ -147,6 +199,9 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
 
     int lvl_milli = (int)(norm * 1000.0);
     PostMessageW(a->msg_hwnd, WM_VOLLY_HUD_LEVEL, (WPARAM)lvl_milli, 0);
+
+    bool trigger_auto_stop = false;
+    bool had_speech        = false;
 
     volly_mutex_lock(&a->pcm_lock);
     if (a->state == WIN_STATE_RECORDING) {
@@ -168,8 +223,35 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
                 a->pcm_len += take;
             }
         }
+
+        /* Auto-Stop on Silence (matches Linux Volly hands-free ergonomics). */
+        int64_t now = volly_time_monotonic_us();
+        if (norm > 0.08) {
+            a->speech_heard   = true;
+            a->last_speech_us = now;
+        }
+        bool want_auto = (a->cfg.auto_stop_enabled || a->wake_session) && a->cfg.auto_stop_silence_ms >= 500;
+        if (want_auto && !atomic_load(&a->auto_stop_posted)) {
+            int64_t sil_us = (int64_t)a->cfg.auto_stop_silence_ms * 1000LL;
+            if (a->speech_heard) {
+                if ((now - a->last_speech_us) >= sil_us) {
+                    trigger_auto_stop = true;
+                    had_speech        = true;
+                }
+            } else if (a->wake_session) {
+                int64_t no_speech_limit = (sil_us * 2 > 4500000LL) ? (sil_us * 2) : 4500000LL;
+                if ((now - a->rec_start_us) >= no_speech_limit) {
+                    trigger_auto_stop = true;
+                    had_speech        = false;
+                }
+            }
+        }
     }
     volly_mutex_unlock(&a->pcm_lock);
+
+    if (trigger_auto_stop && !atomic_exchange(&a->auto_stop_posted, true)) {
+        PostMessageW(a->msg_hwnd, WM_VOLLY_AUTO_STOP, (WPARAM)(had_speech ? 1 : 0), 0);
+    }
 }
 
 #ifdef VOLLY_HAS_LLAMA
@@ -206,8 +288,8 @@ static void post_hud_kinetic(const char *text, const float *pcm, size_t n, const
     }
     if (km->count == 0) { free(km); return; }
     for (size_t i = 0; i < km->count; i++) {
-        size_t w0 = (i * n) / km->count;
-        size_t w1 = ((i + 1) * n) / km->count;
+        size_t w0  = (i * n) / km->count;
+        size_t w1  = ((i + 1) * n) / km->count;
         size_t wm1 = w0 + (w1 - w0) / 3;
         size_t wm2 = w0 + ((w1 - w0) * 2) / 3;
         float e0 = win_slice_energy(pcm, n, w0, wm1 > w0 ? wm1 : w1, cfg);
@@ -221,7 +303,6 @@ static void post_hud_kinetic(const char *text, const float *pcm, size_t n, const
     if (!PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_KINETIC, 0, (LPARAM)km)) free(km);
 }
 
-/* Rolling live-caption preview worker sharing the resident Gemma 4 Audio context. */
 static DWORD WINAPI win_preview_worker(LPVOID arg) {
     WinApp *a = (WinApp *)arg;
     const size_t max_win = (size_t)VOLLY_WIN_SAMPLE_RATE * 9;
@@ -345,7 +426,6 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
         return 0;
     }
 
-    /* Stitch any paused prefix + final segment. */
     char *full = NULL;
     if (a->pause_buffer && *a->pause_buffer && clean && *clean) {
         full = volly_asprintf("%s %s", a->pause_buffer, clean);
@@ -434,7 +514,6 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     }
     free(final_out);
 
-    /* If user triggered recording while Game Mode was active, evict VRAM right after pasting! */
     if (a->manual_game_mode || a->auto_game_mode || a->cfg.asr_on_demand_loading) {
         unload_models_now();
     }
@@ -443,8 +522,14 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     return 0;
 }
 
-static void start_recording(bool voice_edit) {
+static void start_recording(bool voice_edit, bool from_wake) {
     if (g_app.state != WIN_STATE_IDLE) return;
+    if (volly_win_settings_is_open()) volly_win_settings_request_close();
+    if (volly_win_picker_is_open())   volly_win_picker_close();
+
+    /* Stop idle wake listener first so WASAPI hands the mic cleanly to recording. */
+    if (g_app.wake) volly_win_wake_stop(g_app.wake);
+
     if (g_app.worker_thread) {
         WaitForSingleObject(g_app.worker_thread, 3000);
         CloseHandle(g_app.worker_thread);
@@ -456,20 +541,28 @@ static void start_recording(bool voice_edit) {
     g_app.voice_edit_active = (g_app.edit_selection != NULL);
     g_app.auto_submit_armed = false;
     g_app.paused            = false;
+    g_app.wake_session      = from_wake;
     atomic_store(&g_app.cancel_req, false);
+    atomic_store(&g_app.auto_stop_posted, false);
 
+    int64_t now = volly_time_monotonic_us();
     volly_mutex_lock(&g_app.pcm_lock);
     free(g_app.pcm);
-    g_app.pcm_cap     = (size_t)(VOLLY_WIN_SAMPLE_RATE * 8);
-    g_app.pcm         = (float *)calloc(g_app.pcm_cap, sizeof(float));
-    g_app.pcm_len     = 0;
-    g_app.max_samples = (size_t)g_app.cfg.asr_max_duration_secs * (size_t)VOLLY_WIN_SAMPLE_RATE;
-    g_app.state       = WIN_STATE_RECORDING;
+    g_app.pcm_cap        = (size_t)(VOLLY_WIN_SAMPLE_RATE * 8);
+    g_app.pcm            = (float *)calloc(g_app.pcm_cap, sizeof(float));
+    g_app.pcm_len        = 0;
+    g_app.max_samples    = (size_t)g_app.cfg.asr_max_duration_secs * (size_t)VOLLY_WIN_SAMPLE_RATE;
+    g_app.rec_start_us   = now;
+    g_app.last_speech_us = now;
+    g_app.speech_heard   = false;
+    g_app.state          = WIN_STATE_RECORDING;
     volly_mutex_unlock(&g_app.pcm_lock);
 
     g_app.audio = volly_win_audio_start(g_app.active_mic, on_win_pcm, &g_app);
     if (!g_app.audio) {
+        volly_win_log("audio: failed to open WASAPI capture device '%s'", g_app.active_mic);
         g_app.state = WIN_STATE_IDLE;
+        sync_wake_listener();
         return;
     }
 
@@ -515,6 +608,7 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
     if (!job) {
         g_app.state = WIN_STATE_IDLE;
         volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_HIDDEN, false);
+        sync_wake_listener();
         return;
     }
 
@@ -569,13 +663,15 @@ static void cancel_recording(void) {
 
     free(g_app.pause_buffer);   g_app.pause_buffer   = NULL;
     free(g_app.edit_selection); g_app.edit_selection = NULL;
-    g_app.paused = false;
+    g_app.paused       = false;
+    g_app.wake_session = false;
 
     if (g_app.cfg.audio_auto_pause_media) {
         volly_media_resume_paused();
     }
 
     volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_HIDDEN, false);
+    sync_wake_listener();
     update_tray_tooltip();
 }
 
@@ -591,22 +687,32 @@ static void switch_language(void) {
     update_tray_tooltip();
 }
 
+static void on_win_picker_done(const char *selected_text, bool copy_only, void *userdata) {
+    (void)userdata;
+    if (selected_text && *selected_text) {
+        if (copy_only) volly_win_copy_text(selected_text);
+        else           volly_win_paste_text(selected_text, g_app.cfg.asr_restore_clipboard, false);
+    }
+    sync_wake_listener();
+}
+
 static void open_history_picker(void) {
+    if (volly_win_picker_is_open()) {
+        volly_win_picker_close();
+        return;
+    }
     if (g_app.state != WIN_STATE_IDLE) return;
+    if (volly_win_settings_is_open()) volly_win_settings_request_close();
+
     VollyVec entries;
     volly_history_load(g_app.ram_hist_path, g_app.disk_hist_path, &g_app.cfg, &entries);
     if (entries.len == 0) {
         volly_vec_clear(&entries);
         return;
     }
-    bool copy_only = false;
-    char *picked = volly_win_picker_select(g_app.hinst, &g_app.cfg, g_app.active_lang, &entries, &copy_only);
+    if (g_app.wake) volly_win_wake_stop(g_app.wake);
+    volly_win_picker_open(g_app.hinst, &g_app.cfg, g_app.active_lang, &entries, on_win_picker_done, NULL);
     volly_vec_clear(&entries);
-    if (picked && *picked) {
-        if (copy_only) volly_win_copy_text(picked);
-        else           volly_win_paste_text(picked, g_app.cfg.asr_restore_clipboard, false);
-    }
-    free(picked);
 }
 
 static void on_win_settings_changed(const VollyConfig *cfg, void *userdata) {
@@ -614,6 +720,7 @@ static void on_win_settings_changed(const VollyConfig *cfg, void *userdata) {
     if (g_app.hud && cfg) {
         volly_win_hud_reload_config(g_app.hud, cfg);
     }
+    sync_wake_listener();
     update_tray_tooltip();
 }
 
@@ -622,11 +729,14 @@ static void open_quick_settings(void) {
         volly_win_settings_request_close();
         return;
     }
-    if (g_app.state == WIN_STATE_RECORDING) {
-        cancel_recording();
-    }
+    if (volly_win_picker_is_open()) volly_win_picker_close();
+    if (g_app.state == WIN_STATE_RECORDING) cancel_recording();
     if (g_app.state != WIN_STATE_IDLE) return;
-    volly_win_settings_run(
+
+    /* Pause idle wake listener while Settings is open so Custom Theme Studio can open the mic cleanly. */
+    if (g_app.wake) volly_win_wake_stop(g_app.wake);
+
+    volly_win_settings_open(
         g_app.hinst,
         &g_app.cfg,
         g_app.cfg_path,
@@ -635,7 +745,6 @@ static void open_quick_settings(void) {
         on_win_settings_changed,
         NULL
     );
-    if (g_app.hud) volly_win_hud_reload_config(g_app.hud, &g_app.cfg);
     update_tray_tooltip();
 }
 
@@ -646,10 +755,14 @@ static void run_guard_and_idle_tick(void) {
     if (gs.active && !g_app.auto_game_mode) {
         g_app.auto_game_mode = true;
         if (g_app.model_loaded) unload_models_now();
+        sync_wake_listener();
         update_tray_tooltip();
     } else if (!gs.active && g_app.auto_game_mode) {
         g_app.auto_game_mode = false;
+        sync_wake_listener();
         update_tray_tooltip();
+    } else {
+        sync_wake_listener();
     }
 
     int limit_s = g_app.cfg.asr_idle_unload_secs > 0
@@ -664,11 +777,15 @@ static void run_guard_and_idle_tick(void) {
 
 static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_HOTKEY:
+            volly_win_hotkeys_handle_wm_hotkey(wp);
+            return 0;
+
         case WM_VOLLY_HOTKEY:
             switch ((VollyWinHotkeyAction)wp) {
                 case VOLLY_HK_TOGGLE_RECORD:
                     if (g_app.state == WIN_STATE_RECORDING) stop_recording(false, false);
-                    else if (g_app.state == WIN_STATE_IDLE) start_recording(false);
+                    else if (g_app.state == WIN_STATE_IDLE) start_recording(false, false);
                     break;
                 case VOLLY_HK_PAUSE_TOGGLE:
                     if (g_app.state == WIN_STATE_RECORDING) {
@@ -676,7 +793,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         stop_recording(true, false);
                     } else if (g_app.state == WIN_STATE_IDLE && g_app.paused) {
                         g_app.paused = false;
-                        start_recording(false);
+                        start_recording(false, false);
                     }
                     break;
                 case VOLLY_HK_SWITCH_LANG:
@@ -689,7 +806,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     cancel_recording();
                     break;
                 case VOLLY_HK_VOICE_EDIT:
-                    if (g_app.state == WIN_STATE_IDLE) start_recording(true);
+                    if (g_app.state == WIN_STATE_IDLE) start_recording(true, false);
                     else if (g_app.state == WIN_STATE_RECORDING) stop_recording(false, false);
                     break;
                 case VOLLY_HK_HISTORY_PICK:
@@ -698,6 +815,19 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case VOLLY_HK_SETTINGS:
                     open_quick_settings();
                     break;
+            }
+            return 0;
+
+        case WM_VOLLY_WAKE_TRIGGER:
+            if (g_app.state == WIN_STATE_IDLE && !volly_win_settings_is_open() && !volly_win_picker_is_open()) {
+                start_recording(false, true);
+            }
+            return 0;
+
+        case WM_VOLLY_AUTO_STOP:
+            if (g_app.state == WIN_STATE_RECORDING) {
+                if (wp) stop_recording(false, false);
+                else    cancel_recording();
             }
             return 0;
 
@@ -732,11 +862,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_VOLLY_JOB_DONE:
             g_app.state            = WIN_STATE_IDLE;
+            g_app.wake_session     = false;
             g_app.last_activity_us = volly_time_monotonic_us();
             if (!g_app.paused && g_app.cfg.audio_auto_pause_media) {
                 volly_media_resume_paused();
             }
             volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_HIDDEN, false);
+            sync_wake_listener();
             update_tray_tooltip();
             return 0;
 
@@ -754,7 +886,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 );
             } else if (lp == WM_LBUTTONDBLCLK) {
                 if (g_app.state == WIN_STATE_RECORDING) stop_recording(false, false);
-                else if (g_app.state == WIN_STATE_IDLE) start_recording(false);
+                else if (g_app.state == WIN_STATE_IDLE) start_recording(false, false);
             }
             return 0;
 
@@ -762,18 +894,20 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             UINT cmd = LOWORD(wp);
             if (cmd == VOLLY_TRAY_CMD_MIC_DEFAULT) {
                 g_app.active_mic[0] = '\0';
+                sync_wake_listener();
                 return 0;
             }
             if (cmd >= VOLLY_TRAY_CMD_MIC_BASE &&
                 cmd < (UINT)(VOLLY_TRAY_CMD_MIC_BASE + (int)g_app.tray_mic_count)) {
                 size_t idx = (size_t)(cmd - VOLLY_TRAY_CMD_MIC_BASE);
                 volly_strlcpy(g_app.active_mic, g_app.tray_mics[idx].name, sizeof(g_app.active_mic));
+                sync_wake_listener();
                 return 0;
             }
             switch (cmd) {
                 case VOLLY_TRAY_CMD_TOGGLE_RECORD:
                     if (g_app.state == WIN_STATE_RECORDING) stop_recording(false, false);
-                    else if (g_app.state == WIN_STATE_IDLE) start_recording(false);
+                    else if (g_app.state == WIN_STATE_IDLE) start_recording(false, false);
                     break;
                 case VOLLY_TRAY_CMD_SWITCH_LANG:
                     switch_language();
@@ -787,6 +921,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case VOLLY_TRAY_CMD_GAME_MODE:
                     g_app.manual_game_mode = !g_app.manual_game_mode;
                     if (g_app.manual_game_mode) unload_models_now();
+                    sync_wake_listener();
                     update_tray_tooltip();
                     break;
                 case VOLLY_TRAY_CMD_FREE_VRAM:
@@ -805,6 +940,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         case WM_TIMER:
+            if (volly_win_hotkeys_on_timer(hwnd, wp)) return 0;
             if (wp == GUARD_TIMER_ID) run_guard_and_idle_tick();
             return 0;
 
@@ -828,12 +964,12 @@ static void ensure_starter_config(const char *path) {
         "cleanup_mode = \"faithful\"\n"
         "idle_unload_secs = 300\n"
         "app_aware = true\n"
-        "vocabulary = [\"Volly\", \"C17\", \"Ollama\", \"Vulkan\"]\n\n"
+        "vocabulary = [\"Volly\", \"C17\", \"Vulkan\"]\n\n"
         "[asr]\n"
         "idle_unload_secs = 300\n"
         "restore_clipboard = true\n\n"
         "[audio]\n"
-        "# Leave empty for Windows default mic, or set a substring like \"HyperX QuadCast\" (also switchable from System Tray!)\n"
+        "# Leave empty for Windows default mic, or switch anytime from System Tray -> Microphone\n"
         "device = \"\"\n"
         "noise_gate_db = -32.0\n\n"
         "[preview]\n"
@@ -842,6 +978,12 @@ static void ensure_starter_config(const char *path) {
         "[language]\n"
         "primary = \"en\"\n"
         "secondary = \"tr\"\n\n"
+        "[wake]\n"
+        "enabled = true\n"
+        "model = \"hey_volly\"\n"
+        "threshold = 0.50\n"
+        "auto_stop = true\n"
+        "auto_stop_silence_ms = 2200\n\n"
         "[game_mode]\n"
         "# Automatically frees 100% of VRAM when fullscreen, windowed, or DXGI high-VRAM games run\n"
         "enabled = true\n"
@@ -856,164 +998,40 @@ static void ensure_starter_config(const char *path) {
 int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     (void)hprev; (void)show;
 
-    /* Quick-Settings HUD 1:1 Linux visual parity snapshot dump (`--settings-dump <dir>`)! */
-    if (cmdline && strstr(cmdline, "--settings-dump")) {
-        SetProcessDPIAware();
-        VollyConfig scfg = {0};
-        volly_config_load(&scfg, NULL, NULL, NULL);
-        scfg.edge_margin_px = 26;
-        const char *dir = strstr(cmdline, "--settings-dump");
-        dir += strlen("--settings-dump");
-        while (*dir == ' ') dir++;
-        char out_dir[260] = ".";
-        if (*dir) volly_strlcpy(out_dir, dir, sizeof(out_dir));
+    volly_win_init_dpi();
 
-        char b1[320], b2[320], b3[320], b4[320], b5[320], b6[320], b7[320];
-        snprintf(b1, sizeof(b1), "%s\\win_set_browse.bmp",        out_dir);
-        snprintf(b2, sizeof(b2), "%s\\win_set_position.bmp",      out_dir);
-        snprintf(b3, sizeof(b3), "%s\\win_set_theme.bmp",         out_dir);
-        snprintf(b4, sizeof(b4), "%s\\win_set_custom_studio.bmp", out_dir);
-        snprintf(b5, sizeof(b5), "%s\\win_set_captions.bmp",      out_dir);
-        snprintf(b6, sizeof(b6), "%s\\win_set_slider.bmp",        out_dir);
-        snprintf(b7, sizeof(b7), "%s\\win_set_top_right.bmp",     out_dir);
-
-        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_BROWSE,        b1);
-        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_POSITION,      b2);
-        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_THEME,         b3);
-        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_CUSTOM_STUDIO, b4);
-        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_CAPTIONS,      b5);
-        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_SLIDER_MARGIN, b6);
-        volly_win_settings_render_snapshot_bmp(hinst, &scfg, "en", VOLLY_WIN_SET_SNAP_TOP_RIGHT,     b7);
-
-        volly_config_clear(&scfg);
-        return 0;
-    }
-
-    /* Headless/live visual showcase flags (`--preview-dump <dir>` or `--preview`) for testing Windows HUD! */
-    if (cmdline && strstr(cmdline, "--preview-dump")) {
-        SetProcessDPIAware();
+    /* Live GPU showcase mode (`volly.exe --preview`) for verifying 144 Hz DirectComposition HUD */
+    if (cmdline && strstr(cmdline, "--preview")) {
         VollyConfig pcfg = {0};
         volly_config_load(&pcfg, NULL, NULL, NULL);
         VollyWinHud *phud = volly_win_hud_create(hinst, &pcfg);
         if (phud) {
-            const char *dir = strstr(cmdline, "--preview-dump");
-            dir += strlen("--preview-dump");
-            while (*dir == ' ') dir++;
-            char out_dir[260] = ".";
-            if (*dir) volly_strlcpy(out_dir, dir, sizeof(out_dir));
-            char p1[320], p2[320], p3[320], p4[320], p5[320], p6[320], p7[320];
-            snprintf(p1, sizeof(p1), "%s\\win_preview_recording.bmp",     out_dir);
-            snprintf(p2, sizeof(p2), "%s\\win_preview_polishing.bmp",     out_dir);
-            snprintf(p3, sizeof(p3), "%s\\win_preview_edit.bmp",          out_dir);
-            snprintf(p4, sizeof(p4), "%s\\win_preview_lang_tr.bmp",       out_dir);
-            snprintf(p5, sizeof(p5), "%s\\win_preview_picker.bmp",        out_dir);
-            snprintf(p6, sizeof(p6), "%s\\win_preview_picker_search.bmp", out_dir);
-            snprintf(p7, sizeof(p7), "%s\\win_preview_top_right.bmp",     out_dir);
-
-            /* 1. Recording with exact Linux expressive volume-mapped captions! */
             static const VollyWinCaptionWord kDemo[] = {
-                { "whisper", 0.05f, 0.08f, 0.06f },
-                { "softly,", 0.10f, 0.14f, 0.12f },
-                { "speak",   0.40f, 0.48f, 0.44f },
-                { "normal,", 0.42f, 0.50f, 0.45f },
-                { "or",      0.52f, 0.62f, 0.58f },
+                { "whisper", 0.06f, 0.10f, 0.08f },
+                { "softly,", 0.12f, 0.16f, 0.14f },
+                { "speak",   0.42f, 0.50f, 0.45f },
+                { "normal,", 0.44f, 0.52f, 0.46f },
+                { "or",      0.55f, 0.65f, 0.60f },
                 { "SHOUT",   0.92f, 1.00f, 0.94f },
                 { "LOUD!",   0.95f, 1.00f, 0.90f },
             };
             volly_win_hud_set_mode(phud, VOLLY_GLOW_RECORDING, false);
-            for (int i = 0; i < 26; i++) {
-                float env = sinf((float)i / 25.0f * 3.14159f);
-                float v = 0.18f + 0.72f * env * (0.45f + 0.55f * fabsf(sinf((float)i * 0.55f)));
-                volly_win_hud_set_level(phud, v);
-            }
             volly_win_hud_set_kinetic_caption(phud, kDemo, VOLLY_ARRAY_LEN(kDemo), VOLLY_EXPR_CHAR);
-            volly_win_hud_render_snapshot_bmp(phud, 1.4, 5, 1.0, p1);
-
-            /* 2. Polishing with multi-line streaming caption & single feathered sine wave */
-            volly_win_hud_set_mode(phud, VOLLY_GLOW_TRANSCRIBING, false);
-            volly_win_hud_set_stage(phud, "Polishing");
-            volly_win_hud_set_caption(phud, "Whisper softly, speak normal, or shout loud — buttery spring captions.");
-            volly_win_hud_render_snapshot_bmp(phud, 2.2, 5, 1.0, p2);
-
-            /* 3. Voice Edit mode (warm gold-rose glow + gold "Editing" label) */
-            volly_win_hud_set_mode(phud, VOLLY_GLOW_TRANSCRIBING, true);
-            volly_win_hud_set_stage(phud, "Editing");
-            volly_win_hud_set_caption(phud, "Voice Edit shifts to a warm gold-rose glow while transforming text.");
-            volly_win_hud_render_snapshot_bmp(phud, 2.8, 5, 1.0, p3);
-
-            /* 4. Language Switch capsule (`[ TR ] · Türkçe` + crimson glow) */
-            volly_win_hud_set_mode(phud, VOLLY_GLOW_HIDDEN, false);
-            volly_win_hud_set_caption(phud, "");
-            volly_map_set(&pcfg.lang_themes, "tr", volly_strdup("crimson"));
-            volly_win_hud_show_lang_badge(phud, "en", "tr", &pcfg);
-            volly_win_hud_render_snapshot_bmp(phud, 3.4, 0, 1.0, p4);
-
-            volly_win_hud_destroy(phud);
-
-            /* 5. Interactive History Picker with depth-of-field blurred wheel! */
-            VollyVec demo_hist;
-            volly_vec_init(&demo_hist, free);
-            static const char *const kHist[] = {
-                "Don't stop until the Windows version looks identical to Linux...",
-                "I want you to take a screenshot of the Linux one and use it as base design.",
-                "Automatic 3-layer Game Mode unloads VRAM to 0 MB when games start.",
-                "Switch microphones anytime from the Windows System Tray menu.",
-            };
-            for (size_t i = 0; i < VOLLY_ARRAY_LEN(kHist); i++) {
-                VollyHistoryEntry *e = (VollyHistoryEntry *)calloc(1, sizeof(VollyHistoryEntry));
-                if (e) {
-                    e->ts      = 1700000000 - (int64_t)(i * 60);
-                    e->profile = volly_strdup("terminal");
-                    e->text    = volly_strdup(kHist[i]);
-                    volly_vec_push(&demo_hist, e);
-                }
-            }
-            volly_win_picker_render_snapshot_bmp(hinst, &pcfg, "en", &demo_hist, "", p5);
-            /* 6. Interactive History Picker with active search query ("Linux" luminous match glow!) */
-            volly_win_picker_render_snapshot_bmp(hinst, &pcfg, "en", &demo_hist, "Linux", p6);
-            for (size_t i = 0; i < demo_hist.len; i++) {
-                VollyHistoryEntry *e = (VollyHistoryEntry *)demo_hist.items[i];
-                free(e->profile);
-                free(e->text);
-            }
-            volly_vec_clear(&demo_hist);
-
-            /* 7. Top-Right orientation check (right-aligned pill, captions flipped BELOW, top-edge glow!) */
-            pcfg.position = VOLLY_POS_TOP_RIGHT;
-            VollyWinHud *thud = volly_win_hud_create(hinst, &pcfg);
-            if (thud) {
-                volly_win_hud_set_mode(thud, VOLLY_GLOW_RECORDING, false);
-                for (int i = 0; i < 26; i++) {
-                    float env = sinf((float)i / 25.0f * 3.14159f);
-                    volly_win_hud_set_level(thud, 0.22f + 0.68f * env * (0.45f + 0.55f * fabsf(sinf((float)i * 0.55f))));
-                }
-                volly_win_hud_set_kinetic_caption(thud, kDemo, VOLLY_ARRAY_LEN(kDemo), VOLLY_EXPR_CHAR);
-                volly_win_hud_render_snapshot_bmp(thud, 1.4, 5, 1.0, p7);
-                volly_win_hud_destroy(thud);
-            }
-        }
-        volly_config_clear(&pcfg);
-        return 0;
-    }
-
-    if (cmdline && strstr(cmdline, "--preview")) {
-        SetProcessDPIAware();
-        VollyConfig pcfg = {0};
-        volly_config_load(&pcfg, NULL, NULL, NULL);
-        VollyWinHud *phud = volly_win_hud_create(hinst, &pcfg);
-        if (phud) {
-            volly_win_hud_set_mode(phud, VOLLY_GLOW_RECORDING, false);
-            volly_win_hud_set_caption(phud, "Volly Windows HUD — live ambient glow preview");
             int64_t t0 = volly_time_monotonic_us();
             MSG pmsg;
-            while ((volly_time_monotonic_us() - t0) < 9000000LL) {
+            bool stage_set = false, lang_set = false;
+            while ((volly_time_monotonic_us() - t0) < 9500000LL) {
                 double el = (double)(volly_time_monotonic_us() - t0) / 1000000.0;
-                if (el < 4.0) {
-                    volly_win_hud_set_level(phud, 0.30f + 0.60f * fabsf(sinf((float)el * 5.2f)));
-                } else if (el < 6.8) {
-                    volly_win_hud_set_mode(phud, VOLLY_GLOW_TRANSCRIBING, false);
-                    volly_win_hud_set_stage(phud, "Polishing");
-                } else {
+                if (el < 4.2) {
+                    volly_win_hud_set_level(phud, 0.25f + 0.65f * fabsf(sinf((float)el * 5.2f)));
+                } else if (el < 7.0) {
+                    if (!stage_set) {
+                        stage_set = true;
+                        volly_win_hud_set_stage(phud, "Polishing");
+                        volly_win_hud_set_mode(phud, VOLLY_GLOW_TRANSCRIBING, false);
+                    }
+                } else if (!lang_set) {
+                    lang_set = true;
                     volly_win_hud_set_mode(phud, VOLLY_GLOW_HIDDEN, false);
                     volly_win_hud_set_caption(phud, "");
                     volly_map_set(&pcfg.lang_themes, "tr", volly_strdup("crimson"));
@@ -1023,7 +1041,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
                     TranslateMessage(&pmsg);
                     DispatchMessageW(&pmsg);
                 }
-                Sleep(30);
+                Sleep(10);
             }
             volly_win_hud_destroy(phud);
         }
@@ -1038,7 +1056,6 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
         return 0;
     }
 
-    SetProcessDPIAware();
     memset(&g_app, 0, sizeof(g_app));
     g_app.hinst = hinst;
     volly_mutex_init(&g_app.pcm_lock);
@@ -1061,6 +1078,9 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     free(data_dir);
     g_app.last_activity_us = volly_time_monotonic_us();
 
+    volly_win_log("startup: Volly Windows GPU v1.0 (dpi=%.2f, lang=%s, wake=%d)",
+                  (double)volly_win_get_dpi_scale(NULL), g_app.active_lang, g_app.cfg.wake_enabled ? 1 : 0);
+
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize        = sizeof(wc);
@@ -1077,10 +1097,12 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
         return 1;
     }
 
-    g_app.hud = volly_win_hud_create(hinst, &g_app.cfg);
+    g_app.hud  = volly_win_hud_create(hinst, &g_app.cfg);
+    g_app.wake = volly_win_wake_create();
     volly_win_tray_create(g_app.msg_hwnd);
     volly_win_hotkeys_install(g_app.msg_hwnd, g_app.cfg.double_tap_ms);
     SetTimer(g_app.msg_hwnd, GUARD_TIMER_ID, GUARD_INTERVAL_MS, NULL);
+    sync_wake_listener();
     update_tray_tooltip();
 
     MSG msg;
@@ -1090,7 +1112,11 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     }
 
     KillTimer(g_app.msg_hwnd, GUARD_TIMER_ID);
+    if (volly_win_settings_is_open()) volly_win_settings_request_close();
+    if (volly_win_picker_is_open())   volly_win_picker_close();
     cancel_recording();
+    volly_win_wake_destroy(g_app.wake);
+    g_app.wake = NULL;
     volly_media_reset();
     if (g_app.worker_thread) {
         WaitForSingleObject(g_app.worker_thread, 3000);

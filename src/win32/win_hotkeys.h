@@ -1,4 +1,4 @@
-/* Global low-level Windows keyboard hotkeys (WH_KEYBOARD_LL) matching Linux Volly ergonomics. */
+/* Global Windows keyboard hotkeys (RegisterHotKey + WH_KEYBOARD_LL) matching Linux Volly ergonomics. */
 #ifndef VOLLY_WIN_HOTKEYS_H
 #define VOLLY_WIN_HOTKEYS_H
 
@@ -10,7 +10,8 @@ extern "C" {
 #endif
 
 /* Posted to the main Volly message window (wParam = VollyWinHotkeyAction). */
-#define WM_VOLLY_HOTKEY (WM_APP + 101)
+#define WM_VOLLY_HOTKEY           (WM_APP + 101)
+#define VOLLY_HK_CHORD_TIMER_ID   77
 
 typedef enum {
     VOLLY_HK_TOGGLE_RECORD = 1, /* Right Ctrl + Right Alt */
@@ -23,8 +24,14 @@ typedef enum {
     VOLLY_HK_SETTINGS      = 8, /* Ctrl + Alt + , -> Quick-Settings HUD & Custom Theme Studio */
 } VollyWinHotkeyAction;
 
-/* Install the global WH_KEYBOARD_LL hook. `target_hwnd` receives WM_VOLLY_HOTKEY messages. */
+/* Install RegisterHotKey utility bindings + WH_KEYBOARD_LL chord hook. */
 bool volly_win_hotkeys_install(HWND target_hwnd, int double_tap_ms);
+
+/* Dispatch WM_HOTKEY received by `target_hwnd` (returns true if handled). */
+bool volly_win_hotkeys_handle_wm_hotkey(WPARAM wp);
+
+/* Dispatch WM_TIMER received by `target_hwnd` for chord disambiguation (returns true if handled). */
+bool volly_win_hotkeys_on_timer(HWND hwnd, UINT_PTR timer_id);
 
 /* Tell the hook whether recording is active (so Enter/Esc are only intercepted during recording). */
 void volly_win_hotkeys_set_recording(bool recording);
@@ -32,7 +39,7 @@ void volly_win_hotkeys_set_recording(bool recording);
 /* Temporarily ignore injected SendInput events while pasting. */
 void volly_win_hotkeys_set_suppressed(bool suppressed);
 
-/* Uninstall the global hook on shutdown. */
+/* Uninstall all hotkeys and hooks on shutdown. */
 void volly_win_hotkeys_uninstall(void);
 
 #ifdef __cplusplus

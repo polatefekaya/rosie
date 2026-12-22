@@ -1,27 +1,24 @@
-/* Native Windows 1:1 Pixel-Identical Twin of Volly's Linux Ambient-Glow HUD (strict C17).
+/* Native Windows 144 Hz GPU Ambient-Glow Dictation HUD (strict C17).
  *
- * Visual parity with Linux `src/hud.c` + `src/render.c` + `src/theme.c` + `src/caption.c`:
- *  1. Two-window DWM frosted architecture on Windows 10/11:
- *     - Back window (`WS_EX_LAYERED | WS_EX_TRANSPARENT`): wide 1440x320 ambient glow + dark
- *       contrast veil + floating multi-line expressive kinetic captions (zero blur halo!).
- *     - Front frosted pill window (`CreateRoundRectRgn` + `ACCENT_ENABLE_ACRYLICBLURBEHIND`):
- *       real Windows DWM frosted glass blur tinted smoked-obsidian `rgba(12, 15, 20, 0.78)`.
- *  2. Whisper-soft diffused Gaussian shadow (sigma=15px, max 0.34 alpha — zero hard edge!).
- *  3. Exact expressive caption S-curve (`16..29 px`, weights `400..800`, per-word/char arch,
- *     overdamped springs, multi-line baseline-aligned wrapping, 1.5x pill width, edge-leaning!).
- *  4. Exact `0:02` single-digit minute timer (NO red dot!), 26 cyclic cosine-eased waveform bars,
- *     single 2.5px luminous sine ribbon (`Polishing` / gold `Editing`), `[ TR ] · Türkçe`
- *     vertical slot-roller language flip, and Paused mode!
+ * Powered by `win_gpu.h` (DirectComposition + Direct2D + DirectWrite + Per-Monitor DPI v2):
+ *  - Zero CPU pixel rasterization, zero UpdateLayeredWindow, zero jagged CreateRoundRectRgn!
+ *  - Razor-sharp native HiDPI rendering on 100%/125%/150%/200% displays.
+ *  - Exact Linux visual parity: bezel-welded ambient glow + contrast scrim, smoked-obsidian
+ *    glass pill with true GPU Gaussian shadow, 0:02 single-digit timer, 26-bar cyclic
+ *    waveform, single feathered sine ribbon (Polishing / gold Editing), baseline-aligned
+ *    expressive kinetic captions (16..29 DIP, weights 400..800), and [ TR ] · Türkçe flip.
  */
 #define WIN32_LEAN_AND_MEAN
 
 #include "win_hud.h"
+#include "win_gpu.h"
 
 #include "core/volly_base.h"
 #include "core/volly_physics.h"
 #include "core/volly_voice_cmd.h"
 
 #include <math.h>
+#include <mmsystem.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,63 +29,14 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define HUD_TIMER_ID     1
-#define HUD_FRAME_MS     16
-#define HUD_GLOW_W       360
-#define HUD_GLOW_H       80
-#define HUD_WAVE_BARS    26
-#define HORIZ_SURF_W     1440
-#define HORIZ_SURF_H     320
-#define MAX_CAP_WORDS    28
-#define MAX_CAP_LINES    3
-
-/* Undocumented-but-standard Win10/11 SetWindowCompositionAttribute structs for real Acrylic blur. */
-typedef enum {
-    WCA_ACCENT_POLICY = 19,
-} VollyWinCompAttr;
-
-typedef enum {
-    ACCENT_DISABLED                   = 0,
-    ACCENT_ENABLE_BLURBEHIND          = 3,
-    ACCENT_ENABLE_ACRYLICBLURBEHIND   = 4,
-} VollyAccentState;
-
-typedef struct {
-    int      accent_state;
-    int      accent_flags;
-    uint32_t gradient_color; /* AABBGGRR */
-    int      animation_id;
-} VollyAccentPolicy;
-
-typedef struct {
-    int    attrib;
-    void  *data;
-    size_t size;
-} VollyWinCompAttrData;
-
-typedef BOOL (WINAPI *PFN_SetWindowCompositionAttribute)(HWND, VollyWinCompAttrData *);
-
-void volly_win_enable_acrylic_blur(HWND hwnd, uint32_t abgr_tint) {
-    if (!hwnd) return;
-    static HMODULE s_u32 = NULL;
-    static PFN_SetWindowCompositionAttribute s_set = NULL;
-    if (!s_u32) {
-        s_u32 = GetModuleHandleW(L"user32.dll");
-        if (s_u32) {
-            FARPROC fp = GetProcAddress(s_u32, "SetWindowCompositionAttribute");
-            memcpy(&s_set, &fp, sizeof(s_set));
-        }
-    }
-    if (!s_set) return;
-
-    VollyAccentPolicy pol;
-    memset(&pol, 0, sizeof(pol));
-    pol.accent_state   = ACCENT_ENABLE_ACRYLICBLURBEHIND;
-    pol.accent_flags   = 2; /* draw all borders smoothly */
-    pol.gradient_color = abgr_tint;
-    VollyWinCompAttrData data = { WCA_ACCENT_POLICY, &pol, sizeof(pol) };
-    s_set(hwnd, &data);
-}
+#define HUD_TIMER_ID    1
+#define HUD_FRAME_MS    8    /* ~125-144 Hz silky frame pacing with timeBeginPeriod(1) when visible */
+#define HUD_GLOW_W      320
+#define HUD_GLOW_H      80
+#define HUD_WAVE_BARS   26
+#define HUD_SURF_W      1440
+#define HUD_SURF_H      320
+#define MAX_CAP_WORDS   28
 
 typedef struct {
     char        text[64];
@@ -101,24 +49,10 @@ typedef struct {
 } WinCapWord;
 
 struct VollyWinHud {
-    HWND            hwnd;       /* Back layered window: ambient glow + floating captions */
-    HWND            blur_hwnd;  /* Front DWM Acrylic frosted pill backdrop (click-through) */
-    HDC             mem_dc;
-    HBITMAP         dib;
-    HBITMAP         old_bmp;
-    uint8_t        *pixels;
-
-    HDC             txt_dc;
-    HBITMAP         txt_dib;
-    HBITMAP         txt_old;
-    uint8_t        *txt_px;
-    int             txt_w;
-    int             txt_h;
-
-    int             surf_w;
-    int             surf_h;
-    int             win_x;
-    int             win_y;
+    HWND                hwnd;
+    VollyWinGpu        *gpu;
+    int                 logical_w;
+    int                 logical_h;
 
     VollyPosition       position;
     double              glow_intensity;
@@ -127,68 +61,52 @@ struct VollyWinHud {
     VollyExpressiveMode expr_mode;
     VollyGlowRgb        palette[3];
 
-    VollyGlowMode   mode;
-    bool            edit_mode;
-    bool            visible;
-    bool            timer_running;
-    bool            snapshot_mode;
-    int             snapshot_timer_secs;
+    VollyGlowMode       mode;
+    bool                edit_mode;
+    bool                visible;
+    bool                timer_running;
 
-    VollySpring     enter_spring;
-    VollySpring     level_spring;
-    VollySpring     lang_spring;
-    double          level_target;
-    double          anim_time;
-    int64_t         last_tick_us;
-    int64_t         rec_start_us;
-    double          badge_until_s;
+    VollySpring         enter_spring;
+    VollySpring         level_spring;
+    VollySpring         pill_w_spring;
+    VollySpring         lang_spring;
+    double              level_target;
+    double              anim_time;
+    int64_t             last_tick_us;
+    int64_t             rec_start_us;
+    double              badge_until_s;
 
-    float           bars[HUD_WAVE_BARS];
-    int             bar_head;
+    double              bars[HUD_WAVE_BARS];
+    int                 bar_head;
 
-    WinCapWord      cap_words[MAX_CAP_WORDS];
-    size_t          cap_count;
-    bool            cap_streaming;
+    WinCapWord          cap_words[MAX_CAP_WORDS];
+    size_t              cap_count;
+    bool                cap_streaming;
 
-    char            stage[64];
-    char            from_lang[16];
-    char            lang_code[16];
-    char            lang_name[48];
+    char                stage[64];
+    char                from_lang[16];
+    char                lang_code[16];
+    char                lang_name[48];
 
-    uint8_t         glow_small[HUD_GLOW_W * HUD_GLOW_H * 4];
+    uint8_t             glow_small[HUD_GLOW_W * HUD_GLOW_H * 4];
 };
 
-static double clamp01(double v) {
-    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+static double dclamp(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static VollyGlowRgb sample_cycle(const VollyGlowRgb c[3], double u) {
-    double wrapped = u - floor(u);
-    double pos     = wrapped * 3.0;
-    int    idx     = ((int)pos) % 3;
-    int    nxt     = (idx + 1) % 3;
-    double frac    = pos - floor(pos);
-    double t       = 0.5 - 0.5 * cos(frac * M_PI);
-    return (VollyGlowRgb){
-        c[idx].r + (c[nxt].r - c[idx].r) * t,
-        c[idx].g + (c[nxt].g - c[idx].g) * t,
-        c[idx].b + (c[nxt].b - c[idx].b) * t,
-    };
-}
-
-/* Exact Linux src/caption.c S-curve: whisper 16px (400) -> normal 22px (500) -> SHOUT 29px (800). */
-static int intensity_to_px(double u) {
-    double c = clamp01(u);
+static float intensity_to_dip(double u) {
+    double c = dclamp(u, 0.0, 1.0);
     double s = 0.55 * (log1p(2.5 * c) / log1p(2.5)) + 0.45 * pow(c, 1.35);
-    return (int)(16.0 + 13.0 * s + 0.5);
+    return (float)(16.0 + 13.0 * s);
 }
 
 static int intensity_to_weight(double u) {
-    if (u >= 0.85) return FW_EXTRABOLD;
-    if (u >= 0.68) return FW_BOLD;
-    if (u >= 0.52) return FW_SEMIBOLD;
-    if (u >= 0.22) return FW_MEDIUM;
-    return FW_NORMAL;
+    if (u >= 0.85) return 800;
+    if (u >= 0.68) return 700;
+    if (u >= 0.52) return 600;
+    if (u >= 0.22) return 500;
+    return 400;
 }
 
 static bool parse_hex_rgb(const char *hex, VollyGlowRgb *out) {
@@ -208,875 +126,350 @@ static void resolve_palette(const VollyConfig *cfg, const char *lang_code, Volly
     out[2] = (VollyGlowRgb){ 0.08, 0.88, 0.84 };
     if (!cfg) return;
 
-    const char *theme_name = NULL;
+    const char *tn = NULL;
     if (lang_code && *lang_code) {
         char *low = volly_utf8_tolower(lang_code);
-        theme_name = (const char *)volly_map_get(&cfg->lang_themes, low);
+        tn = (const char *)volly_map_get(&cfg->lang_themes, low);
         free(low);
     }
-
-    if (theme_name && *theme_name) {
-        char *low = volly_utf8_tolower(theme_name);
+    if (tn && *tn) {
+        char *low = volly_utf8_tolower(tn);
         const VollyNamedTheme *nt = (const VollyNamedTheme *)volly_map_get(&cfg->named_themes, low);
         free(low);
-        if (nt && nt->count >= 3) {
-            parse_hex_rgb(nt->colors[0], &out[0]);
-            parse_hex_rgb(nt->colors[1], &out[1]);
-            parse_hex_rgb(nt->colors[2], &out[2]);
+        if (nt && nt->count > 0) {
+            for (size_t i = 0; i < 3; i++) {
+                const char *hx = nt->colors[i < nt->count ? i : nt->count - 1];
+                parse_hex_rgb(hx, &out[i]);
+            }
             return;
         }
-        if (volly_str_ieq(theme_name, "aurora")) {
-            out[0] = (VollyGlowRgb){ 0.08, 0.90, 0.66 };
-            out[1] = (VollyGlowRgb){ 0.14, 0.72, 1.00 };
-            out[2] = (VollyGlowRgb){ 0.54, 0.34, 1.00 };
-            return;
-        }
-        if (volly_str_ieq(theme_name, "sunset")) {
-            out[0] = (VollyGlowRgb){ 1.00, 0.32, 0.42 };
-            out[1] = (VollyGlowRgb){ 0.96, 0.28, 0.68 };
-            out[2] = (VollyGlowRgb){ 0.56, 0.32, 0.98 };
-            return;
-        }
-        if (volly_str_ieq(theme_name, "custom") && cfg->custom_color_count > 0) {
+        if (volly_str_ieq(tn, "custom") && cfg->custom_color_count > 0) {
             for (size_t i = 0; i < 3; i++) {
                 const char *hx = cfg->custom_colors[i < cfg->custom_color_count ? i : cfg->custom_color_count - 1];
                 parse_hex_rgb(hx, &out[i]);
             }
             return;
         }
-        if (volly_str_ieq(theme_name, "crimson")) {
-            out[0] = (VollyGlowRgb){ 0.91, 0.12, 0.20 };
-            out[1] = (VollyGlowRgb){ 1.00, 0.30, 0.35 };
-            out[2] = (VollyGlowRgb){ 1.00, 0.52, 0.56 };
-            return;
-        }
+        if (volly_str_ieq(tn, "aurora"))  { out[0]=(VollyGlowRgb){0.08,0.90,0.66}; out[1]=(VollyGlowRgb){0.14,0.72,1.00}; out[2]=(VollyGlowRgb){0.54,0.34,1.00}; return; }
+        if (volly_str_ieq(tn, "sunset"))  { out[0]=(VollyGlowRgb){1.00,0.32,0.42}; out[1]=(VollyGlowRgb){0.96,0.28,0.68}; out[2]=(VollyGlowRgb){0.56,0.32,0.98}; return; }
+        if (volly_str_ieq(tn, "crimson")) { out[0]=(VollyGlowRgb){0.91,0.12,0.20}; out[1]=(VollyGlowRgb){1.00,0.30,0.35}; out[2]=(VollyGlowRgb){1.00,0.52,0.56}; return; }
+        if (volly_str_ieq(tn, "matugen")) { out[0]=(VollyGlowRgb){0.35,0.85,0.78}; out[1]=(VollyGlowRgb){0.56,0.75,0.95}; out[2]=(VollyGlowRgb){0.62,0.88,0.84}; return; }
+        if (volly_str_ieq(tn, "gemini"))  return;
     }
 
-    if (cfg->palette == VOLLY_PAL_AURORA) {
-        out[0] = (VollyGlowRgb){ 0.08, 0.90, 0.66 };
-        out[1] = (VollyGlowRgb){ 0.14, 0.72, 1.00 };
-        out[2] = (VollyGlowRgb){ 0.54, 0.34, 1.00 };
+    if (cfg->palette == VOLLY_PAL_CUSTOM && cfg->custom_color_count > 0) {
+        for (size_t i = 0; i < 3; i++) {
+            const char *hx = cfg->custom_colors[i < cfg->custom_color_count ? i : cfg->custom_color_count - 1];
+            parse_hex_rgb(hx, &out[i]);
+        }
+    } else if (cfg->palette == VOLLY_PAL_AURORA) {
+        out[0]=(VollyGlowRgb){0.08,0.90,0.66}; out[1]=(VollyGlowRgb){0.14,0.72,1.00}; out[2]=(VollyGlowRgb){0.54,0.34,1.00};
     } else if (cfg->palette == VOLLY_PAL_SUNSET) {
-        out[0] = (VollyGlowRgb){ 1.00, 0.32, 0.42 };
-        out[1] = (VollyGlowRgb){ 0.96, 0.28, 0.68 };
-        out[2] = (VollyGlowRgb){ 0.56, 0.32, 0.98 };
-    } else if (cfg->palette == VOLLY_PAL_CUSTOM && cfg->custom_color_count >= 3) {
-        parse_hex_rgb(cfg->custom_colors[0], &out[0]);
-        parse_hex_rgb(cfg->custom_colors[1], &out[1]);
-        parse_hex_rgb(cfg->custom_colors[2], &out[2]);
+        out[0]=(VollyGlowRgb){1.00,0.32,0.42}; out[1]=(VollyGlowRgb){0.96,0.28,0.68}; out[2]=(VollyGlowRgb){0.56,0.32,0.98};
+    } else if (cfg->palette == VOLLY_PAL_MATUGEN) {
+        out[0]=(VollyGlowRgb){0.35,0.85,0.78}; out[1]=(VollyGlowRgb){0.56,0.75,0.95}; out[2]=(VollyGlowRgb){0.62,0.88,0.84};
     }
 }
 
-static inline void blend_premul(uint8_t *dst, uint8_t sb, uint8_t sg, uint8_t sr, uint8_t sa) {
-    uint32_t inv = 255U - (uint32_t)sa;
-    dst[0] = (uint8_t)(sb + ((uint32_t)dst[0] * inv + 127U) / 255U);
-    dst[1] = (uint8_t)(sg + ((uint32_t)dst[1] * inv + 127U) / 255U);
-    dst[2] = (uint8_t)(sr + ((uint32_t)dst[2] * inv + 127U) / 255U);
-    dst[3] = (uint8_t)(sa + ((uint32_t)dst[3] * inv + 127U) / 255U);
+static void hud_reposition(VollyWinHud *h) {
+    if (!h || !h->hwnd) return;
+    RECT wa;
+    float dpi = 1.0f;
+    volly_win_get_monitor_work_area(h->hwnd, &wa, &dpi);
+    int mw = wa.right - wa.left;
+    int mh = wa.bottom - wa.top;
+    int logical_mw = (int)floorf((float)mw / dpi);
+    h->logical_w = (logical_mw < HUD_SURF_W && logical_mw >= 480) ? logical_mw : HUD_SURF_W;
+    h->logical_h = HUD_SURF_H;
+
+    int pw = (int)ceilf((float)h->logical_w * dpi);
+    int ph = (int)ceilf((float)h->logical_h * dpi);
+
+    int wx, wy;
+    if (h->position == VOLLY_POS_BOTTOM_LEFT || h->position == VOLLY_POS_TOP_LEFT)       wx = wa.left;
+    else if (h->position == VOLLY_POS_BOTTOM_RIGHT || h->position == VOLLY_POS_TOP_RIGHT) wx = wa.right - pw;
+    else                                                                                  wx = wa.left + (mw - pw) / 2;
+
+    if (h->position == VOLLY_POS_TOP_CENTER || h->position == VOLLY_POS_TOP_LEFT || h->position == VOLLY_POS_TOP_RIGHT) wy = wa.top;
+    else if (h->position == VOLLY_POS_CENTER)                                                                           wy = wa.top + (mh - ph) / 2;
+    else                                                                                                                wy = wa.bottom - ph;
+
+    SetWindowPos(h->hwnd, HWND_TOPMOST, wx, wy, pw, ph, SWP_NOACTIVATE);
+    if (h->gpu) volly_gpu_resize(h->gpu, h->logical_w, h->logical_h);
 }
 
-static inline float sdf_rrect(float px, float py, float cx, float cy, float hx, float hy, float r) {
-    float dx = fabsf(px - cx) - hx;
-    float dy = fabsf(py - cy) - hy;
-    float qx = (dx > 0.0f) ? dx : 0.0f;
-    float qy = (dy > 0.0f) ? dy : 0.0f;
-    float inside = (dx > dy) ? dx : dy;
-    if (inside > 0.0f) inside = 0.0f;
-    return sqrtf(qx * qx + qy * qy) + inside - r;
+static bool hud_places_above(const VollyWinHud *h) {
+    return !(h->position == VOLLY_POS_TOP_CENTER || h->position == VOLLY_POS_TOP_LEFT || h->position == VOLLY_POS_TOP_RIGHT);
 }
 
-static void draw_rounded_rect(
-    uint8_t *buf, int w, int h,
-    float x0, float y0, float rw, float rh, float radius,
-    uint8_t r, uint8_t g, uint8_t b, float alpha
-) {
-    if (alpha <= 0.002f || rw <= 0.0f || rh <= 0.0f) return;
-    if (radius > rw * 0.5f) radius = rw * 0.5f;
-    if (radius > rh * 0.5f) radius = rh * 0.5f;
-    float cx = x0 + rw * 0.5f;
-    float cy = y0 + rh * 0.5f;
-    float hx = rw * 0.5f - radius;
-    float hy = rh * 0.5f - radius;
+static void hud_draw_kinetic_captions(VollyWinHud *h, float pill_cx, float pill_x0, float pill_w, float pill_y0, float pill_h, float ep) {
+    if (h->cap_count == 0) return;
 
-    int ix0 = (int)floorf(x0 - 1.5f); if (ix0 < 0) ix0 = 0;
-    int iy0 = (int)floorf(y0 - 1.5f); if (iy0 < 0) iy0 = 0;
-    int ix1 = (int)ceilf(x0 + rw + 1.5f); if (ix1 > w) ix1 = w;
-    int iy1 = (int)ceilf(y0 + rh + 1.5f); if (iy1 > h) iy1 = h;
+    bool above       = hud_places_above(h);
+    bool align_left  = (h->position == VOLLY_POS_BOTTOM_LEFT || h->position == VOLLY_POS_TOP_LEFT);
+    bool align_right = (h->position == VOLLY_POS_BOTTOM_RIGHT || h->position == VOLLY_POS_TOP_RIGHT);
+    float max_line_w = fmaxf(440.0f, pill_w * 1.95f);
+    if (max_line_w > (float)h->logical_w - 80.0f) max_line_w = (float)h->logical_w - 80.0f;
 
-    for (int y = iy0; y < iy1; y++) {
-        uint8_t *row = buf + (size_t)y * (size_t)w * 4U;
-        for (int x = ix0; x < ix1; x++) {
-            float d = sdf_rrect((float)x + 0.5f, (float)y + 0.5f, cx, cy, hx, hy, radius);
-            float cov = 0.5f - d;
-            if (cov <= 0.0f) continue;
-            if (cov > 1.0f) cov = 1.0f;
-            float a = cov * alpha;
-            blend_premul(row + (size_t)x * 4U,
-                         (uint8_t)((float)b * a + 0.5f),
-                         (uint8_t)((float)g * a + 0.5f),
-                         (uint8_t)((float)r * a + 0.5f),
-                         (uint8_t)(a * 255.0f + 0.5f));
-        }
-    }
-}
-
-/* Exact Linux `.hud-shell`: ultra-soft wide Gaussian elevation shadow (ZERO hard edge!) +
- * translucent smoked-obsidian frosted glass (`0.80` alpha so DWM Acrylic blur breathes through!).
- */
-static void draw_frosted_obsidian_pill(
-    VollyWinHud *h, float x0, float y0, float rw, float rh, float alpha
-) {
-    if (alpha <= 0.002f) return;
-    float radius = rh * 0.5f;
-    float cx = x0 + rw * 0.5f;
-    float cy = y0 + rh * 0.5f;
-    float hx = rw * 0.5f - radius;
-    float hy = rh * 0.5f - radius;
-
-    /* 1. True Gaussian-convolved elevation shadow via erfc(d / (sigma*sqrt(2))):
-     *    silky wide CSS 0 10px 28px feather with ZERO shifted-pill silhouette!
-     */
-    const float sh_oy   = 8.0f;
-    const float sh_max  = 52.0f;
-    const double inv_s2 = 1.0 / (16.5 * 1.41421356237);
-    int sx0 = (int)floorf(x0 - sh_max); if (sx0 < 0) sx0 = 0;
-    int sy0 = (int)floorf(y0 + sh_oy - sh_max); if (sy0 < 0) sy0 = 0;
-    int sx1 = (int)ceilf(x0 + rw + sh_max); if (sx1 > h->surf_w) sx1 = h->surf_w;
-    int sy1 = (int)ceilf(y0 + rh + sh_oy + sh_max); if (sy1 > h->surf_h) sy1 = h->surf_h;
-
-    for (int y = sy0; y < sy1; y++) {
-        uint8_t *row = h->pixels + (size_t)y * (size_t)h->surf_w * 4U;
-        for (int x = sx0; x < sx1; x++) {
-            float d_pill = sdf_rrect((float)x + 0.5f, (float)y + 0.5f, cx, cy, hx, hy, radius);
-            if (d_pill <= -0.5f) continue;
-            float d = sdf_rrect((float)x + 0.5f, (float)y + 0.5f, cx, cy + sh_oy, hx, hy, radius);
-            if (d > sh_max) continue;
-            float out_fade = (d_pill < 0.5f) ? (d_pill + 0.5f) : 1.0f;
-            double a = 0.42 * 0.5 * erfc((double)d * inv_s2) * (double)out_fade * (double)alpha;
-            if (a > 0.002) {
-                blend_premul(row + (size_t)x * 4U, 0, 0, 0, (uint8_t)(a * 255.0 + 0.5));
-            }
-        }
-    }
-
-    /* 2. Frosted smoked-obsidian glass body (translucent 0.80 alpha + top specular sheen + hairline glass rim). */
-    int ix0 = (int)floorf(x0 - 1.5f); if (ix0 < 0) ix0 = 0;
-    int iy0 = (int)floorf(y0 - 1.5f); if (iy0 < 0) iy0 = 0;
-    int ix1 = (int)ceilf(x0 + rw + 1.5f); if (ix1 > h->surf_w) ix1 = h->surf_w;
-    int iy1 = (int)ceilf(y0 + rh + 1.5f); if (iy1 > h->surf_h) iy1 = h->surf_h;
-
-    for (int y = iy0; y < iy1; y++) {
-        float vy = ((float)y + 0.5f - y0) / rh;
-        if (vy < 0.0f) vy = 0.0f;
-        if (vy > 1.0f) vy = 1.0f;
-
-        float sheen = (vy < 0.42f) ? (0.068f * (1.0f - vy / 0.42f) + 0.012f * (vy / 0.42f)) : 0.0f;
-        float shade = (vy >= 0.42f) ? (0.20f * ((vy - 0.42f) / 0.58f)) : 0.0f;
-        float base_r = (11.0f + sheen * 255.0f) * (1.0f - shade);
-        float base_g = (13.0f + sheen * 255.0f) * (1.0f - shade);
-        float base_b = (17.0f + sheen * 255.0f) * (1.0f - shade);
-
-        uint8_t *row = h->pixels + (size_t)y * (size_t)h->surf_w * 4U;
-        for (int x = ix0; x < ix1; x++) {
-            float d = sdf_rrect((float)x + 0.5f, (float)y + 0.5f, cx, cy, hx, hy, radius);
-            float cov = 0.5f - d;
-            if (cov <= 0.0f) continue;
-            if (cov > 1.0f) cov = 1.0f;
-            float a = cov * 0.80f * alpha;
-            blend_premul(row + (size_t)x * 4U,
-                         (uint8_t)(base_b * a + 0.5f),
-                         (uint8_t)(base_g * a + 0.5f),
-                         (uint8_t)(base_r * a + 0.5f),
-                         (uint8_t)(a * 255.0f + 0.5f));
-            /* Whisper-subtle 1px frosted glass top-rim specular hairline */
-            if (d > -1.35f && d < 0.15f) {
-                float rim_band = 1.0f - fabsf(d + 0.60f) / 0.75f;
-                if (rim_band > 0.0f) {
-                    float rim_a = rim_band * (0.085f * (1.0f - vy * 0.72f)) * cov * alpha;
-                    if (rim_a > 0.002f) {
-                        uint8_t v = (uint8_t)(rim_a * 255.0f + 0.5f);
-                        blend_premul(row + (size_t)x * 4U, v, v, v, v);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/* Smooth 5-stop radial readability mist matching Linux src/caption.c paint_readability_mist(). */
-static void draw_soft_ellipse_scrim(
-    VollyWinHud *h, float cx, float cy, float rx, float ry,
-    uint8_t r, uint8_t g, uint8_t b, float peak_alpha
-) {
-    if (peak_alpha <= 0.002f || rx <= 2.0f || ry <= 2.0f) return;
-    int ix0 = (int)floorf(cx - rx); if (ix0 < 0) ix0 = 0;
-    int iy0 = (int)floorf(cy - ry); if (iy0 < 0) iy0 = 0;
-    int ix1 = (int)ceilf(cx + rx); if (ix1 > h->surf_w) ix1 = h->surf_w;
-    int iy1 = (int)ceilf(cy + ry); if (iy1 > h->surf_h) iy1 = h->surf_h;
-
-    for (int y = iy0; y < iy1; y++) {
-        float ny = ((float)y + 0.5f - cy) / ry;
-        float ny2 = ny * ny;
-        uint8_t *row = h->pixels + (size_t)y * (size_t)h->surf_w * 4U;
-        for (int x = ix0; x < ix1; x++) {
-            float nx = ((float)x + 0.5f - cx) / rx;
-            float d2 = nx * nx + ny2;
-            if (d2 >= 1.0f) continue;
-            float d = sqrtf(d2);
-            float falloff;
-            if (d < 0.38f)      falloff = 1.00f - (d / 0.38f) * 0.18f;
-            else if (d < 0.70f) falloff = 0.82f - ((d - 0.38f) / 0.32f) * 0.47f;
-            else if (d < 0.90f) falloff = 0.35f - ((d - 0.70f) / 0.20f) * 0.28f;
-            else                falloff = 0.07f * (1.0f - (d - 0.90f) / 0.10f);
-            if (falloff < 0.0f) falloff = 0.0f;
-            float a = falloff * peak_alpha;
-            blend_premul(row + (size_t)x * 4U,
-                         (uint8_t)((float)b * a + 0.5f),
-                         (uint8_t)((float)g * a + 0.5f),
-                         (uint8_t)((float)r * a + 0.5f),
-                         (uint8_t)(a * 255.0f + 0.5f));
-        }
-    }
-}
-
-/* Exact Linux src/render.c single 2.5px luminous sine ribbon + 7.5px feathered halo + center cushion. */
-static double linux_ribbon_edge_alpha(double u) {
-    double s = (u <= 0.5) ? u : (1.0 - u);
-    if (s <= 0.0)  return 0.0;
-    if (s < 0.14)  return (s / 0.14) * 0.42;
-    if (s < 0.34)  return 0.42 + ((s - 0.14) / 0.20) * 0.50;
-    return 0.92 + ((s - 0.34) / 0.16) * 0.08;
-}
-
-static void draw_linux_exact_ribbon(
-    VollyWinHud *h, const VollyGlowRgb cols[3],
-    float x0, float y0, float rw, float rh, float alpha
-) {
-    if (alpha <= 0.002f || rw <= 8.0f) return;
-    double mid_y = (double)y0 + (double)rh * 0.5;
-    double phase = h->anim_time * 0.52;
-
-    int ix0 = (int)floorf(x0); if (ix0 < 0) ix0 = 0;
-    int ix1 = (int)ceilf(x0 + rw); if (ix1 > h->surf_w) ix1 = h->surf_w;
-    int iy0 = (int)floorf(y0 - 4.0f); if (iy0 < 0) iy0 = 0;
-    int iy1 = (int)ceilf(y0 + rh + 4.0f); if (iy1 > h->surf_h) iy1 = h->surf_h;
-
-    for (int x = ix0; x < ix1; x++) {
-        double u = ((double)x + 0.5 - (double)x0) / (double)rw;
-        if (u < 0.0 || u > 1.0) continue;
-
-        double edge_a = linux_ribbon_edge_alpha(u);
-        double env = sin(u * M_PI);
-        double env_smooth = env * env;
-        double wy = mid_y + sin(u * 13.5 - h->anim_time * 5.2) * 6.8 * (0.25 + 0.75 * env_smooth);
-        double dwy_dx = (cos(u * 13.5 - h->anim_time * 5.2) * 13.5 * 6.8 * (0.25 + 0.75 * env_smooth)) / (double)rw;
-        double inv_norm = 1.0 / sqrt(1.0 + dwy_dx * dwy_dx);
-
-        VollyGlowRgb c = sample_cycle(cols, u * 0.88 - phase);
-        /* Slight luminance boost on core highlights matching Cairo sRGB stroke vividness */
-        uint8_t cr = (uint8_t)(clamp01(c.r * 1.08 + 0.06) * 255.0 + 0.5);
-        uint8_t cg = (uint8_t)(clamp01(c.g * 1.08 + 0.06) * 255.0 + 0.5);
-        uint8_t cb = (uint8_t)(clamp01(c.b * 1.08 + 0.06) * 255.0 + 0.5);
-
-        for (int y = iy0; y < iy1; y++) {
-            double dist = fabs(((double)y + 0.5) - wy) * inv_norm;
-            if (dist > 6.0) continue;
-
-            /* 7.5px feathered halo (radius 4.4px) + crisp 2.5px luminous core (full up to 0.85px, AA to 1.85px) */
-            double halo_cov = clamp01(1.0 - dist / 4.4);
-            halo_cov = halo_cov * halo_cov * 0.34;
-            double core_cov = clamp01(1.80 - dist);
-            double a = (halo_cov + core_cov * (1.0 - halo_cov)) * edge_a * (double)alpha;
-            if (a <= 0.003) continue;
-
-            uint8_t *dp = h->pixels + ((size_t)y * (size_t)h->surf_w + (size_t)x) * 4U;
-            blend_premul(dp,
-                         (uint8_t)((double)cb * a + 0.5),
-                         (uint8_t)((double)cg * a + 0.5),
-                         (uint8_t)((double)cr * a + 0.5),
-                         (uint8_t)(a * 255.0 + 0.5));
-        }
-    }
-
-    float crx = (rw * 0.28f < 68.0f) ? (rw * 0.28f) : 68.0f;
-    float cry = (rh * 0.56f > 13.0f) ? (rh * 0.56f) : 13.0f;
-    draw_soft_ellipse_scrim(h, x0 + rw * 0.5f, (float)mid_y, crx, cry, 8, 9, 13, 0.56f * alpha);
-}
-
-static void blit_glow_bilinear(VollyWinHud *h) {
-    const int sw = HUD_GLOW_W, sh = HUD_GLOW_H;
-    const int dw = h->surf_w,  dh = h->surf_h;
-    const uint8_t *src = h->glow_small;
-    uint8_t       *dst = h->pixels;
-
-    for (int y = 0; y < dh; y++) {
-        float sy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
-        if (sy < 0.0f) sy = 0.0f;
-        if (sy > (float)(sh - 1)) sy = (float)(sh - 1);
-        int y0 = (int)sy;
-        int y1 = (y0 + 1 < sh) ? (y0 + 1) : y0;
-        float fy = sy - (float)y0;
-
-        const uint8_t *r0 = src + (size_t)y0 * (size_t)sw * 4U;
-        const uint8_t *r1 = src + (size_t)y1 * (size_t)sw * 4U;
-        uint8_t *drow     = dst + (size_t)y  * (size_t)dw * 4U;
-
-        for (int x = 0; x < dw; x++) {
-            float sx = ((float)x + 0.5f) * (float)sw / (float)dw - 0.5f;
-            if (sx < 0.0f) sx = 0.0f;
-            if (sx > (float)(sw - 1)) sx = (float)(sw - 1);
-            int x0 = (int)sx;
-            int x1 = (x0 + 1 < sw) ? (x0 + 1) : x0;
-            float fx = sx - (float)x0;
-
-            const uint8_t *p00 = r0 + (size_t)x0 * 4U;
-            const uint8_t *p10 = r0 + (size_t)x1 * 4U;
-            const uint8_t *p01 = r1 + (size_t)x0 * 4U;
-            const uint8_t *p11 = r1 + (size_t)x1 * 4U;
-
-            float w00 = (1.0f - fx) * (1.0f - fy);
-            float w10 = fx * (1.0f - fy);
-            float w01 = (1.0f - fx) * fy;
-            float w11 = fx * fy;
-
-            uint8_t *dp = drow + (size_t)x * 4U;
-            for (int c = 0; c < 4; c++) {
-                float v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
-                dp[c] = (uint8_t)(v + 0.5f);
-            }
-        }
-    }
-}
-
-static HFONT create_volly_font(int px_height, int weight) {
-    return CreateFontW(
-        -px_height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
-    );
-}
-
-static void measure_text_metrics(
-    VollyWinHud *h, const char *utf8, int px_height, int weight,
-    int *w_out, int *ascent_out, int *height_out
-) {
-    if (w_out) *w_out = 0;
-    if (ascent_out) *ascent_out = px_height;
-    if (height_out) *height_out = px_height;
-    if (!utf8 || !*utf8 || !h->txt_dc) return;
-
-    int wn = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
-    if (wn <= 1) return;
-    wchar_t *wbuf = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
-    if (!wbuf) return;
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, wn);
-
-    HFONT font = create_volly_font(px_height, weight);
-    HFONT old  = (HFONT)SelectObject(h->txt_dc, font);
-    SIZE sz = {0, 0};
-    TEXTMETRICW tm;
-    memset(&tm, 0, sizeof(tm));
-    GetTextExtentPoint32W(h->txt_dc, wbuf, wn - 1, &sz);
-    GetTextMetricsW(h->txt_dc, &tm);
-    SelectObject(h->txt_dc, old);
-    DeleteObject(font);
-    free(wbuf);
-
-    if (w_out)      *w_out      = (int)sz.cx;
-    if (ascent_out) *ascent_out = (int)tm.tmAscent;
-    if (height_out) *height_out = (int)tm.tmHeight;
-}
-
-static void draw_text_smooth_clipped(
-    VollyWinHud *h, const char *utf8,
-    int dst_x, int dst_y, int w, int ht,
-    int px_size, int weight, uint8_t tr, uint8_t tg, uint8_t tb,
-    float alpha, UINT align_flags, bool soft_shadow,
-    int clip_y0, int clip_y1
-) {
-    if (!utf8 || !*utf8 || alpha <= 0.01f || !h->txt_px) return;
-    if (w > h->txt_w)  w  = h->txt_w;
-    if (ht > h->txt_h) ht = h->txt_h;
-
-    int wn = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
-    if (wn <= 1) return;
-    wchar_t *wbuf = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
-    if (!wbuf) return;
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, wn);
-
-    for (int py = 0; py < ht; py++) {
-        memset(h->txt_px + (size_t)py * (size_t)h->txt_w * 4U, 0, (size_t)w * 4U);
-    }
-
-    HFONT font = create_volly_font(px_size, weight);
-    HFONT old  = (HFONT)SelectObject(h->txt_dc, font);
-    SetBkMode(h->txt_dc, TRANSPARENT);
-    SetTextColor(h->txt_dc, RGB(255, 255, 255));
-
-    RECT rc = { 0, 0, w, ht };
-    UINT vflag = (align_flags & (DT_TOP | DT_BOTTOM)) ? 0 : DT_VCENTER;
-    DrawTextW(h->txt_dc, wbuf, -1, &rc, align_flags | DT_SINGLELINE | vflag | DT_NOPREFIX);
-    SelectObject(h->txt_dc, old);
-    DeleteObject(font);
-    free(wbuf);
-
-    if (clip_y0 < 0) clip_y0 = 0;
-    if (clip_y1 > h->surf_h) clip_y1 = h->surf_h;
-
-    if (soft_shadow) {
-        static const int kOff[5][2] = { {0, 1}, {0, 2}, {-1, 2}, {1, 2}, {0, 4} };
-        static const float kW[5]    = { 0.44f, 0.30f, 0.16f, 0.16f, 0.14f };
-        for (int py = 0; py < ht; py++) {
-            const uint8_t *srow = h->txt_px + (size_t)py * (size_t)h->txt_w * 4U;
-            for (int px = 0; px < w; px++) {
-                uint8_t cov = srow[px * 4 + 1];
-                if (cov < 10) continue;
-                float fcov = (float)cov / 255.0f;
-                for (int k = 0; k < 5; k++) {
-                    int tx = dst_x + px + kOff[k][0];
-                    int ty = dst_y + py + kOff[k][1];
-                    if (tx < 0 || ty < clip_y0 || tx >= h->surf_w || ty >= clip_y1) continue;
-                    float sa = fcov * kW[k] * alpha;
-                    blend_premul(h->pixels + ((size_t)ty * (size_t)h->surf_w + (size_t)tx) * 4U,
-                                 0, 0, 0, (uint8_t)(sa * 255.0f + 0.5f));
-                }
-            }
-        }
-    }
-
-    for (int py = 0; py < ht; py++) {
-        int ty = dst_y + py;
-        if (ty < clip_y0 || ty >= clip_y1) continue;
-        const uint8_t *srow = h->txt_px + (size_t)py * (size_t)h->txt_w * 4U;
-        uint8_t       *drow = h->pixels + (size_t)ty * (size_t)h->surf_w * 4U;
-        for (int px = 0; px < w; px++) {
-            int tx = dst_x + px;
-            if (tx < 0 || tx >= h->surf_w) continue;
-            uint8_t cov = srow[px * 4 + 1];
-            if (cov == 0) continue;
-            float a = ((float)cov / 255.0f) * alpha;
-            blend_premul(drow + (size_t)tx * 4U,
-                         (uint8_t)((float)tb * a + 0.5f),
-                         (uint8_t)((float)tg * a + 0.5f),
-                         (uint8_t)((float)tr * a + 0.5f),
-                         (uint8_t)(a * 255.0f + 0.5f));
-        }
-    }
-}
-
-/* Render expressive multi-line baseline-aligned floating captions matching Linux src/caption.c 1:1! */
-static void render_kinetic_captions(
-    VollyWinHud *h, float pill_cx, float pill_x0, float pill_y0,
-    float pill_w, float pill_h, bool is_top, float ep
-) {
-    if (h->cap_count == 0 || ep <= 0.01f) return;
-
-    const float max_line_w = fmaxf(pill_w * 1.90f, 540.0f);
-    const int   word_gap   = 7;
-
-    int w_px[MAX_CAP_WORDS];
-    int w_wt[MAX_CAP_WORDS];
-    int w_w[MAX_CAP_WORDS];
-    int w_asc[MAX_CAP_WORDS];
-    int w_h[MAX_CAP_WORDS];
-    float w_alpha[MAX_CAP_WORDS];
+    /* Measure words and pack into up to 3 balanced lines */
+    float ww[MAX_CAP_WORDS];
+    float wh[MAX_CAP_WORDS];
+    float wdip[MAX_CAP_WORDS];
+    int   wwt[MAX_CAP_WORDS];
+    int   line_start[4] = {0}, line_end[4] = {0};
+    float line_w[4] = {0}, line_h[4] = {0};
+    int   n_lines = 0;
 
     for (size_t i = 0; i < h->cap_count; i++) {
-        const WinCapWord *cw = &h->cap_words[i];
-        if (h->cap_streaming || h->expr_mode == VOLLY_EXPR_OFF) {
-            w_px[i]    = 20;
-            w_wt[i]    = FW_MEDIUM;
-            w_alpha[i] = 0.96f;
-        } else {
-            w_px[i]    = intensity_to_px(cw->u_peak);
-            w_wt[i]    = intensity_to_weight(cw->u_peak);
-            /* Exact Linux src/caption.c line 580: 0.76 + 0.24 * u_peak */
-            w_alpha[i] = (float)(0.76 + 0.24 * clamp01((double)cw->u_peak));
-        }
-        measure_text_metrics(h, cw->text, w_px[i], w_wt[i], &w_w[i], &w_asc[i], &w_h[i]);
+        const WinCapWord *w = &h->cap_words[i];
+        double u = (h->expr_mode == VOLLY_EXPR_OFF) ? 0.35 : (double)w->u_peak;
+        wdip[i] = (h->expr_mode == VOLLY_EXPR_OFF) ? 19.0f : intensity_to_dip(u);
+        wwt[i]  = (h->expr_mode == VOLLY_EXPR_OFF) ? 500   : intensity_to_weight(u);
+        volly_gpu_measure_text(h->gpu, w->text, wdip[i], wwt[i], &ww[i], &wh[i], NULL);
     }
 
-    /* Greedy line wrapping up to MAX_CAP_LINES (keeps newest lines if overflow). */
-    size_t line_start[MAX_CAP_LINES + 1];
-    int    line_w[MAX_CAP_LINES];
-    int    line_asc[MAX_CAP_LINES];
-    int    line_h[MAX_CAP_LINES];
-    int    n_lines = 0;
-
-    size_t cur = 0;
-    while (cur < h->cap_count && n_lines < MAX_CAP_LINES) {
-        line_start[n_lines] = cur;
-        int lw = 0, lasc = 0, lh = 0;
-        while (cur < h->cap_count) {
-            int add = (lw > 0 ? word_gap : 0) + w_w[cur];
-            if (lw > 0 && (float)(lw + add) > max_line_w) break;
-            lw += add;
-            if (w_asc[cur] > lasc) lasc = w_asc[cur];
-            if (w_h[cur]   > lh)   lh   = w_h[cur];
-            cur++;
+    size_t idx = 0;
+    while (idx < h->cap_count && n_lines < 3) {
+        line_start[n_lines] = (int)idx;
+        float cur_w = 0.0f, max_h = 22.0f;
+        while (idx < h->cap_count) {
+            float add = (cur_w > 0.0f ? 7.0f : 0.0f) + ww[idx];
+            if (cur_w > 0.0f && cur_w + add > max_line_w) break;
+            cur_w += add;
+            if (wh[idx] > max_h) max_h = wh[idx];
+            idx++;
         }
-        line_w[n_lines]   = lw;
-        line_asc[n_lines] = lasc;
-        line_h[n_lines]   = lh;
+        line_end[n_lines] = (int)idx;
+        line_w[n_lines]   = cur_w;
+        line_h[n_lines]   = max_h;
         n_lines++;
     }
-    line_start[n_lines] = cur;
     if (n_lines == 0) return;
 
-    int total_h = 0;
-    int max_lw  = 0;
+    float total_h = 0.0f;
+    float max_lw  = 0.0f;
     for (int l = 0; l < n_lines; l++) {
-        total_h += line_h[l] + (l > 0 ? 6 : 0);
+        total_h += line_h[l] + (l > 0 ? 4.0f : 0.0f);
         if (line_w[l] > max_lw) max_lw = line_w[l];
     }
 
-    bool align_left  = (h->position == VOLLY_POS_BOTTOM_LEFT  || h->position == VOLLY_POS_TOP_LEFT);
-    bool align_right = (h->position == VOLLY_POS_BOTTOM_RIGHT || h->position == VOLLY_POS_TOP_RIGHT);
+    float block_cy = above ? (pill_y0 - 20.0f - total_h * 0.5f) : (pill_y0 + pill_h + 20.0f + total_h * 0.5f);
+    float mist_cx  = align_left ? (pill_x0 + max_lw * 0.5f) : (align_right ? (pill_x0 + pill_w - max_lw * 0.5f) : pill_cx);
+    volly_gpu_draw_mist(h->gpu, mist_cx, block_cy, fmaxf(140.0f, max_lw * 0.62f + 42.0f), total_h * 0.68f + 24.0f, 0.88f * ep);
 
-    float block_y = is_top
-        ? (pill_y0 + pill_h + 18.0f)
-        : (pill_y0 - 18.0f - (float)total_h);
-
-    /* Exact Linux src/caption.c readability mist (0.68 peak, wide soft elliptical falloff — zero hard box!). */
-    float mist_cx = pill_cx;
-    if (align_left)       mist_cx = pill_x0 + (float)max_lw * 0.5f;
-    else if (align_right) mist_cx = (pill_x0 + pill_w) - (float)max_lw * 0.5f;
-    float mist_rx = fmaxf(80.0f, (float)max_lw * 0.68f + 64.0f);
-    float mist_ry = fmaxf(28.0f, (float)total_h * 0.92f + 34.0f);
-    draw_soft_ellipse_scrim(
-        h, mist_cx, block_y + (float)total_h * 0.5f,
-        mist_rx, mist_ry,
-        5, 8, 13, 0.68f * ep
-    );
-
-    float y_cur = block_y;
+    float cur_y = block_cy - total_h * 0.5f;
     for (int l = 0; l < n_lines; l++) {
-        float x_cur = pill_cx - (float)line_w[l] * 0.5f;
-        if (align_left)       x_cur = pill_x0;
-        else if (align_right) x_cur = (pill_x0 + pill_w) - (float)line_w[l];
-
-        for (size_t i = line_start[l]; i < line_start[l + 1]; i++) {
-            const WinCapWord *cw = &h->cap_words[i];
-            float wa = (float)clamp01(cw->alpha.value) * w_alpha[i] * ep;
-            float yo = (float)cw->y_off.value;
-            /* True baseline alignment via DT_TOP + exact tmAscent difference! */
-            float wy = y_cur + (float)(line_asc[l] - w_asc[i]) + yo;
-            draw_text_smooth_clipped(
-                h, cw->text,
-                (int)(x_cur + 0.5f), (int)(wy + 0.5f), w_w[i] + 6, w_h[i] + 4,
-                w_px[i], w_wt[i], 246, 249, 250, wa, DT_LEFT | DT_TOP, true, 0, h->surf_h
-            );
-            x_cur += (float)(w_w[i] + word_gap);
+        float base_y = cur_y + line_h[l] * 0.78f;
+        float cur_x  = align_left ? pill_x0 : (align_right ? (pill_x0 + pill_w - line_w[l]) : (pill_cx - line_w[l] * 0.5f));
+        for (int i = line_start[l]; i < line_end[l]; i++) {
+            const WinCapWord *w = &h->cap_words[i];
+            float wa = (float)dclamp(w->alpha.value, 0.0, 1.0) * ep;
+            float dy = (float)w->y_off.value;
+            float sc = (float)dclamp(w->pop.value, 0.75, 1.15);
+            if (wa > 0.02f) {
+                float bright = (h->expr_mode == VOLLY_EXPR_OFF) ? 0.96f : (0.78f + 0.22f * w->u_peak);
+                volly_gpu_draw_text_baseline(
+                    h->gpu, w->text, cur_x, base_y + dy, wdip[i], wwt[i], sc,
+                    0.97f, 0.98f, 1.0f, wa * bright, true
+                );
+            }
+            cur_x += ww[i] + 7.0f;
         }
-        y_cur += (float)(line_h[l] + 6);
+        cur_y += line_h[l] + 4.0f;
     }
 }
 
-static void sync_acrylic_pill_window(VollyWinHud *h, float px0, float py0, float pw, float ph, bool show) {
-    if (!h->blur_hwnd || h->snapshot_mode) return;
-    if (!show) {
-        ShowWindow(h->blur_hwnd, SW_HIDE);
+static void hud_render_frame(VollyWinHud *h) {
+    if (!h || !h->gpu) return;
+    float ep = (float)dclamp(h->enter_spring.value, 0.0, 1.0);
+    if (!volly_gpu_begin_frame(h->gpu)) return;
+    if (ep <= 0.005f) {
+        volly_gpu_end_frame(h->gpu, false);
         return;
     }
-    int wx = h->win_x + (int)(px0 + 0.5f);
-    int wy = h->win_y + (int)(py0 + 0.5f);
-    int iw = (int)(pw + 0.5f);
-    int ih = (int)(ph + 0.5f);
-    SetWindowPos(h->blur_hwnd, h->hwnd, wx, wy, iw, ih,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    HRGN rgn = CreateRoundRectRgn(0, 0, iw + 1, ih + 1, ih, ih);
-    if (rgn) SetWindowRgn(h->blur_hwnd, rgn, TRUE);
-    /* Re-ensure layered HUD sits directly above the frosted backdrop window. */
-    SetWindowPos(h->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-}
 
-static void render_frame_into_dib(VollyWinHud *h, float *pill_rect_out) {
-    if (!h || !h->pixels) return;
-    double ep = clamp01(h->enter_spring.value);
+    bool badge_active = (h->anim_time < h->badge_until_s && h->lang_code[0] != '\0');
+    bool above        = hud_places_above(h);
+    float pill_w      = (float)h->pill_w_spring.value;
+    float pill_h      = 46.0f;
 
-    /* Exact Linux pill geometry per mode (46px tall capsule matching linux_ref_*.png!). */
-    float pill_w = 284.0f;
-    if (h->mode == VOLLY_GLOW_TRANSCRIBING) pill_w = 278.0f;
-    else if (h->mode == VOLLY_GLOW_PAUSED)  pill_w = 176.0f;
-    else if (h->mode == VOLLY_GLOW_HIDDEN && h->anim_time <= h->badge_until_s) pill_w = 168.0f;
-    const float pill_h = 46.0f;
+    float em = fmaxf(4.0f, (float)h->edge_margin_px - 20.0f * (1.0f - ep));
+    float sm = (float)h->side_margin_px;
 
-    bool is_top = (h->position == VOLLY_POS_TOP_CENTER ||
-                   h->position == VOLLY_POS_TOP_LEFT ||
-                   h->position == VOLLY_POS_TOP_RIGHT);
+    float px0;
+    if (h->position == VOLLY_POS_BOTTOM_LEFT || h->position == VOLLY_POS_TOP_LEFT)       px0 = sm;
+    else if (h->position == VOLLY_POS_BOTTOM_RIGHT || h->position == VOLLY_POS_TOP_RIGHT) px0 = (float)h->logical_w - sm - pill_w;
+    else                                                                                  px0 = ((float)h->logical_w - pill_w) * 0.5f;
 
-    float pill_cx = (float)h->surf_w * 0.5f;
-    if (h->position == VOLLY_POS_BOTTOM_LEFT || h->position == VOLLY_POS_TOP_LEFT) {
-        pill_cx = pill_w * 0.5f + (float)h->side_margin_px + 24.0f;
-    } else if (h->position == VOLLY_POS_BOTTOM_RIGHT || h->position == VOLLY_POS_TOP_RIGHT) {
-        pill_cx = (float)h->surf_w - pill_w * 0.5f - (float)h->side_margin_px - 24.0f;
-    }
+    float py0;
+    if (h->position == VOLLY_POS_TOP_CENTER || h->position == VOLLY_POS_TOP_LEFT || h->position == VOLLY_POS_TOP_RIGHT) py0 = em;
+    else if (h->position == VOLLY_POS_CENTER)                                                                           py0 = ((float)h->logical_h - pill_h) * 0.5f;
+    else                                                                                                                py0 = (float)h->logical_h - em - pill_h;
 
-    float base_cy = is_top
-        ? ((float)h->edge_margin_px + pill_h * 0.5f)
-        : ((float)h->surf_h - (float)h->edge_margin_px - pill_h * 0.5f);
-    if (h->position == VOLLY_POS_CENTER) base_cy = (float)h->surf_h * 0.5f;
+    float pill_cx = px0 + pill_w * 0.5f;
+    float pill_cy = py0 + pill_h * 0.5f;
 
-    float slide   = (float)((1.0 - ep) * 24.0) * (is_top ? -1.0f : 1.0f);
-    float pill_cy = base_cy + slide;
-
-    VollyGlowRgb active_pal[3];
-    if (h->edit_mode) {
-        active_pal[0] = (VollyGlowRgb){ 1.00, 0.72, 0.22 };
-        active_pal[1] = (VollyGlowRgb){ 0.96, 0.36, 0.62 };
-        active_pal[2] = (VollyGlowRgb){ 0.74, 0.42, 1.00 };
+    VollyGlowRgb cols[3];
+    if (h->edit_mode && !badge_active) {
+        cols[0] = (VollyGlowRgb){ 1.00, 0.68, 0.22 };
+        cols[1] = (VollyGlowRgb){ 1.00, 0.42, 0.46 };
+        cols[2] = (VollyGlowRgb){ 1.00, 0.84, 0.48 };
     } else {
-        active_pal[0] = h->palette[0];
-        active_pal[1] = h->palette[1];
-        active_pal[2] = h->palette[2];
+        cols[0] = h->palette[0];
+        cols[1] = h->palette[1];
+        cols[2] = h->palette[2];
     }
 
-    /* 1. Wide ambient glow + dark contrast scrim (exact volly_glow_render_bgra). */
+    /* 1. GPU bilinear-upscaled bezel ambient glow + contrast scrim */
     VollyGlowParams gp;
     memset(&gp, 0, sizeof(gp));
-    gp.surf_w         = (double)h->surf_w;
-    gp.surf_h         = (double)h->surf_h;
+    gp.surf_w         = (double)h->logical_w;
+    gp.surf_h         = (double)h->logical_h;
     gp.pill_w         = (double)pill_w;
     gp.pill_h         = (double)pill_h;
     gp.pill_cx        = (double)pill_cx;
     gp.pill_cy        = (double)pill_cy;
     gp.position       = h->position;
-    gp.mode           = (h->mode == VOLLY_GLOW_HIDDEN && h->anim_time <= h->badge_until_s)
-                        ? VOLLY_GLOW_LANG_SWITCH : h->mode;
-    gp.palette[0]     = h->palette[0];
-    gp.palette[1]     = h->palette[1];
-    gp.palette[2]     = h->palette[2];
+    gp.mode           = badge_active ? VOLLY_GLOW_RECORDING : h->mode;
+    gp.palette[0]     = cols[0];
+    gp.palette[1]     = cols[1];
+    gp.palette[2]     = cols[2];
     gp.glow_intensity = h->glow_intensity;
-    gp.enter_progress = ep;
-    gp.voice_level    = h->level_spring.value;
+    gp.enter_progress = (double)ep;
+    gp.voice_level    = (h->mode == VOLLY_GLOW_RECORDING) ? dclamp(0.18 + 0.82 * h->level_spring.value, 0.18, 1.0) : 0.28;
     gp.anim_time      = h->anim_time;
-    gp.edit_mode      = h->edit_mode;
-
+    gp.edit_mode      = h->edit_mode && !badge_active;
     volly_glow_render_bgra(h->glow_small, HUD_GLOW_W, HUD_GLOW_H, &gp);
-    blit_glow_bilinear(h);
+    volly_gpu_draw_glow_bgra(h->gpu, h->glow_small, HUD_GLOW_W, HUD_GLOW_H, (float)h->logical_w, (float)h->logical_h);
 
-    /* 2. Frosted smoked-obsidian pill + ultra-soft diffused shadow. */
-    float px0 = pill_cx - pill_w * 0.5f;
-    float py0 = pill_cy - pill_h * 0.5f;
-    if (pill_rect_out) {
-        pill_rect_out[0] = px0;
-        pill_rect_out[1] = py0;
-        pill_rect_out[2] = pill_w;
-        pill_rect_out[3] = pill_h;
+    /* 2. Floating kinetic captions above/below pill */
+    if (!badge_active && h->cap_count > 0) {
+        hud_draw_kinetic_captions(h, pill_cx, px0, pill_w, py0, pill_h, ep);
     }
-    draw_frosted_obsidian_pill(h, px0, py0, pill_w, pill_h, (float)ep);
 
-    /* 3. Pill content — 1:1 twin of Linux src/render.c! */
-    if (h->mode == VOLLY_GLOW_RECORDING) {
-        int secs = h->snapshot_mode
-            ? h->snapshot_timer_secs
-            : (int)((volly_time_monotonic_us() - h->rec_start_us) / 1000000LL);
+    /* 3. Frosted smoked-obsidian pill + true GPU Gaussian drop shadow */
+    volly_gpu_draw_frosted_pill(h->gpu, px0, py0, pill_w, pill_h, ep);
+
+    /* 4. Pill contents */
+    if (badge_active) {
+        /* [ TR ] · Türkçe vertical slot-roller language flip */
+        float lt = (float)dclamp(h->lang_spring.value, 0.0, 1.0);
+        char up[16];
+        snprintf(up, sizeof(up), "%s", h->lang_code);
+        for (char *p = up; *p; p++) if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
+
+        volly_gpu_push_pill_clip(h->gpu, px0, py0, pill_w, pill_h);
+        volly_gpu_draw_aura(h->gpu, px0 + 34.0f, pill_cy, 38.0f, 22.0f, cols[0], 0.95f * ep);
+        volly_gpu_fill_rrect(h->gpu, px0 + 14.0f, pill_cy - 11.0f, 38.0f, 22.0f, 11.0f,
+                             (float)cols[0].r, (float)cols[0].g, (float)cols[0].b, 0.24f * ep);
+        volly_gpu_stroke_rrect(h->gpu, px0 + 14.0f, pill_cy - 11.0f, 38.0f, 22.0f, 11.0f, 1.1f,
+                               (float)cols[0].r, (float)cols[0].g, (float)cols[0].b, 0.65f * ep);
+        volly_gpu_draw_text(h->gpu, up, px0 + 33.0f, pill_cy + (1.0f - lt) * 14.0f, 0,
+                            11.5f, 700, 1.0f, 0.0f, 0.98f, 0.99f, 1.0f, ep * lt, false);
+        volly_gpu_draw_text(h->gpu, h->lang_name, px0 + 64.0f, pill_cy + (1.0f - lt) * 14.0f, -1,
+                            14.5f, 600, 1.0f, 0.0f, 0.96f, 0.98f, 1.0f, ep * lt, false);
+        volly_gpu_pop_pill_clip(h->gpu);
+    } else if (h->mode == VOLLY_GLOW_RECORDING) {
+        /* Exact 0:02 single-digit timer (NO red dot!) + 26-bar cyclic GPU waveform */
+        int secs = (int)((volly_time_monotonic_us() - h->rec_start_us) / 1000000LL);
         if (secs < 0) secs = 0;
         char tbuf[16];
         snprintf(tbuf, sizeof(tbuf), "%d:%02d", secs / 60, secs % 60);
-        draw_text_smooth_clipped(h, tbuf, (int)(px0 + 18.0f), (int)py0, 46, (int)pill_h,
-                                 15, FW_MEDIUM, 232, 238, 244, (float)(0.92 * ep), DT_LEFT, false, 0, h->surf_h);
+        volly_gpu_draw_text(h->gpu, tbuf, px0 + 18.0f, pill_cy, -1,
+                            14.0f, 500, 1.0f, 0.0f, 0.92f, 0.95f, 0.97f, 0.94f * ep, false);
 
-        float wx0   = px0 + 62.0f;
-        float ww    = pill_w - 78.0f;
-        double gap  = 3.0;
-        double bw   = (ww - gap * (double)(HUD_WAVE_BARS - 1)) / (double)HUD_WAVE_BARS;
-        if (bw < 3.4) bw = 3.4;
-        double max_h = 24.0;
-        double phase = h->anim_time * 0.28;
-
+        double ordered[HUD_WAVE_BARS];
         for (int i = 0; i < HUD_WAVE_BARS; i++) {
-            int idx    = (h->bar_head + i) % HUD_WAVE_BARS;
-            double val = clamp01(fmax(0.08, (double)h->bars[idx]));
-            double bh  = fmax(4.2, val * max_h);
-            double bx  = (double)wx0 + (double)i * (bw + gap);
-            double by  = (double)pill_cy - bh * 0.5;
-            double u   = (double)i / (double)(HUD_WAVE_BARS - 1);
-            VollyGlowRgb c = sample_cycle(active_pal, u * 0.85 - phase);
-            draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
-                              (float)bx, (float)by, (float)bw, (float)bh, (float)(bw * 0.5),
-                              (uint8_t)(c.r * 255.0 + 0.5),
-                              (uint8_t)(c.g * 255.0 + 0.5),
-                              (uint8_t)(c.b * 255.0 + 0.5),
-                              (float)((0.50 + 0.50 * val) * ep));
+            ordered[i] = h->bars[(h->bar_head + i) % HUD_WAVE_BARS];
         }
+        volly_gpu_draw_waveform(h->gpu, px0 + 58.0f + (pill_w - 76.0f) * 0.5f, pill_cy,
+                                pill_w - 76.0f, 26.0f, ordered, HUD_WAVE_BARS, cols, h->anim_time, ep);
     } else if (h->mode == VOLLY_GLOW_TRANSCRIBING) {
-        draw_linux_exact_ribbon(h, active_pal, px0 + 16.0f, py0 + 8.0f, pill_w - 32.0f, pill_h - 16.0f, (float)ep);
+        /* Centered stage label over single feathered luminous sine ribbon */
+        volly_gpu_push_pill_clip(h->gpu, px0, py0, pill_w, pill_h);
+        volly_gpu_draw_sine_ribbon(h->gpu, px0 + 10.0f, py0 + 6.0f, pill_w - 20.0f, pill_h - 12.0f, cols, h->anim_time, ep);
+        volly_gpu_draw_mist(h->gpu, pill_cx, pill_cy, 62.0f, 18.0f, 0.62f * ep);
+        volly_gpu_pop_pill_clip(h->gpu);
+
         const char *st = h->stage[0] ? h->stage : (h->edit_mode ? "Editing" : "Polishing");
-        uint8_t tr = h->edit_mode ? 255 : 246;
-        uint8_t tg = h->edit_mode ? 214 : 249;
-        uint8_t tb = h->edit_mode ? 133 : 250;
-        draw_text_smooth_clipped(h, st, (int)px0, (int)py0, (int)pill_w, (int)pill_h,
-                                 15, FW_SEMIBOLD, tr, tg, tb, (float)(0.96 * ep), DT_CENTER, true, 0, h->surf_h);
-    } else if (h->mode == VOLLY_GLOW_PAUSED) {
-        draw_text_smooth_clipped(h, "Paused", (int)px0, (int)py0, (int)pill_w, (int)pill_h,
-                                 15, FW_MEDIUM, 224, 232, 245, (float)(0.92 * ep), DT_CENTER, false, 0, h->surf_h);
-    } else if (h->lang_code[0] && h->anim_time <= h->badge_until_s) {
-        /* Exact Linux `[ TR ] · Türkçe` capsule + silky vertical slot-roller flip! */
-        double lp = clamp01(h->lang_spring.value);
-        char u_from[16] = {0}, u_to[16] = {0};
-        for (size_t i = 0; h->from_lang[i] && i + 1 < sizeof(u_from); i++) {
-            char ch = h->from_lang[i];
-            u_from[i] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 'a' + 'A') : ch;
-        }
-        for (size_t i = 0; h->lang_code[i] && i + 1 < sizeof(u_to); i++) {
-            char ch = h->lang_code[i];
-            u_to[i] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 'a' + 'A') : ch;
-        }
-        const char *lname = h->lang_name[0] ? h->lang_name : u_to;
-
-        int code_w = 0, name_w = 0;
-        measure_text_metrics(h, u_to, 13, FW_SEMIBOLD, &code_w, NULL, NULL);
-        measure_text_metrics(h, lname, 15, FW_MEDIUM, &name_w, NULL, NULL);
-
-        float cap_w = (float)((code_w + 14 > 30) ? (code_w + 14) : 30);
-        float cap_h = 22.0f;
-        float sep_w = 14.0f;
-        float tot_w = cap_w + sep_w + (float)name_w;
-        float bx    = pill_cx - tot_w * 0.5f;
-        float by    = pill_cy - cap_h * 0.5f;
-
-        VollyGlowRgb ac = h->palette[0];
-        draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
-                          bx, by, cap_w, cap_h, cap_h * 0.5f,
-                          (uint8_t)(ac.r * 255.0 + 0.5),
-                          (uint8_t)(ac.g * 255.0 + 0.5),
-                          (uint8_t)(ac.b * 255.0 + 0.5),
-                          (float)(0.18 * ep));
-
-        int cy0 = (int)by, cy1 = (int)(by + cap_h);
-        if (u_from[0] && !volly_str_eq(u_from, u_to) && lp < 0.85) {
-            float out_a = (float)(clamp01(1.0 - lp * 1.45) * 0.80 * ep);
-            int   out_y = (int)(by - 14.0 * lp);
-            draw_text_smooth_clipped(h, u_from, (int)bx, out_y, (int)cap_w, (int)cap_h,
-                                     13, FW_SEMIBOLD, 224, 234, 240, out_a, DT_CENTER, false, cy0, cy1);
-        }
-        int in_y = (int)(by + 14.0 * (1.0 - lp));
-        draw_text_smooth_clipped(h, u_to, (int)bx, in_y, (int)cap_w, (int)cap_h,
-                                 13, FW_SEMIBOLD,
-                                 (uint8_t)((ac.r * 0.45 + 0.55) * 255.0),
-                                 (uint8_t)((ac.g * 0.45 + 0.55) * 255.0),
-                                 (uint8_t)((ac.b * 0.45 + 0.55) * 255.0),
-                                 (float)(clamp01(lp * 1.35) * ep), DT_CENTER, false, cy0, cy1);
-
-        float dx = bx + cap_w + sep_w * 0.5f;
-        draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
-                          dx - 1.4f, pill_cy - 1.4f, 2.8f, 2.8f, 1.4f,
-                          216, 226, 230, (float)(0.30 * clamp01(lp * 1.4) * ep));
-
-        int ny = (int)(py0 + 8.0 * (1.0 - lp));
-        draw_text_smooth_clipped(h, lname, (int)(bx + cap_w + sep_w), ny, name_w + 8, (int)pill_h,
-                                 15, FW_MEDIUM, 242, 247, 248, (float)(clamp01(lp * 1.25) * ep),
-                                 DT_LEFT, false, 0, h->surf_h);
+        float sr = h->edit_mode ? 1.00f : 0.97f;
+        float sg = h->edit_mode ? 0.84f : 0.98f;
+        float sb = h->edit_mode ? 0.52f : 1.00f;
+        volly_gpu_draw_text(h->gpu, st, pill_cx, pill_cy, 0,
+                            13.5f, 600, 1.0f, 0.0f, sr, sg, sb, 0.98f * ep, true);
     }
 
-    /* 4. Expressive volume-mapped multi-line floating captions! */
-    if (h->mode == VOLLY_GLOW_RECORDING || h->mode == VOLLY_GLOW_TRANSCRIBING) {
-        render_kinetic_captions(h, pill_cx, px0, py0, pill_w, pill_h, is_top, (float)ep);
+    (void)above;
+    volly_gpu_end_frame(h->gpu, false);
+}
+
+static void hud_start_timer(VollyWinHud *h) {
+    if (!h->timer_running && h->hwnd) {
+        timeBeginPeriod(1);
+        h->last_tick_us  = volly_time_monotonic_us();
+        h->timer_running = true;
+        SetTimer(h->hwnd, HUD_TIMER_ID, HUD_FRAME_MS, NULL);
     }
 }
 
-static void render_and_present(VollyWinHud *h) {
-    if (!h || !h->pixels) return;
-
-    double ep = h->enter_spring.value;
-    if (ep <= 0.004 && h->mode == VOLLY_GLOW_HIDDEN && h->anim_time > h->badge_until_s) {
-        if (h->visible) {
-            ShowWindow(h->hwnd, SW_HIDE);
-            sync_acrylic_pill_window(h, 0, 0, 0, 0, false);
-            h->visible = false;
-        }
-        if (h->timer_running) {
-            KillTimer(h->hwnd, HUD_TIMER_ID);
-            h->timer_running = false;
-        }
-        return;
+static void hud_stop_timer(VollyWinHud *h) {
+    if (h->timer_running && h->hwnd) {
+        KillTimer(h->hwnd, HUD_TIMER_ID);
+        timeEndPeriod(1);
+        h->timer_running = false;
     }
-
-    float pr[4] = {0};
-    render_frame_into_dib(h, pr);
-
-    if (!h->visible) {
-        ShowWindow(h->hwnd, SW_SHOWNOACTIVATE);
-        h->visible = true;
-    }
-    sync_acrylic_pill_window(h, pr[0], pr[1], pr[2], pr[3], ep > 0.15);
-
-    HDC scr = GetDC(NULL);
-    POINT pt_dst = { h->win_x, h->win_y };
-    POINT pt_src = { 0, 0 };
-    SIZE  sz     = { h->surf_w, h->surf_h };
-    BLENDFUNCTION bf;
-    bf.BlendOp             = AC_SRC_OVER;
-    bf.BlendFlags          = 0;
-    bf.SourceConstantAlpha = 255;
-    bf.AlphaFormat         = AC_SRC_ALPHA;
-    UpdateLayeredWindow(h->hwnd, scr, &pt_dst, &sz, h->mem_dc, &pt_src, 0, &bf, ULW_ALPHA);
-    ReleaseDC(NULL, scr);
-}
-
-static void start_anim_timer(VollyWinHud *h) {
-    if (!h || h->timer_running) return;
-    h->last_tick_us = volly_time_monotonic_us();
-    SetTimer(h->hwnd, HUD_TIMER_ID, HUD_FRAME_MS, NULL);
-    h->timer_running = true;
 }
 
 static LRESULT CALLBACK hud_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     VollyWinHud *h = (VollyWinHud *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    if (msg == WM_TIMER && wp == HUD_TIMER_ID && h) {
-        int64_t now = volly_time_monotonic_us();
-        double dt = (double)(now - h->last_tick_us) / 1000000.0;
-        if (dt < 0.001) dt = 0.001;
-        if (dt > 0.05)  dt = 0.05;
-        h->last_tick_us = now;
-        h->anim_time += dt;
+    if (!h) return DefWindowProcW(hwnd, msg, wp, lp);
 
-        bool want_visible = (h->mode != VOLLY_GLOW_HIDDEN) || (h->anim_time <= h->badge_until_s);
-        volly_spring_step(&h->enter_spring, want_visible ? 1.0 : 0.0, dt);
-        volly_spring_step(&h->level_spring, h->level_target, dt);
-        volly_spring_step(&h->lang_spring,  1.0, dt);
+    switch (msg) {
+        case WM_DPICHANGED:
+            hud_reposition(h);
+            return 0;
 
-        for (size_t i = 0; i < h->cap_count; i++) {
-            volly_spring_step(&h->cap_words[i].alpha, 1.0, dt);
-            volly_spring_step(&h->cap_words[i].y_off, 0.0, dt);
-            volly_spring_step(&h->cap_words[i].pop,   1.0, dt);
-        }
+        case WM_TIMER:
+            if (wp == HUD_TIMER_ID) {
+                int64_t now = volly_time_monotonic_us();
+                double dt = (double)(now - h->last_tick_us) / 1000000.0;
+                dt = dclamp(dt, 0.001, 0.05);
+                h->last_tick_us = now;
+                h->anim_time   += dt;
 
-        render_and_present(h);
-        return 0;
+                bool badge_active = (h->anim_time < h->badge_until_s && h->lang_code[0] != '\0');
+                bool want_vis     = (h->mode != VOLLY_GLOW_HIDDEN) || badge_active;
+
+                double target_w = 248.0;
+                if (badge_active)                        target_w = 178.0;
+                else if (h->mode == VOLLY_GLOW_TRANSCRIBING) target_w = 224.0;
+                else                                     target_w = 246.0 + 18.0 * h->level_spring.value;
+
+                volly_spring_step(&h->enter_spring,  want_vis ? 1.0 : 0.0, dt);
+                volly_spring_step(&h->level_spring,  (h->mode == VOLLY_GLOW_RECORDING) ? h->level_target : 0.0, dt);
+                volly_spring_step(&h->pill_w_spring, target_w, dt);
+                volly_spring_step(&h->lang_spring,   1.0, dt);
+
+                for (size_t i = 0; i < h->cap_count; i++) {
+                    volly_spring_step(&h->cap_words[i].alpha, 1.0, dt);
+                    volly_spring_step(&h->cap_words[i].y_off, 0.0, dt);
+                    volly_spring_step(&h->cap_words[i].pop,   1.0, dt);
+                }
+
+                if (!want_vis && h->enter_spring.value <= 0.006) {
+                    volly_spring_reset(&h->enter_spring, 0.0);
+                    hud_render_frame(h);
+                    ShowWindow(h->hwnd, SW_HIDE);
+                    h->visible = false;
+                    hud_stop_timer(h);
+                    return 0;
+                }
+
+                hud_render_frame(h);
+            }
+            return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-static void compute_window_geometry(VollyWinHud *h) {
-    RECT wa;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int mon_w = wa.right - wa.left;
-    int mon_h = wa.bottom - wa.top;
-    if (mon_w < 640) mon_w = HORIZ_SURF_W;
-    if (mon_h < 400) mon_h = 900;
-
-    h->surf_w = (mon_w < HORIZ_SURF_W) ? mon_w : HORIZ_SURF_W;
-    h->surf_h = HORIZ_SURF_H;
-
-    if (h->position == VOLLY_POS_BOTTOM_LEFT || h->position == VOLLY_POS_TOP_LEFT) {
-        h->win_x = wa.left;
-    } else if (h->position == VOLLY_POS_BOTTOM_RIGHT || h->position == VOLLY_POS_TOP_RIGHT) {
-        h->win_x = wa.right - h->surf_w;
-    } else {
-        h->win_x = wa.left + (mon_w - h->surf_w) / 2;
-    }
-
-    if (h->position == VOLLY_POS_TOP_CENTER ||
-        h->position == VOLLY_POS_TOP_LEFT ||
-        h->position == VOLLY_POS_TOP_RIGHT) {
-        h->win_y = wa.top;
-    } else if (h->position == VOLLY_POS_CENTER) {
-        h->win_y = wa.top + (mon_h - h->surf_h) / 2;
-    } else {
-        h->win_y = wa.bottom - h->surf_h;
-    }
 }
 
 VollyWinHud *volly_win_hud_create(HINSTANCE hinst, const VollyConfig *cfg) {
@@ -1090,173 +483,77 @@ VollyWinHud *volly_win_hud_create(HINSTANCE hinst, const VollyConfig *cfg) {
     h->expr_mode      = cfg ? cfg->preview_expressive : VOLLY_EXPR_CHAR;
     resolve_palette(cfg, cfg ? cfg->primary_language : "en", h->palette);
 
-    volly_spring_init(&h->enter_spring, 0.0, 260.0, 28.0);
-    volly_spring_init(&h->level_spring, 0.0, 320.0, 26.0);
-    volly_spring_init(&h->lang_spring,  1.0, 240.0, 32.0);
-    compute_window_geometry(h);
-
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = hud_wnd_proc;
     wc.hInstance     = hinst;
-    wc.lpszClassName = L"VollyLayeredHudClass";
+    wc.lpszClassName = L"VollyWinGpuHudClass";
     RegisterClassExW(&wc);
 
-    WNDCLASSEXW bwc;
-    memset(&bwc, 0, sizeof(bwc));
-    bwc.cbSize        = sizeof(bwc);
-    bwc.lpfnWndProc   = DefWindowProcW;
-    bwc.hInstance     = hinst;
-    bwc.lpszClassName = L"VollyAcrylicPillClass";
-    RegisterClassExW(&bwc);
-
-    DWORD ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    h->hwnd = CreateWindowExW(
-        ex, L"VollyLayeredHudClass", L"Volly HUD",
-        WS_POPUP, h->win_x, h->win_y, h->surf_w, h->surf_h,
-        NULL, NULL, hinst, NULL
-    );
-    if (!h->hwnd) {
-        free(h);
-        return NULL;
-    }
+    DWORD ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    h->hwnd = CreateWindowExW(ex, L"VollyWinGpuHudClass", L"Volly HUD",
+                              WS_POPUP, 0, 0, HUD_SURF_W, HUD_SURF_H,
+                              NULL, NULL, hinst, NULL);
+    if (!h->hwnd) { free(h); return NULL; }
     SetWindowLongPtrW(h->hwnd, GWLP_USERDATA, (LONG_PTR)h);
 
-    /* Separate rounded DWM Acrylic backdrop window aligned exactly behind the pill! */
-    DWORD bex = WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    h->blur_hwnd = CreateWindowExW(
-        bex, L"VollyAcrylicPillClass", L"",
-        WS_POPUP, h->win_x, h->win_y, 294, 50,
-        NULL, NULL, hinst, NULL
-    );
-    if (h->blur_hwnd) {
-        /* AABBGGRR: 50% smoked dark obsidian Acrylic glass backdrop on Windows 10/11! */
-        volly_win_enable_acrylic_blur(h->blur_hwnd, 0x7014100CU);
-    }
+    h->logical_w = HUD_SURF_W;
+    h->logical_h = HUD_SURF_H;
+    hud_reposition(h);
+    h->gpu = volly_gpu_create(h->hwnd, h->logical_w, h->logical_h);
 
-    HDC scr = GetDC(NULL);
-    BITMAPINFO bmi;
-    memset(&bmi, 0, sizeof(bmi));
-    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth       = h->surf_w;
-    bmi.bmiHeader.biHeight      = -h->surf_h;
-    bmi.bmiHeader.biPlanes      = 1;
-    bmi.bmiHeader.biBitCount    = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    h->mem_dc = CreateCompatibleDC(scr);
-    void *bits = NULL;
-    h->dib = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-
-    h->txt_w = 960;
-    h->txt_h = 80;
-    BITMAPINFO tbmi;
-    memset(&tbmi, 0, sizeof(tbmi));
-    tbmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-    tbmi.bmiHeader.biWidth       = h->txt_w;
-    tbmi.bmiHeader.biHeight      = -h->txt_h;
-    tbmi.bmiHeader.biPlanes      = 1;
-    tbmi.bmiHeader.biBitCount    = 32;
-    tbmi.bmiHeader.biCompression = BI_RGB;
-    h->txt_dc = CreateCompatibleDC(scr);
-    void *tbits = NULL;
-    h->txt_dib = CreateDIBSection(scr, &tbmi, DIB_RGB_COLORS, &tbits, NULL, 0);
-    ReleaseDC(NULL, scr);
-
-    if (!h->dib || !bits || !h->txt_dib || !tbits) {
-        volly_win_hud_destroy(h);
-        return NULL;
-    }
-    h->old_bmp = (HBITMAP)SelectObject(h->mem_dc, h->dib);
-    h->pixels  = (uint8_t *)bits;
-    h->txt_old = (HBITMAP)SelectObject(h->txt_dc, h->txt_dib);
-    h->txt_px  = (uint8_t *)tbits;
+    volly_spring_init(&h->enter_spring,  0.0, 240.0, 32.0);
+    volly_spring_init(&h->level_spring,  0.0, 220.0, 24.0);
+    volly_spring_init(&h->pill_w_spring, 246.0, 210.0, 28.0);
+    volly_spring_init(&h->lang_spring,   1.0, 230.0, 30.0);
     return h;
 }
 
 void volly_win_hud_destroy(VollyWinHud *h) {
     if (!h) return;
-    if (h->blur_hwnd) DestroyWindow(h->blur_hwnd);
-    if (h->hwnd) {
-        if (h->timer_running) KillTimer(h->hwnd, HUD_TIMER_ID);
-        DestroyWindow(h->hwnd);
-    }
-    if (h->mem_dc) {
-        if (h->old_bmp) SelectObject(h->mem_dc, h->old_bmp);
-        DeleteDC(h->mem_dc);
-    }
-    if (h->dib) DeleteObject(h->dib);
-    if (h->txt_dc) {
-        if (h->txt_old) SelectObject(h->txt_dc, h->txt_old);
-        DeleteDC(h->txt_dc);
-    }
-    if (h->txt_dib) DeleteObject(h->txt_dib);
+    hud_stop_timer(h);
+    volly_gpu_destroy(h->gpu);
+    if (h->hwnd) DestroyWindow(h->hwnd);
     free(h);
 }
 
 void volly_win_hud_set_mode(VollyWinHud *h, VollyGlowMode mode, bool edit_mode) {
     if (!h) return;
-    h->mode      = mode;
-    h->edit_mode = edit_mode;
-    if (mode == VOLLY_GLOW_RECORDING) {
+    if (mode == VOLLY_GLOW_RECORDING && h->mode != VOLLY_GLOW_RECORDING) {
         h->rec_start_us = volly_time_monotonic_us();
         h->cap_count    = 0;
         memset(h->bars, 0, sizeof(h->bars));
-    } else if (mode == VOLLY_GLOW_HIDDEN) {
-        h->level_target = 0.0;
+        h->bar_head = 0;
     }
-    start_anim_timer(h);
+    h->mode      = mode;
+    h->edit_mode = edit_mode;
+    if (mode != VOLLY_GLOW_HIDDEN) {
+        h->badge_until_s = 0.0;
+        hud_reposition(h);
+        if (!h->visible) {
+            ShowWindow(h->hwnd, SW_SHOWNOACTIVATE);
+            h->visible = true;
+        }
+        hud_start_timer(h);
+    } else if (h->visible) {
+        hud_start_timer(h); /* ease out smoothly to 0 */
+    }
 }
 
 void volly_win_hud_set_level(VollyWinHud *h, float voice_level) {
     if (!h) return;
-    if (voice_level < 0.0f) voice_level = 0.0f;
-    if (voice_level > 1.0f) voice_level = 1.0f;
-    h->level_target = (double)voice_level;
-    h->bars[h->bar_head] = voice_level;
+    double v = dclamp((double)voice_level, 0.0, 1.0);
+    h->level_target = v;
+    h->bars[h->bar_head] = v;
     h->bar_head = (h->bar_head + 1) % HUD_WAVE_BARS;
-}
-
-void volly_win_hud_set_kinetic_caption(
-    VollyWinHud               *h,
-    const VollyWinCaptionWord *words,
-    size_t                     count,
-    VollyExpressiveMode        expr_mode
-) {
-    if (!h) return;
-    h->expr_mode     = expr_mode;
-    h->cap_streaming = false;
-    if (!words || count == 0) {
-        h->cap_count = 0;
-        return;
-    }
-    size_t off = (count > MAX_CAP_WORDS) ? (count - MAX_CAP_WORDS) : 0;
-    size_t n   = count - off;
-    size_t lcp = 0;
-    while (lcp < h->cap_count && lcp < n && volly_str_eq(h->cap_words[lcp].text, words[off + lcp].text)) {
-        lcp++;
-    }
-    for (size_t i = lcp; i < n; i++) {
-        WinCapWord *dst = &h->cap_words[i];
-        volly_strlcpy(dst->text, words[off + i].text ? words[off + i].text : "", sizeof(dst->text));
-        dst->u_start = words[off + i].u_start;
-        dst->u_peak  = words[off + i].u_peak;
-        dst->u_end   = words[off + i].u_end;
-        volly_spring_init(&dst->alpha, 0.0,  260.0, 34.0);
-        volly_spring_init(&dst->y_off, 8.0,  260.0, 34.0);
-        volly_spring_init(&dst->pop,   0.86, 300.0, 36.0);
-    }
-    h->cap_count = n;
 }
 
 void volly_win_hud_set_caption(VollyWinHud *h, const char *utf8_text) {
     if (!h) return;
-    h->cap_streaming = true;
-    if (!utf8_text || !*utf8_text) {
-        h->cap_count = 0;
-        return;
-    }
+    if (!utf8_text || !*utf8_text) { h->cap_count = 0; return; }
+    VollyWinCaptionWord tmp[MAX_CAP_WORDS];
+    char words_buf[MAX_CAP_WORDS][64];
     size_t n = 0;
     const char *p = utf8_text;
     while (*p && n < MAX_CAP_WORDS) {
@@ -1265,22 +562,37 @@ void volly_win_hud_set_caption(VollyWinHud *h, const char *utf8_text) {
         const char *st = p;
         while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
         size_t len = (size_t)(p - st);
-        if (len >= sizeof(h->cap_words[n].text)) len = sizeof(h->cap_words[n].text) - 1;
-        char tmp[64];
-        memcpy(tmp, st, len);
-        tmp[len] = '\0';
-        if (n >= h->cap_count || !volly_str_eq(h->cap_words[n].text, tmp)) {
-            volly_strlcpy(h->cap_words[n].text, tmp, sizeof(h->cap_words[n].text));
-            h->cap_words[n].u_start = 0.45f;
-            h->cap_words[n].u_peak  = 0.45f;
-            h->cap_words[n].u_end   = 0.45f;
-            volly_spring_init(&h->cap_words[n].alpha, 0.0, 260.0, 34.0);
-            volly_spring_init(&h->cap_words[n].y_off, 6.0, 260.0, 34.0);
-            volly_spring_init(&h->cap_words[n].pop,   0.92, 300.0, 36.0);
-        }
+        if (len >= 63) len = 63;
+        memcpy(words_buf[n], st, len);
+        words_buf[n][len] = '\0';
+        tmp[n] = (VollyWinCaptionWord){ words_buf[n], 0.42f, 0.48f, 0.42f };
         n++;
     }
-    h->cap_count = n;
+    volly_win_hud_set_kinetic_caption(h, tmp, n, h->expr_mode);
+}
+
+void volly_win_hud_set_kinetic_caption(
+    VollyWinHud *h, const VollyWinCaptionWord *words, size_t count, VollyExpressiveMode expr_mode
+) {
+    if (!h) return;
+    h->expr_mode = expr_mode;
+    if (!words || count == 0) { h->cap_count = 0; return; }
+    if (count > MAX_CAP_WORDS) count = MAX_CAP_WORDS;
+
+    size_t keep = 0;
+    while (keep < count && keep < h->cap_count && strcmp(h->cap_words[keep].text, words[keep].text) == 0) {
+        keep++;
+    }
+    for (size_t i = keep; i < count; i++) {
+        volly_strlcpy(h->cap_words[i].text, words[i].text ? words[i].text : "", sizeof(h->cap_words[i].text));
+        h->cap_words[i].u_start = words[i].u_start;
+        h->cap_words[i].u_peak  = words[i].u_peak;
+        h->cap_words[i].u_end   = words[i].u_end;
+        volly_spring_init(&h->cap_words[i].alpha, 0.0, 260.0, 32.0);
+        volly_spring_init(&h->cap_words[i].y_off, 10.0, 260.0, 32.0);
+        volly_spring_init(&h->cap_words[i].pop,   0.92, 280.0, 26.0);
+    }
+    h->cap_count = count;
 }
 
 void volly_win_hud_set_stage(VollyWinHud *h, const char *utf8_stage) {
@@ -1288,21 +600,21 @@ void volly_win_hud_set_stage(VollyWinHud *h, const char *utf8_stage) {
     volly_strlcpy(h->stage, utf8_stage ? utf8_stage : "", sizeof(h->stage));
 }
 
-void volly_win_hud_show_lang_badge(
-    VollyWinHud       *h,
-    const char        *from_code,
-    const char        *to_code,
-    const VollyConfig *cfg
-) {
+void volly_win_hud_show_lang_badge(VollyWinHud *h, const char *from_code, const char *to_code, const VollyConfig *cfg) {
     if (!h) return;
-    const char *lc = (to_code && *to_code) ? to_code : "en";
-    resolve_palette(cfg, lc, h->palette);
     volly_strlcpy(h->from_lang, from_code ? from_code : "", sizeof(h->from_lang));
-    volly_strlcpy(h->lang_code, lc, sizeof(h->lang_code));
-    volly_strlcpy(h->lang_name, volly_language_display_name(lc), sizeof(h->lang_name));
-    volly_spring_init(&h->lang_spring, 0.0, 240.0, 32.0);
-    h->badge_until_s = h->anim_time + 1.5;
-    start_anim_timer(h);
+    volly_strlcpy(h->lang_code, to_code ? to_code : "en", sizeof(h->lang_code));
+    volly_strlcpy(h->lang_name, volly_language_display_name(h->lang_code), sizeof(h->lang_name));
+    resolve_palette(cfg, h->lang_code, h->palette);
+
+    volly_spring_reset(&h->lang_spring, 0.0);
+    h->badge_until_s = h->anim_time + 1.65;
+    hud_reposition(h);
+    if (!h->visible) {
+        ShowWindow(h->hwnd, SW_SHOWNOACTIVATE);
+        h->visible = true;
+    }
+    hud_start_timer(h);
 }
 
 void volly_win_hud_reload_config(VollyWinHud *h, const VollyConfig *cfg) {
@@ -1312,102 +624,6 @@ void volly_win_hud_reload_config(VollyWinHud *h, const VollyConfig *cfg) {
     h->edge_margin_px = cfg->edge_margin_px;
     h->side_margin_px = cfg->side_margin_px;
     h->expr_mode      = cfg->preview_expressive;
-    resolve_palette(cfg, cfg->primary_language, h->palette);
-    compute_window_geometry(h);
-}
-
-/* Save a realistic 24-bit BMP simulating Windows 11 DWM Acrylic blur over a detailed dark desktop! */
-bool volly_win_hud_render_snapshot_bmp(
-    VollyWinHud *h,
-    double       anim_time,
-    int          timer_secs,
-    double       lang_progress,
-    const char  *bmp_path
-) {
-    if (!h || !bmp_path || !h->pixels) return false;
-    h->snapshot_mode       = true;
-    h->snapshot_timer_secs = timer_secs;
-    h->anim_time           = anim_time;
-    h->enter_spring.value  = 1.0;
-    h->level_spring.value  = h->level_target;
-    h->lang_spring.value   = lang_progress;
-    for (size_t i = 0; i < h->cap_count; i++) {
-        h->cap_words[i].alpha.value = 1.0;
-        h->cap_words[i].y_off.value = 0.0;
-        h->cap_words[i].pop.value   = 1.0;
-    }
-    if (h->mode == VOLLY_GLOW_HIDDEN && h->lang_code[0]) {
-        h->badge_until_s = anim_time + 1.0;
-    }
-
-    float pr[4] = {0};
-    render_frame_into_dib(h, pr);
-    h->snapshot_mode = false;
-
-    FILE *fp = fopen(bmp_path, "wb");
-    if (!fp) return false;
-
-    uint32_t row_bytes = (uint32_t)h->surf_w * 3U;
-    uint32_t pad       = (4U - (row_bytes % 4U)) % 4U;
-    uint32_t img_size  = (row_bytes + pad) * (uint32_t)h->surf_h;
-
-    BITMAPFILEHEADER fh;
-    memset(&fh, 0, sizeof(fh));
-    fh.bfType    = 0x4D42;
-    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-    fh.bfSize    = fh.bfOffBits + img_size;
-
-    BITMAPINFOHEADER ih;
-    memset(&ih, 0, sizeof(ih));
-    ih.biSize        = sizeof(ih);
-    ih.biWidth       = h->surf_w;
-    ih.biHeight      = h->surf_h;
-    ih.biPlanes      = 1;
-    ih.biBitCount    = 24;
-    ih.biCompression = BI_RGB;
-    ih.biSizeImage   = img_size;
-
-    fwrite(&fh, sizeof(fh), 1, fp);
-    fwrite(&ih, sizeof(ih), 1, fp);
-
-    /* Composite over a realistic dark developer desktop (split terminal + frosted acrylic behind pill!). */
-    float pcx = pr[0] + pr[2] * 0.5f, pcy = pr[1] + pr[3] * 0.5f;
-    float phr = pr[3] * 0.5f, phx = pr[2] * 0.5f - phr, phy = 0.0f;
-
-    uint8_t *row_out = (uint8_t *)calloc(1, row_bytes + pad);
-    if (row_out) {
-        for (int y = h->surf_h - 1; y >= 0; y--) {
-            const uint8_t *src = h->pixels + (size_t)y * (size_t)h->surf_w * 4U;
-            for (int x = 0; x < h->surf_w; x++) {
-                /* Simulated desktop background with subtle split pane + horizontal input bar */
-                float bg_r = (x < h->surf_w / 2) ? 14.0f : 17.0f;
-                float bg_g = (x < h->surf_w / 2) ? 26.0f : 22.0f;
-                float bg_b = (x < h->surf_w / 2) ? 25.0f : 28.0f;
-                if (abs(x - h->surf_w / 2) < 2) { bg_r += 14.0f; bg_g += 24.0f; bg_b += 24.0f; }
-                if (x < h->surf_w / 2 && (abs(y - (h->surf_h - 76)) <= 1 || abs(y - (h->surf_h - 116)) <= 1)) {
-                    bg_r = 165.0f; bg_g = 175.0f; bg_b = 178.0f;
-                }
-                /* Inside pill: simulate Windows 11 DWM Acrylic blur softening the background behind the glass! */
-                float dp = sdf_rrect((float)x + 0.5f, (float)y + 0.5f, pcx, pcy, phx, phy, phr);
-                if (dp < 0.0f) {
-                    bg_r = 22.0f + (float)(h->palette[0].r * 14.0);
-                    bg_g = 28.0f + (float)(h->palette[1].g * 14.0);
-                    bg_b = 32.0f + (float)(h->palette[2].b * 18.0);
-                }
-
-                uint8_t sb = src[x * 4 + 0];
-                uint8_t sg = src[x * 4 + 1];
-                uint8_t sr = src[x * 4 + 2];
-                uint8_t sa = src[x * 4 + 3];
-                uint32_t inv = 255U - (uint32_t)sa;
-                row_out[x * 3 + 0] = (uint8_t)(sb + ((uint32_t)(uint8_t)bg_b * inv + 127U) / 255U);
-                row_out[x * 3 + 1] = (uint8_t)(sg + ((uint32_t)(uint8_t)bg_g * inv + 127U) / 255U);
-                row_out[x * 3 + 2] = (uint8_t)(sr + ((uint32_t)(uint8_t)bg_r * inv + 127U) / 255U);
-            }
-            fwrite(row_out, 1, row_bytes + pad, fp);
-        }
-        free(row_out);
-    }
-    fclose(fp);
-    return true;
+    resolve_palette(cfg, h->lang_code[0] ? h->lang_code : cfg->primary_language, h->palette);
+    hud_reposition(h);
 }
