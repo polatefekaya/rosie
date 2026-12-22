@@ -95,6 +95,7 @@ typedef struct {
     double              audio_noise_gate_db;
     double              audio_ceiling_db;
     double              audio_gain;
+    bool                audio_auto_pause_media; /* pause playing media (YouTube/Spotify) while dictating & resume after */
 
     /* Built-in native Whisper ASR settings ([asr] in config.toml). */
     char               *asr_model;

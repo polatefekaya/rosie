@@ -323,6 +323,8 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             cfg->audio_ceiling_db = VOLLY_CLAMP(volly_parse_double_c(val), -24.0, 0.0);
         } else if (volly_str_eq(key, "gain")) {
             cfg->audio_gain = VOLLY_CLAMP(volly_parse_double_c(val), 0.2, 4.0);
+        } else if (volly_str_eq(key, "auto_pause_media")) {
+            cfg->audio_auto_pause_media = volly_str_ieq(val, "true");
         }
     }
 
@@ -544,6 +546,7 @@ void volly_config_load(
         .audio_noise_gate_db         = -32.0,
         .audio_ceiling_db       = -8.0,
         .audio_gain             = 1.0,
+        .audio_auto_pause_media = true,
         .asr_model              = volly_strdup("large-v3-turbo"),
         .asr_max_duration_secs  = 600,
         .asr_threads                 = 0,

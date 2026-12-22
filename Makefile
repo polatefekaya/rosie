@@ -137,6 +137,7 @@ SRCS := $(CORE_SRCS) \
         src/picker.c \
         src/settings.c \
         src/hud.c \
+        src/media/media_mpris.c \
         src/compositor/compositor.c \
         src/cli/commands.c \
         src/asr/asr_$(ASR_BACKEND).c \

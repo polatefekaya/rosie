@@ -11,6 +11,7 @@
 #include "caption.h"
 #include "config.h"
 #include "core/volly_glow.h"
+#include "core/volly_media.h"
 #include "llm/llm.h"
 #include "physics.h"
 #include "preview/preview.h"
@@ -151,6 +152,10 @@ static gboolean on_wake_trigger_main(gpointer userdata) {
         if (h->wake && h->wake_running) {
             vox_wake_backend()->stop(h->wake);
             h->wake_running = false;
+        }
+        /* Pause any playing media (YouTube/Spotify) BEFORE opening the mic! */
+        if (h->cfg.audio_auto_pause_media) {
+            volly_media_pause_if_playing();
         }
         g_unlink(h->paths.paused_flag);
         g_unlink(h->paths.tap_timestamp);
@@ -506,6 +511,10 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
     hud_reload_configs_if_changed(h);
 
     if (next == VOX_ASR_RECORDING) {
+        /* Pause playing media (YouTube/Spotify/etc.) cleanly while dictating; resumed on IDLE. */
+        if (!h->preview_mode && h->cfg.audio_auto_pause_media) {
+            volly_media_pause_if_playing();
+        }
         /* Always sync active_lang from disk before painting or launching live preview so the
          * HUD theme color and Whisper preview language are guaranteed 100% identical!
          */
@@ -638,6 +647,10 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->auto_stop_fired  = false;
         h->accumulated_secs = 0.0;
         g_unlink(h->paths.wake_session);
+        /* Resume ONLY the media players that Volly itself paused! */
+        if (!h->preview_mode) {
+            volly_media_resume_paused();
+        }
 
         /* If an opt-in voice command switched language during post-processing, play the flip now! */
         g_autofree char *disk_lang = vox_read_trimmed(h->paths.active_lang);
@@ -1447,6 +1460,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
 
     hud_stop_ticking(&h);
     hud_close_audio_socket(&h);
+    volly_media_reset();
     if (h.asr_daemon && vox_asr_backend()->daemon_stop) {
         vox_asr_backend()->daemon_stop(h.asr_daemon);
         h.asr_daemon = NULL;

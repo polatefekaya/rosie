@@ -1,17 +1,18 @@
-/* Native 144 Hz No Man's Sky–inspired Quick-Settings HUD for Volly (GTK4 + layer-shell).
+/* Native 144 Hz Single-Morphing-Pill Quick-Settings HUD for Volly (GTK4 + layer-shell).
  *
- * Interaction model (100% keyboard arrow navigable + mouse/scroll supported):
- *   Level 1 (Categories — inside the frosted smoked-obsidian rail pill):
- *     ← / → glides smoothly across Audio · HUD · Model · Language · Wake · Controls
- *     ↑ / Enter opens Level 2 options floating directly above (or below when top-anchored)
- *     ↓ / Esc closes Quick Settings
- *   Level 2 (Options — horizontal depth-of-field ribbon floating over smooth dark mist):
- *     ← / → glides across options with live value subtitles
- *     ↑ / Enter drills into Level 3 live scrubber (or immediately flips boolean toggles on Enter)
- *     ↓ / Esc returns smoothly to Level 1
- *   Level 3 (Live Adjust — luminous hairline slider, live PipeWire dB gate meter, or choices):
- *     ← / → adjusts live & saves atomically to config.toml (instant daemon hot-reload!)
- *     ↓ / Esc returns smoothly to Level 2
+ * Design principles (zero nested pills, zero 3-row stack confusion, 100% live visual previews):
+ *  - ONE frosted smoked-obsidian glass pill (`voxtype-hud` namespace -> real Hyprland blur)
+ *    with a fluid feathered luminous glow & edge shimmer gliding behind the active item
+ *    (ZERO inner capsule box!).
+ *  - Browse Mode:
+ *      Pill      -> Categories (`Audio · HUD · Model · Language · Wake · Controls`)
+ *      Floating  -> ONE clean horizontal option wheel + 1-line plain-English description
+ *  - Edit Mode (↑ or Enter on an option):
+ *      Pill      -> Smoothly spring-morphs width & cross-fades INTO the active adjuster
+ *                   (live PipeWire dB gate bar, luminous gradient slider, or choice strip!)
+ *      Floating  -> Live visual preview showing WHAT that setting actually touches
+ *                   (bezel margin ruler, 7-dot screen map, live waveform, kinetic caption
+ *                   comparison, before->after cleanup demo, detected GPU/VRAM specs!).
  */
 #include "settings.h"
 
@@ -46,12 +47,14 @@
 #define SET_SURF_H         440
 #define SET_CENTER_W       1160
 #define SET_CENTER_H       460
-#define SET_PILL_W         548
+#define SET_PILL_BROWSE_W  536.0
+#define SET_PILL_SLIDER_W  448.0
+#define SET_PILL_CHOICE_W  486.0
 #define SET_PILL_H         46
 #define SET_CAT_COUNT      6
 #define SET_MAX_OPTS       6
 #define SET_OPT_SPACING    152.0
-#define SET_CHOICE_SPACING 124.0
+#define SET_CHOICE_SPACING 108.0
 
 typedef enum {
     OPT_BOOL = 0,
@@ -62,6 +65,7 @@ typedef enum {
 typedef enum {
     /* Audio */
     OID_NOISE_GATE = 0,
+    OID_PAUSE_MEDIA,
     OID_MIC_GAIN,
     OID_CEILING_DB,
     OID_PREVIEW_ENABLED,
@@ -100,6 +104,7 @@ typedef enum {
 typedef struct {
     OptId       id;
     const char *label;
+    const char *desc;
     OptKind     kind;
     double      min_v;
     double      max_v;
@@ -116,67 +121,68 @@ typedef struct {
 static const SettingCat kCategories[SET_CAT_COUNT] = {
     {
         .name = "Audio",
-        .opt_count = 5,
+        .opt_count = 6,
         .opts = {
-            { OID_NOISE_GATE,       "Noise Gate",    OPT_SLIDER, -60.0,  -10.0,   2.0, true  },
-            { OID_MIC_GAIN,         "Mic Gain",      OPT_SLIDER,   0.5,    3.0,   0.1, true  },
-            { OID_CEILING_DB,       "Ceiling",       OPT_SLIDER, -18.0,   -1.0,   1.0, true  },
-            { OID_PREVIEW_ENABLED,  "Live Preview",  OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_PREVIEW_INTERVAL, "Preview Rate",  OPT_SLIDER, 250.0, 1000.0,  50.0, false },
+            { OID_NOISE_GATE,       "Noise Gate",   "Ignore room & fan noise quieter than this dB threshold",      OPT_SLIDER, -60.0,  -10.0,   2.0, true  },
+            { OID_PAUSE_MEDIA,      "Pause Media",  "Auto-pause YouTube/Spotify while speaking, resume on send",   OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_MIC_GAIN,         "Mic Gain",     "Boost or attenuate microphone input sensitivity",             OPT_SLIDER,   0.5,    3.0,   0.1, true  },
+            { OID_CEILING_DB,       "Ceiling",      "Loudness level that hits 100% waveform & SHOUT caption size", OPT_SLIDER, -18.0,   -1.0,   1.0, true  },
+            { OID_PREVIEW_ENABLED,  "Live Preview", "Show real-time floating captions while you speak",            OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PREVIEW_INTERVAL, "Preview Rate", "How often live preview refreshes while speaking",             OPT_SLIDER, 250.0, 1000.0,  50.0, false },
         },
     },
     {
         .name = "HUD",
         .opt_count = 5,
         .opts = {
-            { OID_POSITION,         "Position",      OPT_CHOICE,   0.0,    6.0,   1.0, false },
-            { OID_THEME,            "Theme",         OPT_CHOICE,   0.0,    4.0,   1.0, false },
-            { OID_GLOW_INTENSITY,   "Glow",          OPT_SLIDER,   0.0,    1.5,   0.1, false },
-            { OID_CAPTIONS,         "Captions",      OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_EDGE_MARGIN,      "Edge Margin",   OPT_SLIDER,   8.0,   64.0,   4.0, false },
+            { OID_POSITION,         "Position",     "Which screen edge or corner Volly anchors to",                OPT_CHOICE,   0.0,    6.0,   1.0, false },
+            { OID_THEME,            "Theme",        "3-color ambient glow & waveform color spectrum",              OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_GLOW_INTENSITY,   "Glow",         "Brightness of the bezel-welded ambient light aura",           OPT_SLIDER,   0.0,    1.5,   0.1, false },
+            { OID_CAPTIONS,         "Captions",     "How your speaking volume scales live floating typography",    OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_EDGE_MARGIN,      "Edge Margin",  "Distance between the floating glass pill and screen edge",    OPT_SLIDER,   8.0,   64.0,   4.0, false },
         },
     },
     {
         .name = "Model",
         .opt_count = 5,
         .opts = {
-            { OID_HW_TIER,          "Hardware Tier", OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_CLEANUP_MODE,     "Cleanup",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_APP_AWARE,        "App-Aware",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_IDLE_UNLOAD,      "Idle Unload",   OPT_CHOICE,   0.0,    4.0,   1.0, false },
-            { OID_ON_DEMAND,        "On-Demand",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_HW_TIER,          "Hardware Tier","Local Gemma 4 Audio tier matched to your GPU VRAM",           OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_CLEANUP_MODE,     "Cleanup",      "How much filler & punctuation cleanup Gemma 4 applies",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_APP_AWARE,        "App-Aware",    "Adapt formatting for terminals, IDEs, chat, and prose",       OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_IDLE_UNLOAD,      "Idle Unload",  "Automatically free GPU VRAM after being idle",                OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_ON_DEMAND,        "On-Demand",    "Unload model from VRAM immediately after every dictation",    OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Language",
         .opt_count = 4,
         .opts = {
-            { OID_PRIMARY_LANG,     "Primary",       OPT_CHOICE,   0.0,    9.0,   1.0, false },
-            { OID_SECONDARY_LANG,   "Secondary",     OPT_CHOICE,   0.0,    9.0,   1.0, false },
-            { OID_PRIMARY_THEME,    "Primary Glow",  OPT_CHOICE,   0.0,    4.0,   1.0, false },
-            { OID_SECONDARY_THEME,  "Second Glow",   OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_PRIMARY_LANG,     "Primary",      "Default spoken language on startup",                          OPT_CHOICE,   0.0,    9.0,   1.0, false },
+            { OID_SECONDARY_LANG,   "Secondary",    "Second language toggled via RCtrl + RAlt + RShift",           OPT_CHOICE,   0.0,    9.0,   1.0, false },
+            { OID_PRIMARY_THEME,    "Primary Glow", "Ambient glow palette when Primary language is active",        OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_SECONDARY_THEME,  "Second Glow",  "Ambient glow palette when Secondary language is active",      OPT_CHOICE,   0.0,    4.0,   1.0, false },
         },
     },
     {
         .name = "Wake",
         .opt_count = 5,
         .opts = {
-            { OID_WAKE_ENABLED,     "Hey Volly",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_WAKE_THRESHOLD,   "Sensitivity",   OPT_SLIDER,  0.25,   0.85,  0.05, false },
-            { OID_AUTO_STOP,        "Auto-Stop",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_SILENCE_MS,       "Silence Wait",  OPT_SLIDER, 1200.,  6000., 200.0, false },
-            { OID_AUTO_STOP_TOGGLE, "Toggle Stop",   OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_WAKE_ENABLED,     "Hey Volly",    "Hands-free local ONNX wake-word listener (~1% CPU)",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_WAKE_THRESHOLD,   "Sensitivity",  "Higher = stricter (fewer false triggers), lower = easier",    OPT_SLIDER,  0.25,   0.85,  0.05, false },
+            { OID_AUTO_STOP,        "Auto-Stop",    "Automatically finish wake-word dictation after silence",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SILENCE_MS,       "Silence Wait", "Pause duration before auto-stop finishes your dictation",     OPT_SLIDER, 1200.,  6000., 200.0, false },
+            { OID_AUTO_STOP_TOGGLE, "Toggle Stop",  "Also auto-stop on silence for manual hotkey recordings",      OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Controls",
         .opt_count = 5,
         .opts = {
-            { OID_VOICE_CMDS,       "Voice Cmds",    OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_TRAILING_SEND,    "Trailing Send", OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_RESTORE_CLIP,     "Restore Clip",  OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_HIST_RAM,         "RAM History",   OPT_SLIDER,  10.0,  200.0,  10.0, false },
-            { OID_HIST_DISK,        "Disk History",  OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_VOICE_CMDS,       "Voice Cmds",   "Enable spoken 'cancel dictation' and language commands",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TRAILING_SEND,    "Trailing Send","Say 'send it' at the end to paste and press Enter",           OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_RESTORE_CLIP,     "Restore Clip", "Preserve your previous clipboard contents after pasting",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_HIST_RAM,         "RAM History",  "Number of recent dictations kept in fast memory",             OPT_SLIDER,  10.0,  200.0,  10.0, false },
+            { OID_HIST_DISK,        "Disk History", "Persist recent dictations across reboots for Ctrl+Alt+H",     OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
 };
@@ -196,49 +202,53 @@ static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT"
 static const char *const kTierLabels[]    = { "High · E4B", "Balanced · E2B", "Light · CPU" };
 
 typedef struct {
-    char                 *config_path;
-    VoxConfig             cfg;
-    VoxTheme              theme;
-    VoxPaths              paths;
-    VollyHwInfo           hw;
-    char                 *active_lang;
+    char            *config_path;
+    VoxConfig        cfg;
+    VoxTheme         theme;
+    VoxPaths         paths;
+    VollyHwInfo      hw;
+    char            *active_lang;
 
-    GtkApplication       *app;
-    GtkWidget            *win;
-    GtkWidget            *overlay;
-    GtkWidget            *bg_area;
-    GtkWidget            *wrapper;
-    GtkWidget            *rail_pill;
-    GtkWidget            *rail_area;
-    GtkCssProvider       *css_provider;
-    PangoFontDescription *font_desc;
-    cairo_surface_t      *mist_surf;
+    GtkApplication  *app;
+    GtkWidget       *win;
+    GtkWidget       *overlay;
+    GtkWidget       *bg_area;
+    GtkWidget       *wrapper;
+    GtkWidget       *rail_pill;
+    GtkWidget       *rail_area;
+    GtkCssProvider  *css_provider;
+    cairo_surface_t *mist_surf;
 
-    /* NMS 3-level state */
-    int                   level;       /* 1 = categories, 2 = options, 3 = live adjust */
-    int                   cat_idx;
-    int                   opt_idx[SET_CAT_COUNT];
-    int                   last_edge_margin;
+    /* Clean 2-mode state (ZERO 3-row stack!):
+     *  - editing == false : Browse Mode (focus_rail: true = ←/→ moves categories, false = ←/→ moves options)
+     *  - editing == true  : Edit Mode (pill ITSELF morphs into live adjuster + contextual visual preview!)
+     */
+    bool             focus_rail;
+    bool             editing;
+    int              cat_idx;
+    int              opt_idx[SET_CAT_COUNT];
+    int              last_edge_margin;
+    int              last_pill_req_w;
 
     /* 144 Hz overdamped springs */
-    guint                 tick_id;
-    gint64                last_frame_us;
-    double                anim_time;
-    VoxSpring             enter_spring;
-    VoxSpring             cat_spring;
-    VoxSpring             opt_spring;
-    VoxSpring             l2_spring;   /* 0..1 visibility of Level 2 floating option wheel */
-    VoxSpring             l3_spring;   /* 0..1 visibility of Level 3 live value scrubber */
-    VoxSpring             choice_spring;
-    VoxSpring             meter_spring;
+    guint            tick_id;
+    gint64           last_frame_us;
+    double           anim_time;
+    VoxSpring        enter_spring;
+    VoxSpring        cat_spring;
+    VoxSpring        opt_spring;
+    VoxSpring        edit_spring;   /* 0 = Browse rail, 1 = Morphed live adjuster inside pill! */
+    VoxSpring        pill_w_spring; /* silky even-pixel pill width morph */
+    VoxSpring        choice_spring;
+    VoxSpring        meter_spring;
 
-    /* Live PipeWire mic dB meter (ONLY open while adjusting Audio noise gate / gain / ceiling!) */
-    VoxAudioStream       *mic_stream;
-    atomic_int            mic_db_milli;
+    /* Live PipeWire mic dB meter (opened ONLY while adjusting Audio gate/gain/ceiling!) */
+    VoxAudioStream  *mic_stream;
+    atomic_int       mic_db_milli;
 
-    /* Toast feedback string ("Saved to config.toml") */
-    char                  toast[96];
-    double                toast_until;
+    /* Subtle brief save confirmation */
+    char             toast[96];
+    double           toast_until;
 } SettingsApp;
 
 static void draw_rounded_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
@@ -275,7 +285,7 @@ static void on_mic_meter_pcm(const float *samples, size_t count, void *userdata)
 }
 
 static void sync_mic_meter(SettingsApp *s) {
-    bool want = (s->level == 3 && current_opt(s)->uses_mic_meter);
+    bool want = (s->editing && current_opt(s)->uses_mic_meter);
     if (want && !s->mic_stream) {
         atomic_store(&s->mic_db_milli, -7000);
         s->mic_stream = vox_audio_backend()->start(on_mic_meter_pcm, s);
@@ -343,6 +353,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
     const VoxConfig *c = &s->cfg;
     switch (id) {
         case OID_NOISE_GATE:       return c->audio_noise_gate_db;
+        case OID_PAUSE_MEDIA:      return c->audio_auto_pause_media ? 1.0 : 0.0;
         case OID_MIC_GAIN:         return c->audio_gain;
         case OID_CEILING_DB:       return c->audio_ceiling_db;
         case OID_PREVIEW_ENABLED:  return c->preview_enabled ? 1.0 : 0.0;
@@ -406,7 +417,7 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
         case OID_EDGE_MARGIN:      snprintf(buf, cap, "%.0f px", v); break;
         case OID_WAKE_THRESHOLD:   snprintf(buf, cap, "%.2f", v); break;
         case OID_SILENCE_MS:       snprintf(buf, cap, "%.1f s", v / 1000.0); break;
-        case OID_HIST_RAM:         snprintf(buf, cap, "%.0f items", v); break;
+        case OID_HIST_RAM:         snprintf(buf, cap, "%.0f", v); break;
         default:                   snprintf(buf, cap, "%.1f", v); break;
     }
 }
@@ -422,6 +433,10 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->cfg.audio_noise_gate_db = CLAMP(raw_val, -60.0, -10.0);
             snprintf(tval, sizeof(tval), "%.1f", s->cfg.audio_noise_gate_db);
             volly_config_write_key(p, "audio", "noise_gate_db", tval);
+            break;
+        case OID_PAUSE_MEDIA:
+            s->cfg.audio_auto_pause_media = (raw_val > 0.5);
+            volly_config_write_key(p, "audio", "auto_pause_media", s->cfg.audio_auto_pause_media ? "true" : "false");
             break;
         case OID_MIC_GAIN:
             s->cfg.audio_gain = CLAMP(raw_val, 0.5, 3.0);
@@ -458,7 +473,6 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
                 s->cfg.palette = VOX_PAL_CUSTOM;
                 volly_config_write_key(p, "hud", "palette", "\"custom\"");
                 volly_config_write_key(p, "hud", "custom_colors", "[\"#e81e34\", \"#ff4d5a\", \"#ff858f\"]");
-                /* Also sync active primary language theme so the glow shifts live! */
                 if (s->cfg.primary_language) {
                     volly_config_write_key(p, "language.themes", s->cfg.primary_language, "\"crimson\"");
                     volly_map_set(&s->cfg.lang_themes, s->cfg.primary_language, volly_strdup("crimson"));
@@ -619,8 +633,8 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
 
     char vdisp[48];
     opt_format_value(s, opt, vdisp, sizeof(vdisp));
-    snprintf(s->toast, sizeof(s->toast), "%s → %s", opt->label, vdisp);
-    s->toast_until = s->anim_time + 1.6;
+    snprintf(s->toast, sizeof(s->toast), "Saved · %s = %s", opt->label, vdisp);
+    s->toast_until = s->anim_time + 1.5;
 }
 
 static void settings_step_value(SettingsApp *s, int dir) {
@@ -628,7 +642,6 @@ static void settings_step_value(SettingsApp *s, int dir) {
     double cur = opt_get_value(s, opt->id);
     if (opt->kind == OPT_BOOL) {
         settings_save_and_apply(s, opt, cur > 0.5 ? 0.0 : 1.0);
-        vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
     } else if (opt->kind == OPT_CHOICE) {
         int n = opt_choice_count(opt->id);
         int nx = ((int)lrint(cur) + dir + n) % n;
@@ -648,10 +661,10 @@ static void paint_soft_mist(SettingsApp *s, cairo_t *cr, double cx, double cy, d
         cairo_translate(mcr, (double)qw * 0.5, (double)qh * 0.5);
         cairo_scale(mcr, (double)qw * 0.5, (double)qh * 0.5);
         cairo_pattern_t *mist = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-        cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.015, 0.020, 0.032, 0.66);
-        cairo_pattern_add_color_stop_rgba(mist, 0.44, 0.015, 0.020, 0.032, 0.50);
-        cairo_pattern_add_color_stop_rgba(mist, 0.76, 0.015, 0.020, 0.032, 0.18);
-        cairo_pattern_add_color_stop_rgba(mist, 1.00, 0.015, 0.020, 0.032, 0.00);
+        cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.014, 0.018, 0.030, 0.66);
+        cairo_pattern_add_color_stop_rgba(mist, 0.44, 0.014, 0.018, 0.030, 0.50);
+        cairo_pattern_add_color_stop_rgba(mist, 0.76, 0.014, 0.018, 0.030, 0.18);
+        cairo_pattern_add_color_stop_rgba(mist, 1.00, 0.014, 0.018, 0.030, 0.00);
         cairo_set_source(mcr, mist);
         cairo_paint(mcr);
         cairo_pattern_destroy(mist);
@@ -666,14 +679,15 @@ static void paint_soft_mist(SettingsApp *s, cairo_t *cr, double cx, double cy, d
     cairo_restore(cr);
 }
 
-static void paint_word_glow(cairo_t *cr, double cx, double cy, double rx, double ry, VoxRgb ac, double alpha) {
+static void paint_soft_aura(cairo_t *cr, double cx, double cy, double rx, double ry, VoxRgb ac, double alpha) {
     if (alpha <= 0.01) return;
     cairo_save(cr);
     cairo_translate(cr, cx, cy);
     cairo_scale(cr, rx, ry);
     cairo_pattern_t *g = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-    cairo_pattern_add_color_stop_rgba(g, 0.00, ac.r, ac.g, ac.b, 0.34 * alpha);
-    cairo_pattern_add_color_stop_rgba(g, 0.50, ac.r, ac.g, ac.b, 0.14 * alpha);
+    cairo_pattern_add_color_stop_rgba(g, 0.00, ac.r, ac.g, ac.b, 0.36 * alpha);
+    cairo_pattern_add_color_stop_rgba(g, 0.45, ac.r, ac.g, ac.b, 0.16 * alpha);
+    cairo_pattern_add_color_stop_rgba(g, 0.80, ac.r, ac.g, ac.b, 0.03 * alpha);
     cairo_pattern_add_color_stop_rgba(g, 1.00, ac.r, ac.g, ac.b, 0.00);
     cairo_set_source(cr, g);
     cairo_paint(cr);
@@ -681,8 +695,9 @@ static void paint_word_glow(cairo_t *cr, double cx, double cy, double rx, double
     cairo_restore(cr);
 }
 
-static void draw_text_centered(
-    cairo_t *cr, const char *text, double cx, double cy,
+static void draw_text_aligned(
+    cairo_t *cr, const char *text, double x, double cy,
+    int align, /* -1 left, 0 center, +1 right */
     int size_pt, int weight, double r, double g, double b, double a, bool shadow, double *w_out
 ) {
     if (!text || !*text || a <= 0.01) { if (w_out) *w_out = 0.0; return; }
@@ -698,8 +713,10 @@ static void draw_text_centered(
     pango_layout_get_pixel_size(ly, &pw, &ph);
     if (w_out) *w_out = (double)pw;
 
-    double tx = round(cx - (double)pw * 0.5);
-    double ty = round(cy - (double)ph * 0.5);
+    double tx = (align == 0) ? (x - (double)pw * 0.5) : ((align > 0) ? (x - (double)pw) : x);
+    double ty = cy - (double)ph * 0.5;
+    tx = round(tx);
+    ty = round(ty);
     if (shadow) {
         cairo_move_to(cr, tx, ty + 1.8);
         cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.72 * a);
@@ -711,33 +728,28 @@ static void draw_text_centered(
     g_object_unref(ly);
 }
 
-/* Draw the 7-dot screen preview diagram cleanly when scrubbing HUD -> Position! */
+/* Live Contextual Preview 1: 7-dot mini-monitor for HUD -> Position */
 static void draw_position_preview(cairo_t *cr, double cx, double cy, VoxPosition pos, VoxRgb ac, double alpha) {
-    const double w = 78.0, h = 44.0;
+    const double w = 88.0, h = 50.0;
     double x0 = cx - w * 0.5, y0 = cy - h * 0.5;
-    draw_rounded_rect(cr, x0, y0, w, h, 8.0);
-    cairo_set_source_rgba(cr, 0.04, 0.05, 0.08, 0.55 * alpha);
+    draw_rounded_rect(cr, x0, y0, w, h, 9.0);
+    cairo_set_source_rgba(cr, 0.04, 0.05, 0.08, 0.58 * alpha);
     cairo_fill_preserve(cr);
     cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.16 * alpha);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
 
     const double pts[7][2] = {
-        { 0.50, 0.80 }, /* bottom-center */
-        { 0.18, 0.80 }, /* bottom-left */
-        { 0.82, 0.80 }, /* bottom-right */
-        { 0.50, 0.20 }, /* top-center */
-        { 0.18, 0.20 }, /* top-left */
-        { 0.82, 0.20 }, /* top-right */
-        { 0.50, 0.50 }, /* center */
+        { 0.50, 0.80 }, { 0.18, 0.80 }, { 0.82, 0.80 },
+        { 0.50, 0.20 }, { 0.18, 0.20 }, { 0.82, 0.20 },
+        { 0.50, 0.50 },
     };
     for (int i = 0; i < 7; i++) {
         double px = x0 + pts[i][0] * w;
         double py = y0 + pts[i][1] * h;
-        bool active = ((int)pos == i);
-        if (active) {
-            paint_word_glow(cr, px, py, 14.0, 10.0, ac, alpha);
-            draw_rounded_rect(cr, px - 8.0, py - 2.5, 16.0, 5.0, 2.5);
+        if ((int)pos == i) {
+            paint_soft_aura(cr, px, py, 16.0, 11.0, ac, alpha);
+            draw_rounded_rect(cr, px - 9.0, py - 2.6, 18.0, 5.2, 2.6);
             cairo_set_source_rgba(cr, ac.r * 0.5 + 0.5, ac.g * 0.5 + 0.5, ac.b * 0.5 + 0.5, 0.98 * alpha);
             cairo_fill(cr);
         } else {
@@ -748,7 +760,96 @@ static void draw_position_preview(cairo_t *cr, double cx, double cy, VoxPosition
     }
 }
 
-/* Draw Level 1 horizontal category rail inside the frosted smoked-obsidian pill. */
+/* Live Contextual Preview 2: Real baseline-aligned expressive captions demo for HUD -> Captions! */
+static void draw_captions_preview(cairo_t *cr, double cx, double cy, VoxExpressiveMode mode, double alpha) {
+    static const char *const kWords[] = { "whisper", "softly,", "speak", "normal,", "SHOUT!" };
+    static const double      kVol[]   = { 0.08, 0.14, 0.46, 0.50, 1.00 };
+    static const int         kCount   = 5;
+
+    PangoLayout *lys[5];
+    int ws[5], hs[5];
+    double bases[5];
+    double total_w = 0.0, max_asc = 0.0;
+
+    for (int i = 0; i < kCount; i++) {
+        lys[i] = pango_cairo_create_layout(cr);
+        PangoFontDescription *fd = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans");
+        pango_layout_set_font_description(lys[i], fd);
+        pango_font_description_free(fd);
+
+        if (mode == VOX_EXPR_OFF) {
+            g_autofree char *mk = g_strdup_printf("<span size=\"14336\" weight=\"500\">%s</span>", kWords[i]);
+            pango_layout_set_markup(lys[i], mk, -1);
+        } else if (mode == VOX_EXPR_WORD) {
+            double u = kVol[i];
+            double s = 0.55 * (log1p(2.5 * u) / log1p(2.5)) + 0.45 * pow(u, 1.35);
+            int sz = (int)lrint((14.0 + 12.0 * s) * 0.75 * 1024.0);
+            int wt = (u >= 0.85) ? 800 : ((u >= 0.45) ? 500 : 400);
+            g_autofree char *mk = g_strdup_printf("<span size=\"%d\" weight=\"%d\">%s</span>", sz, wt, kWords[i]);
+            pango_layout_set_markup(lys[i], mk, -1);
+        } else {
+            /* Per-char arch demo across letters! */
+            g_autoptr(GString) mk = g_string_new(NULL);
+            size_t len = strlen(kWords[i]);
+            for (size_t c = 0; c < len; c++) {
+                double t = (len > 1) ? ((double)c / (double)(len - 1)) : 0.5;
+                double arch = sin(t * M_PI);
+                double u = CLAMP(kVol[i] * (0.72 + 0.36 * arch), 0.0, 1.0);
+                double s = 0.55 * (log1p(2.5 * u) / log1p(2.5)) + 0.45 * pow(u, 1.35);
+                int sz = (int)lrint((14.0 + 13.0 * s) * 0.75 * 1024.0);
+                int wt = (u >= 0.82) ? 800 : ((u >= 0.42) ? 500 : 400);
+                g_string_append_printf(mk, "<span size=\"%d\" weight=\"%d\">%c</span>", sz, wt, kWords[i][c]);
+            }
+            pango_layout_set_markup(lys[i], mk->str, -1);
+        }
+        pango_layout_get_pixel_size(lys[i], &ws[i], &hs[i]);
+        bases[i] = (double)pango_layout_get_baseline(lys[i]) / (double)PANGO_SCALE;
+        if (bases[i] > max_asc) max_asc = bases[i];
+        total_w += (double)ws[i] + (i > 0 ? 8.0 : 0.0);
+    }
+
+    double cur_x = cx - total_w * 0.5;
+    double base_y = cy + max_asc * 0.45;
+    for (int i = 0; i < kCount; i++) {
+        double wa = (mode == VOX_EXPR_OFF) ? alpha : (alpha * (0.76 + 0.24 * kVol[i]));
+        double y  = round(base_y - bases[i]);
+        double x  = round(cur_x);
+        cairo_move_to(cr, x, y + 1.8);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.72 * wa);
+        pango_cairo_show_layout(cr, lys[i]);
+        cairo_move_to(cr, x, y);
+        cairo_set_source_rgba(cr, 0.98, 0.99, 1.0, wa);
+        pango_cairo_show_layout(cr, lys[i]);
+        g_object_unref(lys[i]);
+        cur_x += (double)ws[i] + 8.0;
+    }
+}
+
+/* Live Contextual Preview 3: Animated 22-bar luminous waveform for HUD -> Theme / Glow! */
+static void draw_mini_waveform_preview(
+    cairo_t *cr, double cx, double cy, double anim_time,
+    const VoxConfig *cfg, const VoxTheme *theme, const char *lang, double alpha
+) {
+    const int n = 22;
+    double vals[22];
+    for (int i = 0; i < n; i++) {
+        double env = sin((double)i / (double)(n - 1) * M_PI);
+        vals[i] = 0.14 + 0.78 * env * (0.5 + 0.5 * sin(anim_time * 4.2 + (double)i * 0.45));
+    }
+    cairo_save(cr);
+    cairo_translate(cr, cx - 104.0, cy - 13.0);
+    cairo_push_group(cr);
+    vox_render_waveform(cr, 208.0, 26.0, VOX_MODE_RECORDING, false, lang, anim_time, vals, (size_t)n, cfg, theme);
+    cairo_pop_group_to_source(cr);
+    cairo_paint_with_alpha(cr, alpha);
+    cairo_restore(cr);
+}
+
+/* Draw INSIDE the ONE single frosted smoked-obsidian pill:
+ *  - Browse Mode (edit_spring ~ 0): pure floating category typography + soft fluid glow aura + glass shimmer
+ *    (ZERO inner capsule / pill-in-a-pill!)
+ *  - Edit Mode   (edit_spring ~ 1): pill ITSELF morphs into the live slider / PipeWire dB bar / choice strip!
+ */
 static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer ud) {
     (void)area;
     SettingsApp *s = (SettingsApp *)ud;
@@ -763,36 +864,132 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
         CLAMP(cols[2].b * 0.72 + 0.28, 0.0, 1.0),
     };
 
-    double slot_w = (double)width / (double)SET_CAT_COUNT;
-    double cy     = (double)height * 0.5;
+    double ed = CLAMP(s->edit_spring.value, 0.0, 1.0);
+    double br = 1.0 - ed;
+    double cy = (double)height * 0.5;
 
-    /* Luminous gliding indicator capsule behind active category (144 Hz spring!). */
-    double sel_cx = (s->cat_spring.value + 0.5) * slot_w;
-    double ind_w  = slot_w - 10.0;
-    double ind_h  = (double)height - 12.0;
-    double ind_a  = (s->level == 1) ? 0.22 : 0.13;
-    draw_rounded_rect(cr, sel_cx - ind_w * 0.5, cy - ind_h * 0.5, ind_w, ind_h, ind_h * 0.5);
-    cairo_set_source_rgba(cr, cols[0].r, cols[0].g, cols[0].b, ind_a * ep);
-    cairo_fill(cr);
+    /* 1. BROWSE RAIL (ZERO inner pill! Pure feathered light aura + velocity-stretched edge shimmer!) */
+    if (br > 0.01) {
+        double slot_w = (double)width / (double)SET_CAT_COUNT;
+        double sel_cx = (s->cat_spring.value + 0.5) * slot_w;
+        double vel_stretch = fmin(24.0, fabs(s->cat_spring.velocity) * 2.2);
 
-    /* Subtle luminous bottom dot / accent hairline under selected category */
-    draw_rounded_rect(cr, sel_cx - 12.0, (double)height - 5.0, 24.0, 2.2, 1.1);
-    cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, (s->level == 1 ? 0.90 : 0.45) * ep);
-    cairo_fill(cr);
+        /* Soft feathered radial luminous mist gliding behind active category text */
+        paint_soft_aura(cr, sel_cx, cy, 46.0 + vel_stretch, 17.0, ac, br * ep * (s->focus_rail ? 1.10 : 0.72));
 
-    for (int i = 0; i < SET_CAT_COUNT; i++) {
-        double cx = ((double)i + 0.5) * slot_w;
-        double d  = fabs((double)i - s->cat_spring.value);
-        bool focused = (d < 0.45);
-        double a = focused
-            ? ((s->level == 1 ? 0.98 : 0.76) * ep)
-            : (CLAMP(0.56 - 0.08 * d, 0.30, 0.56) * (s->level == 1 ? 1.0 : 0.65) * ep);
-        int wt = focused ? 600 : 400;
-        draw_text_centered(cr, kCategories[i].name, cx, cy, 11, wt, 0.96, 0.98, 0.99, a, false, NULL);
+        /* Subtle feathered light-beam along the bottom edge of the frosted glass pill */
+        double beam_w = 56.0 + vel_stretch * 1.4;
+        cairo_pattern_t *beam = cairo_pattern_create_linear(sel_cx - beam_w, 0.0, sel_cx + beam_w, 0.0);
+        cairo_pattern_add_color_stop_rgba(beam, 0.00, ac.r, ac.g, ac.b, 0.0);
+        cairo_pattern_add_color_stop_rgba(beam, 0.50, ac.r, ac.g, ac.b, (s->focus_rail ? 0.85 : 0.42) * br * ep);
+        cairo_pattern_add_color_stop_rgba(beam, 1.00, ac.r, ac.g, ac.b, 0.0);
+        cairo_set_source(cr, beam);
+        cairo_rectangle(cr, sel_cx - beam_w, (double)height - 2.2, beam_w * 2.0, 2.2);
+        cairo_fill(cr);
+        cairo_pattern_destroy(beam);
+
+        for (int i = 0; i < SET_CAT_COUNT; i++) {
+            double cx = ((double)i + 0.5) * slot_w;
+            double d  = fabs((double)i - s->cat_spring.value);
+            bool focused = (d < 0.45);
+            double a = focused
+                ? ((s->focus_rail ? 1.00 : 0.88) * br * ep)
+                : (CLAMP(0.52 - 0.07 * d, 0.28, 0.52) * br * ep);
+            int pt = focused ? 12 : 10;
+            int wt = focused ? 600 : 400;
+            double tr = focused ? (s->focus_rail ? 1.0 : 0.94) : 0.86;
+            double tg = focused ? (s->focus_rail ? 1.0 : 0.97) : 0.90;
+            double tb = focused ? 1.0 : 0.94;
+            draw_text_aligned(cr, kCategories[i].name, cx, cy, 0, pt, wt, tr, tg, tb, a, false, NULL);
+        }
+    }
+
+    /* 2. EDIT MODE INSIDE THE MORPHED PILL (slider / live PipeWire mic bar / choice strip!) */
+    if (ed > 0.01) {
+        const SettingOpt *opt = current_opt(s);
+        double ea = ed * ep;
+
+        if (opt->kind == OPT_SLIDER) {
+            double v    = opt_get_value(s, opt->id);
+            double frac = CLAMP((v - opt->min_v) / (opt->max_v - opt->min_v), 0.0, 1.0);
+
+            /* Left: crisp option label */
+            draw_text_aligned(cr, opt->label, 20.0, cy, -1, 11, 600, 0.96, 0.98, 1.0, ea, false, NULL);
+
+            /* Right: crisp live numeric value */
+            char vbuf[48];
+            opt_format_value(s, opt, vbuf, sizeof(vbuf));
+            draw_text_aligned(cr, vbuf, (double)width - 20.0, cy, +1, 11, 700, ac.r, ac.g, ac.b, ea, false, NULL);
+
+            /* Center: hairline luminous track (+ live PipeWire mic dB fill for Audio!) */
+            double tx0 = 128.0;
+            double tw  = (double)width - 216.0;
+            if (tw < 90.0) tw = 90.0;
+
+            draw_rounded_rect(cr, tx0, cy - 2.5, tw, 5.0, 2.5);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.14 * ea);
+            cairo_fill(cr);
+
+            if (opt->uses_mic_meter) {
+                double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
+                double live_f  = CLAMP((live_db - opt->min_v) / (opt->max_v - opt->min_v), 0.0, 1.0);
+                bool above_gate = (live_db >= s->cfg.audio_noise_gate_db);
+                if (live_f > 0.01) {
+                    draw_rounded_rect(cr, tx0, cy - 3.0, tw * live_f, 6.0, 3.0);
+                    if (above_gate) cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.92 * ea);
+                    else            cairo_set_source_rgba(cr, 0.64, 0.72, 0.80, 0.44 * ea);
+                    cairo_fill(cr);
+                }
+            } else {
+                cairo_pattern_t *fg = cairo_pattern_create_linear(tx0, 0.0, tx0 + tw, 0.0);
+                cairo_pattern_add_color_stop_rgba(fg, 0.0, cols[0].r, cols[0].g, cols[0].b, 0.92 * ea);
+                cairo_pattern_add_color_stop_rgba(fg, 0.5, cols[1].r, cols[1].g, cols[1].b, 0.96 * ea);
+                cairo_pattern_add_color_stop_rgba(fg, 1.0, cols[2].r, cols[2].g, cols[2].b, 1.00 * ea);
+                draw_rounded_rect(cr, tx0, cy - 2.5, fmax(5.0, tw * frac), 5.0, 2.5);
+                cairo_set_source(cr, fg);
+                cairo_fill(cr);
+                cairo_pattern_destroy(fg);
+            }
+
+            /* Glowing thumb orb */
+            double thumb_x = tx0 + tw * frac;
+            paint_soft_aura(cr, thumb_x, cy, 18.0, 14.0, ac, ea);
+            cairo_arc(cr, thumb_x, cy, 5.5, 0.0, 2.0 * M_PI);
+            cairo_set_source_rgba(cr, 0.99, 0.99, 1.0, ea);
+            cairo_fill(cr);
+
+        } else {
+            /* Choices & Booleans gliding horizontally inside the morphed frosted pill! */
+            int n = opt_choice_count(opt->id);
+            double cur = s->choice_spring.value;
+            double mid_x = (double)width * 0.5;
+
+            /* Soft feathered glow right in the center of the morphed choice wheel */
+            paint_soft_aura(cr, mid_x, cy, 56.0, 17.0, ac, ea);
+
+            /* Subtle left/right fade masks at pill ends so scrolling choices melt cleanly */
+            for (int i = 0; i < n; i++) {
+                double rel = (double)i - cur;
+                double d   = fabs(rel);
+                if (d > 2.4) continue;
+                double cx = mid_x + rel * SET_CHOICE_SPACING;
+                if (cx < 26.0 || cx > (double)width - 26.0) continue;
+                double edge_fade = CLAMP(fmin(cx - 18.0, (double)width - 18.0 - cx) / 40.0, 0.0, 1.0);
+                double fade = exp(-d * 0.65) * edge_fade * ea;
+                bool sel = (d < 0.45);
+                draw_text_aligned(cr, opt_choice_label(opt->id, i), cx, cy, 0,
+                                  sel ? 12 : 10, sel ? 700 : 400,
+                                  sel ? ac.r : 0.88, sel ? ac.g : 0.92, sel ? ac.b : 0.96,
+                                  fade, false, NULL);
+            }
+        }
     }
 }
 
-/* Draw bezel-welded ambient glow + Level 2 floating option wheel + Level 3 live value scrubber! */
+/* Draw bezel-welded ambient glow + ONE clean floating layer above (or below) the pill:
+ *  - Browse Mode -> Horizontal depth-of-field option wheel + 1-line plain-English description
+ *  - Edit Mode   -> Rich Live Visual Preview showing what this setting actually affects!
+ */
 static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer ud) {
     (void)area;
     SettingsApp *s = (SettingsApp *)ud;
@@ -803,7 +1000,7 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
     double pill_cx = (double)width * 0.5;
     double pill_cy = settings_places_above(s) ? ((double)height - (double)s->cfg.edge_margin_px - 23.0)
                                               : ((double)s->cfg.edge_margin_px + 23.0);
-    double pill_w  = (double)SET_PILL_W;
+    double pill_w  = s->pill_w_spring.value;
     double pill_h  = (double)SET_PILL_H;
     if (gtk_widget_compute_bounds(s->rail_pill, s->bg_area, &pb)) {
         pill_cx = pb.origin.x + pb.size.width  * 0.5;
@@ -824,7 +1021,7 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
         .edit_mode      = false,
         .active_lang    = s->active_lang,
         .anim_time      = s->anim_time,
-        .voice_level    = (s->level == 3 && current_opt(s)->uses_mic_meter) ? s->meter_spring.value : 0.20,
+        .voice_level    = (s->editing && current_opt(s)->uses_mic_meter) ? s->meter_spring.value : 0.22,
         .enter_progress = ep,
     };
     vox_render_ambient_glow(cr, &frame, &s->cfg, &s->theme);
@@ -839,172 +1036,145 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
 
     bool above = settings_places_above(s);
     double dir = above ? -1.0 : 1.0;
-    double l2a = CLAMP(s->l2_spring.value, 0.0, 1.0) * ep;
-    double l3a = CLAMP(s->l3_spring.value, 0.0, 1.0) * ep;
-    const SettingOpt *cur_opt = current_opt(s);
-    bool has_extra_aid = (cur_opt->id == OID_POSITION || cur_opt->id == OID_HW_TIER);
-
-    /* Keep floating Level 2/3 wheel safely inside screen bounds even at left/right corners! */
+    double ed  = CLAMP(s->edit_spring.value, 0.0, 1.0);
+    double br  = (1.0 - ed) * ep;
+    double ea  = ed * ep;
     double opt_cx = CLAMP(pill_cx, 280.0, (double)width - 280.0);
+    const SettingOpt *opt = current_opt(s);
 
-    /* Soft continuous readability mist behind Level 2 & Level 3 floating typography (NO cards!).
-     * Stays <= 0.66 alpha so Hyprland blurs ONLY the frosted rail pill, never the mist.
-     */
-    double mist_cy = pill_cy + dir * (76.0 + (has_extra_aid ? 64.0 : 48.0) * l3a);
-    double mist_ry = 92.0 + (has_extra_aid ? 86.0 : 62.0) * l3a;
-    paint_soft_mist(s, cr, opt_cx, mist_cy, 520.0, mist_ry, fmax(l2a, 0.50 * ep));
+    /* Smooth continuous readability mist (<= 0.66 alpha -> Hyprland blurs ONLY the pill!) */
+    paint_soft_mist(s, cr, opt_cx, pill_cy + dir * 78.0, 500.0, 96.0, 0.92 * ep);
 
-    /* Whisper-subtle navigation hint cleanly ABOVE the highest active tier (never colliding!) */
-    const char *hint = (s->level == 1)
-        ? "←/→ category   ·   ↑ / Enter open   ·   Esc close"
-        : ((s->level == 2)
-            ? "←/→ option   ·   ↑ / Enter adjust   ·   Tab category   ·   ↓ / Esc back"
-            : "←/→ adjust live   ·   ↓ / Esc done");
-    if (s->toast[0] && s->anim_time <= s->toast_until) {
-        hint = s->toast;
-    }
-    double l3_extra = (cur_opt->id == OID_POSITION) ? 142.0
-                    : ((cur_opt->id == OID_HW_TIER) ? 114.0 : 94.0);
-    double hint_y = pill_cy + dir * (48.0 + 60.0 * l2a + l3_extra * l3a);
-    draw_text_centered(cr, hint, opt_cx, hint_y, 9, 500, 0.90, 0.94, 0.97, 0.64 * ep, true, NULL);
-
-    /* 2. LEVEL 2: Floating NMS-style horizontal option wheel directly above (or below) the rail! */
-    if (l2a > 0.01) {
+    /* 2. BROWSE MODE: ONE clean horizontal floating option wheel + plain-English description! */
+    if (br > 0.01) {
         const SettingCat *cat = &kCategories[s->cat_idx];
-        double l2_y = pill_cy + dir * (58.0 + (1.0 - l2a) * -12.0);
-        double dim_for_l3 = (s->level == 3) ? 0.42 : 1.0;
-
-        /* Tiny luminous upward chevron tying selected category cleanly to its floating options */
-        double slot_w = pill_w / (double)SET_CAT_COUNT;
-        double cat_x  = (pill_cx - pill_w * 0.5) + (s->cat_spring.value + 0.5) * slot_w;
-        double tri_y  = pill_cy + dir * (pill_h * 0.5 + 8.0);
-        cairo_move_to(cr, cat_x, tri_y + dir * 4.5);
-        cairo_line_to(cr, cat_x - 5.0, tri_y - dir * 1.5);
-        cairo_line_to(cr, cat_x + 5.0, tri_y - dir * 1.5);
-        cairo_close_path(cr);
-        cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.65 * l2a);
-        cairo_fill(cr);
+        double wheel_y = pill_cy + dir * (62.0 + ed * 14.0);
+        double dim_opts = s->focus_rail ? 0.48 : 1.0;
 
         for (int i = 0; i < cat->opt_count; i++) {
             double rel = (double)i - s->opt_spring.value;
             double d   = fabs(rel);
             if (d > 3.2) continue;
 
-            double ox = opt_cx + rel * SET_OPT_SPACING;
-            double fade = exp(-d * 0.58) * l2a * dim_for_l3;
-            bool sel = (d < 0.45);
-            int pt = sel ? 14 : (d < 1.35 ? 12 : 10);
-            int wt = sel ? 600 : 400;
+            double ox   = opt_cx + rel * SET_OPT_SPACING;
+            double fade = exp(-d * 0.58) * br * dim_opts;
+            bool sel    = (d < 0.45);
+            int pt      = sel ? 14 : (d < 1.35 ? 12 : 10);
+            int wt      = sel ? 600 : 400;
 
-            if (sel && s->level == 2) {
-                paint_word_glow(cr, ox, l2_y, 70.0, 22.0, ac, l2a);
+            if (sel && !s->focus_rail) {
+                paint_soft_aura(cr, ox, wheel_y, 72.0, 22.0, ac, br);
             }
 
-            draw_text_centered(cr, cat->opts[i].label, ox, l2_y - (above ? 6.0 : -6.0),
-                               pt, wt, 0.98, 0.99, 1.0, fade, true, NULL);
+            draw_text_aligned(cr, cat->opts[i].label, ox, wheel_y - (above ? 6.0 : -6.0),
+                              0, pt, wt, 0.98, 0.99, 1.0, fade, true, NULL);
 
             char vbuf[48];
             opt_format_value(s, &cat->opts[i], vbuf, sizeof(vbuf));
-            double vr = sel ? ac.r : 0.80;
-            double vg = sel ? ac.g : 0.86;
-            double vb = sel ? ac.b : 0.90;
-            draw_text_centered(cr, vbuf, ox, l2_y + (above ? 13.0 : -13.0),
-                               10, sel ? 600 : 400, vr, vg, vb, fade * (sel ? 0.95 : 0.68), true, NULL);
+            draw_text_aligned(cr, vbuf, ox, wheel_y + (above ? 13.0 : -13.0),
+                              0, 10, sel ? 600 : 400,
+                              sel ? ac.r : 0.80, sel ? ac.g : 0.86, sel ? ac.b : 0.90,
+                              fade * (sel ? 0.96 : 0.68), true, NULL);
         }
+
+        /* Plain-English description of the focused option directly above the wheel */
+        const char *desc = (s->toast[0] && s->anim_time <= s->toast_until) ? s->toast : opt->desc;
+        draw_text_aligned(cr, desc, opt_cx, wheel_y + dir * 42.0,
+                          0, 10, 500, 0.88, 0.93, 0.96, 0.78 * br, true, NULL);
+
+        const char *nav = s->focus_rail
+            ? "←/→ switch category   ·   ↑ / Enter options   ·   Esc close"
+            : "←/→ select option   ·   ↑ / Enter edit   ·   Tab / ↓ categories   ·   Esc close";
+        draw_text_aligned(cr, nav, opt_cx, wheel_y + dir * 64.0,
+                          0, 9, 400, 0.82, 0.88, 0.92, 0.48 * br, true, NULL);
     }
 
-    /* 3. LEVEL 3: Floating Live Value Scrubber (slider / live PipeWire dB gate meter / choices)! */
-    if (l3a > 0.01) {
-        const SettingOpt *opt = current_opt(s);
-        double l3_y = pill_cy + dir * (132.0 + (1.0 - l3a) * -14.0);
+    /* 3. EDIT MODE: Rich Live Visual Preview floating cleanly above the morphed pill! */
+    if (ea > 0.01) {
+        double prev_y = pill_cy + dir * (74.0 - (1.0 - ed) * 14.0);
 
-        if (opt->kind == OPT_SLIDER) {
-            double v    = opt_get_value(s, opt->id);
-            double frac = CLAMP((v - opt->min_v) / (opt->max_v - opt->min_v), 0.0, 1.0);
-            double tw   = 340.0;
-            double tx0  = opt_cx - tw * 0.5;
-            double bar_y = l3_y + (above ? 8.0 : -8.0);
+        if (opt->id == OID_EDGE_MARGIN) {
+            /* Draw a crisp luminous bezel ruler RIGHT IN THE GAP between pill and screen edge! */
+            double edge_y = above ? (double)height : 0.0;
+            double p_edge = above ? (pill_cy + pill_h * 0.5) : (pill_cy - pill_h * 0.5);
+            cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.88 * ea);
+            cairo_set_line_width(cr, 1.8);
+            cairo_move_to(cr, pill_cx, p_edge + (above ? 2.0 : -2.0));
+            cairo_line_to(cr, pill_cx, edge_y);
+            cairo_stroke(cr);
+            /* Small horizontal ticks at both ends of the ruler */
+            cairo_move_to(cr, pill_cx - 6.0, p_edge + (above ? 2.0 : -2.0));
+            cairo_line_to(cr, pill_cx + 6.0, p_edge + (above ? 2.0 : -2.0));
+            cairo_stroke(cr);
 
-            /* Value headline directly above the hairline slider */
-            char vbuf[48];
-            opt_format_value(s, opt, vbuf, sizeof(vbuf));
-            draw_text_centered(cr, vbuf, opt_cx, l3_y - (above ? 18.0 : -18.0),
-                               18, 700, 0.98, 0.99, 1.0, l3a, true, NULL);
+            char rtxt[64];
+            snprintf(rtxt, sizeof(rtxt), "↕  %d px from screen edge", s->cfg.edge_margin_px);
+            draw_text_aligned(cr, rtxt, opt_cx, prev_y, 0, 14, 600, 0.98, 0.99, 1.0, ea, true, NULL);
+            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 24.0,
+                              0, 10, 400, 0.84, 0.90, 0.94, 0.72 * ea, true, NULL);
 
-            /* Sleek hairline track */
-            draw_rounded_rect(cr, tx0, bar_y - 2.5, tw, 5.0, 2.5);
-            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.16 * l3a);
-            cairo_fill(cr);
+        } else if (opt->id == OID_POSITION) {
+            draw_position_preview(cr, opt_cx, prev_y + dir * 10.0, s->cfg.position, ac, ea);
+            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 50.0,
+                              0, 10, 400, 0.84, 0.90, 0.94, 0.74 * ea, true, NULL);
 
-            if (opt->uses_mic_meter) {
-                /* Real-time glowing PipeWire microphone dB meter behind the gate threshold! */
-                double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
-                double live_f  = CLAMP((live_db - opt->min_v) / (opt->max_v - opt->min_v), 0.0, 1.0);
-                bool above_gate = (live_db >= s->cfg.audio_noise_gate_db);
-                if (live_f > 0.01) {
-                    draw_rounded_rect(cr, tx0, bar_y - 3.0, tw * live_f, 6.0, 3.0);
-                    if (above_gate) {
-                        cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.88 * l3a);
-                    } else {
-                        cairo_set_source_rgba(cr, 0.65, 0.72, 0.80, 0.42 * l3a);
-                    }
-                    cairo_fill(cr);
-                }
-                char msub[64];
-                snprintf(msub, sizeof(msub), "Live Mic: %.0f dB  (%s)", live_db,
-                         above_gate ? "Speech Detected" : "Gated / Room Noise");
-                draw_text_centered(cr, msub, opt_cx, bar_y + (above ? 16.0 : -16.0),
-                                   9, 500, above_gate ? ac.r : 0.76, above_gate ? ac.g : 0.82,
-                                   above_gate ? ac.b : 0.88, 0.82 * l3a, true, NULL);
-            } else {
-                /* Active luminous gradient fill */
-                cairo_pattern_t *fg = cairo_pattern_create_linear(tx0, 0.0, tx0 + tw, 0.0);
-                cairo_pattern_add_color_stop_rgba(fg, 0.0, cols[0].r, cols[0].g, cols[0].b, 0.92 * l3a);
-                cairo_pattern_add_color_stop_rgba(fg, 0.5, cols[1].r, cols[1].g, cols[1].b, 0.96 * l3a);
-                cairo_pattern_add_color_stop_rgba(fg, 1.0, cols[2].r, cols[2].g, cols[2].b, 0.98 * l3a);
-                draw_rounded_rect(cr, tx0, bar_y - 2.5, fmax(5.0, tw * frac), 5.0, 2.5);
-                cairo_set_source(cr, fg);
-                cairo_fill(cr);
-                cairo_pattern_destroy(fg);
-            }
+        } else if (opt->id == OID_CAPTIONS) {
+            draw_captions_preview(cr, opt_cx, prev_y, s->cfg.preview_expressive, ea);
+            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 32.0,
+                              0, 10, 400, 0.84, 0.90, 0.94, 0.74 * ea, true, NULL);
 
-            /* Glowing thumb marker */
-            double thumb_x = tx0 + tw * frac;
-            paint_word_glow(cr, thumb_x, bar_y, 20.0, 14.0, ac, l3a);
-            cairo_arc(cr, thumb_x, bar_y, 6.0, 0.0, 2.0 * M_PI);
-            cairo_set_source_rgba(cr, 0.98, 0.99, 1.0, l3a);
-            cairo_fill(cr);
+        } else if (opt->id == OID_THEME || opt->id == OID_GLOW_INTENSITY ||
+                   opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME) {
+            draw_mini_waveform_preview(cr, opt_cx, prev_y, s->anim_time, &s->cfg, &s->theme, s->active_lang, ea);
+            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 28.0,
+                              0, 10, 400, 0.84, 0.90, 0.94, 0.74 * ea, true, NULL);
+
+        } else if (opt->id == OID_CLEANUP_MODE) {
+            draw_text_aligned(cr, "Spoken:  \"uh so like, fix the bug\"", opt_cx, prev_y + dir * 26.0,
+                              0, 10, 400, 0.78, 0.84, 0.88, 0.68 * ea, true, NULL);
+            const char *out_ex = (s->cfg.cleanup_mode == VOX_CLEANUP_FAITHFUL)
+                ? "Output:  \"Fix the bug.\""
+                : ((s->cfg.cleanup_mode == VOX_CLEANUP_MINIMAL)
+                    ? "Output:  \"Uh, so like, fix the bug.\""
+                    : "Output:  \"uh so like fix the bug\"");
+            draw_text_aligned(cr, out_ex, opt_cx, prev_y, 0, 13, 600, ac.r, ac.g, ac.b, ea, true, NULL);
+
+        } else if (opt->id == OID_HW_TIER) {
+            int ti = current_hw_tier_idx(&s->cfg);
+            const char *detail = (ti == 0)
+                ? "Gemma 4 E4B · ~5.7 GB VRAM · Highest accuracy & punctuation"
+                : ((ti == 1)
+                    ? "Gemma 4 E2B · ~3.4 GB VRAM · Fastest for 8 GB GPUs"
+                    : "Gemma 4 E2B · 0 GB VRAM · Safe CPU fallback for laptops");
+            draw_text_aligned(cr, detail, opt_cx, prev_y, 0, 12, 600, 0.98, 0.99, 1.0, ea, true, NULL);
+            char hwline[160];
+            snprintf(hwline, sizeof(hwline), "Detected: %s · %.0f GB VRAM · %d threads (Recommended: %s)",
+                     s->hw.gpu_name, (double)s->hw.vram_total_mb / 1024.0,
+                     s->hw.cpu_threads, volly_hw_tier_name(s->hw.recommended_tier));
+            draw_text_aligned(cr, hwline, opt_cx, prev_y + dir * 24.0,
+                              0, 10, 500, ac.r, ac.g, ac.b, 0.86 * ea, true, NULL);
+
+        } else if (opt->uses_mic_meter) {
+            double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
+            bool speech = (live_db >= s->cfg.audio_noise_gate_db);
+            char mline[80];
+            snprintf(mline, sizeof(mline), "Live Mic: %.0f dB  ·  %s", live_db,
+                     speech ? "Speech Detected" : "Gated (Room Noise)");
+            draw_text_aligned(cr, mline, opt_cx, prev_y, 0, 13, 600,
+                              speech ? ac.r : 0.84, speech ? ac.g : 0.89, speech ? ac.b : 0.93,
+                              ea, true, NULL);
+            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 24.0,
+                              0, 10, 400, 0.82, 0.88, 0.92, 0.70 * ea, true, NULL);
 
         } else {
-            /* Choice or Boolean horizontal depth-of-field strip */
-            int n = opt_choice_count(opt->id);
-            double cur = s->choice_spring.value;
-            for (int i = 0; i < n; i++) {
-                double rel = (double)i - cur;
-                double d   = fabs(rel);
-                if (d > 2.8) continue;
-                double cx = opt_cx + rel * SET_CHOICE_SPACING;
-                double fade = exp(-d * 0.65) * l3a;
-                bool sel = (d < 0.45);
-                if (sel) paint_word_glow(cr, cx, l3_y, 68.0, 20.0, ac, l3a);
-                draw_text_centered(cr, opt_choice_label(opt->id, i), cx, l3_y,
-                                   sel ? 16 : 12, sel ? 700 : 400,
-                                   sel ? ac.r : 0.92, sel ? ac.g : 0.95, sel ? ac.b : 0.98,
-                                   fade, true, NULL);
-            }
-
-            /* Contextual live visual aid above Level 3 for Position & Hardware Tier! */
-            if (opt->id == OID_POSITION) {
-                draw_position_preview(cr, opt_cx, l3_y + dir * 42.0, s->cfg.position, ac, l3a);
-            } else if (opt->id == OID_HW_TIER) {
-                char hwline[160];
-                snprintf(hwline, sizeof(hwline), "Detected: %s · %.0f GB VRAM · %d threads (Auto: %s)",
-                         s->hw.gpu_name, (double)s->hw.vram_total_mb / 1024.0,
-                         s->hw.cpu_threads, volly_hw_tier_name(s->hw.recommended_tier));
-                draw_text_centered(cr, hwline, opt_cx, l3_y + dir * 28.0,
-                                   10, 500, 0.88, 0.93, 0.96, 0.82 * l3a, true, NULL);
-            }
+            draw_text_aligned(cr, opt->label, opt_cx, prev_y, 0, 14, 600, 0.98, 0.99, 1.0, ea, true, NULL);
+            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 24.0,
+                              0, 10, 400, 0.84, 0.90, 0.94, 0.76 * ea, true, NULL);
         }
+
+        double nav_off = (opt->id == OID_POSITION) ? 74.0 : 52.0;
+        draw_text_aligned(cr, "←/→ adjust live   ·   Enter / ↓ / Esc done", opt_cx, prev_y + dir * nav_off,
+                          0, 9, 400, 0.82, 0.88, 0.92, 0.50 * ea, true, NULL);
     }
 }
 
@@ -1090,13 +1260,17 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     s->last_frame_us = now;
     s->anim_time += dt;
 
+    const SettingOpt *opt = current_opt(s);
+    double target_pw = SET_PILL_BROWSE_W;
+    if (s->editing) {
+        target_pw = (opt->kind == OPT_SLIDER) ? SET_PILL_SLIDER_W : SET_PILL_CHOICE_W;
+    }
+
     vox_spring_step(&s->enter_spring,  1.0, dt);
     vox_spring_step(&s->cat_spring,    (double)s->cat_idx, dt);
     vox_spring_step(&s->opt_spring,    (double)s->opt_idx[s->cat_idx], dt);
-    vox_spring_step(&s->l2_spring,     (s->level >= 2) ? 1.0 : 0.0, dt);
-    vox_spring_step(&s->l3_spring,     (s->level >= 3) ? 1.0 : 0.0, dt);
-
-    const SettingOpt *opt = current_opt(s);
+    vox_spring_step(&s->edit_spring,   s->editing ? 1.0 : 0.0, dt);
+    vox_spring_step(&s->pill_w_spring, target_pw, dt);
     vox_spring_step(&s->choice_spring, opt_get_value(s, opt->id), dt);
 
     if (s->mic_stream) {
@@ -1108,6 +1282,14 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         vox_spring_step(&s->meter_spring, 0.0, dt);
     }
 
+    /* Even-pixel pill morphing keeps centered pill razor-sharp with zero 1px wobble! */
+    int req_w = (((int)lrint(s->pill_w_spring.value)) / 2) * 2;
+    if (req_w < 300) req_w = 300;
+    if (req_w != s->last_pill_req_w) {
+        s->last_pill_req_w = req_w;
+        gtk_widget_set_size_request(s->rail_pill, req_w, SET_PILL_H);
+    }
+
     int em = (int)lrint((double)s->cfg.edge_margin_px - 18.0 * (1.0 - CLAMP(s->enter_spring.value, 0.0, 1.0)));
     settings_apply_edge_margin(s, MAX(4, em));
 
@@ -1117,11 +1299,8 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
 }
 
 static void settings_close(SettingsApp *s) {
+    s->editing = false;
     sync_mic_meter(s);
-    if (s->mic_stream) {
-        vox_audio_backend()->stop(s->mic_stream);
-        s->mic_stream = NULL;
-    }
     if (s->tick_id && s->win) {
         gtk_widget_remove_tick_callback(s->win, s->tick_id);
         s->tick_id = 0;
@@ -1140,23 +1319,22 @@ static void settings_close(SettingsApp *s) {
 static gboolean on_key_pressed(
     GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer ud
 ) {
-    (void)ctrl; (void)keycode; (void)state;
+    (void)ctrl; (void)keycode;
     SettingsApp *s = (SettingsApp *)ud;
 
     if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
         int dir = (keyval == GDK_KEY_ISO_Left_Tab || (state & GDK_SHIFT_MASK)) ? -1 : +1;
-        s->cat_idx = (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT;
-        if (s->level == 3) {
-            s->level = 2;
-            sync_mic_meter(s);
-        }
+        s->editing    = false;
+        s->focus_rail = false;
+        s->cat_idx    = (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT;
         vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+        sync_mic_meter(s);
         return TRUE;
     }
 
     if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q) {
-        if (s->level > 1) {
-            s->level--;
+        if (s->editing) {
+            s->editing = false;
             sync_mic_meter(s);
         } else {
             settings_close(s);
@@ -1165,56 +1343,61 @@ static gboolean on_key_pressed(
     }
 
     if (keyval == GDK_KEY_Left || keyval == GDK_KEY_h) {
-        if (s->level == 1) {
+        if (s->editing) {
+            settings_step_value(s, -1);
+        } else if (s->focus_rail) {
             s->cat_idx = (s->cat_idx - 1 + SET_CAT_COUNT) % SET_CAT_COUNT;
             vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
-        } else if (s->level == 2) {
+        } else {
             int n = kCategories[s->cat_idx].opt_count;
             s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] - 1 + n) % n;
-        } else {
-            settings_step_value(s, -1);
         }
         return TRUE;
     }
 
     if (keyval == GDK_KEY_Right || keyval == GDK_KEY_l) {
-        if (s->level == 1) {
+        if (s->editing) {
+            settings_step_value(s, +1);
+        } else if (s->focus_rail) {
             s->cat_idx = (s->cat_idx + 1) % SET_CAT_COUNT;
             vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
-        } else if (s->level == 2) {
+        } else {
             int n = kCategories[s->cat_idx].opt_count;
             s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + 1) % n;
-        } else {
-            settings_step_value(s, +1);
         }
         return TRUE;
     }
 
     if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k ||
         keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
-        if (s->level == 1) {
-            s->level = 2;
-            vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
-        } else if (s->level == 2) {
-            const SettingOpt *opt = current_opt(s);
-            if (opt->kind == OPT_BOOL && (keyval == GDK_KEY_Return || keyval == GDK_KEY_space)) {
-                settings_step_value(s, +1);
-            } else {
-                s->level = 3;
-                vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
+        if (s->editing) {
+            if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+                s->editing = false;
                 sync_mic_meter(s);
             }
-        } else if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
-            s->level = 2;
+            return TRUE;
+        }
+        if (s->focus_rail) {
+            s->focus_rail = false;
+            return TRUE;
+        }
+        const SettingOpt *opt = current_opt(s);
+        if (opt->kind == OPT_BOOL && (keyval == GDK_KEY_Return || keyval == GDK_KEY_space)) {
+            settings_step_value(s, +1);
+        } else {
+            s->editing = true;
+            vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
             sync_mic_meter(s);
         }
         return TRUE;
     }
 
     if (keyval == GDK_KEY_Down || keyval == GDK_KEY_j) {
-        if (s->level > 1) {
-            s->level--;
+        if (s->editing) {
+            s->editing = false;
             sync_mic_meter(s);
+        } else if (!s->focus_rail) {
+            s->focus_rail = true;
         } else {
             settings_close(s);
         }
@@ -1228,13 +1411,14 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
     (void)ctrl;
     SettingsApp *s = (SettingsApp *)ud;
     int dir = (dy > 0.0 || dx > 0.0) ? +1 : -1;
-    if (s->level == 1) {
+    if (s->editing) {
+        settings_step_value(s, dir);
+    } else if (s->focus_rail) {
         s->cat_idx = (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT;
-    } else if (s->level == 2) {
+        vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+    } else {
         int n = kCategories[s->cat_idx].opt_count;
         s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n;
-    } else {
-        settings_step_value(s, dir);
     }
     return TRUE;
 }
@@ -1244,18 +1428,32 @@ static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, g
     SettingsApp *s = (SettingsApp *)ud;
     int w = gtk_widget_get_width(s->rail_area);
     if (w <= 0) return;
-    int idx = CLAMP((int)(x / ((double)w / (double)SET_CAT_COUNT)), 0, SET_CAT_COUNT - 1);
-    s->cat_idx = idx;
-    s->level   = 2;
-    vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
-    sync_mic_meter(s);
+
+    if (!s->editing) {
+        int idx = CLAMP((int)(x / ((double)w / (double)SET_CAT_COUNT)), 0, SET_CAT_COUNT - 1);
+        s->cat_idx    = idx;
+        s->focus_rail = false;
+        vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+    } else {
+        const SettingOpt *opt = current_opt(s);
+        if (opt->kind == OPT_SLIDER) {
+            double tx0 = 128.0, tw = (double)w - 216.0;
+            if (tw > 40.0) {
+                double frac = CLAMP((x - tx0) / tw, 0.0, 1.0);
+                double raw  = opt->min_v + frac * (opt->max_v - opt->min_v);
+                double snapped = opt->min_v + round((raw - opt->min_v) / opt->step_v) * opt->step_v;
+                settings_save_and_apply(s, opt, snapped);
+            }
+        } else {
+            settings_step_value(s, (x >= (double)w * 0.5) ? +1 : -1);
+        }
+    }
 }
 
 static void on_activate(GtkApplication *app, gpointer ud) {
     SettingsApp *s = (SettingsApp *)ud;
     s->app = app;
 
-    /* Exact same theme-tinted smoked-obsidian frosted glass pill as src/picker.c & src/hud.c! */
     int bg_r = (int)(s->theme.surface_container_high.r * 255.0 * 0.28 + 5.0);
     int bg_g = (int)(s->theme.surface_container_high.g * 255.0 * 0.28 + 6.0);
     int bg_b = (int)(s->theme.surface_container_high.b * 255.0 * 0.28 + 8.0);
@@ -1297,10 +1495,10 @@ static void on_activate(GtkApplication *app, gpointer ud) {
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(s->bg_area), on_draw_bg, s, NULL);
     gtk_overlay_set_child(GTK_OVERLAY(s->overlay), s->bg_area);
 
-    s->wrapper = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    s->wrapper   = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     s->rail_pill = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(s->rail_pill, "settings-pill");
-    gtk_widget_set_size_request(s->rail_pill, SET_PILL_W, SET_PILL_H);
+    gtk_widget_set_size_request(s->rail_pill, (int)SET_PILL_BROWSE_W, SET_PILL_H);
 
     s->rail_area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(s->rail_area, TRUE);
@@ -1363,16 +1561,17 @@ int vox_settings_run(const char *config_path) {
     s.active_lang = vox_active_language(&s.paths, &s.cfg);
     volly_hw_probe(&s.hw);
 
-    /* Open directly at Level 2 (HUD) so you immediately see the NMS 2-tier floating menu! */
-    s.level            = 2;
-    s.cat_idx          = 1;
+    s.focus_rail       = false;
+    s.editing          = false;
+    s.cat_idx          = 1; /* HUD */
     s.last_edge_margin = -1;
+    s.last_pill_req_w  = (int)SET_PILL_BROWSE_W;
 
     vox_spring_init(&s.enter_spring,  0.0, 240.0, 32.0);
     vox_spring_init(&s.cat_spring,    (double)s.cat_idx, 260.0, 33.0);
     vox_spring_init(&s.opt_spring,    0.0, 260.0, 33.0);
-    vox_spring_init(&s.l2_spring,     0.0, 240.0, 32.0);
-    vox_spring_init(&s.l3_spring,     0.0, 240.0, 32.0);
+    vox_spring_init(&s.edit_spring,   0.0, 250.0, 32.0);
+    vox_spring_init(&s.pill_w_spring, SET_PILL_BROWSE_W, 240.0, 32.0);
     vox_spring_init(&s.choice_spring, 0.0, 260.0, 33.0);
     vox_spring_init(&s.meter_spring,  0.0, 320.0, 28.0);
     atomic_store(&s.mic_db_milli, -7000);
