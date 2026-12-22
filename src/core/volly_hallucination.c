@@ -235,6 +235,9 @@ char *volly_strip_whisper_hallucinations(const char *text, bool short_clip) {
         "kanala abone olun",
         "bir sonraki videoda görüşürüz",
         "bir sonraki videoda görüşmek üzere",
+        "bismillahirrahmanirrahim",
+        "bismillahir rahmanir rahim",
+        "bismillah",
         /* English */
         "thank you for watching",
         "thanks for watching",

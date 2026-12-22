@@ -199,6 +199,10 @@ static bool test_core_hallucination_and_voice_cmds(void) {
     ASSERT_STR_EQ(tr, "Döner kebap");
     free(tr);
 
+    char *bis = volly_strip_whisper_hallucinations("Use this on Windows. Sented. Bismillahirrahmanirrahim.", false);
+    ASSERT_STR_EQ(bis, "Use this on Windows. Sented.");
+    free(bis);
+
     char *outro = volly_strip_whisper_hallucinations("İzlediğiniz için teşekkürler.", false);
     ASSERT_TRUE(outro == NULL);
 
