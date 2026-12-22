@@ -45,7 +45,7 @@
 #define SET_PILL_POS_W     248.0
 #define SET_PILL_H         46.0
 #define SET_CAT_COUNT      6
-#define SET_MAX_OPTS       6
+#define SET_MAX_OPTS       8
 #define SET_OPT_SPACING    152.0
 #define SET_CHOICE_SPACING 108.0
 #define SET_VOICE_BARS     22
@@ -54,11 +54,11 @@ typedef enum { WOPT_BOOL = 0, WOPT_SLIDER, WOPT_CHOICE } WinOptKind;
 
 typedef enum {
     WOID_NOISE_GATE = 0, WOID_PAUSE_MEDIA, WOID_MIC_GAIN, WOID_CEILING_DB, WOID_PREVIEW_ENABLED, WOID_PREVIEW_INTERVAL,
-    WOID_POSITION, WOID_THEME, WOID_GLOW_INTENSITY, WOID_CAPTIONS, WOID_EDGE_MARGIN,
-    WOID_HW_TIER, WOID_CLEANUP_MODE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND,
+    WOID_POSITION, WOID_THEME, WOID_GLOW_INTENSITY, WOID_CAPTIONS, WOID_EDGE_MARGIN, WOID_SIDE_MARGIN, WOID_AUTO_HIDE,
+    WOID_HW_TIER, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
     WOID_PRIMARY_LANG, WOID_SECONDARY_LANG, WOID_PRIMARY_THEME, WOID_SECONDARY_THEME,
-    WOID_WAKE_ENABLED, WOID_WAKE_THRESHOLD, WOID_AUTO_STOP, WOID_SILENCE_MS, WOID_AUTO_STOP_TOGGLE,
-    WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_RESTORE_CLIP, WOID_HIST_RAM, WOID_HIST_DISK,
+    WOID_WAKE_ENABLED, WOID_WAKE_THRESHOLD, WOID_WAKE_VERIFY, WOID_WAKE_COOLDOWN, WOID_AUTO_STOP, WOID_SILENCE_MS, WOID_MAX_WAIT_MS, WOID_AUTO_STOP_TOGGLE,
+    WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
 } WinOptId;
 
 typedef struct {
@@ -87,17 +87,22 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
     { "HUD", {
         { WOID_POSITION,         "Position",     WOPT_CHOICE,   0.0,    6.0,   1.0, false },
         { WOID_THEME,            "Theme",        WOPT_CHOICE,   0.0,    5.0,   1.0, false },
-        { WOID_GLOW_INTENSITY,   "Glow",         WOPT_SLIDER,   0.0,    1.5,   0.1, false },
+        { WOID_GLOW_INTENSITY,   "Glow",         WOPT_SLIDER,   0.0,    1.8,   0.1, false },
         { WOID_CAPTIONS,         "Captions",     WOPT_CHOICE,   0.0,    2.0,   1.0, false },
         { WOID_EDGE_MARGIN,      "Edge Margin",  WOPT_SLIDER,   8.0,   64.0,   4.0, false },
-    }, 5 },
+        { WOID_SIDE_MARGIN,      "Side Margin",  WOPT_SLIDER,   8.0,   96.0,   4.0, false },
+        { WOID_AUTO_HIDE,        "Auto-Hide",    WOPT_SLIDER,   1.5,   10.0,   0.5, false },
+    }, 7 },
     { "Model", {
         { WOID_HW_TIER,          "Model",        WOPT_CHOICE,   0.0,    2.0,   1.0, false },
         { WOID_CLEANUP_MODE,     "Cleanup",      WOPT_CHOICE,   0.0,    3.0,   1.0, false },
+        { WOID_SPECULATIVE,      "Fast Draft",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_KV_CACHE,         "KV Cache",     WOPT_CHOICE,   0.0,    2.0,   1.0, false },
         { WOID_APP_AWARE,        "App-Aware",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_IDLE_UNLOAD,      "Idle Unload",  WOPT_CHOICE,   0.0,    4.0,   1.0, false },
         { WOID_ON_DEMAND,        "On-Demand",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
-    }, 5 },
+        { WOID_GAME_MODE,        "Game Mode",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
+    }, 8 },
     { "Language", {
         { WOID_PRIMARY_LANG,     "Primary",      WOPT_CHOICE,   0.0,    9.0,   1.0, false },
         { WOID_SECONDARY_LANG,   "Secondary",    WOPT_CHOICE,   0.0,    9.0,   1.0, false },
@@ -107,17 +112,22 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
     { "Wake", {
         { WOID_WAKE_ENABLED,     "Hey Volly",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_WAKE_THRESHOLD,   "Sensitivity",  WOPT_SLIDER,  0.25,   0.85,  0.05, false },
+        { WOID_WAKE_VERIFY,      "Wake Verify",  WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_WAKE_COOLDOWN,    "Cooldown",     WOPT_SLIDER,  500.,  6000., 250.0, false },
         { WOID_AUTO_STOP,        "Auto-Stop",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_SILENCE_MS,       "Silence Wait", WOPT_SLIDER, 1200.,  6000., 200.0, false },
+        { WOID_MAX_WAIT_MS,      "No-Speech Wait",WOPT_SLIDER,3000., 20000., 500.0, false },
         { WOID_AUTO_STOP_TOGGLE, "Toggle Stop",  WOPT_BOOL,     0.0,    1.0,   1.0, false },
-    }, 5 },
+    }, 8 },
     { "Controls", {
         { WOID_VOICE_CMDS,       "Voice Cmds",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_TRAILING_SEND,    "Trailing Send",WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_RESTORE_CLIP,     "Restore Clip", WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_MAX_RECORD,       "Max Record",   WOPT_CHOICE,   0.0,    4.0,   1.0, false },
+        { WOID_DOUBLE_TAP,       "Double-Tap",   WOPT_SLIDER, 200.0,  800.0,  20.0, false },
         { WOID_HIST_RAM,         "RAM History",  WOPT_CHOICE,   0.0,    7.0,   1.0, false },
         { WOID_HIST_DISK,        "Disk History", WOPT_CHOICE,   0.0,    7.0,   1.0, false },
-    }, 5 },
+    }, 7 },
 };
 
 static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
@@ -134,8 +144,12 @@ static const VollyCleanupMode kCleanupModes[] = {
 };
 static const char *const kCleanupNames[]  = { "polished", "faithful", "minimal", "off" };
 static const char *const kCleanupLabels[] = { "Polished", "Faithful", "Minimal", "Off" };
+static const char *const kKvNames[]       = { "f16", "q8_0", "q4_0" };
+static const char *const kKvLabels[]      = { "FP16", "Q8_0", "Q4_0" };
 static const int         kIdleVals[]      = { 0, 60, 180, 300, 600 };
 static const char *const kIdleLabels[]    = { "Never", "1 min", "3 min", "5 min", "10 min" };
+static const int         kMaxRecVals[]    = { 60, 180, 300, 600, 1800 };
+static const char *const kMaxRecLabels[]  = { "1 min", "3 min", "5 min", "10 min", "30 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
 static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B \xC2\xB7 CPU" };
@@ -441,9 +455,9 @@ static int opt_choice_count(WinOptId id) {
     switch (id) {
         case WOID_POSITION: return 7;
         case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return 6;
-        case WOID_CAPTIONS: case WOID_HW_TIER: return 3;
+        case WOID_CAPTIONS: case WOID_HW_TIER: case WOID_KV_CACHE: return 3;
         case WOID_CLEANUP_MODE: return 4;
-        case WOID_IDLE_UNLOAD: return 5;
+        case WOID_IDLE_UNLOAD: case WOID_MAX_RECORD: return 5;
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return 10;
         case WOID_HIST_RAM: case WOID_HIST_DISK: return 8;
         default: return 2;
@@ -457,7 +471,9 @@ static const char *opt_choice_label(WinOptId id, int idx) {
         case WOID_CAPTIONS: return kCapLabels[iclamp(idx, 0, 2)];
         case WOID_HW_TIER: return kTierLabels[iclamp(idx, 0, 2)];
         case WOID_CLEANUP_MODE: return kCleanupLabels[iclamp(idx, 0, 3)];
+        case WOID_KV_CACHE: return kKvLabels[iclamp(idx, 0, 2)];
         case WOID_IDLE_UNLOAD: return kIdleLabels[iclamp(idx, 0, 4)];
+        case WOID_MAX_RECORD: return kMaxRecLabels[iclamp(idx, 0, 4)];
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return kLangLabels[iclamp(idx, 0, 9)];
         case WOID_HIST_RAM: return kRamLabels[iclamp(idx, 0, 7)];
         case WOID_HIST_DISK: return kDiskLabels[iclamp(idx, 0, 7)];
@@ -480,6 +496,8 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_GLOW_INTENSITY:   return c->glow_intensity;
         case WOID_CAPTIONS:         return (double)c->preview_expressive;
         case WOID_EDGE_MARGIN:      return (double)c->edge_margin_px;
+        case WOID_SIDE_MARGIN:      return (double)c->side_margin_px;
+        case WOID_AUTO_HIDE:        return c->auto_hide_secs;
         case WOID_HW_TIER:          return (double)current_hw_tier_idx(c);
         case WOID_CLEANUP_MODE: {
             for (int i = 0; i < 4; i++) {
@@ -487,6 +505,8 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
             }
             return 1.0;
         }
+        case WOID_SPECULATIVE:      return c->llm_speculative ? 1.0 : 0.0;
+        case WOID_KV_CACHE:         return (double)find_str_idx(kKvNames, 3, c->llm_kv_cache);
         case WOID_APP_AWARE:        return c->app_aware ? 1.0 : 0.0;
         case WOID_IDLE_UNLOAD: {
             int v = c->asr_idle_unload_secs > 0 ? c->asr_idle_unload_secs : c->llm_idle_unload_secs;
@@ -495,18 +515,28 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
             return (double)best;
         }
         case WOID_ON_DEMAND:        return c->asr_on_demand_loading ? 1.0 : 0.0;
+        case WOID_GAME_MODE:        return c->game_mode_enabled ? 1.0 : 0.0;
         case WOID_PRIMARY_LANG:     return (double)find_str_idx(kLangCodes, 10, c->primary_language);
         case WOID_SECONDARY_LANG:   return (double)find_str_idx(kLangCodes, 10, c->secondary_language);
         case WOID_PRIMARY_THEME:    return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, c->primary_language));
         case WOID_SECONDARY_THEME:  return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, c->secondary_language));
         case WOID_WAKE_ENABLED:     return c->wake_enabled ? 1.0 : 0.0;
         case WOID_WAKE_THRESHOLD:   return c->wake_threshold;
+        case WOID_WAKE_VERIFY:      return c->wake_verify_audio ? 1.0 : 0.0;
+        case WOID_WAKE_COOLDOWN:    return (double)c->wake_cooldown_ms;
         case WOID_AUTO_STOP:        return c->auto_stop_enabled ? 1.0 : 0.0;
         case WOID_SILENCE_MS:       return (double)c->auto_stop_silence_ms;
+        case WOID_MAX_WAIT_MS:      return (double)c->auto_stop_max_wait_ms;
         case WOID_AUTO_STOP_TOGGLE: return c->auto_stop_on_toggle ? 1.0 : 0.0;
         case WOID_VOICE_CMDS:       return c->commands_enabled ? 1.0 : 0.0;
         case WOID_TRAILING_SEND:    return c->commands_trailing_send ? 1.0 : 0.0;
         case WOID_RESTORE_CLIP:     return c->asr_restore_clipboard ? 1.0 : 0.0;
+        case WOID_MAX_RECORD: {
+            int best = 0;
+            for (int i = 0; i < 5; i++) if (abs(kMaxRecVals[i] - c->asr_max_duration_secs) < abs(kMaxRecVals[best] - c->asr_max_duration_secs)) best = i;
+            return (double)best;
+        }
+        case WOID_DOUBLE_TAP:       return (double)c->double_tap_ms;
         case WOID_HIST_RAM: {
             int best = 0;
             for (int i = 0; i < 8; i++) if (abs(kRamVals[i] - c->history_ram_limit) < abs(kRamVals[best] - c->history_ram_limit)) best = i;
@@ -530,11 +560,16 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
         case WOID_NOISE_GATE:
         case WOID_CEILING_DB:       snprintf(buf, cap, "%.0f dB", v); break;
         case WOID_MIC_GAIN:         snprintf(buf, cap, "%.1f\xC3\x97", v); break;
-        case WOID_PREVIEW_INTERVAL: snprintf(buf, cap, "%.0f ms", v); break;
+        case WOID_PREVIEW_INTERVAL:
+        case WOID_DOUBLE_TAP:       snprintf(buf, cap, "%.0f ms", v); break;
         case WOID_GLOW_INTENSITY:   snprintf(buf, cap, "%.0f%%", v * 100.0); break;
-        case WOID_EDGE_MARGIN:      snprintf(buf, cap, "%.0f px", v); break;
+        case WOID_EDGE_MARGIN:
+        case WOID_SIDE_MARGIN:      snprintf(buf, cap, "%.0f px", v); break;
+        case WOID_AUTO_HIDE:        snprintf(buf, cap, "%.1f s", v); break;
         case WOID_WAKE_THRESHOLD:   snprintf(buf, cap, "%.2f", v); break;
-        case WOID_SILENCE_MS:       snprintf(buf, cap, "%.1f s", v / 1000.0); break;
+        case WOID_WAKE_COOLDOWN:
+        case WOID_SILENCE_MS:
+        case WOID_MAX_WAIT_MS:      snprintf(buf, cap, "%.1f s", v / 1000.0); break;
         default:                    snprintf(buf, cap, "%.1f", v); break;
     }
 }
@@ -627,7 +662,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             break;
         }
         case WOID_GLOW_INTENSITY:
-            s->cfg->glow_intensity = dclamp(raw_val, 0.0, 1.5);
+            s->cfg->glow_intensity = dclamp(raw_val, 0.0, 1.8);
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg->glow_intensity);
             if (p) volly_config_write_key(p, "hud", "glow_intensity", tval);
             break;
@@ -642,6 +677,16 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             s->cfg->edge_margin_px = iclamp((int)lrint(raw_val), 8, 64);
             snprintf(tval, sizeof(tval), "%d", s->cfg->edge_margin_px);
             if (p) volly_config_write_key(p, "hud", "edge_margin_px", tval);
+            break;
+        case WOID_SIDE_MARGIN:
+            s->cfg->side_margin_px = iclamp((int)lrint(raw_val), 8, 96);
+            snprintf(tval, sizeof(tval), "%d", s->cfg->side_margin_px);
+            if (p) volly_config_write_key(p, "hud", "side_margin_px", tval);
+            break;
+        case WOID_AUTO_HIDE:
+            s->cfg->auto_hide_secs = dclamp(raw_val, 1.5, 10.0);
+            fmt_toml_double(tval, sizeof(tval), "%.1f", s->cfg->auto_hide_secs);
+            if (p) volly_config_write_key(p, "hud", "auto_hide_secs", tval);
             break;
         case WOID_HW_TIER: {
             int idx = iclamp((int)lrint(raw_val), 0, 2);
@@ -669,6 +714,18 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             if (p) volly_config_write_key(p, "llm", "cleanup_mode", tval);
             break;
         }
+        case WOID_SPECULATIVE:
+            s->cfg->llm_speculative = (raw_val > 0.5);
+            if (p) volly_config_write_key(p, "llm", "speculative", s->cfg->llm_speculative ? "true" : "false");
+            break;
+        case WOID_KV_CACHE: {
+            int idx = iclamp((int)lrint(raw_val), 0, 2);
+            free(s->cfg->llm_kv_cache);
+            s->cfg->llm_kv_cache = volly_strdup(kKvNames[idx]);
+            snprintf(tval, sizeof(tval), "\"%s\"", kKvNames[idx]);
+            if (p) volly_config_write_key(p, "llm", "kv_cache", tval);
+            break;
+        }
         case WOID_APP_AWARE:
             s->cfg->app_aware = (raw_val > 0.5);
             if (p) volly_config_write_key(p, "llm", "app_aware", s->cfg->app_aware ? "true" : "false");
@@ -691,6 +748,10 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
                 volly_config_write_key(p, "asr", "on_demand_loading", s->cfg->asr_on_demand_loading ? "true" : "false");
                 volly_config_write_key(p, "llm", "on_demand_loading", s->cfg->llm_on_demand_loading ? "true" : "false");
             }
+            break;
+        case WOID_GAME_MODE:
+            s->cfg->game_mode_enabled = (raw_val > 0.5);
+            if (p) volly_config_write_key(p, "game_mode", "enabled", s->cfg->game_mode_enabled ? "true" : "false");
             break;
         case WOID_PRIMARY_LANG: {
             int idx = iclamp((int)lrint(raw_val), 0, 9);
@@ -733,6 +794,15 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg->wake_threshold);
             if (p) volly_config_write_key(p, "wake", "threshold", tval);
             break;
+        case WOID_WAKE_VERIFY:
+            s->cfg->wake_verify_audio = (raw_val > 0.5);
+            if (p) volly_config_write_key(p, "wake", "verify_audio", s->cfg->wake_verify_audio ? "true" : "false");
+            break;
+        case WOID_WAKE_COOLDOWN:
+            s->cfg->wake_cooldown_ms = iclamp((int)lrint(raw_val), 500, 6000);
+            snprintf(tval, sizeof(tval), "%d", s->cfg->wake_cooldown_ms);
+            if (p) volly_config_write_key(p, "wake", "cooldown_ms", tval);
+            break;
         case WOID_AUTO_STOP:
             s->cfg->auto_stop_enabled = (raw_val > 0.5);
             if (p) volly_config_write_key(p, "wake", "auto_stop", s->cfg->auto_stop_enabled ? "true" : "false");
@@ -741,6 +811,11 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             s->cfg->auto_stop_silence_ms = iclamp((int)lrint(raw_val), 1200, 6000);
             snprintf(tval, sizeof(tval), "%d", s->cfg->auto_stop_silence_ms);
             if (p) volly_config_write_key(p, "wake", "auto_stop_silence_ms", tval);
+            break;
+        case WOID_MAX_WAIT_MS:
+            s->cfg->auto_stop_max_wait_ms = iclamp((int)lrint(raw_val), 3000, 20000);
+            snprintf(tval, sizeof(tval), "%d", s->cfg->auto_stop_max_wait_ms);
+            if (p) volly_config_write_key(p, "wake", "auto_stop_max_wait_ms", tval);
             break;
         case WOID_AUTO_STOP_TOGGLE:
             s->cfg->auto_stop_on_toggle = (raw_val > 0.5);
@@ -757,6 +832,18 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
         case WOID_RESTORE_CLIP:
             s->cfg->asr_restore_clipboard = (raw_val > 0.5);
             if (p) volly_config_write_key(p, "asr", "restore_clipboard", s->cfg->asr_restore_clipboard ? "true" : "false");
+            break;
+        case WOID_MAX_RECORD: {
+            int idx = iclamp((int)lrint(raw_val), 0, 4);
+            s->cfg->asr_max_duration_secs = kMaxRecVals[idx];
+            snprintf(tval, sizeof(tval), "%d", s->cfg->asr_max_duration_secs);
+            if (p) volly_config_write_key(p, "asr", "max_duration_secs", tval);
+            break;
+        }
+        case WOID_DOUBLE_TAP:
+            s->cfg->double_tap_ms = iclamp((int)lrint(raw_val), 200, 800);
+            snprintf(tval, sizeof(tval), "%d", s->cfg->double_tap_ms);
+            if (p) volly_config_write_key(p, "hud", "double_tap_ms", tval);
             break;
         case WOID_HIST_RAM:
             s->cfg->history_ram_limit = kRamVals[iclamp((int)lrint(raw_val), 0, 7)];
@@ -1083,9 +1170,18 @@ static void settings_render_frame(WinSettings *s) {
             volly_gpu_draw_text(s->gpu, ex, opt_cx, prev_y, 0, 17.0f, 600, 1.0f, 0.0f, (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
         } else if (opt->id == WOID_HW_TIER) {
             int ti = current_hw_tier_idx(s->cfg);
-            const char *sp = (ti == 0) ? "~5.7 GB VRAM  \xC2\xB7  6.5 GB"
-                           : ((ti == 1) ? "~3.4 GB VRAM  \xC2\xB7  4.2 GB" : "0 GB VRAM  \xC2\xB7  4.2 GB");
+            const char *sp = (ti == 0) ? "~5.3 GB VRAM  \xC2\xB7  5.4 GB  (Q4_K_M)"
+                           : ((ti == 1) ? "~3.3 GB VRAM  \xC2\xB7  3.4 GB  (Q4_K_M)" : "0 GB VRAM  \xC2\xB7  3.4 GB  (CPU)");
             volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
+        } else if (opt->id == WOID_KV_CACHE) {
+            int ki = find_str_idx(kKvNames, 3, s->cfg ? s->cfg->llm_kv_cache : "f16");
+            const char *sp = (ki == 0) ? "~50 MB KV  \xC2\xB7  Full precision"
+                           : ((ki == 1) ? "~28 MB KV  \xC2\xB7  8-bit quantized" : "~16 MB KV  \xC2\xB7  4-bit quantized");
+            volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
+        } else if (opt->id == WOID_SIDE_MARGIN) {
+            char rtxt[48];
+            snprintf(rtxt, sizeof(rtxt), "\xE2\x86\x94  %d px", s->cfg ? s->cfg->side_margin_px : 28);
+            volly_gpu_draw_text(s->gpu, rtxt, opt_cx, prev_y, 0, 18.5f, 600, 1.0f, 0.0f, 0.98f, 0.99f, 1.0f, ea, true);
         } else if (opt->uses_mic_meter) {
             double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
             bool speech = (live_db >= (s->cfg ? s->cfg->audio_noise_gate_db : -32.0));

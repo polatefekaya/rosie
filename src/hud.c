@@ -337,19 +337,39 @@ static void hud_reload_configs_if_changed(HudApp *h) {
     int64_t mt_cfg = vox_file_mtime_us(h->config_path);
     if (mt_cfg > h->config_mtime) {
         h->config_mtime = mt_cfg;
-        VoxPosition old_pos = h->cfg.position;
+        VoxPosition old_pos    = h->cfg.position;
+        int         old_em     = h->cfg.edge_margin_px;
+        int         old_sm     = h->cfg.side_margin_px;
+        double      old_wthr   = h->cfg.wake_threshold;
+        int         old_wcd    = h->cfg.wake_cooldown_ms;
+        bool        old_wver   = h->cfg.wake_verify_audio;
+        g_autofree char *old_wmod = g_strdup(h->cfg.wake_model ? h->cfg.wake_model : "");
+
         vox_config_load(&h->cfg, h->config_path, h->position_override, h->palette_override);
+        h->max_duration_secs = h->cfg.asr_max_duration_secs;
+        h->auto_hide_secs    = h->cfg.auto_hide_secs;
         vox_caption_set_mapping(
             h->caption,
             h->cfg.preview_expr_min_px,
             h->cfg.preview_expr_max_px,
             h->cfg.preview_expr_curve
         );
-        if (h->cfg.position != old_pos) {
+        if (h->cfg.position != old_pos || h->cfg.edge_margin_px != old_em || h->cfg.side_margin_px != old_sm) {
+            h->last_edge_margin = -1;
             hud_apply_position(h);
         }
         if (h->asr_daemon && vox_asr_backend()->daemon_reload) {
             vox_asr_backend()->daemon_reload(h->asr_daemon, &h->cfg);
+        }
+        /* Restart active wake listener immediately if sensitivity/cooldown/verify/model changed! */
+        bool wake_params_changed =
+            fabs(h->cfg.wake_threshold - old_wthr) > 1e-4 ||
+            h->cfg.wake_cooldown_ms != old_wcd ||
+            h->cfg.wake_verify_audio != old_wver ||
+            g_strcmp0(h->cfg.wake_model ? h->cfg.wake_model : "", old_wmod) != 0;
+        if (h->wake && h->wake_running && wake_params_changed) {
+            vox_wake_backend()->stop(h->wake);
+            h->wake_running = false;
         }
         hud_sync_wake_listener(h);
     }

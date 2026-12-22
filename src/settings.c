@@ -57,7 +57,7 @@
 #define SET_PILL_STUDIO_W  496.0
 #define SET_PILL_H         46
 #define SET_CAT_COUNT      6
-#define SET_MAX_OPTS       6
+#define SET_MAX_OPTS       8
 #define SET_OPT_SPACING    152.0
 #define SET_CHOICE_SPACING 108.0
 #define SET_VOICE_BARS     22
@@ -93,12 +93,17 @@ typedef enum {
     OID_GLOW_INTENSITY,
     OID_CAPTIONS,
     OID_EDGE_MARGIN,
+    OID_SIDE_MARGIN,
+    OID_AUTO_HIDE,
     /* Model */
     OID_HW_TIER,
     OID_CLEANUP_MODE,
+    OID_SPECULATIVE,
+    OID_KV_CACHE,
     OID_APP_AWARE,
     OID_IDLE_UNLOAD,
     OID_ON_DEMAND,
+    OID_GAME_MODE,
     /* Language */
     OID_PRIMARY_LANG,
     OID_SECONDARY_LANG,
@@ -107,13 +112,18 @@ typedef enum {
     /* Wake */
     OID_WAKE_ENABLED,
     OID_WAKE_THRESHOLD,
+    OID_WAKE_VERIFY,
+    OID_WAKE_COOLDOWN,
     OID_AUTO_STOP,
     OID_SILENCE_MS,
+    OID_MAX_WAIT_MS,
     OID_AUTO_STOP_TOGGLE,
     /* Controls */
     OID_VOICE_CMDS,
     OID_TRAILING_SEND,
     OID_RESTORE_CLIP,
+    OID_MAX_RECORD,
+    OID_DOUBLE_TAP,
     OID_HIST_RAM,
     OID_HIST_DISK,
 } OptId;
@@ -150,24 +160,29 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "HUD",
-        .opt_count = 5,
+        .opt_count = 7,
         .opts = {
             { OID_POSITION,         "Position",     "Which screen edge or corner Volly anchors to",                OPT_CHOICE,   0.0,    6.0,   1.0, false },
             { OID_THEME,            "Theme",        "3-color ambient glow & waveform color spectrum",              OPT_CHOICE,   0.0,    5.0,   1.0, false },
-            { OID_GLOW_INTENSITY,   "Glow",         "Brightness of the bezel-welded ambient light aura",           OPT_SLIDER,   0.0,    1.5,   0.1, false },
+            { OID_GLOW_INTENSITY,   "Glow",         "Brightness of the bezel-welded ambient light aura",           OPT_SLIDER,   0.0,    1.8,   0.1, false },
             { OID_CAPTIONS,         "Captions",     "How your speaking volume scales live floating typography",    OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_EDGE_MARGIN,      "Edge Margin",  "Distance between the floating glass pill and screen edge",    OPT_SLIDER,   8.0,   64.0,   4.0, false },
+            { OID_SIDE_MARGIN,      "Side Margin",  "Horizontal inset when anchored to a left or right corner",    OPT_SLIDER,   8.0,   96.0,   4.0, false },
+            { OID_AUTO_HIDE,        "Auto-Hide",    "How long the completion pill stays visible before fading",    OPT_SLIDER,   1.5,   10.0,   0.5, false },
         },
     },
     {
         .name = "Model",
-        .opt_count = 5,
+        .opt_count = 8,
         .opts = {
             { OID_HW_TIER,          "Model",        "Local Gemma 4 Audio model",                                   OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_CLEANUP_MODE,     "Cleanup",      "How much filler & punctuation cleanup Gemma 4 applies",       OPT_CHOICE,   0.0,    3.0,   1.0, false },
+            { OID_SPECULATIVE,      "Fast Draft",   "Use 94 MB MTP speculative decoding for faster output",        OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_KV_CACHE,         "KV Cache",     "Key-value cache precision (FP16 recommended for accuracy)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_APP_AWARE,        "App-Aware",    "Adapt formatting for terminals, IDEs, chat, and prose",       OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_IDLE_UNLOAD,      "Idle Unload",  "Automatically free GPU VRAM after being idle",                OPT_CHOICE,   0.0,    4.0,   1.0, false },
             { OID_ON_DEMAND,        "On-Demand",    "Unload model from VRAM immediately after every dictation",    OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_GAME_MODE,        "Game Mode",    "Auto-unload VRAM when a game or high GPU load is detected",   OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
     {
@@ -182,22 +197,27 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Wake",
-        .opt_count = 5,
+        .opt_count = 8,
         .opts = {
             { OID_WAKE_ENABLED,     "Hey Volly",    "Hands-free local ONNX wake-word listener (~1% CPU)",          OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_WAKE_THRESHOLD,   "Sensitivity",  "Higher = stricter (fewer false triggers), lower = easier",    OPT_SLIDER,  0.25,   0.85,  0.05, false },
+            { OID_WAKE_VERIFY,      "Wake Verify",  "Stage-2 Gemma 4 Audio gate to block speaker false triggers",  OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_WAKE_COOLDOWN,    "Cooldown",     "Minimum wait between consecutive wake-word triggers",         OPT_SLIDER,  500.,  6000., 250.0, false },
             { OID_AUTO_STOP,        "Auto-Stop",    "Automatically finish wake-word dictation after silence",      OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_SILENCE_MS,       "Silence Wait", "Pause duration before auto-stop finishes your dictation",     OPT_SLIDER, 1200.,  6000., 200.0, false },
+            { OID_MAX_WAIT_MS,      "No-Speech Wait","Cancel timeout if you don't start speaking after wake",      OPT_SLIDER, 3000., 20000., 500.0, false },
             { OID_AUTO_STOP_TOGGLE, "Toggle Stop",  "Also auto-stop on silence for manual hotkey recordings",      OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Controls",
-        .opt_count = 5,
+        .opt_count = 7,
         .opts = {
             { OID_VOICE_CMDS,       "Voice Cmds",   "Enable spoken 'cancel dictation' and language commands",      OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_TRAILING_SEND,    "Trailing Send","Say 'send it' at the end to paste and press Enter",           OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_RESTORE_CLIP,     "Restore Clip", "Preserve your previous clipboard contents after pasting",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_MAX_RECORD,       "Max Record",   "Safety cap on maximum single recording duration",             OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_DOUBLE_TAP,       "Double-Tap",   "Double-tap hotkey window for pause/resume",                   OPT_SLIDER, 200.0,  800.0,  20.0, false },
             { OID_HIST_RAM,         "RAM History",  "Number of recent dictations kept in fast memory",             OPT_CHOICE,   0.0,    7.0,   1.0, false },
             { OID_HIST_DISK,        "Disk History", "Persist recent dictations across reboots for Ctrl+Alt+H",     OPT_CHOICE,   0.0,    7.0,   1.0, false },
         },
@@ -218,8 +238,12 @@ static const VoxCleanupMode kCleanupModes[] = {
 };
 static const char *const kCleanupNames[]  = { "polished", "faithful", "minimal", "off" };
 static const char *const kCleanupLabels[] = { "Polished", "Faithful", "Minimal", "Off" };
+static const char *const kKvNames[]       = { "f16", "q8_0", "q4_0" };
+static const char *const kKvLabels[]      = { "FP16", "Q8_0", "Q4_0" };
 static const int         kIdleVals[]      = { 0, 60, 180, 300, 600 };
 static const char *const kIdleLabels[]    = { "Never", "1 min", "3 min", "5 min", "10 min" };
+static const int         kMaxRecVals[]    = { 60, 180, 300, 600, 1800 };
+static const char *const kMaxRecLabels[]  = { "1 min", "3 min", "5 min", "10 min", "30 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
 static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B · CPU" };
@@ -509,7 +533,9 @@ static int opt_choice_count(OptId id) {
         case OID_CAPTIONS:        return 3;
         case OID_HW_TIER:         return 3;
         case OID_CLEANUP_MODE:    return 4;
+        case OID_KV_CACHE:        return 3;
         case OID_IDLE_UNLOAD:     return 5;
+        case OID_MAX_RECORD:      return 5;
         case OID_PRIMARY_LANG:    return 10;
         case OID_SECONDARY_LANG:  return 10;
         case OID_PRIMARY_THEME:   return 6;
@@ -527,7 +553,9 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_CAPTIONS:        return kCapLabels[CLAMP(idx, 0, 2)];
         case OID_HW_TIER:         return kTierLabels[CLAMP(idx, 0, 2)];
         case OID_CLEANUP_MODE:    return kCleanupLabels[CLAMP(idx, 0, 3)];
+        case OID_KV_CACHE:        return kKvLabels[CLAMP(idx, 0, 2)];
         case OID_IDLE_UNLOAD:     return kIdleLabels[CLAMP(idx, 0, 4)];
+        case OID_MAX_RECORD:      return kMaxRecLabels[CLAMP(idx, 0, 4)];
         case OID_PRIMARY_LANG:    return kLangLabels[CLAMP(idx, 0, 9)];
         case OID_SECONDARY_LANG:  return kLangLabels[CLAMP(idx, 0, 9)];
         case OID_PRIMARY_THEME:   return kThemeLabels[CLAMP(idx, 0, 5)];
@@ -553,6 +581,8 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_GLOW_INTENSITY:   return c->glow_intensity;
         case OID_CAPTIONS:         return (double)c->preview_expressive;
         case OID_EDGE_MARGIN:      return (double)c->edge_margin_px;
+        case OID_SIDE_MARGIN:      return (double)c->side_margin_px;
+        case OID_AUTO_HIDE:        return c->auto_hide_secs;
 
         case OID_HW_TIER:          return (double)current_hw_tier_idx(c);
         case OID_CLEANUP_MODE: {
@@ -561,6 +591,8 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
             }
             return 1.0;
         }
+        case OID_SPECULATIVE:      return c->llm_speculative ? 1.0 : 0.0;
+        case OID_KV_CACHE:         return (double)find_str_idx(kKvNames, 3, c->llm_kv_cache);
         case OID_APP_AWARE:        return c->app_aware ? 1.0 : 0.0;
         case OID_IDLE_UNLOAD: {
             int v = c->asr_idle_unload_secs > 0 ? c->asr_idle_unload_secs : c->llm_idle_unload_secs;
@@ -571,6 +603,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
             return (double)best;
         }
         case OID_ON_DEMAND:        return c->asr_on_demand_loading ? 1.0 : 0.0;
+        case OID_GAME_MODE:        return c->game_mode_enabled ? 1.0 : 0.0;
 
         case OID_PRIMARY_LANG:     return (double)find_str_idx(kLangCodes, 10, c->primary_language);
         case OID_SECONDARY_LANG:   return (double)find_str_idx(kLangCodes, 10, c->secondary_language);
@@ -579,13 +612,24 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
 
         case OID_WAKE_ENABLED:     return c->wake_enabled ? 1.0 : 0.0;
         case OID_WAKE_THRESHOLD:   return c->wake_threshold;
+        case OID_WAKE_VERIFY:      return c->wake_verify_audio ? 1.0 : 0.0;
+        case OID_WAKE_COOLDOWN:    return (double)c->wake_cooldown_ms;
         case OID_AUTO_STOP:        return c->auto_stop_enabled ? 1.0 : 0.0;
         case OID_SILENCE_MS:       return (double)c->auto_stop_silence_ms;
+        case OID_MAX_WAIT_MS:      return (double)c->auto_stop_max_wait_ms;
         case OID_AUTO_STOP_TOGGLE: return c->auto_stop_on_toggle ? 1.0 : 0.0;
 
         case OID_VOICE_CMDS:       return c->commands_enabled ? 1.0 : 0.0;
         case OID_TRAILING_SEND:    return c->commands_trailing_send ? 1.0 : 0.0;
         case OID_RESTORE_CLIP:     return c->asr_restore_clipboard ? 1.0 : 0.0;
+        case OID_MAX_RECORD: {
+            int best = 0;
+            for (int i = 0; i < 5; i++) {
+                if (abs(kMaxRecVals[i] - c->asr_max_duration_secs) < abs(kMaxRecVals[best] - c->asr_max_duration_secs)) best = i;
+            }
+            return (double)best;
+        }
+        case OID_DOUBLE_TAP:       return (double)c->double_tap_ms;
         case OID_HIST_RAM: {
             int best = 0;
             for (int i = 0; i < 8; i++) {
@@ -619,11 +663,16 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
         case OID_NOISE_GATE:
         case OID_CEILING_DB:       snprintf(buf, cap, "%.0f dB", v); break;
         case OID_MIC_GAIN:         snprintf(buf, cap, "%.1f×", v); break;
-        case OID_PREVIEW_INTERVAL: snprintf(buf, cap, "%.0f ms", v); break;
+        case OID_PREVIEW_INTERVAL:
+        case OID_DOUBLE_TAP:       snprintf(buf, cap, "%.0f ms", v); break;
         case OID_GLOW_INTENSITY:   snprintf(buf, cap, "%.0f%%", v * 100.0); break;
-        case OID_EDGE_MARGIN:      snprintf(buf, cap, "%.0f px", v); break;
+        case OID_EDGE_MARGIN:
+        case OID_SIDE_MARGIN:      snprintf(buf, cap, "%.0f px", v); break;
+        case OID_AUTO_HIDE:        snprintf(buf, cap, "%.1f s", v); break;
         case OID_WAKE_THRESHOLD:   snprintf(buf, cap, "%.2f", v); break;
-        case OID_SILENCE_MS:       snprintf(buf, cap, "%.1f s", v / 1000.0); break;
+        case OID_WAKE_COOLDOWN:
+        case OID_SILENCE_MS:
+        case OID_MAX_WAIT_MS:      snprintf(buf, cap, "%.1f s", v / 1000.0); break;
         case OID_HIST_RAM:         snprintf(buf, cap, "%.0f", v); break;
         default:                   snprintf(buf, cap, "%.1f", v); break;
     }
@@ -717,7 +766,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         }
         case OID_GLOW_INTENSITY:
-            s->cfg.glow_intensity = CLAMP(raw_val, 0.0, 1.5);
+            s->cfg.glow_intensity = CLAMP(raw_val, 0.0, 1.8);
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.glow_intensity);
             volly_config_write_key(p, "hud", "glow_intensity", tval);
             break;
@@ -733,6 +782,17 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             snprintf(tval, sizeof(tval), "%d", s->cfg.edge_margin_px);
             volly_config_write_key(p, "hud", "edge_margin_px", tval);
             s->last_edge_margin = -1;
+            break;
+        case OID_SIDE_MARGIN:
+            s->cfg.side_margin_px = CLAMP((int)lrint(raw_val), 8, 96);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.side_margin_px);
+            volly_config_write_key(p, "hud", "side_margin_px", tval);
+            settings_apply_position(s);
+            break;
+        case OID_AUTO_HIDE:
+            s->cfg.auto_hide_secs = CLAMP(raw_val, 1.5, 10.0);
+            fmt_toml_double(tval, sizeof(tval), "%.1f", s->cfg.auto_hide_secs);
+            volly_config_write_key(p, "hud", "auto_hide_secs", tval);
             break;
 
         case OID_HW_TIER: {
@@ -759,6 +819,18 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             volly_config_write_key(p, "llm", "cleanup_mode", tval);
             break;
         }
+        case OID_SPECULATIVE:
+            s->cfg.llm_speculative = (raw_val > 0.5);
+            volly_config_write_key(p, "llm", "speculative", s->cfg.llm_speculative ? "true" : "false");
+            break;
+        case OID_KV_CACHE: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            free(s->cfg.llm_kv_cache);
+            s->cfg.llm_kv_cache = volly_strdup(kKvNames[idx]);
+            snprintf(tval, sizeof(tval), "\"%s\"", kKvNames[idx]);
+            volly_config_write_key(p, "llm", "kv_cache", tval);
+            break;
+        }
         case OID_APP_AWARE:
             s->cfg.app_aware = (raw_val > 0.5);
             volly_config_write_key(p, "llm", "app_aware", s->cfg.app_aware ? "true" : "false");
@@ -778,6 +850,10 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->cfg.llm_on_demand_loading = s->cfg.asr_on_demand_loading;
             volly_config_write_key(p, "asr", "on_demand_loading", s->cfg.asr_on_demand_loading ? "true" : "false");
             volly_config_write_key(p, "llm", "on_demand_loading", s->cfg.llm_on_demand_loading ? "true" : "false");
+            break;
+        case OID_GAME_MODE:
+            s->cfg.game_mode_enabled = (raw_val > 0.5);
+            volly_config_write_key(p, "game_mode", "enabled", s->cfg.game_mode_enabled ? "true" : "false");
             break;
 
         case OID_PRIMARY_LANG: {
@@ -822,6 +898,15 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.wake_threshold);
             volly_config_write_key(p, "wake", "threshold", tval);
             break;
+        case OID_WAKE_VERIFY:
+            s->cfg.wake_verify_audio = (raw_val > 0.5);
+            volly_config_write_key(p, "wake", "verify_audio", s->cfg.wake_verify_audio ? "true" : "false");
+            break;
+        case OID_WAKE_COOLDOWN:
+            s->cfg.wake_cooldown_ms = CLAMP((int)lrint(raw_val), 500, 6000);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.wake_cooldown_ms);
+            volly_config_write_key(p, "wake", "cooldown_ms", tval);
+            break;
         case OID_AUTO_STOP:
             s->cfg.auto_stop_enabled = (raw_val > 0.5);
             volly_config_write_key(p, "wake", "auto_stop", s->cfg.auto_stop_enabled ? "true" : "false");
@@ -830,6 +915,11 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->cfg.auto_stop_silence_ms = CLAMP((int)lrint(raw_val), 1200, 6000);
             snprintf(tval, sizeof(tval), "%d", s->cfg.auto_stop_silence_ms);
             volly_config_write_key(p, "wake", "auto_stop_silence_ms", tval);
+            break;
+        case OID_MAX_WAIT_MS:
+            s->cfg.auto_stop_max_wait_ms = CLAMP((int)lrint(raw_val), 3000, 20000);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.auto_stop_max_wait_ms);
+            volly_config_write_key(p, "wake", "auto_stop_max_wait_ms", tval);
             break;
         case OID_AUTO_STOP_TOGGLE:
             s->cfg.auto_stop_on_toggle = (raw_val > 0.5);
@@ -847,6 +937,18 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_RESTORE_CLIP:
             s->cfg.asr_restore_clipboard = (raw_val > 0.5);
             volly_config_write_key(p, "asr", "restore_clipboard", s->cfg.asr_restore_clipboard ? "true" : "false");
+            break;
+        case OID_MAX_RECORD: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            s->cfg.asr_max_duration_secs = kMaxRecVals[idx];
+            snprintf(tval, sizeof(tval), "%d", s->cfg.asr_max_duration_secs);
+            volly_config_write_key(p, "asr", "max_duration_secs", tval);
+            break;
+        }
+        case OID_DOUBLE_TAP:
+            s->cfg.double_tap_ms = CLAMP((int)lrint(raw_val), 200, 800);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.double_tap_ms);
+            volly_config_write_key(p, "hud", "double_tap_ms", tval);
             break;
         case OID_HIST_RAM: {
             int idx = CLAMP((int)lrint(raw_val), 0, 7);
@@ -1867,10 +1969,22 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
 
         } else if (opt->id == OID_HW_TIER) {
             int ti = current_hw_tier_idx(&s->cfg);
-            const char *spec = (ti == 0) ? "~5.7 GB VRAM  ·  6.5 GB"
-                             : ((ti == 1) ? "~3.4 GB VRAM  ·  4.2 GB"
-                                          : "0 GB VRAM  ·  4.2 GB");
+            const char *spec = (ti == 0) ? "~5.3 GB VRAM  ·  5.4 GB  (Q4_K_M)"
+                             : ((ti == 1) ? "~3.3 GB VRAM  ·  3.4 GB  (Q4_K_M)"
+                                          : "0 GB VRAM  ·  3.4 GB  (CPU)");
             draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
+
+        } else if (opt->id == OID_KV_CACHE) {
+            int ki = find_str_idx(kKvNames, 3, s->cfg.llm_kv_cache);
+            const char *spec = (ki == 0) ? "~50 MB KV  ·  Full precision"
+                             : ((ki == 1) ? "~28 MB KV  ·  8-bit quantized"
+                                          : "~16 MB KV  ·  4-bit quantized");
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
+
+        } else if (opt->id == OID_SIDE_MARGIN) {
+            char rtxt[48];
+            snprintf(rtxt, sizeof(rtxt), "↔  %d px", s->cfg.side_margin_px);
+            draw_text_smooth(s, cr, rtxt, opt_cx, prev_y, 0, 14, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
 
         } else if (opt->uses_mic_meter) {
             double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;

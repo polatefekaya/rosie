@@ -94,6 +94,8 @@ typedef struct {
     bool                llm_use_gpu;          /* default true (Vulkan/CUDA/Metal) */
     bool                llm_on_demand_loading;/* true = unload LLM VRAM after each dictation */
     bool                llm_disable_thinking;
+    bool                llm_speculative;      /* default true: 94 MB Gemma 4 MTP shared-KV draft */
+    char               *llm_kv_cache;         /* "f16" (default, 8/8 accuracy) | "q8_0" | "q4_0" */
 
     /* Microphone visualization, device selection & VAD noise gate ([audio] in config.toml). */
     char               *audio_device;        /* "" / NULL = OS default capture device; substring match on Windows */
@@ -140,6 +142,7 @@ typedef struct {
     char               *wake_model;
     double              wake_threshold;
     int                 wake_cooldown_ms;
+    bool                wake_verify_audio;    /* Stage-2 resident Gemma 4 Audio wake confirmation (default true) */
     bool                auto_stop_enabled;
     int                 auto_stop_silence_ms;
     int                 auto_stop_max_wait_ms;

@@ -435,7 +435,7 @@ static DWORD WINAPI wake_worker_proc(LPVOID arg) {
 
             bool confirmed = true;
 #ifdef VOLLY_HAS_MTMD
-            if (snap_2s && w->cfg_ref) {
+            if (snap_2s && w->cfg_ref && w->cfg_ref->wake_verify_audio) {
                 EnterCriticalSection(&w->lock);
                 size_t snap_n = copy_win_hist_locked(w, snap_2s);
                 LeaveCriticalSection(&w->lock);

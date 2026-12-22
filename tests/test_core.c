@@ -114,9 +114,10 @@ static bool test_core_config_and_prompts(void) {
     const char *toml =
         "[hud]\nposition = \"top-left\"\npalette = \"sunset\"\n"
         "[preview]\nexpressive_text = \"word\"\nexpressive_min_px = 14.0\nexpressive_max_px = 34.0\nexpressive_curve = 1.4\n"
-        "[llm]\nmodel = \"gemma4:e2b\"\nn_ctx = 2048\nuse_gpu = true\non_demand_loading = true\ncleanup_mode = \"polished\"\n"
+        "[llm]\nmodel = \"gemma4:e2b\"\nn_ctx = 2048\nuse_gpu = true\non_demand_loading = true\ncleanup_mode = \"polished\"\nspeculative = false\nkv_cache = \"q8_0\"\n"
         "vocabulary = [\"Volly\", \"Hyprland\", \"C17\"]\n"
         "[asr]\nmodel = \"large-v3-turbo\"\nmax_duration_secs = 180\n"
+        "[wake]\nenabled = true\nverify_audio = false\n"
         "[game_mode]\nenabled = true\nvram_pressure_pct = 80\nprocesses = [\"cs2.exe\", \"valorant.exe\"]\n"
         "[commands]\nenabled = true\ntrailing_send = true\n"
         "[snippets]\n\"My Repo\" = \"https://github.com/polatefekaya/volly\"\n";
@@ -133,6 +134,10 @@ static bool test_core_config_and_prompts(void) {
     ASSERT_NEAR(cfg.preview_expr_curve,  1.4,  0.01);
     ASSERT_EQ_INT(cfg.llm_n_ctx, 2048);
     ASSERT_TRUE(cfg.llm_on_demand_loading);
+    ASSERT_TRUE(!cfg.llm_speculative);
+    ASSERT_STR_EQ(cfg.llm_kv_cache, "q8_0");
+    ASSERT_TRUE(cfg.wake_enabled);
+    ASSERT_TRUE(!cfg.wake_verify_audio);
     ASSERT_EQ_INT(cfg.auto_stop_silence_ms, 3200);
     ASSERT_TRUE(cfg.game_mode_enabled);
     ASSERT_EQ_INT(cfg.game_mode_vram_pressure_pct, 80);

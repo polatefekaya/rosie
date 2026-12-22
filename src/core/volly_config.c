@@ -331,6 +331,16 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             cfg->llm_on_demand_loading = volly_str_ieq(val, "true");
         } else if (volly_str_eq(key, "disable_thinking")) {
             cfg->llm_disable_thinking = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "speculative")) {
+            cfg->llm_speculative = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "kv_cache")) {
+            char *s = unquote_string(val);
+            if (s && *s) {
+                free(cfg->llm_kv_cache);
+                cfg->llm_kv_cache = s;
+            } else {
+                free(s);
+            }
         } else if (volly_str_eq(key, "app_aware")) {
             cfg->app_aware = volly_str_ieq(val, "true");
         } else if (volly_str_eq(key, "vocabulary")) {
@@ -471,6 +481,8 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             cfg->wake_threshold = VOLLY_CLAMP(volly_parse_double_c(val), 0.10, 0.99);
         } else if (volly_str_eq(key, "cooldown_ms")) {
             cfg->wake_cooldown_ms = VOLLY_CLAMP((int)strtol(val, NULL, 10), 500, 10000);
+        } else if (volly_str_eq(key, "verify_audio")) {
+            cfg->wake_verify_audio = volly_str_ieq(val, "true");
         } else if (volly_str_eq(key, "auto_stop") || volly_str_eq(key, "auto_stop_enabled")) {
             cfg->auto_stop_enabled = volly_str_ieq(val, "true");
         } else if (volly_str_eq(key, "auto_stop_silence_ms")) {
@@ -526,6 +538,7 @@ void volly_config_clear(VollyConfig *cfg) {
     free(cfg->llm_model);          cfg->llm_model = NULL;
     free(cfg->llm_gguf_path);      cfg->llm_gguf_path = NULL;
     free(cfg->llm_mmproj_path);    cfg->llm_mmproj_path = NULL;
+    free(cfg->llm_kv_cache);       cfg->llm_kv_cache = NULL;
     free(cfg->audio_device);       cfg->audio_device = NULL;
     free(cfg->asr_model);          cfg->asr_model = NULL;
     free(cfg->preview_model);      cfg->preview_model = NULL;
@@ -574,6 +587,8 @@ void volly_config_load(
         .llm_use_gpu                 = true,
         .llm_on_demand_loading  = false,
         .llm_disable_thinking        = true,
+        .llm_speculative             = true,
+        .llm_kv_cache                = volly_strdup("f16"),
         .audio_device                = NULL,
         .audio_noise_gate_db         = -32.0,
         .audio_ceiling_db       = -8.0,
@@ -608,6 +623,7 @@ void volly_config_load(
         .wake_model             = volly_strdup("hey_volly"),
         .wake_threshold         = 0.60,
         .wake_cooldown_ms       = 2000,
+        .wake_verify_audio      = true,
         .auto_stop_enabled      = true,
         .auto_stop_silence_ms   = 3200,
         .auto_stop_max_wait_ms  = 8000,

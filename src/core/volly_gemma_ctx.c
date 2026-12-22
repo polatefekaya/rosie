@@ -95,8 +95,9 @@ static bool env_flag_enabled(const char *name, bool default_val) {
     return true;
 }
 
-static enum ggml_type resolve_kv_type(const char **name_out) {
+static enum ggml_type resolve_kv_type(const VollyConfig *cfg, const char **name_out) {
     const char *v = volly_env("VOLLY_KV_TYPE");
+    if (!v || !*v) v = (cfg && cfg->llm_kv_cache && *cfg->llm_kv_cache) ? cfg->llm_kv_cache : "f16";
     if (v && *v) {
         if (volly_str_ieq(v, "q8_0") || volly_str_ieq(v, "q8")) {
             if (name_out) *name_out = "q8_0";
@@ -318,7 +319,8 @@ static void unload_locked(void) {
 }
 
 static void try_load_draft_locked(const VollyConfig *cfg, const char *draft_path, bool want_gpu) {
-    if (!env_flag_enabled("VOLLY_SPECULATIVE", true)) {
+    bool cfg_spec = cfg ? cfg->llm_speculative : true;
+    if (!env_flag_enabled("VOLLY_SPECULATIVE", cfg_spec)) {
         unload_draft_locked();
         if (g_ctx) llama_set_embeddings_nextn(g_ctx, false, false);
         return;
@@ -384,7 +386,7 @@ static bool ensure_loaded_locked(const VollyConfig *cfg, bool want_audio) {
     }
 
     const char *kv_name = "f16";
-    enum ggml_type want_kv = resolve_kv_type(&kv_name);
+    enum ggml_type want_kv = resolve_kv_type(cfg, &kv_name);
 
     int want_ctx = (cfg && cfg->llm_n_ctx >= 512) ? cfg->llm_n_ctx : 4096;
     if (want_audio && want_ctx < 4096) want_ctx = 4096;
@@ -1001,7 +1003,7 @@ char *volly_gemma_generate_text(
     }
 
     const char *kv_name = "f16";
-    (void)resolve_kv_type(&kv_name);
+    (void)resolve_kv_type(cfg, &kv_name);
     memset(&g_last_stats, 0, sizeof(g_last_stats));
     g_last_stats.kv_type_name = kv_name;
 
@@ -1109,7 +1111,7 @@ char *volly_gemma_generate_audio(
     }
 
     const char *kv_name = "f16";
-    (void)resolve_kv_type(&kv_name);
+    (void)resolve_kv_type(cfg, &kv_name);
     memset(&g_last_stats, 0, sizeof(g_last_stats));
     g_last_stats.kv_type_name = kv_name;
 

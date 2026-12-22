@@ -399,9 +399,10 @@ static gpointer wake_worker_thread(gpointer arg) {
 #ifdef VOLLY_HAS_MTMD
             g_mutex_lock(&e->lock);
             size_t snap_n = copy_hist_snapshot_locked(e, snap_2s);
+            bool do_verify = e->cfg_copy.wake_verify_audio;
             g_mutex_unlock(&e->lock);
 
-            if (snap_n >= 4800) {
+            if (do_verify && snap_n >= 4800) {
                 char heard[128] = {0};
                 double v_ms = 0.0;
                 VollyWakeVerifyResult vr = volly_gemma_verify_wake_audio(
