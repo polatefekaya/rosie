@@ -270,11 +270,13 @@ static char *run_gemma_preview_phrase(VoxPreviewEngine *e, const float *pcm, siz
     free(raw);
     if (!clean) return NULL;
 
-    /* Guard against any accidental LLM refusal/chatter on tiny clipped sounds. */
+    /* Guard against any accidental LLM refusal/chatter or prompt-meta echo on tiny clipped sounds. */
     g_autofree char *low = g_utf8_strdown(clean, -1);
     if (strstr(low, "no speech") || strstr(low, "cannot transcribe") ||
         strstr(low, "didn't hear") || strstr(low, "audio is silent") ||
-        strstr(low, "nothing to transcribe")) {
+        strstr(low, "nothing to transcribe") || strstr(low, "short audio clip") ||
+        strstr(low, "domain spelling") || strstr(low, "active window") ||
+        strstr(low, "prior sentence") || strstr(low, "output nothing")) {
         return NULL;
     }
 

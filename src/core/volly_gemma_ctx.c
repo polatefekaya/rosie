@@ -10,6 +10,7 @@
  */
 #include "volly_gemma_ctx.h"
 
+#include "volly_audio_dsp.h"
 #include "volly_base.h"
 #include "volly_prompt.h"
 
@@ -1254,6 +1255,62 @@ void volly_gemma_get_last_stats(VollyGemmaLastStats *out) {
     volly_mutex_lock(&g_ctx_lock);
     *out = g_last_stats;
     volly_mutex_unlock(&g_ctx_lock);
+}
+
+VollyWakeVerifyResult volly_gemma_verify_wake_audio(
+    const VollyConfig *cfg,
+    const char        *wake_model,
+    const float       *pcm_16k,
+    size_t             n_samples,
+    char              *heard_out,
+    size_t             heard_cap,
+    double            *ms_out
+) {
+    if (heard_out && heard_cap > 0) heard_out[0] = '\0';
+    if (ms_out) *ms_out = 0.0;
+#ifndef VOLLY_HAS_MTMD
+    (void)cfg; (void)wake_model; (void)pcm_16k; (void)n_samples;
+    return VOLLY_WAKE_VERIFY_UNLOADED;
+#else
+    if (!cfg || !pcm_16k || n_samples < 3200) return VOLLY_WAKE_VERIFY_REJECTED;
+
+    /* Fast non-loading check: never wake VRAM from idle/Game Mode for a wake check! */
+    ensure_ctx_lock();
+    volly_mutex_lock(&g_ctx_lock);
+    bool resident = (g_model != NULL && g_ctx != NULL && g_mtmd != NULL);
+    volly_mutex_unlock(&g_ctx_lock);
+    if (!resident) return VOLLY_WAKE_VERIFY_UNLOADED;
+
+    VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(cfg->audio_noise_gate_db);
+    dopts.enable_pause_compress = false;
+    VollyAudioDspStats st = {0};
+    size_t dsp_len = 0;
+    float *dsp = volly_audio_dsp_process(pcm_16k, n_samples, 16000, &dopts, &dsp_len, &st);
+    if (!st.has_speech || !dsp || dsp_len < 3200) {
+        free(dsp);
+        return VOLLY_WAKE_VERIFY_REJECTED;
+    }
+
+    static const char *kWakeVerifyPrompt =
+        "Transcribe only the exact spoken words in this 2-second clip verbatim. "
+        "Do not guess or invent words. If only music, noise, or silence, output nothing.";
+
+    double tot_ms = 0.0;
+    char *heard = volly_gemma_generate_audio(
+        cfg, kWakeVerifyPrompt, NULL, dsp, dsp_len, 0.0f, 12,
+        NULL, false, NULL, NULL, NULL, &tot_ms
+    );
+    free(dsp);
+    if (ms_out) *ms_out = tot_ms;
+
+    if (heard && heard_out && heard_cap > 0) {
+        volly_strlcpy(heard_out, heard, heard_cap);
+    }
+
+    bool ok = (heard && volly_wake_phrase_matches(wake_model, heard));
+    free(heard);
+    return ok ? VOLLY_WAKE_VERIFY_CONFIRMED : VOLLY_WAKE_VERIFY_REJECTED;
+#endif
 }
 
 void volly_gemma_set_preempt_preview(bool preempt) {

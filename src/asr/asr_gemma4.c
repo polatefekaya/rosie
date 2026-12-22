@@ -269,18 +269,7 @@ static gpointer chunk_worker_thread(gpointer arg) {
     vox_config_load(&cfg, cfg_path, NULL, NULL);
 
     g_autofree char *lang = vox_active_language(&d->paths, &cfg);
-    char prev_ctx[200] = {0};
-    g_mutex_lock(&d->lock);
-    if (d->committed_text && d->committed_text->len > 0) {
-        g_strlcpy(prev_ctx, d->committed_text->str, sizeof(prev_ctx));
-    } else if (d->last_sentence[0]) {
-        g_strlcpy(prev_ctx, d->last_sentence, sizeof(prev_ctx));
-    }
-    g_mutex_unlock(&d->lock);
-
-    char *sys_prompt = volly_llm_build_audio_dictation_prompt_ex(
-        &cfg, lang, "prose", NULL, prev_ctx[0] ? prev_ctx : NULL
-    );
+    char *sys_prompt = volly_llm_build_audio_dictation_prompt(&cfg, lang, "prose");
 
     double enc_ms = 0.0, tot_ms = 0.0;
     char *text = NULL;
@@ -408,23 +397,12 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         wctx.profile = "prose";
     }
 
-    char prev_ctx[200] = {0};
-    g_mutex_lock(&d->lock);
-    if (d->committed_text && d->committed_text->len > 0) {
-        size_t cl = d->committed_text->len;
-        const char *tail_p = (cl > 180) ? (d->committed_text->str + cl - 180) : d->committed_text->str;
-        g_strlcpy(prev_ctx, tail_p, sizeof(prev_ctx));
-    } else if (d->last_sentence[0]) {
-        g_strlcpy(prev_ctx, d->last_sentence, sizeof(prev_ctx));
-    }
-    g_mutex_unlock(&d->lock);
-
+    /* Keep final dictation prompt static (no shifting window titles or prior sentences that can bleed
+     * into 4B output or bust the System-Prompt KV Prefix Cache!).
+     */
     char *sys_prompt = is_voice_edit
         ? volly_llm_build_audio_raw_prompt(&cfg, lang)
-        : volly_llm_build_audio_dictation_prompt_ex(
-              &cfg, lang, wctx.profile, cfg.app_aware ? wctx.title : NULL,
-              prev_ctx[0] ? prev_ctx : NULL
-          );
+        : volly_llm_build_audio_dictation_prompt(&cfg, lang, wctx.profile);
     vox_compositor_clear(&wctx);
 
     double enc_ms = 0.0, tot_ms = 0.0;

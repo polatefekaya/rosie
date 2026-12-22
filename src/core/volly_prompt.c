@@ -224,17 +224,20 @@ char *volly_llm_build_audio_dictation_prompt(
 
 char *volly_llm_build_audio_preview_prompt(const VollyConfig *cfg, const char *lang) {
     VollyStr s;
-    volly_str_init(&s, 256);
+    volly_str_init(&s, 220);
     const char *lang_name = audio_lang_label(lang);
     if (lang_name) {
-        volly_str_append(&s, "Transcribe the exact spoken ");
+        volly_str_append(&s, "Transcribe ONLY the exact spoken ");
         volly_str_append(&s, lang_name);
-        volly_str_append(&s, " words in this short clip without translating. ");
+        volly_str_append(&s, " words clearly heard in this short audio clip without translating. ");
     } else {
-        volly_str_append(&s, "Transcribe the exact spoken words in this short clip without translating. ");
+        volly_str_append(&s, "Transcribe ONLY the exact spoken words clearly heard in this short audio clip without translating. ");
     }
-    append_domain_vocab(&s, cfg, true);
-    volly_str_append(&s, "Output only clearly heard words; if silent, output nothing.");
+    /* Intentionally omit domain vocabulary / window context here so tiny 0.5-2s preview clips
+     * NEVER hallucinate or leak prompt words during pauses or faint audio!
+     */
+    volly_str_append(&s, "Do not guess, invent, or add words not clearly spoken. If silent, output nothing.");
+    (void)cfg;
     return volly_str_take(&s);
 }
 
@@ -373,4 +376,91 @@ char *volly_llm_strip_fillers(const char *text) {
         return NULL;
     }
     return res;
+}
+
+static bool str_in_list(const char *w, const char *const *list, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(w, list[i]) == 0) return true;
+    }
+    return false;
+}
+
+bool volly_wake_phrase_matches(const char *wake_model, const char *heard_text) {
+    if (!heard_text || !*heard_text) return false;
+    const char *spec = (wake_model && *wake_model) ? wake_model : "hey_volly";
+
+    /* Tokenize heard_text into lowercase ASCII/UTF-8 alphanumeric words. */
+    char words[16][40];
+    size_t nw = 0;
+    const char *p = heard_text;
+    while (*p && nw < 16) {
+        while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+                      *p == ',' || *p == '.' || *p == '!' || *p == '?' || *p == '-' || *p == '\'' || *p == '"')) {
+            p++;
+        }
+        if (!*p) break;
+        size_t k = 0;
+        while (*p && !(*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+                       *p == ',' || *p == '.' || *p == '!' || *p == '?' || *p == '-' || *p == '\'' || *p == '"')) {
+            unsigned char c = (unsigned char)*p++;
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128) {
+                if (k + 1 < sizeof(words[0])) words[nw][k++] = (char)c;
+            }
+        }
+        if (k > 0) {
+            words[nw][k] = '\0';
+            nw++;
+        }
+    }
+    if (nw == 0) return false;
+
+    /* Default "hey_volly" matcher: strict against YouTube/TV/conversation false triggers while
+     * forgiving natural accents ("Hey Volly", "Hey Volley", "Hey Vally", "Hey Wally", "Hey Bully").
+     */
+    if (strstr(spec, "volly") || strstr(spec, "volley")) {
+        static const char *const kStrongVolly[] = {
+            "volly", "volley", "vally", "voly", "voli", "volli", "vollie", "voley",
+            "heyvolly", "heyvolley", "heyvally",
+        };
+        static const char *const kSoftVolly[] = {
+            "wally", "bolly", "bully", "folly", "foli", "molly", "holly", "poli", "polly", "follie", "wollie",
+        };
+        static const char *const kGreet[] = {
+            "hey", "ey", "hay", "hi", "eh", "ok", "okay", "yo",
+        };
+
+        for (size_t i = 0; i < nw; i++) {
+            /* Unmistakable "volly" / "volley" / "vally" anywhere in the 2-second wake clip. */
+            if (str_in_list(words[i], kStrongVolly, VOLLY_ARRAY_LEN(kStrongVolly))) {
+                return true;
+            }
+            /* Softer phonetic neighbors ("wally"/"bully"/"molly") MUST be immediately preceded by "hey"/"ey"! */
+            if (i > 0 &&
+                str_in_list(words[i], kSoftVolly, VOLLY_ARRAY_LEN(kSoftVolly)) &&
+                str_in_list(words[i - 1], kGreet, VOLLY_ARRAY_LEN(kGreet))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* Generic fallback for custom wake models (e.g. "hey_jarvis", "alexa"): match the core keyword. */
+    char low_spec[64];
+    volly_strlcpy(low_spec, spec, sizeof(low_spec));
+    for (char *q = low_spec; *q; q++) {
+        if (*q >= 'A' && *q <= 'Z') *q = (char)(*q - 'A' + 'a');
+    }
+    /* Strip trailing .onnx or _v0.1 */
+    char *dot = strstr(low_spec, ".onnx");
+    if (dot) *dot = '\0';
+    char *ver = strstr(low_spec, "_v0");
+    if (ver) *ver = '\0';
+    const char *core = strrchr(low_spec, '_');
+    core = (core && core[1]) ? (core + 1) : low_spec;
+
+    for (size_t i = 0; i < nw; i++) {
+        if (strstr(words[i], core) != NULL) return true;
+    }
+    return false;
 }

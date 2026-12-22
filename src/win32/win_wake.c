@@ -8,6 +8,9 @@
 #include "win_audio.h"
 #include "win_gpu.h"
 #include "core/volly_base.h"
+#ifdef VOLLY_HAS_MTMD
+  #include "core/volly_gemma_ctx.h"
+#endif
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -32,6 +35,7 @@
 #define OWW_EMB_DIM       96
 #define OWW_EMB_WINDOW    16
 #define OWW_PCM_RING_CAP  (OWW_FRAME_SAMPLES * 8)
+#define OWW_HIST_SAMPLES  (16000 * 2) /* 2.0 s rolling PCM history for Stage-2 Gemma 4 verification */
 
 typedef const OrtApiBase *(ORT_API_CALL *OrtGetApiBaseFn)(void);
 
@@ -60,6 +64,10 @@ struct VollyWinWake {
     float                  pcm_ring[OWW_PCM_RING_CAP];
     size_t                 pcm_len;
 
+    float                  hist_ring[OWW_HIST_SAMPLES];
+    size_t                 hist_head;
+    size_t                 hist_filled;
+
     float                  mel_buf[OWW_MEL_CAP * OWW_MEL_BINS];
     size_t                 mel_frames;
     size_t                 mel_since_emb;
@@ -67,9 +75,12 @@ struct VollyWinWake {
     float                  emb_buf[OWW_EMB_WINDOW * OWW_EMB_DIM];
     size_t                 emb_frames;
 
+    const VollyConfig     *cfg_ref;
     double                 threshold;
     int                    cooldown_ms;
+    int                    hit_streak;
     int64_t                last_trigger_us;
+    int64_t                last_reject_us;
     VollyWinWakeTriggerFn  on_trigger;
     void                  *userdata;
 };
@@ -356,6 +367,12 @@ static void on_wake_pcm(const float *samples, size_t count, void *userdata) {
     if (!w || !atomic_load(&w->active) || !samples || count == 0) return;
 
     EnterCriticalSection(&w->lock);
+    for (size_t i = 0; i < count; i++) {
+        w->hist_ring[w->hist_head] = samples[i];
+        w->hist_head = (w->hist_head + 1) % OWW_HIST_SAMPLES;
+    }
+    w->hist_filled = (w->hist_filled + count < OWW_HIST_SAMPLES) ? (w->hist_filled + count) : OWW_HIST_SAMPLES;
+
     size_t space = (w->pcm_len < OWW_PCM_RING_CAP) ? (OWW_PCM_RING_CAP - w->pcm_len) : 0;
     size_t take  = (count < space) ? count : space;
     if (take > 0) {
@@ -368,9 +385,20 @@ static void on_wake_pcm(const float *samples, size_t count, void *userdata) {
     LeaveCriticalSection(&w->lock);
 }
 
+static size_t copy_win_hist_locked(const VollyWinWake *w, float *dst) {
+    size_t n = w->hist_filled;
+    if (n == 0) return 0;
+    size_t start = (w->hist_head + OWW_HIST_SAMPLES - n) % OWW_HIST_SAMPLES;
+    size_t first = (n < OWW_HIST_SAMPLES - start) ? n : (OWW_HIST_SAMPLES - start);
+    memcpy(dst, w->hist_ring + start, first * sizeof(float));
+    if (n > first) memcpy(dst + first, w->hist_ring, (n - first) * sizeof(float));
+    return n;
+}
+
 static DWORD WINAPI wake_worker_proc(LPVOID arg) {
     VollyWinWake *w = (VollyWinWake *)arg;
     float frame[OWW_FRAME_SAMPLES];
+    float *snap_2s = (float *)calloc(OWW_HIST_SAMPLES, sizeof(float));
 
     while (atomic_load(&w->active)) {
         EnterCriticalSection(&w->lock);
@@ -394,19 +422,63 @@ static DWORD WINAPI wake_worker_proc(LPVOID arg) {
             if (!run_stage_embedding(w)) break;
             float score = run_stage_wake(w);
             if ((double)score >= w->threshold) {
-                int64_t now = volly_time_monotonic_us();
-                if (now - w->last_trigger_us >= (int64_t)w->cooldown_ms * 1000LL) {
-                    w->last_trigger_us = now;
-                    w->mel_frames      = 0;
-                    w->mel_since_emb   = 0;
-                    w->emb_frames      = 0;
-                    volly_win_log("wake: TRIGGERED score=%.3f (threshold=%.2f)", (double)score, w->threshold);
-                    if (w->on_trigger) w->on_trigger(score, w->userdata);
-                    break;
+                w->hit_streak++;
+            } else {
+                w->hit_streak = 0;
+                continue;
+            }
+            if (w->hit_streak < 2 && score < 0.90f) continue;
+
+            int64_t now = volly_time_monotonic_us();
+            if (now - w->last_trigger_us < (int64_t)w->cooldown_ms * 1000LL) continue;
+            if (now - w->last_reject_us  < 900000LL) continue;
+
+            bool confirmed = true;
+#ifdef VOLLY_HAS_MTMD
+            if (snap_2s && w->cfg_ref) {
+                EnterCriticalSection(&w->lock);
+                size_t snap_n = copy_win_hist_locked(w, snap_2s);
+                LeaveCriticalSection(&w->lock);
+                if (snap_n >= 4800) {
+                    char heard[128] = {0};
+                    double v_ms = 0.0;
+                    VollyWakeVerifyResult vr = volly_gemma_verify_wake_audio(
+                        w->cfg_ref, w->loaded_model, snap_2s, snap_n, heard, sizeof(heard), &v_ms
+                    );
+                    if (vr == VOLLY_WAKE_VERIFY_REJECTED) {
+                        volly_win_log("wake: REJECTED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)",
+                                      (double)score, heard, v_ms);
+                        w->last_reject_us = volly_time_monotonic_us();
+                        w->hit_streak     = 0;
+                        w->mel_frames     = 0;
+                        w->mel_since_emb  = 0;
+                        w->emb_frames     = 0;
+                        confirmed         = false;
+                    } else if (vr == VOLLY_WAKE_VERIFY_CONFIRMED) {
+                        volly_win_log("wake: CONFIRMED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)",
+                                      (double)score, heard, v_ms);
+                    } else {
+                        double strict_thr = (w->threshold + 0.14 > 0.78) ? (w->threshold + 0.14) : 0.78;
+                        if (w->hit_streak < 3 && (double)score < strict_thr) confirmed = false;
+                    }
                 }
             }
+#else
+            (void)copy_win_hist_locked;
+#endif
+            if (!confirmed) break;
+
+            w->last_trigger_us = volly_time_monotonic_us();
+            w->hit_streak      = 0;
+            w->mel_frames      = 0;
+            w->mel_since_emb   = 0;
+            w->emb_frames      = 0;
+            volly_win_log("wake: TRIGGERED score=%.3f (threshold=%.2f)", (double)score, w->threshold);
+            if (w->on_trigger) w->on_trigger(score, w->userdata);
+            break;
         }
     }
+    free(snap_2s);
     return 0;
 }
 
@@ -483,10 +555,14 @@ bool volly_win_wake_start(
 
     EnterCriticalSection(&w->lock);
     w->pcm_len       = 0;
+    w->hist_head     = 0;
+    w->hist_filled   = 0;
     w->mel_frames    = 0;
     w->mel_since_emb = 0;
     w->emb_frames    = 0;
-    w->threshold     = (cfg->wake_threshold > 0.05 && cfg->wake_threshold < 0.99) ? cfg->wake_threshold : 0.50;
+    w->hit_streak    = 0;
+    w->cfg_ref       = cfg;
+    w->threshold     = (cfg->wake_threshold > 0.05 && cfg->wake_threshold < 0.99) ? cfg->wake_threshold : 0.60;
     w->cooldown_ms   = (cfg->wake_cooldown_ms >= 500) ? cfg->wake_cooldown_ms : 2500;
     w->on_trigger    = on_trigger;
     w->userdata      = userdata;

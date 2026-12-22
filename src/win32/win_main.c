@@ -402,29 +402,12 @@ static DWORD WINAPI win_chunk_worker(LPVOID arg) {
 #ifdef VOLLY_HAS_LLAMA
     if (!atomic_load(&a->cancel_req) && job->pcm && job->pcm_len > (size_t)(VOLLY_WIN_SAMPLE_RATE / 2)) {
         const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
-        char win_title[128] = {0};
-        if (a->cfg.app_aware) volly_win_active_window_title(win_title, sizeof(win_title));
-
-        char prev_ctx[200] = {0};
-        volly_mutex_lock(&a->pcm_lock);
-        if (a->committed_text && *a->committed_text) {
-            size_t cl = strlen(a->committed_text);
-            volly_strlcpy(prev_ctx, (cl > 180) ? (a->committed_text + cl - 180) : a->committed_text, sizeof(prev_ctx));
-        } else if (a->last_sentence[0]) {
-            volly_strlcpy(prev_ctx, a->last_sentence, sizeof(prev_ctx));
-        }
-        volly_mutex_unlock(&a->pcm_lock);
-
         VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(a->cfg.audio_noise_gate_db);
         VollyAudioDspStats st = {0};
         size_t dsp_len = 0;
         float *dsp_pcm = volly_audio_dsp_process(job->pcm, job->pcm_len, VOLLY_WIN_SAMPLE_RATE, &dopts, &dsp_len, &st);
         if (st.has_speech) {
-            char *sys = volly_llm_build_audio_dictation_prompt_ex(
-                &a->cfg, job->lang, profile,
-                win_title[0] ? win_title : NULL,
-                prev_ctx[0] ? prev_ctx : NULL
-            );
+            char *sys = volly_llm_build_audio_dictation_prompt(&a->cfg, job->lang, profile);
             if (sys) {
                 const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : job->pcm;
                 size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : job->pcm_len;
@@ -494,19 +477,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     }
 
     const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
-    char win_title[128] = {0};
-    if (a->cfg.app_aware) volly_win_active_window_title(win_title, sizeof(win_title));
     char *tail_result = NULL;
-
-    char prev_ctx[200] = {0};
-    volly_mutex_lock(&a->pcm_lock);
-    if (a->committed_text && *a->committed_text) {
-        size_t cl = strlen(a->committed_text);
-        volly_strlcpy(prev_ctx, (cl > 180) ? (a->committed_text + cl - 180) : a->committed_text, sizeof(prev_ctx));
-    } else if (a->last_sentence[0]) {
-        volly_strlcpy(prev_ctx, a->last_sentence, sizeof(prev_ctx));
-    }
-    volly_mutex_unlock(&a->pcm_lock);
 
 #ifdef VOLLY_HAS_LLAMA
     size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
@@ -523,11 +494,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
 
             char *sys = job->voice_edit
                 ? volly_llm_build_audio_raw_prompt(&a->cfg, job->lang)
-                : volly_llm_build_audio_dictation_prompt_ex(
-                      &a->cfg, job->lang, profile,
-                      win_title[0] ? win_title : NULL,
-                      prev_ctx[0] ? prev_ctx : NULL
-                  );
+                : volly_llm_build_audio_dictation_prompt(&a->cfg, job->lang, profile);
             if (sys) {
                 tail_result = volly_gemma_generate_audio(
                     &a->cfg,

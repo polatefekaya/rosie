@@ -50,6 +50,12 @@ char *volly_llm_sanitize_output(const char *content);
  */
 char *volly_llm_strip_fillers(const char *text);
 
+/* Stage-2 wake-word phonetic matcher: returns true iff `heard_text` (from Gemma 4 Audio
+ * verification of the 2-second wake clip) genuinely contains the configured wake phrase
+ * (e.g. "hey_volly" -> "Hey Volly" / "Hey Volley" / "Hey Vally", rejecting YouTube speech!).
+ */
+bool volly_wake_phrase_matches(const char *wake_model, const char *heard_text);
+
 #ifdef __cplusplus
 }
 #endif

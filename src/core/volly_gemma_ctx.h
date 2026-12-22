@@ -83,6 +83,26 @@ typedef struct {
 
 void volly_gemma_get_last_stats(VollyGemmaLastStats *out);
 
+/* Stage-2 resident Gemma 4 Audio wake-word verification (kills YouTube/speaker false wakes!).
+ * NEVER loads the model if unloaded (returns VOLLY_WAKE_VERIFY_UNLOADED with 0 VRAM impact).
+ * When resident, transcribes the 2-second wake clip in ~95 ms and verifies the wake phrase.
+ */
+typedef enum {
+    VOLLY_WAKE_VERIFY_UNLOADED  = -1,
+    VOLLY_WAKE_VERIFY_REJECTED  = 0,
+    VOLLY_WAKE_VERIFY_CONFIRMED = 1,
+} VollyWakeVerifyResult;
+
+VollyWakeVerifyResult volly_gemma_verify_wake_audio(
+    const VollyConfig *cfg,
+    const char        *wake_model,
+    const float       *pcm_16k,
+    size_t             n_samples,
+    char              *heard_out,
+    size_t             heard_cap,
+    double            *ms_out
+);
+
 /* Preempt any running preview decode immediately so final ASR acquires the GPU in < 8 ms. */
 void volly_gemma_set_preempt_preview(bool preempt);
 

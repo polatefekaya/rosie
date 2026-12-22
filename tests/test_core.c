@@ -394,6 +394,33 @@ static bool test_core_audio_dsp_and_context_prompt(void) {
 
         free(buf);
     }
+
+    /* 4. Stage-2 wake-word phonetic matcher: accepts real "Hey Volly" variants, rejects YouTube speech! */
+    ASSERT_TRUE( volly_wake_phrase_matches("hey_volly", "Hey Volly"));
+    ASSERT_TRUE( volly_wake_phrase_matches("hey_volly", "Hey, Volley!"));
+    ASSERT_TRUE( volly_wake_phrase_matches("hey_volly", "hey vally"));
+    ASSERT_TRUE( volly_wake_phrase_matches("hey_volly", "hey bully"));
+    ASSERT_TRUE( volly_wake_phrase_matches("hey_volly", "Volly."));
+    ASSERT_TRUE(!volly_wake_phrase_matches("hey_volly", "hey everybody welcome back"));
+    ASSERT_TRUE(!volly_wake_phrase_matches("hey_volly", "hey buddy how is it going"));
+    ASSERT_TRUE(!volly_wake_phrase_matches("hey_volly", "they probably won't even notice"));
+    ASSERT_TRUE(!volly_wake_phrase_matches("hey_volly", "he was a bully in school"));
+    ASSERT_TRUE(!volly_wake_phrase_matches("hey_volly", ""));
+    ASSERT_TRUE( volly_wake_phrase_matches("hey_jarvis", "Hey Jarvis"));
+    ASSERT_TRUE(!volly_wake_phrase_matches("hey_jarvis", "Hey everybody"));
+
+    /* 5. Preview prompt MUST stay sterile (no domain vocabulary list that can leak into live preview!) */
+    {
+        VollyConfig pcfg = {0};
+        volly_config_load(&pcfg, NULL, NULL, NULL);
+        volly_vec_push(&pcfg.vocabulary, volly_strdup("Hyprland"));
+        char *pp = volly_llm_build_audio_preview_prompt(&pcfg, "en");
+        ASSERT_TRUE(pp != NULL);
+        ASSERT_TRUE(strstr(pp, "Hyprland") == NULL);
+        ASSERT_TRUE(strstr(pp, "Volly") == NULL);
+        free(pp);
+        volly_config_clear(&pcfg);
+    }
     return true;
 }
 

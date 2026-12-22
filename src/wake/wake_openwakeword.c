@@ -10,6 +10,9 @@
 #include "wake.h"
 
 #include "audio/audio.h"
+#ifdef VOLLY_HAS_MTMD
+  #include "core/volly_gemma_ctx.h"
+#endif
 
 #include <glib.h>
 #include <math.h>
@@ -27,6 +30,7 @@
 #define OWW_EMB_DIM       96
 #define OWW_EMB_WINDOW    16
 #define OWW_PCM_RING_CAP  (OWW_FRAME_SAMPLES * 8)
+#define OWW_HIST_SAMPLES  (16000 * 2) /* 2.0 s rolling PCM history for Stage-2 Gemma 4 verification */
 
 char *vox_wake_models_dir(void) {
     return g_build_filename(g_get_user_data_dir(), "volly", "wake", NULL);
@@ -69,6 +73,11 @@ struct VoxWakeEngine {
     float            pcm_ring[OWW_PCM_RING_CAP];
     size_t           pcm_len;
 
+    /* Circular 2.0 s raw mic history so Stage-2 Gemma 4 verifies the exact spoken audio! */
+    float            hist_ring[OWW_HIST_SAMPLES];
+    size_t           hist_head;
+    size_t           hist_filled;
+
     float            mel_buf[OWW_MEL_CAP * OWW_MEL_BINS];
     size_t           mel_frames;
     size_t           mel_since_emb;
@@ -76,9 +85,13 @@ struct VoxWakeEngine {
     float            emb_buf[OWW_EMB_WINDOW * OWW_EMB_DIM];
     size_t           emb_frames;
 
+    VoxConfig        cfg_copy;
+    char             wake_model_name[128];
     double           threshold;
     int              cooldown_ms;
+    int              hit_streak;
     int64_t          last_trigger_us;
+    int64_t          last_reject_us;
     VoxWakeTriggerCb on_wake;
     void            *userdata;
 };
@@ -306,6 +319,13 @@ static void on_wake_audio(const float *samples, size_t count, void *userdata) {
     if (!atomic_load(&e->active) || !samples || count == 0) return;
 
     g_mutex_lock(&e->lock);
+    /* Append to 2.0 s rolling history ring for Stage-2 verification. */
+    for (size_t i = 0; i < count; i++) {
+        e->hist_ring[e->hist_head] = samples[i];
+        e->hist_head = (e->hist_head + 1) % OWW_HIST_SAMPLES;
+    }
+    e->hist_filled = MIN(OWW_HIST_SAMPLES, e->hist_filled + count);
+
     size_t space = (e->pcm_len < OWW_PCM_RING_CAP) ? (OWW_PCM_RING_CAP - e->pcm_len) : 0;
     size_t take  = MIN(count, space);
     if (take > 0) {
@@ -318,9 +338,22 @@ static void on_wake_audio(const float *samples, size_t count, void *userdata) {
     g_mutex_unlock(&e->lock);
 }
 
+static size_t copy_hist_snapshot_locked(const VoxWakeEngine *e, float *dst) {
+    size_t n = e->hist_filled;
+    if (n == 0) return 0;
+    size_t start = (e->hist_head + OWW_HIST_SAMPLES - n) % OWW_HIST_SAMPLES;
+    size_t first = MIN(n, OWW_HIST_SAMPLES - start);
+    memcpy(dst, e->hist_ring + start, first * sizeof(float));
+    if (n > first) {
+        memcpy(dst + first, e->hist_ring, (n - first) * sizeof(float));
+    }
+    return n;
+}
+
 static gpointer wake_worker_thread(gpointer arg) {
     VoxWakeEngine *e = (VoxWakeEngine *)arg;
     float frame[OWW_FRAME_SAMPLES];
+    float *snap_2s = g_new0(float, OWW_HIST_SAMPLES);
 
     while (atomic_load(&e->active)) {
         g_mutex_lock(&e->lock);
@@ -344,21 +377,73 @@ static gpointer wake_worker_thread(gpointer arg) {
             e->mel_since_emb -= OWW_MEL_STEP;
             if (!run_stage_embedding(e)) break;
             float score = run_stage_wake(e);
+
             if ((double)score >= e->threshold) {
-                int64_t now = g_get_monotonic_time();
-                if (now - e->last_trigger_us >= (int64_t)e->cooldown_ms * 1000LL) {
-                    e->last_trigger_us = now;
-                    e->mel_frames      = 0;
-                    e->mel_since_emb   = 0;
-                    e->emb_frames      = 0;
-                    if (e->on_wake) {
-                        e->on_wake(score, e->userdata);
+                e->hit_streak++;
+            } else {
+                e->hit_streak = 0;
+                continue;
+            }
+
+            /* Stage-1 persistence: require 2 consecutive frames (160 ms) OR a very strong >= 0.90 peak
+             * to filter transient single-frame YouTube/music spikes before even calling Stage 2!
+             */
+            if (e->hit_streak < 2 && score < 0.90f) continue;
+
+            int64_t now = g_get_monotonic_time();
+            if (now - e->last_trigger_us < (int64_t)e->cooldown_ms * 1000LL) continue;
+            if (now - e->last_reject_us  < 900000LL) continue; /* 900 ms backoff after a speaker rejection */
+
+            /* Stage-2 resident Gemma 4 Audio Keyword Gate (~95 ms, 0 idle GPU, kills YouTube false wakes!) */
+            bool confirmed = true;
+#ifdef VOLLY_HAS_MTMD
+            g_mutex_lock(&e->lock);
+            size_t snap_n = copy_hist_snapshot_locked(e, snap_2s);
+            g_mutex_unlock(&e->lock);
+
+            if (snap_n >= 4800) {
+                char heard[128] = {0};
+                double v_ms = 0.0;
+                VollyWakeVerifyResult vr = volly_gemma_verify_wake_audio(
+                    &e->cfg_copy, e->wake_model_name, snap_2s, snap_n, heard, sizeof(heard), &v_ms
+                );
+                if (vr == VOLLY_WAKE_VERIFY_REJECTED) {
+                    fprintf(stderr, "volly: wake-word rejected by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)\n",
+                            (double)score, heard, v_ms);
+                    fflush(stderr);
+                    e->last_reject_us = g_get_monotonic_time();
+                    e->hit_streak     = 0;
+                    e->mel_frames     = 0;
+                    e->mel_since_emb  = 0;
+                    e->emb_frames     = 0;
+                    confirmed         = false;
+                } else if (vr == VOLLY_WAKE_VERIFY_CONFIRMED) {
+                    fprintf(stderr, "volly: wake-word CONFIRMED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)\n",
+                            (double)score, heard, v_ms);
+                    fflush(stderr);
+                } else {
+                    /* Model unloaded (idle/Game Mode): require stricter 3-frame high-confidence Stage 1 */
+                    double strict_thr = MAX(e->threshold + 0.14, 0.78);
+                    if (e->hit_streak < 3 && (double)score < strict_thr) {
+                        confirmed = false;
                     }
-                    break;
                 }
             }
+#endif
+            if (!confirmed) break;
+
+            e->last_trigger_us = g_get_monotonic_time();
+            e->hit_streak      = 0;
+            e->mel_frames      = 0;
+            e->mel_since_emb   = 0;
+            e->emb_frames      = 0;
+            if (e->on_wake) {
+                e->on_wake(score, e->userdata);
+            }
+            break;
         }
     }
+    g_free(snap_2s);
     return NULL;
 }
 
@@ -412,13 +497,21 @@ static bool oww_start(VoxWakeEngine *e, const VoxConfig *cfg, VoxWakeTriggerCb c
     oww_stop(e);
     if (!load_models(e, cfg)) return false;
 
+    vox_config_clear(&e->cfg_copy);
+    g_autofree char *cfg_path = vox_config_default_path();
+    vox_config_load(&e->cfg_copy, cfg_path, NULL, NULL);
+
     g_mutex_lock(&e->lock);
     e->pcm_len       = 0;
+    e->hist_head     = 0;
+    e->hist_filled   = 0;
     e->mel_frames    = 0;
     e->mel_since_emb = 0;
     e->emb_frames    = 0;
+    e->hit_streak    = 0;
     e->threshold     = cfg->wake_threshold;
     e->cooldown_ms   = cfg->wake_cooldown_ms;
+    g_strlcpy(e->wake_model_name, cfg->wake_model ? cfg->wake_model : "hey_volly", sizeof(e->wake_model_name));
     e->on_wake       = cb;
     e->userdata      = userdata;
     g_mutex_unlock(&e->lock);
@@ -438,6 +531,7 @@ static void oww_destroy(VoxWakeEngine *e) {
     if (!e) return;
     oww_stop(e);
     release_models(e);
+    vox_config_clear(&e->cfg_copy);
     if (e->mem_info) e->ort->ReleaseMemoryInfo(e->mem_info);
     if (e->env)      e->ort->ReleaseEnv(e->env);
     g_mutex_clear(&e->lock);
