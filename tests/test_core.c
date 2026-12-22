@@ -114,6 +114,7 @@ static bool test_core_config_and_prompts(void) {
         "[llm]\nmodel = \"gemma4:e2b\"\nn_ctx = 2048\nuse_gpu = true\non_demand_loading = true\n"
         "vocabulary = [\"Volly\", \"Hyprland\", \"C17\"]\n"
         "[asr]\nmodel = \"large-v3-turbo\"\nmax_duration_secs = 180\n"
+        "[game_mode]\nenabled = true\nvram_pressure_pct = 80\nprocesses = [\"cs2.exe\", \"valorant.exe\"]\n"
         "[commands]\nenabled = true\ntrailing_send = true\n"
         "[snippets]\n\"My Repo\" = \"https://github.com/polatefekaya/volly\"\n";
     ASSERT_TRUE(volly_fs_write_atomic(tmp, toml, strlen(toml)));
@@ -125,6 +126,9 @@ static bool test_core_config_and_prompts(void) {
     ASSERT_EQ_INT(cfg.llm_n_ctx, 2048);
     ASSERT_TRUE(cfg.llm_on_demand_loading);
     ASSERT_EQ_INT(cfg.auto_stop_silence_ms, 3200);
+    ASSERT_TRUE(cfg.game_mode_enabled);
+    ASSERT_EQ_INT(cfg.game_mode_vram_pressure_pct, 80);
+    ASSERT_EQ_INT(cfg.game_mode_processes.len, 2);
     ASSERT_EQ_INT(cfg.vocabulary.len, 3);
     ASSERT_STR_EQ(volly_config_match_snippet(&cfg, "my repo!"), "https://github.com/polatefekaya/volly");
 
@@ -147,6 +151,11 @@ static bool test_core_config_and_prompts(void) {
     char *clean = volly_llm_sanitize_output("<think>reasoning</think>\n<transcript>Hello Volly.</transcript>");
     ASSERT_STR_EQ(clean, "Hello Volly.");
     free(clean);
+
+    /* Deterministic filler scrubber removes standalone hesitations without touching real words */
+    char *nf = volly_llm_strip_fillers("Um, I installed, but um there is a human umbrella problem, uh yes.");
+    ASSERT_STR_EQ(nf, "I installed, but there is a human umbrella problem, yes.");
+    free(nf);
 
     volly_config_clear(&cfg);
     volly_fs_unlink(tmp);

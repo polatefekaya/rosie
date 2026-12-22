@@ -90,7 +90,8 @@ typedef struct {
     bool                llm_on_demand_loading;/* true = unload LLM VRAM after each dictation */
     bool                llm_disable_thinking;
 
-    /* Microphone visualization & VAD noise gate ([audio] in config.toml). */
+    /* Microphone visualization, device selection & VAD noise gate ([audio] in config.toml). */
+    char               *audio_device;        /* "" / NULL = OS default capture device; substring match on Windows */
     double              audio_noise_gate_db;
     double              audio_ceiling_db;
     double              audio_gain;
@@ -138,6 +139,11 @@ typedef struct {
     /* Opt-in hands-free voice commands ([commands] in config.toml). */
     bool                commands_enabled;
     bool                commands_trailing_send;
+
+    /* Automatic VRAM-freeing Game Mode ([game_mode] in config.toml — especially on Windows). */
+    bool                game_mode_enabled;
+    int                 game_mode_vram_pressure_pct; /* unload if other apps push VRAM usage >= N% (default 75) */
+    VollyVec            game_mode_processes;         /* optional extra process names (e.g. "valorant.exe") */
 
     /* Personal terms (project names, libraries, bilingual words) fed to ASR + LLM cleanup. */
     VollyVec            vocabulary; /* owns heap char* entries */

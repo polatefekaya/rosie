@@ -30,6 +30,39 @@ add_executable(volly_core_tests tests/test_core.c)
 target_link_libraries(volly_core_tests PRIVATE volly_core)
 add_test(NAME volly_core_tests COMMAND volly_core_tests)
 
+# Native Windows C17 target (WASAPI + WH_KEYBOARD_LL + 3-layer Game Guard + Layered Ambient-Glow HUD)
+if(WIN32)
+    option(VOLLY_WIN_ENABLE_LLAMA "Link llama.cpp + libmtmd into volly.exe (requires LLAMA_DIR)" ON)
+    set(LLAMA_DIR "" CACHE PATH "Path to llama.cpp install prefix (containing include/ and lib/)")
+
+    set(VOLLY_WIN_SRCS
+        src/win32/win_audio.c
+        src/win32/win_hotkeys.c
+        src/win32/win_deliver.c
+        src/win32/win_game_guard.c
+        src/win32/win_tray.c
+        src/win32/win_hud.c
+        src/win32/win_main.c
+    )
+
+    add_executable(volly WIN32 ${VOLLY_WIN_SRCS})
+    target_link_libraries(volly PRIVATE volly_core user32 gdi32 shell32 ole32)
+
+    if(VOLLY_WIN_ENABLE_LLAMA AND LLAMA_DIR)
+        target_sources(volly PRIVATE src/core/volly_gemma_ctx.c)
+        target_include_directories(volly PRIVATE "${LLAMA_DIR}/include")
+        target_link_directories(volly PRIVATE "${LLAMA_DIR}/lib" "${LLAMA_DIR}/bin")
+        target_link_libraries(volly PRIVATE llama mtmd ggml ggml-base)
+        target_compile_definitions(volly PRIVATE VOLLY_HAS_LLAMA=1 VOLLY_HAS_MTMD=1)
+    endif()
+
+    if(MSVC)
+        target_compile_options(volly PRIVATE /W4)
+    else()
+        target_compile_options(volly PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+    endif()
+endif()
+
 # Linux Wayland / GTK4 shell target (delegates to pkg-config just like Makefile)
 if(UNIX AND NOT APPLE)
     option(VOLLY_BUILD_LINUX_HUD "Build the native Wayland GTK4 Layer-Shell HUD & daemon" ON)

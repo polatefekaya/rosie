@@ -129,12 +129,12 @@ char *volly_llm_build_audio_dictation_prompt(
     } else {
         volly_str_append(
             &s,
-            "Transcribe and lightly clean the spoken voice dictation in the audio while preserving the speaker's exact meaning, wording, and voice. "
+            "Convert the spoken voice dictation in the audio into clean, polished written prose while keeping the speaker's exact meaning and language. "
             "Rules: "
-            "1. Remove verbal fillers (um, uh, uhh, er, eee, hımm). "
-            "2. Fix punctuation and capitalization cleanly across sentences. "
+            "1. STRICTLY DELETE all spoken filler words, vocal hesitations, and stutters (um, uh, uhh, umm, er, erm, hmm, eee, hımm) — NEVER include 'um' or 'uh' in your output. "
+            "2. Fix spacing, punctuation, and capitalization cleanly across every sentence (always leave a space after periods and commas). "
             "3. Apply explicit self-corrections by keeping only the speaker's final corrected choice (e.g. 'wait no', 'actually', 'pardon', 'hayır'). "
-            "4. NEVER paraphrase, summarize, change pronouns, or answer questions — only transcribe the dictation itself. "
+            "4. NEVER paraphrase, summarize, change pronouns, or answer questions — only polish the dictation itself. "
             "5. Preserve technical terms, filenames, commands, and identifiers verbatim. "
         );
     }
@@ -261,4 +261,77 @@ char *volly_llm_sanitize_output(const char *content) {
         return NULL;
     }
     return out;
+}
+
+static bool is_standalone_filler_word(const char *low) {
+    static const char *const kFillers[] = {
+        "um", "umm", "ummm", "uh", "uhh", "uhhh", "erm", "er", "hmm", "hmmm", "hımm", "eee",
+    };
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kFillers); i++) {
+        if (volly_str_eq(low, kFillers[i])) return true;
+    }
+    return false;
+}
+
+char *volly_llm_strip_fillers(const char *text) {
+    if (!text || !*text) return NULL;
+    VollyStr out;
+    volly_str_init(&out, strlen(text) + 16);
+
+    const char *p = text;
+    while (*p) {
+        const char *tok_start = p;
+        uint32_t cp = volly_utf8_next(&p);
+        if (volly_unichar_is_alnum(cp)) {
+            const char *tok_end = p;
+            while (*p) {
+                const char *peek = p;
+                uint32_t ncp = volly_utf8_next(&peek);
+                if (!volly_unichar_is_alnum(ncp)) break;
+                p = peek;
+                tok_end = p;
+            }
+            char *word = volly_strndup(tok_start, (size_t)(tok_end - tok_start));
+            char *low  = volly_utf8_tolower(word);
+            bool drop  = is_standalone_filler_word(low);
+            free(low);
+            if (drop) {
+                free(word);
+                /* Consume immediately following comma/ellipses and extra whitespace after a dropped filler. */
+                while (*p == ',' || *p == ' ' || *p == '\t') p++;
+                /* Trim any trailing space we already emitted before the dropped filler. */
+                while (out.len > 0 && (out.data[out.len - 1] == ' ' || out.data[out.len - 1] == '\t')) {
+                    out.data[--out.len] = '\0';
+                }
+                if (out.len > 0 && *p && *p != '.' && *p != ',' && *p != '?' && *p != '!' && *p != ':' && *p != ';') {
+                    volly_str_append_char(&out, ' ');
+                }
+                continue;
+            }
+            volly_str_append_len(&out, word, strlen(word));
+            free(word);
+        } else {
+            /* Collapse double spaces. */
+            if ((cp == ' ' || cp == '\t') && out.len > 0 && out.data[out.len - 1] == ' ') {
+                continue;
+            }
+            volly_str_append_utf8(&out, cp);
+        }
+    }
+
+    char *res = volly_str_take(&out);
+    volly_str_trim_inplace(res);
+    /* Clean leading comma left if a sentence started with "Um, ..." */
+    while (res[0] == ',' || res[0] == ' ') {
+        memmove(res, res + 1, strlen(res));
+    }
+    /* Re-capitalize first ASCII letter if stripping a leading "Um, " left lowercase start. */
+    if (res[0] >= 'a' && res[0] <= 'z' && (text[0] == 'U' || text[0] == 'u' || text[0] == 'E' || text[0] == 'H')) {
+        res[0] = (char)(res[0] - 'a' + 'A');
+    }
+    if (*res == '\0') {
+        free(res);
+        return NULL;
+    }
+    return res;
 }

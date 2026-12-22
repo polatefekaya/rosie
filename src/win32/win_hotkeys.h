@@ -1,0 +1,40 @@
+/* Global low-level Windows keyboard hotkeys (WH_KEYBOARD_LL) matching Linux Volly ergonomics. */
+#ifndef VOLLY_WIN_HOTKEYS_H
+#define VOLLY_WIN_HOTKEYS_H
+
+#include <stdbool.h>
+#include <windows.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Posted to the main Volly message window (wParam = VollyWinHotkeyAction). */
+#define WM_VOLLY_HOTKEY (WM_APP + 101)
+
+typedef enum {
+    VOLLY_HK_TOGGLE_RECORD = 1, /* Right Ctrl + Right Alt */
+    VOLLY_HK_PAUSE_TOGGLE  = 2, /* Double-tap Right Ctrl while recording */
+    VOLLY_HK_SWITCH_LANG   = 3, /* Right Ctrl + Right Alt + Right Shift (when idle) */
+    VOLLY_HK_SUBMIT_ENTER  = 4, /* Enter while recording -> stop + paste + Enter */
+    VOLLY_HK_CANCEL        = 5, /* Esc while recording -> cancel without pasting */
+    VOLLY_HK_VOICE_EDIT    = 6, /* Ctrl + Alt + E -> capture selection & Voice Edit */
+} VollyWinHotkeyAction;
+
+/* Install the global WH_KEYBOARD_LL hook. `target_hwnd` receives WM_VOLLY_HOTKEY messages. */
+bool volly_win_hotkeys_install(HWND target_hwnd, int double_tap_ms);
+
+/* Tell the hook whether recording is active (so Enter/Esc are only intercepted during recording). */
+void volly_win_hotkeys_set_recording(bool recording);
+
+/* Temporarily ignore injected SendInput events while pasting. */
+void volly_win_hotkeys_set_suppressed(bool suppressed);
+
+/* Uninstall the global hook on shutdown. */
+void volly_win_hotkeys_uninstall(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VOLLY_WIN_HOTKEYS_H */

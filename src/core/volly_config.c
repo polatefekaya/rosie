@@ -314,7 +314,10 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
     }
 
     if (volly_str_eq(section, "audio")) {
-        if (volly_str_eq(key, "noise_gate_db")) {
+        if (volly_str_eq(key, "device")) {
+            free(cfg->audio_device);
+            cfg->audio_device = unquote_string(val);
+        } else if (volly_str_eq(key, "noise_gate_db")) {
             cfg->audio_noise_gate_db = VOLLY_CLAMP(volly_parse_double_c(val), -70.0, -10.0);
         } else if (volly_str_eq(key, "ceiling_db")) {
             cfg->audio_ceiling_db = VOLLY_CLAMP(volly_parse_double_c(val), -24.0, 0.0);
@@ -453,6 +456,17 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
         }
     }
 
+    if (volly_str_eq(section, "game_mode")) {
+        if (volly_str_eq(key, "enabled")) {
+            cfg->game_mode_enabled = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "vram_pressure_pct")) {
+            cfg->game_mode_vram_pressure_pct = VOLLY_CLAMP((int)strtol(val, NULL, 10), 40, 98);
+        } else if (volly_str_eq(key, "processes")) {
+            volly_vec_reset(&cfg->game_mode_processes);
+            parse_string_array(val, &cfg->game_mode_processes, 64);
+        }
+    }
+
     if (volly_str_eq(section, "snippets")) {
         char *raw_key  = unquote_string(key);
         char *norm_key = normalize_trigger(raw_key);
@@ -478,6 +492,7 @@ void volly_config_clear(VollyConfig *cfg) {
     free(cfg->llm_model);          cfg->llm_model = NULL;
     free(cfg->llm_gguf_path);      cfg->llm_gguf_path = NULL;
     free(cfg->llm_mmproj_path);    cfg->llm_mmproj_path = NULL;
+    free(cfg->audio_device);       cfg->audio_device = NULL;
     free(cfg->asr_model);          cfg->asr_model = NULL;
     free(cfg->preview_model);      cfg->preview_model = NULL;
     free(cfg->preview_language);   cfg->preview_language = NULL;
@@ -486,6 +501,7 @@ void volly_config_clear(VollyConfig *cfg) {
     free(cfg->wake_model);         cfg->wake_model = NULL;
     volly_map_clear(&cfg->named_themes);
     volly_map_clear(&cfg->lang_themes);
+    volly_vec_clear(&cfg->game_mode_processes);
     volly_vec_clear(&cfg->vocabulary);
     volly_map_clear(&cfg->snippets);
 }
@@ -514,18 +530,29 @@ void volly_config_load(
         .llm_mmproj_path        = NULL,
         .llm_timeout_ms         = 15000,
         .llm_n_ctx              = 1536,
-        .llm_gpu_layers         = 99,
-        .llm_threads            = 0,
-        .llm_use_gpu            = true,
+        .llm_gpu_layers              = 99,
+        .llm_threads                 = 0,
+#ifdef _WIN32
+        .llm_idle_unload_secs        = 300,
+#else
+        .llm_idle_unload_secs        = 0,
+#endif
+        .llm_use_gpu                 = true,
         .llm_on_demand_loading  = false,
-        .llm_disable_thinking   = true,
-        .audio_noise_gate_db    = -32.0,
+        .llm_disable_thinking        = true,
+        .audio_device                = NULL,
+        .audio_noise_gate_db         = -32.0,
         .audio_ceiling_db       = -8.0,
         .audio_gain             = 1.0,
         .asr_model              = volly_strdup("large-v3-turbo"),
         .asr_max_duration_secs  = 600,
-        .asr_threads            = 0,
-        .asr_use_gpu            = true,
+        .asr_threads                 = 0,
+#ifdef _WIN32
+        .asr_idle_unload_secs        = 300,
+#else
+        .asr_idle_unload_secs        = 0,
+#endif
+        .asr_use_gpu                 = true,
         .asr_on_demand_loading  = false,
         .asr_restore_clipboard  = true,
         .preview_enabled        = true,
@@ -547,11 +574,18 @@ void volly_config_load(
         .auto_stop_silence_ms   = 3200,
         .auto_stop_max_wait_ms  = 8000,
         .auto_stop_on_toggle    = false,
-        .commands_enabled       = false,
-        .commands_trailing_send = true,
+        .commands_enabled            = false,
+        .commands_trailing_send      = true,
+#ifdef _WIN32
+        .game_mode_enabled           = true,
+#else
+        .game_mode_enabled           = false,
+#endif
+        .game_mode_vram_pressure_pct = 75,
     };
     volly_map_init(&cfg->named_themes, named_theme_free);
     volly_map_init(&cfg->lang_themes, free);
+    volly_vec_init(&cfg->game_mode_processes, free);
     volly_vec_init(&cfg->vocabulary, free);
     volly_map_init(&cfg->snippets, free);
 

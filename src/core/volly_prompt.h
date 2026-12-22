@@ -34,6 +34,12 @@ char *volly_llm_build_audio_raw_prompt(const VollyConfig *cfg, const char *lang)
  */
 char *volly_llm_sanitize_output(const char *content);
 
+/* Deterministic 0 ms safety net for VOLLY_CLEANUP_FAITHFUL: removes any stray standalone
+ * hesitation fillers ("um", "uh", "uhh", "umm", "erm", "hımm") that slipped past the LLM,
+ * cleaning up leftover double spaces or dangling commas. Caller frees with free().
+ */
+char *volly_llm_strip_fillers(const char *text);
+
 #ifdef __cplusplus
 }
 #endif

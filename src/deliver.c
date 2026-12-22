@@ -3,6 +3,7 @@
 
 #include "asr/asr.h"
 #include "compositor/compositor.h"
+#include "core/volly_prompt.h"
 #include "hallucination.h"
 #include "llm/llm.h"
 #include "voice_cmd.h"
@@ -296,7 +297,14 @@ char *vox_deliver_process_transcript_ex(
         vox_voice_cmd_clear(&post_cmd);
     }
 
-    char *result = g_strdup(final_text);
+    char *result = NULL;
+    if (!selection && cfg->cleanup_mode == VOLLY_CLEANUP_FAITHFUL && final_text && *final_text) {
+        char *scrubbed = volly_llm_strip_fillers(final_text);
+        result = scrubbed ? g_strdup(scrubbed) : g_strdup(final_text);
+        free(scrubbed);
+    } else {
+        result = g_strdup(final_text);
+    }
     vox_write_atomic(paths->last_text, result);
     vox_history_append(paths, cfg, result, hist_tag);
     g_unlink(paths->live_preview);
