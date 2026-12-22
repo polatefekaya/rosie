@@ -8,8 +8,8 @@ TARGET  := build/volly
 OBJDIR  := build/obj
 
 # Validate backend choices early with clear error messages
-ifeq ($(filter $(ASR_BACKEND),builtin voxtype stdin),)
-  $(error Unsupported ASR_BACKEND='$(ASR_BACKEND)'. Expected: builtin, voxtype, or stdin)
+ifeq ($(filter $(ASR_BACKEND),gemma4 builtin voxtype stdin),)
+  $(error Unsupported ASR_BACKEND='$(ASR_BACKEND)'. Expected: gemma4, builtin, voxtype, or stdin)
 endif
 ifeq ($(filter $(LLM_BACKEND),llamacpp openai none),)
   $(error Unsupported LLM_BACKEND='$(LLM_BACKEND)'. Expected: llamacpp, openai, or none)
@@ -17,31 +17,54 @@ endif
 ifeq ($(filter $(AUDIO_BACKEND),pipewire pulse none),)
   $(error Unsupported AUDIO_BACKEND='$(AUDIO_BACKEND)'. Expected: pipewire, pulse, or none)
 endif
-ifeq ($(filter $(PREVIEW_BACKEND),whispercpp none),)
-  $(error Unsupported PREVIEW_BACKEND='$(PREVIEW_BACKEND)'. Expected: whispercpp or none)
+ifeq ($(filter $(PREVIEW_BACKEND),gemma4 whispercpp none),)
+  $(error Unsupported PREVIEW_BACKEND='$(PREVIEW_BACKEND)'. Expected: gemma4, whispercpp, or none)
 endif
 ifeq ($(filter $(WAKE_BACKEND),openwakeword none),)
   $(error Unsupported WAKE_BACKEND='$(WAKE_BACKEND)'. Expected: openwakeword or none)
 endif
 
 # Package dependencies via pkg-config (only linked when the matching backend is enabled)
-PKGS := gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0
+PKGS         := gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0
+EXTRA_CFLAGS :=
+EXTRA_LIBS   :=
+
 ifeq ($(LLM_BACKEND),openai)
   PKGS += libcurl
 endif
+
+NEED_LLAMA := 0
+NEED_MTMD  := 0
 ifeq ($(LLM_BACKEND),llamacpp)
+  NEED_LLAMA := 1
+endif
+ifeq ($(ASR_BACKEND),gemma4)
+  NEED_LLAMA := 1
+  NEED_MTMD  := 1
+endif
+ifeq ($(PREVIEW_BACKEND),gemma4)
+  NEED_LLAMA := 1
+  NEED_MTMD  := 1
+endif
+ifeq ($(NEED_LLAMA),1)
   ifeq ($(shell pkg-config --exists llama && echo yes),yes)
     PKGS += llama ggml
   else
     EXTRA_LIBS += -lllama -lggml -lggml-base
   endif
 endif
+ifeq ($(NEED_MTMD),1)
+  EXTRA_CFLAGS += -DVOLLY_HAS_MTMD=1
+  EXTRA_LIBS   += -lmtmd
+endif
+
 ifeq ($(AUDIO_BACKEND),pipewire)
   PKGS += libpipewire-0.3
 endif
 ifeq ($(AUDIO_BACKEND),pulse)
   PKGS += libpulse-simple
 endif
+
 NEED_WHISPER := 0
 ifeq ($(ASR_BACKEND),builtin)
   NEED_WHISPER := 1
@@ -53,8 +76,6 @@ ifeq ($(NEED_WHISPER),1)
   PKGS += whisper
 endif
 
-EXTRA_CFLAGS :=
-EXTRA_LIBS   :=
 ifeq ($(WAKE_BACKEND),openwakeword)
   ifeq ($(shell pkg-config --exists libonnxruntime && echo yes),yes)
     PKGS += libonnxruntime
@@ -123,6 +144,9 @@ SRCS := $(CORE_SRCS) \
         src/wake/wake_$(WAKE_BACKEND).c
 ifeq ($(NEED_WHISPER),1)
   SRCS += src/core/volly_whisper_ctx.c
+endif
+ifeq ($(NEED_LLAMA),1)
+  SRCS += src/core/volly_gemma_ctx.c
 endif
 
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS))

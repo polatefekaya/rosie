@@ -134,6 +134,16 @@ static bool test_core_config_and_prompts(void) {
     ASSERT_TRUE(strstr(prompt, "Hyprland") != NULL);
     free(prompt);
 
+    char *aprompt = volly_llm_build_audio_dictation_prompt(&cfg, "tr", "terminal");
+    ASSERT_TRUE(strstr(aprompt, "Turkish") != NULL);
+    ASSERT_TRUE(strstr(aprompt, "V-o-l-l-y") != NULL);
+    ASSERT_TRUE(strstr(aprompt, "Hyprland") != NULL);
+    free(aprompt);
+
+    char *pprompt = volly_llm_build_audio_preview_prompt(&cfg, "en");
+    ASSERT_TRUE(strstr(pprompt, "English") != NULL);
+    free(pprompt);
+
     char *clean = volly_llm_sanitize_output("<think>reasoning</think>\n<transcript>Hello Volly.</transcript>");
     ASSERT_STR_EQ(clean, "Hello Volly.");
     free(clean);
@@ -157,13 +167,18 @@ static bool test_core_hallucination_and_voice_cmds(void) {
     cfg.commands_enabled = true;
     cfg.commands_trailing_send = true;
 
-    /* Trailing send cue even when Whisper appends phantom "Thank you." after silence! */
+    /* Trailing send cue even when repeated ("Send it. Send it.") or followed by Whisper "Thank you."! */
     VollyVoiceCmdResult r1 = volly_voice_cmd_match(&cfg, "Go on with phase 1, send it. Thank you.");
     ASSERT_EQ_INT(r1.kind, VOLLY_VCMD_SEND_TRAILING);
     ASSERT_STR_EQ(r1.stripped_text, "Go on with phase 1");
     volly_voice_cmd_clear(&r1);
 
-    /* Standalone send cue (including with spoken filler / Whisper "Thank you." phantom!) */
+    VollyVoiceCmdResult r1b = volly_voice_cmd_match(&cfg, "What about live preview? Send it. Send it.");
+    ASSERT_EQ_INT(r1b.kind, VOLLY_VCMD_SEND_TRAILING);
+    ASSERT_STR_EQ(r1b.stripped_text, "What about live preview?");
+    volly_voice_cmd_clear(&r1b);
+
+    /* Standalone send cue (including repeated "Send it. Send it." & spoken filler / Whisper phantom!) */
     VollyVoiceCmdResult r2 = volly_voice_cmd_match(&cfg, "Send it.");
     ASSERT_EQ_INT(r2.kind, VOLLY_VCMD_SEND_ONLY);
     volly_voice_cmd_clear(&r2);
@@ -171,6 +186,10 @@ static bool test_core_hallucination_and_voice_cmds(void) {
     VollyVoiceCmdResult r2b = volly_voice_cmd_match(&cfg, "Uh, send it. Thank you.");
     ASSERT_EQ_INT(r2b.kind, VOLLY_VCMD_SEND_ONLY);
     volly_voice_cmd_clear(&r2b);
+
+    VollyVoiceCmdResult r2c = volly_voice_cmd_match(&cfg, "Send it. Send it.");
+    ASSERT_EQ_INT(r2c.kind, VOLLY_VCMD_SEND_ONLY);
+    volly_voice_cmd_clear(&r2c);
 
     /* Normal sentence must never hijack */
     VollyVoiceCmdResult r3 = volly_voice_cmd_match(&cfg, "I will send it tomorrow.");

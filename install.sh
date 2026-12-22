@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Universal cross-distro installer for volly (native C17 Wayland HUD & companion).
+# Universal cross-distro installer for Volly (native C17 Wayland HUD & unified Gemma 4 Audio engine).
 # Usage:
 #   ./install.sh                  # check deps, build with build.conf, install & enable systemd unit
-#   ./install.sh --deps           # also install missing build/runtime packages via your distro's PM
-#   ./install.sh LLM_BACKEND=none # pass any Makefile / build.conf override straight through
+#   ./install.sh --deps           # also install missing build/runtime packages + pull gemma4:e4b if Ollama present
+#   ./install.sh --wake           # also install onnxruntime and set up wake-word ONNX models
+#   ./install.sh ASR_BACKEND=builtin PREVIEW_BACKEND=whispercpp  # optional Whisper fallback build
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,16 +22,42 @@ for arg in "$@"; do
             echo "Usage: ./install.sh [--deps] [--wake] [KEY=VALUE ...]"
             echo "  --deps       Automatically install missing build packages for your distro"
             echo "  --wake       Also ensure onnxruntime is installed and download wake-word ONNX models"
-            echo "  KEY=VALUE    Optional build.conf overrides (e.g. LLM_BACKEND=none ASR_BACKEND=stdin)"
+            echo "  KEY=VALUE    Optional build.conf overrides (e.g. ASR_BACKEND=builtin PREVIEW_BACKEND=whispercpp)"
             exit 0
             ;;
         *) MAKE_ARGS+=("$arg") ;;
     esac
 done
 
+get_make_override() {
+    local key="$1" def="$2"
+    for arg in "${MAKE_ARGS[@]}"; do
+        if [[ "$arg" == "${key}="* ]]; then
+            echo "${arg#*=}"
+            return
+        fi
+    done
+    echo "$def"
+}
+
+ASR_BE="$(get_make_override ASR_BACKEND gemma4)"
+LLM_BE="$(get_make_override LLM_BACKEND llamacpp)"
+AUDIO_BE="$(get_make_override AUDIO_BACKEND pipewire)"
+PREVIEW_BE="$(get_make_override PREVIEW_BACKEND gemma4)"
+
+NEED_LLAMA=0
+NEED_MTMD=0
+NEED_WHISPER=0
+[[ "$LLM_BE" == "llamacpp" || "$ASR_BE" == "gemma4" || "$PREVIEW_BE" == "gemma4" ]] && NEED_LLAMA=1
+[[ "$ASR_BE" == "gemma4" || "$PREVIEW_BE" == "gemma4" ]] && NEED_MTMD=1
+[[ "$ASR_BE" == "builtin" || "$PREVIEW_BE" == "whispercpp" ]] && NEED_WHISPER=1
+
 detect_distro_cmd() {
     if command -v pacman >/dev/null 2>&1; then
-        echo "sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell json-glib curl pipewire whisper-cpp llama-cpp ggml-vulkan onnxruntime-cpu wtype wl-clipboard"
+        local arch_pkgs="base-devel pkgconf gtk4 gtk4-layer-shell json-glib pipewire llama-cpp ggml-vulkan onnxruntime-cpu wtype wl-clipboard"
+        (( NEED_WHISPER == 1 )) && arch_pkgs="$arch_pkgs whisper-cpp"
+        [[ "$LLM_BE" == "openai" ]] && arch_pkgs="$arch_pkgs curl"
+        echo "sudo pacman -S --needed $arch_pkgs"
     elif command -v dnf >/dev/null 2>&1; then
         echo "sudo dnf install -y gcc make pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel json-glib-devel libcurl-devel pipewire-devel wtype wl-clipboard"
     elif command -v apt-get >/dev/null 2>&1; then
@@ -45,32 +72,29 @@ detect_distro_cmd() {
 check_deps() {
     local missing=()
     local pkgs=(gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0)
-    local want_llm="llamacpp"
-    if [[ " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=openai" ]]; then
-        want_llm="openai"
-    elif [[ " ${MAKE_ARGS[*]} " =~ "LLM_BACKEND=none" ]]; then
-        want_llm="none"
-    fi
-    if [[ "$want_llm" == "llamacpp" ]]; then
+
+    if (( NEED_LLAMA == 1 )); then
         if ! pkg-config --exists llama 2>/dev/null && [[ ! -f /usr/include/llama.h ]]; then
             missing+=(llama-cpp)
         fi
-    elif [[ "$want_llm" == "openai" ]]; then
+        if command -v pacman >/dev/null 2>&1 && [[ ! -f /usr/lib/ggml/libggml-vulkan.so ]]; then
+            missing+=(ggml-vulkan)
+        fi
+    fi
+    if (( NEED_MTMD == 1 )); then
+        if [[ ! -f /usr/include/mtmd.h ]] || [[ ! -e /usr/lib/libmtmd.so ]]; then
+            missing+=(llama-cpp/libmtmd)
+        fi
+    fi
+    if [[ "$LLM_BE" == "openai" ]]; then
         pkgs+=(libcurl)
     fi
-    if [[ " ${MAKE_ARGS[*]} " =~ "AUDIO_BACKEND=pulse" ]]; then
+    if [[ "$AUDIO_BE" == "pulse" ]]; then
         pkgs+=(libpulse-simple)
-    elif [[ ! " ${MAKE_ARGS[*]} " =~ "AUDIO_BACKEND=none" ]]; then
+    elif [[ "$AUDIO_BE" != "none" ]]; then
         pkgs+=(libpipewire-0.3)
     fi
-    local need_whisper=0
-    if [[ ! " ${MAKE_ARGS[*]} " =~ "PREVIEW_BACKEND=none" ]]; then
-        need_whisper=1
-    fi
-    if [[ ! " ${MAKE_ARGS[*]} " =~ "ASR_BACKEND=voxtype" ]] && [[ ! " ${MAKE_ARGS[*]} " =~ "ASR_BACKEND=stdin" ]]; then
-        need_whisper=1
-    fi
-    if (( need_whisper == 1 )); then
+    if (( NEED_WHISPER == 1 )); then
         pkgs+=(whisper)
         if command -v pacman >/dev/null 2>&1 && [[ ! -f /usr/lib/ggml/libggml-vulkan.so ]]; then
             missing+=(ggml-vulkan)
@@ -131,6 +155,14 @@ if (( SETUP_WAKE == 1 )); then
     "$BIN_DIR/volly" wake setup
 fi
 
+# Ensure unified Gemma 4 Audio model is available when --deps is passed (reuses local Ollama blobs)
+if (( NEED_MTMD == 1 )) && (( INSTALL_DEPS == 1 )) && command -v ollama >/dev/null 2>&1; then
+    if ! ollama list 2>/dev/null | grep -qE '^gemma4:(e4b|e2b)\b'; then
+        echo "Pulling unified Gemma 4 E4B Audio model via Ollama (one-time ~6.5 GB)..."
+        ollama pull gemma4:e4b
+    fi
+fi
+
 # Clean up legacy voxglow / Python prototype artifacts if upgrading
 rm -f \
     "$BIN_DIR/voxtype-postprocess" \
@@ -148,8 +180,11 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>
 fi
 
 echo ""
-echo "volly built and installed to $BIN_DIR/volly."
+echo "volly built and installed to $BIN_DIR/volly (ASR=${ASR_BE}, PREVIEW=${PREVIEW_BE}, LLM=${LLM_BE})."
 echo "Next steps:"
-echo "  volly init      # generate starter ~/.config/volly/config.toml (if missing)"
-echo "  volly doctor    # verify ASR, LLM, and Wayland tools"
-echo "  volly preview   # showcase the HUD live on screen"
+if (( NEED_MTMD == 1 )); then
+    echo "  ollama pull gemma4:e4b   # (or gemma4:e2b for 8 GB GPUs) if not already downloaded"
+fi
+echo "  volly init               # generate starter ~/.config/volly/config.toml (if missing)"
+echo "  volly doctor             # verify Gemma 4 Audio, LLM, and Wayland tools"
+echo "  volly preview            # showcase the HUD live on screen"

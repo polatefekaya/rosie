@@ -14,6 +14,21 @@ char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_pro
 /* Build the system prompt for Voice Edit (transform highlighted text). Caller frees with free(). */
 char *volly_llm_build_edit_prompt(const VollyConfig *cfg, const char *app_profile);
 
+/* Build the single-pass native audio dictation + cleanup system prompt (Gemma 4 Audio).
+ * `lang` is the active ISO-639-1 language code ("en", "tr", or NULL/"auto"). Caller frees with free().
+ */
+char *volly_llm_build_audio_dictation_prompt(
+    const VollyConfig *cfg,
+    const char        *lang,
+    const char        *app_profile
+);
+
+/* Build the minimal verbatim system prompt for real-time live caption preview (Gemma 4 Audio). */
+char *volly_llm_build_audio_preview_prompt(const VollyConfig *cfg, const char *lang);
+
+/* Build the raw verbatim transcription system prompt (used for Voice Edit spoken instructions). */
+char *volly_llm_build_audio_raw_prompt(const VollyConfig *cfg, const char *lang);
+
 /* Strip accidental <think>...</think>, <|thought|>...<|end_thought|>, or wrapping <transcript> tags.
  * Returns trimmed heap string (caller frees with free()), or NULL if empty.
  */

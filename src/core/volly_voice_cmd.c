@@ -302,13 +302,30 @@ VollyVoiceCmdResult volly_voice_cmd_match(const VollyConfig *cfg, const char *te
         }
     }
 
-    /* 4. Exact standalone send commands ("Hey Volly -> Send it" / "Gönder" presses Enter without pasting) */
+    /* 4. Exact standalone send commands ("Hey Volly -> Send it" / "Send it. Send it." / "Gönder") */
     static const char *const kStandaloneSend[] = {
         "send it", "send that", "send message", "volly send",
         "gönder", "gönder bunu", "mesajı gönder",
     };
     for (size_t i = 0; i < VOLLY_ARRAY_LEN(kStandaloneSend); i++) {
-        if (volly_str_eq(folded, kStandaloneSend[i])) {
+        const char *cue = kStandaloneSend[i];
+        size_t clen = strlen(cue);
+        if (volly_str_eq(folded, cue)) {
+            res.kind = VOLLY_VCMD_SEND_ONLY;
+            free(folded);
+            return res;
+        }
+        /* Also accept accidental double-sayings like "send it send it" or "gönder gönder". */
+        const char *rem = folded;
+        int reps = 0;
+        while (*rem) {
+            if (!volly_str_starts_with(rem, cue)) { reps = 0; break; }
+            rem += clen;
+            reps++;
+            if (*rem == ' ') rem++;
+            else if (*rem != '\0') { reps = 0; break; }
+        }
+        if (reps >= 2) {
             res.kind = VOLLY_VCMD_SEND_ONLY;
             free(folded);
             return res;
@@ -317,19 +334,31 @@ VollyVoiceCmdResult volly_voice_cmd_match(const VollyConfig *cfg, const char *te
 
     free(folded);
 
-    /* 5. Optional trailing send cues ("... send it" / "... volly send" / "... gönder bunu") */
+    /* 5. Optional trailing send cues ("... send it" / "... send it. send it." / "... gönder bunu") */
     if (cfg->commands_trailing_send) {
         static const char *const kTrailingSend[] = {
             "volly send", "send it", "send that", "gönder bunu", "mesajı gönder",
         };
-        for (size_t i = 0; i < VOLLY_ARRAY_LEN(kTrailingSend); i++) {
-            char *trimmed = strip_trailing_cue(text, kTrailingSend[i]);
-            if (trimmed) {
-                res.kind = VOLLY_VCMD_SEND_TRAILING;
-                res.stripped_text = trimmed;
-                return res;
+        char *cur = NULL;
+        bool matched_any = false;
+        for (int pass = 0; pass < 3; pass++) {
+            const char *src = cur ? cur : text;
+            char *trimmed = NULL;
+            for (size_t i = 0; i < VOLLY_ARRAY_LEN(kTrailingSend); i++) {
+                trimmed = strip_trailing_cue(src, kTrailingSend[i]);
+                if (trimmed) break;
             }
+            if (!trimmed) break;
+            free(cur);
+            cur = trimmed;
+            matched_any = true;
         }
+        if (matched_any && cur) {
+            res.kind = VOLLY_VCMD_SEND_TRAILING;
+            res.stripped_text = cur;
+            return res;
+        }
+        free(cur);
     }
 
     return res;

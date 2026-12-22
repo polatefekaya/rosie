@@ -144,10 +144,11 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
     return true;
 }
 
-char *vox_deliver_process_transcript(
+char *vox_deliver_process_transcript_ex(
     const VoxConfig *cfg,
     const VoxPaths  *paths,
     const char      *raw_transcript,
+    bool             already_cleaned,
     bool            *auto_submit_out
 ) {
     if (auto_submit_out) *auto_submit_out = false;
@@ -270,6 +271,8 @@ char *vox_deliver_process_transcript(
         if (snippet) {
             final_text = snippet;
             hist_tag = "snippet";
+        } else if (already_cleaned) {
+            final_text = full_input;
         } else {
             llm_out = vox_llm_backend()->cleanup(
                 cfg, full_input, wctx.profile, on_llm_stream_token, (void *)paths
@@ -303,4 +306,13 @@ char *vox_deliver_process_transcript(
     if (auto_submit_out) *auto_submit_out = submit_armed;
     vox_compositor_clear(&wctx);
     return result;
+}
+
+char *vox_deliver_process_transcript(
+    const VoxConfig *cfg,
+    const VoxPaths  *paths,
+    const char      *raw_transcript,
+    bool            *auto_submit_out
+) {
+    return vox_deliver_process_transcript_ex(cfg, paths, raw_transcript, false, auto_submit_out);
 }

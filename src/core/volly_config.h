@@ -80,6 +80,7 @@ typedef struct {
     char               *llm_url;
     char               *llm_model;
     char               *llm_gguf_path;        /* optional explicit .gguf path for LLM_BACKEND=llamacpp */
+    char               *llm_mmproj_path;      /* optional explicit audio mmproj path for Gemma 4 audio */
     int                 llm_timeout_ms;
     int                 llm_n_ctx;            /* context window for built-in llama.cpp (default 1536) */
     int                 llm_gpu_layers;       /* GPU layers for built-in llama.cpp (default 99 = all) */

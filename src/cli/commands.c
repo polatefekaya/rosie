@@ -676,8 +676,11 @@ int vox_cmd_doctor(const char *config_path) {
            g_file_test(cfg_file, G_FILE_TEST_EXISTS) ? "loaded" : "using defaults");
     printf("  HUD layout     : position=%s | palette=%s | intensity=%.2f\n",
            vox_position_name(cfg.position), vox_palette_name(cfg.palette), cfg.glow_intensity);
+    const char *asr_model_disp = (g_strcmp0(vox_asr_backend()->name, "gemma4") == 0)
+        ? (cfg.llm_model ? cfg.llm_model : "gemma4:e4b")
+        : (cfg.asr_model ? cfg.asr_model : "large-v3-turbo");
     printf("  ASR config     : model=%s | gpu=%s | on_demand=%s | max=%ds | restore_clip=%s\n",
-           cfg.asr_model ? cfg.asr_model : "large-v3-turbo",
+           asr_model_disp,
            cfg.asr_use_gpu ? "on" : "off",
            cfg.asr_on_demand_loading ? "on" : "off",
            cfg.asr_max_duration_secs,

@@ -282,6 +282,9 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
         } else if (volly_str_eq(key, "gguf_path")) {
             free(cfg->llm_gguf_path);
             cfg->llm_gguf_path = unquote_string(val);
+        } else if (volly_str_eq(key, "mmproj_path")) {
+            free(cfg->llm_mmproj_path);
+            cfg->llm_mmproj_path = unquote_string(val);
         } else if (volly_str_eq(key, "cleanup_mode")) {
             char *s = unquote_string(val);
             volly_cleanup_mode_parse(s, &cfg->cleanup_mode);
@@ -474,6 +477,7 @@ void volly_config_clear(VollyConfig *cfg) {
     free(cfg->llm_url);            cfg->llm_url = NULL;
     free(cfg->llm_model);          cfg->llm_model = NULL;
     free(cfg->llm_gguf_path);      cfg->llm_gguf_path = NULL;
+    free(cfg->llm_mmproj_path);    cfg->llm_mmproj_path = NULL;
     free(cfg->asr_model);          cfg->asr_model = NULL;
     free(cfg->preview_model);      cfg->preview_model = NULL;
     free(cfg->preview_language);   cfg->preview_language = NULL;
@@ -507,6 +511,7 @@ void volly_config_load(
         .llm_url                = volly_strdup(VOLLY_DEFAULT_LLM_URL),
         .llm_model              = volly_strdup(VOLLY_DEFAULT_LLM_MODEL),
         .llm_gguf_path          = NULL,
+        .llm_mmproj_path        = NULL,
         .llm_timeout_ms         = 15000,
         .llm_n_ctx              = 1536,
         .llm_gpu_layers         = 99,
@@ -622,6 +627,12 @@ void volly_config_load(
     if (env_gguf && *env_gguf) {
         free(cfg->llm_gguf_path);
         cfg->llm_gguf_path = volly_strdup(env_gguf);
+    }
+
+    const char *env_mmproj = volly_env("VOLLY_LLM_MMPROJ");
+    if (env_mmproj && *env_mmproj) {
+        free(cfg->llm_mmproj_path);
+        cfg->llm_mmproj_path = volly_strdup(env_mmproj);
     }
 
     const char *env_dt = volly_env("VOLLY_DOUBLE_TAP_MS");

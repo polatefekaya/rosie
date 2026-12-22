@@ -25,6 +25,18 @@ char *vox_deliver_process_transcript(
     bool            *auto_submit_out
 );
 
+/* Same pipeline as vox_deliver_process_transcript(), with `already_cleaned` flag for
+ * single-pass multimodal ASR engines (e.g. Gemma 4 Audio) that already cleaned the dictation
+ * directly from audio — still runs pause buffering, voice commands, snippets, Voice Edit, and history!
+ */
+char *vox_deliver_process_transcript_ex(
+    const VoxConfig *cfg,
+    const VoxPaths  *paths,
+    const char      *transcript,
+    bool             already_cleaned,
+    bool            *auto_submit_out
+);
+
 /* Copy `text` to Wayland clipboard (wl-copy), paste into focused window (wtype Ctrl+V or
  * Ctrl+Shift+V for terminals), optionally press Return (`auto_submit`), and optionally save &
  * restore the user's previous clipboard contents (`restore_clipboard`).
