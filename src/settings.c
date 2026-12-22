@@ -196,8 +196,8 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_VOICE_CMDS,       "Voice Cmds",   "Enable spoken 'cancel dictation' and language commands",      OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_TRAILING_SEND,    "Trailing Send","Say 'send it' at the end to paste and press Enter",           OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_RESTORE_CLIP,     "Restore Clip", "Preserve your previous clipboard contents after pasting",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_HIST_RAM,         "RAM History",  "Number of recent dictations kept in fast memory",             OPT_SLIDER,  10.0,  200.0,  10.0, false },
-            { OID_HIST_DISK,        "Disk History", "Persist recent dictations across reboots for Ctrl+Alt+H",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_HIST_RAM,         "RAM History",  "Number of recent dictations kept in fast memory",             OPT_CHOICE,   0.0,    7.0,   1.0, false },
+            { OID_HIST_DISK,        "Disk History", "Persist recent dictations across reboots for Ctrl+Alt+H",     OPT_CHOICE,   0.0,    7.0,   1.0, false },
         },
     },
 };
@@ -215,6 +215,10 @@ static const char *const kIdleLabels[]    = { "Never", "1 min", "3 min", "5 min"
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
 static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B · CPU" };
+static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
+static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
+static const int         kDiskVals[]      = { 0, 50, 100, 250, 500, 1000, 5000, 50000 };
+static const char *const kDiskLabels[]    = { "Off", "50", "100", "250", "500", "1000", "5000", "50k" };
 
 typedef struct {
     char            *config_path;
@@ -259,11 +263,13 @@ typedef struct {
     double           anim_time;
     VoxSpring        enter_spring;
     VoxSpring        cat_glow[SET_CAT_COUNT]; /* per-category in-place fade-in/out (NO X-axis jumping!) */
+    VoxSpring        cat_lens;                /* macOS Dock-style smooth magnification & neighbor push wave */
     VoxSpring        cat_swap_spring;         /* 0..1 smooth cross-glide + blur when switching categories */
     VoxSpring        focus_spring;            /* 0 = bottom rail focused, 1 = upper options focused */
     VoxSpring        opt_spring;
-    VoxSpring        edit_spring;   /* 0 = Browse rail, 1 = Morphed live adjuster inside pill! */
-    VoxSpring        pill_w_spring; /* silky even-pixel pill width morph */
+    VoxSpring        edit_spring;             /* 0 = Browse rail, 1 = Morphed live adjuster inside pill! */
+    VoxSpring        pill_w_spring;           /* silky even-pixel pill width morph */
+    VoxSpring        pill_kick;               /* tactile elastic micro-stretch impulse on step */
     VoxSpring        choice_spring;
     VoxSpring        meter_spring;
 
@@ -354,6 +360,8 @@ static int opt_choice_count(OptId id) {
         case OID_SECONDARY_LANG:  return 10;
         case OID_PRIMARY_THEME:   return 5;
         case OID_SECONDARY_THEME: return 5;
+        case OID_HIST_RAM:        return 8;
+        case OID_HIST_DISK:       return 8;
         default:                  return 2;
     }
 }
@@ -370,6 +378,8 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_SECONDARY_LANG:  return kLangLabels[CLAMP(idx, 0, 9)];
         case OID_PRIMARY_THEME:   return kThemeLabels[CLAMP(idx, 0, 4)];
         case OID_SECONDARY_THEME: return kThemeLabels[CLAMP(idx, 0, 4)];
+        case OID_HIST_RAM:        return kRamLabels[CLAMP(idx, 0, 7)];
+        case OID_HIST_DISK:       return kDiskLabels[CLAMP(idx, 0, 7)];
         default:                  return idx ? "On" : "Off";
     }
 }
@@ -417,8 +427,21 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_VOICE_CMDS:       return c->commands_enabled ? 1.0 : 0.0;
         case OID_TRAILING_SEND:    return c->commands_trailing_send ? 1.0 : 0.0;
         case OID_RESTORE_CLIP:     return c->asr_restore_clipboard ? 1.0 : 0.0;
-        case OID_HIST_RAM:         return (double)c->history_ram_limit;
-        case OID_HIST_DISK:        return c->history_disk_enabled ? 1.0 : 0.0;
+        case OID_HIST_RAM: {
+            int best = 0;
+            for (int i = 0; i < 8; i++) {
+                if (abs(kRamVals[i] - c->history_ram_limit) < abs(kRamVals[best] - c->history_ram_limit)) best = i;
+            }
+            return (double)best;
+        }
+        case OID_HIST_DISK: {
+            if (!c->history_disk_enabled || c->history_disk_limit <= 0) return 0.0;
+            int best = 1;
+            for (int i = 1; i < 8; i++) {
+                if (abs(kDiskVals[i] - c->history_disk_limit) < abs(kDiskVals[best] - c->history_disk_limit)) best = i;
+            }
+            return (double)best;
+        }
     }
     return 0.0;
 }
@@ -645,15 +668,27 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->cfg.asr_restore_clipboard = (raw_val > 0.5);
             volly_config_write_key(p, "asr", "restore_clipboard", s->cfg.asr_restore_clipboard ? "true" : "false");
             break;
-        case OID_HIST_RAM:
-            s->cfg.history_ram_limit = CLAMP((int)lrint(raw_val), 10, 200);
+        case OID_HIST_RAM: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 7);
+            s->cfg.history_ram_limit = kRamVals[idx];
             snprintf(tval, sizeof(tval), "%d", s->cfg.history_ram_limit);
             volly_config_write_key(p, "history", "ram_limit", tval);
             break;
-        case OID_HIST_DISK:
-            s->cfg.history_disk_enabled = (raw_val > 0.5);
-            volly_config_write_key(p, "history", "disk_enabled", s->cfg.history_disk_enabled ? "true" : "false");
+        }
+        case OID_HIST_DISK: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 7);
+            if (idx == 0) {
+                s->cfg.history_disk_enabled = false;
+                volly_config_write_key(p, "history", "disk_enabled", "false");
+            } else {
+                s->cfg.history_disk_enabled = true;
+                s->cfg.history_disk_limit   = kDiskVals[idx];
+                volly_config_write_key(p, "history", "disk_enabled", "true");
+                snprintf(tval, sizeof(tval), "%d", s->cfg.history_disk_limit);
+                volly_config_write_key(p, "history", "disk_limit", tval);
+            }
             break;
+        }
     }
 
     char vdisp[48];
@@ -1068,40 +1103,57 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
     double rail_hi = 1.0 - 0.30 * foc;
     bool foc_moving = fabs(s->focus_spring.velocity) > 0.02;
 
-    /* 1. BROWSE RAIL: Miniature bezel-welded bottom-edge glow clipped inside the pill capsule!
-     * Mirrors Volly's signature outer screen-edge glow, blooming smoothly in place under the active item.
+    /* 1. BROWSE RAIL: macOS Dock-style magnification & outward neighbor wave +
+     * miniature clipped bottom-edge glow blooming smoothly in place under the active item!
      */
     if (br > 0.01) {
-        double slot_w = (double)width / (double)SET_CAT_COUNT;
+        double pad_x  = 16.0;
+        double span_w = (double)width - pad_x * 2.0;
+        double slot_w = span_w / (double)SET_CAT_COUNT;
+        double lens   = s->cat_lens.value;
+        bool lens_mov = fabs(s->cat_lens.velocity) > 0.02 || fabs((double)s->cat_idx - lens) > 0.002;
+        double dock_k = 1.0 - 0.35 * foc; /* stronger Dock magnification when rail has focus */
+
+        /* Compute Dock-displaced X center for each category slot */
+        double slot_cx[SET_CAT_COUNT];
+        for (int i = 0; i < SET_CAT_COUNT; i++) {
+            double base_cx = pad_x + ((double)i + 0.5) * slot_w;
+            double delta   = (double)i - lens;
+            double push    = (delta == 0.0) ? 0.0
+                           : ((delta > 0.0 ? 1.0 : -1.0) * 12.0 * dock_k * fabs(delta) * exp(-delta * delta * 0.90));
+            slot_cx[i] = base_cx + push;
+        }
 
         cairo_save(cr);
         draw_rounded_rect(cr, 0.0, 0.0, (double)width, (double)height, (double)height * 0.5);
         cairo_clip(cr);
 
         for (int i = 0; i < SET_CAT_COUNT; i++) {
-            double cx = ((double)i + 0.5) * slot_w;
             double gw = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
             if (gw <= 0.01) continue;
 
-            /* Clipped half-ellipse rising softly from y = height (exact echo of outer edge glow!) */
+            /* Clipped half-ellipse rising softly from y = height (in-place bloom, zero X-jumping!) */
             double ga = gw * rail_hi * br * ep;
-            paint_soft_aura(s, cr, cx, (double)height + 2.0, 46.0, 26.0, cols[0], ga * 0.95);
-            paint_soft_aura(s, cr, cx, (double)height + 2.0, 28.0, 15.0, ac,      ga * 1.05);
+            paint_soft_aura(s, cr, slot_cx[i], (double)height + 2.0, 46.0 + 6.0 * dock_k, 26.0, cols[0], ga * 0.95);
+            paint_soft_aura(s, cr, slot_cx[i], (double)height + 2.0, 28.0 + 4.0 * dock_k, 15.0, ac,      ga * 1.05);
         }
         cairo_restore(cr);
 
         for (int i = 0; i < SET_CAT_COUNT; i++) {
-            double cx = ((double)i + 0.5) * slot_w;
-            double gw = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
+            double gw    = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
+            double delta = (double)i - lens;
+            double mag   = exp(-delta * delta * 1.45);
             bool g_moving = fabs(s->cat_glow[i].velocity) > 0.02;
 
-            double sc = 0.90 + 0.10 * gw;
+            /* macOS Dock magnification: selected blooms smoothly up to 1.18x, neighbors subtly lift! */
+            double sc = 0.86 + (0.20 + 0.12 * dock_k) * mag;
             double a  = (0.38 + 0.62 * gw) * rail_hi * br * ep;
             double tr = 0.88 + 0.12 * gw;
             double tg = 0.91 + 0.09 * gw;
             double tb = 0.95 + 0.05 * gw;
-            draw_text_smooth(s, cr, kCategories[i].name, cx, cy, 0, 12, 600, sc,
-                             tr, tg, tb, a, false, g_moving || ed_moving || foc_moving);
+            draw_text_smooth(s, cr, kCategories[i].name, slot_cx[i], cy - 1.5 * mag * dock_k,
+                             0, 12, 600, sc, tr, tg, tb, a, false,
+                             g_moving || lens_mov || ed_moving || foc_moving);
         }
     }
 
@@ -1570,6 +1622,14 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
             vox_spring_reset(&s->cat_glow[i], tg);
         }
     }
+    vox_spring_step(&s->cat_lens, (double)s->cat_idx, dt);
+    if (fabs((double)s->cat_idx - s->cat_lens.value) < 0.002 && fabs(s->cat_lens.velocity) < 0.02) {
+        vox_spring_reset(&s->cat_lens, (double)s->cat_idx);
+    }
+    vox_spring_step(&s->pill_kick, 0.0, dt);
+    if (fabs(s->pill_kick.value) < 0.15 && fabs(s->pill_kick.velocity) < 1.5) {
+        vox_spring_reset(&s->pill_kick, 0.0);
+    }
     vox_spring_step(&s->cat_swap_spring, 1.0, dt);
     if (fabs(1.0 - s->cat_swap_spring.value) < 0.003 && fabs(s->cat_swap_spring.velocity) < 0.02) {
         vox_spring_reset(&s->cat_swap_spring, 1.0);
@@ -1608,7 +1668,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         vox_spring_step(&s->meter_spring, 0.0, dt);
     }
 
-    int req_w = (((int)lrint(s->pill_w_spring.value)) / 2) * 2;
+    int req_w = (((int)lrint(s->pill_w_spring.value + s->pill_kick.value)) / 2) * 2;
     if (req_w < 220) req_w = 220;
     if (req_w != s->last_pill_req_w) {
         s->last_pill_req_w = req_w;
@@ -1695,6 +1755,7 @@ static void settings_switch_category(SettingsApp *s, int next_idx, int dir) {
     s->prev_opt_val = s->opt_spring.value;
     s->cat_swap_dir = (dir >= 0) ? +1 : -1;
     s->cat_idx      = next_idx;
+    s->pill_kick.velocity += 220.0; /* subtle macOS Dock organic stretch breath on category step! */
     vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
     vox_spring_reset(&s->cat_swap_spring, 0.0);
 }
@@ -1991,11 +2052,13 @@ int vox_settings_run(const char *config_path) {
     for (int i = 0; i < SET_CAT_COUNT; i++) {
         vox_spring_init(&s.cat_glow[i], (i == s.cat_idx) ? 1.0 : 0.0, 240.0, 31.0);
     }
+    vox_spring_init(&s.cat_lens,        (double)s.cat_idx, 260.0, 26.0);
     vox_spring_init(&s.cat_swap_spring, 1.0, 290.0, 35.0);
     vox_spring_init(&s.focus_spring,    1.0, 260.0, 33.0);
-    vox_spring_init(&s.opt_spring,    0.0, 260.0, 33.0);
-    vox_spring_init(&s.edit_spring,   0.0, 250.0, 32.0);
-    vox_spring_init(&s.pill_w_spring, SET_PILL_BROWSE_W, 240.0, 32.0);
+    vox_spring_init(&s.opt_spring,      0.0, 260.0, 33.0);
+    vox_spring_init(&s.edit_spring,     0.0, 250.0, 32.0);
+    vox_spring_init(&s.pill_w_spring,   SET_PILL_BROWSE_W, 240.0, 32.0);
+    vox_spring_init(&s.pill_kick,       0.0, 300.0, 22.0);
     vox_spring_init(&s.choice_spring, 0.0, 260.0, 33.0);
     vox_spring_init(&s.meter_spring,  0.0, 320.0, 28.0);
     atomic_store(&s.mic_db_milli, -7000);
