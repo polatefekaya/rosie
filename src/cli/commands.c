@@ -7,6 +7,7 @@
 #include "config.h"
 #include "core/volly_codec.h"
 #include "core/volly_hw.h"
+#include "core/volly_qr.h"
 #include "core/volly_remote.h"
 #include "core/volly_tls.h"
 #include "deliver.h"
@@ -948,20 +949,23 @@ int vox_cmd_pair(const char *config_path, const char *action, const char *arg) {
     volly_net_local_ipv4(ip, sizeof(ip));
     int port = cfg.server_port > 0 ? cfg.server_port : 7878;
     char uri[512];
-    snprintf(uri, sizeof(uri), "volly://%s:%d?t=%s&fp=%s", ip, port, tok, fp);
+    volly_remote_build_pair_uri(ip, port, tok, fp, uri, sizeof(uri));
 
     printf("Volly TLS 1.3 Server Pairing\n");
     printf("============================\n");
     printf("  Endpoint    : wss://%s:%d/v1\n", ip, port);
     printf("  SHA-256 Pin : %.16s:%.16s:%.16s:%.16s\n", fp, fp + 16, fp + 32, fp + 48);
     printf("  Pair URI    : %s\n\n", uri);
-    printf("Connect another Linux/Windows desktop:\n");
+    printf("Connect another desktop (or paste in Quick Settings -> Network -> Connect Remote):\n");
     printf("  volly pair connect \"%s\"\n\n", uri);
 
-    g_autofree char *qrenc = g_find_program_in_path("qrencode");
-    if (qrenc) {
-        char *argv[] = { qrenc, "-t", "ANSIUTF8", "-m", "2", uri, NULL };
-        g_spawn_sync(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL, NULL, NULL);
+    VollyQr qr;
+    if (volly_qr_encode_str(uri, &qr)) {
+        char *art = volly_qr_render_utf8(&qr, 2);
+        if (art) {
+            fputs(art, stdout);
+            free(art);
+        }
     }
 
     vox_config_clear(&cfg);

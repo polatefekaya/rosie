@@ -643,6 +643,23 @@ void volly_remote_get_status(const VollyRemoteClient *cli, VollyRemoteStatus *ou
     volly_mutex_unlock(&m->mu);
 }
 
+bool volly_remote_build_pair_uri(
+    const char *host,
+    int         port,
+    const char *token,
+    const char *pin,
+    char       *uri_out,
+    size_t      uri_cap
+) {
+    if (!host || !*host || port <= 0 || port > 65535 || !token || !*token || !uri_out || uri_cap < 32) {
+        return false;
+    }
+    int n = (pin && *pin)
+        ? snprintf(uri_out, uri_cap, "volly://%s:%d?t=%s&fp=%s", host, port, token, pin)
+        : snprintf(uri_out, uri_cap, "volly://%s:%d?t=%s", host, port, token);
+    return n > 0 && (size_t)n < uri_cap;
+}
+
 bool volly_remote_parse_pair_uri(
     const char *uri,
     char       *host_out,
@@ -653,8 +670,21 @@ bool volly_remote_parse_pair_uri(
     char       *pin_out,
     size_t      pin_cap
 ) {
-    if (!uri || !volly_str_starts_with(uri, "volly://")) return false;
-    const char *p = uri + 8;
+    if (!uri) return false;
+    /* Trim leading/trailing whitespace & optional surrounding quotes (common when copying from terminal!) */
+    while (*uri == ' ' || *uri == '\t' || *uri == '\r' || *uri == '\n' || *uri == '"' || *uri == '\'') uri++;
+    if (!volly_str_starts_with(uri, "volly://")) return false;
+
+    char clean[512];
+    volly_strlcpy(clean, uri, sizeof(clean));
+    size_t clen = strlen(clean);
+    while (clen > 0 && (clean[clen - 1] == ' ' || clean[clen - 1] == '\t' ||
+                        clean[clen - 1] == '\r' || clean[clen - 1] == '\n' ||
+                        clean[clen - 1] == '"' || clean[clen - 1] == '\'')) {
+        clean[--clen] = '\0';
+    }
+
+    const char *p = clean + 8;
     const char *q = strchr(p, '?');
     if (!q || q == p) return false;
 
@@ -670,8 +700,10 @@ bool volly_remote_parse_pair_uri(
 
     int port = 7878;
     if (colon && colon + 1 < q) {
-        port = (int)strtol(colon + 1, NULL, 10);
-        if (port <= 0 || port > 65535) return false;
+        char *endp = NULL;
+        long pv = strtol(colon + 1, &endp, 10);
+        if (endp != q || pv <= 0 || pv > 65535) return false;
+        port = (int)pv;
     }
     if (port_out) *port_out = port;
 
@@ -698,4 +730,132 @@ bool volly_remote_parse_pair_uri(
         cur = amp + 1;
     }
     return host_out[0] != '\0' && (!token_out || token_out[0] != '\0');
+}
+
+bool volly_remote_probe(
+    const VollyRemoteParams *params,
+    int                      timeout_ms,
+    VollyRemoteProbeResult  *out
+) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!params || !params->host[0] || params->port <= 0) {
+        volly_strlcpy(out->error, "Remote host not configured", sizeof(out->error));
+        return false;
+    }
+    if (!volly_tls_available() || !volly_net_init()) {
+        volly_strlcpy(out->error, "TLS 1.3 not available", sizeof(out->error));
+        return false;
+    }
+    if (timeout_ms <= 0) timeout_ms = 2500;
+    int64_t deadline = volly_time_monotonic_us() + (int64_t)timeout_ms * 1000;
+
+    VollyTlsClientCtx *tctx = volly_tls_client_ctx_create();
+    if (!tctx) {
+        volly_strlcpy(out->error, "TLS context init failed", sizeof(out->error));
+        return false;
+    }
+
+    VollySocket fd = volly_sock_connect(params->host, params->port, timeout_ms);
+    if (fd == VOLLY_INVALID_SOCKET) {
+        snprintf(out->error, sizeof(out->error), "Cannot reach %.80s:%d", params->host, params->port);
+        volly_tls_client_ctx_destroy(tctx);
+        return false;
+    }
+
+    VollyTlsConn *conn = volly_tls_connect_new(tctx, fd, params->host, params->cert_pin);
+    if (!conn) {
+        volly_strlcpy(out->error, "TLS connection alloc failed", sizeof(out->error));
+        volly_tls_client_ctx_destroy(tctx);
+        return false;
+    }
+
+    int rem_ms = (int)((deadline - volly_time_monotonic_us()) / 1000);
+    if (rem_ms < 200) rem_ms = 200;
+    int hs = volly_tls_handshake_blocking(conn, rem_ms);
+    if (hs != VOLLY_TLS_OK) {
+        volly_strlcpy(out->error,
+                      (hs == VOLLY_TLS_PIN_FAIL) ? "Cert pin mismatch (blocked)" : "TLS 1.3 handshake failed",
+                      sizeof(out->error));
+        volly_tls_close(conn);
+        volly_tls_client_ctx_destroy(tctx);
+        return false;
+    }
+    volly_strlcpy(out->tls_version, volly_tls_conn_version(conn), sizeof(out->tls_version));
+
+    VollyWsReader rx;
+    volly_ws_reader_init(&rx, false);
+    rem_ms = (int)((deadline - volly_time_monotonic_us()) / 1000);
+    if (rem_ms < 200) rem_ms = 200;
+    if (!volly_ws_client_handshake(conn, params->host, params->port, "/v1", &rx, rem_ms)) {
+        volly_strlcpy(out->error, "WebSocket upgrade failed", sizeof(out->error));
+        volly_ws_reader_clear(&rx);
+        volly_tls_close(conn);
+        volly_tls_client_ctx_destroy(tctx);
+        return false;
+    }
+
+    VwpBuf frame;
+    vwp_buf_init(&frame, 256);
+    bool sent_auth = vwp_encode_auth(&frame, 1, params->token,
+                                     params->device_name[0] ? params->device_name : "volly-probe") &&
+                     volly_ws_send_frame(conn, VOLLY_WS_OP_BINARY, true, frame.data, frame.len, 1500);
+    int64_t ping_t0 = volly_time_monotonic_us();
+    bool sent_ping = sent_auth &&
+                     vwp_encode_ping(&frame, 2, ping_t0) &&
+                     volly_ws_send_frame(conn, VOLLY_WS_OP_BINARY, true, frame.data, frame.len, 1500);
+    vwp_buf_clear(&frame);
+
+    bool got_hello = false, got_pong = false;
+    while (sent_ping && (!got_hello || !got_pong) && volly_time_monotonic_us() < deadline) {
+        int wait_ms = (int)((deadline - volly_time_monotonic_us()) / 1000);
+        if (wait_ms <= 0) break;
+        if (!volly_tls_has_pending(conn) &&
+            !volly_sock_wait_io(volly_tls_fd(conn), true, false, wait_ms > 50 ? 50 : wait_ms)) {
+            continue;
+        }
+        VollyWsEvent ev = volly_ws_poll_read(conn, &rx);
+        if (ev == VOLLY_WS_MSG_NONE) continue;
+        if (ev == VOLLY_WS_MSG_CLOSE || ev == VOLLY_WS_MSG_ERR) break;
+        if (ev != VOLLY_WS_MSG_BINARY) continue;
+
+        VwpHeader hdr;
+        if (!vwp_decode_header(rx.msg_buf, rx.msg_len, &hdr)) continue;
+        const uint8_t *pl = rx.msg_buf + VWP_HDR_SIZE;
+        size_t         pn = rx.msg_len - VWP_HDR_SIZE;
+
+        if (hdr.type == VWP_MSG_HELLO) {
+            VwpHelloMsg hm;
+            if (vwp_decode_hello(pl, pn, &hm)) {
+                if (hm.status != VWP_AUTH_OK) {
+                    volly_strlcpy(out->error,
+                                  (hm.status == VWP_AUTH_BAD_TOKEN) ? "Auth rejected (bad token)" : "Server rejected",
+                                  sizeof(out->error));
+                    break;
+                }
+                out->negotiated_codec = volly_codec_negotiate(params->codec_pref, params->host, hm.caps);
+                volly_strlcpy(out->server_model, hm.model, sizeof(out->server_model));
+                volly_strlcpy(out->server_lang, hm.active_lang, sizeof(out->server_lang));
+                got_hello = true;
+            }
+        } else if (hdr.type == VWP_MSG_PONG) {
+            VwpPingPongMsg pm;
+            if (vwp_decode_pong(pl, pn, &pm)) {
+                int64_t dt_us = volly_time_monotonic_us() - pm.client_us;
+                if (dt_us >= 0) out->rtt_ms = (double)dt_us / 1000.0;
+                got_pong = true;
+            }
+        }
+    }
+
+    if (got_hello) {
+        out->ok = true;
+    } else if (!out->error[0]) {
+        volly_strlcpy(out->error, "Timed out waiting for server", sizeof(out->error));
+    }
+
+    volly_ws_reader_clear(&rx);
+    volly_tls_close(conn);
+    volly_tls_client_ctx_destroy(tctx);
+    return out->ok;
 }

@@ -12,6 +12,7 @@
 
 #include "win_settings.h"
 #include "win_audio.h"
+#include "win_deliver.h"
 #include "win_gpu.h"
 
 #include "core/volly_base.h"
@@ -19,6 +20,8 @@
 #include "core/volly_glow.h"
 #include "core/volly_hw.h"
 #include "core/volly_physics.h"
+#include "core/volly_qr.h"
+#include "core/volly_remote.h"
 #include "core/volly_tls.h"
 
 #include <math.h>
@@ -61,7 +64,7 @@ typedef enum {
     WOID_PRIMARY_LANG, WOID_SECONDARY_LANG, WOID_PRIMARY_THEME, WOID_SECONDARY_THEME,
     WOID_WAKE_ENABLED, WOID_WAKE_THRESHOLD, WOID_WAKE_VERIFY, WOID_WAKE_COOLDOWN, WOID_AUTO_STOP, WOID_SILENCE_MS, WOID_MAX_WAIT_MS, WOID_AUTO_STOP_TOGGLE,
     WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_TRAILING_SPACE, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
-    WOID_SRV_ENABLED, WOID_SRV_PORT, WOID_REM_CODEC, WOID_SRV_WAKE, WOID_SRV_GAME_PAUSE, WOID_REM_FALLBACK, WOID_SRV_ROTATE,
+    WOID_SRV_ENABLED, WOID_PAIR_HOST, WOID_PAIR_REMOTE, WOID_SRV_PORT, WOID_REM_CODEC, WOID_SRV_WAKE, WOID_SRV_GAME_PAUSE, WOID_REM_FALLBACK,
 } WinOptId;
 
 typedef struct {
@@ -134,14 +137,15 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_HIST_DISK,        "Disk History", WOPT_CHOICE,   0.0,    7.0,   1.0, false },
     }, 8 },
     { "Network", {
-        { WOID_SRV_ENABLED,      "Host Server",  WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_SRV_PORT,         "Server Port",  WOPT_SLIDER, 7000.0, 9000.0,  10.0, false },
-        { WOID_REM_CODEC,        "Remote Codec", WOPT_CHOICE,   0.0,    2.0,   1.0, false },
-        { WOID_SRV_WAKE,         "Remote Wake",  WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_SRV_GAME_PAUSE,   "Game Pause",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_REM_FALLBACK,     "Auto Fallback",WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_SRV_ROTATE,       "Rotate Token", WOPT_CHOICE,   0.0,    1.0,   1.0, false },
-    }, 7 },
+        { WOID_SRV_ENABLED,      "Host Server",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_PAIR_HOST,        "Pair Device",    WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_PAIR_REMOTE,      "Connect Remote", WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_SRV_PORT,         "Server Port",    WOPT_SLIDER, 7000.0, 9000.0,  10.0, false },
+        { WOID_REM_CODEC,        "Remote Codec",   WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_SRV_WAKE,         "Remote Wake",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_SRV_GAME_PAUSE,   "Game Pause",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_REM_FALLBACK,     "Auto Fallback",  WOPT_BOOL,     0.0,    1.0,   1.0, false },
+    }, 8 },
 };
 
 static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
@@ -166,11 +170,12 @@ static const int         kMaxRecVals[]    = { 60, 180, 300, 600, 1800 };
 static const char *const kMaxRecLabels[]  = { "1 min", "3 min", "5 min", "10 min", "30 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
-static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B \xC2\xB7 CPU", "Remote Server" };
-static const char *const kRmModLabels[]   = { "Keep", "Delete Cached" };
-static const char *const kCodecNames[]    = { "auto", "pcm16", "opus" };
-static const char *const kCodecLabels[]   = { "Auto", "PCM16", "Opus" };
-static const char *const kRotLabels[]     = { "Keep", "Generate New" };
+static const char *const kTierLabels[]       = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B \xC2\xB7 CPU", "Remote Server" };
+static const char *const kRmModLabels[]      = { "Keep", "Delete Cached" };
+static const char *const kCodecNames[]       = { "auto", "pcm16", "opus" };
+static const char *const kCodecLabels[]      = { "Auto", "PCM16", "Opus" };
+static const char *const kPairHostLabels[]   = { "Copy Link", "Rotate Token", "Toggle Host" };
+static const char *const kPairRemoteLabels[] = { "Paste & Pair", "Test Link", "Disconnect" };
 static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
 static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
 static const int         kDiskVals[]      = { 0, 50, 100, 250, 500, 1000, 5000, 50000 };
@@ -187,7 +192,17 @@ typedef struct {
     const char               *config_path;
     char                      active_lang[16];
     char                      active_mic[128];
-    char                      net_action_msg[96];
+    char                      net_action_msg[128];
+    VollyQr                   pair_qr;
+    bool                      pair_qr_valid;
+    char                      pair_uri[512];
+    char                      pair_ip[64];
+    char                      pair_fp[65];
+    int                       pair_host_idx;
+    int                       pair_remote_idx;
+    VollyMutex                probe_mu;
+    bool                      probe_inflight;
+    char                      probe_status[160];
     VollyWinSettingsChangedFn on_changed;
     void                     *on_changed_ud;
 
@@ -475,12 +490,12 @@ static int opt_choice_count(WinOptId id) {
     switch (id) {
         case WOID_POSITION: return 7;
         case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return 6;
-        case WOID_CAPTIONS: case WOID_KV_CACHE: case WOID_REM_CODEC: return 3;
+        case WOID_CAPTIONS: case WOID_KV_CACHE: case WOID_REM_CODEC: case WOID_PAIR_HOST: case WOID_PAIR_REMOTE: return 3;
         case WOID_HW_TIER: case WOID_CLEANUP_MODE: return 4;
         case WOID_IDLE_UNLOAD: case WOID_MAX_RECORD: return 5;
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return 10;
         case WOID_HIST_RAM: case WOID_HIST_DISK: return 8;
-        case WOID_REMOVE_MODELS: case WOID_SRV_ROTATE: return 2;
+        case WOID_REMOVE_MODELS: return 2;
         default: return 2;
     }
 }
@@ -499,8 +514,9 @@ static const char *opt_choice_label(WinOptId id, int idx) {
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return kLangLabels[iclamp(idx, 0, 9)];
         case WOID_HIST_RAM: return kRamLabels[iclamp(idx, 0, 7)];
         case WOID_HIST_DISK: return kDiskLabels[iclamp(idx, 0, 7)];
+        case WOID_PAIR_HOST: return kPairHostLabels[iclamp(idx, 0, 2)];
+        case WOID_PAIR_REMOTE: return kPairRemoteLabels[iclamp(idx, 0, 2)];
         case WOID_REM_CODEC: return kCodecLabels[iclamp(idx, 0, 2)];
-        case WOID_SRV_ROTATE: return kRotLabels[iclamp(idx, 0, 1)];
         default: return idx ? "On" : "Off";
     }
 }
@@ -575,12 +591,13 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
             return (double)best;
         }
         case WOID_SRV_ENABLED:      return c->server_enabled ? 1.0 : 0.0;
+        case WOID_PAIR_HOST:        return (double)iclamp(s->pair_host_idx, 0, 2);
+        case WOID_PAIR_REMOTE:      return (double)iclamp(s->pair_remote_idx, 0, 2);
         case WOID_SRV_PORT:         return (double)(c->server_port > 0 ? c->server_port : 7878);
         case WOID_REM_CODEC:        return (double)c->remote_codec;
         case WOID_SRV_WAKE:         return c->server_allow_wake_from_idle ? 1.0 : 0.0;
         case WOID_SRV_GAME_PAUSE:   return c->server_pause_in_game_mode ? 1.0 : 0.0;
         case WOID_REM_FALLBACK:     return c->remote_auto_fallback ? 1.0 : 0.0;
-        case WOID_SRV_ROTATE:       return 0.0;
     }
     return 0.0;
 }
@@ -609,6 +626,212 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
 }
 
 static void settings_reposition(WinSettings *s);
+
+/* ---------- Windows Interactive QR & Paste-to-Pair Studio Helpers ---------- */
+
+static void win_settings_refresh_pair_qr(WinSettings *s) {
+    if (!s || !s->cfg) return;
+    char *cert_dir = volly_tls_default_cert_dir();
+    char cp[512] = "", kp[512] = "";
+    bool cert_ok = cert_dir && volly_tls_ensure_server_cert(cert_dir, cp, sizeof(cp), kp, sizeof(kp), s->pair_fp);
+    free(cert_dir);
+    if (!cert_ok) { s->pair_qr_valid = false; return; }
+
+    if (!s->cfg->server_token || !*s->cfg->server_token) {
+        char gen[65] = "";
+        if (volly_tls_generate_token(gen)) {
+            char qbuf[80];
+            snprintf(qbuf, sizeof(qbuf), "\"%s\"", gen);
+            if (s->config_path) volly_config_write_key(s->config_path, "server", "token", qbuf);
+            free(s->cfg->server_token);
+            s->cfg->server_token = volly_strdup(gen);
+        }
+    }
+
+    volly_net_local_ipv4(s->pair_ip, sizeof(s->pair_ip));
+    int port = s->cfg->server_port > 0 ? s->cfg->server_port : 7878;
+    if (volly_remote_build_pair_uri(s->pair_ip, port,
+                                    s->cfg->server_token ? s->cfg->server_token : "",
+                                    s->pair_fp, s->pair_uri, sizeof(s->pair_uri))) {
+        s->pair_qr_valid = volly_qr_encode_str(s->pair_uri, &s->pair_qr);
+    } else {
+        s->pair_qr_valid = false;
+    }
+}
+
+static char *win_read_clipboard_utf8(void) {
+    if (!OpenClipboard(NULL)) return NULL;
+    char *res = NULL;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t *ws = (const wchar_t *)GlobalLock(h);
+        if (ws) {
+            int need = WideCharToMultiByte(CP_UTF8, 0, ws, -1, NULL, 0, NULL, NULL);
+            if (need > 1) {
+                res = (char *)malloc((size_t)need);
+                if (res) WideCharToMultiByte(CP_UTF8, 0, ws, -1, res, need, NULL, NULL);
+            }
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return res;
+}
+
+typedef struct {
+    WinSettings      *s;
+    VollyRemoteParams params;
+} WinProbeJob;
+
+static DWORD WINAPI win_probe_thread(LPVOID arg) {
+    WinProbeJob *pj = (WinProbeJob *)arg;
+    VollyRemoteProbeResult res;
+    volly_remote_probe(&pj->params, 2500, &res);
+
+    if (g_settings == pj->s) {
+        volly_mutex_lock(&pj->s->probe_mu);
+        if (res.ok) {
+            snprintf(pj->s->probe_status, sizeof(pj->s->probe_status),
+                     "Connected  \xC2\xB7  %s  \xC2\xB7  %.1f ms  \xC2\xB7  %s",
+                     res.tls_version[0] ? res.tls_version : "TLSv1.3",
+                     res.rtt_ms,
+                     res.server_model[0] ? res.server_model : "Volly");
+        } else {
+            snprintf(pj->s->probe_status, sizeof(pj->s->probe_status),
+                     "Offline  \xC2\xB7  %s", res.error[0] ? res.error : "Cannot reach server");
+        }
+        pj->s->probe_inflight = false;
+        volly_mutex_unlock(&pj->s->probe_mu);
+    }
+    free(pj);
+    return 0;
+}
+
+static void win_start_remote_probe(WinSettings *s) {
+    if (!s || !s->cfg || !s->cfg->remote_host || !*s->cfg->remote_host) {
+        if (s) {
+            volly_mutex_lock(&s->probe_mu);
+            snprintf(s->probe_status, sizeof(s->probe_status), "Not paired yet  \xC2\xB7  Select Paste & Pair (or Ctrl+V)");
+            volly_mutex_unlock(&s->probe_mu);
+        }
+        return;
+    }
+    volly_mutex_lock(&s->probe_mu);
+    if (s->probe_inflight) { volly_mutex_unlock(&s->probe_mu); return; }
+    s->probe_inflight = true;
+    snprintf(s->probe_status, sizeof(s->probe_status), "Testing TLS 1.3 -> %s:%d ...",
+             s->cfg->remote_host, s->cfg->remote_port > 0 ? s->cfg->remote_port : 7878);
+    volly_mutex_unlock(&s->probe_mu);
+
+    WinProbeJob *pj = (WinProbeJob *)calloc(1, sizeof(*pj));
+    if (!pj) return;
+    pj->s = s;
+    volly_strlcpy(pj->params.host, s->cfg->remote_host, sizeof(pj->params.host));
+    pj->params.port = s->cfg->remote_port > 0 ? s->cfg->remote_port : 7878;
+    volly_strlcpy(pj->params.token, s->cfg->remote_token ? s->cfg->remote_token : "", sizeof(pj->params.token));
+    volly_strlcpy(pj->params.cert_pin, s->cfg->remote_cert_pin ? s->cfg->remote_cert_pin : "", sizeof(pj->params.cert_pin));
+    volly_strlcpy(pj->params.device_name, "volly-win-settings", sizeof(pj->params.device_name));
+    pj->params.codec_pref = s->cfg->remote_codec;
+
+    HANDLE th = CreateThread(NULL, 0, win_probe_thread, pj, 0, NULL);
+    if (th) CloseHandle(th);
+    else free(pj);
+}
+
+static void win_paste_and_pair(WinSettings *s) {
+    if (!s || !s->cfg) return;
+    char *clip = win_read_clipboard_utf8();
+    if (!clip || !*clip) {
+        free(clip);
+        volly_mutex_lock(&s->probe_mu);
+        snprintf(s->probe_status, sizeof(s->probe_status), "Clipboard is empty — copy pairing link on host first");
+        volly_mutex_unlock(&s->probe_mu);
+        return;
+    }
+    char host[128] = "", tok[128] = "", pin[65] = "";
+    int port = 7878;
+    bool ok = volly_remote_parse_pair_uri(clip, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin));
+    free(clip);
+    if (!ok) {
+        volly_mutex_lock(&s->probe_mu);
+        snprintf(s->probe_status, sizeof(s->probe_status), "Clipboard has no valid volly:// pairing link");
+        volly_mutex_unlock(&s->probe_mu);
+        return;
+    }
+
+    char qbuf[256];
+    s->cfg->remote_enabled = true;
+    free(s->cfg->remote_host);     s->cfg->remote_host     = volly_strdup(host);
+    s->cfg->remote_port = port;
+    free(s->cfg->remote_token);    s->cfg->remote_token    = volly_strdup(tok);
+    free(s->cfg->remote_cert_pin); s->cfg->remote_cert_pin = volly_strdup(pin);
+
+    if (s->config_path) {
+        volly_config_write_key(s->config_path, "remote", "enabled", "true");
+        snprintf(qbuf, sizeof(qbuf), "\"%s\"", host);
+        volly_config_write_key(s->config_path, "remote", "host", qbuf);
+        snprintf(qbuf, sizeof(qbuf), "%d", port);
+        volly_config_write_key(s->config_path, "remote", "port", qbuf);
+        snprintf(qbuf, sizeof(qbuf), "\"%s\"", tok);
+        volly_config_write_key(s->config_path, "remote", "token", qbuf);
+        snprintf(qbuf, sizeof(qbuf), "\"%s\"", pin);
+        volly_config_write_key(s->config_path, "remote", "cert_pin", qbuf);
+    }
+    if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
+    win_start_remote_probe(s);
+}
+
+static void win_exec_pair_host(WinSettings *s) {
+    if (!s || !s->cfg) return;
+    if (!s->pair_qr_valid) win_settings_refresh_pair_qr(s);
+    if (s->pair_host_idx == 0) {
+        if (!s->cfg->server_enabled) {
+            s->cfg->server_enabled = true;
+            if (s->config_path) volly_config_write_key(s->config_path, "server", "enabled", "true");
+            if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
+        }
+        if (s->pair_uri[0] && volly_win_copy_text(s->pair_uri)) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied pairing link to clipboard!");
+        } else {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Could not access clipboard");
+        }
+    } else if (s->pair_host_idx == 1) {
+        char new_tok[65] = "";
+        if (volly_tls_generate_token(new_tok)) {
+            char qtok[80];
+            snprintf(qtok, sizeof(qtok), "\"%s\"", new_tok);
+            if (s->config_path) volly_config_write_key(s->config_path, "server", "token", qtok);
+            free(s->cfg->server_token);
+            s->cfg->server_token = volly_strdup(new_tok);
+            win_settings_refresh_pair_qr(s);
+            if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Token rotated & QR updated!");
+        }
+    } else {
+        s->cfg->server_enabled = !s->cfg->server_enabled;
+        if (s->config_path) volly_config_write_key(s->config_path, "server", "enabled",
+                                                   s->cfg->server_enabled ? "true" : "false");
+        if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
+        snprintf(s->net_action_msg, sizeof(s->net_action_msg),
+                 s->cfg->server_enabled ? "Host server enabled!" : "Host server paused");
+    }
+}
+
+static void win_exec_pair_remote(WinSettings *s) {
+    if (!s || !s->cfg) return;
+    if (s->pair_remote_idx == 0) {
+        win_paste_and_pair(s);
+    } else if (s->pair_remote_idx == 1) {
+        win_start_remote_probe(s);
+    } else {
+        s->cfg->remote_enabled = false;
+        if (s->config_path) volly_config_write_key(s->config_path, "remote", "enabled", "false");
+        if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
+        volly_mutex_lock(&s->probe_mu);
+        snprintf(s->probe_status, sizeof(s->probe_status), "Disconnected  \xC2\xB7  Switched back to local model");
+        volly_mutex_unlock(&s->probe_mu);
+    }
+}
 
 static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, double raw_val) {
     if (!s->cfg) return;
@@ -925,11 +1148,19 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
         case WOID_SRV_ENABLED:
             s->cfg->server_enabled = (raw_val > 0.5);
             if (p) volly_config_write_key(p, "server", "enabled", s->cfg->server_enabled ? "true" : "false");
+            if (s->cfg->server_enabled) win_settings_refresh_pair_qr(s);
+            break;
+        case WOID_PAIR_HOST:
+            s->pair_host_idx = iclamp((int)lrint(raw_val), 0, 2);
+            break;
+        case WOID_PAIR_REMOTE:
+            s->pair_remote_idx = iclamp((int)lrint(raw_val), 0, 2);
             break;
         case WOID_SRV_PORT:
             s->cfg->server_port = iclamp((int)lrint(raw_val), 1024, 65535);
             snprintf(tval, sizeof(tval), "%d", s->cfg->server_port);
             if (p) volly_config_write_key(p, "server", "port", tval);
+            win_settings_refresh_pair_qr(s);
             break;
         case WOID_REM_CODEC: {
             int idx = iclamp((int)lrint(raw_val), 0, 2);
@@ -953,22 +1184,6 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             if (p) volly_config_write_key(p, "remote", "auto_fallback",
                                           s->cfg->remote_auto_fallback ? "true" : "false");
             break;
-        case WOID_SRV_ROTATE: {
-            int idx = iclamp((int)lrint(raw_val), 0, 1);
-            if (idx == 1) {
-                char new_tok[65] = "";
-                if (volly_tls_generate_token(new_tok)) {
-                    char qtok[80];
-                    snprintf(qtok, sizeof(qtok), "\"%s\"", new_tok);
-                    if (p) volly_config_write_key(p, "server", "token", qtok);
-                    free(s->cfg->server_token);
-                    s->cfg->server_token = volly_strdup(new_tok);
-                    snprintf(s->net_action_msg, sizeof(s->net_action_msg),
-                             "Token rotated  \xC2\xB7  Reconnect remote clients");
-                }
-            }
-            break;
-        }
     }
     if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
 }
@@ -1273,13 +1488,20 @@ static void settings_render_frame(WinSettings *s) {
             volly_gpu_draw_text(s->gpu, ex, opt_cx, prev_y, 0, 17.0f, 600, 1.0f, 0.0f, (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
         } else if (opt->id == WOID_HW_TIER) {
             int ti = current_hw_tier_idx(s->cfg);
-            char sp[160];
+            char sp[180];
             if (ti == 3) {
-                if (s->cfg && s->cfg->remote_host && *s->cfg->remote_host) {
-                    snprintf(sp, sizeof(sp), "0 GB VRAM  \xC2\xB7  wss://%s:%d  (TLS 1.3)",
+                volly_mutex_lock(&s->probe_mu);
+                bool has_p = (s->probe_status[0] != '\0');
+                char pbuf[160];
+                volly_strlcpy(pbuf, s->probe_status, sizeof(pbuf));
+                volly_mutex_unlock(&s->probe_mu);
+                if (has_p) {
+                    volly_strlcpy(sp, pbuf, sizeof(sp));
+                } else if (s->cfg && s->cfg->remote_host && *s->cfg->remote_host) {
+                    snprintf(sp, sizeof(sp), "0 GB VRAM  \xC2\xB7  wss://%s:%d  \xC2\xB7  Ctrl+V to re-pair",
                              s->cfg->remote_host, s->cfg->remote_port > 0 ? s->cfg->remote_port : 7878);
                 } else {
-                    snprintf(sp, sizeof(sp), "0 GB VRAM  \xC2\xB7  Set [remote] host/token in config.toml");
+                    snprintf(sp, sizeof(sp), "0 GB VRAM  \xC2\xB7  Press Ctrl+V with pairing link (or Network \xE2\x86\x92 Connect Remote)");
                 }
             } else if (ti == 0) {
                 snprintf(sp, sizeof(sp), "~5.3 GB VRAM  \xC2\xB7  5.4 GB  (Q4_K_M)");
@@ -1300,13 +1522,63 @@ static void settings_render_frame(WinSettings *s) {
                          cnt, (double)bytes / (1024.0 * 1024.0 * 1024.0));
             }
             volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
+        } else if (opt->id == WOID_PAIR_HOST) {
+            if (!s->pair_qr_valid) win_settings_refresh_pair_qr(s);
+            float card_sz = 132.0f;
+            float card_cy = pill_cy + dir * (104.0f - (1.0f - ed) * 16.0f);
+            float card_x0 = opt_cx - 172.0f;
+            float card_y0 = card_cy - card_sz * 0.5f;
+
+            volly_gpu_draw_mist(s->gpu, opt_cx, card_cy, 440.0f, 168.0f, 0.84f * ea);
+            if (s->pair_qr_valid && s->pair_qr.size > 0) {
+                volly_gpu_fill_rrect(s->gpu, card_x0, card_y0, card_sz, card_sz, 10.0f, 0.98f, 0.99f, 1.0f, 0.97f * ea);
+                float qz   = 8.0f;
+                float cell = (card_sz - qz * 2.0f) / (float)s->pair_qr.size;
+                for (int qy = 0; qy < s->pair_qr.size; qy++) {
+                    for (int qx = 0; qx < s->pair_qr.size; qx++) {
+                        if (volly_qr_get(&s->pair_qr, qx, qy)) {
+                            volly_gpu_fill_rrect(s->gpu, card_x0 + qz + (float)qx * cell,
+                                                 card_y0 + qz + (float)qy * cell,
+                                                 cell + 0.15f, cell + 0.15f, 0.0f,
+                                                 0.05f, 0.06f, 0.08f, ea);
+                        }
+                    }
+                }
+            }
+            float tx = card_x0 + card_sz + 20.0f;
+            char ep_line[96], fp_line[64];
+            snprintf(ep_line, sizeof(ep_line), "wss://%s:%d  \xC2\xB7  %s",
+                     s->pair_ip[0] ? s->pair_ip : "127.0.0.1",
+                     (s->cfg && s->cfg->server_port > 0) ? s->cfg->server_port : 7878,
+                     (s->cfg && s->cfg->server_enabled) ? "Live" : "Paused");
+            snprintf(fp_line, sizeof(fp_line), "Pin  %.8s : %.8s", s->pair_fp, s->pair_fp + 8);
+            const char *hint = s->net_action_msg[0] ? s->net_action_msg : "Scan QR on phone  \xC2\xB7  Enter to Copy Link";
+            volly_gpu_draw_text(s->gpu, ep_line, tx, card_cy - 24.0f, -1, 16.0f, 700, 1.0f, 0.0f, 0.96f, 0.98f, 1.0f, ea, true);
+            volly_gpu_draw_text(s->gpu, fp_line, tx, card_cy, -1, 14.5f, 500, 1.0f, 0.0f, 0.76f, 0.82f, 0.89f, ea * 0.90f, true);
+            volly_gpu_draw_text(s->gpu, hint, tx, card_cy + 24.0f, -1, 14.5f, 600, 1.0f, 0.0f, (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
+        } else if (opt->id == WOID_PAIR_REMOTE) {
+            char line[180];
+            volly_mutex_lock(&s->probe_mu);
+            bool has_p = (s->probe_status[0] != '\0');
+            if (has_p) volly_strlcpy(line, s->probe_status, sizeof(line));
+            volly_mutex_unlock(&s->probe_mu);
+            if (!has_p) {
+                if (s->cfg && s->cfg->remote_host && *s->cfg->remote_host) {
+                    snprintf(line, sizeof(line), "Paired -> wss://%s:%d  \xC2\xB7  Enter to Paste, Test, or Disconnect",
+                             s->cfg->remote_host, s->cfg->remote_port > 0 ? s->cfg->remote_port : 7878);
+                } else {
+                    snprintf(line, sizeof(line), "Copy pairing link on host, then press Enter on Paste & Pair (or Ctrl+V)");
+                }
+            }
+            volly_gpu_draw_text(s->gpu, line, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f,
+                                has_p ? (float)ac.r : 0.94f, has_p ? (float)ac.g : 0.97f, has_p ? (float)ac.b : 0.99f, ea, true);
         } else if (opt->id == WOID_SRV_ENABLED || opt->id == WOID_SRV_PORT) {
             char ip[64] = "127.0.0.1";
             volly_net_local_ipv4(ip, sizeof(ip));
             char sp[160];
             bool en = s->cfg && s->cfg->server_enabled;
             if (en) {
-                snprintf(sp, sizeof(sp), "wss://%s:%d  \xC2\xB7  TLS 1.3 Binary WebSocket",
+                snprintf(sp, sizeof(sp), "wss://%s:%d  \xC2\xB7  TLS 1.3  \xC2\xB7  Open Pair Device for QR & Link",
                          ip, s->cfg->server_port > 0 ? s->cfg->server_port : 7878);
             } else {
                 snprintf(sp, sizeof(sp), "Server off  \xC2\xB7  Enable to stream from phone or desktop");
@@ -1320,9 +1592,6 @@ static void settings_render_frame(WinSettings *s) {
                 : ((nc == VOLLY_NET_CODEC_PCM16)
                     ? "Lossless 16 kHz PCM16  \xC2\xB7  32 KB/s  (0 ms codec)"
                     : "Opus VOIP 24 kbps  \xC2\xB7  ~12\xC3\x97 smaller for 5G/WAN");
-            volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
-        } else if (opt->id == WOID_SRV_ROTATE) {
-            const char *sp = s->net_action_msg[0] ? s->net_action_msg : "256-bit pre-shared token  \xC2\xB7  TLS 1.3 + SHA-256 pin";
             volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
         } else if (opt->id == WOID_KV_CACHE) {
             int ki = find_str_idx(kKvNames, 3, s->cfg ? s->cfg->llm_kv_cache : "f16");
@@ -1607,6 +1876,7 @@ static void settings_finish_destroy(WinSettings *s) {
         DestroyWindow(s->hwnd);
         s->hwnd = NULL;
     }
+    volly_mutex_destroy(&s->probe_mu);
     free(s);
     if (prev_fg && IsWindow(prev_fg)) SetForegroundWindow(prev_fg);
     if (on_changed) on_changed(cfg, on_changed_ud);
@@ -1743,7 +2013,21 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         case WM_KEYDOWN: {
             if (s->closing) return 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool editing_pos = (s->editing && current_opt(s)->id == WOID_POSITION);
+
+            if (ctrl) {
+                WinOptId cid = current_opt(s)->id;
+                if (wp == 'C' && (cid == WOID_PAIR_HOST || cid == WOID_SRV_ENABLED)) {
+                    s->pair_host_idx = 0;
+                    win_exec_pair_host(s);
+                    return 0;
+                }
+                if (wp == 'V' && (cid == WOID_PAIR_REMOTE || cid == WOID_HW_TIER)) {
+                    win_paste_and_pair(s);
+                    return 0;
+                }
+            }
 
             if (s->editing && s->custom_studio) {
                 if (wp == VK_ESCAPE || wp == 'Q') { custom_theme_flush_save(s); s->custom_studio = false; }
@@ -1810,12 +2094,18 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     const WinSettingOpt *opt = current_opt(s);
                     s->editing = true;
                     if (opt->id == WOID_CAPTIONS) s->cap_row = 0;
+                    if (opt->id == WOID_PAIR_HOST) { s->net_action_msg[0] = '\0'; win_settings_refresh_pair_qr(s); }
                     volly_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
                     sync_mic_meter(s);
                 }
             } else if (wp == VK_RETURN || wp == VK_SPACE) {
                 if (s->editing) {
-                    if (wp == VK_RETURN && current_opt(s)->id == WOID_THEME && (int)lrint(opt_get_value(s, WOID_THEME)) == 5) {
+                    WinOptId cid = current_opt(s)->id;
+                    if (cid == WOID_PAIR_HOST) {
+                        win_exec_pair_host(s);
+                    } else if (cid == WOID_PAIR_REMOTE) {
+                        win_exec_pair_remote(s);
+                    } else if (wp == VK_RETURN && cid == WOID_THEME && (int)lrint(opt_get_value(s, WOID_THEME)) == 5) {
                         custom_theme_enter(s); sync_mic_meter(s);
                     } else if (wp == VK_RETURN) { s->editing = false; sync_mic_meter(s); }
                 } else if (s->focus_rail) {
@@ -1942,6 +2232,7 @@ bool volly_win_settings_open(
 
     WinSettings *s = (WinSettings *)calloc(1, sizeof(WinSettings));
     if (!s) return false;
+    volly_mutex_init(&s->probe_mu);
     s->prev_fg       = GetForegroundWindow();
     s->cfg           = cfg;
     s->config_path   = config_path;

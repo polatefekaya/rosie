@@ -143,6 +143,7 @@ CORE_SRCS := src/core/volly_base.c \
              src/core/volly_pipeline.c \
              src/core/volly_vwp.c \
              src/core/volly_codec.c \
+             src/core/volly_qr.c \
              src/core/volly_tls.c \
              src/core/volly_ws.c \
              src/core/volly_server.c \

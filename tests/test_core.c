@@ -13,6 +13,7 @@
 #include "core/volly_physics.h"
 #include "core/volly_pipeline.h"
 #include "core/volly_prompt.h"
+#include "core/volly_qr.h"
 #include "core/volly_remote.h"
 #include "core/volly_server.h"
 #include "core/volly_tls.h"
@@ -1027,6 +1028,336 @@ static bool test_core_tls13_server_client_e2e(void) {
     return true;
 }
 
+static bool verify_qr_structure(const VollyQr *qr) {
+    int sz = qr->size;
+    if (sz != qr->version * 4 + 17) return false;
+    /* 1. All 3 finder 7x7 patterns (top-left, top-right, bottom-left) */
+    const int fx[3] = { 3, sz - 4, 3 };
+    const int fy[3] = { 3, 3, sz - 4 };
+    for (int f = 0; f < 3; f++) {
+        for (int dy = -3; dy <= 3; dy++) {
+            for (int dx = -3; dx <= 3; dx++) {
+                int adx = dx < 0 ? -dx : dx;
+                int ady = dy < 0 ? -dy : dy;
+                int d = adx > ady ? adx : ady;
+                bool expect = (d != 2);
+                if (volly_qr_get(qr, fx[f] + dx, fy[f] + dy) != expect) return false;
+            }
+        }
+    }
+    /* 2. Timing patterns */
+    for (int i = 8; i < sz - 8; i++) {
+        bool expect = ((i % 2) == 0);
+        if (volly_qr_get(qr, 6, i) != expect) return false;
+        if (volly_qr_get(qr, i, 6) != expect) return false;
+    }
+    /* 3. Mandatory dark module */
+    if (!volly_qr_get(qr, 8, sz - 8)) return false;
+
+    /* 4. Both copies of 15-bit BCH format info must match & have valid EC-L BCH */
+    uint32_t fmt1 = 0, fmt2 = 0;
+    for (int i = 0; i <= 5; i++) if (volly_qr_get(qr, 8, i)) fmt1 |= (1u << i);
+    if (volly_qr_get(qr, 8, 7)) fmt1 |= (1u << 6);
+    if (volly_qr_get(qr, 8, 8)) fmt1 |= (1u << 7);
+    if (volly_qr_get(qr, 7, 8)) fmt1 |= (1u << 8);
+    for (int i = 9; i < 15; i++) if (volly_qr_get(qr, 14 - i, 8)) fmt1 |= (1u << i);
+
+    for (int i = 0; i < 8; i++)  if (volly_qr_get(qr, sz - 1 - i, 8)) fmt2 |= (1u << i);
+    for (int i = 8; i < 15; i++) if (volly_qr_get(qr, 8, sz - 15 + i)) fmt2 |= (1u << i);
+    if (fmt1 != fmt2) return false;
+
+    uint32_t unmasked = fmt1 ^ 0x5412u;
+    uint32_t ec_level = (unmasked >> 13) & 3u;
+    if (ec_level != 1u) return false; /* EC Level L = 0b01 */
+    uint32_t rem = unmasked;
+    for (int b = 14; b >= 10; b--) {
+        if ((rem >> b) & 1u) rem ^= (0x537u << (b - 10));
+    }
+    if (rem != 0) return false; /* BCH syndrome must be 0! */
+
+    /* 5. For version >= 7, verify both 18-bit Golay version blocks match & decode to qr->version */
+    if (qr->version >= 7) {
+        uint32_t v1 = 0, v2 = 0;
+        for (int i = 0; i < 18; i++) {
+            int a = sz - 11 + (i % 3);
+            int b = i / 3;
+            if (volly_qr_get(qr, a, b)) v1 |= (1u << i);
+            if (volly_qr_get(qr, b, a)) v2 |= (1u << i);
+        }
+        if (v1 != v2) return false;
+        if ((int)(v1 >> 12) != qr->version) return false;
+        uint32_t vrem = v1;
+        for (int b = 17; b >= 12; b--) {
+            if ((vrem >> b) & 1u) vrem ^= (0x1F25u << (b - 12));
+        }
+        if (vrem != 0) return false;
+    }
+    return true;
+}
+
+static bool test_core_qr_encoder(void) {
+    VollyQr qr;
+    /* Version 1 short payload */
+    ASSERT_TRUE(volly_qr_encode_str("hello volly", &qr));
+    ASSERT_EQ_INT(qr.version, 1);
+    ASSERT_EQ_INT(qr.size, 21);
+    ASSERT_TRUE(verify_qr_structure(&qr));
+
+    /* Realistic full 161-byte volly:// pairing URI (Version 8-L) */
+    const char *uri =
+        "volly://192.168.1.110:7878"
+        "?t=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "&fp=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    ASSERT_TRUE(volly_qr_encode_str(uri, &qr));
+    ASSERT_TRUE(qr.version >= 7 && qr.version <= 9);
+    ASSERT_TRUE(verify_qr_structure(&qr));
+
+    /* Long 260-byte Tailscale hostname URI (Version 10..12-L, 16-bit byte length header) */
+    char long_uri[270];
+    memset(long_uri, 'a', 260);
+    long_uri[260] = '\0';
+    memcpy(long_uri, "volly://workstation.tail12345.ts.net:7878?t=", 44);
+    ASSERT_TRUE(volly_qr_encode_str(long_uri, &qr));
+    ASSERT_TRUE(qr.version >= 10 && qr.version <= 12);
+    ASSERT_TRUE(verify_qr_structure(&qr));
+
+    /* UTF-8 terminal art renderer */
+    char *art = volly_qr_render_utf8(&qr, 2);
+    ASSERT_TRUE(art != NULL && strlen(art) > 500);
+    free(art);
+
+    /* Boundary rejections: empty or >367 bytes */
+    ASSERT_TRUE(!volly_qr_encode_str("", &qr));
+    uint8_t huge[400];
+    memset(huge, 'x', sizeof(huge));
+    ASSERT_TRUE(!volly_qr_encode(huge, sizeof(huge), &qr));
+    return true;
+}
+
+static bool test_core_pairing_probe_and_rotation(void) {
+    /* 1. URI builder + parser edge cases (quoted clipboard, whitespace, invalid ports) */
+    char uri[256], host[64], tok[128], pin[65];
+    int port = 0;
+    ASSERT_TRUE(volly_remote_build_pair_uri("10.0.0.5", 8443, "tok_abc", "aabbcc", uri, sizeof(uri)));
+    ASSERT_STR_EQ(uri, "volly://10.0.0.5:8443?t=tok_abc&fp=aabbcc");
+
+    char quoted[300];
+    snprintf(quoted, sizeof(quoted), "  \"%s\"\r\n ", uri);
+    ASSERT_TRUE(volly_remote_parse_pair_uri(quoted, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin)));
+    ASSERT_STR_EQ(host, "10.0.0.5");
+    ASSERT_EQ_INT(port, 8443);
+    ASSERT_STR_EQ(tok, "tok_abc");
+    ASSERT_STR_EQ(pin, "aabbcc");
+
+    ASSERT_TRUE(!volly_remote_parse_pair_uri("http://10.0.0.5:8443?t=x", host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin)));
+    ASSERT_TRUE(!volly_remote_parse_pair_uri("volly://10.0.0.5:99999?t=x", host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin)));
+    ASSERT_TRUE(!volly_remote_parse_pair_uri("volly://10.0.0.5:0?t=x", host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin)));
+    ASSERT_TRUE(!volly_remote_parse_pair_uri("volly://10.0.0.5:7878?fp=onlypin", host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin)));
+
+    if (!volly_tls_available()) return true;
+
+    /* 2. Cert persistence: calling ensure_server_cert twice returns IDENTICAL SHA-256 pin */
+    char *rt = volly_user_runtime_dir();
+    char *cdir = volly_fs_join(rt, "volly-core-test-probe-certs");
+    free(rt);
+    char cp1[512], kp1[512], fp1[65], fp2[65];
+    ASSERT_TRUE(volly_tls_ensure_server_cert(cdir, cp1, sizeof(cp1), kp1, sizeof(kp1), fp1));
+    ASSERT_TRUE(volly_tls_ensure_server_cert(cdir, cp1, sizeof(cp1), kp1, sizeof(kp1), fp2));
+    ASSERT_STR_EQ(fp1, fp2);
+
+    /* 3. Live volly_remote_probe() + hot token rotation without server restart */
+    char tok1[65], tok2[65];
+    ASSERT_TRUE(volly_tls_generate_token(tok1));
+    ASSERT_TRUE(volly_tls_generate_token(tok2));
+
+    VollyServerHooks hooks;
+    memset(&hooks, 0, sizeof(hooks));
+    hooks.get_config        = e2e_get_cfg;
+    hooks.cert_dir_override = cdir;
+
+    VollyServer *srv = volly_server_start("127.0.0.1", 0, tok1, &hooks);
+    ASSERT_TRUE(srv != NULL);
+    VollyServerStatus sst;
+    volly_server_get_status(srv, &sst);
+
+    VollyRemoteParams p;
+    memset(&p, 0, sizeof(p));
+    volly_strlcpy(p.host, "127.0.0.1", sizeof(p.host));
+    p.port = sst.port;
+    volly_strlcpy(p.token, tok1, sizeof(p.token));
+    volly_strlcpy(p.cert_pin, sst.cert_fingerprint, sizeof(p.cert_pin));
+
+    VollyRemoteProbeResult pr;
+    ASSERT_TRUE(volly_remote_probe(&p, 2500, &pr));
+    ASSERT_TRUE(pr.ok && pr.rtt_ms >= 0.0);
+    ASSERT_STR_EQ(pr.tls_version, "TLSv1.3");
+    ASSERT_STR_EQ(pr.server_model, "gemma4:e4b");
+
+    /* Wrong pin fails closed */
+    VollyRemoteParams bad_p = p;
+    volly_strlcpy(bad_p.cert_pin, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", sizeof(bad_p.cert_pin));
+    ASSERT_TRUE(!volly_remote_probe(&bad_p, 1500, &pr));
+    ASSERT_TRUE(!pr.ok && strstr(pr.error, "pin") != NULL);
+
+    /* Hot-rotate token -> old token rejected, new token accepted immediately! */
+    volly_server_set_token(srv, tok2);
+    ASSERT_TRUE(!volly_remote_probe(&p, 1500, &pr));
+    ASSERT_TRUE(!pr.ok);
+
+    volly_strlcpy(p.token, tok2, sizeof(p.token));
+    ASSERT_TRUE(volly_remote_probe(&p, 2500, &pr));
+    ASSERT_TRUE(pr.ok);
+
+    volly_server_stop(srv);
+    free(cdir);
+    return true;
+}
+
+typedef struct {
+    bool        game_mode_active;
+    atomic_int  preview_count;
+    atomic_int  error_code;
+    atomic_bool c1_done;
+    atomic_bool c2_done;
+    char        c1_text[128];
+    char        c2_text[128];
+} MultiClientState;
+
+static bool mc_is_game_mode(void *ud) {
+    return ((MultiClientState *)ud)->game_mode_active;
+}
+
+static char *mc_mock_asr(
+    const VollyConfig *cfg, const float *pcm, size_t n_samples,
+    const char *lang, const char *app_profile, bool is_edit, int max_tokens,
+    const atomic_bool *cancel, VollyPipelineStreamCb on_partial, void *cb_ud, void *ud
+) {
+    (void)cfg; (void)pcm; (void)n_samples; (void)app_profile; (void)is_edit;
+    (void)max_tokens; (void)cancel; (void)on_partial; (void)cb_ud; (void)ud;
+    if (volly_str_ieq(lang, "tr")) return volly_strdup("merhaba volly");
+    return volly_strdup("hello from desktop");
+}
+
+static void mc_on_preview(const VwpPreviewMsg *pm, void *ud) {
+    MultiClientState *ms = (MultiClientState *)ud;
+    if (pm && pm->word_count > 0) atomic_fetch_add(&ms->preview_count, 1);
+}
+
+static void mc_on_error(uint16_t code, const char *msg, void *ud) {
+    (void)msg;
+    atomic_store(&((MultiClientState *)ud)->error_code, (int)code);
+}
+
+static void mc_on_final_1(const VwpFinalMsg *fm, void *ud) {
+    MultiClientState *ms = (MultiClientState *)ud;
+    volly_strlcpy(ms->c1_text, fm->final_text ? fm->final_text : "", sizeof(ms->c1_text));
+    atomic_store(&ms->c1_done, true);
+}
+
+static void mc_on_final_2(const VwpFinalMsg *fm, void *ud) {
+    MultiClientState *ms = (MultiClientState *)ud;
+    volly_strlcpy(ms->c2_text, fm->final_text ? fm->final_text : "", sizeof(ms->c2_text));
+    atomic_store(&ms->c2_done, true);
+}
+
+static bool test_core_net_multi_client_preview_and_game_pause(void) {
+    if (!volly_tls_available()) return true;
+
+    char *rt = volly_user_runtime_dir();
+    char *cdir = volly_fs_join(rt, "volly-core-test-mc-certs");
+    free(rt);
+
+    MultiClientState ms;
+    memset(&ms, 0, sizeof(ms));
+
+    char tok[65];
+    ASSERT_TRUE(volly_tls_generate_token(tok));
+
+    static const VollyPipelineLlmOps kMockLlm = {
+        .cleanup   = mock_llm_cleanup,
+        .transform = mock_llm_transform,
+    };
+    VollyServerHooks hooks = {
+        .get_config          = e2e_get_cfg,
+        .transcribe_audio    = mc_mock_asr,
+        .llm_ops             = &kMockLlm,
+        .is_game_mode_active = mc_is_game_mode,
+        .cert_dir_override   = cdir,
+        .userdata            = &ms,
+    };
+    VollyServer *srv = volly_server_start("127.0.0.1", 0, tok, &hooks);
+    ASSERT_TRUE(srv != NULL);
+    VollyServerStatus sst;
+    volly_server_get_status(srv, &sst);
+
+    VollyRemoteParams p1;
+    memset(&p1, 0, sizeof(p1));
+    volly_strlcpy(p1.host, "127.0.0.1", sizeof(p1.host));
+    p1.port = sst.port;
+    volly_strlcpy(p1.token, tok, sizeof(p1.token));
+    volly_strlcpy(p1.cert_pin, sst.cert_fingerprint, sizeof(p1.cert_pin));
+    volly_strlcpy(p1.device_name, "phone-1", sizeof(p1.device_name));
+    p1.codec_pref = VOLLY_NET_CODEC_PCM16;
+
+    VollyRemoteParams p2 = p1;
+    volly_strlcpy(p2.device_name, "laptop-2", sizeof(p2.device_name));
+    p2.codec_pref = volly_codec_has_opus() ? VOLLY_NET_CODEC_OPUS : VOLLY_NET_CODEC_PCM16;
+
+    VollyRemoteCallbacks cb1 = { .on_preview = mc_on_preview, .on_final = mc_on_final_1, .on_error = mc_on_error, .userdata = &ms };
+    VollyRemoteCallbacks cb2 = { .on_final = mc_on_final_2, .userdata = &ms };
+
+    VollyRemoteClient *c1 = volly_remote_create(&p1, &cb1);
+    VollyRemoteClient *c2 = volly_remote_create(&p2, &cb2);
+    ASSERT_TRUE(c1 && c2);
+    ASSERT_TRUE(volly_remote_wait_ready(c1, 3000));
+    ASSERT_TRUE(volly_remote_wait_ready(c2, 3000));
+
+    volly_server_get_status(srv, &sst);
+    ASSERT_EQ_INT(sst.connected_clients, 2);
+
+    /* Stream 0.9s audio simultaneously from BOTH clients with independent per-session lang overrides! */
+    float voice[14400];
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(voice); i++) {
+        voice[i] = 0.30f * sinf(2.0f * 3.14159265f * 440.0f * (float)i / 16000.0f);
+    }
+    VollyRemoteSessionOpts o1 = { .cleanup_mode = VOLLY_CLEANUP_MINIMAL, .preview_enabled = true, .lang = "en", .app_profile = "chat" };
+    VollyRemoteSessionOpts o2 = { .cleanup_mode = VOLLY_CLEANUP_MINIMAL, .preview_enabled = false, .lang = "tr", .app_profile = "prose" };
+
+    ASSERT_TRUE(volly_remote_start_session(c1, &o1) > 0);
+    ASSERT_TRUE(volly_remote_start_session(c2, &o2) > 0);
+    ASSERT_TRUE(volly_remote_feed_pcm(c1, voice, VOLLY_ARRAY_LEN(voice)));
+    ASSERT_TRUE(volly_remote_feed_pcm(c2, voice, VOLLY_ARRAY_LEN(voice)));
+    ASSERT_TRUE(volly_remote_stop_session(c1, false, false));
+    ASSERT_TRUE(volly_remote_stop_session(c2, false, false));
+
+    for (int i = 0; i < 200 && (!atomic_load(&ms.c1_done) || !atomic_load(&ms.c2_done)); i++) {
+        volly_sleep_ms(10);
+    }
+    ASSERT_TRUE(atomic_load(&ms.c1_done) && atomic_load(&ms.c2_done));
+    ASSERT_STR_EQ(ms.c1_text, "hello from desktop");
+    ASSERT_STR_EQ(ms.c2_text, "merhaba volly");
+
+    /* Cancel mid-session must succeed cleanly */
+    ASSERT_TRUE(volly_remote_start_session(c1, &o1) > 0);
+    ASSERT_TRUE(volly_remote_feed_pcm(c1, voice, 1600));
+    ASSERT_TRUE(volly_remote_cancel_session(c1));
+
+    /* Game Mode pause: server returns VWP_AUTH_GAME_PAUSED error cleanly! */
+    ms.game_mode_active = true;
+    atomic_store(&ms.error_code, 0);
+    ASSERT_TRUE(volly_remote_start_session(c1, &o1) > 0);
+    ASSERT_TRUE(volly_remote_feed_pcm(c1, voice, 3200));
+    ASSERT_TRUE(volly_remote_stop_session(c1, false, false));
+    for (int i = 0; i < 150 && atomic_load(&ms.error_code) == 0; i++) volly_sleep_ms(10);
+    ASSERT_EQ_INT(atomic_load(&ms.error_code), VWP_AUTH_GAME_PAUSED);
+
+    volly_remote_destroy(c1);
+    volly_remote_destroy(c2);
+    volly_server_stop(srv);
+    free(cdir);
+    return true;
+}
+
 int main(void) {
     printf("Volly Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -1042,6 +1373,9 @@ int main(void) {
     run_case("vwp+codecs: VWP1 binary protocol & PCM16/Opus",  test_core_vwp_and_codecs);
     run_case("ws: RFC 6455 accept vector & masked framing",    test_core_ws_framing);
     run_case("net_e2e: TLS 1.3 cert-pin server<->client E2E",  test_core_tls13_server_client_e2e);
+    run_case("qr: ISO 18004 v1..v12 BCH/Golay & UTF-8 art",    test_core_qr_encoder);
+    run_case("pair+probe: URI, cert persist, probe & rotate",  test_core_pairing_probe_and_rotation);
+    run_case("net_multi: 2 concurrent clients, cancel & game", test_core_net_multi_client_preview_and_game_pause);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

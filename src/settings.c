@@ -22,6 +22,8 @@
 #include "core/volly_codec.h"
 #include "core/volly_glow.h"
 #include "core/volly_hw.h"
+#include "core/volly_qr.h"
+#include "core/volly_remote.h"
 #include "core/volly_tls.h"
 #include "physics.h"
 #include "render.h"
@@ -132,12 +134,13 @@ typedef enum {
     OID_HIST_DISK,
     /* Network */
     OID_SRV_ENABLED,
+    OID_PAIR_HOST,
+    OID_PAIR_REMOTE,
     OID_SRV_PORT,
     OID_REM_CODEC,
     OID_SRV_WAKE,
     OID_SRV_GAME_PAUSE,
     OID_REM_FALLBACK,
-    OID_SRV_ROTATE,
 } OptId;
 
 typedef struct {
@@ -238,15 +241,16 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Network",
-        .opt_count = 7,
+        .opt_count = 8,
         .opts = {
-            { OID_SRV_ENABLED,      "Host Server",  "Serve TLS 1.3 binary WebSocket API to phones & desktops",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_SRV_PORT,         "Server Port",  "TCP port for Volly TLS 1.3 WebSocket server",                 OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
-            { OID_REM_CODEC,        "Remote Codec", "Audio wire codec for thin-client mode (Auto/PCM16/Opus)",     OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_SRV_WAKE,         "Remote Wake",  "Allow remote clients to wake an idle local model",            OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_SRV_GAME_PAUSE,   "Game Pause",   "Pause remote inference jobs while Game Mode is active",       OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_REM_FALLBACK,     "Auto Fallback","Fall back to local model if remote server is offline",        OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_SRV_ROTATE,       "Rotate Token", "Generate a fresh 256-bit pre-shared server auth token",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_SRV_ENABLED,      "Host Server",    "Serve TLS 1.3 binary WebSocket API to phones & desktops",   OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PAIR_HOST,        "Pair Device",    "Display live scannable QR code & copyable pairing link",    OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_PAIR_REMOTE,      "Connect Remote", "Paste a pairing link from clipboard & test TLS 1.3 link",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_SRV_PORT,         "Server Port",    "TCP port for Volly TLS 1.3 WebSocket server",               OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
+            { OID_REM_CODEC,        "Remote Codec",   "Audio wire codec for thin-client mode (Auto/PCM16/Opus)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_SRV_WAKE,         "Remote Wake",    "Allow remote clients to wake an idle local model",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SRV_GAME_PAUSE,   "Game Pause",     "Pause remote inference jobs while Game Mode is active",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_REM_FALLBACK,     "Auto Fallback",  "Fall back to local model if remote server is offline",      OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
 };
@@ -273,11 +277,12 @@ static const int         kMaxRecVals[]    = { 60, 180, 300, 600, 1800 };
 static const char *const kMaxRecLabels[]  = { "1 min", "3 min", "5 min", "10 min", "30 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
-static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B · CPU", "Remote Server" };
-static const char *const kRmModLabels[]   = { "Keep", "Delete Cached" };
-static const char *const kCodecNames[]    = { "auto", "pcm16", "opus" };
-static const char *const kCodecLabels[]   = { "Auto", "PCM16", "Opus" };
-static const char *const kRotLabels[]     = { "Keep", "Generate New" };
+static const char *const kTierLabels[]       = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B · CPU", "Remote Server" };
+static const char *const kRmModLabels[]      = { "Keep", "Delete Cached" };
+static const char *const kCodecNames[]       = { "auto", "pcm16", "opus" };
+static const char *const kCodecLabels[]      = { "Auto", "PCM16", "Opus" };
+static const char *const kPairHostLabels[]   = { "Copy Link", "Rotate Token", "Toggle Host" };
+static const char *const kPairRemoteLabels[] = { "Paste & Pair", "Test Link", "Disconnect" };
 static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
 static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
 static const int         kDiskVals[]      = { 0, 50, 100, 250, 500, 1000, 5000, 50000 };
@@ -336,8 +341,18 @@ typedef struct {
     bool             cap_dirty;
     double           cap_save_at;
 
-    /* Transient status message for one-shot actions (Remove Models, Rotate Token) */
-    char             net_action_msg[96];
+    /* Transient status message & interactive QR/Paste pairing studio state */
+    char             net_action_msg[128];
+    VollyQr          pair_qr;
+    bool             pair_qr_valid;
+    char             pair_uri[512];
+    char             pair_ip[64];
+    char             pair_fp[65];
+    int              pair_host_idx;
+    int              pair_remote_idx;
+    GMutex           probe_mu;
+    bool             probe_inflight;
+    char             probe_status[160];
 
     /* 144 Hz overdamped springs */
     guint            tick_id;
@@ -578,8 +593,9 @@ static int opt_choice_count(OptId id) {
         case OID_SECONDARY_THEME: return 6;
         case OID_HIST_RAM:        return 8;
         case OID_HIST_DISK:       return 8;
+        case OID_PAIR_HOST:       return 3;
+        case OID_PAIR_REMOTE:     return 3;
         case OID_REM_CODEC:       return 3;
-        case OID_SRV_ROTATE:      return 2;
         default:                  return 2;
     }
 }
@@ -601,8 +617,9 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_SECONDARY_THEME: return kThemeLabels[CLAMP(idx, 0, 5)];
         case OID_HIST_RAM:        return kRamLabels[CLAMP(idx, 0, 7)];
         case OID_HIST_DISK:       return kDiskLabels[CLAMP(idx, 0, 7)];
+        case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 2)];
+        case OID_PAIR_REMOTE:     return kPairRemoteLabels[CLAMP(idx, 0, 2)];
         case OID_REM_CODEC:       return kCodecLabels[CLAMP(idx, 0, 2)];
-        case OID_SRV_ROTATE:      return kRotLabels[CLAMP(idx, 0, 1)];
         default:                  return idx ? "On" : "Off";
     }
 }
@@ -689,12 +706,13 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
             return (double)best;
         }
         case OID_SRV_ENABLED:      return c->server_enabled ? 1.0 : 0.0;
+        case OID_PAIR_HOST:        return (double)CLAMP(s->pair_host_idx, 0, 2);
+        case OID_PAIR_REMOTE:      return (double)CLAMP(s->pair_remote_idx, 0, 2);
         case OID_SRV_PORT:         return (double)(c->server_port > 0 ? c->server_port : 7878);
         case OID_REM_CODEC:        return (double)c->remote_codec;
         case OID_SRV_WAKE:         return c->server_allow_wake_from_idle ? 1.0 : 0.0;
         case OID_SRV_GAME_PAUSE:   return c->server_pause_in_game_mode ? 1.0 : 0.0;
         case OID_REM_FALLBACK:     return c->remote_auto_fallback ? 1.0 : 0.0;
-        case OID_SRV_ROTATE:       return 0.0;
     }
     return 0.0;
 }
@@ -730,6 +748,221 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
 }
 
 static void settings_apply_position(SettingsApp *s);
+
+/* ---------- Interactive Pairing Studio Helpers (QR + Clipboard Copy/Paste + Async Probe) ---------- */
+
+static void settings_refresh_pair_qr(SettingsApp *s) {
+    if (!s) return;
+    char *cert_dir = volly_tls_default_cert_dir();
+    char cp[512] = "", kp[512] = "";
+    bool cert_ok = cert_dir && volly_tls_ensure_server_cert(cert_dir, cp, sizeof(cp), kp, sizeof(kp), s->pair_fp);
+    free(cert_dir);
+    if (!cert_ok) {
+        s->pair_qr_valid = false;
+        return;
+    }
+
+    if (!s->cfg.server_token || !*s->cfg.server_token) {
+        char gen[65] = "";
+        if (volly_tls_generate_token(gen)) {
+            char qbuf[80];
+            snprintf(qbuf, sizeof(qbuf), "\"%s\"", gen);
+            volly_config_write_key(s->config_path, "server", "token", qbuf);
+            free(s->cfg.server_token);
+            s->cfg.server_token = volly_strdup(gen);
+        }
+    }
+
+    volly_net_local_ipv4(s->pair_ip, sizeof(s->pair_ip));
+    int port = s->cfg.server_port > 0 ? s->cfg.server_port : 7878;
+    if (volly_remote_build_pair_uri(s->pair_ip, port,
+                                    s->cfg.server_token ? s->cfg.server_token : "",
+                                    s->pair_fp, s->pair_uri, sizeof(s->pair_uri))) {
+        s->pair_qr_valid = volly_qr_encode_str(s->pair_uri, &s->pair_qr);
+    } else {
+        s->pair_qr_valid = false;
+    }
+}
+
+static bool settings_copy_clipboard(const char *text) {
+    if (!text || !*text) return false;
+    GdkDisplay *disp = gdk_display_get_default();
+    if (disp) {
+        GdkClipboard *cb = gdk_display_get_clipboard(disp);
+        if (cb) gdk_clipboard_set_text(cb, text);
+    }
+    /* Also feed wl-copy so clipboard persists cleanly after Quick Settings closes! */
+    g_autofree char *wlcopy = g_find_program_in_path("wl-copy");
+    if (wlcopy) {
+        char *argv[] = { wlcopy, NULL };
+        gint stdin_fd = -1;
+        if (g_spawn_async_with_pipes(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL,
+                                     NULL, &stdin_fd, NULL, NULL, NULL) && stdin_fd >= 0) {
+            ssize_t ignored = write(stdin_fd, text, strlen(text));
+            (void)ignored;
+            close(stdin_fd);
+            return true;
+        }
+    }
+    return disp != NULL;
+}
+
+static char *settings_read_clipboard(void) {
+    g_autofree char *wlpaste = g_find_program_in_path("wl-paste");
+    if (!wlpaste) return NULL;
+    char *argv[] = { wlpaste, "--no-newline", NULL };
+    char *out = NULL;
+    int status = 0;
+    if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &out, NULL, &status, NULL) &&
+        status == 0 && out && *out) {
+        return out;
+    }
+    g_free(out);
+    return NULL;
+}
+
+typedef struct {
+    SettingsApp      *s;
+    VollyRemoteParams params;
+} ProbeJob;
+
+static gpointer settings_probe_thread(gpointer arg) {
+    ProbeJob *pj = (ProbeJob *)arg;
+    VollyRemoteProbeResult res;
+    volly_remote_probe(&pj->params, 2500, &res);
+
+    g_mutex_lock(&pj->s->probe_mu);
+    if (res.ok) {
+        snprintf(pj->s->probe_status, sizeof(pj->s->probe_status),
+                 "Connected  ·  %s  ·  %.1f ms  ·  %s",
+                 res.tls_version[0] ? res.tls_version : "TLSv1.3",
+                 res.rtt_ms,
+                 res.server_model[0] ? res.server_model : "Volly");
+    } else {
+        snprintf(pj->s->probe_status, sizeof(pj->s->probe_status),
+                 "Offline  ·  %s", res.error[0] ? res.error : "Cannot reach server");
+    }
+    pj->s->probe_inflight = false;
+    g_mutex_unlock(&pj->s->probe_mu);
+    free(pj);
+    return NULL;
+}
+
+static void settings_start_remote_probe(SettingsApp *s) {
+    if (!s || !s->cfg.remote_host || !*s->cfg.remote_host) {
+        g_mutex_lock(&s->probe_mu);
+        snprintf(s->probe_status, sizeof(s->probe_status), "Not paired yet  ·  Select Paste & Pair (or Ctrl+V)");
+        g_mutex_unlock(&s->probe_mu);
+        return;
+    }
+    g_mutex_lock(&s->probe_mu);
+    if (s->probe_inflight) {
+        g_mutex_unlock(&s->probe_mu);
+        return;
+    }
+    s->probe_inflight = true;
+    snprintf(s->probe_status, sizeof(s->probe_status), "Testing TLS 1.3 -> %s:%d ...",
+             s->cfg.remote_host, s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
+    g_mutex_unlock(&s->probe_mu);
+
+    ProbeJob *pj = (ProbeJob *)calloc(1, sizeof(*pj));
+    if (!pj) return;
+    pj->s = s;
+    volly_strlcpy(pj->params.host, s->cfg.remote_host, sizeof(pj->params.host));
+    pj->params.port = s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878;
+    volly_strlcpy(pj->params.token, s->cfg.remote_token ? s->cfg.remote_token : "", sizeof(pj->params.token));
+    volly_strlcpy(pj->params.cert_pin, s->cfg.remote_cert_pin ? s->cfg.remote_cert_pin : "", sizeof(pj->params.cert_pin));
+    volly_strlcpy(pj->params.device_name, "volly-settings", sizeof(pj->params.device_name));
+    pj->params.codec_pref = s->cfg.remote_codec;
+
+    GThread *th = g_thread_new("volly-probe", settings_probe_thread, pj);
+    if (th) g_thread_unref(th);
+}
+
+static void settings_paste_and_pair(SettingsApp *s) {
+    if (!s) return;
+    g_autofree char *clip = settings_read_clipboard();
+    if (!clip || !*clip) {
+        g_mutex_lock(&s->probe_mu);
+        snprintf(s->probe_status, sizeof(s->probe_status), "Clipboard is empty — copy pairing link on host first");
+        g_mutex_unlock(&s->probe_mu);
+        return;
+    }
+    char host[128] = "", tok[128] = "", pin[65] = "";
+    int port = 7878;
+    if (!volly_remote_parse_pair_uri(clip, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin))) {
+        g_mutex_lock(&s->probe_mu);
+        snprintf(s->probe_status, sizeof(s->probe_status), "Clipboard has no valid volly:// pairing link");
+        g_mutex_unlock(&s->probe_mu);
+        return;
+    }
+
+    char qbuf[256];
+    s->cfg.remote_enabled = true;
+    free(s->cfg.remote_host);     s->cfg.remote_host     = volly_strdup(host);
+    s->cfg.remote_port = port;
+    free(s->cfg.remote_token);    s->cfg.remote_token    = volly_strdup(tok);
+    free(s->cfg.remote_cert_pin); s->cfg.remote_cert_pin = volly_strdup(pin);
+
+    volly_config_write_key(s->config_path, "remote", "enabled", "true");
+    snprintf(qbuf, sizeof(qbuf), "\"%s\"", host);
+    volly_config_write_key(s->config_path, "remote", "host", qbuf);
+    snprintf(qbuf, sizeof(qbuf), "%d", port);
+    volly_config_write_key(s->config_path, "remote", "port", qbuf);
+    snprintf(qbuf, sizeof(qbuf), "\"%s\"", tok);
+    volly_config_write_key(s->config_path, "remote", "token", qbuf);
+    snprintf(qbuf, sizeof(qbuf), "\"%s\"", pin);
+    volly_config_write_key(s->config_path, "remote", "cert_pin", qbuf);
+
+    settings_start_remote_probe(s);
+}
+
+static void settings_exec_pair_host(SettingsApp *s) {
+    if (!s) return;
+    if (!s->pair_qr_valid) settings_refresh_pair_qr(s);
+    if (s->pair_host_idx == 0) {
+        if (!s->cfg.server_enabled) {
+            s->cfg.server_enabled = true;
+            volly_config_write_key(s->config_path, "server", "enabled", "true");
+        }
+        if (s->pair_uri[0] && settings_copy_clipboard(s->pair_uri)) {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied pairing link to clipboard!");
+        } else {
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Could not access clipboard");
+        }
+    } else if (s->pair_host_idx == 1) {
+        char new_tok[65] = "";
+        if (volly_tls_generate_token(new_tok)) {
+            char qtok[80];
+            snprintf(qtok, sizeof(qtok), "\"%s\"", new_tok);
+            volly_config_write_key(s->config_path, "server", "token", qtok);
+            free(s->cfg.server_token);
+            s->cfg.server_token = volly_strdup(new_tok);
+            settings_refresh_pair_qr(s);
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Token rotated & QR updated!");
+        }
+    } else {
+        s->cfg.server_enabled = !s->cfg.server_enabled;
+        volly_config_write_key(s->config_path, "server", "enabled", s->cfg.server_enabled ? "true" : "false");
+        snprintf(s->net_action_msg, sizeof(s->net_action_msg),
+                 s->cfg.server_enabled ? "Host server enabled!" : "Host server paused");
+    }
+}
+
+static void settings_exec_pair_remote(SettingsApp *s) {
+    if (!s) return;
+    if (s->pair_remote_idx == 0) {
+        settings_paste_and_pair(s);
+    } else if (s->pair_remote_idx == 1) {
+        settings_start_remote_probe(s);
+    } else {
+        s->cfg.remote_enabled = false;
+        volly_config_write_key(s->config_path, "remote", "enabled", "false");
+        g_mutex_lock(&s->probe_mu);
+        snprintf(s->probe_status, sizeof(s->probe_status), "Disconnected  ·  Switched back to local model");
+        g_mutex_unlock(&s->probe_mu);
+    }
+}
 
 static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, double raw_val) {
     char tval[64];
@@ -1048,11 +1281,19 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_SRV_ENABLED:
             s->cfg.server_enabled = (raw_val > 0.5);
             volly_config_write_key(p, "server", "enabled", s->cfg.server_enabled ? "true" : "false");
+            if (s->cfg.server_enabled) settings_refresh_pair_qr(s);
+            break;
+        case OID_PAIR_HOST:
+            s->pair_host_idx = CLAMP((int)lrint(raw_val), 0, 2);
+            break;
+        case OID_PAIR_REMOTE:
+            s->pair_remote_idx = CLAMP((int)lrint(raw_val), 0, 2);
             break;
         case OID_SRV_PORT:
             s->cfg.server_port = CLAMP((int)lrint(raw_val), 1024, 65535);
             snprintf(tval, sizeof(tval), "%d", s->cfg.server_port);
             volly_config_write_key(p, "server", "port", tval);
+            settings_refresh_pair_qr(s);
             break;
         case OID_REM_CODEC: {
             int idx = CLAMP((int)lrint(raw_val), 0, 2);
@@ -1076,22 +1317,6 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             volly_config_write_key(p, "remote", "auto_fallback",
                                    s->cfg.remote_auto_fallback ? "true" : "false");
             break;
-        case OID_SRV_ROTATE: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 1);
-            if (idx == 1) {
-                char new_tok[65] = "";
-                if (volly_tls_generate_token(new_tok)) {
-                    char qtok[80];
-                    snprintf(qtok, sizeof(qtok), "\"%s\"", new_tok);
-                    volly_config_write_key(p, "server", "token", qtok);
-                    free(s->cfg.server_token);
-                    s->cfg.server_token = volly_strdup(new_tok);
-                    snprintf(s->net_action_msg, sizeof(s->net_action_msg),
-                             "Token rotated  ·  Run `volly pair` to reconnect");
-                }
-            }
-            break;
-        }
     }
 
     char vdisp[48];
@@ -2090,13 +2315,20 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
 
         } else if (opt->id == OID_HW_TIER) {
             int ti = current_hw_tier_idx(&s->cfg);
-            char spec[160];
+            char spec[180];
             if (ti == 3) {
-                if (s->cfg.remote_host && *s->cfg.remote_host) {
-                    snprintf(spec, sizeof(spec), "0 GB VRAM  ·  wss://%s:%d  (TLS 1.3)",
+                g_mutex_lock(&s->probe_mu);
+                bool has_probe = (s->probe_status[0] != '\0');
+                char pbuf[160];
+                volly_strlcpy(pbuf, s->probe_status, sizeof(pbuf));
+                g_mutex_unlock(&s->probe_mu);
+                if (has_probe) {
+                    volly_strlcpy(spec, pbuf, sizeof(spec));
+                } else if (s->cfg.remote_host && *s->cfg.remote_host) {
+                    snprintf(spec, sizeof(spec), "0 GB VRAM  ·  wss://%s:%d  ·  Ctrl+V to re-pair",
                              s->cfg.remote_host, s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
                 } else {
-                    snprintf(spec, sizeof(spec), "0 GB VRAM  ·  Run `volly pair connect <uri>`");
+                    snprintf(spec, sizeof(spec), "0 GB VRAM  ·  Press Ctrl+V with pairing link (or Network → Connect Remote)");
                 }
             } else if (ti == 0) {
                 snprintf(spec, sizeof(spec), "~5.3 GB VRAM  ·  5.4 GB  (Q4_K_M)");
@@ -2119,12 +2351,78 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             }
             draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
+        } else if (opt->id == OID_PAIR_HOST) {
+            if (!s->pair_qr_valid) settings_refresh_pair_qr(s);
+            double card_sz = 132.0;
+            double card_cy = pill_cy + dir * (104.0 - (1.0 - ed) * 16.0);
+            double card_x0 = opt_cx - 172.0;
+            double card_y0 = card_cy - card_sz * 0.5;
+
+            paint_soft_mist(s, cr, opt_cx, card_cy, 440.0, 168.0, 0.84 * ea);
+
+            if (s->pair_qr_valid && s->pair_qr.size > 0) {
+                /* Crisp high-contrast rounded white QR card with quiet zone (instant phone scan!) */
+                draw_rounded_rect(cr, card_x0, card_y0, card_sz, card_sz, 10.0);
+                cairo_set_source_rgba(cr, 0.98, 0.99, 1.0, 0.97 * ea);
+                cairo_fill(cr);
+
+                double qz   = 8.0;
+                double cell = (card_sz - qz * 2.0) / (double)s->pair_qr.size;
+                cairo_set_source_rgba(cr, 0.05, 0.06, 0.08, ea);
+                for (int qy = 0; qy < s->pair_qr.size; qy++) {
+                    for (int qx = 0; qx < s->pair_qr.size; qx++) {
+                        if (volly_qr_get(&s->pair_qr, qx, qy)) {
+                            cairo_rectangle(cr, card_x0 + qz + (double)qx * cell,
+                                            card_y0 + qz + (double)qy * cell,
+                                            cell + 0.15, cell + 0.15);
+                        }
+                    }
+                }
+                cairo_fill(cr);
+            }
+
+            /* Info column directly beside QR card */
+            double tx = card_x0 + card_sz + 20.0;
+            char ep_line[96], fp_line[64];
+            snprintf(ep_line, sizeof(ep_line), "wss://%s:%d  ·  %s",
+                     s->pair_ip[0] ? s->pair_ip : "127.0.0.1",
+                     s->cfg.server_port > 0 ? s->cfg.server_port : 7878,
+                     s->cfg.server_enabled ? "Live" : "Paused");
+            snprintf(fp_line, sizeof(fp_line), "Pin  %.8s : %.8s", s->pair_fp, s->pair_fp + 8);
+            const char *hint = s->net_action_msg[0]
+                ? s->net_action_msg
+                : "Scan QR on phone  ·  Enter to Copy Link";
+
+            draw_text_smooth(s, cr, ep_line, tx, card_cy - 24.0, -1, 12, 700, 1.0,
+                             0.96, 0.98, 1.0, ea, true, ed_moving);
+            draw_text_smooth(s, cr, fp_line, tx, card_cy, -1, 11, 500, 1.0,
+                             0.76, 0.82, 0.89, ea * 0.90, true, ed_moving);
+            draw_text_smooth(s, cr, hint, tx, card_cy + 24.0, -1, 11, 600, 1.0,
+                             ac.r, ac.g, ac.b, ea, true, ed_moving);
+
+        } else if (opt->id == OID_PAIR_REMOTE) {
+            char line[180];
+            g_mutex_lock(&s->probe_mu);
+            bool has_p = (s->probe_status[0] != '\0');
+            if (has_p) volly_strlcpy(line, s->probe_status, sizeof(line));
+            g_mutex_unlock(&s->probe_mu);
+            if (!has_p) {
+                if (s->cfg.remote_host && *s->cfg.remote_host) {
+                    snprintf(line, sizeof(line), "Paired -> wss://%s:%d  ·  Enter to Paste, Test, or Disconnect",
+                             s->cfg.remote_host, s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
+                } else {
+                    snprintf(line, sizeof(line), "Copy pairing link on host, then press Enter on Paste & Pair (or Ctrl+V)");
+                }
+            }
+            draw_text_smooth(s, cr, line, opt_cx, prev_y, 0, 12, 600, 1.0,
+                             has_p ? ac.r : 0.94, has_p ? ac.g : 0.97, has_p ? ac.b : 0.99, ea, true, ed_moving);
+
         } else if (opt->id == OID_SRV_ENABLED || opt->id == OID_SRV_PORT) {
             char ip[64] = "127.0.0.1";
             volly_net_local_ipv4(ip, sizeof(ip));
             char spec[160];
             if (s->cfg.server_enabled) {
-                snprintf(spec, sizeof(spec), "wss://%s:%d  ·  TLS 1.3  ·  `volly pair`",
+                snprintf(spec, sizeof(spec), "wss://%s:%d  ·  TLS 1.3  ·  Open Pair Device for QR & Link",
                          ip, s->cfg.server_port > 0 ? s->cfg.server_port : 7878);
             } else {
                 snprintf(spec, sizeof(spec), "Server off  ·  Enable to stream from phone or desktop");
@@ -2140,10 +2438,6 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
                 : ((s->cfg.remote_codec == VOLLY_NET_CODEC_PCM16)
                     ? "Lossless 16 kHz PCM16  ·  32 KB/s  (0 ms codec)"
                     : "Opus VOIP 24 kbps  ·  ~12× smaller for 5G/WAN");
-            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
-
-        } else if (opt->id == OID_SRV_ROTATE) {
-            const char *spec = s->net_action_msg[0] ? s->net_action_msg : "256-bit pre-shared token  ·  TLS 1.3 + SHA-256 pin";
             draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
         } else if (opt->id == OID_KV_CACHE) {
@@ -2234,8 +2528,8 @@ static void settings_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) 
 
     /* 2. Tight Cairo surface ONLY for the floating option/preview band (4x smaller than full window!). */
     bool above = settings_places_above(s);
-    float band_y0 = above ? fmaxf(0.0f, (float)(pill_cy - 196.0)) : 0.0f;
-    float band_y1 = above ? (float)h : fminf((float)h, (float)(pill_cy + 196.0));
+    float band_y0 = above ? fmaxf(0.0f, (float)(pill_cy - 236.0)) : 0.0f;
+    float band_y1 = above ? (float)h : fminf((float)h, (float)(pill_cy + 236.0));
     graphene_rect_t band = GRAPHENE_RECT_INIT(0.0f, band_y0, (float)w, fmaxf(4.0f, band_y1 - band_y0));
     cairo_t *cr = gtk_snapshot_append_cairo(snap, &band);
     draw_settings_floating_layer(s, cr, w, h, pill_cx, pill_cy, pill_h, ep);
@@ -2568,6 +2862,22 @@ static gboolean on_key_pressed(
     bool editing_pos = (s->editing && current_opt(s)->id == OID_POSITION);
     bool fine = ((state & GDK_SHIFT_MASK) != 0);
 
+    /* Direct Ctrl+C (copy host pairing link) & Ctrl+V (paste & pair remote server) shortcuts! */
+    if ((state & GDK_CONTROL_MASK) != 0) {
+        OptId cur_id = current_opt(s)->id;
+        if ((keyval == GDK_KEY_c || keyval == GDK_KEY_C) &&
+            (cur_id == OID_PAIR_HOST || cur_id == OID_SRV_ENABLED)) {
+            s->pair_host_idx = 0;
+            settings_exec_pair_host(s);
+            return TRUE;
+        }
+        if ((keyval == GDK_KEY_v || keyval == GDK_KEY_V) &&
+            (cur_id == OID_PAIR_REMOTE || cur_id == OID_HW_TIER)) {
+            settings_paste_and_pair(s);
+            return TRUE;
+        }
+    }
+
     /* Real-Time Custom Theme Studio controls (pure arrow keys + 1/2/3/Tab/Enter/Esc!) */
     if (s->editing && s->custom_studio) {
         if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q) {
@@ -2707,6 +3017,7 @@ static gboolean on_key_pressed(
         const SettingOpt *opt = current_opt(s);
         s->editing = true;
         if (opt->id == OID_CAPTIONS) s->cap_row = 0;
+        if (opt->id == OID_PAIR_HOST) { s->net_action_msg[0] = '\0'; settings_refresh_pair_qr(s); }
         vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
         sync_mic_meter(s);
         return TRUE;
@@ -2714,9 +3025,18 @@ static gboolean on_key_pressed(
 
     if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
         if (s->editing) {
+            OptId cid = current_opt(s)->id;
+            if (cid == OID_PAIR_HOST) {
+                settings_exec_pair_host(s);
+                return TRUE;
+            }
+            if (cid == OID_PAIR_REMOTE) {
+                settings_exec_pair_remote(s);
+                return TRUE;
+            }
             /* Pressing Enter on "Custom" inside HUD -> Theme launches the Real-Time Custom Theme Studio! */
             if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) &&
-                current_opt(s)->id == OID_THEME &&
+                cid == OID_THEME &&
                 (int)lrint(opt_get_value(s, OID_THEME)) == 5) {
                 custom_theme_enter(s);
                 sync_mic_meter(s);
@@ -2946,6 +3266,7 @@ static gboolean on_sigterm(gpointer ud) {
 int vox_settings_run(const char *config_path) {
     SettingsApp s;
     memset(&s, 0, sizeof(s));
+    g_mutex_init(&s.probe_mu);
     s.config_path = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_paths_init(&s.paths);
 
@@ -3028,5 +3349,6 @@ int vox_settings_run(const char *config_path) {
     g_free(s.config_path);
     vox_config_clear(&s.cfg);
     vox_paths_clear(&s.paths);
+    g_mutex_clear(&s.probe_mu);
     return status;
 }

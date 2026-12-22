@@ -103,6 +103,16 @@ bool volly_remote_ping(VollyRemoteClient *cli);
 /* Snapshot current connection status, RTT, TLS version, and server info. */
 void volly_remote_get_status(const VollyRemoteClient *cli, VollyRemoteStatus *out);
 
+/* Format a canonical `volly://host:port?t=<token>&fp=<pin>` pairing URI. */
+bool volly_remote_build_pair_uri(
+    const char *host,
+    int         port,
+    const char *token,
+    const char *pin,
+    char       *uri_out,
+    size_t      uri_cap
+);
+
 /* Parse a `volly://host:port?t=<token>&fp=<pin>` pairing URI into params. */
 bool volly_remote_parse_pair_uri(
     const char *uri,
@@ -113,6 +123,23 @@ bool volly_remote_parse_pair_uri(
     size_t      token_cap,
     char       *pin_out,
     size_t      pin_cap
+);
+
+typedef struct {
+    bool       ok;
+    double     rtt_ms;
+    VwpCodecId negotiated_codec;
+    char       tls_version[32];
+    char       server_model[64];
+    char       server_lang[16];
+    char       error[128];
+} VollyRemoteProbeResult;
+
+/* Fast synchronous one-shot TLS 1.3 + cert-pin + AUTH + PING probe (used by Quick Settings UI & tests). */
+bool volly_remote_probe(
+    const VollyRemoteParams *params,
+    int                      timeout_ms,
+    VollyRemoteProbeResult  *out
 );
 
 #ifdef __cplusplus
