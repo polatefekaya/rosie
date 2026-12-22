@@ -68,6 +68,21 @@ char *volly_gemma_generate_audio(
     double            *total_ms_out
 );
 
+/* Telemetry from the most recent generation call (for diagnostics & A/B benchmarking). */
+typedef struct {
+    double      encode_ms;
+    double      decode_ms;
+    double      total_ms;
+    size_t      prefix_cached_tokens;
+    size_t      gen_tokens;
+    size_t      spec_drafted;
+    size_t      spec_accepted;
+    bool        spec_active;
+    const char *kv_type_name;
+} VollyGemmaLastStats;
+
+void volly_gemma_get_last_stats(VollyGemmaLastStats *out);
+
 /* Preempt any running preview decode immediately so final ASR acquires the GPU in < 8 ms. */
 void volly_gemma_set_preempt_preview(bool preempt);
 

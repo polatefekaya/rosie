@@ -12,6 +12,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 
+#include "core/volly_audio_dsp.h"
 #include "core/volly_base.h"
 #include "core/volly_config.h"
 #include "core/volly_hallucination.h"
@@ -90,6 +91,7 @@ typedef struct {
     bool             wake_session;
     char            *edit_selection;
     char            *pause_buffer;
+    char             last_sentence[200];
     int64_t          last_activity_us;
 
     /* Auto-stop on silence tracking (accessed on WASAPI callback thread under pcm_lock) */
@@ -305,7 +307,7 @@ static void post_hud_kinetic(const char *text, const float *pcm, size_t n, const
 
 static DWORD WINAPI win_preview_worker(LPVOID arg) {
     WinApp *a = (WinApp *)arg;
-    const size_t max_win = (size_t)VOLLY_WIN_SAMPLE_RATE * 9;
+    const size_t max_win = (size_t)VOLLY_WIN_SAMPLE_RATE * 6;
     float *snap = (float *)malloc(max_win * sizeof(float));
     if (!snap) return 0;
 
@@ -366,20 +368,32 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     WinApp *a   = &g_app;
 
     const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
+    char win_title[128] = {0};
+    if (a->cfg.app_aware) volly_win_active_window_title(win_title, sizeof(win_title));
     char *result = NULL;
 
 #ifdef VOLLY_HAS_LLAMA
     if (!atomic_load(&a->cancel_req) && job->pcm && job->pcm_len > (size_t)(VOLLY_WIN_SAMPLE_RATE / 5)) {
+        VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(a->cfg.audio_noise_gate_db);
+        size_t dsp_len = 0;
+        float *dsp_pcm = volly_audio_dsp_process(job->pcm, job->pcm_len, VOLLY_WIN_SAMPLE_RATE, &dopts, &dsp_len, NULL);
+        const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : job->pcm;
+        size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : job->pcm_len;
+
         char *sys = job->voice_edit
             ? volly_llm_build_audio_raw_prompt(&a->cfg, job->lang)
-            : volly_llm_build_audio_dictation_prompt(&a->cfg, job->lang, profile);
+            : volly_llm_build_audio_dictation_prompt_ex(
+                  &a->cfg, job->lang, profile,
+                  win_title[0] ? win_title : NULL,
+                  a->last_sentence[0] ? a->last_sentence : NULL
+              );
         if (sys) {
             result = volly_gemma_generate_audio(
                 &a->cfg,
                 sys,
                 job->voice_edit ? "Transcribe the instruction." : "Transcribe and clean this dictation.",
-                job->pcm,
-                job->pcm_len,
+                use_pcm,
+                use_len,
                 0.0f,
                 512,
                 &a->cancel_req,
@@ -392,6 +406,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
             free(sys);
             if (result) a->model_loaded = true;
         }
+        free(dsp_pcm);
     }
 #endif
 
@@ -507,6 +522,8 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     free(job);
 
     if (final_out && *final_out) {
+        size_t fl = strlen(final_out);
+        volly_strlcpy(a->last_sentence, (fl > 180) ? (final_out + fl - 180) : final_out, sizeof(a->last_sentence));
         volly_history_append(a->ram_hist_path, a->disk_hist_path, &a->cfg, final_out, hist_tag);
         volly_win_paste_text(final_out, a->cfg.asr_restore_clipboard, do_submit);
     } else if (do_submit) {

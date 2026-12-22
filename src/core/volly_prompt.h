@@ -15,8 +15,18 @@ char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_pro
 char *volly_llm_build_edit_prompt(const VollyConfig *cfg, const char *app_profile);
 
 /* Build the single-pass native audio dictation + cleanup system prompt (Gemma 4 Audio).
- * `lang` is the active ISO-639-1 language code ("en", "tr", or NULL/"auto"). Caller frees with free().
+ * `lang` is the active ISO-639-1 language code ("en", "tr", or NULL/"auto").
+ * Optional `window_title` (e.g. "win_gpu.cpp — volly") and `prev_context` (last sentence)
+ * improve domain-term disambiguation and cross-sentence continuity. Caller frees with free().
  */
+char *volly_llm_build_audio_dictation_prompt_ex(
+    const VollyConfig *cfg,
+    const char        *lang,
+    const char        *app_profile,
+    const char        *window_title,
+    const char        *prev_context
+);
+
 char *volly_llm_build_audio_dictation_prompt(
     const VollyConfig *cfg,
     const char        *lang,

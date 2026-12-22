@@ -12,6 +12,7 @@
 
 #include "audio/audio.h"
 #include "compositor/compositor.h"
+#include "core/volly_audio_dsp.h"
 #include "core/volly_gemma_ctx.h"
 #include "core/volly_prompt.h"
 #include "deliver.h"
@@ -59,6 +60,7 @@ typedef struct {
     /* Background chunking (>26s) keeps stop-to-paste fast even on long multi-minute recordings. */
     size_t             committed_samples;
     GString           *committed_text;
+    char               last_sentence[200];
     bool               chunk_running;
     bool               chunk_queued;
     GThread           *chunk_worker;
@@ -277,18 +279,34 @@ static gpointer chunk_worker_thread(gpointer arg) {
     vox_config_load(&cfg, cfg_path, NULL, NULL);
 
     g_autofree char *lang = vox_active_language(&d->paths, &cfg);
-    char *sys_prompt = volly_llm_build_audio_dictation_prompt(&cfg, lang, "prose");
+    char prev_ctx[200] = {0};
+    g_mutex_lock(&d->lock);
+    if (d->committed_text && d->committed_text->len > 0) {
+        g_strlcpy(prev_ctx, d->committed_text->str, sizeof(prev_ctx));
+    } else if (d->last_sentence[0]) {
+        g_strlcpy(prev_ctx, d->last_sentence, sizeof(prev_ctx));
+    }
+    g_mutex_unlock(&d->lock);
+
+    char *sys_prompt = volly_llm_build_audio_dictation_prompt_ex(
+        &cfg, lang, "prose", NULL, prev_ctx[0] ? prev_ctx : NULL
+    );
 
     double enc_ms = 0.0, tot_ms = 0.0;
     char *text = NULL;
     if (!atomic_load(&d->cancel_requested) && sys_prompt &&
         slice_has_speech(job->pcm, job->pcm_len, cfg.audio_noise_gate_db)) {
+        VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(cfg.audio_noise_gate_db);
+        size_t dsp_len = 0;
+        float *dsp_pcm = volly_audio_dsp_process(job->pcm, job->pcm_len, VOX_AUDIO_SAMPLE_RATE, &dopts, &dsp_len, NULL);
+        const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : job->pcm;
+        size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : job->pcm_len;
         text = volly_gemma_generate_audio(
             &cfg,
             sys_prompt,
             "Transcribe and clean this dictation.",
-            job->pcm,
-            job->pcm_len,
+            use_pcm,
+            use_len,
             0.0f,
             384,
             &d->cancel_requested,
@@ -298,6 +316,7 @@ static gpointer chunk_worker_thread(gpointer arg) {
             &enc_ms,
             &tot_ms
         );
+        free(dsp_pcm);
     }
     free(sys_prompt);
 
@@ -403,9 +422,23 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         wctx.profile = "prose";
     }
 
+    char prev_ctx[200] = {0};
+    g_mutex_lock(&d->lock);
+    if (d->committed_text && d->committed_text->len > 0) {
+        size_t cl = d->committed_text->len;
+        const char *tail_p = (cl > 180) ? (d->committed_text->str + cl - 180) : d->committed_text->str;
+        g_strlcpy(prev_ctx, tail_p, sizeof(prev_ctx));
+    } else if (d->last_sentence[0]) {
+        g_strlcpy(prev_ctx, d->last_sentence, sizeof(prev_ctx));
+    }
+    g_mutex_unlock(&d->lock);
+
     char *sys_prompt = is_voice_edit
         ? volly_llm_build_audio_raw_prompt(&cfg, lang)
-        : volly_llm_build_audio_dictation_prompt(&cfg, lang, wctx.profile);
+        : volly_llm_build_audio_dictation_prompt_ex(
+              &cfg, lang, wctx.profile, cfg.app_aware ? wctx.title : NULL,
+              prev_ctx[0] ? prev_ctx : NULL
+          );
     vox_compositor_clear(&wctx);
 
     double enc_ms = 0.0, tot_ms = 0.0;
@@ -413,12 +446,19 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     char *tail_text = NULL;
     if (!atomic_load(&d->cancel_requested) && sys_prompt && tail_len > 0 &&
         slice_has_speech(job->pcm + job->tail_start, tail_len, cfg.audio_noise_gate_db)) {
+        VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(cfg.audio_noise_gate_db);
+        size_t dsp_len = 0;
+        float *dsp_pcm = volly_audio_dsp_process(
+            job->pcm + job->tail_start, tail_len, VOX_AUDIO_SAMPLE_RATE, &dopts, &dsp_len, NULL
+        );
+        const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : (job->pcm + job->tail_start);
+        size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : tail_len;
         tail_text = volly_gemma_generate_audio(
             &cfg,
             sys_prompt,
             is_voice_edit ? "Transcribe the instruction." : "Transcribe and clean this dictation.",
-            job->pcm + job->tail_start,
-            tail_len,
+            use_pcm,
+            use_len,
             0.0f,
             512,
             &d->cancel_requested,
@@ -428,6 +468,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
             &enc_ms,
             &tot_ms
         );
+        free(dsp_pcm);
     }
     free(sys_prompt);
 
@@ -449,12 +490,23 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     free(tail_text);
 
     if (combined && *combined) {
-        fprintf(stderr, "volly: gemma4 audio done in %.0f ms (enc=%.0f ms, lang=%s, tail=%.1fs, total=%.1fs, chars=%zu)\n",
-                tot_ms, enc_ms, (lang && *lang) ? lang : "auto",
+        VollyGemmaLastStats gs;
+        volly_gemma_get_last_stats(&gs);
+        double tps = (gs.decode_ms > 0.1) ? ((double)gs.gen_tokens * 1000.0 / gs.decode_ms) : 0.0;
+        double acc = (gs.spec_drafted > 0) ? (100.0 * (double)gs.spec_accepted / (double)gs.spec_drafted) : 0.0;
+        fprintf(stderr, "volly: gemma4 done in %.0f ms (enc=%.0f ms, dec=%.0f ms @ %.1f tok/s, spec=%.0f%%, pfx=%zu, lang=%s, tail=%.1fs, chars=%zu)\n",
+                tot_ms, enc_ms, gs.decode_ms, tps, acc, gs.prefix_cached_tokens,
+                (lang && *lang) ? lang : "auto",
                 (double)tail_len / (double)VOX_AUDIO_SAMPLE_RATE,
-                (double)job->pcm_len / (double)VOX_AUDIO_SAMPLE_RATE,
                 strlen(combined));
         fflush(stderr);
+        if (!is_voice_edit) {
+            size_t cl = strlen(combined);
+            const char *tail_p = (cl > 180) ? (combined + cl - 180) : combined;
+            g_mutex_lock(&d->lock);
+            g_strlcpy(d->last_sentence, tail_p, sizeof(d->last_sentence));
+            g_mutex_unlock(&d->lock);
+        }
     }
 
     g_free(job->pcm);

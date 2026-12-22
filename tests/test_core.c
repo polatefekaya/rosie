@@ -2,6 +2,7 @@
  *
  * Proves that `src/core/` is 100% self-contained portable C17 ready for Linux, Windows, and macOS.
  */
+#include "core/volly_audio_dsp.h"
 #include "core/volly_base.h"
 #include "core/volly_config.h"
 #include "core/volly_glow.h"
@@ -141,7 +142,7 @@ static bool test_core_config_and_prompts(void) {
 
     char *aprompt = volly_llm_build_audio_dictation_prompt(&cfg, "tr", "terminal");
     ASSERT_TRUE(strstr(aprompt, "Turkish") != NULL);
-    ASSERT_TRUE(strstr(aprompt, "V-o-l-l-y") != NULL);
+    ASSERT_TRUE(strstr(aprompt, "Volly") != NULL);
     ASSERT_TRUE(strstr(aprompt, "Hyprland") != NULL);
     free(aprompt);
 
@@ -314,6 +315,49 @@ static bool test_core_hw_and_config_writer(void) {
     return true;
 }
 
+static bool test_core_audio_dsp_and_context_prompt(void) {
+    /* 1. Build a 5.0 s clip: 1.5 s silence + 2.0 s quiet 440 Hz tone + 60 Hz hum + 1.5 s silence */
+    const int sr = 16000;
+    const size_t n = (size_t)(sr * 5);
+    float *pcm = (float *)calloc(n, sizeof(float));
+    ASSERT_TRUE(pcm != NULL);
+    for (size_t i = 0; i < n; i++) {
+        float hum = 0.012f * sinf((float)(2.0 * 3.1415926535 * 60.0 * (double)i / (double)sr));
+        float sig = (i >= (size_t)(sr * 15 / 10) && i < (size_t)(sr * 35 / 10))
+            ? (0.03f * sinf((float)(2.0 * 3.1415926535 * 440.0 * (double)i / (double)sr)))
+            : 0.0f;
+        pcm[i] = sig + hum;
+    }
+
+    VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(-32.0);
+    VollyAudioDspStats st = {0};
+    size_t out_n = 0;
+    float *out = volly_audio_dsp_process(pcm, n, sr, &dopts, &out_n, &st);
+    ASSERT_TRUE(out != NULL);
+    ASSERT_TRUE(st.has_speech);
+    /* Leading & trailing 1.5 s silence trimmed cleanly -> out_secs between 2.2 s and 3.1 s */
+    ASSERT_TRUE(st.out_secs >= 2.2 && st.out_secs <= 3.1);
+    /* Quiet tone boosted toward -18 dBFS */
+    ASSERT_TRUE(st.applied_gain_db > 6.0);
+    free(out);
+    free(pcm);
+
+    /* 2. Context-aware positive prompt includes window title, prior sentence & Turkish orthography */
+    VollyConfig cfg = {0};
+    volly_config_load(&cfg, NULL, NULL, NULL);
+    char *tr_p = volly_llm_build_audio_dictation_prompt_ex(
+        &cfg, "tr", "code", "win_gpu.cpp — volly", "Previously we fixed DirectComposition."
+    );
+    ASSERT_TRUE(tr_p != NULL);
+    ASSERT_TRUE(strstr(tr_p, "Turkish") != NULL);
+    ASSERT_TRUE(strstr(tr_p, "win_gpu.cpp") != NULL);
+    ASSERT_TRUE(strstr(tr_p, "DirectComposition") != NULL);
+    ASSERT_TRUE(strstr(tr_p, "Volly") != NULL);
+    free(tr_p);
+    volly_config_clear(&cfg);
+    return true;
+}
+
 int main(void) {
     printf("Volly Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -324,6 +368,7 @@ int main(void) {
     run_case("history: pure-C17 JSONL RAM + disk rings",       test_core_history_ring);
     run_case("glow: pure-C17 portable GPU BGRA renderer",      test_core_glow_renderer);
     run_case("hw+writer: GPU tier probe & TOML writer",        test_core_hw_and_config_writer);
+    run_case("audio_dsp+ctx: HPF, norm, VAD & window context", test_core_audio_dsp_and_context_prompt);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

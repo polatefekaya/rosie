@@ -12,6 +12,9 @@ extern "C" {
 /* Classify the currently focused Windows app into "code", "terminal", "chat", or "prose". */
 const char *volly_win_active_app_profile(void);
 
+/* Retrieve UTF-8 title of the currently focused window for domain-term disambiguation. */
+bool volly_win_active_window_title(char *out, size_t cap);
+
 /* Copy UTF-8 text to the Windows clipboard without pasting (e.g., Shift+Enter / Ctrl+C in History Picker). */
 bool volly_win_copy_text(const char *utf8_text);
 

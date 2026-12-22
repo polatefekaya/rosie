@@ -88,6 +88,21 @@ const char *volly_win_active_app_profile(void) {
     return "prose";
 }
 
+bool volly_win_active_window_title(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    wchar_t wtitle[256] = {0};
+    int n = GetWindowTextW(fg, wtitle, 255);
+    if (n <= 0) return false;
+    char *u8 = wide_to_utf8(wtitle);
+    if (!u8) return false;
+    volly_strlcpy(out, u8, cap);
+    free(u8);
+    return out[0] != '\0';
+}
+
 static wchar_t *read_clipboard_wide(void) {
     if (!OpenClipboard(NULL)) return NULL;
     wchar_t *copy = NULL;

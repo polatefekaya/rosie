@@ -19,6 +19,7 @@ add_library(volly_core STATIC
     src/core/volly_prompt.c
     src/core/volly_glow.c
     src/core/volly_hw.c
+    src/core/volly_audio_dsp.c
 )
 target_include_directories(volly_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(MSVC)

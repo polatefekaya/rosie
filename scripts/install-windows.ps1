@@ -67,23 +67,27 @@ if (Test-Path $uninSrc) {
 }
 Write-Host "[OK] Installed volly.exe + Vulkan & ONNX runtime DLLs to $InstallDir" -ForegroundColor Green
 
-# 2. Download verified official ggml-org Gemma 4 GGUF + Q8_0 Audio mmproj (skips if already downloaded!)
+# 2. Download verified Gemma 4 Q4_K_M GGUF + Q8_0 Audio mmproj + 94 MB MTP Speculative Assistant
 if ($Model -eq "e2b") {
     $modelTag  = "gemma4:e2b"
-    $ggufUrl   = "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf"
+    $ggufUrl   = "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf"
     $mmprojUrl = "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf"
+    $mtpUrl    = "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mtp-gemma-4-E2B-it-Q8_0.gguf"
     $ggufOut   = Join-Path $ModelsDir "gemma4-e2b.gguf"
     $mmprojOut = Join-Path $ModelsDir "mmproj-gemma4-e2b.gguf"
+    $mtpOut    = Join-Path $ModelsDir "mtp-gemma4-e2b.gguf"
 } else {
     $modelTag  = "gemma4:e4b"
-    $ggufUrl   = "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf"
+    $ggufUrl   = "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf"
     $mmprojUrl = "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/mmproj-gemma-4-E4B-it-Q8_0.gguf"
+    $mtpUrl    = "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/mtp-gemma-4-E4B-it-Q8_0.gguf"
     $ggufOut   = Join-Path $ModelsDir "gemma4-e4b.gguf"
     $mmprojOut = Join-Path $ModelsDir "mmproj-gemma4-e4b.gguf"
+    $mtpOut    = Join-Path $ModelsDir "mtp-gemma4-e4b.gguf"
 }
 
-function Download-WithResume([string]$Url, [string]$Dest, [string]$Label) {
-    if ((Test-Path $Dest) -and ((Get-Item $Dest).Length -gt 100MB)) {
+function Download-WithResume([string]$Url, [string]$Dest, [string]$Label, [long]$MinBytes = 100MB) {
+    if ((Test-Path $Dest) -and ((Get-Item $Dest).Length -gt $MinBytes)) {
         Write-Host "[OK] $Label already exists: $Dest" -ForegroundColor Green
         return
     }
@@ -97,8 +101,9 @@ function Download-WithResume([string]$Url, [string]$Dest, [string]$Label) {
     Write-Host "[OK] Saved $Label" -ForegroundColor Green
 }
 
-Download-WithResume $ggufUrl   $ggufOut   "Gemma 4 ($Model) GGUF"
-Download-WithResume $mmprojUrl $mmprojOut "Gemma 4 ($Model) Audio mmproj"
+Download-WithResume $ggufUrl   $ggufOut   "Gemma 4 ($Model Q4_K_M) GGUF" 1000MB
+Download-WithResume $mmprojUrl $mmprojOut "Gemma 4 ($Model) Audio mmproj" 100MB
+Download-WithResume $mtpUrl    $mtpOut    "Gemma 4 ($Model) 94 MB MTP Speculative Draft" 40MB
 
 # 3. Write starter config.toml if missing (with chosen model + 3-layer Game Mode enabled!)
 if (-not (Test-Path $ConfigPath)) {
