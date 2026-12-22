@@ -5,7 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.ColorDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
@@ -133,6 +133,9 @@ class VollyImeService : InputMethodService() {
     }
 
     override fun onCreate() {
+        // Restore true floating bottom-docked InputMethod window theme (Application uses
+        // Theme.AppCompat.NoActionBar for MainActivity, which would otherwise make the IME fullscreen!).
+        setTheme(android.R.style.Theme_DeviceDefault_InputMethod)
         super.onCreate()
         prefs = VollyPrefs(this)
         cfg = prefs.load()
@@ -153,31 +156,44 @@ class VollyImeService : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
+        // Keep the IME window background transparent so Volly floats cleanly at the bottom
+        // with a feathered top fade (NEVER hijacking the screen with an opaque wall!).
+        window?.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            navigationBarColor = Color.rgb(8, 11, 16)
+        }
+
         val dp = resources.displayMetrics.density
         val isLandscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        val panelHeight = ((if (isLandscape) 186f else 228f) * dp).toInt()
+        val hudHeightPx = ((if (isLandscape) 128f else 142f) * dp).toInt()
+        val barHeightPx = (44f * dp).toInt()
+        val totalPanelHeightPx = hudHeightPx + barHeightPx
+
+        // CRITICAL: WRAP_CONTENT root + fixed-height children guarantees Android's InputMethodService
+        // NEVER expands mInputFrame to full-screen!
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.rgb(8, 11, 16))
+            setBackgroundColor(Color.TRANSPARENT)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                panelHeight,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
 
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.TRANSPARENT)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
             )
         }
 
-        // Top + Center: Reactive Smoked-Obsidian Volly Voice HUD
-        val hud = VollyHudView(this).apply {
+        // Top + Center: Reactive Smoked-Obsidian Volly Voice HUD (explicit fixed height!)
+        val hud = VollyHudView(this, hudHeightPx).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
+                hudHeightPx,
             )
             holdToTalk = cfg.holdToTalk
             setLanguage(cfg.lang)
@@ -188,14 +204,24 @@ class VollyImeService : InputMethodService() {
         hudView = hud
         col.addView(hud)
 
-        // Bottom Utility Row (5 sleek icon buttons — ZERO QWERTY letter keys!)
+        // Bottom Utility Row — dark obsidian base with centered compact icons (balanced on phones & tablets!)
+        val barContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(238, 8, 11, 16))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                barHeightPx,
+            )
+        }
+        val screenW = resources.displayMetrics.widthPixels
+        val barInnerW = minOf(screenW, (360f * dp).toInt())
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((14f * dp).toInt(), (4f * dp).toInt(), (14f * dp).toInt(), (12f * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                (56f * dp).toInt(),
+            setPadding((10f * dp).toInt(), (2f * dp).toInt(), (10f * dp).toInt(), (6f * dp).toInt())
+            layoutParams = FrameLayout.LayoutParams(
+                barInnerW,
+                barHeightPx,
+                Gravity.CENTER_HORIZONTAL,
             )
         }
 
@@ -233,16 +259,17 @@ class VollyImeService : InputMethodService() {
         listOf(globeBtn, lang, histBtn, cfgBtn, bsBtn, sendBtn).forEach { b ->
             bar.addView(b)
         }
-        col.addView(bar)
+        barContainer.addView(bar)
+        col.addView(barContainer)
         root.addView(col)
 
-        // Inline History Drawer Overlay (hidden until user taps ↺)
+        // Inline History Drawer Overlay (exact panel height — never stretches!)
         val overlay = FrameLayout(this).apply {
             visibility = View.GONE
             setBackgroundColor(Color.argb(246, 9, 12, 18))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
+                totalPanelHeightPx,
             )
         }
         val ovCol = LinearLayout(this).apply {

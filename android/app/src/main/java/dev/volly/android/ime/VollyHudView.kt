@@ -23,16 +23,21 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * Locked 60/120 Hz Smoked-Obsidian Volly Voice HUD (zero per-frame shader allocations).
+ * Locked 60/120 Hz Floating Smoked-Obsidian Volly Voice HUD (zero per-frame allocations).
  *
- * Parity with Linux Volly (`src/caption.c` + `src/render.c`):
- *  - Pre-cached ambient glow & gradient shaders animated via Shader.setLocalMatrix (0 allocs/frame)
- *  - Fixed-geometry frosted pill (zero horizontal jitter) with critically-damped 26-bar waveform
- *  - Overdamped Kinetic Caption Engine: per-word alpha/rise/pop/x/y springs + LCP word persistence
+ * Visual & physics parity with Linux Volly (`src/caption.c` + `src/render.c`):
+ *  - Compact fixed height (`onMeasure` enforces exact height -> NEVER expands fullscreen!)
+ *  - Feathered top-to-bottom dark mist + ONE continuous bottom-anchored elliptical ambient glow
+ *    (unit-circle 5-stop Gaussian RadialGradient scaled by Matrix -> ZERO hard oval clip edges!)
+ *  - Fixed-geometry frosted pill (zero horizontal jitter) with overdamped 26-bar waveform
+ *  - Overdamped Kinetic Caption Engine: per-word alpha/rise/pop/x/y springs + LCP preservation
  *    + 2-line centered word wrap + expressive loudness typography + live punctuation
  *  - 0.0% idle CPU: automatically halts Choreographer ticks once all springs settle
  */
-class VollyHudView(context: Context) : View(context) {
+class VollyHudView(
+    context: Context,
+    private val fixedHeightPx: Int = 0,
+) : View(context) {
 
     enum class Mode { IDLE, RECORDING, PROCESSING }
 
@@ -42,6 +47,7 @@ class VollyHudView(context: Context) : View(context) {
     var holdToTalk: Boolean = false
 
     private val dp = resources.displayMetrics.density
+    private val resolvedHeightPx = if (fixedHeightPx > 0) fixedHeightPx else (142f * dp).toInt()
     private fun spPx(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v, resources.displayMetrics)
 
@@ -109,8 +115,8 @@ class VollyHudView(context: Context) : View(context) {
     ) {
         // Overdamped springs (c >= 2*sqrt(k)) -> buttery glide, zero overshoot, zero teleporting!
         val alpha = Spring(0f, 260f, 34f)
-        val yOff = Spring(7f, 260f, 34f)
-        val pop = Spring(0.88f, 280f, 35f)
+        val yOff = Spring(5f, 260f, 34f)
+        val pop = Spring(0.90f, 280f, 35f)
         val xPos = Spring(0f, 240f, 33f)
         val yPos = Spring(0f, 240f, 33f)
         var targetX = 0f
@@ -126,9 +132,11 @@ class VollyHudView(context: Context) : View(context) {
     // --- Reusable Paints, Geometry & Pre-Cached Shaders (ZERO per-frame allocs!) ---
     private val pillRect = RectF()
     private val scrimRect = RectF()
-    private val shaderMatrix = Matrix()
-    private var topGlowShader: RadialGradient? = null
-    private var pillHaloShader: RadialGradient? = null
+    private val outerGlowMatrix = Matrix()
+    private val innerGlowMatrix = Matrix()
+    private var backdropShader: LinearGradient? = null
+    private var outerGlowShader: RadialGradient? = null
+    private var innerGlowShader: RadialGradient? = null
     private var waveBarShader: LinearGradient? = null
     private var cachedPalKey: Int = -1
     private var cachedW: Int = 0
@@ -141,20 +149,26 @@ class VollyHudView(context: Context) : View(context) {
     private var lastTimerSec: Long = -1L
     private var cachedTimerText: String = "0:00"
 
+    private val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val outerGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val innerGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.0f * dp
-        color = Color.argb(26, 255, 255, 255)
+        color = Color.argb(30, 255, 255, 255)
     }
-    private val topGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private val boldTypeface = Typeface.create("sans-serif", Typeface.BOLD)
     private val medTypeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        setMeasuredDimension(w, resolvedHeightPx)
+    }
 
     private fun paletteKey(): Int = when {
         editMode -> 2
@@ -184,55 +198,75 @@ class VollyHudView(context: Context) : View(context) {
         val pk = paletteKey()
         val iw = w.toInt()
         val ih = h.toInt()
-        if (pk == cachedPalKey && iw == cachedW && ih == cachedH && topGlowShader != null) return
+        if (pk == cachedPalKey && iw == cachedW && ih == cachedH && outerGlowShader != null) return
         cachedPalKey = pk
         cachedW = iw
         cachedH = ih
 
         // Fixed pill geometry (never resizes horizontally -> ZERO jiggle!)
-        val pillW = min(w - 36f * dp, 268f * dp)
-        val pillH = 52f * dp
-        val pillCy = h - 34f * dp
+        val pillW = min(w - 36f * dp, 260f * dp)
+        val pillH = 46f * dp
+        val pillCy = h - 28f * dp
         pillRect.set((w - pillW) * 0.5f, pillCy - pillH * 0.5f, (w + pillW) * 0.5f, pillCy + pillH * 0.5f)
         scrimRect.set(
             pillRect.centerX() - 48f * dp,
-            pillRect.centerY() - 13f * dp,
+            pillRect.centerY() - 12f * dp,
             pillRect.centerX() + 48f * dp,
-            pillRect.centerY() + 13f * dp,
+            pillRect.centerY() + 12f * dp,
         )
 
         val pal = paletteColors()
         cachedPal = pal
-        val glowR = max(64f, w * 0.58f)
-        topGlowShader = RadialGradient(
-            w * 0.5f,
-            -14f * dp,
-            glowR,
+
+        // Feathered top-to-bottom smoked-obsidian backdrop (blends seamlessly into the app above!)
+        backdropShader = LinearGradient(
+            0f, 0f, 0f, h,
             intArrayOf(
-                Color.argb(135, Color.red(pal[1]), Color.green(pal[1]), Color.blue(pal[1])),
-                Color.argb(58, Color.red(pal[0]), Color.green(pal[0]), Color.blue(pal[0])),
-                Color.TRANSPARENT,
+                Color.argb(0, 8, 11, 16),
+                Color.argb(150, 8, 11, 16),
+                Color.argb(226, 8, 11, 16),
+                Color.argb(238, 8, 11, 16),
             ),
-            floatArrayOf(0f, 0.48f, 1f),
+            floatArrayOf(0f, 0.24f, 0.65f, 1f),
             Shader.TileMode.CLAMP,
         )
-        topGlowPaint.shader = topGlowShader
+        backdropPaint.shader = backdropShader
 
-        pillHaloShader = RadialGradient(
-            w * 0.5f,
-            pillCy + 4f * dp,
-            max(48f, pillW * 0.60f),
+        // Continuous bottom-anchored 5-stop Gaussian elliptical wash (ZERO clipped oval edges!)
+        // Unit-circle RadialGradient scaled by Matrix(rx, ry) so it fades to 0% BEFORE top edge.
+        val c0 = pal[0]
+        val c1 = pal[1]
+        val c2 = pal[2]
+        outerGlowShader = RadialGradient(
+            0f, 0f, 1f,
             intArrayOf(
-                Color.argb(115, Color.red(pal[0]), Color.green(pal[0]), Color.blue(pal[0])),
+                Color.argb(128, Color.red(c1), Color.green(c1), Color.blue(c1)),
+                Color.argb(82, Color.red(c0), Color.green(c0), Color.blue(c0)),
+                Color.argb(34, Color.red(c2), Color.green(c2), Color.blue(c2)),
+                Color.argb(9, Color.red(c0), Color.green(c0), Color.blue(c0)),
                 Color.TRANSPARENT,
             ),
-            floatArrayOf(0f, 1f),
+            floatArrayOf(0f, 0.26f, 0.54f, 0.80f, 1f),
             Shader.TileMode.CLAMP,
         )
-        haloPaint.shader = pillHaloShader
+        outerGlowPaint.shader = outerGlowShader
 
-        val waveLeft = pillRect.left + 66f * dp
-        val waveRight = pillRect.right - 20f * dp
+        // Soft diffused inner pill bloom (full-canvas rect, NEVER drawOval -> zero hard edges!)
+        innerGlowShader = RadialGradient(
+            0f, 0f, 1f,
+            intArrayOf(
+                Color.argb(110, Color.red(c0), Color.green(c0), Color.blue(c0)),
+                Color.argb(46, Color.red(c1), Color.green(c1), Color.blue(c1)),
+                Color.argb(10, Color.red(c2), Color.green(c2), Color.blue(c2)),
+                Color.TRANSPARENT,
+            ),
+            floatArrayOf(0f, 0.38f, 0.72f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        innerGlowPaint.shader = innerGlowShader
+
+        val waveLeft = pillRect.left + 64f * dp
+        val waveRight = pillRect.right - 18f * dp
         waveBarShader = LinearGradient(
             waveLeft, pillRect.top, waveRight, pillRect.bottom,
             pal, null, Shader.TileMode.CLAMP,
@@ -271,6 +305,8 @@ class VollyHudView(context: Context) : View(context) {
         when (newMode) {
             Mode.RECORDING -> {
                 recordStartMs = SystemClock.elapsedRealtime()
+                lastTimerSec = -1L
+                cachedTimerText = "0:00"
                 kineticWords.clear()
                 streamText = ""
                 latestMicLevel = 0f
@@ -364,7 +400,7 @@ class VollyHudView(context: Context) : View(context) {
             val iw = incoming[i]
             val u = iw.loudness.toDouble().coerceIn(0.0, 1.0)
             val shaped = 0.55 * (ln1p(2.5 * u) / ln1p(2.5)) + 0.45 * u.pow(1.35)
-            val px = spPx((13.0 + 9.5 * shaped).toFloat())
+            val px = spPx((13.0 + 8.5 * shaped).toFloat())
             val bold = u >= 0.52
             val w = measureWordWidth(iw.text, px, bold)
             kineticWords.add(
@@ -403,16 +439,15 @@ class VollyHudView(context: Context) : View(context) {
         return textPaint.measureText(text)
     }
 
-    /** Multi-line centered word layout (up to 2 crisp lines above the pill, never clipping!). */
+    /** Multi-line centered word layout (up to 2 crisp lines cleanly above the pill). */
     private fun layoutKineticWords(w: Float) {
         layoutDirty = false
         if (kineticWords.isEmpty() || w <= 0f) return
 
         val padX = 18f * dp
-        val maxW = max(80f, w - padX * 2f)
+        val maxW = min(max(80f, w - padX * 2f), 580f * dp)
         val spaceW = 5.5f * dp
 
-        // Greedy wrap into lines, then show the most recent 2 lines smoothly
         val lines = ArrayList<ArrayList<KineticWord>>(4)
         var curLine = ArrayList<KineticWord>(8)
         var curW = 0f
@@ -433,10 +468,10 @@ class VollyHudView(context: Context) : View(context) {
         if (curLine.isNotEmpty()) lines.add(curLine)
 
         val shown = if (lines.size > 2) lines.subList(lines.size - 2, lines.size) else lines
-        val captionTop = 10f * dp
-        val captionBottom = pillRect.top - 12f * dp
+        val captionTop = 14f * dp
+        val captionBottom = pillRect.top - 10f * dp
         val captionCenterY = (captionTop + captionBottom) * 0.5f
-        val lineStep = 26f * dp
+        val lineStep = 28f * dp
         val firstBaseline = if (shown.size == 1) {
             captionCenterY + 6f * dp
         } else {
@@ -482,7 +517,7 @@ class VollyHudView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val inPill = pillRect.contains(event.x, event.y) ||
-            (event.y > height * 0.42f && event.y < height * 0.98f)
+            (event.y > pillRect.top - 16f * dp && event.y < height.toFloat())
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (inPill) {
@@ -554,33 +589,39 @@ class VollyHudView(context: Context) : View(context) {
         val targetGlow = when (mode) {
             Mode.RECORDING -> 0.80f + 0.20f * smoothVol
             Mode.PROCESSING -> 0.76f
-            Mode.IDLE -> if (editMode) 0.45f else 0.22f
+            Mode.IDLE -> if (editMode) 0.45f else 0.24f
         }
         glowAlpha += (targetGlow - glowAlpha) * min(1f, dt * 7f)
         if (abs(targetGlow - glowAlpha) > 0.008f) anyMoving = true
 
-        // 2. Top bezel ambient glow (zero shader allocations — uses cached shader + local matrix!)
-        val driftX = sin(animTime * 1.15f) * (w * 0.05f)
-        shaderMatrix.setTranslate(driftX, 0f)
-        topGlowShader?.setLocalMatrix(shaderMatrix)
-        topGlowPaint.alpha = (glowAlpha * 255f).toInt().coerceIn(0, 255)
-        canvas.drawRect(0f, 0f, w, h, topGlowPaint)
+        // 2. Feathered smoked-obsidian backdrop (transparent at top -> dark at bottom)
+        canvas.drawRect(0f, 0f, w, h, backdropPaint)
 
-        // 3. Kinetic Live Expressive Caption Bar (above the pill)
+        // 3. Continuous bottom-anchored elliptical ambient glow (ZERO clipping, matches Linux Volly!)
+        val driftX = sin(animTime * 1.15f) * min(42f * dp, w * 0.06f)
+        val outerRx = min(w * 0.56f, 340f * dp) * (0.94f + 0.08f * smoothVol)
+        val outerRy = h * (0.86f + 0.08f * smoothVol)
+        outerGlowMatrix.setScale(outerRx, outerRy)
+        outerGlowMatrix.postTranslate(w * 0.5f + driftX, h + 6f * dp)
+        outerGlowShader?.setLocalMatrix(outerGlowMatrix)
+        outerGlowPaint.alpha = (glowAlpha * 240f).toInt().coerceIn(0, 255)
+        canvas.drawRect(0f, 0f, w, h, outerGlowPaint)
+
+        // Soft diffused inner bloom behind pill (drawn on full canvas -> ZERO hard oval edges!)
+        val innerRx = pillRect.width() * 0.72f
+        val innerRy = pillRect.height() * 1.25f
+        innerGlowMatrix.setScale(innerRx, innerRy)
+        innerGlowMatrix.postTranslate(w * 0.5f - driftX * 0.4f, pillRect.centerY() + 6f * dp)
+        innerGlowShader?.setLocalMatrix(innerGlowMatrix)
+        innerGlowPaint.alpha = (glowAlpha * 215f).toInt().coerceIn(0, 255)
+        canvas.drawRect(0f, 0f, w, h, innerGlowPaint)
+
+        // 4. Kinetic Live Expressive Caption Bar (above the pill)
         drawKineticCaptions(canvas, w)
 
-        // 4. Center Smoked-Obsidian Pill (fixed geometry -> zero jiggle!)
-        haloPaint.alpha = (glowAlpha * 220f).toInt().coerceIn(0, 255)
-        canvas.drawOval(
-            pillRect.left - 18f * dp,
-            pillRect.top - 10f * dp,
-            pillRect.right + 18f * dp,
-            pillRect.bottom + 14f * dp,
-            haloPaint,
-        )
-
+        // 5. Center Smoked-Obsidian Pill (fixed geometry -> zero jiggle!)
         val radius = pillRect.height() * 0.5f
-        pillPaint.color = Color.argb(238, 13, 17, 24)
+        pillPaint.color = Color.argb(236, 12, 16, 23)
         canvas.drawRoundRect(pillRect, radius, radius, pillPaint)
         canvas.drawRoundRect(pillRect, radius, radius, strokePaint)
 
@@ -601,7 +642,7 @@ class VollyHudView(context: Context) : View(context) {
     private fun drawKineticCaptions(canvas: Canvas, w: Float) {
         if (streamText.isNotBlank()) {
             val padX = 18f * dp
-            val maxW = max(80f, w - padX * 2f)
+            val maxW = min(max(80f, w - padX * 2f), 580f * dp)
             textPaint.typeface = medTypeface
             textPaint.textSize = spPx(15.5f)
             textPaint.color = Color.argb(245, 242, 247, 255)
@@ -610,7 +651,7 @@ class VollyHudView(context: Context) : View(context) {
             while (disp.length > 10 && textPaint.measureText(disp) > maxW) {
                 disp = "…" + disp.substring(disp.length - (disp.length * 0.85f).toInt())
             }
-            val cy = (10f * dp + pillRect.top - 12f * dp) * 0.5f + 5f * dp
+            val cy = (14f * dp + pillRect.top - 10f * dp) * 0.5f + 5f * dp
             canvas.drawText(disp, w * 0.5f, cy, textPaint)
             return
         }
@@ -650,10 +691,10 @@ class VollyHudView(context: Context) : View(context) {
             connected -> Color.rgb(52, 211, 153)
             else -> Color.rgb(245, 158, 11)
         }
-        canvas.drawCircle(r.left + 26f * dp, r.centerY(), 4.5f * dp, dotPaint)
+        canvas.drawCircle(r.left + 24f * dp, r.centerY(), 4.2f * dp, dotPaint)
 
         textPaint.typeface = medTypeface
-        textPaint.textSize = spPx(14.5f)
+        textPaint.textSize = spPx(14f)
         textPaint.color = Color.argb(235, 238, 244, 252)
         textPaint.textAlign = Paint.Align.CENTER
         val fm = textPaint.fontMetrics
@@ -671,15 +712,15 @@ class VollyHudView(context: Context) : View(context) {
         }
 
         textPaint.typeface = medTypeface
-        textPaint.textSize = spPx(13.5f)
+        textPaint.textSize = spPx(13f)
         textPaint.color = Color.argb(230, 232, 240, 250)
         textPaint.textAlign = Paint.Align.LEFT
         val fm = textPaint.fontMetrics
         val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(cachedTimerText, r.left + 20f * dp, ty, textPaint)
+        canvas.drawText(cachedTimerText, r.left + 18f * dp, ty, textPaint)
 
-        val waveLeft = r.left + 66f * dp
-        val waveRight = r.right - 20f * dp
+        val waveLeft = r.left + 64f * dp
+        val waveRight = r.right - 18f * dp
         val step = max(2f, (waveRight - waveLeft) / (barCount - 1).toFloat())
         barPaint.strokeWidth = max(2.2f * dp, step * 0.48f)
 
@@ -692,8 +733,8 @@ class VollyHudView(context: Context) : View(context) {
     }
 
     private fun drawProcessingPill(canvas: Canvas, r: RectF) {
-        val left = r.left + 22f * dp
-        val right = r.right - 22f * dp
+        val left = r.left + 20f * dp
+        val right = r.right - 20f * dp
         barPaint.strokeWidth = 2.6f * dp
         val segs = 24
         val step = (right - left) / segs
@@ -701,16 +742,16 @@ class VollyHudView(context: Context) : View(context) {
         for (i in 0 until segs) {
             val t0 = i.toFloat() / segs
             val t1 = (i + 1).toFloat() / segs
-            val y0 = r.centerY() + sin(t0 * 8f + phase) * 5.5f * dp * sin(t0 * Math.PI).toFloat()
-            val y1 = r.centerY() + sin(t1 * 8f + phase) * 5.5f * dp * sin(t1 * Math.PI).toFloat()
+            val y0 = r.centerY() + sin(t0 * 8f + phase) * 5.0f * dp * sin(t0 * Math.PI).toFloat()
+            val y1 = r.centerY() + sin(t1 * 8f + phase) * 5.0f * dp * sin(t1 * Math.PI).toFloat()
             canvas.drawLine(left + i * step, y0, left + (i + 1) * step, y1, barPaint)
         }
 
-        pillPaint.color = Color.argb(210, 13, 17, 24)
-        canvas.drawRoundRect(scrimRect, 13f * dp, 13f * dp, pillPaint)
+        pillPaint.color = Color.argb(215, 12, 16, 23)
+        canvas.drawRoundRect(scrimRect, 12f * dp, 12f * dp, pillPaint)
 
         textPaint.typeface = boldTypeface
-        textPaint.textSize = spPx(13.5f)
+        textPaint.textSize = spPx(13f)
         textPaint.color = Color.argb(245, 244, 248, 255)
         textPaint.textAlign = Paint.Align.CENTER
         val fm = textPaint.fontMetrics
