@@ -1524,15 +1524,15 @@ static void settings_render_frame(WinSettings *s) {
             volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
         } else if (opt->id == WOID_PAIR_HOST) {
             if (!s->pair_qr_valid) win_settings_refresh_pair_qr(s);
-            float card_sz = 132.0f;
-            float card_cy = pill_cy + dir * (104.0f - (1.0f - ed) * 16.0f);
-            float card_x0 = opt_cx - 172.0f;
+            float card_sz = 144.0f;
+            float card_cy = pill_cy + dir * (110.0f - (1.0f - ed) * 16.0f);
+            float card_x0 = opt_cx - card_sz * 0.5f;
             float card_y0 = card_cy - card_sz * 0.5f;
 
-            volly_gpu_draw_mist(s->gpu, opt_cx, card_cy, 440.0f, 168.0f, 0.84f * ea);
+            volly_gpu_draw_mist(s->gpu, opt_cx, card_cy, 220.0f, 184.0f, 0.78f * ea);
             if (s->pair_qr_valid && s->pair_qr.size > 0) {
-                volly_gpu_fill_rrect(s->gpu, card_x0, card_y0, card_sz, card_sz, 10.0f, 0.98f, 0.99f, 1.0f, 0.97f * ea);
-                float qz   = 8.0f;
+                volly_gpu_fill_rrect(s->gpu, card_x0, card_y0, card_sz, card_sz, 10.0f, 0.98f, 0.99f, 1.0f, 0.98f * ea);
+                float qz   = 9.0f;
                 float cell = (card_sz - qz * 2.0f) / (float)s->pair_qr.size;
                 for (int qy = 0; qy < s->pair_qr.size; qy++) {
                     for (int qx = 0; qx < s->pair_qr.size; qx++) {
@@ -1545,17 +1545,11 @@ static void settings_render_frame(WinSettings *s) {
                     }
                 }
             }
-            float tx = card_x0 + card_sz + 20.0f;
-            char ep_line[96], fp_line[64];
-            snprintf(ep_line, sizeof(ep_line), "wss://%s:%d  \xC2\xB7  %s",
-                     s->pair_ip[0] ? s->pair_ip : "127.0.0.1",
-                     (s->cfg && s->cfg->server_port > 0) ? s->cfg->server_port : 7878,
-                     (s->cfg && s->cfg->server_enabled) ? "Live" : "Paused");
-            snprintf(fp_line, sizeof(fp_line), "Pin  %.8s : %.8s", s->pair_fp, s->pair_fp + 8);
-            const char *hint = s->net_action_msg[0] ? s->net_action_msg : "Scan QR on phone  \xC2\xB7  Enter to Copy Link";
-            volly_gpu_draw_text(s->gpu, ep_line, tx, card_cy - 24.0f, -1, 16.0f, 700, 1.0f, 0.0f, 0.96f, 0.98f, 1.0f, ea, true);
-            volly_gpu_draw_text(s->gpu, fp_line, tx, card_cy, -1, 14.5f, 500, 1.0f, 0.0f, 0.76f, 0.82f, 0.89f, ea * 0.90f, true);
-            volly_gpu_draw_text(s->gpu, hint, tx, card_cy + 24.0f, -1, 14.5f, 600, 1.0f, 0.0f, (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
+            if (s->net_action_msg[0]) {
+                volly_gpu_draw_text(s->gpu, s->net_action_msg, opt_cx,
+                                    card_cy + dir * (card_sz * 0.5f + 16.0f), 0, 14.5f, 600, 1.0f, 0.0f,
+                                    (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
+            }
         } else if (opt->id == WOID_PAIR_REMOTE) {
             char line[180];
             volly_mutex_lock(&s->probe_mu);

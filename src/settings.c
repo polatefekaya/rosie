@@ -2353,20 +2353,20 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
 
         } else if (opt->id == OID_PAIR_HOST) {
             if (!s->pair_qr_valid) settings_refresh_pair_qr(s);
-            double card_sz = 132.0;
-            double card_cy = pill_cy + dir * (104.0 - (1.0 - ed) * 16.0);
-            double card_x0 = opt_cx - 172.0;
+            double card_sz = 144.0;
+            double card_cy = pill_cy + dir * (110.0 - (1.0 - ed) * 16.0);
+            double card_x0 = opt_cx - card_sz * 0.5;
             double card_y0 = card_cy - card_sz * 0.5;
 
-            paint_soft_mist(s, cr, opt_cx, card_cy, 440.0, 168.0, 0.84 * ea);
+            paint_soft_mist(s, cr, opt_cx, card_cy, 220.0, 184.0, 0.78 * ea);
 
             if (s->pair_qr_valid && s->pair_qr.size > 0) {
-                /* Crisp high-contrast rounded white QR card with quiet zone (instant phone scan!) */
+                /* Centered crisp high-contrast rounded QR card with quiet zone (zero sloppy text!) */
                 draw_rounded_rect(cr, card_x0, card_y0, card_sz, card_sz, 10.0);
-                cairo_set_source_rgba(cr, 0.98, 0.99, 1.0, 0.97 * ea);
+                cairo_set_source_rgba(cr, 0.98, 0.99, 1.0, 0.98 * ea);
                 cairo_fill(cr);
 
-                double qz   = 8.0;
+                double qz   = 9.0;
                 double cell = (card_sz - qz * 2.0) / (double)s->pair_qr.size;
                 cairo_set_source_rgba(cr, 0.05, 0.06, 0.08, ea);
                 for (int qy = 0; qy < s->pair_qr.size; qy++) {
@@ -2381,24 +2381,11 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
                 cairo_fill(cr);
             }
 
-            /* Info column directly beside QR card */
-            double tx = card_x0 + card_sz + 20.0;
-            char ep_line[96], fp_line[64];
-            snprintf(ep_line, sizeof(ep_line), "wss://%s:%d  ·  %s",
-                     s->pair_ip[0] ? s->pair_ip : "127.0.0.1",
-                     s->cfg.server_port > 0 ? s->cfg.server_port : 7878,
-                     s->cfg.server_enabled ? "Live" : "Paused");
-            snprintf(fp_line, sizeof(fp_line), "Pin  %.8s : %.8s", s->pair_fp, s->pair_fp + 8);
-            const char *hint = s->net_action_msg[0]
-                ? s->net_action_msg
-                : "Scan QR on phone  ·  Enter to Copy Link";
-
-            draw_text_smooth(s, cr, ep_line, tx, card_cy - 24.0, -1, 12, 700, 1.0,
-                             0.96, 0.98, 1.0, ea, true, ed_moving);
-            draw_text_smooth(s, cr, fp_line, tx, card_cy, -1, 11, 500, 1.0,
-                             0.76, 0.82, 0.89, ea * 0.90, true, ed_moving);
-            draw_text_smooth(s, cr, hint, tx, card_cy + 24.0, -1, 11, 600, 1.0,
-                             ac.r, ac.g, ac.b, ea, true, ed_moving);
+            if (s->net_action_msg[0]) {
+                draw_text_smooth(s, cr, s->net_action_msg, opt_cx,
+                                 card_cy + dir * (card_sz * 0.5 + 16.0), 0, 11, 600, 1.0,
+                                 ac.r, ac.g, ac.b, ea, true, ed_moving);
+            }
 
         } else if (opt->id == OID_PAIR_REMOTE) {
             char line[180];
