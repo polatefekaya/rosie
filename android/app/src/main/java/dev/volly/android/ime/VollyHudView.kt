@@ -286,18 +286,10 @@ class VollyHudView(context: Context) : View(context) {
         pillPaint.color = Color.argb(238, 13, 17, 24)
         canvas.drawRoundRect(pillRect, radius, radius, pillPaint)
 
-        // Luminous hairline rim gradient
-        strokePaint.strokeWidth = 1.25f * dp
-        strokePaint.shader = LinearGradient(
-            pillRect.left, pillRect.top, pillRect.right, pillRect.bottom,
-            intArrayOf(
-                Color.argb(130, Color.red(pal[0]), Color.green(pal[0]), Color.blue(pal[0])),
-                Color.argb(60, 255, 255, 255),
-                Color.argb(130, Color.red(pal[2]), Color.green(pal[2]), Color.blue(pal[2])),
-            ),
-            null,
-            Shader.TileMode.CLAMP,
-        )
+        // Subtle smoked-glass hairline (let the ambient glow carry the pill, like Linux Volly!)
+        strokePaint.strokeWidth = 1.0f * dp
+        strokePaint.shader = null
+        strokePaint.color = Color.argb(26, 255, 255, 255)
         canvas.drawRoundRect(pillRect, radius, radius, strokePaint)
 
         when (mode) {
@@ -333,16 +325,7 @@ class VollyHudView(context: Context) : View(context) {
             return
         }
 
-        if (previewWords.isEmpty()) {
-            if (mode == Mode.IDLE && rttLabel.isNotEmpty()) {
-                textPaint.typeface = regTypeface
-                textPaint.textSize = spPx(11.5f)
-                textPaint.color = Color.argb(120, 180, 198, 220)
-                textPaint.textAlign = Paint.Align.CENTER
-                canvas.drawText("TLS 1.3 · $rttLabel", w * 0.5f, cy, textPaint)
-            }
-            return
-        }
+        if (previewWords.isEmpty()) return
 
         // Expressive per-word loudness typography (matches desktop volly_expressive_px!)
         val tail = if (previewWords.size > 10) previewWords.takeLast(10) else previewWords

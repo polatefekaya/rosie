@@ -486,16 +486,12 @@ class VollyImeService : InputMethodService() {
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(Color.rgb(232, 240, 250))
-                textSize = 13.5f
-                setPadding((12f * dp).toInt(), (10f * dp).toInt(), (12f * dp).toInt(), (10f * dp).toInt())
-                background = GradientDrawable().apply {
-                    setColor(Color.rgb(18, 24, 34))
-                    cornerRadius = 10f * dp
-                }
+                textSize = 14f
+                setPadding((10f * dp).toInt(), (11f * dp).toInt(), (10f * dp).toInt(), (11f * dp).toInt())
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = (6f * dp).toInt() }
+                )
                 setOnClickListener {
                     currentInputConnection?.commitText(item.text, 1)
                     hapticTick()
@@ -503,6 +499,10 @@ class VollyImeService : InputMethodService() {
                 }
             }
             list.addView(row)
+            list.addView(View(this).apply {
+                setBackgroundColor(Color.argb(18, 255, 255, 255))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+            })
         }
     }
 
@@ -510,17 +510,13 @@ class VollyImeService : InputMethodService() {
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
-            textSize = if (label.length <= 2) 15f else 12.5f
+            textSize = if (label.length <= 2) 16f else 12.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Color.rgb(212, 224, 240))
-            background = GradientDrawable().apply {
-                setColor(Color.rgb(19, 25, 36))
-                cornerRadius = 12f * dp
-                setStroke((1f * dp).toInt(), Color.rgb(34, 44, 62))
-            }
+            setTextColor(Color.argb(200, 214, 226, 242))
+            background = null
             layoutParams = LinearLayout.LayoutParams(0, (38f * dp).toInt(), 1f).apply {
-                marginStart = (4f * dp).toInt()
-                marginEnd = (4f * dp).toInt()
+                marginStart = (2f * dp).toInt()
+                marginEnd = (2f * dp).toInt()
             }
             setOnClickListener { onClick() }
         }
