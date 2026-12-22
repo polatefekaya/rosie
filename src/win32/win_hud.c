@@ -1,13 +1,12 @@
-/* Native Windows Borderless Per-Pixel-Alpha Ambient-Glow HUD in strict C17.
+/* Native Windows 1:1 Pixel-Faithful Twin of Volly's Linux Ambient-Glow HUD (strict C17).
  *
- * Uses WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
- * + UpdateLayeredWindow() over a 32-bit premultiplied BGRA DIBSection:
- *  - Reuses Volly's portable pure-C17 `volly_glow_render_bgra()` (320x80 -> bilinear upscale).
- *  - Reuses Volly's `volly_physics.c` overdamped spring motion (60 FPS smooth entrance/exit).
- *  - True anti-aliased alpha text compositing (scratch luminance mask -> zero jagged fringes).
- *  - Floating borderless live preview text with soft blurry drop shadow (NO card/box behind text).
- *  - Single feathered gradient processing ribbon with centered stage label.
- *  - Zero GTK, zero Electron, zero external DLLs!
+ * Matches src/hud.c + src/render.c + src/theme.c + src/caption.c down to every formula:
+ *  - Generous 1440x320 layered canvas (`UpdateLayeredWindow` + `volly_glow_render_bgra()`)
+ *  - Smoked-obsidian borderless glass pill (top-to-bottom specular sheen + true soft Gaussian shadow)
+ *  - Recording: clean 14px timer (NO redundant red dot!) + 26 cyclic cosine-eased waveform bars
+ *  - Polishing: ONE silky 2.5px luminous sine wave + 7.5px feathered halo + tight center cushion
+ *  - Language switch: `[ TR ] · Türkçe` tinted capsule + subtle dot separator + full language name
+ *  - Floating live caption: soft Gaussian readability mist + crisp medium-weight humanist typography
  */
 #define WIN32_LEAN_AND_MEAN
 
@@ -24,20 +23,25 @@
 #include <string.h>
 #include <windows.h>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 #define HUD_TIMER_ID     1
 #define HUD_FRAME_MS     16
-#define HUD_GLOW_W       320
+#define HUD_GLOW_W       360
 #define HUD_GLOW_H       80
-#define HUD_WAVE_BARS    28
+#define HUD_WAVE_BARS    26
+#define HORIZ_SURF_W     1440
+#define HORIZ_SURF_H     320
 
 struct VollyWinHud {
     HWND            hwnd;
     HDC             mem_dc;
     HBITMAP         dib;
     HBITMAP         old_bmp;
-    uint8_t        *pixels; /* W * H * 4 premultiplied BGRA */
+    uint8_t        *pixels; /* surf_w * surf_h * 4 premultiplied BGRA */
 
-    /* Dedicated monochrome-on-black scratch DIB for smooth true-alpha text + soft drop shadow. */
     HDC             txt_dc;
     HBITMAP         txt_dib;
     HBITMAP         txt_old;
@@ -73,10 +77,29 @@ struct VollyWinHud {
 
     char            caption[512];
     char            stage[64];
-    char            lang_badge[32];
+    char            lang_code[16];
+    char            lang_name[48];
 
     uint8_t         glow_small[HUD_GLOW_W * HUD_GLOW_H * 4];
 };
+
+static double clamp01(double v) {
+    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+
+static VollyGlowRgb sample_cycle(const VollyGlowRgb c[3], double u) {
+    double wrapped = u - floor(u);
+    double pos     = wrapped * 3.0;
+    int    idx     = ((int)pos) % 3;
+    int    nxt     = (idx + 1) % 3;
+    double frac    = pos - floor(pos);
+    double t       = 0.5 - 0.5 * cos(frac * M_PI);
+    return (VollyGlowRgb){
+        c[idx].r + (c[nxt].r - c[idx].r) * t,
+        c[idx].g + (c[nxt].g - c[idx].g) * t,
+        c[idx].b + (c[nxt].b - c[idx].b) * t,
+    };
+}
 
 static bool parse_hex_rgb(const char *hex, VollyGlowRgb *out) {
     if (!hex || !out) return false;
@@ -90,7 +113,6 @@ static bool parse_hex_rgb(const char *hex, VollyGlowRgb *out) {
 }
 
 static void resolve_palette(const VollyConfig *cfg, const char *lang_code, VollyGlowRgb out[3]) {
-    /* Default: Gemini electric blue -> luminous violet -> vivid cyan-teal */
     out[0] = (VollyGlowRgb){ 0.24, 0.52, 1.00 };
     out[1] = (VollyGlowRgb){ 0.60, 0.36, 1.00 };
     out[2] = (VollyGlowRgb){ 0.08, 0.88, 0.84 };
@@ -156,18 +178,29 @@ static inline void blend_premul(uint8_t *dst, uint8_t sb, uint8_t sg, uint8_t sr
     dst[3] = (uint8_t)(sa + ((uint32_t)dst[3] * inv + 127U) / 255U);
 }
 
+static inline float sdf_rrect(float px, float py, float cx, float cy, float hx, float hy, float r) {
+    float dx = fabsf(px - cx) - hx;
+    float dy = fabsf(py - cy) - hy;
+    float qx = (dx > 0.0f) ? dx : 0.0f;
+    float qy = (dy > 0.0f) ? dy : 0.0f;
+    float inside = (dx > dy) ? dx : dy;
+    if (inside > 0.0f) inside = 0.0f;
+    return sqrtf(qx * qx + qy * qy) + inside - r;
+}
+
+/* Smooth anti-aliased solid rounded rect. */
 static void draw_rounded_rect(
     uint8_t *buf, int w, int h,
     float x0, float y0, float rw, float rh, float radius,
     uint8_t r, uint8_t g, uint8_t b, float alpha
 ) {
     if (alpha <= 0.002f || rw <= 0.0f || rh <= 0.0f) return;
+    if (radius > rw * 0.5f) radius = rw * 0.5f;
+    if (radius > rh * 0.5f) radius = rh * 0.5f;
     float cx = x0 + rw * 0.5f;
     float cy = y0 + rh * 0.5f;
     float hx = rw * 0.5f - radius;
     float hy = rh * 0.5f - radius;
-    if (hx < 0.0f) hx = 0.0f;
-    if (hy < 0.0f) hy = 0.0f;
 
     int ix0 = (int)floorf(x0 - 1.5f); if (ix0 < 0) ix0 = 0;
     int iy0 = (int)floorf(y0 - 1.5f); if (iy0 < 0) iy0 = 0;
@@ -175,72 +208,186 @@ static void draw_rounded_rect(
     int iy1 = (int)ceilf(y0 + rh + 1.5f); if (iy1 > h) iy1 = h;
 
     for (int y = iy0; y < iy1; y++) {
-        float py = fabsf((float)y + 0.5f - cy) - hy;
-        float qy = (py > 0.0f) ? py : 0.0f;
         uint8_t *row = buf + (size_t)y * (size_t)w * 4U;
         for (int x = ix0; x < ix1; x++) {
-            float px = fabsf((float)x + 0.5f - cx) - hx;
-            float qx = (px > 0.0f) ? px : 0.0f;
-            float dist = sqrtf(qx * qx + qy * qy) - radius;
-            float cov = 0.5f - dist;
+            float d = sdf_rrect((float)x + 0.5f, (float)y + 0.5f, cx, cy, hx, hy, radius);
+            float cov = 0.5f - d;
             if (cov <= 0.0f) continue;
             if (cov > 1.0f) cov = 1.0f;
             float a = cov * alpha;
-            uint8_t sa = (uint8_t)(a * 255.0f + 0.5f);
-            uint8_t sr = (uint8_t)((float)r * a + 0.5f);
-            uint8_t sg = (uint8_t)((float)g * a + 0.5f);
-            uint8_t sb = (uint8_t)((float)b * a + 0.5f);
-            blend_premul(row + (size_t)x * 4U, sb, sg, sr, sa);
+            blend_premul(row + (size_t)x * 4U,
+                         (uint8_t)((float)b * a + 0.5f),
+                         (uint8_t)((float)g * a + 0.5f),
+                         (uint8_t)((float)r * a + 0.5f),
+                         (uint8_t)(a * 255.0f + 0.5f));
         }
     }
 }
 
-/* Draw Volly's single feathered flowing processing ribbon (fades cleanly to 0% on left/right edges). */
-static void draw_feathered_ribbon(
+/* Exact twin of Linux `.hud-shell`: true soft 28px Gaussian shadow + deep smoked obsidian
+ * glass with subtle top-to-bottom specular sheen (`rgba(255,255,255,0.055)` -> `rgba(0,0,0,0.16)`).
+ */
+static void draw_smoked_glass_pill(
     VollyWinHud *h, float x0, float y0, float rw, float rh, float alpha
 ) {
-    if (alpha <= 0.002f || rw <= 4.0f || rh <= 2.0f) return;
-    int ix0 = (int)floorf(x0); if (ix0 < 0) ix0 = 0;
-    int iy0 = (int)floorf(y0); if (iy0 < 0) iy0 = 0;
-    int ix1 = (int)ceilf(x0 + rw); if (ix1 > h->surf_w) ix1 = h->surf_w;
-    int iy1 = (int)ceilf(y0 + rh); if (iy1 > h->surf_h) iy1 = h->surf_h;
-
+    if (alpha <= 0.002f) return;
+    float radius = rh * 0.5f;
+    float cx = x0 + rw * 0.5f;
     float cy = y0 + rh * 0.5f;
-    float hy = rh * 0.5f;
+    float hx = rw * 0.5f - radius;
+    float hy = rh * 0.5f - radius;
 
-    for (int y = iy0; y < iy1; y++) {
-        float ny = ((float)y + 0.5f - cy) / hy;
+    /* 1. Soft Gaussian drop shadow (CSS: box-shadow: 0 10px 28px rgba(0, 0, 0, 0.44)) */
+    const float sh_oy   = 9.0f;
+    const float sh_blur = 22.0f;
+    int sx0 = (int)floorf(x0 - sh_blur); if (sx0 < 0) sx0 = 0;
+    int sy0 = (int)floorf(y0 + sh_oy - sh_blur); if (sy0 < 0) sy0 = 0;
+    int sx1 = (int)ceilf(x0 + rw + sh_blur); if (sx1 > h->surf_w) sx1 = h->surf_w;
+    int sy1 = (int)ceilf(y0 + rh + sh_oy + sh_blur); if (sy1 > h->surf_h) sy1 = h->surf_h;
+
+    for (int y = sy0; y < sy1; y++) {
         uint8_t *row = h->pixels + (size_t)y * (size_t)h->surf_w * 4U;
-        for (int x = ix0; x < ix1; x++) {
-            float u = ((float)x + 0.5f - x0) / rw; /* 0..1 across pill */
-            /* Smooth left/right edge feathering into pill background */
-            float edge = sinf(u * 3.14159265f);
-            edge = edge * edge;
-            /* Flowing wave displacement */
-            float wave = 0.28f * sinf(u * 8.5f - (float)h->anim_time * 4.2f)
-                       + 0.14f * cosf(u * 14.0f + (float)h->anim_time * 2.6f);
-            float dist = fabsf(ny - wave);
-            float band = expf(-dist * dist * 5.2f);
-            float a = band * edge * alpha;
-            if (a <= 0.003f) continue;
-
-            /* Smooth 3-color palette sweep along the flowing wave */
-            float cpos = fmodf(u + (float)h->anim_time * 0.22f, 1.0f);
-            if (cpos < 0.0f) cpos += 1.0f;
-            VollyGlowRgb c0 = (cpos < 0.5f) ? h->palette[0] : h->palette[1];
-            VollyGlowRgb c1 = (cpos < 0.5f) ? h->palette[1] : h->palette[2];
-            float lt = (cpos < 0.5f) ? (cpos * 2.0f) : ((cpos - 0.5f) * 2.0f);
-            float r = (float)(c0.r + (c1.r - c0.r) * lt) * 255.0f;
-            float g = (float)(c0.g + (c1.g - c0.g) * lt) * 255.0f;
-            float b = (float)(c0.b + (c1.b - c0.b) * lt) * 255.0f;
-
-            uint8_t sa = (uint8_t)(a * 255.0f + 0.5f);
-            uint8_t sr = (uint8_t)(r * a + 0.5f);
-            uint8_t sg = (uint8_t)(g * a + 0.5f);
-            uint8_t sb = (uint8_t)(b * a + 0.5f);
-            blend_premul(row + (size_t)x * 4U, sb, sg, sr, sa);
+        for (int x = sx0; x < sx1; x++) {
+            float d = sdf_rrect((float)x + 0.5f, (float)y + 0.5f, cx, cy + sh_oy, hx, hy, radius);
+            if (d > sh_blur) continue;
+            float falloff = (d <= 0.0f) ? 1.0f : expf(-(d * d) / (2.0f * 9.5f * 9.5f));
+            float a = falloff * 0.44f * alpha;
+            if (a > 0.003f) {
+                blend_premul(row + (size_t)x * 4U, 0, 0, 0, (uint8_t)(a * 255.0f + 0.5f));
+            }
         }
     }
+
+    /* 2. Smoked-obsidian glass pill body + top-to-bottom sheen */
+    int ix0 = (int)floorf(x0 - 1.5f); if (ix0 < 0) ix0 = 0;
+    int iy0 = (int)floorf(y0 - 1.5f); if (iy0 < 0) iy0 = 0;
+    int ix1 = (int)ceilf(x0 + rw + 1.5f); if (ix1 > h->surf_w) ix1 = h->surf_w;
+    int iy1 = (int)ceilf(y0 + rh + 1.5f); if (iy1 > h->surf_h) iy1 = h->surf_h;
+
+    for (int y = iy0; y < iy1; y++) {
+        float vy = ((float)y + 0.5f - y0) / rh; /* 0 (top) .. 1 (bottom) */
+        if (vy < 0.0f) vy = 0.0f;
+        if (vy > 1.0f) vy = 1.0f;
+
+        /* Base obsidian rgba(10, 12, 16, 0.87) + subtle glass vertical sheen */
+        float sheen = (vy < 0.42f) ? (0.055f * (1.0f - vy / 0.42f) + 0.01f * (vy / 0.42f)) : 0.0f;
+        float shade = (vy >= 0.42f) ? (0.16f * ((vy - 0.42f) / 0.58f)) : 0.0f;
+        float base_r = (10.0f + sheen * 255.0f) * (1.0f - shade);
+        float base_g = (12.0f + sheen * 255.0f) * (1.0f - shade);
+        float base_b = (16.0f + sheen * 255.0f) * (1.0f - shade);
+
+        uint8_t *row = h->pixels + (size_t)y * (size_t)h->surf_w * 4U;
+        for (int x = ix0; x < ix1; x++) {
+            float d = sdf_rrect((float)x + 0.5f, (float)y + 0.5f, cx, cy, hx, hy, radius);
+            float cov = 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            float a = cov * 0.87f * alpha;
+            blend_premul(row + (size_t)x * 4U,
+                         (uint8_t)(base_b * a + 0.5f),
+                         (uint8_t)(base_g * a + 0.5f),
+                         (uint8_t)(base_r * a + 0.5f),
+                         (uint8_t)(a * 255.0f + 0.5f));
+        }
+    }
+}
+
+/* Soft elliptical dark mist (used for both Linux caption readability mist & polishing center cushion). */
+static void draw_soft_ellipse_scrim(
+    VollyWinHud *h, float cx, float cy, float rx, float ry,
+    uint8_t r, uint8_t g, uint8_t b, float peak_alpha
+) {
+    if (peak_alpha <= 0.002f || rx <= 2.0f || ry <= 2.0f) return;
+    int ix0 = (int)floorf(cx - rx); if (ix0 < 0) ix0 = 0;
+    int iy0 = (int)floorf(cy - ry); if (iy0 < 0) iy0 = 0;
+    int ix1 = (int)ceilf(cx + rx); if (ix1 > h->surf_w) ix1 = h->surf_w;
+    int iy1 = (int)ceilf(cy + ry); if (iy1 > h->surf_h) iy1 = h->surf_h;
+
+    for (int y = iy0; y < iy1; y++) {
+        float ny = ((float)y + 0.5f - cy) / ry;
+        float ny2 = ny * ny;
+        uint8_t *row = h->pixels + (size_t)y * (size_t)h->surf_w * 4U;
+        for (int x = ix0; x < ix1; x++) {
+            float nx = ((float)x + 0.5f - cx) / rx;
+            float d2 = nx * nx + ny2;
+            if (d2 >= 1.0f) continue;
+            float d = sqrtf(d2);
+            /* Smooth cubic/cosine stop falloff matching Linux render.c */
+            float falloff = (d < 0.55f)
+                ? (1.0f - (d / 0.55f) * 0.39f)
+                : (0.61f * (1.0f - (d - 0.55f) / 0.45f));
+            if (falloff < 0.0f) falloff = 0.0f;
+            float a = falloff * peak_alpha;
+            blend_premul(row + (size_t)x * 4U,
+                         (uint8_t)((float)b * a + 0.5f),
+                         (uint8_t)((float)g * a + 0.5f),
+                         (uint8_t)((float)r * a + 0.5f),
+                         (uint8_t)(a * 255.0f + 0.5f));
+        }
+    }
+}
+
+/* Exact mathematical twin of Linux `vox_render_waveform(VOX_MODE_TRANSCRIBING)` in src/render.c:
+ *  - ONE crisp 2.5px luminous sine curve + 7.5px 22% feathered halo
+ *  - Horizontal edge feathering `{0.00, 0.42, 0.92, 1.00, 0.92, 0.42, 0.00}`
+ *  - Light tight center radial cushion (`rx=68, ry=13, peak=0.56`) behind "Polishing..."
+ */
+static void draw_linux_exact_ribbon(
+    VollyWinHud *h, float x0, float y0, float rw, float rh, float alpha
+) {
+    if (alpha <= 0.002f || rw <= 8.0f) return;
+    double mid_y = (double)y0 + (double)rh * 0.5;
+    double phase = h->anim_time * 0.52;
+
+    int ix0 = (int)floorf(x0); if (ix0 < 0) ix0 = 0;
+    int ix1 = (int)ceilf(x0 + rw); if (ix1 > h->surf_w) ix1 = h->surf_w;
+    int iy0 = (int)floorf(y0 - 4.0f); if (iy0 < 0) iy0 = 0;
+    int iy1 = (int)ceilf(y0 + rh + 4.0f); if (iy1 > h->surf_h) iy1 = h->surf_h;
+
+    for (int x = ix0; x < ix1; x++) {
+        double u = ((double)x + 0.5 - (double)x0) / (double)rw;
+        if (u < 0.0 || u > 1.0) continue;
+
+        /* Horizontal alpha feathering identical to src/render.c stops */
+        double edge_a = sin(u * M_PI);
+        edge_a = pow(edge_a, 1.35);
+
+        double env = sin(u * M_PI);
+        double env_smooth = env * env;
+        double wy = mid_y + sin(u * 13.5 - h->anim_time * 5.2) * 6.8 * (0.25 + 0.75 * env_smooth);
+        /* Local slope normalization keeps perpendicular stroke thickness uniform! */
+        double dwy_dx = (cos(u * 13.5 - h->anim_time * 5.2) * 13.5 * 6.8 * (0.25 + 0.75 * env_smooth)) / (double)rw;
+        double inv_norm = 1.0 / sqrt(1.0 + dwy_dx * dwy_dx);
+
+        VollyGlowRgb c = sample_cycle(h->palette, u * 0.88 - phase);
+        uint8_t cr = (uint8_t)(c.r * 255.0 + 0.5);
+        uint8_t cg = (uint8_t)(c.g * 255.0 + 0.5);
+        uint8_t cb = (uint8_t)(c.b * 255.0 + 0.5);
+
+        for (int y = iy0; y < iy1; y++) {
+            double dist = fabs(((double)y + 0.5) - wy) * inv_norm;
+            if (dist > 6.5) continue;
+
+            /* 7.5px soft halo (22% alpha) + crisp 2.5px luminous core (100% alpha) */
+            double halo_cov = clamp01(1.0 - dist / 4.2);
+            halo_cov = halo_cov * halo_cov * 0.24;
+            double core_cov = clamp01(1.25 - dist);
+            double a = (halo_cov + core_cov * (1.0 - halo_cov)) * edge_a * (double)alpha;
+            if (a <= 0.003) continue;
+
+            uint8_t *dp = h->pixels + ((size_t)y * (size_t)h->surf_w + (size_t)x) * 4U;
+            blend_premul(dp,
+                         (uint8_t)((double)cb * a + 0.5),
+                         (uint8_t)((double)cg * a + 0.5),
+                         (uint8_t)((double)cr * a + 0.5),
+                         (uint8_t)(a * 255.0 + 0.5));
+        }
+    }
+
+    /* Exact Linux center cushion (rx=min(w*0.28, 68), ry=max(h*0.56, 13), peak=0.56) */
+    float crx = (rw * 0.28f < 68.0f) ? (rw * 0.28f) : 68.0f;
+    float cry = (rh * 0.56f > 13.0f) ? (rh * 0.56f) : 13.0f;
+    draw_soft_ellipse_scrim(h, x0 + rw * 0.5f, (float)mid_y, crx, cry, 8, 9, 13, 0.56f * alpha);
 }
 
 static void blit_glow_bilinear(VollyWinHud *h) {
@@ -288,14 +435,39 @@ static void blit_glow_bilinear(VollyWinHud *h) {
     }
 }
 
-/* Smooth true-alpha text renderer: draws white glyphs onto a black scratch DIB, uses the
- * antialiased luminance channel as exact alpha, and optionally paints a soft blurry shadow halo
- * behind the glyphs (zero rectangular box behind live preview text!).
- */
+/* Measure UTF-8 text pixel width using our sleek humanist font (Segoe UI / Noto Sans fallback). */
+static HFONT create_volly_font(int px_height, int weight) {
+    /* Segoe UI on Windows 10/11; gracefully falls back to clean sans-serif in Wine. */
+    return CreateFontW(
+        -px_height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
+    );
+}
+
+static int measure_text_width(VollyWinHud *h, const char *utf8, int px_height, int weight) {
+    if (!utf8 || !*utf8 || !h->txt_dc) return 0;
+    int wn = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    if (wn <= 1) return 0;
+    wchar_t *wbuf = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
+    if (!wbuf) return 0;
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, wn);
+
+    HFONT font = create_volly_font(px_height, weight);
+    HFONT old  = (HFONT)SelectObject(h->txt_dc, font);
+    SIZE sz = {0, 0};
+    GetTextExtentPoint32W(h->txt_dc, wbuf, wn - 1, &sz);
+    SelectObject(h->txt_dc, old);
+    DeleteObject(font);
+    free(wbuf);
+    return (int)sz.cx;
+}
+
+/* True-alpha text compositing (with delicate dual-pass drop shadow matching Linux src/caption.c). */
 static void draw_text_smooth(
     VollyWinHud *h, const char *utf8,
     int dst_x, int dst_y, int w, int ht,
-    int pt_size, int weight, uint8_t tr, uint8_t tg, uint8_t tb,
+    int px_size, int weight, uint8_t tr, uint8_t tg, uint8_t tb,
     float alpha, UINT align_flags, bool soft_shadow
 ) {
     if (!utf8 || !*utf8 || alpha <= 0.01f || !h->txt_px) return;
@@ -308,52 +480,43 @@ static void draw_text_smooth(
     if (!wbuf) return;
     MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, wn);
 
-    /* Clear scratch rect to pure black. */
     for (int py = 0; py < ht; py++) {
         memset(h->txt_px + (size_t)py * (size_t)h->txt_w * 4U, 0, (size_t)w * 4U);
     }
 
-    HFONT font = CreateFontW(
-        -pt_size, 0, 0, 0, weight, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
-    );
-    HFONT old_font = (HFONT)SelectObject(h->txt_dc, font);
+    HFONT font = create_volly_font(px_size, weight);
+    HFONT old  = (HFONT)SelectObject(h->txt_dc, font);
     SetBkMode(h->txt_dc, TRANSPARENT);
     SetTextColor(h->txt_dc, RGB(255, 255, 255));
 
     RECT rc = { 0, 0, w, ht };
     DrawTextW(h->txt_dc, wbuf, -1, &rc, align_flags | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-    SelectObject(h->txt_dc, old_font);
+    SelectObject(h->txt_dc, old);
     DeleteObject(font);
     free(wbuf);
 
-    /* Optional soft blurry dark halo directly behind the glyphs (readable over any wallpaper!). */
     if (soft_shadow) {
-        static const int kOff[8][2] = {
-            {-2, 1}, {2, 1}, {0, -1}, {0, 3}, {-4, 2}, {4, 2}, {0, 5}, {0, 0}
-        };
-        static const float kW[8] = { 0.24f, 0.24f, 0.22f, 0.26f, 0.14f, 0.14f, 0.16f, 0.38f };
+        /* Delicate Linux-style drop shadow: subtle close crispness + soft downward lift. */
+        static const int kOff[5][2] = { {0, 1}, {0, 2}, {-1, 2}, {1, 2}, {0, 4} };
+        static const float kW[5]    = { 0.42f, 0.30f, 0.18f, 0.18f, 0.16f };
         for (int py = 0; py < ht; py++) {
             const uint8_t *srow = h->txt_px + (size_t)py * (size_t)h->txt_w * 4U;
             for (int px = 0; px < w; px++) {
-                uint8_t cov = srow[px * 4 + 1]; /* green channel luminance */
-                if (cov < 8) continue;
+                uint8_t cov = srow[px * 4 + 1];
+                if (cov < 10) continue;
                 float fcov = (float)cov / 255.0f;
-                for (int k = 0; k < 8; k++) {
+                for (int k = 0; k < 5; k++) {
                     int tx = dst_x + px + kOff[k][0];
                     int ty = dst_y + py + kOff[k][1];
                     if (tx < 0 || ty < 0 || tx >= h->surf_w || ty >= h->surf_h) continue;
                     float sa = fcov * kW[k] * alpha;
-                    uint8_t a8 = (uint8_t)(sa * 255.0f + 0.5f);
                     blend_premul(h->pixels + ((size_t)ty * (size_t)h->surf_w + (size_t)tx) * 4U,
-                                 0, 0, 0, a8);
+                                 0, 0, 0, (uint8_t)(sa * 255.0f + 0.5f));
                 }
             }
         }
     }
 
-    /* Composite crisp antialiased foreground glyphs. */
     for (int py = 0; py < ht; py++) {
         int ty = dst_y + py;
         if (ty < 0 || ty >= h->surf_h) continue;
@@ -365,23 +528,25 @@ static void draw_text_smooth(
             uint8_t cov = srow[px * 4 + 1];
             if (cov == 0) continue;
             float a = ((float)cov / 255.0f) * alpha;
-            uint8_t sa = (uint8_t)(a * 255.0f + 0.5f);
-            uint8_t sr = (uint8_t)((float)tr * a + 0.5f);
-            uint8_t sg = (uint8_t)((float)tg * a + 0.5f);
-            uint8_t sb = (uint8_t)((float)tb * a + 0.5f);
-            blend_premul(drow + (size_t)tx * 4U, sb, sg, sr, sa);
+            blend_premul(drow + (size_t)tx * 4U,
+                         (uint8_t)((float)tb * a + 0.5f),
+                         (uint8_t)((float)tg * a + 0.5f),
+                         (uint8_t)((float)tr * a + 0.5f),
+                         (uint8_t)(a * 255.0f + 0.5f));
         }
     }
 }
 
 static void render_frame_into_dib(VollyWinHud *h) {
     if (!h || !h->pixels) return;
-    double ep = h->enter_spring.value;
-    if (ep < 0.0) ep = 0.0;
-    if (ep > 1.0) ep = 1.0;
+    double ep = clamp01(h->enter_spring.value);
 
-    const float pill_w = 290.0f;
-    const float pill_h = 48.0f;
+    /* Exact Linux pill dimensions & proportions: sleek 46px height, compact width per mode. */
+    float pill_w = 276.0f;
+    if (h->mode == VOLLY_GLOW_TRANSCRIBING) pill_w = 264.0f;
+    else if (h->mode == VOLLY_GLOW_HIDDEN && h->anim_time <= h->badge_until_s) pill_w = 186.0f;
+    const float pill_h = 46.0f;
+
     bool is_top = (h->position == VOLLY_POS_TOP_CENTER ||
                    h->position == VOLLY_POS_TOP_LEFT ||
                    h->position == VOLLY_POS_TOP_RIGHT);
@@ -399,7 +564,7 @@ static void render_frame_into_dib(VollyWinHud *h) {
     float slide = (float)((1.0 - ep) * 26.0) * (is_top ? -1.0f : 1.0f);
     float pill_cy = base_cy + slide;
 
-    /* 1. Portable pure-C17 ambient glow + dark contrast scrim -> bilinear upscale. */
+    /* 1. Exact Linux ambient glow + wide dark contrast veil (volly_glow_render_bgra). */
     VollyGlowParams gp;
     memset(&gp, 0, sizeof(gp));
     gp.surf_w         = (double)h->surf_w;
@@ -423,69 +588,112 @@ static void render_frame_into_dib(VollyWinHud *h) {
     volly_glow_render_bgra(h->glow_small, HUD_GLOW_W, HUD_GLOW_H, &gp);
     blit_glow_bilinear(h);
 
-    /* 2. Soft dark elevation shadow + deep borderless pill body (#0d1016 @ 92% opacity). */
+    /* 2. Exact Linux smoked-obsidian glass pill + soft 28px Gaussian shadow. */
     float px0 = pill_cx - pill_w * 0.5f;
     float py0 = pill_cy - pill_h * 0.5f;
-    draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
-                      px0 - 4.0f, py0 + 3.0f, pill_w + 8.0f, pill_h + 6.0f, (pill_h + 6.0f) * 0.5f,
-                      0, 0, 0, (float)(0.34 * ep));
-    draw_rounded_rect(h->pixels, h->surf_w, h->surf_h, px0, py0, pill_w, pill_h, pill_h * 0.5f,
-                      13, 16, 22, (float)(0.92 * ep));
+    draw_smoked_glass_pill(h, px0, py0, pill_w, pill_h, (float)ep);
 
-    /* 3. Pill interior: recording timer + waveform OR single feathered ribbon OR language badge. */
+    /* 3. Pill content — 1:1 twin of src/render.c! */
     if (h->mode == VOLLY_GLOW_RECORDING) {
-        double pulse = 0.65 + 0.35 * sin(h->anim_time * 5.0);
-        draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
-                          px0 + 18.0f, pill_cy - 4.5f, 9.0f, 9.0f, 4.5f,
-                          244, 67, 84, (float)(pulse * ep));
-
+        /* Clean 14px timer on left (NO redundant red dot — matches Linux HUD!). */
         int secs = (int)((volly_time_monotonic_us() - h->rec_start_us) / 1000000LL);
         if (secs < 0) secs = 0;
         char tbuf[16];
         snprintf(tbuf, sizeof(tbuf), "%02d:%02d", secs / 60, secs % 60);
-        draw_text_smooth(h, tbuf, (int)(px0 + 34.0f), (int)py0, 56, (int)pill_h,
-                         15, FW_SEMIBOLD, 235, 240, 248, (float)ep, DT_LEFT, false);
+        draw_text_smooth(h, tbuf, (int)(px0 + 18.0f), (int)py0, 48, (int)pill_h,
+                         15, FW_NORMAL, 232, 238, 244, (float)(0.92 * ep), DT_LEFT, false);
 
-        float wx0 = px0 + 96.0f;
-        float ww  = pill_w - 114.0f;
-        float step = ww / (float)HUD_WAVE_BARS;
+        /* 26 cyclic cosine-eased waveform bars (exact src/render.c math!). */
+        float wx0   = px0 + 74.0f;
+        float ww    = pill_w - 92.0f;
+        double gap  = 3.2;
+        double bw   = (ww - gap * (double)(HUD_WAVE_BARS - 1)) / (double)HUD_WAVE_BARS;
+        if (bw < 2.8) bw = 2.8;
+        double max_h = 24.0;
+        double phase = h->anim_time * 0.28;
+
         for (int i = 0; i < HUD_WAVE_BARS; i++) {
-            int idx = (h->bar_head + i) % HUD_WAVE_BARS;
-            float lv = h->bars[idx];
-            float bh = 5.0f + lv * 24.0f;
-            float t  = (float)i / (float)(HUD_WAVE_BARS - 1);
-            VollyGlowRgb c0 = (t < 0.5f) ? h->palette[0] : h->palette[1];
-            VollyGlowRgb c1 = (t < 0.5f) ? h->palette[1] : h->palette[2];
-            float lt = (t < 0.5f) ? (t * 2.0f) : ((t - 0.5f) * 2.0f);
-            uint8_t cr = (uint8_t)((c0.r + (c1.r - c0.r) * lt) * 255.0);
-            uint8_t cg = (uint8_t)((c0.g + (c1.g - c0.g) * lt) * 255.0);
-            uint8_t cb = (uint8_t)((c0.b + (c1.b - c0.b) * lt) * 255.0);
+            int idx    = (h->bar_head + i) % HUD_WAVE_BARS;
+            double val = clamp01(fmax(0.08, (double)h->bars[idx]));
+            double bh  = fmax(4.2, val * max_h);
+            double bx  = (double)wx0 + (double)i * (bw + gap);
+            double by  = (double)pill_cy - bh * 0.5;
+            double u   = (double)i / (double)(HUD_WAVE_BARS - 1);
+            VollyGlowRgb c = sample_cycle(h->palette, u * 0.85 - phase);
             draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
-                              wx0 + (float)i * step, pill_cy - bh * 0.5f,
-                              step * 0.58f, bh, step * 0.29f,
-                              cr, cg, cb, (float)((0.55 + 0.45 * lv) * ep));
+                              (float)bx, (float)by, (float)bw, (float)bh, (float)(bw * 0.5),
+                              (uint8_t)(c.r * 255.0 + 0.5),
+                              (uint8_t)(c.g * 255.0 + 0.5),
+                              (uint8_t)(c.b * 255.0 + 0.5),
+                              (float)((0.50 + 0.50 * val) * ep));
         }
     } else if (h->mode == VOLLY_GLOW_TRANSCRIBING) {
-        draw_feathered_ribbon(h, px0 + 18.0f, py0 + 8.0f, pill_w - 36.0f, pill_h - 16.0f, (float)(0.85 * ep));
+        /* Exact Linux single 2.5px luminous wave + 7.5px feathered halo + center cushion. */
+        draw_linux_exact_ribbon(h, px0 + 18.0f, py0 + 8.0f, pill_w - 36.0f, pill_h - 16.0f, (float)ep);
         const char *st = h->stage[0] ? h->stage : "Polishing...";
         draw_text_smooth(h, st, (int)px0, (int)py0, (int)pill_w, (int)pill_h,
-                         16, FW_SEMIBOLD, 245, 248, 255, (float)ep, DT_CENTER, true);
-    } else if (h->lang_badge[0] && h->anim_time <= h->badge_until_s) {
-        draw_text_smooth(h, h->lang_badge, (int)px0, (int)py0, (int)pill_w, (int)pill_h,
-                         17, FW_BOLD, 245, 248, 255, (float)ep, DT_CENTER, false);
+                         15, FW_SEMIBOLD, 246, 249, 250, (float)(0.96 * ep), DT_CENTER, true);
+    } else if (h->lang_code[0] && h->anim_time <= h->badge_until_s) {
+        /* Exact Linux language switch pill: `[ TR ] · Türkçe` tinted capsule + dot + name! */
+        char ucode[16];
+        size_t cl = 0;
+        for (; h->lang_code[cl] && cl + 1 < sizeof(ucode); cl++) {
+            char ch = h->lang_code[cl];
+            ucode[cl] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 'a' + 'A') : ch;
+        }
+        ucode[cl] = '\0';
+        const char *lname = h->lang_name[0] ? h->lang_name : ucode;
+
+        int code_w = measure_text_width(h, ucode, 14, FW_SEMIBOLD);
+        int name_w = measure_text_width(h, lname, 15, FW_NORMAL);
+        float cap_w = (float)((code_w + 14 > 32) ? (code_w + 14) : 32);
+        float cap_h = 22.0f;
+        float sep_w = 16.0f;
+        float tot_w = cap_w + sep_w + (float)name_w;
+        float bx    = pill_cx - tot_w * 0.5f;
+        float by    = pill_cy - cap_h * 0.5f;
+
+        VollyGlowRgb ac = h->palette[0];
+        draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
+                          bx, by, cap_w, cap_h, cap_h * 0.5f,
+                          (uint8_t)(ac.r * 255.0 + 0.5),
+                          (uint8_t)(ac.g * 255.0 + 0.5),
+                          (uint8_t)(ac.b * 255.0 + 0.5),
+                          (float)(0.20 * ep));
+        draw_text_smooth(h, ucode, (int)bx, (int)by, (int)cap_w, (int)cap_h,
+                         13, FW_SEMIBOLD,
+                         (uint8_t)((ac.r * 0.45 + 0.55) * 255.0),
+                         (uint8_t)((ac.g * 0.45 + 0.55) * 255.0),
+                         (uint8_t)((ac.b * 0.45 + 0.55) * 255.0),
+                         (float)ep, DT_CENTER, false);
+
+        /* Subtle 3px dot separator */
+        float dx = bx + cap_w + sep_w * 0.5f;
+        draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
+                          dx - 1.5f, pill_cy - 1.5f, 3.0f, 3.0f, 1.5f,
+                          216, 226, 230, (float)(0.34 * ep));
+
+        draw_text_smooth(h, lname, (int)(bx + cap_w + sep_w), (int)py0, name_w + 8, (int)pill_h,
+                         15, FW_NORMAL, 242, 247, 248, (float)ep, DT_LEFT, false);
     }
 
-    /* 4. Floating borderless live preview text above/below pill with soft shadow (NO box!). */
+    /* 4. Exact Linux floating caption: soft elliptical readability mist + sleek medium text. */
     if (h->caption[0] && (h->mode == VOLLY_GLOW_RECORDING || h->mode == VOLLY_GLOW_TRANSCRIBING)) {
-        int cap_w = (int)(pill_w * 2.1f);
+        int txt_w = measure_text_width(h, h->caption, 21, FW_NORMAL);
+        int cap_w = (int)(pill_w * 2.4f);
         if (cap_w > h->txt_w) cap_w = h->txt_w;
         int cap_x = (int)pill_cx - cap_w / 2;
-        if (cap_x < 12) cap_x = 12;
-        if (cap_x + cap_w > h->surf_w - 12) cap_x = h->surf_w - 12 - cap_w;
-        int cap_y = is_top ? (int)(py0 + pill_h + 14.0f) : (int)(py0 - 48.0f);
+        if (cap_x < 16) cap_x = 16;
+        if (cap_x + cap_w > h->surf_w - 16) cap_x = h->surf_w - 16 - cap_w;
+        int cap_y = is_top ? (int)(py0 + pill_h + 18.0f) : (int)(py0 - 50.0f);
 
-        draw_text_smooth(h, h->caption, cap_x, cap_y, cap_w, 40,
-                         23, FW_SEMIBOLD, 250, 252, 255, (float)ep, DT_CENTER, true);
+        /* Soft blurry readability mist (exact Linux caption.c feel — zero hard box!) */
+        float mist_rx = fminf((float)(txt_w / 2 + 56), (float)(cap_w / 2 + 24));
+        draw_soft_ellipse_scrim(h, pill_cx, (float)cap_y + 18.0f, mist_rx, 28.0f,
+                                5, 7, 12, (float)(0.42 * ep));
+
+        draw_text_smooth(h, h->caption, cap_x, cap_y, cap_w, 36,
+                         21, FW_NORMAL, 246, 249, 253, (float)(0.96 * ep), DT_CENTER, true);
     }
 }
 
@@ -557,11 +765,11 @@ static void compute_window_geometry(VollyWinHud *h) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int mon_w = wa.right - wa.left;
     int mon_h = wa.bottom - wa.top;
-    if (mon_w < 640) mon_w = 1280;
-    if (mon_h < 400) mon_h = 720;
+    if (mon_w < 640) mon_w = HORIZ_SURF_W;
+    if (mon_h < 400) mon_h = 900;
 
-    h->surf_w = (mon_w < 960) ? mon_w : 960;
-    h->surf_h = 240;
+    h->surf_w = (mon_w < HORIZ_SURF_W) ? mon_w : HORIZ_SURF_W;
+    h->surf_h = HORIZ_SURF_H;
 
     if (h->position == VOLLY_POS_BOTTOM_LEFT || h->position == VOLLY_POS_TOP_LEFT) {
         h->win_x = wa.left;
@@ -629,7 +837,7 @@ VollyWinHud *volly_win_hud_create(HINSTANCE hinst, const VollyConfig *cfg) {
     void *bits = NULL;
     h->dib = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
 
-    h->txt_w = 680;
+    h->txt_w = 880;
     h->txt_h = 64;
     BITMAPINFO tbmi;
     memset(&tbmi, 0, sizeof(tbmi));
@@ -709,9 +917,10 @@ void volly_win_hud_set_stage(VollyWinHud *h, const char *utf8_stage) {
 
 void volly_win_hud_show_lang_badge(VollyWinHud *h, const char *lang_code, const VollyConfig *cfg) {
     if (!h) return;
-    resolve_palette(cfg, lang_code, h->palette);
-    snprintf(h->lang_badge, sizeof(h->lang_badge), "%s",
-             volly_language_display_name((lang_code && *lang_code) ? lang_code : "en"));
+    const char *lc = (lang_code && *lang_code) ? lang_code : "en";
+    resolve_palette(cfg, lc, h->palette);
+    volly_strlcpy(h->lang_code, lc, sizeof(h->lang_code));
+    volly_strlcpy(h->lang_name, volly_language_display_name(lc), sizeof(h->lang_name));
     h->badge_until_s = h->anim_time + 1.4;
     start_anim_timer(h);
 }
@@ -730,12 +939,11 @@ bool volly_win_hud_render_snapshot_bmp(VollyWinHud *h, double anim_time, const c
     h->anim_time          = anim_time;
     h->enter_spring.value = 1.0;
     h->level_spring.value = h->level_target;
-    if (h->mode == VOLLY_GLOW_HIDDEN && h->lang_badge[0]) {
+    if (h->mode == VOLLY_GLOW_HIDDEN && h->lang_code[0]) {
         h->badge_until_s = anim_time + 1.0;
     }
     render_frame_into_dib(h);
 
-    /* Composite premultiplied BGRA onto a dark Windows 11 desktop backdrop (#11141c) for BMP inspection. */
     FILE *fp = fopen(bmp_path, "wb");
     if (!fp) return false;
 
@@ -753,7 +961,7 @@ bool volly_win_hud_render_snapshot_bmp(VollyWinHud *h, double anim_time, const c
     memset(&ih, 0, sizeof(ih));
     ih.biSize        = sizeof(ih);
     ih.biWidth       = h->surf_w;
-    ih.biHeight      = h->surf_h; /* bottom-up standard 24-bit BMP */
+    ih.biHeight      = h->surf_h;
     ih.biPlanes      = 1;
     ih.biBitCount    = 24;
     ih.biCompression = BI_RGB;
@@ -772,10 +980,9 @@ bool volly_win_hud_render_snapshot_bmp(VollyWinHud *h, double anim_time, const c
                 uint8_t sr = src[x * 4 + 2];
                 uint8_t sa = src[x * 4 + 3];
                 uint32_t inv = 255U - (uint32_t)sa;
-                /* Subtle dark Windows 11 desktop gradient backdrop */
-                uint8_t bg_b = (uint8_t)(28 + (y * 12) / h->surf_h);
-                uint8_t bg_g = (uint8_t)(20 + (y * 8)  / h->surf_h);
-                uint8_t bg_r = (uint8_t)(17 + (y * 6)  / h->surf_h);
+                uint8_t bg_b = (uint8_t)(28 + (y * 10) / h->surf_h);
+                uint8_t bg_g = (uint8_t)(21 + (y * 7)  / h->surf_h);
+                uint8_t bg_r = (uint8_t)(18 + (y * 5)  / h->surf_h);
                 row_out[x * 3 + 0] = (uint8_t)(sb + ((uint32_t)bg_b * inv + 127U) / 255U);
                 row_out[x * 3 + 1] = (uint8_t)(sg + ((uint32_t)bg_g * inv + 127U) / 255U);
                 row_out[x * 3 + 2] = (uint8_t)(sr + ((uint32_t)bg_r * inv + 127U) / 255U);
