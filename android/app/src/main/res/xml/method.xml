@@ -4,7 +4,7 @@
     android:supportsSwitchingToNextInputMethod="true">
     <subtype
         android:label="Volly Voice"
-        android:imeSubtypeMode="voice"
+        android:imeSubtypeMode="keyboard"
         android:imeSubtypeLocale="en_US"
         android:isAsciiCapable="true" />
 </input-method>

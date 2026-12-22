@@ -1154,6 +1154,23 @@ static bool test_core_pairing_probe_and_rotation(void) {
     ASSERT_TRUE(!volly_remote_parse_pair_uri("volly://10.0.0.5:0?t=x", host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin)));
     ASSERT_TRUE(!volly_remote_parse_pair_uri("volly://10.0.0.5:7878?fp=onlypin", host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin)));
 
+    /* 1b. Pair host auto-selection: explicit public_host > Tailscale 100.64.0.0/10 > LAN */
+    char pair_host[128] = "";
+    volly_net_best_pair_host("  volly.example.ts.net  ", true, pair_host, sizeof(pair_host));
+    ASSERT_STR_EQ(pair_host, "volly.example.ts.net");
+    volly_net_best_pair_host("100.88.1.2", false, pair_host, sizeof(pair_host));
+    ASSERT_STR_EQ(pair_host, "100.88.1.2");
+
+    char ts_ip[64] = "";
+    bool has_ts = volly_net_tailscale_ipv4(ts_ip, sizeof(ts_ip));
+    if (has_ts) {
+        ASSERT_TRUE(strncmp(ts_ip, "100.", 4) == 0);
+        volly_net_best_pair_host("", true, pair_host, sizeof(pair_host));
+        ASSERT_STR_EQ(pair_host, ts_ip);
+    }
+    volly_net_best_pair_host("", false, pair_host, sizeof(pair_host));
+    ASSERT_TRUE(pair_host[0] != '\0');
+
     if (!volly_tls_available()) return true;
 
     /* 2. Cert persistence: calling ensure_server_cert twice returns IDENTICAL SHA-256 pin */

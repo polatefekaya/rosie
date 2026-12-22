@@ -555,6 +555,9 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
         } else if (volly_str_eq(key, "bind")) {
             free(cfg->server_bind);
             cfg->server_bind = unquote_string(val);
+        } else if (volly_str_eq(key, "public_host")) {
+            free(cfg->server_public_host);
+            cfg->server_public_host = unquote_string(val);
         } else if (volly_str_eq(key, "port")) {
             cfg->server_port = VOLLY_CLAMP((int)strtol(val, NULL, 10), 1024, 65535);
         } else if (volly_str_eq(key, "token")) {
@@ -611,6 +614,7 @@ void volly_config_clear(VollyConfig *cfg) {
     free(cfg->secondary_language); cfg->secondary_language = NULL;
     free(cfg->wake_model);         cfg->wake_model = NULL;
     free(cfg->server_bind);        cfg->server_bind = NULL;
+    free(cfg->server_public_host); cfg->server_public_host = NULL;
     free(cfg->server_token);       cfg->server_token = NULL;
     free(cfg->remote_host);        cfg->remote_host = NULL;
     free(cfg->remote_token);       cfg->remote_token = NULL;
@@ -708,6 +712,7 @@ void volly_config_load(
         .game_mode_vram_pressure_pct = 75,
         .server_enabled              = false,
         .server_bind                 = volly_strdup("0.0.0.0"),
+        .server_public_host          = volly_strdup(""),
         .server_port                 = 7878,
         .server_token                = volly_strdup(""),
         .server_allow_wake_from_idle = true,

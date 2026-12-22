@@ -244,7 +244,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .opt_count = 8,
         .opts = {
             { OID_SRV_ENABLED,      "Host Server",    "Serve TLS 1.3 binary WebSocket API to phones & desktops",   OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_PAIR_HOST,        "Pair Device",    "Display live scannable QR code & copyable pairing link",    OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_PAIR_HOST,        "Pair Device",    "Display live scannable QR code & copyable pairing link",    OPT_CHOICE,   0.0,    3.0,   1.0, false },
             { OID_PAIR_REMOTE,      "Connect Remote", "Paste a pairing link from clipboard & test TLS 1.3 link",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_SRV_PORT,         "Server Port",    "TCP port for Volly TLS 1.3 WebSocket server",               OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
             { OID_REM_CODEC,        "Remote Codec",   "Audio wire codec for thin-client mode (Auto/PCM16/Opus)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
@@ -281,7 +281,7 @@ static const char *const kTierLabels[]       = { "Gemma 4 E4B", "Gemma 4 E2B", "
 static const char *const kRmModLabels[]      = { "Keep", "Delete Cached" };
 static const char *const kCodecNames[]       = { "auto", "pcm16", "opus" };
 static const char *const kCodecLabels[]      = { "Auto", "PCM16", "Opus" };
-static const char *const kPairHostLabels[]   = { "Copy Link", "Rotate Token", "Toggle Host" };
+static const char *const kPairHostLabels[]   = { "Copy Link", "Switch IP", "Rotate Token", "Toggle Host" };
 static const char *const kPairRemoteLabels[] = { "Paste & Pair", "Test Link", "Disconnect" };
 static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
 static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
@@ -349,6 +349,7 @@ typedef struct {
     char             pair_ip[64];
     char             pair_fp[65];
     int              pair_host_idx;
+    bool             pair_use_lan; /* false = auto Tailscale (if active) else LAN; true = force LAN */
     int              pair_remote_idx;
     GMutex           probe_mu;
     bool             probe_inflight;
@@ -593,7 +594,7 @@ static int opt_choice_count(OptId id) {
         case OID_SECONDARY_THEME: return 6;
         case OID_HIST_RAM:        return 8;
         case OID_HIST_DISK:       return 8;
-        case OID_PAIR_HOST:       return 3;
+        case OID_PAIR_HOST:       return 4;
         case OID_PAIR_REMOTE:     return 3;
         case OID_REM_CODEC:       return 3;
         default:                  return 2;
@@ -617,7 +618,7 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_SECONDARY_THEME: return kThemeLabels[CLAMP(idx, 0, 5)];
         case OID_HIST_RAM:        return kRamLabels[CLAMP(idx, 0, 7)];
         case OID_HIST_DISK:       return kDiskLabels[CLAMP(idx, 0, 7)];
-        case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 2)];
+        case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 3)];
         case OID_PAIR_REMOTE:     return kPairRemoteLabels[CLAMP(idx, 0, 2)];
         case OID_REM_CODEC:       return kCodecLabels[CLAMP(idx, 0, 2)];
         default:                  return idx ? "On" : "Off";
@@ -706,7 +707,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
             return (double)best;
         }
         case OID_SRV_ENABLED:      return c->server_enabled ? 1.0 : 0.0;
-        case OID_PAIR_HOST:        return (double)CLAMP(s->pair_host_idx, 0, 2);
+        case OID_PAIR_HOST:        return (double)CLAMP(s->pair_host_idx, 0, 3);
         case OID_PAIR_REMOTE:      return (double)CLAMP(s->pair_remote_idx, 0, 2);
         case OID_SRV_PORT:         return (double)(c->server_port > 0 ? c->server_port : 7878);
         case OID_REM_CODEC:        return (double)c->remote_codec;
@@ -773,7 +774,7 @@ static void settings_refresh_pair_qr(SettingsApp *s) {
         }
     }
 
-    volly_net_local_ipv4(s->pair_ip, sizeof(s->pair_ip));
+    volly_net_best_pair_host(s->cfg.server_public_host, !s->pair_use_lan, s->pair_ip, sizeof(s->pair_ip));
     int port = s->cfg.server_port > 0 ? s->cfg.server_port : 7878;
     if (volly_remote_build_pair_uri(s->pair_ip, port,
                                     s->cfg.server_token ? s->cfg.server_token : "",
@@ -931,6 +932,10 @@ static void settings_exec_pair_host(SettingsApp *s) {
             snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Could not access clipboard");
         }
     } else if (s->pair_host_idx == 1) {
+        s->pair_use_lan = !s->pair_use_lan;
+        settings_refresh_pair_qr(s);
+        snprintf(s->net_action_msg, sizeof(s->net_action_msg), "%s", s->pair_ip);
+    } else if (s->pair_host_idx == 2) {
         char new_tok[65] = "";
         if (volly_tls_generate_token(new_tok)) {
             char qtok[80];
@@ -939,13 +944,13 @@ static void settings_exec_pair_host(SettingsApp *s) {
             free(s->cfg.server_token);
             s->cfg.server_token = volly_strdup(new_tok);
             settings_refresh_pair_qr(s);
-            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Token rotated & QR updated!");
+            snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Token rotated");
         }
     } else {
         s->cfg.server_enabled = !s->cfg.server_enabled;
         volly_config_write_key(s->config_path, "server", "enabled", s->cfg.server_enabled ? "true" : "false");
         snprintf(s->net_action_msg, sizeof(s->net_action_msg),
-                 s->cfg.server_enabled ? "Host server enabled!" : "Host server paused");
+                 s->cfg.server_enabled ? "Host enabled" : "Host paused");
     }
 }
 
@@ -1284,7 +1289,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             if (s->cfg.server_enabled) settings_refresh_pair_qr(s);
             break;
         case OID_PAIR_HOST:
-            s->pair_host_idx = CLAMP((int)lrint(raw_val), 0, 2);
+            s->pair_host_idx = CLAMP((int)lrint(raw_val), 0, 3);
             break;
         case OID_PAIR_REMOTE:
             s->pair_remote_idx = CLAMP((int)lrint(raw_val), 0, 2);

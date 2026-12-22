@@ -18,6 +18,7 @@
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -380,6 +381,84 @@ bool volly_net_local_ipv4(char *out, size_t cap) {
     close(s);
 #endif
     return ok;
+}
+
+bool volly_net_tailscale_ipv4(char *out, size_t cap) {
+    if (!out || cap < 8) return false;
+    out[0] = '\0';
+    volly_net_init();
+#ifdef _WIN32
+    /* Query Winsock interface list without requiring extra iphlpapi linkage */
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == INVALID_SOCKET) return false;
+    INTERFACE_INFO ifaces[32];
+    DWORD bytes_ret = 0;
+    bool found = false;
+    if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, NULL, 0, ifaces, sizeof(ifaces), &bytes_ret, NULL, NULL) == 0) {
+        size_t count = bytes_ret / sizeof(INTERFACE_INFO);
+        for (size_t i = 0; i < count; i++) {
+            if (!(ifaces[i].iiFlags & IFF_UP)) continue;
+            struct sockaddr_in *sa = (struct sockaddr_in *)&ifaces[i].iiAddress;
+            uint32_t ip = ntohl(sa->sin_addr.s_addr);
+            /* Tailscale CGNAT range: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255) */
+            if ((ip & 0xFFC00000u) == 0x64400000u) {
+                if (inet_ntop(AF_INET, &sa->sin_addr, out, (socklen_t)cap) != NULL) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    closesocket(s);
+    return found;
+#else
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return false;
+    bool found = false;
+    for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        struct sockaddr_in *sa = (struct sockaddr_in *)ifa->ifa_addr;
+        uint32_t ip = ntohl(sa->sin_addr.s_addr);
+        /* Tailscale CGNAT range: 100.64.0.0/10 */
+        if ((ip & 0xFFC00000u) == 0x64400000u) {
+            bool is_ts_name = ifa->ifa_name &&
+                              (volly_str_starts_with(ifa->ifa_name, "tailscale") ||
+                               volly_str_starts_with(ifa->ifa_name, "ts"));
+            if (!found || is_ts_name) {
+                if (inet_ntop(AF_INET, &sa->sin_addr, out, (socklen_t)cap) != NULL) {
+                    found = true;
+                    if (is_ts_name) break;
+                }
+            }
+        }
+    }
+    freeifaddrs(ifaddr);
+    return found;
+#endif
+}
+
+bool volly_net_best_pair_host(const char *public_host, bool prefer_tailscale, char *out, size_t cap) {
+    if (!out || cap < 8) return false;
+    if (public_host) {
+        while (*public_host == ' ' || *public_host == '\t' || *public_host == '\r' || *public_host == '\n') {
+            public_host++;
+        }
+        size_t len = strlen(public_host);
+        while (len > 0 && (public_host[len - 1] == ' ' || public_host[len - 1] == '\t' ||
+                           public_host[len - 1] == '\r' || public_host[len - 1] == '\n')) {
+            len--;
+        }
+        if (len > 0) {
+            size_t n = len < (cap - 1) ? len : (cap - 1);
+            memcpy(out, public_host, n);
+            out[n] = '\0';
+            return true;
+        }
+    }
+    if (prefer_tailscale && volly_net_tailscale_ipv4(out, cap)) {
+        return true;
+    }
+    return volly_net_local_ipv4(out, cap);
 }
 
 char *volly_tls_default_cert_dir(void) {

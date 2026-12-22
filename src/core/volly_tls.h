@@ -60,8 +60,14 @@ bool        volly_sock_set_nonblocking(VollySocket fd, bool nonblocking);
 bool        volly_sock_wait_io(VollySocket fd, bool want_read, bool want_write, int timeout_ms);
 void        volly_sock_close(VollySocket fd);
 
-/* Detect the machine's primary non-loopback LAN IPv4 address (for `volly pair` / Quick Settings). */
+/* Detect the machine's primary non-loopback LAN IPv4 address. */
 bool volly_net_local_ipv4(char *out, size_t cap);
+
+/* Detect active Tailscale / WireGuard CGNAT IPv4 (100.64.0.0/10) if present. */
+bool volly_net_tailscale_ipv4(char *out, size_t cap);
+
+/* Resolve best pairing host: explicit `public_host` > Tailscale 100.x > LAN IPv4. */
+bool volly_net_best_pair_host(const char *public_host, bool prefer_tailscale, char *out, size_t cap);
 
 /* Resolve default server cert directory (~/.local/share/volly/server). Caller frees with free(). */
 char *volly_tls_default_cert_dir(void);

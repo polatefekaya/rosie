@@ -946,7 +946,7 @@ int vox_cmd_pair(const char *config_path, const char *action, const char *arg) {
     }
 
     char ip[64] = "127.0.0.1";
-    volly_net_local_ipv4(ip, sizeof(ip));
+    volly_net_best_pair_host(cfg.server_public_host, true, ip, sizeof(ip));
     int port = cfg.server_port > 0 ? cfg.server_port : 7878;
     char uri[512];
     volly_remote_build_pair_uri(ip, port, tok, fp, uri, sizeof(uri));

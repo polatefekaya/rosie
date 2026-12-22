@@ -59,6 +59,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
 
+    private lateinit var kbEnableVal: TextView
+    private lateinit var kbSwitchVal: TextView
     private lateinit var micVal: TextView
     private lateinit var cleanupVal: TextView
     private lateinit var codecVal: TextView
@@ -271,12 +273,12 @@ class MainActivity : AppCompatActivity() {
 
         // Clean borderless setting rows — Title left, Value right, ZERO descriptions!
         root.addView(makeSectionLabel("System", dp))
-        val (_, _) = addRow(root, "Keyboard", "Enable", dp) {
+        kbEnableVal = addRow(root, "Keyboard", "Enable", dp) {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-        }
-        addRow(root, "Active Input", "Switch", dp) {
+        }.second
+        kbSwitchVal = addRow(root, "Active Input", "Switch", dp) {
             (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
-        }
+        }.second
         micVal = addRow(root, "Microphone", "Allow", dp) {
             permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
         }.second
@@ -339,6 +341,16 @@ class MainActivity : AppCompatActivity() {
         glowBackdrop.setCrimson(isTr)
         val accent = if (isTr) Color.rgb(255, 118, 128) else Color.rgb(122, 186, 255)
         val dim = Color.rgb(126, 140, 162)
+
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        val kbEnabled = imm?.enabledInputMethodList?.any { it.packageName == packageName } == true
+        kbEnableVal.text = if (kbEnabled) "Enabled" else "Enable"
+        kbEnableVal.setTextColor(if (kbEnabled) Color.rgb(74, 222, 128) else accent)
+
+        val defIme = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) ?: ""
+        val kbActive = defIme.startsWith("$packageName/")
+        kbSwitchVal.text = if (kbActive) "Active" else "Switch"
+        kbSwitchVal.setTextColor(if (kbActive) Color.rgb(74, 222, 128) else accent)
 
         val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         micVal.text = if (micOk) "Ready" else "Allow"

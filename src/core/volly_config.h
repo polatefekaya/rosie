@@ -173,6 +173,7 @@ typedef struct {
     /* Built-in TLS 1.3 binary WebSocket server ([server] in config.toml). */
     bool                server_enabled;
     char               *server_bind;              /* default "0.0.0.0" */
+    char               *server_public_host;       /* optional explicit pairing host (domain/Tailscale/WG) */
     int                 server_port;              /* default 7878 */
     char               *server_token;             /* 256-bit hex pre-shared auth token */
     bool                server_allow_wake_from_idle; /* allow remote dictation to reload idle model */
