@@ -427,7 +427,7 @@ static DWORD WINAPI win_chunk_worker(LPVOID arg) {
     if (!atomic_load(&a->cancel_req)) {
         if (text && *text) {
             if (a->committed_text && *a->committed_text) {
-                char *joined = volly_asprintf("%s %s", a->committed_text, text);
+                char *joined = volly_join_transcript_chunks(a->committed_text, text);
                 if (joined) { free(a->committed_text); a->committed_text = joined; }
             } else {
                 free(a->committed_text);
@@ -529,7 +529,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
 
     char *result = NULL;
     if (bg_prefix && *bg_prefix && tail_result && *tail_result) {
-        result = volly_asprintf("%s %s", bg_prefix, tail_result);
+        result = volly_join_transcript_chunks(bg_prefix, tail_result);
     } else if (bg_prefix && *bg_prefix) {
         result = volly_strdup(bg_prefix);
     } else if (tail_result && *tail_result) {
@@ -552,7 +552,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     if (job->paused_seg) {
         if (clean && *clean) {
             if (a->pause_buffer && *a->pause_buffer) {
-                char *joined = volly_asprintf("%s %s", a->pause_buffer, clean);
+                char *joined = volly_join_transcript_chunks(a->pause_buffer, clean);
                 free(a->pause_buffer);
                 a->pause_buffer = joined;
             } else {
@@ -569,7 +569,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
 
     char *full = NULL;
     if (a->pause_buffer && *a->pause_buffer && clean && *clean) {
-        full = volly_asprintf("%s %s", a->pause_buffer, clean);
+        full = volly_join_transcript_chunks(a->pause_buffer, clean);
     } else if (a->pause_buffer && *a->pause_buffer) {
         full = volly_strdup(a->pause_buffer);
     } else if (clean && *clean) {
@@ -617,6 +617,8 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
 
     char *final_out = NULL;
     const char *hist_tag = profile;
+    bool is_snippet = false;
+    bool was_edit   = job->voice_edit;
     if (job->voice_edit && job->selection && full && *full) {
 #ifdef VOLLY_HAS_LLAMA
         char *esys  = volly_llm_build_edit_prompt(&a->cfg, profile);
@@ -633,12 +635,25 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     } else if (full && *full) {
         const char *snip = volly_config_match_snippet(&a->cfg, full);
         if (snip) {
-            final_out = volly_strdup(snip);
-            hist_tag  = "snippet";
+            final_out  = volly_strdup(snip);
+            hist_tag   = "snippet";
+            is_snippet = true;
         } else if (a->cfg.cleanup_mode == VOLLY_CLEANUP_FAITHFUL ||
                    a->cfg.cleanup_mode == VOLLY_CLEANUP_POLISHED) {
-            char *scrub = volly_llm_strip_fillers_ex(full, a->cfg.cleanup_mode == VOLLY_CLEANUP_POLISHED);
-            final_out = scrub ? scrub : volly_strdup(full);
+            char *polished = NULL;
+#ifdef VOLLY_HAS_LLAMA
+            char *psys  = volly_llm_build_cleanup_prompt(&a->cfg, profile);
+            char *puser = volly_asprintf("<transcript>\n%s\n</transcript>", full);
+            if (psys && puser) {
+                polished = volly_gemma_generate_text(&a->cfg, psys, puser, 0.0f, 512, on_win_stream_partial, NULL);
+            }
+            free(psys);
+            free(puser);
+#endif
+            const char *src_t = (polished && *polished) ? polished : full;
+            char *scrub = volly_llm_strip_fillers_ex(src_t, a->cfg.cleanup_mode == VOLLY_CLEANUP_POLISHED);
+            final_out = scrub ? scrub : volly_strdup(src_t);
+            free(polished);
         } else {
             final_out = volly_strdup(full);
         }
@@ -652,7 +667,12 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
         size_t fl = strlen(final_out);
         volly_strlcpy(a->last_sentence, (fl > 180) ? (final_out + fl - 180) : final_out, sizeof(a->last_sentence));
         volly_history_append(a->ram_hist_path, a->disk_hist_path, &a->cfg, final_out, hist_tag);
-        volly_win_paste_text(final_out, a->cfg.asr_restore_clipboard, do_submit);
+        bool looks_url = volly_str_starts_with(final_out, "http://") || volly_str_starts_with(final_out, "https://");
+        bool add_space = a->cfg.asr_trailing_space && !do_submit && !was_edit && !is_snippet &&
+                         !looks_url && fl > 0 && final_out[fl - 1] != ' ' && final_out[fl - 1] != '\n';
+        char *paste_str = add_space ? volly_asprintf("%s ", final_out) : NULL;
+        volly_win_paste_text(paste_str ? paste_str : final_out, a->cfg.asr_restore_clipboard, do_submit);
+        free(paste_str);
     } else if (do_submit) {
         volly_win_send_return();
     }

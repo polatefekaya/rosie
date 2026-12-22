@@ -301,9 +301,17 @@ static gpointer chunk_worker_thread(gpointer arg) {
 
     g_mutex_lock(&d->lock);
     if (!atomic_load(&d->cancel_requested) && text && *text) {
-        if (!d->committed_text) d->committed_text = g_string_new(NULL);
-        if (d->committed_text->len > 0) g_string_append_c(d->committed_text, ' ');
-        g_string_append(d->committed_text, text);
+        if (!d->committed_text) {
+            d->committed_text = g_string_new(text);
+        } else if (d->committed_text->len > 0) {
+            char *stitched = volly_join_transcript_chunks(d->committed_text->str, text);
+            if (stitched) {
+                g_string_assign(d->committed_text, stitched);
+                free(stitched);
+            }
+        } else {
+            g_string_append(d->committed_text, text);
+        }
         d->committed_samples = job->chunk_end;
         fprintf(stderr, "volly: gemma4 bg chunk [%s] done in %.0f ms (enc=%.0f ms, chunk=%.1fs, committed=%.1fs)\n",
                 job->reason ? job->reason : "pause", tot_ms, enc_ms,
@@ -444,7 +452,9 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     g_mutex_unlock(&d->lock);
 
     if (prefix && *prefix && tail_text && *tail_text) {
-        combined = g_strdup_printf("%s %s", prefix, tail_text);
+        char *stitched = volly_join_transcript_chunks(prefix, tail_text);
+        combined = stitched ? g_strdup(stitched) : g_strdup_printf("%s %s", prefix, tail_text);
+        free(stitched);
     } else if (prefix && *prefix) {
         combined = g_strdup(prefix);
     } else if (tail_text && *tail_text) {
@@ -478,16 +488,29 @@ static gpointer transcribe_worker_thread(gpointer arg) {
 
     if (!atomic_load(&d->cancel_requested)) {
         bool auto_submit = false;
-        /* Single-pass dictation is ALREADY cleaned directly from audio -> skip redundant 2nd LLM call!
-         * Voice Edit still passes through `llm->transform()` automatically inside deliver.c!
+        /* Off & Minimal finish in one audio pass (0 ms extra).
+         * Faithful & Polished run a fast KV-cached text-to-text polish pass on the ALREADY-RESIDENT
+         * Gemma 4 + MTP model (~150-240 ms) so grammar, proper-noun/OS casing (Windows/Linux),
+         * multi-chunk seams, and terminal punctuation are genuinely polished!
          */
+        bool skip_text_polish = is_voice_edit ||
+            (cfg.cleanup_mode == VOLLY_CLEANUP_OFF || cfg.cleanup_mode == VOLLY_CLEANUP_MINIMAL);
         g_autofree char *final_text = vox_deliver_process_transcript_ex(
-            &cfg, &d->paths, combined, !is_voice_edit, &auto_submit
+            &cfg, &d->paths, combined, skip_text_polish, &auto_submit
         );
         if (!atomic_load(&d->cancel_requested)) {
             if (final_text && *final_text) {
+                size_t flen = strlen(final_text);
+                bool looks_like_url = volly_str_starts_with(final_text, "http://") ||
+                                      volly_str_starts_with(final_text, "https://");
+                bool add_space = cfg.asr_trailing_space && !auto_submit && !is_voice_edit &&
+                                 !looks_like_url && flen > 0 &&
+                                 final_text[flen - 1] != ' ' && final_text[flen - 1] != '\n';
+                g_autofree char *paste_text = add_space
+                    ? g_strdup_printf("%s ", final_text)
+                    : g_strdup(final_text);
                 vox_compositor_set_submap("voxtype_suppress");
-                vox_deliver_paste_wayland(final_text, cfg.asr_restore_clipboard, false);
+                vox_deliver_paste_wayland(paste_text, cfg.asr_restore_clipboard, false);
                 vox_compositor_reset_submap();
                 if (auto_submit) {
                     vox_deliver_send_return();

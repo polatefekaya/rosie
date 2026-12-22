@@ -13,32 +13,32 @@ char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_pro
     if (cfg && cfg->cleanup_mode == VOLLY_CLEANUP_MINIMAL) {
         volly_str_append(
             &s,
-            "You are a minimal speech-to-text punctuation corrector. "
-            "Fix only punctuation, capitalization, and obvious transcription typos inside <transcript>...</transcript>. "
+            "You are a minimal speech-to-text punctuation and casing corrector. "
+            "Fix punctuation (including proper terminal punctuation), capitalization (including proper nouns and OS/tech names like Windows, Linux, macOS, GitHub), and obvious transcription typos inside <transcript>...</transcript>. "
             "Do NOT translate, paraphrase, add, remove, or reorder words. "
             "Preserve exact wording, mixed languages (e.g., English and Turkish), and technical terms verbatim. "
         );
     } else if (cfg && cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) {
         volly_str_append(
             &s,
-            "You are a strict copy-editor turning raw voice dictation inside <transcript>...</transcript> into crisp, clean written prose while keeping the speaker's exact intent, facts, and language. "
+            "You are a sharp, high-bar editor turning raw voice dictation inside <transcript>...</transcript> into crisp, natural, publication-ready prose while keeping the speaker's exact intent, facts, and language. "
             "Rules: "
             "1. Strictly delete ALL verbal fillers, stutters, repeated words/phrases, false starts, and empty conversational crutches (um, uh, er, hmm, like, you know, I mean, kind of thing, sort of thing, the thing is, basically, literally, so yeah, and yeah, yani, şey, işte, hımm). "
-            "2. Merge broken restarts and mid-sentence self-corrections into one clean, direct, grammatically fluent sentence. "
-            "3. Fix punctuation, spacing, and capitalization cleanly. "
-            "4. NEVER translate between languages and NEVER answer questions or invent facts. "
+            "2. Fix awkward spoken grammar, missing/extra articles, prepositions, subject-verb agreement, and broken restarts into smooth, idiomatic written sentences (e.g., 'in the windows' -> 'on Windows', 'on the Linux' -> 'on Linux', 'the projects that finished' -> 'the project that is finished'). "
+            "3. Fix ALL punctuation (always end complete sentences with '.', '?', or '!'), spacing, mid-sentence chunk-boundary capitalization, and proper-noun/OS/brand casing (Windows, Linux, macOS, GitHub, etc.). "
+            "4. Keep the speaker's natural voice and conciseness — do NOT pad, over-formalize, translate between languages, answer questions, or invent facts. "
             "5. Preserve every technical term, filename, command, and identifier verbatim. "
         );
     } else {
         volly_str_append(
             &s,
-            "Clean up this raw speech-to-text dictation while keeping the speaker's exact meaning, wording, and language. "
+            "You are a careful copy-editor cleaning raw voice dictation inside <transcript>...</transcript> while preserving the speaker's exact meaning, voice, and language. "
             "Rules: "
-            "1. Remove verbal fillers (um, uh, uhh, er, eee, hımm). "
-            "2. Fix punctuation and capitalization. "
-            "3. Apply explicit mid-sentence self-corrections by keeping only the speaker's final corrected choice (e.g., when the speaker says 'wait no', 'actually', 'pardon', or 'hayır'). "
-            "4. NEVER translate between languages — keep English, Turkish, or mixed Turkish+English exactly as spoken. "
-            "5. NEVER paraphrase, summarize, or answer questions — only clean the transcript itself. "
+            "1. Remove verbal fillers (um, uh, uhh, er, eee, hımm), stutters, and false starts. "
+            "2. Fix punctuation (always end complete sentences with '.', '?', or '!'), mid-sentence capitalization seams, and proper-noun/OS/brand casing (Windows, Linux, macOS, GitHub, etc.). "
+            "3. Fix obvious spoken grammar slips and stray articles around proper nouns (e.g., 'on the windows' -> 'on Windows', 'on the Linux' -> 'on Linux') without paraphrasing or rewriting the speaker's phrasing. "
+            "4. Apply explicit mid-sentence self-corrections by keeping only the speaker's final corrected choice (e.g., 'wait no', 'actually', 'pardon', 'hayır'). "
+            "5. NEVER translate between languages, summarize, or answer questions — only clean the transcript itself. "
             "6. Preserve every technical term, filename, command, and identifier verbatim. "
         );
     }
@@ -49,7 +49,7 @@ char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_pro
         } else if (volly_str_eq(app_profile, "terminal")) {
             volly_str_append(&s, "Context: terminal — preserve commands, paths, and CLI flags verbatim. ");
         } else if (volly_str_eq(app_profile, "chat")) {
-            volly_str_append(&s, "Context: chat — keep the speaker's natural casual phrasing intact. ");
+            volly_str_append(&s, "Context: chat — keep a natural conversational tone while still fixing grammar, proper-noun casing, and terminal punctuation. ");
         }
     }
 
@@ -171,22 +171,22 @@ char *volly_llm_build_audio_dictation_prompt_ex(
     } else if (cfg && cfg->cleanup_mode == VOLLY_CLEANUP_MINIMAL) {
         volly_str_append(
             &s,
-            "Transcribe the spoken audio faithfully with clean punctuation and capitalization. "
+            "Transcribe the spoken audio faithfully with clean punctuation (including terminal '.', '?', or '!') and proper capitalization (including OS/brand names like Windows, Linux, macOS). "
             "Keep exact wording and technical terms intact. "
         );
     } else if (cfg && cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) {
         volly_str_append(
             &s,
-            "Rewrite the spoken voice dictation into crisp, direct, publication-ready written prose preserving the speaker's exact meaning and facts. "
+            "Rewrite the spoken voice dictation into crisp, natural, idiomatic written prose preserving the speaker's exact meaning and facts. "
             "Strictly remove all hesitations, stutters, repeated words or clauses, false starts, and empty verbal crutches (um, uh, like, you know, I mean, kind of thing, the thing is, so yeah, and yeah, basically, yani, şey, işte). "
-            "Collapse self-corrections and broken restarts into clean, concise, well-punctuated sentences; keep filenames, commands, and identifiers verbatim. "
+            "Fix awkward spoken grammar, stray articles, proper-noun/OS casing (Windows, Linux, macOS), and always end complete sentences with proper punctuation; keep filenames, commands, and identifiers verbatim. "
         );
     } else {
         volly_str_append(
             &s,
             "Transcribe the spoken voice dictation into clean written prose preserving the speaker's exact meaning and words. "
             "Omit filler hesitations and false starts; resolve spoken self-corrections to the speaker's final intended phrasing; "
-            "apply crisp punctuation, spacing, and capitalization; keep filenames, commands, and identifiers verbatim. "
+            "apply crisp punctuation (including terminal '.', '?', or '!'), spacing, and proper-noun/OS capitalization (Windows, Linux, macOS); keep filenames, commands, and identifiers verbatim. "
         );
     }
 
@@ -210,7 +210,7 @@ char *volly_llm_build_audio_dictation_prompt_ex(
         } else if (volly_str_eq(app_profile, "terminal")) {
             volly_str_append(&s, "Target: terminal (preserve CLI commands and paths). ");
         } else if (volly_str_eq(app_profile, "chat")) {
-            volly_str_append(&s, "Target: chat (keep natural casual tone). ");
+            volly_str_append(&s, "Target: chat (natural conversational tone, clean grammar and punctuation). ");
         }
     }
 
@@ -575,6 +575,71 @@ char *volly_llm_strip_fillers_ex(const char *text, bool strict) {
 
 char *volly_llm_strip_fillers(const char *text) {
     return volly_llm_strip_fillers_ex(text, false);
+}
+
+static bool is_common_mid_sentence_starter(const char *word_low) {
+    static const char *const kStarters[] = {
+        "it", "it's", "its", "and", "but", "or", "so", "that", "that's", "this", "these", "those",
+        "the", "a", "an", "we", "we're", "we've", "we'll", "you", "you're", "you've", "you'll",
+        "they", "they're", "he", "he's", "she", "she's", "there", "there's", "here", "here's",
+        "because", "when", "while", "if", "as", "of", "in", "on", "for", "to", "with", "from",
+        "at", "by", "about", "into", "is", "are", "was", "were", "be", "been", "being",
+        "have", "has", "had", "do", "does", "did", "can", "could", "would", "should", "will",
+        "also", "then", "just", "not", "only", "still", "even", "now", "like", "very", "more",
+        "most", "some", "any", "all", "no", "yes", "which", "who", "what", "where", "how",
+        /* Common Turkish mid-sentence continuations */
+        "ve", "ama", "fakat", "çünkü", "bu", "şu", "o", "bir", "da", "de", "ki", "için",
+        "gibi", "daha", "çok", "zaten", "şimdi", "sonra", "olarak", "ile", "ya", "veya",
+    };
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kStarters); i++) {
+        if (strcmp(word_low, kStarters[i]) == 0) return true;
+    }
+    return false;
+}
+
+char *volly_join_transcript_chunks(const char *a, const char *b) {
+    bool has_a = (a && *a);
+    bool has_b = (b && *b);
+    if (!has_a && !has_b) return NULL;
+    if (!has_a) return volly_strdup(b);
+    if (!has_b) return volly_strdup(a);
+
+    char *ca = volly_strdup(a);
+    char *cb = volly_strdup(b);
+    volly_str_trim_inplace(ca);
+    volly_str_trim_inplace(cb);
+    if (!*ca) { free(ca); return cb; }
+    if (!*cb) { free(cb); return ca; }
+
+    size_t la = strlen(ca);
+    char last = ca[la - 1];
+    bool a_ends_sentence = (last == '.' || last == '?' || last == '!' || last == '\n');
+
+    /* If chunk A ended mid-sentence (no . ? !) and chunk B starts with an ASCII capitalized
+     * common word like "It is..." or "And we...", lowercase its initial letter so chunk seams
+     * NEVER produce "...as you can see It is..."!
+     */
+    if (!a_ends_sentence && cb[0] >= 'A' && cb[0] <= 'Z' && !(cb[1] >= 'A' && cb[1] <= 'Z')) {
+        size_t wlen = 0;
+        while (cb[wlen] && cb[wlen] != ' ' && cb[wlen] != '\t' && cb[wlen] != ',' &&
+               cb[wlen] != '.' && cb[wlen] != '?' && cb[wlen] != '!' && cb[wlen] != ';') {
+            wlen++;
+        }
+        if (wlen > 0 && wlen < 32) {
+            char *first_w = volly_strndup(cb, wlen);
+            char *low_w   = volly_utf8_tolower(first_w);
+            free(first_w);
+            if (low_w && is_common_mid_sentence_starter(low_w)) {
+                cb[0] = (char)(cb[0] - 'A' + 'a');
+            }
+            free(low_w);
+        }
+    }
+
+    char *joined = volly_asprintf("%s %s", ca, cb);
+    free(ca);
+    free(cb);
+    return joined;
 }
 
 static bool str_in_list(const char *w, const char *const *list, size_t n) {

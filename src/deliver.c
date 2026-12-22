@@ -176,7 +176,9 @@ char *vox_deliver_process_transcript_ex(
 
     g_autofree char *full_input = NULL;
     if (buffered && raw && *raw) {
-        full_input = g_strdup_printf("%s %s", buffered, raw);
+        char *stitched = volly_join_transcript_chunks(buffered, raw);
+        full_input = stitched ? g_strdup(stitched) : g_strdup_printf("%s %s", buffered, raw);
+        free(stitched);
     } else if (buffered) {
         full_input = g_strdup(buffered);
     } else if (raw && *raw) {

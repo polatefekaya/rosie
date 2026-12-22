@@ -58,7 +58,7 @@ typedef enum {
     WOID_HW_TIER, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
     WOID_PRIMARY_LANG, WOID_SECONDARY_LANG, WOID_PRIMARY_THEME, WOID_SECONDARY_THEME,
     WOID_WAKE_ENABLED, WOID_WAKE_THRESHOLD, WOID_WAKE_VERIFY, WOID_WAKE_COOLDOWN, WOID_AUTO_STOP, WOID_SILENCE_MS, WOID_MAX_WAIT_MS, WOID_AUTO_STOP_TOGGLE,
-    WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
+    WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_TRAILING_SPACE, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
 } WinOptId;
 
 typedef struct {
@@ -122,12 +122,13 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
     { "Controls", {
         { WOID_VOICE_CMDS,       "Voice Cmds",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_TRAILING_SEND,    "Trailing Send",WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_TRAILING_SPACE,   "Trailing Space",WOPT_BOOL,    0.0,    1.0,   1.0, false },
         { WOID_RESTORE_CLIP,     "Restore Clip", WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_MAX_RECORD,       "Max Record",   WOPT_CHOICE,   0.0,    4.0,   1.0, false },
         { WOID_DOUBLE_TAP,       "Double-Tap",   WOPT_SLIDER, 200.0,  800.0,  20.0, false },
         { WOID_HIST_RAM,         "RAM History",  WOPT_CHOICE,   0.0,    7.0,   1.0, false },
         { WOID_HIST_DISK,        "Disk History", WOPT_CHOICE,   0.0,    7.0,   1.0, false },
-    }, 7 },
+    }, 8 },
 };
 
 static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
@@ -530,6 +531,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_AUTO_STOP_TOGGLE: return c->auto_stop_on_toggle ? 1.0 : 0.0;
         case WOID_VOICE_CMDS:       return c->commands_enabled ? 1.0 : 0.0;
         case WOID_TRAILING_SEND:    return c->commands_trailing_send ? 1.0 : 0.0;
+        case WOID_TRAILING_SPACE:   return c->asr_trailing_space ? 1.0 : 0.0;
         case WOID_RESTORE_CLIP:     return c->asr_restore_clipboard ? 1.0 : 0.0;
         case WOID_MAX_RECORD: {
             int best = 0;
@@ -828,6 +830,10 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
         case WOID_TRAILING_SEND:
             s->cfg->commands_trailing_send = (raw_val > 0.5);
             if (p) volly_config_write_key(p, "commands", "trailing_send", s->cfg->commands_trailing_send ? "true" : "false");
+            break;
+        case WOID_TRAILING_SPACE:
+            s->cfg->asr_trailing_space = (raw_val > 0.5);
+            if (p) volly_config_write_key(p, "asr", "trailing_space", s->cfg->asr_trailing_space ? "true" : "false");
             break;
         case WOID_RESTORE_CLIP:
             s->cfg->asr_restore_clipboard = (raw_val > 0.5);

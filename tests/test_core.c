@@ -178,6 +178,17 @@ static bool test_core_config_and_prompts(void) {
     ASSERT_STR_EQ(st1, "We should add more checks.");
     free(st1);
 
+    /* Chunk-seam joiner lowercases stray mid-sentence capitals while preserving true sentences & proper nouns! */
+    char *jn1 = volly_join_transcript_chunks("Right now as you can see", "It is quite nice.");
+    ASSERT_STR_EQ(jn1, "Right now as you can see it is quite nice.");
+    free(jn1);
+    char *jn2 = volly_join_transcript_chunks("Running on Linux.", "It is fast.");
+    ASSERT_STR_EQ(jn2, "Running on Linux. It is fast.");
+    free(jn2);
+    char *jn3 = volly_join_transcript_chunks("I am running on", "Windows right now.");
+    ASSERT_STR_EQ(jn3, "I am running on Windows right now.");
+    free(jn3);
+
     /* Expressive voice-mapping curve math respects bounds & reacts to curve exponent */
     VollyCleanupMode alias_m = VOLLY_CLEANUP_OFF;
     ASSERT_TRUE(volly_cleanup_mode_parse("strict", &alias_m));

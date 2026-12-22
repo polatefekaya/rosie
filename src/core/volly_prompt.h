@@ -53,6 +53,12 @@ char *volly_llm_sanitize_output(const char *content);
 char *volly_llm_strip_fillers_ex(const char *text, bool strict);
 char *volly_llm_strip_fillers(const char *text);
 
+/* Smart 0 ms chunk seam joiner: joins chunk `a` and chunk `b` with clean spacing and
+ * lowercases stray mid-sentence capitals (e.g. "as you can see" + "It is" -> "as you can see it is")
+ * when `a` does not end with terminal punctuation (. ? !). Caller frees result with free().
+ */
+char *volly_join_transcript_chunks(const char *a, const char *b);
+
 /* Stage-2 wake-word phonetic matcher: returns true iff `heard_text` (from Gemma 4 Audio
  * verification of the 2-second wake clip) genuinely contains the configured wake phrase
  * (e.g. "hey_volly" -> "Hey Volly" / "Hey Volley" / "Hey Vally", rejecting YouTube speech!).

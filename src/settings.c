@@ -121,6 +121,7 @@ typedef enum {
     /* Controls */
     OID_VOICE_CMDS,
     OID_TRAILING_SEND,
+    OID_TRAILING_SPACE,
     OID_RESTORE_CLIP,
     OID_MAX_RECORD,
     OID_DOUBLE_TAP,
@@ -211,10 +212,11 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Controls",
-        .opt_count = 7,
+        .opt_count = 8,
         .opts = {
             { OID_VOICE_CMDS,       "Voice Cmds",   "Enable spoken 'cancel dictation' and language commands",      OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_TRAILING_SEND,    "Trailing Send","Say 'send it' at the end to paste and press Enter",           OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TRAILING_SPACE,   "Trailing Space","Append a space after pasting so back-to-back dictations flow",OPT_BOOL,    0.0,    1.0,   1.0, false },
             { OID_RESTORE_CLIP,     "Restore Clip", "Preserve your previous clipboard contents after pasting",     OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_MAX_RECORD,       "Max Record",   "Safety cap on maximum single recording duration",             OPT_CHOICE,   0.0,    4.0,   1.0, false },
             { OID_DOUBLE_TAP,       "Double-Tap",   "Double-tap hotkey window for pause/resume",                   OPT_SLIDER, 200.0,  800.0,  20.0, false },
@@ -621,6 +623,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
 
         case OID_VOICE_CMDS:       return c->commands_enabled ? 1.0 : 0.0;
         case OID_TRAILING_SEND:    return c->commands_trailing_send ? 1.0 : 0.0;
+        case OID_TRAILING_SPACE:   return c->asr_trailing_space ? 1.0 : 0.0;
         case OID_RESTORE_CLIP:     return c->asr_restore_clipboard ? 1.0 : 0.0;
         case OID_MAX_RECORD: {
             int best = 0;
@@ -933,6 +936,10 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_TRAILING_SEND:
             s->cfg.commands_trailing_send = (raw_val > 0.5);
             volly_config_write_key(p, "commands", "trailing_send", s->cfg.commands_trailing_send ? "true" : "false");
+            break;
+        case OID_TRAILING_SPACE:
+            s->cfg.asr_trailing_space = (raw_val > 0.5);
+            volly_config_write_key(p, "asr", "trailing_space", s->cfg.asr_trailing_space ? "true" : "false");
             break;
         case OID_RESTORE_CLIP:
             s->cfg.asr_restore_clipboard = (raw_val > 0.5);

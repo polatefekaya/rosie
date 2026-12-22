@@ -112,6 +112,7 @@ typedef struct {
     bool                asr_use_gpu;
     bool                asr_on_demand_loading;
     bool                asr_restore_clipboard;
+    bool                asr_trailing_space;   /* append single space after normal prose paste (default true) */
 
     /* Real-time live caption preview settings ([preview] in config.toml). */
     bool                preview_enabled;

@@ -380,6 +380,8 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             cfg->asr_on_demand_loading = volly_str_ieq(val, "true");
         } else if (volly_str_eq(key, "restore_clipboard")) {
             cfg->asr_restore_clipboard = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "trailing_space")) {
+            cfg->asr_trailing_space = volly_str_ieq(val, "true");
         }
     }
 
@@ -605,6 +607,7 @@ void volly_config_load(
         .asr_use_gpu                 = true,
         .asr_on_demand_loading  = false,
         .asr_restore_clipboard  = true,
+        .asr_trailing_space     = true,
         .preview_enabled        = true,
         .preview_model          = volly_strdup(VOLLY_DEFAULT_PREVIEW_MODEL),
         .preview_language       = volly_strdup("auto"),
