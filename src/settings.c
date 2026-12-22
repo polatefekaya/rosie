@@ -51,15 +51,17 @@
 #define SET_CENTER_H       460
 #define SET_GLOW_TEX_W     320
 #define SET_GLOW_TEX_H     80
-#define SET_PILL_BROWSE_W  536.0
+#define SET_PILL_BROWSE_W  544.0
 #define SET_PILL_SLIDER_W  448.0
 #define SET_PILL_CHOICE_W  486.0
+#define SET_PILL_STUDIO_W  496.0
 #define SET_PILL_H         46
 #define SET_CAT_COUNT      6
 #define SET_MAX_OPTS       6
 #define SET_OPT_SPACING    152.0
 #define SET_CHOICE_SPACING 108.0
-#define TEXT_CACHE_CAP     96
+#define SET_VOICE_BARS     22
+#define TEXT_CACHE_CAP     128
 #define TEXT_CACHE_PAD     4.0
 
 typedef struct {
@@ -151,7 +153,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .opt_count = 5,
         .opts = {
             { OID_POSITION,         "Position",     "Which screen edge or corner Volly anchors to",                OPT_CHOICE,   0.0,    6.0,   1.0, false },
-            { OID_THEME,            "Theme",        "3-color ambient glow & waveform color spectrum",              OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_THEME,            "Theme",        "3-color ambient glow & waveform color spectrum",              OPT_CHOICE,   0.0,    5.0,   1.0, false },
             { OID_GLOW_INTENSITY,   "Glow",         "Brightness of the bezel-welded ambient light aura",           OPT_SLIDER,   0.0,    1.5,   0.1, false },
             { OID_CAPTIONS,         "Captions",     "How your speaking volume scales live floating typography",    OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_EDGE_MARGIN,      "Edge Margin",  "Distance between the floating glass pill and screen edge",    OPT_SLIDER,   8.0,   64.0,   4.0, false },
@@ -174,8 +176,8 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .opts = {
             { OID_PRIMARY_LANG,     "Primary",      "Default spoken language on startup",                          OPT_CHOICE,   0.0,    9.0,   1.0, false },
             { OID_SECONDARY_LANG,   "Secondary",    "Second language toggled via RCtrl + RAlt + RShift",           OPT_CHOICE,   0.0,    9.0,   1.0, false },
-            { OID_PRIMARY_THEME,    "Primary Glow", "Ambient glow palette when Primary language is active",        OPT_CHOICE,   0.0,    4.0,   1.0, false },
-            { OID_SECONDARY_THEME,  "Second Glow",  "Ambient glow palette when Secondary language is active",      OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_PRIMARY_THEME,    "Primary Glow", "Ambient glow palette when Primary language is active",        OPT_CHOICE,   0.0,    5.0,   1.0, false },
+            { OID_SECONDARY_THEME,  "Second Glow",  "Ambient glow palette when Secondary language is active",      OPT_CHOICE,   0.0,    5.0,   1.0, false },
         },
     },
     {
@@ -204,8 +206,10 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
 
 static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
 static const char *const kPosLabels[]     = { "Bottom", "Bot-Left", "Bot-Right", "Top", "Top-Left", "Top-Right", "Center" };
-static const char *const kThemeNames[]    = { "gemini", "aurora", "sunset", "crimson", "matugen" };
-static const char *const kThemeLabels[]   = { "Gemini", "Aurora", "Sunset", "Crimson", "Matugen" };
+static const char *const kThemeNames[]    = { "gemini", "aurora", "sunset", "crimson", "matugen", "custom" };
+static const char *const kThemeLabels[]   = { "Gemini", "Aurora", "Sunset", "Crimson", "Matugen", "Custom" };
+static const char *const kStopLabels[]    = { "Start", "Mid", "Glow" };
+static const char *const kChanLabels[]    = { "Hue", "Sat", "Light" };
 static const char *const kCapNames[]      = { "char", "word", "off" };
 static const char *const kCapLabels[]     = { "Per-Char", "Per-Word", "Static" };
 static const char *const kCleanupNames[]  = { "faithful", "minimal", "off" };
@@ -256,6 +260,17 @@ typedef struct {
     int              opt_idx[SET_CAT_COUNT];
     int              last_edge_margin;
     int              last_pill_req_w;
+    double           cat_slot_cx[SET_CAT_COUNT]; /* exact proportional centers for click hit-testing */
+
+    /* Real-time Custom Theme Studio (3 HSL color stops + live PipeWire voice preview!) */
+    bool             custom_studio;
+    int              custom_stop;      /* 0 = Start, 1 = Mid, 2 = Glow */
+    int              custom_row;       /* 0 = Hue, 1 = Sat, 2 = Light, 3 = Color Orbs */
+    double           custom_h[3];      /* 0..360 deg */
+    double           custom_s[3];      /* 0..1 */
+    double           custom_l[3];      /* 0.20..0.85 */
+    bool             custom_dirty;
+    double           custom_save_at;
 
     /* 144 Hz overdamped springs */
     guint            tick_id;
@@ -263,24 +278,140 @@ typedef struct {
     double           anim_time;
     VoxSpring        enter_spring;
     VoxSpring        cat_glow[SET_CAT_COUNT]; /* per-category in-place fade-in/out (NO X-axis jumping!) */
-    VoxSpring        cat_lens;                /* macOS Dock-style smooth magnification & neighbor push wave */
+    VoxSpring        cat_lens;                /* silky macOS Dock magnification wave */
     VoxSpring        cat_swap_spring;         /* 0..1 smooth cross-glide + blur when switching categories */
     VoxSpring        focus_spring;            /* 0 = bottom rail focused, 1 = upper options focused */
     VoxSpring        opt_spring;
     VoxSpring        edit_spring;             /* 0 = Browse rail, 1 = Morphed live adjuster inside pill! */
+    VoxSpring        custom_studio_spring;    /* 0 = Theme selector, 1 = Real-time HSL Custom Theme Studio! */
+    VoxSpring        custom_stop_lens;        /* silky Dock magnification across the 3 glowing color orbs */
     VoxSpring        pill_w_spring;           /* silky even-pixel pill width morph */
     VoxSpring        pill_kick;               /* tactile elastic micro-stretch impulse on step */
     VoxSpring        choice_spring;
     VoxSpring        meter_spring;
 
-    /* Live PipeWire mic dB meter (opened ONLY while adjusting Audio gate/gain/ceiling!) */
+    /* Live PipeWire mic stream (opened for Audio dB meters AND live Theme/Glow voice testing!) */
     VoxAudioStream  *mic_stream;
     atomic_int       mic_db_milli;
+    double           voice_bars[SET_VOICE_BARS];
+    double           voice_bar_accum;
 
     /* Subtle brief save confirmation */
     char             toast[96];
     double           toast_until;
 } SettingsApp;
+
+/* Locale-independent TOML float formatting (always uses '.' even under Turkish/European LC_NUMERIC!). */
+static void fmt_toml_double(char *buf, size_t cap, const char *fmt, double v) {
+    g_ascii_formatd(buf, (gint)cap, fmt, v);
+}
+
+static VoxRgb hsl_to_rgb(double h_deg, double s, double l) {
+    double h = fmod(h_deg, 360.0);
+    if (h < 0.0) h += 360.0;
+    s = CLAMP(s, 0.0, 1.0);
+    l = CLAMP(l, 0.0, 1.0);
+
+    double c = (1.0 - fabs(2.0 * l - 1.0)) * s;
+    double x = c * (1.0 - fabs(fmod(h / 60.0, 2.0) - 1.0));
+    double m = l - c * 0.5;
+    double r = 0.0, g = 0.0, b = 0.0;
+    if      (h <  60.0) { r = c; g = x; b = 0.0; }
+    else if (h < 120.0) { r = x; g = c; b = 0.0; }
+    else if (h < 180.0) { r = 0.0; g = c; b = x; }
+    else if (h < 240.0) { r = 0.0; g = x; b = c; }
+    else if (h < 300.0) { r = x; g = 0.0; b = c; }
+    else                { r = c; g = 0.0; b = x; }
+    return (VoxRgb){ CLAMP(r + m, 0.0, 1.0), CLAMP(g + m, 0.0, 1.0), CLAMP(b + m, 0.0, 1.0) };
+}
+
+static void rgb_to_hsl(VoxRgb c, double *out_h, double *out_s, double *out_l) {
+    double mx = fmax(c.r, fmax(c.g, c.b));
+    double mn = fmin(c.r, fmin(c.g, c.b));
+    double d  = mx - mn;
+    double l  = (mx + mn) * 0.5;
+    double h  = 0.0, s = 0.0;
+    if (d > 1e-5) {
+        s = d / (1.0 - fabs(2.0 * l - 1.0));
+        if      (mx == c.r) h = 60.0 * fmod((c.g - c.b) / d + 6.0, 6.0);
+        else if (mx == c.g) h = 60.0 * ((c.b - c.r) / d + 2.0);
+        else                h = 60.0 * ((c.r - c.g) / d + 4.0);
+    }
+    *out_h = h;
+    *out_s = CLAMP(s, 0.0, 1.0);
+    *out_l = CLAMP(l, 0.20, 0.85);
+}
+
+static void rgb_to_hex(VoxRgb c, char out[8]) {
+    int r = CLAMP((int)lrint(c.r * 255.0), 0, 255);
+    int g = CLAMP((int)lrint(c.g * 255.0), 0, 255);
+    int b = CLAMP((int)lrint(c.b * 255.0), 0, 255);
+    snprintf(out, 8, "#%02x%02x%02x", r, g, b);
+}
+
+static void custom_theme_sync_cfg(SettingsApp *s) {
+    s->cfg.palette = VOX_PAL_CUSTOM;
+    s->cfg.custom_color_count = 3;
+    for (int i = 0; i < 3; i++) {
+        VoxRgb rgb = hsl_to_rgb(s->custom_h[i], s->custom_s[i], s->custom_l[i]);
+        char hex[8];
+        rgb_to_hex(rgb, hex);
+        free(s->cfg.custom_colors[i]);
+        s->cfg.custom_colors[i] = volly_strdup(hex);
+    }
+    const char *lang = (s->active_lang && *s->active_lang) ? s->active_lang : s->cfg.primary_language;
+    if (lang && *lang) {
+        char *lk = volly_utf8_tolower(lang);
+        volly_map_set(&s->cfg.lang_themes, lk, volly_strdup("custom"));
+        free(lk);
+    }
+}
+
+static void custom_theme_flush_save(SettingsApp *s) {
+    if (!s->custom_dirty) return;
+    s->custom_dirty = false;
+    custom_theme_sync_cfg(s);
+
+    char arr[96];
+    snprintf(arr, sizeof(arr), "[\"%s\", \"%s\", \"%s\"]",
+             s->cfg.custom_colors[0], s->cfg.custom_colors[1], s->cfg.custom_colors[2]);
+    volly_config_write_key(s->config_path, "hud", "palette", "\"custom\"");
+    volly_config_write_key(s->config_path, "hud", "custom_colors", arr);
+    const char *lang = (s->active_lang && *s->active_lang) ? s->active_lang : s->cfg.primary_language;
+    if (lang && *lang) {
+        char *lk = volly_utf8_tolower(lang);
+        volly_config_write_key(s->config_path, "language.themes", lk, "\"custom\"");
+        free(lk);
+    }
+}
+
+static void custom_theme_seed_from_active(SettingsApp *s) {
+    VoxRgb cols[3];
+    vox_render_resolve_palette_for_lang(&s->cfg, &s->theme, s->active_lang, cols);
+    for (int i = 0; i < 3; i++) {
+        rgb_to_hsl(cols[i], &s->custom_h[i], &s->custom_s[i], &s->custom_l[i]);
+    }
+}
+
+static void custom_theme_enter(SettingsApp *s) {
+    /* If user already selected "Custom" and has saved colors, load those; otherwise fork active palette! */
+    if (s->cfg.palette == VOX_PAL_CUSTOM && s->cfg.custom_color_count >= 3) {
+        for (int i = 0; i < 3; i++) {
+            VoxRgb rgb = { 0.24, 0.52, 1.0 };
+            vox_rgb_parse_hex(s->cfg.custom_colors[i], &rgb);
+            rgb_to_hsl(rgb, &s->custom_h[i], &s->custom_s[i], &s->custom_l[i]);
+        }
+    } else {
+        custom_theme_seed_from_active(s);
+    }
+    s->custom_studio = true;
+    s->custom_stop   = 0;
+    s->custom_row    = 0; /* start immediately on Hue rainbow bar! */
+    vox_spring_reset(&s->custom_stop_lens, 0.0);
+    custom_theme_sync_cfg(s);
+    s->custom_dirty   = true;
+    s->custom_save_at = s->anim_time + 0.18;
+}
 
 static void draw_rounded_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
     double max_r = fmin(w, h) * 0.5;
@@ -315,10 +446,23 @@ static void on_mic_meter_pcm(const float *samples, size_t count, void *userdata)
     atomic_store(&s->mic_db_milli, (int)lrint(db * 100.0));
 }
 
+static bool opt_uses_live_mic(const SettingsApp *s) {
+    if (!s->editing) return false;
+    if (s->custom_studio) return true;
+    const SettingOpt *opt = current_opt(s);
+    return opt->uses_mic_meter ||
+           opt->id == OID_THEME ||
+           opt->id == OID_GLOW_INTENSITY ||
+           opt->id == OID_PRIMARY_THEME ||
+           opt->id == OID_SECONDARY_THEME;
+}
+
 static void sync_mic_meter(SettingsApp *s) {
-    bool want = (s->editing && current_opt(s)->uses_mic_meter);
+    bool want = opt_uses_live_mic(s);
     if (want && !s->mic_stream) {
         atomic_store(&s->mic_db_milli, -7000);
+        memset(s->voice_bars, 0, sizeof(s->voice_bars));
+        s->voice_bar_accum = 0.0;
         s->mic_stream = vox_audio_backend()->start(on_mic_meter_pcm, s);
     } else if (!want && s->mic_stream) {
         vox_audio_backend()->stop(s->mic_stream);
@@ -351,15 +495,15 @@ static const char *lang_theme_for(const VoxConfig *cfg, const char *lang) {
 static int opt_choice_count(OptId id) {
     switch (id) {
         case OID_POSITION:        return 7;
-        case OID_THEME:           return 5;
+        case OID_THEME:           return 6;
         case OID_CAPTIONS:        return 3;
         case OID_HW_TIER:         return 3;
         case OID_CLEANUP_MODE:    return 3;
         case OID_IDLE_UNLOAD:     return 5;
         case OID_PRIMARY_LANG:    return 10;
         case OID_SECONDARY_LANG:  return 10;
-        case OID_PRIMARY_THEME:   return 5;
-        case OID_SECONDARY_THEME: return 5;
+        case OID_PRIMARY_THEME:   return 6;
+        case OID_SECONDARY_THEME: return 6;
         case OID_HIST_RAM:        return 8;
         case OID_HIST_DISK:       return 8;
         default:                  return 2;
@@ -369,15 +513,15 @@ static int opt_choice_count(OptId id) {
 static const char *opt_choice_label(OptId id, int idx) {
     switch (id) {
         case OID_POSITION:        return kPosLabels[CLAMP(idx, 0, 6)];
-        case OID_THEME:           return kThemeLabels[CLAMP(idx, 0, 4)];
+        case OID_THEME:           return kThemeLabels[CLAMP(idx, 0, 5)];
         case OID_CAPTIONS:        return kCapLabels[CLAMP(idx, 0, 2)];
         case OID_HW_TIER:         return kTierLabels[CLAMP(idx, 0, 2)];
         case OID_CLEANUP_MODE:    return kCleanupLabels[CLAMP(idx, 0, 2)];
         case OID_IDLE_UNLOAD:     return kIdleLabels[CLAMP(idx, 0, 4)];
         case OID_PRIMARY_LANG:    return kLangLabels[CLAMP(idx, 0, 9)];
         case OID_SECONDARY_LANG:  return kLangLabels[CLAMP(idx, 0, 9)];
-        case OID_PRIMARY_THEME:   return kThemeLabels[CLAMP(idx, 0, 4)];
-        case OID_SECONDARY_THEME: return kThemeLabels[CLAMP(idx, 0, 4)];
+        case OID_PRIMARY_THEME:   return kThemeLabels[CLAMP(idx, 0, 5)];
+        case OID_SECONDARY_THEME: return kThemeLabels[CLAMP(idx, 0, 5)];
         case OID_HIST_RAM:        return kRamLabels[CLAMP(idx, 0, 7)];
         case OID_HIST_DISK:       return kDiskLabels[CLAMP(idx, 0, 7)];
         default:                  return idx ? "On" : "Off";
@@ -395,7 +539,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_PREVIEW_INTERVAL: return (double)c->preview_interval_ms;
 
         case OID_POSITION:         return (double)c->position;
-        case OID_THEME:            return (double)find_str_idx(kThemeNames, 5, vox_palette_name(c->palette));
+        case OID_THEME:            return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, s->active_lang));
         case OID_GLOW_INTENSITY:   return c->glow_intensity;
         case OID_CAPTIONS:         return (double)c->preview_expressive;
         case OID_EDGE_MARGIN:      return (double)c->edge_margin_px;
@@ -415,8 +559,8 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
 
         case OID_PRIMARY_LANG:     return (double)find_str_idx(kLangCodes, 10, c->primary_language);
         case OID_SECONDARY_LANG:   return (double)find_str_idx(kLangCodes, 10, c->secondary_language);
-        case OID_PRIMARY_THEME:    return (double)find_str_idx(kThemeNames, 5, lang_theme_for(c, c->primary_language));
-        case OID_SECONDARY_THEME:  return (double)find_str_idx(kThemeNames, 5, lang_theme_for(c, c->secondary_language));
+        case OID_PRIMARY_THEME:    return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, c->primary_language));
+        case OID_SECONDARY_THEME:  return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, c->secondary_language));
 
         case OID_WAKE_ENABLED:     return c->wake_enabled ? 1.0 : 0.0;
         case OID_WAKE_THRESHOLD:   return c->wake_threshold;
@@ -479,7 +623,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
     switch (opt->id) {
         case OID_NOISE_GATE:
             s->cfg.audio_noise_gate_db = CLAMP(raw_val, -60.0, -10.0);
-            snprintf(tval, sizeof(tval), "%.1f", s->cfg.audio_noise_gate_db);
+            fmt_toml_double(tval, sizeof(tval), "%.1f", s->cfg.audio_noise_gate_db);
             volly_config_write_key(p, "audio", "noise_gate_db", tval);
             break;
         case OID_PAUSE_MEDIA:
@@ -488,12 +632,12 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         case OID_MIC_GAIN:
             s->cfg.audio_gain = CLAMP(raw_val, 0.5, 3.0);
-            snprintf(tval, sizeof(tval), "%.2f", s->cfg.audio_gain);
+            fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.audio_gain);
             volly_config_write_key(p, "audio", "gain", tval);
             break;
         case OID_CEILING_DB:
             s->cfg.audio_ceiling_db = CLAMP(raw_val, -18.0, -1.0);
-            snprintf(tval, sizeof(tval), "%.1f", s->cfg.audio_ceiling_db);
+            fmt_toml_double(tval, sizeof(tval), "%.1f", s->cfg.audio_ceiling_db);
             volly_config_write_key(p, "audio", "ceiling_db", tval);
             break;
         case OID_PREVIEW_ENABLED:
@@ -515,30 +659,51 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         }
         case OID_THEME: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            int idx = CLAMP((int)lrint(raw_val), 0, 5);
             const char *tname = kThemeNames[idx];
+            const char *lang  = (s->active_lang && *s->active_lang) ? s->active_lang : s->cfg.primary_language;
             if (volly_str_ieq(tname, "crimson")) {
-                s->cfg.palette = VOX_PAL_CUSTOM;
-                volly_config_write_key(p, "hud", "palette", "\"custom\"");
-                volly_config_write_key(p, "hud", "custom_colors", "[\"#e81e34\", \"#ff4d5a\", \"#ff858f\"]");
-                if (s->cfg.primary_language) {
-                    volly_config_write_key(p, "language.themes", s->cfg.primary_language, "\"crimson\"");
-                    volly_map_set(&s->cfg.lang_themes, s->cfg.primary_language, volly_strdup("crimson"));
+                if (!volly_map_get(&s->cfg.named_themes, "crimson")) {
+                    VollyNamedTheme *nt = (VollyNamedTheme *)calloc(1, sizeof(VollyNamedTheme));
+                    if (nt) {
+                        nt->count = 3;
+                        nt->colors[0] = volly_strdup("#e81e34");
+                        nt->colors[1] = volly_strdup("#ff4d5a");
+                        nt->colors[2] = volly_strdup("#ff8590");
+                        volly_map_set(&s->cfg.named_themes, "crimson", nt);
+                    }
+                    volly_config_write_key(p, "themes", "crimson", "[\"#e81e34\", \"#ff4d5a\", \"#ff8590\"]");
+                }
+                if (lang && *lang) {
+                    char *lk = volly_utf8_tolower(lang);
+                    volly_config_write_key(p, "language.themes", lk, "\"crimson\"");
+                    volly_map_set(&s->cfg.lang_themes, lk, volly_strdup("crimson"));
+                    free(lk);
                 }
             } else {
+                if (volly_str_ieq(tname, "custom") && s->cfg.custom_color_count < 3) {
+                    custom_theme_seed_from_active(s);
+                    custom_theme_sync_cfg(s);
+                    char arr[96];
+                    snprintf(arr, sizeof(arr), "[\"%s\", \"%s\", \"%s\"]",
+                             s->cfg.custom_colors[0], s->cfg.custom_colors[1], s->cfg.custom_colors[2]);
+                    volly_config_write_key(p, "hud", "custom_colors", arr);
+                }
                 vox_palette_parse(tname, &s->cfg.palette);
                 snprintf(tval, sizeof(tval), "\"%s\"", tname);
                 volly_config_write_key(p, "hud", "palette", tval);
-                if (s->cfg.primary_language) {
-                    volly_config_write_key(p, "language.themes", s->cfg.primary_language, tval);
-                    volly_map_set(&s->cfg.lang_themes, s->cfg.primary_language, volly_strdup(tname));
+                if (lang && *lang) {
+                    char *lk = volly_utf8_tolower(lang);
+                    volly_config_write_key(p, "language.themes", lk, tval);
+                    volly_map_set(&s->cfg.lang_themes, lk, volly_strdup(tname));
+                    free(lk);
                 }
             }
             break;
         }
         case OID_GLOW_INTENSITY:
             s->cfg.glow_intensity = CLAMP(raw_val, 0.0, 1.5);
-            snprintf(tval, sizeof(tval), "%.2f", s->cfg.glow_intensity);
+            fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.glow_intensity);
             volly_config_write_key(p, "hud", "glow_intensity", tval);
             break;
         case OID_CAPTIONS: {
@@ -617,7 +782,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         }
         case OID_PRIMARY_THEME: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            int idx = CLAMP((int)lrint(raw_val), 0, 5);
             const char *l = s->cfg.primary_language ? s->cfg.primary_language : "en";
             volly_map_set(&s->cfg.lang_themes, l, volly_strdup(kThemeNames[idx]));
             snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
@@ -625,7 +790,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         }
         case OID_SECONDARY_THEME: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            int idx = CLAMP((int)lrint(raw_val), 0, 5);
             const char *l = s->cfg.secondary_language ? s->cfg.secondary_language : "tr";
             volly_map_set(&s->cfg.lang_themes, l, volly_strdup(kThemeNames[idx]));
             snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
@@ -639,7 +804,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         case OID_WAKE_THRESHOLD:
             s->cfg.wake_threshold = CLAMP(raw_val, 0.25, 0.85);
-            snprintf(tval, sizeof(tval), "%.2f", s->cfg.wake_threshold);
+            fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.wake_threshold);
             volly_config_write_key(p, "wake", "threshold", tval);
             break;
         case OID_AUTO_STOP:
@@ -1052,30 +1217,74 @@ static void draw_captions_preview(cairo_t *cr, double cx, double cy, VoxExpressi
     }
 }
 
-/* Live Contextual Preview 3: Animated 22-bar luminous waveform for HUD -> Theme / Glow! */
+/* Live Contextual Preview 3: Voice-reactive 22-bar luminous waveform for HUD -> Theme / Glow / Studio!
+ * Stays gently alive with a subtle ripple while quiet, and dances dynamically with real PipeWire voice!
+ */
 static void draw_mini_waveform_preview(
-    cairo_t *cr, double cx, double cy, double anim_time,
-    const VoxConfig *cfg, const VoxTheme *theme, const char *lang, double alpha
+    const SettingsApp *s, cairo_t *cr, double cx, double cy, double alpha
 ) {
-    const int n = 22;
-    double vals[22];
-    for (int i = 0; i < n; i++) {
-        double env = sin((double)i / (double)(n - 1) * M_PI);
-        vals[i] = 0.14 + 0.78 * env * (0.5 + 0.5 * sin(anim_time * 4.2 + (double)i * 0.45));
+    double vals[SET_VOICE_BARS];
+    double vmix = CLAMP(s->meter_spring.value * 2.2, 0.0, 1.0);
+    for (int i = 0; i < SET_VOICE_BARS; i++) {
+        double env  = sin((double)i / (double)(SET_VOICE_BARS - 1) * M_PI);
+        double idle = 0.14 + 0.34 * env * (0.5 + 0.5 * sin(s->anim_time * 3.4 + (double)i * 0.42));
+        double live = 0.10 + 0.90 * CLAMP(s->voice_bars[i], 0.0, 1.0) * (0.45 + 0.55 * env);
+        vals[i] = idle * (1.0 - vmix) + fmax(idle * 0.35, live) * vmix;
     }
     cairo_save(cr);
-    cairo_translate(cr, cx - 104.0, cy - 13.0);
+    cairo_translate(cr, cx - 108.0, cy - 13.0);
     cairo_push_group(cr);
-    vox_render_waveform(cr, 208.0, 26.0, VOX_MODE_RECORDING, false, lang, anim_time, vals, (size_t)n, cfg, theme);
+    vox_render_waveform(cr, 216.0, 26.0, VOX_MODE_RECORDING, false,
+                        s->active_lang, s->anim_time, vals, SET_VOICE_BARS, &s->cfg, &s->theme);
     cairo_pop_group_to_source(cr);
     cairo_paint_with_alpha(cr, alpha);
     cairo_restore(cr);
 }
 
+/* Live Contextual Preview 4: 3 glowing Color Orbs (`Start · Mid · Glow`) for Custom Theme Studio! */
+static void draw_custom_color_orbs(
+    SettingsApp *s, cairo_t *cr, double cx, double cy, double alpha, bool orbs_focused
+) {
+    if (alpha <= 0.01) return;
+    double lens = s->custom_stop_lens.value;
+    bool lens_mov = fabs(s->custom_stop_lens.velocity) > 0.02 || fabs((double)s->custom_stop - lens) > 0.002;
+    const double spacing = 78.0;
+
+    for (int i = 0; i < 3; i++) {
+        double delta = (double)i - lens;
+        double mag   = exp(-delta * delta * 1.4);
+        double ox    = cx + ((double)i - 1.0) * spacing;
+        VoxRgb c     = hsl_to_rgb(s->custom_h[i], s->custom_s[i], s->custom_l[i]);
+
+        double r = 7.5 + (orbs_focused ? 4.8 : 3.2) * mag;
+        double a = (0.55 + 0.45 * mag) * alpha;
+
+        paint_soft_aura(s, cr, ox, cy, 24.0 + 10.0 * mag, 20.0 + 8.0 * mag, c, a * (0.85 + 0.35 * mag));
+
+        /* Crisp orb fill + subtle luminous rim */
+        cairo_arc(cr, ox, cy, r, 0.0, 2.0 * M_PI);
+        cairo_set_source_rgba(cr, c.r, c.g, c.b, 0.96 * a);
+        cairo_fill(cr);
+
+        if (mag > 0.25) {
+            cairo_arc(cr, ox, cy, r + (orbs_focused ? 3.0 : 2.0), 0.0, 2.0 * M_PI);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, (orbs_focused ? 0.85 : 0.42) * mag * alpha);
+            cairo_set_line_width(cr, orbs_focused ? 1.8 : 1.2);
+            cairo_stroke(cr);
+        }
+
+        draw_text_smooth(s, cr, kStopLabels[i], ox, cy + r + 11.0, 0, 9, 600,
+                         0.90 + 0.14 * mag,
+                         0.88 + 0.12 * mag, 0.91 + 0.09 * mag, 0.95 + 0.05 * mag,
+                         (0.48 + 0.52 * mag) * alpha, true, lens_mov);
+    }
+}
+
 /* Draw INSIDE the ONE single frosted smoked-obsidian pill:
- *  - Browse Mode (edit_spring ~ 0): pure floating category typography + soft fluid glow aura + glass shimmer
- *    (ZERO inner capsule / pill-in-a-pill!)
- *  - Edit Mode   (edit_spring ~ 1): pill ITSELF morphs into the live slider / PipeWire dB bar / choice strip!
+ *  - Browse Mode (edit_spring ~ 0): pure floating category typography with proportional edge-to-edge
+ *    spacing + silky macOS Dock magnification wave + clipped bottom-edge glow blooming in place!
+ *  - Edit Mode   (edit_spring ~ 1): pill ITSELF morphs into live slider / PipeWire dB bar / choice strip
+ *    / full-spectrum real-time Custom Theme HSL studio!
  */
 static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer ud) {
     (void)area;
@@ -1103,25 +1312,41 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
     double rail_hi = 1.0 - 0.30 * foc;
     bool foc_moving = fabs(s->focus_spring.velocity) > 0.02;
 
-    /* 1. BROWSE RAIL: macOS Dock-style magnification & outward neighbor wave +
-     * miniature clipped bottom-edge glow blooming smoothly in place under the active item!
-     */
+    /* 1. BROWSE RAIL: Mathematically even proportional edge-to-edge spacing + silky macOS Dock wave! */
     if (br > 0.01) {
-        double pad_x  = 16.0;
-        double span_w = (double)width - pad_x * 2.0;
-        double slot_w = span_w / (double)SET_CAT_COUNT;
+        double sx = 1.0, sy = 1.0;
+        cairo_surface_get_device_scale(cairo_get_target(cr), &sx, &sy);
+        double dev_scale = fmax(1.0, fmax(sx, sy));
+
         double lens   = s->cat_lens.value;
-        bool lens_mov = fabs(s->cat_lens.velocity) > 0.02 || fabs((double)s->cat_idx - lens) > 0.002;
+        bool lens_mov = fabs(s->cat_lens.velocity) > 0.008 || fabs((double)s->cat_idx - lens) > 0.001;
         double dock_k = 1.0 - 0.35 * foc; /* stronger Dock magnification when rail has focus */
 
-        /* Compute Dock-displaced X center for each category slot */
-        double slot_cx[SET_CAT_COUNT];
+        double scs[SET_CAT_COUNT];
+        double mags[SET_CAT_COUNT];
+        double vis_w[SET_CAT_COUNT];
+        double sum_w = 0.0;
         for (int i = 0; i < SET_CAT_COUNT; i++) {
-            double base_cx = pad_x + ((double)i + 0.5) * slot_w;
-            double delta   = (double)i - lens;
-            double push    = (delta == 0.0) ? 0.0
-                           : ((delta > 0.0 ? 1.0 : -1.0) * 12.0 * dock_k * fabs(delta) * exp(-delta * delta * 0.90));
-            slot_cx[i] = base_cx + push;
+            const CachedMask *cm = get_cached_mask(s, kCategories[i].name, 12, 600, dev_scale);
+            double bw    = cm ? cm->w : 50.0;
+            double delta = (double)i - lens;
+            mags[i]  = exp(-delta * delta * 1.15);
+            scs[i]   = 0.88 + (0.16 + 0.12 * dock_k) * mags[i];
+            vis_w[i] = bw * scs[i];
+            sum_w   += vis_w[i];
+        }
+
+        /* Uniform edge-to-edge gap between EVERY pair of adjacent labels (short & long words look harmonious!) */
+        double pad_x = 24.0;
+        double gap   = ((double)width - pad_x * 2.0 - sum_w) / (double)(SET_CAT_COUNT - 1);
+        if (gap < 10.0) {
+            gap   = 10.0;
+            pad_x = ((double)width - (sum_w + gap * (double)(SET_CAT_COUNT - 1))) * 0.5;
+        }
+        double cur_x = pad_x;
+        for (int i = 0; i < SET_CAT_COUNT; i++) {
+            s->cat_slot_cx[i] = cur_x + vis_w[i] * 0.5;
+            cur_x += vis_w[i] + gap;
         }
 
         cairo_save(cr);
@@ -1134,47 +1359,132 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
 
             /* Clipped half-ellipse rising softly from y = height (in-place bloom, zero X-jumping!) */
             double ga = gw * rail_hi * br * ep;
-            paint_soft_aura(s, cr, slot_cx[i], (double)height + 2.0, 46.0 + 6.0 * dock_k, 26.0, cols[0], ga * 0.95);
-            paint_soft_aura(s, cr, slot_cx[i], (double)height + 2.0, 28.0 + 4.0 * dock_k, 15.0, ac,      ga * 1.05);
+            double gw_rx = fmax(34.0, vis_w[i] * 0.62 + 12.0);
+            paint_soft_aura(s, cr, s->cat_slot_cx[i], (double)height + 2.0, gw_rx + 14.0, 26.0, cols[0], ga * 0.95);
+            paint_soft_aura(s, cr, s->cat_slot_cx[i], (double)height + 2.0, gw_rx * 0.72, 15.0, ac,      ga * 1.05);
         }
         cairo_restore(cr);
 
         for (int i = 0; i < SET_CAT_COUNT; i++) {
-            double gw    = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
-            double delta = (double)i - lens;
-            double mag   = exp(-delta * delta * 1.45);
-            bool g_moving = fabs(s->cat_glow[i].velocity) > 0.02;
-
-            /* macOS Dock magnification: selected blooms smoothly up to 1.18x, neighbors subtly lift! */
-            double sc = 0.86 + (0.20 + 0.12 * dock_k) * mag;
+            double gw       = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
+            bool g_moving   = fabs(s->cat_glow[i].velocity) > 0.01;
             double a  = (0.38 + 0.62 * gw) * rail_hi * br * ep;
             double tr = 0.88 + 0.12 * gw;
             double tg = 0.91 + 0.09 * gw;
             double tb = 0.95 + 0.05 * gw;
-            draw_text_smooth(s, cr, kCategories[i].name, slot_cx[i], cy - 1.5 * mag * dock_k,
-                             0, 12, 600, sc, tr, tg, tb, a, false,
+            draw_text_smooth(s, cr, kCategories[i].name, s->cat_slot_cx[i], cy - 1.4 * mags[i] * dock_k,
+                             0, 12, 600, scs[i], tr, tg, tb, a, false,
                              g_moving || lens_mov || ed_moving || foc_moving);
         }
     }
 
-    /* 2. EDIT MODE INSIDE THE MORPHED PILL (slider / live PipeWire mic bar / choice strip!) */
+    /* 2. EDIT MODE INSIDE THE MORPHED PILL (slider / live PipeWire mic bar / choice strip / Custom Studio!) */
     if (ed > 0.01) {
         const SettingOpt *opt = current_opt(s);
+        double st = CLAMP(s->custom_studio_spring.value, 0.0, 1.0);
         double ea = ed * ep;
+        bool st_moving = fabs(s->custom_studio_spring.velocity) > 0.02 ||
+                         fabs((s->custom_studio ? 1.0 : 0.0) - st) > 0.002;
 
-        if (opt->kind == OPT_SLIDER) {
+        /* 2A. Real-Time Custom Theme HSL Studio inside the morphed pill! */
+        if (st > 0.01 && opt->id == OID_THEME) {
+            double sa = ea * st;
+            int si    = CLAMP(s->custom_stop, 0, 2);
+            int ch    = CLAMP(s->custom_row, 0, 2); /* when row == 3 (orbs), show Hue subtly */
+            bool pill_active = (s->custom_row < 3);
+            double dim = pill_active ? 1.0 : 0.52;
+
+            VoxRgb cur_rgb = hsl_to_rgb(s->custom_h[si], s->custom_s[si], s->custom_l[si]);
+            char hex_buf[16];
+            rgb_to_hex(cur_rgb, hex_buf);
+            for (int k = 1; k < 7; k++) {
+                if (hex_buf[k] >= 'a' && hex_buf[k] <= 'f') hex_buf[k] = (char)(hex_buf[k] - 'a' + 'A');
+            }
+
+            /* Left: 3 tiny vertical channel indicator dots + active channel name (Hue / Sat / Light) */
+            for (int r = 0; r < 3; r++) {
+                double dy = cy + ((double)r - 1.0) * 6.5;
+                bool active_r = (pill_active && s->custom_row == r);
+                cairo_arc(cr, 18.0, dy, active_r ? 2.4 : 1.5, 0.0, 2.0 * M_PI);
+                cairo_set_source_rgba(cr, active_r ? cur_rgb.r * 0.4 + 0.6 : 0.78,
+                                          active_r ? cur_rgb.g * 0.4 + 0.6 : 0.84,
+                                          active_r ? cur_rgb.b * 0.4 + 0.6 : 0.90,
+                                          (active_r ? 0.95 : 0.30) * sa);
+                cairo_fill(cr);
+            }
+            draw_text_smooth(s, cr, kChanLabels[ch], 30.0, cy, -1, 11, 600, 1.0,
+                             0.96, 0.98, 1.0, sa * dim, false, st_moving || ed_moving);
+
+            /* Right: live uppercase #RRGGBB hex code tinted with the live color */
+            draw_text_smooth(s, cr, hex_buf, (double)width - 18.0, cy, +1, 10, 700, 1.0,
+                             cur_rgb.r * 0.45 + 0.55, cur_rgb.g * 0.45 + 0.55, cur_rgb.b * 0.45 + 0.55,
+                             sa * (0.75 + 0.25 * dim), false, st_moving || ed_moving);
+
+            /* Center: Full-spectrum HSL gradient bar */
+            double tx0 = 84.0;
+            double tw  = (double)width - 178.0;
+            if (tw < 100.0) tw = 100.0;
+
+            cairo_pattern_t *grad = cairo_pattern_create_linear(tx0, 0.0, tx0 + tw, 0.0);
+            double frac = 0.0;
+            if (ch == 0) {
+                /* Silky 12-stop Hue rainbow at current saturation & lightness */
+                for (int k = 0; k <= 12; k++) {
+                    double t = (double)k / 12.0;
+                    VoxRgb rc = hsl_to_rgb(t * 360.0, fmax(0.55, s->custom_s[si]), CLAMP(s->custom_l[si], 0.38, 0.65));
+                    cairo_pattern_add_color_stop_rgba(grad, t, rc.r, rc.g, rc.b, 0.95 * sa * dim);
+                }
+                frac = CLAMP(s->custom_h[si] / 360.0, 0.0, 1.0);
+            } else if (ch == 1) {
+                /* Saturation: desaturated grey -> vivid hue */
+                VoxRgb c0 = hsl_to_rgb(s->custom_h[si], 0.0, s->custom_l[si]);
+                VoxRgb c1 = hsl_to_rgb(s->custom_h[si], 1.0, s->custom_l[si]);
+                cairo_pattern_add_color_stop_rgba(grad, 0.0, c0.r, c0.g, c0.b, 0.90 * sa * dim);
+                cairo_pattern_add_color_stop_rgba(grad, 1.0, c1.r, c1.g, c1.b, 0.98 * sa * dim);
+                frac = CLAMP(s->custom_s[si], 0.0, 1.0);
+            } else {
+                /* Lightness: deep rich -> luminous bright */
+                VoxRgb c0 = hsl_to_rgb(s->custom_h[si], s->custom_s[si], 0.20);
+                VoxRgb c1 = hsl_to_rgb(s->custom_h[si], s->custom_s[si], 0.52);
+                VoxRgb c2 = hsl_to_rgb(s->custom_h[si], s->custom_s[si], 0.85);
+                cairo_pattern_add_color_stop_rgba(grad, 0.0, c0.r, c0.g, c0.b, 0.94 * sa * dim);
+                cairo_pattern_add_color_stop_rgba(grad, 0.5, c1.r, c1.g, c1.b, 0.98 * sa * dim);
+                cairo_pattern_add_color_stop_rgba(grad, 1.0, c2.r, c2.g, c2.b, 0.98 * sa * dim);
+                frac = CLAMP((s->custom_l[si] - 0.20) / 0.65, 0.0, 1.0);
+            }
+
+            draw_rounded_rect(cr, tx0, cy - 3.5, tw, 7.0, 3.5);
+            cairo_set_source(cr, grad);
+            cairo_fill(cr);
+            cairo_pattern_destroy(grad);
+
+            /* Glowing color-filled thumb orb */
+            double thumb_x = tx0 + tw * frac;
+            paint_soft_aura(s, cr, thumb_x, cy, 20.0, 16.0, cur_rgb, sa * (0.65 + 0.35 * dim));
+            cairo_arc(cr, thumb_x, cy, pill_active ? 6.8 : 5.4, 0.0, 2.0 * M_PI);
+            cairo_set_source_rgba(cr, cur_rgb.r, cur_rgb.g, cur_rgb.b, sa);
+            cairo_fill_preserve(cr);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, (pill_active ? 0.96 : 0.60) * sa);
+            cairo_set_line_width(cr, 2.0);
+            cairo_stroke(cr);
+        }
+
+        double non_st = (opt->id == OID_THEME) ? (1.0 - st) : 1.0;
+        double ea_std = ea * non_st;
+
+        if (ea_std > 0.01 && opt->kind == OPT_SLIDER) {
             double v    = opt_get_value(s, opt->id);
             double frac = CLAMP((v - opt->min_v) / (opt->max_v - opt->min_v), 0.0, 1.0);
 
             /* Left: crisp option label */
             draw_text_smooth(s, cr, opt->label, 20.0, cy, -1, 11, 600, 1.0,
-                             0.96, 0.98, 1.0, ea, false, ed_moving);
+                             0.96, 0.98, 1.0, ea_std, false, ed_moving);
 
             /* Right: crisp live numeric value */
             char vbuf[48];
             opt_format_value(s, opt, vbuf, sizeof(vbuf));
             draw_text_smooth(s, cr, vbuf, (double)width - 20.0, cy, +1, 11, 700, 1.0,
-                             ac.r, ac.g, ac.b, ea, false, ed_moving);
+                             ac.r, ac.g, ac.b, ea_std, false, ed_moving);
 
             /* Center: hairline luminous track (+ live PipeWire mic dB fill for Audio!) */
             double tx0 = 128.0;
@@ -1182,7 +1492,7 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
             if (tw < 90.0) tw = 90.0;
 
             draw_rounded_rect(cr, tx0, cy - 2.5, tw, 5.0, 2.5);
-            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.14 * ea);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.14 * ea_std);
             cairo_fill(cr);
 
             if (opt->uses_mic_meter) {
@@ -1191,15 +1501,15 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
                 bool above_gate = (live_db >= s->cfg.audio_noise_gate_db);
                 if (live_f > 0.01) {
                     draw_rounded_rect(cr, tx0, cy - 3.0, tw * live_f, 6.0, 3.0);
-                    if (above_gate) cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.92 * ea);
-                    else            cairo_set_source_rgba(cr, 0.64, 0.72, 0.80, 0.44 * ea);
+                    if (above_gate) cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.92 * ea_std);
+                    else            cairo_set_source_rgba(cr, 0.64, 0.72, 0.80, 0.44 * ea_std);
                     cairo_fill(cr);
                 }
             } else {
                 cairo_pattern_t *fg = cairo_pattern_create_linear(tx0, 0.0, tx0 + tw, 0.0);
-                cairo_pattern_add_color_stop_rgba(fg, 0.0, cols[0].r, cols[0].g, cols[0].b, 0.92 * ea);
-                cairo_pattern_add_color_stop_rgba(fg, 0.5, cols[1].r, cols[1].g, cols[1].b, 0.96 * ea);
-                cairo_pattern_add_color_stop_rgba(fg, 1.0, cols[2].r, cols[2].g, cols[2].b, 1.00 * ea);
+                cairo_pattern_add_color_stop_rgba(fg, 0.0, cols[0].r, cols[0].g, cols[0].b, 0.92 * ea_std);
+                cairo_pattern_add_color_stop_rgba(fg, 0.5, cols[1].r, cols[1].g, cols[1].b, 0.96 * ea_std);
+                cairo_pattern_add_color_stop_rgba(fg, 1.0, cols[2].r, cols[2].g, cols[2].b, 1.00 * ea_std);
                 draw_rounded_rect(cr, tx0, cy - 2.5, fmax(5.0, tw * frac), 5.0, 2.5);
                 cairo_set_source(cr, fg);
                 cairo_fill(cr);
@@ -1208,31 +1518,31 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
 
             /* Glowing thumb orb */
             double thumb_x = tx0 + tw * frac;
-            paint_soft_aura(s, cr, thumb_x, cy, 18.0, 14.0, ac, ea);
+            paint_soft_aura(s, cr, thumb_x, cy, 18.0, 14.0, ac, ea_std);
             cairo_arc(cr, thumb_x, cy, 5.5, 0.0, 2.0 * M_PI);
-            cairo_set_source_rgba(cr, 0.99, 0.99, 1.0, ea);
+            cairo_set_source_rgba(cr, 0.99, 0.99, 1.0, ea_std);
             cairo_fill(cr);
 
-        } else if (opt->id == OID_POSITION) {
+        } else if (ea_std > 0.01 && opt->id == OID_POSITION) {
             /* Spatial 2D Position editor: show crisp active anchor + subtle directional arrows inside pill */
             const char *pname = kPosLabels[CLAMP((int)s->cfg.position, 0, 6)];
             double mid_x = (double)width * 0.5;
             cairo_save(cr);
             draw_rounded_rect(cr, 0.0, 0.0, (double)width, (double)height, (double)height * 0.5);
             cairo_clip(cr);
-            paint_soft_aura(s, cr, mid_x, (double)height + 2.0, 56.0, 26.0, cols[0], ea * 0.90);
-            paint_soft_aura(s, cr, mid_x, (double)height + 2.0, 32.0, 15.0, ac,      ea * 1.00);
+            paint_soft_aura(s, cr, mid_x, (double)height + 2.0, 56.0, 26.0, cols[0], ea_std * 0.90);
+            paint_soft_aura(s, cr, mid_x, (double)height + 2.0, 32.0, 15.0, ac,      ea_std * 1.00);
             cairo_restore(cr);
             draw_text_smooth(s, cr, pname, mid_x, cy, 0, 12, 700, 1.0,
-                             0.98, 0.99, 1.0, ea, false, ed_moving);
+                             0.98, 0.99, 1.0, ea_std, false, ed_moving);
 
-        } else {
+        } else if (ea_std > 0.01) {
             /* Choices & Booleans gliding horizontally inside the morphed frosted pill! */
             int n = opt_choice_count(opt->id);
             double cur = s->choice_spring.value;
             double mid_x = (double)width * 0.5;
 
-            paint_soft_aura(s, cr, mid_x, cy, 56.0, 17.0, ac, ea);
+            paint_soft_aura(s, cr, mid_x, cy, 56.0, 17.0, ac, ea_std);
 
             for (int i = 0; i < n; i++) {
                 double rel = (double)i - cur;
@@ -1245,12 +1555,12 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
                 double sc        = 0.84 + 0.16 * focus_w;
                 /* Delayed blur onset: immediate neighbors stay clear, outer choices soften smoothly */
                 double blur_mix  = CLAMP((d - 0.68) / 1.15, 0.0, 1.0);
-                double fade      = exp(-d * 0.42) * edge_fade * ea;
+                double fade      = exp(-d * 0.42) * edge_fade * ea_std;
                 double tr = 0.88 + (ac.r - 0.88) * focus_w;
                 double tg = 0.92 + (ac.g - 0.92) * focus_w;
                 double tb = 0.96 + (ac.b - 0.96) * focus_w;
                 draw_text_dof(s, cr, opt_choice_label(opt->id, i), cx, cy, 0, 12, 600, sc, blur_mix,
-                              tr, tg, tb, fade, false, ch_moving || ed_moving);
+                              tr, tg, tb, fade, false, ch_moving || ed_moving || st_moving);
             }
         }
     }
@@ -1396,7 +1706,17 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
 
         } else if (opt->id == OID_THEME || opt->id == OID_GLOW_INTENSITY ||
                    opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME) {
-            draw_mini_waveform_preview(cr, opt_cx, prev_y, s->anim_time, &s->cfg, &s->theme, s->active_lang, ea);
+            double st = (opt->id == OID_THEME) ? CLAMP(s->custom_studio_spring.value, 0.0, 1.0) : 0.0;
+            if (st > 0.01) {
+                /* Custom Theme Studio: 3 glowing Color Orbs + live voice-reactive 22-bar waveform above! */
+                double orb_y  = pill_cy + dir * (60.0 + 6.0 * st);
+                double wave_y = pill_cy + dir * (114.0 + 4.0 * st);
+                paint_soft_mist(s, cr, opt_cx, pill_cy + dir * 88.0, 340.0, 74.0, 0.72 * st * ea);
+                draw_custom_color_orbs(s, cr, opt_cx, orb_y, ea * st, s->custom_row == 3);
+                draw_mini_waveform_preview(s, cr, opt_cx, wave_y, ea);
+            } else {
+                draw_mini_waveform_preview(s, cr, opt_cx, prev_y, ea);
+            }
 
         } else if (opt->id == OID_CLEANUP_MODE) {
             const char *out_ex = (s->cfg.cleanup_mode == VOX_CLEANUP_FAITHFUL)
@@ -1469,7 +1789,7 @@ static void settings_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) 
                             { pal[2].r, pal[2].g, pal[2].b } },
         .glow_intensity = s->cfg.glow_intensity,
         .enter_progress = ep,
-        .voice_level    = (s->editing && current_opt(s)->uses_mic_meter) ? s->meter_spring.value : 0.22,
+        .voice_level    = s->mic_stream ? CLAMP(0.22 + 0.78 * s->meter_spring.value, 0.22, 1.0) : 0.22,
         .anim_time      = s->anim_time,
         .edit_mode      = false,
     };
@@ -1599,9 +1919,14 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     const SettingOpt *opt = current_opt(s);
     double target_pw = SET_PILL_BROWSE_W;
     if (s->editing) {
-        if (opt->id == OID_POSITION)      target_pw = 248.0;
+        if (s->custom_studio)             target_pw = SET_PILL_STUDIO_W;
+        else if (opt->id == OID_POSITION) target_pw = 248.0;
         else if (opt->kind == OPT_SLIDER) target_pw = SET_PILL_SLIDER_W;
         else                              target_pw = SET_PILL_CHOICE_W;
+    }
+
+    if (s->custom_dirty && s->anim_time >= s->custom_save_at) {
+        custom_theme_flush_save(s);
     }
 
     double target_ep = s->closing ? 0.0 : 1.0;
@@ -1618,16 +1943,16 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     for (int i = 0; i < SET_CAT_COUNT; i++) {
         double tg = (i == s->cat_idx) ? 1.0 : 0.0;
         vox_spring_step(&s->cat_glow[i], tg, dt);
-        if (fabs(tg - s->cat_glow[i].value) < 0.002 && fabs(s->cat_glow[i].velocity) < 0.02) {
+        if (fabs(tg - s->cat_glow[i].value) < 0.001 && fabs(s->cat_glow[i].velocity) < 0.01) {
             vox_spring_reset(&s->cat_glow[i], tg);
         }
     }
     vox_spring_step(&s->cat_lens, (double)s->cat_idx, dt);
-    if (fabs((double)s->cat_idx - s->cat_lens.value) < 0.002 && fabs(s->cat_lens.velocity) < 0.02) {
+    if (fabs((double)s->cat_idx - s->cat_lens.value) < 0.001 && fabs(s->cat_lens.velocity) < 0.008) {
         vox_spring_reset(&s->cat_lens, (double)s->cat_idx);
     }
     vox_spring_step(&s->pill_kick, 0.0, dt);
-    if (fabs(s->pill_kick.value) < 0.15 && fabs(s->pill_kick.velocity) < 1.5) {
+    if (fabs(s->pill_kick.value) < 0.12 && fabs(s->pill_kick.velocity) < 1.0) {
         vox_spring_reset(&s->pill_kick, 0.0);
     }
     vox_spring_step(&s->cat_swap_spring, 1.0, dt);
@@ -1649,6 +1974,15 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     if (fabs(target_ed - s->edit_spring.value) < 0.002 && fabs(s->edit_spring.velocity) < 0.02) {
         vox_spring_reset(&s->edit_spring, target_ed);
     }
+    double target_st = (s->editing && s->custom_studio) ? 1.0 : 0.0;
+    vox_spring_step(&s->custom_studio_spring, target_st, dt);
+    if (fabs(target_st - s->custom_studio_spring.value) < 0.002 && fabs(s->custom_studio_spring.velocity) < 0.02) {
+        vox_spring_reset(&s->custom_studio_spring, target_st);
+    }
+    vox_spring_step(&s->custom_stop_lens, (double)s->custom_stop, dt);
+    if (fabs((double)s->custom_stop - s->custom_stop_lens.value) < 0.001 && fabs(s->custom_stop_lens.velocity) < 0.008) {
+        vox_spring_reset(&s->custom_stop_lens, (double)s->custom_stop);
+    }
     vox_spring_step(&s->pill_w_spring, target_pw, dt);
     if (fabs(target_pw - s->pill_w_spring.value) < 0.6 && fabs(s->pill_w_spring.velocity) < 4.0) {
         vox_spring_reset(&s->pill_w_spring, target_pw);
@@ -1664,6 +1998,14 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         double norm = CLAMP((live_db - s->cfg.audio_noise_gate_db) /
                             fmax(10.0, s->cfg.audio_ceiling_db - s->cfg.audio_noise_gate_db), 0.0, 1.0);
         vox_spring_step(&s->meter_spring, norm, dt);
+
+        /* Scroll 22 live voice waveform bars smoothly (~30 Hz) for real-time Theme/Studio voice preview! */
+        s->voice_bar_accum += dt;
+        if (s->voice_bar_accum >= 0.032) {
+            s->voice_bar_accum = 0.0;
+            memmove(&s->voice_bars[0], &s->voice_bars[1], (SET_VOICE_BARS - 1) * sizeof(double));
+            s->voice_bars[SET_VOICE_BARS - 1] = CLAMP(s->meter_spring.value, 0.0, 1.0);
+        }
     } else {
         vox_spring_step(&s->meter_spring, 0.0, dt);
     }
@@ -1687,6 +2029,8 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
 }
 
 static void settings_finish_close(SettingsApp *s) {
+    custom_theme_flush_save(s);
+    s->custom_studio = false;
     s->editing = false;
     sync_mic_meter(s);
     if (s->tick_id && s->win) {
@@ -1706,7 +2050,9 @@ static void settings_finish_close(SettingsApp *s) {
 
 static void settings_close(SettingsApp *s) {
     if (s->closing) return;
+    custom_theme_flush_save(s);
     s->closing = true;
+    s->custom_studio = false;
     s->editing = false;
     sync_mic_meter(s);
     if (s->win) {
@@ -1755,9 +2101,30 @@ static void settings_switch_category(SettingsApp *s, int next_idx, int dir) {
     s->prev_opt_val = s->opt_spring.value;
     s->cat_swap_dir = (dir >= 0) ? +1 : -1;
     s->cat_idx      = next_idx;
-    s->pill_kick.velocity += 220.0; /* subtle macOS Dock organic stretch breath on category step! */
+    s->pill_kick.velocity += 110.0; /* gentle fluid macOS Dock width breath on category glide */
     vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
     vox_spring_reset(&s->cat_swap_spring, 0.0);
+}
+
+static void custom_studio_step_channel(SettingsApp *s, int dir, bool fine) {
+    int si = CLAMP(s->custom_stop, 0, 2);
+    if (s->custom_row == 3) {
+        s->custom_stop = (si + dir + 3) % 3;
+        return;
+    }
+    if (s->custom_row == 0) {
+        double step = fine ? 1.5 : 6.0;
+        s->custom_h[si] = fmod(s->custom_h[si] + (double)dir * step + 360.0, 360.0);
+    } else if (s->custom_row == 1) {
+        double step = fine ? 0.01 : 0.04;
+        s->custom_s[si] = CLAMP(s->custom_s[si] + (double)dir * step, 0.0, 1.0);
+    } else {
+        double step = fine ? 0.01 : 0.03;
+        s->custom_l[si] = CLAMP(s->custom_l[si] + (double)dir * step, 0.20, 0.85);
+    }
+    custom_theme_sync_cfg(s);
+    s->custom_dirty   = true;
+    s->custom_save_at = s->anim_time + 0.18;
 }
 
 static gboolean on_key_pressed(
@@ -1768,11 +2135,55 @@ static gboolean on_key_pressed(
     if (s->closing) return TRUE;
 
     bool editing_pos = (s->editing && current_opt(s)->id == OID_POSITION);
+    bool fine = ((state & GDK_SHIFT_MASK) != 0);
+
+    /* Real-Time Custom Theme Studio controls (pure arrow keys + 1/2/3/Tab/Enter/Esc!) */
+    if (s->editing && s->custom_studio) {
+        if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q) {
+            custom_theme_flush_save(s);
+            s->custom_studio = false;
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_1 || keyval == GDK_KEY_KP_1) { s->custom_stop = 0; return TRUE; }
+        if (keyval == GDK_KEY_2 || keyval == GDK_KEY_KP_2) { s->custom_stop = 1; return TRUE; }
+        if (keyval == GDK_KEY_3 || keyval == GDK_KEY_KP_3) { s->custom_stop = 2; return TRUE; }
+        if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab ||
+            keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
+            int dir = (keyval == GDK_KEY_ISO_Left_Tab || (state & GDK_SHIFT_MASK)) ? -1 : +1;
+            s->custom_stop = (s->custom_stop + dir + 3) % 3;
+            custom_theme_flush_save(s);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Left || keyval == GDK_KEY_h) {
+            custom_studio_step_channel(s, -1, fine);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Right || keyval == GDK_KEY_l) {
+            custom_studio_step_channel(s, +1, fine);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k) {
+            if (s->custom_row < 3) s->custom_row++;
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Down || keyval == GDK_KEY_j) {
+            if (s->custom_row > 0) {
+                s->custom_row--;
+            } else {
+                custom_theme_flush_save(s);
+                s->custom_studio = false;
+            }
+            return TRUE;
+        }
+        return TRUE;
+    }
 
     if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
         int dir = (keyval == GDK_KEY_ISO_Left_Tab || (state & GDK_SHIFT_MASK)) ? -1 : +1;
-        s->editing    = false;
-        s->focus_rail = false;
+        custom_theme_flush_save(s);
+        s->custom_studio = false;
+        s->editing       = false;
+        s->focus_rail    = false;
         settings_switch_category(s, (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT, dir);
         sync_mic_meter(s);
         return TRUE;
@@ -1821,7 +2232,14 @@ static gboolean on_key_pressed(
             settings_move_position_2d(s, 0, -1);
             return TRUE;
         }
-        if (s->editing) return TRUE;
+        if (s->editing) {
+            /* Pressing ↑ inside HUD -> Theme opens the Real-Time Custom Theme Studio (cloning active palette if needed!) */
+            if (current_opt(s)->id == OID_THEME) {
+                custom_theme_enter(s);
+                sync_mic_meter(s);
+            }
+            return TRUE;
+        }
         if (s->focus_rail) {
             s->focus_rail = false;
             return TRUE;
@@ -1835,6 +2253,14 @@ static gboolean on_key_pressed(
 
     if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
         if (s->editing) {
+            /* Pressing Enter on "Custom" inside HUD -> Theme launches the Real-Time Custom Theme Studio! */
+            if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) &&
+                current_opt(s)->id == OID_THEME &&
+                (int)lrint(opt_get_value(s, OID_THEME)) == 5) {
+                custom_theme_enter(s);
+                sync_mic_meter(s);
+                return TRUE;
+            }
             if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
                 s->editing = false;
                 sync_mic_meter(s);
@@ -1879,7 +2305,9 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
     (void)ctrl;
     SettingsApp *s = (SettingsApp *)ud;
     int dir = (dy > 0.0 || dx > 0.0) ? +1 : -1;
-    if (s->editing) {
+    if (s->editing && s->custom_studio) {
+        custom_studio_step_channel(s, dir, false);
+    } else if (s->editing) {
         settings_step_value(s, dir);
     } else if (s->focus_rail) {
         settings_switch_category(s, (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT, dir);
@@ -1897,10 +2325,37 @@ static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, g
     if (w <= 0) return;
 
     if (!s->editing) {
-        int idx = CLAMP((int)(x / ((double)w / (double)SET_CAT_COUNT)), 0, SET_CAT_COUNT - 1);
-        int dir = (idx >= s->cat_idx) ? +1 : -1;
+        /* Hit-test against exact proportional category centers */
+        int best = 0;
+        double best_d = 1e9;
+        for (int i = 0; i < SET_CAT_COUNT; i++) {
+            double d = fabs(x - s->cat_slot_cx[i]);
+            if (d < best_d) { best_d = d; best = i; }
+        }
+        int dir = (best >= s->cat_idx) ? +1 : -1;
         s->focus_rail = false;
-        settings_switch_category(s, idx, dir);
+        settings_switch_category(s, best, dir);
+    } else if (s->custom_studio) {
+        double tx0 = 84.0, tw = (double)w - 178.0;
+        if (x < tx0) {
+            /* Clicking left channel label cycles Hue -> Sat -> Light! */
+            s->custom_row = (s->custom_row + 1) % 3;
+        } else if (tw > 40.0 && x <= tx0 + tw + 10.0) {
+            double frac = CLAMP((x - tx0) / tw, 0.0, 1.0);
+            int si = CLAMP(s->custom_stop, 0, 2);
+            int ch = CLAMP(s->custom_row, 0, 2);
+            if      (ch == 0) s->custom_h[si] = frac * 360.0;
+            else if (ch == 1) s->custom_s[si] = frac;
+            else              s->custom_l[si] = 0.20 + frac * 0.65;
+            if (s->custom_row == 3) s->custom_row = 0;
+            custom_theme_sync_cfg(s);
+            s->custom_dirty   = true;
+            s->custom_save_at = s->anim_time + 0.12;
+        } else {
+            /* Clicking right hex cycles Color Stop 1 -> 2 -> 3 */
+            s->custom_stop = (s->custom_stop + 1) % 3;
+            custom_theme_flush_save(s);
+        }
     } else {
         const SettingOpt *opt = current_opt(s);
         if (opt->kind == OPT_SLIDER) {
@@ -2050,17 +2505,20 @@ int vox_settings_run(const char *config_path) {
 
     vox_spring_init(&s.enter_spring,    0.0, 240.0, 32.0);
     for (int i = 0; i < SET_CAT_COUNT; i++) {
-        vox_spring_init(&s.cat_glow[i], (i == s.cat_idx) ? 1.0 : 0.0, 240.0, 31.0);
+        vox_spring_init(&s.cat_glow[i], (i == s.cat_idx) ? 1.0 : 0.0, 125.0, 22.5);
     }
-    vox_spring_init(&s.cat_lens,        (double)s.cat_idx, 260.0, 26.0);
-    vox_spring_init(&s.cat_swap_spring, 1.0, 290.0, 35.0);
-    vox_spring_init(&s.focus_spring,    1.0, 260.0, 33.0);
-    vox_spring_init(&s.opt_spring,      0.0, 260.0, 33.0);
-    vox_spring_init(&s.edit_spring,     0.0, 250.0, 32.0);
-    vox_spring_init(&s.pill_w_spring,   SET_PILL_BROWSE_W, 240.0, 32.0);
-    vox_spring_init(&s.pill_kick,       0.0, 300.0, 22.0);
-    vox_spring_init(&s.choice_spring, 0.0, 260.0, 33.0);
-    vox_spring_init(&s.meter_spring,  0.0, 320.0, 28.0);
+    vox_spring_init(&s.cat_lens,             (double)s.cat_idx, 115.0, 21.5);
+    vox_spring_init(&s.cat_swap_spring,      1.0, 290.0, 35.0);
+    vox_spring_init(&s.focus_spring,         1.0, 260.0, 33.0);
+    vox_spring_init(&s.opt_spring,           0.0, 260.0, 33.0);
+    vox_spring_init(&s.edit_spring,          0.0, 250.0, 32.0);
+    vox_spring_init(&s.custom_studio_spring, 0.0, 210.0, 29.0);
+    vox_spring_init(&s.custom_stop_lens,     0.0, 130.0, 22.5);
+    vox_spring_init(&s.pill_w_spring,        SET_PILL_BROWSE_W, 220.0, 30.0);
+    vox_spring_init(&s.pill_kick,            0.0, 120.0, 18.5);
+    vox_spring_init(&s.choice_spring,        0.0, 260.0, 33.0);
+    vox_spring_init(&s.meter_spring,         0.0, 320.0, 28.0);
+    custom_theme_seed_from_active(&s);
     atomic_store(&s.mic_db_milli, -7000);
 
     guint sig_id = g_unix_signal_add(SIGTERM, on_sigterm, &s);
