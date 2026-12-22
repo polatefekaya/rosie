@@ -28,6 +28,7 @@ object VwpProtocol {
     const val FLAG_TRAILING_SPACE: Int = 1 shl 2
     const val FLAG_TRAILING_SEND: Int = 1 shl 3
     const val FLAG_PAUSED: Int = 1 shl 4
+    const val FLAG_DESKTOP_MIC: Int = 1 shl 5
     const val FLAG_SUBMIT: Int = 1 shl 0 // FINAL
 
     // Message types
@@ -103,6 +104,8 @@ object VwpProtocol {
         val lang: String = "en",
         val appProfile: String = "prose",
         val editSelection: String? = null,
+        val cursorContext: String? = null,
+        val desktopMic: Boolean = false,
         val submitArmed: Boolean = false,
         val trailingSpace: Boolean = true,
         val trailingSend: Boolean = true,
@@ -118,6 +121,7 @@ object VwpProtocol {
         val nextLang: String,
         val finalText: String,
         val pasteText: String,
+        val desktopDelivered: Boolean = false,
     )
     data class LangMsg(val op: Int, val lang: String)
     data class HistItem(val ts: Long, val profile: String, val text: String)
@@ -148,13 +152,16 @@ object VwpProtocol {
         val lb = utf8(p.lang).take(255).toByteArray()
         val pb = utf8(p.appProfile).take(255).toByteArray()
         val eb = utf8(p.editSelection)
+        val cb = utf8(p.cursorContext).take(190).toByteArray()
         var flags = 0
         if (!p.editSelection.isNullOrEmpty()) flags = flags or FLAG_EDIT
+        if (p.desktopMic) flags = flags or FLAG_DESKTOP_MIC
         if (p.submitArmed) flags = flags or FLAG_SUBMIT_ARMED
         if (p.trailingSpace) flags = flags or FLAG_TRAILING_SPACE
         if (p.trailingSend) flags = flags or FLAG_TRAILING_SEND
 
-        val bb = alloc(MSG_START, flags, seq, 6 + 1 + lb.size + 1 + pb.size + 4 + eb.size)
+        val extraCursor = if (cb.isNotEmpty()) (2 + cb.size) else 0
+        val bb = alloc(MSG_START, flags, seq, 6 + 1 + lb.size + 1 + pb.size + 4 + eb.size + extraCursor)
         bb.put(p.codec.toByte())
         bb.put(p.cleanupMode.toByte())
         bb.put((if (p.previewEnabled) 1 else 0).toByte())
@@ -163,6 +170,9 @@ object VwpProtocol {
         bb.put(lb.size.toByte()).put(lb)
         bb.put(pb.size.toByte()).put(pb)
         bb.putInt(eb.size).put(eb)
+        if (cb.isNotEmpty()) {
+            bb.putShort(cb.size.toShort()).put(cb)
+        }
         return bb.array()
     }
 
@@ -297,7 +307,15 @@ object VwpProtocol {
         val lang = readStrU8(bb) ?: return null
         val finalText = readStrU32(bb) ?: return null
         val pasteText = readStrU32(bb) ?: return null
-        return FinalMsg(action, (flags and FLAG_SUBMIT) != 0, tag, lang, finalText, pasteText)
+        return FinalMsg(
+            action,
+            (flags and FLAG_SUBMIT) != 0,
+            tag,
+            lang,
+            finalText,
+            pasteText,
+            desktopDelivered = (flags and FLAG_DESKTOP_MIC) != 0,
+        )
     }
 
     fun decodeLang(frame: ByteArray): LangMsg? {

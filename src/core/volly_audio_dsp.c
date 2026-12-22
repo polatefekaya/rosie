@@ -20,6 +20,7 @@ VollyAudioDspOpts volly_audio_dsp_default_opts(double config_noise_gate_db) {
         .target_rms_db         = -18.0,
         .max_gain_db           = 18.0,
         .enable_hpf            = true,
+        .enable_denoise        = true,
         .enable_norm           = true,
         .enable_vad_trim       = true,
         .enable_pause_compress = true,
@@ -67,6 +68,156 @@ static int cmp_double(const void *a, const void *b) {
     double da = *(const double *)a;
     double db = *(const double *)b;
     return (da < db) ? -1 : ((da > db) ? 1 : 0);
+}
+
+/* Tiny zero-dep 256-point Radix-2 Cooley-Tukey FFT (stack-only, ~4 KB) */
+#define DSP_FFT_N 256u
+#define DSP_FFT_HOP 128u
+#define DSP_FFT_BINS (DSP_FFT_N / 2u + 1u)
+
+static void fft256(float *re, float *im, bool inverse) {
+    /* Bit-reversal permutation */
+    for (size_t i = 1, j = 0; i < DSP_FFT_N; i++) {
+        size_t bit = DSP_FFT_N >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            float tr = re[i]; re[i] = re[j]; re[j] = tr;
+            float ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+    }
+    const float sign = inverse ? 1.0f : -1.0f;
+    for (size_t len = 2; len <= DSP_FFT_N; len <<= 1) {
+        double ang = (double)sign * 2.0 * M_PI / (double)len;
+        float wlen_r = (float)cos(ang);
+        float wlen_i = (float)sin(ang);
+        size_t half = len >> 1;
+        for (size_t i = 0; i < DSP_FFT_N; i += len) {
+            float wr = 1.0f, wi = 0.0f;
+            for (size_t j = 0; j < half; j++) {
+                float ur = re[i + j];
+                float ui = im[i + j];
+                float vr = re[i + j + half] * wr - im[i + j + half] * wi;
+                float vi = re[i + j + half] * wi + im[i + j + half] * wr;
+                re[i + j]        = ur + vr;
+                im[i + j]        = ui + vi;
+                re[i + j + half] = ur - vr;
+                im[i + j + half] = ui - vi;
+                float nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+        }
+    }
+    if (inverse) {
+        const float inv = 1.0f / (float)DSP_FFT_N;
+        for (size_t i = 0; i < DSP_FFT_N; i++) {
+            re[i] *= inv;
+            im[i] *= inv;
+        }
+    }
+}
+
+/* Gentle STFT Wiener stationary noise suppressor (removes fan hum, AC hiss, room rumble
+ * without introducing metallic/underwater artifacts; floor = -13 dB).
+ */
+static void apply_spectral_denoise(
+    float               *buf,
+    size_t               n,
+    const unsigned char *speech_20ms,
+    size_t               n_20ms_frames,
+    size_t               hop_20ms
+) {
+    if (!buf || n < DSP_FFT_N * 2u || !speech_20ms || n_20ms_frames < 4u || hop_20ms == 0) return;
+
+    /* Precompute periodic Hann window (50% overlap sums cleanly to 1.0!) */
+    float win[DSP_FFT_N];
+    for (size_t i = 0; i < DSP_FFT_N; i++) {
+        win[i] = 0.5f * (1.0f - cosf((float)(2.0 * M_PI * (double)i / (double)DSP_FFT_N)));
+    }
+
+    /* Pass 1: Estimate stationary noise PSD from non-speech frames */
+    float noise_psd[DSP_FFT_BINS];
+    memset(noise_psd, 0, sizeof(noise_psd));
+    size_t noise_frames = 0;
+
+    float re[DSP_FFT_N], im[DSP_FFT_N];
+    for (size_t pos = 0; pos + DSP_FFT_N <= n; pos += DSP_FFT_HOP) {
+        size_t f20 = (pos + DSP_FFT_HOP) / hop_20ms;
+        if (f20 < n_20ms_frames && speech_20ms[f20]) continue;
+        for (size_t i = 0; i < DSP_FFT_N; i++) {
+            re[i] = buf[pos + i] * win[i];
+            im[i] = 0.0f;
+        }
+        fft256(re, im, false);
+        for (size_t k = 0; k < DSP_FFT_BINS; k++) {
+            noise_psd[k] += re[k] * re[k] + im[k] * im[k];
+        }
+        noise_frames++;
+    }
+    /* Skip denoising if clip has no quiet frames (pure continuous speech) */
+    if (noise_frames < 3u) return;
+    float inv_nf = 1.0f / (float)noise_frames;
+    float total_noise = 0.0f;
+    for (size_t k = 0; k < DSP_FFT_BINS; k++) {
+        noise_psd[k] *= inv_nf;
+        total_noise += noise_psd[k];
+    }
+    /* Skip if recording is already studio-clean silence floor */
+    if (total_noise < 1e-7f) return;
+
+    float *ola = (float *)calloc(n, sizeof(float));
+    if (!ola) return;
+
+    /* Pass 2: Overlap-add soft Wiener attenuation with temporal gain smoothing */
+    float prev_gain[DSP_FFT_BINS];
+    for (size_t k = 0; k < DSP_FFT_BINS; k++) prev_gain[k] = 1.0f;
+
+    const float alpha = 1.35f;  /* mild over-subtraction */
+    const float floor_g = 0.22f; /* -13 dB max attenuation -> preserves natural voice warmth */
+
+    for (size_t pos = 0; pos + DSP_FFT_N <= n; pos += DSP_FFT_HOP) {
+        for (size_t i = 0; i < DSP_FFT_N; i++) {
+            re[i] = buf[pos + i] * win[i];
+            im[i] = 0.0f;
+        }
+        fft256(re, im, false);
+
+        for (size_t k = 0; k < DSP_FFT_BINS; k++) {
+            float p = re[k] * re[k] + im[k] * im[k];
+            float g = 1.0f;
+            if (p > 1e-12f) {
+                float clean_p = p - alpha * noise_psd[k];
+                g = (clean_p > 0.0f) ? sqrtf(clean_p / p) : floor_g;
+                if (g < floor_g) g = floor_g;
+                if (g > 1.0f) g = 1.0f;
+            } else {
+                g = floor_g;
+            }
+            /* Smooth gain across frames to eliminate musical noise chirps */
+            float sm_g = 0.35f * prev_gain[k] + 0.65f * g;
+            prev_gain[k] = sm_g;
+
+            re[k] *= sm_g;
+            im[k] *= sm_g;
+            if (k > 0 && k < DSP_FFT_N / 2u) {
+                size_t mk = DSP_FFT_N - k;
+                re[mk] *= sm_g;
+                im[mk] *= sm_g;
+            }
+        }
+
+        fft256(re, im, true);
+        for (size_t i = 0; i < DSP_FFT_N; i++) {
+            ola[pos + i] += re[i];
+        }
+    }
+
+    /* Copy interior denoised region cleanly (keep tiny edges intact to avoid boundary fade) */
+    if (n > DSP_FFT_N) {
+        memcpy(buf + DSP_FFT_HOP, ola + DSP_FFT_HOP, (n - DSP_FFT_N) * sizeof(float));
+    }
+    free(ola);
 }
 
 /* Soft-knee limiter above knee=0.82 approaching ceiling=0.95 (zero hard clipping distortion). */
@@ -173,6 +324,11 @@ float *volly_audio_dsp_process(
     if (stats_out) {
         stats_out->has_speech    = has_speech;
         stats_out->speech_rms_db = speech_db;
+    }
+
+    /* 2b. Gentle STFT Wiener stationary noise suppression (strips fans, AC hum, café hiss) */
+    if (o.enable_denoise && has_speech) {
+        apply_spectral_denoise(work, in_len, speech, n_frames, hop);
     }
 
     /* 3. Speech-only RMS Loudness Normalization + Soft Limiter */

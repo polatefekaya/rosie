@@ -268,12 +268,13 @@ void volly_pipeline_process_transcript(const VollyPipelineInput *in, VollyPipeli
     volly_strlcpy(out->history_tag, hist_tag, sizeof(out->history_tag));
 }
 
-char *volly_pipeline_transcribe_audio(
+char *volly_pipeline_transcribe_audio_ex(
     const VollyConfig    *cfg,
     const float          *pcm_16k,
     size_t                n_samples,
     const char           *lang,
     const char           *app_profile,
+    const char           *prev_context,
     bool                  is_voice_edit,
     int                   max_tokens,
     const atomic_bool    *cancel,
@@ -286,7 +287,8 @@ char *volly_pipeline_transcribe_audio(
     if (total_ms_out)  *total_ms_out  = 0.0;
 #if !defined(VOLLY_HAS_MTMD)
     (void)cfg; (void)pcm_16k; (void)n_samples; (void)lang; (void)app_profile;
-    (void)is_voice_edit; (void)max_tokens; (void)cancel; (void)on_partial; (void)userdata;
+    (void)prev_context; (void)is_voice_edit; (void)max_tokens; (void)cancel;
+    (void)on_partial; (void)userdata;
     return NULL;
 #else
     if (!cfg || !pcm_16k || n_samples == 0) return NULL;
@@ -302,7 +304,9 @@ char *volly_pipeline_transcribe_audio(
 
     char *sys = is_voice_edit
         ? volly_llm_build_audio_raw_prompt(cfg, lang)
-        : volly_llm_build_audio_dictation_prompt(cfg, lang, app_profile ? app_profile : "prose");
+        : volly_llm_build_audio_dictation_prompt_ex(
+              cfg, lang, app_profile ? app_profile : "prose", NULL, prev_context
+          );
 
     char *out = NULL;
     if (sys) {
@@ -326,6 +330,27 @@ char *volly_pipeline_transcribe_audio(
     free(dsp_pcm);
     return out;
 #endif
+}
+
+char *volly_pipeline_transcribe_audio(
+    const VollyConfig    *cfg,
+    const float          *pcm_16k,
+    size_t                n_samples,
+    const char           *lang,
+    const char           *app_profile,
+    bool                  is_voice_edit,
+    int                   max_tokens,
+    const atomic_bool    *cancel,
+    VollyPipelineStreamCb on_partial,
+    void                 *userdata,
+    double               *encode_ms_out,
+    double               *total_ms_out
+) {
+    return volly_pipeline_transcribe_audio_ex(
+        cfg, pcm_16k, n_samples, lang, app_profile, NULL,
+        is_voice_edit, max_tokens, cancel, on_partial, userdata,
+        encode_ms_out, total_ms_out
+    );
 }
 
 #if defined(VOLLY_HAS_MTMD)

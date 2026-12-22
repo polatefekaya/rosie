@@ -45,8 +45,16 @@ class VollyImeService : InputMethodService() {
     private var recording = false
     private var processing = false
     private var pendingAutoSubmit = false
+    private var activeDesktopMic = false
+    private var activeEditSession = false
+    private var hasComposingStream = false
     private var activeAppProfile = "prose"
     private var bsRepeating = false
+    private val autoListenTask = Runnable {
+        if (cfg.autoListen && !recording && !processing && client?.authenticated == true) {
+            startRecording()
+        }
+    }
 
     private val bsRepeater = object : Runnable {
         override fun run() {
@@ -90,7 +98,14 @@ class VollyImeService : InputMethodService() {
         }
 
         override fun onDelta(partialText: String) {
-            mainHandler.post { hudView?.setStreamDelta(partialText) }
+            mainHandler.post {
+                hudView?.setStreamDelta(partialText)
+                // Live composing-text streaming directly into the active Android field (Dictate mode only)
+                if (processing && !activeDesktopMic && !activeEditSession && partialText.isNotEmpty()) {
+                    currentInputConnection?.setComposingText(partialText, 1)
+                    hasComposingStream = true
+                }
+            }
         }
 
         override fun onFinal(msg: VwpProtocol.FinalMsg) {
@@ -115,6 +130,10 @@ class VollyImeService : InputMethodService() {
                 recording = false
                 processing = false
                 pendingAutoSubmit = false
+                if (hasComposingStream) {
+                    currentInputConnection?.setComposingText("", 1)
+                    hasComposingStream = false
+                }
                 mic?.stop()
                 hudView?.setMode(VollyHudView.Mode.IDLE)
                 hudView?.setConnectionState(client?.authenticated == true, client?.rttMs ?: 0.0, message)
@@ -170,6 +189,7 @@ class VollyImeService : InputMethodService() {
             onPillTap = { toggleRecording() }
             onPillPressDown = { if (!recording && !processing) startRecording() }
             onPillReleaseUp = { if (recording) stopRecording(submitArmed = false) }
+            onPillModeChanged = { hapticTick() }
             onActionTap = { act ->
                 when (act) {
                     VollyHudView.Action.KEYBOARD -> switchBackToOtherKeyboard()
@@ -242,13 +262,23 @@ class VollyImeService : InputMethodService() {
         val hasSel = !TextUtils.isEmpty(currentInputConnection?.getSelectedText(0))
         hudView?.setEditReady(hasSel)
         hudView?.setConnectionState(client?.authenticated == true, client?.rttMs ?: 0.0, client?.lastError)
+
+        mainHandler.removeCallbacks(autoListenTask)
+        if (cfg.autoListen && !cfg.holdToTalk && cfg.isConfigured) {
+            mainHandler.postDelayed(autoListenTask, 140L)
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        mainHandler.removeCallbacks(autoListenTask)
         bsRepeating = false
         mainHandler.removeCallbacks(bsRepeater)
         pendingAutoSubmit = false
+        if (hasComposingStream) {
+            currentInputConnection?.finishComposingText()
+            hasComposingStream = false
+        }
         if (recording) {
             recording = false
             mic?.stop()
@@ -299,8 +329,30 @@ class VollyImeService : InputMethodService() {
         }
 
         pendingAutoSubmit = false
-        val selected = currentInputConnection?.getSelectedText(0)?.toString()?.takeIf { it.isNotBlank() }
-        val seq = cli.startSession(cfg, activeAppProfile, editSelection = selected)
+        hasComposingStream = false
+        val pillMode = hudView?.getPillMode() ?: VollyHudView.PillMode.DICTATE
+        val isDesktopMic = (pillMode == VollyHudView.PillMode.DESKTOP_MIC)
+        val selected = if (!isDesktopMic) {
+            currentInputConnection?.getSelectedText(0)?.toString()?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        val cursorCtx = if (!isDesktopMic && selected == null) {
+            currentInputConnection?.getTextBeforeCursor(160, 0)?.toString()
+                ?.replace('\n', ' ')
+                ?.takeLast(160)
+                ?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+
+        val seq = cli.startSession(
+            cfg,
+            activeAppProfile,
+            editSelection = selected,
+            cursorContext = cursorCtx,
+            desktopMic = isDesktopMic,
+        )
         if (seq <= 0) {
             hudView?.setConnectionState(false, 0.0, "Not connected")
             return
@@ -318,6 +370,8 @@ class VollyImeService : InputMethodService() {
 
         mic = recorder
         recording = true
+        activeDesktopMic = isDesktopMic
+        activeEditSession = (selected != null)
         hapticTick()
         hudView?.setMode(VollyHudView.Mode.RECORDING, isEdit = (selected != null))
     }
@@ -344,8 +398,21 @@ class VollyImeService : InputMethodService() {
         pendingAutoSubmit = false
         val ic = currentInputConnection
         var showedDone = false
+        if (msg.desktopDelivered) {
+            if (hasComposingStream) {
+                ic?.setComposingText("", 1)
+                hasComposingStream = false
+            }
+            hapticTick()
+            hudView?.setMode(VollyHudView.Mode.DONE, false, if (wantSubmit) "Sent on Desktop" else "Typed on Desktop")
+            return
+        }
         when (msg.action) {
             VwpProtocol.PIPE_LANG_SWITCH -> {
+                if (hasComposingStream) {
+                    ic?.setComposingText("", 1)
+                    hasComposingStream = false
+                }
                 if (msg.nextLang.isNotBlank()) {
                     cfg = cfg.copy(lang = msg.nextLang)
                     prefs.setLang(msg.nextLang)
@@ -353,6 +420,10 @@ class VollyImeService : InputMethodService() {
                 }
             }
             VwpProtocol.PIPE_SEND_ONLY -> {
+                if (hasComposingStream) {
+                    ic?.setComposingText("", 1)
+                    hasComposingStream = false
+                }
                 performSubmitAction()
                 hudView?.setMode(VollyHudView.Mode.DONE, false, "Sent")
                 showedDone = true
@@ -361,13 +432,22 @@ class VollyImeService : InputMethodService() {
                 val toPaste = msg.pasteText.ifEmpty { msg.finalText }
                 if (toPaste.isNotEmpty()) {
                     ic?.commitText(toPaste, 1)
+                    hasComposingStream = false
                     hapticTick()
+                } else if (hasComposingStream) {
+                    ic?.setComposingText("", 1)
+                    hasComposingStream = false
                 }
                 if (wantSubmit) {
-                    // Brief 35ms yield so WebViews / Chrome search bar settle commitText before Enter!
                     mainHandler.postDelayed({ performSubmitAction() }, 35L)
                     hudView?.setMode(VollyHudView.Mode.DONE, false, "Sent")
                     showedDone = true
+                }
+            }
+            else -> {
+                if (hasComposingStream) {
+                    ic?.setComposingText("", 1)
+                    hasComposingStream = false
                 }
             }
         }

@@ -1318,12 +1318,13 @@ VollyWakeVerifyResult volly_gemma_verify_wake_audio(
     }
 
     static const char *kWakeVerifyPrompt =
-        "Transcribe only the exact spoken words in this 2-second clip verbatim. "
+        "You are a literal speech-to-text transcriber, NOT an assistant. "
+        "NEVER reply, greet, or answer. Output ONLY the exact spoken words in this 2-second clip verbatim. "
         "Do not guess or invent words. If only music, noise, or silence, output nothing.";
 
     double tot_ms = 0.0;
     char *heard = volly_gemma_generate_audio(
-        cfg, kWakeVerifyPrompt, NULL, dsp, dsp_len, 0.0f, 12,
+        cfg, kWakeVerifyPrompt, "Verbatim transcript:", dsp, dsp_len, 0.0f, 12,
         NULL, false, NULL, NULL, NULL, &tot_ms
     );
     free(dsp);

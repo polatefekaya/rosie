@@ -270,15 +270,19 @@ bool vwp_encode_hello(VwpBuf *out, uint32_t seq, const VwpHelloMsg *m) {
 
 bool vwp_encode_start(VwpBuf *out, uint32_t seq, uint16_t flags, const VwpStartMsg *m) {
     if (!m) return false;
-    return put_header(out, VWP_MSG_START, flags, seq) &&
-           put_u8(out, m->codec) &&
-           put_u8(out, m->cleanup_mode) &&
-           put_u8(out, m->preview_enabled) &&
-           put_u8(out, m->commands_enabled) &&
-           put_u16(out, m->sample_rate ? m->sample_rate : 16000u) &&
-           put_str_u8(out, m->lang) &&
-           put_str_u8(out, m->app_profile) &&
-           put_str_u32(out, m->edit_selection ? m->edit_selection : "");
+    bool ok = put_header(out, VWP_MSG_START, flags, seq) &&
+              put_u8(out, m->codec) &&
+              put_u8(out, m->cleanup_mode) &&
+              put_u8(out, m->preview_enabled) &&
+              put_u8(out, m->commands_enabled) &&
+              put_u16(out, m->sample_rate ? m->sample_rate : 16000u) &&
+              put_str_u8(out, m->lang) &&
+              put_str_u8(out, m->app_profile) &&
+              put_str_u32(out, m->edit_selection ? m->edit_selection : "");
+    if (ok && m->cursor_context[0]) {
+        ok = put_str_u16(out, m->cursor_context);
+    }
+    return ok;
 }
 
 bool vwp_encode_audio(VwpBuf *out, uint32_t seq, const uint8_t *payload, size_t payload_len) {
@@ -320,7 +324,8 @@ bool vwp_encode_delta(VwpBuf *out, uint32_t seq, const char *text, size_t text_l
 
 bool vwp_encode_final(VwpBuf *out, uint32_t seq, const VwpFinalMsg *m) {
     if (!m) return false;
-    uint16_t flags = m->auto_submit ? VWP_FLAG_SUBMIT : 0u;
+    uint16_t flags = (uint16_t)((m->auto_submit ? VWP_FLAG_SUBMIT : 0u) |
+                                (m->desktop_delivered ? VWP_FLAG_DESKTOP_MIC : 0u));
     return put_header(out, VWP_MSG_FINAL, flags, seq) &&
            put_u8(out, m->action) &&
            put_str_u8(out, m->history_tag) &&
@@ -409,6 +414,11 @@ bool vwp_decode_start(const uint8_t *payload, size_t len, VwpStartMsg *out) {
         vwp_start_clear(out);
         return false;
     }
+    if (r.pos < r.len) {
+        if (!get_str_u16_fixed(&r, out->cursor_context, sizeof(out->cursor_context))) {
+            out->cursor_context[0] = '\0';
+        }
+    }
     return true;
 }
 
@@ -445,7 +455,8 @@ bool vwp_decode_stage(const uint8_t *payload, size_t len, VwpStageMsg *out) {
 bool vwp_decode_final(uint16_t flags, const uint8_t *payload, size_t len, VwpFinalMsg *out) {
     if (!out || (!payload && len > 0)) return false;
     memset(out, 0, sizeof(*out));
-    out->auto_submit = (flags & VWP_FLAG_SUBMIT) != 0;
+    out->auto_submit       = (flags & VWP_FLAG_SUBMIT) != 0;
+    out->desktop_delivered = (flags & VWP_FLAG_DESKTOP_MIC) != 0;
     VwpReader r = { .p = payload, .pos = 0, .len = len };
     if (!get_u8(&r, &out->action) ||
         !get_str_u8_fixed(&r, out->history_tag, sizeof(out->history_tag)) ||

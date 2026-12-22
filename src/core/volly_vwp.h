@@ -51,6 +51,7 @@ typedef enum {
 #define VWP_FLAG_TRAILING_SPACE (1u << 2) /* START: append smart trailing space */
 #define VWP_FLAG_TRAILING_SEND  (1u << 3) /* START: recognize trailing "send it" */
 #define VWP_FLAG_PAUSED         (1u << 4) /* STOP: double-tap pause segment */
+#define VWP_FLAG_DESKTOP_MIC    (1u << 5) /* START/FINAL: type straight into desktop cursor */
 #define VWP_FLAG_SUBMIT         (1u << 0) /* FINAL: trigger instant submit (Enter) */
 
 typedef enum {
@@ -142,6 +143,7 @@ typedef struct {
     char     lang[16];
     char     app_profile[32];
     char    *edit_selection;   /* heap-allocated if non-empty (caller frees with vwp_start_clear) */
+    char     cursor_context[192]; /* optional text before cursor for seamless capitalization & spacing */
 } VwpStartMsg;
 
 typedef struct {
@@ -164,6 +166,7 @@ typedef struct {
 typedef struct {
     uint8_t action;            /* VollyPipelineAction */
     bool    auto_submit;       /* decoded from header flags & VWP_FLAG_SUBMIT */
+    bool    desktop_delivered; /* decoded from header flags & VWP_FLAG_DESKTOP_MIC */
     char    history_tag[32];
     char    next_lang[16];
     char   *final_text;        /* heap-allocated (freed by vwp_final_clear) */

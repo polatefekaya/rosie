@@ -179,6 +179,15 @@ static void win_srv_set_lang(const char *lang, void *ud) {
     if (lang && *lang) volly_strlcpy(g_app.active_lang, lang, sizeof(g_app.active_lang));
 }
 
+static void win_srv_deliver_to_desktop(const char *text, bool auto_submit, void *ud) {
+    (void)ud;
+    if (text && *text) {
+        volly_win_paste_text(text, g_app.cfg.asr_restore_clipboard, auto_submit);
+    } else if (auto_submit) {
+        volly_win_send_return();
+    }
+}
+
 static void sync_network_server(void) {
     if (!g_app.cfg.server_enabled) {
         if (g_app.net_server) {
@@ -221,6 +230,7 @@ static void sync_network_server(void) {
         .get_history_paths   = win_srv_get_hist,
         .get_active_lang     = win_srv_get_lang,
         .set_active_lang     = win_srv_set_lang,
+        .deliver_to_desktop  = win_srv_deliver_to_desktop,
         .userdata            = &g_app,
     };
     g_app.net_server = volly_server_start(bind_addr, port, tok, &hooks);

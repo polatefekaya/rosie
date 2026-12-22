@@ -93,6 +93,22 @@ bool volly_pipeline_has_speech(const float *pcm, size_t n, int sample_rate, cons
 /* Unified Audio DSP + Gemma 4 Audio transcription step (usable by Linux, Windows, and WS).
  * Returns heap-allocated transcript (caller frees with free()), or NULL on silence / cancel.
  */
+char *volly_pipeline_transcribe_audio_ex(
+    const VollyConfig    *cfg,
+    const float          *pcm_16k,
+    size_t                n_samples,
+    const char           *lang,
+    const char           *app_profile,
+    const char           *prev_context,
+    bool                  is_voice_edit,
+    int                   max_tokens,
+    const atomic_bool    *cancel,
+    VollyPipelineStreamCb on_partial,
+    void                 *userdata,
+    double               *encode_ms_out,
+    double               *total_ms_out
+);
+
 char *volly_pipeline_transcribe_audio(
     const VollyConfig    *cfg,
     const float          *pcm_16k,

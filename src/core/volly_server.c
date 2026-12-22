@@ -4,6 +4,7 @@
 #include "volly_base.h"
 #include "volly_codec.h"
 #include "volly_history.h"
+#include "volly_prompt.h"
 #include "volly_tls.h"
 #include "volly_vwp.h"
 #include "volly_ws.h"
@@ -127,9 +128,11 @@ typedef struct {
     bool               trailing_send;
     bool               submit_armed;
     bool               is_edit;
+    bool               desktop_mic;
     int                sample_rate;
     char               lang[16];
     char               app_profile[32];
+    char               cursor_context[192];
     char              *edit_selection;
     char              *pause_buffer;
     VollyAudioDecoder *decoder;
@@ -142,8 +145,11 @@ typedef struct {
     float             *pcm;
     size_t             pcm_len;
     size_t             pcm_cap;
-    size_t             committed_samples; /* samples already background-chunked */
-    char              *committed_text;    /* background-chunked text prefix */
+    size_t             committed_samples;     /* samples completed by JOB_BG_CHUNK */
+    size_t             bg_dispatched_samples; /* samples already queued to JOB_BG_CHUNK */
+    char              *committed_text;        /* background-chunked text prefix */
+    uint32_t           bg_owner_seq;          /* session_seq owning committed_text across STOP */
+    atomic_bool        bg_inflight;
 
     /* Phrase-commit + LCP live expressive preview state (mirrors Linux preview_gemma4.c) */
     size_t             preview_phrase_start;
@@ -184,6 +190,7 @@ typedef struct {
 /* Extensible Inference Job Queue (fast path: 1 GPU worker; future: N parallel workers) */
 typedef enum {
     JOB_FINAL = 0,
+    JOB_BG_CHUNK,
     JOB_PREVIEW,
 } ServerJobKind;
 
@@ -198,13 +205,17 @@ typedef struct ServerJob {
     bool               submit_armed;
     bool               is_paused;
     bool               is_edit;
+    bool               desktop_mic;
     char               lang[16];
     char               app_profile[32];
+    char               cursor_context[192];
     char              *edit_selection;
     char              *pause_buffer;
     char              *committed_prefix;
     float             *pcm;
     size_t             pcm_len;
+    size_t             chunk_end;      /* absolute sample index for JOB_BG_CHUNK */
+    const char        *chunk_reason;   /* static literal from volly_audio_chunker_check */
     bool               commit_phrase;
     float              peak_db_ref;
     float              floor_db_ref;
@@ -270,8 +281,9 @@ static void session_reset_audio(RemoteSession *s) {
     free(s->pcm);             s->pcm = NULL;
     s->pcm_len = 0;
     s->pcm_cap = 0;
-    s->committed_samples = 0;
-    free(s->committed_text);  s->committed_text = NULL;
+    s->bg_dispatched_samples = 0;
+    s->desktop_mic           = false;
+    s->cursor_context[0]     = '\0';
     s->preview_phrase_start         = 0;
     s->preview_silence_samples      = 0;
     s->preview_last_speech_sample   = 0;
@@ -297,6 +309,11 @@ static void session_reset_audio(RemoteSession *s) {
 
 static void session_clear_all(RemoteSession *s) {
     session_reset_audio(s);
+    s->committed_samples = 0;
+    s->bg_owner_seq      = 0;
+    free(s->committed_text);
+    s->committed_text    = NULL;
+    atomic_store(&s->bg_inflight, false);
     free(s->pause_buffer);
     s->pause_buffer = NULL;
 }
@@ -340,15 +357,15 @@ static void client_send_vwp_direct(ServerClient *cli, const VwpBuf *frame) {
 
 static void job_enqueue(VollyServer *srv, ServerJob *j) {
     volly_mutex_lock(&srv->job_mu);
-    if (j->kind == JOB_FINAL) {
-        /* Priority: FINAL jobs jump ahead of any queued PREVIEW jobs! */
+    if (j->kind != JOB_PREVIEW) {
+        /* Priority: FINAL & BG_CHUNK stay in strict FIFO order ahead of any queued PREVIEW jobs! */
         if (!srv->job_head || srv->job_head->kind == JOB_PREVIEW) {
             j->next = srv->job_head;
             srv->job_head = j;
             if (!srv->job_tail) srv->job_tail = j;
         } else {
             ServerJob *cur = srv->job_head;
-            while (cur->next && cur->next->kind == JOB_FINAL) cur = cur->next;
+            while (cur->next && cur->next->kind != JOB_PREVIEW) cur = cur->next;
             j->next = cur->next;
             cur->next = j;
             if (!j->next) srv->job_tail = j;
@@ -649,6 +666,7 @@ static char *run_transcribe(
     size_t                pcm_len,
     const char           *lang,
     const char           *app_profile,
+    const char           *prev_context,
     bool                  is_edit,
     int                   max_tokens,
     const atomic_bool    *cancel,
@@ -661,10 +679,27 @@ static char *run_transcribe(
             cancel, on_partial, partial_ud, srv->hooks.userdata
         );
     }
-    return volly_pipeline_transcribe_audio(
-        cfg, pcm, pcm_len, lang, app_profile, is_edit, max_tokens,
+    return volly_pipeline_transcribe_audio_ex(
+        cfg, pcm, pcm_len, lang, app_profile, prev_context, is_edit, max_tokens,
         cancel, on_partial, partial_ud, NULL, NULL
     );
+}
+
+static bool cursor_needs_leading_space(const char *cursor_ctx, const char *paste_text) {
+    if (!cursor_ctx || !*cursor_ctx || !paste_text || !*paste_text) return false;
+    size_t clen = strlen(cursor_ctx);
+    unsigned char last = (unsigned char)cursor_ctx[clen - 1];
+    if (last == ' ' || last == '\t' || last == '\n' || last == '\r' ||
+        last == '(' || last == '[' || last == '{' || last == '/' || last == '\'') {
+        return false;
+    }
+    unsigned char first = (unsigned char)paste_text[0];
+    if (first == ' ' || first == '\t' || first == '\n' ||
+        first == '.' || first == ',' || first == '?' || first == '!' ||
+        first == ';' || first == ':' || first == ')' || first == ']' || first == '}') {
+        return false;
+    }
+    return true;
 }
 
 static void execute_job(VollyServer *srv, ServerJob *j) {
@@ -695,7 +730,7 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
             double ms = 0.0;
             atomic_bool dummy_cancel = false;
             char *raw = srv->hooks.transcribe_audio
-                ? run_transcribe(srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile, j->is_edit,
+                ? run_transcribe(srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile, NULL, j->is_edit,
                                  72, &dummy_cancel, NULL, NULL)
                 : volly_pipeline_transcribe_preview(&cfg, j->pcm, j->pcm_len, j->lang, &dummy_cancel, &ms);
             if (raw && *raw) {
@@ -721,6 +756,75 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
         return;
     }
 
+    if (j->kind == JOB_BG_CHUNK) {
+        /* Background pause-chunk transcription: runs silently while user keeps speaking so
+         * STOP only transcribes the short tail (~120 ms instead of 800 ms!).
+         */
+        int64_t bg_t0 = volly_time_monotonic_us();
+        if (cfg.audio_noise_gate_db > -44.0) cfg.audio_noise_gate_db = -44.0;
+
+        char prev_ctx[192] = "";
+        volly_mutex_lock(&srv->mu);
+        for (int i = 0; i < VOLLY_SERVER_MAX_CLIENTS; i++) {
+            ServerClient *c = &srv->clients[i];
+            if (c->in_use && c->conn_id == j->conn_id && c->sess.bg_owner_seq == j->session_seq) {
+                if (c->sess.committed_text && *c->sess.committed_text) {
+                    size_t clen = strlen(c->sess.committed_text);
+                    const char *tail = (clen > 160u) ? (c->sess.committed_text + clen - 160u) : c->sess.committed_text;
+                    volly_strlcpy(prev_ctx, tail, sizeof(prev_ctx));
+                } else if (j->cursor_context[0]) {
+                    volly_strlcpy(prev_ctx, j->cursor_context, sizeof(prev_ctx));
+                }
+                break;
+            }
+        }
+        volly_mutex_unlock(&srv->mu);
+
+        atomic_bool dummy_cancel = false;
+        char *chunk_raw = NULL;
+        if (j->pcm && j->pcm_len > 0 && volly_pipeline_has_speech(j->pcm, j->pcm_len, 16000, &cfg)) {
+            chunk_raw = run_transcribe(
+                srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile,
+                prev_ctx[0] ? prev_ctx : NULL, false, 384, &dummy_cancel, NULL, NULL
+            );
+        }
+
+        volly_mutex_lock(&srv->mu);
+        for (int i = 0; i < VOLLY_SERVER_MAX_CLIENTS; i++) {
+            ServerClient *c = &srv->clients[i];
+            if (c->in_use && c->conn_id == j->conn_id) {
+                if (c->sess.bg_owner_seq == j->session_seq) {
+                    if (chunk_raw && *chunk_raw) {
+                        char *joined = (c->sess.committed_text && *c->sess.committed_text)
+                            ? volly_join_transcript_chunks(c->sess.committed_text, chunk_raw)
+                            : volly_strdup(chunk_raw);
+                        if (joined) {
+                            free(c->sess.committed_text);
+                            c->sess.committed_text = joined;
+                        }
+                    }
+                    if (j->chunk_end > c->sess.committed_samples) {
+                        c->sess.committed_samples = j->chunk_end;
+                    }
+                }
+                atomic_store(&c->sess.bg_inflight, false);
+                break;
+            }
+        }
+        volly_mutex_unlock(&srv->mu);
+
+        if (!srv->hooks.transcribe_audio) {
+            double bg_ms = (double)(volly_time_monotonic_us() - bg_t0) / 1000.0;
+            fprintf(stderr, "volly: net bg chunk [%s] done in %.0f ms (chunk=%.1fs, committed=%.1fs)\n",
+                    j->chunk_reason ? j->chunk_reason : "pause",
+                    bg_ms, (double)j->pcm_len / 16000.0, (double)j->chunk_end / 16000.0);
+            fflush(stderr);
+        }
+        free(chunk_raw);
+        volly_config_clear(&cfg);
+        return;
+    }
+
     /* JOB_FINAL */
 #if defined(VOLLY_HAS_MTMD) || defined(VOLLY_HAS_LLAMA)
     volly_gemma_set_preempt_preview(false);
@@ -741,6 +845,27 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
         return;
     }
 
+    /* Harvest any completed background-chunked prefix & committed_samples from this session */
+    size_t committed_off = 0;
+    char *bg_prefix = j->committed_prefix;
+    j->committed_prefix = NULL;
+    volly_mutex_lock(&srv->mu);
+    for (int i = 0; i < VOLLY_SERVER_MAX_CLIENTS; i++) {
+        ServerClient *c = &srv->clients[i];
+        if (c->in_use && c->conn_id == j->conn_id && c->sess.bg_owner_seq == j->session_seq) {
+            committed_off = c->sess.committed_samples;
+            if (c->sess.committed_text) {
+                free(bg_prefix);
+                bg_prefix = c->sess.committed_text;
+                c->sess.committed_text = NULL;
+            }
+            c->sess.committed_samples = 0;
+            c->sess.bg_owner_seq      = 0;
+            break;
+        }
+    }
+    volly_mutex_unlock(&srv->mu);
+
     if (vwp_encode_stage(&frame, j->session_seq, VWP_STAGE_TRANSCRIBING, 0, "Transcribing")) {
         client_send_vwp(srv, j->conn_id, &frame);
     }
@@ -752,27 +877,41 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
     atomic_bool cancel = false;
     char *raw = NULL;
     float final_rms = 0.0f, final_pk = 0.0f;
-    if (j->pcm && j->pcm_len > 0) {
-        pcm_chunk_rms_peak(j->pcm, j->pcm_len, &final_rms, &final_pk);
-        if (volly_pipeline_has_speech(j->pcm, j->pcm_len, 16000, &cfg)) {
+    if (committed_off > j->pcm_len) committed_off = j->pcm_len;
+    const float *tail_pcm = (j->pcm && j->pcm_len > committed_off) ? (j->pcm + committed_off) : NULL;
+    size_t       tail_len = (j->pcm && j->pcm_len > committed_off) ? (j->pcm_len - committed_off) : 0u;
+
+    /* Pick best context cue: recent bg_prefix tail, else cursor_context before caret! */
+    const char *prev_ctx = NULL;
+    if (bg_prefix && *bg_prefix) {
+        size_t blen = strlen(bg_prefix);
+        prev_ctx = (blen > 160u) ? (bg_prefix + blen - 160u) : bg_prefix;
+    } else if (j->cursor_context[0]) {
+        prev_ctx = j->cursor_context;
+    }
+
+    if (tail_pcm && tail_len > 0) {
+        pcm_chunk_rms_peak(tail_pcm, tail_len, &final_rms, &final_pk);
+        if (volly_pipeline_has_speech(tail_pcm, tail_len, 16000, &cfg)) {
             raw = run_transcribe(
-                srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile, j->is_edit,
+                srv, &cfg, tail_pcm, tail_len, j->lang, j->app_profile, prev_ctx, j->is_edit,
                 512, &cancel, on_pipeline_delta, &dctx
             );
         }
     }
 
-    /* Join any background-chunked prefix with the final tail seamlessly */
+    /* Join any background-chunked prefix with the final tail via smart seam joiner */
     char *combined_raw = NULL;
-    if (j->committed_prefix && *j->committed_prefix && raw && *raw) {
-        combined_raw = volly_asprintf("%s %s", j->committed_prefix, raw);
+    if (bg_prefix && *bg_prefix && raw && *raw) {
+        combined_raw = volly_join_transcript_chunks(bg_prefix, raw);
         free(raw);
-    } else if (j->committed_prefix && *j->committed_prefix) {
-        combined_raw = volly_strdup(j->committed_prefix);
+    } else if (bg_prefix && *bg_prefix) {
+        combined_raw = volly_strdup(bg_prefix);
         free(raw);
     } else {
         combined_raw = raw;
     }
+    free(bg_prefix);
 
     if (vwp_encode_stage(&frame, j->session_seq, VWP_STAGE_POLISHING, 0, "Polishing")) {
         client_send_vwp(srv, j->conn_id, &frame);
@@ -829,18 +968,41 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
         }
     }
 
+    /* Smart cursor-seam leading space: eliminates "guess.Hi." when cursor sits right after text! */
+    char *smart_paste = NULL;
+    const char *deliver_paste = pres.paste_text;
+    if (!j->desktop_mic && pres.action == VOLLY_PIPE_DELIVER && deliver_paste &&
+        cursor_needs_leading_space(j->cursor_context, deliver_paste)) {
+        smart_paste = volly_asprintf(" %s", deliver_paste);
+        if (smart_paste) deliver_paste = smart_paste;
+    }
+
+    /* Wireless Lapel Mic mode: type directly into the desktop's active window! */
+    bool delivered_desktop = false;
+    if (j->desktop_mic && srv->hooks.deliver_to_desktop) {
+        if (pres.action == VOLLY_PIPE_DELIVER && deliver_paste && *deliver_paste) {
+            srv->hooks.deliver_to_desktop(deliver_paste, pres.auto_submit, srv->hooks.userdata);
+            delivered_desktop = true;
+        } else if (pres.action == VOLLY_PIPE_SEND_ONLY) {
+            srv->hooks.deliver_to_desktop("", true, srv->hooks.userdata);
+            delivered_desktop = true;
+        }
+    }
+
     VwpFinalMsg fm;
     memset(&fm, 0, sizeof(fm));
-    fm.action      = (uint8_t)pres.action;
-    fm.auto_submit = pres.auto_submit;
+    fm.action            = (uint8_t)pres.action;
+    fm.auto_submit       = pres.auto_submit;
+    fm.desktop_delivered = delivered_desktop;
     volly_strlcpy(fm.history_tag, pres.history_tag, sizeof(fm.history_tag));
     volly_strlcpy(fm.next_lang, pres.next_lang, sizeof(fm.next_lang));
-    fm.final_text  = pres.final_text;
-    fm.paste_text  = pres.paste_text;
+    fm.final_text        = pres.final_text;
+    fm.paste_text        = (char *)deliver_paste;
 
     if (vwp_encode_final(&frame, j->session_seq, &fm)) {
         client_send_vwp(srv, j->conn_id, &frame);
     }
+    free(smart_paste);
     if (vwp_encode_stage(&frame, j->session_seq, VWP_STAGE_DONE, 0, "")) {
         client_send_vwp(srv, j->conn_id, &frame);
     }
@@ -852,9 +1014,9 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
     if (!srv->hooks.transcribe_audio) {
         double total_ms = (double)(volly_time_monotonic_us() - final_t0) / 1000.0;
         double pk_db = (final_pk > 1e-6f) ? (20.0 * log10((double)final_pk)) : -90.0;
-        fprintf(stderr, "volly: net final done in %.0f ms (pcm=%.1fs, peak=%.1fdB, chars=%zu, action=%d)\n",
-                total_ms, (double)j->pcm_len / 16000.0, pk_db,
-                pres.final_text ? strlen(pres.final_text) : 0u, (int)pres.action);
+        fprintf(stderr, "volly: net final done in %.0f ms (tail=%.1fs, total=%.1fs, peak=%.1fdB, chars=%zu, desktop=%d)\n",
+                total_ms, (double)tail_len / 16000.0, (double)j->pcm_len / 16000.0, pk_db,
+                pres.final_text ? strlen(pres.final_text) : 0u, delivered_desktop ? 1 : 0);
         fflush(stderr);
     }
 
@@ -1077,6 +1239,7 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
             cli->sess.preview_enabled  = sm.preview_enabled != 0;
             cli->sess.commands_enabled = sm.commands_enabled != 0;
             cli->sess.is_edit          = (hdr.flags & VWP_FLAG_EDIT) != 0;
+            cli->sess.desktop_mic      = (hdr.flags & VWP_FLAG_DESKTOP_MIC) != 0;
             cli->sess.submit_armed     = (hdr.flags & VWP_FLAG_SUBMIT_ARMED) != 0;
             cli->sess.trailing_space   = (hdr.flags & VWP_FLAG_TRAILING_SPACE) != 0;
             cli->sess.trailing_send    = (hdr.flags & VWP_FLAG_TRAILING_SEND) != 0;
@@ -1084,8 +1247,17 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
             volly_strlcpy(cli->sess.lang, sm.lang[0] ? sm.lang : cli->active_lang, sizeof(cli->sess.lang));
             volly_strlcpy(cli->sess.app_profile, sm.app_profile[0] ? sm.app_profile : "prose",
                           sizeof(cli->sess.app_profile));
+            volly_strlcpy(cli->sess.cursor_context, sm.cursor_context, sizeof(cli->sess.cursor_context));
             cli->sess.edit_selection   = sm.edit_selection; /* take ownership */
             sm.edit_selection          = NULL;
+            volly_mutex_lock(&srv->mu);
+            free(cli->sess.committed_text);
+            cli->sess.committed_text        = NULL;
+            cli->sess.committed_samples     = 0;
+            cli->sess.bg_dispatched_samples = 0;
+            cli->sess.bg_owner_seq          = hdr.seq;
+            atomic_store(&cli->sess.bg_inflight, false);
+            volly_mutex_unlock(&srv->mu);
             cli->sess.decoder          = dec;
             cli->sess.last_preview_us  = volly_time_monotonic_us();
             fetch_host_config(srv, &cli->sess.sess_cfg);
@@ -1110,6 +1282,51 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
 
             /* ZERO disk I/O in hot 50 Hz audio loop — uses cached per-session config! */
             append_session_pcm(&cli->sess, pcm_tmp, (size_t)nsamp);
+
+            /* 3-Zone Adaptive Background Pause-Chunker (identical to Linux asr_gemma4.c!):
+             * silently commits finished sentences while user keeps speaking -> < 150 ms STOP!
+             */
+            if (!cli->sess.is_edit && !atomic_load(&cli->sess.bg_inflight) &&
+                cli->sess.pcm_len >= cli->sess.bg_dispatched_samples + 16000u * 9u) {
+                double bg_gate = (double)cli->sess.adaptive_floor_db + 7.0;
+                if (bg_gate < -46.0) bg_gate = -46.0;
+                if (bg_gate > -28.0) bg_gate = -28.0;
+                VollyChunkDecision cd = volly_audio_chunker_check(
+                    cli->sess.pcm, cli->sess.pcm_len, cli->sess.bg_dispatched_samples, 16000, bg_gate
+                );
+                if (cd.should_split && cd.split_sample > cli->sess.bg_dispatched_samples &&
+                    !atomic_exchange(&cli->sess.bg_inflight, true)) {
+                    size_t cstart = cli->sess.bg_dispatched_samples;
+                    size_t clen   = cd.split_sample - cstart;
+                    ServerJob *bj = (ServerJob *)calloc(1, sizeof(*bj));
+                    if (bj) {
+                        bj->kind             = JOB_BG_CHUNK;
+                        bj->conn_id          = cli->conn_id;
+                        bj->session_seq      = cli->sess.session_seq;
+                        bj->cleanup_mode     = cli->sess.cleanup_mode;
+                        bj->commands_enabled = cli->sess.commands_enabled;
+                        bj->trailing_space   = cli->sess.trailing_space;
+                        bj->trailing_send    = cli->sess.trailing_send;
+                        bj->chunk_end        = cd.split_sample;
+                        bj->chunk_reason     = cd.reason;
+                        volly_strlcpy(bj->lang, cli->sess.lang, sizeof(bj->lang));
+                        volly_strlcpy(bj->app_profile, cli->sess.app_profile, sizeof(bj->app_profile));
+                        volly_strlcpy(bj->cursor_context, cli->sess.cursor_context, sizeof(bj->cursor_context));
+                        bj->pcm = (float *)malloc(clen * sizeof(float));
+                        if (bj->pcm) {
+                            memcpy(bj->pcm, cli->sess.pcm + cstart, clen * sizeof(float));
+                            bj->pcm_len = clen;
+                            cli->sess.bg_dispatched_samples = cd.split_sample;
+                            job_enqueue(srv, bj);
+                        } else {
+                            job_free(bj);
+                            atomic_store(&cli->sess.bg_inflight, false);
+                        }
+                    } else {
+                        atomic_store(&cli->sess.bg_inflight, false);
+                    }
+                }
+            }
 
             /* Phrase-commit + rolling 6s live preview (mirrors Linux preview_gemma4.c!) */
             const size_t kPhraseMinSamples   = 16000u * 50u / 100u; /* 0.50s */
@@ -1196,8 +1413,10 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
                 fj->submit_armed     = cli->sess.submit_armed || ((hdr.flags & VWP_FLAG_SUBMIT_ARMED) != 0);
                 fj->is_paused        = (hdr.flags & VWP_FLAG_PAUSED) != 0;
                 fj->is_edit          = cli->sess.is_edit;
+                fj->desktop_mic      = cli->sess.desktop_mic;
                 volly_strlcpy(fj->lang, cli->sess.lang, sizeof(fj->lang));
                 volly_strlcpy(fj->app_profile, cli->sess.app_profile, sizeof(fj->app_profile));
+                volly_strlcpy(fj->cursor_context, cli->sess.cursor_context, sizeof(fj->cursor_context));
 
                 /* Transfer ownership of audio & strings directly (ZERO copy!) */
                 fj->pcm              = cli->sess.pcm;
@@ -1209,8 +1428,10 @@ static bool handle_vwp_message(VollyServer *srv, ServerClient *cli, const uint8_
                 fj->edit_selection   = cli->sess.edit_selection;
                 cli->sess.edit_selection = NULL;
 
-                fj->committed_prefix = cli->sess.committed_text;
-                cli->sess.committed_text = NULL;
+                /* Leave cli->sess.committed_text / committed_samples intact so any in-flight
+                 * JOB_BG_CHUNK finishes cleanly BEFORE JOB_FINAL harvests them on the worker!
+                 */
+                fj->committed_prefix = NULL;
 
                 fj->pause_buffer     = cli->sess.pause_buffer;
                 cli->sess.pause_buffer = NULL;

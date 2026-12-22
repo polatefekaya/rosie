@@ -43,11 +43,14 @@ class VollyHudView(
 
     enum class Mode { IDLE, RECORDING, PROCESSING, DONE }
 
+    enum class PillMode { DICTATE, VOICE_EDIT, DESKTOP_MIC }
+
     enum class Action { KEYBOARD, LANG, HISTORY, SETTINGS, BACKSPACE, SEND }
 
     var onPillTap: (() -> Unit)? = null
     var onPillPressDown: (() -> Unit)? = null
     var onPillReleaseUp: (() -> Unit)? = null
+    var onPillModeChanged: ((PillMode) -> Unit)? = null
     var onActionTap: ((Action) -> Unit)? = null
     var onBackspaceDown: (() -> Unit)? = null
     var onBackspaceUp: (() -> Unit)? = null
@@ -60,6 +63,7 @@ class VollyHudView(
 
     // --- State ---
     private var mode: Mode = Mode.IDLE
+    private var pillMode: PillMode = PillMode.DICTATE
     private var editMode: Boolean = false
     private var connected: Boolean = false
     private var activeLang: String = "en"
@@ -69,6 +73,9 @@ class VollyHudView(
     private var statusHint: String = "Tap to speak"
     private var recordStartMs: Long = 0L
     private var doneUntilMs: Long = 0L
+    private var pillDownX: Float = 0f
+    private var pillSwipeHandled: Boolean = false
+    private var pillSwipeSlideX: Float = 0f
 
     @Volatile private var latestMicLevel: Float = 0f
 
@@ -204,8 +211,17 @@ class VollyHudView(
         setMeasuredDimension(w, resolvedHeightPx)
     }
 
+    private fun activeVisualPalette(): String = when {
+        editMode || pillMode == PillMode.VOICE_EDIT -> paletteName
+        pillMode == PillMode.DESKTOP_MIC -> "aurora"
+        else -> paletteName
+    }
+
+    private fun isEditVisual(): Boolean = editMode || pillMode == PillMode.VOICE_EDIT
+
     private fun effectivePaletteKey(): String = when {
-        editMode -> "__edit__"
+        isEditVisual() -> "__edit__"
+        pillMode == PillMode.DESKTOP_MIC -> "aurora"
         paletteName.equals("custom", ignoreCase = true) -> "custom_${VollyPalettes.customRevision}"
         else -> paletteName.lowercase()
     }
@@ -219,8 +235,8 @@ class VollyHudView(
         cachedW = iw
         cachedH = ih
 
-        cachedPal = VollyPalettes.colors(paletteName, editMode)
-        cachedAccent = VollyPalettes.accentColor(paletteName, editMode)
+        cachedPal = VollyPalettes.colors(activeVisualPalette(), isEditVisual())
+        cachedAccent = VollyPalettes.accentColor(activeVisualPalette(), isEditVisual())
 
         // Single sleek bottom row: [3 Left Controls] [ Borderless Pill ] [3 Right Controls]
         // Raised cleanly above Android's bottom gesture handle (~18dp clearance)!
@@ -320,14 +336,32 @@ class VollyHudView(
         }
     }
 
+    private fun idlePromptForMode(): String = when {
+        !connected -> "Connecting…"
+        pillMode == PillMode.DESKTOP_MIC -> "Desktop Mic"
+        isEditVisual() -> "Voice Edit"
+        holdToTalk -> "Hold to speak"
+        else -> "Tap to speak"
+    }
+
+    fun getPillMode(): PillMode = pillMode
+
+    fun setPillMode(newPm: PillMode, slideDir: Int = 0) {
+        if (pillMode == newPm) return
+        pillMode = newPm
+        editMode = (newPm == PillMode.VOICE_EDIT)
+        cachedPalKey = ""
+        statusHint = idlePromptForMode()
+        pillContentAlpha = 0f
+        pillSwipeSlideX = slideDir * 24f * dp
+        startAnim()
+    }
+
     fun setConnectionState(isConnected: Boolean, rttMs: Double, err: String?) {
         connected = isConnected
         statusHint = when {
             !isConnected && !err.isNullOrBlank() -> err
-            !isConnected -> "Connecting…"
-            editMode -> "Voice Edit"
-            holdToTalk -> "Hold to speak"
-            else -> "Tap to speak"
+            else -> idlePromptForMode()
         }
         invalidate()
     }
@@ -379,11 +413,7 @@ class VollyHudView(
                 kineticWords.clear()
                 streamText = ""
                 captionLineCount = 0
-                statusHint = when {
-                    !connected -> "Connecting…"
-                    holdToTalk -> "Hold to speak"
-                    else -> "Tap to speak"
-                }
+                statusHint = idlePromptForMode()
                 startAnim()
             }
         }
@@ -391,16 +421,14 @@ class VollyHudView(
     }
 
     fun setEditReady(hasSelection: Boolean) {
-        if (mode == Mode.IDLE) {
-            if (editMode != hasSelection) {
+        if (mode == Mode.IDLE && pillMode != PillMode.DESKTOP_MIC) {
+            val wantPm = if (hasSelection) PillMode.VOICE_EDIT else PillMode.DICTATE
+            if (pillMode != wantPm || editMode != hasSelection) {
+                pillMode = wantPm
                 editMode = hasSelection
                 cachedPalKey = ""
             }
-            if (connected) {
-                statusHint = if (hasSelection) "Voice Edit"
-                else if (holdToTalk) "Hold to speak"
-                else "Tap to speak"
-            }
+            if (connected) statusHint = idlePromptForMode()
             invalidate()
         }
     }
@@ -596,9 +624,26 @@ class VollyHudView(
                 }
                 if (hitPill(x, y)) {
                     pillPressed = true
+                    pillDownX = x
+                    pillSwipeHandled = false
                     invalidate()
                     if (holdToTalk) onPillPressDown?.invoke()
                     return true
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pillPressed && !pillSwipeHandled && mode == Mode.IDLE && !holdToTalk) {
+                    val dx = x - pillDownX
+                    if (abs(dx) >= 36f * dp) {
+                        pillSwipeHandled = true
+                        val modes = PillMode.entries
+                        val cur = modes.indexOf(pillMode)
+                        val step = if (dx > 0f) 1 else -1
+                        val next = modes[(cur + step + modes.size) % modes.size]
+                        setPillMode(next, slideDir = step)
+                        onPillModeChanged?.invoke(next)
+                        return true
+                    }
                 }
             }
             MotionEvent.ACTION_UP -> {
@@ -614,11 +659,13 @@ class VollyHudView(
                     return true
                 }
                 if (pillPressed) {
+                    val swiped = pillSwipeHandled
                     pillPressed = false
+                    pillSwipeHandled = false
                     invalidate()
                     if (holdToTalk) {
                         onPillReleaseUp?.invoke()
-                    } else if (hitPill(x, y)) {
+                    } else if (!swiped && hitPill(x, y)) {
                         onPillTap?.invoke()
                     }
                     return true
@@ -653,12 +700,7 @@ class VollyHudView(
         if (mode == Mode.DONE && now >= doneUntilMs) {
             mode = Mode.IDLE
             pillContentAlpha = 0f
-            statusHint = when {
-                !connected -> "Connecting…"
-                editMode -> "Voice Edit"
-                holdToTalk -> "Hold to speak"
-                else -> "Tap to speak"
-            }
+            statusHint = idlePromptForMode()
         }
 
         // 1. Sample lock-free mic level & step overdamped springs
@@ -677,6 +719,10 @@ class VollyHudView(
         if (pillContentAlpha < 1f) {
             pillContentAlpha = min(1f, pillContentAlpha + dt * 7.5f)
             if (pillContentAlpha < 0.995f) anyMoving = true
+        }
+        if (abs(pillSwipeSlideX) > 0.25f) {
+            pillSwipeSlideX *= 0.002.pow(dt.toDouble()).toFloat()
+            if (abs(pillSwipeSlideX) <= 0.25f) pillSwipeSlideX = 0f else anyMoving = true
         }
 
         for (i in 0 until barCount) {
@@ -733,8 +779,10 @@ class VollyHudView(
             val phase = animTime * speed
             val wideRx = min(max(dockSpan * 1.12f, w * 0.56f) * (1.0f + 0.10f * smoothVol), w * 0.72f)
             val wideRy = h * (0.94f + 0.10f * smoothVol)
+            val visPal = activeVisualPalette()
+            val visEdit = isEditVisual()
             cairoGlow.drawUnifiedWash(
-                canvas, paletteName, editMode,
+                canvas, visPal, visEdit,
                 ox, oy, wideRx, wideRy,
                 phase, min(0.76f, 0.58f * k),
             )
@@ -743,7 +791,7 @@ class VollyHudView(
             val rimRx = min(max(dockSpan * 0.88f, w * 0.48f), w * 0.62f)
             val rimRy = h * 0.58f
             cairoGlow.drawUnifiedWash(
-                canvas, paletteName, editMode,
+                canvas, visPal, visEdit,
                 ox, oy, rimRx, rimRy,
                 phase * 1.45f + 0.18f, min(0.92f, 0.74f * k),
             )
@@ -824,11 +872,17 @@ class VollyHudView(
         val alpha = (pillContentAlpha * 238f).toInt().coerceIn(0, 255)
         textPaint.typeface = medTypeface
         textPaint.textSize = spPx(14f)
-        textPaint.color = if (connected) Color.argb(alpha, 240, 246, 255) else Color.argb(alpha, 251, 191, 36)
+        textPaint.color = when {
+            !connected -> Color.argb(alpha, 251, 191, 36)
+            pillMode != PillMode.DICTATE -> Color.argb(
+                alpha, Color.red(cachedAccent), Color.green(cachedAccent), Color.blue(cachedAccent),
+            )
+            else -> Color.argb(alpha, 240, 246, 255)
+        }
         textPaint.textAlign = Paint.Align.CENTER
         val fm = textPaint.fontMetrics
         val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(statusHint, r.centerX(), ty, textPaint)
+        canvas.drawText(statusHint, r.centerX() + pillSwipeSlideX, ty, textPaint)
     }
 
     private fun drawDonePill(canvas: Canvas, r: RectF) {

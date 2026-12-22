@@ -21,6 +21,7 @@ typedef struct {
     double target_rms_db;         /* target speech RMS loudness (default -18.0 dBFS) */
     double max_gain_db;           /* cap gain boost so silence isn't amplified (default +18.0 dB) */
     bool   enable_hpf;            /* 80 Hz 2nd-order Butterworth HPF */
+    bool   enable_denoise;        /* lightweight 256-pt STFT Wiener stationary noise suppressor */
     bool   enable_norm;           /* speech-only RMS normalization + soft limiter */
     bool   enable_vad_trim;       /* trim leading/trailing dead air */
     bool   enable_pause_compress; /* compress internal silence > 850 ms -> 350 ms */

@@ -71,6 +71,9 @@ typedef struct {
     void (*get_active_lang)(char *lang_out, size_t cap, void *userdata);
     void (*set_active_lang)(const char *lang, void *userdata);
 
+    /* Optional: deliver remote "Desktop Mic" dictation straight into the desktop's active window! */
+    void (*deliver_to_desktop)(const char *text, bool auto_submit, void *userdata);
+
     /* Optional override for server cert directory (NULL -> default ~/.local/share/volly/server). */
     const char *cert_dir_override;
 

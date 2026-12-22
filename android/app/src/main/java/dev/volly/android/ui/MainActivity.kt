@@ -81,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewVal: TextView
     private lateinit var cmdsVal: TextView
     private lateinit var inputModeVal: TextView
+    private lateinit var autoListenVal: TextView
     private lateinit var hapticsVal: TextView
 
     private val cleanupLabels = arrayOf("Faithful", "Minimal", "Off", "Polished")
@@ -407,6 +408,10 @@ class MainActivity : AppCompatActivity() {
             cfg = cfg.copy(holdToTalk = !cfg.holdToTalk)
             prefs.save(cfg); refreshUi()
         }
+        autoListenVal = addRow(root, "Auto-Listen", "", dp) {
+            cfg = cfg.copy(autoListen = !cfg.autoListen)
+            prefs.save(cfg); refreshUi()
+        }
         hapticsVal = addRow(root, "Haptics", "", dp) {
             cfg = cfg.copy(haptics = !cfg.haptics)
             prefs.save(cfg); refreshUi()
@@ -498,6 +503,9 @@ class MainActivity : AppCompatActivity() {
 
         inputModeVal.text = if (cfg.holdToTalk) "Hold" else "Tap"
         inputModeVal.setTextColor(accent)
+
+        autoListenVal.text = if (cfg.autoListen) "On" else "Off"
+        autoListenVal.setTextColor(if (cfg.autoListen) accent else dim)
 
         hapticsVal.text = if (cfg.haptics) "On" else "Off"
         hapticsVal.setTextColor(if (cfg.haptics) accent else dim)

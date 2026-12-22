@@ -13,6 +13,7 @@
 #include "core/volly_glow.h"
 #include "core/volly_media.h"
 #include "core/volly_server.h"
+#include "deliver.h"
 #include "core/volly_tls.h"
 #include "llm/llm.h"
 #include "physics.h"
@@ -177,6 +178,16 @@ static void hud_srv_set_active_lang(const char *lang, void *userdata) {
     vox_write_atomic(h->paths.active_lang, lang);
 }
 
+static void hud_srv_deliver_to_desktop(const char *text, bool auto_submit, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    bool restore = h ? h->cfg.asr_restore_clipboard : true;
+    if (text && *text) {
+        vox_deliver_paste_wayland(text, restore, auto_submit);
+    } else if (auto_submit) {
+        vox_deliver_send_return();
+    }
+}
+
 static void hud_write_server_status_file(HudApp *h) {
     if (!h || !h->paths.dir) return;
     g_autofree char *st_path = g_build_filename(h->paths.dir, "server_status", NULL);
@@ -255,11 +266,12 @@ static void hud_sync_network_server(HudApp *h) {
     }
 
     VollyServerHooks hooks = {
-        .get_config        = hud_srv_get_config,
-        .get_history_paths = hud_srv_get_hist_paths,
-        .get_active_lang   = hud_srv_get_active_lang,
-        .set_active_lang   = hud_srv_set_active_lang,
-        .userdata          = h,
+        .get_config         = hud_srv_get_config,
+        .get_history_paths  = hud_srv_get_hist_paths,
+        .get_active_lang    = hud_srv_get_active_lang,
+        .set_active_lang    = hud_srv_set_active_lang,
+        .deliver_to_desktop = hud_srv_deliver_to_desktop,
+        .userdata           = h,
     };
     h->net_server = volly_server_start(bind_addr, port, tok, &hooks);
     if (h->net_server) {

@@ -222,6 +222,8 @@ class VollyClient(
         config: VollyConfigData,
         appProfile: String,
         editSelection: String? = null,
+        cursorContext: String? = null,
+        desktopMic: Boolean = false,
         submitArmed: Boolean = false,
     ): Int {
         val socket: WebSocket
@@ -253,6 +255,8 @@ class VollyClient(
                 lang = config.lang,
                 appProfile = appProfile,
                 editSelection = editSelection,
+                cursorContext = cursorContext,
+                desktopMic = desktopMic,
                 submitArmed = submitArmed,
                 trailingSpace = config.trailingSpace,
                 trailingSend = config.trailingSend,

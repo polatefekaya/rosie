@@ -677,16 +677,18 @@ static bool test_core_vwp_and_codecs(void) {
     VwpStartMsg sm_in = {
         .codec = VWP_CODEC_OPUS, .cleanup_mode = VOLLY_CLEANUP_POLISHED,
         .preview_enabled = 1, .commands_enabled = 1, .sample_rate = 16000,
-        .lang = "tr", .app_profile = "chat", .edit_selection = "eski metin"
+        .lang = "tr", .app_profile = "chat", .edit_selection = "eski metin",
+        .cursor_context = "I am here, I guess."
     };
-    ASSERT_TRUE(vwp_encode_start(&buf, 42, VWP_FLAG_EDIT | VWP_FLAG_TRAILING_SEND, &sm_in));
+    ASSERT_TRUE(vwp_encode_start(&buf, 42, VWP_FLAG_EDIT | VWP_FLAG_TRAILING_SEND | VWP_FLAG_DESKTOP_MIC, &sm_in));
     ASSERT_TRUE(vwp_decode_header(buf.data, buf.len, &hdr));
-    ASSERT_EQ_INT(hdr.flags, VWP_FLAG_EDIT | VWP_FLAG_TRAILING_SEND);
+    ASSERT_EQ_INT(hdr.flags, VWP_FLAG_EDIT | VWP_FLAG_TRAILING_SEND | VWP_FLAG_DESKTOP_MIC);
     VwpStartMsg sm_out;
     ASSERT_TRUE(vwp_decode_start(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &sm_out));
     ASSERT_EQ_INT(sm_out.codec, VWP_CODEC_OPUS);
     ASSERT_STR_EQ(sm_out.lang, "tr");
     ASSERT_STR_EQ(sm_out.edit_selection, "eski metin");
+    ASSERT_STR_EQ(sm_out.cursor_context, "I am here, I guess.");
     vwp_start_clear(&sm_out);
 
     VwpPreviewWord pw[2] = { { .loudness = 40, .text = "hello" }, { .loudness = 230, .text = "VOLLY" } };
@@ -701,7 +703,7 @@ static bool test_core_vwp_and_codecs(void) {
     vwp_preview_clear(&pm);
 
     VwpFinalMsg fm_in = {
-        .action = VOLLY_PIPE_DELIVER, .auto_submit = true,
+        .action = VOLLY_PIPE_DELIVER, .auto_submit = true, .desktop_delivered = true,
         .history_tag = "chat", .next_lang = "",
         .final_text = "Ship it now.", .paste_text = "Ship it now. "
     };
@@ -710,6 +712,7 @@ static bool test_core_vwp_and_codecs(void) {
     VwpFinalMsg fm_out;
     ASSERT_TRUE(vwp_decode_final(hdr.flags, buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &fm_out));
     ASSERT_TRUE(fm_out.auto_submit);
+    ASSERT_TRUE(fm_out.desktop_delivered);
     ASSERT_STR_EQ(fm_out.final_text, "Ship it now.");
     ASSERT_STR_EQ(fm_out.paste_text, "Ship it now. ");
     vwp_final_clear(&fm_out);
