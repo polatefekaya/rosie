@@ -204,7 +204,11 @@ class VollyHudView(
         setMeasuredDimension(w, resolvedHeightPx)
     }
 
-    private fun effectivePaletteKey(): String = if (editMode) "__edit__" else paletteName.lowercase()
+    private fun effectivePaletteKey(): String = when {
+        editMode -> "__edit__"
+        paletteName.equals("custom", ignoreCase = true) -> "custom_${VollyPalettes.customRevision}"
+        else -> paletteName.lowercase()
+    }
 
     private fun ensureLayoutAndShaders(w: Float, h: Float) {
         val pk = effectivePaletteKey()
@@ -219,10 +223,10 @@ class VollyHudView(
         cachedAccent = VollyPalettes.accentColor(paletteName, editMode)
 
         // Single sleek bottom row: [3 Left Controls] [ Borderless Pill ] [3 Right Controls]
-        // Pill sits low near the bottom bezel right in the heart of the vibrant Cairo glow!
+        // Raised cleanly above Android's bottom gesture handle (~18dp clearance)!
         val compact = w < 440f * dp
         val pillH = 44f * dp
-        val pillCy = h - 30f * dp
+        val pillCy = h - 40f * dp
         val cellW = if (compact) max(30f * dp, (w - 178f * dp) / 6.4f) else min(46f * dp, (w - 280f * dp) / 6.5f)
         val sideGap = if (compact) 4f * dp else 12f * dp
         val maxPillW = w - (cellW * 6f + sideGap * 2f + 16f * dp)
@@ -531,6 +535,7 @@ class VollyHudView(
             var x = (w - lineW) * 0.5f
             val y = firstBaseline + li * lineStep
             for (kw in line) {
+                val prevY = kw.targetY
                 kw.visible = true
                 kw.targetX = x
                 kw.targetY = y
@@ -538,6 +543,9 @@ class VollyHudView(
                     kw.xPos.snap(x)
                     kw.yPos.snap(y)
                     kw.posInit = true
+                } else if (abs(y - prevY) > 10f * dp) {
+                    // Word wrapped to a different line: snap X so it never glides diagonally over other words!
+                    kw.xPos.snap(x)
                 }
                 x += kw.measuredW + spaceW
             }

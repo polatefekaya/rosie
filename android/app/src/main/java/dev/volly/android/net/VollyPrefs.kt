@@ -21,8 +21,11 @@ data class VollyConfigData(
     val trailingSpace: Boolean = true,
     val holdToTalk: Boolean = false,
     val haptics: Boolean = true,
-    val palette: String = "gemini", // "gemini" | "aurora" | "sunset" | "crimson"
+    val palette: String = "gemini", // "gemini" | "aurora" | "sunset" | "crimson" | "custom"
     val glowIntensity: Float = 1.15f,
+    val customColor0: Int = 0xFF3D85FF.toInt(),
+    val customColor1: Int = 0xFF995CFF.toInt(),
+    val customColor2: Int = 0xFF14E0D6.toInt(),
 ) {
     val isConfigured: Boolean
         get() = host.isNotBlank() && port in 1..65535 && token.isNotBlank()
@@ -106,6 +109,9 @@ class VollyPrefs(context: Context) {
         haptics = sp.getBoolean("haptics", true),
         palette = sp.getString("palette", "gemini") ?: "gemini",
         glowIntensity = sp.getFloat("glow_intensity", 1.15f),
+        customColor0 = sp.getInt("custom_c0", 0xFF3D85FF.toInt()),
+        customColor1 = sp.getInt("custom_c1", 0xFF995CFF.toInt()),
+        customColor2 = sp.getInt("custom_c2", 0xFF14E0D6.toInt()),
     )
 
     fun save(cfg: VollyConfigData) {
@@ -125,6 +131,9 @@ class VollyPrefs(context: Context) {
             .putBoolean("haptics", cfg.haptics)
             .putString("palette", cfg.palette)
             .putFloat("glow_intensity", cfg.glowIntensity)
+            .putInt("custom_c0", cfg.customColor0)
+            .putInt("custom_c1", cfg.customColor1)
+            .putInt("custom_c2", cfg.customColor2)
             .apply()
     }
 

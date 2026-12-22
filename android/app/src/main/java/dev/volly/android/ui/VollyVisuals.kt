@@ -21,15 +21,35 @@ import kotlin.math.min
  * animated exclusively via `Shader.setLocalMatrix()` -> ZERO heap allocations per frame at 120 Hz!
  */
 object VollyPalettes {
-    val NAMES = arrayOf("gemini", "aurora", "sunset", "crimson")
-    val LABELS = arrayOf("Gemini", "Aurora", "Sunset", "Crimson")
+    val NAMES = arrayOf("gemini", "aurora", "sunset", "crimson", "custom")
+    val LABELS = arrayOf("Gemini", "Aurora", "Sunset", "Crimson", "Custom")
+
+    @Volatile
+    private var customColors: IntArray = intArrayOf(
+        Color.rgb(61, 133, 255),
+        Color.rgb(153, 92, 255),
+        Color.rgb(20, 224, 214),
+    )
+
+    @Volatile
+    var customRevision: Int = 0
+        private set
+
+    fun setCustomColors(c0: Int, c1: Int, c2: Int) {
+        if (customColors[0] != c0 || customColors[1] != c1 || customColors[2] != c2) {
+            customColors = intArrayOf(c0 or 0xFF000000.toInt(), c1 or 0xFF000000.toInt(), c2 or 0xFF000000.toInt())
+            customRevision++
+        }
+    }
+
+    fun getCustomColors(): IntArray = customColors.copyOf()
 
     fun labelFor(name: String): String {
         val idx = NAMES.indexOf(name.lowercase())
         return if (idx >= 0) LABELS[idx] else "Gemini"
     }
 
-    /** Exact RGB triples from Linux `src/render.c`. */
+    /** Exact RGB triples from Linux `src/render.c` (plus live user custom colors). */
     fun colors(name: String, editMode: Boolean = false): IntArray {
         if (editMode) {
             return intArrayOf(
@@ -39,6 +59,7 @@ object VollyPalettes {
             )
         }
         return when (name.lowercase()) {
+            "custom" -> customColors.copyOf()
             "aurora" -> intArrayOf(
                 Color.rgb(20, 230, 168),  // emerald
                 Color.rgb(36, 184, 255),  // sky cyan
@@ -106,7 +127,11 @@ class VollyCairoGlow {
     private var cachedKey: String = ""
 
     private fun ensureInitialized(paletteName: String, editMode: Boolean) {
-        val key = if (editMode) "__edit__" else paletteName.lowercase()
+        val key = when {
+            editMode -> "__edit__"
+            paletteName.equals("custom", ignoreCase = true) -> "custom_${VollyPalettes.customRevision}"
+            else -> paletteName.lowercase()
+        }
         if (key == cachedKey && composedShader != null) return
         cachedKey = key
 

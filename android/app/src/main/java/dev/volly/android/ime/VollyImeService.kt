@@ -23,6 +23,7 @@ import dev.volly.android.net.VollyConfigData
 import dev.volly.android.net.VollyPrefs
 import dev.volly.android.net.VwpProtocol
 import dev.volly.android.ui.MainActivity
+import dev.volly.android.ui.VollyPalettes
 
 /**
  * Volly Pure Voice Input Panel (InputMethodService) — ZERO QWERTY clutter, ZERO borders.
@@ -126,6 +127,7 @@ class VollyImeService : InputMethodService() {
         super.onCreate()
         prefs = VollyPrefs(this)
         cfg = prefs.load()
+        VollyPalettes.setCustomColors(cfg.customColor0, cfg.customColor1, cfg.customColor2)
         client = VollyClient("volly-android", clientListener)
         if (cfg.isConfigured) client?.connect(cfg)
     }
@@ -147,7 +149,7 @@ class VollyImeService : InputMethodService() {
 
         val dp = resources.displayMetrics.density
         val isLandscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        val totalHeightPx = ((if (isLandscape) 154f else 168f) * dp).toInt()
+        val totalHeightPx = ((if (isLandscape) 168f else 182f) * dp).toInt()
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -224,6 +226,7 @@ class VollyImeService : InputMethodService() {
         val hostChanged = latest.host != cfg.host || latest.port != cfg.port ||
             latest.token != cfg.token || latest.certPin != cfg.certPin
         cfg = latest
+        VollyPalettes.setCustomColors(cfg.customColor0, cfg.customColor1, cfg.customColor2)
         activeAppProfile = classifyAppProfile(info)
         hudView?.holdToTalk = cfg.holdToTalk
         hudView?.setLanguage(cfg.lang)

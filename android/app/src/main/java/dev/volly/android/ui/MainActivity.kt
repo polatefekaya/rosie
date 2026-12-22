@@ -19,6 +19,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
@@ -61,13 +62,14 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var glowBackdrop: LiveCairoBackdropView
     private lateinit var previewPill: LivePillPreviewView
+    private lateinit var customEditor: CustomThemeEditorView
     private lateinit var statusText: TextView
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
     private lateinit var destRow: LinearLayout
     private lateinit var connectBtn: TextView
     private var showManualServer = false
-    private val themeChips = ArrayList<TextView>(4)
+    private val themeChips = ArrayList<TextView>(5)
 
     private lateinit var glowVal: TextView
     private lateinit var kbEnableVal: TextView
@@ -106,6 +108,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = VollyPrefs(this)
         cfg = prefs.load()
+        VollyPalettes.setCustomColors(cfg.customColor0, cfg.customColor1, cfg.customColor2)
 
         setContentView(buildUi())
         handleIncomingIntent(intent)
@@ -121,6 +124,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         cfg = prefs.load()
+        VollyPalettes.setCustomColors(cfg.customColor0, cfg.customColor1, cfg.customColor2)
         refreshUi()
         glowBackdrop.setActive(true)
         previewPill.setActive(true)
@@ -223,14 +227,14 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(previewPill)
 
-        // 3. Borderless Horizontal Theme Picker (Gemini · Aurora · Sunset · Crimson)
+        // 3. Borderless Horizontal Theme Picker (Gemini · Aurora · Sunset · Crimson · Custom)
         val themeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = (26f * dp).toInt() }
+            ).apply { bottomMargin = (14f * dp).toInt() }
         }
         themeChips.clear()
         for (i in VollyPalettes.NAMES.indices) {
@@ -239,15 +243,15 @@ class MainActivity : AppCompatActivity() {
             val chip = TextView(this).apply {
                 text = label
                 gravity = Gravity.CENTER
-                textSize = 13.5f
+                textSize = 13f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding((14f * dp).toInt(), (8f * dp).toInt(), (14f * dp).toInt(), (8f * dp).toInt())
+                setPadding((11f * dp).toInt(), (7f * dp).toInt(), (11f * dp).toInt(), (7f * dp).toInt())
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply {
-                    marginStart = (4f * dp).toInt()
-                    marginEnd = (4f * dp).toInt()
+                    marginStart = (2f * dp).toInt()
+                    marginEnd = (2f * dp).toInt()
                 }
                 setOnClickListener {
                     cfg = cfg.copy(palette = name)
@@ -259,6 +263,27 @@ class MainActivity : AppCompatActivity() {
             themeRow.addView(chip)
         }
         root.addView(themeRow)
+
+        // 3b. Real-time Borderless 3-Color Custom Theme Editor (shown only when Custom is selected!)
+        customEditor = CustomThemeEditorView(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (92f * dp).toInt(),
+            ).apply { bottomMargin = (16f * dp).toInt() }
+            setColors(cfg.customColor0, cfg.customColor1, cfg.customColor2)
+            onColorsChanged = { c0, c1, c2, commit ->
+                VollyPalettes.setCustomColors(c0, c1, c2)
+                cfg = cfg.copy(customColor0 = c0, customColor1 = c1, customColor2 = c2)
+                glowBackdrop.setTheme("custom", cfg.glowIntensity)
+                previewPill.setTheme("custom")
+                if (commit) {
+                    prefs.save(cfg)
+                    refreshUi()
+                }
+            }
+        }
+        root.addView(customEditor)
 
         // 4. Compact Borderless Pairing Pills (Scan QR · Paste Link)
         val pairRow = LinearLayout(this).apply {
@@ -412,6 +437,9 @@ class MainActivity : AppCompatActivity() {
 
         glowBackdrop.setTheme(cfg.palette, cfg.glowIntensity)
         previewPill.setTheme(cfg.palette)
+        val isCustom = cfg.palette.equals("custom", ignoreCase = true)
+        customEditor.visibility = if (isCustom) View.VISIBLE else View.GONE
+        if (isCustom) customEditor.setColors(cfg.customColor0, cfg.customColor1, cfg.customColor2)
 
         val accent = VollyPalettes.accentColor(cfg.palette)
         val dim = Color.argb(150, 170, 186, 210)
@@ -619,17 +647,16 @@ class MainActivity : AppCompatActivity() {
         }
         private var palette = "gemini"
         private var cachedPal = ""
+        private var cachedRev = -1
         private var cachedW = 0
         private var active = true
         private var animTime = 0f
         private var lastMs = 0L
 
         fun setTheme(pal: String) {
-            if (palette != pal) {
-                palette = pal
-                cachedPal = ""
-                invalidate()
-            }
+            palette = pal
+            cachedPal = ""
+            invalidate()
         }
 
         fun setActive(a: Boolean) {
@@ -645,8 +672,10 @@ class MainActivity : AppCompatActivity() {
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
-            if (cachedPal != palette || cachedW != width) {
+            val rev = VollyPalettes.customRevision
+            if (cachedPal != palette || cachedRev != rev || cachedW != width) {
                 cachedPal = palette
+                cachedRev = rev
                 cachedW = width
                 rect.set(0f, 0f, w, h)
                 barPaint.shader = LinearGradient(
@@ -675,6 +704,143 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (active) postInvalidateOnAnimation()
+        }
+    }
+
+    /**
+     * Borderless real-time 3-color Cairo spectrum editor:
+     *  - Top: 3 soft glowing circular color stops (tap any stop to select)
+     *  - Bottom: smooth rounded full-spectrum Hue bar (drag live to paint the Cairo glow!)
+     */
+    private class CustomThemeEditorView(context: Context) : View(context) {
+        var onColorsChanged: ((Int, Int, Int, Boolean) -> Unit)? = null
+
+        private val dp = resources.displayMetrics.density
+        private val colors = intArrayOf(
+            Color.rgb(61, 133, 255),
+            Color.rgb(153, 92, 255),
+            Color.rgb(20, 224, 214),
+        )
+        private var selectedIdx = 0
+        private var draggingBar = false
+        private val hsvTmp = FloatArray(3)
+
+        private val barRect = RectF()
+        private val swatchPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.0f * dp
+            color = Color.argb(235, 248, 251, 255)
+        }
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var cachedBarW = 0
+
+        fun setColors(c0: Int, c1: Int, c2: Int) {
+            colors[0] = c0 or 0xFF000000.toInt()
+            colors[1] = c1 or 0xFF000000.toInt()
+            colors[2] = c2 or 0xFF000000.toInt()
+            invalidate()
+        }
+
+        private fun swatchCenterX(i: Int, w: Float): Float {
+            val spacing = 54f * dp
+            return w * 0.5f + (i - 1) * spacing
+        }
+
+        private fun applyHueAtX(x: Float, commit: Boolean) {
+            val u = ((x - barRect.left) / max(1f, barRect.width())).coerceIn(0f, 1f)
+            hsvTmp[0] = u * 359.5f
+            hsvTmp[1] = 0.84f
+            hsvTmp[2] = 0.98f
+            colors[selectedIdx] = Color.HSVToColor(hsvTmp)
+            invalidate()
+            onColorsChanged?.invoke(colors[0], colors[1], colors[2], commit)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val x = event.x
+            val y = event.y
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    if (y >= barRect.top - 14f * dp) {
+                        draggingBar = true
+                        applyHueAtX(x, commit = false)
+                        return true
+                    }
+                    // Check 3 circular color swatches
+                    val cy = 24f * dp
+                    for (i in 0..2) {
+                        val dx = x - swatchCenterX(i, width.toFloat())
+                        val dy = y - cy
+                        if (dx * dx + dy * dy <= (24f * dp) * (24f * dp)) {
+                            selectedIdx = i
+                            invalidate()
+                            return true
+                        }
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (draggingBar) {
+                        applyHueAtX(x, commit = false)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    if (draggingBar) {
+                        draggingBar = false
+                        applyHueAtX(x, commit = true)
+                        return true
+                    }
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            val barH = 16f * dp
+            val barPad = 14f * dp
+            barRect.set(barPad, h - barH - 12f * dp, w - barPad, h - 12f * dp)
+
+            if (cachedBarW != width) {
+                cachedBarW = width
+                val rainbow = IntArray(7) { i -> Color.HSVToColor(floatArrayOf(i * 60f, 0.84f, 0.98f)) }
+                barPaint.shader = LinearGradient(
+                    barRect.left, 0f, barRect.right, 0f,
+                    rainbow, null, Shader.TileMode.CLAMP,
+                )
+            }
+
+            // 1. Draw 3 glowing color stops
+            val cy = 24f * dp
+            for (i in 0..2) {
+                val cx = swatchCenterX(i, w)
+                val sel = (i == selectedIdx)
+                val r = if (sel) 15f * dp else 12f * dp
+                swatchPaint.color = Color.argb(if (sel) 70 else 36, Color.red(colors[i]), Color.green(colors[i]), Color.blue(colors[i]))
+                canvas.drawCircle(cx, cy, r + 6f * dp, swatchPaint)
+                swatchPaint.color = colors[i]
+                canvas.drawCircle(cx, cy, r, swatchPaint)
+                if (sel) {
+                    canvas.drawCircle(cx, cy, r + 3f * dp, ringPaint)
+                }
+            }
+
+            // 2. Smooth borderless Hue spectrum bar + glowing thumb
+            canvas.drawRoundRect(barRect, barH * 0.5f, barH * 0.5f, barPaint)
+            Color.colorToHSV(colors[selectedIdx], hsvTmp)
+            val thumbX = barRect.left + (hsvTmp[0] / 360f).coerceIn(0f, 1f) * barRect.width()
+            val thumbY = barRect.centerY()
+            thumbPaint.color = Color.argb(235, 10, 14, 21)
+            canvas.drawCircle(thumbX, thumbY, 11.5f * dp, thumbPaint)
+            thumbPaint.color = colors[selectedIdx]
+            canvas.drawCircle(thumbX, thumbY, 8.2f * dp, thumbPaint)
         }
     }
 }
