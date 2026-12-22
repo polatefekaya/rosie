@@ -1,0 +1,82 @@
+name: Volly CI & Windows Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  linux-core-tests:
+    name: Linux C17 Core & HUD Tests (ASan+UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux C17 build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libcairo2-dev libpango1.0-dev libglib2.0-dev
+      - name: Run pure-C17 core + HUD unit tests under ASan+UBSan
+        run: make test
+
+  windows-vulkan-build:
+    name: Windows x64 Portable Bundle (Vulkan llama.cpp + libmtmd)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan SDK (headers & loader for ggml-vulkan)
+        shell: pwsh
+        run: |
+          $url = "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe"
+          Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\vulkan-sdk.exe"
+          Start-Process -FilePath "$env:TEMP\vulkan-sdk.exe" -ArgumentList "--accept-licenses --default-answer --confirm-command install" -Wait
+          $vk = (Get-ChildItem "C:\VulkanSDK" | Sort-Object Name -Descending | Select-Object -First 1).FullName
+          echo "VULKAN_SDK=$vk" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build llama.cpp + libmtmd (Vulkan GPU + CPU fallback)
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$env:RUNNER_TEMP\llama.cpp"
+          cmake -S "$env:RUNNER_TEMP\llama.cpp" -B "$env:RUNNER_TEMP\llama-build" `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_VULKAN=ON `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=OFF `
+            -DLLAMA_BUILD_TOOLS=ON `
+            -DCMAKE_INSTALL_PREFIX="$env:RUNNER_TEMP\llama-install"
+          cmake --build "$env:RUNNER_TEMP\llama-build" --config Release --target llama mtmd --parallel
+          cmake --install "$env:RUNNER_TEMP\llama-build" --config Release --prefix "$env:RUNNER_TEMP\llama-install"
+
+      - name: Build Volly for Windows (volly.exe + volly_core_tests.exe)
+        shell: pwsh
+        run: |
+          .\scripts\build-windows.ps1 -LlamaDir "$env:RUNNER_TEMP\llama-install" -BuildType Release
+
+      - name: Package self-contained portable volly-windows-x64.zip
+        shell: pwsh
+        run: |
+          $dist = "$env:RUNNER_TEMP\volly-windows-x64"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item "build-win\Release\volly.exe" "$dist\"
+          Copy-Item "$env:RUNNER_TEMP\llama-install\bin\*.dll" "$dist\" -ErrorAction SilentlyContinue
+          Copy-Item "$env:RUNNER_TEMP\llama-build\bin\Release\*.dll" "$dist\" -ErrorAction SilentlyContinue
+          Copy-Item "scripts\install-windows.ps1" "$dist\install.ps1"
+          Copy-Item "README.md" "$dist\" -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$dist\*" -DestinationPath "volly-windows-x64.zip" -Force
+
+      - name: Upload Windows portable bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: volly-windows-x64
+          path: volly-windows-x64.zip
+
+      - name: Attach bundle to GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: volly-windows-x64.zip

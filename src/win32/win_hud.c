@@ -4,8 +4,9 @@
  * + UpdateLayeredWindow() over a 32-bit premultiplied BGRA DIBSection:
  *  - Reuses Volly's portable pure-C17 `volly_glow_render_bgra()` (320x80 -> bilinear upscale).
  *  - Reuses Volly's `volly_physics.c` overdamped spring motion (60 FPS smooth entrance/exit).
- *  - Renders dark borderless pill, recording timer, live waveform bars, feathered processing
- *    ribbon, floating live preview text with shadow, and language-switch badge.
+ *  - True anti-aliased alpha text compositing (scratch luminance mask -> zero jagged fringes).
+ *  - Floating borderless live preview text with soft blurry drop shadow (NO card/box behind text).
+ *  - Single feathered gradient processing ribbon with centered stage label.
  *  - Zero GTK, zero Electron, zero external DLLs!
  */
 #define WIN32_LEAN_AND_MEAN
@@ -14,6 +15,7 @@
 
 #include "core/volly_base.h"
 #include "core/volly_physics.h"
+#include "core/volly_voice_cmd.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -34,6 +36,15 @@ struct VollyWinHud {
     HBITMAP         dib;
     HBITMAP         old_bmp;
     uint8_t        *pixels; /* W * H * 4 premultiplied BGRA */
+
+    /* Dedicated monochrome-on-black scratch DIB for smooth true-alpha text + soft drop shadow. */
+    HDC             txt_dc;
+    HBITMAP         txt_dib;
+    HBITMAP         txt_old;
+    uint8_t        *txt_px;
+    int             txt_w;
+    int             txt_h;
+
     int             surf_w;
     int             surf_h;
     int             win_x;
@@ -114,6 +125,12 @@ static void resolve_palette(const VollyConfig *cfg, const char *lang_code, Volly
             out[2] = (VollyGlowRgb){ 0.56, 0.32, 0.98 };
             return;
         }
+        if (volly_str_ieq(theme_name, "crimson")) {
+            out[0] = (VollyGlowRgb){ 0.91, 0.12, 0.20 };
+            out[1] = (VollyGlowRgb){ 1.00, 0.30, 0.35 };
+            out[2] = (VollyGlowRgb){ 1.00, 0.52, 0.56 };
+            return;
+        }
     }
 
     if (cfg->palette == VOLLY_PAL_AURORA) {
@@ -131,7 +148,6 @@ static void resolve_palette(const VollyConfig *cfg, const char *lang_code, Volly
     }
 }
 
-/* Blend a premultiplied BGRA pixel over dst using Porter-Duff SRC_OVER. */
 static inline void blend_premul(uint8_t *dst, uint8_t sb, uint8_t sg, uint8_t sr, uint8_t sa) {
     uint32_t inv = 255U - (uint32_t)sa;
     dst[0] = (uint8_t)(sb + ((uint32_t)dst[0] * inv + 127U) / 255U);
@@ -140,7 +156,6 @@ static inline void blend_premul(uint8_t *dst, uint8_t sb, uint8_t sg, uint8_t sr
     dst[3] = (uint8_t)(sa + ((uint32_t)dst[3] * inv + 127U) / 255U);
 }
 
-/* Fill a smooth anti-aliased rounded rectangle into premultiplied BGRA buffer. */
 static void draw_rounded_rect(
     uint8_t *buf, int w, int h,
     float x0, float y0, float rw, float rh, float radius,
@@ -180,7 +195,54 @@ static void draw_rounded_rect(
     }
 }
 
-/* Bilinear upscale our 320x80 portable `volly_glow_render_bgra` buffer onto the layered DIB. */
+/* Draw Volly's single feathered flowing processing ribbon (fades cleanly to 0% on left/right edges). */
+static void draw_feathered_ribbon(
+    VollyWinHud *h, float x0, float y0, float rw, float rh, float alpha
+) {
+    if (alpha <= 0.002f || rw <= 4.0f || rh <= 2.0f) return;
+    int ix0 = (int)floorf(x0); if (ix0 < 0) ix0 = 0;
+    int iy0 = (int)floorf(y0); if (iy0 < 0) iy0 = 0;
+    int ix1 = (int)ceilf(x0 + rw); if (ix1 > h->surf_w) ix1 = h->surf_w;
+    int iy1 = (int)ceilf(y0 + rh); if (iy1 > h->surf_h) iy1 = h->surf_h;
+
+    float cy = y0 + rh * 0.5f;
+    float hy = rh * 0.5f;
+
+    for (int y = iy0; y < iy1; y++) {
+        float ny = ((float)y + 0.5f - cy) / hy;
+        uint8_t *row = h->pixels + (size_t)y * (size_t)h->surf_w * 4U;
+        for (int x = ix0; x < ix1; x++) {
+            float u = ((float)x + 0.5f - x0) / rw; /* 0..1 across pill */
+            /* Smooth left/right edge feathering into pill background */
+            float edge = sinf(u * 3.14159265f);
+            edge = edge * edge;
+            /* Flowing wave displacement */
+            float wave = 0.28f * sinf(u * 8.5f - (float)h->anim_time * 4.2f)
+                       + 0.14f * cosf(u * 14.0f + (float)h->anim_time * 2.6f);
+            float dist = fabsf(ny - wave);
+            float band = expf(-dist * dist * 5.2f);
+            float a = band * edge * alpha;
+            if (a <= 0.003f) continue;
+
+            /* Smooth 3-color palette sweep along the flowing wave */
+            float cpos = fmodf(u + (float)h->anim_time * 0.22f, 1.0f);
+            if (cpos < 0.0f) cpos += 1.0f;
+            VollyGlowRgb c0 = (cpos < 0.5f) ? h->palette[0] : h->palette[1];
+            VollyGlowRgb c1 = (cpos < 0.5f) ? h->palette[1] : h->palette[2];
+            float lt = (cpos < 0.5f) ? (cpos * 2.0f) : ((cpos - 0.5f) * 2.0f);
+            float r = (float)(c0.r + (c1.r - c0.r) * lt) * 255.0f;
+            float g = (float)(c0.g + (c1.g - c0.g) * lt) * 255.0f;
+            float b = (float)(c0.b + (c1.b - c0.b) * lt) * 255.0f;
+
+            uint8_t sa = (uint8_t)(a * 255.0f + 0.5f);
+            uint8_t sr = (uint8_t)(r * a + 0.5f);
+            uint8_t sg = (uint8_t)(g * a + 0.5f);
+            uint8_t sb = (uint8_t)(b * a + 0.5f);
+            blend_premul(row + (size_t)x * 4U, sb, sg, sr, sa);
+        }
+    }
+}
+
 static void blit_glow_bilinear(VollyWinHud *h) {
     const int sw = HUD_GLOW_W, sh = HUD_GLOW_H;
     const int dw = h->surf_w,  dh = h->surf_h;
@@ -226,77 +288,97 @@ static void blit_glow_bilinear(VollyWinHud *h) {
     }
 }
 
-/* Draw crisp UTF-8 text into our premultiplied BGRA DIB using GDI ClearType-free antialiased font. */
-static void draw_text_utf8(
+/* Smooth true-alpha text renderer: draws white glyphs onto a black scratch DIB, uses the
+ * antialiased luminance channel as exact alpha, and optionally paints a soft blurry shadow halo
+ * behind the glyphs (zero rectangular box behind live preview text!).
+ */
+static void draw_text_smooth(
     VollyWinHud *h, const char *utf8,
-    int x, int y, int w, int ht,
-    int pt_size, int weight, COLORREF rgb, UINT align_flags
+    int dst_x, int dst_y, int w, int ht,
+    int pt_size, int weight, uint8_t tr, uint8_t tg, uint8_t tb,
+    float alpha, UINT align_flags, bool soft_shadow
 ) {
-    if (!utf8 || !*utf8) return;
+    if (!utf8 || !*utf8 || alpha <= 0.01f || !h->txt_px) return;
+    if (w > h->txt_w)  w  = h->txt_w;
+    if (ht > h->txt_h) ht = h->txt_h;
+
     int wn = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
     if (wn <= 1) return;
     wchar_t *wbuf = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
     if (!wbuf) return;
     MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, wn);
 
+    /* Clear scratch rect to pure black. */
+    for (int py = 0; py < ht; py++) {
+        memset(h->txt_px + (size_t)py * (size_t)h->txt_w * 4U, 0, (size_t)w * 4U);
+    }
+
     HFONT font = CreateFontW(
         -pt_size, 0, 0, 0, weight, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
     );
-    HFONT old_font = (HFONT)SelectObject(h->mem_dc, font);
-    SetBkMode(h->mem_dc, TRANSPARENT);
-    SetTextColor(h->mem_dc, rgb);
+    HFONT old_font = (HFONT)SelectObject(h->txt_dc, font);
+    SetBkMode(h->txt_dc, TRANSPARENT);
+    SetTextColor(h->txt_dc, RGB(255, 255, 255));
 
-    /* GDI zeroes alpha bytes on drawn text pixels — stamp alpha from luminance cleanly inside rect. */
-    RECT rc = { x, y, x + w, y + ht };
-    int x0 = (x < 0) ? 0 : x;
-    int y0 = (y < 0) ? 0 : y;
-    int x1 = (x + w > h->surf_w) ? h->surf_w : (x + w);
-    int y1 = (y + ht > h->surf_h) ? h->surf_h : (y + ht);
+    RECT rc = { 0, 0, w, ht };
+    DrawTextW(h->txt_dc, wbuf, -1, &rc, align_flags | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(h->txt_dc, old_font);
+    DeleteObject(font);
+    free(wbuf);
 
-    /* Mark existing alpha with LSB=0, let GDI overwrite touched pixels (alpha->0), then restore full alpha! */
-    for (int py = y0; py < y1; py++) {
-        uint8_t *row = h->pixels + (size_t)py * (size_t)h->surf_w * 4U;
-        for (int px = x0; px < x1; px++) {
-            if (row[px * 4 + 3] == 0) row[px * 4 + 3] = 1;
-        }
-    }
-
-    DrawTextW(h->mem_dc, wbuf, -1, &rc, align_flags | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-    for (int py = y0; py < y1; py++) {
-        uint8_t *row = h->pixels + (size_t)py * (size_t)h->surf_w * 4U;
-        for (int px = x0; px < x1; px++) {
-            uint8_t *p = row + (size_t)px * 4U;
-            if (p[3] == 0) {
-                p[3] = 245; /* GDI-drawn glyph pixel */
-            } else if (p[3] == 1) {
-                p[3] = 0;   /* untouched transparent pixel */
+    /* Optional soft blurry dark halo directly behind the glyphs (readable over any wallpaper!). */
+    if (soft_shadow) {
+        static const int kOff[8][2] = {
+            {-2, 1}, {2, 1}, {0, -1}, {0, 3}, {-4, 2}, {4, 2}, {0, 5}, {0, 0}
+        };
+        static const float kW[8] = { 0.24f, 0.24f, 0.22f, 0.26f, 0.14f, 0.14f, 0.16f, 0.38f };
+        for (int py = 0; py < ht; py++) {
+            const uint8_t *srow = h->txt_px + (size_t)py * (size_t)h->txt_w * 4U;
+            for (int px = 0; px < w; px++) {
+                uint8_t cov = srow[px * 4 + 1]; /* green channel luminance */
+                if (cov < 8) continue;
+                float fcov = (float)cov / 255.0f;
+                for (int k = 0; k < 8; k++) {
+                    int tx = dst_x + px + kOff[k][0];
+                    int ty = dst_y + py + kOff[k][1];
+                    if (tx < 0 || ty < 0 || tx >= h->surf_w || ty >= h->surf_h) continue;
+                    float sa = fcov * kW[k] * alpha;
+                    uint8_t a8 = (uint8_t)(sa * 255.0f + 0.5f);
+                    blend_premul(h->pixels + ((size_t)ty * (size_t)h->surf_w + (size_t)tx) * 4U,
+                                 0, 0, 0, a8);
+                }
             }
         }
     }
 
-    SelectObject(h->mem_dc, old_font);
-    DeleteObject(font);
-    free(wbuf);
+    /* Composite crisp antialiased foreground glyphs. */
+    for (int py = 0; py < ht; py++) {
+        int ty = dst_y + py;
+        if (ty < 0 || ty >= h->surf_h) continue;
+        const uint8_t *srow = h->txt_px + (size_t)py * (size_t)h->txt_w * 4U;
+        uint8_t       *drow = h->pixels + (size_t)ty * (size_t)h->surf_w * 4U;
+        for (int px = 0; px < w; px++) {
+            int tx = dst_x + px;
+            if (tx < 0 || tx >= h->surf_w) continue;
+            uint8_t cov = srow[px * 4 + 1];
+            if (cov == 0) continue;
+            float a = ((float)cov / 255.0f) * alpha;
+            uint8_t sa = (uint8_t)(a * 255.0f + 0.5f);
+            uint8_t sr = (uint8_t)((float)tr * a + 0.5f);
+            uint8_t sg = (uint8_t)((float)tg * a + 0.5f);
+            uint8_t sb = (uint8_t)((float)tb * a + 0.5f);
+            blend_premul(drow + (size_t)tx * 4U, sb, sg, sr, sa);
+        }
+    }
 }
 
-static void render_and_present(VollyWinHud *h) {
+static void render_frame_into_dib(VollyWinHud *h) {
     if (!h || !h->pixels) return;
-
     double ep = h->enter_spring.value;
-    if (ep <= 0.004 && h->mode == VOLLY_GLOW_HIDDEN && h->anim_time > h->badge_until_s) {
-        if (h->visible) {
-            ShowWindow(h->hwnd, SW_HIDE);
-            h->visible = false;
-        }
-        if (h->timer_running) {
-            KillTimer(h->hwnd, HUD_TIMER_ID);
-            h->timer_running = false;
-        }
-        return;
-    }
+    if (ep < 0.0) ep = 0.0;
+    if (ep > 1.0) ep = 1.0;
 
     const float pill_w = 290.0f;
     const float pill_h = 48.0f;
@@ -317,7 +399,7 @@ static void render_and_present(VollyWinHud *h) {
     float slide = (float)((1.0 - ep) * 26.0) * (is_top ? -1.0f : 1.0f);
     float pill_cy = base_cy + slide;
 
-    /* 1. Render portable pure-C17 ambient glow & upscale onto DIB. */
+    /* 1. Portable pure-C17 ambient glow + dark contrast scrim -> bilinear upscale. */
     VollyGlowParams gp;
     memset(&gp, 0, sizeof(gp));
     gp.surf_w         = (double)h->surf_w;
@@ -341,15 +423,17 @@ static void render_and_present(VollyWinHud *h) {
     volly_glow_render_bgra(h->glow_small, HUD_GLOW_W, HUD_GLOW_H, &gp);
     blit_glow_bilinear(h);
 
-    /* 2. Dark borderless pill body (#0d1016 @ 90% opacity). */
+    /* 2. Soft dark elevation shadow + deep borderless pill body (#0d1016 @ 92% opacity). */
     float px0 = pill_cx - pill_w * 0.5f;
     float py0 = pill_cy - pill_h * 0.5f;
+    draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
+                      px0 - 4.0f, py0 + 3.0f, pill_w + 8.0f, pill_h + 6.0f, (pill_h + 6.0f) * 0.5f,
+                      0, 0, 0, (float)(0.34 * ep));
     draw_rounded_rect(h->pixels, h->surf_w, h->surf_h, px0, py0, pill_w, pill_h, pill_h * 0.5f,
-                      13, 16, 22, (float)(0.90 * ep));
+                      13, 16, 22, (float)(0.92 * ep));
 
-    /* 3. Pill content: recording timer + waveform OR processing ribbon OR language badge. */
+    /* 3. Pill interior: recording timer + waveform OR single feathered ribbon OR language badge. */
     if (h->mode == VOLLY_GLOW_RECORDING) {
-        /* Red pulse dot + MM:SS timer on left */
         double pulse = 0.65 + 0.35 * sin(h->anim_time * 5.0);
         draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
                           px0 + 18.0f, pill_cy - 4.5f, 9.0f, 9.0f, 4.5f,
@@ -359,10 +443,9 @@ static void render_and_present(VollyWinHud *h) {
         if (secs < 0) secs = 0;
         char tbuf[16];
         snprintf(tbuf, sizeof(tbuf), "%02d:%02d", secs / 60, secs % 60);
-        draw_text_utf8(h, tbuf, (int)(px0 + 34.0f), (int)py0, 56, (int)pill_h,
-                       16, FW_SEMIBOLD, RGB(235, 240, 248), DT_LEFT);
+        draw_text_smooth(h, tbuf, (int)(px0 + 34.0f), (int)py0, 56, (int)pill_h,
+                         15, FW_SEMIBOLD, 235, 240, 248, (float)ep, DT_LEFT, false);
 
-        /* Smooth vertical waveform bars colored along active palette gradient */
         float wx0 = px0 + 96.0f;
         float ww  = pill_w - 114.0f;
         float step = ww / (float)HUD_WAVE_BARS;
@@ -383,41 +466,46 @@ static void render_and_present(VollyWinHud *h) {
                               cr, cg, cb, (float)((0.55 + 0.45 * lv) * ep));
         }
     } else if (h->mode == VOLLY_GLOW_TRANSCRIBING) {
-        /* Single feathered luminous ribbon + centered stage label */
-        float rib_w = pill_w - 44.0f;
-        float rib_x = px0 + 22.0f;
-        float phase = (float)(0.5 + 0.5 * sin(h->anim_time * 3.8));
-        draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
-                          rib_x + phase * (rib_w * 0.35f), pill_cy - 3.0f,
-                          rib_w * 0.65f, 6.0f, 3.0f,
-                          (uint8_t)(h->palette[1].r * 255.0),
-                          (uint8_t)(h->palette[1].g * 255.0),
-                          (uint8_t)(h->palette[1].b * 255.0),
-                          (float)(0.55 * ep));
+        draw_feathered_ribbon(h, px0 + 18.0f, py0 + 8.0f, pill_w - 36.0f, pill_h - 16.0f, (float)(0.85 * ep));
         const char *st = h->stage[0] ? h->stage : "Polishing...";
-        draw_text_utf8(h, st, (int)px0, (int)py0, (int)pill_w, (int)pill_h,
-                       16, FW_SEMIBOLD, RGB(242, 246, 255), DT_CENTER);
+        draw_text_smooth(h, st, (int)px0, (int)py0, (int)pill_w, (int)pill_h,
+                         16, FW_SEMIBOLD, 245, 248, 255, (float)ep, DT_CENTER, true);
     } else if (h->lang_badge[0] && h->anim_time <= h->badge_until_s) {
-        draw_text_utf8(h, h->lang_badge, (int)px0, (int)py0, (int)pill_w, (int)pill_h,
-                       17, FW_BOLD, RGB(242, 246, 255), DT_CENTER);
+        draw_text_smooth(h, h->lang_badge, (int)px0, (int)py0, (int)pill_w, (int)pill_h,
+                         17, FW_BOLD, 245, 248, 255, (float)ep, DT_CENTER, false);
     }
 
-    /* 4. Floating live preview caption outside the pill (centered, 1.8x wider than pill). */
+    /* 4. Floating borderless live preview text above/below pill with soft shadow (NO box!). */
     if (h->caption[0] && (h->mode == VOLLY_GLOW_RECORDING || h->mode == VOLLY_GLOW_TRANSCRIBING)) {
-        int cap_w = (int)(pill_w * 1.9f);
+        int cap_w = (int)(pill_w * 2.1f);
+        if (cap_w > h->txt_w) cap_w = h->txt_w;
         int cap_x = (int)pill_cx - cap_w / 2;
         if (cap_x < 12) cap_x = 12;
         if (cap_x + cap_w > h->surf_w - 12) cap_x = h->surf_w - 12 - cap_w;
-        int cap_y = is_top ? (int)(py0 + pill_h + 14.0f) : (int)(py0 - 44.0f);
+        int cap_y = is_top ? (int)(py0 + pill_h + 14.0f) : (int)(py0 - 48.0f);
 
-        /* Soft dark readability scrim behind caption */
-        draw_rounded_rect(h->pixels, h->surf_w, h->surf_h,
-                          (float)(cap_x + 20), (float)cap_y,
-                          (float)(cap_w - 40), 34.0f, 17.0f,
-                          8, 10, 15, (float)(0.58 * ep));
-        draw_text_utf8(h, h->caption, cap_x + 28, cap_y, cap_w - 56, 34,
-                       20, FW_SEMIBOLD, RGB(248, 250, 255), DT_CENTER);
+        draw_text_smooth(h, h->caption, cap_x, cap_y, cap_w, 40,
+                         23, FW_SEMIBOLD, 250, 252, 255, (float)ep, DT_CENTER, true);
     }
+}
+
+static void render_and_present(VollyWinHud *h) {
+    if (!h || !h->pixels) return;
+
+    double ep = h->enter_spring.value;
+    if (ep <= 0.004 && h->mode == VOLLY_GLOW_HIDDEN && h->anim_time > h->badge_until_s) {
+        if (h->visible) {
+            ShowWindow(h->hwnd, SW_HIDE);
+            h->visible = false;
+        }
+        if (h->timer_running) {
+            KillTimer(h->hwnd, HUD_TIMER_ID);
+            h->timer_running = false;
+        }
+        return;
+    }
+
+    render_frame_into_dib(h);
 
     if (!h->visible) {
         ShowWindow(h->hwnd, SW_SHOWNOACTIVATE);
@@ -469,6 +557,8 @@ static void compute_window_geometry(VollyWinHud *h) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int mon_w = wa.right - wa.left;
     int mon_h = wa.bottom - wa.top;
+    if (mon_w < 640) mon_w = 1280;
+    if (mon_h < 400) mon_h = 720;
 
     h->surf_w = (mon_w < 960) ? mon_w : 960;
     h->surf_h = 240;
@@ -525,26 +615,43 @@ VollyWinHud *volly_win_hud_create(HINSTANCE hinst, const VollyConfig *cfg) {
     }
     SetWindowLongPtrW(h->hwnd, GWLP_USERDATA, (LONG_PTR)h);
 
+    HDC scr = GetDC(NULL);
     BITMAPINFO bmi;
     memset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth       = h->surf_w;
-    bmi.bmiHeader.biHeight      = -h->surf_h; /* top-down DIB */
+    bmi.bmiHeader.biHeight      = -h->surf_h;
     bmi.bmiHeader.biPlanes      = 1;
     bmi.bmiHeader.biBitCount    = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    HDC scr = GetDC(NULL);
     h->mem_dc = CreateCompatibleDC(scr);
     void *bits = NULL;
     h->dib = CreateDIBSection(scr, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+
+    h->txt_w = 680;
+    h->txt_h = 64;
+    BITMAPINFO tbmi;
+    memset(&tbmi, 0, sizeof(tbmi));
+    tbmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    tbmi.bmiHeader.biWidth       = h->txt_w;
+    tbmi.bmiHeader.biHeight      = -h->txt_h;
+    tbmi.bmiHeader.biPlanes      = 1;
+    tbmi.bmiHeader.biBitCount    = 32;
+    tbmi.bmiHeader.biCompression = BI_RGB;
+    h->txt_dc = CreateCompatibleDC(scr);
+    void *tbits = NULL;
+    h->txt_dib = CreateDIBSection(scr, &tbmi, DIB_RGB_COLORS, &tbits, NULL, 0);
     ReleaseDC(NULL, scr);
-    if (!h->dib || !bits) {
+
+    if (!h->dib || !bits || !h->txt_dib || !tbits) {
         volly_win_hud_destroy(h);
         return NULL;
     }
     h->old_bmp = (HBITMAP)SelectObject(h->mem_dc, h->dib);
     h->pixels  = (uint8_t *)bits;
+    h->txt_old = (HBITMAP)SelectObject(h->txt_dc, h->txt_dib);
+    h->txt_px  = (uint8_t *)tbits;
     return h;
 }
 
@@ -559,6 +666,11 @@ void volly_win_hud_destroy(VollyWinHud *h) {
         DeleteDC(h->mem_dc);
     }
     if (h->dib) DeleteObject(h->dib);
+    if (h->txt_dc) {
+        if (h->txt_old) SelectObject(h->txt_dc, h->txt_old);
+        DeleteDC(h->txt_dc);
+    }
+    if (h->txt_dib) DeleteObject(h->txt_dib);
     free(h);
 }
 
@@ -598,8 +710,8 @@ void volly_win_hud_set_stage(VollyWinHud *h, const char *utf8_stage) {
 void volly_win_hud_show_lang_badge(VollyWinHud *h, const char *lang_code, const VollyConfig *cfg) {
     if (!h) return;
     resolve_palette(cfg, lang_code, h->palette);
-    snprintf(h->lang_badge, sizeof(h->lang_badge), "Language: %s",
-             (lang_code && *lang_code) ? lang_code : "en");
+    snprintf(h->lang_badge, sizeof(h->lang_badge), "%s",
+             volly_language_display_name((lang_code && *lang_code) ? lang_code : "en"));
     h->badge_until_s = h->anim_time + 1.4;
     start_anim_timer(h);
 }
@@ -611,4 +723,67 @@ void volly_win_hud_reload_config(VollyWinHud *h, const VollyConfig *cfg) {
     h->edge_margin_px = cfg->edge_margin_px;
     resolve_palette(cfg, cfg->primary_language, h->palette);
     compute_window_geometry(h);
+}
+
+bool volly_win_hud_render_snapshot_bmp(VollyWinHud *h, double anim_time, const char *bmp_path) {
+    if (!h || !bmp_path || !h->pixels) return false;
+    h->anim_time          = anim_time;
+    h->enter_spring.value = 1.0;
+    h->level_spring.value = h->level_target;
+    if (h->mode == VOLLY_GLOW_HIDDEN && h->lang_badge[0]) {
+        h->badge_until_s = anim_time + 1.0;
+    }
+    render_frame_into_dib(h);
+
+    /* Composite premultiplied BGRA onto a dark Windows 11 desktop backdrop (#11141c) for BMP inspection. */
+    FILE *fp = fopen(bmp_path, "wb");
+    if (!fp) return false;
+
+    uint32_t row_bytes = (uint32_t)h->surf_w * 3U;
+    uint32_t pad       = (4U - (row_bytes % 4U)) % 4U;
+    uint32_t img_size  = (row_bytes + pad) * (uint32_t)h->surf_h;
+
+    BITMAPFILEHEADER fh;
+    memset(&fh, 0, sizeof(fh));
+    fh.bfType    = 0x4D42;
+    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    fh.bfSize    = fh.bfOffBits + img_size;
+
+    BITMAPINFOHEADER ih;
+    memset(&ih, 0, sizeof(ih));
+    ih.biSize        = sizeof(ih);
+    ih.biWidth       = h->surf_w;
+    ih.biHeight      = h->surf_h; /* bottom-up standard 24-bit BMP */
+    ih.biPlanes      = 1;
+    ih.biBitCount    = 24;
+    ih.biCompression = BI_RGB;
+    ih.biSizeImage   = img_size;
+
+    fwrite(&fh, sizeof(fh), 1, fp);
+    fwrite(&ih, sizeof(ih), 1, fp);
+
+    uint8_t *row_out = (uint8_t *)calloc(1, row_bytes + pad);
+    if (row_out) {
+        for (int y = h->surf_h - 1; y >= 0; y--) {
+            const uint8_t *src = h->pixels + (size_t)y * (size_t)h->surf_w * 4U;
+            for (int x = 0; x < h->surf_w; x++) {
+                uint8_t sb = src[x * 4 + 0];
+                uint8_t sg = src[x * 4 + 1];
+                uint8_t sr = src[x * 4 + 2];
+                uint8_t sa = src[x * 4 + 3];
+                uint32_t inv = 255U - (uint32_t)sa;
+                /* Subtle dark Windows 11 desktop gradient backdrop */
+                uint8_t bg_b = (uint8_t)(28 + (y * 12) / h->surf_h);
+                uint8_t bg_g = (uint8_t)(20 + (y * 8)  / h->surf_h);
+                uint8_t bg_r = (uint8_t)(17 + (y * 6)  / h->surf_h);
+                row_out[x * 3 + 0] = (uint8_t)(sb + ((uint32_t)bg_b * inv + 127U) / 255U);
+                row_out[x * 3 + 1] = (uint8_t)(sg + ((uint32_t)bg_g * inv + 127U) / 255U);
+                row_out[x * 3 + 2] = (uint8_t)(sr + ((uint32_t)bg_r * inv + 127U) / 255U);
+            }
+            fwrite(row_out, 1, row_bytes + pad, fp);
+        }
+        free(row_out);
+    }
+    fclose(fp);
+    return true;
 }

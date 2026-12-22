@@ -704,7 +704,87 @@ static void ensure_starter_config(const char *path) {
 }
 
 int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
-    (void)hprev; (void)cmdline; (void)show;
+    (void)hprev; (void)show;
+
+    /* Headless/live visual showcase flags (`--preview-dump <dir>` or `--preview`) for testing Windows HUD! */
+    if (cmdline && strstr(cmdline, "--preview-dump")) {
+        SetProcessDPIAware();
+        VollyConfig pcfg = {0};
+        volly_config_load(&pcfg, NULL, NULL, NULL);
+        VollyWinHud *phud = volly_win_hud_create(hinst, &pcfg);
+        if (phud) {
+            const char *dir = strstr(cmdline, "--preview-dump");
+            dir += strlen("--preview-dump");
+            while (*dir == ' ') dir++;
+            char out_dir[260] = ".";
+            if (*dir) volly_strlcpy(out_dir, dir, sizeof(out_dir));
+            char p1[320], p2[320], p3[320];
+            snprintf(p1, sizeof(p1), "%s\\win_preview_recording.bmp", out_dir);
+            snprintf(p2, sizeof(p2), "%s\\win_preview_polishing.bmp", out_dir);
+            snprintf(p3, sizeof(p3), "%s\\win_preview_lang_tr.bmp", out_dir);
+
+            /* 1. Recording state with lively waveform + floating borderless live caption */
+            volly_win_hud_set_mode(phud, VOLLY_GLOW_RECORDING, false);
+            for (int i = 0; i < 28; i++) {
+                float v = 0.25f + 0.65f * fabsf(sinf((float)i * 0.42f));
+                volly_win_hud_set_level(phud, v);
+            }
+            volly_win_hud_set_caption(phud, "Volly on Windows with zero-VRAM Game Mode");
+            volly_win_hud_render_snapshot_bmp(phud, 1.4, p1);
+
+            /* 2. Processing state with single feathered ribbon + centered stage text */
+            volly_win_hud_set_mode(phud, VOLLY_GLOW_TRANSCRIBING, false);
+            volly_win_hud_set_stage(phud, "Polishing...");
+            volly_win_hud_set_caption(phud, "Volly on Windows with zero-VRAM Game Mode.");
+            volly_win_hud_render_snapshot_bmp(phud, 2.2, p2);
+
+            /* 3. Turkish language switch badge (crimson palette) */
+            volly_win_hud_set_mode(phud, VOLLY_GLOW_HIDDEN, false);
+            volly_win_hud_set_caption(phud, "");
+            volly_map_set(&pcfg.lang_themes, "tr", volly_strdup("crimson"));
+            volly_win_hud_show_lang_badge(phud, "tr", &pcfg);
+            volly_win_hud_render_snapshot_bmp(phud, 3.0, p3);
+
+            volly_win_hud_destroy(phud);
+        }
+        volly_config_clear(&pcfg);
+        return 0;
+    }
+
+    if (cmdline && strstr(cmdline, "--preview")) {
+        SetProcessDPIAware();
+        VollyConfig pcfg = {0};
+        volly_config_load(&pcfg, NULL, NULL, NULL);
+        VollyWinHud *phud = volly_win_hud_create(hinst, &pcfg);
+        if (phud) {
+            volly_win_hud_set_mode(phud, VOLLY_GLOW_RECORDING, false);
+            volly_win_hud_set_caption(phud, "Volly Windows HUD — live ambient glow preview");
+            int64_t t0 = volly_time_monotonic_us();
+            MSG pmsg;
+            while ((volly_time_monotonic_us() - t0) < 9000000LL) {
+                double el = (double)(volly_time_monotonic_us() - t0) / 1000000.0;
+                if (el < 4.0) {
+                    volly_win_hud_set_level(phud, 0.30f + 0.60f * fabsf(sinf((float)el * 5.2f)));
+                } else if (el < 6.8) {
+                    volly_win_hud_set_mode(phud, VOLLY_GLOW_TRANSCRIBING, false);
+                    volly_win_hud_set_stage(phud, "Polishing...");
+                } else {
+                    volly_win_hud_set_mode(phud, VOLLY_GLOW_HIDDEN, false);
+                    volly_win_hud_set_caption(phud, "");
+                    volly_map_set(&pcfg.lang_themes, "tr", volly_strdup("crimson"));
+                    volly_win_hud_show_lang_badge(phud, "tr", &pcfg);
+                }
+                while (PeekMessageW(&pmsg, NULL, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&pmsg);
+                    DispatchMessageW(&pmsg);
+                }
+                Sleep(30);
+            }
+            volly_win_hud_destroy(phud);
+        }
+        volly_config_clear(&pcfg);
+        return 0;
+    }
 
     /* Single-instance guard */
     HANDLE inst_mtx = CreateMutexW(NULL, TRUE, L"Local\\VollyWindowsDaemonMutex");
