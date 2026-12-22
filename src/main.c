@@ -27,6 +27,7 @@ static void print_help(void) {
         "  notice [title] [body]   Route a notification (or SWAYNC_* env) to the HUD\n"
         "  lang [toggle|primary|secondary|get]    Switch active spoken language with HUD animation\n"
         "  history [pick|paste <N>|--json|clear]  Browse, fuzzy-pick & paste, or clear history\n"
+        "  settings                Open the 144 Hz visual Quick-Settings HUD (arrow keys)\n"
         "  wake [status|toggle|on|off|setup]      Manage opt-in local wake-word listener\n"
         "  doctor                  Check ASR, LLM latency, preview, wake-word, and Wayland tools\n"
         "  init                    Generate ~/.config/volly/config.toml & print next steps\n\n"
@@ -92,6 +93,7 @@ int main(int argc, char **argv) {
     if (strcmp(subcmd, "notice") == 0)      return vox_cmd_notice(extra1, extra2, NULL);
     if (strcmp(subcmd, "lang") == 0)        return vox_cmd_lang(cfg_path, extra1);
     if (strcmp(subcmd, "history") == 0)     return vox_cmd_history(cfg_path, extra1, extra2);
+    if (strcmp(subcmd, "settings") == 0)    return vox_cmd_settings(cfg_path);
     if (strcmp(subcmd, "wake") == 0)        return vox_cmd_wake(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "doctor") == 0)      return vox_cmd_doctor(cfg_path);
     if (strcmp(subcmd, "init") == 0)        return vox_cmd_init(cfg_path);

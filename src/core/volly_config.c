@@ -693,3 +693,104 @@ void volly_config_load(
     if (position_override) volly_position_parse(position_override, &cfg->position);
     if (palette_override)  volly_palette_parse(palette_override, &cfg->palette);
 }
+
+/* Comment-preserving atomic TOML key updater. */
+bool volly_config_write_key(
+    const char *config_path,
+    const char *section,
+    const char *key,
+    const char *toml_value
+) {
+    if (!config_path || !*config_path || !key || !*key || !toml_value) return false;
+    const char *target_sec = (section && *section) ? section : "";
+
+    char *contents = volly_fs_read_file(config_path, NULL);
+    VollyStr out;
+    volly_str_init(&out, contents ? strlen(contents) + 128 : 256);
+
+    bool in_target = (*target_sec == '\0');
+    bool found_sec = in_target;
+    bool written   = false;
+
+    if (contents) {
+        char cur_sec[64] = "";
+        char *cursor = contents;
+        while (cursor && *cursor) {
+            char *nl = strchr(cursor, '\n');
+            size_t line_len = nl ? (size_t)(nl - cursor) : strlen(cursor);
+            bool has_cr = (line_len > 0 && cursor[line_len - 1] == '\r');
+            size_t clean_len = has_cr ? (line_len - 1) : line_len;
+
+            char *line_copy = volly_strndup(cursor, clean_len);
+            char *trimmed   = strip_comment_and_trim(line_copy);
+
+            if (trimmed[0] == '[') {
+                /* Leaving target section without having replaced the key? Insert right before next section! */
+                if (in_target && !written) {
+                    volly_str_append_fmt(&out, "%s = %s\n", key, toml_value);
+                    written = true;
+                }
+                char *end = strchr(trimmed, ']');
+                if (end) {
+                    *end = '\0';
+                    volly_strlcpy(cur_sec, volly_str_trim_inplace(trimmed + 1), sizeof(cur_sec));
+                }
+                in_target = volly_str_ieq(cur_sec, target_sec);
+                if (in_target) found_sec = true;
+                volly_str_append_len(&out, cursor, clean_len);
+                volly_str_append_char(&out, '\n');
+            } else if (in_target && !written && trimmed[0] != '\0') {
+                char *eq = strchr(trimmed, '=');
+                if (eq) {
+                    *eq = '\0';
+                    char *k = volly_str_trim_inplace(trimmed);
+                    if (volly_str_ieq(k, key)) {
+                        /* Preserve optional trailing inline comment if present outside quotes. */
+                        const char *raw_comment = NULL;
+                        bool in_q = false;
+                        char qch = '\0';
+                        for (size_t i = 0; i < clean_len; i++) {
+                            char ch = cursor[i];
+                            if (!in_q && (ch == '"' || ch == '\'')) { in_q = true; qch = ch; }
+                            else if (in_q && ch == qch && (i == 0 || cursor[i - 1] != '\\')) { in_q = false; }
+                            else if (!in_q && ch == '#') { raw_comment = cursor + i; break; }
+                        }
+                        if (raw_comment) {
+                            volly_str_append_fmt(&out, "%s = %s ", key, toml_value);
+                            volly_str_append_len(&out, raw_comment, clean_len - (size_t)(raw_comment - cursor));
+                            volly_str_append_char(&out, '\n');
+                        } else {
+                            volly_str_append_fmt(&out, "%s = %s\n", key, toml_value);
+                        }
+                        written = true;
+                        free(line_copy);
+                        cursor = nl ? (nl + 1) : NULL;
+                        continue;
+                    }
+                }
+                volly_str_append_len(&out, cursor, clean_len);
+                volly_str_append_char(&out, '\n');
+            } else {
+                volly_str_append_len(&out, cursor, clean_len);
+                volly_str_append_char(&out, '\n');
+            }
+
+            free(line_copy);
+            cursor = nl ? (nl + 1) : NULL;
+        }
+        free(contents);
+    }
+
+    if (!written) {
+        if (!found_sec && *target_sec) {
+            if (out.len > 0 && out.data[out.len - 1] != '\n') volly_str_append_char(&out, '\n');
+            if (out.len > 0) volly_str_append_char(&out, '\n');
+            volly_str_append_fmt(&out, "[%s]\n", target_sec);
+        }
+        volly_str_append_fmt(&out, "%s = %s\n", key, toml_value);
+    }
+
+    bool ok = volly_fs_write_atomic(config_path, out.data ? out.data : "", out.len);
+    volly_str_clear(&out);
+    return ok;
+}

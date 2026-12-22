@@ -5,11 +5,13 @@
 #include "audio/audio.h"
 #include "compositor/compositor.h"
 #include "config.h"
+#include "core/volly_hw.h"
 #include "deliver.h"
 #include "hallucination.h"
 #include "llm/llm.h"
 #include "picker.h"
 #include "preview/preview.h"
+#include "settings.h"
 #include "state.h"
 #include "voice_cmd.h"
 #include "wake/wake.h"
@@ -659,6 +661,10 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
     return 0;
 }
 
+int vox_cmd_settings(const char *config_path) {
+    return vox_settings_run(config_path);
+}
+
 int vox_cmd_doctor(const char *config_path) {
     VoxPaths paths = {0};
     VoxConfig cfg = {0};
@@ -702,6 +708,17 @@ int vox_cmd_doctor(const char *config_path) {
     printf("  Language       : active=%s (%s) | primary=%s | secondary=%s\n",
            act_lang, vox_language_display_name(act_lang),
            cfg.primary_language, cfg.secondary_language);
+
+    VollyHwInfo hw;
+    volly_hw_probe(&hw);
+    VollyTierSpec tsp = volly_hw_tier_spec(hw.recommended_tier);
+    printf("  Hardware       : %s | VRAM=%.1f/%.1f GB | RAM=%.1f GB | %d threads -> Auto: %s\n",
+           hw.gpu_name,
+           (double)hw.vram_free_mb / 1024.0,
+           (double)hw.vram_total_mb / 1024.0,
+           (double)hw.ram_total_mb / 1024.0,
+           hw.cpu_threads,
+           tsp.summary);
 
     char detail[256] = {0};
     bool asr_ok = vox_asr_backend()->check_health(detail, sizeof(detail));

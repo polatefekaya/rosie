@@ -50,8 +50,9 @@ static mtmd_context         *g_mtmd           = NULL;
 static char                 *g_loaded_mmproj  = NULL;
 #endif
 static char                 *g_loaded_path    = NULL;
-static int                   g_loaded_n_ctx   = 0;
-static bool                  g_loaded_gpu     = false;
+static int                   g_loaded_n_ctx      = 0;
+static int                   g_loaded_gpu_layers = -1;
+static bool                  g_loaded_gpu        = false;
 static bool                  g_backend_inited = false;
 
 /* System-prompt KV prefix cache for fast consecutive text-only LLM calls. */
@@ -221,8 +222,9 @@ static void unload_locked(void) {
     }
     free(g_loaded_path);
     g_loaded_path  = NULL;
-    g_loaded_n_ctx = 0;
-    g_loaded_gpu   = false;
+    g_loaded_n_ctx      = 0;
+    g_loaded_gpu_layers = -1;
+    g_loaded_gpu        = false;
 #ifdef __GLIBC__
     malloc_trim(0);
 #endif
@@ -242,10 +244,12 @@ static bool ensure_loaded_locked(const VollyConfig *cfg, bool want_audio) {
         /* 8192 tokens with Q8_0 KV cache uses only ~60 MiB on Gemma 4 and handles >90s audio cleanly. */
         want_ctx = 8192;
     }
-    bool want_gpu = cfg ? cfg->llm_use_gpu : true;
+    bool want_gpu    = cfg ? cfg->llm_use_gpu : true;
+    int  want_layers = want_gpu ? ((cfg && cfg->llm_gpu_layers > 0) ? cfg->llm_gpu_layers : 99) : 0;
 
     bool text_matches = (g_model && g_ctx && volly_str_eq(g_loaded_path, path) &&
-                         g_loaded_n_ctx >= want_ctx && g_loaded_gpu == want_gpu);
+                         g_loaded_n_ctx >= want_ctx && g_loaded_gpu == want_gpu &&
+                         g_loaded_gpu_layers == want_layers);
 #ifdef VOLLY_HAS_MTMD
     bool audio_matches = (!want_audio) ||
                          (g_mtmd && mmproj && volly_str_eq(g_loaded_mmproj, mmproj));
@@ -334,8 +338,9 @@ static bool ensure_loaded_locked(const VollyConfig *cfg, bool want_audio) {
     }
 
     g_loaded_path  = path;
-    g_loaded_n_ctx = want_ctx;
-    g_loaded_gpu   = want_gpu;
+    g_loaded_n_ctx      = want_ctx;
+    g_loaded_gpu_layers = want_layers;
+    g_loaded_gpu        = want_gpu;
 
 #ifdef VOLLY_HAS_MTMD
     if (want_audio) {

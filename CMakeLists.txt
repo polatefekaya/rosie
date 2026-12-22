@@ -15,6 +15,7 @@ add_library(volly_core STATIC
     src/core/volly_history.c
     src/core/volly_prompt.c
     src/core/volly_glow.c
+    src/core/volly_hw.c
 )
 target_include_directories(volly_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(MSVC)
@@ -85,6 +86,7 @@ if(UNIX AND NOT APPLE)
             src/caption.c
             src/render.c
             src/picker.c
+            src/settings.c
             src/hud.c
             src/compositor/compositor.c
             src/cli/commands.c

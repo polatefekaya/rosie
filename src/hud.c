@@ -84,6 +84,7 @@ typedef struct {
     bool              wake_running;
     void             *asr_daemon; /* non-NULL when ASR_BACKEND=builtin runs in-process */
     GFileMonitor     *dir_monitor;
+    GFileMonitor     *cfg_monitor;
     GIOChannel   *audio_chan;
     guint         audio_watch_id;
     guint         audio_reconnect_id;
@@ -333,6 +334,19 @@ static void hud_reload_configs_if_changed(HudApp *h) {
         if (h->asr_daemon && vox_asr_backend()->daemon_reload) {
             vox_asr_backend()->daemon_reload(h->asr_daemon, &h->cfg);
         }
+        hud_sync_wake_listener(h);
+    }
+}
+
+static void on_config_dir_changed(
+    GFileMonitor *mon, GFile *file, GFile *other, GFileMonitorEvent ev, gpointer userdata
+) {
+    (void)mon; (void)file; (void)other;
+    if (ev == G_FILE_MONITOR_EVENT_CHANGED ||
+        ev == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT ||
+        ev == G_FILE_MONITOR_EVENT_MOVED_IN ||
+        ev == G_FILE_MONITOR_EVENT_CREATED) {
+        hud_reload_configs_if_changed((HudApp *)userdata);
     }
 }
 
@@ -1360,6 +1374,15 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         if (h->dir_monitor) {
             g_signal_connect(h->dir_monitor, "changed", G_CALLBACK(on_runtime_dir_changed), h);
         }
+        /* Watch ~/.config/volly/ via kernel inotify -> instant hot-reload from Quick Settings! */
+        if (h->config_path) {
+            g_autofree char *cdir = g_path_get_dirname(h->config_path);
+            g_autoptr(GFile) cgf  = g_file_new_for_path(cdir);
+            h->cfg_monitor = g_file_monitor_directory(cgf, G_FILE_MONITOR_NONE, NULL, NULL);
+            if (h->cfg_monitor) {
+                g_signal_connect(h->cfg_monitor, "changed", G_CALLBACK(on_config_dir_changed), h);
+            }
+        }
         /* Start built-in ASR engine in-process if compiled with ASR_BACKEND=builtin,
          * otherwise connect to external Voxtype audio.sock.
          */
@@ -1446,6 +1469,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     if (h.audio_reconnect_id) g_source_remove(h.audio_reconnect_id);
     if (h.preview_timer_id)   g_source_remove(h.preview_timer_id);
     g_clear_object(&h.dir_monitor);
+    g_clear_object(&h.cfg_monitor);
     g_clear_object(&h.css_provider);
     g_object_unref(app);
 

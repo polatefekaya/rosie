@@ -26,6 +26,9 @@ int vox_cmd_lang(const char *config_path, const char *action);
 /* Query, pick interactively (native Volly glass wheel), paste, export JSON, or clear history. */
 int vox_cmd_history(const char *config_path, const char *action, const char *arg);
 
+/* Launch the native 144 Hz No Man's Sky–style visual Quick-Settings HUD. */
+int vox_cmd_settings(const char *config_path);
+
 /* Manage opt-in local wake-word engine (setup [model], toggle, on, off, status). */
 int vox_cmd_wake(const char *config_path, const char *action, const char *arg);
 

@@ -166,6 +166,17 @@ void volly_config_clear(VollyConfig *cfg);
 /* Resolve default config path (~/.config/volly/config.toml). Caller frees with free(). */
 char *volly_config_default_path(void);
 
+/* Comment-preserving atomic TOML updater: sets `key = toml_value` inside `[section]`
+ * (or top-level when section is NULL/""), creating the section if absent.
+ * Pass `toml_value` already formatted for TOML (e.g. `"\"gemini\""`, `"true"`, `"-32.0"`, `"100"`).
+ */
+bool volly_config_write_key(
+    const char *config_path,
+    const char *section,
+    const char *key,
+    const char *toml_value
+);
+
 /* Match spoken text against [snippets] (case-insensitive, ignores punctuation).
  * Returns borrowed pointer owned by cfg, or NULL if no snippet matched.
  */

@@ -1,0 +1,1396 @@
+/* Native 144 Hz No Man's Sky–inspired Quick-Settings HUD for Volly (GTK4 + layer-shell).
+ *
+ * Interaction model (100% keyboard arrow navigable + mouse/scroll supported):
+ *   Level 1 (Categories — inside the frosted smoked-obsidian rail pill):
+ *     ← / → glides smoothly across Audio · HUD · Model · Language · Wake · Controls
+ *     ↑ / Enter opens Level 2 options floating directly above (or below when top-anchored)
+ *     ↓ / Esc closes Quick Settings
+ *   Level 2 (Options — horizontal depth-of-field ribbon floating over smooth dark mist):
+ *     ← / → glides across options with live value subtitles
+ *     ↑ / Enter drills into Level 3 live scrubber (or immediately flips boolean toggles on Enter)
+ *     ↓ / Esc returns smoothly to Level 1
+ *   Level 3 (Live Adjust — luminous hairline slider, live PipeWire dB gate meter, or choices):
+ *     ← / → adjusts live & saves atomically to config.toml (instant daemon hot-reload!)
+ *     ↓ / Esc returns smoothly to Level 2
+ */
+#include "settings.h"
+
+#include "audio/audio.h"
+#include "core/volly_base.h"
+#include "core/volly_hw.h"
+#include "physics.h"
+#include "render.h"
+#include "state.h"
+#include "theme.h"
+
+#include <cairo.h>
+#include <glib.h>
+#include <glib-unix.h>
+#include <gtk/gtk.h>
+#include <gtk4-layer-shell.h>
+#include <math.h>
+#include <pango/pangocairo.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define SET_SURF_W         1440
+#define SET_SURF_H         440
+#define SET_CENTER_W       1160
+#define SET_CENTER_H       460
+#define SET_PILL_W         548
+#define SET_PILL_H         46
+#define SET_CAT_COUNT      6
+#define SET_MAX_OPTS       6
+#define SET_OPT_SPACING    152.0
+#define SET_CHOICE_SPACING 124.0
+
+typedef enum {
+    OPT_BOOL = 0,
+    OPT_SLIDER,
+    OPT_CHOICE,
+} OptKind;
+
+typedef enum {
+    /* Audio */
+    OID_NOISE_GATE = 0,
+    OID_MIC_GAIN,
+    OID_CEILING_DB,
+    OID_PREVIEW_ENABLED,
+    OID_PREVIEW_INTERVAL,
+    /* HUD */
+    OID_POSITION,
+    OID_THEME,
+    OID_GLOW_INTENSITY,
+    OID_CAPTIONS,
+    OID_EDGE_MARGIN,
+    /* Model */
+    OID_HW_TIER,
+    OID_CLEANUP_MODE,
+    OID_APP_AWARE,
+    OID_IDLE_UNLOAD,
+    OID_ON_DEMAND,
+    /* Language */
+    OID_PRIMARY_LANG,
+    OID_SECONDARY_LANG,
+    OID_PRIMARY_THEME,
+    OID_SECONDARY_THEME,
+    /* Wake */
+    OID_WAKE_ENABLED,
+    OID_WAKE_THRESHOLD,
+    OID_AUTO_STOP,
+    OID_SILENCE_MS,
+    OID_AUTO_STOP_TOGGLE,
+    /* Controls */
+    OID_VOICE_CMDS,
+    OID_TRAILING_SEND,
+    OID_RESTORE_CLIP,
+    OID_HIST_RAM,
+    OID_HIST_DISK,
+} OptId;
+
+typedef struct {
+    OptId       id;
+    const char *label;
+    OptKind     kind;
+    double      min_v;
+    double      max_v;
+    double      step_v;
+    bool        uses_mic_meter;
+} SettingOpt;
+
+typedef struct {
+    const char  *name;
+    SettingOpt   opts[SET_MAX_OPTS];
+    int          opt_count;
+} SettingCat;
+
+static const SettingCat kCategories[SET_CAT_COUNT] = {
+    {
+        .name = "Audio",
+        .opt_count = 5,
+        .opts = {
+            { OID_NOISE_GATE,       "Noise Gate",    OPT_SLIDER, -60.0,  -10.0,   2.0, true  },
+            { OID_MIC_GAIN,         "Mic Gain",      OPT_SLIDER,   0.5,    3.0,   0.1, true  },
+            { OID_CEILING_DB,       "Ceiling",       OPT_SLIDER, -18.0,   -1.0,   1.0, true  },
+            { OID_PREVIEW_ENABLED,  "Live Preview",  OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PREVIEW_INTERVAL, "Preview Rate",  OPT_SLIDER, 250.0, 1000.0,  50.0, false },
+        },
+    },
+    {
+        .name = "HUD",
+        .opt_count = 5,
+        .opts = {
+            { OID_POSITION,         "Position",      OPT_CHOICE,   0.0,    6.0,   1.0, false },
+            { OID_THEME,            "Theme",         OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_GLOW_INTENSITY,   "Glow",          OPT_SLIDER,   0.0,    1.5,   0.1, false },
+            { OID_CAPTIONS,         "Captions",      OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_EDGE_MARGIN,      "Edge Margin",   OPT_SLIDER,   8.0,   64.0,   4.0, false },
+        },
+    },
+    {
+        .name = "Model",
+        .opt_count = 5,
+        .opts = {
+            { OID_HW_TIER,          "Hardware Tier", OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_CLEANUP_MODE,     "Cleanup",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_APP_AWARE,        "App-Aware",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_IDLE_UNLOAD,      "Idle Unload",   OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_ON_DEMAND,        "On-Demand",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+        },
+    },
+    {
+        .name = "Language",
+        .opt_count = 4,
+        .opts = {
+            { OID_PRIMARY_LANG,     "Primary",       OPT_CHOICE,   0.0,    9.0,   1.0, false },
+            { OID_SECONDARY_LANG,   "Secondary",     OPT_CHOICE,   0.0,    9.0,   1.0, false },
+            { OID_PRIMARY_THEME,    "Primary Glow",  OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_SECONDARY_THEME,  "Second Glow",   OPT_CHOICE,   0.0,    4.0,   1.0, false },
+        },
+    },
+    {
+        .name = "Wake",
+        .opt_count = 5,
+        .opts = {
+            { OID_WAKE_ENABLED,     "Hey Volly",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_WAKE_THRESHOLD,   "Sensitivity",   OPT_SLIDER,  0.25,   0.85,  0.05, false },
+            { OID_AUTO_STOP,        "Auto-Stop",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SILENCE_MS,       "Silence Wait",  OPT_SLIDER, 1200.,  6000., 200.0, false },
+            { OID_AUTO_STOP_TOGGLE, "Toggle Stop",   OPT_BOOL,     0.0,    1.0,   1.0, false },
+        },
+    },
+    {
+        .name = "Controls",
+        .opt_count = 5,
+        .opts = {
+            { OID_VOICE_CMDS,       "Voice Cmds",    OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TRAILING_SEND,    "Trailing Send", OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_RESTORE_CLIP,     "Restore Clip",  OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_HIST_RAM,         "RAM History",   OPT_SLIDER,  10.0,  200.0,  10.0, false },
+            { OID_HIST_DISK,        "Disk History",  OPT_BOOL,     0.0,    1.0,   1.0, false },
+        },
+    },
+};
+
+static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
+static const char *const kPosLabels[]     = { "Bottom", "Bot-Left", "Bot-Right", "Top", "Top-Left", "Top-Right", "Center" };
+static const char *const kThemeNames[]    = { "gemini", "aurora", "sunset", "crimson", "matugen" };
+static const char *const kThemeLabels[]   = { "Gemini", "Aurora", "Sunset", "Crimson", "Matugen" };
+static const char *const kCapNames[]      = { "char", "word", "off" };
+static const char *const kCapLabels[]     = { "Per-Char", "Per-Word", "Static" };
+static const char *const kCleanupNames[]  = { "faithful", "minimal", "off" };
+static const char *const kCleanupLabels[] = { "Faithful", "Minimal", "Off" };
+static const int         kIdleVals[]      = { 0, 60, 180, 300, 600 };
+static const char *const kIdleLabels[]    = { "Never", "1 min", "3 min", "5 min", "10 min" };
+static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
+static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
+static const char *const kTierLabels[]    = { "High · E4B", "Balanced · E2B", "Light · CPU" };
+
+typedef struct {
+    char                 *config_path;
+    VoxConfig             cfg;
+    VoxTheme              theme;
+    VoxPaths              paths;
+    VollyHwInfo           hw;
+    char                 *active_lang;
+
+    GtkApplication       *app;
+    GtkWidget            *win;
+    GtkWidget            *overlay;
+    GtkWidget            *bg_area;
+    GtkWidget            *wrapper;
+    GtkWidget            *rail_pill;
+    GtkWidget            *rail_area;
+    GtkCssProvider       *css_provider;
+    PangoFontDescription *font_desc;
+    cairo_surface_t      *mist_surf;
+
+    /* NMS 3-level state */
+    int                   level;       /* 1 = categories, 2 = options, 3 = live adjust */
+    int                   cat_idx;
+    int                   opt_idx[SET_CAT_COUNT];
+    int                   last_edge_margin;
+
+    /* 144 Hz overdamped springs */
+    guint                 tick_id;
+    gint64                last_frame_us;
+    double                anim_time;
+    VoxSpring             enter_spring;
+    VoxSpring             cat_spring;
+    VoxSpring             opt_spring;
+    VoxSpring             l2_spring;   /* 0..1 visibility of Level 2 floating option wheel */
+    VoxSpring             l3_spring;   /* 0..1 visibility of Level 3 live value scrubber */
+    VoxSpring             choice_spring;
+    VoxSpring             meter_spring;
+
+    /* Live PipeWire mic dB meter (ONLY open while adjusting Audio noise gate / gain / ceiling!) */
+    VoxAudioStream       *mic_stream;
+    atomic_int            mic_db_milli;
+
+    /* Toast feedback string ("Saved to config.toml") */
+    char                  toast[96];
+    double                toast_until;
+} SettingsApp;
+
+static void draw_rounded_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
+    double max_r = fmin(w, h) * 0.5;
+    if (r > max_r) r = max_r;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r,     r, -M_PI * 0.5, 0.0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0.0,         M_PI * 0.5);
+    cairo_arc(cr, x + r,     y + h - r, r, M_PI * 0.5,  M_PI);
+    cairo_arc(cr, x + r,     y + r,     r, M_PI,        M_PI * 1.5);
+    cairo_close_path(cr);
+}
+
+static bool settings_places_above(const SettingsApp *s) {
+    VoxPosition pos = s->cfg.position;
+    return !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
+}
+
+static const SettingOpt *current_opt(const SettingsApp *s) {
+    const SettingCat *c = &kCategories[s->cat_idx];
+    int oi = CLAMP(s->opt_idx[s->cat_idx], 0, c->opt_count - 1);
+    return &c->opts[oi];
+}
+
+static void on_mic_meter_pcm(const float *samples, size_t count, void *userdata) {
+    SettingsApp *s = (SettingsApp *)userdata;
+    if (!s || !samples || count == 0) return;
+    double sum = 0.0;
+    for (size_t i = 0; i < count; i++) sum += (double)samples[i] * (double)samples[i];
+    double rms = sqrt(sum / (double)count);
+    double db  = (rms > 1e-6) ? (20.0 * log10(rms * s->cfg.audio_gain)) : -72.0;
+    db = CLAMP(db, -72.0, 0.0);
+    atomic_store(&s->mic_db_milli, (int)lrint(db * 100.0));
+}
+
+static void sync_mic_meter(SettingsApp *s) {
+    bool want = (s->level == 3 && current_opt(s)->uses_mic_meter);
+    if (want && !s->mic_stream) {
+        atomic_store(&s->mic_db_milli, -7000);
+        s->mic_stream = vox_audio_backend()->start(on_mic_meter_pcm, s);
+    } else if (!want && s->mic_stream) {
+        vox_audio_backend()->stop(s->mic_stream);
+        s->mic_stream = NULL;
+    }
+}
+
+static int find_str_idx(const char *const *arr, int count, const char *val) {
+    if (!val) return 0;
+    for (int i = 0; i < count; i++) {
+        if (volly_str_ieq(arr[i], val)) return i;
+    }
+    return 0;
+}
+
+static int current_hw_tier_idx(const VoxConfig *cfg) {
+    if (!cfg->llm_use_gpu || cfg->llm_gpu_layers == 0) return 2;
+    if (cfg->llm_model && strstr(cfg->llm_model, "e2b")) return 1;
+    return 0;
+}
+
+static const char *lang_theme_for(const VoxConfig *cfg, const char *lang) {
+    if (!cfg || !lang || !*lang) return "gemini";
+    char *low = volly_utf8_tolower(lang);
+    const char *tn = (const char *)volly_map_get(&cfg->lang_themes, low);
+    free(low);
+    return (tn && *tn) ? tn : vox_palette_name(cfg->palette);
+}
+
+static int opt_choice_count(OptId id) {
+    switch (id) {
+        case OID_POSITION:        return 7;
+        case OID_THEME:           return 5;
+        case OID_CAPTIONS:        return 3;
+        case OID_HW_TIER:         return 3;
+        case OID_CLEANUP_MODE:    return 3;
+        case OID_IDLE_UNLOAD:     return 5;
+        case OID_PRIMARY_LANG:    return 10;
+        case OID_SECONDARY_LANG:  return 10;
+        case OID_PRIMARY_THEME:   return 5;
+        case OID_SECONDARY_THEME: return 5;
+        default:                  return 2;
+    }
+}
+
+static const char *opt_choice_label(OptId id, int idx) {
+    switch (id) {
+        case OID_POSITION:        return kPosLabels[CLAMP(idx, 0, 6)];
+        case OID_THEME:           return kThemeLabels[CLAMP(idx, 0, 4)];
+        case OID_CAPTIONS:        return kCapLabels[CLAMP(idx, 0, 2)];
+        case OID_HW_TIER:         return kTierLabels[CLAMP(idx, 0, 2)];
+        case OID_CLEANUP_MODE:    return kCleanupLabels[CLAMP(idx, 0, 2)];
+        case OID_IDLE_UNLOAD:     return kIdleLabels[CLAMP(idx, 0, 4)];
+        case OID_PRIMARY_LANG:    return kLangLabels[CLAMP(idx, 0, 9)];
+        case OID_SECONDARY_LANG:  return kLangLabels[CLAMP(idx, 0, 9)];
+        case OID_PRIMARY_THEME:   return kThemeLabels[CLAMP(idx, 0, 4)];
+        case OID_SECONDARY_THEME: return kThemeLabels[CLAMP(idx, 0, 4)];
+        default:                  return idx ? "On" : "Off";
+    }
+}
+
+static double opt_get_value(const SettingsApp *s, OptId id) {
+    const VoxConfig *c = &s->cfg;
+    switch (id) {
+        case OID_NOISE_GATE:       return c->audio_noise_gate_db;
+        case OID_MIC_GAIN:         return c->audio_gain;
+        case OID_CEILING_DB:       return c->audio_ceiling_db;
+        case OID_PREVIEW_ENABLED:  return c->preview_enabled ? 1.0 : 0.0;
+        case OID_PREVIEW_INTERVAL: return (double)c->preview_interval_ms;
+
+        case OID_POSITION:         return (double)c->position;
+        case OID_THEME:            return (double)find_str_idx(kThemeNames, 5, vox_palette_name(c->palette));
+        case OID_GLOW_INTENSITY:   return c->glow_intensity;
+        case OID_CAPTIONS:         return (double)c->preview_expressive;
+        case OID_EDGE_MARGIN:      return (double)c->edge_margin_px;
+
+        case OID_HW_TIER:          return (double)current_hw_tier_idx(c);
+        case OID_CLEANUP_MODE:     return (double)c->cleanup_mode;
+        case OID_APP_AWARE:        return c->app_aware ? 1.0 : 0.0;
+        case OID_IDLE_UNLOAD: {
+            int v = c->asr_idle_unload_secs > 0 ? c->asr_idle_unload_secs : c->llm_idle_unload_secs;
+            int best = 0;
+            for (int i = 0; i < 5; i++) {
+                if (abs(kIdleVals[i] - v) < abs(kIdleVals[best] - v)) best = i;
+            }
+            return (double)best;
+        }
+        case OID_ON_DEMAND:        return c->asr_on_demand_loading ? 1.0 : 0.0;
+
+        case OID_PRIMARY_LANG:     return (double)find_str_idx(kLangCodes, 10, c->primary_language);
+        case OID_SECONDARY_LANG:   return (double)find_str_idx(kLangCodes, 10, c->secondary_language);
+        case OID_PRIMARY_THEME:    return (double)find_str_idx(kThemeNames, 5, lang_theme_for(c, c->primary_language));
+        case OID_SECONDARY_THEME:  return (double)find_str_idx(kThemeNames, 5, lang_theme_for(c, c->secondary_language));
+
+        case OID_WAKE_ENABLED:     return c->wake_enabled ? 1.0 : 0.0;
+        case OID_WAKE_THRESHOLD:   return c->wake_threshold;
+        case OID_AUTO_STOP:        return c->auto_stop_enabled ? 1.0 : 0.0;
+        case OID_SILENCE_MS:       return (double)c->auto_stop_silence_ms;
+        case OID_AUTO_STOP_TOGGLE: return c->auto_stop_on_toggle ? 1.0 : 0.0;
+
+        case OID_VOICE_CMDS:       return c->commands_enabled ? 1.0 : 0.0;
+        case OID_TRAILING_SEND:    return c->commands_trailing_send ? 1.0 : 0.0;
+        case OID_RESTORE_CLIP:     return c->asr_restore_clipboard ? 1.0 : 0.0;
+        case OID_HIST_RAM:         return (double)c->history_ram_limit;
+        case OID_HIST_DISK:        return c->history_disk_enabled ? 1.0 : 0.0;
+    }
+    return 0.0;
+}
+
+static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *buf, size_t cap) {
+    double v = opt_get_value(s, opt->id);
+    if (opt->kind == OPT_BOOL) {
+        snprintf(buf, cap, "%s", v > 0.5 ? "On" : "Off");
+        return;
+    }
+    if (opt->kind == OPT_CHOICE) {
+        snprintf(buf, cap, "%s", opt_choice_label(opt->id, (int)lrint(v)));
+        return;
+    }
+    switch (opt->id) {
+        case OID_NOISE_GATE:
+        case OID_CEILING_DB:       snprintf(buf, cap, "%.0f dB", v); break;
+        case OID_MIC_GAIN:         snprintf(buf, cap, "%.1f×", v); break;
+        case OID_PREVIEW_INTERVAL: snprintf(buf, cap, "%.0f ms", v); break;
+        case OID_GLOW_INTENSITY:   snprintf(buf, cap, "%.0f%%", v * 100.0); break;
+        case OID_EDGE_MARGIN:      snprintf(buf, cap, "%.0f px", v); break;
+        case OID_WAKE_THRESHOLD:   snprintf(buf, cap, "%.2f", v); break;
+        case OID_SILENCE_MS:       snprintf(buf, cap, "%.1f s", v / 1000.0); break;
+        case OID_HIST_RAM:         snprintf(buf, cap, "%.0f items", v); break;
+        default:                   snprintf(buf, cap, "%.1f", v); break;
+    }
+}
+
+static void settings_apply_position(SettingsApp *s);
+
+static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, double raw_val) {
+    char tval[64];
+    const char *p = s->config_path;
+
+    switch (opt->id) {
+        case OID_NOISE_GATE:
+            s->cfg.audio_noise_gate_db = CLAMP(raw_val, -60.0, -10.0);
+            snprintf(tval, sizeof(tval), "%.1f", s->cfg.audio_noise_gate_db);
+            volly_config_write_key(p, "audio", "noise_gate_db", tval);
+            break;
+        case OID_MIC_GAIN:
+            s->cfg.audio_gain = CLAMP(raw_val, 0.5, 3.0);
+            snprintf(tval, sizeof(tval), "%.2f", s->cfg.audio_gain);
+            volly_config_write_key(p, "audio", "gain", tval);
+            break;
+        case OID_CEILING_DB:
+            s->cfg.audio_ceiling_db = CLAMP(raw_val, -18.0, -1.0);
+            snprintf(tval, sizeof(tval), "%.1f", s->cfg.audio_ceiling_db);
+            volly_config_write_key(p, "audio", "ceiling_db", tval);
+            break;
+        case OID_PREVIEW_ENABLED:
+            s->cfg.preview_enabled = (raw_val > 0.5);
+            volly_config_write_key(p, "preview", "enabled", s->cfg.preview_enabled ? "true" : "false");
+            break;
+        case OID_PREVIEW_INTERVAL:
+            s->cfg.preview_interval_ms = CLAMP((int)lrint(raw_val), 250, 1000);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.preview_interval_ms);
+            volly_config_write_key(p, "preview", "interval_ms", tval);
+            break;
+
+        case OID_POSITION: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 6);
+            s->cfg.position = (VoxPosition)idx;
+            snprintf(tval, sizeof(tval), "\"%s\"", kPosNames[idx]);
+            volly_config_write_key(p, "hud", "position", tval);
+            settings_apply_position(s);
+            break;
+        }
+        case OID_THEME: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            const char *tname = kThemeNames[idx];
+            if (volly_str_ieq(tname, "crimson")) {
+                s->cfg.palette = VOX_PAL_CUSTOM;
+                volly_config_write_key(p, "hud", "palette", "\"custom\"");
+                volly_config_write_key(p, "hud", "custom_colors", "[\"#e81e34\", \"#ff4d5a\", \"#ff858f\"]");
+                /* Also sync active primary language theme so the glow shifts live! */
+                if (s->cfg.primary_language) {
+                    volly_config_write_key(p, "language.themes", s->cfg.primary_language, "\"crimson\"");
+                    volly_map_set(&s->cfg.lang_themes, s->cfg.primary_language, volly_strdup("crimson"));
+                }
+            } else {
+                vox_palette_parse(tname, &s->cfg.palette);
+                snprintf(tval, sizeof(tval), "\"%s\"", tname);
+                volly_config_write_key(p, "hud", "palette", tval);
+                if (s->cfg.primary_language) {
+                    volly_config_write_key(p, "language.themes", s->cfg.primary_language, tval);
+                    volly_map_set(&s->cfg.lang_themes, s->cfg.primary_language, volly_strdup(tname));
+                }
+            }
+            break;
+        }
+        case OID_GLOW_INTENSITY:
+            s->cfg.glow_intensity = CLAMP(raw_val, 0.0, 1.5);
+            snprintf(tval, sizeof(tval), "%.2f", s->cfg.glow_intensity);
+            volly_config_write_key(p, "hud", "glow_intensity", tval);
+            break;
+        case OID_CAPTIONS: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            s->cfg.preview_expressive = (VoxExpressiveMode)idx;
+            snprintf(tval, sizeof(tval), "\"%s\"", kCapNames[idx]);
+            volly_config_write_key(p, "preview", "expressive_text", tval);
+            break;
+        }
+        case OID_EDGE_MARGIN:
+            s->cfg.edge_margin_px = CLAMP((int)lrint(raw_val), 8, 64);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.edge_margin_px);
+            volly_config_write_key(p, "hud", "edge_margin_px", tval);
+            s->last_edge_margin = -1;
+            break;
+
+        case OID_HW_TIER: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            VollyTierSpec sp = volly_hw_tier_spec((VollyHwTier)idx);
+            free(s->cfg.llm_model);
+            s->cfg.llm_model      = volly_strdup(sp.model_tag);
+            s->cfg.llm_use_gpu    = sp.use_gpu;
+            s->cfg.llm_gpu_layers = sp.gpu_layers;
+            s->cfg.llm_n_ctx      = sp.n_ctx;
+            snprintf(tval, sizeof(tval), "\"%s\"", sp.model_tag);
+            volly_config_write_key(p, "llm", "model", tval);
+            volly_config_write_key(p, "llm", "use_gpu", sp.use_gpu ? "true" : "false");
+            snprintf(tval, sizeof(tval), "%d", sp.gpu_layers);
+            volly_config_write_key(p, "llm", "gpu_layers", tval);
+            snprintf(tval, sizeof(tval), "%d", sp.n_ctx);
+            volly_config_write_key(p, "llm", "n_ctx", tval);
+            break;
+        }
+        case OID_CLEANUP_MODE: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            s->cfg.cleanup_mode = (VoxCleanupMode)idx;
+            snprintf(tval, sizeof(tval), "\"%s\"", kCleanupNames[idx]);
+            volly_config_write_key(p, "llm", "cleanup_mode", tval);
+            break;
+        }
+        case OID_APP_AWARE:
+            s->cfg.app_aware = (raw_val > 0.5);
+            volly_config_write_key(p, "llm", "app_aware", s->cfg.app_aware ? "true" : "false");
+            break;
+        case OID_IDLE_UNLOAD: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            int secs = kIdleVals[idx];
+            s->cfg.asr_idle_unload_secs = secs;
+            s->cfg.llm_idle_unload_secs = secs;
+            snprintf(tval, sizeof(tval), "%d", secs);
+            volly_config_write_key(p, "asr", "idle_unload_secs", tval);
+            volly_config_write_key(p, "llm", "idle_unload_secs", tval);
+            break;
+        }
+        case OID_ON_DEMAND:
+            s->cfg.asr_on_demand_loading = (raw_val > 0.5);
+            s->cfg.llm_on_demand_loading = s->cfg.asr_on_demand_loading;
+            volly_config_write_key(p, "asr", "on_demand_loading", s->cfg.asr_on_demand_loading ? "true" : "false");
+            volly_config_write_key(p, "llm", "on_demand_loading", s->cfg.llm_on_demand_loading ? "true" : "false");
+            break;
+
+        case OID_PRIMARY_LANG: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 9);
+            free(s->cfg.primary_language);
+            s->cfg.primary_language = volly_strdup(kLangCodes[idx]);
+            snprintf(tval, sizeof(tval), "\"%s\"", kLangCodes[idx]);
+            volly_config_write_key(p, "language", "primary", tval);
+            break;
+        }
+        case OID_SECONDARY_LANG: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 9);
+            free(s->cfg.secondary_language);
+            s->cfg.secondary_language = volly_strdup(kLangCodes[idx]);
+            snprintf(tval, sizeof(tval), "\"%s\"", kLangCodes[idx]);
+            volly_config_write_key(p, "language", "secondary", tval);
+            break;
+        }
+        case OID_PRIMARY_THEME: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            const char *l = s->cfg.primary_language ? s->cfg.primary_language : "en";
+            volly_map_set(&s->cfg.lang_themes, l, volly_strdup(kThemeNames[idx]));
+            snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
+            volly_config_write_key(p, "language.themes", l, tval);
+            break;
+        }
+        case OID_SECONDARY_THEME: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            const char *l = s->cfg.secondary_language ? s->cfg.secondary_language : "tr";
+            volly_map_set(&s->cfg.lang_themes, l, volly_strdup(kThemeNames[idx]));
+            snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
+            volly_config_write_key(p, "language.themes", l, tval);
+            break;
+        }
+
+        case OID_WAKE_ENABLED:
+            s->cfg.wake_enabled = (raw_val > 0.5);
+            volly_config_write_key(p, "wake", "enabled", s->cfg.wake_enabled ? "true" : "false");
+            break;
+        case OID_WAKE_THRESHOLD:
+            s->cfg.wake_threshold = CLAMP(raw_val, 0.25, 0.85);
+            snprintf(tval, sizeof(tval), "%.2f", s->cfg.wake_threshold);
+            volly_config_write_key(p, "wake", "threshold", tval);
+            break;
+        case OID_AUTO_STOP:
+            s->cfg.auto_stop_enabled = (raw_val > 0.5);
+            volly_config_write_key(p, "wake", "auto_stop", s->cfg.auto_stop_enabled ? "true" : "false");
+            break;
+        case OID_SILENCE_MS:
+            s->cfg.auto_stop_silence_ms = CLAMP((int)lrint(raw_val), 1200, 6000);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.auto_stop_silence_ms);
+            volly_config_write_key(p, "wake", "auto_stop_silence_ms", tval);
+            break;
+        case OID_AUTO_STOP_TOGGLE:
+            s->cfg.auto_stop_on_toggle = (raw_val > 0.5);
+            volly_config_write_key(p, "wake", "auto_stop_on_toggle", s->cfg.auto_stop_on_toggle ? "true" : "false");
+            break;
+
+        case OID_VOICE_CMDS:
+            s->cfg.commands_enabled = (raw_val > 0.5);
+            volly_config_write_key(p, "commands", "enabled", s->cfg.commands_enabled ? "true" : "false");
+            break;
+        case OID_TRAILING_SEND:
+            s->cfg.commands_trailing_send = (raw_val > 0.5);
+            volly_config_write_key(p, "commands", "trailing_send", s->cfg.commands_trailing_send ? "true" : "false");
+            break;
+        case OID_RESTORE_CLIP:
+            s->cfg.asr_restore_clipboard = (raw_val > 0.5);
+            volly_config_write_key(p, "asr", "restore_clipboard", s->cfg.asr_restore_clipboard ? "true" : "false");
+            break;
+        case OID_HIST_RAM:
+            s->cfg.history_ram_limit = CLAMP((int)lrint(raw_val), 10, 200);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.history_ram_limit);
+            volly_config_write_key(p, "history", "ram_limit", tval);
+            break;
+        case OID_HIST_DISK:
+            s->cfg.history_disk_enabled = (raw_val > 0.5);
+            volly_config_write_key(p, "history", "disk_enabled", s->cfg.history_disk_enabled ? "true" : "false");
+            break;
+    }
+
+    char vdisp[48];
+    opt_format_value(s, opt, vdisp, sizeof(vdisp));
+    snprintf(s->toast, sizeof(s->toast), "%s → %s", opt->label, vdisp);
+    s->toast_until = s->anim_time + 1.6;
+}
+
+static void settings_step_value(SettingsApp *s, int dir) {
+    const SettingOpt *opt = current_opt(s);
+    double cur = opt_get_value(s, opt->id);
+    if (opt->kind == OPT_BOOL) {
+        settings_save_and_apply(s, opt, cur > 0.5 ? 0.0 : 1.0);
+        vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
+    } else if (opt->kind == OPT_CHOICE) {
+        int n = opt_choice_count(opt->id);
+        int nx = ((int)lrint(cur) + dir + n) % n;
+        settings_save_and_apply(s, opt, (double)nx);
+    } else {
+        double nx = CLAMP(cur + (double)dir * opt->step_v, opt->min_v, opt->max_v);
+        settings_save_and_apply(s, opt, nx);
+    }
+}
+
+static void paint_soft_mist(SettingsApp *s, cairo_t *cr, double cx, double cy, double rx, double ry, double alpha) {
+    if (alpha <= 0.01) return;
+    const int qw = 256, qh = 128;
+    if (!s->mist_surf) {
+        s->mist_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, qw, qh);
+        cairo_t *mcr = cairo_create(s->mist_surf);
+        cairo_translate(mcr, (double)qw * 0.5, (double)qh * 0.5);
+        cairo_scale(mcr, (double)qw * 0.5, (double)qh * 0.5);
+        cairo_pattern_t *mist = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.015, 0.020, 0.032, 0.66);
+        cairo_pattern_add_color_stop_rgba(mist, 0.44, 0.015, 0.020, 0.032, 0.50);
+        cairo_pattern_add_color_stop_rgba(mist, 0.76, 0.015, 0.020, 0.032, 0.18);
+        cairo_pattern_add_color_stop_rgba(mist, 1.00, 0.015, 0.020, 0.032, 0.00);
+        cairo_set_source(mcr, mist);
+        cairo_paint(mcr);
+        cairo_pattern_destroy(mist);
+        cairo_destroy(mcr);
+    }
+    cairo_save(cr);
+    cairo_translate(cr, cx - rx, cy - ry);
+    cairo_scale(cr, (rx * 2.0) / (double)qw, (ry * 2.0) / (double)qh);
+    cairo_set_source_surface(cr, s->mist_surf, 0.0, 0.0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_paint_with_alpha(cr, alpha);
+    cairo_restore(cr);
+}
+
+static void paint_word_glow(cairo_t *cr, double cx, double cy, double rx, double ry, VoxRgb ac, double alpha) {
+    if (alpha <= 0.01) return;
+    cairo_save(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_scale(cr, rx, ry);
+    cairo_pattern_t *g = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    cairo_pattern_add_color_stop_rgba(g, 0.00, ac.r, ac.g, ac.b, 0.34 * alpha);
+    cairo_pattern_add_color_stop_rgba(g, 0.50, ac.r, ac.g, ac.b, 0.14 * alpha);
+    cairo_pattern_add_color_stop_rgba(g, 1.00, ac.r, ac.g, ac.b, 0.00);
+    cairo_set_source(cr, g);
+    cairo_paint(cr);
+    cairo_pattern_destroy(g);
+    cairo_restore(cr);
+}
+
+static void draw_text_centered(
+    cairo_t *cr, const char *text, double cx, double cy,
+    int size_pt, int weight, double r, double g, double b, double a, bool shadow, double *w_out
+) {
+    if (!text || !*text || a <= 0.01) { if (w_out) *w_out = 0.0; return; }
+    PangoLayout *ly = pango_cairo_create_layout(cr);
+    PangoFontDescription *fd = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans");
+    pango_font_description_set_size(fd, size_pt * PANGO_SCALE);
+    pango_font_description_set_weight(fd, (PangoWeight)weight);
+    pango_layout_set_font_description(ly, fd);
+    pango_font_description_free(fd);
+    pango_layout_set_text(ly, text, -1);
+
+    int pw = 0, ph = 0;
+    pango_layout_get_pixel_size(ly, &pw, &ph);
+    if (w_out) *w_out = (double)pw;
+
+    double tx = round(cx - (double)pw * 0.5);
+    double ty = round(cy - (double)ph * 0.5);
+    if (shadow) {
+        cairo_move_to(cr, tx, ty + 1.8);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.72 * a);
+        pango_cairo_show_layout(cr, ly);
+    }
+    cairo_move_to(cr, tx, ty);
+    cairo_set_source_rgba(cr, r, g, b, a);
+    pango_cairo_show_layout(cr, ly);
+    g_object_unref(ly);
+}
+
+/* Draw the 7-dot screen preview diagram cleanly when scrubbing HUD -> Position! */
+static void draw_position_preview(cairo_t *cr, double cx, double cy, VoxPosition pos, VoxRgb ac, double alpha) {
+    const double w = 78.0, h = 44.0;
+    double x0 = cx - w * 0.5, y0 = cy - h * 0.5;
+    draw_rounded_rect(cr, x0, y0, w, h, 8.0);
+    cairo_set_source_rgba(cr, 0.04, 0.05, 0.08, 0.55 * alpha);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.16 * alpha);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    const double pts[7][2] = {
+        { 0.50, 0.80 }, /* bottom-center */
+        { 0.18, 0.80 }, /* bottom-left */
+        { 0.82, 0.80 }, /* bottom-right */
+        { 0.50, 0.20 }, /* top-center */
+        { 0.18, 0.20 }, /* top-left */
+        { 0.82, 0.20 }, /* top-right */
+        { 0.50, 0.50 }, /* center */
+    };
+    for (int i = 0; i < 7; i++) {
+        double px = x0 + pts[i][0] * w;
+        double py = y0 + pts[i][1] * h;
+        bool active = ((int)pos == i);
+        if (active) {
+            paint_word_glow(cr, px, py, 14.0, 10.0, ac, alpha);
+            draw_rounded_rect(cr, px - 8.0, py - 2.5, 16.0, 5.0, 2.5);
+            cairo_set_source_rgba(cr, ac.r * 0.5 + 0.5, ac.g * 0.5 + 0.5, ac.b * 0.5 + 0.5, 0.98 * alpha);
+            cairo_fill(cr);
+        } else {
+            cairo_arc(cr, px, py, 2.2, 0.0, 2.0 * M_PI);
+            cairo_set_source_rgba(cr, 0.85, 0.90, 0.94, 0.30 * alpha);
+            cairo_fill(cr);
+        }
+    }
+}
+
+/* Draw Level 1 horizontal category rail inside the frosted smoked-obsidian pill. */
+static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer ud) {
+    (void)area;
+    SettingsApp *s = (SettingsApp *)ud;
+    double ep = CLAMP(s->enter_spring.value, 0.0, 1.0);
+    if (ep <= 0.01) return;
+
+    VoxRgb cols[3];
+    vox_render_resolve_palette_for_lang(&s->cfg, &s->theme, s->active_lang, cols);
+    VoxRgb ac = {
+        CLAMP(cols[2].r * 0.72 + 0.28, 0.0, 1.0),
+        CLAMP(cols[2].g * 0.72 + 0.28, 0.0, 1.0),
+        CLAMP(cols[2].b * 0.72 + 0.28, 0.0, 1.0),
+    };
+
+    double slot_w = (double)width / (double)SET_CAT_COUNT;
+    double cy     = (double)height * 0.5;
+
+    /* Luminous gliding indicator capsule behind active category (144 Hz spring!). */
+    double sel_cx = (s->cat_spring.value + 0.5) * slot_w;
+    double ind_w  = slot_w - 10.0;
+    double ind_h  = (double)height - 12.0;
+    double ind_a  = (s->level == 1) ? 0.22 : 0.13;
+    draw_rounded_rect(cr, sel_cx - ind_w * 0.5, cy - ind_h * 0.5, ind_w, ind_h, ind_h * 0.5);
+    cairo_set_source_rgba(cr, cols[0].r, cols[0].g, cols[0].b, ind_a * ep);
+    cairo_fill(cr);
+
+    /* Subtle luminous bottom dot / accent hairline under selected category */
+    draw_rounded_rect(cr, sel_cx - 12.0, (double)height - 5.0, 24.0, 2.2, 1.1);
+    cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, (s->level == 1 ? 0.90 : 0.45) * ep);
+    cairo_fill(cr);
+
+    for (int i = 0; i < SET_CAT_COUNT; i++) {
+        double cx = ((double)i + 0.5) * slot_w;
+        double d  = fabs((double)i - s->cat_spring.value);
+        bool focused = (d < 0.45);
+        double a = focused
+            ? ((s->level == 1 ? 0.98 : 0.76) * ep)
+            : (CLAMP(0.56 - 0.08 * d, 0.30, 0.56) * (s->level == 1 ? 1.0 : 0.65) * ep);
+        int wt = focused ? 600 : 400;
+        draw_text_centered(cr, kCategories[i].name, cx, cy, 11, wt, 0.96, 0.98, 0.99, a, false, NULL);
+    }
+}
+
+/* Draw bezel-welded ambient glow + Level 2 floating option wheel + Level 3 live value scrubber! */
+static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer ud) {
+    (void)area;
+    SettingsApp *s = (SettingsApp *)ud;
+    double ep = CLAMP(s->enter_spring.value, 0.0, 1.0);
+    if (ep <= 0.005) return;
+
+    graphene_rect_t pb;
+    double pill_cx = (double)width * 0.5;
+    double pill_cy = settings_places_above(s) ? ((double)height - (double)s->cfg.edge_margin_px - 23.0)
+                                              : ((double)s->cfg.edge_margin_px + 23.0);
+    double pill_w  = (double)SET_PILL_W;
+    double pill_h  = (double)SET_PILL_H;
+    if (gtk_widget_compute_bounds(s->rail_pill, s->bg_area, &pb)) {
+        pill_cx = pb.origin.x + pb.size.width  * 0.5;
+        pill_cy = pb.origin.y + pb.size.height * 0.5;
+        pill_w  = pb.size.width;
+        pill_h  = pb.size.height;
+    }
+
+    /* 1. Exact Volly bezel-welded 3-color ambient glow + dark contrast scrim! */
+    VollyFrame frame = {
+        .width          = (double)width,
+        .height         = (double)height,
+        .pill_cx        = pill_cx,
+        .pill_cy        = pill_cy,
+        .pill_w         = pill_w,
+        .pill_h         = pill_h,
+        .mode           = VOX_MODE_RECORDING,
+        .edit_mode      = false,
+        .active_lang    = s->active_lang,
+        .anim_time      = s->anim_time,
+        .voice_level    = (s->level == 3 && current_opt(s)->uses_mic_meter) ? s->meter_spring.value : 0.20,
+        .enter_progress = ep,
+    };
+    vox_render_ambient_glow(cr, &frame, &s->cfg, &s->theme);
+
+    VoxRgb cols[3];
+    vox_render_resolve_palette_for_lang(&s->cfg, &s->theme, s->active_lang, cols);
+    VoxRgb ac = {
+        CLAMP(cols[2].r * 0.72 + 0.28, 0.0, 1.0),
+        CLAMP(cols[2].g * 0.72 + 0.28, 0.0, 1.0),
+        CLAMP(cols[2].b * 0.72 + 0.28, 0.0, 1.0),
+    };
+
+    bool above = settings_places_above(s);
+    double dir = above ? -1.0 : 1.0;
+    double l2a = CLAMP(s->l2_spring.value, 0.0, 1.0) * ep;
+    double l3a = CLAMP(s->l3_spring.value, 0.0, 1.0) * ep;
+    const SettingOpt *cur_opt = current_opt(s);
+    bool has_extra_aid = (cur_opt->id == OID_POSITION || cur_opt->id == OID_HW_TIER);
+
+    /* Keep floating Level 2/3 wheel safely inside screen bounds even at left/right corners! */
+    double opt_cx = CLAMP(pill_cx, 280.0, (double)width - 280.0);
+
+    /* Soft continuous readability mist behind Level 2 & Level 3 floating typography (NO cards!).
+     * Stays <= 0.66 alpha so Hyprland blurs ONLY the frosted rail pill, never the mist.
+     */
+    double mist_cy = pill_cy + dir * (76.0 + (has_extra_aid ? 64.0 : 48.0) * l3a);
+    double mist_ry = 92.0 + (has_extra_aid ? 86.0 : 62.0) * l3a;
+    paint_soft_mist(s, cr, opt_cx, mist_cy, 520.0, mist_ry, fmax(l2a, 0.50 * ep));
+
+    /* Whisper-subtle navigation hint cleanly ABOVE the highest active tier (never colliding!) */
+    const char *hint = (s->level == 1)
+        ? "←/→ category   ·   ↑ / Enter open   ·   Esc close"
+        : ((s->level == 2)
+            ? "←/→ option   ·   ↑ / Enter adjust   ·   Tab category   ·   ↓ / Esc back"
+            : "←/→ adjust live   ·   ↓ / Esc done");
+    if (s->toast[0] && s->anim_time <= s->toast_until) {
+        hint = s->toast;
+    }
+    double l3_extra = (cur_opt->id == OID_POSITION) ? 142.0
+                    : ((cur_opt->id == OID_HW_TIER) ? 114.0 : 94.0);
+    double hint_y = pill_cy + dir * (48.0 + 60.0 * l2a + l3_extra * l3a);
+    draw_text_centered(cr, hint, opt_cx, hint_y, 9, 500, 0.90, 0.94, 0.97, 0.64 * ep, true, NULL);
+
+    /* 2. LEVEL 2: Floating NMS-style horizontal option wheel directly above (or below) the rail! */
+    if (l2a > 0.01) {
+        const SettingCat *cat = &kCategories[s->cat_idx];
+        double l2_y = pill_cy + dir * (58.0 + (1.0 - l2a) * -12.0);
+        double dim_for_l3 = (s->level == 3) ? 0.42 : 1.0;
+
+        /* Tiny luminous upward chevron tying selected category cleanly to its floating options */
+        double slot_w = pill_w / (double)SET_CAT_COUNT;
+        double cat_x  = (pill_cx - pill_w * 0.5) + (s->cat_spring.value + 0.5) * slot_w;
+        double tri_y  = pill_cy + dir * (pill_h * 0.5 + 8.0);
+        cairo_move_to(cr, cat_x, tri_y + dir * 4.5);
+        cairo_line_to(cr, cat_x - 5.0, tri_y - dir * 1.5);
+        cairo_line_to(cr, cat_x + 5.0, tri_y - dir * 1.5);
+        cairo_close_path(cr);
+        cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.65 * l2a);
+        cairo_fill(cr);
+
+        for (int i = 0; i < cat->opt_count; i++) {
+            double rel = (double)i - s->opt_spring.value;
+            double d   = fabs(rel);
+            if (d > 3.2) continue;
+
+            double ox = opt_cx + rel * SET_OPT_SPACING;
+            double fade = exp(-d * 0.58) * l2a * dim_for_l3;
+            bool sel = (d < 0.45);
+            int pt = sel ? 14 : (d < 1.35 ? 12 : 10);
+            int wt = sel ? 600 : 400;
+
+            if (sel && s->level == 2) {
+                paint_word_glow(cr, ox, l2_y, 70.0, 22.0, ac, l2a);
+            }
+
+            draw_text_centered(cr, cat->opts[i].label, ox, l2_y - (above ? 6.0 : -6.0),
+                               pt, wt, 0.98, 0.99, 1.0, fade, true, NULL);
+
+            char vbuf[48];
+            opt_format_value(s, &cat->opts[i], vbuf, sizeof(vbuf));
+            double vr = sel ? ac.r : 0.80;
+            double vg = sel ? ac.g : 0.86;
+            double vb = sel ? ac.b : 0.90;
+            draw_text_centered(cr, vbuf, ox, l2_y + (above ? 13.0 : -13.0),
+                               10, sel ? 600 : 400, vr, vg, vb, fade * (sel ? 0.95 : 0.68), true, NULL);
+        }
+    }
+
+    /* 3. LEVEL 3: Floating Live Value Scrubber (slider / live PipeWire dB gate meter / choices)! */
+    if (l3a > 0.01) {
+        const SettingOpt *opt = current_opt(s);
+        double l3_y = pill_cy + dir * (132.0 + (1.0 - l3a) * -14.0);
+
+        if (opt->kind == OPT_SLIDER) {
+            double v    = opt_get_value(s, opt->id);
+            double frac = CLAMP((v - opt->min_v) / (opt->max_v - opt->min_v), 0.0, 1.0);
+            double tw   = 340.0;
+            double tx0  = opt_cx - tw * 0.5;
+            double bar_y = l3_y + (above ? 8.0 : -8.0);
+
+            /* Value headline directly above the hairline slider */
+            char vbuf[48];
+            opt_format_value(s, opt, vbuf, sizeof(vbuf));
+            draw_text_centered(cr, vbuf, opt_cx, l3_y - (above ? 18.0 : -18.0),
+                               18, 700, 0.98, 0.99, 1.0, l3a, true, NULL);
+
+            /* Sleek hairline track */
+            draw_rounded_rect(cr, tx0, bar_y - 2.5, tw, 5.0, 2.5);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.16 * l3a);
+            cairo_fill(cr);
+
+            if (opt->uses_mic_meter) {
+                /* Real-time glowing PipeWire microphone dB meter behind the gate threshold! */
+                double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
+                double live_f  = CLAMP((live_db - opt->min_v) / (opt->max_v - opt->min_v), 0.0, 1.0);
+                bool above_gate = (live_db >= s->cfg.audio_noise_gate_db);
+                if (live_f > 0.01) {
+                    draw_rounded_rect(cr, tx0, bar_y - 3.0, tw * live_f, 6.0, 3.0);
+                    if (above_gate) {
+                        cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.88 * l3a);
+                    } else {
+                        cairo_set_source_rgba(cr, 0.65, 0.72, 0.80, 0.42 * l3a);
+                    }
+                    cairo_fill(cr);
+                }
+                char msub[64];
+                snprintf(msub, sizeof(msub), "Live Mic: %.0f dB  (%s)", live_db,
+                         above_gate ? "Speech Detected" : "Gated / Room Noise");
+                draw_text_centered(cr, msub, opt_cx, bar_y + (above ? 16.0 : -16.0),
+                                   9, 500, above_gate ? ac.r : 0.76, above_gate ? ac.g : 0.82,
+                                   above_gate ? ac.b : 0.88, 0.82 * l3a, true, NULL);
+            } else {
+                /* Active luminous gradient fill */
+                cairo_pattern_t *fg = cairo_pattern_create_linear(tx0, 0.0, tx0 + tw, 0.0);
+                cairo_pattern_add_color_stop_rgba(fg, 0.0, cols[0].r, cols[0].g, cols[0].b, 0.92 * l3a);
+                cairo_pattern_add_color_stop_rgba(fg, 0.5, cols[1].r, cols[1].g, cols[1].b, 0.96 * l3a);
+                cairo_pattern_add_color_stop_rgba(fg, 1.0, cols[2].r, cols[2].g, cols[2].b, 0.98 * l3a);
+                draw_rounded_rect(cr, tx0, bar_y - 2.5, fmax(5.0, tw * frac), 5.0, 2.5);
+                cairo_set_source(cr, fg);
+                cairo_fill(cr);
+                cairo_pattern_destroy(fg);
+            }
+
+            /* Glowing thumb marker */
+            double thumb_x = tx0 + tw * frac;
+            paint_word_glow(cr, thumb_x, bar_y, 20.0, 14.0, ac, l3a);
+            cairo_arc(cr, thumb_x, bar_y, 6.0, 0.0, 2.0 * M_PI);
+            cairo_set_source_rgba(cr, 0.98, 0.99, 1.0, l3a);
+            cairo_fill(cr);
+
+        } else {
+            /* Choice or Boolean horizontal depth-of-field strip */
+            int n = opt_choice_count(opt->id);
+            double cur = s->choice_spring.value;
+            for (int i = 0; i < n; i++) {
+                double rel = (double)i - cur;
+                double d   = fabs(rel);
+                if (d > 2.8) continue;
+                double cx = opt_cx + rel * SET_CHOICE_SPACING;
+                double fade = exp(-d * 0.65) * l3a;
+                bool sel = (d < 0.45);
+                if (sel) paint_word_glow(cr, cx, l3_y, 68.0, 20.0, ac, l3a);
+                draw_text_centered(cr, opt_choice_label(opt->id, i), cx, l3_y,
+                                   sel ? 16 : 12, sel ? 700 : 400,
+                                   sel ? ac.r : 0.92, sel ? ac.g : 0.95, sel ? ac.b : 0.98,
+                                   fade, true, NULL);
+            }
+
+            /* Contextual live visual aid above Level 3 for Position & Hardware Tier! */
+            if (opt->id == OID_POSITION) {
+                draw_position_preview(cr, opt_cx, l3_y + dir * 42.0, s->cfg.position, ac, l3a);
+            } else if (opt->id == OID_HW_TIER) {
+                char hwline[160];
+                snprintf(hwline, sizeof(hwline), "Detected: %s · %.0f GB VRAM · %d threads (Auto: %s)",
+                         s->hw.gpu_name, (double)s->hw.vram_total_mb / 1024.0,
+                         s->hw.cpu_threads, volly_hw_tier_name(s->hw.recommended_tier));
+                draw_text_centered(cr, hwline, opt_cx, l3_y + dir * 28.0,
+                                   10, 500, 0.88, 0.93, 0.96, 0.82 * l3a, true, NULL);
+            }
+        }
+    }
+}
+
+static void settings_apply_edge_margin(SettingsApp *s, int m) {
+    if (m == s->last_edge_margin) return;
+    s->last_edge_margin = m;
+    VoxPosition pos = s->cfg.position;
+    if (pos == VOX_POS_BOTTOM_CENTER || pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_BOTTOM_RIGHT) {
+        gtk_widget_set_margin_bottom(s->wrapper, m);
+    } else if (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT) {
+        gtk_widget_set_margin_top(s->wrapper, m);
+    }
+}
+
+static void settings_apply_position(SettingsApp *s) {
+    GtkWindow *win = GTK_WINDOW(s->win);
+    VoxPosition pos = s->cfg.position;
+    int em = s->cfg.edge_margin_px;
+    int sm = s->cfg.side_margin_px;
+
+    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,    FALSE);
+    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, FALSE);
+    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   FALSE);
+    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  FALSE);
+
+    gtk_widget_set_margin_top(s->wrapper, 0);
+    gtk_widget_set_margin_bottom(s->wrapper, 0);
+    gtk_widget_set_margin_start(s->wrapper, 0);
+    gtk_widget_set_margin_end(s->wrapper, 0);
+
+    if (pos == VOX_POS_BOTTOM_CENTER || pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_BOTTOM_RIGHT) {
+        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
+        if (pos == VOX_POS_BOTTOM_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
+        if (pos == VOX_POS_BOTTOM_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        gtk_widget_set_size_request(s->overlay, SET_SURF_W, SET_SURF_H);
+        gtk_widget_set_size_request(s->bg_area, SET_SURF_W, SET_SURF_H);
+        gtk_window_set_default_size(win, SET_SURF_W, SET_SURF_H);
+        gtk_widget_set_valign(s->wrapper, GTK_ALIGN_END);
+        gtk_widget_set_margin_bottom(s->wrapper, em);
+        if (pos == VOX_POS_BOTTOM_LEFT) {
+            gtk_widget_set_halign(s->wrapper, GTK_ALIGN_START);
+            gtk_widget_set_margin_start(s->wrapper, sm);
+        } else if (pos == VOX_POS_BOTTOM_RIGHT) {
+            gtk_widget_set_halign(s->wrapper, GTK_ALIGN_END);
+            gtk_widget_set_margin_end(s->wrapper, sm);
+        } else {
+            gtk_widget_set_halign(s->wrapper, GTK_ALIGN_CENTER);
+        }
+    } else if (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT) {
+        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+        if (pos == VOX_POS_TOP_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
+        if (pos == VOX_POS_TOP_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        gtk_widget_set_size_request(s->overlay, SET_SURF_W, SET_SURF_H);
+        gtk_widget_set_size_request(s->bg_area, SET_SURF_W, SET_SURF_H);
+        gtk_window_set_default_size(win, SET_SURF_W, SET_SURF_H);
+        gtk_widget_set_valign(s->wrapper, GTK_ALIGN_START);
+        gtk_widget_set_margin_top(s->wrapper, em);
+        if (pos == VOX_POS_TOP_LEFT) {
+            gtk_widget_set_halign(s->wrapper, GTK_ALIGN_START);
+            gtk_widget_set_margin_start(s->wrapper, sm);
+        } else if (pos == VOX_POS_TOP_RIGHT) {
+            gtk_widget_set_halign(s->wrapper, GTK_ALIGN_END);
+            gtk_widget_set_margin_end(s->wrapper, sm);
+        } else {
+            gtk_widget_set_halign(s->wrapper, GTK_ALIGN_CENTER);
+        }
+    } else {
+        gtk_widget_set_size_request(s->overlay, SET_CENTER_W, SET_CENTER_H);
+        gtk_widget_set_size_request(s->bg_area, SET_CENTER_W, SET_CENTER_H);
+        gtk_window_set_default_size(win, SET_CENTER_W, SET_CENTER_H);
+        gtk_widget_set_halign(s->wrapper, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(s->wrapper, GTK_ALIGN_END);
+        gtk_widget_set_margin_bottom(s->wrapper, 96);
+    }
+    s->last_edge_margin = -1;
+}
+
+static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) {
+    (void)w;
+    SettingsApp *s = (SettingsApp *)ud;
+    gint64 now = gdk_frame_clock_get_frame_time(clk);
+    double dt = (s->last_frame_us > 0) ? CLAMP((double)(now - s->last_frame_us) / 1e6, 0.001, 0.05) : 0.016;
+    s->last_frame_us = now;
+    s->anim_time += dt;
+
+    vox_spring_step(&s->enter_spring,  1.0, dt);
+    vox_spring_step(&s->cat_spring,    (double)s->cat_idx, dt);
+    vox_spring_step(&s->opt_spring,    (double)s->opt_idx[s->cat_idx], dt);
+    vox_spring_step(&s->l2_spring,     (s->level >= 2) ? 1.0 : 0.0, dt);
+    vox_spring_step(&s->l3_spring,     (s->level >= 3) ? 1.0 : 0.0, dt);
+
+    const SettingOpt *opt = current_opt(s);
+    vox_spring_step(&s->choice_spring, opt_get_value(s, opt->id), dt);
+
+    if (s->mic_stream) {
+        double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
+        double norm = CLAMP((live_db - s->cfg.audio_noise_gate_db) /
+                            fmax(10.0, s->cfg.audio_ceiling_db - s->cfg.audio_noise_gate_db), 0.0, 1.0);
+        vox_spring_step(&s->meter_spring, norm, dt);
+    } else {
+        vox_spring_step(&s->meter_spring, 0.0, dt);
+    }
+
+    int em = (int)lrint((double)s->cfg.edge_margin_px - 18.0 * (1.0 - CLAMP(s->enter_spring.value, 0.0, 1.0)));
+    settings_apply_edge_margin(s, MAX(4, em));
+
+    gtk_widget_queue_draw(s->bg_area);
+    gtk_widget_queue_draw(s->rail_area);
+    return G_SOURCE_CONTINUE;
+}
+
+static void settings_close(SettingsApp *s) {
+    sync_mic_meter(s);
+    if (s->mic_stream) {
+        vox_audio_backend()->stop(s->mic_stream);
+        s->mic_stream = NULL;
+    }
+    if (s->tick_id && s->win) {
+        gtk_widget_remove_tick_callback(s->win, s->tick_id);
+        s->tick_id = 0;
+    }
+    if (s->win) {
+        gtk_layer_set_keyboard_mode(GTK_WINDOW(s->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+        gtk_widget_set_visible(s->win, FALSE);
+        gtk_window_destroy(GTK_WINDOW(s->win));
+        s->win = NULL;
+        GdkDisplay *disp = gdk_display_get_default();
+        if (disp) gdk_display_sync(disp);
+    }
+    g_application_quit(G_APPLICATION(s->app));
+}
+
+static gboolean on_key_pressed(
+    GtkEventControllerKey *ctrl, guint keyval, guint keycode, GdkModifierType state, gpointer ud
+) {
+    (void)ctrl; (void)keycode; (void)state;
+    SettingsApp *s = (SettingsApp *)ud;
+
+    if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
+        int dir = (keyval == GDK_KEY_ISO_Left_Tab || (state & GDK_SHIFT_MASK)) ? -1 : +1;
+        s->cat_idx = (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT;
+        if (s->level == 3) {
+            s->level = 2;
+            sync_mic_meter(s);
+        }
+        vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+        return TRUE;
+    }
+
+    if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q) {
+        if (s->level > 1) {
+            s->level--;
+            sync_mic_meter(s);
+        } else {
+            settings_close(s);
+        }
+        return TRUE;
+    }
+
+    if (keyval == GDK_KEY_Left || keyval == GDK_KEY_h) {
+        if (s->level == 1) {
+            s->cat_idx = (s->cat_idx - 1 + SET_CAT_COUNT) % SET_CAT_COUNT;
+            vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+        } else if (s->level == 2) {
+            int n = kCategories[s->cat_idx].opt_count;
+            s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] - 1 + n) % n;
+        } else {
+            settings_step_value(s, -1);
+        }
+        return TRUE;
+    }
+
+    if (keyval == GDK_KEY_Right || keyval == GDK_KEY_l) {
+        if (s->level == 1) {
+            s->cat_idx = (s->cat_idx + 1) % SET_CAT_COUNT;
+            vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+        } else if (s->level == 2) {
+            int n = kCategories[s->cat_idx].opt_count;
+            s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + 1) % n;
+        } else {
+            settings_step_value(s, +1);
+        }
+        return TRUE;
+    }
+
+    if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k ||
+        keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
+        if (s->level == 1) {
+            s->level = 2;
+            vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+        } else if (s->level == 2) {
+            const SettingOpt *opt = current_opt(s);
+            if (opt->kind == OPT_BOOL && (keyval == GDK_KEY_Return || keyval == GDK_KEY_space)) {
+                settings_step_value(s, +1);
+            } else {
+                s->level = 3;
+                vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
+                sync_mic_meter(s);
+            }
+        } else if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+            s->level = 2;
+            sync_mic_meter(s);
+        }
+        return TRUE;
+    }
+
+    if (keyval == GDK_KEY_Down || keyval == GDK_KEY_j) {
+        if (s->level > 1) {
+            s->level--;
+            sync_mic_meter(s);
+        } else {
+            settings_close(s);
+        }
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer ud) {
+    (void)ctrl;
+    SettingsApp *s = (SettingsApp *)ud;
+    int dir = (dy > 0.0 || dx > 0.0) ? +1 : -1;
+    if (s->level == 1) {
+        s->cat_idx = (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT;
+    } else if (s->level == 2) {
+        int n = kCategories[s->cat_idx].opt_count;
+        s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n;
+    } else {
+        settings_step_value(s, dir);
+    }
+    return TRUE;
+}
+
+static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, gpointer ud) {
+    (void)g; (void)n_press; (void)y;
+    SettingsApp *s = (SettingsApp *)ud;
+    int w = gtk_widget_get_width(s->rail_area);
+    if (w <= 0) return;
+    int idx = CLAMP((int)(x / ((double)w / (double)SET_CAT_COUNT)), 0, SET_CAT_COUNT - 1);
+    s->cat_idx = idx;
+    s->level   = 2;
+    vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+    sync_mic_meter(s);
+}
+
+static void on_activate(GtkApplication *app, gpointer ud) {
+    SettingsApp *s = (SettingsApp *)ud;
+    s->app = app;
+
+    /* Exact same theme-tinted smoked-obsidian frosted glass pill as src/picker.c & src/hud.c! */
+    int bg_r = (int)(s->theme.surface_container_high.r * 255.0 * 0.28 + 5.0);
+    int bg_g = (int)(s->theme.surface_container_high.g * 255.0 * 0.28 + 6.0);
+    int bg_b = (int)(s->theme.surface_container_high.b * 255.0 * 0.28 + 8.0);
+    g_autofree char *css = g_strdup_printf(
+        "window, window.background { background: transparent; }\n"
+        ".settings-pill {\n"
+        "  background-color: rgba(%d, %d, %d, 0.87);\n"
+        "  background-image: linear-gradient(180deg,\n"
+        "    rgba(255, 255, 255, 0.055) 0%%,\n"
+        "    rgba(255, 255, 255, 0.010) 42%%,\n"
+        "    rgba(0, 0, 0, 0.16) 100%%);\n"
+        "  border: none;\n"
+        "  border-radius: 999px;\n"
+        "  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.44);\n"
+        "}\n",
+        bg_r, bg_g, bg_b
+    );
+    s->css_provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(s->css_provider, css);
+    gtk_style_context_add_provider_for_display(
+        gdk_display_get_default(), GTK_STYLE_PROVIDER(s->css_provider),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
+    );
+
+    s->win = gtk_application_window_new(app);
+    gtk_window_set_title(GTK_WINDOW(s->win), "volly-settings");
+    gtk_window_set_decorated(GTK_WINDOW(s->win), FALSE);
+    gtk_window_set_resizable(GTK_WINDOW(s->win), FALSE);
+
+    gtk_layer_init_for_window(GTK_WINDOW(s->win));
+    gtk_layer_set_layer(GTK_WINDOW(s->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
+    /* Matches Hyprland's frosted glass blur layerrule (`match:namespace voxtype-hud`)! */
+    gtk_layer_set_namespace(GTK_WINDOW(s->win), "voxtype-hud");
+    gtk_layer_set_keyboard_mode(GTK_WINDOW(s->win), GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
+    gtk_layer_set_exclusive_zone(GTK_WINDOW(s->win), -1);
+
+    s->overlay = gtk_overlay_new();
+    s->bg_area = gtk_drawing_area_new();
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(s->bg_area), on_draw_bg, s, NULL);
+    gtk_overlay_set_child(GTK_OVERLAY(s->overlay), s->bg_area);
+
+    s->wrapper = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    s->rail_pill = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(s->rail_pill, "settings-pill");
+    gtk_widget_set_size_request(s->rail_pill, SET_PILL_W, SET_PILL_H);
+
+    s->rail_area = gtk_drawing_area_new();
+    gtk_widget_set_hexpand(s->rail_area, TRUE);
+    gtk_widget_set_vexpand(s->rail_area, TRUE);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(s->rail_area), on_draw_rail, s, NULL);
+
+    GtkGesture *click = gtk_gesture_click_new();
+    g_signal_connect(click, "pressed", G_CALLBACK(on_rail_click), s);
+    gtk_widget_add_controller(s->rail_area, GTK_EVENT_CONTROLLER(click));
+
+    gtk_box_append(GTK_BOX(s->rail_pill), s->rail_area);
+    gtk_box_append(GTK_BOX(s->wrapper), s->rail_pill);
+    gtk_overlay_add_overlay(GTK_OVERLAY(s->overlay), s->wrapper);
+    gtk_window_set_child(GTK_WINDOW(s->win), s->overlay);
+
+    GtkEventController *key = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
+    g_signal_connect(key, "key-pressed", G_CALLBACK(on_key_pressed), s);
+    gtk_widget_add_controller(s->win, key);
+
+    GtkEventController *scr = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+    g_signal_connect(scr, "scroll", G_CALLBACK(on_scroll), s);
+    gtk_widget_add_controller(s->win, scr);
+
+    settings_apply_position(s);
+    s->tick_id = gtk_widget_add_tick_callback(s->win, on_settings_tick, s, NULL);
+    gtk_window_present(GTK_WINDOW(s->win));
+}
+
+static gboolean on_sigterm(gpointer ud) {
+    settings_close((SettingsApp *)ud);
+    return G_SOURCE_REMOVE;
+}
+
+int vox_settings_run(const char *config_path) {
+    SettingsApp s;
+    memset(&s, 0, sizeof(s));
+    s.config_path = config_path ? g_strdup(config_path) : vox_config_default_path();
+    vox_paths_init(&s.paths);
+
+    /* Single-instance toggle: pressing Ctrl+Alt+, again cleanly closes an open Quick-Settings HUD! */
+    g_autofree char *pid_file = g_build_filename(s.paths.dir, "settings.pid", NULL);
+    g_autofree char *old_pid_s = vox_read_trimmed(pid_file);
+    if (old_pid_s && *old_pid_s) {
+        pid_t old_pid = (pid_t)strtol(old_pid_s, NULL, 10);
+        if (old_pid > 1 && old_pid != getpid() && kill(old_pid, 0) == 0) {
+            kill(old_pid, SIGTERM);
+            g_free(s.config_path);
+            vox_paths_clear(&s.paths);
+            return 0;
+        }
+    }
+    char my_pid[32];
+    snprintf(my_pid, sizeof(my_pid), "%d", (int)getpid());
+    vox_write_atomic(pid_file, my_pid);
+
+    vox_config_load(&s.cfg, s.config_path, NULL, NULL);
+    g_autofree char *colors_path = vox_theme_colors_path();
+    vox_theme_load(&s.theme, colors_path);
+    s.active_lang = vox_active_language(&s.paths, &s.cfg);
+    volly_hw_probe(&s.hw);
+
+    /* Open directly at Level 2 (HUD) so you immediately see the NMS 2-tier floating menu! */
+    s.level            = 2;
+    s.cat_idx          = 1;
+    s.last_edge_margin = -1;
+
+    vox_spring_init(&s.enter_spring,  0.0, 240.0, 32.0);
+    vox_spring_init(&s.cat_spring,    (double)s.cat_idx, 260.0, 33.0);
+    vox_spring_init(&s.opt_spring,    0.0, 260.0, 33.0);
+    vox_spring_init(&s.l2_spring,     0.0, 240.0, 32.0);
+    vox_spring_init(&s.l3_spring,     0.0, 240.0, 32.0);
+    vox_spring_init(&s.choice_spring, 0.0, 260.0, 33.0);
+    vox_spring_init(&s.meter_spring,  0.0, 320.0, 28.0);
+    atomic_store(&s.mic_db_milli, -7000);
+
+    guint sig_id = g_unix_signal_add(SIGTERM, on_sigterm, &s);
+    GtkApplication *app = gtk_application_new("dev.volly.settings", G_APPLICATION_NON_UNIQUE);
+    g_signal_connect(app, "activate", G_CALLBACK(on_activate), &s);
+    int status = g_application_run(G_APPLICATION(app), 0, NULL);
+
+    if (sig_id) g_source_remove(sig_id);
+    unlink(pid_file);
+    if (s.mic_stream) vox_audio_backend()->stop(s.mic_stream);
+    g_clear_pointer(&s.mist_surf, cairo_surface_destroy);
+    g_clear_object(&s.css_provider);
+    g_object_unref(app);
+    g_free(s.active_lang);
+    g_free(s.config_path);
+    vox_config_clear(&s.cfg);
+    vox_paths_clear(&s.paths);
+    return status;
+}

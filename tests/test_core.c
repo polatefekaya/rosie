@@ -7,6 +7,7 @@
 #include "core/volly_glow.h"
 #include "core/volly_hallucination.h"
 #include "core/volly_history.h"
+#include "core/volly_hw.h"
 #include "core/volly_physics.h"
 #include "core/volly_prompt.h"
 #include "core/volly_voice_cmd.h"
@@ -275,6 +276,44 @@ static bool test_core_glow_renderer(void) {
     return true;
 }
 
+static bool test_core_hw_and_config_writer(void) {
+    VollyHwInfo hw;
+    volly_hw_probe(&hw);
+    ASSERT_TRUE(hw.cpu_threads >= 1);
+    ASSERT_TRUE(hw.gpu_name[0] != '\0');
+    VollyTierSpec sp = volly_hw_tier_spec(hw.recommended_tier);
+    ASSERT_TRUE(sp.model_tag && sp.model_tag[0] != '\0');
+
+    char *rt = volly_user_runtime_dir();
+    char *cfg_p = volly_fs_join(rt, "volly-writer-test.toml");
+    free(rt);
+    volly_fs_unlink(cfg_p);
+
+    const char *orig =
+        "# Keep my top comment!\n"
+        "[hud]\n"
+        "position = \"bottom-center\" # inline note\n"
+        "glow_intensity = 1.0\n";
+    ASSERT_TRUE(volly_fs_write_atomic(cfg_p, orig, strlen(orig)));
+
+    ASSERT_TRUE(volly_config_write_key(cfg_p, "hud", "position", "\"top-right\""));
+    ASSERT_TRUE(volly_config_write_key(cfg_p, "audio", "noise_gate_db", "-28.0"));
+
+    char *raw = volly_fs_read_file(cfg_p, NULL);
+    ASSERT_TRUE(raw && strstr(raw, "# Keep my top comment!") != NULL);
+    ASSERT_TRUE(strstr(raw, "# inline note") != NULL);
+    free(raw);
+
+    VollyConfig c = {0};
+    volly_config_load(&c, cfg_p, NULL, NULL);
+    ASSERT_EQ_INT(c.position, VOLLY_POS_TOP_RIGHT);
+    ASSERT_TRUE(fabs(c.audio_noise_gate_db - (-28.0)) < 0.01);
+    volly_config_clear(&c);
+    volly_fs_unlink(cfg_p);
+    free(cfg_p);
+    return true;
+}
+
 int main(void) {
     printf("Volly Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -284,6 +323,7 @@ int main(void) {
     run_case("hallucination+vcmd: trailing send + phantom",    test_core_hallucination_and_voice_cmds);
     run_case("history: pure-C17 JSONL RAM + disk rings",       test_core_history_ring);
     run_case("glow: pure-C17 portable GPU BGRA renderer",      test_core_glow_renderer);
+    run_case("hw+writer: GPU tier probe & TOML writer",        test_core_hw_and_config_writer);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;
