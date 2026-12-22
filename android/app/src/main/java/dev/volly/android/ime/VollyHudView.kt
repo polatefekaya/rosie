@@ -3,9 +3,13 @@ package dev.volly.android.ime
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ComposeShader
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -24,22 +28,20 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * Unified 60/120 Hz Floating Volly Voice HUD & Borderless Vector Control Dock.
+ * Unified 60/120 Hz Floating Volly Voice HUD — 1:1 Linux Volly parity (`src/render.c` + `src/caption.c`).
  *
- * 1:1 visual & motion parity with Linux Volly (`src/render.c` + `src/caption.c`):
- *  - ZERO borders anywhere, ZERO green status dots, ZERO opaque bar seams
- *  - Authentic Linux Cairo dual-layer flowing 3-color ambient wash (`VollyCairoGlow`)
- *  - Soft dark readability mist directly behind floating kinetic words (`caption.c`)
- *  - Overdamped kinetic word springs + LCP preservation + 2-line wrap + expressive loudness
- *  - Crisp custom-drawn vector control icons integrated seamlessly into the bottom wash
- *  - Zero per-frame heap allocations & 0.0% idle CPU once settled
+ * Layout:
+ *  - Top: Floating kinetic expressive captions with rich feathered dark mist + soft text drop shadow
+ *  - Bottom: Low-profile single row -> [Keyboard | EN | History]  [ Borderless Smoked-Obsidian Pill ]  [Settings | Backspace | Send]
+ *  - Glow: Wide dual-layer flowing Linux Cairo 3-color wash fanning generously out behind the pill & controls
+ *  - Processing: Feathered single flowing ribbon (halo + core) + feathered radial center cushion + smooth Sent state
  */
 class VollyHudView(
     context: Context,
     private val fixedHeightPx: Int = 0,
 ) : View(context) {
 
-    enum class Mode { IDLE, RECORDING, PROCESSING }
+    enum class Mode { IDLE, RECORDING, PROCESSING, DONE }
 
     enum class Action { KEYBOARD, LANG, HISTORY, SETTINGS, BACKSPACE, SEND }
 
@@ -52,7 +54,7 @@ class VollyHudView(
     var holdToTalk: Boolean = false
 
     private val dp = resources.displayMetrics.density
-    private val resolvedHeightPx = if (fixedHeightPx > 0) fixedHeightPx else (182f * dp).toInt()
+    private val resolvedHeightPx = if (fixedHeightPx > 0) fixedHeightPx else (164f * dp).toInt()
     private fun spPx(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v, resources.displayMetrics)
 
@@ -66,11 +68,12 @@ class VollyHudView(
     private var stageText: String = "Polishing"
     private var statusHint: String = "Tap to speak"
     private var recordStartMs: Long = 0L
+    private var doneUntilMs: Long = 0L
 
     @Volatile private var latestMicLevel: Float = 0f
 
-    // --- Overdamped Waveform Physics (zeta >= 1.0 -> zero bounce / zero jitter!) ---
-    private val barCount = 26
+    // --- Overdamped Waveform & Transition Physics ---
+    private val barCount = 24
     private val rawLevels = FloatArray(barCount)
     private val barVals = FloatArray(barCount) { 0.08f }
     private val barVels = FloatArray(barCount)
@@ -79,12 +82,13 @@ class VollyHudView(
     }
     private var smoothVol = 0f
     private var barScrollAccum = 0f
-    private var glowAlpha = 0.55f
+    private var glowAlpha = 0.62f
+    private var pillContentAlpha = 1f
     private var animTime = 0f
     private var lastFrameMs = 0L
     private var animating = false
 
-    // --- Touch tracking for pill + 6 borderless vector actions ---
+    // --- Touch tracking ---
     private var pressedAction: Action? = null
     private var pillPressed = false
     private val actionRects = Array(Action.entries.size) { RectF() }
@@ -142,14 +146,20 @@ class VollyHudView(
     private var captionBoundsCy = 0f
     private var captionLineCount = 0
 
-    // --- Shared Cairo Glow + Reusable Paints & Paths (ZERO per-frame allocs!) ---
+    // --- Shared Cairo Glow + Reusable Shaders, Paints & Paths (ZERO per-frame allocs!) ---
     private val cairoGlow = VollyCairoGlow()
     private val pillRect = RectF()
-    private val scrimRect = RectF()
     private val iconPath = Path()
+    private val ribbonPath = Path()
     private val tmpRect = RectF()
+    private val ribbonMatrix = Matrix()
 
     private var waveBarShader: LinearGradient? = null
+    private var ribbonSpectrum: LinearGradient? = null
+    private var ribbonFeather: LinearGradient? = null
+    private var ribbonShader: ComposeShader? = null
+    private var cushionShader: RadialGradient? = null
+
     private var cachedPalKey: String = ""
     private var cachedW: Int = 0
     private var cachedH: Int = 0
@@ -161,6 +171,19 @@ class VollyHudView(
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pressGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val ribbonHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 7.5f * dp
+    }
+    private val ribbonCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 2.5f * dp
+    }
+    private val cushionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -169,6 +192,9 @@ class VollyHudView(
     }
     private val iconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val captionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        setShadowLayer(7.5f * dp, 0f, 2f * dp, Color.argb(235, 0, 0, 0))
+    }
 
     private val boldTypeface = Typeface.create("sans-serif", Typeface.BOLD)
     private val medTypeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -192,11 +218,15 @@ class VollyHudView(
         cachedPal = VollyPalettes.colors(paletteName, editMode)
         cachedAccent = VollyPalettes.accentColor(paletteName, editMode)
 
-        // Geometry: top captions (~68dp) -> center borderless pill (~46dp) -> bottom vector controls (~44dp) -> gesture pad (~10dp)
-        val controlsCy = h - 26f * dp
+        // Single sleek bottom row: [3 Left Controls] [ Borderless Pill ] [3 Right Controls]
+        // Pill sits low near the bottom bezel right in the heart of the vibrant Cairo glow!
+        val compact = w < 440f * dp
         val pillH = 44f * dp
-        val pillW = min(w - 40f * dp, 256f * dp)
-        val pillCy = controlsCy - 45f * dp
+        val pillCy = h - 30f * dp
+        val cellW = if (compact) max(30f * dp, (w - 178f * dp) / 6.4f) else min(46f * dp, (w - 280f * dp) / 6.5f)
+        val sideGap = if (compact) 4f * dp else 12f * dp
+        val maxPillW = w - (cellW * 6f + sideGap * 2f + 16f * dp)
+        val pillW = min(max(152f * dp, maxPillW), if (compact) 186f * dp else 248f * dp)
 
         pillRect.set(
             (w - pillW) * 0.5f,
@@ -204,36 +234,80 @@ class VollyHudView(
             (w + pillW) * 0.5f,
             pillCy + pillH * 0.5f,
         )
-        scrimRect.set(
-            pillRect.centerX() - 48f * dp,
-            pillRect.centerY() - 12f * dp,
-            pillRect.centerX() + 48f * dp,
-            pillRect.centerY() + 12f * dp,
-        )
 
-        // Centered compact 6-control row (never stretches across a wide tablet!)
-        val dockW = min(w - 24f * dp, 348f * dp)
-        val dockLeft = (w - dockW) * 0.5f
-        val cellW = dockW / Action.entries.size.toFloat()
-        val cellH = 40f * dp
-        for (i in Action.entries.indices) {
-            val cx = dockLeft + (i + 0.5f) * cellW
-            actionRects[i].set(cx - cellW * 0.5f, controlsCy - cellH * 0.5f, cx + cellW * 0.5f, controlsCy + cellH * 0.5f)
+        val cellH = 42f * dp
+        // Left 3: KEYBOARD (0), LANG (1), HISTORY (2)
+        val leftStart = pillRect.left - sideGap - cellW * 3f
+        for (i in 0..2) {
+            val cx = leftStart + (i + 0.5f) * cellW
+            actionRects[i].set(cx - cellW * 0.5f, pillCy - cellH * 0.5f, cx + cellW * 0.5f, pillCy + cellH * 0.5f)
+        }
+        // Right 3: SETTINGS (3), BACKSPACE (4), SEND (5)
+        val rightStart = pillRect.right + sideGap
+        for (i in 0..2) {
+            val cx = rightStart + (i + 0.5f) * cellW
+            actionRects[3 + i].set(cx - cellW * 0.5f, pillCy - cellH * 0.5f, cx + cellW * 0.5f, pillCy + cellH * 0.5f)
         }
 
-        val waveLeft = pillRect.left + 64f * dp
-        val waveRight = pillRect.right - 18f * dp
+        // Waveform horizontal gradient inside pill
+        val waveLeft = pillRect.left + 56f * dp
+        val waveRight = pillRect.right - 16f * dp
         waveBarShader = LinearGradient(
             waveLeft, pillRect.top, waveRight, pillRect.bottom,
             cachedPal, null, Shader.TileMode.CLAMP,
         )
         barPaint.shader = waveBarShader
+
+        // Exact Linux `VOX_MODE_TRANSCRIBING` feathered ribbon shader:
+        // 13-stop cyclic 3-color LinearGradient masked by 7-stop horizontal alpha feather!
+        val rLeft = pillRect.left + 10f * dp
+        val rRight = pillRect.right - 10f * dp
+        val rSpan = max(24f, rRight - rLeft)
+        val stops = IntArray(13)
+        val pos = FloatArray(13)
+        for (i in 0..12) {
+            val u = i / 12.0
+            stops[i] = VollyPalettes.sampleCycle(cachedPal, u)
+            pos[i] = u.toFloat()
+        }
+        ribbonSpectrum = LinearGradient(rLeft, 0f, rLeft + rSpan, 0f, stops, pos, Shader.TileMode.REPEAT)
+        ribbonFeather = LinearGradient(
+            rLeft, 0f, rRight, 0f,
+            intArrayOf(
+                Color.argb(0, 255, 255, 255),
+                Color.argb(107, 255, 255, 255),
+                Color.argb(235, 255, 255, 255),
+                Color.argb(255, 255, 255, 255),
+                Color.argb(235, 255, 255, 255),
+                Color.argb(107, 255, 255, 255),
+                Color.argb(0, 255, 255, 255),
+            ),
+            floatArrayOf(0.00f, 0.14f, 0.34f, 0.50f, 0.66f, 0.86f, 1.00f),
+            Shader.TileMode.CLAMP,
+        )
+        ribbonShader = ComposeShader(ribbonSpectrum!!, ribbonFeather!!, PorterDuff.Mode.DST_IN)
+        ribbonHaloPaint.shader = ribbonShader
+        ribbonCorePaint.shader = ribbonShader
+
+        // Feathered radial cushion behind "Polishing"/"Transcribing" (exact Linux render.c:403!)
+        cushionShader = RadialGradient(
+            0f, 0f, 1f,
+            intArrayOf(
+                Color.argb(175, 8, 10, 14),
+                Color.argb(105, 8, 10, 14),
+                Color.TRANSPARENT,
+            ),
+            floatArrayOf(0.00f, 0.55f, 1.00f),
+            Shader.TileMode.CLAMP,
+        )
+        cushionPaint.shader = cushionShader
+
         layoutDirty = true
     }
 
     fun setTheme(palette: String, intensity: Float) {
         val norm = palette.lowercase()
-        val clamped = intensity.coerceIn(0f, 1.5f)
+        val clamped = intensity.coerceIn(0f, 1.6f)
         if (paletteName != norm || abs(glowIntensity - clamped) > 0.01f) {
             paletteName = norm
             glowIntensity = clamped
@@ -263,10 +337,12 @@ class VollyHudView(
 
     fun setMode(newMode: Mode, isEdit: Boolean = false, stage: String = "Polishing") {
         val palChanged = (editMode != isEdit)
+        val modeChanged = (mode != newMode)
         mode = newMode
         editMode = isEdit
         stageText = stage
         if (palChanged) cachedPalKey = ""
+        if (modeChanged) pillContentAlpha = 0f
 
         when (newMode) {
             Mode.RECORDING -> {
@@ -284,6 +360,14 @@ class VollyHudView(
             }
             Mode.PROCESSING -> {
                 latestMicLevel = 0f
+                startAnim()
+            }
+            Mode.DONE -> {
+                latestMicLevel = 0f
+                kineticWords.clear()
+                streamText = ""
+                captionLineCount = 0
+                doneUntilMs = SystemClock.elapsedRealtime() + 720L
                 startAnim()
             }
             Mode.IDLE -> {
@@ -317,7 +401,6 @@ class VollyHudView(
         }
     }
 
-    /** Lock-free audio level from VollyMicRecorder thread (ZERO Handler spam). */
     fun updateLiveLevel(level01: Float) {
         latestMicLevel = level01.coerceIn(0f, 1f)
     }
@@ -329,7 +412,6 @@ class VollyHudView(
         val baseOffset = msg.words.size - incoming.size
         if (incoming.isEmpty()) return
 
-        // 1. Preserve surviving words even when leading words scroll off
         val firstNorm = normalizeKey(incoming[0].text)
         if (kineticWords.isNotEmpty()) {
             var shift = 0
@@ -342,7 +424,6 @@ class VollyHudView(
             if (shift > 0) kineticWords.subList(0, shift).clear()
         }
 
-        // 2. Keep longest common prefix in-place
         var lcp = 0
         val lim = min(kineticWords.size, incoming.size)
         while (lcp < lim) {
@@ -357,13 +438,12 @@ class VollyHudView(
             lcp++
         }
 
-        // 3. Replace unstable suffix with freshly sprung words
         if (kineticWords.size > lcp) kineticWords.subList(lcp, kineticWords.size).clear()
         for (i in lcp until incoming.size) {
             val iw = incoming[i]
             val u = iw.loudness.toDouble().coerceIn(0.0, 1.0)
             val shaped = 0.55 * (ln1p(2.5 * u) / ln1p(2.5)) + 0.45 * u.pow(1.35)
-            val px = spPx((13.0 + 8.5 * shaped).toFloat())
+            val px = spPx((13.5 + 8.5 * shaped).toFloat())
             val bold = u >= 0.52
             val w = measureWordWidth(iw.text, px, bold)
             kineticWords.add(
@@ -395,9 +475,9 @@ class VollyHudView(
     }
 
     private fun measureWordWidth(text: String, sizePx: Float, bold: Boolean): Float {
-        textPaint.textSize = sizePx
-        textPaint.typeface = if (bold) boldTypeface else medTypeface
-        return textPaint.measureText(text)
+        captionPaint.textSize = sizePx
+        captionPaint.typeface = if (bold) boldTypeface else medTypeface
+        return captionPaint.measureText(text)
     }
 
     private fun layoutKineticWords(w: Float) {
@@ -407,8 +487,8 @@ class VollyHudView(
             return
         }
 
-        val padX = 18f * dp
-        val maxW = min(max(80f, w - padX * 2f), 560f * dp)
+        val padX = 20f * dp
+        val maxW = min(max(80f, w - padX * 2f), 580f * dp)
         val spaceW = 5.5f * dp
 
         val lines = ArrayList<ArrayList<KineticWord>>(4)
@@ -432,10 +512,10 @@ class VollyHudView(
 
         val shown = if (lines.size > 2) lines.subList(lines.size - 2, lines.size) else lines
         captionLineCount = shown.size
-        val captionTop = 10f * dp
-        val captionBottom = pillRect.top - 10f * dp
+        val captionTop = 14f * dp
+        val captionBottom = pillRect.top - 14f * dp
         val captionCenterY = (captionTop + captionBottom) * 0.5f
-        val lineStep = 27f * dp
+        val lineStep = 28f * dp
         val firstBaseline = if (shown.size == 1) {
             captionCenterY + 6f * dp
         } else {
@@ -489,7 +569,7 @@ class VollyHudView(
     }
 
     private fun hitPill(x: Float, y: Float): Boolean {
-        val pad = 12f * dp
+        val pad = 8f * dp
         return x >= pillRect.left - pad && x <= pillRect.right + pad &&
             y >= pillRect.top - pad && y <= pillRect.bottom + pad
     }
@@ -561,6 +641,18 @@ class VollyHudView(
         lastFrameMs = now
         animTime += dt
 
+        // Auto-settle DONE ("Sent") smoothly back to IDLE
+        if (mode == Mode.DONE && now >= doneUntilMs) {
+            mode = Mode.IDLE
+            pillContentAlpha = 0f
+            statusHint = when {
+                !connected -> "Connecting…"
+                editMode -> "Voice Edit"
+                holdToTalk -> "Hold to speak"
+                else -> "Tap to speak"
+            }
+        }
+
         // 1. Sample lock-free mic level & step overdamped springs
         val targetVol = if (mode == Mode.RECORDING) latestMicLevel else 0f
         smoothVol += (targetVol - smoothVol) * min(1f, dt * 16f)
@@ -574,6 +666,11 @@ class VollyHudView(
         }
 
         var anyMoving = false
+        if (pillContentAlpha < 1f) {
+            pillContentAlpha = min(1f, pillContentAlpha + dt * 7.5f)
+            if (pillContentAlpha < 0.995f) anyMoving = true
+        }
+
         for (i in 0 until barCount) {
             val tgt = if (mode == Mode.RECORDING) max(0.08f, rawLevels[i]) else 0.08f
             val acc = 220f * (tgt - barVals[i]) - 30f * barVels[i]
@@ -592,75 +689,76 @@ class VollyHudView(
         }
 
         val targetGlow = when (mode) {
-            Mode.RECORDING -> 0.92f + 0.25f * smoothVol
-            Mode.PROCESSING -> 0.96f
-            Mode.IDLE -> if (editMode) 0.72f else 0.56f
+            Mode.RECORDING -> 0.98f + 0.28f * smoothVol
+            Mode.PROCESSING -> 1.05f
+            Mode.DONE -> 0.92f
+            Mode.IDLE -> if (editMode) 0.78f else 0.64f
         }
         glowAlpha += (targetGlow - glowAlpha) * min(1f, dt * 7f)
         if (abs(targetGlow - glowAlpha) > 0.008f) anyMoving = true
 
-        // 2. Linux Cairo Layer 1: Wide elliptical dark contrast veil anchored at bottom edge
-        //    (gives effortless readability over bright or dark apps with ZERO hard box edge!)
+        // 2. Wide feathered dark contrast scrim anchored at bottom edge
         val ox = w * 0.5f
         val oy = h
-        val baseSpan = max(pillRect.width(), 320f * dp)
-        val scrimRx = min(max(baseSpan * 1.45f, w * 0.56f), w * 0.65f)
+        val dockSpan = max(pillRect.width() + 260f * dp, 380f * dp)
+        val scrimRx = min(max(dockSpan * 1.15f, w * 0.62f), w * 0.74f)
         val scrimRy = h * 0.98f
-        cairoGlow.drawDarkScrim(canvas, ox, oy, scrimRx, scrimRy, 0.88f)
+        cairoGlow.drawDarkScrim(canvas, ox, oy, scrimRx, scrimRy, 0.90f)
 
-        // Extra soft feathered readability mist behind live captions (just like Linux src/caption.c!)
+        // Stronger soft feathered readability mist directly behind floating live captions!
         if (captionLineCount > 0 || streamText.isNotBlank()) {
-            val mistRx = min(w * 0.48f, max(captionBoundsW * 0.62f + 56f * dp, 180f * dp))
-            val mistRy = if (captionLineCount >= 2) 48f * dp else 34f * dp
-            val mistCy = if (captionLineCount > 0) captionBoundsCy else (10f * dp + pillRect.top - 10f * dp) * 0.5f
-            cairoGlow.drawDarkScrim(canvas, ox, mistCy, mistRx, mistRy, 0.72f)
+            val mistRx = min(w * 0.50f, max(captionBoundsW * 0.68f + 76f * dp, 210f * dp))
+            val mistRy = if (captionLineCount >= 2) 54f * dp else 40f * dp
+            val mistCy = if (captionLineCount > 0) captionBoundsCy else (14f * dp + pillRect.top - 14f * dp) * 0.5f
+            cairoGlow.drawDarkScrim(canvas, ox, mistCy, mistRx, mistRy, 0.88f)
         }
 
-        // 3. Linux Cairo Layer 2 & 3: Dual-layer vibrant flowing 3-color ambient wash!
+        // 3. Bigger, wider vibrant dual-layer Linux Cairo 3-color wash fanning out to both sides!
         val k = glowIntensity * glowAlpha
         if (k > 0.01f) {
             val speed = when (mode) {
-                Mode.PROCESSING -> 0.58f
+                Mode.PROCESSING -> 0.60f
                 Mode.RECORDING -> 0.30f
+                Mode.DONE -> 0.24f
                 Mode.IDLE -> 0.14f
             }
             val phase = animTime * speed
-            val wideRx = min(baseSpan * (1.28f + 0.14f * smoothVol), w * 0.54f)
-            val wideRy = h * (0.82f + 0.12f * smoothVol)
+            val wideRx = min(max(dockSpan * 1.12f, w * 0.56f) * (1.0f + 0.10f * smoothVol), w * 0.72f)
+            val wideRy = h * (0.94f + 0.10f * smoothVol)
             cairoGlow.drawUnifiedWash(
                 canvas, paletteName, editMode,
                 ox, oy, wideRx, wideRy,
-                phase, min(0.68f, 0.52f * k),
+                phase, min(0.76f, 0.58f * k),
             )
 
-            // Intense vibrant bottom bezel rim wash hugging the pill & controls
-            val rimRx = min(baseSpan * 0.94f, w * 0.46f)
-            val rimRy = h * 0.46f
+            // Intense vibrant bottom rim wash hugging the pill & all 6 side controls
+            val rimRx = min(max(dockSpan * 0.88f, w * 0.48f), w * 0.62f)
+            val rimRy = h * 0.58f
             cairoGlow.drawUnifiedWash(
                 canvas, paletteName, editMode,
                 ox, oy, rimRx, rimRy,
-                phase * 1.45f + 0.18f, min(0.84f, 0.66f * k),
+                phase * 1.45f + 0.18f, min(0.92f, 0.74f * k),
             )
         }
 
         // 4. Floating Kinetic Expressive Captions (above the pill)
         drawKineticCaptions(canvas, w)
 
-        // 5. Borderless Smoked-Obsidian Volly Pill (ZERO stroke border, ZERO green dot!)
+        // 5. Left 3 + Right 3 Borderless Vector Controls flanking the pill
+        drawSideControls(canvas)
+
+        // 6. Borderless Smoked-Obsidian Volly Pill (ZERO borders, ZERO green dot!)
         val radius = pillRect.height() * 0.5f
-        pillPaint.color = if (pillPressed) Color.argb(236, 20, 26, 38) else Color.argb(224, 10, 14, 21)
+        pillPaint.color = if (pillPressed) Color.argb(236, 20, 26, 38) else Color.argb(226, 10, 14, 21)
         canvas.drawRoundRect(pillRect, radius, radius, pillPaint)
 
         when (mode) {
             Mode.IDLE -> drawIdlePill(canvas, pillRect)
             Mode.RECORDING -> drawRecordingPill(canvas, pillRect, now)
             Mode.PROCESSING -> drawProcessingPill(canvas, pillRect)
+            Mode.DONE -> drawDonePill(canvas, pillRect)
         }
 
-        // 6. Seamless Borderless Vector Controls (sitting right inside the bottom glow!)
-        drawControlDock(canvas)
-
-        // Idle keeps gentle ambient breathing only while active or settling (0% idle CPU when settled)
         val keepRunning = (mode != Mode.IDLE) || anyMoving
         if (keepRunning) {
             postInvalidateOnAnimation()
@@ -671,58 +769,69 @@ class VollyHudView(
 
     private fun drawKineticCaptions(canvas: Canvas, w: Float) {
         if (streamText.isNotBlank()) {
-            val padX = 18f * dp
-            val maxW = min(max(80f, w - padX * 2f), 560f * dp)
-            textPaint.typeface = medTypeface
-            textPaint.textSize = spPx(15.5f)
-            textPaint.color = Color.argb(248, 245, 249, 255)
-            textPaint.textAlign = Paint.Align.CENTER
+            val padX = 20f * dp
+            val maxW = min(max(80f, w - padX * 2f), 580f * dp)
+            captionPaint.typeface = medTypeface
+            captionPaint.textSize = spPx(15.5f)
+            captionPaint.color = Color.argb(250, 246, 250, 255)
+            captionPaint.textAlign = Paint.Align.CENTER
             var disp = streamText.trim()
-            while (disp.length > 10 && textPaint.measureText(disp) > maxW) {
+            while (disp.length > 10 && captionPaint.measureText(disp) > maxW) {
                 disp = "…" + disp.substring(disp.length - (disp.length * 0.85f).toInt())
             }
-            val cy = (10f * dp + pillRect.top - 10f * dp) * 0.5f + 5f * dp
-            canvas.drawText(disp, w * 0.5f, cy, textPaint)
+            val cy = (14f * dp + pillRect.top - 14f * dp) * 0.5f + 5f * dp
+            canvas.drawText(disp, w * 0.5f, cy, captionPaint)
             return
         }
 
         if (kineticWords.isEmpty()) return
 
         val c2 = cachedPal[2]
-        val activeR = (Color.red(c2) * 0.55f + 255f * 0.45f).toInt().coerceIn(0, 255)
-        val activeG = (Color.green(c2) * 0.55f + 255f * 0.45f).toInt().coerceIn(0, 255)
-        val activeB = (Color.blue(c2) * 0.55f + 255f * 0.45f).toInt().coerceIn(0, 255)
-        textPaint.textAlign = Paint.Align.LEFT
+        val activeR = (Color.red(c2) * 0.50f + 255f * 0.50f).toInt().coerceIn(0, 255)
+        val activeG = (Color.green(c2) * 0.50f + 255f * 0.50f).toInt().coerceIn(0, 255)
+        val activeB = (Color.blue(c2) * 0.50f + 255f * 0.50f).toInt().coerceIn(0, 255)
+        captionPaint.textAlign = Paint.Align.LEFT
 
         for (kw in kineticWords) {
             if (!kw.visible) continue
-            val a = (kw.alpha.value.coerceIn(0f, 1f) * if (kw.committed) 250f else 228f).toInt()
+            val a = (kw.alpha.value.coerceIn(0f, 1f) * if (kw.committed) 252f else 232f).toInt()
             if (a <= 2) continue
 
             val scale = kw.pop.value.coerceIn(0.75f, 1.05f)
             val drawX = kw.xPos.value
             val drawY = kw.yPos.value + kw.yOff.value * dp
 
-            textPaint.textSize = kw.textSizePx * scale
-            textPaint.typeface = if (kw.bold) boldTypeface else medTypeface
-            textPaint.color = if (kw.committed) {
-                Color.argb(a, 246, 250, 255)
+            captionPaint.textSize = kw.textSizePx * scale
+            captionPaint.typeface = if (kw.bold) boldTypeface else medTypeface
+            captionPaint.color = if (kw.committed) {
+                Color.argb(a, 248, 251, 255)
             } else {
                 Color.argb(a, activeR, activeG, activeB)
             }
-            canvas.drawText(kw.text, drawX, drawY, textPaint)
+            canvas.drawText(kw.text, drawX, drawY, captionPaint)
         }
     }
 
     private fun drawIdlePill(canvas: Canvas, r: RectF) {
-        // Pure centered typography — ZERO green dot!
+        val alpha = (pillContentAlpha * 238f).toInt().coerceIn(0, 255)
         textPaint.typeface = medTypeface
         textPaint.textSize = spPx(14f)
-        textPaint.color = if (connected) Color.argb(236, 240, 246, 255) else Color.argb(220, 251, 191, 36)
+        textPaint.color = if (connected) Color.argb(alpha, 240, 246, 255) else Color.argb(alpha, 251, 191, 36)
         textPaint.textAlign = Paint.Align.CENTER
         val fm = textPaint.fontMetrics
         val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
         canvas.drawText(statusHint, r.centerX(), ty, textPaint)
+    }
+
+    private fun drawDonePill(canvas: Canvas, r: RectF) {
+        val alpha = (pillContentAlpha * 245f).toInt().coerceIn(0, 255)
+        textPaint.typeface = medTypeface
+        textPaint.textSize = spPx(14f)
+        textPaint.color = Color.argb(alpha, Color.red(cachedAccent), Color.green(cachedAccent), Color.blue(cachedAccent))
+        textPaint.textAlign = Paint.Align.CENTER
+        val fm = textPaint.fontMetrics
+        val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(stageText, r.centerX(), ty, textPaint)
     }
 
     private fun drawRecordingPill(canvas: Canvas, r: RectF, nowMs: Long) {
@@ -734,18 +843,20 @@ class VollyHudView(
             cachedTimerText = if (secs < 10) "$mins:0$secs" else "$mins:$secs"
         }
 
+        val alpha = (pillContentAlpha * 235f).toInt().coerceIn(0, 255)
         textPaint.typeface = medTypeface
-        textPaint.textSize = spPx(13f)
-        textPaint.color = Color.argb(230, 232, 240, 250)
+        textPaint.textSize = spPx(12.5f)
+        textPaint.color = Color.argb(alpha, 232, 240, 250)
         textPaint.textAlign = Paint.Align.LEFT
         val fm = textPaint.fontMetrics
         val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(cachedTimerText, r.left + 18f * dp, ty, textPaint)
+        canvas.drawText(cachedTimerText, r.left + 16f * dp, ty, textPaint)
 
-        val waveLeft = r.left + 64f * dp
-        val waveRight = r.right - 18f * dp
+        val waveLeft = r.left + 56f * dp
+        val waveRight = r.right - 16f * dp
         val step = max(2f, (waveRight - waveLeft) / (barCount - 1).toFloat())
-        barPaint.strokeWidth = max(2.2f * dp, step * 0.48f)
+        barPaint.strokeWidth = max(2.1f * dp, step * 0.48f)
+        barPaint.alpha = (pillContentAlpha * 255f).toInt().coerceIn(0, 255)
 
         val maxHalfH = r.height() * 0.34f
         for (i in 0 until barCount) {
@@ -755,36 +866,57 @@ class VollyHudView(
         }
     }
 
+    /** Exact Linux `VOX_MODE_TRANSCRIBING`: single edge-feathered flowing ribbon + radial cushion! */
     private fun drawProcessingPill(canvas: Canvas, r: RectF) {
-        val left = r.left + 20f * dp
-        val right = r.right - 20f * dp
-        barPaint.strokeWidth = 2.6f * dp
-        val segs = 24
-        val step = (right - left) / segs
-        val phase = animTime * 4.8f
-        for (i in 0 until segs) {
-            val t0 = i.toFloat() / segs
-            val t1 = (i + 1).toFloat() / segs
-            val y0 = r.centerY() + sin(t0 * 8f + phase) * 5.0f * dp * sin(t0 * Math.PI).toFloat()
-            val y1 = r.centerY() + sin(t1 * 8f + phase) * 5.0f * dp * sin(t1 * Math.PI).toFloat()
-            canvas.drawLine(left + i * step, y0, left + (i + 1) * step, y1, barPaint)
+        val left = r.left + 10f * dp
+        val right = r.right - 10f * dp
+        val span = max(24f, right - left)
+        val midY = r.centerY()
+
+        // Scroll spectrum phase smoothly along the feathered ribbon
+        val phase = (animTime * 0.52f) % 1f
+        ribbonMatrix.setTranslate(phase * span, 0f)
+        ribbonSpectrum?.setLocalMatrix(ribbonMatrix)
+
+        ribbonPath.reset()
+        val pts = 64
+        for (i in 0..pts) {
+            val u = i.toFloat() / pts.toFloat()
+            val x = left + u * span
+            val env = sin(u * Math.PI).toFloat()
+            val envSmooth = env * env
+            val y = midY + sin(u * 13.5f - animTime * 5.2f) * 6.5f * dp * (0.25f + 0.75f * envSmooth)
+            if (i == 0) ribbonPath.moveTo(x, y) else ribbonPath.lineTo(x, y)
         }
 
-        pillPaint.color = Color.argb(215, 10, 14, 21)
-        canvas.drawRoundRect(scrimRect, 12f * dp, 12f * dp, pillPaint)
+        // Dual stroke: wide soft feathered halo + crisp 2.5dp luminous core
+        ribbonHaloPaint.alpha = (pillContentAlpha * 64f).toInt().coerceIn(0, 255)
+        canvas.drawPath(ribbonPath, ribbonHaloPaint)
+        ribbonCorePaint.alpha = (pillContentAlpha * 255f).toInt().coerceIn(0, 255)
+        canvas.drawPath(ribbonPath, ribbonCorePaint)
 
-        textPaint.typeface = boldTypeface
-        textPaint.textSize = spPx(13f)
-        textPaint.color = Color.argb(245, 244, 248, 255)
+        // Tight feathered radial center cushion (ZERO hard pill box!) behind stage label
+        val crx = min(span * 0.30f, 64f * dp)
+        val cry = max(r.height() * 0.44f, 14f * dp)
+        cushionPaint.alpha = (pillContentAlpha * 255f).toInt().coerceIn(0, 255)
+        canvas.save()
+        canvas.translate(r.centerX(), midY)
+        canvas.scale(crx, cry)
+        canvas.drawRect(-1f, -1f, 1f, 1f, cushionPaint)
+        canvas.restore()
+
+        textPaint.typeface = medTypeface
+        textPaint.textSize = spPx(13.5f)
+        textPaint.color = Color.argb((pillContentAlpha * 246f).toInt().coerceIn(0, 255), 246, 250, 255)
         textPaint.textAlign = Paint.Align.CENTER
         val fm = textPaint.fontMetrics
-        val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
+        val ty = midY - (fm.ascent + fm.descent) * 0.5f
         canvas.drawText(stageText, r.centerX(), ty, textPaint)
     }
 
-    /** Crisp custom-vector icons sitting cleanly in the bottom ambient wash (ZERO borders!). */
-    private fun drawControlDock(canvas: Canvas) {
-        val baseCol = Color.argb(205, 224, 234, 248)
+    /** Crisp custom-vector controls flanking the pill (3 left, 3 right, zero borders!). */
+    private fun drawSideControls(canvas: Canvas) {
+        val baseCol = Color.argb(215, 226, 236, 250)
         val hiCol = Color.argb(255, 255, 255, 255)
 
         for (i in Action.entries.indices) {
@@ -795,8 +927,8 @@ class VollyHudView(
             val isPressed = (pressedAction == act)
 
             if (isPressed) {
-                pressGlowPaint.color = Color.argb(42, Color.red(cachedAccent), Color.green(cachedAccent), Color.blue(cachedAccent))
-                canvas.drawCircle(cx, cy, 17f * dp, pressGlowPaint)
+                pressGlowPaint.color = Color.argb(52, Color.red(cachedAccent), Color.green(cachedAccent), Color.blue(cachedAccent))
+                canvas.drawCircle(cx, cy, 18f * dp, pressGlowPaint)
             }
 
             val col = when {
@@ -809,13 +941,12 @@ class VollyHudView(
 
             when (act) {
                 Action.KEYBOARD -> {
-                    // Minimal rounded keyboard outline + 3 key dots + spacebar
-                    tmpRect.set(cx - 9.5f * dp, cy - 6.5f * dp, cx + 9.5f * dp, cy + 6.5f * dp)
-                    canvas.drawRoundRect(tmpRect, 2.5f * dp, 2.5f * dp, iconPaint)
-                    canvas.drawCircle(cx - 4.5f * dp, cy - 2f * dp, 1.1f * dp, iconFillPaint)
-                    canvas.drawCircle(cx, cy - 2f * dp, 1.1f * dp, iconFillPaint)
-                    canvas.drawCircle(cx + 4.5f * dp, cy - 2f * dp, 1.1f * dp, iconFillPaint)
-                    canvas.drawLine(cx - 4f * dp, cy + 2.8f * dp, cx + 4f * dp, cy + 2.8f * dp, iconPaint)
+                    tmpRect.set(cx - 9f * dp, cy - 6.2f * dp, cx + 9f * dp, cy + 6.2f * dp)
+                    canvas.drawRoundRect(tmpRect, 2.4f * dp, 2.4f * dp, iconPaint)
+                    canvas.drawCircle(cx - 4.2f * dp, cy - 1.8f * dp, 1.05f * dp, iconFillPaint)
+                    canvas.drawCircle(cx, cy - 1.8f * dp, 1.05f * dp, iconFillPaint)
+                    canvas.drawCircle(cx + 4.2f * dp, cy - 1.8f * dp, 1.05f * dp, iconFillPaint)
+                    canvas.drawLine(cx - 3.8f * dp, cy + 2.6f * dp, cx + 3.8f * dp, cy + 2.6f * dp, iconPaint)
                 }
                 Action.LANG -> {
                     textPaint.typeface = medTypeface
@@ -827,40 +958,36 @@ class VollyHudView(
                     canvas.drawText(activeLang.uppercase(), cx, ty, textPaint)
                 }
                 Action.HISTORY -> {
-                    // Clean clock-back arc + hands
-                    tmpRect.set(cx - 7.5f * dp, cy - 7.5f * dp, cx + 7.5f * dp, cy + 7.5f * dp)
+                    tmpRect.set(cx - 7.2f * dp, cy - 7.2f * dp, cx + 7.2f * dp, cy + 7.2f * dp)
                     canvas.drawArc(tmpRect, -135f, 290f, false, iconPaint)
-                    canvas.drawLine(cx, cy - 3.5f * dp, cx, cy + 0.5f * dp, iconPaint)
-                    canvas.drawLine(cx, cy + 0.5f * dp, cx + 3.2f * dp, cy + 2.2f * dp, iconPaint)
+                    canvas.drawLine(cx, cy - 3.2f * dp, cx, cy + 0.5f * dp, iconPaint)
+                    canvas.drawLine(cx, cy + 0.5f * dp, cx + 3.0f * dp, cy + 2.0f * dp, iconPaint)
                 }
                 Action.SETTINGS -> {
-                    // Minimal 2-slider tune icon (clean, modern, never fuzzy like a tiny gear!)
-                    canvas.drawLine(cx - 8f * dp, cy - 3.5f * dp, cx + 8f * dp, cy - 3.5f * dp, iconPaint)
-                    canvas.drawLine(cx - 8f * dp, cy + 3.5f * dp, cx + 8f * dp, cy + 3.5f * dp, iconPaint)
-                    canvas.drawCircle(cx - 2.5f * dp, cy - 3.5f * dp, 2.5f * dp, iconFillPaint)
-                    canvas.drawCircle(cx + 3.0f * dp, cy + 3.5f * dp, 2.5f * dp, iconFillPaint)
+                    canvas.drawLine(cx - 7.5f * dp, cy - 3.4f * dp, cx + 7.5f * dp, cy - 3.4f * dp, iconPaint)
+                    canvas.drawLine(cx - 7.5f * dp, cy + 3.4f * dp, cx + 7.5f * dp, cy + 3.4f * dp, iconPaint)
+                    canvas.drawCircle(cx - 2.4f * dp, cy - 3.4f * dp, 2.4f * dp, iconFillPaint)
+                    canvas.drawCircle(cx + 2.8f * dp, cy + 3.4f * dp, 2.4f * dp, iconFillPaint)
                 }
                 Action.BACKSPACE -> {
-                    // Clean delete-left chevron badge + X
                     iconPath.reset()
-                    iconPath.moveTo(cx - 9f * dp, cy)
-                    iconPath.lineTo(cx - 3.5f * dp, cy - 6f * dp)
-                    iconPath.lineTo(cx + 8.5f * dp, cy - 6f * dp)
-                    iconPath.lineTo(cx + 8.5f * dp, cy + 6f * dp)
-                    iconPath.lineTo(cx - 3.5f * dp, cy + 6f * dp)
+                    iconPath.moveTo(cx - 8.5f * dp, cy)
+                    iconPath.lineTo(cx - 3.2f * dp, cy - 5.6f * dp)
+                    iconPath.lineTo(cx + 8.0f * dp, cy - 5.6f * dp)
+                    iconPath.lineTo(cx + 8.0f * dp, cy + 5.6f * dp)
+                    iconPath.lineTo(cx - 3.2f * dp, cy + 5.6f * dp)
                     iconPath.close()
                     canvas.drawPath(iconPath, iconPaint)
-                    canvas.drawLine(cx + 0.5f * dp, cy - 2.4f * dp, cx + 5.0f * dp, cy + 2.4f * dp, iconPaint)
-                    canvas.drawLine(cx + 5.0f * dp, cy - 2.4f * dp, cx + 0.5f * dp, cy + 2.4f * dp, iconPaint)
+                    canvas.drawLine(cx + 0.4f * dp, cy - 2.2f * dp, cx + 4.8f * dp, cy + 2.2f * dp, iconPaint)
+                    canvas.drawLine(cx + 4.8f * dp, cy - 2.2f * dp, cx + 0.4f * dp, cy + 2.2f * dp, iconPaint)
                 }
                 Action.SEND -> {
-                    // Crisp return/send arrow
                     iconPath.reset()
-                    iconPath.moveTo(cx - 7.5f * dp, cy)
+                    iconPath.moveTo(cx - 7.2f * dp, cy)
+                    iconPath.lineTo(cx + 7.2f * dp, cy)
+                    iconPath.moveTo(cx + 2.4f * dp, cy - 5.0f * dp)
                     iconPath.lineTo(cx + 7.5f * dp, cy)
-                    iconPath.moveTo(cx + 2.5f * dp, cy - 5.2f * dp)
-                    iconPath.lineTo(cx + 7.8f * dp, cy)
-                    iconPath.lineTo(cx + 2.5f * dp, cy + 5.2f * dp)
+                    iconPath.lineTo(cx + 2.4f * dp, cy + 5.0f * dp)
                     canvas.drawPath(iconPath, iconPaint)
                 }
             }

@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
@@ -12,16 +11,12 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.text.TextUtils
-import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
 import androidx.core.content.ContextCompat
 import dev.volly.android.net.VollyClient
 import dev.volly.android.net.VollyConfigData
@@ -44,11 +39,11 @@ class VollyImeService : InputMethodService() {
     private var client: VollyClient? = null
     private var mic: VollyMicRecorder? = null
     private var hudView: VollyHudView? = null
-    private var historyOverlay: FrameLayout? = null
-    private var historyList: LinearLayout? = null
+    private var historyView: VollyHistoryView? = null
 
     private var recording = false
     private var processing = false
+    private var pendingAutoSubmit = false
     private var activeAppProfile = "prose"
     private var bsRepeating = false
 
@@ -83,9 +78,10 @@ class VollyImeService : InputMethodService() {
 
         override fun onStage(msg: VwpProtocol.StageMsg) {
             mainHandler.post {
-                val label = when (msg.stage) {
-                    VwpProtocol.STAGE_TRANSCRIBING -> "Transcribing"
-                    VwpProtocol.STAGE_POLISHING -> "Polishing"
+                val label = when {
+                    pendingAutoSubmit -> "Sending"
+                    msg.stage == VwpProtocol.STAGE_TRANSCRIBING -> "Transcribing"
+                    msg.stage == VwpProtocol.STAGE_POLISHING -> "Polishing"
                     else -> msg.detail.ifBlank { "Polishing" }
                 }
                 if (processing) hudView?.setMode(VollyHudView.Mode.PROCESSING, false, label)
@@ -110,13 +106,14 @@ class VollyImeService : InputMethodService() {
         }
 
         override fun onHistory(items: List<VwpProtocol.HistItem>) {
-            mainHandler.post { populateHistoryDrawer(items) }
+            mainHandler.post { historyView?.setItems(items) }
         }
 
         override fun onError(code: Int, message: String) {
             mainHandler.post {
                 recording = false
                 processing = false
+                pendingAutoSubmit = false
                 mic?.stop()
                 hudView?.setMode(VollyHudView.Mode.IDLE)
                 hudView?.setConnectionState(client?.authenticated == true, client?.rttMs ?: 0.0, message)
@@ -125,8 +122,6 @@ class VollyImeService : InputMethodService() {
     }
 
     override fun onCreate() {
-        // Restore true floating bottom-docked InputMethod window theme (Application uses
-        // Theme.AppCompat.NoActionBar for MainActivity, which would otherwise make the IME fullscreen!).
         setTheme(android.R.style.Theme_DeviceDefault_InputMethod)
         super.onCreate()
         prefs = VollyPrefs(this)
@@ -152,7 +147,7 @@ class VollyImeService : InputMethodService() {
 
         val dp = resources.displayMetrics.density
         val isLandscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        val totalHeightPx = ((if (isLandscape) 168f else 184f) * dp).toInt()
+        val totalHeightPx = ((if (isLandscape) 154f else 168f) * dp).toInt()
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -172,7 +167,7 @@ class VollyImeService : InputMethodService() {
             setTheme(cfg.palette, cfg.glowIntensity)
             onPillTap = { toggleRecording() }
             onPillPressDown = { if (!recording && !processing) startRecording() }
-            onPillReleaseUp = { if (recording) stopRecording() }
+            onPillReleaseUp = { if (recording) stopRecording(submitArmed = false) }
             onActionTap = { act ->
                 when (act) {
                     VollyHudView.Action.KEYBOARD -> switchBackToOtherKeyboard()
@@ -182,10 +177,7 @@ class VollyImeService : InputMethodService() {
                     }
                     VollyHudView.Action.HISTORY -> toggleHistoryDrawer()
                     VollyHudView.Action.SETTINGS -> openSettingsApp()
-                    VollyHudView.Action.SEND -> {
-                        hapticTick()
-                        performSubmitAction()
-                    }
+                    VollyHudView.Action.SEND -> handleSendButton()
                     VollyHudView.Action.BACKSPACE -> Unit
                 }
             }
@@ -203,60 +195,25 @@ class VollyImeService : InputMethodService() {
         hudView = hud
         root.addView(hud)
 
-        // Seamless Smoked-Obsidian History Drawer (borderless, exact panel height)
-        val overlay = FrameLayout(this).apply {
+        // Floating blurred/faded Linux picker.c-style History Carousel!
+        val hist = VollyHistoryView(this, totalHeightPx).apply {
             visibility = View.GONE
-            setBackgroundColor(Color.argb(244, 8, 11, 16))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 totalHeightPx,
             )
+            setTheme(cfg.palette, cfg.glowIntensity)
+            onItemSelected = { text ->
+                currentInputConnection?.commitText(text, 1)
+                hapticTick()
+                hudView?.animate()?.alpha(1f)?.setDuration(160L)?.start()
+            }
+            onDismiss = {
+                hudView?.animate()?.alpha(1f)?.setDuration(160L)?.start()
+            }
         }
-        val ovCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            )
-        }
-        val maxColW = minOf(resources.displayMetrics.widthPixels, (480f * dp).toInt())
-        val ovHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((18f * dp).toInt(), (10f * dp).toInt(), (14f * dp).toInt(), (6f * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(maxColW, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        ovHeader.addView(TextView(this).apply {
-            text = "Recent"
-            setTextColor(Color.rgb(236, 242, 252))
-            textSize = 14f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        ovHeader.addView(TextView(this).apply {
-            text = "Close"
-            setTextColor(Color.rgb(156, 172, 194))
-            textSize = 13.5f
-            setPadding((12f * dp).toInt(), (4f * dp).toInt(), (6f * dp).toInt(), (4f * dp).toInt())
-            setOnClickListener { overlay.visibility = View.GONE }
-        })
-        ovCol.addView(ovHeader)
-
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(maxColW, 0, 1f)
-        }
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding((14f * dp).toInt(), 0, (14f * dp).toInt(), (10f * dp).toInt())
-        }
-        historyList = list
-        scroll.addView(list)
-        ovCol.addView(scroll)
-        overlay.addView(ovCol)
-        historyOverlay = overlay
-        root.addView(overlay)
+        historyView = hist
+        root.addView(hist)
 
         return root
     }
@@ -271,6 +228,7 @@ class VollyImeService : InputMethodService() {
         hudView?.holdToTalk = cfg.holdToTalk
         hudView?.setLanguage(cfg.lang)
         hudView?.setTheme(cfg.palette, cfg.glowIntensity)
+        historyView?.setTheme(cfg.palette, cfg.glowIntensity)
 
         if (hostChanged || (cfg.isConfigured && client?.authenticated != true)) {
             client?.connect(cfg)
@@ -287,18 +245,38 @@ class VollyImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
         bsRepeating = false
         mainHandler.removeCallbacks(bsRepeater)
+        pendingAutoSubmit = false
         if (recording) {
             recording = false
             mic?.stop()
             client?.cancelSession()
             hudView?.setMode(VollyHudView.Mode.IDLE)
         }
-        historyOverlay?.visibility = View.GONE
+        historyView?.visibility = View.GONE
+        hudView?.alpha = 1f
     }
 
     private fun toggleRecording() {
         if (processing) return
-        if (recording) stopRecording() else startRecording()
+        if (recording) stopRecording(submitArmed = false) else startRecording()
+    }
+
+    /**
+     * Smart Send button:
+     *  - While recording: finishes & transcribes the dictation, delivers it, THEN sends! (NEVER discards!)
+     *  - While processing: arms auto-submit right after delivery finishes!
+     *  - While idle: sends/submits the current input box immediately!
+     */
+    private fun handleSendButton() {
+        hapticTick()
+        when {
+            recording -> stopRecording(submitArmed = true)
+            processing -> {
+                pendingAutoSubmit = true
+                hudView?.setMode(VollyHudView.Mode.PROCESSING, false, "Sending")
+            }
+            else -> performSubmitAction()
+        }
     }
 
     private fun startRecording() {
@@ -317,6 +295,7 @@ class VollyImeService : InputMethodService() {
             return
         }
 
+        pendingAutoSubmit = false
         val selected = currentInputConnection?.getSelectedText(0)?.toString()?.takeIf { it.isNotBlank() }
         val seq = cli.startSession(cfg, activeAppProfile, editSelection = selected)
         if (seq <= 0) {
@@ -340,23 +319,28 @@ class VollyImeService : InputMethodService() {
         hudView?.setMode(VollyHudView.Mode.RECORDING, isEdit = (selected != null))
     }
 
-    private fun stopRecording() {
+    private fun stopRecording(submitArmed: Boolean) {
         if (!recording) return
         recording = false
         mic?.stop()
         mic = null
         processing = true
+        pendingAutoSubmit = submitArmed
         hapticTick()
-        hudView?.setMode(VollyHudView.Mode.PROCESSING, false, "Polishing")
-        if (client?.stopSession() != true) {
+        hudView?.setMode(VollyHudView.Mode.PROCESSING, false, if (submitArmed) "Sending" else "Polishing")
+        if (client?.stopSession(submitArmed = submitArmed) != true) {
             processing = false
+            pendingAutoSubmit = false
             hudView?.setMode(VollyHudView.Mode.IDLE)
         }
     }
 
     private fun handleFinalDelivery(msg: VwpProtocol.FinalMsg) {
         processing = false
+        val wantSubmit = msg.autoSubmit || pendingAutoSubmit
+        pendingAutoSubmit = false
         val ic = currentInputConnection
+        var showedDone = false
         when (msg.action) {
             VwpProtocol.PIPE_LANG_SWITCH -> {
                 if (msg.nextLang.isNotBlank()) {
@@ -365,17 +349,28 @@ class VollyImeService : InputMethodService() {
                     hudView?.setLanguage(msg.nextLang)
                 }
             }
-            VwpProtocol.PIPE_SEND_ONLY -> performSubmitAction()
+            VwpProtocol.PIPE_SEND_ONLY -> {
+                performSubmitAction()
+                hudView?.setMode(VollyHudView.Mode.DONE, false, "Sent")
+                showedDone = true
+            }
             VwpProtocol.PIPE_DELIVER -> {
                 val toPaste = msg.pasteText.ifEmpty { msg.finalText }
                 if (toPaste.isNotEmpty()) {
                     ic?.commitText(toPaste, 1)
                     hapticTick()
                 }
-                if (msg.autoSubmit) performSubmitAction()
+                if (wantSubmit) {
+                    // Brief 35ms yield so WebViews / Chrome search bar settle commitText before Enter!
+                    mainHandler.postDelayed({ performSubmitAction() }, 35L)
+                    hudView?.setMode(VollyHudView.Mode.DONE, false, "Sent")
+                    showedDone = true
+                }
             }
         }
-        hudView?.setMode(VollyHudView.Mode.IDLE)
+        if (!showedDone) {
+            hudView?.setMode(VollyHudView.Mode.IDLE)
+        }
     }
 
     private fun deleteOneChar() {
@@ -420,57 +415,17 @@ class VollyImeService : InputMethodService() {
     }
 
     private fun toggleHistoryDrawer() {
-        val ov = historyOverlay ?: return
-        if (ov.visibility == View.VISIBLE) {
-            ov.visibility = View.GONE
+        val hv = historyView ?: return
+        hapticTick()
+        if (hv.isOpen()) {
+            hv.close()
+            hudView?.animate()?.alpha(1f)?.setDuration(160L)?.start()
             return
         }
-        ov.visibility = View.VISIBLE
-        populateHistoryDrawer(emptyList(), loading = true)
-        client?.requestHistory(0L, 20)
-    }
-
-    private fun populateHistoryDrawer(items: List<VwpProtocol.HistItem>, loading: Boolean = false) {
-        val list = historyList ?: return
-        val dp = resources.displayMetrics.density
-        list.removeAllViews()
-        if (loading) {
-            list.addView(TextView(this).apply {
-                text = "Loading…"
-                setTextColor(Color.rgb(138, 152, 174))
-                textSize = 13.5f
-                setPadding((4f * dp).toInt(), (10f * dp).toInt(), 0, (10f * dp).toInt())
-            })
-            return
-        }
-        if (items.isEmpty()) {
-            list.addView(TextView(this).apply {
-                text = "No recent dictations"
-                setTextColor(Color.rgb(138, 152, 174))
-                textSize = 13.5f
-                setPadding((4f * dp).toInt(), (10f * dp).toInt(), 0, (10f * dp).toInt())
-            })
-            return
-        }
-        for (item in items) {
-            list.addView(TextView(this).apply {
-                text = item.text
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-                setTextColor(Color.rgb(232, 240, 250))
-                textSize = 14f
-                setPadding((6f * dp).toInt(), (10f * dp).toInt(), (6f * dp).toInt(), (10f * dp).toInt())
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                )
-                setOnClickListener {
-                    currentInputConnection?.commitText(item.text, 1)
-                    hapticTick()
-                    historyOverlay?.visibility = View.GONE
-                }
-            })
-        }
+        hudView?.animate()?.alpha(0f)?.setDuration(130L)?.start()
+        hv.setTheme(cfg.palette, cfg.glowIntensity)
+        hv.openLoading()
+        client?.requestHistory(0L, 25)
     }
 
     private fun classifyAppProfile(info: EditorInfo?): String {

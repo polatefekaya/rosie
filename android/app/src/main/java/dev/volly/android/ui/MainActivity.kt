@@ -64,7 +64,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
+    private lateinit var destRow: LinearLayout
     private lateinit var connectBtn: TextView
+    private var showManualServer = false
     private val themeChips = ArrayList<TextView>(4)
 
     private lateinit var glowVal: TextView
@@ -88,6 +90,7 @@ class MainActivity : AppCompatActivity() {
     )
     private val codecOrder = arrayOf("auto", "pcm16", "opus")
     private val glowSteps = floatArrayOf(1.15f, 1.45f, 0.75f, 0.0f)
+    private val glowNames = arrayOf("Vivid", "Bright", "Soft", "Off")
 
     private val qrLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
@@ -195,8 +198,8 @@ class MainActivity : AppCompatActivity() {
         })
 
         statusText = TextView(this).apply {
-            text = if (cfg.isConfigured) cfg.host else "Not paired"
-            textSize = 13f
+            text = if (cfg.isConfigured) "Connected" else "Not paired"
+            textSize = 13.5f
             gravity = Gravity.CENTER
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
             setTextColor(Color.argb(185, 200, 214, 236))
@@ -204,7 +207,10 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = (20f * dp).toInt() }
-            setOnClickListener { if (cfg.isConfigured) runProbe() }
+            setOnClickListener {
+                showManualServer = !showManualServer
+                destRow.visibility = if (showManualServer) View.VISIBLE else View.GONE
+            }
         }
         root.addView(statusText)
 
@@ -278,16 +284,18 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(pairRow)
 
-        // 5. Borderless Destination Pill (Host + Port + Connect)
-        val destRow = LinearLayout(this).apply {
+        // 5. Collapsible Manual Server Pill (hidden once paired for serene minimalist UX!)
+        showManualServer = !cfg.isConfigured
+        destRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            visibility = if (showManualServer) View.VISIBLE else View.GONE
             setPadding((16f * dp).toInt(), (4f * dp).toInt(), (6f * dp).toInt(), (4f * dp).toInt())
             background = pillBg(dp, Color.argb(185, 13, 18, 28), 24f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 (44f * dp).toInt(),
-            ).apply { bottomMargin = (24f * dp).toInt() }
+            ).apply { bottomMargin = (20f * dp).toInt() }
         }
         hostInput = EditText(this).apply {
             hint = "Host"
@@ -356,7 +364,7 @@ class MainActivity : AppCompatActivity() {
             cfg = cfg.copy(lang = next)
             prefs.save(cfg); refreshUi()
         }
-        codecVal = addRow(root, "Codec", "", dp) {
+        codecVal = addRow(root, "Audio", "", dp) {
             val cur = codecOrder.indexOf(cfg.codecPref.lowercase()).let { if (it < 0) 0 else it }
             cfg = cfg.copy(codecPref = codecOrder[(cur + 1) % codecOrder.size])
             prefs.save(cfg); refreshUi()
@@ -423,7 +431,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        glowVal.text = if (cfg.glowIntensity <= 0.01f) "Off" else "${(cfg.glowIntensity * 100f).toInt()}%"
+        val gIdx = glowSteps.indexOfFirst { kotlin.math.abs(it - cfg.glowIntensity) < 0.05f }
+        glowVal.text = glowNames.getOrElse(if (gIdx < 0) 0 else gIdx) { "Vivid" }
         glowVal.setTextColor(if (cfg.glowIntensity > 0.01f) accent else dim)
 
         val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -444,8 +453,8 @@ class MainActivity : AppCompatActivity() {
         cleanupVal.setTextColor(accent)
 
         codecVal.text = when (cfg.codecPref.lowercase()) {
-            "pcm16" -> "PCM16"
-            "opus" -> "Opus"
+            "pcm16" -> "Lossless"
+            "opus" -> "Compact"
             else -> "Auto"
         }
         codecVal.setTextColor(accent)
@@ -467,17 +476,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runProbe() {
-        statusText.text = "Connecting…"
+        statusText.text = "Connecting"
         statusText.setTextColor(Color.argb(185, 200, 214, 236))
         val snap = cfg
         scope.launch {
             val res = withContext(Dispatchers.IO) { VollyClient.probe(snap, 3500L) }
             if (res.ok) {
-                statusText.text = String.format("%s · %.0f ms", res.serverModel.ifBlank { snap.host }, res.rttMs)
+                statusText.text = "Connected"
                 statusText.setTextColor(Color.argb(215, 210, 226, 248))
+                showManualServer = false
+                destRow.visibility = View.GONE
             } else {
-                statusText.text = res.error.ifBlank { "Offline" }
+                statusText.text = "Offline"
                 statusText.setTextColor(Color.rgb(248, 130, 130))
+                showManualServer = true
+                destRow.visibility = View.VISIBLE
             }
         }
     }
