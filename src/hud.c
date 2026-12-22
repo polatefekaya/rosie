@@ -12,6 +12,8 @@
 #include "config.h"
 #include "core/volly_glow.h"
 #include "core/volly_media.h"
+#include "core/volly_server.h"
+#include "core/volly_tls.h"
 #include "llm/llm.h"
 #include "physics.h"
 #include "preview/preview.h"
@@ -84,6 +86,11 @@ typedef struct {
     VoxWakeEngine    *wake;
     bool              wake_running;
     void             *asr_daemon; /* non-NULL when ASR_BACKEND=builtin runs in-process */
+    VollyServer      *net_server;
+    char              srv_bind_active[64];
+    int               srv_port_active;
+    char              srv_token_active[128];
+    guint             srv_status_timer_id;
     GFileMonitor     *dir_monitor;
     GFileMonitor     *cfg_monitor;
     GIOChannel   *audio_chan;
@@ -142,6 +149,137 @@ static void hud_ensure_ticking(HudApp *h);
 static void hud_stop_ticking(HudApp *h);
 static void hud_schedule_audio_reconnect(HudApp *h);
 static void hud_sync_wake_listener(HudApp *h);
+static void hud_sync_network_server(HudApp *h);
+
+/* ---------- Built-in TLS 1.3 WebSocket Server Host Integration ---------- */
+
+static void hud_srv_get_config(VollyConfig *out_cfg, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    volly_config_load(out_cfg, h ? h->config_path : NULL, NULL, NULL);
+}
+
+static void hud_srv_get_hist_paths(char *ram_out, size_t rcap, char *disk_out, size_t dcap, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (ram_out && rcap > 0)   volly_strlcpy(ram_out, (h && h->paths.history_file) ? h->paths.history_file : "", rcap);
+    if (disk_out && dcap > 0)  volly_strlcpy(disk_out, (h && h->paths.disk_history_file) ? h->paths.disk_history_file : "", dcap);
+}
+
+static void hud_srv_get_active_lang(char *lang_out, size_t cap, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !lang_out || cap == 0) return;
+    g_autofree char *l = vox_active_language(&h->paths, &h->cfg);
+    volly_strlcpy(lang_out, l ? l : "en", cap);
+}
+
+static void hud_srv_set_active_lang(const char *lang, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !lang || !*lang) return;
+    vox_write_atomic(h->paths.active_lang, lang);
+}
+
+static void hud_write_server_status_file(HudApp *h) {
+    if (!h || !h->paths.dir) return;
+    g_autofree char *st_path = g_build_filename(h->paths.dir, "server_status", NULL);
+    if (!h->net_server) {
+        g_unlink(st_path);
+        return;
+    }
+    VollyServerStatus st;
+    volly_server_get_status(h->net_server, &st);
+    g_autofree char *body = g_strdup_printf(
+        "running=%d\nip=%s\nport=%d\nclients=%d\nactive=%d\nreqs=%llu\nfp=%s\n",
+        st.running ? 1 : 0, st.local_ip, st.port,
+        st.connected_clients, st.active_sessions,
+        (unsigned long long)st.total_requests, st.cert_fingerprint
+    );
+    vox_write_atomic(st_path, body);
+}
+
+static gboolean on_srv_status_tick(gpointer userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->net_server) {
+        if (h) h->srv_status_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    hud_write_server_status_file(h);
+    return G_SOURCE_CONTINUE;
+}
+
+static void hud_sync_network_server(HudApp *h) {
+    if (!h || h->preview_mode) return;
+    if (!h->cfg.server_enabled) {
+        if (h->srv_status_timer_id) {
+            g_source_remove(h->srv_status_timer_id);
+            h->srv_status_timer_id = 0;
+        }
+        if (h->net_server) {
+            volly_server_stop(h->net_server);
+            h->net_server = NULL;
+            fprintf(stderr, "volly: network server stopped\n");
+            fflush(stderr);
+        }
+        hud_write_server_status_file(h);
+        return;
+    }
+
+    const char *bind_addr = (h->cfg.server_bind && *h->cfg.server_bind) ? h->cfg.server_bind : "0.0.0.0";
+    int port = h->cfg.server_port > 0 ? h->cfg.server_port : 7878;
+    const char *tok = (h->cfg.server_token && *h->cfg.server_token) ? h->cfg.server_token : "";
+
+    /* Auto-generate & persist 256-bit auth token on first enable! */
+    char gen_tok[65] = "";
+    if (!*tok && volly_tls_generate_token(gen_tok)) {
+        tok = gen_tok;
+        if (h->config_path) {
+            char qbuf[80];
+            snprintf(qbuf, sizeof(qbuf), "\"%s\"", gen_tok);
+            volly_config_write_key(h->config_path, "server", "token", qbuf);
+            free(h->cfg.server_token);
+            h->cfg.server_token = volly_strdup(gen_tok);
+        }
+    }
+
+    if (h->net_server) {
+        bool need_restart = (port != h->srv_port_active ||
+                             strcmp(bind_addr, h->srv_bind_active) != 0);
+        if (!need_restart) {
+            if (strcmp(tok, h->srv_token_active) != 0) {
+                volly_server_set_token(h->net_server, tok);
+                volly_strlcpy(h->srv_token_active, tok, sizeof(h->srv_token_active));
+            }
+            hud_write_server_status_file(h);
+            return;
+        }
+        volly_server_stop(h->net_server);
+        h->net_server = NULL;
+    }
+
+    VollyServerHooks hooks = {
+        .get_config        = hud_srv_get_config,
+        .get_history_paths = hud_srv_get_hist_paths,
+        .get_active_lang   = hud_srv_get_active_lang,
+        .set_active_lang   = hud_srv_set_active_lang,
+        .userdata          = h,
+    };
+    h->net_server = volly_server_start(bind_addr, port, tok, &hooks);
+    if (h->net_server) {
+        volly_strlcpy(h->srv_bind_active, bind_addr, sizeof(h->srv_bind_active));
+        h->srv_port_active = port;
+        volly_strlcpy(h->srv_token_active, tok, sizeof(h->srv_token_active));
+        VollyServerStatus st;
+        volly_server_get_status(h->net_server, &st);
+        fprintf(stderr, "volly: TLS 1.3 binary WebSocket server listening on wss://%s:%d (fp=%.12s...)\n",
+                st.local_ip, st.port, st.cert_fingerprint);
+        fflush(stderr);
+        hud_write_server_status_file(h);
+        if (!h->srv_status_timer_id) {
+            h->srv_status_timer_id = g_timeout_add_seconds(2, on_srv_status_tick, h);
+        }
+    } else {
+        fprintf(stderr, "volly: failed to start network server on %s:%d\n", bind_addr, port);
+        fflush(stderr);
+    }
+}
 
 static gboolean on_wake_trigger_main(gpointer userdata) {
     HudApp *h = (HudApp *)userdata;
@@ -372,6 +510,7 @@ static void hud_reload_configs_if_changed(HudApp *h) {
             h->wake_running = false;
         }
         hud_sync_wake_listener(h);
+        hud_sync_network_server(h);
     }
 }
 
@@ -1446,6 +1585,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         } else {
             hud_sync_wake_listener(h);
         }
+        hud_sync_network_server(h);
     }
 }
 
@@ -1493,6 +1633,14 @@ int vox_hud_run(const VoxHudOptions *opts) {
     hud_stop_ticking(&h);
     hud_close_audio_socket(&h);
     volly_media_reset();
+    if (h.srv_status_timer_id) {
+        g_source_remove(h.srv_status_timer_id);
+        h.srv_status_timer_id = 0;
+    }
+    if (h.net_server) {
+        volly_server_stop(h.net_server);
+        h.net_server = NULL;
+    }
     if (h.asr_daemon && vox_asr_backend()->daemon_stop) {
         vox_asr_backend()->daemon_stop(h.asr_daemon);
         h.asr_daemon = NULL;

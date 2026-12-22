@@ -16,6 +16,7 @@
 #include "core/volly_gemma_ctx.h"
 #include "core/volly_pipeline.h"
 #include "core/volly_prompt.h"
+#include "core/volly_remote.h"
 #include "deliver.h"
 
 #include <errno.h>
@@ -79,6 +80,15 @@ typedef struct {
 
     GThread           *worker;
     GThread           *preloader;
+
+    /* Symmetrical Thin-Client mode (`[remote] enabled = true` -> 0 MB local VRAM!) */
+    VollyRemoteClient *remote;
+    bool               remote_recording;
+    char               rem_host_bound[128];
+    int                rem_port_bound;
+    char               rem_token_bound[128];
+    char               rem_pin_bound[65];
+    VollyNetCodec      rem_codec_bound;
 } GemmaAsrDaemon;
 
 static GemmaAsrDaemon *g_local_daemon = NULL;
@@ -145,6 +155,178 @@ static gboolean deliver_audio_level_main(gpointer userdata) {
 static void gemma_stop_recording_local(GemmaAsrDaemon *d);
 static gboolean on_chunk_trigger_main(gpointer userdata);
 
+/* ---------- Remote Thin-Client Mode (0 MB Local VRAM over TLS 1.3 VWP1) ---------- */
+
+static void write_remote_status_file(GemmaAsrDaemon *d) {
+    if (!d || !d->paths.dir) return;
+    g_autofree char *st_path = g_build_filename(d->paths.dir, "remote_status", NULL);
+    if (!d->remote) {
+        g_unlink(st_path);
+        return;
+    }
+    VollyRemoteStatus rst;
+    volly_remote_get_status(d->remote, &rst);
+    g_autofree char *body = g_strdup_printf(
+        "connected=%d\nauth=%d\nrtt_ms=%.1f\ncodec=%s\ntls=%s\nmodel=%s\nerr=%s\n",
+        rst.connected ? 1 : 0, rst.authenticated ? 1 : 0, rst.rtt_ms,
+        rst.negotiated_codec == VWP_CODEC_OPUS ? "opus" : "pcm16",
+        rst.tls_version, rst.server_model, rst.last_error
+    );
+    vox_write_atomic(st_path, body);
+}
+
+static void on_remote_state_cb(bool connected, const VwpHelloMsg *hello, double rtt_ms,
+                               const char *err_msg, void *userdata) {
+    (void)hello; (void)rtt_ms; (void)err_msg;
+    GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
+    if (!d) return;
+    write_remote_status_file(d);
+    if (connected) {
+        fprintf(stderr, "volly: remote server connected (%s:%d)\n",
+                d->rem_host_bound, d->rem_port_bound);
+        fflush(stderr);
+    }
+}
+
+static void on_remote_preview_cb(const VwpPreviewMsg *pm, void *userdata) {
+    GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
+    if (!d || !pm || pm->word_count == 0) return;
+    VollyStr js;
+    volly_str_init(&js, 256);
+    volly_str_append_char(&js, '[');
+    for (uint16_t i = 0; i < pm->word_count; i++) {
+        if (i > 0) volly_str_append_char(&js, ',');
+        double u = (double)pm->words[i].loudness / 255.0;
+        char ubuf[16];
+        g_ascii_formatd(ubuf, sizeof(ubuf), "%.2f", u);
+        volly_str_append(&js, "{\"t\":\"");
+        volly_json_append_escaped(&js, pm->words[i].text ? pm->words[i].text : "");
+        volly_str_append_fmt(&js, "\",\"a\":%s,\"p\":%s,\"b\":%s}", ubuf, ubuf, ubuf);
+    }
+    volly_str_append_char(&js, ']');
+    vox_write_atomic(d->paths.live_preview_json, js.data ? js.data : "[]");
+    volly_str_clear(&js);
+}
+
+static void on_remote_delta_cb(const char *partial_text, void *userdata) {
+    GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
+    if (d && partial_text && *partial_text) {
+        vox_write_atomic(d->paths.stream_text, partial_text);
+    }
+}
+
+static void on_remote_lang_cb(const char *lang, void *userdata) {
+    GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
+    if (d && lang && *lang) {
+        vox_write_atomic(d->paths.active_lang, lang);
+    }
+}
+
+static void on_remote_final_cb(const VwpFinalMsg *fm, void *userdata) {
+    GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
+    if (!d || !fm) return;
+
+    g_unlink(d->paths.live_preview);
+    g_unlink(d->paths.live_preview_json);
+    g_unlink(d->paths.stream_text);
+    g_unlink(d->paths.edit_selection);
+    g_unlink(d->paths.auto_submit);
+
+    if (!atomic_load(&d->cancel_requested)) {
+        if (fm->action == VOLLY_PIPE_LANG_SWITCH && fm->next_lang[0]) {
+            vox_write_atomic(d->paths.active_lang, fm->next_lang);
+        } else if (fm->action == VOLLY_PIPE_SEND_ONLY) {
+            vox_deliver_send_return();
+        } else if (fm->action == VOLLY_PIPE_DELIVER) {
+            const char *paste = (fm->paste_text && *fm->paste_text) ? fm->paste_text : fm->final_text;
+            if (fm->final_text && *fm->final_text) {
+                vox_write_atomic(d->paths.last_text, fm->final_text);
+                vox_history_append(&d->paths, &d->cfg, fm->final_text,
+                                   fm->history_tag[0] ? fm->history_tag : "remote");
+            }
+            if (paste && *paste) {
+                vox_compositor_set_submap("voxtype_suppress");
+                vox_deliver_paste_wayland(paste, d->cfg.asr_restore_clipboard, false);
+                vox_compositor_reset_submap();
+                if (fm->auto_submit) vox_deliver_send_return();
+            } else if (fm->auto_submit) {
+                vox_deliver_send_return();
+            }
+        }
+    }
+    daemon_set_state(d, VOX_ASR_IDLE);
+}
+
+static void on_remote_error_cb(uint16_t code, const char *message, void *userdata) {
+    (void)code;
+    GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
+    if (!d) return;
+    fprintf(stderr, "volly: remote server error: %s\n", message ? message : "");
+    fflush(stderr);
+    write_remote_status_file(d);
+    daemon_set_state(d, VOX_ASR_IDLE);
+}
+
+static void sync_remote_client(GemmaAsrDaemon *d) {
+    if (!d) return;
+    if (!d->cfg.remote_enabled || !d->cfg.remote_host || !*d->cfg.remote_host) {
+        if (d->remote) {
+            volly_remote_destroy(d->remote);
+            d->remote = NULL;
+            write_remote_status_file(d);
+        }
+        return;
+    }
+
+    /* Thin-client mode: guarantee 0 MB local VRAM! */
+    volly_gemma_unload();
+
+    const char *host = d->cfg.remote_host;
+    int port = d->cfg.remote_port > 0 ? d->cfg.remote_port : 7878;
+    const char *tok = d->cfg.remote_token ? d->cfg.remote_token : "";
+    const char *pin = d->cfg.remote_cert_pin ? d->cfg.remote_cert_pin : "";
+    VollyNetCodec codec = d->cfg.remote_codec;
+
+    if (d->remote &&
+        strcmp(host, d->rem_host_bound) == 0 &&
+        port == d->rem_port_bound &&
+        strcmp(tok, d->rem_token_bound) == 0 &&
+        strcmp(pin, d->rem_pin_bound) == 0 &&
+        codec == d->rem_codec_bound) {
+        return;
+    }
+    if (d->remote) {
+        volly_remote_destroy(d->remote);
+        d->remote = NULL;
+    }
+
+    VollyRemoteParams p;
+    memset(&p, 0, sizeof(p));
+    volly_strlcpy(p.host, host, sizeof(p.host));
+    p.port = port;
+    volly_strlcpy(p.token, tok, sizeof(p.token));
+    volly_strlcpy(p.cert_pin, pin, sizeof(p.cert_pin));
+    volly_strlcpy(p.device_name, "volly-linux", sizeof(p.device_name));
+    p.codec_pref = codec;
+
+    VollyRemoteCallbacks cbs = {
+        .on_state     = on_remote_state_cb,
+        .on_preview   = on_remote_preview_cb,
+        .on_delta     = on_remote_delta_cb,
+        .on_final     = on_remote_final_cb,
+        .on_lang_sync = on_remote_lang_cb,
+        .on_error     = on_remote_error_cb,
+        .userdata     = d,
+    };
+    d->remote = volly_remote_create(&p, &cbs);
+    volly_strlcpy(d->rem_host_bound, host, sizeof(d->rem_host_bound));
+    d->rem_port_bound = port;
+    volly_strlcpy(d->rem_token_bound, tok, sizeof(d->rem_token_bound));
+    volly_strlcpy(d->rem_pin_bound, pin, sizeof(d->rem_pin_bound));
+    d->rem_codec_bound = codec;
+    write_remote_status_file(d);
+}
+
 static gboolean on_max_duration_reached_main(gpointer userdata) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
     if (d) gemma_stop_recording_local(d);
@@ -166,7 +348,9 @@ static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
     float rms = (float)sqrt(sum_sq / (double)count);
     float db  = (rms > 1e-6f) ? (float)(20.0 * log10((double)rms)) : -90.0f;
 
-    if (d->preview && vox_preview_backend()->feed_pcm) {
+    if (d->remote_recording && d->remote) {
+        volly_remote_feed_pcm(d->remote, samples, count);
+    } else if (d->preview && vox_preview_backend()->feed_pcm) {
         vox_preview_backend()->feed_pcm(d->preview, samples, count);
     }
 
@@ -186,7 +370,7 @@ static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
     bool hit_limit     = false;
     bool trigger_chunk = false;
     g_mutex_lock(&d->lock);
-    if (d->state == VOX_ASR_RECORDING) {
+    if (d->state == VOX_ASR_RECORDING && !d->remote_recording) {
         size_t avail = (d->pcm_len < d->max_samples) ? (d->max_samples - d->pcm_len) : 0;
         size_t take  = MIN(count, avail);
         if (take > 0) {
@@ -495,10 +679,46 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
     d->model_unloaded_idle = false;
     d->last_activity_us    = g_get_monotonic_time();
     d->state               = VOX_ASR_RECORDING;
+    d->remote_recording    = false;
     atomic_store(&d->cancel_requested, false);
+    bool want_remote = d->cfg.remote_enabled && d->remote != NULL;
     g_mutex_unlock(&d->lock);
 
-    if (d->preview && d->cfg.preview_enabled && vox_preview_backend()->start_external) {
+    if (want_remote) {
+        g_autofree char *lang = vox_active_language(&d->paths, &d->cfg);
+        g_autofree char *edit_sel = vox_read_trimmed(d->paths.edit_selection);
+        VoxWindowContext wctx = {0};
+        if (d->cfg.app_aware) vox_compositor_query_active(&wctx);
+        else wctx.profile = "prose";
+
+        VollyRemoteSessionOpts ropts = {
+            .cleanup_mode     = d->cfg.cleanup_mode,
+            .preview_enabled  = d->cfg.preview_enabled,
+            .commands_enabled = d->cfg.commands_enabled,
+            .trailing_space   = d->cfg.asr_trailing_space,
+            .trailing_send    = d->cfg.commands_trailing_send,
+            .submit_armed     = g_file_test(d->paths.auto_submit, G_FILE_TEST_EXISTS),
+            .lang             = lang,
+            .app_profile      = wctx.profile,
+            .edit_selection   = edit_sel,
+        };
+        uint32_t rseq = volly_remote_start_session(d->remote, &ropts);
+        vox_compositor_clear(&wctx);
+        if (rseq > 0) {
+            g_mutex_lock(&d->lock);
+            d->remote_recording = true;
+            g_mutex_unlock(&d->lock);
+        } else if (!d->cfg.remote_auto_fallback) {
+            g_mutex_lock(&d->lock);
+            g_clear_pointer(&d->pcm, g_free);
+            d->pcm_len = d->pcm_cap = 0;
+            d->state = VOX_ASR_IDLE;
+            g_mutex_unlock(&d->lock);
+            return false;
+        }
+    }
+
+    if (!d->remote_recording && d->preview && d->cfg.preview_enabled && vox_preview_backend()->start_external) {
         vox_preview_backend()->start_external(d->preview, &d->cfg, &d->paths);
     }
 
@@ -527,7 +747,24 @@ static void gemma_stop_recording_local(GemmaAsrDaemon *d) {
     }
     VoxAudioStream *aud = d->audio;
     d->audio = NULL;
+    bool was_remote = d->remote_recording;
+    d->remote_recording = false;
     g_mutex_unlock(&d->lock);
+
+    if (was_remote) {
+        if (aud) vox_audio_backend()->stop(aud);
+        vox_compositor_reset_submap();
+        bool submit_armed = g_file_test(d->paths.auto_submit, G_FILE_TEST_EXISTS);
+        bool is_paused    = vox_is_paused(&d->paths);
+        g_mutex_lock(&d->lock);
+        d->state = VOX_ASR_TRANSCRIBING;
+        g_mutex_unlock(&d->lock);
+        vox_write_atomic(d->paths.state_file, "transcribing");
+        if (!d->remote || !volly_remote_stop_session(d->remote, submit_armed, is_paused)) {
+            daemon_set_state(d, VOX_ASR_IDLE);
+        }
+        return;
+    }
 
     /* Preempt preview IMMEDIATELY (< 8 ms) before joining preview thread! */
     volly_gemma_set_preempt_preview(true);
@@ -562,7 +799,13 @@ static void gemma_cancel_recording_local(GemmaAsrDaemon *d) {
     VoxAudioStream *aud = d->audio;
     d->audio = NULL;
     VoxAsrState prev = d->state;
+    bool was_remote = d->remote_recording;
+    d->remote_recording = false;
     g_mutex_unlock(&d->lock);
+
+    if (was_remote && d->remote) {
+        volly_remote_cancel_session(d->remote);
+    }
 
     if (aud) vox_audio_backend()->stop(aud);
     if (d->preview) vox_preview_backend()->stop(d->preview);
@@ -627,7 +870,7 @@ static gboolean on_ctl_socket_accept(GIOChannel *src, GIOCondition cond, gpointe
 
 static gpointer preloader_thread(gpointer arg) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)arg;
-    if (!d || d->cfg.asr_on_demand_loading || d->cfg.llm_on_demand_loading) return NULL;
+    if (!d || d->cfg.remote_enabled || d->cfg.asr_on_demand_loading || d->cfg.llm_on_demand_loading) return NULL;
     if (volly_gemma_preload(&d->cfg, true)) {
         fprintf(stderr, "volly: unified Gemma 4 Audio preloaded (%s, gpu=%s)\n",
                 d->cfg.llm_model ? d->cfg.llm_model : "gemma4:e4b",
@@ -710,8 +953,9 @@ static void *gemma_daemon_start(
     vox_write_atomic(d->paths.state_file, "idle");
     g_local_daemon = d;
     sync_idle_unload_timer(d);
+    sync_remote_client(d);
 
-    if (!d->cfg.asr_on_demand_loading && !d->cfg.llm_on_demand_loading) {
+    if (!d->cfg.remote_enabled && !d->cfg.asr_on_demand_loading && !d->cfg.llm_on_demand_loading) {
         d->preloader = g_thread_new("volly-gemma-preload", preloader_thread, d);
     }
     return d;
@@ -724,6 +968,7 @@ static void gemma_daemon_reload(void *handle, const VoxConfig *cfg) {
     clone_config_into(&d->cfg, cfg);
     g_mutex_unlock(&d->lock);
     sync_idle_unload_timer(d);
+    sync_remote_client(d);
 }
 
 static void gemma_daemon_stop(void *handle) {
@@ -737,6 +982,11 @@ static void gemma_daemon_stop(void *handle) {
     }
 
     gemma_cancel_recording_local(d);
+    if (d->remote) {
+        volly_remote_destroy(d->remote);
+        d->remote = NULL;
+        write_remote_status_file(d);
+    }
 
     if (d->srv_watch_id) {
         g_source_remove(d->srv_watch_id);
@@ -849,6 +1099,9 @@ static int gemma_max_duration_secs(void) {
 
 static bool gemma_set_language(const VoxPaths *paths, const char *lang) {
     if (!paths || !lang || !*lang) return false;
+    if (g_local_daemon && g_local_daemon->cfg.remote_enabled && g_local_daemon->remote) {
+        volly_remote_lang_op(g_local_daemon->remote, VWP_LANG_SET, lang);
+    }
     return vox_write_atomic(paths->active_lang, lang);
 }
 

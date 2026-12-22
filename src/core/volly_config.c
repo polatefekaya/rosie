@@ -53,6 +53,12 @@ static const char *const kExpressiveNames[] = {
     [VOLLY_EXPR_OFF]  = "off",
 };
 
+static const char *const kNetCodecNames[] = {
+    [VOLLY_NET_CODEC_AUTO]  = "auto",
+    [VOLLY_NET_CODEC_PCM16] = "pcm16",
+    [VOLLY_NET_CODEC_OPUS]  = "opus",
+};
+
 bool volly_position_parse(const char *name, VollyPosition *out) {
     if (!name || !out) return false;
     for (size_t i = 0; i < VOLLY_ARRAY_LEN(kPositionNames); i++) {
@@ -115,6 +121,21 @@ bool volly_expressive_parse(const char *name, VollyExpressiveMode *out) {
 
 const char *volly_expressive_name(VollyExpressiveMode mode) {
     return ((size_t)mode < VOLLY_ARRAY_LEN(kExpressiveNames)) ? kExpressiveNames[mode] : "char";
+}
+
+bool volly_net_codec_parse(const char *name, VollyNetCodec *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kNetCodecNames); i++) {
+        if (volly_str_ieq(name, kNetCodecNames[i])) {
+            *out = (VollyNetCodec)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *volly_net_codec_name(VollyNetCodec codec) {
+    return ((size_t)codec < VOLLY_ARRAY_LEN(kNetCodecNames)) ? kNetCodecNames[codec] : "auto";
 }
 
 double volly_expressive_px(double u, double min_px, double max_px, double curve) {
@@ -527,6 +548,47 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
         }
         free(norm_key);
     }
+
+    if (volly_str_eq(section, "server")) {
+        if (volly_str_eq(key, "enabled")) {
+            cfg->server_enabled = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "bind")) {
+            free(cfg->server_bind);
+            cfg->server_bind = unquote_string(val);
+        } else if (volly_str_eq(key, "port")) {
+            cfg->server_port = VOLLY_CLAMP((int)strtol(val, NULL, 10), 1024, 65535);
+        } else if (volly_str_eq(key, "token")) {
+            free(cfg->server_token);
+            cfg->server_token = unquote_string(val);
+        } else if (volly_str_eq(key, "allow_wake_from_idle")) {
+            cfg->server_allow_wake_from_idle = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "pause_in_game_mode")) {
+            cfg->server_pause_in_game_mode = volly_str_ieq(val, "true");
+        }
+    }
+
+    if (volly_str_eq(section, "remote")) {
+        if (volly_str_eq(key, "enabled")) {
+            cfg->remote_enabled = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "host")) {
+            free(cfg->remote_host);
+            cfg->remote_host = unquote_string(val);
+        } else if (volly_str_eq(key, "port")) {
+            cfg->remote_port = VOLLY_CLAMP((int)strtol(val, NULL, 10), 1, 65535);
+        } else if (volly_str_eq(key, "token")) {
+            free(cfg->remote_token);
+            cfg->remote_token = unquote_string(val);
+        } else if (volly_str_eq(key, "cert_pin")) {
+            free(cfg->remote_cert_pin);
+            cfg->remote_cert_pin = unquote_string(val);
+        } else if (volly_str_eq(key, "codec")) {
+            char *s = unquote_string(val);
+            volly_net_codec_parse(s, &cfg->remote_codec);
+            free(s);
+        } else if (volly_str_eq(key, "auto_fallback")) {
+            cfg->remote_auto_fallback = volly_str_ieq(val, "true");
+        }
+    }
 }
 
 void volly_config_clear(VollyConfig *cfg) {
@@ -548,6 +610,11 @@ void volly_config_clear(VollyConfig *cfg) {
     free(cfg->primary_language);   cfg->primary_language = NULL;
     free(cfg->secondary_language); cfg->secondary_language = NULL;
     free(cfg->wake_model);         cfg->wake_model = NULL;
+    free(cfg->server_bind);        cfg->server_bind = NULL;
+    free(cfg->server_token);       cfg->server_token = NULL;
+    free(cfg->remote_host);        cfg->remote_host = NULL;
+    free(cfg->remote_token);       cfg->remote_token = NULL;
+    free(cfg->remote_cert_pin);    cfg->remote_cert_pin = NULL;
     volly_map_clear(&cfg->named_themes);
     volly_map_clear(&cfg->lang_themes);
     volly_vec_clear(&cfg->game_mode_processes);
@@ -639,6 +706,19 @@ void volly_config_load(
         .game_mode_enabled           = false,
 #endif
         .game_mode_vram_pressure_pct = 75,
+        .server_enabled              = false,
+        .server_bind                 = volly_strdup("0.0.0.0"),
+        .server_port                 = 7878,
+        .server_token                = volly_strdup(""),
+        .server_allow_wake_from_idle = true,
+        .server_pause_in_game_mode   = true,
+        .remote_enabled              = false,
+        .remote_host                 = volly_strdup(""),
+        .remote_port                 = 7878,
+        .remote_token                = volly_strdup(""),
+        .remote_cert_pin             = volly_strdup(""),
+        .remote_codec                = VOLLY_NET_CODEC_AUTO,
+        .remote_auto_fallback        = false,
     };
     volly_map_init(&cfg->named_themes, named_theme_free);
     volly_map_init(&cfg->lang_themes, free);
@@ -745,6 +825,39 @@ void volly_config_load(
     const char *env_gate = volly_env("VOLLY_NOISE_GATE_DB");
     if (env_gate && *env_gate) {
         cfg->audio_noise_gate_db = VOLLY_CLAMP(volly_parse_double_c(env_gate), -70.0, -10.0);
+    }
+
+    const char *env_srv = volly_env("VOLLY_SERVER_ENABLED");
+    if (env_srv && *env_srv) {
+        cfg->server_enabled = (volly_str_ieq(env_srv, "true") || volly_str_eq(env_srv, "1"));
+    }
+
+    const char *env_srv_port = volly_env("VOLLY_SERVER_PORT");
+    if (env_srv_port && *env_srv_port) {
+        cfg->server_port = VOLLY_CLAMP((int)strtol(env_srv_port, NULL, 10), 1024, 65535);
+    }
+
+    const char *env_rem_host = volly_env("VOLLY_REMOTE_HOST");
+    if (env_rem_host && *env_rem_host) {
+        free(cfg->remote_host);
+        cfg->remote_host = volly_strdup(env_rem_host);
+    }
+
+    const char *env_rem_port = volly_env("VOLLY_REMOTE_PORT");
+    if (env_rem_port && *env_rem_port) {
+        cfg->remote_port = VOLLY_CLAMP((int)strtol(env_rem_port, NULL, 10), 1, 65535);
+    }
+
+    const char *env_rem_tok = volly_env("VOLLY_REMOTE_TOKEN");
+    if (env_rem_tok && *env_rem_tok) {
+        free(cfg->remote_token);
+        cfg->remote_token = volly_strdup(env_rem_tok);
+    }
+
+    const char *env_rem_pin = volly_env("VOLLY_REMOTE_CERT_PIN");
+    if (env_rem_pin && *env_rem_pin) {
+        free(cfg->remote_cert_pin);
+        cfg->remote_cert_pin = volly_strdup(env_rem_pin);
     }
 
     if (position_override) volly_position_parse(position_override, &cfg->position);

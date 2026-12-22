@@ -44,6 +44,11 @@ VollyTierSpec volly_hw_tier_spec(VollyHwTier tier);
 /* Human-readable tier name ("high", "balanced", "light"). */
 const char *volly_hw_tier_name(VollyHwTier tier);
 
+/* Portable local model cache management (~/.local/share/volly/models | %LOCALAPPDATA%\Volly\models). */
+char    *volly_hw_models_dir(void);
+uint64_t volly_hw_models_disk_bytes(int *file_count_out);
+int      volly_hw_models_remove_local(uint64_t *freed_bytes_out);
+
 #ifdef __cplusplus
 }
 #endif

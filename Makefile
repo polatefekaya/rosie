@@ -85,6 +85,20 @@ ifeq ($(WAKE_BACKEND),openwakeword)
   endif
 endif
 
+# Network stack: mbedTLS 3.x (TLS 1.3) + libopus (WAN voice codec)
+NET_CFLAGS :=
+NET_LIBS   :=
+ifeq ($(shell PKG_CONFIG_PATH=/usr/lib/mbedtls3/pkgconfig:$$PKG_CONFIG_PATH pkg-config --exists mbedtls && echo yes),yes)
+  NET_CFLAGS += -DVOLLY_HAS_TLS=1 $(patsubst -I%,-isystem %,$(shell PKG_CONFIG_PATH=/usr/lib/mbedtls3/pkgconfig:$$PKG_CONFIG_PATH pkg-config --cflags mbedtls mbedx509 mbedcrypto))
+  NET_LIBS   += $(shell PKG_CONFIG_PATH=/usr/lib/mbedtls3/pkgconfig:$$PKG_CONFIG_PATH pkg-config --libs mbedtls mbedx509 mbedcrypto)
+endif
+ifeq ($(shell pkg-config --exists opus && echo yes),yes)
+  NET_CFLAGS += -DVOLLY_HAS_OPUS=1 $(patsubst -I%,-isystem %,$(shell pkg-config --cflags opus))
+  NET_LIBS   += $(shell pkg-config --libs opus)
+endif
+EXTRA_CFLAGS += $(NET_CFLAGS)
+EXTRA_LIBS   += $(NET_LIBS)
+
 # Mark pkg-config include dirs as system headers so -Wpedantic flags only our own C17 code
 PKG_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(PKGS))) $(EXTRA_CFLAGS)
 PKG_LIBS   := $(shell pkg-config --libs $(PKGS)) $(EXTRA_LIBS)
@@ -126,7 +140,13 @@ CORE_SRCS := src/core/volly_base.c \
              src/core/volly_glow.c \
              src/core/volly_hw.c \
              src/core/volly_audio_dsp.c \
-             src/core/volly_pipeline.c
+             src/core/volly_pipeline.c \
+             src/core/volly_vwp.c \
+             src/core/volly_codec.c \
+             src/core/volly_tls.c \
+             src/core/volly_ws.c \
+             src/core/volly_server.c \
+             src/core/volly_remote.c
 
 # Linux shell + compile-time selected backend implementations (zero #ifdef soup)
 SRCS := $(CORE_SRCS) \
@@ -188,7 +208,7 @@ clean:
 CORE_TEST_BIN := build/volly-core-tests
 CORE_TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                     -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
-                    -Isrc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+                    -Isrc $(NET_CFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
                     -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
                     -DVOLLY_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
                     -DVOLLY_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
@@ -205,18 +225,18 @@ TEST_SRCS := tests/test_main.c \
 TEST_PKGS := cairo pangocairo glib-2.0 gio-2.0
 TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
                -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
-               -Isrc $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(TEST_PKGS))) \
+               -Isrc $(NET_CFLAGS) $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(TEST_PKGS))) \
                -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
                -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
                -DVOLLY_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
                -DVOLLY_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
                -DVOLLY_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
                -DVOLLY_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
-TEST_LIBS := -fsanitize=address,undefined $(shell pkg-config --libs $(TEST_PKGS)) -lm -lpthread
+TEST_LIBS := -fsanitize=address,undefined $(shell pkg-config --libs $(TEST_PKGS)) $(NET_LIBS) -lm -lpthread
 
 test:
 	@mkdir -p build
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_core.c $(CORE_SRCS) -o $(CORE_TEST_BIN) -fsanitize=address,undefined -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_core.c $(CORE_SRCS) -o $(CORE_TEST_BIN) -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./$(CORE_TEST_BIN)
 	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $(TEST_BIN) $(TEST_LIBS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
@@ -237,19 +257,24 @@ WIN_SRCS := $(CORE_SRCS) \
             src/win32/win_picker.c \
             src/win32/win_settings.c \
             src/win32/win_main.c
+WIN_NET_CFLAGS := $(if $(wildcard build/win32-deps/include/mbedtls/ssl.h),-DVOLLY_HAS_TLS=1 -isystem build/win32-deps/include,) \
+                  $(if $(wildcard build/win32-deps/include/opus/opus.h),-DVOLLY_HAS_OPUS=1 -isystem build/win32-deps/include/opus,)
+WIN_NET_LIBS   := $(if $(wildcard build/win32-deps/lib/libmbedtls.a),-Lbuild/win32-deps/lib -lmbedtls -lmbedx509 -lmbedcrypto,) \
+                  $(if $(wildcard build/win32-deps/lib/libopus.a),-Lbuild/win32-deps/lib -lopus,) \
+                  -lws2_32 -lbcrypt
 WIN_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
-              -Isrc $(WIN_ORT_INC) -O2 -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
+              -Isrc $(WIN_ORT_INC) $(WIN_NET_CFLAGS) -O2 -DVOLLY_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
               -DVOLLY_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
               -DVOLLY_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
               -DVOLLY_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
               -DVOLLY_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
 WIN_CXXFLAGS := -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow -Isrc -O2
-WIN_LIBS := -mwindows -static-libgcc -luser32 -lgdi32 -lshell32 -lole32 -ld3d11 -ldxgi -ld2d1 -ldwrite -lwinmm -lm
+WIN_LIBS := -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 -lole32 -ld3d11 -ldxgi -ld2d1 -ldwrite -lwinmm -lm
 
 .PHONY: win32-check
 win32-check:
 	@mkdir -p build/win32
-	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) -o build/win32/volly_core_tests.exe -static-libgcc -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) -o build/win32/volly_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
 	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o -o build/win32/volly.exe $(WIN_LIBS)
 	@echo "Cross-compiled Windows GPU binaries cleanly: build/win32/volly.exe & build/win32/volly_core_tests.exe"

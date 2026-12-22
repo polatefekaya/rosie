@@ -61,6 +61,12 @@ typedef enum {
     VOLLY_EXPR_OFF,
 } VollyExpressiveMode;
 
+typedef enum {
+    VOLLY_NET_CODEC_AUTO = 0, /* PCM16 on LAN/loopback, Opus over WAN */
+    VOLLY_NET_CODEC_PCM16,    /* Uncompressed 16 kHz mono int16 LE (32 KB/s, 0 ms codec latency) */
+    VOLLY_NET_CODEC_OPUS,     /* libopus 16 kHz mono VOIP (~24 kbps, ~12x smaller for WAN/5G) */
+} VollyNetCodec;
+
 typedef struct {
     char  *colors[VOLLY_MAX_CUSTOM_COLORS];
     size_t count;
@@ -163,6 +169,23 @@ typedef struct {
 
     /* Deterministic 0 ms voice macros: normalized trigger -> exact expansion string. */
     VollyMap            snippets;   /* owns heap char* values */
+
+    /* Built-in TLS 1.3 binary WebSocket server ([server] in config.toml). */
+    bool                server_enabled;
+    char               *server_bind;              /* default "0.0.0.0" */
+    int                 server_port;              /* default 7878 */
+    char               *server_token;             /* 256-bit hex pre-shared auth token */
+    bool                server_allow_wake_from_idle; /* allow remote dictation to reload idle model */
+    bool                server_pause_in_game_mode;/* reject/pause remote jobs while gaming */
+
+    /* Thin-client remote Volly server connection ([remote] in config.toml). */
+    bool                remote_enabled;           /* true -> 0 MB local VRAM, stream to remote server */
+    char               *remote_host;              /* hostname or IP (e.g. "192.168.1.42" or "pc.ts.net") */
+    int                 remote_port;              /* default 7878 */
+    char               *remote_token;             /* server's pre-shared auth token */
+    char               *remote_cert_pin;          /* expected SHA-256 hex fingerprint of server cert */
+    VollyNetCodec       remote_codec;             /* "auto" | "pcm16" | "opus" */
+    bool                remote_auto_fallback;     /* fall back to local model if remote unreachable */
 } VollyConfig;
 
 /* Populate cfg with compile-time defaults, then load file + env + CLI overrides. */
@@ -204,6 +227,8 @@ bool        volly_cleanup_mode_parse(const char *name, VollyCleanupMode *out);
 const char *volly_cleanup_mode_name(VollyCleanupMode mode);
 bool        volly_expressive_parse(const char *name, VollyExpressiveMode *out);
 const char *volly_expressive_name(VollyExpressiveMode mode);
+bool        volly_net_codec_parse(const char *name, VollyNetCodec *out);
+const char *volly_net_codec_name(VollyNetCodec codec);
 
 /* Shared vocal-volume -> typography mapping used identically by Linux & Windows HUD/Settings! */
 double volly_expressive_px(double u, double min_px, double max_px, double curve);

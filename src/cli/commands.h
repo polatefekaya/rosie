@@ -38,4 +38,10 @@ int vox_cmd_doctor(const char *config_path);
 /* Create a starter ~/.config/volly/config.toml if missing and print compositor setup hints. */
 int vox_cmd_init(const char *config_path);
 
+/* Pair a remote Volly client/phone (show URI + QR, `connect <uri>`, or `rotate` token). */
+int vox_cmd_pair(const char *config_path, const char *action, const char *arg);
+
+/* Inspect or remove local cached GGUF models (`status` | `remove`). */
+int vox_cmd_models(const char *config_path, const char *action);
+
 #endif /* VOLLY_COMMANDS_H */

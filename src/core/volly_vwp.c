@@ -1,0 +1,513 @@
+/* Pure C17 Volly Wire Protocol v1 (VWP1) binary encoder & decoder. */
+#include "volly_vwp.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------- Growable byte buffer ---------- */
+
+void vwp_buf_init(VwpBuf *b, size_t initial_cap) {
+    if (!b) return;
+    b->data = NULL;
+    b->len  = 0;
+    b->cap  = 0;
+    if (initial_cap > 0) {
+        b->data = (uint8_t *)malloc(initial_cap);
+        if (b->data) b->cap = initial_cap;
+    }
+}
+
+void vwp_buf_reset(VwpBuf *b) {
+    if (b) b->len = 0;
+}
+
+void vwp_buf_clear(VwpBuf *b) {
+    if (!b) return;
+    free(b->data);
+    b->data = NULL;
+    b->len  = 0;
+    b->cap  = 0;
+}
+
+static bool buf_reserve(VwpBuf *b, size_t extra) {
+    if (!b) return false;
+    if (extra > VWP_MAX_FRAME_BYTES || b->len > VWP_MAX_FRAME_BYTES - extra) return false;
+    size_t need = b->len + extra;
+    if (need <= b->cap) return true;
+    size_t next = b->cap ? b->cap * 2 : 128;
+    while (next < need) next *= 2;
+    if (next > VWP_MAX_FRAME_BYTES) next = need;
+    uint8_t *nb = (uint8_t *)realloc(b->data, next);
+    if (!nb) return false;
+    b->data = nb;
+    b->cap  = next;
+    return true;
+}
+
+static bool put_u8(VwpBuf *b, uint8_t v) {
+    if (!buf_reserve(b, 1)) return false;
+    b->data[b->len++] = v;
+    return true;
+}
+
+static bool put_u16(VwpBuf *b, uint16_t v) {
+    if (!buf_reserve(b, 2)) return false;
+    b->data[b->len++] = (uint8_t)(v & 0xFFu);
+    b->data[b->len++] = (uint8_t)((v >> 8) & 0xFFu);
+    return true;
+}
+
+static bool put_u32(VwpBuf *b, uint32_t v) {
+    if (!buf_reserve(b, 4)) return false;
+    b->data[b->len++] = (uint8_t)(v & 0xFFu);
+    b->data[b->len++] = (uint8_t)((v >> 8) & 0xFFu);
+    b->data[b->len++] = (uint8_t)((v >> 16) & 0xFFu);
+    b->data[b->len++] = (uint8_t)((v >> 24) & 0xFFu);
+    return true;
+}
+
+static bool put_i64(VwpBuf *b, int64_t sv) {
+    uint64_t v = (uint64_t)sv;
+    if (!buf_reserve(b, 8)) return false;
+    for (int i = 0; i < 8; i++) {
+        b->data[b->len++] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+    }
+    return true;
+}
+
+static bool put_bytes(VwpBuf *b, const void *src, size_t n) {
+    if (n == 0) return true;
+    if (!src || !buf_reserve(b, n)) return false;
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return true;
+}
+
+static bool put_str_u8(VwpBuf *b, const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    if (n > 255u) n = 255u;
+    return put_u8(b, (uint8_t)n) && put_bytes(b, s, n);
+}
+
+static bool put_str_u16(VwpBuf *b, const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    if (n > 65535u) n = 65535u;
+    return put_u16(b, (uint16_t)n) && put_bytes(b, s, n);
+}
+
+static bool put_str_u32(VwpBuf *b, const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    if (n > VWP_MAX_FRAME_BYTES) return false;
+    return put_u32(b, (uint32_t)n) && put_bytes(b, s, n);
+}
+
+static bool put_header(VwpBuf *b, VwpMsgType type, uint16_t flags, uint32_t seq) {
+    vwp_buf_reset(b);
+    return put_u8(b, VWP_VERSION) &&
+           put_u8(b, (uint8_t)type) &&
+           put_u16(b, flags) &&
+           put_u32(b, seq);
+}
+
+/* ---------- Bounds-checked binary reader ---------- */
+
+typedef struct {
+    const uint8_t *p;
+    size_t         pos;
+    size_t         len;
+} VwpReader;
+
+static bool get_u8(VwpReader *r, uint8_t *out) {
+    if (r->len - r->pos < 1) return false;
+    *out = r->p[r->pos++];
+    return true;
+}
+
+static bool get_u16(VwpReader *r, uint16_t *out) {
+    if (r->len - r->pos < 2) return false;
+    *out = (uint16_t)r->p[r->pos] | ((uint16_t)r->p[r->pos + 1] << 8);
+    r->pos += 2;
+    return true;
+}
+
+static bool get_u32(VwpReader *r, uint32_t *out) {
+    if (r->len - r->pos < 4) return false;
+    *out = (uint32_t)r->p[r->pos] |
+           ((uint32_t)r->p[r->pos + 1] << 8) |
+           ((uint32_t)r->p[r->pos + 2] << 16) |
+           ((uint32_t)r->p[r->pos + 3] << 24);
+    r->pos += 4;
+    return true;
+}
+
+static bool get_i64(VwpReader *r, int64_t *out) {
+    if (r->len - r->pos < 8) return false;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        v |= ((uint64_t)r->p[r->pos + (size_t)i]) << (i * 8);
+    }
+    r->pos += 8;
+    *out = (int64_t)v;
+    return true;
+}
+
+static bool get_str_fixed(VwpReader *r, size_t n, char *dst, size_t cap) {
+    if (r->len - r->pos < n) return false;
+    if (cap > 0) {
+        size_t copy = (n < cap - 1) ? n : (cap - 1);
+        if (copy > 0) memcpy(dst, r->p + r->pos, copy);
+        dst[copy] = '\0';
+    }
+    r->pos += n;
+    return true;
+}
+
+static bool get_str_u8_fixed(VwpReader *r, char *dst, size_t cap) {
+    uint8_t n = 0;
+    return get_u8(r, &n) && get_str_fixed(r, n, dst, cap);
+}
+
+static bool get_str_u16_fixed(VwpReader *r, char *dst, size_t cap) {
+    uint16_t n = 0;
+    return get_u16(r, &n) && get_str_fixed(r, n, dst, cap);
+}
+
+static bool get_str_u16_heap(VwpReader *r, char **out) {
+    uint16_t n = 0;
+    if (!get_u16(r, &n) || r->len - r->pos < n) return false;
+    char *s = (char *)malloc((size_t)n + 1);
+    if (!s) return false;
+    if (n > 0) memcpy(s, r->p + r->pos, n);
+    s[n] = '\0';
+    r->pos += n;
+    *out = s;
+    return true;
+}
+
+static bool get_str_u32_heap(VwpReader *r, char **out, bool empty_as_null) {
+    uint32_t n = 0;
+    if (!get_u32(r, &n) || r->len - r->pos < n) return false;
+    if (n == 0 && empty_as_null) {
+        *out = NULL;
+        return true;
+    }
+    char *s = (char *)malloc((size_t)n + 1);
+    if (!s) return false;
+    if (n > 0) memcpy(s, r->p + r->pos, n);
+    s[n] = '\0';
+    r->pos += n;
+    *out = s;
+    return true;
+}
+
+/* ---------- Header & message cleanup ---------- */
+
+bool vwp_decode_header(const uint8_t *frame, size_t len, VwpHeader *hdr_out) {
+    if (!frame || !hdr_out || len < VWP_HDR_SIZE) return false;
+    VwpReader r = { .p = frame, .pos = 0, .len = len };
+    if (!get_u8(&r, &hdr_out->version) ||
+        !get_u8(&r, &hdr_out->type) ||
+        !get_u16(&r, &hdr_out->flags) ||
+        !get_u32(&r, &hdr_out->seq)) {
+        return false;
+    }
+    return hdr_out->version == VWP_VERSION;
+}
+
+void vwp_start_clear(VwpStartMsg *m) {
+    if (!m) return;
+    free(m->edit_selection);
+    m->edit_selection = NULL;
+}
+
+void vwp_preview_clear(VwpPreviewMsg *m) {
+    if (!m) return;
+    if (m->words) {
+        for (uint16_t i = 0; i < m->word_count; i++) free(m->words[i].text);
+        free(m->words);
+    }
+    m->words           = NULL;
+    m->word_count      = 0;
+    m->committed_words = 0;
+}
+
+void vwp_final_clear(VwpFinalMsg *m) {
+    if (!m) return;
+    free(m->final_text); m->final_text = NULL;
+    free(m->paste_text); m->paste_text = NULL;
+}
+
+void vwp_hist_data_clear(VwpHistDataMsg *m) {
+    if (!m) return;
+    if (m->items) {
+        for (uint16_t i = 0; i < m->count; i++) free(m->items[i].text);
+        free(m->items);
+    }
+    m->items = NULL;
+    m->count = 0;
+}
+
+/* ---------- Encoders ---------- */
+
+bool vwp_encode_auth(VwpBuf *out, uint32_t seq, const char *token, const char *device_name) {
+    return put_header(out, VWP_MSG_AUTH, 0, seq) &&
+           put_str_u16(out, token ? token : "") &&
+           put_str_u16(out, device_name ? device_name : "");
+}
+
+bool vwp_encode_hello(VwpBuf *out, uint32_t seq, const VwpHelloMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_HELLO, 0, seq) &&
+           put_u8(out, m->status) &&
+           put_u8(out, m->caps) &&
+           put_u8(out, m->cleanup_mode) &&
+           put_u8(out, 0) &&
+           put_str_u16(out, m->model) &&
+           put_str_u8(out, m->primary_lang) &&
+           put_str_u8(out, m->secondary_lang) &&
+           put_str_u8(out, m->active_lang);
+}
+
+bool vwp_encode_start(VwpBuf *out, uint32_t seq, uint16_t flags, const VwpStartMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_START, flags, seq) &&
+           put_u8(out, m->codec) &&
+           put_u8(out, m->cleanup_mode) &&
+           put_u8(out, m->preview_enabled) &&
+           put_u8(out, m->commands_enabled) &&
+           put_u16(out, m->sample_rate ? m->sample_rate : 16000u) &&
+           put_str_u8(out, m->lang) &&
+           put_str_u8(out, m->app_profile) &&
+           put_str_u32(out, m->edit_selection ? m->edit_selection : "");
+}
+
+bool vwp_encode_audio(VwpBuf *out, uint32_t seq, const uint8_t *payload, size_t payload_len) {
+    return put_header(out, VWP_MSG_AUDIO, 0, seq) &&
+           put_bytes(out, payload, payload_len);
+}
+
+bool vwp_encode_simple(VwpBuf *out, VwpMsgType type, uint16_t flags, uint32_t seq) {
+    return put_header(out, type, flags, seq);
+}
+
+bool vwp_encode_preview(VwpBuf *out, uint32_t seq, uint16_t committed_words,
+                        const VwpPreviewWord *words, uint16_t word_count) {
+    if (!put_header(out, VWP_MSG_PREVIEW, 0, seq) ||
+        !put_u16(out, committed_words) ||
+        !put_u16(out, word_count)) {
+        return false;
+    }
+    for (uint16_t i = 0; i < word_count; i++) {
+        if (!put_u8(out, words[i].loudness) ||
+            !put_str_u16(out, words[i].text ? words[i].text : "")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool vwp_encode_stage(VwpBuf *out, uint32_t seq, VwpStageId stage, uint8_t level_u8, const char *detail) {
+    return put_header(out, VWP_MSG_STAGE, 0, seq) &&
+           put_u8(out, (uint8_t)stage) &&
+           put_u8(out, level_u8) &&
+           put_str_u16(out, detail ? detail : "");
+}
+
+bool vwp_encode_delta(VwpBuf *out, uint32_t seq, const char *text, size_t text_len) {
+    return put_header(out, VWP_MSG_DELTA, 0, seq) &&
+           put_bytes(out, text, text_len);
+}
+
+bool vwp_encode_final(VwpBuf *out, uint32_t seq, const VwpFinalMsg *m) {
+    if (!m) return false;
+    uint16_t flags = m->auto_submit ? VWP_FLAG_SUBMIT : 0u;
+    return put_header(out, VWP_MSG_FINAL, flags, seq) &&
+           put_u8(out, m->action) &&
+           put_str_u8(out, m->history_tag) &&
+           put_str_u8(out, m->next_lang) &&
+           put_str_u32(out, m->final_text ? m->final_text : "") &&
+           put_str_u32(out, m->paste_text ? m->paste_text : "");
+}
+
+bool vwp_encode_lang(VwpBuf *out, uint32_t seq, VwpLangOp op, const char *lang) {
+    return put_header(out, VWP_MSG_LANG, 0, seq) &&
+           put_u8(out, (uint8_t)op) &&
+           put_str_u8(out, lang ? lang : "");
+}
+
+bool vwp_encode_hist_req(VwpBuf *out, uint32_t seq, int64_t since_ts, uint16_t limit) {
+    return put_header(out, VWP_MSG_HIST_REQ, 0, seq) &&
+           put_i64(out, since_ts) &&
+           put_u16(out, limit);
+}
+
+bool vwp_encode_hist_data(VwpBuf *out, uint32_t seq, const VwpHistItem *items, uint16_t count) {
+    if (!put_header(out, VWP_MSG_HIST_DATA, 0, seq) || !put_u16(out, count)) return false;
+    for (uint16_t i = 0; i < count; i++) {
+        if (!put_i64(out, items[i].ts) ||
+            !put_str_u8(out, items[i].profile) ||
+            !put_str_u32(out, items[i].text ? items[i].text : "")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool vwp_encode_ping(VwpBuf *out, uint32_t seq, int64_t client_us) {
+    return put_header(out, VWP_MSG_PING, 0, seq) && put_i64(out, client_us);
+}
+
+bool vwp_encode_pong(VwpBuf *out, uint32_t seq, int64_t client_us, int64_t server_wall_ms) {
+    return put_header(out, VWP_MSG_PONG, 0, seq) &&
+           put_i64(out, client_us) &&
+           put_i64(out, server_wall_ms);
+}
+
+bool vwp_encode_error(VwpBuf *out, uint32_t seq, uint16_t code, const char *msg) {
+    return put_header(out, VWP_MSG_ERROR, 0, seq) &&
+           put_u16(out, code) &&
+           put_str_u16(out, msg ? msg : "");
+}
+
+/* ---------- Decoders ---------- */
+
+bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_str_u16_fixed(&r, out->token, sizeof(out->token)) &&
+           get_str_u16_fixed(&r, out->device_name, sizeof(out->device_name));
+}
+
+bool vwp_decode_hello(const uint8_t *payload, size_t len, VwpHelloMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t reserved = 0;
+    return get_u8(&r, &out->status) &&
+           get_u8(&r, &out->caps) &&
+           get_u8(&r, &out->cleanup_mode) &&
+           get_u8(&r, &reserved) &&
+           get_str_u16_fixed(&r, out->model, sizeof(out->model)) &&
+           get_str_u8_fixed(&r, out->primary_lang, sizeof(out->primary_lang)) &&
+           get_str_u8_fixed(&r, out->secondary_lang, sizeof(out->secondary_lang)) &&
+           get_str_u8_fixed(&r, out->active_lang, sizeof(out->active_lang));
+}
+
+bool vwp_decode_start(const uint8_t *payload, size_t len, VwpStartMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    if (!get_u8(&r, &out->codec) ||
+        !get_u8(&r, &out->cleanup_mode) ||
+        !get_u8(&r, &out->preview_enabled) ||
+        !get_u8(&r, &out->commands_enabled) ||
+        !get_u16(&r, &out->sample_rate) ||
+        !get_str_u8_fixed(&r, out->lang, sizeof(out->lang)) ||
+        !get_str_u8_fixed(&r, out->app_profile, sizeof(out->app_profile)) ||
+        !get_str_u32_heap(&r, &out->edit_selection, true)) {
+        vwp_start_clear(out);
+        return false;
+    }
+    return true;
+}
+
+bool vwp_decode_preview(const uint8_t *payload, size_t len, VwpPreviewMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint16_t committed = 0, count = 0;
+    if (!get_u16(&r, &committed) || !get_u16(&r, &count)) return false;
+    if (count > 2048u) return false;
+    out->committed_words = committed;
+    if (count == 0) return true;
+    out->words = (VwpPreviewWord *)calloc(count, sizeof(VwpPreviewWord));
+    if (!out->words) return false;
+    out->word_count = count;
+    for (uint16_t i = 0; i < count; i++) {
+        if (!get_u8(&r, &out->words[i].loudness) || !get_str_u16_heap(&r, &out->words[i].text)) {
+            vwp_preview_clear(out);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool vwp_decode_stage(const uint8_t *payload, size_t len, VwpStageMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_u8(&r, &out->stage) &&
+           get_u8(&r, &out->level_u8) &&
+           get_str_u16_fixed(&r, out->detail, sizeof(out->detail));
+}
+
+bool vwp_decode_final(uint16_t flags, const uint8_t *payload, size_t len, VwpFinalMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    out->auto_submit = (flags & VWP_FLAG_SUBMIT) != 0;
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    if (!get_u8(&r, &out->action) ||
+        !get_str_u8_fixed(&r, out->history_tag, sizeof(out->history_tag)) ||
+        !get_str_u8_fixed(&r, out->next_lang, sizeof(out->next_lang)) ||
+        !get_str_u32_heap(&r, &out->final_text, true) ||
+        !get_str_u32_heap(&r, &out->paste_text, true)) {
+        vwp_final_clear(out);
+        return false;
+    }
+    return true;
+}
+
+bool vwp_decode_lang(const uint8_t *payload, size_t len, VwpLangMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_u8(&r, &out->op) && get_str_u8_fixed(&r, out->lang, sizeof(out->lang));
+}
+
+bool vwp_decode_hist_req(const uint8_t *payload, size_t len, VwpHistReqMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_i64(&r, &out->since_ts) && get_u16(&r, &out->limit);
+}
+
+bool vwp_decode_hist_data(const uint8_t *payload, size_t len, VwpHistDataMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint16_t count = 0;
+    if (!get_u16(&r, &count) || count > 1000u) return false;
+    if (count == 0) return true;
+    out->items = (VwpHistItem *)calloc(count, sizeof(VwpHistItem));
+    if (!out->items) return false;
+    out->count = count;
+    for (uint16_t i = 0; i < count; i++) {
+        if (!get_i64(&r, &out->items[i].ts) ||
+            !get_str_u8_fixed(&r, out->items[i].profile, sizeof(out->items[i].profile)) ||
+            !get_str_u32_heap(&r, &out->items[i].text, false)) {
+            vwp_hist_data_clear(out);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool vwp_decode_ping(const uint8_t *payload, size_t len, int64_t *client_us_out) {
+    if (!client_us_out || !payload) return false;
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_i64(&r, client_us_out);
+}
+
+bool vwp_decode_pong(const uint8_t *payload, size_t len, VwpPingPongMsg *out) {
+    if (!out || !payload) return false;
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_i64(&r, &out->client_us) && get_i64(&r, &out->server_wall_ms);
+}
+
+bool vwp_decode_error(const uint8_t *payload, size_t len, VwpErrorMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_u16(&r, &out->code) && get_str_u16_fixed(&r, out->message, sizeof(out->message));
+}

@@ -6,6 +6,7 @@
   #include <windows.h>
 #else
   #include <dirent.h>
+  #include <sys/stat.h>
   #include <unistd.h>
 #endif
 
@@ -242,4 +243,114 @@ VollyTierSpec volly_hw_tier_spec(VollyHwTier tier) {
 
 const char *volly_hw_tier_name(VollyHwTier tier) {
     return volly_hw_tier_spec(tier).tier_name;
+}
+
+char *volly_hw_models_dir(void) {
+    char *data = volly_user_data_dir();
+    char *dir  = volly_fs_join3(data, "volly", "models");
+    free(data);
+    return dir;
+}
+
+#ifndef _WIN32
+static bool is_gguf_filename(const char *name) {
+    if (!name || !*name) return false;
+    size_t n = strlen(name);
+    return (n > 5 && volly_str_ieq(name + n - 5, ".gguf"));
+}
+#endif
+
+uint64_t volly_hw_models_disk_bytes(int *file_count_out) {
+    if (file_count_out) *file_count_out = 0;
+    char *dir = volly_hw_models_dir();
+    if (!dir) return 0;
+    uint64_t total = 0;
+    int count = 0;
+#ifdef _WIN32
+    char pattern[512];
+    snprintf(pattern, sizeof(pattern), "%s\\*.gguf", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+                total += sz;
+                count++;
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *de = NULL;
+        while ((de = readdir(d)) != NULL) {
+            if (!is_gguf_filename(de->d_name)) continue;
+            char *full = volly_fs_join(dir, de->d_name);
+            if (full) {
+                struct stat st;
+                if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
+                    total += (uint64_t)st.st_size;
+                    count++;
+                }
+                free(full);
+            }
+        }
+        closedir(d);
+    }
+#endif
+    free(dir);
+    if (file_count_out) *file_count_out = count;
+    return total;
+}
+
+int volly_hw_models_remove_local(uint64_t *freed_bytes_out) {
+    if (freed_bytes_out) *freed_bytes_out = 0;
+    char *dir = volly_hw_models_dir();
+    if (!dir) return 0;
+    uint64_t freed = 0;
+    int removed = 0;
+#ifdef _WIN32
+    char pattern[512];
+    snprintf(pattern, sizeof(pattern), "%s\\*.gguf", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+                char *full = volly_fs_join(dir, fd.cFileName);
+                if (full && volly_fs_unlink(full)) {
+                    freed += sz;
+                    removed++;
+                }
+                free(full);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *de = NULL;
+        while ((de = readdir(d)) != NULL) {
+            if (!is_gguf_filename(de->d_name)) continue;
+            char *full = volly_fs_join(dir, de->d_name);
+            if (full) {
+                struct stat st;
+                uint64_t sz = (stat(full, &st) == 0 && S_ISREG(st.st_mode)) ? (uint64_t)st.st_size : 0;
+                if (volly_fs_unlink(full)) {
+                    freed += sz;
+                    removed++;
+                }
+                free(full);
+            }
+        }
+        closedir(d);
+    }
+#endif
+    free(dir);
+    if (freed_bytes_out) *freed_bytes_out = freed;
+    return removed;
 }

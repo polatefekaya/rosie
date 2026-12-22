@@ -19,8 +19,10 @@
 #include "asr/asr.h"
 #include "audio/audio.h"
 #include "core/volly_base.h"
+#include "core/volly_codec.h"
 #include "core/volly_glow.h"
 #include "core/volly_hw.h"
+#include "core/volly_tls.h"
 #include "physics.h"
 #include "render.h"
 #include "state.h"
@@ -51,13 +53,13 @@
 #define SET_CENTER_H       460
 #define SET_GLOW_TEX_W     320
 #define SET_GLOW_TEX_H     80
-#define SET_PILL_BROWSE_W  544.0
+#define SET_PILL_BROWSE_W  620.0
 #define SET_PILL_SLIDER_W  448.0
 #define SET_PILL_CHOICE_W  486.0
 #define SET_PILL_STUDIO_W  496.0
 #define SET_PILL_H         46
-#define SET_CAT_COUNT      6
-#define SET_MAX_OPTS       8
+#define SET_CAT_COUNT      7
+#define SET_MAX_OPTS       9
 #define SET_OPT_SPACING    152.0
 #define SET_CHOICE_SPACING 108.0
 #define SET_VOICE_BARS     22
@@ -97,6 +99,7 @@ typedef enum {
     OID_AUTO_HIDE,
     /* Model */
     OID_HW_TIER,
+    OID_REMOVE_MODELS,
     OID_CLEANUP_MODE,
     OID_SPECULATIVE,
     OID_KV_CACHE,
@@ -127,6 +130,14 @@ typedef enum {
     OID_DOUBLE_TAP,
     OID_HIST_RAM,
     OID_HIST_DISK,
+    /* Network */
+    OID_SRV_ENABLED,
+    OID_SRV_PORT,
+    OID_REM_CODEC,
+    OID_SRV_WAKE,
+    OID_SRV_GAME_PAUSE,
+    OID_REM_FALLBACK,
+    OID_SRV_ROTATE,
 } OptId;
 
 typedef struct {
@@ -174,9 +185,10 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Model",
-        .opt_count = 8,
+        .opt_count = 9,
         .opts = {
-            { OID_HW_TIER,          "Model",        "Local Gemma 4 Audio model",                                   OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_HW_TIER,          "Model",        "Local Gemma 4 Audio model or Remote Server",                  OPT_CHOICE,   0.0,    3.0,   1.0, false },
+            { OID_REMOVE_MODELS,    "Remove Models","Delete local cached GGUF models to reclaim disk space",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
             { OID_CLEANUP_MODE,     "Cleanup",      "How much filler & punctuation cleanup Gemma 4 applies",       OPT_CHOICE,   0.0,    3.0,   1.0, false },
             { OID_SPECULATIVE,      "Fast Draft",   "Use 94 MB MTP speculative decoding for faster output",        OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_KV_CACHE,         "KV Cache",     "Key-value cache precision (FP16 recommended for accuracy)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
@@ -224,6 +236,19 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_HIST_DISK,        "Disk History", "Persist recent dictations across reboots for Ctrl+Alt+H",     OPT_CHOICE,   0.0,    7.0,   1.0, false },
         },
     },
+    {
+        .name = "Network",
+        .opt_count = 7,
+        .opts = {
+            { OID_SRV_ENABLED,      "Host Server",  "Serve TLS 1.3 binary WebSocket API to phones & desktops",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SRV_PORT,         "Server Port",  "TCP port for Volly TLS 1.3 WebSocket server",                 OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
+            { OID_REM_CODEC,        "Remote Codec", "Audio wire codec for thin-client mode (Auto/PCM16/Opus)",     OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_SRV_WAKE,         "Remote Wake",  "Allow remote clients to wake an idle local model",            OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SRV_GAME_PAUSE,   "Game Pause",   "Pause remote inference jobs while Game Mode is active",       OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_REM_FALLBACK,     "Auto Fallback","Fall back to local model if remote server is offline",        OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SRV_ROTATE,       "Rotate Token", "Generate a fresh 256-bit pre-shared server auth token",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
+        },
+    },
 };
 
 static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
@@ -248,7 +273,11 @@ static const int         kMaxRecVals[]    = { 60, 180, 300, 600, 1800 };
 static const char *const kMaxRecLabels[]  = { "1 min", "3 min", "5 min", "10 min", "30 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
-static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B · CPU" };
+static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B · CPU", "Remote Server" };
+static const char *const kRmModLabels[]   = { "Keep", "Delete Cached" };
+static const char *const kCodecNames[]    = { "auto", "pcm16", "opus" };
+static const char *const kCodecLabels[]   = { "Auto", "PCM16", "Opus" };
+static const char *const kRotLabels[]     = { "Keep", "Generate New" };
 static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
 static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
 static const int         kDiskVals[]      = { 0, 50, 100, 250, 500, 1000, 5000, 50000 };
@@ -306,6 +335,9 @@ typedef struct {
     int              cap_row;
     bool             cap_dirty;
     double           cap_save_at;
+
+    /* Transient status message for one-shot actions (Remove Models, Rotate Token) */
+    char             net_action_msg[96];
 
     /* 144 Hz overdamped springs */
     guint            tick_id;
@@ -515,6 +547,7 @@ static int find_str_idx(const char *const *arr, int count, const char *val) {
 }
 
 static int current_hw_tier_idx(const VoxConfig *cfg) {
+    if (cfg->remote_enabled) return 3;
     if (!cfg->llm_use_gpu || cfg->llm_gpu_layers == 0) return 2;
     if (cfg->llm_model && strstr(cfg->llm_model, "e2b")) return 1;
     return 0;
@@ -533,7 +566,8 @@ static int opt_choice_count(OptId id) {
         case OID_POSITION:        return 7;
         case OID_THEME:           return 6;
         case OID_CAPTIONS:        return 3;
-        case OID_HW_TIER:         return 3;
+        case OID_HW_TIER:         return 4;
+        case OID_REMOVE_MODELS:   return 2;
         case OID_CLEANUP_MODE:    return 4;
         case OID_KV_CACHE:        return 3;
         case OID_IDLE_UNLOAD:     return 5;
@@ -544,6 +578,8 @@ static int opt_choice_count(OptId id) {
         case OID_SECONDARY_THEME: return 6;
         case OID_HIST_RAM:        return 8;
         case OID_HIST_DISK:       return 8;
+        case OID_REM_CODEC:       return 3;
+        case OID_SRV_ROTATE:      return 2;
         default:                  return 2;
     }
 }
@@ -553,7 +589,8 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_POSITION:        return kPosLabels[CLAMP(idx, 0, 6)];
         case OID_THEME:           return kThemeLabels[CLAMP(idx, 0, 5)];
         case OID_CAPTIONS:        return kCapLabels[CLAMP(idx, 0, 2)];
-        case OID_HW_TIER:         return kTierLabels[CLAMP(idx, 0, 2)];
+        case OID_HW_TIER:         return kTierLabels[CLAMP(idx, 0, 3)];
+        case OID_REMOVE_MODELS:   return kRmModLabels[CLAMP(idx, 0, 1)];
         case OID_CLEANUP_MODE:    return kCleanupLabels[CLAMP(idx, 0, 3)];
         case OID_KV_CACHE:        return kKvLabels[CLAMP(idx, 0, 2)];
         case OID_IDLE_UNLOAD:     return kIdleLabels[CLAMP(idx, 0, 4)];
@@ -564,6 +601,8 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_SECONDARY_THEME: return kThemeLabels[CLAMP(idx, 0, 5)];
         case OID_HIST_RAM:        return kRamLabels[CLAMP(idx, 0, 7)];
         case OID_HIST_DISK:       return kDiskLabels[CLAMP(idx, 0, 7)];
+        case OID_REM_CODEC:       return kCodecLabels[CLAMP(idx, 0, 2)];
+        case OID_SRV_ROTATE:      return kRotLabels[CLAMP(idx, 0, 1)];
         default:                  return idx ? "On" : "Off";
     }
 }
@@ -587,6 +626,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_AUTO_HIDE:        return c->auto_hide_secs;
 
         case OID_HW_TIER:          return (double)current_hw_tier_idx(c);
+        case OID_REMOVE_MODELS:    return 0.0;
         case OID_CLEANUP_MODE: {
             for (int i = 0; i < 4; i++) {
                 if (kCleanupModes[i] == c->cleanup_mode) return (double)i;
@@ -648,6 +688,13 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
             }
             return (double)best;
         }
+        case OID_SRV_ENABLED:      return c->server_enabled ? 1.0 : 0.0;
+        case OID_SRV_PORT:         return (double)(c->server_port > 0 ? c->server_port : 7878);
+        case OID_REM_CODEC:        return (double)c->remote_codec;
+        case OID_SRV_WAKE:         return c->server_allow_wake_from_idle ? 1.0 : 0.0;
+        case OID_SRV_GAME_PAUSE:   return c->server_pause_in_game_mode ? 1.0 : 0.0;
+        case OID_REM_FALLBACK:     return c->remote_auto_fallback ? 1.0 : 0.0;
+        case OID_SRV_ROTATE:       return 0.0;
     }
     return 0.0;
 }
@@ -677,6 +724,7 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
         case OID_SILENCE_MS:
         case OID_MAX_WAIT_MS:      snprintf(buf, cap, "%.1f s", v / 1000.0); break;
         case OID_HIST_RAM:         snprintf(buf, cap, "%.0f", v); break;
+        case OID_SRV_PORT:         snprintf(buf, cap, "%.0f", v); break;
         default:                   snprintf(buf, cap, "%.1f", v); break;
     }
 }
@@ -799,20 +847,38 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
 
         case OID_HW_TIER: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 2);
-            VollyTierSpec sp = volly_hw_tier_spec((VollyHwTier)idx);
-            free(s->cfg.llm_model);
-            s->cfg.llm_model      = volly_strdup(sp.model_tag);
-            s->cfg.llm_use_gpu    = sp.use_gpu;
-            s->cfg.llm_gpu_layers = sp.gpu_layers;
-            s->cfg.llm_n_ctx      = sp.n_ctx;
-            snprintf(tval, sizeof(tval), "\"%s\"", sp.model_tag);
-            volly_config_write_key(p, "llm", "model", tval);
-            volly_config_write_key(p, "llm", "use_gpu", sp.use_gpu ? "true" : "false");
-            snprintf(tval, sizeof(tval), "%d", sp.gpu_layers);
-            volly_config_write_key(p, "llm", "gpu_layers", tval);
-            snprintf(tval, sizeof(tval), "%d", sp.n_ctx);
-            volly_config_write_key(p, "llm", "n_ctx", tval);
+            int idx = CLAMP((int)lrint(raw_val), 0, 3);
+            if (idx == 3) {
+                s->cfg.remote_enabled = true;
+                volly_config_write_key(p, "remote", "enabled", "true");
+            } else {
+                s->cfg.remote_enabled = false;
+                volly_config_write_key(p, "remote", "enabled", "false");
+                VollyTierSpec sp = volly_hw_tier_spec((VollyHwTier)idx);
+                free(s->cfg.llm_model);
+                s->cfg.llm_model      = volly_strdup(sp.model_tag);
+                s->cfg.llm_use_gpu    = sp.use_gpu;
+                s->cfg.llm_gpu_layers = sp.gpu_layers;
+                s->cfg.llm_n_ctx      = sp.n_ctx;
+                snprintf(tval, sizeof(tval), "\"%s\"", sp.model_tag);
+                volly_config_write_key(p, "llm", "model", tval);
+                volly_config_write_key(p, "llm", "use_gpu", sp.use_gpu ? "true" : "false");
+                snprintf(tval, sizeof(tval), "%d", sp.gpu_layers);
+                volly_config_write_key(p, "llm", "gpu_layers", tval);
+                snprintf(tval, sizeof(tval), "%d", sp.n_ctx);
+                volly_config_write_key(p, "llm", "n_ctx", tval);
+            }
+            break;
+        }
+        case OID_REMOVE_MODELS: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 1);
+            if (idx == 1) {
+                uint64_t freed = 0;
+                int n = volly_hw_models_remove_local(&freed);
+                snprintf(s->net_action_msg, sizeof(s->net_action_msg),
+                         n > 0 ? "Removed %d file(s)  ·  Freed %.2f GB" : "No local cached GGUFs found",
+                         n, (double)freed / (1024.0 * 1024.0 * 1024.0));
+            }
             break;
         }
         case OID_CLEANUP_MODE: {
@@ -975,6 +1041,54 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
                 volly_config_write_key(p, "history", "disk_enabled", "true");
                 snprintf(tval, sizeof(tval), "%d", s->cfg.history_disk_limit);
                 volly_config_write_key(p, "history", "disk_limit", tval);
+            }
+            break;
+        }
+
+        case OID_SRV_ENABLED:
+            s->cfg.server_enabled = (raw_val > 0.5);
+            volly_config_write_key(p, "server", "enabled", s->cfg.server_enabled ? "true" : "false");
+            break;
+        case OID_SRV_PORT:
+            s->cfg.server_port = CLAMP((int)lrint(raw_val), 1024, 65535);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.server_port);
+            volly_config_write_key(p, "server", "port", tval);
+            break;
+        case OID_REM_CODEC: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            s->cfg.remote_codec = (VollyNetCodec)idx;
+            snprintf(tval, sizeof(tval), "\"%s\"", kCodecNames[idx]);
+            volly_config_write_key(p, "remote", "codec", tval);
+            break;
+        }
+        case OID_SRV_WAKE:
+            s->cfg.server_allow_wake_from_idle = (raw_val > 0.5);
+            volly_config_write_key(p, "server", "allow_wake_from_idle",
+                                   s->cfg.server_allow_wake_from_idle ? "true" : "false");
+            break;
+        case OID_SRV_GAME_PAUSE:
+            s->cfg.server_pause_in_game_mode = (raw_val > 0.5);
+            volly_config_write_key(p, "server", "pause_in_game_mode",
+                                   s->cfg.server_pause_in_game_mode ? "true" : "false");
+            break;
+        case OID_REM_FALLBACK:
+            s->cfg.remote_auto_fallback = (raw_val > 0.5);
+            volly_config_write_key(p, "remote", "auto_fallback",
+                                   s->cfg.remote_auto_fallback ? "true" : "false");
+            break;
+        case OID_SRV_ROTATE: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 1);
+            if (idx == 1) {
+                char new_tok[65] = "";
+                if (volly_tls_generate_token(new_tok)) {
+                    char qtok[80];
+                    snprintf(qtok, sizeof(qtok), "\"%s\"", new_tok);
+                    volly_config_write_key(p, "server", "token", qtok);
+                    free(s->cfg.server_token);
+                    s->cfg.server_token = volly_strdup(new_tok);
+                    snprintf(s->net_action_msg, sizeof(s->net_action_msg),
+                             "Token rotated  ·  Run `volly pair` to reconnect");
+                }
             }
             break;
         }
@@ -1976,9 +2090,60 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
 
         } else if (opt->id == OID_HW_TIER) {
             int ti = current_hw_tier_idx(&s->cfg);
-            const char *spec = (ti == 0) ? "~5.3 GB VRAM  ·  5.4 GB  (Q4_K_M)"
-                             : ((ti == 1) ? "~3.3 GB VRAM  ·  3.4 GB  (Q4_K_M)"
-                                          : "0 GB VRAM  ·  3.4 GB  (CPU)");
+            char spec[160];
+            if (ti == 3) {
+                if (s->cfg.remote_host && *s->cfg.remote_host) {
+                    snprintf(spec, sizeof(spec), "0 GB VRAM  ·  wss://%s:%d  (TLS 1.3)",
+                             s->cfg.remote_host, s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
+                } else {
+                    snprintf(spec, sizeof(spec), "0 GB VRAM  ·  Run `volly pair connect <uri>`");
+                }
+            } else if (ti == 0) {
+                snprintf(spec, sizeof(spec), "~5.3 GB VRAM  ·  5.4 GB  (Q4_K_M)");
+            } else if (ti == 1) {
+                snprintf(spec, sizeof(spec), "~3.3 GB VRAM  ·  3.4 GB  (Q4_K_M)");
+            } else {
+                snprintf(spec, sizeof(spec), "0 GB VRAM  ·  3.4 GB  (CPU)");
+            }
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
+
+        } else if (opt->id == OID_REMOVE_MODELS) {
+            char spec[128];
+            if (s->net_action_msg[0]) {
+                volly_strlcpy(spec, s->net_action_msg, sizeof(spec));
+            } else {
+                int cnt = 0;
+                uint64_t bytes = volly_hw_models_disk_bytes(&cnt);
+                snprintf(spec, sizeof(spec), "%d cached GGUF(s)  ·  %.2f GB",
+                         cnt, (double)bytes / (1024.0 * 1024.0 * 1024.0));
+            }
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
+
+        } else if (opt->id == OID_SRV_ENABLED || opt->id == OID_SRV_PORT) {
+            char ip[64] = "127.0.0.1";
+            volly_net_local_ipv4(ip, sizeof(ip));
+            char spec[160];
+            if (s->cfg.server_enabled) {
+                snprintf(spec, sizeof(spec), "wss://%s:%d  ·  TLS 1.3  ·  `volly pair`",
+                         ip, s->cfg.server_port > 0 ? s->cfg.server_port : 7878);
+            } else {
+                snprintf(spec, sizeof(spec), "Server off  ·  Enable to stream from phone or desktop");
+            }
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0,
+                             s->cfg.server_enabled ? ac.r : 0.88,
+                             s->cfg.server_enabled ? ac.g : 0.92,
+                             s->cfg.server_enabled ? ac.b : 0.96, ea, true, ed_moving);
+
+        } else if (opt->id == OID_REM_CODEC) {
+            const char *spec = (s->cfg.remote_codec == VOLLY_NET_CODEC_AUTO)
+                ? "Auto: LAN PCM16 (32 KB/s)  ·  WAN Opus (24 kbps)"
+                : ((s->cfg.remote_codec == VOLLY_NET_CODEC_PCM16)
+                    ? "Lossless 16 kHz PCM16  ·  32 KB/s  (0 ms codec)"
+                    : "Opus VOIP 24 kbps  ·  ~12× smaller for 5G/WAN");
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
+
+        } else if (opt->id == OID_SRV_ROTATE) {
+            const char *spec = s->net_action_msg[0] ? s->net_action_msg : "256-bit pre-shared token  ·  TLS 1.3 + SHA-256 pin";
             draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
         } else if (opt->id == OID_KV_CACHE) {

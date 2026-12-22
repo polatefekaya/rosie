@@ -5,7 +5,10 @@
 #include "audio/audio.h"
 #include "compositor/compositor.h"
 #include "config.h"
+#include "core/volly_codec.h"
 #include "core/volly_hw.h"
+#include "core/volly_remote.h"
+#include "core/volly_tls.h"
 #include "deliver.h"
 #include "hallucination.h"
 #include "llm/llm.h"
@@ -751,6 +754,20 @@ int vox_cmd_doctor(const char *config_path) {
            wlcopy ? wlcopy : "missing",
            wlpaste ? wlpaste : "missing");
 
+    char ip[64] = "127.0.0.1";
+    volly_net_local_ipv4(ip, sizeof(ip));
+    printf("  [%s] Server     : %s (wss://%s:%d, TLS 1.3=%s, Opus=%s)\n",
+           cfg.server_enabled ? "ON" : "OFF",
+           cfg.server_enabled ? "enabled" : "disabled",
+           ip, cfg.server_port,
+           volly_tls_available() ? "mbedTLS" : "no",
+           volly_codec_has_opus() ? "yes" : "no");
+    printf("  [%s] Remote     : %s%s%s\n",
+           cfg.remote_enabled ? "ON" : "OFF",
+           cfg.remote_enabled ? "thin-client -> " : "local inference",
+           (cfg.remote_enabled && cfg.remote_host && *cfg.remote_host) ? cfg.remote_host : "",
+           (cfg.remote_enabled && (!cfg.remote_host || !*cfg.remote_host)) ? "(not paired — run `volly pair connect <uri>`)" : "");
+
     vox_config_clear(&cfg);
     vox_paths_clear(&paths);
     return (asr_ok && llm_ok) ? 0 : 1;
@@ -849,5 +866,132 @@ int vox_cmd_init(const char *config_path) {
     printf("  1. Test visually    : volly preview\n");
     printf("  2. Verify pipeline  : volly doctor\n");
     printf("  3. Enable service   : systemctl --user enable --now volly.service\n");
+    return 0;
+}
+
+int vox_cmd_pair(const char *config_path, const char *action, const char *arg) {
+    g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
+    VoxConfig cfg = {0};
+    vox_config_load(&cfg, cfg_file, NULL, NULL);
+
+    if (action && g_ascii_strcasecmp(action, "connect") == 0) {
+        if (!arg || !*arg) {
+            fprintf(stderr, "Usage: volly pair connect \"volly://<host>:<port>?t=<token>&fp=<pin>\"\n");
+            vox_config_clear(&cfg);
+            return 1;
+        }
+        char host[128] = "", tok[128] = "", pin[65] = "";
+        int port = 7878;
+        if (!volly_remote_parse_pair_uri(arg, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin))) {
+            fprintf(stderr, "volly: invalid pairing URI. Expected volly://<host>:<port>?t=<token>&fp=<pin>\n");
+            vox_config_clear(&cfg);
+            return 1;
+        }
+        char qbuf[256];
+        volly_config_write_key(cfg_file, "remote", "enabled", "true");
+        snprintf(qbuf, sizeof(qbuf), "\"%s\"", host);
+        volly_config_write_key(cfg_file, "remote", "host", qbuf);
+        snprintf(qbuf, sizeof(qbuf), "%d", port);
+        volly_config_write_key(cfg_file, "remote", "port", qbuf);
+        snprintf(qbuf, sizeof(qbuf), "\"%s\"", tok);
+        volly_config_write_key(cfg_file, "remote", "token", qbuf);
+        snprintf(qbuf, sizeof(qbuf), "\"%s\"", pin);
+        volly_config_write_key(cfg_file, "remote", "cert_pin", qbuf);
+
+        printf("Paired thin-client mode -> wss://%s:%d (SHA-256 pinned, 0 MB local VRAM)\n", host, port);
+        printf("Config updated: %s\n", cfg_file);
+        vox_config_clear(&cfg);
+        return 0;
+    }
+
+    if (action && g_ascii_strcasecmp(action, "rotate") == 0) {
+        char new_tok[65] = "";
+        if (!volly_tls_generate_token(new_tok)) {
+            fprintf(stderr, "volly: failed to generate random token\n");
+            vox_config_clear(&cfg);
+            return 1;
+        }
+        char qbuf[80];
+        snprintf(qbuf, sizeof(qbuf), "\"%s\"", new_tok);
+        volly_config_write_key(cfg_file, "server", "token", qbuf);
+        printf("Rotated server auth token (hot-reloaded by daemon).\n");
+        vox_config_clear(&cfg);
+        return 0;
+    }
+
+    /* Default: display host pairing URI, SHA-256 cert fingerprint, and terminal QR code! */
+    char *cert_dir = volly_tls_default_cert_dir();
+    char cert_path[512] = "", key_path[512] = "", fp[65] = "";
+    bool cert_ok = cert_dir && volly_tls_ensure_server_cert(cert_dir, cert_path, sizeof(cert_path),
+                                                            key_path, sizeof(key_path), fp);
+    free(cert_dir);
+    if (!cert_ok) {
+        fprintf(stderr, "volly: mbedTLS certificate generation failed.\n");
+        vox_config_clear(&cfg);
+        return 1;
+    }
+
+    char tok[128] = "";
+    if (cfg.server_token && *cfg.server_token) {
+        volly_strlcpy(tok, cfg.server_token, sizeof(tok));
+    } else if (volly_tls_generate_token(tok)) {
+        char qbuf[160];
+        snprintf(qbuf, sizeof(qbuf), "\"%s\"", tok);
+        volly_config_write_key(cfg_file, "server", "token", qbuf);
+    }
+    if (!cfg.server_enabled) {
+        volly_config_write_key(cfg_file, "server", "enabled", "true");
+        printf("Enabled [server] in %s (hot-reloaded by running daemon).\n\n", cfg_file);
+    }
+
+    char ip[64] = "127.0.0.1";
+    volly_net_local_ipv4(ip, sizeof(ip));
+    int port = cfg.server_port > 0 ? cfg.server_port : 7878;
+    char uri[512];
+    snprintf(uri, sizeof(uri), "volly://%s:%d?t=%s&fp=%s", ip, port, tok, fp);
+
+    printf("Volly TLS 1.3 Server Pairing\n");
+    printf("============================\n");
+    printf("  Endpoint    : wss://%s:%d/v1\n", ip, port);
+    printf("  SHA-256 Pin : %.16s:%.16s:%.16s:%.16s\n", fp, fp + 16, fp + 32, fp + 48);
+    printf("  Pair URI    : %s\n\n", uri);
+    printf("Connect another Linux/Windows desktop:\n");
+    printf("  volly pair connect \"%s\"\n\n", uri);
+
+    g_autofree char *qrenc = g_find_program_in_path("qrencode");
+    if (qrenc) {
+        char *argv[] = { qrenc, "-t", "ANSIUTF8", "-m", "2", uri, NULL };
+        g_spawn_sync(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL, NULL, NULL);
+    }
+
+    vox_config_clear(&cfg);
+    return 0;
+}
+
+int vox_cmd_models(const char *config_path, const char *action) {
+    g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
+    VoxConfig cfg = {0};
+    vox_config_load(&cfg, cfg_file, NULL, NULL);
+
+    if (action && g_ascii_strcasecmp(action, "remove") == 0) {
+        uint64_t freed = 0;
+        int n = volly_hw_models_remove_local(&freed);
+        printf("Removed %d cached GGUF file(s) from Volly model directory (freed %.1f MiB).\n",
+               n, (double)freed / (1024.0 * 1024.0));
+        vox_config_clear(&cfg);
+        return 0;
+    }
+
+    char *mdir = volly_hw_models_dir();
+    int count = 0;
+    uint64_t bytes = volly_hw_models_disk_bytes(&count);
+    printf("Volly Model Status\n");
+    printf("==================\n");
+    printf("  Active Mode  : %s\n", cfg.remote_enabled ? "Remote Server (0 MB local VRAM)" : (cfg.llm_model ? cfg.llm_model : "gemma4:e4b"));
+    printf("  Models Dir   : %s\n", mdir ? mdir : "(unknown)");
+    printf("  Cached GGUFs : %d file(s), %.2f GiB\n", count, (double)bytes / (1024.0 * 1024.0 * 1024.0));
+    printf("\nTip: run `volly models remove` to delete local GGUFs when using Remote Server mode.\n");
+    free(mdir);
+    vox_config_clear(&cfg);
     return 0;
 }

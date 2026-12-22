@@ -15,9 +15,11 @@
 #include "win_gpu.h"
 
 #include "core/volly_base.h"
+#include "core/volly_codec.h"
 #include "core/volly_glow.h"
 #include "core/volly_hw.h"
 #include "core/volly_physics.h"
+#include "core/volly_tls.h"
 
 #include <math.h>
 #include <mmsystem.h>
@@ -38,14 +40,14 @@
 #define SET_SURF_H         440
 #define SET_GLOW_W         320
 #define SET_GLOW_H         80
-#define SET_PILL_BROWSE_W  544.0
+#define SET_PILL_BROWSE_W  620.0
 #define SET_PILL_SLIDER_W  448.0
 #define SET_PILL_CHOICE_W  486.0
 #define SET_PILL_STUDIO_W  496.0
 #define SET_PILL_POS_W     248.0
 #define SET_PILL_H         46.0
-#define SET_CAT_COUNT      6
-#define SET_MAX_OPTS       8
+#define SET_CAT_COUNT      7
+#define SET_MAX_OPTS       9
 #define SET_OPT_SPACING    152.0
 #define SET_CHOICE_SPACING 108.0
 #define SET_VOICE_BARS     22
@@ -55,10 +57,11 @@ typedef enum { WOPT_BOOL = 0, WOPT_SLIDER, WOPT_CHOICE } WinOptKind;
 typedef enum {
     WOID_NOISE_GATE = 0, WOID_PAUSE_MEDIA, WOID_MIC_GAIN, WOID_CEILING_DB, WOID_PREVIEW_ENABLED, WOID_PREVIEW_INTERVAL,
     WOID_POSITION, WOID_THEME, WOID_GLOW_INTENSITY, WOID_CAPTIONS, WOID_EDGE_MARGIN, WOID_SIDE_MARGIN, WOID_AUTO_HIDE,
-    WOID_HW_TIER, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
+    WOID_HW_TIER, WOID_REMOVE_MODELS, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
     WOID_PRIMARY_LANG, WOID_SECONDARY_LANG, WOID_PRIMARY_THEME, WOID_SECONDARY_THEME,
     WOID_WAKE_ENABLED, WOID_WAKE_THRESHOLD, WOID_WAKE_VERIFY, WOID_WAKE_COOLDOWN, WOID_AUTO_STOP, WOID_SILENCE_MS, WOID_MAX_WAIT_MS, WOID_AUTO_STOP_TOGGLE,
     WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_TRAILING_SPACE, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
+    WOID_SRV_ENABLED, WOID_SRV_PORT, WOID_REM_CODEC, WOID_SRV_WAKE, WOID_SRV_GAME_PAUSE, WOID_REM_FALLBACK, WOID_SRV_ROTATE,
 } WinOptId;
 
 typedef struct {
@@ -94,7 +97,8 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_AUTO_HIDE,        "Auto-Hide",    WOPT_SLIDER,   1.5,   10.0,   0.5, false },
     }, 7 },
     { "Model", {
-        { WOID_HW_TIER,          "Model",        WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_HW_TIER,          "Model",        WOPT_CHOICE,   0.0,    3.0,   1.0, false },
+        { WOID_REMOVE_MODELS,    "Remove Models",WOPT_CHOICE,   0.0,    1.0,   1.0, false },
         { WOID_CLEANUP_MODE,     "Cleanup",      WOPT_CHOICE,   0.0,    3.0,   1.0, false },
         { WOID_SPECULATIVE,      "Fast Draft",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_KV_CACHE,         "KV Cache",     WOPT_CHOICE,   0.0,    2.0,   1.0, false },
@@ -102,7 +106,7 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_IDLE_UNLOAD,      "Idle Unload",  WOPT_CHOICE,   0.0,    4.0,   1.0, false },
         { WOID_ON_DEMAND,        "On-Demand",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_GAME_MODE,        "Game Mode",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
-    }, 8 },
+    }, 9 },
     { "Language", {
         { WOID_PRIMARY_LANG,     "Primary",      WOPT_CHOICE,   0.0,    9.0,   1.0, false },
         { WOID_SECONDARY_LANG,   "Secondary",    WOPT_CHOICE,   0.0,    9.0,   1.0, false },
@@ -129,6 +133,15 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_HIST_RAM,         "RAM History",  WOPT_CHOICE,   0.0,    7.0,   1.0, false },
         { WOID_HIST_DISK,        "Disk History", WOPT_CHOICE,   0.0,    7.0,   1.0, false },
     }, 8 },
+    { "Network", {
+        { WOID_SRV_ENABLED,      "Host Server",  WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_SRV_PORT,         "Server Port",  WOPT_SLIDER, 7000.0, 9000.0,  10.0, false },
+        { WOID_REM_CODEC,        "Remote Codec", WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_SRV_WAKE,         "Remote Wake",  WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_SRV_GAME_PAUSE,   "Game Pause",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_REM_FALLBACK,     "Auto Fallback",WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_SRV_ROTATE,       "Rotate Token", WOPT_CHOICE,   0.0,    1.0,   1.0, false },
+    }, 7 },
 };
 
 static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
@@ -153,7 +166,11 @@ static const int         kMaxRecVals[]    = { 60, 180, 300, 600, 1800 };
 static const char *const kMaxRecLabels[]  = { "1 min", "3 min", "5 min", "10 min", "30 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
-static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B \xC2\xB7 CPU" };
+static const char *const kTierLabels[]    = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B \xC2\xB7 CPU", "Remote Server" };
+static const char *const kRmModLabels[]   = { "Keep", "Delete Cached" };
+static const char *const kCodecNames[]    = { "auto", "pcm16", "opus" };
+static const char *const kCodecLabels[]   = { "Auto", "PCM16", "Opus" };
+static const char *const kRotLabels[]     = { "Keep", "Generate New" };
 static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
 static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
 static const int         kDiskVals[]      = { 0, 50, 100, 250, 500, 1000, 5000, 50000 };
@@ -170,6 +187,7 @@ typedef struct {
     const char               *config_path;
     char                      active_lang[16];
     char                      active_mic[128];
+    char                      net_action_msg[96];
     VollyWinSettingsChangedFn on_changed;
     void                     *on_changed_ud;
 
@@ -308,6 +326,7 @@ static int find_str_idx(const char *const *arr, int count, const char *val) {
 
 static int current_hw_tier_idx(const VollyConfig *cfg) {
     if (!cfg) return 0;
+    if (cfg->remote_enabled) return 3;
     if (!cfg->llm_use_gpu || cfg->llm_gpu_layers == 0) return 2;
     if (cfg->llm_model && strstr(cfg->llm_model, "e2b")) return 1;
     return 0;
@@ -456,11 +475,12 @@ static int opt_choice_count(WinOptId id) {
     switch (id) {
         case WOID_POSITION: return 7;
         case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return 6;
-        case WOID_CAPTIONS: case WOID_HW_TIER: case WOID_KV_CACHE: return 3;
-        case WOID_CLEANUP_MODE: return 4;
+        case WOID_CAPTIONS: case WOID_KV_CACHE: case WOID_REM_CODEC: return 3;
+        case WOID_HW_TIER: case WOID_CLEANUP_MODE: return 4;
         case WOID_IDLE_UNLOAD: case WOID_MAX_RECORD: return 5;
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return 10;
         case WOID_HIST_RAM: case WOID_HIST_DISK: return 8;
+        case WOID_REMOVE_MODELS: case WOID_SRV_ROTATE: return 2;
         default: return 2;
     }
 }
@@ -470,7 +490,8 @@ static const char *opt_choice_label(WinOptId id, int idx) {
         case WOID_POSITION: return kPosLabels[iclamp(idx, 0, 6)];
         case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return kThemeLabels[iclamp(idx, 0, 5)];
         case WOID_CAPTIONS: return kCapLabels[iclamp(idx, 0, 2)];
-        case WOID_HW_TIER: return kTierLabels[iclamp(idx, 0, 2)];
+        case WOID_HW_TIER: return kTierLabels[iclamp(idx, 0, 3)];
+        case WOID_REMOVE_MODELS: return kRmModLabels[iclamp(idx, 0, 1)];
         case WOID_CLEANUP_MODE: return kCleanupLabels[iclamp(idx, 0, 3)];
         case WOID_KV_CACHE: return kKvLabels[iclamp(idx, 0, 2)];
         case WOID_IDLE_UNLOAD: return kIdleLabels[iclamp(idx, 0, 4)];
@@ -478,6 +499,8 @@ static const char *opt_choice_label(WinOptId id, int idx) {
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return kLangLabels[iclamp(idx, 0, 9)];
         case WOID_HIST_RAM: return kRamLabels[iclamp(idx, 0, 7)];
         case WOID_HIST_DISK: return kDiskLabels[iclamp(idx, 0, 7)];
+        case WOID_REM_CODEC: return kCodecLabels[iclamp(idx, 0, 2)];
+        case WOID_SRV_ROTATE: return kRotLabels[iclamp(idx, 0, 1)];
         default: return idx ? "On" : "Off";
     }
 }
@@ -500,6 +523,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_SIDE_MARGIN:      return (double)c->side_margin_px;
         case WOID_AUTO_HIDE:        return c->auto_hide_secs;
         case WOID_HW_TIER:          return (double)current_hw_tier_idx(c);
+        case WOID_REMOVE_MODELS:    return 0.0;
         case WOID_CLEANUP_MODE: {
             for (int i = 0; i < 4; i++) {
                 if (kCleanupModes[i] == c->cleanup_mode) return (double)i;
@@ -550,6 +574,13 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
             for (int i = 1; i < 8; i++) if (abs(kDiskVals[i] - c->history_disk_limit) < abs(kDiskVals[best] - c->history_disk_limit)) best = i;
             return (double)best;
         }
+        case WOID_SRV_ENABLED:      return c->server_enabled ? 1.0 : 0.0;
+        case WOID_SRV_PORT:         return (double)(c->server_port > 0 ? c->server_port : 7878);
+        case WOID_REM_CODEC:        return (double)c->remote_codec;
+        case WOID_SRV_WAKE:         return c->server_allow_wake_from_idle ? 1.0 : 0.0;
+        case WOID_SRV_GAME_PAUSE:   return c->server_pause_in_game_mode ? 1.0 : 0.0;
+        case WOID_REM_FALLBACK:     return c->remote_auto_fallback ? 1.0 : 0.0;
+        case WOID_SRV_ROTATE:       return 0.0;
     }
     return 0.0;
 }
@@ -572,6 +603,7 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
         case WOID_WAKE_COOLDOWN:
         case WOID_SILENCE_MS:
         case WOID_MAX_WAIT_MS:      snprintf(buf, cap, "%.1f s", v / 1000.0); break;
+        case WOID_SRV_PORT:         snprintf(buf, cap, "%.0f", v); break;
         default:                    snprintf(buf, cap, "%.1f", v); break;
     }
 }
@@ -691,21 +723,39 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             if (p) volly_config_write_key(p, "hud", "auto_hide_secs", tval);
             break;
         case WOID_HW_TIER: {
-            int idx = iclamp((int)lrint(raw_val), 0, 2);
-            VollyTierSpec sp = volly_hw_tier_spec((VollyHwTier)idx);
-            free(s->cfg->llm_model);
-            s->cfg->llm_model      = volly_strdup(sp.model_tag);
-            s->cfg->llm_use_gpu    = sp.use_gpu;
-            s->cfg->llm_gpu_layers = sp.gpu_layers;
-            s->cfg->llm_n_ctx      = sp.n_ctx;
-            if (p) {
-                snprintf(tval, sizeof(tval), "\"%s\"", sp.model_tag);
-                volly_config_write_key(p, "llm", "model", tval);
-                volly_config_write_key(p, "llm", "use_gpu", sp.use_gpu ? "true" : "false");
-                snprintf(tval, sizeof(tval), "%d", sp.gpu_layers);
-                volly_config_write_key(p, "llm", "gpu_layers", tval);
-                snprintf(tval, sizeof(tval), "%d", sp.n_ctx);
-                volly_config_write_key(p, "llm", "n_ctx", tval);
+            int idx = iclamp((int)lrint(raw_val), 0, 3);
+            if (idx == 3) {
+                s->cfg->remote_enabled = true;
+                if (p) volly_config_write_key(p, "remote", "enabled", "true");
+            } else {
+                s->cfg->remote_enabled = false;
+                if (p) volly_config_write_key(p, "remote", "enabled", "false");
+                VollyTierSpec sp = volly_hw_tier_spec((VollyHwTier)idx);
+                free(s->cfg->llm_model);
+                s->cfg->llm_model      = volly_strdup(sp.model_tag);
+                s->cfg->llm_use_gpu    = sp.use_gpu;
+                s->cfg->llm_gpu_layers = sp.gpu_layers;
+                s->cfg->llm_n_ctx      = sp.n_ctx;
+                if (p) {
+                    snprintf(tval, sizeof(tval), "\"%s\"", sp.model_tag);
+                    volly_config_write_key(p, "llm", "model", tval);
+                    volly_config_write_key(p, "llm", "use_gpu", sp.use_gpu ? "true" : "false");
+                    snprintf(tval, sizeof(tval), "%d", sp.gpu_layers);
+                    volly_config_write_key(p, "llm", "gpu_layers", tval);
+                    snprintf(tval, sizeof(tval), "%d", sp.n_ctx);
+                    volly_config_write_key(p, "llm", "n_ctx", tval);
+                }
+            }
+            break;
+        }
+        case WOID_REMOVE_MODELS: {
+            int idx = iclamp((int)lrint(raw_val), 0, 1);
+            if (idx == 1) {
+                uint64_t freed = 0;
+                int n = volly_hw_models_remove_local(&freed);
+                snprintf(s->net_action_msg, sizeof(s->net_action_msg),
+                         n > 0 ? "Removed %d file(s)  \xC2\xB7  Freed %.2f GB" : "No local cached GGUFs found",
+                         n, (double)freed / (1024.0 * 1024.0 * 1024.0));
             }
             break;
         }
@@ -868,6 +918,53 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
                     volly_config_write_key(p, "history", "disk_enabled", "true");
                     snprintf(tval, sizeof(tval), "%d", s->cfg->history_disk_limit);
                     volly_config_write_key(p, "history", "disk_limit", tval);
+                }
+            }
+            break;
+        }
+        case WOID_SRV_ENABLED:
+            s->cfg->server_enabled = (raw_val > 0.5);
+            if (p) volly_config_write_key(p, "server", "enabled", s->cfg->server_enabled ? "true" : "false");
+            break;
+        case WOID_SRV_PORT:
+            s->cfg->server_port = iclamp((int)lrint(raw_val), 1024, 65535);
+            snprintf(tval, sizeof(tval), "%d", s->cfg->server_port);
+            if (p) volly_config_write_key(p, "server", "port", tval);
+            break;
+        case WOID_REM_CODEC: {
+            int idx = iclamp((int)lrint(raw_val), 0, 2);
+            s->cfg->remote_codec = (VollyNetCodec)idx;
+            snprintf(tval, sizeof(tval), "\"%s\"", kCodecNames[idx]);
+            if (p) volly_config_write_key(p, "remote", "codec", tval);
+            break;
+        }
+        case WOID_SRV_WAKE:
+            s->cfg->server_allow_wake_from_idle = (raw_val > 0.5);
+            if (p) volly_config_write_key(p, "server", "allow_wake_from_idle",
+                                          s->cfg->server_allow_wake_from_idle ? "true" : "false");
+            break;
+        case WOID_SRV_GAME_PAUSE:
+            s->cfg->server_pause_in_game_mode = (raw_val > 0.5);
+            if (p) volly_config_write_key(p, "server", "pause_in_game_mode",
+                                          s->cfg->server_pause_in_game_mode ? "true" : "false");
+            break;
+        case WOID_REM_FALLBACK:
+            s->cfg->remote_auto_fallback = (raw_val > 0.5);
+            if (p) volly_config_write_key(p, "remote", "auto_fallback",
+                                          s->cfg->remote_auto_fallback ? "true" : "false");
+            break;
+        case WOID_SRV_ROTATE: {
+            int idx = iclamp((int)lrint(raw_val), 0, 1);
+            if (idx == 1) {
+                char new_tok[65] = "";
+                if (volly_tls_generate_token(new_tok)) {
+                    char qtok[80];
+                    snprintf(qtok, sizeof(qtok), "\"%s\"", new_tok);
+                    if (p) volly_config_write_key(p, "server", "token", qtok);
+                    free(s->cfg->server_token);
+                    s->cfg->server_token = volly_strdup(new_tok);
+                    snprintf(s->net_action_msg, sizeof(s->net_action_msg),
+                             "Token rotated  \xC2\xB7  Reconnect remote clients");
                 }
             }
             break;
@@ -1176,8 +1273,56 @@ static void settings_render_frame(WinSettings *s) {
             volly_gpu_draw_text(s->gpu, ex, opt_cx, prev_y, 0, 17.0f, 600, 1.0f, 0.0f, (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
         } else if (opt->id == WOID_HW_TIER) {
             int ti = current_hw_tier_idx(s->cfg);
-            const char *sp = (ti == 0) ? "~5.3 GB VRAM  \xC2\xB7  5.4 GB  (Q4_K_M)"
-                           : ((ti == 1) ? "~3.3 GB VRAM  \xC2\xB7  3.4 GB  (Q4_K_M)" : "0 GB VRAM  \xC2\xB7  3.4 GB  (CPU)");
+            char sp[160];
+            if (ti == 3) {
+                if (s->cfg && s->cfg->remote_host && *s->cfg->remote_host) {
+                    snprintf(sp, sizeof(sp), "0 GB VRAM  \xC2\xB7  wss://%s:%d  (TLS 1.3)",
+                             s->cfg->remote_host, s->cfg->remote_port > 0 ? s->cfg->remote_port : 7878);
+                } else {
+                    snprintf(sp, sizeof(sp), "0 GB VRAM  \xC2\xB7  Set [remote] host/token in config.toml");
+                }
+            } else if (ti == 0) {
+                snprintf(sp, sizeof(sp), "~5.3 GB VRAM  \xC2\xB7  5.4 GB  (Q4_K_M)");
+            } else if (ti == 1) {
+                snprintf(sp, sizeof(sp), "~3.3 GB VRAM  \xC2\xB7  3.4 GB  (Q4_K_M)");
+            } else {
+                snprintf(sp, sizeof(sp), "0 GB VRAM  \xC2\xB7  3.4 GB  (CPU)");
+            }
+            volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
+        } else if (opt->id == WOID_REMOVE_MODELS) {
+            char sp[128];
+            if (s->net_action_msg[0]) {
+                volly_strlcpy(sp, s->net_action_msg, sizeof(sp));
+            } else {
+                int cnt = 0;
+                uint64_t bytes = volly_hw_models_disk_bytes(&cnt);
+                snprintf(sp, sizeof(sp), "%d cached GGUF(s)  \xC2\xB7  %.2f GB",
+                         cnt, (double)bytes / (1024.0 * 1024.0 * 1024.0));
+            }
+            volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
+        } else if (opt->id == WOID_SRV_ENABLED || opt->id == WOID_SRV_PORT) {
+            char ip[64] = "127.0.0.1";
+            volly_net_local_ipv4(ip, sizeof(ip));
+            char sp[160];
+            bool en = s->cfg && s->cfg->server_enabled;
+            if (en) {
+                snprintf(sp, sizeof(sp), "wss://%s:%d  \xC2\xB7  TLS 1.3 Binary WebSocket",
+                         ip, s->cfg->server_port > 0 ? s->cfg->server_port : 7878);
+            } else {
+                snprintf(sp, sizeof(sp), "Server off  \xC2\xB7  Enable to stream from phone or desktop");
+            }
+            volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f,
+                                en ? (float)ac.r : 0.88f, en ? (float)ac.g : 0.92f, en ? (float)ac.b : 0.96f, ea, true);
+        } else if (opt->id == WOID_REM_CODEC) {
+            VollyNetCodec nc = s->cfg ? s->cfg->remote_codec : VOLLY_NET_CODEC_AUTO;
+            const char *sp = (nc == VOLLY_NET_CODEC_AUTO)
+                ? "Auto: LAN PCM16 (32 KB/s)  \xC2\xB7  WAN Opus (24 kbps)"
+                : ((nc == VOLLY_NET_CODEC_PCM16)
+                    ? "Lossless 16 kHz PCM16  \xC2\xB7  32 KB/s  (0 ms codec)"
+                    : "Opus VOIP 24 kbps  \xC2\xB7  ~12\xC3\x97 smaller for 5G/WAN");
+            volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
+        } else if (opt->id == WOID_SRV_ROTATE) {
+            const char *sp = s->net_action_msg[0] ? s->net_action_msg : "256-bit pre-shared token  \xC2\xB7  TLS 1.3 + SHA-256 pin";
             volly_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
         } else if (opt->id == WOID_KV_CACHE) {
             int ki = find_str_idx(kKvNames, 3, s->cfg ? s->cfg->llm_kv_cache : "f16");

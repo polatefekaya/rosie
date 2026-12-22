@@ -4,6 +4,7 @@
  */
 #include "core/volly_audio_dsp.h"
 #include "core/volly_base.h"
+#include "core/volly_codec.h"
 #include "core/volly_config.h"
 #include "core/volly_glow.h"
 #include "core/volly_hallucination.h"
@@ -12,7 +13,12 @@
 #include "core/volly_physics.h"
 #include "core/volly_pipeline.h"
 #include "core/volly_prompt.h"
+#include "core/volly_remote.h"
+#include "core/volly_server.h"
+#include "core/volly_tls.h"
 #include "core/volly_voice_cmd.h"
+#include "core/volly_vwp.h"
+#include "core/volly_ws.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -45,9 +51,10 @@ static int g_failed = 0;
 } while (0)
 
 #define ASSERT_STR_EQ(a, b) do { \
-    if (!volly_str_eq((a), (b))) { \
+    const char *_sa = (a), *_sb = (b); \
+    if (!volly_str_eq(_sa, _sb)) { \
         fprintf(stderr, "  [FAIL] %s:%d: \"%s\" != \"%s\"\n", __FILE__, __LINE__, \
-                (a) ? (a) : "(null)", (b) ? (b) : "(null)"); \
+                _sa ? _sa : "(null)", _sb ? _sb : "(null)"); \
         return false; \
     } \
 } while (0)
@@ -622,6 +629,404 @@ static bool test_core_unified_pipeline(void) {
     return true;
 }
 
+static bool test_core_vwp_and_codecs(void) {
+    /* 1. [server] & [remote] TOML config parsing */
+    char *rt = volly_user_runtime_dir();
+    char *tmp = volly_fs_join(rt, "volly-core-test-net.toml");
+    free(rt);
+    const char *toml =
+        "[server]\nenabled = true\nbind = \"127.0.0.1\"\nport = 8989\ntoken = \"abc123\"\n"
+        "allow_wake_from_idle = false\npause_in_game_mode = true\n"
+        "[remote]\nenabled = true\nhost = \"192.168.1.50\"\nport = 8989\ntoken = \"abc123\"\n"
+        "cert_pin = \"deadbeef\"\ncodec = \"opus\"\nauto_fallback = true\n";
+    ASSERT_TRUE(volly_fs_write_atomic(tmp, toml, strlen(toml)));
+    VollyConfig cfg = {0};
+    volly_config_load(&cfg, tmp, NULL, NULL);
+    volly_fs_unlink(tmp);
+    free(tmp);
+
+    ASSERT_TRUE(cfg.server_enabled);
+    ASSERT_STR_EQ(cfg.server_bind, "127.0.0.1");
+    ASSERT_EQ_INT(cfg.server_port, 8989);
+    ASSERT_STR_EQ(cfg.server_token, "abc123");
+    ASSERT_TRUE(!cfg.server_allow_wake_from_idle);
+    ASSERT_TRUE(cfg.server_pause_in_game_mode);
+    ASSERT_TRUE(cfg.remote_enabled);
+    ASSERT_STR_EQ(cfg.remote_host, "192.168.1.50");
+    ASSERT_EQ_INT(cfg.remote_port, 8989);
+    ASSERT_STR_EQ(cfg.remote_cert_pin, "deadbeef");
+    ASSERT_EQ_INT(cfg.remote_codec, VOLLY_NET_CODEC_OPUS);
+    ASSERT_TRUE(cfg.remote_auto_fallback);
+    volly_config_clear(&cfg);
+
+    /* 2. VWP1 binary protocol round-trip for ALL frame types */
+    VwpBuf buf;
+    vwp_buf_init(&buf, 256);
+    VwpHeader hdr;
+
+    ASSERT_TRUE(vwp_encode_auth(&buf, 7, "secret_token_256", "Pixel 9 Pro"));
+    ASSERT_TRUE(vwp_decode_header(buf.data, buf.len, &hdr));
+    ASSERT_EQ_INT(hdr.type, VWP_MSG_AUTH);
+    ASSERT_EQ_INT(hdr.seq, 7);
+    VwpAuthMsg am;
+    ASSERT_TRUE(vwp_decode_auth(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &am));
+    ASSERT_STR_EQ(am.token, "secret_token_256");
+    ASSERT_STR_EQ(am.device_name, "Pixel 9 Pro");
+
+    VwpStartMsg sm_in = {
+        .codec = VWP_CODEC_OPUS, .cleanup_mode = VOLLY_CLEANUP_POLISHED,
+        .preview_enabled = 1, .commands_enabled = 1, .sample_rate = 16000,
+        .lang = "tr", .app_profile = "chat", .edit_selection = "eski metin"
+    };
+    ASSERT_TRUE(vwp_encode_start(&buf, 42, VWP_FLAG_EDIT | VWP_FLAG_TRAILING_SEND, &sm_in));
+    ASSERT_TRUE(vwp_decode_header(buf.data, buf.len, &hdr));
+    ASSERT_EQ_INT(hdr.flags, VWP_FLAG_EDIT | VWP_FLAG_TRAILING_SEND);
+    VwpStartMsg sm_out;
+    ASSERT_TRUE(vwp_decode_start(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &sm_out));
+    ASSERT_EQ_INT(sm_out.codec, VWP_CODEC_OPUS);
+    ASSERT_STR_EQ(sm_out.lang, "tr");
+    ASSERT_STR_EQ(sm_out.edit_selection, "eski metin");
+    vwp_start_clear(&sm_out);
+
+    VwpPreviewWord pw[2] = { { .loudness = 40, .text = "hello" }, { .loudness = 230, .text = "VOLLY" } };
+    ASSERT_TRUE(vwp_encode_preview(&buf, 9, 1, pw, 2));
+    ASSERT_TRUE(vwp_decode_header(buf.data, buf.len, &hdr));
+    VwpPreviewMsg pm;
+    ASSERT_TRUE(vwp_decode_preview(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &pm));
+    ASSERT_EQ_INT(pm.committed_words, 1);
+    ASSERT_EQ_INT(pm.word_count, 2);
+    ASSERT_EQ_INT(pm.words[1].loudness, 230);
+    ASSERT_STR_EQ(pm.words[1].text, "VOLLY");
+    vwp_preview_clear(&pm);
+
+    VwpFinalMsg fm_in = {
+        .action = VOLLY_PIPE_DELIVER, .auto_submit = true,
+        .history_tag = "chat", .next_lang = "",
+        .final_text = "Ship it now.", .paste_text = "Ship it now. "
+    };
+    ASSERT_TRUE(vwp_encode_final(&buf, 11, &fm_in));
+    ASSERT_TRUE(vwp_decode_header(buf.data, buf.len, &hdr));
+    VwpFinalMsg fm_out;
+    ASSERT_TRUE(vwp_decode_final(hdr.flags, buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &fm_out));
+    ASSERT_TRUE(fm_out.auto_submit);
+    ASSERT_STR_EQ(fm_out.final_text, "Ship it now.");
+    ASSERT_STR_EQ(fm_out.paste_text, "Ship it now. ");
+    vwp_final_clear(&fm_out);
+
+    /* Truncated/corrupt frame must fail safely without OOB */
+    ASSERT_TRUE(!vwp_decode_header(buf.data, 4, &hdr));
+    ASSERT_TRUE(!vwp_decode_final(0, buf.data + VWP_HDR_SIZE, 2, &fm_out));
+    vwp_buf_clear(&buf);
+
+    /* 3. Pairing URI parser */
+    char host[64], tok[128], pin[65];
+    int port = 0;
+    ASSERT_TRUE(volly_remote_parse_pair_uri(
+        "volly://192.168.1.42:7878?t=tok999&fp=0123456789abcdef",
+        host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin)
+    ));
+    ASSERT_STR_EQ(host, "192.168.1.42");
+    ASSERT_EQ_INT(port, 7878);
+    ASSERT_STR_EQ(tok, "tok999");
+    ASSERT_STR_EQ(pin, "0123456789abcdef");
+
+    /* 4. Audio codecs: PCM16 lossless + Opus (libopus) 20 ms 16 kHz voice frame round-trip */
+    float pcm_in[VOLLY_NET_FRAME_SAMPLES];
+    float pcm_out[VOLLY_NET_FRAME_SAMPLES];
+    uint8_t pkt[VOLLY_NET_MAX_PACKET_BYTES];
+    for (int i = 0; i < VOLLY_NET_FRAME_SAMPLES; i++) {
+        pcm_in[i] = 0.45f * sinf(2.0f * 3.14159265f * 440.0f * (float)i / 16000.0f);
+    }
+
+    VollyAudioEncoder *p_enc = volly_audio_enc_create(VWP_CODEC_PCM16, 16000);
+    VollyAudioDecoder *p_dec = volly_audio_dec_create(VWP_CODEC_PCM16, 16000);
+    ASSERT_TRUE(p_enc && p_dec);
+    int pn = volly_audio_enc_frame(p_enc, pcm_in, VOLLY_NET_FRAME_SAMPLES, pkt, sizeof(pkt));
+    ASSERT_EQ_INT(pn, VOLLY_NET_FRAME_SAMPLES * 2);
+    int dn = volly_audio_dec_frame(p_dec, pkt, (size_t)pn, pcm_out, VOLLY_NET_FRAME_SAMPLES);
+    ASSERT_EQ_INT(dn, VOLLY_NET_FRAME_SAMPLES);
+    ASSERT_NEAR(pcm_out[50], pcm_in[50], 0.0005);
+    volly_audio_enc_destroy(p_enc);
+    volly_audio_dec_destroy(p_dec);
+
+    if (volly_codec_has_opus()) {
+        ASSERT_EQ_INT(volly_codec_negotiate(VOLLY_NET_CODEC_AUTO, "192.168.1.5", VWP_CAP_PCM16 | VWP_CAP_OPUS),
+                      VWP_CODEC_PCM16);
+        ASSERT_EQ_INT(volly_codec_negotiate(VOLLY_NET_CODEC_AUTO, "desktop.ts.net", VWP_CAP_PCM16 | VWP_CAP_OPUS),
+                      VWP_CODEC_OPUS);
+
+        VollyAudioEncoder *o_enc = volly_audio_enc_create(VWP_CODEC_OPUS, 16000);
+        VollyAudioDecoder *o_dec = volly_audio_dec_create(VWP_CODEC_OPUS, 16000);
+        ASSERT_TRUE(o_enc && o_dec);
+        /* Encode 3 consecutive frames so Opus settles, verify tiny packet & valid PCM decode */
+        int on = 0, od = 0;
+        for (int f = 0; f < 3; f++) {
+            on = volly_audio_enc_frame(o_enc, pcm_in, VOLLY_NET_FRAME_SAMPLES, pkt, sizeof(pkt));
+            ASSERT_TRUE(on > 0 && on < 200);
+            od = volly_audio_dec_frame(o_dec, pkt, (size_t)on, pcm_out, VOLLY_NET_FRAME_SAMPLES);
+            ASSERT_EQ_INT(od, VOLLY_NET_FRAME_SAMPLES);
+        }
+        double energy = 0.0;
+        for (int i = 0; i < VOLLY_NET_FRAME_SAMPLES; i++) energy += (double)pcm_out[i] * (double)pcm_out[i];
+        ASSERT_TRUE(energy > 1.0); /* real decoded 440 Hz tone, not silence */
+        volly_audio_enc_destroy(o_enc);
+        volly_audio_dec_destroy(o_dec);
+    }
+    return true;
+}
+
+static bool test_core_ws_framing(void) {
+    /* Official RFC 6455 §1.3 Sec-WebSocket-Accept vector */
+    char accept[64] = "";
+    ASSERT_TRUE(volly_ws_compute_accept("dGhlIHNhbXBsZSBub25jZQ==", accept, sizeof(accept)));
+    ASSERT_STR_EQ(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    /* Client-masked binary frame -> Server reader unmasks identically (even fed byte-by-byte!) */
+    const uint8_t payload[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    uint8_t wire[64];
+    size_t n = volly_ws_encode_frame(wire, sizeof(wire), VOLLY_WS_OP_BINARY, true, payload, sizeof(payload));
+    ASSERT_EQ_INT(n, 2 + 4 + 10);
+
+    VollyWsReader r;
+    volly_ws_reader_init(&r, true);
+    for (size_t i = 0; i < n - 1; i++) {
+        ASSERT_TRUE(volly_ws_reader_push(&r, &wire[i], 1));
+        ASSERT_EQ_INT(volly_ws_reader_next(&r), VOLLY_WS_MSG_NONE);
+    }
+    ASSERT_TRUE(volly_ws_reader_push(&r, &wire[n - 1], 1));
+    ASSERT_EQ_INT(volly_ws_reader_next(&r), VOLLY_WS_MSG_BINARY);
+    ASSERT_EQ_INT(r.msg_len, sizeof(payload));
+    ASSERT_TRUE(memcmp(r.msg_buf, payload, sizeof(payload)) == 0);
+    volly_ws_reader_clear(&r);
+    return true;
+}
+
+typedef struct {
+    char   ram_hist[512];
+    char   active_lang[16];
+    char   next_transcript[256];
+    bool   got_final;
+    bool   final_auto_submit;
+    char   final_text[256];
+    char   final_tag[32];
+    bool   got_lang;
+    char   synced_lang[16];
+    bool   got_hist;
+    int    hist_count;
+    bool   hist_has_phone;
+    bool   hist_has_edit;
+    int    stage_count;
+} NetE2EState;
+
+static void e2e_get_cfg(VollyConfig *out_cfg, void *ud) {
+    (void)ud;
+    volly_config_load(out_cfg, NULL, NULL, NULL);
+    out_cfg->commands_enabled       = true;
+    out_cfg->commands_trailing_send = true;
+    out_cfg->asr_trailing_space     = true;
+    out_cfg->cleanup_mode           = VOLLY_CLEANUP_POLISHED;
+}
+
+static char *e2e_mock_asr(
+    const VollyConfig *cfg, const float *pcm, size_t n_samples,
+    const char *lang, const char *app_profile, bool is_edit, int max_tokens,
+    const atomic_bool *cancel, VollyPipelineStreamCb on_partial, void *cb_ud, void *ud
+) {
+    (void)cfg; (void)pcm; (void)lang; (void)app_profile; (void)is_edit; (void)max_tokens; (void)cancel;
+    NetE2EState *st = (NetE2EState *)ud;
+    if (n_samples == 0) return NULL;
+    if (on_partial) on_partial("partial...", cb_ud);
+    return volly_strdup(st->next_transcript);
+}
+
+static void e2e_get_hist(char *ram_out, size_t rcap, char *disk_out, size_t dcap, void *ud) {
+    NetE2EState *st = (NetE2EState *)ud;
+    volly_strlcpy(ram_out, st->ram_hist, rcap);
+    if (dcap > 0) disk_out[0] = '\0';
+}
+
+static void e2e_get_lang(char *out, size_t cap, void *ud) {
+    NetE2EState *st = (NetE2EState *)ud;
+    volly_strlcpy(out, st->active_lang, cap);
+}
+
+static void e2e_set_lang(const char *lang, void *ud) {
+    NetE2EState *st = (NetE2EState *)ud;
+    volly_strlcpy(st->active_lang, lang, sizeof(st->active_lang));
+}
+
+static void e2e_on_stage(const VwpStageMsg *sm, void *ud) {
+    (void)sm;
+    ((NetE2EState *)ud)->stage_count++;
+}
+
+static void e2e_on_final(const VwpFinalMsg *fm, void *ud) {
+    NetE2EState *st = (NetE2EState *)ud;
+    st->final_auto_submit = fm->auto_submit;
+    volly_strlcpy(st->final_text, fm->final_text ? fm->final_text : "", sizeof(st->final_text));
+    volly_strlcpy(st->final_tag, fm->history_tag, sizeof(st->final_tag));
+    st->got_final = true;
+}
+
+static void e2e_on_lang(const char *lang, void *ud) {
+    NetE2EState *st = (NetE2EState *)ud;
+    volly_strlcpy(st->synced_lang, lang, sizeof(st->synced_lang));
+    st->got_lang = true;
+}
+
+static void e2e_on_hist(const VwpHistDataMsg *hd, void *ud) {
+    NetE2EState *st = (NetE2EState *)ud;
+    st->hist_count = hd->count;
+    for (uint16_t i = 0; i < hd->count; i++) {
+        if (!hd->items[i].text) continue;
+        if (volly_str_eq(hd->items[i].text, "Hello from remote phone")) st->hist_has_phone = true;
+        if (volly_str_eq(hd->items[i].text, "Rewritten selection."))    st->hist_has_edit  = true;
+    }
+    st->got_hist = true;
+}
+
+static bool test_core_tls13_server_client_e2e(void) {
+    if (!volly_tls_available()) return true; /* skip cleanly if compiled without mbedTLS */
+
+    char *rt = volly_user_runtime_dir();
+    char *cert_dir = volly_fs_join(rt, "volly-core-test-tls-certs");
+    char *hist_ram = volly_fs_join(rt, "volly-core-test-net-hist.jsonl");
+    free(rt);
+    volly_fs_unlink(hist_ram);
+
+    NetE2EState st;
+    memset(&st, 0, sizeof(st));
+    volly_strlcpy(st.ram_hist, hist_ram, sizeof(st.ram_hist));
+    volly_strlcpy(st.active_lang, "en", sizeof(st.active_lang));
+    volly_strlcpy(st.next_transcript, "Hello from remote phone send it", sizeof(st.next_transcript));
+
+    char token[65] = "";
+    ASSERT_TRUE(volly_tls_generate_token(token));
+
+    static const VollyPipelineLlmOps kMockLlm = {
+        .cleanup   = mock_llm_cleanup,
+        .transform = mock_llm_transform,
+    };
+    VollyServerHooks hooks = {
+        .get_config        = e2e_get_cfg,
+        .transcribe_audio  = e2e_mock_asr,
+        .llm_ops           = &kMockLlm,
+        .get_history_paths = e2e_get_hist,
+        .get_active_lang   = e2e_get_lang,
+        .set_active_lang   = e2e_set_lang,
+        .cert_dir_override = cert_dir,
+        .userdata          = &st,
+    };
+
+    VollyServer *srv = volly_server_start("127.0.0.1", 0, token, &hooks);
+    ASSERT_TRUE(srv != NULL);
+
+    VollyServerStatus sst;
+    volly_server_get_status(srv, &sst);
+    ASSERT_TRUE(sst.running && sst.port > 0 && strlen(sst.cert_fingerprint) == 64);
+
+    /* 1. Negative security test: wrong SHA-256 cert pin MUST be rejected! */
+    VollyRemoteParams bad_pin_p;
+    memset(&bad_pin_p, 0, sizeof(bad_pin_p));
+    volly_strlcpy(bad_pin_p.host, "127.0.0.1", sizeof(bad_pin_p.host));
+    bad_pin_p.port = sst.port;
+    volly_strlcpy(bad_pin_p.token, token, sizeof(bad_pin_p.token));
+    volly_strlcpy(bad_pin_p.cert_pin,
+                  "0000000000000000000000000000000000000000000000000000000000000000",
+                  sizeof(bad_pin_p.cert_pin));
+    VollyRemoteClient *bad_pin_cli = volly_remote_create(&bad_pin_p, NULL);
+    ASSERT_TRUE(bad_pin_cli != NULL);
+    ASSERT_TRUE(!volly_remote_wait_ready(bad_pin_cli, 400));
+    volly_remote_destroy(bad_pin_cli);
+
+    /* 2. Negative security test: wrong auth token MUST be rejected! */
+    VollyRemoteParams bad_tok_p = bad_pin_p;
+    volly_strlcpy(bad_tok_p.cert_pin, sst.cert_fingerprint, sizeof(bad_tok_p.cert_pin));
+    volly_strlcpy(bad_tok_p.token, "wrong_token", sizeof(bad_tok_p.token));
+    VollyRemoteClient *bad_tok_cli = volly_remote_create(&bad_tok_p, NULL);
+    ASSERT_TRUE(bad_tok_cli != NULL);
+    ASSERT_TRUE(!volly_remote_wait_ready(bad_tok_cli, 400));
+    volly_remote_destroy(bad_tok_cli);
+
+    /* 3. Authenticated TLS 1.3 client with exact cert pin + Opus (if available) */
+    VollyRemoteParams p;
+    memset(&p, 0, sizeof(p));
+    volly_strlcpy(p.host, "127.0.0.1", sizeof(p.host));
+    p.port = sst.port;
+    volly_strlcpy(p.token, token, sizeof(p.token));
+    volly_strlcpy(p.cert_pin, sst.cert_fingerprint, sizeof(p.cert_pin));
+    volly_strlcpy(p.device_name, "test-client", sizeof(p.device_name));
+    p.codec_pref = volly_codec_has_opus() ? VOLLY_NET_CODEC_OPUS : VOLLY_NET_CODEC_PCM16;
+
+    VollyRemoteCallbacks cbs = {
+        .on_stage     = e2e_on_stage,
+        .on_final     = e2e_on_final,
+        .on_lang_sync = e2e_on_lang,
+        .on_history   = e2e_on_hist,
+        .userdata     = &st,
+    };
+    VollyRemoteClient *cli = volly_remote_create(&p, &cbs);
+    ASSERT_TRUE(cli != NULL);
+    ASSERT_TRUE(volly_remote_wait_ready(cli, 3000));
+
+    VollyRemoteStatus rst;
+    volly_remote_get_status(cli, &rst);
+    ASSERT_TRUE(rst.authenticated);
+    ASSERT_STR_EQ(rst.tls_version, "TLSv1.3");
+
+    /* 4. Live audio dictation with trailing "send it" -> instant auto_submit! */
+    float voice[4800]; /* 300 ms 440 Hz tone */
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(voice); i++) {
+        voice[i] = 0.35f * sinf(2.0f * 3.14159265f * 440.0f * (float)i / 16000.0f);
+    }
+    VollyRemoteSessionOpts sopts = {
+        .cleanup_mode = VOLLY_CLEANUP_MINIMAL, .preview_enabled = false,
+        .commands_enabled = true, .trailing_space = true, .trailing_send = true,
+        .lang = "en", .app_profile = "chat",
+    };
+    ASSERT_TRUE(volly_remote_start_session(cli, &sopts) > 0);
+    ASSERT_TRUE(volly_remote_feed_pcm(cli, voice, VOLLY_ARRAY_LEN(voice)));
+    ASSERT_TRUE(volly_remote_stop_session(cli, false, false));
+
+    for (int i = 0; i < 150 && !st.got_final; i++) volly_sleep_ms(10);
+    ASSERT_TRUE(st.got_final);
+    ASSERT_TRUE(st.final_auto_submit);
+    ASSERT_STR_EQ(st.final_text, "Hello from remote phone");
+
+    /* 5. Remote Voice Edit over TLS 1.3 */
+    st.got_final = false;
+    volly_strlcpy(st.next_transcript, "make it formal", sizeof(st.next_transcript));
+    VollyRemoteSessionOpts eopts = sopts;
+    eopts.edit_selection = "hey bro";
+    ASSERT_TRUE(volly_remote_start_session(cli, &eopts) > 0);
+    ASSERT_TRUE(volly_remote_feed_pcm(cli, voice, VOLLY_ARRAY_LEN(voice)));
+    ASSERT_TRUE(volly_remote_stop_session(cli, false, false));
+    for (int i = 0; i < 150 && !st.got_final; i++) volly_sleep_ms(10);
+    ASSERT_TRUE(st.got_final);
+    ASSERT_STR_EQ(st.final_tag, "edit");
+    ASSERT_STR_EQ(st.final_text, "Rewritten selection.");
+
+    /* 6. Remote Language Toggle & Sync */
+    ASSERT_TRUE(volly_remote_lang_op(cli, VWP_LANG_TOGGLE, ""));
+    for (int i = 0; i < 100 && !st.got_lang; i++) volly_sleep_ms(10);
+    ASSERT_TRUE(st.got_lang);
+    ASSERT_STR_EQ(st.synced_lang, "tr");
+    ASSERT_STR_EQ(st.active_lang, "tr");
+
+    /* 7. Remote History Delta Sync */
+    ASSERT_TRUE(volly_remote_request_history(cli, 0, 10));
+    for (int i = 0; i < 100 && !st.got_hist; i++) volly_sleep_ms(10);
+    ASSERT_TRUE(st.got_hist && st.hist_count >= 2);
+    ASSERT_TRUE(st.hist_has_phone && st.hist_has_edit);
+
+    volly_remote_destroy(cli);
+    volly_server_stop(srv);
+    volly_fs_unlink(hist_ram);
+    free(hist_ram);
+    free(cert_dir);
+    return true;
+}
+
 int main(void) {
     printf("Volly Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -634,6 +1039,9 @@ int main(void) {
     run_case("hw+writer: GPU tier probe & TOML writer",        test_core_hw_and_config_writer);
     run_case("audio_dsp+ctx: HPF, norm, VAD & window context", test_core_audio_dsp_and_context_prompt);
     run_case("pipeline: unified E2E Linux/Win32/WS suite",     test_core_unified_pipeline);
+    run_case("vwp+codecs: VWP1 binary protocol & PCM16/Opus",  test_core_vwp_and_codecs);
+    run_case("ws: RFC 6455 accept vector & masked framing",    test_core_ws_framing);
+    run_case("net_e2e: TLS 1.3 cert-pin server<->client E2E",  test_core_tls13_server_client_e2e);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

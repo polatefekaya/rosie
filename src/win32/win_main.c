@@ -20,6 +20,9 @@
 #include "core/volly_media.h"
 #include "core/volly_pipeline.h"
 #include "core/volly_prompt.h"
+#include "core/volly_remote.h"
+#include "core/volly_server.h"
+#include "core/volly_tls.h"
 #ifdef VOLLY_HAS_LLAMA
   #include "core/volly_gemma_ctx.h"
 #endif
@@ -125,11 +128,214 @@ typedef struct {
     atomic_int       hud_level_milli;
     HANDLE           preview_thread;
     HANDLE           worker_thread;
+
+    /* Symmetrical TLS 1.3 Server & Remote Thin-Client */
+    VollyServer       *net_server;
+    char               srv_bind_active[64];
+    int                srv_port_active;
+    char               srv_token_active[128];
+
+    VollyRemoteClient *remote;
+    bool               remote_recording;
+    char               rem_host_bound[128];
+    int                rem_port_bound;
+    char               rem_token_bound[128];
+    char               rem_pin_bound[65];
+    VollyNetCodec      rem_codec_bound;
 } WinApp;
 
 static WinApp g_app;
 
 static void sync_wake_listener(void);
+static void unload_models_now(void);
+static void sync_network_server(void);
+static void sync_remote_client(void);
+
+/* ---------- Windows Symmetrical TLS 1.3 Server & Thin-Client Hooks ---------- */
+
+static void win_srv_get_config(VollyConfig *out_cfg, void *ud) {
+    (void)ud;
+    volly_config_load(out_cfg, g_app.cfg_path, NULL, NULL);
+}
+
+static bool win_srv_is_game_mode(void *ud) {
+    (void)ud;
+    return g_app.manual_game_mode || g_app.auto_game_mode;
+}
+
+static void win_srv_get_hist(char *ram_out, size_t rcap, char *disk_out, size_t dcap, void *ud) {
+    (void)ud;
+    if (ram_out && rcap > 0)   volly_strlcpy(ram_out, g_app.ram_hist_path ? g_app.ram_hist_path : "", rcap);
+    if (disk_out && dcap > 0)  volly_strlcpy(disk_out, g_app.disk_hist_path ? g_app.disk_hist_path : "", dcap);
+}
+
+static void win_srv_get_lang(char *out, size_t cap, void *ud) {
+    (void)ud;
+    volly_strlcpy(out, g_app.active_lang, cap);
+}
+
+static void win_srv_set_lang(const char *lang, void *ud) {
+    (void)ud;
+    if (lang && *lang) volly_strlcpy(g_app.active_lang, lang, sizeof(g_app.active_lang));
+}
+
+static void sync_network_server(void) {
+    if (!g_app.cfg.server_enabled) {
+        if (g_app.net_server) {
+            volly_server_stop(g_app.net_server);
+            g_app.net_server = NULL;
+        }
+        return;
+    }
+    const char *bind_addr = (g_app.cfg.server_bind && *g_app.cfg.server_bind) ? g_app.cfg.server_bind : "0.0.0.0";
+    int port = g_app.cfg.server_port > 0 ? g_app.cfg.server_port : 7878;
+    const char *tok = (g_app.cfg.server_token && *g_app.cfg.server_token) ? g_app.cfg.server_token : "";
+
+    char gen_tok[65] = "";
+    if (!*tok && volly_tls_generate_token(gen_tok)) {
+        tok = gen_tok;
+        if (g_app.cfg_path) {
+            char qbuf[80];
+            snprintf(qbuf, sizeof(qbuf), "\"%s\"", gen_tok);
+            volly_config_write_key(g_app.cfg_path, "server", "token", qbuf);
+            free(g_app.cfg.server_token);
+            g_app.cfg.server_token = volly_strdup(gen_tok);
+        }
+    }
+
+    if (g_app.net_server) {
+        if (port == g_app.srv_port_active && strcmp(bind_addr, g_app.srv_bind_active) == 0) {
+            if (strcmp(tok, g_app.srv_token_active) != 0) {
+                volly_server_set_token(g_app.net_server, tok);
+                volly_strlcpy(g_app.srv_token_active, tok, sizeof(g_app.srv_token_active));
+            }
+            return;
+        }
+        volly_server_stop(g_app.net_server);
+        g_app.net_server = NULL;
+    }
+
+    VollyServerHooks hooks = {
+        .get_config          = win_srv_get_config,
+        .is_game_mode_active = win_srv_is_game_mode,
+        .get_history_paths   = win_srv_get_hist,
+        .get_active_lang     = win_srv_get_lang,
+        .set_active_lang     = win_srv_set_lang,
+        .userdata            = &g_app,
+    };
+    g_app.net_server = volly_server_start(bind_addr, port, tok, &hooks);
+    if (g_app.net_server) {
+        volly_strlcpy(g_app.srv_bind_active, bind_addr, sizeof(g_app.srv_bind_active));
+        g_app.srv_port_active = port;
+        volly_strlcpy(g_app.srv_token_active, tok, sizeof(g_app.srv_token_active));
+    }
+}
+
+static void on_win_remote_preview(const VwpPreviewMsg *pm, void *ud) {
+    (void)ud;
+    if (!pm || pm->word_count == 0 || !g_app.msg_hwnd) return;
+    WinKineticMsg *km = (WinKineticMsg *)calloc(1, sizeof(*km));
+    if (!km) return;
+    size_t n = pm->word_count > 28 ? 28 : pm->word_count;
+    km->count = n;
+    for (size_t i = 0; i < n; i++) {
+        volly_strlcpy(km->words[i], pm->words[i].text ? pm->words[i].text : "", sizeof(km->words[i]));
+        float u = (float)pm->words[i].loudness / 255.0f;
+        km->u_start[i] = u; km->u_peak[i] = u; km->u_end[i] = u;
+    }
+    if (!PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_KINETIC, 0, (LPARAM)km)) free(km);
+}
+
+static void on_win_remote_delta(const char *partial_text, void *ud) {
+    (void)ud;
+    if (!g_app.msg_hwnd || !partial_text || !*partial_text) return;
+    char *copy = volly_strdup(partial_text);
+    if (copy && !PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_CAPTION, 0, (LPARAM)copy)) free(copy);
+}
+
+static void on_win_remote_final(const VwpFinalMsg *fm, void *ud) {
+    (void)ud;
+    if (!fm) return;
+    if (!atomic_load(&g_app.cancel_req)) {
+        if (fm->action == VOLLY_PIPE_LANG_SWITCH && fm->next_lang[0]) {
+            volly_strlcpy(g_app.active_lang, fm->next_lang, sizeof(g_app.active_lang));
+        } else if (fm->action == VOLLY_PIPE_SEND_ONLY) {
+            volly_win_send_return();
+        } else if (fm->action == VOLLY_PIPE_DELIVER && fm->final_text && *fm->final_text) {
+            volly_history_append(g_app.ram_hist_path, g_app.disk_hist_path, &g_app.cfg,
+                                 fm->final_text, fm->history_tag[0] ? fm->history_tag : "remote");
+            volly_win_paste_text(fm->paste_text ? fm->paste_text : fm->final_text,
+                                 g_app.cfg.asr_restore_clipboard, fm->auto_submit);
+        }
+    }
+    if (g_app.msg_hwnd) PostMessageW(g_app.msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+}
+
+static void on_win_remote_lang(const char *lang, void *ud) {
+    (void)ud;
+    if (lang && *lang) volly_strlcpy(g_app.active_lang, lang, sizeof(g_app.active_lang));
+}
+
+static void on_win_remote_error(uint16_t code, const char *message, void *ud) {
+    (void)code; (void)message; (void)ud;
+    if (g_app.msg_hwnd) PostMessageW(g_app.msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+}
+
+static void sync_remote_client(void) {
+    if (!g_app.cfg.remote_enabled || !g_app.cfg.remote_host || !*g_app.cfg.remote_host) {
+        if (g_app.remote) {
+            volly_remote_destroy(g_app.remote);
+            g_app.remote = NULL;
+        }
+        return;
+    }
+
+    /* Thin-client mode: 0 MB local VRAM! */
+    unload_models_now();
+
+    const char *host = g_app.cfg.remote_host;
+    int port = g_app.cfg.remote_port > 0 ? g_app.cfg.remote_port : 7878;
+    const char *tok = g_app.cfg.remote_token ? g_app.cfg.remote_token : "";
+    const char *pin = g_app.cfg.remote_cert_pin ? g_app.cfg.remote_cert_pin : "";
+    VollyNetCodec codec = g_app.cfg.remote_codec;
+
+    if (g_app.remote &&
+        strcmp(host, g_app.rem_host_bound) == 0 &&
+        port == g_app.rem_port_bound &&
+        strcmp(tok, g_app.rem_token_bound) == 0 &&
+        strcmp(pin, g_app.rem_pin_bound) == 0 &&
+        codec == g_app.rem_codec_bound) {
+        return;
+    }
+    if (g_app.remote) {
+        volly_remote_destroy(g_app.remote);
+        g_app.remote = NULL;
+    }
+
+    VollyRemoteParams p;
+    memset(&p, 0, sizeof(p));
+    volly_strlcpy(p.host, host, sizeof(p.host));
+    p.port = port;
+    volly_strlcpy(p.token, tok, sizeof(p.token));
+    volly_strlcpy(p.cert_pin, pin, sizeof(p.cert_pin));
+    volly_strlcpy(p.device_name, "volly-windows", sizeof(p.device_name));
+    p.codec_pref = codec;
+
+    VollyRemoteCallbacks cbs = {
+        .on_preview   = on_win_remote_preview,
+        .on_delta     = on_win_remote_delta,
+        .on_final     = on_win_remote_final,
+        .on_lang_sync = on_win_remote_lang,
+        .on_error     = on_win_remote_error,
+        .userdata     = &g_app,
+    };
+    g_app.remote = volly_remote_create(&p, &cbs);
+    volly_strlcpy(g_app.rem_host_bound, host, sizeof(g_app.rem_host_bound));
+    g_app.rem_port_bound = port;
+    volly_strlcpy(g_app.rem_token_bound, tok, sizeof(g_app.rem_token_bound));
+    volly_strlcpy(g_app.rem_pin_bound, pin, sizeof(g_app.rem_pin_bound));
+    g_app.rem_codec_bound = codec;
+}
 
 static void update_tray_tooltip(void) {
     wchar_t tip[128];
@@ -215,38 +421,42 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
 
     volly_mutex_lock(&a->pcm_lock);
     if (a->state == WIN_STATE_RECORDING) {
-        size_t avail = (a->pcm_len < a->max_samples) ? (a->max_samples - a->pcm_len) : 0;
-        size_t take  = (count < avail) ? count : avail;
-        if (take > 0) {
-            if (a->pcm_len + take > a->pcm_cap) {
-                size_t nc = a->pcm_cap ? a->pcm_cap * 2 : (size_t)(VOLLY_WIN_SAMPLE_RATE * 8);
-                while (nc < a->pcm_len + take) nc *= 2;
-                if (nc > a->max_samples) nc = a->max_samples;
-                float *nb = (float *)realloc(a->pcm, nc * sizeof(float));
-                if (nb) {
-                    a->pcm     = nb;
-                    a->pcm_cap = nc;
+        if (a->remote_recording && a->remote) {
+            volly_remote_feed_pcm(a->remote, samples, count);
+        } else {
+            size_t avail = (a->pcm_len < a->max_samples) ? (a->max_samples - a->pcm_len) : 0;
+            size_t take  = (count < avail) ? count : avail;
+            if (take > 0) {
+                if (a->pcm_len + take > a->pcm_cap) {
+                    size_t nc = a->pcm_cap ? a->pcm_cap * 2 : (size_t)(VOLLY_WIN_SAMPLE_RATE * 8);
+                    while (nc < a->pcm_len + take) nc *= 2;
+                    if (nc > a->max_samples) nc = a->max_samples;
+                    float *nb = (float *)realloc(a->pcm, nc * sizeof(float));
+                    if (nb) {
+                        a->pcm     = nb;
+                        a->pcm_cap = nc;
+                    }
+                }
+                if (a->pcm && a->pcm_len + take <= a->pcm_cap) {
+                    memcpy(a->pcm + a->pcm_len, samples, take * sizeof(float));
+                    a->pcm_len += take;
                 }
             }
-            if (a->pcm && a->pcm_len + take <= a->pcm_cap) {
-                memcpy(a->pcm + a->pcm_len, samples, take * sizeof(float));
-                a->pcm_len += take;
-            }
-        }
 
-        /* 3-zone smart pause-based background chunking (9-24s sentence pause, 24-32s aggressive breath, 32s cap) */
-        if (!a->voice_edit_active && !a->chunk_running && !a->chunk_queued &&
-            a->pcm_len > a->committed_samples &&
-            a->pcm_len >= a->last_chunk_check_samples + WIN_CHUNK_POLL_SAMPLES) {
-            a->last_chunk_check_samples = a->pcm_len;
-            VollyChunkDecision cdec = volly_audio_chunker_check(
-                a->pcm, a->pcm_len, a->committed_samples, VOLLY_WIN_SAMPLE_RATE, a->cfg.audio_noise_gate_db
-            );
-            if (cdec.should_split && cdec.split_sample > a->committed_samples) {
-                a->pending_split_sample = cdec.split_sample;
-                a->pending_split_reason = cdec.reason;
-                a->chunk_queued         = true;
-                trigger_bg_chunk        = true;
+            /* 3-zone smart pause-based background chunking (9-24s sentence pause, 24-32s aggressive breath, 32s cap) */
+            if (!a->voice_edit_active && !a->chunk_running && !a->chunk_queued &&
+                a->pcm_len > a->committed_samples &&
+                a->pcm_len >= a->last_chunk_check_samples + WIN_CHUNK_POLL_SAMPLES) {
+                a->last_chunk_check_samples = a->pcm_len;
+                VollyChunkDecision cdec = volly_audio_chunker_check(
+                    a->pcm, a->pcm_len, a->committed_samples, VOLLY_WIN_SAMPLE_RATE, a->cfg.audio_noise_gate_db
+                );
+                if (cdec.should_split && cdec.split_sample > a->committed_samples) {
+                    a->pending_split_sample = cdec.split_sample;
+                    a->pending_split_reason = cdec.reason;
+                    a->chunk_queued         = true;
+                    trigger_bg_chunk        = true;
+                }
             }
         }
 
@@ -732,10 +942,37 @@ static void start_recording(bool voice_edit, bool from_wake) {
     g_app.last_speech_us = now;
     g_app.speech_heard   = false;
     g_app.state          = WIN_STATE_RECORDING;
+    g_app.remote_recording = false;
     volly_mutex_unlock(&g_app.pcm_lock);
+
+    if (g_app.cfg.remote_enabled && g_app.remote) {
+        const char *profile = g_app.cfg.app_aware ? volly_win_active_app_profile() : "prose";
+        VollyRemoteSessionOpts ropts = {
+            .cleanup_mode     = g_app.cfg.cleanup_mode,
+            .preview_enabled  = g_app.cfg.preview_enabled,
+            .commands_enabled = g_app.cfg.commands_enabled,
+            .trailing_space   = g_app.cfg.asr_trailing_space,
+            .trailing_send    = g_app.cfg.commands_trailing_send,
+            .submit_armed     = g_app.auto_submit_armed,
+            .lang             = g_app.active_lang,
+            .app_profile      = profile ? profile : "prose",
+            .edit_selection   = g_app.edit_selection,
+        };
+        if (volly_remote_start_session(g_app.remote, &ropts) > 0) {
+            volly_mutex_lock(&g_app.pcm_lock);
+            g_app.remote_recording = true;
+            volly_mutex_unlock(&g_app.pcm_lock);
+        } else if (!g_app.cfg.remote_auto_fallback) {
+            g_app.state = WIN_STATE_IDLE;
+            sync_wake_listener();
+            return;
+        }
+    }
 
     g_app.audio = volly_win_audio_start(g_app.active_mic, on_win_pcm, &g_app);
     if (!g_app.audio) {
+        if (g_app.remote_recording && g_app.remote) volly_remote_cancel_session(g_app.remote);
+        g_app.remote_recording = false;
         volly_win_log("audio: failed to open WASAPI capture device '%s'", g_app.active_mic);
         g_app.state = WIN_STATE_IDLE;
         sync_wake_listener();
@@ -751,7 +988,7 @@ static void start_recording(bool voice_edit, bool from_wake) {
     update_tray_tooltip();
 
 #ifdef VOLLY_HAS_LLAMA
-    if (g_app.cfg.preview_enabled) {
+    if (!g_app.remote_recording && g_app.cfg.preview_enabled) {
         volly_gemma_set_preempt_preview(false);
         atomic_store(&g_app.preview_active, true);
         g_app.preview_thread = CreateThread(NULL, 0, win_preview_worker, &g_app, 0, NULL);
@@ -764,6 +1001,26 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
 
     volly_win_hotkeys_set_recording(false);
     atomic_store(&g_app.preview_active, false);
+
+    volly_mutex_lock(&g_app.pcm_lock);
+    bool was_remote = g_app.remote_recording;
+    g_app.remote_recording = false;
+    volly_mutex_unlock(&g_app.pcm_lock);
+
+    if (was_remote) {
+        if (g_app.audio) {
+            volly_win_audio_stop(g_app.audio);
+            g_app.audio = NULL;
+        }
+        g_app.state = WIN_STATE_PROCESSING;
+        volly_win_hud_set_stage(g_app.hud, g_app.voice_edit_active ? "Editing" : "Polishing");
+        volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_TRANSCRIBING, g_app.voice_edit_active);
+        update_tray_tooltip();
+        if (!g_app.remote || !volly_remote_stop_session(g_app.remote, auto_submit, paused_seg)) {
+            PostMessageW(g_app.msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+        }
+        return;
+    }
 #ifdef VOLLY_HAS_LLAMA
     volly_gemma_set_preempt_preview(true);
 #endif
@@ -816,6 +1073,10 @@ static void cancel_recording(void) {
     atomic_store(&g_app.cancel_req, true);
     atomic_store(&g_app.preview_active, false);
     volly_win_hotkeys_set_recording(false);
+    if (g_app.remote_recording && g_app.remote) {
+        g_app.remote_recording = false;
+        volly_remote_cancel_session(g_app.remote);
+    }
 #ifdef VOLLY_HAS_LLAMA
     volly_gemma_set_preempt_preview(true);
 #endif
@@ -869,6 +1130,9 @@ static void switch_language(void) {
     volly_strlcpy(prev, g_app.active_lang, sizeof(prev));
     const char *nx = volly_str_ieq(g_app.active_lang, p) ? s : p;
     volly_strlcpy(g_app.active_lang, nx, sizeof(g_app.active_lang));
+    if (g_app.cfg.remote_enabled && g_app.remote) {
+        volly_remote_lang_op(g_app.remote, VWP_LANG_SET, g_app.active_lang);
+    }
     volly_win_hud_show_lang_badge(g_app.hud, prev, g_app.active_lang, &g_app.cfg);
     update_tray_tooltip();
 }
@@ -907,6 +1171,8 @@ static void on_win_settings_changed(const VollyConfig *cfg, void *userdata) {
         volly_win_hud_reload_config(g_app.hud, cfg);
     }
     sync_wake_listener();
+    sync_network_server();
+    sync_remote_client();
     update_tray_tooltip();
 }
 
@@ -1342,6 +1608,8 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     volly_win_hotkeys_install(g_app.msg_hwnd, g_app.cfg.double_tap_ms);
     SetTimer(g_app.msg_hwnd, GUARD_TIMER_ID, GUARD_INTERVAL_MS, NULL);
     sync_wake_listener();
+    sync_network_server();
+    sync_remote_client();
     update_tray_tooltip();
 
     /* Hardware DWM-VSync locked animation loop (144/165/240 Hz when visible, 0.00% idle CPU when hidden!) */
@@ -1376,6 +1644,8 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     if (volly_win_settings_is_open()) volly_win_settings_request_close();
     if (volly_win_picker_is_open())   volly_win_picker_close();
     cancel_recording();
+    if (g_app.remote) { volly_remote_destroy(g_app.remote); g_app.remote = NULL; }
+    if (g_app.net_server) { volly_server_stop(g_app.net_server); g_app.net_server = NULL; }
     volly_win_wake_destroy(g_app.wake);
     g_app.wake = NULL;
     volly_media_reset();
