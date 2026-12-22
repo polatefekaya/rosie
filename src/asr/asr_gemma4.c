@@ -333,6 +333,15 @@ static gboolean on_max_duration_reached_main(gpointer userdata) {
     return G_SOURCE_REMOVE;
 }
 
+static gboolean on_chunk_send_stop_main(gpointer userdata) {
+    GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
+    if (d) {
+        vox_write_atomic(d->paths.auto_submit, "1");
+        gemma_stop_recording_local(d);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
     if (!d || !samples || count == 0) return;
@@ -457,18 +466,20 @@ static gpointer chunk_worker_thread(gpointer arg) {
     );
 
     char *text = NULL;
+    bool chunk_send = false;
     if (raw && *raw && !atomic_load(&d->cancel_requested)) {
         int64_t pt0 = volly_time_monotonic_us();
         text = volly_pipeline_polish_chunk(
-            &cfg, raw, wctx.profile, volly_pipeline_gemma_llm_ops(), NULL, NULL
+            &cfg, raw, wctx.profile, volly_pipeline_gemma_llm_ops(), NULL, NULL, &chunk_send
         );
         polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
     }
     free(raw);
     vox_compositor_clear(&wctx);
 
+    bool trigger_send_stop = false;
     g_mutex_lock(&d->lock);
-    if (!atomic_load(&d->cancel_requested) && text && *text) {
+    if (!atomic_load(&d->cancel_requested) && (text && *text)) {
         if (!d->committed_text) {
             d->committed_text = g_string_new(text);
         } else if (d->committed_text->len > 0) {
@@ -481,16 +492,30 @@ static gpointer chunk_worker_thread(gpointer arg) {
             g_string_append(d->committed_text, text);
         }
         d->committed_samples = job->chunk_end;
-        fprintf(stderr, "volly: gemma4 bg chunk [%s] done in %.0f+%.0f ms (enc=%.0f ms, chunk=%.1fs, committed=%.1fs)\n",
+        fprintf(stderr, "volly: gemma4 bg chunk [%s] done in %.0f+%.0f ms (enc=%.0f ms, chunk=%.1fs, committed=%.1fs%s)\n",
                 job->reason ? job->reason : "pause", tot_ms, polish_ms, enc_ms,
                 (double)job->pcm_len / (double)VOX_AUDIO_SAMPLE_RATE,
-                (double)job->chunk_end / (double)VOX_AUDIO_SAMPLE_RATE);
+                (double)job->chunk_end / (double)VOX_AUDIO_SAMPLE_RATE,
+                chunk_send ? ", SEND" : "");
         fflush(stderr);
+        if (chunk_send && d->state == VOX_ASR_RECORDING) {
+            trigger_send_stop = true;
+        }
     } else if (!atomic_load(&d->cancel_requested)) {
         d->committed_samples = job->chunk_end;
+        if (chunk_send && d->state == VOX_ASR_RECORDING) {
+            fprintf(stderr, "volly: gemma4 bg chunk [%s] detected standalone SEND (%.0f ms)\n",
+                    job->reason ? job->reason : "pause", tot_ms);
+            fflush(stderr);
+            trigger_send_stop = true;
+        }
     }
     d->chunk_running = false;
     g_mutex_unlock(&d->lock);
+
+    if (trigger_send_stop) {
+        g_idle_add(on_chunk_send_stop_main, d);
+    }
 
     free(text);
     vox_config_clear(&cfg);
@@ -611,19 +636,16 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     /* If background chunks already ran, they are ALREADY polished! Polish ONLY the short tail here
      * so end-of-session latency stays constant (~250-400 ms) even after a 3-minute monologue!
      */
+    bool tail_send = false;
     if (has_bg_prefix && tail_ran && !is_voice_edit && !atomic_load(&d->cancel_requested)) {
         int64_t pt0 = volly_time_monotonic_us();
         char *tp = volly_pipeline_polish_chunk(
             &cfg, tail_text, wctx.profile, volly_pipeline_gemma_llm_ops(),
-            on_gemma_stream_token, &d->paths
+            on_gemma_stream_token, &d->paths, &tail_send
         );
         polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
-        if (tp && *tp) {
-            free(tail_text);
-            tail_text = tp;
-        } else {
-            free(tp);
-        }
+        free(tail_text);
+        tail_text = tp;
     }
     vox_compositor_clear(&wctx);
 
@@ -671,11 +693,21 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     g_free(job);
 
     if (!atomic_load(&d->cancel_requested)) {
+        if (tail_send) {
+            vox_write_atomic(d->paths.auto_submit, "1");
+        }
         bool auto_submit = false;
         g_autofree char *paste_text = vox_deliver_process_transcript_ex(
             &cfg, &d->paths, combined, has_bg_prefix && !is_voice_edit, &auto_submit
         );
+        if (tail_send) auto_submit = true;
         if (!atomic_load(&d->cancel_requested)) {
+            if (auto_submit) {
+                fprintf(stderr, "volly: auto-submit armed (paste=%d, chars=%zu)\n",
+                        (paste_text && *paste_text) ? 1 : 0,
+                        paste_text ? strlen(paste_text) : 0);
+                fflush(stderr);
+            }
             if (paste_text && *paste_text) {
                 vox_compositor_set_submap("voxtype_suppress");
                 vox_deliver_paste_wayland(paste_text, cfg.asr_restore_clipboard, false);

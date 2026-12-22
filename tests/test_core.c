@@ -634,32 +634,45 @@ static bool test_core_unified_pipeline(void) {
     ASSERT_STR_EQ(r7.next_lang, "tr");
     volly_pipeline_result_clear(&r7);
 
-    /* 9. Incremental per-chunk polish + 0-LLM standalone "send it" tail + zero end-of-session re-polish */
+    /* 9. Incremental per-chunk polish + pre-LLM trailing/standalone "send it" detection */
     cfg.cleanup_mode = VOLLY_CLEANUP_POLISHED;
     g_mock_cleanup_calls = 0;
-    char *bg_chunk = volly_pipeline_polish_chunk(&cfg, "um fix the login bug", "prose", &kMock, NULL, NULL);
+    bool chunk_send = false;
+    char *bg_chunk = volly_pipeline_polish_chunk(&cfg, "um fix the login bug", "prose", &kMock, NULL, NULL, &chunk_send);
     ASSERT_TRUE(bg_chunk != NULL);
+    ASSERT_TRUE(!chunk_send);
     ASSERT_EQ_INT(g_mock_cleanup_calls, 1);
 
-    char *tail_send = volly_pipeline_polish_chunk(&cfg, "send it", "prose", &kMock, NULL, NULL);
-    ASSERT_TRUE(tail_send != NULL);
-    ASSERT_EQ_INT(g_mock_cleanup_calls, 1); /* skipped LLM on standalone "send it" tail! */
+    /* Trailing "send it" is stripped BEFORE LLM polish so Polished mode can NEVER swallow it! */
+    bool trail_send = false;
+    char *tail_with_send = volly_pipeline_polish_chunk(&cfg, "And it's not sending it. Send it.", "prose", &kMock, NULL, NULL, &trail_send);
+    ASSERT_TRUE(tail_with_send != NULL);
+    ASSERT_TRUE(trail_send);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 2);
+    ASSERT_TRUE(strstr(tail_with_send, "Send it") == NULL);
 
-    char *stitched = volly_join_transcript_chunks(bg_chunk, tail_send);
+    /* Standalone "send it" skips LLM completely (0 ms) and sets send_triggered = true! */
+    bool solo_send = false;
+    char *tail_send = volly_pipeline_polish_chunk(&cfg, "send it", "prose", &kMock, NULL, NULL, &solo_send);
+    ASSERT_TRUE(tail_send == NULL);
+    ASSERT_TRUE(solo_send);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 2);
+
+    char *stitched = volly_join_transcript_chunks(bg_chunk, tail_with_send);
     free(bg_chunk);
-    free(tail_send);
+    free(tail_with_send);
     ASSERT_TRUE(stitched != NULL);
 
     VollyPipelineInput in8 = {
-        .cfg = &cfg, .raw_transcript = stitched, .skip_llm_cleanup = true, .llm = &kMock,
+        .cfg = &cfg, .raw_transcript = stitched, .submit_armed = trail_send, .skip_llm_cleanup = true, .llm = &kMock,
     };
     VollyPipelineResult r8;
     volly_pipeline_process_transcript(&in8, &r8);
     free(stitched);
     ASSERT_EQ_INT(r8.action, VOLLY_PIPE_DELIVER);
     ASSERT_TRUE(r8.auto_submit);
-    ASSERT_EQ_INT(g_mock_cleanup_calls, 1); /* ZERO full-session re-polish at end! */
-    ASSERT_TRUE(strstr(r8.final_text, "send it") == NULL);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 2); /* ZERO full-session re-polish at end! */
+    ASSERT_TRUE(strstr(r8.final_text, "Send it") == NULL);
     volly_pipeline_result_clear(&r8);
 
     volly_config_clear(&cfg);

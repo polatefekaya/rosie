@@ -83,7 +83,8 @@ void volly_pipeline_process_transcript(const VollyPipelineInput *in, VollyPipeli
 void volly_pipeline_result_clear(VollyPipelineResult *res);
 
 /* Incremental per-chunk polish helper for background pause-chunking and final short tails:
- * strips silence hallucinations, skips LLM for standalone voice commands ("send it"),
+ * strips silence hallucinations, detects and strips trailing/standalone "send it" BEFORE LLM
+ * cleanup (setting *send_triggered_out = true when non-NULL so Polished mode never eats it!),
  * runs Faithful/Polished text cleanup on JUST this chunk, and applies the 0 ms filler scrubber.
  * Caller frees the returned string with free().
  */
@@ -93,7 +94,8 @@ char *volly_pipeline_polish_chunk(
     const char                *app_profile,
     const VollyPipelineLlmOps *llm,
     VollyPipelineStreamCb      on_partial,
-    void                      *userdata
+    void                      *userdata,
+    bool                      *send_triggered_out
 );
 
 /* Unified RMS + Peak visual level meter [0..1] (identical feel across Linux, Windows, and WS). */

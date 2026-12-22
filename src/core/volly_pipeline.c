@@ -274,8 +274,10 @@ char *volly_pipeline_polish_chunk(
     const char                *app_profile,
     const VollyPipelineLlmOps *llm,
     VollyPipelineStreamCb      on_partial,
-    void                      *userdata
+    void                      *userdata,
+    bool                      *send_triggered_out
 ) {
+    if (send_triggered_out) *send_triggered_out = false;
     if (!cfg || !raw_chunk || !*raw_chunk) return NULL;
     char *clean = volly_strip_whisper_hallucinations(raw_chunk, false);
     if (!clean || !*clean) {
@@ -283,15 +285,30 @@ char *volly_pipeline_polish_chunk(
         return NULL;
     }
 
-    /* Fast path: if this chunk is a pure standalone voice command (e.g., "send it" right after a pause),
-     * skip LLM polish (0 ms) so the finalizer matches VOLLY_VCMD_SEND_TRAILING instantaneously!
-     */
+    /* Detect & strip voice commands BEFORE LLM cleanup so Polished mode can NEVER delete "send it"! */
+    bool had_trailing_send = false;
     if (cfg->commands_enabled) {
         VollyVoiceCmdResult vcmd = volly_voice_cmd_match(cfg, clean);
-        bool is_standalone_cmd = (vcmd.kind != VOLLY_VCMD_NONE && vcmd.kind != VOLLY_VCMD_SEND_TRAILING);
-        volly_voice_cmd_clear(&vcmd);
-        if (is_standalone_cmd) {
+        if (vcmd.kind == VOLLY_VCMD_SEND_ONLY) {
+            volly_voice_cmd_clear(&vcmd);
+            if (send_triggered_out) {
+                *send_triggered_out = true;
+                free(clean);
+                return NULL;
+            }
             return clean;
+        }
+        if (vcmd.kind == VOLLY_VCMD_SEND_TRAILING && vcmd.stripped_text) {
+            free(clean);
+            clean = vcmd.stripped_text;
+            vcmd.stripped_text = NULL;
+            had_trailing_send = true;
+            if (send_triggered_out) *send_triggered_out = true;
+            volly_voice_cmd_clear(&vcmd);
+        } else {
+            bool is_other_cmd = (vcmd.kind != VOLLY_VCMD_NONE);
+            volly_voice_cmd_clear(&vcmd);
+            if (is_other_cmd) return clean;
         }
     }
 
@@ -312,6 +329,28 @@ char *volly_pipeline_polish_chunk(
         free(clean);
     }
 
+    /* Post-polish safety net: catch trailing/standalone "send it" even if fillers hid it pre-LLM! */
+    if (!had_trailing_send && cfg->commands_enabled && polished && *polished) {
+        VollyVoiceCmdResult post = volly_voice_cmd_match(cfg, polished);
+        if (post.kind == VOLLY_VCMD_SEND_ONLY) {
+            volly_voice_cmd_clear(&post);
+            if (send_triggered_out) {
+                *send_triggered_out = true;
+                free(polished);
+                return NULL;
+            }
+            return polished;
+        }
+        if (post.kind == VOLLY_VCMD_SEND_TRAILING && post.stripped_text) {
+            free(polished);
+            polished = post.stripped_text;
+            post.stripped_text = NULL;
+            had_trailing_send = true;
+            if (send_triggered_out) *send_triggered_out = true;
+        }
+        volly_voice_cmd_clear(&post);
+    }
+
     if (cfg->cleanup_mode == VOLLY_CLEANUP_FAITHFUL || cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) {
         char *scrubbed = volly_llm_strip_fillers_ex(polished, cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED);
         if (scrubbed && *scrubbed) {
@@ -319,6 +358,14 @@ char *volly_pipeline_polish_chunk(
             polished = scrubbed;
         } else {
             free(scrubbed);
+        }
+    }
+
+    if (had_trailing_send && !send_triggered_out && polished && *polished) {
+        char *reattached = volly_asprintf("%s send it", polished);
+        if (reattached) {
+            free(polished);
+            polished = reattached;
         }
     }
     return polished;

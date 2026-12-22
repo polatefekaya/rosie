@@ -222,6 +222,13 @@ char *volly_llm_build_audio_dictation_prompt_ex(
 
     append_domain_vocab(&s, cfg, true);
 
+    if (cfg && cfg->commands_enabled && cfg->cleanup_mode != VOLLY_CLEANUP_OFF) {
+        volly_str_append(
+            &s,
+            "Keep explicit spoken voice commands at the end verbatim (such as 'send it', 'volly send', 'cancel dictation', 'gönder'). "
+        );
+    }
+
     if (prev_context && *prev_context) {
         volly_str_append(&s, "Prior sentence for continuity (do not repeat): ");
         append_sanitized_snippet(&s, prev_context, 160, true);

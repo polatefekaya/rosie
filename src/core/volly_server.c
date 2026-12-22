@@ -793,7 +793,7 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
                 int64_t pt0 = volly_time_monotonic_us();
                 const VollyPipelineLlmOps *llm_ops = srv->hooks.llm_ops ? srv->hooks.llm_ops
                                                                         : volly_pipeline_gemma_llm_ops();
-                chunk_clean = volly_pipeline_polish_chunk(&cfg, chunk_raw, j->app_profile, llm_ops, NULL, NULL);
+                chunk_clean = volly_pipeline_polish_chunk(&cfg, chunk_raw, j->app_profile, llm_ops, NULL, NULL, NULL);
                 polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
             }
             free(chunk_raw);
@@ -913,19 +913,16 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
     const VollyPipelineLlmOps *llm = srv->hooks.llm_ops ? srv->hooks.llm_ops
                                                         : volly_pipeline_gemma_llm_ops();
     bool has_bg_prefix = (bg_prefix != NULL && *bg_prefix != '\0');
+    bool tail_send = false;
 
     /* If background chunks already ran, they were already polished! Polish ONLY the final short tail. */
     if (has_bg_prefix && raw && *raw && !j->is_edit) {
         if (vwp_encode_stage(&frame, j->session_seq, VWP_STAGE_POLISHING, 0, "Polishing")) {
             client_send_vwp(srv, j->conn_id, &frame);
         }
-        char *tp = volly_pipeline_polish_chunk(&cfg, raw, j->app_profile, llm, on_pipeline_delta, &dctx);
-        if (tp && *tp) {
-            free(raw);
-            raw = tp;
-        } else {
-            free(tp);
-        }
+        char *tp = volly_pipeline_polish_chunk(&cfg, raw, j->app_profile, llm, on_pipeline_delta, &dctx, &tail_send);
+        free(raw);
+        raw = tp;
     }
 
     /* Join any background-chunked prefix with the final tail via smart seam joiner */
@@ -953,7 +950,7 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
         .app_profile      = j->app_profile,
         .active_lang      = j->lang,
         .is_paused        = j->is_paused,
-        .submit_armed     = j->submit_armed,
+        .submit_armed     = j->submit_armed || tail_send,
         .skip_llm_cleanup = has_bg_prefix && !j->is_edit,
         .llm              = llm,
         .on_partial       = on_pipeline_delta,

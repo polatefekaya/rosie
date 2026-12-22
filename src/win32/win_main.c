@@ -738,6 +738,7 @@ static DWORD WINAPI win_chunk_worker(LPVOID arg) {
     WinChunkJob *job = (WinChunkJob *)arg;
     WinApp *a = &g_app;
     char *text = NULL;
+    bool chunk_send = false;
     double enc_ms = 0.0, tot_ms = 0.0, polish_ms = 0.0;
 
 #ifdef VOLLY_HAS_LLAMA
@@ -758,13 +759,14 @@ static DWORD WINAPI win_chunk_worker(LPVOID arg) {
         if (raw && *raw && !atomic_load(&a->cancel_req)) {
             a->model_loaded = true;
             int64_t pt0 = volly_time_monotonic_us();
-            text = volly_pipeline_polish_chunk(&a->cfg, raw, profile, volly_pipeline_gemma_llm_ops(), NULL, NULL);
+            text = volly_pipeline_polish_chunk(&a->cfg, raw, profile, volly_pipeline_gemma_llm_ops(), NULL, NULL, &chunk_send);
             polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
         }
         free(raw);
     }
 #endif
 
+    bool trigger_send_stop = false;
     volly_mutex_lock(&a->pcm_lock);
     if (!atomic_load(&a->cancel_req)) {
         if (text && *text) {
@@ -775,14 +777,20 @@ static DWORD WINAPI win_chunk_worker(LPVOID arg) {
                 free(a->committed_text);
                 a->committed_text = volly_strdup(text);
             }
-            volly_win_log("chunk [%s]: %.1fs -> %.0f+%.0f ms (enc=%.0f ms)",
+            volly_win_log("chunk [%s]: %.1fs -> %.0f+%.0f ms (enc=%.0f ms%s)",
                           job->reason ? job->reason : "pause",
-                          (double)job->pcm_len / (double)VOLLY_WIN_SAMPLE_RATE, tot_ms, polish_ms, enc_ms);
+                          (double)job->pcm_len / (double)VOLLY_WIN_SAMPLE_RATE, tot_ms, polish_ms, enc_ms,
+                          chunk_send ? ", SEND" : "");
         }
         a->committed_samples = job->chunk_end;
+        if (chunk_send && a->state == WIN_STATE_RECORDING) trigger_send_stop = true;
     }
     a->chunk_running = false;
     volly_mutex_unlock(&a->pcm_lock);
+
+    if (trigger_send_stop && a->msg_hwnd) {
+        PostMessageW(a->msg_hwnd, WM_VOLLY_HOTKEY, (WPARAM)VOLLY_HK_SUBMIT_ENTER, 0);
+    }
 
     free(text);
     free(job->pcm);
@@ -828,6 +836,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     volly_mutex_unlock(&a->pcm_lock);
 
     bool has_bg_prefix = (bg_prefix != NULL && *bg_prefix != '\0');
+    bool tail_send = false;
 
 #ifdef VOLLY_HAS_LLAMA
     const char *prev_ctx = NULL;
@@ -857,14 +866,10 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     if (has_bg_prefix && tail_result && *tail_result && !job->voice_edit && !atomic_load(&a->cancel_req)) {
         char *tp = volly_pipeline_polish_chunk(
             &a->cfg, tail_result, profile, volly_pipeline_gemma_llm_ops(),
-            on_win_stream_partial, NULL
+            on_win_stream_partial, NULL, &tail_send
         );
-        if (tp && *tp) {
-            free(tail_result);
-            tail_result = tp;
-        } else {
-            free(tp);
-        }
+        free(tail_result);
+        tail_result = tp;
     }
 #endif
 
@@ -898,7 +903,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
         .app_profile      = profile,
         .active_lang      = a->active_lang,
         .is_paused        = job->paused_seg,
-        .submit_armed     = job->auto_submit,
+        .submit_armed     = job->auto_submit || tail_send,
         .skip_llm_cleanup = has_bg_prefix && !job->voice_edit,
         .llm              = volly_pipeline_gemma_llm_ops(),
 #ifdef VOLLY_HAS_LLAMA
