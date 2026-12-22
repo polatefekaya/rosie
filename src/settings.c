@@ -55,6 +55,16 @@
 #define SET_MAX_OPTS       6
 #define SET_OPT_SPACING    152.0
 #define SET_CHOICE_SPACING 108.0
+#define TEXT_CACHE_CAP     96
+#define TEXT_CACHE_PAD     4.0
+
+typedef struct {
+    char            key[96];
+    cairo_surface_t *mask;   /* CAIRO_FORMAT_A8 HiDPI glyph mask (zero per-frame Pango/FreeType!) */
+    double           w;
+    double           h;
+    double           scale;
+} CachedMask;
 
 typedef enum {
     OPT_BOOL = 0,
@@ -218,6 +228,8 @@ typedef struct {
     GtkWidget       *rail_area;
     GtkCssProvider  *css_provider;
     cairo_surface_t *mist_surf;
+    CachedMask       text_cache[TEXT_CACHE_CAP];
+    int              text_cache_count;
 
     /* Clean 2-mode state (ZERO 3-row stack!):
      *  - editing == false : Browse Mode (focus_rail: true = ←/→ moves categories, false = ←/→ moves options)
@@ -695,13 +707,37 @@ static void paint_soft_aura(cairo_t *cr, double cx, double cy, double rx, double
     cairo_restore(cr);
 }
 
-static void draw_text_aligned(
-    cairo_t *cr, const char *text, double x, double cy,
-    int align, /* -1 left, 0 center, +1 right */
-    int size_pt, int weight, double r, double g, double b, double a, bool shadow, double *w_out
+static void clear_text_cache(SettingsApp *s) {
+    for (int i = 0; i < s->text_cache_count; i++) {
+        g_clear_pointer(&s->text_cache[i].mask, cairo_surface_destroy);
+    }
+    s->text_cache_count = 0;
+}
+
+static const CachedMask *get_cached_mask(
+    SettingsApp *s, const char *text, int size_pt, int weight, double dev_scale
 ) {
-    if (!text || !*text || a <= 0.01) { if (w_out) *w_out = 0.0; return; }
-    PangoLayout *ly = pango_cairo_create_layout(cr);
+    char key[96];
+    snprintf(key, sizeof(key), "%d:%d:%s", size_pt, weight, text);
+
+    for (int i = 0; i < s->text_cache_count; i++) {
+        if (strcmp(s->text_cache[i].key, key) == 0 &&
+            fabs(s->text_cache[i].scale - dev_scale) < 0.01) {
+            return &s->text_cache[i];
+        }
+    }
+
+    if (s->text_cache_count >= TEXT_CACHE_CAP) {
+        clear_text_cache(s);
+    }
+    CachedMask *cm = &s->text_cache[s->text_cache_count++];
+    memset(cm, 0, sizeof(*cm));
+    volly_strlcpy(cm->key, key, sizeof(cm->key));
+    cm->scale = dev_scale;
+
+    cairo_surface_t *meas = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
+    cairo_t *mcr = cairo_create(meas);
+    PangoLayout *ly = pango_cairo_create_layout(mcr);
     PangoFontDescription *fd = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans");
     pango_font_description_set_size(fd, size_pt * PANGO_SCALE);
     pango_font_description_set_weight(fd, (PangoWeight)weight);
@@ -711,21 +747,81 @@ static void draw_text_aligned(
 
     int pw = 0, ph = 0;
     pango_layout_get_pixel_size(ly, &pw, &ph);
-    if (w_out) *w_out = (double)pw;
+    cm->w = (double)MAX(1, pw);
+    cm->h = (double)MAX(1, ph);
 
-    double tx = (align == 0) ? (x - (double)pw * 0.5) : ((align > 0) ? (x - (double)pw) : x);
-    double ty = cy - (double)ph * 0.5;
-    tx = round(tx);
-    ty = round(ty);
-    if (shadow) {
-        cairo_move_to(cr, tx, ty + 1.8);
-        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.72 * a);
-        pango_cairo_show_layout(cr, ly);
-    }
-    cairo_move_to(cr, tx, ty);
-    cairo_set_source_rgba(cr, r, g, b, a);
-    pango_cairo_show_layout(cr, ly);
+    int sw = (int)ceil((cm->w + TEXT_CACHE_PAD * 2.0) * dev_scale);
+    int sh = (int)ceil((cm->h + TEXT_CACHE_PAD * 2.0) * dev_scale);
+    cm->mask = cairo_image_surface_create(CAIRO_FORMAT_A8, MAX(1, sw), MAX(1, sh));
+    cairo_surface_set_device_scale(cm->mask, dev_scale, dev_scale);
+
+    cairo_t *tcr = cairo_create(cm->mask);
+    cairo_move_to(tcr, TEXT_CACHE_PAD, TEXT_CACHE_PAD);
+    cairo_set_source_rgba(tcr, 1.0, 1.0, 1.0, 1.0);
+    pango_cairo_show_layout(tcr, ly);
+    cairo_destroy(tcr);
+
     g_object_unref(ly);
+    cairo_destroy(mcr);
+    cairo_surface_destroy(meas);
+    return cm;
+}
+
+/* Subpixel-smooth cached-bitmap text blit (exact same zero-jitter technique as src/caption.c!):
+ *  - Uses CAIRO_FILTER_BILINEAR at true floating-point subpixel coordinates while gliding/scaling
+ *    so animations NEVER tremble left-right or snap between discrete pixel/font-size steps!
+ *  - Locks to exact integer pixels + CAIRO_FILTER_NEAREST once settled for razor-sharp FreeType text!
+ */
+static void draw_text_smooth(
+    SettingsApp *s, cairo_t *cr, const char *text,
+    double x, double cy, int align, /* -1 left, 0 center, +1 right */
+    int size_pt, int weight, double scale,
+    double r, double g, double b, double a,
+    bool shadow, bool is_moving
+) {
+    if (!text || !*text || a <= 0.01 || scale <= 0.05) return;
+
+    double sx = 1.0, sy = 1.0;
+    cairo_surface_get_device_scale(cairo_get_target(cr), &sx, &sy);
+    double dev_scale = fmax(1.0, fmax(sx, sy));
+
+    const CachedMask *cm = get_cached_mask(s, text, size_pt, weight, dev_scale);
+    if (!cm || !cm->mask) return;
+
+    bool use_bilinear = is_moving || (fabs(scale - 1.0) > 0.004);
+    double ox = (align == 0) ? (-cm->w * 0.5) : ((align > 0) ? (-cm->w) : 0.0);
+    double oy = -cm->h * 0.5;
+
+    cairo_pattern_t *pat = cairo_pattern_create_for_surface(cm->mask);
+    cairo_pattern_set_filter(pat, use_bilinear ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_NEAREST);
+
+    if (shadow) {
+        cairo_save(cr);
+        if (use_bilinear) {
+            cairo_translate(cr, x, cy + 1.8);
+            cairo_scale(cr, scale, scale);
+            cairo_translate(cr, ox - TEXT_CACHE_PAD, oy - TEXT_CACHE_PAD);
+        } else {
+            cairo_translate(cr, round(x + ox) - TEXT_CACHE_PAD, round(cy + oy + 1.8) - TEXT_CACHE_PAD);
+        }
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.72 * a);
+        cairo_mask(cr, pat);
+        cairo_restore(cr);
+    }
+
+    cairo_save(cr);
+    if (use_bilinear) {
+        cairo_translate(cr, x, cy);
+        cairo_scale(cr, scale, scale);
+        cairo_translate(cr, ox - TEXT_CACHE_PAD, oy - TEXT_CACHE_PAD);
+    } else {
+        cairo_translate(cr, round(x + ox) - TEXT_CACHE_PAD, round(cy + oy) - TEXT_CACHE_PAD);
+    }
+    cairo_set_source_rgba(cr, r, g, b, a);
+    cairo_mask(cr, pat);
+    cairo_restore(cr);
+
+    cairo_pattern_destroy(pat);
 }
 
 /* Live Contextual Preview 1: 7-dot mini-monitor for HUD -> Position */
@@ -868,6 +964,12 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
     double br = 1.0 - ed;
     double cy = (double)height * 0.5;
 
+    bool cat_moving = fabs(s->cat_spring.velocity) > 0.02 ||
+                      fabs((double)s->cat_idx - s->cat_spring.value) > 0.002;
+    bool ed_moving  = fabs(s->edit_spring.velocity) > 0.02 ||
+                      fabs((s->editing ? 1.0 : 0.0) - s->edit_spring.value) > 0.002;
+    bool ch_moving  = fabs(s->choice_spring.velocity) > 0.02;
+
     /* 1. BROWSE RAIL (ZERO inner pill! Pure feathered light aura + velocity-stretched edge shimmer!) */
     if (br > 0.01) {
         double slot_w = (double)width / (double)SET_CAT_COUNT;
@@ -891,16 +993,15 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
         for (int i = 0; i < SET_CAT_COUNT; i++) {
             double cx = ((double)i + 0.5) * slot_w;
             double d  = fabs((double)i - s->cat_spring.value);
-            bool focused = (d < 0.45);
-            double a = focused
-                ? ((s->focus_rail ? 1.00 : 0.88) * br * ep)
-                : (CLAMP(0.52 - 0.07 * d, 0.28, 0.52) * br * ep);
-            int pt = focused ? 12 : 10;
-            int wt = focused ? 600 : 400;
-            double tr = focused ? (s->focus_rail ? 1.0 : 0.94) : 0.86;
-            double tg = focused ? (s->focus_rail ? 1.0 : 0.97) : 0.90;
-            double tb = focused ? 1.0 : 0.94;
-            draw_text_aligned(cr, kCategories[i].name, cx, cy, 0, pt, wt, tr, tg, tb, a, false, NULL);
+            /* Smooth continuous scale & alpha — ZERO discrete 10pt->12pt jumps! */
+            double focus_w = exp(-d * d * 2.2);
+            double sc = 0.86 + 0.14 * focus_w;
+            double a = (0.38 + (s->focus_rail ? 0.62 : 0.50) * focus_w) * br * ep;
+            double tr = 0.86 + 0.14 * focus_w;
+            double tg = 0.90 + 0.10 * focus_w;
+            double tb = 0.94 + 0.06 * focus_w;
+            draw_text_smooth(s, cr, kCategories[i].name, cx, cy, 0, 12, 600, sc,
+                             tr, tg, tb, a, false, cat_moving || ed_moving);
         }
     }
 
@@ -914,12 +1015,14 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
             double frac = CLAMP((v - opt->min_v) / (opt->max_v - opt->min_v), 0.0, 1.0);
 
             /* Left: crisp option label */
-            draw_text_aligned(cr, opt->label, 20.0, cy, -1, 11, 600, 0.96, 0.98, 1.0, ea, false, NULL);
+            draw_text_smooth(s, cr, opt->label, 20.0, cy, -1, 11, 600, 1.0,
+                             0.96, 0.98, 1.0, ea, false, ed_moving);
 
             /* Right: crisp live numeric value */
             char vbuf[48];
             opt_format_value(s, opt, vbuf, sizeof(vbuf));
-            draw_text_aligned(cr, vbuf, (double)width - 20.0, cy, +1, 11, 700, ac.r, ac.g, ac.b, ea, false, NULL);
+            draw_text_smooth(s, cr, vbuf, (double)width - 20.0, cy, +1, 11, 700, 1.0,
+                             ac.r, ac.g, ac.b, ea, false, ed_moving);
 
             /* Center: hairline luminous track (+ live PipeWire mic dB fill for Audio!) */
             double tx0 = 128.0;
@@ -964,10 +1067,8 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
             double cur = s->choice_spring.value;
             double mid_x = (double)width * 0.5;
 
-            /* Soft feathered glow right in the center of the morphed choice wheel */
             paint_soft_aura(cr, mid_x, cy, 56.0, 17.0, ac, ea);
 
-            /* Subtle left/right fade masks at pill ends so scrolling choices melt cleanly */
             for (int i = 0; i < n; i++) {
                 double rel = (double)i - cur;
                 double d   = fabs(rel);
@@ -975,12 +1076,14 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
                 double cx = mid_x + rel * SET_CHOICE_SPACING;
                 if (cx < 26.0 || cx > (double)width - 26.0) continue;
                 double edge_fade = CLAMP(fmin(cx - 18.0, (double)width - 18.0 - cx) / 40.0, 0.0, 1.0);
-                double fade = exp(-d * 0.65) * edge_fade * ea;
-                bool sel = (d < 0.45);
-                draw_text_aligned(cr, opt_choice_label(opt->id, i), cx, cy, 0,
-                                  sel ? 12 : 10, sel ? 700 : 400,
-                                  sel ? ac.r : 0.88, sel ? ac.g : 0.92, sel ? ac.b : 0.96,
-                                  fade, false, NULL);
+                double focus_w   = exp(-d * d * 2.4);
+                double sc        = 0.80 + 0.20 * focus_w;
+                double fade      = exp(-d * 0.65) * edge_fade * ea;
+                double tr = 0.88 + (ac.r - 0.88) * focus_w;
+                double tg = 0.92 + (ac.g - 0.92) * focus_w;
+                double tb = 0.96 + (ac.b - 0.96) * focus_w;
+                draw_text_smooth(s, cr, opt_choice_label(opt->id, i), cx, cy, 0, 12, 600, sc,
+                                 tr, tg, tb, fade, false, ch_moving || ed_moving);
             }
         }
     }
@@ -1045,6 +1148,11 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
     /* Smooth continuous readability mist (<= 0.66 alpha -> Hyprland blurs ONLY the pill!) */
     paint_soft_mist(s, cr, opt_cx, pill_cy + dir * 78.0, 500.0, 96.0, 0.92 * ep);
 
+    bool opt_moving = fabs(s->opt_spring.velocity) > 0.02 ||
+                      fabs((double)s->opt_idx[s->cat_idx] - s->opt_spring.value) > 0.002;
+    bool ed_moving  = fabs(s->edit_spring.velocity) > 0.02 ||
+                      fabs((s->editing ? 1.0 : 0.0) - s->edit_spring.value) > 0.002;
+
     /* 2. BROWSE MODE: ONE clean horizontal floating option wheel + plain-English description! */
     if (br > 0.01) {
         const SettingCat *cat = &kCategories[s->cat_idx];
@@ -1056,37 +1164,39 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
             double d   = fabs(rel);
             if (d > 3.2) continue;
 
-            double ox   = opt_cx + rel * SET_OPT_SPACING;
-            double fade = exp(-d * 0.58) * br * dim_opts;
-            bool sel    = (d < 0.45);
-            int pt      = sel ? 14 : (d < 1.35 ? 12 : 10);
-            int wt      = sel ? 600 : 400;
+            double ox      = opt_cx + rel * SET_OPT_SPACING;
+            double focus_w = exp(-d * d * 2.2);
+            /* Smooth continuous scaling 0.74..1.00 — ZERO discrete font-size snapping or tremble! */
+            double sc      = 0.74 + 0.26 * focus_w;
+            double fade    = exp(-d * 0.58) * br * dim_opts;
 
-            if (sel && !s->focus_rail) {
-                paint_soft_aura(cr, ox, wheel_y, 72.0, 22.0, ac, br);
+            if (focus_w > 0.25 && !s->focus_rail) {
+                paint_soft_aura(cr, ox, wheel_y, 72.0, 22.0, ac, br * focus_w);
             }
 
-            draw_text_aligned(cr, cat->opts[i].label, ox, wheel_y - (above ? 6.0 : -6.0),
-                              0, pt, wt, 0.98, 0.99, 1.0, fade, true, NULL);
+            draw_text_smooth(s, cr, cat->opts[i].label, ox, wheel_y - (above ? 6.0 : -6.0),
+                             0, 14, 600, sc, 0.98, 0.99, 1.0, fade, true, opt_moving || ed_moving);
 
             char vbuf[48];
             opt_format_value(s, &cat->opts[i], vbuf, sizeof(vbuf));
-            draw_text_aligned(cr, vbuf, ox, wheel_y + (above ? 13.0 : -13.0),
-                              0, 10, sel ? 600 : 400,
-                              sel ? ac.r : 0.80, sel ? ac.g : 0.86, sel ? ac.b : 0.90,
-                              fade * (sel ? 0.96 : 0.68), true, NULL);
+            double vr = 0.80 + (ac.r - 0.80) * focus_w;
+            double vg = 0.86 + (ac.g - 0.86) * focus_w;
+            double vb = 0.90 + (ac.b - 0.90) * focus_w;
+            draw_text_smooth(s, cr, vbuf, ox, wheel_y + (above ? 13.0 : -13.0),
+                             0, 10, 600, 0.86 + 0.14 * focus_w, vr, vg, vb,
+                             fade * (0.68 + 0.28 * focus_w), true, opt_moving || ed_moving);
         }
 
         /* Plain-English description of the focused option directly above the wheel */
         const char *desc = (s->toast[0] && s->anim_time <= s->toast_until) ? s->toast : opt->desc;
-        draw_text_aligned(cr, desc, opt_cx, wheel_y + dir * 42.0,
-                          0, 10, 500, 0.88, 0.93, 0.96, 0.78 * br, true, NULL);
+        draw_text_smooth(s, cr, desc, opt_cx, wheel_y + dir * 42.0,
+                         0, 10, 500, 1.0, 0.88, 0.93, 0.96, 0.78 * br, true, ed_moving);
 
         const char *nav = s->focus_rail
             ? "←/→ switch category   ·   ↑ / Enter options   ·   Esc close"
             : "←/→ select option   ·   ↑ / Enter edit   ·   Tab / ↓ categories   ·   Esc close";
-        draw_text_aligned(cr, nav, opt_cx, wheel_y + dir * 64.0,
-                          0, 9, 400, 0.82, 0.88, 0.92, 0.48 * br, true, NULL);
+        draw_text_smooth(s, cr, nav, opt_cx, wheel_y + dir * 64.0,
+                         0, 9, 400, 1.0, 0.82, 0.88, 0.92, 0.48 * br, true, ed_moving);
     }
 
     /* 3. EDIT MODE: Rich Live Visual Preview floating cleanly above the morphed pill! */
@@ -1094,7 +1204,6 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
         double prev_y = pill_cy + dir * (74.0 - (1.0 - ed) * 14.0);
 
         if (opt->id == OID_EDGE_MARGIN) {
-            /* Draw a crisp luminous bezel ruler RIGHT IN THE GAP between pill and screen edge! */
             double edge_y = above ? (double)height : 0.0;
             double p_edge = above ? (pill_cy + pill_h * 0.5) : (pill_cy - pill_h * 0.5);
             cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, 0.88 * ea);
@@ -1102,42 +1211,41 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
             cairo_move_to(cr, pill_cx, p_edge + (above ? 2.0 : -2.0));
             cairo_line_to(cr, pill_cx, edge_y);
             cairo_stroke(cr);
-            /* Small horizontal ticks at both ends of the ruler */
             cairo_move_to(cr, pill_cx - 6.0, p_edge + (above ? 2.0 : -2.0));
             cairo_line_to(cr, pill_cx + 6.0, p_edge + (above ? 2.0 : -2.0));
             cairo_stroke(cr);
 
             char rtxt[64];
             snprintf(rtxt, sizeof(rtxt), "↕  %d px from screen edge", s->cfg.edge_margin_px);
-            draw_text_aligned(cr, rtxt, opt_cx, prev_y, 0, 14, 600, 0.98, 0.99, 1.0, ea, true, NULL);
-            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 24.0,
-                              0, 10, 400, 0.84, 0.90, 0.94, 0.72 * ea, true, NULL);
+            draw_text_smooth(s, cr, rtxt, opt_cx, prev_y, 0, 14, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
+            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 24.0,
+                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.72 * ea, true, ed_moving);
 
         } else if (opt->id == OID_POSITION) {
             draw_position_preview(cr, opt_cx, prev_y + dir * 10.0, s->cfg.position, ac, ea);
-            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 50.0,
-                              0, 10, 400, 0.84, 0.90, 0.94, 0.74 * ea, true, NULL);
+            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 50.0,
+                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.74 * ea, true, ed_moving);
 
         } else if (opt->id == OID_CAPTIONS) {
             draw_captions_preview(cr, opt_cx, prev_y, s->cfg.preview_expressive, ea);
-            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 32.0,
-                              0, 10, 400, 0.84, 0.90, 0.94, 0.74 * ea, true, NULL);
+            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 32.0,
+                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.74 * ea, true, ed_moving);
 
         } else if (opt->id == OID_THEME || opt->id == OID_GLOW_INTENSITY ||
                    opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME) {
             draw_mini_waveform_preview(cr, opt_cx, prev_y, s->anim_time, &s->cfg, &s->theme, s->active_lang, ea);
-            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 28.0,
-                              0, 10, 400, 0.84, 0.90, 0.94, 0.74 * ea, true, NULL);
+            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 28.0,
+                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.74 * ea, true, ed_moving);
 
         } else if (opt->id == OID_CLEANUP_MODE) {
-            draw_text_aligned(cr, "Spoken:  \"uh so like, fix the bug\"", opt_cx, prev_y + dir * 26.0,
-                              0, 10, 400, 0.78, 0.84, 0.88, 0.68 * ea, true, NULL);
+            draw_text_smooth(s, cr, "Spoken:  \"uh so like, fix the bug\"", opt_cx, prev_y + dir * 26.0,
+                             0, 10, 400, 1.0, 0.78, 0.84, 0.88, 0.68 * ea, true, ed_moving);
             const char *out_ex = (s->cfg.cleanup_mode == VOX_CLEANUP_FAITHFUL)
                 ? "Output:  \"Fix the bug.\""
                 : ((s->cfg.cleanup_mode == VOX_CLEANUP_MINIMAL)
                     ? "Output:  \"Uh, so like, fix the bug.\""
                     : "Output:  \"uh so like fix the bug\"");
-            draw_text_aligned(cr, out_ex, opt_cx, prev_y, 0, 13, 600, ac.r, ac.g, ac.b, ea, true, NULL);
+            draw_text_smooth(s, cr, out_ex, opt_cx, prev_y, 0, 13, 600, 1.0, ac.r, ac.g, ac.b, ea, true, ed_moving);
 
         } else if (opt->id == OID_HW_TIER) {
             int ti = current_hw_tier_idx(&s->cfg);
@@ -1146,13 +1254,13 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
                 : ((ti == 1)
                     ? "Gemma 4 E2B · ~3.4 GB VRAM · Fastest for 8 GB GPUs"
                     : "Gemma 4 E2B · 0 GB VRAM · Safe CPU fallback for laptops");
-            draw_text_aligned(cr, detail, opt_cx, prev_y, 0, 12, 600, 0.98, 0.99, 1.0, ea, true, NULL);
+            draw_text_smooth(s, cr, detail, opt_cx, prev_y, 0, 12, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
             char hwline[160];
             snprintf(hwline, sizeof(hwline), "Detected: %s · %.0f GB VRAM · %d threads (Recommended: %s)",
                      s->hw.gpu_name, (double)s->hw.vram_total_mb / 1024.0,
                      s->hw.cpu_threads, volly_hw_tier_name(s->hw.recommended_tier));
-            draw_text_aligned(cr, hwline, opt_cx, prev_y + dir * 24.0,
-                              0, 10, 500, ac.r, ac.g, ac.b, 0.86 * ea, true, NULL);
+            draw_text_smooth(s, cr, hwline, opt_cx, prev_y + dir * 24.0,
+                             0, 10, 500, 1.0, ac.r, ac.g, ac.b, 0.86 * ea, true, ed_moving);
 
         } else if (opt->uses_mic_meter) {
             double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
@@ -1160,21 +1268,21 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
             char mline[80];
             snprintf(mline, sizeof(mline), "Live Mic: %.0f dB  ·  %s", live_db,
                      speech ? "Speech Detected" : "Gated (Room Noise)");
-            draw_text_aligned(cr, mline, opt_cx, prev_y, 0, 13, 600,
-                              speech ? ac.r : 0.84, speech ? ac.g : 0.89, speech ? ac.b : 0.93,
-                              ea, true, NULL);
-            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 24.0,
-                              0, 10, 400, 0.82, 0.88, 0.92, 0.70 * ea, true, NULL);
+            draw_text_smooth(s, cr, mline, opt_cx, prev_y, 0, 13, 600, 1.0,
+                             speech ? ac.r : 0.84, speech ? ac.g : 0.89, speech ? ac.b : 0.93,
+                             ea, true, ed_moving);
+            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 24.0,
+                             0, 10, 400, 1.0, 0.82, 0.88, 0.92, 0.70 * ea, true, ed_moving);
 
         } else {
-            draw_text_aligned(cr, opt->label, opt_cx, prev_y, 0, 14, 600, 0.98, 0.99, 1.0, ea, true, NULL);
-            draw_text_aligned(cr, opt->desc, opt_cx, prev_y + dir * 24.0,
-                              0, 10, 400, 0.84, 0.90, 0.94, 0.76 * ea, true, NULL);
+            draw_text_smooth(s, cr, opt->label, opt_cx, prev_y, 0, 14, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
+            draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 24.0,
+                             0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.76 * ea, true, ed_moving);
         }
 
         double nav_off = (opt->id == OID_POSITION) ? 74.0 : 52.0;
-        draw_text_aligned(cr, "←/→ adjust live   ·   Enter / ↓ / Esc done", opt_cx, prev_y + dir * nav_off,
-                          0, 9, 400, 0.82, 0.88, 0.92, 0.50 * ea, true, NULL);
+        draw_text_smooth(s, cr, "←/→ adjust live   ·   Enter / ↓ / Esc done", opt_cx, prev_y + dir * nav_off,
+                         0, 9, 400, 1.0, 0.82, 0.88, 0.92, 0.50 * ea, true, ed_moving);
     }
 }
 
@@ -1267,11 +1375,31 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     }
 
     vox_spring_step(&s->enter_spring,  1.0, dt);
-    vox_spring_step(&s->cat_spring,    (double)s->cat_idx, dt);
-    vox_spring_step(&s->opt_spring,    (double)s->opt_idx[s->cat_idx], dt);
-    vox_spring_step(&s->edit_spring,   s->editing ? 1.0 : 0.0, dt);
+    if (fabs(1.0 - s->enter_spring.value) < 0.002 && fabs(s->enter_spring.velocity) < 0.02) {
+        vox_spring_reset(&s->enter_spring, 1.0);
+    }
+    vox_spring_step(&s->cat_spring, (double)s->cat_idx, dt);
+    if (fabs((double)s->cat_idx - s->cat_spring.value) < 0.002 && fabs(s->cat_spring.velocity) < 0.02) {
+        vox_spring_reset(&s->cat_spring, (double)s->cat_idx);
+    }
+    vox_spring_step(&s->opt_spring, (double)s->opt_idx[s->cat_idx], dt);
+    if (fabs((double)s->opt_idx[s->cat_idx] - s->opt_spring.value) < 0.002 && fabs(s->opt_spring.velocity) < 0.02) {
+        vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+    }
+    double target_ed = s->editing ? 1.0 : 0.0;
+    vox_spring_step(&s->edit_spring, target_ed, dt);
+    if (fabs(target_ed - s->edit_spring.value) < 0.002 && fabs(s->edit_spring.velocity) < 0.02) {
+        vox_spring_reset(&s->edit_spring, target_ed);
+    }
     vox_spring_step(&s->pill_w_spring, target_pw, dt);
-    vox_spring_step(&s->choice_spring, opt_get_value(s, opt->id), dt);
+    if (fabs(target_pw - s->pill_w_spring.value) < 0.6 && fabs(s->pill_w_spring.velocity) < 4.0) {
+        vox_spring_reset(&s->pill_w_spring, target_pw);
+    }
+    double target_ch = opt_get_value(s, opt->id);
+    vox_spring_step(&s->choice_spring, target_ch, dt);
+    if (fabs(target_ch - s->choice_spring.value) < 0.002 && fabs(s->choice_spring.velocity) < 0.02) {
+        vox_spring_reset(&s->choice_spring, target_ch);
+    }
 
     if (s->mic_stream) {
         double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
@@ -1584,6 +1712,7 @@ int vox_settings_run(const char *config_path) {
     if (sig_id) g_source_remove(sig_id);
     unlink(pid_file);
     if (s.mic_stream) vox_audio_backend()->stop(s.mic_stream);
+    clear_text_cache(&s);
     g_clear_pointer(&s.mist_surf, cairo_surface_destroy);
     g_clear_object(&s.css_provider);
     g_object_unref(app);
