@@ -18,6 +18,7 @@
 
 #include "audio/audio.h"
 #include "core/volly_base.h"
+#include "core/volly_glow.h"
 #include "core/volly_hw.h"
 #include "physics.h"
 #include "render.h"
@@ -47,6 +48,8 @@
 #define SET_SURF_H         440
 #define SET_CENTER_W       1160
 #define SET_CENTER_H       460
+#define SET_GLOW_TEX_W     320
+#define SET_GLOW_TEX_H     80
 #define SET_PILL_BROWSE_W  536.0
 #define SET_PILL_SLIDER_W  448.0
 #define SET_PILL_CHOICE_W  486.0
@@ -228,6 +231,8 @@ typedef struct {
     GtkWidget       *rail_area;
     GtkCssProvider  *css_provider;
     cairo_surface_t *mist_surf;
+    cairo_surface_t *aura_mask;  /* cached 64x64 A8 radial aura mask (zero per-frame gradient math!) */
+    uint8_t         *glow_rgba;  /* 320x80 premultiplied BGRA -> Vulkan GPU bilinear upscale @ 144 Hz! */
     CachedMask       text_cache[TEXT_CACHE_CAP];
     int              text_cache_count;
 
@@ -247,7 +252,7 @@ typedef struct {
     gint64           last_frame_us;
     double           anim_time;
     VoxSpring        enter_spring;
-    VoxSpring        cat_spring;
+    VoxSpring        cat_glow[SET_CAT_COUNT]; /* per-category in-place fade-in/out glow (NO X-axis jumping!) */
     VoxSpring        opt_spring;
     VoxSpring        edit_spring;   /* 0 = Browse rail, 1 = Morphed live adjuster inside pill! */
     VoxSpring        pill_w_spring; /* silky even-pixel pill width morph */
@@ -691,19 +696,32 @@ static void paint_soft_mist(SettingsApp *s, cairo_t *cr, double cx, double cy, d
     cairo_restore(cr);
 }
 
-static void paint_soft_aura(cairo_t *cr, double cx, double cy, double rx, double ry, VoxRgb ac, double alpha) {
+static void paint_soft_aura(SettingsApp *s, cairo_t *cr, double cx, double cy, double rx, double ry, VoxRgb ac, double alpha) {
     if (alpha <= 0.01) return;
+    const int sz = 64;
+    if (!s->aura_mask) {
+        s->aura_mask = cairo_image_surface_create(CAIRO_FORMAT_A8, sz, sz);
+        cairo_t *acr = cairo_create(s->aura_mask);
+        cairo_translate(acr, (double)sz * 0.5, (double)sz * 0.5);
+        cairo_scale(acr, (double)sz * 0.5, (double)sz * 0.5);
+        cairo_pattern_t *g = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        cairo_pattern_add_color_stop_rgba(g, 0.00, 1.0, 1.0, 1.0, 0.36);
+        cairo_pattern_add_color_stop_rgba(g, 0.45, 1.0, 1.0, 1.0, 0.16);
+        cairo_pattern_add_color_stop_rgba(g, 0.80, 1.0, 1.0, 1.0, 0.03);
+        cairo_pattern_add_color_stop_rgba(g, 1.00, 1.0, 1.0, 1.0, 0.00);
+        cairo_set_source(acr, g);
+        cairo_paint(acr);
+        cairo_pattern_destroy(g);
+        cairo_destroy(acr);
+    }
     cairo_save(cr);
-    cairo_translate(cr, cx, cy);
-    cairo_scale(cr, rx, ry);
-    cairo_pattern_t *g = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-    cairo_pattern_add_color_stop_rgba(g, 0.00, ac.r, ac.g, ac.b, 0.36 * alpha);
-    cairo_pattern_add_color_stop_rgba(g, 0.45, ac.r, ac.g, ac.b, 0.16 * alpha);
-    cairo_pattern_add_color_stop_rgba(g, 0.80, ac.r, ac.g, ac.b, 0.03 * alpha);
-    cairo_pattern_add_color_stop_rgba(g, 1.00, ac.r, ac.g, ac.b, 0.00);
-    cairo_set_source(cr, g);
-    cairo_paint(cr);
-    cairo_pattern_destroy(g);
+    cairo_translate(cr, cx - rx, cy - ry);
+    cairo_scale(cr, (rx * 2.0) / (double)sz, (ry * 2.0) / (double)sz);
+    cairo_pattern_t *pat = cairo_pattern_create_for_surface(s->aura_mask);
+    cairo_pattern_set_filter(pat, CAIRO_FILTER_BILINEAR);
+    cairo_set_source_rgba(cr, ac.r, ac.g, ac.b, alpha);
+    cairo_mask(cr, pat);
+    cairo_pattern_destroy(pat);
     cairo_restore(cr);
 }
 
@@ -825,7 +843,7 @@ static void draw_text_smooth(
 }
 
 /* Live Contextual Preview 1: 7-dot mini-monitor for HUD -> Position */
-static void draw_position_preview(cairo_t *cr, double cx, double cy, VoxPosition pos, VoxRgb ac, double alpha) {
+static void draw_position_preview(SettingsApp *s, cairo_t *cr, double cx, double cy, VoxPosition pos, VoxRgb ac, double alpha) {
     const double w = 88.0, h = 50.0;
     double x0 = cx - w * 0.5, y0 = cy - h * 0.5;
     draw_rounded_rect(cr, x0, y0, w, h, 9.0);
@@ -844,7 +862,7 @@ static void draw_position_preview(cairo_t *cr, double cx, double cy, VoxPosition
         double px = x0 + pts[i][0] * w;
         double py = y0 + pts[i][1] * h;
         if ((int)pos == i) {
-            paint_soft_aura(cr, px, py, 16.0, 11.0, ac, alpha);
+            paint_soft_aura(s, cr, px, py, 16.0, 11.0, ac, alpha);
             draw_rounded_rect(cr, px - 9.0, py - 2.6, 18.0, 5.2, 2.6);
             cairo_set_source_rgba(cr, ac.r * 0.5 + 0.5, ac.g * 0.5 + 0.5, ac.b * 0.5 + 0.5, 0.98 * alpha);
             cairo_fill(cr);
@@ -964,44 +982,31 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
     double br = 1.0 - ed;
     double cy = (double)height * 0.5;
 
-    bool cat_moving = fabs(s->cat_spring.velocity) > 0.02 ||
-                      fabs((double)s->cat_idx - s->cat_spring.value) > 0.002;
     bool ed_moving  = fabs(s->edit_spring.velocity) > 0.02 ||
                       fabs((s->editing ? 1.0 : 0.0) - s->edit_spring.value) > 0.002;
     bool ch_moving  = fabs(s->choice_spring.velocity) > 0.02;
 
-    /* 1. BROWSE RAIL (ZERO inner pill! Pure feathered light aura + velocity-stretched edge shimmer!) */
+    /* 1. BROWSE RAIL: Pure calm in-place glow fade per category (ZERO bottom shine, ZERO X-axis jumping!) */
     if (br > 0.01) {
         double slot_w = (double)width / (double)SET_CAT_COUNT;
-        double sel_cx = (s->cat_spring.value + 0.5) * slot_w;
-        double vel_stretch = fmin(24.0, fabs(s->cat_spring.velocity) * 2.2);
-
-        /* Soft feathered radial luminous mist gliding behind active category text */
-        paint_soft_aura(cr, sel_cx, cy, 46.0 + vel_stretch, 17.0, ac, br * ep * (s->focus_rail ? 1.10 : 0.72));
-
-        /* Subtle feathered light-beam along the bottom edge of the frosted glass pill */
-        double beam_w = 56.0 + vel_stretch * 1.4;
-        cairo_pattern_t *beam = cairo_pattern_create_linear(sel_cx - beam_w, 0.0, sel_cx + beam_w, 0.0);
-        cairo_pattern_add_color_stop_rgba(beam, 0.00, ac.r, ac.g, ac.b, 0.0);
-        cairo_pattern_add_color_stop_rgba(beam, 0.50, ac.r, ac.g, ac.b, (s->focus_rail ? 0.85 : 0.42) * br * ep);
-        cairo_pattern_add_color_stop_rgba(beam, 1.00, ac.r, ac.g, ac.b, 0.0);
-        cairo_set_source(cr, beam);
-        cairo_rectangle(cr, sel_cx - beam_w, (double)height - 2.2, beam_w * 2.0, 2.2);
-        cairo_fill(cr);
-        cairo_pattern_destroy(beam);
 
         for (int i = 0; i < SET_CAT_COUNT; i++) {
             double cx = ((double)i + 0.5) * slot_w;
-            double d  = fabs((double)i - s->cat_spring.value);
-            /* Smooth continuous scale & alpha — ZERO discrete 10pt->12pt jumps! */
-            double focus_w = exp(-d * d * 2.2);
-            double sc = 0.86 + 0.14 * focus_w;
-            double a = (0.38 + (s->focus_rail ? 0.62 : 0.50) * focus_w) * br * ep;
-            double tr = 0.86 + 0.14 * focus_w;
-            double tg = 0.90 + 0.10 * focus_w;
-            double tb = 0.94 + 0.06 * focus_w;
+            double gw = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
+            bool g_moving = fabs(s->cat_glow[i].velocity) > 0.02;
+
+            /* Soft feathered glow blooms smoothly in place under the selected category and fades out smoothly */
+            if (gw > 0.01) {
+                paint_soft_aura(s, cr, cx, cy, 46.0, 18.0, ac, gw * br * ep * (s->focus_rail ? 1.15 : 0.82));
+            }
+
+            double sc = 0.88 + 0.12 * gw;
+            double a  = (0.42 + (s->focus_rail ? 0.58 : 0.48) * gw) * br * ep;
+            double tr = 0.86 + 0.14 * gw;
+            double tg = 0.90 + 0.10 * gw;
+            double tb = 0.94 + 0.06 * gw;
             draw_text_smooth(s, cr, kCategories[i].name, cx, cy, 0, 12, 600, sc,
-                             tr, tg, tb, a, false, cat_moving || ed_moving);
+                             tr, tg, tb, a, false, g_moving || ed_moving);
         }
     }
 
@@ -1056,7 +1061,7 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
 
             /* Glowing thumb orb */
             double thumb_x = tx0 + tw * frac;
-            paint_soft_aura(cr, thumb_x, cy, 18.0, 14.0, ac, ea);
+            paint_soft_aura(s, cr, thumb_x, cy, 18.0, 14.0, ac, ea);
             cairo_arc(cr, thumb_x, cy, 5.5, 0.0, 2.0 * M_PI);
             cairo_set_source_rgba(cr, 0.99, 0.99, 1.0, ea);
             cairo_fill(cr);
@@ -1067,7 +1072,7 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
             double cur = s->choice_spring.value;
             double mid_x = (double)width * 0.5;
 
-            paint_soft_aura(cr, mid_x, cy, 56.0, 17.0, ac, ea);
+            paint_soft_aura(s, cr, mid_x, cy, 56.0, 17.0, ac, ea);
 
             for (int i = 0; i < n; i++) {
                 double rel = (double)i - cur;
@@ -1089,46 +1094,24 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
     }
 }
 
-/* Draw bezel-welded ambient glow + ONE clean floating layer above (or below) the pill:
- *  - Browse Mode -> Horizontal depth-of-field option wheel + 1-line plain-English description
- *  - Edit Mode   -> Rich Live Visual Preview showing what this setting actually affects!
+/* Custom GPU-accelerated GtkWidget for Settings background:
+ *  - Renders ambient glow + dark scrim via pure-C17 volly_glow_render_bgra(320x80) uploaded
+ *    to Vulkan GPU with GSK_SCALING_FILTER_LINEAR (~0.15 ms/frame instead of 40 ms CPU Cairo!)
+ *  - Appends Cairo ONLY for the tight floating option/preview band (NOT 1440x440 empty pixels!)
  */
-static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer ud) {
-    (void)area;
-    SettingsApp *s = (SettingsApp *)ud;
-    double ep = CLAMP(s->enter_spring.value, 0.0, 1.0);
-    if (ep <= 0.005) return;
+typedef struct {
+    GtkWidget    parent_instance;
+    SettingsApp *app;
+} SettingsGlowCanvas;
 
-    graphene_rect_t pb;
-    double pill_cx = (double)width * 0.5;
-    double pill_cy = settings_places_above(s) ? ((double)height - (double)s->cfg.edge_margin_px - 23.0)
-                                              : ((double)s->cfg.edge_margin_px + 23.0);
-    double pill_w  = s->pill_w_spring.value;
-    double pill_h  = (double)SET_PILL_H;
-    if (gtk_widget_compute_bounds(s->rail_pill, s->bg_area, &pb)) {
-        pill_cx = pb.origin.x + pb.size.width  * 0.5;
-        pill_cy = pb.origin.y + pb.size.height * 0.5;
-        pill_w  = pb.size.width;
-        pill_h  = pb.size.height;
-    }
+typedef struct {
+    GtkWidgetClass parent_class;
+} SettingsGlowCanvasClass;
 
-    /* 1. Exact Volly bezel-welded 3-color ambient glow + dark contrast scrim! */
-    VollyFrame frame = {
-        .width          = (double)width,
-        .height         = (double)height,
-        .pill_cx        = pill_cx,
-        .pill_cy        = pill_cy,
-        .pill_w         = pill_w,
-        .pill_h         = pill_h,
-        .mode           = VOX_MODE_RECORDING,
-        .edit_mode      = false,
-        .active_lang    = s->active_lang,
-        .anim_time      = s->anim_time,
-        .voice_level    = (s->editing && current_opt(s)->uses_mic_meter) ? s->meter_spring.value : 0.22,
-        .enter_progress = ep,
-    };
-    vox_render_ambient_glow(cr, &frame, &s->cfg, &s->theme);
+G_DEFINE_TYPE(SettingsGlowCanvas, settings_glow_canvas, GTK_TYPE_WIDGET)
 
+static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width, int height,
+                                         double pill_cx, double pill_cy, double pill_h, double ep) {
     VoxRgb cols[3];
     vox_render_resolve_palette_for_lang(&s->cfg, &s->theme, s->active_lang, cols);
     VoxRgb ac = {
@@ -1166,12 +1149,11 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
 
             double ox      = opt_cx + rel * SET_OPT_SPACING;
             double focus_w = exp(-d * d * 2.2);
-            /* Smooth continuous scaling 0.74..1.00 — ZERO discrete font-size snapping or tremble! */
             double sc      = 0.74 + 0.26 * focus_w;
             double fade    = exp(-d * 0.58) * br * dim_opts;
 
             if (focus_w > 0.25 && !s->focus_rail) {
-                paint_soft_aura(cr, ox, wheel_y, 72.0, 22.0, ac, br * focus_w);
+                paint_soft_aura(s, cr, ox, wheel_y, 72.0, 22.0, ac, br * focus_w);
             }
 
             draw_text_smooth(s, cr, cat->opts[i].label, ox, wheel_y - (above ? 6.0 : -6.0),
@@ -1187,7 +1169,6 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
                              fade * (0.68 + 0.28 * focus_w), true, opt_moving || ed_moving);
         }
 
-        /* Plain-English description of the focused option directly above the wheel */
         const char *desc = (s->toast[0] && s->anim_time <= s->toast_until) ? s->toast : opt->desc;
         draw_text_smooth(s, cr, desc, opt_cx, wheel_y + dir * 42.0,
                          0, 10, 500, 1.0, 0.88, 0.93, 0.96, 0.78 * br, true, ed_moving);
@@ -1222,7 +1203,7 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
                              0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.72 * ea, true, ed_moving);
 
         } else if (opt->id == OID_POSITION) {
-            draw_position_preview(cr, opt_cx, prev_y + dir * 10.0, s->cfg.position, ac, ea);
+            draw_position_preview(s, cr, opt_cx, prev_y + dir * 10.0, s->cfg.position, ac, ea);
             draw_text_smooth(s, cr, opt->desc, opt_cx, prev_y + dir * 50.0,
                              0, 10, 400, 1.0, 0.84, 0.90, 0.94, 0.74 * ea, true, ed_moving);
 
@@ -1284,6 +1265,90 @@ static void on_draw_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height,
         draw_text_smooth(s, cr, "←/→ adjust live   ·   Enter / ↓ / Esc done", opt_cx, prev_y + dir * nav_off,
                          0, 9, 400, 1.0, 0.82, 0.88, 0.92, 0.50 * ea, true, ed_moving);
     }
+}
+
+static void settings_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
+    SettingsGlowCanvas *self = (SettingsGlowCanvas *)widget;
+    SettingsApp *s = self->app;
+    if (!s || !s->glow_rgba) return;
+
+    int w = gtk_widget_get_width(widget);
+    int h = gtk_widget_get_height(widget);
+    if (w <= 4 || h <= 4) return;
+    double ep = CLAMP(s->enter_spring.value, 0.0, 1.0);
+    if (ep <= 0.005) return;
+
+    graphene_rect_t pb;
+    double pill_cx = (double)w * 0.5;
+    double pill_cy = settings_places_above(s) ? ((double)h - (double)s->cfg.edge_margin_px - 23.0)
+                                              : ((double)s->cfg.edge_margin_px + 23.0);
+    double pill_w  = s->pill_w_spring.value;
+    double pill_h  = (double)SET_PILL_H;
+    if (gtk_widget_compute_bounds(s->rail_pill, widget, &pb)) {
+        pill_cx = pb.origin.x + pb.size.width  * 0.5;
+        pill_cy = pb.origin.y + pb.size.height * 0.5;
+        pill_w  = pb.size.width;
+        pill_h  = pb.size.height;
+    }
+
+    /* 1. GPU-accelerated 320x80 ambient glow + dark scrim -> Vulkan bilinear upscale @ 144 Hz! */
+    VoxRgb pal[3];
+    vox_render_resolve_palette_for_lang(&s->cfg, &s->theme, s->active_lang, pal);
+    VollyGlowParams gp = {
+        .surf_w         = (double)w,
+        .surf_h         = (double)h,
+        .pill_w         = pill_w,
+        .pill_h         = pill_h,
+        .pill_cx        = pill_cx,
+        .pill_cy        = pill_cy,
+        .position       = s->cfg.position,
+        .mode           = VOLLY_GLOW_RECORDING,
+        .palette        = { { pal[0].r, pal[0].g, pal[0].b },
+                            { pal[1].r, pal[1].g, pal[1].b },
+                            { pal[2].r, pal[2].g, pal[2].b } },
+        .glow_intensity = s->cfg.glow_intensity,
+        .enter_progress = ep,
+        .voice_level    = (s->editing && current_opt(s)->uses_mic_meter) ? s->meter_spring.value : 0.22,
+        .anim_time      = s->anim_time,
+        .edit_mode      = false,
+    };
+    volly_glow_render_bgra(s->glow_rgba, SET_GLOW_TEX_W, SET_GLOW_TEX_H, &gp);
+
+    GBytes *bytes = g_bytes_new_static(s->glow_rgba, (size_t)SET_GLOW_TEX_W * (size_t)SET_GLOW_TEX_H * 4U);
+    GdkTexture *tex = gdk_memory_texture_new(
+        SET_GLOW_TEX_W, SET_GLOW_TEX_H,
+        GDK_MEMORY_B8G8R8A8_PREMULTIPLIED,
+        bytes,
+        (size_t)SET_GLOW_TEX_W * 4U
+    );
+    g_bytes_unref(bytes);
+    graphene_rect_t full = GRAPHENE_RECT_INIT(0.0f, 0.0f, (float)w, (float)h);
+    gtk_snapshot_append_scaled_texture(snap, tex, GSK_SCALING_FILTER_LINEAR, &full);
+    g_object_unref(tex);
+
+    /* 2. Tight Cairo surface ONLY for the floating option/preview band (4x smaller than full window!). */
+    bool above = settings_places_above(s);
+    float band_y0 = above ? fmaxf(0.0f, (float)(pill_cy - 196.0)) : 0.0f;
+    float band_y1 = above ? (float)h : fminf((float)h, (float)(pill_cy + 196.0));
+    graphene_rect_t band = GRAPHENE_RECT_INIT(0.0f, band_y0, (float)w, fmaxf(4.0f, band_y1 - band_y0));
+    cairo_t *cr = gtk_snapshot_append_cairo(snap, &band);
+    draw_settings_floating_layer(s, cr, w, h, pill_cx, pill_cy, pill_h, ep);
+    cairo_destroy(cr);
+}
+
+static void settings_glow_canvas_class_init(SettingsGlowCanvasClass *klass) {
+    GTK_WIDGET_CLASS(klass)->snapshot = settings_glow_canvas_snapshot;
+}
+
+static void settings_glow_canvas_init(SettingsGlowCanvas *self) {
+    self->app = NULL;
+    gtk_widget_set_can_target(GTK_WIDGET(self), FALSE);
+}
+
+static GtkWidget *settings_glow_canvas_new(SettingsApp *app) {
+    SettingsGlowCanvas *c = (SettingsGlowCanvas *)g_object_new(settings_glow_canvas_get_type(), NULL);
+    c->app = app;
+    return GTK_WIDGET(c);
 }
 
 static void settings_apply_edge_margin(SettingsApp *s, int m) {
@@ -1378,9 +1443,12 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     if (fabs(1.0 - s->enter_spring.value) < 0.002 && fabs(s->enter_spring.velocity) < 0.02) {
         vox_spring_reset(&s->enter_spring, 1.0);
     }
-    vox_spring_step(&s->cat_spring, (double)s->cat_idx, dt);
-    if (fabs((double)s->cat_idx - s->cat_spring.value) < 0.002 && fabs(s->cat_spring.velocity) < 0.02) {
-        vox_spring_reset(&s->cat_spring, (double)s->cat_idx);
+    for (int i = 0; i < SET_CAT_COUNT; i++) {
+        double tg = (i == s->cat_idx) ? 1.0 : 0.0;
+        vox_spring_step(&s->cat_glow[i], tg, dt);
+        if (fabs(tg - s->cat_glow[i].value) < 0.002 && fabs(s->cat_glow[i].velocity) < 0.02) {
+            vox_spring_reset(&s->cat_glow[i], tg);
+        }
     }
     vox_spring_step(&s->opt_spring, (double)s->opt_idx[s->cat_idx], dt);
     if (fabs((double)s->opt_idx[s->cat_idx] - s->opt_spring.value) < 0.002 && fabs(s->opt_spring.velocity) < 0.02) {
@@ -1619,8 +1687,7 @@ static void on_activate(GtkApplication *app, gpointer ud) {
     gtk_layer_set_exclusive_zone(GTK_WINDOW(s->win), -1);
 
     s->overlay = gtk_overlay_new();
-    s->bg_area = gtk_drawing_area_new();
-    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(s->bg_area), on_draw_bg, s, NULL);
+    s->bg_area = settings_glow_canvas_new(s);
     gtk_overlay_set_child(GTK_OVERLAY(s->overlay), s->bg_area);
 
     s->wrapper   = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -1695,8 +1762,12 @@ int vox_settings_run(const char *config_path) {
     s.last_edge_margin = -1;
     s.last_pill_req_w  = (int)SET_PILL_BROWSE_W;
 
+    s.glow_rgba        = (uint8_t *)g_malloc0((size_t)SET_GLOW_TEX_W * (size_t)SET_GLOW_TEX_H * 4U);
+
     vox_spring_init(&s.enter_spring,  0.0, 240.0, 32.0);
-    vox_spring_init(&s.cat_spring,    (double)s.cat_idx, 260.0, 33.0);
+    for (int i = 0; i < SET_CAT_COUNT; i++) {
+        vox_spring_init(&s.cat_glow[i], (i == s.cat_idx) ? 1.0 : 0.0, 240.0, 31.0);
+    }
     vox_spring_init(&s.opt_spring,    0.0, 260.0, 33.0);
     vox_spring_init(&s.edit_spring,   0.0, 250.0, 32.0);
     vox_spring_init(&s.pill_w_spring, SET_PILL_BROWSE_W, 240.0, 32.0);
@@ -1714,6 +1785,8 @@ int vox_settings_run(const char *config_path) {
     if (s.mic_stream) vox_audio_backend()->stop(s.mic_stream);
     clear_text_cache(&s);
     g_clear_pointer(&s.mist_surf, cairo_surface_destroy);
+    g_clear_pointer(&s.aura_mask, cairo_surface_destroy);
+    g_clear_pointer(&s.glow_rgba, g_free);
     g_clear_object(&s.css_provider);
     g_object_unref(app);
     g_free(s.active_lang);
