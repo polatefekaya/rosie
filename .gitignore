@@ -1,6 +1,10 @@
 # Build artifacts
 build/
-volly
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+/volly
 *.o
 *.d
 
