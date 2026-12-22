@@ -669,12 +669,29 @@ static void picker_rebuild_filtered(PickerApp *p, const char *query) {
     gtk_widget_queue_draw(p->glow_area);
 }
 
+static void picker_teardown_window(PickerApp *p) {
+    if (p->tick_id && p->win) {
+        gtk_widget_remove_tick_callback(p->win, p->tick_id);
+        p->tick_id = 0;
+    }
+    if (p->win) {
+        /* Release Wayland EXCLUSIVE keyboard grab & destroy layer surface BEFORE returning
+         * so Hyprland immediately restores keyboard focus to the user's app before wtype pastes!
+         */
+        gtk_layer_set_keyboard_mode(GTK_WINDOW(p->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+        gtk_widget_set_visible(p->win, FALSE);
+        gtk_window_destroy(GTK_WINDOW(p->win));
+        p->win = NULL;
+    }
+}
+
 static void picker_confirm_index(PickerApp *p, int idx, bool copy_only) {
     if (idx < 0 || (guint)idx >= p->filtered->len) return;
     PickerItem *it = (PickerItem *)g_ptr_array_index(p->filtered, (guint)idx);
     g_free(p->selected_text);
     p->selected_text = g_strdup(it->entry->text);
     p->copy_only     = copy_only;
+    picker_teardown_window(p);
     g_application_quit(G_APPLICATION(p->app));
 }
 
@@ -708,6 +725,7 @@ static gboolean on_key_pressed(
     bool shift_held = (state & GDK_SHIFT_MASK)   != 0;
 
     if (keyval == GDK_KEY_Escape) {
+        picker_teardown_window(p);
         g_application_quit(G_APPLICATION(p->app));
         return TRUE;
     }
@@ -1133,10 +1151,9 @@ char *vox_picker_select(
     g_signal_connect(p.app, "activate", G_CALLBACK(on_picker_activate), &p);
     g_application_run(G_APPLICATION(p.app), 0, NULL);
 
-    if (p.tick_id && p.win) {
-        gtk_widget_remove_tick_callback(p.win, p.tick_id);
-        p.tick_id = 0;
-    }
+    picker_teardown_window(&p);
+    GdkDisplay *disp = gdk_display_get_default();
+    if (disp) gdk_display_sync(disp);
     g_clear_pointer(&p.filtered, g_ptr_array_unref);
     g_clear_pointer(&p.active_lang, g_free);
     g_clear_pointer(&p.active_query, g_free);

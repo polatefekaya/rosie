@@ -356,9 +356,12 @@ static int run_history_picker(const VoxConfig *cfg, const GPtrArray *entries, bo
         return 0;
     }
 
-    /* Brief settle so the picker window closes and previous app regains focus before paste. */
-    g_usleep(60000);
-    if (!vox_deliver_paste_wayland(picked, false, false)) {
+    /* Brief settle so Hyprland restores focus after layer-shell ungrab before wtype pastes. */
+    g_usleep(120000);
+    vox_compositor_set_submap("voxtype_suppress");
+    bool pasted = vox_deliver_paste_wayland(picked, cfg->asr_restore_clipboard, false);
+    vox_compositor_reset_submap();
+    if (!pasted) {
         fprintf(stderr, "volly: wl-copy/wtype paste failed.\n");
         return 1;
     }
