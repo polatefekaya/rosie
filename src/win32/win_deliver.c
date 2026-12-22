@@ -169,6 +169,15 @@ static DWORD WINAPI restore_clip_thread(LPVOID arg) {
     return 0;
 }
 
+bool volly_win_copy_text(const char *utf8_text) {
+    if (!utf8_text || !*utf8_text) return false;
+    wchar_t *wtext = utf8_to_wide(utf8_text);
+    if (!wtext) return false;
+    bool ok = write_clipboard_wide(wtext);
+    free(wtext);
+    return ok;
+}
+
 bool volly_win_paste_text(const char *utf8_text, bool restore_clipboard, bool auto_submit) {
     if (!utf8_text || !*utf8_text) return false;
 

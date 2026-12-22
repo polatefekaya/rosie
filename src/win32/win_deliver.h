@@ -12,6 +12,9 @@ extern "C" {
 /* Classify the currently focused Windows app into "code", "terminal", "chat", or "prose". */
 const char *volly_win_active_app_profile(void);
 
+/* Copy UTF-8 text to the Windows clipboard without pasting (e.g., Shift+Enter / Ctrl+C in History Picker). */
+bool volly_win_copy_text(const char *utf8_text);
+
 /* Paste UTF-8 text into the active window via clipboard + Ctrl+V (or Ctrl+Shift+V in terminals),
  * optionally pressing Enter (`auto_submit`) and restoring the user's previous clipboard contents.
  */

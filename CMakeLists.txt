@@ -42,6 +42,7 @@ if(WIN32)
         src/win32/win_game_guard.c
         src/win32/win_tray.c
         src/win32/win_hud.c
+        src/win32/win_picker.c
         src/win32/win_main.c
     )
 

@@ -84,12 +84,12 @@ static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wParam, LPARAM lPar
         return 1; /* swallow chord trigger key */
     }
 
-    /* Ctrl + Alt + E -> Voice Edit. */
-    if (is_down && vk == 'E') {
+    /* Ctrl + Alt + E -> Voice Edit; Ctrl + Alt + H -> History Picker. */
+    if (is_down && (vk == 'E' || vk == 'H')) {
         bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
         if (ctrl && alt) {
-            post_action(VOLLY_HK_VOICE_EDIT);
+            post_action((vk == 'H') ? VOLLY_HK_HISTORY_PICK : VOLLY_HK_VOICE_EDIT);
             return 1;
         }
     }
