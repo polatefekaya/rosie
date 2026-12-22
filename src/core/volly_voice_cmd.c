@@ -304,7 +304,7 @@ VollyVoiceCmdResult volly_voice_cmd_match(const VollyConfig *cfg, const char *te
 
     /* 4. Exact standalone send commands ("Hey Volly -> Send it" / "Send it. Send it." / "Gönder") */
     static const char *const kStandaloneSend[] = {
-        "send it", "send that", "send message", "volly send",
+        "send it", "sented", "send that", "send message", "volly send",
         "gönder", "gönder bunu", "mesajı gönder",
     };
     for (size_t i = 0; i < VOLLY_ARRAY_LEN(kStandaloneSend); i++) {
@@ -337,7 +337,7 @@ VollyVoiceCmdResult volly_voice_cmd_match(const VollyConfig *cfg, const char *te
     /* 5. Optional trailing send cues ("... send it" / "... send it. send it." / "... gönder bunu") */
     if (cfg->commands_trailing_send) {
         static const char *const kTrailingSend[] = {
-            "volly send", "send it", "send that", "gönder bunu", "mesajı gönder",
+            "volly send", "send it", "sented", "send that", "gönder bunu", "mesajı gönder",
         };
         char *cur = NULL;
         bool matched_any = false;

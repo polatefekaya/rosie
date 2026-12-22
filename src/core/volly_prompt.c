@@ -160,6 +160,13 @@ char *volly_llm_build_audio_dictation_prompt(
     }
 
     append_volly_vocab_hint(&s, cfg);
+    if (cfg && cfg->commands_enabled && cfg->commands_trailing_send) {
+        volly_str_append(
+            &s,
+            "If the speaker ends their dictation with the voice command 'send it' (or 'gönder bunu'), "
+            "transcribe it clearly as 'send it' (never 'sented'). "
+        );
+    }
     volly_str_append(
         &s,
         "Output ONLY the final text with no quotes, markdown, or commentary. "

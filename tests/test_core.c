@@ -178,6 +178,11 @@ static bool test_core_hallucination_and_voice_cmds(void) {
     ASSERT_STR_EQ(r1b.stripped_text, "What about live preview?");
     volly_voice_cmd_clear(&r1b);
 
+    VollyVoiceCmdResult r1c = volly_voice_cmd_match(&cfg, "We should start with Windows.sented");
+    ASSERT_EQ_INT(r1c.kind, VOLLY_VCMD_SEND_TRAILING);
+    ASSERT_STR_EQ(r1c.stripped_text, "We should start with Windows.");
+    volly_voice_cmd_clear(&r1c);
+
     /* Standalone send cue (including repeated "Send it. Send it." & spoken filler / Whisper phantom!) */
     VollyVoiceCmdResult r2 = volly_voice_cmd_match(&cfg, "Send it.");
     ASSERT_EQ_INT(r2.kind, VOLLY_VCMD_SEND_ONLY);
