@@ -149,5 +149,5 @@ if ($AutoStart) {
 }
 
 Write-Host "`nVolly installed! Launch from Start Menu or run: $InstallDir\volly.exe" -ForegroundColor Cyan
-Write-Host "Shortcuts: Right Ctrl + Right Alt (Record) | Enter (Submit) | Esc (Cancel) | RCtrl+RAlt+RShift (EN/TR)"
-Write-Host "Tip: Right-click the Volly tray icon to pick your microphone or toggle Game Mode.`n"
+Write-Host "Shortcuts: RCtrl+RAlt (Record) | Enter (Submit) | Esc (Cancel) | RCtrl+RAlt+RShift (EN/TR) | Ctrl+Alt+H (History) | Ctrl+Alt+, (Quick Settings)"
+Write-Host "Tip: Right-click the Volly tray icon to pick your microphone, open Quick Settings, or toggle Game Mode.`n"

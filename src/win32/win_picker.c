@@ -330,8 +330,9 @@ static void draw_frosted_search_pill(WinPicker *p, float x0, float y0, float rw,
     float cx = x0 + rw * 0.5f, cy = y0 + rh * 0.5f;
     float hx = rw * 0.5f - radius, hy = 0.0f;
 
-    /* Ultra-soft wide Gaussian shadow (zero hard ring). */
-    const float sh_oy = 7.0f, sh_max = 42.0f, inv_2s2 = 1.0f / (2.0f * 16.5f * 16.5f);
+    /* True Gaussian-convolved elevation shadow via erfc(d / (sigma*sqrt(2))) (zero hard silhouette!). */
+    const float sh_oy = 8.0f, sh_max = 52.0f;
+    const double inv_s2 = 1.0 / (16.5 * 1.41421356237);
     int sx0 = (int)floorf(x0 - sh_max); if (sx0 < 0) sx0 = 0;
     int sy0 = (int)floorf(y0 + sh_oy - sh_max); if (sy0 < 0) sy0 = 0;
     int sx1 = (int)ceilf(x0 + rw + sh_max); if (sx1 > p->surf_w) sx1 = p->surf_w;
@@ -343,10 +344,9 @@ static void draw_frosted_search_pill(WinPicker *p, float x0, float y0, float rw,
             if (dp <= -0.5f) continue;
             float d = sdf_rrect((float)x + 0.5f, (float)y + 0.5f, cx, cy + sh_oy, hx, hy, radius);
             if (d > sh_max) continue;
-            float cd = (d < 0.0f) ? 0.0f : d;
             float out_fade = (dp < 0.5f) ? (dp + 0.5f) : 1.0f;
-            float a = expf(-(cd * cd) * inv_2s2) * out_fade * 0.28f * alpha;
-            if (a > 0.002f) blend_premul(row + (size_t)x * 4U, 0, 0, 0, (uint8_t)(a * 255.0f + 0.5f));
+            double a = 0.42 * 0.5 * erfc((double)d * inv_s2) * (double)out_fade * (double)alpha;
+            if (a > 0.002) blend_premul(row + (size_t)x * 4U, 0, 0, 0, (uint8_t)(a * 255.0 + 0.5));
         }
     }
 

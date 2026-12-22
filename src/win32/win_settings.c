@@ -1352,7 +1352,7 @@ static void paint_soft_aura(
     }
 }
 
-/* Exact Linux smoked-obsidian frosted glass pill + whisper-soft diffused Gaussian shadow! */
+/* Exact Linux smoked-obsidian frosted glass pill + true erfc Gaussian drop shadow (matches CSS blur)! */
 static void draw_frosted_pill(WinSettings *s, double x0, double y0, double w, double h, double alpha) {
     if (alpha <= 0.01) return;
     float cx = (float)(x0 + w * 0.5);
@@ -1361,10 +1361,13 @@ static void draw_frosted_pill(WinSettings *s, double x0, double y0, double w, do
     float hx = (float)(w * 0.5) - r;
     float hy = 0.0f;
 
-    int ix0 = iclamp((int)floor(x0 - 38.0), 0, s->surf_w);
-    int iy0 = iclamp((int)floor(y0 - 28.0), 0, s->surf_h);
-    int ix1 = iclamp((int)ceil(x0 + w + 38.0), 0, s->surf_w);
-    int iy1 = iclamp((int)ceil(y0 + h + 46.0), 0, s->surf_h);
+    /* Generous bounding box so the wide feathered Gaussian tail never clips */
+    int ix0 = iclamp((int)floor(x0 - 54.0), 0, s->surf_w);
+    int iy0 = iclamp((int)floor(y0 - 44.0), 0, s->surf_h);
+    int ix1 = iclamp((int)ceil(x0 + w + 54.0), 0, s->surf_w);
+    int iy1 = iclamp((int)ceil(y0 + h + 62.0), 0, s->surf_h);
+
+    const double inv_s2 = 1.0 / (16.5 * 1.41421356237); /* sigma=16.5px -> smooth CSS 28-32px blur feather! */
 
     for (int y = iy0; y < iy1; y++) {
         uint8_t *row = s->pixels + (size_t)y * (size_t)s->surf_w * 4U;
@@ -1372,13 +1375,14 @@ static void draw_frosted_pill(WinSettings *s, double x0, double y0, double w, do
         for (int x = ix0; x < ix1; x++) {
             float fx = (float)x + 0.5f, fy = (float)y + 0.5f;
 
-            /* 1. Wide soft diffused drop shadow (matches CSS 0 10px 28px rgba(0,0,0,0.44), zero hard edge!) */
+            /* 1. True Gaussian-convolved pill shadow via erfc(ds / (sigma*sqrt(2))):
+             *    fades smoothly across ds=0 with ZERO hard inner silhouette or "bigger pill" edge!
+             */
             float dp = sdf_rrect(fx, fy, cx, cy, hx, hy, r);
-            float ds = sdf_rrect(fx, fy - 10.0f, cx, cy, hx, hy, r);
-            if (dp > -0.5f && ds < 42.0f) {
-                float dpos = ds > 0.0f ? ds : 0.0f;
-                double sa  = 0.38 * exp(-(double)(dpos * dpos) / (2.0 * 14.5 * 14.5)) * alpha;
-                blend_rgba_f(row + x * 4, 0.0, 0.0, 0.0, sa);
+            float ds = sdf_rrect(fx, fy - 8.0f, cx, cy, hx, hy, r);
+            if (dp > -0.5f && ds < 48.0f) {
+                double sa = 0.42 * 0.5 * erfc((double)ds * inv_s2) * alpha;
+                if (sa > 0.002) blend_rgba_f(row + x * 4, 0.0, 0.0, 0.0, sa);
             }
 
             /* 2. Frosted smoked-obsidian glass body (deep smoked obsidian + subtle glass sheen) */
