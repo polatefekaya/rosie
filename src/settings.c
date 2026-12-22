@@ -244,6 +244,7 @@ typedef struct {
      */
     bool             focus_rail;
     bool             editing;
+    bool             closing;
     int              cat_idx;
     int              prev_cat_idx;
     double           prev_opt_val;
@@ -1160,6 +1161,19 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
             cairo_set_source_rgba(cr, 0.99, 0.99, 1.0, ea);
             cairo_fill(cr);
 
+        } else if (opt->id == OID_POSITION) {
+            /* Spatial 2D Position editor: show crisp active anchor + subtle directional arrows inside pill */
+            const char *pname = kPosLabels[CLAMP((int)s->cfg.position, 0, 6)];
+            double mid_x = (double)width * 0.5;
+            cairo_save(cr);
+            draw_rounded_rect(cr, 0.0, 0.0, (double)width, (double)height, (double)height * 0.5);
+            cairo_clip(cr);
+            paint_soft_aura(s, cr, mid_x, (double)height + 2.0, 56.0, 26.0, cols[0], ea * 0.90);
+            paint_soft_aura(s, cr, mid_x, (double)height + 2.0, 32.0, 15.0, ac,      ea * 1.00);
+            cairo_restore(cr);
+            draw_text_smooth(s, cr, pname, mid_x, cy, 0, 12, 700, 1.0,
+                             0.98, 0.99, 1.0, ea, false, ed_moving);
+
         } else {
             /* Choices & Booleans gliding horizontally inside the morphed frosted pill! */
             int n = opt_choice_count(opt->id);
@@ -1520,6 +1534,8 @@ static void settings_apply_position(SettingsApp *s) {
     s->last_edge_margin = -1;
 }
 
+static void settings_finish_close(SettingsApp *s);
+
 static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) {
     (void)w;
     SettingsApp *s = (SettingsApp *)ud;
@@ -1531,13 +1547,22 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     const SettingOpt *opt = current_opt(s);
     double target_pw = SET_PILL_BROWSE_W;
     if (s->editing) {
-        target_pw = (opt->kind == OPT_SLIDER) ? SET_PILL_SLIDER_W : SET_PILL_CHOICE_W;
+        if (opt->id == OID_POSITION)      target_pw = 248.0;
+        else if (opt->kind == OPT_SLIDER) target_pw = SET_PILL_SLIDER_W;
+        else                              target_pw = SET_PILL_CHOICE_W;
     }
 
-    vox_spring_step(&s->enter_spring,  1.0, dt);
-    if (fabs(1.0 - s->enter_spring.value) < 0.002 && fabs(s->enter_spring.velocity) < 0.02) {
-        vox_spring_reset(&s->enter_spring, 1.0);
+    double target_ep = s->closing ? 0.0 : 1.0;
+    vox_spring_step(&s->enter_spring, target_ep, dt);
+    if (fabs(target_ep - s->enter_spring.value) < 0.002 && fabs(s->enter_spring.velocity) < 0.02) {
+        vox_spring_reset(&s->enter_spring, target_ep);
     }
+
+    if (s->closing && s->enter_spring.value <= 0.008) {
+        settings_finish_close(s);
+        return G_SOURCE_REMOVE;
+    }
+
     for (int i = 0; i < SET_CAT_COUNT; i++) {
         double tg = (i == s->cat_idx) ? 1.0 : 0.0;
         vox_spring_step(&s->cat_glow[i], tg, dt);
@@ -1583,15 +1608,17 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         vox_spring_step(&s->meter_spring, 0.0, dt);
     }
 
-    /* Even-pixel pill morphing keeps centered pill razor-sharp with zero 1px wobble! */
     int req_w = (((int)lrint(s->pill_w_spring.value)) / 2) * 2;
-    if (req_w < 300) req_w = 300;
+    if (req_w < 220) req_w = 220;
     if (req_w != s->last_pill_req_w) {
         s->last_pill_req_w = req_w;
         gtk_widget_set_size_request(s->rail_pill, req_w, SET_PILL_H);
     }
 
-    int em = (int)lrint((double)s->cfg.edge_margin_px - 18.0 * (1.0 - CLAMP(s->enter_spring.value, 0.0, 1.0)));
+    double ep = CLAMP(s->enter_spring.value, 0.0, 1.0);
+    gtk_widget_set_opacity(s->rail_pill, ep);
+
+    int em = (int)lrint((double)s->cfg.edge_margin_px - 20.0 * (1.0 - ep));
     settings_apply_edge_margin(s, MAX(4, em));
 
     gtk_widget_queue_draw(s->bg_area);
@@ -1599,7 +1626,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     return G_SOURCE_CONTINUE;
 }
 
-static void settings_close(SettingsApp *s) {
+static void settings_finish_close(SettingsApp *s) {
     s->editing = false;
     sync_mic_meter(s);
     if (s->tick_id && s->win) {
@@ -1617,6 +1644,51 @@ static void settings_close(SettingsApp *s) {
     g_application_quit(G_APPLICATION(s->app));
 }
 
+static void settings_close(SettingsApp *s) {
+    if (s->closing) return;
+    s->closing = true;
+    s->editing = false;
+    sync_mic_meter(s);
+    if (s->win) {
+        /* Release keyboard grab immediately while the closing animation glides smoothly out! */
+        gtk_layer_set_keyboard_mode(GTK_WINDOW(s->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+    }
+}
+
+/* Spatial 2D position movement with hard edges (ZERO wrapping / ZERO looping!):
+ *   dx = -1 (Left) / +1 (Right), dy = -1 (Up) / +1 (Down)
+ */
+static void settings_move_position_2d(SettingsApp *s, int dx, int dy) {
+    VoxPosition cur = s->cfg.position;
+    VoxPosition nxt = cur;
+
+    if (dx < 0) {
+        if      (cur == VOX_POS_BOTTOM_RIGHT)  nxt = VOX_POS_BOTTOM_CENTER;
+        else if (cur == VOX_POS_BOTTOM_CENTER) nxt = VOX_POS_BOTTOM_LEFT;
+        else if (cur == VOX_POS_TOP_RIGHT)     nxt = VOX_POS_TOP_CENTER;
+        else if (cur == VOX_POS_TOP_CENTER)    nxt = VOX_POS_TOP_LEFT;
+    } else if (dx > 0) {
+        if      (cur == VOX_POS_BOTTOM_LEFT)   nxt = VOX_POS_BOTTOM_CENTER;
+        else if (cur == VOX_POS_BOTTOM_CENTER) nxt = VOX_POS_BOTTOM_RIGHT;
+        else if (cur == VOX_POS_TOP_LEFT)      nxt = VOX_POS_TOP_CENTER;
+        else if (cur == VOX_POS_TOP_CENTER)    nxt = VOX_POS_TOP_RIGHT;
+    } else if (dy < 0) {
+        if      (cur == VOX_POS_BOTTOM_LEFT)   nxt = VOX_POS_TOP_LEFT;
+        else if (cur == VOX_POS_BOTTOM_RIGHT)  nxt = VOX_POS_TOP_RIGHT;
+        else if (cur == VOX_POS_BOTTOM_CENTER) nxt = VOX_POS_CENTER;
+        else if (cur == VOX_POS_CENTER)        nxt = VOX_POS_TOP_CENTER;
+    } else if (dy > 0) {
+        if      (cur == VOX_POS_TOP_LEFT)      nxt = VOX_POS_BOTTOM_LEFT;
+        else if (cur == VOX_POS_TOP_RIGHT)     nxt = VOX_POS_BOTTOM_RIGHT;
+        else if (cur == VOX_POS_TOP_CENTER)    nxt = VOX_POS_CENTER;
+        else if (cur == VOX_POS_CENTER)        nxt = VOX_POS_BOTTOM_CENTER;
+    }
+
+    if (nxt != cur) {
+        settings_save_and_apply(s, current_opt(s), (double)nxt);
+    }
+}
+
 static void settings_switch_category(SettingsApp *s, int next_idx, int dir) {
     if (next_idx == s->cat_idx) return;
     s->prev_cat_idx = s->cat_idx;
@@ -1632,6 +1704,9 @@ static gboolean on_key_pressed(
 ) {
     (void)ctrl; (void)keycode;
     SettingsApp *s = (SettingsApp *)ud;
+    if (s->closing) return TRUE;
+
+    bool editing_pos = (s->editing && current_opt(s)->id == OID_POSITION);
 
     if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
         int dir = (keyval == GDK_KEY_ISO_Left_Tab || (state & GDK_SHIFT_MASK)) ? -1 : +1;
@@ -1653,7 +1728,9 @@ static gboolean on_key_pressed(
     }
 
     if (keyval == GDK_KEY_Left || keyval == GDK_KEY_h) {
-        if (s->editing) {
+        if (editing_pos) {
+            settings_move_position_2d(s, -1, 0);
+        } else if (s->editing) {
             settings_step_value(s, -1);
         } else if (s->focus_rail) {
             settings_switch_category(s, (s->cat_idx - 1 + SET_CAT_COUNT) % SET_CAT_COUNT, -1);
@@ -1665,7 +1742,9 @@ static gboolean on_key_pressed(
     }
 
     if (keyval == GDK_KEY_Right || keyval == GDK_KEY_l) {
-        if (s->editing) {
+        if (editing_pos) {
+            settings_move_position_2d(s, +1, 0);
+        } else if (s->editing) {
             settings_step_value(s, +1);
         } else if (s->focus_rail) {
             settings_switch_category(s, (s->cat_idx + 1) % SET_CAT_COUNT, +1);
@@ -1676,8 +1755,24 @@ static gboolean on_key_pressed(
         return TRUE;
     }
 
-    if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k ||
-        keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
+    if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k) {
+        if (editing_pos) {
+            settings_move_position_2d(s, 0, -1);
+            return TRUE;
+        }
+        if (s->editing) return TRUE;
+        if (s->focus_rail) {
+            s->focus_rail = false;
+            return TRUE;
+        }
+        const SettingOpt *opt = current_opt(s);
+        s->editing = true;
+        vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
+        sync_mic_meter(s);
+        return TRUE;
+    }
+
+    if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
         if (s->editing) {
             if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
                 s->editing = false;
@@ -1690,7 +1785,7 @@ static gboolean on_key_pressed(
             return TRUE;
         }
         const SettingOpt *opt = current_opt(s);
-        if (opt->kind == OPT_BOOL && (keyval == GDK_KEY_Return || keyval == GDK_KEY_space)) {
+        if (opt->kind == OPT_BOOL) {
             settings_step_value(s, +1);
         } else {
             s->editing = true;
@@ -1701,6 +1796,10 @@ static gboolean on_key_pressed(
     }
 
     if (keyval == GDK_KEY_Down || keyval == GDK_KEY_j) {
+        if (editing_pos) {
+            settings_move_position_2d(s, 0, +1);
+            return TRUE;
+        }
         if (s->editing) {
             s->editing = false;
             sync_mic_meter(s);
