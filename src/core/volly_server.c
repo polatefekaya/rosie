@@ -782,11 +782,21 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
 
         atomic_bool dummy_cancel = false;
         char *chunk_raw = NULL;
+        char *chunk_clean = NULL;
+        double polish_ms = 0.0;
         if (j->pcm && j->pcm_len > 0 && volly_pipeline_has_speech(j->pcm, j->pcm_len, 16000, &cfg)) {
             chunk_raw = run_transcribe(
                 srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile,
                 prev_ctx[0] ? prev_ctx : NULL, false, 384, &dummy_cancel, NULL, NULL
             );
+            if (chunk_raw && *chunk_raw) {
+                int64_t pt0 = volly_time_monotonic_us();
+                const VollyPipelineLlmOps *llm_ops = srv->hooks.llm_ops ? srv->hooks.llm_ops
+                                                                        : volly_pipeline_gemma_llm_ops();
+                chunk_clean = volly_pipeline_polish_chunk(&cfg, chunk_raw, j->app_profile, llm_ops, NULL, NULL);
+                polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
+            }
+            free(chunk_raw);
         }
 
         volly_mutex_lock(&srv->mu);
@@ -794,10 +804,10 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
             ServerClient *c = &srv->clients[i];
             if (c->in_use && c->conn_id == j->conn_id) {
                 if (c->sess.bg_owner_seq == j->session_seq) {
-                    if (chunk_raw && *chunk_raw) {
+                    if (chunk_clean && *chunk_clean) {
                         char *joined = (c->sess.committed_text && *c->sess.committed_text)
-                            ? volly_join_transcript_chunks(c->sess.committed_text, chunk_raw)
-                            : volly_strdup(chunk_raw);
+                            ? volly_join_transcript_chunks(c->sess.committed_text, chunk_clean)
+                            : volly_strdup(chunk_clean);
                         if (joined) {
                             free(c->sess.committed_text);
                             c->sess.committed_text = joined;
@@ -815,12 +825,12 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
 
         if (!srv->hooks.transcribe_audio) {
             double bg_ms = (double)(volly_time_monotonic_us() - bg_t0) / 1000.0;
-            fprintf(stderr, "volly: net bg chunk [%s] done in %.0f ms (chunk=%.1fs, committed=%.1fs)\n",
+            fprintf(stderr, "volly: net bg chunk [%s] done in %.0f ms (polish=%.0f ms, chunk=%.1fs, committed=%.1fs)\n",
                     j->chunk_reason ? j->chunk_reason : "pause",
-                    bg_ms, (double)j->pcm_len / 16000.0, (double)j->chunk_end / 16000.0);
+                    bg_ms, polish_ms, (double)j->pcm_len / 16000.0, (double)j->chunk_end / 16000.0);
             fflush(stderr);
         }
-        free(chunk_raw);
+        free(chunk_clean);
         volly_config_clear(&cfg);
         return;
     }
@@ -900,12 +910,30 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
         }
     }
 
+    const VollyPipelineLlmOps *llm = srv->hooks.llm_ops ? srv->hooks.llm_ops
+                                                        : volly_pipeline_gemma_llm_ops();
+    bool has_bg_prefix = (bg_prefix != NULL && *bg_prefix != '\0');
+
+    /* If background chunks already ran, they were already polished! Polish ONLY the final short tail. */
+    if (has_bg_prefix && raw && *raw && !j->is_edit) {
+        if (vwp_encode_stage(&frame, j->session_seq, VWP_STAGE_POLISHING, 0, "Polishing")) {
+            client_send_vwp(srv, j->conn_id, &frame);
+        }
+        char *tp = volly_pipeline_polish_chunk(&cfg, raw, j->app_profile, llm, on_pipeline_delta, &dctx);
+        if (tp && *tp) {
+            free(raw);
+            raw = tp;
+        } else {
+            free(tp);
+        }
+    }
+
     /* Join any background-chunked prefix with the final tail via smart seam joiner */
     char *combined_raw = NULL;
-    if (bg_prefix && *bg_prefix && raw && *raw) {
+    if (has_bg_prefix && raw && *raw) {
         combined_raw = volly_join_transcript_chunks(bg_prefix, raw);
         free(raw);
-    } else if (bg_prefix && *bg_prefix) {
+    } else if (has_bg_prefix) {
         combined_raw = volly_strdup(bg_prefix);
         free(raw);
     } else {
@@ -913,24 +941,23 @@ static void execute_job(VollyServer *srv, ServerJob *j) {
     }
     free(bg_prefix);
 
-    if (vwp_encode_stage(&frame, j->session_seq, VWP_STAGE_POLISHING, 0, "Polishing")) {
+    if (!has_bg_prefix && vwp_encode_stage(&frame, j->session_seq, VWP_STAGE_POLISHING, 0, "Polishing")) {
         client_send_vwp(srv, j->conn_id, &frame);
     }
 
-    const VollyPipelineLlmOps *llm = srv->hooks.llm_ops ? srv->hooks.llm_ops
-                                                        : volly_pipeline_gemma_llm_ops();
     VollyPipelineInput pin = {
-        .cfg            = &cfg,
-        .raw_transcript = combined_raw,
-        .pause_buffer   = j->pause_buffer,
-        .edit_selection = j->is_edit ? j->edit_selection : NULL,
-        .app_profile    = j->app_profile,
-        .active_lang    = j->lang,
-        .is_paused      = j->is_paused,
-        .submit_armed   = j->submit_armed,
-        .llm            = llm,
-        .on_partial     = on_pipeline_delta,
-        .userdata       = &dctx,
+        .cfg              = &cfg,
+        .raw_transcript   = combined_raw,
+        .pause_buffer     = j->pause_buffer,
+        .edit_selection   = j->is_edit ? j->edit_selection : NULL,
+        .app_profile      = j->app_profile,
+        .active_lang      = j->lang,
+        .is_paused        = j->is_paused,
+        .submit_armed     = j->submit_armed,
+        .skip_llm_cleanup = has_bg_prefix && !j->is_edit,
+        .llm              = llm,
+        .on_partial       = on_pipeline_delta,
+        .userdata         = &dctx,
     };
     VollyPipelineResult pres;
     volly_pipeline_process_transcript(&pin, &pres);

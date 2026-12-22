@@ -82,6 +82,20 @@ typedef struct {
 void volly_pipeline_process_transcript(const VollyPipelineInput *in, VollyPipelineResult *out);
 void volly_pipeline_result_clear(VollyPipelineResult *res);
 
+/* Incremental per-chunk polish helper for background pause-chunking and final short tails:
+ * strips silence hallucinations, skips LLM for standalone voice commands ("send it"),
+ * runs Faithful/Polished text cleanup on JUST this chunk, and applies the 0 ms filler scrubber.
+ * Caller frees the returned string with free().
+ */
+char *volly_pipeline_polish_chunk(
+    const VollyConfig         *cfg,
+    const char                *raw_chunk,
+    const char                *app_profile,
+    const VollyPipelineLlmOps *llm,
+    VollyPipelineStreamCb      on_partial,
+    void                      *userdata
+);
+
 /* Unified RMS + Peak visual level meter [0..1] (identical feel across Linux, Windows, and WS). */
 double volly_pipeline_measure_level(const float *pcm, size_t n, const VollyConfig *cfg);
 

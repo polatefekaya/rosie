@@ -738,16 +738,30 @@ static DWORD WINAPI win_chunk_worker(LPVOID arg) {
     WinChunkJob *job = (WinChunkJob *)arg;
     WinApp *a = &g_app;
     char *text = NULL;
-    double enc_ms = 0.0, tot_ms = 0.0;
+    double enc_ms = 0.0, tot_ms = 0.0, polish_ms = 0.0;
 
 #ifdef VOLLY_HAS_LLAMA
     if (!atomic_load(&a->cancel_req) && job->pcm && job->pcm_len > 0) {
         const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
-        text = volly_pipeline_transcribe_audio(
-            &a->cfg, job->pcm, job->pcm_len, job->lang, profile, false, 384,
-            &a->cancel_req, NULL, NULL, &enc_ms, &tot_ms
+        char prev_ctx[192] = {0};
+        volly_mutex_lock(&a->pcm_lock);
+        if (a->committed_text && *a->committed_text) {
+            size_t cl = strlen(a->committed_text);
+            volly_strlcpy(prev_ctx, cl > 160 ? (a->committed_text + cl - 160) : a->committed_text, sizeof(prev_ctx));
+        }
+        volly_mutex_unlock(&a->pcm_lock);
+
+        char *raw = volly_pipeline_transcribe_audio_ex(
+            &a->cfg, job->pcm, job->pcm_len, job->lang, profile, prev_ctx[0] ? prev_ctx : NULL,
+            false, 384, &a->cancel_req, NULL, NULL, &enc_ms, &tot_ms
         );
-        if (text) a->model_loaded = true;
+        if (raw && *raw && !atomic_load(&a->cancel_req)) {
+            a->model_loaded = true;
+            int64_t pt0 = volly_time_monotonic_us();
+            text = volly_pipeline_polish_chunk(&a->cfg, raw, profile, volly_pipeline_gemma_llm_ops(), NULL, NULL);
+            polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
+        }
+        free(raw);
     }
 #endif
 
@@ -761,9 +775,9 @@ static DWORD WINAPI win_chunk_worker(LPVOID arg) {
                 free(a->committed_text);
                 a->committed_text = volly_strdup(text);
             }
-            volly_win_log("chunk [%s]: %.1fs -> %.0f ms (enc=%.0f ms)",
+            volly_win_log("chunk [%s]: %.1fs -> %.0f+%.0f ms (enc=%.0f ms)",
                           job->reason ? job->reason : "pause",
-                          (double)job->pcm_len / (double)VOLLY_WIN_SAMPLE_RATE, tot_ms, enc_ms);
+                          (double)job->pcm_len / (double)VOLLY_WIN_SAMPLE_RATE, tot_ms, polish_ms, enc_ms);
         }
         a->committed_samples = job->chunk_end;
     }
@@ -807,15 +821,29 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
     char *tail_result = NULL;
 
+    volly_mutex_lock(&a->pcm_lock);
+    char *bg_prefix = a->committed_text;
+    a->committed_text    = NULL;
+    a->committed_samples = 0;
+    volly_mutex_unlock(&a->pcm_lock);
+
+    bool has_bg_prefix = (bg_prefix != NULL && *bg_prefix != '\0');
+
 #ifdef VOLLY_HAS_LLAMA
+    const char *prev_ctx = NULL;
+    if (has_bg_prefix) {
+        size_t pl = strlen(bg_prefix);
+        prev_ctx = (pl > 160) ? (bg_prefix + pl - 160) : bg_prefix;
+    }
     size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
     if (!atomic_load(&a->cancel_req) && job->pcm && tail_len > 0) {
-        tail_result = volly_pipeline_transcribe_audio(
+        tail_result = volly_pipeline_transcribe_audio_ex(
             &a->cfg,
             job->pcm + job->tail_start,
             tail_len,
             job->lang,
             profile,
+            prev_ctx,
             job->voice_edit,
             512,
             &a->cancel_req,
@@ -826,20 +854,26 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
         );
         if (tail_result) a->model_loaded = true;
     }
+    if (has_bg_prefix && tail_result && *tail_result && !job->voice_edit && !atomic_load(&a->cancel_req)) {
+        char *tp = volly_pipeline_polish_chunk(
+            &a->cfg, tail_result, profile, volly_pipeline_gemma_llm_ops(),
+            on_win_stream_partial, NULL
+        );
+        if (tp && *tp) {
+            free(tail_result);
+            tail_result = tp;
+        } else {
+            free(tp);
+        }
+    }
 #endif
 
     free(job->pcm);
 
-    volly_mutex_lock(&a->pcm_lock);
-    char *bg_prefix = a->committed_text;
-    a->committed_text    = NULL;
-    a->committed_samples = 0;
-    volly_mutex_unlock(&a->pcm_lock);
-
     char *combined = NULL;
-    if (bg_prefix && *bg_prefix && tail_result && *tail_result) {
+    if (has_bg_prefix && tail_result && *tail_result) {
         combined = volly_join_transcript_chunks(bg_prefix, tail_result);
-    } else if (bg_prefix && *bg_prefix) {
+    } else if (has_bg_prefix) {
         combined = volly_strdup(bg_prefix);
     } else if (tail_result && *tail_result) {
         combined = volly_strdup(tail_result);
@@ -865,7 +899,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
         .active_lang      = a->active_lang,
         .is_paused        = job->paused_seg,
         .submit_armed     = job->auto_submit,
-        .skip_llm_cleanup = false,
+        .skip_llm_cleanup = has_bg_prefix && !job->voice_edit,
         .llm              = volly_pipeline_gemma_llm_ops(),
 #ifdef VOLLY_HAS_LLAMA
         .on_partial       = on_win_stream_partial,

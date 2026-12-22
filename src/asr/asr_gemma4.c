@@ -437,12 +437,35 @@ static gpointer chunk_worker_thread(gpointer arg) {
     vox_config_load(&cfg, cfg_path, NULL, NULL);
 
     g_autofree char *lang = vox_active_language(&d->paths, &cfg);
+    VoxWindowContext wctx = {0};
+    if (cfg.app_aware) vox_compositor_query_active(&wctx);
+    else               wctx.profile = "prose";
 
-    double enc_ms = 0.0, tot_ms = 0.0;
-    char *text = volly_pipeline_transcribe_audio(
-        &cfg, job->pcm, job->pcm_len, lang, "prose", false, 384,
-        &d->cancel_requested, NULL, NULL, &enc_ms, &tot_ms
+    char prev_ctx[192] = {0};
+    g_mutex_lock(&d->lock);
+    if (d->committed_text && d->committed_text->len > 0) {
+        size_t l = d->committed_text->len;
+        const char *tail_p = (l > 160) ? (d->committed_text->str + l - 160) : d->committed_text->str;
+        g_strlcpy(prev_ctx, tail_p, sizeof(prev_ctx));
+    }
+    g_mutex_unlock(&d->lock);
+
+    double enc_ms = 0.0, tot_ms = 0.0, polish_ms = 0.0;
+    char *raw = volly_pipeline_transcribe_audio_ex(
+        &cfg, job->pcm, job->pcm_len, lang, wctx.profile, prev_ctx[0] ? prev_ctx : NULL,
+        false, 384, &d->cancel_requested, NULL, NULL, &enc_ms, &tot_ms
     );
+
+    char *text = NULL;
+    if (raw && *raw && !atomic_load(&d->cancel_requested)) {
+        int64_t pt0 = volly_time_monotonic_us();
+        text = volly_pipeline_polish_chunk(
+            &cfg, raw, wctx.profile, volly_pipeline_gemma_llm_ops(), NULL, NULL
+        );
+        polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
+    }
+    free(raw);
+    vox_compositor_clear(&wctx);
 
     g_mutex_lock(&d->lock);
     if (!atomic_load(&d->cancel_requested) && text && *text) {
@@ -458,8 +481,8 @@ static gpointer chunk_worker_thread(gpointer arg) {
             g_string_append(d->committed_text, text);
         }
         d->committed_samples = job->chunk_end;
-        fprintf(stderr, "volly: gemma4 bg chunk [%s] done in %.0f ms (enc=%.0f ms, chunk=%.1fs, committed=%.1fs)\n",
-                job->reason ? job->reason : "pause", tot_ms, enc_ms,
+        fprintf(stderr, "volly: gemma4 bg chunk [%s] done in %.0f+%.0f ms (enc=%.0f ms, chunk=%.1fs, committed=%.1fs)\n",
+                job->reason ? job->reason : "pause", tot_ms, polish_ms, enc_ms,
                 (double)job->pcm_len / (double)VOX_AUDIO_SAMPLE_RATE,
                 (double)job->chunk_end / (double)VOX_AUDIO_SAMPLE_RATE);
         fflush(stderr);
@@ -550,15 +573,29 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         wctx.profile = "prose";
     }
 
-    double enc_ms = 0.0, tot_ms = 0.0;
+    /* Grab already-polished background chunks first so we can pass tail continuity context! */
+    g_mutex_lock(&d->lock);
+    char *prefix = d->committed_text ? g_string_free(d->committed_text, FALSE) : NULL;
+    d->committed_text    = NULL;
+    d->committed_samples = 0;
+    g_mutex_unlock(&d->lock);
+
+    const char *prev_ctx = NULL;
+    if (prefix && *prefix) {
+        size_t pl = strlen(prefix);
+        prev_ctx = (pl > 160) ? (prefix + pl - 160) : prefix;
+    }
+
+    double enc_ms = 0.0, tot_ms = 0.0, polish_ms = 0.0;
     size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
     char *tail_text = (tail_len > 0)
-        ? volly_pipeline_transcribe_audio(
+        ? volly_pipeline_transcribe_audio_ex(
             &cfg,
             job->pcm + job->tail_start,
             tail_len,
             lang,
             wctx.profile,
+            prev_ctx,
             is_voice_edit,
             512,
             &d->cancel_requested,
@@ -568,20 +605,34 @@ static gpointer transcribe_worker_thread(gpointer arg) {
             &tot_ms
         )
         : NULL;
+    bool tail_ran = (tail_text != NULL && *tail_text != '\0');
+    bool has_bg_prefix = (prefix != NULL && *prefix != '\0');
+
+    /* If background chunks already ran, they are ALREADY polished! Polish ONLY the short tail here
+     * so end-of-session latency stays constant (~250-400 ms) even after a 3-minute monologue!
+     */
+    if (has_bg_prefix && tail_ran && !is_voice_edit && !atomic_load(&d->cancel_requested)) {
+        int64_t pt0 = volly_time_monotonic_us();
+        char *tp = volly_pipeline_polish_chunk(
+            &cfg, tail_text, wctx.profile, volly_pipeline_gemma_llm_ops(),
+            on_gemma_stream_token, &d->paths
+        );
+        polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
+        if (tp && *tp) {
+            free(tail_text);
+            tail_text = tp;
+        } else {
+            free(tp);
+        }
+    }
     vox_compositor_clear(&wctx);
 
     g_autofree char *combined = NULL;
-    g_mutex_lock(&d->lock);
-    char *prefix = d->committed_text ? g_string_free(d->committed_text, FALSE) : NULL;
-    d->committed_text    = NULL;
-    d->committed_samples = 0;
-    g_mutex_unlock(&d->lock);
-
-    if (prefix && *prefix && tail_text && *tail_text) {
+    if (has_bg_prefix && tail_text && *tail_text) {
         char *stitched = volly_join_transcript_chunks(prefix, tail_text);
         combined = stitched ? g_strdup(stitched) : g_strdup_printf("%s %s", prefix, tail_text);
         free(stitched);
-    } else if (prefix && *prefix) {
+    } else if (has_bg_prefix) {
         combined = g_strdup(prefix);
     } else if (tail_text && *tail_text) {
         combined = g_strdup(tail_text);
@@ -590,15 +641,22 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     free(tail_text);
 
     if (combined && *combined) {
-        VollyGemmaLastStats gs;
-        volly_gemma_get_last_stats(&gs);
-        double tps = (gs.decode_ms > 0.1) ? ((double)gs.gen_tokens * 1000.0 / gs.decode_ms) : 0.0;
-        double acc = (gs.spec_drafted > 0) ? (100.0 * (double)gs.spec_accepted / (double)gs.spec_drafted) : 0.0;
-        fprintf(stderr, "volly: gemma4 done in %.0f ms (enc=%.0f ms, dec=%.0f ms @ %.1f tok/s, spec=%.0f%%, pfx=%zu, lang=%s, tail=%.1fs, chars=%zu)\n",
-                tot_ms, enc_ms, gs.decode_ms, tps, acc, gs.prefix_cached_tokens,
-                (lang && *lang) ? lang : "auto",
-                (double)tail_len / (double)VOX_AUDIO_SAMPLE_RATE,
-                strlen(combined));
+        if (tail_ran) {
+            VollyGemmaLastStats gs;
+            volly_gemma_get_last_stats(&gs);
+            double tps = (gs.decode_ms > 0.1) ? ((double)gs.gen_tokens * 1000.0 / gs.decode_ms) : 0.0;
+            double acc = (gs.spec_drafted > 0) ? (100.0 * (double)gs.spec_accepted / (double)gs.spec_drafted) : 0.0;
+            fprintf(stderr, "volly: gemma4 done in %.0f+%.0f ms (enc=%.0f ms, dec=%.0f ms @ %.1f tok/s, spec=%.0f%%, pfx=%zu, lang=%s, tail=%.1fs, bg=%d, chars=%zu)\n",
+                    tot_ms, polish_ms, enc_ms, gs.decode_ms, tps, acc, gs.prefix_cached_tokens,
+                    (lang && *lang) ? lang : "auto",
+                    (double)tail_len / (double)VOX_AUDIO_SAMPLE_RATE,
+                    has_bg_prefix ? 1 : 0,
+                    strlen(combined));
+        } else {
+            fprintf(stderr, "volly: gemma4 done in 0 ms (all speech already committed & polished in background, tail_sil=%.1fs, chars=%zu)\n",
+                    (double)tail_len / (double)VOX_AUDIO_SAMPLE_RATE,
+                    strlen(combined));
+        }
         fflush(stderr);
         if (!is_voice_edit) {
             size_t cl = strlen(combined);
@@ -615,7 +673,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     if (!atomic_load(&d->cancel_requested)) {
         bool auto_submit = false;
         g_autofree char *paste_text = vox_deliver_process_transcript_ex(
-            &cfg, &d->paths, combined, false, &auto_submit
+            &cfg, &d->paths, combined, has_bg_prefix && !is_voice_edit, &auto_submit
         );
         if (!atomic_load(&d->cancel_requested)) {
             if (paste_text && *paste_text) {

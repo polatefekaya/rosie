@@ -1309,6 +1309,7 @@ VollyWakeVerifyResult volly_gemma_verify_wake_audio(
 
     VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(cfg->audio_noise_gate_db);
     dopts.enable_pause_compress = false;
+    dopts.enable_denoise        = false; /* keep short 2s wake clip untouched to avoid spectral distortion */
     VollyAudioDspStats st = {0};
     size_t dsp_len = 0;
     float *dsp = volly_audio_dsp_process(pcm_16k, n_samples, 16000, &dopts, &dsp_len, &st);
@@ -1317,16 +1318,47 @@ VollyWakeVerifyResult volly_gemma_verify_wake_audio(
         return VOLLY_WAKE_VERIFY_REJECTED;
     }
 
-    static const char *kWakeVerifyPrompt =
-        "You are a literal speech-to-text transcriber, NOT an assistant. "
-        "NEVER reply, greet, or answer. Output ONLY the exact spoken words in this 2-second clip verbatim. "
-        "Do not guess or invent words. If only music, noise, or silence, output nothing.";
+    const char *spec = (wake_model && *wake_model) ? wake_model : "hey_volly";
+    bool is_volly = (strstr(spec, "volly") != NULL || strstr(spec, "volley") != NULL);
+
+    char *sys_prompt = NULL;
+    char *user_prompt = NULL;
+    if (is_volly) {
+        sys_prompt = volly_strdup(
+            "Audio wake-word verifier. Listen carefully to this short audio clip and decide whether "
+            "a speaker said the wake phrase \"Hey Volly\" (also accept close pronunciations such as "
+            "\"Hey Volley\", \"Hey Vally\", \"Hey Voli\", or \"Hey Wally\"). "
+            "Ignore unrelated speech, background TV/YouTube audio, music, or noise. "
+            "Respond with ONLY one word: YES or NO."
+        );
+        user_prompt = volly_strdup("Did the speaker say \"Hey Volly\"? Answer YES or NO.");
+    } else {
+        char phrase[64];
+        size_t pi = 0;
+        for (const char *q = spec; *q && pi + 1 < sizeof(phrase); q++) {
+            if (strncmp(q, ".onnx", 5) == 0 || strncmp(q, "_v0", 3) == 0) break;
+            phrase[pi++] = (*q == '_' || *q == '-') ? ' ' : *q;
+        }
+        phrase[pi] = '\0';
+        if (!phrase[0]) volly_strlcpy(phrase, "Hey Volly", sizeof(phrase));
+        sys_prompt = volly_asprintf(
+            "Audio wake-word verifier. Listen carefully to this short audio clip and decide whether "
+            "a speaker said the wake phrase \"%s\". Ignore unrelated speech, TV/YouTube audio, or noise. "
+            "Respond with ONLY one word: YES or NO.",
+            phrase
+        );
+        user_prompt = volly_asprintf("Did the speaker say \"%s\"? Answer YES or NO.", phrase);
+    }
 
     double tot_ms = 0.0;
-    char *heard = volly_gemma_generate_audio(
-        cfg, kWakeVerifyPrompt, "Verbatim transcript:", dsp, dsp_len, 0.0f, 12,
-        NULL, false, NULL, NULL, NULL, &tot_ms
-    );
+    char *heard = (sys_prompt && user_prompt)
+        ? volly_gemma_generate_audio(
+              cfg, sys_prompt, user_prompt, dsp, dsp_len, 0.0f, 4,
+              NULL, false, NULL, NULL, NULL, &tot_ms
+          )
+        : NULL;
+    free(sys_prompt);
+    free(user_prompt);
     free(dsp);
     if (ms_out) *ms_out = tot_ms;
 
@@ -1334,7 +1366,21 @@ VollyWakeVerifyResult volly_gemma_verify_wake_audio(
         volly_strlcpy(heard_out, heard, heard_cap);
     }
 
-    bool ok = (heard && volly_wake_phrase_matches(wake_model, heard));
+    bool ok = false;
+    if (heard && *heard) {
+        char *low = volly_utf8_tolower(heard);
+        if (low) {
+            volly_str_trim_inplace(low);
+            if ((strncmp(low, "yes", 3) == 0 && (low[3] == '\0' || low[3] == '.' || low[3] == '!' || low[3] == ',' || low[3] == ' ')) ||
+                (strncmp(low, "evet", 4) == 0 && (low[4] == '\0' || low[4] == '.' || low[4] == '!' || low[4] == ',' || low[4] == ' '))) {
+                ok = true;
+            }
+            free(low);
+        }
+        if (!ok && volly_wake_phrase_matches(wake_model, heard)) {
+            ok = true;
+        }
+    }
     free(heard);
     return ok ? VOLLY_WAKE_VERIFY_CONFIRMED : VOLLY_WAKE_VERIFY_REJECTED;
 #endif

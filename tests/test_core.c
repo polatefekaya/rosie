@@ -409,41 +409,49 @@ static bool test_core_audio_dsp_and_context_prompt(void) {
     free(tr_p);
     volly_config_clear(&cfg);
 
-    /* 3. Verify all 4 zones of the adaptive pause-based background chunker */
+    /* 3. Verify all 5 zones of the responsive pause-based background chunker */
     {
         /* Helper tone generator */
-        const size_t max_n = (size_t)sr * 35;
+        const size_t max_n = (size_t)sr * 32;
         float *buf = (float *)calloc(max_n, sizeof(float));
         ASSERT_TRUE(buf != NULL);
 
-        /* Zone 1: 6.0 s speech + 1.0 s silence (7.0 s total < 9.0 s) -> MUST NOT split */
-        for (size_t i = 0; i < (size_t)sr * 6; i++) buf[i] = 0.25f * sinf((float)i * 0.17f);
-        VollyChunkDecision d1 = volly_audio_chunker_check(buf, (size_t)sr * 7, 0, sr, -32.0);
-        ASSERT_TRUE(!d1.should_split);
+        /* Zone 0: 2.0 s speech + 1.0 s silence (3.0 s total < 3.5 s) -> MUST NOT split */
+        for (size_t i = 0; i < (size_t)sr * 2; i++) buf[i] = 0.25f * sinf((float)i * 0.17f);
+        VollyChunkDecision d0 = volly_audio_chunker_check(buf, (size_t)sr * 3, 0, sr, -32.0);
+        ASSERT_TRUE(!d0.should_split);
 
-        /* Zone 2: 11.0 s speech + 0.9 s silence (11.9 s) -> splits on "sentence-pause" */
-        for (size_t i = 0; i < (size_t)sr * 11; i++) buf[i] = 0.25f * sinf((float)i * 0.17f);
-        memset(buf + (size_t)sr * 11, 0, (size_t)sr * 1 * sizeof(float));
-        VollyChunkDecision d2 = volly_audio_chunker_check(buf, (size_t)sr * 12, 0, sr, -32.0);
+        /* Zone 1: 3.5 s speech + 1.1 s thinking stop (4.6 s) -> splits on "thinking-pause" */
+        for (size_t i = 0; i < (size_t)(sr * 35 / 10); i++) buf[i] = 0.25f * sinf((float)i * 0.17f);
+        memset(buf + (size_t)(sr * 35 / 10), 0, (size_t)(sr * 15 / 10) * sizeof(float));
+        VollyChunkDecision d1 = volly_audio_chunker_check(buf, (size_t)(sr * 46 / 10), 0, sr, -32.0);
+        ASSERT_TRUE(d1.should_split);
+        ASSERT_TRUE(d1.reason && strcmp(d1.reason, "thinking-pause") == 0);
+        ASSERT_TRUE(d1.split_sample >= (size_t)(sr * 35 / 10) && d1.split_sample <= (size_t)(sr * 46 / 10));
+
+        /* Zone 2: 7.0 s speech + 0.7 s silence (7.7 s) -> splits on "sentence-pause" */
+        for (size_t i = 0; i < (size_t)sr * 7; i++) buf[i] = 0.25f * sinf((float)i * 0.17f);
+        memset(buf + (size_t)sr * 7, 0, (size_t)sr * 1 * sizeof(float));
+        VollyChunkDecision d2 = volly_audio_chunker_check(buf, (size_t)(sr * 77 / 10), 0, sr, -32.0);
         ASSERT_TRUE(d2.should_split);
         ASSERT_TRUE(d2.reason && strcmp(d2.reason, "sentence-pause") == 0);
-        ASSERT_TRUE(d2.split_sample >= (size_t)sr * 11 && d2.split_sample <= (size_t)sr * 12);
+        ASSERT_TRUE(d2.split_sample >= (size_t)sr * 7 && d2.split_sample <= (size_t)(sr * 77 / 10));
 
-        /* Zone 3: 25.5 s continuous speech with ONLY a 260 ms micro-breath at 25.0s -> "aggressive-breath" */
-        for (size_t i = 0; i < (size_t)sr * 26; i++) buf[i] = 0.25f * sinf((float)i * 0.17f);
-        memset(buf + (size_t)sr * 25, 0, (size_t)(sr * 26 / 100) * sizeof(float));
-        VollyChunkDecision d3 = volly_audio_chunker_check(buf, (size_t)sr * 26, 0, sr, -32.0);
+        /* Zone 3: 22.5 s continuous speech with ONLY a 240 ms micro-breath at 22.0s -> "aggressive-breath" */
+        for (size_t i = 0; i < (size_t)sr * 23; i++) buf[i] = 0.25f * sinf((float)i * 0.17f);
+        memset(buf + (size_t)sr * 22, 0, (size_t)(sr * 24 / 100) * sizeof(float));
+        VollyChunkDecision d3 = volly_audio_chunker_check(buf, (size_t)sr * 23, 0, sr, -32.0);
         ASSERT_TRUE(d3.should_split);
         ASSERT_TRUE(d3.reason && strcmp(d3.reason, "aggressive-breath") == 0);
-        ASSERT_TRUE(d3.split_sample >= (size_t)sr * 25 && d3.split_sample <= (size_t)(sr * 253 / 10));
+        ASSERT_TRUE(d3.split_sample >= (size_t)sr * 22 && d3.split_sample <= (size_t)(sr * 223 / 10));
 
-        /* Zone 4: 33.0 s nonstop wall-of-sound (with tiny dip at 30.0 s) -> "hard-cap" at valley */
-        for (size_t i = 0; i < (size_t)sr * 33; i++) buf[i] = 0.25f * sinf((float)i * 0.17f);
-        for (size_t i = (size_t)sr * 30; i < (size_t)sr * 30 + (size_t)(sr / 10); i++) buf[i] *= 0.2f;
-        VollyChunkDecision d4 = volly_audio_chunker_check(buf, (size_t)sr * 33, 0, sr, -32.0);
+        /* Zone 4: 29.0 s nonstop wall-of-sound (with tiny dip at 26.0 s) -> "hard-cap" at valley */
+        for (size_t i = 0; i < (size_t)sr * 29; i++) buf[i] = 0.25f * sinf((float)i * 0.17f);
+        for (size_t i = (size_t)sr * 26; i < (size_t)sr * 26 + (size_t)(sr / 10); i++) buf[i] *= 0.2f;
+        VollyChunkDecision d4 = volly_audio_chunker_check(buf, (size_t)sr * 29, 0, sr, -32.0);
         ASSERT_TRUE(d4.should_split);
         ASSERT_TRUE(d4.reason && strcmp(d4.reason, "hard-cap") == 0);
-        ASSERT_TRUE(d4.split_sample >= (size_t)(sr * 299 / 10) && d4.split_sample <= (size_t)(sr * 302 / 10));
+        ASSERT_TRUE(d4.split_sample >= (size_t)(sr * 259 / 10) && d4.split_sample <= (size_t)(sr * 262 / 10));
 
         free(buf);
     }
@@ -625,6 +633,34 @@ static bool test_core_unified_pipeline(void) {
     ASSERT_EQ_INT(r7.action, VOLLY_PIPE_LANG_SWITCH);
     ASSERT_STR_EQ(r7.next_lang, "tr");
     volly_pipeline_result_clear(&r7);
+
+    /* 9. Incremental per-chunk polish + 0-LLM standalone "send it" tail + zero end-of-session re-polish */
+    cfg.cleanup_mode = VOLLY_CLEANUP_POLISHED;
+    g_mock_cleanup_calls = 0;
+    char *bg_chunk = volly_pipeline_polish_chunk(&cfg, "um fix the login bug", "prose", &kMock, NULL, NULL);
+    ASSERT_TRUE(bg_chunk != NULL);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 1);
+
+    char *tail_send = volly_pipeline_polish_chunk(&cfg, "send it", "prose", &kMock, NULL, NULL);
+    ASSERT_TRUE(tail_send != NULL);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 1); /* skipped LLM on standalone "send it" tail! */
+
+    char *stitched = volly_join_transcript_chunks(bg_chunk, tail_send);
+    free(bg_chunk);
+    free(tail_send);
+    ASSERT_TRUE(stitched != NULL);
+
+    VollyPipelineInput in8 = {
+        .cfg = &cfg, .raw_transcript = stitched, .skip_llm_cleanup = true, .llm = &kMock,
+    };
+    VollyPipelineResult r8;
+    volly_pipeline_process_transcript(&in8, &r8);
+    free(stitched);
+    ASSERT_EQ_INT(r8.action, VOLLY_PIPE_DELIVER);
+    ASSERT_TRUE(r8.auto_submit);
+    ASSERT_EQ_INT(g_mock_cleanup_calls, 1); /* ZERO full-session re-polish at end! */
+    ASSERT_TRUE(strstr(r8.final_text, "send it") == NULL);
+    volly_pipeline_result_clear(&r8);
 
     volly_config_clear(&cfg);
     return true;

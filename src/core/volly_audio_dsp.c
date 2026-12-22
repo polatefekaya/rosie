@@ -498,8 +498,8 @@ VollyChunkDecision volly_audio_chunker_check(
     const size_t span = pcm_len - committed_samples;
     const double span_s = (double)span / (double)sample_rate;
 
-    /* Zone 1: < 9.0 s -> never interrupt short dictations. */
-    if (span_s < 9.0) return dec;
+    /* Zone 0: < 3.5 s -> never interrupt brief single-shot commands or short phrases. */
+    if (span_s < 3.5) return dec;
 
     const float *seg = pcm + committed_samples;
     const size_t hop = (size_t)(sample_rate / 50); /* 20 ms frames */
@@ -526,7 +526,7 @@ VollyChunkDecision volly_audio_chunker_check(
     if (thr > cfg_thr * 1.4)  thr = cfg_thr * 1.4;
     if (thr < 0.0020)         thr = 0.0020;
 
-    /* Require at least 2.0 s of actual speech in this span before committing a background chunk. */
+    /* Require at least 1.5 s of actual speech in this span before committing a background chunk. */
     size_t active_f = 0;
     for (size_t f = 0; f < nf; f += stride) {
         double r = frame_rms(seg + f * hop, hop);
@@ -538,7 +538,7 @@ VollyChunkDecision volly_audio_chunker_check(
         }
     }
     (void)quiet_sum; (void)quiet_cnt;
-    if (active_f < 100) return dec; /* < 2.0 s of speech -> probably silence, don't chunk */
+    if (active_f < 75) return dec; /* < 1.5 s of speech -> probably silence, don't chunk */
 
     /* Measure continuous trailing silence at the live edge (scan back up to 2.0 s). */
     size_t max_scan_f = (nf < 100) ? nf : 100;
@@ -551,11 +551,24 @@ VollyChunkDecision volly_audio_chunker_check(
     }
     double trail_ms = (double)trail_quiet_f * 20.0;
 
-    /* Zone 2 (9.0 s .. 24.0 s): Relaxed natural end-of-sentence pause (>= 700 ms). */
-    if (span_s < 24.0) {
-        if (trail_ms >= 700.0) {
+    /* Zone 1 (3.5 s .. 6.0 s): Thinking wait/stop (>= 950 ms silence) -> process immediately while user thinks! */
+    if (span_s < 6.0) {
+        if (trail_ms >= 950.0) {
             size_t quiet_start = (trail_quiet_f < nf) ? (committed_samples + (nf - trail_quiet_f) * hop) : committed_samples;
-            /* Cut safely inside the pause (leaving ~160 ms hangover on the committed chunk). */
+            size_t cut = quiet_start + (size_t)(sample_rate * 22 / 100);
+            if (cut > pcm_len) cut = pcm_len;
+            dec.should_split = true;
+            dec.split_sample = cut;
+            dec.reason       = "thinking-pause";
+        }
+        return dec;
+    }
+
+    /* Zone 2 (6.0 s .. 20.0 s): Natural end-of-sentence pause (>= 580 ms). */
+    if (span_s < 20.0) {
+        if (trail_ms >= 580.0) {
+            size_t quiet_start = (trail_quiet_f < nf) ? (committed_samples + (nf - trail_quiet_f) * hop) : committed_samples;
+            /* Cut safely inside the pause (leaving ~220 ms hangover on the committed chunk). */
             size_t cut = quiet_start + (size_t)(sample_rate * 22 / 100);
             if (cut > pcm_len) cut = pcm_len;
             dec.should_split = true;
@@ -565,13 +578,13 @@ VollyChunkDecision volly_audio_chunker_check(
         return dec;
     }
 
-    /* Zone 3 (24.0 s .. 32.0 s): Aggressive micro-breath hunt!
-     * Required pause relaxes smoothly from 260 ms at 24 s down to 120 ms at 32 s,
-     * AND also scans the most recent 2.0 s window for any dip meeting that threshold
+    /* Zone 3 (20.0 s .. 28.0 s): Aggressive micro-breath hunt!
+     * Required pause relaxes smoothly from 260 ms at 20 s down to 120 ms at 28 s,
+     * AND also scans the most recent 2.5 s window for any dip meeting that threshold
      * so we catch a breath even if the next word already began!
      */
-    if (span_s < 32.0) {
-        double t = (span_s - 24.0) / 8.0; /* 0.0 -> 1.0 */
+    if (span_s < 28.0) {
+        double t = (span_s - 20.0) / 8.0; /* 0.0 -> 1.0 */
         double need_ms = 260.0 - 140.0 * t; /* 260 ms -> 120 ms */
         size_t need_f  = (size_t)ceil(need_ms / 20.0);
 
@@ -609,7 +622,7 @@ VollyChunkDecision volly_audio_chunker_check(
         return dec;
     }
 
-    /* Zone 4 (>= 32.0 s): Hard upper-bound safety cap — cut at the quietest 100 ms valley in the last 6 s! */
+    /* Zone 4 (>= 28.0 s): Hard upper-bound safety cap — cut at the quietest 100 ms valley in the last 6 s! */
     size_t look_back = (size_t)sample_rate * 6;
     size_t lo = (span > look_back) ? (pcm_len - look_back) : (committed_samples + span / 2);
     dec.should_split = true;

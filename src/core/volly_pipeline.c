@@ -268,6 +268,62 @@ void volly_pipeline_process_transcript(const VollyPipelineInput *in, VollyPipeli
     volly_strlcpy(out->history_tag, hist_tag, sizeof(out->history_tag));
 }
 
+char *volly_pipeline_polish_chunk(
+    const VollyConfig         *cfg,
+    const char                *raw_chunk,
+    const char                *app_profile,
+    const VollyPipelineLlmOps *llm,
+    VollyPipelineStreamCb      on_partial,
+    void                      *userdata
+) {
+    if (!cfg || !raw_chunk || !*raw_chunk) return NULL;
+    char *clean = volly_strip_whisper_hallucinations(raw_chunk, false);
+    if (!clean || !*clean) {
+        free(clean);
+        return NULL;
+    }
+
+    /* Fast path: if this chunk is a pure standalone voice command (e.g., "send it" right after a pause),
+     * skip LLM polish (0 ms) so the finalizer matches VOLLY_VCMD_SEND_TRAILING instantaneously!
+     */
+    if (cfg->commands_enabled) {
+        VollyVoiceCmdResult vcmd = volly_voice_cmd_match(cfg, clean);
+        bool is_standalone_cmd = (vcmd.kind != VOLLY_VCMD_NONE && vcmd.kind != VOLLY_VCMD_SEND_TRAILING);
+        volly_voice_cmd_clear(&vcmd);
+        if (is_standalone_cmd) {
+            return clean;
+        }
+    }
+
+    const char *profile = (app_profile && *app_profile) ? app_profile : "prose";
+    bool want_polish =
+        (cfg->cleanup_mode == VOLLY_CLEANUP_FAITHFUL || cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) &&
+        llm && llm->cleanup;
+
+    char *polished = NULL;
+    if (want_polish) {
+        polished = llm->cleanup(cfg, clean, profile, on_partial, userdata);
+    }
+    if (!polished || !*polished) {
+        free(polished);
+        polished = clean;
+        clean = NULL;
+    } else {
+        free(clean);
+    }
+
+    if (cfg->cleanup_mode == VOLLY_CLEANUP_FAITHFUL || cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) {
+        char *scrubbed = volly_llm_strip_fillers_ex(polished, cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED);
+        if (scrubbed && *scrubbed) {
+            free(polished);
+            polished = scrubbed;
+        } else {
+            free(scrubbed);
+        }
+    }
+    return polished;
+}
+
 char *volly_pipeline_transcribe_audio_ex(
     const VollyConfig    *cfg,
     const float          *pcm_16k,
