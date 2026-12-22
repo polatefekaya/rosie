@@ -74,6 +74,7 @@ jobs:
           Copy-Item "$env:RUNNER_TEMP\llama-install\bin\*.dll" "$dist\" -ErrorAction SilentlyContinue
           Copy-Item "$env:RUNNER_TEMP\llama-build\bin\Release\*.dll" "$dist\" -ErrorAction SilentlyContinue
           Copy-Item "scripts\install-windows.ps1" "$dist\install.ps1"
+          Copy-Item "scripts\uninstall-windows.ps1" "$dist\uninstall.ps1"
           Copy-Item "README.md" "$dist\" -ErrorAction SilentlyContinue
           Compress-Archive -Path "$dist\*" -DestinationPath "volly-windows-x64.zip" -Force
 

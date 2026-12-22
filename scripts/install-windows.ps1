@@ -51,6 +51,11 @@ Copy-Item $exeSrc "$InstallDir\volly.exe" -Force
 Get-ChildItem -Path $BundleDir -Filter "*.dll" | ForEach-Object {
     Copy-Item $_.FullName "$InstallDir\" -Force
 }
+$uninSrc = Join-Path $BundleDir "uninstall.ps1"
+if (-not (Test-Path $uninSrc)) { $uninSrc = Join-Path $PSScriptRoot "uninstall-windows.ps1" }
+if (Test-Path $uninSrc) {
+    Copy-Item $uninSrc "$InstallDir\uninstall.ps1" -Force
+}
 Write-Host "[OK] Installed volly.exe + Vulkan runtime DLLs to $InstallDir" -ForegroundColor Green
 
 # 2. Download verified official ggml-org Gemma 4 GGUF + Q8_0 Audio mmproj (skips if already downloaded!)
@@ -150,4 +155,5 @@ if ($AutoStart) {
 
 Write-Host "`nVolly installed! Launch from Start Menu or run: $InstallDir\volly.exe" -ForegroundColor Cyan
 Write-Host "Shortcuts: RCtrl+RAlt (Record) | Enter (Submit) | Esc (Cancel) | RCtrl+RAlt+RShift (EN/TR) | Ctrl+Alt+H (History) | Ctrl+Alt+, (Quick Settings)"
-Write-Host "Tip: Right-click the Volly tray icon to pick your microphone, open Quick Settings, or toggle Game Mode.`n"
+Write-Host "Tip: Right-click the Volly tray icon to pick your microphone, open Quick Settings, or toggle Game Mode."
+Write-Host "Uninstall anytime: powershell -ExecutionPolicy Bypass -File `"$InstallDir\uninstall.ps1`"`n"
