@@ -22,9 +22,11 @@
 #include "core/volly_codec.h"
 #include "core/volly_glow.h"
 #include "core/volly_hw.h"
+#include "core/volly_mascot.h"
 #include "core/volly_qr.h"
 #include "core/volly_remote.h"
 #include "core/volly_tls.h"
+#include "mascot_render.h"
 #include "physics.h"
 #include "render.h"
 #include "state.h"
@@ -99,6 +101,8 @@ typedef enum {
     OID_EDGE_MARGIN,
     OID_SIDE_MARGIN,
     OID_AUTO_HIDE,
+    OID_DEBUG_MASCOT,       /* hidden developer-only toggle unlocked via Ctrl+Shift+D */
+    OID_DEBUG_MASCOT_COLOR, /* hidden developer-only mascot color style (Theme / Rose / Ink) */
     /* Model */
     OID_HW_TIER,
     OID_REMOVE_MODELS,
@@ -178,12 +182,14 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .opt_count = 7,
         .opts = {
             { OID_POSITION,         "Position",     "Which screen edge or corner Volly anchors to",                OPT_CHOICE,   0.0,    6.0,   1.0, false },
-            { OID_THEME,            "Theme",        "3-color ambient glow & waveform color spectrum",              OPT_CHOICE,   0.0,    5.0,   1.0, false },
+            { OID_THEME,            "Theme",        "3-color ambient glow & waveform color spectrum",              OPT_CHOICE,   0.0,    6.0,   1.0, false },
             { OID_GLOW_INTENSITY,   "Glow",         "Brightness of the bezel-welded ambient light aura",           OPT_SLIDER,   0.0,    1.8,   0.1, false },
             { OID_CAPTIONS,         "Captions",     "How your speaking volume scales live floating typography",    OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_EDGE_MARGIN,      "Edge Margin",  "Distance between the floating glass pill and screen edge",    OPT_SLIDER,   8.0,   64.0,   4.0, false },
             { OID_SIDE_MARGIN,      "Side Margin",  "Horizontal inset when anchored to a left or right corner",    OPT_SLIDER,   8.0,   96.0,   4.0, false },
             { OID_AUTO_HIDE,        "Auto-Hide",    "How long the completion pill stays visible before fading",    OPT_SLIDER,   1.5,   10.0,   0.5, false },
+            { OID_DEBUG_MASCOT,       "Mascot · Dev", "Hidden debug toggle: pill-less Wild Rose mascot HUD",         OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_DEBUG_MASCOT_COLOR, "Mascot Color", "Mascot ink style: follow Theme, Wild Rose, or Monochrome Ink", OPT_CHOICE,  0.0,    2.0,   1.0, false },
         },
     },
     {
@@ -207,8 +213,8 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .opts = {
             { OID_PRIMARY_LANG,     "Primary",      "Default spoken language on startup",                          OPT_CHOICE,   0.0,    9.0,   1.0, false },
             { OID_SECONDARY_LANG,   "Secondary",    "Second language toggled via RCtrl + RAlt + RShift",           OPT_CHOICE,   0.0,    9.0,   1.0, false },
-            { OID_PRIMARY_THEME,    "Primary Glow", "Ambient glow palette when Primary language is active",        OPT_CHOICE,   0.0,    5.0,   1.0, false },
-            { OID_SECONDARY_THEME,  "Second Glow",  "Ambient glow palette when Secondary language is active",      OPT_CHOICE,   0.0,    5.0,   1.0, false },
+            { OID_PRIMARY_THEME,    "Primary Glow", "Ambient glow palette when Primary language is active",        OPT_CHOICE,   0.0,    6.0,   1.0, false },
+            { OID_SECONDARY_THEME,  "Second Glow",  "Ambient glow palette when Secondary language is active",      OPT_CHOICE,   0.0,    6.0,   1.0, false },
         },
     },
     {
@@ -257,12 +263,16 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
 
 static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
 static const char *const kPosLabels[]     = { "Bottom", "Bot-Left", "Bot-Right", "Top", "Top-Left", "Top-Right", "Center" };
-static const char *const kThemeNames[]    = { "gemini", "aurora", "sunset", "crimson", "matugen", "custom" };
-static const char *const kThemeLabels[]   = { "Gemini", "Aurora", "Sunset", "Crimson", "Matugen", "Custom" };
+static const char *const kThemeNames[]    = { "rose", "gemini", "aurora", "sunset", "crimson", "matugen", "custom" };
+static const char *const kThemeLabels[]   = { "Rose", "Gemini", "Aurora", "Sunset", "Crimson", "Matugen", "Custom" };
 static const char *const kStopLabels[]    = { "Start", "Mid", "Glow" };
 static const char *const kChanLabels[]    = { "Hue", "Sat", "Light" };
 static const char *const kCapNames[]      = { "char", "word", "off" };
 static const char *const kCapLabels[]     = { "Per-Char", "Per-Word", "Static" };
+static const char *const kMascotNames[]      = { "off", "playful", "calm" };
+static const char *const kMascotLabels[]     = { "Off (Pill)", "Playful", "Calm" };
+static const char *const kMascotColorNames[] = { "theme", "rose", "ink" };
+static const char *const kMascotColorLabels[]= { "Theme", "Wild Rose", "Chalk Ink" };
 static const char *const kCapRowLabels[]  = { "Style", "Min", "Max", "Curve" };
 static const VoxCleanupMode kCleanupModes[] = {
     VOX_CLEANUP_POLISHED, VOX_CLEANUP_FAITHFUL, VOX_CLEANUP_MINIMAL, VOX_CLEANUP_OFF
@@ -348,6 +358,14 @@ typedef struct {
     char             pair_uri[512];
     char             pair_ip[64];
     char             pair_fp[65];
+
+    /* Secret developer debug unlock (`Ctrl+Shift+D` inside Settings; invisible to outsiders!) */
+    bool                  debug_unlocked;
+    VollyMascotEngine     debug_mascot;
+    VollyMascotPose       debug_mascot_pose;
+    GMutex                mascot_mu;
+    VollyMascotAudioFrame mascot_af;
+    int64_t               mascot_af_us;
     int              pair_host_idx;
     bool             pair_use_lan; /* false = auto Tailscale (if active) else LAN; true = force LAN */
     int              pair_remote_idx;
@@ -512,9 +530,17 @@ static bool settings_places_above(const SettingsApp *s) {
     return !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
 }
 
+static int cat_visible_opt_count(const SettingsApp *s, int cat_idx) {
+    if (cat_idx < 0 || cat_idx >= SET_CAT_COUNT) return 0;
+    int n = kCategories[cat_idx].opt_count;
+    if (cat_idx == 1 && s && s->debug_unlocked) n = 9; /* Hidden HUD -> Mascot · Dev + Mascot Color */
+    return n;
+}
+
 static const SettingOpt *current_opt(const SettingsApp *s) {
     const SettingCat *c = &kCategories[s->cat_idx];
-    int oi = CLAMP(s->opt_idx[s->cat_idx], 0, c->opt_count - 1);
+    int n  = cat_visible_opt_count(s, s->cat_idx);
+    int oi = CLAMP(s->opt_idx[s->cat_idx], 0, n - 1);
     return &c->opts[oi];
 }
 
@@ -527,6 +553,15 @@ static void on_mic_meter_pcm(const float *samples, size_t count, void *userdata)
     double db  = (rms > 1e-6) ? (20.0 * log10(rms * s->cfg.audio_gain)) : -72.0;
     db = CLAMP(db, -72.0, 0.0);
     atomic_store(&s->mic_db_milli, (int)lrint(db * 100.0));
+
+    if (s->debug_unlocked || s->cfg.debug_mascot_hud != VOX_MASCOT_HUD_OFF) {
+        VollyMascotAudioFrame af;
+        volly_mascot_analyze_pcm(samples, count, 16000, s->cfg.audio_gain, &af);
+        g_mutex_lock(&s->mascot_mu);
+        s->mascot_af    = af;
+        s->mascot_af_us = g_get_monotonic_time();
+        g_mutex_unlock(&s->mascot_mu);
+    }
 }
 
 static bool opt_uses_live_mic(const SettingsApp *s) {
@@ -537,6 +572,8 @@ static bool opt_uses_live_mic(const SettingsApp *s) {
            opt->id == OID_THEME ||
            opt->id == OID_GLOW_INTENSITY ||
            opt->id == OID_CAPTIONS ||
+           opt->id == OID_DEBUG_MASCOT ||
+           opt->id == OID_DEBUG_MASCOT_COLOR ||
            opt->id == OID_PRIMARY_THEME ||
            opt->id == OID_SECONDARY_THEME;
 }
@@ -570,7 +607,7 @@ static int current_hw_tier_idx(const VoxConfig *cfg) {
 }
 
 static const char *lang_theme_for(const VoxConfig *cfg, const char *lang) {
-    if (!cfg || !lang || !*lang) return "gemini";
+    if (!cfg || !lang || !*lang) return "rose";
     char *low = volly_utf8_tolower(lang);
     const char *tn = (const char *)volly_map_get(&cfg->lang_themes, low);
     free(low);
@@ -579,19 +616,21 @@ static const char *lang_theme_for(const VoxConfig *cfg, const char *lang) {
 
 static int opt_choice_count(OptId id) {
     switch (id) {
-        case OID_POSITION:        return 7;
-        case OID_THEME:           return 6;
-        case OID_CAPTIONS:        return 3;
-        case OID_HW_TIER:         return 4;
-        case OID_REMOVE_MODELS:   return 2;
-        case OID_CLEANUP_MODE:    return 4;
-        case OID_KV_CACHE:        return 3;
-        case OID_IDLE_UNLOAD:     return 5;
-        case OID_MAX_RECORD:      return 5;
-        case OID_PRIMARY_LANG:    return 10;
-        case OID_SECONDARY_LANG:  return 10;
-        case OID_PRIMARY_THEME:   return 6;
-        case OID_SECONDARY_THEME: return 6;
+        case OID_POSITION:           return 7;
+        case OID_THEME:              return 7;
+        case OID_CAPTIONS:           return 3;
+        case OID_DEBUG_MASCOT:       return 3;
+        case OID_DEBUG_MASCOT_COLOR: return 3;
+        case OID_HW_TIER:            return 4;
+        case OID_REMOVE_MODELS:      return 2;
+        case OID_CLEANUP_MODE:       return 4;
+        case OID_KV_CACHE:           return 3;
+        case OID_IDLE_UNLOAD:        return 5;
+        case OID_MAX_RECORD:         return 5;
+        case OID_PRIMARY_LANG:       return 10;
+        case OID_SECONDARY_LANG:     return 10;
+        case OID_PRIMARY_THEME:      return 7;
+        case OID_SECONDARY_THEME:    return 7;
         case OID_HIST_RAM:        return 8;
         case OID_HIST_DISK:       return 8;
         case OID_PAIR_HOST:       return 4;
@@ -603,19 +642,21 @@ static int opt_choice_count(OptId id) {
 
 static const char *opt_choice_label(OptId id, int idx) {
     switch (id) {
-        case OID_POSITION:        return kPosLabels[CLAMP(idx, 0, 6)];
-        case OID_THEME:           return kThemeLabels[CLAMP(idx, 0, 5)];
-        case OID_CAPTIONS:        return kCapLabels[CLAMP(idx, 0, 2)];
-        case OID_HW_TIER:         return kTierLabels[CLAMP(idx, 0, 3)];
-        case OID_REMOVE_MODELS:   return kRmModLabels[CLAMP(idx, 0, 1)];
-        case OID_CLEANUP_MODE:    return kCleanupLabels[CLAMP(idx, 0, 3)];
-        case OID_KV_CACHE:        return kKvLabels[CLAMP(idx, 0, 2)];
-        case OID_IDLE_UNLOAD:     return kIdleLabels[CLAMP(idx, 0, 4)];
-        case OID_MAX_RECORD:      return kMaxRecLabels[CLAMP(idx, 0, 4)];
-        case OID_PRIMARY_LANG:    return kLangLabels[CLAMP(idx, 0, 9)];
-        case OID_SECONDARY_LANG:  return kLangLabels[CLAMP(idx, 0, 9)];
-        case OID_PRIMARY_THEME:   return kThemeLabels[CLAMP(idx, 0, 5)];
-        case OID_SECONDARY_THEME: return kThemeLabels[CLAMP(idx, 0, 5)];
+        case OID_POSITION:           return kPosLabels[CLAMP(idx, 0, 6)];
+        case OID_THEME:              return kThemeLabels[CLAMP(idx, 0, 6)];
+        case OID_CAPTIONS:           return kCapLabels[CLAMP(idx, 0, 2)];
+        case OID_DEBUG_MASCOT:       return kMascotLabels[CLAMP(idx, 0, 2)];
+        case OID_DEBUG_MASCOT_COLOR: return kMascotColorLabels[CLAMP(idx, 0, 2)];
+        case OID_HW_TIER:            return kTierLabels[CLAMP(idx, 0, 3)];
+        case OID_REMOVE_MODELS:      return kRmModLabels[CLAMP(idx, 0, 1)];
+        case OID_CLEANUP_MODE:       return kCleanupLabels[CLAMP(idx, 0, 3)];
+        case OID_KV_CACHE:           return kKvLabels[CLAMP(idx, 0, 2)];
+        case OID_IDLE_UNLOAD:        return kIdleLabels[CLAMP(idx, 0, 4)];
+        case OID_MAX_RECORD:         return kMaxRecLabels[CLAMP(idx, 0, 4)];
+        case OID_PRIMARY_LANG:       return kLangLabels[CLAMP(idx, 0, 9)];
+        case OID_SECONDARY_LANG:     return kLangLabels[CLAMP(idx, 0, 9)];
+        case OID_PRIMARY_THEME:      return kThemeLabels[CLAMP(idx, 0, 6)];
+        case OID_SECONDARY_THEME:    return kThemeLabels[CLAMP(idx, 0, 6)];
         case OID_HIST_RAM:        return kRamLabels[CLAMP(idx, 0, 7)];
         case OID_HIST_DISK:       return kDiskLabels[CLAMP(idx, 0, 7)];
         case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 3)];
@@ -635,13 +676,15 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_PREVIEW_ENABLED:  return c->preview_enabled ? 1.0 : 0.0;
         case OID_PREVIEW_INTERVAL: return (double)c->preview_interval_ms;
 
-        case OID_POSITION:         return (double)c->position;
-        case OID_THEME:            return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, s->active_lang));
-        case OID_GLOW_INTENSITY:   return c->glow_intensity;
-        case OID_CAPTIONS:         return (double)c->preview_expressive;
-        case OID_EDGE_MARGIN:      return (double)c->edge_margin_px;
-        case OID_SIDE_MARGIN:      return (double)c->side_margin_px;
-        case OID_AUTO_HIDE:        return c->auto_hide_secs;
+        case OID_POSITION:           return (double)c->position;
+        case OID_THEME:              return (double)find_str_idx(kThemeNames, 7, lang_theme_for(c, s->active_lang));
+        case OID_GLOW_INTENSITY:     return c->glow_intensity;
+        case OID_CAPTIONS:           return (double)c->preview_expressive;
+        case OID_EDGE_MARGIN:        return (double)c->edge_margin_px;
+        case OID_SIDE_MARGIN:        return (double)c->side_margin_px;
+        case OID_AUTO_HIDE:          return c->auto_hide_secs;
+        case OID_DEBUG_MASCOT:       return (double)c->debug_mascot_hud;
+        case OID_DEBUG_MASCOT_COLOR: return (double)c->debug_mascot_color;
 
         case OID_HW_TIER:          return (double)current_hw_tier_idx(c);
         case OID_REMOVE_MODELS:    return 0.0;
@@ -667,8 +710,8 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
 
         case OID_PRIMARY_LANG:     return (double)find_str_idx(kLangCodes, 10, c->primary_language);
         case OID_SECONDARY_LANG:   return (double)find_str_idx(kLangCodes, 10, c->secondary_language);
-        case OID_PRIMARY_THEME:    return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, c->primary_language));
-        case OID_SECONDARY_THEME:  return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, c->secondary_language));
+        case OID_PRIMARY_THEME:    return (double)find_str_idx(kThemeNames, 7, lang_theme_for(c, c->primary_language));
+        case OID_SECONDARY_THEME:  return (double)find_str_idx(kThemeNames, 7, lang_theme_for(c, c->secondary_language));
 
         case OID_WAKE_ENABLED:     return c->wake_enabled ? 1.0 : 0.0;
         case OID_WAKE_THRESHOLD:   return c->wake_threshold;
@@ -1012,7 +1055,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         }
         case OID_THEME: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 5);
+            int idx = CLAMP((int)lrint(raw_val), 0, 6);
             const char *tname = kThemeNames[idx];
             const char *lang  = (s->active_lang && *s->active_lang) ? s->active_lang : s->cfg.primary_language;
             if (volly_str_ieq(tname, "crimson")) {
@@ -1083,6 +1126,20 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             fmt_toml_double(tval, sizeof(tval), "%.1f", s->cfg.auto_hide_secs);
             volly_config_write_key(p, "hud", "auto_hide_secs", tval);
             break;
+        case OID_DEBUG_MASCOT: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            s->cfg.debug_mascot_hud = (VoxMascotHudMode)idx;
+            snprintf(tval, sizeof(tval), "\"%s\"", kMascotNames[idx]);
+            volly_config_write_key(p, "debug", "mascot_hud", tval);
+            break;
+        }
+        case OID_DEBUG_MASCOT_COLOR: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            s->cfg.debug_mascot_color = (VoxMascotColorMode)idx;
+            snprintf(tval, sizeof(tval), "\"%s\"", kMascotColorNames[idx]);
+            volly_config_write_key(p, "debug", "mascot_color", tval);
+            break;
+        }
 
         case OID_HW_TIER: {
             int idx = CLAMP((int)lrint(raw_val), 0, 3);
@@ -1180,7 +1237,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         }
         case OID_PRIMARY_THEME: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 5);
+            int idx = CLAMP((int)lrint(raw_val), 0, 6);
             const char *l = s->cfg.primary_language ? s->cfg.primary_language : "en";
             volly_map_set(&s->cfg.lang_themes, l, volly_strdup(kThemeNames[idx]));
             snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
@@ -1188,7 +1245,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         }
         case OID_SECONDARY_THEME: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 5);
+            int idx = CLAMP((int)lrint(raw_val), 0, 6);
             const char *l = s->cfg.secondary_language ? s->cfg.secondary_language : "tr";
             volly_map_set(&s->cfg.lang_themes, l, volly_strdup(kThemeNames[idx]));
             snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
@@ -2179,7 +2236,8 @@ static void draw_option_row_pass(
 ) {
     if (alpha <= 0.01) return;
     const SettingCat *cat = &kCategories[cat_idx];
-    for (int i = 0; i < cat->opt_count; i++) {
+    int n_opts = cat_visible_opt_count(s, cat_idx);
+    for (int i = 0; i < n_opts; i++) {
         double rel = (double)i - opt_val;
         double d   = fabs(rel);
         if (d > 3.2) continue;
@@ -2294,16 +2352,53 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
         } else if (opt->id == OID_CAPTIONS) {
             draw_captions_preview(s, cr, opt_cx, prev_y, ea);
 
+        } else if (opt->id == OID_DEBUG_MASCOT || opt->id == OID_DEBUG_MASCOT_COLOR) {
+            if (opt->id == OID_DEBUG_MASCOT && s->cfg.debug_mascot_hud == VOX_MASCOT_HUD_OFF) {
+                draw_mini_waveform_preview(s, cr, opt_cx, prev_y, ea);
+            } else {
+                VoxMascotColorMode cm = s->cfg.debug_mascot_color;
+                bool use_acc = (cm != VOX_MASCOT_COLOR_INK);
+                VoxRgb theme_acc = cols[0];
+                double lum = 0.2126 * theme_acc.r + 0.7152 * theme_acc.g + 0.0722 * theme_acc.b;
+                if (lum < 0.36) {
+                    double lift = (0.36 - lum) * 0.45;
+                    theme_acc.r = CLAMP(theme_acc.r + (1.0 - theme_acc.r) * lift, 0.0, 1.0);
+                    theme_acc.g = CLAMP(theme_acc.g + (1.0 - theme_acc.g) * lift, 0.0, 1.0);
+                    theme_acc.b = CLAMP(theme_acc.b + (1.0 - theme_acc.b) * lift, 0.0, 1.0);
+                }
+                const VoxRgb *acc_ptr = (cm == VOX_MASCOT_COLOR_THEME) ? &theme_acc : NULL;
+                vox_render_mascot_rose(cr, opt_cx, prev_y + dir * 4.0, 27.0 * ea, &s->debug_mascot_pose, acc_ptr, use_acc);
+            }
+
         } else if (opt->id == OID_THEME || opt->id == OID_GLOW_INTENSITY ||
                    opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME) {
             double st = (opt->id == OID_THEME) ? CLAMP(s->custom_studio_spring.value, 0.0, 1.0) : 0.0;
+            bool show_mascot = (s->cfg.debug_mascot_hud != VOX_MASCOT_HUD_OFF);
+            VoxMascotColorMode cm = s->cfg.debug_mascot_color;
+            bool use_acc = (cm != VOX_MASCOT_COLOR_INK);
+            VoxRgb theme_acc = cols[0];
+            double lum = 0.2126 * theme_acc.r + 0.7152 * theme_acc.g + 0.0722 * theme_acc.b;
+            if (lum < 0.36) {
+                double lift = (0.36 - lum) * 0.45;
+                theme_acc.r = CLAMP(theme_acc.r + (1.0 - theme_acc.r) * lift, 0.0, 1.0);
+                theme_acc.g = CLAMP(theme_acc.g + (1.0 - theme_acc.g) * lift, 0.0, 1.0);
+                theme_acc.b = CLAMP(theme_acc.b + (1.0 - theme_acc.b) * lift, 0.0, 1.0);
+            }
+            const VoxRgb *acc_ptr = (cm == VOX_MASCOT_COLOR_THEME) ? &theme_acc : NULL;
+
             if (st > 0.01) {
-                /* Custom Theme Studio: 3 glowing Color Orbs + live voice-reactive 22-bar waveform above! */
+                /* Custom Theme Studio: 3 glowing Color Orbs + live voice-reactive Mascot OR 22-bar waveform above! */
                 double orb_y  = pill_cy + dir * (60.0 + 6.0 * st);
-                double wave_y = pill_cy + dir * (114.0 + 4.0 * st);
+                double wave_y = pill_cy + dir * (118.0 + 4.0 * st);
                 paint_soft_mist(s, cr, opt_cx, pill_cy + dir * 88.0, 340.0, 74.0, 0.72 * st * ea);
                 draw_custom_color_orbs(s, cr, opt_cx, orb_y, ea * st, s->custom_row == 3);
-                draw_mini_waveform_preview(s, cr, opt_cx, wave_y, ea);
+                if (show_mascot) {
+                    vox_render_mascot_rose(cr, opt_cx, wave_y, 26.0 * ea, &s->debug_mascot_pose, acc_ptr, use_acc);
+                } else {
+                    draw_mini_waveform_preview(s, cr, opt_cx, wave_y, ea);
+                }
+            } else if (show_mascot) {
+                vox_render_mascot_rose(cr, opt_cx, prev_y + dir * 4.0, 27.0 * ea, &s->debug_mascot_pose, acc_ptr, use_acc);
             } else {
                 draw_mini_waveform_preview(s, cr, opt_cx, prev_y, ea);
             }
@@ -2725,6 +2820,34 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         vox_spring_step(&s->meter_spring, 0.0, dt);
     }
 
+    bool want_mascot_tick = s->editing && (
+        opt->id == OID_DEBUG_MASCOT_COLOR ||
+        (opt->id == OID_DEBUG_MASCOT && s->cfg.debug_mascot_hud != VOX_MASCOT_HUD_OFF) ||
+        (s->cfg.debug_mascot_hud != VOX_MASCOT_HUD_OFF &&
+         (opt->id == OID_THEME || opt->id == OID_GLOW_INTENSITY ||
+          opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME))
+    );
+    if (want_mascot_tick) {
+        VollyMascotInput minp;
+        memset(&minp, 0, sizeof(minp));
+        minp.state = VOLLY_MASCOT_LISTENING;
+        minp.personality = (s->cfg.debug_mascot_hud == VOX_MASCOT_HUD_CALM)
+            ? VOLLY_PERSONALITY_CALM : VOLLY_PERSONALITY_PLAYFUL;
+        g_mutex_lock(&s->mascot_mu);
+        bool fresh = (s->mascot_af_us > 0 && (g_get_monotonic_time() - s->mascot_af_us) < 140000);
+        VollyMascotAudioFrame af = s->mascot_af;
+        g_mutex_unlock(&s->mascot_mu);
+        if (fresh) {
+            double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
+            double gm = (live_db >= s->cfg.audio_noise_gate_db) ? 1.0 : 0.0;
+            minp.voice_level      = af.voice_level      * gm;
+            minp.voice_peak       = af.voice_peak       * gm;
+            minp.voice_brightness = af.voice_brightness * gm;
+            for (int b = 0; b < VOLLY_ROSE_PETALS; b++) minp.band_energy[b] = af.band_energy[b] * gm;
+        }
+        volly_mascot_step(&s->debug_mascot, &minp, dt, &s->debug_mascot_pose);
+    }
+
     int req_w = (((int)lrint(s->pill_w_spring.value + s->pill_kick.value)) / 2) * 2;
     if (req_w < 220) req_w = 220;
     if (req_w != s->last_pill_req_w) {
@@ -2854,8 +2977,25 @@ static gboolean on_key_pressed(
     bool editing_pos = (s->editing && current_opt(s)->id == OID_POSITION);
     bool fine = ((state & GDK_SHIFT_MASK) != 0);
 
-    /* Direct Ctrl+C (copy host pairing link) & Ctrl+V (paste & pair remote server) shortcuts! */
+    /* Direct Ctrl+C (copy host pairing link), Ctrl+V (paste & pair), & Secret Ctrl+Shift+D (dev unlock)! */
     if ((state & GDK_CONTROL_MASK) != 0) {
+        if ((state & GDK_SHIFT_MASK) != 0 && (keyval == GDK_KEY_d || keyval == GDK_KEY_D)) {
+            s->debug_unlocked = !s->debug_unlocked;
+            s->custom_studio  = false;
+            s->editing        = false;
+            if (s->debug_unlocked) {
+                s->focus_rail = false;
+                settings_switch_category(s, 1, +1); /* HUD */
+                s->opt_idx[1] = 7;                  /* Hidden Mascot · Dev */
+                vox_spring_reset(&s->opt_spring, 7.0);
+                volly_mascot_trigger_wake(&s->debug_mascot);
+            } else if (s->opt_idx[1] >= kCategories[1].opt_count) {
+                s->opt_idx[1] = kCategories[1].opt_count - 1;
+                if (s->cat_idx == 1) vox_spring_reset(&s->opt_spring, (double)s->opt_idx[1]);
+            }
+            sync_mic_meter(s);
+            return TRUE;
+        }
         OptId cur_id = current_opt(s)->id;
         if ((keyval == GDK_KEY_c || keyval == GDK_KEY_C) &&
             (cur_id == OID_PAIR_HOST || cur_id == OID_SRV_ENABLED)) {
@@ -2969,7 +3109,7 @@ static gboolean on_key_pressed(
         } else if (s->focus_rail) {
             settings_switch_category(s, (s->cat_idx - 1 + SET_CAT_COUNT) % SET_CAT_COUNT, -1);
         } else {
-            int n = kCategories[s->cat_idx].opt_count;
+            int n = cat_visible_opt_count(s, s->cat_idx);
             s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] - 1 + n) % n;
         }
         return TRUE;
@@ -2983,7 +3123,7 @@ static gboolean on_key_pressed(
         } else if (s->focus_rail) {
             settings_switch_category(s, (s->cat_idx + 1) % SET_CAT_COUNT, +1);
         } else {
-            int n = kCategories[s->cat_idx].opt_count;
+            int n = cat_visible_opt_count(s, s->cat_idx);
             s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + 1) % n;
         }
         return TRUE;
@@ -3029,7 +3169,7 @@ static gboolean on_key_pressed(
             /* Pressing Enter on "Custom" inside HUD -> Theme launches the Real-Time Custom Theme Studio! */
             if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) &&
                 cid == OID_THEME &&
-                (int)lrint(opt_get_value(s, OID_THEME)) == 5) {
+                (int)lrint(opt_get_value(s, OID_THEME)) == 6) {
                 custom_theme_enter(s);
                 sync_mic_meter(s);
                 return TRUE;
@@ -3088,7 +3228,7 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
     } else if (s->focus_rail) {
         settings_switch_category(s, (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT, dir);
     } else {
-        int n = kCategories[s->cat_idx].opt_count;
+        int n = cat_visible_opt_count(s, s->cat_idx);
         s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n;
     }
     return TRUE;
@@ -3259,6 +3399,10 @@ int vox_settings_run(const char *config_path) {
     SettingsApp s;
     memset(&s, 0, sizeof(s));
     g_mutex_init(&s.probe_mu);
+    g_mutex_init(&s.mascot_mu);
+    volly_mascot_init(&s.debug_mascot, 0);
+    const char *dbg_env = g_getenv("VOLLY_DEBUG");
+    s.debug_unlocked = (dbg_env && g_strcmp0(dbg_env, "1") == 0);
     s.config_path = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_paths_init(&s.paths);
 
@@ -3341,6 +3485,7 @@ int vox_settings_run(const char *config_path) {
     g_free(s.config_path);
     vox_config_clear(&s.cfg);
     vox_paths_clear(&s.paths);
+    g_mutex_clear(&s.mascot_mu);
     g_mutex_clear(&s.probe_mu);
     return status;
 }

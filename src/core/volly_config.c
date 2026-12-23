@@ -10,7 +10,7 @@
 #define VOLLY_DEFAULT_POSITION "bottom-center"
 #endif
 #ifndef VOLLY_DEFAULT_PALETTE
-#define VOLLY_DEFAULT_PALETTE "gemini"
+#define VOLLY_DEFAULT_PALETTE "rose"
 #endif
 #ifndef VOLLY_DEFAULT_LLM_URL
 #define VOLLY_DEFAULT_LLM_URL "http://127.0.0.1:11434/v1/chat/completions"
@@ -33,6 +33,7 @@ static const char *const kPositionNames[] = {
 };
 
 static const char *const kPaletteNames[] = {
+    [VOLLY_PAL_ROSE]    = "rose",
     [VOLLY_PAL_GEMINI]  = "gemini",
     [VOLLY_PAL_MATUGEN] = "matugen",
     [VOLLY_PAL_AURORA]  = "aurora",
@@ -136,6 +137,39 @@ bool volly_net_codec_parse(const char *name, VollyNetCodec *out) {
 
 const char *volly_net_codec_name(VollyNetCodec codec) {
     return ((size_t)codec < VOLLY_ARRAY_LEN(kNetCodecNames)) ? kNetCodecNames[codec] : "auto";
+}
+
+static const char *const kMascotHudNames[]   = { "off", "playful", "calm" };
+static const char *const kMascotColorNames[] = { "theme", "rose", "ink" };
+
+bool volly_mascot_hud_parse(const char *name, VollyMascotHudMode *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kMascotHudNames); i++) {
+        if (volly_str_ieq(name, kMascotHudNames[i])) {
+            *out = (VollyMascotHudMode)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *volly_mascot_hud_name(VollyMascotHudMode mode) {
+    return ((size_t)mode < VOLLY_ARRAY_LEN(kMascotHudNames)) ? kMascotHudNames[mode] : "off";
+}
+
+bool volly_mascot_color_parse(const char *name, VollyMascotColorMode *out) {
+    if (!name || !out) return false;
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kMascotColorNames); i++) {
+        if (volly_str_ieq(name, kMascotColorNames[i])) {
+            *out = (VollyMascotColorMode)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *volly_mascot_color_name(VollyMascotColorMode mode) {
+    return ((size_t)mode < VOLLY_ARRAY_LEN(kMascotColorNames)) ? kMascotColorNames[mode] : "theme";
 }
 
 double volly_expressive_px(double u, double min_px, double max_px, double curve) {
@@ -592,6 +626,18 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             cfg->remote_auto_fallback = volly_str_ieq(val, "true");
         }
     }
+
+    if (volly_str_eq(section, "debug")) {
+        if (volly_str_eq(key, "mascot_hud")) {
+            char *s = unquote_string(val);
+            volly_mascot_hud_parse(s, &cfg->debug_mascot_hud);
+            free(s);
+        } else if (volly_str_eq(key, "mascot_color")) {
+            char *s = unquote_string(val);
+            volly_mascot_color_parse(s, &cfg->debug_mascot_color);
+            free(s);
+        }
+    }
 }
 
 void volly_config_clear(VollyConfig *cfg) {
@@ -635,7 +681,7 @@ void volly_config_load(
     volly_config_clear(cfg);
     *cfg = (VollyConfig){
         .position               = VOLLY_POS_BOTTOM_CENTER,
-        .palette                = VOLLY_PAL_GEMINI,
+        .palette                = VOLLY_PAL_ROSE,
         .cleanup_mode           = VOLLY_CLEANUP_FAITHFUL,
         .preview_expressive     = VOLLY_EXPR_CHAR,
         .glow_intensity         = 1.0,

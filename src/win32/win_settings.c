@@ -92,7 +92,7 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
     }, 6 },
     { "HUD", {
         { WOID_POSITION,         "Position",     WOPT_CHOICE,   0.0,    6.0,   1.0, false },
-        { WOID_THEME,            "Theme",        WOPT_CHOICE,   0.0,    5.0,   1.0, false },
+        { WOID_THEME,            "Theme",        WOPT_CHOICE,   0.0,    6.0,   1.0, false },
         { WOID_GLOW_INTENSITY,   "Glow",         WOPT_SLIDER,   0.0,    1.8,   0.1, false },
         { WOID_CAPTIONS,         "Captions",     WOPT_CHOICE,   0.0,    2.0,   1.0, false },
         { WOID_EDGE_MARGIN,      "Edge Margin",  WOPT_SLIDER,   8.0,   64.0,   4.0, false },
@@ -113,8 +113,8 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
     { "Language", {
         { WOID_PRIMARY_LANG,     "Primary",      WOPT_CHOICE,   0.0,    9.0,   1.0, false },
         { WOID_SECONDARY_LANG,   "Secondary",    WOPT_CHOICE,   0.0,    9.0,   1.0, false },
-        { WOID_PRIMARY_THEME,    "Primary Glow", WOPT_CHOICE,   0.0,    5.0,   1.0, false },
-        { WOID_SECONDARY_THEME,  "Second Glow",  WOPT_CHOICE,   0.0,    5.0,   1.0, false },
+        { WOID_PRIMARY_THEME,    "Primary Glow", WOPT_CHOICE,   0.0,    6.0,   1.0, false },
+        { WOID_SECONDARY_THEME,  "Second Glow",  WOPT_CHOICE,   0.0,    6.0,   1.0, false },
     }, 4 },
     { "Wake", {
         { WOID_WAKE_ENABLED,     "Hey Volly",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -150,8 +150,8 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
 
 static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
 static const char *const kPosLabels[]     = { "Bottom", "Bot-Left", "Bot-Right", "Top", "Top-Left", "Top-Right", "Center" };
-static const char *const kThemeNames[]    = { "gemini", "aurora", "sunset", "crimson", "matugen", "custom" };
-static const char *const kThemeLabels[]   = { "Gemini", "Aurora", "Sunset", "Crimson", "Matugen", "Custom" };
+static const char *const kThemeNames[]    = { "rose", "gemini", "aurora", "sunset", "crimson", "matugen", "custom" };
+static const char *const kThemeLabels[]   = { "Rose", "Gemini", "Aurora", "Sunset", "Crimson", "Matugen", "Custom" };
 static const char *const kStopLabels[]    = { "Start", "Mid", "Glow" };
 static const char *const kChanLabels[]    = { "Hue", "Sat", "Light" };
 static const char *const kCapNames[]      = { "char", "word", "off" };
@@ -307,6 +307,7 @@ static void resolve_palette(const VollyConfig *cfg, const char *lang, VollyGlowR
             for (size_t i = 0; i < 3; i++) parse_hex_rgb(cfg->custom_colors[i < cfg->custom_color_count ? i : cfg->custom_color_count - 1], &out[i]);
             return;
         }
+        if (volly_str_ieq(tn, "rose"))    { out[0]=(VollyGlowRgb){0.89,0.34,0.43}; out[1]=(VollyGlowRgb){0.76,0.22,0.44}; out[2]=(VollyGlowRgb){0.96,0.50,0.58}; return; }
         if (volly_str_ieq(tn, "aurora"))  { out[0]=(VollyGlowRgb){0.08,0.90,0.66}; out[1]=(VollyGlowRgb){0.14,0.72,1.00}; out[2]=(VollyGlowRgb){0.54,0.34,1.00}; return; }
         if (volly_str_ieq(tn, "sunset"))  { out[0]=(VollyGlowRgb){1.00,0.32,0.42}; out[1]=(VollyGlowRgb){0.96,0.28,0.68}; out[2]=(VollyGlowRgb){0.56,0.32,0.98}; return; }
         if (volly_str_ieq(tn, "crimson")) { out[0]=(VollyGlowRgb){0.91,0.12,0.20}; out[1]=(VollyGlowRgb){1.00,0.30,0.35}; out[2]=(VollyGlowRgb){1.00,0.52,0.56}; return; }
@@ -315,6 +316,8 @@ static void resolve_palette(const VollyConfig *cfg, const char *lang, VollyGlowR
     }
     if (cfg->palette == VOLLY_PAL_CUSTOM && cfg->custom_color_count > 0) {
         for (size_t i = 0; i < 3; i++) parse_hex_rgb(cfg->custom_colors[i < cfg->custom_color_count ? i : cfg->custom_color_count - 1], &out[i]);
+    } else if (cfg->palette == VOLLY_PAL_ROSE) {
+        out[0]=(VollyGlowRgb){0.89,0.34,0.43}; out[1]=(VollyGlowRgb){0.76,0.22,0.44}; out[2]=(VollyGlowRgb){0.96,0.50,0.58};
     } else if (cfg->palette == VOLLY_PAL_AURORA) {
         out[0]=(VollyGlowRgb){0.08,0.90,0.66}; out[1]=(VollyGlowRgb){0.14,0.72,1.00}; out[2]=(VollyGlowRgb){0.54,0.34,1.00};
     } else if (cfg->palette == VOLLY_PAL_SUNSET) {
@@ -490,7 +493,7 @@ static void sync_mic_meter(WinSettings *s) {
 static int opt_choice_count(WinOptId id) {
     switch (id) {
         case WOID_POSITION: return 7;
-        case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return 6;
+        case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return 7;
         case WOID_CAPTIONS: case WOID_KV_CACHE: case WOID_REM_CODEC: case WOID_PAIR_REMOTE: return 3;
         case WOID_HW_TIER: case WOID_CLEANUP_MODE: case WOID_PAIR_HOST: return 4;
         case WOID_IDLE_UNLOAD: case WOID_MAX_RECORD: return 5;
@@ -504,7 +507,7 @@ static int opt_choice_count(WinOptId id) {
 static const char *opt_choice_label(WinOptId id, int idx) {
     switch (id) {
         case WOID_POSITION: return kPosLabels[iclamp(idx, 0, 6)];
-        case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return kThemeLabels[iclamp(idx, 0, 5)];
+        case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return kThemeLabels[iclamp(idx, 0, 6)];
         case WOID_CAPTIONS: return kCapLabels[iclamp(idx, 0, 2)];
         case WOID_HW_TIER: return kTierLabels[iclamp(idx, 0, 3)];
         case WOID_REMOVE_MODELS: return kRmModLabels[iclamp(idx, 0, 1)];
@@ -533,7 +536,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_PREVIEW_ENABLED:  return c->preview_enabled ? 1.0 : 0.0;
         case WOID_PREVIEW_INTERVAL: return (double)c->preview_interval_ms;
         case WOID_POSITION:         return (double)c->position;
-        case WOID_THEME:            return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, s->active_lang));
+        case WOID_THEME:            return (double)find_str_idx(kThemeNames, 7, lang_theme_for(c, s->active_lang));
         case WOID_GLOW_INTENSITY:   return c->glow_intensity;
         case WOID_CAPTIONS:         return (double)c->preview_expressive;
         case WOID_EDGE_MARGIN:      return (double)c->edge_margin_px;
@@ -560,8 +563,8 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_GAME_MODE:        return c->game_mode_enabled ? 1.0 : 0.0;
         case WOID_PRIMARY_LANG:     return (double)find_str_idx(kLangCodes, 10, c->primary_language);
         case WOID_SECONDARY_LANG:   return (double)find_str_idx(kLangCodes, 10, c->secondary_language);
-        case WOID_PRIMARY_THEME:    return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, c->primary_language));
-        case WOID_SECONDARY_THEME:  return (double)find_str_idx(kThemeNames, 6, lang_theme_for(c, c->secondary_language));
+        case WOID_PRIMARY_THEME:    return (double)find_str_idx(kThemeNames, 7, lang_theme_for(c, c->primary_language));
+        case WOID_SECONDARY_THEME:  return (double)find_str_idx(kThemeNames, 7, lang_theme_for(c, c->secondary_language));
         case WOID_WAKE_ENABLED:     return c->wake_enabled ? 1.0 : 0.0;
         case WOID_WAKE_THRESHOLD:   return c->wake_threshold;
         case WOID_WAKE_VERIFY:      return c->wake_verify_audio ? 1.0 : 0.0;
@@ -881,7 +884,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             break;
         }
         case WOID_THEME: {
-            int idx = iclamp((int)lrint(raw_val), 0, 5);
+            int idx = iclamp((int)lrint(raw_val), 0, 6);
             const char *tname = kThemeNames[idx];
             const char *lang  = s->active_lang[0] ? s->active_lang : s->cfg->primary_language;
             if (volly_str_ieq(tname, "crimson")) {
@@ -1050,7 +1053,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             break;
         }
         case WOID_PRIMARY_THEME: {
-            int idx = iclamp((int)lrint(raw_val), 0, 5);
+            int idx = iclamp((int)lrint(raw_val), 0, 6);
             const char *l = s->cfg->primary_language ? s->cfg->primary_language : "en";
             volly_map_set(&s->cfg->lang_themes, l, volly_strdup(kThemeNames[idx]));
             snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
@@ -1058,7 +1061,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             break;
         }
         case WOID_SECONDARY_THEME: {
-            int idx = iclamp((int)lrint(raw_val), 0, 5);
+            int idx = iclamp((int)lrint(raw_val), 0, 6);
             const char *l = s->cfg->secondary_language ? s->cfg->secondary_language : "tr";
             volly_map_set(&s->cfg->lang_themes, l, volly_strdup(kThemeNames[idx]));
             snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
@@ -2104,7 +2107,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         win_exec_pair_host(s);
                     } else if (cid == WOID_PAIR_REMOTE) {
                         win_exec_pair_remote(s);
-                    } else if (wp == VK_RETURN && cid == WOID_THEME && (int)lrint(opt_get_value(s, WOID_THEME)) == 5) {
+                    } else if (wp == VK_RETURN && cid == WOID_THEME && (int)lrint(opt_get_value(s, WOID_THEME)) == 6) {
                         custom_theme_enter(s); sync_mic_meter(s);
                     } else if (wp == VK_RETURN) { s->editing = false; sync_mic_meter(s); }
                 } else if (s->focus_rail) {

@@ -1452,6 +1452,8 @@ static bool test_core_mascot_rig(void) {
     ASSERT_TRUE(pose.polish_morph > 0.80);
 
     inp.state = VOLLY_MASCOT_EDITING;
+    inp.voice_level = 0.0;
+    inp.voice_peak  = 0.0;
     for (int f = 0; f < 60; f++) volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
     ASSERT_TRUE(pose.edit_morph > 0.80);
     ASSERT_EQ_INT(pose.mood, VOLLY_MOOD_EDIT);
@@ -1482,6 +1484,106 @@ static bool test_core_mascot_rig(void) {
     volly_mascot_trigger_wake(&eng);
     volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
     ASSERT_EQ_INT(pose.mood, VOLLY_MOOD_WAKE_PERK);
+
+    /* Zero white-flash direct color interpolation across Crimson -> Sage -> Gold -> Amber! */
+    volly_mascot_init(&eng, 42);
+    VollyMascotInput cin = { .state = VOLLY_MASCOT_LISTENING, .voice_level = 0.35 };
+    for (int f = 0; f < 30; f++) volly_mascot_step(&eng, &cin, 1.0 / 60.0, &pose);
+    ASSERT_NEAR(pose.color_w[VOLLY_MPAL_ROSE], 1.0, 0.01);
+
+    cin.state = VOLLY_MASCOT_SENT;
+    for (int f = 0; f < 45; f++) {
+        volly_mascot_step(&eng, &cin, 1.0 / 60.0, &pose);
+        double wsum = 0.0;
+        for (int c = 0; c < VOLLY_MPAL_COUNT; c++) wsum += pose.color_w[c];
+        ASSERT_NEAR(wsum, 1.0, 1e-6);
+        /* Chalk (white) weight MUST remain 0.0 throughout Crimson -> Sage! */
+        ASSERT_TRUE(pose.color_w[VOLLY_MPAL_CHALK] < 1e-6);
+        ASSERT_TRUE(pose.accent_rgb[0] <= 0.90 && pose.accent_rgb[1] <= 0.80 && pose.accent_rgb[2] <= 0.64);
+    }
+    ASSERT_NEAR(pose.color_w[VOLLY_MPAL_SAGE], 1.0, 0.02);
+
+    cin.state = VOLLY_MASCOT_EDITING;
+    for (int f = 0; f < 45; f++) {
+        volly_mascot_step(&eng, &cin, 1.0 / 60.0, &pose);
+        ASSERT_TRUE(pose.color_w[VOLLY_MPAL_CHALK] < 1e-6);
+    }
+    ASSERT_NEAR(pose.color_w[VOLLY_MPAL_GOLD], 1.0, 0.02);
+
+    /* Real 5-band Goertzel vocal spectral analyzer: 190 Hz hum vs 3700 Hz sibilant */
+    float pcm_low[512], pcm_high[512];
+    for (size_t i = 0; i < 512; i++) {
+        pcm_low[i]  = 0.15f * sinf(2.0f * 3.14159265f * 190.0f  * (float)i / 16000.0f);
+        pcm_high[i] = 0.15f * sinf(2.0f * 3.14159265f * 3700.0f * (float)i / 16000.0f);
+    }
+    VollyMascotAudioFrame af_low, af_high;
+    volly_mascot_analyze_pcm(pcm_low,  512, 16000, 1.0, &af_low);
+    volly_mascot_analyze_pcm(pcm_high, 512, 16000, 1.0, &af_high);
+    ASSERT_TRUE(af_low.band_energy[0]  > af_low.band_energy[4]  * 3.0);
+    ASSERT_TRUE(af_high.band_energy[4] > af_high.band_energy[0] * 3.0);
+    ASSERT_TRUE(af_high.voice_brightness > af_low.voice_brightness + 0.4);
+
+    /* Over-engineered Listening sub-moods: Whisper -> Conversational -> Flowing Cadence -> Surge -> Waiting */
+    volly_mascot_init(&eng, 99);
+    VollyMascotInput lin = { .state = VOLLY_MASCOT_LISTENING, .voice_level = 0.10, .voice_peak = 0.14 };
+    for (int f = 0; f < 20; f++) volly_mascot_step(&eng, &lin, 1.0 / 60.0, &pose);
+    ASSERT_EQ_INT(pose.mood, VOLLY_MOOD_WHISPER);
+
+    /* Rapid syllable bursts (~5.5 Hz) trigger VOLLY_MOOD_RAPID + travelling wave */
+    for (int f = 0; f < 75; f++) {
+        double t = (double)f / 60.0;
+        double burst = (fmod(t, 0.18) < 0.05) ? 1.0 : 0.0;
+        lin.voice_level      = 0.30 + 0.15 * burst;
+        lin.voice_peak       = 0.15 + 0.55 * burst;
+        lin.voice_brightness = 0.55;
+        lin.band_energy[f % VOLLY_ROSE_PETALS] = 0.70 * burst;
+        volly_mascot_step(&eng, &lin, 1.0 / 60.0, &pose);
+    }
+    ASSERT_EQ_INT(pose.mood, VOLLY_MOOD_RAPID);
+
+    /* Silence > 0.8s transitions smoothly to VOLLY_MOOD_WAITING, then > 5.2s to VOLLY_MOOD_PEEKING */
+    memset(&lin, 0, sizeof(lin));
+    lin.state = VOLLY_MASCOT_LISTENING;
+    for (int f = 0; f < 70; f++) volly_mascot_step(&eng, &lin, 1.0 / 60.0, &pose);
+    ASSERT_EQ_INT(pose.mood, VOLLY_MOOD_WAITING);
+    for (int f = 0; f < 280; f++) volly_mascot_step(&eng, &lin, 1.0 / 60.0, &pose);
+    ASSERT_TRUE(pose.mood == VOLLY_MOOD_PEEKING || pose.mood == VOLLY_MOOD_BLINK);
+
+    /* Aperture Blink trigger in Idle enters VOLLY_MOOD_BLINK cleanly */
+    volly_mascot_init(&eng, 123);
+    VollyMascotInput bin = { .state = VOLLY_MASCOT_IDLE };
+    volly_mascot_step(&eng, &bin, 1.0 / 60.0, &pose);
+    volly_mascot_trigger_blink(&eng, true);
+    for (int f = 0; f < 3; f++) volly_mascot_step(&eng, &bin, 1.0 / 60.0, &pose);
+    ASSERT_EQ_INT(pose.mood, VOLLY_MOOD_BLINK);
+
+    /* Loud vocal emphasis in Playful mode triggers exact 72-degree (2*PI/5) celebratory twirl */
+    volly_mascot_init(&eng, 77);
+    VollyMascotInput sinp = { .state = VOLLY_MASCOT_LISTENING, .personality = VOLLY_PERSONALITY_PLAYFUL };
+    volly_mascot_step(&eng, &sinp, 1.0 / 60.0, &pose);
+    sinp.voice_level = 0.85; sinp.voice_peak = 0.92; sinp.band_energy[2] = 0.90;
+    volly_mascot_step(&eng, &sinp, 1.0 / 60.0, &pose);
+    ASSERT_TRUE(eng.twirl_target > 1.2);
+
+    /* Voice Edit live scribbling stylus reacts to voice level */
+    VollyMascotInput ein = { .state = VOLLY_MASCOT_EDITING, .voice_level = 0.55, .voice_peak = 0.65 };
+    for (int f = 0; f < 25; f++) volly_mascot_step(&eng, &ein, 1.0 / 60.0, &pose);
+    ASSERT_EQ_INT(pose.mood, VOLLY_MOOD_SCRIBBLE);
+
+    /* Hidden [debug] mascot_hud & mascot_color + built-in "rose" palette parsing */
+    VollyPalette rpal = VOLLY_PAL_GEMINI;
+    ASSERT_TRUE(volly_palette_parse("rose", &rpal) && rpal == VOLLY_PAL_ROSE);
+    ASSERT_STR_EQ(volly_palette_name(VOLLY_PAL_ROSE), "rose");
+    VollyMascotHudMode mhm = VOLLY_MASCOT_HUD_OFF;
+    ASSERT_TRUE(volly_mascot_hud_parse("playful", &mhm) && mhm == VOLLY_MASCOT_HUD_PLAYFUL);
+    ASSERT_TRUE(volly_mascot_hud_parse("calm",    &mhm) && mhm == VOLLY_MASCOT_HUD_CALM);
+    ASSERT_TRUE(volly_mascot_hud_parse("off",     &mhm) && mhm == VOLLY_MASCOT_HUD_OFF);
+    ASSERT_STR_EQ(volly_mascot_hud_name(VOLLY_MASCOT_HUD_PLAYFUL), "playful");
+    VollyMascotColorMode mcm = VOLLY_MASCOT_COLOR_THEME;
+    ASSERT_TRUE(volly_mascot_color_parse("rose",  &mcm) && mcm == VOLLY_MASCOT_COLOR_ROSE);
+    ASSERT_TRUE(volly_mascot_color_parse("ink",   &mcm) && mcm == VOLLY_MASCOT_COLOR_INK);
+    ASSERT_TRUE(volly_mascot_color_parse("theme", &mcm) && mcm == VOLLY_MASCOT_COLOR_THEME);
+    ASSERT_STR_EQ(volly_mascot_color_name(VOLLY_MASCOT_COLOR_INK), "ink");
     return true;
 }
 

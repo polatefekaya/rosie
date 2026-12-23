@@ -1,7 +1,8 @@
 /* Pure Cairo Monolithic Architectural Wild-Rose Aperture renderer (Pentagram / Apple SF Symbol grade).
  *
  * Strictly passes the 1-color solid-ink brand test across ALL 8 states (Idle, Listen, Polish,
- * Voice Edit, Pause ||, Sent ✓, Cancel ×, Alert !). Zero translucent haze, zero neon halos!
+ * Voice Edit, Pause ||, Sent ✓, Cancel ×, Alert !). Uses direct sum-to-1 palette weight springs
+ * from VollyMascotPose so every color transition blends directly with ZERO white flash!
  */
 #include "mascot_render.h"
 
@@ -54,11 +55,26 @@ void vox_render_mascot_rose(
     const double ink_g = 0.96;
     const double ink_b = 0.98;
 
-    /* Refined editorial botanical palette (zero neon AI slop!) */
-    VoxRgb rose_acc  = accent_opt ? *accent_opt : (VoxRgb){ 0.89, 0.34, 0.43 };
-    VoxRgb sage_acc  = { 0.36, 0.78, 0.62 };
-    VoxRgb gold_acc  = { 0.94, 0.72, 0.28 }; /* matches Volly's signature Voice Edit warm gold! */
-    VoxRgb amber_acc = { 0.95, 0.56, 0.26 }; /* crisp alert amber */
+    /* Direct continuous color blend from pose->color_w (sum == 1.0 identically -> ZERO white flash!).
+     * Honors optional Matugen / custom theme override in the VOLLY_PAL_ROSE slot automatically. */
+    double base_r = pose->accent_rgb[0];
+    double base_g = pose->accent_rgb[1];
+    double base_b = pose->accent_rgb[2];
+    if (accent_opt) {
+        const VoxRgb pal[VOLLY_MPAL_COUNT] = {
+            [VOLLY_MPAL_ROSE]  = *accent_opt,
+            [VOLLY_MPAL_GOLD]  = { 0.94, 0.72, 0.28 },
+            [VOLLY_MPAL_CHALK] = { ink_r, ink_g, ink_b },
+            [VOLLY_MPAL_SAGE]  = { 0.36, 0.78, 0.62 },
+            [VOLLY_MPAL_AMBER] = { 0.95, 0.56, 0.26 },
+        };
+        base_r = base_g = base_b = 0.0;
+        for (int c = 0; c < VOLLY_MPAL_COUNT; c++) {
+            base_r += pose->color_w[c] * pal[c].r;
+            base_g += pose->color_w[c] * pal[c].g;
+            base_b += pose->color_w[c] * pal[c].b;
+        }
+    }
 
     cairo_save(cr);
     cairo_translate(cr, cx, cy);
@@ -68,42 +84,15 @@ void vox_render_mascot_rose(
         if (pt->alpha <= 0.01) continue;
 
         double gm = mclamp(pt->glyph_mode, 0.0, 1.0);
-
-        double pr = ink_r, pg = ink_g, pb = ink_b;
+        double pr, pg, pb;
         if (use_accent) {
-            if (pose->cancel_morph > 0.35) {
-                double t = mclamp((pose->cancel_morph - 0.35) / 0.65, 0.0, 1.0);
-                pr = ink_r + (rose_acc.r - ink_r) * t;
-                pg = ink_g + (rose_acc.g - ink_g) * t;
-                pb = ink_b + (rose_acc.b - ink_b) * t;
-            } else if (pose->sent_morph > 0.25) {
-                double t = mclamp((pose->sent_morph - 0.25) / 0.75, 0.0, 1.0);
-                pr = ink_r + (sage_acc.r - ink_r) * (0.90 * t);
-                pg = ink_g + (sage_acc.g - ink_g) * (0.90 * t);
-                pb = ink_b + (sage_acc.b - ink_b) * (0.90 * t);
-            } else if (pose->edit_morph > 0.25) {
-                double t = mclamp((pose->edit_morph - 0.25) / 0.75, 0.0, 1.0);
-                pr = ink_r + (gold_acc.r - ink_r) * (0.92 * t);
-                pg = ink_g + (gold_acc.g - ink_g) * (0.92 * t);
-                pb = ink_b + (gold_acc.b - ink_b) * (0.92 * t);
-            } else if (pose->alert_morph > 0.25) {
-                double t = mclamp((pose->alert_morph - 0.25) / 0.75, 0.0, 1.0);
-                pr = ink_r + (amber_acc.r - ink_r) * (0.92 * t);
-                pg = ink_g + (amber_acc.g - ink_g) * (0.92 * t);
-                pb = ink_b + (amber_acc.b - ink_b) * (0.92 * t);
-            } else if (pose->pause_morph > 0.25) {
-                double t = mclamp((pose->pause_morph - 0.25) / 0.75, 0.0, 1.0);
-                pr = rose_acc.r + (ink_r - rose_acc.r) * t;
-                pg = rose_acc.g + (ink_g - rose_acc.g) * t;
-                pb = rose_acc.b + (ink_b - rose_acc.b) * t;
-            } else {
-                double lift = 0.16 * pt->emphasis;
-                pr = rose_acc.r + (1.0 - rose_acc.r) * lift;
-                pg = rose_acc.g + (1.0 - rose_acc.g) * lift;
-                pb = rose_acc.b + (1.0 - rose_acc.b) * lift;
-            }
+            /* Subtle sunlit tonal lift on active acoustic / breeze / polish blades (fades out cleanly on glyphs) */
+            double lift = 0.19 * pt->emphasis * (1.0 - gm);
+            pr = mclamp(base_r + (1.0 - base_r) * lift, 0.0, 1.0);
+            pg = mclamp(base_g + (1.0 - base_g) * lift, 0.0, 1.0);
+            pb = mclamp(base_b + (1.0 - base_b) * lift, 0.0, 1.0);
         } else {
-            double val = (pose->polish_morph > 0.05) ? (0.72 + 0.28 * pt->emphasis) : (0.88 + 0.12 * pt->emphasis);
+            double val = (pose->polish_morph > 0.05) ? (0.72 + 0.28 * pt->emphasis) : (0.84 + 0.16 * pt->emphasis);
             pr = ink_r * val;
             pg = ink_g * val;
             pb = ink_b * val;
@@ -115,7 +104,6 @@ void vox_render_mascot_rose(
             double x1 = pt->bar_p1.x * radius, y1 = pt->bar_p1.y * radius;
             double br = fmax(1.0, pt->bar_radius * radius);
             if (hypot(x1 - x0, y1 - y0) < 0.8) {
-                /* Perfect circular dot (e.g. bottom of '!') */
                 cairo_set_source_rgba(cr, pr, pg, pb, pt->alpha);
                 cairo_arc(cr, x0, y0, br, 0.0, 2.0 * M_PI);
                 cairo_fill(cr);

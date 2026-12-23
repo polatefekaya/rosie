@@ -15,6 +15,7 @@
 #define VOX_POS_TOP_RIGHT     VOLLY_POS_TOP_RIGHT
 #define VOX_POS_CENTER        VOLLY_POS_CENTER
 
+#define VOX_PAL_ROSE          VOLLY_PAL_ROSE
 #define VOX_PAL_GEMINI        VOLLY_PAL_GEMINI
 #define VOX_PAL_MATUGEN       VOLLY_PAL_MATUGEN
 #define VOX_PAL_AURORA        VOLLY_PAL_AURORA
@@ -30,12 +31,21 @@
 #define VOX_EXPR_WORD         VOLLY_EXPR_WORD
 #define VOX_EXPR_OFF          VOLLY_EXPR_OFF
 
-typedef VollyPosition       VoxPosition;
-typedef VollyPalette        VoxPalette;
-typedef VollyCleanupMode    VoxCleanupMode;
-typedef VollyExpressiveMode VoxExpressiveMode;
-typedef VollyNamedTheme     VoxNamedTheme;
-typedef VollyConfig         VoxConfig;
+#define VOX_MASCOT_HUD_OFF       VOLLY_MASCOT_HUD_OFF
+#define VOX_MASCOT_HUD_PLAYFUL   VOLLY_MASCOT_HUD_PLAYFUL
+#define VOX_MASCOT_HUD_CALM      VOLLY_MASCOT_HUD_CALM
+#define VOX_MASCOT_COLOR_THEME   VOLLY_MASCOT_COLOR_THEME
+#define VOX_MASCOT_COLOR_ROSE    VOLLY_MASCOT_COLOR_ROSE
+#define VOX_MASCOT_COLOR_INK     VOLLY_MASCOT_COLOR_INK
+
+typedef VollyPosition        VoxPosition;
+typedef VollyPalette         VoxPalette;
+typedef VollyCleanupMode     VoxCleanupMode;
+typedef VollyExpressiveMode  VoxExpressiveMode;
+typedef VollyMascotHudMode   VoxMascotHudMode;
+typedef VollyMascotColorMode VoxMascotColorMode;
+typedef VollyNamedTheme      VoxNamedTheme;
+typedef VollyConfig          VoxConfig;
 
 #define vox_config_load          volly_config_load
 #define vox_config_clear         volly_config_clear
@@ -49,5 +59,9 @@ typedef VollyConfig         VoxConfig;
 #define vox_cleanup_mode_name    volly_cleanup_mode_name
 #define vox_expressive_parse     volly_expressive_parse
 #define vox_expressive_name      volly_expressive_name
+#define vox_mascot_hud_parse     volly_mascot_hud_parse
+#define vox_mascot_hud_name      volly_mascot_hud_name
+#define vox_mascot_color_parse   volly_mascot_color_parse
+#define vox_mascot_color_name    volly_mascot_color_name
 
 #endif /* VOLLY_CONFIG_H */

@@ -9,7 +9,6 @@
 #include "audio/audio.h"
 #include "config.h"
 #include "core/volly_mascot.h"
-#include "core/volly_pipeline.h"
 #include "mascot_render.h"
 #include "theme.h"
 
@@ -30,20 +29,19 @@
 #define LAB_SURF_H 430
 
 typedef struct {
-    VoxConfig         cfg;
-    VollyMascotEngine eng;
-    VollyMascotPose   pose;
-    VollyMascotState  state;
+    VoxConfig              cfg;
+    VollyMascotEngine      eng;
+    VollyMascotPose        pose;
+    VollyMascotState       state;
+    VollyMascotPersonality personality;
 
-    /* Live PipeWire microphone capture */
-    VoxAudioStream   *audio;
-    bool              mic_live;
-    bool              mic_available;
-    GMutex            mic_lock;
-    double            mic_level;
-    double            mic_peak;
-    double            mic_bands[VOLLY_ROSE_PETALS];
-    int64_t           last_pcm_us;
+    /* Live PipeWire microphone capture (real 5-band vocal Goertzel + brightness) */
+    VoxAudioStream        *audio;
+    bool                   mic_live;
+    bool                   mic_available;
+    GMutex                 mic_lock;
+    VollyMascotAudioFrame  mic_frame;
+    int64_t                last_pcm_us;
 
     /* UI & animation state */
     GtkApplication   *app;
@@ -65,34 +63,11 @@ static void on_lab_pcm(const float *samples, size_t count, void *userdata) {
     MascotLab *lab = (MascotLab *)userdata;
     if (!lab || !samples || count == 0) return;
 
-    double lvl = volly_pipeline_measure_level(samples, count, &lab->cfg);
-    float pk = 0.0f;
-    for (size_t i = 0; i < count; i++) {
-        float a = fabsf(samples[i]);
-        if (a > pk) pk = a;
-    }
-    double norm_pk = lclamp(pow((double)pk * 3.8, 0.72), 0.0, 1.0);
-
-    /* Slice current audio buffer into 5 energy bands to give the 5 petals organic acoustic breath */
-    double bands[VOLLY_ROSE_PETALS];
-    size_t seg = count / VOLLY_ROSE_PETALS;
-    if (seg < 1) seg = 1;
-    for (size_t b = 0; b < VOLLY_ROSE_PETALS; b++) {
-        size_t s0 = b * seg;
-        size_t s1 = (b + 1 < VOLLY_ROSE_PETALS) ? (s0 + seg) : count;
-        if (s0 >= count) { bands[b] = 0.0; continue; }
-        double sum_sq = 0.0;
-        for (size_t i = s0; i < s1 && i < count; i++) {
-            sum_sq += (double)samples[i] * (double)samples[i];
-        }
-        double rms = sqrt(sum_sq / (double)(s1 - s0));
-        bands[b] = lclamp(pow(rms * 8.5, 0.74), 0.0, 1.0);
-    }
+    VollyMascotAudioFrame af;
+    volly_mascot_analyze_pcm(samples, count, 16000, lab->cfg.audio_gain, &af);
 
     g_mutex_lock(&lab->mic_lock);
-    lab->mic_level   = lvl;
-    lab->mic_peak    = norm_pk;
-    memcpy(lab->mic_bands, bands, sizeof(bands));
+    lab->mic_frame   = af;
     lab->last_pcm_us = g_get_monotonic_time();
     g_mutex_unlock(&lab->mic_lock);
 }
@@ -240,16 +215,17 @@ static void on_lab_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height
     if (lab->state == VOLLY_MASCOT_CANCELLED) st_name = "Cancelled";
     if (lab->state == VOLLY_MASCOT_ALERT)     st_name = "Alert";
 
-    char status_line[160];
-    snprintf(status_line, sizeof(status_line), "%s · %s  —  %s",
+    char status_line[192];
+    snprintf(status_line, sizeof(status_line), "%s · %s  —  %s  ·  %s",
              st_name, volly_mascot_mood_name(lab->pose.mood),
+             lab->personality == VOLLY_PERSONALITY_PLAYFUL ? "Playful" : "Calm",
              lab->mic_live ? "Live Mic" : "Simulated Voice");
     draw_text_centered(cr, status_line, w * 0.5, 356.0, 12.2, PANGO_WEIGHT_MEDIUM, 0.92, 0.94, 0.96, 0.84 * ep);
 
     draw_text_centered(
         cr,
-        "[1] Idle  [2] Listen  [3] Polish  [4] Edit  [5] Pause ||  [6] Sent ✓  [7] Cancel ×  [8] Alert !  [Space] Wake  [M] Mic  [Esc]",
-        w * 0.5, 388.0, 10.4, PANGO_WEIGHT_NORMAL, 0.76, 0.80, 0.86, 0.62 * ep
+        "[1] Idle [2] Listen [3] Polish [4] Edit [5] || [6] ✓ [7] × [8] !  [Space] Wake [B] Blink [P] Playful/Calm [M] Mic [Esc]",
+        w * 0.5, 388.0, 10.2, PANGO_WEIGHT_NORMAL, 0.76, 0.80, 0.86, 0.62 * ep
     );
 }
 
@@ -273,28 +249,73 @@ static gboolean on_lab_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer ud
 
     VollyMascotInput inp;
     memset(&inp, 0, sizeof(inp));
-    inp.state = lab->state;
+    inp.state       = lab->state;
+    inp.personality = lab->personality;
 
-    if (lab->state == VOLLY_MASCOT_LISTENING) {
+    if (lab->state == VOLLY_MASCOT_LISTENING || lab->state == VOLLY_MASCOT_EDITING) {
         if (lab->mic_live) {
             g_mutex_lock(&lab->mic_lock);
             int64_t age_us = g_get_monotonic_time() - lab->last_pcm_us;
             double decay = (age_us > 120000) ? 0.0 : 1.0;
-            inp.voice_level = lab->mic_level * decay;
-            inp.voice_peak  = lab->mic_peak  * decay;
+            inp.voice_level      = lab->mic_frame.voice_level      * decay;
+            inp.voice_peak       = lab->mic_frame.voice_peak       * decay;
+            inp.voice_brightness = lab->mic_frame.voice_brightness * decay;
             for (size_t i = 0; i < VOLLY_ROSE_PETALS; i++) {
-                inp.band_energy[i] = lab->mic_bands[i] * decay;
+                inp.band_energy[i] = lab->mic_frame.band_energy[i] * decay;
             }
             g_mutex_unlock(&lab->mic_lock);
         } else {
-            double t = lab->anim_time;
-            double phrase = fmax(0.0, sin(t * 1.15) * 0.7 + 0.35);
-            double syll   = pow(0.5 + 0.5 * sin(t * 7.2 + sin(t * 2.1) * 1.3), 1.5);
-            double lvl    = lclamp(phrase * (0.18 + 0.82 * syll), 0.0, 1.0);
-            inp.voice_level = lvl;
-            inp.voice_peak  = lclamp(lvl * (0.7 + 0.4 * sin(t * 11.0)), 0.0, 1.0);
+            /* 18-second expressive vocal story loop showcasing every Playful Listening & Edit mood:
+             *   0.0-3.0s : Whisper Curl
+             *   3.0-6.5s : Conversational Flow (distinct warm/bright syllables + eager petals)
+             *   6.5-9.5s : Playful Flow (brisk rapid dictation + musical sway)
+             *   9.5-11.8s: Joyful Twirl (loud emphasis + exact 72-deg celebratory spin!)
+             *  11.8-18.0s: Pause-Wait -> Aperture Blink -> Peeking Left/Right -> Delighted Resume Perk! */
+            double c = fmod(lab->anim_time, 18.0);
+            double lvl = 0.0, pk = 0.0, br = 0.35;
+            double focus_band = 2.0;
+
+            if (c < 3.0) {
+                double syll = pow(0.5 + 0.5 * sin(c * 9.5), 2.2);
+                lvl = 0.06 + 0.09 * syll;
+                pk  = 0.11 + 0.14 * syll;
+                br  = 0.62;
+                focus_band = 2.6 + 1.1 * sin(c * 2.1);
+            } else if (c < 6.5) {
+                double t = c - 3.0;
+                double syll = pow(0.5 + 0.5 * sin(t * 14.5 + 0.6 * sin(t * 3.1)), 2.0);
+                lvl = 0.22 + 0.34 * syll;
+                pk  = lclamp(lvl * 1.25 + 0.15 * pow(syll, 3.0), 0.0, 1.0);
+                br  = 0.35 + 0.35 * (0.5 + 0.5 * sin(t * 5.2));
+                focus_band = 1.8 + 1.6 * sin(t * 3.8);
+            } else if (c < 9.5) {
+                double t = c - 6.5;
+                double syll = pow(0.5 + 0.5 * sin(t * 28.0), 2.4);
+                lvl = 0.26 + 0.32 * syll;
+                pk  = lclamp(0.24 + 0.68 * syll, 0.0, 1.0);
+                br  = 0.52 + 0.28 * sin(t * 9.0);
+                focus_band = fmod(t * 4.5, 5.0);
+            } else if (c < 11.8) {
+                double t = c - 9.5;
+                double env  = sin(lclamp(t / 2.3, 0.0, 1.0) * M_PI);
+                double syll = 0.65 + 0.35 * sin(t * 18.0);
+                lvl = lclamp(0.45 + 0.52 * env * syll, 0.0, 1.0);
+                pk  = lclamp(lvl * 1.15, 0.0, 1.0);
+                br  = 0.30 + 0.40 * env;
+                focus_band = 2.0 + 1.4 * cos(t * 4.2);
+            } else {
+                lvl = 0.0;
+                pk  = 0.0;
+                br  = 0.0;
+            }
+
+            inp.voice_level      = lvl;
+            inp.voice_peak       = pk;
+            inp.voice_brightness = br;
             for (size_t i = 0; i < VOLLY_ROSE_PETALS; i++) {
-                inp.band_energy[i] = lclamp(lvl * (0.55 + 0.45 * sin(t * 6.0 + (double)i * 1.25)), 0.0, 1.0);
+                double dist = fabs((double)i - focus_band);
+                double shape = exp(-dist * dist * 0.42);
+                inp.band_energy[i] = lclamp(lvl * (0.35 + 0.90 * shape), 0.0, 1.0);
             }
         }
     }
@@ -327,6 +348,15 @@ static gboolean on_lab_key(
         case GDK_KEY_8: lab->state = VOLLY_MASCOT_ALERT;     return TRUE;
         case GDK_KEY_space:
             volly_mascot_trigger_wake(&lab->eng);
+            return TRUE;
+        case GDK_KEY_b:
+        case GDK_KEY_B:
+            volly_mascot_trigger_blink(&lab->eng, true);
+            return TRUE;
+        case GDK_KEY_p:
+        case GDK_KEY_P:
+            lab->personality = (lab->personality == VOLLY_PERSONALITY_PLAYFUL)
+                ? VOLLY_PERSONALITY_CALM : VOLLY_PERSONALITY_PLAYFUL;
             return TRUE;
         case GDK_KEY_m:
         case GDK_KEY_M:

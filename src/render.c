@@ -79,6 +79,11 @@ static void resolve_builtin_palette(VoxPalette pal, const VoxConfig *cfg, const 
             out[1] = (VoxRgb){0.96, 0.28, 0.68}; /* rose magenta */
             out[2] = (VoxRgb){0.56, 0.32, 0.98}; /* twilight violet */
             return;
+        case VOX_PAL_ROSE:
+            out[0] = (VoxRgb){0.89, 0.34, 0.43}; /* Wild Rose Crimson (#E3576E) */
+            out[1] = (VoxRgb){0.76, 0.22, 0.44}; /* Velvet Berry-Rose (#C23870) */
+            out[2] = (VoxRgb){0.96, 0.50, 0.58}; /* Sunlit Petal Blush (#F58094) */
+            return;
         case VOX_PAL_GEMINI:
         default:
             out[0] = (VoxRgb){0.24, 0.52, 1.00}; /* electric blue */
@@ -89,7 +94,7 @@ static void resolve_builtin_palette(VoxPalette pal, const VoxConfig *cfg, const 
 }
 
 void vox_render_resolve_palette(const VoxConfig *cfg, const VoxTheme *theme, VoxRgb out[3]) {
-    resolve_builtin_palette(cfg ? cfg->palette : VOX_PAL_GEMINI, cfg, theme, out);
+    resolve_builtin_palette(cfg ? cfg->palette : VOX_PAL_ROSE, cfg, theme, out);
 }
 
 void vox_render_resolve_palette_for_lang(

@@ -7,6 +7,7 @@
 #define VOLLY_ASR_H
 
 #include "config.h"
+#include "core/volly_mascot.h"
 #include "preview/preview.h"
 #include "state.h"
 
@@ -39,6 +40,7 @@ typedef struct {
                                 VoxAsrAudioLevelCb level_cb, void *level_userdata);
     void        (*daemon_reload)(void *handle, const VoxConfig *cfg);
     void        (*daemon_stop)(void *handle);
+    bool        (*daemon_get_mascot_audio)(void *handle, VollyMascotAudioFrame *out);
 } VoxAsrBackend;
 
 /* Provided by whichever src/asr/asr_<ASR_BACKEND>.c is compiled in. */

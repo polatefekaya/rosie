@@ -11,11 +11,13 @@
 #include "caption.h"
 #include "config.h"
 #include "core/volly_glow.h"
+#include "core/volly_mascot.h"
 #include "core/volly_media.h"
 #include "core/volly_server.h"
 #include "deliver.h"
 #include "core/volly_tls.h"
 #include "llm/llm.h"
+#include "mascot_render.h"
 #include "physics.h"
 #include "preview/preview.h"
 #include "render.h"
@@ -32,6 +34,7 @@
 #include <gtk4-layer-shell.h>
 #include <json-glib/json-glib.h>
 #include <math.h>
+#include <pango/pangocairo.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -143,7 +146,23 @@ typedef struct {
     VoxSpring vol_spring;
     uint8_t   sock_buf[64];
     size_t    sock_buf_len;
+
+    /* Hidden developer-only pill-less Wild Rose Mascot HUD (`[debug] mascot_hud`) */
+    VollyMascotEngine mascot;
+    VollyMascotPose   mascot_pose;
+    bool              mascot_cancel_flash;
+    char             *mascot_warn_text;
 } HudApp;
+
+static bool hud_mascot_active(const HudApp *h) {
+    return h && h->cfg.debug_mascot_hud != VOLLY_MASCOT_HUD_OFF;
+}
+
+static void hud_sync_shell_visibility(HudApp *h) {
+    if (!h || !h->shell) return;
+    bool hide_pill = hud_mascot_active(h) && h->mode != VOX_MODE_LANG_SWITCH;
+    gtk_widget_set_visible(h->shell, !hide_pill);
+}
 
 /* Forward declarations */
 static void hud_ensure_ticking(HudApp *h);
@@ -508,6 +527,7 @@ static void hud_reload_configs_if_changed(HudApp *h) {
             h->last_edge_margin = -1;
             hud_apply_position(h);
         }
+        hud_sync_shell_visibility(h);
         if (h->asr_daemon && vox_asr_backend()->daemon_reload) {
             vox_asr_backend()->daemon_reload(h->asr_daemon, &h->cfg);
         }
@@ -551,6 +571,7 @@ static void hud_apply_edge_margin(HudApp *h, int margin_px) {
 
 static void hud_show_window(HudApp *h) {
     h->target_opacity = 1.0;
+    hud_sync_shell_visibility(h);
     if (!gtk_widget_get_visible(h->win)) {
         /* Start gently tucked near the screen edge so the pill glides up out of the
          * bezel-welded bloom with zero cut line!
@@ -636,6 +657,8 @@ static void hud_show_warning(HudApp *h, const char *title, const char *detail) {
     h->mode = VOX_MODE_WARNING;
     h->mode_started_us = g_get_monotonic_time();
     h->auto_hide_secs = 4.2;
+    g_free(h->mascot_warn_text);
+    h->mascot_warn_text = g_strdup((detail && *detail) ? detail : ((title && *title) ? title : "Notice"));
     hud_set_mode_css(h, VOX_MODE_WARNING);
     gtk_widget_set_visible(h->timer_label, FALSE);
     gtk_label_set_text(GTK_LABEL(h->status_label), (title && *title) ? title : "Notice");
@@ -689,11 +712,14 @@ static void hud_check_routed_notice(HudApp *h) {
 }
 
 static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
+    VoxAsrState prev_asr = h->asr_state;
+    VoxDisplayMode prev_mode = h->mode;
     h->asr_state = next;
     int64_t now = g_get_monotonic_time();
     hud_reload_configs_if_changed(h);
 
     if (next == VOX_ASR_RECORDING) {
+        h->mascot_cancel_flash = false;
         /* Pause playing media (YouTube/Spotify/etc.) cleanly while dictating; resumed on IDLE. */
         if (!h->preview_mode && h->cfg.audio_auto_pause_media) {
             volly_media_pause_if_playing();
@@ -726,6 +752,9 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         if (!resuming) {
             h->accumulated_secs = 0.0;
             vox_caption_clear(h->caption);
+            if (hud_mascot_active(h)) {
+                volly_mascot_trigger_wake(&h->mascot);
+            }
         } else if (pbuf) {
             vox_caption_set_plain(h->caption, pbuf, VOX_CAP_KINETIC);
         } else if (vox_caption_has_text(h->caption)) {
@@ -841,8 +870,33 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             g_autofree char *old = g_strdup(h->active_lang ? h->active_lang : h->cfg.primary_language);
             hud_show_lang_switch(h, old, disk_lang);
         } else if (h->mode != VOX_MODE_WARNING && h->mode != VOX_MODE_LANG_SWITCH) {
-            /* Once transcription/paste finishes, dismiss cleanly — keep language toast & warnings visible! */
-            h->target_opacity = 0.0;
+            if (hud_mascot_active(h)) {
+                bool delivered = (prev_asr == VOX_ASR_TRANSCRIBING &&
+                                  vox_file_mtime_us(h->paths.last_text) > h->transcribe_start_mtime);
+                if (delivered) {
+                    /* Joyful Sage ✓ sequential pen-stroke & proud bounce before gliding out! */
+                    h->mode = VOX_MODE_DONE;
+                    h->mascot_cancel_flash = false;
+                    h->mode_started_us = now;
+                    h->auto_hide_secs  = 0.85;
+                    vox_caption_clear(h->caption);
+                    hud_show_window(h);
+                } else if (prev_asr == VOX_ASR_RECORDING || prev_asr == VOX_ASR_TRANSCRIBING ||
+                           prev_mode == VOX_MODE_PAUSED) {
+                    /* Brief crisp × nope-shake before gliding out! */
+                    h->mode = VOX_MODE_DONE;
+                    h->mascot_cancel_flash = true;
+                    h->mode_started_us = now;
+                    h->auto_hide_secs  = 0.55;
+                    vox_caption_clear(h->caption);
+                    hud_show_window(h);
+                } else {
+                    h->target_opacity = 0.0;
+                }
+            } else {
+                /* Once transcription/paste finishes, dismiss cleanly — keep language toast & warnings visible! */
+                h->target_opacity = 0.0;
+            }
         }
         hud_sync_wake_listener(h);
     } else {
@@ -1201,6 +1255,53 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
         gtk_widget_queue_draw(h->progress_area);
     }
 
+    /* Advance Playful Soul v2 Wild Rose Aperture at native VSync when Mascot HUD debug mode is active! */
+    if (hud_mascot_active(h) && h->mode != VOX_MODE_HIDDEN && h->mode != VOX_MODE_LANG_SWITCH) {
+        VollyMascotInput minp;
+        memset(&minp, 0, sizeof(minp));
+        minp.personality = (h->cfg.debug_mascot_hud == VOLLY_MASCOT_HUD_CALM)
+            ? VOLLY_PERSONALITY_CALM : VOLLY_PERSONALITY_PLAYFUL;
+
+        if (h->mode == VOX_MODE_RECORDING) {
+            minp.state = h->edit_mode ? VOLLY_MASCOT_EDITING : VOLLY_MASCOT_LISTENING;
+            VollyMascotAudioFrame af;
+            bool got_live = (!h->preview_mode && h->asr_daemon &&
+                             vox_asr_backend()->daemon_get_mascot_audio &&
+                             vox_asr_backend()->daemon_get_mascot_audio(h->asr_daemon, &af));
+            if (got_live) {
+                /* Respect configured noise gate so room hum never falsely wakes the petals! */
+                double gate_db = h->cfg.audio_noise_gate_db;
+                double gate_mul = (h->current_db > gate_db) ? 1.0 : 0.0;
+                minp.voice_level      = af.voice_level      * gate_mul;
+                minp.voice_peak       = af.voice_peak       * gate_mul;
+                minp.voice_brightness = af.voice_brightness * gate_mul;
+                for (int b = 0; b < VOLLY_ROSE_PETALS; b++) {
+                    minp.band_energy[b] = af.band_energy[b] * gate_mul;
+                }
+            } else {
+                double vl = CLAMP(h->vol_spring.value, 0.0, 1.0);
+                minp.voice_level      = vl;
+                minp.voice_peak       = CLAMP(h->raw_levels[NUM_BARS - 1], 0.0, 1.0);
+                minp.voice_brightness = 0.45 + 0.30 * sin(h->anim_time * 3.7);
+                for (int b = 0; b < VOLLY_ROSE_PETALS; b++) {
+                    size_t bi = (size_t)((b + 1) * (NUM_BARS / (VOLLY_ROSE_PETALS + 1)));
+                    minp.band_energy[b] = CLAMP(h->raw_levels[bi] * 0.75 + vl * 0.35, 0.0, 1.0);
+                }
+            }
+        } else if (h->mode == VOX_MODE_TRANSCRIBING) {
+            minp.state = VOLLY_MASCOT_POLISHING;
+        } else if (h->mode == VOX_MODE_PAUSED) {
+            minp.state = VOLLY_MASCOT_PAUSED;
+        } else if (h->mode == VOX_MODE_DONE) {
+            minp.state = h->mascot_cancel_flash ? VOLLY_MASCOT_CANCELLED : VOLLY_MASCOT_SENT;
+        } else if (h->mode == VOX_MODE_WARNING) {
+            minp.state = VOLLY_MASCOT_ALERT;
+        } else {
+            minp.state = VOLLY_MASCOT_IDLE;
+        }
+        volly_mascot_step(&h->mascot, &minp, dt, &h->mascot_pose);
+    }
+
     return G_SOURCE_CONTINUE;
 }
 
@@ -1258,6 +1359,8 @@ static void volly_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     int h_px = gtk_widget_get_height(widget);
     if (w <= 4 || h_px <= 4) return;
 
+    bool mascot_mode = hud_mascot_active(h) && h->mode != VOX_MODE_LANG_SWITCH;
+    double enter = CLAMP(h->enter_spring.value, 0.0, 1.0);
     double pw = (double)gtk_widget_get_width(h->shell);
     double ph = (double)gtk_widget_get_height(h->shell);
     if (pw < 10.0) pw = 420.0;
@@ -1269,16 +1372,44 @@ static void volly_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     double pill_right = cx + pw * 0.5;
     double pill_top   = cy - ph * 0.5;
     double pill_bot   = cy + ph * 0.5;
-    graphene_rect_t bounds;
-    if (gtk_widget_compute_bounds(h->shell, widget, &bounds) && bounds.size.width > 1.0f) {
-        pill_left  = (double)bounds.origin.x;
-        pill_right = (double)bounds.origin.x + (double)bounds.size.width;
-        cx         = pill_left + (double)bounds.size.width * 0.5;
-        cy         = (double)bounds.origin.y + (double)bounds.size.height * 0.5;
-        pw         = (double)bounds.size.width;
-        ph         = (double)bounds.size.height;
-        pill_top   = (double)bounds.origin.y;
-        pill_bot   = (double)bounds.origin.y + ph;
+
+    if (mascot_mode) {
+        /* Pill-less floating Wild Rose anchor: glides smoothly out from screen bezel with ZERO box! */
+        VoxPosition pos = h->cfg.position;
+        double em = (double)h->cfg.edge_margin_px;
+        double sm = (double)h->cfg.side_margin_px;
+        pw = 240.0;
+        ph = 56.0;
+        if (pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_TOP_LEFT) {
+            cx = sm + 42.0;
+        } else if (pos == VOX_POS_BOTTOM_RIGHT || pos == VOX_POS_TOP_RIGHT) {
+            cx = (double)w - sm - 42.0;
+        } else {
+            cx = (double)w * 0.5;
+        }
+        if (pos == VOX_POS_BOTTOM_CENTER || pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_BOTTOM_RIGHT) {
+            cy = (double)h_px - em - 30.0 + 22.0 * (1.0 - enter);
+        } else if (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT) {
+            cy = em + 30.0 - 22.0 * (1.0 - enter);
+        } else {
+            cy = (double)h_px * 0.5;
+        }
+        pill_left  = cx - 120.0;
+        pill_right = cx + 120.0;
+        pill_top   = cy - 36.0;
+        pill_bot   = cy + 36.0;
+    } else {
+        graphene_rect_t bounds;
+        if (gtk_widget_compute_bounds(h->shell, widget, &bounds) && bounds.size.width > 1.0f) {
+            pill_left  = (double)bounds.origin.x;
+            pill_right = (double)bounds.origin.x + (double)bounds.size.width;
+            cx         = pill_left + (double)bounds.size.width * 0.5;
+            cy         = (double)bounds.origin.y + (double)bounds.size.height * 0.5;
+            pw         = (double)bounds.size.width;
+            ph         = (double)bounds.size.height;
+            pill_top   = (double)bounds.origin.y;
+            pill_bot   = (double)bounds.origin.y + ph;
+        }
     }
 
     /* 1. Render portable C17 glow buffer -> GPU Vulkan bilinear upscale (zero push_mask FBO!). */
@@ -1303,7 +1434,7 @@ static void volly_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
             { pal[2].r, pal[2].g, pal[2].b },
         },
         .glow_intensity = h->cfg.glow_intensity,
-        .enter_progress = CLAMP(h->enter_spring.value, 0.0, 1.0),
+        .enter_progress = enter,
         .voice_level    = h->vol_spring.value,
         .anim_time      = h->anim_time,
         .edit_mode      = h->edit_mode,
@@ -1323,30 +1454,71 @@ static void volly_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     gtk_snapshot_append_scaled_texture(snap, tex, GSK_SCALING_FILTER_LINEAR, &full);
     g_object_unref(tex);
 
-    /* 2. Draw 144 Hz spring-animated kinetic captions completely UNCLIPPED at full native res! */
-    if (vox_caption_has_text(h->caption)) {
-        VoxPosition pos = h->cfg.position;
-        bool place_above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
-        VoxCaptionAlign align = VOX_CAP_ALIGN_CENTER;
-        double anchor_x = cx;
-        if (pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_TOP_LEFT) {
-            align    = VOX_CAP_ALIGN_LEFT;
-            anchor_x = pill_left;
-        } else if (pos == VOX_POS_BOTTOM_RIGHT || pos == VOX_POS_TOP_RIGHT) {
-            align    = VOX_CAP_ALIGN_RIGHT;
-            anchor_x = pill_right;
-        }
-        double max_cap_w = fmax(pw, 360.0) * CAPTION_WIDTH_MULT;
+    /* 2. Draw floating Wild Rose Aperture (when Mascot HUD debug mode is active) + 144 Hz captions! */
+    bool has_cap = vox_caption_has_text(h->caption);
+    bool has_mwarn = (mascot_mode && h->mode == VOX_MODE_WARNING && h->mascot_warn_text && *h->mascot_warn_text);
+    if (mascot_mode || has_cap) {
         cairo_t *cr = gtk_snapshot_append_cairo(snap, &full);
-        vox_caption_draw(
-            h->caption,
-            cr,
-            round(anchor_x),
-            round(place_above ? pill_top : pill_bot),
-            max_cap_w,
-            place_above,
-            align
-        );
+        if (mascot_mode) {
+            /* Respect user's Mascot Color choice (`Theme` / `Rose` / `Ink`) with ZERO milky washout! */
+            VoxMascotColorMode cm = h->cfg.debug_mascot_color;
+            bool use_accent = (cm != VOX_MASCOT_COLOR_INK);
+            VoxRgb theme_acc = pal[0];
+            double lum = 0.2126 * theme_acc.r + 0.7152 * theme_acc.g + 0.0722 * theme_acc.b;
+            if (lum < 0.36) {
+                /* Lift only genuinely dark colors slightly so they stay legible over dark scrim */
+                double lift = (0.36 - lum) * 0.45;
+                theme_acc.r = CLAMP(theme_acc.r + (1.0 - theme_acc.r) * lift, 0.0, 1.0);
+                theme_acc.g = CLAMP(theme_acc.g + (1.0 - theme_acc.g) * lift, 0.0, 1.0);
+                theme_acc.b = CLAMP(theme_acc.b + (1.0 - theme_acc.b) * lift, 0.0, 1.0);
+            }
+            const VoxRgb *acc_ptr = (cm == VOX_MASCOT_COLOR_THEME) ? &theme_acc : NULL;
+            double mr = 27.0 * (0.76 + 0.24 * enter);
+            vox_render_mascot_rose(cr, cx, cy, mr, &h->mascot_pose, acc_ptr, use_accent);
+
+            if (has_mwarn) {
+                VoxPosition pos = h->cfg.position;
+                bool above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
+                PangoLayout *ly = pango_cairo_create_layout(cr);
+                PangoFontDescription *fd = pango_font_description_new();
+                pango_font_description_set_family(fd, "Inter, Noto Sans, Sans");
+                pango_font_description_set_weight(fd, PANGO_WEIGHT_SEMIBOLD);
+                pango_font_description_set_absolute_size(fd, 13.0 * PANGO_SCALE);
+                pango_layout_set_font_description(ly, fd);
+                pango_layout_set_text(ly, h->mascot_warn_text, -1);
+                int tw = 0, th = 0;
+                pango_layout_get_pixel_size(ly, &tw, &th);
+                double wy = above ? (pill_top - (double)th - 10.0) : (pill_bot + 10.0);
+                cairo_set_source_rgba(cr, 0.98, 0.94, 0.90, 0.94 * enter);
+                cairo_move_to(cr, round(cx - (double)tw * 0.5), round(wy));
+                pango_cairo_show_layout(cr, ly);
+                pango_font_description_free(fd);
+                g_object_unref(ly);
+            }
+        }
+        if (has_cap) {
+            VoxPosition pos = h->cfg.position;
+            bool place_above = !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
+            VoxCaptionAlign align = VOX_CAP_ALIGN_CENTER;
+            double anchor_x = cx;
+            if (pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_TOP_LEFT) {
+                align    = VOX_CAP_ALIGN_LEFT;
+                anchor_x = mascot_mode ? (cx - 24.0) : pill_left;
+            } else if (pos == VOX_POS_BOTTOM_RIGHT || pos == VOX_POS_TOP_RIGHT) {
+                align    = VOX_CAP_ALIGN_RIGHT;
+                anchor_x = mascot_mode ? (cx + 24.0) : pill_right;
+            }
+            double max_cap_w = fmax(pw, 360.0) * CAPTION_WIDTH_MULT;
+            vox_caption_draw(
+                h->caption,
+                cr,
+                round(anchor_x),
+                round(place_above ? pill_top : pill_bot),
+                max_cap_w,
+                place_above,
+                align
+            );
+        }
         cairo_destroy(cr);
     }
 }
@@ -1633,6 +1805,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     for (size_t i = 0; i < NUM_BARS; i++) {
         vox_spring_init(&h.bar_springs[i], 0.08, 330.0, 22.0);
     }
+    volly_mascot_init(&h.mascot, 0);
 
     const char *app_id = opts->preview_mode ? "io.github.volly.Preview" : "io.github.volly.Hud";
     GApplicationFlags flags = opts->preview_mode ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS;
@@ -1687,5 +1860,6 @@ int vox_hud_run(const VoxHudOptions *opts) {
     g_free(h.colors_path);
     g_free(h.active_lang);
     g_free(h.prev_lang);
+    g_free(h.mascot_warn_text);
     return rc;
 }

@@ -152,6 +152,7 @@ static void resolve_palette(const VollyConfig *cfg, const char *lang_code, Volly
         }
         if (volly_str_ieq(tn, "aurora"))  { out[0]=(VollyGlowRgb){0.08,0.90,0.66}; out[1]=(VollyGlowRgb){0.14,0.72,1.00}; out[2]=(VollyGlowRgb){0.54,0.34,1.00}; return; }
         if (volly_str_ieq(tn, "sunset"))  { out[0]=(VollyGlowRgb){1.00,0.32,0.42}; out[1]=(VollyGlowRgb){0.96,0.28,0.68}; out[2]=(VollyGlowRgb){0.56,0.32,0.98}; return; }
+        if (volly_str_ieq(tn, "rose"))    { out[0]=(VollyGlowRgb){0.89,0.34,0.43}; out[1]=(VollyGlowRgb){0.76,0.22,0.44}; out[2]=(VollyGlowRgb){0.96,0.50,0.58}; return; }
         if (volly_str_ieq(tn, "crimson")) { out[0]=(VollyGlowRgb){0.91,0.12,0.20}; out[1]=(VollyGlowRgb){1.00,0.30,0.35}; out[2]=(VollyGlowRgb){1.00,0.52,0.56}; return; }
         if (volly_str_ieq(tn, "matugen")) { out[0]=(VollyGlowRgb){0.35,0.85,0.78}; out[1]=(VollyGlowRgb){0.56,0.75,0.95}; out[2]=(VollyGlowRgb){0.62,0.88,0.84}; return; }
         if (volly_str_ieq(tn, "gemini"))  return;
@@ -162,6 +163,8 @@ static void resolve_palette(const VollyConfig *cfg, const char *lang_code, Volly
             const char *hx = cfg->custom_colors[i < cfg->custom_color_count ? i : cfg->custom_color_count - 1];
             parse_hex_rgb(hx, &out[i]);
         }
+    } else if (cfg->palette == VOLLY_PAL_ROSE) {
+        out[0]=(VollyGlowRgb){0.89,0.34,0.43}; out[1]=(VollyGlowRgb){0.76,0.22,0.44}; out[2]=(VollyGlowRgb){0.96,0.50,0.58};
     } else if (cfg->palette == VOLLY_PAL_AURORA) {
         out[0]=(VollyGlowRgb){0.08,0.90,0.66}; out[1]=(VollyGlowRgb){0.14,0.72,1.00}; out[2]=(VollyGlowRgb){0.54,0.34,1.00};
     } else if (cfg->palette == VOLLY_PAL_SUNSET) {

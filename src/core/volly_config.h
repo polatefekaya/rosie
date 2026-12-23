@@ -29,7 +29,8 @@ typedef enum {
 } VollyPosition;
 
 typedef enum {
-    VOLLY_PAL_GEMINI = 0,
+    VOLLY_PAL_ROSE = 0, /* Signature Wild Rose botanical crimson -> velvet berry -> blush */
+    VOLLY_PAL_GEMINI,
     VOLLY_PAL_MATUGEN,
     VOLLY_PAL_AURORA,
     VOLLY_PAL_SUNSET,
@@ -66,6 +67,18 @@ typedef enum {
     VOLLY_NET_CODEC_PCM16,    /* Uncompressed 16 kHz mono int16 LE (32 KB/s, 0 ms codec latency) */
     VOLLY_NET_CODEC_OPUS,     /* libopus 16 kHz mono VOIP (~24 kbps, ~12x smaller for WAN/5G) */
 } VollyNetCodec;
+
+typedef enum {
+    VOLLY_MASCOT_HUD_OFF = 0, /* Classic frosted glass pill + 26-bar waveform (default) */
+    VOLLY_MASCOT_HUD_PLAYFUL, /* Hidden dev toggle: pill-less Playful Soul v2 Wild Rose */
+    VOLLY_MASCOT_HUD_CALM,    /* Hidden dev toggle: pill-less Calm Swiss Wild Rose */
+} VollyMascotHudMode;
+
+typedef enum {
+    VOLLY_MASCOT_COLOR_THEME = 0, /* Match active HUD / language theme primary color cleanly */
+    VOLLY_MASCOT_COLOR_ROSE,      /* Always signature Wild Rose Crimson (#E3576E) */
+    VOLLY_MASCOT_COLOR_INK,       /* Pure Swiss Monochrome Chalk (#F2F5FA) over any glow */
+} VollyMascotColorMode;
 
 typedef struct {
     char  *colors[VOLLY_MAX_CUSTOM_COLORS];
@@ -187,6 +200,10 @@ typedef struct {
     char               *remote_cert_pin;          /* expected SHA-256 hex fingerprint of server cert */
     VollyNetCodec       remote_codec;             /* "auto" | "pcm16" | "opus" */
     bool                remote_auto_fallback;     /* fall back to local model if remote unreachable */
+
+    /* Undocumented developer-only debug flags ([debug] in config.toml, hidden in UI). */
+    VollyMascotHudMode   debug_mascot_hud;
+    VollyMascotColorMode debug_mascot_color;
 } VollyConfig;
 
 /* Populate cfg with compile-time defaults, then load file + env + CLI overrides. */
@@ -230,6 +247,10 @@ bool        volly_expressive_parse(const char *name, VollyExpressiveMode *out);
 const char *volly_expressive_name(VollyExpressiveMode mode);
 bool        volly_net_codec_parse(const char *name, VollyNetCodec *out);
 const char *volly_net_codec_name(VollyNetCodec codec);
+bool        volly_mascot_hud_parse(const char *name, VollyMascotHudMode *out);
+const char *volly_mascot_hud_name(VollyMascotHudMode mode);
+bool        volly_mascot_color_parse(const char *name, VollyMascotColorMode *out);
+const char *volly_mascot_color_name(VollyMascotColorMode mode);
 
 /* Shared vocal-volume -> typography mapping used identically by Linux & Windows HUD/Settings! */
 double volly_expressive_px(double u, double min_px, double max_px, double curve);
