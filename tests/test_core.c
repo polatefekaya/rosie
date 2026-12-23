@@ -27,6 +27,7 @@
 #include "core/rosie_cu_uijit.h"
 #include "core/rosie_cu_cortex.h"
 #include "core/rosie_cu_ground.h"
+#include "core/rosie_cu_tools.h"
 #include "core/rosie_physics.h"
 #include "core/rosie_pipeline.h"
 #include "core/rosie_prompt.h"
@@ -2550,22 +2551,27 @@ static bool test_core_milestone13_visual_grounding(void) {
     ASSERT_TRUE(r_som.ok && r_som.mode == ROSIE_GROUND_MODE_OCR_SOM && r_som.vision_calls == 1u);
     ASSERT_TRUE(fabsf(r_som.px - 460.0f) < 1.0f && fabsf(r_som.py - 314.0f) < 1.0f);
 
-    /* Case B: Model-chosen Anchor Zoom (zero keyword regexes!) */
-    MockGroundCtx m2 = { .replies = { "{\"anchor\": 1, \"dir\": \"right\"}", "{\"box_2d\": [480, 560, 520, 600]}" } };
+    /* Case B: Model-chosen Anchor Zoom + Parallax Consensus (zero keyword regexes!) */
+    MockGroundCtx m2 = { .replies = {
+        "{\"anchor\": 1, \"dir\": \"right\"}",
+        "{\"box_2d\": [480, 560, 520, 600]}",
+        "{\"box_2d\": [490, 480, 510, 520]}"
+    } };
     RosieGroundResult r_anc = rosie_cu_ground_run(&vbe, &m2, fake_screen, W, H, &sc, "Click arrow next to 'Terminal'");
-    ASSERT_TRUE(r_anc.ok && r_anc.mode == ROSIE_GROUND_MODE_ANCHOR_ZOOM && r_anc.vision_calls == 2u);
+    ASSERT_TRUE(r_anc.ok && r_anc.mode == ROSIE_GROUND_MODE_ANCHOR_ZOOM && r_anc.vision_calls == 3u);
     ASSERT_TRUE(r_anc.px > 540.0f);
 
-    /* Case C: Zoom returns `absent` -> Exclusion-Mask Backtrack -> Zoom #2 succeeds! */
+    /* Case C: Zoom returns `absent` -> Exclusion-Mask Backtrack -> Zoom #2 + Parallax Consensus succeeds! */
     MockGroundCtx m3 = { .replies = {
         "{\"box_2d\": [100, 100, 140, 140]}", /* S1 wrong corner */
         "{\"absent\": true}",                 /* Zoom #1 rejects empty crop! */
         "{\"box_2d\": [480, 480, 520, 520]}", /* Backtrack with exclusion mask -> center (960,540) */
-        "{\"box_2d\": [490, 490, 510, 510]}"  /* Zoom #2 hits! */
+        "{\"box_2d\": [490, 490, 510, 510]}", /* Zoom #2 hits center (960,540) */
+        "{\"box_2d\": [490, 440, 530, 460]}"  /* Parallax View-2 confirms within 28px -> midpoint! */
     } };
     RosieGroundResult r_bt = rosie_cu_ground_run(&vbe, &m3, fake_screen, W, H, &sc, "Click wand icon");
     ASSERT_TRUE(r_bt.ok && r_bt.mode == ROSIE_GROUND_MODE_BACKTRACKED && r_bt.backtracks == 1u);
-    ASSERT_TRUE(fabsf(r_bt.px - 960.0f) < 5.0f && fabsf(r_bt.py - 540.0f) < 5.0f);
+    ASSERT_TRUE(fabsf(r_bt.px - 960.0f) < 16.0f && fabsf(r_bt.py - 540.0f) < 16.0f);
 
     /* Case D: Target-Absent negative control (2-key absent refusal, zero hallucinated click!) */
     MockGroundCtx m4 = { .replies = { "{\"box_2d\": [400, 400, 450, 450]}", "{\"absent\": true}", "{\"absent\": true}" } };
@@ -2573,6 +2579,191 @@ static bool test_core_milestone13_visual_grounding(void) {
     ASSERT_TRUE(!r_abs.ok && r_abs.target_absent && r_abs.mode == ROSIE_GROUND_MODE_ABSENT_REFUSED);
 
     free(fake_screen);
+    return true;
+}
+
+/* Mock interactive 640x360 live OS arena for testing ALL 10 tools in RosieCuToolbelt */
+typedef struct {
+    int32_t  w, h;
+    uint8_t *fb;
+    uint64_t ts_us;
+    int32_t  ptr_x, ptr_y;
+    bool     hover_tooltip_on;
+    int      scroll_page;
+    int      watch_tick;
+} MockToolArena;
+
+static void arena_fill_rect(uint8_t *fb, int32_t W, int32_t H, int32_t x, int32_t y, int32_t rw, int32_t rh,
+                            uint8_t r, uint8_t g, uint8_t b) {
+    for (int32_t yy = y; yy < y + rh && yy < H; yy++) {
+        if (yy < 0) continue;
+        for (int32_t xx = x; xx < x + rw && xx < W; xx++) {
+            if (xx < 0) continue;
+            uint8_t *p = fb + ((size_t)yy * (size_t)W + (size_t)xx) * 4u;
+            p[0] = r; p[1] = g; p[2] = b; p[3] = 255u;
+        }
+    }
+}
+
+static bool arena_capture(void *ctx, const uint8_t **rgba_out, int32_t *w_out, int32_t *h_out,
+                          int32_t *stride_out, uint64_t *ts_us_out) {
+    MockToolArena *a = (MockToolArena *)ctx;
+    a->ts_us += 50000ULL;
+    /* Base desktop + high-contrast 24x24 icon at (100, 40) */
+    arena_fill_rect(a->fb, a->w, a->h, 0, 0, a->w, a->h, 24, 28, 36);
+    arena_fill_rect(a->fb, a->w, a->h, 88, 28, 24, 24, 60, 140, 230);
+    arena_fill_rect(a->fb, a->w, a->h, 99, 30, 3, 20, 245, 245, 250); /* split-bar glyph */
+
+    if (a->hover_tooltip_on) {
+        arena_fill_rect(a->fb, a->w, a->h, 96, 68, 160, 28, 245, 235, 190);
+    }
+    if (a->scroll_page > 0) {
+        /* Shift a textured bar downwards per scroll step so HashME sees pixel movement */
+        int32_t band_y = 260 - a->scroll_page * 32;
+        if (band_y < 120) band_y = 120;
+        arena_fill_rect(a->fb, a->w, a->h, 128, band_y, 256, 32, 80, 200, 140);
+    }
+    if (a->watch_tick > 0) {
+        /* 2-frame cyclic spinner at (32, 32) ALWAYS toggles; real build line appears at tick 2..4 then settles */
+        uint8_t sp = (a->watch_tick & 1) ? 220u : 40u;
+        arena_fill_rect(a->fb, a->w, a->h, 32, 32, 24, 24, sp, sp, sp);
+        if (a->watch_tick >= 2 && a->watch_tick <= 4) {
+            arena_fill_rect(a->fb, a->w, a->h, 200, 160, 180, 32,
+                            (uint8_t)(60 + a->watch_tick * 35), 180, 110);
+        } else if (a->watch_tick > 4) {
+            arena_fill_rect(a->fb, a->w, a->h, 200, 160, 180, 32, 200, 180, 110);
+        }
+        a->watch_tick++;
+    }
+
+    *rgba_out = a->fb; *w_out = a->w; *h_out = a->h; *stride_out = a->w * 4; *ts_us_out = a->ts_us;
+    return true;
+}
+
+static bool arena_move(void *ctx, int32_t x, int32_t y) {
+    MockToolArena *a = (MockToolArena *)ctx;
+    a->ptr_x = x; a->ptr_y = y;
+    a->hover_tooltip_on = (x >= 84 && x <= 116 && y >= 24 && y <= 56);
+    return true;
+}
+
+static bool arena_scroll(void *ctx, int32_t x, int32_t y, int32_t dy) {
+    (void)x; (void)y; (void)dy;
+    MockToolArena *a = (MockToolArena *)ctx;
+    if (a->scroll_page < 3) a->scroll_page++;
+    return true;
+}
+
+static uint32_t arena_ocr(void *ctx, const uint8_t *rgba, int32_t fw, int32_t fh, int32_t stride,
+                          RosieCuRect roi, RosieSceneGraph *sc) {
+    (void)rgba; (void)fw; (void)fh; (void)stride;
+    MockToolArena *a = (MockToolArena *)ctx;
+    if (a->hover_tooltip_on && roi.x <= 160 && roi.y >= 60) {
+        RosieSceneNode n = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = roi,
+                             .source_mask = ROSIE_SRC_OCR, .label = "Split Editor Right" };
+        rosie_scene_upsert_node(sc, &n, 0.5f);
+        return 1u;
+    }
+    if (a->scroll_page >= 3) {
+        RosieSceneNode n = { .role = ROSIE_ROLE_BUTTON, .rect = { 160, 164, 140, 28 },
+                             .source_mask = ROSIE_SRC_OCR, .label = "Save Changes" };
+        rosie_scene_upsert_node(sc, &n, 0.5f);
+        return 1u;
+    }
+    return 0u;
+}
+
+static bool arena_a11y(void *ctx, RosieCuRect roi, RosieSceneGraph *sc) {
+    (void)ctx; (void)roi;
+    RosieSceneNode n = { .role = ROSIE_ROLE_BUTTON, .rect = { 88, 28, 24, 24 },
+                         .source_mask = ROSIE_SRC_A11Y, .label = "Split Editor Right" };
+    rosie_scene_upsert_node(sc, &n, 0.5f);
+    return true;
+}
+
+static void arena_sleep(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+
+static bool test_core_milestone13_toolbelt_arena(void) {
+    MockToolArena arena = { .w = 640, .h = 360, .ts_us = 1000000ULL };
+    arena.fb = (uint8_t *)calloc((size_t)arena.w * (size_t)arena.h * 4u, 1u);
+    ASSERT_TRUE(arena.fb != NULL);
+
+    static const RosieCuToolHost k_host = {
+        .name = "mock-arena", .capture_frame = arena_capture, .move_pointer = arena_move,
+        .scroll_wheel = arena_scroll, .ocr_roi = arena_ocr, .a11y_roi = arena_a11y, .sleep_ms = arena_sleep,
+    };
+
+    RosieCuTileEngine tiles;
+    ASSERT_TRUE(rosie_cu_tiles_init(&tiles, arena.w, arena.h));
+    RosieCuTracker trk;
+    rosie_cu_tracker_init(&trk);
+    RosieCuMemory mem;
+    rosie_cu_mem_init(&mem);
+    RosieCuExecutor exec;
+    rosie_cu_exec_init(&exec, &k_tc_input);
+
+    RosieCuToolbelt tb;
+    rosie_cu_tools_init(&tb, &k_host, &arena, &tiles, &trk, &mem, &exec);
+
+    /* 1. Tool 1 (`find_text`): returns BOTH real control & decoy banner with quadrant metadata */
+    RosieSceneGraph sc;
+    rosie_scene_init(&sc, 1u, 1920, 1080, "app", "Main", 1000ULL);
+    RosieSceneNode real_btn = { .role = ROSIE_ROLE_BUTTON, .rect = { 120, 100, 90, 28 },
+                                .source_mask = ROSIE_SRC_OCR, .label = "Settings" };
+    RosieSceneNode decoy = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 1600, 980, 280, 24 },
+                             .source_mask = ROSIE_SRC_OCR, .label = "Tip: Open Settings" };
+    rosie_scene_upsert_node(&sc, &real_btn, 0.5f);
+    rosie_scene_upsert_node(&sc, &decoy, 0.5f);
+    rosie_scene_finalize(&sc, NULL, NULL);
+    RosieFindTextHit hits[4];
+    size_t nh = rosie_cu_tool_find_text(&sc, "Settings", hits, 4u);
+    ASSERT_EQ_INT(nh, 2);
+    ASSERT_STR_EQ(hits[0].quadrant, "top-left");
+    ASSERT_STR_EQ(hits[1].quadrant, "bottom-right");
+
+    /* 2. Tool 3 (`parallax_combine`): cancels ViT jitter when agreed & flags divergence when hallucinating */
+    RosieParallaxResult p_ok = rosie_cu_tool_parallax_combine(500.0f, 300.0f, 512.0f, 306.0f, 28.0f);
+    ASSERT_TRUE(p_ok.agreed && fabsf(p_ok.px - 506.0f) < 0.1f && fabsf(p_ok.py - 303.0f) < 0.1f);
+    RosieParallaxResult p_div = rosie_cu_tool_parallax_combine(100.0f, 100.0f, 240.0f, 220.0f, 28.0f);
+    ASSERT_TRUE(!p_div.agreed && p_div.divergence_px > 100.0f);
+
+    /* 3. Tool 5 (`hover_probe`): live tooltip diff + micro-OCR -> 2nd probe hits Icon Atlas at 0 hover! */
+    RosieHoverProbeResult hp1 = rosie_cu_tool_hover_probe(&tb, "vscode", 100, 40, 350u);
+    ASSERT_TRUE(hp1.found && !hp1.from_atlas_cache && strcmp(hp1.tooltip, "Split Editor Right") == 0);
+    arena.hover_tooltip_on = false;
+    RosieHoverProbeResult hp2 = rosie_cu_tool_hover_probe(&tb, "vscode", 100, 40, 350u);
+    ASSERT_TRUE(hp2.found && hp2.from_atlas_cache && strcmp(hp2.tooltip, "Split Editor Right") == 0);
+    ASSERT_EQ_INT(tb.hover_probes, 1);
+    ASSERT_EQ_INT(tb.atlas_hits, 1);
+
+    /* 4. Tool 6 (`diff_after_action`) + Tool 7 (`read_a11y`) */
+    arena.hover_tooltip_on = true;
+    RosieDiffResult dr = rosie_cu_tool_diff_after_action(&tb);
+    ASSERT_TRUE(dr.changed && dr.changed_bbox.w > 0 && dr.changed_bbox.h > 0);
+    arena.hover_tooltip_on = false;
+    char a11y_buf[512];
+    ASSERT_TRUE(rosie_cu_tool_read_a11y(&tb, (RosieCuRect){ 80, 20, 40, 40 }, a11y_buf, sizeof(a11y_buf)) > 10u);
+    ASSERT_TRUE(strstr(a11y_buf, "Split Editor Right") != NULL);
+
+    /* 5. Tool 8 (`scroll_until`): scrolls 3 steps until "Save Changes" enters viewport */
+    RosieScrollUntilResult sr = rosie_cu_tool_scroll_until(&tb, "Save Changes", 300, 200, -3, 6u);
+    ASSERT_TRUE(sr.found && sr.steps_taken == 3u && strcmp(sr.matched_text, "Save Changes") == 0);
+
+    /* 6. Tool 9 (`watch_until_calm`): ignores blinking spinner & wakes once real build output settles */
+    rosie_cu_tiles_reset(&tiles);
+    arena.scroll_page = 0;
+    arena.watch_tick = 1;
+    RosieWatchCalmResult wr = rosie_cu_tool_watch_until_calm(&tb, (RosieCuRect){ 180, 140, 220, 64 }, 3u, 20u, 50u);
+    ASSERT_TRUE(wr.settled && wr.semantic_events >= 1u && wr.frames_observed < 20u);
+
+    /* 7. Tool 10 (`remember`/`recall` + tool manifest) */
+    ASSERT_TRUE(rosie_cu_tool_remember(&tb, "dev_port", "5173", 1u, 2000ULL));
+    char mem_buf[256], man_buf[1024];
+    ASSERT_TRUE(rosie_cu_tool_recall(&tb, mem_buf, sizeof(mem_buf)) > 0u && strstr(mem_buf, "dev_port=5173") != NULL);
+    ASSERT_TRUE(rosie_cu_tools_format_manifest(man_buf, sizeof(man_buf)) > 100u && strstr(man_buf, "hover_probe") != NULL);
+
+    rosie_cu_tiles_free(&tiles);
+    free(arena.fb);
     return true;
 }
 
@@ -2602,6 +2793,7 @@ int main(void) {
     run_case("m13.2: AAPT policy trees & UI-JIT SLAM/CRC32",   test_core_milestone13_aapt_and_uijit);
     run_case("m13.3: GBNF Cortex parser & 7-block orch",       test_core_milestone13_cortex_orchestrator);
     run_case("m13.3b: Square-calibrated visual zoom grounder", test_core_milestone13_visual_grounding);
+    run_case("m13.4a: 10-Tool Universal Toolbelt & Arena",    test_core_milestone13_toolbelt_arena);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

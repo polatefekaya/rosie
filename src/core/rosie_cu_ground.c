@@ -554,13 +554,55 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
                 if (p2.kind == ROSIE_GROUND_ABSENT) {
                     z_abs = true;
                 } else if (p2.kind == ROSIE_GROUND_BOX2D) {
-                    res.ok = true;
-                    res.px = (float)frect.x + ((p2.x1 + p2.x2) * 0.5f) * (float)frect.w / 1000.0f;
-                    res.py = (float)frect.y + ((p2.y1 + p2.y2) * 0.5f) * (float)frect.h / 1000.0f;
-                    res.mode = (attempt > 0) ? ROSIE_GROUND_MODE_BACKTRACKED
-                                             : (is_anchor ? ROSIE_GROUND_MODE_ANCHOR_ZOOM : ROSIE_GROUND_MODE_ZOOM_BOX);
-                    free(fc); free(fd);
-                    return res;
+                    float px1 = (float)frect.x + ((p2.x1 + p2.x2) * 0.5f) * (float)frect.w / 1000.0f;
+                    float py1 = (float)frect.y + ((p2.y1 + p2.y2) * 0.5f) * (float)frect.h / 1000.0f;
+
+                    /* Parallax Consensus: 2nd tighter/shifted 1:1 view cancels ViT patch jitter
+                     * & detects hallucinations when shifted views diverge (>110px) or reject `absent`! */
+                    int32_t p_side = (int32_t)((float)frect.w * 0.62f);
+                    if (p_side < 240) p_side = 240;
+                    RosieCuRect qrect = rosie_cu_ground_clamp_square(W, H, px1 + 18.0f, py1 - 14.0f, p_side);
+                    uint8_t *qc = (uint8_t *)malloc((size_t)qrect.w * (size_t)qrect.h * 3u);
+                    uint8_t *qd = (uint8_t *)malloc(768u * 768u * 3u);
+                    float fx = px1, fy = py1;
+                    bool plx_backtrack = false;
+                    if (qc && qd && rosie_cu_rgb_crop(screen_rgb, W, H, qrect, qc)) {
+                        rosie_cu_rgb_resize_bilinear(qc, qrect.w, qrect.h, qd, 768, 768);
+                        char rq[256] = "";
+                        bool okq = vision->ask_vision(vision_ctx, qd, 768, 768, k_sys_zoom, u2, 48, rq, sizeof(rq));
+                        res.vision_calls++;
+                        RosieGroundParsed pq;
+                        if (okq && rosie_cu_ground_parse_response(rq, &pq)) {
+                            if (pq.kind == ROSIE_GROUND_ABSENT) {
+                                plx_backtrack = true;
+                            } else if (pq.kind == ROSIE_GROUND_BOX2D) {
+                                float px2 = (float)qrect.x + ((pq.x1 + pq.x2) * 0.5f) * (float)qrect.w / 1000.0f;
+                                float py2 = (float)qrect.y + ((pq.y1 + pq.y2) * 0.5f) * (float)qrect.h / 1000.0f;
+                                float div = hypotf(px2 - px1, py2 - py1);
+                                if (div <= 28.0f) {
+                                    fx = (px1 + px2) * 0.5f;
+                                    fy = (py1 + py2) * 0.5f;
+                                } else if (div > 110.0f && attempt == 0) {
+                                    plx_backtrack = true;
+                                } else {
+                                    fx = px2;
+                                    fy = py2;
+                                }
+                            }
+                        }
+                    }
+                    free(qc); free(qd);
+                    if (plx_backtrack) {
+                        z_abs = true;
+                    } else {
+                        res.ok = true;
+                        res.px = fx;
+                        res.py = fy;
+                        res.mode = (attempt > 0) ? ROSIE_GROUND_MODE_BACKTRACKED
+                                                 : (is_anchor ? ROSIE_GROUND_MODE_ANCHOR_ZOOM : ROSIE_GROUND_MODE_ZOOM_BOX);
+                        free(fc); free(fd);
+                        return res;
+                    }
                 }
             }
         }

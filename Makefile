@@ -186,7 +186,8 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_aapt.c \
              src/core/rosie_cu_uijit.c \
              src/core/rosie_cu_cortex.c \
-             src/core/rosie_cu_ground.c
+             src/core/rosie_cu_ground.c \
+             src/core/rosie_cu_tools.c
 
 SOUND_SRC    := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/sound_pipewire.c,src/audio/sound_none.c)
 LOOPBACK_SRC := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/loopback_pipewire.c,src/audio/loopback_none.c)
@@ -225,6 +226,7 @@ SRCS := $(CORE_SRCS) \
         src/cu/ocr_onnx.c \
         src/cu/input_wayland.c \
         src/cu/cortex_llm.c \
+        src/cu/cu_tools_linux.c \
         src/cu/cu_radar.c \
         src/os/os_linux.c \
         src/preview/preview_$(PREVIEW_BACKEND).c \
@@ -346,7 +348,7 @@ cu-vision-cli:
 	      -o build/rosie-cu-vision-cli -lllama -lggml -lggml-base -lmtmd -lm -lpthread
 
 cu-lab-official: cu-vision-cli
-	./build/bench-venv/bin/python scripts/bench_official_labs.py --suite all --limit 50 --json-out build/official_v31_140.json
+	./build/bench-venv/bin/python scripts/bench_official_labs.py --suite all --limit 50 --json-out build/official_v4_140.json
 
 cu-lab-adversarial: cu-vision-cli
 	./build/bench-venv/bin/python scripts/bench_adversarial_cu.py
