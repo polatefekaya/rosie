@@ -197,6 +197,11 @@ $(OBJDIR)/%.o: src/%.c
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/volly
 	install -Dm644 systemd/volly.service $(HOME)/.config/systemd/user/volly.service
+	@if [ -f assets/icons/volly.svg ]; then \
+		install -Dm644 assets/icons/volly.svg $(HOME)/.local/share/icons/hicolor/scalable/apps/volly.svg; \
+		install -Dm644 assets/icons/volly-symbolic.svg $(HOME)/.local/share/icons/hicolor/symbolic/apps/volly-symbolic.svg; \
+		install -Dm644 assets/icons/volly-256.png $(HOME)/.local/share/icons/hicolor/256x256/apps/volly.png; \
+	fi
 	@if [ -f models/wake/hey_volly.onnx ]; then \
 		install -Dm644 models/wake/hey_volly.onnx $(HOME)/.local/share/volly/wake/hey_volly.onnx; \
 		echo "Installed bundled wake model: hey_volly.onnx"; \
