@@ -34,6 +34,9 @@ add_library(rosie_core STATIC
     src/core/rosie_cu_scene.c
     src/core/rosie_cu_memory.c
     src/core/rosie_cu_exec.c
+    src/core/rosie_cu_aapt.c
+    src/core/rosie_cu_uijit.c
+    src/core/rosie_cu_cortex.c
 )
 target_include_directories(rosie_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(MSVC)
@@ -144,6 +147,7 @@ if(UNIX AND NOT APPLE)
             src/cu/a11y_atspi.c
             src/cu/ocr_onnx.c
             src/cu/input_wayland.c
+            src/cu/cortex_llm.c
             src/cu/cu_radar.c
             src/os/os_linux.c
         )

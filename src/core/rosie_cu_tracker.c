@@ -645,7 +645,7 @@ RosieCuRetargetResult rosie_cu_retarget_action(const RosieCuTracker *trk,
                                                float inject_lead_ms) {
     RosieCuRetargetResult res;
     memset(&res, 0, sizeof(res));
-    if (!pending || !tiles) {
+    if (!pending || (!tiles && !(trk && pending->track_id > 0u))) {
         res.decision = ROSIE_RETARGET_REDECIDE;
         res.reason = "invalid-input";
         return res;
@@ -673,8 +673,8 @@ RosieCuRetargetResult rosie_cu_retarget_action(const RosieCuTracker *trk,
         float pred_x = t->cx + pending->rel_offset_x + t->vx * (dt_since_obs + lead_s);
         float pred_y = t->cy + pending->rel_offset_y + t->vy * (dt_since_obs + lead_s);
 
-        if (pred_x < 0.0f || pred_y < 0.0f ||
-            pred_x >= (float)tiles->width || pred_y >= (float)tiles->height) {
+        if (tiles && (pred_x < 0.0f || pred_y < 0.0f ||
+            pred_x >= (float)tiles->width || pred_y >= (float)tiles->height)) {
             res.decision = ROSIE_RETARGET_REDECIDE;
             res.reason = "target-offscreen";
             return res;

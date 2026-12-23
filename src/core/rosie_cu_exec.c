@@ -122,7 +122,7 @@ RosieExecOutcome rosie_cu_exec_dispatch(RosieCuExecutor *ex,
     int32_t target_y = (int32_t)act->pending.orig_y;
     bool is_pointer = (act->kind == ROSIE_ACT_CLICK || act->kind == ROSIE_ACT_DOUBLE_CLICK ||
                        act->kind == ROSIE_ACT_RIGHT_CLICK || act->kind == ROSIE_ACT_SCROLL);
-    if (is_pointer && tiles) {
+    if (is_pointer && (trk || tiles)) {
         out.retarget = rosie_cu_retarget_action(trk, tiles, &act->pending, now_us, ex->inject_lead_ms);
         if (out.retarget.decision == ROSIE_RETARGET_REDECIDE) {
             out.status = ROSIE_EXEC_REDECIDE_MOVED;

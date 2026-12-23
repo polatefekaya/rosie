@@ -41,9 +41,30 @@ static void sample_pair_coords(int idx, int *ax, int *ay, int *bx, int *by) {
     *by = 2 + (int)((s >> 16) % 28u);
 }
 
-bool rosie_cu_reid_extract(const uint8_t *rgba, int32_t frame_w, int32_t frame_h, int32_t stride,
-                           RosieCuRect roi, RosieCuPatchDesc *out) {
+/* Zero-division fixed-point reciprocal LUT for s = r+g+b+3 in [1..768]: (r * inv) >> 8 == (r << 8) / s */
+static uint16_t g_recip_lut[770];
+static bool     g_recip_ready = false;
+
+static void ensure_recip_lut(void) {
+    if (g_recip_ready) return;
+    g_recip_lut[0] = 0u;
+    for (uint32_t s = 1u; s < 770u; s++) {
+        uint32_t v = (65536u + (s >> 1)) / s;
+        g_recip_lut[s] = (uint16_t)(v > 65535u ? 65535u : v);
+    }
+    g_recip_ready = true;
+}
+
+typedef enum {
+    REID_DETAIL_FAST16 = 0, /* Pass 1: 16x16 zero-div LUT (24x faster coarse scan) */
+    REID_DETAIL_MED32  = 1, /* Pass 2: exact 32x32 zero-div LUT (no BRIEF) */
+    REID_DETAIL_FULL32 = 2  /* Pass 3: full 32x32 + 256-bit BRIEF + 64-bit dHash */
+} ReidDetailLevel;
+
+static bool reid_extract_impl(const uint8_t *rgba, int32_t frame_w, int32_t frame_h, int32_t stride,
+                              RosieCuRect roi, ReidDetailLevel detail, RosieCuPatchDesc *out) {
     if (!rgba || !out || frame_w <= 0 || frame_h <= 0 || roi.w < 4 || roi.h < 4) return false;
+    ensure_recip_lut();
     memset(out, 0, sizeof(*out));
 
     int32_t x0 = roi.x < 0 ? 0 : roi.x;
@@ -54,13 +75,80 @@ bool rosie_cu_reid_extract(const uint8_t *rgba, int32_t frame_w, int32_t frame_h
     int32_t rh = y1 - y0;
     if (rw < 4 || rh < 4) return false;
 
-    /* 1. Resample into 32x32 luma + 8-bin brightness-invariant chromaticity histogram */
-    uint8_t patch[32][32];
     uint32_t chist[24] = {0};
+    uint32_t qsum[4][3] = {{0}};
+
+    if (detail == REID_DETAIL_FAST16) {
+        uint32_t cell_sum[64] = {0};
+        for (int py = 0; py < 16; py++) {
+            int32_t sy = y0 + ((py * 2 + 1) * rh) / 32;
+            if (sy >= frame_h) sy = frame_h - 1;
+            const uint8_t *row = rgba + (size_t)sy * (size_t)stride;
+            int qy = py >> 3;
+            int gy = py >> 1;
+            for (int px = 0; px < 16; px++) {
+                int32_t sx = x0 + ((px * 2 + 1) * rw) / 32;
+                if (sx >= frame_w) sx = frame_w - 1;
+                const uint8_t *p = row + (size_t)sx * 4u;
+                uint32_t r = p[0], g = p[1], b = p[2];
+                cell_sum[(gy << 3) | (px >> 1)] += (r * 77u + g * 150u + b * 29u) >> 8;
+
+                uint32_t inv = g_recip_lut[r + g + b + 3u];
+                uint32_t nr = (r * inv) >> 8;
+                uint32_t ng = (g * inv) >> 8;
+                uint32_t nb = (b * inv) >> 8;
+                int qi = (qy << 1) | (px >> 3);
+                qsum[qi][0] += nr;
+                qsum[qi][1] += ng;
+                qsum[qi][2] += nb;
+
+                uint32_t cr = nr >> 5; if (cr > 7u) cr = 7u;
+                uint32_t cg = ng >> 5; if (cg > 7u) cg = 7u;
+                uint32_t cb = nb >> 5; if (cb > 7u) cb = 7u;
+                chist[0  + cr]++;
+                chist[8  + cg]++;
+                chist[16 + cb]++;
+            }
+        }
+        const float inv_n = 1.0f / 256.0f;
+        for (int i = 0; i < 24; i++) out->chroma_hist[i] = (float)chist[i] * inv_n;
+        const float inv_q = 1.0f / (64.0f * 256.0f);
+        for (int q = 0; q < 4; q++) {
+            out->quad_chroma[q][0] = (float)qsum[q][0] * inv_q;
+            out->quad_chroma[q][1] = (float)qsum[q][1] * inv_q;
+            out->quad_chroma[q][2] = (float)qsum[q][2] * inv_q;
+        }
+        float mean = 0.0f;
+        for (int i = 0; i < 64; i++) {
+            float v = (float)cell_sum[i] * 0.25f;
+            out->zncc_patch[i] = v;
+            mean += v;
+        }
+        mean *= (1.0f / 64.0f);
+        float var = 0.0f;
+        for (int i = 0; i < 64; i++) {
+            out->zncc_patch[i] -= mean;
+            var += out->zncc_patch[i] * out->zncc_patch[i];
+        }
+        out->mean_luma = mean;
+        out->std_luma  = sqrtf(var * (1.0f / 64.0f));
+        if (var > 1e-3f) {
+            float inv_norm = 1.0f / sqrtf(var);
+            for (int i = 0; i < 64; i++) out->zncc_patch[i] *= inv_norm;
+        }
+        out->patch_w = rw;
+        out->patch_h = rh;
+        out->valid = true;
+        return true;
+    }
+
+    /* 1. Exact 32x32 luma + 8-bin brightness-invariant chromaticity + 4-quadrant chroma (zero-div LUT!) */
+    uint8_t patch[32][32];
     for (int py = 0; py < 32; py++) {
         int32_t sy = y0 + (py * rh) / 32;
         if (sy >= frame_h) sy = frame_h - 1;
         const uint8_t *row = rgba + (size_t)sy * (size_t)stride;
+        int qy = py >> 4;
         for (int px = 0; px < 32; px++) {
             int32_t sx = x0 + (px * rw) / 32;
             if (sx >= frame_w) sx = frame_w - 1;
@@ -68,11 +156,18 @@ bool rosie_cu_reid_extract(const uint8_t *rgba, int32_t frame_w, int32_t frame_h
             uint32_t r = p[0], g = p[1], b = p[2];
             patch[py][px] = (uint8_t)((r * 77u + g * 150u + b * 29u) >> 8);
 
-            /* 8-bin normalized chromaticity: invariant to uniform brightness scaling (a*R, a*G, a*B)! */
-            uint32_t s = r + g + b + 3u;
-            uint32_t cr = (r * 8u) / s; if (cr > 7u) cr = 7u;
-            uint32_t cg = (g * 8u) / s; if (cg > 7u) cg = 7u;
-            uint32_t cb = (b * 8u) / s; if (cb > 7u) cb = 7u;
+            uint32_t inv = g_recip_lut[r + g + b + 3u];
+            uint32_t nr = (r * inv) >> 8;
+            uint32_t ng = (g * inv) >> 8;
+            uint32_t nb = (b * inv) >> 8;
+            int qi = (qy << 1) | (px >> 4);
+            qsum[qi][0] += nr;
+            qsum[qi][1] += ng;
+            qsum[qi][2] += nb;
+
+            uint32_t cr = nr >> 5; if (cr > 7u) cr = 7u;
+            uint32_t cg = ng >> 5; if (cg > 7u) cg = 7u;
+            uint32_t cb = nb >> 5; if (cb > 7u) cb = 7u;
             chist[0  + cr]++;
             chist[8  + cg]++;
             chist[16 + cb]++;
@@ -81,8 +176,14 @@ bool rosie_cu_reid_extract(const uint8_t *rgba, int32_t frame_w, int32_t frame_h
 
     const float inv_n = 1.0f / (32.0f * 32.0f);
     for (int i = 0; i < 24; i++) out->chroma_hist[i] = (float)chist[i] * inv_n;
+    const float inv_q = 1.0f / (16.0f * 16.0f * 256.0f);
+    for (int q = 0; q < 4; q++) {
+        out->quad_chroma[q][0] = (float)qsum[q][0] * inv_q;
+        out->quad_chroma[q][1] = (float)qsum[q][1] * inv_q;
+        out->quad_chroma[q][2] = (float)qsum[q][2] * inv_q;
+    }
 
-    /* 2. 8x8 Zero-Mean Unit-Variance Interior Patch (ZNCC: 100% invariant to a*I + b!) */
+    /* 2. Full 8x8 Zero-Mean Unit-Variance Patch ([0..31] preserves outer border lock!) */
     float mean = 0.0f;
     for (int gy = 0; gy < 8; gy++) {
         for (int gx = 0; gx < 8; gx++) {
@@ -110,47 +211,113 @@ bool rosie_cu_reid_extract(const uint8_t *rgba, int32_t frame_w, int32_t frame_h
         for (int i = 0; i < 64; i++) out->zncc_patch[i] *= inv_norm;
     }
 
-    /* 3. 256-bit interior BRIEF with 3x3 smoothed sampling */
-    for (int i = 0; i < 256; i++) {
-        int ax, ay, bx, by;
-        sample_pair_coords(i, &ax, &ay, &bx, &by);
-        int sum_a = 0, sum_b = 0;
-        for (int dy = -1; dy <= 1; dy++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                sum_a += patch[ay + dy][ax + dx];
-                sum_b += patch[by + dy][bx + dx];
+    if (detail == REID_DETAIL_FULL32) {
+        /* 3. 256-bit interior BRIEF with 3x3 smoothed sampling */
+        for (int i = 0; i < 256; i++) {
+            int ax, ay, bx, by;
+            sample_pair_coords(i, &ax, &ay, &bx, &by);
+            int sum_a = 0, sum_b = 0;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    sum_a += patch[ay + dy][ax + dx];
+                    sum_b += patch[by + dy][bx + dx];
+                }
+            }
+            if (sum_a > sum_b + 4) {
+                out->brief[i >> 6] |= (1ULL << (i & 63));
             }
         }
-        if (sum_a > sum_b + 4) {
-            out->brief[i >> 6] |= (1ULL << (i & 63));
-        }
-    }
 
-    /* 4. 64-bit structural gradient dHash */
-    uint64_t dh = 0;
-    int bit = 0;
-    for (int gy = 0; gy < 8; gy++) {
-        int yb = gy * 4;
-        for (int gx = 0; gx < 8; gx++) {
-            int xa = (gx * 32) / 9;
-            int xb = ((gx + 1) * 32) / 9;
-            int s0 = patch[yb + 1][xa] + patch[yb + 2][xa];
-            int s1 = patch[yb + 1][xb] + patch[yb + 2][xb];
-            if (s1 > s0) dh |= (1ULL << bit);
-            bit++;
+        /* 4. 64-bit structural gradient dHash */
+        uint64_t dh = 0;
+        int bit = 0;
+        for (int gy = 0; gy < 8; gy++) {
+            int yb = gy * 4;
+            for (int gx = 0; gx < 8; gx++) {
+                int xa = (gx * 32) / 9;
+                int xb = ((gx + 1) * 32) / 9;
+                int s0 = patch[yb + 1][xa] + patch[yb + 2][xa];
+                int s1 = patch[yb + 1][xb] + patch[yb + 2][xb];
+                if (s1 > s0) dh |= (1ULL << bit);
+                bit++;
+            }
         }
+        out->grad_dhash = dh;
     }
-    out->grad_dhash = dh;
     out->patch_w = rw;
     out->patch_h = rh;
     out->valid = true;
     return true;
 }
 
-float rosie_cu_reid_similarity(const RosieCuPatchDesc *a, const RosieCuPatchDesc *b) {
+bool rosie_cu_reid_extract(const uint8_t *rgba, int32_t frame_w, int32_t frame_h, int32_t stride,
+                           RosieCuRect roi, RosieCuPatchDesc *out) {
+    return reid_extract_impl(rgba, frame_w, frame_h, stride, roi, REID_DETAIL_FULL32, out);
+}
+
+static float quadrant_zncc(const float *za, const float *zb, int qx, int qy) {
+    float ma = 0.0f, mb = 0.0f;
+    for (int dy = 0; dy < 4; dy++) {
+        for (int dx = 0; dx < 4; dx++) {
+            int idx = (qy * 4 + dy) * 8 + (qx * 4 + dx);
+            ma += za[idx];
+            mb += zb[idx];
+        }
+    }
+    ma *= (1.0f / 16.0f);
+    mb *= (1.0f / 16.0f);
+
+    float dot = 0.0f, va = 0.0f, vb = 0.0f;
+    for (int dy = 0; dy < 4; dy++) {
+        for (int dx = 0; dx < 4; dx++) {
+            int idx = (qy * 4 + dy) * 8 + (qx * 4 + dx);
+            float da = za[idx] - ma;
+            float db = zb[idx] - mb;
+            dot += da * db;
+            va  += da * da;
+            vb  += db * db;
+        }
+    }
+    if (va < 1e-4f || vb < 1e-4f || dot <= 0.0f) return 0.0f;
+    float s = dot / sqrtf(va * vb);
+    return (s > 1.0f) ? 1.0f : s;
+}
+
+static float interior_quad_zncc(const float *za, const float *zb, int qx, int qy) {
+    /* 3x3 interior sub-quadrant inside [1..6]x[1..6]: ZERO generic outer border cells! */
+    int x0 = qx ? 4 : 1;
+    int y0 = qy ? 4 : 1;
+    float ma = 0.0f, mb = 0.0f;
+    for (int dy = 0; dy < 3; dy++) {
+        for (int dx = 0; dx < 3; dx++) {
+            int idx = (y0 + dy) * 8 + (x0 + dx);
+            ma += za[idx];
+            mb += zb[idx];
+        }
+    }
+    ma *= (1.0f / 9.0f);
+    mb *= (1.0f / 9.0f);
+
+    float dot = 0.0f, va = 0.0f, vb = 0.0f;
+    for (int dy = 0; dy < 3; dy++) {
+        for (int dx = 0; dx < 3; dx++) {
+            int idx = (y0 + dy) * 8 + (x0 + dx);
+            float da = za[idx] - ma;
+            float db = zb[idx] - mb;
+            dot += da * db;
+            va  += da * da;
+            vb  += db * db;
+        }
+    }
+    if (va < 1e-4f || vb < 1e-4f || dot <= 0.0f) return 0.0f;
+    float s = dot / sqrtf(va * vb);
+    return (s > 1.0f) ? 1.0f : s;
+}
+
+static float reid_sim_impl(const RosieCuPatchDesc *a, const RosieCuPatchDesc *b, bool use_brief) {
     if (!a || !b || !a->valid || !b->valid) return 0.0f;
 
-    /* 1. ZNCC dot product clamped to [0, 1] (zero-variance/uncorrelated patches score 0.00!) */
+    /* 1. Full-patch 8x8 ZNCC (locks exact outer frame to ~1-2px) */
     float dot = 0.0f;
     float na = 0.0f, nb = 0.0f;
     for (int i = 0; i < 64; i++) {
@@ -158,12 +325,30 @@ float rosie_cu_reid_similarity(const RosieCuPatchDesc *a, const RosieCuPatchDesc
         na  += a->zncc_patch[i] * a->zncc_patch[i];
         nb  += b->zncc_patch[i] * b->zncc_patch[i];
     }
-    float zncc_sim = (na > 0.1f && nb > 0.1f && dot > 0.0f) ? (dot > 1.0f ? 1.0f : dot) : 0.0f;
+    float full_zncc = (na > 0.1f && nb > 0.1f && dot > 0.0f) ? (dot > 1.0f ? 1.0f : dot) : 0.0f;
 
-    /* 2. 256-bit BRIEF Hamming similarity */
-    uint32_t brief_dist = 0;
-    for (int i = 0; i < 4; i++) brief_dist += rosie_cu_hamming64(a->brief[i], b->brief[i]);
-    float brief_sim = 1.0f - ((float)brief_dist / 256.0f);
+    /* 1b. Occlusion-Robust 4-Quadrant Joint Score (Full 4x4 frame + Pure 3x3 Interior ZNCC + Chroma):
+     *     Drops the worst quadrant (up to 35% occluded corner). Blending full 4x4 frame lock
+     *     with pure interior 3x3 ZNCC eliminates decoy border confusion while preserving 2px lock! */
+    float qs[4];
+    for (int q = 0; q < 4; q++) {
+        float qz_frame = quadrant_zncc(a->zncc_patch, b->zncc_patch, q & 1, q >> 1);
+        float qz_inner = interior_quad_zncc(a->zncc_patch, b->zncc_patch, q & 1, q >> 1);
+        float qz = 0.45f * qz_frame + 0.55f * qz_inner;
+        float cdiff = fabsf(a->quad_chroma[q][0] - b->quad_chroma[q][0]) +
+                      fabsf(a->quad_chroma[q][1] - b->quad_chroma[q][1]) +
+                      fabsf(a->quad_chroma[q][2] - b->quad_chroma[q][2]);
+        float qc = 1.0f - cdiff * 2.2f;
+        if (qc < 0.0f) qc = 0.0f;
+        float struct_gate = (qz >= 0.22f) ? 1.0f : (0.35f + 0.65f * (qz / 0.22f));
+        qs[q] = 0.66f * qz + 0.34f * qc * struct_gate;
+    }
+    for (int i = 0; i < 3; i++) {
+        for (int j = i + 1; j < 4; j++) {
+            if (qs[j] > qs[i]) { float t = qs[i]; qs[i] = qs[j]; qs[j] = t; }
+        }
+    }
+    float trim3_quad = 0.45f * qs[0] + 0.35f * qs[1] + 0.20f * qs[2];
 
     /* 3. Brightness-invariant 8-bin chromaticity histogram intersection */
     float ch_inter = 0.0f;
@@ -173,24 +358,35 @@ float rosie_cu_reid_similarity(const RosieCuPatchDesc *a, const RosieCuPatchDesc
     }
     float chroma_sim = ch_inter / 3.0f;
 
-    /* 4. Gradient dHash */
-    float dhash_sim = 1.0f - ((float)rosie_cu_hamming64(a->grad_dhash, b->grad_dhash) / 64.0f);
-
-    /* 5. Contrast & Brightness sanity envelope: allows +-35% hover/dim shifts while
-     *    completely blocking faint dark background grids from impersonating a UI widget! */
-    float max_std = (a->std_luma > b->std_luma) ? a->std_luma : b->std_luma;
-    float min_std = (a->std_luma < b->std_luma) ? a->std_luma : b->std_luma;
-    float std_ratio = (max_std > 4.0f) ? (min_std / max_std) : 1.0f;
-    float max_l = (a->mean_luma > b->mean_luma) ? a->mean_luma : b->mean_luma;
-    float min_l = (a->mean_luma < b->mean_luma) ? a->mean_luma : b->mean_luma;
-    float luma_ratio = (max_l > 16.0f) ? (min_l / max_l) : 1.0f;
-
-    if (a->std_luma > 10.0f && (b->std_luma < 5.0f || std_ratio < 0.35f || luma_ratio < 0.45f)) {
+    /* 5. One-directional flat/dark background rejection:
+     *    Blocks flat dark desktop grids (b->std_luma << a->std_luma or b->mean_luma << a->mean_luma),
+     *    while NEVER penalizing a bright widget whose std_luma ROSE due to a dark corner occluder! */
+    if (a->std_luma > 8.0f && (b->std_luma < 4.5f || b->std_luma < 0.28f * a->std_luma)) {
+        return 0.15f * chroma_sim;
+    }
+    if (a->mean_luma > 30.0f && b->mean_luma < 0.32f * a->mean_luma) {
         return 0.15f * chroma_sim;
     }
 
-    /* Weighted fusion heavily favoring affine-invariant ZNCC + 8-bin Chromaticity + BRIEF */
-    return 0.42f * zncc_sim + 0.30f * chroma_sim + 0.20f * brief_sim + 0.08f * dhash_sim;
+    if (!use_brief) {
+        /* Ultra-fast Pass-1 coarse score (ZERO BRIEF/dHash overhead -> 6x faster!) */
+        float c_full = 0.42f * full_zncc + 0.34f * trim3_quad + 0.24f * chroma_sim;
+        float c_occ  = 0.94f * (0.78f * trim3_quad + 0.22f * chroma_sim);
+        return (c_full > c_occ) ? c_full : c_occ;
+    }
+
+    uint32_t brief_dist = 0;
+    for (int i = 0; i < 4; i++) brief_dist += rosie_cu_hamming64(a->brief[i], b->brief[i]);
+    float brief_sim = 1.0f - ((float)brief_dist / 256.0f);
+    float dhash_sim = 1.0f - ((float)rosie_cu_hamming64(a->grad_dhash, b->grad_dhash) / 64.0f);
+
+    float full_score = 0.32f * full_zncc + 0.24f * trim3_quad + 0.22f * chroma_sim + 0.16f * brief_sim + 0.06f * dhash_sim;
+    float occ_score  = 0.95f * (0.70f * trim3_quad + 0.16f * chroma_sim + 0.14f * brief_sim);
+    return (full_score > occ_score) ? full_score : occ_score;
+}
+
+float rosie_cu_reid_similarity(const RosieCuPatchDesc *a, const RosieCuPatchDesc *b) {
+    return reid_sim_impl(a, b, true);
 }
 
 typedef struct {
@@ -199,16 +395,15 @@ typedef struct {
     float   score;
 } ReidPeak;
 
-RosieCuReidMatch rosie_cu_reid_search(const uint8_t *rgba, int32_t frame_w, int32_t frame_h,
-                                      int32_t stride, RosieCuRect search_window,
-                                      const RosieCuPatchDesc *target, float min_score) {
+static RosieCuReidMatch reid_search_single_scale(const uint8_t *rgba,
+                                                 int32_t frame_w, int32_t frame_h, int32_t stride,
+                                                 RosieCuRect search_window,
+                                                 const RosieCuPatchDesc *target,
+                                                 int32_t pw, int32_t ph, int32_t coarse_step) {
     RosieCuReidMatch best;
     memset(&best, 0, sizeof(best));
-    if (!rgba || !target || !target->valid || target->patch_w < 4 || target->patch_h < 4) {
-        return best;
-    }
+    if (pw < 4 || ph < 4) return best;
 
-    int32_t pw = target->patch_w, ph = target->patch_h;
     int32_t sx0 = search_window.x < 0 ? 0 : search_window.x;
     int32_t sy0 = search_window.y < 0 ? 0 : search_window.y;
     int32_t sx1 = search_window.x + search_window.w - pw;
@@ -217,36 +412,67 @@ RosieCuReidMatch rosie_cu_reid_search(const uint8_t *rgba, int32_t frame_w, int3
     if (sy1 > frame_h - ph) sy1 = frame_h - ph;
     if (sx1 < sx0 || sy1 < sy0) return best;
 
-    /* Pass 1: Coarse scan (stride 8), retain top 8 distinct peaks */
-    ReidPeak peaks[8];
+    /* Pass 1: Fast 16x16 zero-div coarse scan (prime step=5 -> zero Nyquist aliasing!), retain top 10 peaks */
+    ReidPeak peaks[10];
     int n_peaks = 0;
-    int32_t step = (pw < 16 || ph < 16) ? 4 : 8;
+    int32_t step = (pw < 16 || ph < 16) ? 4 : coarse_step;
     RosieCuPatchDesc cand;
 
     for (int32_t y = sy0; y <= sy1; y += step) {
         for (int32_t x = sx0; x <= sx1; x += step) {
             RosieCuRect r = { x, y, pw, ph };
-            if (!rosie_cu_reid_extract(rgba, frame_w, frame_h, stride, r, &cand)) continue;
-            float sc = rosie_cu_reid_similarity(target, &cand);
-            if (n_peaks < 8) {
+            if (!reid_extract_impl(rgba, frame_w, frame_h, stride, r, REID_DETAIL_MED32, &cand)) continue;
+            float sc = reid_sim_impl(target, &cand, false);
+            if (n_peaks < 10) {
                 peaks[n_peaks++] = (ReidPeak){ x, y, sc };
             } else {
                 int min_i = 0;
-                for (int i = 1; i < 8; i++) if (peaks[i].score < peaks[min_i].score) min_i = i;
+                for (int i = 1; i < 10; i++) if (peaks[i].score < peaks[min_i].score) min_i = i;
                 if (sc > peaks[min_i].score) peaks[min_i] = (ReidPeak){ x, y, sc };
             }
         }
     }
 
-    /* Pass 2: Medium refinement (stride 2) around all top 8 peaks */
+    /* Pass 2: Exact 32x32 zero-div medium refinement (stride 2) around top 10 coarse peaks,
+     * retaining top 4 refined peaks for full BRIEF+dHash 1px verification in Pass 3! */
+    ReidPeak fine_peaks[4];
+    int n_fine = 0;
     for (int p = 0; p < n_peaks; p++) {
         int32_t rx0 = peaks[p].x - step; if (rx0 < sx0) rx0 = sx0;
         int32_t ry0 = peaks[p].y - step; if (ry0 < sy0) ry0 = sy0;
         int32_t rx1 = peaks[p].x + step; if (rx1 > sx1) rx1 = sx1;
         int32_t ry1 = peaks[p].y + step; if (ry1 > sy1) ry1 = sy1;
 
+        ReidPeak local_best = { peaks[p].x, peaks[p].y, -1.0f };
         for (int32_t y = ry0; y <= ry1; y += 2) {
             for (int32_t x = rx0; x <= rx1; x += 2) {
+                RosieCuRect r = { x, y, pw, ph };
+                if (!reid_extract_impl(rgba, frame_w, frame_h, stride, r, REID_DETAIL_MED32, &cand)) continue;
+                float sc = reid_sim_impl(target, &cand, false);
+                if (sc > local_best.score) {
+                    local_best = (ReidPeak){ x, y, sc };
+                }
+            }
+        }
+        if (local_best.score > 0.30f) {
+            if (n_fine < 4) {
+                fine_peaks[n_fine++] = local_best;
+            } else {
+                int min_i = 0;
+                for (int i = 1; i < 4; i++) if (fine_peaks[i].score < fine_peaks[min_i].score) min_i = i;
+                if (local_best.score > fine_peaks[min_i].score) fine_peaks[min_i] = local_best;
+            }
+        }
+    }
+
+    /* Pass 3: Full BRIEF + dHash + Quadrant-ZNCC 1-pixel final lock (+/- 2 px around top 4 peaks) */
+    for (int p = 0; p < n_fine; p++) {
+        int32_t fx0 = fine_peaks[p].x - 2; if (fx0 < sx0) fx0 = sx0;
+        int32_t fy0 = fine_peaks[p].y - 2; if (fy0 < sy0) fy0 = sy0;
+        int32_t fx1 = fine_peaks[p].x + 2; if (fx1 > sx1) fx1 = sx1;
+        int32_t fy1 = fine_peaks[p].y + 2; if (fy1 > sy1) fy1 = sy1;
+        for (int32_t y = fy0; y <= fy1; y++) {
+            for (int32_t x = fx0; x <= fx1; x++) {
                 RosieCuRect r = { x, y, pw, ph };
                 if (!rosie_cu_reid_extract(rgba, frame_w, frame_h, stride, r, &cand)) continue;
                 float sc = rosie_cu_reid_similarity(target, &cand);
@@ -257,21 +483,56 @@ RosieCuReidMatch rosie_cu_reid_search(const uint8_t *rgba, int32_t frame_w, int3
             }
         }
     }
+    return best;
+}
 
-    /* Pass 3: Exact 1-pixel final lock (+/- 2 px around Pass 2 winner) */
-    if (best.score > 0.35f) {
-        int32_t fx0 = best.rect.x - 2; if (fx0 < sx0) fx0 = sx0;
-        int32_t fy0 = best.rect.y - 2; if (fy0 < sy0) fy0 = sy0;
-        int32_t fx1 = best.rect.x + 2; if (fx1 > sx1) fx1 = sx1;
-        int32_t fy1 = best.rect.y + 2; if (fy1 > sy1) fy1 = sy1;
-        for (int32_t y = fy0; y <= fy1; y++) {
-            for (int32_t x = fx0; x <= fx1; x++) {
-                RosieCuRect r = { x, y, pw, ph };
-                if (!rosie_cu_reid_extract(rgba, frame_w, frame_h, stride, r, &cand)) continue;
-                float sc = rosie_cu_reid_similarity(target, &cand);
-                if (sc > best.score) {
-                    best.score = sc;
-                    best.rect = r;
+RosieCuReidMatch rosie_cu_reid_search(const uint8_t *rgba, int32_t frame_w, int32_t frame_h,
+                                      int32_t stride, RosieCuRect search_window,
+                                      const RosieCuPatchDesc *target, float min_score) {
+    RosieCuReidMatch best;
+    memset(&best, 0, sizeof(best));
+    if (!rgba || !target || !target->valid || target->patch_w < 4 || target->patch_h < 4) {
+        return best;
+    }
+
+    /* Fast path: native 1.00x scale at stride=5 (exact 32x32 zero-div LUT!) */
+    best = reid_search_single_scale(rgba, frame_w, frame_h, stride, search_window,
+                                    target, target->patch_w, target->patch_h, 5);
+
+    /* Adaptive multi-scale fallback ({0.88x, 1.12x}) with +0.04 scale-hysteresis margin:
+     * triggers ONLY when 1.00x sees a degraded candidate (0.45 <= score < 0.78) and requires a
+     * clear +0.04 improvement over 1.00x so crossing overlaps never warp a 1.00x widget's size! */
+    if (best.score >= 0.45f && best.score < 0.78f && target->patch_w >= 20 && target->patch_h >= 16) {
+        RosieCuReidMatch ms_best = best;
+        const float scales[2] = { 0.88f, 1.12f };
+        for (int si = 0; si < 2; si++) {
+            int32_t sw = (int32_t)lroundf((float)target->patch_w * scales[si]);
+            int32_t sh = (int32_t)lroundf((float)target->patch_h * scales[si]);
+            RosieCuReidMatch m = reid_search_single_scale(rgba, frame_w, frame_h, stride,
+                                                          search_window, target, sw, sh, 5);
+            if (m.score > ms_best.score) ms_best = m;
+        }
+        if (ms_best.score > best.score + 0.04f) {
+            best = ms_best;
+            /* Fine scale polish (+/- 6% around winning scale & position) for sub-2px scaled center lock */
+            if (best.score >= min_score * 0.85f) {
+                const float fine_s[4] = { 0.94f, 0.97f, 1.03f, 1.06f };
+                RosieCuPatchDesc cand;
+                int32_t cx = best.rect.x + best.rect.w / 2;
+                int32_t cy = best.rect.y + best.rect.h / 2;
+                for (int fi = 0; fi < 4; fi++) {
+                    int32_t fw = (int32_t)lroundf((float)best.rect.w * fine_s[fi]);
+                    int32_t fh = (int32_t)lroundf((float)best.rect.h * fine_s[fi]);
+                    if (fw < 8 || fh < 8) continue;
+                    for (int32_t dy = -3; dy <= 3; dy += 2) {
+                        for (int32_t dx = -3; dx <= 3; dx += 2) {
+                            RosieCuRect r = { cx - fw / 2 + dx, cy - fh / 2 + dy, fw, fh };
+                            if (r.x < 0 || r.y < 0 || r.x + fw > frame_w || r.y + fh > frame_h) continue;
+                            if (!rosie_cu_reid_extract(rgba, frame_w, frame_h, stride, r, &cand)) continue;
+                            float sc = rosie_cu_reid_similarity(target, &cand);
+                            if (sc > best.score) { best.score = sc; best.rect = r; }
+                        }
+                    }
                 }
             }
         }

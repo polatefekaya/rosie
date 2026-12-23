@@ -24,6 +24,7 @@ typedef struct {
     uint64_t grad_dhash;      /* 64-bit coarse structural gradient hash */
     float    zncc_patch[64];  /* 8x8 zero-mean unit-variance interior luma (100% invariant to a*I+b!) */
     float    chroma_hist[24]; /* 8-bin R + 8-bin G + 8-bin B brightness-invariant chromaticity */
+    float    quad_chroma[4][3]; /* per-quadrant normalized (r,g,b) for occlusion-robust color matching */
     float    mean_luma;       /* 0..255 patch mean brightness (soft ratio gate blocks dark bg!) */
     float    std_luma;        /* 0..128 patch contrast std-dev (blocks flat backgrounds!) */
     int32_t  patch_w;

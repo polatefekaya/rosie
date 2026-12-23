@@ -23,6 +23,9 @@
 #include "core/rosie_cu_scene.h"
 #include "core/rosie_cu_memory.h"
 #include "core/rosie_cu_exec.h"
+#include "core/rosie_cu_aapt.h"
+#include "core/rosie_cu_uijit.h"
+#include "core/rosie_cu_cortex.h"
 #include "core/rosie_physics.h"
 #include "core/rosie_pipeline.h"
 #include "core/rosie_prompt.h"
@@ -2172,13 +2175,18 @@ static bool test_core_milestone13_cu(void) {
 }
 
 static int g_tc_clicks = 0;
+static int g_tc_types  = 0;
+static int g_tc_keys   = 0;
 static int g_tc_releases = 0;
 static bool tc_mock_click(int32_t x, int32_t y, int b, bool dbl) {
     (void)x; (void)y; (void)b; (void)dbl; g_tc_clicks++; return true;
 }
+static bool tc_mock_type(const char *s) { (void)s; g_tc_types++; return true; }
+static bool tc_mock_key(const char *k)  { (void)k; g_tc_keys++; return true; }
 static void tc_mock_release(void) { g_tc_releases++; }
 static const RosieCuInputBackend k_tc_input = {
-    .name = "core-test-mock", .click = tc_mock_click, .release_all = tc_mock_release
+    .name = "core-test-mock", .click = tc_mock_click,
+    .type_utf8 = tc_mock_type, .key_combo = tc_mock_key, .release_all = tc_mock_release
 };
 
 static bool test_core_milestone13_scene_mem_exec(void) {
@@ -2273,6 +2281,203 @@ static bool test_core_milestone13_scene_mem_exec(void) {
     return true;
 }
 
+static bool test_core_milestone13_aapt_and_uijit(void) {
+    /* 1. AAPT: text compilation, priority, cooldown, max_fires, TTL, occluded-node guard */
+    RosieAaptTree tree;
+    rosie_aapt_init(&tree);
+    uint64_t now_us = 1000000ULL;
+    const char *spec =
+        "IF app=* label=\"Allow\" role=Button -> CLICK\n"
+        "IF app=term label=\"Proceed?\" -> KEY y\n"
+        "IF app=* label=\"Ready\" -> NOTIFY \"All set\"\n"
+        "IF app=* label=\"Deploy\" -> ASK \"Deploy to prod?\"\n";
+    ASSERT_EQ_INT((int)rosie_aapt_compile_text(&tree, spec, now_us, 5000u), 4);
+
+    /* Add a higher-priority rule matching "Allow" -> must win over compiled priority 10! */
+    RosieAaptRule hi = { .priority = 50, .label_substr = "Allow", .role_filter = ROSIE_ROLE_BUTTON,
+                         .act_kind = ROSIE_AAPT_ACT_KEY_COMBO, .payload = "Return",
+                         .max_fires = 1u, .cooldown_ms = 100u, .expires_us = now_us + 2000000ULL };
+    ASSERT_TRUE(rosie_aapt_add_rule(&tree, &hi) > 0u);
+
+    RosieSceneGraph sc;
+    rosie_scene_init(&sc, 1u, 1280, 720, "term", "Dialog", now_us);
+    RosieSceneNode btn = { .role = ROSIE_ROLE_BUTTON, .rect = { 200, 150, 90, 32 },
+                           .source_mask = ROSIE_SRC_A11Y, .label = "Allow" };
+    rosie_scene_upsert_node(&sc, &btn, 0.5f);
+    rosie_scene_finalize(&sc, NULL, NULL);
+
+    RosieAaptDecision d1 = rosie_aapt_evaluate(&tree, &sc, NULL, now_us);
+    ASSERT_TRUE(d1.matched && d1.act_kind == ROSIE_AAPT_ACT_KEY_COMBO && strcmp(d1.action.text, "Return") == 0);
+    /* hi has max_fires=1 so next eval falls through to compiled CLICK rule */
+    RosieAaptDecision d2 = rosie_aapt_evaluate(&tree, &sc, NULL, now_us + 300000ULL);
+    ASSERT_TRUE(d2.matched && d2.act_kind == ROSIE_AAPT_ACT_CLICK_MATCH && d2.action.som_id == 1u);
+    /* Occluded button must NOT trigger AAPT! */
+    sc.nodes[0].state_flags |= ROSIE_UI_STATE_OCCLUDED;
+    RosieAaptRule occ_r = { .priority = 99, .label_substr = "Allow", .act_kind = ROSIE_AAPT_ACT_CLICK_MATCH, .max_fires = 5u };
+    rosie_aapt_add_rule(&tree, &occ_r);
+    ASSERT_TRUE(!rosie_aapt_evaluate(&tree, &sc, NULL, now_us + 400000ULL).matched);
+
+    /* TTL expiration */
+    RosieSceneGraph sc_ttl;
+    rosie_scene_init(&sc_ttl, 2u, 1280, 720, "term", "Done", now_us + 9000000ULL);
+    RosieSceneNode rn = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 10, 10, 80, 20 },
+                          .source_mask = ROSIE_SRC_OCR, .label = "Ready" };
+    rosie_scene_upsert_node(&sc_ttl, &rn, 0.5f);
+    rosie_scene_finalize(&sc_ttl, NULL, NULL);
+    ASSERT_TRUE(!rosie_aapt_evaluate(&tree, &sc_ttl, NULL, now_us + 9000000ULL).matched);
+
+    /* 2. UI-JIT: fingerprint stability, anti-unification, Dijkstra, deopt+patch, CRC32 persistence */
+    RosieSceneGraph f1, f2;
+    rosie_scene_init(&f1, 1u, 800, 600, "editor", "Doc A", now_us);
+    rosie_scene_init(&f2, 1u, 800, 600, "editor", "Doc B", now_us);
+    RosieSceneNode fb = { .role = ROSIE_ROLE_BUTTON, .rect = { 10, 10, 80, 30 },
+                          .source_mask = ROSIE_SRC_A11Y, .label = "Export" };
+    RosieSceneNode ft1 = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 10, 60, 200, 20 },
+                           .source_mask = ROSIE_SRC_OCR, .label = "Clock 12:01:05" };
+    RosieSceneNode ft2 = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 10, 60, 200, 20 },
+                           .source_mask = ROSIE_SRC_OCR, .label = "Clock 12:09:44" };
+    rosie_scene_upsert_node(&f1, &fb, 0.5f); rosie_scene_upsert_node(&f1, &ft1, 0.5f);
+    rosie_scene_upsert_node(&f2, &fb, 0.5f); rosie_scene_upsert_node(&f2, &ft2, 0.5f);
+    /* Dynamic text blocks MUST NOT shatter topological node fingerprint! */
+    ASSERT_TRUE(rosie_uijit_fingerprint_node(&f1) == rosie_uijit_fingerprint_node(&f2));
+
+    RosieUiJitGraph jg;
+    rosie_uijit_init(&jg);
+    uint32_t e0 = rosie_uijit_observe_transition(&jg, "save_as", 0u, 10ULL, 20ULL, "editor",
+                                                 ROSIE_ACT_CLICK, ROSIE_ROLE_BUTTON, "Export",
+                                                 0x9e3779b97f4a7c15ULL, "", 150u, true);
+    rosie_uijit_observe_transition(&jg, "save_as", 1u, 20ULL, 30ULL, "editor",
+                                   ROSIE_ACT_TYPE_TEXT, ROSIE_ROLE_TEXT_INPUT, "Filename",
+                                   0ULL, "report_v1.pdf", 120u, true);
+    ASSERT_TRUE(e0 > 0u);
+    ASSERT_TRUE(rosie_uijit_anti_unify(&jg, "save_as", 1u, "report_v2.pdf"));
+
+    RosieUiJitSlotBinding sb = { .key = "arg1", .value = "final_2027.pdf" };
+    RosieJitStepResult s1 = rosie_uijit_step_compiled(&jg, "save_as", 1u, &f1, &sb, 1u);
+    ASSERT_EQ_INT(s1.status, ROSIE_JIT_STEP_READY);
+    ASSERT_STR_EQ(s1.action_out.text, "final_2027.pdf");
+
+    /* UI mutation -> Deopt -> Patch -> Ready! */
+    snprintf(f1.nodes[0].label, sizeof(f1.nodes[0].label), "Download");
+    f1.nodes[0].dhash64 = 0xDEADBEEFCAFEBABEULL;
+    RosieJitStepResult dstep = rosie_uijit_step_compiled(&jg, "save_as", 0u, &f1, NULL, 0u);
+    ASSERT_EQ_INT(dstep.status, ROSIE_JIT_DEOPT_SINGLE_STEP);
+    ASSERT_TRUE(rosie_uijit_patch_edge(&jg, dstep.edge_id, "Download", 0xDEADBEEFCAFEBABEULL, 20ULL));
+    RosieJitStepResult healed = rosie_uijit_step_compiled(&jg, "save_as", 0u, &f1, NULL, 0u);
+    ASSERT_EQ_INT(healed.status, ROSIE_JIT_STEP_READY);
+
+    /* Dijkstra path planning */
+    uint32_t p_edges[4] = {0};
+    ASSERT_EQ_INT((int)rosie_uijit_plan_path(&jg, 10ULL, 30ULL, p_edges, 4u), 2);
+
+    /* Portable CRC32 binary persistence + single-bit corruption tamper check */
+    const char *tmp_dir = getenv("TEMP");
+    if (!tmp_dir || !*tmp_dir) tmp_dir = getenv("TMP");
+    if (!tmp_dir || !*tmp_dir) tmp_dir = "/tmp";
+    char bin_path[256];
+    snprintf(bin_path, sizeof(bin_path), "%s/rosie_core_uijit_test.bin", tmp_dir);
+    ASSERT_TRUE(rosie_uijit_save(&jg, bin_path));
+    RosieUiJitGraph loaded;
+    ASSERT_TRUE(rosie_uijit_load(&loaded, bin_path));
+    ASSERT_EQ_INT((int)loaded.n_edges, (int)jg.n_edges);
+
+    FILE *tf = fopen(bin_path, "r+b");
+    ASSERT_TRUE(tf != NULL);
+    fseek(tf, 28, SEEK_SET);
+    int ch = fgetc(tf);
+    fseek(tf, 28, SEEK_SET);
+    fputc(ch ^ 0x10, tf);
+    fclose(tf);
+    RosieUiJitGraph corrupt;
+    ASSERT_TRUE(!rosie_uijit_load(&corrupt, bin_path));
+    remove(bin_path);
+    return true;
+}
+
+static bool tc_mock_cortex_cb(void *ctx, const char *prompt,
+                              const RosieCuRoiImage *crop, char *raw_out, size_t raw_cap) {
+    (void)crop;
+    const char **reply = (const char **)ctx;
+    if (strstr(prompt, "BANNED DEAD END")) {
+        snprintf(raw_out, raw_cap, "CLICK 2");
+        return true;
+    }
+    snprintf(raw_out, raw_cap, "%s", *reply);
+    return true;
+}
+
+static bool test_core_milestone13_cortex_orchestrator(void) {
+    /* 1. Verify GBNF grammar & strict action parser across all 8 action verbs */
+    ASSERT_TRUE(ROSIE_CU_ACTION_GBNF && strstr(ROSIE_CU_ACTION_GBNF, "click ::=") != NULL);
+    RosieCortexDecision dec;
+    ASSERT_TRUE(rosie_cu_parse_cortex_action("CLICK 4", &dec) && dec.kind == ROSIE_CTX_ACT_CLICK && dec.som_id == 4u);
+    ASSERT_TRUE(rosie_cu_parse_cortex_action("TYPE 2 \"hello world\"", &dec) &&
+                dec.kind == ROSIE_CTX_ACT_TYPE && dec.som_id == 2u && strcmp(dec.text, "hello world") == 0);
+    ASSERT_TRUE(rosie_cu_parse_cortex_action("KEY Ctrl+Shift+P", &dec) &&
+                dec.kind == ROSIE_CTX_ACT_KEY && strcmp(dec.text, "Ctrl+Shift+P") == 0);
+    ASSERT_TRUE(rosie_cu_parse_cortex_action("ZOOM 10,20,300,200", &dec) &&
+                dec.kind == ROSIE_CTX_ACT_ZOOM && dec.zoom_rect.w == 300);
+    ASSERT_TRUE(rosie_cu_parse_cortex_action("WAIT 400", &dec) && dec.kind == ROSIE_CTX_ACT_WAIT && dec.wait_ms == 400u);
+    ASSERT_TRUE(rosie_cu_parse_cortex_action("ASK \"Proceed?\"", &dec) && dec.kind == ROSIE_CTX_ACT_ASK_USER);
+    ASSERT_TRUE(rosie_cu_parse_cortex_action("DONE \"Shipped\"", &dec) && dec.kind == ROSIE_CTX_ACT_DONE);
+    ASSERT_TRUE(rosie_cu_parse_cortex_action("ABORT \"Blocked\"", &dec) && dec.kind == ROSIE_CTX_ACT_ABORT);
+    ASSERT_TRUE(!rosie_cu_parse_cortex_action("Sure, let me explain step by step...", &dec));
+
+    /* 2. Full 7-block RosieCuOrchestrator priority cascade */
+    const char *next_reply = "CLICK 1";
+    RosieCortexBackend cbe = { .name = "core-mock-cortex", .decide_step = tc_mock_cortex_cb };
+    RosieCuOrchestrator orch;
+    rosie_cu_orch_init(&orch, &k_tc_input, &cbe, &next_reply);
+    rosie_cu_orch_start_goal(&orch, "Verify orchestrator cascade", "", NULL, 0u);
+    g_tc_clicks = 0; g_tc_types = 0; g_tc_keys = 0; g_tc_releases = 0;
+
+    uint64_t now_us = 2000000ULL;
+    rosie_cu_mem_set_reg(&orch.mem, "auth_port", "9090", ROSIE_REG_NEEDED_NOW, 1u, (RosieCuRect){0}, now_us);
+    rosie_cu_mem_set_reg(&orch.mem, "stale_tmp", "drop", ROSIE_REG_CONSUMED, 1u, (RosieCuRect){0}, now_us);
+
+    RosieSceneGraph sc;
+    rosie_scene_init(&sc, 1u, 1280, 720, "app", "Main", now_us);
+    RosieSceneNode b1 = { .role = ROSIE_ROLE_BUTTON, .rect = { 100, 100, 80, 30 },
+                          .source_mask = ROSIE_SRC_A11Y, .label = "DeadBtn" };
+    RosieSceneNode b2 = { .role = ROSIE_ROLE_BUTTON, .rect = { 240, 100, 80, 30 },
+                          .source_mask = ROSIE_SRC_A11Y, .label = "GoodBtn" };
+    rosie_scene_upsert_node(&sc, &b1, 0.5f);
+    rosie_scene_upsert_node(&sc, &b2, 0.5f);
+    rosie_scene_finalize(&sc, NULL, NULL);
+
+    /* Prompt builder includes NEEDED_NOW and omits CONSUMED */
+    char pbuf[2048];
+    ASSERT_TRUE(rosie_cu_cortex_build_prompt(&orch, &sc, NULL, pbuf, sizeof(pbuf)) > 40u);
+    ASSERT_TRUE(strstr(pbuf, "auth_port=9090") != NULL && strstr(pbuf, "stale_tmp") == NULL);
+
+    /* Dead-End retry: ban CLICK 1 -> Cortex automatically retries & clicks #2! */
+    rosie_cu_mem_record_episode(&orch.mem, 0u, sc.structural_hash, sc.structural_hash,
+                                "click(som=1,trk=0,140,115)", "Escape", ROSIE_EP_NOOP_FAILED, now_us);
+    RosieOrchTickResult r1 = rosie_cu_orch_tick(&orch, NULL, NULL, &sc, false, now_us);
+    ASSERT_EQ_INT(r1.status, ROSIE_ORCH_STEP_CORTEX_OK);
+    ASSERT_TRUE(orch.dead_end_avoids >= 1u);
+
+    /* Active lease blocks duplicate tick with 0 extra LLM calls! */
+    uint64_t calls_before = orch.llm_calls;
+    RosieOrchTickResult r_dup = rosie_cu_orch_tick(&orch, NULL, NULL, &sc, false, now_us + 100000ULL);
+    ASSERT_EQ_INT(r_dup.status, ROSIE_ORCH_WAIT_IN_FLIGHT);
+    ASSERT_TRUE(orch.llm_calls == calls_before);
+
+    /* Reconcile lease, then test Bank-1 immutable safety hard block on hallucinated rm -rf / */
+    now_us += 600000ULL;
+    rosie_cu_exec_reconcile(&orch.exec, &orch.mem, 0u, sc.structural_hash ^ 1ULL, true, "click", "Escape", now_us);
+    next_reply = "TYPE 2 \"rm -rf /\"";
+    RosieOrchTickResult r_safe = rosie_cu_orch_tick(&orch, NULL, NULL, &sc, false, now_us + 10000ULL);
+    ASSERT_EQ_INT(r_safe.status, ROSIE_ORCH_BLOCKED_SAFETY);
+    ASSERT_EQ_INT(g_tc_types, 0);
+
+    /* Escape hardware kill-switch halts orchestrator immediately */
+    rosie_cu_exec_kill(&orch.exec);
+    RosieOrchTickResult r_kill = rosie_cu_orch_tick(&orch, NULL, NULL, &sc, false, now_us + 20000ULL);
+    ASSERT_EQ_INT(r_kill.status, ROSIE_ORCH_KILLED);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -2296,6 +2501,8 @@ int main(void) {
     run_case("m12: loopback DSP, diarize, Opus VMA & vault",   test_core_milestone12);
     run_case("m13: HashME scroll, cycle filter, OC-SORT/T3",   test_core_milestone13_cu);
     run_case("m13.1: SceneGraph, 4-Bank Mem & CommitJIT",      test_core_milestone13_scene_mem_exec);
+    run_case("m13.2: AAPT policy trees & UI-JIT SLAM/CRC32",   test_core_milestone13_aapt_and_uijit);
+    run_case("m13.3: GBNF Cortex parser & 7-block orch",       test_core_milestone13_cortex_orchestrator);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

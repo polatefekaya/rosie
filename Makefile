@@ -182,7 +182,10 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_tracker.c \
              src/core/rosie_cu_scene.c \
              src/core/rosie_cu_memory.c \
-             src/core/rosie_cu_exec.c
+             src/core/rosie_cu_exec.c \
+             src/core/rosie_cu_aapt.c \
+             src/core/rosie_cu_uijit.c \
+             src/core/rosie_cu_cortex.c
 
 SOUND_SRC    := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/sound_pipewire.c,src/audio/sound_none.c)
 LOOPBACK_SRC := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/loopback_pipewire.c,src/audio/loopback_none.c)
@@ -220,6 +223,7 @@ SRCS := $(CORE_SRCS) \
         src/cu/a11y_atspi.c \
         src/cu/ocr_onnx.c \
         src/cu/input_wayland.c \
+        src/cu/cortex_llm.c \
         src/cu/cu_radar.c \
         src/os/os_linux.c \
         src/preview/preview_$(PREVIEW_BACKEND).c \
@@ -296,7 +300,8 @@ cu-bench: $(CU_GEN_DEPS)
 	      $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(if $(CU_VK_SPV_H),vulkan,))) \
 	      tests/cu_lab_bench.c src/core/rosie_cu_tiles.c src/core/rosie_cu_reid.c \
 	      src/core/rosie_cu_tracker.c src/core/rosie_cu_scene.c src/core/rosie_cu_memory.c \
-	      src/core/rosie_cu_exec.c src/cu/retina_vk.c -o build/rosie-cu-bench \
+	      src/core/rosie_cu_exec.c src/core/rosie_cu_aapt.c src/core/rosie_cu_uijit.c \
+	      src/core/rosie_cu_cortex.c src/cu/retina_vk.c -o build/rosie-cu-bench \
 	      $(shell pkg-config --libs $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
 	./build/rosie-cu-bench
 
