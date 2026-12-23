@@ -34,6 +34,11 @@ ifeq ($(shell pkg-config --exists vulkan && which glslc >/dev/null 2>&1 && echo 
   EXTRA_CFLAGS += -DROSIE_HAS_VULKAN=1
   CU_VK_SPV_H  := build/gen/cu_tile_hash_spv.h
 endif
+ifeq ($(shell pkg-config --exists atspi-2 && echo yes),yes)
+  PKGS         += atspi-2
+  EXTRA_CFLAGS += -DROSIE_HAS_ATSPI=1
+  CU_ATSPI_PKG := atspi-2 gobject-2.0
+endif
 
 WL_PROTO_DIR := /usr/share/wayland-protocols/staging
 CU_WL_GEN_H  := build/gen/ext-foreign-toplevel-list-v1-client-protocol.h \
@@ -174,7 +179,10 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_remote.c \
              src/core/rosie_cu_tiles.c \
              src/core/rosie_cu_reid.c \
-             src/core/rosie_cu_tracker.c
+             src/core/rosie_cu_tracker.c \
+             src/core/rosie_cu_scene.c \
+             src/core/rosie_cu_memory.c \
+             src/core/rosie_cu_exec.c
 
 SOUND_SRC    := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/sound_pipewire.c,src/audio/sound_none.c)
 LOOPBACK_SRC := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/loopback_pipewire.c,src/audio/loopback_none.c)
@@ -209,7 +217,11 @@ SRCS := $(CORE_SRCS) \
         src/cu/retina_vk.c \
         src/cu/retina_wayland.c \
         src/cu/cu_onnx_reid.c \
+        src/cu/a11y_atspi.c \
+        src/cu/ocr_onnx.c \
+        src/cu/input_wayland.c \
         src/cu/cu_radar.c \
+        src/os/os_linux.c \
         src/preview/preview_$(PREVIEW_BACKEND).c \
         src/wake/wake_$(WAKE_BACKEND).c
 ifeq ($(NEED_WHISPER),1)
@@ -222,7 +234,7 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test cu-gym
+.PHONY: all clean install uninstall info test cu-gym cu-bench
 
 all: $(TARGET)
 
@@ -268,13 +280,25 @@ $(OBJDIR)/%.o: src/%.c | $(CU_GEN_DEPS)
 cu-gym: $(CU_GEN_DEPS)
 	@mkdir -p build
 	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
-	      -Isrc -Ibuild/gen $(if $(CU_VK_SPV_H),-DROSIE_HAS_VULKAN=1,) \
-	      $(patsubst -I%,-isystem %,$(shell pkg-config --cflags wayland-client $(if $(CU_VK_SPV_H),vulkan,))) \
+	      -Isrc -Ibuild/gen $(if $(CU_VK_SPV_H),-DROSIE_HAS_VULKAN=1,) $(if $(CU_ATSPI_PKG),-DROSIE_HAS_ATSPI=1,) \
+	      $(patsubst -I%,-isystem %,$(shell pkg-config --cflags wayland-client $(if $(CU_VK_SPV_H),vulkan,) $(CU_ATSPI_PKG))) \
 	      tests/cu_tracking_gym.c src/core/rosie_cu_tiles.c src/core/rosie_cu_reid.c \
-	      src/core/rosie_cu_tracker.c src/cu/retina_vk.c src/cu/retina_wayland.c \
+	      src/core/rosie_cu_tracker.c src/core/rosie_cu_scene.c src/core/rosie_cu_memory.c \
+	      src/core/rosie_cu_exec.c src/cu/retina_vk.c src/cu/retina_wayland.c src/cu/a11y_atspi.c \
 	      $(CU_WL_GEN_C) -o build/rosie-cu-gym \
-	      $(shell pkg-config --libs wayland-client $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
+	      $(shell pkg-config --libs wayland-client $(if $(CU_VK_SPV_H),vulkan,) $(CU_ATSPI_PKG)) -lm -lpthread
 	./build/rosie-cu-gym
+
+cu-bench: $(CU_GEN_DEPS)
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc -Ibuild/gen $(if $(CU_VK_SPV_H),-DROSIE_HAS_VULKAN=1,) \
+	      $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(if $(CU_VK_SPV_H),vulkan,))) \
+	      tests/cu_lab_bench.c src/core/rosie_cu_tiles.c src/core/rosie_cu_reid.c \
+	      src/core/rosie_cu_tracker.c src/core/rosie_cu_scene.c src/core/rosie_cu_memory.c \
+	      src/core/rosie_cu_exec.c src/cu/retina_vk.c -o build/rosie-cu-bench \
+	      $(shell pkg-config --libs $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
+	./build/rosie-cu-bench
 
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/rosie

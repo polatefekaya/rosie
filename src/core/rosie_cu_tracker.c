@@ -139,11 +139,11 @@ bool rosie_cu_dis_flow_roi(const uint8_t *prev_rgba, const uint8_t *curr_rgba,
         }
     }
 
-    /* Stage 1: Coarse SAD search (+/- 24 px, step 4) to escape local minima on fast moves */
+    /* Stage 1: Coarse SAD search (+/- 32 px, step 4) handles up to 960 px/s fast moves! */
     float best_dx = 0.0f, best_dy = 0.0f;
     float best_sad = 1e30f;
-    for (int32_t cdy = -24; cdy <= 24; cdy += 4) {
-        for (int32_t cdx = -24; cdx <= 24; cdx += 4) {
+    for (int32_t cdy = -32; cdy <= 32; cdy += 4) {
+        for (int32_t cdx = -32; cdx <= 32; cdx += 4) {
             if (x0 + cdx < 1 || y0 + cdy < 1 || x1 + cdx >= width - 1 || y1 + cdy >= height - 1)
                 continue;
             float sad = 0.0f;

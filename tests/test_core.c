@@ -20,6 +20,9 @@
 #include "core/rosie_cu_tiles.h"
 #include "core/rosie_cu_reid.h"
 #include "core/rosie_cu_tracker.h"
+#include "core/rosie_cu_scene.h"
+#include "core/rosie_cu_memory.h"
+#include "core/rosie_cu_exec.h"
 #include "core/rosie_physics.h"
 #include "core/rosie_pipeline.h"
 #include "core/rosie_prompt.h"
@@ -2168,6 +2171,108 @@ static bool test_core_milestone13_cu(void) {
     return true;
 }
 
+static int g_tc_clicks = 0;
+static int g_tc_releases = 0;
+static bool tc_mock_click(int32_t x, int32_t y, int b, bool dbl) {
+    (void)x; (void)y; (void)b; (void)dbl; g_tc_clicks++; return true;
+}
+static void tc_mock_release(void) { g_tc_releases++; }
+static const RosieCuInputBackend k_tc_input = {
+    .name = "core-test-mock", .click = tc_mock_click, .release_all = tc_mock_release
+};
+
+static bool test_core_milestone13_scene_mem_exec(void) {
+    /* 1. Scene Graph A11y+OCR fusion + highlight-bar row detection + compact serializer */
+    RosieCuTileEngine tiles;
+    ASSERT_TRUE(rosie_cu_tiles_init(&tiles, 640, 480));
+    size_t nt = (size_t)tiles.cols * (size_t)tiles.rows;
+    RosieCuTileHash *th = (RosieCuTileHash *)calloc(nt, sizeof(RosieCuTileHash));
+    for (size_t i = 0; i < nt; i++) { th[i].exact_hash = i + 1; th[i].luma_mean = 20; th[i].dirty_flag = 1; }
+    for (int tx = 1; tx < 8; tx++) th[5 * tiles.cols + tx].luma_mean = 155; /* Row #2 highlighted */
+    RosieCuFrameMeta meta = { .frame_seq = 1, .timestamp_us = 1000ULL, .width = 640, .height = 480,
+                              .grid_cols = tiles.cols, .grid_rows = tiles.rows };
+    rosie_cu_tiles_update(&tiles, &meta, th, nt);
+
+    RosieSceneGraph g;
+    rosie_scene_init(&g, 7u, 640, 480, "app", "Demo", 1000ULL);
+    for (int i = 0; i < 4; i++) {
+        RosieSceneNode it;
+        memset(&it, 0, sizeof(it));
+        it.role = ROSIE_ROLE_LIST_ITEM;
+        it.rect = (RosieCuRect){ 32, 96 + i * 48, 220, 32 };
+        it.source_mask = ROSIE_SRC_OCR;
+        snprintf(it.label, sizeof(it.label), "Choice %d", i + 1);
+        rosie_scene_upsert_node(&g, &it, 0.55f);
+    }
+    RosieSceneNode btn1 = { .role = ROSIE_ROLE_BUTTON, .rect = { 300, 300, 100, 36 },
+                            .source_mask = ROSIE_SRC_A11Y, .state_flags = ROSIE_UI_STATE_ENABLED };
+    RosieSceneNode btn2 = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 304, 304, 92, 28 },
+                            .source_mask = ROSIE_SRC_OCR, .label = "Confirm" };
+    rosie_scene_upsert_node(&g, &btn1, 0.55f);
+    rosie_scene_upsert_node(&g, &btn2, 0.55f);
+    rosie_scene_finalize(&g, &tiles, NULL);
+    ASSERT_EQ_INT((int)g.n_nodes, 5);
+    ASSERT_EQ_INT(g.selected_list_som_id, 2);
+    const RosieSceneNode *cf = rosie_scene_find_label(&g, "confirm", ROSIE_ROLE_BUTTON);
+    ASSERT_TRUE(cf && (cf->source_mask == (ROSIE_SRC_A11Y | ROSIE_SRC_OCR)));
+    char compact[1024];
+    ASSERT_TRUE(rosie_scene_format_compact(&g, compact, sizeof(compact)) > 20u);
+    ASSERT_TRUE(strstr(compact, "Confirm") != NULL);
+
+    /* 2. 4-Bank Zero-Amnesia Memory: Safety Gate, ATMem Blackboard, WeaveMem Freshness, Causal Undo */
+    RosieCuMemory mem;
+    rosie_cu_mem_init(&mem);
+    const char *why = NULL;
+    ASSERT_EQ_INT(rosie_cu_mem_check_gate(&mem, 1, "keepassxc", "click", &why), ROSIE_GATE_BLOCKED);
+    ASSERT_EQ_INT(rosie_cu_mem_check_gate(&mem, 1, "term", "rm -rf /", &why), ROSIE_GATE_BLOCKED);
+    ASSERT_EQ_INT(rosie_cu_mem_check_gate(&mem, 1, "term", "git push", &why), ROSIE_GATE_REQUIRE_CONFIRM);
+    ASSERT_TRUE(rosie_cu_mem_set_reg(&mem, "branch", "main", ROSIE_REG_NEEDED_NOW, 1, (RosieCuRect){0}, 1000));
+    ASSERT_TRUE(rosie_cu_mem_set_reg(&mem, "done_item", "x", ROSIE_REG_CONSUMED, 1, (RosieCuRect){0}, 1000));
+    char bb[256];
+    rosie_cu_mem_format_needed(&mem, bb, sizeof(bb));
+    ASSERT_TRUE(strstr(bb, "branch=main") != NULL && strstr(bb, "done_item") == NULL);
+
+    rosie_cu_mem_record_anchor(&mem, 7u, "chrome", g.structural_hash, "baseline", "/tmp/v0.png", 1000);
+    ASSERT_TRUE(rosie_cu_mem_is_window_fresh(&mem, 7u));
+    rosie_cu_mem_mark_window_damaged(&mem, 7u);
+    ASSERT_TRUE(!rosie_cu_mem_is_window_fresh(&mem, 7u));
+
+    rosie_cu_mem_record_episode(&mem, 1, 0x10, 0x20, "type(abc)", "Ctrl+Z", ROSIE_EP_VERIFIED, 1000);
+    const RosieEpisodeNode *undone = rosie_cu_mem_pop_undo(&mem);
+    ASSERT_TRUE(undone && strcmp(undone->inverse_hint, "Ctrl+Z") == 0);
+    ASSERT_TRUE(rosie_cu_mem_pop_undo(&mem) == NULL);
+
+    /* 3. CommitJIT Fenced Lease (zero duplicates) + Dead-End Ban + Escape Kill-Switch */
+    RosieCuExecutor ex;
+    rosie_cu_exec_init(&ex, &k_tc_input);
+    g_tc_clicks = 0; g_tc_releases = 0;
+    RosieCuAction act;
+    memset(&act, 0, sizeof(act));
+    act.kind = ROSIE_ACT_CLICK; act.win_id = 7u; snprintf(act.app_id, sizeof(act.app_id), "chrome");
+    act.som_id = 5; act.pending.orig_x = 350.0f; act.pending.orig_y = 318.0f; act.settle_budget_ms = 500u;
+
+    RosieExecOutcome o1 = rosie_cu_exec_dispatch(&ex, &mem, NULL, NULL, 0xAAAULL, &act, false, 1000000ULL);
+    RosieExecOutcome o2 = rosie_cu_exec_dispatch(&ex, &mem, NULL, NULL, 0xAAAULL, &act, false, 1100000ULL);
+    ASSERT_EQ_INT(o1.status, ROSIE_EXEC_COMMITTED);
+    ASSERT_EQ_INT(o2.status, ROSIE_EXEC_IN_FLIGHT_LEASE);
+    ASSERT_EQ_INT(g_tc_clicks, 1);
+
+    ASSERT_EQ_INT(rosie_cu_exec_reconcile(&ex, &mem, 1, 0xAAAULL, false,
+                                          "click(som=5,trk=0,350,318)", "Escape", 1700000ULL),
+                  ROSIE_EXEC_NOOP_FAILED);
+    RosieExecOutcome o3 = rosie_cu_exec_dispatch(&ex, &mem, NULL, NULL, 0xAAAULL, &act, false, 1800000ULL);
+    ASSERT_EQ_INT(o3.status, ROSIE_EXEC_BANNED_DEAD_END);
+
+    rosie_cu_exec_kill(&ex);
+    ASSERT_EQ_INT(g_tc_releases, 1);
+    RosieExecOutcome o4 = rosie_cu_exec_dispatch(&ex, &mem, NULL, NULL, 0xBBBULL, &act, false, 1900000ULL);
+    ASSERT_EQ_INT(o4.status, ROSIE_EXEC_KILLED);
+
+    rosie_cu_tiles_free(&tiles);
+    free(th);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -2190,6 +2295,7 @@ int main(void) {
     run_case("m11: synth SFX, translate, app rules & vocab",   test_core_milestone11);
     run_case("m12: loopback DSP, diarize, Opus VMA & vault",   test_core_milestone12);
     run_case("m13: HashME scroll, cycle filter, OC-SORT/T3",   test_core_milestone13_cu);
+    run_case("m13.1: SceneGraph, 4-Bank Mem & CommitJIT",      test_core_milestone13_scene_mem_exec);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

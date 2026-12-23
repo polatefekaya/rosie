@@ -1,13 +1,11 @@
-/* Live Visual Tracker Debug Overlay ("CU Radar · Dev").
+/* Live Visual Tracker & Scene Graph Debug Overlay ("CU Radar · Dev").
  *
- * Click-through GTK4 Layer-Shell overlay (`rosie-hud` namespace) displaying real-time
- * Retina Tile Classifications (CYCLIC_ANIM, MEDIA_STREAM, SCROLL_SHIFT, SEMANTIC_EVENT),
- * 4-Tier Moving-Object Tracks (OC-SORT + velocity vectors + Tier-3 Occlusion/Re-ID status),
- * Chronotope retarget vectors, and sub-millisecond GPU/CPU timing telemetry.
- *
- * Accessible ONLY via:
- *   - Secret `Ctrl+Shift+D` Dev Menu -> HUD -> "CU Radar · Dev"
- *   - Direct CLI `rosie cu-radar`
+ * Click-through GTK4 Layer-Shell overlay (`rosie-cu-radar` namespace) displaying real-time:
+ *   - Retina Tile Classifications (CYCLIC_ANIM, MEDIA_STREAM, SCROLL_SHIFT, SEMANTIC_EVENT)
+ *   - 4-Tier Moving-Object Tracks (OC-SORT + velocity vectors + Tier-3 Occlusion/Re-ID status)
+ *   - Chronotope EODA live pending-click retargeting vector (orig -> predicted)
+ *   - Universal Scene Graph Set-of-Mark IDs (`[1]..[N]`) + Highlight-Bar `*SEL` tags
+ *   - Sub-millisecond GPU/CPU timing telemetry pill
  */
 #ifndef ROSIE_CU_RADAR_H
 #define ROSIE_CU_RADAR_H
@@ -25,8 +23,8 @@ RosieCuRadar *rosie_cu_radar_create(void *gtk_app);
 void          rosie_cu_radar_set_enabled(RosieCuRadar *radar, bool enabled);
 void          rosie_cu_radar_destroy(RosieCuRadar *radar);
 
-/* Standalone CLI runner (`rosie cu-radar`, Ctrl+C or Escape to exit). */
-int           rosie_cu_radar_run_standalone(void);
+/* Standalone CLI runner (`rosie cu-radar`, or `rosie cu-radar snapshot <out.png>` / `demo <out.png>`). */
+int           rosie_cu_radar_run_cli(const char *mode, const char *out_path);
 
 #ifdef __cplusplus
 }
