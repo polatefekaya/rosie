@@ -127,9 +127,12 @@ bool rosie_cu_parse_cortex_action(const char *raw, RosieCortexDecision *out) {
         out->kind = ROSIE_CTX_ACT_ASK_USER;
         return extract_quoted_str(raw + 4, out->text, sizeof(out->text));
     }
-    if (strncmp(raw, "DONE ", 5) == 0) {
+    if (strncmp(raw, "DONE", 4) == 0 && (raw[4] == '\0' || isspace((unsigned char)raw[4]))) {
         out->kind = ROSIE_CTX_ACT_DONE;
-        return extract_quoted_str(raw + 5, out->text, sizeof(out->text));
+        if (!extract_quoted_str(raw + 4, out->text, sizeof(out->text))) {
+            snprintf(out->text, sizeof(out->text), "Done");
+        }
+        return true;
     }
     if (strncmp(raw, "ABORT ", 6) == 0) {
         out->kind = ROSIE_CTX_ACT_ABORT;

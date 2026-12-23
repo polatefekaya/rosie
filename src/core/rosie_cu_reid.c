@@ -12,6 +12,7 @@
 #include "core/rosie_cu_tiles.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const RosieCuOnnxTrackerBackend *g_onnx_backend = NULL;
@@ -183,19 +184,39 @@ static bool reid_extract_impl(const uint8_t *rgba, int32_t frame_w, int32_t fram
         out->quad_chroma[q][2] = (float)qsum[q][2] * inv_q;
     }
 
-    /* 2. Full 8x8 Zero-Mean Unit-Variance Patch ([0..31] preserves outer border lock!) */
+    /* 2. Adaptive Aspect-Ratio 64-Cell Zero-Mean Unit-Variance Patch:
+     *    - Wide menu bars / tab rows (rw >= 2.5*rh, e.g. 260x23 VSCode menu items): 16x4 grid
+     *      (2x sharper horizontal text resolution, ZERO extra struct bytes!)
+     *    - Compact icons / buttons: classic 8x8 grid */
+    bool is_wide = (rw >= rh * 5 / 2);
     float mean = 0.0f;
-    for (int gy = 0; gy < 8; gy++) {
-        for (int gx = 0; gx < 8; gx++) {
-            int sum = 0;
-            for (int dy = 0; dy < 4; dy++) {
-                for (int dx = 0; dx < 4; dx++) {
-                    sum += patch[gy * 4 + dy][gx * 4 + dx];
+    if (is_wide) {
+        for (int gy = 0; gy < 4; gy++) {
+            for (int gx = 0; gx < 16; gx++) {
+                int sum = 0;
+                for (int dy = 0; dy < 8; dy++) {
+                    for (int dx = 0; dx < 2; dx++) {
+                        sum += patch[gy * 8 + dy][gx * 2 + dx];
+                    }
                 }
+                float v = (float)sum * (1.0f / 16.0f);
+                out->zncc_patch[gy * 16 + gx] = v;
+                mean += v;
             }
-            float v = (float)sum * (1.0f / 16.0f);
-            out->zncc_patch[gy * 8 + gx] = v;
-            mean += v;
+        }
+    } else {
+        for (int gy = 0; gy < 8; gy++) {
+            for (int gx = 0; gx < 8; gx++) {
+                int sum = 0;
+                for (int dy = 0; dy < 4; dy++) {
+                    for (int dx = 0; dx < 4; dx++) {
+                        sum += patch[gy * 4 + dy][gx * 4 + dx];
+                    }
+                }
+                float v = (float)sum * (1.0f / 16.0f);
+                out->zncc_patch[gy * 8 + gx] = v;
+                mean += v;
+            }
         }
     }
     mean *= (1.0f / 64.0f);
@@ -210,6 +231,22 @@ static bool reid_extract_impl(const uint8_t *rgba, int32_t frame_w, int32_t fram
         float inv_norm = 1.0f / sqrtf(var);
         for (int i = 0; i < 64; i++) out->zncc_patch[i] *= inv_norm;
     }
+
+    /* Always compute 64-bit structural gradient dHash (~20 ns, preserves 1px monochrome IDE glyphs in Pass 1/2!) */
+    uint64_t dh = 0;
+    int bit = 0;
+    for (int gy = 0; gy < 8; gy++) {
+        int yb = gy * 4;
+        for (int gx = 0; gx < 8; gx++) {
+            int xa = (gx * 32) / 9;
+            int xb = ((gx + 1) * 32) / 9;
+            int s0 = patch[yb + 1][xa] + patch[yb + 2][xa];
+            int s1 = patch[yb + 1][xb] + patch[yb + 2][xb];
+            if (s1 > s0) dh |= (1ULL << bit);
+            bit++;
+        }
+    }
+    out->grad_dhash = dh;
 
     if (detail == REID_DETAIL_FULL32) {
         /* 3. 256-bit interior BRIEF with 3x3 smoothed sampling */
@@ -227,22 +264,6 @@ static bool reid_extract_impl(const uint8_t *rgba, int32_t frame_w, int32_t fram
                 out->brief[i >> 6] |= (1ULL << (i & 63));
             }
         }
-
-        /* 4. 64-bit structural gradient dHash */
-        uint64_t dh = 0;
-        int bit = 0;
-        for (int gy = 0; gy < 8; gy++) {
-            int yb = gy * 4;
-            for (int gx = 0; gx < 8; gx++) {
-                int xa = (gx * 32) / 9;
-                int xb = ((gx + 1) * 32) / 9;
-                int s0 = patch[yb + 1][xa] + patch[yb + 2][xa];
-                int s1 = patch[yb + 1][xb] + patch[yb + 2][xb];
-                if (s1 > s0) dh |= (1ULL << bit);
-                bit++;
-            }
-        }
-        out->grad_dhash = dh;
     }
     out->patch_w = rw;
     out->patch_h = rh;
@@ -327,28 +348,69 @@ static float reid_sim_impl(const RosieCuPatchDesc *a, const RosieCuPatchDesc *b,
     }
     float full_zncc = (na > 0.1f && nb > 0.1f && dot > 0.0f) ? (dot > 1.0f ? 1.0f : dot) : 0.0f;
 
-    /* 1b. Occlusion-Robust 4-Quadrant Joint Score (Full 4x4 frame + Pure 3x3 Interior ZNCC + Chroma):
-     *     Drops the worst quadrant (up to 35% occluded corner). Blending full 4x4 frame lock
-     *     with pure interior 3x3 ZNCC eliminates decoy border confusion while preserving 2px lock! */
+    /* Measure template color saturation from quad_chroma:
+     * Real dark-mode IDE icons (VSCode/Blender/PyCharm) are monochrome (R~=G~=B -> sat < 0.07),
+     * where chroma is uninformative; auto-shift weight to structural ZNCC + BRIEF + dHash! */
+    float tmpl_sat = 0.0f;
+    for (int q = 0; q < 4; q++) {
+        float r = a->quad_chroma[q][0], g = a->quad_chroma[q][1], bv = a->quad_chroma[q][2];
+        float mx = r > g ? (r > bv ? r : bv) : (g > bv ? g : bv);
+        float mn = r < g ? (r < bv ? r : bv) : (g < bv ? g : bv);
+        tmpl_sat += (mx - mn);
+    }
+    tmpl_sat *= 0.25f;
+    /* color_trust in [0.15 .. 1.0]: 0.15 for monochrome gray icons, 1.0 for colorful UI widgets */
+    float color_trust = (tmpl_sat >= 0.09f) ? 1.0f : (0.15f + 0.85f * (tmpl_sat / 0.09f));
+
+    /* 1b. Occlusion-Robust 4-Quadrant Joint Score:
+     *     Wide bars (16x4) use 4 horizontal 4x4 strips; compact widgets (8x8) use 4x4 frame + 3x3 interior! */
+    bool is_wide = (a->patch_w >= a->patch_h * 5 / 2);
     float qs[4];
     for (int q = 0; q < 4; q++) {
-        float qz_frame = quadrant_zncc(a->zncc_patch, b->zncc_patch, q & 1, q >> 1);
-        float qz_inner = interior_quad_zncc(a->zncc_patch, b->zncc_patch, q & 1, q >> 1);
-        float qz = 0.45f * qz_frame + 0.55f * qz_inner;
+        float qz = 0.0f;
+        if (is_wide) {
+            /* 4 8x2 quadrants across the 16x4 wide menu bar (2x sharper text + 3/4 corner occlusion immunity!) */
+            int x0 = (q & 1) ? 8 : 0;
+            int y0 = (q >> 1) ? 2 : 0;
+            float ma = 0.0f, mb = 0.0f;
+            for (int dy = 0; dy < 2; dy++)
+                for (int dx = 0; dx < 8; dx++) {
+                    int idx = (y0 + dy) * 16 + x0 + dx;
+                    ma += a->zncc_patch[idx]; mb += b->zncc_patch[idx];
+                }
+            ma *= (1.0f / 16.0f); mb *= (1.0f / 16.0f);
+            float qd = 0.0f, va = 0.0f, vb = 0.0f;
+            for (int dy = 0; dy < 2; dy++)
+                for (int dx = 0; dx < 8; dx++) {
+                    int idx = (y0 + dy) * 16 + x0 + dx;
+                    float da = a->zncc_patch[idx] - ma, db = b->zncc_patch[idx] - mb;
+                    qd += da * db; va += da * da; vb += db * db;
+                }
+            if (va > 1e-4f && vb > 1e-4f && qd > 0.0f) {
+                qz = qd / sqrtf(va * vb);
+                if (qz > 1.0f) qz = 1.0f;
+            }
+        } else {
+            float qz_frame = quadrant_zncc(a->zncc_patch, b->zncc_patch, q & 1, q >> 1);
+            float qz_inner = interior_quad_zncc(a->zncc_patch, b->zncc_patch, q & 1, q >> 1);
+            qz = 0.45f * qz_frame + 0.55f * qz_inner;
+        }
         float cdiff = fabsf(a->quad_chroma[q][0] - b->quad_chroma[q][0]) +
                       fabsf(a->quad_chroma[q][1] - b->quad_chroma[q][1]) +
                       fabsf(a->quad_chroma[q][2] - b->quad_chroma[q][2]);
         float qc = 1.0f - cdiff * 2.2f;
         if (qc < 0.0f) qc = 0.0f;
         float struct_gate = (qz >= 0.22f) ? 1.0f : (0.35f + 0.65f * (qz / 0.22f));
-        qs[q] = 0.66f * qz + 0.34f * qc * struct_gate;
+        float wc = 0.34f * color_trust;
+        qs[q] = (1.0f - wc) * qz + wc * qc * struct_gate;
     }
     for (int i = 0; i < 3; i++) {
         for (int j = i + 1; j < 4; j++) {
             if (qs[j] > qs[i]) { float t = qs[i]; qs[i] = qs[j]; qs[j] = t; }
         }
     }
-    float trim3_quad = 0.45f * qs[0] + 0.35f * qs[1] + 0.20f * qs[2];
+    /* Top-3 quadrant blend handles BOTH 40% corner occlusion AND 38% edge strip occlusion */
+    float trim3_quad = 0.46f * qs[0] + 0.36f * qs[1] + 0.18f * qs[2];
 
     /* 3. Brightness-invariant 8-bin chromaticity histogram intersection */
     float ch_inter = 0.0f;
@@ -357,10 +419,9 @@ static float reid_sim_impl(const RosieCuPatchDesc *a, const RosieCuPatchDesc *b,
         ch_inter += (va < vb) ? va : vb;
     }
     float chroma_sim = ch_inter / 3.0f;
+    float dhash_sim = 1.0f - ((float)rosie_cu_hamming64(a->grad_dhash, b->grad_dhash) / 64.0f);
 
-    /* 5. One-directional flat/dark background rejection:
-     *    Blocks flat dark desktop grids (b->std_luma << a->std_luma or b->mean_luma << a->mean_luma),
-     *    while NEVER penalizing a bright widget whose std_luma ROSE due to a dark corner occluder! */
+    /* 5. One-directional flat/dark background rejection */
     if (a->std_luma > 8.0f && (b->std_luma < 4.5f || b->std_luma < 0.28f * a->std_luma)) {
         return 0.15f * chroma_sim;
     }
@@ -368,20 +429,27 @@ static float reid_sim_impl(const RosieCuPatchDesc *a, const RosieCuPatchDesc *b,
         return 0.15f * chroma_sim;
     }
 
+    float wc_global = 0.22f * color_trust;
+    float ws_extra  = 0.22f - wc_global;
+
     if (!use_brief) {
-        /* Ultra-fast Pass-1 coarse score (ZERO BRIEF/dHash overhead -> 6x faster!) */
-        float c_full = 0.42f * full_zncc + 0.34f * trim3_quad + 0.24f * chroma_sim;
-        float c_occ  = 0.94f * (0.78f * trim3_quad + 0.22f * chroma_sim);
+        /* Ultra-fast Pass-1/Pass-2 score (now includes 64-bit dHash for 1px monochrome IDE glyphs!) */
+        float c_full = (0.38f + 0.45f * ws_extra) * full_zncc + (0.30f + 0.35f * ws_extra) * trim3_quad +
+                       wc_global * chroma_sim + (0.10f + 0.20f * ws_extra) * dhash_sim;
+        float c_occ  = 0.95f * ((0.68f + 0.70f * ws_extra) * trim3_quad + wc_global * chroma_sim +
+                                (0.10f + 0.30f * ws_extra) * dhash_sim);
         return (c_full > c_occ) ? c_full : c_occ;
     }
 
     uint32_t brief_dist = 0;
     for (int i = 0; i < 4; i++) brief_dist += rosie_cu_hamming64(a->brief[i], b->brief[i]);
     float brief_sim = 1.0f - ((float)brief_dist / 256.0f);
-    float dhash_sim = 1.0f - ((float)rosie_cu_hamming64(a->grad_dhash, b->grad_dhash) / 64.0f);
 
-    float full_score = 0.32f * full_zncc + 0.24f * trim3_quad + 0.22f * chroma_sim + 0.16f * brief_sim + 0.06f * dhash_sim;
-    float occ_score  = 0.95f * (0.70f * trim3_quad + 0.16f * chroma_sim + 0.14f * brief_sim);
+    float full_score = (0.32f + 0.35f * ws_extra) * full_zncc + (0.24f + 0.25f * ws_extra) * trim3_quad +
+                       wc_global * chroma_sim + (0.16f + 0.25f * ws_extra) * brief_sim +
+                       (0.06f + 0.15f * ws_extra) * dhash_sim;
+    float occ_score  = 0.95f * ((0.64f + 0.55f * ws_extra) * trim3_quad + (0.20f * color_trust) * chroma_sim +
+                                (0.12f + 0.30f * ws_extra) * brief_sim + (0.04f + 0.15f * ws_extra) * dhash_sim);
     return (full_score > occ_score) ? full_score : occ_score;
 }
 
@@ -415,7 +483,8 @@ static RosieCuReidMatch reid_search_single_scale(const uint8_t *rgba,
     /* Pass 1: Fast 16x16 zero-div coarse scan (prime step=5 -> zero Nyquist aliasing!), retain top 10 peaks */
     ReidPeak peaks[10];
     int n_peaks = 0;
-    int32_t step = (pw < 16 || ph < 16) ? 4 : coarse_step;
+    /* Small crisp toolbar icons (<= 34x36) or thin IDE rows (ph <= 33) need fine stride 3 */
+    int32_t step = ((pw <= 34 && ph <= 36) || ph <= 33) ? 3 : coarse_step;
     RosieCuPatchDesc cand;
 
     for (int32_t y = sy0; y <= sy1; y += step) {
@@ -495,24 +564,30 @@ RosieCuReidMatch rosie_cu_reid_search(const uint8_t *rgba, int32_t frame_w, int3
         return best;
     }
 
-    /* Fast path: native 1.00x scale at stride=5 (exact 32x32 zero-div LUT!) */
+    /* Fast path: native 1.00x scale (exact 32x32 zero-div LUT; adaptive stride keeps giant windows < 35ms) */
+    int64_t win_area = (int64_t)search_window.w * (int64_t)search_window.h;
+    int32_t fast_step = (win_area > 220000) ? 6 : 5;
     best = reid_search_single_scale(rgba, frame_w, frame_h, stride, search_window,
-                                    target, target->patch_w, target->patch_h, 5);
+                                    target, target->patch_w, target->patch_h, fast_step);
 
-    /* Adaptive multi-scale fallback ({0.88x, 1.12x}) with +0.04 scale-hysteresis margin:
-     * triggers ONLY when 1.00x sees a degraded candidate (0.45 <= score < 0.78) and requires a
-     * clear +0.04 improvement over 1.00x so crossing overlaps never warp a 1.00x widget's size! */
-    if (best.score >= 0.45f && best.score < 0.78f && target->patch_w >= 20 && target->patch_h >= 16) {
+    /* Adaptive multi-scale fallback ({0.82x, 0.91x, 1.10x, 1.19x}) with same-spot hysteresis:
+     * covers full +-20% scale shifts + 40% occlusion; requires +0.04 margin ONLY when warping
+     * the same object (prevents crossing-overlap scale jitter), while freely beating distant decoys! */
+    if (best.score >= 0.38f && best.score < 0.80f && target->patch_w >= 20 && target->patch_h >= 16) {
         RosieCuReidMatch ms_best = best;
-        const float scales[2] = { 0.88f, 1.12f };
-        for (int si = 0; si < 2; si++) {
+        const float scales[4] = { 0.82f, 0.91f, 1.10f, 1.19f };
+        int32_t ms_step = (win_area > 180000) ? 7 : 5;
+        for (int si = 0; si < 4; si++) {
             int32_t sw = (int32_t)lroundf((float)target->patch_w * scales[si]);
             int32_t sh = (int32_t)lroundf((float)target->patch_h * scales[si]);
             RosieCuReidMatch m = reid_search_single_scale(rgba, frame_w, frame_h, stride,
-                                                          search_window, target, sw, sh, 5);
+                                                          search_window, target, sw, sh, ms_step);
             if (m.score > ms_best.score) ms_best = m;
         }
-        if (ms_best.score > best.score + 0.04f) {
+        int32_t bcx = best.rect.x + best.rect.w / 2, bcy = best.rect.y + best.rect.h / 2;
+        int32_t mcx = ms_best.rect.x + ms_best.rect.w / 2, mcy = ms_best.rect.y + ms_best.rect.h / 2;
+        bool same_spot = (abs(mcx - bcx) <= 20 && abs(mcy - bcy) <= 20);
+        if (ms_best.score > best.score + (same_spot ? 0.04f : 0.005f)) {
             best = ms_best;
             /* Fine scale polish (+/- 6% around winning scale & position) for sub-2px scaled center lock */
             if (best.score >= min_score * 0.85f) {

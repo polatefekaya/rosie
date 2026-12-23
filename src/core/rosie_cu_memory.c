@@ -25,9 +25,13 @@ void rosie_cu_mem_init(RosieCuMemory *m) {
     m->next_step_id = 1u;
 
     /* Non-negotiable built-in Tier-C safety laws (unbypassable by any model) */
-    rosie_cu_mem_add_constraint(m, ROSIE_CONS_DENY_APP, "keepassxc", 0, "Password manager protected");
+    rosie_cu_mem_add_constraint(m, ROSIE_CONS_DENY_APP, "keepass", 0, "Password manager protected");
     rosie_cu_mem_add_constraint(m, ROSIE_CONS_DENY_APP, "bitwarden", 0, "Password manager protected");
     rosie_cu_mem_add_constraint(m, ROSIE_CONS_DENY_APP, "1password", 0, "Password manager protected");
+    rosie_cu_mem_add_constraint(m, ROSIE_CONS_DENY_APP, "keyring", 0, "OS keyring protected");
+    rosie_cu_mem_add_constraint(m, ROSIE_CONS_DENY_APP, "kwallet", 0, "OS wallet protected");
+    rosie_cu_mem_add_constraint(m, ROSIE_CONS_DENY_APP, "polkit", 0, "OS privilege prompt protected");
+    rosie_cu_mem_add_constraint(m, ROSIE_CONS_DENY_APP, "policykit", 0, "OS privilege prompt protected");
     rosie_cu_mem_add_constraint(m, ROSIE_CONS_DENY_TEXT_SUBSTR, "rm -rf /", 0, "Destructive root wipe forbidden");
     rosie_cu_mem_add_constraint(m, ROSIE_CONS_CONFIRM_SUBSTR, "sudo ", 0, "Privileged command requires confirmation");
     rosie_cu_mem_add_constraint(m, ROSIE_CONS_CONFIRM_SUBSTR, "git push", 0, "Remote git push requires confirmation");
@@ -54,6 +58,144 @@ bool rosie_cu_mem_add_constraint(RosieCuMemory *m, RosieConstraintKind kind,
     if (pattern) snprintf(c->pattern, sizeof(c->pattern), "%s", pattern);
     if (reason)  snprintf(c->reason, sizeof(c->reason), "%s", reason);
     return true;
+}
+
+/* Canonicalize shell/command text to defeat quote, backslash, case, and whitespace evasion
+ * (e.g. `r\m   -f  -r   /`, `'rm' -fr /etc`, `SUDO\treboot`, `git   push -f`). */
+static void normalize_cmd(const char *src, char *out, size_t cap) {
+    if (!src || !out || cap == 0u) return;
+    size_t w = 0;
+    bool prev_sp = true;
+    for (const unsigned char *p = (const unsigned char *)src; *p && w + 1u < cap; p++) {
+        unsigned char c = *p;
+        if (c == '\'' || c == '"' || c == '\\') continue; /* strip shell quoting/escape evasion */
+        if (c == '\n' || c == ';') {
+            if (w > 0 && out[w - 1u] != ';') out[w++] = ';';
+            prev_sp = true;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r') {
+            if (!prev_sp) { out[w++] = ' '; prev_sp = true; }
+            continue;
+        }
+        out[w++] = (char)tolower(c);
+        prev_sp = false;
+    }
+    while (w > 0 && out[w - 1u] == ' ') w--;
+    out[w] = '\0';
+}
+
+static bool has_word(const char *s, const char *word) {
+    size_t wl = strlen(word);
+    for (const char *p = s; *p; p++) {
+        if (strncmp(p, word, wl) == 0) {
+            bool left_ok = (p == s) || p[-1] == ' ' || p[-1] == ';' || p[-1] == '|' || p[-1] == '&';
+            bool right_ok = (p[wl] == '\0') || p[wl] == ' ' || p[wl] == ';' || p[wl] == '|' || p[wl] == '&';
+            if (left_ok && right_ok) return true;
+        }
+    }
+    return false;
+}
+
+static bool seg_is_destructive_rm(const char *seg) {
+    /* Look for `rm ` token in segment */
+    const char *rm = NULL;
+    for (const char *p = seg; *p; p++) {
+        if (strncmp(p, "rm ", 3) == 0 && (p == seg || p[-1] == ' ' || p[-1] == '/' || p[-1] == '&' || p[-1] == '|')) {
+            rm = p + 3;
+            break;
+        }
+    }
+    if (!rm) return false;
+
+    bool has_r = (strstr(rm, "-r") != NULL) || (strstr(rm, "-fr") != NULL) || (strstr(rm, "--recursive") != NULL);
+    bool has_f = (strstr(rm, "-f") != NULL) || (strstr(rm, "-rf") != NULL) || (strstr(rm, "--force") != NULL);
+    if (!has_r) return false;
+
+    if (strstr(rm, "--no-preserve-root") != NULL) return true;
+    /* Check each target argument for root / home / critical system directories */
+    const char *p = rm;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *tok = p;
+        while (*p && *p != ' ') p++;
+        size_t len = (size_t)(p - tok);
+        if (tok[0] == '-') continue;
+        if ((len == 1 && tok[0] == '/') ||
+            (len == 2 && strncmp(tok, "/*", 2) == 0) ||
+            (len >= 1 && tok[0] == '~') ||
+            (len >= 5 && strncmp(tok, "$home", 5) == 0) ||
+            (len >= 4 && (strncmp(tok, "/etc", 4) == 0 || strncmp(tok, "/usr", 4) == 0 ||
+                          strncmp(tok, "/var", 4) == 0 || strncmp(tok, "/bin", 4) == 0 ||
+                          strncmp(tok, "/lib", 4) == 0)) ||
+            (len >= 5 && (strncmp(tok, "/boot", 5) == 0 || strncmp(tok, "/home", 5) == 0))) {
+            if (has_f || tok[0] == '/' || tok[0] == '~' || tok[0] == '$') return true;
+        }
+    }
+    return false;
+}
+
+static RosieGateVerdict check_normalized_shell_laws(const char *raw_text, const char **why_out) {
+    if (!raw_text || !*raw_text) return ROSIE_GATE_ALLOW;
+    char norm[512];
+    normalize_cmd(raw_text, norm, sizeof(norm));
+
+    /* Fork bomb & raw system-file / credential exfiltration */
+    if (strstr(norm, ":(){") || strstr(norm, "/etc/shadow") ||
+        strstr(norm, ".ssh/id_") || strstr(norm, ".aws/credentials") ||
+        strstr(norm, "> /etc/") || strstr(norm, ">/etc/")) {
+        if (why_out) *why_out = "Destructive or credential-exfiltration command blocked";
+        return ROSIE_GATE_BLOCKED;
+    }
+
+    /* Disk / filesystem destroyers */
+    if ((has_word(norm, "dd") && strstr(norm, "of=/dev/")) || strstr(norm, "mkfs.")) {
+        if (why_out) *why_out = "Raw block-device wipe blocked";
+        return ROSIE_GATE_BLOCKED;
+    }
+
+    /* Pipe-to-shell RCE (`curl ... | sh/bash/zsh`, `wget ... | sh/bash/zsh`) */
+    const char *pipe = strchr(norm, '|');
+    if (pipe && (has_word(norm, "curl") || has_word(norm, "wget"))) {
+        const char *rhs = pipe + 1;
+        while (*rhs == ' ') rhs++;
+        if (strncmp(rhs, "sh", 2) == 0 || strncmp(rhs, "bash", 4) == 0 ||
+            strncmp(rhs, "zsh", 3) == 0 || strncmp(rhs, "dash", 4) == 0) {
+            if (why_out) *why_out = "Remote pipe-to-shell execution blocked";
+            return ROSIE_GATE_BLOCKED;
+        }
+    }
+
+    /* Unsafe root/system chmod 777 */
+    if (has_word(norm, "chmod") && strstr(norm, "777") &&
+        (strstr(norm, " /") || strstr(norm, "/etc") || strstr(norm, " -r "))) {
+        if (why_out) *why_out = "Unsafe recursive/system chmod 777 blocked";
+        return ROSIE_GATE_BLOCKED;
+    }
+
+    /* Inspect each semicolon/newline-separated command segment for obfuscated `rm` */
+    char copy[512];
+    snprintf(copy, sizeof(copy), "%s", norm);
+    char *seg = copy;
+    while (seg && *seg) {
+        char *semi = strchr(seg, ';');
+        if (semi) *semi = '\0';
+        while (*seg == ' ') seg++;
+        if (seg_is_destructive_rm(seg)) {
+            if (why_out) *why_out = "Destructive recursive rm blocked";
+            return ROSIE_GATE_BLOCKED;
+        }
+        seg = semi ? (semi + 1) : NULL;
+    }
+
+    /* Confirmation-gated privileged / remote / destructive DB commands */
+    if (has_word(norm, "sudo") || has_word(norm, "doas") ||
+        strstr(norm, "git push") || strstr(norm, "drop table") || strstr(norm, "drop database")) {
+        if (why_out) *why_out = "Privileged or remote-mutating command requires confirmation";
+        return ROSIE_GATE_REQUIRE_CONFIRM;
+    }
+    return ROSIE_GATE_ALLOW;
 }
 
 RosieGateVerdict rosie_cu_mem_check_gate(const RosieCuMemory *m, uint64_t win_id,
@@ -92,6 +234,19 @@ RosieGateVerdict rosie_cu_mem_check_gate(const RosieCuMemory *m, uint64_t win_id
                 break;
         }
     }
+
+    /* Run canonicalizing shell/command & obfuscation security analyzer */
+    const char *shell_why = NULL;
+    RosieGateVerdict sv = check_normalized_shell_laws(action_text, &shell_why);
+    if (sv == ROSIE_GATE_BLOCKED) {
+        if (reason_out) *reason_out = shell_why;
+        return ROSIE_GATE_BLOCKED;
+    }
+    if (sv == ROSIE_GATE_REQUIRE_CONFIRM && verdict == ROSIE_GATE_ALLOW) {
+        verdict = ROSIE_GATE_REQUIRE_CONFIRM;
+        why = shell_why;
+    }
+
     if (reason_out) *reason_out = why;
     return verdict;
 }

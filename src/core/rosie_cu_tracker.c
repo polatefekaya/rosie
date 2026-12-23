@@ -502,9 +502,20 @@ void rosie_cu_tracker_step(RosieCuTracker *trk,
                 }
             }
 
-            /* 2d. Tier-3 Heavy Occlusion Re-ID Search (expanding window around last obs + prediction) */
-            int32_t pad_x = (int32_t)(t->w * (t->state == ROSIE_TRACK_OCCLUDED ? 2.5f : 1.2f)) + 48;
-            int32_t pad_y = (int32_t)(t->h * (t->state == ROSIE_TRACK_OCCLUDED ? 2.5f : 1.2f)) + 48;
+            /* 2d. Tier-3 Heavy Occlusion Re-ID Search (skip redundant scan when screen is static!) */
+            if (t->state == ROSIE_TRACK_OCCLUDED && t->missed_frames >= 2u && tiles->n_dirty == 0u) {
+                t->missed_frames++;
+                t->vx *= 0.90f;
+                t->vy *= 0.90f;
+                track_matched[i] = true;
+                continue;
+            }
+            /* Dynamically widen Re-ID search radius as occlusion duration grows (up to ~340px jumps!) */
+            float rad_mul = (t->state != ROSIE_TRACK_OCCLUDED) ? 1.2f
+                          : (t->missed_frames >= 75u ? 3.8f : 2.6f);
+            int32_t base_pad = (t->state == ROSIE_TRACK_OCCLUDED && t->missed_frames >= 75u) ? 96 : 48;
+            int32_t pad_x = (int32_t)(t->w * rad_mul) + base_pad;
+            int32_t pad_y = (int32_t)(t->h * rad_mul) + base_pad;
             RosieCuRect search_win = {
                 (int32_t)t->cx - pad_x,
                 (int32_t)t->cy - pad_y,

@@ -238,7 +238,7 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test cu-gym cu-bench
+.PHONY: all clean install uninstall info test cu-gym cu-bench cu-e2e cu-screenspot
 
 all: $(TARGET)
 
@@ -304,6 +304,34 @@ cu-bench: $(CU_GEN_DEPS)
 	      src/core/rosie_cu_cortex.c src/cu/retina_vk.c -o build/rosie-cu-bench \
 	      $(shell pkg-config --libs $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
 	./build/rosie-cu-bench
+
+cu-e2e: $(CU_GEN_DEPS)
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc -Ibuild/gen $(if $(CU_VK_SPV_H),-DROSIE_HAS_VULKAN=1,) -DROSIE_HAS_MTMD=1 \
+	      -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+	      -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+	      -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\" \
+	      $(patsubst -I%,-isystem %,$(shell pkg-config --cflags wayland-client gio-2.0 glib-2.0 $(if $(CU_VK_SPV_H),vulkan,))) \
+	      tests/cu_e2e_real.c src/core/rosie_base.c src/core/rosie_config.c src/core/rosie_shortcuts.c \
+	      src/core/rosie_audio_dsp.c src/core/rosie_hw.c src/core/rosie_prompt.c src/core/rosie_gemma_ctx.c \
+	      src/core/rosie_cu_tiles.c src/core/rosie_cu_reid.c src/core/rosie_cu_tracker.c src/core/rosie_cu_scene.c \
+	      src/core/rosie_cu_memory.c src/core/rosie_cu_exec.c src/core/rosie_cu_aapt.c \
+	      src/core/rosie_cu_uijit.c src/core/rosie_cu_cortex.c src/cu/retina_vk.c \
+	      src/cu/retina_wayland.c src/os/os_linux.c $(CU_WL_GEN_C) -o build/rosie-cu-e2e \
+	      $(shell pkg-config --libs wayland-client gio-2.0 glib-2.0 $(if $(CU_VK_SPV_H),vulkan,)) \
+	      -lllama -lggml -lggml-base -lmtmd -lm -lpthread
+	./build/rosie-cu-e2e
+
+cu-screenspot: $(CU_GEN_DEPS)
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc -Ibuild/gen $(if $(CU_VK_SPV_H),-DROSIE_HAS_VULKAN=1,) \
+	      $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(if $(CU_VK_SPV_H),vulkan,))) \
+	      tests/cu_screenspot_eval.c src/core/rosie_cu_tiles.c src/core/rosie_cu_reid.c \
+	      src/cu/retina_vk.c -o build/rosie-cu-eval-cli \
+	      $(shell pkg-config --libs $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
+	python3 scripts/bench_screenspot_pro.py --limit 18
 
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/rosie
