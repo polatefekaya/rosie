@@ -1,4 +1,4 @@
-/* Native 144 Hz PangoCairo History Picker for volly — 1st-class companion to the HUD.
+/* Native 144 Hz PangoCairo History Picker for rosie — 1st-class companion to the HUD.
  *
  * Design philosophy (zero nested cards, 100% unified with the voice pill):
  *  - Renders ONE single pure borderless smoked-obsidian search pill anchored to `cfg->position`,
@@ -13,6 +13,7 @@
 #include "picker.h"
 
 #include "physics.h"
+#include "core/rosie_synth.h"
 #include "render.h"
 #include "theme.h"
 
@@ -96,6 +97,8 @@ typedef struct {
 
     char                 *selected_text;
     bool                  copy_only;
+    bool                  switch_to_meetings;
+    bool                  allow_meetings_tab;
 } PickerApp;
 
 static void picker_item_free(gpointer ptr) {
@@ -725,6 +728,15 @@ static gboolean on_key_pressed(
     bool shift_held = (state & GDK_SHIFT_MASK)   != 0;
 
     if (keyval == GDK_KEY_Escape) {
+        if (p->cfg && p->cfg->audio_sound_effects) {
+            rosie_synth_play(ROSIE_SFX_HIDE, p->cfg->audio_sound_volume);
+        }
+        picker_teardown_window(p);
+        g_application_quit(G_APPLICATION(p->app));
+        return TRUE;
+    }
+    if (p->allow_meetings_tab && (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab)) {
+        p->switch_to_meetings = true;
         picker_teardown_window(p);
         g_application_quit(G_APPLICATION(p->app));
         return TRUE;
@@ -834,7 +846,7 @@ static void on_draw_picker(GtkDrawingArea *area, cairo_t *cr, int w, int h_px, g
     double enter = CLAMP(p->enter_spring.value, 0.0, 1.0);
 
     /* 1. Signature bezel-welded dark contrast veil + 3-color ambient glow */
-    VollyFrame frame = {
+    RosieFrame frame = {
         .width          = (double)w,
         .height         = (double)h_px,
         .pill_w         = pw,
@@ -1057,7 +1069,7 @@ static void on_picker_activate(GtkApplication *app, gpointer userdata) {
     gtk_window_set_resizable(GTK_WINDOW(p->win), FALSE);
 
     gtk_layer_init_for_window(GTK_WINDOW(p->win));
-    gtk_layer_set_namespace(GTK_WINDOW(p->win), "voxtype-hud");
+    gtk_layer_set_namespace(GTK_WINDOW(p->win), "rosie-hud");
     gtk_layer_set_layer(GTK_WINDOW(p->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
     gtk_layer_set_keyboard_mode(GTK_WINDOW(p->win), GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
     gtk_layer_set_exclusive_zone(GTK_WINDOW(p->win), -1);
@@ -1091,7 +1103,8 @@ static void on_picker_activate(GtkApplication *app, gpointer userdata) {
     gtk_widget_set_size_request(p->pill, PICKER_PILL_W, -1);
 
     p->search_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(p->search_entry), "Search history…");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(p->search_entry),
+        p->allow_meetings_tab ? "Search history…  (Tab: Meetings)" : "Search history…");
     gtk_widget_add_css_class(p->search_entry, "picker-search");
     gtk_widget_set_hexpand(p->search_entry, TRUE);
     g_signal_connect(p->search_entry, "changed", G_CALLBACK(on_search_changed), p);
@@ -1126,28 +1139,32 @@ static void on_picker_activate(GtkApplication *app, gpointer userdata) {
     p->tick_id = gtk_widget_add_tick_callback(p->win, on_picker_tick, p, NULL);
 }
 
-char *vox_picker_select(
+char *vox_picker_select_ex(
     const VoxConfig *cfg,
     const GPtrArray *entries,
-    bool            *copy_only_out
+    bool            *copy_only_out,
+    bool            *switch_to_meetings_out
 ) {
-    if (!cfg || !entries || entries->len == 0) return NULL;
+    if (switch_to_meetings_out) *switch_to_meetings_out = false;
+    if (!cfg || !entries) return NULL;
+    if (entries->len == 0 && !switch_to_meetings_out) return NULL;
 
     VoxPaths paths = {0};
     vox_paths_init(&paths);
     PickerApp p = {
-        .cfg              = cfg,
-        .entries          = entries,
-        .active_lang      = vox_active_language(&paths, cfg),
-        .filtered         = g_ptr_array_new_with_free_func(picker_item_free),
-        .font_desc        = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans 14"),
-        .last_edge_margin = -1,
+        .cfg                = cfg,
+        .entries            = entries,
+        .active_lang        = vox_active_language(&paths, cfg),
+        .filtered           = g_ptr_array_new_with_free_func(picker_item_free),
+        .font_desc          = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans 14"),
+        .last_edge_margin   = -1,
+        .allow_meetings_tab = (switch_to_meetings_out != NULL),
     };
     vox_paths_clear(&paths);
     g_autofree char *colors_path = vox_theme_colors_path();
     vox_theme_load(&p.theme, colors_path);
 
-    p.app = gtk_application_new("io.github.volly.Picker", G_APPLICATION_NON_UNIQUE);
+    p.app = gtk_application_new("io.github.rosie.Picker", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(p.app, "activate", G_CALLBACK(on_picker_activate), &p);
     g_application_run(G_APPLICATION(p.app), 0, NULL);
 
@@ -1162,6 +1179,15 @@ char *vox_picker_select(
     g_clear_object(&p.css_provider);
     g_object_unref(p.app);
 
-    if (copy_only_out) *copy_only_out = p.copy_only;
+    if (copy_only_out)          *copy_only_out          = p.copy_only;
+    if (switch_to_meetings_out) *switch_to_meetings_out = p.switch_to_meetings;
     return p.selected_text;
+}
+
+char *vox_picker_select(
+    const VoxConfig *cfg,
+    const GPtrArray *entries,
+    bool            *copy_only_out
+) {
+    return vox_picker_select_ex(cfg, entries, copy_only_out, NULL);
 }

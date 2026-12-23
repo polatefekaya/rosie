@@ -1,4 +1,4 @@
-/* Implementation of volly's high-FPS PangoCairo Spring-Animated Kinetic Caption Engine.
+/* Implementation of rosie's high-FPS PangoCairo Spring-Animated Kinetic Caption Engine.
  *
  * Performance design (runs smoothly at 60–165+ FPS with <0.5 ms CPU/frame):
  *  - Every word's Pango markup + HarfBuzz shaping + dual-pass drop shadow is rasterized
@@ -99,9 +99,9 @@ static char *build_word_markup(const VoxCaption *cap, const AnimWord *w, VoxCapt
     double curve  = cap ? cap->expr_curve  : 1.0;
 
     if (expr == VOX_EXPR_WORD) {
-        double px = volly_expressive_px(w->u_peak, min_px, max_px, curve);
+        double px = rosie_expressive_px(w->u_peak, min_px, max_px, curve);
         int size_pango = (int)lrint(px * 0.75 * 1024.0);
-        int weight = volly_expressive_weight(w->u_peak, curve);
+        int weight = rosie_expressive_weight(w->u_peak, curve);
         g_autofree char *esc = g_markup_escape_text(w->text, -1);
         return g_strdup_printf("<span size=\"%d\" weight=\"%d\">%s</span>", size_pango, weight, esc);
     }
@@ -123,9 +123,9 @@ static char *build_word_markup(const VoxCaption *cap, const AnimWord *w, VoxCapt
         /* Gentle intra-word arch so letters flow smoothly without jagged height jumps. */
         double u    = CLAMP(edge * (1.0 - 0.42 * arch) + (double)w->u_peak * (0.42 * arch), 0.0, 1.0);
 
-        double px = volly_expressive_px(u, min_px, max_px, curve);
+        double px = rosie_expressive_px(u, min_px, max_px, curve);
         int size_pango = ((int)lrint(px * 0.75 * 2.0)) * 512;
-        int weight = volly_expressive_weight(u, curve);
+        int weight = rosie_expressive_weight(u, curve);
 
         if (size_pango != cur_size || weight != cur_weight) {
             if (cur_size != -1) g_string_append(out, "</span>");

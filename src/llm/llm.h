@@ -1,9 +1,9 @@
 /* Pluggable LLM post-processing backend interface (compile-time selectable via LLM_BACKEND). */
-#ifndef VOLLY_LLM_H
-#define VOLLY_LLM_H
+#ifndef ROSIE_LLM_H
+#define ROSIE_LLM_H
 
 #include "config.h"
-#include "core/volly_prompt.h"
+#include "core/rosie_prompt.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -53,6 +53,6 @@ typedef struct {
 /* Provided by src/llm/llm_<LLM_BACKEND>.c selected in build.conf. */
 const VoxLlmBackend *vox_llm_backend(void);
 
-#define vox_llm_build_prompt volly_llm_build_cleanup_prompt
+#define vox_llm_build_prompt rosie_llm_build_cleanup_prompt
 
-#endif /* VOLLY_LLM_H */
+#endif /* ROSIE_LLM_H */

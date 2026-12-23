@@ -1,49 +1,49 @@
 /* Native Windows Media Auto-Pause / Resume via WinRT SMTC (pure C17 COM ABI).
  *
- * Implements `src/core/volly_media.h`:
+ * Implements `src/core/rosie_media.h`:
  *  - Dynamically loads `combase.dll` (`RoGetActivationFactory`, `WindowsCreateStringReference`)
  *    so zero extra SDK/C++/WinRT libraries are needed under MinGW-w64 or MSVC.
  *  - Queries `Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager`
  *    for ALL active media sessions (Chrome/Edge/Firefox YouTube, Spotify, VLC, etc.).
  *  - Pauses ONLY sessions whose `PlaybackStatus == Playing (4)` (NEVER blindly sends
  *    VK_MEDIA_PLAY_PAUSE, so already-paused videos never accidentally start!).
- *  - Resumes ONLY the exact sessions Volly paused (and only if still `Paused (5)`).
+ *  - Resumes ONLY the exact sessions Rosie paused (and only if still `Paused (5)`).
  */
 #define WIN32_LEAN_AND_MEAN
 
-#include "core/volly_media.h"
+#include "core/rosie_media.h"
 
 #include <stdint.h>
 #include <string.h>
 #include <windows.h>
 
-#define VOLLY_WIN_MAX_PAUSED 16
+#define ROSIE_WIN_MAX_PAUSED 16
 
 /* Minimal HSTRING / WinRT COM ABI declarations (100% MinGW + MSVC C17 safe). */
-typedef void *VollyHString;
+typedef void *RosieHString;
 
 typedef struct {
     union {
         void *reserved1;
         char  reserved2[24];
     } reserved;
-} VollyHStringHeader;
+} RosieHStringHeader;
 
 typedef HRESULT (WINAPI *PFN_RoInitialize)(int init_type);
 typedef HRESULT (WINAPI *PFN_WindowsCreateStringReference)(
-    LPCWSTR source, UINT32 length, VollyHStringHeader *header, VollyHString *hstr
+    LPCWSTR source, UINT32 length, RosieHStringHeader *header, RosieHString *hstr
 );
 typedef HRESULT (WINAPI *PFN_RoGetActivationFactory)(
-    VollyHString activatable_class_id, REFIID iid, void **factory
+    RosieHString activatable_class_id, REFIID iid, void **factory
 );
 
 /* Standard COM IInspectable vtable header (slots 0..5). */
-#define VOLLY_IINSPECTABLE_METHODS(T) \
+#define ROSIE_IINSPECTABLE_METHODS(T) \
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(T *This, REFIID riid, void **ppv); \
     ULONG   (STDMETHODCALLTYPE *AddRef)(T *This); \
     ULONG   (STDMETHODCALLTYPE *Release)(T *This); \
     HRESULT (STDMETHODCALLTYPE *GetIids)(T *This, ULONG *iidCount, IID **iids); \
-    HRESULT (STDMETHODCALLTYPE *GetRuntimeClassName)(T *This, VollyHString *className); \
+    HRESULT (STDMETHODCALLTYPE *GetRuntimeClassName)(T *This, RosieHString *className); \
     HRESULT (STDMETHODCALLTYPE *GetTrustLevel)(T *This, int *trustLevel)
 
 typedef struct VAsyncInfo     VAsyncInfo;
@@ -56,7 +56,7 @@ typedef struct VSessionMgrSt  VSessionMgrSt;
 
 struct VAsyncInfo {
     const struct {
-        VOLLY_IINSPECTABLE_METHODS(VAsyncInfo);
+        ROSIE_IINSPECTABLE_METHODS(VAsyncInfo);
         HRESULT (STDMETHODCALLTYPE *get_Id)(VAsyncInfo *This, UINT32 *id);
         HRESULT (STDMETHODCALLTYPE *get_Status)(VAsyncInfo *This, INT32 *status);
         HRESULT (STDMETHODCALLTYPE *get_ErrorCode)(VAsyncInfo *This, HRESULT *err);
@@ -67,7 +67,7 @@ struct VAsyncInfo {
 
 struct VAsyncOp {
     const struct {
-        VOLLY_IINSPECTABLE_METHODS(VAsyncOp);
+        ROSIE_IINSPECTABLE_METHODS(VAsyncOp);
         HRESULT (STDMETHODCALLTYPE *put_Completed)(VAsyncOp *This, void *handler);
         HRESULT (STDMETHODCALLTYPE *get_Completed)(VAsyncOp *This, void **handler);
         HRESULT (STDMETHODCALLTYPE *GetResults)(VAsyncOp *This, void *result_out);
@@ -76,7 +76,7 @@ struct VAsyncOp {
 
 struct VPlaybackInfo {
     const struct {
-        VOLLY_IINSPECTABLE_METHODS(VPlaybackInfo);
+        ROSIE_IINSPECTABLE_METHODS(VPlaybackInfo);
         HRESULT (STDMETHODCALLTYPE *get_Controls)(VPlaybackInfo *This, void **controls);
         HRESULT (STDMETHODCALLTYPE *get_PlaybackStatus)(VPlaybackInfo *This, INT32 *status);
     } *lpVtbl;
@@ -84,8 +84,8 @@ struct VPlaybackInfo {
 
 struct VSession {
     const struct {
-        VOLLY_IINSPECTABLE_METHODS(VSession);
-        HRESULT (STDMETHODCALLTYPE *get_SourceAppUserModelId)(VSession *This, VollyHString *val);
+        ROSIE_IINSPECTABLE_METHODS(VSession);
+        HRESULT (STDMETHODCALLTYPE *get_SourceAppUserModelId)(VSession *This, RosieHString *val);
         HRESULT (STDMETHODCALLTYPE *TryGetMediaPropertiesAsync)(VSession *This, VAsyncOp **op);
         HRESULT (STDMETHODCALLTYPE *GetTimelineProperties)(VSession *This, void **props);
         HRESULT (STDMETHODCALLTYPE *GetPlaybackInfo)(VSession *This, VPlaybackInfo **info);
@@ -97,7 +97,7 @@ struct VSession {
 
 struct VSessionVec {
     const struct {
-        VOLLY_IINSPECTABLE_METHODS(VSessionVec);
+        ROSIE_IINSPECTABLE_METHODS(VSessionVec);
         HRESULT (STDMETHODCALLTYPE *GetAt)(VSessionVec *This, UINT32 index, VSession **item);
         HRESULT (STDMETHODCALLTYPE *get_Size)(VSessionVec *This, UINT32 *size);
     } *lpVtbl;
@@ -105,7 +105,7 @@ struct VSessionVec {
 
 struct VSessionMgr {
     const struct {
-        VOLLY_IINSPECTABLE_METHODS(VSessionMgr);
+        ROSIE_IINSPECTABLE_METHODS(VSessionMgr);
         HRESULT (STDMETHODCALLTYPE *GetCurrentSession)(VSessionMgr *This, VSession **session);
         HRESULT (STDMETHODCALLTYPE *GetSessions)(VSessionMgr *This, VSessionVec **sessions);
     } *lpVtbl;
@@ -113,7 +113,7 @@ struct VSessionMgr {
 
 struct VSessionMgrSt {
     const struct {
-        VOLLY_IINSPECTABLE_METHODS(VSessionMgrSt);
+        ROSIE_IINSPECTABLE_METHODS(VSessionMgrSt);
         HRESULT (STDMETHODCALLTYPE *RequestAsync)(VSessionMgrSt *This, VAsyncOp **op);
     } *lpVtbl;
 };
@@ -139,7 +139,7 @@ static PFN_WindowsCreateStringReference g_win_str_ref   = NULL;
 static PFN_RoGetActivationFactory       g_ro_factory    = NULL;
 static bool                             g_combase_tried = false;
 
-static VSession *g_paused_sessions[VOLLY_WIN_MAX_PAUSED];
+static VSession *g_paused_sessions[ROSIE_WIN_MAX_PAUSED];
 static int       g_paused_count = 0;
 
 static bool ensure_winrt(void) {
@@ -195,8 +195,8 @@ static VSessionMgr *acquire_session_manager(void) {
 
     static const WCHAR kClassName[] =
         L"Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager";
-    VollyHStringHeader hdr;
-    VollyHString hstr = NULL;
+    RosieHStringHeader hdr;
+    RosieHString hstr = NULL;
     if (FAILED(g_win_str_ref(kClassName, (UINT32)(sizeof(kClassName) / sizeof(WCHAR) - 1), &hdr, &hstr))) {
         return NULL;
     }
@@ -219,7 +219,7 @@ static VSessionMgr *acquire_session_manager(void) {
     return mgr;
 }
 
-int volly_media_pause_if_playing(void) {
+int rosie_media_pause_if_playing(void) {
     if (g_paused_count > 0) return g_paused_count;
 
     VSessionMgr *mgr = acquire_session_manager();
@@ -235,7 +235,7 @@ int volly_media_pause_if_playing(void) {
     (void)vec->lpVtbl->get_Size(vec, &count);
 
     int paused_now = 0;
-    for (UINT32 i = 0; i < count && g_paused_count < VOLLY_WIN_MAX_PAUSED; i++) {
+    for (UINT32 i = 0; i < count && g_paused_count < ROSIE_WIN_MAX_PAUSED; i++) {
         VSession *sess = NULL;
         if (FAILED(vec->lpVtbl->GetAt(vec, i, &sess)) || !sess) continue;
 
@@ -258,7 +258,7 @@ int volly_media_pause_if_playing(void) {
     return paused_now;
 }
 
-void volly_media_resume_paused(void) {
+void rosie_media_resume_paused(void) {
     for (int i = 0; i < g_paused_count; i++) {
         VSession *sess = g_paused_sessions[i];
         g_paused_sessions[i] = NULL;
@@ -276,7 +276,7 @@ void volly_media_resume_paused(void) {
     g_paused_count = 0;
 }
 
-void volly_media_reset(void) {
+void rosie_media_reset(void) {
     for (int i = 0; i < g_paused_count; i++) {
         if (g_paused_sessions[i]) {
             g_paused_sessions[i]->lpVtbl->Release(g_paused_sessions[i]);

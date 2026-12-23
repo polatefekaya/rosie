@@ -1,7 +1,7 @@
 /* Native unified Gemma 4 Audio ASR backend (ASR_BACKEND=gemma4 in build.conf).
  *
  * 100% standalone C17 single-model dictation engine with ZERO Whisper & ZERO Voxtype:
- *  - Shares ONE resident Gemma 4 model + audio mmproj (`volly_gemma_ctx`) across live preview,
+ *  - Shares ONE resident Gemma 4 model + audio mmproj (`rosie_gemma_ctx`) across live preview,
  *    final single-pass audio->cleaned dictation, and Voice Edit!
  *  - Single PipeWire/Pulse mic stream feeds BOTH the 144 Hz HUD waveform AND live preview.
  *  - Normal dictation runs ONE single GPU pass (audio encode + cleaned token stream straight to HUD).
@@ -12,12 +12,12 @@
 
 #include "audio/audio.h"
 #include "compositor/compositor.h"
-#include "core/volly_audio_dsp.h"
-#include "core/volly_gemma_ctx.h"
-#include "core/volly_pipeline.h"
-#include "core/volly_prompt.h"
-#include "core/volly_remote.h"
-#include "core/volly_screen.h"
+#include "core/rosie_audio_dsp.h"
+#include "core/rosie_gemma_ctx.h"
+#include "core/rosie_pipeline.h"
+#include "core/rosie_prompt.h"
+#include "core/rosie_remote.h"
+#include "core/rosie_screen.h"
 #include "deliver.h"
 
 #include <errno.h>
@@ -80,24 +80,24 @@ typedef struct {
     atomic_int         level_db_bits;
 
     /* Live 5-band vocal Goertzel frame for Mascot HUD (computed ONLY when debug_mascot_hud != OFF!) */
-    VollyMascotAudioFrame mascot_frame;
+    RosieMascotAudioFrame mascot_frame;
     int64_t               mascot_frame_us;
 
     /* Opt-in 0-VRAM active-window snapshot captured async on recording start (`[llm] screen_context`) */
-    VollyScreenImage      screen_snap;
+    RosieScreenImage      screen_snap;
     GThread              *screen_worker;
 
     GThread           *worker;
     GThread           *preloader;
 
     /* Symmetrical Thin-Client mode (`[remote] enabled = true` -> 0 MB local VRAM!) */
-    VollyRemoteClient *remote;
+    RosieRemoteClient *remote;
     bool               remote_recording;
     char               rem_host_bound[128];
     int                rem_port_bound;
     char               rem_token_bound[128];
     char               rem_pin_bound[65];
-    VollyNetCodec      rem_codec_bound;
+    RosieNetCodec      rem_codec_bound;
 } GemmaAsrDaemon;
 
 static GemmaAsrDaemon *g_local_daemon = NULL;
@@ -173,8 +173,8 @@ static void write_remote_status_file(GemmaAsrDaemon *d) {
         g_unlink(st_path);
         return;
     }
-    VollyRemoteStatus rst;
-    volly_remote_get_status(d->remote, &rst);
+    RosieRemoteStatus rst;
+    rosie_remote_get_status(d->remote, &rst);
     g_autofree char *body = g_strdup_printf(
         "connected=%d\nauth=%d\nrtt_ms=%.1f\ncodec=%s\ntls=%s\nmodel=%s\nerr=%s\n",
         rst.connected ? 1 : 0, rst.authenticated ? 1 : 0, rst.rtt_ms,
@@ -191,7 +191,7 @@ static void on_remote_state_cb(bool connected, const VwpHelloMsg *hello, double 
     if (!d) return;
     write_remote_status_file(d);
     if (connected) {
-        fprintf(stderr, "volly: remote server connected (%s:%d)\n",
+        fprintf(stderr, "rosie: remote server connected (%s:%d)\n",
                 d->rem_host_bound, d->rem_port_bound);
         fflush(stderr);
     }
@@ -200,21 +200,21 @@ static void on_remote_state_cb(bool connected, const VwpHelloMsg *hello, double 
 static void on_remote_preview_cb(const VwpPreviewMsg *pm, void *userdata) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
     if (!d || !pm || pm->word_count == 0) return;
-    VollyStr js;
-    volly_str_init(&js, 256);
-    volly_str_append_char(&js, '[');
+    RosieStr js;
+    rosie_str_init(&js, 256);
+    rosie_str_append_char(&js, '[');
     for (uint16_t i = 0; i < pm->word_count; i++) {
-        if (i > 0) volly_str_append_char(&js, ',');
+        if (i > 0) rosie_str_append_char(&js, ',');
         double u = (double)pm->words[i].loudness / 255.0;
         char ubuf[16];
         g_ascii_formatd(ubuf, sizeof(ubuf), "%.2f", u);
-        volly_str_append(&js, "{\"t\":\"");
-        volly_json_append_escaped(&js, pm->words[i].text ? pm->words[i].text : "");
-        volly_str_append_fmt(&js, "\",\"a\":%s,\"p\":%s,\"b\":%s}", ubuf, ubuf, ubuf);
+        rosie_str_append(&js, "{\"t\":\"");
+        rosie_json_append_escaped(&js, pm->words[i].text ? pm->words[i].text : "");
+        rosie_str_append_fmt(&js, "\",\"a\":%s,\"p\":%s,\"b\":%s}", ubuf, ubuf, ubuf);
     }
-    volly_str_append_char(&js, ']');
+    rosie_str_append_char(&js, ']');
     vox_write_atomic(d->paths.live_preview_json, js.data ? js.data : "[]");
-    volly_str_clear(&js);
+    rosie_str_clear(&js);
 }
 
 static void on_remote_delta_cb(const char *partial_text, void *userdata) {
@@ -242,11 +242,11 @@ static void on_remote_final_cb(const VwpFinalMsg *fm, void *userdata) {
     g_unlink(d->paths.auto_submit);
 
     if (!atomic_load(&d->cancel_requested)) {
-        if (fm->action == VOLLY_PIPE_LANG_SWITCH && fm->next_lang[0]) {
+        if (fm->action == ROSIE_PIPE_LANG_SWITCH && fm->next_lang[0]) {
             vox_write_atomic(d->paths.active_lang, fm->next_lang);
-        } else if (fm->action == VOLLY_PIPE_SEND_ONLY) {
+        } else if (fm->action == ROSIE_PIPE_SEND_ONLY) {
             vox_deliver_send_return();
-        } else if (fm->action == VOLLY_PIPE_DELIVER) {
+        } else if (fm->action == ROSIE_PIPE_DELIVER) {
             const char *paste = (fm->paste_text && *fm->paste_text) ? fm->paste_text : fm->final_text;
             if (fm->final_text && *fm->final_text) {
                 vox_write_atomic(d->paths.last_text, fm->final_text);
@@ -254,7 +254,7 @@ static void on_remote_final_cb(const VwpFinalMsg *fm, void *userdata) {
                                    fm->history_tag[0] ? fm->history_tag : "remote");
             }
             if (paste && *paste) {
-                vox_compositor_set_submap("voxtype_suppress");
+                vox_compositor_set_submap("rosie_suppress");
                 vox_deliver_paste_wayland(paste, d->cfg.asr_restore_clipboard, false);
                 vox_compositor_reset_submap();
                 if (fm->auto_submit) vox_deliver_send_return();
@@ -270,7 +270,7 @@ static void on_remote_error_cb(uint16_t code, const char *message, void *userdat
     (void)code;
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
     if (!d) return;
-    fprintf(stderr, "volly: remote server error: %s\n", message ? message : "");
+    fprintf(stderr, "rosie: remote server error: %s\n", message ? message : "");
     fflush(stderr);
     write_remote_status_file(d);
     daemon_set_state(d, VOX_ASR_IDLE);
@@ -280,7 +280,7 @@ static void sync_remote_client(GemmaAsrDaemon *d) {
     if (!d) return;
     if (!d->cfg.remote_enabled || !d->cfg.remote_host || !*d->cfg.remote_host) {
         if (d->remote) {
-            volly_remote_destroy(d->remote);
+            rosie_remote_destroy(d->remote);
             d->remote = NULL;
             write_remote_status_file(d);
         }
@@ -288,13 +288,13 @@ static void sync_remote_client(GemmaAsrDaemon *d) {
     }
 
     /* Thin-client mode: guarantee 0 MB local VRAM! */
-    volly_gemma_unload();
+    rosie_gemma_unload();
 
     const char *host = d->cfg.remote_host;
     int port = d->cfg.remote_port > 0 ? d->cfg.remote_port : 7878;
     const char *tok = d->cfg.remote_token ? d->cfg.remote_token : "";
     const char *pin = d->cfg.remote_cert_pin ? d->cfg.remote_cert_pin : "";
-    VollyNetCodec codec = d->cfg.remote_codec;
+    RosieNetCodec codec = d->cfg.remote_codec;
 
     if (d->remote &&
         strcmp(host, d->rem_host_bound) == 0 &&
@@ -305,20 +305,20 @@ static void sync_remote_client(GemmaAsrDaemon *d) {
         return;
     }
     if (d->remote) {
-        volly_remote_destroy(d->remote);
+        rosie_remote_destroy(d->remote);
         d->remote = NULL;
     }
 
-    VollyRemoteParams p;
+    RosieRemoteParams p;
     memset(&p, 0, sizeof(p));
-    volly_strlcpy(p.host, host, sizeof(p.host));
+    rosie_strlcpy(p.host, host, sizeof(p.host));
     p.port = port;
-    volly_strlcpy(p.token, tok, sizeof(p.token));
-    volly_strlcpy(p.cert_pin, pin, sizeof(p.cert_pin));
-    volly_strlcpy(p.device_name, "volly-linux", sizeof(p.device_name));
+    rosie_strlcpy(p.token, tok, sizeof(p.token));
+    rosie_strlcpy(p.cert_pin, pin, sizeof(p.cert_pin));
+    rosie_strlcpy(p.device_name, "rosie-linux", sizeof(p.device_name));
     p.codec_pref = codec;
 
-    VollyRemoteCallbacks cbs = {
+    RosieRemoteCallbacks cbs = {
         .on_state     = on_remote_state_cb,
         .on_preview   = on_remote_preview_cb,
         .on_delta     = on_remote_delta_cb,
@@ -327,11 +327,11 @@ static void sync_remote_client(GemmaAsrDaemon *d) {
         .on_error     = on_remote_error_cb,
         .userdata     = d,
     };
-    d->remote = volly_remote_create(&p, &cbs);
-    volly_strlcpy(d->rem_host_bound, host, sizeof(d->rem_host_bound));
+    d->remote = rosie_remote_create(&p, &cbs);
+    rosie_strlcpy(d->rem_host_bound, host, sizeof(d->rem_host_bound));
     d->rem_port_bound = port;
-    volly_strlcpy(d->rem_token_bound, tok, sizeof(d->rem_token_bound));
-    volly_strlcpy(d->rem_pin_bound, pin, sizeof(d->rem_pin_bound));
+    rosie_strlcpy(d->rem_token_bound, tok, sizeof(d->rem_token_bound));
+    rosie_strlcpy(d->rem_pin_bound, pin, sizeof(d->rem_pin_bound));
     d->rem_codec_bound = codec;
     write_remote_status_file(d);
 }
@@ -367,7 +367,7 @@ static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
     float db  = (rms > 1e-6f) ? (float)(20.0 * log10((double)rms)) : -90.0f;
 
     if (d->remote_recording && d->remote) {
-        volly_remote_feed_pcm(d->remote, samples, count);
+        rosie_remote_feed_pcm(d->remote, samples, count);
     } else if (d->preview && vox_preview_backend()->feed_pcm) {
         vox_preview_backend()->feed_pcm(d->preview, samples, count);
     }
@@ -386,10 +386,10 @@ static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
     }
 
     /* Compute 5-band vocal Goertzel + brightness ONLY when Mascot HUD debug mode is enabled (0% overhead when off!). */
-    VollyMascotAudioFrame maf;
-    bool compute_mascot = (d->cfg.debug_mascot_hud != VOLLY_MASCOT_HUD_OFF);
+    RosieMascotAudioFrame maf;
+    bool compute_mascot = (d->cfg.debug_mascot_hud != ROSIE_MASCOT_HUD_OFF);
     if (compute_mascot) {
-        volly_mascot_analyze_pcm(samples, count, VOX_AUDIO_SAMPLE_RATE, d->cfg.audio_gain, &maf);
+        rosie_mascot_analyze_pcm(samples, count, VOX_AUDIO_SAMPLE_RATE, d->cfg.audio_gain, &maf);
     }
 
     bool hit_limit     = false;
@@ -417,7 +417,7 @@ static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
             d->pcm_len > d->committed_samples &&
             d->pcm_len >= d->last_chunk_check_samples + GEMMA_ASR_CHUNK_POLL_SAMPLES) {
             d->last_chunk_check_samples = d->pcm_len;
-            VollyChunkDecision cdec = volly_audio_chunker_check(
+            RosieChunkDecision cdec = rosie_audio_chunker_check(
                 d->pcm, d->pcm_len, d->committed_samples, VOX_AUDIO_SAMPLE_RATE, d->cfg.audio_noise_gate_db
             );
             if (cdec.should_split && cdec.split_sample > d->committed_samples) {
@@ -480,7 +480,7 @@ static gpointer chunk_worker_thread(gpointer arg) {
     g_mutex_unlock(&d->lock);
 
     double enc_ms = 0.0, tot_ms = 0.0, polish_ms = 0.0;
-    char *raw = volly_pipeline_transcribe_audio_ex(
+    char *raw = rosie_pipeline_transcribe_audio_ex(
         &cfg, job->pcm, job->pcm_len, lang, wctx.profile, prev_ctx[0] ? prev_ctx : NULL,
         false, 384, &d->cancel_requested, NULL, NULL, &enc_ms, &tot_ms
     );
@@ -488,11 +488,11 @@ static gpointer chunk_worker_thread(gpointer arg) {
     char *text = NULL;
     bool chunk_send = false;
     if (raw && *raw && !atomic_load(&d->cancel_requested)) {
-        int64_t pt0 = volly_time_monotonic_us();
-        text = volly_pipeline_polish_chunk(
-            &cfg, raw, wctx.profile, volly_pipeline_gemma_llm_ops(), NULL, NULL, &chunk_send
+        int64_t pt0 = rosie_time_monotonic_us();
+        text = rosie_pipeline_polish_chunk(
+            &cfg, raw, wctx.profile, rosie_pipeline_gemma_llm_ops(), NULL, NULL, &chunk_send
         );
-        polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
+        polish_ms = (double)(rosie_time_monotonic_us() - pt0) / 1000.0;
     }
     free(raw);
     vox_compositor_clear(&wctx);
@@ -503,7 +503,7 @@ static gpointer chunk_worker_thread(gpointer arg) {
         if (!d->committed_text) {
             d->committed_text = g_string_new(text);
         } else if (d->committed_text->len > 0) {
-            char *stitched = volly_join_transcript_chunks(d->committed_text->str, text);
+            char *stitched = rosie_join_transcript_chunks(d->committed_text->str, text);
             if (stitched) {
                 g_string_assign(d->committed_text, stitched);
                 free(stitched);
@@ -512,7 +512,7 @@ static gpointer chunk_worker_thread(gpointer arg) {
             g_string_append(d->committed_text, text);
         }
         d->committed_samples = job->chunk_end;
-        fprintf(stderr, "volly: gemma4 bg chunk [%s] done in %.0f+%.0f ms (enc=%.0f ms, chunk=%.1fs, committed=%.1fs%s)\n",
+        fprintf(stderr, "rosie: gemma4 bg chunk [%s] done in %.0f+%.0f ms (enc=%.0f ms, chunk=%.1fs, committed=%.1fs%s)\n",
                 job->reason ? job->reason : "pause", tot_ms, polish_ms, enc_ms,
                 (double)job->pcm_len / (double)VOX_AUDIO_SAMPLE_RATE,
                 (double)job->chunk_end / (double)VOX_AUDIO_SAMPLE_RATE,
@@ -524,7 +524,7 @@ static gpointer chunk_worker_thread(gpointer arg) {
     } else if (!atomic_load(&d->cancel_requested)) {
         d->committed_samples = job->chunk_end;
         if (chunk_send && d->state == VOX_ASR_RECORDING) {
-            fprintf(stderr, "volly: gemma4 bg chunk [%s] detected standalone SEND (%.0f ms)\n",
+            fprintf(stderr, "rosie: gemma4 bg chunk [%s] detected standalone SEND (%.0f ms)\n",
                     job->reason ? job->reason : "pause", tot_ms);
             fflush(stderr);
             trigger_send_stop = true;
@@ -574,7 +574,7 @@ static gboolean on_chunk_trigger_main(gpointer userdata) {
 
     if (old_cw) g_thread_join(old_cw);
     if (job) {
-        d->chunk_worker = g_thread_new("volly-gemma-chunk", chunk_worker_thread, job);
+        d->chunk_worker = g_thread_new("rosie-gemma-chunk", chunk_worker_thread, job);
     }
     return G_SOURCE_REMOVE;
 }
@@ -584,15 +584,15 @@ typedef struct {
     float           *pcm;
     size_t           pcm_len;
     size_t           tail_start;
-    VollyScreenImage screen_img;
+    RosieScreenImage screen_img;
 } TranscribeJob;
 
 static gpointer screen_capture_thread(gpointer arg) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)arg;
-    VollyScreenImage img = {0};
-    if (volly_screen_backend()->capture_active_window(448, &img)) {
+    RosieScreenImage img = {0};
+    if (rosie_screen_backend()->capture_active_window(448, &img)) {
         g_mutex_lock(&d->lock);
-        volly_screen_image_clear(&d->screen_snap);
+        rosie_screen_image_clear(&d->screen_snap);
         d->screen_snap = img;
         g_mutex_unlock(&d->lock);
     }
@@ -640,9 +640,9 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     } else {
         wctx.profile = "prose";
     }
-    const VollyAppRule *app_rule = volly_config_match_app_rule(&cfg, wctx.app_class, wctx.title);
+    const RosieAppRule *app_rule = rosie_config_match_app_rule(&cfg, wctx.app_class, wctx.title);
     const char *eff_lang = (app_rule && app_rule->language && *app_rule->language) ? app_rule->language : lang;
-    const char *translate_tgt = is_translate ? volly_config_resolve_translate_target(&cfg, eff_lang) : NULL;
+    const char *translate_tgt = is_translate ? rosie_config_resolve_translate_target(&cfg, eff_lang) : NULL;
 
     /* Grab already-polished background chunks first so we can pass tail continuity context! */
     g_mutex_lock(&d->lock);
@@ -659,7 +659,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
 
     double enc_ms = 0.0, tot_ms = 0.0, polish_ms = 0.0;
     size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
-    VollyAudioTranscribeOpts topts = {
+    RosieAudioTranscribeOpts topts = {
         .lang             = eff_lang,
         .app_profile      = wctx.profile,
         .window_title     = wctx.title,
@@ -671,7 +671,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         .max_tokens       = 512,
     };
     char *tail_text = (tail_len > 0)
-        ? volly_pipeline_transcribe_audio_opts(
+        ? rosie_pipeline_transcribe_audio_opts(
             &cfg,
             job->pcm + job->tail_start,
             tail_len,
@@ -683,7 +683,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
             &tot_ms
         )
         : NULL;
-    volly_screen_image_clear(&job->screen_img);
+    rosie_screen_image_clear(&job->screen_img);
     bool tail_ran = (tail_text != NULL && *tail_text != '\0');
     bool has_bg_prefix = (prefix != NULL && *prefix != '\0');
 
@@ -692,12 +692,12 @@ static gpointer transcribe_worker_thread(gpointer arg) {
      */
     bool tail_send = false;
     if (has_bg_prefix && tail_ran && !is_voice_edit && !atomic_load(&d->cancel_requested)) {
-        int64_t pt0 = volly_time_monotonic_us();
-        char *tp = volly_pipeline_polish_chunk(
-            &cfg, tail_text, wctx.profile, volly_pipeline_gemma_llm_ops(),
+        int64_t pt0 = rosie_time_monotonic_us();
+        char *tp = rosie_pipeline_polish_chunk(
+            &cfg, tail_text, wctx.profile, rosie_pipeline_gemma_llm_ops(),
             on_gemma_stream_token, &d->paths, &tail_send
         );
-        polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
+        polish_ms = (double)(rosie_time_monotonic_us() - pt0) / 1000.0;
         free(tail_text);
         tail_text = tp;
     }
@@ -705,7 +705,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
 
     g_autofree char *combined = NULL;
     if (has_bg_prefix && tail_text && *tail_text) {
-        char *stitched = volly_join_transcript_chunks(prefix, tail_text);
+        char *stitched = rosie_join_transcript_chunks(prefix, tail_text);
         combined = stitched ? g_strdup(stitched) : g_strdup_printf("%s %s", prefix, tail_text);
         free(stitched);
     } else if (has_bg_prefix) {
@@ -718,18 +718,18 @@ static gpointer transcribe_worker_thread(gpointer arg) {
 
     if (combined && *combined) {
         if (tail_ran) {
-            VollyGemmaLastStats gs;
-            volly_gemma_get_last_stats(&gs);
+            RosieGemmaLastStats gs;
+            rosie_gemma_get_last_stats(&gs);
             double tps = (gs.decode_ms > 0.1) ? ((double)gs.gen_tokens * 1000.0 / gs.decode_ms) : 0.0;
             double acc = (gs.spec_drafted > 0) ? (100.0 * (double)gs.spec_accepted / (double)gs.spec_drafted) : 0.0;
-            fprintf(stderr, "volly: gemma4 done in %.0f+%.0f ms (enc=%.0f ms, dec=%.0f ms @ %.1f tok/s, spec=%.0f%%, pfx=%zu, lang=%s, tail=%.1fs, bg=%d, chars=%zu)\n",
+            fprintf(stderr, "rosie: gemma4 done in %.0f+%.0f ms (enc=%.0f ms, dec=%.0f ms @ %.1f tok/s, spec=%.0f%%, pfx=%zu, lang=%s, tail=%.1fs, bg=%d, chars=%zu)\n",
                     tot_ms, polish_ms, enc_ms, gs.decode_ms, tps, acc, gs.prefix_cached_tokens,
                     (lang && *lang) ? lang : "auto",
                     (double)tail_len / (double)VOX_AUDIO_SAMPLE_RATE,
                     has_bg_prefix ? 1 : 0,
                     strlen(combined));
         } else {
-            fprintf(stderr, "volly: gemma4 done in 0 ms (all speech already committed & polished in background, tail_sil=%.1fs, chars=%zu)\n",
+            fprintf(stderr, "rosie: gemma4 done in 0 ms (all speech already committed & polished in background, tail_sil=%.1fs, chars=%zu)\n",
                     (double)tail_len / (double)VOX_AUDIO_SAMPLE_RATE,
                     strlen(combined));
         }
@@ -757,13 +757,13 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         if (tail_send) auto_submit = true;
         if (!atomic_load(&d->cancel_requested)) {
             if (auto_submit) {
-                fprintf(stderr, "volly: auto-submit armed (paste=%d, chars=%zu)\n",
+                fprintf(stderr, "rosie: auto-submit armed (paste=%d, chars=%zu)\n",
                         (paste_text && *paste_text) ? 1 : 0,
                         paste_text ? strlen(paste_text) : 0);
                 fflush(stderr);
             }
             if (paste_text && *paste_text) {
-                vox_compositor_set_submap("voxtype_suppress");
+                vox_compositor_set_submap("rosie_suppress");
                 vox_deliver_paste_wayland(paste_text, cfg.asr_restore_clipboard, false);
                 vox_compositor_reset_submap();
                 if (auto_submit) {
@@ -835,7 +835,7 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
         if (d->cfg.app_aware) vox_compositor_query_active(&wctx);
         else wctx.profile = "prose";
 
-        VollyRemoteSessionOpts ropts = {
+        RosieRemoteSessionOpts ropts = {
             .cleanup_mode     = d->cfg.cleanup_mode,
             .preview_enabled  = d->cfg.preview_enabled,
             .commands_enabled = d->cfg.commands_enabled,
@@ -846,7 +846,7 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
             .app_profile      = wctx.profile,
             .edit_selection   = edit_sel,
         };
-        uint32_t rseq = volly_remote_start_session(d->remote, &ropts);
+        uint32_t rseq = rosie_remote_start_session(d->remote, &ropts);
         vox_compositor_clear(&wctx);
         if (rseq > 0) {
             g_mutex_lock(&d->lock);
@@ -872,10 +872,10 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
         g_mutex_lock(&d->lock);
         GThread *old_sw = d->screen_worker;
         d->screen_worker = NULL;
-        volly_screen_image_clear(&d->screen_snap);
+        rosie_screen_image_clear(&d->screen_snap);
         g_mutex_unlock(&d->lock);
         if (old_sw) g_thread_join(old_sw);
-        d->screen_worker = g_thread_new("volly-screen-ctx", screen_capture_thread, d);
+        d->screen_worker = g_thread_new("rosie-screen-ctx", screen_capture_thread, d);
     }
 
     d->audio = vox_audio_backend()->start(on_gemma_pcm, d);
@@ -889,7 +889,7 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
         return false;
     }
 
-    vox_compositor_set_submap("voxtype_recording");
+    vox_compositor_set_submap("rosie_recording");
     vox_write_atomic(d->paths.state_file, "recording");
     return true;
 }
@@ -916,17 +916,17 @@ static void gemma_stop_recording_local(GemmaAsrDaemon *d) {
         d->state = VOX_ASR_TRANSCRIBING;
         g_mutex_unlock(&d->lock);
         vox_write_atomic(d->paths.state_file, "transcribing");
-        if (!d->remote || !volly_remote_stop_session(d->remote, submit_armed, is_paused)) {
+        if (!d->remote || !rosie_remote_stop_session(d->remote, submit_armed, is_paused)) {
             daemon_set_state(d, VOX_ASR_IDLE);
         }
         return;
     }
 
     /* Preempt preview IMMEDIATELY (< 8 ms) before joining preview thread! */
-    volly_gemma_set_preempt_preview(true);
+    rosie_gemma_set_preempt_preview(true);
     if (aud) vox_audio_backend()->stop(aud);
     if (d->preview) vox_preview_backend()->stop(d->preview);
-    volly_gemma_set_preempt_preview(false);
+    rosie_gemma_set_preempt_preview(false);
     vox_compositor_reset_submap();
 
     TranscribeJob *job = g_new0(TranscribeJob, 1);
@@ -943,13 +943,13 @@ static void gemma_stop_recording_local(GemmaAsrDaemon *d) {
     g_mutex_unlock(&d->lock);
 
     vox_write_atomic(d->paths.state_file, "transcribing");
-    d->worker = g_thread_new("volly-gemma-asr", transcribe_worker_thread, job);
+    d->worker = g_thread_new("rosie-gemma-asr", transcribe_worker_thread, job);
 }
 
 static void gemma_cancel_recording_local(GemmaAsrDaemon *d) {
     if (!d) return;
     atomic_store(&d->cancel_requested, true);
-    volly_gemma_set_preempt_preview(true);
+    rosie_gemma_set_preempt_preview(true);
 
     g_mutex_lock(&d->lock);
     VoxAudioStream *aud = d->audio;
@@ -960,12 +960,12 @@ static void gemma_cancel_recording_local(GemmaAsrDaemon *d) {
     g_mutex_unlock(&d->lock);
 
     if (was_remote && d->remote) {
-        volly_remote_cancel_session(d->remote);
+        rosie_remote_cancel_session(d->remote);
     }
 
     if (aud) vox_audio_backend()->stop(aud);
     if (d->preview) vox_preview_backend()->stop(d->preview);
-    volly_gemma_set_preempt_preview(false);
+    rosie_gemma_set_preempt_preview(false);
     vox_compositor_reset_submap();
 
     if (prev == VOX_ASR_RECORDING) {
@@ -1027,8 +1027,8 @@ static gboolean on_ctl_socket_accept(GIOChannel *src, GIOCondition cond, gpointe
 static gpointer preloader_thread(gpointer arg) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)arg;
     if (!d || d->cfg.remote_enabled || d->cfg.asr_on_demand_loading || d->cfg.llm_on_demand_loading) return NULL;
-    if (volly_gemma_preload(&d->cfg, true)) {
-        fprintf(stderr, "volly: unified Gemma 4 Audio preloaded (%s, gpu=%s)\n",
+    if (rosie_gemma_preload(&d->cfg, true)) {
+        fprintf(stderr, "rosie: unified Gemma 4 Audio preloaded (%s, gpu=%s)\n",
                 d->cfg.llm_model ? d->cfg.llm_model : "gemma4:e4b",
                 d->cfg.llm_use_gpu ? "on" : "off");
         fflush(stderr);
@@ -1054,8 +1054,8 @@ static gboolean on_idle_unload_tick(gpointer userdata) {
     g_mutex_unlock(&d->lock);
 
     if (do_unload) {
-        volly_gemma_unload();
-        fprintf(stderr, "volly: idle VRAM auto-unload freed unified Gemma 4 Audio model\n");
+        rosie_gemma_unload();
+        fprintf(stderr, "rosie: idle VRAM auto-unload freed unified Gemma 4 Audio model\n");
     }
     return G_SOURCE_CONTINUE;
 }
@@ -1112,7 +1112,7 @@ static void *gemma_daemon_start(
     sync_remote_client(d);
 
     if (!d->cfg.remote_enabled && !d->cfg.asr_on_demand_loading && !d->cfg.llm_on_demand_loading) {
-        d->preloader = g_thread_new("volly-gemma-preload", preloader_thread, d);
+        d->preloader = g_thread_new("rosie-gemma-preload", preloader_thread, d);
     }
     return d;
 }
@@ -1139,7 +1139,7 @@ static void gemma_daemon_stop(void *handle) {
 
     gemma_cancel_recording_local(d);
     if (d->remote) {
-        volly_remote_destroy(d->remote);
+        rosie_remote_destroy(d->remote);
         d->remote = NULL;
         write_remote_status_file(d);
     }
@@ -1167,7 +1167,7 @@ static void gemma_daemon_stop(void *handle) {
         g_thread_join(d->screen_worker);
         d->screen_worker = NULL;
     }
-    volly_screen_image_clear(&d->screen_snap);
+    rosie_screen_image_clear(&d->screen_snap);
     if (d->worker) {
         g_thread_join(d->worker);
         d->worker = NULL;
@@ -1177,7 +1177,7 @@ static void gemma_daemon_stop(void *handle) {
         d->committed_text = NULL;
     }
 
-    volly_gemma_unload();
+    rosie_gemma_unload();
     g_clear_pointer(&d->pcm, g_free);
     vox_config_clear(&d->cfg);
     vox_paths_clear(&d->paths);
@@ -1185,7 +1185,7 @@ static void gemma_daemon_stop(void *handle) {
     g_free(d);
 }
 
-/* ---- Control-socket IPC client for CLI processes (`volly toggle`, `volly cancel`, etc.) ---- */
+/* ---- Control-socket IPC client for CLI processes (`rosie toggle`, `rosie cancel`, etc.) ---- */
 static bool send_ctl_cmd(const char *cmd) {
     VoxPaths paths;
     vox_paths_init(&paths);
@@ -1261,7 +1261,7 @@ static int gemma_max_duration_secs(void) {
 static bool gemma_set_language(const VoxPaths *paths, const char *lang) {
     if (!paths || !lang || !*lang) return false;
     if (g_local_daemon && g_local_daemon->cfg.remote_enabled && g_local_daemon->remote) {
-        volly_remote_lang_op(g_local_daemon->remote, VWP_LANG_SET, lang);
+        rosie_remote_lang_op(g_local_daemon->remote, VWP_LANG_SET, lang);
     }
     return vox_write_atomic(paths->active_lang, lang);
 }
@@ -1270,12 +1270,12 @@ static bool gemma_check_health(char *detail_out, size_t detail_cap) {
     VoxConfig cfg = {0};
     g_autofree char *cfg_path = vox_config_default_path();
     vox_config_load(&cfg, cfg_path, NULL, NULL);
-    bool ok = volly_gemma_audio_available(&cfg, detail_out, detail_cap);
+    bool ok = rosie_gemma_audio_available(&cfg, detail_out, detail_cap);
     vox_config_clear(&cfg);
     return ok;
 }
 
-static bool gemma_daemon_get_mascot_audio(void *handle, VollyMascotAudioFrame *out) {
+static bool gemma_daemon_get_mascot_audio(void *handle, RosieMascotAudioFrame *out) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)handle;
     if (!d || !out) return false;
     g_mutex_lock(&d->lock);

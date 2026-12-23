@@ -1,6 +1,6 @@
 /* Global Windows keyboard hotkeys (RegisterHotKey + WH_KEYBOARD_LL) in strict C17.
  *
- * Mirrors Volly's Linux Hyprland bindings reliably across US, Turkish Q/F, and European layouts:
+ * Mirrors Rosie's Linux Hyprland bindings reliably across US, Turkish Q/F, and European layouts:
  *  - Right Ctrl + Right Alt                -> toggle recording (65 ms chord grace + instant release)
  *  - Right Ctrl + Right Alt + Right Shift  -> switch primary / secondary language
  *  - Double-tap Right Ctrl                 -> pause / resume recording
@@ -52,30 +52,30 @@ static bool        g_reg_history     = false;
 static bool        g_reg_edit        = false;
 static UINT        g_local_comma_vk  = 0;
 
-static const char *action_name(VollyWinHotkeyAction act) {
+static const char *action_name(RosieWinHotkeyAction act) {
     switch (act) {
-        case VOLLY_HK_TOGGLE_RECORD: return "TOGGLE_RECORD";
-        case VOLLY_HK_PAUSE_TOGGLE:  return "PAUSE_TOGGLE";
-        case VOLLY_HK_SWITCH_LANG:   return "SWITCH_LANG";
-        case VOLLY_HK_SUBMIT_ENTER:  return "SUBMIT_ENTER";
-        case VOLLY_HK_CANCEL:        return "CANCEL";
-        case VOLLY_HK_VOICE_EDIT:    return "VOICE_EDIT";
-        case VOLLY_HK_HISTORY_PICK:  return "HISTORY_PICK";
-        case VOLLY_HK_SETTINGS:      return "SETTINGS";
+        case ROSIE_HK_TOGGLE_RECORD: return "TOGGLE_RECORD";
+        case ROSIE_HK_PAUSE_TOGGLE:  return "PAUSE_TOGGLE";
+        case ROSIE_HK_SWITCH_LANG:   return "SWITCH_LANG";
+        case ROSIE_HK_SUBMIT_ENTER:  return "SUBMIT_ENTER";
+        case ROSIE_HK_CANCEL:        return "CANCEL";
+        case ROSIE_HK_VOICE_EDIT:    return "VOICE_EDIT";
+        case ROSIE_HK_HISTORY_PICK:  return "HISTORY_PICK";
+        case ROSIE_HK_SETTINGS:      return "SETTINGS";
     }
     return "UNKNOWN";
 }
 
-static void post_action(VollyWinHotkeyAction act) {
-    volly_win_log("hotkey: firing %s", action_name(act));
+static void post_action(RosieWinHotkeyAction act) {
+    rosie_win_log("hotkey: firing %s", action_name(act));
     if (g_target_hwnd) {
-        PostMessageW(g_target_hwnd, WM_VOLLY_HOTKEY, (WPARAM)act, 0);
+        PostMessageW(g_target_hwnd, WM_ROSIE_HOTKEY, (WPARAM)act, 0);
     }
 }
 
 static void cancel_pending_chord(void) {
     if (g_chord_pending && g_target_hwnd) {
-        KillTimer(g_target_hwnd, VOLLY_HK_CHORD_TIMER_ID);
+        KillTimer(g_target_hwnd, ROSIE_HK_CHORD_TIMER_ID);
     }
     g_chord_pending = false;
 }
@@ -122,7 +122,7 @@ static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wParam, LPARAM lPar
                 ULONGLONG now = GetTickCount64();
                 if (g_last_rctrl_ms > 0 && (now - g_last_rctrl_ms) <= (ULONGLONG)g_double_tap_ms) {
                     g_last_rctrl_ms = 0;
-                    post_action(VOLLY_HK_PAUSE_TOGGLE);
+                    post_action(ROSIE_HK_PAUSE_TOGGLE);
                 } else {
                     g_last_rctrl_ms = now;
                 }
@@ -132,7 +132,7 @@ static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wParam, LPARAM lPar
                 /* Quick tap of RCtrl+RAlt released inside the 65 ms window -> fire immediately! */
                 cancel_pending_chord();
                 g_chord_fired = true;
-                post_action(VOLLY_HK_TOGGLE_RECORD);
+                post_action(ROSIE_HK_TOGGLE_RECORD);
             }
             g_rctrl_down = false;
             if (!g_ralt_down) g_chord_fired = false;
@@ -144,7 +144,7 @@ static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wParam, LPARAM lPar
             if (g_chord_pending) {
                 cancel_pending_chord();
                 g_chord_fired = true;
-                post_action(VOLLY_HK_TOGGLE_RECORD);
+                post_action(ROSIE_HK_TOGGLE_RECORD);
             }
             g_ralt_down = false;
             if (!g_rctrl_down) g_chord_fired = false;
@@ -156,7 +156,7 @@ static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wParam, LPARAM lPar
                 cancel_pending_chord();
                 g_chord_fired   = true;
                 g_last_rctrl_ms = 0;
-                post_action(VOLLY_HK_SWITCH_LANG);
+                post_action(ROSIE_HK_SWITCH_LANG);
                 return 1;
             }
         } else if (is_up) {
@@ -178,13 +178,13 @@ static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wParam, LPARAM lPar
         g_last_rctrl_ms = 0;
         if (g_rshift_down) {
             g_chord_fired = true;
-            post_action(VOLLY_HK_SWITCH_LANG);
+            post_action(ROSIE_HK_SWITCH_LANG);
             return 1;
         }
         /* Arm 65 ms disambiguation timer so RShift / , / H / E can upgrade the chord cleanly. */
         g_chord_pending = true;
         if (g_target_hwnd) {
-            SetTimer(g_target_hwnd, VOLLY_HK_CHORD_TIMER_ID, CHORD_GRACE_MS, NULL);
+            SetTimer(g_target_hwnd, ROSIE_HK_CHORD_TIMER_ID, CHORD_GRACE_MS, NULL);
         }
         return 1;
     }
@@ -200,19 +200,19 @@ static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wParam, LPARAM lPar
             if (is_comma && !g_reg_settings && !g_reg_settings_lc) {
                 cancel_pending_chord();
                 g_chord_fired = true;
-                post_action(VOLLY_HK_SETTINGS);
+                post_action(ROSIE_HK_SETTINGS);
                 return 1;
             }
             if (vk == 'H' && !g_reg_history) {
                 cancel_pending_chord();
                 g_chord_fired = true;
-                post_action(VOLLY_HK_HISTORY_PICK);
+                post_action(ROSIE_HK_HISTORY_PICK);
                 return 1;
             }
             if (vk == 'E' && !g_reg_edit) {
                 cancel_pending_chord();
                 g_chord_fired = true;
-                post_action(VOLLY_HK_VOICE_EDIT);
+                post_action(ROSIE_HK_VOICE_EDIT);
                 return 1;
             }
         }
@@ -221,11 +221,11 @@ static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wParam, LPARAM lPar
     /* While actively recording: Enter submits, Esc cancels. */
     if (is_down && atomic_load(&g_recording)) {
         if (vk == VK_RETURN) {
-            post_action(VOLLY_HK_SUBMIT_ENTER);
+            post_action(ROSIE_HK_SUBMIT_ENTER);
             return 1;
         }
         if (vk == VK_ESCAPE) {
-            post_action(VOLLY_HK_CANCEL);
+            post_action(ROSIE_HK_CANCEL);
             return 1;
         }
     }
@@ -233,8 +233,8 @@ static LRESULT CALLBACK low_level_kbd_proc(int nCode, WPARAM wParam, LPARAM lPar
     return CallNextHookEx(g_hook, nCode, wParam, lParam);
 }
 
-bool volly_win_hotkeys_install(HWND target_hwnd, int double_tap_ms) {
-    volly_win_hotkeys_uninstall();
+bool rosie_win_hotkeys_install(HWND target_hwnd, int double_tap_ms) {
+    rosie_win_hotkeys_uninstall();
     g_target_hwnd   = target_hwnd;
     g_double_tap_ms = (double_tap_ms >= 150 && double_tap_ms <= 900) ? double_tap_ms : 420;
     g_rctrl_down = g_ralt_down = g_rshift_down = false;
@@ -261,52 +261,52 @@ bool volly_win_hotkeys_install(HWND target_hwnd, int double_tap_ms) {
     }
 
     g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_kbd_proc, GetModuleHandleW(NULL), 0);
-    volly_win_log(
+    rosie_win_log(
         "hotkeys: installed hook=%d reg(settings_oem=%d settings_local=0x%X:%d history=%d edit=%d)",
         g_hook != NULL, g_reg_settings, g_local_comma_vk, g_reg_settings_lc, g_reg_history, g_reg_edit
     );
     return g_hook != NULL;
 }
 
-bool volly_win_hotkeys_handle_wm_hotkey(WPARAM wp) {
+bool rosie_win_hotkeys_handle_wm_hotkey(WPARAM wp) {
     cancel_pending_chord();
     switch ((int)wp) {
         case HK_REG_SETTINGS_OEM:
         case HK_REG_SETTINGS_LOCAL:
-            post_action(VOLLY_HK_SETTINGS);
+            post_action(ROSIE_HK_SETTINGS);
             return true;
         case HK_REG_HISTORY:
-            post_action(VOLLY_HK_HISTORY_PICK);
+            post_action(ROSIE_HK_HISTORY_PICK);
             return true;
         case HK_REG_VOICE_EDIT:
-            post_action(VOLLY_HK_VOICE_EDIT);
+            post_action(ROSIE_HK_VOICE_EDIT);
             return true;
         default:
             return false;
     }
 }
 
-bool volly_win_hotkeys_on_timer(HWND hwnd, UINT_PTR timer_id) {
-    if (timer_id != VOLLY_HK_CHORD_TIMER_ID) return false;
-    KillTimer(hwnd, VOLLY_HK_CHORD_TIMER_ID);
+bool rosie_win_hotkeys_on_timer(HWND hwnd, UINT_PTR timer_id) {
+    if (timer_id != ROSIE_HK_CHORD_TIMER_ID) return false;
+    KillTimer(hwnd, ROSIE_HK_CHORD_TIMER_ID);
     if (g_chord_pending) {
         g_chord_pending = false;
         g_chord_fired   = true;
-        post_action(VOLLY_HK_TOGGLE_RECORD);
+        post_action(ROSIE_HK_TOGGLE_RECORD);
     }
     return true;
 }
 
-void volly_win_hotkeys_set_recording(bool recording) {
+void rosie_win_hotkeys_set_recording(bool recording) {
     atomic_store(&g_recording, recording);
     if (!recording) g_last_rctrl_ms = 0;
 }
 
-void volly_win_hotkeys_set_suppressed(bool suppressed) {
+void rosie_win_hotkeys_set_suppressed(bool suppressed) {
     atomic_store(&g_suppressed, suppressed);
 }
 
-void volly_win_hotkeys_uninstall(void) {
+void rosie_win_hotkeys_uninstall(void) {
     cancel_pending_chord();
     if (g_target_hwnd) {
         if (g_reg_settings)    UnregisterHotKey(g_target_hwnd, HK_REG_SETTINGS_OEM);

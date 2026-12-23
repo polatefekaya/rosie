@@ -1,10 +1,10 @@
-/* Pure Cairo renderers for volly (unified 3-color glow, M3 shapes, waveform, progress).
+/* Pure Cairo renderers for rosie (unified 3-color glow, M3 shapes, waveform, progress).
  *
  * Notice this module has zero GTK widget dependencies: it draws directly onto a
  * cairo_t given plain state structs, keeping rendering testable and modular.
  */
-#ifndef VOLLY_RENDER_H
-#define VOLLY_RENDER_H
+#ifndef ROSIE_RENDER_H
+#define ROSIE_RENDER_H
 
 #include "config.h"
 #include "theme.h"
@@ -35,7 +35,7 @@ typedef struct {
     bool   edit_mode;      /* distinct warm gold-rose spectrum during Voice Edit */
     const char *active_lang; /* active language code ("en"/"tr") for [language.themes] resolution */
     VoxDisplayMode mode;
-} VollyFrame;
+} RosieFrame;
 
 /* Resolve the active 3-color luminous spectrum for the configured palette (or language theme). */
 void vox_render_resolve_palette(const VoxConfig *cfg, const VoxTheme *theme, VoxRgb out[3]);
@@ -49,7 +49,7 @@ void vox_render_resolve_palette_for_lang(
 /* Paint one unified, continuously flowing 3-color wash anchored to the active screen edge. */
 void vox_render_ambient_glow(
     cairo_t            *cr,
-    const VollyFrame *frame,
+    const RosieFrame *frame,
     const VoxConfig    *cfg,
     const VoxTheme     *theme
 );
@@ -95,4 +95,4 @@ void vox_render_wavy_progress(
     const VoxTheme *theme
 );
 
-#endif /* VOLLY_RENDER_H */
+#endif /* ROSIE_RENDER_H */

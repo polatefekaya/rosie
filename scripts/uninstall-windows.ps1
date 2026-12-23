@@ -1,17 +1,17 @@
-﻿# Clean Uninstaller for Volly on Windows 10/11
+﻿# Clean Uninstaller for Rosie on Windows 10/11
 #
-# Stops any running Volly instance and removes:
-#   - Binaries & Vulkan/llama.cpp/mtmd DLLs (%LOCALAPPDATA%\Volly)
-#   - Downloaded Gemma 4 GGUF & Audio mmproj models (%LOCALAPPDATA%\Volly\models)
-#   - Persistent & session dictation history (history.jsonl in %LOCALAPPDATA%\Volly and %TEMP%)
-#   - Configuration (%APPDATA%\volly\config.toml)
+# Stops any running Rosie instance and removes:
+#   - Binaries & Vulkan/llama.cpp/mtmd DLLs (%LOCALAPPDATA%\Rosie)
+#   - Downloaded Gemma 4 GGUF & Audio mmproj models (%LOCALAPPDATA%\Rosie\models)
+#   - Persistent & session dictation history (history.jsonl in %LOCALAPPDATA%\Rosie and %TEMP%)
+#   - Configuration (%APPDATA%\rosie\config.toml)
 #   - Start Menu & Startup shortcuts
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\uninstall.ps1               # full wipe (prompts to confirm)
 #   powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -Force        # full wipe without prompt
 #   powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepModels   # keep downloaded ~4-6.5 GB GGUF models
-#   powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepConfig   # keep %APPDATA%\volly\config.toml
+#   powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepConfig   # keep %APPDATA%\rosie\config.toml
 param(
     [switch]$KeepModels,
     [switch]$KeepConfig,
@@ -20,12 +20,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$InstallDir = Join-Path $env:LOCALAPPDATA "Volly"
+$InstallDir = Join-Path $env:LOCALAPPDATA "Rosie"
 $ModelsDir  = Join-Path $InstallDir "models"
-$ConfigDir  = Join-Path $env:APPDATA "volly"
-$StartLink  = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Volly.lnk"
-$StartUnin  = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Uninstall Volly.lnk"
-$AutoLink   = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\Volly.lnk"
+$ConfigDir  = Join-Path $env:APPDATA "rosie"
+$StartLink  = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Rosie.lnk"
+$StartUnin  = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Uninstall Rosie.lnk"
+$AutoLink   = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\Rosie.lnk"
 $TempHist   = Join-Path $env:TEMP "history.jsonl"
 
 function Get-DirBytes([string]$Path) {
@@ -44,7 +44,7 @@ function Format-Size([int64]$Bytes) {
 }
 
 Write-Host "`n============================================" -ForegroundColor Cyan
-Write-Host "  Volly for Windows — Clean Uninstaller" -ForegroundColor Cyan
+Write-Host "  Rosie for Windows — Clean Uninstaller" -ForegroundColor Cyan
 Write-Host "============================================`n" -ForegroundColor Cyan
 
 $installBytes = Get-DirBytes $InstallDir
@@ -71,7 +71,7 @@ Write-Host "  - Shortcuts & Temp  : Start Menu, Startup, %TEMP%\history.jsonl"
 Write-Host "  - Estimated space   : ~$(Format-Size $reclaimBytes)`n"
 
 if (-not $Force) {
-    $ans = Read-Host "Proceed with complete Volly removal? [y/N]"
+    $ans = Read-Host "Proceed with complete Rosie removal? [y/N]"
     if ($ans -notin @("y", "Y", "yes", "YES")) {
         Write-Host "Uninstall cancelled." -ForegroundColor Yellow
         exit 0
@@ -86,13 +86,13 @@ try {
     }
 } catch {}
 
-# 1. Stop any running volly.exe processes so binaries & DLLs are unlocked
-$procs = Get-Process -Name "volly" -ErrorAction SilentlyContinue
+# 1. Stop any running rosie.exe processes so binaries & DLLs are unlocked
+$procs = Get-Process -Name "rosie" -ErrorAction SilentlyContinue
 if ($procs) {
-    Write-Host "Stopping running Volly process(es)..." -ForegroundColor Yellow
+    Write-Host "Stopping running Rosie process(es)..." -ForegroundColor Yellow
     $procs | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 450
-    Write-Host "[OK] Stopped Volly" -ForegroundColor Green
+    Write-Host "[OK] Stopped Rosie" -ForegroundColor Green
 }
 
 # 2. Remove Start Menu & Startup shortcuts
@@ -103,22 +103,22 @@ foreach ($lnk in @($StartLink, $StartUnin, $AutoLink)) {
     }
 }
 
-# 3. Remove %APPDATA%\volly config directory (unless -KeepConfig)
+# 3. Remove %APPDATA%\rosie config directory (unless -KeepConfig)
 if (-not $KeepConfig -and (Test-Path $ConfigDir)) {
     Remove-Item -Path $ConfigDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "[OK] Removed config: $ConfigDir" -ForegroundColor Green
 }
 
-# 4. Remove temporary runtime history & any leftover volly temp files
+# 4. Remove temporary runtime history & any leftover rosie temp files
 if (Test-Path $TempHist) {
     Remove-Item -Path $TempHist -Force -ErrorAction SilentlyContinue
     Write-Host "[OK] Removed temp history: $TempHist" -ForegroundColor Green
 }
-Get-ChildItem -Path $env:TEMP -Filter "volly*" -ErrorAction SilentlyContinue | ForEach-Object {
+Get-ChildItem -Path $env:TEMP -Filter "rosie*" -ErrorAction SilentlyContinue | ForEach-Object {
     Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 5. Remove %LOCALAPPDATA%\Volly (app, Vulkan/llama/mtmd DLLs, history, and models unless -KeepModels)
+# 5. Remove %LOCALAPPDATA%\Rosie (app, Vulkan/llama/mtmd DLLs, history, and models unless -KeepModels)
 if (Test-Path $InstallDir) {
     if ($KeepModels) {
         Get-ChildItem -Path $InstallDir -Force -ErrorAction SilentlyContinue | Where-Object {
@@ -126,7 +126,7 @@ if (Test-Path $InstallDir) {
         } | ForEach-Object {
             Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
         }
-        Write-Host "[OK] Removed Volly app & DLLs (kept $ModelsDir)" -ForegroundColor Green
+        Write-Host "[OK] Removed Rosie app & DLLs (kept $ModelsDir)" -ForegroundColor Green
     } else {
         try {
             Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction Stop
@@ -139,4 +139,4 @@ if (Test-Path $InstallDir) {
     }
 }
 
-Write-Host "`nVolly has been completely removed from Windows (reclaimed ~$(Format-Size $reclaimBytes)).`n" -ForegroundColor Cyan
+Write-Host "`nRosie has been completely removed from Windows (reclaimed ~$(Format-Size $reclaimBytes)).`n" -ForegroundColor Cyan

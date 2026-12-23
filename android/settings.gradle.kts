@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "VollyAndroid"
+rootProject.name = "RosieAndroid"
 include(":app")

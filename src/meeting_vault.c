@@ -1,0 +1,957 @@
+/* Unified Rosie Meeting Vault — built directly on the shared `ui_pill` + `rosie_dock`
+ * component used by Quick Settings (`settings.c`) and Meeting Hub (`meeting_hud.c`).
+ *
+ * ZERO separate visual design:
+ *   - Identical 1440x440 Vulkan 144 Hz GPU-upscaled 3-color ambient glow (`vox_dock_snapshot_glow`)
+ *   - Identical 46px frosted smoked-obsidian pill (`vox_dock_build_pill_css`, `rosie-hud` blur)
+ *   - Identical macOS Dock magnification + clipped in-place bottom glow (`vox_dock_draw_rail`)
+ *   - Floating open-space Depth-of-Field meeting wheel + floating open-space reader above the pill
+ */
+#include "meeting_vault.h"
+
+#include "core/rosie_base.h"
+#include "core/rosie_dock.h"
+#include "core/rosie_meeting.h"
+#include "core/rosie_meeting_ui.h"
+#include "core/rosie_synth.h"
+#include "meeting.h"
+#include "physics.h"
+#include "render.h"
+#include "theme.h"
+#include "ui_pill.h"
+
+#include <cairo.h>
+#include <gtk/gtk.h>
+#include <gtk4-layer-shell.h>
+#include <math.h>
+#include <pango/pangocairo.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define VAULT_SEARCH_W 480.0
+#define VAULT_ASK_W    520.0
+
+typedef struct _VaultGlowCanvas {
+    GtkWidget          parent_instance;
+    struct VaultState *vs;
+} VaultGlowCanvas;
+
+typedef struct _VaultGlowCanvasClass {
+    GtkWidgetClass parent_class;
+} VaultGlowCanvasClass;
+
+G_DEFINE_TYPE(VaultGlowCanvas, vault_glow_canvas, GTK_TYPE_WIDGET)
+
+typedef struct VaultState {
+    const VoxConfig *cfg;
+    VoxTheme         theme;
+    VoxDockRenderer *dock_r;
+    RosieDockState   dock;
+    RosieDockLayout  last_layout;
+    RosieVaultUi     ui;
+
+    char            *vault_dir;
+    RosieVec         all_recs;
+    RosieVec         filtered;
+    int              wheel_idx;
+
+    char            *summary_txt;
+    char            *transcript_txt;
+    char            *qa_answer;
+    char            *status_msg;
+    double           scroll_y;
+    double           scroll_target;
+    VoxSpring        wheel_spring;
+
+    GMutex           mu;
+    bool             busy;
+    char            *pending_answer;
+    char            *pending_status;
+    bool             need_reload;
+
+    GtkApplication  *app;
+    GtkWidget       *win;
+    GtkWidget       *overlay;
+    GtkWidget       *bg_area;
+    GtkWidget       *wrapper;
+    GtkWidget       *pill_box;
+    GtkWidget       *pill_area;
+    GtkWidget       *entry;
+    GtkCssProvider  *css_provider;
+
+    int              last_pill_w;
+    int              last_edge_margin;
+    guint            tick_id;
+    int64_t          last_tick_us;
+
+    VoxVaultResult   result;
+    char            *copied_text;
+} VaultState;
+
+static void free_record_ptr(void *p) {
+    RosieMeetingRecord *r = (RosieMeetingRecord *)p;
+    if (!r) return;
+    rosie_meeting_record_clear(r);
+    free(r);
+}
+
+static void vault_play_sfx(const VaultState *v, RosieSfxKind kind) {
+    if (v && v->cfg && v->cfg->audio_sound_effects) {
+        rosie_synth_play(kind, v->cfg->audio_sound_volume);
+    }
+}
+
+static const RosieMeetingRecord *vault_selected_rec(const VaultState *v) {
+    if (!v || v->filtered.len == 0) return NULL;
+    int idx = CLAMP(v->wheel_idx, 0, (int)v->filtered.len - 1);
+    return (const RosieMeetingRecord *)v->filtered.items[idx];
+}
+
+static void vault_filter_list(VaultState *v, const char *query) {
+    v->filtered.len = 0;
+    for (size_t i = 0; i < v->all_recs.len; i++) {
+        RosieMeetingRecord *r = (RosieMeetingRecord *)v->all_recs.items[i];
+        if (!query || !*query || rosie_meeting_matches_query(r, query)) {
+            rosie_vec_push(&v->filtered, r);
+        }
+    }
+    if (v->wheel_idx >= (int)v->filtered.len) {
+        v->wheel_idx = (v->filtered.len > 0) ? (int)v->filtered.len - 1 : 0;
+    }
+}
+
+static void vault_reload_list(VaultState *v, const char *query) {
+    rosie_vec_clear(&v->all_recs);
+    rosie_vec_init(&v->all_recs, free_record_ptr);
+    rosie_meeting_vault_list(v->vault_dir, &v->all_recs);
+    vault_filter_list(v, query);
+}
+
+static void vault_load_detail(VaultState *v) {
+    g_clear_pointer(&v->summary_txt, g_free);
+    g_clear_pointer(&v->transcript_txt, g_free);
+    g_clear_pointer(&v->qa_answer, g_free);
+    v->scroll_y = 0.0;
+    v->scroll_target = 0.0;
+
+    const RosieMeetingRecord *r = vault_selected_rec(v);
+    if (!r) return;
+
+    RosieStr sum;
+    rosie_str_init(&sum, 512);
+    if (r->summary_md && r->summary_md[0]) rosie_str_append(&sum, r->summary_md);
+    if (r->action_items_md && r->action_items_md[0]) {
+        if (sum.len > 0) rosie_str_append(&sum, "\n\nAction Items\n");
+        rosie_str_append(&sum, r->action_items_md);
+    }
+    if (sum.len > 0) v->summary_txt = g_strdup(sum.data);
+    rosie_str_clear(&sum);
+
+    RosieStr tr;
+    rosie_str_init(&tr, 1024);
+    for (size_t i = 0; i < r->segments.len; i++) {
+        const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+        char ts[24];
+        rosie_meeting_fmt_time(seg->offset_ms, ts, sizeof(ts));
+        rosie_str_append_fmt(&tr, "[%s] %s: %s\n",
+                             ts,
+                             seg->speaker ? seg->speaker : "Speaker",
+                             seg->text ? seg->text : "");
+    }
+    if (tr.len > 0) v->transcript_txt = g_strdup(tr.data);
+    rosie_str_clear(&tr);
+}
+
+static void vault_sync_pill_widgets(VaultState *v) {
+    bool use_entry = (v->ui.mode == ROSIE_VUI_WHEEL || v->ui.mode == ROSIE_VUI_ASK);
+    gtk_widget_set_visible(v->entry,     use_entry);
+    gtk_widget_set_visible(v->pill_area, !use_entry);
+
+    if (v->ui.mode == ROSIE_VUI_WHEEL) {
+        gtk_entry_set_placeholder_text(GTK_ENTRY(v->entry), "Search meetings...");
+        gtk_widget_grab_focus(v->entry);
+        rosie_dock_set_items(&v->dock, 0, 0);
+    } else if (v->ui.mode == ROSIE_VUI_ASK) {
+        gtk_editable_set_text(GTK_EDITABLE(v->entry), "");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(v->entry), "Ask anything about this meeting...");
+        gtk_widget_grab_focus(v->entry);
+        rosie_dock_set_items(&v->dock, 0, 0);
+    } else if (v->ui.mode == ROSIE_VUI_INSPECT) {
+        rosie_dock_set_items(&v->dock, rosie_vault_ui_dock_count(&v->ui), v->ui.action_idx);
+    } else if (v->ui.mode == ROSIE_VUI_TEMPLATE) {
+        rosie_dock_set_items(&v->dock, (int)rosie_meeting_builtin_template_count(), v->ui.template_idx);
+    }
+}
+
+static double vault_target_pill_width(VaultState *v) {
+    if (v->ui.mode == ROSIE_VUI_WHEEL) return VAULT_SEARCH_W;
+    if (v->ui.mode == ROSIE_VUI_ASK)   return VAULT_ASK_W;
+    if (v->ui.mode == ROSIE_VUI_INSPECT) {
+        const char *labels[ROSIE_DOCK_MAX_ITEMS];
+        int n = rosie_vault_ui_dock_count(&v->ui);
+        for (int i = 0; i < n && i < ROSIE_DOCK_MAX_ITEMS; i++) {
+            labels[i] = rosie_vault_ui_dock_label(&v->ui, i);
+        }
+        return vox_dock_measure_ideal_width(v->dock_r, labels, n, 640.0, 820.0);
+    }
+    if (v->ui.mode == ROSIE_VUI_TEMPLATE) {
+        const char *labels[ROSIE_DOCK_MAX_ITEMS];
+        int n = (int)rosie_meeting_builtin_template_count();
+        if (n > ROSIE_DOCK_MAX_ITEMS) n = ROSIE_DOCK_MAX_ITEMS;
+        for (int i = 0; i < n; i++) {
+            labels[i] = rosie_meeting_builtin_template_label((size_t)i);
+        }
+        return vox_dock_measure_ideal_width(v->dock_r, labels, n, 480.0, 680.0);
+    }
+    return VAULT_SEARCH_W;
+}
+
+static void vault_begin_close(VaultState *v, VoxVaultResult res) {
+    if (!v || v->dock.closing) return;
+    v->result = res;
+    if (res == VOX_VAULT_CLOSED) vault_play_sfx(v, ROSIE_SFX_HIDE);
+    rosie_dock_close(&v->dock);
+}
+
+typedef struct {
+    VaultState *v;
+    int         kind; /* 0 = Ask, 1 = Re-summarize, 2 = Import file */
+    char       *arg;
+    char       *rec_id;
+} VaultJob;
+
+static gpointer vault_worker_fn(gpointer data) {
+    VaultJob *j = (VaultJob *)data;
+    VaultState *v = j->v;
+
+    if (j->kind == 0) {
+        RosieMeetingRecord rec;
+        rosie_meeting_record_init(&rec);
+        char *ans = NULL;
+        if (j->rec_id && rosie_meeting_load(v->vault_dir, j->rec_id, &rec)) {
+            ans = vox_meeting_vault_ask(v->cfg, &rec, j->arg);
+        }
+        rosie_meeting_record_clear(&rec);
+        g_mutex_lock(&v->mu);
+        g_free(v->pending_answer);
+        v->pending_answer = g_strdup(ans ? ans : "No answer from local Gemma 4.");
+        v->busy = false;
+        g_mutex_unlock(&v->mu);
+        free(ans);
+    } else if (j->kind == 1) {
+        RosieMeetingRecord rec;
+        rosie_meeting_record_init(&rec);
+        bool ok = false;
+        if (j->rec_id && rosie_meeting_load(v->vault_dir, j->rec_id, &rec)) {
+            ok = vox_meeting_vault_resummarize(v->cfg, v->vault_dir, &rec, j->arg);
+        }
+        rosie_meeting_record_clear(&rec);
+        g_mutex_lock(&v->mu);
+        g_free(v->pending_status);
+        v->pending_status = g_strdup(ok ? "Summary updated" : "Summary failed");
+        v->need_reload = true;
+        v->busy = false;
+        g_mutex_unlock(&v->mu);
+    } else if (j->kind == 2) {
+        int rc = vox_meeting_transcribe_file(v->cfg, j->arg, NULL);
+        g_mutex_lock(&v->mu);
+        g_free(v->pending_status);
+        v->pending_status = g_strdup(rc == 0 ? "File imported to Vault" : "Import failed");
+        v->need_reload = true;
+        v->busy = false;
+        g_mutex_unlock(&v->mu);
+    }
+
+    g_free(j->arg);
+    g_free(j->rec_id);
+    g_free(j);
+    return NULL;
+}
+
+static void on_import_picked(GObject *src, GAsyncResult *res, gpointer ud) {
+    VaultState *v = (VaultState *)ud;
+    g_autoptr(GError) err = NULL;
+    g_autoptr(GFile) file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, &err);
+    if (!file) return;
+    g_autofree char *path = g_file_get_path(file);
+    if (!path || !*path) return;
+
+    g_mutex_lock(&v->mu);
+    if (v->busy) { g_mutex_unlock(&v->mu); return; }
+    v->busy = true;
+    g_free(v->status_msg);
+    v->status_msg = g_strdup("Transcribing file...");
+    g_mutex_unlock(&v->mu);
+
+    VaultJob *j = g_new0(VaultJob, 1);
+    j->v = v;
+    j->kind = 2;
+    j->arg = g_strdup(path);
+    g_thread_unref(g_thread_new("rosie-vault-import", vault_worker_fn, j));
+}
+
+static void vault_execute_dock_action(VaultState *v, int idx) {
+    const RosieMeetingRecord *r = vault_selected_rec(v);
+    if (!r && idx != ROSIE_VACT_IMPORT_FILE) return;
+
+    switch (idx) {
+        case ROSIE_VACT_COPY_SUMMARY: {
+            const char *src = v->summary_txt ? v->summary_txt : (v->transcript_txt ? v->transcript_txt : "");
+            if (*src) {
+                g_free(v->copied_text);
+                v->copied_text = g_strdup(src);
+                vault_play_sfx(v, ROSIE_SFX_SENT);
+                vault_begin_close(v, VOX_VAULT_COPIED);
+            }
+            break;
+        }
+        case ROSIE_VACT_COPY_ACTIONS: {
+            const char *src = (r->action_items_md && r->action_items_md[0]) ? r->action_items_md : (v->summary_txt ? v->summary_txt : "");
+            if (*src) {
+                g_free(v->copied_text);
+                v->copied_text = g_strdup(src);
+                vault_play_sfx(v, ROSIE_SFX_SENT);
+                vault_begin_close(v, VOX_VAULT_COPIED);
+            }
+            break;
+        }
+        case ROSIE_VACT_ASK:
+            v->ui.mode = ROSIE_VUI_ASK;
+            vault_play_sfx(v, ROSIE_SFX_START);
+            vault_sync_pill_widgets(v);
+            break;
+        case ROSIE_VACT_TEMPLATE:
+            v->ui.mode = ROSIE_VUI_TEMPLATE;
+            v->ui.template_idx = 0;
+            if (r->template_name) {
+                for (size_t i = 0; i < rosie_meeting_builtin_template_count(); i++) {
+                    if (rosie_str_ieq(rosie_meeting_builtin_template_name(i), r->template_name)) {
+                        v->ui.template_idx = (int)i;
+                        break;
+                    }
+                }
+            }
+            vault_play_sfx(v, ROSIE_SFX_PAUSE);
+            vault_sync_pill_widgets(v);
+            break;
+        case ROSIE_VACT_TOGGLE_TRANSCRIPT:
+            v->ui.show_transcript = !v->ui.show_transcript;
+            v->scroll_y = 0.0;
+            v->scroll_target = 0.0;
+            vault_play_sfx(v, ROSIE_SFX_PAUSE);
+            break;
+        case ROSIE_VACT_PLAY_AUDIO:
+            if (vox_meeting_vault_play_slice(v->vault_dir, r, 0, 15000)) {
+                vault_play_sfx(v, ROSIE_SFX_START);
+            } else {
+                g_free(v->status_msg);
+                v->status_msg = g_strdup("Text-only meeting (no audio file)");
+            }
+            break;
+        case ROSIE_VACT_OPEN_MD: {
+            char *mp = rosie_meeting_md_path(v->vault_dir, r->id);
+            if (mp && rosie_fs_exists(mp)) {
+                g_autofree char *cmd = g_strdup_printf("xdg-open '%s'", mp);
+                g_spawn_command_line_async(cmd, NULL);
+                vault_play_sfx(v, ROSIE_SFX_START);
+            }
+            free(mp);
+            break;
+        }
+        case ROSIE_VACT_IMPORT_FILE: {
+            GtkFileDialog *dlg = gtk_file_dialog_new();
+            gtk_file_dialog_set_title(dlg, "Rosie — Import Audio or Video to Vault");
+            gtk_file_dialog_open(dlg, GTK_WINDOW(v->win), NULL, on_import_picked, v);
+            g_object_unref(dlg);
+            break;
+        }
+        case ROSIE_VACT_DELETE:
+            if (r->id) {
+                rosie_meeting_delete(v->vault_dir, r->id);
+                vault_play_sfx(v, ROSIE_SFX_CANCEL);
+                v->ui.mode = ROSIE_VUI_WHEEL;
+                vault_reload_list(v, "");
+                vault_sync_pill_widgets(v);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static void draw_vault_floating_layer(
+    VaultState *v,
+    cairo_t    *cr,
+    int         w,
+    int         h,
+    double      pill_cx,
+    double      pill_cy,
+    double      pill_h,
+    double      ep
+) {
+    (void)h;
+    if (ep <= 0.01 || !v->cfg) return;
+
+    VoxRgb cols[3];
+    vox_render_resolve_palette_for_lang(v->cfg, &v->theme, v->cfg->primary_language, cols);
+    VoxRgb ac = {
+        CLAMP(cols[2].r * 0.72 + 0.28, 0.0, 1.0),
+        CLAMP(cols[2].g * 0.72 + 0.28, 0.0, 1.0),
+        CLAMP(cols[2].b * 0.72 + 0.28, 0.0, 1.0),
+    };
+    bool above = vox_dock_places_above(v->cfg->position);
+    double dir      = above ? -1.0 : 1.0;
+    double opt_cx   = CLAMP(pill_cx, 280.0, (double)w - 280.0);
+    double anchor_y = pill_cy + dir * 56.0;
+
+    /* Verbatim `settings.c` 4-stop readability mist (<= 0.66 alpha -> Hyprland blurs ONLY pill!) */
+    vox_dock_paint_soft_mist(v->dock_r, cr, opt_cx, pill_cy + dir * 124.0, 520.0, 130.0, 0.92 * ep);
+
+    if (v->ui.mode == ROSIE_VUI_WHEEL) {
+        if (v->filtered.len == 0) {
+            vox_dock_draw_text_smooth(v->dock_r, cr, "No meetings yet", opt_cx, anchor_y + dir * 24.0, 0,
+                                      14, 500, 1.0, 0.86, 0.90, 0.96, 0.65 * ep, true, false);
+            return;
+        }
+        double center_y = anchor_y + dir * 92.0;
+        double sel_pos  = v->wheel_spring.value;
+        bool wheel_mov  = fabs(v->wheel_spring.velocity) > 0.02;
+        int n = (int)v->filtered.len;
+        for (int i = 0; i < n; i++) {
+            double delta = (double)i - sel_pos;
+            if (fabs(delta) > 3.2) continue;
+            const RosieMeetingRecord *r = (const RosieMeetingRecord *)v->filtered.items[i];
+            double ad = fabs(delta);
+            double focus_w  = exp(-ad * ad * 2.0);
+            double blur_mix = CLAMP((ad - 0.65) / 1.15, 0.0, 1.0);
+            double a  = exp(-ad * 0.48) * ep;
+            double sc = 0.86 + 0.16 * focus_w;
+            double y  = center_y + delta * 36.0;
+
+            char dur[24], line[220];
+            rosie_meeting_fmt_time(r->duration_ms, dur, sizeof(dur));
+            snprintf(line, sizeof(line), "%s   ·   %s",
+                     r->title ? r->title : r->id, dur);
+
+            if (focus_w > 0.35) {
+                vox_dock_paint_soft_aura(v->dock_r, cr, opt_cx, y, 120.0, 22.0, ac, ep * focus_w * 0.72);
+            }
+            vox_dock_draw_text_dof(v->dock_r, cr, line, opt_cx, y, 0, 14, 600, sc, blur_mix,
+                                   0.90 + 0.09 * focus_w, 0.93 + 0.06 * focus_w, 0.97 + 0.03 * focus_w,
+                                   a, true, wheel_mov);
+        }
+        if (v->status_msg && v->status_msg[0]) {
+            vox_dock_draw_text_smooth(v->dock_r, cr, v->status_msg, opt_cx, anchor_y, 0, 11, 600, 1.0,
+                                      ac.r, ac.g, ac.b, 0.88 * ep, true, false);
+        }
+        return;
+    }
+
+    const RosieMeetingRecord *r = vault_selected_rec(v);
+    if (!r) return;
+
+    double box_w = fmin((double)w - 140.0, 820.0);
+    double box_h = 260.0;
+    double box_x = opt_cx - box_w * 0.5;
+    double box_y = above ? fmax(16.0, pill_cy - pill_h * 0.5 - 24.0 - box_h)
+                         : (pill_cy + pill_h * 0.5 + 24.0);
+
+    char dur[24], hdr[220];
+    rosie_meeting_fmt_time(r->duration_ms, dur, sizeof(dur));
+    snprintf(hdr, sizeof(hdr), "%s  ·  %s  ·  %s",
+             r->title ? r->title : r->id,
+             dur,
+             v->qa_answer ? "Ask Rosie" : (v->ui.show_transcript ? "Transcript" : "Summary"));
+    vox_dock_draw_text_smooth(v->dock_r, cr, hdr, opt_cx, box_y + 12.0, 0, 13, 600, 1.0,
+                              ac.r, ac.g, ac.b, 0.96 * ep, true, false);
+
+    const char *body = v->qa_answer
+        ? v->qa_answer
+        : (v->ui.show_transcript
+            ? (v->transcript_txt ? v->transcript_txt : "No transcript saved.")
+            : (v->summary_txt ? v->summary_txt : (v->transcript_txt ? v->transcript_txt : "Empty meeting.")));
+
+    cairo_save(cr);
+    cairo_rectangle(cr, box_x, box_y + 28.0, box_w, box_h - 32.0);
+    cairo_clip(cr);
+
+    PangoLayout *pl = pango_cairo_create_layout(cr);
+    PangoFontDescription *fd = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans");
+    pango_font_description_set_size(fd, 11 * PANGO_SCALE);
+    pango_layout_set_font_description(pl, fd);
+    pango_layout_set_width(pl, (int)(box_w * PANGO_SCALE));
+    pango_layout_set_wrap(pl, PANGO_WRAP_WORD_CHAR);
+    pango_layout_set_line_spacing(pl, 1.25f);
+    pango_layout_set_text(pl, body, -1);
+
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.68 * ep);
+    cairo_move_to(cr, box_x, box_y + 30.0 - v->scroll_y + 1.4);
+    pango_cairo_show_layout(cr, pl);
+
+    cairo_set_source_rgba(cr, 0.96, 0.97, 1.0, 0.94 * ep);
+    cairo_move_to(cr, box_x, box_y + 30.0 - v->scroll_y);
+    pango_cairo_show_layout(cr, pl);
+
+    pango_font_description_free(fd);
+    g_object_unref(pl);
+    cairo_restore(cr);
+
+    if (v->status_msg && v->status_msg[0]) {
+        vox_dock_draw_text_smooth(v->dock_r, cr, v->status_msg, opt_cx, box_y + box_h + 6.0, 0, 11, 600, 1.0,
+                                  ac.r, ac.g, ac.b, 0.88 * ep, true, false);
+    }
+}
+
+static void vault_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
+    VaultGlowCanvas *self = (VaultGlowCanvas *)widget;
+    VaultState *v = self->vs;
+    if (!v || !v->dock_r || !v->cfg) return;
+
+    int w = gtk_widget_get_width(widget);
+    int h = gtk_widget_get_height(widget);
+    if (w <= 4 || h <= 4) return;
+    double ep = CLAMP(v->dock.enter_spring.value, 0.0, 1.0);
+    if (ep <= 0.005) return;
+
+    graphene_rect_t pb;
+    bool above = vox_dock_places_above(v->cfg->position);
+    double pill_cx = (double)w * 0.5;
+    double pill_cy = above ? ((double)h - (double)v->cfg->edge_margin_px - VOX_DOCK_PILL_H * 0.5)
+                           : ((double)v->cfg->edge_margin_px + VOX_DOCK_PILL_H * 0.5);
+    double pill_w  = v->dock.pill_w_spring.value;
+    double pill_h  = (double)VOX_DOCK_PILL_H;
+    if (gtk_widget_compute_bounds(v->pill_box, widget, &pb)) {
+        pill_cx = pb.origin.x + pb.size.width  * 0.5;
+        pill_cy = pb.origin.y + pb.size.height * 0.5;
+        pill_w  = pb.size.width;
+        pill_h  = pb.size.height;
+    }
+
+    vox_dock_snapshot_glow(
+        v->dock_r, snap, w, h, pill_cx, pill_cy, pill_w, pill_h,
+        v->cfg, &v->theme, v->cfg->primary_language, ep, 0.22, v->dock.anim_time
+    );
+
+    graphene_rect_t full = GRAPHENE_RECT_INIT(0.0f, 0.0f, (float)w, (float)h);
+    cairo_t *cr = gtk_snapshot_append_cairo(snap, &full);
+    draw_vault_floating_layer(v, cr, w, h, pill_cx, pill_cy, pill_h, ep);
+    cairo_destroy(cr);
+}
+
+static void vault_glow_canvas_class_init(VaultGlowCanvasClass *klass) {
+    GTK_WIDGET_CLASS(klass)->snapshot = vault_glow_canvas_snapshot;
+}
+
+static void vault_glow_canvas_init(VaultGlowCanvas *self) {
+    self->vs = NULL;
+    gtk_widget_set_can_target(GTK_WIDGET(self), FALSE);
+}
+
+static GtkWidget *vault_glow_canvas_new(VaultState *vs) {
+    VaultGlowCanvas *c = (VaultGlowCanvas *)g_object_new(vault_glow_canvas_get_type(), NULL);
+    c->vs = vs;
+    return GTK_WIDGET(c);
+}
+
+static void on_draw_vault_pill(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer ud) {
+    (void)area;
+    VaultState *v = (VaultState *)ud;
+    if (!v || !v->dock_r || !v->cfg || width <= 4 || height <= 4) return;
+    double ep = CLAMP(v->dock.enter_spring.value, 0.0, 1.0);
+    if (ep <= 0.01) return;
+
+    VoxRgb cols[3];
+    vox_render_resolve_palette_for_lang(v->cfg, &v->theme, v->cfg->primary_language, cols);
+
+    if (v->ui.mode == ROSIE_VUI_INSPECT) {
+        const char *labels[ROSIE_DOCK_MAX_ITEMS];
+        int n = rosie_vault_ui_dock_count(&v->ui);
+        for (int i = 0; i < n && i < ROSIE_DOCK_MAX_ITEMS; i++) {
+            labels[i] = rosie_vault_ui_dock_label(&v->ui, i);
+        }
+        vox_dock_draw_rail(v->dock_r, cr, width, height, &v->dock, labels, n, cols, ep, 1.0, &v->last_layout);
+    } else if (v->ui.mode == ROSIE_VUI_TEMPLATE) {
+        const char *labels[ROSIE_DOCK_MAX_ITEMS];
+        int n = (int)rosie_meeting_builtin_template_count();
+        if (n > ROSIE_DOCK_MAX_ITEMS) n = ROSIE_DOCK_MAX_ITEMS;
+        for (int i = 0; i < n; i++) {
+            labels[i] = rosie_meeting_builtin_template_label((size_t)i);
+        }
+        vox_dock_draw_rail(v->dock_r, cr, width, height, &v->dock, labels, n, cols, ep, 1.0, &v->last_layout);
+    }
+}
+
+static void on_entry_changed(GtkEditable *ed, gpointer ud) {
+    VaultState *v = (VaultState *)ud;
+    if (!v || v->ui.mode != ROSIE_VUI_WHEEL) return;
+    vault_filter_list(v, gtk_editable_get_text(ed));
+}
+
+static void on_entry_activate(GtkEntry *entry, gpointer ud) {
+    VaultState *v = (VaultState *)ud;
+    if (!v) return;
+    if (v->ui.mode == ROSIE_VUI_WHEEL) {
+        if (v->filtered.len > 0) {
+            v->ui.mode = ROSIE_VUI_INSPECT;
+            v->ui.action_idx = 0;
+            v->ui.show_transcript = false;
+            vault_load_detail(v);
+            vault_play_sfx(v, ROSIE_SFX_START);
+            vault_sync_pill_widgets(v);
+        }
+    } else if (v->ui.mode == ROSIE_VUI_ASK) {
+        const char *q = gtk_editable_get_text(GTK_EDITABLE(entry));
+        const RosieMeetingRecord *r = vault_selected_rec(v);
+        if (q && *q && r && r->id) {
+            g_mutex_lock(&v->mu);
+            if (!v->busy) {
+                v->busy = true;
+                g_free(v->status_msg);
+                v->status_msg = g_strdup("Thinking...");
+                VaultJob *j = g_new0(VaultJob, 1);
+                j->v = v;
+                j->kind = 0;
+                j->arg = g_strdup(q);
+                j->rec_id = g_strdup(r->id);
+                g_thread_unref(g_thread_new("rosie-vault-ask", vault_worker_fn, j));
+            }
+            g_mutex_unlock(&v->mu);
+        }
+        v->ui.mode = ROSIE_VUI_INSPECT;
+        vault_sync_pill_widgets(v);
+    }
+}
+
+static gboolean on_key_pressed(
+    GtkEventControllerKey *ctrl,
+    guint                  keyval,
+    guint                  keycode,
+    GdkModifierType        state,
+    gpointer               ud
+) {
+    (void)ctrl; (void)keycode; (void)state;
+    VaultState *v = (VaultState *)ud;
+    if (!v) return FALSE;
+
+    if (keyval == GDK_KEY_Escape) {
+        if (v->qa_answer) {
+            g_clear_pointer(&v->qa_answer, g_free);
+            vault_play_sfx(v, ROSIE_SFX_HIDE);
+            return TRUE;
+        }
+        if (v->ui.mode == ROSIE_VUI_ASK || v->ui.mode == ROSIE_VUI_TEMPLATE) {
+            v->ui.mode = ROSIE_VUI_INSPECT;
+            vault_play_sfx(v, ROSIE_SFX_HIDE);
+            vault_sync_pill_widgets(v);
+            return TRUE;
+        }
+        if (v->ui.mode == ROSIE_VUI_INSPECT) {
+            v->ui.mode = ROSIE_VUI_WHEEL;
+            vault_play_sfx(v, ROSIE_SFX_HIDE);
+            vault_sync_pill_widgets(v);
+            return TRUE;
+        }
+        vault_begin_close(v, VOX_VAULT_CLOSED);
+        return TRUE;
+    }
+
+    if (v->ui.mode == ROSIE_VUI_WHEEL) {
+        if (keyval == GDK_KEY_Tab) {
+            vault_play_sfx(v, ROSIE_SFX_PAUSE);
+            vault_begin_close(v, VOX_VAULT_SWITCH_DICTATIONS);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Up && v->filtered.len > 0) {
+            v->wheel_idx = (v->wheel_idx - 1 + (int)v->filtered.len) % (int)v->filtered.len;
+            vault_play_sfx(v, ROSIE_SFX_PAUSE);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Down && v->filtered.len > 0) {
+            v->wheel_idx = (v->wheel_idx + 1) % (int)v->filtered.len;
+            vault_play_sfx(v, ROSIE_SFX_PAUSE);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    if (v->ui.mode == ROSIE_VUI_ASK) return FALSE;
+
+    if (v->ui.mode == ROSIE_VUI_INSPECT) {
+        int n = rosie_vault_ui_dock_count(&v->ui);
+        if (keyval == GDK_KEY_Left || keyval == GDK_KEY_h) {
+            rosie_vault_ui_dock_step(&v->ui, -1);
+            rosie_dock_set_items(&v->dock, n, v->ui.action_idx);
+            vault_play_sfx(v, ROSIE_SFX_PAUSE);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Right || keyval == GDK_KEY_l || keyval == GDK_KEY_Tab) {
+            rosie_vault_ui_dock_step(&v->ui, +1);
+            rosie_dock_set_items(&v->dock, n, v->ui.action_idx);
+            vault_play_sfx(v, ROSIE_SFX_PAUSE);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Up)   { v->scroll_target = fmax(0.0, v->scroll_target - 54.0); return TRUE; }
+        if (keyval == GDK_KEY_Down) { v->scroll_target += 54.0; return TRUE; }
+        if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
+            vault_execute_dock_action(v, v->ui.action_idx);
+            return TRUE;
+        }
+        return TRUE;
+    }
+
+    if (v->ui.mode == ROSIE_VUI_TEMPLATE) {
+        int tn = (int)rosie_meeting_builtin_template_count();
+        if (keyval == GDK_KEY_Left || keyval == GDK_KEY_h) {
+            v->ui.template_idx = (v->ui.template_idx - 1 + tn) % tn;
+            rosie_dock_set_items(&v->dock, tn, v->ui.template_idx);
+            vault_play_sfx(v, ROSIE_SFX_PAUSE);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Right || keyval == GDK_KEY_l || keyval == GDK_KEY_Tab) {
+            v->ui.template_idx = (v->ui.template_idx + 1) % tn;
+            rosie_dock_set_items(&v->dock, tn, v->ui.template_idx);
+            vault_play_sfx(v, ROSIE_SFX_PAUSE);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+            const RosieMeetingRecord *r = vault_selected_rec(v);
+            if (r && r->id) {
+                g_mutex_lock(&v->mu);
+                if (!v->busy) {
+                    v->busy = true;
+                    g_free(v->status_msg);
+                    v->status_msg = g_strdup("Re-summarizing...");
+                    VaultJob *j = g_new0(VaultJob, 1);
+                    j->v = v;
+                    j->kind = 1;
+                    j->arg = g_strdup(rosie_meeting_builtin_template_name((size_t)v->ui.template_idx));
+                    j->rec_id = g_strdup(r->id);
+                    g_thread_unref(g_thread_new("rosie-vault-tpl", vault_worker_fn, j));
+                }
+                g_mutex_unlock(&v->mu);
+            }
+            v->ui.mode = ROSIE_VUI_INSPECT;
+            vault_sync_pill_widgets(v);
+            return TRUE;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void on_pill_click(GtkGestureClick *g, int n_press, double x, double y, gpointer ud) {
+    (void)g; (void)n_press; (void)y;
+    VaultState *v = (VaultState *)ud;
+    if (!v) return;
+    if (v->ui.mode == ROSIE_VUI_INSPECT) {
+        int n = rosie_vault_ui_dock_count(&v->ui);
+        int idx = rosie_dock_hit_test(&v->last_layout, n, x);
+        if (idx >= 0) {
+            v->ui.action_idx = idx;
+            rosie_dock_set_items(&v->dock, n, idx);
+            vault_execute_dock_action(v, idx);
+        }
+    }
+}
+
+static gboolean on_scroll(GtkEventControllerScroll *s, double dx, double dy, gpointer ud) {
+    (void)s; (void)dx;
+    VaultState *v = (VaultState *)ud;
+    if (!v) return FALSE;
+    if (v->ui.mode == ROSIE_VUI_WHEEL && v->filtered.len > 0) {
+        int step = (dy > 0.0) ? +1 : -1;
+        v->wheel_idx = (v->wheel_idx + step + (int)v->filtered.len) % (int)v->filtered.len;
+        return TRUE;
+    }
+    if (v->ui.mode == ROSIE_VUI_INSPECT) {
+        v->scroll_target = fmax(0.0, v->scroll_target + dy * 40.0);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean on_vault_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) {
+    (void)w; (void)clk;
+    VaultState *v = (VaultState *)ud;
+    if (!v) return G_SOURCE_REMOVE;
+
+    int64_t now = g_get_monotonic_time();
+    double dt = (v->last_tick_us > 0) ? (double)(now - v->last_tick_us) / 1e6 : (1.0 / 60.0);
+    v->last_tick_us = now;
+
+    g_mutex_lock(&v->mu);
+    if (v->pending_answer) {
+        g_free(v->qa_answer);
+        v->qa_answer = v->pending_answer;
+        v->pending_answer = NULL;
+        g_clear_pointer(&v->status_msg, g_free);
+    }
+    if (v->pending_status) {
+        g_free(v->status_msg);
+        v->status_msg = v->pending_status;
+        v->pending_status = NULL;
+    }
+    bool reload = v->need_reload;
+    v->need_reload = false;
+    g_mutex_unlock(&v->mu);
+    if (reload) {
+        vault_reload_list(v, "");
+        if (v->ui.mode != ROSIE_VUI_WHEEL) vault_load_detail(v);
+    }
+
+    vox_spring_step(&v->wheel_spring, (double)v->wheel_idx, dt);
+    v->scroll_y += (v->scroll_target - v->scroll_y) * fmin(1.0, dt * 14.0);
+
+    double target_w = vault_target_pill_width(v);
+    if (rosie_dock_step(&v->dock, dt, target_w)) {
+        g_application_quit(G_APPLICATION(v->app));
+        return G_SOURCE_REMOVE;
+    }
+
+    int req_w = (((int)lrint(v->dock.pill_w_spring.value + v->dock.pill_kick.value)) / 2) * 2;
+    if (req_w < 320) req_w = 320;
+    if (req_w != v->last_pill_w) {
+        v->last_pill_w = req_w;
+        gtk_widget_set_size_request(v->pill_box, req_w, VOX_DOCK_PILL_H);
+    }
+
+    double ep = CLAMP(v->dock.enter_spring.value, 0.0, 1.0);
+    gtk_widget_set_opacity(v->pill_box, ep);
+    vox_dock_apply_edge_margin(v->wrapper, v->cfg, ep, &v->last_edge_margin);
+    gtk_widget_queue_draw(v->bg_area);
+    gtk_widget_queue_draw(v->pill_area);
+    return G_SOURCE_CONTINUE;
+}
+
+static void on_activate(GtkApplication *app, gpointer ud) {
+    VaultState *v = (VaultState *)ud;
+    v->app = app;
+
+    g_autofree char *pill_css = vox_dock_build_pill_css(&v->theme, "rosie-vault-pill");
+    g_autofree char *css = g_strdup_printf(
+        "%s\n"
+        ".rosie-vault-entry {\n"
+        "  background: transparent;\n"
+        "  border: none;\n"
+        "  box-shadow: none;\n"
+        "  outline: none;\n"
+        "  color: rgba(245, 248, 255, 0.96);\n"
+        "  caret-color: rgba(245, 160, 180, 0.95);\n"
+        "  font-family: Sans;\n"
+        "  font-size: 13px;\n"
+        "  font-weight: 500;\n"
+        "  padding: 0 22px;\n"
+        "}\n",
+        pill_css
+    );
+    v->css_provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(v->css_provider, css);
+    gtk_style_context_add_provider_for_display(
+        gdk_display_get_default(), GTK_STYLE_PROVIDER(v->css_provider),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
+    );
+
+    v->win = gtk_application_window_new(app);
+    gtk_window_set_title(GTK_WINDOW(v->win), "rosie-vault");
+    gtk_window_set_decorated(GTK_WINDOW(v->win), FALSE);
+    gtk_window_set_resizable(GTK_WINDOW(v->win), FALSE);
+
+    gtk_layer_init_for_window(GTK_WINDOW(v->win));
+    gtk_layer_set_layer(GTK_WINDOW(v->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
+    gtk_layer_set_namespace(GTK_WINDOW(v->win), "rosie-hud");
+    gtk_layer_set_keyboard_mode(GTK_WINDOW(v->win), GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
+    gtk_layer_set_exclusive_zone(GTK_WINDOW(v->win), -1);
+
+    v->overlay = gtk_overlay_new();
+    v->bg_area = vault_glow_canvas_new(v);
+    gtk_overlay_set_child(GTK_OVERLAY(v->overlay), v->bg_area);
+
+    v->wrapper  = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    v->pill_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(v->pill_box, "rosie-vault-pill");
+    gtk_widget_set_size_request(v->pill_box, (int)VAULT_SEARCH_W, VOX_DOCK_PILL_H);
+
+    v->pill_area = gtk_drawing_area_new();
+    gtk_widget_set_hexpand(v->pill_area, TRUE);
+    gtk_widget_set_vexpand(v->pill_area, TRUE);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(v->pill_area), on_draw_vault_pill, v, NULL);
+
+    GtkGesture *click = gtk_gesture_click_new();
+    g_signal_connect(click, "pressed", G_CALLBACK(on_pill_click), v);
+    gtk_widget_add_controller(v->pill_area, GTK_EVENT_CONTROLLER(click));
+
+    v->entry = gtk_entry_new();
+    gtk_widget_add_css_class(v->entry, "rosie-vault-entry");
+    gtk_widget_set_hexpand(v->entry, TRUE);
+    g_signal_connect(v->entry, "changed",  G_CALLBACK(on_entry_changed),  v);
+    g_signal_connect(v->entry, "activate", G_CALLBACK(on_entry_activate), v);
+
+    gtk_box_append(GTK_BOX(v->pill_box), v->pill_area);
+    gtk_box_append(GTK_BOX(v->pill_box), v->entry);
+    gtk_box_append(GTK_BOX(v->wrapper), v->pill_box);
+    gtk_overlay_add_overlay(GTK_OVERLAY(v->overlay), v->wrapper);
+    gtk_window_set_child(GTK_WINDOW(v->win), v->overlay);
+
+    GtkEventController *key = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
+    g_signal_connect(key, "key-pressed", G_CALLBACK(on_key_pressed), v);
+    gtk_widget_add_controller(v->win, key);
+
+    GtkEventController *scr = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+    g_signal_connect(scr, "scroll", G_CALLBACK(on_scroll), v);
+    gtk_widget_add_controller(v->win, scr);
+
+    if (v->cfg) {
+        vox_dock_apply_position(GTK_WINDOW(v->win), v->overlay, v->bg_area, v->wrapper, v->cfg);
+    }
+    vault_sync_pill_widgets(v);
+    v->tick_id = gtk_widget_add_tick_callback(v->win, on_vault_tick, v, NULL);
+    gtk_window_present(GTK_WINDOW(v->win));
+}
+
+VoxVaultResult vox_meeting_vault_open(const VoxConfig *cfg, char **copied_text_out) {
+    if (copied_text_out) *copied_text_out = NULL;
+    VaultState v;
+    memset(&v, 0, sizeof(v));
+    g_mutex_init(&v.mu);
+    v.cfg = cfg;
+
+    g_autofree char *colors = vox_theme_colors_path();
+    vox_theme_load(&v.theme, colors);
+    v.dock_r = vox_dock_renderer_new();
+    rosie_vault_ui_init(&v.ui);
+    rosie_dock_init(&v.dock, VAULT_SEARCH_W, 0, 0);
+    rosie_dock_open(&v.dock);
+    vox_spring_init(&v.wheel_spring, 0.0, 180.0, 24.0);
+
+    v.vault_dir = rosie_meeting_vault_dir(v.cfg);
+    rosie_vec_init(&v.all_recs, free_record_ptr);
+    rosie_vec_init(&v.filtered, NULL);
+    vault_reload_list(&v, "");
+
+    GtkApplication *app = gtk_application_new("io.github.rosie.Vault", G_APPLICATION_NON_UNIQUE);
+    g_signal_connect(app, "activate", G_CALLBACK(on_activate), &v);
+    g_application_run(G_APPLICATION(app), 0, NULL);
+    g_object_unref(app);
+
+    if (copied_text_out && v.result == VOX_VAULT_COPIED && v.copied_text) {
+        *copied_text_out = v.copied_text;
+        v.copied_text = NULL;
+    }
+
+    rosie_vec_clear(&v.all_recs);
+    rosie_vec_clear(&v.filtered);
+    free(v.vault_dir);
+    g_free(v.summary_txt);
+    g_free(v.transcript_txt);
+    g_free(v.qa_answer);
+    g_free(v.status_msg);
+    g_free(v.pending_answer);
+    g_free(v.pending_status);
+    g_free(v.copied_text);
+    g_clear_object(&v.css_provider);
+    vox_dock_renderer_free(v.dock_r);
+    g_mutex_clear(&v.mu);
+    return v.result;
+}

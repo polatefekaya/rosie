@@ -3,7 +3,7 @@
  * Used strictly on-demand when opt-in `[llm] screen_context = true` is enabled so Gemma 4 E4B's
  * already-loaded vision encoder sees exact variable names, filenames, and contacts with 0 extra VRAM.
  */
-#include "core/volly_screen.h"
+#include "core/rosie_screen.h"
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib.h>
@@ -46,7 +46,7 @@ static bool query_hyprland_active_geom(char *geom_out, size_t cap) {
     return true;
 }
 
-static bool wayland_capture_active_window(int max_dim, VollyScreenImage *out) {
+static bool wayland_capture_active_window(int max_dim, RosieScreenImage *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (max_dim < 64) max_dim = 448;
@@ -57,7 +57,7 @@ static bool wayland_capture_active_window(int max_dim, VollyScreenImage *out) {
     char geom[64] = "";
     bool has_geom = query_hyprland_active_geom(geom, sizeof(geom));
 
-    g_autofree char *tmp_png = g_build_filename(g_get_user_runtime_dir(), "volly-screen-ctx.png", NULL);
+    g_autofree char *tmp_png = g_build_filename(g_get_user_runtime_dir(), "rosie-screen-ctx.png", NULL);
     char *argv_geom[] = { grim, "-t", "png", "-l", "0", "-g", geom, tmp_png, NULL };
     char *argv_full[] = { grim, "-t", "png", "-l", "0", tmp_png, NULL };
     int status = 0;
@@ -106,11 +106,11 @@ static bool wayland_capture_active_window(int max_dim, VollyScreenImage *out) {
     return true;
 }
 
-static const VollyScreenBackend kWaylandScreenBackend = {
+static const RosieScreenBackend kWaylandScreenBackend = {
     .name                  = "wayland",
     .capture_active_window = wayland_capture_active_window,
 };
 
-const VollyScreenBackend *volly_screen_backend(void) {
+const RosieScreenBackend *rosie_screen_backend(void) {
     return &kWaylandScreenBackend;
 }

@@ -660,7 +660,7 @@ static void whispercpp_start_impl(
     e->pause_buffer_path = g_strdup(paths->pause_buffer);
     /* Respect the active primary/secondary language so live preview never drifts or translates! */
     e->language          = vox_active_language(paths, cfg);
-    fprintf(stderr, "volly: live preview start (lang=%s, model=%s, shared_mic=%s)\n",
+    fprintf(stderr, "rosie: live preview start (lang=%s, model=%s, shared_mic=%s)\n",
             e->language ? e->language : "auto",
             cfg->preview_model ? cfg->preview_model : "default",
             external_audio ? "yes" : "no");
@@ -693,7 +693,7 @@ static void whispercpp_start_impl(
         }
     }
 
-    e->worker = g_thread_new("volly-preview", preview_worker_thread, e);
+    e->worker = g_thread_new("rosie-preview", preview_worker_thread, e);
 }
 
 static void whispercpp_start(VoxPreviewEngine *e, const VoxConfig *cfg, const VoxPaths *paths) {

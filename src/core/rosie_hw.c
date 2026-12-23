@@ -1,0 +1,356 @@
+/* Pure C17 Portable Hardware Probe & Auto-Tiering implementation (zero GLib / zero GTK). */
+#ifdef _WIN32
+  #define COBJMACROS
+  #define WIN32_LEAN_AND_MEAN
+  #include <dxgi1_4.h>
+  #include <windows.h>
+#else
+  #include <dirent.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+#endif
+
+#include "rosie_hw.h"
+#include "rosie_base.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+static const IID kHwIID_IDXGIFactory1 = {
+    0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}
+};
+typedef HRESULT (WINAPI *PFN_HwCreateDXGIFactory1)(REFIID riid, void **ppFactory);
+#else
+static bool read_u64_file(const char *path, uint64_t *out) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    unsigned long long val = 0;
+    bool ok = (fscanf(fp, "%llu", &val) == 1);
+    fclose(fp);
+    if (ok && out) *out = (uint64_t)val;
+    return ok;
+}
+
+static void read_trimmed_line(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    if (fgets(out, (int)cap, fp)) {
+        char *tr = rosie_str_trim_inplace(out);
+        if (tr != out) memmove(out, tr, strlen(tr) + 1);
+    }
+    fclose(fp);
+}
+
+static const char *pci_vendor_label(const char *vendor_hex) {
+    if (!vendor_hex) return "GPU";
+    if (strstr(vendor_hex, "1002")) return "AMD Radeon";
+    if (strstr(vendor_hex, "10de") || strstr(vendor_hex, "10DE")) return "NVIDIA GeForce";
+    if (strstr(vendor_hex, "8086")) return "Intel Arc/Graphics";
+    return "Discrete GPU";
+}
+#endif
+
+void rosie_hw_probe(RosieHwInfo *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    rosie_strlcpy(out->gpu_name, "CPU / Integrated", sizeof(out->gpu_name));
+
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    out->cpu_threads = (int)(si.dwNumberOfProcessors > 0 ? si.dwNumberOfProcessors : 4);
+
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        out->ram_total_mb = (uint64_t)(ms.ullTotalPhys / (1024ULL * 1024ULL));
+    }
+
+    HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+    if (dxgi) {
+        PFN_HwCreateDXGIFactory1 create_fn = NULL;
+        FARPROC fp = GetProcAddress(dxgi, "CreateDXGIFactory1");
+        if (fp) memcpy(&create_fn, &fp, sizeof(create_fn));
+        IDXGIFactory1 *fac = NULL;
+        if (create_fn && SUCCEEDED(create_fn(&kHwIID_IDXGIFactory1, (void **)&fac)) && fac) {
+            uint64_t best_vram = 0;
+            for (UINT i = 0;; i++) {
+                IDXGIAdapter1 *adp = NULL;
+                if (FAILED(IDXGIFactory1_EnumAdapters1(fac, i, &adp)) || !adp) break;
+                DXGI_ADAPTER_DESC1 desc;
+                if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adp, &desc))) {
+                    if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                        uint64_t mb = (uint64_t)(desc.DedicatedVideoMemory / (1024ULL * 1024ULL));
+                        if (mb > best_vram) {
+                            best_vram = mb;
+                            out->vram_total_mb = mb;
+                            out->vram_free_mb  = mb;
+                            out->has_discrete_gpu = (mb >= 2048);
+                            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1,
+                                                out->gpu_name, (int)sizeof(out->gpu_name), NULL, NULL);
+                        }
+                    }
+                }
+                IDXGIAdapter1_Release(adp);
+            }
+            IDXGIFactory1_Release(fac);
+        }
+        FreeLibrary(dxgi);
+    }
+#else
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    out->cpu_threads = (ncpu > 0) ? (int)ncpu : 4;
+
+    /* System RAM from /proc/meminfo */
+    FILE *mf = fopen("/proc/meminfo", "r");
+    if (mf) {
+        char line[128];
+        while (fgets(line, sizeof(line), mf)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+                out->ram_total_mb = (uint64_t)(kb / 1024ULL);
+                break;
+            }
+        }
+        fclose(mf);
+    }
+
+    /* Probe DRM cards in /sys/class/drm (works instantly on AMD/Intel; zero subprocesses!). */
+    DIR *drm = opendir("/sys/class/drm");
+    uint64_t best_vram_mb = 0;
+    if (drm) {
+        struct dirent *de = NULL;
+        while ((de = readdir(drm)) != NULL) {
+            if (strncmp(de->d_name, "card", 4) != 0) continue;
+            if (strchr(de->d_name, '-') != NULL) continue; /* skip connector entries like card0-DP-1 */
+
+            char p_tot[320], p_used[320], p_vend[320], p_prod[320];
+            snprintf(p_tot,  sizeof(p_tot),  "/sys/class/drm/%s/device/mem_info_vram_total", de->d_name);
+            snprintf(p_used, sizeof(p_used), "/sys/class/drm/%s/device/mem_info_vram_used",  de->d_name);
+            snprintf(p_vend, sizeof(p_vend), "/sys/class/drm/%s/device/vendor",              de->d_name);
+            snprintf(p_prod, sizeof(p_prod), "/sys/class/drm/%s/device/product_name",        de->d_name);
+
+            uint64_t tot_b = 0;
+            if (read_u64_file(p_tot, &tot_b) && tot_b > 0) {
+                uint64_t mb = tot_b / (1024ULL * 1024ULL);
+                if (mb > best_vram_mb) {
+                    best_vram_mb = mb;
+                    out->vram_total_mb = mb;
+                    uint64_t used_b = 0;
+                    if (read_u64_file(p_used, &used_b) && used_b <= tot_b) {
+                        out->vram_free_mb = (tot_b - used_b) / (1024ULL * 1024ULL);
+                    } else {
+                        out->vram_free_mb = mb;
+                    }
+                    out->has_discrete_gpu = (mb >= 2048);
+
+                    char prod[96] = {0}, vend[32] = {0};
+                    read_trimmed_line(p_prod, prod, sizeof(prod));
+                    read_trimmed_line(p_vend, vend, sizeof(vend));
+                    if (prod[0]) {
+                        rosie_strlcpy(out->gpu_name, prod, sizeof(out->gpu_name));
+                    } else {
+                        snprintf(out->gpu_name, sizeof(out->gpu_name), "%s (%.0f GB)",
+                                 pci_vendor_label(vend), (double)mb / 1024.0);
+                    }
+                }
+            }
+        }
+        closedir(drm);
+    }
+
+    /* Fallback for proprietary NVIDIA driver via /proc/driver/nvidia/gpus */
+    if (best_vram_mb == 0) {
+        DIR *nv = opendir("/proc/driver/nvidia/gpus");
+        if (nv) {
+            struct dirent *de = NULL;
+            while ((de = readdir(nv)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                char p_info[320];
+                snprintf(p_info, sizeof(p_info), "/proc/driver/nvidia/gpus/%s/information", de->d_name);
+                FILE *nf = fopen(p_info, "r");
+                if (!nf) continue;
+                char line[160];
+                while (fgets(line, sizeof(line), nf)) {
+                    if (strncmp(line, "Model:", 6) == 0) {
+                        char *val = rosie_str_trim_inplace(line + 6);
+                        if (*val) {
+                            rosie_strlcpy(out->gpu_name, val, sizeof(out->gpu_name));
+                            out->has_discrete_gpu = true;
+                            /* Conservative 8 GB estimate when NVIDIA sysfs lacks mem_info_vram_total */
+                            if (out->vram_total_mb == 0) {
+                                out->vram_total_mb = 8192;
+                                out->vram_free_mb  = 8192;
+                            }
+                        }
+                        break;
+                    }
+                }
+                fclose(nf);
+                if (out->has_discrete_gpu) break;
+            }
+            closedir(nv);
+        }
+    }
+#endif
+
+    if (out->vram_total_mb >= 10240) {
+        out->recommended_tier = ROSIE_TIER_HIGH;
+    } else if (out->vram_total_mb >= 6144) {
+        out->recommended_tier = ROSIE_TIER_BALANCED;
+    } else {
+        out->recommended_tier = ROSIE_TIER_LIGHT;
+    }
+}
+
+RosieTierSpec rosie_hw_tier_spec(RosieHwTier tier) {
+    switch (tier) {
+        case ROSIE_TIER_HIGH:
+            return (RosieTierSpec){
+                .tier_name  = "high",
+                .model_tag  = "gemma4:e4b",
+                .use_gpu    = true,
+                .gpu_layers = 99,
+                .n_ctx      = 8192,
+                .summary    = "High · Gemma 4 E4B (Full GPU)",
+            };
+        case ROSIE_TIER_BALANCED:
+            return (RosieTierSpec){
+                .tier_name  = "balanced",
+                .model_tag  = "gemma4:e2b",
+                .use_gpu    = true,
+                .gpu_layers = 99,
+                .n_ctx      = 4096,
+                .summary    = "Balanced · Gemma 4 E2B (Full GPU)",
+            };
+        case ROSIE_TIER_LIGHT:
+        default:
+            return (RosieTierSpec){
+                .tier_name  = "light",
+                .model_tag  = "gemma4:e2b",
+                .use_gpu    = false,
+                .gpu_layers = 0,
+                .n_ctx      = 2048,
+                .summary    = "Light · Gemma 4 E2B (CPU Safe)",
+            };
+    }
+}
+
+const char *rosie_hw_tier_name(RosieHwTier tier) {
+    return rosie_hw_tier_spec(tier).tier_name;
+}
+
+char *rosie_hw_models_dir(void) {
+    char *data = rosie_user_data_dir();
+    char *dir  = rosie_fs_join3(data, "rosie", "models");
+    free(data);
+    return dir;
+}
+
+#ifndef _WIN32
+static bool is_gguf_filename(const char *name) {
+    if (!name || !*name) return false;
+    size_t n = strlen(name);
+    return (n > 5 && rosie_str_ieq(name + n - 5, ".gguf"));
+}
+#endif
+
+uint64_t rosie_hw_models_disk_bytes(int *file_count_out) {
+    if (file_count_out) *file_count_out = 0;
+    char *dir = rosie_hw_models_dir();
+    if (!dir) return 0;
+    uint64_t total = 0;
+    int count = 0;
+#ifdef _WIN32
+    char pattern[512];
+    snprintf(pattern, sizeof(pattern), "%s\\*.gguf", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+                total += sz;
+                count++;
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *de = NULL;
+        while ((de = readdir(d)) != NULL) {
+            if (!is_gguf_filename(de->d_name)) continue;
+            char *full = rosie_fs_join(dir, de->d_name);
+            if (full) {
+                struct stat st;
+                if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
+                    total += (uint64_t)st.st_size;
+                    count++;
+                }
+                free(full);
+            }
+        }
+        closedir(d);
+    }
+#endif
+    free(dir);
+    if (file_count_out) *file_count_out = count;
+    return total;
+}
+
+int rosie_hw_models_remove_local(uint64_t *freed_bytes_out) {
+    if (freed_bytes_out) *freed_bytes_out = 0;
+    char *dir = rosie_hw_models_dir();
+    if (!dir) return 0;
+    uint64_t freed = 0;
+    int removed = 0;
+#ifdef _WIN32
+    char pattern[512];
+    snprintf(pattern, sizeof(pattern), "%s\\*.gguf", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+                char *full = rosie_fs_join(dir, fd.cFileName);
+                if (full && rosie_fs_unlink(full)) {
+                    freed += sz;
+                    removed++;
+                }
+                free(full);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *de = NULL;
+        while ((de = readdir(d)) != NULL) {
+            if (!is_gguf_filename(de->d_name)) continue;
+            char *full = rosie_fs_join(dir, de->d_name);
+            if (full) {
+                struct stat st;
+                uint64_t sz = (stat(full, &st) == 0 && S_ISREG(st.st_mode)) ? (uint64_t)st.st_size : 0;
+                if (rosie_fs_unlink(full)) {
+                    freed += sz;
+                    removed++;
+                }
+                free(full);
+            }
+        }
+        closedir(d);
+    }
+#endif
+    free(dir);
+    if (freed_bytes_out) *freed_bytes_out = freed;
+    return removed;
+}

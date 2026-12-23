@@ -18,7 +18,7 @@
 #include <string.h>
 
 static char *sanitize_llm_output(const char *content) {
-    return volly_llm_sanitize_output(content);
+    return rosie_llm_sanitize_output(content);
 }
 
 static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -255,7 +255,7 @@ static char *openai_transform(
 ) {
     if (!cfg || !selection || !*selection || !instruction || !*instruction) return NULL;
 
-    char *sys = volly_llm_build_edit_prompt(cfg, app_profile);
+    char *sys = rosie_llm_build_edit_prompt(cfg, app_profile);
     g_autofree char *user = g_strdup_printf(
         "Instruction: %s\n\nDraft text:\n%s",
         instruction,

@@ -1,11 +1,11 @@
-/* Native Linux D-Bus MPRIS2 implementation of volly_media.h (zero subprocesses, zero forks).
+/* Native Linux D-Bus MPRIS2 implementation of rosie_media.h (zero subprocesses, zero forks).
  *
  * Works with Firefox, Chrome/Chromium/Brave/Zen (YouTube, Twitch, etc.), Spotify, VLC,
  * MPV (with mpris script), Cider, Rhythmbox, and any org.mpris.MediaPlayer2.* player.
  * Never blindly toggles PlayPause — queries PlaybackStatus == "Playing" first, calls
  * explicit Pause(), remembers exact D-Bus names, and calls explicit Play() only on those!
  */
-#include "core/volly_media.h"
+#include "core/rosie_media.h"
 
 #include <gio/gio.h>
 #include <glib.h>
@@ -63,7 +63,7 @@ static bool mpris_call_method(GDBusConnection *bus, const char *dest, const char
     return res != NULL;
 }
 
-int volly_media_pause_if_playing(void) {
+int rosie_media_pause_if_playing(void) {
     ensure_list();
     /* If already tracking paused players (e.g. pause->resume dictation), keep original list intact! */
     if (g_paused_bus_names->len > 0) {
@@ -107,7 +107,7 @@ int volly_media_pause_if_playing(void) {
     return paused_count;
 }
 
-void volly_media_resume_paused(void) {
+void rosie_media_resume_paused(void) {
     if (!g_paused_bus_names || g_paused_bus_names->len == 0) return;
 
     g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
@@ -125,7 +125,7 @@ void volly_media_resume_paused(void) {
     g_ptr_array_set_size(g_paused_bus_names, 0);
 }
 
-void volly_media_reset(void) {
+void rosie_media_reset(void) {
     if (g_paused_bus_names) {
         g_ptr_array_unref(g_paused_bus_names);
         g_paused_bus_names = NULL;

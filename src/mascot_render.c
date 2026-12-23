@@ -2,7 +2,7 @@
  *
  * Strictly passes the 1-color solid-ink brand test across ALL 8 states (Idle, Listen, Polish,
  * Voice Edit, Pause ||, Sent ✓, Cancel ×, Alert !). Uses direct sum-to-1 palette weight springs
- * from VollyMascotPose so every color transition blends directly with ZERO white flash!
+ * from RosieMascotPose so every color transition blends directly with ZERO white flash!
  */
 #include "mascot_render.h"
 
@@ -16,20 +16,20 @@ static double mclamp(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static void trace_smooth_closed_loop(cairo_t *cr, const VollyPt2 pts[VOLLY_PETAL_PTS], double r, double tension) {
-    double px[VOLLY_PETAL_PTS];
-    double py[VOLLY_PETAL_PTS];
-    for (int i = 0; i < VOLLY_PETAL_PTS; i++) {
+static void trace_smooth_closed_loop(cairo_t *cr, const RosiePt2 pts[ROSIE_PETAL_PTS], double r, double tension) {
+    double px[ROSIE_PETAL_PTS];
+    double py[ROSIE_PETAL_PTS];
+    for (int i = 0; i < ROSIE_PETAL_PTS; i++) {
         px[i] = pts[i].x * r;
         py[i] = pts[i].y * r;
     }
 
     cairo_new_path(cr);
     cairo_move_to(cr, px[0], py[0]);
-    for (int i = 0; i < VOLLY_PETAL_PTS; i++) {
-        int i_prev = (i + VOLLY_PETAL_PTS - 1) % VOLLY_PETAL_PTS;
-        int i_next = (i + 1) % VOLLY_PETAL_PTS;
-        int i_nn   = (i + 2) % VOLLY_PETAL_PTS;
+    for (int i = 0; i < ROSIE_PETAL_PTS; i++) {
+        int i_prev = (i + ROSIE_PETAL_PTS - 1) % ROSIE_PETAL_PTS;
+        int i_next = (i + 1) % ROSIE_PETAL_PTS;
+        int i_nn   = (i + 2) % ROSIE_PETAL_PTS;
 
         double c1x = px[i]      + (px[i_next] - px[i_prev]) * tension;
         double c1y = py[i]      + (py[i_next] - py[i_prev]) * tension;
@@ -45,7 +45,7 @@ void vox_render_mascot_rose(
     double                 cx,
     double                 cy,
     double                 radius,
-    const VollyMascotPose *pose,
+    const RosieMascotPose *pose,
     const VoxRgb          *accent_opt,
     bool                   use_accent
 ) {
@@ -56,20 +56,20 @@ void vox_render_mascot_rose(
     const double ink_b = 0.98;
 
     /* Direct continuous color blend from pose->color_w (sum == 1.0 identically -> ZERO white flash!).
-     * Honors optional Matugen / custom theme override in the VOLLY_PAL_ROSE slot automatically. */
+     * Honors optional Matugen / custom theme override in the ROSIE_PAL_ROSE slot automatically. */
     double base_r = pose->accent_rgb[0];
     double base_g = pose->accent_rgb[1];
     double base_b = pose->accent_rgb[2];
     if (accent_opt) {
-        const VoxRgb pal[VOLLY_MPAL_COUNT] = {
-            [VOLLY_MPAL_ROSE]  = *accent_opt,
-            [VOLLY_MPAL_GOLD]  = { 0.94, 0.72, 0.28 },
-            [VOLLY_MPAL_CHALK] = { ink_r, ink_g, ink_b },
-            [VOLLY_MPAL_SAGE]  = { 0.36, 0.78, 0.62 },
-            [VOLLY_MPAL_AMBER] = { 0.95, 0.56, 0.26 },
+        const VoxRgb pal[ROSIE_MPAL_COUNT] = {
+            [ROSIE_MPAL_ROSE]  = *accent_opt,
+            [ROSIE_MPAL_GOLD]  = { 0.94, 0.72, 0.28 },
+            [ROSIE_MPAL_CHALK] = { ink_r, ink_g, ink_b },
+            [ROSIE_MPAL_SAGE]  = { 0.36, 0.78, 0.62 },
+            [ROSIE_MPAL_AMBER] = { 0.95, 0.56, 0.26 },
         };
         base_r = base_g = base_b = 0.0;
-        for (int c = 0; c < VOLLY_MPAL_COUNT; c++) {
+        for (int c = 0; c < ROSIE_MPAL_COUNT; c++) {
             base_r += pose->color_w[c] * pal[c].r;
             base_g += pose->color_w[c] * pal[c].g;
             base_b += pose->color_w[c] * pal[c].b;
@@ -79,8 +79,8 @@ void vox_render_mascot_rose(
     cairo_save(cr);
     cairo_translate(cr, cx, cy);
 
-    for (int i = 0; i < VOLLY_ROSE_PETALS; i++) {
-        const VollyRosePetal *pt = &pose->petals[i];
+    for (int i = 0; i < ROSIE_ROSE_PETALS; i++) {
+        const RosieRosePetal *pt = &pose->petals[i];
         if (pt->alpha <= 0.01) continue;
 
         double gm = mclamp(pt->glyph_mode, 0.0, 1.0);

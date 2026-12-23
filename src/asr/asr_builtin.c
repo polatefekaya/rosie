@@ -5,7 +5,7 @@
  *  - Opens ONE PipeWire/Pulse mic stream per recording and feeds BOTH HUD waveform bars and
  *    live kinetic captions in-process (zero audio.sock, zero duplicate mic streams).
  *  - Uses a dynamic growable PCM buffer that shrinks back to 0 bytes immediately when idle.
- *  - Listens on a non-blocking Unix domain socket ($XDG_RUNTIME_DIR/voxtype/volly-ctl.sock)
+ *  - Listens on a non-blocking Unix domain socket ($XDG_RUNTIME_DIR/voxtype/rosie-ctl.sock)
  *    inside GLib's main loop (0.00% idle CPU) so CLI keybinds dispatch in < 0.2 ms.
  */
 #include "asr.h"
@@ -79,7 +79,7 @@ typedef struct {
     GThread           *preloader;
 } BuiltinDaemon;
 
-/* Set while running inside `volly daemon` so in-process calls (wake-word, auto-stop)
+/* Set while running inside `rosie daemon` so in-process calls (wake-word, auto-stop)
  * dispatch directly without ever deadlocking on our own control socket.
  */
 static BuiltinDaemon *g_local_daemon = NULL;
@@ -232,13 +232,13 @@ static void on_builtin_pcm(const float *samples, size_t count, void *userdata) {
     }
 }
 
-/* Build dynamic Whisper initial_prompt from [llm] vocabulary (always biasing toward "Volly"). */
+/* Build dynamic Whisper initial_prompt from [llm] vocabulary (always biasing toward "Rosie"). */
 static char *build_whisper_prompt(const VoxConfig *cfg) {
-    g_autoptr(GString) s = g_string_new("Volly");
+    g_autoptr(GString) s = g_string_new("Rosie");
     if (cfg && cfg->vocabulary.len > 0) {
         for (size_t i = 0; i < cfg->vocabulary.len; i++) {
             const char *term = (const char *)cfg->vocabulary.items[i];
-            if (!term || !*term || g_ascii_strcasecmp(term, "volly") == 0) continue;
+            if (!term || !*term || g_ascii_strcasecmp(term, "rosie") == 0) continue;
             g_string_append(s, ", ");
             g_string_append(s, term);
         }
@@ -407,7 +407,7 @@ static gpointer chunk_worker_thread(gpointer arg) {
         if (!d->committed_text) d->committed_text = g_string_new(NULL);
         if (d->committed_text->len > 0) g_string_append_c(d->committed_text, ' ');
         g_string_append(d->committed_text, chunk_text);
-        fprintf(stderr, "volly: background chunk committed in %.0f ms (%.1fs, +%zu chars)\n",
+        fprintf(stderr, "rosie: background chunk committed in %.0f ms (%.1fs, +%zu chars)\n",
                 ms, (double)cj->pcm_len / (double)VOX_AUDIO_SAMPLE_RATE, strlen(chunk_text));
         fflush(stderr);
     }
@@ -450,7 +450,7 @@ static gboolean on_chunk_trigger_main(gpointer userdata) {
     if (old_chunk) g_thread_join(old_chunk);
     if (cj) {
         g_mutex_lock(&d->lock);
-        d->chunk_worker = g_thread_new("volly-asr-chunk", chunk_worker_thread, cj);
+        d->chunk_worker = g_thread_new("rosie-asr-chunk", chunk_worker_thread, cj);
         g_mutex_unlock(&d->lock);
     }
     return G_SOURCE_REMOVE;
@@ -514,7 +514,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     g_free(prefix);
 
     if (raw_text && *raw_text) {
-        fprintf(stderr, "volly: builtin ASR done in %.0f ms (lang=%s, tail=%.1fs, total=%.1fs, chars=%zu)\n",
+        fprintf(stderr, "rosie: builtin ASR done in %.0f ms (lang=%s, tail=%.1fs, total=%.1fs, chars=%zu)\n",
                 elapsed_ms, (lang && *lang) ? lang : "auto",
                 (double)tail_len / (double)VOX_AUDIO_SAMPLE_RATE,
                 (double)job->pcm_len / (double)VOX_AUDIO_SAMPLE_RATE,
@@ -533,11 +533,11 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         );
         if (!atomic_load(&d->cancel_requested)) {
             if (final_text && *final_text) {
-                vox_compositor_set_submap("voxtype_suppress");
+                vox_compositor_set_submap("rosie_suppress");
                 vox_deliver_paste_wayland(final_text, cfg.asr_restore_clipboard, false);
                 vox_compositor_reset_submap();
                 if (auto_submit) {
-                    /* Send Return AFTER resetting voxtype_suppress so Hyprland/TUI never drops it! */
+                    /* Send Return AFTER resetting rosie_suppress so Hyprland/TUI never drops it! */
                     vox_deliver_send_return();
                 }
             } else if (auto_submit) {
@@ -611,7 +611,7 @@ static bool builtin_start_recording_local(BuiltinDaemon *d) {
         return false;
     }
 
-    vox_compositor_set_submap("voxtype_recording");
+    vox_compositor_set_submap("rosie_recording");
     vox_write_atomic(d->paths.state_file, "recording");
     return true;
 }
@@ -646,7 +646,7 @@ static void builtin_stop_recording_local(BuiltinDaemon *d) {
     g_mutex_unlock(&d->lock);
 
     vox_write_atomic(d->paths.state_file, "transcribing");
-    d->worker = g_thread_new("volly-asr", transcribe_worker_thread, job);
+    d->worker = g_thread_new("rosie-asr", transcribe_worker_thread, job);
 }
 
 static void builtin_cancel_recording_local(BuiltinDaemon *d) {
@@ -734,7 +734,7 @@ static gpointer preloader_thread(gpointer arg) {
     if (!mpath || !g_file_test(mpath, G_FILE_TEST_EXISTS)) return NULL;
     struct whisper_context *ctx = vox_whisper_ctx_lock_and_get(mpath, d->cfg.asr_use_gpu);
     if (ctx) {
-        fprintf(stderr, "volly: builtin ASR model preloaded (%s, gpu=%s)\n",
+        fprintf(stderr, "rosie: builtin ASR model preloaded (%s, gpu=%s)\n",
                 d->cfg.asr_model ? d->cfg.asr_model : "default",
                 d->cfg.asr_use_gpu ? "on" : "off");
         fflush(stderr);
@@ -791,7 +791,7 @@ static void *builtin_daemon_start(
 
     /* Preload shared Whisper model asynchronously when on_demand_loading=false so 1st speech is instant! */
     if (!d->cfg.asr_on_demand_loading) {
-        d->preloader = g_thread_new("volly-whisper-preload", preloader_thread, d);
+        d->preloader = g_thread_new("rosie-whisper-preload", preloader_thread, d);
     }
     return d;
 }
@@ -823,11 +823,11 @@ static gboolean on_idle_unload_tick(gpointer userdata) {
 
     if (unload_asr) {
         vox_whisper_ctx_unload();
-        fprintf(stderr, "volly: idle VRAM auto-unload freed Whisper model\n");
+        fprintf(stderr, "rosie: idle VRAM auto-unload freed Whisper model\n");
     }
     if (unload_llm && vox_llm_backend()->unload) {
         vox_llm_backend()->unload();
-        fprintf(stderr, "volly: idle VRAM auto-unload freed LLM model\n");
+        fprintf(stderr, "rosie: idle VRAM auto-unload freed LLM model\n");
     }
     return G_SOURCE_CONTINUE;
 }
@@ -899,7 +899,7 @@ static void builtin_daemon_stop(void *handle) {
     g_free(d);
 }
 
-/* Client RPC helper used by CLI subcommands (`volly pause`, `volly edit`) -> ~0.1 ms! */
+/* Client RPC helper used by CLI subcommands (`rosie pause`, `rosie edit`) -> ~0.1 ms! */
 static bool send_ctl_cmd(const char *cmd) {
     VoxPaths p = {0};
     vox_paths_init(&p);

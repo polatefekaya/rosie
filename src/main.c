@@ -1,4 +1,4 @@
-/* volly — Thin CLI entrypoint dispatching to HUD daemon or utility subcommands. */
+/* rosie — Thin CLI entrypoint dispatching to HUD daemon or utility subcommands. */
 #include "asr/asr.h"
 #include "audio/audio.h"
 #include "cli/commands.h"
@@ -14,9 +14,9 @@
 
 static void print_help(void) {
     printf(
-        "Volly — Native C17 ambient-glow Wayland HUD & local dictation companion\n"
+        "Rosie — Native C17 ambient-glow Wayland HUD & local dictation companion\n"
         "Compiled backends: ASR=%s | LLM=%s | AUDIO=%s | PREVIEW=%s | WAKE=%s\n\n"
-        "Usage: volly [SUBCOMMAND] [OPTIONS]\n\n"
+        "Usage: rosie [SUBCOMMAND] [OPTIONS]\n\n"
         "Subcommands:\n"
         "  daemon                  Run the floating Wayland overlay HUD (default)\n"
         "  preview                 Visually showcase all HUD states without recording\n"
@@ -24,6 +24,8 @@ static void print_help(void) {
         "  postprocess             Clean raw dictation from stdin (guard + commands + snippets + LLM)\n"
         "  edit [toggle|start|cancel]  Voice Edit: transform highlighted selection by voice\n"
         "  translate [toggle|start|cancel]  One-pass speech-to-translated-text (0 extra VRAM)\n"
+        "  meeting [hub|start|system|stop|pause|bookmark|note|ask|miss|subtitles|pick|list|transcribe <file>]\n"
+        "                          Local dual-track Meeting & System-Audio mode (no cloud bot)\n"
         "  vocab [list|add <word>|rm <word>]  Manage personal spelling vocabulary\n"
         "  snippet [list|add <key> <text>|rm <key>]  Manage 0 ms voice text macros\n"
         "  pause <action>          Session control: ptt-start | ptt-stop | rctrl-tap | toggle | submit | cancel\n"
@@ -37,9 +39,9 @@ static void print_help(void) {
         "  pair [connect <uri>|rotate]            Show TLS 1.3 server pairing URI/QR or connect client\n"
         "  models [status|remove]                 Inspect or remove local cached GGUF models\n"
         "  doctor                  Check ASR, LLM latency, preview, wake-word, and Wayland tools\n"
-        "  init                    Generate ~/.config/volly/config.toml & print next steps\n\n"
+        "  init                    Generate ~/.config/rosie/config.toml & print next steps\n\n"
         "Options (daemon / preview / doctor / init / postprocess / pause):\n"
-        "  --config <path>         Path to volly config.toml\n"
+        "  --config <path>         Path to rosie config.toml\n"
         "  --position <pos>        bottom-center | bottom-left | bottom-right |\n"
         "                          top-center | top-left | top-right | center\n"
         "  --palette <name>        rose | gemini | matugen | aurora | sunset | custom\n"
@@ -98,6 +100,7 @@ int main(int argc, char **argv) {
     if (strcmp(subcmd, "postprocess") == 0) return vox_cmd_postprocess(cfg_path);
     if (strcmp(subcmd, "edit") == 0)        return vox_cmd_edit(cfg_path, extra1);
     if (strcmp(subcmd, "translate") == 0)   return vox_cmd_translate(cfg_path, extra1);
+    if (strcmp(subcmd, "meeting") == 0)     return vox_cmd_meeting(cfg_path, extra1, extra2, extra3);
     if (strcmp(subcmd, "vocab") == 0)       return vox_cmd_vocab(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "snippet") == 0)     return vox_cmd_snippet(cfg_path, extra1, extra2, extra3);
     if (strcmp(subcmd, "pause") == 0)       return vox_cmd_pause(cfg_path, extra1);

@@ -1,4 +1,4 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
--keep class dev.volly.android.ime.VollyImeService { *; }
--keep class dev.volly.android.ui.** { *; }
+-keep class dev.rosie.android.ime.RosieImeService { *; }
+-keep class dev.rosie.android.ui.** { *; }

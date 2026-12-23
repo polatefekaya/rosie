@@ -1,6 +1,6 @@
 /* Material 3 dynamic color tokens (Matugen + dark fallback) and GTK4 CSS builder. */
-#ifndef VOLLY_THEME_H
-#define VOLLY_THEME_H
+#ifndef ROSIE_THEME_H
+#define ROSIE_THEME_H
 
 #include <stdbool.h>
 
@@ -47,4 +47,4 @@ void vox_theme_load(VoxTheme *theme, const char *colors_conf_path);
 /* Build borderless humanist-sans GTK4 CSS. Caller frees with g_free(). */
 char *vox_theme_build_css(const VoxTheme *theme);
 
-#endif /* VOLLY_THEME_H */
+#endif /* ROSIE_THEME_H */

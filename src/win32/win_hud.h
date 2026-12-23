@@ -1,9 +1,9 @@
 /* Native Windows 144 Hz GPU Ambient-Glow Dictation HUD (DirectComposition + Direct2D + DirectWrite). */
-#ifndef VOLLY_WIN_HUD_H
-#define VOLLY_WIN_HUD_H
+#ifndef ROSIE_WIN_HUD_H
+#define ROSIE_WIN_HUD_H
 
-#include "core/volly_config.h"
-#include "core/volly_glow.h"
+#include "core/rosie_config.h"
+#include "core/rosie_glow.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -18,37 +18,37 @@ typedef struct {
     float       u_start;
     float       u_peak;
     float       u_end;
-} VollyWinCaptionWord;
+} RosieWinCaptionWord;
 
-typedef struct VollyWinHud VollyWinHud;
+typedef struct RosieWinHud RosieWinHud;
 
-VollyWinHud *volly_win_hud_create(HINSTANCE hinst, const VollyConfig *cfg);
-void         volly_win_hud_destroy(VollyWinHud *hud);
+RosieWinHud *rosie_win_hud_create(HINSTANCE hinst, const RosieConfig *cfg);
+void         rosie_win_hud_destroy(RosieWinHud *hud);
 
-void volly_win_hud_set_mode(VollyWinHud *hud, VollyGlowMode mode, bool edit_mode);
-void volly_win_hud_set_level(VollyWinHud *hud, float voice_level);
-void volly_win_hud_set_caption(VollyWinHud *hud, const char *utf8_text);
-void volly_win_hud_set_kinetic_caption(
-    VollyWinHud               *hud,
-    const VollyWinCaptionWord *words,
+void rosie_win_hud_set_mode(RosieWinHud *hud, RosieGlowMode mode, bool edit_mode);
+void rosie_win_hud_set_level(RosieWinHud *hud, float voice_level);
+void rosie_win_hud_set_caption(RosieWinHud *hud, const char *utf8_text);
+void rosie_win_hud_set_kinetic_caption(
+    RosieWinHud               *hud,
+    const RosieWinCaptionWord *words,
     size_t                     count,
-    VollyExpressiveMode        expr_mode
+    RosieExpressiveMode        expr_mode
 );
-void volly_win_hud_set_stage(VollyWinHud *hud, const char *utf8_stage);
-void volly_win_hud_show_lang_badge(
-    VollyWinHud       *hud,
+void rosie_win_hud_set_stage(RosieWinHud *hud, const char *utf8_stage);
+void rosie_win_hud_show_lang_badge(
+    RosieWinHud       *hud,
     const char        *from_code,
     const char        *to_code,
-    const VollyConfig *cfg
+    const RosieConfig *cfg
 );
-void volly_win_hud_reload_config(VollyWinHud *hud, const VollyConfig *cfg);
+void rosie_win_hud_reload_config(RosieWinHud *hud, const RosieConfig *cfg);
 
 /* Hardware-VSync animation pump called from WinMain (returns true while animating). */
-bool volly_win_hud_is_animating(const VollyWinHud *hud);
-bool volly_win_hud_tick(VollyWinHud *hud);
+bool rosie_win_hud_is_animating(const RosieWinHud *hud);
+bool rosie_win_hud_tick(RosieWinHud *hud);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* VOLLY_WIN_HUD_H */
+#endif /* ROSIE_WIN_HUD_H */

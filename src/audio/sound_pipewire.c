@@ -1,5 +1,5 @@
 /* Native PipeWire non-blocking fire-and-forget tactile sound backend (zero subprocesses, 0% idle CPU). */
-#include "core/volly_sound.h"
+#include "core/rosie_sound.h"
 
 #include <glib.h>
 #include <pipewire/pipewire.h>
@@ -67,7 +67,7 @@ static gpointer sfx_worker_thread(gpointer arg) {
         g_pw_sfx_init = true;
     }
 
-    job->loop = pw_thread_loop_new("volly-sfx", NULL);
+    job->loop = pw_thread_loop_new("rosie-sfx", NULL);
     if (!job->loop) {
         free(job->pcm);
         free(job);
@@ -78,14 +78,14 @@ static gpointer sfx_worker_thread(gpointer arg) {
         PW_KEY_MEDIA_TYPE,     "Audio",
         PW_KEY_MEDIA_CATEGORY, "Playback",
         PW_KEY_MEDIA_ROLE,     "Notification",
-        PW_KEY_APP_NAME,       "volly",
-        PW_KEY_NODE_NAME,      "volly-tactile-sfx",
+        PW_KEY_APP_NAME,       "rosie",
+        PW_KEY_NODE_NAME,      "rosie-tactile-sfx",
         NULL
     );
 
     job->stream = pw_stream_new_simple(
         pw_thread_loop_get_loop(job->loop),
-        "volly-sfx",
+        "rosie-sfx",
         props,
         &kSfxEvents,
         job
@@ -149,7 +149,7 @@ static bool pw_sound_play_pcm(const float *samples, size_t n_samples, int sample
     job->sample_rate = sample_rate;
     atomic_store(&job->done, false);
 
-    GThread *th = g_thread_new("volly-sfx-play", sfx_worker_thread, job);
+    GThread *th = g_thread_new("rosie-sfx-play", sfx_worker_thread, job);
     if (!th) {
         free(job->pcm);
         free(job);
@@ -159,11 +159,11 @@ static bool pw_sound_play_pcm(const float *samples, size_t n_samples, int sample
     return true;
 }
 
-static const VollySoundBackend kPipeWireSoundBackend = {
+static const RosieSoundBackend kPipeWireSoundBackend = {
     .name     = "pipewire",
     .play_pcm = pw_sound_play_pcm,
 };
 
-const VollySoundBackend *volly_sound_backend(void) {
+const RosieSoundBackend *rosie_sound_backend(void) {
     return &kPipeWireSoundBackend;
 }

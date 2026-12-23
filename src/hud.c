@@ -1,4 +1,4 @@
-/* Event-driven GTK4 + gtk4-layer-shell HUD for volly.
+/* Event-driven GTK4 + gtk4-layer-shell HUD for rosie.
  *
  * Performance design:
  *  - Uses Linux inotify (GFileMonitor) on $XDG_RUNTIME_DIR/voxtype/ instead of polling.
@@ -9,16 +9,20 @@
 
 #include "asr/asr.h"
 #include "caption.h"
+#include "compositor/compositor.h"
 #include "config.h"
-#include "core/volly_glow.h"
-#include "core/volly_mascot.h"
-#include "core/volly_media.h"
-#include "core/volly_server.h"
-#include "core/volly_synth.h"
+#include "core/rosie_glow.h"
+#include "core/rosie_loopback.h"
+#include "core/rosie_mascot.h"
+#include "core/rosie_media.h"
+#include "core/rosie_server.h"
+#include "core/rosie_synth.h"
 #include "deliver.h"
-#include "core/volly_tls.h"
+#include "core/rosie_tls.h"
 #include "llm/llm.h"
 #include "mascot_render.h"
+#include "meeting.h"
+#include "meeting_hud.h"
 #include "physics.h"
 #include "preview/preview.h"
 #include "render.h"
@@ -91,7 +95,7 @@ typedef struct {
     VoxWakeEngine    *wake;
     bool              wake_running;
     void             *asr_daemon; /* non-NULL when ASR_BACKEND=builtin runs in-process */
-    VollyServer      *net_server;
+    RosieServer      *net_server;
     char              srv_bind_active[64];
     int               srv_port_active;
     char              srv_token_active[128];
@@ -150,19 +154,25 @@ typedef struct {
     size_t    sock_buf_len;
 
     /* Hidden developer-only pill-less Wild Rose Mascot HUD (`[debug] mascot_hud`) */
-    VollyMascotEngine mascot;
-    VollyMascotPose   mascot_pose;
+    RosieMascotEngine mascot;
+    RosieMascotPose   mascot_pose;
     bool              mascot_cancel_flash;
     char             *mascot_warn_text;
+
+    /* Milestone 12: Local Meeting & System-Audio Engine + Ambient Corner HUD */
+    VoxMeetingEngine *meeting;
+    VoxMeetingHud    *meeting_hud;
+    guint             call_nudge_timer_id;
+    bool              call_nudge_inflight;
 } HudApp;
 
-static void hud_play_sfx(const HudApp *h, VollySfxKind kind) {
+static void hud_play_sfx(const HudApp *h, RosieSfxKind kind) {
     if (!h || h->preview_mode || !h->cfg.audio_sound_effects) return;
-    volly_synth_play(kind, h->cfg.audio_sound_volume);
+    rosie_synth_play(kind, h->cfg.audio_sound_volume);
 }
 
 static bool hud_mascot_active(const HudApp *h) {
-    return h && h->cfg.debug_mascot_hud != VOLLY_MASCOT_HUD_OFF;
+    return h && h->cfg.debug_mascot_hud != ROSIE_MASCOT_HUD_OFF;
 }
 
 static void hud_sync_shell_visibility(HudApp *h) {
@@ -177,25 +187,26 @@ static void hud_stop_ticking(HudApp *h);
 static void hud_schedule_audio_reconnect(HudApp *h);
 static void hud_sync_wake_listener(HudApp *h);
 static void hud_sync_network_server(HudApp *h);
+static gboolean on_call_nudge_timer(gpointer userdata);
 
 /* ---------- Built-in TLS 1.3 WebSocket Server Host Integration ---------- */
 
-static void hud_srv_get_config(VollyConfig *out_cfg, void *userdata) {
+static void hud_srv_get_config(RosieConfig *out_cfg, void *userdata) {
     HudApp *h = (HudApp *)userdata;
-    volly_config_load(out_cfg, h ? h->config_path : NULL, NULL, NULL);
+    rosie_config_load(out_cfg, h ? h->config_path : NULL, NULL, NULL);
 }
 
 static void hud_srv_get_hist_paths(char *ram_out, size_t rcap, char *disk_out, size_t dcap, void *userdata) {
     HudApp *h = (HudApp *)userdata;
-    if (ram_out && rcap > 0)   volly_strlcpy(ram_out, (h && h->paths.history_file) ? h->paths.history_file : "", rcap);
-    if (disk_out && dcap > 0)  volly_strlcpy(disk_out, (h && h->paths.disk_history_file) ? h->paths.disk_history_file : "", dcap);
+    if (ram_out && rcap > 0)   rosie_strlcpy(ram_out, (h && h->paths.history_file) ? h->paths.history_file : "", rcap);
+    if (disk_out && dcap > 0)  rosie_strlcpy(disk_out, (h && h->paths.disk_history_file) ? h->paths.disk_history_file : "", dcap);
 }
 
 static void hud_srv_get_active_lang(char *lang_out, size_t cap, void *userdata) {
     HudApp *h = (HudApp *)userdata;
     if (!h || !lang_out || cap == 0) return;
     g_autofree char *l = vox_active_language(&h->paths, &h->cfg);
-    volly_strlcpy(lang_out, l ? l : "en", cap);
+    rosie_strlcpy(lang_out, l ? l : "en", cap);
 }
 
 static void hud_srv_set_active_lang(const char *lang, void *userdata) {
@@ -221,8 +232,8 @@ static void hud_write_server_status_file(HudApp *h) {
         g_unlink(st_path);
         return;
     }
-    VollyServerStatus st;
-    volly_server_get_status(h->net_server, &st);
+    RosieServerStatus st;
+    rosie_server_get_status(h->net_server, &st);
     g_autofree char *body = g_strdup_printf(
         "running=%d\nip=%s\nport=%d\nclients=%d\nactive=%d\nreqs=%llu\nfp=%s\n",
         st.running ? 1 : 0, st.local_ip, st.port,
@@ -250,9 +261,9 @@ static void hud_sync_network_server(HudApp *h) {
             h->srv_status_timer_id = 0;
         }
         if (h->net_server) {
-            volly_server_stop(h->net_server);
+            rosie_server_stop(h->net_server);
             h->net_server = NULL;
-            fprintf(stderr, "volly: network server stopped\n");
+            fprintf(stderr, "rosie: network server stopped\n");
             fflush(stderr);
         }
         hud_write_server_status_file(h);
@@ -265,14 +276,14 @@ static void hud_sync_network_server(HudApp *h) {
 
     /* Auto-generate & persist 256-bit auth token on first enable! */
     char gen_tok[65] = "";
-    if (!*tok && volly_tls_generate_token(gen_tok)) {
+    if (!*tok && rosie_tls_generate_token(gen_tok)) {
         tok = gen_tok;
         if (h->config_path) {
             char qbuf[80];
             snprintf(qbuf, sizeof(qbuf), "\"%s\"", gen_tok);
-            volly_config_write_key(h->config_path, "server", "token", qbuf);
+            rosie_config_write_key(h->config_path, "server", "token", qbuf);
             free(h->cfg.server_token);
-            h->cfg.server_token = volly_strdup(gen_tok);
+            h->cfg.server_token = rosie_strdup(gen_tok);
         }
     }
 
@@ -281,17 +292,17 @@ static void hud_sync_network_server(HudApp *h) {
                              strcmp(bind_addr, h->srv_bind_active) != 0);
         if (!need_restart) {
             if (strcmp(tok, h->srv_token_active) != 0) {
-                volly_server_set_token(h->net_server, tok);
-                volly_strlcpy(h->srv_token_active, tok, sizeof(h->srv_token_active));
+                rosie_server_set_token(h->net_server, tok);
+                rosie_strlcpy(h->srv_token_active, tok, sizeof(h->srv_token_active));
             }
             hud_write_server_status_file(h);
             return;
         }
-        volly_server_stop(h->net_server);
+        rosie_server_stop(h->net_server);
         h->net_server = NULL;
     }
 
-    VollyServerHooks hooks = {
+    RosieServerHooks hooks = {
         .get_config         = hud_srv_get_config,
         .get_history_paths  = hud_srv_get_hist_paths,
         .get_active_lang    = hud_srv_get_active_lang,
@@ -299,14 +310,14 @@ static void hud_sync_network_server(HudApp *h) {
         .deliver_to_desktop = hud_srv_deliver_to_desktop,
         .userdata           = h,
     };
-    h->net_server = volly_server_start(bind_addr, port, tok, &hooks);
+    h->net_server = rosie_server_start(bind_addr, port, tok, &hooks);
     if (h->net_server) {
-        volly_strlcpy(h->srv_bind_active, bind_addr, sizeof(h->srv_bind_active));
+        rosie_strlcpy(h->srv_bind_active, bind_addr, sizeof(h->srv_bind_active));
         h->srv_port_active = port;
-        volly_strlcpy(h->srv_token_active, tok, sizeof(h->srv_token_active));
-        VollyServerStatus st;
-        volly_server_get_status(h->net_server, &st);
-        fprintf(stderr, "volly: TLS 1.3 binary WebSocket server listening on wss://%s:%d (fp=%.12s...)\n",
+        rosie_strlcpy(h->srv_token_active, tok, sizeof(h->srv_token_active));
+        RosieServerStatus st;
+        rosie_server_get_status(h->net_server, &st);
+        fprintf(stderr, "rosie: TLS 1.3 binary WebSocket server listening on wss://%s:%d (fp=%.12s...)\n",
                 st.local_ip, st.port, st.cert_fingerprint);
         fflush(stderr);
         hud_write_server_status_file(h);
@@ -314,7 +325,7 @@ static void hud_sync_network_server(HudApp *h) {
             h->srv_status_timer_id = g_timeout_add_seconds(2, on_srv_status_tick, h);
         }
     } else {
-        fprintf(stderr, "volly: failed to start network server on %s:%d\n", bind_addr, port);
+        fprintf(stderr, "rosie: failed to start network server on %s:%d\n", bind_addr, port);
         fflush(stderr);
     }
 }
@@ -331,7 +342,7 @@ static gboolean on_wake_trigger_main(gpointer userdata) {
         }
         /* Pause any playing media (YouTube/Spotify) BEFORE opening the mic! */
         if (h->cfg.audio_auto_pause_media) {
-            volly_media_pause_if_playing();
+            rosie_media_pause_if_playing();
         }
         g_unlink(h->paths.paused_flag);
         g_unlink(h->paths.tap_timestamp);
@@ -339,14 +350,14 @@ static gboolean on_wake_trigger_main(gpointer userdata) {
         g_unlink(h->paths.translate_mode);
         g_unlink(h->paths.auto_submit);
         vox_write_atomic(h->paths.wake_session, "1");
-        hud_play_sfx(h, VOLLY_SFX_WAKE);
+        hud_play_sfx(h, ROSIE_SFX_WAKE);
         asr->start_recording();
     }
     return G_SOURCE_REMOVE;
 }
 
 static void on_wake_triggered(float score, void *userdata) {
-    fprintf(stderr, "volly: wake-word triggered (score=%.2f)\n", (double)score);
+    fprintf(stderr, "rosie: wake-word triggered (score=%.2f)\n", (double)score);
     fflush(stderr);
     g_idle_add(on_wake_trigger_main, userdata);
 }
@@ -552,6 +563,9 @@ static void hud_reload_configs_if_changed(HudApp *h) {
         }
         hud_sync_wake_listener(h);
         hud_sync_network_server(h);
+        vox_compositor_sync_shortcuts(&h->cfg);
+        if (h->meeting)     vox_meeting_engine_reload_config(h->meeting, &h->cfg);
+        if (h->meeting_hud) vox_meeting_hud_reload_theme(h->meeting_hud, &h->cfg, &h->theme);
     }
 }
 
@@ -602,7 +616,7 @@ static void hud_enter_paused(HudApp *h) {
     h->mode = VOX_MODE_PAUSED;
     h->mode_started_us = now;
     h->auto_hide_secs = 0.0;
-    hud_play_sfx(h, VOLLY_SFX_PAUSE);
+    hud_play_sfx(h, ROSIE_SFX_PAUSE);
     hud_set_mode_css(h, VOX_MODE_PAUSED);
 
     char tbuf[16];
@@ -732,7 +746,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->mascot_cancel_flash = false;
         /* Pause playing media (YouTube/Spotify/etc.) cleanly while dictating; resumed on IDLE. */
         if (!h->preview_mode && h->cfg.audio_auto_pause_media) {
-            volly_media_pause_if_playing();
+            rosie_media_pause_if_playing();
         }
         /* Always sync active_lang from disk before painting or launching live preview so the
          * HUD theme color and Whisper preview language are guaranteed 100% identical!
@@ -763,7 +777,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             h->accumulated_secs = 0.0;
             vox_caption_clear(h->caption);
             if (hud_mascot_active(h)) {
-                volly_mascot_trigger_wake(&h->mascot);
+                rosie_mascot_trigger_wake(&h->mascot);
             }
         } else if (pbuf) {
             vox_caption_set_plain(h->caption, pbuf, VOX_CAP_KINETIC);
@@ -771,6 +785,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             vox_caption_set_mode(h->caption, VOX_CAP_KINETIC);
         }
         h->max_duration_secs = vox_asr_backend()->max_duration_secs();
+        if (h->meeting) vox_meeting_set_dictation_duck(h->meeting, true);
         h->mode = VOX_MODE_RECORDING;
         h->edit_mode = g_file_test(h->paths.edit_selection, G_FILE_TEST_EXISTS);
         h->translate_mode = !h->edit_mode && g_file_test(h->paths.translate_mode, G_FILE_TEST_EXISTS);
@@ -782,7 +797,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         /* Arm auto-stop on silence for wake-word sessions (and toggle sessions if configured). */
         bool is_wake_sess = g_file_test(h->paths.wake_session, G_FILE_TEST_EXISTS);
         if (!is_wake_sess) {
-            hud_play_sfx(h, h->translate_mode ? VOLLY_SFX_TRANSLATE : VOLLY_SFX_START);
+            hud_play_sfx(h, h->translate_mode ? ROSIE_SFX_TRANSLATE : ROSIE_SFX_START);
         }
         h->auto_stop_active       = h->cfg.auto_stop_enabled && (is_wake_sess || h->cfg.auto_stop_on_toggle);
         h->auto_stop_heard_speech = false;
@@ -808,7 +823,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             gtk_widget_add_css_class(h->status_label, "edit");
             gtk_widget_set_visible(h->status_label, TRUE);
         } else if (h->translate_mode) {
-            const char *tgt = volly_config_resolve_translate_target(&h->cfg, h->active_lang);
+            const char *tgt = rosie_config_resolve_translate_target(&h->cfg, h->active_lang);
             char tlbl[24];
             snprintf(tlbl, sizeof(tlbl), "→ %s", tgt ? tgt : "en");
             for (char *p = tlbl; *p; p++) { if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A'); }
@@ -884,9 +899,9 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->auto_stop_fired  = false;
         h->accumulated_secs = 0.0;
         g_unlink(h->paths.wake_session);
-        /* Resume ONLY the media players that Volly itself paused! */
+        /* Resume ONLY the media players that Rosie itself paused! */
         if (!h->preview_mode) {
-            volly_media_resume_paused();
+            rosie_media_resume_paused();
         }
 
         /* If an opt-in voice command switched language during post-processing, play the flip now! */
@@ -899,8 +914,8 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
                               vox_file_mtime_us(h->paths.last_text) > h->transcribe_start_mtime);
             bool cancelled = (!delivered && (prev_asr == VOX_ASR_RECORDING || prev_asr == VOX_ASR_TRANSCRIBING ||
                                              prev_mode == VOX_MODE_PAUSED));
-            if (delivered)      hud_play_sfx(h, VOLLY_SFX_SENT);
-            else if (cancelled) hud_play_sfx(h, VOLLY_SFX_CANCEL);
+            if (delivered)      hud_play_sfx(h, ROSIE_SFX_SENT);
+            else if (cancelled) hud_play_sfx(h, ROSIE_SFX_CANCEL);
 
             if (hud_mascot_active(h)) {
                 if (delivered) {
@@ -928,7 +943,9 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             }
         }
         hud_sync_wake_listener(h);
+        if (h->meeting) vox_meeting_set_dictation_duck(h->meeting, false);
     } else {
+        if (h->meeting) vox_meeting_set_dictation_duck(h->meeting, false);
         if (h->preview) {
             vox_preview_backend()->stop(h->preview);
         }
@@ -1007,6 +1024,50 @@ static void on_runtime_dir_changed(
     } else if (g_strcmp0(name, "wake_muted") == 0) {
         hud_reload_configs_if_changed(h);
         hud_sync_wake_listener(h);
+    } else if (g_strcmp0(name, "meeting.cmd") == 0 && h->meeting && h->meeting_hud) {
+        g_autofree char *cmd = vox_read_trimmed(h->paths.meeting_cmd);
+        g_unlink(h->paths.meeting_cmd);
+        if (cmd && *cmd) {
+            char *sp = strchr(cmd, ' ');
+            const char *arg = NULL;
+            if (sp) {
+                *sp = '\0';
+                arg = sp + 1;
+                while (*arg == ' ') arg++;
+                if (!*arg) arg = NULL;
+            }
+            if (g_ascii_strcasecmp(cmd, "hub") == 0 || g_ascii_strcasecmp(cmd, "toggle") == 0) {
+                vox_meeting_hud_toggle_hub(h->meeting_hud);
+            } else if (g_ascii_strcasecmp(cmd, "start") == 0) {
+                bool is_sys = (arg && g_ascii_strcasecmp(arg, "system") == 0);
+                vox_meeting_start(h->meeting, is_sys ? ROSIE_MEETING_SYSTEM : ROSIE_MEETING_DUAL, arg != NULL);
+            } else if (g_ascii_strcasecmp(cmd, "system") == 0) {
+                vox_meeting_start(h->meeting, ROSIE_MEETING_SYSTEM, true);
+            } else if (g_ascii_strcasecmp(cmd, "pause") == 0) {
+                vox_meeting_toggle_pause(h->meeting);
+            } else if (g_ascii_strcasecmp(cmd, "bookmark") == 0) {
+                vox_meeting_trigger_bookmark(h->meeting);
+            } else if (g_ascii_strcasecmp(cmd, "note") == 0) {
+                if (arg) vox_meeting_add_note(h->meeting, arg);
+                else     vox_meeting_hud_open_note(h->meeting_hud);
+            } else if (g_ascii_strcasecmp(cmd, "ask") == 0) {
+                if (arg) vox_meeting_ask(h->meeting, arg, 0);
+                else     vox_meeting_hud_open_ask(h->meeting_hud);
+            } else if (g_ascii_strcasecmp(cmd, "miss") == 0) {
+                vox_meeting_ask(h->meeting, "Summarize what I just missed in 3 short bullets.", 120000);
+            } else if (g_ascii_strcasecmp(cmd, "subtitles") == 0) {
+                vox_meeting_cycle_subtitles(h->meeting);
+            } else if (g_ascii_strcasecmp(cmd, "subtitles-start") == 0) {
+                vox_meeting_start_subtitles(h->meeting);
+            } else if (g_ascii_strcasecmp(cmd, "transcribe-pick") == 0) {
+                vox_meeting_hud_open_file_picker(h->meeting_hud);
+            } else if (g_ascii_strcasecmp(cmd, "stop") == 0 || g_ascii_strcasecmp(cmd, "finish") == 0) {
+                if (arg) vox_meeting_finish(h->meeting, arg, NULL, NULL);
+                else     vox_meeting_hud_open_finish(h->meeting_hud);
+            } else if (g_ascii_strcasecmp(cmd, "cancel") == 0) {
+                vox_meeting_cancel(h->meeting);
+            }
+        }
     } else if (g_strcmp0(name, "audio.sock") == 0 && !h->audio_chan && !h->asr_daemon) {
         hud_schedule_audio_reconnect(h);
     }
@@ -1286,14 +1347,14 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
 
     /* Advance Playful Soul v2 Wild Rose Aperture at native VSync when Mascot HUD debug mode is active! */
     if (hud_mascot_active(h) && h->mode != VOX_MODE_HIDDEN && h->mode != VOX_MODE_LANG_SWITCH) {
-        VollyMascotInput minp;
+        RosieMascotInput minp;
         memset(&minp, 0, sizeof(minp));
-        minp.personality = (h->cfg.debug_mascot_hud == VOLLY_MASCOT_HUD_CALM)
-            ? VOLLY_PERSONALITY_CALM : VOLLY_PERSONALITY_PLAYFUL;
+        minp.personality = (h->cfg.debug_mascot_hud == ROSIE_MASCOT_HUD_CALM)
+            ? ROSIE_PERSONALITY_CALM : ROSIE_PERSONALITY_PLAYFUL;
 
         if (h->mode == VOX_MODE_RECORDING) {
-            minp.state = h->edit_mode ? VOLLY_MASCOT_EDITING : VOLLY_MASCOT_LISTENING;
-            VollyMascotAudioFrame af;
+            minp.state = h->edit_mode ? ROSIE_MASCOT_EDITING : ROSIE_MASCOT_LISTENING;
+            RosieMascotAudioFrame af;
             bool got_live = (!h->preview_mode && h->asr_daemon &&
                              vox_asr_backend()->daemon_get_mascot_audio &&
                              vox_asr_backend()->daemon_get_mascot_audio(h->asr_daemon, &af));
@@ -1304,7 +1365,7 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
                 minp.voice_level      = af.voice_level      * gate_mul;
                 minp.voice_peak       = af.voice_peak       * gate_mul;
                 minp.voice_brightness = af.voice_brightness * gate_mul;
-                for (int b = 0; b < VOLLY_ROSE_PETALS; b++) {
+                for (int b = 0; b < ROSIE_ROSE_PETALS; b++) {
                     minp.band_energy[b] = af.band_energy[b] * gate_mul;
                 }
             } else {
@@ -1312,23 +1373,23 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
                 minp.voice_level      = vl;
                 minp.voice_peak       = CLAMP(h->raw_levels[NUM_BARS - 1], 0.0, 1.0);
                 minp.voice_brightness = 0.45 + 0.30 * sin(h->anim_time * 3.7);
-                for (int b = 0; b < VOLLY_ROSE_PETALS; b++) {
-                    size_t bi = (size_t)((b + 1) * (NUM_BARS / (VOLLY_ROSE_PETALS + 1)));
+                for (int b = 0; b < ROSIE_ROSE_PETALS; b++) {
+                    size_t bi = (size_t)((b + 1) * (NUM_BARS / (ROSIE_ROSE_PETALS + 1)));
                     minp.band_energy[b] = CLAMP(h->raw_levels[bi] * 0.75 + vl * 0.35, 0.0, 1.0);
                 }
             }
         } else if (h->mode == VOX_MODE_TRANSCRIBING) {
-            minp.state = VOLLY_MASCOT_POLISHING;
+            minp.state = ROSIE_MASCOT_POLISHING;
         } else if (h->mode == VOX_MODE_PAUSED) {
-            minp.state = VOLLY_MASCOT_PAUSED;
+            minp.state = ROSIE_MASCOT_PAUSED;
         } else if (h->mode == VOX_MODE_DONE) {
-            minp.state = h->mascot_cancel_flash ? VOLLY_MASCOT_CANCELLED : VOLLY_MASCOT_SENT;
+            minp.state = h->mascot_cancel_flash ? ROSIE_MASCOT_CANCELLED : ROSIE_MASCOT_SENT;
         } else if (h->mode == VOX_MODE_WARNING) {
-            minp.state = VOLLY_MASCOT_ALERT;
+            minp.state = ROSIE_MASCOT_ALERT;
         } else {
-            minp.state = VOLLY_MASCOT_IDLE;
+            minp.state = ROSIE_MASCOT_IDLE;
         }
-        volly_mascot_step(&h->mascot, &minp, dt, &h->mascot_pose);
+        rosie_mascot_step(&h->mascot, &minp, dt, &h->mascot_pose);
     }
 
     return G_SOURCE_CONTINUE;
@@ -1352,35 +1413,35 @@ static void hud_stop_ticking(HudApp *h) {
 #define GLOW_TEX_W 320
 #define GLOW_TEX_H 80
 
-/* Native GPU Vulkan texture widget: renders portable pure-C17 glow (`core/volly_glow.c`,
+/* Native GPU Vulkan texture widget: renders portable pure-C17 glow (`core/rosie_glow.c`,
  * shared with Windows Direct2D & macOS Metal!) into a tiny 320x80 BGRA buffer (~0.15 ms),
  * upscales smoothly via GPU bilinear filtering (`GSK_SCALING_FILTER_LINEAR`) with ZERO push_mask
  * FBOs (100% preserving Hyprland frosted blur!), and draws 144 Hz captions completely unclipped!
  */
-struct _VollyGlowCanvas {
+struct _RosieGlowCanvas {
     GtkWidget  parent_instance;
     HudApp    *hud;
 };
 
-#define VOLLY_TYPE_GLOW_CANVAS (volly_glow_canvas_get_type())
-G_DECLARE_FINAL_TYPE(VollyGlowCanvas, volly_glow_canvas, VOLLY, GLOW_CANVAS, GtkWidget)
-G_DEFINE_TYPE(VollyGlowCanvas, volly_glow_canvas, GTK_TYPE_WIDGET)
+#define ROSIE_TYPE_GLOW_CANVAS (rosie_glow_canvas_get_type())
+G_DECLARE_FINAL_TYPE(RosieGlowCanvas, rosie_glow_canvas, ROSIE, GLOW_CANVAS, GtkWidget)
+G_DEFINE_TYPE(RosieGlowCanvas, rosie_glow_canvas, GTK_TYPE_WIDGET)
 
-static VollyGlowMode to_glow_mode(VoxDisplayMode m) {
+static RosieGlowMode to_glow_mode(VoxDisplayMode m) {
     switch (m) {
-        case VOX_MODE_RECORDING:    return VOLLY_GLOW_RECORDING;
-        case VOX_MODE_PAUSED:       return VOLLY_GLOW_PAUSED;
-        case VOX_MODE_TRANSCRIBING: return VOLLY_GLOW_TRANSCRIBING;
-        case VOX_MODE_DONE:         return VOLLY_GLOW_DONE;
-        case VOX_MODE_WARNING:      return VOLLY_GLOW_WARNING;
-        case VOX_MODE_LANG_SWITCH:  return VOLLY_GLOW_LANG_SWITCH;
+        case VOX_MODE_RECORDING:    return ROSIE_GLOW_RECORDING;
+        case VOX_MODE_PAUSED:       return ROSIE_GLOW_PAUSED;
+        case VOX_MODE_TRANSCRIBING: return ROSIE_GLOW_TRANSCRIBING;
+        case VOX_MODE_DONE:         return ROSIE_GLOW_DONE;
+        case VOX_MODE_WARNING:      return ROSIE_GLOW_WARNING;
+        case VOX_MODE_LANG_SWITCH:  return ROSIE_GLOW_LANG_SWITCH;
         case VOX_MODE_HIDDEN:
-        default:                    return VOLLY_GLOW_HIDDEN;
+        default:                    return ROSIE_GLOW_HIDDEN;
     }
 }
 
-static void volly_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
-    VollyGlowCanvas *self = VOLLY_GLOW_CANVAS(widget);
+static void rosie_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
+    RosieGlowCanvas *self = ROSIE_GLOW_CANVAS(widget);
     HudApp *h = self->hud;
     if (!h || h->mode == VOX_MODE_HIDDEN) return;
 
@@ -1448,7 +1509,7 @@ static void volly_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     VoxRgb pal[3];
     vox_render_resolve_palette_for_lang(&h->cfg, &h->theme, h->active_lang, pal);
 
-    VollyGlowParams gp = {
+    RosieGlowParams gp = {
         .surf_w         = (double)w,
         .surf_h         = (double)h_px,
         .pill_w         = pw,
@@ -1468,7 +1529,7 @@ static void volly_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
         .anim_time      = h->anim_time,
         .edit_mode      = h->edit_mode,
     };
-    volly_glow_render_bgra(h->glow_rgba, GLOW_TEX_W, GLOW_TEX_H, &gp);
+    rosie_glow_render_bgra(h->glow_rgba, GLOW_TEX_W, GLOW_TEX_H, &gp);
 
     GBytes *bytes = g_bytes_new_static(h->glow_rgba, (size_t)GLOW_TEX_W * (size_t)GLOW_TEX_H * 4U);
     GdkTexture *tex = gdk_memory_texture_new(
@@ -1552,16 +1613,16 @@ static void volly_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     }
 }
 
-static void volly_glow_canvas_class_init(VollyGlowCanvasClass *klass) {
-    GTK_WIDGET_CLASS(klass)->snapshot = volly_glow_canvas_snapshot;
+static void rosie_glow_canvas_class_init(RosieGlowCanvasClass *klass) {
+    GTK_WIDGET_CLASS(klass)->snapshot = rosie_glow_canvas_snapshot;
 }
 
-static void volly_glow_canvas_init(VollyGlowCanvas *self) {
+static void rosie_glow_canvas_init(RosieGlowCanvas *self) {
     gtk_widget_set_can_target(GTK_WIDGET(self), FALSE);
 }
 
-static GtkWidget *volly_glow_canvas_new(HudApp *hud) {
-    VollyGlowCanvas *self = g_object_new(VOLLY_TYPE_GLOW_CANVAS, NULL);
+static GtkWidget *rosie_glow_canvas_new(HudApp *hud) {
+    RosieGlowCanvas *self = g_object_new(ROSIE_TYPE_GLOW_CANVAS, NULL);
     self->hud = hud;
     return GTK_WIDGET(self);
 }
@@ -1594,7 +1655,7 @@ static void on_draw_progress(GtkDrawingArea *area, cairo_t *cr, int w, int h_px,
     vox_render_wavy_progress(cr, (double)w, (double)h_px, frac, h->anim_time, h->mode, &h->theme);
 }
 
-/* Built-in visual showcase for `volly preview`. */
+/* Built-in visual showcase for `rosie preview`. */
 static gboolean on_preview_step(gpointer userdata) {
     HudApp *h = (HudApp *)userdata;
     static const VoxCaptionWordInput kDemo1[] = {
@@ -1665,14 +1726,14 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     g_signal_connect(h->win, "realize", G_CALLBACK(hud_apply_click_through), NULL);
 
     gtk_layer_init_for_window(GTK_WINDOW(h->win));
-    gtk_layer_set_namespace(GTK_WINDOW(h->win), "voxtype-hud");
+    gtk_layer_set_namespace(GTK_WINDOW(h->win), "rosie-hud");
     gtk_layer_set_layer(GTK_WINDOW(h->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
     gtk_layer_set_keyboard_mode(GTK_WINDOW(h->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
     gtk_layer_set_exclusive_zone(GTK_WINDOW(h->win), -1);
 
     h->overlay = gtk_overlay_new();
 
-    h->glow_area = volly_glow_canvas_new(h);
+    h->glow_area = rosie_glow_canvas_new(h);
     gtk_widget_set_hexpand(h->glow_area, TRUE);
     gtk_widget_set_vexpand(h->glow_area, TRUE);
     gtk_overlay_set_child(GTK_OVERLAY(h->overlay), h->glow_area);
@@ -1771,7 +1832,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         if (h->dir_monitor) {
             g_signal_connect(h->dir_monitor, "changed", G_CALLBACK(on_runtime_dir_changed), h);
         }
-        /* Watch ~/.config/volly/ via kernel inotify -> instant hot-reload from Quick Settings! */
+        /* Watch ~/.config/rosie/ via kernel inotify -> instant hot-reload from Quick Settings! */
         if (h->config_path) {
             g_autofree char *cdir = g_path_get_dirname(h->config_path);
             g_autoptr(GFile) cgf  = g_file_new_for_path(cdir);
@@ -1799,7 +1860,54 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
             hud_sync_wake_listener(h);
         }
         hud_sync_network_server(h);
+
+        /* Initialize Milestone 12 Local Meeting Engine + Ambient Corner HUD + Call Auto-Nudge */
+        h->meeting     = vox_meeting_engine_new(&h->cfg, &h->paths);
+        h->meeting_hud = vox_meeting_hud_new(app, h->meeting, &h->cfg, &h->theme);
+        h->call_nudge_timer_id = g_timeout_add_seconds(6, on_call_nudge_timer, h);
+        vox_compositor_shortcuts_daemon_start(&h->cfg);
     }
+}
+
+/* Lightweight async call-activity probe for optional Smart Call Nudge */
+typedef struct {
+    HudApp *h;
+    char    app[64];
+    bool    found;
+} CallProbeMsg;
+
+static gboolean on_call_probe_done(gpointer data) {
+    CallProbeMsg *m = (CallProbeMsg *)data;
+    if (m->h) {
+        m->h->call_nudge_inflight = false;
+        if (m->found && m->h->meeting_hud && m->h->cfg.meeting_call_nudge) {
+            vox_meeting_hud_show_call_nudge(m->h->meeting_hud, m->app);
+        }
+    }
+    free(m);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer call_probe_thread(gpointer data) {
+    CallProbeMsg *m = (CallProbeMsg *)data;
+    const RosieLoopbackBackend *lb = rosie_loopback_backend();
+    if (lb && lb->detect_active_call) {
+        m->found = lb->detect_active_call(m->app, sizeof(m->app));
+    }
+    g_idle_add(on_call_probe_done, m);
+    return NULL;
+}
+
+static gboolean on_call_nudge_timer(gpointer userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->cfg.meeting_call_nudge || h->call_nudge_inflight) return G_SOURCE_CONTINUE;
+    if (h->meeting && vox_meeting_is_active(h->meeting)) return G_SOURCE_CONTINUE;
+    h->call_nudge_inflight = true;
+    CallProbeMsg *m = (CallProbeMsg *)calloc(1, sizeof(CallProbeMsg));
+    if (!m) { h->call_nudge_inflight = false; return G_SOURCE_CONTINUE; }
+    m->h = h;
+    g_thread_unref(g_thread_new("rosie-call-probe", call_probe_thread, m));
+    return G_SOURCE_CONTINUE;
 }
 
 int vox_hud_run(const VoxHudOptions *opts) {
@@ -1834,25 +1942,38 @@ int vox_hud_run(const VoxHudOptions *opts) {
     for (size_t i = 0; i < NUM_BARS; i++) {
         vox_spring_init(&h.bar_springs[i], 0.08, 330.0, 22.0);
     }
-    volly_mascot_init(&h.mascot, 0);
+    rosie_mascot_init(&h.mascot, 0);
 
-    const char *app_id = opts->preview_mode ? "io.github.volly.Preview" : "io.github.volly.Hud";
+    const char *app_id = opts->preview_mode ? "io.github.rosie.Preview" : "io.github.rosie.Hud";
     GApplicationFlags flags = opts->preview_mode ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS;
     GtkApplication *app = gtk_application_new(app_id, flags);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &h);
 
-    /* Pass 0 args so GTK does not reject volly CLI flags like --position. */
+    /* Pass 0 args so GTK does not reject rosie CLI flags like --position. */
     int rc = g_application_run(G_APPLICATION(app), 0, NULL);
 
     hud_stop_ticking(&h);
     hud_close_audio_socket(&h);
-    volly_media_reset();
+    vox_compositor_shortcuts_daemon_stop();
+    rosie_media_reset();
+    if (h.call_nudge_timer_id) {
+        g_source_remove(h.call_nudge_timer_id);
+        h.call_nudge_timer_id = 0;
+    }
+    if (h.meeting_hud) {
+        vox_meeting_hud_free(h.meeting_hud);
+        h.meeting_hud = NULL;
+    }
+    if (h.meeting) {
+        vox_meeting_engine_free(h.meeting);
+        h.meeting = NULL;
+    }
     if (h.srv_status_timer_id) {
         g_source_remove(h.srv_status_timer_id);
         h.srv_status_timer_id = 0;
     }
     if (h.net_server) {
-        volly_server_stop(h.net_server);
+        rosie_server_stop(h.net_server);
         h.net_server = NULL;
     }
     if (h.asr_daemon && vox_asr_backend()->daemon_stop) {

@@ -1,12 +1,12 @@
 /* Shared 144 Hz GPU DirectComposition + Direct2D + DirectWrite Rendering Engine
- * for Volly on Windows 10/11 (Per-Monitor DPI v2, zero-STL, zero-exceptions COM adapter
+ * for Rosie on Windows 10/11 (Per-Monitor DPI v2, zero-STL, zero-exceptions COM adapter
  * exporting a pure C17 ABI via `win_gpu.h`).
  */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 
 #include "win_gpu.h"
-#include "core/volly_base.h"
+#include "core/rosie_base.h"
 
 #include <d2d1_1.h>
 #include <d2d1effects.h>
@@ -66,7 +66,7 @@ typedef HRESULT (WINAPI *PFN_D2D1CreateFactory)(D2D1_FACTORY_TYPE, REFIID, const
 typedef HRESULT (WINAPI *PFN_DWriteCreateFactory)(DWRITE_FACTORY_TYPE, REFIID, IUnknown **);
 typedef HRESULT (WINAPI *PFN_DwmFlush)(void);
 
-extern "C" void volly_win_dwm_flush(void) {
+extern "C" void rosie_win_dwm_flush(void) {
     static int s_init = 0;
     static PFN_DwmFlush s_flush = nullptr;
     if (!s_init) {
@@ -83,7 +83,7 @@ extern "C" void volly_win_dwm_flush(void) {
 
 /* ---------- Global DPI v2 & Diagnostic Log ---------- */
 
-extern "C" void volly_win_init_dpi(void) {
+extern "C" void rosie_win_init_dpi(void) {
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {
         PFN_SetProcessDpiAwarenessContext pfn = nullptr;
@@ -97,7 +97,7 @@ extern "C" void volly_win_init_dpi(void) {
     SetProcessDPIAware();
 }
 
-extern "C" float volly_win_get_dpi_scale(HWND hwnd) {
+extern "C" float rosie_win_get_dpi_scale(HWND hwnd) {
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {
         if (hwnd) {
@@ -123,7 +123,7 @@ extern "C" float volly_win_get_dpi_scale(HWND hwnd) {
     return (dpi >= 72 && dpi <= 480) ? ((float)dpi / 96.0f) : 1.0f;
 }
 
-extern "C" void volly_win_get_monitor_work_area(HWND ref_hwnd, RECT *out_work_phys, float *out_dpi_scale) {
+extern "C" void rosie_win_get_monitor_work_area(HWND ref_hwnd, RECT *out_work_phys, float *out_dpi_scale) {
     POINT pt = { 0, 0 };
     GetCursorPos(&pt);
     HMONITOR mon = ref_hwnd
@@ -137,17 +137,17 @@ extern "C" void volly_win_get_monitor_work_area(HWND ref_hwnd, RECT *out_work_ph
     } else if (out_work_phys) {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, out_work_phys, 0);
     }
-    if (out_dpi_scale) *out_dpi_scale = volly_win_get_dpi_scale(ref_hwnd);
+    if (out_dpi_scale) *out_dpi_scale = rosie_win_get_dpi_scale(ref_hwnd);
 }
 
-extern "C" void volly_win_log(const char *fmt, ...) {
+extern "C" void rosie_win_log(const char *fmt, ...) {
     static char s_log_path[320] = "";
     if (!s_log_path[0]) {
-        char *dd  = volly_user_data_dir();
-        char *dir = volly_fs_join(dd, "Volly");
-        volly_fs_mkdir_p(dir);
-        char *lp  = volly_fs_join(dir, "volly.log");
-        if (lp) volly_strlcpy(s_log_path, lp, sizeof(s_log_path));
+        char *dd  = rosie_user_data_dir();
+        char *dir = rosie_fs_join(dd, "Rosie");
+        rosie_fs_mkdir_p(dir);
+        char *lp  = rosie_fs_join(dir, "rosie.log");
+        if (lp) rosie_strlcpy(s_log_path, lp, sizeof(s_log_path));
         free(lp);
         free(dir);
         free(dd);
@@ -211,7 +211,7 @@ struct GpuBlurEntry {
     ID2D1Bitmap1 *bmp;
 };
 
-struct VollyWinGpu {
+struct RosieWinGpu {
     HWND                  hwnd;
     int                   logical_w;
     int                   logical_h;
@@ -288,7 +288,7 @@ static D2D1_MATRIX_3X2_F mat_identity(void) {
     return m;
 }
 
-extern "C" VollyGlowRgb volly_gpu_hsl_to_rgb(double h_deg, double s, double l) {
+extern "C" RosieGlowRgb rosie_gpu_hsl_to_rgb(double h_deg, double s, double l) {
     double h = fmod(h_deg, 360.0);
     if (h < 0.0) h += 360.0;
     s = dclamp(s, 0.0, 1.0);
@@ -303,11 +303,11 @@ extern "C" VollyGlowRgb volly_gpu_hsl_to_rgb(double h_deg, double s, double l) {
     else if (h < 240.0) { r = 0.0; g = x; b = c; }
     else if (h < 300.0) { r = x; g = 0.0; b = c; }
     else                { r = c; g = 0.0; b = x; }
-    VollyGlowRgb out = { dclamp(r + m, 0.0, 1.0), dclamp(g + m, 0.0, 1.0), dclamp(b + m, 0.0, 1.0) };
+    RosieGlowRgb out = { dclamp(r + m, 0.0, 1.0), dclamp(g + m, 0.0, 1.0), dclamp(b + m, 0.0, 1.0) };
     return out;
 }
 
-extern "C" void volly_gpu_rgb_to_hsl(VollyGlowRgb c, double *out_h, double *out_s, double *out_l) {
+extern "C" void rosie_gpu_rgb_to_hsl(RosieGlowRgb c, double *out_h, double *out_s, double *out_l) {
     double mx = fmax(c.r, fmax(c.g, c.b));
     double mn = fmin(c.r, fmin(c.g, c.b));
     double d  = mx - mn;
@@ -324,14 +324,14 @@ extern "C" void volly_gpu_rgb_to_hsl(VollyGlowRgb c, double *out_h, double *out_
     if (out_l) *out_l = dclamp(l, 0.20, 0.85);
 }
 
-static VollyGlowRgb sample_cycle(const VollyGlowRgb c[3], double u) {
+static RosieGlowRgb sample_cycle(const RosieGlowRgb c[3], double u) {
     double wrapped = u - floor(u);
     double pos     = wrapped * 3.0;
     int    idx     = ((int)pos) % 3;
     int    nxt     = (idx + 1) % 3;
     double frac    = pos - floor(pos);
     double t       = 0.5 - 0.5 * cos(frac * M_PI);
-    VollyGlowRgb out = {
+    RosieGlowRgb out = {
         c[idx].r + (c[nxt].r - c[idx].r) * t,
         c[idx].g + (c[nxt].g - c[idx].g) * t,
         c[idx].b + (c[nxt].b - c[idx].b) * t,
@@ -339,7 +339,7 @@ static VollyGlowRgb sample_cycle(const VollyGlowRgb c[3], double u) {
     return out;
 }
 
-static bool gpu_bind_backbuffer(VollyWinGpu *g) {
+static bool gpu_bind_backbuffer(RosieWinGpu *g) {
     if (g->back_bmp) {
         g->dc->SetTarget(nullptr);
         g->back_bmp->Release();
@@ -408,15 +408,15 @@ static bool gpu_bind_backbuffer(VollyWinGpu *g) {
     return true;
 }
 
-extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h) {
+extern "C" RosieWinGpu *rosie_gpu_create(HWND hwnd, int logical_w, int logical_h) {
     if (!hwnd || logical_w <= 0 || logical_h <= 0) return nullptr;
-    VollyWinGpu *g = (VollyWinGpu *)calloc(1, sizeof(VollyWinGpu));
+    RosieWinGpu *g = (RosieWinGpu *)calloc(1, sizeof(RosieWinGpu));
     if (!g) return nullptr;
 
     g->hwnd      = hwnd;
     g->logical_w = logical_w;
     g->logical_h = logical_h;
-    g->dpi_scale = volly_win_get_dpi_scale(hwnd);
+    g->dpi_scale = rosie_win_get_dpi_scale(hwnd);
     g->phys_w    = (int)ceilf((float)logical_w * g->dpi_scale);
     g->phys_h    = (int)ceilf((float)logical_h * g->dpi_scale);
     if (g->phys_w < 16) g->phys_w = 16;
@@ -434,14 +434,14 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
         );
     }
     if (FAILED(hr) || !g->d3d_dev) {
-        volly_win_log("GPU init failed: D3D11CreateDevice hr=0x%08lx", (unsigned long)hr);
-        volly_gpu_destroy(g);
+        rosie_win_log("GPU init failed: D3D11CreateDevice hr=0x%08lx", (unsigned long)hr);
+        rosie_gpu_destroy(g);
         return nullptr;
     }
 
     IDXGIDevice *dxgi_dev = nullptr;
     hr = g->d3d_dev->QueryInterface(kIID_DXGIDevice, (void **)&dxgi_dev);
-    if (FAILED(hr) || !dxgi_dev) { volly_gpu_destroy(g); return nullptr; }
+    if (FAILED(hr) || !dxgi_dev) { rosie_gpu_destroy(g); return nullptr; }
 
     /* Cap GPU frame latency to 1 frame so DWM never stalls Present(0,0) behind stale frames! */
     IDXGIDevice1 *dxgi_dev1 = nullptr;
@@ -459,7 +459,7 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
     }
     if (FAILED(hr) || !dxgi_fac) {
         dxgi_dev->Release();
-        volly_gpu_destroy(g);
+        rosie_gpu_destroy(g);
         return nullptr;
     }
 
@@ -478,9 +478,9 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
     hr = dxgi_fac->CreateSwapChainForComposition(g->d3d_dev, &scd, nullptr, &g->swapchain);
     dxgi_fac->Release();
     if (FAILED(hr) || !g->swapchain) {
-        volly_win_log("GPU init failed: CreateSwapChainForComposition hr=0x%08lx", (unsigned long)hr);
+        rosie_win_log("GPU init failed: CreateSwapChainForComposition hr=0x%08lx", (unsigned long)hr);
         dxgi_dev->Release();
-        volly_gpu_destroy(g);
+        rosie_gpu_destroy(g);
         return nullptr;
     }
 
@@ -495,9 +495,9 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
         !g->dcomp_dev ||
         FAILED(g->dcomp_dev->CreateTargetForHwnd(hwnd, TRUE, &g->dcomp_tgt)) ||
         FAILED(g->dcomp_dev->CreateVisual(&g->dcomp_vis))) {
-        volly_win_log("GPU init failed: DirectComposition");
+        rosie_win_log("GPU init failed: DirectComposition");
         dxgi_dev->Release();
-        volly_gpu_destroy(g);
+        rosie_gpu_destroy(g);
         return nullptr;
     }
     g->dcomp_vis->SetContent(g->swapchain);
@@ -515,16 +515,16 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
         FAILED(pfn_d2d(D2D1_FACTORY_TYPE_SINGLE_THREADED, kIID_D2D1Factory1, &fopts, (void **)&g->d2d_fac)) ||
         FAILED(g->d2d_fac->CreateDevice(dxgi_dev, &g->d2d_dev)) ||
         FAILED(g->d2d_dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g->dc))) {
-        volly_win_log("GPU init failed: Direct2D 1.1 context");
+        rosie_win_log("GPU init failed: Direct2D 1.1 context");
         dxgi_dev->Release();
-        volly_gpu_destroy(g);
+        rosie_gpu_destroy(g);
         return nullptr;
     }
     dxgi_dev->Release();
 
     D2D1_COLOR_F white = { 1.0f, 1.0f, 1.0f, 1.0f };
     if (FAILED(g->dc->CreateSolidColorBrush(white, &g->solid))) {
-        volly_gpu_destroy(g);
+        rosie_gpu_destroy(g);
         return nullptr;
     }
 
@@ -617,24 +617,24 @@ extern "C" VollyWinGpu *volly_gpu_create(HWND hwnd, int logical_w, int logical_h
         if (fp) memcpy(&pfn_dw, &fp, sizeof(pfn_dw));
     }
     if (!pfn_dw || FAILED(pfn_dw(DWRITE_FACTORY_TYPE_SHARED, kIID_DWriteFactory, (IUnknown **)&g->dw_fac))) {
-        volly_win_log("GPU init failed: DirectWrite");
-        volly_gpu_destroy(g);
+        rosie_win_log("GPU init failed: DirectWrite");
+        rosie_gpu_destroy(g);
         return nullptr;
     }
 
     if (!gpu_bind_backbuffer(g)) {
-        volly_gpu_destroy(g);
+        rosie_gpu_destroy(g);
         return nullptr;
     }
 
-    volly_win_log("GPU ready: %dx%d DIP (%dx%d px, dpi=%.2fx, DComp+D2D+DWrite)",
+    rosie_win_log("GPU ready: %dx%d DIP (%dx%d px, dpi=%.2fx, DComp+D2D+DWrite)",
                   g->logical_w, g->logical_h, g->phys_w, g->phys_h, g->dpi_scale);
     return g;
 }
 
-extern "C" bool volly_gpu_resize(VollyWinGpu *g, int logical_w, int logical_h) {
+extern "C" bool rosie_gpu_resize(RosieWinGpu *g, int logical_w, int logical_h) {
     if (!g || logical_w <= 0 || logical_h <= 0) return false;
-    float dpi = volly_win_get_dpi_scale(g->hwnd);
+    float dpi = rosie_win_get_dpi_scale(g->hwnd);
     int pw = (int)ceilf((float)logical_w * dpi);
     int ph = (int)ceilf((float)logical_h * dpi);
     if (pw == g->phys_w && ph == g->phys_h && fabsf(dpi - g->dpi_scale) < 0.01f) return true;
@@ -656,11 +656,11 @@ extern "C" bool volly_gpu_resize(VollyWinGpu *g, int logical_w, int logical_h) {
     return gpu_bind_backbuffer(g);
 }
 
-extern "C" float volly_gpu_dpi_scale(const VollyWinGpu *g) {
+extern "C" float rosie_gpu_dpi_scale(const RosieWinGpu *g) {
     return g ? g->dpi_scale : 1.0f;
 }
 
-extern "C" void volly_gpu_destroy(VollyWinGpu *g) {
+extern "C" void rosie_gpu_destroy(RosieWinGpu *g) {
     if (!g) return;
     for (int i = 0; i < GPU_LAYOUT_CACHE_CAP; i++) {
         if (g->layouts[i].ly) g->layouts[i].ly->Release();
@@ -707,7 +707,7 @@ extern "C" void volly_gpu_destroy(VollyWinGpu *g) {
 
 /* ---------- Frame Lifecycle ---------- */
 
-extern "C" bool volly_gpu_begin_frame(VollyWinGpu *g) {
+extern "C" bool rosie_gpu_begin_frame(RosieWinGpu *g) {
     if (!g || !g->dc || !g->back_bmp) return false;
     g->dc->SetTarget(g->back_bmp);
     g->dc->BeginDraw();
@@ -718,7 +718,7 @@ extern "C" bool volly_gpu_begin_frame(VollyWinGpu *g) {
     return true;
 }
 
-extern "C" void volly_gpu_end_frame(VollyWinGpu *g, bool vsync) {
+extern "C" void rosie_gpu_end_frame(RosieWinGpu *g, bool vsync) {
     if (!g || !g->in_frame) return;
     g->in_frame = false;
     HRESULT hr = g->dc->EndDraw();
@@ -729,8 +729,8 @@ extern "C" void volly_gpu_end_frame(VollyWinGpu *g, bool vsync) {
 
 /* ---------- GPU Ambient Glow, Mist, Aura & Frosted Pill ---------- */
 
-extern "C" void volly_gpu_draw_glow_bgra(
-    VollyWinGpu *g, const uint8_t *bgra, int tex_w, int tex_h, float dst_w, float dst_h
+extern "C" void rosie_gpu_draw_glow_bgra(
+    RosieWinGpu *g, const uint8_t *bgra, int tex_w, int tex_h, float dst_w, float dst_h
 ) {
     if (!g || !bgra || tex_w <= 0 || tex_h <= 0) return;
     if (!g->glow_bmp || g->glow_w != tex_w || g->glow_h != tex_h) {
@@ -754,7 +754,7 @@ extern "C" void volly_gpu_draw_glow_bgra(
     g->dc->DrawBitmap(g->glow_bmp, &dst, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, &src, nullptr);
 }
 
-extern "C" void volly_gpu_draw_mist(VollyWinGpu *g, float cx, float cy, float rx, float ry, float alpha) {
+extern "C" void rosie_gpu_draw_mist(RosieWinGpu *g, float cx, float cy, float rx, float ry, float alpha) {
     if (!g || alpha <= 0.008f || rx <= 1.0f || ry <= 1.0f) return;
     if (g->mist_bmp) {
         D2D1_RECT_F dst = { cx - rx, cy - ry, cx + rx, cy + ry };
@@ -789,7 +789,7 @@ static uint32_t pack_rgb_key(double r, double g, double b) {
     return (ru << 16) | (gu << 8) | bu;
 }
 
-extern "C" void volly_gpu_draw_aura(VollyWinGpu *g, float cx, float cy, float rx, float ry, VollyGlowRgb col, float alpha) {
+extern "C" void rosie_gpu_draw_aura(RosieWinGpu *g, float cx, float cy, float rx, float ry, RosieGlowRgb col, float alpha) {
     if (!g || alpha <= 0.008f || rx <= 1.0f || ry <= 1.0f) return;
     uint32_t key = pack_rgb_key(col.r, col.g, col.b);
     g->aura_tick++;
@@ -845,7 +845,7 @@ extern "C" void volly_gpu_draw_aura(VollyWinGpu *g, float cx, float cy, float rx
     g->dc->FillEllipse(ell, br);
 }
 
-extern "C" void volly_gpu_draw_frosted_pill(VollyWinGpu *g, float x, float y, float w, float h, float alpha) {
+extern "C" void rosie_gpu_draw_frosted_pill(RosieWinGpu *g, float x, float y, float w, float h, float alpha) {
     if (!g || alpha <= 0.008f || w <= 2.0f || h <= 2.0f) return;
     float r = h * 0.5f;
 
@@ -913,7 +913,7 @@ extern "C" void volly_gpu_draw_frosted_pill(VollyWinGpu *g, float x, float y, fl
     }
 }
 
-extern "C" void volly_gpu_push_pill_clip(VollyWinGpu *g, float x, float y, float w, float h) {
+extern "C" void rosie_gpu_push_pill_clip(RosieWinGpu *g, float x, float y, float w, float h) {
     if (!g || g->clip_active) return;
     if (!g->clip_geom || fabsf(x - g->clip_x) > 0.25f || fabsf(y - g->clip_y) > 0.25f ||
         fabsf(w - g->clip_w) > 0.25f || fabsf(h - g->clip_h) > 0.25f) {
@@ -935,7 +935,7 @@ extern "C" void volly_gpu_push_pill_clip(VollyWinGpu *g, float x, float y, float
     g->clip_active = true;
 }
 
-extern "C" void volly_gpu_pop_pill_clip(VollyWinGpu *g) {
+extern "C" void rosie_gpu_pop_pill_clip(RosieWinGpu *g) {
     if (!g || !g->clip_active) return;
     g->dc->PopLayer();
     g->clip_active = false;
@@ -943,7 +943,7 @@ extern "C" void volly_gpu_pop_pill_clip(VollyWinGpu *g) {
 
 /* ---------- Crisp GPU Vector Shapes ---------- */
 
-extern "C" void volly_gpu_fill_rrect(VollyWinGpu *g, float x, float y, float w, float h, float r, float cr, float cg, float cb, float ca) {
+extern "C" void rosie_gpu_fill_rrect(RosieWinGpu *g, float x, float y, float w, float h, float r, float cr, float cg, float cb, float ca) {
     if (!g || ca <= 0.004f || w <= 0.1f || h <= 0.1f) return;
     float mr = fminf(r, fminf(w, h) * 0.5f);
     D2D1_COLOR_F c = { cr, cg, cb, ca };
@@ -952,7 +952,7 @@ extern "C" void volly_gpu_fill_rrect(VollyWinGpu *g, float x, float y, float w, 
     g->dc->FillRoundedRectangle(rr, g->solid);
 }
 
-extern "C" void volly_gpu_stroke_rrect(VollyWinGpu *g, float x, float y, float w, float h, float r, float lw, float cr, float cg, float cb, float ca) {
+extern "C" void rosie_gpu_stroke_rrect(RosieWinGpu *g, float x, float y, float w, float h, float r, float lw, float cr, float cg, float cb, float ca) {
     if (!g || ca <= 0.004f || w <= 0.1f || h <= 0.1f) return;
     float mr = fminf(r, fminf(w, h) * 0.5f);
     D2D1_COLOR_F c = { cr, cg, cb, ca };
@@ -961,7 +961,7 @@ extern "C" void volly_gpu_stroke_rrect(VollyWinGpu *g, float x, float y, float w
     g->dc->DrawRoundedRectangle(rr, g->solid, lw, nullptr);
 }
 
-extern "C" void volly_gpu_fill_circle(VollyWinGpu *g, float cx, float cy, float r, float cr, float cg, float cb, float ca) {
+extern "C" void rosie_gpu_fill_circle(RosieWinGpu *g, float cx, float cy, float r, float cr, float cg, float cb, float ca) {
     if (!g || ca <= 0.004f || r <= 0.1f) return;
     D2D1_COLOR_F c = { cr, cg, cb, ca };
     g->solid->SetColor(c);
@@ -969,7 +969,7 @@ extern "C" void volly_gpu_fill_circle(VollyWinGpu *g, float cx, float cy, float 
     g->dc->FillEllipse(ell, g->solid);
 }
 
-extern "C" void volly_gpu_stroke_circle(VollyWinGpu *g, float cx, float cy, float r, float lw, float cr, float cg, float cb, float ca) {
+extern "C" void rosie_gpu_stroke_circle(RosieWinGpu *g, float cx, float cy, float r, float lw, float cr, float cg, float cb, float ca) {
     if (!g || ca <= 0.004f || r <= 0.1f) return;
     D2D1_COLOR_F c = { cr, cg, cb, ca };
     g->solid->SetColor(c);
@@ -977,9 +977,9 @@ extern "C" void volly_gpu_stroke_circle(VollyWinGpu *g, float cx, float cy, floa
     g->dc->DrawEllipse(ell, g->solid, lw, nullptr);
 }
 
-extern "C" void volly_gpu_fill_rrect_3color_grad(
-    VollyWinGpu *g, float x, float y, float full_w, float clip_w, float h, float r,
-    const VollyGlowRgb cols[3], float alpha
+extern "C" void rosie_gpu_fill_rrect_3color_grad(
+    RosieWinGpu *g, float x, float y, float full_w, float clip_w, float h, float r,
+    const RosieGlowRgb cols[3], float alpha
 ) {
     if (!g || alpha <= 0.004f || clip_w <= 0.1f || h <= 0.1f) return;
     uint32_t k0 = pack_rgb_key(cols[0].r, cols[0].g, cols[0].b);
@@ -1010,8 +1010,8 @@ extern "C" void volly_gpu_fill_rrect_3color_grad(
     g->dc->FillRoundedRectangle(rr, g->grad3_br);
 }
 
-extern "C" void volly_gpu_fill_rrect_hsl_bar(
-    VollyWinGpu *g, float x, float y, float w, float h, float r,
+extern "C" void rosie_gpu_fill_rrect_hsl_bar(
+    RosieWinGpu *g, float x, float y, float w, float h, float r,
     int ch, double cur_h, double cur_s, double cur_l, float alpha
 ) {
     if (!g || alpha <= 0.004f || w <= 1.0f || h <= 0.5f) return;
@@ -1032,21 +1032,21 @@ extern "C" void volly_gpu_fill_rrect_hsl_bar(
             n_stops = 13;
             for (int k = 0; k <= 12; k++) {
                 double t = (double)k / 12.0;
-                VollyGlowRgb rc = volly_gpu_hsl_to_rgb(t * 360.0, fmax(0.55, cur_s), dclamp(cur_l, 0.38, 0.65));
+                RosieGlowRgb rc = rosie_gpu_hsl_to_rgb(t * 360.0, fmax(0.55, cur_s), dclamp(cur_l, 0.38, 0.65));
                 stops[k].position = (float)t;
                 stops[k].color    = { (float)rc.r, (float)rc.g, (float)rc.b, 0.96f };
             }
         } else if (ci == 1) {
             n_stops = 2;
-            VollyGlowRgb c0 = volly_gpu_hsl_to_rgb(cur_h, 0.0, cur_l);
-            VollyGlowRgb c1 = volly_gpu_hsl_to_rgb(cur_h, 1.0, cur_l);
+            RosieGlowRgb c0 = rosie_gpu_hsl_to_rgb(cur_h, 0.0, cur_l);
+            RosieGlowRgb c1 = rosie_gpu_hsl_to_rgb(cur_h, 1.0, cur_l);
             stops[0] = { 0.0f, { (float)c0.r, (float)c0.g, (float)c0.b, 0.92f } };
             stops[1] = { 1.0f, { (float)c1.r, (float)c1.g, (float)c1.b, 0.98f } };
         } else {
             n_stops = 3;
-            VollyGlowRgb c0 = volly_gpu_hsl_to_rgb(cur_h, cur_s, 0.20);
-            VollyGlowRgb c1 = volly_gpu_hsl_to_rgb(cur_h, cur_s, 0.52);
-            VollyGlowRgb c2 = volly_gpu_hsl_to_rgb(cur_h, cur_s, 0.85);
+            RosieGlowRgb c0 = rosie_gpu_hsl_to_rgb(cur_h, cur_s, 0.20);
+            RosieGlowRgb c1 = rosie_gpu_hsl_to_rgb(cur_h, cur_s, 0.52);
+            RosieGlowRgb c2 = rosie_gpu_hsl_to_rgb(cur_h, cur_s, 0.85);
             stops[0] = { 0.0f, { (float)c0.r, (float)c0.g, (float)c0.b, 0.94f } };
             stops[1] = { 0.5f, { (float)c1.r, (float)c1.g, (float)c1.b, 0.98f } };
             stops[2] = { 1.0f, { (float)c2.r, (float)c2.g, (float)c2.b, 0.98f } };
@@ -1070,9 +1070,9 @@ extern "C" void volly_gpu_fill_rrect_hsl_bar(
     g->dc->FillRoundedRectangle(rr, g->hsl_br[ci]);
 }
 
-extern "C" void volly_gpu_draw_waveform(
-    VollyWinGpu *g, float cx, float cy, float w, float h,
-    const double *bars, int n, const VollyGlowRgb cols[3], double anim_time, float alpha
+extern "C" void rosie_gpu_draw_waveform(
+    RosieWinGpu *g, float cx, float cy, float w, float h,
+    const double *bars, int n, const RosieGlowRgb cols[3], double anim_time, float alpha
 ) {
     if (!g || !bars || n <= 0 || alpha <= 0.008f) return;
     float x0    = cx - w * 0.5f;
@@ -1085,15 +1085,15 @@ extern "C" void volly_gpu_draw_waveform(
         float bx  = x0 + ((float)i + 0.5f) * step - bar_w * 0.5f;
         float by  = cy - bh * 0.5f;
         double u  = ((double)i / (double)n) - anim_time * 0.22;
-        VollyGlowRgb c = sample_cycle(cols, u);
-        volly_gpu_fill_rrect(g, bx, by, bar_w, bh, bar_w * 0.5f,
+        RosieGlowRgb c = sample_cycle(cols, u);
+        rosie_gpu_fill_rrect(g, bx, by, bar_w, bh, bar_w * 0.5f,
                              (float)c.r, (float)c.g, (float)c.b, (0.72f + 0.28f * val) * alpha);
     }
 }
 
-extern "C" void volly_gpu_draw_sine_ribbon(
-    VollyWinGpu *g, float x, float y, float w, float h,
-    const VollyGlowRgb cols[3], double anim_time, float alpha
+extern "C" void rosie_gpu_draw_sine_ribbon(
+    RosieWinGpu *g, float x, float y, float w, float h,
+    const RosieGlowRgb cols[3], double anim_time, float alpha
 ) {
     if (!g || !g->d2d_fac || w <= 8.0f || alpha <= 0.008f) return;
 
@@ -1124,7 +1124,7 @@ extern "C" void volly_gpu_draw_sine_ribbon(
     double phase = anim_time * 0.52;
     D2D1_GRADIENT_STOP stops[7];
     for (int i = 0; i < 7; i++) {
-        VollyGlowRgb c = sample_cycle(cols, (double)s_pos[i] * 0.88 - phase);
+        RosieGlowRgb c = sample_cycle(cols, (double)s_pos[i] * 0.88 - phase);
         stops[i].position = s_pos[i];
         stops[i].color    = { (float)c.r, (float)c.g, (float)c.b, s_alpha[i] };
     }
@@ -1147,7 +1147,7 @@ extern "C" void volly_gpu_draw_sine_ribbon(
 
 /* ---------- DirectWrite Vector Typography + Continuous GPU Gaussian DoF Blur ---------- */
 
-static IDWriteTextFormat *gpu_get_text_format(VollyWinGpu *g, float size_dip, int weight, int align) {
+static IDWriteTextFormat *gpu_get_text_format(RosieWinGpu *g, float size_dip, int weight, int align) {
     int sx10 = (int)lrintf(size_dip * 10.0f);
     if (sx10 < 80) sx10 = 80;
     for (int i = 0; i < g->fmt_count; i++) {
@@ -1181,7 +1181,7 @@ static IDWriteTextFormat *gpu_get_text_format(VollyWinGpu *g, float size_dip, in
 }
 
 static IDWriteTextLayout *gpu_make_layout(
-    VollyWinGpu *g, const char *utf8, float size_dip, int weight, int align, float max_w, float max_h, bool wrap
+    RosieWinGpu *g, const char *utf8, float size_dip, int weight, int align, float max_w, float max_h, bool wrap
 ) {
     if (!g || !g->dw_fac || !utf8 || !*utf8) return nullptr;
     IDWriteTextFormat *fmt = gpu_get_text_format(g, size_dip, weight, align);
@@ -1200,7 +1200,7 @@ static IDWriteTextLayout *gpu_make_layout(
 }
 
 static GpuLayoutEntry *gpu_get_cached_layout(
-    VollyWinGpu *g, const char *utf8, float size_dip, int weight, int align, bool near_para
+    RosieWinGpu *g, const char *utf8, float size_dip, int weight, int align, bool near_para
 ) {
     if (!g || !g->dw_fac || !utf8 || !*utf8) return nullptr;
     size_t ulen = strlen(utf8);
@@ -1257,8 +1257,8 @@ static GpuLayoutEntry *gpu_get_cached_layout(
     return e;
 }
 
-extern "C" void volly_gpu_measure_text(
-    VollyWinGpu *g, const char *utf8, float size_dip, int weight,
+extern "C" void rosie_gpu_measure_text(
+    RosieWinGpu *g, const char *utf8, float size_dip, int weight,
     float *out_w, float *out_h, float *out_baseline
 ) {
     if (out_w) *out_w = 0.0f;
@@ -1304,8 +1304,8 @@ static void draw_layout_pass(
     dc->DrawTextLayout({ ox, oy }, ly, br, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
 }
 
-extern "C" void volly_gpu_draw_text(
-    VollyWinGpu *g, const char *utf8,
+extern "C" void rosie_gpu_draw_text(
+    RosieWinGpu *g, const char *utf8,
     float x, float cy, int align,
     float size_dip, int weight, float scale, float blur_sigma,
     float r, float gg, float b, float a, bool shadow
@@ -1518,8 +1518,8 @@ extern "C" void volly_gpu_draw_text(
     if (owned_ly) owned_ly->Release();
 }
 
-extern "C" void volly_gpu_draw_text_box(
-    VollyWinGpu *g, const char *utf8,
+extern "C" void rosie_gpu_draw_text_box(
+    RosieWinGpu *g, const char *utf8,
     float x, float y, float w, float h, int align,
     float size_dip, int weight, float blur_sigma,
     float r, float gg, float b, float a, bool shadow
@@ -1561,8 +1561,8 @@ extern "C" void volly_gpu_draw_text_box(
     ly->Release();
 }
 
-extern "C" void volly_gpu_draw_text_baseline(
-    VollyWinGpu *g, const char *utf8,
+extern "C" void rosie_gpu_draw_text_baseline(
+    RosieWinGpu *g, const char *utf8,
     float x, float base_y, float size_dip, int weight, float scale,
     float r, float gg, float b, float a, bool shadow
 ) {

@@ -4,7 +4,7 @@
 
 #include "win_game_guard.h"
 
-#include "core/volly_base.h"
+#include "core/rosie_base.h"
 
 #include <ctype.h>
 #include <dxgi1_4.h>
@@ -46,7 +46,7 @@ static bool check_fullscreen_d3d(char *reason, size_t cap) {
 }
 
 /* Layer 2: Running process path check (catches windowed & half-screen games cleanly). */
-static bool check_game_processes(const VollyConfig *cfg, char *reason, size_t cap) {
+static bool check_game_processes(const RosieConfig *cfg, char *reason, size_t cap) {
     static const char *const kLibraryPaths[] = {
         "\\steamapps\\common\\",
         "\\epic games\\",
@@ -81,7 +81,7 @@ static bool check_game_processes(const VollyConfig *cfg, char *reason, size_t ca
             if (cfg) {
                 for (size_t i = 0; i < cfg->game_mode_processes.len; i++) {
                     const char *want = (const char *)cfg->game_mode_processes.items[i];
-                    if (want && volly_str_ieq(exe_low, want)) {
+                    if (want && rosie_str_ieq(exe_low, want)) {
                         snprintf(reason, cap, "Game process: %.80s", exe_low);
                         found = true;
                         break;
@@ -92,7 +92,7 @@ static bool check_game_processes(const VollyConfig *cfg, char *reason, size_t ca
 
             /* Skip known launchers/helpers before inspecting full path. */
             bool skip = false;
-            for (size_t i = 0; i < VOLLY_ARRAY_LEN(kIgnoreHelpers); i++) {
+            for (size_t i = 0; i < ROSIE_ARRAY_LEN(kIgnoreHelpers); i++) {
                 if (strstr(exe_low, kIgnoreHelpers[i])) { skip = true; break; }
             }
             if (skip) continue;
@@ -108,7 +108,7 @@ static bool check_game_processes(const VollyConfig *cfg, char *reason, size_t ca
 
             char path_low[MAX_PATH];
             wide_to_lower_ascii(wpath, path_low, sizeof(path_low));
-            for (size_t i = 0; i < VOLLY_ARRAY_LEN(kLibraryPaths); i++) {
+            for (size_t i = 0; i < ROSIE_ARRAY_LEN(kLibraryPaths); i++) {
                 if (strstr(path_low, kLibraryPaths[i])) {
                     snprintf(reason, cap, "Windowed/game library app: %.80s", exe_low);
                     found = true;
@@ -123,7 +123,7 @@ static bool check_game_processes(const VollyConfig *cfg, char *reason, size_t ca
 }
 
 /* Layer 3: Live DXGI local VRAM pressure check (catches indie games, Blender, Unreal, etc.). */
-static bool check_dxgi_vram_pressure(const VollyConfig *cfg, char *reason, size_t cap) {
+static bool check_dxgi_vram_pressure(const RosieConfig *cfg, char *reason, size_t cap) {
     static HMODULE                s_dxgi   = NULL;
     static PFN_CreateDXGIFactory1 s_create = NULL;
     if (!s_dxgi) {
@@ -178,8 +178,8 @@ static bool check_dxgi_vram_pressure(const VollyConfig *cfg, char *reason, size_
     return pressured;
 }
 
-VollyGameGuardStatus volly_win_game_guard_check(const VollyConfig *cfg) {
-    VollyGameGuardStatus st;
+RosieGameGuardStatus rosie_win_game_guard_check(const RosieConfig *cfg) {
+    RosieGameGuardStatus st;
     memset(&st, 0, sizeof(st));
     if (cfg && !cfg->game_mode_enabled) return st;
 

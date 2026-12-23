@@ -1,10 +1,10 @@
-/* Volly for Windows — Native C17 Single-Binary Entrypoint (src/win32/win_main.c).
+/* Rosie for Windows — Native C17 Single-Binary Entrypoint (src/win32/win_main.c).
  *
  * Unifies:
  *  - Pure-C17 portable `src/core/` (config, prompts, voice commands, history, spring physics, glow)
- *  - Unified Gemma 4 Audio + LLM engine (`volly_gemma_ctx` via llama.cpp + libmtmd)
+ *  - Unified Gemma 4 Audio + LLM engine (`rosie_gemma_ctx` via llama.cpp + libmtmd)
  *  - Native WASAPI 16 kHz mic capture (`win_audio`)
- *  - Native CPU-only ONNX "Hey Volly" Wake-Word listener (`win_wake`) + Auto-Stop on Silence
+ *  - Native CPU-only ONNX "Hey Rosie" Wake-Word listener (`win_wake`) + Auto-Stop on Silence
  *  - OS-level RegisterHotKey + AltGr-safe WH_KEYBOARD_LL chord hotkeys (`win_hotkeys`)
  *  - Active-window App-Aware SendInput delivery (`win_deliver`)
  *  - 3-layer windowed/fullscreen/DXGI Game Guard (`win_game_guard`) -> 0 MB VRAM while gaming!
@@ -12,19 +12,19 @@
  */
 #define WIN32_LEAN_AND_MEAN
 
-#include "core/volly_audio_dsp.h"
-#include "core/volly_base.h"
-#include "core/volly_config.h"
-#include "core/volly_hallucination.h"
-#include "core/volly_history.h"
-#include "core/volly_media.h"
-#include "core/volly_pipeline.h"
-#include "core/volly_prompt.h"
-#include "core/volly_remote.h"
-#include "core/volly_server.h"
-#include "core/volly_tls.h"
-#ifdef VOLLY_HAS_LLAMA
-  #include "core/volly_gemma_ctx.h"
+#include "core/rosie_audio_dsp.h"
+#include "core/rosie_base.h"
+#include "core/rosie_config.h"
+#include "core/rosie_hallucination.h"
+#include "core/rosie_history.h"
+#include "core/rosie_media.h"
+#include "core/rosie_pipeline.h"
+#include "core/rosie_prompt.h"
+#include "core/rosie_remote.h"
+#include "core/rosie_server.h"
+#include "core/rosie_tls.h"
+#ifdef ROSIE_HAS_LLAMA
+  #include "core/rosie_gemma_ctx.h"
 #endif
 
 #include "win_audio.h"
@@ -48,14 +48,14 @@
 
 #define GUARD_TIMER_ID         2
 #define GUARD_INTERVAL_MS      3000
-#define WM_VOLLY_HUD_LEVEL     (WM_APP + 201)
-#define WM_VOLLY_HUD_CAPTION   (WM_APP + 202)
-#define WM_VOLLY_JOB_DONE      (WM_APP + 203)
-#define WM_VOLLY_HUD_KINETIC   (WM_APP + 204)
-#define WM_VOLLY_WAKE_TRIGGER  (WM_APP + 205)
-#define WM_VOLLY_AUTO_STOP     (WM_APP + 206)
-#define WM_VOLLY_BG_CHUNK      (WM_APP + 207)
-#define WIN_CHUNK_POLL_SAMPLES (VOLLY_WIN_SAMPLE_RATE / 5) /* 200 ms */
+#define WM_ROSIE_HUD_LEVEL     (WM_APP + 201)
+#define WM_ROSIE_HUD_CAPTION   (WM_APP + 202)
+#define WM_ROSIE_JOB_DONE      (WM_APP + 203)
+#define WM_ROSIE_HUD_KINETIC   (WM_APP + 204)
+#define WM_ROSIE_WAKE_TRIGGER  (WM_APP + 205)
+#define WM_ROSIE_AUTO_STOP     (WM_APP + 206)
+#define WM_ROSIE_BG_CHUNK      (WM_APP + 207)
+#define WIN_CHUNK_POLL_SAMPLES (ROSIE_WIN_SAMPLE_RATE / 5) /* 200 ms */
 
 typedef struct {
     size_t count;
@@ -74,16 +74,16 @@ typedef enum {
 typedef struct {
     HINSTANCE        hinst;
     HWND             msg_hwnd;
-    VollyWinHud     *hud;
-    VollyWinWake    *wake;
+    RosieWinHud     *hud;
+    RosieWinWake    *wake;
     char             wake_mic_bound[128];
-    VollyConfig      cfg;
+    RosieConfig      cfg;
     char            *cfg_path;
     char            *ram_hist_path;
     char            *disk_hist_path;
     char             active_lang[16];
     char             active_mic[128];
-    VollyWinMicInfo  tray_mics[VOLLY_WIN_MAX_MICS];
+    RosieWinMicInfo  tray_mics[ROSIE_WIN_MAX_MICS];
     size_t           tray_mic_count;
 
     WinState         state;
@@ -105,8 +105,8 @@ typedef struct {
     bool             speech_heard;
     atomic_bool      auto_stop_posted;
 
-    VollyMutex       pcm_lock;
-    VollyWinAudio   *audio;
+    RosieMutex       pcm_lock;
+    RosieWinAudio   *audio;
     float           *pcm;
     size_t           pcm_len;
     size_t           pcm_cap;
@@ -130,18 +130,18 @@ typedef struct {
     HANDLE           worker_thread;
 
     /* Symmetrical TLS 1.3 Server & Remote Thin-Client */
-    VollyServer       *net_server;
+    RosieServer       *net_server;
     char               srv_bind_active[64];
     int                srv_port_active;
     char               srv_token_active[128];
 
-    VollyRemoteClient *remote;
+    RosieRemoteClient *remote;
     bool               remote_recording;
     char               rem_host_bound[128];
     int                rem_port_bound;
     char               rem_token_bound[128];
     char               rem_pin_bound[65];
-    VollyNetCodec      rem_codec_bound;
+    RosieNetCodec      rem_codec_bound;
 } WinApp;
 
 static WinApp g_app;
@@ -153,9 +153,9 @@ static void sync_remote_client(void);
 
 /* ---------- Windows Symmetrical TLS 1.3 Server & Thin-Client Hooks ---------- */
 
-static void win_srv_get_config(VollyConfig *out_cfg, void *ud) {
+static void win_srv_get_config(RosieConfig *out_cfg, void *ud) {
     (void)ud;
-    volly_config_load(out_cfg, g_app.cfg_path, NULL, NULL);
+    rosie_config_load(out_cfg, g_app.cfg_path, NULL, NULL);
 }
 
 static bool win_srv_is_game_mode(void *ud) {
@@ -165,33 +165,33 @@ static bool win_srv_is_game_mode(void *ud) {
 
 static void win_srv_get_hist(char *ram_out, size_t rcap, char *disk_out, size_t dcap, void *ud) {
     (void)ud;
-    if (ram_out && rcap > 0)   volly_strlcpy(ram_out, g_app.ram_hist_path ? g_app.ram_hist_path : "", rcap);
-    if (disk_out && dcap > 0)  volly_strlcpy(disk_out, g_app.disk_hist_path ? g_app.disk_hist_path : "", dcap);
+    if (ram_out && rcap > 0)   rosie_strlcpy(ram_out, g_app.ram_hist_path ? g_app.ram_hist_path : "", rcap);
+    if (disk_out && dcap > 0)  rosie_strlcpy(disk_out, g_app.disk_hist_path ? g_app.disk_hist_path : "", dcap);
 }
 
 static void win_srv_get_lang(char *out, size_t cap, void *ud) {
     (void)ud;
-    volly_strlcpy(out, g_app.active_lang, cap);
+    rosie_strlcpy(out, g_app.active_lang, cap);
 }
 
 static void win_srv_set_lang(const char *lang, void *ud) {
     (void)ud;
-    if (lang && *lang) volly_strlcpy(g_app.active_lang, lang, sizeof(g_app.active_lang));
+    if (lang && *lang) rosie_strlcpy(g_app.active_lang, lang, sizeof(g_app.active_lang));
 }
 
 static void win_srv_deliver_to_desktop(const char *text, bool auto_submit, void *ud) {
     (void)ud;
     if (text && *text) {
-        volly_win_paste_text(text, g_app.cfg.asr_restore_clipboard, auto_submit);
+        rosie_win_paste_text(text, g_app.cfg.asr_restore_clipboard, auto_submit);
     } else if (auto_submit) {
-        volly_win_send_return();
+        rosie_win_send_return();
     }
 }
 
 static void sync_network_server(void) {
     if (!g_app.cfg.server_enabled) {
         if (g_app.net_server) {
-            volly_server_stop(g_app.net_server);
+            rosie_server_stop(g_app.net_server);
             g_app.net_server = NULL;
         }
         return;
@@ -201,30 +201,30 @@ static void sync_network_server(void) {
     const char *tok = (g_app.cfg.server_token && *g_app.cfg.server_token) ? g_app.cfg.server_token : "";
 
     char gen_tok[65] = "";
-    if (!*tok && volly_tls_generate_token(gen_tok)) {
+    if (!*tok && rosie_tls_generate_token(gen_tok)) {
         tok = gen_tok;
         if (g_app.cfg_path) {
             char qbuf[80];
             snprintf(qbuf, sizeof(qbuf), "\"%s\"", gen_tok);
-            volly_config_write_key(g_app.cfg_path, "server", "token", qbuf);
+            rosie_config_write_key(g_app.cfg_path, "server", "token", qbuf);
             free(g_app.cfg.server_token);
-            g_app.cfg.server_token = volly_strdup(gen_tok);
+            g_app.cfg.server_token = rosie_strdup(gen_tok);
         }
     }
 
     if (g_app.net_server) {
         if (port == g_app.srv_port_active && strcmp(bind_addr, g_app.srv_bind_active) == 0) {
             if (strcmp(tok, g_app.srv_token_active) != 0) {
-                volly_server_set_token(g_app.net_server, tok);
-                volly_strlcpy(g_app.srv_token_active, tok, sizeof(g_app.srv_token_active));
+                rosie_server_set_token(g_app.net_server, tok);
+                rosie_strlcpy(g_app.srv_token_active, tok, sizeof(g_app.srv_token_active));
             }
             return;
         }
-        volly_server_stop(g_app.net_server);
+        rosie_server_stop(g_app.net_server);
         g_app.net_server = NULL;
     }
 
-    VollyServerHooks hooks = {
+    RosieServerHooks hooks = {
         .get_config          = win_srv_get_config,
         .is_game_mode_active = win_srv_is_game_mode,
         .get_history_paths   = win_srv_get_hist,
@@ -233,11 +233,11 @@ static void sync_network_server(void) {
         .deliver_to_desktop  = win_srv_deliver_to_desktop,
         .userdata            = &g_app,
     };
-    g_app.net_server = volly_server_start(bind_addr, port, tok, &hooks);
+    g_app.net_server = rosie_server_start(bind_addr, port, tok, &hooks);
     if (g_app.net_server) {
-        volly_strlcpy(g_app.srv_bind_active, bind_addr, sizeof(g_app.srv_bind_active));
+        rosie_strlcpy(g_app.srv_bind_active, bind_addr, sizeof(g_app.srv_bind_active));
         g_app.srv_port_active = port;
-        volly_strlcpy(g_app.srv_token_active, tok, sizeof(g_app.srv_token_active));
+        rosie_strlcpy(g_app.srv_token_active, tok, sizeof(g_app.srv_token_active));
     }
 }
 
@@ -249,52 +249,52 @@ static void on_win_remote_preview(const VwpPreviewMsg *pm, void *ud) {
     size_t n = pm->word_count > 28 ? 28 : pm->word_count;
     km->count = n;
     for (size_t i = 0; i < n; i++) {
-        volly_strlcpy(km->words[i], pm->words[i].text ? pm->words[i].text : "", sizeof(km->words[i]));
+        rosie_strlcpy(km->words[i], pm->words[i].text ? pm->words[i].text : "", sizeof(km->words[i]));
         float u = (float)pm->words[i].loudness / 255.0f;
         km->u_start[i] = u; km->u_peak[i] = u; km->u_end[i] = u;
     }
-    if (!PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_KINETIC, 0, (LPARAM)km)) free(km);
+    if (!PostMessageW(g_app.msg_hwnd, WM_ROSIE_HUD_KINETIC, 0, (LPARAM)km)) free(km);
 }
 
 static void on_win_remote_delta(const char *partial_text, void *ud) {
     (void)ud;
     if (!g_app.msg_hwnd || !partial_text || !*partial_text) return;
-    char *copy = volly_strdup(partial_text);
-    if (copy && !PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_CAPTION, 0, (LPARAM)copy)) free(copy);
+    char *copy = rosie_strdup(partial_text);
+    if (copy && !PostMessageW(g_app.msg_hwnd, WM_ROSIE_HUD_CAPTION, 0, (LPARAM)copy)) free(copy);
 }
 
 static void on_win_remote_final(const VwpFinalMsg *fm, void *ud) {
     (void)ud;
     if (!fm) return;
     if (!atomic_load(&g_app.cancel_req)) {
-        if (fm->action == VOLLY_PIPE_LANG_SWITCH && fm->next_lang[0]) {
-            volly_strlcpy(g_app.active_lang, fm->next_lang, sizeof(g_app.active_lang));
-        } else if (fm->action == VOLLY_PIPE_SEND_ONLY) {
-            volly_win_send_return();
-        } else if (fm->action == VOLLY_PIPE_DELIVER && fm->final_text && *fm->final_text) {
-            volly_history_append(g_app.ram_hist_path, g_app.disk_hist_path, &g_app.cfg,
+        if (fm->action == ROSIE_PIPE_LANG_SWITCH && fm->next_lang[0]) {
+            rosie_strlcpy(g_app.active_lang, fm->next_lang, sizeof(g_app.active_lang));
+        } else if (fm->action == ROSIE_PIPE_SEND_ONLY) {
+            rosie_win_send_return();
+        } else if (fm->action == ROSIE_PIPE_DELIVER && fm->final_text && *fm->final_text) {
+            rosie_history_append(g_app.ram_hist_path, g_app.disk_hist_path, &g_app.cfg,
                                  fm->final_text, fm->history_tag[0] ? fm->history_tag : "remote");
-            volly_win_paste_text(fm->paste_text ? fm->paste_text : fm->final_text,
+            rosie_win_paste_text(fm->paste_text ? fm->paste_text : fm->final_text,
                                  g_app.cfg.asr_restore_clipboard, fm->auto_submit);
         }
     }
-    if (g_app.msg_hwnd) PostMessageW(g_app.msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+    if (g_app.msg_hwnd) PostMessageW(g_app.msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
 }
 
 static void on_win_remote_lang(const char *lang, void *ud) {
     (void)ud;
-    if (lang && *lang) volly_strlcpy(g_app.active_lang, lang, sizeof(g_app.active_lang));
+    if (lang && *lang) rosie_strlcpy(g_app.active_lang, lang, sizeof(g_app.active_lang));
 }
 
 static void on_win_remote_error(uint16_t code, const char *message, void *ud) {
     (void)code; (void)message; (void)ud;
-    if (g_app.msg_hwnd) PostMessageW(g_app.msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+    if (g_app.msg_hwnd) PostMessageW(g_app.msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
 }
 
 static void sync_remote_client(void) {
     if (!g_app.cfg.remote_enabled || !g_app.cfg.remote_host || !*g_app.cfg.remote_host) {
         if (g_app.remote) {
-            volly_remote_destroy(g_app.remote);
+            rosie_remote_destroy(g_app.remote);
             g_app.remote = NULL;
         }
         return;
@@ -307,7 +307,7 @@ static void sync_remote_client(void) {
     int port = g_app.cfg.remote_port > 0 ? g_app.cfg.remote_port : 7878;
     const char *tok = g_app.cfg.remote_token ? g_app.cfg.remote_token : "";
     const char *pin = g_app.cfg.remote_cert_pin ? g_app.cfg.remote_cert_pin : "";
-    VollyNetCodec codec = g_app.cfg.remote_codec;
+    RosieNetCodec codec = g_app.cfg.remote_codec;
 
     if (g_app.remote &&
         strcmp(host, g_app.rem_host_bound) == 0 &&
@@ -318,20 +318,20 @@ static void sync_remote_client(void) {
         return;
     }
     if (g_app.remote) {
-        volly_remote_destroy(g_app.remote);
+        rosie_remote_destroy(g_app.remote);
         g_app.remote = NULL;
     }
 
-    VollyRemoteParams p;
+    RosieRemoteParams p;
     memset(&p, 0, sizeof(p));
-    volly_strlcpy(p.host, host, sizeof(p.host));
+    rosie_strlcpy(p.host, host, sizeof(p.host));
     p.port = port;
-    volly_strlcpy(p.token, tok, sizeof(p.token));
-    volly_strlcpy(p.cert_pin, pin, sizeof(p.cert_pin));
-    volly_strlcpy(p.device_name, "volly-windows", sizeof(p.device_name));
+    rosie_strlcpy(p.token, tok, sizeof(p.token));
+    rosie_strlcpy(p.cert_pin, pin, sizeof(p.cert_pin));
+    rosie_strlcpy(p.device_name, "rosie-windows", sizeof(p.device_name));
     p.codec_pref = codec;
 
-    VollyRemoteCallbacks cbs = {
+    RosieRemoteCallbacks cbs = {
         .on_preview   = on_win_remote_preview,
         .on_delta     = on_win_remote_delta,
         .on_final     = on_win_remote_final,
@@ -339,33 +339,33 @@ static void sync_remote_client(void) {
         .on_error     = on_win_remote_error,
         .userdata     = &g_app,
     };
-    g_app.remote = volly_remote_create(&p, &cbs);
-    volly_strlcpy(g_app.rem_host_bound, host, sizeof(g_app.rem_host_bound));
+    g_app.remote = rosie_remote_create(&p, &cbs);
+    rosie_strlcpy(g_app.rem_host_bound, host, sizeof(g_app.rem_host_bound));
     g_app.rem_port_bound = port;
-    volly_strlcpy(g_app.rem_token_bound, tok, sizeof(g_app.rem_token_bound));
-    volly_strlcpy(g_app.rem_pin_bound, pin, sizeof(g_app.rem_pin_bound));
+    rosie_strlcpy(g_app.rem_token_bound, tok, sizeof(g_app.rem_token_bound));
+    rosie_strlcpy(g_app.rem_pin_bound, pin, sizeof(g_app.rem_pin_bound));
     g_app.rem_codec_bound = codec;
 }
 
 static void update_tray_tooltip(void) {
     wchar_t tip[128];
     if (g_app.state == WIN_STATE_RECORDING) {
-        swprintf(tip, 128, L"Volly — Recording (%hs)...", g_app.active_lang);
+        swprintf(tip, 128, L"Rosie — Recording (%hs)...", g_app.active_lang);
     } else if (g_app.state == WIN_STATE_PROCESSING) {
-        swprintf(tip, 128, L"Volly — Polishing (%hs)...", g_app.active_lang);
+        swprintf(tip, 128, L"Rosie — Polishing (%hs)...", g_app.active_lang);
     } else if (g_app.manual_game_mode || g_app.auto_game_mode) {
-        swprintf(tip, 128, L"Volly — Game Mode (0 MB VRAM)");
-    } else if (volly_win_wake_is_running(g_app.wake)) {
-        swprintf(tip, 128, L"Volly — Ready (%hs) | \"Hey Volly\" or RCtrl+RAlt", g_app.active_lang);
+        swprintf(tip, 128, L"Rosie — Game Mode (0 MB VRAM)");
+    } else if (rosie_win_wake_is_running(g_app.wake)) {
+        swprintf(tip, 128, L"Rosie — Ready (%hs) | \"Hey Rosie\" or RCtrl+RAlt", g_app.active_lang);
     } else {
-        swprintf(tip, 128, L"Volly — Ready (%hs) | RCtrl+RAlt", g_app.active_lang);
+        swprintf(tip, 128, L"Rosie — Ready (%hs) | RCtrl+RAlt", g_app.active_lang);
     }
-    volly_win_tray_set_tooltip(tip);
+    rosie_win_tray_set_tooltip(tip);
 }
 
 static void unload_models_now(void) {
-#ifdef VOLLY_HAS_LLAMA
-    volly_gemma_unload();
+#ifdef ROSIE_HAS_LLAMA
+    rosie_gemma_unload();
 #endif
     g_app.model_loaded = false;
 }
@@ -373,7 +373,7 @@ static void unload_models_now(void) {
 static void on_win_wake_triggered(float score, void *userdata) {
     WinApp *a = (WinApp *)userdata;
     if (!a || !a->msg_hwnd) return;
-    PostMessageW(a->msg_hwnd, WM_VOLLY_WAKE_TRIGGER, (WPARAM)(int)(score * 1000.0f), 0);
+    PostMessageW(a->msg_hwnd, WM_ROSIE_WAKE_TRIGGER, (WPARAM)(int)(score * 1000.0f), 0);
 }
 
 static void sync_wake_listener(void) {
@@ -382,33 +382,33 @@ static void sync_wake_listener(void) {
              && g_app.state == WIN_STATE_IDLE
              && !g_app.manual_game_mode
              && !g_app.auto_game_mode
-             && !volly_win_settings_is_open()
-             && !volly_win_picker_is_open();
+             && !rosie_win_settings_is_open()
+             && !rosie_win_picker_is_open();
 
-    bool running = volly_win_wake_is_running(g_app.wake);
+    bool running = rosie_win_wake_is_running(g_app.wake);
     bool mic_changed = strcmp(g_app.wake_mic_bound, g_app.active_mic) != 0;
 
     if (!want) {
         if (running) {
-            volly_win_wake_stop(g_app.wake);
+            rosie_win_wake_stop(g_app.wake);
             update_tray_tooltip();
         }
         return;
     }
 
     if (!running || mic_changed) {
-        if (volly_win_wake_start(g_app.wake, &g_app.cfg, g_app.active_mic, on_win_wake_triggered, &g_app)) {
-            volly_strlcpy(g_app.wake_mic_bound, g_app.active_mic, sizeof(g_app.wake_mic_bound));
+        if (rosie_win_wake_start(g_app.wake, &g_app.cfg, g_app.active_mic, on_win_wake_triggered, &g_app)) {
+            rosie_strlcpy(g_app.wake_mic_bound, g_app.active_mic, sizeof(g_app.wake_mic_bound));
         }
         update_tray_tooltip();
     }
 }
 
-#ifdef VOLLY_HAS_LLAMA
+#ifdef ROSIE_HAS_LLAMA
 static void post_hud_caption(const char *text) {
     if (!g_app.msg_hwnd) return;
-    char *copy = volly_strdup(text ? text : "");
-    if (copy && !PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_CAPTION, 0, (LPARAM)copy)) {
+    char *copy = rosie_strdup(text ? text : "");
+    if (copy && !PostMessageW(g_app.msg_hwnd, WM_ROSIE_HUD_CAPTION, 0, (LPARAM)copy)) {
         free(copy);
     }
 }
@@ -419,26 +419,26 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
     WinApp *a = (WinApp *)userdata;
     if (!a || !samples || count == 0) return;
 
-    double norm = volly_pipeline_measure_level(samples, count, &a->cfg);
+    double norm = rosie_pipeline_measure_level(samples, count, &a->cfg);
     atomic_store(&a->hud_level_milli, (int)(norm * 1000.0));
     if (!atomic_exchange(&a->hud_level_pending, true)) {
-        PostMessageW(a->msg_hwnd, WM_VOLLY_HUD_LEVEL, 0, 0);
+        PostMessageW(a->msg_hwnd, WM_ROSIE_HUD_LEVEL, 0, 0);
     }
 
     bool trigger_auto_stop = false;
     bool had_speech        = false;
     bool trigger_bg_chunk  = false;
 
-    volly_mutex_lock(&a->pcm_lock);
+    rosie_mutex_lock(&a->pcm_lock);
     if (a->state == WIN_STATE_RECORDING) {
         if (a->remote_recording && a->remote) {
-            volly_remote_feed_pcm(a->remote, samples, count);
+            rosie_remote_feed_pcm(a->remote, samples, count);
         } else {
             size_t avail = (a->pcm_len < a->max_samples) ? (a->max_samples - a->pcm_len) : 0;
             size_t take  = (count < avail) ? count : avail;
             if (take > 0) {
                 if (a->pcm_len + take > a->pcm_cap) {
-                    size_t nc = a->pcm_cap ? a->pcm_cap * 2 : (size_t)(VOLLY_WIN_SAMPLE_RATE * 8);
+                    size_t nc = a->pcm_cap ? a->pcm_cap * 2 : (size_t)(ROSIE_WIN_SAMPLE_RATE * 8);
                     while (nc < a->pcm_len + take) nc *= 2;
                     if (nc > a->max_samples) nc = a->max_samples;
                     float *nb = (float *)realloc(a->pcm, nc * sizeof(float));
@@ -458,8 +458,8 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
                 a->pcm_len > a->committed_samples &&
                 a->pcm_len >= a->last_chunk_check_samples + WIN_CHUNK_POLL_SAMPLES) {
                 a->last_chunk_check_samples = a->pcm_len;
-                VollyChunkDecision cdec = volly_audio_chunker_check(
-                    a->pcm, a->pcm_len, a->committed_samples, VOLLY_WIN_SAMPLE_RATE, a->cfg.audio_noise_gate_db
+                RosieChunkDecision cdec = rosie_audio_chunker_check(
+                    a->pcm, a->pcm_len, a->committed_samples, ROSIE_WIN_SAMPLE_RATE, a->cfg.audio_noise_gate_db
                 );
                 if (cdec.should_split && cdec.split_sample > a->committed_samples) {
                     a->pending_split_sample = cdec.split_sample;
@@ -470,8 +470,8 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
             }
         }
 
-        /* Auto-Stop on Silence (matches Linux Volly hands-free ergonomics). */
-        int64_t now = volly_time_monotonic_us();
+        /* Auto-Stop on Silence (matches Linux Rosie hands-free ergonomics). */
+        int64_t now = rosie_time_monotonic_us();
         if (norm > 0.08) {
             a->speech_heard   = true;
             a->last_speech_us = now;
@@ -493,18 +493,18 @@ static void on_win_pcm(const float *samples, size_t count, void *userdata) {
             }
         }
     }
-    volly_mutex_unlock(&a->pcm_lock);
+    rosie_mutex_unlock(&a->pcm_lock);
 
     if (trigger_bg_chunk) {
-        PostMessageW(a->msg_hwnd, WM_VOLLY_BG_CHUNK, 0, 0);
+        PostMessageW(a->msg_hwnd, WM_ROSIE_BG_CHUNK, 0, 0);
     }
     if (trigger_auto_stop && !atomic_exchange(&a->auto_stop_posted, true)) {
-        PostMessageW(a->msg_hwnd, WM_VOLLY_AUTO_STOP, (WPARAM)(had_speech ? 1 : 0), 0);
+        PostMessageW(a->msg_hwnd, WM_ROSIE_AUTO_STOP, (WPARAM)(had_speech ? 1 : 0), 0);
     }
 }
 
-#ifdef VOLLY_HAS_LLAMA
-static float win_slice_energy(const float *pcm, size_t n, size_t s0, size_t s1, const VollyConfig *cfg) {
+#ifdef ROSIE_HAS_LLAMA
+static float win_slice_energy(const float *pcm, size_t n, size_t s0, size_t s1, const RosieConfig *cfg) {
     if (!pcm || n == 0 || s1 <= s0) return 0.40f;
     if (s1 > n) s1 = n;
     double sum = 0.0;
@@ -532,7 +532,7 @@ static float win_slice_energy(const float *pcm, size_t n, size_t s0, size_t s1, 
 static size_t win_find_speech_span(
     const float *pcm, size_t n, float min_rms, size_t *start_out, size_t *end_out
 ) {
-    const size_t frame = VOLLY_WIN_SAMPLE_RATE / 20; /* 50 ms */
+    const size_t frame = ROSIE_WIN_SAMPLE_RATE / 20; /* 50 ms */
     size_t first = n, last = 0, active = 0;
     for (size_t pos = 0; pos + frame <= n; pos += frame) {
         double sq = 0.0;
@@ -563,13 +563,13 @@ static void post_hud_kinetic_words(const WinPrevWord *committed, size_t c_cnt, c
     size_t start = (total > 28) ? (total - 28) : 0;
     for (size_t idx = start; idx < total && km->count < 28; idx++) {
         const WinPrevWord *w = (idx < c_cnt) ? &committed[idx] : &active[idx - c_cnt];
-        volly_strlcpy(km->words[km->count], w->text, sizeof(km->words[0]));
+        rosie_strlcpy(km->words[km->count], w->text, sizeof(km->words[0]));
         km->u_start[km->count] = w->u_start;
         km->u_peak[km->count]  = w->u_peak;
         km->u_end[km->count]   = w->u_end;
         km->count++;
     }
-    if (km->count == 0 || !PostMessageW(g_app.msg_hwnd, WM_VOLLY_HUD_KINETIC, 0, (LPARAM)km)) free(km);
+    if (km->count == 0 || !PostMessageW(g_app.msg_hwnd, WM_ROSIE_HUD_KINETIC, 0, (LPARAM)km)) free(km);
 }
 
 static void win_norm_alnum(const char *s, char *out, size_t cap) {
@@ -586,7 +586,7 @@ static void win_norm_alnum(const char *s, char *out, size_t cap) {
 
 static size_t merge_words_lcp_with_energy(
     const WinPrevWord *prev, size_t prev_n,
-    const char *text, const float *pcm, size_t n, const VollyConfig *cfg,
+    const char *text, const float *pcm, size_t n, const RosieConfig *cfg,
     WinPrevWord *out, size_t cap
 ) {
     char toks[32][64];
@@ -612,12 +612,12 @@ static size_t merge_words_lcp_with_energy(
         win_norm_alnum(toks[lcp], k2, sizeof(k2));
         if (strcmp(k1, k2) != 0) break;
         out[lcp] = prev[lcp];
-        volly_strlcpy(out[lcp].text, toks[lcp], sizeof(out[lcp].text));
+        rosie_strlcpy(out[lcp].text, toks[lcp], sizeof(out[lcp].text));
         lcp++;
     }
 
     for (size_t i = lcp; i < cnt; i++) {
-        volly_strlcpy(out[i].text, toks[i], sizeof(out[i].text));
+        rosie_strlcpy(out[i].text, toks[i], sizeof(out[i].text));
         size_t w0  = (i * n) / cnt;
         size_t w1  = ((i + 1) * n) / cnt;
         size_t wm1 = w0 + (w1 - w0) / 3;
@@ -635,7 +635,7 @@ static size_t merge_words_lcp_with_energy(
 
 static DWORD WINAPI win_preview_worker(LPVOID arg) {
     WinApp *a = (WinApp *)arg;
-    const size_t max_win = (size_t)VOLLY_WIN_SAMPLE_RATE * 6;
+    const size_t max_win = (size_t)ROSIE_WIN_SAMPLE_RATE * 6;
     float *snap = (float *)malloc(max_win * sizeof(float));
     if (!snap) return 0;
 
@@ -653,9 +653,9 @@ static DWORD WINAPI win_preview_worker(LPVOID arg) {
 
         size_t n = 0;
         size_t total_len = 0;
-        volly_mutex_lock(&a->pcm_lock);
+        rosie_mutex_lock(&a->pcm_lock);
         total_len = a->pcm_len;
-        if (a->pcm && total_len > phrase_start && total_len > last_seen + (size_t)(VOLLY_WIN_SAMPLE_RATE / 4)) {
+        if (a->pcm && total_len > phrase_start && total_len > last_seen + (size_t)(ROSIE_WIN_SAMPLE_RATE / 4)) {
             if (total_len - phrase_start > max_win) {
                 /* Commit previous active phrase words before sliding the window! */
                 for (size_t i = 0; i < active_n; i++) {
@@ -666,16 +666,16 @@ static DWORD WINAPI win_preview_worker(LPVOID arg) {
                     committed[committed_n++] = active[i];
                 }
                 active_n = 0;
-                phrase_start = total_len - (size_t)(VOLLY_WIN_SAMPLE_RATE / 2);
+                phrase_start = total_len - (size_t)(ROSIE_WIN_SAMPLE_RATE / 2);
             }
             n = total_len - phrase_start;
             if (n > max_win) n = max_win;
             memcpy(snap, a->pcm + phrase_start, n * sizeof(float));
             last_seen = total_len;
         }
-        volly_mutex_unlock(&a->pcm_lock);
+        rosie_mutex_unlock(&a->pcm_lock);
 
-        if (n < (size_t)(VOLLY_WIN_SAMPLE_RATE / 2)) continue;
+        if (n < (size_t)(ROSIE_WIN_SAMPLE_RATE / 2)) continue;
 
         double gain = a->cfg.audio_gain > 0.1 ? a->cfg.audio_gain : 1.0;
         float min_rms = (float)(pow(10.0, a->cfg.audio_noise_gate_db / 20.0) / gain) * 0.55f;
@@ -684,7 +684,7 @@ static DWORD WINAPI win_preview_worker(LPVOID arg) {
         if (speech_ms < 180) continue;
 
         /* Unified pure-C17 fast preview engine (auto-gain, UTF-8 sanitize, refusal & hallucination guard!) */
-        char *clean = volly_pipeline_transcribe_preview(
+        char *clean = rosie_pipeline_transcribe_preview(
             &a->cfg, snap, n, a->active_lang, &a->cancel_req, NULL
         );
 
@@ -701,7 +701,7 @@ static DWORD WINAPI win_preview_worker(LPVOID arg) {
             a->model_loaded = true;
 
             /* If speaker paused >= 750 ms after speech, commit this phrase cleanly! */
-            if (n > sp1 + (size_t)(VOLLY_WIN_SAMPLE_RATE * 75 / 100)) {
+            if (n > sp1 + (size_t)(ROSIE_WIN_SAMPLE_RATE * 75 / 100)) {
                 for (size_t i = 0; i < active_n; i++) {
                     if (committed_n >= 128) {
                         memmove(&committed[0], &committed[1], 127 * sizeof(WinPrevWord));
@@ -741,55 +741,55 @@ static DWORD WINAPI win_chunk_worker(LPVOID arg) {
     bool chunk_send = false;
     double enc_ms = 0.0, tot_ms = 0.0, polish_ms = 0.0;
 
-#ifdef VOLLY_HAS_LLAMA
+#ifdef ROSIE_HAS_LLAMA
     if (!atomic_load(&a->cancel_req) && job->pcm && job->pcm_len > 0) {
-        const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
+        const char *profile = a->cfg.app_aware ? rosie_win_active_app_profile() : "prose";
         char prev_ctx[192] = {0};
-        volly_mutex_lock(&a->pcm_lock);
+        rosie_mutex_lock(&a->pcm_lock);
         if (a->committed_text && *a->committed_text) {
             size_t cl = strlen(a->committed_text);
-            volly_strlcpy(prev_ctx, cl > 160 ? (a->committed_text + cl - 160) : a->committed_text, sizeof(prev_ctx));
+            rosie_strlcpy(prev_ctx, cl > 160 ? (a->committed_text + cl - 160) : a->committed_text, sizeof(prev_ctx));
         }
-        volly_mutex_unlock(&a->pcm_lock);
+        rosie_mutex_unlock(&a->pcm_lock);
 
-        char *raw = volly_pipeline_transcribe_audio_ex(
+        char *raw = rosie_pipeline_transcribe_audio_ex(
             &a->cfg, job->pcm, job->pcm_len, job->lang, profile, prev_ctx[0] ? prev_ctx : NULL,
             false, 384, &a->cancel_req, NULL, NULL, &enc_ms, &tot_ms
         );
         if (raw && *raw && !atomic_load(&a->cancel_req)) {
             a->model_loaded = true;
-            int64_t pt0 = volly_time_monotonic_us();
-            text = volly_pipeline_polish_chunk(&a->cfg, raw, profile, volly_pipeline_gemma_llm_ops(), NULL, NULL, &chunk_send);
-            polish_ms = (double)(volly_time_monotonic_us() - pt0) / 1000.0;
+            int64_t pt0 = rosie_time_monotonic_us();
+            text = rosie_pipeline_polish_chunk(&a->cfg, raw, profile, rosie_pipeline_gemma_llm_ops(), NULL, NULL, &chunk_send);
+            polish_ms = (double)(rosie_time_monotonic_us() - pt0) / 1000.0;
         }
         free(raw);
     }
 #endif
 
     bool trigger_send_stop = false;
-    volly_mutex_lock(&a->pcm_lock);
+    rosie_mutex_lock(&a->pcm_lock);
     if (!atomic_load(&a->cancel_req)) {
         if (text && *text) {
             if (a->committed_text && *a->committed_text) {
-                char *joined = volly_join_transcript_chunks(a->committed_text, text);
+                char *joined = rosie_join_transcript_chunks(a->committed_text, text);
                 if (joined) { free(a->committed_text); a->committed_text = joined; }
             } else {
                 free(a->committed_text);
-                a->committed_text = volly_strdup(text);
+                a->committed_text = rosie_strdup(text);
             }
-            volly_win_log("chunk [%s]: %.1fs -> %.0f+%.0f ms (enc=%.0f ms%s)",
+            rosie_win_log("chunk [%s]: %.1fs -> %.0f+%.0f ms (enc=%.0f ms%s)",
                           job->reason ? job->reason : "pause",
-                          (double)job->pcm_len / (double)VOLLY_WIN_SAMPLE_RATE, tot_ms, polish_ms, enc_ms,
+                          (double)job->pcm_len / (double)ROSIE_WIN_SAMPLE_RATE, tot_ms, polish_ms, enc_ms,
                           chunk_send ? ", SEND" : "");
         }
         a->committed_samples = job->chunk_end;
         if (chunk_send && a->state == WIN_STATE_RECORDING) trigger_send_stop = true;
     }
     a->chunk_running = false;
-    volly_mutex_unlock(&a->pcm_lock);
+    rosie_mutex_unlock(&a->pcm_lock);
 
     if (trigger_send_stop && a->msg_hwnd) {
-        PostMessageW(a->msg_hwnd, WM_VOLLY_HOTKEY, (WPARAM)VOLLY_HK_SUBMIT_ENTER, 0);
+        PostMessageW(a->msg_hwnd, WM_ROSIE_HOTKEY, (WPARAM)ROSIE_HK_SUBMIT_ENTER, 0);
     }
 
     free(text);
@@ -814,31 +814,31 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     WinApp *a   = &g_app;
 
     /* Wait for any in-flight background chunk first so committed_samples & committed_text are final. */
-    volly_mutex_lock(&a->pcm_lock);
+    rosie_mutex_lock(&a->pcm_lock);
     HANDLE ct = a->chunk_thread;
     a->chunk_thread = NULL;
-    volly_mutex_unlock(&a->pcm_lock);
+    rosie_mutex_unlock(&a->pcm_lock);
     if (ct) {
         WaitForSingleObject(ct, 10000);
         CloseHandle(ct);
-        volly_mutex_lock(&a->pcm_lock);
+        rosie_mutex_lock(&a->pcm_lock);
         job->tail_start = a->committed_samples;
-        volly_mutex_unlock(&a->pcm_lock);
+        rosie_mutex_unlock(&a->pcm_lock);
     }
 
-    const char *profile = a->cfg.app_aware ? volly_win_active_app_profile() : "prose";
+    const char *profile = a->cfg.app_aware ? rosie_win_active_app_profile() : "prose";
     char *tail_result = NULL;
 
-    volly_mutex_lock(&a->pcm_lock);
+    rosie_mutex_lock(&a->pcm_lock);
     char *bg_prefix = a->committed_text;
     a->committed_text    = NULL;
     a->committed_samples = 0;
-    volly_mutex_unlock(&a->pcm_lock);
+    rosie_mutex_unlock(&a->pcm_lock);
 
     bool has_bg_prefix = (bg_prefix != NULL && *bg_prefix != '\0');
     bool tail_send = false;
 
-#ifdef VOLLY_HAS_LLAMA
+#ifdef ROSIE_HAS_LLAMA
     const char *prev_ctx = NULL;
     if (has_bg_prefix) {
         size_t pl = strlen(bg_prefix);
@@ -846,7 +846,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     }
     size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
     if (!atomic_load(&a->cancel_req) && job->pcm && tail_len > 0) {
-        tail_result = volly_pipeline_transcribe_audio_ex(
+        tail_result = rosie_pipeline_transcribe_audio_ex(
             &a->cfg,
             job->pcm + job->tail_start,
             tail_len,
@@ -864,8 +864,8 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
         if (tail_result) a->model_loaded = true;
     }
     if (has_bg_prefix && tail_result && *tail_result && !job->voice_edit && !atomic_load(&a->cancel_req)) {
-        char *tp = volly_pipeline_polish_chunk(
-            &a->cfg, tail_result, profile, volly_pipeline_gemma_llm_ops(),
+        char *tp = rosie_pipeline_polish_chunk(
+            &a->cfg, tail_result, profile, rosie_pipeline_gemma_llm_ops(),
             on_win_stream_partial, NULL, &tail_send
         );
         free(tail_result);
@@ -877,11 +877,11 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
 
     char *combined = NULL;
     if (has_bg_prefix && tail_result && *tail_result) {
-        combined = volly_join_transcript_chunks(bg_prefix, tail_result);
+        combined = rosie_join_transcript_chunks(bg_prefix, tail_result);
     } else if (has_bg_prefix) {
-        combined = volly_strdup(bg_prefix);
+        combined = rosie_strdup(bg_prefix);
     } else if (tail_result && *tail_result) {
-        combined = volly_strdup(tail_result);
+        combined = rosie_strdup(tail_result);
     }
     free(bg_prefix);
     free(tail_result);
@@ -890,12 +890,12 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
         free(combined);
         free(job->selection);
         free(job);
-        PostMessageW(a->msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+        PostMessageW(a->msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
         return 0;
     }
 
     /* Execute the EXACT SAME pure-C17 unified pipeline as Linux! */
-    VollyPipelineInput pin = {
+    RosiePipelineInput pin = {
         .cfg              = &a->cfg,
         .raw_transcript   = combined,
         .pause_buffer     = a->pause_buffer,
@@ -905,59 +905,59 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
         .is_paused        = job->paused_seg,
         .submit_armed     = job->auto_submit || tail_send,
         .skip_llm_cleanup = has_bg_prefix && !job->voice_edit,
-        .llm              = volly_pipeline_gemma_llm_ops(),
-#ifdef VOLLY_HAS_LLAMA
+        .llm              = rosie_pipeline_gemma_llm_ops(),
+#ifdef ROSIE_HAS_LLAMA
         .on_partial       = on_win_stream_partial,
 #else
         .on_partial       = NULL,
 #endif
         .userdata         = NULL,
     };
-    VollyPipelineResult pres;
-    volly_pipeline_process_transcript(&pin, &pres);
+    RosiePipelineResult pres;
+    rosie_pipeline_process_transcript(&pin, &pres);
     free(combined);
     free(job->selection);
     free(job);
 
-    if (pres.action == VOLLY_PIPE_BUFFERED) {
+    if (pres.action == ROSIE_PIPE_BUFFERED) {
         free(a->pause_buffer);
         a->pause_buffer = pres.new_pause_buffer;
         pres.new_pause_buffer = NULL;
-        volly_pipeline_result_clear(&pres);
-        PostMessageW(a->msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+        rosie_pipeline_result_clear(&pres);
+        PostMessageW(a->msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
         return 0;
     }
 
     free(a->pause_buffer);
     a->pause_buffer = NULL;
 
-    if (pres.action == VOLLY_PIPE_LANG_SWITCH && pres.next_lang[0]) {
-        volly_strlcpy(a->active_lang, pres.next_lang, sizeof(a->active_lang));
-    } else if (pres.action == VOLLY_PIPE_SEND_ONLY) {
-        volly_win_send_return();
-    } else if (pres.action == VOLLY_PIPE_DELIVER && pres.final_text && *pres.final_text) {
+    if (pres.action == ROSIE_PIPE_LANG_SWITCH && pres.next_lang[0]) {
+        rosie_strlcpy(a->active_lang, pres.next_lang, sizeof(a->active_lang));
+    } else if (pres.action == ROSIE_PIPE_SEND_ONLY) {
+        rosie_win_send_return();
+    } else if (pres.action == ROSIE_PIPE_DELIVER && pres.final_text && *pres.final_text) {
         size_t fl = strlen(pres.final_text);
-        volly_strlcpy(a->last_sentence, (fl > 180) ? (pres.final_text + fl - 180) : pres.final_text, sizeof(a->last_sentence));
-        volly_history_append(a->ram_hist_path, a->disk_hist_path, &a->cfg, pres.final_text, pres.history_tag);
-        volly_win_paste_text(pres.paste_text ? pres.paste_text : pres.final_text, a->cfg.asr_restore_clipboard, pres.auto_submit);
+        rosie_strlcpy(a->last_sentence, (fl > 180) ? (pres.final_text + fl - 180) : pres.final_text, sizeof(a->last_sentence));
+        rosie_history_append(a->ram_hist_path, a->disk_hist_path, &a->cfg, pres.final_text, pres.history_tag);
+        rosie_win_paste_text(pres.paste_text ? pres.paste_text : pres.final_text, a->cfg.asr_restore_clipboard, pres.auto_submit);
     }
-    volly_pipeline_result_clear(&pres);
+    rosie_pipeline_result_clear(&pres);
 
     if (a->manual_game_mode || a->auto_game_mode || a->cfg.asr_on_demand_loading) {
         unload_models_now();
     }
 
-    PostMessageW(a->msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+    PostMessageW(a->msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
     return 0;
 }
 
 static void start_recording(bool voice_edit, bool from_wake) {
     if (g_app.state != WIN_STATE_IDLE) return;
-    if (volly_win_settings_is_open()) volly_win_settings_request_close();
-    if (volly_win_picker_is_open())   volly_win_picker_close();
+    if (rosie_win_settings_is_open()) rosie_win_settings_request_close();
+    if (rosie_win_picker_is_open())   rosie_win_picker_close();
 
     /* Stop idle wake listener first so WASAPI hands the mic cleanly to recording. */
-    if (g_app.wake) volly_win_wake_stop(g_app.wake);
+    if (g_app.wake) rosie_win_wake_stop(g_app.wake);
 
     if (g_app.worker_thread) {
         WaitForSingleObject(g_app.worker_thread, 3000);
@@ -966,7 +966,7 @@ static void start_recording(bool voice_edit, bool from_wake) {
     }
 
     free(g_app.edit_selection);
-    g_app.edit_selection    = voice_edit ? volly_win_capture_selection() : NULL;
+    g_app.edit_selection    = voice_edit ? rosie_win_capture_selection() : NULL;
     g_app.voice_edit_active = (g_app.edit_selection != NULL);
     g_app.auto_submit_armed = false;
     g_app.paused            = false;
@@ -974,8 +974,8 @@ static void start_recording(bool voice_edit, bool from_wake) {
     atomic_store(&g_app.cancel_req, false);
     atomic_store(&g_app.auto_stop_posted, false);
 
-    int64_t now = volly_time_monotonic_us();
-    volly_mutex_lock(&g_app.pcm_lock);
+    int64_t now = rosie_time_monotonic_us();
+    rosie_mutex_lock(&g_app.pcm_lock);
     free(g_app.pcm);
     free(g_app.committed_text);
     g_app.committed_text           = NULL;
@@ -985,20 +985,20 @@ static void start_recording(bool voice_edit, bool from_wake) {
     g_app.pending_split_reason     = NULL;
     g_app.chunk_running            = false;
     g_app.chunk_queued             = false;
-    g_app.pcm_cap        = (size_t)(VOLLY_WIN_SAMPLE_RATE * 8);
+    g_app.pcm_cap        = (size_t)(ROSIE_WIN_SAMPLE_RATE * 8);
     g_app.pcm            = (float *)calloc(g_app.pcm_cap, sizeof(float));
     g_app.pcm_len        = 0;
-    g_app.max_samples    = (size_t)g_app.cfg.asr_max_duration_secs * (size_t)VOLLY_WIN_SAMPLE_RATE;
+    g_app.max_samples    = (size_t)g_app.cfg.asr_max_duration_secs * (size_t)ROSIE_WIN_SAMPLE_RATE;
     g_app.rec_start_us   = now;
     g_app.last_speech_us = now;
     g_app.speech_heard   = false;
     g_app.state          = WIN_STATE_RECORDING;
     g_app.remote_recording = false;
-    volly_mutex_unlock(&g_app.pcm_lock);
+    rosie_mutex_unlock(&g_app.pcm_lock);
 
     if (g_app.cfg.remote_enabled && g_app.remote) {
-        const char *profile = g_app.cfg.app_aware ? volly_win_active_app_profile() : "prose";
-        VollyRemoteSessionOpts ropts = {
+        const char *profile = g_app.cfg.app_aware ? rosie_win_active_app_profile() : "prose";
+        RosieRemoteSessionOpts ropts = {
             .cleanup_mode     = g_app.cfg.cleanup_mode,
             .preview_enabled  = g_app.cfg.preview_enabled,
             .commands_enabled = g_app.cfg.commands_enabled,
@@ -1009,10 +1009,10 @@ static void start_recording(bool voice_edit, bool from_wake) {
             .app_profile      = profile ? profile : "prose",
             .edit_selection   = g_app.edit_selection,
         };
-        if (volly_remote_start_session(g_app.remote, &ropts) > 0) {
-            volly_mutex_lock(&g_app.pcm_lock);
+        if (rosie_remote_start_session(g_app.remote, &ropts) > 0) {
+            rosie_mutex_lock(&g_app.pcm_lock);
             g_app.remote_recording = true;
-            volly_mutex_unlock(&g_app.pcm_lock);
+            rosie_mutex_unlock(&g_app.pcm_lock);
         } else if (!g_app.cfg.remote_auto_fallback) {
             g_app.state = WIN_STATE_IDLE;
             sync_wake_listener();
@@ -1020,27 +1020,27 @@ static void start_recording(bool voice_edit, bool from_wake) {
         }
     }
 
-    g_app.audio = volly_win_audio_start(g_app.active_mic, on_win_pcm, &g_app);
+    g_app.audio = rosie_win_audio_start(g_app.active_mic, on_win_pcm, &g_app);
     if (!g_app.audio) {
-        if (g_app.remote_recording && g_app.remote) volly_remote_cancel_session(g_app.remote);
+        if (g_app.remote_recording && g_app.remote) rosie_remote_cancel_session(g_app.remote);
         g_app.remote_recording = false;
-        volly_win_log("audio: failed to open WASAPI capture device '%s'", g_app.active_mic);
+        rosie_win_log("audio: failed to open WASAPI capture device '%s'", g_app.active_mic);
         g_app.state = WIN_STATE_IDLE;
         sync_wake_listener();
         return;
     }
 
     if (g_app.cfg.audio_auto_pause_media) {
-        volly_media_pause_if_playing();
+        rosie_media_pause_if_playing();
     }
 
-    volly_win_hotkeys_set_recording(true);
-    volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_RECORDING, g_app.voice_edit_active);
+    rosie_win_hotkeys_set_recording(true);
+    rosie_win_hud_set_mode(g_app.hud, ROSIE_GLOW_RECORDING, g_app.voice_edit_active);
     update_tray_tooltip();
 
-#ifdef VOLLY_HAS_LLAMA
+#ifdef ROSIE_HAS_LLAMA
     if (!g_app.remote_recording && g_app.cfg.preview_enabled) {
-        volly_gemma_set_preempt_preview(false);
+        rosie_gemma_set_preempt_preview(false);
         atomic_store(&g_app.preview_active, true);
         g_app.preview_thread = CreateThread(NULL, 0, win_preview_worker, &g_app, 0, NULL);
     }
@@ -1050,33 +1050,33 @@ static void start_recording(bool voice_edit, bool from_wake) {
 static void stop_recording(bool paused_seg, bool auto_submit) {
     if (g_app.state != WIN_STATE_RECORDING) return;
 
-    volly_win_hotkeys_set_recording(false);
+    rosie_win_hotkeys_set_recording(false);
     atomic_store(&g_app.preview_active, false);
 
-    volly_mutex_lock(&g_app.pcm_lock);
+    rosie_mutex_lock(&g_app.pcm_lock);
     bool was_remote = g_app.remote_recording;
     g_app.remote_recording = false;
-    volly_mutex_unlock(&g_app.pcm_lock);
+    rosie_mutex_unlock(&g_app.pcm_lock);
 
     if (was_remote) {
         if (g_app.audio) {
-            volly_win_audio_stop(g_app.audio);
+            rosie_win_audio_stop(g_app.audio);
             g_app.audio = NULL;
         }
         g_app.state = WIN_STATE_PROCESSING;
-        volly_win_hud_set_stage(g_app.hud, g_app.voice_edit_active ? "Editing" : "Polishing");
-        volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_TRANSCRIBING, g_app.voice_edit_active);
+        rosie_win_hud_set_stage(g_app.hud, g_app.voice_edit_active ? "Editing" : "Polishing");
+        rosie_win_hud_set_mode(g_app.hud, ROSIE_GLOW_TRANSCRIBING, g_app.voice_edit_active);
         update_tray_tooltip();
-        if (!g_app.remote || !volly_remote_stop_session(g_app.remote, auto_submit, paused_seg)) {
-            PostMessageW(g_app.msg_hwnd, WM_VOLLY_JOB_DONE, 0, 0);
+        if (!g_app.remote || !rosie_remote_stop_session(g_app.remote, auto_submit, paused_seg)) {
+            PostMessageW(g_app.msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
         }
         return;
     }
-#ifdef VOLLY_HAS_LLAMA
-    volly_gemma_set_preempt_preview(true);
+#ifdef ROSIE_HAS_LLAMA
+    rosie_gemma_set_preempt_preview(true);
 #endif
     if (g_app.audio) {
-        volly_win_audio_stop(g_app.audio);
+        rosie_win_audio_stop(g_app.audio);
         g_app.audio = NULL;
     }
     if (g_app.preview_thread) {
@@ -1084,19 +1084,19 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
         CloseHandle(g_app.preview_thread);
         g_app.preview_thread = NULL;
     }
-#ifdef VOLLY_HAS_LLAMA
-    volly_gemma_set_preempt_preview(false);
+#ifdef ROSIE_HAS_LLAMA
+    rosie_gemma_set_preempt_preview(false);
 #endif
 
     WinJob *job = (WinJob *)calloc(1, sizeof(WinJob));
     if (!job) {
         g_app.state = WIN_STATE_IDLE;
-        volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_HIDDEN, false);
+        rosie_win_hud_set_mode(g_app.hud, ROSIE_GLOW_HIDDEN, false);
         sync_wake_listener();
         return;
     }
 
-    volly_mutex_lock(&g_app.pcm_lock);
+    rosie_mutex_lock(&g_app.pcm_lock);
     job->pcm        = g_app.pcm;
     job->pcm_len    = g_app.pcm_len;
     job->tail_start = g_app.committed_samples;
@@ -1104,17 +1104,17 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
     g_app.pcm_len   = 0;
     g_app.pcm_cap   = 0;
     g_app.state     = WIN_STATE_PROCESSING;
-    volly_mutex_unlock(&g_app.pcm_lock);
+    rosie_mutex_unlock(&g_app.pcm_lock);
 
     job->voice_edit  = g_app.voice_edit_active;
     job->paused_seg  = paused_seg;
     job->auto_submit = auto_submit;
     job->selection   = g_app.edit_selection;
     g_app.edit_selection = NULL;
-    volly_strlcpy(job->lang, g_app.active_lang, sizeof(job->lang));
+    rosie_strlcpy(job->lang, g_app.active_lang, sizeof(job->lang));
 
-    volly_win_hud_set_stage(g_app.hud, job->voice_edit ? "Editing" : "Polishing");
-    volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_TRANSCRIBING, job->voice_edit);
+    rosie_win_hud_set_stage(g_app.hud, job->voice_edit ? "Editing" : "Polishing");
+    rosie_win_hud_set_mode(g_app.hud, ROSIE_GLOW_TRANSCRIBING, job->voice_edit);
     update_tray_tooltip();
 
     g_app.worker_thread = CreateThread(NULL, 0, win_transcribe_worker, job, 0, NULL);
@@ -1123,16 +1123,16 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
 static void cancel_recording(void) {
     atomic_store(&g_app.cancel_req, true);
     atomic_store(&g_app.preview_active, false);
-    volly_win_hotkeys_set_recording(false);
+    rosie_win_hotkeys_set_recording(false);
     if (g_app.remote_recording && g_app.remote) {
         g_app.remote_recording = false;
-        volly_remote_cancel_session(g_app.remote);
+        rosie_remote_cancel_session(g_app.remote);
     }
-#ifdef VOLLY_HAS_LLAMA
-    volly_gemma_set_preempt_preview(true);
+#ifdef ROSIE_HAS_LLAMA
+    rosie_gemma_set_preempt_preview(true);
 #endif
     if (g_app.audio) {
-        volly_win_audio_stop(g_app.audio);
+        rosie_win_audio_stop(g_app.audio);
         g_app.audio = NULL;
     }
     if (g_app.preview_thread) {
@@ -1140,10 +1140,10 @@ static void cancel_recording(void) {
         CloseHandle(g_app.preview_thread);
         g_app.preview_thread = NULL;
     }
-#ifdef VOLLY_HAS_LLAMA
-    volly_gemma_set_preempt_preview(false);
+#ifdef ROSIE_HAS_LLAMA
+    rosie_gemma_set_preempt_preview(false);
 #endif
-    volly_mutex_lock(&g_app.pcm_lock);
+    rosie_mutex_lock(&g_app.pcm_lock);
     HANDLE ct = g_app.chunk_thread;
     g_app.chunk_thread = NULL;
     free(g_app.pcm);
@@ -1153,7 +1153,7 @@ static void cancel_recording(void) {
     g_app.committed_samples = 0;
     g_app.pcm_len = g_app.pcm_cap = 0;
     g_app.state = WIN_STATE_IDLE;
-    volly_mutex_unlock(&g_app.pcm_lock);
+    rosie_mutex_unlock(&g_app.pcm_lock);
     if (ct) {
         WaitForSingleObject(ct, 3000);
         CloseHandle(ct);
@@ -1165,10 +1165,10 @@ static void cancel_recording(void) {
     g_app.wake_session = false;
 
     if (g_app.cfg.audio_auto_pause_media) {
-        volly_media_resume_paused();
+        rosie_media_resume_paused();
     }
 
-    volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_HIDDEN, false);
+    rosie_win_hud_set_mode(g_app.hud, ROSIE_GLOW_HIDDEN, false);
     sync_wake_listener();
     update_tray_tooltip();
 }
@@ -1178,48 +1178,48 @@ static void switch_language(void) {
     const char *p = g_app.cfg.primary_language ? g_app.cfg.primary_language : "en";
     const char *s = g_app.cfg.secondary_language ? g_app.cfg.secondary_language : "tr";
     char prev[16];
-    volly_strlcpy(prev, g_app.active_lang, sizeof(prev));
-    const char *nx = volly_str_ieq(g_app.active_lang, p) ? s : p;
-    volly_strlcpy(g_app.active_lang, nx, sizeof(g_app.active_lang));
+    rosie_strlcpy(prev, g_app.active_lang, sizeof(prev));
+    const char *nx = rosie_str_ieq(g_app.active_lang, p) ? s : p;
+    rosie_strlcpy(g_app.active_lang, nx, sizeof(g_app.active_lang));
     if (g_app.cfg.remote_enabled && g_app.remote) {
-        volly_remote_lang_op(g_app.remote, VWP_LANG_SET, g_app.active_lang);
+        rosie_remote_lang_op(g_app.remote, VWP_LANG_SET, g_app.active_lang);
     }
-    volly_win_hud_show_lang_badge(g_app.hud, prev, g_app.active_lang, &g_app.cfg);
+    rosie_win_hud_show_lang_badge(g_app.hud, prev, g_app.active_lang, &g_app.cfg);
     update_tray_tooltip();
 }
 
 static void on_win_picker_done(const char *selected_text, bool copy_only, void *userdata) {
     (void)userdata;
     if (selected_text && *selected_text) {
-        if (copy_only) volly_win_copy_text(selected_text);
-        else           volly_win_paste_text(selected_text, g_app.cfg.asr_restore_clipboard, false);
+        if (copy_only) rosie_win_copy_text(selected_text);
+        else           rosie_win_paste_text(selected_text, g_app.cfg.asr_restore_clipboard, false);
     }
     sync_wake_listener();
 }
 
 static void open_history_picker(void) {
-    if (volly_win_picker_is_open()) {
-        volly_win_picker_close();
+    if (rosie_win_picker_is_open()) {
+        rosie_win_picker_close();
         return;
     }
     if (g_app.state != WIN_STATE_IDLE) return;
-    if (volly_win_settings_is_open()) volly_win_settings_request_close();
+    if (rosie_win_settings_is_open()) rosie_win_settings_request_close();
 
-    VollyVec entries;
-    volly_history_load(g_app.ram_hist_path, g_app.disk_hist_path, &g_app.cfg, &entries);
+    RosieVec entries;
+    rosie_history_load(g_app.ram_hist_path, g_app.disk_hist_path, &g_app.cfg, &entries);
     if (entries.len == 0) {
-        volly_vec_clear(&entries);
+        rosie_vec_clear(&entries);
         return;
     }
-    if (g_app.wake) volly_win_wake_stop(g_app.wake);
-    volly_win_picker_open(g_app.hinst, &g_app.cfg, g_app.active_lang, &entries, on_win_picker_done, NULL);
-    volly_vec_clear(&entries);
+    if (g_app.wake) rosie_win_wake_stop(g_app.wake);
+    rosie_win_picker_open(g_app.hinst, &g_app.cfg, g_app.active_lang, &entries, on_win_picker_done, NULL);
+    rosie_vec_clear(&entries);
 }
 
-static void on_win_settings_changed(const VollyConfig *cfg, void *userdata) {
+static void on_win_settings_changed(const RosieConfig *cfg, void *userdata) {
     (void)userdata;
     if (g_app.hud && cfg) {
-        volly_win_hud_reload_config(g_app.hud, cfg);
+        rosie_win_hud_reload_config(g_app.hud, cfg);
     }
     sync_wake_listener();
     sync_network_server();
@@ -1228,18 +1228,18 @@ static void on_win_settings_changed(const VollyConfig *cfg, void *userdata) {
 }
 
 static void open_quick_settings(void) {
-    if (volly_win_settings_is_open()) {
-        volly_win_settings_request_close();
+    if (rosie_win_settings_is_open()) {
+        rosie_win_settings_request_close();
         return;
     }
-    if (volly_win_picker_is_open()) volly_win_picker_close();
+    if (rosie_win_picker_is_open()) rosie_win_picker_close();
     if (g_app.state == WIN_STATE_RECORDING) cancel_recording();
     if (g_app.state != WIN_STATE_IDLE) return;
 
     /* Pause idle wake listener while Settings is open so Custom Theme Studio can open the mic cleanly. */
-    if (g_app.wake) volly_win_wake_stop(g_app.wake);
+    if (g_app.wake) rosie_win_wake_stop(g_app.wake);
 
-    volly_win_settings_open(
+    rosie_win_settings_open(
         g_app.hinst,
         &g_app.cfg,
         g_app.cfg_path,
@@ -1254,7 +1254,7 @@ static void open_quick_settings(void) {
 static void run_guard_and_idle_tick(void) {
     if (g_app.state != WIN_STATE_IDLE) return;
 
-    VollyGameGuardStatus gs = volly_win_game_guard_check(&g_app.cfg);
+    RosieGameGuardStatus gs = rosie_win_game_guard_check(&g_app.cfg);
     if (gs.active && !g_app.auto_game_mode) {
         g_app.auto_game_mode = true;
         if (g_app.model_loaded) unload_models_now();
@@ -1271,7 +1271,7 @@ static void run_guard_and_idle_tick(void) {
     int limit_s = g_app.cfg.asr_idle_unload_secs > 0
         ? g_app.cfg.asr_idle_unload_secs : g_app.cfg.llm_idle_unload_secs;
     if (limit_s > 0 && g_app.model_loaded && g_app.last_activity_us > 0) {
-        int64_t idle_s = (volly_time_monotonic_us() - g_app.last_activity_us) / 1000000LL;
+        int64_t idle_s = (rosie_time_monotonic_us() - g_app.last_activity_us) / 1000000LL;
         if (idle_s >= limit_s) {
             unload_models_now();
         }
@@ -1281,16 +1281,16 @@ static void run_guard_and_idle_tick(void) {
 static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_HOTKEY:
-            volly_win_hotkeys_handle_wm_hotkey(wp);
+            rosie_win_hotkeys_handle_wm_hotkey(wp);
             return 0;
 
-        case WM_VOLLY_HOTKEY:
-            switch ((VollyWinHotkeyAction)wp) {
-                case VOLLY_HK_TOGGLE_RECORD:
+        case WM_ROSIE_HOTKEY:
+            switch ((RosieWinHotkeyAction)wp) {
+                case ROSIE_HK_TOGGLE_RECORD:
                     if (g_app.state == WIN_STATE_RECORDING) stop_recording(false, false);
                     else if (g_app.state == WIN_STATE_IDLE) start_recording(false, false);
                     break;
-                case VOLLY_HK_PAUSE_TOGGLE:
+                case ROSIE_HK_PAUSE_TOGGLE:
                     if (g_app.state == WIN_STATE_RECORDING) {
                         g_app.paused = true;
                         stop_recording(true, false);
@@ -1299,45 +1299,45 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         start_recording(false, false);
                     }
                     break;
-                case VOLLY_HK_SWITCH_LANG:
+                case ROSIE_HK_SWITCH_LANG:
                     switch_language();
                     break;
-                case VOLLY_HK_SUBMIT_ENTER:
+                case ROSIE_HK_SUBMIT_ENTER:
                     if (g_app.state == WIN_STATE_RECORDING) stop_recording(false, true);
                     break;
-                case VOLLY_HK_CANCEL:
+                case ROSIE_HK_CANCEL:
                     cancel_recording();
                     break;
-                case VOLLY_HK_VOICE_EDIT:
+                case ROSIE_HK_VOICE_EDIT:
                     if (g_app.state == WIN_STATE_IDLE) start_recording(true, false);
                     else if (g_app.state == WIN_STATE_RECORDING) stop_recording(false, false);
                     break;
-                case VOLLY_HK_HISTORY_PICK:
+                case ROSIE_HK_HISTORY_PICK:
                     open_history_picker();
                     break;
-                case VOLLY_HK_SETTINGS:
+                case ROSIE_HK_SETTINGS:
                     open_quick_settings();
                     break;
             }
             return 0;
 
-        case WM_VOLLY_WAKE_TRIGGER:
-            if (g_app.state == WIN_STATE_IDLE && !volly_win_settings_is_open() && !volly_win_picker_is_open()) {
+        case WM_ROSIE_WAKE_TRIGGER:
+            if (g_app.state == WIN_STATE_IDLE && !rosie_win_settings_is_open() && !rosie_win_picker_is_open()) {
                 start_recording(false, true);
             }
             return 0;
 
-        case WM_VOLLY_AUTO_STOP:
+        case WM_ROSIE_AUTO_STOP:
             if (g_app.state == WIN_STATE_RECORDING) {
                 if (wp) stop_recording(false, false);
                 else    cancel_recording();
             }
             return 0;
 
-        case WM_VOLLY_BG_CHUNK: {
+        case WM_ROSIE_BG_CHUNK: {
             WinChunkJob *cj = NULL;
             HANDLE old_ct = NULL;
-            volly_mutex_lock(&g_app.pcm_lock);
+            rosie_mutex_lock(&g_app.pcm_lock);
             g_app.chunk_queued = false;
             if (g_app.state == WIN_STATE_RECORDING && !g_app.chunk_running) {
                 size_t cut = g_app.pending_split_sample;
@@ -1352,7 +1352,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             cj->pcm_len   = n;
                             cj->chunk_end = cut;
                             cj->reason    = g_app.pending_split_reason;
-                            volly_strlcpy(cj->lang, g_app.active_lang, sizeof(cj->lang));
+                            rosie_strlcpy(cj->lang, g_app.active_lang, sizeof(cj->lang));
                             g_app.chunk_running = true;
                             old_ct = g_app.chunk_thread;
                             g_app.chunk_thread = NULL;
@@ -1363,7 +1363,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                 }
             }
-            volly_mutex_unlock(&g_app.pcm_lock);
+            rosie_mutex_unlock(&g_app.pcm_lock);
             if (old_ct) {
                 WaitForSingleObject(old_ct, 3000);
                 CloseHandle(old_ct);
@@ -1371,13 +1371,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (cj) {
                 HANDLE th = CreateThread(NULL, 0, win_chunk_worker, cj, 0, NULL);
                 if (th) {
-                    volly_mutex_lock(&g_app.pcm_lock);
+                    rosie_mutex_lock(&g_app.pcm_lock);
                     g_app.chunk_thread = th;
-                    volly_mutex_unlock(&g_app.pcm_lock);
+                    rosie_mutex_unlock(&g_app.pcm_lock);
                 } else {
-                    volly_mutex_lock(&g_app.pcm_lock);
+                    rosie_mutex_lock(&g_app.pcm_lock);
                     g_app.chunk_running = false;
-                    volly_mutex_unlock(&g_app.pcm_lock);
+                    rosie_mutex_unlock(&g_app.pcm_lock);
                     free(cj->pcm);
                     free(cj);
                 }
@@ -1385,52 +1385,52 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
 
-        case WM_VOLLY_HUD_LEVEL:
+        case WM_ROSIE_HUD_LEVEL:
             atomic_store(&g_app.hud_level_pending, false);
-            volly_win_hud_set_level(g_app.hud, (float)atomic_load(&g_app.hud_level_milli) / 1000.0f);
+            rosie_win_hud_set_level(g_app.hud, (float)atomic_load(&g_app.hud_level_milli) / 1000.0f);
             return 0;
 
-        case WM_VOLLY_HUD_CAPTION: {
+        case WM_ROSIE_HUD_CAPTION: {
             char *txt = (char *)lp;
             if (txt) {
-                volly_win_hud_set_caption(g_app.hud, txt);
+                rosie_win_hud_set_caption(g_app.hud, txt);
                 free(txt);
             }
             return 0;
         }
 
-        case WM_VOLLY_HUD_KINETIC: {
+        case WM_ROSIE_HUD_KINETIC: {
             WinKineticMsg *km = (WinKineticMsg *)lp;
             if (km) {
-                VollyWinCaptionWord words[28];
+                RosieWinCaptionWord words[28];
                 for (size_t i = 0; i < km->count; i++) {
                     words[i].text    = km->words[i];
                     words[i].u_start = km->u_start[i];
                     words[i].u_peak  = km->u_peak[i];
                     words[i].u_end   = km->u_end[i];
                 }
-                volly_win_hud_set_kinetic_caption(g_app.hud, words, km->count, g_app.cfg.preview_expressive);
+                rosie_win_hud_set_kinetic_caption(g_app.hud, words, km->count, g_app.cfg.preview_expressive);
                 free(km);
             }
             return 0;
         }
 
-        case WM_VOLLY_JOB_DONE:
+        case WM_ROSIE_JOB_DONE:
             g_app.state            = WIN_STATE_IDLE;
             g_app.wake_session     = false;
-            g_app.last_activity_us = volly_time_monotonic_us();
+            g_app.last_activity_us = rosie_time_monotonic_us();
             if (!g_app.paused && g_app.cfg.audio_auto_pause_media) {
-                volly_media_resume_paused();
+                rosie_media_resume_paused();
             }
-            volly_win_hud_set_mode(g_app.hud, VOLLY_GLOW_HIDDEN, false);
+            rosie_win_hud_set_mode(g_app.hud, ROSIE_GLOW_HIDDEN, false);
             sync_wake_listener();
             update_tray_tooltip();
             return 0;
 
-        case WM_VOLLY_TRAY:
+        case WM_ROSIE_TRAY:
             if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
-                g_app.tray_mic_count = volly_win_audio_list_devices(g_app.tray_mics, VOLLY_WIN_MAX_MICS);
-                volly_win_tray_show_menu(
+                g_app.tray_mic_count = rosie_win_audio_list_devices(g_app.tray_mics, ROSIE_WIN_MAX_MICS);
+                rosie_win_tray_show_menu(
                     hwnd,
                     g_app.state == WIN_STATE_RECORDING,
                     g_app.active_lang,
@@ -1447,47 +1447,47 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_COMMAND: {
             UINT cmd = LOWORD(wp);
-            if (cmd == VOLLY_TRAY_CMD_MIC_DEFAULT) {
+            if (cmd == ROSIE_TRAY_CMD_MIC_DEFAULT) {
                 g_app.active_mic[0] = '\0';
                 sync_wake_listener();
                 return 0;
             }
-            if (cmd >= VOLLY_TRAY_CMD_MIC_BASE &&
-                cmd < (UINT)(VOLLY_TRAY_CMD_MIC_BASE + (int)g_app.tray_mic_count)) {
-                size_t idx = (size_t)(cmd - VOLLY_TRAY_CMD_MIC_BASE);
-                volly_strlcpy(g_app.active_mic, g_app.tray_mics[idx].name, sizeof(g_app.active_mic));
+            if (cmd >= ROSIE_TRAY_CMD_MIC_BASE &&
+                cmd < (UINT)(ROSIE_TRAY_CMD_MIC_BASE + (int)g_app.tray_mic_count)) {
+                size_t idx = (size_t)(cmd - ROSIE_TRAY_CMD_MIC_BASE);
+                rosie_strlcpy(g_app.active_mic, g_app.tray_mics[idx].name, sizeof(g_app.active_mic));
                 sync_wake_listener();
                 return 0;
             }
             switch (cmd) {
-                case VOLLY_TRAY_CMD_TOGGLE_RECORD:
+                case ROSIE_TRAY_CMD_TOGGLE_RECORD:
                     if (g_app.state == WIN_STATE_RECORDING) stop_recording(false, false);
                     else if (g_app.state == WIN_STATE_IDLE) start_recording(false, false);
                     break;
-                case VOLLY_TRAY_CMD_SWITCH_LANG:
+                case ROSIE_TRAY_CMD_SWITCH_LANG:
                     switch_language();
                     break;
-                case VOLLY_TRAY_CMD_HISTORY_PICK:
+                case ROSIE_TRAY_CMD_HISTORY_PICK:
                     open_history_picker();
                     break;
-                case VOLLY_TRAY_CMD_SETTINGS:
+                case ROSIE_TRAY_CMD_SETTINGS:
                     open_quick_settings();
                     break;
-                case VOLLY_TRAY_CMD_GAME_MODE:
+                case ROSIE_TRAY_CMD_GAME_MODE:
                     g_app.manual_game_mode = !g_app.manual_game_mode;
                     if (g_app.manual_game_mode) unload_models_now();
                     sync_wake_listener();
                     update_tray_tooltip();
                     break;
-                case VOLLY_TRAY_CMD_FREE_VRAM:
+                case ROSIE_TRAY_CMD_FREE_VRAM:
                     unload_models_now();
                     break;
-                case VOLLY_TRAY_CMD_OPEN_CONFIG:
+                case ROSIE_TRAY_CMD_OPEN_CONFIG:
                     if (g_app.cfg_path) {
                         ShellExecuteA(NULL, "open", g_app.cfg_path, NULL, NULL, SW_SHOWNORMAL);
                     }
                     break;
-                case VOLLY_TRAY_CMD_QUIT:
+                case ROSIE_TRAY_CMD_QUIT:
                     DestroyWindow(hwnd);
                     break;
             }
@@ -1495,7 +1495,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         case WM_TIMER:
-            if (volly_win_hotkeys_on_timer(hwnd, wp)) return 0;
+            if (rosie_win_hotkeys_on_timer(hwnd, wp)) return 0;
             if (wp == GUARD_TIMER_ID) run_guard_and_idle_tick();
             return 0;
 
@@ -1507,9 +1507,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 static void ensure_starter_config(const char *path) {
-    if (!path || volly_fs_exists(path)) return;
+    if (!path || rosie_fs_exists(path)) return;
     static const char *kStarter =
-        "# Volly for Windows configuration (%APPDATA%\\volly\\config.toml)\n\n"
+        "# Rosie for Windows configuration (%APPDATA%\\rosie\\config.toml)\n\n"
         "[hud]\n"
         "position = \"bottom-center\"\n"
         "palette = \"gemini\"\n"
@@ -1519,7 +1519,7 @@ static void ensure_starter_config(const char *path) {
         "cleanup_mode = \"faithful\"\n"
         "idle_unload_secs = 300\n"
         "app_aware = true\n"
-        "vocabulary = [\"Volly\", \"C17\", \"Vulkan\"]\n\n"
+        "vocabulary = [\"Rosie\", \"C17\", \"Vulkan\"]\n\n"
         "[asr]\n"
         "idle_unload_secs = 300\n"
         "restore_clipboard = true\n\n"
@@ -1535,7 +1535,7 @@ static void ensure_starter_config(const char *path) {
         "secondary = \"tr\"\n\n"
         "[wake]\n"
         "enabled = true\n"
-        "model = \"hey_volly\"\n"
+        "model = \"hey_rosie\"\n"
         "threshold = 0.50\n"
         "auto_stop = true\n"
         "auto_stop_silence_ms = 2200\n\n"
@@ -1547,21 +1547,21 @@ static void ensure_starter_config(const char *path) {
         "[commands]\n"
         "enabled = true\n"
         "trailing_send = true\n";
-    volly_fs_write_atomic(path, kStarter, strlen(kStarter));
+    rosie_fs_write_atomic(path, kStarter, strlen(kStarter));
 }
 
 int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     (void)hprev; (void)show;
 
-    volly_win_init_dpi();
+    rosie_win_init_dpi();
 
-    /* Live GPU showcase mode (`volly.exe --preview`) for verifying 144 Hz DirectComposition HUD */
+    /* Live GPU showcase mode (`rosie.exe --preview`) for verifying 144 Hz DirectComposition HUD */
     if (cmdline && strstr(cmdline, "--preview")) {
-        VollyConfig pcfg = {0};
-        volly_config_load(&pcfg, NULL, NULL, NULL);
-        VollyWinHud *phud = volly_win_hud_create(hinst, &pcfg);
+        RosieConfig pcfg = {0};
+        rosie_config_load(&pcfg, NULL, NULL, NULL);
+        RosieWinHud *phud = rosie_win_hud_create(hinst, &pcfg);
         if (phud) {
-            static const VollyWinCaptionWord kDemo[] = {
+            static const RosieWinCaptionWord kDemo[] = {
                 { "whisper", 0.06f, 0.10f, 0.08f },
                 { "softly,", 0.12f, 0.16f, 0.14f },
                 { "speak",   0.42f, 0.50f, 0.45f },
@@ -1570,43 +1570,43 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
                 { "SHOUT",   0.92f, 1.00f, 0.94f },
                 { "LOUD!",   0.95f, 1.00f, 0.90f },
             };
-            volly_win_hud_set_mode(phud, VOLLY_GLOW_RECORDING, false);
-            volly_win_hud_set_kinetic_caption(phud, kDemo, VOLLY_ARRAY_LEN(kDemo), VOLLY_EXPR_CHAR);
-            int64_t t0 = volly_time_monotonic_us();
+            rosie_win_hud_set_mode(phud, ROSIE_GLOW_RECORDING, false);
+            rosie_win_hud_set_kinetic_caption(phud, kDemo, ROSIE_ARRAY_LEN(kDemo), ROSIE_EXPR_CHAR);
+            int64_t t0 = rosie_time_monotonic_us();
             MSG pmsg;
             bool stage_set = false, lang_set = false;
-            while ((volly_time_monotonic_us() - t0) < 9500000LL) {
-                double el = (double)(volly_time_monotonic_us() - t0) / 1000000.0;
+            while ((rosie_time_monotonic_us() - t0) < 9500000LL) {
+                double el = (double)(rosie_time_monotonic_us() - t0) / 1000000.0;
                 if (el < 4.2) {
-                    volly_win_hud_set_level(phud, 0.25f + 0.65f * fabsf(sinf((float)el * 5.2f)));
+                    rosie_win_hud_set_level(phud, 0.25f + 0.65f * fabsf(sinf((float)el * 5.2f)));
                 } else if (el < 7.0) {
                     if (!stage_set) {
                         stage_set = true;
-                        volly_win_hud_set_stage(phud, "Polishing");
-                        volly_win_hud_set_mode(phud, VOLLY_GLOW_TRANSCRIBING, false);
+                        rosie_win_hud_set_stage(phud, "Polishing");
+                        rosie_win_hud_set_mode(phud, ROSIE_GLOW_TRANSCRIBING, false);
                     }
                 } else if (!lang_set) {
                     lang_set = true;
-                    volly_win_hud_set_mode(phud, VOLLY_GLOW_HIDDEN, false);
-                    volly_win_hud_set_caption(phud, "");
-                    volly_map_set(&pcfg.lang_themes, "tr", volly_strdup("crimson"));
-                    volly_win_hud_show_lang_badge(phud, "en", "tr", &pcfg);
+                    rosie_win_hud_set_mode(phud, ROSIE_GLOW_HIDDEN, false);
+                    rosie_win_hud_set_caption(phud, "");
+                    rosie_map_set(&pcfg.lang_themes, "tr", rosie_strdup("crimson"));
+                    rosie_win_hud_show_lang_badge(phud, "en", "tr", &pcfg);
                 }
                 while (PeekMessageW(&pmsg, NULL, 0, 0, PM_REMOVE)) {
                     TranslateMessage(&pmsg);
                     DispatchMessageW(&pmsg);
                 }
-                volly_win_dwm_flush();
-                volly_win_hud_tick(phud);
+                rosie_win_dwm_flush();
+                rosie_win_hud_tick(phud);
             }
-            volly_win_hud_destroy(phud);
+            rosie_win_hud_destroy(phud);
         }
-        volly_config_clear(&pcfg);
+        rosie_config_clear(&pcfg);
         return 0;
     }
 
     /* Single-instance guard */
-    HANDLE inst_mtx = CreateMutexW(NULL, TRUE, L"Local\\VollyWindowsDaemonMutex");
+    HANDLE inst_mtx = CreateMutexW(NULL, TRUE, L"Local\\RosieWindowsDaemonMutex");
     if (!inst_mtx || GetLastError() == ERROR_ALREADY_EXISTS) {
         if (inst_mtx) CloseHandle(inst_mtx);
         return 0;
@@ -1614,49 +1614,49 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
 
     memset(&g_app, 0, sizeof(g_app));
     g_app.hinst = hinst;
-    volly_mutex_init(&g_app.pcm_lock);
+    rosie_mutex_init(&g_app.pcm_lock);
 
-    g_app.cfg_path = volly_config_default_path();
+    g_app.cfg_path = rosie_config_default_path();
     ensure_starter_config(g_app.cfg_path);
-    volly_config_load(&g_app.cfg, g_app.cfg_path, NULL, NULL);
-    volly_strlcpy(g_app.active_lang,
+    rosie_config_load(&g_app.cfg, g_app.cfg_path, NULL, NULL);
+    rosie_strlcpy(g_app.active_lang,
                   g_app.cfg.primary_language ? g_app.cfg.primary_language : "en",
                   sizeof(g_app.active_lang));
-    volly_strlcpy(g_app.active_mic,
+    rosie_strlcpy(g_app.active_mic,
                   g_app.cfg.audio_device ? g_app.cfg.audio_device : "",
                   sizeof(g_app.active_mic));
 
-    char *rt_dir   = volly_user_runtime_dir();
-    char *data_dir = volly_user_data_dir();
-    g_app.ram_hist_path  = volly_fs_join(rt_dir, "history.jsonl");
-    g_app.disk_hist_path = volly_fs_join3(data_dir, "volly", "history.jsonl");
+    char *rt_dir   = rosie_user_runtime_dir();
+    char *data_dir = rosie_user_data_dir();
+    g_app.ram_hist_path  = rosie_fs_join(rt_dir, "history.jsonl");
+    g_app.disk_hist_path = rosie_fs_join3(data_dir, "rosie", "history.jsonl");
     free(rt_dir);
     free(data_dir);
-    g_app.last_activity_us = volly_time_monotonic_us();
+    g_app.last_activity_us = rosie_time_monotonic_us();
 
-    volly_win_log("startup: Volly Windows GPU v1.0 (dpi=%.2f, lang=%s, wake=%d)",
-                  (double)volly_win_get_dpi_scale(NULL), g_app.active_lang, g_app.cfg.wake_enabled ? 1 : 0);
+    rosie_win_log("startup: Rosie Windows GPU v1.0 (dpi=%.2f, lang=%s, wake=%d)",
+                  (double)rosie_win_get_dpi_scale(NULL), g_app.active_lang, g_app.cfg.wake_enabled ? 1 : 0);
 
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = main_wnd_proc;
     wc.hInstance     = hinst;
-    wc.lpszClassName = L"VollyWinMainClass";
+    wc.lpszClassName = L"RosieWinMainClass";
     RegisterClassExW(&wc);
 
     g_app.msg_hwnd = CreateWindowExW(
-        0, L"VollyWinMainClass", L"Volly", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, hinst, NULL
+        0, L"RosieWinMainClass", L"Rosie", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, hinst, NULL
     );
     if (!g_app.msg_hwnd) {
         CloseHandle(inst_mtx);
         return 1;
     }
 
-    g_app.hud  = volly_win_hud_create(hinst, &g_app.cfg);
-    g_app.wake = volly_win_wake_create();
-    volly_win_tray_create(g_app.msg_hwnd);
-    volly_win_hotkeys_install(g_app.msg_hwnd, g_app.cfg.double_tap_ms);
+    g_app.hud  = rosie_win_hud_create(hinst, &g_app.cfg);
+    g_app.wake = rosie_win_wake_create();
+    rosie_win_tray_create(g_app.msg_hwnd);
+    rosie_win_hotkeys_install(g_app.msg_hwnd, g_app.cfg.double_tap_ms);
     SetTimer(g_app.msg_hwnd, GUARD_TIMER_ID, GUARD_INTERVAL_MS, NULL);
     sync_wake_listener();
     sync_network_server();
@@ -1666,9 +1666,9 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     /* Hardware DWM-VSync locked animation loop (144/165/240 Hz when visible, 0.00% idle CPU when hidden!) */
     MSG msg;
     for (;;) {
-        bool animating = volly_win_hud_is_animating(g_app.hud)
-                      || volly_win_settings_is_open()
-                      || volly_win_picker_is_open();
+        bool animating = rosie_win_hud_is_animating(g_app.hud)
+                      || rosie_win_settings_is_open()
+                      || rosie_win_picker_is_open();
         if (!animating) {
             BOOL r = GetMessageW(&msg, NULL, 0, 0);
             if (r <= 0) break;
@@ -1685,35 +1685,35 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
         }
         if (quit) break;
 
-        volly_win_dwm_flush();
-        volly_win_hud_tick(g_app.hud);
-        volly_win_settings_tick();
-        volly_win_picker_tick();
+        rosie_win_dwm_flush();
+        rosie_win_hud_tick(g_app.hud);
+        rosie_win_settings_tick();
+        rosie_win_picker_tick();
     }
 
     KillTimer(g_app.msg_hwnd, GUARD_TIMER_ID);
-    if (volly_win_settings_is_open()) volly_win_settings_request_close();
-    if (volly_win_picker_is_open())   volly_win_picker_close();
+    if (rosie_win_settings_is_open()) rosie_win_settings_request_close();
+    if (rosie_win_picker_is_open())   rosie_win_picker_close();
     cancel_recording();
-    if (g_app.remote) { volly_remote_destroy(g_app.remote); g_app.remote = NULL; }
-    if (g_app.net_server) { volly_server_stop(g_app.net_server); g_app.net_server = NULL; }
-    volly_win_wake_destroy(g_app.wake);
+    if (g_app.remote) { rosie_remote_destroy(g_app.remote); g_app.remote = NULL; }
+    if (g_app.net_server) { rosie_server_stop(g_app.net_server); g_app.net_server = NULL; }
+    rosie_win_wake_destroy(g_app.wake);
     g_app.wake = NULL;
-    volly_media_reset();
+    rosie_media_reset();
     if (g_app.worker_thread) {
         WaitForSingleObject(g_app.worker_thread, 3000);
         CloseHandle(g_app.worker_thread);
     }
-    volly_win_hotkeys_uninstall();
-    volly_win_tray_destroy();
-    volly_win_hud_destroy(g_app.hud);
+    rosie_win_hotkeys_uninstall();
+    rosie_win_tray_destroy();
+    rosie_win_hud_destroy(g_app.hud);
     unload_models_now();
 
     free(g_app.cfg_path);
     free(g_app.ram_hist_path);
     free(g_app.disk_hist_path);
-    volly_config_clear(&g_app.cfg);
-    volly_mutex_destroy(&g_app.pcm_lock);
+    rosie_config_clear(&g_app.cfg);
+    rosie_mutex_destroy(&g_app.pcm_lock);
     CloseHandle(inst_mtx);
     return 0;
 }

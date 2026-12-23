@@ -1,17 +1,17 @@
 /* Shared transcript post-processing & Wayland paste/clipboard-restore delivery pipeline.
  *
  * Used by BOTH the built-in Whisper ASR engine (in-process, zero subprocess spawn)
- * and the CLI (`volly postprocess`, `volly paste-last`, `volly pause`, `volly history`).
+ * and the CLI (`rosie postprocess`, `rosie paste-last`, `rosie pause`, `rosie history`).
  */
-#ifndef VOLLY_DELIVER_H
-#define VOLLY_DELIVER_H
+#ifndef ROSIE_DELIVER_H
+#define ROSIE_DELIVER_H
 
 #include "config.h"
 #include "state.h"
 
 #include <stdbool.h>
 
-/* Run the full Volly post-processing pipeline on raw ASR text:
+/* Run the full Rosie post-processing pipeline on raw ASR text:
  *   hallucination guard -> pause buffer -> opt-in voice commands -> Voice Edit / snippets / LLM SSE -> history.
  *
  * Returns newly allocated final text (caller frees with g_free), or NULL if output should be
@@ -52,4 +52,4 @@ void vox_deliver_send_return(void);
 /* Read current Wayland selection (primary first, clipboard fallback). Caller frees with g_free(). */
 char *vox_deliver_read_selection(void);
 
-#endif /* VOLLY_DELIVER_H */
+#endif /* ROSIE_DELIVER_H */

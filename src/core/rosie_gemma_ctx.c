@@ -1,0 +1,1490 @@
+/* Pure C17 shared llama.cpp + libmtmd multimodal model context manager (zero GLib).
+ *
+ * Performance & Accuracy Architecture:
+ *  - Shares ONE resident Gemma 4 model + audio mmproj + optional 94 MB MTP draft assistant.
+ *  - FP16 KV cache by default (Gemma 4 E4B shares KV across 18/42 layers + 512 SWA -> ~50 MiB total!)
+ *    with optional ROSIE_KV_TYPE={f16,f8,q8_0,q4_0} override for benchmarking.
+ *  - Causal System-Prompt KV Prefix Cache across BOTH text calls AND audio/preview calls!
+ *  - Native Gemma 4 MTP (`gemma4-assistant`) shared-KV speculative decoding (100% lossless greedy match!).
+ *  - 3-gram / 4-gram repetition loop guard for noisy audio clips.
+ */
+#include "rosie_gemma_ctx.h"
+
+#include "rosie_audio_dsp.h"
+#include "rosie_base.h"
+#include "rosie_prompt.h"
+
+#include <ggml-backend.h>
+#include <llama.h>
+#ifdef ROSIE_HAS_MTMD
+  #include <mtmd-helper.h>
+  #include <mtmd.h>
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef __GLIBC__
+  #include <malloc.h>
+#endif
+
+#ifdef _WIN32
+  #define WIN32_LEAN_AND_MEAN
+  #include <windows.h>
+  static INIT_ONCE  g_ctx_once = INIT_ONCE_STATIC_INIT;
+  static RosieMutex g_ctx_lock = {0};
+  static BOOL CALLBACK ctx_lock_init_cb(PINIT_ONCE o, PVOID p, PVOID *ctx) {
+      (void)o; (void)p; (void)ctx;
+      rosie_mutex_init(&g_ctx_lock);
+      return TRUE;
+  }
+  static void ensure_ctx_lock(void) {
+      InitOnceExecuteOnce(&g_ctx_once, ctx_lock_init_cb, NULL, NULL);
+  }
+#else
+  #include <pthread.h>
+  static pthread_once_t g_ctx_once = PTHREAD_ONCE_INIT;
+  static RosieMutex     g_ctx_lock = {0};
+  static void ctx_lock_init_cb(void) {
+      rosie_mutex_init(&g_ctx_lock);
+  }
+  static void ensure_ctx_lock(void) {
+      pthread_once(&g_ctx_once, ctx_lock_init_cb);
+  }
+#endif
+
+#define SPEC_DRAFT_MAX 4
+
+/* Resident shared state guarded by g_ctx_lock. */
+static struct llama_model   *g_model             = NULL;
+static struct llama_context *g_ctx               = NULL;
+static struct llama_model   *g_draft_model       = NULL;
+static struct llama_context *g_draft_ctx         = NULL;
+static char                 *g_loaded_draft      = NULL;
+static bool                  g_draft_mem_shared  = false;
+#ifdef ROSIE_HAS_MTMD
+static mtmd_context         *g_mtmd              = NULL;
+static char                 *g_loaded_mmproj     = NULL;
+#endif
+static char                 *g_loaded_path       = NULL;
+static int                   g_loaded_n_ctx      = 0;
+static int                   g_loaded_gpu_layers = -1;
+static bool                  g_loaded_gpu        = false;
+static enum ggml_type        g_loaded_kv_type    = GGML_TYPE_F16;
+static bool                  g_backend_inited    = false;
+
+/* System-prompt KV prefix cache for fast consecutive text AND audio/preview calls.
+ * Gemma 4 uses hybrid Sliding-Window Attention (n_swa=512) + shared KV layers, so we ONLY reuse
+ * a prefix when:
+ *  - same modality (text<->text or audio<->audio)
+ *  - previous call stayed strictly inside the SWA window (g_last_max_pos < 448)
+ *  - at least 16 tokens matched (never reuse a trivial 4-token <bos><|turn>system header)
+ * Otherwise we call llama_memory_clear(mem, true) for a mathematically spotless KV state!
+ */
+static llama_token          *g_cached_tokens     = NULL;
+static size_t                g_cached_len        = 0;
+static llama_pos             g_last_max_pos      = 0;
+static bool                  g_last_was_audio    = false;
+
+/* Last generation telemetry */
+static RosieGemmaLastStats   g_last_stats        = {0};
+
+/* Lock-free flag set by final ASR to preempt an in-flight preview decode on the next token. */
+static atomic_bool           g_preempt_preview   = false;
+
+static void quiet_ggml_log(enum ggml_log_level level, const char *text, void *userdata) {
+    (void)level; (void)text; (void)userdata;
+}
+
+static bool env_flag_enabled(const char *name, bool default_val) {
+    const char *v = rosie_env(name);
+    if (!v || !*v) return default_val;
+    if (strcmp(v, "0") == 0 || rosie_str_ieq(v, "false") || rosie_str_ieq(v, "off") || rosie_str_ieq(v, "no")) {
+        return false;
+    }
+    return true;
+}
+
+static enum ggml_type resolve_kv_type(const RosieConfig *cfg, const char **name_out) {
+    const char *v = rosie_env("ROSIE_KV_TYPE");
+    if (!v || !*v) v = (cfg && cfg->llm_kv_cache && *cfg->llm_kv_cache) ? cfg->llm_kv_cache : "f16";
+    if (v && *v) {
+        if (rosie_str_ieq(v, "q8_0") || rosie_str_ieq(v, "q8")) {
+            if (name_out) *name_out = "q8_0";
+            return GGML_TYPE_Q8_0;
+        }
+        if (rosie_str_ieq(v, "q4_0") || rosie_str_ieq(v, "q4")) {
+            if (name_out) *name_out = "q4_0";
+            return GGML_TYPE_Q4_0;
+        }
+        if (rosie_str_ieq(v, "f16") || rosie_str_ieq(v, "fp16")) {
+            if (name_out) *name_out = "f16";
+            return GGML_TYPE_F16;
+        }
+    }
+    /* Gemma 4 E4B shares KV across 18/42 layers + 512 SWA -> F16 KV is only ~50 MiB and preserves
+     * full continuous acoustic embedding precision!
+     */
+    if (name_out) *name_out = "f16";
+    return GGML_TYPE_F16;
+}
+
+static void reset_prefix_cache_locked(void) {
+    free(g_cached_tokens);
+    g_cached_tokens  = NULL;
+    g_cached_len     = 0;
+    g_last_max_pos   = 0;
+    g_last_was_audio = false;
+}
+
+static char *extract_ollama_layer_blob(const char *root, const char *manifest, const char *media_type) {
+    char *needle = rosie_asprintf("\"%s\"", media_type);
+    if (!needle) return NULL;
+    const char *marker = strstr(manifest, needle);
+    free(needle);
+    if (!marker) return NULL;
+
+    const char *dig_key = strstr(marker, "\"digest\"");
+    if (!dig_key) return NULL;
+
+    char *digest = rosie_json_extract_string(dig_key, "digest");
+    char *blob   = NULL;
+    if (digest && rosie_str_starts_with(digest, "sha256:")) {
+        char *cand = rosie_asprintf("%s/blobs/sha256-%s", root, digest + 7);
+        if (cand && rosie_fs_exists(cand)) {
+            blob = cand;
+        } else {
+            free(cand);
+        }
+    }
+    free(digest);
+    return blob;
+}
+
+static char *resolve_ollama_blobs(const char *model_spec, char **mmproj_out, char **draft_out) {
+    if (mmproj_out) *mmproj_out = NULL;
+    if (draft_out)  *draft_out  = NULL;
+    if (!model_spec || !*model_spec) return NULL;
+
+    const char *colon = strchr(model_spec, ':');
+    char *repo = colon ? rosie_strndup(model_spec, (size_t)(colon - model_spec)) : rosie_strdup(model_spec);
+    char *tag  = (colon && colon[1]) ? rosie_strdup(colon + 1) : rosie_strdup("latest");
+
+    const char *env_models = rosie_env("OLLAMA_MODELS");
+    const char *home       = rosie_env("HOME");
+    char *home_ollama      = home ? rosie_fs_join(home, ".ollama/models") : NULL;
+    const char *roots[]    = {
+        env_models,
+        "/mnt/cachy_storage/ollama/models",
+        home_ollama,
+        "/usr/share/ollama/.ollama/models",
+        "/var/lib/ollama/.ollama/models",
+    };
+
+    char *resolved = NULL;
+    for (size_t i = 0; i < ROSIE_ARRAY_LEN(roots) && !resolved; i++) {
+        if (!roots[i] || !*roots[i]) continue;
+        char *mpath = rosie_asprintf("%s/manifests/registry.ollama.ai/library/%s/%s",
+                                     roots[i], repo, tag);
+        char *manifest = rosie_fs_read_file(mpath, NULL);
+        free(mpath);
+        if (!manifest) continue;
+
+        resolved = extract_ollama_layer_blob(roots[i], manifest, "application/vnd.ollama.image.model");
+        if (resolved && mmproj_out) {
+            *mmproj_out = extract_ollama_layer_blob(roots[i], manifest, "application/vnd.ollama.image.projector");
+        }
+        if (resolved && draft_out) {
+            *draft_out = extract_ollama_layer_blob(roots[i], manifest, "application/vnd.ollama.image.draft");
+        }
+        free(manifest);
+    }
+
+    free(home_ollama);
+    free(repo);
+    free(tag);
+    return resolved;
+}
+
+static char *resolve_model_all(const RosieConfig *cfg, char **mmproj_out, char **draft_out) {
+    if (mmproj_out) *mmproj_out = NULL;
+    if (draft_out)  *draft_out  = NULL;
+    if (!cfg) return NULL;
+
+    if (mmproj_out && cfg->llm_mmproj_path && *cfg->llm_mmproj_path &&
+        rosie_fs_exists(cfg->llm_mmproj_path)) {
+        *mmproj_out = rosie_strdup(cfg->llm_mmproj_path);
+    }
+
+    if (cfg->llm_gguf_path && *cfg->llm_gguf_path && rosie_fs_exists(cfg->llm_gguf_path)) {
+        return rosie_strdup(cfg->llm_gguf_path);
+    }
+
+    const char *spec = (cfg->llm_model && *cfg->llm_model) ? cfg->llm_model : "gemma4:e4b";
+    if (rosie_fs_is_abs(spec) && rosie_fs_exists(spec)) {
+        return rosie_strdup(spec);
+    }
+
+    char *sanitized = rosie_strdup(spec);
+    for (char *p = sanitized; p && *p; p++) {
+        if (*p == ':' || *p == '/') *p = '-';
+    }
+    char *fname     = rosie_str_ends_with(sanitized, ".gguf")
+        ? rosie_strdup(sanitized)
+        : rosie_asprintf("%s.gguf", sanitized);
+    char *mm_fname  = rosie_asprintf("mmproj-%s.gguf", sanitized);
+    char *mtp_fname = rosie_asprintf("mtp-%s.gguf", sanitized);
+    free(sanitized);
+
+    char *data_dir  = rosie_user_data_dir();
+    char *model_dir = rosie_fs_join3(data_dir, "rosie", "models");
+    char *cand      = rosie_fs_join(model_dir, fname);
+    char *mm_cand   = rosie_fs_join(model_dir, mm_fname);
+    char *mtp_cand  = rosie_fs_join(model_dir, mtp_fname);
+    free(model_dir);
+    free(data_dir);
+    free(fname);
+    free(mm_fname);
+    free(mtp_fname);
+
+    if (rosie_fs_exists(cand)) {
+        if (mmproj_out && !*mmproj_out && rosie_fs_exists(mm_cand)) {
+            *mmproj_out = mm_cand;
+        } else {
+            free(mm_cand);
+        }
+        if (draft_out && !*draft_out && rosie_fs_exists(mtp_cand)) {
+            *draft_out = mtp_cand;
+        } else {
+            free(mtp_cand);
+        }
+        return cand;
+    }
+    free(mm_cand);
+    free(mtp_cand);
+
+    char *ollama_mmproj = NULL;
+    char *ollama_draft  = NULL;
+    char *ollama_blob   = resolve_ollama_blobs(
+        spec,
+        (mmproj_out && !*mmproj_out) ? &ollama_mmproj : NULL,
+        (draft_out  && !*draft_out)  ? &ollama_draft  : NULL
+    );
+    if (ollama_blob) {
+        free(cand);
+        if (mmproj_out && !*mmproj_out) *mmproj_out = ollama_mmproj;
+        else free(ollama_mmproj);
+        if (draft_out && !*draft_out) *draft_out = ollama_draft;
+        else free(ollama_draft);
+        return ollama_blob;
+    }
+    free(ollama_mmproj);
+    free(ollama_draft);
+    return cand;
+}
+
+char *rosie_gemma_resolve_model(const RosieConfig *cfg, char **mmproj_out) {
+    return resolve_model_all(cfg, mmproj_out, NULL);
+}
+
+static void unload_draft_locked(void) {
+    if (g_draft_ctx) {
+        llama_free(g_draft_ctx);
+        g_draft_ctx = NULL;
+    }
+    if (g_draft_model) {
+        llama_model_free(g_draft_model);
+        g_draft_model = NULL;
+    }
+    free(g_loaded_draft);
+    g_loaded_draft     = NULL;
+    g_draft_mem_shared = false;
+}
+
+static void unload_locked(void) {
+    reset_prefix_cache_locked();
+    unload_draft_locked();
+#ifdef ROSIE_HAS_MTMD
+    if (g_mtmd) {
+        mtmd_free(g_mtmd);
+        g_mtmd = NULL;
+    }
+    free(g_loaded_mmproj);
+    g_loaded_mmproj = NULL;
+#endif
+    if (g_ctx) {
+        llama_free(g_ctx);
+        g_ctx = NULL;
+    }
+    if (g_model) {
+        llama_model_free(g_model);
+        g_model = NULL;
+    }
+    free(g_loaded_path);
+    g_loaded_path       = NULL;
+    g_loaded_n_ctx      = 0;
+    g_loaded_gpu_layers = -1;
+    g_loaded_gpu        = false;
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+}
+
+static void try_load_draft_locked(const RosieConfig *cfg, const char *draft_path, bool want_gpu) {
+    bool cfg_spec = cfg ? cfg->llm_speculative : true;
+    if (!env_flag_enabled("ROSIE_SPECULATIVE", cfg_spec)) {
+        unload_draft_locked();
+        if (g_ctx) llama_set_embeddings_nextn(g_ctx, false, false);
+        return;
+    }
+    if (!draft_path || !rosie_fs_exists(draft_path) || !g_ctx || !g_model) return;
+    if (g_draft_ctx && rosie_str_eq(g_loaded_draft, draft_path)) return;
+
+    unload_draft_locked();
+
+    struct llama_model_params dm = llama_model_default_params();
+    dm.n_gpu_layers = want_gpu ? 99 : 0;
+    g_draft_model = llama_model_load_from_file(draft_path, dm);
+    if (!g_draft_model) return;
+
+    /* Verify this is a shared-KV Gemma 4 MTP assistant (e.g. gemma4-assistant). */
+    char darch[64] = {0};
+    llama_model_meta_val_str(g_draft_model, "general.architecture", darch, sizeof(darch));
+    if (!rosie_str_starts_with(darch, "gemma4-assistant")) {
+        unload_draft_locked();
+        return;
+    }
+
+    struct llama_context_params dc = llama_context_default_params();
+    dc.n_ctx           = (uint32_t)g_loaded_n_ctx;
+    dc.n_batch         = 64;
+    dc.n_ubatch        = 64;
+    dc.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+    dc.type_k          = g_loaded_kv_type;
+    dc.type_v          = g_loaded_kv_type;
+    dc.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    dc.ctx_other       = g_ctx; /* Share target model's KV cache (0 MB extra KV VRAM, 0 draft prefill!) */
+    if (cfg && cfg->llm_threads > 0) {
+        dc.n_threads       = cfg->llm_threads;
+        dc.n_threads_batch = cfg->llm_threads;
+    }
+
+    g_draft_ctx = llama_init_from_model(g_draft_model, dc);
+    if (!g_draft_ctx) {
+        unload_draft_locked();
+        return;
+    }
+
+    g_draft_mem_shared = (llama_get_ctx_other(g_draft_ctx) == g_ctx);
+    if (!g_draft_mem_shared) {
+        unload_draft_locked();
+        return;
+    }
+
+    llama_set_embeddings_nextn(g_ctx,       true, true);
+    llama_set_embeddings_nextn(g_draft_ctx, true, true);
+    g_loaded_draft = rosie_strdup(draft_path);
+}
+
+static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
+    char *mmproj = NULL;
+    char *draft  = NULL;
+    char *path   = resolve_model_all(cfg, want_audio ? &mmproj : NULL, &draft);
+    if (!path || !rosie_fs_exists(path)) {
+        free(path);
+        free(mmproj);
+        free(draft);
+        return false;
+    }
+
+    const char *kv_name = "f16";
+    enum ggml_type want_kv = resolve_kv_type(cfg, &kv_name);
+
+    int want_ctx = (cfg && cfg->llm_n_ctx >= 512) ? cfg->llm_n_ctx : 4096;
+    if (want_audio && want_ctx < 4096) want_ctx = 4096;
+    bool want_gpu    = cfg ? cfg->llm_use_gpu : true;
+    int  want_layers = want_gpu ? ((cfg && cfg->llm_gpu_layers > 0) ? cfg->llm_gpu_layers : 99) : 0;
+
+    bool text_matches = (g_model && g_ctx && rosie_str_eq(g_loaded_path, path) &&
+                         g_loaded_n_ctx >= want_ctx && g_loaded_gpu == want_gpu &&
+                         g_loaded_gpu_layers == want_layers && g_loaded_kv_type == want_kv);
+#ifdef ROSIE_HAS_MTMD
+    bool audio_matches = (!want_audio) ||
+                         (g_mtmd && mmproj && rosie_str_eq(g_loaded_mmproj, mmproj));
+#else
+    bool audio_matches = !want_audio;
+#endif
+
+    if (text_matches && audio_matches) {
+        try_load_draft_locked(cfg, draft, want_gpu);
+        free(path);
+        free(mmproj);
+        free(draft);
+        return true;
+    }
+
+#ifdef ROSIE_HAS_MTMD
+    if (text_matches && want_audio && !g_mtmd && mmproj && rosie_fs_exists(mmproj)) {
+        struct mtmd_context_params mp = mtmd_context_params_default();
+        mp.use_gpu         = want_gpu;
+        mp.print_timings   = false;
+        mp.n_threads       = (cfg && cfg->llm_threads > 0) ? cfg->llm_threads : 4;
+        mp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        mp.warmup          = true;
+        mtmd_log_set(quiet_ggml_log, NULL);
+        mtmd_helper_log_set(quiet_ggml_log, NULL);
+        g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
+        if (g_mtmd && mtmd_support_audio(g_mtmd)) {
+            g_loaded_mmproj = mmproj;
+            try_load_draft_locked(cfg, draft, want_gpu);
+            free(path);
+            free(draft);
+            return true;
+        }
+        if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = NULL; }
+        free(path);
+        free(mmproj);
+        free(draft);
+        return false;
+    }
+#endif
+
+    unload_locked();
+
+    if (!g_backend_inited) {
+        llama_log_set(quiet_ggml_log, NULL);
+#ifdef ROSIE_HAS_MTMD
+        mtmd_log_set(quiet_ggml_log, NULL);
+        mtmd_helper_log_set(quiet_ggml_log, NULL);
+#endif
+        ggml_backend_load_all();
+        if (ggml_backend_dev_count() == 0) {
+            ggml_backend_load_all_from_path("/usr/lib/ggml");
+        }
+        llama_backend_init();
+        g_backend_inited = true;
+    }
+
+    struct llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = want_layers;
+
+    g_model = llama_model_load_from_file(path, mparams);
+    if (!g_model) {
+        free(path);
+        free(mmproj);
+        free(draft);
+        return false;
+    }
+
+    struct llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = (uint32_t)want_ctx;
+    cparams.n_batch         = want_audio ? 1024 : 512;
+    cparams.n_ubatch        = want_audio ? 1024 : 512;
+    cparams.type_k          = want_kv;
+    cparams.type_v          = want_kv;
+    cparams.flash_attn_type = env_flag_enabled("ROSIE_FLASH_ATTN", true)
+        ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+        : LLAMA_FLASH_ATTN_TYPE_AUTO;
+    if (cfg && cfg->llm_threads > 0) {
+        cparams.n_threads       = cfg->llm_threads;
+        cparams.n_threads_batch = cfg->llm_threads;
+    }
+
+    g_ctx = llama_init_from_model(g_model, cparams);
+    if (!g_ctx) {
+        /* Fallback to AUTO flash_attn if hardware rejects explicit ENABLED */
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        g_ctx = llama_init_from_model(g_model, cparams);
+    }
+    if (!g_ctx) {
+        llama_model_free(g_model);
+        g_model = NULL;
+        free(path);
+        free(mmproj);
+        free(draft);
+        return false;
+    }
+
+    g_loaded_path       = path;
+    g_loaded_n_ctx      = want_ctx;
+    g_loaded_gpu_layers = want_layers;
+    g_loaded_gpu        = want_gpu;
+    g_loaded_kv_type    = want_kv;
+
+    try_load_draft_locked(cfg, draft, want_gpu);
+    free(draft);
+
+#ifdef ROSIE_HAS_MTMD
+    if (want_audio) {
+        if (!mmproj || !rosie_fs_exists(mmproj)) {
+            free(mmproj);
+            return false;
+        }
+        struct mtmd_context_params mp = mtmd_context_params_default();
+        mp.use_gpu         = want_gpu;
+        mp.print_timings   = false;
+        mp.n_threads       = (cfg && cfg->llm_threads > 0) ? cfg->llm_threads : 4;
+        mp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        mp.warmup          = true;
+        g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
+        if (!g_mtmd || !mtmd_support_audio(g_mtmd)) {
+            if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = NULL; }
+            free(mmproj);
+            return false;
+        }
+        g_loaded_mmproj = mmproj;
+        return true;
+    }
+#endif
+
+    free(mmproj);
+    return !want_audio;
+}
+
+static bool is_gemma4_arch(const struct llama_model *model) {
+    char arch[64] = {0};
+    llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+    return rosie_str_starts_with(arch, "gemma4");
+}
+
+static char *format_chat_prompt(
+    const struct llama_model *model,
+    const RosieConfig        *cfg,
+    const char               *system_prompt,
+    const char               *user_content
+) {
+    if (is_gemma4_arch(model)) {
+        bool want_think = (cfg && !cfg->llm_disable_thinking);
+        return rosie_asprintf(
+            "<|turn>system\n%s%s<turn|>\n<|turn>user\n%s<turn|>\n<|turn>model\n",
+            want_think ? "<|think|>\n" : "",
+            system_prompt,
+            user_content
+        );
+    }
+
+    const char *tmpl = llama_model_chat_template(model, NULL);
+    struct llama_chat_message msgs[2] = {
+        { .role = "system", .content = system_prompt },
+        { .role = "user",   .content = user_content  },
+    };
+
+    if (tmpl) {
+        int32_t needed = llama_chat_apply_template(tmpl, msgs, 2, true, NULL, 0);
+        if (needed > 0) {
+            char *buf = (char *)malloc((size_t)needed + 1);
+            if (buf) {
+                int32_t wrote = llama_chat_apply_template(tmpl, msgs, 2, true, buf, needed + 1);
+                if (wrote > 0) {
+                    buf[wrote] = '\0';
+                    return buf;
+                }
+                free(buf);
+            }
+        }
+    }
+
+    return rosie_asprintf(
+        "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
+        system_prompt, user_content
+    );
+}
+
+static bool decode_tokens_ext(
+    struct llama_context   *ctx,
+    struct llama_batch_ext *batch,
+    const llama_token      *tokens,
+    int32_t                 count,
+    llama_pos               start_pos,
+    bool                    want_last_logits,
+    bool                    want_all_logits
+) {
+    llama_batch_ext_clear(batch);
+    for (int32_t i = 0; i < count; i++) {
+        int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        if (idx < 0) return false;
+        llama_pos pos = start_pos + (llama_pos)i;
+        llama_batch_ext_set_pos(batch, idx, &pos);
+        if (want_all_logits || (want_last_logits && i + 1 == count)) {
+            llama_batch_ext_set_output_logits(batch, idx, true);
+        }
+    }
+    return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
+}
+
+/* Detect degenerate repeating n-gram loops (e.g. "the the the the" on noisy audio). */
+static bool detect_token_loop(const llama_token *hist, size_t len) {
+    if (len < 12) return false;
+    for (size_t pat = 1; pat <= 4; pat++) {
+        size_t reps = (pat == 1) ? 6 : 4;
+        if (len < pat * reps) continue;
+        bool match = true;
+        for (size_t r = 1; r < reps && match; r++) {
+            for (size_t k = 0; k < pat; k++) {
+                if (hist[len - 1 - k] != hist[len - 1 - r * pat - k]) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+static void emit_token_piece(
+    const struct llama_vocab *vocab,
+    llama_token               tok,
+    RosieStr                 *accum,
+    int64_t                  *last_emit_us,
+    RosieGemmaStreamCb        on_partial,
+    void                     *userdata
+) {
+    char piece[256];
+    int32_t n_piece = llama_token_to_piece(vocab, tok, piece, (int32_t)sizeof(piece), 0, false);
+    if (n_piece <= 0) return;
+    rosie_str_append_len(accum, piece, (size_t)n_piece);
+    if (on_partial) {
+        int64_t now = rosie_time_monotonic_us();
+        if (now - *last_emit_us >= 25000LL) {
+            char *clean = rosie_llm_sanitize_output(accum->data);
+            if (clean && *clean) {
+                on_partial(clean, userdata);
+                *last_emit_us = now;
+            }
+            free(clean);
+        }
+    }
+}
+
+/* Shared-KV Gemma 4 MTP Speculative Decoding loop (100% lossless greedy match!). */
+static char *sample_loop_speculative_locked(
+    struct llama_batch_ext *batch,
+    llama_pos               start_pos,
+    int                     max_gen,
+    const atomic_bool      *cancel,
+    bool                    is_preview,
+    RosieGemmaStreamCb      on_partial,
+    void                   *userdata
+) {
+    const struct llama_vocab *vocab = llama_model_get_vocab(g_model);
+    const int32_t n_embd = llama_model_n_embd_out(g_model);
+    if (n_embd <= 0) return NULL;
+
+    struct llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    struct llama_sampler *smpl_tgt = llama_sampler_chain_init(sparams);
+    struct llama_sampler *smpl_dft = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(smpl_tgt, llama_sampler_init_greedy());
+    llama_sampler_chain_add(smpl_dft, llama_sampler_init_greedy());
+
+    struct llama_batch_ext *dbatch = llama_batch_ext_init(g_draft_ctx);
+    float *h_cur = (float *)malloc((size_t)n_embd * sizeof(float));
+    llama_token *hist = (llama_token *)malloc((size_t)(max_gen + 8) * sizeof(llama_token));
+    if (!dbatch || !h_cur || !hist) {
+        if (dbatch) llama_batch_ext_free(dbatch);
+        free(h_cur);
+        free(hist);
+        llama_sampler_free(smpl_tgt);
+        llama_sampler_free(smpl_dft);
+        return NULL;
+    }
+
+    RosieStr accum;
+    rosie_str_init(&accum, 256);
+    int64_t last_emit_us = 0;
+    llama_pos cur_pos    = start_pos;
+    llama_memory_t mem   = llama_get_memory(g_ctx);
+    bool aborted         = false;
+    size_t gen_n         = 0;
+    size_t n_drafted_tot = 0;
+    size_t n_accept_tot  = 0;
+
+    /* First token & NextN hidden state directly from the prefill logits/output. */
+    llama_token tok_cur = llama_sampler_sample(smpl_tgt, g_ctx, -1);
+    const float *h0 = llama_get_embeddings_nextn_ith(g_ctx, -1);
+
+    if (llama_vocab_is_eog(vocab, tok_cur) || !h0) {
+        if (h0 && !llama_vocab_is_eog(vocab, tok_cur)) {
+            emit_token_piece(vocab, tok_cur, &accum, &last_emit_us, on_partial, userdata);
+            gen_n++;
+        }
+        goto done;
+    }
+
+    memcpy(h_cur, h0, (size_t)n_embd * sizeof(float));
+    emit_token_piece(vocab, tok_cur, &accum, &last_emit_us, on_partial, userdata);
+    hist[gen_n++] = tok_cur;
+
+    while ((int)gen_n < max_gen) {
+        if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+            aborted = true;
+            break;
+        }
+
+        /* 1. Draft up to SPEC_DRAFT_MAX tokens using the 94 MB shared-KV Gemma 4 Assistant! */
+        llama_token draft_toks[SPEC_DRAFT_MAX];
+        int n_draft = 0;
+        int max_k   = SPEC_DRAFT_MAX;
+        if ((int)gen_n + max_k >= max_gen) max_k = max_gen - (int)gen_n;
+        if (max_k > SPEC_DRAFT_MAX) max_k = SPEC_DRAFT_MAX;
+
+        llama_token d_in = tok_cur;
+        const float *h_ptr = h_cur;
+
+        for (int k = 0; k < max_k; k++) {
+            llama_batch_ext_clear(dbatch);
+            int32_t didx = llama_batch_ext_add_token(dbatch, 0, d_in);
+            if (didx < 0) break;
+            /* Shared-KV Gemma 4 assistant always evaluates draft steps at cur_pos! */
+            llama_batch_ext_set_pos(dbatch, didx, &cur_pos);
+            struct llama_embd st_embd = { .data = h_ptr, .n_rows = 1, .n_embd = (size_t)n_embd };
+            llama_batch_ext_set_embd_state(dbatch, didx, st_embd);
+            llama_batch_ext_set_output_logits(dbatch, didx, true);
+
+            if (llama_process(g_draft_ctx, LLAMA_PROCESS_TYPE_DECODE, dbatch) != 0) break;
+
+            llama_token d_tok = llama_sampler_sample(smpl_dft, g_draft_ctx, 0);
+            if (llama_vocab_is_eog(vocab, d_tok)) break;
+            const float *h_next = llama_get_embeddings_nextn_ith(g_draft_ctx, 0);
+            if (!h_next) break;
+
+            draft_toks[n_draft++] = d_tok;
+            d_in  = d_tok;
+            h_ptr = h_next;
+        }
+
+        if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+            aborted = true;
+            break;
+        }
+
+        /* 2. Verify [tok_cur, draft_toks[0..n_draft-1]] in ONE parallel target GPU forward pass! */
+        llama_token v_toks[SPEC_DRAFT_MAX + 1];
+        v_toks[0] = tok_cur;
+        for (int j = 0; j < n_draft; j++) v_toks[j + 1] = draft_toks[j];
+        int32_t v_count = 1 + n_draft;
+
+        if (!decode_tokens_ext(g_ctx, batch, v_toks, v_count, cur_pos, true, true)) break;
+
+        n_drafted_tot += (size_t)n_draft;
+
+        bool hit_eog = false;
+        int accepted = 0;
+        llama_token next_tok = LLAMA_TOKEN_NULL;
+        int next_h_idx = 0;
+
+        for (int j = 0; j < n_draft; j++) {
+            llama_token t_j = llama_sampler_sample(smpl_tgt, g_ctx, j);
+            if (llama_vocab_is_eog(vocab, t_j)) {
+                hit_eog = true;
+                cur_pos += (llama_pos)(j + 1);
+                break;
+            }
+            emit_token_piece(vocab, t_j, &accum, &last_emit_us, on_partial, userdata);
+            hist[gen_n++] = t_j;
+            if (t_j == draft_toks[j]) {
+                accepted++;
+                n_accept_tot++;
+            } else {
+                next_tok   = t_j;
+                next_h_idx = j;
+                cur_pos   += (llama_pos)(j + 1);
+                llama_memory_seq_rm(mem, 0, cur_pos, -1);
+                break;
+            }
+            if ((int)gen_n >= max_gen || detect_token_loop(hist, gen_n)) {
+                hit_eog = true;
+                cur_pos += (llama_pos)(j + 1);
+                break;
+            }
+        }
+
+        if (hit_eog) break;
+
+        if (accepted == n_draft) {
+            /* All draft tokens accepted! Grab the free bonus token from index n_draft! */
+            llama_token t_bonus = llama_sampler_sample(smpl_tgt, g_ctx, n_draft);
+            cur_pos += (llama_pos)(n_draft + 1);
+            if (llama_vocab_is_eog(vocab, t_bonus)) break;
+            emit_token_piece(vocab, t_bonus, &accum, &last_emit_us, on_partial, userdata);
+            hist[gen_n++] = t_bonus;
+            if ((int)gen_n >= max_gen || detect_token_loop(hist, gen_n)) break;
+            next_tok   = t_bonus;
+            next_h_idx = n_draft;
+        }
+
+        const float *h_ver = llama_get_embeddings_nextn_ith(g_ctx, next_h_idx);
+        if (!h_ver || next_tok == LLAMA_TOKEN_NULL) break;
+        memcpy(h_cur, h_ver, (size_t)n_embd * sizeof(float));
+        tok_cur = next_tok;
+    }
+
+done:
+    g_last_stats.gen_tokens    = gen_n;
+    g_last_stats.spec_drafted  = n_drafted_tot;
+    g_last_stats.spec_accepted = n_accept_tot;
+    g_last_stats.spec_active   = true;
+
+    llama_batch_ext_free(dbatch);
+    free(h_cur);
+    free(hist);
+    llama_sampler_free(smpl_tgt);
+    llama_sampler_free(smpl_dft);
+
+    if (aborted) {
+        rosie_str_clear(&accum);
+        return NULL;
+    }
+
+    char *final_out = rosie_llm_sanitize_output(accum.data);
+    rosie_str_clear(&accum);
+    if (final_out && on_partial) on_partial(final_out, userdata);
+    return final_out;
+}
+
+static char *sample_loop_locked(
+    struct llama_batch_ext *batch,
+    llama_pos               start_pos,
+    float                   temperature,
+    int                     max_gen,
+    const atomic_bool      *cancel,
+    bool                    is_preview,
+    RosieGemmaStreamCb      on_partial,
+    void                   *userdata
+) {
+    /* Fast lossless path: shared-KV Gemma 4 MTP speculative decoding when greedy! */
+    if (g_draft_ctx && g_draft_mem_shared && temperature <= 0.01f && max_gen >= 4) {
+        return sample_loop_speculative_locked(
+            batch, start_pos, max_gen, cancel, is_preview, on_partial, userdata
+        );
+    }
+
+    const struct llama_vocab *vocab = llama_model_get_vocab(g_model);
+
+    struct llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    struct llama_sampler *smpl = llama_sampler_chain_init(sparams);
+    if (temperature > 0.01f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    } else {
+        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    }
+
+    llama_token *hist = (llama_token *)malloc((size_t)(max_gen + 8) * sizeof(llama_token));
+    RosieStr accum;
+    rosie_str_init(&accum, 256);
+    int64_t last_emit_us = 0;
+    llama_pos cur_pos = start_pos;
+    bool aborted = false;
+    size_t gen_n = 0;
+
+    for (int32_t step = 0; step < max_gen; step++) {
+        if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+            aborted = true;
+            break;
+        }
+        llama_token tok = llama_sampler_sample(smpl, g_ctx, -1);
+        if (llama_vocab_is_eog(vocab, tok)) break;
+
+        emit_token_piece(vocab, tok, &accum, &last_emit_us, on_partial, userdata);
+        if (hist) {
+            hist[gen_n++] = tok;
+            if (detect_token_loop(hist, gen_n)) break;
+        } else {
+            gen_n++;
+        }
+
+        if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+            aborted = true;
+            break;
+        }
+        if (!decode_tokens_ext(g_ctx, batch, &tok, 1, cur_pos++, true, false)) break;
+    }
+
+    g_last_stats.gen_tokens    = gen_n;
+    g_last_stats.spec_drafted  = 0;
+    g_last_stats.spec_accepted = 0;
+    g_last_stats.spec_active   = false;
+
+    free(hist);
+    llama_sampler_free(smpl);
+
+    if (aborted) {
+        rosie_str_clear(&accum);
+        return NULL;
+    }
+
+    char *final_out = rosie_llm_sanitize_output(accum.data);
+    rosie_str_clear(&accum);
+
+    if (final_out && on_partial) on_partial(final_out, userdata);
+    return final_out;
+}
+
+/* Populate KV cache with causal prefix tokens [0..actual-1], reusing any matching cached prefix. */
+static int32_t eval_cached_prefix_locked(
+    const llama_token *tokens,
+    int32_t            actual,
+    bool               want_last_logits,
+    bool               is_audio,
+    size_t            *cached_reused_out
+) {
+    if (cached_reused_out) *cached_reused_out = 0;
+    bool allow_cache = env_flag_enabled("ROSIE_PREFIX_CACHE", true);
+    size_t common = 0;
+    if (allow_cache && g_last_was_audio == is_audio && g_last_max_pos < 448) {
+        while (common < g_cached_len && common < (size_t)actual && g_cached_tokens[common] == tokens[common]) {
+            common++;
+        }
+        if (want_last_logits && common == (size_t)actual && common > 0) common--;
+        if (common < 16) common = 0;
+    }
+
+    llama_memory_t mem = llama_get_memory(g_ctx);
+    if (common > 0) {
+        if (!llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) {
+            llama_memory_clear(mem, true);
+            common = 0;
+        }
+    } else {
+        llama_memory_clear(mem, true);
+    }
+
+    if ((int32_t)common < actual) {
+        struct llama_batch_ext *batch = llama_batch_ext_init(g_ctx);
+        if (!batch) {
+            reset_prefix_cache_locked();
+            return -1;
+        }
+        bool ok = true;
+        for (int32_t pos = (int32_t)common; pos < actual; pos += 512) {
+            int32_t chunk = (actual - pos > 512) ? 512 : (actual - pos);
+            bool is_last  = want_last_logits && (pos + chunk >= actual);
+            if (!decode_tokens_ext(g_ctx, batch, tokens + pos, chunk, (llama_pos)pos, is_last, false)) {
+                ok = false;
+                break;
+            }
+        }
+        llama_batch_ext_free(batch);
+        if (!ok) {
+            llama_memory_clear(mem, true);
+            reset_prefix_cache_locked();
+            return -1;
+        }
+    }
+
+    if (allow_cache) {
+        llama_token *copy = (llama_token *)malloc((size_t)actual * sizeof(llama_token));
+        if (copy) {
+            memcpy(copy, tokens, (size_t)actual * sizeof(llama_token));
+            free(g_cached_tokens);
+            g_cached_tokens  = copy;
+            g_cached_len     = (size_t)actual;
+            g_last_was_audio = is_audio;
+            g_last_max_pos   = (llama_pos)actual;
+        }
+    } else {
+        reset_prefix_cache_locked();
+    }
+
+    if (cached_reused_out) *cached_reused_out = common;
+    return actual;
+}
+
+bool rosie_gemma_preload(const RosieConfig *cfg, bool want_audio) {
+    ensure_ctx_lock();
+    rosie_mutex_lock(&g_ctx_lock);
+    bool ok = ensure_loaded_locked(cfg, want_audio);
+    rosie_mutex_unlock(&g_ctx_lock);
+    return ok;
+}
+
+char *rosie_gemma_generate_text(
+    const RosieConfig *cfg,
+    const char        *system_prompt,
+    const char        *user_content,
+    float              temperature,
+    int                max_tokens,
+    RosieGemmaStreamCb on_partial,
+    void              *userdata
+) {
+    if (!cfg || !system_prompt || !user_content) return NULL;
+
+    int64_t t0 = rosie_time_monotonic_us();
+    ensure_ctx_lock();
+    rosie_mutex_lock(&g_ctx_lock);
+
+    if (!ensure_loaded_locked(cfg, false)) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    const char *kv_name = "f16";
+    (void)resolve_kv_type(cfg, &kv_name);
+    memset(&g_last_stats, 0, sizeof(g_last_stats));
+    g_last_stats.kv_type_name = kv_name;
+
+    const struct llama_vocab *vocab = llama_model_get_vocab(g_model);
+    char *prompt = format_chat_prompt(g_model, cfg, system_prompt, user_content);
+    if (!prompt) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    int32_t prompt_len = (int32_t)strlen(prompt);
+    int32_t n_tokens = -llama_tokenize(vocab, prompt, prompt_len, NULL, 0, true, true);
+    if (n_tokens <= 0 || n_tokens >= g_loaded_n_ctx - 32) {
+        free(prompt);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    llama_token *tokens = (llama_token *)malloc((size_t)n_tokens * sizeof(llama_token));
+    if (!tokens) {
+        free(prompt);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+    int32_t actual = llama_tokenize(vocab, prompt, prompt_len, tokens, n_tokens, true, true);
+    free(prompt);
+    if (actual <= 0) {
+        free(tokens);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    size_t reused = 0;
+    int32_t p_res = eval_cached_prefix_locked(tokens, actual, true, false, &reused);
+    free(tokens);
+    if (p_res < 0) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+    g_last_stats.prefix_cached_tokens = reused;
+
+    struct llama_batch_ext *batch = llama_batch_ext_init(g_ctx);
+    if (!batch) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    int32_t max_gen = g_loaded_n_ctx - actual - 8;
+    if (max_tokens > 0 && max_gen > max_tokens) max_gen = max_tokens;
+    if (max_gen > 512) max_gen = 512;
+
+    int64_t t_dec0 = rosie_time_monotonic_us();
+    char *final_out = sample_loop_locked(
+        batch, (llama_pos)actual, temperature, max_gen, NULL, false, on_partial, userdata
+    );
+    g_last_max_pos = (llama_pos)(actual + (int32_t)g_last_stats.gen_tokens + 4);
+    g_last_stats.decode_ms = (double)(rosie_time_monotonic_us() - t_dec0) / 1000.0;
+    g_last_stats.total_ms  = (double)(rosie_time_monotonic_us() - t0) / 1000.0;
+    llama_batch_ext_free(batch);
+
+    if (cfg->llm_on_demand_loading) unload_locked();
+    rosie_mutex_unlock(&g_ctx_lock);
+    return final_out;
+}
+
+char *rosie_gemma_generate_audio_vision(
+    const RosieConfig      *cfg,
+    const char             *system_prompt,
+    const char             *user_hint,
+    const float            *pcm_16k,
+    size_t                  n_samples,
+    const RosieScreenImage *screen_img,
+    float                   temperature,
+    int                     max_tokens,
+    const atomic_bool      *cancel,
+    bool                    is_preview,
+    RosieGemmaStreamCb      on_partial,
+    void                   *userdata,
+    double                 *encode_ms_out,
+    double                 *total_ms_out
+) {
+    if (encode_ms_out) *encode_ms_out = 0.0;
+    if (total_ms_out)  *total_ms_out  = 0.0;
+#ifndef ROSIE_HAS_MTMD
+    (void)cfg; (void)system_prompt; (void)user_hint; (void)pcm_16k; (void)n_samples;
+    (void)screen_img; (void)temperature; (void)max_tokens; (void)cancel; (void)is_preview;
+    (void)on_partial; (void)userdata;
+    return NULL;
+#else
+    if (!cfg || !system_prompt || !pcm_16k || n_samples == 0) return NULL;
+    if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+        return NULL;
+    }
+
+    int64_t t_total0 = rosie_time_monotonic_us();
+    ensure_ctx_lock();
+    rosie_mutex_lock(&g_ctx_lock);
+
+    if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    if (!ensure_loaded_locked(cfg, true)) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    const char *kv_name = "f16";
+    (void)resolve_kv_type(cfg, &kv_name);
+    memset(&g_last_stats, 0, sizeof(g_last_stats));
+    g_last_stats.kv_type_name = kv_name;
+
+    const char *marker = mtmd_get_marker(g_mtmd);
+    if (!marker || !*marker) marker = mtmd_default_marker();
+
+    bool attach_vision = (screen_img && screen_img->rgb && screen_img->width > 0 &&
+                          screen_img->height > 0 && mtmd_support_vision(g_mtmd));
+
+    llama_pos start_past = 0;
+    bool use_prefix_cache = env_flag_enabled("ROSIE_PREFIX_CACHE", true) && is_gemma4_arch(g_model);
+    char *mtmd_prompt = NULL;
+    bool mtmd_add_special = true;
+
+    if (use_prefix_cache) {
+        /* Split Gemma 4 prompt so causal system-prompt tokens live in the persistent KV cache! */
+        bool want_think = (cfg && !cfg->llm_disable_thinking);
+        char *sys_prefix = rosie_asprintf(
+            "<|turn>system\n%s%s<turn|>\n<|turn>user\n",
+            want_think ? "<|think|>\n" : "",
+            system_prompt
+        );
+        const struct llama_vocab *vocab = llama_model_get_vocab(g_model);
+        int32_t plen = sys_prefix ? (int32_t)strlen(sys_prefix) : 0;
+        int32_t ntok = (plen > 0) ? -llama_tokenize(vocab, sys_prefix, plen, NULL, 0, true, true) : 0;
+        if (ntok > 0 && ntok < g_loaded_n_ctx - 128) {
+            llama_token *ptoks = (llama_token *)malloc((size_t)ntok * sizeof(llama_token));
+            if (ptoks) {
+                int32_t actual = llama_tokenize(vocab, sys_prefix, plen, ptoks, ntok, true, true);
+                size_t reused = 0;
+                if (actual > 0 && eval_cached_prefix_locked(ptoks, actual, false, true, &reused) == actual) {
+                    start_past = (llama_pos)actual;
+                    g_last_stats.prefix_cached_tokens = reused;
+                    if (attach_vision) {
+                        mtmd_prompt = (user_hint && *user_hint)
+                            ? rosie_asprintf("Window spelling context: %s\nSpoken audio: %s\n%s<turn|>\n<|turn>model\n",
+                                             marker, marker, user_hint)
+                            : rosie_asprintf("Window spelling context: %s\nSpoken audio: %s<turn|>\n<|turn>model\n",
+                                             marker, marker);
+                    } else {
+                        mtmd_prompt = (user_hint && *user_hint)
+                            ? rosie_asprintf("%s\n%s<turn|>\n<|turn>model\n", marker, user_hint)
+                            : rosie_asprintf("%s<turn|>\n<|turn>model\n", marker);
+                    }
+                    mtmd_add_special = false;
+                }
+                free(ptoks);
+            }
+        }
+        free(sys_prefix);
+    }
+
+    if (!mtmd_prompt) {
+        /* Fallback: full uncached prompt */
+        reset_prefix_cache_locked();
+        llama_memory_t mem = llama_get_memory(g_ctx);
+        llama_memory_clear(mem, true);
+        char *user_body = NULL;
+        if (attach_vision) {
+            user_body = (user_hint && *user_hint)
+                ? rosie_asprintf("Window spelling context: %s\nSpoken audio: %s\n%s", marker, marker, user_hint)
+                : rosie_asprintf("Window spelling context: %s\nSpoken audio: %s", marker, marker);
+        } else {
+            user_body = (user_hint && *user_hint)
+                ? rosie_asprintf("%s\n%s", marker, user_hint)
+                : rosie_strdup(marker);
+        }
+        mtmd_prompt = format_chat_prompt(g_model, cfg, system_prompt, user_body);
+        free(user_body);
+        mtmd_add_special = true;
+        start_past = 0;
+    }
+
+    if (!mtmd_prompt) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    mtmd_bitmap *img_bmp = attach_vision
+        ? mtmd_bitmap_init((uint32_t)screen_img->width, (uint32_t)screen_img->height, screen_img->rgb)
+        : NULL;
+    mtmd_bitmap *audio_bmp = mtmd_bitmap_init_from_audio(n_samples, pcm_16k);
+    if (!audio_bmp || (attach_vision && !img_bmp)) {
+        if (img_bmp)   mtmd_bitmap_free(img_bmp);
+        if (audio_bmp) mtmd_bitmap_free(audio_bmp);
+        free(mtmd_prompt);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    mtmd_input_chunks *chunks = mtmd_input_chunks_init();
+    struct mtmd_input_text inp = {
+        .text          = mtmd_prompt,
+        .text_len      = strlen(mtmd_prompt),
+        .add_special   = mtmd_add_special,
+        .parse_special = true,
+    };
+    const mtmd_bitmap *bmps[2];
+    size_t n_bmps = 0;
+    if (img_bmp) bmps[n_bmps++] = img_bmp;
+    bmps[n_bmps++] = audio_bmp;
+    int32_t tok_rc = mtmd_tokenize(g_mtmd, chunks, &inp, bmps, n_bmps);
+    if (img_bmp) mtmd_bitmap_free(img_bmp);
+    mtmd_bitmap_free(audio_bmp);
+    free(mtmd_prompt);
+
+    if (tok_rc != 0) {
+        mtmd_input_chunks_free(chunks);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    size_t total_in_tokens = (size_t)start_past + mtmd_helper_get_n_tokens(chunks);
+    if (total_in_tokens == 0 || (int)total_in_tokens >= g_loaded_n_ctx - 32) {
+        mtmd_input_chunks_free(chunks);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    int64_t t_enc0 = rosie_time_monotonic_us();
+    llama_pos new_n_past = start_past;
+    int32_t eval_rc = mtmd_helper_eval_chunks(
+        g_mtmd, g_ctx, chunks, start_past, 0, 1024, true, &new_n_past
+    );
+    double enc_ms = (double)(rosie_time_monotonic_us() - t_enc0) / 1000.0;
+    g_last_stats.encode_ms = enc_ms;
+    if (encode_ms_out) *encode_ms_out = enc_ms;
+    mtmd_input_chunks_free(chunks);
+
+    if (eval_rc != 0 ||
+        (cancel && atomic_load((atomic_bool *)cancel)) ||
+        (is_preview && atomic_load(&g_preempt_preview))) {
+        llama_memory_clear(llama_get_memory(g_ctx), true);
+        reset_prefix_cache_locked();
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    struct llama_batch_ext *batch = llama_batch_ext_init(g_ctx);
+    if (!batch) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    int32_t max_gen = g_loaded_n_ctx - (int32_t)new_n_past - 8;
+    if (max_tokens > 0 && max_gen > max_tokens) max_gen = max_tokens;
+    if (max_gen > 1024) max_gen = 1024;
+    if (max_gen < 1) max_gen = 1;
+
+    int64_t t_dec0 = rosie_time_monotonic_us();
+    char *final_out = sample_loop_locked(
+        batch, new_n_past, temperature, max_gen, cancel, is_preview, on_partial, userdata
+    );
+    g_last_max_pos = (llama_pos)(new_n_past + (llama_pos)g_last_stats.gen_tokens + 4);
+    if (!final_out && ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview)))) {
+        llama_memory_clear(llama_get_memory(g_ctx), true);
+        reset_prefix_cache_locked();
+    }
+    g_last_stats.decode_ms = (double)(rosie_time_monotonic_us() - t_dec0) / 1000.0;
+    llama_batch_ext_free(batch);
+
+    if (!is_preview && (cfg->asr_on_demand_loading || cfg->llm_on_demand_loading)) {
+        unload_locked();
+    }
+
+    double tot_ms = (double)(rosie_time_monotonic_us() - t_total0) / 1000.0;
+    g_last_stats.total_ms = tot_ms;
+    rosie_mutex_unlock(&g_ctx_lock);
+    if (total_ms_out) *total_ms_out = tot_ms;
+    return final_out;
+#endif
+}
+
+char *rosie_gemma_generate_audio(
+    const RosieConfig *cfg,
+    const char        *system_prompt,
+    const char        *user_hint,
+    const float       *pcm_16k,
+    size_t             n_samples,
+    float              temperature,
+    int                max_tokens,
+    const atomic_bool *cancel,
+    bool               is_preview,
+    RosieGemmaStreamCb on_partial,
+    void              *userdata,
+    double            *encode_ms_out,
+    double            *total_ms_out
+) {
+    return rosie_gemma_generate_audio_vision(
+        cfg, system_prompt, user_hint, pcm_16k, n_samples, NULL,
+        temperature, max_tokens, cancel, is_preview, on_partial, userdata,
+        encode_ms_out, total_ms_out
+    );
+}
+
+void rosie_gemma_get_last_stats(RosieGemmaLastStats *out) {
+    if (!out) return;
+    ensure_ctx_lock();
+    rosie_mutex_lock(&g_ctx_lock);
+    *out = g_last_stats;
+    rosie_mutex_unlock(&g_ctx_lock);
+}
+
+RosieWakeVerifyResult rosie_gemma_verify_wake_audio(
+    const RosieConfig *cfg,
+    const char        *wake_model,
+    const float       *pcm_16k,
+    size_t             n_samples,
+    char              *heard_out,
+    size_t             heard_cap,
+    double            *ms_out
+) {
+    if (heard_out && heard_cap > 0) heard_out[0] = '\0';
+    if (ms_out) *ms_out = 0.0;
+#ifndef ROSIE_HAS_MTMD
+    (void)cfg; (void)wake_model; (void)pcm_16k; (void)n_samples;
+    return ROSIE_WAKE_VERIFY_UNLOADED;
+#else
+    if (!cfg || !pcm_16k || n_samples < 3200) return ROSIE_WAKE_VERIFY_REJECTED;
+
+    /* Fast non-loading check: never wake VRAM from idle/Game Mode for a wake check! */
+    ensure_ctx_lock();
+    rosie_mutex_lock(&g_ctx_lock);
+    bool resident = (g_model != NULL && g_ctx != NULL && g_mtmd != NULL);
+    rosie_mutex_unlock(&g_ctx_lock);
+    if (!resident) return ROSIE_WAKE_VERIFY_UNLOADED;
+
+    RosieAudioDspOpts dopts = rosie_audio_dsp_default_opts(cfg->audio_noise_gate_db);
+    dopts.enable_pause_compress = false;
+    dopts.enable_denoise        = false; /* keep short 2s wake clip untouched to avoid spectral distortion */
+    RosieAudioDspStats st = {0};
+    size_t dsp_len = 0;
+    float *dsp = rosie_audio_dsp_process(pcm_16k, n_samples, 16000, &dopts, &dsp_len, &st);
+    if (!st.has_speech || !dsp || dsp_len < 3200) {
+        free(dsp);
+        return ROSIE_WAKE_VERIFY_REJECTED;
+    }
+
+    const char *spec = (wake_model && *wake_model) ? wake_model : "hey_rosie";
+    bool is_rosie = (strstr(spec, "rosie") != NULL || strstr(spec, "rosy") != NULL || strstr(spec, "rozi") != NULL);
+
+    char *sys_prompt = NULL;
+    char *user_prompt = NULL;
+    if (is_rosie) {
+        sys_prompt = rosie_strdup(
+            "Audio wake-word verifier. Listen carefully to this short audio clip and decide whether "
+            "a speaker said the wake phrase \"Hey Rosie\" (also accept close pronunciations such as "
+            "\"Hey Rosy\", \"Hey Rozi\", \"Hey Rosey\", or \"Ey Rosie\"). "
+            "Ignore unrelated speech, background TV/YouTube audio, music, or noise. "
+            "Respond with ONLY one word: YES or NO."
+        );
+        user_prompt = rosie_strdup("Did the speaker say \"Hey Rosie\"? Answer YES or NO.");
+    } else {
+        char phrase[64];
+        size_t pi = 0;
+        for (const char *q = spec; *q && pi + 1 < sizeof(phrase); q++) {
+            if (strncmp(q, ".onnx", 5) == 0 || strncmp(q, "_v0", 3) == 0) break;
+            phrase[pi++] = (*q == '_' || *q == '-') ? ' ' : *q;
+        }
+        phrase[pi] = '\0';
+        if (!phrase[0]) rosie_strlcpy(phrase, "Hey Rosie", sizeof(phrase));
+        sys_prompt = rosie_asprintf(
+            "Audio wake-word verifier. Listen carefully to this short audio clip and decide whether "
+            "a speaker said the wake phrase \"%s\". Ignore unrelated speech, TV/YouTube audio, or noise. "
+            "Respond with ONLY one word: YES or NO.",
+            phrase
+        );
+        user_prompt = rosie_asprintf("Did the speaker say \"%s\"? Answer YES or NO.", phrase);
+    }
+
+    double tot_ms = 0.0;
+    char *heard = (sys_prompt && user_prompt)
+        ? rosie_gemma_generate_audio(
+              cfg, sys_prompt, user_prompt, dsp, dsp_len, 0.0f, 4,
+              NULL, false, NULL, NULL, NULL, &tot_ms
+          )
+        : NULL;
+    free(sys_prompt);
+    free(user_prompt);
+    free(dsp);
+    if (ms_out) *ms_out = tot_ms;
+
+    if (heard && heard_out && heard_cap > 0) {
+        rosie_strlcpy(heard_out, heard, heard_cap);
+    }
+
+    bool ok = false;
+    if (heard && *heard) {
+        char *low = rosie_utf8_tolower(heard);
+        if (low) {
+            rosie_str_trim_inplace(low);
+            if ((strncmp(low, "yes", 3) == 0 && (low[3] == '\0' || low[3] == '.' || low[3] == '!' || low[3] == ',' || low[3] == ' ')) ||
+                (strncmp(low, "evet", 4) == 0 && (low[4] == '\0' || low[4] == '.' || low[4] == '!' || low[4] == ',' || low[4] == ' '))) {
+                ok = true;
+            }
+            free(low);
+        }
+        if (!ok && rosie_wake_phrase_matches(wake_model, heard)) {
+            ok = true;
+        }
+    }
+    free(heard);
+    return ok ? ROSIE_WAKE_VERIFY_CONFIRMED : ROSIE_WAKE_VERIFY_REJECTED;
+#endif
+}
+
+void rosie_gemma_set_preempt_preview(bool preempt) {
+    atomic_store(&g_preempt_preview, preempt);
+}
+
+void rosie_gemma_unload(void) {
+    ensure_ctx_lock();
+    rosie_mutex_lock(&g_ctx_lock);
+    unload_locked();
+    rosie_mutex_unlock(&g_ctx_lock);
+}
+
+bool rosie_gemma_audio_available(const RosieConfig *cfg, char *detail_out, size_t detail_cap) {
+#ifndef ROSIE_HAS_MTMD
+    snprintf(detail_out, detail_cap, "libmtmd not compiled in (rebuild with ASR_BACKEND=gemma4)");
+    return false;
+#else
+    char *mmproj = NULL;
+    char *draft  = NULL;
+    char *model  = resolve_model_all(cfg, &mmproj, &draft);
+    bool model_ok  = (model && rosie_fs_exists(model));
+    bool mmproj_ok = (mmproj && rosie_fs_exists(mmproj));
+    bool draft_ok  = (draft && rosie_fs_exists(draft));
+
+    if (!model_ok) {
+        snprintf(detail_out, detail_cap, "Gemma 4 GGUF missing for %s (run `ollama pull %s`)",
+                 cfg && cfg->llm_model ? cfg->llm_model : "gemma4:e4b",
+                 cfg && cfg->llm_model ? cfg->llm_model : "gemma4:e4b");
+        free(model); free(mmproj); free(draft);
+        return false;
+    }
+    if (!mmproj_ok) {
+        snprintf(detail_out, detail_cap, "Audio mmproj missing for %s (set [llm] mmproj_path or pull via Ollama)",
+                 cfg && cfg->llm_model ? cfg->llm_model : "gemma4:e4b");
+        free(model); free(mmproj); free(draft);
+        return false;
+    }
+
+    mtmd_log_set(quiet_ggml_log, NULL);
+    struct mtmd_caps caps = mtmd_get_cap_from_file(mmproj);
+    if (!caps.inp_audio) {
+        snprintf(detail_out, detail_cap, "mmproj (%s) does not support audio input", mmproj);
+        free(model); free(mmproj); free(draft);
+        return false;
+    }
+
+    snprintf(detail_out, detail_cap, "native Gemma 4 Audio (%s, Vulkan/GPU%s)",
+             cfg && cfg->llm_model ? cfg->llm_model : "gemma4:e4b",
+             draft_ok ? " + MTP speculative draft" : "");
+    free(model); free(mmproj); free(draft);
+    return true;
+#endif
+}

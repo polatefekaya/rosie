@@ -1,14 +1,14 @@
-﻿# One-Command Zero-Ollama Installer for Volly on Windows 10/11
+﻿# One-Command Zero-Ollama Installer for Rosie on Windows 10/11
 #
-# Installs the portable Volly bundle (`volly.exe` + Vulkan llama.cpp/libmtmd DLLs) into
-# %LOCALAPPDATA%\Volly and downloads Gemma 4 Audio directly from Hugging Face (ggml-org)
-# into %LOCALAPPDATA%\volly\models\ — NO Ollama, NO Python, NO Visual Studio required!
+# Installs the portable Rosie bundle (`rosie.exe` + Vulkan llama.cpp/libmtmd DLLs) into
+# %LOCALAPPDATA%\Rosie and downloads Gemma 4 Audio directly from Hugging Face (ggml-org)
+# into %LOCALAPPDATA%\rosie\models\ — NO Ollama, NO Python, NO Visual Studio required!
 #
 # Usage:
 #   .\install.ps1                  # interactive model choice (E4B vs E2B) + shortcuts
 #   .\install.ps1 -Model e4b       # install Gemma 4 E4B (best quality, ~6.5 GB)
 #   .\install.ps1 -Model e2b       # install Gemma 4 E2B (fastest / 8 GB GPU, ~4.2 GB)
-#   .\install.ps1 -AutoStart       # also start Volly automatically when Windows logs in
+#   .\install.ps1 -AutoStart       # also start Rosie automatically when Windows logs in
 param(
     [ValidateSet("", "e4b", "e2b")]
     [string]$Model = "",
@@ -17,13 +17,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 $BundleDir  = $PSScriptRoot
-$InstallDir = Join-Path $env:LOCALAPPDATA "Volly"
-$ModelsDir  = Join-Path $env:LOCALAPPDATA "volly\models"
-$ConfigDir  = Join-Path $env:APPDATA "volly"
+$InstallDir = Join-Path $env:LOCALAPPDATA "Rosie"
+$ModelsDir  = Join-Path $env:LOCALAPPDATA "rosie\models"
+$ConfigDir  = Join-Path $env:APPDATA "rosie"
 $ConfigPath = Join-Path $ConfigDir "config.toml"
 
 Write-Host "`n============================================" -ForegroundColor Cyan
-Write-Host "  Volly for Windows — Zero-Dependency Setup" -ForegroundColor Cyan
+Write-Host "  Rosie for Windows — Zero-Dependency Setup" -ForegroundColor Cyan
 Write-Host "============================================`n" -ForegroundColor Cyan
 
 if ($Model -eq "") {
@@ -36,18 +36,18 @@ if ($Model -eq "") {
 
 New-Item -ItemType Directory -Force -Path $InstallDir, $ModelsDir, $ConfigDir | Out-Null
 
-# 1. Copy volly.exe and bundled llama/mtmd/ggml-vulkan DLLs
-$exeSrc = Join-Path $BundleDir "volly.exe"
+# 1. Copy rosie.exe and bundled llama/mtmd/ggml-vulkan DLLs
+$exeSrc = Join-Path $BundleDir "rosie.exe"
 if (-not (Test-Path $exeSrc)) {
-    $altSrc = Join-Path (Split-Path -Parent $BundleDir) "build-win\Release\volly.exe"
+    $altSrc = Join-Path (Split-Path -Parent $BundleDir) "build-win\Release\rosie.exe"
     if (Test-Path $altSrc) { $BundleDir = Split-Path -Parent $altSrc; $exeSrc = $altSrc }
 }
 if (-not (Test-Path $exeSrc)) {
-    Write-Error "volly.exe not found next to install.ps1! Download volly-windows-x64.zip from GitHub Releases or run build-windows.ps1 first."
+    Write-Error "rosie.exe not found next to install.ps1! Download rosie-windows-x64.zip from GitHub Releases or run build-windows.ps1 first."
     exit 1
 }
 
-Copy-Item $exeSrc "$InstallDir\volly.exe" -Force
+Copy-Item $exeSrc "$InstallDir\rosie.exe" -Force
 Get-ChildItem -Path $BundleDir -Filter "*.dll" | ForEach-Object {
     Copy-Item $_.FullName "$InstallDir\" -Force
 }
@@ -58,14 +58,14 @@ if (Test-Path $wakeSrc) {
     Get-ChildItem -Path $wakeSrc -Filter "*.onnx" | ForEach-Object {
         Copy-Item $_.FullName "$wakeDst\" -Force
     }
-    Write-Host "[OK] Installed bundled 'Hey Volly' ONNX wake-word models to $wakeDst" -ForegroundColor Green
+    Write-Host "[OK] Installed bundled 'Hey Rosie' ONNX wake-word models to $wakeDst" -ForegroundColor Green
 }
 $uninSrc = Join-Path $BundleDir "uninstall.ps1"
 if (-not (Test-Path $uninSrc)) { $uninSrc = Join-Path $PSScriptRoot "uninstall-windows.ps1" }
 if (Test-Path $uninSrc) {
     Copy-Item $uninSrc "$InstallDir\uninstall.ps1" -Force
 }
-Write-Host "[OK] Installed volly.exe + Vulkan & ONNX runtime DLLs to $InstallDir" -ForegroundColor Green
+Write-Host "[OK] Installed rosie.exe + Vulkan & ONNX runtime DLLs to $InstallDir" -ForegroundColor Green
 
 # 2. Download verified Gemma 4 Q4_K_M GGUF + Q8_0 Audio mmproj + 94 MB MTP Speculative Assistant
 if ($Model -eq "e2b") {
@@ -108,7 +108,7 @@ Download-WithResume $mtpUrl    $mtpOut    "Gemma 4 ($Model) 94 MB MTP Speculativ
 # 3. Write starter config.toml if missing (with chosen model + 3-layer Game Mode enabled!)
 if (-not (Test-Path $ConfigPath)) {
 @"
-# Volly for Windows configuration (%APPDATA%\volly\config.toml)
+# Rosie for Windows configuration (%APPDATA%\rosie\config.toml)
 
 [hud]
 position = "bottom-center"
@@ -120,7 +120,7 @@ model = "$modelTag"
 cleanup_mode = "faithful"
 idle_unload_secs = 300
 app_aware = true
-vocabulary = ["Volly", "C17", "Vulkan"]
+vocabulary = ["Rosie", "C17", "Vulkan"]
 
 [asr]
 idle_unload_secs = 300
@@ -141,7 +141,7 @@ secondary = "tr"
 
 [wake]
 enabled = true
-model = "hey_volly"
+model = "hey_rosie"
 threshold = 0.50
 auto_stop = true
 auto_stop_silence_ms = 2200
@@ -161,20 +161,20 @@ trailing_send = true
 
 # 4. Create Start Menu shortcut (+ optional Startup shortcut)
 $wsh = New-Object -ComObject WScript.Shell
-$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Volly.lnk"
+$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Rosie.lnk"
 $sc = $wsh.CreateShortcut($startMenu)
-$sc.TargetPath = "$InstallDir\volly.exe"
+$sc.TargetPath = "$InstallDir\rosie.exe"
 $sc.WorkingDirectory = $InstallDir
-$sc.Description = "Volly — Local Voice Dictation"
+$sc.Description = "Rosie — Local Voice Dictation"
 $sc.Save()
 
 if ($AutoStart) {
-    $startup = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\Volly.lnk"
+    $startup = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\Rosie.lnk"
     Copy-Item $startMenu $startup -Force
     Write-Host "[OK] Enabled automatic launch on Windows login" -ForegroundColor Green
 }
 
-Write-Host "`nVolly installed! Launch from Start Menu or run: $InstallDir\volly.exe" -ForegroundColor Cyan
+Write-Host "`nRosie installed! Launch from Start Menu or run: $InstallDir\rosie.exe" -ForegroundColor Cyan
 Write-Host "Shortcuts: RCtrl+RAlt (Record) | Enter (Submit) | Esc (Cancel) | RCtrl+RAlt+RShift (EN/TR) | Ctrl+Alt+H (History) | Ctrl+Alt+, (Quick Settings)"
-Write-Host "Tip: Right-click the Volly tray icon to pick your microphone, open Quick Settings, or toggle Game Mode."
+Write-Host "Tip: Right-click the Rosie tray icon to pick your microphone, open Quick Settings, or toggle Game Mode."
 Write-Host "Uninstall anytime: powershell -ExecutionPolicy Bypass -File `"$InstallDir\uninstall.ps1`"`n"

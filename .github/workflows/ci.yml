@@ -1,4 +1,4 @@
-name: Volly CI & Windows Release
+name: Rosie CI & Windows Release
 
 on:
   push:
@@ -60,32 +60,32 @@ jobs:
             Copy-Item $_.FullName "$env:RUNNER_TEMP\llama-install\bin\" -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Build Volly for Windows (volly.exe + volly_core_tests.exe)
+      - name: Build Rosie for Windows (rosie.exe + rosie_core_tests.exe)
         shell: pwsh
         run: |
           .\scripts\build-windows.ps1 -LlamaDir "$env:RUNNER_TEMP\llama-install" -BuildType Release
 
-      - name: Package self-contained portable volly-windows-x64.zip
+      - name: Package self-contained portable rosie-windows-x64.zip
         shell: pwsh
         run: |
-          $dist = "$env:RUNNER_TEMP\volly-windows-x64"
+          $dist = "$env:RUNNER_TEMP\rosie-windows-x64"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          Copy-Item "build-win\Release\volly.exe" "$dist\"
+          Copy-Item "build-win\Release\rosie.exe" "$dist\"
           Copy-Item "$env:RUNNER_TEMP\llama-install\bin\*.dll" "$dist\" -ErrorAction SilentlyContinue
           Copy-Item "$env:RUNNER_TEMP\llama-build\bin\Release\*.dll" "$dist\" -ErrorAction SilentlyContinue
           Copy-Item "scripts\install-windows.ps1" "$dist\install.ps1"
           Copy-Item "scripts\uninstall-windows.ps1" "$dist\uninstall.ps1"
           Copy-Item "README.md" "$dist\" -ErrorAction SilentlyContinue
-          Compress-Archive -Path "$dist\*" -DestinationPath "volly-windows-x64.zip" -Force
+          Compress-Archive -Path "$dist\*" -DestinationPath "rosie-windows-x64.zip" -Force
 
       - name: Upload Windows portable bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: volly-windows-x64
-          path: volly-windows-x64.zip
+          name: rosie-windows-x64
+          path: rosie-windows-x64.zip
 
       - name: Attach bundle to GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: volly-windows-x64.zip
+          files: rosie-windows-x64.zip

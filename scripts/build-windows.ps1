@@ -1,7 +1,7 @@
-# Build script for Volly on Windows 10/11 (MSVC / Clang / MinGW + Vulkan llama.cpp + libmtmd)
+# Build script for Rosie on Windows 10/11 (MSVC / Clang / MinGW + Vulkan llama.cpp + libmtmd)
 # Usage:
-#   .\scripts\build-windows.ps1                          # builds volly_core_tests.exe + volly.exe (UI/shell check)
-#   .\scripts\build-windows.ps1 -LlamaDir C:\llama-cpp   # full unified Gemma 4 Audio volly.exe with Vulkan GPU!
+#   .\scripts\build-windows.ps1                          # builds rosie_core_tests.exe + rosie.exe (UI/shell check)
+#   .\scripts\build-windows.ps1 -LlamaDir C:\llama-cpp   # full unified Gemma 4 Audio rosie.exe with Vulkan GPU!
 param(
     [string]$LlamaDir = "",
     [string]$BuildType = "Release"
@@ -18,17 +18,17 @@ $CmakeArgs = @(
 )
 
 if ($LlamaDir -ne "") {
-    $CmakeArgs += "-DVOLLY_WIN_ENABLE_LLAMA=ON"
+    $CmakeArgs += "-DROSIE_WIN_ENABLE_LLAMA=ON"
     $CmakeArgs += "-DLLAMA_DIR=$LlamaDir"
 } else {
     Write-Host "Note: -LlamaDir not specified; building Windows shell & core tests without llama.cpp/libmtmd." -ForegroundColor Yellow
     Write-Host "      Pass -LlamaDir <path-to-llama.cpp-install> for full Gemma 4 Audio GPU inference." -ForegroundColor Yellow
-    $CmakeArgs += "-DVOLLY_WIN_ENABLE_LLAMA=OFF"
+    $CmakeArgs += "-DROSIE_WIN_ENABLE_LLAMA=OFF"
 }
 
 cmake @CmakeArgs
 cmake --build $BuildDir --config $BuildType --parallel
 ctest --test-dir $BuildDir -C $BuildType --output-on-failure
 
-Write-Host "`nBuilt Volly for Windows in $BuildDir" -ForegroundColor Green
-Write-Host "Run: $BuildDir\$BuildType\volly.exe (or $BuildDir\volly.exe for MinGW/Ninja)"
+Write-Host "`nBuilt Rosie for Windows in $BuildDir" -ForegroundColor Green
+Write-Host "Run: $BuildDir\$BuildType\rosie.exe (or $BuildDir\rosie.exe for MinGW/Ninja)"

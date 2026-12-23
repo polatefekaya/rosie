@@ -1,7 +1,7 @@
-/* Native 144 Hz Single-Morphing-Pill Quick-Settings HUD for Volly (GTK4 + layer-shell).
+/* Native 144 Hz Single-Morphing-Pill Quick-Settings HUD for Rosie (GTK4 + layer-shell).
  *
  * Design principles (zero nested pills, zero 3-row stack confusion, 100% live visual previews):
- *  - ONE frosted smoked-obsidian glass pill (`voxtype-hud` namespace -> real Hyprland blur)
+ *  - ONE frosted smoked-obsidian glass pill (`rosie-hud` namespace -> real Hyprland blur)
  *    with a fluid feathered luminous glow & edge shimmer gliding behind the active item
  *    (ZERO inner capsule box!).
  *  - Browse Mode:
@@ -18,20 +18,22 @@
 
 #include "asr/asr.h"
 #include "audio/audio.h"
-#include "core/volly_base.h"
-#include "core/volly_codec.h"
-#include "core/volly_glow.h"
-#include "core/volly_hw.h"
-#include "core/volly_mascot.h"
-#include "core/volly_qr.h"
-#include "core/volly_remote.h"
-#include "core/volly_synth.h"
-#include "core/volly_tls.h"
+#include "core/rosie_base.h"
+#include "core/rosie_codec.h"
+#include "core/rosie_glow.h"
+#include "core/rosie_hw.h"
+#include "core/rosie_mascot.h"
+#include "core/rosie_qr.h"
+#include "core/rosie_remote.h"
+#include "core/rosie_shortcuts.h"
+#include "core/rosie_synth.h"
+#include "core/rosie_tls.h"
 #include "mascot_render.h"
 #include "physics.h"
 #include "render.h"
 #include "state.h"
 #include "theme.h"
+#include "ui_pill.h"
 
 #include <cairo.h>
 #include <glib.h>
@@ -58,12 +60,12 @@
 #define SET_CENTER_H       460
 #define SET_GLOW_TEX_W     320
 #define SET_GLOW_TEX_H     80
-#define SET_PILL_BROWSE_W  620.0
+#define SET_PILL_BROWSE_W  724.0
 #define SET_PILL_SLIDER_W  448.0
 #define SET_PILL_CHOICE_W  486.0
 #define SET_PILL_STUDIO_W  496.0
 #define SET_PILL_H         46
-#define SET_CAT_COUNT      7
+#define SET_CAT_COUNT      9
 #define SET_MAX_OPTS       10
 #define SET_OPT_SPACING    152.0
 #define SET_CHOICE_SPACING 108.0
@@ -84,6 +86,7 @@ typedef enum {
     OPT_BOOL = 0,
     OPT_SLIDER,
     OPT_CHOICE,
+    OPT_SHORTCUT,
 } OptKind;
 
 typedef enum {
@@ -141,6 +144,26 @@ typedef enum {
     OID_DOUBLE_TAP,
     OID_HIST_RAM,
     OID_HIST_DISK,
+    /* Meeting */
+    OID_MTG_CAPTURE,
+    OID_MTG_ARCHIVE,
+    OID_MTG_TEMPLATE,
+    OID_MTG_NUDGE,
+    OID_MTG_SUBTITLES,
+    OID_MTG_DIARIZE,
+    OID_MTG_RUN_SUBS,
+    OID_MTG_TRANSCRIBE,
+    OID_MTG_VAULT,
+    /* Shortcuts (Keys) */
+    OID_SC_MEETING_HUB,
+    OID_SC_MEETING_SUBS,
+    OID_SC_MEETING_FILE,
+    OID_SC_MEETING_VAULT,
+    OID_SC_TRANSLATE,
+    OID_SC_EDIT,
+    OID_SC_HISTORY,
+    OID_SC_SETTINGS,
+    OID_SC_PASTE_LAST,
     /* Network */
     OID_SRV_ENABLED,
     OID_PAIR_HOST,
@@ -188,7 +211,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .name = "HUD",
         .opt_count = 7,
         .opts = {
-            { OID_POSITION,         "Position",     "Which screen edge or corner Volly anchors to",                OPT_CHOICE,   0.0,    6.0,   1.0, false },
+            { OID_POSITION,         "Position",     "Which screen edge or corner Rosie anchors to",                OPT_CHOICE,   0.0,    6.0,   1.0, false },
             { OID_THEME,            "Theme",        "3-color ambient glow & waveform color spectrum",              OPT_CHOICE,   0.0,    6.0,   1.0, false },
             { OID_GLOW_INTENSITY,   "Glow",         "Brightness of the bezel-welded ambient light aura",           OPT_SLIDER,   0.0,    1.8,   0.1, false },
             { OID_CAPTIONS,         "Captions",     "How your speaking volume scales live floating typography",    OPT_CHOICE,   0.0,    2.0,   1.0, false },
@@ -221,7 +244,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .opts = {
             { OID_PRIMARY_LANG,     "Primary",      "Default spoken language on startup",                          OPT_CHOICE,   0.0,    9.0,   1.0, false },
             { OID_SECONDARY_LANG,   "Secondary",    "Second language toggled via RCtrl + RAlt + RShift",           OPT_CHOICE,   0.0,    9.0,   1.0, false },
-            { OID_TRANSLATE_TARGET, "Translate To", "Target language for one-pass `volly translate`",              OPT_CHOICE,   0.0,   10.0,   1.0, false },
+            { OID_TRANSLATE_TARGET, "Translate To", "Target language for one-pass `rosie translate`",              OPT_CHOICE,   0.0,   10.0,   1.0, false },
             { OID_PRIMARY_THEME,    "Primary Glow", "Ambient glow palette when Primary language is active",        OPT_CHOICE,   0.0,    6.0,   1.0, false },
             { OID_SECONDARY_THEME,  "Second Glow",  "Ambient glow palette when Secondary language is active",      OPT_CHOICE,   0.0,    6.0,   1.0, false },
         },
@@ -230,7 +253,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .name = "Wake",
         .opt_count = 8,
         .opts = {
-            { OID_WAKE_ENABLED,     "Hey Volly",    "Hands-free local ONNX wake-word listener (~1% CPU)",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_WAKE_ENABLED,     "Hey Rosie",    "Hands-free local ONNX wake-word listener (~1% CPU)",          OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_WAKE_THRESHOLD,   "Sensitivity",  "Higher = stricter (fewer false triggers), lower = easier",    OPT_SLIDER,  0.25,   0.85,  0.05, false },
             { OID_WAKE_VERIFY,      "Wake Verify",  "Stage-2 Gemma 4 Audio gate to block speaker false triggers",  OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_WAKE_COOLDOWN,    "Cooldown",     "Minimum wait between consecutive wake-word triggers",         OPT_SLIDER,  500.,  6000., 250.0, false },
@@ -255,13 +278,43 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         },
     },
     {
+        .name = "Meeting",
+        .opt_count = 9,
+        .opts = {
+            { OID_MTG_CAPTURE,      "Capture",      "Dual (Mic + System) for calls or System Only for videos",     OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_ARCHIVE,      "Audio Store",  "Text-Only (private) or seekable Opus archive (~11 MB/hr)",    OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_TEMPLATE,     "Template",     "Default structured summary template for finished meetings",   OPT_CHOICE,   0.0,    5.0,   1.0, false },
+            { OID_MTG_NUDGE,        "Call Nudge",   "Show gentle corner toast when a Zoom/Meet/Discord call runs", OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_MTG_SUBTITLES,    "Subtitles",    "Live borderless system-audio captions or translation",        OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_MTG_DIARIZE,      "Diarize",      "Cluster remote voices into Speaker 1, Speaker 2, etc.",       OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_MTG_RUN_SUBS,     "Start Subs",   "Start System-Only Live Subtitles right now",                  OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_TRANSCRIBE,   "Transcribe",   "Pick a local audio or video file to transcribe into Vault",   OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_VAULT,        "Open Vault",   "Browse past meeting summaries, bookmarks & transcripts",      OPT_CHOICE,   0.0,    1.0,   1.0, false },
+        },
+    },
+    {
+        .name = "Keys",
+        .opt_count = 9,
+        .opts = {
+            { OID_SC_MEETING_HUB,   "Meeting Hub",  "Open Meeting Launcher or live Action Strip",                  OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_MEETING_SUBS,  "Live Subtitles","1-tap System-Only live subtitles & translation",             OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_MEETING_FILE,  "Transcribe",   "Open native file picker to transcribe local audio/video",     OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_MEETING_VAULT, "Meeting Vault","Open the 144 Hz Meeting Vault & Reader directly",             OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_TRANSLATE,     "Translate",    "One-pass speech-to-translated-text dictation",                OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_EDIT,          "Voice Edit",   "Transform highlighted selection by voice",                    OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_HISTORY,       "History",      "Open History Picker (Tab switches to Meetings)",              OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_SETTINGS,      "Settings",     "Open this visual Quick-Settings HUD",                         OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_PASTE_LAST,    "Paste Last",   "Re-paste the most recent dictation",                          OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+        },
+    },
+    {
         .name = "Network",
         .opt_count = 8,
         .opts = {
             { OID_SRV_ENABLED,      "Host Server",    "Serve TLS 1.3 binary WebSocket API to phones & desktops",   OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_PAIR_HOST,        "Pair Device",    "Display live scannable QR code & copyable pairing link",    OPT_CHOICE,   0.0,    3.0,   1.0, false },
             { OID_PAIR_REMOTE,      "Connect Remote", "Paste a pairing link from clipboard & test TLS 1.3 link",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_SRV_PORT,         "Server Port",    "TCP port for Volly TLS 1.3 WebSocket server",               OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
+            { OID_SRV_PORT,         "Server Port",    "TCP port for Rosie TLS 1.3 WebSocket server",               OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
             { OID_REM_CODEC,        "Remote Codec",   "Audio wire codec for thin-client mode (Auto/PCM16/Opus)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_SRV_WAKE,         "Remote Wake",    "Allow remote clients to wake an idle local model",          OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_SRV_GAME_PAUSE,   "Game Pause",     "Pause remote inference jobs while Game Mode is active",     OPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -304,6 +357,16 @@ static const char *const kCodecNames[]       = { "auto", "pcm16", "opus" };
 static const char *const kCodecLabels[]      = { "Auto", "PCM16", "Opus" };
 static const char *const kPairHostLabels[]   = { "Copy Link", "Switch IP", "Rotate Token", "Toggle Host" };
 static const char *const kPairRemoteLabels[] = { "Paste & Pair", "Test Link", "Disconnect" };
+static const char *const kMtgCapNames[]      = { "dual", "system" };
+static const char *const kMtgCapLabels[]     = { "Dual", "System Only" };
+static const char *const kMtgStoreLabels[]   = { "Text Only", "Opus Archive" };
+static const char *const kMtgTplNames[]      = { "general", "engineering", "standup", "one_on_one", "client", "lecture" };
+static const char *const kMtgTplLabels[]     = { "General", "Engineering", "Standup", "1-on-1", "Client", "Lecture" };
+static const char *const kMtgSubNames[]      = { "off", "original", "translate" };
+static const char *const kMtgSubLabels[]     = { "Off", "Original", "Translate" };
+static const char *const kMtgRunLabels[]     = { "Ready", "Start Now" };
+static const char *const kMtgFileLabels[]    = { "Choose…", "Open Picker" };
+static const char *const kMtgVaultLabels[]   = { "Browse", "Open Now" };
 static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
 static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
 static const int         kDiskVals[]      = { 0, 50, 100, 250, 500, 1000, 5000, 50000 };
@@ -314,7 +377,7 @@ typedef struct {
     VoxConfig        cfg;
     VoxTheme         theme;
     VoxPaths         paths;
-    VollyHwInfo      hw;
+    RosieHwInfo      hw;
     char            *active_lang;
 
     GtkApplication  *app;
@@ -364,7 +427,7 @@ typedef struct {
 
     /* Transient status message & interactive QR/Paste pairing studio state */
     char             net_action_msg[128];
-    VollyQr          pair_qr;
+    RosieQr          pair_qr;
     bool             pair_qr_valid;
     char             pair_uri[512];
     char             pair_ip[64];
@@ -372,14 +435,17 @@ typedef struct {
 
     /* Secret developer debug unlock (`Ctrl+Shift+D` inside Settings; invisible to outsiders!) */
     bool                  debug_unlocked;
-    VollyMascotEngine     debug_mascot;
-    VollyMascotPose       debug_mascot_pose;
+    RosieMascotEngine     debug_mascot;
+    RosieMascotPose       debug_mascot_pose;
     GMutex                mascot_mu;
-    VollyMascotAudioFrame mascot_af;
+    RosieMascotAudioFrame mascot_af;
     int64_t               mascot_af_us;
     int              pair_host_idx;
     bool             pair_use_lan; /* false = auto Tailscale (if active) else LAN; true = force LAN */
     int              pair_remote_idx;
+    bool             sc_rctrl;
+    bool             sc_ralt;
+    bool             sc_rshift;
     GMutex           probe_mu;
     bool             probe_inflight;
     char             probe_status[160];
@@ -469,12 +535,12 @@ static void custom_theme_sync_cfg(SettingsApp *s) {
         char hex[8];
         rgb_to_hex(rgb, hex);
         free(s->cfg.custom_colors[i]);
-        s->cfg.custom_colors[i] = volly_strdup(hex);
+        s->cfg.custom_colors[i] = rosie_strdup(hex);
     }
     const char *lang = (s->active_lang && *s->active_lang) ? s->active_lang : s->cfg.primary_language;
     if (lang && *lang) {
-        char *lk = volly_utf8_tolower(lang);
-        volly_map_set(&s->cfg.lang_themes, lk, volly_strdup("custom"));
+        char *lk = rosie_utf8_tolower(lang);
+        rosie_map_set(&s->cfg.lang_themes, lk, rosie_strdup("custom"));
         free(lk);
     }
 }
@@ -487,12 +553,12 @@ static void custom_theme_flush_save(SettingsApp *s) {
     char arr[96];
     snprintf(arr, sizeof(arr), "[\"%s\", \"%s\", \"%s\"]",
              s->cfg.custom_colors[0], s->cfg.custom_colors[1], s->cfg.custom_colors[2]);
-    volly_config_write_key(s->config_path, "hud", "palette", "\"custom\"");
-    volly_config_write_key(s->config_path, "hud", "custom_colors", arr);
+    rosie_config_write_key(s->config_path, "hud", "palette", "\"custom\"");
+    rosie_config_write_key(s->config_path, "hud", "custom_colors", arr);
     const char *lang = (s->active_lang && *s->active_lang) ? s->active_lang : s->cfg.primary_language;
     if (lang && *lang) {
-        char *lk = volly_utf8_tolower(lang);
-        volly_config_write_key(s->config_path, "language.themes", lk, "\"custom\"");
+        char *lk = rosie_utf8_tolower(lang);
+        rosie_config_write_key(s->config_path, "language.themes", lk, "\"custom\"");
         free(lk);
     }
 }
@@ -566,8 +632,8 @@ static void on_mic_meter_pcm(const float *samples, size_t count, void *userdata)
     atomic_store(&s->mic_db_milli, (int)lrint(db * 100.0));
 
     if (s->debug_unlocked || s->cfg.debug_mascot_hud != VOX_MASCOT_HUD_OFF) {
-        VollyMascotAudioFrame af;
-        volly_mascot_analyze_pcm(samples, count, 16000, s->cfg.audio_gain, &af);
+        RosieMascotAudioFrame af;
+        rosie_mascot_analyze_pcm(samples, count, 16000, s->cfg.audio_gain, &af);
         g_mutex_lock(&s->mascot_mu);
         s->mascot_af    = af;
         s->mascot_af_us = g_get_monotonic_time();
@@ -605,7 +671,7 @@ static void sync_mic_meter(SettingsApp *s) {
 static int find_str_idx(const char *const *arr, int count, const char *val) {
     if (!val) return 0;
     for (int i = 0; i < count; i++) {
-        if (volly_str_ieq(arr[i], val)) return i;
+        if (rosie_str_ieq(arr[i], val)) return i;
     }
     return 0;
 }
@@ -619,8 +685,8 @@ static int current_hw_tier_idx(const VoxConfig *cfg) {
 
 static const char *lang_theme_for(const VoxConfig *cfg, const char *lang) {
     if (!cfg || !lang || !*lang) return "rose";
-    char *low = volly_utf8_tolower(lang);
-    const char *tn = (const char *)volly_map_get(&cfg->lang_themes, low);
+    char *low = rosie_utf8_tolower(lang);
+    const char *tn = (const char *)rosie_map_get(&cfg->lang_themes, low);
     free(low);
     return (tn && *tn) ? tn : vox_palette_name(cfg->palette);
 }
@@ -645,6 +711,13 @@ static int opt_choice_count(OptId id) {
         case OID_SECONDARY_THEME:    return 7;
         case OID_HIST_RAM:        return 8;
         case OID_HIST_DISK:       return 8;
+        case OID_MTG_CAPTURE:     return 2;
+        case OID_MTG_ARCHIVE:     return 2;
+        case OID_MTG_TEMPLATE:    return 6;
+        case OID_MTG_SUBTITLES:   return 3;
+        case OID_MTG_RUN_SUBS:    return 2;
+        case OID_MTG_TRANSCRIBE:  return 2;
+        case OID_MTG_VAULT:       return 2;
         case OID_PAIR_HOST:       return 4;
         case OID_PAIR_REMOTE:     return 3;
         case OID_REM_CODEC:       return 3;
@@ -672,6 +745,13 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_SECONDARY_THEME:    return kThemeLabels[CLAMP(idx, 0, 6)];
         case OID_HIST_RAM:        return kRamLabels[CLAMP(idx, 0, 7)];
         case OID_HIST_DISK:       return kDiskLabels[CLAMP(idx, 0, 7)];
+        case OID_MTG_CAPTURE:     return kMtgCapLabels[CLAMP(idx, 0, 1)];
+        case OID_MTG_ARCHIVE:     return kMtgStoreLabels[CLAMP(idx, 0, 1)];
+        case OID_MTG_TEMPLATE:    return kMtgTplLabels[CLAMP(idx, 0, 5)];
+        case OID_MTG_SUBTITLES:   return kMtgSubLabels[CLAMP(idx, 0, 2)];
+        case OID_MTG_RUN_SUBS:    return kMtgRunLabels[CLAMP(idx, 0, 1)];
+        case OID_MTG_TRANSCRIBE:  return kMtgFileLabels[CLAMP(idx, 0, 1)];
+        case OID_MTG_VAULT:       return kMtgVaultLabels[CLAMP(idx, 0, 1)];
         case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 3)];
         case OID_PAIR_REMOTE:     return kPairRemoteLabels[CLAMP(idx, 0, 2)];
         case OID_REM_CODEC:       return kCodecLabels[CLAMP(idx, 0, 2)];
@@ -766,6 +846,24 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
             }
             return (double)best;
         }
+        case OID_MTG_CAPTURE:      return (double)c->meeting_capture_mode;
+        case OID_MTG_ARCHIVE:      return c->meeting_archive_audio ? 1.0 : 0.0;
+        case OID_MTG_TEMPLATE:     return (double)find_str_idx(kMtgTplNames, 6, c->meeting_template);
+        case OID_MTG_NUDGE:        return c->meeting_call_nudge ? 1.0 : 0.0;
+        case OID_MTG_SUBTITLES:    return (double)c->meeting_subtitles;
+        case OID_MTG_DIARIZE:      return c->meeting_diarize ? 1.0 : 0.0;
+        case OID_MTG_RUN_SUBS:     return 0.0;
+        case OID_MTG_TRANSCRIBE:   return 0.0;
+        case OID_MTG_VAULT:        return 0.0;
+        case OID_SC_MEETING_HUB:
+        case OID_SC_MEETING_SUBS:
+        case OID_SC_MEETING_FILE:
+        case OID_SC_MEETING_VAULT:
+        case OID_SC_TRANSLATE:
+        case OID_SC_EDIT:
+        case OID_SC_HISTORY:
+        case OID_SC_SETTINGS:
+        case OID_SC_PASTE_LAST:    return 0.0;
         case OID_SRV_ENABLED:      return c->server_enabled ? 1.0 : 0.0;
         case OID_PAIR_HOST:        return (double)CLAMP(s->pair_host_idx, 0, 3);
         case OID_PAIR_REMOTE:      return (double)CLAMP(s->pair_remote_idx, 0, 2);
@@ -778,7 +876,37 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
     return 0.0;
 }
 
+static RosieShortcutId opt_to_shortcut_id(OptId id) {
+    switch (id) {
+        case OID_SC_MEETING_HUB:   return ROSIE_SC_MEETING_HUB;
+        case OID_SC_MEETING_SUBS:  return ROSIE_SC_MEETING_SUBTITLES;
+        case OID_SC_MEETING_FILE:  return ROSIE_SC_MEETING_TRANSCRIBE;
+        case OID_SC_MEETING_VAULT: return ROSIE_SC_MEETING_VAULT;
+        case OID_SC_TRANSLATE:     return ROSIE_SC_TRANSLATE;
+        case OID_SC_EDIT:          return ROSIE_SC_EDIT;
+        case OID_SC_HISTORY:       return ROSIE_SC_HISTORY;
+        case OID_SC_SETTINGS:      return ROSIE_SC_SETTINGS;
+        case OID_SC_PASTE_LAST:
+        default:                   return ROSIE_SC_PASTE_LAST;
+    }
+}
+
 static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *buf, size_t cap) {
+    if (opt->kind == OPT_SHORTCUT) {
+        RosieShortcutId sid = opt_to_shortcut_id(opt->id);
+        const char *raw = s->cfg.shortcuts[sid];
+        if (!raw || !*raw) {
+            snprintf(buf, cap, "Unbound");
+        } else {
+            RosieShortcutSpec sp;
+            if (rosie_shortcut_parse(raw, &sp)) {
+                rosie_shortcut_format(&sp, buf, cap);
+            } else {
+                snprintf(buf, cap, "%s", raw);
+            }
+        }
+        return;
+    }
     double v = opt_get_value(s, opt->id);
     if (opt->kind == OPT_BOOL) {
         snprintf(buf, cap, "%s", v > 0.5 ? "On" : "Off");
@@ -815,9 +943,9 @@ static void settings_apply_position(SettingsApp *s);
 
 static void settings_refresh_pair_qr(SettingsApp *s) {
     if (!s) return;
-    char *cert_dir = volly_tls_default_cert_dir();
+    char *cert_dir = rosie_tls_default_cert_dir();
     char cp[512] = "", kp[512] = "";
-    bool cert_ok = cert_dir && volly_tls_ensure_server_cert(cert_dir, cp, sizeof(cp), kp, sizeof(kp), s->pair_fp);
+    bool cert_ok = cert_dir && rosie_tls_ensure_server_cert(cert_dir, cp, sizeof(cp), kp, sizeof(kp), s->pair_fp);
     free(cert_dir);
     if (!cert_ok) {
         s->pair_qr_valid = false;
@@ -826,21 +954,21 @@ static void settings_refresh_pair_qr(SettingsApp *s) {
 
     if (!s->cfg.server_token || !*s->cfg.server_token) {
         char gen[65] = "";
-        if (volly_tls_generate_token(gen)) {
+        if (rosie_tls_generate_token(gen)) {
             char qbuf[80];
             snprintf(qbuf, sizeof(qbuf), "\"%s\"", gen);
-            volly_config_write_key(s->config_path, "server", "token", qbuf);
+            rosie_config_write_key(s->config_path, "server", "token", qbuf);
             free(s->cfg.server_token);
-            s->cfg.server_token = volly_strdup(gen);
+            s->cfg.server_token = rosie_strdup(gen);
         }
     }
 
-    volly_net_best_pair_host(s->cfg.server_public_host, !s->pair_use_lan, s->pair_ip, sizeof(s->pair_ip));
+    rosie_net_best_pair_host(s->cfg.server_public_host, !s->pair_use_lan, s->pair_ip, sizeof(s->pair_ip));
     int port = s->cfg.server_port > 0 ? s->cfg.server_port : 7878;
-    if (volly_remote_build_pair_uri(s->pair_ip, port,
+    if (rosie_remote_build_pair_uri(s->pair_ip, port,
                                     s->cfg.server_token ? s->cfg.server_token : "",
                                     s->pair_fp, s->pair_uri, sizeof(s->pair_uri))) {
-        s->pair_qr_valid = volly_qr_encode_str(s->pair_uri, &s->pair_qr);
+        s->pair_qr_valid = rosie_qr_encode_str(s->pair_uri, &s->pair_qr);
     } else {
         s->pair_qr_valid = false;
     }
@@ -885,13 +1013,13 @@ static char *settings_read_clipboard(void) {
 
 typedef struct {
     SettingsApp      *s;
-    VollyRemoteParams params;
+    RosieRemoteParams params;
 } ProbeJob;
 
 static gpointer settings_probe_thread(gpointer arg) {
     ProbeJob *pj = (ProbeJob *)arg;
-    VollyRemoteProbeResult res;
-    volly_remote_probe(&pj->params, 2500, &res);
+    RosieRemoteProbeResult res;
+    rosie_remote_probe(&pj->params, 2500, &res);
 
     g_mutex_lock(&pj->s->probe_mu);
     if (res.ok) {
@@ -899,7 +1027,7 @@ static gpointer settings_probe_thread(gpointer arg) {
                  "Connected  ·  %s  ·  %.1f ms  ·  %s",
                  res.tls_version[0] ? res.tls_version : "TLSv1.3",
                  res.rtt_ms,
-                 res.server_model[0] ? res.server_model : "Volly");
+                 res.server_model[0] ? res.server_model : "Rosie");
     } else {
         snprintf(pj->s->probe_status, sizeof(pj->s->probe_status),
                  "Offline  ·  %s", res.error[0] ? res.error : "Cannot reach server");
@@ -930,14 +1058,14 @@ static void settings_start_remote_probe(SettingsApp *s) {
     ProbeJob *pj = (ProbeJob *)calloc(1, sizeof(*pj));
     if (!pj) return;
     pj->s = s;
-    volly_strlcpy(pj->params.host, s->cfg.remote_host, sizeof(pj->params.host));
+    rosie_strlcpy(pj->params.host, s->cfg.remote_host, sizeof(pj->params.host));
     pj->params.port = s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878;
-    volly_strlcpy(pj->params.token, s->cfg.remote_token ? s->cfg.remote_token : "", sizeof(pj->params.token));
-    volly_strlcpy(pj->params.cert_pin, s->cfg.remote_cert_pin ? s->cfg.remote_cert_pin : "", sizeof(pj->params.cert_pin));
-    volly_strlcpy(pj->params.device_name, "volly-settings", sizeof(pj->params.device_name));
+    rosie_strlcpy(pj->params.token, s->cfg.remote_token ? s->cfg.remote_token : "", sizeof(pj->params.token));
+    rosie_strlcpy(pj->params.cert_pin, s->cfg.remote_cert_pin ? s->cfg.remote_cert_pin : "", sizeof(pj->params.cert_pin));
+    rosie_strlcpy(pj->params.device_name, "rosie-settings", sizeof(pj->params.device_name));
     pj->params.codec_pref = s->cfg.remote_codec;
 
-    GThread *th = g_thread_new("volly-probe", settings_probe_thread, pj);
+    GThread *th = g_thread_new("rosie-probe", settings_probe_thread, pj);
     if (th) g_thread_unref(th);
 }
 
@@ -952,29 +1080,29 @@ static void settings_paste_and_pair(SettingsApp *s) {
     }
     char host[128] = "", tok[128] = "", pin[65] = "";
     int port = 7878;
-    if (!volly_remote_parse_pair_uri(clip, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin))) {
+    if (!rosie_remote_parse_pair_uri(clip, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin))) {
         g_mutex_lock(&s->probe_mu);
-        snprintf(s->probe_status, sizeof(s->probe_status), "Clipboard has no valid volly:// pairing link");
+        snprintf(s->probe_status, sizeof(s->probe_status), "Clipboard has no valid rosie:// pairing link");
         g_mutex_unlock(&s->probe_mu);
         return;
     }
 
     char qbuf[256];
     s->cfg.remote_enabled = true;
-    free(s->cfg.remote_host);     s->cfg.remote_host     = volly_strdup(host);
+    free(s->cfg.remote_host);     s->cfg.remote_host     = rosie_strdup(host);
     s->cfg.remote_port = port;
-    free(s->cfg.remote_token);    s->cfg.remote_token    = volly_strdup(tok);
-    free(s->cfg.remote_cert_pin); s->cfg.remote_cert_pin = volly_strdup(pin);
+    free(s->cfg.remote_token);    s->cfg.remote_token    = rosie_strdup(tok);
+    free(s->cfg.remote_cert_pin); s->cfg.remote_cert_pin = rosie_strdup(pin);
 
-    volly_config_write_key(s->config_path, "remote", "enabled", "true");
+    rosie_config_write_key(s->config_path, "remote", "enabled", "true");
     snprintf(qbuf, sizeof(qbuf), "\"%s\"", host);
-    volly_config_write_key(s->config_path, "remote", "host", qbuf);
+    rosie_config_write_key(s->config_path, "remote", "host", qbuf);
     snprintf(qbuf, sizeof(qbuf), "%d", port);
-    volly_config_write_key(s->config_path, "remote", "port", qbuf);
+    rosie_config_write_key(s->config_path, "remote", "port", qbuf);
     snprintf(qbuf, sizeof(qbuf), "\"%s\"", tok);
-    volly_config_write_key(s->config_path, "remote", "token", qbuf);
+    rosie_config_write_key(s->config_path, "remote", "token", qbuf);
     snprintf(qbuf, sizeof(qbuf), "\"%s\"", pin);
-    volly_config_write_key(s->config_path, "remote", "cert_pin", qbuf);
+    rosie_config_write_key(s->config_path, "remote", "cert_pin", qbuf);
 
     settings_start_remote_probe(s);
 }
@@ -985,7 +1113,7 @@ static void settings_exec_pair_host(SettingsApp *s) {
     if (s->pair_host_idx == 0) {
         if (!s->cfg.server_enabled) {
             s->cfg.server_enabled = true;
-            volly_config_write_key(s->config_path, "server", "enabled", "true");
+            rosie_config_write_key(s->config_path, "server", "enabled", "true");
         }
         if (s->pair_uri[0] && settings_copy_clipboard(s->pair_uri)) {
             snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Copied pairing link to clipboard!");
@@ -998,18 +1126,18 @@ static void settings_exec_pair_host(SettingsApp *s) {
         snprintf(s->net_action_msg, sizeof(s->net_action_msg), "%s", s->pair_ip);
     } else if (s->pair_host_idx == 2) {
         char new_tok[65] = "";
-        if (volly_tls_generate_token(new_tok)) {
+        if (rosie_tls_generate_token(new_tok)) {
             char qtok[80];
             snprintf(qtok, sizeof(qtok), "\"%s\"", new_tok);
-            volly_config_write_key(s->config_path, "server", "token", qtok);
+            rosie_config_write_key(s->config_path, "server", "token", qtok);
             free(s->cfg.server_token);
-            s->cfg.server_token = volly_strdup(new_tok);
+            s->cfg.server_token = rosie_strdup(new_tok);
             settings_refresh_pair_qr(s);
             snprintf(s->net_action_msg, sizeof(s->net_action_msg), "Token rotated");
         }
     } else {
         s->cfg.server_enabled = !s->cfg.server_enabled;
-        volly_config_write_key(s->config_path, "server", "enabled", s->cfg.server_enabled ? "true" : "false");
+        rosie_config_write_key(s->config_path, "server", "enabled", s->cfg.server_enabled ? "true" : "false");
         snprintf(s->net_action_msg, sizeof(s->net_action_msg),
                  s->cfg.server_enabled ? "Host enabled" : "Host paused");
     }
@@ -1023,7 +1151,7 @@ static void settings_exec_pair_remote(SettingsApp *s) {
         settings_start_remote_probe(s);
     } else {
         s->cfg.remote_enabled = false;
-        volly_config_write_key(s->config_path, "remote", "enabled", "false");
+        rosie_config_write_key(s->config_path, "remote", "enabled", "false");
         g_mutex_lock(&s->probe_mu);
         snprintf(s->probe_status, sizeof(s->probe_status), "Disconnected  ·  Switched back to local model");
         g_mutex_unlock(&s->probe_mu);
@@ -1038,48 +1166,48 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_NOISE_GATE:
             s->cfg.audio_noise_gate_db = CLAMP(raw_val, -60.0, -10.0);
             fmt_toml_double(tval, sizeof(tval), "%.1f", s->cfg.audio_noise_gate_db);
-            volly_config_write_key(p, "audio", "noise_gate_db", tval);
+            rosie_config_write_key(p, "audio", "noise_gate_db", tval);
             break;
         case OID_PAUSE_MEDIA:
             s->cfg.audio_auto_pause_media = (raw_val > 0.5);
-            volly_config_write_key(p, "audio", "auto_pause_media", s->cfg.audio_auto_pause_media ? "true" : "false");
+            rosie_config_write_key(p, "audio", "auto_pause_media", s->cfg.audio_auto_pause_media ? "true" : "false");
             break;
         case OID_MIC_GAIN:
             s->cfg.audio_gain = CLAMP(raw_val, 0.5, 3.0);
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.audio_gain);
-            volly_config_write_key(p, "audio", "gain", tval);
+            rosie_config_write_key(p, "audio", "gain", tval);
             break;
         case OID_CEILING_DB:
             s->cfg.audio_ceiling_db = CLAMP(raw_val, -18.0, -1.0);
             fmt_toml_double(tval, sizeof(tval), "%.1f", s->cfg.audio_ceiling_db);
-            volly_config_write_key(p, "audio", "ceiling_db", tval);
+            rosie_config_write_key(p, "audio", "ceiling_db", tval);
             break;
         case OID_PREVIEW_ENABLED:
             s->cfg.preview_enabled = (raw_val > 0.5);
-            volly_config_write_key(p, "preview", "enabled", s->cfg.preview_enabled ? "true" : "false");
+            rosie_config_write_key(p, "preview", "enabled", s->cfg.preview_enabled ? "true" : "false");
             break;
         case OID_PREVIEW_INTERVAL:
             s->cfg.preview_interval_ms = CLAMP((int)lrint(raw_val), 250, 1000);
             snprintf(tval, sizeof(tval), "%d", s->cfg.preview_interval_ms);
-            volly_config_write_key(p, "preview", "interval_ms", tval);
+            rosie_config_write_key(p, "preview", "interval_ms", tval);
             break;
         case OID_SOUND_FX:
             s->cfg.audio_sound_effects = (raw_val > 0.5);
-            volly_config_write_key(p, "audio", "sound_effects", s->cfg.audio_sound_effects ? "true" : "false");
-            if (s->cfg.audio_sound_effects) volly_synth_play(VOLLY_SFX_WAKE, s->cfg.audio_sound_volume);
+            rosie_config_write_key(p, "audio", "sound_effects", s->cfg.audio_sound_effects ? "true" : "false");
+            if (s->cfg.audio_sound_effects) rosie_synth_play(ROSIE_SFX_WAKE, s->cfg.audio_sound_volume);
             break;
         case OID_SOUND_VOL:
             s->cfg.audio_sound_volume = CLAMP(raw_val, 0.10, 1.0);
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.audio_sound_volume);
-            volly_config_write_key(p, "audio", "sound_volume", tval);
-            volly_synth_play(VOLLY_SFX_START, s->cfg.audio_sound_volume);
+            rosie_config_write_key(p, "audio", "sound_volume", tval);
+            rosie_synth_play(ROSIE_SFX_START, s->cfg.audio_sound_volume);
             break;
 
         case OID_POSITION: {
             int idx = CLAMP((int)lrint(raw_val), 0, 6);
             s->cfg.position = (VoxPosition)idx;
             snprintf(tval, sizeof(tval), "\"%s\"", kPosNames[idx]);
-            volly_config_write_key(p, "hud", "position", tval);
+            rosie_config_write_key(p, "hud", "position", tval);
             settings_apply_position(s);
             break;
         }
@@ -1087,40 +1215,40 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             int idx = CLAMP((int)lrint(raw_val), 0, 6);
             const char *tname = kThemeNames[idx];
             const char *lang  = (s->active_lang && *s->active_lang) ? s->active_lang : s->cfg.primary_language;
-            if (volly_str_ieq(tname, "crimson")) {
-                if (!volly_map_get(&s->cfg.named_themes, "crimson")) {
-                    VollyNamedTheme *nt = (VollyNamedTheme *)calloc(1, sizeof(VollyNamedTheme));
+            if (rosie_str_ieq(tname, "crimson")) {
+                if (!rosie_map_get(&s->cfg.named_themes, "crimson")) {
+                    RosieNamedTheme *nt = (RosieNamedTheme *)calloc(1, sizeof(RosieNamedTheme));
                     if (nt) {
                         nt->count = 3;
-                        nt->colors[0] = volly_strdup("#e81e34");
-                        nt->colors[1] = volly_strdup("#ff4d5a");
-                        nt->colors[2] = volly_strdup("#ff8590");
-                        volly_map_set(&s->cfg.named_themes, "crimson", nt);
+                        nt->colors[0] = rosie_strdup("#e81e34");
+                        nt->colors[1] = rosie_strdup("#ff4d5a");
+                        nt->colors[2] = rosie_strdup("#ff8590");
+                        rosie_map_set(&s->cfg.named_themes, "crimson", nt);
                     }
-                    volly_config_write_key(p, "themes", "crimson", "[\"#e81e34\", \"#ff4d5a\", \"#ff8590\"]");
+                    rosie_config_write_key(p, "themes", "crimson", "[\"#e81e34\", \"#ff4d5a\", \"#ff8590\"]");
                 }
                 if (lang && *lang) {
-                    char *lk = volly_utf8_tolower(lang);
-                    volly_config_write_key(p, "language.themes", lk, "\"crimson\"");
-                    volly_map_set(&s->cfg.lang_themes, lk, volly_strdup("crimson"));
+                    char *lk = rosie_utf8_tolower(lang);
+                    rosie_config_write_key(p, "language.themes", lk, "\"crimson\"");
+                    rosie_map_set(&s->cfg.lang_themes, lk, rosie_strdup("crimson"));
                     free(lk);
                 }
             } else {
-                if (volly_str_ieq(tname, "custom") && s->cfg.custom_color_count < 3) {
+                if (rosie_str_ieq(tname, "custom") && s->cfg.custom_color_count < 3) {
                     custom_theme_seed_from_active(s);
                     custom_theme_sync_cfg(s);
                     char arr[96];
                     snprintf(arr, sizeof(arr), "[\"%s\", \"%s\", \"%s\"]",
                              s->cfg.custom_colors[0], s->cfg.custom_colors[1], s->cfg.custom_colors[2]);
-                    volly_config_write_key(p, "hud", "custom_colors", arr);
+                    rosie_config_write_key(p, "hud", "custom_colors", arr);
                 }
                 vox_palette_parse(tname, &s->cfg.palette);
                 snprintf(tval, sizeof(tval), "\"%s\"", tname);
-                volly_config_write_key(p, "hud", "palette", tval);
+                rosie_config_write_key(p, "hud", "palette", tval);
                 if (lang && *lang) {
-                    char *lk = volly_utf8_tolower(lang);
-                    volly_config_write_key(p, "language.themes", lk, tval);
-                    volly_map_set(&s->cfg.lang_themes, lk, volly_strdup(tname));
+                    char *lk = rosie_utf8_tolower(lang);
+                    rosie_config_write_key(p, "language.themes", lk, tval);
+                    rosie_map_set(&s->cfg.lang_themes, lk, rosie_strdup(tname));
                     free(lk);
                 }
             }
@@ -1129,44 +1257,44 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_GLOW_INTENSITY:
             s->cfg.glow_intensity = CLAMP(raw_val, 0.0, 1.8);
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.glow_intensity);
-            volly_config_write_key(p, "hud", "glow_intensity", tval);
+            rosie_config_write_key(p, "hud", "glow_intensity", tval);
             break;
         case OID_CAPTIONS: {
             int idx = CLAMP((int)lrint(raw_val), 0, 2);
             s->cfg.preview_expressive = (VoxExpressiveMode)idx;
             snprintf(tval, sizeof(tval), "\"%s\"", kCapNames[idx]);
-            volly_config_write_key(p, "preview", "expressive_text", tval);
+            rosie_config_write_key(p, "preview", "expressive_text", tval);
             break;
         }
         case OID_EDGE_MARGIN:
             s->cfg.edge_margin_px = CLAMP((int)lrint(raw_val), 8, 64);
             snprintf(tval, sizeof(tval), "%d", s->cfg.edge_margin_px);
-            volly_config_write_key(p, "hud", "edge_margin_px", tval);
+            rosie_config_write_key(p, "hud", "edge_margin_px", tval);
             s->last_edge_margin = -1;
             break;
         case OID_SIDE_MARGIN:
             s->cfg.side_margin_px = CLAMP((int)lrint(raw_val), 8, 96);
             snprintf(tval, sizeof(tval), "%d", s->cfg.side_margin_px);
-            volly_config_write_key(p, "hud", "side_margin_px", tval);
+            rosie_config_write_key(p, "hud", "side_margin_px", tval);
             settings_apply_position(s);
             break;
         case OID_AUTO_HIDE:
             s->cfg.auto_hide_secs = CLAMP(raw_val, 1.5, 10.0);
             fmt_toml_double(tval, sizeof(tval), "%.1f", s->cfg.auto_hide_secs);
-            volly_config_write_key(p, "hud", "auto_hide_secs", tval);
+            rosie_config_write_key(p, "hud", "auto_hide_secs", tval);
             break;
         case OID_DEBUG_MASCOT: {
             int idx = CLAMP((int)lrint(raw_val), 0, 2);
             s->cfg.debug_mascot_hud = (VoxMascotHudMode)idx;
             snprintf(tval, sizeof(tval), "\"%s\"", kMascotNames[idx]);
-            volly_config_write_key(p, "debug", "mascot_hud", tval);
+            rosie_config_write_key(p, "debug", "mascot_hud", tval);
             break;
         }
         case OID_DEBUG_MASCOT_COLOR: {
             int idx = CLAMP((int)lrint(raw_val), 0, 2);
             s->cfg.debug_mascot_color = (VoxMascotColorMode)idx;
             snprintf(tval, sizeof(tval), "\"%s\"", kMascotColorNames[idx]);
-            volly_config_write_key(p, "debug", "mascot_color", tval);
+            rosie_config_write_key(p, "debug", "mascot_color", tval);
             break;
         }
 
@@ -1174,23 +1302,23 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             int idx = CLAMP((int)lrint(raw_val), 0, 3);
             if (idx == 3) {
                 s->cfg.remote_enabled = true;
-                volly_config_write_key(p, "remote", "enabled", "true");
+                rosie_config_write_key(p, "remote", "enabled", "true");
             } else {
                 s->cfg.remote_enabled = false;
-                volly_config_write_key(p, "remote", "enabled", "false");
-                VollyTierSpec sp = volly_hw_tier_spec((VollyHwTier)idx);
+                rosie_config_write_key(p, "remote", "enabled", "false");
+                RosieTierSpec sp = rosie_hw_tier_spec((RosieHwTier)idx);
                 free(s->cfg.llm_model);
-                s->cfg.llm_model      = volly_strdup(sp.model_tag);
+                s->cfg.llm_model      = rosie_strdup(sp.model_tag);
                 s->cfg.llm_use_gpu    = sp.use_gpu;
                 s->cfg.llm_gpu_layers = sp.gpu_layers;
                 s->cfg.llm_n_ctx      = sp.n_ctx;
                 snprintf(tval, sizeof(tval), "\"%s\"", sp.model_tag);
-                volly_config_write_key(p, "llm", "model", tval);
-                volly_config_write_key(p, "llm", "use_gpu", sp.use_gpu ? "true" : "false");
+                rosie_config_write_key(p, "llm", "model", tval);
+                rosie_config_write_key(p, "llm", "use_gpu", sp.use_gpu ? "true" : "false");
                 snprintf(tval, sizeof(tval), "%d", sp.gpu_layers);
-                volly_config_write_key(p, "llm", "gpu_layers", tval);
+                rosie_config_write_key(p, "llm", "gpu_layers", tval);
                 snprintf(tval, sizeof(tval), "%d", sp.n_ctx);
-                volly_config_write_key(p, "llm", "n_ctx", tval);
+                rosie_config_write_key(p, "llm", "n_ctx", tval);
             }
             break;
         }
@@ -1198,7 +1326,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             int idx = CLAMP((int)lrint(raw_val), 0, 1);
             if (idx == 1) {
                 uint64_t freed = 0;
-                int n = volly_hw_models_remove_local(&freed);
+                int n = rosie_hw_models_remove_local(&freed);
                 snprintf(s->net_action_msg, sizeof(s->net_action_msg),
                          n > 0 ? "Removed %d file(s)  ·  Freed %.2f GB" : "No local cached GGUFs found",
                          n, (double)freed / (1024.0 * 1024.0 * 1024.0));
@@ -1209,28 +1337,28 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             int idx = CLAMP((int)lrint(raw_val), 0, 3);
             s->cfg.cleanup_mode = kCleanupModes[idx];
             snprintf(tval, sizeof(tval), "\"%s\"", kCleanupNames[idx]);
-            volly_config_write_key(p, "llm", "cleanup_mode", tval);
+            rosie_config_write_key(p, "llm", "cleanup_mode", tval);
             break;
         }
         case OID_SPECULATIVE:
             s->cfg.llm_speculative = (raw_val > 0.5);
-            volly_config_write_key(p, "llm", "speculative", s->cfg.llm_speculative ? "true" : "false");
+            rosie_config_write_key(p, "llm", "speculative", s->cfg.llm_speculative ? "true" : "false");
             break;
         case OID_KV_CACHE: {
             int idx = CLAMP((int)lrint(raw_val), 0, 2);
             free(s->cfg.llm_kv_cache);
-            s->cfg.llm_kv_cache = volly_strdup(kKvNames[idx]);
+            s->cfg.llm_kv_cache = rosie_strdup(kKvNames[idx]);
             snprintf(tval, sizeof(tval), "\"%s\"", kKvNames[idx]);
-            volly_config_write_key(p, "llm", "kv_cache", tval);
+            rosie_config_write_key(p, "llm", "kv_cache", tval);
             break;
         }
         case OID_APP_AWARE:
             s->cfg.app_aware = (raw_val > 0.5);
-            volly_config_write_key(p, "llm", "app_aware", s->cfg.app_aware ? "true" : "false");
+            rosie_config_write_key(p, "llm", "app_aware", s->cfg.app_aware ? "true" : "false");
             break;
         case OID_SCREEN_CTX:
             s->cfg.llm_screen_context = (raw_val > 0.5);
-            volly_config_write_key(p, "llm", "screen_context", s->cfg.llm_screen_context ? "true" : "false");
+            rosie_config_write_key(p, "llm", "screen_context", s->cfg.llm_screen_context ? "true" : "false");
             break;
         case OID_IDLE_UNLOAD: {
             int idx = CLAMP((int)lrint(raw_val), 0, 4);
@@ -1238,152 +1366,221 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->cfg.asr_idle_unload_secs = secs;
             s->cfg.llm_idle_unload_secs = secs;
             snprintf(tval, sizeof(tval), "%d", secs);
-            volly_config_write_key(p, "asr", "idle_unload_secs", tval);
-            volly_config_write_key(p, "llm", "idle_unload_secs", tval);
+            rosie_config_write_key(p, "asr", "idle_unload_secs", tval);
+            rosie_config_write_key(p, "llm", "idle_unload_secs", tval);
             break;
         }
         case OID_ON_DEMAND:
             s->cfg.asr_on_demand_loading = (raw_val > 0.5);
             s->cfg.llm_on_demand_loading = s->cfg.asr_on_demand_loading;
-            volly_config_write_key(p, "asr", "on_demand_loading", s->cfg.asr_on_demand_loading ? "true" : "false");
-            volly_config_write_key(p, "llm", "on_demand_loading", s->cfg.llm_on_demand_loading ? "true" : "false");
+            rosie_config_write_key(p, "asr", "on_demand_loading", s->cfg.asr_on_demand_loading ? "true" : "false");
+            rosie_config_write_key(p, "llm", "on_demand_loading", s->cfg.llm_on_demand_loading ? "true" : "false");
             break;
         case OID_GAME_MODE:
             s->cfg.game_mode_enabled = (raw_val > 0.5);
-            volly_config_write_key(p, "game_mode", "enabled", s->cfg.game_mode_enabled ? "true" : "false");
+            rosie_config_write_key(p, "game_mode", "enabled", s->cfg.game_mode_enabled ? "true" : "false");
             break;
 
         case OID_PRIMARY_LANG: {
             int idx = CLAMP((int)lrint(raw_val), 0, 9);
             free(s->cfg.primary_language);
-            s->cfg.primary_language = volly_strdup(kLangCodes[idx]);
+            s->cfg.primary_language = rosie_strdup(kLangCodes[idx]);
             snprintf(tval, sizeof(tval), "\"%s\"", kLangCodes[idx]);
-            volly_config_write_key(p, "language", "primary", tval);
+            rosie_config_write_key(p, "language", "primary", tval);
             break;
         }
         case OID_SECONDARY_LANG: {
             int idx = CLAMP((int)lrint(raw_val), 0, 9);
             free(s->cfg.secondary_language);
-            s->cfg.secondary_language = volly_strdup(kLangCodes[idx]);
+            s->cfg.secondary_language = rosie_strdup(kLangCodes[idx]);
             snprintf(tval, sizeof(tval), "\"%s\"", kLangCodes[idx]);
-            volly_config_write_key(p, "language", "secondary", tval);
+            rosie_config_write_key(p, "language", "secondary", tval);
             break;
         }
         case OID_TRANSLATE_TARGET: {
             int idx = CLAMP((int)lrint(raw_val), 0, 10);
             free(s->cfg.translate_target_lang);
-            s->cfg.translate_target_lang = volly_strdup(kTransCodes[idx]);
+            s->cfg.translate_target_lang = rosie_strdup(kTransCodes[idx]);
             snprintf(tval, sizeof(tval), "\"%s\"", kTransCodes[idx]);
-            volly_config_write_key(p, "translate", "target", tval);
+            rosie_config_write_key(p, "translate", "target", tval);
             break;
         }
         case OID_PRIMARY_THEME: {
             int idx = CLAMP((int)lrint(raw_val), 0, 6);
             const char *l = s->cfg.primary_language ? s->cfg.primary_language : "en";
-            volly_map_set(&s->cfg.lang_themes, l, volly_strdup(kThemeNames[idx]));
+            rosie_map_set(&s->cfg.lang_themes, l, rosie_strdup(kThemeNames[idx]));
             snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
-            volly_config_write_key(p, "language.themes", l, tval);
+            rosie_config_write_key(p, "language.themes", l, tval);
             break;
         }
         case OID_SECONDARY_THEME: {
             int idx = CLAMP((int)lrint(raw_val), 0, 6);
             const char *l = s->cfg.secondary_language ? s->cfg.secondary_language : "tr";
-            volly_map_set(&s->cfg.lang_themes, l, volly_strdup(kThemeNames[idx]));
+            rosie_map_set(&s->cfg.lang_themes, l, rosie_strdup(kThemeNames[idx]));
             snprintf(tval, sizeof(tval), "\"%s\"", kThemeNames[idx]);
-            volly_config_write_key(p, "language.themes", l, tval);
+            rosie_config_write_key(p, "language.themes", l, tval);
             break;
         }
 
         case OID_WAKE_ENABLED:
             s->cfg.wake_enabled = (raw_val > 0.5);
-            volly_config_write_key(p, "wake", "enabled", s->cfg.wake_enabled ? "true" : "false");
+            rosie_config_write_key(p, "wake", "enabled", s->cfg.wake_enabled ? "true" : "false");
             break;
         case OID_WAKE_THRESHOLD:
             s->cfg.wake_threshold = CLAMP(raw_val, 0.25, 0.85);
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.wake_threshold);
-            volly_config_write_key(p, "wake", "threshold", tval);
+            rosie_config_write_key(p, "wake", "threshold", tval);
             break;
         case OID_WAKE_VERIFY:
             s->cfg.wake_verify_audio = (raw_val > 0.5);
-            volly_config_write_key(p, "wake", "verify_audio", s->cfg.wake_verify_audio ? "true" : "false");
+            rosie_config_write_key(p, "wake", "verify_audio", s->cfg.wake_verify_audio ? "true" : "false");
             break;
         case OID_WAKE_COOLDOWN:
             s->cfg.wake_cooldown_ms = CLAMP((int)lrint(raw_val), 500, 6000);
             snprintf(tval, sizeof(tval), "%d", s->cfg.wake_cooldown_ms);
-            volly_config_write_key(p, "wake", "cooldown_ms", tval);
+            rosie_config_write_key(p, "wake", "cooldown_ms", tval);
             break;
         case OID_AUTO_STOP:
             s->cfg.auto_stop_enabled = (raw_val > 0.5);
-            volly_config_write_key(p, "wake", "auto_stop", s->cfg.auto_stop_enabled ? "true" : "false");
+            rosie_config_write_key(p, "wake", "auto_stop", s->cfg.auto_stop_enabled ? "true" : "false");
             break;
         case OID_SILENCE_MS:
             s->cfg.auto_stop_silence_ms = CLAMP((int)lrint(raw_val), 1200, 6000);
             snprintf(tval, sizeof(tval), "%d", s->cfg.auto_stop_silence_ms);
-            volly_config_write_key(p, "wake", "auto_stop_silence_ms", tval);
+            rosie_config_write_key(p, "wake", "auto_stop_silence_ms", tval);
             break;
         case OID_MAX_WAIT_MS:
             s->cfg.auto_stop_max_wait_ms = CLAMP((int)lrint(raw_val), 3000, 20000);
             snprintf(tval, sizeof(tval), "%d", s->cfg.auto_stop_max_wait_ms);
-            volly_config_write_key(p, "wake", "auto_stop_max_wait_ms", tval);
+            rosie_config_write_key(p, "wake", "auto_stop_max_wait_ms", tval);
             break;
         case OID_AUTO_STOP_TOGGLE:
             s->cfg.auto_stop_on_toggle = (raw_val > 0.5);
-            volly_config_write_key(p, "wake", "auto_stop_on_toggle", s->cfg.auto_stop_on_toggle ? "true" : "false");
+            rosie_config_write_key(p, "wake", "auto_stop_on_toggle", s->cfg.auto_stop_on_toggle ? "true" : "false");
             break;
 
         case OID_VOICE_CMDS:
             s->cfg.commands_enabled = (raw_val > 0.5);
-            volly_config_write_key(p, "commands", "enabled", s->cfg.commands_enabled ? "true" : "false");
+            rosie_config_write_key(p, "commands", "enabled", s->cfg.commands_enabled ? "true" : "false");
             break;
         case OID_TRAILING_SEND:
             s->cfg.commands_trailing_send = (raw_val > 0.5);
-            volly_config_write_key(p, "commands", "trailing_send", s->cfg.commands_trailing_send ? "true" : "false");
+            rosie_config_write_key(p, "commands", "trailing_send", s->cfg.commands_trailing_send ? "true" : "false");
             break;
         case OID_TRAILING_SPACE:
             s->cfg.asr_trailing_space = (raw_val > 0.5);
-            volly_config_write_key(p, "asr", "trailing_space", s->cfg.asr_trailing_space ? "true" : "false");
+            rosie_config_write_key(p, "asr", "trailing_space", s->cfg.asr_trailing_space ? "true" : "false");
             break;
         case OID_RESTORE_CLIP:
             s->cfg.asr_restore_clipboard = (raw_val > 0.5);
-            volly_config_write_key(p, "asr", "restore_clipboard", s->cfg.asr_restore_clipboard ? "true" : "false");
+            rosie_config_write_key(p, "asr", "restore_clipboard", s->cfg.asr_restore_clipboard ? "true" : "false");
             break;
         case OID_MAX_RECORD: {
             int idx = CLAMP((int)lrint(raw_val), 0, 4);
             s->cfg.asr_max_duration_secs = kMaxRecVals[idx];
             snprintf(tval, sizeof(tval), "%d", s->cfg.asr_max_duration_secs);
-            volly_config_write_key(p, "asr", "max_duration_secs", tval);
+            rosie_config_write_key(p, "asr", "max_duration_secs", tval);
             break;
         }
         case OID_DOUBLE_TAP:
             s->cfg.double_tap_ms = CLAMP((int)lrint(raw_val), 200, 800);
             snprintf(tval, sizeof(tval), "%d", s->cfg.double_tap_ms);
-            volly_config_write_key(p, "hud", "double_tap_ms", tval);
+            rosie_config_write_key(p, "hud", "double_tap_ms", tval);
             break;
         case OID_HIST_RAM: {
             int idx = CLAMP((int)lrint(raw_val), 0, 7);
             s->cfg.history_ram_limit = kRamVals[idx];
             snprintf(tval, sizeof(tval), "%d", s->cfg.history_ram_limit);
-            volly_config_write_key(p, "history", "ram_limit", tval);
+            rosie_config_write_key(p, "history", "ram_limit", tval);
             break;
         }
         case OID_HIST_DISK: {
             int idx = CLAMP((int)lrint(raw_val), 0, 7);
             if (idx == 0) {
                 s->cfg.history_disk_enabled = false;
-                volly_config_write_key(p, "history", "disk_enabled", "false");
+                rosie_config_write_key(p, "history", "disk_enabled", "false");
             } else {
                 s->cfg.history_disk_enabled = true;
                 s->cfg.history_disk_limit   = kDiskVals[idx];
-                volly_config_write_key(p, "history", "disk_enabled", "true");
+                rosie_config_write_key(p, "history", "disk_enabled", "true");
                 snprintf(tval, sizeof(tval), "%d", s->cfg.history_disk_limit);
-                volly_config_write_key(p, "history", "disk_limit", tval);
+                rosie_config_write_key(p, "history", "disk_limit", tval);
             }
             break;
         }
 
+        case OID_MTG_CAPTURE: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 1);
+            s->cfg.meeting_capture_mode = (RosieMeetingCaptureMode)idx;
+            snprintf(tval, sizeof(tval), "\"%s\"", kMtgCapNames[idx]);
+            rosie_config_write_key(p, "meeting", "capture", tval);
+            break;
+        }
+        case OID_MTG_ARCHIVE:
+            s->cfg.meeting_archive_audio = (raw_val > 0.5);
+            rosie_config_write_key(p, "meeting", "archive_audio", s->cfg.meeting_archive_audio ? "true" : "false");
+            break;
+        case OID_MTG_TEMPLATE: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 5);
+            free(s->cfg.meeting_template);
+            s->cfg.meeting_template = rosie_strdup(kMtgTplNames[idx]);
+            snprintf(tval, sizeof(tval), "\"%s\"", kMtgTplNames[idx]);
+            rosie_config_write_key(p, "meeting", "template", tval);
+            break;
+        }
+        case OID_MTG_NUDGE:
+            s->cfg.meeting_call_nudge = (raw_val > 0.5);
+            rosie_config_write_key(p, "meeting", "call_nudge", s->cfg.meeting_call_nudge ? "true" : "false");
+            break;
+        case OID_MTG_SUBTITLES: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            s->cfg.meeting_subtitles = (RosieSubtitleMode)idx;
+            snprintf(tval, sizeof(tval), "\"%s\"", kMtgSubNames[idx]);
+            rosie_config_write_key(p, "meeting", "subtitles", tval);
+            break;
+        }
+        case OID_MTG_DIARIZE:
+            s->cfg.meeting_diarize = (raw_val > 0.5);
+            rosie_config_write_key(p, "meeting", "diarize", s->cfg.meeting_diarize ? "true" : "false");
+            break;
+        case OID_MTG_RUN_SUBS: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 1);
+            if (idx == 1) {
+                char *argv[] = { "rosie", "meeting", "subtitles-start", NULL };
+                g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+            }
+            break;
+        }
+        case OID_MTG_TRANSCRIBE: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 1);
+            if (idx == 1) {
+                char *argv[] = { "rosie", "meeting", "transcribe-pick", NULL };
+                g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+            }
+            break;
+        }
+        case OID_MTG_VAULT: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 1);
+            if (idx == 1) {
+                char *argv[] = { "rosie", "meeting", "pick", NULL };
+                g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+            }
+            break;
+        }
+        case OID_SC_MEETING_HUB:
+        case OID_SC_MEETING_SUBS:
+        case OID_SC_MEETING_FILE:
+        case OID_SC_MEETING_VAULT:
+        case OID_SC_TRANSLATE:
+        case OID_SC_EDIT:
+        case OID_SC_HISTORY:
+        case OID_SC_SETTINGS:
+        case OID_SC_PASTE_LAST:
+            break;
+
         case OID_SRV_ENABLED:
             s->cfg.server_enabled = (raw_val > 0.5);
-            volly_config_write_key(p, "server", "enabled", s->cfg.server_enabled ? "true" : "false");
+            rosie_config_write_key(p, "server", "enabled", s->cfg.server_enabled ? "true" : "false");
             if (s->cfg.server_enabled) settings_refresh_pair_qr(s);
             break;
         case OID_PAIR_HOST:
@@ -1395,29 +1592,29 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_SRV_PORT:
             s->cfg.server_port = CLAMP((int)lrint(raw_val), 1024, 65535);
             snprintf(tval, sizeof(tval), "%d", s->cfg.server_port);
-            volly_config_write_key(p, "server", "port", tval);
+            rosie_config_write_key(p, "server", "port", tval);
             settings_refresh_pair_qr(s);
             break;
         case OID_REM_CODEC: {
             int idx = CLAMP((int)lrint(raw_val), 0, 2);
-            s->cfg.remote_codec = (VollyNetCodec)idx;
+            s->cfg.remote_codec = (RosieNetCodec)idx;
             snprintf(tval, sizeof(tval), "\"%s\"", kCodecNames[idx]);
-            volly_config_write_key(p, "remote", "codec", tval);
+            rosie_config_write_key(p, "remote", "codec", tval);
             break;
         }
         case OID_SRV_WAKE:
             s->cfg.server_allow_wake_from_idle = (raw_val > 0.5);
-            volly_config_write_key(p, "server", "allow_wake_from_idle",
+            rosie_config_write_key(p, "server", "allow_wake_from_idle",
                                    s->cfg.server_allow_wake_from_idle ? "true" : "false");
             break;
         case OID_SRV_GAME_PAUSE:
             s->cfg.server_pause_in_game_mode = (raw_val > 0.5);
-            volly_config_write_key(p, "server", "pause_in_game_mode",
+            rosie_config_write_key(p, "server", "pause_in_game_mode",
                                    s->cfg.server_pause_in_game_mode ? "true" : "false");
             break;
         case OID_REM_FALLBACK:
             s->cfg.remote_auto_fallback = (raw_val > 0.5);
-            volly_config_write_key(p, "remote", "auto_fallback",
+            rosie_config_write_key(p, "remote", "auto_fallback",
                                    s->cfg.remote_auto_fallback ? "true" : "false");
             break;
     }
@@ -1562,7 +1759,7 @@ static const CachedMask *get_cached_mask(
     }
     CachedMask *cm = &s->text_cache[s->text_cache_count++];
     memset(cm, 0, sizeof(*cm));
-    volly_strlcpy(cm->key, key, sizeof(cm->key));
+    rosie_strlcpy(cm->key, key, sizeof(cm->key));
     cm->scale = dev_scale;
 
     cairo_surface_t *meas = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
@@ -1724,13 +1921,13 @@ static void cap_tuner_flush_save(SettingsApp *s) {
     char buf[32];
     int mode_i = CLAMP((int)s->cfg.preview_expressive, 0, 2);
     snprintf(buf, sizeof(buf), "\"%s\"", kCapNames[mode_i]);
-    volly_config_write_key(s->config_path, "preview", "expressive_text", buf);
+    rosie_config_write_key(s->config_path, "preview", "expressive_text", buf);
     fmt_toml_double(buf, sizeof(buf), "%.1f", s->cfg.preview_expr_min_px);
-    volly_config_write_key(s->config_path, "preview", "expressive_min_px", buf);
+    rosie_config_write_key(s->config_path, "preview", "expressive_min_px", buf);
     fmt_toml_double(buf, sizeof(buf), "%.1f", s->cfg.preview_expr_max_px);
-    volly_config_write_key(s->config_path, "preview", "expressive_max_px", buf);
+    rosie_config_write_key(s->config_path, "preview", "expressive_max_px", buf);
     fmt_toml_double(buf, sizeof(buf), "%.2f", s->cfg.preview_expr_curve);
-    volly_config_write_key(s->config_path, "preview", "expressive_curve", buf);
+    rosie_config_write_key(s->config_path, "preview", "expressive_curve", buf);
 }
 
 static void cap_tuner_step(SettingsApp *s, int dir) {
@@ -1755,7 +1952,7 @@ static void cap_tuner_step(SettingsApp *s, int dir) {
 }
 
 /* Live Contextual Preview 2: Real baseline-aligned expressive captions demo for HUD -> Captions!
- * Uses the EXACT shared volly_expressive_px / volly_expressive_weight math and reacts live to your mic!
+ * Uses the EXACT shared rosie_expressive_px / rosie_expressive_weight math and reacts live to your mic!
  */
 static void draw_captions_preview(const SettingsApp *s, cairo_t *cr, double cx, double cy, double alpha) {
     static const char *const kWords[] = { "whisper", "softly,", "speak", "normal,", "SHOUT!" };
@@ -1788,9 +1985,9 @@ static void draw_captions_preview(const SettingsApp *s, cairo_t *cr, double cx, 
             pango_layout_set_markup(lys[i], mk, -1);
         } else if (mode == VOX_EXPR_WORD) {
             double u  = kVol[i];
-            double px = volly_expressive_px(u, min_px, max_px, curve);
+            double px = rosie_expressive_px(u, min_px, max_px, curve);
             int sz    = (int)lrint(px * 0.75 * 1024.0);
-            int wt    = volly_expressive_weight(u, curve);
+            int wt    = rosie_expressive_weight(u, curve);
             g_autofree char *mk = g_strdup_printf("<span size=\"%d\" weight=\"%d\">%s</span>", sz, wt, kWords[i]);
             pango_layout_set_markup(lys[i], mk, -1);
         } else {
@@ -1800,9 +1997,9 @@ static void draw_captions_preview(const SettingsApp *s, cairo_t *cr, double cx, 
                 double t    = (len > 1) ? ((double)c / (double)(len - 1)) : 0.5;
                 double arch = sin(t * M_PI);
                 double u    = CLAMP(kVol[i] * (0.72 + 0.36 * arch), 0.0, 1.0);
-                double px   = volly_expressive_px(u, min_px, max_px, curve);
+                double px   = rosie_expressive_px(u, min_px, max_px, curve);
                 int sz      = (int)lrint(px * 0.75 * 1024.0);
-                int wt      = volly_expressive_weight(u, curve);
+                int wt      = rosie_expressive_weight(u, curve);
                 g_string_append_printf(mk, "<span size=\"%d\" weight=\"%d\">%c</span>", sz, wt, kWords[i][c]);
             }
             pango_layout_set_markup(lys[i], mk->str, -1);
@@ -2085,6 +2282,25 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
         double non_st = (opt->id == OID_THEME) ? (1.0 - st) : 1.0;
         double ea_std = ea * non_st;
 
+        if (ea_std > 0.01 && opt->kind == OPT_SHORTCUT) {
+            double pulse = 0.65 + 0.35 * sin(s->anim_time * 4.5);
+            cairo_save(cr);
+            draw_rounded_rect(cr, 0.0, 0.0, (double)width, (double)height, (double)height * 0.5);
+            cairo_clip(cr);
+            paint_soft_aura(s, cr, (double)width * 0.5, (double)height + 2.0,
+                            (double)width * 0.42, 26.0, cols[0], ea_std * 0.72 * pulse);
+            cairo_restore(cr);
+
+            char cur_sc[64];
+            opt_format_value(s, opt, cur_sc, sizeof(cur_sc));
+            draw_text_smooth(s, cr, "Press shortcut…", 22.0, cy, -1, 11, 600, 1.0,
+                             0.98, 0.99, 1.0, ea_std, false, ed_moving);
+            draw_text_smooth(s, cr, cur_sc, (double)width * 0.56, cy, 0, 11, 700, 1.0,
+                             ac.r, ac.g, ac.b, ea_std, false, ed_moving);
+            draw_text_smooth(s, cr, "Bksp clear · Esc", (double)width - 20.0, cy, +1, 9, 500, 1.0,
+                             0.74, 0.78, 0.85, ea_std * 0.70, false, ed_moving);
+        }
+
         if (ea_std > 0.01 && opt->kind == OPT_SLIDER) {
             double v    = opt_get_value(s, opt->id);
             double frac = CLAMP((v - opt->min_v) / (opt->max_v - opt->min_v), 0.0, 1.0);
@@ -2255,7 +2471,7 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
 }
 
 /* Custom GPU-accelerated GtkWidget for Settings background:
- *  - Renders ambient glow + dark scrim via pure-C17 volly_glow_render_bgra(320x80) uploaded
+ *  - Renders ambient glow + dark scrim via pure-C17 rosie_glow_render_bgra(320x80) uploaded
  *    to Vulkan GPU with GSK_SCALING_FILTER_LINEAR (~0.15 ms/frame instead of 40 ms CPU Cairo!)
  *  - Appends Cairo ONLY for the tight floating option/preview band (NOT 1440x440 empty pixels!)
  */
@@ -2461,10 +2677,10 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
                 g_mutex_lock(&s->probe_mu);
                 bool has_probe = (s->probe_status[0] != '\0');
                 char pbuf[160];
-                volly_strlcpy(pbuf, s->probe_status, sizeof(pbuf));
+                rosie_strlcpy(pbuf, s->probe_status, sizeof(pbuf));
                 g_mutex_unlock(&s->probe_mu);
                 if (has_probe) {
-                    volly_strlcpy(spec, pbuf, sizeof(spec));
+                    rosie_strlcpy(spec, pbuf, sizeof(spec));
                 } else if (s->cfg.remote_host && *s->cfg.remote_host) {
                     snprintf(spec, sizeof(spec), "0 GB VRAM  ·  wss://%s:%d  ·  Ctrl+V to re-pair",
                              s->cfg.remote_host, s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
@@ -2483,10 +2699,10 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
         } else if (opt->id == OID_REMOVE_MODELS) {
             char spec[128];
             if (s->net_action_msg[0]) {
-                volly_strlcpy(spec, s->net_action_msg, sizeof(spec));
+                rosie_strlcpy(spec, s->net_action_msg, sizeof(spec));
             } else {
                 int cnt = 0;
-                uint64_t bytes = volly_hw_models_disk_bytes(&cnt);
+                uint64_t bytes = rosie_hw_models_disk_bytes(&cnt);
                 snprintf(spec, sizeof(spec), "%d cached GGUF(s)  ·  %.2f GB",
                          cnt, (double)bytes / (1024.0 * 1024.0 * 1024.0));
             }
@@ -2512,7 +2728,7 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
                 cairo_set_source_rgba(cr, 0.05, 0.06, 0.08, ea);
                 for (int qy = 0; qy < s->pair_qr.size; qy++) {
                     for (int qx = 0; qx < s->pair_qr.size; qx++) {
-                        if (volly_qr_get(&s->pair_qr, qx, qy)) {
+                        if (rosie_qr_get(&s->pair_qr, qx, qy)) {
                             cairo_rectangle(cr, card_x0 + qz + (double)qx * cell,
                                             card_y0 + qz + (double)qy * cell,
                                             cell + 0.15, cell + 0.15);
@@ -2532,7 +2748,7 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             char line[180];
             g_mutex_lock(&s->probe_mu);
             bool has_p = (s->probe_status[0] != '\0');
-            if (has_p) volly_strlcpy(line, s->probe_status, sizeof(line));
+            if (has_p) rosie_strlcpy(line, s->probe_status, sizeof(line));
             g_mutex_unlock(&s->probe_mu);
             if (!has_p) {
                 if (s->cfg.remote_host && *s->cfg.remote_host) {
@@ -2547,7 +2763,7 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
 
         } else if (opt->id == OID_SRV_ENABLED || opt->id == OID_SRV_PORT) {
             char ip[64] = "127.0.0.1";
-            volly_net_local_ipv4(ip, sizeof(ip));
+            rosie_net_local_ipv4(ip, sizeof(ip));
             char spec[160];
             if (s->cfg.server_enabled) {
                 snprintf(spec, sizeof(spec), "wss://%s:%d  ·  TLS 1.3  ·  Open Pair Device for QR & Link",
@@ -2561,9 +2777,9 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
                              s->cfg.server_enabled ? ac.b : 0.96, ea, true, ed_moving);
 
         } else if (opt->id == OID_REM_CODEC) {
-            const char *spec = (s->cfg.remote_codec == VOLLY_NET_CODEC_AUTO)
+            const char *spec = (s->cfg.remote_codec == ROSIE_NET_CODEC_AUTO)
                 ? "Auto: LAN PCM16 (32 KB/s)  ·  WAN Opus (24 kbps)"
-                : ((s->cfg.remote_codec == VOLLY_NET_CODEC_PCM16)
+                : ((s->cfg.remote_codec == ROSIE_NET_CODEC_PCM16)
                     ? "Lossless 16 kHz PCM16  ·  32 KB/s  (0 ms codec)"
                     : "Opus VOIP 24 kbps  ·  ~12× smaller for 5G/WAN");
             draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
@@ -2622,7 +2838,7 @@ static void settings_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) 
     /* 1. GPU-accelerated 320x80 ambient glow + dark scrim -> Vulkan bilinear upscale @ 144 Hz! */
     VoxRgb pal[3];
     vox_render_resolve_palette_for_lang(&s->cfg, &s->theme, s->active_lang, pal);
-    VollyGlowParams gp = {
+    RosieGlowParams gp = {
         .surf_w         = (double)w,
         .surf_h         = (double)h,
         .pill_w         = pill_w,
@@ -2630,7 +2846,7 @@ static void settings_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) 
         .pill_cx        = pill_cx,
         .pill_cy        = pill_cy,
         .position       = s->cfg.position,
-        .mode           = VOLLY_GLOW_RECORDING,
+        .mode           = ROSIE_GLOW_RECORDING,
         .palette        = { { pal[0].r, pal[0].g, pal[0].b },
                             { pal[1].r, pal[1].g, pal[1].b },
                             { pal[2].r, pal[2].g, pal[2].b } },
@@ -2640,7 +2856,7 @@ static void settings_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) 
         .anim_time      = s->anim_time,
         .edit_mode      = false,
     };
-    volly_glow_render_bgra(s->glow_rgba, SET_GLOW_TEX_W, SET_GLOW_TEX_H, &gp);
+    rosie_glow_render_bgra(s->glow_rgba, SET_GLOW_TEX_W, SET_GLOW_TEX_H, &gp);
 
     GBytes *bytes = g_bytes_new_static(s->glow_rgba, (size_t)SET_GLOW_TEX_W * (size_t)SET_GLOW_TEX_H * 4U);
     GdkTexture *tex = gdk_memory_texture_new(
@@ -2869,14 +3085,14 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
           opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME))
     );
     if (want_mascot_tick) {
-        VollyMascotInput minp;
+        RosieMascotInput minp;
         memset(&minp, 0, sizeof(minp));
-        minp.state = VOLLY_MASCOT_LISTENING;
+        minp.state = ROSIE_MASCOT_LISTENING;
         minp.personality = (s->cfg.debug_mascot_hud == VOX_MASCOT_HUD_CALM)
-            ? VOLLY_PERSONALITY_CALM : VOLLY_PERSONALITY_PLAYFUL;
+            ? ROSIE_PERSONALITY_CALM : ROSIE_PERSONALITY_PLAYFUL;
         g_mutex_lock(&s->mascot_mu);
         bool fresh = (s->mascot_af_us > 0 && (g_get_monotonic_time() - s->mascot_af_us) < 140000);
-        VollyMascotAudioFrame af = s->mascot_af;
+        RosieMascotAudioFrame af = s->mascot_af;
         g_mutex_unlock(&s->mascot_mu);
         if (fresh) {
             double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
@@ -2884,9 +3100,9 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
             minp.voice_level      = af.voice_level      * gm;
             minp.voice_peak       = af.voice_peak       * gm;
             minp.voice_brightness = af.voice_brightness * gm;
-            for (int b = 0; b < VOLLY_ROSE_PETALS; b++) minp.band_energy[b] = af.band_energy[b] * gm;
+            for (int b = 0; b < ROSIE_ROSE_PETALS; b++) minp.band_energy[b] = af.band_energy[b] * gm;
         }
-        volly_mascot_step(&s->debug_mascot, &minp, dt, &s->debug_mascot_pose);
+        rosie_mascot_step(&s->debug_mascot, &minp, dt, &s->debug_mascot_pose);
     }
 
     int req_w = (((int)lrint(s->pill_w_spring.value + s->pill_kick.value)) / 2) * 2;
@@ -2930,6 +3146,9 @@ static void settings_finish_close(SettingsApp *s) {
 
 static void settings_close(SettingsApp *s) {
     if (s->closing) return;
+    if (s->cfg.audio_sound_effects) {
+        rosie_synth_play(ROSIE_SFX_HIDE, s->cfg.audio_sound_volume);
+    }
     custom_theme_flush_save(s);
     cap_tuner_flush_save(s);
     s->closing = true;
@@ -3018,6 +3237,70 @@ static gboolean on_key_pressed(
     bool editing_pos = (s->editing && current_opt(s)->id == OID_POSITION);
     bool fine = ((state & GDK_SHIFT_MASK) != 0);
 
+    /* Live Key-Chord Recorder inside Keys -> <Shortcut> (captures any Ctrl/Alt/Super/Shift + Key!) */
+    if (s->editing && current_opt(s)->kind == OPT_SHORTCUT) {
+        if (keyval == GDK_KEY_Control_L || keyval == GDK_KEY_Control_R ||
+            keyval == GDK_KEY_Alt_L     || keyval == GDK_KEY_Alt_R ||
+            keyval == GDK_KEY_Shift_L   || keyval == GDK_KEY_Shift_R ||
+            keyval == GDK_KEY_Super_L   || keyval == GDK_KEY_Super_R ||
+            keyval == GDK_KEY_Meta_L    || keyval == GDK_KEY_Meta_R ||
+            keyval == GDK_KEY_ISO_Level3_Shift || keyval == GDK_KEY_Caps_Lock) {
+            return TRUE;
+        }
+        RosieShortcutId sid = opt_to_shortcut_id(current_opt(s)->id);
+        const RosieShortcutMeta *meta = rosie_shortcut_meta(sid);
+        if (keyval == GDK_KEY_Escape) {
+            if (s->cfg.audio_sound_effects) rosie_synth_play(ROSIE_SFX_HIDE, s->cfg.audio_sound_volume);
+            s->editing = false;
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_BackSpace || keyval == GDK_KEY_Delete) {
+            free(s->cfg.shortcuts[sid]);
+            s->cfg.shortcuts[sid] = rosie_strdup("");
+            rosie_config_write_key(s->config_path, "shortcuts", meta->config_key, "\"\"");
+            if (s->cfg.audio_sound_effects) rosie_synth_play(ROSIE_SFX_HIDE, s->cfg.audio_sound_volume);
+            s->editing = false;
+            return TRUE;
+        }
+
+        if (keyval == GDK_KEY_Control_R) { s->sc_rctrl = true; return TRUE; }
+        if (keyval == GDK_KEY_Control_L) { s->sc_rctrl = false; return TRUE; }
+        if (keyval == GDK_KEY_Alt_R || keyval == GDK_KEY_ISO_Level3_Shift) { s->sc_ralt = true; return TRUE; }
+        if (keyval == GDK_KEY_Alt_L) { s->sc_ralt = false; return TRUE; }
+        if (keyval == GDK_KEY_Shift_R) { s->sc_rshift = true; return TRUE; }
+        if (keyval == GDK_KEY_Shift_L) { s->sc_rshift = false; return TRUE; }
+        if (keyval == GDK_KEY_Super_L || keyval == GDK_KEY_Super_R ||
+            keyval == GDK_KEY_Meta_L  || keyval == GDK_KEY_Meta_R) {
+            return TRUE;
+        }
+
+        uint32_t mods = ROSIE_MOD_NONE;
+        if (state & GDK_CONTROL_MASK) mods |= ROSIE_MOD_CTRL | (s->sc_rctrl ? ROSIE_MOD_RCTRL_HINT : 0u);
+        if (state & (GDK_ALT_MASK | GDK_META_MASK)) mods |= ROSIE_MOD_ALT | (s->sc_ralt ? ROSIE_MOD_RALT_HINT : 0u);
+        if (state & GDK_SHIFT_MASK)   mods |= ROSIE_MOD_SHIFT | (s->sc_rshift ? ROSIE_MOD_RSHIFT_HINT : 0u);
+        if (state & GDK_SUPER_MASK)   mods |= ROSIE_MOD_SUPER;
+
+        const char *kname = gdk_keyval_name(gdk_keyval_to_upper(keyval));
+        bool is_fn = (keyval >= GDK_KEY_F1 && keyval <= GDK_KEY_F12);
+        if (kname && *kname && (mods != ROSIE_MOD_NONE || is_fn)) {
+            RosieShortcutSpec sp = { .mods = mods, .valid = true };
+            rosie_strlcpy(sp.key, kname, sizeof(sp.key));
+            /* Normalize via parser so comma/period/etc. are canonical */
+            char raw_c[96], canon[96], toml_v[112];
+            rosie_shortcut_format(&sp, raw_c, sizeof(raw_c));
+            if (rosie_shortcut_parse(raw_c, &sp)) {
+                rosie_shortcut_format(&sp, canon, sizeof(canon));
+                free(s->cfg.shortcuts[sid]);
+                s->cfg.shortcuts[sid] = rosie_strdup(canon);
+                snprintf(toml_v, sizeof(toml_v), "\"%s\"", canon);
+                rosie_config_write_key(s->config_path, "shortcuts", meta->config_key, toml_v);
+                if (s->cfg.audio_sound_effects) rosie_synth_play(ROSIE_SFX_SENT, s->cfg.audio_sound_volume);
+                s->editing = false;
+            }
+        }
+        return TRUE;
+    }
+
     /* Direct Ctrl+C (copy host pairing link), Ctrl+V (paste & pair), & Secret Ctrl+Shift+D (dev unlock)! */
     if ((state & GDK_CONTROL_MASK) != 0) {
         if ((state & GDK_SHIFT_MASK) != 0 && (keyval == GDK_KEY_d || keyval == GDK_KEY_D)) {
@@ -3029,7 +3312,7 @@ static gboolean on_key_pressed(
                 settings_switch_category(s, 1, +1); /* HUD */
                 s->opt_idx[1] = 7;                  /* Hidden Mascot · Dev */
                 vox_spring_reset(&s->opt_spring, 7.0);
-                volly_mascot_trigger_wake(&s->debug_mascot);
+                rosie_mascot_trigger_wake(&s->debug_mascot);
             } else if (s->opt_idx[1] >= kCategories[1].opt_count) {
                 s->opt_idx[1] = kCategories[1].opt_count - 1;
                 if (s->cat_idx == 1) vox_spring_reset(&s->opt_spring, (double)s->opt_idx[1]);
@@ -3226,6 +3509,11 @@ static gboolean on_key_pressed(
             return TRUE;
         }
         const SettingOpt *opt = current_opt(s);
+        if (opt->id == OID_MTG_RUN_SUBS || opt->id == OID_MTG_TRANSCRIBE || opt->id == OID_MTG_VAULT) {
+            settings_save_and_apply(s, opt, 1.0);
+            settings_close(s);
+            return TRUE;
+        }
         if (opt->kind == OPT_BOOL) {
             settings_step_value(s, +1);
         } else {
@@ -3358,23 +3646,7 @@ static void on_activate(GtkApplication *app, gpointer ud) {
     SettingsApp *s = (SettingsApp *)ud;
     s->app = app;
 
-    int bg_r = (int)(s->theme.surface_container_high.r * 255.0 * 0.28 + 5.0);
-    int bg_g = (int)(s->theme.surface_container_high.g * 255.0 * 0.28 + 6.0);
-    int bg_b = (int)(s->theme.surface_container_high.b * 255.0 * 0.28 + 8.0);
-    g_autofree char *css = g_strdup_printf(
-        "window, window.background { background: transparent; }\n"
-        ".settings-pill {\n"
-        "  background-color: rgba(%d, %d, %d, 0.87);\n"
-        "  background-image: linear-gradient(180deg,\n"
-        "    rgba(255, 255, 255, 0.055) 0%%,\n"
-        "    rgba(255, 255, 255, 0.010) 42%%,\n"
-        "    rgba(0, 0, 0, 0.16) 100%%);\n"
-        "  border: none;\n"
-        "  border-radius: 999px;\n"
-        "  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.44);\n"
-        "}\n",
-        bg_r, bg_g, bg_b
-    );
+    g_autofree char *css = vox_dock_build_pill_css(&s->theme, "settings-pill");
     s->css_provider = gtk_css_provider_new();
     gtk_css_provider_load_from_string(s->css_provider, css);
     gtk_style_context_add_provider_for_display(
@@ -3383,14 +3655,14 @@ static void on_activate(GtkApplication *app, gpointer ud) {
     );
 
     s->win = gtk_application_window_new(app);
-    gtk_window_set_title(GTK_WINDOW(s->win), "volly-settings");
+    gtk_window_set_title(GTK_WINDOW(s->win), "rosie-settings");
     gtk_window_set_decorated(GTK_WINDOW(s->win), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(s->win), FALSE);
 
     gtk_layer_init_for_window(GTK_WINDOW(s->win));
     gtk_layer_set_layer(GTK_WINDOW(s->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-    /* Matches Hyprland's frosted glass blur layerrule (`match:namespace voxtype-hud`)! */
-    gtk_layer_set_namespace(GTK_WINDOW(s->win), "voxtype-hud");
+    /* Matches Hyprland's frosted glass blur layerrule (`match:namespace rosie-hud`)! */
+    gtk_layer_set_namespace(GTK_WINDOW(s->win), "rosie-hud");
     gtk_layer_set_keyboard_mode(GTK_WINDOW(s->win), GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
     gtk_layer_set_exclusive_zone(GTK_WINDOW(s->win), -1);
 
@@ -3441,8 +3713,8 @@ int vox_settings_run(const char *config_path) {
     memset(&s, 0, sizeof(s));
     g_mutex_init(&s.probe_mu);
     g_mutex_init(&s.mascot_mu);
-    volly_mascot_init(&s.debug_mascot, 0);
-    const char *dbg_env = g_getenv("VOLLY_DEBUG");
+    rosie_mascot_init(&s.debug_mascot, 0);
+    const char *dbg_env = g_getenv("ROSIE_DEBUG");
     s.debug_unlocked = (dbg_env && g_strcmp0(dbg_env, "1") == 0);
     s.config_path = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_paths_init(&s.paths);
@@ -3477,7 +3749,7 @@ int vox_settings_run(const char *config_path) {
     g_autofree char *colors_path = vox_theme_colors_path();
     vox_theme_load(&s.theme, colors_path);
     s.active_lang = vox_active_language(&s.paths, &s.cfg);
-    volly_hw_probe(&s.hw);
+    rosie_hw_probe(&s.hw);
 
     s.focus_rail       = false;
     s.editing          = false;
@@ -3509,7 +3781,7 @@ int vox_settings_run(const char *config_path) {
     atomic_store(&s.mic_db_milli, -7000);
 
     guint sig_id = g_unix_signal_add(SIGTERM, on_sigterm, &s);
-    GtkApplication *app = gtk_application_new("dev.volly.settings", G_APPLICATION_NON_UNIQUE);
+    GtkApplication *app = gtk_application_new("dev.rosie.settings", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &s);
     int status = g_application_run(G_APPLICATION(app), 0, NULL);
 

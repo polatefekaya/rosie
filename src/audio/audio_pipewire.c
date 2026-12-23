@@ -52,7 +52,7 @@ static VoxAudioStream *pipewire_start(VoxAudioSampleCb cb, void *userdata) {
     VoxAudioStream *s = g_new0(VoxAudioStream, 1);
     s->cb       = cb;
     s->userdata = userdata;
-    s->loop     = pw_thread_loop_new("volly-audio", NULL);
+    s->loop     = pw_thread_loop_new("rosie-audio", NULL);
     if (!s->loop) {
         g_free(s);
         return NULL;
@@ -62,14 +62,14 @@ static VoxAudioStream *pipewire_start(VoxAudioSampleCb cb, void *userdata) {
         PW_KEY_MEDIA_TYPE,     "Audio",
         PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE,     "Communication",
-        PW_KEY_APP_NAME,       "volly",
-        PW_KEY_NODE_NAME,      "volly-preview-capture",
+        PW_KEY_APP_NAME,       "rosie",
+        PW_KEY_NODE_NAME,      "rosie-preview-capture",
         NULL
     );
 
     s->stream = pw_stream_new_simple(
         pw_thread_loop_get_loop(s->loop),
-        "volly-preview",
+        "rosie-preview",
         props,
         &kStreamEvents,
         s

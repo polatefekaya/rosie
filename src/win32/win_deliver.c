@@ -4,7 +4,7 @@
 #include "win_deliver.h"
 #include "win_hotkeys.h"
 
-#include "core/volly_base.h"
+#include "core/rosie_base.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -64,7 +64,7 @@ static bool get_foreground_exe_lower(char *out, size_t cap) {
     return true;
 }
 
-const char *volly_win_active_app_profile(void) {
+const char *rosie_win_active_app_profile(void) {
     char exe[128] = {0};
     if (!get_foreground_exe_lower(exe, sizeof(exe))) return "prose";
 
@@ -88,7 +88,7 @@ const char *volly_win_active_app_profile(void) {
     return "prose";
 }
 
-bool volly_win_active_window_title(char *out, size_t cap) {
+bool rosie_win_active_window_title(char *out, size_t cap) {
     if (!out || cap == 0) return false;
     out[0] = '\0';
     HWND fg = GetForegroundWindow();
@@ -98,7 +98,7 @@ bool volly_win_active_window_title(char *out, size_t cap) {
     if (n <= 0) return false;
     char *u8 = wide_to_utf8(wtitle);
     if (!u8) return false;
-    volly_strlcpy(out, u8, cap);
+    rosie_strlcpy(out, u8, cap);
     free(u8);
     return out[0] != '\0';
 }
@@ -164,12 +164,12 @@ static void send_key_combo(WORD mod1, WORD mod2, WORD key) {
     if (mod2) { in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = mod2; in[n].ki.dwFlags = KEYEVENTF_KEYUP; n++; }
     if (mod1) { in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = mod1; in[n].ki.dwFlags = KEYEVENTF_KEYUP; n++; }
 
-    volly_win_hotkeys_set_suppressed(true);
+    rosie_win_hotkeys_set_suppressed(true);
     SendInput(n, in, sizeof(INPUT));
-    volly_win_hotkeys_set_suppressed(false);
+    rosie_win_hotkeys_set_suppressed(false);
 }
 
-void volly_win_send_return(void) {
+void rosie_win_send_return(void) {
     Sleep(120);
     send_key_combo(0, 0, VK_RETURN);
 }
@@ -184,7 +184,7 @@ static DWORD WINAPI restore_clip_thread(LPVOID arg) {
     return 0;
 }
 
-bool volly_win_copy_text(const char *utf8_text) {
+bool rosie_win_copy_text(const char *utf8_text) {
     if (!utf8_text || !*utf8_text) return false;
     wchar_t *wtext = utf8_to_wide(utf8_text);
     if (!wtext) return false;
@@ -193,7 +193,7 @@ bool volly_win_copy_text(const char *utf8_text) {
     return ok;
 }
 
-bool volly_win_paste_text(const char *utf8_text, bool restore_clipboard, bool auto_submit) {
+bool rosie_win_paste_text(const char *utf8_text, bool restore_clipboard, bool auto_submit) {
     if (!utf8_text || !*utf8_text) return false;
 
     wchar_t *saved = restore_clipboard ? read_clipboard_wide() : NULL;
@@ -211,15 +211,15 @@ bool volly_win_paste_text(const char *utf8_text, bool restore_clipboard, bool au
     free(wtext);
 
     Sleep(20);
-    const char *prof = volly_win_active_app_profile();
-    if (volly_str_eq(prof, "terminal")) {
+    const char *prof = rosie_win_active_app_profile();
+    if (rosie_str_eq(prof, "terminal")) {
         send_key_combo(VK_CONTROL, VK_SHIFT, 'V');
     } else {
         send_key_combo(VK_CONTROL, 0, 'V');
     }
 
     if (auto_submit) {
-        volly_win_send_return();
+        rosie_win_send_return();
     }
 
     if (saved) {
@@ -230,7 +230,7 @@ bool volly_win_paste_text(const char *utf8_text, bool restore_clipboard, bool au
     return true;
 }
 
-char *volly_win_capture_selection(void) {
+char *rosie_win_capture_selection(void) {
     wchar_t *saved = read_clipboard_wide();
     write_clipboard_wide(L"");
     Sleep(15);
@@ -249,7 +249,7 @@ char *volly_win_capture_selection(void) {
     }
     char *u8 = wide_to_utf8(copied);
     free(copied);
-    if (u8) volly_str_trim_inplace(u8);
+    if (u8) rosie_str_trim_inplace(u8);
     if (!u8 || !*u8) {
         free(u8);
         return NULL;

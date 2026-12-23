@@ -1,6 +1,6 @@
 /* GTK4 + gtk4-layer-shell 9-position floating overlay HUD (0% idle CPU). */
-#ifndef VOLLY_HUD_H
-#define VOLLY_HUD_H
+#ifndef ROSIE_HUD_H
+#define ROSIE_HUD_H
 
 #include <stdbool.h>
 
@@ -14,4 +14,4 @@ typedef struct {
 /* Launch the GTK4 overlay daemon (or visual preview showcase). Returns process exit code. */
 int vox_hud_run(const VoxHudOptions *opts);
 
-#endif /* VOLLY_HUD_H */
+#endif /* ROSIE_HUD_H */

@@ -1,18 +1,20 @@
-/* Implementation of volly CLI subcommands (postprocess, edit, pause, notice, history, doctor, init). */
+/* Implementation of rosie CLI subcommands (postprocess, edit, pause, notice, history, doctor, init). */
 #include "commands.h"
 
 #include "asr/asr.h"
 #include "audio/audio.h"
 #include "compositor/compositor.h"
 #include "config.h"
-#include "core/volly_codec.h"
-#include "core/volly_hw.h"
-#include "core/volly_qr.h"
-#include "core/volly_remote.h"
-#include "core/volly_tls.h"
+#include "core/rosie_codec.h"
+#include "core/rosie_hw.h"
+#include "core/rosie_qr.h"
+#include "core/rosie_remote.h"
+#include "core/rosie_tls.h"
 #include "deliver.h"
 #include "hallucination.h"
 #include "llm/llm.h"
+#include "meeting.h"
+#include "meeting_vault.h"
 #include "picker.h"
 #include "preview/preview.h"
 #include "settings.h"
@@ -51,7 +53,7 @@ int vox_cmd_postprocess(const char *config_path) {
     g_autofree char *final_text = vox_deliver_process_transcript(&cfg, &paths, raw_stdin, &auto_submit);
     if (final_text && *final_text) {
         if (auto_submit) {
-            /* Re-arm auto_submit so external ASR post_output_command (`volly post-output`) sends Return. */
+            /* Re-arm auto_submit so external ASR post_output_command (`rosie post-output`) sends Return. */
             vox_write_atomic(paths.auto_submit, "1");
         }
         fputs(final_text, stdout);
@@ -74,7 +76,7 @@ int vox_cmd_paste_last(const char *config_path) {
 
     g_autofree char *last = vox_read_trimmed(paths.last_text);
     if (!last || !*last) {
-        fprintf(stderr, "volly: no previous dictation to paste.\n");
+        fprintf(stderr, "rosie: no previous dictation to paste.\n");
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 1;
@@ -126,7 +128,7 @@ int vox_cmd_edit(const char *config_path, const char *action) {
         return 0;
     }
 
-    fprintf(stderr, "Usage: volly edit [toggle|start|cancel]\n");
+    fprintf(stderr, "Usage: rosie edit [toggle|start|cancel]\n");
     vox_paths_clear(&paths);
     return 1;
 }
@@ -297,7 +299,7 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         asr->cancel_recording();
         vox_compositor_reset_submap();
     } else {
-        fprintf(stderr, "Usage: volly pause {ptt-start|ptt-stop|rctrl-tap|pause-toggle|toggle|submit|cancel}\n");
+        fprintf(stderr, "Usage: rosie pause {ptt-start|ptt-stop|rctrl-tap|pause-toggle|toggle|submit|cancel}\n");
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 1;
@@ -344,34 +346,53 @@ static char *format_history_time(int64_t ts) {
 }
 
 static int run_history_picker(const VoxConfig *cfg, const GPtrArray *entries, bool copy_only) {
-    if (!entries || entries->len == 0) {
-        fprintf(stderr, "volly: history is empty.\n");
-        return 1;
-    }
+    /* Seamless unified overlay: Dictations (`Ctrl+Alt+H`) <-> Meetings (`Tab`)! */
+    bool in_meetings = (!entries || entries->len == 0);
+    for (;;) {
+        if (!in_meetings) {
+            bool ui_copy_only = false;
+            bool go_meetings  = false;
+            g_autofree char *picked = vox_picker_select_ex(cfg, entries, &ui_copy_only, &go_meetings);
+            if (go_meetings) {
+                in_meetings = true;
+                continue;
+            }
+            if (!picked || !*picked) return 0; /* cancelled with Esc */
 
-    /* Native volly frosted-obsidian glass picker UI (zero external rofi/wofi dependency!). */
-    bool ui_copy_only = false;
-    g_autofree char *picked = vox_picker_select(cfg, entries, &ui_copy_only);
-    if (!picked || !*picked) return 0; /* cancelled with Esc */
+            if (copy_only || ui_copy_only) {
+                if (!vox_deliver_copy_wayland(picked)) {
+                    fprintf(stderr, "rosie: wl-copy failed.\n");
+                    return 1;
+                }
+                return 0;
+            }
 
-    if (copy_only || ui_copy_only) {
-        if (!vox_deliver_copy_wayland(picked)) {
-            fprintf(stderr, "volly: wl-copy failed.\n");
-            return 1;
+            /* Brief settle so Hyprland restores focus after layer-shell ungrab before wtype pastes. */
+            g_usleep(120000);
+            vox_compositor_set_submap("rosie_suppress");
+            bool pasted = vox_deliver_paste_wayland(picked, cfg->asr_restore_clipboard, false);
+            vox_compositor_reset_submap();
+            if (!pasted) {
+                fprintf(stderr, "rosie: wl-copy/wtype paste failed.\n");
+                return 1;
+            }
+            return 0;
+        } else {
+            g_autofree char *copied = NULL;
+            VoxVaultResult res = vox_meeting_vault_open(cfg, &copied);
+            if (res == VOX_VAULT_SWITCH_DICTATIONS && entries && entries->len > 0) {
+                in_meetings = false;
+                continue;
+            }
+            if (res == VOX_VAULT_COPIED && copied && *copied) {
+                if (!vox_deliver_copy_wayland(copied)) {
+                    fprintf(stderr, "rosie: wl-copy failed.\n");
+                    return 1;
+                }
+            }
+            return 0;
         }
-        return 0;
     }
-
-    /* Brief settle so Hyprland restores focus after layer-shell ungrab before wtype pastes. */
-    g_usleep(120000);
-    vox_compositor_set_submap("voxtype_suppress");
-    bool pasted = vox_deliver_paste_wayland(picked, cfg->asr_restore_clipboard, false);
-    vox_compositor_reset_submap();
-    if (!pasted) {
-        fprintf(stderr, "volly: wl-copy/wtype paste failed.\n");
-        return 1;
-    }
-    return 0;
 }
 
 int vox_cmd_lang(const char *config_path, const char *action) {
@@ -402,7 +423,7 @@ int vox_cmd_lang(const char *config_path, const char *action) {
     } else if (g_strcmp0(act, "toggle") == 0) {
         next = (g_ascii_strcasecmp(cur, primary) == 0) ? secondary : primary;
     } else {
-        /* Allow explicit language code like `volly lang de` */
+        /* Allow explicit language code like `rosie lang de` */
         next = act;
     }
 
@@ -413,7 +434,7 @@ int vox_cmd_lang(const char *config_path, const char *action) {
     const VoxAsrBackend *asr = vox_asr_backend();
     VoxAsrState st = asr->get_state(&paths);
     if (vox_is_paused(&paths) || st == VOX_ASR_TRANSCRIBING) {
-        fprintf(stderr, "volly: cannot switch language while a dictation session is active.\n");
+        fprintf(stderr, "rosie: cannot switch language while a dictation session is active.\n");
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 1;
@@ -435,7 +456,7 @@ int vox_cmd_lang(const char *config_path, const char *action) {
                 g_usleep(10000);
             }
         } else {
-            fprintf(stderr, "volly: cannot switch language while recording is active.\n");
+            fprintf(stderr, "rosie: cannot switch language while recording is active.\n");
             vox_config_clear(&cfg);
             vox_paths_clear(&paths);
             return 1;
@@ -494,7 +515,7 @@ int vox_cmd_history(const char *config_path, const char *action, const char *arg
     if (g_strcmp0(action, "paste") == 0) {
         unsigned long idx = (arg && *arg) ? strtoul(arg, NULL, 10) : 1UL;
         if (idx == 0 || idx > entries->len) {
-            fprintf(stderr, "volly: history index %lu out of range (have %u entries).\n", idx, entries->len);
+            fprintf(stderr, "rosie: history index %lu out of range (have %u entries).\n", idx, entries->len);
             vox_config_clear(&cfg);
             vox_paths_clear(&paths);
             return 1;
@@ -568,7 +589,7 @@ static bool download_wake_asset(const char *url, const char *dest_path) {
     if (!g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH,
                       NULL, NULL, NULL, NULL, &status, NULL) || status != 0) {
         g_unlink(tmp);
-        fprintf(stderr, "volly: failed to download %s\n", url);
+        fprintf(stderr, "rosie: failed to download %s\n", url);
         return false;
     }
     if (g_rename(tmp, dest_path) != 0) {
@@ -602,7 +623,7 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
             puts("Wake-word listening: muted");
         }
     } else if (g_strcmp0(act, "setup") == 0) {
-        const char *model = (arg && *arg) ? arg : (cfg.wake_model ? cfg.wake_model : "hey_volly");
+        const char *model = (arg && *arg) ? arg : (cfg.wake_model ? cfg.wake_model : "hey_rosie");
         g_autofree char *dir = vox_wake_models_dir();
         g_mkdir_with_parents(dir, 0755);
 
@@ -616,7 +637,7 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
         bool ok = download_wake_asset(mel_url, mel_dst) &&
                   download_wake_asset(emb_url, emb_dst);
 
-        /* Check if the requested wake model is already bundled/installed (e.g. hey_volly.onnx) */
+        /* Check if the requested wake model is already bundled/installed (e.g. hey_rosie.onnx) */
         g_autofree char *exact_file = g_str_has_suffix(model, ".onnx")
             ? g_strdup(model)
             : g_strdup_printf("%s.onnx", model);
@@ -634,7 +655,7 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
         }
 
         if (ok) {
-            printf("\nDone! To enable Siri-style \"Hey Volly\" wake-word:\n");
+            printf("\nDone! To enable Siri-style \"Hey Rosie\" wake-word:\n");
             printf("  1. Ensure built with WAKE_BACKEND=openwakeword (needs onnxruntime-cpu)\n");
             printf("  2. Set [wake] enabled = true and model = \"%s\" in %s\n", model, cfg_file);
         }
@@ -646,11 +667,11 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
         bool ok = vox_wake_backend()->check_health(&cfg, detail, sizeof(detail));
         bool muted = g_file_test(paths.wake_muted, G_FILE_TEST_EXISTS);
         g_autofree char *dir = vox_wake_models_dir();
-        printf("Volly wake-word status\n");
+        printf("Rosie wake-word status\n");
         printf("  Backend    : %s\n", vox_wake_backend()->name);
         printf("  Config     : enabled=%s | model=%s | threshold=%.2f | cooldown=%dms\n",
                cfg.wake_enabled ? "true" : "false",
-               cfg.wake_model ? cfg.wake_model : "hey_volly",
+               cfg.wake_model ? cfg.wake_model : "hey_rosie",
                cfg.wake_threshold, cfg.wake_cooldown_ms);
         printf("  Auto-stop  : enabled=%s | silence=%dms | max_wait=%dms | on_toggle=%s\n",
                cfg.auto_stop_enabled ? "true" : "false",
@@ -660,7 +681,7 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
         printf("  Models dir : %s\n", dir);
         printf("  [%s] Health : %s\n", ok ? "OK" : "WARN", detail);
     } else {
-        fprintf(stderr, "Usage: volly wake [status|toggle|on|off|setup [hey_volly|hey_jarvis|hey_mycroft|alexa]]\n");
+        fprintf(stderr, "Usage: rosie wake [status|toggle|on|off|setup [hey_rosie|hey_jarvis|hey_mycroft|alexa]]\n");
         vox_config_clear(&cfg);
         vox_paths_clear(&paths);
         return 1;
@@ -682,7 +703,7 @@ int vox_cmd_doctor(const char *config_path) {
     g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_config_load(&cfg, cfg_file, NULL, NULL);
 
-    printf("Volly doctor (C17 native)\n");
+    printf("Rosie doctor (C17 native)\n");
     printf("===========================\n");
     printf("  Build backends : ASR=%s | LLM=%s | AUDIO=%s | PREVIEW=%s | WAKE=%s\n",
            vox_asr_backend()->name,
@@ -690,7 +711,8 @@ int vox_cmd_doctor(const char *config_path) {
            vox_audio_backend()->name,
            vox_preview_backend()->name,
            vox_wake_backend()->name);
-    printf("  Compositor     : %s\n", vox_compositor_name());
+    printf("  Compositor     : %s | Shortcuts: %s\n",
+           vox_compositor_name(), vox_compositor_shortcuts_backend());
     printf("  Config file    : %s (%s)\n", cfg_file,
            g_file_test(cfg_file, G_FILE_TEST_EXISTS) ? "loaded" : "using defaults");
     printf("  HUD layout     : position=%s | palette=%s | intensity=%.2f\n",
@@ -708,7 +730,7 @@ int vox_cmd_doctor(const char *config_path) {
            vox_cleanup_mode_name(cfg.cleanup_mode),
            cfg.app_aware ? "on" : "off",
            cfg.vocabulary.len,
-           volly_map_count(&cfg.snippets),
+           rosie_map_count(&cfg.snippets),
            cfg.commands_enabled ? "on" : "off");
     printf("  History        : ram=%d | disk=%s (%d)\n",
            cfg.history_ram_limit,
@@ -719,9 +741,9 @@ int vox_cmd_doctor(const char *config_path) {
            act_lang, vox_language_display_name(act_lang),
            cfg.primary_language, cfg.secondary_language);
 
-    VollyHwInfo hw;
-    volly_hw_probe(&hw);
-    VollyTierSpec tsp = volly_hw_tier_spec(hw.recommended_tier);
+    RosieHwInfo hw;
+    rosie_hw_probe(&hw);
+    RosieTierSpec tsp = rosie_hw_tier_spec(hw.recommended_tier);
     printf("  Hardware       : %s | VRAM=%.1f/%.1f GB | RAM=%.1f GB | %d threads -> Auto: %s\n",
            hw.gpu_name,
            (double)hw.vram_free_mb / 1024.0,
@@ -756,18 +778,18 @@ int vox_cmd_doctor(const char *config_path) {
            wlpaste ? wlpaste : "missing");
 
     char ip[64] = "127.0.0.1";
-    volly_net_local_ipv4(ip, sizeof(ip));
+    rosie_net_local_ipv4(ip, sizeof(ip));
     printf("  [%s] Server     : %s (wss://%s:%d, TLS 1.3=%s, Opus=%s)\n",
            cfg.server_enabled ? "ON" : "OFF",
            cfg.server_enabled ? "enabled" : "disabled",
            ip, cfg.server_port,
-           volly_tls_available() ? "mbedTLS" : "no",
-           volly_codec_has_opus() ? "yes" : "no");
+           rosie_tls_available() ? "mbedTLS" : "no",
+           rosie_codec_has_opus() ? "yes" : "no");
     printf("  [%s] Remote     : %s%s%s\n",
            cfg.remote_enabled ? "ON" : "OFF",
            cfg.remote_enabled ? "thin-client -> " : "local inference",
            (cfg.remote_enabled && cfg.remote_host && *cfg.remote_host) ? cfg.remote_host : "",
-           (cfg.remote_enabled && (!cfg.remote_host || !*cfg.remote_host)) ? "(not paired — run `volly pair connect <uri>`)" : "");
+           (cfg.remote_enabled && (!cfg.remote_host || !*cfg.remote_host)) ? "(not paired — run `rosie pair connect <uri>`)" : "");
 
     vox_config_clear(&cfg);
     vox_paths_clear(&paths);
@@ -783,7 +805,7 @@ int vox_cmd_init(const char *config_path) {
         printf("Config already exists: %s\n", cfg_file);
     } else {
         const char *starter =
-            "# volly configuration (~/.config/volly/config.toml)\n\n"
+            "# rosie configuration (~/.config/rosie/config.toml)\n\n"
             "[hud]\n"
             "# Positions: bottom-center | bottom-left | bottom-right | top-center | top-left | top-right | center\n"
             "position = \"bottom-center\"\n"
@@ -795,14 +817,14 @@ int vox_cmd_init(const char *config_path) {
             "auto_hide_secs = 4.0\n"
             "double_tap_ms = 420\n\n"
             "[llm]\n"
-            "url = \"" VOLLY_DEFAULT_LLM_URL "\"\n"
-            "model = \"" VOLLY_DEFAULT_LLM_MODEL "\"\n"
+            "url = \"" ROSIE_DEFAULT_LLM_URL "\"\n"
+            "model = \"" ROSIE_DEFAULT_LLM_MODEL "\"\n"
             "# Cleanup mode: \"faithful\" (strict copy-editor, never translates/paraphrases) | \"minimal\" | \"off\"\n"
             "cleanup_mode = \"faithful\"\n"
             "timeout_ms = 9000\n"
             "disable_thinking = true\n"
             "app_aware = true\n"
-            "vocabulary = [\"volly\", \"Voxtype\", \"Hyprland\", \"CachyOS\", \"Wayland\", \"Matugen\", \"Ollama\"]\n\n"
+            "vocabulary = [\"rosie\", \"Voxtype\", \"Hyprland\", \"CachyOS\", \"Wayland\", \"Matugen\", \"Ollama\"]\n\n"
             "[asr]\n"
             "# Built-in native Whisper ASR (used when ASR_BACKEND=builtin; shares VRAM with [preview])\n"
             "model = \"large-v3-turbo\"\n"
@@ -813,7 +835,7 @@ int vox_cmd_init(const char *config_path) {
             "[preview]\n"
             "# Real-time live words while speaking (set model = \"tiny\"/\"base\"/\"small\" or enabled = false on low-spec hardware)\n"
             "enabled = true\n"
-            "model = \"" VOLLY_DEFAULT_PREVIEW_MODEL "\"\n"
+            "model = \"" ROSIE_DEFAULT_PREVIEW_MODEL "\"\n"
             "interval_ms = 550\n"
             "use_gpu = true\n\n"
             "[themes]\n"
@@ -837,9 +859,9 @@ int vox_cmd_init(const char *config_path) {
             "disk_enabled = false\n"
             "disk_limit = 100\n\n"
             "[wake]\n"
-            "# Opt-in Siri-style local wake-word (requires WAKE_BACKEND=openwakeword + `volly wake setup`)\n"
+            "# Opt-in Siri-style local wake-word (requires WAKE_BACKEND=openwakeword + `rosie wake setup`)\n"
             "enabled = false\n"
-            "model = \"hey_volly\"\n"
+            "model = \"hey_rosie\"\n"
             "threshold = 0.60\n"
             "cooldown_ms = 2000\n"
             "auto_stop = true\n"
@@ -864,9 +886,9 @@ int vox_cmd_init(const char *config_path) {
     printf("\nDetected compositor : %s\n", vox_compositor_name());
     printf("Compiled backends   : ASR=%s | LLM=%s\n", vox_asr_backend()->name, vox_llm_backend()->name);
     printf("Next steps:\n");
-    printf("  1. Test visually    : volly preview\n");
-    printf("  2. Verify pipeline  : volly doctor\n");
-    printf("  3. Enable service   : systemctl --user enable --now volly.service\n");
+    printf("  1. Test visually    : rosie preview\n");
+    printf("  2. Verify pipeline  : rosie doctor\n");
+    printf("  3. Enable service   : systemctl --user enable --now rosie.service\n");
     return 0;
 }
 
@@ -877,27 +899,27 @@ int vox_cmd_pair(const char *config_path, const char *action, const char *arg) {
 
     if (action && g_ascii_strcasecmp(action, "connect") == 0) {
         if (!arg || !*arg) {
-            fprintf(stderr, "Usage: volly pair connect \"volly://<host>:<port>?t=<token>&fp=<pin>\"\n");
+            fprintf(stderr, "Usage: rosie pair connect \"rosie://<host>:<port>?t=<token>&fp=<pin>\"\n");
             vox_config_clear(&cfg);
             return 1;
         }
         char host[128] = "", tok[128] = "", pin[65] = "";
         int port = 7878;
-        if (!volly_remote_parse_pair_uri(arg, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin))) {
-            fprintf(stderr, "volly: invalid pairing URI. Expected volly://<host>:<port>?t=<token>&fp=<pin>\n");
+        if (!rosie_remote_parse_pair_uri(arg, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin))) {
+            fprintf(stderr, "rosie: invalid pairing URI. Expected rosie://<host>:<port>?t=<token>&fp=<pin>\n");
             vox_config_clear(&cfg);
             return 1;
         }
         char qbuf[256];
-        volly_config_write_key(cfg_file, "remote", "enabled", "true");
+        rosie_config_write_key(cfg_file, "remote", "enabled", "true");
         snprintf(qbuf, sizeof(qbuf), "\"%s\"", host);
-        volly_config_write_key(cfg_file, "remote", "host", qbuf);
+        rosie_config_write_key(cfg_file, "remote", "host", qbuf);
         snprintf(qbuf, sizeof(qbuf), "%d", port);
-        volly_config_write_key(cfg_file, "remote", "port", qbuf);
+        rosie_config_write_key(cfg_file, "remote", "port", qbuf);
         snprintf(qbuf, sizeof(qbuf), "\"%s\"", tok);
-        volly_config_write_key(cfg_file, "remote", "token", qbuf);
+        rosie_config_write_key(cfg_file, "remote", "token", qbuf);
         snprintf(qbuf, sizeof(qbuf), "\"%s\"", pin);
-        volly_config_write_key(cfg_file, "remote", "cert_pin", qbuf);
+        rosie_config_write_key(cfg_file, "remote", "cert_pin", qbuf);
 
         printf("Paired thin-client mode -> wss://%s:%d (SHA-256 pinned, 0 MB local VRAM)\n", host, port);
         printf("Config updated: %s\n", cfg_file);
@@ -907,61 +929,61 @@ int vox_cmd_pair(const char *config_path, const char *action, const char *arg) {
 
     if (action && g_ascii_strcasecmp(action, "rotate") == 0) {
         char new_tok[65] = "";
-        if (!volly_tls_generate_token(new_tok)) {
-            fprintf(stderr, "volly: failed to generate random token\n");
+        if (!rosie_tls_generate_token(new_tok)) {
+            fprintf(stderr, "rosie: failed to generate random token\n");
             vox_config_clear(&cfg);
             return 1;
         }
         char qbuf[80];
         snprintf(qbuf, sizeof(qbuf), "\"%s\"", new_tok);
-        volly_config_write_key(cfg_file, "server", "token", qbuf);
+        rosie_config_write_key(cfg_file, "server", "token", qbuf);
         printf("Rotated server auth token (hot-reloaded by daemon).\n");
         vox_config_clear(&cfg);
         return 0;
     }
 
     /* Default: display host pairing URI, SHA-256 cert fingerprint, and terminal QR code! */
-    char *cert_dir = volly_tls_default_cert_dir();
+    char *cert_dir = rosie_tls_default_cert_dir();
     char cert_path[512] = "", key_path[512] = "", fp[65] = "";
-    bool cert_ok = cert_dir && volly_tls_ensure_server_cert(cert_dir, cert_path, sizeof(cert_path),
+    bool cert_ok = cert_dir && rosie_tls_ensure_server_cert(cert_dir, cert_path, sizeof(cert_path),
                                                             key_path, sizeof(key_path), fp);
     free(cert_dir);
     if (!cert_ok) {
-        fprintf(stderr, "volly: mbedTLS certificate generation failed.\n");
+        fprintf(stderr, "rosie: mbedTLS certificate generation failed.\n");
         vox_config_clear(&cfg);
         return 1;
     }
 
     char tok[128] = "";
     if (cfg.server_token && *cfg.server_token) {
-        volly_strlcpy(tok, cfg.server_token, sizeof(tok));
-    } else if (volly_tls_generate_token(tok)) {
+        rosie_strlcpy(tok, cfg.server_token, sizeof(tok));
+    } else if (rosie_tls_generate_token(tok)) {
         char qbuf[160];
         snprintf(qbuf, sizeof(qbuf), "\"%s\"", tok);
-        volly_config_write_key(cfg_file, "server", "token", qbuf);
+        rosie_config_write_key(cfg_file, "server", "token", qbuf);
     }
     if (!cfg.server_enabled) {
-        volly_config_write_key(cfg_file, "server", "enabled", "true");
+        rosie_config_write_key(cfg_file, "server", "enabled", "true");
         printf("Enabled [server] in %s (hot-reloaded by running daemon).\n\n", cfg_file);
     }
 
     char ip[64] = "127.0.0.1";
-    volly_net_best_pair_host(cfg.server_public_host, true, ip, sizeof(ip));
+    rosie_net_best_pair_host(cfg.server_public_host, true, ip, sizeof(ip));
     int port = cfg.server_port > 0 ? cfg.server_port : 7878;
     char uri[512];
-    volly_remote_build_pair_uri(ip, port, tok, fp, uri, sizeof(uri));
+    rosie_remote_build_pair_uri(ip, port, tok, fp, uri, sizeof(uri));
 
-    printf("Volly TLS 1.3 Server Pairing\n");
+    printf("Rosie TLS 1.3 Server Pairing\n");
     printf("============================\n");
     printf("  Endpoint    : wss://%s:%d/v1\n", ip, port);
     printf("  SHA-256 Pin : %.16s:%.16s:%.16s:%.16s\n", fp, fp + 16, fp + 32, fp + 48);
     printf("  Pair URI    : %s\n\n", uri);
     printf("Connect another desktop (or paste in Quick Settings -> Network -> Connect Remote):\n");
-    printf("  volly pair connect \"%s\"\n\n", uri);
+    printf("  rosie pair connect \"%s\"\n\n", uri);
 
-    VollyQr qr;
-    if (volly_qr_encode_str(uri, &qr)) {
-        char *art = volly_qr_render_utf8(&qr, 2);
+    RosieQr qr;
+    if (rosie_qr_encode_str(uri, &qr)) {
+        char *art = rosie_qr_render_utf8(&qr, 2);
         if (art) {
             fputs(art, stdout);
             free(art);
@@ -979,22 +1001,22 @@ int vox_cmd_models(const char *config_path, const char *action) {
 
     if (action && g_ascii_strcasecmp(action, "remove") == 0) {
         uint64_t freed = 0;
-        int n = volly_hw_models_remove_local(&freed);
-        printf("Removed %d cached GGUF file(s) from Volly model directory (freed %.1f MiB).\n",
+        int n = rosie_hw_models_remove_local(&freed);
+        printf("Removed %d cached GGUF file(s) from Rosie model directory (freed %.1f MiB).\n",
                n, (double)freed / (1024.0 * 1024.0));
         vox_config_clear(&cfg);
         return 0;
     }
 
-    char *mdir = volly_hw_models_dir();
+    char *mdir = rosie_hw_models_dir();
     int count = 0;
-    uint64_t bytes = volly_hw_models_disk_bytes(&count);
-    printf("Volly Model Status\n");
+    uint64_t bytes = rosie_hw_models_disk_bytes(&count);
+    printf("Rosie Model Status\n");
     printf("==================\n");
     printf("  Active Mode  : %s\n", cfg.remote_enabled ? "Remote Server (0 MB local VRAM)" : (cfg.llm_model ? cfg.llm_model : "gemma4:e4b"));
     printf("  Models Dir   : %s\n", mdir ? mdir : "(unknown)");
     printf("  Cached GGUFs : %d file(s), %.2f GiB\n", count, (double)bytes / (1024.0 * 1024.0 * 1024.0));
-    printf("\nTip: run `volly models remove` to delete local GGUFs when using Remote Server mode.\n");
+    printf("\nTip: run `rosie models remove` to delete local GGUFs when using Remote Server mode.\n");
     free(mdir);
     vox_config_clear(&cfg);
     return 0;
@@ -1037,11 +1059,11 @@ int vox_cmd_vocab(const char *config_path, const char *action, const char *word)
 
     if (g_ascii_strcasecmp(act, "add") == 0) {
         if (!word || !*word) {
-            fprintf(stderr, "Usage: volly vocab add <word>\n");
+            fprintf(stderr, "Usage: rosie vocab add <word>\n");
             return 1;
         }
-        if (!volly_config_add_vocab(cfg_file, word)) {
-            fprintf(stderr, "volly: failed to save vocabulary to %s\n", cfg_file);
+        if (!rosie_config_add_vocab(cfg_file, word)) {
+            fprintf(stderr, "rosie: failed to save vocabulary to %s\n", cfg_file);
             return 1;
         }
         printf("Added \"%s\" to vocabulary (%s).\n", word, cfg_file);
@@ -1049,11 +1071,11 @@ int vox_cmd_vocab(const char *config_path, const char *action, const char *word)
     }
     if (g_ascii_strcasecmp(act, "rm") == 0 || g_ascii_strcasecmp(act, "remove") == 0) {
         if (!word || !*word) {
-            fprintf(stderr, "Usage: volly vocab rm <word>\n");
+            fprintf(stderr, "Usage: rosie vocab rm <word>\n");
             return 1;
         }
-        if (!volly_config_remove_vocab(cfg_file, word)) {
-            fprintf(stderr, "volly: \"%s\" not found in vocabulary.\n", word);
+        if (!rosie_config_remove_vocab(cfg_file, word)) {
+            fprintf(stderr, "rosie: \"%s\" not found in vocabulary.\n", word);
             return 1;
         }
         printf("Removed \"%s\" from vocabulary.\n", word);
@@ -1062,7 +1084,7 @@ int vox_cmd_vocab(const char *config_path, const char *action, const char *word)
 
     VoxConfig cfg = {0};
     vox_config_load(&cfg, cfg_file, NULL, NULL);
-    printf("Volly Vocabulary (%zu term%s):\n", cfg.vocabulary.len, cfg.vocabulary.len == 1 ? "" : "s");
+    printf("Rosie Vocabulary (%zu term%s):\n", cfg.vocabulary.len, cfg.vocabulary.len == 1 ? "" : "s");
     for (size_t i = 0; i < cfg.vocabulary.len; i++) {
         printf("  - %s\n", (const char *)cfg.vocabulary.items[i]);
     }
@@ -1076,11 +1098,11 @@ int vox_cmd_snippet(const char *config_path, const char *action, const char *tri
 
     if (g_ascii_strcasecmp(act, "add") == 0) {
         if (!trigger || !*trigger || !expansion) {
-            fprintf(stderr, "Usage: volly snippet add <trigger> <expansion>\n");
+            fprintf(stderr, "Usage: rosie snippet add <trigger> <expansion>\n");
             return 1;
         }
-        if (!volly_config_add_snippet(cfg_file, trigger, expansion)) {
-            fprintf(stderr, "volly: failed to save snippet to %s\n", cfg_file);
+        if (!rosie_config_add_snippet(cfg_file, trigger, expansion)) {
+            fprintf(stderr, "rosie: failed to save snippet to %s\n", cfg_file);
             return 1;
         }
         printf("Saved snippet \"%s\" -> \"%s\".\n", trigger, expansion);
@@ -1088,11 +1110,11 @@ int vox_cmd_snippet(const char *config_path, const char *action, const char *tri
     }
     if (g_ascii_strcasecmp(act, "rm") == 0 || g_ascii_strcasecmp(act, "remove") == 0) {
         if (!trigger || !*trigger) {
-            fprintf(stderr, "Usage: volly snippet rm <trigger>\n");
+            fprintf(stderr, "Usage: rosie snippet rm <trigger>\n");
             return 1;
         }
-        if (!volly_config_remove_snippet(cfg_file, trigger)) {
-            fprintf(stderr, "volly: snippet \"%s\" not found.\n", trigger);
+        if (!rosie_config_remove_snippet(cfg_file, trigger)) {
+            fprintf(stderr, "rosie: snippet \"%s\" not found.\n", trigger);
             return 1;
         }
         printf("Removed snippet \"%s\".\n", trigger);
@@ -1101,11 +1123,105 @@ int vox_cmd_snippet(const char *config_path, const char *action, const char *tri
 
     VoxConfig cfg = {0};
     vox_config_load(&cfg, cfg_file, NULL, NULL);
-    printf("Volly Snippets (%zu):\n", cfg.snippets.len);
+    printf("Rosie Snippets (%zu):\n", cfg.snippets.len);
     for (size_t i = 0; i < cfg.snippets.cap; i++) {
         if (cfg.snippets.slots[i].state != 1) continue;
         printf("  \"%s\" -> \"%s\"\n", cfg.snippets.slots[i].key, (const char *)cfg.snippets.slots[i].val);
     }
     vox_config_clear(&cfg);
     return 0;
+}
+
+int vox_cmd_meeting(const char *config_path, const char *action, const char *arg1, const char *arg2) {
+    g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
+    const char *act = (action && *action) ? action : "hub";
+
+    if (g_ascii_strcasecmp(act, "pick") == 0 || g_ascii_strcasecmp(act, "vault") == 0) {
+        VoxPaths paths = {0};
+        VoxConfig cfg  = {0};
+        vox_paths_init(&paths);
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        g_autoptr(GPtrArray) entries = vox_history_load(&paths, &cfg);
+        bool in_meetings = true;
+        int rc = 0;
+        for (;;) {
+            if (in_meetings) {
+                g_autofree char *copied = NULL;
+                VoxVaultResult res = vox_meeting_vault_open(&cfg, &copied);
+                if (res == VOX_VAULT_SWITCH_DICTATIONS && entries && entries->len > 0) {
+                    in_meetings = false;
+                    continue;
+                }
+                if (res == VOX_VAULT_COPIED && copied && *copied) {
+                    if (!vox_deliver_copy_wayland(copied)) rc = 1;
+                }
+                break;
+            } else {
+                bool ui_copy = false, go_meetings = false;
+                g_autofree char *picked = vox_picker_select_ex(&cfg, entries, &ui_copy, &go_meetings);
+                if (go_meetings) { in_meetings = true; continue; }
+                if (picked && *picked) {
+                    if (ui_copy) {
+                        if (!vox_deliver_copy_wayland(picked)) rc = 1;
+                    } else {
+                        g_usleep(120000);
+                        vox_compositor_set_submap("rosie_suppress");
+                        if (!vox_deliver_paste_wayland(picked, cfg.asr_restore_clipboard, false)) rc = 1;
+                        vox_compositor_reset_submap();
+                    }
+                }
+                break;
+            }
+        }
+        vox_config_clear(&cfg);
+        vox_paths_clear(&paths);
+        return rc;
+    }
+
+    if (g_ascii_strcasecmp(act, "list") == 0) {
+        VoxConfig cfg = {0};
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        char *vdir = rosie_meeting_vault_dir(&cfg);
+        RosieVec recs;
+        rosie_meeting_vault_list(vdir, &recs);
+        printf("Rosie Meeting Vault (%zu meeting%s in %s):\n", recs.len, recs.len == 1 ? "" : "s", vdir);
+        for (size_t i = 0; i < recs.len; i++) {
+            const RosieMeetingRecord *r = (const RosieMeetingRecord *)recs.items[i];
+            char dur[24];
+            rosie_meeting_fmt_time(r->duration_ms, dur, sizeof(dur));
+            printf("  %2zu. [%s · %s · %s] %s\n",
+                   i + 1, r->id, dur, r->template_name ? r->template_name : "general",
+                   r->title ? r->title : r->id);
+        }
+        rosie_vec_clear(&recs);
+        free(vdir);
+        vox_config_clear(&cfg);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "transcribe") == 0) {
+        if (!arg1 || !*arg1) {
+            /* No file argument -> open native GTK4 File Chooser via running daemon! */
+            VoxPaths p = {0};
+            vox_paths_init(&p);
+            bool ok = vox_write_atomic(p.meeting_cmd, "transcribe-pick");
+            vox_paths_clear(&p);
+            return ok ? 0 : 1;
+        }
+        VoxConfig cfg = {0};
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        int rc = vox_meeting_transcribe_file(&cfg, arg1, arg2);
+        vox_config_clear(&cfg);
+        return rc;
+    }
+
+    /* Live daemon control via atomic IPC (`$XDG_RUNTIME_DIR/voxtype/meeting.cmd`) */
+    VoxPaths p = {0};
+    vox_paths_init(&p);
+    g_autofree char *payload = (arg1 && *arg1)
+        ? g_strdup_printf("%s %s", act, arg1)
+        : g_strdup(act);
+    bool ok = vox_write_atomic(p.meeting_cmd, payload);
+    vox_paths_clear(&p);
+    return ok ? 0 : 1;
 }

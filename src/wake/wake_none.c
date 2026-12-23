@@ -5,7 +5,7 @@
 #include <stdio.h>
 
 char *vox_wake_models_dir(void) {
-    return g_build_filename(g_get_user_data_dir(), "volly", "wake", NULL);
+    return g_build_filename(g_get_user_data_dir(), "rosie", "wake", NULL);
 }
 
 static VoxWakeEngine *none_create(void) { return NULL; }

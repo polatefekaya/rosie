@@ -1,4 +1,4 @@
-/* Pure Cairo implementation of volly's flowing 3-color ambient glow and HUD visuals. */
+/* Pure Cairo implementation of rosie's flowing 3-color ambient glow and HUD visuals. */
 #include "render.h"
 
 #include <glib.h>
@@ -103,13 +103,13 @@ void vox_render_resolve_palette_for_lang(
     const char      *lang,
     VoxRgb           out[3]
 ) {
-    if (cfg && lang && *lang && volly_map_count(&cfg->lang_themes) > 0) {
-        char *lkey = volly_utf8_tolower(lang);
-        const char *tname = (const char *)volly_map_get(&cfg->lang_themes, lkey);
+    if (cfg && lang && *lang && rosie_map_count(&cfg->lang_themes) > 0) {
+        char *lkey = rosie_utf8_tolower(lang);
+        const char *tname = (const char *)rosie_map_get(&cfg->lang_themes, lkey);
         free(lkey);
         if (tname && *tname) {
             /* 1. User-defined reusable theme from [themes] */
-            const VoxNamedTheme *nt = (const VoxNamedTheme *)volly_map_get(&cfg->named_themes, tname);
+            const VoxNamedTheme *nt = (const VoxNamedTheme *)rosie_map_get(&cfg->named_themes, tname);
             if (nt && nt->count > 0) {
                 for (size_t i = 0; i < 3; i++) {
                     const char *hex = nt->colors[i < nt->count ? i : nt->count - 1];
@@ -211,7 +211,7 @@ static void paint_dark_scrim(
 
 void vox_render_ambient_glow(
     cairo_t            *cr,
-    const VollyFrame *f,
+    const RosieFrame *f,
     const VoxConfig    *cfg,
     const VoxTheme     *theme
 ) {

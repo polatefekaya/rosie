@@ -3,11 +3,11 @@
  * The active implementation is selected at compile time in build.conf (ASR_BACKEND).
  * Core HUD and CLI modules talk only to this small vtable.
  */
-#ifndef VOLLY_ASR_H
-#define VOLLY_ASR_H
+#ifndef ROSIE_ASR_H
+#define ROSIE_ASR_H
 
 #include "config.h"
-#include "core/volly_mascot.h"
+#include "core/rosie_mascot.h"
 #include "preview/preview.h"
 #include "state.h"
 
@@ -40,7 +40,7 @@ typedef struct {
                                 VoxAsrAudioLevelCb level_cb, void *level_userdata);
     void        (*daemon_reload)(void *handle, const VoxConfig *cfg);
     void        (*daemon_stop)(void *handle);
-    bool        (*daemon_get_mascot_audio)(void *handle, VollyMascotAudioFrame *out);
+    bool        (*daemon_get_mascot_audio)(void *handle, RosieMascotAudioFrame *out);
 } VoxAsrBackend;
 
 /* Provided by whichever src/asr/asr_<ASR_BACKEND>.c is compiled in. */
@@ -49,4 +49,4 @@ const VoxAsrBackend *vox_asr_backend(void);
 /* Parse a textual state string ("idle", "recording", "transcribing", "stopped"). */
 VoxAsrState vox_asr_parse_state(const char *s);
 
-#endif /* VOLLY_ASR_H */
+#endif /* ROSIE_ASR_H */

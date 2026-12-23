@@ -1,7 +1,7 @@
 {
   "scripts": {
     "voxtype-to-hud": {
-      "exec": "/home/YOUR_USER/.local/bin/volly notice",
+      "exec": "/home/YOUR_USER/.local/bin/rosie notice",
       "app-name": "(?i)voxtype"
     }
   },

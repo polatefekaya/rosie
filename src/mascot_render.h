@@ -1,4 +1,4 @@
-/* Pure Cairo architectural monoline renderer for Volly's parametric Wild Rose (zero GTK ownership).
+/* Pure Cairo architectural monoline renderer for Rosie's parametric Wild Rose (zero GTK ownership).
  *
  * Strictly zero AI slop:
  *   - No neon halos, no sparkles, no 3D glossy orbs, no rainbow gradients.
@@ -8,7 +8,7 @@
 #ifndef VOX_MASCOT_RENDER_H
 #define VOX_MASCOT_RENDER_H
 
-#include "core/volly_mascot.h"
+#include "core/rosie_mascot.h"
 #include "theme.h"
 
 #include <cairo.h>
@@ -23,7 +23,7 @@ void vox_render_mascot_rose(
     double                 cx,
     double                 cy,
     double                 radius,
-    const VollyMascotPose *pose,
+    const RosieMascotPose *pose,
     const VoxRgb          *accent_opt,
     bool                   use_accent
 );

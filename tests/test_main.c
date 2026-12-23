@@ -1,4 +1,4 @@
-/* volly — Native C17 Unit Test Suite (`make test`, built with ASan + UBSan).
+/* rosie — Native C17 Unit Test Suite (`make test`, built with ASan + UBSan).
  *
  * Tests core logic headlessly (no Wayland compositor or Ollama server required):
  *  - physics.c : spring convergence, critically damped zero-overshoot, reset
@@ -98,7 +98,7 @@ static bool test_theme_and_matugen(void) {
     ASSERT_TRUE(!vox_rgb_parse_hex("#123", &rgb));
     ASSERT_TRUE(!vox_rgb_parse_hex("zzzzzz", &rgb));
 
-    g_autofree char *tmp_dir = g_dir_make_tmp("volly-test-theme-XXXXXX", NULL);
+    g_autofree char *tmp_dir = g_dir_make_tmp("rosie-test-theme-XXXXXX", NULL);
     ASSERT_TRUE(tmp_dir != NULL);
     g_autofree char *conf = g_build_filename(tmp_dir, "colors.conf", NULL);
     const char *matugen =
@@ -123,7 +123,7 @@ static bool test_theme_and_matugen(void) {
 }
 
 static bool test_config_toml_and_snippets(void) {
-    g_autofree char *tmp_dir = g_dir_make_tmp("volly-test-cfg-XXXXXX", NULL);
+    g_autofree char *tmp_dir = g_dir_make_tmp("rosie-test-cfg-XXXXXX", NULL);
     ASSERT_TRUE(tmp_dir != NULL);
     g_autofree char *toml_path = g_build_filename(tmp_dir, "config.toml", NULL);
 
@@ -217,7 +217,7 @@ static bool test_config_toml_and_snippets(void) {
 }
 
 static bool test_state_atomic_and_history_rings(void) {
-    g_autofree char *tmp_dir = g_dir_make_tmp("volly-test-state-XXXXXX", NULL);
+    g_autofree char *tmp_dir = g_dir_make_tmp("rosie-test-state-XXXXXX", NULL);
     ASSERT_TRUE(tmp_dir != NULL);
 
     VoxPaths p = {0};
@@ -305,7 +305,7 @@ static bool test_caption_and_headless_render(void) {
     VoxTheme theme = {0};
     vox_theme_load(&theme, NULL);
 
-    VollyFrame frame = {
+    RosieFrame frame = {
         .width          = 900.0,
         .height         = 320.0,
         .pill_w         = 286.0,
@@ -368,7 +368,7 @@ static bool test_hallucination_guard(void) {
 }
 
 static bool test_voice_commands_and_wake_config(void) {
-    g_autofree char *tmp_dir = g_dir_make_tmp("volly-test-vcmd-XXXXXX", NULL);
+    g_autofree char *tmp_dir = g_dir_make_tmp("rosie-test-vcmd-XXXXXX", NULL);
     ASSERT_TRUE(tmp_dir != NULL);
     g_autofree char *toml_path = g_build_filename(tmp_dir, "config.toml", NULL);
 
@@ -378,7 +378,7 @@ static bool test_voice_commands_and_wake_config(void) {
         "secondary = \"tr\"\n"
         "[wake]\n"
         "enabled = true\n"
-        "model = \"hey_volly\"\n"
+        "model = \"hey_rosie\"\n"
         "threshold = 0.62\n"
         "auto_stop = true\n"
         "auto_stop_silence_ms = 2200\n"
@@ -391,7 +391,7 @@ static bool test_voice_commands_and_wake_config(void) {
     VoxConfig cfg = {0};
     vox_config_load(&cfg, toml_path, NULL, NULL);
     ASSERT_TRUE(cfg.wake_enabled);
-    ASSERT_STR_EQ(cfg.wake_model, "hey_volly");
+    ASSERT_STR_EQ(cfg.wake_model, "hey_rosie");
     ASSERT_NEAR(cfg.wake_threshold, 0.62, 0.001);
     ASSERT_TRUE(cfg.auto_stop_enabled);
     ASSERT_EQ_INT(cfg.auto_stop_silence_ms, 2200);
@@ -456,7 +456,7 @@ static bool test_voice_commands_and_wake_config(void) {
 }
 
 int main(void) {
-    printf("Volly C17 unit test suite\n");
+    printf("Rosie C17 unit test suite\n");
     printf("===========================\n");
     run_test("physics: overdamped spring convergence & reset",    test_physics_springs);
     run_test("theme: hex parser, Matugen load & borderless CSS", test_theme_and_matugen);

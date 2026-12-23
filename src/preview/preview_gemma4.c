@@ -1,9 +1,9 @@
 /* Real-time live kinetic caption preview powered by shared Gemma 4 Audio (PREVIEW_BACKEND=gemma4).
  *
- * Shares the EXACT SAME resident Gemma 4 model + audio mmproj (`volly_gemma_ctx`) as final ASR
+ * Shares the EXACT SAME resident Gemma 4 model + audio mmproj (`rosie_gemma_ctx`) as final ASR
  * and Voice Edit — ZERO Whisper dependency, ZERO extra VRAM!
  *
- * Uses Volly's battle-tested phrase-commit + strict LCP stability + vocal energy mapping:
+ * Uses Rosie's battle-tested phrase-commit + strict LCP stability + vocal energy mapping:
  *  - Separates IMMUTABLE `committed[]` words from the short active phrase (0.45s .. 9.0s).
  *  - Commits a phrase on a true breath pause (>= 750 ms below noise_gate_db) or 9s cap.
  *  - Maps each word proportionally across the active speech span for smooth expressive typography.
@@ -12,8 +12,8 @@
 #include "preview.h"
 
 #include "audio/audio.h"
-#include "core/volly_gemma_ctx.h"
-#include "core/volly_prompt.h"
+#include "core/rosie_gemma_ctx.h"
+#include "core/rosie_prompt.h"
 #include "hallucination.h"
 
 #include <glib.h>
@@ -240,15 +240,15 @@ static char *run_gemma_preview_phrase(VoxPreviewEngine *e, const float *pcm, siz
     double       secs    = (double)trim_n / (double)VOX_AUDIO_SAMPLE_RATE;
     int          max_tok = CLAMP((int)(secs * 8.0) + 12, 16, 72);
 
-    char *sys_prompt = volly_llm_build_audio_preview_prompt(&e->cfg_copy, e->language);
+    char *sys_prompt = rosie_llm_build_audio_preview_prompt(&e->cfg_copy, e->language);
     if (!sys_prompt) return NULL;
 
     atomic_bool cancel_flag = !atomic_load(&e->active);
-    /* Pass &e->active inverted? volly_gemma_generate_audio checks `is_preview` + g_preempt_preview
+    /* Pass &e->active inverted? rosie_gemma_generate_audio checks `is_preview` + g_preempt_preview
      * AND `cancel` (true = abort). Because `e->active` is true while running, we also hook
      * `g_preempt_preview` in gemma4_stop() so stop aborts within 1 token (~6 ms)!
      */
-    char *raw = volly_gemma_generate_audio(
+    char *raw = rosie_gemma_generate_audio(
         &e->cfg_copy,
         sys_prompt,
         NULL,
@@ -394,7 +394,7 @@ static void serialize_preview(
 
 static gpointer preview_worker_thread(gpointer arg) {
     VoxPreviewEngine *e = (VoxPreviewEngine *)arg;
-    if (!volly_gemma_preload(&e->cfg_copy, true)) return NULL;
+    if (!rosie_gemma_preload(&e->cfg_copy, true)) return NULL;
 
     g_autofree float *snapshot = g_new0(float, PHRASE_MAX_SAMPLES);
     g_autoptr(GPtrArray) committed     = g_ptr_array_new_with_free_func(styled_word_free);
@@ -521,7 +521,7 @@ static void gemma4_preview_stop(VoxPreviewEngine *e) {
     if (!atomic_exchange(&e->active, false)) return;
 
     /* Preempt any in-flight Gemma 4 preview decode on the very next token (~6 ms!). */
-    volly_gemma_set_preempt_preview(true);
+    rosie_gemma_set_preempt_preview(true);
 
     if (e->audio) {
         vox_audio_backend()->stop(e->audio);
@@ -536,7 +536,7 @@ static void gemma4_preview_stop(VoxPreviewEngine *e) {
         g_thread_join(e->worker);
         e->worker = NULL;
     }
-    volly_gemma_set_preempt_preview(false);
+    rosie_gemma_set_preempt_preview(false);
 }
 
 static void gemma4_preview_start_impl(
@@ -579,7 +579,7 @@ static void gemma4_preview_start_impl(
     e->last_inferred_speech_total = 0;
     g_mutex_unlock(&e->pcm_lock);
 
-    volly_gemma_set_preempt_preview(false);
+    rosie_gemma_set_preempt_preview(false);
     atomic_store(&e->active, true);
 
     if (!external_audio) {
@@ -590,7 +590,7 @@ static void gemma4_preview_start_impl(
         }
     }
 
-    e->worker = g_thread_new("volly-gemma-prev", preview_worker_thread, e);
+    e->worker = g_thread_new("rosie-gemma-prev", preview_worker_thread, e);
 }
 
 static void gemma4_preview_start(VoxPreviewEngine *e, const VoxConfig *cfg, const VoxPaths *paths) {
@@ -625,7 +625,7 @@ static bool gemma4_preview_check_health(const VoxConfig *cfg, char *detail_out, 
         snprintf(detail_out, detail_cap, "disabled in config.toml ([preview] enabled = false)");
         return true;
     }
-    return volly_gemma_audio_available(cfg, detail_out, detail_cap);
+    return rosie_gemma_audio_available(cfg, detail_out, detail_cap);
 }
 
 static const VoxPreviewBackend kGemma4PreviewBackend = {

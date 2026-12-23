@@ -10,7 +10,7 @@
 #include "win_audio.h"
 #include "win_gpu.h"
 
-#include "core/volly_base.h"
+#include "core/rosie_base.h"
 
 #include <audioclient.h>
 #include <ctype.h>
@@ -44,9 +44,9 @@ static const PROPERTYKEY kPKEY_Device_FriendlyName = {
     14
 };
 
-struct VollyWinAudio {
+struct RosieWinAudio {
     char            device_name[128];
-    VollyWinAudioCb cb;
+    RosieWinAudioCb cb;
     void           *userdata;
     HANDLE          thread;
     HANDLE          stop_event;
@@ -87,7 +87,7 @@ static bool get_device_friendly_name_utf8(IMMDevice *dev, char *out, size_t cap)
     return ok;
 }
 
-size_t volly_win_audio_list_devices(VollyWinMicInfo *out, size_t max_out) {
+size_t rosie_win_audio_list_devices(RosieWinMicInfo *out, size_t max_out) {
     if (!out || max_out == 0) return 0;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool com_inited = SUCCEEDED(hr);
@@ -131,7 +131,7 @@ static IMMDevice *open_preferred_capture_device(IMMDeviceEnumerator *enumerator,
                 if (SUCCEEDED(IMMDeviceCollection_Item(coll, i, &dev)) && dev) {
                     char fname[128] = {0};
                     if (get_device_friendly_name_utf8(dev, fname, sizeof(fname)) &&
-                        (volly_str_ieq(fname, want_name) || str_contains_ci(fname, want_name))) {
+                        (rosie_str_ieq(fname, want_name) || str_contains_ci(fname, want_name))) {
                         match = dev; /* transfer ownership */
                     } else {
                         IMMDevice_Release(dev);
@@ -161,7 +161,7 @@ static bool is_ieee_float_format(const WAVEFORMATEX *wf) {
 }
 
 static DWORD WINAPI wasapi_worker(LPVOID arg) {
-    VollyWinAudio *a = (VollyWinAudio *)arg;
+    RosieWinAudio *a = (RosieWinAudio *)arg;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool com_inited = SUCCEEDED(hr);
 
@@ -212,12 +212,12 @@ static DWORD WINAPI wasapi_worker(LPVOID arg) {
     const uint16_t n_ch      = mix_fmt->nChannels ? mix_fmt->nChannels : 1;
     const bool     use_float = is_ieee_float_format(mix_fmt);
     const uint16_t bits      = mix_fmt->wBitsPerSample;
-    const double   step      = (double)src_rate / (double)VOLLY_WIN_SAMPLE_RATE;
+    const double   step      = (double)src_rate / (double)ROSIE_WIN_SAMPLE_RATE;
 
     {
         char opened_name[128] = "Default";
         get_device_friendly_name_utf8(device, opened_name, sizeof(opened_name));
-        volly_win_log("audio: opened WASAPI '%s' (%u Hz, %u ch, %u-bit %s)",
+        rosie_win_log("audio: opened WASAPI '%s' (%u Hz, %u ch, %u-bit %s)",
                       opened_name, (unsigned)src_rate, (unsigned)n_ch, (unsigned)bits,
                       use_float ? "float" : "pcm");
     }
@@ -309,7 +309,7 @@ static DWORD WINAPI wasapi_worker(LPVOID arg) {
                     }
                 }
 
-                if (src_rate == VOLLY_WIN_SAMPLE_RATE) {
+                if (src_rate == ROSIE_WIN_SAMPLE_RATE) {
                     if (a->cb) a->cb(mono_buf, frames, a->userdata);
                 } else {
                     size_t max_out = (size_t)((double)frames / step) + 8;
@@ -321,7 +321,7 @@ static DWORD WINAPI wasapi_worker(LPVOID arg) {
                         /* Lightweight 3-tap anti-aliasing pre-filter before decimation (e.g. 48 kHz -> 16 kHz)
                          * prevents high-frequency USB mic hiss (> 8 kHz) from aliasing into ASR/wake bands.
                          */
-                        if (src_rate > VOLLY_WIN_SAMPLE_RATE && frames >= 3) {
+                        if (src_rate > ROSIE_WIN_SAMPLE_RATE && frames >= 3) {
                             float p0 = prev_s;
                             for (UINT32 i = 0; i + 1 < frames; i++) {
                                 float cur = mono_buf[i];
@@ -368,10 +368,10 @@ cleanup:
     return 0;
 }
 
-VollyWinAudio *volly_win_audio_start(const char *device_name, VollyWinAudioCb cb, void *userdata) {
-    VollyWinAudio *a = (VollyWinAudio *)calloc(1, sizeof(VollyWinAudio));
+RosieWinAudio *rosie_win_audio_start(const char *device_name, RosieWinAudioCb cb, void *userdata) {
+    RosieWinAudio *a = (RosieWinAudio *)calloc(1, sizeof(RosieWinAudio));
     if (!a) return NULL;
-    volly_strlcpy(a->device_name, device_name ? device_name : "", sizeof(a->device_name));
+    rosie_strlcpy(a->device_name, device_name ? device_name : "", sizeof(a->device_name));
     a->cb         = cb;
     a->userdata   = userdata;
     a->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -389,7 +389,7 @@ VollyWinAudio *volly_win_audio_start(const char *device_name, VollyWinAudioCb cb
     return a;
 }
 
-void volly_win_audio_stop(VollyWinAudio *aud) {
+void rosie_win_audio_stop(RosieWinAudio *aud) {
     if (!aud) return;
     atomic_store(&aud->running, false);
     if (aud->stop_event) SetEvent(aud->stop_event);

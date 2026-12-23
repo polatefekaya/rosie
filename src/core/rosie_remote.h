@@ -1,0 +1,149 @@
+/* Pure C17 Persistent TLS 1.3 Binary WebSocket Thin Client (Linux & Windows).
+ *
+ * Powers Rosie's symmetrical "Remote Server" mode (0 MB local VRAM!):
+ *  - Maintains one warm, cert-pinned TLS 1.3 WebSocket connection with automatic reconnect.
+ *  - Streams live 20 ms PCM16 or Opus binary frames with TCP_NODELAY = 1.
+ *  - Delivers live expressive PREVIEW, STAGE, streaming DELTA, FINAL (with instant "send it"!),
+ *    remote Language Toggle/Sync, and remote History Delta Sync identically to local inference.
+ */
+#ifndef ROSIE_CORE_REMOTE_H
+#define ROSIE_CORE_REMOTE_H
+
+#include "rosie_config.h"
+#include "rosie_vwp.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct RosieRemoteClient RosieRemoteClient;
+
+typedef struct {
+    char          host[128];
+    int           port;
+    char          token[128];
+    char          cert_pin[65];   /* 64-char SHA-256 hex cert pin (fails closed on mismatch!) */
+    char          device_name[64];
+    RosieNetCodec codec_pref;     /* AUTO | PCM16 | OPUS */
+} RosieRemoteParams;
+
+typedef struct {
+    void (*on_state)(bool connected, const VwpHelloMsg *hello, double rtt_ms,
+                     const char *err_msg, void *userdata);
+    void (*on_preview)(const VwpPreviewMsg *preview, void *userdata);
+    void (*on_stage)(const VwpStageMsg *stage, void *userdata);
+    void (*on_delta)(const char *partial_text, void *userdata);
+    void (*on_final)(const VwpFinalMsg *final_msg, void *userdata);
+    void (*on_lang_sync)(const char *lang, void *userdata);
+    void (*on_history)(const VwpHistDataMsg *hist, void *userdata);
+    void (*on_error)(uint16_t code, const char *message, void *userdata);
+    void *userdata;
+} RosieRemoteCallbacks;
+
+typedef struct {
+    RosieCleanupMode cleanup_mode;
+    bool             preview_enabled;
+    bool             commands_enabled;
+    bool             trailing_space;
+    bool             trailing_send;
+    bool             submit_armed;
+    const char      *lang;
+    const char      *app_profile;
+    const char      *edit_selection; /* non-NULL activates Remote Voice Edit */
+} RosieRemoteSessionOpts;
+
+typedef struct {
+    bool       connected;
+    bool       authenticated;
+    double     rtt_ms;
+    VwpCodecId negotiated_codec;
+    char       tls_version[32];
+    char       server_model[64];
+    char       server_lang[16];
+    char       last_error[128];
+} RosieRemoteStatus;
+
+/* Create and start background persistent connection manager. */
+RosieRemoteClient *rosie_remote_create(
+    const RosieRemoteParams    *params,
+    const RosieRemoteCallbacks *callbacks
+);
+
+/* Cleanly disconnect, stop thread, and free client. */
+void rosie_remote_destroy(RosieRemoteClient *cli);
+
+/* Block up to `timeout_ms` until authenticated (handy for tests & startup checks). */
+bool rosie_remote_wait_ready(RosieRemoteClient *cli, int timeout_ms);
+
+/* Start a remote dictation or Voice Edit session. Returns session seq (>0), or 0 if offline. */
+uint32_t rosie_remote_start_session(RosieRemoteClient *cli, const RosieRemoteSessionOpts *opts);
+
+/* Feed 16 kHz mono float PCM from mic (chunked internally into exact 20 ms = 320-sample frames). */
+bool rosie_remote_feed_pcm(RosieRemoteClient *cli, const float *pcm_16k, size_t n_samples);
+
+/* Flush trailing audio & end session (triggers server transcription + cleanup + FINAL). */
+bool rosie_remote_stop_session(RosieRemoteClient *cli, bool submit_armed, bool is_paused);
+
+/* Abort active session immediately. */
+bool rosie_remote_cancel_session(RosieRemoteClient *cli);
+
+/* Toggle or set language on the remote server (receives VWP_MSG_LANG SYNC back). */
+bool rosie_remote_lang_op(RosieRemoteClient *cli, VwpLangOp op, const char *lang);
+
+/* Request server dictation history delta (`ts > since_ts`, up to `limit`). */
+bool rosie_remote_request_history(RosieRemoteClient *cli, int64_t since_ts, uint16_t limit);
+
+/* Send immediate RTT probe (result updates status.rtt_ms). */
+bool rosie_remote_ping(RosieRemoteClient *cli);
+
+/* Snapshot current connection status, RTT, TLS version, and server info. */
+void rosie_remote_get_status(const RosieRemoteClient *cli, RosieRemoteStatus *out);
+
+/* Format a canonical `rosie://host:port?t=<token>&fp=<pin>` pairing URI. */
+bool rosie_remote_build_pair_uri(
+    const char *host,
+    int         port,
+    const char *token,
+    const char *pin,
+    char       *uri_out,
+    size_t      uri_cap
+);
+
+/* Parse a `rosie://host:port?t=<token>&fp=<pin>` pairing URI into params. */
+bool rosie_remote_parse_pair_uri(
+    const char *uri,
+    char       *host_out,
+    size_t      host_cap,
+    int        *port_out,
+    char       *token_out,
+    size_t      token_cap,
+    char       *pin_out,
+    size_t      pin_cap
+);
+
+typedef struct {
+    bool       ok;
+    double     rtt_ms;
+    VwpCodecId negotiated_codec;
+    char       tls_version[32];
+    char       server_model[64];
+    char       server_lang[16];
+    char       error[128];
+} RosieRemoteProbeResult;
+
+/* Fast synchronous one-shot TLS 1.3 + cert-pin + AUTH + PING probe (used by Quick Settings UI & tests). */
+bool rosie_remote_probe(
+    const RosieRemoteParams *params,
+    int                      timeout_ms,
+    RosieRemoteProbeResult  *out
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ROSIE_CORE_REMOTE_H */

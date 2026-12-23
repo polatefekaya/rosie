@@ -1,9 +1,9 @@
 /* Linux runtime state directory paths delegating atomic I/O & JSONL history to pure-C17 core. */
 #include "state.h"
 
-#include "core/volly_base.h"
-#include "core/volly_history.h"
-#include "core/volly_voice_cmd.h"
+#include "core/rosie_base.h"
+#include "core/rosie_history.h"
+#include "core/rosie_voice_cmd.h"
 
 #include <glib/gstdio.h>
 #include <stdlib.h>
@@ -12,9 +12,13 @@
 void vox_paths_init(VoxPaths *p) {
     const char *runtime = g_get_user_runtime_dir();
     const char *data    = g_get_user_data_dir();
+#ifdef ROSIE_ASR_VOXTYPE
     p->dir               = g_build_filename(runtime, "voxtype", NULL);
+#else
+    p->dir               = g_build_filename(runtime, "rosie", NULL);
+#endif
     p->state_file        = g_build_filename(p->dir, "state", NULL);
-    p->ctl_sock          = g_build_filename(p->dir, "volly-ctl.sock", NULL);
+    p->ctl_sock          = g_build_filename(p->dir, "rosie-ctl.sock", NULL);
     p->audio_sock        = g_build_filename(p->dir, "audio.sock", NULL);
     p->last_text         = g_build_filename(p->dir, "last_text", NULL);
     p->last_notice       = g_build_filename(p->dir, "last_notice.json", NULL);
@@ -22,7 +26,7 @@ void vox_paths_init(VoxPaths *p) {
     p->pause_buffer      = g_build_filename(p->dir, "pause_buffer.txt", NULL);
     p->tap_timestamp     = g_build_filename(p->dir, "rctrl_tap_ms", NULL);
     p->history_file      = g_build_filename(p->dir, "history.jsonl", NULL);
-    p->disk_history_file = g_build_filename(data, "volly", "history.jsonl", NULL);
+    p->disk_history_file = g_build_filename(data, "rosie", "history.jsonl", NULL);
     p->edit_selection    = g_build_filename(p->dir, "edit_selection.txt", NULL);
     p->translate_mode    = g_build_filename(p->dir, "translate_mode", NULL);
     p->live_preview      = g_build_filename(p->dir, "live_preview.txt", NULL);
@@ -34,6 +38,7 @@ void vox_paths_init(VoxPaths *p) {
     p->ptt_release       = g_build_filename(p->dir, "ptt_release_us", NULL);
     p->wake_session      = g_build_filename(p->dir, "wake_session", NULL);
     p->wake_muted        = g_build_filename(p->dir, "wake_muted", NULL);
+    p->meeting_cmd       = g_build_filename(p->dir, "meeting.cmd", NULL);
 
     g_mkdir_with_parents(p->dir, 0700);
 }
@@ -62,17 +67,18 @@ void vox_paths_clear(VoxPaths *p) {
     g_clear_pointer(&p->ptt_release, g_free);
     g_clear_pointer(&p->wake_session, g_free);
     g_clear_pointer(&p->wake_muted, g_free);
+    g_clear_pointer(&p->meeting_cmd, g_free);
 }
 
 bool vox_write_atomic(const char *path, const char *data) {
     if (!path || !data) return false;
-    return volly_fs_write_atomic(path, data, strlen(data));
+    return rosie_fs_write_atomic(path, data, strlen(data));
 }
 
 char *vox_read_trimmed(const char *path) {
-    char *raw = volly_fs_read_file(path, NULL);
+    char *raw = rosie_fs_read_file(path, NULL);
     if (!raw) return NULL;
-    volly_str_trim_inplace(raw);
+    rosie_str_trim_inplace(raw);
     if (*raw == '\0') {
         free(raw);
         return NULL;
@@ -81,24 +87,24 @@ char *vox_read_trimmed(const char *path) {
 }
 
 int64_t vox_file_mtime_us(const char *path) {
-    return volly_fs_mtime_us(path);
+    return rosie_fs_mtime_us(path);
 }
 
 bool vox_is_paused(const VoxPaths *p) {
-    return p && p->paused_flag && volly_fs_exists(p->paused_flag);
+    return p && p->paused_flag && rosie_fs_exists(p->paused_flag);
 }
 
 bool vox_append_pause_buffer(const VoxPaths *p, const char *segment) {
     if (!p || !segment) return false;
-    char *trimmed = volly_strdup(segment);
+    char *trimmed = rosie_strdup(segment);
     if (!trimmed) return false;
-    volly_str_trim_inplace(trimmed);
+    rosie_str_trim_inplace(trimmed);
     if (*trimmed == '\0') {
         free(trimmed);
         return true;
     }
     char *existing = vox_read_trimmed(p->pause_buffer);
-    char *joined   = existing ? volly_asprintf("%s %s", existing, trimmed) : volly_strdup(trimmed);
+    char *joined   = existing ? rosie_asprintf("%s %s", existing, trimmed) : rosie_strdup(trimmed);
     free(existing);
     free(trimmed);
     bool ok = vox_write_atomic(p->pause_buffer, joined);
@@ -112,17 +118,17 @@ char *vox_active_language(const VoxPaths *p, const VoxConfig *cfg) {
         if (cur) return cur;
     }
     if (cfg && cfg->primary_language && *cfg->primary_language) {
-        return volly_strdup(cfg->primary_language);
+        return rosie_strdup(cfg->primary_language);
     }
-    return volly_strdup("en");
+    return rosie_strdup("en");
 }
 
 const char *vox_language_display_name(const char *code) {
-    return volly_language_display_name(code);
+    return rosie_language_display_name(code);
 }
 
 void vox_history_entry_free(gpointer ptr) {
-    volly_history_entry_free(ptr);
+    rosie_history_entry_free(ptr);
 }
 
 void vox_history_append(
@@ -132,17 +138,17 @@ void vox_history_append(
     const char      *app_profile
 ) {
     if (!p) return;
-    volly_history_append(p->history_file, p->disk_history_file, cfg, text, app_profile);
+    rosie_history_append(p->history_file, p->disk_history_file, cfg, text, app_profile);
 }
 
 GPtrArray *vox_history_load(const VoxPaths *p, const VoxConfig *cfg) {
     GPtrArray *arr = g_ptr_array_new_with_free_func(vox_history_entry_free);
     if (!p) return arr;
 
-    VollyVec vec;
-    volly_history_load(p->history_file, p->disk_history_file, cfg, &vec);
+    RosieVec vec;
+    rosie_history_load(p->history_file, p->disk_history_file, cfg, &vec);
     for (size_t i = 0; i < vec.len; i++) {
-        VollyHistoryEntry *src = (VollyHistoryEntry *)vec.items[i];
+        RosieHistoryEntry *src = (RosieHistoryEntry *)vec.items[i];
         VoxHistoryEntry *dst   = (VoxHistoryEntry *)calloc(1, sizeof(VoxHistoryEntry));
         if (dst) {
             dst->ts      = src->ts;
@@ -153,11 +159,11 @@ GPtrArray *vox_history_load(const VoxPaths *p, const VoxConfig *cfg) {
             g_ptr_array_add(arr, dst);
         }
     }
-    volly_vec_clear(&vec);
+    rosie_vec_clear(&vec);
     return arr;
 }
 
 void vox_history_clear(const VoxPaths *p, bool include_disk) {
     if (!p) return;
-    volly_history_clear(p->history_file, p->disk_history_file, include_disk);
+    rosie_history_clear(p->history_file, p->disk_history_file, include_disk);
 }

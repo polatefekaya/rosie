@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.volly.android"
+    namespace = "dev.rosie.android"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.volly.android"
+        applicationId = "dev.rosie.android"
         minSdk = 29
         targetSdk = 35
         versionCode = 1
@@ -41,7 +41,7 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.all {
-            it.systemProperty("volly.test.server.bin", System.getProperty("volly.test.server.bin") ?: "")
+            it.systemProperty("rosie.test.server.bin", System.getProperty("rosie.test.server.bin") ?: "")
             it.testLogging {
                 events("passed", "skipped", "failed")
                 showStandardStreams = true

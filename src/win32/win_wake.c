@@ -1,5 +1,5 @@
-/* Native Windows openWakeWord ("Hey Volly") Voice Activation Engine in strict C17.
- * Dynamically loads `onnxruntime.dll` via LoadLibraryW so volly.exe runs cleanly even if
+/* Native Windows openWakeWord ("Hey Rosie") Voice Activation Engine in strict C17.
+ * Dynamically loads `onnxruntime.dll` via LoadLibraryW so rosie.exe runs cleanly even if
  * ONNX Runtime or wake models are omitted, and uses WASAPI 16 kHz mono capture when enabled.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -7,9 +7,9 @@
 #include "win_wake.h"
 #include "win_audio.h"
 #include "win_gpu.h"
-#include "core/volly_base.h"
-#ifdef VOLLY_HAS_MTMD
-  #include "core/volly_gemma_ctx.h"
+#include "core/rosie_base.h"
+#ifdef ROSIE_HAS_MTMD
+  #include "core/rosie_gemma_ctx.h"
 #endif
 
 #include <stdatomic.h>
@@ -20,12 +20,12 @@
 
 #if defined(__has_include)
   #if __has_include(<onnxruntime_c_api.h>)
-    #define VOLLY_WIN_HAS_ORT 1
+    #define ROSIE_WIN_HAS_ORT 1
     #include <onnxruntime_c_api.h>
   #endif
 #endif
 
-#ifdef VOLLY_WIN_HAS_ORT
+#ifdef ROSIE_WIN_HAS_ORT
 
 #define OWW_FRAME_SAMPLES 1280 /* 80 ms @ 16 kHz */
 #define OWW_MEL_BINS      32
@@ -39,7 +39,7 @@
 
 typedef const OrtApiBase *(ORT_API_CALL *OrtGetApiBaseFn)(void);
 
-struct VollyWinWake {
+struct RosieWinWake {
     HMODULE                ort_dll;
     const OrtApi          *ort;
     OrtEnv                *env;
@@ -55,7 +55,7 @@ struct VollyWinWake {
     char                  *wake_out;
     char                   loaded_model[128];
 
-    VollyWinAudio         *audio;
+    RosieWinAudio         *audio;
     HANDLE                 worker;
     CRITICAL_SECTION       lock;
     CONDITION_VARIABLE     cond;
@@ -75,13 +75,13 @@ struct VollyWinWake {
     float                  emb_buf[OWW_EMB_WINDOW * OWW_EMB_DIM];
     size_t                 emb_frames;
 
-    const VollyConfig     *cfg_ref;
+    const RosieConfig     *cfg_ref;
     double                 threshold;
     int                    cooldown_ms;
     int                    hit_streak;
     int64_t                last_trigger_us;
     int64_t                last_reject_us;
-    VollyWinWakeTriggerFn  on_trigger;
+    RosieWinWakeTriggerFn  on_trigger;
     void                  *userdata;
 };
 
@@ -106,14 +106,14 @@ static void get_exe_dir_w(wchar_t *out, size_t cap) {
 static bool find_wake_file_w(const wchar_t *filename, wchar_t *out, size_t cap) {
     wchar_t base[MAX_PATH];
 
-    /* 1. %LOCALAPPDATA%\volly\models\wake\<file> */
+    /* 1. %LOCALAPPDATA%\rosie\models\wake\<file> */
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     if (n > 0 && n < MAX_PATH - 48) {
-        swprintf(out, cap, L"%ls\\volly\\models\\wake\\%ls", base, filename);
+        swprintf(out, cap, L"%ls\\rosie\\models\\wake\\%ls", base, filename);
         if (file_exists_w(out)) return true;
 
-        /* 2. %LOCALAPPDATA%\volly\wake\<file> */
-        swprintf(out, cap, L"%ls\\volly\\wake\\%ls", base, filename);
+        /* 2. %LOCALAPPDATA%\rosie\wake\<file> */
+        swprintf(out, cap, L"%ls\\rosie\\wake\\%ls", base, filename);
         if (file_exists_w(out)) return true;
     }
 
@@ -129,7 +129,7 @@ static bool find_wake_file_w(const wchar_t *filename, wchar_t *out, size_t cap) 
 }
 
 static bool resolve_wake_model_w(const char *spec, wchar_t *out, size_t cap) {
-    if (!spec || !*spec) spec = "hey_volly";
+    if (!spec || !*spec) spec = "hey_rosie";
     wchar_t wspec[260];
     int n = MultiByteToWideChar(CP_UTF8, 0, spec, -1, wspec, 260);
     if (n <= 0) return false;
@@ -163,7 +163,7 @@ static char *session_io_name(const OrtApi *ort, OrtSession *sess, bool is_input)
         ? ort->SessionGetInputName(sess, 0, alloc, &raw)
         : ort->SessionGetOutputName(sess, 0, alloc, &raw);
     if (st) { ort->ReleaseStatus(st); return NULL; }
-    char *copy = volly_strdup(raw);
+    char *copy = rosie_strdup(raw);
     ort_release_if_err(ort, ort->AllocatorFree(alloc, raw));
     return copy;
 }
@@ -181,14 +181,14 @@ static OrtSession *load_ort_session_w(const OrtApi *ort, OrtEnv *env, const wcha
     st = ort->CreateSession(env, path, opts, &sess);
     ort->ReleaseSessionOptions(opts);
     if (st) {
-        volly_win_log("wake: CreateSession failed (%s)", ort->GetErrorMessage(st));
+        rosie_win_log("wake: CreateSession failed (%s)", ort->GetErrorMessage(st));
         ort->ReleaseStatus(st);
         return NULL;
     }
     return sess;
 }
 
-static void release_models(VollyWinWake *w) {
+static void release_models(RosieWinWake *w) {
     if (!w || !w->ort) return;
     if (w->mel_sess)  { w->ort->ReleaseSession(w->mel_sess);  w->mel_sess  = NULL; }
     if (w->emb_sess)  { w->ort->ReleaseSession(w->emb_sess);  w->emb_sess  = NULL; }
@@ -202,8 +202,8 @@ static void release_models(VollyWinWake *w) {
     w->loaded_model[0] = '\0';
 }
 
-static bool ensure_models_loaded(VollyWinWake *w, const VollyConfig *cfg) {
-    const char *spec = (cfg && cfg->wake_model && *cfg->wake_model) ? cfg->wake_model : "hey_volly";
+static bool ensure_models_loaded(RosieWinWake *w, const RosieConfig *cfg) {
+    const char *spec = (cfg && cfg->wake_model && *cfg->wake_model) ? cfg->wake_model : "hey_rosie";
     if (w->mel_sess && w->emb_sess && w->wake_sess && strcmp(w->loaded_model, spec) == 0) {
         return true;
     }
@@ -213,7 +213,7 @@ static bool ensure_models_loaded(VollyWinWake *w, const VollyConfig *cfg) {
     if (!find_wake_file_w(L"melspectrogram.onnx", mel_path, MAX_PATH) ||
         !find_wake_file_w(L"embedding_model.onnx", emb_path, MAX_PATH) ||
         !resolve_wake_model_w(spec, wake_path, MAX_PATH)) {
-        volly_win_log("wake: ONNX wake models missing for '%s' (expected melspectrogram.onnx, embedding_model.onnx, %s.onnx)", spec, spec);
+        rosie_win_log("wake: ONNX wake models missing for '%s' (expected melspectrogram.onnx, embedding_model.onnx, %s.onnx)", spec, spec);
         return false;
     }
 
@@ -236,12 +236,12 @@ static bool ensure_models_loaded(VollyWinWake *w, const VollyConfig *cfg) {
         return false;
     }
 
-    volly_strlcpy(w->loaded_model, spec, sizeof(w->loaded_model));
-    volly_win_log("wake: loaded ONNX openWakeWord models for '%s'", spec);
+    rosie_strlcpy(w->loaded_model, spec, sizeof(w->loaded_model));
+    rosie_win_log("wake: loaded ONNX openWakeWord models for '%s'", spec);
     return true;
 }
 
-static bool run_stage_mel(VollyWinWake *w, const float frame[OWW_FRAME_SAMPLES]) {
+static bool run_stage_mel(RosieWinWake *w, const float frame[OWW_FRAME_SAMPLES]) {
     float scaled[OWW_FRAME_SAMPLES];
     for (size_t i = 0; i < OWW_FRAME_SAMPLES; i++) scaled[i] = frame[i] * 32768.0f;
 
@@ -299,7 +299,7 @@ static bool run_stage_mel(VollyWinWake *w, const float frame[OWW_FRAME_SAMPLES])
     return true;
 }
 
-static bool run_stage_embedding(VollyWinWake *w) {
+static bool run_stage_embedding(RosieWinWake *w) {
     if (w->mel_frames < OWW_MEL_WINDOW) return false;
     float *win = w->mel_buf + (w->mel_frames - OWW_MEL_WINDOW) * OWW_MEL_BINS;
     int64_t dims[4] = { 1, OWW_MEL_WINDOW, OWW_MEL_BINS, 1 };
@@ -336,7 +336,7 @@ static bool run_stage_embedding(VollyWinWake *w) {
     return true;
 }
 
-static float run_stage_wake(VollyWinWake *w) {
+static float run_stage_wake(RosieWinWake *w) {
     if (w->emb_frames < OWW_EMB_WINDOW) return 0.0f;
     int64_t dims[3] = { 1, OWW_EMB_WINDOW, OWW_EMB_DIM };
     OrtValue *in_val = NULL;
@@ -363,7 +363,7 @@ static float run_stage_wake(VollyWinWake *w) {
 }
 
 static void on_wake_pcm(const float *samples, size_t count, void *userdata) {
-    VollyWinWake *w = (VollyWinWake *)userdata;
+    RosieWinWake *w = (RosieWinWake *)userdata;
     if (!w || !atomic_load(&w->active) || !samples || count == 0) return;
 
     EnterCriticalSection(&w->lock);
@@ -385,7 +385,7 @@ static void on_wake_pcm(const float *samples, size_t count, void *userdata) {
     LeaveCriticalSection(&w->lock);
 }
 
-static size_t copy_win_hist_locked(const VollyWinWake *w, float *dst) {
+static size_t copy_win_hist_locked(const RosieWinWake *w, float *dst) {
     size_t n = w->hist_filled;
     if (n == 0) return 0;
     size_t start = (w->hist_head + OWW_HIST_SAMPLES - n) % OWW_HIST_SAMPLES;
@@ -396,7 +396,7 @@ static size_t copy_win_hist_locked(const VollyWinWake *w, float *dst) {
 }
 
 static DWORD WINAPI wake_worker_proc(LPVOID arg) {
-    VollyWinWake *w = (VollyWinWake *)arg;
+    RosieWinWake *w = (RosieWinWake *)arg;
     float frame[OWW_FRAME_SAMPLES];
     float *snap_2s = (float *)calloc(OWW_HIST_SAMPLES, sizeof(float));
 
@@ -429,12 +429,12 @@ static DWORD WINAPI wake_worker_proc(LPVOID arg) {
             }
             if (w->hit_streak < 2 && score < 0.90f) continue;
 
-            int64_t now = volly_time_monotonic_us();
+            int64_t now = rosie_time_monotonic_us();
             if (now - w->last_trigger_us < (int64_t)w->cooldown_ms * 1000LL) continue;
             if (now - w->last_reject_us  < 900000LL) continue;
 
             bool confirmed = true;
-#ifdef VOLLY_HAS_MTMD
+#ifdef ROSIE_HAS_MTMD
             if (snap_2s && w->cfg_ref && w->cfg_ref->wake_verify_audio) {
                 EnterCriticalSection(&w->lock);
                 size_t snap_n = copy_win_hist_locked(w, snap_2s);
@@ -442,20 +442,20 @@ static DWORD WINAPI wake_worker_proc(LPVOID arg) {
                 if (snap_n >= 4800) {
                     char heard[128] = {0};
                     double v_ms = 0.0;
-                    VollyWakeVerifyResult vr = volly_gemma_verify_wake_audio(
+                    RosieWakeVerifyResult vr = rosie_gemma_verify_wake_audio(
                         w->cfg_ref, w->loaded_model, snap_2s, snap_n, heard, sizeof(heard), &v_ms
                     );
-                    if (vr == VOLLY_WAKE_VERIFY_REJECTED) {
-                        volly_win_log("wake: REJECTED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)",
+                    if (vr == ROSIE_WAKE_VERIFY_REJECTED) {
+                        rosie_win_log("wake: REJECTED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)",
                                       (double)score, heard, v_ms);
-                        w->last_reject_us = volly_time_monotonic_us();
+                        w->last_reject_us = rosie_time_monotonic_us();
                         w->hit_streak     = 0;
                         w->mel_frames     = 0;
                         w->mel_since_emb  = 0;
                         w->emb_frames     = 0;
                         confirmed         = false;
-                    } else if (vr == VOLLY_WAKE_VERIFY_CONFIRMED) {
-                        volly_win_log("wake: CONFIRMED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)",
+                    } else if (vr == ROSIE_WAKE_VERIFY_CONFIRMED) {
+                        rosie_win_log("wake: CONFIRMED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)",
                                       (double)score, heard, v_ms);
                     } else {
                         double strict_thr = (w->threshold + 0.14 > 0.78) ? (w->threshold + 0.14) : 0.78;
@@ -468,12 +468,12 @@ static DWORD WINAPI wake_worker_proc(LPVOID arg) {
 #endif
             if (!confirmed) break;
 
-            w->last_trigger_us = volly_time_monotonic_us();
+            w->last_trigger_us = rosie_time_monotonic_us();
             w->hit_streak      = 0;
             w->mel_frames      = 0;
             w->mel_since_emb   = 0;
             w->emb_frames      = 0;
-            volly_win_log("wake: TRIGGERED score=%.3f (threshold=%.2f)", (double)score, w->threshold);
+            rosie_win_log("wake: TRIGGERED score=%.3f (threshold=%.2f)", (double)score, w->threshold);
             if (w->on_trigger) w->on_trigger(score, w->userdata);
             break;
         }
@@ -482,7 +482,7 @@ static DWORD WINAPI wake_worker_proc(LPVOID arg) {
     return 0;
 }
 
-VollyWinWake *volly_win_wake_create(void) {
+RosieWinWake *rosie_win_wake_create(void) {
     HMODULE dll = LoadLibraryW(L"onnxruntime.dll");
     if (!dll) {
         wchar_t dir[MAX_PATH], full[MAX_PATH];
@@ -493,7 +493,7 @@ VollyWinWake *volly_win_wake_create(void) {
         }
     }
     if (!dll) {
-        volly_win_log("wake: onnxruntime.dll not found — voice activation disabled");
+        rosie_win_log("wake: onnxruntime.dll not found — voice activation disabled");
         return NULL;
     }
 
@@ -501,7 +501,7 @@ VollyWinWake *volly_win_wake_create(void) {
     FARPROC sym = GetProcAddress(dll, "OrtGetApiBase");
     if (sym) memcpy(&get_base, &sym, sizeof(get_base));
     if (!get_base) {
-        volly_win_log("wake: OrtGetApiBase missing from onnxruntime.dll");
+        rosie_win_log("wake: OrtGetApiBase missing from onnxruntime.dll");
         FreeLibrary(dll);
         return NULL;
     }
@@ -510,17 +510,17 @@ VollyWinWake *volly_win_wake_create(void) {
     const OrtApi *ort = base ? base->GetApi(17) : NULL;
     if (!ort && base) ort = base->GetApi(ORT_API_VERSION);
     if (!ort) {
-        volly_win_log("wake: compatible OrtApi version unavailable");
+        rosie_win_log("wake: compatible OrtApi version unavailable");
         FreeLibrary(dll);
         return NULL;
     }
 
-    VollyWinWake *w = (VollyWinWake *)calloc(1, sizeof(VollyWinWake));
+    RosieWinWake *w = (RosieWinWake *)calloc(1, sizeof(RosieWinWake));
     if (!w) { FreeLibrary(dll); return NULL; }
     w->ort_dll = dll;
     w->ort     = ort;
 
-    OrtStatus *st = ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "volly-win-wake", &w->env);
+    OrtStatus *st = ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "rosie-win-wake", &w->env);
     if (st) {
         ort->ReleaseStatus(st);
         FreeLibrary(dll);
@@ -538,19 +538,19 @@ VollyWinWake *volly_win_wake_create(void) {
     InitializeCriticalSection(&w->lock);
     InitializeConditionVariable(&w->cond);
     atomic_init(&w->active, false);
-    volly_win_log("wake: ONNX Runtime initialized (%s)", base->GetVersionString());
+    rosie_win_log("wake: ONNX Runtime initialized (%s)", base->GetVersionString());
     return w;
 }
 
-bool volly_win_wake_start(
-    VollyWinWake         *w,
-    const VollyConfig    *cfg,
+bool rosie_win_wake_start(
+    RosieWinWake         *w,
+    const RosieConfig    *cfg,
     const char           *mic_device,
-    VollyWinWakeTriggerFn on_trigger,
+    RosieWinWakeTriggerFn on_trigger,
     void                 *userdata
 ) {
     if (!w || !cfg || !cfg->wake_enabled) return false;
-    volly_win_wake_stop(w);
+    rosie_win_wake_stop(w);
     if (!ensure_models_loaded(w, cfg)) return false;
 
     EnterCriticalSection(&w->lock);
@@ -569,30 +569,30 @@ bool volly_win_wake_start(
     LeaveCriticalSection(&w->lock);
 
     atomic_store(&w->active, true);
-    w->audio = volly_win_audio_start(mic_device, on_wake_pcm, w);
+    w->audio = rosie_win_audio_start(mic_device, on_wake_pcm, w);
     if (!w->audio) {
         atomic_store(&w->active, false);
-        volly_win_log("wake: failed to open WASAPI mic for wake listener");
+        rosie_win_log("wake: failed to open WASAPI mic for wake listener");
         return false;
     }
 
     w->worker = CreateThread(NULL, 0, wake_worker_proc, w, 0, NULL);
     if (!w->worker) {
-        volly_win_audio_stop(w->audio);
+        rosie_win_audio_stop(w->audio);
         w->audio = NULL;
         atomic_store(&w->active, false);
         return false;
     }
-    volly_win_log("wake: listening for '%s' (threshold=%.2f)", w->loaded_model, w->threshold);
+    rosie_win_log("wake: listening for '%s' (threshold=%.2f)", w->loaded_model, w->threshold);
     return true;
 }
 
-void volly_win_wake_stop(VollyWinWake *w) {
+void rosie_win_wake_stop(RosieWinWake *w) {
     if (!w) return;
     if (!atomic_exchange(&w->active, false)) return;
 
     if (w->audio) {
-        volly_win_audio_stop(w->audio);
+        rosie_win_audio_stop(w->audio);
         w->audio = NULL;
     }
     EnterCriticalSection(&w->lock);
@@ -606,13 +606,13 @@ void volly_win_wake_stop(VollyWinWake *w) {
     }
 }
 
-bool volly_win_wake_is_running(const VollyWinWake *w) {
+bool rosie_win_wake_is_running(const RosieWinWake *w) {
     return w && atomic_load(&w->active);
 }
 
-void volly_win_wake_destroy(VollyWinWake *w) {
+void rosie_win_wake_destroy(RosieWinWake *w) {
     if (!w) return;
-    volly_win_wake_stop(w);
+    rosie_win_wake_stop(w);
     release_models(w);
     if (w->mem_info) w->ort->ReleaseMemoryInfo(w->mem_info);
     if (w->env)      w->ort->ReleaseEnv(w->env);
@@ -623,16 +623,16 @@ void volly_win_wake_destroy(VollyWinWake *w) {
 
 #else /* Built without onnxruntime_c_api.h in include path */
 
-VollyWinWake *volly_win_wake_create(void) {
-    volly_win_log("wake: built without onnxruntime_c_api.h — wake engine unavailable");
+RosieWinWake *rosie_win_wake_create(void) {
+    rosie_win_log("wake: built without onnxruntime_c_api.h — wake engine unavailable");
     return NULL;
 }
-bool volly_win_wake_start(VollyWinWake *w, const VollyConfig *cfg, const char *mic, VollyWinWakeTriggerFn cb, void *ud) {
+bool rosie_win_wake_start(RosieWinWake *w, const RosieConfig *cfg, const char *mic, RosieWinWakeTriggerFn cb, void *ud) {
     (void)w; (void)cfg; (void)mic; (void)cb; (void)ud;
     return false;
 }
-void volly_win_wake_stop(VollyWinWake *w) { (void)w; }
-bool volly_win_wake_is_running(const VollyWinWake *w) { (void)w; return false; }
-void volly_win_wake_destroy(VollyWinWake *w) { (void)w; }
+void rosie_win_wake_stop(RosieWinWake *w) { (void)w; }
+bool rosie_win_wake_is_running(const RosieWinWake *w) { (void)w; return false; }
+void rosie_win_wake_destroy(RosieWinWake *w) { (void)w; }
 
 #endif

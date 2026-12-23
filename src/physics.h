@@ -1,13 +1,13 @@
-/* Compatibility bridge to pure-C17 core/volly_physics.h. */
-#ifndef VOLLY_PHYSICS_H
-#define VOLLY_PHYSICS_H
+/* Compatibility bridge to pure-C17 core/rosie_physics.h. */
+#ifndef ROSIE_PHYSICS_H
+#define ROSIE_PHYSICS_H
 
-#include "core/volly_physics.h"
+#include "core/rosie_physics.h"
 
-typedef VollySpring VoxSpring;
+typedef RosieSpring VoxSpring;
 
-#define vox_spring_init  volly_spring_init
-#define vox_spring_reset volly_spring_reset
-#define vox_spring_step  volly_spring_step
+#define vox_spring_init  rosie_spring_init
+#define vox_spring_reset rosie_spring_reset
+#define vox_spring_step  rosie_spring_step
 
-#endif /* VOLLY_PHYSICS_H */
+#endif /* ROSIE_PHYSICS_H */

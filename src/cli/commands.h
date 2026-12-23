@@ -1,6 +1,6 @@
-/* Non-GUI CLI subcommands compiled into the single volly binary. */
-#ifndef VOLLY_COMMANDS_H
-#define VOLLY_COMMANDS_H
+/* Non-GUI CLI subcommands compiled into the single rosie binary. */
+#ifndef ROSIE_COMMANDS_H
+#define ROSIE_COMMANDS_H
 
 /* Read raw transcript from stdin, handle pause buffer, Voice Edit, snippets, or faithful LLM cleanup. */
 int vox_cmd_postprocess(const char *config_path);
@@ -30,7 +30,7 @@ int vox_cmd_notice(const char *summary, const char *body, const char *urgency);
 /* Switch active spoken language between primary and secondary (triggers HUD switch animation). */
 int vox_cmd_lang(const char *config_path, const char *action);
 
-/* Query, pick interactively (native Volly glass wheel), paste, export JSON, or clear history. */
+/* Query, pick interactively (native Rosie glass wheel), paste, export JSON, or clear history. */
 int vox_cmd_history(const char *config_path, const char *action, const char *arg);
 
 /* Launch the native 144 Hz No Man's Sky–style visual Quick-Settings HUD. */
@@ -42,13 +42,16 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg);
 /* Run full system diagnostics (backends, GPU/Vulkan, ASR, LLM latency, Wayland tools). */
 int vox_cmd_doctor(const char *config_path);
 
-/* Create a starter ~/.config/volly/config.toml if missing and print compositor setup hints. */
+/* Create a starter ~/.config/rosie/config.toml if missing and print compositor setup hints. */
 int vox_cmd_init(const char *config_path);
 
-/* Pair a remote Volly client/phone (show URI + QR, `connect <uri>`, or `rotate` token). */
+/* Pair a remote Rosie client/phone (show URI + QR, `connect <uri>`, or `rotate` token). */
 int vox_cmd_pair(const char *config_path, const char *action, const char *arg);
 
 /* Inspect or remove local cached GGUF models (`status` | `remove`). */
 int vox_cmd_models(const char *config_path, const char *action);
 
-#endif /* VOLLY_COMMANDS_H */
+/* Local Meeting & System-Audio Mode (`hub|toggle|start|system|pause|bookmark|note|ask|miss|subtitles|stop|cancel|pick|list|transcribe`). */
+int vox_cmd_meeting(const char *config_path, const char *action, const char *arg1, const char *arg2);
+
+#endif /* ROSIE_COMMANDS_H */

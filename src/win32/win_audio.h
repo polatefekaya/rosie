@@ -1,6 +1,6 @@
 /* Native Windows WASAPI 16 kHz mono F32 microphone capture & device enumeration (zero external deps). */
-#ifndef VOLLY_WIN_AUDIO_H
-#define VOLLY_WIN_AUDIO_H
+#ifndef ROSIE_WIN_AUDIO_H
+#define ROSIE_WIN_AUDIO_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,29 +9,29 @@
 extern "C" {
 #endif
 
-#define VOLLY_WIN_SAMPLE_RATE 16000
-#define VOLLY_WIN_MAX_MICS    16
+#define ROSIE_WIN_SAMPLE_RATE 16000
+#define ROSIE_WIN_MAX_MICS    16
 
-typedef struct VollyWinAudio VollyWinAudio;
+typedef struct RosieWinAudio RosieWinAudio;
 
 /* Invoked on the WASAPI capture thread with resampled 16 kHz mono F32 PCM samples. */
-typedef void (*VollyWinAudioCb)(const float *samples, size_t count, void *userdata);
+typedef void (*RosieWinAudioCb)(const float *samples, size_t count, void *userdata);
 
 typedef struct {
     char name[128]; /* Friendly UTF-8 device name (e.g. "HyperX QuadCast S") */
-} VollyWinMicInfo;
+} RosieWinMicInfo;
 
 /* Enumerate active Windows microphone capture devices. Returns count written (<= max_out). */
-size_t volly_win_audio_list_devices(VollyWinMicInfo *out, size_t max_out);
+size_t rosie_win_audio_list_devices(RosieWinMicInfo *out, size_t max_out);
 
 /* Start capturing from `device_name` (UTF-8 exact/substring match; NULL/"" = Windows default mic). */
-VollyWinAudio *volly_win_audio_start(const char *device_name, VollyWinAudioCb cb, void *userdata);
+RosieWinAudio *rosie_win_audio_start(const char *device_name, RosieWinAudioCb cb, void *userdata);
 
 /* Stop capture and join the WASAPI worker thread cleanly. */
-void volly_win_audio_stop(VollyWinAudio *aud);
+void rosie_win_audio_stop(RosieWinAudio *aud);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* VOLLY_WIN_AUDIO_H */
+#endif /* ROSIE_WIN_AUDIO_H */

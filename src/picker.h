@@ -1,10 +1,10 @@
-/* Native GTK4 + gtk4-layer-shell frosted-obsidian History Picker UI for volly.
+/* Native GTK4 + gtk4-layer-shell frosted-obsidian History Picker UI for rosie.
  *
- * Replaces external dmenu/rofi/fuzzel popups with volly's own borderless dark-glass
+ * Replaces external dmenu/rofi/fuzzel popups with rosie's own borderless dark-glass
  * aesthetic + 3-color ambient glow, working identically across Hyprland, Sway, and Niri.
  */
-#ifndef VOLLY_PICKER_H
-#define VOLLY_PICKER_H
+#ifndef ROSIE_PICKER_H
+#define ROSIE_PICKER_H
 
 #include "config.h"
 #include "state.h"
@@ -22,4 +22,12 @@ char *vox_picker_select(
     bool            *copy_only_out
 );
 
-#endif /* VOLLY_PICKER_H */
+/* Extended History Picker with `Tab` switching to the Meeting Vault (`*switch_to_meetings_out = true`). */
+char *vox_picker_select_ex(
+    const VoxConfig *cfg,
+    const GPtrArray *entries,
+    bool            *copy_only_out,
+    bool            *switch_to_meetings_out
+);
+
+#endif /* ROSIE_PICKER_H */

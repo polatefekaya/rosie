@@ -4,8 +4,8 @@
  *   - openwakeword : Local ~2.6 MB ONNX Runtime CPU wake-word listener (opt-in, ~1-2% CPU)
  *   - none         : Compiled out completely (zero onnxruntime dependency, 0.00% idle CPU)
  */
-#ifndef VOLLY_WAKE_H
-#define VOLLY_WAKE_H
+#ifndef ROSIE_WAKE_H
+#define ROSIE_WAKE_H
 
 #include "config.h"
 
@@ -29,7 +29,7 @@ typedef struct {
 /* Provided by whichever src/wake/wake_<WAKE_BACKEND>.c is compiled in. */
 const VoxWakeBackend *vox_wake_backend(void);
 
-/* Resolve ~/.local/share/volly/wake/ model directory (caller frees with g_free). */
+/* Resolve ~/.local/share/rosie/wake/ model directory (caller frees with g_free). */
 char *vox_wake_models_dir(void);
 
-#endif /* VOLLY_WAKE_H */
+#endif /* ROSIE_WAKE_H */

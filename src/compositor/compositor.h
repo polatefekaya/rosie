@@ -1,6 +1,8 @@
 /* Cross-compositor active window detection (Hyprland, Sway, Niri, generic fallback). */
-#ifndef VOLLY_COMPOSITOR_H
-#define VOLLY_COMPOSITOR_H
+#ifndef ROSIE_COMPOSITOR_H
+#define ROSIE_COMPOSITOR_H
+
+#include "config.h"
 
 #include <stdbool.h>
 
@@ -21,4 +23,14 @@ void vox_compositor_reset_submap(void);
 /* Return detected compositor name ("hyprland", "sway", "niri", or "wayland"). */
 const char *vox_compositor_name(void);
 
-#endif /* VOLLY_COMPOSITOR_H */
+/* Return active global shortcut backend ("hyprland-lua", "hyprland-conf", "sway", "niri", "xdg-portal", "none"). */
+const char *vox_compositor_shortcuts_backend(void);
+
+/* Live-sync `[shortcuts]` from cfg to the active desktop shortcut backend. */
+void vox_compositor_sync_shortcuts(const VoxConfig *cfg);
+
+/* Start/stop persistent shortcut listener (used by XDG Desktop Portal GlobalShortcuts on GNOME/KDE/COSMIC). */
+void vox_compositor_shortcuts_daemon_start(const VoxConfig *cfg);
+void vox_compositor_shortcuts_daemon_stop(void);
+
+#endif /* ROSIE_COMPOSITOR_H */

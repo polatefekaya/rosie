@@ -11,9 +11,9 @@
 #include "win_picker.h"
 #include "win_gpu.h"
 
-#include "core/volly_base.h"
-#include "core/volly_glow.h"
-#include "core/volly_physics.h"
+#include "core/rosie_base.h"
+#include "core/rosie_glow.h"
+#include "core/rosie_physics.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -48,16 +48,16 @@ typedef struct {
 typedef struct {
     HWND                 hwnd;
     HWND                 prev_fg;
-    VollyWinGpu         *gpu;
+    RosieWinGpu         *gpu;
     int                  logical_w;
     int                  logical_h;
 
-    VollyPosition        position;
+    RosiePosition        position;
     double               glow_intensity;
     int                  edge_margin_px;
     int                  side_margin_px;
-    VollyGlowRgb         palette[3];
-    VollyGlowRgb         accent;
+    RosieGlowRgb         palette[3];
+    RosieGlowRgb         accent;
 
     WinPickItem          all_items[PICK_MAX_ITEMS];
     size_t               all_count;
@@ -66,8 +66,8 @@ typedef struct {
     int                  selected_idx;
 
     char                 query[128];
-    VollySpring          enter_spring;
-    VollySpring          scroll_spring;
+    RosieSpring          enter_spring;
+    RosieSpring          scroll_spring;
     double               anim_time;
     int64_t              last_tick_us;
 
@@ -75,7 +75,7 @@ typedef struct {
     bool                 confirmed;
     bool                 copy_only;
     char                *result_text;
-    VollyWinPickerDoneFn on_done;
+    RosieWinPickerDoneFn on_done;
     void                *on_done_ud;
 
     uint8_t              glow_small[PICK_GLOW_W * PICK_GLOW_H * 4];
@@ -88,10 +88,10 @@ static double dclamp(double v, double lo, double hi) {
 }
 
 static bool pick_places_above(const WinPicker *p) {
-    return !(p->position == VOLLY_POS_TOP_CENTER || p->position == VOLLY_POS_TOP_LEFT || p->position == VOLLY_POS_TOP_RIGHT);
+    return !(p->position == ROSIE_POS_TOP_CENTER || p->position == ROSIE_POS_TOP_LEFT || p->position == ROSIE_POS_TOP_RIGHT);
 }
 
-static bool parse_hex_rgb(const char *hex, VollyGlowRgb *out) {
+static bool parse_hex_rgb(const char *hex, RosieGlowRgb *out) {
     if (!hex || !out) return false;
     if (*hex == '#') hex++;
     if (strlen(hex) < 6) return false;
@@ -102,45 +102,45 @@ static bool parse_hex_rgb(const char *hex, VollyGlowRgb *out) {
     return true;
 }
 
-static void resolve_picker_palette(const VollyConfig *cfg, const char *lang, VollyGlowRgb out[3]) {
-    out[0] = (VollyGlowRgb){ 0.24, 0.52, 1.00 };
-    out[1] = (VollyGlowRgb){ 0.60, 0.36, 1.00 };
-    out[2] = (VollyGlowRgb){ 0.08, 0.88, 0.84 };
+static void resolve_picker_palette(const RosieConfig *cfg, const char *lang, RosieGlowRgb out[3]) {
+    out[0] = (RosieGlowRgb){ 0.24, 0.52, 1.00 };
+    out[1] = (RosieGlowRgb){ 0.60, 0.36, 1.00 };
+    out[2] = (RosieGlowRgb){ 0.08, 0.88, 0.84 };
     if (!cfg) return;
     if (lang && *lang) {
-        char *low = volly_utf8_tolower(lang);
-        const char *tn = (const char *)volly_map_get(&cfg->lang_themes, low);
+        char *low = rosie_utf8_tolower(lang);
+        const char *tn = (const char *)rosie_map_get(&cfg->lang_themes, low);
         free(low);
         if (tn && *tn) {
-            char *tlow = volly_utf8_tolower(tn);
-            const VollyNamedTheme *nt = (const VollyNamedTheme *)volly_map_get(&cfg->named_themes, tlow);
+            char *tlow = rosie_utf8_tolower(tn);
+            const RosieNamedTheme *nt = (const RosieNamedTheme *)rosie_map_get(&cfg->named_themes, tlow);
             free(tlow);
             if (nt && nt->count > 0) {
                 for (size_t i = 0; i < 3; i++) parse_hex_rgb(nt->colors[i < nt->count ? i : nt->count - 1], &out[i]);
                 return;
             }
-            if (volly_str_ieq(tn, "custom") && cfg->custom_color_count > 0) {
+            if (rosie_str_ieq(tn, "custom") && cfg->custom_color_count > 0) {
                 for (size_t i = 0; i < 3; i++) parse_hex_rgb(cfg->custom_colors[i < cfg->custom_color_count ? i : cfg->custom_color_count - 1], &out[i]);
                 return;
             }
-            if (volly_str_ieq(tn, "rose"))    { out[0]=(VollyGlowRgb){0.89,0.34,0.43}; out[1]=(VollyGlowRgb){0.76,0.22,0.44}; out[2]=(VollyGlowRgb){0.96,0.50,0.58}; return; }
-            if (volly_str_ieq(tn, "aurora"))  { out[0]=(VollyGlowRgb){0.08,0.90,0.66}; out[1]=(VollyGlowRgb){0.14,0.72,1.00}; out[2]=(VollyGlowRgb){0.54,0.34,1.00}; return; }
-            if (volly_str_ieq(tn, "sunset"))  { out[0]=(VollyGlowRgb){1.00,0.32,0.42}; out[1]=(VollyGlowRgb){0.96,0.28,0.68}; out[2]=(VollyGlowRgb){0.56,0.32,0.98}; return; }
-            if (volly_str_ieq(tn, "crimson")) { out[0]=(VollyGlowRgb){0.91,0.12,0.20}; out[1]=(VollyGlowRgb){1.00,0.30,0.35}; out[2]=(VollyGlowRgb){1.00,0.52,0.56}; return; }
+            if (rosie_str_ieq(tn, "rose"))    { out[0]=(RosieGlowRgb){0.89,0.34,0.43}; out[1]=(RosieGlowRgb){0.76,0.22,0.44}; out[2]=(RosieGlowRgb){0.96,0.50,0.58}; return; }
+            if (rosie_str_ieq(tn, "aurora"))  { out[0]=(RosieGlowRgb){0.08,0.90,0.66}; out[1]=(RosieGlowRgb){0.14,0.72,1.00}; out[2]=(RosieGlowRgb){0.54,0.34,1.00}; return; }
+            if (rosie_str_ieq(tn, "sunset"))  { out[0]=(RosieGlowRgb){1.00,0.32,0.42}; out[1]=(RosieGlowRgb){0.96,0.28,0.68}; out[2]=(RosieGlowRgb){0.56,0.32,0.98}; return; }
+            if (rosie_str_ieq(tn, "crimson")) { out[0]=(RosieGlowRgb){0.91,0.12,0.20}; out[1]=(RosieGlowRgb){1.00,0.30,0.35}; out[2]=(RosieGlowRgb){1.00,0.52,0.56}; return; }
         }
     }
-    if (cfg->palette == VOLLY_PAL_CUSTOM && cfg->custom_color_count > 0) {
+    if (cfg->palette == ROSIE_PAL_CUSTOM && cfg->custom_color_count > 0) {
         for (size_t i = 0; i < 3; i++) parse_hex_rgb(cfg->custom_colors[i < cfg->custom_color_count ? i : cfg->custom_color_count - 1], &out[i]);
-    } else if (cfg->palette == VOLLY_PAL_ROSE) {
-        out[0]=(VollyGlowRgb){0.89,0.34,0.43}; out[1]=(VollyGlowRgb){0.76,0.22,0.44}; out[2]=(VollyGlowRgb){0.96,0.50,0.58};
+    } else if (cfg->palette == ROSIE_PAL_ROSE) {
+        out[0]=(RosieGlowRgb){0.89,0.34,0.43}; out[1]=(RosieGlowRgb){0.76,0.22,0.44}; out[2]=(RosieGlowRgb){0.96,0.50,0.58};
     }
 }
 
 static bool word_matches_query(const char *text, const char *query) {
     if (!query || !*query) return true;
     if (!text || !*text) return false;
-    char *tlow = volly_utf8_tolower(text);
-    char *qlow = volly_utf8_tolower(query);
+    char *tlow = rosie_utf8_tolower(text);
+    char *qlow = rosie_utf8_tolower(query);
     bool all_ok = true;
     const char *qp = qlow;
     while (*qp && all_ok) {
@@ -188,14 +188,14 @@ static void picker_rebuild_filtered(WinPicker *p) {
         }
     }
     p->selected_idx = 0;
-    volly_spring_reset(&p->scroll_spring, 0.0);
+    rosie_spring_reset(&p->scroll_spring, 0.0);
 }
 
 static void picker_reposition(WinPicker *p) {
     if (!p || !p->hwnd) return;
     RECT wa;
     float dpi = 1.0f;
-    volly_win_get_monitor_work_area(p->hwnd, &wa, &dpi);
+    rosie_win_get_monitor_work_area(p->hwnd, &wa, &dpi);
     int mw = wa.right - wa.left, mh = wa.bottom - wa.top;
     int lmw = (int)floorf((float)mw / dpi);
     p->logical_w = (lmw < PICK_SURF_W && lmw >= 480) ? lmw : PICK_SURF_W;
@@ -204,40 +204,40 @@ static void picker_reposition(WinPicker *p) {
     int ph = (int)ceilf((float)p->logical_h * dpi);
 
     int wx, wy;
-    if (p->position == VOLLY_POS_BOTTOM_LEFT || p->position == VOLLY_POS_TOP_LEFT)       wx = wa.left;
-    else if (p->position == VOLLY_POS_BOTTOM_RIGHT || p->position == VOLLY_POS_TOP_RIGHT) wx = wa.right - pw;
+    if (p->position == ROSIE_POS_BOTTOM_LEFT || p->position == ROSIE_POS_TOP_LEFT)       wx = wa.left;
+    else if (p->position == ROSIE_POS_BOTTOM_RIGHT || p->position == ROSIE_POS_TOP_RIGHT) wx = wa.right - pw;
     else                                                                                  wx = wa.left + (mw - pw) / 2;
 
-    if (p->position == VOLLY_POS_TOP_CENTER || p->position == VOLLY_POS_TOP_LEFT || p->position == VOLLY_POS_TOP_RIGHT) wy = wa.top;
-    else if (p->position == VOLLY_POS_CENTER)                                                                           wy = wa.top + (mh - ph) / 2;
+    if (p->position == ROSIE_POS_TOP_CENTER || p->position == ROSIE_POS_TOP_LEFT || p->position == ROSIE_POS_TOP_RIGHT) wy = wa.top;
+    else if (p->position == ROSIE_POS_CENTER)                                                                           wy = wa.top + (mh - ph) / 2;
     else                                                                                                                wy = wa.bottom - ph;
 
     SetWindowPos(p->hwnd, HWND_TOPMOST, wx, wy, pw, ph, SWP_NOACTIVATE);
-    if (p->gpu) volly_gpu_resize(p->gpu, p->logical_w, p->logical_h);
+    if (p->gpu) rosie_gpu_resize(p->gpu, p->logical_w, p->logical_h);
 }
 
 static void picker_render_frame(WinPicker *p) {
     if (!p || !p->gpu) return;
     float ep = (float)dclamp(p->enter_spring.value, 0.0, 1.0);
-    if (!volly_gpu_begin_frame(p->gpu)) return;
-    if (ep <= 0.005f) { volly_gpu_end_frame(p->gpu, false); return; }
+    if (!rosie_gpu_begin_frame(p->gpu)) return;
+    if (ep <= 0.005f) { rosie_gpu_end_frame(p->gpu, false); return; }
 
     bool above       = pick_places_above(p);
-    bool align_left  = (p->position == VOLLY_POS_BOTTOM_LEFT || p->position == VOLLY_POS_TOP_LEFT);
-    bool align_right = (p->position == VOLLY_POS_BOTTOM_RIGHT || p->position == VOLLY_POS_TOP_RIGHT);
+    bool align_left  = (p->position == ROSIE_POS_BOTTOM_LEFT || p->position == ROSIE_POS_TOP_LEFT);
+    bool align_right = (p->position == ROSIE_POS_BOTTOM_RIGHT || p->position == ROSIE_POS_TOP_RIGHT);
     float dir = above ? -1.0f : 1.0f;
 
     float em = fmaxf(4.0f, (float)p->edge_margin_px - 20.0f * (1.0f - ep));
     float sm = (float)p->side_margin_px;
     float px0 = align_left ? sm : (align_right ? ((float)p->logical_w - sm - PICK_PILL_W) : (((float)p->logical_w - PICK_PILL_W) * 0.5f));
-    float py0 = (p->position == VOLLY_POS_TOP_CENTER || p->position == VOLLY_POS_TOP_LEFT || p->position == VOLLY_POS_TOP_RIGHT)
+    float py0 = (p->position == ROSIE_POS_TOP_CENTER || p->position == ROSIE_POS_TOP_LEFT || p->position == ROSIE_POS_TOP_RIGHT)
         ? em
-        : ((p->position == VOLLY_POS_CENTER) ? ((float)p->logical_h - 96.0f - PICK_PILL_H) : ((float)p->logical_h - em - PICK_PILL_H));
+        : ((p->position == ROSIE_POS_CENTER) ? ((float)p->logical_h - 96.0f - PICK_PILL_H) : ((float)p->logical_h - em - PICK_PILL_H));
     float pill_cx = px0 + PICK_PILL_W * 0.5f;
     float pill_cy = py0 + PICK_PILL_H * 0.5f;
 
     /* 1. GPU ambient glow */
-    VollyGlowParams gp;
+    RosieGlowParams gp;
     memset(&gp, 0, sizeof(gp));
     gp.surf_w         = (double)p->logical_w;
     gp.surf_h         = (double)p->logical_h;
@@ -246,7 +246,7 @@ static void picker_render_frame(WinPicker *p) {
     gp.pill_cx        = (double)pill_cx;
     gp.pill_cy        = (double)pill_cy;
     gp.position       = p->position;
-    gp.mode           = VOLLY_GLOW_RECORDING;
+    gp.mode           = ROSIE_GLOW_RECORDING;
     gp.palette[0]     = p->palette[0];
     gp.palette[1]     = p->palette[1];
     gp.palette[2]     = p->palette[2];
@@ -254,14 +254,14 @@ static void picker_render_frame(WinPicker *p) {
     gp.enter_progress = (double)ep;
     gp.voice_level    = 0.18;
     gp.anim_time      = p->anim_time;
-    volly_glow_render_bgra(p->glow_small, PICK_GLOW_W, PICK_GLOW_H, &gp);
-    volly_gpu_draw_glow_bgra(p->gpu, p->glow_small, PICK_GLOW_W, PICK_GLOW_H, (float)p->logical_w, (float)p->logical_h);
+    rosie_glow_render_bgra(p->glow_small, PICK_GLOW_W, PICK_GLOW_H, &gp);
+    rosie_gpu_draw_glow_bgra(p->gpu, p->glow_small, PICK_GLOW_W, PICK_GLOW_H, (float)p->logical_w, (float)p->logical_h);
 
     /* 2. Continuous smooth GPU readability mist */
     float anchor_y = above ? (py0 - 38.0f) : (py0 + PICK_PILL_H + 38.0f);
     if (p->vis_count > 0) {
         float mist_cx = align_left ? (px0 + 280.0f) : (align_right ? (px0 + PICK_PILL_W - 280.0f) : pill_cx);
-        volly_gpu_draw_mist(p->gpu, mist_cx, anchor_y + dir * 56.0f, 420.0f, 128.0f, 0.90f * ep);
+        rosie_gpu_draw_mist(p->gpu, mist_cx, anchor_y + dir * 56.0f, 420.0f, 128.0f, 0.90f * ep);
     }
 
     /* 3. Continuous GPU Gaussian DoF History Wheel (ZERO stepped/binary blur!) */
@@ -285,14 +285,14 @@ static void picker_render_frame(WinPicker *p) {
 
         if (d < 0.55) {
             float glow_a = (float)((1.0 - d / 0.55) * 0.85 * ep);
-            volly_gpu_draw_aura(p->gpu, text_x, ry, 110.0f, 20.0f, p->accent, glow_a);
+            rosie_gpu_draw_aura(p->gpu, text_x, ry, 110.0f, 20.0f, p->accent, glow_a);
         }
 
         char line[160];
         if (it->time_str[0]) snprintf(line, sizeof(line), "%s   %s", it->preview, it->time_str);
-        else                 volly_strlcpy(line, it->preview, sizeof(line));
+        else                 rosie_strlcpy(line, it->preview, sizeof(line));
 
-        volly_gpu_draw_text(p->gpu, line, text_x, ry, align, size_dip, wt, 1.0f, blur_sig,
+        rosie_gpu_draw_text(p->gpu, line, text_x, ry, align, size_dip, wt, 1.0f, blur_sig,
                             0.97f, 0.98f, 1.0f, row_a, true);
 
         it->hit_x     = text_x - (align == 0 ? 360.0f : (align > 0 ? 720.0f : 0.0f));
@@ -303,24 +303,24 @@ static void picker_render_frame(WinPicker *p) {
     }
 
     /* 4. Frosted smoked-obsidian search pill */
-    volly_gpu_draw_frosted_pill(p->gpu, px0, py0, PICK_PILL_W, PICK_PILL_H, ep);
+    rosie_gpu_draw_frosted_pill(p->gpu, px0, py0, PICK_PILL_W, PICK_PILL_H, ep);
 
     if (p->query[0]) {
         char qdisp[136];
         snprintf(qdisp, sizeof(qdisp), "%s|", p->query);
-        volly_gpu_draw_text(p->gpu, qdisp, px0 + 18.0f, pill_cy, -1, 14.5f, 500, 1.0f, 0.0f,
+        rosie_gpu_draw_text(p->gpu, qdisp, px0 + 18.0f, pill_cy, -1, 14.5f, 500, 1.0f, 0.0f,
                             0.96f, 0.98f, 1.0f, ep, false);
     } else {
-        volly_gpu_draw_text(p->gpu, "Search history...", px0 + 18.0f, pill_cy, -1, 14.5f, 400, 1.0f, 0.0f,
+        rosie_gpu_draw_text(p->gpu, "Search history...", px0 + 18.0f, pill_cy, -1, 14.5f, 400, 1.0f, 0.0f,
                             0.88f, 0.91f, 0.90f, 0.44f * ep, false);
     }
 
     char cnt[16];
     snprintf(cnt, sizeof(cnt), "%zu", p->vis_count);
-    volly_gpu_draw_text(p->gpu, cnt, px0 + PICK_PILL_W - 18.0f, pill_cy, +1, 12.5f, 500, 1.0f, 0.0f,
+    rosie_gpu_draw_text(p->gpu, cnt, px0 + PICK_PILL_W - 18.0f, pill_cy, +1, 12.5f, 500, 1.0f, 0.0f,
                         0.88f, 0.91f, 0.90f, 0.48f * ep, false);
 
-    volly_gpu_end_frame(p->gpu, false);
+    rosie_gpu_end_frame(p->gpu, false);
 }
 
 static void picker_finish_destroy(WinPicker *p) {
@@ -329,11 +329,11 @@ static void picker_finish_destroy(WinPicker *p) {
 
     char *out_txt = p->result_text;
     bool copy_only = p->copy_only;
-    VollyWinPickerDoneFn cb = p->on_done;
+    RosieWinPickerDoneFn cb = p->on_done;
     void *ud = p->on_done_ud;
     HWND prev_fg = p->prev_fg;
 
-    volly_gpu_destroy(p->gpu);
+    rosie_gpu_destroy(p->gpu);
     p->gpu = NULL;
     if (p->hwnd) {
         SetWindowLongPtrW(p->hwnd, GWLP_USERDATA, 0);
@@ -359,7 +359,7 @@ static void picker_begin_close(WinPicker *p) {
 static void picker_confirm(WinPicker *p, int vis_idx, bool copy_only) {
     if (vis_idx < 0 || (size_t)vis_idx >= p->vis_count) return;
     free(p->result_text);
-    p->result_text = volly_strdup(p->all_items[p->vis_indices[vis_idx]].full_text);
+    p->result_text = rosie_strdup(p->all_items[p->vis_indices[vis_idx]].full_text);
     p->copy_only   = copy_only;
     p->confirmed   = true;
     picker_begin_close(p);
@@ -374,18 +374,18 @@ static void picker_step(WinPicker *p, int vis_delta) {
     p->selected_idx = nx;
 }
 
-bool volly_win_picker_tick(void) {
+bool rosie_win_picker_tick(void) {
     WinPicker *p = g_picker;
     if (!p) return false;
 
-    int64_t now = volly_time_monotonic_us();
+    int64_t now = rosie_time_monotonic_us();
     double dt = dclamp((double)(now - p->last_tick_us) / 1000000.0, 0.001, 0.05);
     p->last_tick_us = now;
     p->anim_time   += dt;
 
     double target_ep = p->closing ? 0.0 : 1.0;
-    volly_spring_step(&p->enter_spring,  target_ep, dt);
-    volly_spring_step(&p->scroll_spring, (double)p->selected_idx, dt);
+    rosie_spring_step(&p->enter_spring,  target_ep, dt);
+    rosie_spring_step(&p->scroll_spring, (double)p->selected_idx, dt);
 
     if (p->closing && p->enter_spring.value <= 0.01) {
         picker_finish_destroy(p);
@@ -441,7 +441,7 @@ static LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
         case WM_LBUTTONDOWN:
             if (!p->closing) {
-                float dpi = volly_gpu_dpi_scale(p->gpu);
+                float dpi = rosie_gpu_dpi_scale(p->gpu);
                 float mx  = (float)(short)LOWORD(lp) / dpi;
                 float my  = (float)(short)HIWORD(lp) / dpi;
                 for (size_t i = 0; i < p->vis_count; i++) {
@@ -462,17 +462,17 @@ static LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-bool volly_win_picker_is_open(void) {
+bool rosie_win_picker_is_open(void) {
     return g_picker != NULL;
 }
 
-void volly_win_picker_close(void) {
+void rosie_win_picker_close(void) {
     if (g_picker) picker_begin_close(g_picker);
 }
 
-bool volly_win_picker_open(
-    HINSTANCE hinst, const VollyConfig *cfg, const char *active_lang,
-    const VollyVec *entries, VollyWinPickerDoneFn on_done, void *userdata
+bool rosie_win_picker_open(
+    HINSTANCE hinst, const RosieConfig *cfg, const char *active_lang,
+    const RosieVec *entries, RosieWinPickerDoneFn on_done, void *userdata
 ) {
     if (g_picker) {
         picker_begin_close(g_picker);
@@ -483,24 +483,24 @@ bool volly_win_picker_open(
     WinPicker *p = (WinPicker *)calloc(1, sizeof(WinPicker));
     if (!p) return false;
     p->prev_fg        = GetForegroundWindow();
-    p->position       = cfg ? cfg->position : VOLLY_POS_BOTTOM_CENTER;
+    p->position       = cfg ? cfg->position : ROSIE_POS_BOTTOM_CENTER;
     p->glow_intensity = cfg ? cfg->glow_intensity : 1.0;
     p->edge_margin_px = cfg ? cfg->edge_margin_px : 26;
     p->side_margin_px = cfg ? cfg->side_margin_px : 28;
     p->on_done        = on_done;
     p->on_done_ud     = userdata;
     resolve_picker_palette(cfg, active_lang, p->palette);
-    p->accent = (VollyGlowRgb){
+    p->accent = (RosieGlowRgb){
         p->palette[2].r * 0.72 + 0.28,
         p->palette[2].g * 0.72 + 0.28,
         p->palette[2].b * 0.72 + 0.28,
     };
 
     for (size_t i = 0; i < entries->len && p->all_count < PICK_MAX_ITEMS; i++) {
-        const VollyHistoryEntry *e = (const VollyHistoryEntry *)entries->items[i];
+        const RosieHistoryEntry *e = (const RosieHistoryEntry *)entries->items[i];
         if (!e || !e->text || !*e->text) continue;
         WinPickItem *it = &p->all_items[p->all_count++];
-        it->full_text = volly_strdup(e->text);
+        it->full_text = rosie_strdup(e->text);
         make_preview_line(e->text, it->preview, sizeof(it->preview));
         if (e->ts > 0) {
             time_t tt = (time_t)e->ts;
@@ -515,11 +515,11 @@ bool volly_win_picker_open(
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = picker_wnd_proc;
     wc.hInstance     = hinst;
-    wc.lpszClassName = L"VollyWinGpuPickerClass";
+    wc.lpszClassName = L"RosieWinGpuPickerClass";
     RegisterClassExW(&wc);
 
     DWORD ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-    p->hwnd = CreateWindowExW(ex, L"VollyWinGpuPickerClass", L"Volly History",
+    p->hwnd = CreateWindowExW(ex, L"RosieWinGpuPickerClass", L"Rosie History",
                               WS_POPUP, 0, 0, PICK_SURF_W, PICK_SURF_H,
                               NULL, NULL, hinst, NULL);
     if (!p->hwnd) {
@@ -532,14 +532,14 @@ bool volly_win_picker_open(
     p->logical_w = PICK_SURF_W;
     p->logical_h = PICK_SURF_H;
     picker_reposition(p);
-    p->gpu = volly_gpu_create(p->hwnd, p->logical_w, p->logical_h);
+    p->gpu = rosie_gpu_create(p->hwnd, p->logical_w, p->logical_h);
 
-    volly_spring_init(&p->enter_spring,  0.0, 240.0, 32.0);
-    volly_spring_init(&p->scroll_spring, 0.0, 250.0, 33.0);
+    rosie_spring_init(&p->enter_spring,  0.0, 240.0, 32.0);
+    rosie_spring_init(&p->scroll_spring, 0.0, 250.0, 33.0);
     picker_rebuild_filtered(p);
 
     g_picker        = p;
-    p->last_tick_us = volly_time_monotonic_us();
+    p->last_tick_us = rosie_time_monotonic_us();
     ShowWindow(p->hwnd, SW_SHOW);
     SetForegroundWindow(p->hwnd);
     SetFocus(p->hwnd);

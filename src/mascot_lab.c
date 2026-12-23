@@ -1,4 +1,4 @@
-/* Interactive 144 Hz Minimal Wild Rose Mascot Lab (`volly mascot-lab`) on Wayland.
+/* Interactive 144 Hz Minimal Wild Rose Mascot Lab (`rosie mascot-lab`) on Wayland.
  *
  * Strictly zero AI slop: pure matte smoked-obsidian surface, clean architectural monoline
  * wild rose driven LIVE by PipeWire mic input, comparing Pure Monochrome vs Subtle Botanical
@@ -8,7 +8,7 @@
 
 #include "audio/audio.h"
 #include "config.h"
-#include "core/volly_mascot.h"
+#include "core/rosie_mascot.h"
 #include "mascot_render.h"
 #include "theme.h"
 
@@ -30,17 +30,17 @@
 
 typedef struct {
     VoxConfig              cfg;
-    VollyMascotEngine      eng;
-    VollyMascotPose        pose;
-    VollyMascotState       state;
-    VollyMascotPersonality personality;
+    RosieMascotEngine      eng;
+    RosieMascotPose        pose;
+    RosieMascotState       state;
+    RosieMascotPersonality personality;
 
     /* Live PipeWire microphone capture (real 5-band vocal Goertzel + brightness) */
     VoxAudioStream        *audio;
     bool                   mic_live;
     bool                   mic_available;
     GMutex                 mic_lock;
-    VollyMascotAudioFrame  mic_frame;
+    RosieMascotAudioFrame  mic_frame;
     int64_t                last_pcm_us;
 
     /* UI & animation state */
@@ -51,7 +51,7 @@ typedef struct {
     guint             tick_id;
     gint64            last_frame_us;
     double            anim_time;
-    VollySpring       enter_s;
+    RosieSpring       enter_s;
     bool              closing;
 } MascotLab;
 
@@ -63,8 +63,8 @@ static void on_lab_pcm(const float *samples, size_t count, void *userdata) {
     MascotLab *lab = (MascotLab *)userdata;
     if (!lab || !samples || count == 0) return;
 
-    VollyMascotAudioFrame af;
-    volly_mascot_analyze_pcm(samples, count, 16000, lab->cfg.audio_gain, &af);
+    RosieMascotAudioFrame af;
+    rosie_mascot_analyze_pcm(samples, count, 16000, lab->cfg.audio_gain, &af);
 
     g_mutex_lock(&lab->mic_lock);
     lab->mic_frame   = af;
@@ -104,10 +104,10 @@ static void draw_text_centered(
     g_object_unref(ly);
 }
 
-/* Realistic smoked-obsidian Volly HUD pill showing how the Wild Rose sits cleanly inside the pill left slot! */
+/* Realistic smoked-obsidian Rosie HUD pill showing how the Wild Rose sits cleanly inside the pill left slot! */
 static void draw_hud_pill_preview(
     cairo_t *cr, double cx, double cy, double w, double h,
-    const VollyMascotPose *pose, double anim_time, bool use_accent, double ep
+    const RosieMascotPose *pose, double anim_time, bool use_accent, double ep
 ) {
     double x0 = cx - w * 0.5;
     double y0 = cy - h * 0.5;
@@ -122,7 +122,7 @@ static void draw_hud_pill_preview(
 
     /* Minimal monochrome / subtle status on the right side of the pill */
     double content_cx = cx + h * 0.34;
-    if (pose->state == VOLLY_MASCOT_LISTENING) {
+    if (pose->state == ROSIE_MASCOT_LISTENING) {
         const int nb = 16;
         double bw = 2.6, gap = 3.2;
         double tot = nb * bw + (nb - 1) * gap;
@@ -136,17 +136,17 @@ static void draw_hud_pill_preview(
             cairo_set_source_rgba(cr, 0.94, 0.96, 0.98, (0.35 + 0.55 * env) * ep);
             cairo_fill(cr);
         }
-    } else if (pose->state == VOLLY_MASCOT_POLISHING) {
+    } else if (pose->state == ROSIE_MASCOT_POLISHING) {
         draw_text_centered(cr, "Polishing", content_cx, cy, 12.0, PANGO_WEIGHT_MEDIUM, 0.92, 0.94, 0.96, 0.85 * ep);
-    } else if (pose->state == VOLLY_MASCOT_EDITING) {
+    } else if (pose->state == ROSIE_MASCOT_EDITING) {
         draw_text_centered(cr, "Voice Edit", content_cx, cy, 12.0, PANGO_WEIGHT_MEDIUM, 0.96, 0.82, 0.45, 0.90 * ep);
-    } else if (pose->state == VOLLY_MASCOT_PAUSED) {
+    } else if (pose->state == ROSIE_MASCOT_PAUSED) {
         draw_text_centered(cr, "Paused", content_cx, cy, 12.0, PANGO_WEIGHT_MEDIUM, 0.82, 0.85, 0.90, 0.78 * ep);
-    } else if (pose->state == VOLLY_MASCOT_SENT) {
+    } else if (pose->state == ROSIE_MASCOT_SENT) {
         draw_text_centered(cr, "Sent", content_cx, cy, 12.0, PANGO_WEIGHT_MEDIUM, 0.94, 0.96, 0.98, 0.92 * ep);
-    } else if (pose->state == VOLLY_MASCOT_CANCELLED) {
+    } else if (pose->state == ROSIE_MASCOT_CANCELLED) {
         draw_text_centered(cr, "Cancelled", content_cx, cy, 12.0, PANGO_WEIGHT_MEDIUM, 0.82, 0.85, 0.90, 0.72 * ep);
-    } else if (pose->state == VOLLY_MASCOT_ALERT) {
+    } else if (pose->state == ROSIE_MASCOT_ALERT) {
         draw_text_centered(cr, "Offline", content_cx, cy, 12.0, PANGO_WEIGHT_MEDIUM, 0.96, 0.64, 0.36, 0.88 * ep);
     } else {
         draw_text_centered(cr, "Ready", content_cx, cy, 12.0, PANGO_WEIGHT_MEDIUM, 0.72, 0.76, 0.82, 0.65 * ep);
@@ -207,18 +207,18 @@ static void on_lab_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height
     vox_render_mascot_rose(cr, right_cx - 82.0, 62.0, 12.0, &lab->pose, NULL, true);
 
     const char *st_name = "Listen";
-    if (lab->state == VOLLY_MASCOT_IDLE)      st_name = "Idle";
-    if (lab->state == VOLLY_MASCOT_POLISHING) st_name = "Polishing";
-    if (lab->state == VOLLY_MASCOT_EDITING)   st_name = "Voice Edit";
-    if (lab->state == VOLLY_MASCOT_PAUSED)    st_name = "Paused";
-    if (lab->state == VOLLY_MASCOT_SENT)      st_name = "Sent";
-    if (lab->state == VOLLY_MASCOT_CANCELLED) st_name = "Cancelled";
-    if (lab->state == VOLLY_MASCOT_ALERT)     st_name = "Alert";
+    if (lab->state == ROSIE_MASCOT_IDLE)      st_name = "Idle";
+    if (lab->state == ROSIE_MASCOT_POLISHING) st_name = "Polishing";
+    if (lab->state == ROSIE_MASCOT_EDITING)   st_name = "Voice Edit";
+    if (lab->state == ROSIE_MASCOT_PAUSED)    st_name = "Paused";
+    if (lab->state == ROSIE_MASCOT_SENT)      st_name = "Sent";
+    if (lab->state == ROSIE_MASCOT_CANCELLED) st_name = "Cancelled";
+    if (lab->state == ROSIE_MASCOT_ALERT)     st_name = "Alert";
 
     char status_line[192];
     snprintf(status_line, sizeof(status_line), "%s · %s  —  %s  ·  %s",
-             st_name, volly_mascot_mood_name(lab->pose.mood),
-             lab->personality == VOLLY_PERSONALITY_PLAYFUL ? "Playful" : "Calm",
+             st_name, rosie_mascot_mood_name(lab->pose.mood),
+             lab->personality == ROSIE_PERSONALITY_PLAYFUL ? "Playful" : "Calm",
              lab->mic_live ? "Live Mic" : "Simulated Voice");
     draw_text_centered(cr, status_line, w * 0.5, 356.0, 12.2, PANGO_WEIGHT_MEDIUM, 0.92, 0.94, 0.96, 0.84 * ep);
 
@@ -241,18 +241,18 @@ static gboolean on_lab_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer ud
     if (dt > 0.05)  dt = 0.05;
     lab->anim_time += dt;
 
-    double ep = volly_spring_step(&lab->enter_s, lab->closing ? 0.0 : 1.0, dt);
+    double ep = rosie_spring_step(&lab->enter_s, lab->closing ? 0.0 : 1.0, dt);
     if (lab->closing && ep <= 0.02) {
         if (lab->win) gtk_window_close(GTK_WINDOW(lab->win));
         return G_SOURCE_REMOVE;
     }
 
-    VollyMascotInput inp;
+    RosieMascotInput inp;
     memset(&inp, 0, sizeof(inp));
     inp.state       = lab->state;
     inp.personality = lab->personality;
 
-    if (lab->state == VOLLY_MASCOT_LISTENING || lab->state == VOLLY_MASCOT_EDITING) {
+    if (lab->state == ROSIE_MASCOT_LISTENING || lab->state == ROSIE_MASCOT_EDITING) {
         if (lab->mic_live) {
             g_mutex_lock(&lab->mic_lock);
             int64_t age_us = g_get_monotonic_time() - lab->last_pcm_us;
@@ -260,7 +260,7 @@ static gboolean on_lab_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer ud
             inp.voice_level      = lab->mic_frame.voice_level      * decay;
             inp.voice_peak       = lab->mic_frame.voice_peak       * decay;
             inp.voice_brightness = lab->mic_frame.voice_brightness * decay;
-            for (size_t i = 0; i < VOLLY_ROSE_PETALS; i++) {
+            for (size_t i = 0; i < ROSIE_ROSE_PETALS; i++) {
                 inp.band_energy[i] = lab->mic_frame.band_energy[i] * decay;
             }
             g_mutex_unlock(&lab->mic_lock);
@@ -312,7 +312,7 @@ static gboolean on_lab_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer ud
             inp.voice_level      = lvl;
             inp.voice_peak       = pk;
             inp.voice_brightness = br;
-            for (size_t i = 0; i < VOLLY_ROSE_PETALS; i++) {
+            for (size_t i = 0; i < ROSIE_ROSE_PETALS; i++) {
                 double dist = fabs((double)i - focus_band);
                 double shape = exp(-dist * dist * 0.42);
                 inp.band_energy[i] = lclamp(lvl * (0.35 + 0.90 * shape), 0.0, 1.0);
@@ -320,7 +320,7 @@ static gboolean on_lab_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer ud
         }
     }
 
-    volly_mascot_step(&lab->eng, &inp, dt, &lab->pose);
+    rosie_mascot_step(&lab->eng, &inp, dt, &lab->pose);
     gtk_widget_queue_draw(lab->area);
     return G_SOURCE_CONTINUE;
 }
@@ -338,25 +338,25 @@ static gboolean on_lab_key(
         case GDK_KEY_Q:
             lab->closing = true;
             return TRUE;
-        case GDK_KEY_1: lab->state = VOLLY_MASCOT_IDLE;      return TRUE;
-        case GDK_KEY_2: lab->state = VOLLY_MASCOT_LISTENING; return TRUE;
-        case GDK_KEY_3: lab->state = VOLLY_MASCOT_POLISHING; return TRUE;
-        case GDK_KEY_4: lab->state = VOLLY_MASCOT_EDITING;   return TRUE;
-        case GDK_KEY_5: lab->state = VOLLY_MASCOT_PAUSED;    return TRUE;
-        case GDK_KEY_6: lab->state = VOLLY_MASCOT_SENT;      return TRUE;
-        case GDK_KEY_7: lab->state = VOLLY_MASCOT_CANCELLED; return TRUE;
-        case GDK_KEY_8: lab->state = VOLLY_MASCOT_ALERT;     return TRUE;
+        case GDK_KEY_1: lab->state = ROSIE_MASCOT_IDLE;      return TRUE;
+        case GDK_KEY_2: lab->state = ROSIE_MASCOT_LISTENING; return TRUE;
+        case GDK_KEY_3: lab->state = ROSIE_MASCOT_POLISHING; return TRUE;
+        case GDK_KEY_4: lab->state = ROSIE_MASCOT_EDITING;   return TRUE;
+        case GDK_KEY_5: lab->state = ROSIE_MASCOT_PAUSED;    return TRUE;
+        case GDK_KEY_6: lab->state = ROSIE_MASCOT_SENT;      return TRUE;
+        case GDK_KEY_7: lab->state = ROSIE_MASCOT_CANCELLED; return TRUE;
+        case GDK_KEY_8: lab->state = ROSIE_MASCOT_ALERT;     return TRUE;
         case GDK_KEY_space:
-            volly_mascot_trigger_wake(&lab->eng);
+            rosie_mascot_trigger_wake(&lab->eng);
             return TRUE;
         case GDK_KEY_b:
         case GDK_KEY_B:
-            volly_mascot_trigger_blink(&lab->eng, true);
+            rosie_mascot_trigger_blink(&lab->eng, true);
             return TRUE;
         case GDK_KEY_p:
         case GDK_KEY_P:
-            lab->personality = (lab->personality == VOLLY_PERSONALITY_PLAYFUL)
-                ? VOLLY_PERSONALITY_CALM : VOLLY_PERSONALITY_PLAYFUL;
+            lab->personality = (lab->personality == ROSIE_PERSONALITY_PLAYFUL)
+                ? ROSIE_PERSONALITY_CALM : ROSIE_PERSONALITY_PLAYFUL;
             return TRUE;
         case GDK_KEY_m:
         case GDK_KEY_M:
@@ -372,12 +372,12 @@ static void on_lab_activate(GtkApplication *app, gpointer ud) {
     lab->win = gtk_application_window_new(app);
     gtk_window_set_decorated(GTK_WINDOW(lab->win), FALSE);
     gtk_window_set_default_size(GTK_WINDOW(lab->win), LAB_SURF_W, LAB_SURF_H);
-    gtk_widget_add_css_class(lab->win, "volly-lab");
+    gtk_widget_add_css_class(lab->win, "rosie-lab");
 
     lab->css = gtk_css_provider_new();
     gtk_css_provider_load_from_string(
         lab->css,
-        "window.volly-lab, window.volly-lab > * { background: transparent; box-shadow: none; border: none; }"
+        "window.rosie-lab, window.rosie-lab > * { background: transparent; box-shadow: none; border: none; }"
     );
     gtk_style_context_add_provider_for_display(
         gdk_display_get_default(), GTK_STYLE_PROVIDER(lab->css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
@@ -385,7 +385,7 @@ static void on_lab_activate(GtkApplication *app, gpointer ud) {
 
     if (gtk_layer_is_supported()) {
         gtk_layer_init_for_window(GTK_WINDOW(lab->win));
-        gtk_layer_set_namespace(GTK_WINDOW(lab->win), "volly-mascot-lab");
+        gtk_layer_set_namespace(GTK_WINDOW(lab->win), "rosie-mascot-lab");
         gtk_layer_set_layer(GTK_WINDOW(lab->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
         gtk_layer_set_keyboard_mode(GTK_WINDOW(lab->win), GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
         gtk_layer_set_exclusive_zone(GTK_WINDOW(lab->win), -1);
@@ -413,9 +413,9 @@ int vox_mascot_lab_run(const char *config_path) {
     g_autofree char *resolved = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_config_load(&lab.cfg, resolved, NULL, NULL);
 
-    volly_mascot_init(&lab.eng, 0);
-    lab.state = VOLLY_MASCOT_LISTENING;
-    volly_spring_init(&lab.enter_s, 0.0, 220.0, 22.0);
+    rosie_mascot_init(&lab.eng, 0);
+    lab.state = ROSIE_MASCOT_LISTENING;
+    rosie_spring_init(&lab.enter_s, 0.0, 220.0, 22.0);
 
     const VoxAudioBackend *ab = vox_audio_backend();
     if (ab && ab->start && g_strcmp0(ab->name, "none") != 0) {
@@ -426,7 +426,7 @@ int vox_mascot_lab_run(const char *config_path) {
         }
     }
 
-    lab.app = gtk_application_new("dev.volly.mascotlab", G_APPLICATION_NON_UNIQUE);
+    lab.app = gtk_application_new("dev.rosie.mascotlab", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(lab.app, "activate", G_CALLBACK(on_lab_activate), &lab);
     int rc = g_application_run(G_APPLICATION(lab.app), 0, NULL);
 

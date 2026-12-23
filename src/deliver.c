@@ -3,7 +3,7 @@
 
 #include "asr/asr.h"
 #include "compositor/compositor.h"
-#include "core/volly_pipeline.h"
+#include "core/rosie_pipeline.h"
 #include "llm/llm.h"
 
 #include <glib.h>
@@ -135,7 +135,7 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
     }
 
     if (saved_clip) {
-        GThread *t = g_thread_new("volly-clip-restore", restore_clipboard_thread, saved_clip);
+        GThread *t = g_thread_new("rosie-clip-restore", restore_clipboard_thread, saved_clip);
         if (t) g_thread_unref(t);
         else   g_free(saved_clip);
     }
@@ -144,21 +144,21 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
 }
 
 static char *deliver_llm_cleanup(
-    const VollyConfig    *cfg,
+    const RosieConfig    *cfg,
     const char           *raw_text,
     const char           *app_profile,
-    VollyPipelineStreamCb on_partial,
+    RosiePipelineStreamCb on_partial,
     void                 *userdata
 ) {
     return vox_llm_backend()->cleanup(cfg, raw_text, app_profile, on_partial, userdata);
 }
 
 static char *deliver_llm_transform(
-    const VollyConfig    *cfg,
+    const RosieConfig    *cfg,
     const char           *selection,
     const char           *instruction,
     const char           *app_profile,
-    VollyPipelineStreamCb on_partial,
+    RosiePipelineStreamCb on_partial,
     void                 *userdata
 ) {
     return vox_llm_backend()->transform(cfg, selection, instruction, app_profile, on_partial, userdata);
@@ -198,12 +198,12 @@ char *vox_deliver_process_transcript_ex(
         g_unlink(paths->edit_selection);
     }
 
-    static const VollyPipelineLlmOps kOps = {
+    static const RosiePipelineLlmOps kOps = {
         .cleanup   = deliver_llm_cleanup,
         .transform = deliver_llm_transform,
     };
 
-    VollyPipelineInput pin = {
+    RosiePipelineInput pin = {
         .cfg              = cfg,
         .raw_transcript   = raw_transcript,
         .pause_buffer     = buffered,
@@ -221,51 +221,51 @@ char *vox_deliver_process_transcript_ex(
         .userdata         = (void *)paths,
     };
 
-    VollyPipelineResult res;
-    volly_pipeline_process_transcript(&pin, &res);
+    RosiePipelineResult res;
+    rosie_pipeline_process_transcript(&pin, &res);
 
     g_unlink(paths->live_preview);
     g_unlink(paths->live_preview_json);
     g_unlink(paths->stream_text);
     vox_compositor_clear(&wctx);
 
-    if (res.action == VOLLY_PIPE_BUFFERED) {
+    if (res.action == ROSIE_PIPE_BUFFERED) {
         if (res.new_pause_buffer && *res.new_pause_buffer) {
             vox_write_atomic(paths->pause_buffer, res.new_pause_buffer);
         }
-        volly_pipeline_result_clear(&res);
+        rosie_pipeline_result_clear(&res);
         return NULL;
     }
 
-    if (res.action == VOLLY_PIPE_LANG_SWITCH && res.next_lang[0]) {
+    if (res.action == ROSIE_PIPE_LANG_SWITCH && res.next_lang[0]) {
         vox_write_atomic(paths->active_lang, res.next_lang);
         const VoxAsrBackend *asr = vox_asr_backend();
         if (asr->set_language) asr->set_language(paths, res.next_lang);
-        volly_pipeline_result_clear(&res);
+        rosie_pipeline_result_clear(&res);
         return NULL;
     }
 
-    if (res.action == VOLLY_PIPE_REMEMBER_WORD && res.final_text && *res.final_text) {
+    if (res.action == ROSIE_PIPE_REMEMBER_WORD && res.final_text && *res.final_text) {
         g_autofree char *cfg_p = vox_config_default_path();
-        if (volly_config_add_vocab(cfg_p, res.final_text)) {
+        if (rosie_config_add_vocab(cfg_p, res.final_text)) {
             g_autofree char *njson = g_strdup_printf(
                 "{\"summary\":\"Remembered\",\"body\":\"Added \\\"%s\\\" to vocabulary\",\"urgency\":\"normal\"}",
                 res.final_text
             );
             vox_write_atomic(paths->last_notice, njson);
         }
-        volly_pipeline_result_clear(&res);
+        rosie_pipeline_result_clear(&res);
         return NULL;
     }
 
-    if (res.action == VOLLY_PIPE_SEND_ONLY) {
+    if (res.action == ROSIE_PIPE_SEND_ONLY) {
         if (auto_submit_out) *auto_submit_out = true;
-        volly_pipeline_result_clear(&res);
+        rosie_pipeline_result_clear(&res);
         return NULL;
     }
 
-    if (res.action != VOLLY_PIPE_DELIVER || !res.final_text || !*res.final_text) {
-        volly_pipeline_result_clear(&res);
+    if (res.action != ROSIE_PIPE_DELIVER || !res.final_text || !*res.final_text) {
+        rosie_pipeline_result_clear(&res);
         return NULL;
     }
 
@@ -274,7 +274,7 @@ char *vox_deliver_process_transcript_ex(
 
     if (auto_submit_out) *auto_submit_out = res.auto_submit;
     char *paste_out = g_strdup(res.paste_text ? res.paste_text : res.final_text);
-    volly_pipeline_result_clear(&res);
+    rosie_pipeline_result_clear(&res);
     return paste_out;
 }
 

@@ -5,13 +5,13 @@
  *   2. embedding_model.onnx : 76-frame sliding mel window (step 8)     -> 96-dim speech embedding
  *   3. <wake_model>.onnx    : 16-frame sliding embedding window        -> wake probability [0..1]
  *
- * Strictly opt-in ([wake] enabled = true in ~/.config/volly/config.toml).
+ * Strictly opt-in ([wake] enabled = true in ~/.config/rosie/config.toml).
  */
 #include "wake.h"
 
 #include "audio/audio.h"
-#ifdef VOLLY_HAS_MTMD
-  #include "core/volly_gemma_ctx.h"
+#ifdef ROSIE_HAS_MTMD
+  #include "core/rosie_gemma_ctx.h"
 #endif
 
 #include <glib.h>
@@ -33,7 +33,7 @@
 #define OWW_HIST_SAMPLES  (16000 * 2) /* 2.0 s rolling PCM history for Stage-2 Gemma 4 verification */
 
 char *vox_wake_models_dir(void) {
-    return g_build_filename(g_get_user_data_dir(), "volly", "wake", NULL);
+    return g_build_filename(g_get_user_data_dir(), "rosie", "wake", NULL);
 }
 
 static char *resolve_wake_model_path(const char *spec) {
@@ -371,7 +371,7 @@ static gpointer wake_worker_thread(gpointer arg) {
         }
         g_mutex_unlock(&e->lock);
 
-        /* Continuous streaming keeps the 16-frame embedding window hot so "Hey Volly" fires on the 1st try! */
+        /* Continuous streaming keeps the 16-frame embedding window hot so "Hey Rosie" fires on the 1st try! */
         if (!run_stage_mel(e, frame)) continue;
         while (e->mel_frames >= OWW_MEL_WINDOW && e->mel_since_emb >= OWW_MEL_STEP) {
             e->mel_since_emb -= OWW_MEL_STEP;
@@ -396,7 +396,7 @@ static gpointer wake_worker_thread(gpointer arg) {
 
             /* Stage-2 resident Gemma 4 Audio Keyword Gate (~95 ms, 0 idle GPU, kills YouTube false wakes!) */
             bool confirmed = true;
-#ifdef VOLLY_HAS_MTMD
+#ifdef ROSIE_HAS_MTMD
             g_mutex_lock(&e->lock);
             size_t snap_n = copy_hist_snapshot_locked(e, snap_2s);
             bool do_verify = e->cfg_copy.wake_verify_audio;
@@ -405,11 +405,11 @@ static gpointer wake_worker_thread(gpointer arg) {
             if (do_verify && snap_n >= 4800) {
                 char heard[128] = {0};
                 double v_ms = 0.0;
-                VollyWakeVerifyResult vr = volly_gemma_verify_wake_audio(
+                RosieWakeVerifyResult vr = rosie_gemma_verify_wake_audio(
                     &e->cfg_copy, e->wake_model_name, snap_2s, snap_n, heard, sizeof(heard), &v_ms
                 );
-                if (vr == VOLLY_WAKE_VERIFY_REJECTED) {
-                    fprintf(stderr, "volly: wake-word rejected by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)\n",
+                if (vr == ROSIE_WAKE_VERIFY_REJECTED) {
+                    fprintf(stderr, "rosie: wake-word rejected by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)\n",
                             (double)score, heard, v_ms);
                     fflush(stderr);
                     e->last_reject_us = g_get_monotonic_time();
@@ -418,8 +418,8 @@ static gpointer wake_worker_thread(gpointer arg) {
                     e->mel_since_emb  = 0;
                     e->emb_frames     = 0;
                     confirmed         = false;
-                } else if (vr == VOLLY_WAKE_VERIFY_CONFIRMED) {
-                    fprintf(stderr, "volly: wake-word CONFIRMED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)\n",
+                } else if (vr == ROSIE_WAKE_VERIFY_CONFIRMED) {
+                    fprintf(stderr, "rosie: wake-word CONFIRMED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)\n",
                             (double)score, heard, v_ms);
                     fflush(stderr);
                 } else {
@@ -454,7 +454,7 @@ static VoxWakeEngine *oww_create(void) {
 
     VoxWakeEngine *e = g_new0(VoxWakeEngine, 1);
     e->ort = ort;
-    OrtStatus *st = ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "volly-wake", &e->env);
+    OrtStatus *st = ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "rosie-wake", &e->env);
     if (st) {
         ort->ReleaseStatus(st);
         g_free(e);
@@ -512,7 +512,7 @@ static bool oww_start(VoxWakeEngine *e, const VoxConfig *cfg, VoxWakeTriggerCb c
     e->hit_streak    = 0;
     e->threshold     = cfg->wake_threshold;
     e->cooldown_ms   = cfg->wake_cooldown_ms;
-    g_strlcpy(e->wake_model_name, cfg->wake_model ? cfg->wake_model : "hey_volly", sizeof(e->wake_model_name));
+    g_strlcpy(e->wake_model_name, cfg->wake_model ? cfg->wake_model : "hey_rosie", sizeof(e->wake_model_name));
     e->on_wake       = cb;
     e->userdata      = userdata;
     g_mutex_unlock(&e->lock);
@@ -524,7 +524,7 @@ static bool oww_start(VoxWakeEngine *e, const VoxConfig *cfg, VoxWakeTriggerCb c
         return false;
     }
 
-    e->worker = g_thread_new("volly-wake", wake_worker_thread, e);
+    e->worker = g_thread_new("rosie-wake", wake_worker_thread, e);
     return true;
 }
 
@@ -555,7 +555,7 @@ static bool oww_check_health(const VoxConfig *cfg, char *detail_out, size_t deta
     bool ok_wake = wake_path && g_file_test(wake_path, G_FILE_TEST_EXISTS);
 
     if (!ok_mel || !ok_emb || !ok_wake) {
-        snprintf(detail_out, detail_cap, "missing ONNX models in %s (run: volly wake setup %s)",
+        snprintf(detail_out, detail_cap, "missing ONNX models in %s (run: rosie wake setup %s)",
                  dir, cfg->wake_model ? cfg->wake_model : "hey_jarvis");
         return false;
     }

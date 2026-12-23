@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Universal cross-distro installer for Volly (native C17 Wayland HUD & unified Gemma 4 Audio engine).
+# Universal cross-distro installer for Rosie (native C17 Wayland HUD & unified Gemma 4 Audio engine).
 # Usage:
 #   ./install.sh                  # check deps, build with build.conf, install & enable systemd unit
 #   ./install.sh --deps           # also install missing build/runtime packages + pull gemma4:e4b if Ollama present
@@ -152,7 +152,7 @@ make -j"$(nproc)" "${MAKE_ARGS[@]}"
 make install "${MAKE_ARGS[@]}"
 
 if (( SETUP_WAKE == 1 )); then
-    "$BIN_DIR/volly" wake setup
+    "$BIN_DIR/rosie" wake setup
 fi
 
 # Ensure unified Gemma 4 Audio model is available when --deps is passed (reuses local Ollama blobs)
@@ -169,22 +169,22 @@ rm -f \
     "$BIN_DIR/voxtype-notice-bridge" \
     "$BIN_DIR/voxglow" \
     "$BIN_DIR/voxglow-pause" \
-    "$BIN_DIR/volly-pause"
+    "$BIN_DIR/rosie-pause"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     systemctl --user disable --now voxglow.service >/dev/null 2>&1 || true
     rm -f "$SYSTEMD_DIR/voxglow.service"
     systemctl --user daemon-reload
-    systemctl --user enable --now volly.service
-    systemctl --user restart volly.service
+    systemctl --user enable --now rosie.service
+    systemctl --user restart rosie.service
 fi
 
 echo ""
-echo "volly built and installed to $BIN_DIR/volly (ASR=${ASR_BE}, PREVIEW=${PREVIEW_BE}, LLM=${LLM_BE})."
+echo "rosie built and installed to $BIN_DIR/rosie (ASR=${ASR_BE}, PREVIEW=${PREVIEW_BE}, LLM=${LLM_BE})."
 echo "Next steps:"
 if (( NEED_MTMD == 1 )); then
     echo "  ollama pull gemma4:e4b   # (or gemma4:e2b for 8 GB GPUs) if not already downloaded"
 fi
-echo "  volly init               # generate starter ~/.config/volly/config.toml (if missing)"
-echo "  volly doctor             # verify Gemma 4 Audio, LLM, and Wayland tools"
-echo "  volly preview            # showcase the HUD live on screen"
+echo "  rosie init               # generate starter ~/.config/rosie/config.toml (if missing)"
+echo "  rosie doctor             # verify Gemma 4 Audio, LLM, and Wayland tools"
+echo "  rosie preview            # showcase the HUD live on screen"

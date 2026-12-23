@@ -7,7 +7,7 @@
 #include <string.h>
 
 char *vox_theme_colors_path(void) {
-    const char *env = g_getenv("VOLLY_COLORS_CONF");
+    const char *env = g_getenv("ROSIE_COLORS_CONF");
     if (env && *env) return g_strdup(env);
     return g_build_filename(g_get_user_config_dir(), "hypr", "colors.conf", NULL);
 }

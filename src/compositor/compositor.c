@@ -1,5 +1,9 @@
-/* Compile-time gated Hyprland / Sway / Niri active-window adapter. */
+/* Compile-time gated Hyprland / Sway / Niri active-window & cross-distro shortcut adapter. */
 #include "compositor.h"
+
+#include "core/rosie_base.h"
+#include "core/rosie_shortcuts.h"
+#include "shortcut_portal.h"
 
 #include <glib.h>
 #include <json-glib/json-glib.h>
@@ -36,19 +40,19 @@ static const char *classify_profile(const char *app_class, const char *title) {
 }
 
 const char *vox_compositor_name(void) {
-#if VOLLY_ENABLE_HYPRLAND
+#if ROSIE_ENABLE_HYPRLAND
     if (g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return "hyprland";
 #endif
-#if VOLLY_ENABLE_SWAY
+#if ROSIE_ENABLE_SWAY
     if (g_getenv("SWAYSOCK")) return "sway";
 #endif
-#if VOLLY_ENABLE_NIRI
+#if ROSIE_ENABLE_NIRI
     if (g_getenv("NIRI_SOCKET")) return "niri";
 #endif
     return "wayland";
 }
 
-#if VOLLY_ENABLE_HYPRLAND
+#if ROSIE_ENABLE_HYPRLAND
 static bool query_hyprland(VoxWindowContext *ctx) {
     const char *argv[] = {"hyprctl", "activewindow", "-j", NULL};
     g_autofree char *out = NULL;
@@ -73,7 +77,7 @@ static bool query_hyprland(VoxWindowContext *ctx) {
 }
 #endif
 
-#if VOLLY_ENABLE_NIRI
+#if ROSIE_ENABLE_NIRI
 static bool query_niri(VoxWindowContext *ctx) {
     const char *argv[] = {"niri", "msg", "-j", "focused-window", NULL};
     g_autofree char *out = NULL;
@@ -100,13 +104,13 @@ static bool query_niri(VoxWindowContext *ctx) {
 
 void vox_compositor_query_active(VoxWindowContext *ctx) {
     *ctx = (VoxWindowContext){ .profile = "prose" };
-#if VOLLY_ENABLE_HYPRLAND
+#if ROSIE_ENABLE_HYPRLAND
     if (g_getenv("HYPRLAND_INSTANCE_SIGNATURE") && query_hyprland(ctx)) {
         ctx->profile = classify_profile(ctx->app_class, ctx->title);
         return;
     }
 #endif
-#if VOLLY_ENABLE_NIRI
+#if ROSIE_ENABLE_NIRI
     if (g_getenv("NIRI_SOCKET") && query_niri(ctx)) {
         ctx->profile = classify_profile(ctx->app_class, ctx->title);
         return;
@@ -122,7 +126,7 @@ void vox_compositor_clear(VoxWindowContext *ctx) {
 }
 
 void vox_compositor_set_submap(const char *submap) {
-#if VOLLY_ENABLE_HYPRLAND
+#if ROSIE_ENABLE_HYPRLAND
     if (!submap || !*submap || !g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return;
     g_autofree char *expr = g_strdup_printf("hl.dsp.submap(\"%s\")", submap);
     const char *argv[] = {"hyprctl", "dispatch", expr, NULL};
@@ -136,4 +140,239 @@ void vox_compositor_set_submap(const char *submap) {
 
 void vox_compositor_reset_submap(void) {
     vox_compositor_set_submap("reset");
+}
+
+/* ============================================================================
+ * Cross-Distro Global Shortcut Backend Vtable
+ *   1. Hyprland (Hyprlua `rosie-shortcuts.lua` or classic `rosie-shortcuts.conf`)
+ *   2. Sway     (`~/.config/sway/rosie-shortcuts.conf` + `swaymsg reload`)
+ *   3. Niri     (`~/.config/niri/rosie-shortcuts.kdl`)
+ *   4. XDG Desktop Portal `GlobalShortcuts` over GDBus (Ubuntu/GNOME, Fedora/KDE, COSMIC)
+ * ============================================================================ */
+
+typedef struct {
+    const char *name;
+    bool (*probe)(void);
+    void (*sync)(const VoxConfig *cfg);
+    void (*start_daemon)(const VoxConfig *cfg);
+    void (*stop_daemon)(void);
+} RosieShortcutBackend;
+
+static bool write_if_changed(const char *path, const char *content) {
+    char *old = rosie_fs_read_file(path, NULL);
+    bool same = (old && strcmp(old, content) == 0);
+    free(old);
+    if (same) return false;
+    g_autofree char *dir = g_path_get_dirname(path);
+    if (dir && *dir) g_mkdir_with_parents(dir, 0755);
+    return rosie_fs_write_atomic(path, content, strlen(content));
+}
+
+#if ROSIE_ENABLE_HYPRLAND
+static void format_hyprlua_combo(const RosieShortcutSpec *spec, bool altgr, char *out, size_t cap) {
+    char buf[96] = "";
+    if (spec->mods & ROSIE_MOD_SUPER) strncat(buf, "SUPER + ", sizeof(buf) - strlen(buf) - 1);
+    if (spec->mods & ROSIE_MOD_CTRL)  strncat(buf, "CTRL + ",  sizeof(buf) - strlen(buf) - 1);
+    if (spec->mods & ROSIE_MOD_ALT)   strncat(buf, altgr ? "MOD5 + " : "ALT + ", sizeof(buf) - strlen(buf) - 1);
+    if (spec->mods & ROSIE_MOD_SHIFT) strncat(buf, "SHIFT + ", sizeof(buf) - strlen(buf) - 1);
+    strncat(buf, spec->key, sizeof(buf) - strlen(buf) - 1);
+    rosie_strlcpy(out, buf, cap);
+}
+
+static bool hypr_sc_probe(void) {
+    return g_getenv("HYPRLAND_INSTANCE_SIGNATURE") != NULL;
+}
+
+static void hypr_sc_sync(const VoxConfig *cfg) {
+    const char *home = g_get_home_dir();
+    if (!home || !*home) return;
+
+    g_autofree char *lua_main  = g_build_filename(home, ".config", "hypr", "hyprland.lua", NULL);
+    g_autofree char *lua_file  = g_build_filename(home, ".config", "hypr", "rosie-shortcuts.lua", NULL);
+    g_autofree char *conf_file = g_build_filename(home, ".config", "hypr", "rosie-shortcuts.conf", NULL);
+
+    bool use_lua = g_file_test(lua_main, G_FILE_TEST_EXISTS);
+    RosieStr buf;
+    rosie_str_init(&buf, 2048);
+
+    if (use_lua) {
+        rosie_str_append(&buf, "-- Auto-managed by Rosie (`rosie settings` -> Keys). Do not hand-edit.\n");
+        for (int i = 0; i < ROSIE_SC_COUNT; i++) {
+            const RosieShortcutMeta *meta = rosie_shortcut_meta((RosieShortcutId)i);
+            const char *cur = cfg->shortcuts[i] ? cfg->shortcuts[i] : "";
+            RosieShortcutSpec sp;
+            if (!rosie_shortcut_parse(cur, &sp)) continue;
+            int variants = (sp.mods & ROSIE_MOD_ALT) ? 2 : 1;
+            for (int v = 0; v < variants; v++) {
+                char lcombo[96];
+                format_hyprlua_combo(&sp, v == 1, lcombo, sizeof(lcombo));
+                /* Use Lua closures (`function() ... hl.exec_cmd(...) end`) — immune to Hyprlua 0.57+
+                 * HL.Dispatcher registry expiration across reloads, and notifies `_G.rosie_mark_chord`
+                 * so Right Ctrl + Right Alt + <Key> works without triggering RCtrl+RAlt tap-to-toggle!
+                 */
+                rosie_str_append_fmt(
+                    &buf,
+                    "hl.bind(\"%s\", function() if _G.rosie_mark_chord then _G.rosie_mark_chord() end; hl.exec_cmd(\"%s\") end, { desc = \"Rosie %s\" })\n",
+                    lcombo, meta->cli_command, meta->label
+                );
+            }
+        }
+        write_if_changed(lua_file, buf.data ? buf.data : "");
+        rosie_str_clear(&buf);
+        /* Do NOT auto-run `hyprctl reload` on Hyprland 0.57+ Lua — it can desync in-memory
+         * Lua callback refs while the compositor is running. `rosie-shortcuts.lua` is written
+         * atomically and picked up cleanly on user-triggered reload or next session.
+         */
+    } else {
+        rosie_str_append(&buf, "# Auto-managed by Rosie (`rosie settings` -> Keys). Source from hyprland.conf.\n");
+        for (int i = 0; i < ROSIE_SC_COUNT; i++) {
+            const RosieShortcutMeta *meta = rosie_shortcut_meta((RosieShortcutId)i);
+            const char *cur = cfg->shortcuts[i] ? cfg->shortcuts[i] : "";
+            RosieShortcutSpec sp;
+            if (!rosie_shortcut_parse(cur, &sp)) continue;
+            int variants = (sp.mods & ROSIE_MOD_ALT) ? 2 : 1;
+            for (int v = 0; v < variants; v++) {
+                char mods[64], key[32];
+                if (rosie_shortcut_to_hypr(&sp, v == 1, mods, sizeof(mods), key, sizeof(key))) {
+                    rosie_str_append_fmt(&buf, "bindd = %s, %s, Rosie %s, exec, %s\n",
+                                         mods, key, meta->label, meta->cli_command);
+                }
+            }
+        }
+        bool changed = write_if_changed(conf_file, buf.data ? buf.data : "");
+        rosie_str_clear(&buf);
+        if (changed) {
+            const char *argv[] = { "hyprctl", "reload", NULL };
+            g_spawn_sync(NULL, (char **)argv, NULL,
+                         G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                         NULL, NULL, NULL, NULL, NULL, NULL);
+        }
+    }
+}
+#endif
+
+#if ROSIE_ENABLE_SWAY
+static bool sway_sc_probe(void) {
+    return g_getenv("SWAYSOCK") != NULL;
+}
+
+static void sway_sc_sync(const VoxConfig *cfg) {
+    const char *home = g_get_home_dir();
+    if (!home || !*home) return;
+    g_autofree char *path = g_build_filename(home, ".config", "sway", "rosie-shortcuts.conf", NULL);
+    RosieStr buf;
+    rosie_str_init(&buf, 1024);
+    rosie_str_append(&buf, "# Auto-managed by Rosie (`rosie settings` -> Keys). Include from ~/.config/sway/config.\n");
+    for (int i = 0; i < ROSIE_SC_COUNT; i++) {
+        const RosieShortcutMeta *meta = rosie_shortcut_meta((RosieShortcutId)i);
+        const char *cur = cfg->shortcuts[i] ? cfg->shortcuts[i] : "";
+        RosieShortcutSpec sp;
+        char combo[96];
+        if (rosie_shortcut_parse(cur, &sp) && rosie_shortcut_to_sway(&sp, combo, sizeof(combo))) {
+            rosie_str_append_fmt(&buf, "bindsym %s exec %s\n", combo, meta->cli_command);
+        }
+    }
+    bool changed = write_if_changed(path, buf.data ? buf.data : "");
+    rosie_str_clear(&buf);
+    if (changed) {
+        const char *argv[] = { "swaymsg", "reload", NULL };
+        g_spawn_sync(NULL, (char **)argv, NULL,
+                     G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                     NULL, NULL, NULL, NULL, NULL, NULL);
+    }
+}
+#endif
+
+#if ROSIE_ENABLE_NIRI
+static bool niri_sc_probe(void) {
+    return g_getenv("NIRI_SOCKET") != NULL;
+}
+
+static void niri_sc_sync(const VoxConfig *cfg) {
+    const char *home = g_get_home_dir();
+    if (!home || !*home) return;
+    g_autofree char *path = g_build_filename(home, ".config", "niri", "rosie-shortcuts.kdl", NULL);
+    RosieStr buf;
+    rosie_str_init(&buf, 1024);
+    rosie_str_append(&buf, "// Auto-managed by Rosie (`rosie settings` -> Keys). Include inside binds { }.\n");
+    for (int i = 0; i < ROSIE_SC_COUNT; i++) {
+        const RosieShortcutMeta *meta = rosie_shortcut_meta((RosieShortcutId)i);
+        const char *cur = cfg->shortcuts[i] ? cfg->shortcuts[i] : "";
+        RosieShortcutSpec sp;
+        char combo[96];
+        if (rosie_shortcut_parse(cur, &sp) && rosie_shortcut_to_niri(&sp, combo, sizeof(combo))) {
+            /* Split CLI command tokens cleanly into KDL `spawn "a" "b" ...;` */
+            g_auto(GStrv) toks = g_strsplit(meta->cli_command, " ", -1);
+            rosie_str_append_fmt(&buf, "%s { spawn", combo);
+            for (int t = 0; toks && toks[t]; t++) {
+                if (toks[t][0]) rosie_str_append_fmt(&buf, " \"%s\"", toks[t]);
+            }
+            rosie_str_append(&buf, "; }\n");
+        }
+    }
+    write_if_changed(path, buf.data ? buf.data : "");
+    rosie_str_clear(&buf);
+}
+#endif
+
+static bool portal_sc_probe(void) {
+    return rosie_shortcut_portal_available();
+}
+
+static void portal_sc_sync(const VoxConfig *cfg) {
+    /* Live daemon binds & refreshes portal shortcuts via its persistent D-Bus session. */
+    rosie_shortcut_portal_start(cfg);
+}
+
+static const RosieShortcutBackend kShortcutBackends[] = {
+#if ROSIE_ENABLE_HYPRLAND
+    { .name = "hyprland",   .probe = hypr_sc_probe,   .sync = hypr_sc_sync,   .start_daemon = hypr_sc_sync,   .stop_daemon = NULL },
+#endif
+#if ROSIE_ENABLE_SWAY
+    { .name = "sway",       .probe = sway_sc_probe,   .sync = sway_sc_sync,   .start_daemon = sway_sc_sync,   .stop_daemon = NULL },
+#endif
+#if ROSIE_ENABLE_NIRI
+    { .name = "niri",       .probe = niri_sc_probe,   .sync = niri_sc_sync,   .start_daemon = niri_sc_sync,   .stop_daemon = NULL },
+#endif
+    { .name = "xdg-portal", .probe = portal_sc_probe, .sync = portal_sc_sync, .start_daemon = portal_sc_sync, .stop_daemon = rosie_shortcut_portal_stop },
+};
+
+static const RosieShortcutBackend *pick_shortcut_backend(void) {
+    for (size_t i = 0; i < G_N_ELEMENTS(kShortcutBackends); i++) {
+        if (kShortcutBackends[i].probe && kShortcutBackends[i].probe()) {
+            return &kShortcutBackends[i];
+        }
+    }
+    return NULL;
+}
+
+const char *vox_compositor_shortcuts_backend(void) {
+    const RosieShortcutBackend *b = pick_shortcut_backend();
+    if (!b) return "none";
+#if ROSIE_ENABLE_HYPRLAND
+    if (strcmp(b->name, "hyprland") == 0) {
+        const char *home = g_get_home_dir();
+        if (home && *home) {
+            g_autofree char *lua_main = g_build_filename(home, ".config", "hypr", "hyprland.lua", NULL);
+            return g_file_test(lua_main, G_FILE_TEST_EXISTS) ? "hyprland-lua" : "hyprland-conf";
+        }
+    }
+#endif
+    return b->name;
+}
+
+void vox_compositor_sync_shortcuts(const VoxConfig *cfg) {
+    if (!cfg) return;
+    const RosieShortcutBackend *b = pick_shortcut_backend();
+    if (b && b->sync) b->sync(cfg);
+}
+
+void vox_compositor_shortcuts_daemon_start(const VoxConfig *cfg) {
+    if (!cfg) return;
+    const RosieShortcutBackend *b = pick_shortcut_backend();
+    if (b && b->start_daemon) b->start_daemon(cfg);
+}
+
+void vox_compositor_shortcuts_daemon_stop(void) {
+    rosie_shortcut_portal_stop();
 }

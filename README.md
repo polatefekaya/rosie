@@ -1,8 +1,8 @@
-# Volly
+# Rosie
 
-A fully standalone native **C17** local voice-dictation engine & ambient-glow Wayland HUD powered by built-in [**whisper.cpp**](https://github.com/ggml-org/whisper.cpp) GPU ASR, [**openWakeWord**](https://github.com/dscripka/openWakeWord) (*"Hey Volly"*), and local LLMs like [**Ollama**](https://ollama.com) (`gemma4:e2b`).
+A fully standalone native **C17** local voice-dictation engine & ambient-glow Wayland HUD powered by built-in [**whisper.cpp**](https://github.com/ggml-org/whisper.cpp) GPU ASR, [**openWakeWord**](https://github.com/dscripka/openWakeWord) (*"Hey Rosie"*), and local LLMs like [**Ollama**](https://ollama.com) (`gemma4:e2b`).
 
-`Volly` compiles into a single native C17 binary with **zero external dictation daemon required**: one resident `whisper.cpp` GPU model and one PipeWire/Pulse mic stream drive the 144 Hz Material 3 ambient-glow overlay, kinetic volume-expressive live captions, final Whisper transcription, local LLM copy-editing, Voice Edit, and Wayland clipboard-preserving paste — all in-process. Prefer an external ASR daemon like [**Voxtype**](https://voxtype.io) or a custom pipeline? Switch `ASR_BACKEND=voxtype|stdin` in [`build.conf`](build.conf) and rebuild with zero `.c` edits.
+`Rosie` compiles into a single native C17 binary with **zero external dictation daemon required**: one resident `whisper.cpp` GPU model and one PipeWire/Pulse mic stream drive the 144 Hz Material 3 ambient-glow overlay, kinetic volume-expressive live captions, final Whisper transcription, local LLM copy-editing, Voice Edit, and Wayland clipboard-preserving paste — all in-process. Prefer an external ASR daemon like [**Voxtype**](https://voxtype.io) or a custom pipeline? Switch `ASR_BACKEND=voxtype|stdin` in [`build.conf`](build.conf) and rebuild with zero `.c` edits.
 
 ## Highlights
 
@@ -11,24 +11,24 @@ A fully standalone native **C17** local voice-dictation engine & ambient-glow Wa
   - **0.00% idle CPU:** When hidden, the 60 FPS frame timer is completely detached and the daemon sleeps on Linux `inotify` (`GFileMonitor`) and non-blocking Unix socket I/O.
   - Strictly compiled with `-std=c17 -Wall -Wextra -Wpedantic -Wshadow` and verified clean under AddressSanitizer + UndefinedBehaviorSanitizer (`BUILD_PROFILE=debug`).
 - **Ambient edge-anchored glow behind a borderless pill:**
-  - Inspired by Google's AI-era Material 3 / Gemini overlay aesthetic, `volly` paints a continuously flowing 3-color light wash emerging seamlessly from the anchored screen edge behind a borderless tonal pill on Wayland's `overlay` layer (above fullscreen apps, 100% click-through, never stealing focus).
+  - Inspired by Google's AI-era Material 3 / Gemini overlay aesthetic, `rosie` paints a continuously flowing 3-color light wash emerging seamlessly from the anchored screen edge behind a borderless tonal pill on Wayland's `overlay` layer (above fullscreen apps, 100% click-through, never stealing focus).
   - Clean humanist sans-serif typography (`Adwaita Sans` / `Fira Sans` / `Noto Sans`) and live Matugen wallpaper color sync (`~/.config/hypr/colors.conf`) with a dark Material 3 fallback.
 - **7 anchorable positions & curated palettes (max 3 colors):**
   - Stick the HUD to `bottom-center`, `bottom-left`, `bottom-right`, `top-center`, `top-left`, `top-right`, or `center` — with automatic edge-aware glow & caption alignment.
-  - Palettes: `gemini` *(default)*, `matugen`, `aurora`, `sunset`, or custom `[themes]` mapped per language (`[language.themes]`). Changes in `~/.config/volly/config.toml` hot-reload live.
+  - Palettes: `gemini` *(default)*, `matugen`, `aurora`, `sunset`, or custom `[themes]` mapped per language (`[language.themes]`). Changes in `~/.config/rosie/config.toml` hot-reload live.
 - **Standalone C17 Whisper.cpp ASR + Shared GPU Model & Single Mic Stream (`ASR_BACKEND=builtin`):**
   - Shares **one** resident `whisper.cpp` GPU context (`large-v3-turbo` on Vulkan/CUDA/ROCm) between live kinetic preview and final transcription — cutting VRAM usage in half (~1.6 GB saved vs running a separate daemon).
   - Opens **one** PipeWire/Pulse mic stream per session feeding HUD waveform bars, live preview, and the dynamic growable PCM buffer (freed back to 0 bytes immediately on idle, plus optional `on_demand_loading = true` for low-VRAM laptops).
   - Preserves your Wayland clipboard automatically (`restore_clipboard = true`) and detects terminals (`Ctrl+Shift+V` vs `Ctrl+V`).
-- **Hands-free *"Hey Volly"* Wake-Word + Auto-Stop on Silence + Voice Commands:**
-  - Bundled custom `hey_volly.onnx` wake-word model (`WAKE_BACKEND=openwakeword`, ~1.2% CPU), configurable silence auto-stop (`auto_stop_silence_ms = 3200`), and opt-in bilingual voice commands (`[commands]`).
+- **Hands-free *"Hey Rosie"* Wake-Word + Auto-Stop on Silence + Voice Commands:**
+  - Bundled custom `hey_rosie.onnx` wake-word model (`WAKE_BACKEND=openwakeword`, ~1.2% CPU), configurable silence auto-stop (`auto_stop_silence_ms = 3200`), and opt-in bilingual voice commands (`[commands]`).
 - **144 Hz Kinetic Live Captions & Token-by-Token Polishing:**
   - **Live preview while speaking (`PREVIEW_BACKEND=whispercpp`):** Displays volume-expressive spring-animated words directly above/below the pill while speaking.
   - **Zero-flicker LLM token streaming (`stream: true` SSE):** When you stop speaking, the live preview stays calmly visible until the very first cleaned `gemma4:e2b` token streams in, smoothly polishing your text token by token before pasting.
 - **Pause & resume mid-thought:**
-  - Rapidly double-tap `Right Ctrl` while recording to pause without burning your recording timer; double-tap `Right Ctrl` again to resume. `volly` buffers segments in RAM and stitches everything into one unified LLM cleanup pass at the end.
+  - Rapidly double-tap `Right Ctrl` while recording to pause without burning your recording timer; double-tap `Right Ctrl` again to resume. `rosie` buffers segments in RAM and stitches everything into one unified LLM cleanup pass at the end.
 - **Voice Edit (Transform Selection):**
-  - Highlight any text anywhere on Wayland, press `Ctrl + Alt + E`, speak an instruction (*"translate to Turkish"*, *"make this shorter"*, *"turn this into a C17 struct"*), and press `Ctrl + Alt + E` again — `volly` transforms and replaces the selection in place locally.
+  - Highlight any text anywhere on Wayland, press `Ctrl + Alt + E`, speak an instruction (*"translate to Turkish"*, *"make this shorter"*, *"turn this into a C17 struct"*), and press `Ctrl + Alt + E` again — `rosie` transforms and replaces the selection in place locally.
 - **Instant Voice Snippets (`[snippets]`):**
   - Deterministic 0 ms macro expansions handled directly in C before the LLM (URLs, emails, boilerplate templates — never hallucinated).
 - **Faithful Local Cleanup, App-Aware Context & Personal Vocabulary:**
@@ -71,8 +71,8 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
 1. **Clone, build, and install:**
 
    ```bash
-   git clone https://github.com/polatefekaya/volly.git
-   cd volly
+   git clone https://github.com/polatefekaya/rosie.git
+   cd rosie
    ./install.sh --deps   # auto-detects Arch/Fedora/Debian/openSUSE deps, builds & enables service
    ```
 
@@ -81,14 +81,14 @@ Runtime & build packages: `gcc` (or `clang`), `make`, `pkg-config`, `gtk4`, `gtk
 2. **Initialize config & verify your setup:**
 
    ```bash
-   volly init       # creates starter ~/.config/volly/config.toml if missing
-   volly doctor     # checks ASR daemon, LLM latency, compositor, wtype/wl-copy
-   volly preview    # cycles live demo states on screen (no mic needed)
+   rosie init       # creates starter ~/.config/rosie/config.toml if missing
+   rosie doctor     # checks ASR daemon, LLM latency, compositor, wtype/wl-copy
+   rosie preview    # cycles live demo states on screen (no mic needed)
    ```
 
 3. **Configure Voxtype & Ollama:**
 
-   Adapt [`examples/voxtype-config.toml`](examples/voxtype-config.toml) into `~/.config/voxtype/config.toml` (setting `command = "/home/YOUR_USER/.local/bin/volly postprocess"`). If using Ollama:
+   Adapt [`examples/voxtype-config.toml`](examples/voxtype-config.toml) into `~/.config/voxtype/config.toml` (setting `command = "/home/YOUR_USER/.local/bin/rosie postprocess"`). If using Ollama:
 
    ```bash
    ollama pull gemma4:e2b
@@ -115,18 +115,18 @@ Everything lives in one binary:
 
 | Command | Purpose |
 | :--- | :--- |
-| `volly daemon` *(default)* | Run the Wayland overlay HUD daemon |
-| `volly preview [--position ...] [--palette ...]` | Cycle demo states (`recording → transcribing → delivered → paused → warning`) on screen |
-| `volly postprocess` | Read raw transcript on `stdin`, run Voice Edit, snippets, or faithful LLM cleanup, print to `stdout` |
-| `volly edit [toggle\|start\|cancel]` | Transform highlighted Wayland text by speaking an instruction |
-| `volly pause {rctrl-tap\|pause-toggle\|toggle\|cancel}` | Control recording toggle, double-tap pause/resume, or cancel |
-| `volly notice [summary] [body]` | Push a notice to the HUD (reads `SWAYNC_*` env vars automatically) |
-| `volly lang [toggle\|primary\|secondary\|get]` | Switch active spoken language (primary ↔ secondary) and trigger the HUD flip animation |
-| `volly paste-last` | Re-paste the most recent delivered dictation cleanly (clipboard-preserving) |
-| `volly wake [status\|toggle\|on\|off\|setup]` | Inspect, mute/unmute, or install *"Hey Volly"* openWakeWord ONNX assets |
-| `volly history [pick\|paste <N>\|--json\|clear]` | Browse, fuzzy-pick & paste, export JSON, or clear configurable RAM + optional disk history |
-| `volly doctor` | Verify compiled backends, compositor detection, ASR health, LLM response time, and Wayland tools |
-| `volly init` | Generate a starter `~/.config/volly/config.toml` |
+| `rosie daemon` *(default)* | Run the Wayland overlay HUD daemon |
+| `rosie preview [--position ...] [--palette ...]` | Cycle demo states (`recording → transcribing → delivered → paused → warning`) on screen |
+| `rosie postprocess` | Read raw transcript on `stdin`, run Voice Edit, snippets, or faithful LLM cleanup, print to `stdout` |
+| `rosie edit [toggle\|start\|cancel]` | Transform highlighted Wayland text by speaking an instruction |
+| `rosie pause {rctrl-tap\|pause-toggle\|toggle\|cancel}` | Control recording toggle, double-tap pause/resume, or cancel |
+| `rosie notice [summary] [body]` | Push a notice to the HUD (reads `SWAYNC_*` env vars automatically) |
+| `rosie lang [toggle\|primary\|secondary\|get]` | Switch active spoken language (primary ↔ secondary) and trigger the HUD flip animation |
+| `rosie paste-last` | Re-paste the most recent delivered dictation cleanly (clipboard-preserving) |
+| `rosie wake [status\|toggle\|on\|off\|setup]` | Inspect, mute/unmute, or install *"Hey Rosie"* openWakeWord ONNX assets |
+| `rosie history [pick\|paste <N>\|--json\|clear]` | Browse, fuzzy-pick & paste, export JSON, or clear configurable RAM + optional disk history |
+| `rosie doctor` | Verify compiled backends, compositor detection, ASR health, LLM response time, and Wayland tools |
+| `rosie init` | Generate a starter `~/.config/rosie/config.toml` |
 
 ## Compile-Time Configuration (`build.conf`)
 
@@ -159,9 +159,9 @@ Available options in [`build.conf`](build.conf):
 | `DEFAULT_PREVIEW_MODEL` | `tiny`, `base`, `small`, or `.bin` path | `small` |
 | `BUILD_PROFILE` | `release` (`-O2 -flto`), `debug` (ASan + UBSan) | `release` |
 
-## Runtime Configuration (`~/.config/volly/config.toml`)
+## Runtime Configuration (`~/.config/rosie/config.toml`)
 
-See [`examples/volly-config.toml`](examples/volly-config.toml) for all options (`[hud]` layout/palette/margins/timers and `[llm]` endpoint/model/`disable_thinking`/`app_aware`/`vocabulary`). Environment overrides are also supported: `VOLLY_CONFIG`, `VOLLY_POSITION`, `VOLLY_PALETTE`, `VOLLY_COLORS_CONF`, `VOLLY_OLLAMA_URL`, `VOLLY_OLLAMA_MODEL`, `VOLLY_DOUBLE_TAP_MS`.
+See [`examples/rosie-config.toml`](examples/rosie-config.toml) for all options (`[hud]` layout/palette/margins/timers and `[llm]` endpoint/model/`disable_thinking`/`app_aware`/`vocabulary`). Environment overrides are also supported: `ROSIE_CONFIG`, `ROSIE_POSITION`, `ROSIE_PALETTE`, `ROSIE_COLORS_CONF`, `ROSIE_OLLAMA_URL`, `ROSIE_OLLAMA_MODEL`, `ROSIE_DOUBLE_TAP_MS`.
 
 ## License
 
