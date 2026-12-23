@@ -1,4 +1,4 @@
-/* Pure C17 Platform-Agnostic Visual Grounding & Iterative 1:1 Square Zoom Engine. */
+/* Pure C17 Platform-Agnostic Model-Driven Visual Tool-Cortex (v3.1 — Zero Brittle Heuristics). */
 #include "core/rosie_cu_ground.h"
 
 #include <ctype.h>
@@ -8,19 +8,29 @@
 #include <string.h>
 
 static const char *const k_sys_stage1 =
-    "You are Rosie's Stage-1 OS UI Grounder. You see a full desktop screenshot and a ranked list of "
-    "OCR text labels detected on screen ([id] \"text\" @ (x,y) in 0-1000).\n"
-    "Reply ONLY with ONE JSON object following these strict rules:\n"
-    "1. {\"som\": <id>} - ONLY when OCR text element [id] ITSELF is the exact clickable button, menu item, tab, or link.\n"
-    "2. {\"anchor\": <id>, \"dir\": \"left|right|above|below|near\"} - when the target is a small icon, arrow, '+', 'X', "
-    "checkbox, collapse chevron, or input box NEXT TO / ABOVE / BELOW OCR label [id].\n"
-    "3. {\"box_2d\": [ymin, xmin, ymax, xmax]} - when the target is a standalone visual icon, toolbar button, slider, "
-    "or element with no matching OCR label (0-1000 normalized coordinates).";
+    "You are Rosie's OS Visual Agent. You see a desktop screenshot and a list of visible OCR text labels "
+    "([id] \"text\" @ (x,y) in 0-1000).\n"
+    "Choose the SINGLE best tool and reply ONLY with ONE JSON object:\n"
+    "1. {\"som\": <id>} - ONLY when OCR text [id] ITSELF is the exact clickable button, menu item, tab, or link.\n"
+    "2. {\"anchor\": <id>, \"dir\": \"left|right|above|below|near\"} - when the target is an icon, arrow, control, "
+    "checkbox, radio circle, or input field NEXT TO / ABOVE / BELOW label [id]. Do NOT click the label itself.\n"
+    "3. {\"box_2d\": [ymin, xmin, ymax, xmax]} - when the target is a visual icon, dock app, toolbar glyph, slider, "
+    "or element not best matched by a text label.";
+
+static const char *const k_sys_backtrack =
+    "You are Rosie's OS Visual Agent performing a SECOND-PASS search. The darkened red-hatched region was "
+    "already zoomed in 1:1 and did NOT contain the target.\n"
+    "Search the REST of the screen and reply ONLY with ONE JSON object:\n"
+    "1. {\"som\": <id>} - if an unsearched OCR text label [id] IS the exact target.\n"
+    "2. {\"anchor\": <id>, \"dir\": \"left|right|above|below|near\"} - to zoom 1:1 near unsearched label [id].\n"
+    "3. {\"box_2d\": [ymin, xmin, ymax, xmax]} - to zoom into a different unsearched region.\n"
+    "4. {\"absent\": true} - ONLY if the requested element genuinely does not exist ANYWHERE on this screen.";
 
 static const char *const k_sys_zoom =
-    "You are Rosie's High-Resolution 1:1 Zoom Grounder. You are looking at a crisp zoomed crop of the desktop.\n"
-    "Locate the EXACT UI element to click for the instruction and reply ONLY with JSON:\n"
-    "{\"box_2d\": [ymin, xmin, ymax, xmax]} in 0-1000 coordinates of THIS zoomed crop.";
+    "You are Rosie's 1:1 High-Resolution Microscope. You see a crisp zoomed crop of the desktop.\n"
+    "Reply ONLY with ONE JSON object:\n"
+    "1. {\"box_2d\": [ymin, xmin, ymax, xmax]} - exact 0-1000 bounding box of the target inside THIS zoomed crop.\n"
+    "2. {\"absent\": true} - ONLY if the requested target is completely absent from this zoomed crop.";
 
 bool rosie_cu_rgb_resize_bilinear(const uint8_t *src_rgb, int32_t sw, int32_t sh,
                                   uint8_t *dst_rgb, int32_t dw, int32_t dh) {
@@ -53,8 +63,7 @@ bool rosie_cu_rgb_resize_bilinear(const uint8_t *src_rgb, int32_t sw, int32_t sh
             for (int c = 0; c < 3; c++) {
                 float top = (float)p00[c] * iwx + (float)p10[c] * wx;
                 float bot = (float)p01[c] * iwx + (float)p11[c] * wx;
-                float v   = top * iwy + bot * wy + 0.5f;
-                int iv = (int)v;
+                int iv = (int)(top * iwy + bot * wy + 0.5f);
                 if (iv < 0) iv = 0;
                 if (iv > 255) iv = 255;
                 out[x * 3 + c] = (uint8_t)iv;
@@ -79,9 +88,110 @@ bool rosie_cu_rgb_crop(const uint8_t *src_rgb, int32_t sw, int32_t sh,
     return true;
 }
 
+bool rosie_cu_rgb_fold_ultrawide(const uint8_t *src_rgb, int32_t sw, int32_t sh,
+                                 uint8_t **out_rgb, RosieFoldGeom *geom_out) {
+    if (!src_rgb || !out_rgb || !geom_out || sw <= 0 || sh <= 0) return false;
+    *out_rgb = NULL;
+    memset(geom_out, 0, sizeof(*geom_out));
+    geom_out->orig_w = sw;
+    geom_out->orig_h = sh;
+
+    if ((float)sw <= (float)sh * 2.1f) {
+        geom_out->folded = false;
+        geom_out->out_w = sw;
+        geom_out->out_h = sh;
+        return true;
+    }
+
+    int32_t ov = sw / 16;
+    int32_t half_w = (sw / 2) + ov;
+    if (half_w > sw) half_w = sw;
+    int32_t right_x0 = sw - half_w;
+    int32_t out_h = sh * 2;
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)half_w * (size_t)out_h * 3u);
+    if (!buf) return false;
+
+    const size_t row_bytes = (size_t)half_w * 3u;
+    for (int32_t y = 0; y < sh; y++) {
+        const uint8_t *srow = src_rgb + (size_t)y * (size_t)sw * 3u;
+        memcpy(buf + (size_t)y * row_bytes, srow, row_bytes);
+        memcpy(buf + (size_t)(sh + y) * row_bytes, srow + (size_t)right_x0 * 3u, row_bytes);
+    }
+    for (int32_t y = sh - 1; y <= sh && y < out_h; y++) {
+        if (y < 0) continue;
+        uint8_t *drow = buf + (size_t)y * row_bytes;
+        for (int32_t x = 0; x < half_w; x++) {
+            drow[x * 3 + 0] = 255u; drow[x * 3 + 1] = 60u; drow[x * 3 + 2] = 100u;
+        }
+    }
+
+    geom_out->folded   = true;
+    geom_out->half_w   = half_w;
+    geom_out->right_x0 = right_x0;
+    geom_out->out_w    = half_w;
+    geom_out->out_h    = out_h;
+    *out_rgb = buf;
+    return true;
+}
+
+void rosie_cu_fold_map_point(const RosieFoldGeom *geom, float px, float py,
+                             int *nx_out, int *ny_out) {
+    if (!geom || !nx_out || !ny_out) return;
+    if (!geom->folded) {
+        *nx_out = (int)(px * 1000.0f / (float)geom->orig_w);
+        *ny_out = (int)(py * 1000.0f / (float)geom->orig_h);
+        return;
+    }
+    if (px <= (float)(geom->half_w - (geom->orig_w / 32))) {
+        *nx_out = (int)(px * 1000.0f / (float)geom->half_w);
+        *ny_out = (int)((py / (float)geom->orig_h) * 500.0f);
+    } else {
+        *nx_out = (int)((px - (float)geom->right_x0) * 1000.0f / (float)geom->half_w);
+        *ny_out = (int)(500.0f + (py / (float)geom->orig_h) * 500.0f);
+    }
+}
+
+void rosie_cu_fold_unmap_norm(const RosieFoldGeom *geom, float nx, float ny,
+                              float *orig_px_out, float *orig_py_out) {
+    if (!geom || !orig_px_out || !orig_py_out) return;
+    if (!geom->folded) {
+        *orig_px_out = nx * (float)geom->orig_w / 1000.0f;
+        *orig_py_out = ny * (float)geom->orig_h / 1000.0f;
+        return;
+    }
+    if (ny < 500.0f) {
+        *orig_px_out = nx * (float)geom->half_w / 1000.0f;
+        *orig_py_out = (ny / 500.0f) * (float)geom->orig_h;
+    } else {
+        *orig_px_out = (float)geom->right_x0 + nx * (float)geom->half_w / 1000.0f;
+        *orig_py_out = ((ny - 500.0f) / 500.0f) * (float)geom->orig_h;
+    }
+}
+
+void rosie_cu_rgb_dim_rect(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect rect) {
+    if (!rgb || w <= 0 || h <= 0) return;
+    int32_t x0 = rect.x < 0 ? 0 : rect.x;
+    int32_t y0 = rect.y < 0 ? 0 : rect.y;
+    int32_t x1 = (rect.x + rect.w > w) ? w : (rect.x + rect.w);
+    int32_t y1 = (rect.y + rect.h > h) ? h : (rect.y + rect.h);
+    for (int32_t y = y0; y < y1; y++) {
+        uint8_t *row = rgb + (size_t)y * (size_t)w * 3u;
+        for (int32_t x = x0; x < x1; x++) {
+            if (((x + y) & 15) == 0) {
+                row[x * 3 + 0] = 120u; row[x * 3 + 1] = 32u; row[x * 3 + 2] = 44u;
+            } else {
+                row[x * 3 + 0] = (uint8_t)(row[x * 3 + 0] >> 2);
+                row[x * 3 + 1] = (uint8_t)(row[x * 3 + 1] >> 2);
+                row[x * 3 + 2] = (uint8_t)(row[x * 3 + 2] >> 2);
+            }
+        }
+    }
+}
+
 RosieCuRect rosie_cu_ground_clamp_square(int32_t W, int32_t H, float cx, float cy, int32_t side) {
     int32_t s = side;
-    if (s < 256) s = 256;
+    if (s < 200) s = 200;
     if (s > W) s = W;
     if (s > H) s = H;
     int32_t x = (int32_t)floorf(cx - (float)s * 0.5f);
@@ -115,14 +225,12 @@ static bool contains_word(const char *haystack, const char *word) {
     return false;
 }
 
-static bool is_stopword(const char *w) {
-    static const char *const k_stop[] = {
-        "the", "for", "and", "want", "to", "in", "of", "on", "at", "click", "open",
-        "select", "button", "icon", "this", "that", "with", "from", "into", "screen",
-        "window", "application", "area", "find", "look", "press", "tap", "using"
+static bool is_fn_word(const char *w) {
+    static const char *const k_fn[] = {
+        "the", "and", "for", "with", "that", "this", "from", "into", "your", "have", "in", "of", "on", "to", "at"
     };
-    for (size_t i = 0; i < sizeof(k_stop) / sizeof(k_stop[0]); i++) {
-        if (strcmp(w, k_stop[i]) == 0) return true;
+    for (size_t i = 0; i < sizeof(k_fn) / sizeof(k_fn[0]); i++) {
+        if (strcmp(w, k_fn[i]) == 0) return true;
     }
     return false;
 }
@@ -134,7 +242,6 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
     char instr_lo[512];
     to_lower_copy(instruction, instr_lo, sizeof(instr_lo));
 
-    /* Extract up to 8 quoted strings ('...' or "...") */
     char quoted[8][64];
     size_t n_quoted = 0;
     for (const char *p = instr_lo; *p && n_quoted < 8u; ) {
@@ -154,7 +261,6 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
         p++;
     }
 
-    /* Extract up to 24 lexical keywords */
     char toks[24][32];
     size_t n_toks = 0;
     for (const char *p = instr_lo; *p && n_toks < 24u; ) {
@@ -166,9 +272,7 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
             char tmp[32];
             memcpy(tmp, p, len);
             tmp[len] = '\0';
-            if (!is_stopword(tmp)) {
-                memcpy(toks[n_toks++], tmp, len + 1u);
-            }
+            if (!is_fn_word(tmp)) memcpy(toks[n_toks++], tmp, len + 1u);
         }
         p += len;
     }
@@ -198,7 +302,6 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
         }
     }
 
-    /* Simple insertion sort (n_ranked <= 256) */
     for (size_t i = 1; i < n_ranked; i++) {
         Ranked cur = ranked[i];
         size_t j = i;
@@ -212,38 +315,6 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
     size_t take = (n_ranked < max_out) ? n_ranked : max_out;
     for (size_t i = 0; i < take; i++) node_indices_out[i] = ranked[i].idx;
     return take;
-}
-
-bool rosie_cu_ground_is_relative_target(const char *instruction, RosieGroundDir *hint_dir_out) {
-    if (hint_dir_out) *hint_dir_out = ROSIE_DIR_NEAR;
-    if (!instruction || !*instruction) return false;
-    char lo[512];
-    to_lower_copy(instruction, lo, sizeof(lo));
-
-    if (strstr(lo, "on the right of") || strstr(lo, "to the right of") || strstr(lo, "right of ")) {
-        if (hint_dir_out) *hint_dir_out = ROSIE_DIR_RIGHT;
-        return true;
-    }
-    if (strstr(lo, "on the left of") || strstr(lo, "to the left of") || strstr(lo, "left of ")) {
-        if (hint_dir_out) *hint_dir_out = ROSIE_DIR_LEFT;
-        return true;
-    }
-    if (strstr(lo, "above ")) {
-        if (hint_dir_out) *hint_dir_out = ROSIE_DIR_ABOVE;
-        return true;
-    }
-    if (strstr(lo, "below ") || strstr(lo, "underneath ")) {
-        if (hint_dir_out) *hint_dir_out = ROSIE_DIR_BELOW;
-        return true;
-    }
-    if (strstr(lo, "next to ") || strstr(lo, "beside ") || strstr(lo, "arrow ") ||
-        strstr(lo, "funnel") || strstr(lo, "collapse ") || strstr(lo, "expand ") ||
-        strstr(lo, "refresh ") || strstr(lo, "clear ") || strstr(lo, "split ") ||
-        strstr(lo, "radio button")) {
-        if (hint_dir_out) *hint_dir_out = ROSIE_DIR_NEAR;
-        return true;
-    }
-    return false;
 }
 
 static RosieGroundDir parse_dir_token(const char *s) {
@@ -260,9 +331,15 @@ static RosieGroundDir parse_dir_token(const char *s) {
 bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out) {
     if (!raw_text || !out) return false;
     memset(out, 0, sizeof(*out));
+    char lo[512];
+    to_lower_copy(raw_text, lo, sizeof(lo));
 
-    /* 1. Anchor: {"anchor": <id>, "dir": "..."} */
-    const char *p = strstr(raw_text, "\"anchor\"");
+    if (strstr(lo, "\"absent\"") && strstr(lo, "true")) {
+        out->kind = ROSIE_GROUND_ABSENT;
+        return true;
+    }
+
+    const char *p = strstr(lo, "\"anchor\"");
     if (p) {
         const char *colon = strchr(p + 8, ':');
         if (colon) {
@@ -271,7 +348,7 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
                 out->kind = ROSIE_GROUND_ANCHOR;
                 out->som_id = (uint32_t)id;
                 out->anchor_dir = ROSIE_DIR_NEAR;
-                const char *dp = strstr(raw_text, "\"dir\"");
+                const char *dp = strstr(lo, "\"dir\"");
                 if (dp) {
                     const char *q1 = strchr(dp + 5, '"');
                     if (q1) out->anchor_dir = parse_dir_token(q1 + 1);
@@ -281,8 +358,7 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
         }
     }
 
-    /* 2. SOM: {"som": <id>} */
-    p = strstr(raw_text, "\"som\"");
+    p = strstr(lo, "\"som\"");
     if (p) {
         const char *colon = strchr(p + 5, ':');
         if (colon) {
@@ -295,9 +371,8 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
         }
     }
 
-    /* 3. box_2d or bare [y1, x1, y2, x2] */
-    p = strstr(raw_text, "\"box_2d\"");
-    const char *br = p ? strchr(p, '[') : strchr(raw_text, '[');
+    p = strstr(lo, "\"box_2d\"");
+    const char *br = p ? strchr(p, '[') : strchr(lo, '[');
     if (br) {
         float a = 0.0f, b = 0.0f, c = 0.0f, d = 0.0f;
         if (sscanf(br + 1, " %f , %f , %f , %f", &a, &b, &c, &d) == 4) {
@@ -307,9 +382,8 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
         }
     }
 
-    /* 4. {"x": ..., "y": ...} */
-    const char *px = strstr(raw_text, "\"x\"");
-    const char *py = strstr(raw_text, "\"y\"");
+    const char *px = strstr(lo, "\"x\"");
+    const char *py = strstr(lo, "\"y\"");
     if (px && py) {
         const char *cx = strchr(px + 3, ':');
         const char *cy = strchr(py + 3, ':');
@@ -320,7 +394,6 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
             return true;
         }
     }
-
     return false;
 }
 
@@ -331,163 +404,194 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
     memset(&res, 0, sizeof(res));
     if (!vision || !vision->ask_vision || !screen_rgb || W <= 0 || H <= 0 || !instruction) return res;
 
-    /* 1. Build ranked SceneGraph context (top 20 OCR/A11y nodes) */
     uint32_t top_idx[20];
     size_t n_top = scene ? rosie_cu_ground_rank_scene(scene, instruction, top_idx, 20u) : 0u;
+    int32_t max_wh = (W > H) ? W : H;
 
-    char usr1[3072];
-    size_t off = (size_t)snprintf(usr1, sizeof(usr1),
-                                  "INSTRUCTION: %s\nDETECTED_OCR_SCENEGRAPH:\n", instruction);
-    if (n_top == 0u) {
-        off += (size_t)snprintf(usr1 + off, sizeof(usr1) - off, "(no matching OCR text)\n");
-    } else {
+    RosieCuRect exclude = { 0, 0, 0, 0 };
+    bool has_exclude = false;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        /* Prepare optional exclusion-masked global view + Tool 1 Ultrawide 2-row folding */
+        uint8_t *work_copy = NULL;
+        const uint8_t *src = screen_rgb;
+        if (has_exclude) {
+            work_copy = (uint8_t *)malloc((size_t)W * (size_t)H * 3u);
+            if (work_copy) {
+                memcpy(work_copy, screen_rgb, (size_t)W * (size_t)H * 3u);
+                rosie_cu_rgb_dim_rect(work_copy, W, H, exclude);
+                src = work_copy;
+            }
+        }
+        uint8_t *folded_buf = NULL;
+        RosieFoldGeom fg;
+        rosie_cu_rgb_fold_ultrawide(src, W, H, &folded_buf, &fg);
+        const uint8_t *in_rgb = fg.folded ? folded_buf : src;
+
+        uint8_t *s1_rgb = (uint8_t *)malloc(1024u * 1024u * 3u);
+        if (!s1_rgb) { free(folded_buf); free(work_copy); return res; }
+        rosie_cu_rgb_resize_bilinear(in_rgb, fg.out_w, fg.out_h, s1_rgb, 1024, 1024);
+        free(folded_buf);
+        free(work_copy);
+
+        /* Format SceneGraph coordinates in exact folded (or normal) 0..1000 space */
+        char usr1[3072];
+        size_t off = (size_t)snprintf(usr1, sizeof(usr1), "INSTRUCTION: %s\n%s%sOCR_SCENEGRAPH:\n",
+                                      instruction,
+                                      fg.folded ? "NOTE: Wide screen stacked TOP=left half, BOTTOM=right half.\n" : "",
+                                      has_exclude ? "NOTE: Darkened hatched region was searched and did NOT contain target.\n" : "");
+        size_t listed = 0u;
         for (size_t i = 0; i < n_top && off + 96u < sizeof(usr1); i++) {
             const RosieSceneNode *nd = &scene->nodes[top_idx[i]];
-            int nx = (int)(((float)nd->rect.x + (float)nd->rect.w * 0.5f) * 1000.0f / (float)W);
-            int ny = (int)(((float)nd->rect.y + (float)nd->rect.h * 0.5f) * 1000.0f / (float)H);
+            float ncx = (float)nd->rect.x + (float)nd->rect.w * 0.5f;
+            float ncy = (float)nd->rect.y + (float)nd->rect.h * 0.5f;
+            if (has_exclude && ncx >= (float)exclude.x && ncx <= (float)(exclude.x + exclude.w) &&
+                ncy >= (float)exclude.y && ncy <= (float)(exclude.y + exclude.h)) {
+                continue;
+            }
+            int nx = 0, ny = 0;
+            rosie_cu_fold_map_point(&fg, ncx, ncy, &nx, &ny);
             off += (size_t)snprintf(usr1 + off, sizeof(usr1) - off,
                                     "[%zu] \"%.42s\" @ (x=%d,y=%d)\n", i + 1u, nd->label, nx, ny);
+            listed++;
         }
-    }
-    snprintf(usr1 + off, sizeof(usr1) - off, "Reply JSON only.");
+        if (listed == 0u) off += (size_t)snprintf(usr1 + off, sizeof(usr1) - off, "(no matching OCR text)\n");
+        snprintf(usr1 + off, sizeof(usr1) - off, "Reply JSON only.");
 
-    /* 2. Stage-1 Square-Calibrated Global Pass (1024x1024) */
-    const int32_t s1_dim = 1024;
-    uint8_t *s1_rgb = (uint8_t *)malloc((size_t)s1_dim * (size_t)s1_dim * 3u);
-    if (!s1_rgb) return res;
-    rosie_cu_rgb_resize_bilinear(screen_rgb, W, H, s1_rgb, s1_dim, s1_dim);
+        char raw1[512] = "";
+        bool ok1 = vision->ask_vision(vision_ctx, s1_rgb, 1024, 1024,
+                                      has_exclude ? k_sys_backtrack : k_sys_stage1,
+                                      usr1, 56, raw1, sizeof(raw1));
+        free(s1_rgb);
+        res.vision_calls++;
 
-    char raw1[512] = "";
-    bool ok1 = vision->ask_vision(vision_ctx, s1_rgb, s1_dim, s1_dim, k_sys_stage1, usr1, 56, raw1, sizeof(raw1));
-    free(s1_rgb);
-    res.vision_calls++;
-
-    RosieGroundParsed p1;
-    bool has_p1 = ok1 && rosie_cu_ground_parse_response(raw1, &p1);
-
-    /* Guard: if Stage 1 picked SOM on a spatially-relative instruction, auto-promote to Anchor Zoom! */
-    RosieGroundDir rel_hint = ROSIE_DIR_NEAR;
-    if (has_p1 && p1.kind == ROSIE_GROUND_SOM && p1.som_id >= 1u && p1.som_id <= n_top) {
-        if (rosie_cu_ground_is_relative_target(instruction, &rel_hint)) {
-            p1.kind = ROSIE_GROUND_ANCHOR;
-            p1.anchor_dir = rel_hint;
-        } else {
+        RosieGroundParsed p1;
+        bool has_p1 = ok1 && rosie_cu_ground_parse_response(raw1, &p1);
+        if (has_p1 && p1.kind == ROSIE_GROUND_ABSENT) {
+            res.target_absent = true;
+            res.mode = ROSIE_GROUND_MODE_ABSENT_REFUSED;
+            return res;
+        }
+        if (has_p1 && p1.kind == ROSIE_GROUND_SOM && p1.som_id >= 1u && p1.som_id <= n_top) {
             const RosieSceneNode *nd = &scene->nodes[top_idx[p1.som_id - 1u]];
             res.ok = true;
             res.px = (float)nd->rect.x + (float)nd->rect.w * 0.5f;
             res.py = (float)nd->rect.y + (float)nd->rect.h * 0.5f;
-            res.mode = ROSIE_GROUND_MODE_OCR_SOM;
             res.matched_som_id = nd->som_id;
+            res.mode = (attempt > 0) ? ROSIE_GROUND_MODE_BACKTRACKED : ROSIE_GROUND_MODE_OCR_SOM;
             return res;
         }
-    }
 
-    float cx = (float)W * 0.5f;
-    float cy = (float)H * 0.5f;
-    bool is_anchor = false;
+        float cx = (float)W * 0.5f, cy = (float)H * 0.5f;
+        bool is_anchor = false;
 
-    if (has_p1 && p1.kind == ROSIE_GROUND_ANCHOR && p1.som_id >= 1u && p1.som_id <= n_top) {
-        is_anchor = true;
-        const RosieSceneNode *nd = &scene->nodes[top_idx[p1.som_id - 1u]];
-        cx = (float)nd->rect.x + (float)nd->rect.w * 0.5f;
-        cy = (float)nd->rect.y + (float)nd->rect.h * 0.5f;
-        float shift = (float)((W < H) ? W : H) * 0.08f;
-        if (p1.anchor_dir == ROSIE_DIR_RIGHT) cx += shift;
-        else if (p1.anchor_dir == ROSIE_DIR_LEFT) cx -= shift;
-        else if (p1.anchor_dir == ROSIE_DIR_ABOVE) cy -= shift;
-        else if (p1.anchor_dir == ROSIE_DIR_BELOW) cy += shift;
-    } else if (has_p1 && p1.kind == ROSIE_GROUND_BOX2D) {
-        cx = ((p1.x1 + p1.x2) * 0.5f) * (float)W / 1000.0f;
-        cy = ((p1.y1 + p1.y2) * 0.5f) * (float)H / 1000.0f;
-    } else if (has_p1 && p1.kind == ROSIE_GROUND_XY) {
-        cx = p1.x * (float)W / 1000.0f;
-        cy = p1.y * (float)H / 1000.0f;
-    }
+        if (has_p1 && p1.kind == ROSIE_GROUND_ANCHOR && p1.som_id >= 1u && p1.som_id <= n_top) {
+            is_anchor = true;
+            const RosieSceneNode *nd = &scene->nodes[top_idx[p1.som_id - 1u]];
+            cx = (float)nd->rect.x + (float)nd->rect.w * 0.5f;
+            cy = (float)nd->rect.y + (float)nd->rect.h * 0.5f;
+            float shift = (float)((W < H) ? W : H) * 0.08f;
+            if (p1.anchor_dir == ROSIE_DIR_RIGHT) cx += shift;
+            else if (p1.anchor_dir == ROSIE_DIR_LEFT) cx -= shift;
+            else if (p1.anchor_dir == ROSIE_DIR_ABOVE) cy -= shift;
+            else if (p1.anchor_dir == ROSIE_DIR_BELOW) cy += shift;
+        } else if (has_p1 && p1.kind == ROSIE_GROUND_BOX2D) {
+            rosie_cu_fold_unmap_norm(&fg, (p1.x1 + p1.x2) * 0.5f, (p1.y1 + p1.y2) * 0.5f, &cx, &cy);
+        } else if (has_p1 && p1.kind == ROSIE_GROUND_XY) {
+            rosie_cu_fold_unmap_norm(&fg, p1.x, p1.y, &cx, &cy);
+        }
 
-    /* 3. Optional Intermediate Coarse-to-Fine Zoom on 2.5K-5K Displays when unanchored */
-    int32_t max_wh = (W > H) ? W : H;
-    if (max_wh >= 2200 && !is_anchor) {
-        int32_t mid_side = (int32_t)((float)max_wh * 0.38f);
-        if (mid_side < 960) mid_side = 960;
-        if (mid_side > H) mid_side = H;
-        RosieCuRect mrect = rosie_cu_ground_clamp_square(W, H, cx, cy, mid_side);
-        uint8_t *crop_buf = (uint8_t *)malloc((size_t)mrect.w * (size_t)mrect.h * 3u);
-        uint8_t *mid_rgb  = (uint8_t *)malloc(896u * 896u * 3u);
-        if (crop_buf && mid_rgb && rosie_cu_rgb_crop(screen_rgb, W, H, mrect, crop_buf)) {
-            rosie_cu_rgb_resize_bilinear(crop_buf, mrect.w, mrect.h, mid_rgb, 896, 896);
-            char umid[512];
-            snprintf(umid, sizeof(umid),
-                     "INSTRUCTION: %s\nLocate the exact target in this zoomed region. JSON only.", instruction);
-            char raw_mid[256] = "";
-            bool ok_m = vision->ask_vision(vision_ctx, mid_rgb, 896, 896, k_sys_zoom, umid, 48, raw_mid, sizeof(raw_mid));
+        /* Optional Mid-Zoom on 2.5K-5K unanchored displays */
+        if (max_wh >= 2200 && !is_anchor) {
+            int32_t ms = (int32_t)((float)max_wh * 0.36f);
+            if (ms < 920) ms = 920;
+            if (ms > H) ms = H;
+            RosieCuRect mrect = rosie_cu_ground_clamp_square(W, H, cx, cy, ms);
+            uint8_t *mc = (uint8_t *)malloc((size_t)mrect.w * (size_t)mrect.h * 3u);
+            uint8_t *md = (uint8_t *)malloc(896u * 896u * 3u);
+            bool mid_abs = false;
+            if (mc && md && rosie_cu_rgb_crop(screen_rgb, W, H, mrect, mc)) {
+                rosie_cu_rgb_resize_bilinear(mc, mrect.w, mrect.h, md, 896, 896);
+                char um[512];
+                snprintf(um, sizeof(um), "INSTRUCTION: %s\nLocate target or reply {\"absent\": true}. JSON only.", instruction);
+                char rm[256] = "";
+                bool om = vision->ask_vision(vision_ctx, md, 896, 896, k_sys_zoom, um, 48, rm, sizeof(rm));
+                res.vision_calls++;
+                RosieGroundParsed pm;
+                if (om && rosie_cu_ground_parse_response(rm, &pm)) {
+                    if (pm.kind == ROSIE_GROUND_ABSENT) mid_abs = true;
+                    else if (pm.kind == ROSIE_GROUND_BOX2D) {
+                        cx = (float)mrect.x + ((pm.x1 + pm.x2) * 0.5f) * (float)mrect.w / 1000.0f;
+                        cy = (float)mrect.y + ((pm.y1 + pm.y2) * 0.5f) * (float)mrect.h / 1000.0f;
+                    }
+                }
+            }
+            free(mc); free(md);
+            if (mid_abs) {
+                exclude = mrect; has_exclude = true; res.backtracks++;
+                if (attempt == 0) continue;
+                res.target_absent = true;
+                res.mode = ROSIE_GROUND_MODE_ABSENT_REFUSED;
+                return res;
+            }
+        }
+
+        /* Final 1:1 Native-Resolution Square Microscope Zoom */
+        int32_t fine_side = is_anchor ? 460 : ((max_wh <= 2100) ? 520 : 560);
+        RosieCuRect frect = rosie_cu_ground_clamp_square(W, H, cx, cy, fine_side);
+        uint8_t *fc = (uint8_t *)malloc((size_t)frect.w * (size_t)frect.h * 3u);
+        uint8_t *fd = (uint8_t *)malloc(768u * 768u * 3u);
+        bool z_abs = false;
+        if (fc && fd && rosie_cu_rgb_crop(screen_rgb, W, H, frect, fc)) {
+            rosie_cu_rgb_resize_bilinear(fc, frect.w, frect.h, fd, 768, 768);
+            char u2[512];
+            snprintf(u2, sizeof(u2), "INSTRUCTION: %s\nLocate target in this 1:1 crop or reply {\"absent\": true}. JSON only.", instruction);
+            char r2[256] = "";
+            bool ok2 = vision->ask_vision(vision_ctx, fd, 768, 768, k_sys_zoom, u2, 48, r2, sizeof(r2));
             res.vision_calls++;
-            RosieGroundParsed pm;
-            if (ok_m && rosie_cu_ground_parse_response(raw_mid, &pm)) {
-                if (pm.kind == ROSIE_GROUND_BOX2D) {
-                    cx = (float)mrect.x + ((pm.x1 + pm.x2) * 0.5f) * (float)mrect.w / 1000.0f;
-                    cy = (float)mrect.y + ((pm.y1 + pm.y2) * 0.5f) * (float)mrect.h / 1000.0f;
-                } else if (pm.kind == ROSIE_GROUND_XY) {
-                    cx = (float)mrect.x + pm.x * (float)mrect.w / 1000.0f;
-                    cy = (float)mrect.y + pm.y * (float)mrect.h / 1000.0f;
+            RosieGroundParsed p2;
+            if (ok2 && rosie_cu_ground_parse_response(r2, &p2)) {
+                if (p2.kind == ROSIE_GROUND_ABSENT) {
+                    z_abs = true;
+                } else if (p2.kind == ROSIE_GROUND_BOX2D) {
+                    res.ok = true;
+                    res.px = (float)frect.x + ((p2.x1 + p2.x2) * 0.5f) * (float)frect.w / 1000.0f;
+                    res.py = (float)frect.y + ((p2.y1 + p2.y2) * 0.5f) * (float)frect.h / 1000.0f;
+                    res.mode = (attempt > 0) ? ROSIE_GROUND_MODE_BACKTRACKED
+                                             : (is_anchor ? ROSIE_GROUND_MODE_ANCHOR_ZOOM : ROSIE_GROUND_MODE_ZOOM_BOX);
+                    free(fc); free(fd);
+                    return res;
                 }
             }
         }
-        free(crop_buf);
-        free(mid_rgb);
-    }
+        free(fc); free(fd);
 
-    /* 4. Final 1:1 Native-Resolution Square Zoom Crop (768x768) */
-    int32_t fine_side = is_anchor ? 480 : ((max_wh <= 2100) ? 520 : 560);
-    RosieCuRect frect = rosie_cu_ground_clamp_square(W, H, cx, cy, fine_side);
-    uint8_t *fcrop = (uint8_t *)malloc((size_t)frect.w * (size_t)frect.h * 3u);
-    uint8_t *frgb  = (uint8_t *)malloc(768u * 768u * 3u);
-    if (fcrop && frgb && rosie_cu_rgb_crop(screen_rgb, W, H, frect, fcrop)) {
-        rosie_cu_rgb_resize_bilinear(fcrop, frect.w, frect.h, frgb, 768, 768);
-        char u2[512];
-        snprintf(u2, sizeof(u2),
-                 "INSTRUCTION: %s\nLocate the EXACT UI element to click in this 1:1 zoomed view. JSON only.",
-                 instruction);
-        char raw2[256] = "";
-        bool ok2 = vision->ask_vision(vision_ctx, frgb, 768, 768, k_sys_zoom, u2, 48, raw2, sizeof(raw2));
-        res.vision_calls++;
-        RosieGroundParsed p2;
-        if (ok2 && rosie_cu_ground_parse_response(raw2, &p2)) {
-            if (p2.kind == ROSIE_GROUND_BOX2D) {
-                res.ok = true;
-                res.px = (float)frect.x + ((p2.x1 + p2.x2) * 0.5f) * (float)frect.w / 1000.0f;
-                res.py = (float)frect.y + ((p2.y1 + p2.y2) * 0.5f) * (float)frect.h / 1000.0f;
-                res.mode = is_anchor ? ROSIE_GROUND_MODE_ANCHOR_ZOOM : ROSIE_GROUND_MODE_ZOOM_BOX;
-                free(fcrop);
-                free(frgb);
-                return res;
-            }
-            if (p2.kind == ROSIE_GROUND_XY) {
-                res.ok = true;
-                res.px = (float)frect.x + p2.x * (float)frect.w / 1000.0f;
-                res.py = (float)frect.y + p2.y * (float)frect.h / 1000.0f;
-                res.mode = is_anchor ? ROSIE_GROUND_MODE_ANCHOR_ZOOM : ROSIE_GROUND_MODE_ZOOM_BOX;
-                free(fcrop);
-                free(frgb);
-                return res;
-            }
+        if (z_abs) {
+            exclude = frect; has_exclude = true; res.backtracks++;
+            if (attempt == 0) continue;
+            res.target_absent = true;
+            res.mode = ROSIE_GROUND_MODE_ABSENT_REFUSED;
+            return res;
         }
-    }
-    free(fcrop);
-    free(frgb);
 
-    res.ok = has_p1;
-    res.px = cx;
-    res.py = cy;
-    res.mode = ROSIE_GROUND_MODE_S1_FALLBACK;
+        res.ok = has_p1;
+        res.px = cx;
+        res.py = cy;
+        res.mode = ROSIE_GROUND_MODE_S1_DIRECT;
+        return res;
+    }
+
     return res;
 }
 
 const char *rosie_cu_ground_mode_name(RosieGroundMode mode) {
     switch (mode) {
-        case ROSIE_GROUND_MODE_OCR_SOM:     return "ocr-som";
-        case ROSIE_GROUND_MODE_ANCHOR_ZOOM: return "anc-zoom";
-        case ROSIE_GROUND_MODE_ZOOM_BOX:    return "zoom-box";
-        case ROSIE_GROUND_MODE_S1_FALLBACK: return "s1-fallback";
-        default:                            return "fail";
+        case ROSIE_GROUND_MODE_OCR_SOM:        return "ocr-som";
+        case ROSIE_GROUND_MODE_S1_DIRECT:      return "s1-direct";
+        case ROSIE_GROUND_MODE_ANCHOR_ZOOM:    return "anc-zoom";
+        case ROSIE_GROUND_MODE_ZOOM_BOX:       return "zoom-box";
+        case ROSIE_GROUND_MODE_BACKTRACKED:    return "backtrack";
+        case ROSIE_GROUND_MODE_ABSENT_REFUSED: return "absent";
+        default:                               return "fail";
     }
 }

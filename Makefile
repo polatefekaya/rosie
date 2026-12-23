@@ -239,7 +239,7 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test cu-gym cu-bench cu-e2e cu-screenspot cu-vision-cli cu-lab-official
+.PHONY: all clean install uninstall info test cu-gym cu-bench cu-e2e cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
 
 all: $(TARGET)
 
@@ -346,7 +346,10 @@ cu-vision-cli:
 	      -o build/rosie-cu-vision-cli -lllama -lggml -lggml-base -lmtmd -lm -lpthread
 
 cu-lab-official: cu-vision-cli
-	./build/bench-venv/bin/python scripts/bench_official_labs.py --suite all --limit 50 --json-out build/official_v21_150.json
+	./build/bench-venv/bin/python scripts/bench_official_labs.py --suite all --limit 50 --json-out build/official_v31_140.json
+
+cu-lab-adversarial: cu-vision-cli
+	./build/bench-venv/bin/python scripts/bench_adversarial_cu.py
 
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/rosie

@@ -25,8 +25,7 @@ from rapidocr_onnxruntime import RapidOCR
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scripts.bench_official_labs import (
     GemmaVisionWorker,
-    predict_rosie_harness_v2,
-    run_local_ocr,
+    predict_rosie_tool_cortex_v3,
 )
 
 SYS_OSWORLD_PLANNER = (
@@ -102,7 +101,10 @@ class RosieOSWorldAgent:
             return raw, ["WAIT"]
         if act in ("click", "double_click"):
             target = str(step.get("target", instruction))
-            px, py, ms, mode = predict_rosie_harness_v2(self.worker, self.ocr, im, target)
+            px, py, ms, mode, is_abs = predict_rosie_tool_cortex_v3(self.worker, self.ocr, im, target)
+            if is_abs or px is None or py is None:
+                self.history.append(f"{act}({target[:32]}) -> ABSENT")
+                return raw, ["WAIT"]
             xi, yi = int(round(px)), int(round(py))
             self.history.append(f"{act}({target[:32]}) -> ({xi},{yi}) [{mode}]")
             cmd = f"pyautogui.doubleClick({xi}, {yi})" if act == "double_click" else f"pyautogui.click({xi}, {yi})"

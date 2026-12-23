@@ -1,15 +1,23 @@
-/* Pure C17 Platform-Agnostic Visual Grounding & Iterative 1:1 Square Zoom Engine.
+/* Pure C17 Platform-Agnostic Model-Driven Visual Tool-Cortex (v3.1 — Zero Brittle Heuristics).
  *
- * Implements Rosie's empirically validated zero-cheat grounding pipeline in portable C17:
- *   1. Square-Calibrated High-Res Vision Resampling (eliminates non-square libmtmd Y-axis
- *      compression on 16:9 / 21:9 / 5K displays while using 100% of Gemma 4's vision budget).
- *   2. Lexical + Quoted-Phrase SceneGraph Ranking (ranks OCR + A11y nodes against any NL query).
- *   3. Modality-Aware Spatial Router:
- *        - Direct OCR/A11y Set-of-Mark hit (`{"som": id}`) with relative-target guard
- *        - Anchor-Guided 1:1 Square Zoom (`{"anchor": id, "dir": "..."}`)
- *        - Coarse-to-Fine 4K/5K Iterative Square Zoom Cascade (`ScreenSeekeR`-style)
+ * Bitter-Lesson Architecture:
+ *   Code owns ONLY universal optical physics & memory tools; the VLM owns 100% of UI semantics.
+ *   ZERO hardcoded English keyword lists, ZERO benchmark-specific regexes, ZERO app assumptions.
  *
- * ZERO GLib / GTK / Wayland / Win32 dependencies — works identically on Linux, Windows, macOS.
+ * 4 Universal Tools exposed to any Vision Model (`gemma4:e4b`, `Qwen3-VL-8B`, Cloud):
+ *   1. Ultrawide 2-Row Optical Folding (`W/H > 2.1`): folds ultrawide monitors (e.g. 3840x1080)
+ *      into a distortion-free 1:1 2-row composite (Left half top, Right half bottom) with exact
+ *      reversible coordinate mapping for BOTH vision and SceneGraph OCR coordinates.
+ *   2. Global High-Res Vision + Language-Agnostic SceneGraph: lets the model freely choose
+ *      `{"som": id}` (click text), `{"anchor": id, "dir": "..."}` (zoom 1:1 next to label), or
+ *      `{"box_2d": [ymin, xmin, ymax, xmax]}` (visual target / zoom).
+ *   3. Adaptive 1:1 Microscope Zoom: skips context-destroying zoom on compact displays (<=1480px)
+ *      when Stage 1 already sees native pixels; runs 1-to-2 stage 1:1 square zoom on FHD/4K/5K.
+ *   4. Exclusion-Mask Backtracking (`{"absent": true}` inside zoom): dims & red-hatches empty
+ *      searched regions on the global view so the model searches elsewhere, and honestly refuses
+ *      (`target_absent = true`) only when confirmed absent across two independent views.
+ *
+ * ZERO GLib / GTK / Wayland / Win32 dependencies — portable across Linux, Windows, macOS.
  */
 #ifndef ROSIE_CORE_CU_GROUND_H
 #define ROSIE_CORE_CU_GROUND_H
@@ -29,7 +37,8 @@ typedef enum {
     ROSIE_GROUND_SOM,
     ROSIE_GROUND_ANCHOR,
     ROSIE_GROUND_BOX2D,
-    ROSIE_GROUND_XY
+    ROSIE_GROUND_XY,
+    ROSIE_GROUND_ABSENT
 } RosieGroundActKind;
 
 typedef enum {
@@ -51,21 +60,35 @@ typedef struct {
 typedef enum {
     ROSIE_GROUND_MODE_FAIL = 0,
     ROSIE_GROUND_MODE_OCR_SOM,
+    ROSIE_GROUND_MODE_S1_DIRECT,
     ROSIE_GROUND_MODE_ANCHOR_ZOOM,
     ROSIE_GROUND_MODE_ZOOM_BOX,
-    ROSIE_GROUND_MODE_S1_FALLBACK
+    ROSIE_GROUND_MODE_BACKTRACKED,
+    ROSIE_GROUND_MODE_ABSENT_REFUSED
 } RosieGroundMode;
 
 typedef struct {
     bool            ok;
+    bool            target_absent;
     float           px;        /* predicted click X in original screen pixel coordinates */
     float           py;        /* predicted click Y in original screen pixel coordinates */
     RosieGroundMode mode;
     uint32_t        matched_som_id;
     uint32_t        vision_calls;
+    uint32_t        backtracks;
 } RosieGroundResult;
 
-/* Pluggable Vision Vtable (Dependency Inversion: local libmtmd Gemma 4 | remote LAN | Cloud). */
+typedef struct {
+    bool    folded;
+    int32_t orig_w;
+    int32_t orig_h;
+    int32_t half_w;
+    int32_t right_x0;
+    int32_t out_w;
+    int32_t out_h;
+} RosieFoldGeom;
+
+/* Pluggable Vision Vtable (Dependency Inversion: local libmtmd Gemma 4 | Qwen3-VL | Cloud). */
 typedef struct {
     const char *name;
     bool (*ask_vision)(void *ctx,
@@ -75,30 +98,33 @@ typedef struct {
                        char *out_buf, size_t out_cap);
 } RosieCuVisionBackend;
 
-/* Fast pure-C17 bilinear RGB24 resizer (for square-calibrated Gemma 4 vision inputs). */
 bool rosie_cu_rgb_resize_bilinear(const uint8_t *src_rgb, int32_t sw, int32_t sh,
                                   uint8_t *dst_rgb, int32_t dw, int32_t dh);
 
-/* Extract a native 1:1 RGB24 crop from `src_rgb`. `rect` must lie within `[0..sw, 0..sh]`. */
 bool rosie_cu_rgb_crop(const uint8_t *src_rgb, int32_t sw, int32_t sh,
                        RosieCuRect rect, uint8_t *dst_rgb);
 
-/* Compute a boundary-clamped square crop `[x, y, s, s]` centered near `(cx, cy)`. */
+/* Tool 1: Fold ultrawide frames (`W/H > 2.1`) into a 2-row near-square composite. */
+bool rosie_cu_rgb_fold_ultrawide(const uint8_t *src_rgb, int32_t sw, int32_t sh,
+                                 uint8_t **out_rgb, RosieFoldGeom *geom_out);
+
+void rosie_cu_fold_map_point(const RosieFoldGeom *geom, float px, float py,
+                             int *nx_out, int *ny_out);
+
+void rosie_cu_fold_unmap_norm(const RosieFoldGeom *geom, float nx, float ny,
+                              float *orig_px_out, float *orig_py_out);
+
+/* Tool 4 helper: Dim & hatch an already-searched exclusion zone on an RGB buffer. */
+void rosie_cu_rgb_dim_rect(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect rect);
+
 RosieCuRect rosie_cu_ground_clamp_square(int32_t W, int32_t H, float cx, float cy, int32_t side);
 
-/* Rank SceneGraph nodes against `instruction` (quoted phrases + whole words + substrings).
- * Writes up to `max_out` node indices into `node_indices_out` and returns the count. */
+/* Language-agnostic lexical SceneGraph ranker (ZERO English action keyword lists). */
 size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *instruction,
                                   uint32_t *node_indices_out, size_t max_out);
 
-/* Detect whether `instruction` asks for an icon/control spatially relative to a text label
- * (e.g. "arrow next to 'foo'", "funnel on the right of 'search'", "radio button under 'X'"). */
-bool rosie_cu_ground_is_relative_target(const char *instruction, RosieGroundDir *hint_dir_out);
-
-/* Robustly parse `{"som":id}`, `{"anchor":id,"dir":"..."}`, `{"box_2d":[...]}`, or `[y,x,y,x]`. */
 bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out);
 
-/* Run Rosie's full multi-stage Square-Calibrated + OCR-Anchor + Iterative 1:1 Zoom Cascade. */
 RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *vision_ctx,
                                       const uint8_t *screen_rgb, int32_t W, int32_t H,
                                       const RosieSceneGraph *scene, const char *instruction);

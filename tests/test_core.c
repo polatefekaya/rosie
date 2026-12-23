@@ -2480,7 +2480,7 @@ static bool test_core_milestone13_cortex_orchestrator(void) {
 }
 
 typedef struct {
-    const char *replies[4];
+    const char *replies[8];
     int         calls;
     int32_t     last_w;
     int32_t     last_h;
@@ -2493,39 +2493,45 @@ static bool tc_mock_vision_cb(void *ctx, const uint8_t *rgb, int32_t w, int32_t 
     MockGroundCtx *m = (MockGroundCtx *)ctx;
     m->last_w = w;
     m->last_h = h;
-    const char *rep = (m->calls < 4 && m->replies[m->calls]) ? m->replies[m->calls] : "";
+    const char *rep = (m->calls < 8 && m->replies[m->calls]) ? m->replies[m->calls] : "";
     m->calls++;
     snprintf(out_buf, out_cap, "%s", rep);
     return rep[0] != '\0';
 }
 
 static bool test_core_milestone13_visual_grounding(void) {
-    /* 1. Verify response parser across anchor, som, box_2d, bare array, and xy */
+    /* 1. Verify zero-heuristic tool response parser across anchor, som, absent, box_2d, xy */
     RosieGroundParsed gp;
     ASSERT_TRUE(rosie_cu_ground_parse_response("{\"anchor\": 3, \"dir\": \"right\"}", &gp) &&
                 gp.kind == ROSIE_GROUND_ANCHOR && gp.som_id == 3u && gp.anchor_dir == ROSIE_DIR_RIGHT);
     ASSERT_TRUE(rosie_cu_ground_parse_response("{\"som\": 7}", &gp) &&
                 gp.kind == ROSIE_GROUND_SOM && gp.som_id == 7u);
+    ASSERT_TRUE(rosie_cu_ground_parse_response("{\"absent\": true}", &gp) && gp.kind == ROSIE_GROUND_ABSENT);
     ASSERT_TRUE(rosie_cu_ground_parse_response("{\"box_2d\": [100, 200, 300, 400]}", &gp) &&
                 gp.kind == ROSIE_GROUND_BOX2D && fabsf(gp.y1 - 100.0f) < 0.1f && fabsf(gp.x2 - 400.0f) < 0.1f);
-    ASSERT_TRUE(rosie_cu_ground_parse_response("[50, 60, 70, 80]", &gp) &&
-                gp.kind == ROSIE_GROUND_BOX2D && fabsf(gp.x1 - 60.0f) < 0.1f);
 
-    /* 2. Verify relative-target guard */
-    RosieGroundDir hint = ROSIE_DIR_NEAR;
-    ASSERT_TRUE(rosie_cu_ground_is_relative_target("Click the funnel on the right of \"search settings\"", &hint) &&
-                hint == ROSIE_DIR_RIGHT);
-    ASSERT_TRUE(!rosie_cu_ground_is_relative_target("Click on the 'Terminal' menu item", &hint));
+    /* 2. Tool 1: Ultrawide 2-row optical folding & reversible coordinate mapping (3840x1080) */
+    const int32_t UW = 3840, UH = 1080;
+    uint8_t *uw_rgb = (uint8_t *)calloc((size_t)UW * (size_t)UH * 3u, 1u);
+    ASSERT_TRUE(uw_rgb != NULL);
+    uint8_t *folded = NULL;
+    RosieFoldGeom fg;
+    ASSERT_TRUE(rosie_cu_rgb_fold_ultrawide(uw_rgb, UW, UH, &folded, &fg));
+    ASSERT_TRUE(fg.folded && folded != NULL && fg.out_h == UH * 2 && fg.out_w < UW);
+    int fnx = 0, fny = 0;
+    float ux = 0.0f, uy = 0.0f;
+    rosie_cu_fold_map_point(&fg, 3600.0f, 540.0f, &fnx, &fny);
+    ASSERT_TRUE(fny >= 500);
+    rosie_cu_fold_unmap_norm(&fg, (float)fnx, (float)fny, &ux, &uy);
+    ASSERT_TRUE(fabsf(ux - 3600.0f) < 5.0f && fabsf(uy - 540.0f) < 5.0f);
+    free(folded);
+    free(uw_rgb);
 
-    /* 3. Verify square crop clamping near screen corners */
+    /* 3. Verify square crop clamping + exclusion-mask dimming + v3.1 full tool cascade */
     RosieCuRect rc = rosie_cu_ground_clamp_square(1920, 1080, 10.0f, 1070.0f, 480);
-    ASSERT_EQ_INT(rc.x, 0);
-    ASSERT_EQ_INT(rc.y, 600);
-    ASSERT_EQ_INT(rc.w, 480);
-    ASSERT_EQ_INT(rc.h, 480);
+    ASSERT_EQ_INT(rc.x, 0); ASSERT_EQ_INT(rc.y, 600); ASSERT_EQ_INT(rc.w, 480); ASSERT_EQ_INT(rc.h, 480);
 
-    /* 4. Verify bilinear resize + SceneGraph quoted-phrase ranking + end-to-end 4K zoom cascade */
-    const int32_t W = 2560, H = 1440;
+    const int32_t W = 1920, H = 1080;
     uint8_t *fake_screen = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
     ASSERT_TRUE(fake_screen != NULL);
 
@@ -2533,45 +2539,38 @@ static bool test_core_milestone13_visual_grounding(void) {
     rosie_scene_init(&sc, 1u, W, H, "ide", "Main", 1000ULL);
     RosieSceneNode n1 = { .role = ROSIE_ROLE_BUTTON, .rect = { 400, 300, 120, 28 },
                           .source_mask = ROSIE_SRC_OCR, .label = "Terminal" };
-    RosieSceneNode n2 = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 800, 500, 160, 28 },
-                          .source_mask = ROSIE_SRC_OCR, .label = "Fixed Aspect Ratio" };
     rosie_scene_upsert_node(&sc, &n1, 0.5f);
-    rosie_scene_upsert_node(&sc, &n2, 0.5f);
     rosie_scene_finalize(&sc, NULL, NULL);
 
-    uint32_t ranked[8];
-    size_t nr = rosie_cu_ground_rank_scene(&sc, "Click on 'Fixed Aspect Ratio'", ranked, 8u);
-    ASSERT_TRUE(nr >= 1u && strcmp(sc.nodes[ranked[0]].label, "Fixed Aspect Ratio") == 0);
+    RosieCuVisionBackend vbe = { .name = "mock-vis-v31", .ask_vision = tc_mock_vision_cb };
 
-    RosieCuVisionBackend vbe = { .name = "mock-vis", .ask_vision = tc_mock_vision_cb };
-
-    /* Case A: Direct OCR-SOM hit (1 vision call, exact node center) */
-    MockGroundCtx m1 = { .replies = { "{\"som\": 1}", NULL, NULL, NULL } };
-    RosieGroundResult r_som = rosie_cu_ground_run(&vbe, &m1, fake_screen, W, H, &sc, "Click on 'Terminal'");
+    /* Case A: Model-chosen SOM click (1 vision call, exact node center) */
+    MockGroundCtx m1 = { .replies = { "{\"som\": 1}" } };
+    RosieGroundResult r_som = rosie_cu_ground_run(&vbe, &m1, fake_screen, W, H, &sc, "Click 'Terminal'");
     ASSERT_TRUE(r_som.ok && r_som.mode == ROSIE_GROUND_MODE_OCR_SOM && r_som.vision_calls == 1u);
     ASSERT_TRUE(fabsf(r_som.px - 460.0f) < 1.0f && fabsf(r_som.py - 314.0f) < 1.0f);
-    ASSERT_EQ_INT(m1.last_w, 1024);
-    ASSERT_EQ_INT(m1.last_h, 1024);
 
-    /* Case B: Relative-target guard auto-promotes accidental SOM into Anchor-Guided 1:1 Zoom! */
-    MockGroundCtx m2 = { .replies = { "{\"som\": 1}", "{\"box_2d\": [480, 580, 520, 620]}", NULL, NULL } };
-    RosieGroundResult r_anc = rosie_cu_ground_run(
-        &vbe, &m2, fake_screen, W, H, &sc, "Click the arrow on the right of \"Fixed Aspect Ratio\""
-    );
+    /* Case B: Model-chosen Anchor Zoom (zero keyword regexes!) */
+    MockGroundCtx m2 = { .replies = { "{\"anchor\": 1, \"dir\": \"right\"}", "{\"box_2d\": [480, 560, 520, 600]}" } };
+    RosieGroundResult r_anc = rosie_cu_ground_run(&vbe, &m2, fake_screen, W, H, &sc, "Click arrow next to 'Terminal'");
     ASSERT_TRUE(r_anc.ok && r_anc.mode == ROSIE_GROUND_MODE_ANCHOR_ZOOM && r_anc.vision_calls == 2u);
-    ASSERT_TRUE(r_anc.px > 960.0f && fabsf(r_anc.py - 514.0f) < 15.0f);
-    ASSERT_EQ_INT(m2.last_w, 768);
+    ASSERT_TRUE(r_anc.px > 540.0f);
 
-    /* Case C: Unanchored 2.5K/4K icon triggers 3-call Coarse->Mid->Fine 1:1 Square Zoom Cascade! */
+    /* Case C: Zoom returns `absent` -> Exclusion-Mask Backtrack -> Zoom #2 succeeds! */
     MockGroundCtx m3 = { .replies = {
-        "{\"box_2d\": [480, 480, 520, 520]}",
-        "{\"box_2d\": [490, 490, 510, 510]}",
-        "{\"box_2d\": [490, 490, 510, 510]}",
-        NULL
+        "{\"box_2d\": [100, 100, 140, 140]}", /* S1 wrong corner */
+        "{\"absent\": true}",                 /* Zoom #1 rejects empty crop! */
+        "{\"box_2d\": [480, 480, 520, 520]}", /* Backtrack with exclusion mask -> center (960,540) */
+        "{\"box_2d\": [490, 490, 510, 510]}"  /* Zoom #2 hits! */
     } };
-    RosieGroundResult r_4k = rosie_cu_ground_run(&vbe, &m3, fake_screen, W, H, &sc, "Click the blue wand icon");
-    ASSERT_TRUE(r_4k.ok && r_4k.mode == ROSIE_GROUND_MODE_ZOOM_BOX && r_4k.vision_calls == 3u);
-    ASSERT_TRUE(fabsf(r_4k.px - 1280.0f) < 4.0f && fabsf(r_4k.py - 720.0f) < 4.0f);
+    RosieGroundResult r_bt = rosie_cu_ground_run(&vbe, &m3, fake_screen, W, H, &sc, "Click wand icon");
+    ASSERT_TRUE(r_bt.ok && r_bt.mode == ROSIE_GROUND_MODE_BACKTRACKED && r_bt.backtracks == 1u);
+    ASSERT_TRUE(fabsf(r_bt.px - 960.0f) < 5.0f && fabsf(r_bt.py - 540.0f) < 5.0f);
+
+    /* Case D: Target-Absent negative control (2-key absent refusal, zero hallucinated click!) */
+    MockGroundCtx m4 = { .replies = { "{\"box_2d\": [400, 400, 450, 450]}", "{\"absent\": true}", "{\"absent\": true}" } };
+    RosieGroundResult r_abs = rosie_cu_ground_run(&vbe, &m4, fake_screen, W, H, &sc, "Click nonexistent unicorn");
+    ASSERT_TRUE(!r_abs.ok && r_abs.target_absent && r_abs.mode == ROSIE_GROUND_MODE_ABSENT_REFUSED);
 
     free(fake_screen);
     return true;
