@@ -138,6 +138,7 @@ CORE_SRCS := src/core/volly_base.c \
              src/core/volly_history.c \
              src/core/volly_prompt.c \
              src/core/volly_glow.c \
+             src/core/volly_mascot.c \
              src/core/volly_hw.c \
              src/core/volly_audio_dsp.c \
              src/core/volly_pipeline.c \
@@ -157,6 +158,8 @@ SRCS := $(CORE_SRCS) \
         src/deliver.c \
         src/caption.c \
         src/render.c \
+        src/mascot_render.c \
+        src/mascot_lab.c \
         src/picker.c \
         src/settings.c \
         src/hud.c \

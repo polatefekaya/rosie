@@ -7,6 +7,7 @@
 #include "core/volly_codec.h"
 #include "core/volly_config.h"
 #include "core/volly_glow.h"
+#include "core/volly_mascot.h"
 #include "core/volly_hallucination.h"
 #include "core/volly_history.h"
 #include "core/volly_hw.h"
@@ -1427,6 +1428,63 @@ static bool test_core_net_multi_client_preview_and_game_pause(void) {
     return true;
 }
 
+static bool test_core_mascot_rig(void) {
+    VollyMascotEngine eng;
+    volly_mascot_init(&eng, 0);
+
+    VollyMascotInput inp = {
+        .state = VOLLY_MASCOT_LISTENING,
+        .voice_level = 0.85,
+        .voice_peak = 0.90,
+        .band_energy = { 0.8, 0.6, 0.9, 0.5, 0.7 },
+    };
+    VollyMascotPose pose;
+    for (int f = 0; f < 60; f++) volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
+    ASSERT_TRUE(pose.bloom_open > 0.80);
+    ASSERT_TRUE(pose.petals[0].alpha > 0.90);
+    ASSERT_TRUE(pose.petals[0].glyph_mode < 0.10);
+
+    volly_mascot_jiggle_kick(&eng, 1.0);
+    volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
+
+    inp.state = VOLLY_MASCOT_POLISHING;
+    for (int f = 0; f < 60; f++) volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
+    ASSERT_TRUE(pose.polish_morph > 0.80);
+
+    inp.state = VOLLY_MASCOT_EDITING;
+    for (int f = 0; f < 60; f++) volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
+    ASSERT_TRUE(pose.edit_morph > 0.80);
+    ASSERT_EQ_INT(pose.mood, VOLLY_MOOD_EDIT);
+
+    inp.state = VOLLY_MASCOT_PAUSED;
+    for (int f = 0; f < 60; f++) volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
+    ASSERT_TRUE(pose.pause_morph > 0.80);
+    ASSERT_TRUE(pose.petals[0].glyph_mode > 0.85);
+    ASSERT_TRUE(pose.petals[2].alpha < 0.15);
+
+    inp.state = VOLLY_MASCOT_SENT;
+    for (int f = 0; f < 60; f++) volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
+    ASSERT_TRUE(pose.sent_morph > 0.80);
+    ASSERT_TRUE(pose.petals[0].glyph_mode > 0.85);
+    ASSERT_TRUE(pose.petals[1].glyph_mode > 0.85);
+
+    inp.state = VOLLY_MASCOT_CANCELLED;
+    for (int f = 0; f < 60; f++) volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
+    ASSERT_TRUE(pose.cancel_morph > 0.80);
+
+    inp.state = VOLLY_MASCOT_ALERT;
+    for (int f = 0; f < 60; f++) volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
+    ASSERT_TRUE(pose.alert_morph > 0.80);
+    ASSERT_TRUE(volly_mascot_mood_name(pose.mood) != NULL);
+
+    /* Autonomous idle mood progression + wake trigger */
+    inp.state = VOLLY_MASCOT_IDLE;
+    volly_mascot_trigger_wake(&eng);
+    volly_mascot_step(&eng, &inp, 1.0 / 60.0, &pose);
+    ASSERT_EQ_INT(pose.mood, VOLLY_MOOD_WAKE_PERK);
+    return true;
+}
+
 int main(void) {
     printf("Volly Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -1436,6 +1494,7 @@ int main(void) {
     run_case("hallucination+vcmd: trailing send + phantom",    test_core_hallucination_and_voice_cmds);
     run_case("history: pure-C17 JSONL RAM + disk rings",       test_core_history_ring);
     run_case("glow: pure-C17 portable GPU BGRA renderer",      test_core_glow_renderer);
+    run_case("mascot: pure-C17 reactive rig & spring physics", test_core_mascot_rig);
     run_case("hw+writer: GPU tier probe & TOML writer",        test_core_hw_and_config_writer);
     run_case("audio_dsp+ctx: HPF, norm, VAD & window context", test_core_audio_dsp_and_context_prompt);
     run_case("pipeline: unified E2E Linux/Win32/WS suite",     test_core_unified_pipeline);

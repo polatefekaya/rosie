@@ -5,6 +5,7 @@
 #include "config.h"
 #include "hud.h"
 #include "llm/llm.h"
+#include "mascot_lab.h"
 #include "preview/preview.h"
 #include "wake/wake.h"
 
@@ -19,6 +20,7 @@ static void print_help(void) {
         "Subcommands:\n"
         "  daemon                  Run the floating Wayland overlay HUD (default)\n"
         "  preview                 Visually showcase all HUD states without recording\n"
+        "  mascot-lab              Live mic-reactive side-by-side mascot experiment\n"
         "  postprocess             Clean raw dictation from stdin (guard + commands + snippets + LLM)\n"
         "  edit [toggle|start|cancel]  Voice Edit: transform highlighted selection by voice\n"
         "  pause <action>          Session control: ptt-start | ptt-stop | rctrl-tap | toggle | submit | cancel\n"
@@ -96,6 +98,7 @@ int main(int argc, char **argv) {
     if (strcmp(subcmd, "lang") == 0)        return vox_cmd_lang(cfg_path, extra1);
     if (strcmp(subcmd, "history") == 0)     return vox_cmd_history(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "settings") == 0)    return vox_cmd_settings(cfg_path);
+    if (strcmp(subcmd, "mascot-lab") == 0)  return vox_mascot_lab_run(cfg_path);
     if (strcmp(subcmd, "wake") == 0)        return vox_cmd_wake(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "pair") == 0)        return vox_cmd_pair(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "models") == 0)      return vox_cmd_models(cfg_path, extra1);
