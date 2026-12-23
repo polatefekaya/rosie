@@ -23,6 +23,7 @@
 #include "mascot_render.h"
 #include "meeting.h"
 #include "meeting_hud.h"
+#include "cu/cu_radar.h"
 #include "physics.h"
 #include "preview/preview.h"
 #include "render.h"
@@ -164,6 +165,9 @@ typedef struct {
     VoxMeetingHud    *meeting_hud;
     guint             call_nudge_timer_id;
     bool              call_nudge_inflight;
+
+    /* Milestone 13 Dev Debug Overlay: Live Tile & 4-Tier Moving-Object Radar (`[debug] cu_radar`) */
+    RosieCuRadar     *cu_radar;
 } HudApp;
 
 static void hud_play_sfx(const HudApp *h, RosieSfxKind kind) {
@@ -566,6 +570,7 @@ static void hud_reload_configs_if_changed(HudApp *h) {
         vox_compositor_sync_shortcuts(&h->cfg);
         if (h->meeting)     vox_meeting_engine_reload_config(h->meeting, &h->cfg);
         if (h->meeting_hud) vox_meeting_hud_reload_theme(h->meeting_hud, &h->cfg, &h->theme);
+        if (h->cu_radar)    rosie_cu_radar_set_enabled(h->cu_radar, h->cfg.debug_cu_radar);
     }
 }
 
@@ -1866,6 +1871,12 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         h->meeting_hud = vox_meeting_hud_new(app, h->meeting, &h->cfg, &h->theme);
         h->call_nudge_timer_id = g_timeout_add_seconds(6, on_call_nudge_timer, h);
         vox_compositor_shortcuts_daemon_start(&h->cfg);
+
+        /* Milestone 13 Dev Visual Radar (`[debug] cu_radar`, 0% overhead while false) */
+        h->cu_radar = rosie_cu_radar_create(app);
+        if (h->cu_radar && h->cfg.debug_cu_radar) {
+            rosie_cu_radar_set_enabled(h->cu_radar, true);
+        }
     }
 }
 
@@ -1959,6 +1970,10 @@ int vox_hud_run(const VoxHudOptions *opts) {
     if (h.call_nudge_timer_id) {
         g_source_remove(h.call_nudge_timer_id);
         h.call_nudge_timer_id = 0;
+    }
+    if (h.cu_radar) {
+        rosie_cu_radar_destroy(h.cu_radar);
+        h.cu_radar = NULL;
     }
     if (h.meeting_hud) {
         vox_meeting_hud_free(h.meeting_hud);

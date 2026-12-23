@@ -109,6 +109,7 @@ typedef enum {
     OID_AUTO_HIDE,
     OID_DEBUG_MASCOT,       /* hidden developer-only toggle unlocked via Ctrl+Shift+D */
     OID_DEBUG_MASCOT_COLOR, /* hidden developer-only mascot color style (Theme / Rose / Ink) */
+    OID_DEBUG_CU_RADAR,     /* hidden developer-only live CU tile/tracker visual radar HUD */
     /* Model */
     OID_HW_TIER,
     OID_REMOVE_MODELS,
@@ -220,6 +221,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_AUTO_HIDE,        "Auto-Hide",    "How long the completion pill stays visible before fading",    OPT_SLIDER,   1.5,   10.0,   0.5, false },
             { OID_DEBUG_MASCOT,       "Mascot · Dev", "Hidden debug toggle: pill-less Wild Rose mascot HUD",         OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_DEBUG_MASCOT_COLOR, "Mascot Color", "Mascot ink style: follow Theme, Wild Rose, or Monochrome Ink", OPT_CHOICE,  0.0,    2.0,   1.0, false },
+            { OID_DEBUG_CU_RADAR,     "CU Radar · Dev","Hidden debug toggle: live tile & moving-object tracker overlay", OPT_BOOL,  0.0,    1.0,   1.0, false },
         },
     },
     {
@@ -610,7 +612,7 @@ static bool settings_places_above(const SettingsApp *s) {
 static int cat_visible_opt_count(const SettingsApp *s, int cat_idx) {
     if (cat_idx < 0 || cat_idx >= SET_CAT_COUNT) return 0;
     int n = kCategories[cat_idx].opt_count;
-    if (cat_idx == 1 && s && s->debug_unlocked) n = 9; /* Hidden HUD -> Mascot · Dev + Mascot Color */
+    if (cat_idx == 1 && s && s->debug_unlocked) n = 10; /* Hidden HUD -> Mascot · Dev + Mascot Color + CU Radar · Dev */
     return n;
 }
 
@@ -780,6 +782,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_AUTO_HIDE:          return c->auto_hide_secs;
         case OID_DEBUG_MASCOT:       return (double)c->debug_mascot_hud;
         case OID_DEBUG_MASCOT_COLOR: return (double)c->debug_mascot_color;
+        case OID_DEBUG_CU_RADAR:     return c->debug_cu_radar ? 1.0 : 0.0;
 
         case OID_HW_TIER:          return (double)current_hw_tier_idx(c);
         case OID_REMOVE_MODELS:    return 0.0;
@@ -1297,6 +1300,10 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             rosie_config_write_key(p, "debug", "mascot_color", tval);
             break;
         }
+        case OID_DEBUG_CU_RADAR:
+            s->cfg.debug_cu_radar = (raw_val >= 0.5);
+            rosie_config_write_key(p, "debug", "cu_radar", s->cfg.debug_cu_radar ? "true" : "false");
+            break;
 
         case OID_HW_TIER: {
             int idx = CLAMP((int)lrint(raw_val), 0, 3);

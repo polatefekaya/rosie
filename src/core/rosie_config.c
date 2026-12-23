@@ -815,6 +815,8 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             char *s = unquote_string(val);
             rosie_mascot_color_parse(s, &cfg->debug_mascot_color);
             free(s);
+        } else if (rosie_str_eq(key, "cu_radar")) {
+            cfg->debug_cu_radar = rosie_str_ieq(val, "true");
         }
     }
 }

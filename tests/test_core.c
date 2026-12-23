@@ -16,6 +16,10 @@
 #include "core/rosie_meeting.h"
 #include "core/rosie_meeting_dsp.h"
 #include "core/rosie_meeting_ui.h"
+#include "core/rosie_cu_retina.h"
+#include "core/rosie_cu_tiles.h"
+#include "core/rosie_cu_reid.h"
+#include "core/rosie_cu_tracker.h"
 #include "core/rosie_physics.h"
 #include "core/rosie_pipeline.h"
 #include "core/rosie_prompt.h"
@@ -2009,6 +2013,161 @@ static bool test_core_milestone12(void) {
     return true;
 }
 
+static void cu_test_draw_button(uint8_t *rgba, int32_t w, int32_t h, int32_t bx, int32_t by,
+                                int32_t bw, int32_t bh) {
+    for (int32_t y = by; y < by + bh; y++) {
+        if (y < 0 || y >= h) continue;
+        for (int32_t x = bx; x < bx + bw; x++) {
+            if (x < 0 || x >= w) continue;
+            int32_t lx = x - bx, ly = y - by;
+            uint8_t r = 210, g = 70, b = 105;
+            if (lx < 3 || lx >= bw - 3 || ly < 3 || ly >= bh - 3) {
+                r = 250; g = 235; b = 240;
+            } else if (((lx / 6 + ly / 6) & 1) == 0 && lx > 8 && lx < bw - 8 && ly > 6 && ly < bh - 6) {
+                r = 40; g = 220; b = 190;
+            }
+            uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            p[0] = r; p[1] = g; p[2] = b; p[3] = 255;
+        }
+    }
+}
+
+static bool test_core_milestone13_cu(void) {
+    /* 1. Verify std430 Vulkan struct alignment & HashME global scroll detection */
+    ASSERT_EQ_INT((int)sizeof(RosieCuTileHash), 32);
+    const int32_t W = 384, H = 256;
+    const int32_t stride = W * 4;
+    const int32_t cols = W / ROSIE_CU_TILE_SIZE;
+    const int32_t rows = H / ROSIE_CU_TILE_SIZE;
+    const size_t n_tiles = (size_t)cols * (size_t)rows;
+
+    uint8_t *f0 = (uint8_t *)calloc((size_t)stride * (size_t)H, 1u);
+    uint8_t *f1 = (uint8_t *)calloc((size_t)stride * (size_t)H, 1u);
+    RosieCuTileHash *th = (RosieCuTileHash *)calloc(n_tiles, sizeof(RosieCuTileHash));
+    ASSERT_TRUE(f0 && f1 && th);
+
+    /* Textured UI rows (unique per-tile content like real text/widgets) */
+    for (int32_t y = 0; y < H; y++) {
+        uint32_t rid = (uint32_t)(y / 32);
+        for (int32_t x = 0; x < W; x++) {
+            uint32_t cid = (uint32_t)(x / 32);
+            uint32_t h = (rid * 2654435761u ^ cid * 2246822519u) +
+                         (uint32_t)(x & 31) * 7u + (uint32_t)(y & 31) * 13u;
+            uint8_t *p = f0 + ((size_t)y * (size_t)W + (size_t)x) * 4u;
+            p[0] = (uint8_t)(20 + (h & 0xBFu));
+            p[1] = (uint8_t)(30 + ((h >> 6) & 0xAFu));
+            p[2] = (uint8_t)(50 + ((h >> 12) & 0x9Fu));
+            p[3] = 255u;
+        }
+    }
+    /* Scroll upward by 2 tiles (64 px) */
+    memcpy(f1, f0 + (size_t)64 * (size_t)stride, (size_t)(H - 64) * (size_t)stride);
+    memset(f1 + (size_t)(H - 64) * (size_t)stride, 35, (size_t)64 * (size_t)stride);
+
+    RosieCuTileEngine eng;
+    ASSERT_TRUE(rosie_cu_tiles_init(&eng, W, H));
+    RosieCuFrameMeta meta = { .frame_seq = 1, .timestamp_us = 1000000ULL, .width = W, .height = H,
+                              .grid_cols = cols, .grid_rows = rows };
+    rosie_cu_tiles_hash_rgba(f0, W, H, stride, NULL, 0u, th, n_tiles);
+    rosie_cu_tiles_update(&eng, &meta, th, n_tiles);
+
+    meta.frame_seq = 2; meta.timestamp_us = 1033000ULL;
+    rosie_cu_tiles_hash_rgba(f1, W, H, stride, NULL, 0u, th, n_tiles);
+    rosie_cu_tiles_update(&eng, &meta, th, n_tiles);
+    ASSERT_TRUE(eng.scroll_detected);
+    ASSERT_EQ_INT(eng.scroll_dy_px, -64);
+    ASSERT_TRUE(eng.pano_count > 0u);
+
+    /* 2. 32-frame Cycle Detector auto-mutes blinking cursor / spinner (0 false semantic wakes) */
+    rosie_cu_tiles_reset(&eng);
+    memset(f0, 22, (size_t)stride * (size_t)H);
+    uint64_t t_us = 2000000ULL;
+    for (int step = 0; step < 24; step++) {
+        memcpy(f1, f0, (size_t)stride * (size_t)H);
+        /* 4-frame looping spinner inside tile (1, 1) */
+        int phase = step % 4;
+        cu_test_draw_button(f1, W, H, 34 + phase * 3, 34 + phase * 2, 14, 14);
+        meta.frame_seq = (uint64_t)(step + 1);
+        meta.timestamp_us = t_us + (uint64_t)step * 50000ULL;
+        rosie_cu_tiles_hash_rgba(f1, W, H, stride, NULL, 0u, th, n_tiles);
+        rosie_cu_tiles_update(&eng, &meta, th, n_tiles);
+    }
+    ASSERT_TRUE(eng.n_cyclic >= 1u);
+    ASSERT_EQ_INT((int)eng.n_semantic, 0);
+
+    /* 3. Moving button + Chronotope EODA retargeting + Tier-3 Heavy Occlusion Recovery! */
+    rosie_cu_tiles_reset(&eng);
+    RosieCuTracker trk;
+    rosie_cu_tracker_init(&trk);
+
+    memset(f0, 18, (size_t)stride * (size_t)H);
+    cu_test_draw_button(f0, W, H, 40, 80, 64, 36);
+    meta.timestamp_us = 5000000ULL;
+    rosie_cu_tiles_hash_rgba(f0, W, H, stride, NULL, 0u, th, n_tiles);
+    rosie_cu_tiles_update(&eng, &meta, th, n_tiles);
+
+    RosieCuRect init_box = { 40, 80, 64, 36 };
+    uint32_t tid = rosie_cu_tracker_pin_target(&trk, init_box, f0, W, H, stride, meta.timestamp_us,
+                                               th[2 * cols + 2].dhash);
+    ASSERT_TRUE(tid > 0u);
+    RosieCuPendingAction pa;
+    memset(&pa, 0, sizeof(pa));
+    pa.track_id = tid;
+    pa.t_obs_us = meta.timestamp_us;
+    pa.orig_x = 72.0f; pa.orig_y = 98.0f;
+
+    /* Move button smoothly +10 px/frame for 10 frames (total +100 px) */
+    for (int step = 1; step <= 10; step++) {
+        memset(f1, 18, (size_t)stride * (size_t)H);
+        cu_test_draw_button(f1, W, H, 40 + step * 10, 80, 64, 36);
+        meta.timestamp_us = 5000000ULL + (uint64_t)step * 33333ULL;
+        rosie_cu_tiles_hash_rgba(f1, W, H, stride, NULL, 0u, th, n_tiles);
+        rosie_cu_tiles_update(&eng, &meta, th, n_tiles);
+        rosie_cu_tracker_step(&trk, &eng, f0, f1, stride, meta.timestamp_us);
+        memcpy(f0, f1, (size_t)stride * (size_t)H);
+    }
+
+    RosieCuRetargetResult rr = rosie_cu_retarget_action(&trk, &eng, &pa, meta.timestamp_us, 0.0f);
+    ASSERT_EQ_INT(rr.decision, ROSIE_RETARGET_UPDATE);
+    ASSERT_TRUE(fabsf(rr.out_x - 172.0f) < 6.0f);
+    ASSERT_TRUE(fabsf(rr.out_y - 98.0f) < 6.0f);
+
+    /* Occlude button 100% with an opaque popup -> MUST report OCCLUDED & REDECIDE! */
+    memset(f1, 18, (size_t)stride * (size_t)H);
+    for (int32_t y = 50; y < 160; y++) {
+        for (int32_t x = 100; x < 240; x++) {
+            uint8_t *p = f1 + ((size_t)y * (size_t)W + (size_t)x) * 4u;
+            p[0] = 32; p[1] = 36; p[2] = 48; p[3] = 255;
+        }
+    }
+    meta.timestamp_us += 33333ULL;
+    rosie_cu_tiles_hash_rgba(f1, W, H, stride, NULL, 0u, th, n_tiles);
+    rosie_cu_tiles_update(&eng, &meta, th, n_tiles);
+    rosie_cu_tracker_step(&trk, &eng, f0, f1, stride, meta.timestamp_us);
+    const RosieCuTrack *occ_t = rosie_cu_tracker_find(&trk, tid);
+    ASSERT_TRUE(occ_t && occ_t->state == ROSIE_TRACK_OCCLUDED);
+    rr = rosie_cu_retarget_action(&trk, &eng, &pa, meta.timestamp_us, 0.0f);
+    ASSERT_EQ_INT(rr.decision, ROSIE_RETARGET_REDECIDE);
+
+    /* Close popup (button reappears shifted +20 px right!) -> Tier-3 Re-ID recovers track_id! */
+    memcpy(f0, f1, (size_t)stride * (size_t)H);
+    memset(f1, 18, (size_t)stride * (size_t)H);
+    cu_test_draw_button(f1, W, H, 160, 84, 64, 36);
+    meta.timestamp_us += 33333ULL;
+    rosie_cu_tiles_hash_rgba(f1, W, H, stride, NULL, 0u, th, n_tiles);
+    rosie_cu_tiles_update(&eng, &meta, th, n_tiles);
+    rosie_cu_tracker_step(&trk, &eng, f0, f1, stride, meta.timestamp_us);
+    occ_t = rosie_cu_tracker_find(&trk, tid);
+    ASSERT_TRUE(occ_t && occ_t->state == ROSIE_TRACK_ACTIVE && occ_t->tier == ROSIE_TIER_REID);
+    ASSERT_TRUE(fabsf(occ_t->cx - 192.0f) < 6.0f && fabsf(occ_t->cy - 102.0f) < 6.0f);
+
+    rosie_cu_tiles_free(&eng);
+    free(th);
+    free(f1);
+    free(f0);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -2030,6 +2189,7 @@ int main(void) {
     run_case("net_multi: 2 concurrent clients, cancel & game", test_core_net_multi_client_preview_and_game_pause);
     run_case("m11: synth SFX, translate, app rules & vocab",   test_core_milestone11);
     run_case("m12: loopback DSP, diarize, Opus VMA & vault",   test_core_milestone12);
+    run_case("m13: HashME scroll, cycle filter, OC-SORT/T3",   test_core_milestone13_cu);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

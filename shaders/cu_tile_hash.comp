@@ -1,0 +1,155 @@
+#version 450
+/* Rosie Vulkan Compute Tile Hasher (Block 2a)
+ *
+ * One workgroup per 32x32 screen tile (16x16 = 256 threads, each handles a 2x2 sub-block).
+ * Outputs std430 32-byte `TileHash` matching `RosieCuTileHash` in `src/core/rosie_cu_retina.h`:
+ *   - Exact 64-bit FNV-1a content hash (uvec2 lo/hi)
+ *   - Perceptual 64-bit 9x8 horizontal gradient dHash (uvec2 lo/hi)
+ *   - Edge energy, mean luma, dominant packed RGBA, dirty flag
+ */
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D uFrame;
+
+struct TileHash {
+    uvec2 exact_hash;
+    uvec2 dhash;
+    uint  edge_energy;
+    uint  luma_mean;
+    uint  dominant_rgba;
+    uint  dirty_flag;
+};
+
+layout(std430, binding = 1) writeonly buffer OutTiles {
+    TileHash tiles[];
+};
+
+layout(push_constant) uniform Push {
+    int  img_w;
+    int  img_h;
+    int  grid_cols;
+    int  grid_rows;
+} pc;
+
+shared uint s_luma[32 * 32];
+shared uint s_r[256];
+shared uint s_g[256];
+shared uint s_b[256];
+shared uint s_edge[256];
+shared uint s_fnv_lo[256];
+shared uint s_fnv_hi[256];
+
+uint rgb_luma(uvec3 c) {
+    return (c.r * 77u + c.g * 150u + c.b * 29u) >> 8;
+}
+
+void main() {
+    int tx = int(gl_WorkGroupID.x);
+    int ty = int(gl_WorkGroupID.y);
+    if (tx >= pc.grid_cols || ty >= pc.grid_rows) return;
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    uint tid = gl_LocalInvocationIndex;
+
+    int x0 = tx * 32;
+    int y0 = ty * 32;
+
+    uint rsum = 0u, gsum = 0u, bsum = 0u, esum = 0u;
+    uint h_lo = 2166136261u ^ (tid * 16777619u);
+    uint h_hi = 0xcbf29ce4u ^ (tid * 2246822519u);
+
+    for (int dy = 0; dy < 2; dy++) {
+        int py = ly * 2 + dy;
+        int gy = clamp(y0 + py, 0, pc.img_h - 1);
+        uint prev_l = 0u;
+        for (int dx = 0; dx < 2; dx++) {
+            int px = lx * 2 + dx;
+            int gx = clamp(x0 + px, 0, pc.img_w - 1);
+            vec4 c = texelFetch(uFrame, ivec2(gx, gy), 0);
+            uvec3 uc = uvec3(clamp(c.rgb * 255.0 + 0.5, 0.0, 255.0));
+            uint l = rgb_luma(uc);
+            s_luma[py * 32 + px] = l;
+            rsum += uc.r;
+            gsum += uc.g;
+            bsum += uc.b;
+            if (dx > 0) {
+                esum += uint(abs(int(l) - int(prev_l)));
+            }
+            prev_l = l;
+
+            uint packed = uc.r | (uc.g << 8) | (uc.b << 16);
+            h_lo = (h_lo ^ packed) * 16777619u;
+            h_hi = (h_hi ^ (packed ^ (h_lo >> 13))) * 2246822519u;
+        }
+    }
+
+    s_r[tid] = rsum;
+    s_g[tid] = gsum;
+    s_b[tid] = bsum;
+    s_fnv_lo[tid] = h_lo;
+    s_fnv_hi[tid] = h_hi;
+    barrier();
+
+    /* Compute both horizontal and vertical gradient energy from shared s_luma */
+    uint esum_hv = 0u;
+    for (int dy = 0; dy < 2; dy++) {
+        int py = ly * 2 + dy;
+        for (int dx = 0; dx < 2; dx++) {
+            int px = lx * 2 + dx;
+            uint l = s_luma[py * 32 + px];
+            if (px > 0) esum_hv += uint(abs(int(l) - int(s_luma[py * 32 + px - 1])));
+            if (py > 0) esum_hv += uint(abs(int(l) - int(s_luma[(py - 1) * 32 + px])));
+        }
+    }
+    s_edge[tid] = esum_hv;
+    barrier();
+
+    /* Parallel reduction across 256 threads */
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_r[tid] += s_r[tid + stride];
+            s_g[tid] += s_g[tid + stride];
+            s_b[tid] += s_b[tid + stride];
+            s_edge[tid] += s_edge[tid + stride];
+            s_fnv_lo[tid] = (s_fnv_lo[tid] ^ s_fnv_lo[tid + stride]) * 16777619u;
+            s_fnv_hi[tid] = (s_fnv_hi[tid] ^ s_fnv_hi[tid + stride]) * 2246822519u;
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        /* 9x8 horizontal gradient perceptual dHash (64 bits split lo/hi) */
+        uint dh_lo = 0u;
+        uint dh_hi = 0u;
+        uint luma_total = 0u;
+        int bit = 0;
+        for (int gy = 0; gy < 8; gy++) {
+            int y_base = gy * 4;
+            for (int gx = 0; gx < 8; gx++) {
+                int x_a = (gx * 32) / 9;
+                int x_b = ((gx + 1) * 32) / 9;
+                uint la = s_luma[(y_base + 1) * 32 + x_a] + s_luma[(y_base + 2) * 32 + x_a];
+                uint lb = s_luma[(y_base + 1) * 32 + x_b] + s_luma[(y_base + 2) * 32 + x_b];
+                luma_total += la;
+                if (lb > la) {
+                    if (bit < 32) dh_lo |= (1u << uint(bit));
+                    else          dh_hi |= (1u << uint(bit - 32));
+                }
+                bit++;
+            }
+        }
+
+        uint mr = s_r[0] >> 10;
+        uint mg = s_g[0] >> 10;
+        uint mb = s_b[0] >> 10;
+        uint out_idx = uint(ty * pc.grid_cols + tx);
+
+        tiles[out_idx].exact_hash    = uvec2(s_fnv_lo[0], s_fnv_hi[0]);
+        tiles[out_idx].dhash         = uvec2(dh_lo, dh_hi);
+        tiles[out_idx].edge_energy   = s_edge[0] >> 10;
+        tiles[out_idx].luma_mean     = luma_total >> 7;
+        tiles[out_idx].dominant_rgba = (mr & 0xFFu) | ((mg & 0xFFu) << 8) | ((mb & 0xFFu) << 16) | 0xFF000000u;
+        tiles[out_idx].dirty_flag    = 1u;
+    }
+}

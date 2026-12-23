@@ -25,9 +25,25 @@ ifeq ($(filter $(WAKE_BACKEND),openwakeword none),)
 endif
 
 # Package dependencies via pkg-config (only linked when the matching backend is enabled)
-PKGS         := gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0
+PKGS         := gtk4 gtk4-layer-shell-0 cairo glib-2.0 gio-2.0 json-glib-1.0 wayland-client
 EXTRA_CFLAGS :=
 EXTRA_LIBS   :=
+
+ifeq ($(shell pkg-config --exists vulkan && which glslc >/dev/null 2>&1 && echo yes),yes)
+  PKGS         += vulkan
+  EXTRA_CFLAGS += -DROSIE_HAS_VULKAN=1
+  CU_VK_SPV_H  := build/gen/cu_tile_hash_spv.h
+endif
+
+WL_PROTO_DIR := /usr/share/wayland-protocols/staging
+CU_WL_GEN_H  := build/gen/ext-foreign-toplevel-list-v1-client-protocol.h \
+                build/gen/ext-image-capture-source-v1-client-protocol.h \
+                build/gen/ext-image-copy-capture-v1-client-protocol.h
+CU_WL_GEN_C  := build/gen/ext-foreign-toplevel-list-v1-protocol.c \
+                build/gen/ext-image-capture-source-v1-protocol.c \
+                build/gen/ext-image-copy-capture-v1-protocol.c
+CU_GEN_DEPS  := $(CU_WL_GEN_H) $(CU_WL_GEN_C) $(CU_VK_SPV_H)
+EXTRA_CFLAGS += -Ibuild/gen
 
 ifeq ($(LLM_BACKEND),openai)
   PKGS += libcurl
@@ -78,9 +94,10 @@ endif
 
 ifeq ($(WAKE_BACKEND),openwakeword)
   ifeq ($(shell pkg-config --exists libonnxruntime && echo yes),yes)
-    PKGS += libonnxruntime
+    PKGS         += libonnxruntime
+    EXTRA_CFLAGS += -DROSIE_HAS_ONNX=1
   else
-    EXTRA_CFLAGS += -isystem /usr/include/onnxruntime
+    EXTRA_CFLAGS += -DROSIE_HAS_ONNX=1 -isystem /usr/include/onnxruntime
     EXTRA_LIBS   += -lonnxruntime
   endif
 endif
@@ -154,7 +171,10 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_tls.c \
              src/core/rosie_ws.c \
              src/core/rosie_server.c \
-             src/core/rosie_remote.c
+             src/core/rosie_remote.c \
+             src/core/rosie_cu_tiles.c \
+             src/core/rosie_cu_reid.c \
+             src/core/rosie_cu_tracker.c
 
 SOUND_SRC    := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/sound_pipewire.c,src/audio/sound_none.c)
 LOOPBACK_SRC := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/loopback_pipewire.c,src/audio/loopback_none.c)
@@ -186,6 +206,10 @@ SRCS := $(CORE_SRCS) \
         $(SOUND_SRC) \
         $(LOOPBACK_SRC) \
         src/screen/screen_wayland.c \
+        src/cu/retina_vk.c \
+        src/cu/retina_wayland.c \
+        src/cu/cu_onnx_reid.c \
+        src/cu/cu_radar.c \
         src/preview/preview_$(PREVIEW_BACKEND).c \
         src/wake/wake_$(WAKE_BACKEND).c
 ifeq ($(NEED_WHISPER),1)
@@ -195,21 +219,62 @@ ifeq ($(NEED_LLAMA),1)
   SRCS += src/core/rosie_gemma_ctx.c
 endif
 
-OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS))
+OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test
+.PHONY: all clean install uninstall info test cu-gym
 
 all: $(TARGET)
+
+build/gen/ext-foreign-toplevel-list-v1-client-protocol.h: $(WL_PROTO_DIR)/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner client-header $< $@
+build/gen/ext-foreign-toplevel-list-v1-protocol.c: $(WL_PROTO_DIR)/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner private-code $< $@
+
+build/gen/ext-image-capture-source-v1-client-protocol.h: $(WL_PROTO_DIR)/ext-image-capture-source/ext-image-capture-source-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner client-header $< $@
+build/gen/ext-image-capture-source-v1-protocol.c: $(WL_PROTO_DIR)/ext-image-capture-source/ext-image-capture-source-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner private-code $< $@
+
+build/gen/ext-image-copy-capture-v1-client-protocol.h: $(WL_PROTO_DIR)/ext-image-copy-capture/ext-image-copy-capture-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner client-header $< $@
+build/gen/ext-image-copy-capture-v1-protocol.c: $(WL_PROTO_DIR)/ext-image-copy-capture/ext-image-copy-capture-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner private-code $< $@
+
+build/gen/cu_tile_hash_spv.h: shaders/cu_tile_hash.comp
+	@mkdir -p build/gen
+	glslc -O $< -o build/gen/cu_tile_hash.spv
+	python3 -c 'import struct,sys; d=open("build/gen/cu_tile_hash.spv","rb").read(); w=struct.unpack("<%dI"%(len(d)//4),d); print("static const uint32_t rosie_cu_tile_hash_spv[] = {\n" + ",\n".join("  " + ", ".join("0x%08xu"%x for x in w[i:i+8]) for i in range(0,len(w),8)) + "\n};")' > $@
 
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(OBJS) -o $@ $(LDFLAGS)
 	@echo "Built $@ (ASR=$(ASR_BACKEND), LLM=$(LLM_BACKEND), AUDIO=$(AUDIO_BACKEND), PREVIEW=$(PREVIEW_BACKEND), WAKE=$(WAKE_BACKEND), profile=$(BUILD_PROFILE))"
 
-$(OBJDIR)/%.o: src/%.c
+$(OBJDIR)/gen/%.o: build/gen/%.c | $(CU_GEN_DEPS)
+	@mkdir -p $(dir $@)
+	$(CC) -std=c17 -O2 -Ibuild/gen $(patsubst -I%,-isystem %,$(shell pkg-config --cflags wayland-client)) -c $< -o $@
+
+$(OBJDIR)/%.o: src/%.c | $(CU_GEN_DEPS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+cu-gym: $(CU_GEN_DEPS)
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc -Ibuild/gen $(if $(CU_VK_SPV_H),-DROSIE_HAS_VULKAN=1,) \
+	      $(patsubst -I%,-isystem %,$(shell pkg-config --cflags wayland-client $(if $(CU_VK_SPV_H),vulkan,))) \
+	      tests/cu_tracking_gym.c src/core/rosie_cu_tiles.c src/core/rosie_cu_reid.c \
+	      src/core/rosie_cu_tracker.c src/cu/retina_vk.c src/cu/retina_wayland.c \
+	      $(CU_WL_GEN_C) -o build/rosie-cu-gym \
+	      $(shell pkg-config --libs wayland-client $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
+	./build/rosie-cu-gym
 
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/rosie

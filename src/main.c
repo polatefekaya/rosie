@@ -6,6 +6,7 @@
 #include "hud.h"
 #include "llm/llm.h"
 #include "mascot_lab.h"
+#include "cu/cu_radar.h"
 #include "preview/preview.h"
 #include "wake/wake.h"
 
@@ -111,6 +112,7 @@ int main(int argc, char **argv) {
     if (strcmp(subcmd, "history") == 0)     return vox_cmd_history(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "settings") == 0)    return vox_cmd_settings(cfg_path);
     if (strcmp(subcmd, "mascot-lab") == 0)  return vox_mascot_lab_run(cfg_path);
+    if (strcmp(subcmd, "cu-radar") == 0)    return rosie_cu_radar_run_standalone();
     if (strcmp(subcmd, "wake") == 0)        return vox_cmd_wake(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "pair") == 0)        return vox_cmd_pair(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "models") == 0)      return vox_cmd_models(cfg_path, extra1);

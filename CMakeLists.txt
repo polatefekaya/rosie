@@ -28,6 +28,9 @@ add_library(rosie_core STATIC
     src/core/rosie_meeting_ui.c
     src/core/rosie_pipeline.c
     src/core/rosie_mascot.c
+    src/core/rosie_cu_tiles.c
+    src/core/rosie_cu_reid.c
+    src/core/rosie_cu_tracker.c
 )
 target_include_directories(rosie_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(MSVC)
@@ -132,6 +135,10 @@ if(UNIX AND NOT APPLE)
             src/preview/preview_${ROSIE_PREVIEW_BACKEND}.c
             src/wake/wake_${ROSIE_WAKE_BACKEND}.c
             src/screen/screen_wayland.c
+            src/cu/retina_none.c
+            src/cu/retina_vk.c
+            src/cu/cu_onnx_reid.c
+            src/cu/cu_radar.c
         )
         if(ROSIE_AUDIO_BACKEND STREQUAL "pipewire")
             list(APPEND ROSIE_LINUX_SRCS src/audio/sound_pipewire.c src/audio/loopback_pipewire.c)

@@ -245,6 +245,7 @@ typedef struct {
     /* Undocumented developer-only debug flags ([debug] in config.toml, hidden in UI). */
     RosieMascotHudMode   debug_mascot_hud;
     RosieMascotColorMode debug_mascot_color;
+    bool                 debug_cu_radar;
 } RosieConfig;
 
 /* Populate cfg with compile-time defaults, then load file + env + CLI overrides. */
