@@ -5,8 +5,10 @@
  *   - `LLM_BACKEND=openai`   (local Ollama / LAN Rosie server / Frontier Cloud API)
  */
 #include "core/rosie_cu_cortex.h"
-#include "llm/llm.h"
+#include "core/rosie_cu_ground.h"
 #include "core/rosie_config.h"
+#include "core/rosie_gemma_ctx.h"
+#include "llm/llm.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,11 +37,41 @@ static bool llm_cortex_decide(void *ctx, const char *stateless_prompt,
     return true;
 }
 
+static bool gemma_vision_ask(void *ctx,
+                             const uint8_t *rgb, int32_t width, int32_t height,
+                             const char *sys_prompt, const char *user_prompt,
+                             int max_tokens,
+                             char *out_buf, size_t out_cap) {
+    const RosieConfig *cfg = (const RosieConfig *)ctx;
+    if (!cfg || !rgb || width <= 0 || height <= 0 || !sys_prompt || !out_buf || out_cap == 0u) return false;
+#ifdef ROSIE_HAS_MTMD
+    RosieScreenImage img = { .rgb = (uint8_t *)(uintptr_t)rgb, .width = width, .height = height };
+    char *resp = rosie_gemma_generate_vision(cfg, sys_prompt, user_prompt ? user_prompt : "",
+                                             &img, 0.0f, max_tokens > 0 ? max_tokens : 56, NULL, NULL);
+    if (!resp) return false;
+    snprintf(out_buf, out_cap, "%s", resp);
+    free(resp);
+    return true;
+#else
+    (void)user_prompt; (void)max_tokens;
+    return false;
+#endif
+}
+
 static const RosieCortexBackend k_llm_cortex = {
     .name = "rosie-pluggable-llm-cortex",
     .decide_step = llm_cortex_decide,
 };
 
+static const RosieCuVisionBackend k_gemma_vision = {
+    .name = "rosie-gemma4-mtmd-vision",
+    .ask_vision = gemma_vision_ask,
+};
+
 const RosieCortexBackend *rosie_cu_llm_cortex_backend(void) {
     return &k_llm_cortex;
+}
+
+const RosieCuVisionBackend *rosie_cu_gemma_vision_backend(void) {
+    return &k_gemma_vision;
 }

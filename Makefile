@@ -185,7 +185,8 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_exec.c \
              src/core/rosie_cu_aapt.c \
              src/core/rosie_cu_uijit.c \
-             src/core/rosie_cu_cortex.c
+             src/core/rosie_cu_cortex.c \
+             src/core/rosie_cu_ground.c
 
 SOUND_SRC    := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/sound_pipewire.c,src/audio/sound_none.c)
 LOOPBACK_SRC := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/loopback_pipewire.c,src/audio/loopback_none.c)
@@ -238,7 +239,7 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test cu-gym cu-bench cu-e2e cu-screenspot
+.PHONY: all clean install uninstall info test cu-gym cu-bench cu-e2e cu-screenspot cu-vision-cli cu-lab-official
 
 all: $(TARGET)
 
@@ -332,6 +333,20 @@ cu-screenspot: $(CU_GEN_DEPS)
 	      src/cu/retina_vk.c -o build/rosie-cu-eval-cli \
 	      $(shell pkg-config --libs $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
 	python3 scripts/bench_screenspot_pro.py --limit 18
+
+cu-vision-cli:
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc -DROSIE_HAS_MTMD=1 \
+	      -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+	      -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+	      -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\" \
+	      tests/cu_vision_cli.c src/core/rosie_base.c src/core/rosie_config.c src/core/rosie_shortcuts.c \
+	      src/core/rosie_audio_dsp.c src/core/rosie_hw.c src/core/rosie_prompt.c src/core/rosie_gemma_ctx.c \
+	      -o build/rosie-cu-vision-cli -lllama -lggml -lggml-base -lmtmd -lm -lpthread
+
+cu-lab-official: cu-vision-cli
+	./build/bench-venv/bin/python scripts/bench_official_labs.py --suite all --limit 50 --json-out build/official_v21_150.json
 
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/rosie

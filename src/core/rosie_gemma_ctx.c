@@ -430,6 +430,9 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
         mp.n_threads       = (cfg && cfg->llm_threads > 0) ? cfg->llm_threads : 4;
         mp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         mp.warmup          = true;
+        const char *vmax_env = rosie_env("ROSIE_VISION_MAX_TOKENS");
+        int vmax = (vmax_env && *vmax_env) ? atoi(vmax_env) : 1120;
+        if (vmax >= 70 && vmax <= 2240) mp.image_max_tokens = vmax;
         mtmd_log_set(quiet_ggml_log, NULL);
         mtmd_helper_log_set(quiet_ggml_log, NULL);
         g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
@@ -525,6 +528,9 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
         mp.n_threads       = (cfg && cfg->llm_threads > 0) ? cfg->llm_threads : 4;
         mp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         mp.warmup          = true;
+        const char *vmax_env = rosie_env("ROSIE_VISION_MAX_TOKENS");
+        int vmax = (vmax_env && *vmax_env) ? atoi(vmax_env) : 1120;
+        if (vmax >= 70 && vmax <= 2240) mp.image_max_tokens = vmax;
         g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
         if (!g_mtmd || !mtmd_support_audio(g_mtmd)) {
             if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = NULL; }
@@ -1323,6 +1329,127 @@ char *rosie_gemma_generate_audio(
         temperature, max_tokens, cancel, is_preview, on_partial, userdata,
         encode_ms_out, total_ms_out
     );
+}
+
+char *rosie_gemma_generate_vision(
+    const RosieConfig      *cfg,
+    const char             *system_prompt,
+    const char             *user_prompt,
+    const RosieScreenImage *img,
+    float                   temperature,
+    int                     max_tokens,
+    double                 *encode_ms_out,
+    double                 *total_ms_out
+) {
+    if (encode_ms_out) *encode_ms_out = 0.0;
+    if (total_ms_out)  *total_ms_out  = 0.0;
+#ifndef ROSIE_HAS_MTMD
+    (void)cfg; (void)system_prompt; (void)user_prompt; (void)img;
+    (void)temperature; (void)max_tokens;
+    return NULL;
+#else
+    if (!cfg || !system_prompt || !img || !img->rgb || img->width <= 0 || img->height <= 0) return NULL;
+
+    int64_t t_total0 = rosie_time_monotonic_us();
+    ensure_ctx_lock();
+    rosie_mutex_lock(&g_ctx_lock);
+
+    if (!ensure_loaded_locked(cfg, true) || !g_mtmd || !mtmd_support_vision(g_mtmd)) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    const char *kv_name = "f16";
+    (void)resolve_kv_type(cfg, &kv_name);
+    memset(&g_last_stats, 0, sizeof(g_last_stats));
+    g_last_stats.kv_type_name = kv_name;
+
+    const char *marker = mtmd_get_marker(g_mtmd);
+    if (!marker || !*marker) marker = mtmd_default_marker();
+
+    /* Always start from a clean KV slate for full-frame vision calls (avoids SWA >512 artifacts) */
+    reset_prefix_cache_locked();
+    llama_memory_clear(llama_get_memory(g_ctx), true);
+
+    char *user_body = (user_prompt && *user_prompt)
+        ? rosie_asprintf("%s\n%s", marker, user_prompt)
+        : rosie_strdup(marker);
+    char *mtmd_prompt = format_chat_prompt(g_model, cfg, system_prompt, user_body);
+    free(user_body);
+    if (!mtmd_prompt) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    mtmd_bitmap *img_bmp = mtmd_bitmap_init((uint32_t)img->width, (uint32_t)img->height, img->rgb);
+    if (!img_bmp) {
+        free(mtmd_prompt);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    mtmd_input_chunks *chunks = mtmd_input_chunks_init();
+    struct mtmd_input_text inp = {
+        .text          = mtmd_prompt,
+        .text_len      = strlen(mtmd_prompt),
+        .add_special   = true,
+        .parse_special = true,
+    };
+    const mtmd_bitmap *bmps[1] = { img_bmp };
+    int32_t tok_rc = mtmd_tokenize(g_mtmd, chunks, &inp, bmps, 1);
+    mtmd_bitmap_free(img_bmp);
+    free(mtmd_prompt);
+
+    if (tok_rc != 0) {
+        mtmd_input_chunks_free(chunks);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    size_t total_in_tokens = mtmd_helper_get_n_tokens(chunks);
+    g_last_stats.prompt_tokens = total_in_tokens;
+    if (total_in_tokens == 0 || (int)total_in_tokens >= g_loaded_n_ctx - 32) {
+        mtmd_input_chunks_free(chunks);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    int64_t t_enc0 = rosie_time_monotonic_us();
+    llama_pos new_n_past = 0;
+    int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 1024, true, &new_n_past);
+    double enc_ms = (double)(rosie_time_monotonic_us() - t_enc0) / 1000.0;
+    g_last_stats.encode_ms = enc_ms;
+    if (encode_ms_out) *encode_ms_out = enc_ms;
+    mtmd_input_chunks_free(chunks);
+
+    if (eval_rc != 0) {
+        llama_memory_clear(llama_get_memory(g_ctx), true);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    struct llama_batch_ext *batch = llama_batch_ext_init(g_ctx);
+    if (!batch) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    int32_t max_gen = g_loaded_n_ctx - (int32_t)new_n_past - 8;
+    if (max_tokens > 0 && max_gen > max_tokens) max_gen = max_tokens;
+    if (max_gen > 512) max_gen = 512;
+    if (max_gen < 1) max_gen = 1;
+
+    int64_t t_dec0 = rosie_time_monotonic_us();
+    char *final_out = sample_loop_locked(batch, new_n_past, temperature, max_gen, NULL, false, NULL, NULL);
+    g_last_stats.decode_ms = (double)(rosie_time_monotonic_us() - t_dec0) / 1000.0;
+    llama_batch_ext_free(batch);
+
+    double tot_ms = (double)(rosie_time_monotonic_us() - t_total0) / 1000.0;
+    g_last_stats.total_ms = tot_ms;
+    rosie_mutex_unlock(&g_ctx_lock);
+    if (total_ms_out) *total_ms_out = tot_ms;
+    return final_out;
+#endif
 }
 
 void rosie_gemma_get_last_stats(RosieGemmaLastStats *out) {

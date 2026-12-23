@@ -89,12 +89,28 @@ char *rosie_gemma_generate_audio_vision(
     double                 *total_ms_out
 );
 
+/* Vision-only multimodal generation: sends a single RGB image + prompt through Gemma 4's
+ * resident libmtmd vision projector (0 extra VRAM when already loaded!).
+ * Caller frees returned string with free(). Returns NULL if vision is unavailable or on error.
+ */
+char *rosie_gemma_generate_vision(
+    const RosieConfig      *cfg,
+    const char             *system_prompt,
+    const char             *user_prompt,
+    const RosieScreenImage *img,
+    float                   temperature,
+    int                     max_tokens,
+    double                 *encode_ms_out,
+    double                 *total_ms_out
+);
+
 /* Telemetry from the most recent generation call (for diagnostics & A/B benchmarking). */
 typedef struct {
     double      encode_ms;
     double      decode_ms;
     double      total_ms;
     size_t      prefix_cached_tokens;
+    size_t      prompt_tokens;
     size_t      gen_tokens;
     size_t      spec_drafted;
     size_t      spec_accepted;

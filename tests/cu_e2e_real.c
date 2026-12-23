@@ -209,6 +209,7 @@ static const RosieCuInputBackend k_e2e_in = {
 
 static bool run_e2e_real_gemma4_cortex(void) {
     RosieConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
     rosie_config_load(&cfg, NULL, NULL, NULL);
 
     char *mmproj = NULL;
