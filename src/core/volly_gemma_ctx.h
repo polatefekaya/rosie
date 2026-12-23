@@ -10,6 +10,7 @@
 #define VOLLY_CORE_GEMMA_CTX_H
 
 #include "volly_config.h"
+#include "volly_screen.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -66,6 +67,26 @@ char *volly_gemma_generate_audio(
     void              *userdata,
     double            *encode_ms_out,
     double            *total_ms_out
+);
+
+/* Extended multimodal generation: attaches an optional compact RGB active-window snapshot
+ * alongside the 16 kHz audio via Gemma 4 E4B's already-loaded libmtmd vision projector (0 extra VRAM!).
+ */
+char *volly_gemma_generate_audio_vision(
+    const VollyConfig      *cfg,
+    const char             *system_prompt,
+    const char             *user_hint,
+    const float            *pcm_16k,
+    size_t                  n_samples,
+    const VollyScreenImage *screen_img,
+    float                   temperature,
+    int                     max_tokens,
+    const atomic_bool      *cancel,
+    bool                    is_preview,
+    VollyGemmaStreamCb      on_partial,
+    void                   *userdata,
+    double                 *encode_ms_out,
+    double                 *total_ms_out
 );
 
 /* Telemetry from the most recent generation call (for diagnostics & A/B benchmarking). */

@@ -302,6 +302,38 @@ VollyVoiceCmdResult volly_voice_cmd_match(const VollyConfig *cfg, const char *te
         }
     }
 
+    /* 3b. Instant vocabulary teaching ("remember word <X>", "add word <X>", "kelime ekle <X>") */
+    static const char *const kRememberPrefixes[] = {
+        "remember word ", "remember term ", "add word ", "add to vocabulary ",
+        "kelime ekle ", "kelimeyi kaydet ", "sözlüğe ekle ",
+    };
+    for (size_t i = 0; i < VOLLY_ARRAY_LEN(kRememberPrefixes); i++) {
+        size_t plen = strlen(kRememberPrefixes[i]);
+        if (volly_str_starts_with(folded, kRememberPrefixes[i]) && strlen(folded) > plen) {
+            /* Extract original-cased word/phrase from `text` after the prefix word count */
+            size_t pref_words = 0;
+            for (const char *q = kRememberPrefixes[i]; *q; q++) {
+                if (*q == ' ') pref_words++;
+            }
+            size_t n_sp = 0;
+            CmdSpan *sp = collect_cmd_spans(text, &n_sp);
+            char *word_val = NULL;
+            if (sp && n_sp > pref_words && n_sp <= pref_words + 4) {
+                size_t s0 = sp[pref_words].start;
+                size_t s1 = sp[n_sp - 1].end;
+                if (s1 > s0) word_val = volly_strndup(text + s0, s1 - s0);
+            }
+            free(sp);
+            if (word_val && *word_val) {
+                res.kind = VOLLY_VCMD_REMEMBER_WORD;
+                res.stripped_text = word_val;
+                free(folded);
+                return res;
+            }
+            free(word_val);
+        }
+    }
+
     /* 4. Exact standalone send commands ("Hey Volly -> Send it" / "Send it. Send it." / "Gönder") */
     static const char *const kStandaloneSend[] = {
         "send it", "sented", "sent it", "sandit", "sand it", "sendit", "sendet", "sended",

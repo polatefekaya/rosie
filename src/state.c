@@ -24,6 +24,7 @@ void vox_paths_init(VoxPaths *p) {
     p->history_file      = g_build_filename(p->dir, "history.jsonl", NULL);
     p->disk_history_file = g_build_filename(data, "volly", "history.jsonl", NULL);
     p->edit_selection    = g_build_filename(p->dir, "edit_selection.txt", NULL);
+    p->translate_mode    = g_build_filename(p->dir, "translate_mode", NULL);
     p->live_preview      = g_build_filename(p->dir, "live_preview.txt", NULL);
     p->live_preview_json = g_build_filename(p->dir, "live_preview.json", NULL);
     p->stream_text       = g_build_filename(p->dir, "stream_text.txt", NULL);
@@ -51,6 +52,7 @@ void vox_paths_clear(VoxPaths *p) {
     g_clear_pointer(&p->history_file, g_free);
     g_clear_pointer(&p->disk_history_file, g_free);
     g_clear_pointer(&p->edit_selection, g_free);
+    g_clear_pointer(&p->translate_mode, g_free);
     g_clear_pointer(&p->live_preview, g_free);
     g_clear_pointer(&p->live_preview_json, g_free);
     g_clear_pointer(&p->stream_text, g_free);

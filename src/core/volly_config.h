@@ -85,6 +85,15 @@ typedef struct {
     size_t count;
 } VollyNamedTheme;
 
+/* Per-app formatting & tone override ([apps.<class>] in config.toml). */
+typedef struct {
+    int   cleanup_mode;    /* -1 = inherit global, else VollyCleanupMode */
+    int   trailing_space;  /* -1 = inherit, 0 = false, 1 = true */
+    int   drop_end_period; /* -1 = inherit, 0 = false, 1 = true (casual chat style) */
+    char *tone;            /* optional tone hint: "casual", "formal", "technical", "concise" */
+    char *language;        /* optional per-app language override ("en", "tr", ...) */
+} VollyAppRule;
+
 typedef struct {
     VollyPosition       position;
     VollyPalette        palette;
@@ -115,6 +124,7 @@ typedef struct {
     bool                llm_disable_thinking;
     bool                llm_speculative;      /* default true: 94 MB Gemma 4 MTP shared-KV draft */
     char               *llm_kv_cache;         /* "f16" (default, 8/8 accuracy) | "q8_0" | "q4_0" */
+    bool                llm_screen_context;   /* opt-in 0-VRAM active-window vision spelling context (default false) */
 
     /* Microphone visualization, device selection & VAD noise gate ([audio] in config.toml). */
     char               *audio_device;        /* "" / NULL = OS default capture device; substring match on Windows */
@@ -122,6 +132,8 @@ typedef struct {
     double              audio_ceiling_db;
     double              audio_gain;
     bool                audio_auto_pause_media; /* pause playing media (YouTube/Spotify) while dictating & resume after */
+    bool                audio_sound_effects;    /* subtle pure-C17 synthesized tactile micro-sounds (default true) */
+    double              audio_sound_volume;     /* tactile sound volume [0.0..1.0] (default 0.45) */
 
     /* Built-in native Whisper ASR settings ([asr] in config.toml). */
     char               *asr_model;
@@ -144,9 +156,13 @@ typedef struct {
     double              preview_expr_max_px;   /* SHOUT font size in px (default 29.0) */
     double              preview_expr_curve;    /* loudness response curve (0.4..2.0, default 1.0) */
 
-    /* Primary (default) & secondary spoken languages ([language] in config.toml). */
+    /* Primary (default) & secondary spoken languages ([language] & [translate] in config.toml). */
     char               *primary_language;
     char               *secondary_language;
+    char               *translate_target_lang; /* "auto" (flip primary<->secondary) or ISO code ("en","tr","de"...) */
+
+    /* Per-app formatting & tone rules ([apps.<class>] in config.toml): lowercase key -> VollyAppRule* */
+    VollyMap            app_rules;
 
     /* Reusable named 3-color themes ([themes]) & per-language theme assignments ([language.themes]). */
     VollyMap            named_themes; /* lowercase key -> VollyNamedTheme* */
@@ -235,6 +251,24 @@ bool volly_config_write_key(
  * Returns borrowed pointer owned by cfg, or NULL if no snippet matched.
  */
 const char *volly_config_match_snippet(const VollyConfig *cfg, const char *spoken);
+
+/* Match active window app_id / title against [apps.<class>] rules (case-insensitive substring).
+ * Returns borrowed pointer owned by cfg, or NULL if no rule matched.
+ */
+const VollyAppRule *volly_config_match_app_rule(
+    const VollyConfig *cfg,
+    const char        *app_id,
+    const char        *window_title
+);
+
+/* Resolve effective one-pass translation target language ("auto" flips primary <-> secondary). */
+const char *volly_config_resolve_translate_target(const VollyConfig *cfg, const char *active_lang);
+
+/* Comment-preserving vocabulary & snippet persistence helpers (atomic TOML write). */
+bool volly_config_add_vocab(const char *config_path, const char *word);
+bool volly_config_remove_vocab(const char *config_path, const char *word);
+bool volly_config_add_snippet(const char *config_path, const char *trigger, const char *expansion);
+bool volly_config_remove_snippet(const char *config_path, const char *trigger);
 
 /* Parse / stringify enums. */
 bool        volly_position_parse(const char *name, VollyPosition *out);

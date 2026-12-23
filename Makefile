@@ -139,6 +139,7 @@ CORE_SRCS := src/core/volly_base.c \
              src/core/volly_prompt.c \
              src/core/volly_glow.c \
              src/core/volly_mascot.c \
+             src/core/volly_synth.c \
              src/core/volly_hw.c \
              src/core/volly_audio_dsp.c \
              src/core/volly_pipeline.c \
@@ -149,6 +150,8 @@ CORE_SRCS := src/core/volly_base.c \
              src/core/volly_ws.c \
              src/core/volly_server.c \
              src/core/volly_remote.c
+
+SOUND_SRC := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/sound_pipewire.c,src/audio/sound_none.c)
 
 # Linux shell + compile-time selected backend implementations (zero #ifdef soup)
 SRCS := $(CORE_SRCS) \
@@ -169,6 +172,8 @@ SRCS := $(CORE_SRCS) \
         src/asr/asr_$(ASR_BACKEND).c \
         src/llm/llm_$(LLM_BACKEND).c \
         src/audio/audio_$(AUDIO_BACKEND).c \
+        $(SOUND_SRC) \
+        src/screen/screen_wayland.c \
         src/preview/preview_$(PREVIEW_BACKEND).c \
         src/wake/wake_$(WAKE_BACKEND).c
 ifeq ($(NEED_WHISPER),1)
@@ -227,6 +232,8 @@ CORE_TEST_CFLAGS := -std=c17 -D_POSIX_C_SOURCE=200809L \
 TEST_BIN  := build/volly-tests
 TEST_SRCS := tests/test_main.c \
              $(CORE_SRCS) \
+             src/audio/sound_none.c \
+             src/screen/screen_none.c \
              src/state.c \
              src/theme.c \
              src/caption.c \
@@ -245,7 +252,7 @@ TEST_LIBS := -fsanitize=address,undefined $(shell pkg-config --libs $(TEST_PKGS)
 
 test:
 	@mkdir -p build
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_core.c $(CORE_SRCS) -o $(CORE_TEST_BIN) -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/screen/screen_none.c -o $(CORE_TEST_BIN) -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./$(CORE_TEST_BIN)
 	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $(TEST_BIN) $(TEST_LIBS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
@@ -255,6 +262,8 @@ MINGW_CC  := x86_64-w64-mingw32-gcc
 MINGW_CXX := x86_64-w64-mingw32-g++
 WIN_ORT_INC := $(if $(wildcard build/win32-onnx/onnxruntime-win-x64-*/include),-isystem $(firstword $(wildcard build/win32-onnx/onnxruntime-win-x64-*/include)),$(if $(wildcard /usr/include/onnxruntime),-isystem /usr/include/onnxruntime,))
 WIN_SRCS := $(CORE_SRCS) \
+            src/audio/sound_none.c \
+            src/screen/screen_none.c \
             src/win32/win_audio.c \
             src/win32/win_media.c \
             src/win32/win_hotkeys.c \
@@ -283,7 +292,7 @@ WIN_LIBS := -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 
 .PHONY: win32-check
 win32-check:
 	@mkdir -p build/win32
-	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) -o build/win32/volly_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/screen/screen_none.c -o build/win32/volly_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
 	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o -o build/win32/volly.exe $(WIN_LIBS)
 	@echo "Cross-compiled Windows GPU binaries cleanly: build/win32/volly.exe & build/win32/volly_core_tests.exe"

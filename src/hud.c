@@ -14,6 +14,7 @@
 #include "core/volly_mascot.h"
 #include "core/volly_media.h"
 #include "core/volly_server.h"
+#include "core/volly_synth.h"
 #include "deliver.h"
 #include "core/volly_tls.h"
 #include "llm/llm.h"
@@ -110,6 +111,7 @@ typedef struct {
     VoxAsrState    asr_state;
     VoxDisplayMode mode;
     bool           edit_mode;
+    bool           translate_mode;
     bool           submit_mode;
     bool           streaming_llm;
     bool           auto_stop_active;
@@ -153,6 +155,11 @@ typedef struct {
     bool              mascot_cancel_flash;
     char             *mascot_warn_text;
 } HudApp;
+
+static void hud_play_sfx(const HudApp *h, VollySfxKind kind) {
+    if (!h || h->preview_mode || !h->cfg.audio_sound_effects) return;
+    volly_synth_play(kind, h->cfg.audio_sound_volume);
+}
 
 static bool hud_mascot_active(const HudApp *h) {
     return h && h->cfg.debug_mascot_hud != VOLLY_MASCOT_HUD_OFF;
@@ -329,8 +336,10 @@ static gboolean on_wake_trigger_main(gpointer userdata) {
         g_unlink(h->paths.paused_flag);
         g_unlink(h->paths.tap_timestamp);
         g_unlink(h->paths.edit_selection);
+        g_unlink(h->paths.translate_mode);
         g_unlink(h->paths.auto_submit);
         vox_write_atomic(h->paths.wake_session, "1");
+        hud_play_sfx(h, VOLLY_SFX_WAKE);
         asr->start_recording();
     }
     return G_SOURCE_REMOVE;
@@ -593,6 +602,7 @@ static void hud_enter_paused(HudApp *h) {
     h->mode = VOX_MODE_PAUSED;
     h->mode_started_us = now;
     h->auto_hide_secs = 0.0;
+    hud_play_sfx(h, VOLLY_SFX_PAUSE);
     hud_set_mode_css(h, VOX_MODE_PAUSED);
 
     char tbuf[16];
@@ -763,6 +773,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->max_duration_secs = vox_asr_backend()->max_duration_secs();
         h->mode = VOX_MODE_RECORDING;
         h->edit_mode = g_file_test(h->paths.edit_selection, G_FILE_TEST_EXISTS);
+        h->translate_mode = !h->edit_mode && g_file_test(h->paths.translate_mode, G_FILE_TEST_EXISTS);
         h->record_started_us = now;
         h->mode_started_us = now;
         h->auto_hide_secs = 0.0;
@@ -770,6 +781,9 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
 
         /* Arm auto-stop on silence for wake-word sessions (and toggle sessions if configured). */
         bool is_wake_sess = g_file_test(h->paths.wake_session, G_FILE_TEST_EXISTS);
+        if (!is_wake_sess) {
+            hud_play_sfx(h, h->translate_mode ? VOLLY_SFX_TRANSLATE : VOLLY_SFX_START);
+        }
         h->auto_stop_active       = h->cfg.auto_stop_enabled && (is_wake_sess || h->cfg.auto_stop_on_toggle);
         h->auto_stop_heard_speech = false;
         h->auto_stop_fired        = false;
@@ -792,6 +806,14 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         if (h->edit_mode) {
             gtk_label_set_text(GTK_LABEL(h->status_label), "Edit");
             gtk_widget_add_css_class(h->status_label, "edit");
+            gtk_widget_set_visible(h->status_label, TRUE);
+        } else if (h->translate_mode) {
+            const char *tgt = volly_config_resolve_translate_target(&h->cfg, h->active_lang);
+            char tlbl[24];
+            snprintf(tlbl, sizeof(tlbl), "→ %s", tgt ? tgt : "en");
+            for (char *p = tlbl; *p; p++) { if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A'); }
+            gtk_label_set_text(GTK_LABEL(h->status_label), tlbl);
+            gtk_widget_remove_css_class(h->status_label, "edit");
             gtk_widget_set_visible(h->status_label, TRUE);
         } else {
             gtk_widget_remove_css_class(h->status_label, "edit");
@@ -831,7 +853,9 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         gtk_widget_set_visible(h->status_label, FALSE);
         gtk_widget_set_visible(h->wave_overlay, TRUE);
         gtk_label_set_text(GTK_LABEL(h->proc_label),
-                           h->edit_mode ? "Editing" : (h->submit_mode ? "Sending" : "Transcribing"));
+                           h->edit_mode ? "Editing"
+                                        : (h->translate_mode ? "Translating"
+                                                             : (h->submit_mode ? "Sending" : "Transcribing")));
         if (h->edit_mode) gtk_widget_add_css_class(h->proc_label, "edit");
         else              gtk_widget_remove_css_class(h->proc_label, "edit");
         gtk_widget_set_visible(h->proc_label, TRUE);
@@ -853,6 +877,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             return;
         }
         h->edit_mode        = false;
+        h->translate_mode   = false;
         h->submit_mode      = false;
         h->streaming_llm    = false;
         h->auto_stop_active = false;
@@ -870,9 +895,14 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             g_autofree char *old = g_strdup(h->active_lang ? h->active_lang : h->cfg.primary_language);
             hud_show_lang_switch(h, old, disk_lang);
         } else if (h->mode != VOX_MODE_WARNING && h->mode != VOX_MODE_LANG_SWITCH) {
+            bool delivered = (prev_asr == VOX_ASR_TRANSCRIBING &&
+                              vox_file_mtime_us(h->paths.last_text) > h->transcribe_start_mtime);
+            bool cancelled = (!delivered && (prev_asr == VOX_ASR_RECORDING || prev_asr == VOX_ASR_TRANSCRIBING ||
+                                             prev_mode == VOX_MODE_PAUSED));
+            if (delivered)      hud_play_sfx(h, VOLLY_SFX_SENT);
+            else if (cancelled) hud_play_sfx(h, VOLLY_SFX_CANCEL);
+
             if (hud_mascot_active(h)) {
-                bool delivered = (prev_asr == VOX_ASR_TRANSCRIBING &&
-                                  vox_file_mtime_us(h->paths.last_text) > h->transcribe_start_mtime);
                 if (delivered) {
                     /* Joyful Sage ✓ sequential pen-stroke & proud bounce before gliding out! */
                     h->mode = VOX_MODE_DONE;
@@ -881,8 +911,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
                     h->auto_hide_secs  = 0.85;
                     vox_caption_clear(h->caption);
                     hud_show_window(h);
-                } else if (prev_asr == VOX_ASR_RECORDING || prev_asr == VOX_ASR_TRANSCRIBING ||
-                           prev_mode == VOX_MODE_PAUSED) {
+                } else if (cancelled) {
                     /* Brief crisp × nope-shake before gliding out! */
                     h->mode = VOX_MODE_DONE;
                     h->mascot_cancel_flash = true;

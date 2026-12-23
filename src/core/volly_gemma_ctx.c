@@ -1085,26 +1085,27 @@ char *volly_gemma_generate_text(
     return final_out;
 }
 
-char *volly_gemma_generate_audio(
-    const VollyConfig *cfg,
-    const char        *system_prompt,
-    const char        *user_hint,
-    const float       *pcm_16k,
-    size_t             n_samples,
-    float              temperature,
-    int                max_tokens,
-    const atomic_bool *cancel,
-    bool               is_preview,
-    VollyGemmaStreamCb on_partial,
-    void              *userdata,
-    double            *encode_ms_out,
-    double            *total_ms_out
+char *volly_gemma_generate_audio_vision(
+    const VollyConfig      *cfg,
+    const char             *system_prompt,
+    const char             *user_hint,
+    const float            *pcm_16k,
+    size_t                  n_samples,
+    const VollyScreenImage *screen_img,
+    float                   temperature,
+    int                     max_tokens,
+    const atomic_bool      *cancel,
+    bool                    is_preview,
+    VollyGemmaStreamCb      on_partial,
+    void                   *userdata,
+    double                 *encode_ms_out,
+    double                 *total_ms_out
 ) {
     if (encode_ms_out) *encode_ms_out = 0.0;
     if (total_ms_out)  *total_ms_out  = 0.0;
 #ifndef VOLLY_HAS_MTMD
     (void)cfg; (void)system_prompt; (void)user_hint; (void)pcm_16k; (void)n_samples;
-    (void)temperature; (void)max_tokens; (void)cancel; (void)is_preview;
+    (void)screen_img; (void)temperature; (void)max_tokens; (void)cancel; (void)is_preview;
     (void)on_partial; (void)userdata;
     return NULL;
 #else
@@ -1135,6 +1136,9 @@ char *volly_gemma_generate_audio(
     const char *marker = mtmd_get_marker(g_mtmd);
     if (!marker || !*marker) marker = mtmd_default_marker();
 
+    bool attach_vision = (screen_img && screen_img->rgb && screen_img->width > 0 &&
+                          screen_img->height > 0 && mtmd_support_vision(g_mtmd));
+
     llama_pos start_past = 0;
     bool use_prefix_cache = env_flag_enabled("VOLLY_PREFIX_CACHE", true) && is_gemma4_arch(g_model);
     char *mtmd_prompt = NULL;
@@ -1159,9 +1163,17 @@ char *volly_gemma_generate_audio(
                 if (actual > 0 && eval_cached_prefix_locked(ptoks, actual, false, true, &reused) == actual) {
                     start_past = (llama_pos)actual;
                     g_last_stats.prefix_cached_tokens = reused;
-                    mtmd_prompt = (user_hint && *user_hint)
-                        ? volly_asprintf("%s\n%s<turn|>\n<|turn>model\n", marker, user_hint)
-                        : volly_asprintf("%s<turn|>\n<|turn>model\n", marker);
+                    if (attach_vision) {
+                        mtmd_prompt = (user_hint && *user_hint)
+                            ? volly_asprintf("Window spelling context: %s\nSpoken audio: %s\n%s<turn|>\n<|turn>model\n",
+                                             marker, marker, user_hint)
+                            : volly_asprintf("Window spelling context: %s\nSpoken audio: %s<turn|>\n<|turn>model\n",
+                                             marker, marker);
+                    } else {
+                        mtmd_prompt = (user_hint && *user_hint)
+                            ? volly_asprintf("%s\n%s<turn|>\n<|turn>model\n", marker, user_hint)
+                            : volly_asprintf("%s<turn|>\n<|turn>model\n", marker);
+                    }
                     mtmd_add_special = false;
                 }
                 free(ptoks);
@@ -1175,9 +1187,16 @@ char *volly_gemma_generate_audio(
         reset_prefix_cache_locked();
         llama_memory_t mem = llama_get_memory(g_ctx);
         llama_memory_clear(mem, true);
-        char *user_body = (user_hint && *user_hint)
-            ? volly_asprintf("%s\n%s", marker, user_hint)
-            : volly_strdup(marker);
+        char *user_body = NULL;
+        if (attach_vision) {
+            user_body = (user_hint && *user_hint)
+                ? volly_asprintf("Window spelling context: %s\nSpoken audio: %s\n%s", marker, marker, user_hint)
+                : volly_asprintf("Window spelling context: %s\nSpoken audio: %s", marker, marker);
+        } else {
+            user_body = (user_hint && *user_hint)
+                ? volly_asprintf("%s\n%s", marker, user_hint)
+                : volly_strdup(marker);
+        }
         mtmd_prompt = format_chat_prompt(g_model, cfg, system_prompt, user_body);
         free(user_body);
         mtmd_add_special = true;
@@ -1189,8 +1208,13 @@ char *volly_gemma_generate_audio(
         return NULL;
     }
 
+    mtmd_bitmap *img_bmp = attach_vision
+        ? mtmd_bitmap_init((uint32_t)screen_img->width, (uint32_t)screen_img->height, screen_img->rgb)
+        : NULL;
     mtmd_bitmap *audio_bmp = mtmd_bitmap_init_from_audio(n_samples, pcm_16k);
-    if (!audio_bmp) {
+    if (!audio_bmp || (attach_vision && !img_bmp)) {
+        if (img_bmp)   mtmd_bitmap_free(img_bmp);
+        if (audio_bmp) mtmd_bitmap_free(audio_bmp);
         free(mtmd_prompt);
         volly_mutex_unlock(&g_ctx_lock);
         return NULL;
@@ -1203,8 +1227,12 @@ char *volly_gemma_generate_audio(
         .add_special   = mtmd_add_special,
         .parse_special = true,
     };
-    const mtmd_bitmap *bmps[1] = { audio_bmp };
-    int32_t tok_rc = mtmd_tokenize(g_mtmd, chunks, &inp, bmps, 1);
+    const mtmd_bitmap *bmps[2];
+    size_t n_bmps = 0;
+    if (img_bmp) bmps[n_bmps++] = img_bmp;
+    bmps[n_bmps++] = audio_bmp;
+    int32_t tok_rc = mtmd_tokenize(g_mtmd, chunks, &inp, bmps, n_bmps);
+    if (img_bmp) mtmd_bitmap_free(img_bmp);
     mtmd_bitmap_free(audio_bmp);
     free(mtmd_prompt);
 
@@ -1273,6 +1301,28 @@ char *volly_gemma_generate_audio(
     if (total_ms_out) *total_ms_out = tot_ms;
     return final_out;
 #endif
+}
+
+char *volly_gemma_generate_audio(
+    const VollyConfig *cfg,
+    const char        *system_prompt,
+    const char        *user_hint,
+    const float       *pcm_16k,
+    size_t             n_samples,
+    float              temperature,
+    int                max_tokens,
+    const atomic_bool *cancel,
+    bool               is_preview,
+    VollyGemmaStreamCb on_partial,
+    void              *userdata,
+    double            *encode_ms_out,
+    double            *total_ms_out
+) {
+    return volly_gemma_generate_audio_vision(
+        cfg, system_prompt, user_hint, pcm_16k, n_samples, NULL,
+        temperature, max_tokens, cancel, is_preview, on_partial, userdata,
+        encode_ms_out, total_ms_out
+    );
 }
 
 void volly_gemma_get_last_stats(VollyGemmaLastStats *out) {

@@ -25,6 +25,7 @@
 #include "core/volly_mascot.h"
 #include "core/volly_qr.h"
 #include "core/volly_remote.h"
+#include "core/volly_synth.h"
 #include "core/volly_tls.h"
 #include "mascot_render.h"
 #include "physics.h"
@@ -63,7 +64,7 @@
 #define SET_PILL_STUDIO_W  496.0
 #define SET_PILL_H         46
 #define SET_CAT_COUNT      7
-#define SET_MAX_OPTS       9
+#define SET_MAX_OPTS       10
 #define SET_OPT_SPACING    152.0
 #define SET_CHOICE_SPACING 108.0
 #define SET_VOICE_BARS     22
@@ -93,6 +94,8 @@ typedef enum {
     OID_CEILING_DB,
     OID_PREVIEW_ENABLED,
     OID_PREVIEW_INTERVAL,
+    OID_SOUND_FX,
+    OID_SOUND_VOL,
     /* HUD */
     OID_POSITION,
     OID_THEME,
@@ -110,12 +113,14 @@ typedef enum {
     OID_SPECULATIVE,
     OID_KV_CACHE,
     OID_APP_AWARE,
+    OID_SCREEN_CTX,
     OID_IDLE_UNLOAD,
     OID_ON_DEMAND,
     OID_GAME_MODE,
     /* Language */
     OID_PRIMARY_LANG,
     OID_SECONDARY_LANG,
+    OID_TRANSLATE_TARGET,
     OID_PRIMARY_THEME,
     OID_SECONDARY_THEME,
     /* Wake */
@@ -167,7 +172,7 @@ typedef struct {
 static const SettingCat kCategories[SET_CAT_COUNT] = {
     {
         .name = "Audio",
-        .opt_count = 6,
+        .opt_count = 8,
         .opts = {
             { OID_NOISE_GATE,       "Noise Gate",   "Ignore room & fan noise quieter than this dB threshold",      OPT_SLIDER, -60.0,  -10.0,   2.0, true  },
             { OID_PAUSE_MEDIA,      "Pause Media",  "Auto-pause YouTube/Spotify while speaking, resume on send",   OPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -175,6 +180,8 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_CEILING_DB,       "Ceiling",      "Loudness level that hits 100% waveform & SHOUT caption size", OPT_SLIDER, -18.0,   -1.0,   1.0, true  },
             { OID_PREVIEW_ENABLED,  "Live Preview", "Show real-time floating captions while you speak",            OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_PREVIEW_INTERVAL, "Preview Rate", "How often live preview refreshes while speaking",             OPT_SLIDER, 250.0, 1000.0,  50.0, false },
+            { OID_SOUND_FX,         "Tactile SFX",  "Subtle synthesized wood/glass micro-sounds on actions",       OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SOUND_VOL,        "SFX Volume",   "Volume of tactile micro-sounds",                              OPT_SLIDER,   0.10,   1.0,  0.05, false },
         },
     },
     {
@@ -194,7 +201,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Model",
-        .opt_count = 9,
+        .opt_count = 10,
         .opts = {
             { OID_HW_TIER,          "Model",        "Local Gemma 4 Audio model or Remote Server",                  OPT_CHOICE,   0.0,    3.0,   1.0, false },
             { OID_REMOVE_MODELS,    "Remove Models","Delete local cached GGUF models to reclaim disk space",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
@@ -202,6 +209,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_SPECULATIVE,      "Fast Draft",   "Use 94 MB MTP speculative decoding for faster output",        OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_KV_CACHE,         "KV Cache",     "Key-value cache precision (FP16 recommended for accuracy)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_APP_AWARE,        "App-Aware",    "Adapt formatting for terminals, IDEs, chat, and prose",       OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SCREEN_CTX,       "Screen Spell", "0-VRAM active-window vision reference for exact spellings",   OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_IDLE_UNLOAD,      "Idle Unload",  "Automatically free GPU VRAM after being idle",                OPT_CHOICE,   0.0,    4.0,   1.0, false },
             { OID_ON_DEMAND,        "On-Demand",    "Unload model from VRAM immediately after every dictation",    OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_GAME_MODE,        "Game Mode",    "Auto-unload VRAM when a game or high GPU load is detected",   OPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -209,10 +217,11 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Language",
-        .opt_count = 4,
+        .opt_count = 5,
         .opts = {
             { OID_PRIMARY_LANG,     "Primary",      "Default spoken language on startup",                          OPT_CHOICE,   0.0,    9.0,   1.0, false },
             { OID_SECONDARY_LANG,   "Secondary",    "Second language toggled via RCtrl + RAlt + RShift",           OPT_CHOICE,   0.0,    9.0,   1.0, false },
+            { OID_TRANSLATE_TARGET, "Translate To", "Target language for one-pass `volly translate`",              OPT_CHOICE,   0.0,   10.0,   1.0, false },
             { OID_PRIMARY_THEME,    "Primary Glow", "Ambient glow palette when Primary language is active",        OPT_CHOICE,   0.0,    6.0,   1.0, false },
             { OID_SECONDARY_THEME,  "Second Glow",  "Ambient glow palette when Secondary language is active",      OPT_CHOICE,   0.0,    6.0,   1.0, false },
         },
@@ -287,6 +296,8 @@ static const int         kMaxRecVals[]    = { 60, 180, 300, 600, 1800 };
 static const char *const kMaxRecLabels[]  = { "1 min", "3 min", "5 min", "10 min", "30 min" };
 static const char *const kLangCodes[]     = { "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kLangLabels[]    = { "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
+static const char *const kTransCodes[]    = { "auto", "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
+static const char *const kTransLabels[]   = { "Auto", "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
 static const char *const kTierLabels[]       = { "Gemma 4 E4B", "Gemma 4 E2B", "E2B · CPU", "Remote Server" };
 static const char *const kRmModLabels[]      = { "Keep", "Delete Cached" };
 static const char *const kCodecNames[]       = { "auto", "pcm16", "opus" };
@@ -629,6 +640,7 @@ static int opt_choice_count(OptId id) {
         case OID_MAX_RECORD:         return 5;
         case OID_PRIMARY_LANG:       return 10;
         case OID_SECONDARY_LANG:     return 10;
+        case OID_TRANSLATE_TARGET:   return 11;
         case OID_PRIMARY_THEME:      return 7;
         case OID_SECONDARY_THEME:    return 7;
         case OID_HIST_RAM:        return 8;
@@ -655,6 +667,7 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_MAX_RECORD:         return kMaxRecLabels[CLAMP(idx, 0, 4)];
         case OID_PRIMARY_LANG:       return kLangLabels[CLAMP(idx, 0, 9)];
         case OID_SECONDARY_LANG:     return kLangLabels[CLAMP(idx, 0, 9)];
+        case OID_TRANSLATE_TARGET:   return kTransLabels[CLAMP(idx, 0, 10)];
         case OID_PRIMARY_THEME:      return kThemeLabels[CLAMP(idx, 0, 6)];
         case OID_SECONDARY_THEME:    return kThemeLabels[CLAMP(idx, 0, 6)];
         case OID_HIST_RAM:        return kRamLabels[CLAMP(idx, 0, 7)];
@@ -673,8 +686,10 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_PAUSE_MEDIA:      return c->audio_auto_pause_media ? 1.0 : 0.0;
         case OID_MIC_GAIN:         return c->audio_gain;
         case OID_CEILING_DB:       return c->audio_ceiling_db;
-        case OID_PREVIEW_ENABLED:  return c->preview_enabled ? 1.0 : 0.0;
-        case OID_PREVIEW_INTERVAL: return (double)c->preview_interval_ms;
+        case OID_PREVIEW_ENABLED:    return c->preview_enabled ? 1.0 : 0.0;
+        case OID_PREVIEW_INTERVAL:   return (double)c->preview_interval_ms;
+        case OID_SOUND_FX:           return c->audio_sound_effects ? 1.0 : 0.0;
+        case OID_SOUND_VOL:          return c->audio_sound_volume;
 
         case OID_POSITION:           return (double)c->position;
         case OID_THEME:              return (double)find_str_idx(kThemeNames, 7, lang_theme_for(c, s->active_lang));
@@ -697,6 +712,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_SPECULATIVE:      return c->llm_speculative ? 1.0 : 0.0;
         case OID_KV_CACHE:         return (double)find_str_idx(kKvNames, 3, c->llm_kv_cache);
         case OID_APP_AWARE:        return c->app_aware ? 1.0 : 0.0;
+        case OID_SCREEN_CTX:       return c->llm_screen_context ? 1.0 : 0.0;
         case OID_IDLE_UNLOAD: {
             int v = c->asr_idle_unload_secs > 0 ? c->asr_idle_unload_secs : c->llm_idle_unload_secs;
             int best = 0;
@@ -710,6 +726,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
 
         case OID_PRIMARY_LANG:     return (double)find_str_idx(kLangCodes, 10, c->primary_language);
         case OID_SECONDARY_LANG:   return (double)find_str_idx(kLangCodes, 10, c->secondary_language);
+        case OID_TRANSLATE_TARGET: return (double)find_str_idx(kTransCodes, 11, c->translate_target_lang);
         case OID_PRIMARY_THEME:    return (double)find_str_idx(kThemeNames, 7, lang_theme_for(c, c->primary_language));
         case OID_SECONDARY_THEME:  return (double)find_str_idx(kThemeNames, 7, lang_theme_for(c, c->secondary_language));
 
@@ -777,7 +794,8 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
         case OID_MIC_GAIN:         snprintf(buf, cap, "%.1f×", v); break;
         case OID_PREVIEW_INTERVAL:
         case OID_DOUBLE_TAP:       snprintf(buf, cap, "%.0f ms", v); break;
-        case OID_GLOW_INTENSITY:   snprintf(buf, cap, "%.0f%%", v * 100.0); break;
+        case OID_GLOW_INTENSITY:
+        case OID_SOUND_VOL:        snprintf(buf, cap, "%.0f%%", v * 100.0); break;
         case OID_EDGE_MARGIN:
         case OID_SIDE_MARGIN:      snprintf(buf, cap, "%.0f px", v); break;
         case OID_AUTO_HIDE:        snprintf(buf, cap, "%.1f s", v); break;
@@ -1045,6 +1063,17 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             snprintf(tval, sizeof(tval), "%d", s->cfg.preview_interval_ms);
             volly_config_write_key(p, "preview", "interval_ms", tval);
             break;
+        case OID_SOUND_FX:
+            s->cfg.audio_sound_effects = (raw_val > 0.5);
+            volly_config_write_key(p, "audio", "sound_effects", s->cfg.audio_sound_effects ? "true" : "false");
+            if (s->cfg.audio_sound_effects) volly_synth_play(VOLLY_SFX_WAKE, s->cfg.audio_sound_volume);
+            break;
+        case OID_SOUND_VOL:
+            s->cfg.audio_sound_volume = CLAMP(raw_val, 0.10, 1.0);
+            fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.audio_sound_volume);
+            volly_config_write_key(p, "audio", "sound_volume", tval);
+            volly_synth_play(VOLLY_SFX_START, s->cfg.audio_sound_volume);
+            break;
 
         case OID_POSITION: {
             int idx = CLAMP((int)lrint(raw_val), 0, 6);
@@ -1199,6 +1228,10 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->cfg.app_aware = (raw_val > 0.5);
             volly_config_write_key(p, "llm", "app_aware", s->cfg.app_aware ? "true" : "false");
             break;
+        case OID_SCREEN_CTX:
+            s->cfg.llm_screen_context = (raw_val > 0.5);
+            volly_config_write_key(p, "llm", "screen_context", s->cfg.llm_screen_context ? "true" : "false");
+            break;
         case OID_IDLE_UNLOAD: {
             int idx = CLAMP((int)lrint(raw_val), 0, 4);
             int secs = kIdleVals[idx];
@@ -1234,6 +1267,14 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->cfg.secondary_language = volly_strdup(kLangCodes[idx]);
             snprintf(tval, sizeof(tval), "\"%s\"", kLangCodes[idx]);
             volly_config_write_key(p, "language", "secondary", tval);
+            break;
+        }
+        case OID_TRANSLATE_TARGET: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 10);
+            free(s->cfg.translate_target_lang);
+            s->cfg.translate_target_lang = volly_strdup(kTransCodes[idx]);
+            snprintf(tval, sizeof(tval), "\"%s\"", kTransCodes[idx]);
+            volly_config_write_key(p, "translate", "target", tval);
             break;
         }
         case OID_PRIMARY_THEME: {

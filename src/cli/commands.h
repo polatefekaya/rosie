@@ -8,6 +8,13 @@ int vox_cmd_postprocess(const char *config_path);
 /* Voice Edit (Transform Selection): capture highlighted text and record a spoken edit instruction. */
 int vox_cmd_edit(const char *config_path, const char *action);
 
+/* One-Pass Speech-to-Translated-Text: speak in any language, paste directly in target language. */
+int vox_cmd_translate(const char *config_path, const char *action);
+
+/* Instant personal vocabulary & snippet management (`list` | `add` | `rm`). */
+int vox_cmd_vocab(const char *config_path, const char *action, const char *word);
+int vox_cmd_snippet(const char *config_path, const char *action, const char *trigger, const char *expansion);
+
 /* Pause / resume / double-tap / toggle / submit / cancel session control. */
 int vox_cmd_pause(const char *config_path, const char *action);
 

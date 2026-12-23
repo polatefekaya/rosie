@@ -20,6 +20,9 @@ add_library(volly_core STATIC
     src/core/volly_glow.c
     src/core/volly_hw.c
     src/core/volly_audio_dsp.c
+    src/core/volly_synth.c
+    src/core/volly_pipeline.c
+    src/core/volly_mascot.c
 )
 target_include_directories(volly_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(MSVC)
@@ -54,6 +57,8 @@ if(WIN32)
         src/win32/win_picker.c
         src/win32/win_settings.c
         src/win32/win_main.c
+        src/audio/sound_none.c
+        src/screen/screen_none.c
     )
 
     add_executable(volly WIN32 ${VOLLY_WIN_SRCS})
@@ -115,7 +120,13 @@ if(UNIX AND NOT APPLE)
             src/audio/audio_${VOLLY_AUDIO_BACKEND}.c
             src/preview/preview_${VOLLY_PREVIEW_BACKEND}.c
             src/wake/wake_${VOLLY_WAKE_BACKEND}.c
+            src/screen/screen_wayland.c
         )
+        if(VOLLY_AUDIO_BACKEND STREQUAL "pipewire")
+            list(APPEND VOLLY_LINUX_SRCS src/audio/sound_pipewire.c)
+        else()
+            list(APPEND VOLLY_LINUX_SRCS src/audio/sound_none.c)
+        endif()
 
         set(VOLLY_LINK_LIBS volly_core PkgConfig::GTK4)
 

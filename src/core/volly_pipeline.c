@@ -81,14 +81,30 @@ static bool text_looks_like_url(const char *s) {
     return s && (volly_str_starts_with(s, "http://") || volly_str_starts_with(s, "https://"));
 }
 
+/* Strip a single trailing '.' (preserving ellipsis '...', '?', '!') for casual [apps.<class>] rules. */
+static void strip_single_end_period(char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    while (n > 0 && s[n - 1] == ' ') n--;
+    if (n >= 2 && s[n - 1] == '.' && s[n - 2] != '.') {
+        s[n - 1] = '\0';
+    }
+}
+
 void volly_pipeline_process_transcript(const VollyPipelineInput *in, VollyPipelineResult *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->action = VOLLY_PIPE_EMPTY;
     if (!in || !in->cfg) return;
 
-    const VollyConfig *cfg     = in->cfg;
-    const char        *profile = (in->app_profile && *in->app_profile) ? in->app_profile : "prose";
+    const VollyConfig  *cfg     = in->cfg;
+    const char         *profile = (in->app_profile && *in->app_profile) ? in->app_profile : "prose";
+    const VollyAppRule *rule    = volly_config_match_app_rule(cfg, in->app_id, in->window_title);
+    VollyCleanupMode eff_cleanup = (rule && rule->cleanup_mode >= 0)
+        ? (VollyCleanupMode)rule->cleanup_mode : cfg->cleanup_mode;
+    bool eff_trailing_space = (rule && rule->trailing_space >= 0)
+        ? (rule->trailing_space != 0) : cfg->asr_trailing_space;
+    bool eff_drop_period = (rule && rule->drop_end_period == 1);
 
     /* 1. Multilingual silence-tail hallucination guard (Altyazı M.K., Bismillah, Thanks for watching, etc.) */
     char *raw = volly_strip_whisper_hallucinations(in->raw_transcript, false);
@@ -151,6 +167,14 @@ void volly_pipeline_process_transcript(const VollyPipelineInput *in, VollyPipeli
             free(full_input);
             return;
         }
+        if (vcmd.kind == VOLLY_VCMD_REMEMBER_WORD && vcmd.stripped_text) {
+            out->action     = VOLLY_PIPE_REMEMBER_WORD;
+            out->final_text = vcmd.stripped_text;
+            vcmd.stripped_text = NULL;
+            volly_voice_cmd_clear(&vcmd);
+            free(full_input);
+            return;
+        }
         if (vcmd.kind == VOLLY_VCMD_SEND_ONLY) {
             volly_voice_cmd_clear(&vcmd);
             free(full_input);
@@ -190,16 +214,19 @@ void volly_pipeline_process_transcript(const VollyPipelineInput *in, VollyPipeli
             hist_tag   = "snippet";
             is_snippet = true;
         } else {
-            bool want_text_polish = !in->skip_llm_cleanup &&
-                (cfg->cleanup_mode == VOLLY_CLEANUP_FAITHFUL || cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED) &&
+            bool want_text_polish = !in->skip_llm_cleanup && !in->is_translate &&
+                (eff_cleanup == VOLLY_CLEANUP_FAITHFUL || eff_cleanup == VOLLY_CLEANUP_POLISHED) &&
                 in->llm && in->llm->cleanup;
             if (want_text_polish) {
-                stage_out = in->llm->cleanup(cfg, full_input, profile, in->on_partial, in->userdata);
+                VollyConfig tmp_cfg = *cfg;
+                tmp_cfg.cleanup_mode = eff_cleanup;
+                stage_out = in->llm->cleanup(&tmp_cfg, full_input, profile, in->on_partial, in->userdata);
             }
             if (!stage_out || !*stage_out) {
                 free(stage_out);
                 stage_out = volly_strdup(full_input);
             }
+            if (in->is_translate) hist_tag = "translate";
         }
     }
     free(full_input);
@@ -232,17 +259,21 @@ void volly_pipeline_process_transcript(const VollyPipelineInput *in, VollyPipeli
         volly_voice_cmd_clear(&post_cmd);
     }
 
-    /* 7. Deterministic 0 ms filler / stutter / crutch safety scrubber for Faithful & Polished. */
+    /* 7. Deterministic 0 ms filler / stutter / crutch safety scrubber + per-app drop_end_period. */
     char *final_text = NULL;
-    if (!is_edit && !is_snippet &&
-        (cfg->cleanup_mode == VOLLY_CLEANUP_FAITHFUL || cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED)) {
-        char *scrubbed = volly_llm_strip_fillers_ex(stage_out, cfg->cleanup_mode == VOLLY_CLEANUP_POLISHED);
+    if (!is_edit && !is_snippet && !in->is_translate &&
+        (eff_cleanup == VOLLY_CLEANUP_FAITHFUL || eff_cleanup == VOLLY_CLEANUP_POLISHED)) {
+        char *scrubbed = volly_llm_strip_fillers_ex(stage_out, eff_cleanup == VOLLY_CLEANUP_POLISHED);
         final_text = (scrubbed && *scrubbed) ? scrubbed : volly_strdup(stage_out);
         if (scrubbed && !*scrubbed) free(scrubbed);
     } else {
         final_text = volly_strdup(stage_out);
     }
     free(stage_out);
+
+    if (final_text && eff_drop_period && !is_edit && !is_snippet && !text_looks_like_url(final_text)) {
+        strip_single_end_period(final_text);
+    }
 
     if (!final_text || !*final_text) {
         free(final_text);
@@ -257,7 +288,7 @@ void volly_pipeline_process_transcript(const VollyPipelineInput *in, VollyPipeli
      *    submit/Enter, Voice Edit, snippets, and URLs! History always stores the clean trimmed text.
      */
     size_t flen = strlen(final_text);
-    bool add_space = cfg->asr_trailing_space && !submit_armed && !is_edit && !is_snippet &&
+    bool add_space = eff_trailing_space && !submit_armed && !is_edit && !is_snippet &&
                      !text_looks_like_url(final_text) &&
                      flen > 0 && final_text[flen - 1] != ' ' && final_text[flen - 1] != '\n';
 
@@ -371,6 +402,80 @@ char *volly_pipeline_polish_chunk(
     return polished;
 }
 
+char *volly_pipeline_transcribe_audio_opts(
+    const VollyConfig              *cfg,
+    const float                    *pcm_16k,
+    size_t                          n_samples,
+    const VollyAudioTranscribeOpts *opts,
+    const atomic_bool              *cancel,
+    VollyPipelineStreamCb           on_partial,
+    void                           *userdata,
+    double                         *encode_ms_out,
+    double                         *total_ms_out
+) {
+    if (encode_ms_out) *encode_ms_out = 0.0;
+    if (total_ms_out)  *total_ms_out  = 0.0;
+#if !defined(VOLLY_HAS_MTMD)
+    (void)cfg; (void)pcm_16k; (void)n_samples; (void)opts; (void)cancel;
+    (void)on_partial; (void)userdata;
+    return NULL;
+#else
+    if (!cfg || !pcm_16k || n_samples == 0) return NULL;
+    if (cancel && atomic_load((atomic_bool *)cancel)) return NULL;
+    if (!volly_pipeline_has_speech(pcm_16k, n_samples, 16000, cfg)) return NULL;
+
+    VollyAudioTranscribeOpts def = {0};
+    const VollyAudioTranscribeOpts *o = opts ? opts : &def;
+
+    VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(cfg->audio_noise_gate_db);
+    VollyAudioDspStats st = {0};
+    size_t dsp_len = 0;
+    float *dsp_pcm = volly_audio_dsp_process(pcm_16k, n_samples, 16000, &dopts, &dsp_len, &st);
+    const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : pcm_16k;
+    size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : n_samples;
+
+    bool has_img = (o->screen_img && o->screen_img->rgb && o->screen_img->width > 0 && o->screen_img->height > 0);
+    const char *profile = (o->app_profile && *o->app_profile) ? o->app_profile : "prose";
+    char *sys = NULL;
+    const char *hint = "Transcribe and clean this dictation.";
+
+    if (o->is_voice_edit) {
+        sys  = volly_llm_build_audio_raw_prompt(cfg, o->lang);
+        hint = "Transcribe the instruction.";
+    } else if (o->translate_target && *o->translate_target) {
+        sys  = volly_llm_build_audio_translate_prompt(cfg, o->translate_target, profile, o->tone_hint, o->prev_context);
+        hint = "Translate the spoken audio directly into the target language.";
+    } else {
+        sys = volly_llm_build_audio_dictation_prompt_styled(
+            cfg, o->lang, profile, o->window_title, o->prev_context, o->tone_hint, has_img
+        );
+    }
+
+    char *out = NULL;
+    if (sys) {
+        out = volly_gemma_generate_audio_vision(
+            cfg,
+            sys,
+            hint,
+            use_pcm,
+            use_len,
+            has_img ? o->screen_img : NULL,
+            0.0f,
+            o->max_tokens > 0 ? o->max_tokens : 512,
+            cancel,
+            false,
+            on_partial,
+            userdata,
+            encode_ms_out,
+            total_ms_out
+        );
+        free(sys);
+    }
+    free(dsp_pcm);
+    return out;
+#endif
+}
+
 char *volly_pipeline_transcribe_audio_ex(
     const VollyConfig    *cfg,
     const float          *pcm_16k,
@@ -386,53 +491,16 @@ char *volly_pipeline_transcribe_audio_ex(
     double               *encode_ms_out,
     double               *total_ms_out
 ) {
-    if (encode_ms_out) *encode_ms_out = 0.0;
-    if (total_ms_out)  *total_ms_out  = 0.0;
-#if !defined(VOLLY_HAS_MTMD)
-    (void)cfg; (void)pcm_16k; (void)n_samples; (void)lang; (void)app_profile;
-    (void)prev_context; (void)is_voice_edit; (void)max_tokens; (void)cancel;
-    (void)on_partial; (void)userdata;
-    return NULL;
-#else
-    if (!cfg || !pcm_16k || n_samples == 0) return NULL;
-    if (cancel && atomic_load((atomic_bool *)cancel)) return NULL;
-    if (!volly_pipeline_has_speech(pcm_16k, n_samples, 16000, cfg)) return NULL;
-
-    VollyAudioDspOpts dopts = volly_audio_dsp_default_opts(cfg->audio_noise_gate_db);
-    VollyAudioDspStats st = {0};
-    size_t dsp_len = 0;
-    float *dsp_pcm = volly_audio_dsp_process(pcm_16k, n_samples, 16000, &dopts, &dsp_len, &st);
-    const float *use_pcm = (dsp_pcm && dsp_len > 0) ? dsp_pcm : pcm_16k;
-    size_t       use_len = (dsp_pcm && dsp_len > 0) ? dsp_len : n_samples;
-
-    char *sys = is_voice_edit
-        ? volly_llm_build_audio_raw_prompt(cfg, lang)
-        : volly_llm_build_audio_dictation_prompt_ex(
-              cfg, lang, app_profile ? app_profile : "prose", NULL, prev_context
-          );
-
-    char *out = NULL;
-    if (sys) {
-        out = volly_gemma_generate_audio(
-            cfg,
-            sys,
-            is_voice_edit ? "Transcribe the instruction." : "Transcribe and clean this dictation.",
-            use_pcm,
-            use_len,
-            0.0f,
-            max_tokens > 0 ? max_tokens : 512,
-            cancel,
-            false,
-            on_partial,
-            userdata,
-            encode_ms_out,
-            total_ms_out
-        );
-        free(sys);
-    }
-    free(dsp_pcm);
-    return out;
-#endif
+    VollyAudioTranscribeOpts opts = {
+        .lang          = lang,
+        .app_profile   = app_profile,
+        .prev_context  = prev_context,
+        .is_voice_edit = is_voice_edit,
+        .max_tokens    = max_tokens,
+    };
+    return volly_pipeline_transcribe_audio_opts(
+        cfg, pcm_16k, n_samples, &opts, cancel, on_partial, userdata, encode_ms_out, total_ms_out
+    );
 }
 
 char *volly_pipeline_transcribe_audio(

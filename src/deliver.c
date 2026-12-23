@@ -182,6 +182,7 @@ char *vox_deliver_process_transcript_ex(
     }
 
     bool submit_armed = false;
+    bool is_translate = false;
     g_autofree char *selection = NULL;
     VoxWindowContext wctx = {0};
     g_autofree char *cur_lang = vox_active_language(paths, cfg);
@@ -189,6 +190,8 @@ char *vox_deliver_process_transcript_ex(
     if (!paused) {
         submit_armed = g_file_test(paths->auto_submit, G_FILE_TEST_EXISTS);
         g_unlink(paths->auto_submit);
+        is_translate = g_file_test(paths->translate_mode, G_FILE_TEST_EXISTS);
+        g_unlink(paths->translate_mode);
         if (cfg->app_aware) vox_compositor_query_active(&wctx);
         else                wctx.profile = "prose";
         selection = vox_read_trimmed(paths->edit_selection);
@@ -206,10 +209,13 @@ char *vox_deliver_process_transcript_ex(
         .pause_buffer     = buffered,
         .edit_selection   = selection,
         .app_profile      = wctx.profile ? wctx.profile : "prose",
+        .app_id           = wctx.app_class,
+        .window_title     = wctx.title,
         .active_lang      = cur_lang,
         .is_paused        = paused,
+        .is_translate     = is_translate,
         .submit_armed     = submit_armed,
-        .skip_llm_cleanup = already_cleaned,
+        .skip_llm_cleanup = already_cleaned || is_translate,
         .llm              = &kOps,
         .on_partial       = on_llm_stream_token,
         .userdata         = (void *)paths,
@@ -235,6 +241,19 @@ char *vox_deliver_process_transcript_ex(
         vox_write_atomic(paths->active_lang, res.next_lang);
         const VoxAsrBackend *asr = vox_asr_backend();
         if (asr->set_language) asr->set_language(paths, res.next_lang);
+        volly_pipeline_result_clear(&res);
+        return NULL;
+    }
+
+    if (res.action == VOLLY_PIPE_REMEMBER_WORD && res.final_text && *res.final_text) {
+        g_autofree char *cfg_p = vox_config_default_path();
+        if (volly_config_add_vocab(cfg_p, res.final_text)) {
+            g_autofree char *njson = g_strdup_printf(
+                "{\"summary\":\"Remembered\",\"body\":\"Added \\\"%s\\\" to vocabulary\",\"urgency\":\"normal\"}",
+                res.final_text
+            );
+            vox_write_atomic(paths->last_notice, njson);
+        }
         volly_pipeline_result_clear(&res);
         return NULL;
     }

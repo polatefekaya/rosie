@@ -6,7 +6,24 @@
 #include <stdlib.h>
 #include <string.h>
 
-char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_profile) {
+static void append_tone_hint(VollyStr *s, const char *tone_hint) {
+    if (!tone_hint || !*tone_hint) return;
+    if (volly_str_ieq(tone_hint, "casual")) {
+        volly_str_append(s, "Style: casual, friendly chat tone. ");
+    } else if (volly_str_ieq(tone_hint, "formal")) {
+        volly_str_append(s, "Style: crisp, professional formal prose. ");
+    } else if (volly_str_ieq(tone_hint, "technical")) {
+        volly_str_append(s, "Style: precise technical prose preserving all code symbols, filenames, and CLI flags verbatim. ");
+    } else if (volly_str_ieq(tone_hint, "concise")) {
+        volly_str_append(s, "Style: concise and direct without filler padding. ");
+    } else {
+        volly_str_append(s, "Style: ");
+        volly_str_append(s, tone_hint);
+        volly_str_append(s, ". ");
+    }
+}
+
+char *volly_llm_build_cleanup_prompt_ex(const VollyConfig *cfg, const char *app_profile, const char *tone_hint) {
     VollyStr s;
     volly_str_init(&s, 512);
 
@@ -53,6 +70,8 @@ char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_pro
         }
     }
 
+    append_tone_hint(&s, tone_hint);
+
     volly_str_append(
         &s,
         "This voice dictation app is named Volly (spelled V-o-l-l-y, without an 'e'). "
@@ -70,6 +89,10 @@ char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_pro
 
     volly_str_append(&s, "Output ONLY the final cleaned text with no <transcript> tags, quotes, markdown, or commentary.");
     return volly_str_take(&s);
+}
+
+char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_profile) {
+    return volly_llm_build_cleanup_prompt_ex(cfg, app_profile, NULL);
 }
 
 char *volly_llm_build_edit_prompt(const VollyConfig *cfg, const char *app_profile) {
@@ -154,12 +177,14 @@ static void append_domain_vocab(VollyStr *s, const VollyConfig *cfg, bool includ
     volly_str_append(s, ". ");
 }
 
-char *volly_llm_build_audio_dictation_prompt_ex(
+char *volly_llm_build_audio_dictation_prompt_styled(
     const VollyConfig *cfg,
     const char        *lang,
     const char        *app_profile,
     const char        *window_title,
-    const char        *prev_context
+    const char        *prev_context,
+    const char        *tone_hint,
+    bool               has_screen_image
 ) {
     VollyStr s;
     volly_str_init(&s, 512);
@@ -219,6 +244,13 @@ char *volly_llm_build_audio_dictation_prompt_ex(
         append_sanitized_snippet(&s, window_title, 72, false);
         volly_str_append(&s, ". ");
     }
+    append_tone_hint(&s, tone_hint);
+    if (has_screen_image) {
+        volly_str_append(
+            &s,
+            "An image of the user's active window is attached strictly as a spelling reference for visible variable names, filenames, UI labels, and people's names — transcribe ONLY what the user speaks, never describe the image. "
+        );
+    }
 
     append_domain_vocab(&s, cfg, true);
 
@@ -236,6 +268,50 @@ char *volly_llm_build_audio_dictation_prompt_ex(
     }
 
     volly_str_append(&s, "Output only the transcribed text. If only silence or noise, output nothing.");
+    return volly_str_take(&s);
+}
+
+char *volly_llm_build_audio_dictation_prompt_ex(
+    const VollyConfig *cfg,
+    const char        *lang,
+    const char        *app_profile,
+    const char        *window_title,
+    const char        *prev_context
+) {
+    return volly_llm_build_audio_dictation_prompt_styled(cfg, lang, app_profile, window_title, prev_context, NULL, false);
+}
+
+char *volly_llm_build_audio_translate_prompt(
+    const VollyConfig *cfg,
+    const char        *target_lang,
+    const char        *app_profile,
+    const char        *tone_hint,
+    const char        *prev_context
+) {
+    VollyStr s;
+    volly_str_init(&s, 512);
+    const char *tname = audio_lang_label(target_lang);
+    if (!tname) tname = "English";
+
+    volly_str_append(&s, "Listen to the spoken audio in any language, remove verbal fillers and false starts, and translate it directly into natural, idiomatic ");
+    volly_str_append(&s, tname);
+    if (volly_str_ieq(target_lang, "tr")) {
+        volly_str_append(&s, " (using proper Turkish orthography: ç, ğ, ı, İ, ö, ş, ü). ");
+    } else {
+        volly_str_append(&s, ". ");
+    }
+    volly_str_append(&s, "Preserve code symbols, filenames, CLI commands, URLs, and proper nouns verbatim. ");
+    if (cfg && cfg->app_aware && app_profile && volly_str_eq(app_profile, "chat")) {
+        volly_str_append(&s, "Target: chat (natural conversational translation). ");
+    }
+    append_tone_hint(&s, tone_hint);
+    append_domain_vocab(&s, cfg, true);
+    if (prev_context && *prev_context) {
+        volly_str_append(&s, "Prior translated sentence for continuity (do not repeat): ");
+        append_sanitized_snippet(&s, prev_context, 160, true);
+        volly_str_append(&s, ". ");
+    }
+    volly_str_append(&s, "Output ONLY the final translated text with no quotes, labels, or commentary. If only silence or noise, output nothing.");
     return volly_str_take(&s);
 }
 

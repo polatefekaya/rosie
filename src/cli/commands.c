@@ -999,3 +999,113 @@ int vox_cmd_models(const char *config_path, const char *action) {
     vox_config_clear(&cfg);
     return 0;
 }
+
+int vox_cmd_translate(const char *config_path, const char *action) {
+    (void)config_path;
+    const char *act = (action && *action) ? action : "toggle";
+    VoxPaths p;
+    vox_paths_init(&p);
+    const VoxAsrBackend *asr = vox_asr_backend();
+
+    if (g_strcmp0(act, "cancel") == 0) {
+        g_unlink(p.translate_mode);
+        asr->cancel_recording();
+        vox_paths_clear(&p);
+        return 0;
+    }
+
+    VoxAsrState st = asr->get_state(&p);
+    if (g_strcmp0(act, "toggle") == 0 && st == VOX_ASR_RECORDING) {
+        asr->stop_recording();
+        vox_paths_clear(&p);
+        return 0;
+    }
+
+    g_unlink(p.edit_selection);
+    g_unlink(p.paused_flag);
+    g_unlink(p.auto_submit);
+    vox_write_atomic(p.translate_mode, "1");
+    bool ok = asr->start_recording();
+    if (!ok) g_unlink(p.translate_mode);
+    vox_paths_clear(&p);
+    return ok ? 0 : 1;
+}
+
+int vox_cmd_vocab(const char *config_path, const char *action, const char *word) {
+    g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
+    const char *act = (action && *action) ? action : "list";
+
+    if (g_ascii_strcasecmp(act, "add") == 0) {
+        if (!word || !*word) {
+            fprintf(stderr, "Usage: volly vocab add <word>\n");
+            return 1;
+        }
+        if (!volly_config_add_vocab(cfg_file, word)) {
+            fprintf(stderr, "volly: failed to save vocabulary to %s\n", cfg_file);
+            return 1;
+        }
+        printf("Added \"%s\" to vocabulary (%s).\n", word, cfg_file);
+        return 0;
+    }
+    if (g_ascii_strcasecmp(act, "rm") == 0 || g_ascii_strcasecmp(act, "remove") == 0) {
+        if (!word || !*word) {
+            fprintf(stderr, "Usage: volly vocab rm <word>\n");
+            return 1;
+        }
+        if (!volly_config_remove_vocab(cfg_file, word)) {
+            fprintf(stderr, "volly: \"%s\" not found in vocabulary.\n", word);
+            return 1;
+        }
+        printf("Removed \"%s\" from vocabulary.\n", word);
+        return 0;
+    }
+
+    VoxConfig cfg = {0};
+    vox_config_load(&cfg, cfg_file, NULL, NULL);
+    printf("Volly Vocabulary (%zu term%s):\n", cfg.vocabulary.len, cfg.vocabulary.len == 1 ? "" : "s");
+    for (size_t i = 0; i < cfg.vocabulary.len; i++) {
+        printf("  - %s\n", (const char *)cfg.vocabulary.items[i]);
+    }
+    vox_config_clear(&cfg);
+    return 0;
+}
+
+int vox_cmd_snippet(const char *config_path, const char *action, const char *trigger, const char *expansion) {
+    g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
+    const char *act = (action && *action) ? action : "list";
+
+    if (g_ascii_strcasecmp(act, "add") == 0) {
+        if (!trigger || !*trigger || !expansion) {
+            fprintf(stderr, "Usage: volly snippet add <trigger> <expansion>\n");
+            return 1;
+        }
+        if (!volly_config_add_snippet(cfg_file, trigger, expansion)) {
+            fprintf(stderr, "volly: failed to save snippet to %s\n", cfg_file);
+            return 1;
+        }
+        printf("Saved snippet \"%s\" -> \"%s\".\n", trigger, expansion);
+        return 0;
+    }
+    if (g_ascii_strcasecmp(act, "rm") == 0 || g_ascii_strcasecmp(act, "remove") == 0) {
+        if (!trigger || !*trigger) {
+            fprintf(stderr, "Usage: volly snippet rm <trigger>\n");
+            return 1;
+        }
+        if (!volly_config_remove_snippet(cfg_file, trigger)) {
+            fprintf(stderr, "volly: snippet \"%s\" not found.\n", trigger);
+            return 1;
+        }
+        printf("Removed snippet \"%s\".\n", trigger);
+        return 0;
+    }
+
+    VoxConfig cfg = {0};
+    vox_config_load(&cfg, cfg_file, NULL, NULL);
+    printf("Volly Snippets (%zu):\n", cfg.snippets.len);
+    for (size_t i = 0; i < cfg.snippets.cap; i++) {
+        if (cfg.snippets.slots[i].state != 1) continue;
+        printf("  \"%s\" -> \"%s\"\n", cfg.snippets.slots[i].key, (const char *)cfg.snippets.slots[i].val);
+    }
+    vox_config_clear(&cfg);
+    return 0;
+}

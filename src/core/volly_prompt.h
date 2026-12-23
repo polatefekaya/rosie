@@ -10,20 +10,39 @@ extern "C" {
 
 /* Build the strict copy-editor system prompt for dictation cleanup. Caller frees with free(). */
 char *volly_llm_build_cleanup_prompt(const VollyConfig *cfg, const char *app_profile);
+char *volly_llm_build_cleanup_prompt_ex(const VollyConfig *cfg, const char *app_profile, const char *tone_hint);
 
 /* Build the system prompt for Voice Edit (transform highlighted text). Caller frees with free(). */
 char *volly_llm_build_edit_prompt(const VollyConfig *cfg, const char *app_profile);
 
 /* Build the single-pass native audio dictation + cleanup system prompt (Gemma 4 Audio).
  * `lang` is the active ISO-639-1 language code ("en", "tr", or NULL/"auto").
- * Optional `window_title` (e.g. "win_gpu.cpp — volly") and `prev_context` (last sentence)
- * improve domain-term disambiguation and cross-sentence continuity. Caller frees with free().
+ * Optional `window_title`, `prev_context`, and `tone_hint` (from [apps.<class>]) refine style.
  */
 char *volly_llm_build_audio_dictation_prompt_ex(
     const VollyConfig *cfg,
     const char        *lang,
     const char        *app_profile,
     const char        *window_title,
+    const char        *prev_context
+);
+
+char *volly_llm_build_audio_dictation_prompt_styled(
+    const VollyConfig *cfg,
+    const char        *lang,
+    const char        *app_profile,
+    const char        *window_title,
+    const char        *prev_context,
+    const char        *tone_hint,
+    bool               has_screen_image
+);
+
+/* Build one-pass speech-to-translated-text system prompt (Gemma 4 E4B Audio, 0 extra VRAM). */
+char *volly_llm_build_audio_translate_prompt(
+    const VollyConfig *cfg,
+    const char        *target_lang,
+    const char        *app_profile,
+    const char        *tone_hint,
     const char        *prev_context
 );
 

@@ -17,6 +17,7 @@
 #include "core/volly_pipeline.h"
 #include "core/volly_prompt.h"
 #include "core/volly_remote.h"
+#include "core/volly_screen.h"
 #include "deliver.h"
 
 #include <errno.h>
@@ -81,6 +82,10 @@ typedef struct {
     /* Live 5-band vocal Goertzel frame for Mascot HUD (computed ONLY when debug_mascot_hud != OFF!) */
     VollyMascotAudioFrame mascot_frame;
     int64_t               mascot_frame_us;
+
+    /* Opt-in 0-VRAM active-window snapshot captured async on recording start (`[llm] screen_context`) */
+    VollyScreenImage      screen_snap;
+    GThread              *screen_worker;
 
     GThread           *worker;
     GThread           *preloader;
@@ -575,20 +580,35 @@ static gboolean on_chunk_trigger_main(gpointer userdata) {
 }
 
 typedef struct {
-    GemmaAsrDaemon *daemon;
-    float          *pcm;
-    size_t          pcm_len;
-    size_t          tail_start;
+    GemmaAsrDaemon  *daemon;
+    float           *pcm;
+    size_t           pcm_len;
+    size_t           tail_start;
+    VollyScreenImage screen_img;
 } TranscribeJob;
+
+static gpointer screen_capture_thread(gpointer arg) {
+    GemmaAsrDaemon *d = (GemmaAsrDaemon *)arg;
+    VollyScreenImage img = {0};
+    if (volly_screen_backend()->capture_active_window(448, &img)) {
+        g_mutex_lock(&d->lock);
+        volly_screen_image_clear(&d->screen_snap);
+        d->screen_snap = img;
+        g_mutex_unlock(&d->lock);
+    }
+    return NULL;
+}
 
 static gpointer transcribe_worker_thread(gpointer arg) {
     TranscribeJob *job = (TranscribeJob *)arg;
     GemmaAsrDaemon *d  = job->daemon;
 
-    /* Wait for any in-flight background chunk first so committed_samples & committed_text are final. */
+    /* Wait for any in-flight background chunk or async screen capture first. */
     g_mutex_lock(&d->lock);
     GThread *cw = d->chunk_worker;
     d->chunk_worker = NULL;
+    GThread *sw = d->screen_worker;
+    d->screen_worker = NULL;
     g_mutex_unlock(&d->lock);
     if (cw) {
         g_thread_join(cw);
@@ -596,6 +616,13 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         job->tail_start = d->committed_samples;
         g_mutex_unlock(&d->lock);
     }
+    if (sw) {
+        g_thread_join(sw);
+    }
+    g_mutex_lock(&d->lock);
+    job->screen_img = d->screen_snap;
+    memset(&d->screen_snap, 0, sizeof(d->screen_snap));
+    g_mutex_unlock(&d->lock);
 
     VoxConfig cfg = {0};
     g_autofree char *cfg_path = vox_config_default_path();
@@ -603,8 +630,9 @@ static gpointer transcribe_worker_thread(gpointer arg) {
 
     g_autofree char *lang = vox_active_language(&d->paths, &cfg);
 
-    /* Check if this recording is Voice Edit (selection exists) so we transcribe the spoken instruction raw. */
+    /* Check Voice Edit & One-Pass Speech-to-Translate runtime flags. */
     bool is_voice_edit = g_file_test(d->paths.edit_selection, G_FILE_TEST_EXISTS);
+    bool is_translate  = !is_voice_edit && g_file_test(d->paths.translate_mode, G_FILE_TEST_EXISTS);
 
     VoxWindowContext wctx = {0};
     if (cfg.app_aware) {
@@ -612,6 +640,9 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     } else {
         wctx.profile = "prose";
     }
+    const VollyAppRule *app_rule = volly_config_match_app_rule(&cfg, wctx.app_class, wctx.title);
+    const char *eff_lang = (app_rule && app_rule->language && *app_rule->language) ? app_rule->language : lang;
+    const char *translate_tgt = is_translate ? volly_config_resolve_translate_target(&cfg, eff_lang) : NULL;
 
     /* Grab already-polished background chunks first so we can pass tail continuity context! */
     g_mutex_lock(&d->lock);
@@ -628,16 +659,23 @@ static gpointer transcribe_worker_thread(gpointer arg) {
 
     double enc_ms = 0.0, tot_ms = 0.0, polish_ms = 0.0;
     size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
+    VollyAudioTranscribeOpts topts = {
+        .lang             = eff_lang,
+        .app_profile      = wctx.profile,
+        .window_title     = wctx.title,
+        .prev_context     = prev_ctx,
+        .tone_hint        = app_rule ? app_rule->tone : NULL,
+        .translate_target = translate_tgt,
+        .screen_img       = (!is_voice_edit && !is_translate && job->screen_img.rgb) ? &job->screen_img : NULL,
+        .is_voice_edit    = is_voice_edit,
+        .max_tokens       = 512,
+    };
     char *tail_text = (tail_len > 0)
-        ? volly_pipeline_transcribe_audio_ex(
+        ? volly_pipeline_transcribe_audio_opts(
             &cfg,
             job->pcm + job->tail_start,
             tail_len,
-            lang,
-            wctx.profile,
-            prev_ctx,
-            is_voice_edit,
-            512,
+            &topts,
             &d->cancel_requested,
             is_voice_edit ? NULL : on_gemma_stream_token,
             is_voice_edit ? NULL : &d->paths,
@@ -645,6 +683,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
             &tot_ms
         )
         : NULL;
+    volly_screen_image_clear(&job->screen_img);
     bool tail_ran = (tail_text != NULL && *tail_text != '\0');
     bool has_bg_prefix = (prefix != NULL && *prefix != '\0');
 
@@ -825,6 +864,18 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
 
     if (!d->remote_recording && d->preview && d->cfg.preview_enabled && vox_preview_backend()->start_external) {
         vox_preview_backend()->start_external(d->preview, &d->cfg, &d->paths);
+    }
+
+    /* Opt-in 0-VRAM active-window vision spelling: capture asynchronously right on recording start! */
+    if (!d->remote_recording && d->cfg.llm_screen_context &&
+        !g_file_test(d->paths.edit_selection, G_FILE_TEST_EXISTS)) {
+        g_mutex_lock(&d->lock);
+        GThread *old_sw = d->screen_worker;
+        d->screen_worker = NULL;
+        volly_screen_image_clear(&d->screen_snap);
+        g_mutex_unlock(&d->lock);
+        if (old_sw) g_thread_join(old_sw);
+        d->screen_worker = g_thread_new("volly-screen-ctx", screen_capture_thread, d);
     }
 
     d->audio = vox_audio_backend()->start(on_gemma_pcm, d);
@@ -1112,6 +1163,11 @@ static void gemma_daemon_stop(void *handle) {
         g_thread_join(d->chunk_worker);
         d->chunk_worker = NULL;
     }
+    if (d->screen_worker) {
+        g_thread_join(d->screen_worker);
+        d->screen_worker = NULL;
+    }
+    volly_screen_image_clear(&d->screen_snap);
     if (d->worker) {
         g_thread_join(d->worker);
         d->worker = NULL;

@@ -16,7 +16,10 @@
 #include "core/volly_prompt.h"
 #include "core/volly_qr.h"
 #include "core/volly_remote.h"
+#include "core/volly_screen.h"
 #include "core/volly_server.h"
+#include "core/volly_sound.h"
+#include "core/volly_synth.h"
 #include "core/volly_tls.h"
 #include "core/volly_voice_cmd.h"
 #include "core/volly_vwp.h"
@@ -1587,6 +1590,122 @@ static bool test_core_mascot_rig(void) {
     return true;
 }
 
+static bool test_core_milestone11(void) {
+    /* 1. Pure-C17 tactile modal-resonator synth: all 6 cues click-free, bounded, non-silent */
+    float pcm[VOLLY_SFX_MAX_SAMPLES];
+    for (int k = 0; k <= (int)VOLLY_SFX_TRANSLATE; k++) {
+        size_t n = volly_synth_render((VollySfxKind)k, pcm, VOLLY_SFX_MAX_SAMPLES, VOLLY_SFX_SAMPLE_RATE, 0.7);
+        ASSERT_TRUE(n > 500 && n <= VOLLY_SFX_MAX_SAMPLES);
+        double energy = 0.0, peak = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            double a = fabs((double)pcm[i]);
+            if (a > peak) peak = a;
+            energy += a * a;
+        }
+        ASSERT_TRUE(energy > 0.05);
+        ASSERT_TRUE(peak <= 0.95);
+        ASSERT_TRUE(fabs((double)pcm[0]) < 0.01);
+        ASSERT_TRUE(fabs((double)pcm[n - 1]) < 0.01);
+    }
+    ASSERT_EQ_INT(volly_synth_render(VOLLY_SFX_WAKE, pcm, VOLLY_SFX_MAX_SAMPLES, VOLLY_SFX_SAMPLE_RATE, 0.0), 0);
+
+    /* 2. Per-App Rules ([apps.<class>]), Translate target & Vocab/Snippet TOML helpers */
+    char *rt = volly_user_runtime_dir();
+    char *tmp = volly_fs_join(rt, "volly-m11-test.toml");
+    free(rt);
+    const char *toml =
+        "[audio]\nsound_effects = true\nsound_volume = 0.55\n"
+        "[llm]\nscreen_context = true\n"
+        "[language]\nprimary = \"en\"\nsecondary = \"tr\"\n"
+        "[translate]\ntarget = \"auto\"\n"
+        "[apps.discord]\ntone = \"casual\"\ndrop_end_period = true\ntrailing_space = false\n"
+        "[apps.ghostty]\ncleanup_mode = \"minimal\"\ntone = \"technical\"\n";
+    ASSERT_TRUE(volly_fs_write_atomic(tmp, toml, strlen(toml)));
+
+    ASSERT_TRUE(volly_config_add_vocab(tmp, "Hyprland"));
+    ASSERT_TRUE(volly_config_add_vocab(tmp, "PipeWire"));
+    ASSERT_TRUE(volly_config_add_vocab(tmp, "hyprland")); /* case-insensitive dedup */
+    ASSERT_TRUE(volly_config_add_snippet(tmp, "my mail", "hello@volly.dev"));
+
+    VollyConfig cfg = {0};
+    volly_config_load(&cfg, tmp, NULL, NULL);
+    ASSERT_TRUE(cfg.audio_sound_effects);
+    ASSERT_NEAR(cfg.audio_sound_volume, 0.55, 0.01);
+    ASSERT_TRUE(cfg.llm_screen_context);
+    ASSERT_EQ_INT(cfg.vocabulary.len, 2);
+    ASSERT_STR_EQ(volly_config_match_snippet(&cfg, "My Mail!"), "hello@volly.dev");
+
+    /* Auto translate flips primary <-> secondary cleanly */
+    ASSERT_STR_EQ(volly_config_resolve_translate_target(&cfg, "en"), "tr");
+    ASSERT_STR_EQ(volly_config_resolve_translate_target(&cfg, "tr"), "en");
+
+    /* Per-App Rule matching & pipeline drop_end_period / trailing_space override */
+    const VollyAppRule *dr = volly_config_match_app_rule(&cfg, "Discord", "#general");
+    ASSERT_TRUE(dr != NULL);
+    ASSERT_STR_EQ(dr->tone, "casual");
+    ASSERT_EQ_INT(dr->drop_end_period, 1);
+    ASSERT_EQ_INT(dr->trailing_space, 0);
+
+    VollyPipelineInput pin = {
+        .cfg            = &cfg,
+        .raw_transcript = "Sounds good to me.",
+        .app_profile    = "chat",
+        .app_id         = "discord",
+        .active_lang    = "en",
+        .skip_llm_cleanup = true,
+    };
+    VollyPipelineResult pr;
+    volly_pipeline_process_transcript(&pin, &pr);
+    ASSERT_EQ_INT(pr.action, VOLLY_PIPE_DELIVER);
+    ASSERT_STR_EQ(pr.final_text, "Sounds good to me");
+    ASSERT_STR_EQ(pr.paste_text, "Sounds good to me"); /* trailing_space = false honored! */
+    volly_pipeline_result_clear(&pr);
+
+    /* Ellipsis and '?' are NEVER stripped by drop_end_period! */
+    pin.raw_transcript = "Are you coming?";
+    volly_pipeline_process_transcript(&pin, &pr);
+    ASSERT_STR_EQ(pr.final_text, "Are you coming?");
+    volly_pipeline_result_clear(&pr);
+
+    /* 3. Voice command "remember word <X>" & "kelime ekle <X>" */
+    cfg.commands_enabled = true;
+    VollyVoiceCmdResult v1 = volly_voice_cmd_match(&cfg, "Remember word Antigravity.");
+    ASSERT_EQ_INT(v1.kind, VOLLY_VCMD_REMEMBER_WORD);
+    ASSERT_STR_EQ(v1.stripped_text, "Antigravity");
+    volly_voice_cmd_clear(&v1);
+
+    VollyVoiceCmdResult v2 = volly_voice_cmd_match(&cfg, "Kelime ekle Hyprland");
+    ASSERT_EQ_INT(v2.kind, VOLLY_VCMD_REMEMBER_WORD);
+    ASSERT_STR_EQ(v2.stripped_text, "Hyprland");
+    volly_voice_cmd_clear(&v2);
+
+    pin.raw_transcript = "Remember word PipeWire";
+    volly_pipeline_process_transcript(&pin, &pr);
+    ASSERT_EQ_INT(pr.action, VOLLY_PIPE_REMEMBER_WORD);
+    ASSERT_STR_EQ(pr.final_text, "PipeWire");
+    volly_pipeline_result_clear(&pr);
+
+    /* 4. One-pass translate prompt & styled screen-vision prompt */
+    char *tp = volly_llm_build_audio_translate_prompt(&cfg, "en", "chat", "casual", NULL);
+    ASSERT_TRUE(tp && strstr(tp, "English") && strstr(tp, "casual"));
+    free(tp);
+    char *sp = volly_llm_build_audio_dictation_prompt_styled(&cfg, "en", "code", "hud.c", NULL, "technical", true);
+    ASSERT_TRUE(sp && strstr(sp, "spelling reference") && strstr(sp, "technical"));
+    free(sp);
+
+    /* 5. Remove vocab & snippet cleanly */
+    ASSERT_TRUE(volly_config_remove_vocab(tmp, "PipeWire"));
+    ASSERT_TRUE(volly_config_remove_snippet(tmp, "my mail"));
+    volly_config_load(&cfg, tmp, NULL, NULL);
+    ASSERT_EQ_INT(cfg.vocabulary.len, 1);
+    ASSERT_TRUE(volly_config_match_snippet(&cfg, "my mail") == NULL);
+
+    volly_fs_unlink(tmp);
+    free(tmp);
+    volly_config_clear(&cfg);
+    return true;
+}
+
 int main(void) {
     printf("Volly Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -1606,6 +1725,7 @@ int main(void) {
     run_case("qr: ISO 18004 v1..v12 BCH/Golay & UTF-8 art",    test_core_qr_encoder);
     run_case("pair+probe: URI, cert persist, probe & rotate",  test_core_pairing_probe_and_rotation);
     run_case("net_multi: 2 concurrent clients, cancel & game", test_core_net_multi_client_preview_and_game_pause);
+    run_case("m11: synth SFX, translate, app rules & vocab",   test_core_milestone11);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

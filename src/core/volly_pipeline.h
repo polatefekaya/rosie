@@ -14,6 +14,7 @@
 #define VOLLY_CORE_PIPELINE_H
 
 #include "volly_config.h"
+#include "volly_screen.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -51,6 +52,7 @@ typedef enum {
     VOLLY_PIPE_LANG_SWITCH,   /* spoken language switch -> `next_lang` */
     VOLLY_PIPE_SEND_ONLY,     /* standalone "send it" -> press Enter without pasting */
     VOLLY_PIPE_DELIVER,       /* deliver `paste_text` (and record clean `final_text` in history) */
+    VOLLY_PIPE_REMEMBER_WORD, /* spoken "remember word <X>": final_text holds <X> to persist to vocab */
 } VollyPipelineAction;
 
 typedef struct {
@@ -59,8 +61,11 @@ typedef struct {
     const char           *pause_buffer;     /* optional previously buffered pause text */
     const char           *edit_selection;   /* non-NULL when in Voice Edit mode */
     const char           *app_profile;      /* "code" | "terminal" | "chat" | "prose" */
+    const char           *app_id;           /* optional active app class/exe for [apps.<class>] rules */
+    const char           *window_title;     /* optional active window title for [apps.<class>] rules */
     const char           *active_lang;      /* current ISO-639-1 language code ("en", "tr", ...) */
     bool                  is_paused;        /* true when double-tap pause is active */
+    bool                  is_translate;     /* true when one-pass speech-to-translate ran (skips re-polish) */
     bool                  submit_armed;     /* true when Enter/submit hotkey armed auto-submit */
     bool                  skip_llm_cleanup; /* force skip text LLM cleanup (normally false) */
     const VollyPipelineLlmOps *llm;         /* optional LLM ops (NULL skips LLM calls) */
@@ -106,9 +111,32 @@ double volly_pipeline_measure_level(const float *pcm, size_t n, const VollyConfi
  */
 bool volly_pipeline_has_speech(const float *pcm, size_t n, int sample_rate, const VollyConfig *cfg);
 
-/* Unified Audio DSP + Gemma 4 Audio transcription step (usable by Linux, Windows, and WS).
- * Returns heap-allocated transcript (caller frees with free()), or NULL on silence / cancel.
- */
+/* Extensible options for single-pass audio transcription, one-pass translation, tone & vision spelling. */
+typedef struct {
+    const char             *lang;
+    const char             *app_profile;
+    const char             *window_title;
+    const char             *prev_context;
+    const char             *tone_hint;        /* optional [apps.<class>] tone ("casual", "formal", "technical") */
+    const char             *translate_target; /* non-NULL -> one-pass speech-to-translated-text into this language */
+    const VollyScreenImage *screen_img;       /* optional compact RGB active-window snapshot (0 extra VRAM) */
+    bool                    is_voice_edit;
+    int                     max_tokens;
+} VollyAudioTranscribeOpts;
+
+char *volly_pipeline_transcribe_audio_opts(
+    const VollyConfig              *cfg,
+    const float                    *pcm_16k,
+    size_t                          n_samples,
+    const VollyAudioTranscribeOpts *opts,
+    const atomic_bool              *cancel,
+    VollyPipelineStreamCb           on_partial,
+    void                           *userdata,
+    double                         *encode_ms_out,
+    double                         *total_ms_out
+);
+
+/* Unified Audio DSP + Gemma 4 Audio transcription step (usable by Linux, Windows, and WS). */
 char *volly_pipeline_transcribe_audio_ex(
     const VollyConfig    *cfg,
     const float          *pcm_16k,

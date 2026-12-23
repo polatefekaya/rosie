@@ -254,6 +254,57 @@ static void named_theme_free(void *ptr) {
     free(nt);
 }
 
+static void app_rule_free(void *ptr) {
+    VollyAppRule *r = (VollyAppRule *)ptr;
+    if (!r) return;
+    free(r->tone);
+    free(r->language);
+    free(r);
+}
+
+static bool ascii_strcasestr_has(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    char *hl = volly_utf8_tolower(hay);
+    char *nl = volly_utf8_tolower(needle);
+    bool found = (hl && nl && strstr(hl, nl) != NULL);
+    free(hl);
+    free(nl);
+    return found;
+}
+
+const VollyAppRule *volly_config_match_app_rule(
+    const VollyConfig *cfg,
+    const char        *app_id,
+    const char        *window_title
+) {
+    if (!cfg || volly_map_count(&cfg->app_rules) == 0) return NULL;
+    if (app_id && *app_id) {
+        char *low = volly_utf8_tolower(app_id);
+        const VollyAppRule *exact = low ? (const VollyAppRule *)volly_map_get(&cfg->app_rules, low) : NULL;
+        free(low);
+        if (exact) return exact;
+    }
+    for (size_t i = 0; i < cfg->app_rules.cap; i++) {
+        if (cfg->app_rules.slots[i].state != 1) continue;
+        const char *k = cfg->app_rules.slots[i].key;
+        if ((app_id && ascii_strcasestr_has(app_id, k)) ||
+            (window_title && ascii_strcasestr_has(window_title, k))) {
+            return (const VollyAppRule *)cfg->app_rules.slots[i].val;
+        }
+    }
+    return NULL;
+}
+
+const char *volly_config_resolve_translate_target(const VollyConfig *cfg, const char *active_lang) {
+    const char *prim = (cfg && cfg->primary_language && *cfg->primary_language) ? cfg->primary_language : "en";
+    const char *sec  = (cfg && cfg->secondary_language && *cfg->secondary_language) ? cfg->secondary_language : "tr";
+    const char *tgt  = (cfg && cfg->translate_target_lang && *cfg->translate_target_lang)
+        ? cfg->translate_target_lang : "auto";
+    if (!volly_str_ieq(tgt, "auto")) return tgt;
+    const char *cur = (active_lang && *active_lang) ? active_lang : prim;
+    return volly_str_ieq(cur, prim) ? sec : prim;
+}
+
 static char *normalize_trigger(const char *raw) {
     if (!raw || !*raw) return volly_strdup("");
     char *lower = volly_utf8_tolower(raw);
@@ -398,6 +449,8 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             }
         } else if (volly_str_eq(key, "app_aware")) {
             cfg->app_aware = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "screen_context")) {
+            cfg->llm_screen_context = volly_str_ieq(val, "true");
         } else if (volly_str_eq(key, "vocabulary")) {
             volly_vec_reset(&cfg->vocabulary);
             parse_string_array(val, &cfg->vocabulary, VOLLY_MAX_VOCAB_ITEMS);
@@ -416,6 +469,10 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             cfg->audio_gain = VOLLY_CLAMP(volly_parse_double_c(val), 0.2, 4.0);
         } else if (volly_str_eq(key, "auto_pause_media")) {
             cfg->audio_auto_pause_media = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "sound_effects")) {
+            cfg->audio_sound_effects = volly_str_ieq(val, "true");
+        } else if (volly_str_eq(key, "sound_volume")) {
+            cfg->audio_sound_volume = VOLLY_CLAMP(volly_parse_double_c(val), 0.0, 1.0);
         }
     }
 
@@ -476,6 +533,48 @@ static void apply_kv(VollyConfig *cfg, const char *section, const char *key, con
             free(cfg->secondary_language);
             cfg->secondary_language = unquote_string(val);
         }
+    }
+
+    if (volly_str_eq(section, "translate")) {
+        if (volly_str_eq(key, "target")) {
+            free(cfg->translate_target_lang);
+            cfg->translate_target_lang = unquote_string(val);
+        }
+    }
+
+    if (volly_str_starts_with(section, "apps.") && section[5] != '\0') {
+        char *app_key = volly_utf8_tolower(section + 5);
+        if (app_key && *app_key) {
+            VollyAppRule *r = (VollyAppRule *)volly_map_get(&cfg->app_rules, app_key);
+            if (!r) {
+                r = (VollyAppRule *)calloc(1, sizeof(VollyAppRule));
+                if (r) {
+                    r->cleanup_mode    = -1;
+                    r->trailing_space  = -1;
+                    r->drop_end_period = -1;
+                    volly_map_set(&cfg->app_rules, app_key, r);
+                }
+            }
+            if (r) {
+                if (volly_str_eq(key, "cleanup_mode")) {
+                    char *s = unquote_string(val);
+                    VollyCleanupMode cm = VOLLY_CLEANUP_FAITHFUL;
+                    if (volly_cleanup_mode_parse(s, &cm)) r->cleanup_mode = (int)cm;
+                    free(s);
+                } else if (volly_str_eq(key, "trailing_space")) {
+                    r->trailing_space = volly_str_ieq(val, "true") ? 1 : 0;
+                } else if (volly_str_eq(key, "drop_end_period")) {
+                    r->drop_end_period = volly_str_ieq(val, "true") ? 1 : 0;
+                } else if (volly_str_eq(key, "tone")) {
+                    free(r->tone);
+                    r->tone = unquote_string(val);
+                } else if (volly_str_eq(key, "language")) {
+                    free(r->language);
+                    r->language = unquote_string(val);
+                }
+            }
+        }
+        free(app_key);
     }
 
     if (volly_str_eq(section, "themes")) {
@@ -657,8 +756,9 @@ void volly_config_clear(VollyConfig *cfg) {
     free(cfg->preview_model);      cfg->preview_model = NULL;
     free(cfg->preview_language);   cfg->preview_language = NULL;
     free(cfg->primary_language);   cfg->primary_language = NULL;
-    free(cfg->secondary_language); cfg->secondary_language = NULL;
-    free(cfg->wake_model);         cfg->wake_model = NULL;
+    free(cfg->secondary_language);    cfg->secondary_language = NULL;
+    free(cfg->translate_target_lang); cfg->translate_target_lang = NULL;
+    free(cfg->wake_model);            cfg->wake_model = NULL;
     free(cfg->server_bind);        cfg->server_bind = NULL;
     free(cfg->server_public_host); cfg->server_public_host = NULL;
     free(cfg->server_token);       cfg->server_token = NULL;
@@ -667,6 +767,7 @@ void volly_config_clear(VollyConfig *cfg) {
     free(cfg->remote_cert_pin);    cfg->remote_cert_pin = NULL;
     volly_map_clear(&cfg->named_themes);
     volly_map_clear(&cfg->lang_themes);
+    volly_map_clear(&cfg->app_rules);
     volly_vec_clear(&cfg->game_mode_processes);
     volly_vec_clear(&cfg->vocabulary);
     volly_map_clear(&cfg->snippets);
@@ -708,11 +809,14 @@ void volly_config_load(
         .llm_disable_thinking        = true,
         .llm_speculative             = true,
         .llm_kv_cache                = volly_strdup("f16"),
+        .llm_screen_context          = false,
         .audio_device                = NULL,
         .audio_noise_gate_db         = -32.0,
         .audio_ceiling_db       = -8.0,
         .audio_gain             = 1.0,
         .audio_auto_pause_media = true,
+        .audio_sound_effects    = true,
+        .audio_sound_volume     = 0.45,
         .asr_model              = volly_strdup("large-v3-turbo"),
         .asr_max_duration_secs  = 600,
         .asr_threads                 = 0,
@@ -736,6 +840,7 @@ void volly_config_load(
         .preview_expr_curve     = 1.0,
         .primary_language       = volly_strdup("en"),
         .secondary_language     = volly_strdup("tr"),
+        .translate_target_lang  = volly_strdup("auto"),
         .history_ram_limit      = 20,
         .history_disk_enabled   = false,
         .history_disk_limit     = 100,
@@ -773,6 +878,7 @@ void volly_config_load(
     };
     volly_map_init(&cfg->named_themes, named_theme_free);
     volly_map_init(&cfg->lang_themes, free);
+    volly_map_init(&cfg->app_rules, app_rule_free);
     volly_vec_init(&cfg->game_mode_processes, free);
     volly_vec_init(&cfg->vocabulary, free);
     volly_map_init(&cfg->snippets, free);
@@ -1012,6 +1118,145 @@ bool volly_config_write_key(
     }
 
     bool ok = volly_fs_write_atomic(config_path, out.data ? out.data : "", out.len);
+    volly_str_clear(&out);
+    return ok;
+}
+
+static char *format_toml_string(const char *s) {
+    VollyStr out;
+    volly_str_init(&out, (s ? strlen(s) : 0) + 8);
+    volly_str_append_char(&out, '"');
+    if (s) {
+        for (const char *p = s; *p; p++) {
+            if (*p == '"' || *p == '\\') volly_str_append_char(&out, '\\');
+            if (*p == '\n')      volly_str_append(&out, "\\n");
+            else if (*p == '\t') volly_str_append(&out, "\\t");
+            else if (*p != '\r') volly_str_append_char(&out, *p);
+        }
+    }
+    volly_str_append_char(&out, '"');
+    return volly_str_take(&out);
+}
+
+static bool write_vocab_vec(const char *config_path, const VollyVec *v) {
+    VollyStr arr;
+    volly_str_init(&arr, 128);
+    volly_str_append_char(&arr, '[');
+    for (size_t i = 0; i < v->len; i++) {
+        if (i > 0) volly_str_append(&arr, ", ");
+        char *qs = format_toml_string((const char *)v->items[i]);
+        volly_str_append(&arr, qs);
+        free(qs);
+    }
+    volly_str_append_char(&arr, ']');
+    bool ok = volly_config_write_key(config_path, "llm", "vocabulary", arr.data ? arr.data : "[]");
+    volly_str_clear(&arr);
+    return ok;
+}
+
+bool volly_config_add_vocab(const char *config_path, const char *word) {
+    if (!config_path || !*config_path || !word || !*word) return false;
+    char *trimmed = volly_strdup(word);
+    volly_str_trim_inplace(trimmed);
+    if (!*trimmed) { free(trimmed); return false; }
+
+    VollyConfig cfg = {0};
+    volly_config_load(&cfg, config_path, NULL, NULL);
+    bool exists = false;
+    for (size_t i = 0; i < cfg.vocabulary.len; i++) {
+        if (volly_str_ieq((const char *)cfg.vocabulary.items[i], trimmed)) {
+            free(cfg.vocabulary.items[i]);
+            cfg.vocabulary.items[i] = volly_strdup(trimmed);
+            exists = true;
+            break;
+        }
+    }
+    if (!exists && cfg.vocabulary.len < VOLLY_MAX_VOCAB_ITEMS) {
+        volly_vec_push(&cfg.vocabulary, volly_strdup(trimmed));
+    }
+    bool ok = write_vocab_vec(config_path, &cfg.vocabulary);
+    volly_config_clear(&cfg);
+    free(trimmed);
+    return ok;
+}
+
+bool volly_config_remove_vocab(const char *config_path, const char *word) {
+    if (!config_path || !*config_path || !word || !*word) return false;
+    VollyConfig cfg = {0};
+    volly_config_load(&cfg, config_path, NULL, NULL);
+    VollyVec kept;
+    volly_vec_init(&kept, free);
+    bool removed = false;
+    for (size_t i = 0; i < cfg.vocabulary.len; i++) {
+        const char *cur = (const char *)cfg.vocabulary.items[i];
+        if (volly_str_ieq(cur, word)) {
+            removed = true;
+        } else {
+            volly_vec_push(&kept, volly_strdup(cur));
+        }
+    }
+    bool ok = removed ? write_vocab_vec(config_path, &kept) : false;
+    volly_vec_clear(&kept);
+    volly_config_clear(&cfg);
+    return ok;
+}
+
+bool volly_config_add_snippet(const char *config_path, const char *trigger, const char *expansion) {
+    if (!config_path || !*config_path || !trigger || !*trigger || !expansion) return false;
+    char *k = format_toml_string(trigger);
+    char *v = format_toml_string(expansion);
+    bool ok = (k && v) ? volly_config_write_key(config_path, "snippets", k, v) : false;
+    free(k);
+    free(v);
+    return ok;
+}
+
+bool volly_config_remove_snippet(const char *config_path, const char *trigger) {
+    if (!config_path || !*config_path || !trigger || !*trigger) return false;
+    char *contents = volly_fs_read_file(config_path, NULL);
+    if (!contents) return false;
+    char *target_norm = normalize_trigger(trigger);
+
+    VollyStr out;
+    volly_str_init(&out, strlen(contents) + 32);
+    char cur_sec[64] = "";
+    bool removed = false;
+    char *cursor = contents;
+    while (cursor && *cursor) {
+        char *nl = strchr(cursor, '\n');
+        size_t line_len = nl ? (size_t)(nl - cursor) : strlen(cursor);
+        bool has_cr = (line_len > 0 && cursor[line_len - 1] == '\r');
+        size_t clean_len = has_cr ? (line_len - 1) : line_len;
+        char *lc = volly_strndup(cursor, clean_len);
+        char *tr = strip_comment_and_trim(lc);
+        bool drop = false;
+        if (tr[0] == '[') {
+            char *end = strchr(tr, ']');
+            if (end) { *end = '\0'; volly_strlcpy(cur_sec, volly_str_trim_inplace(tr + 1), sizeof(cur_sec)); }
+        } else if (volly_str_ieq(cur_sec, "snippets") && tr[0] != '\0') {
+            char *eq = strchr(tr, '=');
+            if (eq) {
+                *eq = '\0';
+                char *rk = unquote_string(volly_str_trim_inplace(tr));
+                char *nk = normalize_trigger(rk);
+                if (nk && target_norm && volly_str_eq(nk, target_norm)) {
+                    drop = true;
+                    removed = true;
+                }
+                free(rk);
+                free(nk);
+            }
+        }
+        if (!drop) {
+            volly_str_append_len(&out, cursor, clean_len);
+            volly_str_append_char(&out, '\n');
+        }
+        free(lc);
+        cursor = nl ? (nl + 1) : NULL;
+    }
+    free(target_norm);
+    free(contents);
+    bool ok = removed && volly_fs_write_atomic(config_path, out.data ? out.data : "", out.len);
     volly_str_clear(&out);
     return ok;
 }

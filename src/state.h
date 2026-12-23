@@ -26,6 +26,7 @@ typedef struct {
     char *history_file;      /* RAM-only session history (tmpfs) */
     char *disk_history_file; /* Optional persistent disk history (~/.local/share/volly/history.jsonl) */
     char *edit_selection;    /* Highlighted Wayland text captured by `volly edit` */
+    char *translate_mode;    /* Flag set by `volly translate` for one-pass speech-to-translated-text */
     char *live_preview;      /* Plain UTF-8 live partial speech preview while recording */
     char *live_preview_json; /* Structured word+loudness JSON for 144 Hz kinetic caption engine */
     char *stream_text;       /* Token-by-token cleaned LLM output streamed during post-process */

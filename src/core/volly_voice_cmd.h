@@ -21,6 +21,7 @@ typedef enum {
     VOLLY_VCMD_CANCEL,
     VOLLY_VCMD_SEND_ONLY,     /* exact standalone "send it" / "gönder": press Enter without pasting */
     VOLLY_VCMD_SEND_TRAILING, /* trailing send cue: stripped_text holds text to paste + Enter */
+    VOLLY_VCMD_REMEMBER_WORD, /* "remember word <X>" / "kelime ekle <X>": stripped_text holds <X> */
 } VollyVoiceCmdKind;
 
 typedef struct {

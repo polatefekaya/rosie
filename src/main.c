@@ -23,6 +23,9 @@ static void print_help(void) {
         "  mascot-lab              Live mic-reactive side-by-side mascot experiment\n"
         "  postprocess             Clean raw dictation from stdin (guard + commands + snippets + LLM)\n"
         "  edit [toggle|start|cancel]  Voice Edit: transform highlighted selection by voice\n"
+        "  translate [toggle|start|cancel]  One-pass speech-to-translated-text (0 extra VRAM)\n"
+        "  vocab [list|add <word>|rm <word>]  Manage personal spelling vocabulary\n"
+        "  snippet [list|add <key> <text>|rm <key>]  Manage 0 ms voice text macros\n"
         "  pause <action>          Session control: ptt-start | ptt-stop | rctrl-tap | toggle | submit | cancel\n"
         "  paste-last              Re-paste the most recent dictation into the focused window\n"
         "  post-output             Reset compositor submap and press Return when submitted via Enter\n"
@@ -39,7 +42,7 @@ static void print_help(void) {
         "  --config <path>         Path to volly config.toml\n"
         "  --position <pos>        bottom-center | bottom-left | bottom-right |\n"
         "                          top-center | top-left | top-right | center\n"
-        "  --palette <name>        gemini | matugen | aurora | sunset | custom\n"
+        "  --palette <name>        rose | gemini | matugen | aurora | sunset | custom\n"
         "  -h, --help              Show this help\n",
         vox_asr_backend()->name,
         vox_llm_backend()->name,
@@ -56,6 +59,7 @@ int main(int argc, char **argv) {
     const char *pal_ovr  = NULL;
     const char *extra1   = NULL;
     const char *extra2   = NULL;
+    const char *extra3   = NULL;
     int arg_start        = 1;
 
     if (argc > 1 && argv[1][0] != '-') {
@@ -77,6 +81,8 @@ int main(int argc, char **argv) {
             extra1 = argv[i];
         } else if (!extra2) {
             extra2 = argv[i];
+        } else if (!extra3) {
+            extra3 = argv[i];
         }
     }
 
@@ -91,6 +97,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(subcmd, "postprocess") == 0) return vox_cmd_postprocess(cfg_path);
     if (strcmp(subcmd, "edit") == 0)        return vox_cmd_edit(cfg_path, extra1);
+    if (strcmp(subcmd, "translate") == 0)   return vox_cmd_translate(cfg_path, extra1);
+    if (strcmp(subcmd, "vocab") == 0)       return vox_cmd_vocab(cfg_path, extra1, extra2);
+    if (strcmp(subcmd, "snippet") == 0)     return vox_cmd_snippet(cfg_path, extra1, extra2, extra3);
     if (strcmp(subcmd, "pause") == 0)       return vox_cmd_pause(cfg_path, extra1);
     if (strcmp(subcmd, "paste-last") == 0)  return vox_cmd_paste_last(cfg_path);
     if (strcmp(subcmd, "post-output") == 0) return vox_cmd_post_output();
