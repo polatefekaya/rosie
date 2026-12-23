@@ -49,7 +49,7 @@ static void print_json_escaped(const char *s) {
     putchar('"');
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     RosieConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     rosie_config_load(&cfg, NULL, NULL, NULL);
@@ -57,8 +57,20 @@ int main(void) {
     cfg.llm_on_demand_loading = false;
     cfg.asr_on_demand_loading = false;
 
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--model") == 0) {
+            free(cfg.llm_gguf_path);
+            cfg.llm_gguf_path = rosie_strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--mmproj") == 0) {
+            free(cfg.llm_mmproj_path);
+            cfg.llm_mmproj_path = rosie_strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--ctx") == 0) {
+            cfg.llm_n_ctx = atoi(argv[++i]);
+        }
+    }
+
     if (!rosie_gemma_preload(&cfg, true)) {
-        fprintf(stderr, "rosie-cu-vision-cli: failed to preload Gemma 4 E4B multimodal model\n");
+        fprintf(stderr, "rosie-cu-vision-cli: failed to preload multimodal model\n");
         rosie_config_clear(&cfg);
         return 1;
     }

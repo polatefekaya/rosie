@@ -401,6 +401,11 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
 
     int want_ctx = (cfg && cfg->llm_n_ctx >= 512) ? cfg->llm_n_ctx : 4096;
     if (want_audio && want_ctx < 4096) want_ctx = 4096;
+    const char *vctx_env = rosie_env("ROSIE_VISION_N_CTX");
+    if (vctx_env && *vctx_env) {
+        int vc = atoi(vctx_env);
+        if (vc > want_ctx && vc <= 32768) want_ctx = vc;
+    }
     bool want_gpu    = cfg ? cfg->llm_use_gpu : true;
     int  want_layers = want_gpu ? ((cfg && cfg->llm_gpu_layers > 0) ? cfg->llm_gpu_layers : 99) : 0;
 
@@ -436,7 +441,7 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
         mtmd_log_set(quiet_ggml_log, NULL);
         mtmd_helper_log_set(quiet_ggml_log, NULL);
         g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
-        if (g_mtmd && mtmd_support_audio(g_mtmd)) {
+        if (g_mtmd && (mtmd_support_audio(g_mtmd) || mtmd_support_vision(g_mtmd))) {
             g_loaded_mmproj = mmproj;
             try_load_draft_locked(cfg, draft, want_gpu);
             free(path);
@@ -532,7 +537,7 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
         int vmax = (vmax_env && *vmax_env) ? atoi(vmax_env) : 1120;
         if (vmax >= 70 && vmax <= 2240) mp.image_max_tokens = vmax;
         g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
-        if (!g_mtmd || !mtmd_support_audio(g_mtmd)) {
+        if (!g_mtmd || (!mtmd_support_audio(g_mtmd) && !mtmd_support_vision(g_mtmd))) {
             if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = NULL; }
             free(mmproj);
             return false;
@@ -1129,7 +1134,7 @@ char *rosie_gemma_generate_audio_vision(
         return NULL;
     }
 
-    if (!ensure_loaded_locked(cfg, true)) {
+    if (!ensure_loaded_locked(cfg, true) || !g_mtmd || !mtmd_support_audio(g_mtmd)) {
         rosie_mutex_unlock(&g_ctx_lock);
         return NULL;
     }

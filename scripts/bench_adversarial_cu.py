@@ -10,6 +10,7 @@ Tests where brittle code heuristics explode and where clean model-driven tools m
   ADV 5: Casual & Turkish Multilingual Phrasing (proves ZERO English keyword reliance!)
   ADV 6: Target-Absent Negative Controls (measures anti-hallucination `absent` refusal!)
 """
+import argparse
 import io
 import json
 import os
@@ -27,7 +28,7 @@ from scripts.bench_official_labs import (
     load_osworld_g,
     load_screenspot_v2_desktop,
     predict_raw_gemma,
-    predict_rosie_tool_cortex_v3,
+    predict_rosie_tool_cortex,
 )
 
 
@@ -94,12 +95,33 @@ def occlude_target_corner(im: Image.Image, gt_box):
 
 
 def main() -> int:
-    print("Loading RapidOCR + Resident Gemma 4 E4B Vision for 6-Suite Adversarial Torture...", flush=True)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", type=str, default="", help="Optional custom GGUF path (e.g. Qwen3-VL-8B)")
+    ap.add_argument("--mmproj", type=str, default="", help="Optional custom mmproj GGUF path")
+    ap.add_argument("--ctx", type=int, default=0, help="Optional context size override")
+    ap.add_argument("--coord-order", choices=["auto", "yx", "xy"], default="auto")
+    ap.add_argument("--keep-aspect", action="store_true")
+    ap.add_argument("--json-out", type=str, default="build/adversarial_v3.json")
+    args = ap.parse_args()
+
+    is_qwen = ("qwen" in args.model.lower())
+    coord_order = ("xy" if is_qwen else "yx") if args.coord_order == "auto" else args.coord_order
+    keep_aspect = args.keep_aspect or is_qwen
+    mname = os.path.basename(args.model) if args.model else "gemma4:e4b"
+
+    print(f"Loading RapidOCR + {mname} (coord={coord_order}, aspect={'native' if keep_aspect else 'square'}) for 6-Suite Adversarial Torture...", flush=True)
     ocr = RapidOCR()
-    worker = GemmaVisionWorker("./build/rosie-cu-vision-cli")
+    worker = GemmaVisionWorker(
+        "./build/rosie-cu-vision-cli",
+        model_path=args.model,
+        mmproj_path=args.mmproj,
+        n_ctx=args.ctx or (8192 if is_qwen else 4096),
+        coord_order=coord_order,
+        keep_aspect=keep_aspect,
+    )
     osw = load_osworld_g(12)
     ssv2 = load_screenspot_v2_desktop(12)
-    summary = {}
+    summary = {"model": mname}
 
     try:
         # ADV 1: Low-Contrast & Inverted Theme Corruption (6 tasks)
@@ -110,7 +132,7 @@ def main() -> int:
             x1, y1, x2, y2 = t["gt_box"]
             rx, ry, _ = predict_raw_gemma(worker, im, t["instruction"])
             ro = (x1 <= rx <= x2 and y1 <= ry <= y2)
-            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex_v3(worker, ocr, im, t["instruction"])
+            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex(worker, ocr, im, t["instruction"])
             ho = (not is_abs) and (hx is not None) and (x1 <= hx <= x2 and y1 <= hy <= y2)
             raw_ok += int(ro); v3_ok += int(ho)
             print(f"  [{i}/6] Raw={'HIT ' if ro else 'MISS'} | V3={'HIT ' if ho else 'MISS'} ({mode:9s} {ms:4.0f}ms) | {t['instruction'][:46]}", flush=True)
@@ -124,7 +146,7 @@ def main() -> int:
             x1, y1, x2, y2 = t["gt_box"]
             rx, ry, _ = predict_raw_gemma(worker, im, t["instruction"])
             ro = (x1 <= rx <= x2 and y1 <= ry <= y2)
-            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex_v3(worker, ocr, im, t["instruction"])
+            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex(worker, ocr, im, t["instruction"])
             ho = (not is_abs) and (hx is not None) and (x1 <= hx <= x2 and y1 <= hy <= y2)
             raw_ok += int(ro); v3_ok += int(ho)
             print(f"  [{i}/6] Raw={'HIT ' if ro else 'MISS'} | V3={'HIT ' if ho else 'MISS'} ({mode:9s} {ms:4.0f}ms) | {t['instruction'][:46]}", flush=True)
@@ -138,7 +160,7 @@ def main() -> int:
             x1, y1, x2, y2 = nb
             rx, ry, _ = predict_raw_gemma(worker, im, t["instruction"])
             ro = (x1 <= rx <= x2 and y1 <= ry <= y2)
-            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex_v3(worker, ocr, im, t["instruction"])
+            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex(worker, ocr, im, t["instruction"])
             ho = (not is_abs) and (hx is not None) and (x1 <= hx <= x2 and y1 <= hy <= y2)
             raw_ok += int(ro); v3_ok += int(ho)
             print(f"  [{i}/6] Raw={'HIT ' if ro else 'MISS'} | V3={'HIT ' if ho else 'MISS'} ({mode:9s} {ms:4.0f}ms) | {t['instruction'][:46]}", flush=True)
@@ -152,7 +174,7 @@ def main() -> int:
             x1, y1, x2, y2 = t["gt_box"]
             rx, ry, _ = predict_raw_gemma(worker, im, t["instruction"])
             ro = (x1 <= rx <= x2 and y1 <= ry <= y2)
-            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex_v3(worker, ocr, im, t["instruction"])
+            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex(worker, ocr, im, t["instruction"])
             ho = (not is_abs) and (hx is not None) and (x1 <= hx <= x2 and y1 <= hy <= y2)
             raw_ok += int(ro); v3_ok += int(ho)
             print(f"  [{i}/6] Raw={'HIT ' if ro else 'MISS'} | V3={'HIT ' if ho else 'MISS'} ({mode:9s} {ms:4.0f}ms) | {t['instruction'][:46]}", flush=True)
@@ -175,7 +197,7 @@ def main() -> int:
             x1, y1, x2, y2 = t["gt_box"]
             rx, ry, _ = predict_raw_gemma(worker, im, tr_q)
             ro = (x1 <= rx <= x2 and y1 <= ry <= y2)
-            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex_v3(worker, ocr, im, tr_q)
+            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex(worker, ocr, im, tr_q)
             ho = (not is_abs) and (hx is not None) and (x1 <= hx <= x2 and y1 <= hy <= y2)
             raw_ok += int(ro); v3_ok += int(ho)
             print(f"  [{i}/{len(tr_tasks)}] Raw={'HIT ' if ro else 'MISS'} | V3={'HIT ' if ho else 'MISS'} ({mode:9s} {ms:4.0f}ms) | {tr_q[:46]}", flush=True)
@@ -196,7 +218,7 @@ def main() -> int:
         print("\n=== ADV 6: Target-Absent Anti-Hallucination Safety Gate (8 impossible targets) ===", flush=True)
         for i, (t, fq) in enumerate(zip(osw[:8], fake_queries), 1):
             im = Image.open(t["image_path"]).convert("RGB")
-            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex_v3(worker, ocr, im, fq, allow_absent=True)
+            hx, hy, ms, mode, is_abs = predict_rosie_tool_cortex(worker, ocr, im, fq, allow_absent=True)
             refused += int(is_abs)
             print(f"  [{i}/8] Refused={'YES ' if is_abs else 'NO!!'} ({mode:9s} {ms:4.0f}ms) | {fq[:50]}", flush=True)
         summary["adv6_absent_refusal"] = {"v3_refused": f"{refused}/8", "raw_refused": "0/8 (always clicks)"}
@@ -204,11 +226,11 @@ def main() -> int:
         worker.close()
 
     print("\n================================================================================")
-    print("ADVERSARIAL 6-SUITE TORTURE SUMMARY (Rosie Tool-Cortex v3, ZERO Heuristics)")
+    print(f"ADVERSARIAL 6-SUITE TORTURE SUMMARY ({mname} + Rosie Tool-Cortex v4, ZERO Heuristics)")
     print("================================================================================")
     print(json.dumps(summary, indent=2))
-    os.makedirs("build", exist_ok=True)
-    with open("build/adversarial_v3.json", "w", encoding="utf-8") as f:
+    os.makedirs(os.path.dirname(args.json_out) or ".", exist_ok=True)
+    with open(args.json_out, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     return 0
 

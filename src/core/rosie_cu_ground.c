@@ -328,6 +328,13 @@ static RosieGroundDir parse_dir_token(const char *s) {
     return ROSIE_DIR_NEAR;
 }
 
+static unsigned long parse_json_uint_after_colon(const char *colon) {
+    if (!colon) return 0ul;
+    const char *q = colon + 1;
+    while (*q && (*q == ' ' || *q == '\t' || *q == '"' || *q == '\'' || *q == '[')) q++;
+    return strtoul(q, NULL, 10);
+}
+
 bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out) {
     if (!raw_text || !out) return false;
     memset(out, 0, sizeof(*out));
@@ -342,36 +349,33 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
     const char *p = strstr(lo, "\"anchor\"");
     if (p) {
         const char *colon = strchr(p + 8, ':');
-        if (colon) {
-            unsigned long id = strtoul(colon + 1, NULL, 10);
-            if (id > 0ul) {
-                out->kind = ROSIE_GROUND_ANCHOR;
-                out->som_id = (uint32_t)id;
-                out->anchor_dir = ROSIE_DIR_NEAR;
-                const char *dp = strstr(lo, "\"dir\"");
-                if (dp) {
-                    const char *q1 = strchr(dp + 5, '"');
-                    if (q1) out->anchor_dir = parse_dir_token(q1 + 1);
-                }
-                return true;
+        unsigned long id = parse_json_uint_after_colon(colon);
+        if (id > 0ul) {
+            out->kind = ROSIE_GROUND_ANCHOR;
+            out->som_id = (uint32_t)id;
+            out->anchor_dir = ROSIE_DIR_NEAR;
+            const char *dp = strstr(lo, "\"dir\"");
+            if (dp) {
+                const char *q1 = strchr(dp + 5, '"');
+                if (q1) out->anchor_dir = parse_dir_token(q1 + 1);
             }
+            return true;
         }
     }
 
     p = strstr(lo, "\"som\"");
     if (p) {
         const char *colon = strchr(p + 5, ':');
-        if (colon) {
-            unsigned long id = strtoul(colon + 1, NULL, 10);
-            if (id > 0ul) {
-                out->kind = ROSIE_GROUND_SOM;
-                out->som_id = (uint32_t)id;
-                return true;
-            }
+        unsigned long id = parse_json_uint_after_colon(colon);
+        if (id > 0ul) {
+            out->kind = ROSIE_GROUND_SOM;
+            out->som_id = (uint32_t)id;
+            return true;
         }
     }
 
-    p = strstr(lo, "\"box_2d\"");
+    p = strstr(lo, "\"bbox_2d\"");
+    if (!p) p = strstr(lo, "\"box_2d\"");
     const char *br = p ? strchr(p, '[') : strchr(lo, '[');
     if (br) {
         float a = 0.0f, b = 0.0f, c = 0.0f, d = 0.0f;
@@ -573,9 +577,7 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
                         res.vision_calls++;
                         RosieGroundParsed pq;
                         if (okq && rosie_cu_ground_parse_response(rq, &pq)) {
-                            if (pq.kind == ROSIE_GROUND_ABSENT) {
-                                plx_backtrack = true;
-                            } else if (pq.kind == ROSIE_GROUND_BOX2D) {
+                            if (pq.kind == ROSIE_GROUND_BOX2D) {
                                 float px2 = (float)qrect.x + ((pq.x1 + pq.x2) * 0.5f) * (float)qrect.w / 1000.0f;
                                 float py2 = (float)qrect.y + ((pq.y1 + pq.y2) * 0.5f) * (float)qrect.h / 1000.0f;
                                 float div = hypotf(px2 - px1, py2 - py1);
