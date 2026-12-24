@@ -488,6 +488,43 @@ static unsigned long parse_json_uint_after_colon(const char *colon) {
     return strtoul(q, NULL, 10);
 }
 
+/* Locale-independent ASCII float parser (immune to LC_NUMERIC comma locales like tr_TR.UTF-8!). */
+static bool parse_c_float(const char *s, const char **end_out, float *val_out) {
+    if (!s || !val_out) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    float sign = 1.0f;
+    if (*s == '-') { sign = -1.0f; s++; }
+    else if (*s == '+') { s++; }
+    bool any = false;
+    double v = 0.0;
+    while (*s >= '0' && *s <= '9') { v = v * 10.0 + (double)(*s - '0'); s++; any = true; }
+    if (*s == '.') {
+        s++;
+        double frac = 0.1;
+        while (*s >= '0' && *s <= '9') { v += (double)(*s - '0') * frac; frac *= 0.1; s++; any = true; }
+    }
+    if (!any) return false;
+    *val_out = (float)(v * (double)sign);
+    if (end_out) *end_out = s;
+    return true;
+}
+
+static size_t parse_c_float_list(const char *s, float *vals, size_t max_vals) {
+    size_t n = 0u;
+    const char *p = s;
+    while (p && *p && n < max_vals) {
+        float f = 0.0f;
+        const char *next = NULL;
+        if (!parse_c_float(p, &next, &f)) break;
+        vals[n++] = f;
+        p = next;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p == ',') p++;
+        else break;
+    }
+    return n;
+}
+
 bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out) {
     if (!raw_text || !out) return false;
     memset(out, 0, sizeof(*out));
@@ -530,11 +567,18 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
     p = strstr(lo, "\"bbox_2d\"");
     if (!p) p = strstr(lo, "\"box_2d\"");
     const char *br = p ? strchr(p, '[') : strchr(lo, '[');
+    if (!br) br = strchr(lo, '(');
     if (br) {
-        float a = 0.0f, b = 0.0f, c = 0.0f, d = 0.0f;
-        if (sscanf(br + 1, " %f , %f , %f , %f", &a, &b, &c, &d) == 4) {
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        size_t nv = parse_c_float_list(br + 1, v, 4u);
+        if (nv == 4u) {
             out->kind = ROSIE_GROUND_BOX2D;
-            out->y1 = a; out->x1 = b; out->y2 = c; out->x2 = d;
+            out->y1 = v[0]; out->x1 = v[1]; out->y2 = v[2]; out->x2 = v[3];
+            return true;
+        }
+        if (nv == 2u) {
+            out->kind = ROSIE_GROUND_XY;
+            out->x = v[0]; out->y = v[1];
             return true;
         }
     }
@@ -544,10 +588,11 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
     if (px && py) {
         const char *cx = strchr(px + 3, ':');
         const char *cy = strchr(py + 3, ':');
-        if (cx && cy) {
+        float vx = 0.0f, vy = 0.0f;
+        if (cx && cy && parse_c_float(cx + 1, NULL, &vx) && parse_c_float(cy + 1, NULL, &vy)) {
             out->kind = ROSIE_GROUND_XY;
-            out->x = strtof(cx + 1, NULL);
-            out->y = strtof(cy + 1, NULL);
+            out->x = vx;
+            out->y = vy;
             return true;
         }
     }

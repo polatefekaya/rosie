@@ -44,6 +44,7 @@
 #include "core/rosie_vwp.h"
 #include "core/rosie_ws.h"
 
+#include <locale.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2511,6 +2512,14 @@ static bool test_core_milestone13_visual_grounding(void) {
     ASSERT_TRUE(rosie_cu_ground_parse_response("{\"absent\": true}", &gp) && gp.kind == ROSIE_GROUND_ABSENT);
     ASSERT_TRUE(rosie_cu_ground_parse_response("{\"box_2d\": [100, 200, 300, 400]}", &gp) &&
                 gp.kind == ROSIE_GROUND_BOX2D && fabsf(gp.y1 - 100.0f) < 0.1f && fabsf(gp.x2 - 400.0f) < 0.1f);
+    /* Locale-immunity check: JSON arrays & dot floats MUST parse even under comma-decimal locales! */
+    const char *prev_loc = setlocale(LC_NUMERIC, NULL);
+    (void)setlocale(LC_NUMERIC, "tr_TR.UTF-8");
+    ASSERT_TRUE(rosie_cu_ground_parse_response("{\"box_2d\": [388, 61, 612, 87]}", &gp) &&
+                gp.kind == ROSIE_GROUND_BOX2D && fabsf(gp.y1 - 388.0f) < 0.1f && fabsf(gp.x2 - 87.0f) < 0.1f);
+    ASSERT_TRUE(rosie_cu_ground_parse_response("{\"x\": 42.5, \"y\": 91.25}", &gp) &&
+                gp.kind == ROSIE_GROUND_XY && fabsf(gp.x - 42.5f) < 0.01f && fabsf(gp.y - 91.25f) < 0.01f);
+    if (prev_loc) (void)setlocale(LC_NUMERIC, prev_loc);
 
     /* 2. Tool 1: Ultrawide 2-row optical folding & reversible coordinate mapping (3840x1080) */
     const int32_t UW = 3840, UH = 1080;

@@ -277,19 +277,6 @@ static bool parse_xy_box(const char *raw, float *x1, float *y1, float *x2, float
         *y1 = *y2 = p.y;
         return true;
     }
-    /* Fallback for 2-element point syntax `[x, y]` or `(x, y)` */
-    if (raw) {
-        const char *br = strchr(raw, '[');
-        if (!br) br = strchr(raw, '(');
-        if (br) {
-            float px = 0.0f, py = 0.0f;
-            if (sscanf(br + 1, " %f , %f", &px, &py) == 2) {
-                *x1 = *x2 = px;
-                *y1 = *y2 = py;
-                return true;
-            }
-        }
-    }
     return false;
 }
 

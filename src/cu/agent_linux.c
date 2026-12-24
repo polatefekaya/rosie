@@ -24,6 +24,7 @@
 
 extern const RosieCuRetinaBackend *rosie_cu_retina_backend(void);
 extern const RosieCuA11yBackend   *rosie_cu_a11y_backend(void);
+extern const RosieCuOcrBackend    *rosie_cu_ocr_backend(void);
 extern const RosieCuInputBackend  *rosie_cu_input_backend(void);
 extern const RosieCuVisionBackend *rosie_cu_gemma_vision_backend(void);
 extern const RosieOsServices      *rosie_os_services(void);
@@ -46,6 +47,9 @@ struct RosieLinuxAgent {
     int32_t                     last_w;
     int32_t                     last_h;
     RosieSceneGraph             last_scene;
+    const RosieCuOcrBackend    *ocr_be;
+    RosieCuOcr                 *ocr;
+    bool                        ocr_tried;
     RosieVisionSpecialist      *specialist;
 
     uint32_t                    last_notif_id;
@@ -546,8 +550,51 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
     }
     if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0) return false;
 
-    /* Path A (Primary — 98% ScreenSpot-v2 / 84% OSWorld-G / 73% ScreenSpot-Pro):
-     * Use on-demand UI-Venus-1.5-8B / Qwen3-VL-8B Specialist with Tool-Cortex v5.3! */
+    /* Populate real UTF-8 text landmarks via pure-C17 PP-OCRv4 ONNX (0 MB GPU VRAM, ~150 ms!)
+     * so Gemma 4 E4B's Tool-Cortex has full Set-of-Mark & Directional Anchor landmarks even
+     * on Firefox / Electron / Wayland surfaces where AT-SPI2 returns 0 nodes! */
+    RosieSceneGraph ground_scene = la->last_scene;
+    if (!la->ocr_tried) {
+        la->ocr_tried = true;
+        la->ocr_be = rosie_cu_ocr_backend();
+        if (la->ocr_be && la->ocr_be->create) {
+            la->ocr = la->ocr_be->create(NULL);
+        }
+    }
+    uint32_t ocr_n = 0u;
+    if (la->ocr && la->ocr_be && la->ocr_be->extract_roi) {
+        RosieCuRect full_roi = { 0, 0, la->last_w, la->last_h };
+        ocr_n = la->ocr_be->extract_roi(la->ocr, la->last_rgb, la->last_w, la->last_h,
+                                        la->last_w * 3, full_roi, &ground_scene);
+    }
+
+    /* Path A (Primary — Fast, 0 MB extra VRAM): Resident Gemma 4 E4B + C17 PP-OCRv4 + Tool-Cortex v4.3 */
+    const RosieCuVisionBackend *vbe = rosie_cu_gemma_vision_backend();
+    if (vbe && vbe->ask_vision) {
+        pthread_mutex_lock(&la->cfg_mu);
+        VoxConfig cfg_copy = la->cfg;
+        pthread_mutex_unlock(&la->cfg_mu);
+
+        /* Single-image full-token wrapper so Gemma 4 keeps all 1120 vision tokens per crop! */
+        RosieCuVisionBackend gemma_single = *vbe;
+        gemma_single.ask_vision_pair = NULL;
+
+        RosieGroundResult gr = rosie_cu_ground_run(
+            &gemma_single, &cfg_copy, la->last_rgb, la->last_w, la->last_h, &ground_scene, visual_query
+        );
+        fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [gemma4+ocr=%u %dx%d] -> ok=%d abs=%d pos=(%.0f,%.0f) mode=%s calls=%u\n",
+                visual_query, ocr_n, la->last_w, la->last_h, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0,
+                gr.px, gr.py, rosie_cu_ground_mode_name(gr.mode), gr.vision_calls);
+        fflush(stderr);
+        if (gr.ok && !gr.target_absent) {
+            *x_out = (int32_t)(gr.px + 0.5f);
+            *y_out = (int32_t)(gr.py + 0.5f);
+            return true;
+        }
+    }
+
+    /* Path B (Escalation Fallback — ONLY when Gemma 4 returns absent/fails on unlabeled dense icons):
+     * On-demand UI-Venus-1.5-8B / Qwen3-VL-8B Specialist with Tool-Cortex v5.3 (auto-unloaded on mission end). */
     if (la->specialist && rosie_vision_specialist_available(la->specialist)) {
         char smode[32] = "";
         if (rosie_vision_specialist_ground(la->specialist, la->last_rgb, la->last_w, la->last_h,
@@ -558,30 +605,7 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
             return true;
         }
     }
-
-    /* Path B (Fallback when no 8B specialist model is installed): resident Gemma 4 E4B */
-    const RosieCuVisionBackend *vbe = rosie_cu_gemma_vision_backend();
-    if (!vbe || !vbe->ask_vision) return false;
-
-    pthread_mutex_lock(&la->cfg_mu);
-    VoxConfig cfg_copy = la->cfg;
-    pthread_mutex_unlock(&la->cfg_mu);
-
-    /* Single-image full-token wrapper so Gemma 4 keeps all 1120 vision tokens per crop! */
-    RosieCuVisionBackend gemma_single = *vbe;
-    gemma_single.ask_vision_pair = NULL;
-
-    RosieGroundResult gr = rosie_cu_ground_run(
-        &gemma_single, &cfg_copy, la->last_rgb, la->last_w, la->last_h, &la->last_scene, visual_query
-    );
-    fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [frame=%dx%d] -> ok=%d abs=%d pos=(%.0f,%.0f) mode=%s calls=%u\n",
-            visual_query, la->last_w, la->last_h, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0,
-            gr.px, gr.py, rosie_cu_ground_mode_name(gr.mode), gr.vision_calls);
-    fflush(stderr);
-    if (!gr.ok || gr.target_absent) return false;
-    *x_out = (int32_t)(gr.px + 0.5f);
-    *y_out = (int32_t)(gr.py + 0.5f);
-    return true;
+    return false;
 }
 
 static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_prompt,
@@ -799,6 +823,10 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     if (la->retina && la->retina_be && la->retina_be->destroy) {
         la->retina_be->destroy(la->retina);
         la->retina = NULL;
+    }
+    if (la->ocr && la->ocr_be && la->ocr_be->destroy) {
+        la->ocr_be->destroy(la->ocr);
+        la->ocr = NULL;
     }
     if (la->specialist) {
         rosie_vision_specialist_free(la->specialist);
