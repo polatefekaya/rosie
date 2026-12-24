@@ -105,7 +105,7 @@ typedef struct {
     RosieAgentState     state;
     uint32_t            step;
     uint32_t            max_steps;
-    char                goal[256];
+    char                goal[512];
     char                active_app[64];
     char                channel[16];
     char                status_line[220];   /* current action / thought / summary */

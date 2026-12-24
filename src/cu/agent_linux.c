@@ -1076,8 +1076,8 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
 #ifdef ROSIE_HAS_MTMD
     static const char *const k_look_sys =
         "You are Rosie's eyes looking directly at the user's live desktop screenshot. "
-        "Answer the user's question accurately and naturally in 1 to 2 concise spoken sentences. "
-        "Plain prose only: no markdown, no bullet points, no brackets, no meta commentary. "
+        "Answer the user's question directly and naturally in 1 to 2 concise spoken sentences. "
+        "Plain prose only: no markdown, no bullets, no brackets, and do NOT say 'The user is showing' or 'The screen shows'. "
         "When asked what someone replied or what text says, state the actual content clearly.";
     const char *q = (question && *question) ? question : "Describe what is currently shown on screen.";
     RosieScreenImage simg = { .rgb = vbuf, .width = dw, .height = dh };

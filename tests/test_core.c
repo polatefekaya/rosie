@@ -3398,12 +3398,22 @@ static bool rw_capture(void *ctx, const uint8_t **rgba, int32_t *w, int32_t *h, 
 typedef struct {
     int  step;
     int  look_calls;
+    int  watch_calls;
+    bool saw_watch_cap_hint;
     char final_notified[256];
 } LookMockCtx;
 
 static int g_dup_type_calls = 0;
 static bool dup_type_utf8(const char *txt) { (void)txt; g_dup_type_calls++; return true; }
 static bool dup_key_combo(const char *k)   { (void)k; return true; }
+
+static bool lk_watch(void *ctx, uint32_t max_secs, RosieWatchCalmResult *res, char *delta, size_t cap) {
+    (void)max_secs; (void)delta; (void)cap;
+    ((LookMockCtx *)ctx)->watch_calls++;
+    res->settled = false;
+    res->timed_out = true;
+    return true;
+}
 
 static bool lk_look(void *ctx, const char *q, const RosieCuRect *roi, char *out, size_t cap) {
     (void)q; (void)roi;
@@ -3420,19 +3430,22 @@ static void lk_notify(void *ctx, const char *title, const char *body, bool u, bo
 }
 
 static bool lk_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
-    (void)usr;
     LookMockCtx *m = (LookMockCtx *)ctx;
     if (strstr(sys, "task planner")) {
-        rosie_strlcpy(out, "Type hello\nDescribe the thumbnail", cap);
+        rosie_strlcpy(out, "Type hello\nWatch for reply\nDescribe the thumbnail", cap);
         return true;
     }
+    if (strstr(usr, "ALREADY watched twice")) m->saw_watch_cap_hint = true;
     int st = m->step++;
     if (st == 0) {
         rosie_strlcpy(out, "{\"thought\":\"type once\",\"action\":\"TYPE\",\"id\":0,\"arg\":\"Hello world\",\"submit\":true}", cap);
     } else if (st == 1) {
         /* Attempt duplicate TYPE of exact same text -> MUST be skipped by duplicate-TYPE guard! */
         rosie_strlcpy(out, "{\"thought\":\"retry type\",\"action\":\"TYPE\",\"id\":0,\"arg\":\"Hello world\",\"submit\":true}", cap);
-    } else if (st == 2) {
+    } else if (st == 2 || st == 3 || st == 4) {
+        /* Attempt 3 consecutive WATCHes -> 3rd MUST be capped at 2! */
+        rosie_strlcpy(out, "{\"thought\":\"wait\",\"action\":\"WATCH\",\"id\":0,\"arg\":\"10\"}", cap);
+    } else if (st == 5) {
         rosie_strlcpy(out, "{\"thought\":\"see thumbnail\",\"action\":\"LOOK\",\"id\":0,\"arg\":\"Describe the thumbnail\"}", cap);
     } else {
         /* Emit DONE with NO arg and boilerplate thought -> MUST speak the LOOK answer, NEVER boilerplate! */
@@ -3460,7 +3473,7 @@ static bool test_core_look_changed_roi_and_spoken_answer(void) {
     free(rwm.buf);
     rosie_cu_tiles_free(&te);
 
-    /* 2. Verify LOOK action parser + duplicate-TYPE guard + Spoken-Answer Discipline on DONE! */
+    /* 2. Verify LOOK parser + duplicate-TYPE guard + WATCH streak cap (<=2) + Spoken-Answer Discipline! */
     RosieAgentAction la;
     ASSERT_TRUE(rosie_agent_parse_action("{\"thought\":\"see\",\"action\":\"LOOK\",\"arg\":\"Describe thumbnail\"}", &la));
     ASSERT_EQ_INT(la.kind, ROSIE_AG_LOOK);
@@ -3473,20 +3486,23 @@ static bool test_core_look_changed_roi_and_spoken_answer(void) {
     LookMockCtx lm;
     memset(&lm, 0, sizeof(lm));
     RosieAgentHost host = {
-        .name          = "mock-look-spoken",
-        .capture_scene = bs_capture_scene,
-        .look_screen   = lk_look,
-        .input         = &kIn,
-        .decide_next   = lk_decide,
-        .notify_user   = lk_notify,
-        .sleep_ms      = ma_sleep_zero,
+        .name             = "mock-look-spoken",
+        .capture_scene    = bs_capture_scene,
+        .look_screen      = lk_look,
+        .watch_until_calm = lk_watch,
+        .input            = &kIn,
+        .decide_next      = lk_decide,
+        .notify_user      = lk_notify,
+        .sleep_ms         = ma_sleep_zero,
     };
     RosieAgent *ag = rosie_agent_new(&host, &lm);
     ASSERT_TRUE(ag != NULL);
-    ASSERT_TRUE(rosie_agent_start(ag, "Describe the thumbnail", 12u));
+    ASSERT_TRUE(rosie_agent_start(ag, "Describe the thumbnail", 14u));
     for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
     ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
     ASSERT_EQ_INT(g_dup_type_calls, 1); /* duplicate TYPE blocked! */
+    ASSERT_EQ_INT(lm.watch_calls, 2);   /* 3rd consecutive WATCH capped! */
+    ASSERT_TRUE(lm.saw_watch_cap_hint);
     ASSERT_EQ_INT(lm.look_calls, 1);
     ASSERT_STR_EQ(lm.final_notified, "A bright sunset over snowy mountains with warm orange clouds.");
     rosie_agent_free(ag);

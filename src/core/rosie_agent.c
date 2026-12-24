@@ -96,7 +96,7 @@ struct RosieAgent {
     char               recovery_hint[256];
 
     RosieAgentSnapshot snap;
-    char               plan_steps[6][128];
+    char               plan_steps[6][256];
     uint32_t           n_plan_steps;
     uint32_t           plan_idx;
     char               workflow_key[64];
@@ -111,6 +111,7 @@ struct RosieAgent {
     char               last_diff_text[256];
     uint32_t           unchanged_streak;
     uint32_t           backstep_count;
+    uint32_t           watch_streak;
     char               last_typed_text[256];
     uint32_t           last_typed_step;
     uint64_t           last_typed_win;
@@ -747,7 +748,7 @@ static void parse_plan_lines(RosieAgent *a, const char *raw) {
     while (*p && a->n_plan_steps < 6u) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
-        char line[160];
+        char line[256];
         if (len >= sizeof(line)) len = sizeof(line) - 1;
         memcpy(line, p, len);
         line[len] = '\0';
@@ -761,7 +762,7 @@ static void parse_plan_lines(RosieAgent *a, const char *raw) {
         rosie_str_trim_inplace(s);
         if (strlen(s) >= 4u && strchr(s, '{') == NULL) {
             /* Skip meta-only filler steps like "Finish the task" / "Done" (DONE runs after plan!) */
-            char low_l[160];
+            char low_l[256];
             rosie_strlcpy(low_l, s, sizeof(low_l));
             for (char *q = low_l; *q; q++) *q = (char)tolower((unsigned char)*q);
             bool meta_end = (strncmp(low_l, "finish", 6) == 0 || strncmp(low_l, "done", 4) == 0 ||
@@ -777,17 +778,22 @@ static void parse_plan_lines(RosieAgent *a, const char *raw) {
     }
 }
 
-/* Normalize a spoken goal into a compact UI-JIT workflow key + extract quoted `$arg0` slot. */
+/* Normalize a spoken goal into a collision-free UI-JIT workflow key + extract quoted `$arg0` slot.
+ * Hashes the ENTIRE normalized goal with 64-bit FNV-1a and appends `_<8hex>` so two different
+ * long goals sharing the same opening phrase ("switch to workspace one...") NEVER collide!
+ */
 static void derive_workflow_key_and_slots(const char *goal, char *key_out, size_t key_cap,
                                           RosieUiJitSlotBinding *slots, size_t *n_slots_out) {
     if (key_out && key_cap > 0) key_out[0] = '\0';
     if (n_slots_out) *n_slots_out = 0u;
     if (!goal || !key_out || key_cap == 0) return;
 
+    size_t max_prefix = (key_cap > 12u) ? (key_cap - 11u) : (key_cap - 1u);
     size_t k = 0u;
     size_t ns = 0u;
+    uint64_t h = 1469598103934665603ULL;
     const char *p = goal;
-    while (*p && k + 1u < key_cap) {
+    while (*p) {
         if ((*p == '"' || *p == '\'') && ns < 2u) {
             char q = *p++;
             const char *end = strchr(p, q);
@@ -800,9 +806,10 @@ static void derive_workflow_key_and_slots(const char *goal, char *key_out, size_
                     slots[ns].value[vlen] = '\0';
                 }
                 ns++;
-                if (k + 4u < key_cap) {
-                    memcpy(key_out + k, "slot", 4u);
-                    k += 4u;
+                static const char k_sl[] = "slot";
+                for (size_t j = 0; j < 4u; j++) {
+                    h = (h ^ (uint64_t)(unsigned char)k_sl[j]) * 1099511628211ULL;
+                    if (k < max_prefix) key_out[k++] = k_sl[j];
                 }
                 p = end + 1;
                 continue;
@@ -810,13 +817,19 @@ static void derive_workflow_key_and_slots(const char *goal, char *key_out, size_
         }
         unsigned char c = (unsigned char)*p++;
         if (isalnum(c)) {
-            key_out[k++] = (char)tolower(c);
+            char lc = (char)tolower(c);
+            h = (h ^ (uint64_t)(unsigned char)lc) * 1099511628211ULL;
+            if (k < max_prefix) key_out[k++] = lc;
         } else if (k > 0u && key_out[k - 1u] != '_') {
-            key_out[k++] = '_';
+            h = (h ^ (uint64_t)'_') * 1099511628211ULL;
+            if (k < max_prefix) key_out[k++] = '_';
         }
     }
     while (k > 0u && key_out[k - 1u] == '_') k--;
     key_out[k] = '\0';
+    if (k > 0u && key_cap > 12u) {
+        snprintf(key_out + k, key_cap - k, "_%08x", (uint32_t)(h ^ (h >> 32)));
+    }
     if (n_slots_out) *n_slots_out = ns;
 }
 
@@ -840,9 +853,9 @@ static void *agent_worker_main(void *arg) {
 
     /* Step 0: Fast 1-shot Goal-to-Checklist Decomposition so 4B never forgets which substep it's on! */
     if (a->host.decide_next && !atomic_load(&a->stop_req)) {
-        char plan_prompt[384];
-        snprintf(plan_prompt, sizeof(plan_prompt), "USER GOAL: %.240s", a->snap.goal);
-        char plan_raw[640] = "";
+        char plan_prompt[640];
+        snprintf(plan_prompt, sizeof(plan_prompt), "USER GOAL: %.480s", a->snap.goal);
+        char plan_raw[768] = "";
         if (a->host.decide_next(a->host_ctx, k_agent_plan_prompt, plan_prompt, plan_raw, sizeof(plan_raw))) {
             pthread_mutex_lock(&a->mu);
             parse_plan_lines(a, plan_raw);
@@ -937,7 +950,7 @@ static void *agent_worker_main(void *arg) {
                 if (jr.action_out.kind == ROSIE_ACT_CLICK && jr.action_out.som_id > 0u) {
                     act.kind = ROSIE_AG_CLICK_A11Y;
                     act.a11y_id = jr.action_out.som_id;
-                } else if (jr.action_out.kind == ROSIE_ACT_TYPE_TEXT) {
+                } else if (jr.action_out.kind == ROSIE_ACT_TYPE_TEXT && a->n_jit_slots > 0u) {
                     act.kind = ROSIE_AG_TYPE;
                     rosie_strlcpy(act.arg1, jr.action_out.text, sizeof(act.arg1));
                 } else if (jr.action_out.kind == ROSIE_ACT_KEY_COMBO) {
@@ -1138,6 +1151,9 @@ static void *agent_worker_main(void *arg) {
         const char *chan = "OS";
         char step_desc[128] = "";
         bool mutates_ui = false;
+        if (act.kind != ROSIE_AG_WATCH) {
+            a->watch_streak = 0u;
+        }
 
         switch (act.kind) {
             case ROSIE_AG_BACKSTEP: {
@@ -1297,6 +1313,21 @@ static void *agent_worker_main(void *arg) {
             }
 
             case ROSIE_AG_WATCH: {
+                /* Prevent infinite WATCH loops when nothing new is arriving! */
+                if (a->watch_streak >= 2u) {
+                    pthread_mutex_lock(&a->mu);
+                    rosie_strlcpy(
+                        a->recovery_hint,
+                        "You ALREADY watched twice in a row with no new reply! Do NOT call WATCH again — call LOOK to inspect the screen, BACKSTEP if a previous step failed, or DONE to tell the user.",
+                        sizeof(a->recovery_hint)
+                    );
+                    agent_push_trail_locked(a, cur_step, "Watch", "Finished waiting", "capped", true);
+                    rosie_strlcpy(a->snap.status_line, "Checking screen", sizeof(a->snap.status_line));
+                    agent_emit_snapshot_locked(a);
+                    pthread_mutex_unlock(&a->mu);
+                    continue;
+                }
+                a->watch_streak++;
                 /* Drop A: Real 32-frame Cycle-Filtered Watcher + Sleep Inhibit + WeaveMem Delta! */
                 chan = "Watch";
                 uint32_t secs = act.watch_secs > 0u ? act.watch_secs : 8u;
@@ -1788,9 +1819,10 @@ static void *agent_worker_main(void *arg) {
             step_ok ? ROSIE_EP_VERIFIED : ROSIE_EP_NOOP_FAILED, post_us
         );
 
-        /* Drop C: Record UI-JIT transition + Tier-2 Anti-Unification / Single-Step Deopt Self-Heal */
+        /* Drop C: Record UI-JIT transition (never record raw unparameterized TYPE text!) */
         RosieCuActionKind cu_k;
-        if (step_ok && a->workflow_key[0] && map_ag_to_cu_kind(act.kind, &cu_k)) {
+        bool allow_jit_rec = (act.kind != ROSIE_AG_TYPE || a->n_jit_slots > 0u);
+        if (step_ok && allow_jit_rec && a->workflow_key[0] && map_ag_to_cu_kind(act.kind, &cu_k)) {
             const char *t_lbl = act.arg1;
             RosieUiRole t_role = ROSIE_ROLE_UNKNOWN;
             if (act.kind == ROSIE_AG_CLICK_A11Y && act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes) {
@@ -1905,6 +1937,7 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->last_typed_win  = 0u;
     a->unchanged_streak = 0u;
     a->backstep_count = 0u;
+    a->watch_streak = 0u;
     a->n_banned_sigs = 0u;
     a->n_plan_steps = 0u;
     a->plan_idx = 0u;
