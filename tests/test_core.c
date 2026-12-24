@@ -4615,6 +4615,21 @@ static bool test_core_m17_universal_cu_bridge_term_contracts_escalation(void) {
         ASSERT_EQ_INT(rosie_cu_contract_pre_done(true, false, 1u, 2u, "Done", 0u).status, ROSIE_CONTRACT_REJECT);
         ASSERT_EQ_INT(rosie_cu_contract_pre_done(true, false, 1u, 2u, "Done", 2u).status, ROSIE_CONTRACT_PASS);
         ASSERT_EQ_INT(rosie_cu_contract_pre_done(true, true, 2u, 2u, "Done", 0u).status, ROSIE_CONTRACT_PASS);
+
+        /* 4b. Multi-VLM Coordinate Format Fluency (<point>, coordinate, 0..1 float boxes, box_2d) */
+        RosieGroundParsed gp;
+        ASSERT_TRUE(rosie_cu_ground_parse_response("<point>420 185</point>", &gp));
+        ASSERT_EQ_INT(gp.kind, ROSIE_GROUND_XY);
+        ASSERT_TRUE(fabsf(gp.x - 420.0f) < 0.5f && fabsf(gp.y - 185.0f) < 0.5f);
+
+        ASSERT_TRUE(rosie_cu_ground_parse_response("{\"name\":\"click\",\"arguments\":{\"coordinate\":[0.5, 0.25]}}", &gp));
+        ASSERT_EQ_INT(gp.kind, ROSIE_GROUND_XY);
+        ASSERT_TRUE(fabsf(gp.x - 500.0f) < 0.5f && fabsf(gp.y - 250.0f) < 0.5f);
+
+        ASSERT_TRUE(rosie_cu_ground_parse_response("{\"box_2d\": [0.10, 0.20, 0.30, 0.40]}", &gp));
+        ASSERT_EQ_INT(gp.kind, ROSIE_GROUND_BOX2D);
+        ASSERT_TRUE(fabsf(gp.y1 - 100.0f) < 0.5f && fabsf(gp.x1 - 200.0f) < 0.5f &&
+                    fabsf(gp.y2 - 300.0f) < 0.5f && fabsf(gp.x2 - 400.0f) < 0.5f);
     }
 
     /* 5. Real Loopback RFC 6455 WebSocket E2E: RosieCuBridge <-> Mock MV3 Browser + RosieAgent! */

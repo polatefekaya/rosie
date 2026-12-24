@@ -29,6 +29,9 @@ bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs);
 /* Dynamically select a specific local vision model ("auto", "off", filename, or full path). */
 void rosie_vision_specialist_select(RosieVisionSpecialist *vs, const char *model_spec);
 
+/* Returns basename of the currently selected vision model GGUF (or "" if unavailable). */
+const char *rosie_vision_specialist_model_name(const RosieVisionSpecialist *vs);
+
 /* Ground `instruction` on an RGB888 screenshot (`W x H`) using Tool-Cortex v5.3.
  * Returns true with exact pixel `(x_out, y_out)` on success. */
 bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,

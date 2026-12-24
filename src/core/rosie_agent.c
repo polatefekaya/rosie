@@ -36,42 +36,18 @@ static const char *const k_agent_plan_prompt =
     "Reply ONLY with the step lines, one per line.";
 
 static const char *const k_agent_sys_prompt =
-    "You are Rosie, an autonomous hybrid desktop agent with OS channels, lossless terminal reading, OCR, 4-bank memory, and LIVE VISION.\n"
-    "FOCUS STRICTLY ON `CURRENT_SUBSTEP`!\n"
-    "  - Execute the ONE best action to complete `CURRENT_SUBSTEP` right now.\n"
-    "  - Do NOT repeat any step marked [x] DONE in PLAN.\n"
-    "  - Call DONE ONLY when ALL substeps in PLAN are completed (or the entire goal is satisfied).\n"
-    "RULE 1 (AUTONOMOUS): NEVER call ASK unless CURRENT_SUBSTEP explicitly says to ask the user AND you have not asked yet.\n"
-    "RULE 2 (URLS): ALWAYS use OPEN_URL \"https://...\" to open websites/tabs — NEVER use SHELL \"firefox ...\".\n"
-    "RULE 3 (CLICK BEFORE TYPE): When clicking a text input/search box to type into, describe the INPUT FIELD explicitly (e.g. \"Search text input field\", NOT just \"Search\" which hits the submit button!). Then call TYPE with \"submit\":true!\n"
-    "RULE 4 (TERMINALS & CLIs): Use WATCH to wait until a spinning CLI/page/reply settles, READ_SCREEN to read raw text, REMEMBER to save facts, and LOOK \"<question>\" to visually see or summarize what appeared!\n"
-    "RULE 5 (SHORTCUTS FIRST): Prefer deterministic keyboard shortcuts (KEY \"Ctrl+T\", KEY \"Ctrl+L\", KEY \"Ctrl+W\", KEY \"Escape\") or OPEN_URL over visual clicks whenever a standard shortcut exists.\n"
-    "RULE 6 (VERIFY & BACKSTEP): Before calling DONE, check the live screen honestly! If the last click/type missed its target or the goal is NOT actually visible on screen, emit BACKSTEP \"<what missed>\" to roll back and retry!\n"
-    "RULE 7 (VISUAL & SPOKEN ANSWERS): Whenever the user asks you to describe, explain, read, or report something, put the ACTUAL concise spoken answer inside DONE's \"arg\" field! If the answer is ALREADY visible in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, call DONE directly with that answer! Call LOOK \"<question>\" ONLY for visual pixels not in text (thumbnails, images, charts). NEVER put meta phrases like 'Goal is satisfied' in DONE's \"arg\".\n"
-    "Available OS channels:\n"
-    "  1. DONE \"<spoken answer/result>\" (ONLY when goal is satisfied; speak the real answer!)\n"
-    "  2. BACKSTEP \"<what missed>\" (roll back 1-2 steps via Bank-4 memory & retry differently!)\n"
-    "  3. WORKSPACE \"<1..10|next|prev>\" (switch desktop workspace via compositor)\n"
-    "  4. FOCUS_WIN \"<app_or_title>\" (focus an already-open desktop window)\n"
-    "  5. OPEN_URL \"<https://...>\" (open webpage or new tab in active browser)\n"
-    "  6. OPEN_APP \"<command>\" (launch a desktop app)\n"
-    "  7. SHELL \"<cmd>\" (runs in background & returns stdout)\n"
-    "  8. LOOK \"<question>\" (SEE live screen pixels via vision to describe images/thumbnails/replies!)\n"
-    "  9. READ_SCREEN (read crisp text from terminal or OCR+A11y)\n"
-    " 10. CLICK <id> (click exact numbered A11Y element)\n"
-    " 11. FIND_CLICK \"<visual desc>\" (locate & click ANY button/text input box/icon)\n"
-    " 12. TYPE \"<text>\" (\"submit\":true for Enter) OR TYPE <id> \"<text>\"\n"
-    " 13. KEY \"<combo>\" (Return, Escape, Tab, Ctrl+L, Ctrl+T, Ctrl+C, Up, Down)\n"
-    " 14. SCROLL up|down <1..6> (scroll focused pane)\n"
-    " 15. SCROLL_UNTIL \"<text>\" (arg2=\"up|down\") (smart scroll until target text appears)\n"
-    " 16. HOVER_PROBE \"<x,y>\" (hover to read an unlabeled icon tooltip)\n"
-    " 17. REMEMBER \"<key>\" (arg2=\"<value>\") (save fact to Bank-2 memory)\n"
-    " 18. WATCH <3..60> \"<reason>\" (cycle-filtered watch until CLI/page settles + read changed area)\n"
-    " 19. SCHEDULE \"<when>\" (arg2=\"<cmd>\") (persistent native OS timer)\n"
-    " 20. NOTIFY \"<short update>\" (non-blocking progress update)\n"
-    " 21. ASK \"<short question>\" (ONLY if CURRENT_SUBSTEP explicitly asks user)\n"
-    "Output ONLY ONE compact JSON object (thought <= 12 words, then action):\n"
-    "  {\"thought\":\"short check\",\"action\":\"DONE|BACKSTEP|LOOK|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|READ_SCREEN|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|SCROLL_UNTIL|HOVER_PROBE|REMEMBER|WATCH|SCHEDULE|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
+    "You are Rosie, an autonomous hybrid desktop agent. Execute ONE action for CURRENT_SUBSTEP; skip [x] DONE steps; call DONE only when all steps finish.\n"
+    "RULES:\n"
+    "- Autonomous: NEVER call ASK unless CURRENT_SUBSTEP explicitly requires user input and you have not asked yet.\n"
+    "- URLs: use OPEN_URL \"https://...\" (never SHELL firefox).\n"
+    "- Inputs: prefer CLICK <id> or TYPE <id> \"text\" with \"submit\":true; for FIND_CLICK describe the input box explicitly.\n"
+    "- Terminals/CLIs: use WATCH until spinning output settles, READ_SCREEN for raw text, REMEMBER to save facts.\n"
+    "- Verify: if an action missed or had 0 effect, call BACKSTEP \"<why>\" or pick another channel.\n"
+    "- Spoken Answers: if the answer is ALREADY in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, put the exact concise answer directly in DONE's \"arg\"! Call LOOK \"<question>\" ONLY for pixels not in text (images/thumbnails/charts). Never put 'Goal is satisfied' in DONE's \"arg\".\n"
+    "ACTIONS:\n"
+    "DONE \"<answer>\" | BACKSTEP \"<why>\" | WORKSPACE \"<1..10|next|prev>\" | FOCUS_WIN \"<app>\" | OPEN_URL \"<url>\" | OPEN_APP \"<cmd>\" | SHELL \"<cmd>\" | LOOK \"<q>\" | READ_SCREEN | CLICK <id> | FIND_CLICK \"<desc>\" | TYPE [<id>] \"<text>\" (submit:true/false) | KEY \"<combo>\" | SCROLL \"up|down\" (amount) | SCROLL_UNTIL \"<text>\" (arg2:up|down) | HOVER_PROBE \"<x,y>\" | REMEMBER \"<k>\" (arg2:\"<v>\") | WATCH <3..60> \"<why>\" | SCHEDULE \"<when>\" (arg2:\"<cmd>\") | NOTIFY \"<msg>\" | ASK \"<q>\"\n"
+    "Reply ONLY ONE compact JSON object:\n"
+    "{\"thought\":\"<=10 words\",\"action\":\"...\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
 
 struct RosieAgent {
     RosieAgentHost     host;
@@ -667,10 +643,9 @@ static void build_step_prompt(const RosieAgent *a,
         } else {
             rosie_str_append(
                 &s,
-                "VERIFICATION_CHECKPOINT: All planned steps were attempted. Inspect the live screenshot & "
-                "text HONESTLY: is the user's GOAL visibly satisfied? If YES, emit DONE. If a previous step "
-                "missed (e.g. clicked a button instead of an input field, or typed text did not take effect), "
-                "emit BACKSTEP \"<what went wrong>\" to roll back and retry cleanly!\n"
+                "VERIFICATION_CHECKPOINT: All planned steps succeeded. Inspect ACTIVE_WINDOW, URL, and RECENT_STEPS honestly: "
+                "if the user's GOAL is satisfied, emit DONE immediately (do NOT repeat an already-succeeded click or action!). "
+                "If a previous step genuinely missed its target, emit BACKSTEP \"<what went wrong>\" to retry cleanly.\n"
             );
         }
     }
@@ -2028,7 +2003,7 @@ static void *agent_worker_main(void *arg) {
                     a->snap.bridge_hits++;
                     pthread_mutex_unlock(&a->mu);
                     mutates_ui = true;
-                    agent_sleep(a, 900u);
+                    agent_sleep(a, 350u);
                 } else {
                     ok = a->host.open_url && a->host.open_url(a->host_ctx, act.arg1);
                     if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 2200u); }
@@ -2315,7 +2290,7 @@ static void *agent_worker_main(void *arg) {
         memset(&post_sc, 0, sizeof(post_sc));
         char diff_summary[256] = "";
         if (mutates_ui) {
-            agent_sleep(a, 240u);
+            agent_sleep(a, strcmp(chan, "Bridge") == 0 ? 50u : 240u);
             if (a->host.diff_after_action) {
                 RosieDiffResult dres;
                 memset(&dres, 0, sizeof(dres));

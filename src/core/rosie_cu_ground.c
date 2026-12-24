@@ -520,6 +520,7 @@ static size_t parse_c_float_list(const char *s, float *vals, size_t max_vals) {
         p = next;
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
         if (*p == ',') p++;
+        else if (*p == '-' || *p == '+' || (*p >= '0' && *p <= '9')) continue;
         else break;
     }
     return n;
@@ -564,19 +565,48 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
         }
     }
 
+    /* Support <point>x y</point> (Qwen3-VL / UI-TARS / GUI-Owl native point syntax) */
+    const char *ptag = strstr(lo, "<point>");
+    if (ptag) {
+        float v[2] = { 0.0f, 0.0f };
+        if (parse_c_float_list(ptag + 7, v, 2u) == 2u) {
+            if (v[0] > 0.0f && v[0] <= 1.0f && v[1] > 0.0f && v[1] <= 1.0f) {
+                v[0] *= 1000.0f;
+                v[1] *= 1000.0f;
+            }
+            out->kind = ROSIE_GROUND_XY;
+            out->x = v[0];
+            out->y = v[1];
+            return true;
+        }
+    }
+
     p = strstr(lo, "\"bbox_2d\"");
     if (!p) p = strstr(lo, "\"box_2d\"");
+    if (!p) p = strstr(lo, "\"coordinate\"");
+    if (!p) p = strstr(lo, "\"point\"");
     const char *br = p ? strchr(p, '[') : strchr(lo, '[');
-    if (!br) br = strchr(lo, '(');
+    if (!br) br = p ? strchr(p, '(') : strchr(lo, '(');
     if (br) {
         float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         size_t nv = parse_c_float_list(br + 1, v, 4u);
         if (nv == 4u) {
+            /* Auto-normalize 0.0..1.0 float boxes (OS-Atlas / Aguvis / InternVL) into 0..1000 */
+            if (v[0] >= 0.0f && v[1] >= 0.0f && v[2] <= 1.0f && v[3] <= 1.0f &&
+                (v[2] > 0.0f || v[3] > 0.0f) &&
+                (v[0] < 1.0f || v[1] < 1.0f || v[2] < 1.0f || v[3] < 1.0f)) {
+                for (int i = 0; i < 4; i++) v[i] *= 1000.0f;
+            }
             out->kind = ROSIE_GROUND_BOX2D;
             out->y1 = v[0]; out->x1 = v[1]; out->y2 = v[2]; out->x2 = v[3];
             return true;
         }
         if (nv == 2u) {
+            if (v[0] >= 0.0f && v[1] >= 0.0f && v[0] <= 1.0f && v[1] <= 1.0f &&
+                (v[0] > 0.0f || v[1] > 0.0f) && (v[0] < 1.0f || v[1] < 1.0f)) {
+                v[0] *= 1000.0f;
+                v[1] *= 1000.0f;
+            }
             out->kind = ROSIE_GROUND_XY;
             out->x = v[0]; out->y = v[1];
             return true;
@@ -590,6 +620,11 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
         const char *cy = strchr(py + 3, ':');
         float vx = 0.0f, vy = 0.0f;
         if (cx && cy && parse_c_float(cx + 1, NULL, &vx) && parse_c_float(cy + 1, NULL, &vy)) {
+            if (vx >= 0.0f && vy >= 0.0f && vx <= 1.0f && vy <= 1.0f &&
+                (vx > 0.0f || vy > 0.0f) && (vx < 1.0f || vy < 1.0f)) {
+                vx *= 1000.0f;
+                vy *= 1000.0f;
+            }
             out->kind = ROSIE_GROUND_XY;
             out->x = vx;
             out->y = vy;

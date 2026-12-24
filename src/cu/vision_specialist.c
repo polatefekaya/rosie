@@ -41,14 +41,30 @@ struct RosieVisionSpecialist {
     char            cli_path[512];
     char            model_path[512];
     char            mmproj_path[512];
+    char            model_name[128];
     char            tmp_dir[256];
     bool            available;
+    bool            yx_box_order; /* true for Gemma/Gemini [y1,x1,y2,x2]; false for Qwen/Venus/Owl [x1,y1,x2,y2] */
 
     pid_t           pid;
     FILE           *to_child;
     FILE           *from_child;
     pthread_mutex_t mu;
 };
+
+static void update_model_meta(RosieVisionSpecialist *vs) {
+    vs->model_name[0] = '\0';
+    vs->yx_box_order  = false;
+    if (!vs->model_path[0]) return;
+    const char *slash = strrchr(vs->model_path, '/');
+    const char *base  = slash ? (slash + 1) : vs->model_path;
+    rosie_strlcpy(vs->model_name, base, sizeof(vs->model_name));
+    char *low = rosie_utf8_tolower(base);
+    if (low) {
+        vs->yx_box_order = (strstr(low, "gemma") != NULL || strstr(low, "gemini") != NULL);
+        free(low);
+    }
+}
 
 static bool find_pair(const char *dir, const char *model_f, const char *mmproj_f,
                       char *m_out, size_t mcap, char *p_out, size_t pcap) {
@@ -138,6 +154,7 @@ static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec)
         rosie_strlcpy(vs->model_path, em, sizeof(vs->model_path));
         rosie_strlcpy(vs->mmproj_path, ep, sizeof(vs->mmproj_path));
         vs->available = true;
+        update_model_meta(vs);
         return;
     }
 
@@ -151,6 +168,7 @@ static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec)
             if (find_any_vlm_in_dir(dirs[d], spec, vs->model_path, sizeof(vs->model_path),
                                     vs->mmproj_path, sizeof(vs->mmproj_path))) {
                 vs->available = true;
+                update_model_meta(vs);
                 return;
             }
         }
@@ -158,8 +176,9 @@ static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec)
 
     /* 4) Preferred GUI-tuned order, then dynamic fallback to ANY local VLM GGUF+mmproj! */
     static const struct { const char *m; const char *p; } k_models[] = {
-        { "UI-Venus-1.5-8B.Q4_K_M.gguf", "UI-Venus-1.5-8B.mmproj-Q8_0.gguf" },
-        { "Qwen3VL-8B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf" },
+        { "UI-Venus-1.5-8B.Q4_K_M.gguf",        "UI-Venus-1.5-8B.mmproj-Q8_0.gguf" },
+        { "GUI-Owl-1.5-8B-Instruct.Q4_K_M.gguf","GUI-Owl-1.5-8B-Instruct.mmproj-Q8_0.gguf" },
+        { "Qwen3VL-8B-Instruct-Q4_K_M.gguf",    "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf" },
     };
     for (size_t d = 0; d < ROSIE_ARRAY_LEN(dirs); d++) {
         for (size_t k = 0; k < ROSIE_ARRAY_LEN(k_models); k++) {
@@ -167,12 +186,14 @@ static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec)
                           vs->model_path, sizeof(vs->model_path),
                           vs->mmproj_path, sizeof(vs->mmproj_path))) {
                 vs->available = true;
+                update_model_meta(vs);
                 return;
             }
         }
         if (find_any_vlm_in_dir(dirs[d], NULL, vs->model_path, sizeof(vs->model_path),
                                 vs->mmproj_path, sizeof(vs->mmproj_path))) {
             vs->available = true;
+            update_model_meta(vs);
             return;
         }
     }
@@ -329,25 +350,36 @@ static bool worker_ask2_locked(RosieVisionSpecialist *vs,
     return parse_worker_text_json(line, text_out, text_cap);
 }
 
-/* Parse Qwen3-VL / UI-Venus-1.5 [x1, y1, x2, y2] in 0..1000 space cleanly. */
-static bool parse_xy_box(const char *raw, float *x1, float *y1, float *x2, float *y2) {
+/* Model-agnostic box/point parser supporting:
+ *   - Qwen3-VL / UI-Venus-1.5 / GUI-Owl / MAI-UI [x1, y1, x2, y2] in 0..1000
+ *   - Gemma / Gemini [y1, x1, y2, x2] in 0..1000 (`yx_order = true`)
+ *   - 0.0..1.0 float models (handled inside `rosie_cu_ground_parse_response`)
+ *   - Raw pixel-coordinate models (`> 1000`, auto-scaled using `img_w`, `img_h`)
+ */
+static bool parse_vlm_box(const char *raw, bool yx_order, int32_t img_w, int32_t img_h,
+                          float *x1, float *y1, float *x2, float *y2) {
     RosieGroundParsed p;
     if (!rosie_cu_ground_parse_response(raw, &p)) return false;
     if (p.kind == ROSIE_GROUND_BOX2D) {
-        /* Note: rosie_cu_ground_parse_response stores [a, b, c, d] in (y1, x1, y2, x2);
-         * for Qwen/UI-Venus xy order, a=x1, b=y1, c=x2, d=y2! */
-        *x1 = p.y1;
-        *y1 = p.x1;
-        *x2 = p.y2;
-        *y2 = p.x2;
-        return true;
-    }
-    if (p.kind == ROSIE_GROUND_XY) {
+        if (yx_order) {
+            *x1 = p.x1; *y1 = p.y1; *x2 = p.x2; *y2 = p.y2;
+        } else {
+            *x1 = p.y1; *y1 = p.x1; *x2 = p.y2; *y2 = p.x2;
+        }
+    } else if (p.kind == ROSIE_GROUND_XY) {
         *x1 = *x2 = p.x;
         *y1 = *y2 = p.y;
-        return true;
+    } else {
+        return false;
     }
-    return false;
+    /* Auto-scale raw pixel outputs (> 1000) back to canonical 0..1000 normalized space */
+    if ((*x1 > 1005.0f || *x2 > 1005.0f || *y1 > 1005.0f || *y2 > 1005.0f) && img_w > 0 && img_h > 0) {
+        *x1 = (*x1 / (float)img_w) * 1000.0f;
+        *x2 = (*x2 / (float)img_w) * 1000.0f;
+        *y1 = (*y1 / (float)img_h) * 1000.0f;
+        *y2 = (*y2 / (float)img_h) * 1000.0f;
+    }
+    return true;
 }
 
 /* ---------- Public API ---------- */
@@ -375,6 +407,10 @@ void rosie_vision_specialist_free(RosieVisionSpecialist *vs) {
 
 bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs) {
     return vs && vs->available;
+}
+
+const char *rosie_vision_specialist_model_name(const RosieVisionSpecialist *vs) {
+    return (vs && vs->model_name[0]) ? vs->model_name : "";
 }
 
 void rosie_vision_specialist_select(RosieVisionSpecialist *vs, const char *model_spec) {
@@ -429,7 +465,7 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
     free(s1_rgb);
 
     float bx1 = 0, by1 = 0, bx2 = 0, by2 = 0;
-    if (!ok1 || !parse_xy_box(raw1, &bx1, &by1, &bx2, &by2)) {
+    if (!ok1 || !parse_vlm_box(raw1, vs->yx_box_order, sw, sh, &bx1, &by1, &bx2, &by2)) {
         fprintf(stderr, "rosie-vision: stage1 parse failed ok=%d raw='%.120s'\n", ok1 ? 1 : 0, raw1);
         fflush(stderr);
         pthread_mutex_unlock(&vs->mu);
@@ -486,7 +522,7 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
         snprintf(u2, sizeof(u2), "Locate the UI element to click INSIDE Image 2 for: %s", instruction);
         if (worker_ask2_locked(vs, gmap, gw, gh, zd, 768, 768, k_v5_sys_zoom_ctx, u2, 48, raw2, sizeof(raw2))) {
             float zx1, zy1, zx2, zy2;
-            if (parse_xy_box(raw2, &zx1, &zy1, &zx2, &zy2)) {
+            if (parse_vlm_box(raw2, vs->yx_box_order, 768, 768, &zx1, &zy1, &zx2, &zy2)) {
                 p1x = (float)zrect.x + ((zx1 + zx2) * 0.5f) * (float)zrect.w / 1000.0f;
                 p1y = (float)zrect.y + ((zy1 + zy2) * 0.5f) * (float)zrect.h / 1000.0f;
                 has_p1 = true;
@@ -495,10 +531,13 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
     }
     free(gmap); free(zc); free(zd);
 
-    /* Stage 3: Shifted Parallax View-2 + 3-Scale Geometric Consensus */
+    /* Stage 3: Adaptive Shifted Parallax — skip redundant 3rd VLM pass (~35% faster!) when
+     * Stage 1 Global and Stage 2 1:1 Context Zoom already agree within 18 px on a clear target! */
     float p2x = p1x, p2y = p1y;
     bool has_p2 = false;
-    if (has_p1) {
+    float s12_dist = hypotf(p1x - p0x, p1y - p0y);
+    bool need_parallax = has_p1 && (s12_dist > 18.0f || fmaxf(bw, bh) < 34.0f);
+    if (need_parallax) {
         int32_t p_side = (int32_t)((float)zrect.w * 0.68f);
         if (p_side < 280) p_side = 280;
         if (p_side > min_wh) p_side = min_wh;
@@ -511,7 +550,7 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
             char raw3[512] = "";
             if (worker_ask1_locked(vs, qd, 768, 768, k_v5_sys_zoom, usr, 48, raw3, sizeof(raw3))) {
                 float qx1, qy1, qx2, qy2;
-                if (parse_xy_box(raw3, &qx1, &qy1, &qx2, &qy2)) {
+                if (parse_vlm_box(raw3, vs->yx_box_order, 768, 768, &qx1, &qy1, &qx2, &qy2)) {
                     p2x = (float)qrect.x + ((qx1 + qx2) * 0.5f) * (float)qrect.w / 1000.0f;
                     p2y = (float)qrect.y + ((qy1 + qy2) * 0.5f) * (float)qrect.h / 1000.0f;
                     has_p2 = true;
@@ -532,7 +571,7 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
     *x_out = (int32_t)(fx + 0.5f);
     *y_out = (int32_t)(fy + 0.5f);
     if (mode_out && mode_cap > 0) {
-        rosie_strlcpy(mode_out, has_p2 ? "v5-plx" : (has_p1 ? "v5-zoom" : "v5-s1"), mode_cap);
+        rosie_strlcpy(mode_out, has_p2 ? "v5-plx" : (has_p1 ? "v5-zoom-fast" : "v5-s1"), mode_cap);
     }
     pthread_mutex_unlock(&vs->mu);
     return true;

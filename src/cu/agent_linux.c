@@ -91,6 +91,7 @@ struct RosieLinuxAgent {
     RosieCuBridge              *bridge;
     RosieCuTermTracker          term_trk;
     char                        term_last_app[96];
+    guint                       specialist_idle_timer;
 };
 
 /* ---------- Subprocess & JSON Helpers ---------- */
@@ -1534,15 +1535,52 @@ static void emit_chat_snapshot_locked(RosieLinuxAgent *la) {
     g_idle_add(dispatch_chat_snap_main, m);
 }
 
+static gboolean specialist_idle_unload_cb(gpointer data) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)data;
+    if (!la) return G_SOURCE_REMOVE;
+    la->specialist_idle_timer = 0u;
+    if (la->specialist && rosie_linux_agent_get_state(la) != ROSIE_AGENT_RUNNING &&
+        rosie_linux_agent_get_state(la) != ROSIE_AGENT_WATCHING) {
+        rosie_vision_specialist_unload(la->specialist);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean schedule_specialist_idle_main(gpointer data) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)data;
+    if (!la) return G_SOURCE_REMOVE;
+    if (la->specialist_idle_timer) {
+        g_source_remove(la->specialist_idle_timer);
+        la->specialist_idle_timer = 0u;
+    }
+    /* Keep vision specialist warm for 90s between back-to-back tasks (1.4s vs 16.5s cold reload!),
+     * then auto-unload cleanly back to 0 MB VRAM! */
+    la->specialist_idle_timer = g_timeout_add_seconds(90u, specialist_idle_unload_cb, la);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean cancel_specialist_idle_main(gpointer data) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)data;
+    if (la && la->specialist_idle_timer) {
+        g_source_remove(la->specialist_idle_timer);
+        la->specialist_idle_timer = 0u;
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void lx_on_snapshot(void *ctx, const RosieAgentSnapshot *snap) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !snap) return;
     write_agent_runtime_files(la, snap);
 
-    /* Free specialist GPU VRAM cleanly once mission finishes/stops (0 MB idle overhead!) */
-    if (la->specialist && (snap->state == ROSIE_AGENT_DONE || snap->state == ROSIE_AGENT_STOPPED ||
-                           snap->state == ROSIE_AGENT_FAILED || snap->state == ROSIE_AGENT_IDLE)) {
-        rosie_vision_specialist_unload(la->specialist);
+    /* Keep specialist warm for 90s between consecutive tasks, then auto-unload to 0 MB VRAM! */
+    if (la->specialist) {
+        if (snap->state == ROSIE_AGENT_DONE || snap->state == ROSIE_AGENT_STOPPED ||
+            snap->state == ROSIE_AGENT_FAILED || snap->state == ROSIE_AGENT_IDLE) {
+            g_idle_add(schedule_specialist_idle_main, la);
+        } else if (snap->state == ROSIE_AGENT_RUNNING) {
+            g_idle_add(cancel_specialist_idle_main, la);
+        }
     }
 
     /* Keep continuous Chat HUD & memory in lockstep with any parallel background task! */
@@ -1692,6 +1730,10 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     if (la->ocr && la->ocr_be && la->ocr_be->destroy) {
         la->ocr_be->destroy(la->ocr);
         la->ocr = NULL;
+    }
+    if (la->specialist_idle_timer) {
+        g_source_remove(la->specialist_idle_timer);
+        la->specialist_idle_timer = 0u;
     }
     if (la->specialist) {
         rosie_vision_specialist_free(la->specialist);
