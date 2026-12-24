@@ -59,7 +59,7 @@
 #endif
 
 #define SET_SURF_W               1440
-#define SET_SURF_H               440
+#define SET_SURF_H               520
 #define SET_CENTER_W             1160
 #define SET_CENTER_H             460
 #define SET_GLOW_TEX_W           320
@@ -1261,8 +1261,7 @@ static void settings_populate_blur_list(SettingsApp *s, OptId id, bool preserve_
             rosie_blur_list_add(&s->blur_list,
                                 s->main_model_ids[i],
                                 s->main_model_labels[i],
-                                s->main_model_badges[i],
-                                "", "",
+                                "", "", "",
                                 act ? ROSIE_BL_ACTIVE : ROSIE_BL_READY,
                                 act);
         }
@@ -1275,13 +1274,10 @@ static void settings_populate_blur_list(SettingsApp *s, OptId id, bool preserve_
             bool act = rosie_str_ieq(s->vlm_names[i], vm);
             if (act) active_idx = i;
             bool is_off = rosie_str_ieq(s->vlm_names[i], "off");
-            bool is_auto = rosie_str_ieq(s->vlm_names[i], "auto");
-            const char *badge = is_off ? "Off" : (is_auto ? "Auto" : "Vision");
             rosie_blur_list_add(&s->blur_list,
                                 s->vlm_names[i],
                                 s->vlm_labels[i],
-                                badge,
-                                "", "",
+                                "", "", "",
                                 act ? ROSIE_BL_ACTIVE : (is_off ? ROSIE_BL_MUTED : ROSIE_BL_READY),
                                 act);
         }
@@ -1294,12 +1290,10 @@ static void settings_populate_blur_list(SettingsApp *s, OptId id, bool preserve_
             bool ok = rosie_tts_engine_probe(s->tts_engine_names[i], &info);
             bool act = rosie_str_ieq(s->tts_engine_names[i], cur);
             if (act) active_idx = i;
-            const char *badge = info.device[0] ? info.device : (ok ? "Local" : "Missing");
             rosie_blur_list_add(&s->blur_list,
                                 s->tts_engine_names[i],
                                 info.name[0] ? info.name : s->tts_engine_labels[i],
-                                badge,
-                                "", "",
+                                "", "", "",
                                 act ? ROSIE_BL_ACTIVE : (ok ? ROSIE_BL_READY : ROSIE_BL_MUTED),
                                 act);
         }
@@ -1313,8 +1307,7 @@ static void settings_populate_blur_list(SettingsApp *s, OptId id, bool preserve_
             rosie_blur_list_add(&s->blur_list,
                                 s->tts_voice_names[i],
                                 s->tts_voice_labels[i],
-                                "",
-                                "", "",
+                                "", "", "",
                                 act ? ROSIE_BL_ACTIVE : ROSIE_BL_READY,
                                 act);
         }
@@ -1518,13 +1511,6 @@ static int find_str_idx(const char *const *arr, int count, const char *val) {
     for (int i = 0; i < count; i++) {
         if (rosie_str_ieq(arr[i], val)) return i;
     }
-    return 0;
-}
-
-static int current_hw_tier_idx(const VoxConfig *cfg) {
-    if (cfg->remote_enabled) return 3;
-    if (!cfg->llm_use_gpu || cfg->llm_gpu_layers == 0) return 2;
-    if (cfg->llm_model && strstr(cfg->llm_model, "e2b")) return 1;
     return 0;
 }
 
@@ -3609,13 +3595,9 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
             }
 
         } else if (ea_std > 0.01 && opt_uses_blur_list(opt->id)) {
-            /* Clean minimal breadcrumb inside the morphed pill while the Floating Blur List hovers above! */
-            char vbuf[64];
-            opt_format_value(s, opt, vbuf, sizeof(vbuf));
-            char pill_line[128];
-            snprintf(pill_line, sizeof(pill_line), "%s  ·  %s", opt->label, vbuf);
-            paint_soft_aura(s, cr, (double)width * 0.5, cy, 96.0, 16.0, ac, ea_std * 0.65);
-            draw_text_smooth(s, cr, pill_line, (double)width * 0.5, cy, 0, 12, 600, 1.0,
+            /* Pill shows ONLY the clean setting name — never duplicates the list item above it */
+            paint_soft_aura(s, cr, (double)width * 0.5, cy, 72.0, 16.0, ac, ea_std * 0.50);
+            draw_text_smooth(s, cr, opt->label, (double)width * 0.5, cy, 0, 12, 600, 1.0,
                              0.94, 0.97, 1.0, ea_std, false, ed_moving);
         } else if (ea_std > 0.01) {
             /* Choices & Booleans gliding horizontally inside the morphed frosted pill! */
@@ -3723,8 +3705,18 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
     double opt_cx = CLAMP(pill_cx, 280.0, (double)width - 280.0);
     const SettingOpt *opt = current_opt(s);
 
-    /* Smooth continuous readability mist (<= 0.66 alpha -> Hyprland blurs ONLY the pill!) */
-    paint_soft_mist(s, cr, opt_cx, pill_cy + dir * 64.0, 500.0, 82.0, 0.90 * ep);
+    /* Smooth continuous readability mist ONLY when needed (Browse wheel OR non-list visual preview) */
+    bool has_visual_preview = !s->editing ||
+        opt->id == OID_EDGE_MARGIN || opt->id == OID_SIDE_MARGIN ||
+        opt->id == OID_POSITION || opt->id == OID_CAPTIONS ||
+        opt->id == OID_THEME || opt->id == OID_GLOW_INTENSITY ||
+        opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME ||
+        opt->id == OID_DEBUG_MASCOT || opt->id == OID_DEBUG_MASCOT_COLOR ||
+        opt->id == OID_PAIR_HOST || opt->id == OID_PAIR_REMOTE ||
+        opt->id == OID_REMOVE_MODELS || opt->uses_mic_meter;
+    if (has_visual_preview && s->blur_list.open_spring.value < 0.05) {
+        paint_soft_mist(s, cr, opt_cx, pill_cy + dir * 64.0, 480.0, 76.0, 0.88 * ep);
+    }
 
     bool opt_moving  = fabs(s->opt_spring.velocity) > 0.02 ||
                        fabs((double)s->opt_idx[s->cat_idx] - s->opt_spring.value) > 0.002;
@@ -3841,121 +3833,16 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
                 draw_mini_waveform_preview(s, cr, opt_cx, prev_y, ea);
             }
 
-        } else if (opt->id == OID_CLEANUP_MODE) {
-            const char *out_ex = (s->cfg.cleanup_mode == VOX_CLEANUP_POLISHED)
-                ? "\"uh the thing is fix the fix the bug, so yeah\"  →  \"Fix the bug.\""
-                : ((s->cfg.cleanup_mode == VOX_CLEANUP_FAITHFUL)
-                    ? "\"uh fix the bug\"  →  \"Fix the bug.\""
-                    : ((s->cfg.cleanup_mode == VOX_CLEANUP_MINIMAL)
-                        ? "\"uh fix the bug\"  →  \"Uh, fix the bug.\""
-                        : "\"uh fix the bug\"  →  \"uh fix the bug\""));
-            draw_text_smooth(s, cr, out_ex, opt_cx, prev_y, 0, 13, 600, 1.0, ac.r, ac.g, ac.b, ea, true, ed_moving);
-
-        } else if (opt->id == OID_LLM_PROVIDER) {
-            char spec[180];
-            if (s->cfg.remote_enabled) {
-                snprintf(spec, sizeof(spec), "Remote PC  ·  %s:%d  ·  0 GB local VRAM",
-                         (s->cfg.remote_host && *s->cfg.remote_host) ? s->cfg.remote_host : "unpaired",
-                         s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
-            } else if (s->cfg.llm_provider && rosie_str_ieq(s->cfg.llm_provider, "openai")) {
-                snprintf(spec, sizeof(spec), "OpenAI-Compatible API  ·  %s",
-                         (s->cfg.llm_url && *s->cfg.llm_url) ? s->cfg.llm_url : "configure [llm] url");
-            } else {
-                snprintf(spec, sizeof(spec), "Local Engine  ·  %s  ·  ctx %d",
-                         (s->cfg.llm_model && *s->cfg.llm_model) ? s->cfg.llm_model : "auto",
-                         s->cfg.llm_n_ctx);
-            }
-            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
-
-        } else if (opt->id == OID_AG_SKILLS) {
-            char line1[200];
-            char line2[140];
-            uint32_t cnt = s->skills_store ? s->skills_store->count : 0u;
-            if (s->skill_sel_idx >= 0 && (uint32_t)s->skill_sel_idx < cnt) {
-                const RosieSkill *sk = &s->skills_store->items[s->skill_sel_idx];
-                const char *trig = (sk->n_triggers > 0 && sk->triggers[0][0]) ? sk->triggers[0] : "semantic match";
-                if (sk->description[0]) {
-                    snprintf(line1, sizeof(line1), "\"%s\"  ·  %.92s", trig, sk->description);
-                } else {
-                    snprintf(line1, sizeof(line1), "Trigger: \"%s\"  ·  %s.md", trig, sk->slug);
-                }
-                snprintf(line2, sizeof(line2), "Enter toggle (%s)  ·  Backspace delete",
-                         sk->enabled ? "On" : "Off");
-            } else {
-                snprintf(line1, sizeof(line1), "~/.config/rosie/skills  ·  Say \"Hey Rosie, save that as a skill\"");
-                snprintf(line2, sizeof(line2), "Enter open folder  ·  %u saved %s",
-                         cnt, cnt == 1u ? "skill" : "skills");
-            }
-            draw_text_smooth(s, cr, line1, opt_cx, prev_y + dir * 7.0, 0, 12, 600, 1.0,
-                             0.95, 0.98, 1.0, ea, true, ed_moving);
-            draw_text_smooth(s, cr, line2, opt_cx, prev_y - dir * 11.0, 0, 10, 500, 1.0,
-                             ac.r, ac.g, ac.b, 0.86 * ea, true, ed_moving);
-
-        } else if (opt->id == OID_TTS_ENGINE) {
-            const char *en = (s->cfg.tts_engine && *s->cfg.tts_engine) ? s->cfg.tts_engine : "supertonic3";
-            char spec[180];
-            if (rosie_str_ieq(en, "chatterbox")) {
-                snprintf(spec, sizeof(spec), "Chatterbox Multilingual  ·  ROCm GPU (auto-unloads VRAM)  ·  EN + TR + 21 langs");
-            } else if (rosie_str_ieq(en, "qwen3-tts")) {
-                snprintf(spec, sizeof(spec), "Qwen3-TTS 0.6B CustomVoice INT4  ·  Multi-speaker neural voice  ·  0 MB VRAM");
-            } else if (rosie_str_ieq(en, "supertonic3")) {
-                snprintf(spec, sizeof(spec), "Supertonic-3 ONNX  ·  EN + TR  ·  Instant ~90 ms pure-C17  ·  0 MB VRAM");
-            } else {
-                snprintf(spec, sizeof(spec), "Custom local TTS engine: %s  (%d engines detected)", en, s->tts_engine_count);
-            }
-            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
-
-        } else if (opt->id == OID_AG_VISION) {
-            char spec[180];
-            const char *vm = (s->cfg.agent_vision_model && *s->cfg.agent_vision_model)
-                ? s->cfg.agent_vision_model : "auto";
-            if (rosie_str_ieq(vm, "off")) {
-                snprintf(spec, sizeof(spec), "Off  ·  Uses Local OCR + Main Model only (0 extra VRAM)");
-            } else if (rosie_str_ieq(vm, "auto")) {
-                snprintf(spec, sizeof(spec), "Auto  ·  Best local VLM on demand  ·  %d local VLM(s) found",
-                         MAX(0, s->vlm_count - 2));
-            } else {
-                snprintf(spec, sizeof(spec), "Pinned VLM  ·  %s  (0 MB idle VRAM)", vm);
-            }
-            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
-
-        } else if (opt->id == OID_HW_TIER) {
-            int ti = current_hw_tier_idx(&s->cfg);
-            char spec[180];
-            if (ti == 3) {
-                g_mutex_lock(&s->probe_mu);
-                bool has_probe = (s->probe_status[0] != '\0');
-                char pbuf[160];
-                rosie_strlcpy(pbuf, s->probe_status, sizeof(pbuf));
-                g_mutex_unlock(&s->probe_mu);
-                if (has_probe) {
-                    rosie_strlcpy(spec, pbuf, sizeof(spec));
-                } else if (s->cfg.remote_host && *s->cfg.remote_host) {
-                    snprintf(spec, sizeof(spec), "0 GB VRAM  ·  wss://%s:%d  ·  Ctrl+V to re-pair",
-                             s->cfg.remote_host, s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
-                } else {
-                    snprintf(spec, sizeof(spec), "0 GB VRAM  ·  Press Ctrl+V with pairing link (or Network → Connect Remote)");
-                }
-            } else if (ti == 0) {
-                snprintf(spec, sizeof(spec), "~5.3 GB VRAM  ·  5.4 GB  (Q4_K_M)");
-            } else if (ti == 1) {
-                snprintf(spec, sizeof(spec), "~3.3 GB VRAM  ·  3.4 GB  (Q4_K_M)");
-            } else {
-                snprintf(spec, sizeof(spec), "0 GB VRAM  ·  3.4 GB  (CPU)");
-            }
-            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
-
         } else if (opt->id == OID_REMOVE_MODELS) {
-            char spec[128];
+            char spec[64];
             if (s->net_action_msg[0]) {
                 rosie_strlcpy(spec, s->net_action_msg, sizeof(spec));
             } else {
                 int cnt = 0;
                 uint64_t bytes = rosie_hw_models_disk_bytes(&cnt);
-                snprintf(spec, sizeof(spec), "%d cached GGUF(s)  ·  %.2f GB",
-                         cnt, (double)bytes / (1024.0 * 1024.0 * 1024.0));
+                snprintf(spec, sizeof(spec), "%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
             }
-            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 13, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
         } else if (opt->id == OID_PAIR_HOST) {
             if (!s->pair_qr_valid) settings_refresh_pair_qr(s);
@@ -3964,10 +3851,9 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             double card_x0 = opt_cx - card_sz * 0.5;
             double card_y0 = card_cy - card_sz * 0.5;
 
-            paint_soft_mist(s, cr, opt_cx, card_cy, 220.0, 184.0, 0.78 * ea);
+            paint_soft_mist(s, cr, opt_cx, card_cy, 200.0, 160.0, 0.78 * ea);
 
             if (s->pair_qr_valid && s->pair_qr.size > 0) {
-                /* Centered crisp high-contrast rounded QR card with quiet zone (zero sloppy text!) */
                 draw_rounded_rect(cr, card_x0, card_y0, card_sz, card_sz, 10.0);
                 cairo_set_source_rgba(cr, 0.98, 0.99, 1.0, 0.98 * ea);
                 cairo_fill(cr);
@@ -3994,69 +3880,30 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             }
 
         } else if (opt->id == OID_PAIR_REMOTE) {
-            char line[180];
+            char line[160] = "";
             g_mutex_lock(&s->probe_mu);
-            bool has_p = (s->probe_status[0] != '\0');
-            if (has_p) rosie_strlcpy(line, s->probe_status, sizeof(line));
+            if (s->probe_status[0]) rosie_strlcpy(line, s->probe_status, sizeof(line));
             g_mutex_unlock(&s->probe_mu);
-            if (!has_p) {
-                if (s->cfg.remote_host && *s->cfg.remote_host) {
-                    snprintf(line, sizeof(line), "Paired -> wss://%s:%d  ·  Enter to Paste, Test, or Disconnect",
-                             s->cfg.remote_host, s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
-                } else {
-                    snprintf(line, sizeof(line), "Copy pairing link on host, then press Enter on Paste & Pair (or Ctrl+V)");
-                }
+            if (line[0]) {
+                draw_text_smooth(s, cr, line, opt_cx, prev_y, 0, 12, 600, 1.0,
+                                 ac.r, ac.g, ac.b, ea, true, ed_moving);
             }
-            draw_text_smooth(s, cr, line, opt_cx, prev_y, 0, 12, 600, 1.0,
-                             has_p ? ac.r : 0.94, has_p ? ac.g : 0.97, has_p ? ac.b : 0.99, ea, true, ed_moving);
-
-        } else if (opt->id == OID_SRV_ENABLED || opt->id == OID_SRV_PORT) {
-            char ip[64] = "127.0.0.1";
-            rosie_net_local_ipv4(ip, sizeof(ip));
-            char spec[160];
-            if (s->cfg.server_enabled) {
-                snprintf(spec, sizeof(spec), "wss://%s:%d  ·  TLS 1.3  ·  Open Pair Device for QR & Link",
-                         ip, s->cfg.server_port > 0 ? s->cfg.server_port : 7878);
-            } else {
-                snprintf(spec, sizeof(spec), "Server off  ·  Enable to stream from phone or desktop");
-            }
-            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0,
-                             s->cfg.server_enabled ? ac.r : 0.88,
-                             s->cfg.server_enabled ? ac.g : 0.92,
-                             s->cfg.server_enabled ? ac.b : 0.96, ea, true, ed_moving);
-
-        } else if (opt->id == OID_REM_CODEC) {
-            const char *spec = (s->cfg.remote_codec == ROSIE_NET_CODEC_AUTO)
-                ? "Auto: LAN PCM16 (32 KB/s)  ·  WAN Opus (24 kbps)"
-                : ((s->cfg.remote_codec == ROSIE_NET_CODEC_PCM16)
-                    ? "Lossless 16 kHz PCM16  ·  32 KB/s  (0 ms codec)"
-                    : "Opus VOIP 24 kbps  ·  ~12× smaller for 5G/WAN");
-            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
-
-        } else if (opt->id == OID_KV_CACHE) {
-            int ki = find_str_idx(kKvNames, 3, s->cfg.llm_kv_cache);
-            const char *spec = (ki == 0) ? "~50 MB KV  ·  Full precision"
-                             : ((ki == 1) ? "~28 MB KV  ·  8-bit quantized"
-                                          : "~16 MB KV  ·  4-bit quantized");
-            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
         } else if (opt->id == OID_SIDE_MARGIN) {
             char rtxt[48];
-            snprintf(rtxt, sizeof(rtxt), "↔  %d px", s->cfg.side_margin_px);
-            draw_text_smooth(s, cr, rtxt, opt_cx, prev_y, 0, 14, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
+            snprintf(rtxt, sizeof(rtxt), "%d px", s->cfg.side_margin_px);
+            draw_text_smooth(s, cr, rtxt, opt_cx, prev_y, 0, 13, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
 
         } else if (opt->uses_mic_meter) {
             double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
             bool speech = (live_db >= s->cfg.audio_noise_gate_db);
-            char mline[64];
-            snprintf(mline, sizeof(mline), "%.0f dB  ·  %s", live_db, speech ? "Speech" : "Gated");
+            char mline[32];
+            snprintf(mline, sizeof(mline), "%.0f dB", live_db);
             draw_text_smooth(s, cr, mline, opt_cx, prev_y, 0, 13, 600, 1.0,
                              speech ? ac.r : 0.84, speech ? ac.g : 0.89, speech ? ac.b : 0.93,
                              ea, true, ed_moving);
-
-        } else {
-            draw_text_smooth(s, cr, opt->label, opt_cx, prev_y, 0, 14, 600, 1.0, 0.98, 0.99, 1.0, ea, true, ed_moving);
         }
+        /* All other simple choices/sliders stay whisper-clean: ONLY the morphed pill, zero floating clutter! */
     }
 }
 
@@ -4119,11 +3966,11 @@ static void settings_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) 
     gtk_snapshot_append_scaled_texture(snap, tex, GSK_SCALING_FILTER_LINEAR, &full);
     g_object_unref(tex);
 
-    /* 2. Tight Cairo surface ONLY for the floating option/preview band (expands smoothly for BlurList!). */
+    /* 2. Tight Cairo surface ONLY for the floating band (full window height when BlurList is open -> ZERO clipping!). */
     bool above = settings_places_above(s);
-    double band_h = (s->blur_list.open_spring.value > 0.01) ? 356.0 : 236.0;
-    float band_y0 = above ? fmaxf(0.0f, (float)(pill_cy - band_h)) : 0.0f;
-    float band_y1 = above ? (float)h : fminf((float)h, (float)(pill_cy + band_h));
+    bool list_open = (s->blur_list.open_spring.value > 0.01);
+    float band_y0 = list_open ? 0.0f : (above ? fmaxf(0.0f, (float)(pill_cy - 236.0)) : 0.0f);
+    float band_y1 = list_open ? (float)h : (above ? (float)h : fminf((float)h, (float)(pill_cy + 236.0)));
     graphene_rect_t band = GRAPHENE_RECT_INIT(0.0f, band_y0, (float)w, fmaxf(4.0f, band_y1 - band_y0));
     cairo_t *cr = gtk_snapshot_append_cairo(snap, &band);
     draw_settings_floating_layer(s, cr, w, h, pill_cx, pill_cy, pill_h, ep);

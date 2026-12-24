@@ -1,12 +1,11 @@
-/* Reusable Floating Depth-of-Field List Component Implementation (`src/ui_list.c`).
+/* Reusable Floating Optical-Blur List Component (`src/ui_list.c`).
  *
- * Refined Rosie open-air aesthetic:
- *   - ZERO uppercase headers, ZERO verbose instruction lines, ZERO boxy card frames
- *   - Up to 7 crisp, effortlessly readable rows visible at once (0% blur on center & inner neighbors!)
- *   - Soft optical edge blur ONLY at the far top/bottom scroll edges (`d > 2.0`)
- *   - Restrained feathered glow + gossamer horizontal highlight wash behind the focused row
- *     (never washes out text contrast!)
- *   - Always-visible pinned footer (`+ Open Folder`) separated by a whisper-thin feathered hairline
+ * Pure minimal Rosie visual language:
+ *   - Centered floating typography matching Rosie's dock & option wheel (ZERO boxes, ZERO lines, ZERO badges)
+ *   - Mathematically bounded feathered readability mist (NEVER clips at top/bottom window edges!)
+ *   - Wide, soft oval Rosie accent glow behind the focused item (never a pinched horizontal slit)
+ *   - Up to 7 crisp readable rows at once (0% blur inside viewport; soft optical blur ONLY at far edges)
+ *   - Always-visible pinned footer (`+ Open Folder`) separated by pure whitespace
  */
 #include "ui_list.h"
 
@@ -133,62 +132,6 @@ bool rosie_blur_list_tick(RosieBlurList *l, double dt) {
            fabs(l->footer_spring.value - footer_tgt) > 0.003;
 }
 
-static void draw_status_dot(cairo_t *cr, double x, double y, RosieBlurListStatus st,
-                            VoxRgb ac, double focus_w, double alpha) {
-    if (st == ROSIE_BL_NONE || alpha <= 0.01) return;
-    double r = 2.8 + 0.4 * focus_w;
-    if (st == ROSIE_BL_ACTIVE) {
-        cairo_pattern_t *g = cairo_pattern_create_radial(x, y, 0.0, x, y, r * 3.0);
-        cairo_pattern_add_color_stop_rgba(g, 0.0, ac.r, ac.g, ac.b, 0.44 * alpha);
-        cairo_pattern_add_color_stop_rgba(g, 1.0, ac.r, ac.g, ac.b, 0.0);
-        cairo_set_source(cr, g);
-        cairo_arc(cr, x, y, r * 3.0, 0.0, 2.0 * M_PI);
-        cairo_fill(cr);
-        cairo_pattern_destroy(g);
-
-        cairo_arc(cr, x, y, r, 0.0, 2.0 * M_PI);
-        cairo_set_source_rgba(cr, clamp_d(ac.r * 0.65 + 0.35, 0.0, 1.0),
-                              clamp_d(ac.g * 0.65 + 0.35, 0.0, 1.0),
-                              clamp_d(ac.b * 0.65 + 0.35, 0.0, 1.0), 0.98 * alpha);
-        cairo_fill(cr);
-    } else if (st == ROSIE_BL_READY) {
-        cairo_arc(cr, x, y, r * 0.78, 0.0, 2.0 * M_PI);
-        cairo_set_source_rgba(cr, 0.46, 0.88, 0.68, (0.48 + 0.34 * focus_w) * alpha);
-        cairo_fill(cr);
-    } else {
-        cairo_arc(cr, x, y, r * 0.76, 0.0, 2.0 * M_PI);
-        cairo_set_source_rgba(cr, 0.76, 0.80, 0.86, (0.30 + 0.22 * focus_w) * alpha);
-        cairo_set_line_width(cr, 1.15);
-        cairo_stroke(cr);
-    }
-}
-
-/* Pure soft feathered Rosie glow behind the selected row (ZERO hard stripes, ZERO redundant bars!). */
-static void draw_focus_wash(VoxDockRenderer *dock, cairo_t *cr, double cx, double y,
-                            double half_w, double row_h, VoxRgb ac, double strength) {
-    (void)cr;
-    if (strength <= 0.01) return;
-    /* Soft, calm two-layer feathered glow matching Rosie's horizontal wheel & dock aesthetic */
-    vox_dock_paint_soft_aura(dock, cr, cx, y, half_w * 0.92, row_h * 0.66, ac, 0.36 * strength);
-    vox_dock_paint_soft_aura(dock, cr, cx, y, half_w * 0.48, row_h * 0.42, ac, 0.22 * strength);
-}
-
-static void draw_feathered_divider(cairo_t *cr, double cx, double y, double half_w, double alpha) {
-    if (alpha <= 0.01) return;
-    cairo_pattern_t *pat = cairo_pattern_create_linear(cx - half_w, y, cx + half_w, y);
-    cairo_pattern_add_color_stop_rgba(pat, 0.00, 1.0, 1.0, 1.0, 0.0);
-    cairo_pattern_add_color_stop_rgba(pat, 0.20, 1.0, 1.0, 1.0, 0.12 * alpha);
-    cairo_pattern_add_color_stop_rgba(pat, 0.50, 1.0, 1.0, 1.0, 0.18 * alpha);
-    cairo_pattern_add_color_stop_rgba(pat, 0.80, 1.0, 1.0, 1.0, 0.12 * alpha);
-    cairo_pattern_add_color_stop_rgba(pat, 1.00, 1.0, 1.0, 1.0, 0.0);
-    cairo_set_source(cr, pat);
-    cairo_set_line_width(cr, 1.0);
-    cairo_move_to(cr, cx - half_w, y);
-    cairo_line_to(cr, cx + half_w, y);
-    cairo_stroke(cr);
-    cairo_pattern_destroy(pat);
-}
-
 void rosie_blur_list_draw(RosieBlurList   *l,
                           VoxDockRenderer *dock,
                           cairo_t         *cr,
@@ -210,27 +153,24 @@ void rosie_blur_list_draw(RosieBlurList   *l,
         clamp_d(cols[2].b * 0.72 + 0.28, 0.0, 1.0),
     };
 
-    const double half_w   = 216.0;
-    const double row_step = 32.0;
-    /* Show up to 7 rows cleanly without cramped clipping; keep inner 5 rows 100% razor-sharp! */
+    const double half_w   = 150.0;
+    const double row_step = 30.0;
     int vis_rows = (l->count > 7) ? 7 : ((l->count > 0) ? l->count : 1);
     double ribbon_half_h = (double)vis_rows * row_step * 0.5;
     double slide_y = (1.0 - op) * 12.0 * (-dir);
 
     bool has_footer  = (l->footer_label[0] != '\0');
     double footer_y  = pill_cy + dir * 50.0 + slide_y;
-    double div_y     = footer_y + dir * 16.0;
     double ribbon_cy = has_footer
-        ? (div_y + dir * (16.0 + ribbon_half_h))
+        ? (footer_y + dir * (28.0 + ribbon_half_h))
         : (pill_cy + dir * (52.0 + ribbon_half_h) + slide_y);
 
-    /* Keep list comfortably inside the 440px overlay with breathing margin at top/bottom */
+    /* Guarantee generous feather headroom above the top row so mist NEVER clips at y = 0! */
     if (above) {
-        double top_y = ribbon_cy - ribbon_half_h;
-        if (top_y < 22.0) ribbon_cy += (22.0 - top_y);
+        double top_row_y = ribbon_cy - ribbon_half_h;
+        if (top_row_y < 68.0) ribbon_cy += (68.0 - top_row_y);
     }
 
-    /* Save exact layout for pointer click hit-testing */
     l->last_cx        = opt_cx;
     l->last_ribbon_cy = ribbon_cy;
     l->last_row_step  = row_step;
@@ -238,29 +178,28 @@ void rosie_blur_list_draw(RosieBlurList   *l,
     l->last_half_w    = half_w;
     l->last_above     = above;
 
-    /* 1. Soft feathered readability mist generously framing all visible rows over any wallpaper */
-    double span_top = ribbon_cy + dir * (ribbon_half_h + 16.0);
-    double span_bot = has_footer ? (footer_y - dir * 14.0) : (ribbon_cy - dir * (ribbon_half_h + 16.0));
+    /* 1. Soft feathered readability mist — strictly clamped inside [8, pill_cy+40] so it NEVER clips! */
+    double span_top = ribbon_cy + dir * (ribbon_half_h + 10.0);
+    double span_bot = has_footer ? (footer_y - dir * 10.0) : (ribbon_cy - dir * (ribbon_half_h + 10.0));
     double mist_cy  = (span_top + span_bot) * 0.5;
-    double mist_ry  = fabs(span_top - span_bot) * 0.66 + 48.0;
-    vox_dock_paint_soft_mist(dock, cr, opt_cx, mist_cy, half_w + 104.0, mist_ry, 1.0 * ea);
+    double want_ry  = fabs(span_top - span_bot) * 0.58 + 44.0;
+    double max_ry   = above ? fmax(24.0, mist_cy - 6.0) : want_ry;
+    double mist_ry  = fmin(want_ry, max_ry);
+    vox_dock_paint_soft_mist(dock, cr, opt_cx, mist_cy, half_w + 130.0, mist_ry, 0.92 * ea);
 
     bool moving = fabs(l->scroll_spring.velocity) > 0.02 ||
                   fabs(l->open_spring.velocity) > 0.02 ||
                   fabs(l->footer_spring.velocity) > 0.02;
-    double open_blur = clamp_d((1.0 - op) * 0.65, 0.0, 1.0);
+    double open_blur = clamp_d((1.0 - op) * 0.55, 0.0, 1.0);
     double fk = clamp_d(l->footer_spring.value, 0.0, 1.0);
 
-    /* 2. Scrolling rows — center & inner neighbors are 100% CRISP; soft blur ONLY at outer edges! */
+    /* 2. Centered floating rows (0% blur inside viewport; soft optical blur ONLY at far edges!) */
     double cur = l->scroll_spring.value;
     if (l->count == 0) {
-        vox_dock_draw_text_dof(dock, cr, "None yet", opt_cx, ribbon_cy, 0,
+        vox_dock_draw_text_dof(dock, cr, "Empty", opt_cx, ribbon_cy, 0,
                                12, 500, 1.0, open_blur,
-                               0.78, 0.83, 0.88, 0.64 * ea, true, moving);
+                               0.78, 0.83, 0.88, 0.60 * ea, true, moving);
     } else {
-        /* When list fits (<= 7 items), anchor scroll visually around its natural center so
-         * every row stays neatly packed without awkward half-empty space!
-         */
         double view_center = (l->count <= 7) ? ((double)(l->count - 1) * 0.5) : cur;
 
         for (int i = 0; i < l->count; i++) {
@@ -270,72 +209,60 @@ void rosie_blur_list_draw(RosieBlurList   *l,
 
             double sel_d   = fabs((double)i - cur);
             double ry      = ribbon_cy + pos_rel * row_step;
+            double focus_w = exp(-sel_d * sel_d * 3.2) * (1.0 - fk);
 
-            /* Focus weight tracks the actually selected row smoothly */
-            double focus_w = exp(-sel_d * sel_d * 3.4) * (1.0 - fk);
-
-            /* Optical blur STRICTLY at the far top/bottom edges (`pos_d > 2.15`)!
-             * Every readable item inside the main viewport stays 100% razor-sharp (blur_mix = 0.0)!
-             */
-            double edge_blur = (l->count > 7) ? clamp_d((pos_d - 2.15) / 1.35, 0.0, 0.82) : 0.0;
-            double edge_fade = (l->count > 7) ? clamp_d(1.0 - clamp_d((pos_d - 2.35) / 1.15, 0.0, 1.0), 0.0, 1.0) : 1.0;
+            /* Soft optical blur ONLY at the outer scroll edges (d > 2.2) when list scrolls */
+            double edge_blur = (l->count > 7) ? clamp_d((pos_d - 2.20) / 1.30, 0.0, 0.80) : 0.0;
+            double edge_fade = (l->count > 7) ? clamp_d(1.0 - clamp_d((pos_d - 2.40) / 1.10, 0.0, 1.0), 0.0, 1.0) : 1.0;
             double blur_mix  = clamp_d(fmax(edge_blur, open_blur), 0.0, 1.0);
 
-            /* High legibility across all rows: focused = 1.00, others = 0.80..0.90 */
-            double sc   = 0.96 + 0.04 * focus_w;
-            double fade = (0.76 + 0.24 * focus_w) * edge_fade * (1.0 - 0.14 * fk) * ea;
+            double sc   = 0.94 + 0.08 * focus_w;
+            double fade = (0.68 + 0.32 * focus_w) * edge_fade * (1.0 - 0.16 * fk) * ea;
 
-            if (focus_w > 0.04) {
-                draw_focus_wash(dock, cr, opt_cx, ry, half_w, row_step - 2.0, ac, focus_w * ea);
+            /* Soft wide oval Rosie aura (3.2:1 aspect, matching settings.c's wheel glow — ZERO slit!) */
+            if (focus_w > 0.08) {
+                vox_dock_paint_soft_aura(dock, cr, opt_cx, ry, 108.0, 32.0, ac, 0.58 * focus_w * ea);
             }
 
             const RosieBlurListItem *it = &l->items[i];
-            double left_x  = opt_cx - half_w + 20.0;
-            double title_x = left_x + 15.0;
-            double right_x = opt_cx + half_w - 14.0;
-
-            draw_status_dot(cr, left_x, ry, it->status, ac, focus_w, fade);
-
-            /* Pure crisp white on selected row, clean legible silver-white on others */
-            double tr = 0.88 + 0.12 * focus_w;
-            double tg = 0.91 + 0.09 * focus_w;
-            double tb = 0.95 + 0.05 * focus_w;
-            if (it->status == ROSIE_BL_MUTED) {
-                tr *= 0.82; tg *= 0.84; tb *= 0.88;
-            }
-            vox_dock_draw_text_dof(dock, cr, it->title, title_x, ry, -1,
-                                   13, focus_w > 0.5 ? 600 : 500, sc, blur_mix,
-                                   tr, tg, tb, fade, true, moving);
-
+            char row_txt[96];
             if (it->badge[0]) {
-                double br = it->is_active ? ac.r : (0.72 + 0.16 * focus_w);
-                double bg = it->is_active ? ac.g : (0.78 + 0.14 * focus_w);
-                double bb = it->is_active ? ac.b : (0.85 + 0.10 * focus_w);
-                vox_dock_draw_text_dof(dock, cr, it->badge, right_x, ry, +1,
-                                       10, 500, 1.0, blur_mix,
-                                       br, bg, bb, fade * (0.74 + 0.24 * focus_w), true, moving);
+                snprintf(row_txt, sizeof(row_txt), "%s  ·  %s", it->title, it->badge);
+            } else {
+                rosie_strlcpy(row_txt, it->title, sizeof(row_txt));
             }
+
+            /* Active applied item gets a gentle accent tint; focused item shines crisp white */
+            double tr = it->is_active ? (ac.r + (0.99 - ac.r) * focus_w * 0.45) : (0.86 + 0.14 * focus_w);
+            double tg = it->is_active ? (ac.g + (0.99 - ac.g) * focus_w * 0.45) : (0.90 + 0.10 * focus_w);
+            double tb = it->is_active ? (ac.b + (1.00 - ac.b) * focus_w * 0.45) : (0.94 + 0.06 * focus_w);
+            if (it->status == ROSIE_BL_MUTED && !it->is_active) {
+                tr *= 0.80; tg *= 0.82; tb *= 0.86;
+            }
+
+            vox_dock_draw_text_dof(dock, cr, row_txt, opt_cx, ry, 0,
+                                   13, focus_w > 0.45 ? 600 : 500, sc, blur_mix,
+                                   tr, tg, tb, fade, true, moving);
         }
     }
 
-    /* 3. Always-visible pinned footer separated by a whisper-thin feathered hairline */
+    /* 3. Always-visible pinned footer separated by pure whitespace (ZERO line!) */
     if (has_footer) {
-        draw_feathered_divider(cr, opt_cx, div_y, half_w * 0.90, ea);
-        if (fk > 0.04) {
-            draw_focus_wash(dock, cr, opt_cx, footer_y, half_w * 0.88, 28.0, ac, fk * ea);
+        if (fk > 0.08) {
+            vox_dock_paint_soft_aura(dock, cr, opt_cx, footer_y, 92.0, 26.0, ac, 0.56 * fk * ea);
         }
-        double fr = 0.76 + (ac.r - 0.76) * (0.30 + 0.70 * fk);
-        double fg = 0.82 + (ac.g - 0.82) * (0.30 + 0.70 * fk);
-        double fb = 0.88 + (ac.b - 0.88) * (0.30 + 0.70 * fk);
+        double fr = 0.72 + (ac.r - 0.72) * (0.25 + 0.75 * fk);
+        double fg = 0.78 + (ac.g - 0.78) * (0.25 + 0.75 * fk);
+        double fb = 0.85 + (ac.b - 0.85) * (0.25 + 0.75 * fk);
         vox_dock_draw_text_dof(dock, cr, l->footer_label, opt_cx, footer_y, 0,
-                               11, fk > 0.5 ? 600 : 500, 0.98 + 0.03 * fk, open_blur,
-                               fr, fg, fb, (0.72 + 0.28 * fk) * ea, true, moving);
+                               11, fk > 0.45 ? 600 : 500, 0.96 + 0.06 * fk, open_blur,
+                               fr, fg, fb, (0.62 + 0.38 * fk) * ea, true, moving);
     }
 }
 
 int rosie_blur_list_hit_test(const RosieBlurList *l, double x, double y) {
     if (!l || !l->active || l->open_spring.value < 0.3) return -1;
-    if (fabs(x - l->last_cx) > l->last_half_w + 24.0) return -1;
+    if (fabs(x - l->last_cx) > l->last_half_w + 30.0) return -1;
 
     if (l->footer_label[0] && fabs(y - l->last_footer_y) <= 16.0) {
         return l->count;
