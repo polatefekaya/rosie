@@ -1067,6 +1067,21 @@ static void *agent_skill_author_main(RosieAgent *a) {
     return NULL;
 }
 
+/* Detect simple single-clause goals (e.g. "Click Export Report", "Open youtube.com") so we can
+ * skip the Step-0 checklist LLM call and jump straight into Step 1 (~0.5-0.8s faster!). */
+static bool goal_is_single_clause(const char *goal) {
+    if (!goal || !*goal) return false;
+    size_t len = strlen(goal);
+    if (len > 72u) return false;
+    char low[80];
+    for (size_t i = 0u; i < len; i++) low[i] = (char)tolower((unsigned char)goal[i]);
+    low[len] = '\0';
+    if (strchr(low, ',') || strchr(low, ';') || strchr(low, '\n') || strstr(low, "->")) return false;
+    if (strstr(low, " then ") || strstr(low, " and ") || strstr(low, " after ") ||
+        strstr(low, " first ") || strstr(low, " next ")) return false;
+    return true;
+}
+
 static void *agent_worker_main(void *arg) {
     RosieAgent *a = (RosieAgent *)arg;
     if (a->job_kind == 1 || a->job_kind == 2) {
@@ -1104,8 +1119,14 @@ static void *agent_worker_main(void *arg) {
         }
     }
 
-    /* Step 0: Fast 1-shot Goal-to-Checklist Decomposition so 4B never forgets which substep it's on! */
-    if (a->host.decide_next && !atomic_load(&a->stop_req)) {
+    /* Step 0: Fast 1-shot Goal-to-Checklist Decomposition (skipped on simple 1-clause goals!) */
+    if (!a->active_skill_playbook[0] && goal_is_single_clause(a->snap.goal)) {
+        pthread_mutex_lock(&a->mu);
+        rosie_strlcpy(a->plan_steps[0], a->snap.goal, sizeof(a->plan_steps[0]));
+        a->n_plan_steps = 1u;
+        a->plan_idx     = 0u;
+        pthread_mutex_unlock(&a->mu);
+    } else if (a->host.decide_next && !atomic_load(&a->stop_req)) {
         pthread_mutex_lock(&a->mu);
         a->snap.phase = ROSIE_APHASE_PLANNING;
         if (!a->active_skill_playbook[0]) {

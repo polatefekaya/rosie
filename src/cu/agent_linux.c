@@ -52,6 +52,7 @@ struct RosieLinuxAgent {
     uint8_t                    *last_rgb;
     int32_t                     last_w;
     int32_t                     last_h;
+    int64_t                     last_rgb_us;
     uint8_t                    *prev_rgb;
     int32_t                     prev_w;
     int32_t                     prev_h;
@@ -538,9 +539,10 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
                             }
                         }
                         free(la->last_rgb);
-                        la->last_rgb = rgb;
-                        la->last_w = roi.width;
-                        la->last_h = roi.height;
+                        la->last_rgb    = rgb;
+                        la->last_w      = roi.width;
+                        la->last_h      = roi.height;
+                        la->last_rgb_us = rosie_time_monotonic_us();
                         got_frame = true;
                     }
                     rosie_cu_roi_clear(&roi);
@@ -570,9 +572,10 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
             }
             if (changed_tiles_out) *changed_tiles_out = diff_cnt;
             free(la->last_rgb);
-            la->last_rgb = rgb;
-            la->last_w = w;
-            la->last_h = h;
+            la->last_rgb    = rgb;
+            la->last_w      = w;
+            la->last_h      = h;
+            la->last_rgb_us = rosie_time_monotonic_us();
         }
     }
 
@@ -644,14 +647,18 @@ static void mask_rgb_rect_dark(uint8_t *rgb, int32_t W, int32_t H, RosieCuRect r
 static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !visual_query || !*visual_query || !x_out || !y_out) return false;
-    /* Refresh RGB frame cleanly right before visual grounding so we never ground on a stale frame! */
-    uint8_t *fresh_rgb = NULL;
-    int32_t fw = 0, fh = 0;
-    if (capture_rgb_via_grim(&fresh_rgb, &fw, &fh)) {
-        free(la->last_rgb);
-        la->last_rgb = fresh_rgb;
-        la->last_w = fw;
-        la->last_h = fh;
+    /* Reuse fresh (< 300ms) Wayland Retina frame directly to avoid redundant grim fork (~200ms saved!) */
+    int64_t frame_age_us = rosie_time_monotonic_us() - la->last_rgb_us;
+    if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0 || frame_age_us > 300000) {
+        uint8_t *fresh_rgb = NULL;
+        int32_t fw = 0, fh = 0;
+        if (capture_rgb_via_grim(&fresh_rgb, &fw, &fh)) {
+            free(la->last_rgb);
+            la->last_rgb    = fresh_rgb;
+            la->last_w      = fw;
+            la->last_h      = fh;
+            la->last_rgb_us = rosie_time_monotonic_us();
+        }
     }
     if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0) return false;
 

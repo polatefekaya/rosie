@@ -375,6 +375,7 @@ static void try_load_draft_locked(const RosieConfig *cfg, const char *draft_path
     dc.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
     dc.type_k          = g_loaded_kv_type;
     dc.type_v          = g_loaded_kv_type;
+    dc.swa_full        = true;
     dc.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
     dc.ctx_other       = g_ctx; /* Share target model's KV cache (0 MB extra KV VRAM, 0 draft prefill!) */
     if (cfg && cfg->llm_threads > 0) {
@@ -503,6 +504,7 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
     cparams.n_ubatch        = want_audio ? 1024 : 512;
     cparams.type_k          = want_kv;
     cparams.type_v          = want_kv;
+    cparams.swa_full        = true; /* Full-size SWA cells -> exact KV prefix reuse up to n_ctx! */
     cparams.flash_attn_type = env_flag_enabled("ROSIE_FLASH_ATTN", true)
         ? LLAMA_FLASH_ATTN_TYPE_ENABLED
         : LLAMA_FLASH_ATTN_TYPE_AUTO;
@@ -956,7 +958,7 @@ static int32_t eval_cached_prefix_locked(
     if (cached_reused_out) *cached_reused_out = 0;
     bool allow_cache = env_flag_enabled("ROSIE_PREFIX_CACHE", true);
     size_t common = 0;
-    if (allow_cache && g_last_was_audio == is_audio && g_last_max_pos < 448) {
+    if (allow_cache && g_last_was_audio == is_audio && g_last_max_pos < g_loaded_n_ctx - 32) {
         while (common < g_cached_len && common < (size_t)actual && g_cached_tokens[common] == tokens[common]) {
             common++;
         }
