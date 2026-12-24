@@ -2999,6 +2999,16 @@ static bool test_core_milestone13_5_hybrid_agent(void) {
     ASSERT_EQ_INT(snap.vision_hits, 1);
     ASSERT_STR_EQ(snap.status_line, "All verified!");
 
+    /* Verify malformed TYPE JSON ("arg2":"submit":true) never overwrites arg1 with "submit"! */
+    RosieAgentAction a_mal;
+    ASSERT_TRUE(rosie_agent_parse_action(
+        "{\"thought\":\"search\",\"action\":\"TYPE\",\"id\":0,\"arg\":\"lo-fi music\",\"arg2\":\"submit\":true}",
+        &a_mal));
+    ASSERT_EQ_INT(a_mal.kind, ROSIE_AG_TYPE);
+    ASSERT_STR_EQ(a_mal.arg1, "lo-fi music");
+    ASSERT_STR_EQ(a_mal.arg2, "");
+    ASSERT_TRUE(a_mal.submit);
+
     rosie_agent_free(ag);
     return true;
 }

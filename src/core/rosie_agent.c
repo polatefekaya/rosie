@@ -43,6 +43,7 @@ static const char *const k_agent_sys_prompt =
     "RULE 2 (URLS): ALWAYS use OPEN_URL \"https://...\" to open websites/tabs — NEVER use SHELL \"firefox ...\".\n"
     "RULE 3 (CLICK BEFORE TYPE): On webpages/apps, call FIND_CLICK \"<desc>\" first to focus an input box, then TYPE with \"submit\":true!\n"
     "RULE 4 (TERMINALS & CLIs): Use READ_SCREEN to read terminal/CLI output (e.g. resume lists, errors, stages), REMEMBER to save facts, and WATCH to wait until a spinning CLI/build settles!\n"
+    "RULE 5 (SHORTCUTS FIRST): Prefer deterministic keyboard shortcuts (KEY \"Ctrl+T\", KEY \"Ctrl+L\", KEY \"Ctrl+W\", KEY \"Escape\") or OPEN_URL over visual clicks whenever a standard shortcut exists.\n"
     "Available OS channels:\n"
     "  1. DONE \"<concise summary>\"              (ONLY when all substeps are finished!)\n"
     "  2. WORKSPACE \"<1..10|next|prev>\"         (switch desktop workspace directly via compositor)\n"
@@ -64,7 +65,7 @@ static const char *const k_agent_sys_prompt =
     " 18. NOTIFY \"<short update>\"               (send a non-blocking progress update to HUD + OS)\n"
     " 19. ASK \"<short question>\"                (ONLY if CURRENT_SUBSTEP explicitly asks the user)\n"
     "Output ONLY ONE compact JSON object (thought <= 12 words, then action):\n"
-    "  {\"thought\":\"short check\",\"action\":\"DONE|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|READ_SCREEN|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|SCROLL_UNTIL|HOVER_PROBE|REMEMBER|WATCH|SCHEDULE|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"arg2\":\"...\",\"submit\":false}\n";
+    "  {\"thought\":\"short check\",\"action\":\"DONE|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|READ_SCREEN|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|SCROLL_UNTIL|HOVER_PROBE|REMEMBER|WATCH|SCHEDULE|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
 
 struct RosieAgent {
     RosieAgentHost     host;
@@ -421,6 +422,12 @@ bool rosie_agent_parse_action(const char *raw, RosieAgentAction *out) {
             (void)extract_json_str(brace, "arg2", out->arg2, sizeof(out->arg2));
             if (strstr(brace, "\"submit\":true") || strstr(brace, "\"submit\": true")) {
                 out->submit = true;
+            }
+            /* Guard against 4B mashing `"arg2":"submit":true` on TYPE actions! */
+            if (out->kind == ROSIE_AG_TYPE && out->arg1[0] &&
+                (rosie_str_ieq(out->arg2, "submit") || rosie_str_ieq(out->arg2, "true") ||
+                 rosie_str_ieq(out->arg2, "false"))) {
+                out->arg2[0] = '\0';
             }
             if (out->kind == ROSIE_AG_WORKSPACE && !out->arg1[0] && out->a11y_id > 0u) {
                 snprintf(out->arg1, sizeof(out->arg1), "%u", out->a11y_id);
@@ -1467,9 +1474,10 @@ static void *agent_worker_main(void *arg) {
             case ROSIE_AG_FIND_CLICK: {
                 chan = "Vision";
                 snprintf(step_desc, sizeof(step_desc), "Visual click \"%.78s\"", act.arg1);
+                /* Do NOT mirror literal query text on screen during capture (avoids self-OCR!). */
                 pthread_mutex_lock(&a->mu);
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
-                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                rosie_strlcpy(a->snap.status_line, "Locating UI target...", sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
 
@@ -1484,7 +1492,10 @@ static void *agent_worker_main(void *arg) {
 
             case ROSIE_AG_TYPE: {
                 chan = act.a11y_id > 0u ? "A11y" : "Key";
-                const char *txt = act.arg2[0] ? act.arg2 : act.arg1;
+                const char *txt = act.arg1[0] ? act.arg1 : act.arg2;
+                if (act.arg2[0] && act.arg1[0] && isdigit((unsigned char)act.arg1[0]) && atoi(act.arg1) > 0) {
+                    txt = act.arg2;
+                }
                 snprintf(step_desc, sizeof(step_desc), "Type \"%.74s\"%s", txt, act.submit ? " + Enter" : "");
                 if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
                     const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];

@@ -556,6 +556,65 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
 
 static void ensure_ocr_init(RosieLinuxAgent *la);
 
+/* Compute Rosie's own floating HUD overlay bounding box on `(W, H)` so Rosie NEVER reads
+ * or clicks her own HUD pill text ("Visual click ...", "Thinking ...") in OCR or Vision! */
+static RosieCuRect compute_self_hud_rect(int32_t W, int32_t H, const VoxConfig *cfg) {
+    int32_t bw = 760;
+    int32_t bh = 190;
+    if (bw > W) bw = W;
+    if (bh > H) bh = H;
+    int32_t edge = (cfg && cfg->edge_margin_px > 0) ? cfg->edge_margin_px : 26;
+    int32_t side = (cfg && cfg->side_margin_px > 0) ? cfg->side_margin_px : 28;
+    int32_t x = (W - bw) / 2;
+    int32_t y = H - bh;
+    if (cfg) {
+        switch (cfg->position) {
+            case ROSIE_POS_TOP_CENTER:    x = (W - bw) / 2; y = 0; break;
+            case ROSIE_POS_TOP_LEFT:      x = side;         y = 0; break;
+            case ROSIE_POS_TOP_RIGHT:     x = W - bw - side; y = 0; break;
+            case ROSIE_POS_BOTTOM_LEFT:   x = side;         y = H - bh; break;
+            case ROSIE_POS_BOTTOM_RIGHT:  x = W - bw - side; y = H - bh; break;
+            case ROSIE_POS_CENTER:        x = (W - bw) / 2; y = (H - bh) / 2; break;
+            case ROSIE_POS_BOTTOM_CENTER:
+            default:                      x = (W - bw) / 2; y = H - bh - (edge > 26 ? edge - 26 : 0); break;
+        }
+    }
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x + bw > W) bw = W - x;
+    if (y + bh > H) bh = H - y;
+    return (RosieCuRect){ x, y, bw, bh };
+}
+
+static void filter_scene_exclude_rect(RosieSceneGraph *sc, RosieCuRect excl) {
+    if (!sc || excl.w <= 0 || excl.h <= 0) return;
+    uint32_t kept = 0u;
+    for (uint32_t i = 0; i < sc->n_nodes; i++) {
+        const RosieCuRect *r = &sc->nodes[i].rect;
+        int32_t cx = r->x + r->w / 2;
+        int32_t cy = r->y + r->h / 2;
+        bool inside = (cx >= excl.x && cx <= excl.x + excl.w &&
+                       cy >= excl.y && cy <= excl.y + excl.h);
+        if (!inside) {
+            if (kept != i) sc->nodes[kept] = sc->nodes[i];
+            kept++;
+        }
+    }
+    sc->n_nodes = kept;
+}
+
+static void mask_rgb_rect_dark(uint8_t *rgb, int32_t W, int32_t H, RosieCuRect r) {
+    if (!rgb || W <= 0 || H <= 0 || r.w <= 0 || r.h <= 0) return;
+    int32_t x0 = r.x < 0 ? 0 : r.x;
+    int32_t y0 = r.y < 0 ? 0 : r.y;
+    int32_t x1 = (r.x + r.w > W) ? W : (r.x + r.w);
+    int32_t y1 = (r.y + r.h > H) ? H : (r.y + r.h);
+    for (int32_t y = y0; y < y1; y++) {
+        uint8_t *row = rgb + ((size_t)y * (size_t)W + (size_t)x0) * 3u;
+        memset(row, 18, (size_t)(x1 - x0) * 3u);
+    }
+}
+
 static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !visual_query || !*visual_query || !x_out || !y_out) return false;
@@ -575,7 +634,19 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
     pthread_mutex_lock(&la->cfg_mu);
     bool use_ocr  = la->cfg.agent_ocr_enabled;
     bool use_spec = la->cfg.agent_vision_specialist;
+    RosieCuRect self_hud = compute_self_hud_rect(la->last_w, la->last_h, &la->cfg);
     pthread_mutex_unlock(&la->cfg_mu);
+
+    /* Mask Rosie's own floating HUD overlay out of a clean scratch copy so neither PP-OCRv4
+     * nor Gemma 4 nor UI-Venus-1.5-8B can EVER read or click Rosie's own pill! */
+    size_t frame_bytes = (size_t)la->last_w * (size_t)la->last_h * 3u;
+    uint8_t *clean_rgb = (uint8_t *)malloc(frame_bytes);
+    const uint8_t *vis_rgb = la->last_rgb;
+    if (clean_rgb) {
+        memcpy(clean_rgb, la->last_rgb, frame_bytes);
+        mask_rgb_rect_dark(clean_rgb, la->last_w, la->last_h, self_hud);
+        vis_rgb = clean_rgb;
+    }
 
     RosieSceneGraph ground_scene = la->last_scene;
     uint32_t ocr_n = 0u;
@@ -583,8 +654,9 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         ensure_ocr_init(la);
         if (la->ocr && la->ocr_be && la->ocr_be->extract_roi) {
             RosieCuRect full_roi = { 0, 0, la->last_w, la->last_h };
-            ocr_n = la->ocr_be->extract_roi(la->ocr, la->last_rgb, la->last_w, la->last_h,
+            ocr_n = la->ocr_be->extract_roi(la->ocr, vis_rgb, la->last_w, la->last_h,
                                             la->last_w * 3, full_roi, &ground_scene);
+            filter_scene_exclude_rect(&ground_scene, self_hud);
         }
     }
 
@@ -608,7 +680,7 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         size_t n_match = rosie_cu_ground_rank_scene(&ground_scene, visual_query, ranked, 4u);
         if (n_match > 0u || !has_spec) {
             gr = rosie_cu_ground_run(
-                &gemma_single, &cfg_copy, la->last_rgb, la->last_w, la->last_h, &ground_scene, visual_query
+                &gemma_single, &cfg_copy, vis_rgb, la->last_w, la->last_h, &ground_scene, visual_query
             );
             fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [gemma4+ocr=%u match=%zu %dx%d] -> ok=%d abs=%d pos=(%.0f,%.0f) mode=%s calls=%u\n",
                     visual_query, ocr_n, n_match, la->last_w, la->last_h, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0,
@@ -618,6 +690,7 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
                 (gr.mode == ROSIE_GROUND_MODE_OCR_SOM || !has_spec)) {
                 *x_out = (int32_t)(gr.px + 0.5f);
                 *y_out = (int32_t)(gr.py + 0.5f);
+                free(clean_rgb);
                 return true;
             }
         }
@@ -627,16 +700,18 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
      * (auto-unloaded back to 0 MB VRAM the instant the mission ends!). */
     if (has_spec) {
         char smode[32] = "";
-        if (rosie_vision_specialist_ground(la->specialist, la->last_rgb, la->last_w, la->last_h,
+        if (rosie_vision_specialist_ground(la->specialist, vis_rgb, la->last_w, la->last_h,
                                            visual_query, x_out, y_out, smode, sizeof(smode))) {
             fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [specialist %dx%d] -> ok=1 pos=(%d,%d) mode=%s\n",
                     visual_query, la->last_w, la->last_h, *x_out, *y_out, smode);
             fflush(stderr);
+            free(clean_rgb);
             return true;
         }
     }
 
     /* Last resort fallback if specialist failed to start but Gemma 4 had a visual box */
+    free(clean_rgb);
     if (gr.ok && !gr.target_absent) {
         *x_out = (int32_t)(gr.px + 0.5f);
         *y_out = (int32_t)(gr.py + 0.5f);
@@ -908,8 +983,13 @@ static uint32_t lx_ocr_scene(void *ctx, RosieSceneGraph *scene_io) {
     ensure_ocr_init(la);
     if (!la->ocr || !la->ocr_be || !la->ocr_be->extract_roi) return 0u;
     RosieCuRect full = { 0, 0, la->last_w, la->last_h };
-    return la->ocr_be->extract_roi(la->ocr, la->last_rgb, la->last_w, la->last_h,
-                                   la->last_w * 3, full, scene_io);
+    uint32_t n = la->ocr_be->extract_roi(la->ocr, la->last_rgb, la->last_w, la->last_h,
+                                         la->last_w * 3, full, scene_io);
+    pthread_mutex_lock(&la->cfg_mu);
+    RosieCuRect self_hud = compute_self_hud_rect(la->last_w, la->last_h, &la->cfg);
+    pthread_mutex_unlock(&la->cfg_mu);
+    filter_scene_exclude_rect(scene_io, self_hud);
+    return n;
 }
 
 static bool lx_watch_until_calm(void *ctx, uint32_t max_secs, RosieWatchCalmResult *res_out,
