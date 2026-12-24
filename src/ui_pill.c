@@ -175,7 +175,7 @@ void vox_dock_apply_edge_margin(
     }
 }
 
-void vox_dock_snapshot_glow(
+void vox_dock_snapshot_glow_palette(
     VoxDockRenderer *r,
     GtkSnapshot     *snap,
     int              surf_w,
@@ -185,17 +185,14 @@ void vox_dock_snapshot_glow(
     double           pill_w,
     double           pill_h,
     const VoxConfig *cfg,
-    const VoxTheme  *theme,
-    const char      *active_lang,
+    const VoxRgb     pal[3],
     double           enter_progress,
     double           voice_level,
     double           anim_time
 ) {
-    if (!r || !r->glow_rgba || !snap || !cfg || !theme) return;
+    if (!r || !r->glow_rgba || !snap || !cfg || !pal) return;
     if (surf_w <= 4 || surf_h <= 4 || enter_progress <= 0.005) return;
 
-    VoxRgb pal[3];
-    vox_render_resolve_palette_for_lang(cfg, theme, active_lang, pal);
     RosieGlowParams gp = {
         .surf_w         = (double)surf_w,
         .surf_h         = (double)surf_h,
@@ -230,6 +227,29 @@ void vox_dock_snapshot_glow(
     graphene_rect_t full = GRAPHENE_RECT_INIT(0.0f, 0.0f, (float)surf_w, (float)surf_h);
     gtk_snapshot_append_scaled_texture(snap, tex, GSK_SCALING_FILTER_LINEAR, &full);
     g_object_unref(tex);
+}
+
+void vox_dock_snapshot_glow(
+    VoxDockRenderer *r,
+    GtkSnapshot     *snap,
+    int              surf_w,
+    int              surf_h,
+    double           pill_cx,
+    double           pill_cy,
+    double           pill_w,
+    double           pill_h,
+    const VoxConfig *cfg,
+    const VoxTheme  *theme,
+    const char      *active_lang,
+    double           enter_progress,
+    double           voice_level,
+    double           anim_time
+) {
+    if (!cfg || !theme) return;
+    VoxRgb pal[3];
+    vox_render_resolve_palette_for_lang(cfg, theme, active_lang, pal);
+    vox_dock_snapshot_glow_palette(r, snap, surf_w, surf_h, pill_cx, pill_cy, pill_w, pill_h,
+                                   cfg, pal, enter_progress, voice_level, anim_time);
 }
 
 /* Verbatim `settings.c` 4-stop readability mist (<= 0.66 alpha -> Hyprland blurs ONLY the pill!). */

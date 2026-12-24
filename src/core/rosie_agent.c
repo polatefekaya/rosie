@@ -853,6 +853,12 @@ static void *agent_worker_main(void *arg) {
 
     /* Step 0: Fast 1-shot Goal-to-Checklist Decomposition so 4B never forgets which substep it's on! */
     if (a->host.decide_next && !atomic_load(&a->stop_req)) {
+        pthread_mutex_lock(&a->mu);
+        a->snap.phase = ROSIE_APHASE_PLANNING;
+        rosie_strlcpy(a->snap.status_line, "Planning steps", sizeof(a->snap.status_line));
+        agent_emit_snapshot_locked(a);
+        pthread_mutex_unlock(&a->mu);
+
         char plan_prompt[640];
         snprintf(plan_prompt, sizeof(plan_prompt), "USER GOAL: %.480s", a->snap.goal);
         char plan_raw[768] = "";
@@ -973,6 +979,7 @@ static void *agent_worker_main(void *arg) {
             char prompt_buf[4096];
             build_step_prompt(a, win_list, clip_buf, scene, prompt_buf, sizeof(prompt_buf));
             rosie_strlcpy(a->snap.channel, "Gemma 4", sizeof(a->snap.channel));
+            a->snap.phase = ROSIE_APHASE_THINKING;
             rosie_strlcpy(a->snap.status_line, "Thinking", sizeof(a->snap.status_line));
             agent_emit_snapshot_locked(a);
             pthread_mutex_unlock(&a->mu);
@@ -1180,8 +1187,9 @@ static void *agent_worker_main(void *arg) {
                                   "Already backstepped twice — ask the user or try a completely different channel.",
                                   sizeof(a->recovery_hint));
                 }
-                snprintf(step_desc, sizeof(step_desc), "Backstep: %.100s", why);
+                snprintf(step_desc, sizeof(step_desc), "Trying another way");
                 agent_push_trail_locked(a, cur_step, chan, step_desc, "rolled-back", true);
+                a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
@@ -1214,6 +1222,7 @@ static void *agent_worker_main(void *arg) {
                 pthread_mutex_lock(&a->mu);
                 agent_push_trail_locked(a, cur_step, "Done", msg, "done", true);
                 a->snap.state = ROSIE_AGENT_DONE;
+                a->snap.phase = ROSIE_APHASE_DONE;
                 rosie_strlcpy(a->snap.channel, "Done", sizeof(a->snap.channel));
                 rosie_strlcpy(a->snap.status_line, msg, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
@@ -1333,8 +1342,9 @@ static void *agent_worker_main(void *arg) {
                 uint32_t secs = act.watch_secs > 0u ? act.watch_secs : 8u;
                 pthread_mutex_lock(&a->mu);
                 a->snap.state = ROSIE_AGENT_WATCHING;
+                a->snap.phase = ROSIE_APHASE_WATCHING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
-                rosie_strlcpy(a->snap.status_line, "Waiting for updates", sizeof(a->snap.status_line));
+                rosie_strlcpy(a->snap.status_line, "Waiting for a reply", sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
 
@@ -1406,8 +1416,9 @@ static void *agent_worker_main(void *arg) {
                 chan = "Vision";
                 const char *q = act.arg1[0] ? act.arg1 : (a->snap.goal[0] ? a->snap.goal : "Describe what is currently shown on screen.");
                 pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_LOOKING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
-                rosie_strlcpy(a->snap.status_line, "Looking at screen", sizeof(a->snap.status_line));
+                rosie_strlcpy(a->snap.status_line, "Looking at the screen", sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
 
@@ -1593,31 +1604,65 @@ static void *agent_worker_main(void *arg) {
 
             case ROSIE_AG_WORKSPACE:
                 chan = "WM";
-                snprintf(step_desc, sizeof(step_desc), "Workspace \"%.64s\"", act.arg1);
+                if (rosie_str_ieq(act.arg1, "next"))      rosie_strlcpy(step_desc, "Next workspace", sizeof(step_desc));
+                else if (rosie_str_ieq(act.arg1, "prev")) rosie_strlcpy(step_desc, "Previous workspace", sizeof(step_desc));
+                else snprintf(step_desc, sizeof(step_desc), "Switching to workspace %.24s", act.arg1);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
                 ok = a->host.switch_workspace && a->host.switch_workspace(a->host_ctx, act.arg1);
                 if (ok) { a->snap.wm_hits++; mutates_ui = true; }
                 break;
 
             case ROSIE_AG_FOCUS_WIN:
                 chan = "WM";
-                snprintf(step_desc, sizeof(step_desc), "Focus \"%.105s\"", act.arg1);
+                snprintf(step_desc, sizeof(step_desc), "Switching to %.64s", act.arg1);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
                 ok = a->host.focus_window && a->host.focus_window(a->host_ctx, act.arg1);
                 if (ok) { a->snap.wm_hits++; mutates_ui = true; }
                 break;
 
             case ROSIE_AG_OPEN_APP:
                 chan = "WM";
-                snprintf(step_desc, sizeof(step_desc), "Launch \"%.105s\"", act.arg1);
+                snprintf(step_desc, sizeof(step_desc), "Opening %.64s", act.arg1);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
                 ok = a->host.open_app && a->host.open_app(a->host_ctx, act.arg1);
                 if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 500u); }
                 break;
 
-            case ROSIE_AG_OPEN_URL:
+            case ROSIE_AG_OPEN_URL: {
                 chan = "URL";
-                snprintf(step_desc, sizeof(step_desc), "Open %.96s", act.arg1);
+                const char *host_p = act.arg1;
+                if (strncmp(host_p, "https://", 8) == 0) host_p += 8;
+                else if (strncmp(host_p, "http://", 7) == 0) host_p += 7;
+                if (strncmp(host_p, "www.", 4) == 0) host_p += 4;
+                char clean_u[64];
+                size_t ul = 0;
+                while (host_p[ul] && host_p[ul] != '/' && host_p[ul] != '?' && ul + 1 < sizeof(clean_u)) {
+                    clean_u[ul] = host_p[ul];
+                    ul++;
+                }
+                clean_u[ul] = '\0';
+                snprintf(step_desc, sizeof(step_desc), "Opening %.56s", clean_u[0] ? clean_u : act.arg1);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
                 ok = a->host.open_url && a->host.open_url(a->host_ctx, act.arg1);
                 if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 2200u); }
                 break;
+            }
 
             case ROSIE_AG_SHELL: {
                 chan = "Shell";
@@ -1651,21 +1696,33 @@ static void *agent_worker_main(void *arg) {
                     const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
                     int32_t cx = n->rect.x + n->rect.w / 2;
                     int32_t cy = n->rect.y + n->rect.h / 2;
-                    snprintf(step_desc, sizeof(step_desc), "Click [%u] \"%.70s\"", act.a11y_id, n->label);
+                    snprintf(step_desc, sizeof(step_desc), "Clicking %.64s", n->label[0] ? n->label : "button");
                     ok = a->host.input->click(cx, cy, 1, false);
-                    if (ok) { a->snap.a11y_hits++; mutates_ui = true; }
+                    if (ok) {
+                        pthread_mutex_lock(&a->mu);
+                        a->snap.a11y_hits++;
+                        a->snap.phase = ROSIE_APHASE_ACTING;
+                        a->snap.last_click_x = cx;
+                        a->snap.last_click_y = cy;
+                        a->snap.click_seq++;
+                        rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        mutates_ui = true;
+                    }
                 } else {
-                    snprintf(step_desc, sizeof(step_desc), "Invalid A11y [%u]", act.a11y_id);
+                    snprintf(step_desc, sizeof(step_desc), "Could not find element");
                 }
                 break;
 
             case ROSIE_AG_FIND_CLICK: {
                 chan = "Vision";
-                snprintf(step_desc, sizeof(step_desc), "Visual click \"%.78s\"", act.arg1);
+                snprintf(step_desc, sizeof(step_desc), "Clicking %.64s", act.arg1);
                 /* Do NOT mirror literal query text on screen during capture (avoids self-OCR!). */
                 pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_LOOKING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
-                rosie_strlcpy(a->snap.status_line, "Locating UI target...", sizeof(a->snap.status_line));
+                rosie_strlcpy(a->snap.status_line, "Looking on screen", sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
 
@@ -1673,7 +1730,18 @@ static void *agent_worker_main(void *arg) {
                 if (a->host.visual_ground && a->host.visual_ground(a->host_ctx, act.arg1, &vx, &vy) &&
                     vx >= 0 && vy >= 0 && a->host.input && a->host.input->click) {
                     ok = a->host.input->click(vx, vy, 1, false);
-                    if (ok) { a->snap.vision_hits++; mutates_ui = true; }
+                    if (ok) {
+                        pthread_mutex_lock(&a->mu);
+                        a->snap.vision_hits++;
+                        a->snap.phase = ROSIE_APHASE_ACTING;
+                        a->snap.last_click_x = vx;
+                        a->snap.last_click_y = vy;
+                        a->snap.click_seq++;
+                        rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        mutates_ui = true;
+                    }
                 }
                 break;
             }
@@ -1698,12 +1766,18 @@ static void *agent_worker_main(void *arg) {
                         sizeof(a->recovery_hint)
                     );
                     agent_push_trail_locked(a, cur_step, "Guard", "Already sent", "skipped", true);
-                    rosie_strlcpy(a->snap.status_line, "Waiting for response", sizeof(a->snap.status_line));
+                    rosie_strlcpy(a->snap.status_line, "Waiting for a reply", sizeof(a->snap.status_line));
                     agent_emit_snapshot_locked(a);
                     pthread_mutex_unlock(&a->mu);
                     continue;
                 }
-                snprintf(step_desc, sizeof(step_desc), "Typing %.80s", txt);
+                if (strlen(txt) > 36u) rosie_strlcpy(step_desc, "Typing your message", sizeof(step_desc));
+                else                   snprintf(step_desc, sizeof(step_desc), "Typing %.36s", txt);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
                 if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
                     const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
                     a->host.input->click(n->rect.x + n->rect.w / 2, n->rect.y + n->rect.h / 2, 1, false);

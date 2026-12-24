@@ -49,6 +49,20 @@ typedef enum {
     ROSIE_AGENT_FAILED
 } RosieAgentState;
 
+/* Fine-grained visual phase for living Wild Rose mascot choreography (platform-agnostic). */
+typedef enum {
+    ROSIE_APHASE_IDLE = 0,
+    ROSIE_APHASE_PLANNING,
+    ROSIE_APHASE_THINKING,
+    ROSIE_APHASE_LOOKING,
+    ROSIE_APHASE_ACTING,
+    ROSIE_APHASE_WATCHING,
+    ROSIE_APHASE_ASKING,
+    ROSIE_APHASE_DONE,
+    ROSIE_APHASE_STOPPED,
+    ROSIE_APHASE_FAILED
+} RosieAgentPhase;
+
 typedef enum {
     ROSIE_AG_NONE = 0,
     ROSIE_AG_WORKSPACE,     /* switch OS workspace: "1".."10" | "next" | "prev" */
@@ -103,6 +117,7 @@ typedef struct {
 /* Immutable UI snapshot copied safely from the worker thread to the 144 Hz HUD. */
 typedef struct {
     RosieAgentState     state;
+    RosieAgentPhase     phase;
     uint32_t            step;
     uint32_t            max_steps;
     char                goal[512];
@@ -111,6 +126,9 @@ typedef struct {
     char                status_line[220];   /* current action / thought / summary */
     char                prompt_text[220];   /* ASK question or Tier-2 confirm description */
     char                last_notice[200];   /* latest NOTIFY / update message */
+    int32_t             last_click_x;       /* screen X of latest OS click (for subtle ripple) */
+    int32_t             last_click_y;       /* screen Y of latest OS click */
+    uint32_t            click_seq;          /* increments on every OS click */
     uint32_t            trail_count;
     RosieAgentTrailItem trail[ROSIE_AGENT_TRAIL_CAP];
     uint32_t            a11y_hits;

@@ -1,14 +1,17 @@
-/* Unified Rosie Live Agent HUD — Pill-Less Wild Rose Mascot + Optical Blur Step Stream.
+/* Unified Rosie Live Agent HUD — Ambitious 5-Pillar Pill-Less Wild Rose Experience.
  *
- * Visual language (matches Rosie's main pill-less Wild Rose HUD & Quick Settings 1:1):
- *  - ZERO pill box during live execution (`AGENT_UI_FOLLOW`): the animated 144 Hz Wild Rose
- *    mascot floats freely over the subtle 3-color Vulkan ambient bezel glow and morphs
- *    continuously across every agent state (spinning bloom while working, gentle breathing
- *    while watching, attentive gold bloom when asking/confirming, pause bars, sage checkmark).
- *  - Clean, simple, human-readable steps floating above the mascot with soft optical
- *    depth-of-field blur (`vox_dock_draw_text_dof`) as completed steps recede upward —
- *    zero coded brackets, hashes, arrows, dots, or special symbols.
- *  - Minimal frosted interactive bar appears ONLY when user clicks/types (`CONFIRM`/`HUB`/`INPUT`).
+ * Designed as one cohesive, living surface matching Rosie's main Wild Rose HUD & Quick Settings:
+ *   1. Liquid Cross-Dissolve Step Stream: incoming steps glide up & sharpen from optical DoF blur
+ *      while outgoing steps lift & dissolve softly above (zero snapping, up to 3 balanced lines).
+ *   2. Pure Human Micro-Copy: zero brackets, hashes, arrows, dots, or coded symbols anywhere.
+ *   3. Playful Soul v2 Choreography + Live TTS Speaking Sync: every agent phase (planning,
+ *      looking, acting, watching, speaking, asking, done) drives distinct Wild Rose body language;
+ *      while Supertonic-3 speaks aloud, all 5 petals dance gently in speech cadence and auto-hide
+ *      pauses until the final syllable finishes.
+ *   4. Smooth Mood-Tinted 3-Color Vulkan Bezel Glow: spring-blends between your active theme
+ *      (working), Voice-Edit Gold (asking/confirming), and Sage Mint (done exhale) at 144 Hz.
+ *   5. Weightless Tactile Click Ripple: a dedicated 100% click-through 0.42s expanding rose ring
+ *      pulses cleanly at the exact desktop coordinate whenever Rosie clicks (0.00% idle CPU).
  */
 #include "agent_hud.h"
 
@@ -30,11 +33,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define AGENT_PILL_INPUT_W  520.0
+#define AGENT_PILL_INPUT_W 520.0
+#define RIPPLE_SIZE_PX     120
+#define RIPPLE_DURATION_S  0.42
 
 typedef enum {
     AGENT_UI_HIDDEN = 0,
-    AGENT_UI_FOLLOW,   /* pill-less click-through Wild Rose mascot + blurred human step stream */
+    AGENT_UI_FOLLOW,   /* pill-less click-through Wild Rose mascot + liquid blurred step stream */
     AGENT_UI_CONFIRM,  /* Tier-2 Confirm controls: Approve / Deny / Stop */
     AGENT_UI_HUB,      /* Control strip: Steer / Pause / Stop */
     AGENT_UI_INPUT     /* Inline text entry for ASK reply, Steer, or Launch goal */
@@ -54,17 +59,39 @@ G_DEFINE_TYPE(AgentGlowCanvas, agent_glow_canvas, GTK_TYPE_WIDGET)
 struct VoxAgentHud {
     GtkApplication    *app;
     RosieLinuxAgent   *agent;
+    RosieTts          *tts;          /* borrowed pointer for live speaking sync (NULL-safe) */
     const VoxConfig   *cfg;
     VoxTheme           theme;
     VoxDockRenderer   *dock_r;
     RosieDockState     dock;
     RosieDockLayout    last_layout;
 
-    /* Living 144 Hz Wild Rose Mascot rig & step-glide spring */
+    /* Living 144 Hz Wild Rose Mascot rig + smooth mood & cross-dissolve springs */
     RosieMascotEngine  mascot;
     RosieMascotPose    mascot_pose;
-    RosieSpring        step_slide;
+    RosieSpring        text_xfade;   /* 0..1 liquid cross-dissolve between outgoing & incoming text */
+    RosieSpring        mood_gold;    /* 0..1 smooth glow shift to Voice-Edit Gold on ASK/CONFIRM */
+    RosieSpring        mood_sage;    /* 0..1 smooth glow exhale to Sage Mint on DONE */
+    double             watch_blink_t;
+
+    /* Dual-generation wrapped text lines for zero-snap liquid cross-dissolve */
+    char               cur_text[220];
+    char               cur_lines[3][76];
+    int                cur_n_lines;
+    char               out_lines[3][76];
+    int                out_n_lines;
+
     uint32_t           prev_trail_count;
+    RosieAgentPhase    prev_phase;
+    bool               was_speaking;
+
+    /* Dedicated weightless click-through tactile ripple overlay (0% idle CPU!) */
+    GtkWidget         *ripple_win;
+    GtkWidget         *ripple_area;
+    guint              ripple_tick_id;
+    int64_t            ripple_start_us;
+    double             ripple_t;
+    uint32_t           last_click_seq;
 
     GtkWidget         *win;
     GtkWidget         *overlay;
@@ -113,7 +140,6 @@ static void clean_human_text(const char *raw, char *out, size_t cap, size_t max_
     out[0] = '\0';
     if (!raw || !*raw) return;
 
-    /* Skip common technical prefixes like "Starting: " or "Backstep: " cleanly */
     const char *p = raw;
     if (g_ascii_strncasecmp(p, "Starting: ", 10) == 0) p += 10;
     else if (g_ascii_strncasecmp(p, "Backstep: ", 10) == 0) p += 10;
@@ -131,20 +157,18 @@ static void clean_human_text(const char *raw, char *out, size_t cap, size_t max_
         if (c == ')') { if (paren_depth > 0) paren_depth--; p++; continue; }
         if (bracket_depth > 0 || paren_depth > 0) { p++; continue; }
 
-        /* Skip multi-byte decorative symbols (middle dots, checkmarks, warning glyphs, arrows) */
         if (c >= 0xE2 && c <= 0xEF) {
             const char *next = g_utf8_find_next_char(p, NULL);
             p = next ? next : (p + 1);
             if (!prev_space && w + 1 < cap) { out[w++] = ' '; prev_space = true; }
             continue;
         }
-        if (c == 0xC2 && (unsigned char)p[1] == 0xB7) { /* UTF-8 '·' */
+        if (c == 0xC2 && (unsigned char)p[1] == 0xB7) {
             p += 2;
             if (!prev_space && w + 1 < cap) { out[w++] = ' '; prev_space = true; }
             continue;
         }
 
-        /* Replace coded punctuation with spaces; keep letters, digits, basic prose punctuation */
         if (c == '_' || c == '|' || c == '#' || c == '"' || c == '\'' ||
             c == '<' || c == '>' || c == '{' || c == '}' || c == '~' ||
             c == '`' || c == '\\' || c == '*' || c == '=' || c == '+') {
@@ -168,7 +192,6 @@ static void clean_human_text(const char *raw, char *out, size_t cap, size_t max_
             continue;
         }
 
-        /* Copy valid UTF-8 character verbatim (preserves Turkish/Unicode letters!) */
         if (c >= 0x80) {
             const char *next = g_utf8_find_next_char(p, NULL);
             size_t clen = next ? (size_t)(next - p) : 1u;
@@ -215,15 +238,12 @@ static int wrap_human_lines(const char *text, char lines_out[3][76]) {
             break;
         }
 
-        /* Find last space <= max_line so words never break mid-word */
         size_t cut = max_line;
         while (cut > 20 && p[cut] != ' ') cut--;
         if (p[cut] != ' ') cut = max_line;
-        /* Ensure we don't split a multi-byte UTF-8 sequence */
         while (cut > 0 && ((unsigned char)p[cut] & 0xC0) == 0x80) cut--;
 
         if (n == 2) {
-            /* Final line: trim cleanly if more text remains */
             size_t copy = cut < 71 ? cut : 71;
             memcpy(lines_out[n], p, copy);
             lines_out[n][copy] = '\0';
@@ -242,6 +262,126 @@ static int wrap_human_lines(const char *text, char lines_out[3][76]) {
     }
     return n;
 }
+
+/* Resolve the human-facing primary text for the current snapshot & cross-dissolve if changed. */
+static void hud_sync_primary_text(VoxAgentHud *h) {
+    char next_clean[220] = "";
+    if (h->ui_mode == AGENT_UI_INPUT && h->input_is_launch) {
+        rosie_strlcpy(next_clean, "What should Rosie do", sizeof(next_clean));
+    } else if (h->snap.goal[0]) {
+        const char *raw = h->snap.prompt_text[0] ? h->snap.prompt_text : h->snap.status_line;
+        clean_human_text(raw, next_clean, sizeof(next_clean), 200);
+        if (!next_clean[0]) {
+            if (h->snap.state == ROSIE_AGENT_DONE)          rosie_strlcpy(next_clean, "All done", sizeof(next_clean));
+            else if (h->snap.state == ROSIE_AGENT_WATCHING) rosie_strlcpy(next_clean, "Waiting for a reply", sizeof(next_clean));
+            else if (h->snap.state == ROSIE_AGENT_PAUSED)   rosie_strlcpy(next_clean, "Paused", sizeof(next_clean));
+            else if (h->snap.state == ROSIE_AGENT_STOPPED)  rosie_strlcpy(next_clean, "Stopped", sizeof(next_clean));
+            else                                            rosie_strlcpy(next_clean, "Working", sizeof(next_clean));
+        }
+    }
+
+    if (strcmp(next_clean, h->cur_text) != 0) {
+        if (h->cur_n_lines > 0 && h->cur_text[0]) {
+            h->out_n_lines = h->cur_n_lines;
+            for (int i = 0; i < h->cur_n_lines && i < 3; i++) {
+                rosie_strlcpy(h->out_lines[i], h->cur_lines[i], sizeof(h->out_lines[i]));
+            }
+        } else {
+            h->out_n_lines = 0;
+        }
+        rosie_strlcpy(h->cur_text, next_clean, sizeof(h->cur_text));
+        h->cur_n_lines = wrap_human_lines(h->cur_text, h->cur_lines);
+        rosie_spring_reset(&h->text_xfade, 0.0);
+    }
+}
+
+/* ---------- Pillar 5: Weightless Tactile Click Ripple Overlay ---------- */
+
+static void on_draw_ripple(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer ud) {
+    (void)area;
+    VoxAgentHud *hud = (VoxAgentHud *)ud;
+    if (!hud || hud->ripple_t < 0.0 || hud->ripple_t >= 1.0) return;
+
+    double t = CLAMP(hud->ripple_t, 0.0, 1.0);
+    double ease = 1.0 - pow(1.0 - t, 3.0); /* silky ease-out cubic */
+    double cx = (double)w * 0.5;
+    double cy = (double)h * 0.5;
+
+    VoxRgb cols[3];
+    vox_render_resolve_palette(hud->cfg, &hud->theme, cols);
+
+    /* Expanding ultra-thin translucent Wild Rose ring */
+    double r = 7.0 + 38.0 * ease;
+    double ring_a = (1.0 - t) * (1.0 - 0.35 * t) * 0.86;
+    cairo_set_source_rgba(cr, cols[2].r, cols[2].g, cols[2].b, ring_a * 0.22);
+    cairo_set_line_width(cr, 6.0 * (1.0 - 0.5 * t));
+    cairo_arc(cr, cx, cy, r, 0.0, 2.0 * G_PI);
+    cairo_stroke(cr);
+
+    cairo_set_source_rgba(cr, cols[2].r * 0.6 + 0.4, cols[2].g * 0.6 + 0.4, cols[2].b * 0.6 + 0.4, ring_a);
+    cairo_set_line_width(cr, 2.0 - 1.1 * t);
+    cairo_arc(cr, cx, cy, r, 0.0, 2.0 * G_PI);
+    cairo_stroke(cr);
+
+    /* Tiny vanishing center droplet in the first 0.18s */
+    if (t < 0.45) {
+        double dt = 1.0 - (t / 0.45);
+        double dr = 4.5 * dt;
+        cairo_set_source_rgba(cr, cols[0].r * 0.5 + 0.5, cols[0].g * 0.5 + 0.5, cols[0].b * 0.5 + 0.5, dt * 0.82);
+        cairo_arc(cr, cx, cy, dr, 0.0, 2.0 * G_PI);
+        cairo_fill(cr);
+    }
+}
+
+static gboolean on_ripple_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) {
+    (void)w; (void)clk;
+    VoxAgentHud *h = (VoxAgentHud *)ud;
+    if (!h || !h->ripple_win) return G_SOURCE_REMOVE;
+
+    int64_t now = g_get_monotonic_time();
+    double elapsed_s = (double)(now - h->ripple_start_us) / 1000000.0;
+    h->ripple_t = elapsed_s / RIPPLE_DURATION_S;
+
+    if (h->ripple_t >= 1.0) {
+        h->ripple_t = 1.0;
+        h->ripple_tick_id = 0;
+        gtk_widget_set_visible(h->ripple_win, FALSE);
+        return G_SOURCE_REMOVE;
+    }
+    gtk_widget_queue_draw(h->ripple_area);
+    return G_SOURCE_CONTINUE;
+}
+
+static void hud_trigger_click_ripple(VoxAgentHud *h, int32_t x, int32_t y) {
+    if (!h || !h->ripple_win || x <= 0 || y <= 0) return;
+
+    int mx = x - (RIPPLE_SIZE_PX / 2);
+    int my = y - (RIPPLE_SIZE_PX / 2);
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
+    gtk_layer_set_margin(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_LEFT, mx);
+    gtk_layer_set_margin(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_TOP,  my);
+
+    h->ripple_start_us = g_get_monotonic_time();
+    h->ripple_t = 0.0;
+    gtk_widget_set_visible(h->ripple_win, TRUE);
+    gtk_window_present(GTK_WINDOW(h->ripple_win));
+
+    /* Guarantee 100% click-through empty Wayland input region every show */
+    GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(h->ripple_win));
+    if (surf) {
+        cairo_region_t *empty = cairo_region_create();
+        gdk_surface_set_input_region(surf, empty);
+        cairo_region_destroy(empty);
+    }
+
+    if (h->ripple_tick_id == 0) {
+        h->ripple_tick_id = gtk_widget_add_tick_callback(h->ripple_win, on_ripple_tick, h, NULL);
+    }
+    gtk_widget_queue_draw(h->ripple_area);
+}
+
+/* ---------- Rail & Input Helpers ---------- */
 
 static int hud_rail_items(const VoxAgentHud *h, const char *labels_out[4]) {
     if (h->ui_mode == AGENT_UI_CONFIRM) {
@@ -292,7 +432,6 @@ static void hud_sync_input_mode(VoxAgentHud *h) {
         }
     }
 
-    /* Pill-less by default during live agent execution: show pill_box ONLY when interactive! */
     bool text_mode = (h->ui_mode == AGENT_UI_INPUT);
     gtk_widget_set_visible(h->pill_box,    interactive);
     gtk_widget_set_visible(h->pill_area,   interactive && !text_mode);
@@ -343,6 +482,7 @@ static void hud_show(VoxAgentHud *h) {
     } else {
         h->dock.pill_kick.velocity += 22.0;
     }
+    hud_sync_primary_text(h);
     hud_sync_input_mode(h);
     hud_ensure_ticking(h);
 }
@@ -399,7 +539,34 @@ static void hud_activate_rail_item(VoxAgentHud *h, int idx) {
     }
 }
 
-/* ---------- 144 Hz Vulkan GPU Glow + Pill-Less Wild Rose Mascot + Blurred Step Stream ---------- */
+/* ---------- 144 Hz Mood-Tinted Vulkan Glow + Wild Rose Mascot + Liquid Blurred Stream ---------- */
+
+static VoxRgb lerp_rgb(VoxRgb a, VoxRgb b, double t) {
+    t = CLAMP(t, 0.0, 1.0);
+    return (VoxRgb){
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t
+    };
+}
+
+static void hud_resolve_mood_palette(const VoxAgentHud *h, VoxRgb out[3]) {
+    vox_render_resolve_palette(h->cfg, &h->theme, out);
+
+    static const VoxRgb kGold[3] = {
+        { 0.91, 0.64, 0.24 }, { 0.95, 0.76, 0.35 }, { 1.00, 0.88, 0.54 }
+    };
+    static const VoxRgb kSage[3] = {
+        { 0.29, 0.72, 0.48 }, { 0.42, 0.84, 0.60 }, { 0.64, 0.94, 0.77 }
+    };
+
+    double g = CLAMP(h->mood_gold.value, 0.0, 1.0);
+    double s = CLAMP(h->mood_sage.value, 0.0, 1.0);
+    for (int i = 0; i < 3; i++) {
+        if (g > 0.005) out[i] = lerp_rgb(out[i], kGold[i], g);
+        if (s > 0.005) out[i] = lerp_rgb(out[i], kSage[i], s);
+    }
+}
 
 static void agent_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     AgentGlowCanvas *self = (AgentGlowCanvas *)widget;
@@ -414,6 +581,7 @@ static void agent_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     if (ep < 0.01) return;
 
     bool interactive = mode_is_interactive(h->ui_mode);
+    bool speaking = (h->tts && rosie_tts_is_speaking(h->tts));
     bool above = vox_dock_places_above(h->cfg ? h->cfg->position : VOX_POS_BOTTOM_CENTER);
     double dir = above ? -1.0 : 1.0;
     double margin = h->cfg ? (double)h->cfg->edge_margin_px : 18.0;
@@ -422,33 +590,38 @@ static void agent_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     double cx = (double)sw * 0.5;
     double anchor_cy = above ? ((double)sh - margin - 28.0 + slide)
                              : (margin + 28.0 - slide);
-    double glow_w = interactive ? fmax(260.0, h->dock.pill_w_spring.value) : 220.0;
+    double glow_w = interactive ? fmax(260.0, h->dock.pill_w_spring.value) : 230.0;
 
     double pulse = 0.22;
-    if (h->snap.state == ROSIE_AGENT_RUNNING) {
-        pulse = 0.34 + 0.16 * (0.5 + 0.5 * sin(h->dock.anim_time * 3.8));
+    if (speaking) {
+        pulse = 0.36 + 0.24 * (0.5 + 0.5 * sin(h->dock.anim_time * 9.5))
+                     * (0.65 + 0.35 * sin(h->dock.anim_time * 3.1));
+    } else if (h->snap.state == ROSIE_AGENT_RUNNING) {
+        pulse = 0.30 + 0.14 * (0.5 + 0.5 * sin(h->dock.anim_time * 3.6));
     } else if (h->snap.state == ROSIE_AGENT_WATCHING) {
-        pulse = 0.24 + 0.10 * (0.5 + 0.5 * sin(h->dock.anim_time * 2.1));
+        pulse = 0.20 + 0.08 * (0.5 + 0.5 * sin(h->dock.anim_time * 1.6));
     } else if (h->snap.state == ROSIE_AGENT_CONFIRMING || h->snap.state == ROSIE_AGENT_ASKING) {
-        pulse = 0.42 + 0.16 * (0.5 + 0.5 * sin(h->dock.anim_time * 4.4));
+        pulse = 0.40 + 0.14 * (0.5 + 0.5 * sin(h->dock.anim_time * 4.2));
+    } else if (h->snap.state == ROSIE_AGENT_DONE) {
+        pulse = 0.28 + 0.08 * (0.5 + 0.5 * sin(h->dock.anim_time * 2.2));
     }
 
-    vox_dock_snapshot_glow(
+    VoxRgb mood_pal[3];
+    hud_resolve_mood_palette(h, mood_pal);
+
+    vox_dock_snapshot_glow_palette(
         h->dock_r, snap, sw, sh, cx, anchor_cy, glow_w, 46.0,
-        h->cfg, &h->theme, NULL, ep, pulse, h->dock.anim_time
+        h->cfg, mood_pal, ep, pulse, h->dock.anim_time
     );
 
     graphene_rect_t bounds = GRAPHENE_RECT_INIT(0.0f, 0.0f, (float)sw, (float)sh);
     cairo_t *cr = gtk_snapshot_append_cairo(snap, &bounds);
     if (!cr) return;
 
-    VoxRgb cols[3];
-    vox_render_resolve_palette(h->cfg, &h->theme, cols);
-
-    /* Resolve Wild Rose mascot ink accent (matches main pill-less HUD in src/hud.c!) */
+    /* Wild Rose mascot ink accent (respects Theme / Wild Rose / Chalk Ink cleanly!) */
     VoxMascotColorMode cm = h->cfg ? h->cfg->debug_mascot_color : VOX_MASCOT_COLOR_THEME;
     bool use_accent = (cm != VOX_MASCOT_COLOR_INK);
-    VoxRgb theme_acc = cols[0];
+    VoxRgb theme_acc = mood_pal[0];
     double lum = 0.2126 * theme_acc.r + 0.7152 * theme_acc.g + 0.0722 * theme_acc.b;
     if (lum < 0.36) {
         double lift = (0.36 - lum) * 0.45;
@@ -458,125 +631,114 @@ static void agent_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     }
     const VoxRgb *acc_ptr = (cm == VOX_MASCOT_COLOR_THEME) ? &theme_acc : NULL;
 
-    /* Position the living Wild Rose mascot:
-     *  - Follow mode (pill-less): floats right at the bezel edge (`anchor_cy`)!
-     *  - Interactive mode (Confirm / Hub / Input): floats gracefully above the compact control strip.
-     */
     double mascot_cy = interactive ? (anchor_cy + dir * 64.0) : anchor_cy;
     double mascot_r  = (interactive ? 22.0 : 27.0) * (0.76 + 0.24 * ep);
 
-    /* Subtle dark contrast halo + living Wild Rose Mascot */
+    /* Subtle dark halo + living 144 Hz Wild Rose Mascot */
     vox_dock_paint_soft_mist(h->dock_r, cr, cx, mascot_cy, 120.0, 44.0, 0.42 * ep);
     vox_render_mascot_rose(cr, cx, mascot_cy, mascot_r, &h->mascot_pose, acc_ptr, use_accent);
 
-    /* Floating clean human steps with smooth upward optical depth-of-field blur! */
-    double slide_t = CLAMP(h->step_slide.value, 0.0, 1.0);
-    bool moving = fabs(h->step_slide.velocity) > 0.02 || fabs(1.0 - slide_t) > 0.004;
-    double lift_px = (1.0 - slide_t) * 14.0;
+    /* Pillar 1: Liquid Cross-Dissolve Step Stream (incoming sharpens, outgoing lifts & blurs!) */
+    double xt = CLAMP(h->text_xfade.value, 0.0, 1.0);
+    bool xmoving = fabs(h->text_xfade.velocity) > 0.015 || fabs(1.0 - xt) > 0.004;
 
-    double cur_y  = mascot_cy + dir * (50.0 - lift_px * 0.5);
-    double prev1_y = cur_y + dir * (28.0 + lift_px * 0.5);
+    int n_main = h->cur_n_lines > 0 ? h->cur_n_lines : 1;
+    const double line_h = 21.0;
+    double extra_h = (double)(n_main - 1) * line_h;
+    double base_y = mascot_cy + dir * 50.0;
+    double top_line_y = above ? (base_y - extra_h) : base_y;
+    double p1_y = base_y + dir * (28.0 + extra_h);
+    double p2_y = p1_y + dir * 24.0;
 
-    /* Soft atmospheric readability mist behind floating text (ZERO boxes or borders!) */
-    vox_dock_paint_soft_mist(h->dock_r, cr, cx, cur_y + dir * 18.0, 360.0, 66.0, 0.58 * ep);
+    /* Continuous atmospheric readability mist behind floating text (ZERO boxes or borders!) */
+    vox_dock_paint_soft_mist(
+        h->dock_r, cr, cx, top_line_y + extra_h * 0.5 + dir * 10.0,
+        (n_main > 1) ? 420.0 : 350.0,
+        (n_main > 1) ? (68.0 + extra_h * 0.65) : 64.0,
+        0.58 * ep
+    );
 
+    /* A) Outgoing primary lines smoothly lifting & dissolving into optical blur */
+    if (xmoving && h->out_n_lines > 0 && xt < 0.96) {
+        double out_a = pow(1.0 - xt, 1.35) * 0.68 * ep;
+        double out_blur = CLAMP(xt * 0.72, 0.0, 1.0);
+        double out_shift = dir * (22.0 * xt);
+        double out_extra = (double)(h->out_n_lines - 1) * line_h;
+        double out_top = above ? (base_y - out_extra) : base_y;
+        int out_pt = (h->out_n_lines > 1) ? 12 : 13;
+        for (int li = 0; li < h->out_n_lines; li++) {
+            vox_dock_draw_text_dof(
+                h->dock_r, cr, h->out_lines[li], cx, out_top + (double)li * line_h + out_shift, 0,
+                out_pt, PANGO_WEIGHT_SEMIBOLD, 1.0 - 0.05 * xt, out_blur,
+                0.92, 0.94, 0.98, out_a, true, true
+            );
+        }
+    }
+
+    /* B) Incoming primary lines gliding smoothly into razor-sharp focus */
+    double pr = 0.98, pg = 0.99, pb = 1.0;
+    if (h->snap.state == ROSIE_AGENT_CONFIRMING) { pr = 1.00; pg = 0.88; pb = 0.54; }
+    else if (h->snap.state == ROSIE_AGENT_DONE)  { pr = 0.68; pg = 0.96; pb = 0.78; }
+    else if (h->snap.state == ROSIE_AGENT_FAILED){ pr = 1.00; pg = 0.58; pb = 0.62; }
+
+    double in_a     = pow(xt, 0.80) * 0.98 * ep;
+    double in_blur  = CLAMP((1.0 - xt) * 0.44, 0.0, 1.0);
+    double in_shift = -dir * (12.0 * (1.0 - xt));
+    double in_scale = 0.95 + 0.05 * xt;
+    int main_pt     = (n_main > 1) ? 12 : 13;
+
+    for (int li = 0; li < h->cur_n_lines; li++) {
+        vox_dock_draw_text_dof(
+            h->dock_r, cr, h->cur_lines[li], cx, top_line_y + (double)li * line_h + in_shift, 0,
+            main_pt, PANGO_WEIGHT_SEMIBOLD, in_scale, in_blur,
+            pr, pg, pb, in_a, true, xmoving
+        );
+    }
+
+    /* C) Gently blurred whisper hint OR previous completed steps receding upward */
     if (h->ui_mode == AGENT_UI_INPUT && h->input_is_launch) {
         vox_dock_draw_text_dof(
-            h->dock_r, cr, "What should Rosie do", cx, cur_y, 0,
-            13, PANGO_WEIGHT_SEMIBOLD, 1.0, 0.0, 0.98, 0.99, 1.0, 0.96 * ep, true, false
-        );
-        vox_dock_draw_text_dof(
-            h->dock_r, cr, "Or say Hey Rosie anytime", cx, prev1_y, 0,
+            h->dock_r, cr, "Or say Hey Rosie anytime", cx, p1_y, 0,
             10, PANGO_WEIGHT_NORMAL, 0.96, 0.28, 0.86, 0.89, 0.94, 0.56 * ep, true, false
         );
-    } else if (h->snap.goal[0]) {
-        /* 1) Primary crisp human text wrapped cleanly up to 3 lines (ZERO symbols, ZERO clipping!) */
-        char main_clean[220] = "";
-        const char *raw_primary = h->snap.prompt_text[0] ? h->snap.prompt_text : h->snap.status_line;
-        clean_human_text(raw_primary, main_clean, sizeof(main_clean), 200);
-        if (!main_clean[0]) {
-            if (h->snap.state == ROSIE_AGENT_DONE)          rosie_strlcpy(main_clean, "All done", sizeof(main_clean));
-            else if (h->snap.state == ROSIE_AGENT_WATCHING) rosie_strlcpy(main_clean, "Waiting for updates", sizeof(main_clean));
-            else if (h->snap.state == ROSIE_AGENT_PAUSED)   rosie_strlcpy(main_clean, "Paused", sizeof(main_clean));
-            else if (h->snap.state == ROSIE_AGENT_STOPPED)  rosie_strlcpy(main_clean, "Stopped", sizeof(main_clean));
-            else                                            rosie_strlcpy(main_clean, "Working", sizeof(main_clean));
-        }
+    } else if (h->snap.state == ROSIE_AGENT_CONFIRMING) {
+        vox_dock_draw_text_dof(
+            h->dock_r, cr, "Say approve or deny", cx, p1_y, 0,
+            10, PANGO_WEIGHT_MEDIUM, 0.96, 0.16, mood_pal[2].r, mood_pal[2].g, mood_pal[2].b, 0.78 * ep, true, false
+        );
+    } else if (h->snap.state == ROSIE_AGENT_ASKING) {
+        vox_dock_draw_text_dof(
+            h->dock_r, cr, "Speak or type your reply", cx, p1_y, 0,
+            10, PANGO_WEIGHT_MEDIUM, 0.96, 0.16, mood_pal[2].r, mood_pal[2].g, mood_pal[2].b, 0.78 * ep, true, false
+        );
+    } else if (h->snap.trail_count > 0u) {
+        uint32_t last = h->snap.trail_count - 1u;
+        char t1_clean[96] = "";
+        clean_human_text(h->snap.trail[last].summary, t1_clean, sizeof(t1_clean), 64);
 
-        char main_lines[3][76];
-        int n_main = wrap_human_lines(main_clean, main_lines);
-        if (n_main < 1) {
-            rosie_strlcpy(main_lines[0], "Working", sizeof(main_lines[0]));
-            n_main = 1;
-        }
-
-        const double line_h = 21.0;
-        double extra_h = (double)(n_main - 1) * line_h;
-        double top_line_y = above ? (cur_y - extra_h) : cur_y;
-        double p1_y = cur_y + dir * (28.0 + extra_h + lift_px * 0.5);
-        double p2_y = p1_y + dir * 24.0;
-
-        /* Expand soft readability mist smoothly for 2-3 line replies */
-        if (n_main > 1) {
-            vox_dock_paint_soft_mist(h->dock_r, cr, cx, top_line_y + extra_h * 0.5,
-                                     410.0, 56.0 + extra_h * 0.65, 0.44 * ep);
-        }
-
-        double pr = 0.98, pg = 0.99, pb = 1.0;
-        if (h->snap.state == ROSIE_AGENT_CONFIRMING) { pr = 1.0; pg = 0.88; pb = 0.54; }
-        else if (h->snap.state == ROSIE_AGENT_DONE)  { pr = 0.66; pg = 0.95; pb = 0.76; }
-        else if (h->snap.state == ROSIE_AGENT_FAILED){ pr = 1.0; pg = 0.58; pb = 0.62; }
-
-        int main_pt = (n_main > 1) ? 12 : 13;
-        for (int li = 0; li < n_main; li++) {
-            double ly = top_line_y + (double)li * line_h;
+        int drawn = 0;
+        if (t1_clean[0] && g_ascii_strncasecmp(t1_clean, h->cur_text, 22) != 0) {
             vox_dock_draw_text_dof(
-                h->dock_r, cr, main_lines[li], cx, ly, 0,
-                main_pt, PANGO_WEIGHT_SEMIBOLD, 0.96 + 0.04 * slide_t, 0.0,
-                pr, pg, pb, 0.98 * ep, true, moving
+                h->dock_r, cr, t1_clean, cx, p1_y, 0,
+                10, PANGO_WEIGHT_MEDIUM, 0.94, 0.38,
+                0.90, 0.92, 0.96, 0.52 * ep, true, xmoving
             );
+            drawn = 1;
         }
-
-        /* 2) Gently blurred previous steps receding upward into optical depth-of-field! */
-        if (h->snap.state == ROSIE_AGENT_CONFIRMING) {
-            vox_dock_draw_text_dof(
-                h->dock_r, cr, "Say approve or deny", cx, p1_y, 0,
-                10, PANGO_WEIGHT_MEDIUM, 0.96, 0.18, cols[2].r, cols[2].g, cols[2].b, 0.74 * ep, true, false
-            );
-        } else if (h->snap.state == ROSIE_AGENT_ASKING) {
-            vox_dock_draw_text_dof(
-                h->dock_r, cr, "Speak or type your reply", cx, p1_y, 0,
-                10, PANGO_WEIGHT_MEDIUM, 0.96, 0.18, cols[2].r, cols[2].g, cols[2].b, 0.74 * ep, true, false
-            );
-        } else if (h->snap.trail_count > 0u) {
-            uint32_t last = h->snap.trail_count - 1u;
-            char t1_clean[96] = "";
-            clean_human_text(h->snap.trail[last].summary, t1_clean, sizeof(t1_clean), 64);
-
-            /* Skip repeating identical text if the main line already says it */
-            int drawn = 0;
-            if (t1_clean[0] && g_ascii_strncasecmp(t1_clean, main_clean, 24) != 0) {
+        if (h->snap.trail_count > 1u && n_main <= 2) {
+            char t2_clean[96] = "";
+            clean_human_text(h->snap.trail[last - 1u].summary, t2_clean, sizeof(t2_clean), 64);
+            if (t2_clean[0] && g_ascii_strncasecmp(t2_clean, t1_clean, 22) != 0 &&
+                g_ascii_strncasecmp(t2_clean, h->cur_text, 22) != 0) {
+                double y2 = drawn ? p2_y : p1_y;
+                double b2 = drawn ? 0.80 : 0.38;
+                double a2 = drawn ? 0.24 : 0.50;
+                double s2 = drawn ? 0.88 : 0.94;
                 vox_dock_draw_text_dof(
-                    h->dock_r, cr, t1_clean, cx, p1_y, 0,
-                    10, PANGO_WEIGHT_MEDIUM, 0.94, 0.36,
-                    0.90, 0.92, 0.96, 0.54 * ep, true, moving
+                    h->dock_r, cr, t2_clean, cx, y2, 0,
+                    10, PANGO_WEIGHT_NORMAL, s2, b2,
+                    0.86, 0.89, 0.94, a2 * ep, true, xmoving
                 );
-                drawn = 1;
-            }
-            if (h->snap.trail_count > 1u && n_main <= 2) {
-                char t2_clean[96] = "";
-                clean_human_text(h->snap.trail[last - 1u].summary, t2_clean, sizeof(t2_clean), 64);
-                if (t2_clean[0] && g_ascii_strncasecmp(t2_clean, t1_clean, 24) != 0 &&
-                    g_ascii_strncasecmp(t2_clean, main_clean, 24) != 0) {
-                    double y2 = drawn ? p2_y : p1_y;
-                    double b2 = drawn ? 0.78 : 0.36;
-                    double a2 = drawn ? 0.26 : 0.52;
-                    double s2 = drawn ? 0.88 : 0.94;
-                    vox_dock_draw_text_dof(
-                        h->dock_r, cr, t2_clean, cx, y2, 0,
-                        10, PANGO_WEIGHT_NORMAL, s2, b2,
-                        0.86, 0.89, 0.94, a2 * ep, true, moving
-                    );
-                }
             }
         }
     }
@@ -602,11 +764,11 @@ static void on_draw_pill(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
 
     double ep = CLAMP(h->dock.enter_spring.value, 0.0, 1.0);
     VoxRgb cols[3];
-    vox_render_resolve_palette(h->cfg, &h->theme, cols);
+    hud_resolve_mood_palette(h, cols);
     vox_dock_draw_rail(h->dock_r, cr, width, height, &h->dock, labels, n, cols, ep, 1.0, &h->last_layout);
 }
 
-/* ---------- 144 Hz Frame Tick ---------- */
+/* ---------- 144 Hz Frame Tick & Living Playful Soul v2 Choreography ---------- */
 
 static gboolean on_agent_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userdata) {
     (void)w; (void)clock;
@@ -618,6 +780,16 @@ static gboolean on_agent_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userd
     h->last_tick_us = now;
     if (dt <= 0.0 || dt > 0.05) dt = 1.0 / 60.0;
 
+    bool speaking = (h->tts && rosie_tts_is_speaking(h->tts));
+    /* Hold completion answer visibly while Rosie is speaking aloud, then add 2.6s reading tail! */
+    if (speaking && h->snap.state == ROSIE_AGENT_DONE) {
+        h->auto_hide_us = now + 2600000LL;
+    }
+    if (h->was_speaking && !speaking && h->snap.state == ROSIE_AGENT_DONE) {
+        rosie_mascot_jiggle_kick(&h->mascot, 0.55); /* gentle proud bloom into checkmark! */
+    }
+    h->was_speaking = speaking;
+
     if (h->auto_hide_us > 0 && now >= h->auto_hide_us && h->ui_mode == AGENT_UI_FOLLOW) {
         h->auto_hide_us = 0;
         hud_hide(h);
@@ -625,28 +797,38 @@ static gboolean on_agent_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userd
 
     double tw = hud_target_pill_width(h);
     bool closed_settled = rosie_dock_step(&h->dock, dt, tw);
-    rosie_spring_step(&h->step_slide, 1.0, dt);
+    rosie_spring_step(&h->text_xfade, 1.0, dt);
 
-    /* Step the living Playful Soul v2 Wild Rose mascot rig at 144 Hz! */
+    /* Smooth mood glow springs (Voice-Edit Gold on ASK/CONFIRM, Sage Mint on DONE) */
+    double target_gold = (h->snap.state == ROSIE_AGENT_ASKING || h->snap.state == ROSIE_AGENT_CONFIRMING) ? 1.0 : 0.0;
+    double target_sage = (h->snap.state == ROSIE_AGENT_DONE && !speaking) ? 1.0 : 0.0;
+    rosie_spring_step(&h->mood_gold, target_gold, dt);
+    rosie_spring_step(&h->mood_sage, target_sage, dt);
+
+    /* Pillar 3: Living Playful Soul v2 Choreography synced to phase + live TTS speech! */
     RosieMascotInput minp;
     memset(&minp, 0, sizeof(minp));
     minp.personality = (h->cfg && h->cfg->debug_mascot_hud == VOX_MASCOT_HUD_CALM)
         ? ROSIE_PERSONALITY_CALM : ROSIE_PERSONALITY_PLAYFUL;
     double t = h->dock.anim_time;
-    if (h->ui_mode == AGENT_UI_INPUT && h->input_is_launch) {
+
+    if (speaking) {
+        /* Live speech cadence: all 5 Wild Rose petals dance organically while Rosie speaks! */
+        minp.state = ROSIE_MASCOT_LISTENING;
+        double syl = 0.5 + 0.5 * sin(t * 14.5) * cos(t * 5.2);
+        minp.voice_level      = 0.34 + 0.32 * syl;
+        minp.voice_peak       = 0.42 + 0.38 * syl;
+        minp.voice_brightness = 0.50 + 0.25 * sin(t * 3.7);
+        for (int b = 0; b < ROSIE_ROSE_PETALS; b++) {
+            double wave = 0.5 + 0.5 * sin(t * 11.0 + (double)b * 1.25);
+            minp.band_energy[b] = 0.22 + 0.52 * wave * (0.65 + 0.35 * syl);
+        }
+    } else if (h->ui_mode == AGENT_UI_INPUT && h->input_is_launch) {
         minp.state = ROSIE_MASCOT_LISTENING;
         minp.voice_level = 0.16 + 0.08 * (0.5 + 0.5 * sin(t * 2.6));
-    } else if (h->snap.state == ROSIE_AGENT_RUNNING) {
-        minp.state = ROSIE_MASCOT_POLISHING;
-    } else if (h->snap.state == ROSIE_AGENT_WATCHING) {
-        minp.state = ROSIE_MASCOT_LISTENING;
-        minp.voice_level = 0.12 + 0.06 * (0.5 + 0.5 * sin(t * 2.0));
-        for (int b = 0; b < ROSIE_ROSE_PETALS; b++) {
-            minp.band_energy[b] = 0.14 + 0.10 * (0.5 + 0.5 * sin(t * 2.2 + (double)b * 1.1));
-        }
     } else if (h->snap.state == ROSIE_AGENT_ASKING || h->snap.state == ROSIE_AGENT_CONFIRMING) {
         minp.state = ROSIE_MASCOT_EDITING;
-        minp.voice_level = 0.24 + 0.12 * (0.5 + 0.5 * sin(t * 3.4));
+        minp.voice_level = 0.22 + 0.10 * (0.5 + 0.5 * sin(t * 3.2));
     } else if (h->snap.state == ROSIE_AGENT_PAUSED) {
         minp.state = ROSIE_MASCOT_PAUSED;
     } else if (h->snap.state == ROSIE_AGENT_DONE) {
@@ -655,8 +837,24 @@ static gboolean on_agent_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userd
         minp.state = ROSIE_MASCOT_ALERT;
     } else if (h->snap.state == ROSIE_AGENT_STOPPED) {
         minp.state = ROSIE_MASCOT_CANCELLED;
-    } else {
+    } else if (h->snap.state == ROSIE_AGENT_WATCHING || h->snap.phase == ROSIE_APHASE_WATCHING) {
+        /* Patient, peaceful idle breathing + occasional natural aperture blink while watching! */
         minp.state = ROSIE_MASCOT_IDLE;
+        h->watch_blink_t += dt;
+        if (h->watch_blink_t >= 3.4) {
+            h->watch_blink_t = 0.0;
+            rosie_mascot_trigger_blink(&h->mascot, false);
+        }
+    } else if (h->snap.phase == ROSIE_APHASE_LOOKING) {
+        /* Attentive forward peek while scanning the screen / reading pixels */
+        minp.state = ROSIE_MASCOT_LISTENING;
+        minp.voice_level = 0.24 + 0.08 * (0.5 + 0.5 * sin(t * 4.4));
+        for (int b = 0; b < ROSIE_ROSE_PETALS; b++) {
+            minp.band_energy[b] = 0.20 + 0.18 * (0.5 + 0.5 * sin(t * 4.0 + (double)b * 0.9));
+        }
+    } else {
+        /* Planning / Thinking / Acting: lively architectural bloom */
+        minp.state = ROSIE_MASCOT_POLISHING;
     }
     rosie_mascot_step(&h->mascot, &minp, dt, &h->mascot_pose);
 
@@ -679,6 +877,9 @@ static gboolean on_agent_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userd
     if (closed_settled) {
         h->visible = false;
         h->dock.closing = false;
+        h->cur_text[0] = '\0';
+        h->cur_n_lines = 0;
+        h->out_n_lines = 0;
         gtk_widget_set_visible(h->win, FALSE);
         hud_stop_ticking(h);
         return G_SOURCE_REMOVE;
@@ -696,7 +897,7 @@ static gboolean on_agent_key(GtkEventControllerKey *ctrl, guint keyval,
 
     if (keyval == GDK_KEY_Escape) {
         if (h->ui_mode == AGENT_UI_CONFIRM) {
-            hud_activate_rail_item(h, 1); /* Esc denies Tier-2 confirm safely */
+            hud_activate_rail_item(h, 1);
             return TRUE;
         }
         if (h->ui_mode == AGENT_UI_INPUT && h->snap.state == ROSIE_AGENT_ASKING) {
@@ -795,7 +996,9 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
     h->dock_r = vox_dock_renderer_new();
     rosie_dock_init(&h->dock, 340.0, 0, 0);
     rosie_mascot_init(&h->mascot, 0);
-    rosie_spring_init(&h->step_slide, 1.0, 260.0, 32.0);
+    rosie_spring_init(&h->text_xfade, 1.0, 210.0, 28.5);
+    rosie_spring_init(&h->mood_gold,  0.0, 120.0, 22.0);
+    rosie_spring_init(&h->mood_sage,  0.0, 120.0, 22.0);
 
     h->win = gtk_application_window_new(app);
     gtk_window_set_decorated(GTK_WINDOW(h->win), FALSE);
@@ -854,6 +1057,28 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
     g_signal_connect(key, "key-pressed", G_CALLBACK(on_agent_key), h);
     gtk_widget_add_controller(h->win, key);
 
+    /* Dedicated weightless 120x120 click-through ripple window (0% idle CPU!) */
+    h->ripple_win = gtk_application_window_new(app);
+    gtk_window_set_decorated(GTK_WINDOW(h->ripple_win), FALSE);
+    gtk_window_set_resizable(GTK_WINDOW(h->ripple_win), FALSE);
+    gtk_widget_add_css_class(h->ripple_win, "agent-win");
+    gtk_window_set_default_size(GTK_WINDOW(h->ripple_win), RIPPLE_SIZE_PX, RIPPLE_SIZE_PX);
+
+    gtk_layer_init_for_window(GTK_WINDOW(h->ripple_win));
+    gtk_layer_set_layer(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_LAYER_OVERLAY);
+    gtk_layer_set_namespace(GTK_WINDOW(h->ripple_win), "rosie-ripple");
+    gtk_layer_set_keyboard_mode(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+    gtk_layer_set_exclusive_zone(GTK_WINDOW(h->ripple_win), -1);
+    gtk_layer_set_anchor(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_TOP,  TRUE);
+    gtk_layer_set_anchor(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+
+    h->ripple_area = gtk_drawing_area_new();
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->ripple_area), RIPPLE_SIZE_PX);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->ripple_area), RIPPLE_SIZE_PX);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->ripple_area), on_draw_ripple, h, NULL);
+    gtk_window_set_child(GTK_WINDOW(h->ripple_win), h->ripple_area);
+    gtk_widget_set_visible(h->ripple_win, FALSE);
+
     h->css_provider = gtk_css_provider_new();
     gtk_style_context_add_provider_for_display(
         gdk_display_get_default(),
@@ -868,9 +1093,18 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
     return h;
 }
 
+void vox_agent_hud_set_tts(VoxAgentHud *hud, RosieTts *tts) {
+    if (hud) hud->tts = tts;
+}
+
 void vox_agent_hud_free(VoxAgentHud *hud) {
     if (!hud) return;
     hud_stop_ticking(hud);
+    if (hud->ripple_tick_id && hud->ripple_win) {
+        gtk_widget_remove_tick_callback(hud->ripple_win, hud->ripple_tick_id);
+        hud->ripple_tick_id = 0;
+    }
+    if (hud->ripple_win) gtk_window_destroy(GTK_WINDOW(hud->ripple_win));
     if (hud->css_provider) {
         gtk_style_context_remove_provider_for_display(
             gdk_display_get_default(),
@@ -903,13 +1137,27 @@ void vox_agent_hud_update_theme(VoxAgentHud *hud, const VoxConfig *cfg, const Vo
 void vox_agent_hud_on_snapshot(VoxAgentHud *hud, const RosieAgentSnapshot *snap) {
     if (!hud || !snap) return;
     RosieAgentState prev = hud->prev_state;
+    RosieAgentPhase prev_ph = hud->prev_phase;
     hud->snap = *snap;
     hud->prev_state = snap->state;
+    hud->prev_phase = snap->phase;
     hud->auto_hide_us = 0;
 
+    /* Pillar 5: Spawn weightless tactile click ripple on every real OS click! */
+    if (snap->click_seq != hud->last_click_seq) {
+        hud->last_click_seq = snap->click_seq;
+        if (snap->last_click_x > 0 && snap->last_click_y > 0) {
+            hud_trigger_click_ripple(hud, snap->last_click_x, snap->last_click_y);
+        }
+        rosie_mascot_jiggle_kick(&hud->mascot, 0.72);
+    }
+
+    /* Pillar 3: Expressive phase micro-reactions (blink when spotting target, hop on action!) */
+    if (prev_ph == ROSIE_APHASE_LOOKING && snap->phase != ROSIE_APHASE_LOOKING) {
+        rosie_mascot_trigger_blink(&hud->mascot, false);
+    }
     if (snap->trail_count != hud->prev_trail_count) {
         hud->prev_trail_count = snap->trail_count;
-        rosie_spring_reset(&hud->step_slide, 0.0);
         rosie_mascot_jiggle_kick(&hud->mascot, 0.48);
     }
 
@@ -936,7 +1184,7 @@ void vox_agent_hud_on_snapshot(VoxAgentHud *hud, const RosieAgentSnapshot *snap)
     if (snap->state == ROSIE_AGENT_DONE || snap->state == ROSIE_AGENT_STOPPED || snap->state == ROSIE_AGENT_FAILED) {
         if (prev != snap->state) {
             hud_play_sfx(hud, snap->state == ROSIE_AGENT_DONE ? ROSIE_SFX_SENT : ROSIE_SFX_CANCEL);
-            rosie_mascot_jiggle_kick(&hud->mascot, 0.72);
+            rosie_mascot_jiggle_kick(&hud->mascot, 0.78);
         }
         hud->ui_mode = AGENT_UI_FOLLOW;
         int64_t hold_us = (strlen(snap->status_line) > 70) ? 6800000LL : 4500000LL;
@@ -948,7 +1196,10 @@ void vox_agent_hud_on_snapshot(VoxAgentHud *hud, const RosieAgentSnapshot *snap)
     if (prev == ROSIE_AGENT_IDLE && snap->state == ROSIE_AGENT_RUNNING) {
         hud_play_sfx(hud, ROSIE_SFX_START);
         hud->prev_trail_count = 0;
-        rosie_spring_reset(&hud->step_slide, 0.0);
+        hud->watch_blink_t = 0.0;
+        hud->cur_text[0] = '\0';
+        hud->cur_n_lines = 0;
+        hud->out_n_lines = 0;
     }
     if (hud->ui_mode != AGENT_UI_HUB && hud->ui_mode != AGENT_UI_INPUT) {
         hud->ui_mode = AGENT_UI_FOLLOW;

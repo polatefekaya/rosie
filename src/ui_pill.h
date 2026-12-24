@@ -79,6 +79,23 @@ void vox_dock_snapshot_glow(
     double           anim_time
 );
 
+/* Variant accepting an explicit smoothly-blended 3-color mood palette (zero alloc). */
+void vox_dock_snapshot_glow_palette(
+    VoxDockRenderer *r,
+    GtkSnapshot     *snap,
+    int              surf_w,
+    int              surf_h,
+    double           pill_cx,
+    double           pill_cy,
+    double           pill_w,
+    double           pill_h,
+    const VoxConfig *cfg,
+    const VoxRgb     pal[3],
+    double           enter_progress,
+    double           voice_level,
+    double           anim_time
+);
+
 /* Paint exact `settings.c` 4-stop readability mist (<= 0.66 alpha -> Hyprland blurs ONLY pill!). */
 void vox_dock_paint_soft_mist(
     VoxDockRenderer *r,

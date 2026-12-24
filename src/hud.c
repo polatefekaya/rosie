@@ -1925,9 +1925,10 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
             rosie_cu_radar_set_enabled(h->cu_radar, true);
         }
 
-        /* Milestone 13.5 Live Hybrid Linux Agent + Unified Dock HUD (0% CPU while idle!) */
+        /* Milestone 13.5 Live Hybrid Linux Agent + Unified Wild Rose HUD (0% CPU while idle!) */
         h->agent     = rosie_linux_agent_new(&h->cfg, &h->paths, on_agent_ui_snap, h);
         h->agent_hud = vox_agent_hud_new(app, h->agent, &h->cfg, &h->theme);
+        vox_agent_hud_set_tts(h->agent_hud, h->tts);
     }
 }
 

@@ -13,6 +13,7 @@
 #define ROSIE_AGENT_HUD_H
 
 #include "config.h"
+#include "core/rosie_tts.h"
 #include "cu/agent_linux.h"
 #include "theme.h"
 
@@ -25,6 +26,9 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
                                const VoxConfig *cfg,
                                const VoxTheme  *theme);
 void         vox_agent_hud_free(VoxAgentHud *hud);
+
+/* Optional: bind Rosie's local TTS engine so the Wild Rose mascot animates live while speaking! */
+void vox_agent_hud_set_tts(VoxAgentHud *hud, RosieTts *tts);
 
 void vox_agent_hud_update_theme(VoxAgentHud *hud, const VoxConfig *cfg, const VoxTheme *theme);
 
