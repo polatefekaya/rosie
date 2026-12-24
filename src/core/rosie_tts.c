@@ -116,6 +116,68 @@ bool rosie_tts_engine_dir(const char *engine_name, char *out, size_t cap) {
     return out[0] != '\0';
 }
 
+static void extract_json_str_field(const char *json, const char *key, char *out, size_t cap) {
+    if (!json || !key || !out || cap == 0u) return;
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return;
+    p += strlen(pat);
+    while (*p && (*p == ' ' || *p == '\t' || *p == ':' || *p == '\r' || *p == '\n')) p++;
+    if (*p != '"') return;
+    p++;
+    size_t w = 0u;
+    while (*p && *p != '"' && w + 1u < cap) {
+        if (*p == '\\' && p[1]) p++;
+        out[w++] = *p++;
+    }
+    out[w] = '\0';
+}
+
+bool rosie_tts_engine_probe(const char *engine_name, RosieTtsEngineInfo *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    const char *eng = (engine_name && *engine_name) ? engine_name : "supertonic3";
+    rosie_strlcpy(out->id, eng, sizeof(out->id));
+    rosie_strlcpy(out->name, eng, sizeof(out->name));
+    if (out->name[0] >= 'a' && out->name[0] <= 'z') out->name[0] = (char)(out->name[0] - 'a' + 'A');
+
+    char edir[512];
+    if (!rosie_tts_engine_dir(eng, edir, sizeof(edir))) return false;
+
+    /* Read optional `engine.json` manifest (zero hardcoded model assumptions!) */
+    char mpath[576];
+    snprintf(mpath, sizeof(mpath), "%s/engine.json", edir);
+    char *mraw = rosie_fs_read_file(mpath, NULL);
+    if (mraw) {
+        extract_json_str_field(mraw, "name",        out->name,        sizeof(out->name));
+        extract_json_str_field(mraw, "device",      out->device,      sizeof(out->device));
+        extract_json_str_field(mraw, "languages",   out->languages,   sizeof(out->languages));
+        extract_json_str_field(mraw, "description", out->description, sizeof(out->description));
+        extract_json_str_field(mraw, "http_url",    out->http_url,    sizeof(out->http_url));
+        extract_json_str_field(mraw, "http_model",  out->http_model,  sizeof(out->http_model));
+        free(mraw);
+    }
+
+    char runner[576], sup[576];
+    snprintf(runner, sizeof(runner), "%s/run_tts", edir);
+    snprintf(sup, sizeof(sup), "%s/onnx/vocoder.onnx", edir);
+#ifndef _WIN32
+    bool has_exec = (access(runner, X_OK) == 0);
+#else
+    bool has_exec = rosie_fs_exists(runner);
+#endif
+    bool has_sup  = rosie_fs_exists(sup);
+    bool has_http = (out->http_url[0] != '\0');
+    out->ready = has_exec || has_sup || has_http;
+    if (!out->device[0]) {
+        if (has_http)      rosie_strlcpy(out->device, "HTTP", sizeof(out->device));
+        else if (has_sup)  rosie_strlcpy(out->device, "CPU · ONNX", sizeof(out->device));
+        else if (has_exec) rosie_strlcpy(out->device, "Local", sizeof(out->device));
+    }
+    return out->ready;
+}
+
 void rosie_tts_set_engine(RosieTts *tts, const char *engine_name) {
     if (!tts) return;
     pthread_mutex_lock(&tts->mu);
@@ -771,7 +833,10 @@ static bool synthesize_external_engine(RosieTts *tts,
     if (!rosie_tts_engine_dir(engine_name, edir, sizeof(edir))) return false;
     char runner[576];
     snprintf(runner, sizeof(runner), "%s/run_tts", edir);
-    if (access(runner, X_OK) != 0) return false;
+    RosieTtsEngineInfo einfo;
+    bool has_manifest = rosie_tts_engine_probe(engine_name, &einfo);
+    bool use_http = (access(runner, X_OK) != 0 && has_manifest && einfo.http_url[0] != '\0');
+    if (access(runner, X_OK) != 0 && !use_http) return false;
 
     char *rt = rosie_user_runtime_dir();
     if (!rt) return false;
@@ -789,6 +854,32 @@ static bool synthesize_external_engine(RosieTts *tts,
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        if (use_http) {
+            /* Universal OpenAI-compatible `/v1/audio/speech` HTTP TTS bridge (Kokoro-FastAPI,
+             * OpenedAI-Speech, Chatterbox-Server, Speaches, Piper, Orpheus, etc.!)
+             */
+            char jbody[1600];
+            char esc_txt[1024];
+            size_t ew = 0u;
+            for (const char *p = text; *p && ew + 2u < sizeof(esc_txt); p++) {
+                if (*p == '"' || *p == '\\') esc_txt[ew++] = '\\';
+                if ((unsigned char)*p >= 0x20u) esc_txt[ew++] = *p;
+            }
+            esc_txt[ew] = '\0';
+            snprintf(jbody, sizeof(jbody),
+                     "{\"model\":\"%s\",\"input\":\"%s\",\"voice\":\"%s\",\"response_format\":\"wav\",\"speed\":%s}",
+                     einfo.http_model[0] ? einfo.http_model : "tts-1", esc_txt, eff_voice, sp_str);
+            char *argv[] = {
+                "curl", "-sS", "-f", "--max-time", "45",
+                "-H", "Content-Type: application/json",
+                "-d", jbody,
+                "-o", wav_path,
+                einfo.http_url,
+                NULL
+            };
+            execvp("curl", argv);
+            _exit(127);
+        }
         char *argv[] = {
             runner,
             "--text",  (char *)text,

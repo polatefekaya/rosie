@@ -237,30 +237,44 @@ static char *resolve_model_all(const RosieConfig *cfg, char **mmproj_out, char *
 
     char *data_dir  = rosie_user_data_dir();
     char *model_dir = rosie_fs_join3(data_dir, "rosie", "models");
-    char *cand      = rosie_fs_join(model_dir, fname);
-    char *mm_cand   = rosie_fs_join(model_dir, mm_fname);
-    char *mtp_cand  = rosie_fs_join(model_dir, mtp_fname);
+    const char *env_mdir = rosie_env("ROSIE_MODELS_DIR");
+    const char *search_dirs[3] = { env_mdir, model_dir, "/mnt/cachy_storage/rosie-models" };
+
+    char *cand = NULL;
+    for (size_t di = 0; di < 3 && !cand; di++) {
+        if (!search_dirs[di] || !*search_dirs[di]) continue;
+        char *try_c = rosie_fs_join(search_dirs[di], fname);
+        if (try_c && rosie_fs_exists(try_c)) {
+            cand = try_c;
+            char *mm_c  = rosie_fs_join(search_dirs[di], mm_fname);
+            char *mtp_c = rosie_fs_join(search_dirs[di], mtp_fname);
+            if (mmproj_out && !*mmproj_out && mm_c && rosie_fs_exists(mm_c)) {
+                *mmproj_out = mm_c;
+            } else {
+                free(mm_c);
+            }
+            if (draft_out && !*draft_out && mtp_c && rosie_fs_exists(mtp_c)) {
+                *draft_out = mtp_c;
+            } else {
+                free(mtp_c);
+            }
+        } else {
+            free(try_c);
+        }
+    }
+
+    char *fallback_cand = rosie_fs_join(model_dir, fname);
     free(model_dir);
     free(data_dir);
     free(fname);
     free(mm_fname);
     free(mtp_fname);
 
-    if (rosie_fs_exists(cand)) {
-        if (mmproj_out && !*mmproj_out && rosie_fs_exists(mm_cand)) {
-            *mmproj_out = mm_cand;
-        } else {
-            free(mm_cand);
-        }
-        if (draft_out && !*draft_out && rosie_fs_exists(mtp_cand)) {
-            *draft_out = mtp_cand;
-        } else {
-            free(mtp_cand);
-        }
+    if (cand) {
+        free(fallback_cand);
         return cand;
     }
-    free(mm_cand);
-    free(mtp_cand);
+    cand = fallback_cand;
 
     char *ollama_mmproj = NULL;
     char *ollama_draft  = NULL;
@@ -346,10 +360,10 @@ static void try_load_draft_locked(const RosieConfig *cfg, const char *draft_path
     g_draft_model = llama_model_load_from_file(draft_path, dm);
     if (!g_draft_model) return;
 
-    /* Verify this is a shared-KV Gemma 4 MTP assistant (e.g. gemma4-assistant). */
+    /* Verify this is a shared-KV MTP / speculative assistant model (Gemma 4 MTP, Qwen/DeepSeek MTP, etc.). */
     char darch[64] = {0};
     llama_model_meta_val_str(g_draft_model, "general.architecture", darch, sizeof(darch));
-    if (!rosie_str_starts_with(darch, "gemma4-assistant")) {
+    if (!strstr(darch, "assistant") && !strstr(darch, "mtp")) {
         unload_draft_locked();
         return;
     }

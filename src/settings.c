@@ -35,6 +35,7 @@
 #include "render.h"
 #include "state.h"
 #include "theme.h"
+#include "ui_list.h"
 #include "ui_pill.h"
 
 #include <cairo.h>
@@ -515,6 +516,11 @@ typedef struct {
     double           cat_slot_cx[SET_CAT_COUNT]; /* exact proportional centers for click hit-testing */
 
     /* Dynamic model-agnostic scanners (zero hardcoded parameter labels or fixed model lists!) */
+    char             main_model_ids[SET_MAX_SCAN_VLMS][256];
+    char             main_model_labels[SET_MAX_SCAN_VLMS][64];
+    char             main_model_badges[SET_MAX_SCAN_VLMS][36];
+    char             main_model_subs[SET_MAX_SCAN_VLMS][96];
+    int              main_model_count;
     char             vlm_names[SET_MAX_SCAN_VLMS][128];
     char             vlm_labels[SET_MAX_SCAN_VLMS][64];
     int              vlm_count;
@@ -524,6 +530,11 @@ typedef struct {
     char             tts_voice_names[SET_MAX_SCAN_VOICES][32];
     char             tts_voice_labels[SET_MAX_SCAN_VOICES][48];
     int              tts_voice_count;
+
+    /* Reusable Floating Optical-Blur List (`src/ui_list.{h,c}`) for Models, TTS, Voices & Skills */
+    VoxDockRenderer *list_dock;
+    RosieBlurList    blur_list;
+    OptId            blur_list_opt;
 
     /* Semantic Markdown Skills store (Milestone 15, inside Rosie -> Agent) */
     RosieSkillStore *skills_store;
@@ -890,6 +901,64 @@ static void settings_scan_vlm_dir(SettingsApp *s, const char *dir) {
     g_dir_close(d);
 }
 
+static void settings_add_main_model(SettingsApp *s, const char *id, const char *label,
+                                    const char *badge, const char *sub) {
+    if (!s || !id || !*id || s->main_model_count >= SET_MAX_SCAN_VLMS) return;
+    for (int i = 0; i < s->main_model_count; i++) {
+        if (rosie_str_ieq(s->main_model_ids[i], id)) return;
+    }
+    int idx = s->main_model_count++;
+    rosie_strlcpy(s->main_model_ids[idx], id, sizeof(s->main_model_ids[idx]));
+    rosie_strlcpy(s->main_model_labels[idx], (label && *label) ? label : id, sizeof(s->main_model_labels[idx]));
+    rosie_strlcpy(s->main_model_badges[idx], badge ? badge : "", sizeof(s->main_model_badges[idx]));
+    rosie_strlcpy(s->main_model_subs[idx], sub ? sub : "", sizeof(s->main_model_subs[idx]));
+}
+
+static void settings_scan_main_models_dir(SettingsApp *s, const char *dir) {
+    if (!dir || !*dir) return;
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) return;
+    const char *ent;
+    while ((ent = g_dir_read_name(d)) != NULL) {
+        if (!g_str_has_suffix(ent, ".gguf")) continue;
+        g_autofree char *el = g_ascii_strdown(ent, -1);
+        if (strstr(el, "mmproj") || strstr(el, "whisper") || strstr(el, "draft") || strstr(el, "mtp-")) continue;
+        g_autofree char *full = g_build_filename(dir, ent, NULL);
+        char lbl[64];
+        settings_pretty_vlm_label(ent, lbl, sizeof(lbl));
+        bool has_mm = dir_has_companion_mmproj(dir, ent);
+        bool is_g4  = (strstr(el, "gemma4") != NULL || strstr(el, "gemma-4") != NULL);
+        const char *badge = is_g4 ? "Audio · Vision" : (has_mm ? "Vision · GPU" : "Text · GPU");
+        settings_add_main_model(s, full, lbl, badge, "Local GGUF · FlashAttn Auto");
+    }
+    g_dir_close(d);
+}
+
+static void settings_scan_main_models(SettingsApp *s) {
+    s->main_model_count = 0;
+    settings_add_main_model(s, "gemma4:e4b",     "Gemma 4 E4B",   "Audio · Vision", "~5.3 GB VRAM · FlashAttn + MTP");
+    settings_add_main_model(s, "gemma4:e2b",     "Gemma 4 E2B",   "Audio · Vision", "~3.3 GB VRAM · Fast local");
+    settings_add_main_model(s, "gemma4:e2b-cpu", "Gemma 4 · CPU", "0 GB VRAM",      "Pure CPU fallback");
+    settings_add_main_model(s, "remote",         "Remote Server", "0 GB VRAM",      "Stream to paired desktop over TLS 1.3");
+
+    const char *env_dir = g_getenv("ROSIE_MODELS_DIR");
+    if (env_dir && *env_dir) settings_scan_main_models_dir(s, env_dir);
+    const char *home = g_get_home_dir();
+    if (home && *home) {
+        g_autofree char *ldir = g_build_filename(home, ".local", "share", "rosie", "models", NULL);
+        settings_scan_main_models_dir(s, ldir);
+    }
+    settings_scan_main_models_dir(s, "/mnt/cachy_storage/rosie-models");
+
+    if (s->cfg.llm_model && *s->cfg.llm_model &&
+        !rosie_str_ieq(s->cfg.llm_model, "gemma4:e4b") &&
+        !rosie_str_ieq(s->cfg.llm_model, "gemma4:e2b")) {
+        char lbl[64];
+        settings_pretty_vlm_label(s->cfg.llm_model, lbl, sizeof(lbl));
+        settings_add_main_model(s, s->cfg.llm_model, lbl, "Custom", "Configured in config.toml");
+    }
+}
+
 static void settings_scan_vlms(SettingsApp *s) {
     s->vlm_count = 0;
     settings_add_vlm_candidate(s, "auto", "Auto");
@@ -984,6 +1053,11 @@ static void settings_exec_skill_delete(SettingsApp *s) {
 }
 
 static void settings_pretty_tts_label(const char *eng, char *out, size_t cap) {
+    RosieTtsEngineInfo info;
+    if (rosie_tts_engine_probe(eng, &info) && info.name[0]) {
+        rosie_strlcpy(out, info.name, cap);
+        return;
+    }
     if (rosie_str_ieq(eng, "supertonic3")) { rosie_strlcpy(out, "Supertonic-3", cap); return; }
     if (rosie_str_ieq(eng, "chatterbox"))  { rosie_strlcpy(out, "Chatterbox", cap); return; }
     if (rosie_str_ieq(eng, "qwen3-tts"))   { rosie_strlcpy(out, "Qwen3-TTS", cap); return; }
@@ -1015,7 +1089,10 @@ static void settings_scan_tts_engines(SettingsApp *s) {
                 if (!g_file_test(sub, G_FILE_TEST_IS_DIR)) continue;
                 g_autofree char *runner = g_build_filename(sub, "run_tts", NULL);
                 g_autofree char *sup    = g_build_filename(sub, "onnx", "vocoder.onnx", NULL);
-                if (g_file_test(runner, G_FILE_TEST_IS_EXECUTABLE) || g_file_test(sup, G_FILE_TEST_EXISTS)) {
+                g_autofree char *man    = g_build_filename(sub, "engine.json", NULL);
+                if (g_file_test(runner, G_FILE_TEST_IS_EXECUTABLE) ||
+                    g_file_test(sup, G_FILE_TEST_EXISTS) ||
+                    g_file_test(man, G_FILE_TEST_EXISTS)) {
                     g_ptr_array_add(dirs, g_strdup(ent));
                 }
             }
@@ -1131,6 +1208,293 @@ static void settings_scan_voices(SettingsApp *s) {
     g_ptr_array_free(found, TRUE);
 }
 
+static bool opt_uses_blur_list(OptId id) {
+    return id == OID_HW_TIER ||
+           id == OID_AG_VISION ||
+           id == OID_TTS_ENGINE ||
+           id == OID_TTS_VOICE ||
+           id == OID_AG_SKILLS;
+}
+
+static void settings_open_folder_async(SettingsApp *s, const char *dir, const char *toast_msg) {
+    if (!dir || !*dir) return;
+    g_mkdir_with_parents(dir, 0755);
+    char *argv[] = { "xdg-open", (char *)dir, NULL };
+    g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+    if (s && toast_msg) {
+        rosie_strlcpy(s->toast, toast_msg, sizeof(s->toast));
+        s->toast_until = s->anim_time + 1.5;
+    }
+}
+
+static int settings_active_main_model_idx(const SettingsApp *s) {
+    if (!s || s->main_model_count <= 0) return 0;
+    if (s->cfg.remote_enabled) {
+        for (int i = 0; i < s->main_model_count; i++) {
+            if (rosie_str_ieq(s->main_model_ids[i], "remote")) return i;
+        }
+    }
+    if (!s->cfg.llm_use_gpu || s->cfg.llm_gpu_layers == 0) {
+        for (int i = 0; i < s->main_model_count; i++) {
+            if (rosie_str_ieq(s->main_model_ids[i], "gemma4:e2b-cpu")) return i;
+        }
+    }
+    const char *cur = (s->cfg.llm_model && *s->cfg.llm_model) ? s->cfg.llm_model : "gemma4:e4b";
+    for (int i = 0; i < s->main_model_count; i++) {
+        if (rosie_str_ieq(s->main_model_ids[i], cur)) return i;
+    }
+    return 0;
+}
+
+static void settings_populate_blur_list(SettingsApp *s, OptId id, bool preserve_sel) {
+    int prev_sel = preserve_sel ? s->blur_list.sel_idx : -1;
+    rosie_blur_list_clear(&s->blur_list);
+    s->blur_list_opt = id;
+    int active_idx = 0;
+
+    if (id == OID_HW_TIER) {
+        settings_scan_main_models(s);
+        active_idx = settings_active_main_model_idx(s);
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "MAIN MODELS  ·  %d AVAILABLE", s->main_model_count);
+        rosie_blur_list_set_chrome(&s->blur_list, hdr,
+                                   "+ Open Models Folder",
+                                   "Drop any .gguf (+ optional mmproj) into ~/.local/share/rosie/models");
+        for (int i = 0; i < s->main_model_count; i++) {
+            bool act = (i == active_idx);
+            rosie_blur_list_add(&s->blur_list,
+                                s->main_model_ids[i],
+                                s->main_model_labels[i],
+                                s->main_model_badges[i],
+                                s->main_model_subs[i],
+                                "Enter Select",
+                                act ? ROSIE_BL_ACTIVE : ROSIE_BL_READY,
+                                act);
+        }
+    } else if (id == OID_AG_VISION) {
+        settings_scan_vlms(s);
+        const char *vm = (s->cfg.agent_vision_model && *s->cfg.agent_vision_model)
+            ? s->cfg.agent_vision_model : (s->cfg.agent_vision_specialist ? "auto" : "off");
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "VISUAL MODELS  ·  %d DETECTED", MAX(0, s->vlm_count - 2));
+        rosie_blur_list_set_chrome(&s->blur_list, hdr,
+                                   "+ Open Models Folder",
+                                   "Drop any VLM .gguf + matching mmproj.gguf here");
+        for (int i = 0; i < s->vlm_count; i++) {
+            bool act = rosie_str_ieq(s->vlm_names[i], vm);
+            if (act) active_idx = i;
+            bool is_off = rosie_str_ieq(s->vlm_names[i], "off");
+            bool is_auto = rosie_str_ieq(s->vlm_names[i], "auto");
+            const char *badge = is_off ? "Disabled" : (is_auto ? "Smart Auto" : "VLM · mmproj");
+            const char *sub   = is_off ? "Uses Local OCR + Main Model only (0 extra VRAM)"
+                              : (is_auto ? "Automatically selects best local VLM on demand"
+                                         : "Pinned local vision grounder (0 MB idle VRAM)");
+            rosie_blur_list_add(&s->blur_list,
+                                s->vlm_names[i],
+                                s->vlm_labels[i],
+                                badge,
+                                sub,
+                                "Enter Select",
+                                act ? ROSIE_BL_ACTIVE : (is_off ? ROSIE_BL_MUTED : ROSIE_BL_READY),
+                                act);
+        }
+    } else if (id == OID_TTS_ENGINE) {
+        settings_scan_tts_engines(s);
+        const char *cur = (s->cfg.tts_engine && *s->cfg.tts_engine) ? s->cfg.tts_engine : "supertonic3";
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "TTS ENGINES  ·  %d INSTALLED", s->tts_engine_count);
+        rosie_blur_list_set_chrome(&s->blur_list, hdr,
+                                   "+ Open TTS Folder",
+                                   "Add any engine folder with run_tts or engine.json (HTTP/ONNX/GPU)");
+        for (int i = 0; i < s->tts_engine_count; i++) {
+            RosieTtsEngineInfo info;
+            bool ok = rosie_tts_engine_probe(s->tts_engine_names[i], &info);
+            bool act = rosie_str_ieq(s->tts_engine_names[i], cur);
+            if (act) active_idx = i;
+            char badge[40];
+            if (info.device[0] && info.languages[0]) {
+                snprintf(badge, sizeof(badge), "%.18s · %.14s", info.device, info.languages);
+            } else if (info.device[0]) {
+                rosie_strlcpy(badge, info.device, sizeof(badge));
+            } else {
+                rosie_strlcpy(badge, ok ? "Ready" : "Missing", sizeof(badge));
+            }
+            rosie_blur_list_add(&s->blur_list,
+                                s->tts_engine_names[i],
+                                info.name[0] ? info.name : s->tts_engine_labels[i],
+                                badge,
+                                info.description[0] ? info.description : "Local pluggable TTS engine",
+                                "Enter Select · Space Test",
+                                act ? ROSIE_BL_ACTIVE : (ok ? ROSIE_BL_READY : ROSIE_BL_MUTED),
+                                act);
+        }
+    } else if (id == OID_TTS_VOICE) {
+        settings_scan_voices(s);
+        const char *cur = (s->cfg.tts_voice && *s->cfg.tts_voice) ? s->cfg.tts_voice : "F1";
+        const char *eng = (s->cfg.tts_engine && *s->cfg.tts_engine) ? s->cfg.tts_engine : "supertonic3";
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "SPEAKERS  ·  %s", eng);
+        rosie_blur_list_set_chrome(&s->blur_list, hdr,
+                                   "+ Open Voices Folder",
+                                   "Drop custom .wav voice clones (Chatterbox) or voice styles here");
+        for (int i = 0; i < s->tts_voice_count; i++) {
+            bool act = rosie_str_ieq(s->tts_voice_names[i], cur);
+            if (act) active_idx = i;
+            rosie_blur_list_add(&s->blur_list,
+                                s->tts_voice_names[i],
+                                s->tts_voice_labels[i],
+                                act ? "Active" : "Ready",
+                                "Press Space to preview this speaker live",
+                                "Enter Select · Space Test",
+                                act ? ROSIE_BL_ACTIVE : ROSIE_BL_READY,
+                                act);
+        }
+    } else if (id == OID_AG_SKILLS) {
+        settings_scan_skills(s);
+        uint32_t cnt = s->skills_store ? s->skills_store->count : 0u;
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "SEMANTIC SKILLS  ·  %u SAVED", cnt);
+        rosie_blur_list_set_chrome(&s->blur_list, hdr,
+                                   "+ Open Skills Folder",
+                                   "Say \"Hey Rosie, save that as a skill\" or edit .md playbooks here");
+        for (uint32_t i = 0; i < cnt; i++) {
+            const RosieSkill *sk = &s->skills_store->items[i];
+            const char *trig = (sk->n_triggers > 0 && sk->triggers[0][0]) ? sk->triggers[0] : "semantic match";
+            char sub[120];
+            if (sk->description[0]) {
+                snprintf(sub, sizeof(sub), "\"%.44s\" · %.64s", trig, sk->description);
+            } else {
+                snprintf(sub, sizeof(sub), "Trigger: \"%.64s\"", trig);
+            }
+            rosie_blur_list_add(&s->blur_list,
+                                sk->path,
+                                sk->name[0] ? sk->name : sk->slug,
+                                sk->enabled ? "On" : "Off",
+                                sub,
+                                "Enter Toggle · Del Delete",
+                                sk->enabled ? ROSIE_BL_ACTIVE : ROSIE_BL_MUTED,
+                                sk->enabled);
+        }
+        active_idx = (cnt > 0u) ? 0 : 0;
+    }
+
+    int init_sel = (prev_sel >= 0) ? prev_sel : active_idx;
+    if (!preserve_sel) {
+        rosie_blur_list_open(&s->blur_list, init_sel);
+    } else {
+        int tot = s->blur_list.count + (s->blur_list.footer_label[0] ? 1 : 0);
+        s->blur_list.sel_idx = (tot > 0) ? CLAMP(init_sel, 0, tot - 1) : 0;
+    }
+}
+
+static void settings_blur_list_apply_main_model(SettingsApp *s, const char *mid) {
+    const char *p = s->config_path;
+    if (!mid || !*mid) return;
+    if (rosie_str_ieq(mid, "remote")) {
+        s->cfg.remote_enabled = true;
+        rosie_config_write_key(p, "remote", "enabled", "true");
+    } else if (rosie_str_ieq(mid, "gemma4:e2b-cpu")) {
+        s->cfg.remote_enabled = false;
+        s->cfg.llm_use_gpu    = false;
+        s->cfg.llm_gpu_layers = 0;
+        free(s->cfg.llm_model);
+        s->cfg.llm_model = rosie_strdup("gemma4:e2b");
+        rosie_config_write_key(p, "remote", "enabled", "false");
+        rosie_config_write_key(p, "llm", "model", "\"gemma4:e2b\"");
+        rosie_config_write_key(p, "llm", "use_gpu", "false");
+        rosie_config_write_key(p, "llm", "gpu_layers", "0");
+    } else {
+        s->cfg.remote_enabled = false;
+        s->cfg.llm_use_gpu    = true;
+        s->cfg.llm_gpu_layers = 99;
+        free(s->cfg.llm_model);
+        s->cfg.llm_model = rosie_strdup(mid);
+        char qm[280];
+        snprintf(qm, sizeof(qm), "\"%s\"", mid);
+        rosie_config_write_key(p, "remote", "enabled", "false");
+        rosie_config_write_key(p, "llm", "model", qm);
+        rosie_config_write_key(p, "llm", "use_gpu", "true");
+        rosie_config_write_key(p, "llm", "gpu_layers", "99");
+    }
+}
+
+static const SettingOpt *current_opt(const SettingsApp *s);
+static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, double raw_val);
+
+static void settings_blur_list_activate(SettingsApp *s, bool secondary_test, bool is_delete) {
+    OptId id = s->blur_list_opt;
+    if (rosie_blur_list_on_footer(&s->blur_list)) {
+        if (is_delete) return;
+        const char *home = g_get_home_dir();
+        if (id == OID_HW_TIER || id == OID_AG_VISION) {
+            if (home && *home) {
+                g_autofree char *mdir = g_build_filename(home, ".local", "share", "rosie", "models", NULL);
+                settings_open_folder_async(s, mdir, "Opened models folder");
+            }
+        } else if (id == OID_TTS_ENGINE) {
+            char *tdir = rosie_tts_models_root_dir();
+            if (tdir) { settings_open_folder_async(s, tdir, "Opened TTS folder"); free(tdir); }
+        } else if (id == OID_TTS_VOICE) {
+            char edir[512];
+            if (rosie_tts_engine_dir(s->cfg.tts_engine, edir, sizeof(edir))) {
+                g_autofree char *vdir = g_build_filename(edir, "voices", NULL);
+                settings_open_folder_async(s, vdir, "Opened voices folder");
+            }
+        } else if (id == OID_AG_SKILLS && s->skills_dir[0]) {
+            settings_open_folder_async(s, s->skills_dir, "Opened skills folder");
+        }
+        return;
+    }
+
+    int idx = s->blur_list.sel_idx;
+    if (idx < 0 || idx >= s->blur_list.count) return;
+    const RosieBlurListItem *it = &s->blur_list.items[idx];
+
+    if (id == OID_AG_SKILLS) {
+        s->skill_sel_idx = idx;
+        if (is_delete) {
+            settings_exec_skill_delete(s);
+        } else {
+            settings_exec_skill_action(s);
+        }
+        settings_populate_blur_list(s, id, true);
+        return;
+    }
+
+    if (is_delete) return;
+
+    if (id == OID_HW_TIER) {
+        settings_blur_list_apply_main_model(s, it->id);
+        if (s->cfg.audio_sound_effects) settings_play_sfx_throttled(s, ROSIE_SFX_START, s->cfg.audio_sound_volume);
+        settings_populate_blur_list(s, id, true);
+        return;
+    }
+
+    if (id == OID_AG_VISION) {
+        settings_save_and_apply(s, current_opt(s), (double)idx);
+        if (s->cfg.audio_sound_effects) settings_play_sfx_throttled(s, ROSIE_SFX_START, s->cfg.audio_sound_volume);
+        settings_populate_blur_list(s, id, true);
+        return;
+    }
+
+    if (id == OID_TTS_ENGINE) {
+        if (secondary_test) {
+            /* Select & speak preview aloud */
+            settings_save_and_apply(s, current_opt(s), (double)idx);
+        } else {
+            settings_save_and_apply(s, current_opt(s), (double)idx);
+        }
+        settings_populate_blur_list(s, id, true);
+        return;
+    }
+
+    if (id == OID_TTS_VOICE) {
+        settings_save_and_apply(s, current_opt(s), (double)idx);
+        settings_populate_blur_list(s, id, true);
+        return;
+    }
+}
+
 static int cat_visible_opt_count(const SettingsApp *s, int cat_idx) {
     if (cat_idx < 0 || cat_idx >= SET_CAT_COUNT) return 0;
     int n = kCategories[cat_idx].opt_count;
@@ -1223,7 +1587,7 @@ static int opt_choice_count(const SettingsApp *s, OptId id) {
         case OID_DEBUG_MASCOT:       return 3;
         case OID_DEBUG_MASCOT_COLOR: return 3;
         case OID_LLM_PROVIDER:       return 3;
-        case OID_HW_TIER:            return 4;
+        case OID_HW_TIER:            return (s && s->main_model_count > 0) ? s->main_model_count : 4;
         case OID_LLM_N_CTX:          return 5;
         case OID_LLM_THREADS:        return 5;
         case OID_REMOVE_MODELS:      return 2;
@@ -1269,7 +1633,9 @@ static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
         case OID_DEBUG_MASCOT:       return kMascotLabels[CLAMP(idx, 0, 2)];
         case OID_DEBUG_MASCOT_COLOR: return kMascotColorLabels[CLAMP(idx, 0, 2)];
         case OID_LLM_PROVIDER:       return kLlmProvLabels[CLAMP(idx, 0, 2)];
-        case OID_HW_TIER:            return kTierLabels[CLAMP(idx, 0, 3)];
+        case OID_HW_TIER:
+            if (s && s->main_model_count > 0) return s->main_model_labels[CLAMP(idx, 0, s->main_model_count - 1)];
+            return kTierLabels[CLAMP(idx, 0, 3)];
         case OID_LLM_N_CTX:          return kLlmCtxLabels[CLAMP(idx, 0, 4)];
         case OID_LLM_THREADS:        return kLlmThrLabels[CLAMP(idx, 0, 4)];
         case OID_REMOVE_MODELS:      return kRmModLabels[CLAMP(idx, 0, 1)];
@@ -1342,7 +1708,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_LLM_PROVIDER:
             if (c->remote_enabled) return 2.0;
             return (double)find_str_idx(kLlmProvNames, 3, c->llm_provider);
-        case OID_HW_TIER:          return (double)current_hw_tier_idx(c);
+        case OID_HW_TIER:          return (double)settings_active_main_model_idx(s);
         case OID_LLM_N_CTX: {
             int best = 1;
             for (int i = 0; i < 5; i++) {
@@ -3285,6 +3651,15 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
                 cairo_fill(cr);
             }
 
+        } else if (ea_std > 0.01 && opt_uses_blur_list(opt->id)) {
+            /* Clean minimal breadcrumb inside the morphed pill while the Floating Blur List hovers above! */
+            char vbuf[64];
+            opt_format_value(s, opt, vbuf, sizeof(vbuf));
+            char pill_line[128];
+            snprintf(pill_line, sizeof(pill_line), "%s  ·  %s", opt->label, vbuf);
+            paint_soft_aura(s, cr, (double)width * 0.5, cy, 96.0, 16.0, ac, ea_std * 0.65);
+            draw_text_smooth(s, cr, pill_line, (double)width * 0.5, cy, 0, 12, 600, 1.0,
+                             0.94, 0.97, 1.0, ea_std, false, ed_moving);
         } else if (ea_std > 0.01) {
             /* Choices & Booleans gliding horizontally inside the morphed frosted pill! */
             int n = opt_choice_count(s, opt->id);
@@ -3428,8 +3803,12 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
                              row_scale, foc, opt_moving || ed_moving || swap_moving || foc_moving);
     }
 
-    /* 3. EDIT MODE: Pure live visual previews ONLY (zero redundant slop descriptions!) */
-    if (ea > 0.01) {
+    /* 3. EDIT MODE: Floating Optical-Blur List for catalogs OR live visual previews! */
+    if (s->blur_list.open_spring.value > 0.01 && s->list_dock) {
+        rosie_blur_list_draw(&s->blur_list, s->list_dock, cr, opt_cx, pill_cy, above, cols, ep);
+    }
+
+    if (ea > 0.01 && !opt_uses_blur_list(opt->id)) {
         double prev_y = pill_cy + dir * (66.0 - (1.0 - ed) * 14.0);
 
         if (opt->id == OID_EDGE_MARGIN) {
@@ -3783,10 +4162,11 @@ static void settings_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) 
     gtk_snapshot_append_scaled_texture(snap, tex, GSK_SCALING_FILTER_LINEAR, &full);
     g_object_unref(tex);
 
-    /* 2. Tight Cairo surface ONLY for the floating option/preview band (4x smaller than full window!). */
+    /* 2. Tight Cairo surface ONLY for the floating option/preview band (expands smoothly for BlurList!). */
     bool above = settings_places_above(s);
-    float band_y0 = above ? fmaxf(0.0f, (float)(pill_cy - 236.0)) : 0.0f;
-    float band_y1 = above ? (float)h : fminf((float)h, (float)(pill_cy + 236.0));
+    double band_h = (s->blur_list.open_spring.value > 0.01) ? 356.0 : 236.0;
+    float band_y0 = above ? fmaxf(0.0f, (float)(pill_cy - band_h)) : 0.0f;
+    float band_y1 = above ? (float)h : fminf((float)h, (float)(pill_cy + band_h));
     graphene_rect_t band = GRAPHENE_RECT_INIT(0.0f, band_y0, (float)w, fmaxf(4.0f, band_y1 - band_y0));
     cairo_t *cr = gtk_snapshot_append_cairo(snap, &band);
     draw_settings_floating_layer(s, cr, w, h, pill_cx, pill_cy, pill_h, ep);
@@ -3973,6 +4353,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     if (fabs(target_ch - s->choice_spring.value) < 0.002 && fabs(s->choice_spring.velocity) < 0.02) {
         vox_spring_reset(&s->choice_spring, target_ch);
     }
+    rosie_blur_list_tick(&s->blur_list, dt);
 
     if (s->mic_stream) {
         double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
@@ -4327,6 +4708,37 @@ static gboolean on_key_pressed(
         return TRUE;
     }
 
+    /* Reusable Floating Optical-Blur List controls (↑/↓ glide, Enter select/toggle, Space test, Del remove, Esc back) */
+    if (s->editing && s->blur_list.active) {
+        if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q) {
+            rosie_blur_list_close(&s->blur_list);
+            s->editing = false;
+            sync_mic_meter(s);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k || keyval == GDK_KEY_Left || keyval == GDK_KEY_h) {
+            rosie_blur_list_step(&s->blur_list, -1);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Down || keyval == GDK_KEY_j || keyval == GDK_KEY_Right || keyval == GDK_KEY_l) {
+            rosie_blur_list_step(&s->blur_list, +1);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+            settings_blur_list_activate(s, false, false);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_space) {
+            settings_blur_list_activate(s, true, false);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_BackSpace || keyval == GDK_KEY_Delete) {
+            settings_blur_list_activate(s, false, true);
+            return TRUE;
+        }
+        return TRUE;
+    }
+
     /* Interactive Voice-Mapping Tuner controls inside HUD -> Captions (↑/↓ rows, ←/→ live tune!) */
     if (s->editing && current_opt(s)->id == OID_CAPTIONS) {
         if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q ||
@@ -4425,7 +4837,7 @@ static gboolean on_key_pressed(
         const SettingOpt *opt = current_opt(s);
         s->editing = true;
         if (opt->id == OID_CAPTIONS) s->cap_row = 0;
-        if (opt->id == OID_AG_SKILLS) settings_scan_skills(s);
+        if (opt_uses_blur_list(opt->id)) settings_populate_blur_list(s, opt->id, false);
         if (opt->id == OID_PAIR_HOST) { s->net_action_msg[0] = '\0'; settings_refresh_pair_qr(s); }
         vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
         sync_mic_meter(s);
@@ -4482,7 +4894,7 @@ static gboolean on_key_pressed(
         } else {
             s->editing = true;
             if (opt->id == OID_CAPTIONS) s->cap_row = 0;
-            if (opt->id == OID_AG_SKILLS) settings_scan_skills(s);
+            if (opt_uses_blur_list(opt->id)) settings_populate_blur_list(s, opt->id, false);
             vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
             sync_mic_meter(s);
         }
@@ -4512,7 +4924,9 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
     (void)ctrl;
     SettingsApp *s = (SettingsApp *)ud;
     int dir = (dy > 0.0 || dx > 0.0) ? +1 : -1;
-    if (s->editing && s->custom_studio) {
+    if (s->editing && s->blur_list.active) {
+        rosie_blur_list_step(&s->blur_list, dir);
+    } else if (s->editing && s->custom_studio) {
         custom_studio_step_channel(s, dir, false);
     } else if (s->editing && current_opt(s)->id == OID_CAPTIONS) {
         cap_tuner_step(s, dir);
@@ -4528,6 +4942,17 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
         s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n;
     }
     return TRUE;
+}
+
+static void on_overlay_click(GtkGestureClick *g, int n_press, double x, double y, gpointer ud) {
+    (void)g; (void)n_press;
+    SettingsApp *s = (SettingsApp *)ud;
+    if (!s || !s->editing || !s->blur_list.active) return;
+    int hit = rosie_blur_list_hit_test(&s->blur_list, x, y);
+    if (hit >= 0) {
+        s->blur_list.sel_idx = hit;
+        settings_blur_list_activate(s, false, false);
+    }
 }
 
 static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, gpointer ud) {
@@ -4555,6 +4980,10 @@ static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, g
         int dir = (best >= s->cat_idx) ? +1 : -1;
         s->focus_rail = false;
         settings_switch_category(s, best, dir);
+    } else if (s->blur_list.active) {
+        rosie_blur_list_close(&s->blur_list);
+        s->editing = false;
+        sync_mic_meter(s);
     } else if (s->custom_studio) {
         double tx0 = 84.0, tw = (double)w - 178.0;
         if (x < tx0) {
@@ -4664,6 +5093,10 @@ static void on_activate(GtkApplication *app, gpointer ud) {
     gtk_overlay_add_overlay(GTK_OVERLAY(s->overlay), s->wrapper);
     gtk_window_set_child(GTK_WINDOW(s->win), s->overlay);
 
+    GtkGesture *ov_click = gtk_gesture_click_new();
+    g_signal_connect(ov_click, "pressed", G_CALLBACK(on_overlay_click), s);
+    gtk_widget_add_controller(s->overlay, GTK_EVENT_CONTROLLER(ov_click));
+
     GtkEventController *key = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
     g_signal_connect(key, "key-pressed", G_CALLBACK(on_key_pressed), s);
@@ -4722,10 +5155,13 @@ int vox_settings_run(const char *config_path) {
     vox_write_atomic(pid_file, my_pid);
 
     vox_config_load(&s.cfg, s.config_path, NULL, NULL);
+    settings_scan_main_models(&s);
     settings_scan_vlms(&s);
     settings_scan_tts_engines(&s);
     settings_scan_voices(&s);
     settings_scan_skills(&s);
+    s.list_dock = vox_dock_renderer_new();
+    rosie_blur_list_init(&s.blur_list);
     g_autofree char *colors_path = vox_theme_colors_path();
     vox_theme_load(&s.theme, colors_path);
     s.active_lang = vox_active_language(&s.paths, &s.cfg);
@@ -4780,6 +5216,7 @@ int vox_settings_run(const char *config_path) {
     g_object_unref(app);
     g_free(s.active_lang);
     g_free(s.config_path);
+    vox_dock_renderer_free(s.list_dock);
     free(s.skills_store);
     vox_config_clear(&s.cfg);
     vox_paths_clear(&s.paths);

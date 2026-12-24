@@ -3252,6 +3252,27 @@ static bool test_core_milestone14_tts_and_config(void) {
     ASSERT_TRUE(strstr(edir, "chatterbox") != NULL);
     ASSERT_TRUE(!rosie_tts_engine_dir("../etc", edir, sizeof(edir)));
 
+    /* 1d. Universal engine.json manifest probe (including OpenAI /v1/audio/speech HTTP engine) */
+    {
+        char *rt_t = rosie_user_runtime_dir();
+        char *troot = rosie_fs_join(rt_t, "rosie_test_tts_root");
+        char *teng  = rosie_fs_join(troot, "kokoro-http");
+        char *tman  = rosie_fs_join(teng, "engine.json");
+        rosie_fs_mkdir_p(teng);
+        const char *j = "{\"name\":\"Kokoro HTTP\",\"device\":\"HTTP\",\"languages\":\"EN\",\"http_url\":\"http://127.0.0.1:8880/v1/audio/speech\",\"http_model\":\"kokoro\"}";
+        ASSERT_TRUE(rosie_fs_write_atomic(tman, j, strlen(j)));
+        setenv("ROSIE_TTS_MODELS_ROOT", troot, 1);
+        RosieTtsEngineInfo einfo;
+        ASSERT_TRUE(rosie_tts_engine_probe("kokoro-http", &einfo));
+        ASSERT_STR_EQ(einfo.name, "Kokoro HTTP");
+        ASSERT_STR_EQ(einfo.device, "HTTP");
+        ASSERT_STR_EQ(einfo.http_model, "kokoro");
+        ASSERT_TRUE(einfo.ready);
+        unsetenv("ROSIE_TTS_MODELS_ROOT");
+        rosie_fs_unlink(tman);
+        free(tman); free(teng); free(troot); free(rt_t);
+    }
+
     /* 2. Verify automatic EN vs TR language detection & Turkish NFKD Unicode decomposition */
     ASSERT_STR_EQ(rosie_tts_detect_lang("Build finished with zero warnings.", "en"), "en");
     ASSERT_STR_EQ(rosie_tts_detect_lang("Görev tamamlandı, devam edelim mi?", "en"), "tr");

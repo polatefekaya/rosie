@@ -206,6 +206,7 @@ SRCS := $(CORE_SRCS) \
         src/caption.c \
         src/render.c \
         src/ui_pill.c \
+        src/ui_list.c \
         src/mascot_render.c \
         src/mascot_lab.c \
         src/picker.c \

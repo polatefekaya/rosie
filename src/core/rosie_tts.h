@@ -39,6 +39,20 @@ bool rosie_tts_models_installed(const char *model_dir);
  */
 char *rosie_tts_models_root_dir(void);
 
+typedef struct {
+    char id[64];
+    char name[64];
+    char device[32];      /* e.g. "GPU · ROCm", "CPU · ~90ms", "HTTP" */
+    char languages[32];   /* e.g. "EN/TR", "EN" */
+    char description[160];
+    char http_url[256];   /* optional OpenAI /v1/audio/speech endpoint */
+    char http_model[64];  /* optional model field for HTTP endpoint */
+    bool ready;           /* true if verified runnable on this machine */
+} RosieTtsEngineInfo;
+
+/* Probe a pluggable TTS engine folder (`engine.json` + runner/ONNX/HTTP readiness). */
+bool rosie_tts_engine_probe(const char *engine_name, RosieTtsEngineInfo *out);
+
 /* Resolve a specific pluggable TTS engine folder (`<root>/<engine_name>`). Returns true if valid. */
 bool rosie_tts_engine_dir(const char *engine_name, char *out, size_t cap);
 
