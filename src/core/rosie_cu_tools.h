@@ -123,12 +123,13 @@ typedef struct {
 } RosieScrollUntilResult;
 
 typedef struct {
-    bool     settled;
-    bool     timed_out;
-    uint32_t frames_observed;
-    uint32_t semantic_events;
-    uint32_t cyclic_ignored;
-    uint32_t elapsed_ms;
+    bool        settled;
+    bool        timed_out;
+    uint32_t    frames_observed;
+    uint32_t    semantic_events;
+    uint32_t    cyclic_ignored;
+    uint32_t    elapsed_ms;
+    RosieCuRect changed_roi; /* union bounding box of all non-cyclic dirty tiles observed */
 } RosieWatchCalmResult;
 
 typedef struct {

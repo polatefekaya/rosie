@@ -348,6 +348,7 @@ RosieWatchCalmResult rosie_cu_tool_watch_until_calm(RosieCuToolbelt *tb, RosieCu
 
     uint32_t quiet_streak = 0u;
     bool saw_real_activity = false;
+    int32_t min_x = 0x3fffffff, min_y = 0x3fffffff, max_x = -1, max_y = -1;
 
     for (uint32_t f = 0; f < max_frames; f++) {
         const uint8_t *rgba = NULL;
@@ -359,22 +360,32 @@ RosieWatchCalmResult rosie_cu_tool_watch_until_calm(RosieCuToolbelt *tb, RosieCu
         res.frames_observed++;
         res.cyclic_ignored += tb->tiles->n_cyclic;
 
-        /* Count non-cyclic, non-media dirty/semantic tiles inside ROI */
+        /* Count non-cyclic, non-media dirty/semantic tiles inside ROI & track changed_roi union */
         uint32_t active_in_roi = 0u;
         int32_t n = tb->tiles->cols * tb->tiles->rows;
         for (int32_t i = 0; i < n; i++) {
             const RosieTileCell *c = &tb->tiles->cells[i];
             if (!c->dirty_this_frame) continue;
             if (c->cls == ROSIE_TILE_CYCLIC_ANIM || c->cls == ROSIE_TILE_MEDIA_STREAM) continue;
+            int32_t tx = (i % tb->tiles->cols) * ROSIE_CU_TILE_SIZE;
+            int32_t ty = (i / tb->tiles->cols) * ROSIE_CU_TILE_SIZE;
             if (roi.w > 0 && roi.h > 0) {
-                int32_t tx = (i % tb->tiles->cols) * ROSIE_CU_TILE_SIZE;
-                int32_t ty = (i / tb->tiles->cols) * ROSIE_CU_TILE_SIZE;
                 if (tx + ROSIE_CU_TILE_SIZE <= roi.x || tx >= roi.x + roi.w ||
                     ty + ROSIE_CU_TILE_SIZE <= roi.y || ty >= roi.y + roi.h) {
                     continue;
                 }
             }
             active_in_roi++;
+            if (f > 0u) {
+                int32_t x2 = tx + ROSIE_CU_TILE_SIZE;
+                int32_t y2 = ty + ROSIE_CU_TILE_SIZE;
+                if (x2 > W) x2 = W;
+                if (y2 > H) y2 = H;
+                if (tx < min_x) min_x = tx;
+                if (ty < min_y) min_y = ty;
+                if (x2 > max_x) max_x = x2;
+                if (y2 > max_y) max_y = y2;
+            }
         }
 
         if (active_in_roi > 0u && f > 0u) {
@@ -387,6 +398,9 @@ RosieWatchCalmResult rosie_cu_tool_watch_until_calm(RosieCuToolbelt *tb, RosieCu
             if (saw_real_activity && quiet_streak >= quiet_frames_needed) {
                 res.settled = true;
                 res.elapsed_ms = (f + 1u) * poll_ms;
+                if (max_x > min_x && max_y > min_y) {
+                    res.changed_roi = (RosieCuRect){ min_x, min_y, max_x - min_x, max_y - min_y };
+                }
                 return res;
             }
         }
@@ -394,6 +408,9 @@ RosieWatchCalmResult rosie_cu_tool_watch_until_calm(RosieCuToolbelt *tb, RosieCu
         if (tb->host->sleep_ms) tb->host->sleep_ms(tb->host_ctx, poll_ms);
     }
 
+    if (max_x > min_x && max_y > min_y) {
+        res.changed_roi = (RosieCuRect){ min_x, min_y, max_x - min_x, max_y - min_y };
+    }
     res.timed_out = !res.settled;
     res.elapsed_ms = res.frames_observed * poll_ms;
     return res;

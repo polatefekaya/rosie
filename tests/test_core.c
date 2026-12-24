@@ -3366,6 +3366,133 @@ static bool test_core_backstep_verification_and_rollback(void) {
     return true;
 }
 
+/* ---------- Test 29: WATCH changed_roi, Universal LOOK & Spoken-Answer Discipline ---------- */
+typedef struct {
+    uint8_t *buf;
+    int32_t  w, h;
+    int      frame;
+} RoiWatchMock;
+
+static bool rw_capture(void *ctx, const uint8_t **rgba, int32_t *w, int32_t *h, int32_t *stride, uint64_t *ts) {
+    RoiWatchMock *m = (RoiWatchMock *)ctx;
+    int f = m->frame++;
+    memset(m->buf, 18, (size_t)m->w * (size_t)m->h * 4u);
+    /* Paint semantic update inside (320, 240, 96x64) on frames 1..2, then stay steady on frames 3..8! */
+    if (f >= 1) {
+        uint8_t val = (f == 1) ? 140u : 230u;
+        for (int32_t y = 240; y < 304; y++) {
+            for (int32_t x = 320; x < 416; x++) {
+                size_t idx = ((size_t)y * (size_t)m->w + (size_t)x) * 4u;
+                m->buf[idx + 0] = val;
+                m->buf[idx + 1] = (uint8_t)(val / 2u);
+                m->buf[idx + 2] = 60u;
+                m->buf[idx + 3] = 255u;
+            }
+        }
+    }
+    *rgba = m->buf; *w = m->w; *h = m->h; *stride = m->w * 4;
+    *ts = (uint64_t)f * 200000ULL;
+    return true;
+}
+
+typedef struct {
+    int  step;
+    int  look_calls;
+    char final_notified[256];
+} LookMockCtx;
+
+static int g_dup_type_calls = 0;
+static bool dup_type_utf8(const char *txt) { (void)txt; g_dup_type_calls++; return true; }
+static bool dup_key_combo(const char *k)   { (void)k; return true; }
+
+static bool lk_look(void *ctx, const char *q, const RosieCuRect *roi, char *out, size_t cap) {
+    (void)q; (void)roi;
+    ((LookMockCtx *)ctx)->look_calls++;
+    rosie_strlcpy(out, "A bright sunset over snowy mountains with warm orange clouds.", cap);
+    return true;
+}
+
+static void lk_notify(void *ctx, const char *title, const char *body, bool u, bool c) {
+    (void)u; (void)c;
+    if (title && strstr(title, "Finished") && body) {
+        rosie_strlcpy(((LookMockCtx *)ctx)->final_notified, body, sizeof(((LookMockCtx *)ctx)->final_notified));
+    }
+}
+
+static bool lk_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    (void)usr;
+    LookMockCtx *m = (LookMockCtx *)ctx;
+    if (strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Type hello\nDescribe the thumbnail", cap);
+        return true;
+    }
+    int st = m->step++;
+    if (st == 0) {
+        rosie_strlcpy(out, "{\"thought\":\"type once\",\"action\":\"TYPE\",\"id\":0,\"arg\":\"Hello world\",\"submit\":true}", cap);
+    } else if (st == 1) {
+        /* Attempt duplicate TYPE of exact same text -> MUST be skipped by duplicate-TYPE guard! */
+        rosie_strlcpy(out, "{\"thought\":\"retry type\",\"action\":\"TYPE\",\"id\":0,\"arg\":\"Hello world\",\"submit\":true}", cap);
+    } else if (st == 2) {
+        rosie_strlcpy(out, "{\"thought\":\"see thumbnail\",\"action\":\"LOOK\",\"id\":0,\"arg\":\"Describe the thumbnail\"}", cap);
+    } else {
+        /* Emit DONE with NO arg and boilerplate thought -> MUST speak the LOOK answer, NEVER boilerplate! */
+        rosie_strlcpy(out, "{\"thought\":\"Goal is satisfied as all steps were attempted.\",\"action\":\"DONE\"}", cap);
+    }
+    return true;
+}
+
+static bool test_core_look_changed_roi_and_spoken_answer(void) {
+    /* 1. Verify WATCH computes exact changed_roi union bbox of semantic dirty tiles! */
+    RosieCuTileEngine te;
+    ASSERT_TRUE(rosie_cu_tiles_init(&te, 640, 480));
+    RoiWatchMock rwm = { .buf = (uint8_t *)calloc(640u * 480u * 4u, 1u), .w = 640, .h = 480, .frame = 0 };
+    ASSERT_TRUE(rwm.buf != NULL);
+    RosieCuToolHost th = { .name = "mock-rw", .capture_frame = rw_capture };
+    RosieCuToolbelt tb;
+    rosie_cu_tools_init(&tb, &th, &rwm, &te, NULL, NULL, NULL);
+    RosieCuRect full = { 0, 0, 640, 480 };
+    RosieWatchCalmResult wr = rosie_cu_tool_watch_until_calm(&tb, full, 3u, 12u, 50u);
+    ASSERT_TRUE(wr.settled);
+    ASSERT_TRUE(wr.changed_roi.x >= 300 && wr.changed_roi.x <= 320);
+    ASSERT_TRUE(wr.changed_roi.y >= 224 && wr.changed_roi.y <= 240);
+    ASSERT_TRUE(wr.changed_roi.w >= 96 && wr.changed_roi.w <= 128);
+    ASSERT_TRUE(wr.changed_roi.h >= 64 && wr.changed_roi.h <= 96);
+    free(rwm.buf);
+    rosie_cu_tiles_free(&te);
+
+    /* 2. Verify LOOK action parser + duplicate-TYPE guard + Spoken-Answer Discipline on DONE! */
+    RosieAgentAction la;
+    ASSERT_TRUE(rosie_agent_parse_action("{\"thought\":\"see\",\"action\":\"LOOK\",\"arg\":\"Describe thumbnail\"}", &la));
+    ASSERT_EQ_INT(la.kind, ROSIE_AG_LOOK);
+    ASSERT_STR_EQ(la.arg1, "Describe thumbnail");
+
+    g_dup_type_calls = 0;
+    static const RosieCuInputBackend kIn = {
+        .name = "mock-lk-in", .type_utf8 = dup_type_utf8, .key_combo = dup_key_combo,
+    };
+    LookMockCtx lm;
+    memset(&lm, 0, sizeof(lm));
+    RosieAgentHost host = {
+        .name          = "mock-look-spoken",
+        .capture_scene = bs_capture_scene,
+        .look_screen   = lk_look,
+        .input         = &kIn,
+        .decide_next   = lk_decide,
+        .notify_user   = lk_notify,
+        .sleep_ms      = ma_sleep_zero,
+    };
+    RosieAgent *ag = rosie_agent_new(&host, &lm);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Describe the thumbnail", 12u));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(g_dup_type_calls, 1); /* duplicate TYPE blocked! */
+    ASSERT_EQ_INT(lm.look_calls, 1);
+    ASSERT_STR_EQ(lm.final_notified, "A bright sunset over snowy mountains with warm orange clouds.");
+    rosie_agent_free(ag);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -3397,6 +3524,7 @@ int main(void) {
     run_case("m13.5+: Drops A+B+C Full-Stack Runtime Wiring", test_core_milestone13_5_full_stack_drops_abc);
     run_case("m14: Supertonic-3 TTS, NFKD TR/EN & Config",   test_core_milestone14_tts_and_config);
     run_case("m14.5: Backstep verification & Bank-4 undo",   test_core_backstep_verification_and_rollback);
+    run_case("m14.6: WATCH changed_roi, LOOK & spoken DONE", test_core_look_changed_roi_and_spoken_answer);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

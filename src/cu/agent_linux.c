@@ -999,6 +999,112 @@ static uint32_t lx_ocr_scene(void *ctx, RosieSceneGraph *scene_io) {
     return n;
 }
 
+static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *roi_opt,
+                           char *answer_out, size_t answer_cap) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la || !answer_out || answer_cap == 0u) return false;
+    answer_out[0] = '\0';
+
+    /* Capture fresh live pixels (fall back to last frame if compositor busy) */
+    uint8_t *owned_rgb = NULL;
+    const uint8_t *src_rgb = NULL;
+    int32_t sw = 0, sh = 0;
+    if (capture_rgb_via_grim(&owned_rgb, &sw, &sh) && owned_rgb && sw > 0 && sh > 0) {
+        src_rgb = owned_rgb;
+    } else if (la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+        src_rgb = la->last_rgb;
+        sw = la->last_w;
+        sh = la->last_h;
+    } else {
+        return false;
+    }
+
+    /* Mask out Rosie's own floating HUD band so vision never reads Rosie's own status text! */
+    pthread_mutex_lock(&la->cfg_mu);
+    VoxConfig cfg_copy = la->cfg;
+    RosieCuRect self_hud = compute_self_hud_rect(sw, sh, &la->cfg);
+    pthread_mutex_unlock(&la->cfg_mu);
+
+    /* Determine crop rect: either padded `roi_opt` (for WATCH changed_roi) or full screen */
+    int32_t cx0 = 0, cy0 = 0, cx1 = sw, cy1 = sh;
+    if (roi_opt && roi_opt->w >= 32 && roi_opt->h >= 24) {
+        cx0 = roi_opt->x - 48; if (cx0 < 0) cx0 = 0;
+        cy0 = roi_opt->y - 48; if (cy0 < 0) cy0 = 0;
+        cx1 = roi_opt->x + roi_opt->w + 48; if (cx1 > sw) cx1 = sw;
+        cy1 = roi_opt->y + roi_opt->h + 48; if (cy1 > sh) cy1 = sh;
+    } else if (self_hud.h > 0) {
+        if (self_hud.y > sh / 2) cy1 = self_hud.y;
+        else if (self_hud.y == 0) cy0 = self_hud.h;
+    }
+    int32_t cw = cx1 - cx0;
+    int32_t ch = cy1 - cy0;
+    if (cw < 16 || ch < 16) { free(owned_rgb); return false; }
+
+    /* Extract crop into contiguous RGB buffer */
+    uint8_t *crop_rgb = (uint8_t *)malloc((size_t)cw * (size_t)ch * 3u);
+    if (!crop_rgb) { free(owned_rgb); return false; }
+    for (int32_t y = 0; y < ch; y++) {
+        const uint8_t *row_in = src_rgb + ((size_t)(cy0 + y) * (size_t)sw + (size_t)cx0) * 3u;
+        uint8_t *row_out = crop_rgb + ((size_t)y * (size_t)cw) * 3u;
+        memcpy(row_out, row_in, (size_t)cw * 3u);
+    }
+    free(owned_rgb);
+    owned_rgb = NULL;
+
+    /* Aspect-preserving resize to <= 896 px max edge (sharp text + natural thumbnails!) */
+    int32_t dw = cw, dh = ch;
+    const int32_t max_edge = 896;
+    if (dw > max_edge || dh > max_edge) {
+        if (dw >= dh) {
+            dh = (int32_t)((int64_t)dh * max_edge / dw);
+            dw = max_edge;
+        } else {
+            dw = (int32_t)((int64_t)dw * max_edge / dh);
+            dh = max_edge;
+        }
+        if (dw < 32) dw = 32;
+        if (dh < 32) dh = 32;
+    }
+
+    uint8_t *vbuf = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
+    if (!vbuf) { free(crop_rgb); return false; }
+    bool r_ok = rosie_cu_rgb_resize_bilinear(crop_rgb, cw, ch, vbuf, dw, dh);
+    free(crop_rgb);
+    if (!r_ok) { free(vbuf); return false; }
+
+    bool got = false;
+#ifdef ROSIE_HAS_MTMD
+    static const char *const k_look_sys =
+        "You are Rosie's eyes looking directly at the user's live desktop screenshot. "
+        "Answer the user's question accurately and naturally in 1 to 2 concise spoken sentences. "
+        "Plain prose only: no markdown, no bullet points, no brackets, no meta commentary. "
+        "When asked what someone replied or what text says, state the actual content clearly.";
+    const char *q = (question && *question) ? question : "Describe what is currently shown on screen.";
+    RosieScreenImage simg = { .rgb = vbuf, .width = dw, .height = dh };
+    double enc_ms = 0.0, tot_ms = 0.0;
+    char *resp = rosie_gemma_generate_vision(&cfg_copy, k_look_sys, q, &simg, 0.1f, 160, &enc_ms, &tot_ms);
+    if (resp && *resp) {
+        rosie_str_trim_inplace(resp);
+        /* Strip stray markdown stars/backticks for clean TTS speech */
+        size_t o = 0;
+        for (const char *p = resp; *p && o + 1u < answer_cap; p++) {
+            if (*p == '*' || *p == '`') continue;
+            answer_out[o++] = (*p == '\n' || *p == '\r') ? ' ' : *p;
+        }
+        answer_out[o] = '\0';
+        rosie_str_trim_inplace(answer_out);
+        got = (answer_out[0] != '\0');
+        fprintf(stderr, "rosie-agent: look_screen(%dx%d, %.0fms) -> %.120s\n", dw, dh, tot_ms, answer_out);
+    }
+    free(resp);
+#else
+    (void)cfg_copy;
+    (void)question;
+#endif
+    free(vbuf);
+    return got;
+}
+
 static bool lx_watch_until_calm(void *ctx, uint32_t max_secs, RosieWatchCalmResult *res_out,
                                 char *delta_summary_out, size_t delta_cap) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
@@ -1027,25 +1133,38 @@ static bool lx_watch_until_calm(void *ctx, uint32_t max_secs, RosieWatchCalmResu
         watch_roi.h = fh - self_hud.h;
     }
 
-    /* Run real 32-frame Cycle-Filtered Watcher (ignores blinking cursors & spinning loaders!) */
-    *res_out = rosie_cu_tool_watch_until_calm(&la->toolbelt, watch_roi, 3u, max_frames, poll_ms);
+    /* Run real 32-frame Cycle-Filtered Watcher (6 quiet frames ~= 2.4s calm after streaming stops!) */
+    *res_out = rosie_cu_tool_watch_until_calm(&la->toolbelt, watch_roi, 6u, max_frames, poll_ms);
 
-    /* Extract concise settled text summary (terminal -> fallback OCR) for WeaveMem & OS notification */
+    /* Extract concise summary strictly from what ACTUALLY changed (`changed_roi`), never top-bar gibberish! */
     if (delta_summary_out && delta_cap > 0) {
         if (!lx_read_terminal(la, delta_summary_out, delta_cap)) {
-            RosieSceneGraph sc = la->last_scene;
-            sc.n_nodes = 0u;
-            uint32_t on = lx_ocr_scene(la, &sc);
-            if (on > 0u) {
-                RosieStr s;
-                rosie_str_init(&s, 256);
-                uint32_t take = sc.n_nodes < 8u ? sc.n_nodes : 8u;
-                for (uint32_t i = 0; i < take; i++) {
-                    if (i > 0u) rosie_str_append(&s, " | ");
-                    rosie_str_append(&s, sc.nodes[i].label);
+            const RosieCuRect *roi = (res_out->changed_roi.w >= 32 && res_out->changed_roi.h >= 20)
+                                   ? &res_out->changed_roi : NULL;
+            if (!lx_look_screen(
+                    la,
+                    "Read and concisely summarize the newly appeared reply, message, or update shown here in 1 to 2 plain spoken sentences.",
+                    roi, delta_summary_out, delta_cap)) {
+                /* Fallback when Vision unavailable: OCR strictly inside changed_roi (if available) */
+                ensure_ocr_init(la);
+                if (roi && la->ocr && la->ocr_be && la->ocr_be->extract_roi &&
+                    la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+                    RosieSceneGraph sc;
+                    memset(&sc, 0, sizeof(sc));
+                    uint32_t on = la->ocr_be->extract_roi(la->ocr, la->last_rgb, la->last_w, la->last_h,
+                                                          la->last_w * 3, *roi, &sc);
+                    if (on > 0u) {
+                        RosieStr s;
+                        rosie_str_init(&s, 256);
+                        uint32_t take = sc.n_nodes < 8u ? sc.n_nodes : 8u;
+                        for (uint32_t i = 0; i < take; i++) {
+                            if (i > 0u) rosie_str_append(&s, " ");
+                            rosie_str_append(&s, sc.nodes[i].label);
+                        }
+                        rosie_strlcpy(delta_summary_out, s.data ? s.data : "", delta_cap);
+                        rosie_str_clear(&s);
+                    }
                 }
-                rosie_strlcpy(delta_summary_out, s.data ? s.data : "", delta_cap);
-                rosie_str_clear(&s);
             }
         }
     }
@@ -1220,6 +1339,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .run_shell         = lx_run_shell,
         .capture_scene     = lx_capture_scene,
         .visual_ground     = lx_visual_ground,
+        .look_screen       = lx_look_screen,
         .input             = rosie_cu_input_backend(),
         .decide_next       = lx_decide_next,
         .notify_user       = lx_notify_user,

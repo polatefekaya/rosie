@@ -42,32 +42,34 @@ static const char *const k_agent_sys_prompt =
     "RULE 1 (AUTONOMOUS): NEVER call ASK unless CURRENT_SUBSTEP explicitly says to ask the user AND you have not asked yet.\n"
     "RULE 2 (URLS): ALWAYS use OPEN_URL \"https://...\" to open websites/tabs — NEVER use SHELL \"firefox ...\".\n"
     "RULE 3 (CLICK BEFORE TYPE): When clicking a text input/search box to type into, describe the INPUT FIELD explicitly (e.g. \"Search text input field\", NOT just \"Search\" which hits the submit button!). Then call TYPE with \"submit\":true!\n"
-    "RULE 4 (TERMINALS & CLIs): Use READ_SCREEN to read terminal/CLI output (e.g. resume lists, errors, stages), REMEMBER to save facts, and WATCH to wait until a spinning CLI/build settles!\n"
+    "RULE 4 (TERMINALS & CLIs): Use WATCH to wait until a spinning CLI/page/reply settles, READ_SCREEN to read raw text, REMEMBER to save facts, and LOOK \"<question>\" to visually see or summarize what appeared!\n"
     "RULE 5 (SHORTCUTS FIRST): Prefer deterministic keyboard shortcuts (KEY \"Ctrl+T\", KEY \"Ctrl+L\", KEY \"Ctrl+W\", KEY \"Escape\") or OPEN_URL over visual clicks whenever a standard shortcut exists.\n"
     "RULE 6 (VERIFY & BACKSTEP): Before calling DONE, check the live screen honestly! If the last click/type missed its target or the goal is NOT actually visible on screen, emit BACKSTEP \"<what missed>\" to roll back and retry!\n"
+    "RULE 7 (VISUAL & SPOKEN ANSWERS): Whenever the user asks you to describe, explain, read, or report what is on screen (e.g. a thumbnail, image, chart, error, or a reply that just arrived), you MUST call LOOK \"<exact question>\" first, then put the ACTUAL concise spoken answer inside DONE's \"arg\" field! NEVER put meta phrases like 'Goal is satisfied' in DONE's \"arg\".\n"
     "Available OS channels:\n"
-    "  1. DONE \"<concise summary>\"              (ONLY when the goal is VISIBLY satisfied on screen!)\n"
-    "  2. BACKSTEP \"<what missed>\"              (roll back 1-2 steps via Bank-4 memory & retry differently!)\n"
-    "  3. WORKSPACE \"<1..10|next|prev>\"         (switch desktop workspace directly via compositor)\n"
-    "  4. FOCUS_WIN \"<app_or_title>\"            (switch focus to an already-open desktop window)\n"
-    "  5. OPEN_URL \"<https://...>\"              (open a webpage or new tab in the active browser)\n"
-    "  6. OPEN_APP \"<command>\"                  (launch a desktop application)\n"
-    "  7. SHELL \"<cmd>\"                         (runs in background & returns stdout — no terminal needed)\n"
-    "  8. READ_SCREEN                           (read crisp text from active terminal or OCR+A11y screen)\n"
-    "  9. CLICK <id>                            (click an exact numbered A11Y element from the list)\n"
-    " 10. FIND_CLICK \"<visual desc>\"            (locate & click ANY visible button/text input box/icon)\n"
-    " 11. TYPE \"<text>\" (\"submit\":true for Enter) OR TYPE <id> \"<text>\"\n"
-    " 12. KEY \"<combo>\"                         (Return, Escape, Tab, Ctrl+L, Ctrl+T, Ctrl+C, Up, Down)\n"
-    " 13. SCROLL up|down <1..6>                 (scroll focused pane)\n"
-    " 14. SCROLL_UNTIL \"<text>\" (arg2=\"up|down\") (smart scroll stopping the ms target text appears)\n"
-    " 15. HOVER_PROBE \"<x,y>\"                   (hover to read an unlabeled icon's tooltip)\n"
-    " 16. REMEMBER \"<key>\" (arg2=\"<value>\")     (save a fact to Bank-2 working memory)\n"
-    " 17. WATCH <2..30> \"<reason>\"              (cycle-filtered watch until CLI/page settles + notify delta)\n"
-    " 18. SCHEDULE \"<when>\" (arg2=\"<cmd>\")      (persistent OS timer via systemd/Task Scheduler)\n"
-    " 19. NOTIFY \"<short update>\"               (send a non-blocking progress update to HUD + OS)\n"
-    " 20. ASK \"<short question>\"                (ONLY if CURRENT_SUBSTEP explicitly asks the user)\n"
+    "  1. DONE \"<spoken answer/result>\" (ONLY when goal is satisfied; speak the real answer!)\n"
+    "  2. BACKSTEP \"<what missed>\" (roll back 1-2 steps via Bank-4 memory & retry differently!)\n"
+    "  3. WORKSPACE \"<1..10|next|prev>\" (switch desktop workspace via compositor)\n"
+    "  4. FOCUS_WIN \"<app_or_title>\" (focus an already-open desktop window)\n"
+    "  5. OPEN_URL \"<https://...>\" (open webpage or new tab in active browser)\n"
+    "  6. OPEN_APP \"<command>\" (launch a desktop app)\n"
+    "  7. SHELL \"<cmd>\" (runs in background & returns stdout)\n"
+    "  8. LOOK \"<question>\" (SEE live screen pixels via vision to describe images/thumbnails/replies!)\n"
+    "  9. READ_SCREEN (read crisp text from terminal or OCR+A11y)\n"
+    " 10. CLICK <id> (click exact numbered A11Y element)\n"
+    " 11. FIND_CLICK \"<visual desc>\" (locate & click ANY button/text input box/icon)\n"
+    " 12. TYPE \"<text>\" (\"submit\":true for Enter) OR TYPE <id> \"<text>\"\n"
+    " 13. KEY \"<combo>\" (Return, Escape, Tab, Ctrl+L, Ctrl+T, Ctrl+C, Up, Down)\n"
+    " 14. SCROLL up|down <1..6> (scroll focused pane)\n"
+    " 15. SCROLL_UNTIL \"<text>\" (arg2=\"up|down\") (smart scroll until target text appears)\n"
+    " 16. HOVER_PROBE \"<x,y>\" (hover to read an unlabeled icon tooltip)\n"
+    " 17. REMEMBER \"<key>\" (arg2=\"<value>\") (save fact to Bank-2 memory)\n"
+    " 18. WATCH <3..60> \"<reason>\" (cycle-filtered watch until CLI/page settles + read changed area)\n"
+    " 19. SCHEDULE \"<when>\" (arg2=\"<cmd>\") (persistent native OS timer)\n"
+    " 20. NOTIFY \"<short update>\" (non-blocking progress update)\n"
+    " 21. ASK \"<short question>\" (ONLY if CURRENT_SUBSTEP explicitly asks user)\n"
     "Output ONLY ONE compact JSON object (thought <= 12 words, then action):\n"
-    "  {\"thought\":\"short check\",\"action\":\"DONE|BACKSTEP|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|READ_SCREEN|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|SCROLL_UNTIL|HOVER_PROBE|REMEMBER|WATCH|SCHEDULE|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
+    "  {\"thought\":\"short check\",\"action\":\"DONE|BACKSTEP|LOOK|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|READ_SCREEN|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|SCROLL_UNTIL|HOVER_PROBE|REMEMBER|WATCH|SCHEDULE|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
 
 struct RosieAgent {
     RosieAgentHost     host;
@@ -104,6 +106,8 @@ struct RosieAgent {
     uint32_t           deopt_edge_id;
     char               last_shell_out[1024];
     char               last_read_text[1024];
+    char               last_look_answer[512];
+    RosieCuRect        last_watch_roi;
     char               last_diff_text[256];
     uint32_t           unchanged_streak;
     uint32_t           backstep_count;
@@ -357,6 +361,22 @@ static bool extract_json_int(const char *s, const char *key, int32_t *out) {
     return true;
 }
 
+/* Detect generic internal chain-of-thought boilerplate so Rosie NEVER speaks it aloud! */
+static bool is_meta_done_boilerplate(const char *s) {
+    if (!s || !*s) return true;
+    char low[192];
+    rosie_strlcpy(low, s, sizeof(low));
+    for (char *p = low; *p; p++) *p = (char)tolower((unsigned char)*p);
+    return strstr(low, "goal is satisfied") != NULL ||
+           strstr(low, "goal seems satisfied") != NULL ||
+           strstr(low, "goal satisfied") != NULL ||
+           strstr(low, "all steps completed") != NULL ||
+           strstr(low, "all steps were attempted") != NULL ||
+           strstr(low, "steps are complete") != NULL ||
+           strstr(low, "mission complete") != NULL ||
+           strstr(low, "task completed") != NULL;
+}
+
 static RosieAgentActionKind map_action_name(const char *name) {
     if (!name || !*name) return ROSIE_AG_NONE;
     if (rosie_str_ieq(name, "WORKSPACE") || rosie_str_ieq(name, "SWITCH_WORKSPACE")) return ROSIE_AG_WORKSPACE;
@@ -372,6 +392,9 @@ static RosieAgentActionKind map_action_name(const char *name) {
     if (rosie_str_ieq(name, "HOVER_PROBE") || rosie_str_ieq(name, "HOVER")) return ROSIE_AG_HOVER_PROBE;
     if (rosie_str_ieq(name, "READ_SCREEN") || rosie_str_ieq(name, "READ_TERMINAL") ||
         rosie_str_ieq(name, "READ")) return ROSIE_AG_READ_SCREEN;
+    if (rosie_str_ieq(name, "LOOK") || rosie_str_ieq(name, "SEE") ||
+        rosie_str_ieq(name, "DESCRIBE") || rosie_str_ieq(name, "INSPECT") ||
+        rosie_str_ieq(name, "VIEW")) return ROSIE_AG_LOOK;
     if (rosie_str_ieq(name, "REMEMBER") || rosie_str_ieq(name, "MEMORIZE")) return ROSIE_AG_REMEMBER;
     if (rosie_str_ieq(name, "SCHEDULE")) return ROSIE_AG_SCHEDULE;
     if (rosie_str_ieq(name, "SHELL")   || rosie_str_ieq(name, "BASH"))   return ROSIE_AG_SHELL;
@@ -1155,7 +1178,19 @@ static void *agent_worker_main(void *arg) {
             }
 
             case ROSIE_AG_DONE: {
-                const char *msg = act.arg1[0] ? act.arg1 : (act.thought[0] ? act.thought : "Mission complete.");
+                /* Spoken-Answer Discipline: NEVER speak internal chain-of-thought boilerplate!
+                 * Prefer real explicit DONE arg -> LOOK visual answer -> WATCH/NOTIFY summary -> "Done."
+                 */
+                const char *msg = "Done.";
+                if (act.arg1[0] && !is_meta_done_boilerplate(act.arg1)) {
+                    msg = act.arg1;
+                } else if (a->last_look_answer[0]) {
+                    msg = a->last_look_answer;
+                } else if (a->snap.last_notice[0] && !is_meta_done_boilerplate(a->snap.last_notice)) {
+                    msg = a->snap.last_notice;
+                } else if (act.arg1[0]) {
+                    msg = act.arg1;
+                }
                 /* Drop C: Persist verified UI-JIT topological graph atomically on mission completion! */
                 if (a->uijit_path[0] && a->uijit.n_edges > 0u) {
                     (void)rosie_uijit_save(&a->uijit, a->uijit_path);
@@ -1305,11 +1340,12 @@ static void *agent_worker_main(void *arg) {
 
                 pthread_mutex_lock(&a->mu);
                 a->snap.tool_hits++;
+                a->last_watch_roi = wres.changed_roi;
                 if (delta_txt[0]) {
                     rosie_strlcpy(a->last_read_text, delta_txt, sizeof(a->last_read_text));
                     rosie_cu_mem_record_interval(&a->mem, scene->win_id, delta_txt, wts);
                     rosie_cu_mem_set_reg(&a->mem, "watch_delta", delta_txt, ROSIE_REG_NEEDED_NOW,
-                                         scene->win_id, (RosieCuRect){ 0, 0, 0, 0 }, wts);
+                                         scene->win_id, wres.changed_roi, wts);
                     rosie_strlcpy(a->snap.last_notice, delta_txt, sizeof(a->snap.last_notice));
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc,
@@ -1317,7 +1353,7 @@ static void *agent_worker_main(void *arg) {
                 if (!wres.settled) {
                     rosie_strlcpy(
                         a->recovery_hint,
-                        "The screen is still updating. Your previous text/action was ALREADY sent — do NOT repeat TYPE! Call WATCH again to keep waiting, READ_SCREEN to inspect output, or DONE if finished.",
+                        "The screen is still updating. Your previous text/action was ALREADY sent — do NOT repeat TYPE! Call WATCH again to keep waiting, LOOK \"<question>\" to read what appeared, or DONE if finished.",
                         sizeof(a->recovery_hint)
                     );
                 }
@@ -1332,7 +1368,72 @@ static void *agent_worker_main(void *arg) {
                 continue;
             }
 
+            case ROSIE_AG_LOOK: {
+                /* Universal Resident-Vision Comprehension (`0 MB` extra VRAM):
+                 * sees live screen pixels to describe images/thumbnails/charts/replies naturally!
+                 */
+                chan = "Vision";
+                const char *q = act.arg1[0] ? act.arg1 : (a->snap.goal[0] ? a->snap.goal : "Describe what is currently shown on screen.");
+                pthread_mutex_lock(&a->mu);
+                rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
+                rosie_strlcpy(a->snap.status_line, "Looking at screen", sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+
+                char ans[512] = "";
+                bool looked = a->host.look_screen &&
+                              a->host.look_screen(a->host_ctx, q, NULL, ans, sizeof(ans)) && ans[0];
+                uint64_t lts = (uint64_t)rosie_time_monotonic_us();
+                pthread_mutex_lock(&a->mu);
+                if (looked) {
+                    rosie_strlcpy(a->last_look_answer, ans, sizeof(a->last_look_answer));
+                    rosie_strlcpy(a->last_read_text, ans, sizeof(a->last_read_text));
+                    rosie_cu_mem_set_reg(&a->mem, "visual_answer", ans, ROSIE_REG_NEEDED_NOW,
+                                         scene->win_id, (RosieCuRect){ 0, 0, 0, 0 }, lts);
+                    rosie_cu_mem_record_interval(&a->mem, scene->win_id, ans, lts);
+                    a->snap.vision_hits++;
+                    a->unchanged_streak = 0u;
+                    if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                    snprintf(step_desc, sizeof(step_desc), "%.110s", ans);
+                    agent_push_trail_locked(a, cur_step, chan, step_desc, "seen", true);
+                    rosie_strlcpy(a->snap.status_line, ans, sizeof(a->snap.status_line));
+                    rosie_strlcpy(a->recovery_hint,
+                                  "You now have the visual answer in LAST_READ_TEXT / visual_answer! Put that exact plain-English answer in DONE's \"arg\" field so Rosie speaks it to the user.",
+                                  sizeof(a->recovery_hint));
+                } else {
+                    rosie_strlcpy(step_desc, "Could not see screen", sizeof(step_desc));
+                    agent_push_trail_locked(a, cur_step, chan, step_desc, "no-op", false);
+                    a->unchanged_streak++;
+                }
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                continue;
+            }
+
             case ROSIE_AG_READ_SCREEN: {
+                /* If the model passed a visual/semantic question to READ_SCREEN (e.g. "describe thumbnail"),
+                 * automatically use resident Vision `look_screen` so visual queries never return raw OCR!
+                 */
+                if (act.arg1[0] && a->host.look_screen) {
+                    char ans[512] = "";
+                    if (a->host.look_screen(a->host_ctx, act.arg1, NULL, ans, sizeof(ans)) && ans[0]) {
+                        uint64_t lts = (uint64_t)rosie_time_monotonic_us();
+                        pthread_mutex_lock(&a->mu);
+                        rosie_strlcpy(a->last_look_answer, ans, sizeof(a->last_look_answer));
+                        rosie_strlcpy(a->last_read_text, ans, sizeof(a->last_read_text));
+                        rosie_cu_mem_set_reg(&a->mem, "visual_answer", ans, ROSIE_REG_NEEDED_NOW,
+                                             scene->win_id, (RosieCuRect){ 0, 0, 0, 0 }, lts);
+                        a->snap.vision_hits++;
+                        a->unchanged_streak = 0u;
+                        if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                        snprintf(step_desc, sizeof(step_desc), "%.110s", ans);
+                        agent_push_trail_locked(a, cur_step, "Vision", step_desc, "seen", true);
+                        rosie_strlcpy(a->snap.status_line, ans, sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        continue;
+                    }
+                }
                 /* Drop A: Lossless Terminal Read -> Fallback C17 PP-OCRv4 + A11y into Bank-2 & WeaveMem! */
                 chan = "Read";
                 char rbuf[1024] = "";
@@ -1794,6 +1895,8 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->recovery_hint[0] = '\0';
     a->last_shell_out[0] = '\0';
     a->last_read_text[0] = '\0';
+    a->last_look_answer[0] = '\0';
+    memset(&a->last_watch_roi, 0, sizeof(a->last_watch_roi));
     a->last_diff_text[0] = '\0';
     a->last_act_sig[0] = '\0';
     a->last_act_ok = false;

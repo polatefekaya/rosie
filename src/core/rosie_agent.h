@@ -63,6 +63,7 @@ typedef enum {
     ROSIE_AG_SCROLL_UNTIL,  /* HashME-tracked smart scroll until target text appears */
     ROSIE_AG_HOVER_PROBE,   /* tactile tooltip probe + Icon Atlas cache */
     ROSIE_AG_READ_SCREEN,   /* lossless terminal read OR C17 PP-OCRv4 + A11y text read */
+    ROSIE_AG_LOOK,          /* resident VLM visual comprehension (0 MB extra VRAM: thumbnails/charts/replies) */
     ROSIE_AG_REMEMBER,      /* store key=arg1, value=arg2 in Bank-2 Active Blackboard */
     ROSIE_AG_SCHEDULE,      /* persistent native OS timer: arg1=when_spec, arg2=goal/cmd */
     ROSIE_AG_SHELL,
@@ -140,6 +141,12 @@ typedef struct {
 
     /* Hybrid visual grounding (C17 PP-OCRv4 SOM -> UI-Venus-1.5-8B specialist fallback). */
     bool (*visual_ground)(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out);
+
+    /* Universal multimodal visual comprehension (resident VLM, 0 MB extra VRAM):
+     * inspects full screen or optional `roi_opt` (e.g. WATCH changed_roi) and answers `question`.
+     */
+    bool (*look_screen)(void *ctx, const char *question, const RosieCuRect *roi_opt,
+                        char *answer_out, size_t answer_cap);
 
     /* Pointer + keyboard execution backend (`input_wayland.c` on Linux). */
     const RosieCuInputBackend *input;
