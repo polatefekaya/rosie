@@ -42,6 +42,7 @@ void vox_paths_init(VoxPaths *p) {
     p->agent_cmd         = g_build_filename(p->dir, "agent.cmd", NULL);
     p->agent_state       = g_build_filename(p->dir, "agent_state", NULL);
     p->agent_status_json = g_build_filename(p->dir, "agent_status.json", NULL);
+    p->chat_state        = g_build_filename(p->dir, "chat_state", NULL);
 
     g_mkdir_with_parents(p->dir, 0700);
 }
@@ -74,6 +75,7 @@ void vox_paths_clear(VoxPaths *p) {
     g_clear_pointer(&p->agent_cmd, g_free);
     g_clear_pointer(&p->agent_state, g_free);
     g_clear_pointer(&p->agent_status_json, g_free);
+    g_clear_pointer(&p->chat_state, g_free);
 }
 
 bool vox_write_atomic(const char *path, const char *data) {

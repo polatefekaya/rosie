@@ -677,7 +677,11 @@ static void build_step_prompt(const RosieAgent *a,
                 a->steer_notes
             );
         } else {
-            rosie_str_append_fmt(&s, "USER_FOLLOWUP: %s\n", a->steer_notes);
+            rosie_str_append_fmt(
+                &s,
+                "USER_MIDFLIGHT_STEERING (HIGH PRIORITY — adjust your next step immediately!): %s\n",
+                a->steer_notes
+            );
         }
     }
     if (a->recovery_hint[0]) {
@@ -2424,6 +2428,25 @@ bool rosie_agent_deny(RosieAgent *a) {
     return waiting;
 }
 
+bool rosie_agent_steer(RosieAgent *a, const char *note) {
+    if (!a || !note || !*note) return false;
+    pthread_mutex_lock(&a->mu);
+    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
+        a->snap.state == ROSIE_AGENT_PAUSED) {
+        rosie_strlcpy(a->steer_notes, note, sizeof(a->steer_notes));
+        a->unchanged_streak = 0u;
+        a->n_banned_sigs    = 0u;
+        a->recovery_hint[0] = '\0';
+        snprintf(a->snap.last_notice, sizeof(a->snap.last_notice), "Steering: %.160s", note);
+        agent_emit_snapshot_locked(a);
+        pthread_cond_broadcast(&a->cv);
+        pthread_mutex_unlock(&a->mu);
+        return true;
+    }
+    pthread_mutex_unlock(&a->mu);
+    return false;
+}
+
 bool rosie_agent_reply(RosieAgent *a, const char *text) {
     if (!a || !text || !*text) return false;
     pthread_mutex_lock(&a->mu);
@@ -2434,17 +2457,35 @@ bool rosie_agent_reply(RosieAgent *a, const char *text) {
         pthread_mutex_unlock(&a->mu);
         return true;
     }
-    /* Mid-flight live steering while RUNNING / WATCHING / PAUSED! */
-    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
-        a->snap.state == ROSIE_AGENT_PAUSED) {
-        rosie_strlcpy(a->steer_notes, text, sizeof(a->steer_notes));
-        snprintf(a->snap.last_notice, sizeof(a->snap.last_notice), "Steer: %.160s", text);
-        agent_emit_snapshot_locked(a);
-        pthread_mutex_unlock(&a->mu);
-        return true;
-    }
     pthread_mutex_unlock(&a->mu);
-    return false;
+    /* Mid-flight live steering while RUNNING / WATCHING / PAUSED! */
+    return rosie_agent_steer(a, text);
+}
+
+bool rosie_agent_look_cursor(RosieAgent *a, const char *question,
+                             char *answer_out, size_t answer_cap) {
+    if (!a || !a->host.look_screen || !answer_out || answer_cap == 0) return false;
+    answer_out[0] = '\0';
+
+    RosieCuRect roi = { 0, 0, 0, 0 };
+    const RosieCuRect *roi_ptr = NULL;
+    int32_t cx = -1, cy = -1;
+    if (a->host.get_cursor_pos && a->host.get_cursor_pos(a->host_ctx, &cx, &cy) &&
+        cx >= 0 && cy >= 0) {
+        int32_t rx = cx - 320;
+        int32_t ry = cy - 240;
+        if (rx < 0) rx = 0;
+        if (ry < 0) ry = 0;
+        roi.x = rx;
+        roi.y = ry;
+        roi.w = 640;
+        roi.h = 480;
+        roi_ptr = &roi;
+    }
+    const char *q = (question && *question)
+        ? question
+        : "Briefly describe what is right under the user's cursor in 1-2 natural spoken sentences.";
+    return a->host.look_screen(a->host_ctx, q, roi_ptr, answer_out, answer_cap) && answer_out[0] != '\0';
 }
 
 void rosie_agent_get_snapshot(RosieAgent *a, RosieAgentSnapshot *out) {

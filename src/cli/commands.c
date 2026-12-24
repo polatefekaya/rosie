@@ -1243,15 +1243,37 @@ int vox_cmd_agent(const char *config_path, const char *action, const char *arg) 
         return 0;
     }
 
-    if ((g_ascii_strcasecmp(act, "run") == 0 || g_ascii_strcasecmp(act, "reply") == 0) && (!arg || !*arg)) {
+    if ((g_ascii_strcasecmp(act, "run") == 0 || g_ascii_strcasecmp(act, "reply") == 0 ||
+         g_ascii_strcasecmp(act, "steer") == 0) && (!arg || !*arg)) {
         fprintf(stderr, "Usage: rosie agent %s \"<text>\"\n", act);
         vox_paths_clear(&p);
         return 1;
     }
 
+    const char *wire_act = (g_ascii_strcasecmp(act, "look") == 0) ? "look-cursor" : act;
     g_autofree char *payload = (arg && *arg)
-        ? g_strdup_printf("%s %s", act, arg)
-        : g_strdup(act);
+        ? g_strdup_printf("%s %s", wire_act, arg)
+        : g_strdup(wire_act);
+    bool ok = vox_write_atomic(p.agent_cmd, payload);
+    vox_paths_clear(&p);
+    return ok ? 0 : 1;
+}
+
+int vox_cmd_chat(const char *config_path, const char *action, const char *arg) {
+    (void)config_path;
+    VoxPaths p = {0};
+    vox_paths_init(&p);
+
+    g_autofree char *payload = NULL;
+    if (!action || !*action || g_ascii_strcasecmp(action, "start") == 0) {
+        payload = (arg && *arg) ? g_strdup_printf("chat-start %s", arg) : g_strdup("chat-start");
+    } else if (g_ascii_strcasecmp(action, "end") == 0 || g_ascii_strcasecmp(action, "stop") == 0) {
+        payload = g_strdup("chat-end");
+    } else {
+        payload = (arg && *arg)
+            ? g_strdup_printf("chat %s %s", action, arg)
+            : g_strdup_printf("chat %s", action);
+    }
     bool ok = vox_write_atomic(p.agent_cmd, payload);
     vox_paths_clear(&p);
     return ok ? 0 : 1;

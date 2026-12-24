@@ -161,10 +161,13 @@ typedef struct {
     bool (*visual_ground)(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out);
 
     /* Universal multimodal visual comprehension (resident VLM, 0 MB extra VRAM):
-     * inspects full screen or optional `roi_opt` (e.g. WATCH changed_roi) and answers `question`.
+     * inspects full screen or optional `roi_opt` (e.g. WATCH changed_roi or cursor ROI) and answers `question`.
      */
     bool (*look_screen)(void *ctx, const char *question, const RosieCuRect *roi_opt,
                         char *answer_out, size_t answer_cap);
+
+    /* Optional pointer position query for Pointer-Aware Vision Co-Pilot ("what is this?"). */
+    bool (*get_cursor_pos)(void *ctx, int32_t *x_out, int32_t *y_out);
 
     /* Pointer + keyboard execution backend (`input_wayland.c` on Linux). */
     const RosieCuInputBackend *input;
@@ -236,6 +239,15 @@ bool rosie_agent_deny(RosieAgent *a);
 
 /* Answer an active ASK prompt OR inject live mid-flight steering while RUNNING/WATCHING! */
 bool rosie_agent_reply(RosieAgent *a, const char *text);
+
+/* Explicit mid-flight steering while RUNNING / WATCHING / PAUSED without stopping the mission. */
+bool rosie_agent_steer(RosieAgent *a, const char *note);
+
+/* Pointer-Aware Vision Co-Pilot: crops a crisp 640x480 ROI around the live pointer (if host
+ * provides `get_cursor_pos`) and queries `look_screen` without interrupting background tasks.
+ */
+bool rosie_agent_look_cursor(RosieAgent *a, const char *question,
+                             char *answer_out, size_t answer_cap);
 
 /* Thread-safe copy of the latest agent HUD snapshot. */
 void            rosie_agent_get_snapshot(RosieAgent *a, RosieAgentSnapshot *out);

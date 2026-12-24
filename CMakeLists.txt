@@ -40,6 +40,7 @@ add_library(rosie_core STATIC
     src/core/rosie_cu_ground.c
     src/core/rosie_cu_tools.c
     src/core/rosie_skills.c
+    src/core/rosie_chat.c
     src/core/rosie_agent.c
     src/core/rosie_tts.c
 )

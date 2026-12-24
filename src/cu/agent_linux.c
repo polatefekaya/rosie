@@ -75,6 +75,11 @@ struct RosieLinuxAgent {
 
     uint32_t                    last_notif_id;
     pthread_mutex_t             cfg_mu;
+
+    /* Milestone 16: Continuous Voice Chat + Optional VWP1 Thin-Client Offloading */
+    RosieChatSession            chat;
+    pthread_mutex_t             chat_mu;
+    RosieRemoteClient          *remote_cli;
 };
 
 /* ---------- Subprocess & JSON Helpers ---------- */
@@ -730,35 +735,50 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
 
     pthread_mutex_lock(&la->cfg_mu);
     VoxConfig cfg_copy = la->cfg;
+    RosieRemoteClient *rcli = la->remote_cli;
     pthread_mutex_unlock(&la->cfg_mu);
+
+    bool is_planner      = (strstr(sys_prompt, "task planner") != NULL);
+    bool is_skill_author = (strstr(sys_prompt, "Rosie Skill Markdown") != NULL);
+    bool is_chat         = (strstr(sys_prompt, "continuous hands-free voice chat") != NULL);
+    int  max_tok         = is_skill_author ? 900 : (is_chat ? 220 : 320);
+    (void)is_planner;
+
+    /* Milestone 16: Transparent VWP1 GPU offloading when thin-client Remote mode is connected! */
+    if (rcli && (rosie_remote_get_caps(rcli) & VWP_CAP_LLM)) {
+        if (rosie_remote_llm_request(rcli, sys_prompt, user_prompt, NULL, 0u,
+                                     (uint16_t)max_tok, raw_out, raw_cap, 30000)) {
+            fprintf(stderr, "rosie-agent: decide [remote VWP1] -> %.200s\n", raw_out);
+            fflush(stderr);
+            return true;
+        }
+    }
 
     char *resp = NULL;
 #ifdef ROSIE_HAS_MTMD
-    /* Give Gemma 4 LIVE EYES on action steps; skip vision on pure-text Step-0 task planner
-     * and Semantic Skill Markdown authoring (~80-250 ms, higher token budget for full .md!).
+    /* Give Gemma 4 LIVE EYES on action steps; skip vision on pure-text Step-0 task planner,
+     * continuous chat turns, and Semantic Skill Markdown authoring (~80-250 ms!).
      */
-    bool is_planner = (strstr(sys_prompt, "task planner") != NULL);
-    bool is_skill_author = (strstr(sys_prompt, "Rosie Skill Markdown") != NULL);
-    int max_tok = is_skill_author ? 900 : 320;
-    if (!is_planner && !is_skill_author && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+    if (!is_planner && !is_skill_author && !is_chat && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
         const int32_t vw = 640, vh = 640;
         uint8_t *vbuf = (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u);
         if (vbuf) {
             if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
                 RosieScreenImage simg = { .rgb = vbuf, .width = vw, .height = vh };
                 resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt, user_prompt,
-                                                   &simg, 0.0f, max_tok, NULL, NULL);
+                                                   &simg, is_chat ? 0.4f : 0.0f, max_tok, NULL, NULL);
             }
             free(vbuf);
         }
     }
     if (!resp) {
-        resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt, 0.0f, max_tok, NULL, NULL);
+        resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt,
+                                         is_chat ? 0.4f : 0.0f, max_tok, NULL, NULL);
     }
 #else
     const VoxLlmBackend *llm = vox_llm_backend();
     if (llm && llm->transform) {
-        resp = llm->transform(&cfg_copy, user_prompt, sys_prompt, "agent", NULL, NULL);
+        resp = llm->transform(&cfg_copy, user_prompt, sys_prompt, is_chat ? "chat" : "agent", NULL, NULL);
     }
 #endif
     if (!resp) return false;
@@ -767,6 +787,25 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
     fflush(stderr);
     free(resp);
     return true;
+}
+
+static bool lx_get_cursor_pos(void *ctx, int32_t *x_out, int32_t *y_out) {
+    (void)ctx;
+    if (!x_out || !y_out) return false;
+    ensure_hyprland_sig_env();
+    const char *argv[] = { "hyprctl", "cursorpos", NULL };
+    int rc = -1;
+    g_autofree char *out = spawn_capture_stdout(argv, &rc);
+    if (rc != 0 || !out) return false;
+    int cx = -1, cy = -1;
+    if (sscanf(out, "%d , %d", &cx, &cy) == 2 || sscanf(out, "%d,%d", &cx, &cy) == 2) {
+        if (cx >= 0 && cy >= 0) {
+            *x_out = (int32_t)cx;
+            *y_out = (int32_t)cy;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void on_dbus_notif_action(uint32_t notif_id, const char *action_id, void *user) {
@@ -1294,6 +1333,15 @@ static void lx_on_snapshot(void *ctx, const RosieAgentSnapshot *snap) {
         rosie_vision_specialist_unload(la->specialist);
     }
 
+    /* Feed completed background task results right back into continuous chat memory! */
+    if (snap->state == ROSIE_AGENT_DONE && snap->status_line[0]) {
+        pthread_mutex_lock(&la->chat_mu);
+        if (rosie_chat_is_active(&la->chat)) {
+            rosie_chat_record_task_result(&la->chat, snap->goal, snap->status_line);
+        }
+        pthread_mutex_unlock(&la->chat_mu);
+    }
+
     if (la->ui_cb) {
         UiDispatchMsg *m = g_new0(UiDispatchMsg, 1);
         m->la = la;
@@ -1319,6 +1367,8 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     RosieLinuxAgent *la = (RosieLinuxAgent *)calloc(1u, sizeof(RosieLinuxAgent));
     if (!la) return NULL;
     pthread_mutex_init(&la->cfg_mu, NULL);
+    pthread_mutex_init(&la->chat_mu, NULL);
+    rosie_chat_init(&la->chat);
     reload_owned_config(la);
     vox_paths_init(&la->paths);
     la->ui_cb = on_ui_snap;
@@ -1353,6 +1403,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .capture_scene     = lx_capture_scene,
         .visual_ground     = lx_visual_ground,
         .look_screen       = lx_look_screen,
+        .get_cursor_pos    = lx_get_cursor_pos,
         .input             = rosie_cu_input_backend(),
         .decide_next       = lx_decide_next,
         .notify_user       = lx_notify_user,
@@ -1413,8 +1464,16 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     la->last_rgb = NULL;
     vox_paths_clear(&la->paths);
     vox_config_clear(&la->cfg);
+    pthread_mutex_destroy(&la->chat_mu);
     pthread_mutex_destroy(&la->cfg_mu);
     free(la);
+}
+
+void rosie_linux_agent_set_remote(RosieLinuxAgent *la, RosieRemoteClient *remote_cli) {
+    if (!la) return;
+    pthread_mutex_lock(&la->cfg_mu);
+    la->remote_cli = remote_cli;
+    pthread_mutex_unlock(&la->cfg_mu);
 }
 
 void rosie_linux_agent_update_config(RosieLinuxAgent *la, const VoxConfig *cfg) {
@@ -1489,10 +1548,118 @@ bool rosie_linux_agent_reply(RosieLinuxAgent *la, const char *text) {
     return la && la->agent && rosie_agent_reply(la->agent, text);
 }
 
+bool rosie_linux_agent_steer(RosieLinuxAgent *la, const char *note) {
+    return la && la->agent && rosie_agent_steer(la->agent, note);
+}
+
+bool rosie_linux_agent_look_cursor(RosieLinuxAgent *la, const char *question,
+                                   char *answer_out, size_t answer_cap) {
+    return la && la->agent && rosie_agent_look_cursor(la->agent, question, answer_out, answer_cap);
+}
+
 void rosie_linux_agent_get_snapshot(RosieLinuxAgent *la, RosieAgentSnapshot *out) {
     if (la && la->agent) rosie_agent_get_snapshot(la->agent, out);
 }
 
 RosieAgentState rosie_linux_agent_get_state(RosieLinuxAgent *la) {
     return (la && la->agent) ? rosie_agent_get_state(la->agent) : ROSIE_AGENT_IDLE;
+}
+
+void rosie_linux_agent_chat_start(RosieLinuxAgent *la, const char *lang) {
+    if (!la) return;
+    pthread_mutex_lock(&la->chat_mu);
+    rosie_chat_start(&la->chat, lang);
+    pthread_mutex_unlock(&la->chat_mu);
+    if (la->paths.chat_state) vox_write_atomic(la->paths.chat_state, "active");
+}
+
+void rosie_linux_agent_chat_end(RosieLinuxAgent *la) {
+    if (!la) return;
+    pthread_mutex_lock(&la->chat_mu);
+    rosie_chat_end(&la->chat);
+    pthread_mutex_unlock(&la->chat_mu);
+    if (la->paths.chat_state) unlink(la->paths.chat_state);
+}
+
+bool rosie_linux_agent_is_chatting(RosieLinuxAgent *la) {
+    if (!la) return false;
+    pthread_mutex_lock(&la->chat_mu);
+    bool act = rosie_chat_is_active(&la->chat);
+    pthread_mutex_unlock(&la->chat_mu);
+    return act;
+}
+
+bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance, RosieChatReply *reply_out) {
+    if (!la || !user_utterance || !*user_utterance || !reply_out) return false;
+    memset(reply_out, 0, sizeof(*reply_out));
+
+    /* Gather live background task status so Rosie knows what she is doing while chatting! */
+    char task_status[256] = "";
+    RosieAgentSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    rosie_linux_agent_get_snapshot(la, &snap);
+    if (snap.state == ROSIE_AGENT_RUNNING || snap.state == ROSIE_AGENT_WATCHING ||
+        snap.state == ROSIE_AGENT_ASKING || snap.state == ROSIE_AGENT_CONFIRMING) {
+        snprintf(task_status, sizeof(task_status), "%s: %.180s",
+                 rosie_agent_state_name(snap.state),
+                 snap.status_line[0] ? snap.status_line : snap.goal);
+    }
+
+    char *prompt = (char *)calloc(1u, 4096u);
+    char *raw    = (char *)calloc(1u, 1024u);
+    if (!prompt || !raw) {
+        free(prompt);
+        free(raw);
+        return false;
+    }
+
+    pthread_mutex_lock(&la->chat_mu);
+    if (!rosie_chat_is_active(&la->chat)) {
+        rosie_chat_start(&la->chat, la->cfg.primary_language ? la->cfg.primary_language : "en");
+        if (la->paths.chat_state) vox_write_atomic(la->paths.chat_state, "active");
+    }
+    rosie_chat_build_prompt(&la->chat, user_utterance, task_status, NULL, prompt, 4096u);
+    pthread_mutex_unlock(&la->chat_mu);
+
+    bool ok = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
+              rosie_chat_parse_reply(raw, reply_out);
+
+    /* Pointer-Aware Vision Co-Pilot inside chat: if model asks to look at cursor, inspect & re-answer! */
+    if (ok && reply_out->look_cursor) {
+        char vis_ans[384] = "";
+        if (rosie_linux_agent_look_cursor(la, user_utterance, vis_ans, sizeof(vis_ans)) && vis_ans[0]) {
+            pthread_mutex_lock(&la->chat_mu);
+            rosie_chat_build_prompt(&la->chat, user_utterance, task_status, vis_ans, prompt, 4096u);
+            pthread_mutex_unlock(&la->chat_mu);
+            RosieChatReply vis_rep;
+            if (lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
+                rosie_chat_parse_reply(raw, &vis_rep)) {
+                *reply_out = vis_rep;
+                reply_out->look_cursor = true;
+            } else {
+                rosie_strlcpy(reply_out->say, vis_ans, sizeof(reply_out->say));
+            }
+        }
+    }
+
+    free(prompt);
+    free(raw);
+    if (!ok) return false;
+
+    pthread_mutex_lock(&la->chat_mu);
+    rosie_chat_append(&la->chat, ROSIE_CHAT_ROLE_USER, user_utterance);
+    rosie_chat_append(&la->chat, ROSIE_CHAT_ROLE_ASSISTANT, reply_out->say);
+    if (reply_out->end_chat) {
+        rosie_chat_end(&la->chat);
+        if (la->paths.chat_state) unlink(la->paths.chat_state);
+    }
+    pthread_mutex_unlock(&la->chat_mu);
+
+    /* Seamless background task handoff / live steering while chatting! */
+    if (reply_out->steer[0]) {
+        (void)rosie_linux_agent_steer(la, reply_out->steer);
+    } else if (reply_out->task[0]) {
+        (void)rosie_linux_agent_start(la, reply_out->task);
+    }
+    return true;
 }

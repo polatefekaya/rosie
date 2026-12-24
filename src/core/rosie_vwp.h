@@ -44,6 +44,9 @@ typedef enum {
 #define VWP_CAP_OPUS  (1u << 1)
 #define VWP_CAP_EDIT  (1u << 2)
 #define VWP_CAP_HIST  (1u << 3)
+#define VWP_CAP_LLM   (1u << 4)
+#define VWP_CAP_TTS   (1u << 5)
+#define VWP_CAP_AGENT (1u << 6)
 
 /* Header flags */
 #define VWP_FLAG_EDIT           (1u << 0) /* START: Voice Edit mode (selection attached) */
@@ -68,9 +71,16 @@ typedef enum {
     VWP_MSG_LANG      = 0x0B,
     VWP_MSG_HIST_REQ  = 0x0C,
     VWP_MSG_HIST_DATA = 0x0D,
-    VWP_MSG_PING      = 0x0E,
-    VWP_MSG_PONG      = 0x0F,
-    VWP_MSG_ERROR     = 0x10,
+    VWP_MSG_PING       = 0x0E,
+    VWP_MSG_PONG       = 0x0F,
+    VWP_MSG_ERROR      = 0x10,
+    /* Milestone 16: Full Remote LLM / Vision / TTS / Agent Offloading */
+    VWP_MSG_LLM_REQ    = 0x11,
+    VWP_MSG_LLM_RESP   = 0x12,
+    VWP_MSG_TTS_REQ    = 0x13,
+    VWP_MSG_TTS_AUDIO  = 0x14,
+    VWP_MSG_AGENT_CMD  = 0x15,
+    VWP_MSG_AGENT_SNAP = 0x16,
 } VwpMsgType;
 
 typedef enum {
@@ -204,11 +214,65 @@ typedef struct {
     char     message[192];
 } VwpErrorMsg;
 
+typedef struct {
+    uint32_t req_id;
+    uint16_t max_tokens;
+    char    *sys_prompt;   /* heap-allocated (freed by vwp_llm_req_clear) */
+    char    *user_prompt;  /* heap-allocated (freed by vwp_llm_req_clear) */
+    uint8_t *image_bytes;  /* optional JPEG/PNG/RGB blob for remote vision */
+    uint32_t image_len;
+} VwpLlmReqMsg;
+
+typedef struct {
+    uint32_t req_id;
+    bool     ok;
+    char    *text;         /* heap-allocated (freed by vwp_llm_resp_clear) */
+} VwpLlmRespMsg;
+
+typedef struct {
+    uint32_t req_id;
+    uint16_t speed_x100;   /* e.g. 100 = 1.00x */
+    char     lang[16];
+    char     voice[64];
+    char    *text;         /* heap-allocated (freed by vwp_tts_req_clear) */
+} VwpTtsReqMsg;
+
+typedef struct {
+    uint32_t req_id;
+    bool     ok;
+    uint8_t  codec;        /* VWP_CODEC_PCM16 */
+    uint32_t sample_rate;  /* e.g. 24000 or 44100 */
+    uint8_t *audio_bytes;  /* heap-allocated (freed by vwp_tts_audio_clear) */
+    uint32_t audio_len;
+} VwpTtsAudioMsg;
+
+typedef struct {
+    uint32_t req_id;
+    char     cmd[32];      /* "run", "chat", "steer", "reply", "approve", "deny", "stop", ... */
+    char    *arg;          /* heap-allocated (freed by vwp_agent_cmd_clear) */
+} VwpAgentCmdMsg;
+
+typedef struct {
+    uint8_t  state;
+    uint8_t  phase;
+    uint16_t step;
+    uint16_t max_steps;
+    char     channel[16];
+    char     status_line[220];
+    char     prompt_text[220];
+    char     last_notice[200];
+} VwpAgentSnapMsg;
+
 /* Clear heap fields of decoded messages */
 void vwp_start_clear(VwpStartMsg *m);
 void vwp_preview_clear(VwpPreviewMsg *m);
 void vwp_final_clear(VwpFinalMsg *m);
 void vwp_hist_data_clear(VwpHistDataMsg *m);
+void vwp_llm_req_clear(VwpLlmReqMsg *m);
+void vwp_llm_resp_clear(VwpLlmRespMsg *m);
+void vwp_tts_req_clear(VwpTtsReqMsg *m);
+void vwp_tts_audio_clear(VwpTtsAudioMsg *m);
+void vwp_agent_cmd_clear(VwpAgentCmdMsg *m);
 
 /* ---------- Encoders (each resets `out` and writes a complete VWP1 frame) ---------- */
 bool vwp_encode_auth(VwpBuf *out, uint32_t seq, const char *token, const char *device_name);
@@ -227,6 +291,12 @@ bool vwp_encode_hist_data(VwpBuf *out, uint32_t seq, const VwpHistItem *items, u
 bool vwp_encode_ping(VwpBuf *out, uint32_t seq, int64_t client_us);
 bool vwp_encode_pong(VwpBuf *out, uint32_t seq, int64_t client_us, int64_t server_wall_ms);
 bool vwp_encode_error(VwpBuf *out, uint32_t seq, uint16_t code, const char *msg);
+bool vwp_encode_llm_req(VwpBuf *out, uint32_t seq, const VwpLlmReqMsg *m);
+bool vwp_encode_llm_resp(VwpBuf *out, uint32_t seq, uint32_t req_id, bool ok, const char *text);
+bool vwp_encode_tts_req(VwpBuf *out, uint32_t seq, const VwpTtsReqMsg *m);
+bool vwp_encode_tts_audio(VwpBuf *out, uint32_t seq, const VwpTtsAudioMsg *m);
+bool vwp_encode_agent_cmd(VwpBuf *out, uint32_t seq, uint32_t req_id, const char *cmd, const char *arg);
+bool vwp_encode_agent_snap(VwpBuf *out, uint32_t seq, const VwpAgentSnapMsg *m);
 
 /* ---------- Decoders (accept payload after 8-byte header, or full frame for FINAL) ---------- */
 bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out);
@@ -241,6 +311,12 @@ bool vwp_decode_hist_data(const uint8_t *payload, size_t len, VwpHistDataMsg *ou
 bool vwp_decode_ping(const uint8_t *payload, size_t len, int64_t *client_us_out);
 bool vwp_decode_pong(const uint8_t *payload, size_t len, VwpPingPongMsg *out);
 bool vwp_decode_error(const uint8_t *payload, size_t len, VwpErrorMsg *out);
+bool vwp_decode_llm_req(const uint8_t *payload, size_t len, VwpLlmReqMsg *out);
+bool vwp_decode_llm_resp(const uint8_t *payload, size_t len, VwpLlmRespMsg *out);
+bool vwp_decode_tts_req(const uint8_t *payload, size_t len, VwpTtsReqMsg *out);
+bool vwp_decode_tts_audio(const uint8_t *payload, size_t len, VwpTtsAudioMsg *out);
+bool vwp_decode_agent_cmd(const uint8_t *payload, size_t len, VwpAgentCmdMsg *out);
+bool vwp_decode_agent_snap(const uint8_t *payload, size_t len, VwpAgentSnapMsg *out);
 
 #ifdef __cplusplus
 }

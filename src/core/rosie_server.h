@@ -16,6 +16,7 @@
 
 #include "rosie_config.h"
 #include "rosie_pipeline.h"
+#include "rosie_vwp.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -74,6 +75,35 @@ typedef struct {
     /* Optional: deliver remote "Desktop Mic" dictation straight into the desktop's active window! */
     void (*deliver_to_desktop)(const char *text, bool auto_submit, void *userdata);
 
+    /* Optional (Milestone 16): remote GPU LLM/Vision offloading (`VWP_MSG_LLM_REQ`). */
+    bool (*llm_generate)(
+        const char    *sys_prompt,
+        const char    *user_prompt,
+        const uint8_t *image_opt,
+        uint32_t       image_len,
+        uint16_t       max_tokens,
+        char          *out,
+        size_t         out_cap,
+        void          *userdata
+    );
+
+    /* Optional (Milestone 16): remote neural TTS synthesis (`VWP_MSG_TTS_REQ`).
+     * Caller frees `*pcm16_out` via free().
+     */
+    bool (*tts_synthesize)(
+        const char *text,
+        const char *lang,
+        const char *voice,
+        double      speed,
+        int16_t   **pcm16_out,
+        size_t     *n_samples_out,
+        uint32_t   *sample_rate_out,
+        void       *userdata
+    );
+
+    /* Optional (Milestone 16): remote desktop agent control (`VWP_MSG_AGENT_CMD`). */
+    bool (*agent_cmd)(const char *cmd, const char *arg, void *userdata);
+
     /* Optional override for server cert directory (NULL -> default ~/.local/share/rosie/server). */
     const char *cert_dir_override;
 
@@ -104,6 +134,9 @@ RosieServer *rosie_server_start(
 
 /* Hot-update the auth token without restarting the server (for instant token rotation). */
 void rosie_server_set_token(RosieServer *srv, const char *new_token);
+
+/* Broadcast live host agent snapshot to all authenticated remote clients (Milestone 16). */
+void rosie_server_broadcast_agent_snap(RosieServer *srv, const VwpAgentSnapMsg *snap);
 
 /* Snapshot live server status (thread-safe, lock-minimal). */
 void rosie_server_get_status(const RosieServer *srv, RosieServerStatus *out);

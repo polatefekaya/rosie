@@ -192,12 +192,17 @@ typedef enum {
     JOB_FINAL = 0,
     JOB_BG_CHUNK,
     JOB_PREVIEW,
+    JOB_LLM_REQ,
+    JOB_TTS_REQ,
 } ServerJobKind;
 
 typedef struct ServerJob {
     ServerJobKind      kind;
     uint64_t           conn_id;
     uint32_t           session_seq;
+    uint32_t           req_id;
+    uint16_t           max_tokens;
+    uint16_t           speed_x100;
     RosieCleanupMode   cleanup_mode;
     bool               commands_enabled;
     bool               trailing_space;
@@ -207,11 +212,16 @@ typedef struct ServerJob {
     bool               is_edit;
     bool               desktop_mic;
     char               lang[16];
+    char               voice[64];
     char               app_profile[32];
     char               cursor_context[192];
     char              *edit_selection;
     char              *pause_buffer;
     char              *committed_prefix;
+    char              *llm_sys;
+    char              *llm_user;
+    uint8_t           *llm_img;
+    uint32_t           llm_img_len;
     float             *pcm;
     size_t             pcm_len;
     size_t             chunk_end;      /* absolute sample index for JOB_BG_CHUNK */
@@ -323,6 +333,9 @@ static void job_free(ServerJob *j) {
     free(j->edit_selection);
     free(j->pause_buffer);
     free(j->committed_prefix);
+    free(j->llm_sys);
+    free(j->llm_user);
+    free(j->llm_img);
     free(j->pcm);
     free(j);
 }
@@ -711,6 +724,84 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
     cfg.commands_enabled       = j->commands_enabled;
     cfg.asr_trailing_space     = j->trailing_space;
     cfg.commands_trailing_send = j->trailing_send;
+
+    if (j->kind == JOB_LLM_REQ) {
+        VwpBuf frame;
+        vwp_buf_init(&frame, 1024);
+        char *reply = (char *)calloc(1u, 4096u);
+        bool ok = false;
+        if (reply) {
+            if (srv->hooks.llm_generate) {
+                ok = srv->hooks.llm_generate(
+                    j->llm_sys ? j->llm_sys : "",
+                    j->llm_user ? j->llm_user : "",
+                    j->llm_img, j->llm_img_len,
+                    j->max_tokens ? j->max_tokens : 256u,
+                    reply, 4096u, srv->hooks.userdata
+                );
+            } else {
+                const RosiePipelineLlmOps *ops = srv->hooks.llm_ops ? srv->hooks.llm_ops
+                                                                    : rosie_pipeline_gemma_llm_ops();
+                if (ops && ops->cleanup) {
+                    char *r = ops->cleanup(&cfg, j->llm_sys ? j->llm_sys : "",
+                                           j->llm_user ? j->llm_user : "", NULL, NULL);
+                    if (r) {
+                        rosie_strlcpy(reply, r, 4096u);
+                        free(r);
+                        ok = true;
+                    }
+                }
+            }
+        }
+        if (vwp_encode_llm_resp(&frame, j->session_seq, j->req_id, ok, reply ? reply : "")) {
+            client_send_vwp(srv, j->conn_id, &frame);
+        }
+        free(reply);
+        vwp_buf_clear(&frame);
+        rosie_mutex_lock(&srv->mu);
+        srv->total_requests++;
+        rosie_mutex_unlock(&srv->mu);
+        rosie_config_clear(&cfg);
+        return;
+    }
+
+    if (j->kind == JOB_TTS_REQ) {
+        VwpBuf frame;
+        vwp_buf_init(&frame, 4096);
+        int16_t *pcm16 = NULL;
+        size_t   nsamp = 0;
+        uint32_t sr    = 24000u;
+        bool     ok    = false;
+        if (srv->hooks.tts_synthesize && j->llm_user && j->llm_user[0]) {
+            double spd = (j->speed_x100 > 0u) ? ((double)j->speed_x100 / 100.0) : 1.0;
+            ok = srv->hooks.tts_synthesize(
+                j->llm_user, j->lang, j->voice, spd, &pcm16, &nsamp, &sr, srv->hooks.userdata
+            );
+        }
+        /* Clamp audio bytes safely under VWP_MAX_FRAME_BYTES */
+        size_t abytes = (ok && pcm16 && nsamp > 0u) ? (nsamp * sizeof(int16_t)) : 0u;
+        if (abytes > VWP_MAX_FRAME_BYTES - 128u) {
+            abytes = (VWP_MAX_FRAME_BYTES - 128u) & ~(size_t)1u;
+        }
+        VwpTtsAudioMsg am;
+        memset(&am, 0, sizeof(am));
+        am.req_id      = j->req_id;
+        am.ok          = ok && abytes > 0u;
+        am.codec       = (uint8_t)VWP_CODEC_PCM16;
+        am.sample_rate = sr;
+        am.audio_bytes = (uint8_t *)pcm16;
+        am.audio_len   = (uint32_t)abytes;
+        if (vwp_encode_tts_audio(&frame, j->session_seq, &am)) {
+            client_send_vwp(srv, j->conn_id, &frame);
+        }
+        free(pcm16);
+        vwp_buf_clear(&frame);
+        rosie_mutex_lock(&srv->mu);
+        srv->total_requests++;
+        rosie_mutex_unlock(&srv->mu);
+        rosie_config_clear(&cfg);
+        return;
+    }
 
     if (j->kind == JOB_PREVIEW) {
         /* Skip stale preview immediately if session already stopped or cancelled */
@@ -1196,7 +1287,11 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
         memset(&hm, 0, sizeof(hm));
         hm.status       = token_ok ? VWP_AUTH_OK : VWP_AUTH_BAD_TOKEN;
         hm.caps         = (uint8_t)(VWP_CAP_PCM16 | (rosie_codec_has_opus() ? VWP_CAP_OPUS : 0u) |
-                                    VWP_CAP_EDIT | VWP_CAP_HIST);
+                                    VWP_CAP_EDIT | VWP_CAP_HIST |
+                                    ((srv->hooks.llm_generate || srv->hooks.llm_ops ||
+                                      rosie_pipeline_gemma_llm_ops()) ? VWP_CAP_LLM : 0u) |
+                                    (srv->hooks.tts_synthesize ? VWP_CAP_TTS : 0u) |
+                                    (srv->hooks.agent_cmd ? VWP_CAP_AGENT : 0u));
         hm.cleanup_mode = (uint8_t)cfg.cleanup_mode;
         rosie_strlcpy(hm.model, cfg.llm_model ? cfg.llm_model : "gemma4:e4b", sizeof(hm.model));
         rosie_strlcpy(hm.primary_lang, cfg.primary_language ? cfg.primary_language : "en",
@@ -1554,6 +1649,57 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
             break;
         }
 
+        case VWP_MSG_LLM_REQ: {
+            VwpLlmReqMsg lreq;
+            if (!vwp_decode_llm_req(payload, plen, &lreq)) break;
+            ServerJob *lj = (ServerJob *)calloc(1, sizeof(*lj));
+            if (lj) {
+                lj->kind        = JOB_LLM_REQ;
+                lj->conn_id     = cli->conn_id;
+                lj->session_seq = hdr.seq;
+                lj->req_id      = lreq.req_id;
+                lj->max_tokens  = lreq.max_tokens;
+                lj->llm_sys     = lreq.sys_prompt;  lreq.sys_prompt  = NULL;
+                lj->llm_user    = lreq.user_prompt; lreq.user_prompt = NULL;
+                lj->llm_img     = lreq.image_bytes; lreq.image_bytes = NULL;
+                lj->llm_img_len = lreq.image_len;   lreq.image_len   = 0;
+                job_enqueue(srv, lj);
+            }
+            vwp_llm_req_clear(&lreq);
+            break;
+        }
+
+        case VWP_MSG_TTS_REQ: {
+            VwpTtsReqMsg treq;
+            if (!vwp_decode_tts_req(payload, plen, &treq)) break;
+            ServerJob *tj = (ServerJob *)calloc(1, sizeof(*tj));
+            if (tj) {
+                tj->kind        = JOB_TTS_REQ;
+                tj->conn_id     = cli->conn_id;
+                tj->session_seq = hdr.seq;
+                tj->req_id      = treq.req_id;
+                tj->speed_x100  = treq.speed_x100;
+                rosie_strlcpy(tj->lang, treq.lang, sizeof(tj->lang));
+                rosie_strlcpy(tj->voice, treq.voice, sizeof(tj->voice));
+                tj->llm_user    = treq.text; treq.text = NULL;
+                job_enqueue(srv, tj);
+            }
+            vwp_tts_req_clear(&treq);
+            break;
+        }
+
+        case VWP_MSG_AGENT_CMD: {
+            VwpAgentCmdMsg acmd;
+            if (!vwp_decode_agent_cmd(payload, plen, &acmd)) break;
+            bool ok = srv->hooks.agent_cmd &&
+                      srv->hooks.agent_cmd(acmd.cmd, acmd.arg ? acmd.arg : "", srv->hooks.userdata);
+            if (!ok && vwp_encode_error(&out, hdr.seq, 501, "Remote agent command not enabled on host")) {
+                client_send_vwp_direct(cli, &out);
+            }
+            vwp_agent_cmd_clear(&acmd);
+            break;
+        }
+
         default:
             break;
     }
@@ -1782,6 +1928,29 @@ void rosie_server_set_token(RosieServer *srv, const char *new_token) {
     rosie_mutex_lock(&srv->mu);
     rosie_strlcpy(srv->auth_token, new_token, sizeof(srv->auth_token));
     rosie_mutex_unlock(&srv->mu);
+}
+
+void rosie_server_broadcast_agent_snap(RosieServer *srv, const VwpAgentSnapMsg *snap) {
+    if (!srv || !snap) return;
+    VwpBuf frame;
+    vwp_buf_init(&frame, 512);
+    if (!vwp_encode_agent_snap(&frame, 0u, snap)) {
+        vwp_buf_clear(&frame);
+        return;
+    }
+    uint64_t ids[ROSIE_SERVER_MAX_CLIENTS];
+    int n_ids = 0;
+    rosie_mutex_lock(&srv->mu);
+    for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
+        if (srv->clients[i].in_use && srv->clients[i].state == CLI_STATE_READY) {
+            ids[n_ids++] = srv->clients[i].conn_id;
+        }
+    }
+    rosie_mutex_unlock(&srv->mu);
+    for (int i = 0; i < n_ids; i++) {
+        (void)client_send_vwp(srv, ids[i], &frame);
+    }
+    vwp_buf_clear(&frame);
 }
 
 void rosie_server_get_status(const RosieServer *srv, RosieServerStatus *out) {

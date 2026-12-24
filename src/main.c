@@ -27,8 +27,9 @@ static void print_help(void) {
         "  translate [toggle|start|cancel]  One-pass speech-to-translated-text (0 extra VRAM)\n"
         "  meeting [hub|start|system|stop|pause|bookmark|note|ask|miss|subtitles|pick|list|transcribe <file>]\n"
         "                          Local dual-track Meeting & System-Audio mode (no cloud bot)\n"
-        "  agent [hub|run <goal>|status|reply <msg>|approve|deny|pause|resume|stop]\n"
+        "  agent [hub|run <goal>|status|reply <msg>|steer <note>|look [q]|approve|deny|pause|resume|stop]\n"
         "                          Live Hybrid Desktop Agent (Gemma 4 + AT-SPI2 + Vulkan + Voice)\n"
+        "  chat [start|end|<msg>]  Continuous hands-free voice chat with background task handoff\n"
         "  speak \"<text>\" [voice]  Speak text aloud locally via Supertonic-3 ONNX TTS (0 MB VRAM)\n"
         "  vocab [list|add <word>|rm <word>]  Manage personal spelling vocabulary\n"
         "  snippet [list|add <key> <text>|rm <key>]  Manage 0 ms voice text macros\n"
@@ -124,6 +125,24 @@ int main(int argc, char **argv) {
             joined[pos] = '\0';
         }
         return vox_cmd_agent(cfg_path, extra1, joined[0] ? joined : extra2);
+    }
+    if (strcmp(subcmd, "chat") == 0) {
+        char joined[512] = "";
+        size_t pos = 0;
+        for (int i = arg_start + 1; i < argc; i++) {
+            if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--position") == 0 || strcmp(argv[i], "--palette") == 0) {
+                i++;
+                continue;
+            }
+            if (argv[i][0] == '-') continue;
+            if (pos > 0 && pos + 1 < sizeof(joined)) joined[pos++] = ' ';
+            size_t alen = strlen(argv[i]);
+            if (pos + alen >= sizeof(joined)) alen = sizeof(joined) - 1 - pos;
+            memcpy(joined + pos, argv[i], alen);
+            pos += alen;
+            joined[pos] = '\0';
+        }
+        return vox_cmd_chat(cfg_path, extra1, joined[0] ? joined : extra2);
     }
     if (strcmp(subcmd, "skill") == 0) {
         char joined[512] = "";

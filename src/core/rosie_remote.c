@@ -47,6 +47,20 @@ struct RosieRemoteClient {
     float                pcm_accum[ROSIE_NET_FRAME_SAMPLES];
     size_t               pcm_accum_len;
 
+    /* Milestone 16: Synchronous RPC slots (LLM + TTS) matched by req_id */
+    uint32_t             next_rpc_id;
+    uint32_t             llm_wait_id;
+    bool                 llm_done;
+    bool                 llm_ok;
+    char                *llm_text;
+
+    uint32_t             tts_wait_id;
+    bool                 tts_done;
+    bool                 tts_ok;
+    uint32_t             tts_sr;
+    uint8_t             *tts_bytes;
+    uint32_t             tts_len;
+
     atomic_bool          stop_flag;
 #ifdef _WIN32
     HANDLE               thread;
@@ -81,6 +95,8 @@ static void drop_connection(RosieRemoteClient *cli, const char *reason) {
         cli->encoder = NULL;
     }
     cli->pcm_accum_len = 0;
+    if (cli->llm_wait_id) { cli->llm_ok = false; cli->llm_done = true; }
+    if (cli->tts_wait_id) { cli->tts_ok = false; cli->tts_done = true; }
     if (reason && *reason) rosie_strlcpy(cli->last_error, reason, sizeof(cli->last_error));
     rosie_mutex_unlock(&cli->mu);
     rosie_mutex_unlock(&cli->send_mu);
@@ -200,6 +216,52 @@ static void dispatch_server_msg(RosieRemoteClient *cli, const uint8_t *msg, size
             break;
         }
 
+        case VWP_MSG_LLM_RESP: {
+            VwpLlmRespMsg lr;
+            if (vwp_decode_llm_resp(payload, plen, &lr)) {
+                rosie_mutex_lock(&cli->mu);
+                if (cli->llm_wait_id != 0u && lr.req_id == cli->llm_wait_id) {
+                    free(cli->llm_text);
+                    cli->llm_text = lr.text;
+                    lr.text       = NULL;
+                    cli->llm_ok   = lr.ok;
+                    cli->llm_done = true;
+                }
+                rosie_mutex_unlock(&cli->mu);
+                vwp_llm_resp_clear(&lr);
+            }
+            break;
+        }
+
+        case VWP_MSG_TTS_AUDIO: {
+            VwpTtsAudioMsg ta;
+            if (vwp_decode_tts_audio(payload, plen, &ta)) {
+                rosie_mutex_lock(&cli->mu);
+                if (cli->tts_wait_id != 0u && ta.req_id == cli->tts_wait_id) {
+                    free(cli->tts_bytes);
+                    cli->tts_bytes = ta.audio_bytes;
+                    cli->tts_len   = ta.audio_len;
+                    cli->tts_sr    = ta.sample_rate;
+                    ta.audio_bytes = NULL;
+                    ta.audio_len   = 0;
+                    cli->tts_ok    = ta.ok;
+                    cli->tts_done  = true;
+                }
+                rosie_mutex_unlock(&cli->mu);
+                vwp_tts_audio_clear(&ta);
+            }
+            break;
+        }
+
+        case VWP_MSG_AGENT_SNAP: {
+            if (!cli->cbs.on_agent_snap) break;
+            VwpAgentSnapMsg snap;
+            if (vwp_decode_agent_snap(payload, plen, &snap)) {
+                cli->cbs.on_agent_snap(&snap, cli->cbs.userdata);
+            }
+            break;
+        }
+
         case VWP_MSG_ERROR: {
             VwpErrorMsg em;
             if (vwp_decode_error(payload, plen, &em)) {
@@ -217,10 +279,12 @@ static void dispatch_server_msg(RosieRemoteClient *cli, const uint8_t *msg, size
 }
 
 static bool connect_once(RosieRemoteClient *cli) {
-    if (!cli->params.host[0] || cli->params.port <= 0) {
-        rosie_mutex_lock(&cli->mu);
-        rosie_strlcpy(cli->last_error, "Remote host not configured", sizeof(cli->last_error));
-        rosie_mutex_unlock(&cli->mu);
+    if (!cli || !cli->params.host[0] || cli->params.port <= 0) {
+        if (cli) {
+            rosie_mutex_lock(&cli->mu);
+            rosie_strlcpy(cli->last_error, "Remote host not configured", sizeof(cli->last_error));
+            rosie_mutex_unlock(&cli->mu);
+        }
         return false;
     }
 
@@ -403,6 +467,8 @@ void rosie_remote_destroy(RosieRemoteClient *cli) {
 #endif
     }
     drop_connection(cli, NULL);
+    free(cli->llm_text);
+    free(cli->tts_bytes);
     rosie_ws_reader_clear(&cli->ws_rx);
     rosie_tls_client_ctx_destroy(cli->tls_ctx);
     rosie_mutex_destroy(&cli->send_mu);
@@ -622,6 +688,230 @@ bool rosie_remote_ping(RosieRemoteClient *cli) {
     VwpBuf buf;
     vwp_buf_init(&buf, 32);
     bool ok = vwp_encode_ping(&buf, seq, rosie_time_monotonic_us()) && remote_send_vwp(cli, &buf);
+    vwp_buf_clear(&buf);
+    return ok;
+}
+
+uint8_t rosie_remote_get_caps(const RosieRemoteClient *cli) {
+    if (!cli) return 0u;
+    RosieRemoteClient *m = (RosieRemoteClient *)cli;
+    rosie_mutex_lock(&m->mu);
+    uint8_t caps = cli->authenticated ? cli->hello.caps : 0u;
+    rosie_mutex_unlock(&m->mu);
+    return caps;
+}
+
+bool rosie_remote_llm_request(
+    RosieRemoteClient *cli,
+    const char        *sys_prompt,
+    const char        *user_prompt,
+    const uint8_t     *image_opt,
+    uint32_t           image_len,
+    uint16_t           max_tokens,
+    char              *out,
+    size_t             out_cap,
+    int                timeout_ms
+) {
+    if (!cli || !out || out_cap == 0) return false;
+    out[0] = '\0';
+    if (timeout_ms <= 0) timeout_ms = 30000;
+
+    rosie_mutex_lock(&cli->mu);
+    if (!cli->authenticated || !cli->conn) {
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+    uint32_t seq    = ++cli->next_seq;
+    uint32_t req_id = ++cli->next_rpc_id;
+    if (req_id == 0u) req_id = ++cli->next_rpc_id;
+    free(cli->llm_text);
+    cli->llm_text    = NULL;
+    cli->llm_wait_id = req_id;
+    cli->llm_done    = false;
+    cli->llm_ok      = false;
+    rosie_mutex_unlock(&cli->mu);
+
+    VwpLlmReqMsg req;
+    memset(&req, 0, sizeof(req));
+    req.req_id      = req_id;
+    req.max_tokens  = max_tokens ? max_tokens : 256u;
+    req.sys_prompt  = (char *)(sys_prompt ? sys_prompt : "");
+    req.user_prompt = (char *)(user_prompt ? user_prompt : "");
+    req.image_bytes = (uint8_t *)image_opt;
+    req.image_len   = image_opt ? image_len : 0u;
+
+    VwpBuf buf;
+    vwp_buf_init(&buf, 512u + req.image_len);
+    bool sent = vwp_encode_llm_req(&buf, seq, &req) && remote_send_vwp(cli, &buf);
+    vwp_buf_clear(&buf);
+    if (!sent) {
+        rosie_mutex_lock(&cli->mu);
+        cli->llm_wait_id = 0u;
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+
+    int64_t deadline = rosie_time_monotonic_us() + (int64_t)timeout_ms * 1000;
+    bool got = false, ok = false;
+    while (rosie_time_monotonic_us() < deadline && !atomic_load(&cli->stop_flag)) {
+        rosie_mutex_lock(&cli->mu);
+        if (cli->llm_done) {
+            got = true;
+            ok  = cli->llm_ok;
+            if (ok && cli->llm_text) rosie_strlcpy(out, cli->llm_text, out_cap);
+            free(cli->llm_text);
+            cli->llm_text    = NULL;
+            cli->llm_wait_id = 0u;
+            rosie_mutex_unlock(&cli->mu);
+            break;
+        }
+        rosie_mutex_unlock(&cli->mu);
+        rosie_sleep_ms(5);
+    }
+    if (!got) {
+        rosie_mutex_lock(&cli->mu);
+        cli->llm_wait_id = 0u;
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+    return ok && out[0] != '\0';
+}
+
+bool rosie_remote_tts_request(
+    RosieRemoteClient *cli,
+    const char        *text,
+    const char        *lang,
+    const char        *voice,
+    double             speed,
+    double             volume,
+    float            **pcm44_out,
+    size_t            *n_out,
+    int                timeout_ms
+) {
+    if (!cli || !text || !*text || !pcm44_out || !n_out) return false;
+    *pcm44_out = NULL;
+    *n_out     = 0;
+    if (timeout_ms <= 0) timeout_ms = 25000;
+
+    rosie_mutex_lock(&cli->mu);
+    if (!cli->authenticated || !cli->conn || !(cli->hello.caps & VWP_CAP_TTS)) {
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+    uint32_t seq    = ++cli->next_seq;
+    uint32_t req_id = ++cli->next_rpc_id;
+    if (req_id == 0u) req_id = ++cli->next_rpc_id;
+    free(cli->tts_bytes);
+    cli->tts_bytes   = NULL;
+    cli->tts_len     = 0;
+    cli->tts_wait_id = req_id;
+    cli->tts_done    = false;
+    cli->tts_ok      = false;
+    rosie_mutex_unlock(&cli->mu);
+
+    VwpTtsReqMsg req;
+    memset(&req, 0, sizeof(req));
+    req.req_id     = req_id;
+    double sp_cl   = ROSIE_CLAMP(speed > 0.1 ? speed : 1.0, 0.5, 2.0);
+    req.speed_x100 = (uint16_t)(sp_cl * 100.0 + 0.5);
+    rosie_strlcpy(req.lang, (lang && *lang) ? lang : "en", sizeof(req.lang));
+    rosie_strlcpy(req.voice, (voice && *voice) ? voice : "default", sizeof(req.voice));
+    req.text       = (char *)text;
+
+    VwpBuf buf;
+    vwp_buf_init(&buf, 256);
+    bool sent = vwp_encode_tts_req(&buf, seq, &req) && remote_send_vwp(cli, &buf);
+    vwp_buf_clear(&buf);
+    if (!sent) {
+        rosie_mutex_lock(&cli->mu);
+        cli->tts_wait_id = 0u;
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+
+    int64_t deadline = rosie_time_monotonic_us() + (int64_t)timeout_ms * 1000;
+    uint8_t *raw_bytes = NULL;
+    uint32_t raw_len   = 0;
+    uint32_t src_sr    = 24000u;
+    bool got = false, ok = false;
+    while (rosie_time_monotonic_us() < deadline && !atomic_load(&cli->stop_flag)) {
+        rosie_mutex_lock(&cli->mu);
+        if (cli->tts_done) {
+            got       = true;
+            ok        = cli->tts_ok;
+            raw_bytes = cli->tts_bytes;
+            raw_len   = cli->tts_len;
+            src_sr    = cli->tts_sr ? cli->tts_sr : 24000u;
+            cli->tts_bytes   = NULL;
+            cli->tts_len     = 0;
+            cli->tts_wait_id = 0u;
+            rosie_mutex_unlock(&cli->mu);
+            break;
+        }
+        rosie_mutex_unlock(&cli->mu);
+        rosie_sleep_ms(5);
+    }
+    if (!got) {
+        rosie_mutex_lock(&cli->mu);
+        cli->tts_wait_id = 0u;
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+    if (!ok || !raw_bytes || raw_len < 2u) {
+        free(raw_bytes);
+        return false;
+    }
+
+    /* Convert LE PCM16 @ src_sr -> 44.1 kHz float mono with volume scaling */
+    size_t src_n = raw_len / 2u;
+    double ratio = 44100.0 / (double)src_sr;
+    size_t dst_n = (size_t)((double)src_n * ratio + 0.5);
+    if (dst_n == 0u) {
+        free(raw_bytes);
+        return false;
+    }
+    float *out_pcm = (float *)malloc(dst_n * sizeof(float));
+    if (!out_pcm) {
+        free(raw_bytes);
+        return false;
+    }
+    float gain = (float)ROSIE_CLAMP(volume > 0.0 ? volume : 0.85, 0.05, 1.5);
+    for (size_t i = 0; i < dst_n; i++) {
+        double pos = (double)i / ratio;
+        size_t i0  = (size_t)pos;
+        if (i0 >= src_n) i0 = src_n - 1u;
+        size_t i1  = (i0 + 1u < src_n) ? (i0 + 1u) : i0;
+        double frac = pos - (double)i0;
+        int16_t s0 = (int16_t)((uint16_t)raw_bytes[i0 * 2u] | ((uint16_t)raw_bytes[i0 * 2u + 1u] << 8));
+        int16_t s1 = (int16_t)((uint16_t)raw_bytes[i1 * 2u] | ((uint16_t)raw_bytes[i1 * 2u + 1u] << 8));
+        float f0 = (float)s0 / 32768.0f;
+        float f1 = (float)s1 / 32768.0f;
+        float v  = (f0 + (f1 - f0) * (float)frac) * gain;
+        if (v > 0.98f) v = 0.98f;
+        if (v < -0.98f) v = -0.98f;
+        out_pcm[i] = v;
+    }
+    free(raw_bytes);
+    *pcm44_out = out_pcm;
+    *n_out     = dst_n;
+    return true;
+}
+
+bool rosie_remote_agent_cmd(RosieRemoteClient *cli, const char *cmd, const char *arg) {
+    if (!cli || !cmd || !*cmd) return false;
+    rosie_mutex_lock(&cli->mu);
+    if (!cli->authenticated || !cli->conn) {
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+    uint32_t seq    = ++cli->next_seq;
+    uint32_t req_id = ++cli->next_rpc_id;
+    rosie_mutex_unlock(&cli->mu);
+
+    VwpBuf buf;
+    vwp_buf_init(&buf, 256);
+    bool ok = vwp_encode_agent_cmd(&buf, seq, req_id, cmd, arg ? arg : "") &&
+              remote_send_vwp(cli, &buf);
     vwp_buf_clear(&buf);
     return ok;
 }

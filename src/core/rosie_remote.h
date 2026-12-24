@@ -40,6 +40,7 @@ typedef struct {
     void (*on_final)(const VwpFinalMsg *final_msg, void *userdata);
     void (*on_lang_sync)(const char *lang, void *userdata);
     void (*on_history)(const VwpHistDataMsg *hist, void *userdata);
+    void (*on_agent_snap)(const VwpAgentSnapMsg *snap, void *userdata);
     void (*on_error)(uint16_t code, const char *message, void *userdata);
     void *userdata;
 } RosieRemoteCallbacks;
@@ -99,6 +100,40 @@ bool rosie_remote_request_history(RosieRemoteClient *cli, int64_t since_ts, uint
 
 /* Send immediate RTT probe (result updates status.rtt_ms). */
 bool rosie_remote_ping(RosieRemoteClient *cli);
+
+/* Negotiated server capabilities bitmask (VWP_CAP_*). */
+uint8_t rosie_remote_get_caps(const RosieRemoteClient *cli);
+
+/* Milestone 16: Remote GPU LLM/Vision inference over warm TLS 1.3 VWP1 link (0 MB local VRAM!). */
+bool rosie_remote_llm_request(
+    RosieRemoteClient *cli,
+    const char        *sys_prompt,
+    const char        *user_prompt,
+    const uint8_t     *image_opt,
+    uint32_t           image_len,
+    uint16_t           max_tokens,
+    char              *out,
+    size_t             out_cap,
+    int                timeout_ms
+);
+
+/* Milestone 16: Remote neural TTS synthesis over TLS 1.3 VWP1 -> returns 44.1 kHz float mono PCM.
+ * Caller frees `*pcm44_out` via free(). Matches `RosieTtsRemoteFn` cleanly!
+ */
+bool rosie_remote_tts_request(
+    RosieRemoteClient *cli,
+    const char        *text,
+    const char        *lang,
+    const char        *voice,
+    double             speed,
+    double             volume,
+    float            **pcm44_out,
+    size_t            *n_out,
+    int                timeout_ms
+);
+
+/* Milestone 16: Send a remote desktop agent control command ("run", "chat", "steer", "stop", ...). */
+bool rosie_remote_agent_cmd(RosieRemoteClient *cli, const char *cmd, const char *arg);
 
 /* Snapshot current connection status, RTT, TLS version, and server info. */
 void rosie_remote_get_status(const RosieRemoteClient *cli, RosieRemoteStatus *out);

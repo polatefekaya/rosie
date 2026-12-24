@@ -523,6 +523,39 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
         return ROSIE_AVCMD_HUB;
     }
 
+    /* 1b) Continuous voice chat triggers (bilingual EN + TR) */
+    if (rosie_str_eq(f, "chat") || rosie_str_eq(f, "rosie chat") ||
+        rosie_str_eq(f, "start chat") || rosie_str_eq(f, "lets chat") ||
+        rosie_str_eq(f, "let s chat") || rosie_str_eq(f, "chat with me") ||
+        rosie_str_eq(f, "talk to me") || rosie_str_eq(f, "sohbet edelim") ||
+        rosie_str_eq(f, "sohbet başlat") || rosie_str_eq(f, "konuşalım")) {
+        free(folded_raw);
+        return ROSIE_AVCMD_CHAT_START;
+    }
+    if (rosie_str_eq(f, "stop chat") || rosie_str_eq(f, "end chat") ||
+        rosie_str_eq(f, "exit chat") || rosie_str_eq(f, "bye rosie") ||
+        rosie_str_eq(f, "goodbye rosie") || rosie_str_eq(f, "sohbeti bitir") ||
+        rosie_str_eq(f, "sohbeti kapat") || rosie_str_eq(f, "görüşürüz rosie")) {
+        free(folded_raw);
+        return ROSIE_AVCMD_CHAT_END;
+    }
+
+    /* 1c) Pointer-aware vision co-pilot triggers ("what is this?" / "bu ne?") */
+    if (!is_confirming && !is_asking) {
+        if (rosie_str_eq(f, "what is this") || rosie_str_eq(f, "what s this") ||
+            rosie_str_eq(f, "whats this") || rosie_str_eq(f, "what is under my mouse") ||
+            rosie_str_eq(f, "what is under my cursor") || rosie_str_eq(f, "explain this") ||
+            rosie_str_eq(f, "bu ne") || rosie_str_eq(f, "bunu açıkla") ||
+            rosie_str_eq(f, "ekranda ne var") || rosie_str_eq(f, "faremin altında ne var")) {
+            if (arg_out && arg_cap > 0) {
+                rosie_strlcpy(arg_out, text, arg_cap);
+                rosie_str_trim_inplace(arg_out);
+            }
+            free(folded_raw);
+            return ROSIE_AVCMD_LOOK_CURSOR;
+        }
+    }
+
     /* 2) Context-sensitive Confirmation (ONLY when agent is waiting on Tier-2 Approve/Deny) */
     if (is_confirming) {
         if (rosie_str_eq(f, "approve") || rosie_str_eq(f, "yes") || rosie_str_eq(f, "confirm") ||
@@ -610,11 +643,23 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
     /* 5) Explicit mid-flight steering ("tell agent ..." / "steer agent ..." / "ajana söyle ...") */
     if (is_running) {
         static const char *const kSteerPfx[] = {
-            "tell agent", "steer agent", "tell rosie", "ajana söyle",
+            "tell agent", "steer agent", "steer rosie", "tell rosie", "ajana söyle",
         };
         for (size_t i = 0; i < ROSIE_ARRAY_LEN(kSteerPfx); i++) {
             if (strip_orig_prefix_words(text, kSteerPfx[i], arg_out, arg_cap)) {
-                return ROSIE_AVCMD_REPLY;
+                return ROSIE_AVCMD_STEER;
+            }
+        }
+    }
+
+    /* 5b) Start chat with an immediate opening prompt ("rosie chat <msg>" / "sohbet <msg>") */
+    {
+        static const char *const kChatPfx[] = {
+            "rosie chat", "chat with me", "start chat", "sohbet edelim",
+        };
+        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kChatPfx); i++) {
+            if (strip_orig_prefix_words(text, kChatPfx[i], arg_out, arg_cap)) {
+                return ROSIE_AVCMD_CHAT_START;
             }
         }
     }

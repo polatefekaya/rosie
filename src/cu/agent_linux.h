@@ -15,6 +15,8 @@
 
 #include "config.h"
 #include "core/rosie_agent.h"
+#include "core/rosie_chat.h"
+#include "core/rosie_remote.h"
 #include "state.h"
 
 #include <stdbool.h>
@@ -30,6 +32,9 @@ void             rosie_linux_agent_free(RosieLinuxAgent *la);
 
 void rosie_linux_agent_update_config(RosieLinuxAgent *la, const VoxConfig *cfg);
 
+/* Optional Milestone 16 thin-client remote VWP1 offloading (0 MB local VRAM when connected!). */
+void rosie_linux_agent_set_remote(RosieLinuxAgent *la, RosieRemoteClient *remote_cli);
+
 /* Mission & live controls (thread-safe, callable from HUD, CLI IPC, D-Bus, or voice). */
 bool            rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal);
 bool            rosie_linux_agent_skill_save(RosieLinuxAgent *la, const char *hint);
@@ -40,7 +45,16 @@ void            rosie_linux_agent_resume(RosieLinuxAgent *la);
 bool            rosie_linux_agent_approve(RosieLinuxAgent *la);
 bool            rosie_linux_agent_deny(RosieLinuxAgent *la);
 bool            rosie_linux_agent_reply(RosieLinuxAgent *la, const char *text);
+bool            rosie_linux_agent_steer(RosieLinuxAgent *la, const char *note);
+bool            rosie_linux_agent_look_cursor(RosieLinuxAgent *la, const char *question,
+                                              char *answer_out, size_t answer_cap);
 void            rosie_linux_agent_get_snapshot(RosieLinuxAgent *la, RosieAgentSnapshot *out);
 RosieAgentState rosie_linux_agent_get_state(RosieLinuxAgent *la);
+
+/* Milestone 16: Continuous "Hey Rosie, chat" conversation + seamless background task handoff. */
+void rosie_linux_agent_chat_start(RosieLinuxAgent *la, const char *lang);
+void rosie_linux_agent_chat_end(RosieLinuxAgent *la);
+bool rosie_linux_agent_is_chatting(RosieLinuxAgent *la);
+bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance, RosieChatReply *reply_out);
 
 #endif /* ROSIE_CU_AGENT_LINUX_H */

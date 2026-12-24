@@ -40,6 +40,7 @@ typedef struct {
     char *agent_cmd;         /* Atomic IPC command file for live Hybrid Agent (`rosie agent ...`) */
     char *agent_state;       /* Current live agent state (`idle|running|confirming|asking|...`) */
     char *agent_status_json; /* Live JSON status snapshot for `rosie agent status` */
+    char *chat_state;        /* `"active"` while continuous hands-free voice chat mode is active */
 } VoxPaths;
 
 typedef struct {

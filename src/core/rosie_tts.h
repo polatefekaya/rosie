@@ -62,6 +62,15 @@ void rosie_tts_set_engine(RosieTts *tts, const char *engine_name);
 /* True if TTS is currently synthesizing or playing audio aloud. */
 bool rosie_tts_is_speaking(const RosieTts *tts);
 
+/* True while TTS is speaking OR within `cooldown_ms` after playback ended (blocks speaker-bleed false wakes!). */
+bool rosie_tts_in_echo_guard(const RosieTts *tts, int cooldown_ms);
+
+/* Optional remote TTS synthesis hook (for VWP1 thin-client offloading, 0 MB local VRAM!). */
+typedef bool (*RosieTtsRemoteFn)(const char *text, const char *lang, const char *voice,
+                                 float speed, float volume, float **pcm_out, size_t *n_out,
+                                 void *userdata);
+void rosie_tts_set_remote_fn(RosieTts *tts, RosieTtsRemoteFn fn, void *userdata);
+
 /* Instant <20 ms barge-in stop (cancels active PipeWire playback & clears pending queue). */
 void rosie_tts_stop(RosieTts *tts);
 

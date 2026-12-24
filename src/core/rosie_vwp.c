@@ -247,6 +247,35 @@ void vwp_hist_data_clear(VwpHistDataMsg *m) {
     m->count = 0;
 }
 
+void vwp_llm_req_clear(VwpLlmReqMsg *m) {
+    if (!m) return;
+    free(m->sys_prompt);  m->sys_prompt  = NULL;
+    free(m->user_prompt); m->user_prompt = NULL;
+    free(m->image_bytes); m->image_bytes = NULL;
+    m->image_len = 0;
+}
+
+void vwp_llm_resp_clear(VwpLlmRespMsg *m) {
+    if (!m) return;
+    free(m->text); m->text = NULL;
+}
+
+void vwp_tts_req_clear(VwpTtsReqMsg *m) {
+    if (!m) return;
+    free(m->text); m->text = NULL;
+}
+
+void vwp_tts_audio_clear(VwpTtsAudioMsg *m) {
+    if (!m) return;
+    free(m->audio_bytes); m->audio_bytes = NULL;
+    m->audio_len = 0;
+}
+
+void vwp_agent_cmd_clear(VwpAgentCmdMsg *m) {
+    if (!m) return;
+    free(m->arg); m->arg = NULL;
+}
+
 /* ---------- Encoders ---------- */
 
 bool vwp_encode_auth(VwpBuf *out, uint32_t seq, const char *token, const char *device_name) {
@@ -372,6 +401,67 @@ bool vwp_encode_error(VwpBuf *out, uint32_t seq, uint16_t code, const char *msg)
     return put_header(out, VWP_MSG_ERROR, 0, seq) &&
            put_u16(out, code) &&
            put_str_u16(out, msg ? msg : "");
+}
+
+bool vwp_encode_llm_req(VwpBuf *out, uint32_t seq, const VwpLlmReqMsg *m) {
+    if (!m) return false;
+    uint32_t ilen = (m->image_bytes && m->image_len > 0u) ? m->image_len : 0u;
+    return put_header(out, VWP_MSG_LLM_REQ, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u16(out, m->max_tokens) &&
+           put_str_u32(out, m->sys_prompt ? m->sys_prompt : "") &&
+           put_str_u32(out, m->user_prompt ? m->user_prompt : "") &&
+           put_u32(out, ilen) &&
+           (ilen == 0u || put_bytes(out, m->image_bytes, ilen));
+}
+
+bool vwp_encode_llm_resp(VwpBuf *out, uint32_t seq, uint32_t req_id, bool ok, const char *text) {
+    return put_header(out, VWP_MSG_LLM_RESP, 0, seq) &&
+           put_u32(out, req_id) &&
+           put_u8(out, ok ? 1u : 0u) &&
+           put_str_u32(out, text ? text : "");
+}
+
+bool vwp_encode_tts_req(VwpBuf *out, uint32_t seq, const VwpTtsReqMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_TTS_REQ, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u16(out, m->speed_x100 ? m->speed_x100 : 100u) &&
+           put_str_u8(out, m->lang) &&
+           put_str_u8(out, m->voice) &&
+           put_str_u32(out, m->text ? m->text : "");
+}
+
+bool vwp_encode_tts_audio(VwpBuf *out, uint32_t seq, const VwpTtsAudioMsg *m) {
+    if (!m) return false;
+    uint32_t alen = (m->audio_bytes && m->audio_len > 0u) ? m->audio_len : 0u;
+    return put_header(out, VWP_MSG_TTS_AUDIO, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u8(out, m->ok ? 1u : 0u) &&
+           put_u8(out, m->codec ? m->codec : (uint8_t)VWP_CODEC_PCM16) &&
+           put_u32(out, m->sample_rate) &&
+           put_u32(out, alen) &&
+           (alen == 0u || put_bytes(out, m->audio_bytes, alen));
+}
+
+bool vwp_encode_agent_cmd(VwpBuf *out, uint32_t seq, uint32_t req_id, const char *cmd, const char *arg) {
+    return put_header(out, VWP_MSG_AGENT_CMD, 0, seq) &&
+           put_u32(out, req_id) &&
+           put_str_u8(out, cmd ? cmd : "") &&
+           put_str_u32(out, arg ? arg : "");
+}
+
+bool vwp_encode_agent_snap(VwpBuf *out, uint32_t seq, const VwpAgentSnapMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_AGENT_SNAP, 0, seq) &&
+           put_u8(out, m->state) &&
+           put_u8(out, m->phase) &&
+           put_u16(out, m->step) &&
+           put_u16(out, m->max_steps) &&
+           put_str_u8(out, m->channel) &&
+           put_str_u16(out, m->status_line) &&
+           put_str_u16(out, m->prompt_text) &&
+           put_str_u16(out, m->last_notice);
 }
 
 /* ---------- Decoders ---------- */
@@ -521,4 +611,109 @@ bool vwp_decode_error(const uint8_t *payload, size_t len, VwpErrorMsg *out) {
     memset(out, 0, sizeof(*out));
     VwpReader r = { .p = payload, .pos = 0, .len = len };
     return get_u16(&r, &out->code) && get_str_u16_fixed(&r, out->message, sizeof(out->message));
+}
+
+static bool get_bytes_u32_heap(VwpReader *r, uint8_t **out_buf, uint32_t *out_len) {
+    uint32_t n = 0;
+    if (!get_u32(r, &n) || r->len - r->pos < n) return false;
+    *out_len = n;
+    if (n == 0u) {
+        *out_buf = NULL;
+        return true;
+    }
+    uint8_t *b = (uint8_t *)malloc(n);
+    if (!b) return false;
+    memcpy(b, r->p + r->pos, n);
+    r->pos += n;
+    *out_buf = b;
+    return true;
+}
+
+bool vwp_decode_llm_req(const uint8_t *payload, size_t len, VwpLlmReqMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u16(&r, &out->max_tokens) ||
+        !get_str_u32_heap(&r, &out->sys_prompt, false) ||
+        !get_str_u32_heap(&r, &out->user_prompt, false) ||
+        !get_bytes_u32_heap(&r, &out->image_bytes, &out->image_len)) {
+        vwp_llm_req_clear(out);
+        return false;
+    }
+    return true;
+}
+
+bool vwp_decode_llm_resp(const uint8_t *payload, size_t len, VwpLlmRespMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t ok_u8 = 0;
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u8(&r, &ok_u8) ||
+        !get_str_u32_heap(&r, &out->text, false)) {
+        vwp_llm_resp_clear(out);
+        return false;
+    }
+    out->ok = (ok_u8 != 0u);
+    return true;
+}
+
+bool vwp_decode_tts_req(const uint8_t *payload, size_t len, VwpTtsReqMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u16(&r, &out->speed_x100) ||
+        !get_str_u8_fixed(&r, out->lang, sizeof(out->lang)) ||
+        !get_str_u8_fixed(&r, out->voice, sizeof(out->voice)) ||
+        !get_str_u32_heap(&r, &out->text, false)) {
+        vwp_tts_req_clear(out);
+        return false;
+    }
+    return true;
+}
+
+bool vwp_decode_tts_audio(const uint8_t *payload, size_t len, VwpTtsAudioMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t ok_u8 = 0;
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u8(&r, &ok_u8) ||
+        !get_u8(&r, &out->codec) ||
+        !get_u32(&r, &out->sample_rate) ||
+        !get_bytes_u32_heap(&r, &out->audio_bytes, &out->audio_len)) {
+        vwp_tts_audio_clear(out);
+        return false;
+    }
+    out->ok = (ok_u8 != 0u);
+    return true;
+}
+
+bool vwp_decode_agent_cmd(const uint8_t *payload, size_t len, VwpAgentCmdMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    if (!get_u32(&r, &out->req_id) ||
+        !get_str_u8_fixed(&r, out->cmd, sizeof(out->cmd)) ||
+        !get_str_u32_heap(&r, &out->arg, false)) {
+        vwp_agent_cmd_clear(out);
+        return false;
+    }
+    return true;
+}
+
+bool vwp_decode_agent_snap(const uint8_t *payload, size_t len, VwpAgentSnapMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_u8(&r, &out->state) &&
+           get_u8(&r, &out->phase) &&
+           get_u16(&r, &out->step) &&
+           get_u16(&r, &out->max_steps) &&
+           get_str_u8_fixed(&r, out->channel, sizeof(out->channel)) &&
+           get_str_u16_fixed(&r, out->status_line, sizeof(out->status_line)) &&
+           get_str_u16_fixed(&r, out->prompt_text, sizeof(out->prompt_text)) &&
+           get_str_u16_fixed(&r, out->last_notice, sizeof(out->last_notice));
 }

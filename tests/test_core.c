@@ -29,6 +29,7 @@
 #include "core/rosie_cu_ground.h"
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_agent.h"
+#include "core/rosie_chat.h"
 #include "core/rosie_tts.h"
 #include "core/rosie_physics.h"
 #include "core/rosie_pipeline.h"
@@ -2952,7 +2953,7 @@ static bool test_core_milestone13_5_hybrid_agent(void) {
     ASSERT_EQ_INT(rosie_voice_cmd_match_agent("pick the third one", "asking", arg, sizeof(arg)), ROSIE_AVCMD_REPLY);
     ASSERT_STR_EQ(arg, "pick the third one");
 
-    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("tell agent also check dark mode", "running", arg, sizeof(arg)), ROSIE_AVCMD_REPLY);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("tell agent also check dark mode", "running", arg, sizeof(arg)), ROSIE_AVCMD_STEER);
     ASSERT_STR_EQ(arg, "also check dark mode");
 
     /* 4. Full Threaded Closed-Loop Hybrid Mission (WM -> Shell -> Tier-2 Approve -> Ask/Reply -> Vision -> Done!) */
@@ -3749,6 +3750,256 @@ static bool test_core_m15_semantic_skills(void) {
     return true;
 }
 
+typedef struct {
+    int  cursor_calls;
+    int  look_calls;
+    RosieCuRect last_roi;
+    int  agent_cmds;
+    char last_cmd[32];
+    char last_arg[128];
+    int  snap_rx;
+    char last_snap_status[220];
+    int  llm_calls;
+    uint32_t last_img_len;
+    int  tts_calls;
+} M16MockCtx;
+
+static bool m16_get_cursor(void *ctx, int32_t *x, int32_t *y) {
+    M16MockCtx *m = (M16MockCtx *)ctx;
+    m->cursor_calls++;
+    *x = 960;
+    *y = 540;
+    return true;
+}
+
+static bool m16_look_screen(void *ctx, const char *q, const RosieCuRect *roi, char *out, size_t cap) {
+    (void)q;
+    M16MockCtx *m = (M16MockCtx *)ctx;
+    m->look_calls++;
+    if (roi) m->last_roi = *roi;
+    rosie_strlcpy(out, "A red compiler error on line 42.", cap);
+    return true;
+}
+
+static bool m16_srv_llm(const char *sys, const char *usr, const uint8_t *img, uint32_t img_len,
+                        uint16_t max_tok, char *out, size_t cap, void *ud) {
+    (void)sys; (void)max_tok;
+    M16MockCtx *m = (M16MockCtx *)ud;
+    m->llm_calls++;
+    m->last_img_len = img_len;
+    snprintf(out, cap, "REMOTE_OK:%s:%u", usr ? usr : "", img ? img_len : 0u);
+    return true;
+}
+
+static bool m16_srv_tts(const char *text, const char *lang, const char *voice, double speed,
+                        int16_t **pcm16_out, size_t *n_out, uint32_t *sr_out, void *ud) {
+    (void)text; (void)lang; (void)voice; (void)speed;
+    M16MockCtx *m = (M16MockCtx *)ud;
+    m->tts_calls++;
+    size_t n = 2400u; /* 100 ms @ 24 kHz */
+    int16_t *p = (int16_t *)calloc(n, sizeof(int16_t));
+    if (!p) return false;
+    for (size_t i = 0; i < n; i++) p[i] = (int16_t)((i % 24u < 12u) ? 8000 : -8000);
+    *pcm16_out = p;
+    *n_out     = n;
+    *sr_out    = 24000u;
+    return true;
+}
+
+static bool m16_srv_agent_cmd(const char *cmd, const char *arg, void *ud) {
+    M16MockCtx *m = (M16MockCtx *)ud;
+    m->agent_cmds++;
+    rosie_strlcpy(m->last_cmd, cmd ? cmd : "", sizeof(m->last_cmd));
+    rosie_strlcpy(m->last_arg, arg ? arg : "", sizeof(m->last_arg));
+    return true;
+}
+
+static void m16_cli_on_snap(const VwpAgentSnapMsg *snap, void *ud) {
+    M16MockCtx *m = (M16MockCtx *)ud;
+    if (!m || !snap) return;
+    m->snap_rx++;
+    rosie_strlcpy(m->last_snap_status, snap->status_line, sizeof(m->last_snap_status));
+}
+
+static bool test_core_m16_chat_steer_echo_remote_e2e(void) {
+    /* 1. RosieChatSession rolling ring, task handoff JSON, plain-text fallback & task result memory */
+    RosieChatSession chat;
+    rosie_chat_init(&chat);
+    ASSERT_TRUE(!rosie_chat_is_active(&chat));
+    rosie_chat_start(&chat, "en");
+    ASSERT_TRUE(rosie_chat_is_active(&chat));
+    for (int i = 0; i < 16; i++) {
+        char msg[32];
+        snprintf(msg, sizeof(msg), "turn %d", i);
+        rosie_chat_append(&chat, (i % 2 == 0) ? ROSIE_CHAT_ROLE_USER : ROSIE_CHAT_ROLE_ASSISTANT, msg);
+    }
+    ASSERT_EQ_INT((int)chat.turn_count, ROSIE_CHAT_MAX_TURNS);
+    ASSERT_STR_EQ(chat.turns[0].text, "turn 4");
+
+    rosie_chat_record_task_result(&chat, "open youtube", "Opened YouTube");
+    char cprompt[2048];
+    rosie_chat_build_prompt(&chat, "nice, now what?", "running: checking build", "error line 42",
+                            cprompt, sizeof(cprompt));
+    ASSERT_TRUE(strstr(cprompt, "ACTIVE_BACKGROUND_TASK: running: checking build") != NULL);
+    ASSERT_TRUE(strstr(cprompt, "VISUAL_CONTEXT (around user's pointer): error line 42") != NULL);
+    ASSERT_TRUE(strstr(cprompt, "Opened YouTube") != NULL);
+
+    RosieChatReply rep;
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"say\":\"Opening Firefox now!\",\"task\":\"open firefox\",\"steer\":\"\",\"look_cursor\":false,\"end_chat\":false}",
+        &rep));
+    ASSERT_STR_EQ(rep.say, "Opening Firefox now!");
+    ASSERT_STR_EQ(rep.task, "open firefox");
+    ASSERT_TRUE(!rep.end_chat && !rep.look_cursor);
+
+    /* Model-agnostic plain-text fallback */
+    ASSERT_TRUE(rosie_chat_parse_reply("Sure thing, happy to chat!", &rep));
+    ASSERT_STR_EQ(rep.say, "Sure thing, happy to chat!");
+    ASSERT_STR_EQ(rep.task, "");
+
+    /* 2. Voice command routing for Chat, Steer, and Pointer-Aware Look (EN + TR) */
+    char varg[128] = "";
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Hey Rosie, chat", "idle", varg, sizeof(varg)), ROSIE_AVCMD_CHAT_START);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("sohbet edelim", "idle", varg, sizeof(varg)), ROSIE_AVCMD_CHAT_START);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Hey Rosie, chat tell me a joke", "idle", varg, sizeof(varg)),
+                  ROSIE_AVCMD_CHAT_START);
+    ASSERT_STR_EQ(varg, "tell me a joke");
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("bye rosie", "idle", varg, sizeof(varg)), ROSIE_AVCMD_CHAT_END);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("what is this?", "idle", varg, sizeof(varg)), ROSIE_AVCMD_LOOK_CURSOR);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("bu ne?", "idle", varg, sizeof(varg)), ROSIE_AVCMD_LOOK_CURSOR);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("tell rosie use Firefox instead", "running", varg, sizeof(varg)),
+                  ROSIE_AVCMD_STEER);
+    ASSERT_STR_EQ(varg, "use Firefox instead");
+
+    /* 3. Pointer-Aware Look Cursor ROI + Echo Guard */
+    M16MockCtx mock;
+    memset(&mock, 0, sizeof(mock));
+    RosieAgentHost ahost = {
+        .name           = "m16-cursor-mock",
+        .look_screen    = m16_look_screen,
+        .get_cursor_pos = m16_get_cursor,
+    };
+    RosieAgent *ag = rosie_agent_new(&ahost, &mock);
+    ASSERT_TRUE(ag != NULL);
+    char look_ans[256] = "";
+    ASSERT_TRUE(rosie_agent_look_cursor(ag, "What is under my mouse?", look_ans, sizeof(look_ans)));
+    ASSERT_EQ_INT(mock.cursor_calls, 1);
+    ASSERT_EQ_INT(mock.look_calls, 1);
+    ASSERT_EQ_INT(mock.last_roi.x, 960 - 320);
+    ASSERT_EQ_INT(mock.last_roi.y, 540 - 240);
+    ASSERT_EQ_INT(mock.last_roi.w, 640);
+    ASSERT_EQ_INT(mock.last_roi.h, 480);
+    ASSERT_TRUE(strstr(look_ans, "line 42") != NULL);
+    rosie_agent_free(ag);
+
+    RosieTts *tts = rosie_tts_new("/nonexistent/dir");
+    ASSERT_TRUE(tts != NULL);
+    ASSERT_TRUE(!rosie_tts_in_echo_guard(tts, 550));
+    rosie_tts_free(tts);
+
+    /* 4. VWP1 Binary Protocol Round-Trip for LLM_REQ/RESP, TTS_REQ/AUDIO, AGENT_CMD/SNAP */
+    VwpBuf vb;
+    vwp_buf_init(&vb, 256);
+    uint8_t dummy_img[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+    VwpLlmReqMsg lreq = { .req_id = 77u, .max_tokens = 128u, .sys_prompt = "sys",
+                          .user_prompt = "hello", .image_bytes = dummy_img, .image_len = 4u };
+    ASSERT_TRUE(vwp_encode_llm_req(&vb, 1u, &lreq));
+    VwpHeader vh;
+    ASSERT_TRUE(vwp_decode_header(vb.data, vb.len, &vh) && vh.type == VWP_MSG_LLM_REQ);
+    VwpLlmReqMsg lreq_d;
+    ASSERT_TRUE(vwp_decode_llm_req(vb.data + VWP_HDR_SIZE, vb.len - VWP_HDR_SIZE, &lreq_d));
+    ASSERT_EQ_INT((int)lreq_d.req_id, 77);
+    ASSERT_EQ_INT((int)lreq_d.image_len, 4);
+    ASSERT_STR_EQ(lreq_d.user_prompt, "hello");
+    vwp_llm_req_clear(&lreq_d);
+
+    VwpAgentSnapMsg snap_in;
+    memset(&snap_in, 0, sizeof(snap_in));
+    snap_in.state = ROSIE_AGENT_RUNNING;
+    snap_in.step = 3u;
+    snap_in.max_steps = 12u;
+    rosie_strlcpy(snap_in.channel, "Vision", sizeof(snap_in.channel));
+    rosie_strlcpy(snap_in.status_line, "Looking on screen", sizeof(snap_in.status_line));
+    ASSERT_TRUE(vwp_encode_agent_snap(&vb, 2u, &snap_in));
+    VwpAgentSnapMsg snap_d;
+    ASSERT_TRUE(vwp_decode_agent_snap(vb.data + VWP_HDR_SIZE, vb.len - VWP_HDR_SIZE, &snap_d));
+    ASSERT_EQ_INT((int)snap_d.step, 3);
+    ASSERT_STR_EQ(snap_d.status_line, "Looking on screen");
+    vwp_buf_clear(&vb);
+
+    /* 5. Live TLS 1.3 Loopback E2E: Remote LLM + Remote TTS (24k->44.1k) + Remote Agent Cmd & Snap! */
+    if (rosie_tls_available()) {
+        char *rt = rosie_user_runtime_dir();
+        char *cdir = rosie_fs_join(rt ? rt : "/tmp", "rosie_test_m16_cert");
+        free(rt);
+        rosie_fs_mkdir_p(cdir);
+
+        RosieServerHooks sh;
+        memset(&sh, 0, sizeof(sh));
+        sh.llm_generate      = m16_srv_llm;
+        sh.tts_synthesize    = m16_srv_tts;
+        sh.agent_cmd         = m16_srv_agent_cmd;
+        sh.cert_dir_override = cdir;
+        sh.userdata          = &mock;
+
+        RosieServer *srv = rosie_server_start("127.0.0.1", 0, "m16-secret-tok", &sh);
+        ASSERT_TRUE(srv != NULL);
+        RosieServerStatus sst;
+        rosie_server_get_status(srv, &sst);
+
+        RosieRemoteParams rp;
+        memset(&rp, 0, sizeof(rp));
+        rosie_strlcpy(rp.host, "127.0.0.1", sizeof(rp.host));
+        rp.port = sst.port;
+        rosie_strlcpy(rp.token, "m16-secret-tok", sizeof(rp.token));
+        rosie_strlcpy(rp.cert_pin, sst.cert_fingerprint, sizeof(rp.cert_pin));
+        rosie_strlcpy(rp.device_name, "m16-thin-client", sizeof(rp.device_name));
+
+        RosieRemoteCallbacks rcb;
+        memset(&rcb, 0, sizeof(rcb));
+        rcb.on_agent_snap = m16_cli_on_snap;
+        rcb.userdata      = &mock;
+
+        RosieRemoteClient *cli = rosie_remote_create(&rp, &rcb);
+        ASSERT_TRUE(cli != NULL);
+        ASSERT_TRUE(rosie_remote_wait_ready(cli, 3000));
+        uint8_t caps = rosie_remote_get_caps(cli);
+        ASSERT_TRUE((caps & VWP_CAP_LLM) && (caps & VWP_CAP_TTS) && (caps & VWP_CAP_AGENT));
+
+        /* Remote LLM + optional image blob */
+        char llm_out[256] = "";
+        ASSERT_TRUE(rosie_remote_llm_request(cli, "sys", "ping", dummy_img, 4u, 64u, llm_out, sizeof(llm_out), 3000));
+        ASSERT_STR_EQ(llm_out, "REMOTE_OK:ping:4");
+        ASSERT_EQ_INT(mock.llm_calls, 1);
+
+        /* Remote Neural TTS (server returns 2400 @ 24 kHz -> client resamples to 4410 @ 44.1 kHz!) */
+        float *pcm44 = NULL;
+        size_t n44 = 0u;
+        ASSERT_TRUE(rosie_remote_tts_request(cli, "Hello remote", "en", "default", 1.0, 0.9, &pcm44, &n44, 3000));
+        ASSERT_TRUE(pcm44 != NULL && n44 >= 4400u && n44 <= 4420u);
+        free(pcm44);
+        ASSERT_EQ_INT(mock.tts_calls, 1);
+
+        /* Remote Agent Command -> Host Hook + Server Broadcast Snap -> Client Callback */
+        ASSERT_TRUE(rosie_remote_agent_cmd(cli, "chat", "open terminal"));
+        for (int i = 0; i < 200 && mock.agent_cmds == 0; i++) rosie_sleep_ms(5);
+        ASSERT_EQ_INT(mock.agent_cmds, 1);
+        ASSERT_STR_EQ(mock.last_cmd, "chat");
+        ASSERT_STR_EQ(mock.last_arg, "open terminal");
+
+        rosie_server_broadcast_agent_snap(srv, &snap_in);
+        for (int i = 0; i < 200 && mock.snap_rx == 0; i++) rosie_sleep_ms(5);
+        ASSERT_TRUE(mock.snap_rx >= 1);
+        ASSERT_STR_EQ(mock.last_snap_status, "Looking on screen");
+
+        rosie_remote_destroy(cli);
+        rosie_server_stop(srv);
+        free(cdir);
+    }
+
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -3782,6 +4033,7 @@ int main(void) {
     run_case("m14.5: Backstep verification & Bank-4 undo",   test_core_backstep_verification_and_rollback);
     run_case("m14.6: WATCH changed_roi, LOOK & spoken DONE", test_core_look_changed_roi_and_spoken_answer);
     run_case("m15: Semantic Markdown Skills, {slot} & Save",  test_core_m15_semantic_skills);
+    run_case("m16: Chat, Steer, Echo Guard & Remote VWP1 E2E", test_core_m16_chat_steer_echo_remote_e2e);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;
