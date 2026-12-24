@@ -974,7 +974,7 @@ void rosie_config_load(
         .llm_gguf_path          = NULL,
         .llm_mmproj_path        = NULL,
         .llm_timeout_ms         = 15000,
-        .llm_n_ctx              = 1536,
+        .llm_n_ctx              = 4096,
         .llm_gpu_layers              = 99,
         .llm_threads                 = 0,
 #ifdef _WIN32

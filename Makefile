@@ -255,7 +255,7 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test cu-gym cu-bench cu-live-bench cu-e2e cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
+.PHONY: all clean install uninstall info test cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
 
 all: $(TARGET)
 
@@ -351,6 +351,21 @@ cu-e2e: $(CU_GEN_DEPS)
 	      $(shell pkg-config --libs wayland-client gio-2.0 glib-2.0 $(if $(CU_VK_SPV_H),vulkan,)) \
 	      -lllama -lggml -lggml-base -lmtmd -lm -lpthread
 	./build/rosie-cu-e2e
+
+cu-real-agent-e2e:
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc $(NET_CFLAGS) -DROSIE_HAS_MTMD=1 \
+	      -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+	      -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+	      -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\" \
+	      tests/cu_real_agent_e2e.c $(CORE_SRCS) src/core/rosie_gemma_ctx.c \
+	      src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c \
+	      -o build/rosie-cu-real-agent-e2e $(NET_LIBS) -lllama -lggml -lggml-base -lmtmd -lm -lpthread
+	./build/rosie-cu-real-agent-e2e
+
+cu-regression: test cu-live-bench cu-gym cu-bench cu-e2e cu-real-agent-e2e
+	@echo "ALL REAL REGRESSION SUITES COMPLETE."
 
 cu-screenspot: $(CU_GEN_DEPS)
 	@mkdir -p build

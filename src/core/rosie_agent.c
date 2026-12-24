@@ -47,7 +47,7 @@ static const char *const k_agent_sys_prompt =
     "RULE 4 (TERMINALS & CLIs): Use WATCH to wait until a spinning CLI/page/reply settles, READ_SCREEN to read raw text, REMEMBER to save facts, and LOOK \"<question>\" to visually see or summarize what appeared!\n"
     "RULE 5 (SHORTCUTS FIRST): Prefer deterministic keyboard shortcuts (KEY \"Ctrl+T\", KEY \"Ctrl+L\", KEY \"Ctrl+W\", KEY \"Escape\") or OPEN_URL over visual clicks whenever a standard shortcut exists.\n"
     "RULE 6 (VERIFY & BACKSTEP): Before calling DONE, check the live screen honestly! If the last click/type missed its target or the goal is NOT actually visible on screen, emit BACKSTEP \"<what missed>\" to roll back and retry!\n"
-    "RULE 7 (VISUAL & SPOKEN ANSWERS): Whenever the user asks you to describe, explain, read, or report what is on screen (e.g. a thumbnail, image, chart, error, or a reply that just arrived), you MUST call LOOK \"<exact question>\" first, then put the ACTUAL concise spoken answer inside DONE's \"arg\" field! NEVER put meta phrases like 'Goal is satisfied' in DONE's \"arg\".\n"
+    "RULE 7 (VISUAL & SPOKEN ANSWERS): Whenever the user asks you to describe, explain, read, or report something, put the ACTUAL concise spoken answer inside DONE's \"arg\" field! If the answer is ALREADY visible in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, call DONE directly with that answer! Call LOOK \"<question>\" ONLY for visual pixels not in text (thumbnails, images, charts). NEVER put meta phrases like 'Goal is satisfied' in DONE's \"arg\".\n"
     "Available OS channels:\n"
     "  1. DONE \"<spoken answer/result>\" (ONLY when goal is satisfied; speak the real answer!)\n"
     "  2. BACKSTEP \"<what missed>\" (roll back 1-2 steps via Bank-4 memory & retry differently!)\n"
@@ -1761,6 +1761,21 @@ static void *agent_worker_main(void *arg) {
                 char ans[512] = "";
                 bool looked = a->host.look_screen &&
                               a->host.look_screen(a->host_ctx, q, NULL, ans, sizeof(ans)) && ans[0];
+                if (!looked) {
+                    /* Graceful text/DOM fallback when pixel vision is unavailable or not needed */
+                    if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
+                        a->host.bridge_read && a->host.bridge_read(a->host_ctx, ans, sizeof(ans)) && ans[0]) {
+                        chan = "Bridge";
+                        looked = true;
+                    } else if (a->host.read_terminal && a->host.read_terminal(a->host_ctx, ans, sizeof(ans)) && ans[0]) {
+                        chan = "Term";
+                        looked = true;
+                    } else if (scene && scene->n_nodes > 0u) {
+                        rosie_scene_format_compact(scene, ans, sizeof(ans));
+                        chan = "A11y";
+                        looked = (ans[0] != '\0');
+                    }
+                }
                 uint64_t lts = (uint64_t)rosie_time_monotonic_us();
                 pthread_mutex_lock(&a->mu);
                 if (looked) {
@@ -2085,6 +2100,62 @@ static void *agent_worker_main(void *arg) {
             case ROSIE_AG_FIND_CLICK: {
                 chan = "Vision";
                 snprintf(step_desc, sizeof(step_desc), "Clicking %.64s", act.arg1);
+
+                /* Semantic-First Fast Path: if `scene` ALREADY contains a matching Bridge/A11y
+                 * element (e.g. FIND_CLICK "Create Release button" -> [3] button "Create Release"),
+                 * click it deterministically in 0 ms without burning a slow visual grounding pass!
+                 */
+                const RosieSceneNode *sem_hit = rosie_scene_find_label(scene, act.arg1, ROSIE_ROLE_UNKNOWN);
+                if (!sem_hit && act.arg1[0]) {
+                    char trimmed_q[128];
+                    rosie_strlcpy(trimmed_q, act.arg1, sizeof(trimmed_q));
+                    rosie_str_trim_inplace(trimmed_q);
+                    static const char *const k_suffixes[] = {
+                        " button", " btn", " link", " input", " field", " box", " tab", " icon"
+                    };
+                    for (size_t si = 0u; si < ROSIE_ARRAY_LEN(k_suffixes); si++) {
+                        size_t qlen = strlen(trimmed_q);
+                        size_t slen = strlen(k_suffixes[si]);
+                        if (qlen > slen && rosie_str_ieq(trimmed_q + qlen - slen, k_suffixes[si])) {
+                            trimmed_q[qlen - slen] = '\0';
+                            rosie_str_trim_inplace(trimmed_q);
+                            break;
+                        }
+                    }
+                    if (trimmed_q[0]) {
+                        sem_hit = rosie_scene_find_label(scene, trimmed_q, ROSIE_ROLE_UNKNOWN);
+                    }
+                }
+                if (sem_hit) {
+                    int32_t cx = sem_hit->rect.x + sem_hit->rect.w / 2;
+                    int32_t cy = sem_hit->rect.y + sem_hit->rect.h / 2;
+                    bool via_br = ((sem_hit->source_mask & ROSIE_SRC_BRIDGE) != 0u &&
+                                   sem_hit->bridge_elem_id > 0u &&
+                                   a->host.bridge_click != NULL &&
+                                   a->host.bridge_click(a->host_ctx, sem_hit->bridge_elem_id, sem_hit->label));
+                    if (via_br) {
+                        chan = "Bridge";
+                        ok = true;
+                    } else if (a->host.input && a->host.input->click) {
+                        chan = "A11y";
+                        ok = a->host.input->click(cx, cy, 1, false);
+                    }
+                    if (ok) {
+                        pthread_mutex_lock(&a->mu);
+                        if (via_br) a->snap.bridge_hits++;
+                        else        a->snap.a11y_hits++;
+                        a->snap.phase = ROSIE_APHASE_ACTING;
+                        a->snap.last_click_x = cx;
+                        a->snap.last_click_y = cy;
+                        a->snap.click_seq++;
+                        rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        mutates_ui = true;
+                        break;
+                    }
+                }
+
                 /* Do NOT mirror literal query text on screen during capture (avoids self-OCR!). */
                 pthread_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_LOOKING;
@@ -2276,7 +2347,7 @@ static void *agent_worker_main(void *arg) {
         rosie_strlcpy(a->last_act_sig, sig, sizeof(a->last_act_sig));
         rosie_strlcpy(a->last_diff_text, diff_summary, sizeof(a->last_diff_text));
 
-        const char *outcome = ok ? (from_uijit ? "jit" : "ok") : "failed";
+        const char *outcome = ok ? (from_uijit ? "ok (jit)" : "ok") : "failed";
         bool step_ok = ok;
         RosieContractVerdict post_v = { .status = ROSIE_CONTRACT_PASS };
         if (ok && mutates_ui) {
@@ -2309,7 +2380,12 @@ static void *agent_worker_main(void *arg) {
                 char low_next[160];
                 rosie_strlcpy(low_next, a->plan_steps[a->plan_idx], sizeof(low_next));
                 for (char *q = low_next; *q; q++) *q = (char)tolower((unsigned char)*q);
-                if (strstr(low_next, "enter") || strstr(low_next, "return")) a->plan_idx++;
+                bool nav_triggered = (scene->url[0] && post_sc.url[0] && strcmp(scene->url, post_sc.url) != 0);
+                if (nav_triggered ||
+                    strstr(low_next, "enter") || strstr(low_next, "return") ||
+                    strstr(low_next, "send")  || strstr(low_next, "submit")) {
+                    a->plan_idx++;
+                }
             }
         }
         if (mutates_ui) {
