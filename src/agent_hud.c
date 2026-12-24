@@ -108,7 +108,7 @@ static void hud_play_sfx(const VoxAgentHud *h, RosieSfxKind kind) {
 /* Strip coded symbols, brackets, hashes, underscores, and technical suffixes so every line
  * displayed on the Agent HUD reads like calm, plain human language.
  */
-static void clean_human_text(const char *raw, char *out, size_t cap) {
+static void clean_human_text(const char *raw, char *out, size_t cap, size_t max_chars) {
     if (!out || cap == 0) return;
     out[0] = '\0';
     if (!raw || !*raw) return;
@@ -123,7 +123,7 @@ static void clean_human_text(const char *raw, char *out, size_t cap) {
     int paren_depth = 0;
     int bracket_depth = 0;
 
-    while (*p && w + 1 < cap && w < 68) {
+    while (*p && w + 1 < cap && w < max_chars) {
         unsigned char c = (unsigned char)*p;
         if (c == '[') { bracket_depth++; p++; continue; }
         if (c == ']') { if (bracket_depth > 0) bracket_depth--; p++; continue; }
@@ -193,6 +193,54 @@ static void clean_human_text(const char *raw, char *out, size_t cap) {
     if (out[0] >= 'a' && out[0] <= 'z') {
         out[0] = (char)(out[0] - 'a' + 'A');
     }
+}
+
+/* Word-wrap clean prose into 1..3 balanced centered lines (zero mid-word clipping!). */
+static int wrap_human_lines(const char *text, char lines_out[3][76]) {
+    for (int i = 0; i < 3; i++) lines_out[i][0] = '\0';
+    if (!text || !*text) return 0;
+
+    const size_t max_line = 62;
+    const char *p = text;
+    int n = 0;
+
+    while (*p && n < 3) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+
+        size_t rem = strlen(p);
+        if (rem <= max_line) {
+            rosie_strlcpy(lines_out[n], p, 76);
+            n++;
+            break;
+        }
+
+        /* Find last space <= max_line so words never break mid-word */
+        size_t cut = max_line;
+        while (cut > 20 && p[cut] != ' ') cut--;
+        if (p[cut] != ' ') cut = max_line;
+        /* Ensure we don't split a multi-byte UTF-8 sequence */
+        while (cut > 0 && ((unsigned char)p[cut] & 0xC0) == 0x80) cut--;
+
+        if (n == 2) {
+            /* Final line: trim cleanly if more text remains */
+            size_t copy = cut < 71 ? cut : 71;
+            memcpy(lines_out[n], p, copy);
+            lines_out[n][copy] = '\0';
+            while (copy > 0 && (lines_out[n][copy - 1] == ' ' || lines_out[n][copy - 1] == ',')) {
+                lines_out[n][--copy] = '\0';
+            }
+            n++;
+            break;
+        }
+
+        size_t copy = cut < 75 ? cut : 75;
+        memcpy(lines_out[n], p, copy);
+        lines_out[n][copy] = '\0';
+        n++;
+        p += cut;
+    }
+    return n;
 }
 
 static int hud_rail_items(const VoxAgentHud *h, const char *labels_out[4]) {
@@ -428,7 +476,6 @@ static void agent_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
 
     double cur_y  = mascot_cy + dir * (50.0 - lift_px * 0.5);
     double prev1_y = cur_y + dir * (28.0 + lift_px * 0.5);
-    double prev2_y = prev1_y + dir * 24.0;
 
     /* Soft atmospheric readability mist behind floating text (ZERO boxes or borders!) */
     vox_dock_paint_soft_mist(h->dock_r, cr, cx, cur_y + dir * 18.0, 360.0, 66.0, 0.58 * ep);
@@ -443,10 +490,10 @@ static void agent_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
             10, PANGO_WEIGHT_NORMAL, 0.96, 0.28, 0.86, 0.89, 0.94, 0.56 * ep, true, false
         );
     } else if (h->snap.goal[0]) {
-        /* 1) Primary crisp human line (ZERO symbols, ZERO coded jargon) */
-        char main_clean[96] = "";
+        /* 1) Primary crisp human text wrapped cleanly up to 3 lines (ZERO symbols, ZERO clipping!) */
+        char main_clean[220] = "";
         const char *raw_primary = h->snap.prompt_text[0] ? h->snap.prompt_text : h->snap.status_line;
-        clean_human_text(raw_primary, main_clean, sizeof(main_clean));
+        clean_human_text(raw_primary, main_clean, sizeof(main_clean), 200);
         if (!main_clean[0]) {
             if (h->snap.state == ROSIE_AGENT_DONE)          rosie_strlcpy(main_clean, "All done", sizeof(main_clean));
             else if (h->snap.state == ROSIE_AGENT_WATCHING) rosie_strlcpy(main_clean, "Waiting for updates", sizeof(main_clean));
@@ -455,48 +502,72 @@ static void agent_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
             else                                            rosie_strlcpy(main_clean, "Working", sizeof(main_clean));
         }
 
+        char main_lines[3][76];
+        int n_main = wrap_human_lines(main_clean, main_lines);
+        if (n_main < 1) {
+            rosie_strlcpy(main_lines[0], "Working", sizeof(main_lines[0]));
+            n_main = 1;
+        }
+
+        const double line_h = 21.0;
+        double extra_h = (double)(n_main - 1) * line_h;
+        double top_line_y = above ? (cur_y - extra_h) : cur_y;
+        double p1_y = cur_y + dir * (28.0 + extra_h + lift_px * 0.5);
+        double p2_y = p1_y + dir * 24.0;
+
+        /* Expand soft readability mist smoothly for 2-3 line replies */
+        if (n_main > 1) {
+            vox_dock_paint_soft_mist(h->dock_r, cr, cx, top_line_y + extra_h * 0.5,
+                                     410.0, 56.0 + extra_h * 0.65, 0.44 * ep);
+        }
+
         double pr = 0.98, pg = 0.99, pb = 1.0;
         if (h->snap.state == ROSIE_AGENT_CONFIRMING) { pr = 1.0; pg = 0.88; pb = 0.54; }
         else if (h->snap.state == ROSIE_AGENT_DONE)  { pr = 0.66; pg = 0.95; pb = 0.76; }
         else if (h->snap.state == ROSIE_AGENT_FAILED){ pr = 1.0; pg = 0.58; pb = 0.62; }
 
-        vox_dock_draw_text_dof(
-            h->dock_r, cr, main_clean, cx, cur_y, 0,
-            13, PANGO_WEIGHT_SEMIBOLD, 0.96 + 0.04 * slide_t, 0.0,
-            pr, pg, pb, 0.98 * ep, true, moving
-        );
+        int main_pt = (n_main > 1) ? 12 : 13;
+        for (int li = 0; li < n_main; li++) {
+            double ly = top_line_y + (double)li * line_h;
+            vox_dock_draw_text_dof(
+                h->dock_r, cr, main_lines[li], cx, ly, 0,
+                main_pt, PANGO_WEIGHT_SEMIBOLD, 0.96 + 0.04 * slide_t, 0.0,
+                pr, pg, pb, 0.98 * ep, true, moving
+            );
+        }
 
         /* 2) Gently blurred previous steps receding upward into optical depth-of-field! */
         if (h->snap.state == ROSIE_AGENT_CONFIRMING) {
             vox_dock_draw_text_dof(
-                h->dock_r, cr, "Say approve or deny", cx, prev1_y, 0,
+                h->dock_r, cr, "Say approve or deny", cx, p1_y, 0,
                 10, PANGO_WEIGHT_MEDIUM, 0.96, 0.18, cols[2].r, cols[2].g, cols[2].b, 0.74 * ep, true, false
             );
         } else if (h->snap.state == ROSIE_AGENT_ASKING) {
             vox_dock_draw_text_dof(
-                h->dock_r, cr, "Speak or type your reply", cx, prev1_y, 0,
+                h->dock_r, cr, "Speak or type your reply", cx, p1_y, 0,
                 10, PANGO_WEIGHT_MEDIUM, 0.96, 0.18, cols[2].r, cols[2].g, cols[2].b, 0.74 * ep, true, false
             );
         } else if (h->snap.trail_count > 0u) {
             uint32_t last = h->snap.trail_count - 1u;
             char t1_clean[96] = "";
-            clean_human_text(h->snap.trail[last].summary, t1_clean, sizeof(t1_clean));
+            clean_human_text(h->snap.trail[last].summary, t1_clean, sizeof(t1_clean), 64);
 
             /* Skip repeating identical text if the main line already says it */
             int drawn = 0;
-            if (t1_clean[0] && g_ascii_strcasecmp(t1_clean, main_clean) != 0) {
+            if (t1_clean[0] && g_ascii_strncasecmp(t1_clean, main_clean, 24) != 0) {
                 vox_dock_draw_text_dof(
-                    h->dock_r, cr, t1_clean, cx, prev1_y, 0,
+                    h->dock_r, cr, t1_clean, cx, p1_y, 0,
                     10, PANGO_WEIGHT_MEDIUM, 0.94, 0.36,
                     0.90, 0.92, 0.96, 0.54 * ep, true, moving
                 );
                 drawn = 1;
             }
-            if (h->snap.trail_count > 1u) {
+            if (h->snap.trail_count > 1u && n_main <= 2) {
                 char t2_clean[96] = "";
-                clean_human_text(h->snap.trail[last - 1u].summary, t2_clean, sizeof(t2_clean));
-                if (t2_clean[0] && g_ascii_strcasecmp(t2_clean, t1_clean) != 0) {
-                    double y2 = drawn ? prev2_y : prev1_y;
+                clean_human_text(h->snap.trail[last - 1u].summary, t2_clean, sizeof(t2_clean), 64);
+                if (t2_clean[0] && g_ascii_strncasecmp(t2_clean, t1_clean, 24) != 0 &&
+                    g_ascii_strncasecmp(t2_clean, main_clean, 24) != 0) {
+                    double y2 = drawn ? p2_y : p1_y;
                     double b2 = drawn ? 0.78 : 0.36;
                     double a2 = drawn ? 0.26 : 0.52;
                     double s2 = drawn ? 0.88 : 0.94;
@@ -868,7 +939,8 @@ void vox_agent_hud_on_snapshot(VoxAgentHud *hud, const RosieAgentSnapshot *snap)
             rosie_mascot_jiggle_kick(&hud->mascot, 0.72);
         }
         hud->ui_mode = AGENT_UI_FOLLOW;
-        hud->auto_hide_us = g_get_monotonic_time() + 4500000LL;
+        int64_t hold_us = (strlen(snap->status_line) > 70) ? 6800000LL : 4500000LL;
+        hud->auto_hide_us = g_get_monotonic_time() + hold_us;
         hud_show(hud);
         return;
     }
