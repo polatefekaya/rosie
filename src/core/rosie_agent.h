@@ -73,6 +73,7 @@ typedef struct {
     uint32_t             a11y_id;     /* 1-based index into current SceneGraph list */
     int32_t              scroll_dy;   /* >0 down, <0 up */
     uint32_t             watch_secs;
+    bool                 submit;      /* for TYPE: press Return immediately after typing */
     char                 arg1[256];   /* window/app/url/visual_query/text/key/cmd/msg */
     char                 arg2[256];   /* optional secondary text (e.g. TYPE id "text") */
     char                 thought[160];/* brief 1-line user-visible rationale */
@@ -173,6 +174,7 @@ RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
                                             const RosieSceneGraph *scene,
                                             char *reason_out, size_t reason_cap);
 bool            rosie_agent_is_readonly_shell(const char *cmd);
+bool            rosie_agent_is_destructive_shell(const char *cmd);
 
 #ifdef __cplusplus
 }

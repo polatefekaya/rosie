@@ -2861,11 +2861,13 @@ static void ma_sleep_zero(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
 static bool ma_decide_next(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
     (void)sys;
     MockAgentHostCtx *m = (MockAgentHostCtx *)ctx;
-    if (usr && strstr(usr, "USER_FOLLOWUP: third one")) m->saw_followup = true;
+    if (usr && (strstr(usr, "USER_FOLLOWUP: third one") || strstr(usr, "USER_ALREADY_ANSWERED: \"third one\""))) {
+        m->saw_followup = true;
+    }
     int s = m->step_idx++;
     if (s == 0)      rosie_strlcpy(out, "{\"thought\":\"Focus browser\",\"action\":\"FOCUS_WIN\",\"arg\":\"chromium\"}", cap);
     else if (s == 1) rosie_strlcpy(out, "{\"thought\":\"Inspect repo\",\"action\":\"SHELL\",\"arg\":\"git status\"}", cap);
-    else if (s == 2) rosie_strlcpy(out, "{\"thought\":\"Run test suite\",\"action\":\"SHELL\",\"arg\":\"npm test\"}", cap);
+    else if (s == 2) rosie_strlcpy(out, "{\"thought\":\"Remove temp file\",\"action\":\"SHELL\",\"arg\":\"rm /tmp/demo.tmp\"}", cap);
     else if (s == 3) rosie_strlcpy(out, "{\"thought\":\"Confirm choice\",\"action\":\"ASK\",\"arg\":\"Which option?\"}", cap);
     else if (s == 4) rosie_strlcpy(out, "{\"thought\":\"Click visual button\",\"action\":\"FIND_CLICK\",\"arg\":\"submit icon\"}", cap);
     else             rosie_strlcpy(out, "{\"thought\":\"Done\",\"action\":\"DONE\",\"arg\":\"All verified!\"}", cap);
@@ -2904,6 +2906,9 @@ static bool test_core_milestone13_5_hybrid_agent(void) {
     ASSERT_EQ_INT(rosie_agent_classify_safety(&mem, &a, NULL, why, sizeof(why)), ROSIE_TIER_1_AUTO);
 
     ASSERT_TRUE(rosie_agent_parse_action("SHELL \"npm test\"", &a));
+    ASSERT_EQ_INT(rosie_agent_classify_safety(&mem, &a, NULL, why, sizeof(why)), ROSIE_TIER_1_AUTO);
+
+    ASSERT_TRUE(rosie_agent_parse_action("SHELL \"rm /tmp/demo.tmp\"", &a));
     ASSERT_EQ_INT(rosie_agent_classify_safety(&mem, &a, NULL, why, sizeof(why)), ROSIE_TIER_2_CONFIRM);
 
     ASSERT_TRUE(rosie_agent_parse_action("SHELL \"rm -rf /\"", &a));

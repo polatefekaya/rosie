@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 extern const RosieCuRetinaBackend *rosie_cu_retina_backend(void);
 extern const RosieCuA11yBackend   *rosie_cu_a11y_backend(void);
@@ -344,17 +345,23 @@ static bool lx_run_shell(void *ctx, const char *cmd, char *out, size_t cap, int 
 }
 
 static bool capture_rgb_via_grim(uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
-    const char *argv[] = { "grim", "-t", "ppm", "-", NULL };
-    gchar *buf = NULL;
-    gsize len = 0;
+    /* Write to tmpfs PPM file so binary `\0` pixels are never truncated by NUL-terminated stdout! */
+    const char *rt = g_get_user_runtime_dir();
+    g_autofree char *ppm_path = g_build_filename(rt ? rt : "/tmp", "rosie-agent-frame.ppm", NULL);
+    const char *argv[] = { "grim", "-t", "ppm", ppm_path, NULL };
     gint status = 0;
     GError *err = NULL;
     gboolean ok = g_spawn_sync(NULL, (char **)argv, NULL,
-                               G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
-                               NULL, NULL, &buf, NULL, &status, &err);
+                               G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                               NULL, NULL, NULL, NULL, &status, &err);
     if (err) g_error_free(err);
-    if (!ok || status != 0 || !buf || len < 16u || buf[0] != 'P' || buf[1] != '6') {
-        g_free(buf);
+    if (!ok || status != 0) return false;
+
+    size_t len = 0;
+    char *buf = rosie_fs_read_file(ppm_path, &len);
+    unlink(ppm_path);
+    if (!buf || len < 16u || buf[0] != 'P' || buf[1] != '6') {
+        free(buf);
         return false;
     }
 
@@ -375,13 +382,13 @@ static bool capture_rgb_via_grim(uint8_t **rgb_out, int32_t *w_out, int32_t *h_o
     int32_t w = vals[0], h = vals[1];
     size_t need = (size_t)w * (size_t)h * 3u;
     if (w <= 0 || h <= 0 || vals[2] != 255 || (size_t)(end - p) < need) {
-        g_free(buf);
+        free(buf);
         return false;
     }
     uint8_t *rgb = (uint8_t *)malloc(need);
-    if (!rgb) { g_free(buf); return false; }
+    if (!rgb) { free(buf); return false; }
     memcpy(rgb, p, need);
-    g_free(buf);
+    free(buf);
     *rgb_out = rgb;
     *w_out = w;
     *h_out = h;
@@ -514,9 +521,16 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
     VoxConfig cfg_copy = la->cfg;
     pthread_mutex_unlock(&la->cfg_mu);
 
+    /* Single-image full-token wrapper so Gemma 4 keeps all 1120 vision tokens per crop! */
+    RosieCuVisionBackend gemma_single = *vbe;
+    gemma_single.ask_vision_pair = NULL;
+
     RosieGroundResult gr = rosie_cu_ground_run(
-        vbe, &cfg_copy, la->last_rgb, la->last_w, la->last_h, &la->last_scene, visual_query
+        &gemma_single, &cfg_copy, la->last_rgb, la->last_w, la->last_h, &la->last_scene, visual_query
     );
+    fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") -> ok=%d abs=%d pos=(%.0f,%.0f) calls=%u\n",
+            visual_query, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0, gr.px, gr.py, gr.vision_calls);
+    fflush(stderr);
     if (!gr.ok || gr.target_absent) return false;
     *x_out = (int32_t)(gr.px + 0.5f);
     *y_out = (int32_t)(gr.py + 0.5f);
@@ -534,7 +548,22 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
 
     char *resp = NULL;
 #ifdef ROSIE_HAS_MTMD
-    resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt, 0.0f, 220, NULL, NULL);
+    /* Give Gemma 4 LIVE EYES on every step using its already-resident vision projector (0 extra VRAM)! */
+    if (la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+        const int32_t vw = 640, vh = 640;
+        uint8_t *vbuf = (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u);
+        if (vbuf) {
+            if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
+                RosieScreenImage simg = { .rgb = vbuf, .width = vw, .height = vh };
+                resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt, user_prompt,
+                                                   &simg, 0.0f, 220, NULL, NULL);
+            }
+            free(vbuf);
+        }
+    }
+    if (!resp) {
+        resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt, 0.0f, 220, NULL, NULL);
+    }
 #else
     const VoxLlmBackend *llm = vox_llm_backend();
     if (llm && llm->transform) {
@@ -543,7 +572,7 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
 #endif
     if (!resp) return false;
     rosie_strlcpy(raw_out, resp, raw_cap);
-    fprintf(stderr, "rosie-agent: decide -> %.180s\n", resp);
+    fprintf(stderr, "rosie-agent: decide -> %.200s\n", resp);
     fflush(stderr);
     free(resp);
     return true;

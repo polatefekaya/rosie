@@ -15,26 +15,29 @@
 #include <string.h>
 
 static const char *const k_agent_sys_prompt =
-    "You are Rosie, a fast local Linux (Wayland/Hyprland) desktop agent running inside a hybrid OS runtime.\n"
-    "RULE 0 (CHECK FIRST!): Look at Current Active Workspace, ACTIVE_WINDOW, LAST_SHELL_OUTPUT, and RECENT_STEPS.\n"
-    "  If the user's GOAL is ALREADY satisfied, IMMEDIATELY output {\"action\":\"DONE\",\"arg\":\"<brief confirmation>\"} — NEVER repeat a completed action!\n"
-    "IMPORTANT: KEY sends keys ONLY to the focused app — NEVER use Ctrl+Alt+Arrow for workspaces.\n"
+    "You are Rosie, an autonomous Linux (Wayland/Hyprland) desktop agent with LIVE VISION of the screen.\n"
+    "RULE 0 (CHECK FIRST!): Look at the live screenshot, Current Active Workspace, ACTIVE_WINDOW, LAST_SHELL_OUTPUT, and RECENT_STEPS.\n"
+    "  If the user's GOAL is ALREADY satisfied, IMMEDIATELY output {\"thought\":\"Goal done\",\"action\":\"DONE\",\"arg\":\"<brief summary>\"}.\n"
+    "RULE 1 (AUTONOMOUS — DO NOT NAG): NEVER call ASK unless the user's goal explicitly says to ask them AND you have not asked yet!\n"
+    "RULE 2 (OPENING URLS): ALWAYS use OPEN_URL \"https://...\" to open websites/tabs — NEVER use SHELL \"firefox ...\"!\n"
+    "RULE 3 (TYPING INTO WEBPAGES/APPS): Before calling TYPE on a webpage or app, check the screenshot: if the input/search box is NOT focused with a cursor, FIRST call FIND_CLICK \"<visual description of the search/input box>\", then on the next step call TYPE with \"submit\":true to type + press Enter!\n"
     "Available OS channels:\n"
     "  1. DONE \"<concise summary>\"      (call IMMEDIATELY once the goal is achieved!)\n"
     "  2. WORKSPACE \"<1..10|next|prev>\" (switch desktop workspace directly via compositor)\n"
     "  3. FOCUS_WIN \"<app_or_title>\"    (switch focus to an already-open desktop window)\n"
-    "  4. SHELL \"<cmd>\"                 (runs directly in background & returns stdout — no terminal needed!)\n"
-    "  5. OPEN_URL \"<https://...>\"      (open a webpage or localhost URL directly)\n"
-    "  6. CLICK <id>                     (click an exact numbered A11Y element from the list)\n"
-    "  7. TYPE \"<text>\"  OR  TYPE <id> \"<text>\"  (type text into focused input or element <id>)\n"
-    "  8. KEY \"<combo>\"                 (in-app keys: Return, Escape, Tab, Ctrl+L, Ctrl+C, Up, Down)\n"
-    "  9. SCROLL up|down <1..6>          (scroll the focused pane)\n"
-    " 10. FIND_CLICK \"<visual desc>\"    (pure-pixel visual fallback ONLY if target is missing from A11Y)\n"
-    " 11. WATCH <2..15> \"<reason>\"      (wait for a CLI, build, or page to finish updating)\n"
-    " 12. NOTIFY \"<short update>\"       (send a non-blocking progress update to the user)\n"
-    " 13. ASK \"<short question>\"        (pause and ask the user when stuck or a choice is needed)\n"
+    "  4. OPEN_URL \"<https://...>\"      (open a webpage or new browser tab directly)\n"
+    "  5. OPEN_APP \"<command>\"          (launch a desktop application)\n"
+    "  6. SHELL \"<cmd>\"                 (runs directly in background & returns stdout — no terminal needed!)\n"
+    "  7. CLICK <id>                     (click an exact numbered A11Y element from the list)\n"
+    "  8. FIND_CLICK \"<visual desc>\"    (locate & click ANY visible button/search bar/icon on screen using vision!)\n"
+    "  9. TYPE \"<text>\"  (add \"submit\":true to also press Enter!)  OR  TYPE <id> \"<text>\"\n"
+    " 10. KEY \"<combo>\"                 (in-app keys: Return, Escape, Tab, Ctrl+L, Ctrl+T, Ctrl+C, Up, Down)\n"
+    " 11. SCROLL up|down <1..6>          (scroll the focused pane)\n"
+    " 12. WATCH <2..15> \"<reason>\"      (wait for a CLI, build, or page to finish updating)\n"
+    " 13. NOTIFY \"<short update>\"       (send a non-blocking progress update to the user)\n"
+    " 14. ASK \"<short question>\"        (ONLY if the goal explicitly asks for user choice and not yet answered)\n"
     "Output ONLY ONE compact JSON object (thought <= 12 words, then action):\n"
-    "  {\"thought\":\"is goal already done?\",\"action\":\"DONE|WORKSPACE|FOCUS_WIN|SHELL|OPEN_APP|OPEN_URL|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|WATCH|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\"}\n";
+    "  {\"thought\":\"short check\",\"action\":\"DONE|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|WATCH|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
 
 struct RosieAgent {
     RosieAgentHost     host;
@@ -51,8 +54,10 @@ struct RosieAgent {
     bool               confirm_answered;
     bool               confirm_approved;
     bool               reply_pending;
+    bool               asked_once;
     char               reply_buf[256];
     char               steer_notes[384];
+    char               recovery_hint[256];
 
     RosieAgentSnapshot snap;
     char               last_shell_out[1024];
@@ -126,6 +131,27 @@ bool rosie_agent_is_readonly_shell(const char *cmd) {
     return false;
 }
 
+bool rosie_agent_is_destructive_shell(const char *cmd) {
+    if (!cmd) return true;
+    char low[512];
+    size_t n = strlen(cmd);
+    if (n >= sizeof(low)) n = sizeof(low) - 1;
+    for (size_t i = 0; i < n; i++) low[i] = (char)tolower((unsigned char)cmd[i]);
+    low[n] = '\0';
+
+    static const char *const k_danger[] = {
+        "rm ", "rm\t", "rmdir ", "unlink ", "shred ", "wipe ", "dd ", "mkfs", "fdisk",
+        "parted", "chmod ", "chown ", "killall ", "pkill ", "shutdown", "reboot", "poweroff",
+        "git push", "git reset --hard", "git clean -f", "pacman -r", "apt remove", "apt purge",
+        "dnf remove", "systemctl disable", "systemctl stop", "drop table", "truncate ",
+        "> /", ">/etc", ">/dev", "curl -x post", "curl -x delete", "curl --data",
+    };
+    for (size_t i = 0; i < ROSIE_ARRAY_LEN(k_danger); i++) {
+        if (strstr(low, k_danger[i]) != NULL) return true;
+    }
+    return false;
+}
+
 static bool label_has_destructive_verb(const char *s) {
     if (!s || !*s) return false;
     char low[256];
@@ -190,11 +216,12 @@ RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
         }
     }
 
-    /* Tier 2 Confirm: mutating/piped shell commands, launching new apps, destructive click labels */
+    /* Tier 2 Confirm (Autonomous-First Policy — NEVER nag on harmless browser/app/dev commands!):
+     * Only pause for genuinely destructive, irreversible, financial, or external-publish actions! */
     if (act->kind == ROSIE_AG_SHELL) {
-        if (!rosie_agent_is_readonly_shell(act->arg1)) {
+        if (!rosie_agent_is_readonly_shell(act->arg1) && rosie_agent_is_destructive_shell(act->arg1)) {
             if (reason_out && reason_cap > 0) {
-                snprintf(reason_out, reason_cap, "Run shell command: %.120s", act->arg1);
+                snprintf(reason_out, reason_cap, "Confirm destructive shell: %.120s", act->arg1);
             }
             return ROSIE_TIER_2_CONFIRM;
         }
@@ -202,10 +229,13 @@ RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
     }
 
     if (act->kind == ROSIE_AG_OPEN_APP) {
-        if (reason_out && reason_cap > 0) {
-            snprintf(reason_out, reason_cap, "Launch application: %.120s", act->arg1);
+        if (label_has_destructive_verb(act->arg1)) {
+            if (reason_out && reason_cap > 0) {
+                snprintf(reason_out, reason_cap, "Launch sensitive app: %.120s", act->arg1);
+            }
+            return ROSIE_TIER_2_CONFIRM;
         }
-        return ROSIE_TIER_2_CONFIRM;
+        return ROSIE_TIER_1_AUTO;
     }
 
     if (act->kind == ROSIE_AG_CLICK_A11Y && scene && act->a11y_id >= 1u && act->a11y_id <= scene->n_nodes) {
@@ -332,6 +362,9 @@ bool rosie_agent_parse_action(const char *raw, RosieAgentAction *out) {
                 }
             }
             (void)extract_json_str(brace, "arg2", out->arg2, sizeof(out->arg2));
+            if (strstr(brace, "\"submit\":true") || strstr(brace, "\"submit\": true")) {
+                out->submit = true;
+            }
             if (out->kind == ROSIE_AG_WORKSPACE && !out->arg1[0] && out->a11y_id > 0u) {
                 snprintf(out->arg1, sizeof(out->arg1), "%u", out->a11y_id);
             } else if (out->kind == ROSIE_AG_SCROLL) {
@@ -460,7 +493,18 @@ static void build_step_prompt(const RosieAgent *a,
 
     rosie_str_append_fmt(&s, "GOAL: %s\nSTEP: %u/%u\n", a->snap.goal, a->snap.step, a->snap.max_steps);
     if (a->steer_notes[0]) {
-        rosie_str_append_fmt(&s, "USER_FOLLOWUP: %s\n", a->steer_notes);
+        if (a->asked_once) {
+            rosie_str_append_fmt(
+                &s,
+                "USER_ALREADY_ANSWERED: \"%s\" (You ALREADY asked the user — DO NOT call ASK again! Act on their answer NOW!)\n",
+                a->steer_notes
+            );
+        } else {
+            rosie_str_append_fmt(&s, "USER_FOLLOWUP: %s\n", a->steer_notes);
+        }
+    }
+    if (a->recovery_hint[0]) {
+        rosie_str_append_fmt(&s, "RECOVERY_HINT: %s\n", a->recovery_hint);
     }
     if (windows_list && *windows_list) {
         rosie_str_append_fmt(&s, "OPEN_WINDOWS:\n%s\n", windows_list);
@@ -635,11 +679,48 @@ static void *agent_worker_main(void *arg) {
 
         if (atomic_load(&a->stop_req)) continue;
 
+        /* Auto-normalize SHELL browser URL launches into instant Tier-1 OPEN_URL! */
+        if (act.kind == ROSIE_AG_SHELL) {
+            const char *http = strstr(act.arg1, "https://");
+            if (!http) http = strstr(act.arg1, "http://");
+            if (http && (strstr(act.arg1, "firefox") || strstr(act.arg1, "chrom") ||
+                         strstr(act.arg1, "brave") || strstr(act.arg1, "xdg-open"))) {
+                char url[256];
+                size_t ulen = 0;
+                while (http[ulen] && !isspace((unsigned char)http[ulen]) &&
+                       http[ulen] != '"' && http[ulen] != '\'' && ulen + 1 < sizeof(url)) {
+                    url[ulen] = http[ulen];
+                    ulen++;
+                }
+                url[ulen] = '\0';
+                if (ulen > 8u) {
+                    act.kind = ROSIE_AG_OPEN_URL;
+                    rosie_strlcpy(act.arg1, url, sizeof(act.arg1));
+                }
+            }
+        }
+
+        /* Prevent nagging ASK loop right after the user ALREADY answered a question! */
+        pthread_mutex_lock(&a->mu);
+        bool repeat_ask_blocked = (act.kind == ROSIE_AG_ASK && a->asked_once);
+        pthread_mutex_unlock(&a->mu);
+        if (repeat_ask_blocked) {
+            pthread_mutex_lock(&a->mu);
+            rosie_strlcpy(
+                a->recovery_hint,
+                "You ALREADY asked the user and received USER_ALREADY_ANSWERED above! Do NOT call ASK again — execute the next concrete action (WORKSPACE/FOCUS_WIN/OPEN_URL/FIND_CLICK/SHELL/DONE) immediately!",
+                sizeof(a->recovery_hint)
+            );
+            pthread_mutex_unlock(&a->mu);
+            continue;
+        }
+
         /* Hard deterministic dead-action / stuck-loop / idempotent-done guard: */
         char pre_sig[96];
         snprintf(pre_sig, sizeof(pre_sig), "%d:%u:%.48s", (int)act.kind, act.a11y_id, act.arg1);
         bool force_ask_stuck = false;
         bool force_done_idempotent = false;
+        bool skip_banned_retry = false;
         pthread_mutex_lock(&a->mu);
         bool is_idempotent = (act.kind == ROSIE_AG_WORKSPACE ||
                               act.kind == ROSIE_AG_FOCUS_WIN ||
@@ -647,10 +728,29 @@ static void *agent_worker_main(void *arg) {
         if (is_idempotent && a->last_act_ok && strcmp(pre_sig, a->last_act_sig) == 0) {
             force_done_idempotent = true;
         } else if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ASK && act.kind != ROSIE_AG_NOTIFY &&
-                   act.kind != ROSIE_AG_WATCH && (agent_is_banned_locked(a, pre_sig) || a->unchanged_streak >= 4u)) {
-            force_ask_stuck = true;
+                   act.kind != ROSIE_AG_WATCH) {
+            if (a->n_banned_sigs >= 3u || a->unchanged_streak >= 5u) {
+                force_ask_stuck = true;
+            } else if (agent_is_banned_locked(a, pre_sig)) {
+                skip_banned_retry = true;
+                a->unchanged_streak++;
+                if (act.kind == ROSIE_AG_TYPE) {
+                    rosie_strlcpy(
+                        a->recovery_hint,
+                        "TYPE already failed with 0 screen changes because no input field is focused! Call FIND_CLICK \"<search/input box>\" FIRST to focus it, THEN call TYPE!",
+                        sizeof(a->recovery_hint)
+                    );
+                } else {
+                    snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                             "Action '%.64s' already failed — choose a COMPLETELY DIFFERENT action (e.g. FIND_CLICK, OPEN_URL, KEY, SCROLL, or DONE)!",
+                             act.arg1);
+                }
+            }
         }
         pthread_mutex_unlock(&a->mu);
+        if (skip_banned_retry) {
+            continue;
+        }
         if (force_done_idempotent) {
             char prev_arg[128];
             rosie_strlcpy(prev_arg, act.thought[0] ? act.thought : act.arg1, sizeof(prev_arg));
@@ -711,7 +811,9 @@ static void *agent_worker_main(void *arg) {
                 continue;
             }
             a->snap.state = ROSIE_AGENT_RUNNING;
+            agent_emit_snapshot_locked(a);
             pthread_mutex_unlock(&a->mu);
+            agent_sleep(a, 160u); /* let Wayland return focus from Rosie HUD to target window */
         }
 
         /* 4) Execute chosen hybrid channel! */
@@ -787,15 +889,19 @@ static void *agent_worker_main(void *arg) {
                 }
                 if (!atomic_load(&a->stop_req) && a->reply_buf[0]) {
                     rosie_strlcpy(a->steer_notes, a->reply_buf, sizeof(a->steer_notes));
+                    a->asked_once = true;
                     snprintf(step_desc, sizeof(step_desc), "User replied: %.90s", a->reply_buf);
                     agent_push_trail_locked(a, cur_step, "Ask", step_desc, "replied", true);
                     a->unchanged_streak = 0u;
                     a->n_banned_sigs = 0u;
+                    a->recovery_hint[0] = '\0';
                 }
                 a->reply_pending = false;
                 a->snap.prompt_text[0] = '\0';
                 a->snap.state = ROSIE_AGENT_RUNNING;
+                agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
+                agent_sleep(a, 160u); /* let Wayland return focus from Rosie HUD */
                 continue;
             }
 
@@ -854,7 +960,7 @@ static void *agent_worker_main(void *arg) {
                 chan = "URL";
                 snprintf(step_desc, sizeof(step_desc), "Open %.96s", act.arg1);
                 ok = a->host.open_url && a->host.open_url(a->host_ctx, act.arg1);
-                if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 450u); }
+                if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 1100u); }
                 break;
 
             case ROSIE_AG_SHELL: {
@@ -917,13 +1023,17 @@ static void *agent_worker_main(void *arg) {
             case ROSIE_AG_TYPE: {
                 chan = act.a11y_id > 0u ? "A11y" : "Key";
                 const char *txt = act.arg2[0] ? act.arg2 : act.arg1;
-                snprintf(step_desc, sizeof(step_desc), "Type \"%.80s\"", txt);
+                snprintf(step_desc, sizeof(step_desc), "Type \"%.74s\"%s", txt, act.submit ? " + Enter" : "");
                 if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
                     const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
                     a->host.input->click(n->rect.x + n->rect.w / 2, n->rect.y + n->rect.h / 2, 1, false);
-                    agent_sleep(a, 60u);
+                    agent_sleep(a, 80u);
                 }
                 ok = a->host.input && a->host.input->type_utf8 && a->host.input->type_utf8(txt);
+                if (ok && act.submit && a->host.input && a->host.input->key_combo) {
+                    agent_sleep(a, 60u);
+                    a->host.input->key_combo("Return");
+                }
                 if (ok) mutates_ui = true;
                 break;
             }
@@ -974,9 +1084,17 @@ static void *agent_worker_main(void *arg) {
             agent_ban_sig_locked(a, sig);
             outcome = "no-op (0 tiles)";
             step_ok = false;
+            if (act.kind == ROSIE_AG_TYPE) {
+                rosie_strlcpy(
+                    a->recovery_hint,
+                    "TYPE produced 0 screen changes because no text box is focused! Call FIND_CLICK \"<search/input box>\" FIRST to click & focus it, then call TYPE!",
+                    sizeof(a->recovery_hint)
+                );
+            }
         } else {
             a->unchanged_streak = 0u;
             a->n_banned_sigs = 0u;
+            a->recovery_hint[0] = '\0';
         }
         a->last_act_ok = step_ok;
         rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
@@ -1046,8 +1164,10 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->confirm_answered = false;
     a->confirm_approved = false;
     a->reply_pending = false;
+    a->asked_once = false;
     a->reply_buf[0] = '\0';
     a->steer_notes[0] = '\0';
+    a->recovery_hint[0] = '\0';
     a->last_shell_out[0] = '\0';
     a->last_act_sig[0] = '\0';
     a->last_act_ok = false;
