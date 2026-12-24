@@ -45,6 +45,7 @@ typedef enum {
 
 typedef enum {
     ROSIE_AG_NONE = 0,
+    ROSIE_AG_WORKSPACE,     /* switch OS workspace: "1".."10" | "next" | "prev" */
     ROSIE_AG_FOCUS_WIN,
     ROSIE_AG_OPEN_APP,
     ROSIE_AG_OPEN_URL,
@@ -111,6 +112,7 @@ typedef struct {
 
     /* Compact multi-line list of currently open desktop windows. */
     bool (*list_windows)(void *ctx, char *out, size_t cap);
+    bool (*switch_workspace)(void *ctx, const char *spec);
     bool (*focus_window)(void *ctx, const char *query);
     bool (*open_app)(void *ctx, const char *app_cmd);
     bool (*open_url)(void *ctx, const char *url);

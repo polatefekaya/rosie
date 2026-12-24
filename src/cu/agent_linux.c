@@ -137,6 +137,41 @@ static bool lx_list_windows(void *ctx, char *out, size_t cap) {
     return shown > 0;
 }
 
+static bool lx_switch_workspace(void *ctx, const char *spec) {
+    (void)ctx;
+    if (!spec || !*spec) return false;
+    ensure_hyprland_sig_env();
+
+    char target[32] = "";
+    char *low = rosie_utf8_tolower(spec);
+    if (low) {
+        if (strstr(low, "next") || strstr(low, "right") || strstr(low, "sonraki") || strstr(low, "+1")) {
+            rosie_strlcpy(target, "+1", sizeof(target));
+        } else if (strstr(low, "prev") || strstr(low, "left") || strstr(low, "önceki") || strstr(low, "-1")) {
+            rosie_strlcpy(target, "-1", sizeof(target));
+        } else {
+            /* Extract first positive workspace integer ("2", "workspace 2", "second" -> 2) */
+            const char *p = low;
+            while (*p && !(*p >= '0' && *p <= '9')) p++;
+            if (*p) {
+                int num = atoi(p);
+                if (num >= 1 && num <= 20) snprintf(target, sizeof(target), "%d", num);
+            } else if (strstr(low, "first") || strstr(low, "one") || strstr(low, "bir"))      rosie_strlcpy(target, "1", sizeof(target));
+            else if (strstr(low, "second") || strstr(low, "two") || strstr(low, "iki"))        rosie_strlcpy(target, "2", sizeof(target));
+            else if (strstr(low, "third") || strstr(low, "three") || strstr(low, "üç"))        rosie_strlcpy(target, "3", sizeof(target));
+            else if (strstr(low, "fourth") || strstr(low, "four") || strstr(low, "dört"))      rosie_strlcpy(target, "4", sizeof(target));
+            else if (strstr(low, "fifth") || strstr(low, "five") || strstr(low, "beş"))        rosie_strlcpy(target, "5", sizeof(target));
+        }
+        free(low);
+    }
+    if (!target[0]) return false;
+
+    const char *argv[] = { "hyprctl", "dispatch", "workspace", target, NULL };
+    int rc = -1;
+    g_autofree char *out = spawn_capture_stdout(argv, &rc);
+    return rc == 0;
+}
+
 static bool lx_focus_window(void *ctx, const char *query) {
     (void)ctx;
     if (!query || !*query) return false;
@@ -597,9 +632,10 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     la->ui_userdata = userdata;
 
     RosieAgentHost host = {
-        .name           = "linux-hyprland-atspi-vulkan-gemma4",
-        .list_windows   = lx_list_windows,
-        .focus_window   = lx_focus_window,
+        .name             = "linux-hyprland-atspi-vulkan-gemma4",
+        .list_windows     = lx_list_windows,
+        .switch_workspace = lx_switch_workspace,
+        .focus_window     = lx_focus_window,
         .open_app       = lx_open_app,
         .open_url       = lx_open_url,
         .read_clipboard = lx_read_clipboard,

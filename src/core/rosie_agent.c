@@ -15,24 +15,26 @@
 #include <string.h>
 
 static const char *const k_agent_sys_prompt =
-    "You are Rosie, a fast local Linux desktop agent running inside a hybrid OS runtime.\n"
-    "You control the computer step-by-step. Prefer deterministic fast channels BEFORE pixel vision:\n"
-    "  1. SHELL \"<cmd>\"               (runs directly in background & returns stdout — do NOT open/focus a terminal for SHELL!)\n"
-    "  2. FOCUS_WIN \"<app_or_title>\"  (switch focus to an already-open desktop window)\n"
-    "  3. OPEN_URL \"<https://...>\"    (open a webpage or localhost URL directly)\n"
-    "  4. CLICK <id>                   (click an exact numbered A11Y element from the list)\n"
-    "  5. TYPE \"<text>\"  OR  TYPE <id> \"<text>\"  (type text into focused input or element <id>)\n"
-    "  6. KEY \"<combo>\"               (press Return, Escape, Tab, Ctrl+L, Ctrl+C, Alt+Tab, Up, Down)\n"
-    "  7. SCROLL up|down <1..6>        (scroll the focused pane)\n"
-    "  8. FIND_CLICK \"<visual desc>\"  (pure-pixel visual fallback ONLY if target is missing from A11Y)\n"
-    "  9. WATCH <2..15> \"<reason>\"    (wait for a CLI, build, or page to finish updating)\n"
-    " 10. NOTIFY \"<short update>\"     (send a non-blocking progress update to the user)\n"
-    " 11. ASK \"<short question>\"      (pause and ask the user when options or choices are needed)\n"
-    " 12. DONE \"<concise summary>\"    (finish the mission and report the result)\n"
+    "You are Rosie, a fast local Linux (Wayland/Hyprland) desktop agent running inside a hybrid OS runtime.\n"
+    "IMPORTANT: KEY sends keys ONLY to the focused app — it CANNOT trigger compositor shortcuts like workspace switching!\n"
+    "Prefer deterministic OS channels FIRST:\n"
+    "  1. WORKSPACE \"<1..10|next|prev>\" (switch desktop workspace directly via compositor — NEVER use Ctrl+Alt+Arrow!)\n"
+    "  2. FOCUS_WIN \"<app_or_title>\"    (switch focus to an already-open desktop window)\n"
+    "  3. SHELL \"<cmd>\"                 (runs directly in background & returns stdout — do NOT open a terminal for SHELL!)\n"
+    "  4. OPEN_URL \"<https://...>\"      (open a webpage or localhost URL directly)\n"
+    "  5. CLICK <id>                     (click an exact numbered A11Y element from the list)\n"
+    "  6. TYPE \"<text>\"  OR  TYPE <id> \"<text>\"  (type text into focused input or element <id>)\n"
+    "  7. KEY \"<combo>\"                 (in-app keys: Return, Escape, Tab, Ctrl+L, Ctrl+C, Up, Down)\n"
+    "  8. SCROLL up|down <1..6>          (scroll the focused pane)\n"
+    "  9. FIND_CLICK \"<visual desc>\"    (pure-pixel visual fallback ONLY if target is missing from A11Y)\n"
+    " 10. WATCH <2..15> \"<reason>\"      (wait for a CLI, build, or page to finish updating)\n"
+    " 11. NOTIFY \"<short update>\"       (send a non-blocking progress update to the user)\n"
+    " 12. ASK \"<short question>\"        (pause and ask the user when stuck or a choice is needed)\n"
+    " 13. DONE \"<concise summary>\"      (finish the mission and report the result)\n"
     "Rules:\n"
     "- Output ONLY ONE compact JSON object with action FIRST and a short <=12-word thought:\n"
-    "  {\"action\":\"SHELL|FOCUS_WIN|OPEN_APP|OPEN_URL|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|WATCH|NOTIFY|ASK|DONE\",\"id\":0,\"arg\":\"...\",\"thought\":\"short reason\"}\n"
-    "- NEVER repeat a failed or 0-change action; switch channel immediately or ASK the user.\n";
+    "  {\"action\":\"WORKSPACE|FOCUS_WIN|SHELL|OPEN_APP|OPEN_URL|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|WATCH|NOTIFY|ASK|DONE\",\"id\":0,\"arg\":\"...\",\"thought\":\"short reason\"}\n"
+    "- NEVER output any action listed in FAILED_DO_NOT_REPEAT. If a direct channel fails twice, ASK the user.\n";
 
 struct RosieAgent {
     RosieAgentHost     host;
@@ -56,6 +58,8 @@ struct RosieAgent {
     char               last_shell_out[1024];
     uint32_t           unchanged_streak;
     char               last_act_sig[128];
+    char               banned_sigs[8][96];
+    uint32_t           n_banned_sigs;
 };
 
 const char *rosie_agent_state_name(RosieAgentState st) {
@@ -266,6 +270,7 @@ static bool extract_json_int(const char *s, const char *key, int32_t *out) {
 
 static RosieAgentActionKind map_action_name(const char *name) {
     if (!name || !*name) return ROSIE_AG_NONE;
+    if (rosie_str_ieq(name, "WORKSPACE") || rosie_str_ieq(name, "SWITCH_WORKSPACE")) return ROSIE_AG_WORKSPACE;
     if (rosie_str_ieq(name, "FOCUS_WIN") || rosie_str_ieq(name, "FOCUS"))  return ROSIE_AG_FOCUS_WIN;
     if (rosie_str_ieq(name, "OPEN_APP")  || rosie_str_ieq(name, "LAUNCH")) return ROSIE_AG_OPEN_APP;
     if (rosie_str_ieq(name, "OPEN_URL")  || rosie_str_ieq(name, "URL"))    return ROSIE_AG_OPEN_URL;
@@ -326,7 +331,9 @@ bool rosie_agent_parse_action(const char *raw, RosieAgentAction *out) {
                 }
             }
             (void)extract_json_str(brace, "arg2", out->arg2, sizeof(out->arg2));
-            if (out->kind == ROSIE_AG_SCROLL) {
+            if (out->kind == ROSIE_AG_WORKSPACE && !out->arg1[0] && out->a11y_id > 0u) {
+                snprintf(out->arg1, sizeof(out->arg1), "%u", out->a11y_id);
+            } else if (out->kind == ROSIE_AG_SCROLL) {
                 int32_t amt = 3;
                 if (extract_json_int(brace, "amount", &amt)) {
                     if (amt < 1) amt = 1;
@@ -506,6 +513,15 @@ static void build_step_prompt(const RosieAgent *a,
         }
     }
 
+    if (a->n_banned_sigs > 0u) {
+        rosie_str_append(&s, "FAILED_DO_NOT_REPEAT (already tried with 0 effect): ");
+        for (uint32_t i = 0; i < a->n_banned_sigs; i++) {
+            if (i > 0u) rosie_str_append(&s, ", ");
+            rosie_str_append(&s, a->banned_sigs[i]);
+        }
+        rosie_str_append(&s, "\n");
+    }
+
     if (a->unchanged_streak >= 1u && a->last_shell_out[0]) {
         rosie_str_append(
             &s,
@@ -524,6 +540,20 @@ static void build_step_prompt(const RosieAgent *a,
     rosie_str_append(&s, "Decide the single best NEXT action as one JSON object.");
     rosie_strlcpy(out, s.data ? s.data : "", cap);
     rosie_str_clear(&s);
+}
+
+static bool agent_is_banned_locked(const RosieAgent *a, const char *sig) {
+    for (uint32_t i = 0; i < a->n_banned_sigs; i++) {
+        if (strcmp(a->banned_sigs[i], sig) == 0) return true;
+    }
+    return false;
+}
+
+static void agent_ban_sig_locked(RosieAgent *a, const char *sig) {
+    if (!sig || !*sig || agent_is_banned_locked(a, sig)) return;
+    if (a->n_banned_sigs < 8u) {
+        rosie_strlcpy(a->banned_sigs[a->n_banned_sigs++], sig, sizeof(a->banned_sigs[0]));
+    }
 }
 
 /* ---------- Worker Thread: Hybrid Observe -> Decide -> Gate -> Act -> Verify ---------- */
@@ -603,6 +633,23 @@ static void *agent_worker_main(void *arg) {
         }
 
         if (atomic_load(&a->stop_req)) continue;
+
+        /* Hard deterministic dead-action / stuck-loop breaker (NEVER spin 14 steps on a dead key!): */
+        char pre_sig[96];
+        snprintf(pre_sig, sizeof(pre_sig), "%d:%u:%.48s", (int)act.kind, act.a11y_id, act.arg1);
+        bool force_ask_stuck = false;
+        pthread_mutex_lock(&a->mu);
+        if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ASK && act.kind != ROSIE_AG_NOTIFY &&
+            act.kind != ROSIE_AG_WATCH && (agent_is_banned_locked(a, pre_sig) || a->unchanged_streak >= 4u)) {
+            force_ask_stuck = true;
+        }
+        pthread_mutex_unlock(&a->mu);
+        if (force_ask_stuck) {
+            act.kind = ROSIE_AG_ASK;
+            snprintf(act.arg1, sizeof(act.arg1),
+                     "I got stuck trying '%s' with no effect — how should I do this?",
+                     act.arg1[0] ? act.arg1 : "that action");
+        }
 
         /* 3) 3-Tier Safety Classifier (Bank-1 Hard Block / Tier-2 User Confirm / Tier-1 Auto) */
         char safety_reason[192] = "";
@@ -729,6 +776,7 @@ static void *agent_worker_main(void *arg) {
                     snprintf(step_desc, sizeof(step_desc), "User replied: %.90s", a->reply_buf);
                     agent_push_trail_locked(a, cur_step, "Ask", step_desc, "replied", true);
                     a->unchanged_streak = 0u;
+                    a->n_banned_sigs = 0u;
                 }
                 a->reply_pending = false;
                 a->snap.prompt_text[0] = '\0';
@@ -766,6 +814,13 @@ static void *agent_worker_main(void *arg) {
                 pthread_mutex_unlock(&a->mu);
                 continue;
             }
+
+            case ROSIE_AG_WORKSPACE:
+                chan = "WM";
+                snprintf(step_desc, sizeof(step_desc), "Workspace \"%.64s\"", act.arg1);
+                ok = a->host.switch_workspace && a->host.switch_workspace(a->host_ctx, act.arg1);
+                if (ok) { a->snap.wm_hits++; mutates_ui = true; }
+                break;
 
             case ROSIE_AG_FOCUS_WIN:
                 chan = "WM";
@@ -892,21 +947,26 @@ static void *agent_worker_main(void *arg) {
         pthread_mutex_lock(&a->mu);
         char sig[128];
         snprintf(sig, sizeof(sig), "%d:%u:%.48s", (int)act.kind, act.a11y_id, act.arg1);
-        bool repeated = (strcmp(sig, a->last_act_sig) == 0);
         rosie_strlcpy(a->last_act_sig, sig, sizeof(a->last_act_sig));
 
         const char *outcome = ok ? "ok" : "failed";
-        if (mutates_ui && ok && post_changed == 0u) {
+        bool step_ok = ok;
+        if (!ok) {
             a->unchanged_streak++;
+            agent_ban_sig_locked(a, sig);
+            step_ok = false;
+        } else if (mutates_ui && post_changed == 0u && act.kind != ROSIE_AG_WORKSPACE) {
+            a->unchanged_streak++;
+            agent_ban_sig_locked(a, sig);
             outcome = "no-op (0 tiles)";
-        } else if (repeated && !ok) {
-            a->unchanged_streak++;
-        } else if (ok) {
+            step_ok = false;
+        } else {
             a->unchanged_streak = 0u;
+            a->n_banned_sigs = 0u;
         }
         rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
         rosie_strlcpy(a->snap.status_line, act.thought[0] ? act.thought : step_desc, sizeof(a->snap.status_line));
-        agent_push_trail_locked(a, cur_step, chan, step_desc, outcome, ok && post_changed > 0u);
+        agent_push_trail_locked(a, cur_step, chan, step_desc, outcome, step_ok);
         agent_emit_snapshot_locked(a);
         pthread_mutex_unlock(&a->mu);
     }
@@ -976,6 +1036,7 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->last_shell_out[0] = '\0';
     a->last_act_sig[0] = '\0';
     a->unchanged_streak = 0u;
+    a->n_banned_sigs = 0u;
     atomic_store(&a->stop_req, false);
     rosie_cu_mem_init(&a->mem);
     rosie_cu_mem_set_reg(&a->mem, "goal", goal, ROSIE_REG_NEEDED_NOW, 0u,

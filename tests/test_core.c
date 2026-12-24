@@ -2875,6 +2875,10 @@ static bool ma_decide_next(void *ctx, const char *sys, const char *usr, char *ou
 static bool test_core_milestone13_5_hybrid_agent(void) {
     /* 1. Action parser: JSON + 1-line fallback */
     RosieAgentAction a;
+    ASSERT_TRUE(rosie_agent_parse_action("{\"thought\":\"go\",\"action\":\"WORKSPACE\",\"arg\":\"2\"}", &a));
+    ASSERT_EQ_INT(a.kind, ROSIE_AG_WORKSPACE);
+    ASSERT_STR_EQ(a.arg1, "2");
+
     ASSERT_TRUE(rosie_agent_parse_action("{\"thought\":\"go\",\"action\":\"FOCUS_WIN\",\"arg\":\"kitty\"}", &a));
     ASSERT_EQ_INT(a.kind, ROSIE_AG_FOCUS_WIN);
     ASSERT_STR_EQ(a.arg1, "kitty");
