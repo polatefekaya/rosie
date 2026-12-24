@@ -1,4 +1,4 @@
-/* Pure C17 Continuous Voice Chat & Background Task Handoff Core (`RosieChatSession`). */
+/* Pure C17 First-Class Continuous Voice Chat & Background Task Handoff Core (`RosieChatSession`). */
 #include "core/rosie_chat.h"
 
 #include "core/rosie_base.h"
@@ -23,6 +23,18 @@ static const char *const k_chat_sys_prompt =
     "Reply ONLY with ONE compact JSON object:\n"
     "{\"say\":\"...\",\"task\":\"\",\"steer\":\"\",\"look_cursor\":false,\"end_chat\":false}";
 
+const char *rosie_chat_phase_name(RosieChatPhase phase) {
+    switch (phase) {
+        case ROSIE_CHAT_PHASE_IDLE:      return "idle";
+        case ROSIE_CHAT_PHASE_LISTENING: return "listening";
+        case ROSIE_CHAT_PHASE_THINKING:  return "thinking";
+        case ROSIE_CHAT_PHASE_LOOKING:   return "looking";
+        case ROSIE_CHAT_PHASE_SPEAKING:  return "speaking";
+        case ROSIE_CHAT_PHASE_ENDING:    return "ending";
+    }
+    return "idle";
+}
+
 void rosie_chat_init(RosieChatSession *s) {
     if (!s) return;
     memset(s, 0, sizeof(*s));
@@ -30,23 +42,121 @@ void rosie_chat_init(RosieChatSession *s) {
 
 void rosie_chat_start(RosieChatSession *s, const char *lang) {
     if (!s) return;
+    uint32_t next_seq = s->seq + 1u;
     memset(s, 0, sizeof(*s));
-    s->active = true;
+    s->active           = true;
+    s->phase            = ROSIE_CHAT_PHASE_LISTENING;
+    s->seq              = next_seq;
+    s->last_activity_us = rosie_time_monotonic_us();
     rosie_strlcpy(s->last_lang, (lang && *lang) ? lang : "en", sizeof(s->last_lang));
 }
 
 void rosie_chat_end(RosieChatSession *s) {
     if (!s) return;
-    s->active = false;
+    s->active           = false;
+    s->phase            = ROSIE_CHAT_PHASE_IDLE;
+    s->seq++;
+    s->last_activity_us = rosie_time_monotonic_us();
 }
 
 bool rosie_chat_is_active(const RosieChatSession *s) {
     return s && s->active;
 }
 
+void rosie_chat_set_phase(RosieChatSession *s, RosieChatPhase phase) {
+    if (!s) return;
+    if (s->phase != phase) {
+        s->phase = phase;
+        s->seq++;
+    }
+    s->last_activity_us = rosie_time_monotonic_us();
+}
+
+void rosie_chat_set_task_status(RosieChatSession *s, bool running, const char *status_line) {
+    if (!s) return;
+    bool changed = (s->task_running != running);
+    s->task_running = running;
+    if (status_line) {
+        if (strcmp(s->active_task, status_line) != 0) changed = true;
+        rosie_strlcpy(s->active_task, status_line, sizeof(s->active_task));
+    } else if (!running) {
+        if (s->active_task[0]) changed = true;
+        s->active_task[0] = '\0';
+    }
+    if (changed) {
+        s->seq++;
+        s->last_activity_us = rosie_time_monotonic_us();
+    }
+}
+
+bool rosie_chat_is_stale(const RosieChatSession *s, int64_t now_us, uint32_t idle_timeout_secs) {
+    if (!s || !s->active || idle_timeout_secs == 0u) return false;
+    if (s->phase == ROSIE_CHAT_PHASE_THINKING || s->phase == ROSIE_CHAT_PHASE_LOOKING ||
+        s->phase == ROSIE_CHAT_PHASE_SPEAKING || s->task_running) {
+        return false;
+    }
+    int64_t elapsed = now_us - s->last_activity_us;
+    return elapsed >= (int64_t)idle_timeout_secs * 1000000LL;
+}
+
+void rosie_chat_get_snapshot(const RosieChatSession *s, RosieChatSnapshot *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!s) return;
+
+    out->active       = s->active;
+    out->phase        = s->phase;
+    out->seq          = s->seq;
+    out->turn_count   = s->turn_count;
+    out->task_running = s->task_running;
+    out->updated_us   = s->last_activity_us;
+    rosie_strlcpy(out->active_task, s->active_task, sizeof(out->active_task));
+    rosie_strlcpy(out->lang, s->last_lang[0] ? s->last_lang : "en", sizeof(out->lang));
+
+    for (uint32_t i = 0u; i < s->turn_count; i++) {
+        const RosieChatTurn *t = &s->turns[i];
+        if (t->role == ROSIE_CHAT_ROLE_USER) {
+            rosie_strlcpy(out->last_user, t->text, sizeof(out->last_user));
+        } else if (t->role == ROSIE_CHAT_ROLE_ASSISTANT) {
+            rosie_strlcpy(out->last_rosie, t->text, sizeof(out->last_rosie));
+        }
+    }
+
+    uint32_t start = (s->turn_count > ROSIE_CHAT_RECENT_CAP)
+                   ? (s->turn_count - ROSIE_CHAT_RECENT_CAP)
+                   : 0u;
+    for (uint32_t i = start; i < s->turn_count && out->recent_count < ROSIE_CHAT_RECENT_CAP; i++) {
+        out->recent[out->recent_count++] = s->turns[i];
+    }
+}
+
+static void fold_evicted_turn(RosieChatSession *s, const RosieChatTurn *evicted) {
+    if (!s || !evicted || !evicted->text[0]) return;
+    /* Keep a compact 1-line digest of older evicted context (newest evicted kept at tail). */
+    char snippet[96];
+    const char *tag = (evicted->role == ROSIE_CHAT_ROLE_USER) ? "U"
+                    : (evicted->role == ROSIE_CHAT_ROLE_ASSISTANT) ? "R" : "T";
+    snprintf(snippet, sizeof(snippet), "%s:%.72s", tag, evicted->text);
+    if (!s->folded_context[0]) {
+        rosie_strlcpy(s->folded_context, snippet, sizeof(s->folded_context));
+        return;
+    }
+    char merged[512];
+    snprintf(merged, sizeof(merged), "%s | %s", s->folded_context, snippet);
+    size_t mlen = strlen(merged);
+    if (mlen >= sizeof(s->folded_context)) {
+        const char *cut = merged + (mlen - (sizeof(s->folded_context) - 1u));
+        const char *sep = strstr(cut, " | ");
+        rosie_strlcpy(s->folded_context, sep ? (sep + 3) : cut, sizeof(s->folded_context));
+    } else {
+        rosie_strlcpy(s->folded_context, merged, sizeof(s->folded_context));
+    }
+}
+
 void rosie_chat_append(RosieChatSession *s, RosieChatRole role, const char *text) {
     if (!s || !text || !*text) return;
     if (s->turn_count >= ROSIE_CHAT_MAX_TURNS) {
+        fold_evicted_turn(s, &s->turns[0]);
         memmove(&s->turns[0], &s->turns[1],
                 (ROSIE_CHAT_MAX_TURNS - 1u) * sizeof(RosieChatTurn));
         s->turn_count = ROSIE_CHAT_MAX_TURNS - 1u;
@@ -57,6 +167,8 @@ void rosie_chat_append(RosieChatSession *s, RosieChatRole role, const char *text
     t->ts_us = rosie_time_monotonic_us();
     rosie_strlcpy(t->text, text, sizeof(t->text));
     rosie_str_trim_inplace(t->text);
+    s->seq++;
+    s->last_activity_us = t->ts_us;
 }
 
 void rosie_chat_record_task_result(RosieChatSession *s, const char *goal, const char *result) {
@@ -69,6 +181,7 @@ void rosie_chat_record_task_result(RosieChatSession *s, const char *goal, const 
     } else {
         snprintf(note, sizeof(note), "Background task \"%.320s\" finished.", goal);
     }
+    rosie_chat_set_task_status(s, false, (result && *result) ? result : "Done");
     rosie_chat_append(s, ROSIE_CHAT_ROLE_TASK_RESULT, note);
 }
 
@@ -92,27 +205,115 @@ void rosie_chat_build_prompt(
 
     if (active_task_status && *active_task_status) {
         rosie_str_append_fmt(&buf, "ACTIVE_BACKGROUND_TASK: %s\n", active_task_status);
+    } else if (s && s->task_running && s->active_task[0]) {
+        rosie_str_append_fmt(&buf, "ACTIVE_BACKGROUND_TASK: running: %s\n", s->active_task);
     } else {
         rosie_str_append(&buf, "ACTIVE_BACKGROUND_TASK: none\n");
     }
+
     if (visual_context && *visual_context) {
         rosie_str_append_fmt(&buf, "VISUAL_CONTEXT (around user's pointer): %s\n", visual_context);
     }
+
+    if (s && s->folded_context[0]) {
+        rosie_str_append_fmt(&buf, "EARLIER_CONTEXT: %s\n", s->folded_context);
+    }
+
+    /* Strict token-budgeted history window: keep newest turns within <= 1600 chars so TTFT stays tiny! */
     if (s && s->turn_count > 0u) {
-        rosie_str_append(&buf, "CONVERSATION_HISTORY:\n");
-        for (uint32_t i = 0u; i < s->turn_count; i++) {
-            const RosieChatTurn *t = &s->turns[i];
-            const char *rtag = (t->role == ROSIE_CHAT_ROLE_USER) ? "User"
-                             : (t->role == ROSIE_CHAT_ROLE_ASSISTANT) ? "Rosie"
-                             : "TaskResult";
-            rosie_str_append_fmt(&buf, "  %s: %s\n", rtag, t->text);
+        const size_t kHistBudget = 1600u;
+        size_t used = 0u;
+        uint32_t first_idx = s->turn_count;
+        for (uint32_t rev = s->turn_count; rev > 0u; rev--) {
+            size_t tlen = strlen(s->turns[rev - 1u].text) + 16u;
+            if (used + tlen > kHistBudget && first_idx < s->turn_count) break;
+            used += tlen;
+            first_idx = rev - 1u;
+        }
+        if (first_idx < s->turn_count) {
+            rosie_str_append(&buf, "CONVERSATION_HISTORY:\n");
+            for (uint32_t i = first_idx; i < s->turn_count; i++) {
+                const RosieChatTurn *t = &s->turns[i];
+                const char *rtag = (t->role == ROSIE_CHAT_ROLE_USER) ? "User"
+                                 : (t->role == ROSIE_CHAT_ROLE_ASSISTANT) ? "Rosie"
+                                 : "TaskResult";
+                rosie_str_append_fmt(&buf, "  %s: %s\n", rtag, t->text);
+            }
         }
     }
+
     rosie_str_append_fmt(&buf, "USER_NOW: %s\n", (user_utterance && *user_utterance) ? user_utterance : "");
     rosie_str_append(&buf, "Return ONLY the compact JSON object.");
 
     rosie_strlcpy(out, buf.data ? buf.data : "", out_cap);
     rosie_str_clear(&buf);
+}
+
+/* Strip `<think>...</think>` / `<|thought|>...<|/thought|>` reasoning blocks before parsing. */
+static char *strip_reasoning_blocks(const char *raw) {
+    if (!raw) return rosie_strdup("");
+    RosieStr out;
+    rosie_str_init(&out, strlen(raw) + 16u);
+    const char *p = raw;
+    while (*p) {
+        if (strncmp(p, "<think>", 7) == 0) {
+            const char *end = strstr(p + 7, "</think>");
+            if (end) { p = end + 8; continue; }
+            break;
+        }
+        if (strncmp(p, "<|thought|>", 11) == 0) {
+            const char *end = strstr(p + 11, "<|/thought|>");
+            if (end) { p = end + 12; continue; }
+            break;
+        }
+        rosie_str_append_char(&out, *p++);
+    }
+    return rosie_str_take(&out);
+}
+
+void rosie_chat_sanitize_speech(const char *raw, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    out[0] = '\0';
+    if (!raw || !*raw) return;
+
+    char *no_think = strip_reasoning_blocks(raw);
+    const char *p = no_think ? no_think : raw;
+    size_t w = 0;
+    bool prev_space = true;
+
+    while (*p && w + 1 < out_cap) {
+        unsigned char c = (unsigned char)*p;
+        /* Skip markdown fences / emphasis / headers / inline code backticks */
+        if (c == '*' || c == '`' || c == '#' || c == '_') {
+            p++;
+            continue;
+        }
+        if (c == '\n' || c == '\r' || c == '\t') {
+            p++;
+            if (!prev_space && w + 1 < out_cap) {
+                out[w++] = ' ';
+                prev_space = true;
+            }
+            /* Skip leading markdown bullet "- " at start of line */
+            while (*p == ' ' || *p == '\t') p++;
+            if ((*p == '-' || *p == '*') && p[1] == ' ') p += 2;
+            continue;
+        }
+        if (c == ' ') {
+            p++;
+            if (!prev_space && w + 1 < out_cap) {
+                out[w++] = ' ';
+                prev_space = true;
+            }
+            continue;
+        }
+        out[w++] = (char)c;
+        prev_space = false;
+        p++;
+    }
+    while (w > 0 && out[w - 1] == ' ') w--;
+    out[w] = '\0';
+    free(no_think);
 }
 
 static bool chat_extract_json_str(const char *s, const char *key, char *out, size_t cap) {
@@ -131,6 +332,7 @@ static bool chat_extract_json_str(const char *s, const char *key, char *out, siz
         if (*p == '\\' && p[1]) {
             p++;
             if (*p == 'n' || *p == 'r' || *p == 't') out[n++] = ' ';
+            else if (*p == '"' || *p == '\\' || *p == '/') out[n++] = *p;
             else out[n++] = *p;
         } else {
             out[n++] = *p;
@@ -161,32 +363,58 @@ static bool chat_extract_json_bool(const char *s, const char *key, bool *out) {
     return false;
 }
 
+/* Locate the LAST JSON object `{...}` containing any recognized chat schema key. */
+static const char *find_best_chat_json(const char *cleaned) {
+    if (!cleaned) return NULL;
+    const char *best = NULL;
+    const char *p = cleaned;
+    while ((p = strchr(p, '{')) != NULL) {
+        if (strstr(p, "\"say\"") || strstr(p, "\"reply\"") || strstr(p, "\"response\"") ||
+            strstr(p, "\"task\"") || strstr(p, "\"steer\"") ||
+            strstr(p, "\"look_cursor\"") || strstr(p, "\"end_chat\"")) {
+            best = p;
+        }
+        p++;
+    }
+    return best;
+}
+
 bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
     if (!raw_output || !out) return false;
     memset(out, 0, sizeof(*out));
 
-    /* Skip optional markdown code fences or leading whitespace */
-    const char *brace = strchr(raw_output, '{');
+    char *cleaned = strip_reasoning_blocks(raw_output);
+    const char *src = cleaned ? cleaned : raw_output;
+    const char *brace = find_best_chat_json(src);
     if (brace) {
-        bool has_say   = chat_extract_json_str(brace, "say", out->say, sizeof(out->say));
+        char raw_say[512] = "";
+        bool has_say = chat_extract_json_str(brace, "say", raw_say, sizeof(raw_say)) ||
+                       chat_extract_json_str(brace, "reply", raw_say, sizeof(raw_say)) ||
+                       chat_extract_json_str(brace, "response", raw_say, sizeof(raw_say)) ||
+                       chat_extract_json_str(brace, "message", raw_say, sizeof(raw_say));
         bool has_task  = chat_extract_json_str(brace, "task", out->task, sizeof(out->task));
         bool has_steer = chat_extract_json_str(brace, "steer", out->steer, sizeof(out->steer));
         (void)chat_extract_json_bool(brace, "look_cursor", &out->look_cursor);
         (void)chat_extract_json_bool(brace, "end_chat", &out->end_chat);
 
+        if (raw_say[0]) {
+            rosie_chat_sanitize_speech(raw_say, out->say, sizeof(out->say));
+        }
+
         if (has_say || has_task || has_steer || out->look_cursor || out->end_chat) {
             if (!out->say[0]) {
-                if (out->task[0])        rosie_strlcpy(out->say, "On it.", sizeof(out->say));
-                else if (out->steer[0])  rosie_strlcpy(out->say, "Got it, adjusting now.", sizeof(out->say));
+                if (out->task[0])          rosie_strlcpy(out->say, "On it.", sizeof(out->say));
+                else if (out->steer[0])    rosie_strlcpy(out->say, "Got it, adjusting now.", sizeof(out->say));
                 else if (out->look_cursor) rosie_strlcpy(out->say, "Let me take a look.", sizeof(out->say));
-                else if (out->end_chat)  rosie_strlcpy(out->say, "Talk soon!", sizeof(out->say));
+                else if (out->end_chat)    rosie_strlcpy(out->say, "Talk soon!", sizeof(out->say));
             }
+            free(cleaned);
             return out->say[0] != '\0';
         }
     }
 
-    /* Model-agnostic plain-text fallback (in case a custom model answers without JSON) */
-    rosie_strlcpy(out->say, raw_output, sizeof(out->say));
-    rosie_str_trim_inplace(out->say);
+    /* Model-agnostic plain-text fallback (in case any custom model answers without JSON) */
+    rosie_chat_sanitize_speech(src, out->say, sizeof(out->say));
+    free(cleaned);
     return out->say[0] != '\0';
 }

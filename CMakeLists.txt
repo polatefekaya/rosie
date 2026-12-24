@@ -136,6 +136,8 @@ if(UNIX AND NOT APPLE)
             src/meeting.c
             src/meeting_hud.c
             src/meeting_vault.c
+            src/agent_hud.c
+            src/chat_hud.c
             src/hud.c
             src/media/media_mpris.c
             src/compositor/compositor.c

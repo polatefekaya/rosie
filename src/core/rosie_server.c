@@ -194,6 +194,7 @@ typedef enum {
     JOB_PREVIEW,
     JOB_LLM_REQ,
     JOB_TTS_REQ,
+    JOB_CHAT_REQ,
 } ServerJobKind;
 
 typedef struct ServerJob {
@@ -203,6 +204,7 @@ typedef struct ServerJob {
     uint32_t           req_id;
     uint16_t           max_tokens;
     uint16_t           speed_x100;
+    uint8_t            chat_op;
     RosieCleanupMode   cleanup_mode;
     bool               commands_enabled;
     bool               trailing_space;
@@ -803,6 +805,34 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         return;
     }
 
+    if (j->kind == JOB_CHAT_REQ) {
+        VwpBuf frame;
+        vwp_buf_init(&frame, 1024);
+        RosieChatReply rep;
+        memset(&rep, 0, sizeof(rep));
+        bool ok = srv->hooks.chat_op &&
+                  srv->hooks.chat_op((VwpChatOp)j->chat_op, j->lang,
+                                     j->llm_user ? j->llm_user : "", &rep, srv->hooks.userdata);
+        VwpChatRespMsg resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.req_id      = j->req_id;
+        resp.ok          = ok;
+        resp.end_chat    = rep.end_chat;
+        resp.look_cursor = rep.look_cursor;
+        resp.say         = rep.say;
+        rosie_strlcpy(resp.task, rep.task, sizeof(resp.task));
+        rosie_strlcpy(resp.steer, rep.steer, sizeof(resp.steer));
+        if (vwp_encode_chat_resp(&frame, j->session_seq, &resp)) {
+            client_send_vwp(srv, j->conn_id, &frame);
+        }
+        vwp_buf_clear(&frame);
+        rosie_mutex_lock(&srv->mu);
+        srv->total_requests++;
+        rosie_mutex_unlock(&srv->mu);
+        rosie_config_clear(&cfg);
+        return;
+    }
+
     if (j->kind == JOB_PREVIEW) {
         /* Skip stale preview immediately if session already stopped or cancelled */
         bool still_active = false;
@@ -1291,7 +1321,8 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
                                     ((srv->hooks.llm_generate || srv->hooks.llm_ops ||
                                       rosie_pipeline_gemma_llm_ops()) ? VWP_CAP_LLM : 0u) |
                                     (srv->hooks.tts_synthesize ? VWP_CAP_TTS : 0u) |
-                                    (srv->hooks.agent_cmd ? VWP_CAP_AGENT : 0u));
+                                    (srv->hooks.agent_cmd ? VWP_CAP_AGENT : 0u) |
+                                    (srv->hooks.chat_op ? VWP_CAP_CHAT : 0u));
         hm.cleanup_mode = (uint8_t)cfg.cleanup_mode;
         rosie_strlcpy(hm.model, cfg.llm_model ? cfg.llm_model : "gemma4:e4b", sizeof(hm.model));
         rosie_strlcpy(hm.primary_lang, cfg.primary_language ? cfg.primary_language : "en",
@@ -1700,6 +1731,24 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
             break;
         }
 
+        case VWP_MSG_CHAT_REQ: {
+            VwpChatReqMsg creq;
+            if (!vwp_decode_chat_req(payload, plen, &creq)) break;
+            ServerJob *cj = (ServerJob *)calloc(1, sizeof(*cj));
+            if (cj) {
+                cj->kind        = JOB_CHAT_REQ;
+                cj->conn_id     = cli->conn_id;
+                cj->session_seq = hdr.seq;
+                cj->req_id      = creq.req_id;
+                cj->chat_op     = creq.op;
+                rosie_strlcpy(cj->lang, creq.lang[0] ? creq.lang : cli->active_lang, sizeof(cj->lang));
+                cj->llm_user    = creq.text; creq.text = NULL;
+                job_enqueue(srv, cj);
+            }
+            vwp_chat_req_clear(&creq);
+            break;
+        }
+
         default:
             break;
     }
@@ -1935,6 +1984,29 @@ void rosie_server_broadcast_agent_snap(RosieServer *srv, const VwpAgentSnapMsg *
     VwpBuf frame;
     vwp_buf_init(&frame, 512);
     if (!vwp_encode_agent_snap(&frame, 0u, snap)) {
+        vwp_buf_clear(&frame);
+        return;
+    }
+    uint64_t ids[ROSIE_SERVER_MAX_CLIENTS];
+    int n_ids = 0;
+    rosie_mutex_lock(&srv->mu);
+    for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
+        if (srv->clients[i].in_use && srv->clients[i].state == CLI_STATE_READY) {
+            ids[n_ids++] = srv->clients[i].conn_id;
+        }
+    }
+    rosie_mutex_unlock(&srv->mu);
+    for (int i = 0; i < n_ids; i++) {
+        (void)client_send_vwp(srv, ids[i], &frame);
+    }
+    vwp_buf_clear(&frame);
+}
+
+void rosie_server_broadcast_chat_snap(RosieServer *srv, const VwpChatSnapMsg *snap) {
+    if (!srv || !snap) return;
+    VwpBuf frame;
+    vwp_buf_init(&frame, 512);
+    if (!vwp_encode_chat_snap(&frame, 0u, snap)) {
         vwp_buf_clear(&frame);
         return;
     }

@@ -14,6 +14,7 @@
 #ifndef ROSIE_CORE_SERVER_H
 #define ROSIE_CORE_SERVER_H
 
+#include "rosie_chat.h"
 #include "rosie_config.h"
 #include "rosie_pipeline.h"
 #include "rosie_vwp.h"
@@ -104,6 +105,15 @@ typedef struct {
     /* Optional (Milestone 16): remote desktop agent control (`VWP_MSG_AGENT_CMD`). */
     bool (*agent_cmd)(const char *cmd, const char *arg, void *userdata);
 
+    /* Optional (Milestone 16.5): first-class remote continuous chat (`VWP_MSG_CHAT_REQ`). */
+    bool (*chat_op)(
+        VwpChatOp       op,
+        const char     *lang,
+        const char     *text,
+        RosieChatReply *reply_out,
+        void           *userdata
+    );
+
     /* Optional override for server cert directory (NULL -> default ~/.local/share/rosie/server). */
     const char *cert_dir_override;
 
@@ -137,6 +147,9 @@ void rosie_server_set_token(RosieServer *srv, const char *new_token);
 
 /* Broadcast live host agent snapshot to all authenticated remote clients (Milestone 16). */
 void rosie_server_broadcast_agent_snap(RosieServer *srv, const VwpAgentSnapMsg *snap);
+
+/* Broadcast live host chat snapshot to all authenticated remote clients (Milestone 16.5). */
+void rosie_server_broadcast_chat_snap(RosieServer *srv, const VwpChatSnapMsg *snap);
 
 /* Snapshot live server status (thread-safe, lock-minimal). */
 void rosie_server_get_status(const RosieServer *srv, RosieServerStatus *out);

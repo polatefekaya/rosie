@@ -1269,6 +1269,8 @@ int vox_cmd_chat(const char *config_path, const char *action, const char *arg) {
         payload = (arg && *arg) ? g_strdup_printf("chat-start %s", arg) : g_strdup("chat-start");
     } else if (g_ascii_strcasecmp(action, "end") == 0 || g_ascii_strcasecmp(action, "stop") == 0) {
         payload = g_strdup("chat-end");
+    } else if (g_ascii_strcasecmp(action, "input") == 0 || g_ascii_strcasecmp(action, "toggle") == 0) {
+        payload = g_strdup("chat-input");
     } else {
         payload = (arg && *arg)
             ? g_strdup_printf("chat %s %s", action, arg)

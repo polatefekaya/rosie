@@ -276,6 +276,16 @@ void vwp_agent_cmd_clear(VwpAgentCmdMsg *m) {
     free(m->arg); m->arg = NULL;
 }
 
+void vwp_chat_req_clear(VwpChatReqMsg *m) {
+    if (!m) return;
+    free(m->text); m->text = NULL;
+}
+
+void vwp_chat_resp_clear(VwpChatRespMsg *m) {
+    if (!m) return;
+    free(m->say); m->say = NULL;
+}
+
 /* ---------- Encoders ---------- */
 
 bool vwp_encode_auth(VwpBuf *out, uint32_t seq, const char *token, const char *device_name) {
@@ -462,6 +472,41 @@ bool vwp_encode_agent_snap(VwpBuf *out, uint32_t seq, const VwpAgentSnapMsg *m) 
            put_str_u16(out, m->status_line) &&
            put_str_u16(out, m->prompt_text) &&
            put_str_u16(out, m->last_notice);
+}
+
+bool vwp_encode_chat_req(VwpBuf *out, uint32_t seq, const VwpChatReqMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_CHAT_REQ, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u8(out, m->op) &&
+           put_str_u8(out, m->lang) &&
+           put_str_u32(out, m->text ? m->text : "");
+}
+
+bool vwp_encode_chat_resp(VwpBuf *out, uint32_t seq, const VwpChatRespMsg *m) {
+    if (!m) return false;
+    uint8_t flags = (uint8_t)((m->end_chat ? VWP_CHAT_RESP_END_CHAT : 0u) |
+                              (m->look_cursor ? VWP_CHAT_RESP_LOOK_CURSOR : 0u));
+    return put_header(out, VWP_MSG_CHAT_RESP, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u8(out, m->ok ? 1u : 0u) &&
+           put_u8(out, flags) &&
+           put_str_u32(out, m->say ? m->say : "") &&
+           put_str_u16(out, m->task) &&
+           put_str_u16(out, m->steer);
+}
+
+bool vwp_encode_chat_snap(VwpBuf *out, uint32_t seq, const VwpChatSnapMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_CHAT_SNAP, 0, seq) &&
+           put_u8(out, m->active ? 1u : 0u) &&
+           put_u8(out, m->phase) &&
+           put_u8(out, m->task_running ? 1u : 0u) &&
+           put_u32(out, m->seq) &&
+           put_u16(out, m->turn_count) &&
+           put_str_u16(out, m->last_user) &&
+           put_str_u16(out, m->last_rosie) &&
+           put_str_u16(out, m->active_task);
 }
 
 /* ---------- Decoders ---------- */
@@ -716,4 +761,58 @@ bool vwp_decode_agent_snap(const uint8_t *payload, size_t len, VwpAgentSnapMsg *
            get_str_u16_fixed(&r, out->status_line, sizeof(out->status_line)) &&
            get_str_u16_fixed(&r, out->prompt_text, sizeof(out->prompt_text)) &&
            get_str_u16_fixed(&r, out->last_notice, sizeof(out->last_notice));
+}
+
+bool vwp_decode_chat_req(const uint8_t *payload, size_t len, VwpChatReqMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u8(&r, &out->op) ||
+        !get_str_u8_fixed(&r, out->lang, sizeof(out->lang)) ||
+        !get_str_u32_heap(&r, &out->text, false)) {
+        vwp_chat_req_clear(out);
+        return false;
+    }
+    return true;
+}
+
+bool vwp_decode_chat_resp(const uint8_t *payload, size_t len, VwpChatRespMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t ok_u8 = 0, flags = 0;
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u8(&r, &ok_u8) ||
+        !get_u8(&r, &flags) ||
+        !get_str_u32_heap(&r, &out->say, false) ||
+        !get_str_u16_fixed(&r, out->task, sizeof(out->task)) ||
+        !get_str_u16_fixed(&r, out->steer, sizeof(out->steer))) {
+        vwp_chat_resp_clear(out);
+        return false;
+    }
+    out->ok          = (ok_u8 != 0u);
+    out->end_chat    = (flags & VWP_CHAT_RESP_END_CHAT) != 0u;
+    out->look_cursor = (flags & VWP_CHAT_RESP_LOOK_CURSOR) != 0u;
+    return true;
+}
+
+bool vwp_decode_chat_snap(const uint8_t *payload, size_t len, VwpChatSnapMsg *out) {
+    if (!out || (!payload && len > 0)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t act_u8 = 0, task_u8 = 0;
+    if (!get_u8(&r, &act_u8) ||
+        !get_u8(&r, &out->phase) ||
+        !get_u8(&r, &task_u8) ||
+        !get_u32(&r, &out->seq) ||
+        !get_u16(&r, &out->turn_count) ||
+        !get_str_u16_fixed(&r, out->last_user, sizeof(out->last_user)) ||
+        !get_str_u16_fixed(&r, out->last_rosie, sizeof(out->last_rosie)) ||
+        !get_str_u16_fixed(&r, out->active_task, sizeof(out->active_task))) {
+        return false;
+    }
+    out->active       = (act_u8 != 0u);
+    out->task_running = (task_u8 != 0u);
+    return true;
 }

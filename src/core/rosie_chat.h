@@ -1,9 +1,12 @@
-/* Pure C17 Continuous Voice Chat & Background Task Handoff Core (`RosieChatSession`).
+/* Pure C17 First-Class Continuous Voice Chat & Background Task Handoff Core (`RosieChatSession`).
  *
  * ZERO GLib / ZERO GTK / ZERO Wayland / ZERO model lock-in.
- * Enables hands-free "Hey Rosie, chat" conversations where the user can talk naturally,
- * ask about what is under their pointer, AND spin off or steer live desktop agent tasks
- * in the background while keeping the conversation flowing seamlessly.
+ * Powers both local desktop chat (`VoxChatHud`) and remote thin-client / multi-device chat (`VWP1`):
+ *   - Explicit `RosieChatPhase` state machine + immutable `RosieChatSnapshot` for 144 Hz UI & wire sync
+ *   - Rolling 16-turn memory ring with strict prompt token-budgeting & evicted-turn memory preservation
+ *   - Hardened model-agnostic reply parser (strips `<think>` blocks, handles fenced JSON, escaped quotes,
+ *     alias keys, markdown speech scrubbing, and graceful plain-text fallback)
+ *   - Seamless background task handoff (`task`), mid-flight steering (`steer`), and pointer co-pilot (`look_cursor`)
  */
 #ifndef ROSIE_CORE_CHAT_H
 #define ROSIE_CORE_CHAT_H
@@ -16,7 +19,8 @@
 extern "C" {
 #endif
 
-#define ROSIE_CHAT_MAX_TURNS     12
+#define ROSIE_CHAT_MAX_TURNS     16
+#define ROSIE_CHAT_RECENT_CAP    4
 #define ROSIE_CHAT_TURN_TEXT_CAP 384
 
 typedef enum {
@@ -25,6 +29,15 @@ typedef enum {
     ROSIE_CHAT_ROLE_TASK_RESULT
 } RosieChatRole;
 
+typedef enum {
+    ROSIE_CHAT_PHASE_IDLE = 0,
+    ROSIE_CHAT_PHASE_LISTENING,
+    ROSIE_CHAT_PHASE_THINKING,
+    ROSIE_CHAT_PHASE_LOOKING,
+    ROSIE_CHAT_PHASE_SPEAKING,
+    ROSIE_CHAT_PHASE_ENDING
+} RosieChatPhase;
+
 typedef struct {
     RosieChatRole role;
     char          text[ROSIE_CHAT_TURN_TEXT_CAP];
@@ -32,28 +45,58 @@ typedef struct {
 } RosieChatTurn;
 
 typedef struct {
-    bool          active;
-    RosieChatTurn turns[ROSIE_CHAT_MAX_TURNS];
-    uint32_t      turn_count;
-    char          last_lang[16];
+    bool           active;
+    RosieChatPhase phase;
+    uint32_t       seq;
+    uint32_t       turn_count;
+    bool           task_running;
+    char           last_user[220];
+    char           last_rosie[320];
+    char           active_task[180];
+    char           lang[16];
+    uint32_t       recent_count;
+    RosieChatTurn  recent[ROSIE_CHAT_RECENT_CAP];
+    int64_t        updated_us;
+} RosieChatSnapshot;
+
+typedef struct {
+    bool           active;
+    RosieChatPhase phase;
+    uint32_t       seq;
+    RosieChatTurn  turns[ROSIE_CHAT_MAX_TURNS];
+    uint32_t       turn_count;
+    char           folded_context[384]; /* compact memory of older evicted turns */
+    char           active_task[180];
+    bool           task_running;
+    char           last_lang[16];
+    int64_t        last_activity_us;
 } RosieChatSession;
 
 /* Parsed model reply from a single chat turn (model-agnostic JSON with plain-text fallback). */
 typedef struct {
     char say[512];         /* spoken response for Rosie TTS (always concise, natural speech) */
-    char task[384];        /* optional desktop task to launch/steer in background ("" if none) */
+    char task[384];        /* optional desktop task to launch in background ("" if none) */
     char steer[256];       /* optional mid-flight steering note for an already-running task */
     bool look_cursor;      /* true if model wants a live cursor-ROI visual inspection */
     bool end_chat;         /* true if user wants to end continuous chat mode */
 } RosieChatReply;
 
-/* Initialize or reset a chat session. */
-void rosie_chat_init(RosieChatSession *s);
-void rosie_chat_start(RosieChatSession *s, const char *lang);
-void rosie_chat_end(RosieChatSession *s);
-bool rosie_chat_is_active(const RosieChatSession *s);
+/* Lifecycle & state transitions */
+void        rosie_chat_init(RosieChatSession *s);
+void        rosie_chat_start(RosieChatSession *s, const char *lang);
+void        rosie_chat_end(RosieChatSession *s);
+bool        rosie_chat_is_active(const RosieChatSession *s);
+void        rosie_chat_set_phase(RosieChatSession *s, RosieChatPhase phase);
+void        rosie_chat_set_task_status(RosieChatSession *s, bool running, const char *status_line);
+const char *rosie_chat_phase_name(RosieChatPhase phase);
 
-/* Append a turn to the rolling memory ring (drops oldest turn past ROSIE_CHAT_MAX_TURNS). */
+/* True when an active chat session has had zero activity for >= `idle_timeout_secs`. */
+bool rosie_chat_is_stale(const RosieChatSession *s, int64_t now_us, uint32_t idle_timeout_secs);
+
+/* Produce an immutable UI / wire snapshot from the current session state. */
+void rosie_chat_get_snapshot(const RosieChatSession *s, RosieChatSnapshot *out);
+
+/* Append a turn to the rolling memory ring (folds evicted turn into compact context). */
 void rosie_chat_append(RosieChatSession *s, RosieChatRole role, const char *text);
 
 /* Record a completed or notable background agent task result into chat context. */
@@ -62,7 +105,7 @@ void rosie_chat_record_task_result(RosieChatSession *s, const char *goal, const 
 /* Model-agnostic system prompt for continuous voice chat + background task handoff. */
 const char *rosie_chat_system_prompt(void);
 
-/* Build compact user prompt containing rolling conversation history, active background task
+/* Build compact, token-budgeted user prompt containing rolling history, active background task
  * status (if any), optional live cursor visual description, and the latest spoken utterance.
  */
 void rosie_chat_build_prompt(
@@ -74,8 +117,13 @@ void rosie_chat_build_prompt(
     size_t                  out_cap
 );
 
-/* Parse model output (strict JSON preferred; gracefully falls back to plain spoken text so
- * ANY local or remote model works reliably without prompt overfitting!).
+/* Scrub `<think>...</think>`, markdown asterisks/backticks/bullets, and stray whitespace so text
+ * is 100% clean for neural TTS speech and floating optical typography.
+ */
+void rosie_chat_sanitize_speech(const char *raw, char *out, size_t out_cap);
+
+/* Parse model output (strict JSON preferred; strips `<think>` blocks, handles fenced JSON,
+ * alias keys, and gracefully falls back to clean plain spoken text for ANY local/remote model).
  */
 bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out);
 

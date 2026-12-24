@@ -9,6 +9,7 @@
 #ifndef ROSIE_CORE_REMOTE_H
 #define ROSIE_CORE_REMOTE_H
 
+#include "rosie_chat.h"
 #include "rosie_config.h"
 #include "rosie_vwp.h"
 
@@ -41,6 +42,7 @@ typedef struct {
     void (*on_lang_sync)(const char *lang, void *userdata);
     void (*on_history)(const VwpHistDataMsg *hist, void *userdata);
     void (*on_agent_snap)(const VwpAgentSnapMsg *snap, void *userdata);
+    void (*on_chat_snap)(const VwpChatSnapMsg *snap, void *userdata);
     void (*on_error)(uint16_t code, const char *message, void *userdata);
     void *userdata;
 } RosieRemoteCallbacks;
@@ -134,6 +136,18 @@ bool rosie_remote_tts_request(
 
 /* Milestone 16: Send a remote desktop agent control command ("run", "chat", "steer", "stop", ...). */
 bool rosie_remote_agent_cmd(RosieRemoteClient *cli, const char *cmd, const char *arg);
+
+/* Milestone 16.5: First-Class Remote Continuous Chat over warm TLS 1.3 VWP1 link. */
+bool rosie_remote_chat_start(RosieRemoteClient *cli, const char *lang, int timeout_ms);
+bool rosie_remote_chat_turn(
+    RosieRemoteClient *cli,
+    const char        *lang,
+    const char        *text,
+    RosieChatReply    *reply_out,
+    int                timeout_ms
+);
+bool rosie_remote_chat_end(RosieRemoteClient *cli, int timeout_ms);
+bool rosie_remote_chat_sync(RosieRemoteClient *cli, int timeout_ms);
 
 /* Snapshot current connection status, RTT, TLS version, and server info. */
 void rosie_remote_get_status(const RosieRemoteClient *cli, RosieRemoteStatus *out);

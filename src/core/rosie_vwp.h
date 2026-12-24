@@ -47,6 +47,7 @@ typedef enum {
 #define VWP_CAP_LLM   (1u << 4)
 #define VWP_CAP_TTS   (1u << 5)
 #define VWP_CAP_AGENT (1u << 6)
+#define VWP_CAP_CHAT  (1u << 7)
 
 /* Header flags */
 #define VWP_FLAG_EDIT           (1u << 0) /* START: Voice Edit mode (selection attached) */
@@ -81,7 +82,21 @@ typedef enum {
     VWP_MSG_TTS_AUDIO  = 0x14,
     VWP_MSG_AGENT_CMD  = 0x15,
     VWP_MSG_AGENT_SNAP = 0x16,
+    /* Milestone 16.5: First-Class Remote Continuous Chat & Multi-Device Sync */
+    VWP_MSG_CHAT_REQ   = 0x17,
+    VWP_MSG_CHAT_RESP  = 0x18,
+    VWP_MSG_CHAT_SNAP  = 0x19,
 } VwpMsgType;
+
+typedef enum {
+    VWP_CHAT_OP_START = 1,
+    VWP_CHAT_OP_TURN  = 2,
+    VWP_CHAT_OP_END   = 3,
+    VWP_CHAT_OP_SYNC  = 4,
+} VwpChatOp;
+
+#define VWP_CHAT_RESP_END_CHAT    (1u << 0)
+#define VWP_CHAT_RESP_LOOK_CURSOR (1u << 1)
 
 typedef enum {
     VWP_AUTH_OK          = 0,
@@ -263,6 +278,34 @@ typedef struct {
     char     last_notice[200];
 } VwpAgentSnapMsg;
 
+typedef struct {
+    uint32_t req_id;
+    uint8_t  op;           /* VwpChatOp */
+    char     lang[16];
+    char    *text;         /* heap-allocated (freed by vwp_chat_req_clear) */
+} VwpChatReqMsg;
+
+typedef struct {
+    uint32_t req_id;
+    bool     ok;
+    bool     end_chat;
+    bool     look_cursor;
+    char    *say;          /* heap-allocated (freed by vwp_chat_resp_clear) */
+    char     task[384];
+    char     steer[256];
+} VwpChatRespMsg;
+
+typedef struct {
+    bool     active;
+    uint8_t  phase;        /* RosieChatPhase */
+    bool     task_running;
+    uint32_t seq;
+    uint16_t turn_count;
+    char     last_user[220];
+    char     last_rosie[320];
+    char     active_task[180];
+} VwpChatSnapMsg;
+
 /* Clear heap fields of decoded messages */
 void vwp_start_clear(VwpStartMsg *m);
 void vwp_preview_clear(VwpPreviewMsg *m);
@@ -273,6 +316,8 @@ void vwp_llm_resp_clear(VwpLlmRespMsg *m);
 void vwp_tts_req_clear(VwpTtsReqMsg *m);
 void vwp_tts_audio_clear(VwpTtsAudioMsg *m);
 void vwp_agent_cmd_clear(VwpAgentCmdMsg *m);
+void vwp_chat_req_clear(VwpChatReqMsg *m);
+void vwp_chat_resp_clear(VwpChatRespMsg *m);
 
 /* ---------- Encoders (each resets `out` and writes a complete VWP1 frame) ---------- */
 bool vwp_encode_auth(VwpBuf *out, uint32_t seq, const char *token, const char *device_name);
@@ -297,6 +342,9 @@ bool vwp_encode_tts_req(VwpBuf *out, uint32_t seq, const VwpTtsReqMsg *m);
 bool vwp_encode_tts_audio(VwpBuf *out, uint32_t seq, const VwpTtsAudioMsg *m);
 bool vwp_encode_agent_cmd(VwpBuf *out, uint32_t seq, uint32_t req_id, const char *cmd, const char *arg);
 bool vwp_encode_agent_snap(VwpBuf *out, uint32_t seq, const VwpAgentSnapMsg *m);
+bool vwp_encode_chat_req(VwpBuf *out, uint32_t seq, const VwpChatReqMsg *m);
+bool vwp_encode_chat_resp(VwpBuf *out, uint32_t seq, const VwpChatRespMsg *m);
+bool vwp_encode_chat_snap(VwpBuf *out, uint32_t seq, const VwpChatSnapMsg *m);
 
 /* ---------- Decoders (accept payload after 8-byte header, or full frame for FINAL) ---------- */
 bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out);
@@ -317,6 +365,9 @@ bool vwp_decode_tts_req(const uint8_t *payload, size_t len, VwpTtsReqMsg *out);
 bool vwp_decode_tts_audio(const uint8_t *payload, size_t len, VwpTtsAudioMsg *out);
 bool vwp_decode_agent_cmd(const uint8_t *payload, size_t len, VwpAgentCmdMsg *out);
 bool vwp_decode_agent_snap(const uint8_t *payload, size_t len, VwpAgentSnapMsg *out);
+bool vwp_decode_chat_req(const uint8_t *payload, size_t len, VwpChatReqMsg *out);
+bool vwp_decode_chat_resp(const uint8_t *payload, size_t len, VwpChatRespMsg *out);
+bool vwp_decode_chat_snap(const uint8_t *payload, size_t len, VwpChatSnapMsg *out);
 
 #ifdef __cplusplus
 }

@@ -29,6 +29,7 @@
 #include "meeting.h"
 #include "meeting_hud.h"
 #include "agent_hud.h"
+#include "chat_hud.h"
 #include "cu/agent_linux.h"
 #include "cu/cu_radar.h"
 #include "physics.h"
@@ -186,6 +187,7 @@ typedef struct {
     /* Milestone 13.5: Live Hybrid Linux Desktop Agent + Unified Rosie Dock HUD */
     RosieLinuxAgent  *agent;
     VoxAgentHud      *agent_hud;
+    RosieChatHud     *chat_hud;
 
     /* Milestone 14: Local Neural Supertonic-3 TTS & Hands-Free Conversational Auto-Listen */
     RosieTts         *tts;
@@ -218,8 +220,10 @@ static void hud_sync_network_server(HudApp *h);
 static void hud_sync_remote_client(HudApp *h);
 static gboolean on_call_nudge_timer(gpointer userdata);
 static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata);
+static void on_chat_ui_snap(const RosieChatSnapshot *snap, void *userdata);
 static void on_tts_ask_done(bool completed, void *userdata);
 static void hud_begin_handsfree_listen(HudApp *h);
+static void hud_spawn_chat_or_look(HudApp *h, bool is_look_cursor, const char *text);
 
 /* ---------- Built-in TLS 1.3 WebSocket Server Host Integration ---------- */
 
@@ -353,6 +357,77 @@ static bool hud_srv_agent_cmd(const char *cmd, const char *arg, void *userdata) 
     return vox_write_atomic(h->paths.agent_cmd, payload);
 }
 
+static bool hud_srv_chat_op(
+    VwpChatOp       op,
+    const char     *lang,
+    const char     *text,
+    RosieChatReply *reply_out,
+    void           *userdata
+) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->agent) return false;
+    if (op == VWP_CHAT_OP_START) {
+        rosie_linux_agent_chat_start(h->agent, lang);
+        return true;
+    }
+    if (op == VWP_CHAT_OP_END) {
+        rosie_linux_agent_chat_end(h->agent);
+        return true;
+    }
+    if (op == VWP_CHAT_OP_SYNC) {
+        RosieChatSnapshot cs;
+        rosie_linux_agent_chat_get_snapshot(h->agent, &cs);
+        if (h->net_server) {
+            VwpChatSnapMsg vs;
+            memset(&vs, 0, sizeof(vs));
+            vs.active       = cs.active;
+            vs.phase        = (uint8_t)cs.phase;
+            vs.task_running = cs.task_running;
+            vs.seq          = cs.seq;
+            vs.turn_count   = (uint16_t)cs.turn_count;
+            rosie_strlcpy(vs.last_user, cs.last_user, sizeof(vs.last_user));
+            rosie_strlcpy(vs.last_rosie, cs.last_rosie, sizeof(vs.last_rosie));
+            rosie_strlcpy(vs.active_task, cs.active_task, sizeof(vs.active_task));
+            rosie_server_broadcast_chat_snap(h->net_server, &vs);
+        }
+        return true;
+    }
+    if (op == VWP_CHAT_OP_TURN && text && *text && reply_out) {
+        return rosie_linux_agent_chat_turn(h->agent, text, reply_out);
+    }
+    return false;
+}
+
+typedef struct {
+    HudApp           *h;
+    RosieChatSnapshot snap;
+} RemoteChatSnapDispatch;
+
+static gboolean on_rem_chat_snap_main(gpointer data) {
+    RemoteChatSnapDispatch *d = (RemoteChatSnapDispatch *)data;
+    if (d && d->h && d->h->chat_hud) {
+        rosie_chat_hud_on_snapshot(d->h->chat_hud, &d->snap);
+    }
+    g_free(d);
+    return G_SOURCE_REMOVE;
+}
+
+static void hud_rem_on_chat_snap(const VwpChatSnapMsg *vs, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !vs) return;
+    RemoteChatSnapDispatch *d = g_new0(RemoteChatSnapDispatch, 1);
+    d->h = h;
+    d->snap.active       = vs->active;
+    d->snap.phase        = (RosieChatPhase)vs->phase;
+    d->snap.task_running = vs->task_running;
+    d->snap.seq          = vs->seq;
+    d->snap.turn_count   = vs->turn_count;
+    rosie_strlcpy(d->snap.last_user, vs->last_user, sizeof(d->snap.last_user));
+    rosie_strlcpy(d->snap.last_rosie, vs->last_rosie, sizeof(d->snap.last_rosie));
+    rosie_strlcpy(d->snap.active_task, vs->active_task, sizeof(d->snap.active_task));
+    g_idle_add(on_rem_chat_snap_main, d);
+}
+
 static bool hud_remote_tts_fn(
     const char *text,
     const char *lang,
@@ -417,7 +492,11 @@ static void hud_sync_remote_client(HudApp *h) {
     rosie_strlcpy(rp.device_name, "rosie-linux", sizeof(rp.device_name));
     rp.codec_pref = h->cfg.remote_codec;
 
-    h->remote_cli = rosie_remote_create(&rp, NULL);
+    RosieRemoteCallbacks rcb;
+    memset(&rcb, 0, sizeof(rcb));
+    rcb.on_chat_snap = hud_rem_on_chat_snap;
+    rcb.userdata     = h;
+    h->remote_cli = rosie_remote_create(&rp, &rcb);
     if (h->remote_cli) {
         rosie_strlcpy(h->rem_host_active, rp.host, sizeof(h->rem_host_active));
         h->rem_port_active = rp.port;
@@ -516,6 +595,7 @@ static void hud_sync_network_server(HudApp *h) {
         .llm_generate       = hud_srv_llm_generate,
         .tts_synthesize     = hud_srv_tts_synthesize,
         .agent_cmd          = hud_srv_agent_cmd,
+        .chat_op            = hud_srv_chat_op,
         .userdata           = h,
     };
     h->net_server = rosie_server_start(bind_addr, port, tok, &hooks);
@@ -786,6 +866,7 @@ static void hud_reload_configs_if_changed(HudApp *h) {
         if (h->meeting_hud) vox_meeting_hud_reload_theme(h->meeting_hud, &h->cfg, &h->theme);
         if (h->agent)       rosie_linux_agent_update_config(h->agent, &h->cfg);
         if (h->agent_hud)   vox_agent_hud_update_theme(h->agent_hud, &h->cfg, &h->theme);
+        if (h->chat_hud)    rosie_chat_hud_update_theme(h->chat_hud, &h->cfg, &h->theme);
         if (h->cu_radar)    rosie_cu_radar_set_enabled(h->cu_radar, h->cfg.debug_cu_radar);
     }
 }
@@ -1062,7 +1143,13 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         gtk_widget_set_visible(h->chip_label, FALSE);
         gtk_widget_set_visible(h->warn_label, FALSE);
         gtk_widget_set_visible(h->progress_area, FALSE);
-        hud_show_window(h);
+        if (h->agent && rosie_linux_agent_is_chatting(h->agent) &&
+            h->chat_hud && rosie_chat_hud_is_visible(h->chat_hud)) {
+            rosie_linux_agent_chat_set_phase(h->agent, ROSIE_CHAT_PHASE_LISTENING);
+            h->target_opacity = 0.0;
+        } else {
+            hud_show_window(h);
+        }
 
         /* Start passive live-caption preview tap ONLY when an external ASR daemon (Voxtype)
          * is used. When ASR_BACKEND=builtin is active, it feeds preview directly from its single mic stream!
@@ -1103,7 +1190,14 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             vox_caption_set_mode(h->caption, VOX_CAP_SETTLING);
         }
         gtk_widget_set_visible(h->progress_area, FALSE);
-        hud_show_window(h);
+        if (h->agent && rosie_linux_agent_is_chatting(h->agent) &&
+            h->chat_hud && rosie_chat_hud_is_visible(h->chat_hud)) {
+            rosie_chat_hud_set_audio_level(h->chat_hud, 0.0);
+            rosie_linux_agent_chat_set_phase(h->agent, ROSIE_CHAT_PHASE_THINKING);
+            h->target_opacity = 0.0;
+        } else {
+            hud_show_window(h);
+        }
 
     } else if (next == VOX_ASR_IDLE) {
         if (h->preview) {
@@ -1120,6 +1214,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->auto_stop_active = false;
         h->auto_stop_fired  = false;
         h->accumulated_secs = 0.0;
+        if (h->chat_hud) rosie_chat_hud_set_audio_level(h->chat_hud, 0.0);
         g_unlink(h->paths.wake_session);
         /* Resume ONLY the media players that Rosie itself paused! */
         if (!h->preview_mode) {
@@ -1190,14 +1285,19 @@ static gboolean on_chat_worker_done_main(gpointer data) {
     if (t && t->h) {
         HudApp *h = t->h;
         if (t->ok && t->reply.say[0]) {
-            if (!t->reply.task[0]) {
-                hud_show_warning(h, t->is_look_cursor ? "Rosie" : "Rosie Chat", t->reply.say);
+            if (t->is_look_cursor) {
+                hud_show_warning(h, "Rosie", t->reply.say);
+            } else if ((t->reply.task[0] || t->reply.steer[0]) && h->chat_hud) {
+                rosie_chat_hud_pulse_task_handoff(h->chat_hud);
             }
             if (h->tts && h->cfg.tts_enabled) {
                 bool auto_l = (!t->is_look_cursor && !t->reply.end_chat &&
                                h->agent && rosie_linux_agent_is_chatting(h->agent));
                 rosie_tts_speak_async(h->tts, &h->cfg, t->reply.say, "auto",
                                       auto_l ? on_tts_ask_done : NULL, h);
+            } else if (!t->is_look_cursor && !t->reply.end_chat &&
+                       h->agent && rosie_linux_agent_is_chatting(h->agent)) {
+                rosie_linux_agent_chat_set_phase(h->agent, ROSIE_CHAT_PHASE_LISTENING);
             }
         }
     }
@@ -1374,19 +1474,24 @@ static void on_runtime_dir_changed(
                     const char *greet = (h->active_lang && g_ascii_strncasecmp(h->active_lang, "tr", 2) == 0)
                                       ? "Dinliyorum, ne konuşalım?"
                                       : "I'm listening, what's up?";
-                    hud_show_warning(h, "Rosie Chat", greet);
+                    rosie_linux_agent_chat_record_greeting(h->agent, greet);
                     if (h->tts && h->cfg.tts_enabled) {
                         rosie_tts_speak_async(h->tts, &h->cfg, greet, "auto", on_tts_ask_done, h);
                     } else {
+                        rosie_linux_agent_chat_set_phase(h->agent, ROSIE_CHAT_PHASE_LISTENING);
                         hud_begin_handsfree_listen(h);
                     }
                 }
             } else if (g_ascii_strcasecmp(cmd, "chat") == 0 && arg) {
                 hud_spawn_chat_or_look(h, false, arg);
+            } else if (g_ascii_strcasecmp(cmd, "chat-input") == 0) {
+                if (!rosie_linux_agent_is_chatting(h->agent)) {
+                    rosie_linux_agent_chat_start(h->agent, h->active_lang ? h->active_lang : h->cfg.primary_language);
+                }
+                if (h->chat_hud) rosie_chat_hud_toggle_input(h->chat_hud);
             } else if (g_ascii_strcasecmp(cmd, "chat-end") == 0) {
                 rosie_linux_agent_chat_end(h->agent);
                 if (h->tts) rosie_tts_stop(h->tts);
-                hud_show_warning(h, "Rosie Chat", "Chat ended");
             } else if (g_ascii_strcasecmp(cmd, "look-cursor") == 0) {
                 hud_spawn_chat_or_look(h, true, arg ? arg : "");
             } else if (g_ascii_strcasecmp(cmd, "approve") == 0) {
@@ -1427,6 +1532,26 @@ static void hud_push_audio_sample(HudApp *h, float lo, float hi, float db) {
     memmove(&h->raw_levels[0], &h->raw_levels[1], (NUM_BARS - 1) * sizeof(double));
     h->raw_levels[NUM_BARS - 1] = level;
     h->current_db = (double)db;
+    if (h->chat_hud && rosie_chat_hud_is_visible(h->chat_hud)) {
+        rosie_chat_hud_set_audio_level(h->chat_hud, level);
+        /* Drive hands-free auto-stop on silence directly from mic stream even when dictation pill is hidden! */
+        if (h->mode == VOX_MODE_RECORDING && h->auto_stop_active && !h->auto_stop_fired && !h->preview_mode) {
+            int64_t now = g_get_monotonic_time();
+            if ((double)db > gate_db) {
+                h->auto_stop_heard_speech   = true;
+                h->auto_stop_last_speech_us = now;
+            } else if (h->auto_stop_heard_speech &&
+                       (now - h->auto_stop_last_speech_us) >= (int64_t)h->cfg.auto_stop_silence_ms * 1000LL) {
+                h->auto_stop_fired = true;
+                vox_asr_backend()->stop_recording();
+            } else if (!h->auto_stop_heard_speech &&
+                       (now - h->record_started_us) >= (int64_t)h->cfg.auto_stop_max_wait_ms * 1000LL) {
+                h->auto_stop_fired = true;
+                g_unlink(h->paths.wake_session);
+                vox_asr_backend()->cancel_recording();
+            }
+        }
+    }
 }
 
 static void on_builtin_audio_level(float lo, float hi, float db, void *userdata) {
@@ -2039,6 +2164,37 @@ static gboolean on_preview_step(gpointer userdata) {
     }
 }
 
+static void on_chat_hud_submit(const char *text, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (h && text && *text) hud_spawn_chat_or_look(h, false, text);
+}
+
+static void on_chat_hud_close(void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (h && h->agent) rosie_linux_agent_chat_end(h->agent);
+}
+
+static void on_chat_ui_snap(const RosieChatSnapshot *snap, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !snap) return;
+    if (h->chat_hud) {
+        rosie_chat_hud_on_snapshot(h->chat_hud, snap);
+    }
+    if (h->net_server) {
+        VwpChatSnapMsg vs;
+        memset(&vs, 0, sizeof(vs));
+        vs.active       = snap->active;
+        vs.phase        = (uint8_t)snap->phase;
+        vs.task_running = snap->task_running;
+        vs.seq          = snap->seq;
+        vs.turn_count   = (uint16_t)snap->turn_count;
+        rosie_strlcpy(vs.last_user, snap->last_user, sizeof(vs.last_user));
+        rosie_strlcpy(vs.last_rosie, snap->last_rosie, sizeof(vs.last_rosie));
+        rosie_strlcpy(vs.active_task, snap->active_task, sizeof(vs.active_task));
+        rosie_server_broadcast_chat_snap(h->net_server, &vs);
+    }
+}
+
 static void on_activate(GtkApplication *app, gpointer userdata) {
     HudApp *h = (HudApp *)userdata;
 
@@ -2210,6 +2366,9 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         h->agent     = rosie_linux_agent_new(&h->cfg, &h->paths, on_agent_ui_snap, h);
         h->agent_hud = vox_agent_hud_new(app, h->agent, &h->cfg, &h->theme);
         vox_agent_hud_set_tts(h->agent_hud, h->tts);
+        h->chat_hud  = rosie_chat_hud_new(app, &h->cfg, &h->theme, on_chat_hud_submit, on_chat_hud_close, h);
+        rosie_chat_hud_set_tts(h->chat_hud, h->tts);
+        rosie_linux_agent_set_chat_cb(h->agent, on_chat_ui_snap, h);
         hud_sync_remote_client(h);
     }
 }
@@ -2220,6 +2379,9 @@ static gboolean on_tts_auto_listen_main(gpointer userdata) {
     RosieAgentState st = rosie_linux_agent_get_state(h->agent);
     bool want_chat = rosie_linux_agent_is_chatting(h->agent);
     bool want_ask  = h->cfg.tts_auto_listen && (st == ROSIE_AGENT_ASKING || st == ROSIE_AGENT_CONFIRMING);
+    if (want_chat) {
+        rosie_linux_agent_chat_set_phase(h->agent, ROSIE_CHAT_PHASE_LISTENING);
+    }
     if (want_chat || want_ask) {
         hud_begin_handsfree_listen(h);
     }
@@ -2235,7 +2397,14 @@ static void on_tts_ask_done(bool completed, void *userdata) {
 static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata) {
     HudApp *h = (HudApp *)userdata;
     if (!h || !snap) return;
-    if (h->agent_hud) {
+    /* Avoid stacking two Wild Rose overlays on top of each other when RosieChatHud is active
+     * (RosieChatHud displays parallel background task progress cleanly; yield to agent_hud
+     * ONLY for urgent Tier-2 Confirm or ASK prompts!).
+     */
+    bool chat_owns_stage = (h->chat_hud && rosie_chat_hud_is_visible(h->chat_hud) &&
+                            snap->state != ROSIE_AGENT_CONFIRMING &&
+                            snap->state != ROSIE_AGENT_ASKING);
+    if (h->agent_hud && !chat_owns_stage) {
         vox_agent_hud_on_snapshot(h->agent_hud, snap);
     }
     if (h->net_server) {
@@ -2388,6 +2557,10 @@ int vox_hud_run(const VoxHudOptions *opts) {
     if (h.cu_radar) {
         rosie_cu_radar_destroy(h.cu_radar);
         h.cu_radar = NULL;
+    }
+    if (h.chat_hud) {
+        rosie_chat_hud_free(h.chat_hud);
+        h.chat_hud = NULL;
     }
     if (h.agent_hud) {
         vox_agent_hud_free(h.agent_hud);

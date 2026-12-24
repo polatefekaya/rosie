@@ -61,6 +61,11 @@ struct RosieRemoteClient {
     uint8_t             *tts_bytes;
     uint32_t             tts_len;
 
+    uint32_t             chat_wait_id;
+    bool                 chat_done;
+    bool                 chat_ok;
+    RosieChatReply       chat_reply;
+
     atomic_bool          stop_flag;
 #ifdef _WIN32
     HANDLE               thread;
@@ -95,8 +100,9 @@ static void drop_connection(RosieRemoteClient *cli, const char *reason) {
         cli->encoder = NULL;
     }
     cli->pcm_accum_len = 0;
-    if (cli->llm_wait_id) { cli->llm_ok = false; cli->llm_done = true; }
-    if (cli->tts_wait_id) { cli->tts_ok = false; cli->tts_done = true; }
+    if (cli->llm_wait_id)  { cli->llm_ok  = false; cli->llm_done  = true; }
+    if (cli->tts_wait_id)  { cli->tts_ok  = false; cli->tts_done  = true; }
+    if (cli->chat_wait_id) { cli->chat_ok = false; cli->chat_done = true; }
     if (reason && *reason) rosie_strlcpy(cli->last_error, reason, sizeof(cli->last_error));
     rosie_mutex_unlock(&cli->mu);
     rosie_mutex_unlock(&cli->send_mu);
@@ -258,6 +264,35 @@ static void dispatch_server_msg(RosieRemoteClient *cli, const uint8_t *msg, size
             VwpAgentSnapMsg snap;
             if (vwp_decode_agent_snap(payload, plen, &snap)) {
                 cli->cbs.on_agent_snap(&snap, cli->cbs.userdata);
+            }
+            break;
+        }
+
+        case VWP_MSG_CHAT_RESP: {
+            VwpChatRespMsg cr;
+            if (vwp_decode_chat_resp(payload, plen, &cr)) {
+                rosie_mutex_lock(&cli->mu);
+                if (cli->chat_wait_id != 0u && cr.req_id == cli->chat_wait_id) {
+                    memset(&cli->chat_reply, 0, sizeof(cli->chat_reply));
+                    if (cr.say) rosie_strlcpy(cli->chat_reply.say, cr.say, sizeof(cli->chat_reply.say));
+                    rosie_strlcpy(cli->chat_reply.task, cr.task, sizeof(cli->chat_reply.task));
+                    rosie_strlcpy(cli->chat_reply.steer, cr.steer, sizeof(cli->chat_reply.steer));
+                    cli->chat_reply.end_chat    = cr.end_chat;
+                    cli->chat_reply.look_cursor = cr.look_cursor;
+                    cli->chat_ok   = cr.ok;
+                    cli->chat_done = true;
+                }
+                rosie_mutex_unlock(&cli->mu);
+                vwp_chat_resp_clear(&cr);
+            }
+            break;
+        }
+
+        case VWP_MSG_CHAT_SNAP: {
+            if (!cli->cbs.on_chat_snap) break;
+            VwpChatSnapMsg csnap;
+            if (vwp_decode_chat_snap(payload, plen, &csnap)) {
+                cli->cbs.on_chat_snap(&csnap, cli->cbs.userdata);
             }
             break;
         }
@@ -914,6 +949,97 @@ bool rosie_remote_agent_cmd(RosieRemoteClient *cli, const char *cmd, const char 
               remote_send_vwp(cli, &buf);
     vwp_buf_clear(&buf);
     return ok;
+}
+
+static bool remote_chat_rpc(
+    RosieRemoteClient *cli,
+    VwpChatOp          op,
+    const char        *lang,
+    const char        *text,
+    RosieChatReply    *reply_out,
+    int                timeout_ms
+) {
+    if (!cli) return false;
+    if (reply_out) memset(reply_out, 0, sizeof(*reply_out));
+    if (timeout_ms <= 0) timeout_ms = 30000;
+
+    rosie_mutex_lock(&cli->mu);
+    if (!cli->authenticated || !cli->conn || !(cli->hello.caps & VWP_CAP_CHAT)) {
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+    uint32_t seq    = ++cli->next_seq;
+    uint32_t req_id = ++cli->next_rpc_id;
+    if (req_id == 0u) req_id = ++cli->next_rpc_id;
+    cli->chat_wait_id = req_id;
+    cli->chat_done    = false;
+    cli->chat_ok      = false;
+    memset(&cli->chat_reply, 0, sizeof(cli->chat_reply));
+    rosie_mutex_unlock(&cli->mu);
+
+    VwpChatReqMsg req;
+    memset(&req, 0, sizeof(req));
+    req.req_id = req_id;
+    req.op     = (uint8_t)op;
+    rosie_strlcpy(req.lang, (lang && *lang) ? lang : "en", sizeof(req.lang));
+    req.text   = (char *)(text ? text : "");
+
+    VwpBuf buf;
+    vwp_buf_init(&buf, 256);
+    bool sent = vwp_encode_chat_req(&buf, seq, &req) && remote_send_vwp(cli, &buf);
+    vwp_buf_clear(&buf);
+    if (!sent) {
+        rosie_mutex_lock(&cli->mu);
+        cli->chat_wait_id = 0u;
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+
+    int64_t deadline = rosie_time_monotonic_us() + (int64_t)timeout_ms * 1000;
+    bool got = false, ok = false;
+    while (rosie_time_monotonic_us() < deadline && !atomic_load(&cli->stop_flag)) {
+        rosie_mutex_lock(&cli->mu);
+        if (cli->chat_done) {
+            got = true;
+            ok  = cli->chat_ok;
+            if (reply_out) *reply_out = cli->chat_reply;
+            cli->chat_wait_id = 0u;
+            rosie_mutex_unlock(&cli->mu);
+            break;
+        }
+        rosie_mutex_unlock(&cli->mu);
+        rosie_sleep_ms(5);
+    }
+    if (!got) {
+        rosie_mutex_lock(&cli->mu);
+        cli->chat_wait_id = 0u;
+        rosie_mutex_unlock(&cli->mu);
+        return false;
+    }
+    return ok;
+}
+
+bool rosie_remote_chat_start(RosieRemoteClient *cli, const char *lang, int timeout_ms) {
+    return remote_chat_rpc(cli, VWP_CHAT_OP_START, lang, "", NULL, timeout_ms);
+}
+
+bool rosie_remote_chat_turn(
+    RosieRemoteClient *cli,
+    const char        *lang,
+    const char        *text,
+    RosieChatReply    *reply_out,
+    int                timeout_ms
+) {
+    if (!text || !*text) return false;
+    return remote_chat_rpc(cli, VWP_CHAT_OP_TURN, lang, text, reply_out, timeout_ms);
+}
+
+bool rosie_remote_chat_end(RosieRemoteClient *cli, int timeout_ms) {
+    return remote_chat_rpc(cli, VWP_CHAT_OP_END, "", "", NULL, timeout_ms);
+}
+
+bool rosie_remote_chat_sync(RosieRemoteClient *cli, int timeout_ms) {
+    return remote_chat_rpc(cli, VWP_CHAT_OP_SYNC, "", "", NULL, timeout_ms);
 }
 
 void rosie_remote_get_status(const RosieRemoteClient *cli, RosieRemoteStatus *out) {

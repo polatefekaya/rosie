@@ -3828,7 +3828,7 @@ static bool test_core_m16_chat_steer_echo_remote_e2e(void) {
     ASSERT_TRUE(!rosie_chat_is_active(&chat));
     rosie_chat_start(&chat, "en");
     ASSERT_TRUE(rosie_chat_is_active(&chat));
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 20; i++) {
         char msg[32];
         snprintf(msg, sizeof(msg), "turn %d", i);
         rosie_chat_append(&chat, (i % 2 == 0) ? ROSIE_CHAT_ROLE_USER : ROSIE_CHAT_ROLE_ASSISTANT, msg);
@@ -4000,6 +4000,230 @@ static bool test_core_m16_chat_steer_echo_remote_e2e(void) {
     return true;
 }
 
+typedef struct {
+    RosieChatSession srv_chat;
+    RosieServer     *srv;
+    int              start_calls;
+    int              turn_calls;
+    int              end_calls;
+    int              sync_calls;
+    int              snap_rx;
+    VwpChatSnapMsg   last_snap;
+} M165ChatMock;
+
+static bool m165_srv_chat_op(VwpChatOp op, const char *lang, const char *text,
+                             RosieChatReply *rep_out, void *ud) {
+    M165ChatMock *m = (M165ChatMock *)ud;
+    if (!m) return false;
+    if (op == VWP_CHAT_OP_START) {
+        m->start_calls++;
+        rosie_chat_start(&m->srv_chat, lang);
+        return true;
+    }
+    if (op == VWP_CHAT_OP_END) {
+        m->end_calls++;
+        rosie_chat_end(&m->srv_chat);
+        return true;
+    }
+    if (op == VWP_CHAT_OP_SYNC) {
+        m->sync_calls++;
+        if (m->srv) {
+            RosieChatSnapshot cs;
+            rosie_chat_get_snapshot(&m->srv_chat, &cs);
+            VwpChatSnapMsg vs;
+            memset(&vs, 0, sizeof(vs));
+            vs.active       = cs.active;
+            vs.phase        = (uint8_t)cs.phase;
+            vs.task_running = cs.task_running;
+            vs.seq          = cs.seq;
+            vs.turn_count   = (uint16_t)cs.turn_count;
+            rosie_strlcpy(vs.last_user, cs.last_user, sizeof(vs.last_user));
+            rosie_strlcpy(vs.last_rosie, cs.last_rosie, sizeof(vs.last_rosie));
+            rosie_strlcpy(vs.active_task, cs.active_task, sizeof(vs.active_task));
+            rosie_server_broadcast_chat_snap(m->srv, &vs);
+        }
+        return true;
+    }
+    if (op == VWP_CHAT_OP_TURN && rep_out) {
+        m->turn_calls++;
+        rosie_chat_append(&m->srv_chat, ROSIE_CHAT_ROLE_USER, text);
+        if (strstr(text, "open youtube")) {
+            rosie_strlcpy(rep_out->say, "Opening YouTube for you now!", sizeof(rep_out->say));
+            rosie_strlcpy(rep_out->task, "open youtube.com", sizeof(rep_out->task));
+            rosie_chat_set_task_status(&m->srv_chat, true, "Opening youtube.com");
+        } else {
+            snprintf(rep_out->say, sizeof(rep_out->say), "Heard: %s", text);
+        }
+        rosie_chat_append(&m->srv_chat, ROSIE_CHAT_ROLE_ASSISTANT, rep_out->say);
+        rosie_chat_set_phase(&m->srv_chat, ROSIE_CHAT_PHASE_SPEAKING);
+        return true;
+    }
+    return false;
+}
+
+static void m165_cli_on_chat_snap(const VwpChatSnapMsg *snap, void *ud) {
+    M165ChatMock *m = (M165ChatMock *)ud;
+    if (!m || !snap) return;
+    m->snap_rx++;
+    m->last_snap = *snap;
+}
+
+static bool test_core_m16_5_first_class_chat_and_remote_sync(void) {
+    /* 1. Hardened model-agnostic reply parser: <think> blocks, markdown fences, aliases, speech scrub */
+    RosieChatReply rep;
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "<think>Let me consider {\"draft\":1} carefully.</think>\n"
+        "```json\n{\"say\":\"Sure, **opening** `YouTube` now!\",\"task\":\"open youtube\",\"steer\":\"\",\"look_cursor\":false,\"end_chat\":false}\n```",
+        &rep));
+    ASSERT_STR_EQ(rep.say, "Sure, opening YouTube now!");
+    ASSERT_STR_EQ(rep.task, "open youtube");
+    ASSERT_TRUE(!rep.end_chat && !rep.look_cursor);
+
+    /* Alias key ("reply") + escaped quotes + end_chat */
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"reply\":\"See you \\\"soon\\\"!\",\"end_chat\":true}", &rep));
+    ASSERT_STR_EQ(rep.say, "See you \"soon\"!");
+    ASSERT_TRUE(rep.end_chat);
+
+    /* Plain-text fallback with markdown bullets + <think> stripped cleanly for TTS */
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "<think>internal reasoning</think>\n- **First**, check the logs.\n- **Second**, restart.", &rep));
+    ASSERT_TRUE(strstr(rep.say, "internal reasoning") == NULL);
+    ASSERT_TRUE(strstr(rep.say, "**") == NULL);
+    ASSERT_TRUE(strstr(rep.say, "First, check the logs.") != NULL);
+
+    /* 2. 16-turn ring + folded evicted context + strict token budget + stale detection + Snapshot */
+    RosieChatSession s;
+    rosie_chat_start(&s, "tr");
+    for (int i = 0; i < 22; i++) {
+        char line[128];
+        snprintf(line, sizeof(line), "conversation message number %d with detail about project rosie", i);
+        rosie_chat_append(&s, (i % 2 == 0) ? ROSIE_CHAT_ROLE_USER : ROSIE_CHAT_ROLE_ASSISTANT, line);
+    }
+    ASSERT_EQ_INT((int)s.turn_count, ROSIE_CHAT_MAX_TURNS);
+    ASSERT_TRUE(s.folded_context[0] != '\0'); /* evicted turns preserved in folded digest! */
+
+    rosie_chat_set_task_status(&s, true, "Opening Firefox");
+    rosie_chat_set_phase(&s, ROSIE_CHAT_PHASE_SPEAKING);
+    RosieChatSnapshot snap;
+    rosie_chat_get_snapshot(&s, &snap);
+    ASSERT_TRUE(snap.active && snap.task_running);
+    ASSERT_EQ_INT(snap.phase, ROSIE_CHAT_PHASE_SPEAKING);
+    ASSERT_STR_EQ(snap.active_task, "Opening Firefox");
+    ASSERT_EQ_INT((int)snap.recent_count, ROSIE_CHAT_RECENT_CAP);
+    ASSERT_TRUE(snap.last_user[0] != '\0' && snap.last_rosie[0] != '\0');
+
+    char pbuf[4096];
+    rosie_chat_build_prompt(&s, "ne haber?", NULL, NULL, pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "EARLIER_CONTEXT:") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "ACTIVE_BACKGROUND_TASK: running: Opening Firefox") != NULL);
+    ASSERT_TRUE(strlen(pbuf) < 2600u); /* token-budgeted for fast TTFT! */
+
+    /* Stale detection: active while LISTENING past timeout -> true; while SPEAKING/task -> false! */
+    int64_t future_us = s.last_activity_us + 600LL * 1000000LL;
+    ASSERT_TRUE(!rosie_chat_is_stale(&s, future_us, 300u)); /* speaking + task_running -> never stale */
+    rosie_chat_set_task_status(&s, false, "");
+    rosie_chat_set_phase(&s, ROSIE_CHAT_PHASE_LISTENING);
+    ASSERT_TRUE(rosie_chat_is_stale(&s, s.last_activity_us + 305LL * 1000000LL, 300u));
+
+    /* 3. VWP1 Binary Chat Framing Round-Trip + Truncation Safety */
+    VwpBuf vb;
+    vwp_buf_init(&vb, 256);
+    VwpChatReqMsg crq = { .req_id = 42u, .op = VWP_CHAT_OP_TURN, .lang = "tr", .text = "selam rosie" };
+    ASSERT_TRUE(vwp_encode_chat_req(&vb, 9u, &crq));
+    VwpHeader vh;
+    ASSERT_TRUE(vwp_decode_header(vb.data, vb.len, &vh) && vh.type == VWP_MSG_CHAT_REQ);
+    VwpChatReqMsg crq_d;
+    ASSERT_TRUE(vwp_decode_chat_req(vb.data + VWP_HDR_SIZE, vb.len - VWP_HDR_SIZE, &crq_d));
+    ASSERT_EQ_INT((int)crq_d.req_id, 42);
+    ASSERT_STR_EQ(crq_d.lang, "tr");
+    ASSERT_STR_EQ(crq_d.text, "selam rosie");
+    vwp_chat_req_clear(&crq_d);
+    /* Truncated payload must cleanly fail without OOB reads */
+    ASSERT_TRUE(!vwp_decode_chat_req(vb.data + VWP_HDR_SIZE, 3u, &crq_d));
+
+    VwpChatRespMsg crp = { .req_id = 42u, .ok = true, .end_chat = false, .look_cursor = true,
+                           .say = "Looking now!", .task = "check git", .steer = "use branch dev" };
+    ASSERT_TRUE(vwp_encode_chat_resp(&vb, 9u, &crp));
+    VwpChatRespMsg crp_d;
+    ASSERT_TRUE(vwp_decode_chat_resp(vb.data + VWP_HDR_SIZE, vb.len - VWP_HDR_SIZE, &crp_d));
+    ASSERT_TRUE(crp_d.ok && crp_d.look_cursor && !crp_d.end_chat);
+    ASSERT_STR_EQ(crp_d.say, "Looking now!");
+    ASSERT_STR_EQ(crp_d.task, "check git");
+    ASSERT_STR_EQ(crp_d.steer, "use branch dev");
+    vwp_chat_resp_clear(&crp_d);
+    vwp_buf_clear(&vb);
+
+    /* 4. Live TLS 1.3 Loopback E2E Remote Chat Start -> Turn (with Task Handoff) -> Sync Snap -> End! */
+    if (rosie_tls_available()) {
+        M165ChatMock cm;
+        memset(&cm, 0, sizeof(cm));
+        rosie_chat_init(&cm.srv_chat);
+
+        char *rt = rosie_user_runtime_dir();
+        char *cdir = rosie_fs_join(rt ? rt : "/tmp", "rosie_test_m165_cert");
+        free(rt);
+        rosie_fs_mkdir_p(cdir);
+
+        RosieServerHooks sh;
+        memset(&sh, 0, sizeof(sh));
+        sh.chat_op           = m165_srv_chat_op;
+        sh.cert_dir_override = cdir;
+        sh.userdata          = &cm;
+
+        RosieServer *srv = rosie_server_start("127.0.0.1", 0, "m165-chat-tok", &sh);
+        ASSERT_TRUE(srv != NULL);
+        cm.srv = srv;
+        RosieServerStatus sst;
+        rosie_server_get_status(srv, &sst);
+
+        RosieRemoteParams rp;
+        memset(&rp, 0, sizeof(rp));
+        rosie_strlcpy(rp.host, "127.0.0.1", sizeof(rp.host));
+        rp.port = sst.port;
+        rosie_strlcpy(rp.token, "m165-chat-tok", sizeof(rp.token));
+        rosie_strlcpy(rp.cert_pin, sst.cert_fingerprint, sizeof(rp.cert_pin));
+        rosie_strlcpy(rp.device_name, "m165-chat-client", sizeof(rp.device_name));
+
+        RosieRemoteCallbacks rcb;
+        memset(&rcb, 0, sizeof(rcb));
+        rcb.on_chat_snap = m165_cli_on_chat_snap;
+        rcb.userdata     = &cm;
+
+        RosieRemoteClient *cli = rosie_remote_create(&rp, &rcb);
+        ASSERT_TRUE(cli != NULL);
+        ASSERT_TRUE(rosie_remote_wait_ready(cli, 3000));
+        ASSERT_TRUE((rosie_remote_get_caps(cli) & VWP_CAP_CHAT) != 0u);
+
+        ASSERT_TRUE(rosie_remote_chat_start(cli, "en", 3000));
+        ASSERT_EQ_INT(cm.start_calls, 1);
+
+        RosieChatReply rrep;
+        ASSERT_TRUE(rosie_remote_chat_turn(cli, "en", "hey open youtube for me", &rrep, 3000));
+        ASSERT_EQ_INT(cm.turn_calls, 1);
+        ASSERT_STR_EQ(rrep.say, "Opening YouTube for you now!");
+        ASSERT_STR_EQ(rrep.task, "open youtube.com");
+
+        /* Sync live chat snapshot over TLS 1.3 -> verify on_chat_snap receives active_task & reply! */
+        ASSERT_TRUE(rosie_remote_chat_sync(cli, 3000));
+        for (int i = 0; i < 200 && cm.snap_rx == 0; i++) rosie_sleep_ms(5);
+        ASSERT_TRUE(cm.snap_rx >= 1);
+        ASSERT_TRUE(cm.last_snap.active && cm.last_snap.task_running);
+        ASSERT_STR_EQ(cm.last_snap.active_task, "Opening youtube.com");
+        ASSERT_STR_EQ(cm.last_snap.last_rosie, "Opening YouTube for you now!");
+
+        ASSERT_TRUE(rosie_remote_chat_end(cli, 3000));
+        ASSERT_EQ_INT(cm.end_calls, 1);
+        ASSERT_TRUE(!rosie_chat_is_active(&cm.srv_chat));
+
+        rosie_remote_destroy(cli);
+        rosie_server_stop(srv);
+        free(cdir);
+    }
+
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -4034,6 +4258,7 @@ int main(void) {
     run_case("m14.6: WATCH changed_roi, LOOK & spoken DONE", test_core_look_changed_roi_and_spoken_answer);
     run_case("m15: Semantic Markdown Skills, {slot} & Save",  test_core_m15_semantic_skills);
     run_case("m16: Chat, Steer, Echo Guard & Remote VWP1 E2E", test_core_m16_chat_steer_echo_remote_e2e);
+    run_case("m16.5: First-Class Chat Core & Remote Chat E2E", test_core_m16_5_first_class_chat_and_remote_sync);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

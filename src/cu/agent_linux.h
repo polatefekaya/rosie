@@ -23,6 +23,7 @@
 
 typedef struct RosieLinuxAgent RosieLinuxAgent;
 typedef void (*RosieLinuxAgentUiCb)(const RosieAgentSnapshot *snap, void *userdata);
+typedef void (*RosieLinuxChatUiCb)(const RosieChatSnapshot *snap, void *userdata);
 
 RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
                                        const VoxPaths  *paths,
@@ -52,9 +53,13 @@ void            rosie_linux_agent_get_snapshot(RosieLinuxAgent *la, RosieAgentSn
 RosieAgentState rosie_linux_agent_get_state(RosieLinuxAgent *la);
 
 /* Milestone 16: Continuous "Hey Rosie, chat" conversation + seamless background task handoff. */
+void rosie_linux_agent_set_chat_cb(RosieLinuxAgent *la, RosieLinuxChatUiCb cb, void *userdata);
 void rosie_linux_agent_chat_start(RosieLinuxAgent *la, const char *lang);
 void rosie_linux_agent_chat_end(RosieLinuxAgent *la);
 bool rosie_linux_agent_is_chatting(RosieLinuxAgent *la);
+void rosie_linux_agent_chat_set_phase(RosieLinuxAgent *la, RosieChatPhase phase);
+void rosie_linux_agent_chat_get_snapshot(RosieLinuxAgent *la, RosieChatSnapshot *out);
+void rosie_linux_agent_chat_record_greeting(RosieLinuxAgent *la, const char *greeting);
 bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance, RosieChatReply *reply_out);
 
 #endif /* ROSIE_CU_AGENT_LINUX_H */
