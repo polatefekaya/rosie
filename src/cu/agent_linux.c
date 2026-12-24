@@ -579,8 +579,9 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
 
     char *resp = NULL;
 #ifdef ROSIE_HAS_MTMD
-    /* Give Gemma 4 LIVE EYES on every step using its already-resident vision projector (0 extra VRAM)! */
-    if (la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+    /* Give Gemma 4 LIVE EYES on action steps (skip vision on pure-text Step-0 task planner -> ~80 ms!) */
+    bool is_planner = (strstr(sys_prompt, "task planner") != NULL);
+    if (!is_planner && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
         const int32_t vw = 640, vh = 640;
         uint8_t *vbuf = (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u);
         if (vbuf) {

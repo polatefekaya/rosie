@@ -2859,8 +2859,12 @@ static void ma_notify(void *ctx, const char *t, const char *b, bool u, bool c) {
 static void ma_sleep_zero(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
 
 static bool ma_decide_next(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
-    (void)sys;
     MockAgentHostCtx *m = (MockAgentHostCtx *)ctx;
+    /* Step-0 Checklist Planner call */
+    if (sys && strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Focus chromium\nCheck git status\nRemove temp file\nAsk choice\nClick submit icon", cap);
+        return true;
+    }
     if (usr && (strstr(usr, "USER_FOLLOWUP: third one") || strstr(usr, "USER_ALREADY_ANSWERED: \"third one\""))) {
         m->saw_followup = true;
     }

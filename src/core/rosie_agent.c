@@ -14,18 +14,36 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const char *const k_agent_plan_prompt =
+    "You are Rosie's concise desktop task planner. Break the user's goal into an ordered list of 1 to 6 short, concrete atomic substeps.\n"
+    "Rules:\n"
+    "- Deduplicate repeated phrases from spoken transcripts.\n"
+    "- Keep each step under 12 words, one concrete action per line (no numbering, no markdown, no bullets).\n"
+    "- Example input: 'switch to workspace 2, open youtube.com, click the search bar, type lofi beats and press enter'\n"
+    "  Output:\n"
+    "  Switch to workspace 2\n"
+    "  Open https://www.youtube.com\n"
+    "  Click the YouTube search bar\n"
+    "  Type \"lofi beats\" and press Enter\n"
+    "- Example input: 'switch to workspace 2'\n"
+    "  Output:\n"
+    "  Switch to workspace 2\n"
+    "Reply ONLY with the step lines, one per line.";
+
 static const char *const k_agent_sys_prompt =
     "You are Rosie, an autonomous Linux (Wayland/Hyprland) desktop agent with LIVE VISION of the screen.\n"
-    "RULE 0 (VERIFY BEFORE DONE!): Look at the LIVE SCREENSHOT, Current Active Workspace, ACTIVE_WINDOW, LAST_SHELL_OUTPUT, and RECENT_STEPS.\n"
-    "  ONLY call DONE when the LIVE SCREENSHOT or LAST_SHELL_OUTPUT visually PROVES the entire goal succeeded! NEVER assume or fake success if a required click/search failed!\n"
-    "RULE 1 (AUTONOMOUS — DO NOT NAG): NEVER call ASK unless the user's goal explicitly says to ask them AND you have not asked yet!\n"
-    "RULE 2 (OPENING URLS): ALWAYS use OPEN_URL \"https://...\" to open websites/tabs — NEVER use SHELL \"firefox ...\"!\n"
-    "RULE 3 (TYPING INTO WEBPAGES/APPS): Before calling TYPE on a webpage or app, check the screenshot: if the input/search box is NOT focused with a cursor, FIRST call FIND_CLICK \"<visual description of the search/input box>\", then on the next step call TYPE with \"submit\":true to type + press Enter!\n"
+    "FOCUS STRICTLY ON `CURRENT_SUBSTEP`!\n"
+    "  - Execute the ONE best action to complete `CURRENT_SUBSTEP` right now.\n"
+    "  - Do NOT repeat any step marked [x] DONE in PLAN.\n"
+    "  - Call DONE ONLY when ALL substeps in PLAN are completed (or the entire goal is visually satisfied on screen).\n"
+    "RULE 1 (AUTONOMOUS): NEVER call ASK unless CURRENT_SUBSTEP explicitly says to ask the user AND you have not asked yet.\n"
+    "RULE 2 (URLS): ALWAYS use OPEN_URL \"https://...\" to open websites/tabs — NEVER use SHELL \"firefox ...\".\n"
+    "RULE 3 (CLICK BEFORE TYPE): On webpages/apps, if CURRENT_SUBSTEP is to click a search bar/button, call FIND_CLICK \"<visual desc>\". If CURRENT_SUBSTEP is to type & press Enter, call TYPE with \"submit\":true!\n"
     "Available OS channels:\n"
-    "  1. DONE \"<concise summary>\"      (call IMMEDIATELY once the goal is achieved!)\n"
+    "  1. DONE \"<concise summary>\"      (ONLY when all substeps are finished!)\n"
     "  2. WORKSPACE \"<1..10|next|prev>\" (switch desktop workspace directly via compositor)\n"
     "  3. FOCUS_WIN \"<app_or_title>\"    (switch focus to an already-open desktop window)\n"
-    "  4. OPEN_URL \"<https://...>\"      (open a webpage or new browser tab directly)\n"
+    "  4. OPEN_URL \"<https://...>\"      (open a webpage or new tab in the active browser)\n"
     "  5. OPEN_APP \"<command>\"          (launch a desktop application)\n"
     "  6. SHELL \"<cmd>\"                 (runs directly in background & returns stdout — no terminal needed!)\n"
     "  7. CLICK <id>                     (click an exact numbered A11Y element from the list)\n"
@@ -35,7 +53,7 @@ static const char *const k_agent_sys_prompt =
     " 11. SCROLL up|down <1..6>          (scroll the focused pane)\n"
     " 12. WATCH <2..15> \"<reason>\"      (wait for a CLI, build, or page to finish updating)\n"
     " 13. NOTIFY \"<short update>\"       (send a non-blocking progress update to the user)\n"
-    " 14. ASK \"<short question>\"        (ONLY if the goal explicitly asks for user choice and not yet answered)\n"
+    " 14. ASK \"<short question>\"        (ONLY if CURRENT_SUBSTEP explicitly asks the user)\n"
     "Output ONLY ONE compact JSON object (thought <= 12 words, then action):\n"
     "  {\"thought\":\"short check\",\"action\":\"DONE|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|WATCH|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
 
@@ -60,6 +78,9 @@ struct RosieAgent {
     char               recovery_hint[256];
 
     RosieAgentSnapshot snap;
+    char               plan_steps[6][128];
+    uint32_t           n_plan_steps;
+    uint32_t           plan_idx;
     char               last_shell_out[1024];
     uint32_t           unchanged_streak;
     char               last_act_sig[128];
@@ -492,6 +513,19 @@ static void build_step_prompt(const RosieAgent *a,
     rosie_str_init(&s, 2048);
 
     rosie_str_append_fmt(&s, "GOAL: %s\nSTEP: %u/%u\n", a->snap.goal, a->snap.step, a->snap.max_steps);
+    if (a->n_plan_steps > 0u) {
+        rosie_str_append(&s, "PLAN:\n");
+        for (uint32_t i = 0; i < a->n_plan_steps; i++) {
+            const char *mark = (i < a->plan_idx) ? "[x]" : ((i == a->plan_idx) ? "[>]" : "[ ]");
+            rosie_str_append_fmt(&s, "  %s %u. %s\n", mark, i + 1u, a->plan_steps[i]);
+        }
+        if (a->plan_idx < a->n_plan_steps) {
+            rosie_str_append_fmt(&s, "CURRENT_SUBSTEP (%u/%u): %s\n",
+                                 a->plan_idx + 1u, a->n_plan_steps, a->plan_steps[a->plan_idx]);
+        } else {
+            rosie_str_append(&s, "CURRENT_SUBSTEP: ALL PLAN STEPS EXECUTED — verify the screen and emit DONE!\n");
+        }
+    }
     if (a->steer_notes[0]) {
         if (a->asked_once) {
             rosie_str_append_fmt(
@@ -601,12 +635,62 @@ static void agent_ban_sig_locked(RosieAgent *a, const char *sig) {
     }
 }
 
+static void parse_plan_lines(RosieAgent *a, const char *raw) {
+    a->n_plan_steps = 0u;
+    a->plan_idx = 0u;
+    if (!raw || !*raw) return;
+
+    /* Reject JSON replies if a mock/model returned an action instead of a checklist */
+    const char *trim = raw;
+    while (*trim && isspace((unsigned char)*trim)) trim++;
+    if (*trim == '{') return;
+
+    const char *p = raw;
+    while (*p && a->n_plan_steps < 6u) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        char line[160];
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        rosie_str_trim_inplace(line);
+
+        /* Strip leading list markers ("1. ", "- ", "* ", "[ ] ") */
+        char *s = line;
+        while (*s && (isdigit((unsigned char)*s) || *s == '.' || *s == ')' || *s == '-' || *s == '*' || *s == ' ')) {
+            s++;
+        }
+        rosie_str_trim_inplace(s);
+        if (strlen(s) >= 4u && strchr(s, '{') == NULL) {
+            /* Deduplicate identical consecutive lines */
+            bool dup = (a->n_plan_steps > 0u && rosie_str_ieq(a->plan_steps[a->n_plan_steps - 1u], s));
+            if (!dup) {
+                rosie_strlcpy(a->plan_steps[a->n_plan_steps++], s, sizeof(a->plan_steps[0]));
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
 /* ---------- Worker Thread: Hybrid Observe -> Decide -> Gate -> Act -> Verify ---------- */
 
 static void *agent_worker_main(void *arg) {
     RosieAgent *a = (RosieAgent *)arg;
     RosieSceneGraph *scene = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
     if (!scene) return NULL;
+
+    /* Step 0: Fast 1-shot Goal-to-Checklist Decomposition so 4B never forgets which substep it's on! */
+    if (a->host.decide_next && !atomic_load(&a->stop_req)) {
+        char plan_prompt[384];
+        snprintf(plan_prompt, sizeof(plan_prompt), "USER GOAL: %.240s", a->snap.goal);
+        char plan_raw[640] = "";
+        if (a->host.decide_next(a->host_ctx, k_agent_plan_prompt, plan_prompt, plan_raw, sizeof(plan_raw))) {
+            pthread_mutex_lock(&a->mu);
+            parse_plan_lines(a, plan_raw);
+            pthread_mutex_unlock(&a->mu);
+        }
+    }
 
     for (;;) {
         pthread_mutex_lock(&a->mu);
@@ -725,8 +809,18 @@ static void *agent_worker_main(void *arg) {
         bool is_idempotent = (act.kind == ROSIE_AG_WORKSPACE ||
                               act.kind == ROSIE_AG_FOCUS_WIN ||
                               act.kind == ROSIE_AG_OPEN_URL);
+        bool on_final_substep = (a->n_plan_steps == 0u || a->plan_idx + 1u >= a->n_plan_steps);
         if (is_idempotent && a->last_act_ok && strcmp(pre_sig, a->last_act_sig) == 0) {
-            force_done_idempotent = true;
+            if (on_final_substep) {
+                force_done_idempotent = true;
+            } else {
+                /* Multi-step goal! Do NOT finish early — advance checklist cursor & nudge next substep! */
+                if (a->plan_idx + 1u < a->n_plan_steps) a->plan_idx++;
+                skip_banned_retry = true;
+                snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                         "Previous step ALREADY succeeded! Move immediately to CURRENT_SUBSTEP: %.120s",
+                         a->plan_steps[a->plan_idx]);
+            }
         } else if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ASK && act.kind != ROSIE_AG_NOTIFY &&
                    act.kind != ROSIE_AG_WATCH) {
             if (a->n_banned_sigs >= 3u || a->unchanged_streak >= 5u) {
@@ -890,6 +984,7 @@ static void *agent_worker_main(void *arg) {
                 if (!atomic_load(&a->stop_req) && a->reply_buf[0]) {
                     rosie_strlcpy(a->steer_notes, a->reply_buf, sizeof(a->steer_notes));
                     a->asked_once = true;
+                    if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
                     snprintf(step_desc, sizeof(step_desc), "User replied: %.90s", a->reply_buf);
                     agent_push_trail_locked(a, cur_step, "Ask", step_desc, "replied", true);
                     a->unchanged_streak = 0u;
@@ -978,6 +1073,7 @@ static void *agent_worker_main(void *arg) {
                     a->snap.shell_hits++;
                     snprintf(a->last_shell_out, sizeof(a->last_shell_out), "(rc=%d) %.940s", rc, sout);
                     a->unchanged_streak = same_sh ? (a->unchanged_streak + 1u) : 1u;
+                    if (!same_sh && a->plan_idx < a->n_plan_steps) a->plan_idx++;
                 } else {
                     snprintf(a->last_shell_out, sizeof(a->last_shell_out), "(failed rc=%d)", rc);
                     a->unchanged_streak++;
@@ -1095,6 +1191,7 @@ static void *agent_worker_main(void *arg) {
             a->unchanged_streak = 0u;
             a->n_banned_sigs = 0u;
             a->recovery_hint[0] = '\0';
+            if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
         }
         a->last_act_ok = step_ok;
         rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
@@ -1173,6 +1270,8 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->last_act_ok = false;
     a->unchanged_streak = 0u;
     a->n_banned_sigs = 0u;
+    a->n_plan_steps = 0u;
+    a->plan_idx = 0u;
     atomic_store(&a->stop_req, false);
     rosie_cu_mem_init(&a->mem);
     rosie_cu_mem_set_reg(&a->mem, "goal", goal, ROSIE_REG_NEEDED_NOW, 0u,
