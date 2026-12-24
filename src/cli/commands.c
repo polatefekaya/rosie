@@ -9,7 +9,9 @@
 #include "core/rosie_hw.h"
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
+#include "core/rosie_sound.h"
 #include "core/rosie_tls.h"
+#include "core/rosie_tts.h"
 #include "deliver.h"
 #include "hallucination.h"
 #include "llm/llm.h"
@@ -25,6 +27,7 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1250,5 +1253,43 @@ int vox_cmd_agent(const char *config_path, const char *action, const char *arg) 
         : g_strdup(act);
     bool ok = vox_write_atomic(p.agent_cmd, payload);
     vox_paths_clear(&p);
+    return ok ? 0 : 1;
+}
+
+int vox_cmd_speak(const char *config_path, const char *text, const char *voice_override) {
+    if (!text || !*text) {
+        fprintf(stderr, "Usage: rosie speak \"<text>\" [F1|F2|F3|M1|M2]\n");
+        return 1;
+    }
+    VoxConfig cfg = {0};
+    g_autofree char *cpath = config_path ? g_strdup(config_path) : vox_config_default_path();
+    vox_config_load(&cfg, cpath, NULL, NULL);
+
+    RosieTts *tts = rosie_tts_new(NULL);
+    if (!tts) {
+        vox_config_clear(&cfg);
+        return 1;
+    }
+    const char *voice = (voice_override && *voice_override) ? voice_override
+                      : ((cfg.tts_voice && *cfg.tts_voice) ? cfg.tts_voice : "F1");
+    const char *lang = rosie_tts_detect_lang(text, cfg.primary_language ? cfg.primary_language : "en");
+    float *pcm = NULL;
+    size_t n_pcm = 0u;
+    bool ok = rosie_tts_synthesize(tts, text, lang, voice, (float)cfg.tts_speed,
+                                   cfg.tts_steps, (float)cfg.tts_volume, &pcm, &n_pcm);
+    if (ok && pcm && n_pcm > 0u) {
+        const RosieSoundBackend *snd = rosie_sound_backend();
+        if (snd && snd->play_pcm_blocking) {
+            atomic_bool cancel = false;
+            snd->play_pcm_blocking(pcm, n_pcm, ROSIE_TTS_SAMPLE_RATE, &cancel);
+        } else if (snd && snd->play_pcm) {
+            snd->play_pcm(pcm, n_pcm, ROSIE_TTS_SAMPLE_RATE);
+        }
+    } else {
+        fprintf(stderr, "rosie speak: TTS synthesis failed (install Supertonic-3 ONNX models in ~/.local/share/rosie/models/tts/supertonic3)\n");
+    }
+    free(pcm);
+    rosie_tts_free(tts);
+    vox_config_clear(&cfg);
     return ok ? 0 : 1;
 }

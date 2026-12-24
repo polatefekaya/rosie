@@ -28,6 +28,7 @@
 #include "core/rosie_shortcuts.h"
 #include "core/rosie_synth.h"
 #include "core/rosie_tls.h"
+#include "core/rosie_tts.h"
 #include "mascot_render.h"
 #include "physics.h"
 #include "render.h"
@@ -60,12 +61,12 @@
 #define SET_CENTER_H       460
 #define SET_GLOW_TEX_W     320
 #define SET_GLOW_TEX_H     80
-#define SET_PILL_BROWSE_W  724.0
+#define SET_PILL_BROWSE_W  860.0
 #define SET_PILL_SLIDER_W  448.0
 #define SET_PILL_CHOICE_W  486.0
 #define SET_PILL_STUDIO_W  496.0
 #define SET_PILL_H         46
-#define SET_CAT_COUNT      9
+#define SET_CAT_COUNT      11
 #define SET_MAX_OPTS       10
 #define SET_OPT_SPACING    152.0
 #define SET_CHOICE_SPACING 108.0
@@ -155,6 +156,25 @@ typedef enum {
     OID_MTG_RUN_SUBS,
     OID_MTG_TRANSCRIBE,
     OID_MTG_VAULT,
+    /* Agent (Milestone 13) */
+    OID_AG_ENABLED,
+    OID_AG_SAFETY,
+    OID_AG_MAX_STEPS,
+    OID_AG_OCR,
+    OID_AG_VISION,
+    OID_AG_UIJIT,
+    OID_AG_WATCH,
+    OID_AG_RESET_JIT,
+    /* Voice / TTS (Milestone 14) */
+    OID_TTS_ENABLED,
+    OID_TTS_VOICE,
+    OID_TTS_SPEED,
+    OID_TTS_VOL,
+    OID_TTS_STEPS,
+    OID_TTS_ASK,
+    OID_TTS_NOTIFY,
+    OID_TTS_AUTO_LISTEN,
+    OID_TTS_TEST,
     /* Shortcuts (Keys) */
     OID_SC_MEETING_HUB,
     OID_SC_MEETING_SUBS,
@@ -241,7 +261,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         },
     },
     {
-        .name = "Language",
+        .name = "Lang",
         .opt_count = 5,
         .opts = {
             { OID_PRIMARY_LANG,     "Primary",      "Default spoken language on startup",                          OPT_CHOICE,   0.0,    9.0,   1.0, false },
@@ -295,6 +315,35 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         },
     },
     {
+        .name = "Agent",
+        .opt_count = 8,
+        .opts = {
+            { OID_AG_ENABLED,       "Agent Mode",   "Enable voice & CLI autonomous hybrid desktop agent",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_AG_SAFETY,        "Safety Tier",  "Strict confirms writes, Balanced auto-runs safe tasks",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_AG_MAX_STEPS,     "Max Steps",    "Maximum autonomous steps before pausing for guidance",        OPT_SLIDER,   4.0,   24.0,   2.0, false },
+            { OID_AG_OCR,           "C17 OCR",      "Pure-C17 PP-OCRv4 text grounding (0 MB GPU VRAM)",            OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_AG_VISION,        "8B Vision",    "On-demand UI-Venus-1.5-8B for dark/unlabeled UI clicks",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_AG_UIJIT,         "UI-JIT Learn", "Compile & replay verified workflows at 0 LLM calls",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_AG_WATCH,         "Watch Alerts", "Send milestone updates when watched CLIs/builds settle",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_AG_RESET_JIT,     "UI-JIT Cache", "Clear learned topological workflow graph (uijit.bin)",        OPT_CHOICE,   0.0,    1.0,   1.0, false },
+        },
+    },
+    {
+        .name = "Voice",
+        .opt_count = 9,
+        .opts = {
+            { OID_TTS_ENABLED,      "Rosie Voice",  "Local Supertonic-3 ONNX speech (EN + TR, 0 MB GPU VRAM)",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_VOICE,        "Speaker",      "Rosie's local studio voice style (F1-F3 female, M1-M2 male)", OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_TTS_SPEED,        "Speak Rate",   "Natural voice playback tempo (1.08× recommended)",            OPT_SLIDER,  0.75,   1.50,  0.05, false },
+            { OID_TTS_VOL,          "Voice Vol",    "Playback loudness of Rosie's spoken replies",                 OPT_SLIDER,  0.10,   1.00,  0.05, false },
+            { OID_TTS_STEPS,        "Quality",      "Flow-matching synthesis steps (Fast / Crisp / Studio)",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_TTS_ASK,          "Speak Asks",   "Speak agent questions & confirmation prompts aloud",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_NOTIFY,       "Speak Alerts", "Speak agent stage updates & completion summaries aloud",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_AUTO_LISTEN,  "Auto-Listen",  "Hands-free conversation: auto-open mic right after asks",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_TEST,         "Test Voice",   "Play a live local neural speech sample right now",            OPT_CHOICE,   0.0,    1.0,   1.0, false },
+        },
+    },
+    {
         .name = "Keys",
         .opt_count = 9,
         .opts = {
@@ -310,7 +359,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         },
     },
     {
-        .name = "Network",
+        .name = "Net",
         .opt_count = 8,
         .opts = {
             { OID_SRV_ENABLED,      "Host Server",    "Serve TLS 1.3 binary WebSocket API to phones & desktops",   OPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -369,6 +418,14 @@ static const char *const kMtgSubLabels[]     = { "Off", "Original", "Translate" 
 static const char *const kMtgRunLabels[]     = { "Ready", "Start Now" };
 static const char *const kMtgFileLabels[]    = { "Choose…", "Open Picker" };
 static const char *const kMtgVaultLabels[]   = { "Browse", "Open Now" };
+static const char *const kAgSafetyNames[]   = { "strict", "balanced", "auto" };
+static const char *const kAgSafetyLabels[]  = { "Strict", "Balanced", "Auto" };
+static const char *const kAgResetLabels[]   = { "Keep", "Reset Graph" };
+static const char *const kTtsVoiceNames[]   = { "F1", "F2", "F3", "M1", "M2" };
+static const char *const kTtsVoiceLabels[]  = { "F1 · Rosie", "F2 · Aria", "F3 · Nova", "M1 · Atlas", "M2 · Leo" };
+static const int         kTtsStepVals[]     = { 3, 5, 8 };
+static const char *const kTtsStepLabels[]   = { "Fast (3)", "Crisp (5)", "Studio (8)" };
+static const char *const kTtsTestLabels[]   = { "Ready", "Speak Sample" };
 static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
 static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
 static const int         kDiskVals[]      = { 0, 50, 100, 250, 500, 1000, 5000, 50000 };
@@ -720,6 +777,11 @@ static int opt_choice_count(OptId id) {
         case OID_MTG_RUN_SUBS:    return 2;
         case OID_MTG_TRANSCRIBE:  return 2;
         case OID_MTG_VAULT:       return 2;
+        case OID_AG_SAFETY:       return 3;
+        case OID_AG_RESET_JIT:    return 2;
+        case OID_TTS_VOICE:       return 5;
+        case OID_TTS_STEPS:       return 3;
+        case OID_TTS_TEST:        return 2;
         case OID_PAIR_HOST:       return 4;
         case OID_PAIR_REMOTE:     return 3;
         case OID_REM_CODEC:       return 3;
@@ -754,6 +816,11 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_MTG_RUN_SUBS:    return kMtgRunLabels[CLAMP(idx, 0, 1)];
         case OID_MTG_TRANSCRIBE:  return kMtgFileLabels[CLAMP(idx, 0, 1)];
         case OID_MTG_VAULT:       return kMtgVaultLabels[CLAMP(idx, 0, 1)];
+        case OID_AG_SAFETY:       return kAgSafetyLabels[CLAMP(idx, 0, 2)];
+        case OID_AG_RESET_JIT:    return kAgResetLabels[CLAMP(idx, 0, 1)];
+        case OID_TTS_VOICE:       return kTtsVoiceLabels[CLAMP(idx, 0, 4)];
+        case OID_TTS_STEPS:       return kTtsStepLabels[CLAMP(idx, 0, 2)];
+        case OID_TTS_TEST:        return kTtsTestLabels[CLAMP(idx, 0, 1)];
         case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 3)];
         case OID_PAIR_REMOTE:     return kPairRemoteLabels[CLAMP(idx, 0, 2)];
         case OID_REM_CODEC:       return kCodecLabels[CLAMP(idx, 0, 2)];
@@ -858,6 +925,29 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_MTG_RUN_SUBS:     return 0.0;
         case OID_MTG_TRANSCRIBE:   return 0.0;
         case OID_MTG_VAULT:        return 0.0;
+        case OID_AG_ENABLED:       return c->agent_enabled ? 1.0 : 0.0;
+        case OID_AG_SAFETY:        return (double)find_str_idx(kAgSafetyNames, 3, c->agent_safety_tier);
+        case OID_AG_MAX_STEPS:     return (double)c->agent_max_steps;
+        case OID_AG_OCR:           return c->agent_ocr_enabled ? 1.0 : 0.0;
+        case OID_AG_VISION:        return c->agent_vision_specialist ? 1.0 : 0.0;
+        case OID_AG_UIJIT:         return c->agent_uijit_enabled ? 1.0 : 0.0;
+        case OID_AG_WATCH:         return c->agent_watch_notify ? 1.0 : 0.0;
+        case OID_AG_RESET_JIT:     return 0.0;
+        case OID_TTS_ENABLED:      return c->tts_enabled ? 1.0 : 0.0;
+        case OID_TTS_VOICE:        return (double)find_str_idx(kTtsVoiceNames, 5, c->tts_voice);
+        case OID_TTS_SPEED:        return c->tts_speed;
+        case OID_TTS_VOL:          return c->tts_volume;
+        case OID_TTS_STEPS: {
+            int best = 1;
+            for (int i = 0; i < 3; i++) {
+                if (abs(kTtsStepVals[i] - c->tts_steps) < abs(kTtsStepVals[best] - c->tts_steps)) best = i;
+            }
+            return (double)best;
+        }
+        case OID_TTS_ASK:          return c->tts_speak_ask ? 1.0 : 0.0;
+        case OID_TTS_NOTIFY:       return c->tts_speak_notify ? 1.0 : 0.0;
+        case OID_TTS_AUTO_LISTEN:  return c->tts_auto_listen ? 1.0 : 0.0;
+        case OID_TTS_TEST:         return 0.0;
         case OID_SC_MEETING_HUB:
         case OID_SC_MEETING_SUBS:
         case OID_SC_MEETING_FILE:
@@ -926,7 +1016,10 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
         case OID_PREVIEW_INTERVAL:
         case OID_DOUBLE_TAP:       snprintf(buf, cap, "%.0f ms", v); break;
         case OID_GLOW_INTENSITY:
-        case OID_SOUND_VOL:        snprintf(buf, cap, "%.0f%%", v * 100.0); break;
+        case OID_SOUND_VOL:
+        case OID_TTS_VOL:          snprintf(buf, cap, "%.0f%%", v * 100.0); break;
+        case OID_TTS_SPEED:        snprintf(buf, cap, "%.2f×", v); break;
+        case OID_AG_MAX_STEPS:     snprintf(buf, cap, "%.0f steps", v); break;
         case OID_EDGE_MARGIN:
         case OID_SIDE_MARGIN:      snprintf(buf, cap, "%.0f px", v); break;
         case OID_AUTO_HIDE:        snprintf(buf, cap, "%.1f s", v); break;
@@ -1571,6 +1664,106 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             if (idx == 1) {
                 char *argv[] = { "rosie", "meeting", "pick", NULL };
                 g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+            }
+            break;
+        }
+        case OID_AG_ENABLED:
+            s->cfg.agent_enabled = (raw_val > 0.5);
+            rosie_config_write_key(p, "agent", "enabled", s->cfg.agent_enabled ? "true" : "false");
+            break;
+        case OID_AG_SAFETY: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            free(s->cfg.agent_safety_tier);
+            s->cfg.agent_safety_tier = rosie_strdup(kAgSafetyNames[idx]);
+            snprintf(tval, sizeof(tval), "\"%s\"", kAgSafetyNames[idx]);
+            rosie_config_write_key(p, "agent", "safety_tier", tval);
+            break;
+        }
+        case OID_AG_MAX_STEPS:
+            s->cfg.agent_max_steps = CLAMP((int)lrint(raw_val), 4, 24);
+            snprintf(tval, sizeof(tval), "%d", s->cfg.agent_max_steps);
+            rosie_config_write_key(p, "agent", "max_steps", tval);
+            break;
+        case OID_AG_OCR:
+            s->cfg.agent_ocr_enabled = (raw_val > 0.5);
+            rosie_config_write_key(p, "agent", "ocr_enabled", s->cfg.agent_ocr_enabled ? "true" : "false");
+            break;
+        case OID_AG_VISION:
+            s->cfg.agent_vision_specialist = (raw_val > 0.5);
+            rosie_config_write_key(p, "agent", "vision_specialist", s->cfg.agent_vision_specialist ? "true" : "false");
+            break;
+        case OID_AG_UIJIT:
+            s->cfg.agent_uijit_enabled = (raw_val > 0.5);
+            rosie_config_write_key(p, "agent", "uijit_enabled", s->cfg.agent_uijit_enabled ? "true" : "false");
+            break;
+        case OID_AG_WATCH:
+            s->cfg.agent_watch_notify = (raw_val > 0.5);
+            rosie_config_write_key(p, "agent", "watch_notify", s->cfg.agent_watch_notify ? "true" : "false");
+            break;
+        case OID_AG_RESET_JIT: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 1);
+            if (idx == 1) {
+                const char *home = g_get_home_dir();
+                if (home && *home) {
+                    g_autofree char *jp = g_build_filename(home, ".local", "share", "rosie", "uijit.bin", NULL);
+                    unlink(jp);
+                }
+            }
+            break;
+        }
+        case OID_TTS_ENABLED:
+            s->cfg.tts_enabled = (raw_val > 0.5);
+            rosie_config_write_key(p, "tts", "enabled", s->cfg.tts_enabled ? "true" : "false");
+            break;
+        case OID_TTS_VOICE: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            free(s->cfg.tts_voice);
+            s->cfg.tts_voice = rosie_strdup(kTtsVoiceNames[idx]);
+            snprintf(tval, sizeof(tval), "\"%s\"", kTtsVoiceNames[idx]);
+            rosie_config_write_key(p, "tts", "voice", tval);
+            if (s->cfg.tts_enabled) {
+                char *argv[] = { "rosie", "speak", "Hi, I am Rosie.", (char *)kTtsVoiceNames[idx], NULL };
+                g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                              NULL, NULL, NULL, NULL);
+            }
+            break;
+        }
+        case OID_TTS_SPEED:
+            s->cfg.tts_speed = CLAMP(raw_val, 0.75, 1.50);
+            g_ascii_formatd(tval, sizeof(tval), "%.2f", s->cfg.tts_speed);
+            rosie_config_write_key(p, "tts", "speed", tval);
+            break;
+        case OID_TTS_VOL:
+            s->cfg.tts_volume = CLAMP(raw_val, 0.10, 1.00);
+            g_ascii_formatd(tval, sizeof(tval), "%.2f", s->cfg.tts_volume);
+            rosie_config_write_key(p, "tts", "volume", tval);
+            break;
+        case OID_TTS_STEPS: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            s->cfg.tts_steps = kTtsStepVals[idx];
+            snprintf(tval, sizeof(tval), "%d", s->cfg.tts_steps);
+            rosie_config_write_key(p, "tts", "steps", tval);
+            break;
+        }
+        case OID_TTS_ASK:
+            s->cfg.tts_speak_ask = (raw_val > 0.5);
+            rosie_config_write_key(p, "tts", "speak_ask", s->cfg.tts_speak_ask ? "true" : "false");
+            break;
+        case OID_TTS_NOTIFY:
+            s->cfg.tts_speak_notify = (raw_val > 0.5);
+            rosie_config_write_key(p, "tts", "speak_notify", s->cfg.tts_speak_notify ? "true" : "false");
+            break;
+        case OID_TTS_AUTO_LISTEN:
+            s->cfg.tts_auto_listen = (raw_val > 0.5);
+            rosie_config_write_key(p, "tts", "auto_listen", s->cfg.tts_auto_listen ? "true" : "false");
+            break;
+        case OID_TTS_TEST: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 1);
+            if (idx == 1) {
+                const char *v = (s->cfg.tts_voice && *s->cfg.tts_voice) ? s->cfg.tts_voice : "F1";
+                char *argv[] = { "rosie", "speak", "Hello! Rosie is ready to help you hands-free.", (char *)v, NULL };
+                g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                              NULL, NULL, NULL, NULL);
             }
             break;
         }

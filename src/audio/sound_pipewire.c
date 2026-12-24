@@ -1,13 +1,16 @@
-/* Native PipeWire non-blocking fire-and-forget tactile sound backend (zero subprocesses, 0% idle CPU). */
+/* Native PipeWire tactile SFX + cancellable TTS speech playback backend (zero subprocesses, 0% idle CPU). */
+#define _POSIX_C_SOURCE 200809L
 #include "core/rosie_sound.h"
 
 #include <glib.h>
 #include <pipewire/pipewire.h>
+#include <pthread.h>
 #include <spa/param/audio/format-utils.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct {
     struct pw_thread_loop *loop;
@@ -18,9 +21,14 @@ typedef struct {
     int                    sample_rate;
     atomic_bool            done;
     int                    tail_empty;
+    const atomic_bool     *cancel;
+    bool                   owns_pcm;
+    const char            *role;
+    const char            *node_name;
 } PwSoundJob;
 
-static bool g_pw_sfx_init = false;
+static pthread_mutex_t g_pw_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool            g_pw_sfx_init = false;
 
 static void on_sfx_process(void *userdata) {
     PwSoundJob *job = (PwSoundJob *)userdata;
@@ -34,16 +42,17 @@ static void on_sfx_process(void *userdata) {
         if (max_frames > 1024) max_frames = 1024;
         if (max_frames == 0)   max_frames = 256;
 
-        size_t rem  = (job->pos < job->total) ? (job->total - job->pos) : 0;
+        bool cancelled = (job->cancel && atomic_load(job->cancel));
+        size_t rem  = (!cancelled && job->pos < job->total) ? (job->total - job->pos) : 0u;
         size_t copy = (rem < (size_t)max_frames) ? rem : (size_t)max_frames;
-        if (copy > 0) {
+        if (copy > 0u) {
             memcpy(dst, job->pcm + job->pos, copy * sizeof(float));
             job->pos += copy;
         }
         if (copy < (size_t)max_frames) {
             memset(dst + copy, 0, ((size_t)max_frames - copy) * sizeof(float));
             job->tail_empty++;
-            if (job->tail_empty >= 3) {
+            if (cancelled || job->tail_empty >= 3) {
                 atomic_store(&job->done, true);
                 pw_thread_loop_signal(job->loop, false);
             }
@@ -60,41 +69,36 @@ static const struct pw_stream_events kSfxEvents = {
     .process = on_sfx_process,
 };
 
-static gpointer sfx_worker_thread(gpointer arg) {
-    PwSoundJob *job = (PwSoundJob *)arg;
+static bool pw_run_job_sync(PwSoundJob *job) {
+    pthread_mutex_lock(&g_pw_init_mu);
     if (!g_pw_sfx_init) {
         pw_init(NULL, NULL);
         g_pw_sfx_init = true;
     }
+    pthread_mutex_unlock(&g_pw_init_mu);
 
-    job->loop = pw_thread_loop_new("rosie-sfx", NULL);
-    if (!job->loop) {
-        free(job->pcm);
-        free(job);
-        return NULL;
-    }
+    job->loop = pw_thread_loop_new(job->node_name ? job->node_name : "rosie-audio", NULL);
+    if (!job->loop) return false;
 
     struct pw_properties *props = pw_properties_new(
         PW_KEY_MEDIA_TYPE,     "Audio",
         PW_KEY_MEDIA_CATEGORY, "Playback",
-        PW_KEY_MEDIA_ROLE,     "Notification",
+        PW_KEY_MEDIA_ROLE,     job->role ? job->role : "Notification",
         PW_KEY_APP_NAME,       "rosie",
-        PW_KEY_NODE_NAME,      "rosie-tactile-sfx",
+        PW_KEY_NODE_NAME,      job->node_name ? job->node_name : "rosie-tactile-sfx",
         NULL
     );
 
     job->stream = pw_stream_new_simple(
         pw_thread_loop_get_loop(job->loop),
-        "rosie-sfx",
+        job->node_name ? job->node_name : "rosie-sfx",
         props,
         &kSfxEvents,
         job
     );
     if (!job->stream) {
         pw_thread_loop_destroy(job->loop);
-        free(job->pcm);
-        free(job);
-        return NULL;
+        return false;
     }
 
     uint8_t pod_buf[1024];
@@ -117,11 +121,18 @@ static gpointer sfx_worker_thread(gpointer arg) {
         PW_STREAM_FLAG_MAP_BUFFERS |
         PW_STREAM_FLAG_RT_PROCESS;
 
+    bool ok = false;
     if (pw_stream_connect(job->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) == 0 &&
         pw_thread_loop_start(job->loop) == 0) {
+        ok = true;
+        int max_wait_s = (int)(job->total / (size_t)(job->sample_rate > 0 ? job->sample_rate : 16000)) + 2;
+        if (max_wait_s < 1) max_wait_s = 1;
+        if (max_wait_s > 60) max_wait_s = 60;
+
+        /* Poll in 1-second slices (or wake immediately on done) so barge-in cancel exits fast */
         pw_thread_loop_lock(job->loop);
-        /* Wait cleanly up to 350 ms for the ~60 ms sound + PipeWire drain tail */
-        if (!atomic_load(&job->done)) {
+        for (int s = 0; s < max_wait_s && !atomic_load(&job->done); s++) {
+            if (job->cancel && atomic_load(job->cancel)) break;
             pw_thread_loop_timed_wait(job->loop, 1);
         }
         pw_thread_loop_unlock(job->loop);
@@ -130,7 +141,13 @@ static gpointer sfx_worker_thread(gpointer arg) {
 
     pw_stream_destroy(job->stream);
     pw_thread_loop_destroy(job->loop);
-    free(job->pcm);
+    return ok && !(job->cancel && atomic_load(job->cancel));
+}
+
+static gpointer sfx_worker_thread(gpointer arg) {
+    PwSoundJob *job = (PwSoundJob *)arg;
+    (void)pw_run_job_sync(job);
+    if (job->owns_pcm) free(job->pcm);
     free(job);
     return NULL;
 }
@@ -147,9 +164,12 @@ static bool pw_sound_play_pcm(const float *samples, size_t n_samples, int sample
     memcpy(job->pcm, samples, n_samples * sizeof(float));
     job->total       = n_samples;
     job->sample_rate = sample_rate;
-    atomic_store(&job->done, false);
+    job->owns_pcm    = true;
+    job->role        = "Notification";
+    job->node_name   = "rosie-tactile-sfx";
+    atomic_init(&job->done, false);
 
-    GThread *th = g_thread_new("rosie-sfx-play", sfx_worker_thread, job);
+    GThread *th = g_thread_new("rosie-sfx", sfx_worker_thread, job);
     if (!th) {
         free(job->pcm);
         free(job);
@@ -159,11 +179,28 @@ static bool pw_sound_play_pcm(const float *samples, size_t n_samples, int sample
     return true;
 }
 
-static const RosieSoundBackend kPipeWireSoundBackend = {
-    .name     = "pipewire",
-    .play_pcm = pw_sound_play_pcm,
+static bool pw_sound_play_pcm_blocking(const float *samples, size_t n_samples, int sample_rate,
+                                       const atomic_bool *cancel) {
+    if (!samples || n_samples == 0 || sample_rate < 8000) return false;
+    PwSoundJob job;
+    memset(&job, 0, sizeof(job));
+    job.pcm         = (float *)(uintptr_t)samples;
+    job.total       = n_samples;
+    job.sample_rate = sample_rate;
+    job.cancel      = cancel;
+    job.owns_pcm    = false;
+    job.role        = "Assistant";
+    job.node_name   = "rosie-voice-tts";
+    atomic_init(&job.done, false);
+    return pw_run_job_sync(&job);
+}
+
+static const RosieSoundBackend kPwSoundBackend = {
+    .name              = "pipewire",
+    .play_pcm          = pw_sound_play_pcm,
+    .play_pcm_blocking = pw_sound_play_pcm_blocking,
 };
 
 const RosieSoundBackend *rosie_sound_backend(void) {
-    return &kPipeWireSoundBackend;
+    return &kPwSoundBackend;
 }

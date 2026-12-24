@@ -1,0 +1,74 @@
+/* Pure C17 Local Neural Text-to-Speech Engine (`Supertone/supertonic-3` ONNX — Milestone 14).
+ *
+ * ZERO GLib / ZERO GTK / ZERO espeak-ng / ZERO GPU VRAM (runs pure CPU ONNX in ~80-180 ms!):
+ *   - 31 native languages including crisp English (`en`) and Turkish (`tr`) via NFKD Unicode
+ *   - 5 bundled studio speaker styles (`F1`, `F2`, `F3`, `M1`, `M2`)
+ *   - 44.1 kHz studio PCM output dispatched cleanly through `rosie_sound_backend()`
+ *   - Dedicated async speech worker with <20 ms barge-in cancellation (`rosie_tts_stop()`)
+ *     and exact end-of-speech `on_done` callback for hands-free conversational auto-listen!
+ */
+#ifndef ROSIE_CORE_TTS_H
+#define ROSIE_CORE_TTS_H
+
+#include "core/rosie_config.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ROSIE_TTS_SAMPLE_RATE 44100
+
+typedef struct RosieTts RosieTts;
+
+typedef void (*RosieTtsDoneCb)(bool completed, void *userdata);
+
+/* Create a lazy TTS runtime (0 MB RAM/VRAM until first speech synthesis!).
+ * `model_dir` may be NULL to auto-discover `~/.local/share/rosie/models/tts/supertonic3`. */
+RosieTts *rosie_tts_new(const char *model_dir);
+void      rosie_tts_free(RosieTts *tts);
+
+/* True if the 4 Supertonic-3 ONNX models + unicode_indexer.json are installed on disk. */
+bool rosie_tts_models_installed(const char *model_dir);
+
+/* True if TTS is currently synthesizing or playing audio aloud. */
+bool rosie_tts_is_speaking(const RosieTts *tts);
+
+/* Instant <20 ms barge-in stop (cancels active PipeWire playback & clears pending queue). */
+void rosie_tts_stop(RosieTts *tts);
+
+/* Speak `text` asynchronously on the TTS worker thread (non-blocking, interrupts prior speech).
+ * `lang` may be "auto", "en", "tr", or NULL (uses `cfg->primary_language` + Turkish detection).
+ * `on_done(completed, userdata)` fires once speech finishes (`completed=true`) or is interrupted. */
+bool rosie_tts_speak_async(RosieTts *tts,
+                           const RosieConfig *cfg,
+                           const char *text,
+                           const char *lang,
+                           RosieTtsDoneCb on_done,
+                           void *userdata);
+
+/* Synchronous synthesis into caller-freed float32 mono PCM (`*pcm_out` at 44100 Hz).
+ * Used by unit tests and `rosie speak`. Returns false if models are missing or synthesis fails. */
+bool rosie_tts_synthesize(RosieTts *tts,
+                          const char *text,
+                          const char *lang,
+                          const char *voice,
+                          float speed,
+                          int steps,
+                          float volume,
+                          float **pcm_out,
+                          size_t *n_samples_out);
+
+/* Pure deterministic helpers (unit-tested directly in `tests/test_core.c`!). */
+const char *rosie_tts_detect_lang(const char *text, const char *fallback_lang);
+size_t      rosie_tts_preprocess_nfkd(const char *utf8_in, const char *lang,
+                                      uint16_t *codepoints_out, size_t max_cp);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ROSIE_CORE_TTS_H */

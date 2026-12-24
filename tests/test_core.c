@@ -29,6 +29,7 @@
 #include "core/rosie_cu_ground.h"
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_agent.h"
+#include "core/rosie_tts.h"
 #include "core/rosie_physics.h"
 #include "core/rosie_pipeline.h"
 #include "core/rosie_prompt.h"
@@ -3188,6 +3189,51 @@ static bool test_core_milestone13_5_full_stack_drops_abc(void) {
     return true;
 }
 
+static bool test_core_milestone14_tts_and_config(void) {
+    /* 1. Verify [agent] & [tts] pure-C17 config defaults + TOML roundtrip */
+    RosieConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    rosie_config_load(&cfg, NULL, NULL, NULL);
+    ASSERT_TRUE(cfg.agent_enabled && cfg.agent_max_steps == 14 && cfg.agent_ocr_enabled &&
+                cfg.agent_vision_specialist && cfg.agent_uijit_enabled && cfg.agent_watch_notify);
+    ASSERT_STR_EQ(cfg.agent_safety_tier, "balanced");
+    ASSERT_TRUE(cfg.tts_enabled && cfg.tts_speak_ask && cfg.tts_speak_notify && cfg.tts_auto_listen);
+    ASSERT_STR_EQ(cfg.tts_voice, "F1");
+    ASSERT_EQ_INT(cfg.tts_steps, 5);
+    rosie_config_clear(&cfg);
+
+    /* 2. Verify automatic EN vs TR language detection & Turkish NFKD Unicode decomposition */
+    ASSERT_STR_EQ(rosie_tts_detect_lang("Build finished with zero warnings.", "en"), "en");
+    ASSERT_STR_EQ(rosie_tts_detect_lang("Görev tamamlandı, devam edelim mi?", "en"), "tr");
+    ASSERT_STR_EQ(rosie_tts_detect_lang("Merhaba dünya", "tr"), "tr");
+
+    uint16_t cps[256];
+    size_t n_en = rosie_tts_preprocess_nfkd("Hi Rosie", "en", cps, 256u);
+    /* Expect: <en>Hi Rosie.</en> = 4 + 8 + 1 + 5 = 18 codepoints */
+    ASSERT_EQ_INT((int)n_en, 18);
+    ASSERT_EQ_INT(cps[0], '<'); ASSERT_EQ_INT(cps[1], 'e'); ASSERT_EQ_INT(cps[2], 'n'); ASSERT_EQ_INT(cps[3], '>');
+    ASSERT_EQ_INT(cps[12], '.');
+    ASSERT_EQ_INT(cps[n_en - 1u], '>');
+
+    size_t n_tr = rosie_tts_preprocess_nfkd("çğşüö", "tr", cps, 256u);
+    /* Each of ç,ğ,ş,ü,ö decomposes to 2 NFKD codepoints -> 4 + 10 + 1('.') + 5 = 20 */
+    ASSERT_EQ_INT((int)n_tr, 20);
+    ASSERT_EQ_INT(cps[4], 'c'); ASSERT_EQ_INT(cps[5], 0x0327);
+    ASSERT_EQ_INT(cps[6], 'g'); ASSERT_EQ_INT(cps[7], 0x0306);
+    ASSERT_EQ_INT(cps[8], 's'); ASSERT_EQ_INT(cps[9], 0x0327);
+    ASSERT_EQ_INT(cps[10], 'u'); ASSERT_EQ_INT(cps[11], 0x0308);
+    ASSERT_EQ_INT(cps[12], 'o'); ASSERT_EQ_INT(cps[13], 0x0308);
+
+    /* 3. Verify clean lifecycle (0 leaks under ASan, graceful no-op when models absent) */
+    RosieTts *tts = rosie_tts_new("/tmp/nonexistent-rosie-tts-dir");
+    ASSERT_TRUE(tts != NULL);
+    ASSERT_TRUE(!rosie_tts_models_installed("/tmp/nonexistent-rosie-tts-dir"));
+    ASSERT_TRUE(!rosie_tts_is_speaking(tts));
+    rosie_tts_stop(tts);
+    rosie_tts_free(tts);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -3217,6 +3263,7 @@ int main(void) {
     run_case("m13.4a: 10-Tool Universal Toolbelt & Arena",    test_core_milestone13_toolbelt_arena);
     run_case("m13.5: Hybrid Agent, 3-Tier Safety & Voice",    test_core_milestone13_5_hybrid_agent);
     run_case("m13.5+: Drops A+B+C Full-Stack Runtime Wiring", test_core_milestone13_5_full_stack_drops_abc);
+    run_case("m14: Supertonic-3 TTS, NFKD TR/EN & Config",   test_core_milestone14_tts_and_config);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

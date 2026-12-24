@@ -29,6 +29,7 @@ static void print_help(void) {
         "                          Local dual-track Meeting & System-Audio mode (no cloud bot)\n"
         "  agent [hub|run <goal>|status|reply <msg>|approve|deny|pause|resume|stop]\n"
         "                          Live Hybrid Desktop Agent (Gemma 4 + AT-SPI2 + Vulkan + Voice)\n"
+        "  speak \"<text>\" [voice]  Speak text aloud locally via Supertonic-3 ONNX TTS (0 MB VRAM)\n"
         "  vocab [list|add <word>|rm <word>]  Manage personal spelling vocabulary\n"
         "  snippet [list|add <key> <text>|rm <key>]  Manage 0 ms voice text macros\n"
         "  pause <action>          Session control: ptt-start | ptt-stop | rctrl-tap | toggle | submit | cancel\n"
@@ -123,6 +124,7 @@ int main(int argc, char **argv) {
         }
         return vox_cmd_agent(cfg_path, extra1, joined[0] ? joined : extra2);
     }
+    if (strcmp(subcmd, "speak") == 0)      return vox_cmd_speak(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "vocab") == 0)       return vox_cmd_vocab(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "snippet") == 0)     return vox_cmd_snippet(cfg_path, extra1, extra2, extra3);
     if (strcmp(subcmd, "pause") == 0)       return vox_cmd_pause(cfg_path, extra1);

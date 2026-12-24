@@ -190,7 +190,8 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_cortex.c \
              src/core/rosie_cu_ground.c \
              src/core/rosie_cu_tools.c \
-             src/core/rosie_agent.c
+             src/core/rosie_agent.c \
+             src/core/rosie_tts.c
 
 SOUND_SRC    := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/sound_pipewire.c,src/audio/sound_none.c)
 LOOPBACK_SRC := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/loopback_pipewire.c,src/audio/loopback_none.c)

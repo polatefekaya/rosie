@@ -1,0 +1,798 @@
+/* Pure C17 Local Neural Text-to-Speech Engine (`Supertone/supertonic-3` ONNX — Milestone 14).
+ * ZERO GLib / ZERO GTK / ZERO espeak-ng / ZERO GPU VRAM — 100% locale-safe pure C17!
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "core/rosie_tts.h"
+
+#include "core/rosie_base.h"
+#include "core/rosie_sound.h"
+
+#ifdef ROSIE_HAS_ONNX
+#include <onnxruntime_c_api.h>
+#endif
+
+#include <ctype.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define TTS_INDEXER_SIZE  65536u
+#define TTS_STYLE_TTL_LEN (50u * 256u)
+#define TTS_STYLE_DP_LEN  (8u * 16u)
+#define TTS_BASE_CHUNK    512
+#define TTS_COMPRESS      6
+#define TTS_LDIM          24
+#define TTS_LATENT_DIM    (TTS_LDIM * TTS_COMPRESS) /* 144 */
+#define TTS_CHUNK_SIZE    (TTS_BASE_CHUNK * TTS_COMPRESS) /* 3072 */
+
+typedef struct {
+    char           text[1024];
+    char           lang[16];
+    char           voice[32];
+    float          speed;
+    float          volume;
+    int            steps;
+    RosieTtsDoneCb on_done;
+    void          *userdata;
+    bool           valid;
+} TtsJob;
+
+struct RosieTts {
+    char            model_dir[512];
+    bool            loaded;
+    bool            load_failed;
+    char            loaded_voice[32];
+
+    int32_t        *indexer;        /* 65536 unicode -> token_id (-1 = skip) */
+    float          *style_ttl;      /* [1, 50, 256] */
+    float          *style_dp;       /* [1, 8, 16] */
+    uint64_t        rng_state;
+
+#ifdef ROSIE_HAS_ONNX
+    const OrtApi   *api;
+    OrtEnv         *env;
+    OrtMemoryInfo  *mem_info;
+    OrtSession     *dp_sess;
+    OrtSession     *enc_sess;
+    OrtSession     *vec_sess;
+    OrtSession     *voc_sess;
+#endif
+
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    pthread_t       worker;
+    bool            worker_alive;
+    bool            shutdown_req;
+    atomic_bool     stop_req;
+    atomic_bool     speaking;
+    TtsJob          pending;
+};
+
+/* ---------- Pure-C17 Locale-Safe JSON Number Array Helpers ---------- */
+
+static void resolve_default_dir(const char *override_dir, char *out, size_t cap) {
+    if (override_dir && *override_dir) {
+        rosie_strlcpy(out, override_dir, cap);
+        return;
+    }
+    const char *env = getenv("ROSIE_TTS_MODEL_DIR");
+    if (env && *env) {
+        rosie_strlcpy(out, env, cap);
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        snprintf(out, cap, "%s/.local/share/rosie/models/tts/supertonic3", home);
+    } else {
+        out[0] = '\0';
+    }
+}
+
+bool rosie_tts_models_installed(const char *model_dir) {
+    char dir[512];
+    resolve_default_dir(model_dir, dir, sizeof(dir));
+    if (!dir[0]) return false;
+    static const char *const k_req[] = {
+        "onnx/duration_predictor.onnx",
+        "onnx/text_encoder.onnx",
+        "onnx/vector_estimator.onnx",
+        "onnx/vocoder.onnx",
+        "onnx/unicode_indexer.json",
+    };
+    char p[640];
+    for (size_t i = 0; i < ROSIE_ARRAY_LEN(k_req); i++) {
+        snprintf(p, sizeof(p), "%s/%s", dir, k_req[i]);
+        if (!rosie_fs_exists(p)) return false;
+    }
+    return true;
+}
+
+#ifdef ROSIE_HAS_ONNX
+/* Locale-independent ASCII float parser (immune to tr_TR.UTF-8 comma decimal!). */
+static bool parse_ascii_float(const char *s, const char **end_out, float *val_out) {
+    while (*s && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '[' || *s == ']' || *s == ',')) s++;
+    if (!*s) return false;
+    double sign = 1.0;
+    if (*s == '-') { sign = -1.0; s++; }
+    else if (*s == '+') { s++; }
+    bool any = false;
+    double v = 0.0;
+    while (*s >= '0' && *s <= '9') { v = v * 10.0 + (double)(*s - '0'); s++; any = true; }
+    if (*s == '.') {
+        s++;
+        double frac = 0.1;
+        while (*s >= '0' && *s <= '9') { v += (double)(*s - '0') * frac; frac *= 0.1; s++; any = true; }
+    }
+    if (!any) return false;
+    if (*s == 'e' || *s == 'E') {
+        s++;
+        int esign = 1, expv = 0;
+        if (*s == '-') { esign = -1; s++; }
+        else if (*s == '+') { s++; }
+        while (*s >= '0' && *s <= '9') { expv = expv * 10 + (*s - '0'); s++; }
+        v *= pow(10.0, (double)(esign * expv));
+    }
+    *val_out = (float)(v * sign);
+    if (end_out) *end_out = s;
+    return true;
+}
+
+static bool load_indexer_json(const char *path, int32_t **out_arr) {
+    size_t len = 0u;
+    char *raw = rosie_fs_read_file(path, &len);
+    if (!raw) return false;
+    int32_t *arr = (int32_t *)malloc(TTS_INDEXER_SIZE * sizeof(int32_t));
+    if (!arr) { free(raw); return false; }
+    for (size_t i = 0; i < TTS_INDEXER_SIZE; i++) arr[i] = -1;
+
+    const char *p = strchr(raw, '[');
+    size_t idx = 0u;
+    if (p) p++;
+    while (p && *p && idx < TTS_INDEXER_SIZE) {
+        while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) p++;
+        if (*p == ']' || !*p) break;
+        char *endp = NULL;
+        long v = strtol(p, &endp, 10);
+        if (!endp || endp == p) break;
+        arr[idx++] = (int32_t)v;
+        p = endp;
+    }
+    free(raw);
+    if (idx < 128u) { free(arr); return false; }
+    *out_arr = arr;
+    return true;
+}
+
+static bool extract_json_float_block(const char *raw, const char *key, float *dst, size_t count) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *k = strstr(raw, pat);
+    if (!k) return false;
+    const char *data = strstr(k, "\"data\"");
+    if (!data) return false;
+    const char *p = strchr(data, '[');
+    if (!p) return false;
+    size_t n = 0u;
+    while (*p && n < count) {
+        float f = 0.0f;
+        const char *next = NULL;
+        if (!parse_ascii_float(p, &next, &f)) break;
+        dst[n++] = f;
+        p = next;
+    }
+    return n == count;
+}
+#endif /* ROSIE_HAS_ONNX */
+
+/* ---------- Pure-C17 UTF-8 + NFKD Text Preprocessor (EN + TR + 29 langs) ---------- */
+
+static uint32_t utf8_next(const char **pp) {
+    const unsigned char *s = (const unsigned char *)*pp;
+    if (!s || !*s) return 0u;
+    uint32_t cp = 0u;
+    if (s[0] < 0x80u) {
+        cp = s[0]; *pp += 1;
+    } else if ((s[0] & 0xE0u) == 0xC0u && s[1]) {
+        cp = ((uint32_t)(s[0] & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu); *pp += 2;
+    } else if ((s[0] & 0xF0u) == 0xE0u && s[1] && s[2]) {
+        cp = ((uint32_t)(s[0] & 0x0Fu) << 12) | ((uint32_t)(s[1] & 0x3Fu) << 6) | (uint32_t)(s[2] & 0x3Fu); *pp += 3;
+    } else if ((s[0] & 0xF8u) == 0xF0u && s[1] && s[2] && s[3]) {
+        cp = ((uint32_t)(s[0] & 0x07u) << 18) | ((uint32_t)(s[1] & 0x3Fu) << 12) |
+             ((uint32_t)(s[2] & 0x3Fu) << 6) | (uint32_t)(s[3] & 0x3Fu); *pp += 4;
+    } else {
+        cp = s[0]; *pp += 1;
+    }
+    return cp;
+}
+
+/* Decompose common Latin/Turkish precomposed letters into NFD `(base, combining_mark)`. */
+static size_t decompose_nfkd_cp(uint32_t cp, uint16_t out[2]) {
+    switch (cp) {
+        /* Turkish */
+        case 0x00E7u: out[0] = 'c'; out[1] = 0x0327u; return 2u; /* ç */
+        case 0x00C7u: out[0] = 'C'; out[1] = 0x0327u; return 2u; /* Ç */
+        case 0x011Fu: out[0] = 'g'; out[1] = 0x0306u; return 2u; /* ğ */
+        case 0x011Eu: out[0] = 'G'; out[1] = 0x0306u; return 2u; /* Ğ */
+        case 0x0130u: out[0] = 'I'; out[1] = 0x0307u; return 2u; /* İ */
+        case 0x00F6u: out[0] = 'o'; out[1] = 0x0308u; return 2u; /* ö */
+        case 0x00D6u: out[0] = 'O'; out[1] = 0x0308u; return 2u; /* Ö */
+        case 0x015Fu: out[0] = 's'; out[1] = 0x0327u; return 2u; /* ş */
+        case 0x015Eu: out[0] = 'S'; out[1] = 0x0327u; return 2u; /* Ş */
+        case 0x00FCu: out[0] = 'u'; out[1] = 0x0308u; return 2u; /* ü */
+        case 0x00DCu: out[0] = 'U'; out[1] = 0x0308u; return 2u; /* Ü */
+        /* Common European accents */
+        case 0x00E1u: out[0] = 'a'; out[1] = 0x0301u; return 2u; /* á */
+        case 0x00E9u: out[0] = 'e'; out[1] = 0x0301u; return 2u; /* é */
+        case 0x00EDu: out[0] = 'i'; out[1] = 0x0301u; return 2u; /* í */
+        case 0x00F3u: out[0] = 'o'; out[1] = 0x0301u; return 2u; /* ó */
+        case 0x00FAu: out[0] = 'u'; out[1] = 0x0301u; return 2u; /* ú */
+        case 0x00F1u: out[0] = 'n'; out[1] = 0x0303u; return 2u; /* ñ */
+        case 0x00E4u: out[0] = 'a'; out[1] = 0x0308u; return 2u; /* ä */
+        /* Smart quotes & dashes */
+        case 0x2013u: case 0x2014u: case 0x2011u: out[0] = '-'; return 1u;
+        case 0x201Cu: case 0x201Du: out[0] = '"'; return 1u;
+        case 0x2018u: case 0x2019u: case 0x00B4u: out[0] = '\''; return 1u;
+        case '_': case '[': case ']': case '|': case '/': case '#': case 0x2192u: case 0x2190u:
+            out[0] = ' '; return 1u;
+        default: break;
+    }
+    /* Drop emojis & high SMP symbols */
+    if (cp >= 0x1F000u || (cp >= 0x2600u && cp <= 0x27BFu) || cp > 0xFFFFu) return 0u;
+    if (cp == 0x2665u || cp == 0x2606u || cp == 0x2661u || cp == 0x00A9u || cp == '\\') return 0u;
+    out[0] = (uint16_t)cp;
+    return 1u;
+}
+
+const char *rosie_tts_detect_lang(const char *text, const char *fallback_lang) {
+    if (text) {
+        const char *p = text;
+        while (*p) {
+            uint32_t cp = utf8_next(&p);
+            if (cp == 0x011Fu || cp == 0x011Eu || /* ğ Ğ */
+                cp == 0x0131u || cp == 0x0130u || /* ı İ */
+                cp == 0x015Fu || cp == 0x015Eu) { /* ş Ş */
+                return "tr";
+            }
+        }
+    }
+    if (fallback_lang && strlen(fallback_lang) == 2u) return fallback_lang;
+    return "en";
+}
+
+size_t rosie_tts_preprocess_nfkd(const char *utf8_in, const char *lang,
+                                 uint16_t *codepoints_out, size_t max_cp) {
+    if (!utf8_in || !codepoints_out || max_cp < 16u) return 0u;
+    const char *lg = (lang && strlen(lang) == 2u) ? lang : "en";
+
+    /* Prefix: <lang> */
+    size_t n = 0u;
+    codepoints_out[n++] = '<';
+    codepoints_out[n++] = (uint16_t)lg[0];
+    codepoints_out[n++] = (uint16_t)lg[1];
+    codepoints_out[n++] = '>';
+
+    size_t body_start = n;
+    bool prev_space = true;
+    const char *p = utf8_in;
+    while (*p && n + 10u < max_cp) {
+        uint32_t cp = utf8_next(&p);
+        if (cp == '\n' || cp == '\r' || cp == '\t') cp = ' ';
+        uint16_t dec[2];
+        size_t nd = decompose_nfkd_cp(cp, dec);
+        for (size_t i = 0; i < nd && n + 10u < max_cp; i++) {
+            uint16_t c = dec[i];
+            if (c == ' ') {
+                if (prev_space) continue;
+                prev_space = true;
+                codepoints_out[n++] = ' ';
+            } else {
+                prev_space = false;
+                codepoints_out[n++] = c;
+            }
+        }
+    }
+    while (n > body_start && codepoints_out[n - 1u] == ' ') n--;
+    if (n == body_start) return 0u;
+
+    /* Ensure trailing sentence punctuation (Supertonic requirement for clean prosody!) */
+    uint16_t last = codepoints_out[n - 1u];
+    if (last != '.' && last != '!' && last != '?' && last != ';' && last != ':' &&
+        last != ',' && last != '"' && last != '\'') {
+        codepoints_out[n++] = '.';
+    }
+
+    /* Suffix: </lang> */
+    codepoints_out[n++] = '<';
+    codepoints_out[n++] = '/';
+    codepoints_out[n++] = (uint16_t)lg[0];
+    codepoints_out[n++] = (uint16_t)lg[1];
+    codepoints_out[n++] = '>';
+    return n;
+}
+
+#ifdef ROSIE_HAS_ONNX
+
+static void tts_release_st(const OrtApi *api, OrtStatus *st) {
+    if (st && api) api->ReleaseStatus(st);
+}
+
+static float rng_normal(uint64_t *state) {
+    /* Deterministic xorshift64* + Box-Muller transform -> N(0, 1) */
+    uint64_t s1 = *state;
+    s1 ^= s1 >> 12; s1 ^= s1 << 25; s1 ^= s1 >> 27;
+    uint64_t r1 = s1 * 0x2545F4914F6CDD1DULL;
+    s1 ^= s1 >> 12; s1 ^= s1 << 25; s1 ^= s1 >> 27;
+    uint64_t r2 = s1 * 0x2545F4914F6CDD1DULL;
+    *state = s1;
+
+    double u1 = ((double)(r1 >> 11) + 1.0) / 9007199254740993.0;
+    double u2 = ((double)(r2 >> 11)) / 9007199254740992.0;
+    return (float)(sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2));
+}
+
+static bool load_voice_style_locked(RosieTts *t, const char *voice_name) {
+    const char *v = (voice_name && *voice_name) ? voice_name : "F1";
+    if (t->style_ttl && t->style_dp && strcmp(t->loaded_voice, v) == 0) return true;
+
+    char path[640];
+    snprintf(path, sizeof(path), "%s/voice_styles/%s.json", t->model_dir, v);
+    if (!rosie_fs_exists(path)) {
+        snprintf(path, sizeof(path), "%s/voice_styles/F1.json", t->model_dir);
+        v = "F1";
+    }
+    size_t len = 0u;
+    char *raw = rosie_fs_read_file(path, &len);
+    if (!raw) return false;
+
+    if (!t->style_ttl) t->style_ttl = (float *)malloc(TTS_STYLE_TTL_LEN * sizeof(float));
+    if (!t->style_dp)  t->style_dp  = (float *)malloc(TTS_STYLE_DP_LEN * sizeof(float));
+    bool ok = t->style_ttl && t->style_dp &&
+              extract_json_float_block(raw, "style_ttl", t->style_ttl, TTS_STYLE_TTL_LEN) &&
+              extract_json_float_block(raw, "style_dp",  t->style_dp,  TTS_STYLE_DP_LEN);
+    free(raw);
+    if (ok) rosie_strlcpy(t->loaded_voice, v, sizeof(t->loaded_voice));
+    return ok;
+}
+
+static bool ensure_loaded_locked(RosieTts *t, const char *voice_name) {
+    if (t->loaded) return load_voice_style_locked(t, voice_name);
+    if (t->load_failed) return false;
+    if (!rosie_tts_models_installed(t->model_dir)) {
+        t->load_failed = true;
+        return false;
+    }
+
+    char p_idx[640], p_dp[640], p_enc[640], p_vec[640], p_voc[640];
+    snprintf(p_idx, sizeof(p_idx), "%s/onnx/unicode_indexer.json", t->model_dir);
+    snprintf(p_dp,  sizeof(p_dp),  "%s/onnx/duration_predictor.onnx", t->model_dir);
+    snprintf(p_enc, sizeof(p_enc), "%s/onnx/text_encoder.onnx", t->model_dir);
+    snprintf(p_vec, sizeof(p_vec), "%s/onnx/vector_estimator.onnx", t->model_dir);
+    snprintf(p_voc, sizeof(p_voc), "%s/onnx/vocoder.onnx", t->model_dir);
+
+    if (!load_indexer_json(p_idx, &t->indexer)) {
+        t->load_failed = true;
+        return false;
+    }
+
+    t->api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+    if (!t->api ||
+        t->api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "rosie-tts", &t->env) != NULL ||
+        t->api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &t->mem_info) != NULL) {
+        t->load_failed = true;
+        return false;
+    }
+
+    OrtSessionOptions *opts = NULL;
+    if (t->api->CreateSessionOptions(&opts) != NULL || !opts) {
+        t->load_failed = true;
+        return false;
+    }
+    tts_release_st(t->api, t->api->SetIntraOpNumThreads(opts, 4));
+    tts_release_st(t->api, t->api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL));
+
+    OrtStatus *s1 = t->api->CreateSession(t->env, p_dp,  opts, &t->dp_sess);
+    OrtStatus *s2 = t->api->CreateSession(t->env, p_enc, opts, &t->enc_sess);
+    OrtStatus *s3 = t->api->CreateSession(t->env, p_vec, opts, &t->vec_sess);
+    OrtStatus *s4 = t->api->CreateSession(t->env, p_voc, opts, &t->voc_sess);
+    tts_release_st(t->api, s1); tts_release_st(t->api, s2);
+    tts_release_st(t->api, s3); tts_release_st(t->api, s4);
+    t->api->ReleaseSessionOptions(opts);
+
+    if (!t->dp_sess || !t->enc_sess || !t->vec_sess || !t->voc_sess || !load_voice_style_locked(t, voice_name)) {
+        t->load_failed = true;
+        return false;
+    }
+
+    t->loaded = true;
+    fprintf(stderr, "rosie-tts: Supertonic-3 ONNX ready (voice=%s, 44.1 kHz, 0 MB VRAM)\n", t->loaded_voice);
+    fflush(stderr);
+    return true;
+}
+
+static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *lang,
+                                    float speed, int total_steps, float volume,
+                                    float **pcm_out, size_t *n_out) {
+    uint16_t cps[512];
+    size_t n_cp = rosie_tts_preprocess_nfkd(chunk, lang, cps, 512u);
+    if (n_cp == 0u) return false;
+
+    int64_t *text_ids = (int64_t *)calloc(n_cp, sizeof(int64_t));
+    float   *text_mask = (float *)malloc(n_cp * sizeof(float));
+    if (!text_ids || !text_mask) { free(text_ids); free(text_mask); return false; }
+
+    size_t L = 0u;
+    for (size_t i = 0; i < n_cp; i++) {
+        int32_t tid = t->indexer[cps[i]];
+        if (tid >= 0) {
+            text_ids[L] = (int64_t)tid;
+            text_mask[L] = 1.0f;
+            L++;
+        }
+    }
+    if (L == 0u) { free(text_ids); free(text_mask); return false; }
+
+    const OrtApi *api = t->api;
+    int64_t ids_dims[2]   = { 1, (int64_t)L };
+    int64_t tmask_dims[3] = { 1, 1, (int64_t)L };
+    int64_t dp_dims[3]    = { 1, 8, 16 };
+    int64_t ttl_dims[3]   = { 1, 50, 256 };
+
+    OrtValue *v_ids = NULL, *v_tmask = NULL, *v_sdp = NULL, *v_sttl = NULL;
+    OrtStatus *st = NULL;
+    bool ok = false;
+    OrtValue *v_dur = NULL, *v_temb = NULL, *v_lat = NULL, *v_wav = NULL;
+    float *xt = NULL, *lmask = NULL;
+
+    st = api->CreateTensorWithDataAsOrtValue(t->mem_info, text_ids, L * sizeof(int64_t), ids_dims, 2u, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &v_ids);
+    if (st) goto cleanup;
+    st = api->CreateTensorWithDataAsOrtValue(t->mem_info, text_mask, L * sizeof(float), tmask_dims, 3u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_tmask);
+    if (st) goto cleanup;
+    st = api->CreateTensorWithDataAsOrtValue(t->mem_info, t->style_dp, TTS_STYLE_DP_LEN * sizeof(float), dp_dims, 3u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_sdp);
+    if (st) goto cleanup;
+    st = api->CreateTensorWithDataAsOrtValue(t->mem_info, t->style_ttl, TTS_STYLE_TTL_LEN * sizeof(float), ttl_dims, 3u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_sttl);
+    if (st) goto cleanup;
+
+    /* 1) Duration Predictor */
+    {
+        const char *in_n[3] = { "text_ids", "style_dp", "text_mask" };
+        const OrtValue *in_v[3] = { v_ids, v_sdp, v_tmask };
+        const char *out_n[1] = { "duration" };
+        st = api->Run(t->dp_sess, NULL, in_n, in_v, 3u, out_n, 1u, &v_dur);
+        if (st || !v_dur) goto cleanup;
+    }
+    float *dur_ptr = NULL;
+    st = api->GetTensorMutableData(v_dur, (void **)&dur_ptr);
+    if (st || !dur_ptr) goto cleanup;
+    float spd = (speed >= 0.6f && speed <= 1.8f) ? speed : 1.08f;
+    float dur_sec = dur_ptr[0] / spd;
+    if (dur_sec < 0.15f) dur_sec = 0.15f;
+    if (dur_sec > 25.0f) dur_sec = 25.0f;
+
+    /* 2) Text Encoder */
+    {
+        const char *in_n[3] = { "text_ids", "style_ttl", "text_mask" };
+        const OrtValue *in_v[3] = { v_ids, v_sttl, v_tmask };
+        const char *out_n[1] = { "text_emb" };
+        st = api->Run(t->enc_sess, NULL, in_n, in_v, 3u, out_n, 1u, &v_temb);
+        if (st || !v_temb) goto cleanup;
+    }
+
+    /* 3) Flow-Matching Vector Estimator (total_steps = 5) */
+    size_t target_wav = (size_t)(dur_sec * (float)ROSIE_TTS_SAMPLE_RATE);
+    int64_t lat_len = (int64_t)((target_wav + (size_t)TTS_CHUNK_SIZE - 1u) / (size_t)TTS_CHUNK_SIZE);
+    if (lat_len < 1) lat_len = 1;
+    size_t lat_elems = (size_t)TTS_LATENT_DIM * (size_t)lat_len;
+    xt    = (float *)malloc(lat_elems * sizeof(float));
+    lmask = (float *)malloc((size_t)lat_len * sizeof(float));
+    if (!xt || !lmask) goto cleanup;
+
+    for (size_t i = 0; i < lat_elems; i++) xt[i] = rng_normal(&t->rng_state);
+    for (int64_t i = 0; i < lat_len; i++) lmask[i] = 1.0f;
+
+    int64_t lat_dims[3]   = { 1, TTS_LATENT_DIM, lat_len };
+    int64_t lmask_dims[3] = { 1, 1, lat_len };
+    int64_t step_dims[1]  = { 1 };
+    int steps = (total_steps >= 2 && total_steps <= 12) ? total_steps : 5;
+    float f_total = (float)steps;
+
+    OrtValue *v_lmask = NULL, *v_tot = NULL;
+    st = api->CreateTensorWithDataAsOrtValue(t->mem_info, lmask, (size_t)lat_len * sizeof(float), lmask_dims, 3u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_lmask);
+    if (st) goto cleanup;
+    st = api->CreateTensorWithDataAsOrtValue(t->mem_info, &f_total, sizeof(float), step_dims, 1u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_tot);
+    if (st) { api->ReleaseValue(v_lmask); goto cleanup; }
+
+    for (int s = 0; s < steps; s++) {
+        if (atomic_load(&t->stop_req)) {
+            api->ReleaseValue(v_lmask);
+            api->ReleaseValue(v_tot);
+            goto cleanup;
+        }
+        float f_cur = (float)s;
+        OrtValue *v_xt = NULL, *v_cur = NULL, *v_out = NULL;
+        st = api->CreateTensorWithDataAsOrtValue(t->mem_info, xt, lat_elems * sizeof(float), lat_dims, 3u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_xt);
+        if (!st) st = api->CreateTensorWithDataAsOrtValue(t->mem_info, &f_cur, sizeof(float), step_dims, 1u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_cur);
+        if (!st) {
+            const char *in_n[7] = { "noisy_latent", "text_emb", "style_ttl", "latent_mask", "text_mask", "current_step", "total_step" };
+            const OrtValue *in_v[7] = { v_xt, v_temb, v_sttl, v_lmask, v_tmask, v_cur, v_tot };
+            const char *out_n[1] = { "denoised_latent" };
+            st = api->Run(t->vec_sess, NULL, in_n, in_v, 7u, out_n, 1u, &v_out);
+        }
+        if (v_xt) api->ReleaseValue(v_xt);
+        if (v_cur) api->ReleaseValue(v_cur);
+        if (st || !v_out) {
+            if (v_out) api->ReleaseValue(v_out);
+            api->ReleaseValue(v_lmask);
+            api->ReleaseValue(v_tot);
+            goto cleanup;
+        }
+        float *out_p = NULL;
+        st = api->GetTensorMutableData(v_out, (void **)&out_p);
+        if (!st && out_p) memcpy(xt, out_p, lat_elems * sizeof(float));
+        api->ReleaseValue(v_out);
+        if (st) {
+            api->ReleaseValue(v_lmask);
+            api->ReleaseValue(v_tot);
+            goto cleanup;
+        }
+    }
+    api->ReleaseValue(v_lmask);
+    api->ReleaseValue(v_tot);
+
+    /* 4) Studio 44.1 kHz Vocoder */
+    st = api->CreateTensorWithDataAsOrtValue(t->mem_info, xt, lat_elems * sizeof(float), lat_dims, 3u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_lat);
+    if (st) goto cleanup;
+    {
+        const char *in_n[1]  = { "latent" };
+        const char *out_n[1] = { "wav_tts" };
+        st = api->Run(t->voc_sess, NULL, in_n, (const OrtValue *const *)&v_lat, 1u, out_n, 1u, &v_wav);
+        if (st || !v_wav) goto cleanup;
+    }
+
+    OrtTensorTypeAndShapeInfo *winfo = NULL;
+    if (api->GetTensorTypeAndShape(v_wav, &winfo) == NULL && winfo) {
+        size_t total_wav = 0u;
+        float *wptr = NULL;
+        if (api->GetTensorShapeElementCount(winfo, &total_wav) == NULL &&
+            api->GetTensorMutableData(v_wav, (void **)&wptr) == NULL && wptr && total_wav > 0u) {
+            size_t take = (target_wav > 0u && target_wav < total_wav) ? target_wav : total_wav;
+            float *out_pcm = (float *)malloc(take * sizeof(float));
+            if (out_pcm) {
+                float gain = (volume >= 0.05f && volume <= 1.2f) ? volume : 0.85f;
+                for (size_t i = 0; i < take; i++) {
+                    float s = wptr[i] * gain;
+                    if (s > 0.98f) s = 0.98f;
+                    if (s < -0.98f) s = -0.98f;
+                    out_pcm[i] = s;
+                }
+                *pcm_out = out_pcm;
+                *n_out   = take;
+                ok = true;
+            }
+        }
+        api->ReleaseTensorTypeAndShapeInfo(winfo);
+    }
+
+cleanup:
+    if (st) tts_release_st(api, st);
+    if (v_wav)   api->ReleaseValue(v_wav);
+    if (v_lat)   api->ReleaseValue(v_lat);
+    if (v_temb)  api->ReleaseValue(v_temb);
+    if (v_dur)   api->ReleaseValue(v_dur);
+    if (v_sttl)  api->ReleaseValue(v_sttl);
+    if (v_sdp)   api->ReleaseValue(v_sdp);
+    if (v_tmask) api->ReleaseValue(v_tmask);
+    if (v_ids)   api->ReleaseValue(v_ids);
+    free(xt);
+    free(lmask);
+    free(text_ids);
+    free(text_mask);
+    return ok;
+}
+
+#endif /* ROSIE_HAS_ONNX */
+
+bool rosie_tts_synthesize(RosieTts *tts,
+                          const char *text,
+                          const char *lang,
+                          const char *voice,
+                          float speed,
+                          int steps,
+                          float volume,
+                          float **pcm_out,
+                          size_t *n_samples_out) {
+    if (!tts || !text || !*text || !pcm_out || !n_samples_out) return false;
+    *pcm_out = NULL;
+    *n_samples_out = 0u;
+
+#ifdef ROSIE_HAS_ONNX
+    pthread_mutex_lock(&tts->mu);
+    if (!ensure_loaded_locked(tts, voice)) {
+        pthread_mutex_unlock(&tts->mu);
+        return false;
+    }
+    const char *eff_lang = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
+        ? lang : rosie_tts_detect_lang(text, "en");
+    bool ok = synthesize_chunk_locked(tts, text, eff_lang, speed, steps, volume, pcm_out, n_samples_out);
+    pthread_mutex_unlock(&tts->mu);
+    return ok;
+#else
+    (void)lang; (void)voice; (void)speed; (void)steps; (void)volume;
+    return false;
+#endif
+}
+
+/* Split long text cleanly on sentence boundaries (<= 220 chars per chunk for crisp low-latency speech). */
+static const char *next_tts_chunk(const char *p, char *out, size_t cap) {
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p) return NULL;
+    size_t max_len = (cap > 220u) ? 220u : (cap - 1u);
+    size_t len = strlen(p);
+    size_t cut = len;
+    if (len > max_len) {
+        cut = max_len;
+        /* Prefer sentence boundary, then comma, then space */
+        for (size_t i = max_len; i > 60u; i--) {
+            if (p[i - 1u] == '.' || p[i - 1u] == '!' || p[i - 1u] == '?') { cut = i; break; }
+        }
+        if (cut == max_len) {
+            for (size_t i = max_len; i > 40u; i--) {
+                if (isspace((unsigned char)p[i])) { cut = i; break; }
+            }
+        }
+    }
+    if (cut >= cap) cut = cap - 1u;
+    memcpy(out, p, cut);
+    out[cut] = '\0';
+    return p + cut;
+}
+
+static void *tts_worker_main(void *arg) {
+    RosieTts *t = (RosieTts *)arg;
+    for (;;) {
+        pthread_mutex_lock(&t->mu);
+        while (!t->pending.valid && !t->shutdown_req) {
+            pthread_cond_wait(&t->cv, &t->mu);
+        }
+        if (t->shutdown_req) {
+            pthread_mutex_unlock(&t->mu);
+            break;
+        }
+        TtsJob job = t->pending;
+        t->pending.valid = false;
+        atomic_store(&t->stop_req, false);
+        atomic_store(&t->speaking, true);
+        pthread_mutex_unlock(&t->mu);
+
+        bool all_ok = true;
+        const RosieSoundBackend *snd = rosie_sound_backend();
+        const char *cursor = job.text;
+        char chunk[260];
+
+        while (cursor && !atomic_load(&t->stop_req)) {
+            cursor = next_tts_chunk(cursor, chunk, sizeof(chunk));
+            if (!cursor) break;
+
+            float *pcm = NULL;
+            size_t n_pcm = 0u;
+            bool ok = rosie_tts_synthesize(t, chunk, job.lang, job.voice,
+                                           job.speed, job.steps, job.volume, &pcm, &n_pcm);
+            if (!ok || !pcm || n_pcm == 0u) {
+                free(pcm);
+                all_ok = false;
+                break;
+            }
+            if (!atomic_load(&t->stop_req) && snd) {
+                if (snd->play_pcm_blocking) {
+                    if (!snd->play_pcm_blocking(pcm, n_pcm, ROSIE_TTS_SAMPLE_RATE, &t->stop_req)) {
+                        all_ok = false;
+                    }
+                } else if (snd->play_pcm) {
+                    snd->play_pcm(pcm, n_pcm, ROSIE_TTS_SAMPLE_RATE);
+                }
+            }
+            free(pcm);
+        }
+
+        bool completed = all_ok && !atomic_load(&t->stop_req);
+        atomic_store(&t->speaking, false);
+        if (job.on_done) {
+            /* Brief room-reverb settle before firing auto-listen callback so mic doesn't hear echo */
+            if (completed) rosie_sleep_ms(140);
+            job.on_done(completed, job.userdata);
+        }
+    }
+    return NULL;
+}
+
+RosieTts *rosie_tts_new(const char *model_dir) {
+    RosieTts *t = (RosieTts *)calloc(1u, sizeof(*t));
+    if (!t) return NULL;
+    resolve_default_dir(model_dir, t->model_dir, sizeof(t->model_dir));
+    t->rng_state = 0x9E3779B97F4A7C15ULL;
+    pthread_mutex_init(&t->mu, NULL);
+    pthread_cond_init(&t->cv, NULL);
+    atomic_init(&t->stop_req, false);
+    atomic_init(&t->speaking, false);
+    if (pthread_create(&t->worker, NULL, tts_worker_main, t) == 0) {
+        t->worker_alive = true;
+    }
+    return t;
+}
+
+void rosie_tts_free(RosieTts *tts) {
+    if (!tts) return;
+    atomic_store(&tts->stop_req, true);
+    pthread_mutex_lock(&tts->mu);
+    tts->shutdown_req = true;
+    tts->pending.valid = false;
+    pthread_cond_broadcast(&tts->cv);
+    pthread_mutex_unlock(&tts->mu);
+    if (tts->worker_alive) pthread_join(tts->worker, NULL);
+
+#ifdef ROSIE_HAS_ONNX
+    if (tts->api) {
+        if (tts->voc_sess) tts->api->ReleaseSession(tts->voc_sess);
+        if (tts->vec_sess) tts->api->ReleaseSession(tts->vec_sess);
+        if (tts->enc_sess) tts->api->ReleaseSession(tts->enc_sess);
+        if (tts->dp_sess)  tts->api->ReleaseSession(tts->dp_sess);
+        if (tts->mem_info) tts->api->ReleaseMemoryInfo(tts->mem_info);
+        if (tts->env)      tts->api->ReleaseEnv(tts->env);
+    }
+#endif
+    free(tts->indexer);
+    free(tts->style_ttl);
+    free(tts->style_dp);
+    pthread_cond_destroy(&tts->cv);
+    pthread_mutex_destroy(&tts->mu);
+    free(tts);
+}
+
+bool rosie_tts_is_speaking(const RosieTts *tts) {
+    return tts && atomic_load(&tts->speaking);
+}
+
+void rosie_tts_stop(RosieTts *tts) {
+    if (!tts) return;
+    atomic_store(&tts->stop_req, true);
+    pthread_mutex_lock(&tts->mu);
+    tts->pending.valid = false;
+    pthread_mutex_unlock(&tts->mu);
+}
+
+bool rosie_tts_speak_async(RosieTts *tts,
+                           const RosieConfig *cfg,
+                           const char *text,
+                           const char *lang,
+                           RosieTtsDoneCb on_done,
+                           void *userdata) {
+    if (!tts || !text || !*text || !tts->worker_alive) return false;
+    if (cfg && !cfg->tts_enabled) return false;
+
+    /* Interrupt any prior utterance cleanly so latest question/update speaks right away */
+    atomic_store(&tts->stop_req, true);
+    pthread_mutex_lock(&tts->mu);
+    memset(&tts->pending, 0, sizeof(tts->pending));
+    rosie_strlcpy(tts->pending.text, text, sizeof(tts->pending.text));
+    const char *fb = (cfg && cfg->primary_language && *cfg->primary_language) ? cfg->primary_language : "en";
+    const char *dl = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
+        ? lang : rosie_tts_detect_lang(text, fb);
+    rosie_strlcpy(tts->pending.lang, dl, sizeof(tts->pending.lang));
+    rosie_strlcpy(tts->pending.voice, (cfg && cfg->tts_voice && *cfg->tts_voice) ? cfg->tts_voice : "F1",
+                  sizeof(tts->pending.voice));
+    tts->pending.speed    = cfg ? (float)cfg->tts_speed : 1.08f;
+    tts->pending.volume   = cfg ? (float)cfg->tts_volume : 0.85f;
+    tts->pending.steps    = cfg ? cfg->tts_steps : 5;
+    tts->pending.on_done  = on_done;
+    tts->pending.userdata = userdata;
+    tts->pending.valid    = true;
+    pthread_cond_signal(&tts->cv);
+    pthread_mutex_unlock(&tts->mu);
+    return true;
+}

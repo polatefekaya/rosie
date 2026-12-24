@@ -17,6 +17,7 @@
 #include "core/rosie_media.h"
 #include "core/rosie_server.h"
 #include "core/rosie_synth.h"
+#include "core/rosie_tts.h"
 #include "deliver.h"
 #include "core/rosie_tls.h"
 #include "llm/llm.h"
@@ -174,6 +175,12 @@ typedef struct {
     /* Milestone 13.5: Live Hybrid Linux Desktop Agent + Unified Rosie Dock HUD */
     RosieLinuxAgent  *agent;
     VoxAgentHud      *agent_hud;
+
+    /* Milestone 14: Local Neural Supertonic-3 TTS & Hands-Free Conversational Auto-Listen */
+    RosieTts         *tts;
+    RosieAgentState   last_tts_agent_state;
+    char              last_tts_prompt[220];
+    char              last_tts_notice[200];
 } HudApp;
 
 static void hud_play_sfx(const HudApp *h, RosieSfxKind kind) {
@@ -757,6 +764,7 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
     hud_reload_configs_if_changed(h);
 
     if (next == VOX_ASR_RECORDING) {
+        if (h->tts) rosie_tts_stop(h->tts);
         h->mascot_cancel_flash = false;
         /* Pause playing media (YouTube/Spotify/etc.) cleanly while dictating; resumed on IDLE. */
         if (!h->preview_mode && h->cfg.audio_auto_pause_media) {
@@ -1923,11 +1931,65 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     }
 }
 
+static gboolean on_tts_auto_listen_main(gpointer userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || h->preview_mode || !h->agent || !h->cfg.tts_auto_listen) return G_SOURCE_REMOVE;
+    RosieAgentState st = rosie_linux_agent_get_state(h->agent);
+    if (st == ROSIE_AGENT_ASKING || st == ROSIE_AGENT_CONFIRMING) {
+        on_wake_trigger_main(h);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void on_tts_ask_done(bool completed, void *userdata) {
+    if (completed && userdata) {
+        g_idle_add(on_tts_auto_listen_main, userdata);
+    }
+}
+
 static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata) {
     HudApp *h = (HudApp *)userdata;
-    if (h && h->agent_hud && snap) {
+    if (!h || !snap) return;
+    if (h->agent_hud) {
         vox_agent_hud_on_snapshot(h->agent_hud, snap);
     }
+    if (!h->tts || h->preview_mode || !h->cfg.tts_enabled) {
+        h->last_tts_agent_state = snap->state;
+        return;
+    }
+
+    if (snap->state == ROSIE_AGENT_STOPPED) {
+        rosie_tts_stop(h->tts);
+        h->last_tts_prompt[0] = '\0';
+        h->last_tts_notice[0] = '\0';
+    } else if ((snap->state == ROSIE_AGENT_ASKING || snap->state == ROSIE_AGENT_CONFIRMING) &&
+               snap->prompt_text[0] &&
+               strcmp(snap->prompt_text, h->last_tts_prompt) != 0) {
+        rosie_strlcpy(h->last_tts_prompt, snap->prompt_text, sizeof(h->last_tts_prompt));
+        if (h->cfg.tts_speak_ask) {
+            char spoken[280];
+            if (snap->state == ROSIE_AGENT_CONFIRMING) {
+                snprintf(spoken, sizeof(spoken), "Should I approve: %s", snap->prompt_text);
+            } else {
+                rosie_strlcpy(spoken, snap->prompt_text, sizeof(spoken));
+            }
+            rosie_tts_speak_async(h->tts, &h->cfg, spoken, "auto",
+                                  h->cfg.tts_auto_listen ? on_tts_ask_done : NULL, h);
+        }
+    } else if (h->cfg.tts_speak_notify) {
+        if (snap->last_notice[0] && strcmp(snap->last_notice, h->last_tts_notice) != 0 &&
+            strncmp(snap->last_notice, "Steer:", 6) != 0) {
+            rosie_strlcpy(h->last_tts_notice, snap->last_notice, sizeof(h->last_tts_notice));
+            rosie_tts_speak_async(h->tts, &h->cfg, snap->last_notice, "auto", NULL, NULL);
+        } else if (snap->state == ROSIE_AGENT_DONE && h->last_tts_agent_state != ROSIE_AGENT_DONE &&
+                   snap->status_line[0]) {
+            rosie_tts_speak_async(h->tts, &h->cfg, snap->status_line, "auto", NULL, NULL);
+        }
+    }
+    if (snap->state != ROSIE_AGENT_ASKING && snap->state != ROSIE_AGENT_CONFIRMING) {
+        h->last_tts_prompt[0] = '\0';
+    }
+    h->last_tts_agent_state = snap->state;
 }
 
 /* Lightweight async call-activity probe for optional Smart Call Nudge */
@@ -1991,6 +2053,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     h.caption              = vox_caption_new();
     h.preview              = opts->preview_mode ? NULL : vox_preview_backend()->create();
     h.wake                 = opts->preview_mode ? NULL : vox_wake_backend()->create();
+    h.tts                  = opts->preview_mode ? NULL : rosie_tts_new(NULL);
     h.active_lang          = vox_active_language(&h.paths, &h.cfg);
 
     vox_spring_init(&h.opacity_spring, 0.0, 210.0, 29.0);
@@ -2032,6 +2095,10 @@ int vox_hud_run(const VoxHudOptions *opts) {
     if (h.agent) {
         rosie_linux_agent_free(h.agent);
         h.agent = NULL;
+    }
+    if (h.tts) {
+        rosie_tts_free(h.tts);
+        h.tts = NULL;
     }
     if (h.meeting_hud) {
         vox_meeting_hud_free(h.meeting_hud);

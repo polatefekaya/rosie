@@ -554,6 +554,8 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
     return true;
 }
 
+static void ensure_ocr_init(RosieLinuxAgent *la);
+
 static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !visual_query || !*visual_query || !x_out || !y_out) return false;
@@ -569,31 +571,24 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
     if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0) return false;
 
     /* Populate real UTF-8 text landmarks via pure-C17 PP-OCRv4 ONNX (0 MB GPU VRAM, ~150 ms!)
-     * so Gemma 4 E4B's Tool-Cortex has full Set-of-Mark & Directional Anchor landmarks even
-     * on Firefox / Electron / Wayland surfaces where AT-SPI2 returns 0 nodes! */
+     * when `[agent] ocr_enabled = true`! */
+    pthread_mutex_lock(&la->cfg_mu);
+    bool use_ocr  = la->cfg.agent_ocr_enabled;
+    bool use_spec = la->cfg.agent_vision_specialist;
+    pthread_mutex_unlock(&la->cfg_mu);
+
     RosieSceneGraph ground_scene = la->last_scene;
-    if (!la->ocr_tried) {
-        la->ocr_tried = true;
-        la->ocr_be = rosie_cu_ocr_backend();
-        if (la->ocr_be && la->ocr_be->create) {
-            la->ocr = la->ocr_be->create(NULL);
+    uint32_t ocr_n = 0u;
+    if (use_ocr) {
+        ensure_ocr_init(la);
+        if (la->ocr && la->ocr_be && la->ocr_be->extract_roi) {
+            RosieCuRect full_roi = { 0, 0, la->last_w, la->last_h };
+            ocr_n = la->ocr_be->extract_roi(la->ocr, la->last_rgb, la->last_w, la->last_h,
+                                            la->last_w * 3, full_roi, &ground_scene);
         }
     }
-    uint32_t ocr_n = 0u;
-    if (la->ocr && la->ocr_be && la->ocr_be->extract_roi) {
-        RosieCuRect full_roi = { 0, 0, la->last_w, la->last_h };
-        ocr_n = la->ocr_be->extract_roi(la->ocr, la->last_rgb, la->last_w, la->last_h,
-                                        la->last_w * 3, full_roi, &ground_scene);
-    }
 
-    /* Path A (Fast, 0 MB extra VRAM): Resident Gemma 4 E4B + C17 PP-OCRv4 + Tool-Cortex v4.3.
-     * - When Gemma 4 locks onto a verified PP-OCRv4 Set-of-Mark text node (`ROSIE_GROUND_MODE_OCR_SOM`),
-     *   accept immediately (~0.5s, 0 MB extra VRAM, exact OCR box!).
-     * - When OCR has NO match (dark-mode placeholders like YouTube's gray "Search", icons, canvases)
-     *   and our 8B GUI specialist (`UI-Venus-1.5-8B`, 84% OSWorld-G / 98% ScreenSpot-v2) is available,
-     *   ALWAYS route pure-visual clicks to `UI-Venus-1.5-8B` instead of trusting a 4B generalist's
-     *   unanchored visual guess! */
-    bool has_spec = (la->specialist && rosie_vision_specialist_available(la->specialist));
+    bool has_spec = (use_spec && la->specialist && rosie_vision_specialist_available(la->specialist));
     RosieGroundResult gr;
     memset(&gr, 0, sizeof(gr));
 
@@ -1133,7 +1128,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .scroll_until      = lx_scroll_until,
         .hover_probe       = lx_hover_probe,
         .diff_after_action = lx_diff_after_action,
-        .uijit_path        = la->uijit_path[0] ? la->uijit_path : NULL,
+        .uijit_path        = (la->cfg.agent_uijit_enabled && la->uijit_path[0]) ? la->uijit_path : NULL,
     };
     la->agent = rosie_agent_new(&host, la);
     if (!la->agent) {
@@ -1192,7 +1187,14 @@ void rosie_linux_agent_update_config(RosieLinuxAgent *la, const VoxConfig *cfg) 
 }
 
 bool rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal) {
-    return la && la->agent && rosie_agent_start(la->agent, goal, 14u);
+    if (!la || !la->agent) return false;
+    pthread_mutex_lock(&la->cfg_mu);
+    bool enabled = la->cfg.agent_enabled;
+    int max_s = la->cfg.agent_max_steps;
+    pthread_mutex_unlock(&la->cfg_mu);
+    if (!enabled) return false;
+    uint32_t cap = (max_s >= 4 && max_s <= ROSIE_AGENT_MAX_STEPS) ? (uint32_t)max_s : 14u;
+    return rosie_agent_start(la->agent, goal, cap);
 }
 
 void rosie_linux_agent_stop(RosieLinuxAgent *la) {

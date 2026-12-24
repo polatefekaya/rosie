@@ -806,6 +806,48 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
         }
     }
 
+    if (rosie_str_eq(section, "agent")) {
+        if (rosie_str_eq(key, "enabled")) {
+            cfg->agent_enabled = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "max_steps")) {
+            cfg->agent_max_steps = ROSIE_CLAMP((int)strtol(val, NULL, 10), 4, 24);
+        } else if (rosie_str_eq(key, "ocr_enabled")) {
+            cfg->agent_ocr_enabled = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_specialist")) {
+            cfg->agent_vision_specialist = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "uijit_enabled")) {
+            cfg->agent_uijit_enabled = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "watch_notify")) {
+            cfg->agent_watch_notify = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "safety_tier")) {
+            char *s = unquote_string(val);
+            if (s && *s) { free(cfg->agent_safety_tier); cfg->agent_safety_tier = s; }
+            else free(s);
+        }
+    }
+
+    if (rosie_str_eq(section, "tts")) {
+        if (rosie_str_eq(key, "enabled")) {
+            cfg->tts_enabled = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "voice")) {
+            char *s = unquote_string(val);
+            if (s && *s) { free(cfg->tts_voice); cfg->tts_voice = s; }
+            else free(s);
+        } else if (rosie_str_eq(key, "speed")) {
+            cfg->tts_speed = ROSIE_CLAMP(rosie_parse_double_c(val), 0.75, 1.50);
+        } else if (rosie_str_eq(key, "volume")) {
+            cfg->tts_volume = ROSIE_CLAMP(rosie_parse_double_c(val), 0.10, 1.00);
+        } else if (rosie_str_eq(key, "steps")) {
+            cfg->tts_steps = ROSIE_CLAMP((int)strtol(val, NULL, 10), 2, 10);
+        } else if (rosie_str_eq(key, "speak_ask")) {
+            cfg->tts_speak_ask = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "speak_notify")) {
+            cfg->tts_speak_notify = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "auto_listen")) {
+            cfg->tts_auto_listen = rosie_str_ieq(val, "true");
+        }
+    }
+
     if (rosie_str_eq(section, "debug")) {
         if (rosie_str_eq(key, "mascot_hud")) {
             char *s = unquote_string(val);
@@ -849,6 +891,8 @@ void rosie_config_clear(RosieConfig *cfg) {
     free(cfg->remote_cert_pin);    cfg->remote_cert_pin = NULL;
     free(cfg->meeting_template);   cfg->meeting_template = NULL;
     free(cfg->meeting_export_dir); cfg->meeting_export_dir = NULL;
+    free(cfg->agent_safety_tier);  cfg->agent_safety_tier = NULL;
+    free(cfg->tts_voice);          cfg->tts_voice = NULL;
     rosie_map_clear(&cfg->meeting_templates);
     for (int i = 0; i < ROSIE_SC_COUNT; i++) {
         free(cfg->shortcuts[i]);
@@ -971,6 +1015,21 @@ void rosie_config_load(
         .meeting_subtitles           = ROSIE_SUB_OFF,
         .meeting_diarize             = true,
         .meeting_export_dir          = NULL,
+        .agent_enabled               = true,
+        .agent_max_steps             = 14,
+        .agent_ocr_enabled           = true,
+        .agent_vision_specialist     = true,
+        .agent_uijit_enabled         = true,
+        .agent_watch_notify          = true,
+        .agent_safety_tier           = rosie_strdup("balanced"),
+        .tts_enabled                 = true,
+        .tts_voice                   = rosie_strdup("F1"),
+        .tts_speed                   = 1.08,
+        .tts_volume                  = 0.85,
+        .tts_steps                   = 5,
+        .tts_speak_ask               = true,
+        .tts_speak_notify            = true,
+        .tts_auto_listen             = true,
     };
     rosie_map_init(&cfg->named_themes, named_theme_free);
     rosie_map_init(&cfg->lang_themes, free);

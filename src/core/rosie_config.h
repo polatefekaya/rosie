@@ -242,6 +242,25 @@ typedef struct {
     /* Customizable global keyboard shortcuts ([shortcuts] in config.toml, live-synced to compositor). */
     char                   *shortcuts[ROSIE_SC_COUNT]; /* "" = unbound, else e.g. "Ctrl+Alt+M" */
 
+    /* Hybrid Desktop Agent settings ([agent] in config.toml — Milestone 13). */
+    bool                    agent_enabled;           /* enable hybrid OS agent via voice/CLI (default true) */
+    int                     agent_max_steps;         /* max steps per mission (4..24, default 14) */
+    bool                    agent_ocr_enabled;       /* pure-C17 PP-OCRv4 ONNX text grounding (0 MB VRAM, default true) */
+    bool                    agent_vision_specialist; /* on-demand 8B UI-Venus-1.5 specialist escalation (default true) */
+    bool                    agent_uijit_enabled;     /* persistent UI-JIT SLAM workflow learning (default true) */
+    bool                    agent_watch_notify;      /* OS/HUD notifications on settled WATCH deltas (default true) */
+    char                   *agent_safety_tier;       /* "strict" | "balanced" (default) | "auto" */
+
+    /* Local Neural Text-to-Speech & Conversational Loop ([tts] in config.toml — Milestone 14). */
+    bool                    tts_enabled;             /* local Supertonic-3 ONNX TTS (0 MB VRAM, default true) */
+    char                   *tts_voice;               /* "F1" (default) | "F2" | "F3" | "M1" | "M2" */
+    double                  tts_speed;               /* natural speaking rate [0.75..1.50] (default 1.08) */
+    double                  tts_volume;              /* playback volume [0.10..1.00] (default 0.85) */
+    int                     tts_steps;               /* Supertonic flow-matching steps [2..10] (default 5) */
+    bool                    tts_speak_ask;           /* speak ASK questions & Tier-2 confirms aloud (default true) */
+    bool                    tts_speak_notify;        /* speak NOTIFY progress & DONE summaries aloud (default true) */
+    bool                    tts_auto_listen;         /* hands-free: auto-open mic right after Rosie asks a question */
+
     /* Undocumented developer-only debug flags ([debug] in config.toml, hidden in UI). */
     RosieMascotHudMode   debug_mascot_hud;
     RosieMascotColorMode debug_mascot_color;
