@@ -2578,6 +2578,30 @@ static bool test_core_milestone13_visual_grounding(void) {
     RosieGroundResult r_abs = rosie_cu_ground_run(&vbe, &m4, fake_screen, W, H, &sc, "Click nonexistent unicorn");
     ASSERT_TRUE(!r_abs.ok && r_abs.target_absent && r_abs.mode == ROSIE_GROUND_MODE_ABSENT_REFUSED);
 
+    /* Case E: Quoted integer JSON IDs (`"anchor": "1"`, `"som": "2"`, `"bbox_2d"`) + 3-Scale Consensus */
+    RosieGroundParsed gp2;
+    ASSERT_TRUE(rosie_cu_ground_parse_response("{\"anchor\": \"1\", \"dir\": \"left\"}", &gp2));
+    ASSERT_TRUE(gp2.kind == ROSIE_GROUND_ANCHOR && gp2.som_id == 1u && gp2.anchor_dir == ROSIE_DIR_LEFT);
+    ASSERT_TRUE(rosie_cu_ground_parse_response("{\"som\": \"2\"}", &gp2));
+    ASSERT_TRUE(gp2.kind == ROSIE_GROUND_SOM && gp2.som_id == 2u);
+    ASSERT_TRUE(rosie_cu_ground_parse_response("{\"bbox_2d\": [100, 200, 300, 400]}", &gp2));
+    ASSERT_TRUE(gp2.kind == ROSIE_GROUND_BOX2D);
+
+    /* 3-Scale Consensus: Global + View-1 agree -> rescues drifting View-2! */
+    float fx = 0.0f, fy = 0.0f;
+    bool sdiv = false;
+    ASSERT_TRUE(rosie_cu_ground_fuse_3scale(500.0f, 500.0f, true, 506.0f, 504.0f, 640.0f, 640.0f, true, &fx, &fy, &sdiv));
+    ASSERT_TRUE(!sdiv && fabsf(fx - 506.0f) < 0.1f && fabsf(fy - 504.0f) < 0.1f);
+    /* 3-Scale Consensus: all views diverge sharply -> flags severe divergence for backtracking */
+    ASSERT_TRUE(!rosie_cu_ground_fuse_3scale(100.0f, 100.0f, true, 300.0f, 300.0f, 500.0f, 500.0f, true, &fx, &fy, &sdiv));
+    ASSERT_TRUE(sdiv);
+
+    /* Context-Preserving ROI frame draws border without touching interior pixels */
+    uint8_t mini[16 * 16 * 3];
+    memset(mini, 10, sizeof(mini));
+    rosie_cu_rgb_draw_roi_frame(mini, 16, 16, (RosieCuRect){ 4, 4, 8, 8 }, 0, 240, 255, 1);
+    ASSERT_TRUE(mini[(4 * 16 + 4) * 3 + 2] == 255u && mini[(8 * 16 + 8) * 3 + 2] == 10u);
+
     free(fake_screen);
     return true;
 }

@@ -32,6 +32,15 @@ static const char *const k_sys_zoom =
     "1. {\"box_2d\": [ymin, xmin, ymax, xmax]} - exact 0-1000 bounding box of the target inside THIS zoomed crop.\n"
     "2. {\"absent\": true} - ONLY if the requested target is completely absent from this zoomed crop.";
 
+static const char *const k_sys_zoom_ctx =
+    "You are Rosie's Context-Preserving 1:1 Microscope.\n"
+    "Image 1 is the full desktop with a cyan box marking the zoomed region.\n"
+    "Image 2 is the 1:1 zoomed view of ONLY the cyan box.\n"
+    "Use Image 1 for global context (headers, corners, surrounding panels) and locate the exact target INSIDE Image 2.\n"
+    "Reply ONLY with ONE JSON object in 0-1000 coordinates of Image 2:\n"
+    "1. {\"box_2d\": [ymin, xmin, ymax, xmax]} - exact bounding box of the target inside Image 2.\n"
+    "2. {\"absent\": true} - ONLY if the target is clearly NOT inside Image 2.";
+
 bool rosie_cu_rgb_resize_bilinear(const uint8_t *src_rgb, int32_t sw, int32_t sh,
                                   uint8_t *dst_rgb, int32_t dw, int32_t dh) {
     if (!src_rgb || !dst_rgb || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return false;
@@ -187,6 +196,81 @@ void rosie_cu_rgb_dim_rect(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect rect)
             }
         }
     }
+}
+
+void rosie_cu_rgb_draw_roi_frame(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect rect,
+                                 uint8_t r, uint8_t g, uint8_t b, int32_t thickness) {
+    if (!rgb || w <= 0 || h <= 0 || rect.w <= 0 || rect.h <= 0) return;
+    if (thickness < 1) thickness = 1;
+    int32_t x0 = rect.x < 0 ? 0 : rect.x;
+    int32_t y0 = rect.y < 0 ? 0 : rect.y;
+    int32_t x1 = (rect.x + rect.w > w) ? w : (rect.x + rect.w);
+    int32_t y1 = (rect.y + rect.h > h) ? h : (rect.y + rect.h);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    for (int32_t y = y0; y < y1; y++) {
+        bool on_h_edge = (y - y0 < thickness) || (y1 - 1 - y < thickness);
+        uint8_t *row = rgb + (size_t)y * (size_t)w * 3u;
+        for (int32_t x = x0; x < x1; x++) {
+            bool on_v_edge = (x - x0 < thickness) || (x1 - 1 - x < thickness);
+            if (on_h_edge || on_v_edge) {
+                row[x * 3 + 0] = r;
+                row[x * 3 + 1] = g;
+                row[x * 3 + 2] = b;
+            }
+        }
+    }
+}
+
+bool rosie_cu_ground_fuse_3scale(float p0x, float p0y, bool has_p0,
+                                 float p1x, float p1y,
+                                 float p2x, float p2y, bool has_p2,
+                                 float *out_x, float *out_y,
+                                 bool *severe_div_out) {
+    if (severe_div_out) *severe_div_out = false;
+    if (!out_x || !out_y) return false;
+    if (!has_p2) {
+        *out_x = p1x;
+        *out_y = p1y;
+        return true;
+    }
+
+    float d12 = hypotf(p2x - p1x, p2y - p1y);
+    if (d12 <= 28.0f) {
+        /* Sub-patch Parallax Consensus midpoint cancels ViT patch jitter */
+        *out_x = (p1x + p2x) * 0.5f;
+        *out_y = (p1y + p2y) * 0.5f;
+        return true;
+    }
+
+    if (has_p0) {
+        float d01 = hypotf(p1x - p0x, p1y - p0y);
+        float d02 = hypotf(p2x - p0x, p2y - p0y);
+        /* If Global + Context-Preserving View-1 agree while tight View-2 drifted -> trust View-1 */
+        if (d01 <= 36.0f && d12 > 36.0f) {
+            *out_x = p1x;
+            *out_y = p1y;
+            return true;
+        }
+        /* If Global + View-2 agree while View-1 drifted -> trust View-2 */
+        if (d02 <= 36.0f && d12 > 36.0f) {
+            *out_x = p2x;
+            *out_y = p2y;
+            return true;
+        }
+        /* Severe divergence across ALL views -> likely hallucination -> backtrack */
+        if (d12 > 110.0f && d01 > 80.0f) {
+            if (severe_div_out) *severe_div_out = true;
+            return false;
+        }
+    } else if (d12 > 110.0f) {
+        if (severe_div_out) *severe_div_out = true;
+        return false;
+    }
+
+    *out_x = p2x;
+    *out_y = p2y;
+    return true;
 }
 
 RosieCuRect rosie_cu_ground_clamp_square(int32_t W, int32_t H, float cx, float cy, int32_t side) {
@@ -540,7 +624,7 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
             }
         }
 
-        /* Final 1:1 Native-Resolution Square Microscope Zoom */
+        /* Final 1:1 Native-Resolution Square Microscope Zoom (Context-Preserving when ask_vision_pair is set!) */
         int32_t fine_side = is_anchor ? 460 : ((max_wh <= 2100) ? 520 : 560);
         RosieCuRect frect = rosie_cu_ground_clamp_square(W, H, cx, cy, fine_side);
         uint8_t *fc = (uint8_t *)malloc((size_t)frect.w * (size_t)frect.h * 3u);
@@ -549,9 +633,31 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
         if (fc && fd && rosie_cu_rgb_crop(screen_rgb, W, H, frect, fc)) {
             rosie_cu_rgb_resize_bilinear(fc, frect.w, frect.h, fd, 768, 768);
             char u2[512];
-            snprintf(u2, sizeof(u2), "INSTRUCTION: %s\nLocate target in this 1:1 crop or reply {\"absent\": true}. JSON only.", instruction);
             char r2[256] = "";
-            bool ok2 = vision->ask_vision(vision_ctx, fd, 768, 768, k_sys_zoom, u2, 48, r2, sizeof(r2));
+            bool ok2 = false;
+            if (vision->ask_vision_pair) {
+                int32_t gw = 640;
+                int32_t gh = (int32_t)((int64_t)H * 640 / (W > 0 ? W : 1));
+                if (gh < 64) gh = 64;
+                if (gh > 640) { gh = 640; gw = (int32_t)((int64_t)W * 640 / (H > 0 ? H : 1)); }
+                uint8_t *gmap = (uint8_t *)malloc((size_t)gw * (size_t)gh * 3u);
+                if (gmap && rosie_cu_rgb_resize_bilinear(screen_rgb, W, H, gmap, gw, gh)) {
+                    RosieCuRect groi = {
+                        (int32_t)((int64_t)frect.x * gw / W),
+                        (int32_t)((int64_t)frect.y * gh / H),
+                        (int32_t)((int64_t)frect.w * gw / W),
+                        (int32_t)((int64_t)frect.h * gh / H),
+                    };
+                    rosie_cu_rgb_draw_roi_frame(gmap, gw, gh, groi, 0u, 240u, 255u, 3);
+                    snprintf(u2, sizeof(u2), "INSTRUCTION: %s\nReply JSON in 0-1000 coordinates of Image 2 only.", instruction);
+                    ok2 = vision->ask_vision_pair(vision_ctx, gmap, gw, gh, fd, 768, 768, k_sys_zoom_ctx, u2, 48, r2, sizeof(r2));
+                }
+                free(gmap);
+            }
+            if (!ok2) {
+                snprintf(u2, sizeof(u2), "INSTRUCTION: %s\nLocate target in this 1:1 crop or reply {\"absent\": true}. JSON only.", instruction);
+                ok2 = vision->ask_vision(vision_ctx, fd, 768, 768, k_sys_zoom, u2, 48, r2, sizeof(r2));
+            }
             res.vision_calls++;
             RosieGroundParsed p2;
             if (ok2 && rosie_cu_ground_parse_response(r2, &p2)) {
@@ -561,40 +667,33 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
                     float px1 = (float)frect.x + ((p2.x1 + p2.x2) * 0.5f) * (float)frect.w / 1000.0f;
                     float py1 = (float)frect.y + ((p2.y1 + p2.y2) * 0.5f) * (float)frect.h / 1000.0f;
 
-                    /* Parallax Consensus: 2nd tighter/shifted 1:1 view cancels ViT patch jitter
-                     * & detects hallucinations when shifted views diverge (>110px) or reject `absent`! */
+                    /* Parallax Consensus View-2 + 3-Scale Geometric Consensus (Global + View-1 + View-2) */
                     int32_t p_side = (int32_t)((float)frect.w * 0.62f);
                     if (p_side < 240) p_side = 240;
                     RosieCuRect qrect = rosie_cu_ground_clamp_square(W, H, px1 + 18.0f, py1 - 14.0f, p_side);
                     uint8_t *qc = (uint8_t *)malloc((size_t)qrect.w * (size_t)qrect.h * 3u);
                     uint8_t *qd = (uint8_t *)malloc(768u * 768u * 3u);
-                    float fx = px1, fy = py1;
-                    bool plx_backtrack = false;
+                    float px2 = px1, py2 = py1;
+                    bool has_p2 = false;
                     if (qc && qd && rosie_cu_rgb_crop(screen_rgb, W, H, qrect, qc)) {
                         rosie_cu_rgb_resize_bilinear(qc, qrect.w, qrect.h, qd, 768, 768);
                         char rq[256] = "";
+                        snprintf(u2, sizeof(u2), "INSTRUCTION: %s\nLocate target in this 1:1 crop or reply {\"absent\": true}. JSON only.", instruction);
                         bool okq = vision->ask_vision(vision_ctx, qd, 768, 768, k_sys_zoom, u2, 48, rq, sizeof(rq));
                         res.vision_calls++;
                         RosieGroundParsed pq;
-                        if (okq && rosie_cu_ground_parse_response(rq, &pq)) {
-                            if (pq.kind == ROSIE_GROUND_BOX2D) {
-                                float px2 = (float)qrect.x + ((pq.x1 + pq.x2) * 0.5f) * (float)qrect.w / 1000.0f;
-                                float py2 = (float)qrect.y + ((pq.y1 + pq.y2) * 0.5f) * (float)qrect.h / 1000.0f;
-                                float div = hypotf(px2 - px1, py2 - py1);
-                                if (div <= 28.0f) {
-                                    fx = (px1 + px2) * 0.5f;
-                                    fy = (py1 + py2) * 0.5f;
-                                } else if (div > 110.0f && attempt == 0) {
-                                    plx_backtrack = true;
-                                } else {
-                                    fx = px2;
-                                    fy = py2;
-                                }
-                            }
+                        if (okq && rosie_cu_ground_parse_response(rq, &pq) && pq.kind == ROSIE_GROUND_BOX2D) {
+                            px2 = (float)qrect.x + ((pq.x1 + pq.x2) * 0.5f) * (float)qrect.w / 1000.0f;
+                            py2 = (float)qrect.y + ((pq.y1 + pq.y2) * 0.5f) * (float)qrect.h / 1000.0f;
+                            has_p2 = true;
                         }
                     }
                     free(qc); free(qd);
-                    if (plx_backtrack) {
+                    float fx = px1, fy = py1;
+                    bool severe_div = false;
+                    bool fused_ok = rosie_cu_ground_fuse_3scale(cx, cy, has_p1, px1, py1, px2, py2, has_p2,
+                                                                &fx, &fy, &severe_div);
+                    if (!fused_ok && severe_div && attempt == 0) {
                         z_abs = true;
                     } else {
                         res.ok = true;

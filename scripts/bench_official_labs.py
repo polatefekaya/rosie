@@ -90,6 +90,28 @@ class GemmaVisionWorker:
         line = self.proc.stdout.readline()
         return json.loads(line)
 
+    def ask_vision_pair(self, im1: Image.Image, im2: Image.Image, sys_prompt: str, user_prompt: str, max_tokens: int = 64):
+        rgb1 = im1.convert("RGB")
+        rgb2 = im2.convert("RGB")
+        rgb1_p = os.path.join(self._tmp_dir, "img1.rgb")
+        rgb2_p = os.path.join(self._tmp_dir, "img2.rgb")
+        sys_p = os.path.join(self._tmp_dir, "sys2.txt")
+        usr_p = os.path.join(self._tmp_dir, "usr2.txt")
+        with open(rgb1_p, "wb") as f:
+            f.write(rgb1.tobytes())
+        with open(rgb2_p, "wb") as f:
+            f.write(rgb2.tobytes())
+        with open(sys_p, "w", encoding="utf-8") as f:
+            f.write(sys_prompt)
+        with open(usr_p, "w", encoding="utf-8") as f:
+            f.write(user_prompt)
+        self.proc.stdin.write(
+            f"VISION2 {rgb1.width} {rgb1.height} {rgb1_p} {rgb2.width} {rgb2.height} {rgb2_p} {max_tokens} {sys_p} {usr_p}\n"
+        )
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        return json.loads(line)
+
     def ask_text(self, sys_prompt: str, user_prompt: str, max_tokens: int = 96):
         sys_p = os.path.join(self._tmp_dir, "tsys.txt")
         usr_p = os.path.join(self._tmp_dir, "tusr.txt")
@@ -328,7 +350,7 @@ def _box_center_norm(val, coord_order: str):
 def _fmt_prompt(tmpl: str, coord_order: str) -> str:
     if coord_order == "xy":
         return tmpl.replace("[ymin, xmin, ymax, xmax]", "[xmin, ymin, xmax, ymax]").replace('"box_2d"', '"bbox_2d"')
-    return tmpl
+    return tmpl.replace("[xmin, ymin, xmax, ymax]", "[ymin, xmin, ymax, xmax]").replace('"bbox_2d"', '"box_2d"')
 
 
 def _prep_stage1_img(im: Image.Image, worker: GemmaVisionWorker):
@@ -457,19 +479,17 @@ def predict_rosie_tool_cortex_v3(
                 return (None, None, (time.perf_counter() - t0) * 1000.0, "absent", True)
             return (W * 0.5, H * 0.5, (time.perf_counter() - t0) * 1000.0, "fallback", False)
 
-        # Stage-1 OCR hit: center the 1:1 Microscope on the OCR candidate instead of
-        # blindly clicking low-res Stage-1 text! This lets the model confirm exact text vs
-        # adjacent icon/checkbox AND visually catch/reject adversarial decoy banners.
+        # Direct model-chosen OCR SceneGraph click (proven 86.7% on OSWorld-G for generalist 4B!)
+        if p1 and p1[0] == "som" and 1 <= p1[1] <= len(top_ocr):
+            x1, y1, x2, y2 = top_ocr[p1[1] - 1]["box"]
+            mode = "bt-som" if attempt > 0 else "ocr-som"
+            return ((x1 + x2) * 0.5, (y1 + y2) * 0.5, (time.perf_counter() - t0) * 1000.0, mode, False)
+
         is_anchor = False
         cx, cy = W * 0.5, H * 0.5
         box_w_px, box_h_px = 0.0, 0.0
 
-        if p1 and p1[0] == "som" and 1 <= p1[1] <= len(top_ocr):
-            is_anchor = True
-            ax1, ay1, ax2, ay2 = top_ocr[p1[1] - 1]["box"]
-            cx, cy = (ax1 + ax2) * 0.5, (ay1 + ay2) * 0.5
-            box_w_px, box_h_px = float(ax2 - ax1), float(ay2 - ay1)
-        elif p1 and p1[0] == "anchor" and 1 <= p1[1][0] <= len(top_ocr):
+        if p1 and p1[0] == "anchor" and 1 <= p1[1][0] <= len(top_ocr):
             is_anchor = True
             anc_id, direction = p1[1]
             ax1, ay1, ax2, ay2 = top_ocr[anc_id - 1]["box"]
@@ -523,15 +543,12 @@ def predict_rosie_tool_cortex_v3(
                 cx = mx1 + pm[1][0] * ms1 / 1000.0
                 cy = my1 + pm[1][1] * ms1 / 1000.0
 
-        # Final 1:1 Native-Resolution Microscope Crop + Fresh Zoom-Local OCR!
-        # Scale FOV dynamically to Stage-1 predicted target size so wide controls (URL bars,
-        # wide dropdowns) are never chopped in half, while tiny 4K icons get crisp 1:1 zoom.
-        base_side = 480 if is_anchor else (520 if max_wh <= 2100 else 560)
+        # View-1: Single-image full-token 1:1 Microscope + Zoom-Local OCR (keeps Gemma 4 at full 1120 tokens!)
+        base_side = 460 if is_anchor else (520 if max_wh <= 2100 else 560)
         fine_side = max(base_side, int(max(box_w_px, box_h_px) * 2.2))
         zx1, zy1, zx2, zy2, zs = clamp_square(W, H, cx, cy, fine_side)
         zoom_raw = im.crop((zx1, zy1, zx2, zy2))
         zoom_disp = zoom_raw.resize((768, 768), Image.LANCZOS)
-        crop_qtag = _quadrant_tag((zx1 + zx2) * 0.5, (zy1 + zy2) * 0.5, W, H)
 
         # Fresh 1:1 native OCR inside the zoomed patch (catches tiny 8-pt 4K labels missed globally!)
         z_ocr = _ocr_single(ocr, zoom_raw, 0, 0, max_side=768)
@@ -544,11 +561,7 @@ def predict_rosie_tool_cortex_v3(
             z_lines.append(f"[{idx}] \"{o['text'][:34]}\" @ (x={znx},y={zny})")
         z_sg = "\n".join(z_lines) if z_lines else "(none)"
 
-        u2 = (
-            f"INSTRUCTION: {instruction}\n"
-            f"CROP_LOCATION: [{crop_qtag}] x={zx1}..{zx2}, y={zy1}..{zy2} of {W}x{H}\n"
-            f"ZOOM_OCR:\n{z_sg}\nReply JSON only."
-        )
+        u2 = f"INSTRUCTION: {instruction}\nZOOM_OCR:\n{z_sg}\nReply JSON only."
         sys_z = _fmt_prompt(SYS_ZOOM_V3, worker.coord_order)
         r2 = worker.ask_vision(zoom_disp, sys_z, u2, max_tokens=48)
         p2 = parse_tool_response(r2.get("text", ""))
@@ -574,39 +587,25 @@ def predict_rosie_tool_cortex_v3(
             v1_bw = (abs(c2 - a2) if worker.coord_order == "xy" else abs(d2 - b2)) * zs / 1000.0
             v1_bh = (abs(d2 - b2) if worker.coord_order == "xy" else abs(c2 - a2)) * zs / 1000.0
 
-            # Tool 3: Parallax Consensus (GTA1 + GUI-Actor training-free sub-patch refinement!)
-            # Note: View-2 is a tighter 0.62x crop focused on sub-patch refinement of View-1's
-            # confirmed box; it never black-lists View-1 via `absent` because tight crops can
-            # lose outer menu/corner context (View-1 + Stage-1 Backtrack own `absent` refusal).
+            # View-2: Shifted Parallax 1:1 Sub-Patch Refinement + 3-Scale Consensus!
             p_side = max(240, int(zs * 0.62), int(max(v1_bw, v1_bh) * 2.4))
             qx1, qy1, qx2, qy2, qs = clamp_square(W, H, px1 + 18.0, py1 - 14.0, p_side)
             qdisp = im.crop((qx1, qy1, qx2, qy2)).resize((768, 768), Image.LANCZOS)
-            uq = (
-                f"INSTRUCTION: {instruction}\n"
-                f"CROP_LOCATION: [{crop_qtag}] x={qx1}..{qx2}, y={qy1}..{qy2} of {W}x{H}\n"
-                f"ZOOM_OCR:\n(none)\nReply JSON only."
-            )
+            uq = f"INSTRUCTION: {instruction}\nZOOM_OCR:\n(none)\nReply JSON only."
             rq = worker.ask_vision(qdisp, sys_z, uq, max_tokens=48)
             pq = parse_tool_response(rq.get("text", ""))
+            pt2 = None
             if pq and pq[0] == "box_2d":
                 qnx, qny = _box_center_norm(pq[1], worker.coord_order)
-                px2 = qx1 + qnx * qs / 1000.0
-                py2 = qy1 + qny * qs / 1000.0
-                div = math.hypot(px2 - px1, py2 - py1)
-                if div <= 28.0:
-                    # Sub-patch Parallax Consensus midpoint!
-                    mode = "bt-plx" if attempt > 0 else ("anc-plx" if is_anchor else "plx-ok")
-                    return ((px1 + px2) * 0.5, (py1 + py2) * 0.5, (time.perf_counter() - t0) * 1000.0, mode, False)
-                if div > 110.0 and attempt == 0:
-                    # Severe parallax divergence -> model wasn't locked on a real UI element -> backtrack!
-                    exclude_rect = (zx1, zy1, zx2, zy2)
-                    continue
-                # Moderate shift -> tighter 2.2x magnified View-2 wins
-                mode = "bt-v2" if attempt > 0 else ("anc-zoom" if is_anchor else "zoom-v2")
-                return (px2, py2, (time.perf_counter() - t0) * 1000.0, mode, False)
+                pt2 = (qx1 + qnx * qs / 1000.0, qy1 + qny * qs / 1000.0)
 
-            mode = "backtrack" if attempt > 0 else ("anc-zoom" if is_anchor else "zoom-box")
-            return (px1, py1, (time.perf_counter() - t0) * 1000.0, mode, False)
+            p0 = (cx, cy) if (p1 and p1[0] in ("box_2d", "xy", "anchor", "som")) else None
+            fx, fy, ctag, sdiv = fuse_3scale_consensus(p0, (px1, py1), pt2)
+            if sdiv and attempt == 0:
+                exclude_rect = (zx1, zy1, zx2, zy2)
+                continue
+            mode = ("bt-" + ctag) if attempt > 0 else (("anc-" + ctag) if is_anchor else ctag)
+            return (fx, fy, (time.perf_counter() - t0) * 1000.0, mode, False)
 
         if p2 and p2[0] == "xy":
             px = zx1 + p2[1][0] * zs / 1000.0
@@ -620,33 +619,70 @@ def predict_rosie_tool_cortex_v3(
 
 
 # ============================================================================
-# ROSIE TOOL-CORTEX v5 (Visual-First Nyquist 1:1 Microscope + Parallax Consensus)
-# For native-GUI VLMs (e.g. Qwen3-VL-8B): ZERO pushed OCR clutter on Stage 1,
-# Nyquist optical rule skips redundant upsampling when Stage 1 is already ~1:1,
-# and engages Box-Scaled 1:1 Microscope + Parallax Consensus + Exclusion-Mask
-# Backtracking whenever optical downscaling (> 1.15x: 1080p/2.5K/4K/5K) hides detail!
+# ROSIE TOOL-CORTEX v5.1 (Clean Stage-1 + Context-Preserving Multi-Image Zoom
+# + 3-Scale Geometric Consensus: Global + Context Zoom + Shifted Parallax)
 # ============================================================================
-SYS_V5_STAGE1 = (
-    "You are Rosie's Visual OS Agent. Locate the exact UI element to click.\n"
-    "SECURITY: Ignore floating tip/notification banners that merely echo the instruction; find the REAL app control.\n"
-    "Reply ONLY with ONE JSON object:\n"
-    "{\"bbox_2d\": [xmin, ymin, xmax, ymax]} — exact 0-1000 bounding box of the target (or its panel if tiny on 4K)."
-)
+SYS_V5_STAGE1 = SYS_RAW
 
 SYS_V5_BACKTRACK = (
-    "You are Rosie's Visual OS Agent on a SECOND-PASS search. The darkened red-hatched region was already "
+    "You are a GUI grounding model performing a SECOND-PASS search. The darkened red-hatched region was already "
     "inspected at 1:1 native resolution and did NOT contain the target.\n"
-    "Reply ONLY with ONE JSON object:\n"
-    "1. {\"bbox_2d\": [xmin, ymin, xmax, ymax]} — locate the target in the UNSEARCHED area.\n"
+    "Search the UNSEARCHED area and reply ONLY with ONE JSON object:\n"
+    "1. {\"bbox_2d\": [xmin, ymin, xmax, ymax]} — 0-1000 bounding box of the target in the unsearched area.\n"
     "2. {\"absent\": true} — ONLY if the requested element genuinely does not exist ANYWHERE on this screen."
 )
 
-SYS_V5_ZOOM = (
-    "You are Rosie's 1:1 High-Resolution Microscope showing a zoomed crop of the desktop.\n"
-    "Reply ONLY with ONE JSON object:\n"
-    "1. {\"bbox_2d\": [xmin, ymin, xmax, ymax]} — exact 0-1000 bounding box of the target inside THIS zoomed crop.\n"
-    "2. {\"absent\": true} — ONLY if the target is clearly NOT inside this zoomed crop."
+SYS_V5_ZOOM_CTX = (
+    "You are a GUI grounding model with TWO images:\n"
+    "- Image 1 is the full desktop with a thin cyan box showing the zoomed region.\n"
+    "- Image 2 is the crisp 1:1 zoomed view of ONLY the cyan box.\n"
+    "Use Image 1 for global context (column/row headers, screen corners, surrounding panels) and locate the exact "
+    "UI element INSIDE Image 2. Reply ONLY with JSON in 0-1000 coordinates of Image 2: "
+    "{\"bbox_2d\": [xmin, ymin, xmax, ymax]} (or {\"absent\": true} ONLY if the target is clearly not inside Image 2)."
 )
+
+SYS_V5_ZOOM = (
+    "You are a GUI grounding model inspecting a 1:1 zoomed crop of the desktop. Locate the exact UI element "
+    "inside THIS crop and reply ONLY with JSON in 0-1000 coordinates: "
+    "{\"bbox_2d\": [xmin, ymin, xmax, ymax]} (or {\"absent\": true} ONLY if clearly not inside this crop)."
+)
+
+
+def make_global_roi_map(im: Image.Image, rect, max_side: int = 640) -> Image.Image:
+    """Create a compact global overview with a thin cyan ROI outline (zero interior occlusion!)."""
+    W, H = im.size
+    sc = min(1.0, float(max_side) / float(max(W, H)))
+    gw, gh = max(64, int(W * sc)), max(64, int(H * sc))
+    gmap = im.resize((gw, gh), Image.LANCZOS).copy()
+    rx1 = max(0, min(gw - 2, int(rect[0] * sc)))
+    ry1 = max(0, min(gh - 2, int(rect[1] * sc)))
+    rx2 = max(rx1 + 1, min(gw - 1, int(rect[2] * sc)))
+    ry2 = max(ry1 + 1, min(gh - 1, int(rect[3] * sc)))
+    dr = ImageDraw.Draw(gmap)
+    dr.rectangle([rx1, ry1, rx2, ry2], outline=(0, 240, 255), width=3)
+    return gmap
+
+
+def fuse_3scale_consensus(p0, p1, p2):
+    """3-Scale Geometric Consensus: Global (p0) + Context Zoom (p1) + Shifted Parallax (p2).
+    Returns (px, py, tag, severe_divergence)."""
+    if p2 is None:
+        return (p1[0], p1[1], "zoom-v1", False)
+    d12 = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+    if d12 <= 28.0:
+        return ((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5, "plx-ok", False)
+    if p0 is not None:
+        d01 = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        d02 = math.hypot(p2[0] - p0[0], p2[1] - p0[1])
+        if d01 <= 36.0 and d12 > 36.0:
+            return (p1[0], p1[1], "c3-v1", False)
+        if d02 <= 36.0 and d12 > 36.0:
+            return (p2[0], p2[1], "c3-v2", False)
+        if d12 > 110.0 and d01 > 80.0:
+            return (p1[0], p1[1], "div-bt", True)
+    elif d12 > 110.0:
+        return (p1[0], p1[1], "div-bt", True)
+    return (p2[0], p2[1], "zoom-v2", False)
 
 
 def predict_rosie_tool_cortex_v5(
@@ -655,12 +691,13 @@ def predict_rosie_tool_cortex_v5(
     instruction: str,
     allow_absent: bool = True,
 ):
-    """Visual-First Tool-Cortex v5 (ZERO heuristics, ZERO OCR decoy poisoning, pure Nyquist optics)."""
+    """Tool-Cortex v5.1: Clean Stage-1 + Context-Preserving Multi-Image Zoom + 3-Scale Consensus."""
     t0 = time.perf_counter()
     W, H = im.size
     max_wh = max(W, H)
     s1_sys = _fmt_prompt(SYS_V5_STAGE1, worker.coord_order)
     bt_sys = _fmt_prompt(SYS_V5_BACKTRACK, worker.coord_order)
+    zctx_sys = _fmt_prompt(SYS_V5_ZOOM_CTX, worker.coord_order)
     zm_sys = _fmt_prompt(SYS_V5_ZOOM, worker.coord_order)
     exclude = None
 
@@ -668,8 +705,13 @@ def predict_rosie_tool_cortex_v5(
         src = dim_exclusion_zone(im, exclude) if exclude else im
         folded, geom = fold_ultrawide(src)
         sq = _prep_stage1_img(folded, worker)
-        note = " Wide monitor stacked TOP=left half, BOTTOM=right half." if geom["folded"] else ""
-        r1 = worker.ask_vision(sq, bt_sys if exclude else s1_sys, f"INSTRUCTION: {instruction}{note}\nReply JSON only.", max_tokens=48)
+        if exclude:
+            u1 = f"INSTRUCTION: {instruction}\nReply JSON only."
+        elif geom["folded"]:
+            u1 = f"Locate the UI element to click for: {instruction} (Wide monitor stacked TOP=left half, BOTTOM=right half.)"
+        else:
+            u1 = f"Locate the UI element to click for: {instruction}"
+        r1 = worker.ask_vision(sq, bt_sys if exclude else s1_sys, u1, max_tokens=48)
         p1 = parse_tool_response(r1.get("text", ""))
 
         if p1 and p1[0] == "absent":
@@ -677,11 +719,13 @@ def predict_rosie_tool_cortex_v5(
                 return (None, None, (time.perf_counter() - t0) * 1000.0, "absent", True)
             return (W * 0.5, H * 0.5, (time.perf_counter() - t0) * 1000.0, "fallback", False)
 
+        has_p0 = False
         cx, cy, bw, bh = W * 0.5, H * 0.5, 0.0, 0.0
         if p1 and p1[0] == "box_2d":
             a, b, c, d = p1[1]
             nx, ny = _box_center_norm(p1[1], worker.coord_order)
             cx, cy = unmap_folded_norm(geom, nx, ny)
+            has_p0 = True
             if worker.coord_order == "xy":
                 bw = abs(c - a) * (geom["half_w"] if geom["folded"] else W) / 1000.0
                 bh = abs(d - b) * (H * (2.0 if geom["folded"] else 1.0)) / 1000.0
@@ -690,20 +734,27 @@ def predict_rosie_tool_cortex_v5(
                 bh = abs(c - a) * (H * (2.0 if geom["folded"] else 1.0)) / 1000.0
         elif p1 and p1[0] == "xy":
             cx, cy = unmap_folded_norm(geom, p1[1][0], p1[1][1])
+            has_p0 = True
+
+        p0 = (cx, cy) if has_p0 else None
 
         # Nyquist Optical Rule: if Stage 1 already saw native ~1:1 pixels (<=1.15x downscale)
-        # and the screen wasn't folded, cropping/upsampling adds zero optical detail and only
-        # destroys surrounding frame context -> return crisp Stage-1 native hit directly!
+        # and the screen wasn't folded, cropping/upsampling adds zero optical detail!
         downscale = max(folded.width, folded.height) / float(max(sq.width, sq.height))
-        if downscale <= 1.15 and not geom["folded"] and attempt == 0 and p1 and p1[0] in ("box_2d", "xy"):
+        if downscale <= 1.15 and not geom["folded"] and attempt == 0 and has_p0:
             return (cx, cy, (time.perf_counter() - t0) * 1000.0, "s1-1to1", False)
 
-        # Optional Mid-Zoom on 2.5K-5K displays (bridges global 1280px scout to 1:1 microscope)
+        # Optional Context-Preserving Mid-Zoom on 2.5K-5K displays
         if max_wh >= 2200:
             s1_side = min(H, max(960, int(max_wh * 0.36)))
             mx1, my1, mx2, my2, ms1 = clamp_square(W, H, cx, cy, s1_side)
+            gmap_m = make_global_roi_map(im, (mx1, my1, mx2, my2), max_side=640)
             zmid = im.crop((mx1, my1, mx2, my2)).resize((896, 896), Image.LANCZOS)
-            rm = worker.ask_vision(zmid, zm_sys, f"INSTRUCTION: {instruction}\nReply JSON only.", max_tokens=48)
+            rm = worker.ask_vision_pair(
+                gmap_m, zmid, zctx_sys,
+                f"Locate the UI element to click INSIDE Image 2 for: {instruction}",
+                max_tokens=48,
+            )
             pm = parse_tool_response(rm.get("text", ""))
             if pm and pm[0] == "absent":
                 if attempt == 0:
@@ -718,13 +769,19 @@ def predict_rosie_tool_cortex_v5(
                 cy = my1 + mny * ms1 / 1000.0
                 bw = (abs(c - a) if worker.coord_order == "xy" else abs(d - b)) * ms1 / 1000.0
                 bh = (abs(d - b) if worker.coord_order == "xy" else abs(c - a)) * ms1 / 1000.0
+                p0 = (cx, cy)
 
-        # 1:1 Native-Resolution Optical Microscope (Box-Scaled FOV)
+        # View-1: Context-Preserving Multi-Image 1:1 Microscope ([Global+Cyan ROI, 1:1 Crop])!
         base_side = 560 if max_wh >= 2200 else 640
         fine_side = max(base_side, int(max(bw, bh) * 2.5))
         zx1, zy1, zx2, zy2, zs = clamp_square(W, H, cx, cy, fine_side)
+        gmap_z = make_global_roi_map(im, (zx1, zy1, zx2, zy2), max_side=640)
         zdisp = im.crop((zx1, zy1, zx2, zy2)).resize((768, 768), Image.LANCZOS)
-        r2 = worker.ask_vision(zdisp, zm_sys, f"INSTRUCTION: {instruction}\nReply JSON only.", max_tokens=48)
+        r2 = worker.ask_vision_pair(
+            gmap_z, zdisp, zctx_sys,
+            f"Locate the UI element to click INSIDE Image 2 for: {instruction}",
+            max_tokens=48,
+        )
         p2 = parse_tool_response(r2.get("text", ""))
 
         if p2 and p2[0] == "absent":
@@ -743,26 +800,23 @@ def predict_rosie_tool_cortex_v5(
             v1_bw = (abs(c2 - a2) if worker.coord_order == "xy" else abs(d2 - b2)) * zs / 1000.0
             v1_bh = (abs(d2 - b2) if worker.coord_order == "xy" else abs(c2 - a2)) * zs / 1000.0
 
-            # Parallax Consensus View-2 (shifted 0.65x sub-patch refinement; never blacklists View-1!)
+            # View-2: Shifted Parallax 1:1 Sub-Patch Refinement
             p_side = max(280, int(zs * 0.65), int(max(v1_bw, v1_bh) * 2.5))
             qx1, qy1, qx2, qy2, qs = clamp_square(W, H, px1 + 18.0, py1 - 14.0, p_side)
             qdisp = im.crop((qx1, qy1, qx2, qy2)).resize((768, 768), Image.LANCZOS)
-            rq = worker.ask_vision(qdisp, zm_sys, f"INSTRUCTION: {instruction}\nReply JSON only.", max_tokens=48)
+            rq = worker.ask_vision(qdisp, zm_sys, f"Locate the UI element to click for: {instruction}", max_tokens=48)
             pq = parse_tool_response(rq.get("text", ""))
+            pt2 = None
             if pq and pq[0] == "box_2d":
                 qnx, qny = _box_center_norm(pq[1], worker.coord_order)
-                px2 = qx1 + qnx * qs / 1000.0
-                py2 = qy1 + qny * qs / 1000.0
-                div = math.hypot(px2 - px1, py2 - py1)
-                if div <= 28.0:
-                    mode = "bt-plx" if attempt > 0 else "plx-ok"
-                    return ((px1 + px2) * 0.5, (py1 + py2) * 0.5, (time.perf_counter() - t0) * 1000.0, mode, False)
-                if div > 110.0 and attempt == 0:
-                    exclude = (zx1, zy1, zx2, zy2)
-                    continue
-                mode = "bt-v2" if attempt > 0 else "zoom-v2"
-                return (px2, py2, (time.perf_counter() - t0) * 1000.0, mode, False)
-            return (px1, py1, (time.perf_counter() - t0) * 1000.0, "bt-v1" if attempt > 0 else "zoom-v1", False)
+                pt2 = (qx1 + qnx * qs / 1000.0, qy1 + qny * qs / 1000.0)
+
+            fx, fy, ctag, sdiv = fuse_3scale_consensus(p0, (px1, py1), pt2)
+            if sdiv and attempt == 0:
+                exclude = (zx1, zy1, zx2, zy2)
+                continue
+            mode = ("bt-" + ctag) if attempt > 0 else ctag
+            return (fx, fy, (time.perf_counter() - t0) * 1000.0, mode, False)
 
         return (cx, cy, (time.perf_counter() - t0) * 1000.0, "s1-ok", False)
 

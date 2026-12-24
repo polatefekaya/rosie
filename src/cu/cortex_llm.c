@@ -58,6 +58,33 @@ static bool gemma_vision_ask(void *ctx,
 #endif
 }
 
+static bool gemma_vision_ask_pair(void *ctx,
+                                  const uint8_t *rgb1, int32_t w1, int32_t h1,
+                                  const uint8_t *rgb2, int32_t w2, int32_t h2,
+                                  const char *sys_prompt, const char *user_prompt,
+                                  int max_tokens,
+                                  char *out_buf, size_t out_cap) {
+    const RosieConfig *cfg = (const RosieConfig *)ctx;
+    if (!cfg || !rgb1 || !rgb2 || w1 <= 0 || h1 <= 0 || w2 <= 0 || h2 <= 0 || !sys_prompt || !out_buf || out_cap == 0u) {
+        return false;
+    }
+#ifdef ROSIE_HAS_MTMD
+    RosieScreenImage imgs[2] = {
+        { .rgb = (uint8_t *)(uintptr_t)rgb1, .width = w1, .height = h1 },
+        { .rgb = (uint8_t *)(uintptr_t)rgb2, .width = w2, .height = h2 },
+    };
+    char *resp = rosie_gemma_generate_vision_multi(cfg, sys_prompt, user_prompt ? user_prompt : "",
+                                                   imgs, 2u, 0.0f, max_tokens > 0 ? max_tokens : 56, NULL, NULL);
+    if (!resp) return false;
+    snprintf(out_buf, out_cap, "%s", resp);
+    free(resp);
+    return true;
+#else
+    (void)user_prompt; (void)max_tokens;
+    return false;
+#endif
+}
+
 static const RosieCortexBackend k_llm_cortex = {
     .name = "rosie-pluggable-llm-cortex",
     .decide_step = llm_cortex_decide,
@@ -66,6 +93,7 @@ static const RosieCortexBackend k_llm_cortex = {
 static const RosieCuVisionBackend k_gemma_vision = {
     .name = "rosie-gemma4-mtmd-vision",
     .ask_vision = gemma_vision_ask,
+    .ask_vision_pair = gemma_vision_ask_pair,
 };
 
 const RosieCortexBackend *rosie_cu_llm_cortex_backend(void) {

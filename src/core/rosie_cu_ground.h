@@ -96,6 +96,14 @@ typedef struct {
                        const char *sys_prompt, const char *user_prompt,
                        int max_tokens,
                        char *out_buf, size_t out_cap);
+    /* Optional 2-image call (Image 1 = global map with ROI outline, Image 2 = 1:1 zoom crop).
+     * Eliminates Keyhole Blindness when available; falls back to single-image `ask_vision` if NULL. */
+    bool (*ask_vision_pair)(void *ctx,
+                            const uint8_t *rgb1, int32_t w1, int32_t h1,
+                            const uint8_t *rgb2, int32_t w2, int32_t h2,
+                            const char *sys_prompt, const char *user_prompt,
+                            int max_tokens,
+                            char *out_buf, size_t out_cap);
 } RosieCuVisionBackend;
 
 bool rosie_cu_rgb_resize_bilinear(const uint8_t *src_rgb, int32_t sw, int32_t sh,
@@ -116,6 +124,19 @@ void rosie_cu_fold_unmap_norm(const RosieFoldGeom *geom, float nx, float ny,
 
 /* Tool 4 helper: Dim & hatch an already-searched exclusion zone on an RGB buffer. */
 void rosie_cu_rgb_dim_rect(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect rect);
+
+/* Context-Preserving Zoom helper: draw a thin ROI outline on a global overview RGB buffer. */
+void rosie_cu_rgb_draw_roi_frame(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect rect,
+                                 uint8_t r, uint8_t g, uint8_t b, int32_t thickness);
+
+/* 3-Scale Geometric Consensus: fuse Global (P0) + 1:1 Context Zoom (P1) + Shifted Parallax (P2).
+ * Returns true if a consensus point was selected; sets `*severe_div_out = true` when all views
+ * diverge sharply (indicating a hallucination / empty crop that should trigger backtracking). */
+bool rosie_cu_ground_fuse_3scale(float p0x, float p0y, bool has_p0,
+                                 float p1x, float p1y,
+                                 float p2x, float p2y, bool has_p2,
+                                 float *out_x, float *out_y,
+                                 bool *severe_div_out);
 
 RosieCuRect rosie_cu_ground_clamp_square(int32_t W, int32_t H, float cx, float cy, int32_t side);
 

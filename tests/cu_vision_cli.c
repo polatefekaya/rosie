@@ -118,6 +118,47 @@ int main(int argc, char **argv) {
 
             free(resp);
             free(rgb); free(sys_txt); free(usr_txt);
+        } else if (strncmp(line, "VISION2 ", 8) == 0) {
+            int w1 = 0, h1 = 0, w2 = 0, h2 = 0, max_tok = 64;
+            char rgb1_path[512] = "", rgb2_path[512] = "", sys_path[512] = "", usr_path[512] = "";
+            if (sscanf(line + 8, "%d %d %511s %d %d %511s %d %511s %511s",
+                       &w1, &h1, rgb1_path, &w2, &h2, rgb2_path, &max_tok, sys_path, usr_path) != 9) {
+                printf("{\"ok\":false,\"error\":\"bad-args\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            size_t need1 = (size_t)w1 * (size_t)h1 * 3u;
+            size_t need2 = (size_t)w2 * (size_t)h2 * 3u;
+            uint8_t *rgb1 = (uint8_t *)malloc(need1);
+            uint8_t *rgb2 = (uint8_t *)malloc(need2);
+            FILE *f1 = rgb1 ? fopen(rgb1_path, "rb") : NULL;
+            FILE *f2 = rgb2 ? fopen(rgb2_path, "rb") : NULL;
+            size_t g1 = f1 ? fread(rgb1, 1, need1, f1) : 0u;
+            size_t g2 = f2 ? fread(rgb2, 1, need2, f2) : 0u;
+            if (f1) fclose(f1);
+            if (f2) fclose(f2);
+            char *sys_txt = read_text_file(sys_path);
+            char *usr_txt = read_text_file(usr_path);
+            if (!rgb1 || !rgb2 || g1 != need1 || g2 != need2 || !sys_txt || !usr_txt) {
+                free(rgb1); free(rgb2); free(sys_txt); free(usr_txt);
+                printf("{\"ok\":false,\"error\":\"read-failed\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            RosieScreenImage imgs[2] = {
+                { .rgb = rgb1, .width = w1, .height = h1 },
+                { .rgb = rgb2, .width = w2, .height = h2 },
+            };
+            double enc_ms = 0.0, tot_ms = 0.0;
+            char *resp = rosie_gemma_generate_vision_multi(&cfg, sys_txt, usr_txt, imgs, 2u, 0.0f, max_tok, &enc_ms, &tot_ms);
+            RosieGemmaLastStats st;
+            rosie_gemma_get_last_stats(&st);
+            printf("{\"ok\":%s,\"encode_ms\":%.1f,\"total_ms\":%.1f,\"prompt_tokens\":%zu,\"text\":",
+                   resp ? "true" : "false", enc_ms, tot_ms, st.prompt_tokens);
+            print_json_escaped(resp ? resp : "");
+            printf("}\n");
+            fflush(stdout);
+            free(resp); free(rgb1); free(rgb2); free(sys_txt); free(usr_txt);
         } else if (strncmp(line, "TEXT ", 5) == 0) {
             int max_tok = 64;
             char sys_path[512] = "", usr_path[512] = "";

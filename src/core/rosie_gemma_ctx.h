@@ -89,10 +89,24 @@ char *rosie_gemma_generate_audio_vision(
     double                 *total_ms_out
 );
 
-/* Vision-only multimodal generation: sends a single RGB image + prompt through Gemma 4's
+/* Vision-only multimodal generation: sends one or more RGB images + prompt through the
  * resident libmtmd vision projector (0 extra VRAM when already loaded!).
+ * In multi-image mode (`n_imgs > 1`), place `<__media__>` markers in `user_prompt` where each
+ * image belongs (or omit markers to prepend all images before `user_prompt`).
  * Caller frees returned string with free(). Returns NULL if vision is unavailable or on error.
  */
+char *rosie_gemma_generate_vision_multi(
+    const RosieConfig      *cfg,
+    const char             *system_prompt,
+    const char             *user_prompt,
+    const RosieScreenImage *imgs,
+    size_t                  n_imgs,
+    float                   temperature,
+    int                     max_tokens,
+    double                 *encode_ms_out,
+    double                 *total_ms_out
+);
+
 char *rosie_gemma_generate_vision(
     const RosieConfig      *cfg,
     const char             *system_prompt,

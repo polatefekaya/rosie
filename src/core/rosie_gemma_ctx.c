@@ -1336,11 +1336,12 @@ char *rosie_gemma_generate_audio(
     );
 }
 
-char *rosie_gemma_generate_vision(
+char *rosie_gemma_generate_vision_multi(
     const RosieConfig      *cfg,
     const char             *system_prompt,
     const char             *user_prompt,
-    const RosieScreenImage *img,
+    const RosieScreenImage *imgs,
+    size_t                  n_imgs,
     float                   temperature,
     int                     max_tokens,
     double                 *encode_ms_out,
@@ -1349,11 +1350,14 @@ char *rosie_gemma_generate_vision(
     if (encode_ms_out) *encode_ms_out = 0.0;
     if (total_ms_out)  *total_ms_out  = 0.0;
 #ifndef ROSIE_HAS_MTMD
-    (void)cfg; (void)system_prompt; (void)user_prompt; (void)img;
+    (void)cfg; (void)system_prompt; (void)user_prompt; (void)imgs; (void)n_imgs;
     (void)temperature; (void)max_tokens;
     return NULL;
 #else
-    if (!cfg || !system_prompt || !img || !img->rgb || img->width <= 0 || img->height <= 0) return NULL;
+    if (!cfg || !system_prompt || !imgs || n_imgs == 0u || n_imgs > 4u) return NULL;
+    for (size_t i = 0; i < n_imgs; i++) {
+        if (!imgs[i].rgb || imgs[i].width <= 0 || imgs[i].height <= 0) return NULL;
+    }
 
     int64_t t_total0 = rosie_time_monotonic_us();
     ensure_ctx_lock();
@@ -1372,25 +1376,53 @@ char *rosie_gemma_generate_vision(
     const char *marker = mtmd_get_marker(g_mtmd);
     if (!marker || !*marker) marker = mtmd_default_marker();
 
-    /* Always start from a clean KV slate for full-frame vision calls (avoids SWA >512 artifacts) */
+    /* Always start from a clean KV slate for vision calls (avoids SWA >512 artifacts) */
     reset_prefix_cache_locked();
     llama_memory_clear(llama_get_memory(g_ctx), true);
 
-    char *user_body = (user_prompt && *user_prompt)
-        ? rosie_asprintf("%s\n%s", marker, user_prompt)
-        : rosie_strdup(marker);
-    char *mtmd_prompt = format_chat_prompt(g_model, cfg, system_prompt, user_body);
+    /* Count how many markers are already embedded in user_prompt (supports `<__media__>`). */
+    size_t found_markers = 0;
+    if (user_prompt && *user_prompt) {
+        const char *scan = user_prompt;
+        const size_t mlen = strlen(marker);
+        while ((scan = strstr(scan, marker)) != NULL) {
+            found_markers++;
+            scan += mlen;
+        }
+    }
+
+    char *user_body = NULL;
+    if (found_markers == n_imgs && user_prompt) {
+        user_body = rosie_strdup(user_prompt);
+    } else {
+        RosieStr sb;
+        rosie_str_init(&sb, 256u);
+        for (size_t i = 0; i < n_imgs; i++) {
+            rosie_str_append(&sb, marker);
+            rosie_str_append(&sb, "\n");
+        }
+        if (user_prompt && *user_prompt) rosie_str_append(&sb, user_prompt);
+        user_body = sb.data ? sb.data : rosie_strdup("");
+    }
+
+    char *mtmd_prompt = format_chat_prompt(g_model, cfg, system_prompt, user_body ? user_body : "");
     free(user_body);
     if (!mtmd_prompt) {
         rosie_mutex_unlock(&g_ctx_lock);
         return NULL;
     }
 
-    mtmd_bitmap *img_bmp = mtmd_bitmap_init((uint32_t)img->width, (uint32_t)img->height, img->rgb);
-    if (!img_bmp) {
-        free(mtmd_prompt);
-        rosie_mutex_unlock(&g_ctx_lock);
-        return NULL;
+    mtmd_bitmap *bmps_owned[4] = { NULL, NULL, NULL, NULL };
+    const mtmd_bitmap *bmps[4] = { NULL, NULL, NULL, NULL };
+    for (size_t i = 0; i < n_imgs; i++) {
+        bmps_owned[i] = mtmd_bitmap_init((uint32_t)imgs[i].width, (uint32_t)imgs[i].height, imgs[i].rgb);
+        bmps[i] = bmps_owned[i];
+        if (!bmps_owned[i]) {
+            for (size_t j = 0; j < i; j++) mtmd_bitmap_free(bmps_owned[j]);
+            free(mtmd_prompt);
+            rosie_mutex_unlock(&g_ctx_lock);
+            return NULL;
+        }
     }
 
     mtmd_input_chunks *chunks = mtmd_input_chunks_init();
@@ -1400,9 +1432,8 @@ char *rosie_gemma_generate_vision(
         .add_special   = true,
         .parse_special = true,
     };
-    const mtmd_bitmap *bmps[1] = { img_bmp };
-    int32_t tok_rc = mtmd_tokenize(g_mtmd, chunks, &inp, bmps, 1);
-    mtmd_bitmap_free(img_bmp);
+    int32_t tok_rc = mtmd_tokenize(g_mtmd, chunks, &inp, bmps, n_imgs);
+    for (size_t i = 0; i < n_imgs; i++) mtmd_bitmap_free(bmps_owned[i]);
     free(mtmd_prompt);
 
     if (tok_rc != 0) {
@@ -1455,6 +1486,22 @@ char *rosie_gemma_generate_vision(
     if (total_ms_out) *total_ms_out = tot_ms;
     return final_out;
 #endif
+}
+
+char *rosie_gemma_generate_vision(
+    const RosieConfig      *cfg,
+    const char             *system_prompt,
+    const char             *user_prompt,
+    const RosieScreenImage *img,
+    float                   temperature,
+    int                     max_tokens,
+    double                 *encode_ms_out,
+    double                 *total_ms_out
+) {
+    if (!img) return NULL;
+    return rosie_gemma_generate_vision_multi(
+        cfg, system_prompt, user_prompt, img, 1u, temperature, max_tokens, encode_ms_out, total_ms_out
+    );
 }
 
 void rosie_gemma_get_last_stats(RosieGemmaLastStats *out) {
