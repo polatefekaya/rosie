@@ -114,8 +114,24 @@ static bool lx_list_windows(void *ctx, char *out, size_t cap) {
 
     JsonArray *arr = json_node_get_array(root);
     guint n = json_array_get_length(arr);
+    /* Include active workspace ID at top of OPEN_WINDOWS so Gemma 4 sees exact workspace state! */
+    const char *ws_argv[] = { "hyprctl", "activeworkspace", "-j", NULL };
+    g_autofree char *ws_raw = spawn_capture_stdout(ws_argv, NULL);
     RosieStr s;
     rosie_str_init(&s, 512);
+    if (ws_raw && *ws_raw) {
+        g_autoptr(JsonParser) wp = json_parser_new();
+        if (json_parser_load_from_data(wp, ws_raw, -1, NULL)) {
+            JsonNode *wr = json_parser_get_root(wp);
+            if (wr && JSON_NODE_HOLDS_OBJECT(wr)) {
+                JsonObject *wo = json_node_get_object(wr);
+                if (json_object_has_member(wo, "id")) {
+                    rosie_str_append_fmt(&s, "  (Current Active Workspace: %lld)\n",
+                                         (long long)json_object_get_int_member(wo, "id"));
+                }
+            }
+        }
+    }
     guint shown = 0;
     for (guint i = 0; i < n && shown < 14u; i++) {
         JsonObject *obj = json_array_get_object_element(arr, i);
@@ -137,39 +153,65 @@ static bool lx_list_windows(void *ctx, char *out, size_t cap) {
     return shown > 0;
 }
 
+static bool hypr_dispatch_lua_or_legacy(const char *lua_expr, const char *legacy_cmd, const char *legacy_arg) {
+    ensure_hyprland_sig_env();
+    int rc = -1;
+    if (lua_expr && *lua_expr) {
+        const char *argv_lua[] = { "hyprctl", "dispatch", lua_expr, NULL };
+        g_autofree char *out = spawn_capture_stdout(argv_lua, &rc);
+        if (rc == 0) return true;
+    }
+    if (legacy_cmd && *legacy_cmd) {
+        const char *argv_leg[] = { "hyprctl", "dispatch", legacy_cmd, legacy_arg ? legacy_arg : "", NULL };
+        g_autofree char *out = spawn_capture_stdout(argv_leg, &rc);
+        if (rc == 0) return true;
+    }
+    return false;
+}
+
 static bool lx_switch_workspace(void *ctx, const char *spec) {
     (void)ctx;
     if (!spec || !*spec) return false;
-    ensure_hyprland_sig_env();
 
-    char target[32] = "";
+    int ws_num = 0;
+    const char *rel_lua = NULL;
+    const char *rel_leg = NULL;
     char *low = rosie_utf8_tolower(spec);
     if (low) {
         if (strstr(low, "next") || strstr(low, "right") || strstr(low, "sonraki") || strstr(low, "+1")) {
-            rosie_strlcpy(target, "+1", sizeof(target));
+            rel_lua = "m+1";
+            rel_leg = "+1";
         } else if (strstr(low, "prev") || strstr(low, "left") || strstr(low, "önceki") || strstr(low, "-1")) {
-            rosie_strlcpy(target, "-1", sizeof(target));
+            rel_lua = "m-1";
+            rel_leg = "-1";
         } else {
-            /* Extract first positive workspace integer ("2", "workspace 2", "second" -> 2) */
             const char *p = low;
             while (*p && !(*p >= '0' && *p <= '9')) p++;
             if (*p) {
                 int num = atoi(p);
-                if (num >= 1 && num <= 20) snprintf(target, sizeof(target), "%d", num);
-            } else if (strstr(low, "first") || strstr(low, "one") || strstr(low, "bir"))      rosie_strlcpy(target, "1", sizeof(target));
-            else if (strstr(low, "second") || strstr(low, "two") || strstr(low, "iki"))        rosie_strlcpy(target, "2", sizeof(target));
-            else if (strstr(low, "third") || strstr(low, "three") || strstr(low, "üç"))        rosie_strlcpy(target, "3", sizeof(target));
-            else if (strstr(low, "fourth") || strstr(low, "four") || strstr(low, "dört"))      rosie_strlcpy(target, "4", sizeof(target));
-            else if (strstr(low, "fifth") || strstr(low, "five") || strstr(low, "beş"))        rosie_strlcpy(target, "5", sizeof(target));
+                if (num >= 1 && num <= 20) ws_num = num;
+            } else if (strstr(low, "first") || strstr(low, "one") || strstr(low, "bir"))      ws_num = 1;
+            else if (strstr(low, "second") || strstr(low, "two") || strstr(low, "iki"))        ws_num = 2;
+            else if (strstr(low, "third") || strstr(low, "three") || strstr(low, "üç"))        ws_num = 3;
+            else if (strstr(low, "fourth") || strstr(low, "four") || strstr(low, "dört"))      ws_num = 4;
+            else if (strstr(low, "fifth") || strstr(low, "five") || strstr(low, "beş"))        ws_num = 5;
         }
         free(low);
     }
-    if (!target[0]) return false;
 
-    const char *argv[] = { "hyprctl", "dispatch", "workspace", target, NULL };
-    int rc = -1;
-    g_autofree char *out = spawn_capture_stdout(argv, &rc);
-    return rc == 0;
+    char lua_expr[96] = "";
+    char leg_arg[32] = "";
+    if (ws_num > 0) {
+        snprintf(lua_expr, sizeof(lua_expr), "hl.dsp.focus({ workspace = %d })", ws_num);
+        snprintf(leg_arg, sizeof(leg_arg), "%d", ws_num);
+    } else if (rel_lua) {
+        snprintf(lua_expr, sizeof(lua_expr), "hl.dsp.focus({ workspace = \"%s\" })", rel_lua);
+        snprintf(leg_arg, sizeof(leg_arg), "%s", rel_leg);
+    } else {
+        return false;
+    }
+
+    return hypr_dispatch_lua_or_legacy(lua_expr, "workspace", leg_arg);
 }
 
 static bool lx_focus_window(void *ctx, const char *query) {
@@ -228,12 +270,11 @@ static bool lx_focus_window(void *ctx, const char *query) {
     free(qlow);
 
     if (!best_addr[0]) return false;
+    char lua_expr[128];
     char target[80];
+    snprintf(lua_expr, sizeof(lua_expr), "hl.dsp.focus({ window = \"address:%s\" })", best_addr);
     snprintf(target, sizeof(target), "address:%s", best_addr);
-    const char *focus_argv[] = { "hyprctl", "dispatch", "focuswindow", target, NULL };
-    int rc = -1;
-    g_autofree char *fres = spawn_capture_stdout(focus_argv, &rc);
-    return rc == 0;
+    return hypr_dispatch_lua_or_legacy(lua_expr, "focuswindow", target);
 }
 
 static bool lx_open_app(void *ctx, const char *app_cmd) {

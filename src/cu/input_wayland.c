@@ -137,17 +137,9 @@ static void vp_move_cursor_locked(int32_t x, int32_t y) {
     if (x < 0) x = 0;
     if (y < 0) y = 0;
 
-    /* On Hyprland, `movecursor` handles multi-monitor & fractional scaling pixel-exactly;
-     * on Sway/Niri/River/Labwc, `zwlr_virtual_pointer_v1_motion_absolute` moves directly. */
-    bool hypr_moved = false;
-    if (getenv("HYPRLAND_INSTANCE_SIGNATURE") != NULL) {
-        char sx[24], sy[24];
-        snprintf(sx, sizeof(sx), "%d", x);
-        snprintf(sy, sizeof(sy), "%d", y);
-        const char *move_argv[] = { "hyprctl", "dispatch", "movecursor", sx, sy, NULL };
-        hypr_moved = spawn_sync_quiet(move_argv);
-    }
-    if (!hypr_moved && g_vp.vp) {
+    /* Prefer native zero-root `zwlr_virtual_pointer_v1_motion_absolute` (works across Hyprland 0.57
+     * HyprLua, Sway, Niri, River, Labwc without HyprLua syntax issues!); fallback to `hyprctl`. */
+    if (g_vp.vp) {
         uint32_t ew = (uint32_t)(g_vp.extent_w > 0 ? g_vp.extent_w : 1920);
         uint32_t eh = (uint32_t)(g_vp.extent_h > 0 ? g_vp.extent_h : 1080);
         uint32_t ux = (uint32_t)x < ew ? (uint32_t)x : (ew - 1u);
@@ -155,6 +147,14 @@ static void vp_move_cursor_locked(int32_t x, int32_t y) {
         zwlr_virtual_pointer_v1_motion_absolute(g_vp.vp, now_ms(), ux, uy, ew, eh);
         zwlr_virtual_pointer_v1_frame(g_vp.vp);
         wl_display_flush(g_vp.dpy);
+        return;
+    }
+    if (getenv("HYPRLAND_INSTANCE_SIGNATURE") != NULL) {
+        char sx[24], sy[24];
+        snprintf(sx, sizeof(sx), "%d", x);
+        snprintf(sy, sizeof(sy), "%d", y);
+        const char *move_argv[] = { "hyprctl", "dispatch", "movecursor", sx, sy, NULL };
+        (void)spawn_sync_quiet(move_argv);
     }
 }
 
