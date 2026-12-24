@@ -3559,7 +3559,7 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             const char *en = (s->cfg.tts_engine && *s->cfg.tts_engine) ? s->cfg.tts_engine : "supertonic3";
             char spec[180];
             if (rosie_str_ieq(en, "chatterbox")) {
-                snprintf(spec, sizeof(spec), "Chatterbox Multilingual Q4  ·  EN + TR + 21 langs  ·  Drop .wav in voices/ to clone");
+                snprintf(spec, sizeof(spec), "Chatterbox Multilingual  ·  ROCm GPU (auto-unloads VRAM)  ·  EN + TR + 21 langs");
             } else if (rosie_str_ieq(en, "qwen3-tts")) {
                 snprintf(spec, sizeof(spec), "Qwen3-TTS 0.6B CustomVoice INT4  ·  Multi-speaker neural voice  ·  0 MB VRAM");
             } else if (rosie_str_ieq(en, "supertonic3")) {
