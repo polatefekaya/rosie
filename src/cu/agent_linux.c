@@ -568,7 +568,17 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
                                         la->last_w * 3, full_roi, &ground_scene);
     }
 
-    /* Path A (Primary — Fast, 0 MB extra VRAM): Resident Gemma 4 E4B + C17 PP-OCRv4 + Tool-Cortex v4.3 */
+    /* Path A (Fast, 0 MB extra VRAM): Resident Gemma 4 E4B + C17 PP-OCRv4 + Tool-Cortex v4.3.
+     * - When Gemma 4 locks onto a verified PP-OCRv4 Set-of-Mark text node (`ROSIE_GROUND_MODE_OCR_SOM`),
+     *   accept immediately (~0.5s, 0 MB extra VRAM, exact OCR box!).
+     * - When OCR has NO match (dark-mode placeholders like YouTube's gray "Search", icons, canvases)
+     *   and our 8B GUI specialist (`UI-Venus-1.5-8B`, 84% OSWorld-G / 98% ScreenSpot-v2) is available,
+     *   ALWAYS route pure-visual clicks to `UI-Venus-1.5-8B` instead of trusting a 4B generalist's
+     *   unanchored visual guess! */
+    bool has_spec = (la->specialist && rosie_vision_specialist_available(la->specialist));
+    RosieGroundResult gr;
+    memset(&gr, 0, sizeof(gr));
+
     const RosieCuVisionBackend *vbe = rosie_cu_gemma_vision_backend();
     if (vbe && vbe->ask_vision) {
         pthread_mutex_lock(&la->cfg_mu);
@@ -579,23 +589,30 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         RosieCuVisionBackend gemma_single = *vbe;
         gemma_single.ask_vision_pair = NULL;
 
-        RosieGroundResult gr = rosie_cu_ground_run(
-            &gemma_single, &cfg_copy, la->last_rgb, la->last_w, la->last_h, &ground_scene, visual_query
-        );
-        fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [gemma4+ocr=%u %dx%d] -> ok=%d abs=%d pos=(%.0f,%.0f) mode=%s calls=%u\n",
-                visual_query, ocr_n, la->last_w, la->last_h, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0,
-                gr.px, gr.py, rosie_cu_ground_mode_name(gr.mode), gr.vision_calls);
-        fflush(stderr);
-        if (gr.ok && !gr.target_absent) {
-            *x_out = (int32_t)(gr.px + 0.5f);
-            *y_out = (int32_t)(gr.py + 0.5f);
-            return true;
+        /* Only run full Gemma 4 grounding upfront when OCR actually has candidate labels for this query
+         * (or when no 8B specialist exists); avoids wasting 2s on a 4B blind guess before escalating! */
+        uint32_t ranked[4];
+        size_t n_match = rosie_cu_ground_rank_scene(&ground_scene, visual_query, ranked, 4u);
+        if (n_match > 0u || !has_spec) {
+            gr = rosie_cu_ground_run(
+                &gemma_single, &cfg_copy, la->last_rgb, la->last_w, la->last_h, &ground_scene, visual_query
+            );
+            fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [gemma4+ocr=%u match=%zu %dx%d] -> ok=%d abs=%d pos=(%.0f,%.0f) mode=%s calls=%u\n",
+                    visual_query, ocr_n, n_match, la->last_w, la->last_h, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0,
+                    gr.px, gr.py, rosie_cu_ground_mode_name(gr.mode), gr.vision_calls);
+            fflush(stderr);
+            if (gr.ok && !gr.target_absent &&
+                (gr.mode == ROSIE_GROUND_MODE_OCR_SOM || !has_spec)) {
+                *x_out = (int32_t)(gr.px + 0.5f);
+                *y_out = (int32_t)(gr.py + 0.5f);
+                return true;
+            }
         }
     }
 
-    /* Path B (Escalation Fallback — ONLY when Gemma 4 returns absent/fails on unlabeled dense icons):
-     * On-demand UI-Venus-1.5-8B / Qwen3-VL-8B Specialist with Tool-Cortex v5.3 (auto-unloaded on mission end). */
-    if (la->specialist && rosie_vision_specialist_available(la->specialist)) {
+    /* Path B (Pure-Visual / Dark-Mode / Icon Specialist): On-demand UI-Venus-1.5-8B Tool-Cortex v5.3
+     * (auto-unloaded back to 0 MB VRAM the instant the mission ends!). */
+    if (has_spec) {
         char smode[32] = "";
         if (rosie_vision_specialist_ground(la->specialist, la->last_rgb, la->last_w, la->last_h,
                                            visual_query, x_out, y_out, smode, sizeof(smode))) {
@@ -604,6 +621,13 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
             fflush(stderr);
             return true;
         }
+    }
+
+    /* Last resort fallback if specialist failed to start but Gemma 4 had a visual box */
+    if (gr.ok && !gr.target_absent) {
+        *x_out = (int32_t)(gr.px + 0.5f);
+        *y_out = (int32_t)(gr.py + 0.5f);
+        return true;
     }
     return false;
 }

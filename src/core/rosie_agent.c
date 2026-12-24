@@ -17,7 +17,9 @@
 static const char *const k_agent_plan_prompt =
     "You are Rosie's concise desktop task planner. Break the user's goal into an ordered list of 1 to 6 short, concrete atomic substeps.\n"
     "Rules:\n"
-    "- Deduplicate repeated phrases from spoken transcripts.\n"
+    "- Deduplicate repeated sentences from spoken transcripts, NEVER split one action into two synonymous lines (e.g. 'Press Escape' + 'Exit fullscreen' is ONE step).\n"
+    "- Keep EVERY distinct action requested by the user — NEVER drop the final clause (e.g. 'and then return to the homepage').\n"
+    "- Keep typing and pressing Enter as ONE combined step ('Type \"...\" and press Enter').\n"
     "- Keep each step under 12 words, one concrete action per line (no numbering, no markdown, no bullets).\n"
     "- Example input: 'switch to workspace 2, open youtube.com, click the search bar, type lofi beats and press enter'\n"
     "  Output:\n"
@@ -25,9 +27,10 @@ static const char *const k_agent_plan_prompt =
     "  Open https://www.youtube.com\n"
     "  Click the YouTube search bar\n"
     "  Type \"lofi beats\" and press Enter\n"
-    "- Example input: 'switch to workspace 2'\n"
+    "- Example input: 'exit full screen and go back to the youtube homepage'\n"
     "  Output:\n"
-    "  Switch to workspace 2\n"
+    "  Exit full screen mode\n"
+    "  Open https://www.youtube.com\n"
     "Reply ONLY with the step lines, one per line.";
 
 static const char *const k_agent_sys_prompt =
@@ -1192,6 +1195,12 @@ static void *agent_worker_main(void *arg) {
             a->n_banned_sigs = 0u;
             a->recovery_hint[0] = '\0';
             if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+            if (act.kind == ROSIE_AG_TYPE && act.submit && a->plan_idx < a->n_plan_steps) {
+                char low_next[160];
+                rosie_strlcpy(low_next, a->plan_steps[a->plan_idx], sizeof(low_next));
+                for (char *q = low_next; *q; q++) *q = (char)tolower((unsigned char)*q);
+                if (strstr(low_next, "enter") || strstr(low_next, "return")) a->plan_idx++;
+            }
         }
         a->last_act_ok = step_ok;
         rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
