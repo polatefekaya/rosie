@@ -2612,6 +2612,10 @@ static bool test_core_milestone13_visual_grounding(void) {
     ASSERT_TRUE(dark_patch[0] > 200u && dark_patch[3] < 30u);
     ASSERT_TRUE(!rosie_cu_rgb_contrast_lens(dark_patch, 16, 16)); /* now healthy -> no-op */
 
+    /* 2-Hop Directional Spatial ROI keeps landmark inside frame while biasing toward direction */
+    RosieCuRect drob = rosie_cu_ground_directional_roi(1920, 1080, 500.0f, 500.0f, ROSIE_DIR_ABOVE, 500);
+    ASSERT_TRUE(drob.y < 250 && drob.y + drob.h > 500 && drob.x <= 500 && drob.x + drob.w >= 500);
+
     free(fake_screen);
     return true;
 }

@@ -145,6 +145,11 @@ bool rosie_cu_ground_fuse_3scale(float p0x, float p0y, bool has_p0,
 
 RosieCuRect rosie_cu_ground_clamp_square(int32_t W, int32_t H, float cx, float cy, int32_t side);
 
+/* 2-Hop Landmark-to-Target Spatial Crop: computes a directionally-biased square ROI around a
+ * reference landmark `(lx, ly)` so BOTH the landmark and the neighboring target stay inside the crop. */
+RosieCuRect rosie_cu_ground_directional_roi(int32_t W, int32_t H, float lx, float ly,
+                                            RosieGroundDir dir, int32_t side);
+
 /* Language-agnostic lexical SceneGraph ranker (ZERO English action keyword lists). */
 size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *instruction,
                                   uint32_t *node_indices_out, size_t max_out);

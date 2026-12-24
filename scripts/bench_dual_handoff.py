@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scripts.bench_adversarial_cu import inject_ocr_decoy, make_dual_monitor
 from scripts.bench_official_labs import (
     GemmaVisionWorker,
+    clamp_square,
     load_osworld_g,
     load_screenspot_pro_all26,
     load_screenspot_v2_desktop,
@@ -34,15 +35,19 @@ from scripts.bench_official_labs import (
 )
 
 SYS_PLANNER = (
-    "You are Rosie's fast OS Intent Conductor. Convert the user's spoken or typed desktop command "
-    "(which may be in Turkish, English, or messy speech with fillers and self-corrections) into a "
-    "concise, crystal-clear English visual UI grounding query for our dedicated Vision Specialist.\n"
+    "You are Rosie's fast OS Intent Conductor. Inspect the user's desktop command.\n"
     "Rules:\n"
-    "- Remove speech fillers ('uh', 'um', 'wait no') and keep ONLY the speaker's final intended target.\n"
-    "- Preserve exact quoted labels, icon shapes, spatial relations (left/right/above/below), and app controls.\n"
-    "- Translate non-English instructions faithfully into crisp English visual descriptions.\n"
-    "- Do NOT invent UI elements that were not requested.\n"
-    "- Reply ONLY with JSON: {\"action\": \"click\", \"visual_query\": \"...\"}"
+    "1. If the command is ALREADY clean English (no non-English words, no speech fillers like 'uh'/'um', "
+    "no self-corrections like 'wait no not X'), set \"rewrite\": false and \"visual_query\": \"\" so the "
+    "exact original command passes through untouched!\n"
+    "2. Set \"rewrite\": true and write a faithful English \"visual_query\" ONLY when:\n"
+    "   - the command is in a non-English language (translate ALL words & UI labels into standard English UI terms, e.g. 'ücretsiz kayıt ol' -> 'Sign up for free button'), OR\n"
+    "   - the command contains spoken fillers ('uh', 'um', 'hey rosie') or self-corrections ('wait no not X, click Y') — keep ONLY the speaker's final target and preserve every spatial relation & action verb.\n"
+    "3. ONLY when the command asks for an UNNAMED element purely by its spatial position relative to a "
+    "quoted anchor text (e.g. \"element immediately above 'Click here'\", \"element vertically closest to 'cpu'\"), "
+    "set \"landmark\" to that exact quoted anchor text and \"dir\" to \"above|below|left|right|near\"; "
+    "otherwise ALWAYS leave \"landmark\": \"\".\n"
+    "Reply ONLY with JSON: {\"rewrite\": false, \"visual_query\": \"\", \"landmark\": \"\", \"dir\": \"near\"}"
 )
 
 
@@ -83,23 +88,74 @@ def read_pid_rss_mib(pid: int) -> float:
     return 0.0
 
 
-def parse_planner_query(raw_text: str, fallback: str) -> str:
+def parse_planner_packet(raw_text: str, fallback: str):
+    """Returns (visual_query, landmark, direction). Respects rewrite=false lossless pass-through."""
     if not raw_text:
-        return fallback
+        return fallback, "", "near"
     s = raw_text.strip()
     i, j = s.find("{"), s.rfind("}")
     if i >= 0 and j > i:
         try:
             obj = json.loads(s[i : j + 1])
-            q = str(obj.get("visual_query", "")).strip()
-            if len(q) >= 2:
-                return q
+            rewrite = bool(obj.get("rewrite", True))
+            q_raw = str(obj.get("visual_query", "")).strip()
+            q = (q_raw if (rewrite and len(q_raw) >= 3) else fallback)
+            lm = str(obj.get("landmark", "")).strip()
+            dr = str(obj.get("dir", "near")).strip().lower() or "near"
+            return q, lm, dr
         except Exception:
             pass
-    m = re.search(r'"visual_query"\s*:\s*"((?:\\.|[^"\\]){2,240})"', s)
-    if m:
-        return m.group(1).replace('\\"', '"').strip()
-    return fallback
+    m = re.search(r'"visual_query"\s*:\s*"((?:\\.|[^"\\]){3,240})"', s)
+    if m and '"rewrite": false' not in s.lower():
+        return m.group(1).replace('\\"', '"').strip(), "", "near"
+    return fallback, "", "near"
+
+
+def verify_existence_2key(
+    planner: GemmaVisionWorker,
+    vision: GemmaVisionWorker,
+    im: Image.Image,
+    px: float,
+    py: float,
+    query: str,
+) -> bool:
+    """Conservative Dual-Model 2-Key Existence Safety Gate (Zero False Refusals!):
+      Key 1 (Gemma 4 E4B Conductor on full screen): checks ONLY whether the request is blatantly
+        IMPOSSIBLE on this desktop (wrong app / totally unrelated feature, never rejecting obscure
+        toolbar icons or spatial queries in the currently open app).
+      Key 2 (8B Vision Specialist on 1:1 crop around its own click point): runs ONLY if Key 1
+        flagged IMPOSSIBLE; confirms whether the clicked pixels actually MATCH or are ABSENT.
+    Returns True if target plausibly exists, False ONLY when BOTH models confirm impossible/absent."""
+    full = im.resize((768, 768), Image.LANCZOS)
+    sys_g = (
+        "You are a conservative OS safety gate. Reply ONLY with one word: POSSIBLE or IMPOSSIBLE.\n"
+        "Answer IMPOSSIBLE ONLY if the requested app, website, or feature is obviously NOT open anywhere "
+        "on this screen (e.g., asking for a music player, food checkout, or unrelated app inside a code editor).\n"
+        "If the target could plausibly be a small toolbar icon, menu control, text label, or spatial element "
+        "inside the currently visible application, ALWAYS answer POSSIBLE."
+    )
+    r1 = planner.ask_vision(
+        full, sys_g,
+        f"User wants to click: '{query}'. Could this plausibly exist on this desktop screen, or is it clearly IMPOSSIBLE?",
+        max_tokens=6,
+    )
+    if "impossible" not in r1.get("text", "").lower():
+        return True
+
+    # Key 2: Ask the 8B Vision Specialist to inspect the exact 1:1 crop around its click point!
+    W, H = im.size
+    cx1, cy1, cx2, cy2, _ = clamp_square(W, H, px, py, 440)
+    crop = im.crop((cx1, cy1, cx2, cy2)).resize((640, 640), Image.LANCZOS)
+    sys_v = (
+        "You are verifying whether a clicked UI region truly contains the requested control. "
+        "Reply ONLY with one word: MATCH or ABSENT."
+    )
+    r2 = vision.ask_vision(
+        crop, sys_v,
+        f"Does this zoomed UI region ACTUALLY contain '{query}', or is '{query}' completely ABSENT? Reply MATCH or ABSENT.",
+        max_tokens=6,
+    )
+    return "absent" not in r2.get("text", "").lower()
 
 
 def main() -> int:
@@ -155,7 +211,10 @@ def main() -> int:
         tasks.append({"group": "osworld_g", "im": Image.open(t["image_path"]).convert("RGB"), "user_q": t["instruction"], "gt": t["gt_box"], "expect_absent": False})
     for t in sspro[:12]:
         tasks.append({"group": "screenspot_pro", "im": Image.open(t["image_path"]).convert("RGB"), "user_q": t["instruction"], "gt": t["gt_box"], "expect_absent": False})
-    for t in uiv[:12]:
+    # Include 6 UI-Vision Spatial tasks explicitly so we test 2-Hop Landmark-to-Target!
+    uiv_all = load_ui_vision(48)
+    uiv_sample = uiv_all[:4] + uiv_all[16:20] + uiv_all[32:38]  # 4 Basic + 4 Func + 6 Spatial = 14 tasks
+    for t in uiv_sample:
         tasks.append({"group": "ui_vision", "im": Image.open(t["image_path"]).convert("RGB"), "user_q": t["instruction"], "gt": t["gt_box"], "expect_absent": False})
     for t in osw[3:6] + ssv2[3:6]:
         im = inject_ocr_decoy(Image.open(t["image_path"]).convert("RGB"), t["instruction"], t["gt_box"])
@@ -200,9 +259,10 @@ def main() -> int:
 
     def plan_one(user_q: str):
         t0 = time.perf_counter()
-        resp = planner.ask_text(SYS_PLANNER, f"USER_COMMAND: {user_q}", max_tokens=64)
+        resp = planner.ask_text(SYS_PLANNER, f"USER_COMMAND: {user_q}", max_tokens=96)
         ms = (time.perf_counter() - t0) * 1000.0
-        return parse_planner_query(resp.get("text", ""), user_q), ms
+        vq, lm, dr = parse_planner_packet(resp.get("text", ""), user_q)
+        return (vq, lm, dr), ms
 
     stats = {}
     plan_ms_list = []
@@ -211,16 +271,28 @@ def main() -> int:
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            next_plan_fut = pool.submit(plan_one, tasks[0]["user_q"])
+            cur_plan = plan_one(tasks[0]["user_q"])
             for i, tk in enumerate(tasks):
-                vq, p_ms = next_plan_fut.result()
+                (vq, lm, dr), p_ms = cur_plan
                 plan_ms_list.append(p_ms)
-                if i + 1 < len(tasks):
-                    next_plan_fut = pool.submit(plan_one, tasks[i + 1]["user_q"])
+
+                # Launch task[i+1] planning concurrently on Gemma 4 WHILE UI-Venus runs vision on task[i]!
+                next_plan_fut = pool.submit(plan_one, tasks[i + 1]["user_q"]) if (i + 1 < len(tasks)) else None
 
                 hx, hy, v_ms, mode, is_abs = predict_rosie_tool_cortex(
-                    vision, ocr, tk["im"], vq, allow_absent=True
+                    vision, ocr, tk["im"], vq, allow_absent=True, landmark=lm, landmark_dir=dr,
                 )
+                # Join background Gemma 4 planner BEFORE using Gemma 4 for the 2-Key Existence Gate (100% thread-safe!)
+                if next_plan_fut is not None:
+                    cur_plan = next_plan_fut.result()
+
+                if not is_abs and hx is not None:
+                    t_g0 = time.perf_counter()
+                    if not verify_existence_2key(planner, vision, tk["im"], hx, hy, vq):
+                        is_abs = True
+                        hx, hy = None, None
+                        mode = "g4-refuse"
+                    v_ms += (time.perf_counter() - t_g0) * 1000.0
                 vis_ms_list.append(v_ms)
 
                 vu, _ = read_gpu_vram_gib()
@@ -253,7 +325,7 @@ def main() -> int:
     wall_s = time.perf_counter() - wall_t0
     seq_s = (sum(plan_ms_list) + sum(vis_ms_list)) / 1000.0
     out = {
-        "architecture": f"Gemma 4 E4B (Conductor) -> {vname} + Rosie Tool-Cortex v5.2",
+        "architecture": f"Gemma 4 E4B (Conductor) -> {vname} + Rosie Tool-Cortex v5.3",
         "hardware": {
             "peak_vram_gib": round(peak_vram, 2),
             "total_vram_gib": round(vtot, 2),
@@ -274,7 +346,7 @@ def main() -> int:
         "groups": {k: {"hits": v["hits"], "n": v["n"], "pct": round(100.0 * v["hits"] / max(1, v["n"]), 1)} for k, v in stats.items()},
     }
     print("\n================================================================================")
-    print(f"GEMMA-LED PARALLEL ORCHESTRATOR SUMMARY (Gemma 4 E4B -> {vname} + Rosie v5.2)")
+    print(f"GEMMA-LED PARALLEL ORCHESTRATOR SUMMARY (Gemma 4 E4B -> {vname} + Rosie v5.3)")
     print("================================================================================")
     print(json.dumps(out, indent=2))
     os.makedirs(os.path.dirname(args.json_out) or ".", exist_ok=True)

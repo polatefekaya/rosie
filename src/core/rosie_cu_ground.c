@@ -339,6 +339,23 @@ RosieCuRect rosie_cu_ground_clamp_square(int32_t W, int32_t H, float cx, float c
     return (RosieCuRect){ x, y, s, s };
 }
 
+RosieCuRect rosie_cu_ground_directional_roi(int32_t W, int32_t H, float lx, float ly,
+                                            RosieGroundDir dir, int32_t side) {
+    /* Shift crop center by 30% of side toward the requested spatial direction while keeping
+     * the landmark itself anchored safely inside the frame (never clipping it out!). */
+    float shift = (float)(side > 200 ? side : 200) * 0.30f;
+    float cx = lx, cy = ly;
+    switch (dir) {
+        case ROSIE_DIR_LEFT:  cx -= shift; break;
+        case ROSIE_DIR_RIGHT: cx += shift; break;
+        case ROSIE_DIR_ABOVE: cy -= shift; break;
+        case ROSIE_DIR_BELOW: cy += shift; break;
+        case ROSIE_DIR_NEAR:
+        default: break;
+    }
+    return rosie_cu_ground_clamp_square(W, H, cx, cy, side);
+}
+
 static void to_lower_copy(const char *src, char *dst, size_t cap) {
     size_t i = 0;
     while (src && src[i] && i + 1u < cap) {

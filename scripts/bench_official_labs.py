@@ -580,9 +580,6 @@ def predict_rosie_tool_cortex_v3(
                 box_h_px = abs(c - a) * (H * (2.0 if geom["folded"] else 1.0)) / 1000.0
             if first_valid_pt is None:
                 first_valid_pt = (cx, cy)
-            # Nyquist 1:1 Passthrough for 4B on compact screens (<=1380px): stops shredding 960x540 screens into false `absent`!
-            if max_wh <= 1380 and not geom["folded"] and attempt == 0:
-                return (cx, cy, (time.perf_counter() - t0) * 1000.0, "s1-1to1", False)
         elif p1 and p1[0] == "xy":
             cx, cy = unmap_folded_norm(geom, p1[1][0], p1[1][1])
             if first_valid_pt is None:
@@ -642,6 +639,16 @@ def predict_rosie_tool_cortex_v3(
                 exclude_rect = (zx1, zy1, zx2, zy2)
                 continue
             if allow_absent:
+                if first_valid_pt is not None:
+                    sq_chk = _prep_stage1_img(im, worker)
+                    r_chk = worker.ask_vision(
+                        sq_chk,
+                        "Answer ONLY YES or NO.",
+                        f"Is there a clickable UI element matching '{instruction}' ANYWHERE on this screen? Reply YES or NO.",
+                        max_tokens=8,
+                    )
+                    if "yes" in r_chk.get("text", "").lower():
+                        return (first_valid_pt[0], first_valid_pt[1], (time.perf_counter() - t0) * 1000.0, "s1-resc", False)
                 return (None, None, (time.perf_counter() - t0) * 1000.0, "absent", True)
             break
 
@@ -781,15 +788,34 @@ def _run_hypothesis_tournament(worker: GemmaVisionWorker, im: Image.Image, pt_a,
     return int(m.group(1)) if m else 1
 
 
+def clamp_directional_roi(W: int, H: int, lx: float, ly: float, direction: str, side: int):
+    """2-Hop Spatial ROI: bias crop center 30% toward requested direction while keeping landmark inside."""
+    d = (direction or "near").lower()
+    s = min(W, H, max(240, side))
+    shift = s * 0.30
+    cx, cy = lx, ly
+    if "left" in d:
+        cx -= shift
+    elif "right" in d:
+        cx += shift
+    elif "above" in d or "top" in d or "up" in d:
+        cy -= shift
+    elif "below" in d or "bottom" in d or "down" in d or "under" in d:
+        cy += shift
+    return clamp_square(W, H, cx, cy, s)
+
+
 def predict_rosie_tool_cortex_v5(
     worker: GemmaVisionWorker,
     ocr: RapidOCR,
     im: Image.Image,
     instruction: str,
     allow_absent: bool = True,
+    landmark: str = "",
+    landmark_dir: str = "near",
 ):
-    """Tool-Cortex v5.2: Clean Stage-1 + Context-Preserving Multi-Image Zoom + Adaptive 4x Macro-Zoom
-    + Local Contrast Lens + Escalation-Only Pull OCR + 4K Quadrant Scan + Hypothesis Tournament."""
+    """Tool-Cortex v5.3: Clean Stage-1 + Context-Preserving Multi-Image Zoom + High-Res Adaptive Macro
+    (>=2100px, >=260px FOV) + Local Contrast Lens + 2-Hop Landmark Spatial ROI + Escalation-Only Pull OCR."""
     t0 = time.perf_counter()
     W, H = im.size
     max_wh = max(W, H)
@@ -799,6 +825,70 @@ def predict_rosie_tool_cortex_v5(
     zm_sys = _fmt_prompt(SYS_V5_ZOOM, worker.coord_order)
     exclude = None
     ocr_cache = None
+
+    # Optional 2-Hop Landmark-to-Target Spatial Grounding (model-driven, ZERO keyword regexes!):
+    # When the Conductor identifies a relational landmark + direction (e.g. "above 'document'"),
+    # Hop 1 locates the landmark crisply (OCR exact match or visual scout), and Hop 2 opens a
+    # directionally-biased 1:1 Context-Preserving crop keeping BOTH landmark and target at 1:1!
+    if landmark and len(landmark.strip()) >= 2:
+        lm = landmark.strip()
+        lx, ly = None, None
+        if ocr is not None:
+            ocr_cache = run_local_ocr(ocr, im, tiled_threshold=2100)
+            scored_lm = rank_ocr_lexical_scored(ocr_cache, f'"{lm}"', top_k=5)
+            # Require high-confidence landmark lexical match (>=13.0) so partial words never hijack Hop 1
+            if scored_lm and scored_lm[0][0] >= 13.0:
+                bx1, by1, bx2, by2 = scored_lm[0][1]["box"]
+                lx, ly = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
+        if lx is None:
+            folded_lm, geom_lm = fold_ultrawide(im)
+            sq_lm = _prep_stage1_img(folded_lm, worker)
+            rlm = worker.ask_vision(sq_lm, s1_sys, f"Locate the reference UI element: {lm}", max_tokens=48)
+            plm = parse_tool_response(rlm.get("text", ""))
+            if plm and plm[0] == "box_2d":
+                lnx, lny = _box_center_norm(plm[1], worker.coord_order)
+                lx, ly = unmap_folded_norm(geom_lm, lnx, lny)
+        if lx is not None:
+            d_side = 680 if max_wh >= 2200 else 600
+            dx1, dy1, dx2, dy2, ds = clamp_directional_roi(W, H, lx, ly, landmark_dir, d_side)
+            gmap_d = make_global_roi_map(im, (dx1, dy1, dx2, dy2), max_side=640)
+            z_d = im.crop((dx1, dy1, dx2, dy2))
+            lm_q = (
+                f"The reference landmark '{lm}' is visible inside Image 2. "
+                f"Locate the TARGET UI element to click (NOT the landmark '{lm}' itself) for: {instruction}"
+            )
+            r_d = worker.ask_vision_pair(
+                gmap_d, z_d.resize((768, 768), Image.LANCZOS), zctx_sys, lm_q, max_tokens=48,
+            )
+            p_d = parse_tool_response(r_d.get("text", ""))
+            if p_d and p_d[0] == "box_2d":
+                a2, b2, c2, d2 = p_d[1]
+                znx, zny = _box_center_norm(p_d[1], worker.coord_order)
+                px1 = dx1 + znx * ds / 1000.0
+                py1 = dy1 + zny * ds / 1000.0
+                # Guard: if directional query landed directly ON the landmark itself, fall through to main loop!
+                is_directional = (landmark_dir or "near").lower() not in ("", "near")
+                dist_to_lm = math.hypot(px1 - lx, py1 - ly)
+                if (not is_directional) or (dist_to_lm >= 14.0):
+                    v1_bw = (abs(c2 - a2) if worker.coord_order == "xy" else abs(d2 - b2)) * ds / 1000.0
+                    v1_bh = (abs(d2 - b2) if worker.coord_order == "xy" else abs(c2 - a2)) * ds / 1000.0
+                    # Keep BOTH the candidate target AND the landmark inside View 2 so relational context is preserved!
+                    mid_x, mid_y = (px1 + lx) * 0.5, (py1 + ly) * 0.5
+                    span = max(abs(px1 - lx), abs(py1 - ly)) * 2.2 + 120.0
+                    p_side = max(320, int(span), int(max(v1_bw, v1_bh) * 2.5))
+                    p_side = min(p_side, max(W, H))
+                    qx1, qy1, qx2, qy2, qs = clamp_square(W, H, mid_x + 14.0, mid_y - 10.0, p_side)
+                    gmap_q2 = make_global_roi_map(im, (qx1, qy1, qx2, qy2), max_side=640)
+                    qdisp = apply_contrast_lens(im.crop((qx1, qy1, qx2, qy2))).resize((768, 768), Image.LANCZOS)
+                    rq = worker.ask_vision_pair(gmap_q2, qdisp, zctx_sys, lm_q, max_tokens=48)
+                    pq = parse_tool_response(rq.get("text", ""))
+                    pt2 = None
+                    if pq and pq[0] == "box_2d":
+                        qnx, qny = _box_center_norm(pq[1], worker.coord_order)
+                        pt2 = (qx1 + qnx * qs / 1000.0, qy1 + qny * qs / 1000.0)
+                    fx, fy, ctag, sdiv = fuse_3scale_consensus(None, (px1, py1), pt2)
+                    if not sdiv and ((not is_directional) or math.hypot(fx - lx, fy - ly) >= 14.0):
+                        return (fx, fy, (time.perf_counter() - t0) * 1000.0, "lm-" + ctag, False)
 
     for attempt in range(2):
         used_escalation = False
@@ -899,18 +989,6 @@ def predict_rosie_tool_cortex_v5(
             # Nyquist Optical Rule: skip redundant crop when Stage 1 already saw native ~1:1 pixels!
             downscale = max(folded.width, folded.height) / float(max(sq.width, sq.height))
             if downscale <= 1.15 and not geom["folded"] and attempt == 0 and has_p0:
-                # Hypothesis Tournament check if Stage 1 landed on a passive multi-word text echo (decoy!)
-                if ocr is not None and has_passive_text_echo(ocr, im, cx, cy, instruction):
-                    d_rect = (max(0, int(cx - 180)), max(0, int(cy - 60)), min(W, int(cx + 180)), min(H, int(cy + 60)))
-                    alt_sq = _prep_stage1_img(dim_exclusion_zone(im, d_rect), worker)
-                    r_alt = worker.ask_vision(alt_sq, bt_sys, f"INSTRUCTION: {instruction}\nReply JSON only.", max_tokens=48)
-                    p_alt = parse_tool_response(r_alt.get("text", ""))
-                    if p_alt and p_alt[0] == "box_2d":
-                        anx, any_ = _box_center_norm(p_alt[1], worker.coord_order)
-                        ax, ay = anx * W / 1000.0, any_ * H / 1000.0
-                        if math.hypot(ax - cx, ay - cy) > 120.0:
-                            if _run_hypothesis_tournament(worker, im, (cx, cy), (ax, ay), instruction) == 2:
-                                return (ax, ay, (time.perf_counter() - t0) * 1000.0, "tourn-b", False)
                 return (cx, cy, (time.perf_counter() - t0) * 1000.0, "s1-1to1", False)
 
         p0 = (cx, cy) if has_p0 else None
@@ -972,28 +1050,14 @@ def predict_rosie_tool_cortex_v5(
             v1_bw = (abs(c2 - a2) if worker.coord_order == "xy" else abs(d2 - b2)) * zs / 1000.0
             v1_bh = (abs(d2 - b2) if worker.coord_order == "xy" else abs(c2 - a2)) * zs / 1000.0
 
-            # Anti-Decoy Hypothesis Tournament if View-1 landed on a passive multi-word text echo!
-            if attempt == 0 and ocr is not None and has_passive_text_echo(ocr, im, px1, py1, instruction):
-                d_rect = (max(0, int(px1 - 180)), max(0, int(py1 - 60)), min(W, int(px1 + 180)), min(H, int(py1 + 60)))
-                alt_sq = _prep_stage1_img(dim_exclusion_zone(im, d_rect), worker)
-                r_alt = worker.ask_vision(alt_sq, bt_sys, f"INSTRUCTION: {instruction}\nReply JSON only.", max_tokens=48)
-                p_alt = parse_tool_response(r_alt.get("text", ""))
-                if p_alt and p_alt[0] == "box_2d":
-                    anx, any_ = _box_center_norm(p_alt[1], worker.coord_order)
-                    ax, ay = anx * W / 1000.0, any_ * H / 1000.0
-                    if math.hypot(ax - px1, ay - py1) > 120.0:
-                        if _run_hypothesis_tournament(worker, im, (px1, py1), (ax, ay), instruction) == 2:
-                            exclude = d_rect
-                            continue
-
-            # View-2: Adaptive 4x Macro-Zoom (<40px targets) + Local Contrast Lens OR Shifted Parallax!
-            is_tiny = (min(v1_bw, v1_bh) < 40.0 and max(v1_bw, v1_bh) < 96.0)
-            if is_tiny:
-                p_side = max(192, int(max(v1_bw, v1_bh) * 4.5))
+            # View-2: High-Res Adaptive Macro (>=2100px & <40px target, >=260px FOV) + Contrast Lens
+            # OR Shifted Parallax (on 1080p / normal targets, preserving full label/header context!)
+            is_tiny_hires = (max_wh >= 2100 and min(v1_bw, v1_bh) < 40.0 and max(v1_bw, v1_bh) < 96.0)
+            if is_tiny_hires:
+                p_side = max(260, int(max(v1_bw, v1_bh) * 4.5))
                 qx1, qy1, qx2, qy2, qs = clamp_square(W, H, px1 + 10.0, py1 - 8.0, p_side)
                 q_raw = apply_contrast_lens(im.crop((qx1, qy1, qx2, qy2)))
                 qdisp = q_raw.resize((768, 768), Image.LANCZOS)
-                # Pair Macro with View-1 (cyan micro-ROI frame) so surrounding labels stay visible!
                 v1_map = make_global_roi_map(
                     z_raw,
                     (max(0, qx1 - zx1), max(0, qy1 - zy1), min(zs, qx2 - zx1), min(zs, qy2 - zy1)),
@@ -1021,7 +1085,7 @@ def predict_rosie_tool_cortex_v5(
             if sdiv and attempt == 0:
                 exclude = (zx1, zy1, zx2, zy2)
                 continue
-            prefix = "esc-" if used_escalation else ("bt-" if attempt > 0 else ("mac-" if is_tiny else ""))
+            prefix = "esc-" if used_escalation else ("bt-" if attempt > 0 else ("mac-" if is_tiny_hires else ""))
             return (fx, fy, (time.perf_counter() - t0) * 1000.0, prefix + ctag, False)
 
         return (cx, cy, (time.perf_counter() - t0) * 1000.0, "s1-ok", False)
@@ -1035,10 +1099,15 @@ def predict_rosie_tool_cortex(
     im: Image.Image,
     instruction: str,
     allow_absent: bool = True,
+    landmark: str = "",
+    landmark_dir: str = "near",
 ):
-    """Unified Rosie Tool-Cortex dispatcher (Visual-First v5.2 for native-GUI VLMs, SceneGraph v4.2 for generalist 4B)."""
+    """Unified Rosie Tool-Cortex dispatcher (Visual-First v5.3 for native-GUI VLMs, SceneGraph v4.3 for generalist 4B)."""
     if worker.keep_aspect:
-        return predict_rosie_tool_cortex_v5(worker, ocr, im, instruction, allow_absent=allow_absent)
+        return predict_rosie_tool_cortex_v5(
+            worker, ocr, im, instruction, allow_absent=allow_absent,
+            landmark=landmark, landmark_dir=landmark_dir,
+        )
     return predict_rosie_tool_cortex_v3(worker, ocr, im, instruction, allow_absent=allow_absent)
 
 
