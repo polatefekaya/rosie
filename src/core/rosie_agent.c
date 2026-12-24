@@ -19,8 +19,8 @@ static const char *const k_agent_plan_prompt =
     "Rules:\n"
     "- Deduplicate repeated sentences from spoken transcripts, NEVER split one action into two synonymous lines (e.g. 'Press Escape' + 'Exit fullscreen' is ONE step).\n"
     "- Keep EVERY distinct action requested by the user — NEVER drop the final clause (e.g. 'and then return to the homepage').\n"
-    "- Keep typing and pressing Enter as ONE combined step ('Type \"...\" and press Enter').\n"
-    "- Keep each step under 12 words, one concrete action per line (no numbering, no markdown, no bullets).\n"
+    "- Keep typing and pressing Enter as ONE combined step ('Type \"...\" and press Enter') — NEVER split one multi-sentence message into multiple 'State ...' or 'Write ...' lines!\n"
+    "- Keep each step concise, one concrete action per line (no numbering, no markdown, no bullets).\n"
     "- Example input: 'switch to workspace 2, open youtube.com, click the search bar, type lofi beats and press enter'\n"
     "  Output:\n"
     "  Switch to workspace 2\n"
@@ -360,6 +360,50 @@ static bool extract_json_int(const char *s, const char *key, int32_t *out) {
     if (!(*p == '-' || isdigit((unsigned char)*p))) return false;
     *out = (int32_t)strtol(p, NULL, 10);
     return true;
+}
+
+/* Detect whether two TYPE payloads are exact or rephrased duplicates (>= 45% shared words
+ * or shared 14-char prefix) so an agent never spams a terminal/chat box with reworded retries!
+ */
+static bool type_payloads_similar(const char *a, const char *b) {
+    if (!a || !*a || !b || !*b) return false;
+    if (rosie_str_ieq(a, b)) return true;
+
+    /* Prefix match (first 14 non-space chars case-insensitive) */
+    char pa[20] = "", pb[20] = "";
+    size_t na = 0, nb = 0;
+    for (const char *p = a; *p && na < 16; p++) {
+        if (isalnum((unsigned char)*p)) pa[na++] = (char)tolower((unsigned char)*p);
+    }
+    for (const char *p = b; *p && nb < 16; p++) {
+        if (isalnum((unsigned char)*p)) pb[nb++] = (char)tolower((unsigned char)*p);
+    }
+    if (na >= 12 && nb >= 12 && strncmp(pa, pb, na < nb ? na : nb) == 0) return true;
+
+    /* Word-overlap check across tokens >= 3 chars */
+    char low_b[260];
+    size_t bl = 0;
+    for (const char *p = b; *p && bl + 1 < sizeof(low_b); p++) {
+        low_b[bl++] = isalnum((unsigned char)*p) ? (char)tolower((unsigned char)*p) : ' ';
+    }
+    low_b[bl] = '\0';
+
+    int total = 0, matched = 0;
+    const char *p = a;
+    while (*p) {
+        while (*p && !isalnum((unsigned char)*p)) p++;
+        char tok[32];
+        size_t tl = 0;
+        while (*p && isalnum((unsigned char)*p) && tl + 1 < sizeof(tok)) {
+            tok[tl++] = (char)tolower((unsigned char)*p++);
+        }
+        tok[tl] = '\0';
+        if (tl >= 3u) {
+            total++;
+            if (strstr(low_b, tok) != NULL) matched++;
+        }
+    }
+    return (total >= 2 && matched * 100 >= total * 45);
 }
 
 /* Detect generic internal chain-of-thought boilerplate so Rosie NEVER speaks it aloud! */
@@ -1752,19 +1796,24 @@ static void *agent_worker_main(void *arg) {
                 if (act.arg2[0] && act.arg1[0] && isdigit((unsigned char)act.arg1[0]) && atoi(act.arg1) > 0) {
                     txt = act.arg2;
                 }
-                /* Non-idempotent duplicate TYPE guard: prevent re-sending the exact same prompt
-                 * into the same window while waiting for a slow CLI/page response!
+                /* Non-idempotent fuzzy duplicate TYPE guard: prevent re-sending exact OR rephrased
+                 * versions of a message already sent into this window!
                  */
-                if (txt[0] && a->last_typed_text[0] &&
-                    strcmp(txt, a->last_typed_text) == 0 &&
+                bool only_ws = true;
+                for (const char *q = txt; *q; q++) {
+                    if (!isspace((unsigned char)*q)) { only_ws = false; break; }
+                }
+                if (only_ws || (txt[0] && a->last_typed_text[0] &&
                     a->last_typed_win == scene->win_id &&
-                    cur_step > a->last_typed_step && (cur_step - a->last_typed_step) <= 4u) {
+                    cur_step > a->last_typed_step && (cur_step - a->last_typed_step) <= 6u &&
+                    type_payloads_similar(txt, a->last_typed_text))) {
                     pthread_mutex_lock(&a->mu);
                     rosie_strlcpy(
                         a->recovery_hint,
-                        "That exact text was ALREADY typed and submitted into this window! Do NOT call TYPE again — call WATCH to wait longer, READ_SCREEN to read the reply, or DONE if finished.",
+                        "That message was ALREADY typed and submitted into this window! Do NOT call TYPE again — call WATCH to wait for a reply, LOOK to read what appeared, or DONE.",
                         sizeof(a->recovery_hint)
                     );
+                    if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
                     agent_push_trail_locked(a, cur_step, "Guard", "Already sent", "skipped", true);
                     rosie_strlcpy(a->snap.status_line, "Waiting for a reply", sizeof(a->snap.status_line));
                     agent_emit_snapshot_locked(a);

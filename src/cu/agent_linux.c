@@ -741,13 +741,13 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
             if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
                 RosieScreenImage simg = { .rgb = vbuf, .width = vw, .height = vh };
                 resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt, user_prompt,
-                                                   &simg, 0.0f, 220, NULL, NULL);
+                                                   &simg, 0.0f, 320, NULL, NULL);
             }
             free(vbuf);
         }
     }
     if (!resp) {
-        resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt, 0.0f, 220, NULL, NULL);
+        resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt, 0.0f, 320, NULL, NULL);
     }
 #else
     const VoxLlmBackend *llm = vox_llm_backend();

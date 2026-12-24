@@ -3438,10 +3438,10 @@ static bool lk_decide(void *ctx, const char *sys, const char *usr, char *out, si
     if (strstr(usr, "ALREADY watched twice")) m->saw_watch_cap_hint = true;
     int st = m->step++;
     if (st == 0) {
-        rosie_strlcpy(out, "{\"thought\":\"type once\",\"action\":\"TYPE\",\"id\":0,\"arg\":\"Hello world\",\"submit\":true}", cap);
+        rosie_strlcpy(out, "{\"thought\":\"type once\",\"action\":\"TYPE\",\"id\":0,\"arg\":\"I am Rosie agent sending this message\",\"submit\":true}", cap);
     } else if (st == 1) {
-        /* Attempt duplicate TYPE of exact same text -> MUST be skipped by duplicate-TYPE guard! */
-        rosie_strlcpy(out, "{\"thought\":\"retry type\",\"action\":\"TYPE\",\"id\":0,\"arg\":\"Hello world\",\"submit\":true}", cap);
+        /* Attempt REPHRASED duplicate TYPE -> MUST be blocked by fuzzy duplicate-TYPE guard! */
+        rosie_strlcpy(out, "{\"thought\":\"retry type\",\"action\":\"TYPE\",\"id\":0,\"arg\":\"I am Rosie agent, sending this message again\",\"submit\":true}", cap);
     } else if (st == 2 || st == 3 || st == 4) {
         /* Attempt 3 consecutive WATCHes -> 3rd MUST be capped at 2! */
         rosie_strlcpy(out, "{\"thought\":\"wait\",\"action\":\"WATCH\",\"id\":0,\"arg\":\"10\"}", cap);
