@@ -640,6 +640,7 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
         }
 
         float cx = (float)W * 0.5f, cy = (float)H * 0.5f;
+        float s1_bw = 0.0f, s1_bh = 0.0f;
         bool is_anchor = false;
 
         if (has_p1 && p1.kind == ROSIE_GROUND_ANCHOR && p1.som_id >= 1u && p1.som_id <= n_top) {
@@ -653,13 +654,19 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
             else if (p1.anchor_dir == ROSIE_DIR_ABOVE) cy -= shift;
             else if (p1.anchor_dir == ROSIE_DIR_BELOW) cy += shift;
         } else if (has_p1 && p1.kind == ROSIE_GROUND_BOX2D) {
-            rosie_cu_fold_unmap_norm(&fg, (p1.x1 + p1.x2) * 0.5f, (p1.y1 + p1.y2) * 0.5f, &cx, &cy);
+            float x1p = 0.0f, y1p = 0.0f, x2p = 0.0f, y2p = 0.0f;
+            rosie_cu_fold_unmap_norm(&fg, p1.x1, p1.y1, &x1p, &y1p);
+            rosie_cu_fold_unmap_norm(&fg, p1.x2, p1.y2, &x2p, &y2p);
+            cx = (x1p + x2p) * 0.5f;
+            cy = (y1p + y2p) * 0.5f;
+            s1_bw = fabsf(x2p - x1p);
+            s1_bh = fabsf(y2p - y1p);
         } else if (has_p1 && p1.kind == ROSIE_GROUND_XY) {
             rosie_cu_fold_unmap_norm(&fg, p1.x, p1.y, &cx, &cy);
         }
 
-        /* Optional Mid-Zoom on 2.5K-5K unanchored displays */
-        if (max_wh >= 2200 && !is_anchor) {
+        /* Optional Mid-Zoom on 2.5K-5K unanchored displays (skip for already-wide targets like search bars!) */
+        if (max_wh >= 2200 && !is_anchor && s1_bw < 320.0f) {
             int32_t ms = (int32_t)((float)max_wh * 0.36f);
             if (ms < 920) ms = 920;
             if (ms > H) ms = H;
@@ -693,8 +700,12 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
             }
         }
 
-        /* Final 1:1 Native-Resolution Square Microscope Zoom (Context-Preserving when ask_vision_pair is set!) */
-        int32_t fine_side = is_anchor ? 460 : ((max_wh <= 2100) ? 520 : 560);
+        /* Box-Scaled 1:1 Native-Resolution Square Zoom (keeps wide controls like 640px search bars intact!) */
+        int32_t fine_side = is_anchor ? 480 : ((max_wh <= 2100) ? 560 : 640);
+        int32_t box_need = (int32_t)(fmaxf(s1_bw, s1_bh) * 2.2f);
+        if (box_need > fine_side) fine_side = box_need;
+        int32_t min_wh = (W < H) ? W : H;
+        if (fine_side > min_wh) fine_side = min_wh;
         RosieCuRect frect = rosie_cu_ground_clamp_square(W, H, cx, cy, fine_side);
         uint8_t *fc = (uint8_t *)malloc((size_t)frect.w * (size_t)frect.h * 3u);
         uint8_t *fd = (uint8_t *)malloc(768u * 768u * 3u);
@@ -781,6 +792,14 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
         if (z_abs) {
             exclude = frect; has_exclude = true; res.backtracks++;
             if (attempt == 0) continue;
+            /* If Stage-1 located a concrete box on the global view, prefer it over a false zoomed refusal! */
+            if (has_p1 && p1.kind == ROSIE_GROUND_BOX2D) {
+                res.ok = true;
+                res.px = cx;
+                res.py = cy;
+                res.mode = ROSIE_GROUND_MODE_S1_DIRECT;
+                return res;
+            }
             res.target_absent = true;
             res.mode = ROSIE_GROUND_MODE_ABSENT_REFUSED;
             return res;

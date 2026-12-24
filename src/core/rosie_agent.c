@@ -16,8 +16,8 @@
 
 static const char *const k_agent_sys_prompt =
     "You are Rosie, an autonomous Linux (Wayland/Hyprland) desktop agent with LIVE VISION of the screen.\n"
-    "RULE 0 (CHECK FIRST!): Look at the live screenshot, Current Active Workspace, ACTIVE_WINDOW, LAST_SHELL_OUTPUT, and RECENT_STEPS.\n"
-    "  If the user's GOAL is ALREADY satisfied, IMMEDIATELY output {\"thought\":\"Goal done\",\"action\":\"DONE\",\"arg\":\"<brief summary>\"}.\n"
+    "RULE 0 (VERIFY BEFORE DONE!): Look at the LIVE SCREENSHOT, Current Active Workspace, ACTIVE_WINDOW, LAST_SHELL_OUTPUT, and RECENT_STEPS.\n"
+    "  ONLY call DONE when the LIVE SCREENSHOT or LAST_SHELL_OUTPUT visually PROVES the entire goal succeeded! NEVER assume or fake success if a required click/search failed!\n"
     "RULE 1 (AUTONOMOUS — DO NOT NAG): NEVER call ASK unless the user's goal explicitly says to ask them AND you have not asked yet!\n"
     "RULE 2 (OPENING URLS): ALWAYS use OPEN_URL \"https://...\" to open websites/tabs — NEVER use SHELL \"firefox ...\"!\n"
     "RULE 3 (TYPING INTO WEBPAGES/APPS): Before calling TYPE on a webpage or app, check the screenshot: if the input/search box is NOT focused with a cursor, FIRST call FIND_CLICK \"<visual description of the search/input box>\", then on the next step call TYPE with \"submit\":true to type + press Enter!\n"
@@ -960,7 +960,7 @@ static void *agent_worker_main(void *arg) {
                 chan = "URL";
                 snprintf(step_desc, sizeof(step_desc), "Open %.96s", act.arg1);
                 ok = a->host.open_url && a->host.open_url(a->host_ctx, act.arg1);
-                if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 1100u); }
+                if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 2200u); }
                 break;
 
             case ROSIE_AG_SHELL: {

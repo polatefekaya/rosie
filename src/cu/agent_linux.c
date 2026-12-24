@@ -301,8 +301,37 @@ static bool lx_open_url(void *ctx, const char *url) {
     if (!rosie_str_starts_with(url, "http://") && !rosie_str_starts_with(url, "https://")) {
         return false;
     }
-    const char *argv[] = { "xdg-open", url, NULL };
+
+    /* Prefer opening a new tab inside the ALREADY-ACTIVE browser (e.g. Firefox on workspace 2)
+     * instead of spawning a completely different default browser via xdg-open! */
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    const char *browser_bin = NULL;
+    const char *tab_flag    = NULL;
+    if (wctx.app_class && *wctx.app_class) {
+        char *cl = rosie_utf8_tolower(wctx.app_class);
+        if (cl) {
+            if (strstr(cl, "firefox"))       { browser_bin = "firefox";        tab_flag = "--new-tab"; }
+            else if (strstr(cl, "zen"))      { browser_bin = "zen-browser";    tab_flag = "--new-tab"; }
+            else if (strstr(cl, "chromium")) { browser_bin = "chromium";       tab_flag = "--new-tab"; }
+            else if (strstr(cl, "chrome"))   { browser_bin = "google-chrome";  tab_flag = "--new-tab"; }
+            else if (strstr(cl, "brave"))    { browser_bin = "brave";          tab_flag = "--new-tab"; }
+            free(cl);
+        }
+    }
+    vox_compositor_clear(&wctx);
+
     GError *err = NULL;
+    if (browser_bin) {
+        const char *bargv[] = { browser_bin, tab_flag, url, NULL };
+        gboolean ok = g_spawn_async(NULL, (char **)bargv, NULL,
+                                    G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                    NULL, NULL, NULL, &err);
+        if (err) { g_error_free(err); err = NULL; }
+        if (ok == TRUE) return true;
+    }
+
+    const char *argv[] = { "xdg-open", url, NULL };
     gboolean ok = g_spawn_async(NULL, (char **)argv, NULL,
                                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
                                 NULL, NULL, NULL, &err);
@@ -504,15 +533,16 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
 static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !visual_query || !*visual_query || !x_out || !y_out) return false;
-    if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0) {
-        uint8_t *rgb = NULL;
-        int32_t w = 0, h = 0;
-        if (!capture_rgb_via_grim(&rgb, &w, &h)) return false;
+    /* Refresh RGB frame cleanly right before visual grounding so we never ground on a stale frame! */
+    uint8_t *fresh_rgb = NULL;
+    int32_t fw = 0, fh = 0;
+    if (capture_rgb_via_grim(&fresh_rgb, &fw, &fh)) {
         free(la->last_rgb);
-        la->last_rgb = rgb;
-        la->last_w = w;
-        la->last_h = h;
+        la->last_rgb = fresh_rgb;
+        la->last_w = fw;
+        la->last_h = fh;
     }
+    if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0) return false;
 
     const RosieCuVisionBackend *vbe = rosie_cu_gemma_vision_backend();
     if (!vbe || !vbe->ask_vision) return false;
@@ -528,8 +558,9 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
     RosieGroundResult gr = rosie_cu_ground_run(
         &gemma_single, &cfg_copy, la->last_rgb, la->last_w, la->last_h, &la->last_scene, visual_query
     );
-    fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") -> ok=%d abs=%d pos=(%.0f,%.0f) calls=%u\n",
-            visual_query, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0, gr.px, gr.py, gr.vision_calls);
+    fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [frame=%dx%d] -> ok=%d abs=%d pos=(%.0f,%.0f) mode=%s calls=%u\n",
+            visual_query, la->last_w, la->last_h, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0,
+            gr.px, gr.py, rosie_cu_ground_mode_name(gr.mode), gr.vision_calls);
     fflush(stderr);
     if (!gr.ok || gr.target_absent) return false;
     *x_out = (int32_t)(gr.px + 0.5f);
