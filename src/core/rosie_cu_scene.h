@@ -49,7 +49,8 @@ enum {
     ROSIE_SRC_A11Y   = (1u << 0),
     ROSIE_SRC_OCR    = (1u << 1),
     ROSIE_SRC_VISUAL = (1u << 2),
-    ROSIE_SRC_STREAM = (1u << 3) /* optional zero-copy text stream plugin */
+    ROSIE_SRC_STREAM = (1u << 3), /* optional zero-copy text stream plugin */
+    ROSIE_SRC_BRIDGE = (1u << 4)  /* Universal Local Semantic UI Bridge (DOM/Electron/Editor) */
 };
 
 typedef enum {
@@ -62,6 +63,7 @@ typedef enum {
 typedef struct {
     uint32_t    som_id;        /* 1-based Set-of-Mark ID for unambiguous LLM referencing */
     uint32_t    track_id;      /* linked live OC-SORT/Tier-3 track_id (0 if static) */
+    uint32_t    bridge_elem_id;/* optional remote Semantic Bridge element ID (0 if non-bridge) */
     RosieUiRole role;
     uint32_t    state_flags;
     uint32_t    source_mask;
@@ -87,6 +89,8 @@ typedef struct {
     int32_t        height;
     char           app_id[96];
     char           title[192];
+    char           url[256];       /* live document URL when exposed by Universal Bridge */
+    bool           active_editable;/* true when bridge/OS confirms an editable field has focus */
     RosieSceneNode nodes[ROSIE_SCENE_MAX_NODES];
     uint32_t       n_nodes;
     RosieSceneEdge edges[ROSIE_SCENE_MAX_EDGES];

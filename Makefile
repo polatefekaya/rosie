@@ -190,6 +190,9 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_cortex.c \
              src/core/rosie_cu_ground.c \
              src/core/rosie_cu_tools.c \
+             src/core/rosie_cu_bridge.c \
+             src/core/rosie_cu_term.c \
+             src/core/rosie_cu_contracts.c \
              src/core/rosie_skills.c \
              src/core/rosie_chat.c \
              src/core/rosie_agent.c \
@@ -252,7 +255,7 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test cu-gym cu-bench cu-e2e cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
+.PHONY: all clean install uninstall info test cu-gym cu-bench cu-live-bench cu-e2e cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
 
 all: $(TARGET)
 
@@ -325,6 +328,11 @@ cu-bench: $(CU_GEN_DEPS)
 	      src/core/rosie_cu_cortex.c src/cu/retina_vk.c -o build/rosie-cu-bench \
 	      $(shell pkg-config --libs $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
 	./build/rosie-cu-bench
+
+cu-live-bench:
+	@mkdir -p build
+	$(CC) $(CORE_TEST_CFLAGS) tests/cu_live_bench.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o build/rosie-cu-live-bench -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-cu-live-bench
 
 cu-e2e: $(CU_GEN_DEPS)
 	@mkdir -p build

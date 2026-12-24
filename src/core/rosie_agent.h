@@ -137,6 +137,9 @@ typedef struct {
     uint32_t            wm_hits;
     uint32_t            jit_hits;
     uint32_t            tool_hits;
+    uint32_t            bridge_hits;
+    uint32_t            escalate_hits;
+    uint32_t            contract_blocks;
     uint64_t            updated_us;
 } RosieAgentSnapshot;
 
@@ -216,6 +219,19 @@ typedef struct {
 
     /* ---- Milestone 15: Semantic Markdown Skills Directory (`~/.config/rosie/skills`) ---- */
     const char *skills_dir;
+
+    /* ---- Milestone 17: Universal Local Semantic UI Bridge + Stuck-Only Escalation ---- */
+    bool (*bridge_available)(void *ctx);
+    bool (*bridge_click)(void *ctx, uint32_t bridge_elem_id, const char *label_hint);
+    bool (*bridge_type)(void *ctx, uint32_t bridge_elem_id, const char *text, bool submit);
+    bool (*bridge_scroll)(void *ctx, int32_t dy);
+    bool (*bridge_navigate)(void *ctx, const char *url);
+    bool (*bridge_read)(void *ctx, char *out, size_t cap);
+
+    /* Optional stronger planner called ONLY on a single stuck step (`unchanged_streak >= 2`
+     * or `backstep_count >= 1`), immediately dropping back to `decide_next` once unstuck. */
+    bool (*decide_escalate)(void *ctx, const char *sys_prompt, const char *user_prompt,
+                            char *raw_out, size_t raw_cap);
 } RosieAgentHost;
 
 typedef struct RosieAgent RosieAgent;

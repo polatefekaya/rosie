@@ -4,8 +4,11 @@
 
 #include "compositor/compositor.h"
 #include "core/rosie_base.h"
+#include "core/rosie_cu_bridge.h"
+#include "core/rosie_cu_contracts.h"
 #include "core/rosie_cu_ground.h"
 #include "core/rosie_cu_retina.h"
+#include "core/rosie_cu_term.h"
 #include "core/rosie_cu_tiles.h"
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_tracker.h"
@@ -83,6 +86,11 @@ struct RosieLinuxAgent {
     RosieLinuxChatUiCb          chat_cb;
     void                       *chat_cb_ud;
     RosieRemoteClient          *remote_cli;
+
+    /* Milestone 17: Universal Local Semantic UI Bridge + Universal Terminal Delta Engine */
+    RosieCuBridge              *bridge;
+    RosieCuTermTracker          term_trk;
+    char                        term_last_app[96];
 };
 
 /* ---------- Subprocess & JSON Helpers ---------- */
@@ -477,6 +485,12 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
         (void)a11y->snapshot_focused(scene_out, 48u);
     }
 
+    /* 2b) Milestone 17: Universal Semantic UI Bridge (DOM/Electron/Editor) when connected! */
+    if (la->bridge && rosie_cu_bridge_connected(la->bridge) &&
+        !rosie_cu_app_is_terminal(scene_out->app_id)) {
+        (void)rosie_cu_bridge_observe(la->bridge, scene_out, 350);
+    }
+
     /* 3) Perceptual screen capture + Vulkan/C17 tile diff (for deterministic no-op loop guard!) */
     bool got_frame = false;
     if (!la->retina_tried) {
@@ -792,6 +806,111 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
     return true;
 }
 
+static bool lx_bridge_available(void *ctx) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
+           !rosie_cu_app_is_terminal(la->last_scene.app_id);
+}
+
+static bool lx_bridge_click(void *ctx, uint32_t bridge_elem_id, const char *label_hint) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_click(la->bridge, bridge_elem_id, label_hint, 800);
+}
+
+static bool lx_bridge_type(void *ctx, uint32_t bridge_elem_id, const char *text, bool submit) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_type(la->bridge, bridge_elem_id, text, submit, 1000);
+}
+
+static bool lx_bridge_scroll(void *ctx, int32_t dy) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_scroll(la->bridge, dy, 600);
+}
+
+static bool lx_bridge_navigate(void *ctx, const char *url) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_navigate(la->bridge, url, 1200);
+}
+
+static bool lx_bridge_read(void *ctx, char *out, size_t cap) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_read_text(la->bridge, out, cap, 1000);
+}
+
+/* Stuck-Only Tiered Planner Escalation (model-agnostic OpenAI-compatible endpoint).
+ * Fires ONLY on a single stuck step (`unchanged_streak >= 2` or `backstep_count >= 1`). */
+static bool lx_decide_escalate(void *ctx, const char *sys_prompt, const char *user_prompt,
+                               char *raw_out, size_t raw_cap) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la || !sys_prompt || !user_prompt || !raw_out || raw_cap == 0u) return false;
+    raw_out[0] = '\0';
+
+    pthread_mutex_lock(&la->cfg_mu);
+    char url[256] = "", model[128] = "", apikey[256] = "";
+    if (la->cfg.agent_escalate_url)     rosie_strlcpy(url, la->cfg.agent_escalate_url, sizeof(url));
+    if (la->cfg.agent_escalate_model)   rosie_strlcpy(model, la->cfg.agent_escalate_model, sizeof(model));
+    if (la->cfg.agent_escalate_api_key) rosie_strlcpy(apikey, la->cfg.agent_escalate_api_key, sizeof(apikey));
+    pthread_mutex_unlock(&la->cfg_mu);
+
+    if (!url[0] || !model[0]) return false;
+
+    RosieStr body;
+    rosie_str_init(&body, strlen(sys_prompt) + strlen(user_prompt) + 256u);
+    rosie_str_append(&body, "{\"model\":\"");
+    rosie_json_append_escaped(&body, model);
+    rosie_str_append(&body, "\",\"temperature\":0,\"max_tokens\":256,\"messages\":[{\"role\":\"system\",\"content\":\"");
+    rosie_json_append_escaped(&body, sys_prompt);
+    rosie_str_append(&body, "\"},{\"role\":\"user\",\"content\":\"");
+    rosie_json_append_escaped(&body, user_prompt);
+    rosie_str_append(&body, "\"}]}");
+
+    const char *rt = g_get_user_runtime_dir();
+    g_autofree char *req_path = g_build_filename(rt ? rt : "/tmp", "rosie-escalate-req.json", NULL);
+    bool wrote = rosie_fs_write_atomic(req_path, body.data ? body.data : "{}", body.len);
+    rosie_str_clear(&body);
+    if (!wrote) return false;
+
+    char auth_hdr[300] = "";
+    if (apikey[0]) snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", apikey);
+
+    char data_arg[320];
+    snprintf(data_arg, sizeof(data_arg), "@%s", req_path);
+
+    const char *argv_auth[] = {
+        "curl", "-sS", "--max-time", "20", "-H", "Content-Type: application/json",
+        "-H", auth_hdr, "-d", data_arg, url, NULL
+    };
+    const char *argv_noauth[] = {
+        "curl", "-sS", "--max-time", "20", "-H", "Content-Type: application/json",
+        "-d", data_arg, url, NULL
+    };
+
+    int rc = -1;
+    g_autofree char *resp = spawn_capture_stdout(apikey[0] ? argv_auth : argv_noauth, &rc);
+    unlink(req_path);
+    if (rc != 0 || !resp || !*resp) return false;
+
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, resp, -1, NULL)) return false;
+    JsonNode *root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return false;
+    JsonObject *obj = json_node_get_object(root);
+    if (!json_object_has_member(obj, "choices")) return false;
+    JsonArray *choices = json_object_get_array_member(obj, "choices");
+    if (!choices || json_array_get_length(choices) == 0u) return false;
+    JsonObject *c0 = json_array_get_object_element(choices, 0u);
+    if (!c0 || !json_object_has_member(c0, "message")) return false;
+    JsonObject *msg = json_object_get_object_member(c0, "message");
+    if (!msg || !json_object_has_member(msg, "content")) return false;
+    const char *content = json_object_get_string_member(msg, "content");
+    if (!content || !*content) return false;
+
+    rosie_strlcpy(raw_out, content, raw_cap);
+    fprintf(stderr, "rosie-agent: decide_escalate [%s] -> %.200s\n", model, raw_out);
+    fflush(stderr);
+    return true;
+}
+
 static bool lx_get_cursor_pos(void *ctx, int32_t *x_out, int32_t *y_out) {
     (void)ctx;
     if (!x_out || !y_out) return false;
@@ -986,38 +1105,57 @@ static void copy_tail_compact(const char *src, char *out, size_t cap) {
     rosie_str_trim_inplace(out);
 }
 
-static bool lx_read_terminal(void *ctx, char *out, size_t cap) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    if (!la || !out || cap == 0) return false;
-    out[0] = '\0';
+static char *capture_raw_terminal_text(const char *app) {
+    if (!app || !rosie_cu_app_is_terminal(app)) return NULL;
 
-    /* Only try native terminal IPC when the active window is a terminal emulator */
-    const char *app = la->last_scene.app_id;
-    bool is_kitty = (app[0] && g_ascii_strncasecmp(app, "kitty", 5) == 0);
-    bool is_term = is_kitty || strstr(app, "alacritty") || strstr(app, "ghostty") ||
-                   strstr(app, "wezterm") || strstr(app, "foot") || strstr(app, "tmux");
-    if (!is_term) return false;
-
-    if (is_kitty) {
+    if (g_ascii_strncasecmp(app, "kitty", 5) == 0) {
         int rc = -1;
         const char *argv[] = { "timeout", "1", "kitty", "@", "get-text", "--extent=screen", NULL };
-        g_autofree char *txt = spawn_capture_stdout(argv, &rc);
-        if (rc == 0 && txt && *txt) {
-            copy_tail_compact(txt, out, cap);
-            return out[0] != '\0';
-        }
+        char *txt = spawn_capture_stdout(argv, &rc);
+        if (rc == 0 && txt && *txt) return txt;
+        g_free(txt);
     }
-    /* Fallback: active tmux pane if running inside tmux */
+    if (strstr(app, "wezterm") != NULL) {
+        int rc = -1;
+        const char *argv[] = { "timeout", "1", "wezterm", "cli", "get-text", NULL };
+        char *txt = spawn_capture_stdout(argv, &rc);
+        if (rc == 0 && txt && *txt) return txt;
+        g_free(txt);
+    }
+    /* Universal fallback: active tmux pane if running inside tmux */
     {
         int rc = -1;
-        const char *argv[] = { "timeout", "1", "tmux", "capture-pane", "-p", "-S", "-40", NULL };
-        g_autofree char *txt = spawn_capture_stdout(argv, &rc);
-        if (rc == 0 && txt && *txt) {
-            copy_tail_compact(txt, out, cap);
-            return out[0] != '\0';
-        }
+        const char *argv[] = { "timeout", "1", "tmux", "capture-pane", "-p", "-S", "-60", NULL };
+        char *txt = spawn_capture_stdout(argv, &rc);
+        if (rc == 0 && txt && *txt) return txt;
+        g_free(txt);
     }
-    return false;
+    return NULL;
+}
+
+static bool lx_read_terminal(void *ctx, char *out, size_t cap) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la || !out || cap == 0u) return false;
+    out[0] = '\0';
+
+    const char *app = la->last_scene.app_id;
+    g_autofree char *raw = capture_raw_terminal_text(app);
+    if (!raw || !*raw) return false;
+
+    if (strcmp(la->term_last_app, app) != 0) {
+        rosie_cu_term_reset(&la->term_trk);
+        rosie_strlcpy(la->term_last_app, app, sizeof(la->term_last_app));
+    }
+
+    /* Strip ANSI/OSC/spinners and extract clean only-new-lines delta (or clean tail if quiet) */
+    char delta[1024] = "";
+    RosieCuTermUpdate upd = rosie_cu_term_update(&la->term_trk, raw, delta, sizeof(delta));
+    if (upd.has_delta && delta[0]) {
+        copy_tail_compact(delta, out, cap);
+    } else {
+        (void)rosie_cu_term_tail(&la->term_trk, 18u, out, cap);
+    }
+    return out[0] != '\0';
 }
 
 static uint32_t lx_ocr_scene(void *ctx, RosieSceneGraph *scene_io) {
@@ -1157,7 +1295,55 @@ static bool lx_watch_until_calm(void *ctx, uint32_t max_secs, RosieWatchCalmResu
                                 char *delta_summary_out, size_t delta_cap) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !res_out) return false;
+    memset(res_out, 0, sizeof(*res_out));
     if (delta_summary_out && delta_cap > 0) delta_summary_out[0] = '\0';
+
+    /* Fast deterministic Terminal Prompt-Idle + New-Lines-Only Watcher (0 OCR, 0 spinner false positives!) */
+    if (rosie_cu_app_is_terminal(la->last_scene.app_id)) {
+        g_autofree char *probe = capture_raw_terminal_text(la->last_scene.app_id);
+        if (probe && *probe) {
+            RosieCuTermTracker wtrk;
+            rosie_cu_term_init(&wtrk);
+            (void)rosie_cu_term_update(&wtrk, probe, NULL, 0u);
+
+            RosieStr acc;
+            rosie_str_init(&acc, 512);
+            uint32_t total_new = 0u;
+            uint32_t poll_ms = 350u;
+            uint32_t max_iters = (max_secs * 1000u) / poll_ms;
+            if (max_iters < 3u) max_iters = 3u;
+            int64_t t0 = rosie_time_monotonic_us();
+
+            for (uint32_t it = 0u; it < max_iters && !atomic_load(&la->stop_watch); it++) {
+                tb_host_sleep(la, poll_ms);
+                g_autofree char *raw = capture_raw_terminal_text(la->last_scene.app_id);
+                if (!raw || !*raw) continue;
+                char step_delta[512] = "";
+                RosieCuTermUpdate upd = rosie_cu_term_update(&wtrk, raw, step_delta, sizeof(step_delta));
+                if (upd.has_delta && step_delta[0]) {
+                    if (acc.len > 0u) rosie_str_append_char(&acc, '\n');
+                    rosie_str_append(&acc, step_delta);
+                    total_new += upd.new_lines;
+                }
+                if (upd.settled && (total_new > 0u || it >= 2u)) {
+                    res_out->settled = true;
+                    break;
+                }
+            }
+            res_out->semantic_events = total_new;
+            res_out->elapsed_ms = (uint32_t)((rosie_time_monotonic_us() - t0) / 1000);
+            if (delta_summary_out && delta_cap > 0u) {
+                if (acc.len > 0u && acc.data) {
+                    copy_tail_compact(acc.data, delta_summary_out, delta_cap);
+                } else {
+                    (void)rosie_cu_term_tail(&wtrk, 12u, delta_summary_out, delta_cap);
+                }
+            }
+            rosie_str_clear(&acc);
+            return true;
+        }
+    }
+
     ensure_toolbelt_init(la);
 
     uint32_t poll_ms = 400u;
@@ -1307,9 +1493,10 @@ static void write_agent_runtime_files(RosieLinuxAgent *la, const RosieAgentSnaps
     rosie_json_append_escaped(&js, snap->status_line);
     rosie_str_append(&js, "\",\"prompt\":\"");
     rosie_json_append_escaped(&js, snap->prompt_text);
-    rosie_str_append_fmt(&js, "\",\"stats\":{\"wm\":%u,\"a11y\":%u,\"vision\":%u,\"shell\":%u,\"jit\":%u,\"tools\":%u},\"trail\":[",
+    rosie_str_append_fmt(&js, "\",\"stats\":{\"wm\":%u,\"a11y\":%u,\"vision\":%u,\"shell\":%u,\"jit\":%u,\"tools\":%u,\"bridge\":%u,\"escalate\":%u,\"contracts\":%u},\"trail\":[",
                          snap->wm_hits, snap->a11y_hits, snap->vision_hits, snap->shell_hits,
-                         snap->jit_hits, snap->tool_hits);
+                         snap->jit_hits, snap->tool_hits, snap->bridge_hits,
+                         snap->escalate_hits, snap->contract_blocks);
     for (uint32_t i = 0; i < snap->trail_count; i++) {
         if (i > 0u) rosie_str_append_char(&js, ',');
         rosie_str_append_fmt(&js, "{\"step\":%u,\"ch\":\"", snap->trail[i].step_num);
@@ -1403,10 +1590,20 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     pthread_mutex_init(&la->chat_mu, NULL);
     pthread_mutex_init(&la->chat_turn_mu, NULL);
     rosie_chat_init(&la->chat);
+    rosie_cu_term_init(&la->term_trk);
     reload_owned_config(la);
     vox_paths_init(&la->paths);
     la->ui_cb = on_ui_snap;
     la->ui_userdata = userdata;
+    if (la->cfg.agent_bridge_enabled) {
+        uint16_t bport = (la->cfg.agent_bridge_port > 0 && la->cfg.agent_bridge_port <= 65535)
+                         ? (uint16_t)la->cfg.agent_bridge_port : ROSIE_CU_BRIDGE_DEFAULT_PORT;
+        la->bridge = rosie_cu_bridge_start(bport);
+        if (la->bridge) {
+            fprintf(stderr, "rosie-agent: Universal Semantic UI Bridge listening on ws://127.0.0.1:%u\n",
+                    (unsigned)rosie_cu_bridge_port(la->bridge));
+        }
+    }
     la->specialist = rosie_vision_specialist_new();
     if (la->specialist && la->cfg.agent_vision_model) {
         rosie_vision_specialist_select(la->specialist, la->cfg.agent_vision_model);
@@ -1453,6 +1650,13 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .diff_after_action = lx_diff_after_action,
         .uijit_path        = (la->cfg.agent_uijit_enabled && la->uijit_path[0]) ? la->uijit_path : NULL,
         .skills_dir        = la->skills_dir[0] ? la->skills_dir : NULL,
+        .bridge_available  = lx_bridge_available,
+        .bridge_click      = lx_bridge_click,
+        .bridge_type       = lx_bridge_type,
+        .bridge_scroll     = lx_bridge_scroll,
+        .bridge_navigate   = lx_bridge_navigate,
+        .bridge_read       = lx_bridge_read,
+        .decide_escalate   = lx_decide_escalate,
     };
     la->agent = rosie_agent_new(&host, la);
     if (!la->agent) {
@@ -1472,6 +1676,10 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     if (la->agent) {
         rosie_agent_free(la->agent);
         la->agent = NULL;
+    }
+    if (la->bridge) {
+        rosie_cu_bridge_stop(la->bridge);
+        la->bridge = NULL;
     }
     if (la->tiles_inited) {
         rosie_cu_tiles_free(&la->tiles);

@@ -6,6 +6,7 @@
 #include "core/rosie_agent.h"
 
 #include "core/rosie_base.h"
+#include "core/rosie_cu_contracts.h"
 #include "core/rosie_skills.h"
 
 #include <ctype.h>
@@ -125,6 +126,10 @@ struct RosieAgent {
     uint64_t           last_typed_win;
     char               last_act_sig[128];
     bool               last_act_ok;
+    bool               had_mutating_action;
+    bool               last_mutating_ok;
+    uint32_t           done_reject_count;
+    bool               escalated_last_step;
     char               banned_sigs[8][96];
     uint32_t           n_banned_sigs;
 };
@@ -691,9 +696,14 @@ static void build_step_prompt(const RosieAgent *a,
         rosie_str_append_fmt(&s, "OPEN_WINDOWS:\n%s\n", windows_list);
     }
     if (scene) {
-        rosie_str_append_fmt(&s, "ACTIVE_WINDOW: app=\"%s\" title=\"%s\"\n",
+        rosie_str_append_fmt(&s, "ACTIVE_WINDOW: app=\"%s\" title=\"%s\"",
                              scene->app_id[0] ? scene->app_id : "unknown",
                              scene->title[0]  ? scene->title  : "");
+        if (scene->url[0]) {
+            rosie_str_append_fmt(&s, " url=\"%.140s\" active_editable=%s",
+                                 scene->url, scene->active_editable ? "yes" : "no");
+        }
+        rosie_str_append_char(&s, '\n');
     }
     if (clip_preview && *clip_preview) {
         rosie_str_append_fmt(&s, "CLIPBOARD: %.120s\n", clip_preview);
@@ -733,10 +743,15 @@ static void build_step_prompt(const RosieAgent *a,
             }
             int32_t cx = n->rect.x + n->rect.w / 2;
             int32_t cy = n->rect.y + n->rect.h / 2;
-            rosie_str_append_fmt(&s, "  [%u] %s \"%s\" @(%d,%d)%s\n",
+            rosie_str_append_fmt(&s, "  [%u] %s \"%s\" @(%d,%d)%s%s",
                                  i + 1u, rname, n->label[0] ? n->label : "(unlabeled)",
                                  cx, cy,
-                                 (n->state_flags & ROSIE_UI_STATE_FOCUSED) ? " [FOCUSED]" : "");
+                                 (n->state_flags & ROSIE_UI_STATE_FOCUSED)  ? " [FOCUSED]"  : "",
+                                 (n->state_flags & ROSIE_UI_STATE_EDITABLE) ? " [EDITABLE]" : "");
+            if (n->value[0]) {
+                rosie_str_append_fmt(&s, " val=\"%.40s\"", n->value);
+            }
+            rosie_str_append_char(&s, '\n');
         }
     } else {
         rosie_str_append(&s, "A11Y_ELEMENTS: (none exposed — use FOCUS_WIN, KEY, SHELL, or FIND_CLICK)\n");
@@ -1253,21 +1268,43 @@ static void *agent_worker_main(void *arg) {
             rosie_strlcpy(a->snap.active_app, scene->app_id[0] ? scene->app_id : "desktop", sizeof(a->snap.active_app));
             char prompt_buf[4096];
             build_step_prompt(a, win_list, clip_buf, scene, prompt_buf, sizeof(prompt_buf));
-            rosie_strlcpy(a->snap.channel, "Gemma 4", sizeof(a->snap.channel));
+            bool should_escalate = (a->host.decide_escalate != NULL) &&
+                                   (a->unchanged_streak >= 2u || a->backstep_count >= 1u) &&
+                                   !a->escalated_last_step;
+            rosie_strlcpy(a->snap.channel, should_escalate ? "Escalate" : "Gemma 4", sizeof(a->snap.channel));
             a->snap.phase = ROSIE_APHASE_THINKING;
-            rosie_strlcpy(a->snap.status_line, "Thinking", sizeof(a->snap.status_line));
+            rosie_strlcpy(a->snap.status_line, should_escalate ? "Escalating stuck step" : "Thinking",
+                          sizeof(a->snap.status_line));
             agent_emit_snapshot_locked(a);
             pthread_mutex_unlock(&a->mu);
 
             if (atomic_load(&a->stop_req)) continue;
 
-            /* 2) Decide single next step with resident Gemma 4 E4B */
+            /* 2) Decide single next step: fast local model by default; stuck-only escalation on deadlock! */
             char raw_resp[512] = "";
-            bool got_dec = a->host.decide_next &&
-                           a->host.decide_next(a->host_ctx, k_agent_sys_prompt, prompt_buf, raw_resp, sizeof(raw_resp));
+            bool got_dec = false;
+            if (should_escalate) {
+                got_dec = a->host.decide_escalate(a->host_ctx, k_agent_sys_prompt, prompt_buf,
+                                                  raw_resp, sizeof(raw_resp));
+                if (got_dec) {
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.escalate_hits++;
+                    a->escalated_last_step = true;
+                    pthread_mutex_unlock(&a->mu);
+                }
+            }
+            if (!got_dec) {
+                got_dec = a->host.decide_next &&
+                          a->host.decide_next(a->host_ctx, k_agent_sys_prompt, prompt_buf,
+                                              raw_resp, sizeof(raw_resp));
+                pthread_mutex_lock(&a->mu);
+                a->escalated_last_step = false;
+                pthread_mutex_unlock(&a->mu);
+            }
             if (!got_dec || !rosie_agent_parse_action(raw_resp, &act)) {
                 pthread_mutex_lock(&a->mu);
-                agent_push_trail_locked(a, cur_step, "Gemma 4", "Unparseable action reply", "retry", false);
+                agent_push_trail_locked(a, cur_step, should_escalate ? "Escalate" : "Gemma 4",
+                                        "Unparseable action reply", "retry", false);
                 a->unchanged_streak++;
                 pthread_mutex_unlock(&a->mu);
                 agent_sleep(a, 150u);
@@ -1477,6 +1514,29 @@ static void *agent_worker_main(void *arg) {
             }
 
             case ROSIE_AG_DONE: {
+                /* Contract 3 (Pre-DONE Evidence Guard): refuse premature DONE when last mutating
+                 * step failed / had 0 verified effect, unless forced by idempotent completion!
+                 */
+                if (!force_done_idempotent) {
+                    pthread_mutex_lock(&a->mu);
+                    RosieContractVerdict dv = rosie_cu_contract_pre_done(
+                        a->had_mutating_action, a->last_mutating_ok,
+                        a->plan_idx, a->n_plan_steps, act.arg1, a->done_reject_count
+                    );
+                    if (dv.status == ROSIE_CONTRACT_REJECT) {
+                        a->done_reject_count++;
+                        a->snap.contract_blocks++;
+                        rosie_strlcpy(a->recovery_hint, dv.hint, sizeof(a->recovery_hint));
+                        agent_push_trail_locked(a, cur_step, "Contract", dv.reason, "blocked-done", false);
+                        rosie_strlcpy(a->snap.channel, "Contract", sizeof(a->snap.channel));
+                        rosie_strlcpy(a->snap.status_line, "Verifying completion", sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        continue;
+                    }
+                    pthread_mutex_unlock(&a->mu);
+                }
+
                 /* Spoken-Answer Discipline: NEVER speak internal chain-of-thought boilerplate!
                  * Prefer real explicit DONE arg -> LOOK visual answer -> WATCH/NOTIFY summary -> "Done."
                  */
@@ -1752,13 +1812,23 @@ static void *agent_worker_main(void *arg) {
                         continue;
                     }
                 }
-                /* Drop A: Lossless Terminal Read -> Fallback C17 PP-OCRv4 + A11y into Bank-2 & WeaveMem! */
+                /* Drop A / M17: Lossless Terminal -> Universal Bridge DOM Read -> PP-OCRv4 + A11y! */
                 chan = "Read";
                 char rbuf[1024] = "";
                 bool got_term = a->host.read_terminal && a->host.read_terminal(a->host_ctx, rbuf, sizeof(rbuf));
                 if (got_term && rbuf[0]) {
                     chan = "Term";
                     snprintf(step_desc, sizeof(step_desc), "Read terminal (%zu chars)", strlen(rbuf));
+                    ok = true;
+                } else if (!rosie_cu_app_is_terminal(scene->app_id) &&
+                           a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
+                           a->host.bridge_read && a->host.bridge_read(a->host_ctx, rbuf, sizeof(rbuf)) &&
+                           rbuf[0]) {
+                    chan = "Bridge";
+                    snprintf(step_desc, sizeof(step_desc), "Read page (%zu chars)", strlen(rbuf));
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.bridge_hits++;
+                    pthread_mutex_unlock(&a->mu);
                     ok = true;
                 } else {
                     RosieSceneGraph rsc = *scene;
@@ -1935,8 +2005,19 @@ static void *agent_worker_main(void *arg) {
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
-                ok = a->host.open_url && a->host.open_url(a->host_ctx, act.arg1);
-                if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 2200u); }
+                if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
+                    a->host.bridge_navigate && a->host.bridge_navigate(a->host_ctx, act.arg1)) {
+                    chan = "Bridge";
+                    ok = true;
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.bridge_hits++;
+                    pthread_mutex_unlock(&a->mu);
+                    mutates_ui = true;
+                    agent_sleep(a, 900u);
+                } else {
+                    ok = a->host.open_url && a->host.open_url(a->host_ctx, act.arg1);
+                    if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 2200u); }
+                }
                 break;
             }
 
@@ -1968,15 +2049,25 @@ static void *agent_worker_main(void *arg) {
 
             case ROSIE_AG_CLICK_A11Y:
                 chan = "A11y";
-                if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
+                if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes) {
                     const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
                     int32_t cx = n->rect.x + n->rect.w / 2;
                     int32_t cy = n->rect.y + n->rect.h / 2;
                     snprintf(step_desc, sizeof(step_desc), "Clicking %.64s", n->label[0] ? n->label : "button");
-                    ok = a->host.input->click(cx, cy, 1, false);
+                    bool via_bridge = ((n->source_mask & ROSIE_SRC_BRIDGE) != 0u &&
+                                       n->bridge_elem_id > 0u &&
+                                       a->host.bridge_click != NULL &&
+                                       a->host.bridge_click(a->host_ctx, n->bridge_elem_id, n->label));
+                    if (via_bridge) {
+                        chan = "Bridge";
+                        ok = true;
+                    } else if (a->host.input && a->host.input->click) {
+                        ok = a->host.input->click(cx, cy, 1, false);
+                    }
                     if (ok) {
                         pthread_mutex_lock(&a->mu);
-                        a->snap.a11y_hits++;
+                        if (via_bridge) a->snap.bridge_hits++;
+                        else            a->snap.a11y_hits++;
                         a->snap.phase = ROSIE_APHASE_ACTING;
                         a->snap.last_click_x = cx;
                         a->snap.last_click_y = cy;
@@ -2052,6 +2143,28 @@ static void *agent_worker_main(void *arg) {
                     pthread_mutex_unlock(&a->mu);
                     continue;
                 }
+                /* Contract 1 (Pre-Type Focus Guard): never blind-type into thin air! */
+                {
+                    RosieContractVerdict ptv = rosie_cu_contract_pre_type(scene, act.a11y_id);
+                    if (ptv.status == ROSIE_CONTRACT_REJECT) {
+                        pthread_mutex_lock(&a->mu);
+                        a->snap.contract_blocks++;
+                        a->unchanged_streak++;
+                        a->had_mutating_action = true;
+                        a->last_mutating_ok = false;
+                        rosie_strlcpy(a->recovery_hint, ptv.hint, sizeof(a->recovery_hint));
+                        agent_push_trail_locked(a, cur_step, "Contract", ptv.reason, "focus-block", false);
+                        rosie_strlcpy(a->snap.channel, "Contract", sizeof(a->snap.channel));
+                        rosie_strlcpy(a->snap.status_line, "Focusing input first", sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        continue;
+                    }
+                    if (ptv.status == ROSIE_CONTRACT_AUTO_FIX && act.a11y_id == 0u) {
+                        act.a11y_id = ptv.auto_focus_som_id;
+                    }
+                }
+
                 if (strlen(txt) > 36u) rosie_strlcpy(step_desc, "Typing your message", sizeof(step_desc));
                 else                   snprintf(step_desc, sizeof(step_desc), "Typing %.36s", txt);
                 pthread_mutex_lock(&a->mu);
@@ -2059,15 +2172,35 @@ static void *agent_worker_main(void *arg) {
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
-                if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
-                    const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
-                    a->host.input->click(n->rect.x + n->rect.w / 2, n->rect.y + n->rect.h / 2, 1, false);
-                    agent_sleep(a, 80u);
+
+                bool typed_via_bridge = false;
+                if (a->host.bridge_type) {
+                    if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes) {
+                        const RosieSceneNode *tn = &scene->nodes[act.a11y_id - 1u];
+                        if ((tn->source_mask & ROSIE_SRC_BRIDGE) && tn->bridge_elem_id > 0u) {
+                            typed_via_bridge = a->host.bridge_type(a->host_ctx, tn->bridge_elem_id, txt, act.submit);
+                        }
+                    } else if (scene->url[0] && scene->active_editable) {
+                        typed_via_bridge = a->host.bridge_type(a->host_ctx, 0u, txt, act.submit);
+                    }
                 }
-                ok = a->host.input && a->host.input->type_utf8 && a->host.input->type_utf8(txt);
-                if (ok && act.submit && a->host.input && a->host.input->key_combo) {
-                    agent_sleep(a, 60u);
-                    a->host.input->key_combo("Return");
+                if (typed_via_bridge) {
+                    chan = "Bridge";
+                    ok = true;
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.bridge_hits++;
+                    pthread_mutex_unlock(&a->mu);
+                } else {
+                    if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
+                        const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
+                        a->host.input->click(n->rect.x + n->rect.w / 2, n->rect.y + n->rect.h / 2, 1, false);
+                        agent_sleep(a, 80u);
+                    }
+                    ok = a->host.input && a->host.input->type_utf8 && a->host.input->type_utf8(txt);
+                    if (ok && act.submit && a->host.input && a->host.input->key_combo) {
+                        agent_sleep(a, 60u);
+                        a->host.input->key_combo("Return");
+                    }
                 }
                 if (ok) {
                     rosie_strlcpy(a->last_typed_text, txt, sizeof(a->last_typed_text));
@@ -2089,7 +2222,15 @@ static void *agent_worker_main(void *arg) {
                 chan = "Scroll";
                 snprintf(step_desc, sizeof(step_desc), "Scroll %s (%d)", act.scroll_dy < 0 ? "up" : "down",
                          act.scroll_dy < 0 ? -act.scroll_dy : act.scroll_dy);
-                ok = a->host.input && a->host.input->scroll && a->host.input->scroll(640, 400, 0, act.scroll_dy);
+                if (scene->url[0] && a->host.bridge_scroll && a->host.bridge_scroll(a->host_ctx, act.scroll_dy)) {
+                    chan = "Bridge";
+                    ok = true;
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.bridge_hits++;
+                    pthread_mutex_unlock(&a->mu);
+                } else {
+                    ok = a->host.input && a->host.input->scroll && a->host.input->scroll(640, 400, 0, act.scroll_dy);
+                }
                 if (ok) mutates_ui = true;
                 break;
 
@@ -2137,24 +2278,30 @@ static void *agent_worker_main(void *arg) {
 
         const char *outcome = ok ? (from_uijit ? "jit" : "ok") : "failed";
         bool step_ok = ok;
+        RosieContractVerdict post_v = { .status = ROSIE_CONTRACT_PASS };
+        if (ok && mutates_ui) {
+            post_v = rosie_cu_contract_post_action(
+                act.kind,
+                (act.kind == ROSIE_AG_TYPE) ? a->last_typed_text : NULL,
+                scene, &post_sc, post_changed, NULL
+            );
+        }
         if (!ok) {
             a->unchanged_streak++;
             agent_ban_sig_locked(a, sig);
             step_ok = false;
-        } else if (mutates_ui && post_changed == 0u && act.kind != ROSIE_AG_WORKSPACE) {
+        } else if (mutates_ui && post_v.status == ROSIE_CONTRACT_REJECT) {
             a->unchanged_streak++;
+            a->snap.contract_blocks++;
             agent_ban_sig_locked(a, sig);
-            outcome = "no-op (0 tiles)";
+            outcome = "no-op (contract)";
             step_ok = false;
-            if (act.kind == ROSIE_AG_TYPE) {
-                rosie_strlcpy(
-                    a->recovery_hint,
-                    "TYPE produced 0 screen changes because no text box is focused! Call FIND_CLICK \"<search/input box>\" FIRST to click & focus it, then call TYPE!",
-                    sizeof(a->recovery_hint)
-                );
+            if (post_v.hint[0]) {
+                rosie_strlcpy(a->recovery_hint, post_v.hint, sizeof(a->recovery_hint));
             }
         } else {
             a->unchanged_streak = 0u;
+            a->escalated_last_step = false;
             a->n_banned_sigs = 0u;
             a->recovery_hint[0] = '\0';
             if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
@@ -2164,6 +2311,10 @@ static void *agent_worker_main(void *arg) {
                 for (char *q = low_next; *q; q++) *q = (char)tolower((unsigned char)*q);
                 if (strstr(low_next, "enter") || strstr(low_next, "return")) a->plan_idx++;
             }
+        }
+        if (mutates_ui) {
+            a->had_mutating_action = true;
+            a->last_mutating_ok    = step_ok;
         }
 
         /* Bank-4 Causal Episode + O(1) Dead-End Table */
@@ -2293,6 +2444,10 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->last_diff_text[0] = '\0';
     a->last_act_sig[0] = '\0';
     a->last_act_ok = false;
+    a->had_mutating_action = false;
+    a->last_mutating_ok = false;
+    a->done_reject_count = 0u;
+    a->escalated_last_step = false;
     a->last_typed_text[0] = '\0';
     a->last_typed_step = 0u;
     a->last_typed_win  = 0u;

@@ -74,17 +74,19 @@ int32_t rosie_scene_upsert_node(RosieSceneGraph *g, const RosieSceneNode *cand, 
         RosieSceneNode *dst = &g->nodes[best];
         dst->source_mask |= cand->source_mask;
         dst->state_flags |= cand->state_flags;
-        /* A11y metadata takes precedence for role/box; OCR fills missing labels cleanly */
-        if ((cand->source_mask & ROSIE_SRC_A11Y) && !(dst->source_mask & ROSIE_SRC_A11Y)) {
+        /* Bridge/A11y metadata takes precedence for role/box; OCR fills missing labels cleanly */
+        if ((cand->source_mask & (ROSIE_SRC_BRIDGE | ROSIE_SRC_A11Y)) &&
+            !(dst->source_mask & (ROSIE_SRC_BRIDGE | ROSIE_SRC_A11Y))) {
             if (cand->role != ROSIE_ROLE_UNKNOWN) dst->role = cand->role;
             dst->rect = cand->rect;
         } else if (dst->role == ROSIE_ROLE_UNKNOWN || dst->role == ROSIE_ROLE_VISUAL_BLOB) {
             if (cand->role != ROSIE_ROLE_UNKNOWN) dst->role = cand->role;
         }
+        if (cand->bridge_elem_id > 0u) dst->bridge_elem_id = cand->bridge_elem_id;
         if (dst->label[0] == '\0' && cand->label[0] != '\0') {
             snprintf(dst->label, sizeof(dst->label), "%s", cand->label);
         }
-        if (dst->value[0] == '\0' && cand->value[0] != '\0') {
+        if (cand->value[0] != '\0' && (dst->value[0] == '\0' || (cand->source_mask & ROSIE_SRC_BRIDGE))) {
             snprintf(dst->value, sizeof(dst->value), "%s", cand->value);
         }
         if (cand->track_id > 0u) dst->track_id = cand->track_id;
@@ -209,10 +211,13 @@ void rosie_scene_finalize(RosieSceneGraph *g, const RosieCuTileEngine *tiles,
         }
     }
 
-    /* 4. Deterministic structural hash (roles + labels + states; immune to animations!) */
+    /* 4. Deterministic structural hash (roles + labels + states + url; immune to animations!) */
     uint64_t h = 14695981039346656037ULL;
     h = fnv_str(h, g->app_id);
     h = fnv_str(h, g->title);
+    h = fnv_str(h, g->url);
+    h ^= (uint64_t)(g->active_editable ? 1u : 0u);
+    h *= 1099511628211ULL;
     for (uint32_t i = 0; i < g->n_nodes; i++) {
         const RosieSceneNode *n = &g->nodes[i];
         if (n->role == ROSIE_ROLE_VISUAL_BLOB && n->label[0] == '\0') continue;
@@ -257,8 +262,10 @@ const RosieSceneNode *rosie_scene_find_label(const RosieSceneGraph *g, const cha
 size_t rosie_scene_format_compact(const RosieSceneGraph *g, char *out, size_t out_cap) {
     if (!g || !out || out_cap == 0u) return 0u;
     size_t pos = 0u;
-    int w = snprintf(out, out_cap, "WIN[%s] \"%s\" (%dx%d) nodes=%u:\n",
-                     g->app_id[0] ? g->app_id : "unknown", g->title, g->width, g->height, g->n_nodes);
+    int w = snprintf(out, out_cap, "WIN[%s] \"%s\"%s%s (%dx%d) nodes=%u:\n",
+                     g->app_id[0] ? g->app_id : "unknown", g->title,
+                     g->url[0] ? " url=" : "", g->url[0] ? g->url : "",
+                     g->width, g->height, g->n_nodes);
     if (w < 0) return 0u;
     pos = ((size_t)w < out_cap) ? (size_t)w : (out_cap - 1u);
 

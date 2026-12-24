@@ -243,7 +243,7 @@ typedef struct {
     /* Customizable global keyboard shortcuts ([shortcuts] in config.toml, live-synced to compositor). */
     char                   *shortcuts[ROSIE_SC_COUNT]; /* "" = unbound, else e.g. "Ctrl+Alt+M" */
 
-    /* Hybrid Desktop Agent settings ([agent] in config.toml — Milestone 13). */
+    /* Hybrid Desktop Agent settings ([agent] in config.toml — Milestone 13 & 17). */
     bool                    agent_enabled;           /* enable hybrid OS agent via voice/CLI (default true) */
     int                     agent_max_steps;         /* max steps per mission (0 = 80/unlimited, default 20) */
     bool                    agent_ocr_enabled;       /* local ONNX OCR text grounding (0 MB VRAM, default true) */
@@ -252,6 +252,11 @@ typedef struct {
     bool                    agent_uijit_enabled;     /* persistent UI-JIT SLAM workflow learning (default true) */
     bool                    agent_watch_notify;      /* OS/HUD notifications on settled WATCH deltas (default true) */
     char                   *agent_safety_tier;       /* "strict" | "balanced" (default) | "auto" */
+    bool                    agent_bridge_enabled;    /* Universal Local Semantic UI Bridge WS server (default true) */
+    int                     agent_bridge_port;       /* localhost WS port (default 7879) */
+    char                   *agent_escalate_model;    /* optional stuck-only tiered planner model ("" = disabled) */
+    char                   *agent_escalate_url;      /* optional OpenAI-compatible URL for stuck-only escalation */
+    char                   *agent_escalate_api_key;  /* optional API key for stuck-only escalation endpoint */
 
     /* Local Neural Text-to-Speech & Conversational Loop ([tts] in config.toml — Milestone 14+). */
     bool                    tts_enabled;             /* local neural ONNX TTS (0 MB VRAM, default true) */

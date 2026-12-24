@@ -229,14 +229,19 @@ RosieWsEvent rosie_ws_reader_next(RosieWsReader *r) {
             return ROSIE_WS_MSG_ERR;
         }
 
-        /* Data frames (BINARY + optional continuations) */
+        /* Data frames (BINARY + optional TEXT when allow_text=true + continuations) */
         if (opcode == ROSIE_WS_OP_BINARY) {
             if (r->in_frag) return ROSIE_WS_MSG_ERR;
             r->msg_len = 0;
+            r->frag_is_text = false;
+        } else if (opcode == ROSIE_WS_OP_TEXT && r->allow_text) {
+            if (r->in_frag) return ROSIE_WS_MSG_ERR;
+            r->msg_len = 0;
+            r->frag_is_text = true;
         } else if (opcode == ROSIE_WS_OP_CONT) {
             if (!r->in_frag) return ROSIE_WS_MSG_ERR;
         } else {
-            return ROSIE_WS_MSG_ERR; /* We enforce pure binary VWP1 only */
+            return ROSIE_WS_MSG_ERR; /* Disallowed opcode */
         }
 
         if (r->msg_len > VWP_MAX_FRAME_BYTES || p_len > VWP_MAX_FRAME_BYTES - r->msg_len) {
@@ -256,7 +261,7 @@ RosieWsEvent rosie_ws_reader_next(RosieWsReader *r) {
 
         if (fin) {
             r->in_frag = false;
-            return ROSIE_WS_MSG_BINARY;
+            return r->frag_is_text ? ROSIE_WS_MSG_TEXT : ROSIE_WS_MSG_BINARY;
         }
         r->in_frag = true;
     }

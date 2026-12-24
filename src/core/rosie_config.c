@@ -839,6 +839,19 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             char *s = unquote_string(val);
             if (s && *s) { free(cfg->agent_safety_tier); cfg->agent_safety_tier = s; }
             else free(s);
+        } else if (rosie_str_eq(key, "bridge_enabled")) {
+            cfg->agent_bridge_enabled = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "bridge_port")) {
+            cfg->agent_bridge_port = ROSIE_CLAMP((int)strtol(val, NULL, 10), 1024, 65535);
+        } else if (rosie_str_eq(key, "escalate_model")) {
+            free(cfg->agent_escalate_model);
+            cfg->agent_escalate_model = unquote_string(val);
+        } else if (rosie_str_eq(key, "escalate_url")) {
+            free(cfg->agent_escalate_url);
+            cfg->agent_escalate_url = unquote_string(val);
+        } else if (rosie_str_eq(key, "escalate_api_key")) {
+            free(cfg->agent_escalate_api_key);
+            cfg->agent_escalate_api_key = unquote_string(val);
         }
     }
 
@@ -918,6 +931,9 @@ void rosie_config_clear(RosieConfig *cfg) {
     free(cfg->meeting_export_dir); cfg->meeting_export_dir = NULL;
     free(cfg->agent_vision_model); cfg->agent_vision_model = NULL;
     free(cfg->agent_safety_tier);  cfg->agent_safety_tier = NULL;
+    free(cfg->agent_escalate_model);   cfg->agent_escalate_model = NULL;
+    free(cfg->agent_escalate_url);     cfg->agent_escalate_url = NULL;
+    free(cfg->agent_escalate_api_key); cfg->agent_escalate_api_key = NULL;
     free(cfg->tts_engine);         cfg->tts_engine = NULL;
     free(cfg->tts_model_dir);      cfg->tts_model_dir = NULL;
     free(cfg->tts_voice);          cfg->tts_voice = NULL;
@@ -1052,6 +1068,11 @@ void rosie_config_load(
         .agent_uijit_enabled         = true,
         .agent_watch_notify          = true,
         .agent_safety_tier           = rosie_strdup("balanced"),
+        .agent_bridge_enabled        = true,
+        .agent_bridge_port           = 7879,
+        .agent_escalate_model        = rosie_strdup(""),
+        .agent_escalate_url          = rosie_strdup(""),
+        .agent_escalate_api_key      = rosie_strdup(""),
         .tts_enabled                 = true,
         .tts_engine                  = rosie_strdup("supertonic3"),
         .tts_model_dir               = NULL,

@@ -33,18 +33,21 @@ typedef enum {
     ROSIE_WS_MSG_PING   = 2, /* control ping payload in reader->ctrl */
     ROSIE_WS_MSG_PONG   = 3, /* control pong payload in reader->ctrl */
     ROSIE_WS_MSG_CLOSE  = 4, /* peer closed cleanly */
+    ROSIE_WS_MSG_TEXT   = 5, /* complete UTF-8 text message (when reader->allow_text is true) */
     ROSIE_WS_MSG_ERR    = -1,/* protocol / I/O error */
 } RosieWsEvent;
 
 typedef struct {
     bool     expect_masked; /* true on server, false on client */
+    bool     allow_text;    /* default false (strict binary VWP1); set true for JSON text WS */
     uint8_t *rx_buf;        /* raw stream ring/accumulation buffer */
     size_t   rx_len;
     size_t   rx_cap;
-    uint8_t *msg_buf;       /* reassembled binary message payload */
+    uint8_t *msg_buf;       /* reassembled binary/text message payload */
     size_t   msg_len;
     size_t   msg_cap;
     bool     in_frag;
+    bool     frag_is_text;
     uint8_t  ctrl_buf[128];
     size_t   ctrl_len;
 } RosieWsReader;

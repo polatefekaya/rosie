@@ -28,6 +28,9 @@
 #include "core/rosie_cu_cortex.h"
 #include "core/rosie_cu_ground.h"
 #include "core/rosie_cu_tools.h"
+#include "core/rosie_cu_bridge.h"
+#include "core/rosie_cu_term.h"
+#include "core/rosie_cu_contracts.h"
 #include "core/rosie_agent.h"
 #include "core/rosie_chat.h"
 #include "core/rosie_tts.h"
@@ -3262,14 +3265,22 @@ static bool test_core_milestone14_tts_and_config(void) {
         rosie_fs_mkdir_p(teng);
         const char *j = "{\"name\":\"Kokoro HTTP\",\"device\":\"HTTP\",\"languages\":\"EN\",\"http_url\":\"http://127.0.0.1:8880/v1/audio/speech\",\"http_model\":\"kokoro\"}";
         ASSERT_TRUE(rosie_fs_write_atomic(tman, j, strlen(j)));
+#ifdef _WIN32
+        _putenv_s("ROSIE_TTS_MODELS_ROOT", troot);
+#else
         setenv("ROSIE_TTS_MODELS_ROOT", troot, 1);
+#endif
         RosieTtsEngineInfo einfo;
         ASSERT_TRUE(rosie_tts_engine_probe("kokoro-http", &einfo));
         ASSERT_STR_EQ(einfo.name, "Kokoro HTTP");
         ASSERT_STR_EQ(einfo.device, "HTTP");
         ASSERT_STR_EQ(einfo.http_model, "kokoro");
         ASSERT_TRUE(einfo.ready);
+#ifdef _WIN32
+        _putenv_s("ROSIE_TTS_MODELS_ROOT", "");
+#else
         unsetenv("ROSIE_TTS_MODELS_ROOT");
+#endif
         rosie_fs_unlink(tman);
         free(tman); free(teng); free(troot); free(rt_t);
     }
@@ -4224,6 +4235,482 @@ static bool test_core_m16_5_first_class_chat_and_remote_sync(void) {
     return true;
 }
 
+/* ---------- Test 33: Milestone 17 — Universal CU Bridge, Term Delta, Contracts & Escalation ---------- */
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <sys/socket.h>
+#endif
+
+typedef struct {
+    uint16_t port;
+    bool     stop;
+    int      rpcs_handled;
+    char     cur_url[128];
+    char     typed_val[128];
+    bool     active_editable;
+    bool     submitted;
+    int      scroll_total;
+} M17MockBrowser;
+
+static bool m17_raw_send_all(RosieSocket fd, const uint8_t *buf, size_t len) {
+    size_t sent = 0u;
+    while (sent < len) {
+#ifdef _WIN32
+        int rc = send((SOCKET)fd, (const char *)(buf + sent), (int)(len - sent), 0);
+#else
+        ssize_t rc = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+#endif
+        if (rc <= 0) return false;
+        sent += (size_t)rc;
+    }
+    return true;
+}
+
+static void m17_mock_browser_run(M17MockBrowser *mb) {
+    RosieSocket fd = rosie_sock_connect("127.0.0.1", (int)mb->port, 2000);
+    if (fd == ROSIE_INVALID_SOCKET) return;
+
+    const char *hs =
+        "GET /bridge HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if (!m17_raw_send_all(fd, (const uint8_t *)hs, strlen(hs))) { rosie_sock_close(fd); return; }
+
+    char rbuf[1024];
+    size_t rlen = 0u;
+    char *hend = NULL;
+    while (!hend && rlen < sizeof(rbuf) - 1u) {
+        if (!rosie_sock_wait_io(fd, true, false, 1500)) break;
+#ifdef _WIN32
+        int n = recv((SOCKET)fd, rbuf + rlen, (int)(sizeof(rbuf) - 1u - rlen), 0);
+#else
+        ssize_t n = recv(fd, rbuf + rlen, sizeof(rbuf) - 1u - rlen, 0);
+#endif
+        if (n <= 0) break;
+        rlen += (size_t)n;
+        rbuf[rlen] = '\0';
+        hend = strstr(rbuf, "\r\n\r\n");
+    }
+    if (!hend || !strstr(rbuf, "101")) { rosie_sock_close(fd); return; }
+
+    RosieWsReader r;
+    rosie_ws_reader_init(&r, false);
+    r.allow_text = true;
+    size_t hbytes = (size_t)(hend - rbuf) + 4u;
+    if (rlen > hbytes) rosie_ws_reader_push(&r, (const uint8_t *)(rbuf + hbytes), rlen - hbytes);
+
+    while (!mb->stop) {
+        RosieWsEvent ev = rosie_ws_reader_next(&r);
+        if (ev == ROSIE_WS_MSG_NONE) {
+            if (!rosie_sock_wait_io(fd, true, false, 40)) continue;
+            uint8_t tmp[2048];
+#ifdef _WIN32
+            int n = recv((SOCKET)fd, (char *)tmp, (int)sizeof(tmp), 0);
+#else
+            ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+#endif
+            if (n <= 0) break;
+            rosie_ws_reader_push(&r, tmp, (size_t)n);
+            continue;
+        }
+        if (ev != ROSIE_WS_MSG_TEXT) {
+            if (ev == ROSIE_WS_MSG_CLOSE || ev == ROSIE_WS_MSG_ERR) break;
+            continue;
+        }
+
+        char req[2048];
+        size_t cp = r.msg_len < sizeof(req) - 1u ? r.msg_len : sizeof(req) - 1u;
+        memcpy(req, r.msg_buf, cp);
+        req[cp] = '\0';
+
+        int rid = 0;
+        const char *idp = strstr(req, "\"id\":");
+        if (idp) rid = atoi(idp + 5);
+
+        char resp[1536] = "";
+        if (strstr(req, "\"op\":\"observe\"")) {
+            snprintf(
+                resp, sizeof(resp),
+                "{\"id\":%d,\"ok\":true,\"url\":\"%s\",\"title\":\"Demo Search\",\"width\":1280,\"height\":720,"
+                "\"active_editable\":%s,\"elements\":["
+                "{\"id\":11,\"role\":\"input\",\"label\":\"Search\",\"value\":\"%s\",\"x\":240,\"y\":16,\"w\":480,\"h\":38,\"focused\":%s,\"editable\":true},"
+                "{\"id\":12,\"role\":\"button\",\"label\":\"Search button\",\"value\":\"\",\"x\":724,\"y\":16,\"w\":56,\"h\":38,\"focused\":false,\"editable\":false}"
+                "]}",
+                rid, mb->cur_url, mb->active_editable ? "true" : "false",
+                mb->typed_val, mb->active_editable ? "true" : "false"
+            );
+        } else if (strstr(req, "\"op\":\"click\"")) {
+            if (strstr(req, "\"elem\":11")) mb->active_editable = true;
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"active_editable\":%s}",
+                     rid, mb->active_editable ? "true" : "false");
+        } else if (strstr(req, "\"op\":\"type\"")) {
+            const char *tp = strstr(req, "\"text\":\"");
+            if (tp) {
+                tp += 8;
+                size_t k = 0u;
+                while (tp[k] && tp[k] != '"' && k + 1u < sizeof(mb->typed_val)) {
+                    mb->typed_val[k] = tp[k];
+                    k++;
+                }
+                mb->typed_val[k] = '\0';
+            }
+            mb->active_editable = true;
+            if (strstr(req, "\"submit\":true")) {
+                mb->submitted = true;
+                snprintf(mb->cur_url, sizeof(mb->cur_url), "https://example.test/results?q=%.64s", mb->typed_val);
+            }
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"value\":\"%s\"}", rid, mb->typed_val);
+        } else if (strstr(req, "\"op\":\"scroll\"")) {
+            const char *dp = strstr(req, "\"dy\":");
+            if (dp) mb->scroll_total += atoi(dp + 5);
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true}", rid);
+        } else if (strstr(req, "\"op\":\"navigate\"")) {
+            const char *up = strstr(req, "\"url\":\"");
+            if (up) {
+                up += 7;
+                size_t k = 0u;
+                while (up[k] && up[k] != '"' && k + 1u < sizeof(mb->cur_url)) {
+                    mb->cur_url[k] = up[k];
+                    k++;
+                }
+                mb->cur_url[k] = '\0';
+            }
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"url\":\"%s\"}", rid, mb->cur_url);
+        } else if (strstr(req, "\"op\":\"read\"")) {
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"text\":\"Results for %s: 42 items\"}",
+                     rid, mb->typed_val);
+        } else {
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":false}", rid);
+        }
+        mb->rpcs_handled++;
+
+        uint8_t frame[2048];
+        size_t flen = rosie_ws_encode_frame(frame, sizeof(frame), ROSIE_WS_OP_TEXT, true,
+                                            (const uint8_t *)resp, strlen(resp));
+        if (flen == 0u || !m17_raw_send_all(fd, frame, flen)) break;
+    }
+
+    rosie_ws_reader_clear(&r);
+    rosie_sock_close(fd);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI m17_mock_browser_thread(LPVOID p) { m17_mock_browser_run((M17MockBrowser *)p); return 0; }
+#else
+static void *m17_mock_browser_thread(void *p) { m17_mock_browser_run((M17MockBrowser *)p); return NULL; }
+#endif
+
+typedef struct {
+    RosieCuBridge *bridge;
+    int            local_calls;
+    int            escalate_calls;
+    int            step_phase;
+    bool           saw_contract_hint;
+} M17AgentCtx;
+
+static bool m17_ag_bridge_avail(void *ctx) {
+    M17AgentCtx *c = (M17AgentCtx *)ctx;
+    return c && c->bridge && rosie_cu_bridge_connected(c->bridge);
+}
+static bool m17_ag_bridge_click(void *ctx, uint32_t eid, const char *lbl) {
+    M17AgentCtx *c = (M17AgentCtx *)ctx;
+    return c && c->bridge && rosie_cu_bridge_click(c->bridge, eid, lbl, 1000);
+}
+static bool m17_ag_bridge_type(void *ctx, uint32_t eid, const char *txt, bool sub) {
+    M17AgentCtx *c = (M17AgentCtx *)ctx;
+    return c && c->bridge && rosie_cu_bridge_type(c->bridge, eid, txt, sub, 1000);
+}
+static bool m17_ag_bridge_nav(void *ctx, const char *url) {
+    M17AgentCtx *c = (M17AgentCtx *)ctx;
+    return c && c->bridge && rosie_cu_bridge_navigate(c->bridge, url, 1000);
+}
+static bool m17_ag_bridge_read(void *ctx, char *out, size_t cap) {
+    M17AgentCtx *c = (M17AgentCtx *)ctx;
+    return c && c->bridge && rosie_cu_bridge_read_text(c->bridge, out, cap, 1000);
+}
+static bool m17_ag_capture(void *ctx, RosieSceneGraph *sc, uint32_t *chg) {
+    M17AgentCtx *c = (M17AgentCtx *)ctx;
+    rosie_scene_init(sc, 99u, 1280, 720, "firefox", "Demo", 1000ULL);
+    if (c && c->bridge) (void)rosie_cu_bridge_observe(c->bridge, sc, 1000);
+    if (chg) *chg = 0u; /* Zero pixel tiles -> proves Post-Action Contract trusts DOM/URL evidence! */
+    return true;
+}
+static bool m17_ag_decide_local(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    M17AgentCtx *c = (M17AgentCtx *)ctx;
+    if (strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Search for jazz", cap);
+        return true;
+    }
+    if (strstr(usr, "CONTRACT:")) c->saw_contract_hint = true;
+    c->local_calls++;
+    /* Intentionally stall twice on bogus dead click (elem 12 does not mutate DOM!) so escalation triggers! */
+    if (c->step_phase == 0) {
+        c->step_phase = 1;
+        rosie_strlcpy(out, "{\"thought\":\"click search btn\",\"action\":\"CLICK\",\"id\":2,\"arg\":\"\"}", cap);
+    } else if (c->step_phase == 1) {
+        c->step_phase = 2;
+        /* Premature DONE right after failed/no-op click -> Pre-DONE Contract MUST block this! */
+        rosie_strlcpy(out, "{\"thought\":\"done early\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Finished\"}", cap);
+    } else if (c->step_phase == 2) {
+        c->step_phase = 3;
+        rosie_strlcpy(out, "{\"thought\":\"bad key\",\"action\":\"KEY\",\"id\":0,\"arg\":\"F12\"}", cap);
+    } else {
+        rosie_strlcpy(out, "{\"thought\":\"all done\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Found jazz results\"}", cap);
+    }
+    return true;
+}
+static bool m17_ag_decide_escalate(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    (void)sys; (void)usr;
+    M17AgentCtx *c = (M17AgentCtx *)ctx;
+    c->escalate_calls++;
+    /* Escalation planner rescues the stuck state in 1 deterministic Bridge TYPE call! */
+    rosie_strlcpy(out, "{\"thought\":\"type directly into search input\",\"action\":\"TYPE\",\"id\":1,\"arg\":\"jazz\",\"submit\":true}", cap);
+    return true;
+}
+static bool m17_noop_key(const char *chord) { (void)chord; return true; }
+
+static bool test_core_m17_universal_cu_bridge_term_contracts_escalation(void) {
+    /* 1. Config defaults & TOML roundtrip for M17 [agent] keys */
+    {
+        RosieConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        rosie_config_load(&cfg, NULL, NULL, NULL);
+        ASSERT_TRUE(cfg.agent_bridge_enabled);
+        ASSERT_EQ_INT(cfg.agent_bridge_port, 7879);
+        ASSERT_STR_EQ(cfg.agent_escalate_model, "");
+        ASSERT_STR_EQ(cfg.agent_escalate_url, "");
+        rosie_config_clear(&cfg);
+
+        const char *tpath = "/tmp/rosie_test_m17_cfg.toml";
+        FILE *fp = fopen(tpath, "wb");
+        ASSERT_TRUE(fp != NULL);
+        fputs("[agent]\nbridge_enabled = false\nbridge_port = 7891\n"
+              "escalate_model = \"qwen3-vl-32b\"\nescalate_url = \"http://127.0.0.1:8080/v1/chat/completions\"\n"
+              "escalate_api_key = \"sk-local\"\n", fp);
+        fclose(fp);
+        memset(&cfg, 0, sizeof(cfg));
+        rosie_config_load(&cfg, tpath, NULL, NULL);
+        ASSERT_TRUE(!cfg.agent_bridge_enabled);
+        ASSERT_EQ_INT(cfg.agent_bridge_port, 7891);
+        ASSERT_STR_EQ(cfg.agent_escalate_model, "qwen3-vl-32b");
+        ASSERT_STR_EQ(cfg.agent_escalate_url, "http://127.0.0.1:8080/v1/chat/completions");
+        ASSERT_STR_EQ(cfg.agent_escalate_api_key, "sk-local");
+        rosie_config_clear(&cfg);
+        remove(tpath);
+    }
+
+    /* 2. RosieWsReader optional TEXT frame support (VWP1 binary-only stays strict by default!) */
+    {
+        uint8_t frame[128];
+        const char *hello = "{\"op\":\"ping\"}";
+        size_t flen = rosie_ws_encode_frame(frame, sizeof(frame), ROSIE_WS_OP_TEXT, true,
+                                            (const uint8_t *)hello, strlen(hello));
+        ASSERT_TRUE(flen > 0u);
+
+        RosieWsReader r_strict;
+        rosie_ws_reader_init(&r_strict, true);
+        ASSERT_TRUE(rosie_ws_reader_push(&r_strict, frame, flen));
+        ASSERT_EQ_INT(rosie_ws_reader_next(&r_strict), ROSIE_WS_MSG_ERR);
+        rosie_ws_reader_clear(&r_strict);
+
+        RosieWsReader r_text;
+        rosie_ws_reader_init(&r_text, true);
+        r_text.allow_text = true;
+        ASSERT_TRUE(rosie_ws_reader_push(&r_text, frame, flen));
+        ASSERT_EQ_INT(rosie_ws_reader_next(&r_text), ROSIE_WS_MSG_TEXT);
+        ASSERT_EQ_INT((int)r_text.msg_len, (int)strlen(hello));
+        ASSERT_TRUE(memcmp(r_text.msg_buf, hello, strlen(hello)) == 0);
+        rosie_ws_reader_clear(&r_text);
+    }
+
+    /* 3. Universal Terminal ANSI/Delta/Prompt-Idle Engine */
+    {
+        char clean[512];
+        const char *ansi_raw = "\x1b]0;kitty\x07\x1b[32mBuilding\x1b[0m\n40%\r60%\r100% done\n";
+        (void)rosie_cu_term_strip_ansi(ansi_raw, clean, sizeof(clean));
+        ASSERT_STR_EQ(clean, "Building\n100% done\n");
+
+        ASSERT_TRUE(rosie_cu_term_line_is_spinner("⠋ Working..."));
+        ASSERT_TRUE(rosie_cu_term_line_is_spinner("[=========>   ] 65%"));
+        ASSERT_TRUE(!rosie_cu_term_line_is_spinner("error: undefined symbol foo"));
+
+        ASSERT_TRUE(rosie_cu_term_is_prompt_ready("ok\npolat@arch:~/volly$ "));
+        ASSERT_TRUE(rosie_cu_term_is_prompt_ready("done\n❯ "));
+        ASSERT_TRUE(!rosie_cu_term_is_prompt_ready("compiling file.c\n⠋ Building..."));
+        ASSERT_TRUE(!rosie_cu_term_is_prompt_ready("<div>hello</div>"));
+
+        RosieCuTermTracker trk;
+        rosie_cu_term_init(&trk);
+        char delta[256] = "";
+        RosieCuTermUpdate u0 = rosie_cu_term_update(&trk, "$ make test\n\x1b[33m⠋ Compiling...\x1b[0m\n", delta, sizeof(delta));
+        ASSERT_TRUE(!u0.has_delta && !u0.settled);
+
+        /* Spinner rotates -> still 0 meaningful delta! */
+        RosieCuTermUpdate u1 = rosie_cu_term_update(&trk, "$ make test\n\x1b[33m⠙ Compiling...\x1b[0m\n", delta, sizeof(delta));
+        ASSERT_TRUE(!u1.has_delta && !u1.prompt_ready && !u1.settled);
+
+        /* Real output + prompt arrives -> exact only-new-lines delta! */
+        RosieCuTermUpdate u2 = rosie_cu_term_update(
+            &trk,
+            "$ make test\nResult: 33/33 passed\npolat@arch:~/volly$ ",
+            delta, sizeof(delta)
+        );
+        ASSERT_TRUE(u2.has_delta && u2.new_lines == 2u && u2.prompt_ready);
+        ASSERT_TRUE(strstr(delta, "Result: 33/33 passed") != NULL);
+        ASSERT_TRUE(strstr(delta, "$ make test") == NULL);
+
+        /* Next quiet read at prompt -> settled = true immediately! */
+        RosieCuTermUpdate u3 = rosie_cu_term_update(
+            &trk,
+            "$ make test\nResult: 33/33 passed\npolat@arch:~/volly$ ",
+            delta, sizeof(delta)
+        );
+        ASSERT_TRUE(!u3.has_delta && u3.prompt_ready && u3.settled);
+    }
+
+    /* 4. Hard Verification Contracts (Pre-Type, Post-Action, Pre-DONE) */
+    {
+        /* Pre-Type: Terminal always PASS */
+        RosieSceneGraph sc_term;
+        rosie_scene_init(&sc_term, 1u, 1280, 720, "kitty", "zsh", 100ULL);
+        ASSERT_EQ_INT(rosie_cu_contract_pre_type(&sc_term, 0u).status, ROSIE_CONTRACT_PASS);
+
+        /* Pre-Type: Browser with 1 unfocused input -> deterministic AUTO_FIX! */
+        RosieSceneGraph sc_one;
+        rosie_scene_init(&sc_one, 2u, 1280, 720, "firefox", "YouTube", 100ULL);
+        rosie_strlcpy(sc_one.url, "https://youtube.com", sizeof(sc_one.url));
+        RosieSceneNode inp1 = { .role = ROSIE_ROLE_TEXT_INPUT, .state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_EDITABLE,
+                                .source_mask = ROSIE_SRC_BRIDGE, .bridge_elem_id = 5u, .rect = { 100, 10, 400, 36 }, .label = "Search" };
+        rosie_scene_upsert_node(&sc_one, &inp1, 0.5f);
+        rosie_scene_finalize(&sc_one, NULL, NULL);
+        RosieContractVerdict v_one = rosie_cu_contract_pre_type(&sc_one, 0u);
+        ASSERT_EQ_INT(v_one.status, ROSIE_CONTRACT_AUTO_FIX);
+        ASSERT_EQ_INT((int)v_one.auto_focus_som_id, 1);
+
+        /* Pre-Type: Browser with 2 unfocused inputs -> REJECT with helpful hint! */
+        RosieSceneNode inp2 = { .role = ROSIE_ROLE_TEXT_INPUT, .state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_EDITABLE,
+                                .source_mask = ROSIE_SRC_BRIDGE, .bridge_elem_id = 6u, .rect = { 100, 80, 400, 36 }, .label = "Password" };
+        rosie_scene_upsert_node(&sc_one, &inp2, 0.5f);
+        rosie_scene_finalize(&sc_one, NULL, NULL);
+        RosieContractVerdict v_two = rosie_cu_contract_pre_type(&sc_one, 0u);
+        ASSERT_EQ_INT(v_two.status, ROSIE_CONTRACT_REJECT);
+        ASSERT_TRUE(strstr(v_two.hint, "Password") != NULL);
+
+        /* Post-Action: 0 changes -> REJECT; URL change -> PASS even with 0 tiles */
+        RosieSceneGraph sc_after = sc_one;
+        ASSERT_EQ_INT(rosie_cu_contract_post_action(ROSIE_AG_CLICK_A11Y, NULL, &sc_one, &sc_after, 0u, NULL).status,
+                      ROSIE_CONTRACT_REJECT);
+        rosie_strlcpy(sc_after.url, "https://youtube.com/results?q=jazz", sizeof(sc_after.url));
+        ASSERT_EQ_INT(rosie_cu_contract_post_action(ROSIE_AG_TYPE, "jazz", &sc_one, &sc_after, 0u, NULL).status,
+                      ROSIE_CONTRACT_PASS);
+
+        /* Pre-DONE: blocks premature DONE after failed mutating action; caps after 2 rejections */
+        ASSERT_EQ_INT(rosie_cu_contract_pre_done(true, false, 1u, 2u, "Done", 0u).status, ROSIE_CONTRACT_REJECT);
+        ASSERT_EQ_INT(rosie_cu_contract_pre_done(true, false, 1u, 2u, "Done", 2u).status, ROSIE_CONTRACT_PASS);
+        ASSERT_EQ_INT(rosie_cu_contract_pre_done(true, true, 2u, 2u, "Done", 0u).status, ROSIE_CONTRACT_PASS);
+    }
+
+    /* 5. Real Loopback RFC 6455 WebSocket E2E: RosieCuBridge <-> Mock MV3 Browser + RosieAgent! */
+    {
+        RosieCuBridge *br = rosie_cu_bridge_start(0u);
+        ASSERT_TRUE(br != NULL);
+        ASSERT_TRUE(rosie_cu_bridge_port(br) > 0u);
+        ASSERT_TRUE(!rosie_cu_bridge_connected(br));
+
+        M17MockBrowser mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.port = rosie_cu_bridge_port(br);
+        rosie_strlcpy(mb.cur_url, "https://example.test/", sizeof(mb.cur_url));
+
+#ifdef _WIN32
+        HANDLE mth = CreateThread(NULL, 0, m17_mock_browser_thread, &mb, 0, NULL);
+        ASSERT_TRUE(mth != NULL);
+#else
+        pthread_t mth;
+        ASSERT_EQ_INT(pthread_create(&mth, NULL, m17_mock_browser_thread, &mb), 0);
+#endif
+        for (int i = 0; i < 200 && !rosie_cu_bridge_connected(br); i++) rosie_sleep_ms(10);
+        ASSERT_TRUE(rosie_cu_bridge_connected(br));
+
+        /* Direct 6-verb RPC verification */
+        RosieSceneGraph sc;
+        rosie_scene_init(&sc, 1u, 1280, 720, "firefox", "", 100ULL);
+        ASSERT_TRUE(rosie_cu_bridge_observe(br, &sc, 1500));
+        ASSERT_STR_EQ(sc.url, "https://example.test/");
+        ASSERT_EQ_INT((int)sc.n_nodes, 2);
+        ASSERT_EQ_INT((int)sc.nodes[0].bridge_elem_id, 11);
+        ASSERT_TRUE(!sc.active_editable);
+
+        ASSERT_TRUE(rosie_cu_bridge_scroll(br, 5, 1500));
+        ASSERT_EQ_INT(mb.scroll_total, 5);
+        ASSERT_TRUE(rosie_cu_bridge_navigate(br, "https://example.test/home", 1500));
+        ASSERT_STR_EQ(mb.cur_url, "https://example.test/home");
+
+        /* Full RosieAgent E2E: dead click -> Pre-DONE block -> stuck-only escalation -> Bridge TYPE rescue! */
+        M17AgentCtx actx;
+        memset(&actx, 0, sizeof(actx));
+        actx.bridge = br;
+
+        static const RosieCuInputBackend kM17In = { .name = "m17-noop", .key_combo = m17_noop_key };
+        RosieAgentHost host;
+        memset(&host, 0, sizeof(host));
+        host.name             = "m17-bridge-escalation";
+        host.capture_scene    = m17_ag_capture;
+        host.input            = &kM17In;
+        host.decide_next      = m17_ag_decide_local;
+        host.decide_escalate  = m17_ag_decide_escalate;
+        host.sleep_ms         = ma_sleep_zero;
+        host.bridge_available = m17_ag_bridge_avail;
+        host.bridge_click     = m17_ag_bridge_click;
+        host.bridge_type      = m17_ag_bridge_type;
+        host.bridge_navigate  = m17_ag_bridge_nav;
+        host.bridge_read      = m17_ag_bridge_read;
+
+        RosieAgent *ag = rosie_agent_new(&host, &actx);
+        ASSERT_TRUE(ag != NULL);
+        ASSERT_TRUE(rosie_agent_start(ag, "Search for jazz", 10u));
+        for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+        ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+
+        RosieAgentSnapshot snap;
+        rosie_agent_get_snapshot(ag, &snap);
+        ASSERT_TRUE(actx.saw_contract_hint);
+        ASSERT_TRUE(snap.contract_blocks >= 2u); /* Post-Action no-op + Pre-DONE block */
+        ASSERT_EQ_INT(actx.escalate_calls, 1);   /* Fired ONLY once when stuck, then dropped back to local! */
+        ASSERT_EQ_INT((int)snap.escalate_hits, 1);
+        ASSERT_TRUE(snap.bridge_hits >= 1u);
+        ASSERT_TRUE(mb.submitted);
+        ASSERT_STR_EQ(mb.typed_val, "jazz");
+
+        char page_txt[128] = "";
+        ASSERT_TRUE(rosie_cu_bridge_read_text(br, page_txt, sizeof(page_txt), 1500));
+        ASSERT_STR_EQ(page_txt, "Results for jazz: 42 items");
+
+        rosie_agent_free(ag);
+
+        /* Clean disconnect resilience */
+        mb.stop = true;
+#ifdef _WIN32
+        WaitForSingleObject(mth, INFINITE);
+        CloseHandle(mth);
+#else
+        pthread_join(mth, NULL);
+#endif
+        for (int i = 0; i < 100 && rosie_cu_bridge_connected(br); i++) rosie_sleep_ms(10);
+        ASSERT_TRUE(!rosie_cu_bridge_connected(br));
+        rosie_cu_bridge_stop(br);
+    }
+
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -4259,6 +4746,7 @@ int main(void) {
     run_case("m15: Semantic Markdown Skills, {slot} & Save",  test_core_m15_semantic_skills);
     run_case("m16: Chat, Steer, Echo Guard & Remote VWP1 E2E", test_core_m16_chat_steer_echo_remote_e2e);
     run_case("m16.5: First-Class Chat Core & Remote Chat E2E", test_core_m16_5_first_class_chat_and_remote_sync);
+    run_case("m17: Universal CU Bridge, Term, Contracts & Escalate", test_core_m17_universal_cu_bridge_term_contracts_escalation);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;
