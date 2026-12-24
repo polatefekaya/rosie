@@ -32,6 +32,8 @@ void rosie_linux_agent_update_config(RosieLinuxAgent *la, const VoxConfig *cfg);
 
 /* Mission & live controls (thread-safe, callable from HUD, CLI IPC, D-Bus, or voice). */
 bool            rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal);
+bool            rosie_linux_agent_skill_save(RosieLinuxAgent *la, const char *hint);
+bool            rosie_linux_agent_skill_refine(RosieLinuxAgent *la, const char *query);
 void            rosie_linux_agent_stop(RosieLinuxAgent *la);
 void            rosie_linux_agent_pause(RosieLinuxAgent *la);
 void            rosie_linux_agent_resume(RosieLinuxAgent *la);

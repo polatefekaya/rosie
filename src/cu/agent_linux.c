@@ -10,6 +10,7 @@
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_tracker.h"
 #include "core/rosie_os_services.h"
+#include "core/rosie_skills.h"
 #include "cu/vision_specialist.h"
 #include "llm/llm.h"
 #ifdef ROSIE_HAS_MTMD
@@ -66,9 +67,10 @@ struct RosieLinuxAgent {
     size_t                      tb_rgba_cap;
     bool                        tb_inited;
 
-    /* Drop A/C: Sleep-inhibit cookie + persistent UI-JIT path */
+    /* Drop A/C: Sleep-inhibit cookie + persistent UI-JIT & Semantic Skills paths */
     uint32_t                    sleep_cookie;
     char                        uijit_path[512];
+    char                        skills_dir[512];
     atomic_bool                 stop_watch;
 
     uint32_t                    last_notif_id;
@@ -732,22 +734,26 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
 
     char *resp = NULL;
 #ifdef ROSIE_HAS_MTMD
-    /* Give Gemma 4 LIVE EYES on action steps (skip vision on pure-text Step-0 task planner -> ~80 ms!) */
+    /* Give Gemma 4 LIVE EYES on action steps; skip vision on pure-text Step-0 task planner
+     * and Semantic Skill Markdown authoring (~80-250 ms, higher token budget for full .md!).
+     */
     bool is_planner = (strstr(sys_prompt, "task planner") != NULL);
-    if (!is_planner && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+    bool is_skill_author = (strstr(sys_prompt, "Rosie Skill Markdown") != NULL);
+    int max_tok = is_skill_author ? 900 : 320;
+    if (!is_planner && !is_skill_author && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
         const int32_t vw = 640, vh = 640;
         uint8_t *vbuf = (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u);
         if (vbuf) {
             if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
                 RosieScreenImage simg = { .rgb = vbuf, .width = vw, .height = vh };
                 resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt, user_prompt,
-                                                   &simg, 0.0f, 320, NULL, NULL);
+                                                   &simg, 0.0f, max_tok, NULL, NULL);
             }
             free(vbuf);
         }
     }
     if (!resp) {
-        resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt, 0.0f, 320, NULL, NULL);
+        resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt, 0.0f, max_tok, NULL, NULL);
     }
 #else
     const VoxLlmBackend *llm = vox_llm_backend();
@@ -1327,6 +1333,13 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         g_mkdir_with_parents(rdir, 0700);
         snprintf(la->uijit_path, sizeof(la->uijit_path), "%s/uijit.bin", rdir);
     }
+    {
+        char *sdir = rosie_skills_default_dir();
+        if (sdir) {
+            rosie_strlcpy(la->skills_dir, sdir, sizeof(la->skills_dir));
+            free(sdir);
+        }
+    }
 
     RosieAgentHost host = {
         .name              = "linux-hyprland-atspi-vulkan-toolbelt-uijit",
@@ -1354,6 +1367,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .hover_probe       = lx_hover_probe,
         .diff_after_action = lx_diff_after_action,
         .uijit_path        = (la->cfg.agent_uijit_enabled && la->uijit_path[0]) ? la->uijit_path : NULL,
+        .skills_dir        = la->skills_dir[0] ? la->skills_dir : NULL,
     };
     la->agent = rosie_agent_new(&host, la);
     if (!la->agent) {
@@ -1427,6 +1441,26 @@ bool rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal) {
     uint32_t cap = (max_s <= 0) ? ROSIE_AGENT_MAX_STEPS
                  : ((max_s >= 4 && max_s <= ROSIE_AGENT_MAX_STEPS) ? (uint32_t)max_s : 20u);
     return rosie_agent_start(la->agent, goal, cap);
+}
+
+bool rosie_linux_agent_skill_save(RosieLinuxAgent *la, const char *hint) {
+    if (!la || !la->agent) return false;
+    pthread_mutex_lock(&la->cfg_mu);
+    bool enabled = la->cfg.agent_enabled;
+    pthread_mutex_unlock(&la->cfg_mu);
+    if (!enabled) return false;
+    atomic_store(&la->stop_watch, false);
+    return rosie_agent_start_skill_save(la->agent, hint);
+}
+
+bool rosie_linux_agent_skill_refine(RosieLinuxAgent *la, const char *query) {
+    if (!la || !la->agent) return false;
+    pthread_mutex_lock(&la->cfg_mu);
+    bool enabled = la->cfg.agent_enabled;
+    pthread_mutex_unlock(&la->cfg_mu);
+    if (!enabled) return false;
+    atomic_store(&la->stop_watch, false);
+    return rosie_agent_start_skill_refine(la->agent, query);
 }
 
 void rosie_linux_agent_stop(RosieLinuxAgent *la) {

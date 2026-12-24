@@ -57,6 +57,9 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
 /* Live Hybrid Desktop Agent (`run <goal>|hub|status|reply <text>|approve|deny|pause|resume|stop`). */
 int vox_cmd_agent(const char *config_path, const char *action, const char *arg);
 
+/* Semantic Markdown Skills (`list|show <name>|toggle <name>|rm <name>|dir|save [hint]|refine <name>`). */
+int vox_cmd_skill(const char *config_path, const char *action, const char *arg);
+
 /* Speak text aloud locally via pure-C17 Supertonic-3 ONNX TTS (`rosie speak "<text>"`). */
 int vox_cmd_speak(const char *config_path, const char *text, const char *voice_override);
 

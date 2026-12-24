@@ -39,6 +39,7 @@ static void print_help(void) {
         "  lang [toggle|primary|secondary|get]    Switch active spoken language with HUD animation\n"
         "  history [pick|paste <N>|--json|clear]  Browse, fuzzy-pick & paste, or clear history\n"
         "  settings                Open the 144 Hz visual Quick-Settings HUD (arrow keys)\n"
+        "  skill [list|show|toggle|rm|dir|save|refine]  Manage Semantic Markdown voice skills\n"
         "  wake [status|toggle|on|off|setup]      Manage opt-in local wake-word listener\n"
         "  pair [connect <uri>|rotate]            Show TLS 1.3 server pairing URI/QR or connect client\n"
         "  models [status|remove]                 Inspect or remove local cached GGUF models\n"
@@ -123,6 +124,24 @@ int main(int argc, char **argv) {
             joined[pos] = '\0';
         }
         return vox_cmd_agent(cfg_path, extra1, joined[0] ? joined : extra2);
+    }
+    if (strcmp(subcmd, "skill") == 0) {
+        char joined[512] = "";
+        size_t pos = 0;
+        for (int i = arg_start + 1; i < argc; i++) {
+            if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--position") == 0 || strcmp(argv[i], "--palette") == 0) {
+                i++;
+                continue;
+            }
+            if (argv[i][0] == '-') continue;
+            if (pos > 0 && pos + 1 < sizeof(joined)) joined[pos++] = ' ';
+            size_t alen = strlen(argv[i]);
+            if (pos + alen >= sizeof(joined)) alen = sizeof(joined) - 1 - pos;
+            memcpy(joined + pos, argv[i], alen);
+            pos += alen;
+            joined[pos] = '\0';
+        }
+        return vox_cmd_skill(cfg_path, extra1, joined[0] ? joined : extra2);
     }
     if (strcmp(subcmd, "speak") == 0)      return vox_cmd_speak(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "vocab") == 0)       return vox_cmd_vocab(cfg_path, extra1, extra2);

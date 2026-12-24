@@ -9,6 +9,7 @@
 #include "core/rosie_hw.h"
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
+#include "core/rosie_skills.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_tls.h"
 #include "core/rosie_tts.h"
@@ -1254,6 +1255,105 @@ int vox_cmd_agent(const char *config_path, const char *action, const char *arg) 
     bool ok = vox_write_atomic(p.agent_cmd, payload);
     vox_paths_clear(&p);
     return ok ? 0 : 1;
+}
+
+int vox_cmd_skill(const char *config_path, const char *action, const char *arg) {
+    (void)config_path;
+    const char *act = (action && *action) ? action : "list";
+
+    if (g_ascii_strcasecmp(act, "save") == 0 || g_ascii_strcasecmp(act, "refine") == 0) {
+        VoxPaths p = {0};
+        vox_paths_init(&p);
+        g_autofree char *payload = (arg && *arg)
+            ? g_strdup_printf("skill-%s %s", act, arg)
+            : g_strdup_printf("skill-%s", act);
+        bool ok = vox_write_atomic(p.agent_cmd, payload);
+        vox_paths_clear(&p);
+        return ok ? 0 : 1;
+    }
+
+    char *sdir = rosie_skills_default_dir();
+    if (!sdir) return 1;
+
+    if (g_ascii_strcasecmp(act, "dir") == 0) {
+        g_mkdir_with_parents(sdir, 0755);
+        printf("%s\n", sdir);
+        free(sdir);
+        return 0;
+    }
+
+    RosieSkillStore *store = (RosieSkillStore *)calloc(1u, sizeof(RosieSkillStore));
+    if (!store) {
+        free(sdir);
+        return 1;
+    }
+    rosie_skills_load_dir(store, sdir);
+
+    int rc = 0;
+    if (g_ascii_strcasecmp(act, "list") == 0) {
+        printf("Rosie Skills (%u in %s):\n", store->count, sdir);
+        if (store->count == 0u) {
+            printf("  (none yet — say \"Hey Rosie, save that as a skill\" after an agent run)\n");
+        }
+        for (uint32_t i = 0; i < store->count; i++) {
+            const RosieSkill *sk = &store->items[i];
+            const char *trig = (sk->n_triggers > 0 && sk->triggers[0][0]) ? sk->triggers[0] : "(semantic)";
+            printf("  %2u. [%s] %-22s  trigger: \"%s\"%s%s\n",
+                   i + 1u,
+                   sk->enabled ? "On " : "Off",
+                   sk->name[0] ? sk->name : sk->slug,
+                   trig,
+                   sk->description[0] ? "  ·  " : "",
+                   sk->description);
+        }
+    } else if (g_ascii_strcasecmp(act, "show") == 0) {
+        const RosieSkill *sk = rosie_skills_find(store, arg);
+        if (!sk) {
+            fprintf(stderr, "rosie skill show: skill not found: %s\n", arg ? arg : "(empty)");
+            rc = 1;
+        } else {
+            char *raw = NULL;
+            if (g_file_get_contents(sk->path, &raw, NULL, NULL) && raw) {
+                fputs(raw, stdout);
+                g_free(raw);
+            } else {
+                rc = 1;
+            }
+        }
+    } else if (g_ascii_strcasecmp(act, "toggle") == 0) {
+        const RosieSkill *sk = rosie_skills_find(store, arg);
+        if (!sk) {
+            fprintf(stderr, "rosie skill toggle: skill not found: %s\n", arg ? arg : "(empty)");
+            rc = 1;
+        } else {
+            bool next_en = !sk->enabled;
+            if (rosie_skills_set_enabled(sk->path, next_en)) {
+                printf("Skill \"%s\" is now %s.\n", sk->name[0] ? sk->name : sk->slug,
+                       next_en ? "On" : "Off");
+            } else {
+                fprintf(stderr, "rosie skill toggle: failed to update %s\n", sk->path);
+                rc = 1;
+            }
+        }
+    } else if (g_ascii_strcasecmp(act, "rm") == 0 || g_ascii_strcasecmp(act, "delete") == 0) {
+        const RosieSkill *sk = rosie_skills_find(store, arg);
+        if (!sk) {
+            fprintf(stderr, "rosie skill rm: skill not found: %s\n", arg ? arg : "(empty)");
+            rc = 1;
+        } else if (rosie_skills_delete(sk->path)) {
+            printf("Deleted skill \"%s\" (%s).\n", sk->name[0] ? sk->name : sk->slug, sk->path);
+        } else {
+            fprintf(stderr, "rosie skill rm: failed to delete %s\n", sk->path);
+            rc = 1;
+        }
+    } else {
+        fprintf(stderr, "Usage: rosie skill [list|show <name>|toggle <name>|rm <name>|dir|save [hint]|refine <name>]\n");
+        rc = 1;
+    }
+
+    free(store);
+    free(sdir);
+    return rc;
 }
 
 int vox_cmd_speak(const char *config_path, const char *text, const char *voice_override) {

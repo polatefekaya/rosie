@@ -190,6 +190,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_cortex.c \
              src/core/rosie_cu_ground.c \
              src/core/rosie_cu_tools.c \
+             src/core/rosie_skills.c \
              src/core/rosie_agent.c \
              src/core/rosie_tts.c
 

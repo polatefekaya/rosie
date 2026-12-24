@@ -210,6 +210,9 @@ typedef struct {
     /* ---- Drop C: UI-JIT Persistent Topological SLAM Graph Path ---- */
     /* Optional path to persist CRC32-checked `RosieUiJitGraph` (NULL = in-memory only). */
     const char *uijit_path;
+
+    /* ---- Milestone 15: Semantic Markdown Skills Directory (`~/.config/rosie/skills`) ---- */
+    const char *skills_dir;
 } RosieAgentHost;
 
 typedef struct RosieAgent RosieAgent;
@@ -219,6 +222,10 @@ void        rosie_agent_free(RosieAgent *a);
 
 /* Start a new live agent mission (cancels any completed/idle state; returns false if busy). */
 bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps);
+
+/* Conversational Ask-Before-Saving & Voice Refinement for Semantic Markdown Skills. */
+bool rosie_agent_start_skill_save(RosieAgent *a, const char *hint);
+bool rosie_agent_start_skill_refine(RosieAgent *a, const char *skill_query);
 
 /* Immediate live controls (safe to call from HUD thread, CLI IPC, D-Bus, or voice thread). */
 void rosie_agent_stop(RosieAgent *a);

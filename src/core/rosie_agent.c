@@ -6,6 +6,7 @@
 #include "core/rosie_agent.h"
 
 #include "core/rosie_base.h"
+#include "core/rosie_skills.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -79,6 +80,13 @@ struct RosieAgent {
     RosieAaptTree      aapt;
     RosieUiJitGraph    uijit;
     char               uijit_path[512];
+    char               skills_dir[512];
+
+    int                job_kind; /* 0 = mission, 1 = skill save, 2 = skill refine */
+    char               skill_req_arg[256];
+    char               active_skill_playbook[2048];
+    char               last_completed_goal[512];
+    char               last_completed_trail[512];
 
     pthread_mutex_t    mu;
     pthread_cond_t     cv;
@@ -638,6 +646,10 @@ static void build_step_prompt(const RosieAgent *a,
     rosie_str_init(&s, 2048);
 
     rosie_str_append_fmt(&s, "GOAL: %s\nSTEP: %u/%u\n", a->snap.goal, a->snap.step, a->snap.max_steps);
+    if (a->active_skill_playbook[0]) {
+        rosie_str_append_fmt(&s, "ACTIVE_SKILL_PLAYBOOK (follow these adaptive steps!):\n%.900s\n",
+                             a->active_skill_playbook);
+    }
     if (a->n_plan_steps > 0u) {
         rosie_str_append(&s, "PLAN:\n");
         for (uint32_t i = 0; i < a->n_plan_steps; i++) {
@@ -890,21 +902,236 @@ static bool map_ag_to_cu_kind(RosieAgentActionKind ag, RosieCuActionKind *out) {
 
 /* ---------- Worker Thread: Hybrid Observe -> AAPT/UI-JIT -> Decide -> Gate -> Act -> Verify ---------- */
 
+static void agent_snapshot_completed_mission_locked(RosieAgent *a) {
+    if (!a || !a->snap.goal[0]) return;
+    rosie_strlcpy(a->last_completed_goal, a->snap.goal, sizeof(a->last_completed_goal));
+    RosieStr ts;
+    rosie_str_init(&ts, 256);
+    for (uint32_t i = 0u; i < a->snap.trail_count; i++) {
+        if (i > 0u) rosie_str_append(&ts, " -> ");
+        rosie_str_append(&ts, a->snap.trail[i].summary);
+    }
+    rosie_strlcpy(a->last_completed_trail, ts.data ? ts.data : "", sizeof(a->last_completed_trail));
+    rosie_str_clear(&ts);
+}
+
+/* Conversational Ask-Before-Saving & Voice Refinement worker flow (reuses exact ASK/Auto-Listen!). */
+static void *agent_skill_author_main(RosieAgent *a) {
+    bool is_refine = (a->job_kind == 2);
+    RosieSkillStore *store = (RosieSkillStore *)calloc(1u, sizeof(RosieSkillStore));
+    if (!store) return NULL;
+
+    char sdir[512] = "";
+    if (a->skills_dir[0]) {
+        rosie_strlcpy(sdir, a->skills_dir, sizeof(sdir));
+    } else {
+        char *def = rosie_skills_default_dir();
+        if (def) { rosie_strlcpy(sdir, def, sizeof(sdir)); free(def); }
+    }
+    if (sdir[0]) (void)rosie_skills_load_dir(store, sdir);
+
+    RosieSkill target_sk;
+    memset(&target_sk, 0, sizeof(target_sk));
+    bool has_target = false;
+
+    if (is_refine) {
+        const RosieSkill *found = a->skill_req_arg[0] ? rosie_skills_find(store, a->skill_req_arg) : NULL;
+        if (!found && store->count == 1u) found = &store->items[0];
+        if (!found) {
+            char msg[192];
+            if (store->count == 0u) {
+                rosie_strlcpy(msg, "You do not have any saved skills yet.", sizeof(msg));
+            } else {
+                snprintf(msg, sizeof(msg), "I could not find a skill matching %.80s.",
+                         a->skill_req_arg[0] ? a->skill_req_arg : "that");
+            }
+            pthread_mutex_lock(&a->mu);
+            a->snap.state = ROSIE_AGENT_DONE;
+            a->snap.phase = ROSIE_APHASE_DONE;
+            rosie_strlcpy(a->snap.status_line, msg, sizeof(a->snap.status_line));
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            if (a->host.notify_user) a->host.notify_user(a->host_ctx, "Rosie Skills", msg, false, false);
+            free(store);
+            return NULL;
+        }
+        target_sk = *found;
+        has_target = true;
+    }
+
+    /* Ask-Before-Saving / Ask-What-To-Refine via Rosie's native ASK + Auto-Listen loop! */
+    char ask_q[220];
+    if (is_refine && has_target) {
+        snprintf(ask_q, sizeof(ask_q), "What would you like to change in %.60s — its triggers, steps, or preferences?",
+                 target_sk.name);
+    } else {
+        rosie_strlcpy(ask_q, "What should I name this skill, and what phrase should trigger it?", sizeof(ask_q));
+    }
+
+    pthread_mutex_lock(&a->mu);
+    a->snap.state = ROSIE_AGENT_ASKING;
+    a->snap.phase = ROSIE_APHASE_ASKING;
+    rosie_strlcpy(a->snap.channel, "Skills", sizeof(a->snap.channel));
+    rosie_strlcpy(a->snap.prompt_text, ask_q, sizeof(a->snap.prompt_text));
+    rosie_strlcpy(a->snap.status_line, ask_q, sizeof(a->snap.status_line));
+    a->reply_pending = false;
+    agent_emit_snapshot_locked(a);
+    pthread_mutex_unlock(&a->mu);
+
+    if (a->host.notify_user) {
+        a->host.notify_user(a->host_ctx, "Rosie Skills", ask_q, true, false);
+    }
+
+    char user_ans[256] = "";
+    pthread_mutex_lock(&a->mu);
+    while (!a->reply_pending && !atomic_load(&a->stop_req)) {
+        pthread_cond_wait(&a->cv, &a->mu);
+    }
+    bool cancelled = atomic_load(&a->stop_req);
+    if (!cancelled && a->reply_pending) {
+        rosie_strlcpy(user_ans, a->reply_buf, sizeof(user_ans));
+        a->reply_pending = false;
+    }
+    a->snap.prompt_text[0] = '\0';
+    if (cancelled || !user_ans[0]) {
+        a->snap.state = ROSIE_AGENT_STOPPED;
+        a->snap.phase = ROSIE_APHASE_STOPPED;
+        rosie_strlcpy(a->snap.status_line, "Skill cancelled", sizeof(a->snap.status_line));
+        agent_emit_snapshot_locked(a);
+        pthread_mutex_unlock(&a->mu);
+        free(store);
+        return NULL;
+    }
+    a->snap.state = ROSIE_AGENT_RUNNING;
+    a->snap.phase = ROSIE_APHASE_THINKING;
+    rosie_strlcpy(a->snap.status_line, is_refine ? "Updating skill" : "Saving skill", sizeof(a->snap.status_line));
+    agent_emit_snapshot_locked(a);
+    pthread_mutex_unlock(&a->mu);
+
+    /* Distill / refine into clean coordinate-free Markdown via resident LLM */
+    char *uprompt = (char *)calloc(1u, 3600u);
+    char *md_out  = (char *)calloc(1u, 3600u);
+    bool saved = false;
+    RosieSkill authored;
+    memset(&authored, 0, sizeof(authored));
+
+    if (uprompt && md_out && a->host.decide_next) {
+        if (is_refine && has_target) {
+            rosie_skills_build_refine_prompt(&target_sk, user_ans, uprompt, 3600u);
+        } else {
+            char hint_combined[512];
+            if (a->skill_req_arg[0]) {
+                snprintf(hint_combined, sizeof(hint_combined), "%.240s (%.240s)", user_ans, a->skill_req_arg);
+            } else {
+                rosie_strlcpy(hint_combined, user_ans, sizeof(hint_combined));
+            }
+            rosie_skills_build_distill_prompt(a->last_completed_goal, a->last_completed_trail,
+                                              hint_combined, uprompt, 3600u);
+        }
+
+        if (a->host.decide_next(a->host_ctx, rosie_skills_author_system_prompt(), uprompt, md_out, 3600u) &&
+            rosie_skills_parse_md(md_out, is_refine ? target_sk.slug : NULL,
+                                  is_refine ? target_sk.path : NULL, &authored)) {
+            if (!is_refine || !authored.path[0]) {
+                char fn[80];
+                snprintf(fn, sizeof(fn), "%s.md", authored.slug);
+                char *fp = rosie_fs_join(sdir[0] ? sdir : ".", fn);
+                if (fp) {
+                    rosie_strlcpy(authored.path, fp, sizeof(authored.path));
+                    free(fp);
+                }
+            }
+            saved = rosie_skills_save_file(&authored);
+        }
+    }
+    free(uprompt);
+    free(md_out);
+    free(store);
+
+    char done_msg[220];
+    if (saved) {
+        if (is_refine) {
+            snprintf(done_msg, sizeof(done_msg), "Updated skill %.64s.", authored.name);
+        } else if (authored.n_triggers > 0u) {
+            snprintf(done_msg, sizeof(done_msg), "Saved skill %.50s. Say %.64s anytime.",
+                     authored.name, authored.triggers[0]);
+        } else {
+            snprintf(done_msg, sizeof(done_msg), "Saved skill %.64s.", authored.name);
+        }
+    } else {
+        rosie_strlcpy(done_msg, "Could not save the skill right now.", sizeof(done_msg));
+    }
+
+    pthread_mutex_lock(&a->mu);
+    a->snap.state = saved ? ROSIE_AGENT_DONE : ROSIE_AGENT_FAILED;
+    a->snap.phase = saved ? ROSIE_APHASE_DONE : ROSIE_APHASE_FAILED;
+    rosie_strlcpy(a->snap.channel, "Skills", sizeof(a->snap.channel));
+    rosie_strlcpy(a->snap.status_line, done_msg, sizeof(a->snap.status_line));
+    agent_emit_snapshot_locked(a);
+    pthread_mutex_unlock(&a->mu);
+    if (a->host.notify_user) a->host.notify_user(a->host_ctx, "Rosie Skills", done_msg, false, false);
+    return NULL;
+}
+
 static void *agent_worker_main(void *arg) {
     RosieAgent *a = (RosieAgent *)arg;
+    if (a->job_kind == 1 || a->job_kind == 2) {
+        return agent_skill_author_main(a);
+    }
+
     RosieSceneGraph *scene = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
     if (!scene) return NULL;
+
+    /* Milestone 15: Live Semantic Markdown Skills matching (<1 ms trigger -> semantic catalog fallback) */
+    char skill_catalog[640] = "";
+    {
+        char sdir[512] = "";
+        if (a->skills_dir[0]) rosie_strlcpy(sdir, a->skills_dir, sizeof(sdir));
+        else {
+            char *def = rosie_skills_default_dir();
+            if (def) { rosie_strlcpy(sdir, def, sizeof(sdir)); free(def); }
+        }
+        if (sdir[0]) {
+            RosieSkillStore *store = (RosieSkillStore *)calloc(1u, sizeof(RosieSkillStore));
+            if (store && rosie_skills_load_dir(store, sdir) > 0u) {
+                RosieSkillMatch sm;
+                if (rosie_skills_match_trigger(store, a->snap.goal, &sm)) {
+                    const RosieSkill *sk = &store->items[sm.skill_idx];
+                    rosie_skills_render_playbook(sk, &sm, a->active_skill_playbook, sizeof(a->active_skill_playbook));
+                    pthread_mutex_lock(&a->mu);
+                    snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Using %.64s", sk->name);
+                    agent_emit_snapshot_locked(a);
+                    pthread_mutex_unlock(&a->mu);
+                } else {
+                    rosie_skills_format_catalog(store, skill_catalog, sizeof(skill_catalog));
+                }
+            }
+            free(store);
+        }
+    }
 
     /* Step 0: Fast 1-shot Goal-to-Checklist Decomposition so 4B never forgets which substep it's on! */
     if (a->host.decide_next && !atomic_load(&a->stop_req)) {
         pthread_mutex_lock(&a->mu);
         a->snap.phase = ROSIE_APHASE_PLANNING;
-        rosie_strlcpy(a->snap.status_line, "Planning steps", sizeof(a->snap.status_line));
-        agent_emit_snapshot_locked(a);
+        if (!a->active_skill_playbook[0]) {
+            rosie_strlcpy(a->snap.status_line, "Planning steps", sizeof(a->snap.status_line));
+            agent_emit_snapshot_locked(a);
+        }
         pthread_mutex_unlock(&a->mu);
 
-        char plan_prompt[640];
-        snprintf(plan_prompt, sizeof(plan_prompt), "USER GOAL: %.480s", a->snap.goal);
+        char plan_prompt[2048];
+        if (a->active_skill_playbook[0]) {
+            snprintf(plan_prompt, sizeof(plan_prompt),
+                     "USER GOAL: %.480s\n\nMATCHED_SKILL_PLAYBOOK:\n%.1200s",
+                     a->snap.goal, a->active_skill_playbook);
+        } else if (skill_catalog[0]) {
+            snprintf(plan_prompt, sizeof(plan_prompt),
+                     "USER GOAL: %.480s\n\nAVAILABLE_SKILLS (use if relevant):\n%.512s",
+                     a->snap.goal, skill_catalog);
+        } else {
+            snprintf(plan_prompt, sizeof(plan_prompt), "USER GOAL: %.480s", a->snap.goal);
+        }
         char plan_raw[768] = "";
         if (a->host.decide_next(a->host_ctx, k_agent_plan_prompt, plan_prompt, plan_raw, sizeof(plan_raw))) {
             pthread_mutex_lock(&a->mu);
@@ -1265,6 +1492,7 @@ static void *agent_worker_main(void *arg) {
                 }
                 pthread_mutex_lock(&a->mu);
                 agent_push_trail_locked(a, cur_step, "Done", msg, "done", true);
+                agent_snapshot_completed_mission_locked(a);
                 a->snap.state = ROSIE_AGENT_DONE;
                 a->snap.phase = ROSIE_APHASE_DONE;
                 rosie_strlcpy(a->snap.channel, "Done", sizeof(a->snap.channel));
@@ -1997,6 +2225,9 @@ RosieAgent *rosie_agent_new(const RosieAgentHost *host, void *host_ctx) {
         rosie_strlcpy(a->uijit_path, host->uijit_path, sizeof(a->uijit_path));
         (void)rosie_uijit_load(&a->uijit, a->uijit_path);
     }
+    if (host->skills_dir && host->skills_dir[0]) {
+        rosie_strlcpy(a->skills_dir, host->skills_dir, sizeof(a->skills_dir));
+    }
     pthread_mutex_init(&a->mu, NULL);
     pthread_cond_init(&a->cv, NULL);
     a->snap.state = ROSIE_AGENT_IDLE;
@@ -2040,6 +2271,9 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     rosie_strlcpy(a->snap.goal, goal, sizeof(a->snap.goal));
     rosie_strlcpy(a->snap.channel, "Start", sizeof(a->snap.channel));
     snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Starting: %.160s", goal);
+    a->job_kind = 0;
+    a->skill_req_arg[0] = '\0';
+    a->active_skill_playbook[0] = '\0';
     a->pause_req = false;
     a->confirm_answered = false;
     a->confirm_approved = false;
@@ -2083,6 +2317,53 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->snap.state = ROSIE_AGENT_FAILED;
     pthread_mutex_unlock(&a->mu);
     return false;
+}
+
+static bool agent_start_skill_job(RosieAgent *a, int kind, const char *arg) {
+    if (!a) return false;
+    pthread_mutex_lock(&a->mu);
+    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
+        a->snap.state == ROSIE_AGENT_CONFIRMING || a->snap.state == ROSIE_AGENT_ASKING ||
+        a->snap.state == ROSIE_AGENT_PAUSED) {
+        pthread_mutex_unlock(&a->mu);
+        return false;
+    }
+    bool old_alive = a->thread_alive;
+    pthread_t old_th = a->thread;
+    a->thread_alive = false;
+    pthread_mutex_unlock(&a->mu);
+    if (old_alive) pthread_join(old_th, NULL);
+
+    pthread_mutex_lock(&a->mu);
+    memset(&a->snap, 0, sizeof(a->snap));
+    a->job_kind = kind;
+    rosie_strlcpy(a->skill_req_arg, arg ? arg : "", sizeof(a->skill_req_arg));
+    a->snap.state = ROSIE_AGENT_RUNNING;
+    a->snap.phase = ROSIE_APHASE_ASKING;
+    a->snap.max_steps = 4u;
+    rosie_strlcpy(a->snap.goal, kind == 2 ? "Refine skill" : "Save skill", sizeof(a->snap.goal));
+    rosie_strlcpy(a->snap.channel, "Skills", sizeof(a->snap.channel));
+    a->reply_pending = false;
+    a->reply_buf[0] = '\0';
+    atomic_store(&a->stop_req, false);
+
+    if (pthread_create(&a->thread, NULL, agent_worker_main, a) == 0) {
+        a->thread_alive = true;
+        agent_emit_snapshot_locked(a);
+        pthread_mutex_unlock(&a->mu);
+        return true;
+    }
+    a->snap.state = ROSIE_AGENT_FAILED;
+    pthread_mutex_unlock(&a->mu);
+    return false;
+}
+
+bool rosie_agent_start_skill_save(RosieAgent *a, const char *hint) {
+    return agent_start_skill_job(a, 1, hint);
+}
+
+bool rosie_agent_start_skill_refine(RosieAgent *a, const char *skill_query) {
+    return agent_start_skill_job(a, 2, skill_query);
 }
 
 void rosie_agent_stop(RosieAgent *a) {

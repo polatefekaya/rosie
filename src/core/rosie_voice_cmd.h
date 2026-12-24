@@ -53,7 +53,9 @@ typedef enum {
     ROSIE_AVCMD_RESUME,
     ROSIE_AVCMD_APPROVE,
     ROSIE_AVCMD_DENY,
-    ROSIE_AVCMD_REPLY
+    ROSIE_AVCMD_REPLY,
+    ROSIE_AVCMD_SKILL_SAVE,
+    ROSIE_AVCMD_SKILL_REFINE
 } RosieAgentVoiceCmd;
 
 RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,

@@ -37,6 +37,11 @@ add_library(rosie_core STATIC
     src/core/rosie_cu_aapt.c
     src/core/rosie_cu_uijit.c
     src/core/rosie_cu_cortex.c
+    src/core/rosie_cu_ground.c
+    src/core/rosie_cu_tools.c
+    src/core/rosie_skills.c
+    src/core/rosie_agent.c
+    src/core/rosie_tts.c
 )
 target_include_directories(rosie_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(MSVC)

@@ -556,9 +556,58 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
         return ROSIE_AVCMD_REPLY;
     }
 
+    /* 4) Explicit Skill Save / Create / Refine voice commands (bilingual EN + TR) */
+    if (!is_running && !is_confirming && !is_asking) {
+        if (rosie_str_eq(f, "save that as a skill") || rosie_str_eq(f, "save this as a skill") ||
+            rosie_str_eq(f, "save as a skill") || rosie_str_eq(f, "save skill") ||
+            rosie_str_eq(f, "create a skill") || rosie_str_eq(f, "create skill") ||
+            rosie_str_eq(f, "new skill") ||
+            rosie_str_eq(f, "bunu beceri olarak kaydet") || rosie_str_eq(f, "beceri olarak kaydet") ||
+            rosie_str_eq(f, "skill olarak kaydet") || rosie_str_eq(f, "yeni beceri oluştur")) {
+            free(folded_raw);
+            return ROSIE_AVCMD_SKILL_SAVE;
+        }
+        static const char *const kSkillSavePfx[] = {
+            "save that as a skill", "save this as a skill", "create a skill", "new skill",
+            "beceri olarak kaydet", "skill olarak kaydet",
+        };
+        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kSkillSavePfx); i++) {
+            if (rosie_str_starts_with(f, kSkillSavePfx[i]) && f[strlen(kSkillSavePfx[i])] == ' ') {
+                if (arg_out && arg_cap > 0) {
+                    rosie_strlcpy(arg_out, f + strlen(kSkillSavePfx[i]) + 1, arg_cap);
+                    rosie_str_trim_inplace(arg_out);
+                }
+                free(folded_raw);
+                return ROSIE_AVCMD_SKILL_SAVE;
+            }
+        }
+        static const char *const kSkillRefPfx[] = {
+            "refine skill", "refine my", "update skill", "update my", "edit skill", "edit my",
+            "beceriyi güncelle", "beceriyi düzenle", "skilli güncelle", "skilli düzenle",
+        };
+        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kSkillRefPfx); i++) {
+            if (rosie_str_starts_with(f, kSkillRefPfx[i]) && f[strlen(kSkillRefPfx[i])] == ' ') {
+                const char *rest = f + strlen(kSkillRefPfx[i]) + 1;
+                /* Require "skill" / "beceri" somewhere in the utterance so "update my calendar" never hijacks! */
+                if (strstr(f, "skill") || strstr(f, "beceri")) {
+                    if (arg_out && arg_cap > 0) {
+                        rosie_strlcpy(arg_out, rest, arg_cap);
+                        char *skw = strstr(arg_out, " skill");
+                        if (skw) *skw = '\0';
+                        char *bkw = strstr(arg_out, " beceri");
+                        if (bkw) *bkw = '\0';
+                        rosie_str_trim_inplace(arg_out);
+                    }
+                    free(folded_raw);
+                    return ROSIE_AVCMD_SKILL_REFINE;
+                }
+            }
+        }
+    }
+
     free(folded_raw);
 
-    /* 4) Explicit mid-flight steering ("tell agent ..." / "steer agent ..." / "ajana söyle ...") */
+    /* 5) Explicit mid-flight steering ("tell agent ..." / "steer agent ..." / "ajana söyle ...") */
     if (is_running) {
         static const char *const kSteerPfx[] = {
             "tell agent", "steer agent", "tell rosie", "ajana söyle",

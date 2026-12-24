@@ -1106,6 +1106,10 @@ static void on_runtime_dir_changed(
                 vox_agent_hud_toggle_hub(h->agent_hud);
             } else if (g_ascii_strcasecmp(cmd, "run") == 0 && arg) {
                 rosie_linux_agent_start(h->agent, arg);
+            } else if (g_ascii_strcasecmp(cmd, "skill-save") == 0) {
+                rosie_linux_agent_skill_save(h->agent, arg);
+            } else if (g_ascii_strcasecmp(cmd, "skill-refine") == 0) {
+                rosie_linux_agent_skill_refine(h->agent, arg);
             } else if (g_ascii_strcasecmp(cmd, "reply") == 0 && arg) {
                 rosie_linux_agent_reply(h->agent, arg);
             } else if (g_ascii_strcasecmp(cmd, "approve") == 0) {

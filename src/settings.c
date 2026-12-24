@@ -26,6 +26,7 @@
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
 #include "core/rosie_shortcuts.h"
+#include "core/rosie_skills.h"
 #include "core/rosie_synth.h"
 #include "core/rosie_tls.h"
 #include "core/rosie_tts.h"
@@ -165,8 +166,9 @@ typedef enum {
     OID_MTG_RUN_SUBS,
     OID_MTG_TRANSCRIBE,
     OID_MTG_VAULT,
-    /* Agent (Milestone 13) */
+    /* Agent (Milestone 13 & 15) */
     OID_AG_ENABLED,
+    OID_AG_SKILLS,
     OID_AG_SAFETY,
     OID_AG_MAX_STEPS,
     OID_AG_OCR,
@@ -293,9 +295,10 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Agent",
-        .opt_count = 6,
+        .opt_count = 7,
         .opts = {
             { OID_AG_ENABLED,         "Agent Mode",   "Enable voice & CLI autonomous hybrid desktop agent",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_AG_SKILLS,          "Skills",       "Browse, toggle, or manage saved Markdown voice skills",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
             { OID_AG_SAFETY,          "Safety Tier",  "Strict confirms writes, Balanced auto-runs safe tasks",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_AG_MAX_STEPS,       "Step Budget",  "Maximum autonomous steps per mission (or Unlimited)",         OPT_CHOICE,   0.0,    4.0,   1.0, false },
             { OID_AG_WATCH,           "Watch Alerts", "Send milestone updates when watched CLIs/builds settle",      OPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -515,6 +518,12 @@ typedef struct {
     char             tts_voice_names[SET_MAX_SCAN_VOICES][32];
     char             tts_voice_labels[SET_MAX_SCAN_VOICES][48];
     int              tts_voice_count;
+
+    /* Semantic Markdown Skills store (Milestone 15, inside Rosie -> Agent) */
+    RosieSkillStore *skills_store;
+    char             skills_dir[512];
+    char             skill_labels[ROSIE_SKILLS_MAX + 1][96];
+    int              skill_sel_idx;
 
     /* Single-slot debounced TTS & SFX preview state (prevents overlapping voices & clicks!) */
     GPid             tts_preview_pid;
@@ -898,6 +907,76 @@ static void settings_scan_vlms(SettingsApp *s) {
     }
 }
 
+static void settings_scan_skills(SettingsApp *s) {
+    if (!s) return;
+    if (!s->skills_store) {
+        s->skills_store = (RosieSkillStore *)calloc(1u, sizeof(RosieSkillStore));
+        if (!s->skills_store) return;
+    }
+    if (!s->skills_dir[0]) {
+        char *sd = rosie_skills_default_dir();
+        if (sd) {
+            rosie_strlcpy(s->skills_dir, sd, sizeof(s->skills_dir));
+            free(sd);
+        }
+    }
+    rosie_skills_load_dir(s->skills_store, s->skills_dir);
+    uint32_t cnt = s->skills_store->count;
+    for (uint32_t i = 0; i < cnt; i++) {
+        const RosieSkill *sk = &s->skills_store->items[i];
+        snprintf(s->skill_labels[i], sizeof(s->skill_labels[i]),
+                 "%.20s · %s", sk->name[0] ? sk->name : sk->slug,
+                 sk->enabled ? "On" : "Off");
+    }
+    snprintf(s->skill_labels[cnt], sizeof(s->skill_labels[cnt]), "Open Folder");
+    if (s->skill_sel_idx < 0) s->skill_sel_idx = 0;
+    if (s->skill_sel_idx > (int)cnt) s->skill_sel_idx = (int)cnt;
+}
+
+static void settings_exec_skill_action(SettingsApp *s) {
+    if (!s || !s->skills_store) return;
+    int cnt = (int)s->skills_store->count;
+    if (s->skill_sel_idx < cnt) {
+        const RosieSkill *sk = &s->skills_store->items[s->skill_sel_idx];
+        bool next_en = !sk->enabled;
+        char nm[64];
+        rosie_strlcpy(nm, sk->name[0] ? sk->name : sk->slug, sizeof(nm));
+        if (rosie_skills_set_enabled(sk->path, next_en)) {
+            settings_scan_skills(s);
+            if (s->cfg.audio_sound_effects) {
+                settings_play_sfx_throttled(s, next_en ? ROSIE_SFX_START : ROSIE_SFX_HIDE,
+                                            s->cfg.audio_sound_volume);
+            }
+            snprintf(s->toast, sizeof(s->toast), "%s · %s", next_en ? "Enabled" : "Paused", nm);
+            s->toast_until = s->anim_time + 1.5;
+        }
+    } else if (s->skills_dir[0]) {
+        g_mkdir_with_parents(s->skills_dir, 0755);
+        char *argv[] = { "xdg-open", s->skills_dir, NULL };
+        g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+        snprintf(s->toast, sizeof(s->toast), "Opened skills folder");
+        s->toast_until = s->anim_time + 1.5;
+    }
+}
+
+static void settings_exec_skill_delete(SettingsApp *s) {
+    if (!s || !s->skills_store) return;
+    int cnt = (int)s->skills_store->count;
+    if (s->skill_sel_idx < 0 || s->skill_sel_idx >= cnt) return;
+    const RosieSkill *sk = &s->skills_store->items[s->skill_sel_idx];
+    char nm[64];
+    rosie_strlcpy(nm, sk->name[0] ? sk->name : sk->slug, sizeof(nm));
+    if (rosie_skills_delete(sk->path)) {
+        settings_scan_skills(s);
+        vox_spring_reset(&s->choice_spring, (double)s->skill_sel_idx);
+        if (s->cfg.audio_sound_effects) {
+            settings_play_sfx_throttled(s, ROSIE_SFX_HIDE, s->cfg.audio_sound_volume);
+        }
+        snprintf(s->toast, sizeof(s->toast), "Deleted · %s", nm);
+        s->toast_until = s->anim_time + 1.6;
+    }
+}
+
 static void settings_scan_voices(SettingsApp *s) {
     s->tts_voice_count = 0;
     const char *home = g_get_home_dir();
@@ -1059,6 +1138,7 @@ static int opt_choice_count(const SettingsApp *s, OptId id) {
         case OID_MTG_RUN_SUBS:    return 2;
         case OID_MTG_TRANSCRIBE:  return 2;
         case OID_MTG_VAULT:       return 2;
+        case OID_AG_SKILLS:       return (s && s->skills_store) ? ((int)s->skills_store->count + 1) : 1;
         case OID_AG_SAFETY:       return 3;
         case OID_AG_MAX_STEPS:    return 5;
         case OID_AG_VISION:       return (s && s->vlm_count > 0) ? s->vlm_count : 2;
@@ -1103,6 +1183,10 @@ static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
         case OID_MTG_RUN_SUBS:    return kMtgRunLabels[CLAMP(idx, 0, 1)];
         case OID_MTG_TRANSCRIBE:  return kMtgFileLabels[CLAMP(idx, 0, 1)];
         case OID_MTG_VAULT:       return kMtgVaultLabels[CLAMP(idx, 0, 1)];
+        case OID_AG_SKILLS: {
+            int max_i = (s && s->skills_store) ? (int)s->skills_store->count : 0;
+            return s ? s->skill_labels[CLAMP(idx, 0, max_i)] : "Open Folder";
+        }
         case OID_AG_SAFETY:       return kAgSafetyLabels[CLAMP(idx, 0, 2)];
         case OID_AG_MAX_STEPS:    return kAgStepLabels[CLAMP(idx, 0, 4)];
         case OID_AG_VISION:
@@ -1236,6 +1320,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_MTG_TRANSCRIBE:   return 0.0;
         case OID_MTG_VAULT:        return 0.0;
         case OID_AG_ENABLED:       return c->agent_enabled ? 1.0 : 0.0;
+        case OID_AG_SKILLS:        return (double)s->skill_sel_idx;
         case OID_AG_SAFETY:        return (double)find_str_idx(kAgSafetyNames, 3, c->agent_safety_tier);
         case OID_AG_MAX_STEPS: {
             if (c->agent_max_steps <= 0) return 4.0; /* Unlimited */
@@ -1329,6 +1414,17 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
                 snprintf(buf, cap, "%s", raw);
             }
         }
+        return;
+    }
+    if (opt->id == OID_AG_SKILLS) {
+        uint32_t total = (s && s->skills_store) ? s->skills_store->count : 0u;
+        uint32_t on_cnt = 0u;
+        for (uint32_t i = 0; i < total; i++) {
+            if (s->skills_store->items[i].enabled) on_cnt++;
+        }
+        if (total == 0u)        snprintf(buf, cap, "0 skills");
+        else if (on_cnt == total) snprintf(buf, cap, "%u %s", total, total == 1u ? "skill" : "skills");
+        else                    snprintf(buf, cap, "%u/%u on", on_cnt, total);
         return;
     }
     double v = opt_get_value(s, opt->id);
@@ -2032,6 +2128,11 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->cfg.agent_enabled = (raw_val > 0.5);
             rosie_config_write_key(p, "agent", "enabled", s->cfg.agent_enabled ? "true" : "false");
             break;
+        case OID_AG_SKILLS: {
+            int max_i = s->skills_store ? (int)s->skills_store->count : 0;
+            s->skill_sel_idx = CLAMP((int)lrint(raw_val), 0, max_i);
+            return; /* browsing skills does not write config until Enter toggles or Backspace deletes */
+        }
         case OID_AG_SAFETY: {
             int idx = CLAMP((int)lrint(raw_val), 0, 2);
             free(s->cfg.agent_safety_tier);
@@ -3287,6 +3388,30 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             }
             draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
+        } else if (opt->id == OID_AG_SKILLS) {
+            char line1[200];
+            char line2[140];
+            uint32_t cnt = s->skills_store ? s->skills_store->count : 0u;
+            if (s->skill_sel_idx >= 0 && (uint32_t)s->skill_sel_idx < cnt) {
+                const RosieSkill *sk = &s->skills_store->items[s->skill_sel_idx];
+                const char *trig = (sk->n_triggers > 0 && sk->triggers[0][0]) ? sk->triggers[0] : "semantic match";
+                if (sk->description[0]) {
+                    snprintf(line1, sizeof(line1), "\"%s\"  ·  %.92s", trig, sk->description);
+                } else {
+                    snprintf(line1, sizeof(line1), "Trigger: \"%s\"  ·  %s.md", trig, sk->slug);
+                }
+                snprintf(line2, sizeof(line2), "Enter toggle (%s)  ·  Backspace delete",
+                         sk->enabled ? "On" : "Off");
+            } else {
+                snprintf(line1, sizeof(line1), "~/.config/rosie/skills  ·  Say \"Hey Rosie, save that as a skill\"");
+                snprintf(line2, sizeof(line2), "Enter open folder  ·  %u saved %s",
+                         cnt, cnt == 1u ? "skill" : "skills");
+            }
+            draw_text_smooth(s, cr, line1, opt_cx, prev_y + dir * 7.0, 0, 12, 600, 1.0,
+                             0.95, 0.98, 1.0, ea, true, ed_moving);
+            draw_text_smooth(s, cr, line2, opt_cx, prev_y - dir * 11.0, 0, 10, 500, 1.0,
+                             ac.r, ac.g, ac.b, 0.86 * ea, true, ed_moving);
+
         } else if (opt->id == OID_AG_VISION) {
             char spec[180];
             const char *vm = (s->cfg.agent_vision_model && *s->cfg.agent_vision_model)
@@ -4143,15 +4268,26 @@ static gboolean on_key_pressed(
         const SettingOpt *opt = current_opt(s);
         s->editing = true;
         if (opt->id == OID_CAPTIONS) s->cap_row = 0;
+        if (opt->id == OID_AG_SKILLS) settings_scan_skills(s);
         if (opt->id == OID_PAIR_HOST) { s->net_action_msg[0] = '\0'; settings_refresh_pair_qr(s); }
         vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
         sync_mic_meter(s);
         return TRUE;
     }
 
+    if ((keyval == GDK_KEY_BackSpace || keyval == GDK_KEY_Delete) &&
+        s->editing && current_opt(s)->id == OID_AG_SKILLS) {
+        settings_exec_skill_delete(s);
+        return TRUE;
+    }
+
     if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
         if (s->editing) {
             OptId cid = current_opt(s)->id;
+            if (cid == OID_AG_SKILLS) {
+                settings_exec_skill_action(s);
+                return TRUE;
+            }
             if (cid == OID_PAIR_HOST) {
                 settings_exec_pair_host(s);
                 return TRUE;
@@ -4189,6 +4325,7 @@ static gboolean on_key_pressed(
         } else {
             s->editing = true;
             if (opt->id == OID_CAPTIONS) s->cap_row = 0;
+            if (opt->id == OID_AG_SKILLS) settings_scan_skills(s);
             vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
             sync_mic_meter(s);
         }
@@ -4430,6 +4567,7 @@ int vox_settings_run(const char *config_path) {
     vox_config_load(&s.cfg, s.config_path, NULL, NULL);
     settings_scan_vlms(&s);
     settings_scan_voices(&s);
+    settings_scan_skills(&s);
     g_autofree char *colors_path = vox_theme_colors_path();
     vox_theme_load(&s.theme, colors_path);
     s.active_lang = vox_active_language(&s.paths, &s.cfg);
@@ -4484,6 +4622,7 @@ int vox_settings_run(const char *config_path) {
     g_object_unref(app);
     g_free(s.active_lang);
     g_free(s.config_path);
+    free(s.skills_store);
     vox_config_clear(&s.cfg);
     vox_paths_clear(&s.paths);
     g_mutex_clear(&s.mascot_mu);

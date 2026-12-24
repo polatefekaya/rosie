@@ -38,6 +38,7 @@
 #include "core/rosie_screen.h"
 #include "core/rosie_server.h"
 #include "core/rosie_shortcuts.h"
+#include "core/rosie_skills.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_synth.h"
 #include "core/rosie_tls.h"
@@ -3509,6 +3510,218 @@ static bool test_core_look_changed_roi_and_spoken_answer(void) {
     return true;
 }
 
+typedef struct {
+    int  distill_calls;
+    int  refine_calls;
+    bool saw_skill_playbook_in_mission;
+    bool saw_substituted_slot_value;
+} SkillAgentMock;
+
+static bool sk_mock_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    SkillAgentMock *m = (SkillAgentMock *)ctx;
+    if (strstr(sys, "Rosie Skill Markdown")) {
+        if (strstr(usr, "CURRENT_SKILL:")) {
+            m->refine_calls++;
+            rosie_strlcpy(out,
+                "---\n"
+                "name: Ask Terminal\n"
+                "triggers:\n"
+                "  - ask {app} {message}\n"
+                "  - tell {app} {message}\n"
+                "description: Send a prompt to a coding terminal and speak a concise reply.\n"
+                "enabled: true\n"
+                "---\n"
+                "## Intent\n"
+                "Deliver {message} to {app} dynamically and report the answer.\n\n"
+                "## Adaptive Steps\n"
+                "1. Find any open window matching {app} using LIST_WINDOWS.\n"
+                "2. Focus its input box, send {message}, and WATCH until calm.\n\n"
+                "## Preferences\n"
+                "- Keep spoken summaries under two sentences.\n",
+                cap);
+        } else {
+            m->distill_calls++;
+            rosie_strlcpy(out,
+                "---\n"
+                "name: Ask Terminal\n"
+                "triggers:\n"
+                "  - ask {app} {message}\n"
+                "description: Send a prompt to a running coding terminal and read back its reply.\n"
+                "enabled: true\n"
+                "---\n"
+                "## Intent\n"
+                "Send {message} to whichever coding terminal matches {app}.\n\n"
+                "## Adaptive Steps\n"
+                "1. Locate {app} dynamically with LIST_WINDOWS.\n"
+                "2. Type {message} and wait for the response.\n",
+                cap);
+        }
+        return true;
+    }
+    if (strstr(sys, "task planner")) {
+        if (strstr(usr, "ACTIVE_SKILL_PLAYBOOK") || strstr(usr, "ACTIVE SKILL PLAYBOOK")) {
+            m->saw_skill_playbook_in_mission = true;
+        }
+        if (strstr(usr, "check the build")) m->saw_substituted_slot_value = true;
+        rosie_strlcpy(out, "Locate terminal\nSend message", cap);
+        return true;
+    }
+    if (strstr(usr, "ACTIVE_SKILL_PLAYBOOK") || strstr(usr, "ACTIVE SKILL PLAYBOOK")) {
+        m->saw_skill_playbook_in_mission = true;
+    }
+    if (strstr(usr, "check the build")) m->saw_substituted_slot_value = true;
+    rosie_strlcpy(out, "{\"thought\":\"done\",\"action\":\"DONE\",\"arg\":\"Build passed cleanly.\"}", cap);
+    return true;
+}
+
+static bool test_core_m15_semantic_skills(void) {
+    /* 1. Default dir + Slugify + Markdown Parse + Format + Atomic Save + Atomic Toggle preserving body */
+    char *def_sdir = rosie_skills_default_dir();
+    ASSERT_TRUE(def_sdir != NULL && strstr(def_sdir, "rosie") != NULL && strstr(def_sdir, "skills") != NULL);
+    free(def_sdir);
+
+    char slug[64];
+    rosie_skills_slugify("Ask Coding Terminal!", slug, sizeof(slug));
+    ASSERT_STR_EQ(slug, "ask-coding-terminal");
+
+    char *rt = rosie_user_runtime_dir();
+    ASSERT_TRUE(rt != NULL);
+    char *sdir = rosie_fs_join(rt, "rosie_test_m15_skills");
+    free(rt);
+    ASSERT_TRUE(sdir != NULL);
+    rosie_fs_mkdir_p(sdir);
+
+    /* Clean any leftover files from prior test runs */
+    {
+        char *p1 = rosie_fs_join(sdir, "ask-coding-terminal.md");
+        char *p2 = rosie_fs_join(sdir, "ask-terminal.md");
+        rosie_fs_unlink(p1);
+        rosie_fs_unlink(p2);
+        free(p1);
+        free(p2);
+    }
+
+    RosieSkill sk;
+    memset(&sk, 0, sizeof(sk));
+    rosie_strlcpy(sk.slug, "ask-coding-terminal", sizeof(sk.slug));
+    char *sk_path = rosie_fs_join(sdir, "ask-coding-terminal.md");
+    rosie_strlcpy(sk.path, sk_path, sizeof(sk.path));
+    rosie_strlcpy(sk.name, "Ask Coding Terminal", sizeof(sk.name));
+    rosie_strlcpy(sk.description, "Send a prompt to any running terminal app.", sizeof(sk.description));
+    rosie_strlcpy(sk.triggers[0], "ask {app} {message}", sizeof(sk.triggers[0]));
+    rosie_strlcpy(sk.triggers[1], "tell {app} to {message}", sizeof(sk.triggers[1]));
+    sk.n_triggers = 2u;
+    sk.enabled = true;
+    rosie_strlcpy(sk.body,
+        "## Intent\nSend {message} to {app} wherever it lives.\n\n"
+        "## Adaptive Steps\n1. Find {app} via LIST_WINDOWS.\n2. Type {message}.\n",
+        sizeof(sk.body));
+
+    ASSERT_TRUE(rosie_skills_save_file(&sk));
+
+    /* Load directory and test multi-{slot} trigger match + playbook rendering */
+    RosieSkillStore *store = (RosieSkillStore *)calloc(1u, sizeof(RosieSkillStore));
+    ASSERT_TRUE(store != NULL);
+    ASSERT_EQ_INT((int)rosie_skills_load_dir(store, sdir), 1);
+    ASSERT_STR_EQ(store->items[0].name, "Ask Coding Terminal");
+    ASSERT_EQ_INT((int)store->items[0].n_triggers, 2);
+    ASSERT_TRUE(store->items[0].enabled);
+
+    RosieSkillMatch sm;
+    ASSERT_TRUE(rosie_skills_match_trigger(store, "Hey Rosie, ask agy check the build status", &sm));
+    ASSERT_TRUE(sm.matched);
+    ASSERT_EQ_INT((int)sm.n_slots, 2);
+    ASSERT_STR_EQ(sm.slots[0].key, "app");
+    ASSERT_STR_EQ(sm.slots[0].value, "agy");
+    ASSERT_STR_EQ(sm.slots[1].key, "message");
+    ASSERT_STR_EQ(sm.slots[1].value, "check the build status");
+
+    char pb[1024];
+    ASSERT_TRUE(rosie_skills_render_playbook(&store->items[0], &sm, pb, sizeof(pb)) > 20u);
+    ASSERT_TRUE(strstr(pb, "Send check the build status to agy") != NULL);
+    ASSERT_TRUE(strstr(pb, "{message}") == NULL);
+
+    /* Atomic toggle to disabled -> body preserved verbatim & trigger no longer matches! */
+    ASSERT_TRUE(rosie_skills_set_enabled(sk_path, false));
+    ASSERT_EQ_INT((int)rosie_skills_load_dir(store, sdir), 1);
+    ASSERT_TRUE(!store->items[0].enabled);
+    ASSERT_TRUE(strstr(store->items[0].body, "Find {app} via LIST_WINDOWS") != NULL);
+    ASSERT_TRUE(!rosie_skills_match_trigger(store, "ask agy check the build", &sm));
+    ASSERT_TRUE(rosie_skills_delete(sk_path));
+    free(sk_path);
+    free(store);
+
+    /* 2. Bilingual Voice Commands (EN + TR + negative controls) */
+    char arg[128] = "";
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Hey Rosie, save that as a skill", "idle", arg, sizeof(arg)),
+                  ROSIE_AVCMD_SKILL_SAVE);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("bunu beceri olarak kaydet", "idle", arg, sizeof(arg)),
+                  ROSIE_AVCMD_SKILL_SAVE);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("refine my coding terminal skill", "idle", arg, sizeof(arg)),
+                  ROSIE_AVCMD_SKILL_REFINE);
+    ASSERT_STR_EQ(arg, "coding terminal");
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("update my calendar tomorrow", "idle", arg, sizeof(arg)),
+                  ROSIE_AVCMD_NONE);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("save this document right now", "idle", arg, sizeof(arg)),
+                  ROSIE_AVCMD_NONE);
+
+    /* 3. Threaded Ask-Before-Saving + Conversational Refine + Live Trigger Execution on RosieAgent! */
+    SkillAgentMock smock;
+    memset(&smock, 0, sizeof(smock));
+    RosieAgentHost host = {
+        .name          = "mock-m15-skills",
+        .capture_scene = bs_capture_scene,
+        .decide_next   = sk_mock_decide,
+        .sleep_ms      = ma_sleep_zero,
+        .skills_dir    = sdir,
+    };
+    RosieAgent *ag = rosie_agent_new(&host, &smock);
+    ASSERT_TRUE(ag != NULL);
+
+    /* First run a normal mission so last_completed_goal is snapshotted */
+    ASSERT_TRUE(rosie_agent_start(ag, "Find agy and ask it to run tests", 6u));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+
+    /* Ask-Before-Saving: MUST enter ROSIE_AGENT_ASKING before writing any file! */
+    ASSERT_TRUE(rosie_agent_start_skill_save(ag, NULL));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_ASKING; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_ASKING);
+    ASSERT_EQ_INT(smock.distill_calls, 0); /* NEVER saves before user replies! */
+    ASSERT_TRUE(rosie_agent_reply(ag, "Name it Ask Terminal, trigger ask {app} {message}"));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(smock.distill_calls, 1);
+
+    /* Conversational Voice Refine: MUST ask what to update, then atomically rewrite! */
+    ASSERT_TRUE(rosie_agent_start_skill_refine(ag, "ask terminal"));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_ASKING; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_ASKING);
+    ASSERT_TRUE(rosie_agent_reply(ag, "Keep spoken summaries under two sentences"));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(smock.refine_calls, 1);
+
+    /* Verify saved & refined Markdown file on disk */
+    char *saved_p = rosie_fs_join(sdir, "ask-terminal.md");
+    char *saved_txt = rosie_fs_read_file(saved_p, NULL);
+    ASSERT_TRUE(saved_txt != NULL && strstr(saved_txt, "Keep spoken summaries under two sentences") != NULL);
+    free(saved_txt);
+
+    /* Verify newly saved skill matches & injects substituted playbook on next mission! */
+    ASSERT_TRUE(rosie_agent_start(ag, "ask agy check the build", 6u));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    ASSERT_TRUE(smock.saw_skill_playbook_in_mission);
+    ASSERT_TRUE(smock.saw_substituted_slot_value);
+
+    rosie_agent_free(ag);
+    rosie_fs_unlink(saved_p);
+    free(saved_p);
+    free(sdir);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -3541,6 +3754,7 @@ int main(void) {
     run_case("m14: Supertonic-3 TTS, NFKD TR/EN & Config",   test_core_milestone14_tts_and_config);
     run_case("m14.5: Backstep verification & Bank-4 undo",   test_core_backstep_verification_and_rollback);
     run_case("m14.6: WATCH changed_roi, LOOK & spoken DONE", test_core_look_changed_roi_and_spoken_answer);
+    run_case("m15: Semantic Markdown Skills, {slot} & Save",  test_core_m15_semantic_skills);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

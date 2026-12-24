@@ -4,6 +4,7 @@
 #include "asr/asr.h"
 #include "compositor/compositor.h"
 #include "core/rosie_pipeline.h"
+#include "core/rosie_skills.h"
 #include "core/rosie_voice_cmd.h"
 #include "llm/llm.h"
 
@@ -209,17 +210,38 @@ char *vox_deliver_process_transcript_ex(
         RosieAgentVoiceCmd acmd = rosie_voice_cmd_match_agent(
             raw_transcript, ag_state ? ag_state : "idle", ag_arg, sizeof(ag_arg)
         );
+        if (acmd == ROSIE_AVCMD_NONE && cfg->agent_enabled &&
+            (!ag_state || strcmp(ag_state, "idle") == 0)) {
+            /* Direct Semantic Skill Trigger Match (< 1 ms, zero LLM call):
+             * If an enabled user skill in ~/.config/rosie/skills/*.md explicitly matches
+             * the spoken utterance (e.g. "Hey Rosie, ask agy check the build"), fire it
+             * directly without requiring the user to say "agent" first!
+             */
+            char *sdir = rosie_skills_default_dir();
+            RosieSkillStore *store = (RosieSkillStore *)calloc(1u, sizeof(RosieSkillStore));
+            if (sdir && store && rosie_skills_load_dir(store, sdir) > 0u) {
+                RosieSkillMatch sm;
+                if (rosie_skills_match_trigger(store, raw_transcript, &sm)) {
+                    acmd = ROSIE_AVCMD_RUN;
+                    g_strlcpy(ag_arg, raw_transcript, sizeof(ag_arg));
+                }
+            }
+            free(store);
+            free(sdir);
+        }
         if (acmd != ROSIE_AVCMD_NONE) {
             g_autofree char *payload = NULL;
             switch (acmd) {
-                case ROSIE_AVCMD_RUN:     payload = g_strdup_printf("run %s", ag_arg); break;
-                case ROSIE_AVCMD_HUB:     payload = g_strdup("hub"); break;
-                case ROSIE_AVCMD_STOP:    payload = g_strdup("stop"); break;
-                case ROSIE_AVCMD_PAUSE:   payload = g_strdup("pause"); break;
-                case ROSIE_AVCMD_RESUME:  payload = g_strdup("resume"); break;
-                case ROSIE_AVCMD_APPROVE: payload = g_strdup("approve"); break;
-                case ROSIE_AVCMD_DENY:    payload = g_strdup("deny"); break;
-                case ROSIE_AVCMD_REPLY:   payload = g_strdup_printf("reply %s", ag_arg); break;
+                case ROSIE_AVCMD_RUN:          payload = g_strdup_printf("run %s", ag_arg); break;
+                case ROSIE_AVCMD_HUB:          payload = g_strdup("hub"); break;
+                case ROSIE_AVCMD_STOP:         payload = g_strdup("stop"); break;
+                case ROSIE_AVCMD_PAUSE:        payload = g_strdup("pause"); break;
+                case ROSIE_AVCMD_RESUME:       payload = g_strdup("resume"); break;
+                case ROSIE_AVCMD_APPROVE:      payload = g_strdup("approve"); break;
+                case ROSIE_AVCMD_DENY:         payload = g_strdup("deny"); break;
+                case ROSIE_AVCMD_REPLY:        payload = g_strdup_printf("reply %s", ag_arg); break;
+                case ROSIE_AVCMD_SKILL_SAVE:   payload = g_strdup_printf("skill-save %s", ag_arg); break;
+                case ROSIE_AVCMD_SKILL_REFINE: payload = g_strdup_printf("skill-refine %s", ag_arg); break;
                 default: break;
             }
             if (payload) vox_write_atomic(paths->agent_cmd, payload);
