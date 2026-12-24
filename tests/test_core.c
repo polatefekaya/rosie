@@ -3234,17 +3234,23 @@ static bool test_core_milestone14_tts_and_config(void) {
     rosie_config_clear(&cfg);
     remove(tmp_cfg);
 
-    /* 1c. vision_model = "off" disables agent_vision_specialist cleanly */
+    /* 1c. vision_model = "off" disables agent_vision_specialist cleanly + pluggable [tts] engine */
     fp = fopen(tmp_cfg, "wb");
     ASSERT_TRUE(fp != NULL);
-    fputs("[agent]\nvision_model = \"off\"\n", fp);
+    fputs("[agent]\nvision_model = \"off\"\n[tts]\nengine = \"chatterbox\"\n", fp);
     fclose(fp);
     memset(&cfg, 0, sizeof(cfg));
     rosie_config_load(&cfg, tmp_cfg, NULL, NULL);
     ASSERT_STR_EQ(cfg.agent_vision_model, "off");
     ASSERT_TRUE(!cfg.agent_vision_specialist);
+    ASSERT_STR_EQ(cfg.tts_engine, "chatterbox");
     rosie_config_clear(&cfg);
     remove(tmp_cfg);
+
+    char edir[512];
+    ASSERT_TRUE(rosie_tts_engine_dir("chatterbox", edir, sizeof(edir)));
+    ASSERT_TRUE(strstr(edir, "chatterbox") != NULL);
+    ASSERT_TRUE(!rosie_tts_engine_dir("../etc", edir, sizeof(edir)));
 
     /* 2. Verify automatic EN vs TR language detection & Turkish NFKD Unicode decomposition */
     ASSERT_STR_EQ(rosie_tts_detect_lang("Build finished with zero warnings.", "en"), "en");

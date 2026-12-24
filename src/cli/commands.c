@@ -1365,10 +1365,13 @@ int vox_cmd_speak(const char *config_path, const char *text, const char *voice_o
     g_autofree char *cpath = config_path ? g_strdup(config_path) : vox_config_default_path();
     vox_config_load(&cfg, cpath, NULL, NULL);
 
-    RosieTts *tts = rosie_tts_new(NULL);
+    RosieTts *tts = rosie_tts_new(cfg.tts_model_dir);
     if (!tts) {
         vox_config_clear(&cfg);
         return 1;
+    }
+    if (cfg.tts_engine && *cfg.tts_engine) {
+        rosie_tts_set_engine(tts, cfg.tts_engine);
     }
     const char *voice = (voice_override && *voice_override) ? voice_override
                       : ((cfg.tts_voice && *cfg.tts_voice) ? cfg.tts_voice : "F1");

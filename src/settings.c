@@ -176,8 +176,9 @@ typedef enum {
     OID_AG_UIJIT,
     OID_AG_WATCH,
     OID_AG_RESET_JIT,
-    /* Voice / TTS (Milestone 14) */
+    /* Voice / TTS (Milestone 14 & Pluggable TTS Engines) */
     OID_TTS_ENABLED,
+    OID_TTS_ENGINE,
     OID_TTS_VOICE,
     OID_TTS_SPEED,
     OID_TTS_VOL,
@@ -295,10 +296,11 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Agent",
-        .opt_count = 7,
+        .opt_count = 8,
         .opts = {
             { OID_AG_ENABLED,         "Agent Mode",   "Enable voice & CLI autonomous hybrid desktop agent",          OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_AG_SKILLS,          "Skills",       "Browse, toggle, or manage saved Markdown voice skills",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_TTS_ENGINE,         "TTS Model",    "Pluggable local speech engine (Supertonic / Chatterbox / Qwen3)", OPT_CHOICE, 0.0, 1.0, 1.0, false },
             { OID_AG_SAFETY,          "Safety Tier",  "Strict confirms writes, Balanced auto-runs safe tasks",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_AG_MAX_STEPS,       "Step Budget",  "Maximum autonomous steps per mission (or Unlimited)",         OPT_CHOICE,   0.0,    4.0,   1.0, false },
             { OID_AG_WATCH,           "Watch Alerts", "Send milestone updates when watched CLIs/builds settle",      OPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -340,11 +342,12 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     /* ==================== SCOPE 1: SYSTEM (Engine, Models & Compute) ==================== */
     {
         .name = "Models",
-        .opt_count = 4,
+        .opt_count = 5,
         .opts = {
             { OID_LLM_PROVIDER,       "Provider",     "Local built-in engine, OpenAI-compatible API, or Remote PC",  OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_HW_TIER,            "Main Model",   "Active local model profile or Remote Server thin-client",     OPT_CHOICE,   0.0,    3.0,   1.0, false },
             { OID_AG_VISION,          "Visual Model", "On-demand VLM grounder (Auto / Off / any local GGUF+mmproj)", OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_TTS_ENGINE,         "TTS Model",    "Pluggable local speech engine (auto-discovered in models/tts)",OPT_CHOICE,  0.0,    1.0,   1.0, false },
             { OID_REMOVE_MODELS,      "Remove Models","Delete local cached GGUF models to reclaim disk space",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
         },
     },
@@ -515,6 +518,9 @@ typedef struct {
     char             vlm_names[SET_MAX_SCAN_VLMS][128];
     char             vlm_labels[SET_MAX_SCAN_VLMS][64];
     int              vlm_count;
+    char             tts_engine_names[SET_MAX_SCAN_VOICES][64];
+    char             tts_engine_labels[SET_MAX_SCAN_VOICES][48];
+    int              tts_engine_count;
     char             tts_voice_names[SET_MAX_SCAN_VOICES][32];
     char             tts_voice_labels[SET_MAX_SCAN_VOICES][48];
     int              tts_voice_count;
@@ -977,16 +983,121 @@ static void settings_exec_skill_delete(SettingsApp *s) {
     }
 }
 
+static void settings_pretty_tts_label(const char *eng, char *out, size_t cap) {
+    if (rosie_str_ieq(eng, "supertonic3")) { rosie_strlcpy(out, "Supertonic-3", cap); return; }
+    if (rosie_str_ieq(eng, "chatterbox"))  { rosie_strlcpy(out, "Chatterbox", cap); return; }
+    if (rosie_str_ieq(eng, "qwen3-tts"))   { rosie_strlcpy(out, "Qwen3-TTS", cap); return; }
+    rosie_strlcpy(out, eng, cap);
+    if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
+}
+
+static void settings_add_tts_engine(SettingsApp *s, const char *name) {
+    if (!s || !name || !*name || s->tts_engine_count >= SET_MAX_SCAN_VOICES) return;
+    for (int i = 0; i < s->tts_engine_count; i++) {
+        if (rosie_str_ieq(s->tts_engine_names[i], name)) return;
+    }
+    int idx = s->tts_engine_count++;
+    rosie_strlcpy(s->tts_engine_names[idx], name, sizeof(s->tts_engine_names[idx]));
+    settings_pretty_tts_label(name, s->tts_engine_labels[idx], sizeof(s->tts_engine_labels[idx]));
+}
+
+static void settings_scan_tts_engines(SettingsApp *s) {
+    s->tts_engine_count = 0;
+    char *root = rosie_tts_models_root_dir();
+    if (root) {
+        GDir *d = g_dir_open(root, 0, NULL);
+        if (d) {
+            GPtrArray *dirs = g_ptr_array_new_with_free_func(g_free);
+            const char *ent;
+            while ((ent = g_dir_read_name(d)) != NULL) {
+                if (ent[0] == '.') continue;
+                g_autofree char *sub = g_build_filename(root, ent, NULL);
+                if (!g_file_test(sub, G_FILE_TEST_IS_DIR)) continue;
+                g_autofree char *runner = g_build_filename(sub, "run_tts", NULL);
+                g_autofree char *sup    = g_build_filename(sub, "onnx", "vocoder.onnx", NULL);
+                if (g_file_test(runner, G_FILE_TEST_IS_EXECUTABLE) || g_file_test(sup, G_FILE_TEST_EXISTS)) {
+                    g_ptr_array_add(dirs, g_strdup(ent));
+                }
+            }
+            g_dir_close(d);
+            g_ptr_array_sort(dirs, (GCompareFunc)g_strcmp0);
+            for (guint i = 0; i < dirs->len; i++) {
+                const char *dn = (const char *)g_ptr_array_index(dirs, i);
+                if (rosie_str_ieq(dn, "supertonic3")) settings_add_tts_engine(s, dn);
+            }
+            for (guint i = 0; i < dirs->len; i++) {
+                settings_add_tts_engine(s, (const char *)g_ptr_array_index(dirs, i));
+            }
+            g_ptr_array_free(dirs, TRUE);
+        }
+        free(root);
+    }
+    if (s->tts_engine_count == 0) settings_add_tts_engine(s, "supertonic3");
+    if (s->cfg.tts_engine && *s->cfg.tts_engine) settings_add_tts_engine(s, s->cfg.tts_engine);
+}
+
+static void settings_add_voice_entry(SettingsApp *s, const char *name, const char *label) {
+    if (!s || !name || !*name || s->tts_voice_count >= SET_MAX_SCAN_VOICES) return;
+    for (int i = 0; i < s->tts_voice_count; i++) {
+        if (rosie_str_ieq(s->tts_voice_names[i], name)) return;
+    }
+    int idx = s->tts_voice_count++;
+    rosie_strlcpy(s->tts_voice_names[idx], name, sizeof(s->tts_voice_names[idx]));
+    rosie_strlcpy(s->tts_voice_labels[idx], (label && *label) ? label : name, sizeof(s->tts_voice_labels[idx]));
+}
+
 static void settings_scan_voices(SettingsApp *s) {
     s->tts_voice_count = 0;
-    const char *home = g_get_home_dir();
-    g_autofree char *vdir = NULL;
-    if (s->cfg.tts_model_dir && *s->cfg.tts_model_dir) {
-        vdir = g_build_filename(s->cfg.tts_model_dir, "voice_styles", NULL);
-    } else if (home && *home) {
-        vdir = g_build_filename(home, ".local", "share", "rosie", "models", "tts", "supertonic3", "voice_styles", NULL);
+    const char *eng = (s->cfg.tts_engine && *s->cfg.tts_engine) ? s->cfg.tts_engine : "supertonic3";
+    char edir[512] = "";
+    if (s->cfg.tts_model_dir && *s->cfg.tts_model_dir && rosie_str_ieq(eng, "supertonic3")) {
+        rosie_strlcpy(edir, s->cfg.tts_model_dir, sizeof(edir));
+    } else {
+        rosie_tts_engine_dir(eng, edir, sizeof(edir));
     }
 
+    if (edir[0]) {
+        g_autofree char *vtxt = g_build_filename(edir, "voices.txt", NULL);
+        gchar *raw = NULL;
+        if (g_file_get_contents(vtxt, &raw, NULL, NULL) && raw) {
+            char *cur = raw;
+            while (*cur) {
+                char *nl = strchr(cur, '\n');
+                if (nl) *nl = '\0';
+                g_strstrip(cur);
+                if (*cur && cur[0] != '#') {
+                    char *col = strchr(cur, ':');
+                    if (col) {
+                        *col = '\0';
+                        settings_add_voice_entry(s, g_strstrip(cur), g_strstrip(col + 1));
+                    } else {
+                        settings_add_voice_entry(s, cur, cur);
+                    }
+                }
+                if (!nl) break;
+                cur = nl + 1;
+            }
+            g_free(raw);
+        }
+
+        g_autofree char *wavdir = g_build_filename(edir, "voices", NULL);
+        GDir *wd = g_dir_open(wavdir, 0, NULL);
+        if (wd) {
+            const char *ent;
+            while ((ent = g_dir_read_name(wd)) != NULL) {
+                if (ent[0] == '.' || !g_str_has_suffix(ent, ".wav")) continue;
+                size_t slen = strlen(ent) - 4;
+                if (slen == 0 || slen >= 31) continue;
+                g_autofree char *vn = g_strndup(ent, slen);
+                settings_add_voice_entry(s, vn, vn);
+            }
+            g_dir_close(wd);
+        }
+    }
+
+    if (s->tts_voice_count > 0) return;
+
+    g_autofree char *vdir = edir[0] ? g_build_filename(edir, "voice_styles", NULL) : NULL;
     GPtrArray *found = g_ptr_array_new_with_free_func(g_free);
     if (vdir) {
         GDir *d = g_dir_open(vdir, 0, NULL);
@@ -1006,19 +1117,15 @@ static void settings_scan_voices(SettingsApp *s) {
         g_ptr_array_sort(found, (GCompareFunc)g_strcmp0);
         for (guint i = 0; i < found->len && s->tts_voice_count < SET_MAX_SCAN_VOICES; i++) {
             const char *vn = (const char *)g_ptr_array_index(found, i);
-            int idx = s->tts_voice_count++;
-            rosie_strlcpy(s->tts_voice_names[idx], vn, sizeof(s->tts_voice_names[idx]));
             const char *pretty = vn;
             for (int k = 0; k < 5; k++) {
                 if (rosie_str_ieq(kTtsVoiceNames[k], vn)) { pretty = kTtsVoiceLabels[k]; break; }
             }
-            rosie_strlcpy(s->tts_voice_labels[idx], pretty, sizeof(s->tts_voice_labels[idx]));
+            settings_add_voice_entry(s, vn, pretty);
         }
     } else {
         for (int k = 0; k < 5; k++) {
-            int idx = s->tts_voice_count++;
-            rosie_strlcpy(s->tts_voice_names[idx],  kTtsVoiceNames[k],  sizeof(s->tts_voice_names[idx]));
-            rosie_strlcpy(s->tts_voice_labels[idx], kTtsVoiceLabels[k], sizeof(s->tts_voice_labels[idx]));
+            settings_add_voice_entry(s, kTtsVoiceNames[k], kTtsVoiceLabels[k]);
         }
     }
     g_ptr_array_free(found, TRUE);
@@ -1143,6 +1250,7 @@ static int opt_choice_count(const SettingsApp *s, OptId id) {
         case OID_AG_MAX_STEPS:    return 5;
         case OID_AG_VISION:       return (s && s->vlm_count > 0) ? s->vlm_count : 2;
         case OID_AG_RESET_JIT:    return 2;
+        case OID_TTS_ENGINE:      return (s && s->tts_engine_count > 0) ? s->tts_engine_count : 1;
         case OID_TTS_VOICE:       return (s && s->tts_voice_count > 0) ? s->tts_voice_count : 5;
         case OID_TTS_STEPS:       return 3;
         case OID_TTS_TEST:        return 2;
@@ -1193,6 +1301,9 @@ static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
             if (s && s->vlm_count > 0) return s->vlm_labels[CLAMP(idx, 0, s->vlm_count - 1)];
             return idx ? "Off" : "Auto";
         case OID_AG_RESET_JIT:    return kAgResetLabels[CLAMP(idx, 0, 1)];
+        case OID_TTS_ENGINE:
+            if (s && s->tts_engine_count > 0) return s->tts_engine_labels[CLAMP(idx, 0, s->tts_engine_count - 1)];
+            return "Supertonic-3";
         case OID_TTS_VOICE:
             if (s && s->tts_voice_count > 0) return s->tts_voice_labels[CLAMP(idx, 0, s->tts_voice_count - 1)];
             return kTtsVoiceLabels[CLAMP(idx, 0, 4)];
@@ -1344,6 +1455,13 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_AG_WATCH:         return c->agent_watch_notify ? 1.0 : 0.0;
         case OID_AG_RESET_JIT:     return 0.0;
         case OID_TTS_ENABLED:      return c->tts_enabled ? 1.0 : 0.0;
+        case OID_TTS_ENGINE: {
+            const char *en = (c->tts_engine && *c->tts_engine) ? c->tts_engine : "supertonic3";
+            for (int i = 0; i < s->tts_engine_count; i++) {
+                if (rosie_str_ieq(s->tts_engine_names[i], en)) return (double)i;
+            }
+            return 0.0;
+        }
         case OID_TTS_VOICE: {
             const char *vn = (c->tts_voice && *c->tts_voice) ? c->tts_voice : "F1";
             for (int i = 0; i < s->tts_voice_count; i++) {
@@ -2190,6 +2308,31 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             rosie_config_write_key(p, "tts", "enabled", s->cfg.tts_enabled ? "true" : "false");
             if (!s->cfg.tts_enabled) settings_cancel_tts_preview(s);
             break;
+        case OID_TTS_ENGINE: {
+            int max_i = (s->tts_engine_count > 0) ? (s->tts_engine_count - 1) : 0;
+            int idx = CLAMP((int)lrint(raw_val), 0, max_i);
+            const char *en = (s->tts_engine_count > 0) ? s->tts_engine_names[idx] : "supertonic3";
+            free(s->cfg.tts_engine);
+            s->cfg.tts_engine = rosie_strdup(en);
+            snprintf(tval, sizeof(tval), "\"%s\"", en);
+            rosie_config_write_key(p, "tts", "engine", tval);
+            settings_scan_voices(s);
+            bool has_cur = false;
+            for (int i = 0; i < s->tts_voice_count; i++) {
+                if (s->cfg.tts_voice && rosie_str_ieq(s->tts_voice_names[i], s->cfg.tts_voice)) {
+                    has_cur = true;
+                    break;
+                }
+            }
+            if (!has_cur && s->tts_voice_count > 0) {
+                free(s->cfg.tts_voice);
+                s->cfg.tts_voice = rosie_strdup(s->tts_voice_names[0]);
+                snprintf(tval, sizeof(tval), "\"%s\"", s->cfg.tts_voice);
+                rosie_config_write_key(p, "tts", "voice", tval);
+            }
+            settings_schedule_tts_preview(s, "Hi, I am Rosie.", s->cfg.tts_voice, 300);
+            break;
+        }
         case OID_TTS_VOICE: {
             int max_i = (s->tts_voice_count > 0) ? (s->tts_voice_count - 1) : 4;
             int idx = CLAMP((int)lrint(raw_val), 0, max_i);
@@ -3412,6 +3555,20 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             draw_text_smooth(s, cr, line2, opt_cx, prev_y - dir * 11.0, 0, 10, 500, 1.0,
                              ac.r, ac.g, ac.b, 0.86 * ea, true, ed_moving);
 
+        } else if (opt->id == OID_TTS_ENGINE) {
+            const char *en = (s->cfg.tts_engine && *s->cfg.tts_engine) ? s->cfg.tts_engine : "supertonic3";
+            char spec[180];
+            if (rosie_str_ieq(en, "chatterbox")) {
+                snprintf(spec, sizeof(spec), "Chatterbox Multilingual Q4  ·  EN + TR + 21 langs  ·  Drop .wav in voices/ to clone");
+            } else if (rosie_str_ieq(en, "qwen3-tts")) {
+                snprintf(spec, sizeof(spec), "Qwen3-TTS 0.6B CustomVoice INT4  ·  Multi-speaker neural voice  ·  0 MB VRAM");
+            } else if (rosie_str_ieq(en, "supertonic3")) {
+                snprintf(spec, sizeof(spec), "Supertonic-3 ONNX  ·  EN + TR  ·  Instant ~90 ms pure-C17  ·  0 MB VRAM");
+            } else {
+                snprintf(spec, sizeof(spec), "Custom local TTS engine: %s  (%d engines detected)", en, s->tts_engine_count);
+            }
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
+
         } else if (opt->id == OID_AG_VISION) {
             char spec[180];
             const char *vm = (s->cfg.agent_vision_model && *s->cfg.agent_vision_model)
@@ -4566,6 +4723,7 @@ int vox_settings_run(const char *config_path) {
 
     vox_config_load(&s.cfg, s.config_path, NULL, NULL);
     settings_scan_vlms(&s);
+    settings_scan_tts_engines(&s);
     settings_scan_voices(&s);
     settings_scan_skills(&s);
     g_autofree char *colors_path = vox_theme_colors_path();

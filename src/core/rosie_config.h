@@ -253,8 +253,9 @@ typedef struct {
     bool                    agent_watch_notify;      /* OS/HUD notifications on settled WATCH deltas (default true) */
     char                   *agent_safety_tier;       /* "strict" | "balanced" (default) | "auto" */
 
-    /* Local Neural Text-to-Speech & Conversational Loop ([tts] in config.toml — Milestone 14). */
+    /* Local Neural Text-to-Speech & Conversational Loop ([tts] in config.toml — Milestone 14+). */
     bool                    tts_enabled;             /* local neural ONNX TTS (0 MB VRAM, default true) */
+    char                   *tts_engine;              /* "supertonic3" (default) | "chatterbox" | "qwen3-tts" | any folder */
     char                   *tts_model_dir;           /* optional custom TTS model folder (NULL = auto) */
     char                   *tts_voice;               /* "F1" (default) | "F2" | "F3" | "M1" | "M2" */
     double                  tts_speed;               /* natural speaking rate [0.75..1.50] (default 1.08) */

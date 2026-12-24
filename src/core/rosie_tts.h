@@ -31,8 +31,19 @@ typedef void (*RosieTtsDoneCb)(bool completed, void *userdata);
 RosieTts *rosie_tts_new(const char *model_dir);
 void      rosie_tts_free(RosieTts *tts);
 
-/* True if the 4 Supertonic-3 ONNX models + unicode_indexer.json are installed on disk. */
+/* True if the active TTS engine models are installed on disk. */
 bool rosie_tts_models_installed(const char *model_dir);
+
+/* Resolve the root directory containing pluggable TTS engine folders (`~/.local/share/rosie/models/tts`).
+ * Caller owns returned string and frees with free().
+ */
+char *rosie_tts_models_root_dir(void);
+
+/* Resolve a specific pluggable TTS engine folder (`<root>/<engine_name>`). Returns true if valid. */
+bool rosie_tts_engine_dir(const char *engine_name, char *out, size_t cap);
+
+/* Select active pluggable TTS engine (`"supertonic3"`, `"chatterbox"`, `"qwen3-tts"`, or any folder). */
+void rosie_tts_set_engine(RosieTts *tts, const char *engine_name);
 
 /* True if TTS is currently synthesizing or playing audio aloud. */
 bool rosie_tts_is_speaking(const RosieTts *tts);
@@ -61,6 +72,18 @@ bool rosie_tts_synthesize(RosieTts *tts,
                           float volume,
                           float **pcm_out,
                           size_t *n_samples_out);
+
+/* Explicit engine-selected synchronous synthesis (falls back to built-in Supertonic-3 if engine missing). */
+bool rosie_tts_synthesize_with_engine(RosieTts *tts,
+                                      const char *engine_name,
+                                      const char *text,
+                                      const char *lang,
+                                      const char *voice,
+                                      float speed,
+                                      int steps,
+                                      float volume,
+                                      float **pcm_out,
+                                      size_t *n_samples_out);
 
 /* Pure deterministic helpers (unit-tested directly in `tests/test_core.c`!). */
 const char *rosie_tts_detect_lang(const char *text, const char *fallback_lang);

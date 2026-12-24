@@ -845,6 +845,10 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
     if (rosie_str_eq(section, "tts")) {
         if (rosie_str_eq(key, "enabled")) {
             cfg->tts_enabled = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "engine")) {
+            char *s = unquote_string(val);
+            if (s && *s) { free(cfg->tts_engine); cfg->tts_engine = s; }
+            else free(s);
         } else if (rosie_str_eq(key, "model_dir")) {
             free(cfg->tts_model_dir);
             char *s = unquote_string(val);
@@ -914,6 +918,7 @@ void rosie_config_clear(RosieConfig *cfg) {
     free(cfg->meeting_export_dir); cfg->meeting_export_dir = NULL;
     free(cfg->agent_vision_model); cfg->agent_vision_model = NULL;
     free(cfg->agent_safety_tier);  cfg->agent_safety_tier = NULL;
+    free(cfg->tts_engine);         cfg->tts_engine = NULL;
     free(cfg->tts_model_dir);      cfg->tts_model_dir = NULL;
     free(cfg->tts_voice);          cfg->tts_voice = NULL;
     rosie_map_clear(&cfg->meeting_templates);
@@ -1048,6 +1053,7 @@ void rosie_config_load(
         .agent_watch_notify          = true,
         .agent_safety_tier           = rosie_strdup("balanced"),
         .tts_enabled                 = true,
+        .tts_engine                  = rosie_strdup("supertonic3"),
         .tts_model_dir               = NULL,
         .tts_voice                   = rosie_strdup("F1"),
         .tts_speed                   = 1.08,

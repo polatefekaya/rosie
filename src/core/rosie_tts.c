@@ -18,6 +18,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -34,8 +39,9 @@
 
 typedef struct {
     char           text[1024];
+    char           engine[64];
     char           lang[16];
-    char           voice[32];
+    char           voice[64];
     float          speed;
     float          volume;
     int            steps;
@@ -46,9 +52,10 @@ typedef struct {
 
 struct RosieTts {
     char            model_dir[512];
+    char            engine[64];
     bool            loaded;
     bool            load_failed;
-    char            loaded_voice[32];
+    char            loaded_voice[64];
 
     int32_t        *indexer;        /* 65536 unicode -> token_id (-1 = skip) */
     float          *style_ttl;      /* [1, 50, 256] */
@@ -76,6 +83,45 @@ struct RosieTts {
 };
 
 /* ---------- Pure-C17 Locale-Safe JSON Number Array Helpers ---------- */
+
+char *rosie_tts_models_root_dir(void) {
+    const char *env = getenv("ROSIE_TTS_MODELS_ROOT");
+    if (env && *env) return rosie_strdup(env);
+    char *data = rosie_user_data_dir();
+    if (!data) return NULL;
+    char *rdir = rosie_fs_join(data, "rosie");
+    free(data);
+    if (!rdir) return NULL;
+    char *mdir = rosie_fs_join(rdir, "models");
+    free(rdir);
+    if (!mdir) return NULL;
+    char *tdir = rosie_fs_join(mdir, "tts");
+    free(mdir);
+    return tdir;
+}
+
+bool rosie_tts_engine_dir(const char *engine_name, char *out, size_t cap) {
+    if (!out || cap == 0u) return false;
+    out[0] = '\0';
+    const char *eng = (engine_name && *engine_name) ? engine_name : "supertonic3";
+    /* Reject path traversal characters */
+    if (strstr(eng, "..") || strchr(eng, '/') || strchr(eng, '\\')) return false;
+    char *root = rosie_tts_models_root_dir();
+    if (!root) return false;
+    char *joined = rosie_fs_join(root, eng);
+    free(root);
+    if (!joined) return false;
+    rosie_strlcpy(out, joined, cap);
+    free(joined);
+    return out[0] != '\0';
+}
+
+void rosie_tts_set_engine(RosieTts *tts, const char *engine_name) {
+    if (!tts) return;
+    pthread_mutex_lock(&tts->mu);
+    rosie_strlcpy(tts->engine, (engine_name && *engine_name) ? engine_name : "supertonic3", sizeof(tts->engine));
+    pthread_mutex_unlock(&tts->mu);
+}
 
 static void resolve_default_dir(const char *override_dir, char *out, size_t cap) {
     if (override_dir && *override_dir) {
@@ -605,6 +651,222 @@ cleanup:
 
 #endif /* ROSIE_HAS_ONNX */
 
+/* Portable WAV loader (PCM16 or IEEE Float32, mono/stereo, any sample rate -> 44100 Hz float32 mono). */
+static uint16_t rd_u16_le(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool load_wav_resampled_44k(const char *path, float volume, float **pcm_out, size_t *n_out) {
+    if (!path || !pcm_out || !n_out) return false;
+    size_t flen = 0u;
+    char *raw = rosie_fs_read_file(path, &flen);
+    if (!raw || flen < 44u) { free(raw); return false; }
+    const uint8_t *b = (const uint8_t *)raw;
+    if (memcmp(b, "RIFF", 4) != 0 || memcmp(b + 8, "WAVE", 4) != 0) { free(raw); return false; }
+
+    uint16_t fmt = 0u, channels = 0u, bits = 0u;
+    uint32_t sr = 0u;
+    const uint8_t *data_ptr = NULL;
+    uint32_t data_sz = 0u;
+
+    size_t pos = 12u;
+    while (pos + 8u <= flen) {
+        uint32_t csz = rd_u32_le(b + pos + 4u);
+        if (pos + 8u + csz > flen) csz = (uint32_t)(flen - (pos + 8u));
+        if (memcmp(b + pos, "fmt ", 4) == 0 && csz >= 16u) {
+            fmt      = rd_u16_le(b + pos + 8u);
+            channels = rd_u16_le(b + pos + 10u);
+            sr       = rd_u32_le(b + pos + 12u);
+            bits     = rd_u16_le(b + pos + 22u);
+        } else if (memcmp(b + pos, "data", 4) == 0) {
+            data_ptr = b + pos + 8u;
+            data_sz  = csz;
+        }
+        pos += 8u + csz + (csz & 1u);
+    }
+
+    if (!data_ptr || data_sz == 0u || sr < 8000u || sr > 192000u || channels < 1u || channels > 2u) {
+        free(raw);
+        return false;
+    }
+
+    size_t bps = (size_t)(bits / 8u);
+    if (!((fmt == 1u && bits == 16u) || (fmt == 3u && bits == 32u))) {
+        free(raw);
+        return false;
+    }
+    size_t n_frames = (size_t)data_sz / (bps * (size_t)channels);
+    if (n_frames == 0u) { free(raw); return false; }
+
+    float *mono = (float *)malloc(n_frames * sizeof(float));
+    if (!mono) { free(raw); return false; }
+
+    for (size_t i = 0u; i < n_frames; i++) {
+        float acc = 0.0f;
+        for (uint16_t c = 0u; c < channels; c++) {
+            const uint8_t *sp = data_ptr + (i * (size_t)channels + (size_t)c) * bps;
+            if (fmt == 1u) {
+                int16_t s16 = (int16_t)rd_u16_le(sp);
+                acc += (float)s16 / 32768.0f;
+            } else {
+                float f32 = 0.0f;
+                memcpy(&f32, sp, sizeof(float));
+                acc += f32;
+            }
+        }
+        mono[i] = acc / (float)channels;
+    }
+    free(raw);
+
+    float vol = (volume > 0.05f && volume <= 1.2f) ? volume : 0.85f;
+    if (sr == ROSIE_TTS_SAMPLE_RATE) {
+        for (size_t i = 0u; i < n_frames; i++) {
+            float v = mono[i] * vol;
+            mono[i] = (v > 0.99f) ? 0.99f : ((v < -0.99f) ? -0.99f : v);
+        }
+        *pcm_out = mono;
+        *n_out   = n_frames;
+        return true;
+    }
+
+    size_t out_n = (size_t)((double)n_frames * ((double)ROSIE_TTS_SAMPLE_RATE / (double)sr));
+    if (out_n == 0u) { free(mono); return false; }
+    float *res = (float *)malloc(out_n * sizeof(float));
+    if (!res) { free(mono); return false; }
+    double ratio = (double)sr / (double)ROSIE_TTS_SAMPLE_RATE;
+    for (size_t i = 0u; i < out_n; i++) {
+        double src_pos = (double)i * ratio;
+        size_t i0 = (size_t)src_pos;
+        if (i0 >= n_frames - 1u) i0 = n_frames - 1u;
+        size_t i1 = (i0 + 1u < n_frames) ? (i0 + 1u) : i0;
+        double frac = src_pos - (double)i0;
+        float v = (float)((double)mono[i0] * (1.0 - frac) + (double)mono[i1] * frac) * vol;
+        res[i] = (v > 0.99f) ? 0.99f : ((v < -0.99f) ? -0.99f : v);
+    }
+    free(mono);
+    *pcm_out = res;
+    *n_out   = out_n;
+    return true;
+}
+
+/* Pluggable external TTS engine runner (`<models>/tts/<engine>/run_tts --text ... --out <tmp.wav>`).
+ * Zero shell invocation (`fork`+`execv`), supports instant <20 ms `stop_req` cancellation!
+ */
+static bool synthesize_external_engine(RosieTts *tts,
+                                       const char *engine_name,
+                                       const char *text,
+                                       const char *lang,
+                                       const char *voice,
+                                       float speed,
+                                       float volume,
+                                       float **pcm_out,
+                                       size_t *n_samples_out) {
+#ifdef _WIN32
+    (void)tts; (void)engine_name; (void)text; (void)lang; (void)voice;
+    (void)speed; (void)volume; (void)pcm_out; (void)n_samples_out;
+    return false;
+#else
+    char edir[512];
+    if (!rosie_tts_engine_dir(engine_name, edir, sizeof(edir))) return false;
+    char runner[576];
+    snprintf(runner, sizeof(runner), "%s/run_tts", edir);
+    if (access(runner, X_OK) != 0) return false;
+
+    char *rt = rosie_user_runtime_dir();
+    if (!rt) return false;
+    char wav_path[576];
+    snprintf(wav_path, sizeof(wav_path), "%s/rosie_tts_%ld_%llu.wav",
+             rt, (long)getpid(), (unsigned long long)rosie_time_monotonic_us());
+    free(rt);
+
+    char sp_str[32];
+    snprintf(sp_str, sizeof(sp_str), "%.2f", (double)((speed >= 0.5f && speed <= 2.0f) ? speed : 1.0f));
+
+    const char *eff_lang  = (lang && *lang) ? lang : "en";
+    const char *eff_voice = (voice && *voice) ? voice : "default";
+
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        char *argv[] = {
+            runner,
+            "--text",  (char *)text,
+            "--lang",  (char *)eff_lang,
+            "--voice", (char *)eff_voice,
+            "--speed", sp_str,
+            "--out",   wav_path,
+            NULL
+        };
+        execv(runner, argv);
+        _exit(127);
+    }
+
+    int status = 0;
+    bool cancelled = false;
+    for (;;) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (r < 0) break;
+        if (tts && atomic_load(&tts->stop_req)) {
+            cancelled = true;
+            kill(pid, SIGTERM);
+            waitpid(pid, &status, 0);
+            break;
+        }
+        rosie_sleep_ms(15);
+    }
+
+    bool ok = false;
+    if (!cancelled && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        ok = load_wav_resampled_44k(wav_path, volume, pcm_out, n_samples_out);
+    }
+    rosie_fs_unlink(wav_path);
+    return ok;
+#endif
+}
+
+bool rosie_tts_synthesize_with_engine(RosieTts *tts,
+                                      const char *engine_name,
+                                      const char *text,
+                                      const char *lang,
+                                      const char *voice,
+                                      float speed,
+                                      int steps,
+                                      float volume,
+                                      float **pcm_out,
+                                      size_t *n_samples_out) {
+    if (!tts || !text || !*text || !pcm_out || !n_samples_out) return false;
+    *pcm_out = NULL;
+    *n_samples_out = 0u;
+
+    const char *eng = (engine_name && *engine_name) ? engine_name : tts->engine;
+    const char *eff_lang = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
+        ? lang : rosie_tts_detect_lang(text, "en");
+
+    if (eng && *eng && !rosie_str_ieq(eng, "supertonic3")) {
+        if (synthesize_external_engine(tts, eng, text, eff_lang, voice, speed, volume, pcm_out, n_samples_out)) {
+            return true;
+        }
+        if (atomic_load(&tts->stop_req)) return false;
+        /* Graceful fallback to built-in Supertonic-3 if the pluggable runner is unavailable */
+    }
+
+#ifdef ROSIE_HAS_ONNX
+    pthread_mutex_lock(&tts->mu);
+    if (!ensure_loaded_locked(tts, voice)) {
+        pthread_mutex_unlock(&tts->mu);
+        return false;
+    }
+    bool ok = synthesize_chunk_locked(tts, text, eff_lang, speed, steps, volume, pcm_out, n_samples_out);
+    pthread_mutex_unlock(&tts->mu);
+    return ok;
+#else
+    (void)eff_lang; (void)voice; (void)speed; (void)steps; (void)volume;
+    return false;
+#endif
+}
+
 bool rosie_tts_synthesize(RosieTts *tts,
                           const char *text,
                           const char *lang,
@@ -614,25 +876,9 @@ bool rosie_tts_synthesize(RosieTts *tts,
                           float volume,
                           float **pcm_out,
                           size_t *n_samples_out) {
-    if (!tts || !text || !*text || !pcm_out || !n_samples_out) return false;
-    *pcm_out = NULL;
-    *n_samples_out = 0u;
-
-#ifdef ROSIE_HAS_ONNX
-    pthread_mutex_lock(&tts->mu);
-    if (!ensure_loaded_locked(tts, voice)) {
-        pthread_mutex_unlock(&tts->mu);
-        return false;
-    }
-    const char *eff_lang = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
-        ? lang : rosie_tts_detect_lang(text, "en");
-    bool ok = synthesize_chunk_locked(tts, text, eff_lang, speed, steps, volume, pcm_out, n_samples_out);
-    pthread_mutex_unlock(&tts->mu);
-    return ok;
-#else
-    (void)lang; (void)voice; (void)speed; (void)steps; (void)volume;
-    return false;
-#endif
+    return rosie_tts_synthesize_with_engine(tts, tts ? tts->engine : "supertonic3",
+                                            text, lang, voice, speed, steps, volume,
+                                            pcm_out, n_samples_out);
 }
 
 /* Split long text cleanly on sentence boundaries (<= 220 chars per chunk for crisp low-latency speech). */
@@ -688,8 +934,8 @@ static void *tts_worker_main(void *arg) {
 
             float *pcm = NULL;
             size_t n_pcm = 0u;
-            bool ok = rosie_tts_synthesize(t, chunk, job.lang, job.voice,
-                                           job.speed, job.steps, job.volume, &pcm, &n_pcm);
+            bool ok = rosie_tts_synthesize_with_engine(t, job.engine, chunk, job.lang, job.voice,
+                                                       job.speed, job.steps, job.volume, &pcm, &n_pcm);
             if (!ok || !pcm || n_pcm == 0u) {
                 free(pcm);
                 all_ok = false;
@@ -722,6 +968,7 @@ RosieTts *rosie_tts_new(const char *model_dir) {
     RosieTts *t = (RosieTts *)calloc(1u, sizeof(*t));
     if (!t) return NULL;
     resolve_default_dir(model_dir, t->model_dir, sizeof(t->model_dir));
+    rosie_strlcpy(t->engine, "supertonic3", sizeof(t->engine));
     t->rng_state = 0x9E3779B97F4A7C15ULL;
     pthread_mutex_init(&t->mu, NULL);
     pthread_cond_init(&t->cv, NULL);
@@ -787,6 +1034,8 @@ bool rosie_tts_speak_async(RosieTts *tts,
     pthread_mutex_lock(&tts->mu);
     memset(&tts->pending, 0, sizeof(tts->pending));
     rosie_strlcpy(tts->pending.text, text, sizeof(tts->pending.text));
+    rosie_strlcpy(tts->pending.engine, (cfg && cfg->tts_engine && *cfg->tts_engine) ? cfg->tts_engine : "supertonic3",
+                  sizeof(tts->pending.engine));
     const char *fb = (cfg && cfg->primary_language && *cfg->primary_language) ? cfg->primary_language : "en";
     const char *dl = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
         ? lang : rosie_tts_detect_lang(text, fb);
