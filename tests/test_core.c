@@ -2602,6 +2602,16 @@ static bool test_core_milestone13_visual_grounding(void) {
     rosie_cu_rgb_draw_roi_frame(mini, 16, 16, (RosieCuRect){ 4, 4, 8, 8 }, 0, 240, 255, 1);
     ASSERT_TRUE(mini[(4 * 16 + 4) * 3 + 2] == 255u && mini[(8 * 16 + 8) * 3 + 2] == 10u);
 
+    /* Local Contrast Lens: enhances dark-on-dark patch (stddev < 28), skips healthy contrast */
+    uint8_t dark_patch[16 * 16 * 3];
+    for (int i = 0; i < 16 * 16; i++) {
+        uint8_t v = (i % 7 == 0) ? 58u : 32u;
+        dark_patch[i * 3 + 0] = v; dark_patch[i * 3 + 1] = v; dark_patch[i * 3 + 2] = v;
+    }
+    ASSERT_TRUE(rosie_cu_rgb_contrast_lens(dark_patch, 16, 16));
+    ASSERT_TRUE(dark_patch[0] > 200u && dark_patch[3] < 30u);
+    ASSERT_TRUE(!rosie_cu_rgb_contrast_lens(dark_patch, 16, 16)); /* now healthy -> no-op */
+
     free(fake_screen);
     return true;
 }

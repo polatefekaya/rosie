@@ -222,6 +222,58 @@ void rosie_cu_rgb_draw_roi_frame(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect
     }
 }
 
+bool rosie_cu_rgb_contrast_lens(uint8_t *rgb, int32_t w, int32_t h) {
+    if (!rgb || w <= 2 || h <= 2) return false;
+    const size_t npix = (size_t)w * (size_t)h;
+    uint32_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    double sum = 0.0, sum2 = 0.0;
+
+    for (size_t i = 0; i < npix; i++) {
+        uint8_t r = rgb[i * 3u + 0u];
+        uint8_t g = rgb[i * 3u + 1u];
+        uint8_t b = rgb[i * 3u + 2u];
+        int lum = (77 * r + 150 * g + 29 * b) >> 8;
+        if (lum < 0) lum = 0;
+        if (lum > 255) lum = 255;
+        hist[lum]++;
+        sum += (double)lum;
+        sum2 += (double)lum * (double)lum;
+    }
+
+    double mean = sum / (double)npix;
+    double var = (sum2 / (double)npix) - mean * mean;
+    double std = var > 0.0 ? sqrt(var) : 0.0;
+
+    /* Find 2nd and 98th luminance percentiles */
+    size_t p2_target = npix / 50u;
+    size_t p98_target = npix - p2_target;
+    size_t acc = 0u;
+    int lo = 0, hi = 255;
+    for (int v = 0; v < 256; v++) {
+        acc += hist[v];
+        if (acc >= p2_target) { lo = v; break; }
+    }
+    acc = 0u;
+    for (int v = 0; v < 256; v++) {
+        acc += hist[v];
+        if (acc >= p98_target) { hi = v; break; }
+    }
+
+    /* Only enhance genuinely low-contrast / dark-on-dark patches (pure pixel physics!) */
+    if (std >= 28.0 && (hi - lo) >= 100) return false;
+    if (hi <= lo + 4) return false;
+
+    const float scale = 235.0f / (float)(hi - lo);
+    for (size_t i = 0; i < npix * 3u; i++) {
+        float v = ((float)rgb[i] - (float)lo) * scale + 10.0f;
+        if (v < 0.0f) v = 0.0f;
+        if (v > 255.0f) v = 255.0f;
+        rgb[i] = (uint8_t)(v + 0.5f);
+    }
+    return true;
+}
+
 bool rosie_cu_ground_fuse_3scale(float p0x, float p0y, bool has_p0,
                                  float p1x, float p1y,
                                  float p2x, float p2y, bool has_p2,

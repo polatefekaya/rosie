@@ -176,6 +176,9 @@ def parse_tool_response(text: str):
     m_bare = re.fullmatch(r'\[?\s*(\d{1,3})\s*\]?', clean)
     if m_bare:
         return ("som", int(m_bare.group(1)))
+
+    if any(k in lo for k in ("not present", "not found", "does not exist", "not visible", "no such", "cannot find", "not in this", "absent")):
+        return ("absent", True)
     return None
 
 
@@ -242,8 +245,8 @@ def run_local_ocr(ocr: RapidOCR, im: Image.Image, tiled_threshold: int = 2100):
     return kept
 
 
-def rank_ocr_lexical(ocr_items, instruction: str, top_k: int = 20):
-    """Language-agnostic lexical SceneGraph ranker (ZERO English action keyword lists)."""
+def rank_ocr_lexical_scored(ocr_items, instruction: str, top_k: int = 20):
+    """Language-agnostic lexical SceneGraph ranker returning [(score, item), ...]."""
     instr_lo = instruction.lower()
     quoted = [q.strip().lower() for q in re.findall(r"['\"]([^'\"]{1,48})['\"]", instruction) if q.strip()]
     toks = [t for t in re.findall(r"[\w+.-]+", instr_lo) if len(t) >= 2]
@@ -270,7 +273,49 @@ def rank_ocr_lexical(ocr_items, instruction: str, top_k: int = 20):
             sc -= min(1.0, len(lo) * 0.012)
             scored.append((sc, o))
     scored.sort(key=lambda x: -x[0])
-    return [o for _, o in scored[:top_k]]
+    return scored[:top_k]
+
+
+def rank_ocr_lexical(ocr_items, instruction: str, top_k: int = 20):
+    return [o for _, o in rank_ocr_lexical_scored(ocr_items, instruction, top_k=top_k)]
+
+
+def apply_contrast_lens(im: Image.Image) -> Image.Image:
+    """Pure pixel-physics local contrast lens (mirrors C17 rosie_cu_rgb_contrast_lens).
+    Only enhances genuinely low-contrast/dark-on-dark patches (stddev < 28 & range < 100)."""
+    arr = np.array(im.convert("RGB"), dtype=np.float32)
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    std = float(np.std(lum))
+    p2, p98 = np.percentile(lum, [2.0, 98.0])
+    if std >= 28.0 and (p98 - p2) >= 100.0:
+        return im
+    if p98 <= p2 + 4.0:
+        return im
+    scale = 235.0 / float(p98 - p2)
+    out = np.clip((arr - float(p2)) * scale + 10.0, 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(out)
+
+
+def has_passive_text_echo(ocr: RapidOCR, im: Image.Image, cx: float, cy: float, instruction: str) -> bool:
+    """Detect if the neighborhood around (cx, cy) contains a long multi-word passive text block
+    echoing >=3 content words of the instruction (notification banners, tooltips, tutorial text)."""
+    W, H = im.size
+    x1, y1 = max(0, int(cx - 180)), max(0, int(cy - 80))
+    x2, y2 = min(W, int(cx + 180)), min(H, int(cy + 80))
+    if x2 - x1 < 40 or y2 - y1 < 24:
+        return False
+    local = _ocr_single(ocr, im.crop((x1, y1, x2, y2)), x1, y1, max_side=512)
+    if not local:
+        return False
+    stop = {"the", "and", "for", "with", "that", "this", "from", "into", "your", "have", "click", "button", "icon", "on", "in", "of", "to", "at", "a", "an", "is"}
+    itoks = {t for t in re.findall(r"[a-zA-Z0-9]{2,}", instruction.lower()) if t not in stop}
+    if len(itoks) < 2:
+        return False
+    joined = " ".join(o["text"].lower() for o in local)
+    if len(joined) < 22:
+        return False
+    overlap = sum(1 for t in itoks if t in joined)
+    return (overlap >= 3) or (overlap >= 2 and ("tip:" in joined or "dismiss" in joined or "notification" in joined))
 
 
 def fold_ultrawide(im: Image.Image):
@@ -468,22 +513,41 @@ def predict_rosie_tool_cortex_v3(
 
     # Step 1: Local Multi-Tile Native OCR (0 GT, language-agnostic)
     ocr_all = run_local_ocr(ocr, im, tiled_threshold=2100)
-    top_ocr = rank_ocr_lexical(ocr_all, instruction, top_k=20)
+    scored_ocr = rank_ocr_lexical_scored(ocr_all, instruction, top_k=20)
+    top_ocr = [o for _, o in scored_ocr]
+    top_scores = [sc for sc, _ in scored_ocr]
 
     exclude_rect = None
+    first_valid_pt = None
     for attempt in range(2):
         p1, geom = _stage1_call(worker, im, top_ocr, instruction, exclude_rect=exclude_rect)
 
         if p1 and p1[0] == "absent":
             if allow_absent:
+                # Independent Global Existence Gate prevents false `absent` when S1 found a real target
+                if first_valid_pt is not None:
+                    sq_chk = _prep_stage1_img(im, worker)
+                    r_chk = worker.ask_vision(
+                        sq_chk,
+                        "Answer ONLY YES or NO.",
+                        f"Is there a clickable UI element matching '{instruction}' ANYWHERE on this screen? Reply YES or NO.",
+                        max_tokens=8,
+                    )
+                    if "yes" in r_chk.get("text", "").lower():
+                        return (first_valid_pt[0], first_valid_pt[1], (time.perf_counter() - t0) * 1000.0, "s1-resc", False)
                 return (None, None, (time.perf_counter() - t0) * 1000.0, "absent", True)
             return (W * 0.5, H * 0.5, (time.perf_counter() - t0) * 1000.0, "fallback", False)
 
-        # Direct model-chosen OCR SceneGraph click (proven 86.7% on OSWorld-G for generalist 4B!)
+        # Direct model-chosen OCR SceneGraph click (for 4K screens, verify fuzzy low-score hits via 1:1 zoom!)
         if p1 and p1[0] == "som" and 1 <= p1[1] <= len(top_ocr):
-            x1, y1, x2, y2 = top_ocr[p1[1] - 1]["box"]
-            mode = "bt-som" if attempt > 0 else "ocr-som"
-            return ((x1 + x2) * 0.5, (y1 + y2) * 0.5, (time.perf_counter() - t0) * 1000.0, mode, False)
+            sel_idx = p1[1] - 1
+            x1, y1, x2, y2 = top_ocr[sel_idx]["box"]
+            sc_sel = top_scores[sel_idx] if sel_idx < len(top_scores) else 0.0
+            if max_wh < 2200 or sc_sel >= 9.0:
+                mode = "bt-som" if attempt > 0 else "ocr-som"
+                return ((x1 + x2) * 0.5, (y1 + y2) * 0.5, (time.perf_counter() - t0) * 1000.0, mode, False)
+            # Low-specificity fuzzy OCR on 4K -> visually confirm via 1:1 anchor zoom instead of blind click!
+            p1 = ("anchor", (p1[1], "near"))
 
         is_anchor = False
         cx, cy = W * 0.5, H * 0.5
@@ -514,8 +578,15 @@ def predict_rosie_tool_cortex_v3(
             else:
                 box_w_px = abs(d - b) * (geom["half_w"] if geom["folded"] else W) / 1000.0
                 box_h_px = abs(c - a) * (H * (2.0 if geom["folded"] else 1.0)) / 1000.0
+            if first_valid_pt is None:
+                first_valid_pt = (cx, cy)
+            # Nyquist 1:1 Passthrough for 4B on compact screens (<=1380px): stops shredding 960x540 screens into false `absent`!
+            if max_wh <= 1380 and not geom["folded"] and attempt == 0:
+                return (cx, cy, (time.perf_counter() - t0) * 1000.0, "s1-1to1", False)
         elif p1 and p1[0] == "xy":
             cx, cy = unmap_folded_norm(geom, p1[1][0], p1[1][1])
+            if first_valid_pt is None:
+                first_valid_pt = (cx, cy)
 
         # Optional Mid-Zoom on 2.5K-5K unanchored displays (with `absent` backtrack escape!)
         if max_wh >= 2200 and not is_anchor:
@@ -685,13 +756,40 @@ def fuse_3scale_consensus(p0, p1, p2):
     return (p2[0], p2[1], "zoom-v2", False)
 
 
+SYS_V5_TOURNAMENT = (
+    "You are comparing TWO zoomed desktop regions (Image 1 vs Image 2) for a user's UI click request.\n"
+    "Choose which image shows the REAL interactive UI control requested by the user "
+    "(IGNORE floating tip/notification banners, passive text, or docs that merely repeat the user's words).\n"
+    "Reply ONLY with ONE JSON object: {\"winner\": 1} or {\"winner\": 2}"
+)
+
+
+def _run_hypothesis_tournament(worker: GemmaVisionWorker, im: Image.Image, pt_a, pt_b, instruction: str) -> int:
+    """Compare Candidate A vs Candidate B side-by-side via multi-image VISION2. Returns 1 or 2."""
+    W, H = im.size
+    ax1, ay1, ax2, ay2, _ = clamp_square(W, H, pt_a[0], pt_a[1], 440)
+    bx1, by1, bx2, by2, _ = clamp_square(W, H, pt_b[0], pt_b[1], 440)
+    ca = im.crop((ax1, ay1, ax2, ay2)).resize((640, 640), Image.LANCZOS)
+    cb = im.crop((bx1, by1, bx2, by2)).resize((640, 640), Image.LANCZOS)
+    rt = worker.ask_vision_pair(
+        ca, cb, SYS_V5_TOURNAMENT,
+        f"USER REQUEST: {instruction}\nWhich image has the REAL UI control? Reply JSON only.",
+        max_tokens=24,
+    )
+    txt = rt.get("text", "")
+    m = re.search(r'"winner"\s*:\s*["\']?(1|2)', txt)
+    return int(m.group(1)) if m else 1
+
+
 def predict_rosie_tool_cortex_v5(
     worker: GemmaVisionWorker,
+    ocr: RapidOCR,
     im: Image.Image,
     instruction: str,
     allow_absent: bool = True,
 ):
-    """Tool-Cortex v5.1: Clean Stage-1 + Context-Preserving Multi-Image Zoom + 3-Scale Consensus."""
+    """Tool-Cortex v5.2: Clean Stage-1 + Context-Preserving Multi-Image Zoom + Adaptive 4x Macro-Zoom
+    + Local Contrast Lens + Escalation-Only Pull OCR + 4K Quadrant Scan + Hypothesis Tournament."""
     t0 = time.perf_counter()
     W, H = im.size
     max_wh = max(W, H)
@@ -700,52 +798,125 @@ def predict_rosie_tool_cortex_v5(
     zctx_sys = _fmt_prompt(SYS_V5_ZOOM_CTX, worker.coord_order)
     zm_sys = _fmt_prompt(SYS_V5_ZOOM, worker.coord_order)
     exclude = None
+    ocr_cache = None
 
     for attempt in range(2):
-        src = dim_exclusion_zone(im, exclude) if exclude else im
-        folded, geom = fold_ultrawide(src)
-        sq = _prep_stage1_img(folded, worker)
-        if exclude:
-            u1 = f"INSTRUCTION: {instruction}\nReply JSON only."
-        elif geom["folded"]:
-            u1 = f"Locate the UI element to click for: {instruction} (Wide monitor stacked TOP=left half, BOTTOM=right half.)"
-        else:
-            u1 = f"Locate the UI element to click for: {instruction}"
-        r1 = worker.ask_vision(sq, bt_sys if exclude else s1_sys, u1, max_tokens=48)
-        p1 = parse_tool_response(r1.get("text", ""))
-
-        if p1 and p1[0] == "absent":
-            if allow_absent:
-                return (None, None, (time.perf_counter() - t0) * 1000.0, "absent", True)
-            return (W * 0.5, H * 0.5, (time.perf_counter() - t0) * 1000.0, "fallback", False)
-
+        used_escalation = False
         has_p0 = False
         cx, cy, bw, bh = W * 0.5, H * 0.5, 0.0, 0.0
-        if p1 and p1[0] == "box_2d":
-            a, b, c, d = p1[1]
-            nx, ny = _box_center_norm(p1[1], worker.coord_order)
-            cx, cy = unmap_folded_norm(geom, nx, ny)
-            has_p0 = True
-            if worker.coord_order == "xy":
-                bw = abs(c - a) * (geom["half_w"] if geom["folded"] else W) / 1000.0
-                bh = abs(d - b) * (H * (2.0 if geom["folded"] else 1.0)) / 1000.0
+
+        # Escalation on attempt 1 (ONLY after View-1 returned `absent` or severe divergence!):
+        # 1) Pull-Only Emergency OCR Radar (rescues dense-text 4K labels with zero Stage-1 clutter!)
+        if attempt == 1 and exclude is not None and ocr is not None:
+            if ocr_cache is None:
+                ocr_cache = run_local_ocr(ocr, im, tiled_threshold=2100)
+            scored = rank_ocr_lexical_scored(ocr_cache, instruction, top_k=10)
+            for sc, o in scored:
+                ox1, oy1, ox2, oy2 = o["box"]
+                ocx, ocy = (ox1 + ox2) * 0.5, (oy1 + oy2) * 0.5
+                if exclude[0] <= ocx <= exclude[2] and exclude[1] <= ocy <= exclude[3]:
+                    continue
+                if sc >= 8.0:
+                    cx, cy = ocx, ocy
+                    bw, bh = float(ox2 - ox1), float(oy2 - oy1)
+                    has_p0 = True
+                    used_escalation = True
+                    break
+
+        # 2) High-Res 4K/5K Quadrant Scan on `absent` (replaces re-sending blurry 1280px thumbnail!)
+        if attempt == 1 and not used_escalation and exclude is not None and max_wh >= 2200:
+            ex_cx = (exclude[0] + exclude[2]) * 0.5
+            ex_cy = (exclude[1] + exclude[3]) * 0.5
+            ov_x, ov_y = W // 12, H // 12
+            quads = [
+                (0, 0, min(W, W // 2 + ov_x), min(H, H // 2 + ov_y)),
+                (max(0, W // 2 - ov_x), 0, W, min(H, H // 2 + ov_y)),
+                (0, max(0, H // 2 - ov_y), min(W, W // 2 + ov_x), H),
+                (max(0, W // 2 - ov_x), max(0, H // 2 - ov_y), W, H),
+            ]
+            for qx1, qy1, qx2, qy2 in quads:
+                if qx1 <= ex_cx <= qx2 and qy1 <= ex_cy <= qy2:
+                    continue
+                gmap_q = make_global_roi_map(im, (qx1, qy1, qx2, qy2), max_side=512)
+                q_im = im.crop((qx1, qy1, qx2, qy2))
+                q_sc = min(1.0, 1024.0 / float(max(q_im.width, q_im.height)))
+                q_disp = q_im.resize((max(64, int(q_im.width * q_sc)), max(64, int(q_im.height * q_sc))), Image.LANCZOS)
+                rq = worker.ask_vision_pair(
+                    gmap_q, q_disp, zctx_sys,
+                    f"Locate the UI element to click INSIDE Image 2 for: {instruction}",
+                    max_tokens=48,
+                )
+                pq = parse_tool_response(rq.get("text", ""))
+                if pq and pq[0] == "box_2d":
+                    a, b, c, d = pq[1]
+                    qnx, qny = _box_center_norm(pq[1], worker.coord_order)
+                    cx = qx1 + qnx * (qx2 - qx1) / 1000.0
+                    cy = qy1 + qny * (qy2 - qy1) / 1000.0
+                    bw = (abs(c - a) if worker.coord_order == "xy" else abs(d - b)) * (qx2 - qx1) / 1000.0
+                    bh = (abs(d - b) if worker.coord_order == "xy" else abs(c - a)) * (qy2 - qy1) / 1000.0
+                    has_p0 = True
+                    used_escalation = True
+                    break
+            if not used_escalation:
+                if allow_absent:
+                    return (None, None, (time.perf_counter() - t0) * 1000.0, "absent", True)
+                return (W * 0.5, H * 0.5, (time.perf_counter() - t0) * 1000.0, "fallback", False)
+
+        geom = {"folded": False, "W": W, "H": H}
+        if not used_escalation:
+            src = dim_exclusion_zone(im, exclude) if exclude else im
+            folded, geom = fold_ultrawide(src)
+            sq = _prep_stage1_img(folded, worker)
+            if exclude:
+                u1 = f"INSTRUCTION: {instruction}\nReply JSON only."
+            elif geom["folded"]:
+                u1 = f"Locate the UI element to click for: {instruction} (Wide monitor stacked TOP=left half, BOTTOM=right half.)"
             else:
-                bw = abs(d - b) * (geom["half_w"] if geom["folded"] else W) / 1000.0
-                bh = abs(c - a) * (H * (2.0 if geom["folded"] else 1.0)) / 1000.0
-        elif p1 and p1[0] == "xy":
-            cx, cy = unmap_folded_norm(geom, p1[1][0], p1[1][1])
-            has_p0 = True
+                u1 = f"Locate the UI element to click for: {instruction}"
+            r1 = worker.ask_vision(sq, bt_sys if exclude else s1_sys, u1, max_tokens=48)
+            p1 = parse_tool_response(r1.get("text", ""))
+
+            if p1 and p1[0] == "absent":
+                if allow_absent:
+                    return (None, None, (time.perf_counter() - t0) * 1000.0, "absent", True)
+                return (W * 0.5, H * 0.5, (time.perf_counter() - t0) * 1000.0, "fallback", False)
+
+            if p1 and p1[0] == "box_2d":
+                a, b, c, d = p1[1]
+                nx, ny = _box_center_norm(p1[1], worker.coord_order)
+                cx, cy = unmap_folded_norm(geom, nx, ny)
+                has_p0 = True
+                if worker.coord_order == "xy":
+                    bw = abs(c - a) * (geom["half_w"] if geom["folded"] else W) / 1000.0
+                    bh = abs(d - b) * (H * (2.0 if geom["folded"] else 1.0)) / 1000.0
+                else:
+                    bw = abs(d - b) * (geom["half_w"] if geom["folded"] else W) / 1000.0
+                    bh = abs(c - a) * (H * (2.0 if geom["folded"] else 1.0)) / 1000.0
+            elif p1 and p1[0] == "xy":
+                cx, cy = unmap_folded_norm(geom, p1[1][0], p1[1][1])
+                has_p0 = True
+
+            # Nyquist Optical Rule: skip redundant crop when Stage 1 already saw native ~1:1 pixels!
+            downscale = max(folded.width, folded.height) / float(max(sq.width, sq.height))
+            if downscale <= 1.15 and not geom["folded"] and attempt == 0 and has_p0:
+                # Hypothesis Tournament check if Stage 1 landed on a passive multi-word text echo (decoy!)
+                if ocr is not None and has_passive_text_echo(ocr, im, cx, cy, instruction):
+                    d_rect = (max(0, int(cx - 180)), max(0, int(cy - 60)), min(W, int(cx + 180)), min(H, int(cy + 60)))
+                    alt_sq = _prep_stage1_img(dim_exclusion_zone(im, d_rect), worker)
+                    r_alt = worker.ask_vision(alt_sq, bt_sys, f"INSTRUCTION: {instruction}\nReply JSON only.", max_tokens=48)
+                    p_alt = parse_tool_response(r_alt.get("text", ""))
+                    if p_alt and p_alt[0] == "box_2d":
+                        anx, any_ = _box_center_norm(p_alt[1], worker.coord_order)
+                        ax, ay = anx * W / 1000.0, any_ * H / 1000.0
+                        if math.hypot(ax - cx, ay - cy) > 120.0:
+                            if _run_hypothesis_tournament(worker, im, (cx, cy), (ax, ay), instruction) == 2:
+                                return (ax, ay, (time.perf_counter() - t0) * 1000.0, "tourn-b", False)
+                return (cx, cy, (time.perf_counter() - t0) * 1000.0, "s1-1to1", False)
 
         p0 = (cx, cy) if has_p0 else None
 
-        # Nyquist Optical Rule: if Stage 1 already saw native ~1:1 pixels (<=1.15x downscale)
-        # and the screen wasn't folded, cropping/upsampling adds zero optical detail!
-        downscale = max(folded.width, folded.height) / float(max(sq.width, sq.height))
-        if downscale <= 1.15 and not geom["folded"] and attempt == 0 and has_p0:
-            return (cx, cy, (time.perf_counter() - t0) * 1000.0, "s1-1to1", False)
-
-        # Optional Context-Preserving Mid-Zoom on 2.5K-5K displays
-        if max_wh >= 2200:
+        # Optional Context-Preserving Mid-Zoom on 2.5K-5K displays (skip if escalation already zoomed in)
+        if max_wh >= 2200 and not used_escalation:
             s1_side = min(H, max(960, int(max_wh * 0.36)))
             mx1, my1, mx2, my2, ms1 = clamp_square(W, H, cx, cy, s1_side)
             gmap_m = make_global_roi_map(im, (mx1, my1, mx2, my2), max_side=640)
@@ -776,7 +947,8 @@ def predict_rosie_tool_cortex_v5(
         fine_side = max(base_side, int(max(bw, bh) * 2.5))
         zx1, zy1, zx2, zy2, zs = clamp_square(W, H, cx, cy, fine_side)
         gmap_z = make_global_roi_map(im, (zx1, zy1, zx2, zy2), max_side=640)
-        zdisp = im.crop((zx1, zy1, zx2, zy2)).resize((768, 768), Image.LANCZOS)
+        z_raw = im.crop((zx1, zy1, zx2, zy2))
+        zdisp = z_raw.resize((768, 768), Image.LANCZOS)
         r2 = worker.ask_vision_pair(
             gmap_z, zdisp, zctx_sys,
             f"Locate the UI element to click INSIDE Image 2 for: {instruction}",
@@ -800,11 +972,45 @@ def predict_rosie_tool_cortex_v5(
             v1_bw = (abs(c2 - a2) if worker.coord_order == "xy" else abs(d2 - b2)) * zs / 1000.0
             v1_bh = (abs(d2 - b2) if worker.coord_order == "xy" else abs(c2 - a2)) * zs / 1000.0
 
-            # View-2: Shifted Parallax 1:1 Sub-Patch Refinement
-            p_side = max(280, int(zs * 0.65), int(max(v1_bw, v1_bh) * 2.5))
-            qx1, qy1, qx2, qy2, qs = clamp_square(W, H, px1 + 18.0, py1 - 14.0, p_side)
-            qdisp = im.crop((qx1, qy1, qx2, qy2)).resize((768, 768), Image.LANCZOS)
-            rq = worker.ask_vision(qdisp, zm_sys, f"Locate the UI element to click for: {instruction}", max_tokens=48)
+            # Anti-Decoy Hypothesis Tournament if View-1 landed on a passive multi-word text echo!
+            if attempt == 0 and ocr is not None and has_passive_text_echo(ocr, im, px1, py1, instruction):
+                d_rect = (max(0, int(px1 - 180)), max(0, int(py1 - 60)), min(W, int(px1 + 180)), min(H, int(py1 + 60)))
+                alt_sq = _prep_stage1_img(dim_exclusion_zone(im, d_rect), worker)
+                r_alt = worker.ask_vision(alt_sq, bt_sys, f"INSTRUCTION: {instruction}\nReply JSON only.", max_tokens=48)
+                p_alt = parse_tool_response(r_alt.get("text", ""))
+                if p_alt and p_alt[0] == "box_2d":
+                    anx, any_ = _box_center_norm(p_alt[1], worker.coord_order)
+                    ax, ay = anx * W / 1000.0, any_ * H / 1000.0
+                    if math.hypot(ax - px1, ay - py1) > 120.0:
+                        if _run_hypothesis_tournament(worker, im, (px1, py1), (ax, ay), instruction) == 2:
+                            exclude = d_rect
+                            continue
+
+            # View-2: Adaptive 4x Macro-Zoom (<40px targets) + Local Contrast Lens OR Shifted Parallax!
+            is_tiny = (min(v1_bw, v1_bh) < 40.0 and max(v1_bw, v1_bh) < 96.0)
+            if is_tiny:
+                p_side = max(192, int(max(v1_bw, v1_bh) * 4.5))
+                qx1, qy1, qx2, qy2, qs = clamp_square(W, H, px1 + 10.0, py1 - 8.0, p_side)
+                q_raw = apply_contrast_lens(im.crop((qx1, qy1, qx2, qy2)))
+                qdisp = q_raw.resize((768, 768), Image.LANCZOS)
+                # Pair Macro with View-1 (cyan micro-ROI frame) so surrounding labels stay visible!
+                v1_map = make_global_roi_map(
+                    z_raw,
+                    (max(0, qx1 - zx1), max(0, qy1 - zy1), min(zs, qx2 - zx1), min(zs, qy2 - zy1)),
+                    max_side=512,
+                )
+                rq = worker.ask_vision_pair(
+                    v1_map, qdisp, zctx_sys,
+                    f"Locate the UI element to click INSIDE Image 2 for: {instruction}",
+                    max_tokens=48,
+                )
+            else:
+                p_side = max(280, int(zs * 0.65), int(max(v1_bw, v1_bh) * 2.5))
+                qx1, qy1, qx2, qy2, qs = clamp_square(W, H, px1 + 18.0, py1 - 14.0, p_side)
+                q_raw = apply_contrast_lens(im.crop((qx1, qy1, qx2, qy2)))
+                qdisp = q_raw.resize((768, 768), Image.LANCZOS)
+                rq = worker.ask_vision(qdisp, zm_sys, f"Locate the UI element to click for: {instruction}", max_tokens=48)
+
             pq = parse_tool_response(rq.get("text", ""))
             pt2 = None
             if pq and pq[0] == "box_2d":
@@ -815,8 +1021,8 @@ def predict_rosie_tool_cortex_v5(
             if sdiv and attempt == 0:
                 exclude = (zx1, zy1, zx2, zy2)
                 continue
-            mode = ("bt-" + ctag) if attempt > 0 else ctag
-            return (fx, fy, (time.perf_counter() - t0) * 1000.0, mode, False)
+            prefix = "esc-" if used_escalation else ("bt-" if attempt > 0 else ("mac-" if is_tiny else ""))
+            return (fx, fy, (time.perf_counter() - t0) * 1000.0, prefix + ctag, False)
 
         return (cx, cy, (time.perf_counter() - t0) * 1000.0, "s1-ok", False)
 
@@ -830,9 +1036,9 @@ def predict_rosie_tool_cortex(
     instruction: str,
     allow_absent: bool = True,
 ):
-    """Unified Rosie Tool-Cortex dispatcher (Visual-First v5 for native-GUI VLMs, SceneGraph v4 for generalist 4B)."""
+    """Unified Rosie Tool-Cortex dispatcher (Visual-First v5.2 for native-GUI VLMs, SceneGraph v4.2 for generalist 4B)."""
     if worker.keep_aspect:
-        return predict_rosie_tool_cortex_v5(worker, im, instruction, allow_absent=allow_absent)
+        return predict_rosie_tool_cortex_v5(worker, ocr, im, instruction, allow_absent=allow_absent)
     return predict_rosie_tool_cortex_v3(worker, ocr, im, instruction, allow_absent=allow_absent)
 
 
@@ -969,6 +1175,120 @@ def load_screenspot_pro(limit: int):
     return out
 
 
+def load_screenspot_pro_all26(limit: int = 52):
+    """Extended ScreenSpot-Pro across ALL 26 professional 2.5K-5K software suites!"""
+    annots = [
+        "annotations/android_studio_macos.json",
+        "annotations/autocad_windows.json",
+        "annotations/blender_windows.json",
+        "annotations/davinci_macos.json",
+        "annotations/eviews_windows.json",
+        "annotations/excel_macos.json",
+        "annotations/fruitloops_windows.json",
+        "annotations/illustrator_windows.json",
+        "annotations/inventor_windows.json",
+        "annotations/linux_common_linux.json",
+        "annotations/macos_common_macos.json",
+        "annotations/matlab_macos.json",
+        "annotations/origin_windows.json",
+        "annotations/photoshop_windows.json",
+        "annotations/powerpoint_windows.json",
+        "annotations/premiere_windows.json",
+        "annotations/pycharm_macos.json",
+        "annotations/quartus_windows.json",
+        "annotations/solidworks_windows.json",
+        "annotations/stata_windows.json",
+        "annotations/unreal_engine_windows.json",
+        "annotations/vivado_windows.json",
+        "annotations/vmware_macos.json",
+        "annotations/vscode_macos.json",
+        "annotations/windows_common_windows.json",
+        "annotations/word_macos.json",
+    ]
+    per = max(1, (limit + len(annots) - 1) // len(annots))
+    out = []
+    for af in annots:
+        try:
+            jp = fetch_cached(
+                f"https://huggingface.co/datasets/likaixin/ScreenSpot-Pro/resolve/main/{af}",
+                os.path.join(CACHE_DIR, "screenspot_pro", os.path.basename(af)),
+            )
+            rows = json.load(open(jp, "r", encoding="utf-8"))
+        except Exception:
+            continue
+        app = os.path.basename(af).replace(".json", "")
+        step = max(1, len(rows) // max(1, per))
+        for r in rows[::step][:per]:
+            rel = r.get("img_filename", "")
+            bbox = r.get("bbox", [])
+            if not rel or len(bbox) != 4:
+                continue
+            try:
+                ip = fetch_cached(
+                    f"https://huggingface.co/datasets/likaixin/ScreenSpot-Pro/resolve/main/images/{urllib.parse.quote(rel)}",
+                    os.path.join(CACHE_DIR, "screenspot_pro", "images", rel.replace("/", "_")),
+                )
+            except Exception:
+                continue
+            W, H = Image.open(ip).size
+            x1, y1, x2, y2 = bbox
+            if max(bbox) <= 1.01:
+                x1, y1, x2, y2 = x1 * W, y1 * H, x2 * W, y2 * H
+            out.append({
+                "id": r.get("id", rel),
+                "app": app[:18],
+                "image_path": ip,
+                "instruction": r["instruction"],
+                "gt_box": (x1, y1, x2, y2),
+            })
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def load_ui_vision(limit: int = 60):
+    """Official ServiceNow/UI-Vision (ICML 2025) — Basic + Functional + Spatial desktop grounding."""
+    splits = [
+        ("basic", "annotations/element_grounding/element_grounding_basic.json"),
+        ("func", "annotations/element_grounding/element_grounding_functional.json"),
+        ("spat", "annotations/element_grounding/element_grounding_spatial.json"),
+    ]
+    per = max(1, limit // len(splits))
+    out = []
+    for tag, af in splits:
+        jp = fetch_cached(
+            f"https://huggingface.co/datasets/ServiceNow/ui-vision/resolve/main/{af}",
+            os.path.join(CACHE_DIR, "ui_vision", os.path.basename(af)),
+        )
+        rows = json.load(open(jp, "r", encoding="utf-8"))
+        step = max(1, len(rows) // max(1, per))
+        for r in rows[::step][:per]:
+            rel = r.get("image_path", "")
+            bbox = r.get("bbox", [])
+            if not rel or len(bbox) != 4:
+                continue
+            try:
+                ip = fetch_cached(
+                    f"https://huggingface.co/datasets/ServiceNow/ui-vision/resolve/main/images/{urllib.parse.quote(rel)}",
+                    os.path.join(CACHE_DIR, "ui_vision", "images", rel.replace("/", "_")),
+                )
+            except Exception:
+                continue
+            W, H = Image.open(ip).size
+            x1, y1, x2, y2 = bbox
+            if max(bbox) <= 1.01:
+                x1, y1, x2, y2 = x1 * W, y1 * H, x2 * W, y2 * H
+            plat = str(r.get("platform", "app"))[:11]
+            out.append({
+                "id": f"{tag}:{os.path.basename(rel)}",
+                "app": f"{tag}:{plat}"[:18],
+                "image_path": ip,
+                "instruction": r["prompt_to_evaluate"],
+                "gt_box": (x1, y1, x2, y2),
+            })
+    return out[:limit]
+
+
 def eval_suite(name: str, tasks, worker: GemmaVisionWorker, ocr: RapidOCR, model_label: str = "gemma4:e4b"):
     print(f"\n=== OFFICIAL BENCHMARK: {name} ({len(tasks)} stratified real tasks — ZERO GT / ZERO HEURISTICS) ===", flush=True)
     raw_hits = 0
@@ -1024,23 +1344,28 @@ def eval_suite(name: str, tasks, worker: GemmaVisionWorker, ocr: RapidOCR, model
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--suite", choices=["all", "osworld_g", "screenspot_v2", "screenspot_pro"], default="all")
+    ap.add_argument(
+        "--suite",
+        choices=["all", "extended", "osworld_g", "screenspot_v2", "screenspot_pro", "screenspot_pro26", "ui_vision"],
+        default="all",
+    )
     ap.add_argument("--limit", type=int, default=50, help="Stratified tasks per official benchmark")
-    ap.add_argument("--model", type=str, default="", help="Optional custom GGUF path (e.g. Qwen3-VL-8B)")
+    ap.add_argument("--model", type=str, default="", help="Optional custom GGUF path (e.g. Qwen3-VL / GUI-Owl / UI-Venus)")
     ap.add_argument("--mmproj", type=str, default="", help="Optional custom mmproj GGUF path")
     ap.add_argument("--ctx", type=int, default=0, help="Optional context size override")
     ap.add_argument("--coord-order", choices=["auto", "yx", "xy"], default="auto")
-    ap.add_argument("--keep-aspect", action="store_true", help="Preserve aspect ratio in Stage 1 (auto-enabled for Qwen)")
+    ap.add_argument("--keep-aspect", action="store_true", help="Preserve aspect ratio in Stage 1 (auto-enabled for Qwen-VL family)")
     ap.add_argument("--json-out", type=str, default="", help="Optional path to save machine-readable JSON results")
     args = ap.parse_args()
 
-    is_qwen = ("qwen" in args.model.lower())
+    mlo = args.model.lower()
+    is_qwen = any(k in mlo for k in ("qwen", "gui-owl", "ui-venus", "ui-tars", "gta1"))
     coord_order = ("xy" if is_qwen else "yx") if args.coord_order == "auto" else args.coord_order
     keep_aspect = args.keep_aspect or is_qwen
     mname = os.path.basename(args.model) if args.model else "gemma4:e4b"
 
     print(
-        f"Loading RapidOCR (local ONNX) + {mname} (Tool-Cortex v4, coord={coord_order}, aspect={'native' if keep_aspect else 'square'})...",
+        f"Loading RapidOCR (local ONNX) + {mname} (Tool-Cortex v5.2, coord={coord_order}, aspect={'native' if keep_aspect else 'square'})...",
         flush=True,
     )
     ocr = RapidOCR()
@@ -1054,12 +1379,16 @@ def main() -> int:
     )
     results = []
     try:
-        if args.suite in ("all", "osworld_g"):
+        if args.suite in ("all", "extended", "osworld_g"):
             results.append(eval_suite("OSWorld-G (Ubuntu Desktop)", load_osworld_g(args.limit), worker, ocr, mname))
-        if args.suite in ("all", "screenspot_v2"):
+        if args.suite in ("all", "extended", "screenspot_v2"):
             results.append(eval_suite("ScreenSpot-v2 (Desktop GUI)", load_screenspot_v2_desktop(args.limit), worker, ocr, mname))
         if args.suite in ("all", "screenspot_pro"):
             results.append(eval_suite("ScreenSpot-Pro (4K/5K Pro Apps)", load_screenspot_pro(args.limit), worker, ocr, mname))
+        if args.suite in ("extended", "screenspot_pro26"):
+            results.append(eval_suite("ScreenSpot-Pro ALL-26 Apps (4K/5K)", load_screenspot_pro_all26(max(52, args.limit)), worker, ocr, mname))
+        if args.suite in ("extended", "ui_vision"):
+            results.append(eval_suite("UI-Vision (Basic+Func+Spatial)", load_ui_vision(max(45, args.limit)), worker, ocr, mname))
     finally:
         worker.close()
 

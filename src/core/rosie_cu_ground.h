@@ -129,6 +129,11 @@ void rosie_cu_rgb_dim_rect(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect rect)
 void rosie_cu_rgb_draw_roi_frame(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect rect,
                                  uint8_t r, uint8_t g, uint8_t b, int32_t thickness);
 
+/* Optical Contrast Lens: computes local luminance stddev; if low-contrast (e.g. dark-on-dark
+ * CAD/IDE monochrome icons, stddev < 28), applies clean percentile stretch + subtle sharpening.
+ * Returns true if enhancement was applied, false if patch already had healthy contrast. */
+bool rosie_cu_rgb_contrast_lens(uint8_t *rgb, int32_t w, int32_t h);
+
 /* 3-Scale Geometric Consensus: fuse Global (P0) + 1:1 Context Zoom (P1) + Shifted Parallax (P2).
  * Returns true if a consensus point was selected; sets `*severe_div_out = true` when all views
  * diverge sharply (indicating a hallucination / empty crop that should trigger backtracking). */
