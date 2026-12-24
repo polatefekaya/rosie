@@ -23,6 +23,8 @@
 #include "mascot_render.h"
 #include "meeting.h"
 #include "meeting_hud.h"
+#include "agent_hud.h"
+#include "cu/agent_linux.h"
 #include "cu/cu_radar.h"
 #include "physics.h"
 #include "preview/preview.h"
@@ -168,6 +170,10 @@ typedef struct {
 
     /* Milestone 13 Dev Debug Overlay: Live Tile & 4-Tier Moving-Object Radar (`[debug] cu_radar`) */
     RosieCuRadar     *cu_radar;
+
+    /* Milestone 13.5: Live Hybrid Linux Desktop Agent + Unified Rosie Dock HUD */
+    RosieLinuxAgent  *agent;
+    VoxAgentHud      *agent_hud;
 } HudApp;
 
 static void hud_play_sfx(const HudApp *h, RosieSfxKind kind) {
@@ -192,6 +198,7 @@ static void hud_schedule_audio_reconnect(HudApp *h);
 static void hud_sync_wake_listener(HudApp *h);
 static void hud_sync_network_server(HudApp *h);
 static gboolean on_call_nudge_timer(gpointer userdata);
+static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata);
 
 /* ---------- Built-in TLS 1.3 WebSocket Server Host Integration ---------- */
 
@@ -570,6 +577,8 @@ static void hud_reload_configs_if_changed(HudApp *h) {
         vox_compositor_sync_shortcuts(&h->cfg);
         if (h->meeting)     vox_meeting_engine_reload_config(h->meeting, &h->cfg);
         if (h->meeting_hud) vox_meeting_hud_reload_theme(h->meeting_hud, &h->cfg, &h->theme);
+        if (h->agent)       rosie_linux_agent_update_config(h->agent, &h->cfg);
+        if (h->agent_hud)   vox_agent_hud_update_theme(h->agent_hud, &h->cfg, &h->theme);
         if (h->cu_radar)    rosie_cu_radar_set_enabled(h->cu_radar, h->cfg.debug_cu_radar);
     }
 }
@@ -1071,6 +1080,36 @@ static void on_runtime_dir_changed(
                 else     vox_meeting_hud_open_finish(h->meeting_hud);
             } else if (g_ascii_strcasecmp(cmd, "cancel") == 0) {
                 vox_meeting_cancel(h->meeting);
+            }
+        }
+    } else if (g_strcmp0(name, "agent.cmd") == 0 && h->agent && h->agent_hud) {
+        g_autofree char *cmd = vox_read_trimmed(h->paths.agent_cmd);
+        g_unlink(h->paths.agent_cmd);
+        if (cmd && *cmd) {
+            char *sp = strchr(cmd, ' ');
+            const char *arg = NULL;
+            if (sp) {
+                *sp = '\0';
+                arg = sp + 1;
+                while (*arg == ' ') arg++;
+                if (!*arg) arg = NULL;
+            }
+            if (g_ascii_strcasecmp(cmd, "hub") == 0 || g_ascii_strcasecmp(cmd, "toggle") == 0) {
+                vox_agent_hud_toggle_hub(h->agent_hud);
+            } else if (g_ascii_strcasecmp(cmd, "run") == 0 && arg) {
+                rosie_linux_agent_start(h->agent, arg);
+            } else if (g_ascii_strcasecmp(cmd, "reply") == 0 && arg) {
+                rosie_linux_agent_reply(h->agent, arg);
+            } else if (g_ascii_strcasecmp(cmd, "approve") == 0) {
+                rosie_linux_agent_approve(h->agent);
+            } else if (g_ascii_strcasecmp(cmd, "deny") == 0) {
+                rosie_linux_agent_deny(h->agent);
+            } else if (g_ascii_strcasecmp(cmd, "pause") == 0) {
+                rosie_linux_agent_pause(h->agent);
+            } else if (g_ascii_strcasecmp(cmd, "resume") == 0) {
+                rosie_linux_agent_resume(h->agent);
+            } else if (g_ascii_strcasecmp(cmd, "stop") == 0 || g_ascii_strcasecmp(cmd, "cancel") == 0) {
+                rosie_linux_agent_stop(h->agent);
             }
         }
     } else if (g_strcmp0(name, "audio.sock") == 0 && !h->audio_chan && !h->asr_daemon) {
@@ -1877,6 +1916,17 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         if (h->cu_radar && h->cfg.debug_cu_radar) {
             rosie_cu_radar_set_enabled(h->cu_radar, true);
         }
+
+        /* Milestone 13.5 Live Hybrid Linux Agent + Unified Dock HUD (0% CPU while idle!) */
+        h->agent     = rosie_linux_agent_new(&h->cfg, &h->paths, on_agent_ui_snap, h);
+        h->agent_hud = vox_agent_hud_new(app, h->agent, &h->cfg, &h->theme);
+    }
+}
+
+static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (h && h->agent_hud && snap) {
+        vox_agent_hud_on_snapshot(h->agent_hud, snap);
     }
 }
 
@@ -1974,6 +2024,14 @@ int vox_hud_run(const VoxHudOptions *opts) {
     if (h.cu_radar) {
         rosie_cu_radar_destroy(h.cu_radar);
         h.cu_radar = NULL;
+    }
+    if (h.agent_hud) {
+        vox_agent_hud_free(h.agent_hud);
+        h.agent_hud = NULL;
+    }
+    if (h.agent) {
+        rosie_linux_agent_free(h.agent);
+        h.agent = NULL;
     }
     if (h.meeting_hud) {
         vox_meeting_hud_free(h.meeting_hud);

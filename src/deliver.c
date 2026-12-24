@@ -4,6 +4,7 @@
 #include "asr/asr.h"
 #include "compositor/compositor.h"
 #include "core/rosie_pipeline.h"
+#include "core/rosie_voice_cmd.h"
 #include "llm/llm.h"
 
 #include <glib.h>
@@ -196,6 +197,38 @@ char *vox_deliver_process_transcript_ex(
         else                wctx.profile = "prose";
         selection = vox_read_trimmed(paths->edit_selection);
         g_unlink(paths->edit_selection);
+    }
+
+    /* Live Hybrid Agent voice command intercept (before normal dictation pasting!):
+     * Handles "agent <goal>", "rosie do <goal>", "ajan <hedef>", live "approve"/"deny" on
+     * Tier-2 confirmation, and automatic spoken replies when the agent is in ASKING state!
+     */
+    if (!paused && !selection && !is_translate && raw_transcript && *raw_transcript && paths->agent_cmd) {
+        g_autofree char *ag_state = vox_read_trimmed(paths->agent_state);
+        char ag_arg[512] = "";
+        RosieAgentVoiceCmd acmd = rosie_voice_cmd_match_agent(
+            raw_transcript, ag_state ? ag_state : "idle", ag_arg, sizeof(ag_arg)
+        );
+        if (acmd != ROSIE_AVCMD_NONE) {
+            g_autofree char *payload = NULL;
+            switch (acmd) {
+                case ROSIE_AVCMD_RUN:     payload = g_strdup_printf("run %s", ag_arg); break;
+                case ROSIE_AVCMD_HUB:     payload = g_strdup("hub"); break;
+                case ROSIE_AVCMD_STOP:    payload = g_strdup("stop"); break;
+                case ROSIE_AVCMD_PAUSE:   payload = g_strdup("pause"); break;
+                case ROSIE_AVCMD_RESUME:  payload = g_strdup("resume"); break;
+                case ROSIE_AVCMD_APPROVE: payload = g_strdup("approve"); break;
+                case ROSIE_AVCMD_DENY:    payload = g_strdup("deny"); break;
+                case ROSIE_AVCMD_REPLY:   payload = g_strdup_printf("reply %s", ag_arg); break;
+                default: break;
+            }
+            if (payload) vox_write_atomic(paths->agent_cmd, payload);
+            g_unlink(paths->live_preview);
+            g_unlink(paths->live_preview_json);
+            g_unlink(paths->stream_text);
+            vox_compositor_clear(&wctx);
+            return NULL;
+        }
     }
 
     static const RosiePipelineLlmOps kOps = {

@@ -37,6 +37,9 @@ typedef struct {
     char *wake_session;      /* Flag set while recording was started hands-free by wake-word */
     char *wake_muted;        /* Flag set by `rosie wake off|toggle` to mute wake-word listening */
     char *meeting_cmd;       /* Atomic IPC command file for live Meeting Mode (`rosie meeting ...`) */
+    char *agent_cmd;         /* Atomic IPC command file for live Hybrid Agent (`rosie agent ...`) */
+    char *agent_state;       /* Current live agent state (`idle|running|confirming|asking|...`) */
+    char *agent_status_json; /* Live JSON status snapshot for `rosie agent status` */
 } VoxPaths;
 
 typedef struct {

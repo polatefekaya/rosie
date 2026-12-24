@@ -43,10 +43,12 @@ endif
 WL_PROTO_DIR := /usr/share/wayland-protocols/staging
 CU_WL_GEN_H  := build/gen/ext-foreign-toplevel-list-v1-client-protocol.h \
                 build/gen/ext-image-capture-source-v1-client-protocol.h \
-                build/gen/ext-image-copy-capture-v1-client-protocol.h
+                build/gen/ext-image-copy-capture-v1-client-protocol.h \
+                build/gen/wlr-virtual-pointer-unstable-v1-client-protocol.h
 CU_WL_GEN_C  := build/gen/ext-foreign-toplevel-list-v1-protocol.c \
                 build/gen/ext-image-capture-source-v1-protocol.c \
-                build/gen/ext-image-copy-capture-v1-protocol.c
+                build/gen/ext-image-copy-capture-v1-protocol.c \
+                build/gen/wlr-virtual-pointer-unstable-v1-protocol.c
 CU_GEN_DEPS  := $(CU_WL_GEN_H) $(CU_WL_GEN_C) $(CU_VK_SPV_H)
 EXTRA_CFLAGS += -Ibuild/gen
 
@@ -187,7 +189,8 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_uijit.c \
              src/core/rosie_cu_cortex.c \
              src/core/rosie_cu_ground.c \
-             src/core/rosie_cu_tools.c
+             src/core/rosie_cu_tools.c \
+             src/core/rosie_agent.c
 
 SOUND_SRC    := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/sound_pipewire.c,src/audio/sound_none.c)
 LOOPBACK_SRC := $(if $(filter pipewire,$(AUDIO_BACKEND)),src/audio/loopback_pipewire.c,src/audio/loopback_none.c)
@@ -208,6 +211,7 @@ SRCS := $(CORE_SRCS) \
         src/meeting.c \
         src/meeting_hud.c \
         src/meeting_vault.c \
+        src/agent_hud.c \
         src/hud.c \
         src/media/media_mpris.c \
         src/compositor/compositor.c \
@@ -227,6 +231,7 @@ SRCS := $(CORE_SRCS) \
         src/cu/input_wayland.c \
         src/cu/cortex_llm.c \
         src/cu/cu_tools_linux.c \
+        src/cu/agent_linux.c \
         src/cu/cu_radar.c \
         src/os/os_linux.c \
         src/preview/preview_$(PREVIEW_BACKEND).c \
@@ -263,6 +268,13 @@ build/gen/ext-image-copy-capture-v1-client-protocol.h: $(WL_PROTO_DIR)/ext-image
 	@mkdir -p build/gen
 	wayland-scanner client-header $< $@
 build/gen/ext-image-copy-capture-v1-protocol.c: $(WL_PROTO_DIR)/ext-image-copy-capture/ext-image-copy-capture-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner private-code $< $@
+
+build/gen/wlr-virtual-pointer-unstable-v1-client-protocol.h: protocols/wlr-virtual-pointer-unstable-v1.xml
+	@mkdir -p build/gen
+	wayland-scanner client-header $< $@
+build/gen/wlr-virtual-pointer-unstable-v1-protocol.c: protocols/wlr-virtual-pointer-unstable-v1.xml
 	@mkdir -p build/gen
 	wayland-scanner private-code $< $@
 

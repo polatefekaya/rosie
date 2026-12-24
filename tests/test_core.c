@@ -28,6 +28,7 @@
 #include "core/rosie_cu_cortex.h"
 #include "core/rosie_cu_ground.h"
 #include "core/rosie_cu_tools.h"
+#include "core/rosie_agent.h"
 #include "core/rosie_physics.h"
 #include "core/rosie_pipeline.h"
 #include "core/rosie_prompt.h"
@@ -2805,6 +2806,180 @@ static bool test_core_milestone13_toolbelt_arena(void) {
     return true;
 }
 
+/* ---------- Milestone 13.5: Pure-C17 Hybrid Agent, 3-Tier Safety & Voice Routing ---------- */
+
+typedef struct {
+    int  step_idx;
+    bool saw_followup;
+    int  focus_calls;
+    int  shell_calls;
+    int  vision_calls;
+    int  click_calls;
+    int  notify_calls;
+} MockAgentHostCtx;
+
+static bool ma_list_windows(void *ctx, char *out, size_t cap) {
+    (void)ctx;
+    rosie_strlcpy(out, "  - [kitty] agy\n  - [chromium] localhost:3000\n", cap);
+    return true;
+}
+static bool ma_focus_window(void *ctx, const char *q) {
+    MockAgentHostCtx *m = (MockAgentHostCtx *)ctx;
+    m->focus_calls++;
+    return q && strstr(q, "chromium") != NULL;
+}
+static bool ma_run_shell(void *ctx, const char *cmd, char *out, size_t cap, int *rc) {
+    MockAgentHostCtx *m = (MockAgentHostCtx *)ctx;
+    m->shell_calls++;
+    if (rc) *rc = 0;
+    snprintf(out, cap, "ok:%s", cmd ? cmd : "");
+    return true;
+}
+static bool ma_capture_scene(void *ctx, RosieSceneGraph *sc, uint32_t *changed) {
+    (void)ctx;
+    rosie_strlcpy(sc->app_id, "chromium", sizeof(sc->app_id));
+    rosie_strlcpy(sc->title, "localhost:3000", sizeof(sc->title));
+    if (changed) *changed = 12u;
+    return true;
+}
+static bool ma_visual_ground(void *ctx, const char *q, int32_t *x, int32_t *y) {
+    MockAgentHostCtx *m = (MockAgentHostCtx *)ctx;
+    m->vision_calls++;
+    if (q && strstr(q, "submit")) { *x = 420; *y = 310; return true; }
+    return false;
+}
+static bool ma_input_click(int32_t x, int32_t y, int btn, bool dbl) {
+    (void)x; (void)y; (void)btn; (void)dbl;
+    return true;
+}
+static void ma_notify(void *ctx, const char *t, const char *b, bool u, bool c) {
+    (void)t; (void)b; (void)u; (void)c;
+    ((MockAgentHostCtx *)ctx)->notify_calls++;
+}
+static void ma_sleep_zero(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+
+static bool ma_decide_next(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    (void)sys;
+    MockAgentHostCtx *m = (MockAgentHostCtx *)ctx;
+    if (usr && strstr(usr, "USER_FOLLOWUP: third one")) m->saw_followup = true;
+    int s = m->step_idx++;
+    if (s == 0)      rosie_strlcpy(out, "{\"thought\":\"Focus browser\",\"action\":\"FOCUS_WIN\",\"arg\":\"chromium\"}", cap);
+    else if (s == 1) rosie_strlcpy(out, "{\"thought\":\"Inspect repo\",\"action\":\"SHELL\",\"arg\":\"git status\"}", cap);
+    else if (s == 2) rosie_strlcpy(out, "{\"thought\":\"Run test suite\",\"action\":\"SHELL\",\"arg\":\"npm test\"}", cap);
+    else if (s == 3) rosie_strlcpy(out, "{\"thought\":\"Confirm choice\",\"action\":\"ASK\",\"arg\":\"Which option?\"}", cap);
+    else if (s == 4) rosie_strlcpy(out, "{\"thought\":\"Click visual button\",\"action\":\"FIND_CLICK\",\"arg\":\"submit icon\"}", cap);
+    else             rosie_strlcpy(out, "{\"thought\":\"Done\",\"action\":\"DONE\",\"arg\":\"All verified!\"}", cap);
+    return true;
+}
+
+static bool test_core_milestone13_5_hybrid_agent(void) {
+    /* 1. Action parser: JSON + 1-line fallback */
+    RosieAgentAction a;
+    ASSERT_TRUE(rosie_agent_parse_action("{\"thought\":\"go\",\"action\":\"FOCUS_WIN\",\"arg\":\"kitty\"}", &a));
+    ASSERT_EQ_INT(a.kind, ROSIE_AG_FOCUS_WIN);
+    ASSERT_STR_EQ(a.arg1, "kitty");
+
+    ASSERT_TRUE(rosie_agent_parse_action("CLICK 4", &a));
+    ASSERT_EQ_INT(a.kind, ROSIE_AG_CLICK_A11Y);
+    ASSERT_EQ_INT(a.a11y_id, 4);
+
+    ASSERT_TRUE(rosie_agent_parse_action("SCROLL up 5", &a));
+    ASSERT_EQ_INT(a.kind, ROSIE_AG_SCROLL);
+    ASSERT_EQ_INT(a.scroll_dy, -5);
+
+    /* 2. Strict 3-Tier Safety Classifier */
+    RosieCuMemory mem;
+    rosie_cu_mem_init(&mem);
+    char why[128] = "";
+
+    ASSERT_TRUE(rosie_agent_is_readonly_shell("git status"));
+    ASSERT_TRUE(!rosie_agent_is_readonly_shell("git status && rm -rf /tmp/x"));
+    ASSERT_TRUE(!rosie_agent_is_readonly_shell("npm test"));
+
+    ASSERT_TRUE(rosie_agent_parse_action("SHELL \"git status\"", &a));
+    ASSERT_EQ_INT(rosie_agent_classify_safety(&mem, &a, NULL, why, sizeof(why)), ROSIE_TIER_1_AUTO);
+
+    ASSERT_TRUE(rosie_agent_parse_action("SHELL \"npm test\"", &a));
+    ASSERT_EQ_INT(rosie_agent_classify_safety(&mem, &a, NULL, why, sizeof(why)), ROSIE_TIER_2_CONFIRM);
+
+    ASSERT_TRUE(rosie_agent_parse_action("SHELL \"rm -rf /\"", &a));
+    ASSERT_EQ_INT(rosie_agent_classify_safety(&mem, &a, NULL, why, sizeof(why)), ROSIE_TIER_3_BLOCKED);
+
+    ASSERT_TRUE(rosie_agent_parse_action("SHELL \"sudo reboot\"", &a));
+    ASSERT_EQ_INT(rosie_agent_classify_safety(&mem, &a, NULL, why, sizeof(why)), ROSIE_TIER_3_BLOCKED);
+
+    ASSERT_TRUE(rosie_agent_parse_action("FIND_CLICK \"Delete Production Database\"", &a));
+    ASSERT_EQ_INT(rosie_agent_classify_safety(&mem, &a, NULL, why, sizeof(why)), ROSIE_TIER_2_CONFIRM);
+
+    /* 3. Bilingual Voice Command Routing (ZERO hijacking of normal dictation!) */
+    char arg[256] = "";
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Hey Rosie, agent open chrome and check localhost", "idle", arg, sizeof(arg)), ROSIE_AVCMD_RUN);
+    ASSERT_STR_EQ(arg, "open chrome and check localhost");
+
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("ajan git durumuna bak", "idle", arg, sizeof(arg)), ROSIE_AVCMD_RUN);
+    ASSERT_STR_EQ(arg, "git durumuna bak");
+
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("I talked to my travel agent yesterday", "idle", arg, sizeof(arg)), ROSIE_AVCMD_NONE);
+
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("evet", "confirming", arg, sizeof(arg)), ROSIE_AVCMD_APPROVE);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("deny", "confirming", arg, sizeof(arg)), ROSIE_AVCMD_DENY);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("evet", "idle", arg, sizeof(arg)), ROSIE_AVCMD_NONE);
+
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("pick the third one", "asking", arg, sizeof(arg)), ROSIE_AVCMD_REPLY);
+    ASSERT_STR_EQ(arg, "pick the third one");
+
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("tell agent also check dark mode", "running", arg, sizeof(arg)), ROSIE_AVCMD_REPLY);
+    ASSERT_STR_EQ(arg, "also check dark mode");
+
+    /* 4. Full Threaded Closed-Loop Hybrid Mission (WM -> Shell -> Tier-2 Approve -> Ask/Reply -> Vision -> Done!) */
+    static const RosieCuInputBackend kMockInput = {
+        .name = "mock-input",
+        .click = ma_input_click,
+    };
+    MockAgentHostCtx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    RosieAgentHost host = {
+        .name          = "mock-hybrid-host",
+        .list_windows  = ma_list_windows,
+        .focus_window  = ma_focus_window,
+        .run_shell     = ma_run_shell,
+        .capture_scene = ma_capture_scene,
+        .visual_ground = ma_visual_ground,
+        .input         = &kMockInput,
+        .decide_next   = ma_decide_next,
+        .notify_user   = ma_notify,
+        .sleep_ms      = ma_sleep_zero,
+    };
+    RosieAgent *ag = rosie_agent_new(&host, &mctx);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Verify app and submit", 10u));
+
+    /* Wait for Tier-2 Confirm (`npm test`), then approve! */
+    for (int i = 0; i < 200 && rosie_agent_get_state(ag) != ROSIE_AGENT_CONFIRMING; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_CONFIRMING);
+    ASSERT_TRUE(rosie_agent_approve(ag));
+
+    /* Wait for ASK (`Which option?`), then reply by voice/text! */
+    for (int i = 0; i < 200 && rosie_agent_get_state(ag) != ROSIE_AGENT_ASKING; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_ASKING);
+    ASSERT_TRUE(rosie_agent_reply(ag, "third one"));
+
+    /* Wait for DONE */
+    for (int i = 0; i < 200 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+
+    RosieAgentSnapshot snap;
+    rosie_agent_get_snapshot(ag, &snap);
+    ASSERT_TRUE(mctx.saw_followup);
+    ASSERT_EQ_INT(snap.wm_hits, 1);
+    ASSERT_EQ_INT(snap.shell_hits, 2);
+    ASSERT_EQ_INT(snap.vision_hits, 1);
+    ASSERT_STR_EQ(snap.status_line, "All verified!");
+
+    rosie_agent_free(ag);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -2832,6 +3007,7 @@ int main(void) {
     run_case("m13.3: GBNF Cortex parser & 7-block orch",       test_core_milestone13_cortex_orchestrator);
     run_case("m13.3b: Square-calibrated visual zoom grounder", test_core_milestone13_visual_grounding);
     run_case("m13.4a: 10-Tool Universal Toolbelt & Arena",    test_core_milestone13_toolbelt_arena);
+    run_case("m13.5: Hybrid Agent, 3-Tier Safety & Voice",    test_core_milestone13_5_hybrid_agent);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

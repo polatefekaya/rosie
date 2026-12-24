@@ -405,3 +405,181 @@ void rosie_voice_cmd_clear(RosieVoiceCmdResult *res) {
     res->stripped_text = NULL;
     res->kind = ROSIE_VCMD_NONE;
 }
+
+/* Strip a matching prefix from the ORIGINAL text (preserving casing/URLs/punctuation in the argument!). */
+static bool strip_orig_prefix_words(const char *orig, const char *folded_prefix,
+                                    char *arg_out, size_t arg_cap) {
+    size_t n_words = 0;
+    CmdSpan *spans = collect_cmd_spans(orig, &n_words);
+    if (!spans || n_words == 0) { free(spans); return false; }
+
+    /* Skip leading wake fillers ("hey rosie", "rosie", "ok", "um", "uh") on orig spans */
+    size_t start_i = 0;
+    while (start_i < n_words) {
+        char *w = rosie_strndup(orig + spans[start_i].start, spans[start_i].end - spans[start_i].start);
+        char *wl = rosie_utf8_tolower(w);
+        free(w);
+        bool skip = (wl && (rosie_str_eq(wl, "hey") || rosie_str_eq(wl, "ok") || rosie_str_eq(wl, "okay") ||
+                            rosie_str_eq(wl, "um") || rosie_str_eq(wl, "uh") || rosie_str_eq(wl, "please")));
+        free(wl);
+        if (!skip) break;
+        start_i++;
+    }
+
+    const char *pwords[4];
+    size_t plens[4];
+    size_t pn = 0;
+    const char *q = folded_prefix;
+    while (*q && pn < 4) {
+        while (*q == ' ') q++;
+        if (!*q) break;
+        const char *st = q;
+        while (*q && *q != ' ') q++;
+        pwords[pn] = st;
+        plens[pn] = (size_t)(q - st);
+        pn++;
+    }
+
+    if (pn == 0 || start_i + pn >= n_words) {
+        free(spans);
+        return false;
+    }
+
+    bool ok = true;
+    for (size_t i = 0; i < pn; i++) {
+        char *w = rosie_strndup(orig + spans[start_i + i].start,
+                                spans[start_i + i].end - spans[start_i + i].start);
+        char *wl = rosie_utf8_tolower(w);
+        free(w);
+        if (!wl || strlen(wl) != plens[i] || memcmp(wl, pwords[i], plens[i]) != 0) {
+            ok = false;
+        }
+        free(wl);
+        if (!ok) break;
+    }
+
+    if (ok && arg_out && arg_cap > 0) {
+        size_t rest_pos = spans[start_i + pn].start;
+        rosie_strlcpy(arg_out, orig + rest_pos, arg_cap);
+        rosie_str_trim_inplace(arg_out);
+    }
+    free(spans);
+    return ok && (!arg_out || arg_out[0] != '\0');
+}
+
+RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
+                                               const char *agent_state,
+                                               char *arg_out, size_t arg_cap) {
+    if (arg_out && arg_cap > 0) arg_out[0] = '\0';
+    if (!text || !*text) return ROSIE_AVCMD_NONE;
+
+    char *folded_raw = fold_cmd_text(text);
+    if (!folded_raw || !*folded_raw) {
+        free(folded_raw);
+        return ROSIE_AVCMD_NONE;
+    }
+
+    const char *f = folded_raw;
+    static const char *const kLead[] = {
+        "hey rosie ", "hey rosy ", "hey rozi ", "ok ", "okay ", "um ", "uh ", "please ",
+    };
+    bool chg = true;
+    while (chg) {
+        chg = false;
+        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kLead); i++) {
+            if (rosie_str_starts_with(f, kLead[i])) {
+                f += strlen(kLead[i]);
+                chg = true;
+                break;
+            }
+        }
+    }
+
+    bool is_confirming = agent_state && rosie_str_eq(agent_state, "confirming");
+    bool is_asking     = agent_state && rosie_str_eq(agent_state, "asking");
+    bool is_running    = agent_state && (rosie_str_eq(agent_state, "running") ||
+                                         rosie_str_eq(agent_state, "watching") ||
+                                         rosie_str_eq(agent_state, "paused"));
+
+    /* 1) Always-on explicit stop / pause / resume / hub controls */
+    if (rosie_str_eq(f, "stop agent") || rosie_str_eq(f, "cancel agent") ||
+        rosie_str_eq(f, "abort agent") || rosie_str_eq(f, "ajanı durdur") ||
+        rosie_str_eq(f, "ajanı iptal et") || rosie_str_eq(f, "ajan durdur")) {
+        free(folded_raw);
+        return ROSIE_AVCMD_STOP;
+    }
+    if (rosie_str_eq(f, "pause agent") || rosie_str_eq(f, "ajanı duraklat")) {
+        free(folded_raw);
+        return ROSIE_AVCMD_PAUSE;
+    }
+    if (rosie_str_eq(f, "resume agent") || rosie_str_eq(f, "continue agent") ||
+        rosie_str_eq(f, "ajanı devam ettir")) {
+        free(folded_raw);
+        return ROSIE_AVCMD_RESUME;
+    }
+    if (rosie_str_eq(f, "agent hub") || rosie_str_eq(f, "open agent") ||
+        rosie_str_eq(f, "show agent") || rosie_str_eq(f, "ajanı aç")) {
+        free(folded_raw);
+        return ROSIE_AVCMD_HUB;
+    }
+
+    /* 2) Context-sensitive Confirmation (ONLY when agent is waiting on Tier-2 Approve/Deny) */
+    if (is_confirming) {
+        if (rosie_str_eq(f, "approve") || rosie_str_eq(f, "yes") || rosie_str_eq(f, "confirm") ||
+            rosie_str_eq(f, "go ahead") || rosie_str_eq(f, "do it") ||
+            rosie_str_eq(f, "onayla") || rosie_str_eq(f, "evet") || rosie_str_eq(f, "tamam")) {
+            free(folded_raw);
+            return ROSIE_AVCMD_APPROVE;
+        }
+        if (rosie_str_eq(f, "deny") || rosie_str_eq(f, "no") || rosie_str_eq(f, "reject") ||
+            rosie_str_eq(f, "reddet") || rosie_str_eq(f, "hayır")) {
+            free(folded_raw);
+            return ROSIE_AVCMD_DENY;
+        }
+        if (rosie_str_eq(f, "stop") || rosie_str_eq(f, "cancel") || rosie_str_eq(f, "durdur")) {
+            free(folded_raw);
+            return ROSIE_AVCMD_STOP;
+        }
+    }
+
+    /* 3) Context-sensitive ASK Reply (ONLY when agent explicitly paused to ask you a question!) */
+    if (is_asking) {
+        if (rosie_str_eq(f, "stop") || rosie_str_eq(f, "cancel") || rosie_str_eq(f, "iptal")) {
+            free(folded_raw);
+            return ROSIE_AVCMD_STOP;
+        }
+        if (arg_out && arg_cap > 0) {
+            rosie_strlcpy(arg_out, text, arg_cap);
+            rosie_str_trim_inplace(arg_out);
+        }
+        free(folded_raw);
+        return ROSIE_AVCMD_REPLY;
+    }
+
+    free(folded_raw);
+
+    /* 4) Explicit mid-flight steering ("tell agent ..." / "steer agent ..." / "ajana söyle ...") */
+    if (is_running) {
+        static const char *const kSteerPfx[] = {
+            "tell agent", "steer agent", "tell rosie", "ajana söyle",
+        };
+        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kSteerPfx); i++) {
+            if (strip_orig_prefix_words(text, kSteerPfx[i], arg_out, arg_cap)) {
+                return ROSIE_AVCMD_REPLY;
+            }
+        }
+    }
+
+    /* 5) Explicit bilingual Agent Launch prefixes (never hijacks normal dictation!) */
+    static const char *const kRunPfx[] = {
+        "run agent", "rosie agent", "rosie do", "rosy do", "agent",
+        "ajan çalıştır", "rosie yap", "ajan",
+    };
+    for (size_t i = 0; i < ROSIE_ARRAY_LEN(kRunPfx); i++) {
+        if (strip_orig_prefix_words(text, kRunPfx[i], arg_out, arg_cap)) {
+            return ROSIE_AVCMD_RUN;
+        }
+    }
+
+    return ROSIE_AVCMD_NONE;
+}

@@ -38,6 +38,28 @@ RosieVoiceCmdResult rosie_voice_cmd_match(const RosieConfig *cfg, const char *te
 /* Release any heap string inside result. */
 void rosie_voice_cmd_clear(RosieVoiceCmdResult *res);
 
+/* Live Hybrid Agent voice command router (bilingual EN + TR):
+ *   - Idle/Always : "agent <goal>" / "rosie do <goal>" / "ajan <hedef>" / "rosie yap <hedef>"
+ *                   "agent hub" / "stop agent" / "pause agent" / "resume agent" / "tell agent <msg>"
+ *   - Confirming  : "approve" / "yes" / "onayla" / "evet" -> APPROVE; "deny" / "no" / "hayır" -> DENY
+ *   - Asking      : ANY spoken utterance routes directly as REPLY instead of pasting into an app!
+ */
+typedef enum {
+    ROSIE_AVCMD_NONE = 0,
+    ROSIE_AVCMD_RUN,
+    ROSIE_AVCMD_HUB,
+    ROSIE_AVCMD_STOP,
+    ROSIE_AVCMD_PAUSE,
+    ROSIE_AVCMD_RESUME,
+    ROSIE_AVCMD_APPROVE,
+    ROSIE_AVCMD_DENY,
+    ROSIE_AVCMD_REPLY
+} RosieAgentVoiceCmd;
+
+RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
+                                               const char *agent_state,
+                                               char *arg_out, size_t arg_cap);
+
 #ifdef __cplusplus
 }
 #endif

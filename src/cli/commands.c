@@ -1225,3 +1225,30 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
     vox_paths_clear(&p);
     return ok ? 0 : 1;
 }
+
+int vox_cmd_agent(const char *config_path, const char *action, const char *arg) {
+    (void)config_path;
+    const char *act = (action && *action) ? action : "hub";
+    VoxPaths p = {0};
+    vox_paths_init(&p);
+
+    if (g_ascii_strcasecmp(act, "status") == 0) {
+        g_autofree char *st = vox_read_trimmed(p.agent_status_json);
+        printf("%s\n", (st && *st) ? st : "{\"state\":\"idle\"}");
+        vox_paths_clear(&p);
+        return 0;
+    }
+
+    if ((g_ascii_strcasecmp(act, "run") == 0 || g_ascii_strcasecmp(act, "reply") == 0) && (!arg || !*arg)) {
+        fprintf(stderr, "Usage: rosie agent %s \"<text>\"\n", act);
+        vox_paths_clear(&p);
+        return 1;
+    }
+
+    g_autofree char *payload = (arg && *arg)
+        ? g_strdup_printf("%s %s", act, arg)
+        : g_strdup(act);
+    bool ok = vox_write_atomic(p.agent_cmd, payload);
+    vox_paths_clear(&p);
+    return ok ? 0 : 1;
+}
