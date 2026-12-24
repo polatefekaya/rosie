@@ -231,6 +231,7 @@ SRCS := $(CORE_SRCS) \
         src/cu/input_wayland.c \
         src/cu/cortex_llm.c \
         src/cu/cu_tools_linux.c \
+        src/cu/vision_specialist.c \
         src/cu/agent_linux.c \
         src/cu/cu_radar.c \
         src/os/os_linux.c \
@@ -348,7 +349,7 @@ cu-screenspot: $(CU_GEN_DEPS)
 	      $(shell pkg-config --libs $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
 	python3 scripts/bench_screenspot_pro.py --limit 18
 
-cu-vision-cli:
+build/rosie-cu-vision-cli: tests/cu_vision_cli.c src/core/rosie_gemma_ctx.c
 	@mkdir -p build
 	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
 	      -Isrc -DROSIE_HAS_MTMD=1 \
@@ -359,14 +360,20 @@ cu-vision-cli:
 	      src/core/rosie_audio_dsp.c src/core/rosie_hw.c src/core/rosie_prompt.c src/core/rosie_gemma_ctx.c \
 	      -o build/rosie-cu-vision-cli -lllama -lggml -lggml-base -lmtmd -lm -lpthread
 
+cu-vision-cli: build/rosie-cu-vision-cli
+
 cu-lab-official: cu-vision-cli
 	./build/bench-venv/bin/python scripts/bench_official_labs.py --suite all --limit 50 --json-out build/official_v4_140.json
 
 cu-lab-adversarial: cu-vision-cli
 	./build/bench-venv/bin/python scripts/bench_adversarial_cu.py
 
-install: $(TARGET)
+install: $(TARGET) $(if $(filter 1,$(NEED_MTMD)),build/rosie-cu-vision-cli,)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/rosie
+	@if [ -f build/rosie-cu-vision-cli ]; then \
+		install -Dm755 build/rosie-cu-vision-cli $(PREFIX)/bin/rosie-cu-vision-cli; \
+		echo "Installed rosie-cu-vision-cli to $(PREFIX)/bin/rosie-cu-vision-cli"; \
+	fi
 	install -Dm644 systemd/rosie.service $(HOME)/.config/systemd/user/rosie.service
 	@if [ -f assets/icons/rosie.svg ]; then \
 		install -Dm644 assets/icons/rosie.svg $(HOME)/.local/share/icons/hicolor/scalable/apps/rosie.svg; \
@@ -380,7 +387,7 @@ install: $(TARGET)
 	@echo "Installed rosie to $(PREFIX)/bin/rosie"
 
 uninstall:
-	rm -f $(PREFIX)/bin/rosie
+	rm -f $(PREFIX)/bin/rosie $(PREFIX)/bin/rosie-cu-vision-cli
 
 clean:
 	rm -rf build

@@ -8,6 +8,7 @@
 #include "core/rosie_cu_retina.h"
 #include "core/rosie_cu_tiles.h"
 #include "core/rosie_os_services.h"
+#include "cu/vision_specialist.h"
 #include "llm/llm.h"
 #ifdef ROSIE_HAS_MTMD
 #include "core/rosie_gemma_ctx.h"
@@ -45,6 +46,7 @@ struct RosieLinuxAgent {
     int32_t                     last_w;
     int32_t                     last_h;
     RosieSceneGraph             last_scene;
+    RosieVisionSpecialist      *specialist;
 
     uint32_t                    last_notif_id;
     pthread_mutex_t             cfg_mu;
@@ -544,6 +546,20 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
     }
     if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0) return false;
 
+    /* Path A (Primary — 98% ScreenSpot-v2 / 84% OSWorld-G / 73% ScreenSpot-Pro):
+     * Use on-demand UI-Venus-1.5-8B / Qwen3-VL-8B Specialist with Tool-Cortex v5.3! */
+    if (la->specialist && rosie_vision_specialist_available(la->specialist)) {
+        char smode[32] = "";
+        if (rosie_vision_specialist_ground(la->specialist, la->last_rgb, la->last_w, la->last_h,
+                                           visual_query, x_out, y_out, smode, sizeof(smode))) {
+            fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [specialist %dx%d] -> ok=1 pos=(%d,%d) mode=%s\n",
+                    visual_query, la->last_w, la->last_h, *x_out, *y_out, smode);
+            fflush(stderr);
+            return true;
+        }
+    }
+
+    /* Path B (Fallback when no 8B specialist model is installed): resident Gemma 4 E4B */
     const RosieCuVisionBackend *vbe = rosie_cu_gemma_vision_backend();
     if (!vbe || !vbe->ask_vision) return false;
 
@@ -703,6 +719,12 @@ static void lx_on_snapshot(void *ctx, const RosieAgentSnapshot *snap) {
     if (!la || !snap) return;
     write_agent_runtime_files(la, snap);
 
+    /* Free specialist GPU VRAM cleanly once mission finishes/stops (0 MB idle overhead!) */
+    if (la->specialist && (snap->state == ROSIE_AGENT_DONE || snap->state == ROSIE_AGENT_STOPPED ||
+                           snap->state == ROSIE_AGENT_FAILED || snap->state == ROSIE_AGENT_IDLE)) {
+        rosie_vision_specialist_unload(la->specialist);
+    }
+
     if (la->ui_cb) {
         UiDispatchMsg *m = g_new0(UiDispatchMsg, 1);
         m->la = la;
@@ -732,6 +754,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     vox_paths_init(&la->paths);
     la->ui_cb = on_ui_snap;
     la->ui_userdata = userdata;
+    la->specialist = rosie_vision_specialist_new();
 
     RosieAgentHost host = {
         .name             = "linux-hyprland-atspi-vulkan-gemma4",
@@ -776,6 +799,10 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     if (la->retina && la->retina_be && la->retina_be->destroy) {
         la->retina_be->destroy(la->retina);
         la->retina = NULL;
+    }
+    if (la->specialist) {
+        rosie_vision_specialist_free(la->specialist);
+        la->specialist = NULL;
     }
     free(la->last_rgb);
     la->last_rgb = NULL;
