@@ -1,24 +1,30 @@
 /* Pure C17 Hybrid OS Agent Core (`RosieAgent`) — ZERO GLib / ZERO GTK / ZERO Wayland.
  *
  * Portable across Linux, Windows, and macOS via one narrow `RosieAgentHost` vtable.
- * Turns local `Gemma 4 E4B` into a fast, drift-free, 3-tier-safe hybrid desktop agent:
- *   - Hybrid Channel Priority: Window Focus / URL / Safe Shell / AT-SPI2 A11y / Keyboard
- *     first, falling back to Tool-Cortex pure-pixel visual grounding ONLY when needed!
- *   - Deterministic Perceptual Loop Guard: tracks screen tile-diff changes after every step
- *     and breaks no-op loops automatically before a 4B model can spin on a dead button.
- *   - 3-Tier Strict Safety:
- *       Tier 1 (Autonomous)   : read-only inspect, focus, scroll, watch, notify, safe click/type
- *       Tier 2 (User Confirm) : mutating shell, app launch, destructive click labels -> HUD + D-Bus
- *       Tier 3 (Hard Blocked) : Bank-1 canonicalizer blocks destructive payloads unconditionally
- *   - Live Follow & Mid-Flight Voice Steering: emits compact snapshots to the unified Rosie
- *     Dock HUD and accepts mid-flight replies/steers without restarting the mission.
+ * Wires Rosie's complete Milestone 13 architecture into one live, drift-free runtime:
+ *   - Drop A (Perception, Tracking, Memory & OS Services):
+ *       * Real 32-frame Cycle-Filtered `WATCH` (`watch_until_calm`) ignoring spinners/cursors
+ *       * `READ_SCREEN` (lossless terminal read OR C17 `PP-OCRv4` + A11y) into Bank-2 Blackboard
+ *       * Full 4-Bank `RosieCuMemory` (Bank 1 Safety, Bank 2 Blackboard `REMEMBER`, Bank 3
+ *         `WeaveMem` Anchor+Interval Deltas, Bank 4 Causal Episodes + Dead-End Ban)
+ *       * Native OS Sleep Inhibit & Persistent `SCHEDULE` (`systemd --user` / Win32 Task Scheduler)
+ *   - Drop B (Active Perception Toolbelt + AAPT + CommitJIT):
+ *       * `SCROLL_UNTIL` (HashME-tracked smart scroll), `HOVER_PROBE` (tooltip + Icon Atlas)
+ *       * Automatic `diff_after_action()` ("What Just Changed" bbox + newly appeared text)
+ *       * `AAPT` `< 50 us` pre-compiled milestone policy rules + `CommitJIT` execution verifier
+ *   - Drop C (`UI-JIT` Persistent Topological SLAM & Replay):
+ *       * Learns verified workflows to `uijit.bin` (CRC32-checked), anti-unifies `$arg0` slots,
+ *         replays repeat tasks at 0 LLM calls / 0% drift with single-step Cortex deoptimization.
  */
 #ifndef ROSIE_CORE_AGENT_H
 #define ROSIE_CORE_AGENT_H
 
+#include "core/rosie_cu_aapt.h"
 #include "core/rosie_cu_exec.h"
 #include "core/rosie_cu_memory.h"
 #include "core/rosie_cu_scene.h"
+#include "core/rosie_cu_tools.h"
+#include "core/rosie_cu_uijit.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -50,12 +56,17 @@ typedef enum {
     ROSIE_AG_OPEN_APP,
     ROSIE_AG_OPEN_URL,
     ROSIE_AG_CLICK_A11Y,
-    ROSIE_AG_FIND_CLICK,    /* pure-pixel Tool-Cortex visual fallback */
+    ROSIE_AG_FIND_CLICK,    /* hybrid PP-OCRv4 SOM -> UI-Venus-1.5-8B visual fallback */
     ROSIE_AG_TYPE,
     ROSIE_AG_KEY,
     ROSIE_AG_SCROLL,
+    ROSIE_AG_SCROLL_UNTIL,  /* HashME-tracked smart scroll until target text appears */
+    ROSIE_AG_HOVER_PROBE,   /* tactile tooltip probe + Icon Atlas cache */
+    ROSIE_AG_READ_SCREEN,   /* lossless terminal read OR C17 PP-OCRv4 + A11y text read */
+    ROSIE_AG_REMEMBER,      /* store key=arg1, value=arg2 in Bank-2 Active Blackboard */
+    ROSIE_AG_SCHEDULE,      /* persistent native OS timer: arg1=when_spec, arg2=goal/cmd */
     ROSIE_AG_SHELL,
-    ROSIE_AG_WATCH,         /* observe screen/tile activity until change or timeout */
+    ROSIE_AG_WATCH,         /* 32-frame cycle-filtered calm watcher + WeaveMem delta */
     ROSIE_AG_NOTIFY,        /* non-blocking progress ping to HUD + OS notification */
     ROSIE_AG_ASK,           /* pause & ask user a question (voice or keyboard reply) */
     ROSIE_AG_DONE,
@@ -74,16 +85,16 @@ typedef struct {
     int32_t              scroll_dy;   /* >0 down, <0 up */
     uint32_t             watch_secs;
     bool                 submit;      /* for TYPE: press Return immediately after typing */
-    char                 arg1[256];   /* window/app/url/visual_query/text/key/cmd/msg */
-    char                 arg2[256];   /* optional secondary text (e.g. TYPE id "text") */
+    char                 arg1[256];   /* window/app/url/query/text/key/cmd/mem_key/when */
+    char                 arg2[256];   /* optional secondary text (TYPE id text, REMEMBER val, SCHEDULE cmd) */
     char                 thought[160];/* brief 1-line user-visible rationale */
 } RosieAgentAction;
 
 typedef struct {
     uint32_t step_num;
-    char     channel[16];    /* "WM", "A11y", "Vision", "Key", "Shell", "Watch", "Ask" */
+    char     channel[16];    /* "WM", "A11y", "Vision", "Term", "OCR", "Tool", "JIT", "Watch", "Shell" */
     char     summary[128];   /* human-readable step trail line */
-    char     outcome[48];    /* "ok", "no-op", "denied", "blocked", "done" */
+    char     outcome[48];    /* "ok", "no-op", "denied", "blocked", "settled", "jit", "done" */
     bool     ok;
 } RosieAgentTrailItem;
 
@@ -104,14 +115,17 @@ typedef struct {
     uint32_t            vision_hits;
     uint32_t            shell_hits;
     uint32_t            wm_hits;
+    uint32_t            jit_hits;
+    uint32_t            tool_hits;
     uint64_t            updated_us;
 } RosieAgentSnapshot;
 
-/* Platform-agnostic Host Vtable implemented by Linux (`agent_linux.c`) / Windows / Tests. */
+/* Platform-agnostic Host Vtable implemented by Linux (`agent_linux.c`) / Windows / Tests.
+ * All Drop A/B/C extension hooks are optional (NULL-safe) for easy porting and unit mocking. */
 typedef struct {
     const char *name;
 
-    /* Compact multi-line list of currently open desktop windows. */
+    /* Core OS & Window Management (Channel 1) */
     bool (*list_windows)(void *ctx, char *out, size_t cap);
     bool (*switch_workspace)(void *ctx, const char *spec);
     bool (*focus_window)(void *ctx, const char *query);
@@ -123,7 +137,7 @@ typedef struct {
     /* Capture live focused-window A11y scene + perceptual tile delta since last capture. */
     bool (*capture_scene)(void *ctx, RosieSceneGraph *scene_out, uint32_t *changed_tiles_out);
 
-    /* Pure-pixel visual grounding fallback (Tool-Cortex) when A11y lacks the target. */
+    /* Hybrid visual grounding (C17 PP-OCRv4 SOM -> UI-Venus-1.5-8B specialist fallback). */
     bool (*visual_ground)(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out);
 
     /* Pointer + keyboard execution backend (`input_wayland.c` on Linux). */
@@ -142,6 +156,34 @@ typedef struct {
 
     /* Optional sleep hook (defaults to `rosie_sleep_ms`; tests can pass a 0-ms stub). */
     void (*sleep_ms)(void *ctx, uint32_t ms);
+
+    /* ---- Drop A: Lossless Terminal, C17 OCR, Cycle-Filtered Watch & OS Runtime ---- */
+    /* Lossless terminal text read (`kitty @ get-text` / `tmux capture-pane`). Optional. */
+    bool (*read_terminal)(void *ctx, char *out, size_t cap);
+    /* Populate `scene_io` with real C17 `PP-OCRv4` text labels from current screen. Optional. */
+    uint32_t (*ocr_scene)(void *ctx, RosieSceneGraph *scene_io);
+    /* 32-frame animation-cycle-filtered watch until output settles or `max_secs` elapses. */
+    bool (*watch_until_calm)(void *ctx, uint32_t max_secs, RosieWatchCalmResult *res_out,
+                             char *delta_summary_out, size_t delta_cap);
+    /* Native OS sleep-inhibit toggle while watching long-running CLIs/builds. Optional. */
+    void (*inhibit_sleep)(void *ctx, bool enable, const char *reason);
+    /* Persistent native OS scheduler (`systemd --user` / Win32 Task Scheduler). Optional. */
+    bool (*schedule_task)(void *ctx, const char *job_id, const char *when_spec, const char *cmd);
+
+    /* ---- Drop B: Active Perception Toolbelt (`RosieCuToolbelt`) ---- */
+    /* HashME-tracked smart scroll stopping the ms `query` enters viewport or page ends. */
+    bool (*scroll_until)(void *ctx, const char *query, int32_t wheel_dy, uint32_t max_steps,
+                         RosieScrollUntilResult *res_out);
+    /* Tactile hover tooltip probe + persistent Icon Atlas cache. */
+    bool (*hover_probe)(void *ctx, const char *app_id, int32_t x, int32_t y,
+                        RosieHoverProbeResult *res_out);
+    /* 0.1ms "What Just Changed" diff bbox + dirty-ROI micro-OCR of newly appeared text. */
+    bool (*diff_after_action)(void *ctx, RosieDiffResult *diff_out,
+                              char *new_text_out, size_t new_text_cap);
+
+    /* ---- Drop C: UI-JIT Persistent Topological SLAM Graph Path ---- */
+    /* Optional path to persist CRC32-checked `RosieUiJitGraph` (NULL = in-memory only). */
+    const char *uijit_path;
 } RosieAgentHost;
 
 typedef struct RosieAgent RosieAgent;
@@ -166,6 +208,10 @@ bool rosie_agent_reply(RosieAgent *a, const char *text);
 void            rosie_agent_get_snapshot(RosieAgent *a, RosieAgentSnapshot *out);
 RosieAgentState rosie_agent_get_state(RosieAgent *a);
 const char     *rosie_agent_state_name(RosieAgentState st);
+
+/* Accessors for diagnostics & unit tests (UI-JIT graph & AAPT rules). */
+const RosieUiJitGraph *rosie_agent_get_uijit(const RosieAgent *a);
+bool                   rosie_agent_add_aapt_rules(RosieAgent *a, const char *spec_text);
 
 /* Pure deterministic helpers (unit-tested directly in `tests/test_core.c`!): */
 bool            rosie_agent_parse_action(const char *raw, RosieAgentAction *out);

@@ -3002,6 +3002,192 @@ static bool test_core_milestone13_5_hybrid_agent(void) {
     return true;
 }
 
+typedef struct {
+    int  step;
+    int  sleep_inhibit_on;
+    int  sleep_inhibit_off;
+    int  notify_cnt;
+    int  watch_calls;
+    int  read_term_calls;
+    int  scroll_until_calls;
+    int  hover_calls;
+    int  diff_calls;
+    int  sched_calls;
+    bool saw_term_in_prompt;
+    bool saw_blackboard_in_prompt;
+    bool saw_diff_in_prompt;
+    bool emit_aapt_node;
+} FullStackMockCtx;
+
+static bool fs_capture_scene(void *ctx, RosieSceneGraph *sc, uint32_t *chg) {
+    FullStackMockCtx *m = (FullStackMockCtx *)ctx;
+    rosie_scene_init(sc, 42u, 2560, 1440, "kitty", "agy - session", 1000ULL);
+    RosieSceneNode n = { .role = ROSIE_ROLE_BUTTON, .rect = { 100, 100, 120, 32 },
+                         .source_mask = ROSIE_SRC_A11Y, .label = "Resume" };
+    rosie_scene_upsert_node(sc, &n, 0.5f);
+    if (m->emit_aapt_node) {
+        RosieSceneNode b = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 100, 200, 300, 24 },
+                             .source_mask = ROSIE_SRC_OCR, .label = "Build Succeeded" };
+        rosie_scene_upsert_node(sc, &b, 0.5f);
+    }
+    rosie_scene_finalize(sc, NULL, NULL);
+    if (chg) *chg = 4u;
+    return true;
+}
+static bool fs_read_terminal(void *ctx, char *out, size_t cap) {
+    FullStackMockCtx *m = (FullStackMockCtx *)ctx;
+    m->read_term_calls++;
+    rosie_strlcpy(out, "1) fix-audio  2) refactor-resampler  3) add-tests", cap);
+    return true;
+}
+static bool fs_watch_calm(void *ctx, uint32_t max_secs, RosieWatchCalmResult *res, char *delta, size_t cap) {
+    (void)max_secs;
+    FullStackMockCtx *m = (FullStackMockCtx *)ctx;
+    m->watch_calls++;
+    res->settled = true;
+    res->frames_observed = 12u;
+    res->semantic_events = 2u;
+    res->cyclic_ignored = 9u;
+    res->elapsed_ms = 1400u;
+    rosie_strlcpy(delta, "agy finished: 26/26 tests pass", cap);
+    return true;
+}
+static void fs_inhibit_sleep(void *ctx, bool en, const char *reason) {
+    (void)reason;
+    FullStackMockCtx *m = (FullStackMockCtx *)ctx;
+    if (en) m->sleep_inhibit_on++;
+    else m->sleep_inhibit_off++;
+}
+static bool fs_schedule(void *ctx, const char *jid, const char *when, const char *cmd) {
+    (void)jid; (void)when; (void)cmd;
+    ((FullStackMockCtx *)ctx)->sched_calls++;
+    return true;
+}
+static bool fs_scroll_until(void *ctx, const char *q, int32_t dy, uint32_t max_st, RosieScrollUntilResult *res) {
+    (void)dy; (void)max_st;
+    ((FullStackMockCtx *)ctx)->scroll_until_calls++;
+    res->found = true;
+    res->steps_taken = 2u;
+    res->target_rect = (RosieCuRect){ 200, 600, 140, 28 };
+    rosie_strlcpy(res->matched_text, q, sizeof(res->matched_text));
+    return true;
+}
+static bool fs_hover_probe(void *ctx, const char *app, int32_t x, int32_t y, RosieHoverProbeResult *res) {
+    (void)app; (void)x; (void)y;
+    ((FullStackMockCtx *)ctx)->hover_calls++;
+    res->found = true;
+    res->from_atlas_cache = false;
+    rosie_strlcpy(res->tooltip, "Deploy Release", sizeof(res->tooltip));
+    res->popup_rect = (RosieCuRect){ 210, 120, 120, 24 };
+    return true;
+}
+static bool fs_diff_after(void *ctx, RosieDiffResult *diff, char *txt, size_t cap) {
+    ((FullStackMockCtx *)ctx)->diff_calls++;
+    diff->changed = true;
+    diff->dirty_tiles = 6u;
+    diff->semantic_tiles = 6u;
+    diff->changed_bbox = (RosieCuRect){ 90, 90, 200, 60 };
+    rosie_strlcpy(txt, "Session Resumed", cap);
+    return true;
+}
+static void fs_notify(void *ctx, const char *t, const char *b, bool u, bool c) {
+    (void)t; (void)b; (void)u; (void)c;
+    ((FullStackMockCtx *)ctx)->notify_cnt++;
+}
+static bool fs_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    FullStackMockCtx *m = (FullStackMockCtx *)ctx;
+    if (strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Read agy resume list\nRemember option 3\nClick Resume\nWatch agy finish", cap);
+        return true;
+    }
+    if (strstr(usr, "refactor-resampler")) m->saw_term_in_prompt = true;
+    if (strstr(usr, "BLACKBOARD_MEMORY") && strstr(usr, "picked")) m->saw_blackboard_in_prompt = true;
+    if (strstr(usr, "LAST_DIFF:") && strstr(usr, "Session Resumed")) m->saw_diff_in_prompt = true;
+
+    static const char *const k_seq[] = {
+        "{\"thought\":\"Read terminal list\",\"action\":\"READ_SCREEN\",\"id\":0,\"arg\":\"\"}",
+        "{\"thought\":\"Save choice in Bank-2\",\"action\":\"REMEMBER\",\"id\":0,\"arg\":\"picked\",\"arg2\":\"3) add-tests\"}",
+        "{\"thought\":\"Scroll to target\",\"action\":\"SCROLL_UNTIL\",\"id\":0,\"arg\":\"add-tests\",\"arg2\":\"down\"}",
+        "{\"thought\":\"Check icon tooltip\",\"action\":\"HOVER_PROBE\",\"id\":0,\"arg\":\"220,140\"}",
+        "{\"thought\":\"Click Resume A11y\",\"action\":\"CLICK\",\"id\":1,\"arg\":\"\"}",
+        "{\"thought\":\"Watch CLI settle\",\"action\":\"WATCH\",\"id\":5,\"arg\":\"agy running\"}",
+        "{\"thought\":\"Schedule check\",\"action\":\"SCHEDULE\",\"id\":0,\"arg\":\"+10min\",\"arg2\":\"echo ok\"}",
+        "{\"thought\":\"All drops verified\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Drops A+B+C complete\"}",
+    };
+    int idx = m->step++;
+    if (idx < (int)(sizeof(k_seq) / sizeof(k_seq[0]))) {
+        if (idx == 4) m->emit_aapt_node = true; /* trigger AAPT rule right after CLICK! */
+        rosie_strlcpy(out, k_seq[idx], cap);
+        return true;
+    }
+    rosie_strlcpy(out, "{\"thought\":\"done\",\"action\":\"DONE\",\"id\":0,\"arg\":\"ok\"}", cap);
+    return true;
+}
+
+static bool test_core_milestone13_5_full_stack_drops_abc(void) {
+    static const RosieCuInputBackend kIn = {
+        .name = "mock-fs-in", .click = ma_input_click,
+    };
+    const char *jit_path = "/tmp/rosie_test_uijit_drops.bin";
+    remove(jit_path);
+
+    FullStackMockCtx m;
+    memset(&m, 0, sizeof(m));
+    RosieAgentHost host = {
+        .name              = "mock-full-m13-stack",
+        .capture_scene     = fs_capture_scene,
+        .input             = &kIn,
+        .decide_next       = fs_decide,
+        .notify_user       = fs_notify,
+        .sleep_ms          = ma_sleep_zero,
+        .read_terminal     = fs_read_terminal,
+        .watch_until_calm  = fs_watch_calm,
+        .inhibit_sleep     = fs_inhibit_sleep,
+        .schedule_task     = fs_schedule,
+        .scroll_until      = fs_scroll_until,
+        .hover_probe       = fs_hover_probe,
+        .diff_after_action = fs_diff_after,
+        .uijit_path        = jit_path,
+    };
+
+    RosieAgent *ag = rosie_agent_new(&host, &m);
+    ASSERT_TRUE(ag != NULL);
+    /* Drop B: Compile a <50us AAPT milestone rule */
+    ASSERT_TRUE(rosie_agent_add_aapt_rules(ag, "IF app=kitty label=\"Build Succeeded\" -> NOTIFY \"Build green!\""));
+    ASSERT_TRUE(rosie_agent_start(ag, "Supervise agy session \"add-tests\"", 16u));
+
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+
+    RosieAgentSnapshot snap;
+    rosie_agent_get_snapshot(ag, &snap);
+    /* Verify Drop A: Terminal Read, Bank-2 Blackboard, Cycle-Filtered Watch, Sleep Inhibit, OS Schedule */
+    ASSERT_EQ_INT(m.read_term_calls, 1);
+    ASSERT_TRUE(m.saw_term_in_prompt);
+    ASSERT_TRUE(m.saw_blackboard_in_prompt);
+    ASSERT_EQ_INT(m.watch_calls, 1);
+    ASSERT_EQ_INT(m.sleep_inhibit_on, 1);
+    ASSERT_EQ_INT(m.sleep_inhibit_off, 1);
+    ASSERT_EQ_INT(m.sched_calls, 1);
+    /* Verify Drop B: Scroll-Until, Hover-Probe, Diff-After-Action, AAPT Milestone Notification */
+    ASSERT_EQ_INT(m.scroll_until_calls, 1);
+    ASSERT_EQ_INT(m.hover_calls, 1);
+    ASSERT_TRUE(m.diff_calls >= 1);
+    ASSERT_TRUE(m.saw_diff_in_prompt);
+    ASSERT_TRUE(m.notify_cnt >= 3); /* AAPT milestone + Watch update + Done */
+    ASSERT_TRUE(snap.tool_hits >= 5u);
+    /* Verify Drop C: UI-JIT persisted CRC32 graph to disk and reloads cleanly! */
+    ASSERT_TRUE(rosie_agent_get_uijit(ag)->n_edges >= 1u);
+    rosie_agent_free(ag);
+
+    RosieAgent *ag2 = rosie_agent_new(&host, &m);
+    ASSERT_TRUE(ag2 != NULL);
+    ASSERT_TRUE(rosie_agent_get_uijit(ag2)->n_edges >= 1u);
+    rosie_agent_free(ag2);
+    remove(jit_path);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -3030,6 +3216,7 @@ int main(void) {
     run_case("m13.3b: Square-calibrated visual zoom grounder", test_core_milestone13_visual_grounding);
     run_case("m13.4a: 10-Tool Universal Toolbelt & Arena",    test_core_milestone13_toolbelt_arena);
     run_case("m13.5: Hybrid Agent, 3-Tier Safety & Voice",    test_core_milestone13_5_hybrid_agent);
+    run_case("m13.5+: Drops A+B+C Full-Stack Runtime Wiring", test_core_milestone13_5_full_stack_drops_abc);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

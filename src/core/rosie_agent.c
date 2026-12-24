@@ -34,36 +34,46 @@ static const char *const k_agent_plan_prompt =
     "Reply ONLY with the step lines, one per line.";
 
 static const char *const k_agent_sys_prompt =
-    "You are Rosie, an autonomous Linux (Wayland/Hyprland) desktop agent with LIVE VISION of the screen.\n"
+    "You are Rosie, an autonomous hybrid desktop agent with OS channels, lossless terminal reading, OCR, 4-bank memory, and LIVE VISION.\n"
     "FOCUS STRICTLY ON `CURRENT_SUBSTEP`!\n"
     "  - Execute the ONE best action to complete `CURRENT_SUBSTEP` right now.\n"
     "  - Do NOT repeat any step marked [x] DONE in PLAN.\n"
-    "  - Call DONE ONLY when ALL substeps in PLAN are completed (or the entire goal is visually satisfied on screen).\n"
+    "  - Call DONE ONLY when ALL substeps in PLAN are completed (or the entire goal is satisfied).\n"
     "RULE 1 (AUTONOMOUS): NEVER call ASK unless CURRENT_SUBSTEP explicitly says to ask the user AND you have not asked yet.\n"
     "RULE 2 (URLS): ALWAYS use OPEN_URL \"https://...\" to open websites/tabs — NEVER use SHELL \"firefox ...\".\n"
-    "RULE 3 (CLICK BEFORE TYPE): On webpages/apps, if CURRENT_SUBSTEP is to click a search bar/button, call FIND_CLICK \"<visual desc>\". If CURRENT_SUBSTEP is to type & press Enter, call TYPE with \"submit\":true!\n"
+    "RULE 3 (CLICK BEFORE TYPE): On webpages/apps, call FIND_CLICK \"<desc>\" first to focus an input box, then TYPE with \"submit\":true!\n"
+    "RULE 4 (TERMINALS & CLIs): Use READ_SCREEN to read terminal/CLI output (e.g. resume lists, errors, stages), REMEMBER to save facts, and WATCH to wait until a spinning CLI/build settles!\n"
     "Available OS channels:\n"
-    "  1. DONE \"<concise summary>\"      (ONLY when all substeps are finished!)\n"
-    "  2. WORKSPACE \"<1..10|next|prev>\" (switch desktop workspace directly via compositor)\n"
-    "  3. FOCUS_WIN \"<app_or_title>\"    (switch focus to an already-open desktop window)\n"
-    "  4. OPEN_URL \"<https://...>\"      (open a webpage or new tab in the active browser)\n"
-    "  5. OPEN_APP \"<command>\"          (launch a desktop application)\n"
-    "  6. SHELL \"<cmd>\"                 (runs directly in background & returns stdout — no terminal needed!)\n"
-    "  7. CLICK <id>                     (click an exact numbered A11Y element from the list)\n"
-    "  8. FIND_CLICK \"<visual desc>\"    (locate & click ANY visible button/search bar/icon on screen using vision!)\n"
-    "  9. TYPE \"<text>\"  (add \"submit\":true to also press Enter!)  OR  TYPE <id> \"<text>\"\n"
-    " 10. KEY \"<combo>\"                 (in-app keys: Return, Escape, Tab, Ctrl+L, Ctrl+T, Ctrl+C, Up, Down)\n"
-    " 11. SCROLL up|down <1..6>          (scroll the focused pane)\n"
-    " 12. WATCH <2..15> \"<reason>\"      (wait for a CLI, build, or page to finish updating)\n"
-    " 13. NOTIFY \"<short update>\"       (send a non-blocking progress update to the user)\n"
-    " 14. ASK \"<short question>\"        (ONLY if CURRENT_SUBSTEP explicitly asks the user)\n"
+    "  1. DONE \"<concise summary>\"              (ONLY when all substeps are finished!)\n"
+    "  2. WORKSPACE \"<1..10|next|prev>\"         (switch desktop workspace directly via compositor)\n"
+    "  3. FOCUS_WIN \"<app_or_title>\"            (switch focus to an already-open desktop window)\n"
+    "  4. OPEN_URL \"<https://...>\"              (open a webpage or new tab in the active browser)\n"
+    "  5. OPEN_APP \"<command>\"                  (launch a desktop application)\n"
+    "  6. SHELL \"<cmd>\"                         (runs in background & returns stdout — no terminal needed)\n"
+    "  7. READ_SCREEN                           (read crisp text from active terminal or OCR+A11y screen)\n"
+    "  8. CLICK <id>                            (click an exact numbered A11Y element from the list)\n"
+    "  9. FIND_CLICK \"<visual desc>\"            (locate & click ANY visible button/search bar/icon)\n"
+    " 10. TYPE \"<text>\" (\"submit\":true for Enter) OR TYPE <id> \"<text>\"\n"
+    " 11. KEY \"<combo>\"                         (Return, Escape, Tab, Ctrl+L, Ctrl+T, Ctrl+C, Up, Down)\n"
+    " 12. SCROLL up|down <1..6>                 (scroll focused pane)\n"
+    " 13. SCROLL_UNTIL \"<text>\" (arg2=\"up|down\") (smart scroll stopping the ms target text appears)\n"
+    " 14. HOVER_PROBE \"<x,y>\"                   (hover to read an unlabeled icon's tooltip)\n"
+    " 15. REMEMBER \"<key>\" (arg2=\"<value>\")     (save a fact to Bank-2 working memory)\n"
+    " 16. WATCH <2..30> \"<reason>\"              (cycle-filtered watch until CLI/page settles + notify delta)\n"
+    " 17. SCHEDULE \"<when>\" (arg2=\"<cmd>\")      (persistent OS timer via systemd/Task Scheduler)\n"
+    " 18. NOTIFY \"<short update>\"               (send a non-blocking progress update to HUD + OS)\n"
+    " 19. ASK \"<short question>\"                (ONLY if CURRENT_SUBSTEP explicitly asks the user)\n"
     "Output ONLY ONE compact JSON object (thought <= 12 words, then action):\n"
-    "  {\"thought\":\"short check\",\"action\":\"DONE|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|WATCH|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
+    "  {\"thought\":\"short check\",\"action\":\"DONE|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|READ_SCREEN|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|SCROLL_UNTIL|HOVER_PROBE|REMEMBER|WATCH|SCHEDULE|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"arg2\":\"...\",\"submit\":false}\n";
 
 struct RosieAgent {
     RosieAgentHost     host;
     void              *host_ctx;
     RosieCuMemory      mem;
+    RosieCuExecutor    exec;
+    RosieAaptTree      aapt;
+    RosieUiJitGraph    uijit;
+    char               uijit_path[512];
 
     pthread_mutex_t    mu;
     pthread_cond_t     cv;
@@ -84,7 +94,14 @@ struct RosieAgent {
     char               plan_steps[6][128];
     uint32_t           n_plan_steps;
     uint32_t           plan_idx;
+    char               workflow_key[64];
+    RosieUiJitSlotBinding jit_slots[2];
+    size_t             n_jit_slots;
+    uint32_t           jit_step_ord;
+    uint32_t           deopt_edge_id;
     char               last_shell_out[1024];
+    char               last_read_text[1024];
+    char               last_diff_text[256];
     uint32_t           unchanged_streak;
     char               last_act_sig[128];
     bool               last_act_ok;
@@ -278,6 +295,16 @@ RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
         return ROSIE_TIER_2_CONFIRM;
     }
 
+    if (act->kind == ROSIE_AG_SCHEDULE) {
+        if (rosie_agent_is_destructive_shell(act->arg2)) {
+            if (reason_out && reason_cap > 0) {
+                snprintf(reason_out, reason_cap, "Confirm scheduled command: %.110s", act->arg2);
+            }
+            return ROSIE_TIER_2_CONFIRM;
+        }
+        return ROSIE_TIER_1_AUTO;
+    }
+
     return ROSIE_TIER_1_AUTO;
 }
 
@@ -334,6 +361,12 @@ static RosieAgentActionKind map_action_name(const char *name) {
     if (rosie_str_ieq(name, "TYPE"))   return ROSIE_AG_TYPE;
     if (rosie_str_ieq(name, "KEY")     || rosie_str_ieq(name, "PRESS"))  return ROSIE_AG_KEY;
     if (rosie_str_ieq(name, "SCROLL")) return ROSIE_AG_SCROLL;
+    if (rosie_str_ieq(name, "SCROLL_UNTIL")) return ROSIE_AG_SCROLL_UNTIL;
+    if (rosie_str_ieq(name, "HOVER_PROBE") || rosie_str_ieq(name, "HOVER")) return ROSIE_AG_HOVER_PROBE;
+    if (rosie_str_ieq(name, "READ_SCREEN") || rosie_str_ieq(name, "READ_TERMINAL") ||
+        rosie_str_ieq(name, "READ")) return ROSIE_AG_READ_SCREEN;
+    if (rosie_str_ieq(name, "REMEMBER") || rosie_str_ieq(name, "MEMORIZE")) return ROSIE_AG_REMEMBER;
+    if (rosie_str_ieq(name, "SCHEDULE")) return ROSIE_AG_SCHEDULE;
     if (rosie_str_ieq(name, "SHELL")   || rosie_str_ieq(name, "BASH"))   return ROSIE_AG_SHELL;
     if (rosie_str_ieq(name, "WATCH")   || rosie_str_ieq(name, "WAIT"))   return ROSIE_AG_WATCH;
     if (rosie_str_ieq(name, "NOTIFY")) return ROSIE_AG_NOTIFY;
@@ -401,6 +434,8 @@ bool rosie_agent_parse_action(const char *raw, RosieAgentAction *out) {
                     if (a2 > 0 && a2 <= 10) amt = a2;
                 }
                 out->scroll_dy = (strstr(out->arg1, "up") || strstr(out->arg1, "UP")) ? -amt : amt;
+            } else if (out->kind == ROSIE_AG_SCROLL_UNTIL) {
+                out->scroll_dy = (strstr(out->arg2, "up") || strstr(out->arg2, "UP")) ? -4 : 4;
             } else if (out->kind == ROSIE_AG_WATCH) {
                 int32_t sec = 4;
                 if (extract_json_int(brace, "seconds", &sec) || extract_json_int(brace, "id", &sec)) {
@@ -557,6 +592,18 @@ static void build_step_prompt(const RosieAgent *a,
     if (a->last_shell_out[0]) {
         rosie_str_append_fmt(&s, "LAST_SHELL_OUTPUT: %s\n", a->last_shell_out);
     }
+    if (a->last_read_text[0]) {
+        rosie_str_append_fmt(&s, "SCREEN_OR_TERMINAL_TEXT:\n%s\n", a->last_read_text);
+    }
+    if (a->last_diff_text[0]) {
+        rosie_str_append_fmt(&s, "LAST_DIFF: %s\n", a->last_diff_text);
+    }
+    {
+        char bb[512] = "";
+        if (rosie_cu_mem_format_needed(&a->mem, bb, sizeof(bb)) > 0u && bb[0]) {
+            rosie_str_append_fmt(&s, "BLACKBOARD_MEMORY:\n%s", bb);
+        }
+    }
 
     if (scene && scene->n_nodes > 0u) {
         rosie_str_append(&s, "A11Y_ELEMENTS:\n");
@@ -665,9 +712,15 @@ static void parse_plan_lines(RosieAgent *a, const char *raw) {
         }
         rosie_str_trim_inplace(s);
         if (strlen(s) >= 4u && strchr(s, '{') == NULL) {
+            /* Skip meta-only filler steps like "Finish the task" / "Done" (DONE runs after plan!) */
+            char low_l[160];
+            rosie_strlcpy(low_l, s, sizeof(low_l));
+            for (char *q = low_l; *q; q++) *q = (char)tolower((unsigned char)*q);
+            bool meta_end = (strncmp(low_l, "finish", 6) == 0 || strncmp(low_l, "done", 4) == 0 ||
+                             strncmp(low_l, "complete the task", 17) == 0);
             /* Deduplicate identical consecutive lines */
             bool dup = (a->n_plan_steps > 0u && rosie_str_ieq(a->plan_steps[a->n_plan_steps - 1u], s));
-            if (!dup) {
+            if (!dup && !meta_end) {
                 rosie_strlcpy(a->plan_steps[a->n_plan_steps++], s, sizeof(a->plan_steps[0]));
             }
         }
@@ -676,7 +729,61 @@ static void parse_plan_lines(RosieAgent *a, const char *raw) {
     }
 }
 
-/* ---------- Worker Thread: Hybrid Observe -> Decide -> Gate -> Act -> Verify ---------- */
+/* Normalize a spoken goal into a compact UI-JIT workflow key + extract quoted `$arg0` slot. */
+static void derive_workflow_key_and_slots(const char *goal, char *key_out, size_t key_cap,
+                                          RosieUiJitSlotBinding *slots, size_t *n_slots_out) {
+    if (key_out && key_cap > 0) key_out[0] = '\0';
+    if (n_slots_out) *n_slots_out = 0u;
+    if (!goal || !key_out || key_cap == 0) return;
+
+    size_t k = 0u;
+    size_t ns = 0u;
+    const char *p = goal;
+    while (*p && k + 1u < key_cap) {
+        if ((*p == '"' || *p == '\'') && ns < 2u) {
+            char q = *p++;
+            const char *end = strchr(p, q);
+            if (end && end > p) {
+                if (slots) {
+                    snprintf(slots[ns].key, sizeof(slots[ns].key), "$arg%zu", ns);
+                    size_t vlen = (size_t)(end - p);
+                    if (vlen >= sizeof(slots[ns].value)) vlen = sizeof(slots[ns].value) - 1u;
+                    memcpy(slots[ns].value, p, vlen);
+                    slots[ns].value[vlen] = '\0';
+                }
+                ns++;
+                if (k + 4u < key_cap) {
+                    memcpy(key_out + k, "slot", 4u);
+                    k += 4u;
+                }
+                p = end + 1;
+                continue;
+            }
+        }
+        unsigned char c = (unsigned char)*p++;
+        if (isalnum(c)) {
+            key_out[k++] = (char)tolower(c);
+        } else if (k > 0u && key_out[k - 1u] != '_') {
+            key_out[k++] = '_';
+        }
+    }
+    while (k > 0u && key_out[k - 1u] == '_') k--;
+    key_out[k] = '\0';
+    if (n_slots_out) *n_slots_out = ns;
+}
+
+static bool map_ag_to_cu_kind(RosieAgentActionKind ag, RosieCuActionKind *out) {
+    switch (ag) {
+        case ROSIE_AG_CLICK_A11Y:
+        case ROSIE_AG_FIND_CLICK: *out = ROSIE_ACT_CLICK; return true;
+        case ROSIE_AG_TYPE:       *out = ROSIE_ACT_TYPE_TEXT; return true;
+        case ROSIE_AG_KEY:        *out = ROSIE_ACT_KEY_COMBO; return true;
+        case ROSIE_AG_SCROLL:     *out = ROSIE_ACT_SCROLL; return true;
+        default: return false;
+    }
+}
+
+/* ---------- Worker Thread: Hybrid Observe -> AAPT/UI-JIT -> Decide -> Gate -> Act -> Verify ---------- */
 
 static void *agent_worker_main(void *arg) {
     RosieAgent *a = (RosieAgent *)arg;
@@ -738,30 +845,95 @@ static void *agent_worker_main(void *arg) {
         if (a->host.list_windows)   a->host.list_windows(a->host_ctx, win_list, sizeof(win_list));
         if (a->host.read_clipboard) a->host.read_clipboard(a->host_ctx, clip_buf, sizeof(clip_buf));
         if (a->host.capture_scene)  a->host.capture_scene(a->host_ctx, scene, &pre_changed);
+        uint64_t node_hash_before = rosie_uijit_fingerprint_node(scene);
+        uint64_t now_us = (uint64_t)rosie_time_monotonic_us();
 
-        pthread_mutex_lock(&a->mu);
-        rosie_strlcpy(a->snap.active_app, scene->app_id[0] ? scene->app_id : "desktop", sizeof(a->snap.active_app));
-        char prompt_buf[4096];
-        build_step_prompt(a, win_list, clip_buf, scene, prompt_buf, sizeof(prompt_buf));
-        rosie_strlcpy(a->snap.channel, "Gemma 4", sizeof(a->snap.channel));
-        snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Thinking (step %u/%u)...", cur_step, a->snap.max_steps);
-        agent_emit_snapshot_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        /* 1b) Drop B — AAPT < 50 us Anticipatory Policy Tree (0 LLM calls on matched events!) */
+        RosieAaptDecision aapt_dec = rosie_aapt_evaluate(&a->aapt, scene, NULL, now_us);
+        if (aapt_dec.matched) {
+            if (aapt_dec.act_kind == ROSIE_AAPT_ACT_HUD_NOTIFY) {
+                pthread_mutex_lock(&a->mu);
+                rosie_strlcpy(a->snap.last_notice, aapt_dec.message, sizeof(a->snap.last_notice));
+                rosie_strlcpy(a->snap.status_line, aapt_dec.message, sizeof(a->snap.status_line));
+                a->snap.tool_hits++;
+                agent_push_trail_locked(a, cur_step, "AAPT", aapt_dec.message, "notified", true);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                if (a->host.notify_user) {
+                    a->host.notify_user(a->host_ctx, "Rosie Milestone", aapt_dec.message, false, false);
+                }
+                continue;
+            }
+            if (aapt_dec.act_kind == ROSIE_AAPT_ACT_KEY_COMBO && a->host.input && a->host.input->key_combo) {
+                bool kok = a->host.input->key_combo(aapt_dec.action.text);
+                pthread_mutex_lock(&a->mu);
+                a->snap.tool_hits++;
+                agent_push_trail_locked(a, cur_step, "AAPT", aapt_dec.action.text, kok ? "ok" : "err", kok);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                continue;
+            }
+        }
 
-        if (atomic_load(&a->stop_req)) continue;
-
-        /* 2) Decide single next step with resident Gemma 4 E4B */
-        char raw_resp[512] = "";
-        bool got_dec = a->host.decide_next &&
-                       a->host.decide_next(a->host_ctx, k_agent_sys_prompt, prompt_buf, raw_resp, sizeof(raw_resp));
+        /* 1c) Drop C — UI-JIT Guarded Fast-Path Replay (0 LLM calls, 0% drift, single-step deopt!) */
         RosieAgentAction act;
-        if (!got_dec || !rosie_agent_parse_action(raw_resp, &act)) {
+        memset(&act, 0, sizeof(act));
+        bool from_uijit = false;
+        if (a->workflow_key[0] && a->deopt_edge_id == 0u) {
+            RosieJitStepResult jr = rosie_uijit_step_compiled(
+                &a->uijit, a->workflow_key, a->jit_step_ord, scene, a->jit_slots, a->n_jit_slots
+            );
+            if (jr.status == ROSIE_JIT_STEP_READY) {
+                from_uijit = true;
+                rosie_strlcpy(act.thought, "UI-JIT compiled fast-path", sizeof(act.thought));
+                if (jr.action_out.kind == ROSIE_ACT_CLICK && jr.action_out.som_id > 0u) {
+                    act.kind = ROSIE_AG_CLICK_A11Y;
+                    act.a11y_id = jr.action_out.som_id;
+                } else if (jr.action_out.kind == ROSIE_ACT_TYPE_TEXT) {
+                    act.kind = ROSIE_AG_TYPE;
+                    rosie_strlcpy(act.arg1, jr.action_out.text, sizeof(act.arg1));
+                } else if (jr.action_out.kind == ROSIE_ACT_KEY_COMBO) {
+                    act.kind = ROSIE_AG_KEY;
+                    rosie_strlcpy(act.arg1, jr.action_out.text, sizeof(act.arg1));
+                } else {
+                    from_uijit = false;
+                }
+            } else if (jr.status == ROSIE_JIT_DEOPT_SINGLE_STEP) {
+                a->deopt_edge_id = jr.edge_id;
+                snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                         "UI-JIT single-step deopt (%s) — locate moved element to self-heal edge!",
+                         jr.reason ? jr.reason : "guard");
+            }
+        }
+
+        if (!from_uijit) {
             pthread_mutex_lock(&a->mu);
-            agent_push_trail_locked(a, cur_step, "Gemma 4", "Unparseable action reply", "retry", false);
-            a->unchanged_streak++;
+            rosie_strlcpy(a->snap.active_app, scene->app_id[0] ? scene->app_id : "desktop", sizeof(a->snap.active_app));
+            char prompt_buf[4096];
+            build_step_prompt(a, win_list, clip_buf, scene, prompt_buf, sizeof(prompt_buf));
+            rosie_strlcpy(a->snap.channel, "Gemma 4", sizeof(a->snap.channel));
+            snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Thinking (step %u/%u)...", cur_step, a->snap.max_steps);
+            agent_emit_snapshot_locked(a);
             pthread_mutex_unlock(&a->mu);
-            agent_sleep(a, 150u);
-            continue;
+
+            if (atomic_load(&a->stop_req)) continue;
+
+            /* 2) Decide single next step with resident Gemma 4 E4B */
+            char raw_resp[512] = "";
+            bool got_dec = a->host.decide_next &&
+                           a->host.decide_next(a->host_ctx, k_agent_sys_prompt, prompt_buf, raw_resp, sizeof(raw_resp));
+            if (!got_dec || !rosie_agent_parse_action(raw_resp, &act)) {
+                pthread_mutex_lock(&a->mu);
+                agent_push_trail_locked(a, cur_step, "Gemma 4", "Unparseable action reply", "retry", false);
+                a->unchanged_streak++;
+                pthread_mutex_unlock(&a->mu);
+                agent_sleep(a, 150u);
+                continue;
+            }
+        } else {
+            pthread_mutex_lock(&a->mu);
+            a->snap.jit_hits++;
+            pthread_mutex_unlock(&a->mu);
         }
 
         if (atomic_load(&a->stop_req)) continue;
@@ -922,6 +1094,10 @@ static void *agent_worker_main(void *arg) {
         switch (act.kind) {
             case ROSIE_AG_DONE: {
                 const char *msg = act.arg1[0] ? act.arg1 : (act.thought[0] ? act.thought : "Mission complete.");
+                /* Drop C: Persist verified UI-JIT topological graph atomically on mission completion! */
+                if (a->uijit_path[0] && a->uijit.n_edges > 0u) {
+                    (void)rosie_uijit_save(&a->uijit, a->uijit_path);
+                }
                 pthread_mutex_lock(&a->mu);
                 agent_push_trail_locked(a, cur_step, "Done", msg, "done", true);
                 a->snap.state = ROSIE_AGENT_DONE;
@@ -953,12 +1129,32 @@ static void *agent_worker_main(void *arg) {
                 const char *msg = act.arg1[0] ? act.arg1 : act.thought;
                 snprintf(step_desc, sizeof(step_desc), "%.110s", msg);
                 pthread_mutex_lock(&a->mu);
+                char nsig[128];
+                snprintf(nsig, sizeof(nsig), "NF:%.80s", msg);
+                bool same_nf = (strcmp(nsig, a->last_act_sig) == 0);
+                rosie_strlcpy(a->last_act_sig, nsig, sizeof(a->last_act_sig));
                 rosie_strlcpy(a->snap.last_notice, msg, sizeof(a->snap.last_notice));
                 rosie_strlcpy(a->snap.status_line, msg, sizeof(a->snap.status_line));
+                if (!same_nf) {
+                    if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                    /* If the previous substep was a pure thinking/summarize step, advance past both! */
+                    if (a->plan_idx < a->n_plan_steps) {
+                        char low_p[128];
+                        rosie_strlcpy(low_p, a->plan_steps[a->plan_idx], sizeof(low_p));
+                        for (char *q = low_p; *q; q++) *q = (char)tolower((unsigned char)*q);
+                        if (strstr(low_p, "notify") || strstr(low_p, "inform") || strstr(low_p, "report")) {
+                            a->plan_idx++;
+                        }
+                    }
+                    a->unchanged_streak = 0u;
+                } else {
+                    a->unchanged_streak++;
+                    agent_ban_sig_locked(a, nsig);
+                }
                 agent_push_trail_locked(a, cur_step, chan, step_desc, "sent", true);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
-                if (a->host.notify_user) {
+                if (!same_nf && a->host.notify_user) {
                     a->host.notify_user(a->host_ctx, "Rosie Update", msg, false, false);
                 }
                 continue;
@@ -1004,33 +1200,200 @@ static void *agent_worker_main(void *arg) {
             }
 
             case ROSIE_AG_WATCH: {
+                /* Drop A: Real 32-frame Cycle-Filtered Watcher + Sleep Inhibit + WeaveMem Delta! */
                 chan = "Watch";
-                uint32_t secs = act.watch_secs > 0u ? act.watch_secs : 4u;
-                const char *why = act.arg1[0] ? act.arg1 : "Watching screen activity...";
+                uint32_t secs = act.watch_secs > 0u ? act.watch_secs : 8u;
+                const char *why = act.arg1[0] ? act.arg1 : "Watching until output settles...";
                 pthread_mutex_lock(&a->mu);
                 a->snap.state = ROSIE_AGENT_WATCHING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
-                snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Watching (%us): %.120s", secs, why);
+                snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Watching (<=%us): %.120s", secs, why);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
 
-                uint32_t total_delta = 0u;
-                for (uint32_t s = 0; s < secs && !atomic_load(&a->stop_req); s++) {
-                    agent_sleep(a, 1000u);
-                    if (a->host.capture_scene) {
-                        uint32_t d = 0u;
-                        RosieSceneGraph tmp;
-                        memset(&tmp, 0, sizeof(tmp));
-                        a->host.capture_scene(a->host_ctx, &tmp, &d);
-                        total_delta += d;
+                if (a->host.inhibit_sleep) a->host.inhibit_sleep(a->host_ctx, true, "Rosie watching task");
+                char delta_txt[512] = "";
+                RosieWatchCalmResult wres;
+                memset(&wres, 0, sizeof(wres));
+                bool used_calm = false;
+                if (a->host.watch_until_calm) {
+                    used_calm = a->host.watch_until_calm(a->host_ctx, secs, &wres, delta_txt, sizeof(delta_txt));
+                } else {
+                    uint32_t total_delta = 0u;
+                    for (uint32_t s = 0; s < secs && !atomic_load(&a->stop_req); s++) {
+                        agent_sleep(a, 1000u);
+                        if (a->host.capture_scene) {
+                            uint32_t d = 0u;
+                            RosieSceneGraph tmp;
+                            memset(&tmp, 0, sizeof(tmp));
+                            a->host.capture_scene(a->host_ctx, &tmp, &d);
+                            total_delta += d;
+                        }
                     }
+                    wres.settled = (total_delta == 0u);
+                    wres.semantic_events = total_delta;
+                    wres.elapsed_ms = secs * 1000u;
                 }
-                snprintf(step_desc, sizeof(step_desc), "Watched %us (%u tiles changed)", secs, total_delta);
+                if (a->host.inhibit_sleep) a->host.inhibit_sleep(a->host_ctx, false, NULL);
+
+                uint64_t wts = (uint64_t)rosie_time_monotonic_us();
+                if (used_calm) {
+                    snprintf(step_desc, sizeof(step_desc),
+                             "Watched %.1fs (%u events, %u cyclic muted)",
+                             (double)wres.elapsed_ms / 1000.0,
+                             wres.semantic_events, wres.cyclic_ignored);
+                } else {
+                    snprintf(step_desc, sizeof(step_desc),
+                             "Watched %us (%u delta)", secs, wres.semantic_events);
+                }
+
                 pthread_mutex_lock(&a->mu);
-                agent_push_trail_locked(a, cur_step, chan, step_desc, total_delta > 0u ? "changed" : "settled", true);
+                a->snap.tool_hits++;
+                if (delta_txt[0]) {
+                    rosie_strlcpy(a->last_read_text, delta_txt, sizeof(a->last_read_text));
+                    rosie_cu_mem_record_interval(&a->mem, scene->win_id, delta_txt, wts);
+                    rosie_cu_mem_set_reg(&a->mem, "watch_delta", delta_txt, ROSIE_REG_NEEDED_NOW,
+                                         scene->win_id, (RosieCuRect){ 0, 0, 0, 0 }, wts);
+                    rosie_strlcpy(a->snap.last_notice, delta_txt, sizeof(a->snap.last_notice));
+                }
+                agent_push_trail_locked(a, cur_step, chan, step_desc,
+                                        wres.settled ? "settled" : "timeout", true);
                 a->unchanged_streak = 0u;
+                if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+
+                if (delta_txt[0] && a->host.notify_user) {
+                    a->host.notify_user(a->host_ctx, "Rosie Watch Update", delta_txt, false, false);
+                }
+                continue;
+            }
+
+            case ROSIE_AG_READ_SCREEN: {
+                /* Drop A: Lossless Terminal Read -> Fallback C17 PP-OCRv4 + A11y into Bank-2 & WeaveMem! */
+                chan = "Read";
+                char rbuf[1024] = "";
+                bool got_term = a->host.read_terminal && a->host.read_terminal(a->host_ctx, rbuf, sizeof(rbuf));
+                if (got_term && rbuf[0]) {
+                    chan = "Term";
+                    snprintf(step_desc, sizeof(step_desc), "Read terminal (%zu chars)", strlen(rbuf));
+                    ok = true;
+                } else {
+                    RosieSceneGraph rsc = *scene;
+                    uint32_t on = a->host.ocr_scene ? a->host.ocr_scene(a->host_ctx, &rsc) : 0u;
+                    rosie_scene_format_compact(&rsc, rbuf, sizeof(rbuf));
+                    chan = (on > 0u) ? "OCR" : "A11y";
+                    snprintf(step_desc, sizeof(step_desc), "Read screen (%u OCR, %u total nodes)", on, rsc.n_nodes);
+                    ok = (rbuf[0] != '\0');
+                }
+                uint64_t rts = (uint64_t)rosie_time_monotonic_us();
+                pthread_mutex_lock(&a->mu);
+                a->snap.tool_hits++;
+                if (ok) {
+                    rosie_strlcpy(a->last_read_text, rbuf, sizeof(a->last_read_text));
+                    rosie_cu_mem_record_anchor(&a->mem, scene->win_id, scene->app_id,
+                                               node_hash_before, rbuf, NULL, rts);
+                    rosie_cu_mem_set_reg(&a->mem, "screen_read", rbuf, ROSIE_REG_NEEDED_NOW,
+                                         scene->win_id, (RosieCuRect){ 0, 0, 0, 0 }, rts);
+                    if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                    a->unchanged_streak = 0u;
+                } else {
+                    a->unchanged_streak++;
+                }
+                agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "ok" : "empty", ok);
+                agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
                 continue;
+            }
+
+            case ROSIE_AG_REMEMBER: {
+                chan = "Mem";
+                const char *k = act.arg1[0] ? act.arg1 : "note";
+                const char *v = act.arg2[0] ? act.arg2 : act.thought;
+                snprintf(step_desc, sizeof(step_desc), "Remember %.32s = %.64s", k, v);
+                pthread_mutex_lock(&a->mu);
+                ok = rosie_cu_mem_set_reg(&a->mem, k, v, ROSIE_REG_NEEDED_NOW, scene->win_id,
+                                          (RosieCuRect){ 0, 0, 0, 0 }, (uint64_t)rosie_time_monotonic_us());
+                a->snap.tool_hits++;
+                if (ok && a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "saved" : "full", ok);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                continue;
+            }
+
+            case ROSIE_AG_SCHEDULE: {
+                chan = "Sched";
+                const char *when = act.arg1[0] ? act.arg1 : "+5min";
+                const char *cmd = act.arg2[0] ? act.arg2 : "rosie notice 'Scheduled check' 'Reminder ready'";
+                char jid[32];
+                snprintf(jid, sizeof(jid), "ag-%u", cur_step);
+                snprintf(step_desc, sizeof(step_desc), "Schedule [%.24s] %.72s", when, cmd);
+                ok = a->host.schedule_task && a->host.schedule_task(a->host_ctx, jid, when, cmd);
+                pthread_mutex_lock(&a->mu);
+                a->snap.tool_hits++;
+                if (ok && a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "armed" : "err", ok);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                continue;
+            }
+
+            case ROSIE_AG_SCROLL_UNTIL: {
+                chan = "Tool";
+                RosieScrollUntilResult sres;
+                memset(&sres, 0, sizeof(sres));
+                int32_t dy = act.scroll_dy != 0 ? act.scroll_dy : 4;
+                if (a->host.scroll_until &&
+                    a->host.scroll_until(a->host_ctx, act.arg1, dy, 8u, &sres)) {
+                    ok = sres.found;
+                    snprintf(step_desc, sizeof(step_desc), "ScrollUntil \"%.50s\" (%u steps)",
+                             act.arg1, sres.steps_taken);
+                    if (sres.found) {
+                        pthread_mutex_lock(&a->mu);
+                        snprintf(a->last_read_text, sizeof(a->last_read_text),
+                                 "FOUND \"%s\" at (%d,%d %dx%d)", sres.matched_text,
+                                 sres.target_rect.x, sres.target_rect.y,
+                                 sres.target_rect.w, sres.target_rect.h);
+                        a->snap.tool_hits++;
+                        pthread_mutex_unlock(&a->mu);
+                        mutates_ui = true;
+                    }
+                } else {
+                    snprintf(step_desc, sizeof(step_desc), "ScrollUntil \"%.50s\" (unavail)", act.arg1);
+                }
+                break;
+            }
+
+            case ROSIE_AG_HOVER_PROBE: {
+                chan = "Tool";
+                int32_t hx = 0, hy = 0;
+                const char *comma = strchr(act.arg1, ',');
+                if (comma) {
+                    hx = (int32_t)strtol(act.arg1, NULL, 10);
+                    hy = (int32_t)strtol(comma + 1, NULL, 10);
+                }
+                RosieHoverProbeResult hres;
+                memset(&hres, 0, sizeof(hres));
+                if (a->host.hover_probe && hx > 0 && hy > 0 &&
+                    a->host.hover_probe(a->host_ctx, scene->app_id, hx, hy, &hres)) {
+                    ok = hres.found;
+                    snprintf(step_desc, sizeof(step_desc), "Hover (%d,%d) -> \"%.60s\"%s",
+                             hx, hy, hres.tooltip, hres.from_atlas_cache ? " [atlas]" : "");
+                    if (hres.found) {
+                        pthread_mutex_lock(&a->mu);
+                        snprintf(a->last_read_text, sizeof(a->last_read_text),
+                                 "TOOLTIP@(%d,%d): %s", hx, hy, hres.tooltip);
+                        rosie_cu_mem_set_reg(&a->mem, "last_tooltip", hres.tooltip,
+                                             ROSIE_REG_NEEDED_NOW, scene->win_id, hres.popup_rect,
+                                             (uint64_t)rosie_time_monotonic_us());
+                        a->snap.tool_hits++;
+                        pthread_mutex_unlock(&a->mu);
+                    }
+                } else {
+                    snprintf(step_desc, sizeof(step_desc), "HoverProbe (%d,%d)", hx, hy);
+                }
+                break;
             }
 
             case ROSIE_AG_WORKSPACE:
@@ -1156,23 +1519,45 @@ static void *agent_worker_main(void *arg) {
                 break;
         }
 
-        /* 5) Deterministic Perceptual Verification (did pixels actually change?) */
+        /* 5) Deterministic Perceptual Verification + Drop B `diff_after_action` + Bank-4 & UI-JIT */
         uint32_t post_changed = 1u;
+        RosieSceneGraph post_sc;
+        memset(&post_sc, 0, sizeof(post_sc));
+        char diff_summary[256] = "";
         if (mutates_ui) {
             agent_sleep(a, 240u);
+            if (a->host.diff_after_action) {
+                RosieDiffResult dres;
+                memset(&dres, 0, sizeof(dres));
+                char new_txt[160] = "";
+                if (a->host.diff_after_action(a->host_ctx, &dres, new_txt, sizeof(new_txt))) {
+                    post_changed = dres.changed ? (dres.dirty_tiles > 0u ? dres.dirty_tiles : 1u) : 0u;
+                    if (dres.changed) {
+                        snprintf(diff_summary, sizeof(diff_summary),
+                                 "bbox=(%d,%d %dx%d) tiles=%u%s%.120s",
+                                 dres.changed_bbox.x, dres.changed_bbox.y,
+                                 dres.changed_bbox.w, dres.changed_bbox.h,
+                                 dres.dirty_tiles, new_txt[0] ? " text=" : "", new_txt);
+                    }
+                }
+            }
             if (a->host.capture_scene) {
-                RosieSceneGraph post_sc;
-                memset(&post_sc, 0, sizeof(post_sc));
-                a->host.capture_scene(a->host_ctx, &post_sc, &post_changed);
+                uint32_t cap_chg = 0u;
+                a->host.capture_scene(a->host_ctx, &post_sc, &cap_chg);
+                if (!a->host.diff_after_action) post_changed = cap_chg;
+                else if (cap_chg > post_changed) post_changed = cap_chg;
             }
         }
+        uint64_t node_hash_after = post_sc.app_id[0] ? rosie_uijit_fingerprint_node(&post_sc) : node_hash_before;
+        uint64_t post_us = (uint64_t)rosie_time_monotonic_us();
 
         pthread_mutex_lock(&a->mu);
         char sig[128];
         snprintf(sig, sizeof(sig), "%d:%u:%.48s", (int)act.kind, act.a11y_id, act.arg1);
         rosie_strlcpy(a->last_act_sig, sig, sizeof(a->last_act_sig));
+        rosie_strlcpy(a->last_diff_text, diff_summary, sizeof(a->last_diff_text));
 
-        const char *outcome = ok ? "ok" : "failed";
+        const char *outcome = ok ? (from_uijit ? "jit" : "ok") : "failed";
         bool step_ok = ok;
         if (!ok) {
             a->unchanged_streak++;
@@ -1202,10 +1587,44 @@ static void *agent_worker_main(void *arg) {
                 if (strstr(low_next, "enter") || strstr(low_next, "return")) a->plan_idx++;
             }
         }
+
+        /* Bank-4 Causal Episode + O(1) Dead-End Table */
+        (void)rosie_cu_mem_record_episode(
+            &a->mem, a->plan_idx, node_hash_before, node_hash_after, step_desc,
+            act.kind == ROSIE_AG_KEY ? "Escape" : "Ctrl+Z",
+            step_ok ? ROSIE_EP_VERIFIED : ROSIE_EP_NOOP_FAILED, post_us
+        );
+
+        /* Drop C: Record UI-JIT transition + Tier-2 Anti-Unification / Single-Step Deopt Self-Heal */
+        RosieCuActionKind cu_k;
+        if (step_ok && a->workflow_key[0] && map_ag_to_cu_kind(act.kind, &cu_k)) {
+            const char *t_lbl = act.arg1;
+            RosieUiRole t_role = ROSIE_ROLE_UNKNOWN;
+            if (act.kind == ROSIE_AG_CLICK_A11Y && act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes) {
+                t_lbl = scene->nodes[act.a11y_id - 1u].label;
+                t_role = scene->nodes[act.a11y_id - 1u].role;
+            }
+            const char *payload = (act.kind == ROSIE_AG_TYPE) ? (act.arg2[0] ? act.arg2 : act.arg1) : act.arg1;
+            if (a->deopt_edge_id > 0u) {
+                (void)rosie_uijit_patch_edge(&a->uijit, a->deopt_edge_id, t_lbl, 0u, node_hash_after);
+                a->deopt_edge_id = 0u;
+            } else {
+                (void)rosie_uijit_observe_transition(
+                    &a->uijit, a->workflow_key, a->jit_step_ord,
+                    node_hash_before, node_hash_after, scene->app_id,
+                    cu_k, t_role, t_lbl, 0u, payload, 240u, true
+                );
+                if (act.kind == ROSIE_AG_TYPE && payload && *payload) {
+                    (void)rosie_uijit_anti_unify(&a->uijit, a->workflow_key, a->jit_step_ord, payload);
+                }
+            }
+            a->jit_step_ord++;
+        }
+
         a->last_act_ok = step_ok;
-        rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
+        rosie_strlcpy(a->snap.channel, from_uijit ? "JIT" : chan, sizeof(a->snap.channel));
         rosie_strlcpy(a->snap.status_line, act.thought[0] ? act.thought : step_desc, sizeof(a->snap.status_line));
-        agent_push_trail_locked(a, cur_step, chan, step_desc, outcome, step_ok);
+        agent_push_trail_locked(a, cur_step, from_uijit ? "JIT" : chan, step_desc, outcome, step_ok);
         agent_emit_snapshot_locked(a);
         pthread_mutex_unlock(&a->mu);
     }
@@ -1223,6 +1642,13 @@ RosieAgent *rosie_agent_new(const RosieAgentHost *host, void *host_ctx) {
     a->host = *host;
     a->host_ctx = host_ctx;
     rosie_cu_mem_init(&a->mem);
+    rosie_cu_exec_init(&a->exec, host->input);
+    rosie_aapt_init(&a->aapt);
+    rosie_uijit_init(&a->uijit);
+    if (host->uijit_path && host->uijit_path[0]) {
+        rosie_strlcpy(a->uijit_path, host->uijit_path, sizeof(a->uijit_path));
+        (void)rosie_uijit_load(&a->uijit, a->uijit_path);
+    }
     pthread_mutex_init(&a->mu, NULL);
     pthread_cond_init(&a->cv, NULL);
     a->snap.state = ROSIE_AGENT_IDLE;
@@ -1275,13 +1701,20 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->steer_notes[0] = '\0';
     a->recovery_hint[0] = '\0';
     a->last_shell_out[0] = '\0';
+    a->last_read_text[0] = '\0';
+    a->last_diff_text[0] = '\0';
     a->last_act_sig[0] = '\0';
     a->last_act_ok = false;
     a->unchanged_streak = 0u;
     a->n_banned_sigs = 0u;
     a->n_plan_steps = 0u;
     a->plan_idx = 0u;
+    a->jit_step_ord = 0u;
+    a->deopt_edge_id = 0u;
+    derive_workflow_key_and_slots(goal, a->workflow_key, sizeof(a->workflow_key),
+                                  a->jit_slots, &a->n_jit_slots);
     atomic_store(&a->stop_req, false);
+    rosie_cu_exec_clear_kill(&a->exec);
     rosie_cu_mem_init(&a->mem);
     rosie_cu_mem_set_reg(&a->mem, "goal", goal, ROSIE_REG_NEEDED_NOW, 0u,
                          (RosieCuRect){ 0, 0, 0, 0 }, (uint64_t)rosie_time_monotonic_us());
@@ -1300,6 +1733,7 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
 void rosie_agent_stop(RosieAgent *a) {
     if (!a) return;
     atomic_store(&a->stop_req, true);
+    rosie_cu_exec_kill(&a->exec);
     if (a->host.input && a->host.input->release_all) {
         a->host.input->release_all();
     }
@@ -1392,4 +1826,17 @@ RosieAgentState rosie_agent_get_state(RosieAgent *a) {
     RosieAgentState st = a->snap.state;
     pthread_mutex_unlock(&a->mu);
     return st;
+}
+
+const RosieUiJitGraph *rosie_agent_get_uijit(const RosieAgent *a) {
+    return a ? &a->uijit : NULL;
+}
+
+bool rosie_agent_add_aapt_rules(RosieAgent *a, const char *spec_text) {
+    if (!a || !spec_text || !*spec_text) return false;
+    pthread_mutex_lock(&a->mu);
+    uint32_t added = rosie_aapt_compile_text(&a->aapt, spec_text,
+                                             (uint64_t)rosie_time_monotonic_us(), 300000u);
+    pthread_mutex_unlock(&a->mu);
+    return added > 0u;
 }
