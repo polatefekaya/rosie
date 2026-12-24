@@ -107,6 +107,9 @@ struct RosieAgent {
     char               last_diff_text[256];
     uint32_t           unchanged_streak;
     uint32_t           backstep_count;
+    char               last_typed_text[256];
+    uint32_t           last_typed_step;
+    uint64_t           last_typed_win;
     char               last_act_sig[128];
     bool               last_act_ok;
     char               banned_sigs[8][96];
@@ -449,14 +452,18 @@ bool rosie_agent_parse_action(const char *raw, RosieAgentAction *out) {
             } else if (out->kind == ROSIE_AG_SCROLL_UNTIL) {
                 out->scroll_dy = (strstr(out->arg2, "up") || strstr(out->arg2, "UP")) ? -4 : 4;
             } else if (out->kind == ROSIE_AG_WATCH) {
-                int32_t sec = 4;
-                if (extract_json_int(brace, "seconds", &sec) || extract_json_int(brace, "id", &sec)) {
-                    if (sec < 1) sec = 2;
-                    if (sec > 30) sec = 30;
+                int32_t sec = 8;
+                int32_t parsed = 0;
+                if (extract_json_int(brace, "seconds", &parsed) && parsed > 0) {
+                    sec = parsed;
+                } else if (extract_json_int(brace, "id", &parsed) && parsed > 0) {
+                    sec = parsed;
                 } else if (isdigit((unsigned char)out->arg1[0])) {
                     int s1 = atoi(out->arg1);
-                    if (s1 >= 1 && s1 <= 30) sec = s1;
+                    if (s1 > 0) sec = s1;
                 }
+                if (sec < 3) sec = 3;
+                if (sec > 60) sec = 60;
                 out->watch_secs = (uint32_t)sec;
             } else if (out->kind == ROSIE_AG_CLICK_A11Y && out->a11y_id == 0u && out->arg1[0]) {
                 /* If model wrote CLICK "visual text" instead of numeric id, route cleanly to FIND_CLICK! */
@@ -930,7 +937,7 @@ static void *agent_worker_main(void *arg) {
             char prompt_buf[4096];
             build_step_prompt(a, win_list, clip_buf, scene, prompt_buf, sizeof(prompt_buf));
             rosie_strlcpy(a->snap.channel, "Gemma 4", sizeof(a->snap.channel));
-            snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Thinking (step %u/%u)...", cur_step, a->snap.max_steps);
+            rosie_strlcpy(a->snap.status_line, "Thinking", sizeof(a->snap.status_line));
             agent_emit_snapshot_locked(a);
             pthread_mutex_unlock(&a->mu);
 
@@ -1123,6 +1130,7 @@ static void *agent_worker_main(void *arg) {
                 if (a->backstep_count <= 2u) {
                     if (a->plan_idx >= 2u) a->plan_idx -= 2u;
                     else a->plan_idx = 0u;
+                    a->last_typed_text[0] = '\0';
                     snprintf(a->recovery_hint, sizeof(a->recovery_hint),
                              "BACKSTEP #%u (%.60s): previous attempt (%.40s) missed! Use a more specific target "
                              "(e.g. specify 'text input box' instead of a button icon) or a different channel.",
@@ -1257,11 +1265,10 @@ static void *agent_worker_main(void *arg) {
                 /* Drop A: Real 32-frame Cycle-Filtered Watcher + Sleep Inhibit + WeaveMem Delta! */
                 chan = "Watch";
                 uint32_t secs = act.watch_secs > 0u ? act.watch_secs : 8u;
-                const char *why = act.arg1[0] ? act.arg1 : "Watching until output settles...";
                 pthread_mutex_lock(&a->mu);
                 a->snap.state = ROSIE_AGENT_WATCHING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
-                snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Watching (<=%us): %.120s", secs, why);
+                rosie_strlcpy(a->snap.status_line, "Waiting for updates", sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
 
@@ -1269,9 +1276,8 @@ static void *agent_worker_main(void *arg) {
                 char delta_txt[512] = "";
                 RosieWatchCalmResult wres;
                 memset(&wres, 0, sizeof(wres));
-                bool used_calm = false;
                 if (a->host.watch_until_calm) {
-                    used_calm = a->host.watch_until_calm(a->host_ctx, secs, &wres, delta_txt, sizeof(delta_txt));
+                    (void)a->host.watch_until_calm(a->host_ctx, secs, &wres, delta_txt, sizeof(delta_txt));
                 } else {
                     uint32_t total_delta = 0u;
                     for (uint32_t s = 0; s < secs && !atomic_load(&a->stop_req); s++) {
@@ -1291,14 +1297,10 @@ static void *agent_worker_main(void *arg) {
                 if (a->host.inhibit_sleep) a->host.inhibit_sleep(a->host_ctx, false, NULL);
 
                 uint64_t wts = (uint64_t)rosie_time_monotonic_us();
-                if (used_calm) {
-                    snprintf(step_desc, sizeof(step_desc),
-                             "Watched %.1fs (%u events, %u cyclic muted)",
-                             (double)wres.elapsed_ms / 1000.0,
-                             wres.semantic_events, wres.cyclic_ignored);
+                if (wres.settled) {
+                    rosie_strlcpy(step_desc, "Output settled", sizeof(step_desc));
                 } else {
-                    snprintf(step_desc, sizeof(step_desc),
-                             "Watched %us (%u delta)", secs, wres.semantic_events);
+                    rosie_strlcpy(step_desc, "Still updating", sizeof(step_desc));
                 }
 
                 pthread_mutex_lock(&a->mu);
@@ -1311,9 +1313,16 @@ static void *agent_worker_main(void *arg) {
                     rosie_strlcpy(a->snap.last_notice, delta_txt, sizeof(a->snap.last_notice));
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc,
-                                        wres.settled ? "settled" : "timeout", true);
+                                        wres.settled ? "settled" : "busy", true);
+                if (!wres.settled) {
+                    rosie_strlcpy(
+                        a->recovery_hint,
+                        "The screen is still updating. Your previous text/action was ALREADY sent — do NOT repeat TYPE! Call WATCH again to keep waiting, READ_SCREEN to inspect output, or DONE if finished.",
+                        sizeof(a->recovery_hint)
+                    );
+                }
                 a->unchanged_streak = 0u;
-                if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                if (wres.settled && a->plan_idx < a->n_plan_steps) a->plan_idx++;
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
 
@@ -1543,7 +1552,26 @@ static void *agent_worker_main(void *arg) {
                 if (act.arg2[0] && act.arg1[0] && isdigit((unsigned char)act.arg1[0]) && atoi(act.arg1) > 0) {
                     txt = act.arg2;
                 }
-                snprintf(step_desc, sizeof(step_desc), "Type \"%.74s\"%s", txt, act.submit ? " + Enter" : "");
+                /* Non-idempotent duplicate TYPE guard: prevent re-sending the exact same prompt
+                 * into the same window while waiting for a slow CLI/page response!
+                 */
+                if (txt[0] && a->last_typed_text[0] &&
+                    strcmp(txt, a->last_typed_text) == 0 &&
+                    a->last_typed_win == scene->win_id &&
+                    cur_step > a->last_typed_step && (cur_step - a->last_typed_step) <= 4u) {
+                    pthread_mutex_lock(&a->mu);
+                    rosie_strlcpy(
+                        a->recovery_hint,
+                        "That exact text was ALREADY typed and submitted into this window! Do NOT call TYPE again — call WATCH to wait longer, READ_SCREEN to read the reply, or DONE if finished.",
+                        sizeof(a->recovery_hint)
+                    );
+                    agent_push_trail_locked(a, cur_step, "Guard", "Already sent", "skipped", true);
+                    rosie_strlcpy(a->snap.status_line, "Waiting for response", sizeof(a->snap.status_line));
+                    agent_emit_snapshot_locked(a);
+                    pthread_mutex_unlock(&a->mu);
+                    continue;
+                }
+                snprintf(step_desc, sizeof(step_desc), "Typing %.80s", txt);
                 if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
                     const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
                     a->host.input->click(n->rect.x + n->rect.w / 2, n->rect.y + n->rect.h / 2, 1, false);
@@ -1554,7 +1582,12 @@ static void *agent_worker_main(void *arg) {
                     agent_sleep(a, 60u);
                     a->host.input->key_combo("Return");
                 }
-                if (ok) mutates_ui = true;
+                if (ok) {
+                    rosie_strlcpy(a->last_typed_text, txt, sizeof(a->last_typed_text));
+                    a->last_typed_step = cur_step;
+                    a->last_typed_win  = scene->win_id;
+                    mutates_ui = true;
+                }
                 break;
             }
 
@@ -1764,6 +1797,9 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->last_diff_text[0] = '\0';
     a->last_act_sig[0] = '\0';
     a->last_act_ok = false;
+    a->last_typed_text[0] = '\0';
+    a->last_typed_step = 0u;
+    a->last_typed_win  = 0u;
     a->unchanged_streak = 0u;
     a->backstep_count = 0u;
     a->n_banned_sigs = 0u;

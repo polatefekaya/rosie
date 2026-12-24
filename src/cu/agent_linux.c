@@ -69,6 +69,7 @@ struct RosieLinuxAgent {
     /* Drop A/C: Sleep-inhibit cookie + persistent UI-JIT path */
     uint32_t                    sleep_cookie;
     char                        uijit_path[512];
+    atomic_bool                 stop_watch;
 
     uint32_t                    last_notif_id;
     pthread_mutex_t             cfg_mu;
@@ -830,7 +831,7 @@ static void ensure_ocr_init(RosieLinuxAgent *la) {
 static bool tb_host_capture(void *ctx, const uint8_t **rgba_out, int32_t *w_out, int32_t *h_out,
                             int32_t *stride_out, uint64_t *ts_us_out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    if (!la) return false;
+    if (!la || atomic_load(&la->stop_watch)) return false;
     uint8_t *rgb = NULL;
     int32_t w = 0, h = 0;
     if (!capture_rgb_via_grim(&rgb, &w, &h)) return false;
@@ -893,8 +894,14 @@ static bool tb_host_a11y_roi(void *ctx, RosieCuRect roi, RosieSceneGraph *scene_
 }
 
 static void tb_host_sleep(void *ctx, uint32_t ms) {
-    (void)ctx;
-    rosie_sleep_ms((int)ms);
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    uint32_t left = ms;
+    while (left > 0u) {
+        if (la && atomic_load(&la->stop_watch)) break;
+        uint32_t step = left > 50u ? 50u : left;
+        rosie_sleep_ms((int)step);
+        left -= step;
+    }
 }
 
 static const RosieCuToolHost k_agent_tb_host = {
@@ -999,14 +1006,29 @@ static bool lx_watch_until_calm(void *ctx, uint32_t max_secs, RosieWatchCalmResu
     if (delta_summary_out && delta_cap > 0) delta_summary_out[0] = '\0';
     ensure_toolbelt_init(la);
 
-    uint32_t poll_ms = 350u;
+    uint32_t poll_ms = 400u;
     uint32_t max_frames = (max_secs * 1000u) / poll_ms;
-    if (max_frames < 4u) max_frames = 4u;
-    if (max_frames > 90u) max_frames = 90u;
+    if (max_frames < 5u) max_frames = 5u;
+    if (max_frames > 150u) max_frames = 150u;
+
+    /* Exclude Rosie's own floating HUD band from WATCH so her breathing Wild Rose mascot
+     * never creates false dirty tiles!
+     */
+    int32_t fw = la->last_w > 0 ? la->last_w : 2560;
+    int32_t fh = la->last_h > 0 ? la->last_h : 1440;
+    pthread_mutex_lock(&la->cfg_mu);
+    RosieCuRect self_hud = compute_self_hud_rect(fw, fh, &la->cfg);
+    pthread_mutex_unlock(&la->cfg_mu);
+    RosieCuRect watch_roi = { 0, 0, fw, fh };
+    if (self_hud.h > 0 && self_hud.y > fh / 2) {
+        watch_roi.h = self_hud.y;
+    } else if (self_hud.h > 0 && self_hud.y == 0) {
+        watch_roi.y = self_hud.h;
+        watch_roi.h = fh - self_hud.h;
+    }
 
     /* Run real 32-frame Cycle-Filtered Watcher (ignores blinking cursors & spinning loaders!) */
-    RosieCuRect full = { 0, 0, 0, 0 };
-    *res_out = rosie_cu_tool_watch_until_calm(&la->toolbelt, full, 3u, max_frames, poll_ms);
+    *res_out = rosie_cu_tool_watch_until_calm(&la->toolbelt, watch_roi, 3u, max_frames, poll_ms);
 
     /* Extract concise settled text summary (terminal -> fallback OCR) for WeaveMem & OS notification */
     if (delta_summary_out && delta_cap > 0) {
@@ -1281,13 +1303,16 @@ bool rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal) {
     int max_s = la->cfg.agent_max_steps;
     pthread_mutex_unlock(&la->cfg_mu);
     if (!enabled) return false;
+    atomic_store(&la->stop_watch, false);
     uint32_t cap = (max_s <= 0) ? ROSIE_AGENT_MAX_STEPS
                  : ((max_s >= 4 && max_s <= ROSIE_AGENT_MAX_STEPS) ? (uint32_t)max_s : 20u);
     return rosie_agent_start(la->agent, goal, cap);
 }
 
 void rosie_linux_agent_stop(RosieLinuxAgent *la) {
-    if (la && la->agent) rosie_agent_stop(la->agent);
+    if (!la) return;
+    atomic_store(&la->stop_watch, true);
+    if (la->agent) rosie_agent_stop(la->agent);
 }
 
 void rosie_linux_agent_pause(RosieLinuxAgent *la) {

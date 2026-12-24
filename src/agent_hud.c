@@ -1,13 +1,28 @@
-/* Unified Rosie Live Agent HUD Implementation (`src/agent_hud.c`). */
+/* Unified Rosie Live Agent HUD — Pill-Less Wild Rose Mascot + Optical Blur Step Stream.
+ *
+ * Visual language (matches Rosie's main pill-less Wild Rose HUD & Quick Settings 1:1):
+ *  - ZERO pill box during live execution (`AGENT_UI_FOLLOW`): the animated 144 Hz Wild Rose
+ *    mascot floats freely over the subtle 3-color Vulkan ambient bezel glow and morphs
+ *    continuously across every agent state (spinning bloom while working, gentle breathing
+ *    while watching, attentive gold bloom when asking/confirming, pause bars, sage checkmark).
+ *  - Clean, simple, human-readable steps floating above the mascot with soft optical
+ *    depth-of-field blur (`vox_dock_draw_text_dof`) as completed steps recede upward —
+ *    zero coded brackets, hashes, arrows, dots, or special symbols.
+ *  - Minimal frosted interactive bar appears ONLY when user clicks/types (`CONFIRM`/`HUB`/`INPUT`).
+ */
 #include "agent_hud.h"
 
 #include "core/rosie_base.h"
 #include "core/rosie_dock.h"
+#include "core/rosie_mascot.h"
+#include "core/rosie_physics.h"
 #include "core/rosie_synth.h"
+#include "mascot_render.h"
 #include "render.h"
 #include "ui_pill.h"
 
 #include <cairo.h>
+#include <ctype.h>
 #include <gtk4-layer-shell.h>
 #include <math.h>
 #include <pango/pangocairo.h>
@@ -15,14 +30,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define AGENT_PILL_FOLLOW_W 340.0
-#define AGENT_PILL_INPUT_W  560.0
+#define AGENT_PILL_INPUT_W  520.0
 
 typedef enum {
     AGENT_UI_HIDDEN = 0,
-    AGENT_UI_FOLLOW,   /* click-through live step tracker while RUNNING / WATCHING / DONE */
-    AGENT_UI_CONFIRM,  /* Tier-2 Confirm Dock Rail: [Approve] [Deny] [Stop] */
-    AGENT_UI_HUB,      /* Control Dock Rail: [Steer] [Pause/Resume] [Stop] */
+    AGENT_UI_FOLLOW,   /* pill-less click-through Wild Rose mascot + blurred human step stream */
+    AGENT_UI_CONFIRM,  /* Tier-2 Confirm controls: Approve / Deny / Stop */
+    AGENT_UI_HUB,      /* Control strip: Steer / Pause / Stop */
     AGENT_UI_INPUT     /* Inline text entry for ASK reply, Steer, or Launch goal */
 } AgentUiMode;
 
@@ -46,6 +60,12 @@ struct VoxAgentHud {
     RosieDockState     dock;
     RosieDockLayout    last_layout;
 
+    /* Living 144 Hz Wild Rose Mascot rig & step-glide spring */
+    RosieMascotEngine  mascot;
+    RosieMascotPose    mascot_pose;
+    RosieSpring        step_slide;
+    uint32_t           prev_trail_count;
+
     GtkWidget         *win;
     GtkWidget         *overlay;
     GtkWidget         *bg_area;
@@ -56,7 +76,7 @@ struct VoxAgentHud {
     GtkCssProvider    *css_provider;
 
     AgentUiMode        ui_mode;
-    bool               input_is_launch; /* true when idle launcher; false when reply/steer */
+    bool               input_is_launch;
     bool               visible;
     bool               want_kbd;
     int                last_pill_w;
@@ -75,9 +95,103 @@ static bool state_is_active(RosieAgentState st) {
            st == ROSIE_AGENT_ASKING;
 }
 
+static bool mode_is_interactive(AgentUiMode m) {
+    return m == AGENT_UI_CONFIRM || m == AGENT_UI_HUB || m == AGENT_UI_INPUT;
+}
+
 static void hud_play_sfx(const VoxAgentHud *h, RosieSfxKind kind) {
     if (h && h->cfg && h->cfg->audio_sound_effects) {
         rosie_synth_play(kind, h->cfg->audio_sound_volume);
+    }
+}
+
+/* Strip coded symbols, brackets, hashes, underscores, and technical suffixes so every line
+ * displayed on the Agent HUD reads like calm, plain human language.
+ */
+static void clean_human_text(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw || !*raw) return;
+
+    /* Skip common technical prefixes like "Starting: " or "Backstep: " cleanly */
+    const char *p = raw;
+    if (g_ascii_strncasecmp(p, "Starting: ", 10) == 0) p += 10;
+    else if (g_ascii_strncasecmp(p, "Backstep: ", 10) == 0) p += 10;
+
+    size_t w = 0;
+    bool prev_space = true;
+    int paren_depth = 0;
+    int bracket_depth = 0;
+
+    while (*p && w + 1 < cap && w < 68) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '[') { bracket_depth++; p++; continue; }
+        if (c == ']') { if (bracket_depth > 0) bracket_depth--; p++; continue; }
+        if (c == '(') { paren_depth++; p++; continue; }
+        if (c == ')') { if (paren_depth > 0) paren_depth--; p++; continue; }
+        if (bracket_depth > 0 || paren_depth > 0) { p++; continue; }
+
+        /* Skip multi-byte decorative symbols (middle dots, checkmarks, warning glyphs, arrows) */
+        if (c >= 0xE2 && c <= 0xEF) {
+            const char *next = g_utf8_find_next_char(p, NULL);
+            p = next ? next : (p + 1);
+            if (!prev_space && w + 1 < cap) { out[w++] = ' '; prev_space = true; }
+            continue;
+        }
+        if (c == 0xC2 && (unsigned char)p[1] == 0xB7) { /* UTF-8 '·' */
+            p += 2;
+            if (!prev_space && w + 1 < cap) { out[w++] = ' '; prev_space = true; }
+            continue;
+        }
+
+        /* Replace coded punctuation with spaces; keep letters, digits, basic prose punctuation */
+        if (c == '_' || c == '|' || c == '#' || c == '"' || c == '\'' ||
+            c == '<' || c == '>' || c == '{' || c == '}' || c == '~' ||
+            c == '`' || c == '\\' || c == '*' || c == '=' || c == '+') {
+            p++;
+            if (!prev_space && w + 1 < cap) { out[w++] = ' '; prev_space = true; }
+            continue;
+        }
+        if (c == ':' && p[1] == ' ') {
+            p += 2;
+            if (!prev_space && w + 1 < cap) { out[w++] = ' '; prev_space = true; }
+            continue;
+        }
+        if (c == '-' && p[1] == '>') {
+            p += 2;
+            if (!prev_space && w + 1 < cap) { out[w++] = ' '; prev_space = true; }
+            continue;
+        }
+        if (isspace(c)) {
+            p++;
+            if (!prev_space && w + 1 < cap) { out[w++] = ' '; prev_space = true; }
+            continue;
+        }
+
+        /* Copy valid UTF-8 character verbatim (preserves Turkish/Unicode letters!) */
+        if (c >= 0x80) {
+            const char *next = g_utf8_find_next_char(p, NULL);
+            size_t clen = next ? (size_t)(next - p) : 1u;
+            if (w + clen < cap) {
+                memcpy(out + w, p, clen);
+                w += clen;
+                prev_space = false;
+            }
+            p += clen;
+        } else {
+            out[w++] = (char)c;
+            prev_space = false;
+            p++;
+        }
+    }
+
+    while (w > 0 && (out[w - 1] == ' ' || out[w - 1] == '.' || out[w - 1] == ':' || out[w - 1] == '-')) {
+        w--;
+    }
+    out[w] = '\0';
+
+    if (out[0] >= 'a' && out[0] <= 'z') {
+        out[0] = (char)(out[0] - 'a' + 'A');
     }
 }
 
@@ -102,16 +216,14 @@ static double hud_target_pill_width(VoxAgentHud *h) {
     const char *labels[4];
     int n = hud_rail_items(h, labels);
     if (n > 0) {
-        return vox_dock_measure_ideal_width(h->dock_r, labels, n, 380.0, 620.0);
+        return vox_dock_measure_ideal_width(h->dock_r, labels, n, 340.0, 560.0);
     }
-    return AGENT_PILL_FOLLOW_W;
+    return 180.0;
 }
 
 static void hud_sync_input_mode(VoxAgentHud *h) {
     if (!h || !h->win) return;
-    bool interactive = (h->ui_mode == AGENT_UI_CONFIRM ||
-                        h->ui_mode == AGENT_UI_HUB ||
-                        h->ui_mode == AGENT_UI_INPUT);
+    bool interactive = mode_is_interactive(h->ui_mode);
     if (interactive != h->want_kbd) {
         h->want_kbd = interactive;
         gtk_layer_set_keyboard_mode(
@@ -132,17 +244,19 @@ static void hud_sync_input_mode(VoxAgentHud *h) {
         }
     }
 
+    /* Pill-less by default during live agent execution: show pill_box ONLY when interactive! */
     bool text_mode = (h->ui_mode == AGENT_UI_INPUT);
-    gtk_widget_set_visible(h->pill_area,   !text_mode);
-    gtk_widget_set_visible(h->input_entry,  text_mode);
+    gtk_widget_set_visible(h->pill_box,    interactive);
+    gtk_widget_set_visible(h->pill_area,   interactive && !text_mode);
+    gtk_widget_set_visible(h->input_entry, text_mode);
     if (text_mode) {
         gtk_editable_set_text(GTK_EDITABLE(h->input_entry), "");
         if (h->input_is_launch) {
-            gtk_entry_set_placeholder_text(GTK_ENTRY(h->input_entry), "Tell Rosie what to do on desktop...");
+            gtk_entry_set_placeholder_text(GTK_ENTRY(h->input_entry), "Tell Rosie what to do");
         } else if (h->snap.state == ROSIE_AGENT_ASKING) {
-            gtk_entry_set_placeholder_text(GTK_ENTRY(h->input_entry), "Reply (or speak via RCtrl+RAlt / Hey Rosie)...");
+            gtk_entry_set_placeholder_text(GTK_ENTRY(h->input_entry), "Speak or type your reply");
         } else {
-            gtk_entry_set_placeholder_text(GTK_ENTRY(h->input_entry), "Steer live agent (e.g. pick the third one)...");
+            gtk_entry_set_placeholder_text(GTK_ENTRY(h->input_entry), "Guide Rosie");
         }
         gtk_widget_grab_focus(h->input_entry);
     }
@@ -175,6 +289,7 @@ static void hud_show(VoxAgentHud *h) {
         h->last_pill_w = -1;
         h->last_edge_margin = -999;
         h->visible = true;
+        rosie_mascot_trigger_wake(&h->mascot);
         gtk_widget_set_visible(h->win, TRUE);
         gtk_window_present(GTK_WINDOW(h->win));
     } else {
@@ -236,7 +351,7 @@ static void hud_activate_rail_item(VoxAgentHud *h, int idx) {
     }
 }
 
-/* ---------- 144 Hz Vulkan GPU Glow + Floating Live Step Trail ---------- */
+/* ---------- 144 Hz Vulkan GPU Glow + Pill-Less Wild Rose Mascot + Blurred Step Stream ---------- */
 
 static void agent_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     AgentGlowCanvas *self = (AgentGlowCanvas *)widget;
@@ -250,105 +365,147 @@ static void agent_glow_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     double ep = CLAMP(h->dock.enter_spring.value, 0.0, 1.0);
     if (ep < 0.01) return;
 
-    double pw = fmax(AGENT_PILL_FOLLOW_W, h->dock.pill_w_spring.value);
-    double ph = VOX_DOCK_PILL_H;
-    double pill_cx = (double)sw * 0.5;
+    bool interactive = mode_is_interactive(h->ui_mode);
     bool above = vox_dock_places_above(h->cfg ? h->cfg->position : VOX_POS_BOTTOM_CENTER);
+    double dir = above ? -1.0 : 1.0;
     double margin = h->cfg ? (double)h->cfg->edge_margin_px : 18.0;
     double slide = (1.0 - ep) * 20.0;
-    double pill_cy = above ? ((double)sh - margin - ph * 0.5 + slide)
-                           : (margin + ph * 0.5 - slide);
 
-    double pulse = 0.0;
-    if (h->snap.state == ROSIE_AGENT_RUNNING || h->snap.state == ROSIE_AGENT_WATCHING) {
-        pulse = 0.28 + 0.16 * (0.5 + 0.5 * sin(h->dock.anim_time * 3.8));
+    double cx = (double)sw * 0.5;
+    double anchor_cy = above ? ((double)sh - margin - 28.0 + slide)
+                             : (margin + 28.0 - slide);
+    double glow_w = interactive ? fmax(260.0, h->dock.pill_w_spring.value) : 220.0;
+
+    double pulse = 0.22;
+    if (h->snap.state == ROSIE_AGENT_RUNNING) {
+        pulse = 0.34 + 0.16 * (0.5 + 0.5 * sin(h->dock.anim_time * 3.8));
+    } else if (h->snap.state == ROSIE_AGENT_WATCHING) {
+        pulse = 0.24 + 0.10 * (0.5 + 0.5 * sin(h->dock.anim_time * 2.1));
     } else if (h->snap.state == ROSIE_AGENT_CONFIRMING || h->snap.state == ROSIE_AGENT_ASKING) {
-        pulse = 0.42 + 0.18 * (0.5 + 0.5 * sin(h->dock.anim_time * 5.2));
-    } else {
-        pulse = 0.18;
+        pulse = 0.42 + 0.16 * (0.5 + 0.5 * sin(h->dock.anim_time * 4.4));
     }
 
     vox_dock_snapshot_glow(
-        h->dock_r, snap, sw, sh, pill_cx, pill_cy, pw, ph,
+        h->dock_r, snap, sw, sh, cx, anchor_cy, glow_w, 46.0,
         h->cfg, &h->theme, NULL, ep, pulse, h->dock.anim_time
     );
 
-    /* Draw floating live mission banner & step trail in open space above/below the pill! */
     graphene_rect_t bounds = GRAPHENE_RECT_INIT(0.0f, 0.0f, (float)sw, (float)sh);
     cairo_t *cr = gtk_snapshot_append_cairo(snap, &bounds);
     if (!cr) return;
 
-    double dir = above ? -1.0 : 1.0;
-    double main_y = pill_cy + dir * 56.0;
-    double sub_y  = pill_cy + dir * 88.0;
-    double tr1_y  = pill_cy + dir * 116.0;
-    double tr2_y  = pill_cy + dir * 138.0;
-
     VoxRgb cols[3];
     vox_render_resolve_palette(h->cfg, &h->theme, cols);
 
-    /* Readability mist behind floating text (identical to Quick Settings!) */
-    vox_dock_paint_soft_mist(h->dock_r, cr, pill_cx, (main_y + sub_y) * 0.5, 420.0, 74.0, 0.62 * ep);
+    /* Resolve Wild Rose mascot ink accent (matches main pill-less HUD in src/hud.c!) */
+    VoxMascotColorMode cm = h->cfg ? h->cfg->debug_mascot_color : VOX_MASCOT_COLOR_THEME;
+    bool use_accent = (cm != VOX_MASCOT_COLOR_INK);
+    VoxRgb theme_acc = cols[0];
+    double lum = 0.2126 * theme_acc.r + 0.7152 * theme_acc.g + 0.0722 * theme_acc.b;
+    if (lum < 0.36) {
+        double lift = (0.36 - lum) * 0.45;
+        theme_acc.r = CLAMP(theme_acc.r + (1.0 - theme_acc.r) * lift, 0.0, 1.0);
+        theme_acc.g = CLAMP(theme_acc.g + (1.0 - theme_acc.g) * lift, 0.0, 1.0);
+        theme_acc.b = CLAMP(theme_acc.b + (1.0 - theme_acc.b) * lift, 0.0, 1.0);
+    }
+    const VoxRgb *acc_ptr = (cm == VOX_MASCOT_COLOR_THEME) ? &theme_acc : NULL;
+
+    /* Position the living Wild Rose mascot:
+     *  - Follow mode (pill-less): floats right at the bezel edge (`anchor_cy`)!
+     *  - Interactive mode (Confirm / Hub / Input): floats gracefully above the compact control strip.
+     */
+    double mascot_cy = interactive ? (anchor_cy + dir * 64.0) : anchor_cy;
+    double mascot_r  = (interactive ? 22.0 : 27.0) * (0.76 + 0.24 * ep);
+
+    /* Subtle dark contrast halo + living Wild Rose Mascot */
+    vox_dock_paint_soft_mist(h->dock_r, cr, cx, mascot_cy, 120.0, 44.0, 0.42 * ep);
+    vox_render_mascot_rose(cr, cx, mascot_cy, mascot_r, &h->mascot_pose, acc_ptr, use_accent);
+
+    /* Floating clean human steps with smooth upward optical depth-of-field blur! */
+    double slide_t = CLAMP(h->step_slide.value, 0.0, 1.0);
+    bool moving = fabs(h->step_slide.velocity) > 0.02 || fabs(1.0 - slide_t) > 0.004;
+    double lift_px = (1.0 - slide_t) * 14.0;
+
+    double cur_y  = mascot_cy + dir * (50.0 - lift_px * 0.5);
+    double prev1_y = cur_y + dir * (28.0 + lift_px * 0.5);
+    double prev2_y = prev1_y + dir * 24.0;
+
+    /* Soft atmospheric readability mist behind floating text (ZERO boxes or borders!) */
+    vox_dock_paint_soft_mist(h->dock_r, cr, cx, cur_y + dir * 18.0, 360.0, 66.0, 0.58 * ep);
 
     if (h->ui_mode == AGENT_UI_INPUT && h->input_is_launch) {
-        vox_dock_draw_text_smooth(
-            h->dock_r, cr, "Rosie Hybrid Agent", pill_cx, main_y, 0,
-            13, PANGO_WEIGHT_SEMIBOLD, 1.0, cols[2].r, cols[2].g, cols[2].b, 0.96 * ep, true, false
+        vox_dock_draw_text_dof(
+            h->dock_r, cr, "What should Rosie do", cx, cur_y, 0,
+            13, PANGO_WEIGHT_SEMIBOLD, 1.0, 0.0, 0.98, 0.99, 1.0, 0.96 * ep, true, false
         );
-        vox_dock_draw_text_smooth(
-            h->dock_r, cr, "Or say 'Hey Rosie, agent ...' anytime  ·  Esc to close", pill_cx, sub_y, 0,
-            10, PANGO_WEIGHT_NORMAL, 1.0, 0.86, 0.88, 0.92, 0.72 * ep, true, false
+        vox_dock_draw_text_dof(
+            h->dock_r, cr, "Or say Hey Rosie anytime", cx, prev1_y, 0,
+            10, PANGO_WEIGHT_NORMAL, 0.96, 0.28, 0.86, 0.89, 0.94, 0.56 * ep, true, false
         );
     } else if (h->snap.goal[0]) {
-        /* Main live line: Question / Confirm prompt / Current Action */
-        const char *primary = h->snap.prompt_text[0] ? h->snap.prompt_text : h->snap.status_line;
-        double pr = 0.98, pg = 0.98, pb = 1.0;
-        if (h->snap.state == ROSIE_AGENT_CONFIRMING) { pr = 1.0; pg = 0.86; pb = 0.48; }
-        else if (h->snap.state == ROSIE_AGENT_DONE)  { pr = 0.58; pg = 0.96; pb = 0.72; }
-        else if (h->snap.state == ROSIE_AGENT_FAILED){ pr = 1.0; pg = 0.52; pb = 0.56; }
-
-        vox_dock_draw_text_smooth(
-            h->dock_r, cr, primary, pill_cx, main_y, 0,
-            13, PANGO_WEIGHT_SEMIBOLD, 1.0, pr, pg, pb, 0.98 * ep, true, false
-        );
-
-        /* Header badge line: Step + Active Channel + Active App + Hint */
-        char sub[220];
-        if (h->snap.state == ROSIE_AGENT_CONFIRMING) {
-            snprintf(sub, sizeof(sub), "Tier-2 Safety Gate  ·  Enter to Approve  ·  Say 'approve' or 'deny'");
-        } else if (h->snap.state == ROSIE_AGENT_ASKING) {
-            snprintf(sub, sizeof(sub), "Rosie is waiting  ·  Type below or speak via RCtrl+RAlt / Hey Rosie");
-        } else {
-            snprintf(sub, sizeof(sub), "Step %u/%u  ·  %s  ·  %s",
-                     h->snap.step, h->snap.max_steps,
-                     h->snap.channel[0] ? h->snap.channel : "Agent",
-                     h->snap.active_app[0] ? h->snap.active_app : "desktop");
+        /* 1) Primary crisp human line (ZERO symbols, ZERO coded jargon) */
+        char main_clean[96] = "";
+        const char *raw_primary = h->snap.prompt_text[0] ? h->snap.prompt_text : h->snap.status_line;
+        clean_human_text(raw_primary, main_clean, sizeof(main_clean));
+        if (!main_clean[0]) {
+            if (h->snap.state == ROSIE_AGENT_DONE)          rosie_strlcpy(main_clean, "All done", sizeof(main_clean));
+            else if (h->snap.state == ROSIE_AGENT_WATCHING) rosie_strlcpy(main_clean, "Waiting for updates", sizeof(main_clean));
+            else if (h->snap.state == ROSIE_AGENT_PAUSED)   rosie_strlcpy(main_clean, "Paused", sizeof(main_clean));
+            else if (h->snap.state == ROSIE_AGENT_STOPPED)  rosie_strlcpy(main_clean, "Stopped", sizeof(main_clean));
+            else                                            rosie_strlcpy(main_clean, "Working", sizeof(main_clean));
         }
-        vox_dock_draw_text_smooth(
-            h->dock_r, cr, sub, pill_cx, sub_y, 0,
-            10, PANGO_WEIGHT_MEDIUM, 1.0, cols[2].r, cols[2].g, cols[2].b, 0.84 * ep, true, false
+
+        double pr = 0.98, pg = 0.99, pb = 1.0;
+        if (h->snap.state == ROSIE_AGENT_CONFIRMING) { pr = 1.0; pg = 0.88; pb = 0.54; }
+        else if (h->snap.state == ROSIE_AGENT_DONE)  { pr = 0.66; pg = 0.95; pb = 0.76; }
+        else if (h->snap.state == ROSIE_AGENT_FAILED){ pr = 1.0; pg = 0.58; pb = 0.62; }
+
+        vox_dock_draw_text_dof(
+            h->dock_r, cr, main_clean, cx, cur_y, 0,
+            13, PANGO_WEIGHT_SEMIBOLD, 0.96 + 0.04 * slide_t, 0.0,
+            pr, pg, pb, 0.98 * ep, true, moving
         );
 
-        /* Last 2 step trail lines so the user can effortlessly follow every move */
-        if (h->snap.trail_count > 0u) {
-            uint32_t last = h->snap.trail_count - 1u;
-            const RosieAgentTrailItem *t1 = &h->snap.trail[last];
-            char l1[192];
-            snprintf(l1, sizeof(l1), "%s  #%u [%s] %.88s (%s)",
-                     t1->ok ? "✓" : "⚠", t1->step_num, t1->channel, t1->summary, t1->outcome);
-            vox_dock_draw_text_smooth(
-                h->dock_r, cr, l1, pill_cx, tr1_y, 0,
-                9, PANGO_WEIGHT_NORMAL, 1.0, 0.90, 0.92, 0.96, 0.64 * ep, true, false
+        /* 2) Gently blurred previous steps receding upward into optical depth-of-field! */
+        if (h->snap.state == ROSIE_AGENT_CONFIRMING) {
+            vox_dock_draw_text_dof(
+                h->dock_r, cr, "Say approve or deny", cx, prev1_y, 0,
+                10, PANGO_WEIGHT_MEDIUM, 0.96, 0.18, cols[2].r, cols[2].g, cols[2].b, 0.74 * ep, true, false
             );
-            if (h->snap.trail_count > 1u) {
-                const RosieAgentTrailItem *t2 = &h->snap.trail[last - 1u];
-                char l2[192];
-                snprintf(l2, sizeof(l2), "%s  #%u [%s] %.88s (%s)",
-                         t2->ok ? "✓" : "⚠", t2->step_num, t2->channel, t2->summary, t2->outcome);
-                vox_dock_draw_text_smooth(
-                    h->dock_r, cr, l2, pill_cx, tr2_y, 0,
-                    9, PANGO_WEIGHT_NORMAL, 1.0, 0.85, 0.88, 0.93, 0.38 * ep, true, false
+        } else if (h->snap.state == ROSIE_AGENT_ASKING) {
+            vox_dock_draw_text_dof(
+                h->dock_r, cr, "Speak or type your reply", cx, prev1_y, 0,
+                10, PANGO_WEIGHT_MEDIUM, 0.96, 0.18, cols[2].r, cols[2].g, cols[2].b, 0.74 * ep, true, false
+            );
+        } else if (h->snap.trail_count > 0u) {
+            uint32_t last = h->snap.trail_count - 1u;
+            char t1_clean[96] = "";
+            clean_human_text(h->snap.trail[last].summary, t1_clean, sizeof(t1_clean));
+
+            /* Skip repeating identical text if the main line already says it */
+            int drawn = 0;
+            if (t1_clean[0] && g_ascii_strcasecmp(t1_clean, main_clean) != 0) {
+                vox_dock_draw_text_dof(
+                    h->dock_r, cr, t1_clean, cx, prev1_y, 0,
+                    10, PANGO_WEIGHT_MEDIUM, 0.94, 0.36,
+                    0.90, 0.92, 0.96, 0.54 * ep, true, moving
                 );
+                drawn = 1;
+            }
+            if (h->snap.trail_count > 1u) {
+                char t2_clean[96] = "";
+                clean_human_text(h->snap.trail[last - 1u].summary, t2_clean, sizeof(t2_clean));
+                if (t2_clean[0] && g_ascii_strcasecmp(t2_clean, t1_clean) != 0) {
+                    double y2 = drawn ? prev2_y : prev1_y;
+                    double b2 = drawn ? 0.78 : 0.36;
+                    double a2 = drawn ? 0.26 : 0.52;
+                    double s2 = drawn ? 0.88 : 0.94;
+                    vox_dock_draw_text_dof(
+                        h->dock_r, cr, t2_clean, cx, y2, 0,
+                        10, PANGO_WEIGHT_NORMAL, s2, b2,
+                        0.86, 0.89, 0.94, a2 * ep, true, moving
+                    );
+                }
             }
         }
     }
@@ -361,59 +518,21 @@ static void agent_glow_canvas_class_init(AgentGlowCanvasClass *klass) {
 }
 static void agent_glow_canvas_init(AgentGlowCanvas *self) { (void)self; }
 
-/* ---------- Pill Surface Drawing (Exact `ui_pill.h` Dock Rail + Follow Strip) ---------- */
+/* ---------- Interactive Control Rail (ONLY visible in CONFIRM / HUB modes!) ---------- */
 
 static void on_draw_pill(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer userdata) {
     (void)area;
     VoxAgentHud *h = (VoxAgentHud *)userdata;
     if (!h || width <= 0 || height <= 0) return;
 
+    const char *labels[4];
+    int n = hud_rail_items(h, labels);
+    if (n <= 0) return;
+
     double ep = CLAMP(h->dock.enter_spring.value, 0.0, 1.0);
     VoxRgb cols[3];
     vox_render_resolve_palette(h->cfg, &h->theme, cols);
-
-    const char *labels[4];
-    int n = hud_rail_items(h, labels);
-    if (n > 0) {
-        vox_dock_draw_rail(h->dock_r, cr, width, height, &h->dock, labels, n, cols, ep, 1.0, &h->last_layout);
-        return;
-    }
-
-    /* Ambient Follow Strip inside the 46px smoked-obsidian pill */
-    double cy = (double)height * 0.5;
-    double pulse = 0.5 + 0.5 * sin(h->dock.anim_time * 4.2);
-
-    /* Clipped bottom aura rising smoothly from bottom edge */
-    vox_dock_paint_soft_aura(h->dock_r, cr, (double)width * 0.5, (double)height + 2.0,
-                             (double)width * 0.42, 22.0, cols[0], (0.35 + 0.20 * pulse) * ep);
-
-    /* Breathing Wild Rose status dot on left */
-    double dx = 22.0;
-    double dr = 4.5 + 1.2 * pulse;
-    vox_dock_paint_soft_aura(h->dock_r, cr, dx, cy, 14.0, 14.0, cols[2], 0.55 * ep);
-    cairo_set_source_rgba(cr, cols[2].r, cols[2].g, cols[2].b, 0.95 * ep);
-    cairo_arc(cr, dx, cy, dr, 0.0, 2.0 * G_PI);
-    cairo_fill(cr);
-
-    char label[128];
-    if (h->snap.state == ROSIE_AGENT_DONE) {
-        snprintf(label, sizeof(label), "Rosie Agent  ·  Done (%u steps)", h->snap.step);
-    } else if (h->snap.state == ROSIE_AGENT_STOPPED) {
-        snprintf(label, sizeof(label), "Rosie Agent  ·  Stopped");
-    } else if (h->snap.state == ROSIE_AGENT_PAUSED) {
-        snprintf(label, sizeof(label), "Rosie Agent  ·  Paused (Step %u)", h->snap.step);
-    } else if (h->snap.state == ROSIE_AGENT_WATCHING) {
-        snprintf(label, sizeof(label), "Rosie Watching  ·  Step %u/%u", h->snap.step, h->snap.max_steps);
-    } else {
-        snprintf(label, sizeof(label), "Rosie Agent  ·  Step %u/%u  ·  %s",
-                 h->snap.step, h->snap.max_steps,
-                 h->snap.channel[0] ? h->snap.channel : "Working");
-    }
-
-    vox_dock_draw_text_smooth(
-        h->dock_r, cr, label, (double)width * 0.5 + 8.0, cy, 0,
-        11, PANGO_WEIGHT_SEMIBOLD, 1.0, 0.96, 0.97, 1.0, 0.95 * ep, true, false
-    );
+    vox_dock_draw_rail(h->dock_r, cr, width, height, &h->dock, labels, n, cols, ep, 1.0, &h->last_layout);
 }
 
 /* ---------- 144 Hz Frame Tick ---------- */
@@ -435,21 +554,56 @@ static gboolean on_agent_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userd
 
     double tw = hud_target_pill_width(h);
     bool closed_settled = rosie_dock_step(&h->dock, dt, tw);
+    rosie_spring_step(&h->step_slide, 1.0, dt);
+
+    /* Step the living Playful Soul v2 Wild Rose mascot rig at 144 Hz! */
+    RosieMascotInput minp;
+    memset(&minp, 0, sizeof(minp));
+    minp.personality = (h->cfg && h->cfg->debug_mascot_hud == VOX_MASCOT_HUD_CALM)
+        ? ROSIE_PERSONALITY_CALM : ROSIE_PERSONALITY_PLAYFUL;
+    double t = h->dock.anim_time;
+    if (h->ui_mode == AGENT_UI_INPUT && h->input_is_launch) {
+        minp.state = ROSIE_MASCOT_LISTENING;
+        minp.voice_level = 0.16 + 0.08 * (0.5 + 0.5 * sin(t * 2.6));
+    } else if (h->snap.state == ROSIE_AGENT_RUNNING) {
+        minp.state = ROSIE_MASCOT_POLISHING;
+    } else if (h->snap.state == ROSIE_AGENT_WATCHING) {
+        minp.state = ROSIE_MASCOT_LISTENING;
+        minp.voice_level = 0.12 + 0.06 * (0.5 + 0.5 * sin(t * 2.0));
+        for (int b = 0; b < ROSIE_ROSE_PETALS; b++) {
+            minp.band_energy[b] = 0.14 + 0.10 * (0.5 + 0.5 * sin(t * 2.2 + (double)b * 1.1));
+        }
+    } else if (h->snap.state == ROSIE_AGENT_ASKING || h->snap.state == ROSIE_AGENT_CONFIRMING) {
+        minp.state = ROSIE_MASCOT_EDITING;
+        minp.voice_level = 0.24 + 0.12 * (0.5 + 0.5 * sin(t * 3.4));
+    } else if (h->snap.state == ROSIE_AGENT_PAUSED) {
+        minp.state = ROSIE_MASCOT_PAUSED;
+    } else if (h->snap.state == ROSIE_AGENT_DONE) {
+        minp.state = ROSIE_MASCOT_SENT;
+    } else if (h->snap.state == ROSIE_AGENT_FAILED) {
+        minp.state = ROSIE_MASCOT_ALERT;
+    } else if (h->snap.state == ROSIE_AGENT_STOPPED) {
+        minp.state = ROSIE_MASCOT_CANCELLED;
+    } else {
+        minp.state = ROSIE_MASCOT_IDLE;
+    }
+    rosie_mascot_step(&h->mascot, &minp, dt, &h->mascot_pose);
 
     double ep = CLAMP(h->dock.enter_spring.value, 0.0, 1.0);
     gtk_widget_set_opacity(h->win, ep);
     vox_dock_apply_edge_margin(h->wrapper, h->cfg, ep, &h->last_edge_margin);
 
-    int cur_w = (int)(h->dock.pill_w_spring.value + 0.5);
-    if (cur_w < 240) cur_w = 240;
-    if (cur_w != h->last_pill_w) {
-        h->last_pill_w = cur_w;
-        gtk_widget_set_size_request(h->pill_box, cur_w, VOX_DOCK_PILL_H);
-        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->pill_area), cur_w);
+    if (mode_is_interactive(h->ui_mode)) {
+        int cur_w = (int)(h->dock.pill_w_spring.value + 0.5);
+        if (cur_w < 240) cur_w = 240;
+        if (cur_w != h->last_pill_w) {
+            h->last_pill_w = cur_w;
+            gtk_widget_set_size_request(h->pill_box, cur_w, VOX_DOCK_PILL_H);
+            gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->pill_area), cur_w);
+        }
+        gtk_widget_queue_draw(h->pill_area);
     }
-
     gtk_widget_queue_draw(h->bg_area);
-    gtk_widget_queue_draw(h->pill_area);
 
     if (closed_settled) {
         h->visible = false;
@@ -487,7 +641,7 @@ static gboolean on_agent_key(GtkEventControllerKey *ctrl, guint keyval,
         return TRUE;
     }
 
-    if (h->ui_mode == AGENT_UI_INPUT) return FALSE; /* let GtkEntry handle typing */
+    if (h->ui_mode == AGENT_UI_INPUT) return FALSE;
 
     const char *labels[4];
     int n = hud_rail_items(h, labels);
@@ -568,7 +722,9 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
     h->cfg = cfg;
     if (theme) h->theme = *theme;
     h->dock_r = vox_dock_renderer_new();
-    rosie_dock_init(&h->dock, AGENT_PILL_FOLLOW_W, 0, 0);
+    rosie_dock_init(&h->dock, 340.0, 0, 0);
+    rosie_mascot_init(&h->mascot, 0);
+    rosie_spring_init(&h->step_slide, 1.0, 260.0, 32.0);
 
     h->win = gtk_application_window_new(app);
     gtk_window_set_decorated(GTK_WINDOW(h->win), FALSE);
@@ -592,10 +748,11 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
 
     h->pill_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(h->pill_box, "agent-pill");
-    gtk_widget_set_size_request(h->pill_box, (int)AGENT_PILL_FOLLOW_W, VOX_DOCK_PILL_H);
+    gtk_widget_set_size_request(h->pill_box, 340, VOX_DOCK_PILL_H);
+    gtk_widget_set_visible(h->pill_box, FALSE);
 
     h->pill_area = gtk_drawing_area_new();
-    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->pill_area), (int)AGENT_PILL_FOLLOW_W);
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->pill_area), 340);
     gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->pill_area), VOX_DOCK_PILL_H);
     gtk_widget_set_hexpand(h->pill_area, TRUE);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->pill_area), on_draw_pill, h, NULL);
@@ -679,6 +836,12 @@ void vox_agent_hud_on_snapshot(VoxAgentHud *hud, const RosieAgentSnapshot *snap)
     hud->prev_state = snap->state;
     hud->auto_hide_us = 0;
 
+    if (snap->trail_count != hud->prev_trail_count) {
+        hud->prev_trail_count = snap->trail_count;
+        rosie_spring_reset(&hud->step_slide, 0.0);
+        rosie_mascot_jiggle_kick(&hud->mascot, 0.48);
+    }
+
     if (snap->state == ROSIE_AGENT_IDLE) {
         if (hud->visible && hud->ui_mode != AGENT_UI_INPUT) hud_hide(hud);
         return;
@@ -702,16 +865,18 @@ void vox_agent_hud_on_snapshot(VoxAgentHud *hud, const RosieAgentSnapshot *snap)
     if (snap->state == ROSIE_AGENT_DONE || snap->state == ROSIE_AGENT_STOPPED || snap->state == ROSIE_AGENT_FAILED) {
         if (prev != snap->state) {
             hud_play_sfx(hud, snap->state == ROSIE_AGENT_DONE ? ROSIE_SFX_SENT : ROSIE_SFX_CANCEL);
+            rosie_mascot_jiggle_kick(&hud->mascot, 0.72);
         }
         hud->ui_mode = AGENT_UI_FOLLOW;
-        hud->auto_hide_us = g_get_monotonic_time() + 5500000LL; /* show result for 5.5s then fade */
+        hud->auto_hide_us = g_get_monotonic_time() + 4500000LL;
         hud_show(hud);
         return;
     }
 
-    /* RUNNING / WATCHING / PAUSED */
     if (prev == ROSIE_AGENT_IDLE && snap->state == ROSIE_AGENT_RUNNING) {
         hud_play_sfx(hud, ROSIE_SFX_START);
+        hud->prev_trail_count = 0;
+        rosie_spring_reset(&hud->step_slide, 0.0);
     }
     if (hud->ui_mode != AGENT_UI_HUB && hud->ui_mode != AGENT_UI_INPUT) {
         hud->ui_mode = AGENT_UI_FOLLOW;

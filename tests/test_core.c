@@ -3327,12 +3327,18 @@ static bool bs_decide(void *ctx, const char *sys, const char *usr, char *out, si
 }
 
 static bool test_core_backstep_verification_and_rollback(void) {
-    /* 1. Action parser recognizes BACKSTEP cleanly */
+    /* 1. Action parser recognizes BACKSTEP & WATCH arg seconds cleanly (never clamped to 2s by id:0!) */
     RosieAgentAction act;
     ASSERT_TRUE(rosie_agent_parse_action(
         "{\"thought\":\"missed box\",\"action\":\"BACKSTEP\",\"id\":0,\"arg\":\"re-click search input\"}", &act));
     ASSERT_EQ_INT(act.kind, ROSIE_AG_BACKSTEP);
     ASSERT_STR_EQ(act.arg1, "re-click search input");
+
+    RosieAgentAction wact;
+    ASSERT_TRUE(rosie_agent_parse_action(
+        "{\"thought\":\"wait for reply\",\"action\":\"WATCH\",\"id\":0,\"arg\":\"15\",\"submit\":false}", &wact));
+    ASSERT_EQ_INT(wact.kind, ROSIE_AG_WATCH);
+    ASSERT_EQ_INT((int)wact.watch_secs, 15);
 
     /* 2. Full agent loop: VERIFICATION_CHECKPOINT -> BACKSTEP -> Bank-4 Escape undo -> recovery hint -> DONE */
     g_bs_undo_keys = 0;
