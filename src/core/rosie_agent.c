@@ -645,10 +645,12 @@ static void *agent_worker_main(void *arg) {
         }
         pthread_mutex_unlock(&a->mu);
         if (force_ask_stuck) {
+            char prev_arg[128];
+            rosie_strlcpy(prev_arg, act.arg1[0] ? act.arg1 : "that action", sizeof(prev_arg));
             act.kind = ROSIE_AG_ASK;
             snprintf(act.arg1, sizeof(act.arg1),
-                     "I got stuck trying '%s' with no effect — how should I do this?",
-                     act.arg1[0] ? act.arg1 : "that action");
+                     "I got stuck trying '%.120s' with no effect — how should I do this?",
+                     prev_arg);
         }
 
         /* 3) 3-Tier Safety Classifier (Bank-1 Hard Block / Tier-2 User Confirm / Tier-1 Auto) */
