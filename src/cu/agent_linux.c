@@ -1177,6 +1177,9 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     la->ui_cb = on_ui_snap;
     la->ui_userdata = userdata;
     la->specialist = rosie_vision_specialist_new();
+    if (la->specialist && la->cfg.agent_vision_model) {
+        rosie_vision_specialist_select(la->specialist, la->cfg.agent_vision_model);
+    }
     const char *home = g_get_home_dir();
     if (home && *home) {
         g_autofree char *rdir = g_build_filename(home, ".local", "share", "rosie", NULL);
@@ -1263,7 +1266,12 @@ void rosie_linux_agent_update_config(RosieLinuxAgent *la, const VoxConfig *cfg) 
     if (!la) return;
     pthread_mutex_lock(&la->cfg_mu);
     reload_owned_config(la);
+    char vmod[128] = "auto";
+    if (la->cfg.agent_vision_model && la->cfg.agent_vision_model[0]) {
+        rosie_strlcpy(vmod, la->cfg.agent_vision_model, sizeof(vmod));
+    }
     pthread_mutex_unlock(&la->cfg_mu);
+    if (la->specialist) rosie_vision_specialist_select(la->specialist, vmod);
 }
 
 bool rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal) {
@@ -1273,7 +1281,8 @@ bool rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal) {
     int max_s = la->cfg.agent_max_steps;
     pthread_mutex_unlock(&la->cfg_mu);
     if (!enabled) return false;
-    uint32_t cap = (max_s >= 4 && max_s <= ROSIE_AGENT_MAX_STEPS) ? (uint32_t)max_s : 14u;
+    uint32_t cap = (max_s <= 0) ? ROSIE_AGENT_MAX_STEPS
+                 : ((max_s >= 4 && max_s <= ROSIE_AGENT_MAX_STEPS) ? (uint32_t)max_s : 20u);
     return rosie_agent_start(la->agent, goal, cap);
 }
 

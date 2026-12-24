@@ -561,8 +561,10 @@ static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *
         float *wptr = NULL;
         if (api->GetTensorShapeElementCount(winfo, &total_wav) == NULL &&
             api->GetTensorMutableData(v_wav, (void **)&wptr) == NULL && wptr && total_wav > 0u) {
-            size_t take = (target_wav > 0u && target_wav < total_wav) ? target_wav : total_wav;
-            float *out_pcm = (float *)malloc(take * sizeof(float));
+            /* Keep the full vocoder release tail (never clip the final syllable!) + 180 ms clean pad */
+            size_t take = total_wav;
+            size_t pad  = (size_t)(ROSIE_TTS_SAMPLE_RATE / 5); /* 200 ms clean silence pad */
+            float *out_pcm = (float *)calloc(take + pad, sizeof(float));
             if (out_pcm) {
                 float gain = (volume >= 0.05f && volume <= 1.2f) ? volume : 0.85f;
                 for (size_t i = 0; i < take; i++) {
@@ -571,8 +573,13 @@ static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *
                     if (s < -0.98f) s = -0.98f;
                     out_pcm[i] = s;
                 }
+                /* Gentle 5 ms fade-out on the last 220 samples to eliminate end clicks */
+                size_t fade = take < 220u ? take : 220u;
+                for (size_t i = 0; i < fade; i++) {
+                    out_pcm[take - fade + i] *= (float)(fade - i) / (float)fade;
+                }
                 *pcm_out = out_pcm;
-                *n_out   = take;
+                *n_out   = take + pad;
                 ok = true;
             }
         }

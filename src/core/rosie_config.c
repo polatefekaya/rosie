@@ -439,7 +439,11 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
     }
 
     if (rosie_str_eq(section, "llm") || rosie_str_eq(section, "postprocess")) {
-        if (rosie_str_eq(key, "url")) {
+        if (rosie_str_eq(key, "provider")) {
+            char *s = unquote_string(val);
+            if (s && *s) { free(cfg->llm_provider); cfg->llm_provider = s; }
+            else free(s);
+        } else if (rosie_str_eq(key, "url")) {
             free(cfg->llm_url);
             cfg->llm_url = unquote_string(val);
         } else if (rosie_str_eq(key, "model")) {
@@ -458,7 +462,7 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
         } else if (rosie_str_eq(key, "timeout_ms")) {
             cfg->llm_timeout_ms = ROSIE_CLAMP((int)strtol(val, NULL, 10), 1000, 60000);
         } else if (rosie_str_eq(key, "n_ctx")) {
-            cfg->llm_n_ctx = ROSIE_CLAMP((int)strtol(val, NULL, 10), 512, 8192);
+            cfg->llm_n_ctx = ROSIE_CLAMP((int)strtol(val, NULL, 10), 512, 32768);
         } else if (rosie_str_eq(key, "gpu_layers")) {
             cfg->llm_gpu_layers = ROSIE_CLAMP((int)strtol(val, NULL, 10), 0, 999);
         } else if (rosie_str_eq(key, "threads")) {
@@ -810,11 +814,23 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
         if (rosie_str_eq(key, "enabled")) {
             cfg->agent_enabled = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "max_steps")) {
-            cfg->agent_max_steps = ROSIE_CLAMP((int)strtol(val, NULL, 10), 4, 24);
+            int ms = (int)strtol(val, NULL, 10);
+            cfg->agent_max_steps = (ms <= 0) ? 0 : ROSIE_CLAMP(ms, 4, 80);
         } else if (rosie_str_eq(key, "ocr_enabled")) {
             cfg->agent_ocr_enabled = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "vision_specialist")) {
             cfg->agent_vision_specialist = rosie_str_ieq(val, "true");
+            free(cfg->agent_vision_model);
+            cfg->agent_vision_model = rosie_strdup(cfg->agent_vision_specialist ? "auto" : "off");
+        } else if (rosie_str_eq(key, "vision_model")) {
+            char *s = unquote_string(val);
+            if (s && *s) {
+                free(cfg->agent_vision_model);
+                cfg->agent_vision_model = s;
+                cfg->agent_vision_specialist = !rosie_str_ieq(s, "off");
+            } else {
+                free(s);
+            }
         } else if (rosie_str_eq(key, "uijit_enabled")) {
             cfg->agent_uijit_enabled = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "watch_notify")) {
@@ -829,6 +845,10 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
     if (rosie_str_eq(section, "tts")) {
         if (rosie_str_eq(key, "enabled")) {
             cfg->tts_enabled = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "model_dir")) {
+            free(cfg->tts_model_dir);
+            char *s = unquote_string(val);
+            cfg->tts_model_dir = (s && *s) ? s : (free(s), NULL);
         } else if (rosie_str_eq(key, "voice")) {
             char *s = unquote_string(val);
             if (s && *s) { free(cfg->tts_voice); cfg->tts_voice = s; }
@@ -870,6 +890,7 @@ void rosie_config_clear(RosieConfig *cfg) {
         cfg->custom_colors[i] = NULL;
     }
     cfg->custom_color_count = 0;
+    free(cfg->llm_provider);       cfg->llm_provider = NULL;
     free(cfg->llm_url);            cfg->llm_url = NULL;
     free(cfg->llm_model);          cfg->llm_model = NULL;
     free(cfg->llm_gguf_path);      cfg->llm_gguf_path = NULL;
@@ -891,7 +912,9 @@ void rosie_config_clear(RosieConfig *cfg) {
     free(cfg->remote_cert_pin);    cfg->remote_cert_pin = NULL;
     free(cfg->meeting_template);   cfg->meeting_template = NULL;
     free(cfg->meeting_export_dir); cfg->meeting_export_dir = NULL;
+    free(cfg->agent_vision_model); cfg->agent_vision_model = NULL;
     free(cfg->agent_safety_tier);  cfg->agent_safety_tier = NULL;
+    free(cfg->tts_model_dir);      cfg->tts_model_dir = NULL;
     free(cfg->tts_voice);          cfg->tts_voice = NULL;
     rosie_map_clear(&cfg->meeting_templates);
     for (int i = 0; i < ROSIE_SC_COUNT; i++) {
@@ -924,6 +947,7 @@ void rosie_config_load(
         .auto_hide_secs         = 4.0,
         .double_tap_ms          = 420,
         .app_aware              = true,
+        .llm_provider           = rosie_strdup("local"),
         .llm_url                = rosie_strdup(ROSIE_DEFAULT_LLM_URL),
         .llm_model              = rosie_strdup(ROSIE_DEFAULT_LLM_MODEL),
         .llm_gguf_path          = NULL,
@@ -1016,13 +1040,15 @@ void rosie_config_load(
         .meeting_diarize             = true,
         .meeting_export_dir          = NULL,
         .agent_enabled               = true,
-        .agent_max_steps             = 14,
+        .agent_max_steps             = 20,
         .agent_ocr_enabled           = true,
         .agent_vision_specialist     = true,
+        .agent_vision_model          = rosie_strdup("auto"),
         .agent_uijit_enabled         = true,
         .agent_watch_notify          = true,
         .agent_safety_tier           = rosie_strdup("balanced"),
         .tts_enabled                 = true,
+        .tts_model_dir               = NULL,
         .tts_voice                   = rosie_strdup("F1"),
         .tts_speed                   = 1.08,
         .tts_volume                  = 0.85,

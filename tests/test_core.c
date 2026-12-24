@@ -3200,17 +3200,50 @@ static bool test_core_milestone13_5_full_stack_drops_abc(void) {
 }
 
 static bool test_core_milestone14_tts_and_config(void) {
-    /* 1. Verify [agent] & [tts] pure-C17 config defaults + TOML roundtrip */
+    /* 1. Verify [agent], [llm] & [tts] pure-C17 model-agnostic config defaults + TOML roundtrip */
     RosieConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     rosie_config_load(&cfg, NULL, NULL, NULL);
-    ASSERT_TRUE(cfg.agent_enabled && cfg.agent_max_steps == 14 && cfg.agent_ocr_enabled &&
+    ASSERT_TRUE(cfg.agent_enabled && cfg.agent_max_steps == 20 && cfg.agent_ocr_enabled &&
                 cfg.agent_vision_specialist && cfg.agent_uijit_enabled && cfg.agent_watch_notify);
     ASSERT_STR_EQ(cfg.agent_safety_tier, "balanced");
+    ASSERT_STR_EQ(cfg.agent_vision_model, "auto");
+    ASSERT_STR_EQ(cfg.llm_provider, "local");
     ASSERT_TRUE(cfg.tts_enabled && cfg.tts_speak_ask && cfg.tts_speak_notify && cfg.tts_auto_listen);
     ASSERT_STR_EQ(cfg.tts_voice, "F1");
     ASSERT_EQ_INT(cfg.tts_steps, 5);
     rosie_config_clear(&cfg);
+
+    /* 1b. Model-agnostic TOML roundtrip (arbitrary VLM filename, unlimited max_steps=0, 32K ctx, provider) */
+    const char *tmp_cfg = "/tmp/rosie_test_agnostic_cfg.toml";
+    FILE *fp = fopen(tmp_cfg, "wb");
+    ASSERT_TRUE(fp != NULL);
+    fputs("[llm]\nprovider = \"openai\"\nn_ctx = 32768\n"
+          "[agent]\nvision_model = \"Custom-14B-VLM.Q4_K_M.gguf\"\nmax_steps = 0\n"
+          "[tts]\nmodel_dir = \"/opt/custom-tts\"\n", fp);
+    fclose(fp);
+    memset(&cfg, 0, sizeof(cfg));
+    rosie_config_load(&cfg, tmp_cfg, NULL, NULL);
+    ASSERT_STR_EQ(cfg.llm_provider, "openai");
+    ASSERT_EQ_INT(cfg.llm_n_ctx, 32768);
+    ASSERT_STR_EQ(cfg.agent_vision_model, "Custom-14B-VLM.Q4_K_M.gguf");
+    ASSERT_TRUE(cfg.agent_vision_specialist);
+    ASSERT_EQ_INT(cfg.agent_max_steps, 0);
+    ASSERT_STR_EQ(cfg.tts_model_dir, "/opt/custom-tts");
+    rosie_config_clear(&cfg);
+    remove(tmp_cfg);
+
+    /* 1c. vision_model = "off" disables agent_vision_specialist cleanly */
+    fp = fopen(tmp_cfg, "wb");
+    ASSERT_TRUE(fp != NULL);
+    fputs("[agent]\nvision_model = \"off\"\n", fp);
+    fclose(fp);
+    memset(&cfg, 0, sizeof(cfg));
+    rosie_config_load(&cfg, tmp_cfg, NULL, NULL);
+    ASSERT_STR_EQ(cfg.agent_vision_model, "off");
+    ASSERT_TRUE(!cfg.agent_vision_specialist);
+    rosie_config_clear(&cfg);
+    remove(tmp_cfg);
 
     /* 2. Verify automatic EN vs TR language detection & Turkish NFKD Unicode decomposition */
     ASSERT_STR_EQ(rosie_tts_detect_lang("Build finished with zero warnings.", "en"), "en");
@@ -3244,6 +3277,89 @@ static bool test_core_milestone14_tts_and_config(void) {
     return true;
 }
 
+typedef struct {
+    int  step;
+    int  undo_keys_sent;
+    bool saw_verify_checkpoint;
+    bool saw_backstep_hint;
+} BackstepMockCtx;
+
+static bool bs_capture_scene(void *ctx, RosieSceneGraph *sc, uint32_t *chg) {
+    (void)ctx;
+    rosie_scene_init(sc, 7u, 1920, 1080, "firefox", "YouTube", 1000ULL);
+    RosieSceneNode n = { .role = ROSIE_ROLE_TEXT_INPUT, .rect = { 640, 80, 500, 40 },
+                         .source_mask = ROSIE_SRC_A11Y, .label = "Search input" };
+    rosie_scene_upsert_node(sc, &n, 0.5f);
+    rosie_scene_finalize(sc, NULL, NULL);
+    if (chg) *chg = 1u;
+    return true;
+}
+
+static int g_bs_undo_keys = 0;
+static bool bs_key_combo(const char *chord) {
+    if (chord && strstr(chord, "Escape")) g_bs_undo_keys++;
+    return true;
+}
+
+static bool bs_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    BackstepMockCtx *m = (BackstepMockCtx *)ctx;
+    if (strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Click search input", cap);
+        return true;
+    }
+    if (strstr(usr, "VERIFICATION_CHECKPOINT")) m->saw_verify_checkpoint = true;
+    if (strstr(usr, "BACKSTEP #1"))             m->saw_backstep_hint = true;
+
+    int st = m->step++;
+    if (st == 0) {
+        /* Step 1: click wrong spot (pushes Escape undo entry into Bank-4!) */
+        rosie_strlcpy(out, "{\"thought\":\"click search\",\"action\":\"CLICK\",\"id\":1,\"arg\":\"\"}", cap);
+    } else if (st == 1) {
+        /* Step 2: model sees VERIFICATION_CHECKPOINT and realizes it missed -> emits BACKSTEP! */
+        rosie_strlcpy(out, "{\"thought\":\"clicked icon instead of input\",\"action\":\"BACKSTEP\",\"id\":0,\"arg\":\"Clicked icon, focus text field instead\"}", cap);
+    } else if (st == 2) {
+        /* Step 3: model retries with BACKSTEP_RECOVERY hint! */
+        rosie_strlcpy(out, "{\"thought\":\"retry click inside input\",\"action\":\"CLICK\",\"id\":1,\"arg\":\"\"}", cap);
+    } else {
+        rosie_strlcpy(out, "{\"thought\":\"verified search ready\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Recovered cleanly\"}", cap);
+    }
+    return true;
+}
+
+static bool test_core_backstep_verification_and_rollback(void) {
+    /* 1. Action parser recognizes BACKSTEP cleanly */
+    RosieAgentAction act;
+    ASSERT_TRUE(rosie_agent_parse_action(
+        "{\"thought\":\"missed box\",\"action\":\"BACKSTEP\",\"id\":0,\"arg\":\"re-click search input\"}", &act));
+    ASSERT_EQ_INT(act.kind, ROSIE_AG_BACKSTEP);
+    ASSERT_STR_EQ(act.arg1, "re-click search input");
+
+    /* 2. Full agent loop: VERIFICATION_CHECKPOINT -> BACKSTEP -> Bank-4 Escape undo -> recovery hint -> DONE */
+    g_bs_undo_keys = 0;
+    static const RosieCuInputBackend kIn = {
+        .name = "mock-bs-in", .click = ma_input_click, .key_combo = bs_key_combo,
+    };
+    BackstepMockCtx m;
+    memset(&m, 0, sizeof(m));
+    RosieAgentHost host = {
+        .name          = "mock-backstep",
+        .capture_scene = bs_capture_scene,
+        .input         = &kIn,
+        .decide_next   = bs_decide,
+        .sleep_ms      = ma_sleep_zero,
+    };
+    RosieAgent *ag = rosie_agent_new(&host, &m);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Search YouTube", 12u));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    ASSERT_TRUE(m.saw_verify_checkpoint);
+    ASSERT_TRUE(m.saw_backstep_hint);
+    ASSERT_TRUE(g_bs_undo_keys >= 1);
+    rosie_agent_free(ag);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -3274,6 +3390,7 @@ int main(void) {
     run_case("m13.5: Hybrid Agent, 3-Tier Safety & Voice",    test_core_milestone13_5_hybrid_agent);
     run_case("m13.5+: Drops A+B+C Full-Stack Runtime Wiring", test_core_milestone13_5_full_stack_drops_abc);
     run_case("m14: Supertonic-3 TTS, NFKD TR/EN & Config",   test_core_milestone14_tts_and_config);
+    run_case("m14.5: Backstep verification & Bank-4 undo",   test_core_backstep_verification_and_rollback);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

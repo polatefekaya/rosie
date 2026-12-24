@@ -41,31 +41,33 @@ static const char *const k_agent_sys_prompt =
     "  - Call DONE ONLY when ALL substeps in PLAN are completed (or the entire goal is satisfied).\n"
     "RULE 1 (AUTONOMOUS): NEVER call ASK unless CURRENT_SUBSTEP explicitly says to ask the user AND you have not asked yet.\n"
     "RULE 2 (URLS): ALWAYS use OPEN_URL \"https://...\" to open websites/tabs — NEVER use SHELL \"firefox ...\".\n"
-    "RULE 3 (CLICK BEFORE TYPE): On webpages/apps, call FIND_CLICK \"<desc>\" first to focus an input box, then TYPE with \"submit\":true!\n"
+    "RULE 3 (CLICK BEFORE TYPE): When clicking a text input/search box to type into, describe the INPUT FIELD explicitly (e.g. \"Search text input field\", NOT just \"Search\" which hits the submit button!). Then call TYPE with \"submit\":true!\n"
     "RULE 4 (TERMINALS & CLIs): Use READ_SCREEN to read terminal/CLI output (e.g. resume lists, errors, stages), REMEMBER to save facts, and WATCH to wait until a spinning CLI/build settles!\n"
     "RULE 5 (SHORTCUTS FIRST): Prefer deterministic keyboard shortcuts (KEY \"Ctrl+T\", KEY \"Ctrl+L\", KEY \"Ctrl+W\", KEY \"Escape\") or OPEN_URL over visual clicks whenever a standard shortcut exists.\n"
+    "RULE 6 (VERIFY & BACKSTEP): Before calling DONE, check the live screen honestly! If the last click/type missed its target or the goal is NOT actually visible on screen, emit BACKSTEP \"<what missed>\" to roll back and retry!\n"
     "Available OS channels:\n"
-    "  1. DONE \"<concise summary>\"              (ONLY when all substeps are finished!)\n"
-    "  2. WORKSPACE \"<1..10|next|prev>\"         (switch desktop workspace directly via compositor)\n"
-    "  3. FOCUS_WIN \"<app_or_title>\"            (switch focus to an already-open desktop window)\n"
-    "  4. OPEN_URL \"<https://...>\"              (open a webpage or new tab in the active browser)\n"
-    "  5. OPEN_APP \"<command>\"                  (launch a desktop application)\n"
-    "  6. SHELL \"<cmd>\"                         (runs in background & returns stdout — no terminal needed)\n"
-    "  7. READ_SCREEN                           (read crisp text from active terminal or OCR+A11y screen)\n"
-    "  8. CLICK <id>                            (click an exact numbered A11Y element from the list)\n"
-    "  9. FIND_CLICK \"<visual desc>\"            (locate & click ANY visible button/search bar/icon)\n"
-    " 10. TYPE \"<text>\" (\"submit\":true for Enter) OR TYPE <id> \"<text>\"\n"
-    " 11. KEY \"<combo>\"                         (Return, Escape, Tab, Ctrl+L, Ctrl+T, Ctrl+C, Up, Down)\n"
-    " 12. SCROLL up|down <1..6>                 (scroll focused pane)\n"
-    " 13. SCROLL_UNTIL \"<text>\" (arg2=\"up|down\") (smart scroll stopping the ms target text appears)\n"
-    " 14. HOVER_PROBE \"<x,y>\"                   (hover to read an unlabeled icon's tooltip)\n"
-    " 15. REMEMBER \"<key>\" (arg2=\"<value>\")     (save a fact to Bank-2 working memory)\n"
-    " 16. WATCH <2..30> \"<reason>\"              (cycle-filtered watch until CLI/page settles + notify delta)\n"
-    " 17. SCHEDULE \"<when>\" (arg2=\"<cmd>\")      (persistent OS timer via systemd/Task Scheduler)\n"
-    " 18. NOTIFY \"<short update>\"               (send a non-blocking progress update to HUD + OS)\n"
-    " 19. ASK \"<short question>\"                (ONLY if CURRENT_SUBSTEP explicitly asks the user)\n"
+    "  1. DONE \"<concise summary>\"              (ONLY when the goal is VISIBLY satisfied on screen!)\n"
+    "  2. BACKSTEP \"<what missed>\"              (roll back 1-2 steps via Bank-4 memory & retry differently!)\n"
+    "  3. WORKSPACE \"<1..10|next|prev>\"         (switch desktop workspace directly via compositor)\n"
+    "  4. FOCUS_WIN \"<app_or_title>\"            (switch focus to an already-open desktop window)\n"
+    "  5. OPEN_URL \"<https://...>\"              (open a webpage or new tab in the active browser)\n"
+    "  6. OPEN_APP \"<command>\"                  (launch a desktop application)\n"
+    "  7. SHELL \"<cmd>\"                         (runs in background & returns stdout — no terminal needed)\n"
+    "  8. READ_SCREEN                           (read crisp text from active terminal or OCR+A11y screen)\n"
+    "  9. CLICK <id>                            (click an exact numbered A11Y element from the list)\n"
+    " 10. FIND_CLICK \"<visual desc>\"            (locate & click ANY visible button/text input box/icon)\n"
+    " 11. TYPE \"<text>\" (\"submit\":true for Enter) OR TYPE <id> \"<text>\"\n"
+    " 12. KEY \"<combo>\"                         (Return, Escape, Tab, Ctrl+L, Ctrl+T, Ctrl+C, Up, Down)\n"
+    " 13. SCROLL up|down <1..6>                 (scroll focused pane)\n"
+    " 14. SCROLL_UNTIL \"<text>\" (arg2=\"up|down\") (smart scroll stopping the ms target text appears)\n"
+    " 15. HOVER_PROBE \"<x,y>\"                   (hover to read an unlabeled icon's tooltip)\n"
+    " 16. REMEMBER \"<key>\" (arg2=\"<value>\")     (save a fact to Bank-2 working memory)\n"
+    " 17. WATCH <2..30> \"<reason>\"              (cycle-filtered watch until CLI/page settles + notify delta)\n"
+    " 18. SCHEDULE \"<when>\" (arg2=\"<cmd>\")      (persistent OS timer via systemd/Task Scheduler)\n"
+    " 19. NOTIFY \"<short update>\"               (send a non-blocking progress update to HUD + OS)\n"
+    " 20. ASK \"<short question>\"                (ONLY if CURRENT_SUBSTEP explicitly asks the user)\n"
     "Output ONLY ONE compact JSON object (thought <= 12 words, then action):\n"
-    "  {\"thought\":\"short check\",\"action\":\"DONE|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|READ_SCREEN|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|SCROLL_UNTIL|HOVER_PROBE|REMEMBER|WATCH|SCHEDULE|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
+    "  {\"thought\":\"short check\",\"action\":\"DONE|BACKSTEP|WORKSPACE|FOCUS_WIN|OPEN_URL|OPEN_APP|SHELL|READ_SCREEN|CLICK|FIND_CLICK|TYPE|KEY|SCROLL|SCROLL_UNTIL|HOVER_PROBE|REMEMBER|WATCH|SCHEDULE|NOTIFY|ASK\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
 
 struct RosieAgent {
     RosieAgentHost     host;
@@ -104,6 +106,7 @@ struct RosieAgent {
     char               last_read_text[1024];
     char               last_diff_text[256];
     uint32_t           unchanged_streak;
+    uint32_t           backstep_count;
     char               last_act_sig[128];
     bool               last_act_ok;
     char               banned_sigs[8][96];
@@ -372,6 +375,8 @@ static RosieAgentActionKind map_action_name(const char *name) {
     if (rosie_str_ieq(name, "WATCH")   || rosie_str_ieq(name, "WAIT"))   return ROSIE_AG_WATCH;
     if (rosie_str_ieq(name, "NOTIFY")) return ROSIE_AG_NOTIFY;
     if (rosie_str_ieq(name, "ASK")     || rosie_str_ieq(name, "ASK_USER")) return ROSIE_AG_ASK;
+    if (rosie_str_ieq(name, "BACKSTEP") || rosie_str_ieq(name, "BACKTRACK") ||
+        rosie_str_ieq(name, "UNDO")) return ROSIE_AG_BACKSTEP;
     if (rosie_str_ieq(name, "DONE")    || rosie_str_ieq(name, "FINISH")) return ROSIE_AG_DONE;
     if (rosie_str_ieq(name, "ABORT"))  return ROSIE_AG_ABORT;
     return ROSIE_AG_NONE;
@@ -568,7 +573,13 @@ static void build_step_prompt(const RosieAgent *a,
             rosie_str_append_fmt(&s, "CURRENT_SUBSTEP (%u/%u): %s\n",
                                  a->plan_idx + 1u, a->n_plan_steps, a->plan_steps[a->plan_idx]);
         } else {
-            rosie_str_append(&s, "CURRENT_SUBSTEP: ALL PLAN STEPS EXECUTED — verify the screen and emit DONE!\n");
+            rosie_str_append(
+                &s,
+                "VERIFICATION_CHECKPOINT: All planned steps were attempted. Inspect the live screenshot & "
+                "text HONESTLY: is the user's GOAL visibly satisfied? If YES, emit DONE. If a previous step "
+                "missed (e.g. clicked a button instead of an input field, or typed text did not take effect), "
+                "emit BACKSTEP \"<what went wrong>\" to roll back and retry cleanly!\n"
+            );
         }
     }
     if (a->steer_notes[0]) {
@@ -1099,6 +1110,42 @@ static void *agent_worker_main(void *arg) {
         bool mutates_ui = false;
 
         switch (act.kind) {
+            case ROSIE_AG_BACKSTEP: {
+                chan = "Backstep";
+                const char *why = act.arg1[0] ? act.arg1 : (act.thought[0] ? act.thought : "Previous step missed target");
+                char inv_key[64] = "";
+                pthread_mutex_lock(&a->mu);
+                const RosieEpisodeNode *undone = rosie_cu_mem_pop_undo(&a->mem);
+                if (undone && undone->inverse_hint[0]) {
+                    rosie_strlcpy(inv_key, undone->inverse_hint, sizeof(inv_key));
+                }
+                a->backstep_count++;
+                if (a->backstep_count <= 2u) {
+                    if (a->plan_idx >= 2u) a->plan_idx -= 2u;
+                    else a->plan_idx = 0u;
+                    snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                             "BACKSTEP #%u (%.60s): previous attempt (%.40s) missed! Use a more specific target "
+                             "(e.g. specify 'text input box' instead of a button icon) or a different channel.",
+                             a->backstep_count, why, undone ? undone->action_desc : "last step");
+                    a->unchanged_streak = 0u;
+                } else {
+                    rosie_strlcpy(a->recovery_hint,
+                                  "Already backstepped twice — ask the user or try a completely different channel.",
+                                  sizeof(a->recovery_hint));
+                }
+                snprintf(step_desc, sizeof(step_desc), "Backstep: %.100s", why);
+                agent_push_trail_locked(a, cur_step, chan, step_desc, "rolled-back", true);
+                rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                if (inv_key[0] && a->host.input && a->host.input->key_combo) {
+                    (void)a->host.input->key_combo(inv_key);
+                    agent_sleep(a, 140u);
+                }
+                continue;
+            }
+
             case ROSIE_AG_DONE: {
                 const char *msg = act.arg1[0] ? act.arg1 : (act.thought[0] ? act.thought : "Mission complete.");
                 /* Drop C: Persist verified UI-JIT topological graph atomically on mission completion! */
@@ -1600,9 +1647,10 @@ static void *agent_worker_main(void *arg) {
         }
 
         /* Bank-4 Causal Episode + O(1) Dead-End Table */
+        const char *inv_hint = (act.kind == ROSIE_AG_TYPE) ? "Ctrl+Z" : "Escape";
         (void)rosie_cu_mem_record_episode(
             &a->mem, a->plan_idx, node_hash_before, node_hash_after, step_desc,
-            act.kind == ROSIE_AG_KEY ? "Escape" : "Ctrl+Z",
+            inv_hint,
             step_ok ? ROSIE_EP_VERIFIED : ROSIE_EP_NOOP_FAILED, post_us
         );
 
@@ -1717,6 +1765,7 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->last_act_sig[0] = '\0';
     a->last_act_ok = false;
     a->unchanged_streak = 0u;
+    a->backstep_count = 0u;
     a->n_banned_sigs = 0u;
     a->n_plan_steps = 0u;
     a->plan_idx = 0u;

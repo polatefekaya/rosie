@@ -63,8 +63,55 @@ static bool find_pair(const char *dir, const char *model_f, const char *mmproj_f
     return false;
 }
 
-static void resolve_paths(RosieVisionSpecialist *vs) {
+static bool find_any_vlm_in_dir(const char *dir, const char *match_substr,
+                                char *m_out, size_t mcap, char *p_out, size_t pcap) {
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) return false;
+    char best_m[512] = "", best_p[512] = "";
+    const char *name = NULL;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        if (!g_str_has_suffix(name, ".gguf") || strstr(name, "mmproj") != NULL) continue;
+        if (match_substr && *match_substr && strstr(name, match_substr) == NULL) continue;
+        /* Look for matching mmproj in same directory */
+        GDir *d2 = g_dir_open(dir, 0, NULL);
+        if (!d2) continue;
+        const char *n2 = NULL;
+        /* Match shared prefix token before first '.' or '-' */
+        char stem[48] = "";
+        size_t sl = 0u;
+        while (name[sl] && name[sl] != '.' && sl + 1u < sizeof(stem)) { stem[sl] = name[sl]; sl++; }
+        stem[sl] = '\0';
+        char short_stem[24] = "";
+        size_t ssl = 0u;
+        while (stem[ssl] && stem[ssl] != '-' && ssl + 1u < sizeof(short_stem)) { short_stem[ssl] = stem[ssl]; ssl++; }
+        short_stem[ssl] = '\0';
+
+        while ((n2 = g_dir_read_name(d2)) != NULL) {
+            if (!g_str_has_suffix(n2, ".gguf") || strstr(n2, "mmproj") == NULL) continue;
+            if ((stem[0] && strstr(n2, stem)) || (short_stem[0] && strlen(short_stem) >= 4u && strstr(n2, short_stem))) {
+                snprintf(best_m, sizeof(best_m), "%s/%s", dir, name);
+                snprintf(best_p, sizeof(best_p), "%s/%s", dir, n2);
+                break;
+            }
+        }
+        g_dir_close(d2);
+        if (best_m[0]) break;
+    }
+    g_dir_close(d);
+    if (best_m[0] && best_p[0]) {
+        rosie_strlcpy(m_out, best_m, mcap);
+        rosie_strlcpy(p_out, best_p, pcap);
+        return true;
+    }
+    return false;
+}
+
+static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec) {
     vs->available = false;
+    vs->model_path[0] = '\0';
+    vs->mmproj_path[0] = '\0';
+
+    if (spec && rosie_str_ieq(spec, "off")) return;
 
     /* 1) Find `rosie-cu-vision-cli` binary */
     const char *home = g_get_home_dir();
@@ -75,6 +122,7 @@ static void resolve_paths(RosieVisionSpecialist *vs) {
         "/usr/local/bin/rosie-cu-vision-cli",
         "./build/rosie-cu-vision-cli",
     };
+    vs->cli_path[0] = '\0';
     for (size_t i = 0; i < ROSIE_ARRAY_LEN(cli_cands); i++) {
         if (cli_cands[i][0] && access(cli_cands[i], X_OK) == 0) {
             rosie_strlcpy(vs->cli_path, cli_cands[i], sizeof(vs->cli_path));
@@ -83,7 +131,7 @@ static void resolve_paths(RosieVisionSpecialist *vs) {
     }
     if (!vs->cli_path[0]) return;
 
-    /* 2) Find model + mmproj (env override -> ~/.local/share/rosie/models -> /mnt/cachy_storage/rosie-models) */
+    /* 2) Env override takes highest priority */
     const char *em = getenv("ROSIE_VISION_MODEL");
     const char *ep = getenv("ROSIE_VISION_MMPROJ");
     if (em && ep && rosie_fs_exists(em) && rosie_fs_exists(ep)) {
@@ -96,6 +144,19 @@ static void resolve_paths(RosieVisionSpecialist *vs) {
     char user_dir[512];
     snprintf(user_dir, sizeof(user_dir), "%s/.local/share/rosie/models", home ? home : "");
     const char *dirs[] = { user_dir, "/mnt/cachy_storage/rosie-models" };
+
+    /* 3) Explicit user-selected model substring/name (model-size agnostic!) */
+    if (spec && *spec && !rosie_str_ieq(spec, "auto")) {
+        for (size_t d = 0; d < ROSIE_ARRAY_LEN(dirs); d++) {
+            if (find_any_vlm_in_dir(dirs[d], spec, vs->model_path, sizeof(vs->model_path),
+                                    vs->mmproj_path, sizeof(vs->mmproj_path))) {
+                vs->available = true;
+                return;
+            }
+        }
+    }
+
+    /* 4) Preferred GUI-tuned order, then dynamic fallback to ANY local VLM GGUF+mmproj! */
     static const struct { const char *m; const char *p; } k_models[] = {
         { "UI-Venus-1.5-8B.Q4_K_M.gguf", "UI-Venus-1.5-8B.mmproj-Q8_0.gguf" },
         { "Qwen3VL-8B-Instruct-Q4_K_M.gguf", "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf" },
@@ -109,7 +170,16 @@ static void resolve_paths(RosieVisionSpecialist *vs) {
                 return;
             }
         }
+        if (find_any_vlm_in_dir(dirs[d], NULL, vs->model_path, sizeof(vs->model_path),
+                                vs->mmproj_path, sizeof(vs->mmproj_path))) {
+            vs->available = true;
+            return;
+        }
     }
+}
+
+static void resolve_paths(RosieVisionSpecialist *vs) {
+    resolve_paths_with_spec(vs, "auto");
 }
 
 static void stop_worker_locked(RosieVisionSpecialist *vs) {
@@ -305,6 +375,14 @@ void rosie_vision_specialist_free(RosieVisionSpecialist *vs) {
 
 bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs) {
     return vs && vs->available;
+}
+
+void rosie_vision_specialist_select(RosieVisionSpecialist *vs, const char *model_spec) {
+    if (!vs) return;
+    pthread_mutex_lock(&vs->mu);
+    stop_worker_locked(vs);
+    resolve_paths_with_spec(vs, model_spec ? model_spec : "auto");
+    pthread_mutex_unlock(&vs->mu);
 }
 
 void rosie_vision_specialist_unload(RosieVisionSpecialist *vs) {

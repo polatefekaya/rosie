@@ -52,7 +52,10 @@ static void on_sfx_process(void *userdata) {
         if (copy < (size_t)max_frames) {
             memset(dst + copy, 0, ((size_t)max_frames - copy) * sizeof(float));
             job->tail_empty++;
-            if (cancelled || job->tail_empty >= 3) {
+            /* Let PipeWire drain its hardware playback ring completely before closing stream
+             * (~350 ms for speech streams so endings never clip, while barge-in exits in <20 ms!). */
+            int drain_need = (job->total > (size_t)(job->sample_rate / 2)) ? 18 : 5;
+            if (cancelled || job->tail_empty >= drain_need) {
                 atomic_store(&job->done, true);
                 pw_thread_loop_signal(job->loop, false);
             }
@@ -125,8 +128,8 @@ static bool pw_run_job_sync(PwSoundJob *job) {
     if (pw_stream_connect(job->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) == 0 &&
         pw_thread_loop_start(job->loop) == 0) {
         ok = true;
-        int max_wait_s = (int)(job->total / (size_t)(job->sample_rate > 0 ? job->sample_rate : 16000)) + 2;
-        if (max_wait_s < 1) max_wait_s = 1;
+        int max_wait_s = (int)(job->total / (size_t)(job->sample_rate > 0 ? job->sample_rate : 16000)) + 4;
+        if (max_wait_s < 2) max_wait_s = 2;
         if (max_wait_s > 60) max_wait_s = 60;
 
         /* Poll in 1-second slices (or wake immediately on done) so barge-in cancel exits fast */

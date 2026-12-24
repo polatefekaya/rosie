@@ -49,30 +49,36 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-#define SET_SURF_W         1440
-#define SET_SURF_H         440
-#define SET_CENTER_W       1160
-#define SET_CENTER_H       460
-#define SET_GLOW_TEX_W     320
-#define SET_GLOW_TEX_H     80
-#define SET_PILL_BROWSE_W  860.0
-#define SET_PILL_SLIDER_W  448.0
-#define SET_PILL_CHOICE_W  486.0
-#define SET_PILL_STUDIO_W  496.0
-#define SET_PILL_H         46
-#define SET_CAT_COUNT      11
-#define SET_MAX_OPTS       10
-#define SET_OPT_SPACING    152.0
-#define SET_CHOICE_SPACING 108.0
-#define SET_VOICE_BARS     22
-#define TEXT_CACHE_CAP     128
-#define TEXT_CACHE_PAD     4.0
+#define SET_SURF_W               1440
+#define SET_SURF_H               440
+#define SET_CENTER_W             1160
+#define SET_CENTER_H             460
+#define SET_GLOW_TEX_W           320
+#define SET_GLOW_TEX_H           80
+#define SET_PILL_BROWSE_W_ROSIE  780.0
+#define SET_PILL_BROWSE_W_SYSTEM 660.0
+#define SET_PILL_SLIDER_W        448.0
+#define SET_PILL_CHOICE_W        486.0
+#define SET_PILL_STUDIO_W        496.0
+#define SET_PILL_H               46
+#define SET_ROSIE_CATS           7
+#define SET_SYSTEM_CATS          5
+#define SET_CAT_COUNT            (SET_ROSIE_CATS + SET_SYSTEM_CATS)
+#define SET_MAX_OPTS             10
+#define SET_OPT_SPACING          152.0
+#define SET_CHOICE_SPACING       108.0
+#define SET_VOICE_BARS           22
+#define SET_MAX_SCAN_VLMS        16
+#define SET_MAX_SCAN_VOICES      16
+#define TEXT_CACHE_CAP           128
+#define TEXT_CACHE_PAD           4.0
 
 typedef struct {
     char            key[96];
@@ -111,8 +117,11 @@ typedef enum {
     OID_DEBUG_MASCOT,       /* hidden developer-only toggle unlocked via Ctrl+Shift+D */
     OID_DEBUG_MASCOT_COLOR, /* hidden developer-only mascot color style (Theme / Rose / Ink) */
     OID_DEBUG_CU_RADAR,     /* hidden developer-only live CU tile/tracker visual radar HUD */
-    /* Model */
+    /* Model & Compute (System Scope) */
+    OID_LLM_PROVIDER,
     OID_HW_TIER,
+    OID_LLM_N_CTX,
+    OID_LLM_THREADS,
     OID_REMOVE_MODELS,
     OID_CLEANUP_MODE,
     OID_SPECULATIVE,
@@ -213,163 +222,180 @@ typedef struct {
     int          opt_count;
 } SettingCat;
 
+/* Dual-Scope Category Registry:
+ *  - Scope 0 (Rosie, indices 0..6): Everyday personal UX & behavior (HUD, Voice, Dictation, Wake, Agent, Meeting, Keys)
+ *  - Scope 1 (System, indices 7..11): Underlying engine, models, compute & hardware (Models, Compute, Engines, Signal, Network)
+ * Toggle cleanly with `Tab` or by clicking the `System ⇥` / `Rosie ⇥` switcher on the right edge of the pill.
+ */
 static const SettingCat kCategories[SET_CAT_COUNT] = {
-    {
-        .name = "Audio",
-        .opt_count = 8,
-        .opts = {
-            { OID_NOISE_GATE,       "Noise Gate",   "Ignore room & fan noise quieter than this dB threshold",      OPT_SLIDER, -60.0,  -10.0,   2.0, true  },
-            { OID_PAUSE_MEDIA,      "Pause Media",  "Auto-pause YouTube/Spotify while speaking, resume on send",   OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_MIC_GAIN,         "Mic Gain",     "Boost or attenuate microphone input sensitivity",             OPT_SLIDER,   0.5,    3.0,   0.1, true  },
-            { OID_CEILING_DB,       "Ceiling",      "Loudness level that hits 100% waveform & SHOUT caption size", OPT_SLIDER, -18.0,   -1.0,   1.0, true  },
-            { OID_PREVIEW_ENABLED,  "Live Preview", "Show real-time floating captions while you speak",            OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_PREVIEW_INTERVAL, "Preview Rate", "How often live preview refreshes while speaking",             OPT_SLIDER, 250.0, 1000.0,  50.0, false },
-            { OID_SOUND_FX,         "Tactile SFX",  "Subtle synthesized wood/glass micro-sounds on actions",       OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_SOUND_VOL,        "SFX Volume",   "Volume of tactile micro-sounds",                              OPT_SLIDER,   0.10,   1.0,  0.05, false },
-        },
-    },
+    /* ==================== SCOPE 0: ROSIE (Everyday UX) ==================== */
     {
         .name = "HUD",
         .opt_count = 7,
         .opts = {
-            { OID_POSITION,         "Position",     "Which screen edge or corner Rosie anchors to",                OPT_CHOICE,   0.0,    6.0,   1.0, false },
-            { OID_THEME,            "Theme",        "3-color ambient glow & waveform color spectrum",              OPT_CHOICE,   0.0,    6.0,   1.0, false },
-            { OID_GLOW_INTENSITY,   "Glow",         "Brightness of the bezel-welded ambient light aura",           OPT_SLIDER,   0.0,    1.8,   0.1, false },
-            { OID_CAPTIONS,         "Captions",     "How your speaking volume scales live floating typography",    OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_EDGE_MARGIN,      "Edge Margin",  "Distance between the floating glass pill and screen edge",    OPT_SLIDER,   8.0,   64.0,   4.0, false },
-            { OID_SIDE_MARGIN,      "Side Margin",  "Horizontal inset when anchored to a left or right corner",    OPT_SLIDER,   8.0,   96.0,   4.0, false },
-            { OID_AUTO_HIDE,        "Auto-Hide",    "How long the completion pill stays visible before fading",    OPT_SLIDER,   1.5,   10.0,   0.5, false },
+            { OID_POSITION,           "Position",     "Which screen edge or corner Rosie anchors to",                OPT_CHOICE,   0.0,    6.0,   1.0, false },
+            { OID_THEME,              "Theme",        "3-color ambient glow & waveform color spectrum",              OPT_CHOICE,   0.0,    6.0,   1.0, false },
+            { OID_GLOW_INTENSITY,     "Glow",         "Brightness of the bezel-welded ambient light aura",           OPT_SLIDER,   0.0,    1.8,   0.1, false },
+            { OID_CAPTIONS,           "Captions",     "How your speaking volume scales live floating typography",    OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_EDGE_MARGIN,        "Edge Margin",  "Distance between the floating glass pill and screen edge",    OPT_SLIDER,   8.0,   64.0,   4.0, false },
+            { OID_SIDE_MARGIN,        "Side Margin",  "Horizontal inset when anchored to a left or right corner",    OPT_SLIDER,   8.0,   96.0,   4.0, false },
+            { OID_AUTO_HIDE,          "Auto-Hide",    "How long the completion pill stays visible before fading",    OPT_SLIDER,   1.5,   10.0,   0.5, false },
             { OID_DEBUG_MASCOT,       "Mascot · Dev", "Hidden debug toggle: pill-less Wild Rose mascot HUD",         OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_DEBUG_MASCOT_COLOR, "Mascot Color", "Mascot ink style: follow Theme, Wild Rose, or Monochrome Ink", OPT_CHOICE,  0.0,    2.0,   1.0, false },
             { OID_DEBUG_CU_RADAR,     "CU Radar · Dev","Hidden debug toggle: live tile & moving-object tracker overlay", OPT_BOOL,  0.0,    1.0,   1.0, false },
         },
     },
     {
-        .name = "Model",
+        .name = "Voice",
         .opt_count = 10,
         .opts = {
-            { OID_HW_TIER,          "Model",        "Local Gemma 4 Audio model or Remote Server",                  OPT_CHOICE,   0.0,    3.0,   1.0, false },
-            { OID_REMOVE_MODELS,    "Remove Models","Delete local cached GGUF models to reclaim disk space",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_CLEANUP_MODE,     "Cleanup",      "How much filler & punctuation cleanup Gemma 4 applies",       OPT_CHOICE,   0.0,    3.0,   1.0, false },
-            { OID_SPECULATIVE,      "Fast Draft",   "Use 94 MB MTP speculative decoding for faster output",        OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_KV_CACHE,         "KV Cache",     "Key-value cache precision (FP16 recommended for accuracy)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_APP_AWARE,        "App-Aware",    "Adapt formatting for terminals, IDEs, chat, and prose",       OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_SCREEN_CTX,       "Screen Spell", "0-VRAM active-window vision reference for exact spellings",   OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_IDLE_UNLOAD,      "Idle Unload",  "Automatically free GPU VRAM after being idle",                OPT_CHOICE,   0.0,    4.0,   1.0, false },
-            { OID_ON_DEMAND,        "On-Demand",    "Unload model from VRAM immediately after every dictation",    OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_GAME_MODE,        "Game Mode",    "Auto-unload VRAM when a game or high GPU load is detected",   OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_ENABLED,        "Rosie Voice",  "Local neural speech synthesis (0 MB GPU VRAM)",               OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_VOICE,          "Speaker",      "Rosie's local voice style (auto-discovered voice_styles)",    OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_TTS_SPEED,          "Speak Rate",   "Natural voice playback tempo (1.08× recommended)",            OPT_SLIDER,  0.75,   1.50,  0.05, false },
+            { OID_TTS_VOL,            "Voice Vol",    "Playback loudness of Rosie's spoken replies",                 OPT_SLIDER,  0.10,   1.00,  0.05, false },
+            { OID_TTS_ASK,            "Speak Asks",   "Speak agent questions & confirmation prompts aloud",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_NOTIFY,         "Speak Alerts", "Speak agent stage updates & completion summaries aloud",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_AUTO_LISTEN,    "Auto-Listen",  "Hands-free conversation: auto-open mic right after asks",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_TEST,           "Test Voice",   "Play a live local neural speech sample right now",            OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_SOUND_FX,           "Tactile SFX",  "Subtle synthesized wood/glass micro-sounds on actions",       OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SOUND_VOL,          "SFX Volume",   "Volume of tactile micro-sounds",                              OPT_SLIDER,   0.10,   1.0,  0.05, false },
         },
     },
     {
-        .name = "Lang",
-        .opt_count = 5,
+        .name = "Dictation",
+        .opt_count = 10,
         .opts = {
-            { OID_PRIMARY_LANG,     "Primary",      "Default spoken language on startup",                          OPT_CHOICE,   0.0,    9.0,   1.0, false },
-            { OID_SECONDARY_LANG,   "Secondary",    "Second language toggled via RCtrl + RAlt + RShift",           OPT_CHOICE,   0.0,    9.0,   1.0, false },
-            { OID_TRANSLATE_TARGET, "Translate To", "Target language for one-pass `rosie translate`",              OPT_CHOICE,   0.0,   10.0,   1.0, false },
-            { OID_PRIMARY_THEME,    "Primary Glow", "Ambient glow palette when Primary language is active",        OPT_CHOICE,   0.0,    6.0,   1.0, false },
-            { OID_SECONDARY_THEME,  "Second Glow",  "Ambient glow palette when Secondary language is active",      OPT_CHOICE,   0.0,    6.0,   1.0, false },
+            { OID_PRIMARY_LANG,       "Primary",      "Default spoken language on startup",                          OPT_CHOICE,   0.0,    9.0,   1.0, false },
+            { OID_SECONDARY_LANG,     "Secondary",    "Second language toggled via RCtrl + RAlt + RShift",           OPT_CHOICE,   0.0,    9.0,   1.0, false },
+            { OID_TRANSLATE_TARGET,   "Translate To", "Target language for one-pass `rosie translate`",              OPT_CHOICE,   0.0,   10.0,   1.0, false },
+            { OID_PRIMARY_THEME,      "Primary Glow", "Ambient glow palette when Primary language is active",        OPT_CHOICE,   0.0,    6.0,   1.0, false },
+            { OID_SECONDARY_THEME,    "Second Glow",  "Ambient glow palette when Secondary language is active",      OPT_CHOICE,   0.0,    6.0,   1.0, false },
+            { OID_CLEANUP_MODE,       "Cleanup",      "How much filler & punctuation cleanup Rosie applies",         OPT_CHOICE,   0.0,    3.0,   1.0, false },
+            { OID_APP_AWARE,          "App-Aware",    "Adapt formatting for terminals, IDEs, chat, and prose",       OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PREVIEW_ENABLED,    "Live Preview", "Show real-time floating captions while you speak",            OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_VOICE_CMDS,         "Voice Cmds",   "Enable spoken 'cancel dictation' and language commands",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TRAILING_SEND,      "Trailing Send","Say 'send it' at the end to paste and press Enter",           OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Wake",
         .opt_count = 8,
         .opts = {
-            { OID_WAKE_ENABLED,     "Hey Rosie",    "Hands-free local ONNX wake-word listener (~1% CPU)",          OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_WAKE_THRESHOLD,   "Sensitivity",  "Higher = stricter (fewer false triggers), lower = easier",    OPT_SLIDER,  0.25,   0.85,  0.05, false },
-            { OID_WAKE_VERIFY,      "Wake Verify",  "Stage-2 Gemma 4 Audio gate to block speaker false triggers",  OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_WAKE_COOLDOWN,    "Cooldown",     "Minimum wait between consecutive wake-word triggers",         OPT_SLIDER,  500.,  6000., 250.0, false },
-            { OID_AUTO_STOP,        "Auto-Stop",    "Automatically finish wake-word dictation after silence",      OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_SILENCE_MS,       "Silence Wait", "Pause duration before auto-stop finishes your dictation",     OPT_SLIDER, 1200.,  6000., 200.0, false },
-            { OID_MAX_WAIT_MS,      "No-Speech Wait","Cancel timeout if you don't start speaking after wake",      OPT_SLIDER, 3000., 20000., 500.0, false },
-            { OID_AUTO_STOP_TOGGLE, "Toggle Stop",  "Also auto-stop on silence for manual hotkey recordings",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_WAKE_ENABLED,       "Hey Rosie",    "Hands-free local ONNX wake-word listener (~1% CPU)",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_WAKE_THRESHOLD,     "Sensitivity",  "Higher = stricter (fewer false triggers), lower = easier",    OPT_SLIDER,  0.25,   0.85,  0.05, false },
+            { OID_WAKE_VERIFY,        "Wake Verify",  "Stage-2 audio gate to block speaker false triggers",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_WAKE_COOLDOWN,      "Cooldown",     "Minimum wait between consecutive wake-word triggers",         OPT_SLIDER,  500.,  6000., 250.0, false },
+            { OID_AUTO_STOP,          "Auto-Stop",    "Automatically finish wake-word dictation after silence",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SILENCE_MS,         "Silence Wait", "Pause duration before auto-stop finishes your dictation",     OPT_SLIDER, 1200.,  6000., 200.0, false },
+            { OID_MAX_WAIT_MS,        "No-Speech Wait","Cancel timeout if you don't start speaking after wake",      OPT_SLIDER, 3000., 20000., 500.0, false },
+            { OID_AUTO_STOP_TOGGLE,   "Toggle Stop",  "Also auto-stop on silence for manual hotkey recordings",      OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
     {
-        .name = "Controls",
-        .opt_count = 8,
+        .name = "Agent",
+        .opt_count = 6,
         .opts = {
-            { OID_VOICE_CMDS,       "Voice Cmds",   "Enable spoken 'cancel dictation' and language commands",      OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_TRAILING_SEND,    "Trailing Send","Say 'send it' at the end to paste and press Enter",           OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_TRAILING_SPACE,   "Trailing Space","Append a space after pasting so back-to-back dictations flow",OPT_BOOL,    0.0,    1.0,   1.0, false },
-            { OID_RESTORE_CLIP,     "Restore Clip", "Preserve your previous clipboard contents after pasting",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_MAX_RECORD,       "Max Record",   "Safety cap on maximum single recording duration",             OPT_CHOICE,   0.0,    4.0,   1.0, false },
-            { OID_DOUBLE_TAP,       "Double-Tap",   "Double-tap hotkey window for pause/resume",                   OPT_SLIDER, 200.0,  800.0,  20.0, false },
-            { OID_HIST_RAM,         "RAM History",  "Number of recent dictations kept in fast memory",             OPT_CHOICE,   0.0,    7.0,   1.0, false },
-            { OID_HIST_DISK,        "Disk History", "Persist recent dictations across reboots for Ctrl+Alt+H",     OPT_CHOICE,   0.0,    7.0,   1.0, false },
+            { OID_AG_ENABLED,         "Agent Mode",   "Enable voice & CLI autonomous hybrid desktop agent",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_AG_SAFETY,          "Safety Tier",  "Strict confirms writes, Balanced auto-runs safe tasks",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_AG_MAX_STEPS,       "Step Budget",  "Maximum autonomous steps per mission (or Unlimited)",         OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_AG_WATCH,           "Watch Alerts", "Send milestone updates when watched CLIs/builds settle",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_AG_UIJIT,           "UI-JIT Learn", "Compile & replay verified workflows at 0 LLM calls",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_AG_RESET_JIT,       "UI-JIT Cache", "Clear learned topological workflow graph (uijit.bin)",        OPT_CHOICE,   0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Meeting",
         .opt_count = 9,
         .opts = {
-            { OID_MTG_CAPTURE,      "Capture",      "Dual (Mic + System) for calls or System Only for videos",     OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_MTG_ARCHIVE,      "Audio Store",  "Text-Only (private) or seekable Opus archive (~11 MB/hr)",    OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_MTG_TEMPLATE,     "Template",     "Default structured summary template for finished meetings",   OPT_CHOICE,   0.0,    5.0,   1.0, false },
-            { OID_MTG_NUDGE,        "Call Nudge",   "Show gentle corner toast when a Zoom/Meet/Discord call runs", OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_MTG_SUBTITLES,    "Subtitles",    "Live borderless system-audio captions or translation",        OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_MTG_DIARIZE,      "Diarize",      "Cluster remote voices into Speaker 1, Speaker 2, etc.",       OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_MTG_RUN_SUBS,     "Start Subs",   "Start System-Only Live Subtitles right now",                  OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_MTG_TRANSCRIBE,   "Transcribe",   "Pick a local audio or video file to transcribe into Vault",   OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_MTG_VAULT,        "Open Vault",   "Browse past meeting summaries, bookmarks & transcripts",      OPT_CHOICE,   0.0,    1.0,   1.0, false },
-        },
-    },
-    {
-        .name = "Agent",
-        .opt_count = 8,
-        .opts = {
-            { OID_AG_ENABLED,       "Agent Mode",   "Enable voice & CLI autonomous hybrid desktop agent",          OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_AG_SAFETY,        "Safety Tier",  "Strict confirms writes, Balanced auto-runs safe tasks",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_AG_MAX_STEPS,     "Max Steps",    "Maximum autonomous steps before pausing for guidance",        OPT_SLIDER,   4.0,   24.0,   2.0, false },
-            { OID_AG_OCR,           "C17 OCR",      "Pure-C17 PP-OCRv4 text grounding (0 MB GPU VRAM)",            OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_AG_VISION,        "8B Vision",    "On-demand UI-Venus-1.5-8B for dark/unlabeled UI clicks",      OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_AG_UIJIT,         "UI-JIT Learn", "Compile & replay verified workflows at 0 LLM calls",          OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_AG_WATCH,         "Watch Alerts", "Send milestone updates when watched CLIs/builds settle",      OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_AG_RESET_JIT,     "UI-JIT Cache", "Clear learned topological workflow graph (uijit.bin)",        OPT_CHOICE,   0.0,    1.0,   1.0, false },
-        },
-    },
-    {
-        .name = "Voice",
-        .opt_count = 9,
-        .opts = {
-            { OID_TTS_ENABLED,      "Rosie Voice",  "Local Supertonic-3 ONNX speech (EN + TR, 0 MB GPU VRAM)",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_TTS_VOICE,        "Speaker",      "Rosie's local studio voice style (F1-F3 female, M1-M2 male)", OPT_CHOICE,   0.0,    4.0,   1.0, false },
-            { OID_TTS_SPEED,        "Speak Rate",   "Natural voice playback tempo (1.08× recommended)",            OPT_SLIDER,  0.75,   1.50,  0.05, false },
-            { OID_TTS_VOL,          "Voice Vol",    "Playback loudness of Rosie's spoken replies",                 OPT_SLIDER,  0.10,   1.00,  0.05, false },
-            { OID_TTS_STEPS,        "Quality",      "Flow-matching synthesis steps (Fast / Crisp / Studio)",       OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_TTS_ASK,          "Speak Asks",   "Speak agent questions & confirmation prompts aloud",          OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_TTS_NOTIFY,       "Speak Alerts", "Speak agent stage updates & completion summaries aloud",      OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_TTS_AUTO_LISTEN,  "Auto-Listen",  "Hands-free conversation: auto-open mic right after asks",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_TTS_TEST,         "Test Voice",   "Play a live local neural speech sample right now",            OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_CAPTURE,        "Capture",      "Dual (Mic + System) for calls or System Only for videos",     OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_ARCHIVE,        "Audio Store",  "Text-Only (private) or seekable Opus archive (~11 MB/hr)",    OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_TEMPLATE,       "Template",     "Default structured summary template for finished meetings",   OPT_CHOICE,   0.0,    5.0,   1.0, false },
+            { OID_MTG_NUDGE,          "Call Nudge",   "Show gentle corner toast when a Zoom/Meet/Discord call runs", OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_MTG_SUBTITLES,      "Subtitles",    "Live borderless system-audio captions or translation",        OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_MTG_DIARIZE,        "Diarize",      "Cluster remote voices into Speaker 1, Speaker 2, etc.",       OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_MTG_RUN_SUBS,       "Start Subs",   "Start System-Only Live Subtitles right now",                  OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_TRANSCRIBE,     "Transcribe",   "Pick a local audio or video file to transcribe into Vault",   OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_VAULT,          "Open Vault",   "Browse past meeting summaries, bookmarks & transcripts",      OPT_CHOICE,   0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Keys",
         .opt_count = 9,
         .opts = {
-            { OID_SC_MEETING_HUB,   "Meeting Hub",  "Open Meeting Launcher or live Action Strip",                  OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
-            { OID_SC_MEETING_SUBS,  "Live Subtitles","1-tap System-Only live subtitles & translation",             OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
-            { OID_SC_MEETING_FILE,  "Transcribe",   "Open native file picker to transcribe local audio/video",     OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
-            { OID_SC_MEETING_VAULT, "Meeting Vault","Open the 144 Hz Meeting Vault & Reader directly",             OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
-            { OID_SC_TRANSLATE,     "Translate",    "One-pass speech-to-translated-text dictation",                OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
-            { OID_SC_EDIT,          "Voice Edit",   "Transform highlighted selection by voice",                    OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
-            { OID_SC_HISTORY,       "History",      "Open History Picker (Tab switches to Meetings)",              OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
-            { OID_SC_SETTINGS,      "Settings",     "Open this visual Quick-Settings HUD",                         OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
-            { OID_SC_PASTE_LAST,    "Paste Last",   "Re-paste the most recent dictation",                          OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_MEETING_HUB,     "Meeting Hub",  "Open Meeting Launcher or live Action Strip",                  OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_MEETING_SUBS,    "Live Subtitles","1-tap System-Only live subtitles & translation",             OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_MEETING_FILE,    "Transcribe",   "Open native file picker to transcribe local audio/video",     OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_MEETING_VAULT,   "Meeting Vault","Open the 144 Hz Meeting Vault & Reader directly",             OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_TRANSLATE,       "Translate",    "One-pass speech-to-translated-text dictation",                OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_EDIT,            "Voice Edit",   "Transform highlighted selection by voice",                    OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_HISTORY,         "History",      "Open History Picker (Tab switches to Meetings)",              OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_SETTINGS,        "Settings",     "Open this visual Quick-Settings HUD",                         OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+            { OID_SC_PASTE_LAST,      "Paste Last",   "Re-paste the most recent dictation",                          OPT_SHORTCUT, 0.0,    1.0,   1.0, false },
+        },
+    },
+
+    /* ==================== SCOPE 1: SYSTEM (Engine, Models & Compute) ==================== */
+    {
+        .name = "Models",
+        .opt_count = 4,
+        .opts = {
+            { OID_LLM_PROVIDER,       "Provider",     "Local built-in engine, OpenAI-compatible API, or Remote PC",  OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_HW_TIER,            "Main Model",   "Active local model profile or Remote Server thin-client",     OPT_CHOICE,   0.0,    3.0,   1.0, false },
+            { OID_AG_VISION,          "Visual Model", "On-demand VLM grounder (Auto / Off / any local GGUF+mmproj)", OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_REMOVE_MODELS,      "Remove Models","Delete local cached GGUF models to reclaim disk space",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
         },
     },
     {
-        .name = "Net",
+        .name = "Compute",
+        .opt_count = 7,
+        .opts = {
+            { OID_LLM_N_CTX,          "Context",      "Model context window tokens (larger = deeper agent memory)",  OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_KV_CACHE,           "KV Cache",     "Key-value cache precision (FP16 recommended for accuracy)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_SPECULATIVE,        "Fast Draft",   "Use speculative draft decoding for faster token output",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_LLM_THREADS,        "CPU Threads",  "Worker threads for local inference (Auto = hardware optimum)",OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_IDLE_UNLOAD,        "Idle Unload",  "Automatically free GPU VRAM after being idle",                OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_ON_DEMAND,          "On-Demand",    "Unload model from VRAM immediately after every dictation",    OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_GAME_MODE,          "Game Mode",    "Auto-unload VRAM when a game or high GPU load is detected",   OPT_BOOL,     0.0,    1.0,   1.0, false },
+        },
+    },
+    {
+        .name = "Engines",
+        .opt_count = 7,
+        .opts = {
+            { OID_AG_OCR,             "Local OCR",    "Pure-C17 ONNX OCR text grounding (0 MB GPU VRAM)",            OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SCREEN_CTX,         "Screen Spell", "0-VRAM active-window vision reference for exact spellings",   OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_TTS_STEPS,          "TTS Quality",  "Neural speech flow-matching steps (Fast / Crisp / Studio)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_TRAILING_SPACE,     "Trailing Space","Append a space after pasting so back-to-back dictations flow",OPT_BOOL,    0.0,    1.0,   1.0, false },
+            { OID_RESTORE_CLIP,       "Restore Clip", "Preserve your previous clipboard contents after pasting",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_HIST_RAM,           "RAM History",  "Number of recent dictations kept in fast memory",             OPT_CHOICE,   0.0,    7.0,   1.0, false },
+            { OID_HIST_DISK,          "Disk History", "Persist recent dictations across reboots for History Picker", OPT_CHOICE,   0.0,    7.0,   1.0, false },
+        },
+    },
+    {
+        .name = "Signal",
+        .opt_count = 7,
+        .opts = {
+            { OID_NOISE_GATE,         "Noise Gate",   "Ignore room & fan noise quieter than this dB threshold",      OPT_SLIDER, -60.0,  -10.0,   2.0, true  },
+            { OID_MIC_GAIN,           "Mic Gain",     "Boost or attenuate microphone input sensitivity",             OPT_SLIDER,   0.5,    3.0,   0.1, true  },
+            { OID_CEILING_DB,         "Ceiling",      "Loudness level that hits 100% waveform & SHOUT caption size", OPT_SLIDER, -18.0,   -1.0,   1.0, true  },
+            { OID_PAUSE_MEDIA,        "Pause Media",  "Auto-pause YouTube/Spotify while speaking, resume on send",   OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PREVIEW_INTERVAL,   "Preview Rate", "How often live preview refreshes while speaking",             OPT_SLIDER, 250.0, 1000.0,  50.0, false },
+            { OID_MAX_RECORD,         "Max Record",   "Safety cap on maximum single recording duration",             OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_DOUBLE_TAP,         "Double-Tap",   "Double-tap hotkey window for pause/resume",                   OPT_SLIDER, 200.0,  800.0,  20.0, false },
+        },
+    },
+    {
+        .name = "Network",
         .opt_count = 8,
         .opts = {
-            { OID_SRV_ENABLED,      "Host Server",    "Serve TLS 1.3 binary WebSocket API to phones & desktops",   OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_PAIR_HOST,        "Pair Device",    "Display live scannable QR code & copyable pairing link",    OPT_CHOICE,   0.0,    3.0,   1.0, false },
-            { OID_PAIR_REMOTE,      "Connect Remote", "Paste a pairing link from clipboard & test TLS 1.3 link",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_SRV_PORT,         "Server Port",    "TCP port for Rosie TLS 1.3 WebSocket server",               OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
-            { OID_REM_CODEC,        "Remote Codec",   "Audio wire codec for thin-client mode (Auto/PCM16/Opus)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_SRV_WAKE,         "Remote Wake",    "Allow remote clients to wake an idle local model",          OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_SRV_GAME_PAUSE,   "Game Pause",     "Pause remote inference jobs while Game Mode is active",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_REM_FALLBACK,     "Auto Fallback",  "Fall back to local model if remote server is offline",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SRV_ENABLED,        "Host Server",    "Serve TLS 1.3 binary WebSocket API to phones & desktops",   OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PAIR_HOST,          "Pair Device",    "Display live scannable QR code & copyable pairing link",    OPT_CHOICE,   0.0,    3.0,   1.0, false },
+            { OID_PAIR_REMOTE,        "Connect Remote", "Paste a pairing link from clipboard & test TLS 1.3 link",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_SRV_PORT,           "Server Port",    "TCP port for Rosie TLS 1.3 WebSocket server",               OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
+            { OID_REM_CODEC,          "Remote Codec",   "Audio wire codec for thin-client mode (Auto/PCM16/Opus)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_SRV_WAKE,           "Remote Wake",    "Allow remote clients to wake an idle local model",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SRV_GAME_PAUSE,     "Game Pause",     "Pause remote inference jobs while Game Mode is active",     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_REM_FALLBACK,       "Auto Fallback",  "Fall back to local model if remote server is offline",      OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
 };
@@ -420,7 +446,15 @@ static const char *const kMtgFileLabels[]    = { "Choose…", "Open Picker" };
 static const char *const kMtgVaultLabels[]   = { "Browse", "Open Now" };
 static const char *const kAgSafetyNames[]   = { "strict", "balanced", "auto" };
 static const char *const kAgSafetyLabels[]  = { "Strict", "Balanced", "Auto" };
+static const int         kAgStepVals[]      = { 10, 20, 40, 80, 0 };
+static const char *const kAgStepLabels[]    = { "10 steps", "20 steps", "40 steps", "80 steps", "Unlimited" };
 static const char *const kAgResetLabels[]   = { "Keep", "Reset Graph" };
+static const char *const kLlmProvNames[]    = { "local", "openai", "remote" };
+static const char *const kLlmProvLabels[]   = { "Local", "OpenAI API", "Remote PC" };
+static const int         kLlmCtxVals[]      = { 2048, 4096, 8192, 16384, 32768 };
+static const char *const kLlmCtxLabels[]    = { "2K", "4K", "8K", "16K", "32K" };
+static const int         kLlmThrVals[]      = { 0, 4, 8, 12, 16 };
+static const char *const kLlmThrLabels[]    = { "Auto", "4", "8", "12", "16" };
 static const char *const kTtsVoiceNames[]   = { "F1", "F2", "F3", "M1", "M2" };
 static const char *const kTtsVoiceLabels[]  = { "F1 · Rosie", "F2 · Aria", "F3 · Nova", "M1 · Atlas", "M2 · Leo" };
 static const int         kTtsStepVals[]     = { 3, 5, 8 };
@@ -453,10 +487,15 @@ typedef struct {
     CachedMask       text_cache[TEXT_CACHE_CAP];
     int              text_cache_count;
 
-    /* Clean 2-mode state (ZERO 3-row stack!):
+    /* Clean 2-mode + 2-scope state (ZERO 3-row stack!):
+     *  - scope == 0       : Rosie UX (7 tabs: HUD · Voice · Dictation · Wake · Agent · Meeting · Keys)
+     *  - scope == 1       : System Engine (5 tabs: Models · Compute · Engines · Signal · Network)
      *  - editing == false : Browse Mode (focus_rail: true = ←/→ moves categories, false = ←/→ moves options)
      *  - editing == true  : Edit Mode (pill ITSELF morphs into live adjuster + contextual visual preview!)
      */
+    int              scope;
+    int              scope_cat[2];
+    double           scope_btn_x0;
     bool             focus_rail;
     bool             editing;
     bool             closing;
@@ -468,6 +507,21 @@ typedef struct {
     int              last_edge_margin;
     int              last_pill_req_w;
     double           cat_slot_cx[SET_CAT_COUNT]; /* exact proportional centers for click hit-testing */
+
+    /* Dynamic model-agnostic scanners (zero hardcoded parameter labels or fixed model lists!) */
+    char             vlm_names[SET_MAX_SCAN_VLMS][128];
+    char             vlm_labels[SET_MAX_SCAN_VLMS][64];
+    int              vlm_count;
+    char             tts_voice_names[SET_MAX_SCAN_VOICES][32];
+    char             tts_voice_labels[SET_MAX_SCAN_VOICES][48];
+    int              tts_voice_count;
+
+    /* Single-slot debounced TTS & SFX preview state (prevents overlapping voices & clicks!) */
+    GPid             tts_preview_pid;
+    guint            tts_preview_timer_id;
+    char             tts_preview_text[160];
+    char             tts_preview_voice[48];
+    int64_t          last_sfx_preview_us;
 
     /* Real-time Custom Theme Studio (3 HSL color stops + live PipeWire voice preview!) */
     bool             custom_studio;
@@ -666,10 +720,235 @@ static bool settings_places_above(const SettingsApp *s) {
     return !(pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT);
 }
 
+static int scope_cat_start(int scope) {
+    return (scope == 1) ? SET_ROSIE_CATS : 0;
+}
+
+static int scope_cat_count(int scope) {
+    return (scope == 1) ? SET_SYSTEM_CATS : SET_ROSIE_CATS;
+}
+
+static double scope_browse_pill_w(int scope) {
+    return (scope == 1) ? SET_PILL_BROWSE_W_SYSTEM : SET_PILL_BROWSE_W_ROSIE;
+}
+
+/* Single-slot debounced TTS & SFX preview engine:
+ *  - Rapidly scrolling speakers or sliders cancels any pending timer AND sends SIGTERM
+ *    to the previous `rosie speak` child so two voices NEVER talk over each other!
+ */
+static void on_tts_preview_exited(GPid pid, gint status, gpointer ud) {
+    (void)status;
+    SettingsApp *s = (SettingsApp *)ud;
+    if (s && s->tts_preview_pid == pid) {
+        s->tts_preview_pid = 0;
+    }
+    g_spawn_close_pid(pid);
+}
+
+static void settings_cancel_tts_preview(SettingsApp *s) {
+    if (!s) return;
+    if (s->tts_preview_timer_id) {
+        g_source_remove(s->tts_preview_timer_id);
+        s->tts_preview_timer_id = 0;
+    }
+    if (s->tts_preview_pid > 0) {
+        kill((pid_t)s->tts_preview_pid, SIGTERM);
+        s->tts_preview_pid = 0;
+    }
+}
+
+static gboolean on_tts_preview_fire(gpointer ud) {
+    SettingsApp *s = (SettingsApp *)ud;
+    s->tts_preview_timer_id = 0;
+    if (s->closing || !s->cfg.tts_enabled) return G_SOURCE_REMOVE;
+
+    if (s->tts_preview_pid > 0) {
+        kill((pid_t)s->tts_preview_pid, SIGTERM);
+        s->tts_preview_pid = 0;
+    }
+
+    char *argv[] = {
+        "rosie", "speak",
+        s->tts_preview_text[0] ? s->tts_preview_text : "Hi, I am Rosie.",
+        s->tts_preview_voice[0] ? s->tts_preview_voice : "F1",
+        NULL
+    };
+    GPid pid = 0;
+    if (g_spawn_async(NULL, argv, NULL,
+                      G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD |
+                      G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, &pid, NULL) && pid > 0) {
+        s->tts_preview_pid = pid;
+        g_child_watch_add(pid, on_tts_preview_exited, s);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void settings_schedule_tts_preview(SettingsApp *s, const char *text,
+                                          const char *voice, guint delay_ms) {
+    if (!s || !s->cfg.tts_enabled) return;
+    settings_cancel_tts_preview(s);
+    rosie_strlcpy(s->tts_preview_text, text ? text : "Hi, I am Rosie.", sizeof(s->tts_preview_text));
+    rosie_strlcpy(s->tts_preview_voice, (voice && *voice) ? voice : "F1", sizeof(s->tts_preview_voice));
+    s->tts_preview_timer_id = g_timeout_add(delay_ms, on_tts_preview_fire, s);
+}
+
+static void settings_play_sfx_throttled(SettingsApp *s, RosieSfxKind kind, double vol) {
+    if (!s) return;
+    int64_t now = g_get_monotonic_time();
+    if (s->last_sfx_preview_us > 0 && (now - s->last_sfx_preview_us) < 140000) return;
+    s->last_sfx_preview_us = now;
+    rosie_synth_play(kind, vol);
+}
+
+/* Format a GGUF filename into a crisp, parameter-agnostic display label (e.g. "UI-Venus-1.5-8B"). */
+static void settings_pretty_vlm_label(const char *fname, char *out, size_t cap) {
+    const char *base = strrchr(fname, '/');
+    base = base ? base + 1 : fname;
+    rosie_strlcpy(out, base, cap);
+
+    /* Strip trailing .gguf and quantization suffixes (e.g. .Q4_K_M, -Q4_K_M, -Instruct) cleanly. */
+    char *dot = strstr(out, ".gguf");
+    if (dot) *dot = '\0';
+    static const char *const kStrip[] = {
+        ".Q4_K_M", "-Q4_K_M", ".Q4_K_S", "-Q4_K_S", ".Q5_K_M", "-Q5_K_M",
+        ".Q6_K",   "-Q6_K",   ".Q8_0",   "-Q8_0",   "-Instruct", ".Instruct"
+    };
+    for (size_t i = 0; i < sizeof(kStrip) / sizeof(kStrip[0]); i++) {
+        char *p = strstr(out, kStrip[i]);
+        if (p && p > out + 3) *p = '\0';
+    }
+}
+
+static bool dir_has_companion_mmproj(const char *dir, const char *model_fname) {
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) return false;
+    g_autofree char *ml = g_ascii_strdown(model_fname, -1);
+    size_t plen = 0;
+    while (ml[plen] && ml[plen] != '.' && ml[plen] != '-' && plen < 12) plen++;
+    if (plen < 3) plen = MIN(strlen(ml), (size_t)6);
+
+    bool found = false;
+    const char *ent;
+    while ((ent = g_dir_read_name(d)) != NULL) {
+        if (!g_str_has_suffix(ent, ".gguf")) continue;
+        g_autofree char *el = g_ascii_strdown(ent, -1);
+        if (!strstr(el, "mmproj")) continue;
+        if (plen > 0 && strncmp(el, ml, plen) == 0) { found = true; break; }
+        if (plen > 0 && strstr(el, ml))            { found = true; break; }
+        /* Also handle mmproj-<ModelName>... naming */
+        char prefix[16] = "";
+        memcpy(prefix, ml, plen);
+        prefix[plen] = '\0';
+        if (strstr(el, prefix)) { found = true; break; }
+    }
+    g_dir_close(d);
+    return found;
+}
+
+static void settings_add_vlm_candidate(SettingsApp *s, const char *name, const char *label) {
+    if (!s || !name || !*name || s->vlm_count >= SET_MAX_SCAN_VLMS) return;
+    for (int i = 0; i < s->vlm_count; i++) {
+        if (rosie_str_ieq(s->vlm_names[i], name)) return;
+    }
+    int idx = s->vlm_count++;
+    rosie_strlcpy(s->vlm_names[idx], name, sizeof(s->vlm_names[idx]));
+    if (label && *label) {
+        rosie_strlcpy(s->vlm_labels[idx], label, sizeof(s->vlm_labels[idx]));
+    } else {
+        settings_pretty_vlm_label(name, s->vlm_labels[idx], sizeof(s->vlm_labels[idx]));
+    }
+}
+
+static void settings_scan_vlm_dir(SettingsApp *s, const char *dir) {
+    if (!dir || !*dir) return;
+    GDir *d = g_dir_open(dir, 0, NULL);
+    if (!d) return;
+    const char *ent;
+    while ((ent = g_dir_read_name(d)) != NULL) {
+        if (!g_str_has_suffix(ent, ".gguf")) continue;
+        g_autofree char *el = g_ascii_strdown(ent, -1);
+        if (strstr(el, "mmproj") || strstr(el, "whisper") || strstr(el, "draft")) continue;
+        if (!dir_has_companion_mmproj(dir, ent)) continue;
+        settings_add_vlm_candidate(s, ent, NULL);
+    }
+    g_dir_close(d);
+}
+
+static void settings_scan_vlms(SettingsApp *s) {
+    s->vlm_count = 0;
+    settings_add_vlm_candidate(s, "auto", "Auto");
+    settings_add_vlm_candidate(s, "off",  "Off");
+
+    const char *env_dir = g_getenv("ROSIE_MODELS_DIR");
+    if (env_dir && *env_dir) settings_scan_vlm_dir(s, env_dir);
+
+    const char *home = g_get_home_dir();
+    if (home && *home) {
+        g_autofree char *local_dir = g_build_filename(home, ".local", "share", "rosie", "models", NULL);
+        settings_scan_vlm_dir(s, local_dir);
+    }
+    settings_scan_vlm_dir(s, "/mnt/cachy_storage/rosie-models");
+
+    /* Preserve any user-configured custom model path/name even if located outside standard dirs. */
+    if (s->cfg.agent_vision_model && *s->cfg.agent_vision_model &&
+        !rosie_str_ieq(s->cfg.agent_vision_model, "auto") &&
+        !rosie_str_ieq(s->cfg.agent_vision_model, "off")) {
+        settings_add_vlm_candidate(s, s->cfg.agent_vision_model, NULL);
+    }
+}
+
+static void settings_scan_voices(SettingsApp *s) {
+    s->tts_voice_count = 0;
+    const char *home = g_get_home_dir();
+    g_autofree char *vdir = NULL;
+    if (s->cfg.tts_model_dir && *s->cfg.tts_model_dir) {
+        vdir = g_build_filename(s->cfg.tts_model_dir, "voice_styles", NULL);
+    } else if (home && *home) {
+        vdir = g_build_filename(home, ".local", "share", "rosie", "models", "tts", "supertonic3", "voice_styles", NULL);
+    }
+
+    GPtrArray *found = g_ptr_array_new_with_free_func(g_free);
+    if (vdir) {
+        GDir *d = g_dir_open(vdir, 0, NULL);
+        if (d) {
+            const char *ent;
+            while ((ent = g_dir_read_name(d)) != NULL) {
+                if (!g_str_has_suffix(ent, ".json")) continue;
+                size_t slen = strlen(ent) - 5;
+                if (slen == 0 || slen >= 31) continue;
+                g_ptr_array_add(found, g_strndup(ent, slen));
+            }
+            g_dir_close(d);
+        }
+    }
+
+    if (found->len > 0) {
+        g_ptr_array_sort(found, (GCompareFunc)g_strcmp0);
+        for (guint i = 0; i < found->len && s->tts_voice_count < SET_MAX_SCAN_VOICES; i++) {
+            const char *vn = (const char *)g_ptr_array_index(found, i);
+            int idx = s->tts_voice_count++;
+            rosie_strlcpy(s->tts_voice_names[idx], vn, sizeof(s->tts_voice_names[idx]));
+            const char *pretty = vn;
+            for (int k = 0; k < 5; k++) {
+                if (rosie_str_ieq(kTtsVoiceNames[k], vn)) { pretty = kTtsVoiceLabels[k]; break; }
+            }
+            rosie_strlcpy(s->tts_voice_labels[idx], pretty, sizeof(s->tts_voice_labels[idx]));
+        }
+    } else {
+        for (int k = 0; k < 5; k++) {
+            int idx = s->tts_voice_count++;
+            rosie_strlcpy(s->tts_voice_names[idx],  kTtsVoiceNames[k],  sizeof(s->tts_voice_names[idx]));
+            rosie_strlcpy(s->tts_voice_labels[idx], kTtsVoiceLabels[k], sizeof(s->tts_voice_labels[idx]));
+        }
+    }
+    g_ptr_array_free(found, TRUE);
+}
+
 static int cat_visible_opt_count(const SettingsApp *s, int cat_idx) {
     if (cat_idx < 0 || cat_idx >= SET_CAT_COUNT) return 0;
     int n = kCategories[cat_idx].opt_count;
-    if (cat_idx == 1 && s && s->debug_unlocked) n = 10; /* Hidden HUD -> Mascot · Dev + Mascot Color + CU Radar · Dev */
+    if (cat_idx == 0 && s && s->debug_unlocked) n = 10; /* Hidden HUD -> Mascot · Dev + Mascot Color + CU Radar · Dev */
     return n;
 }
 
@@ -750,14 +1029,17 @@ static const char *lang_theme_for(const VoxConfig *cfg, const char *lang) {
     return (tn && *tn) ? tn : vox_palette_name(cfg->palette);
 }
 
-static int opt_choice_count(OptId id) {
+static int opt_choice_count(const SettingsApp *s, OptId id) {
     switch (id) {
         case OID_POSITION:           return 7;
         case OID_THEME:              return 7;
         case OID_CAPTIONS:           return 3;
         case OID_DEBUG_MASCOT:       return 3;
         case OID_DEBUG_MASCOT_COLOR: return 3;
+        case OID_LLM_PROVIDER:       return 3;
         case OID_HW_TIER:            return 4;
+        case OID_LLM_N_CTX:          return 5;
+        case OID_LLM_THREADS:        return 5;
         case OID_REMOVE_MODELS:      return 2;
         case OID_CLEANUP_MODE:       return 4;
         case OID_KV_CACHE:           return 3;
@@ -778,8 +1060,10 @@ static int opt_choice_count(OptId id) {
         case OID_MTG_TRANSCRIBE:  return 2;
         case OID_MTG_VAULT:       return 2;
         case OID_AG_SAFETY:       return 3;
+        case OID_AG_MAX_STEPS:    return 5;
+        case OID_AG_VISION:       return (s && s->vlm_count > 0) ? s->vlm_count : 2;
         case OID_AG_RESET_JIT:    return 2;
-        case OID_TTS_VOICE:       return 5;
+        case OID_TTS_VOICE:       return (s && s->tts_voice_count > 0) ? s->tts_voice_count : 5;
         case OID_TTS_STEPS:       return 3;
         case OID_TTS_TEST:        return 2;
         case OID_PAIR_HOST:       return 4;
@@ -789,14 +1073,17 @@ static int opt_choice_count(OptId id) {
     }
 }
 
-static const char *opt_choice_label(OptId id, int idx) {
+static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
     switch (id) {
         case OID_POSITION:           return kPosLabels[CLAMP(idx, 0, 6)];
         case OID_THEME:              return kThemeLabels[CLAMP(idx, 0, 6)];
         case OID_CAPTIONS:           return kCapLabels[CLAMP(idx, 0, 2)];
         case OID_DEBUG_MASCOT:       return kMascotLabels[CLAMP(idx, 0, 2)];
         case OID_DEBUG_MASCOT_COLOR: return kMascotColorLabels[CLAMP(idx, 0, 2)];
+        case OID_LLM_PROVIDER:       return kLlmProvLabels[CLAMP(idx, 0, 2)];
         case OID_HW_TIER:            return kTierLabels[CLAMP(idx, 0, 3)];
+        case OID_LLM_N_CTX:          return kLlmCtxLabels[CLAMP(idx, 0, 4)];
+        case OID_LLM_THREADS:        return kLlmThrLabels[CLAMP(idx, 0, 4)];
         case OID_REMOVE_MODELS:      return kRmModLabels[CLAMP(idx, 0, 1)];
         case OID_CLEANUP_MODE:       return kCleanupLabels[CLAMP(idx, 0, 3)];
         case OID_KV_CACHE:           return kKvLabels[CLAMP(idx, 0, 2)];
@@ -817,8 +1104,14 @@ static const char *opt_choice_label(OptId id, int idx) {
         case OID_MTG_TRANSCRIBE:  return kMtgFileLabels[CLAMP(idx, 0, 1)];
         case OID_MTG_VAULT:       return kMtgVaultLabels[CLAMP(idx, 0, 1)];
         case OID_AG_SAFETY:       return kAgSafetyLabels[CLAMP(idx, 0, 2)];
+        case OID_AG_MAX_STEPS:    return kAgStepLabels[CLAMP(idx, 0, 4)];
+        case OID_AG_VISION:
+            if (s && s->vlm_count > 0) return s->vlm_labels[CLAMP(idx, 0, s->vlm_count - 1)];
+            return idx ? "Off" : "Auto";
         case OID_AG_RESET_JIT:    return kAgResetLabels[CLAMP(idx, 0, 1)];
-        case OID_TTS_VOICE:       return kTtsVoiceLabels[CLAMP(idx, 0, 4)];
+        case OID_TTS_VOICE:
+            if (s && s->tts_voice_count > 0) return s->tts_voice_labels[CLAMP(idx, 0, s->tts_voice_count - 1)];
+            return kTtsVoiceLabels[CLAMP(idx, 0, 4)];
         case OID_TTS_STEPS:       return kTtsStepLabels[CLAMP(idx, 0, 2)];
         case OID_TTS_TEST:        return kTtsTestLabels[CLAMP(idx, 0, 1)];
         case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 3)];
@@ -851,7 +1144,24 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_DEBUG_MASCOT_COLOR: return (double)c->debug_mascot_color;
         case OID_DEBUG_CU_RADAR:     return c->debug_cu_radar ? 1.0 : 0.0;
 
+        case OID_LLM_PROVIDER:
+            if (c->remote_enabled) return 2.0;
+            return (double)find_str_idx(kLlmProvNames, 3, c->llm_provider);
         case OID_HW_TIER:          return (double)current_hw_tier_idx(c);
+        case OID_LLM_N_CTX: {
+            int best = 1;
+            for (int i = 0; i < 5; i++) {
+                if (abs(kLlmCtxVals[i] - c->llm_n_ctx) < abs(kLlmCtxVals[best] - c->llm_n_ctx)) best = i;
+            }
+            return (double)best;
+        }
+        case OID_LLM_THREADS: {
+            int best = 0;
+            for (int i = 0; i < 5; i++) {
+                if (abs(kLlmThrVals[i] - c->llm_threads) < abs(kLlmThrVals[best] - c->llm_threads)) best = i;
+            }
+            return (double)best;
+        }
         case OID_REMOVE_MODELS:    return 0.0;
         case OID_CLEANUP_MODE: {
             for (int i = 0; i < 4; i++) {
@@ -927,14 +1237,35 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_MTG_VAULT:        return 0.0;
         case OID_AG_ENABLED:       return c->agent_enabled ? 1.0 : 0.0;
         case OID_AG_SAFETY:        return (double)find_str_idx(kAgSafetyNames, 3, c->agent_safety_tier);
-        case OID_AG_MAX_STEPS:     return (double)c->agent_max_steps;
+        case OID_AG_MAX_STEPS: {
+            if (c->agent_max_steps <= 0) return 4.0; /* Unlimited */
+            int best = 1;
+            for (int i = 0; i < 4; i++) {
+                if (abs(kAgStepVals[i] - c->agent_max_steps) < abs(kAgStepVals[best] - c->agent_max_steps)) best = i;
+            }
+            return (double)best;
+        }
         case OID_AG_OCR:           return c->agent_ocr_enabled ? 1.0 : 0.0;
-        case OID_AG_VISION:        return c->agent_vision_specialist ? 1.0 : 0.0;
+        case OID_AG_VISION: {
+            const char *vm = (c->agent_vision_model && *c->agent_vision_model)
+                ? c->agent_vision_model
+                : (c->agent_vision_specialist ? "auto" : "off");
+            for (int i = 0; i < s->vlm_count; i++) {
+                if (rosie_str_ieq(s->vlm_names[i], vm)) return (double)i;
+            }
+            return c->agent_vision_specialist ? 0.0 : 1.0;
+        }
         case OID_AG_UIJIT:         return c->agent_uijit_enabled ? 1.0 : 0.0;
         case OID_AG_WATCH:         return c->agent_watch_notify ? 1.0 : 0.0;
         case OID_AG_RESET_JIT:     return 0.0;
         case OID_TTS_ENABLED:      return c->tts_enabled ? 1.0 : 0.0;
-        case OID_TTS_VOICE:        return (double)find_str_idx(kTtsVoiceNames, 5, c->tts_voice);
+        case OID_TTS_VOICE: {
+            const char *vn = (c->tts_voice && *c->tts_voice) ? c->tts_voice : "F1";
+            for (int i = 0; i < s->tts_voice_count; i++) {
+                if (rosie_str_ieq(s->tts_voice_names[i], vn)) return (double)i;
+            }
+            return 0.0;
+        }
         case OID_TTS_SPEED:        return c->tts_speed;
         case OID_TTS_VOL:          return c->tts_volume;
         case OID_TTS_STEPS: {
@@ -1006,7 +1337,7 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
         return;
     }
     if (opt->kind == OPT_CHOICE) {
-        snprintf(buf, cap, "%s", opt_choice_label(opt->id, (int)lrint(v)));
+        snprintf(buf, cap, "%s", opt_choice_label(s, opt->id, (int)lrint(v)));
         return;
     }
     switch (opt->id) {
@@ -1290,13 +1621,13 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_SOUND_FX:
             s->cfg.audio_sound_effects = (raw_val > 0.5);
             rosie_config_write_key(p, "audio", "sound_effects", s->cfg.audio_sound_effects ? "true" : "false");
-            if (s->cfg.audio_sound_effects) rosie_synth_play(ROSIE_SFX_WAKE, s->cfg.audio_sound_volume);
+            if (s->cfg.audio_sound_effects) settings_play_sfx_throttled(s, ROSIE_SFX_WAKE, s->cfg.audio_sound_volume);
             break;
         case OID_SOUND_VOL:
             s->cfg.audio_sound_volume = CLAMP(raw_val, 0.10, 1.0);
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.audio_sound_volume);
             rosie_config_write_key(p, "audio", "sound_volume", tval);
-            rosie_synth_play(ROSIE_SFX_START, s->cfg.audio_sound_volume);
+            settings_play_sfx_throttled(s, ROSIE_SFX_START, s->cfg.audio_sound_volume);
             break;
 
         case OID_POSITION: {
@@ -1398,13 +1729,29 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             rosie_config_write_key(p, "debug", "cu_radar", s->cfg.debug_cu_radar ? "true" : "false");
             break;
 
+        case OID_LLM_PROVIDER: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            free(s->cfg.llm_provider);
+            s->cfg.llm_provider = rosie_strdup(kLlmProvNames[idx]);
+            snprintf(tval, sizeof(tval), "\"%s\"", kLlmProvNames[idx]);
+            rosie_config_write_key(p, "llm", "provider", tval);
+            s->cfg.remote_enabled = (idx == 2);
+            rosie_config_write_key(p, "remote", "enabled", s->cfg.remote_enabled ? "true" : "false");
+            break;
+        }
         case OID_HW_TIER: {
             int idx = CLAMP((int)lrint(raw_val), 0, 3);
             if (idx == 3) {
                 s->cfg.remote_enabled = true;
+                free(s->cfg.llm_provider);
+                s->cfg.llm_provider = rosie_strdup("remote");
+                rosie_config_write_key(p, "llm", "provider", "\"remote\"");
                 rosie_config_write_key(p, "remote", "enabled", "true");
             } else {
                 s->cfg.remote_enabled = false;
+                free(s->cfg.llm_provider);
+                s->cfg.llm_provider = rosie_strdup("local");
+                rosie_config_write_key(p, "llm", "provider", "\"local\"");
                 rosie_config_write_key(p, "remote", "enabled", "false");
                 RosieTierSpec sp = rosie_hw_tier_spec((RosieHwTier)idx);
                 free(s->cfg.llm_model);
@@ -1420,6 +1767,20 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
                 snprintf(tval, sizeof(tval), "%d", sp.n_ctx);
                 rosie_config_write_key(p, "llm", "n_ctx", tval);
             }
+            break;
+        }
+        case OID_LLM_N_CTX: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            s->cfg.llm_n_ctx = kLlmCtxVals[idx];
+            snprintf(tval, sizeof(tval), "%d", s->cfg.llm_n_ctx);
+            rosie_config_write_key(p, "llm", "n_ctx", tval);
+            break;
+        }
+        case OID_LLM_THREADS: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            s->cfg.llm_threads = kLlmThrVals[idx];
+            snprintf(tval, sizeof(tval), "%d", s->cfg.llm_threads);
+            rosie_config_write_key(p, "llm", "threads", tval);
             break;
         }
         case OID_REMOVE_MODELS: {
@@ -1679,19 +2040,31 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             rosie_config_write_key(p, "agent", "safety_tier", tval);
             break;
         }
-        case OID_AG_MAX_STEPS:
-            s->cfg.agent_max_steps = CLAMP((int)lrint(raw_val), 4, 24);
+        case OID_AG_MAX_STEPS: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            s->cfg.agent_max_steps = kAgStepVals[idx];
             snprintf(tval, sizeof(tval), "%d", s->cfg.agent_max_steps);
             rosie_config_write_key(p, "agent", "max_steps", tval);
             break;
+        }
         case OID_AG_OCR:
             s->cfg.agent_ocr_enabled = (raw_val > 0.5);
             rosie_config_write_key(p, "agent", "ocr_enabled", s->cfg.agent_ocr_enabled ? "true" : "false");
             break;
-        case OID_AG_VISION:
-            s->cfg.agent_vision_specialist = (raw_val > 0.5);
-            rosie_config_write_key(p, "agent", "vision_specialist", s->cfg.agent_vision_specialist ? "true" : "false");
+        case OID_AG_VISION: {
+            int max_i = (s->vlm_count > 0) ? (s->vlm_count - 1) : 1;
+            int idx = CLAMP((int)lrint(raw_val), 0, max_i);
+            const char *vname = (s->vlm_count > 0) ? s->vlm_names[idx] : (idx == 0 ? "auto" : "off");
+            free(s->cfg.agent_vision_model);
+            s->cfg.agent_vision_model = rosie_strdup(vname);
+            s->cfg.agent_vision_specialist = !rosie_str_ieq(vname, "off");
+            char qv[160];
+            snprintf(qv, sizeof(qv), "\"%s\"", vname);
+            rosie_config_write_key(p, "agent", "vision_model", qv);
+            rosie_config_write_key(p, "agent", "vision_specialist",
+                                   s->cfg.agent_vision_specialist ? "true" : "false");
             break;
+        }
         case OID_AG_UIJIT:
             s->cfg.agent_uijit_enabled = (raw_val > 0.5);
             rosie_config_write_key(p, "agent", "uijit_enabled", s->cfg.agent_uijit_enabled ? "true" : "false");
@@ -1714,18 +2087,17 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_TTS_ENABLED:
             s->cfg.tts_enabled = (raw_val > 0.5);
             rosie_config_write_key(p, "tts", "enabled", s->cfg.tts_enabled ? "true" : "false");
+            if (!s->cfg.tts_enabled) settings_cancel_tts_preview(s);
             break;
         case OID_TTS_VOICE: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 4);
+            int max_i = (s->tts_voice_count > 0) ? (s->tts_voice_count - 1) : 4;
+            int idx = CLAMP((int)lrint(raw_val), 0, max_i);
+            const char *vn = (s->tts_voice_count > 0) ? s->tts_voice_names[idx] : kTtsVoiceNames[CLAMP(idx, 0, 4)];
             free(s->cfg.tts_voice);
-            s->cfg.tts_voice = rosie_strdup(kTtsVoiceNames[idx]);
-            snprintf(tval, sizeof(tval), "\"%s\"", kTtsVoiceNames[idx]);
+            s->cfg.tts_voice = rosie_strdup(vn);
+            snprintf(tval, sizeof(tval), "\"%s\"", vn);
             rosie_config_write_key(p, "tts", "voice", tval);
-            if (s->cfg.tts_enabled) {
-                char *argv[] = { "rosie", "speak", "Hi, I am Rosie.", (char *)kTtsVoiceNames[idx], NULL };
-                g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                              NULL, NULL, NULL, NULL);
-            }
+            settings_schedule_tts_preview(s, "Hi, I am Rosie.", vn, 220);
             break;
         }
         case OID_TTS_SPEED:
@@ -1761,9 +2133,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             int idx = CLAMP((int)lrint(raw_val), 0, 1);
             if (idx == 1) {
                 const char *v = (s->cfg.tts_voice && *s->cfg.tts_voice) ? s->cfg.tts_voice : "F1";
-                char *argv[] = { "rosie", "speak", "Hello! Rosie is ready to help you hands-free.", (char *)v, NULL };
-                g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                              NULL, NULL, NULL, NULL);
+                settings_schedule_tts_preview(s, "Hello! Rosie is ready to help you hands-free.", v, 10);
             }
             break;
         }
@@ -1831,7 +2201,7 @@ static void settings_step_value(SettingsApp *s, int dir) {
     if (opt->kind == OPT_BOOL) {
         settings_save_and_apply(s, opt, cur > 0.5 ? 0.0 : 1.0);
     } else if (opt->kind == OPT_CHOICE) {
-        int n = opt_choice_count(opt->id);
+        int n = opt_choice_count(s, opt->id);
         int nx = ((int)lrint(cur) + dir + n) % n;
         settings_save_and_apply(s, opt, (double)nx);
     } else {
@@ -2322,70 +2692,101 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
     double rail_hi = 1.0 - 0.30 * foc;
     bool foc_moving = fabs(s->focus_spring.velocity) > 0.02;
 
-    /* 1. BROWSE RAIL: Mathematically even proportional edge-to-edge spacing + silky macOS Dock wave! */
+    /* 1. BROWSE RAIL: Dual-Scope proportional spacing + silky macOS Dock wave + right-edge scope badge! */
     if (br > 0.01) {
         double sx = 1.0, sy = 1.0;
         cairo_surface_get_device_scale(cairo_get_target(cr), &sx, &sy);
         double dev_scale = fmax(1.0, fmax(sx, sy));
 
+        int sc_start  = scope_cat_start(s->scope);
+        int sc_count  = scope_cat_count(s->scope);
+        int local_cur = CLAMP(s->cat_idx - sc_start, 0, sc_count - 1);
+
         double lens   = s->cat_lens.value;
-        bool lens_mov = fabs(s->cat_lens.velocity) > 0.008 || fabs((double)s->cat_idx - lens) > 0.001;
+        bool lens_mov = fabs(s->cat_lens.velocity) > 0.008 || fabs((double)local_cur - lens) > 0.001;
         double dock_k = 1.0 - 0.35 * foc; /* stronger Dock magnification when rail has focus */
+
+        /* Reserve clean right-side slot for the `[System ⇥]` / `[Rosie ⇥]` scope switcher! */
+        const char *scope_lbl = (s->scope == 0) ? "System ⇥" : "Rosie ⇥";
+        const CachedMask *scm = get_cached_mask(s, scope_lbl, 10, 600, dev_scale);
+        double scope_slot_w = (scm ? scm->w : 64.0) + 28.0;
+        double rail_w       = (double)width - scope_slot_w - 6.0;
+        s->scope_btn_x0     = rail_w;
 
         double scs[SET_CAT_COUNT];
         double mags[SET_CAT_COUNT];
         double vis_w[SET_CAT_COUNT];
         double sum_w = 0.0;
-        for (int i = 0; i < SET_CAT_COUNT; i++) {
-            const CachedMask *cm = get_cached_mask(s, kCategories[i].name, 12, 600, dev_scale);
+        for (int li = 0; li < sc_count; li++) {
+            int gi = sc_start + li;
+            const CachedMask *cm = get_cached_mask(s, kCategories[gi].name, 12, 600, dev_scale);
             double bw    = cm ? cm->w : 50.0;
-            double delta = (double)i - lens;
-            mags[i]  = exp(-delta * delta * 1.15);
-            scs[i]   = 0.88 + (0.16 + 0.12 * dock_k) * mags[i];
-            vis_w[i] = bw * scs[i];
-            sum_w   += vis_w[i];
+            double delta = (double)li - lens;
+            mags[li]  = exp(-delta * delta * 1.15);
+            scs[li]   = 0.88 + (0.16 + 0.12 * dock_k) * mags[li];
+            vis_w[li] = bw * scs[li];
+            sum_w    += vis_w[li];
         }
 
-        /* Uniform edge-to-edge gap between EVERY pair of adjacent labels (short & long words look harmonious!) */
         double pad_x = 24.0;
-        double gap   = ((double)width - pad_x * 2.0 - sum_w) / (double)(SET_CAT_COUNT - 1);
-        if (gap < 10.0) {
+        double gap   = (sc_count > 1) ? ((rail_w - pad_x * 2.0 - sum_w) / (double)(sc_count - 1)) : 0.0;
+        if (gap < 10.0 && sc_count > 1) {
             gap   = 10.0;
-            pad_x = ((double)width - (sum_w + gap * (double)(SET_CAT_COUNT - 1))) * 0.5;
+            pad_x = (rail_w - (sum_w + gap * (double)(sc_count - 1))) * 0.5;
         }
         double cur_x = pad_x;
-        for (int i = 0; i < SET_CAT_COUNT; i++) {
-            s->cat_slot_cx[i] = cur_x + vis_w[i] * 0.5;
-            cur_x += vis_w[i] + gap;
+        for (int li = 0; li < sc_count; li++) {
+            int gi = sc_start + li;
+            s->cat_slot_cx[gi] = cur_x + vis_w[li] * 0.5;
+            cur_x += vis_w[li] + gap;
         }
 
         cairo_save(cr);
         draw_rounded_rect(cr, 0.0, 0.0, (double)width, (double)height, (double)height * 0.5);
         cairo_clip(cr);
 
-        for (int i = 0; i < SET_CAT_COUNT; i++) {
-            double gw = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
+        for (int li = 0; li < sc_count; li++) {
+            int gi = sc_start + li;
+            double gw = CLAMP(s->cat_glow[gi].value, 0.0, 1.0);
             if (gw <= 0.01) continue;
 
-            /* Clipped half-ellipse rising softly from y = height (in-place bloom, zero X-jumping!) */
             double ga = gw * rail_hi * br * ep;
-            double gw_rx = fmax(34.0, vis_w[i] * 0.62 + 12.0);
-            paint_soft_aura(s, cr, s->cat_slot_cx[i], (double)height + 2.0, gw_rx + 14.0, 26.0, cols[0], ga * 0.95);
-            paint_soft_aura(s, cr, s->cat_slot_cx[i], (double)height + 2.0, gw_rx * 0.72, 15.0, ac,      ga * 1.05);
+            double gw_rx = fmax(34.0, vis_w[li] * 0.62 + 12.0);
+            paint_soft_aura(s, cr, s->cat_slot_cx[gi], (double)height + 2.0, gw_rx + 14.0, 26.0, cols[0], ga * 0.95);
+            paint_soft_aura(s, cr, s->cat_slot_cx[gi], (double)height + 2.0, gw_rx * 0.72, 15.0, ac,      ga * 1.05);
         }
         cairo_restore(cr);
 
-        for (int i = 0; i < SET_CAT_COUNT; i++) {
-            double gw       = CLAMP(s->cat_glow[i].value, 0.0, 1.0);
-            bool g_moving   = fabs(s->cat_glow[i].velocity) > 0.01;
+        for (int li = 0; li < sc_count; li++) {
+            int gi = sc_start + li;
+            double gw       = CLAMP(s->cat_glow[gi].value, 0.0, 1.0);
+            bool g_moving   = fabs(s->cat_glow[gi].velocity) > 0.01;
             double a  = (0.38 + 0.62 * gw) * rail_hi * br * ep;
             double tr = 0.88 + 0.12 * gw;
             double tg = 0.91 + 0.09 * gw;
             double tb = 0.95 + 0.05 * gw;
-            draw_text_smooth(s, cr, kCategories[i].name, s->cat_slot_cx[i], cy - 1.4 * mags[i] * dock_k,
-                             0, 12, 600, scs[i], tr, tg, tb, a, false,
+            draw_text_smooth(s, cr, kCategories[gi].name, s->cat_slot_cx[gi], cy - 1.4 * mags[li] * dock_k,
+                             0, 12, 600, scs[li], tr, tg, tb, a, false,
                              g_moving || lens_mov || ed_moving || foc_moving);
         }
+
+        /* Sleek 1px hairline separator + interactive Scope Switcher (`System ⇥` / `Rosie ⇥`) */
+        double div_x = round(rail_w) + 0.5;
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.14 * br * ep);
+        cairo_set_line_width(cr, 1.0);
+        cairo_move_to(cr, div_x, 12.0);
+        cairo_line_to(cr, div_x, (double)height - 12.0);
+        cairo_stroke(cr);
+
+        double badge_cx = rail_w + ((double)width - rail_w) * 0.5 - 3.0;
+        if (s->scope == 1) {
+            paint_soft_aura(s, cr, badge_cx, cy, 34.0, 14.0, ac, 0.45 * br * ep);
+        }
+        draw_text_smooth(s, cr, scope_lbl, badge_cx, cy, 0, 10, 600, 1.0,
+                         (s->scope == 1) ? ac.r : 0.78,
+                         (s->scope == 1) ? ac.g : 0.83,
+                         (s->scope == 1) ? ac.b : 0.90,
+                         (s->scope == 1 ? 0.92 : 0.62) * br * ep, false, ed_moving);
     }
 
     /* 2. EDIT MODE INSIDE THE MORPHED PILL (slider / live PipeWire mic bar / choice strip / Custom Studio!) */
@@ -2642,7 +3043,7 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
 
         } else if (ea_std > 0.01) {
             /* Choices & Booleans gliding horizontally inside the morphed frosted pill! */
-            int n = opt_choice_count(opt->id);
+            int n = opt_choice_count(s, opt->id);
             double cur = s->choice_spring.value;
             double mid_x = (double)width * 0.5;
 
@@ -2663,7 +3064,7 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
                 double tr = 0.88 + (ac.r - 0.88) * focus_w;
                 double tg = 0.92 + (ac.g - 0.92) * focus_w;
                 double tb = 0.96 + (ac.b - 0.96) * focus_w;
-                draw_text_dof(s, cr, opt_choice_label(opt->id, i), cx, cy, 0, 12, 600, sc, blur_mix,
+                draw_text_dof(s, cr, opt_choice_label(s, opt->id, i), cx, cy, 0, 12, 600, sc, blur_mix,
                               tr, tg, tb, fade, false, ch_moving || ed_moving || st_moving);
             }
         }
@@ -2869,6 +3270,36 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
                         ? "\"uh fix the bug\"  →  \"Uh, fix the bug.\""
                         : "\"uh fix the bug\"  →  \"uh fix the bug\""));
             draw_text_smooth(s, cr, out_ex, opt_cx, prev_y, 0, 13, 600, 1.0, ac.r, ac.g, ac.b, ea, true, ed_moving);
+
+        } else if (opt->id == OID_LLM_PROVIDER) {
+            char spec[180];
+            if (s->cfg.remote_enabled) {
+                snprintf(spec, sizeof(spec), "Remote PC  ·  %s:%d  ·  0 GB local VRAM",
+                         (s->cfg.remote_host && *s->cfg.remote_host) ? s->cfg.remote_host : "unpaired",
+                         s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
+            } else if (s->cfg.llm_provider && rosie_str_ieq(s->cfg.llm_provider, "openai")) {
+                snprintf(spec, sizeof(spec), "OpenAI-Compatible API  ·  %s",
+                         (s->cfg.llm_url && *s->cfg.llm_url) ? s->cfg.llm_url : "configure [llm] url");
+            } else {
+                snprintf(spec, sizeof(spec), "Local Engine  ·  %s  ·  ctx %d",
+                         (s->cfg.llm_model && *s->cfg.llm_model) ? s->cfg.llm_model : "auto",
+                         s->cfg.llm_n_ctx);
+            }
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
+
+        } else if (opt->id == OID_AG_VISION) {
+            char spec[180];
+            const char *vm = (s->cfg.agent_vision_model && *s->cfg.agent_vision_model)
+                ? s->cfg.agent_vision_model : "auto";
+            if (rosie_str_ieq(vm, "off")) {
+                snprintf(spec, sizeof(spec), "Off  ·  Uses Local OCR + Main Model only (0 extra VRAM)");
+            } else if (rosie_str_ieq(vm, "auto")) {
+                snprintf(spec, sizeof(spec), "Auto  ·  Best local VLM on demand  ·  %d local VLM(s) found",
+                         MAX(0, s->vlm_count - 2));
+            } else {
+                snprintf(spec, sizeof(spec), "Pinned VLM  ·  %s  (0 MB idle VRAM)", vm);
+            }
+            draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 12, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
         } else if (opt->id == OID_HW_TIER) {
             int ti = current_hw_tier_idx(&s->cfg);
@@ -3180,7 +3611,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     s->anim_time += dt;
 
     const SettingOpt *opt = current_opt(s);
-    double target_pw = SET_PILL_BROWSE_W;
+    double target_pw = scope_browse_pill_w(s->scope);
     if (s->editing) {
         if (s->custom_studio)             target_pw = SET_PILL_STUDIO_W;
         else if (opt->id == OID_CAPTIONS) target_pw = SET_PILL_STUDIO_W;
@@ -3214,9 +3645,10 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
             vox_spring_reset(&s->cat_glow[i], tg);
         }
     }
-    vox_spring_step(&s->cat_lens, (double)s->cat_idx, dt);
-    if (fabs((double)s->cat_idx - s->cat_lens.value) < 0.001 && fabs(s->cat_lens.velocity) < 0.008) {
-        vox_spring_reset(&s->cat_lens, (double)s->cat_idx);
+    double target_lens = (double)(s->cat_idx - scope_cat_start(s->scope));
+    vox_spring_step(&s->cat_lens, target_lens, dt);
+    if (fabs(target_lens - s->cat_lens.value) < 0.001 && fabs(s->cat_lens.velocity) < 0.008) {
+        vox_spring_reset(&s->cat_lens, target_lens);
     }
     vox_spring_step(&s->pill_kick, 0.0, dt);
     if (fabs(s->pill_kick.value) < 0.12 && fabs(s->pill_kick.velocity) < 1.0) {
@@ -3324,6 +3756,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
 }
 
 static void settings_finish_close(SettingsApp *s) {
+    settings_cancel_tts_preview(s);
     custom_theme_flush_save(s);
     cap_tuner_flush_save(s);
     s->custom_studio = false;
@@ -3346,6 +3779,7 @@ static void settings_finish_close(SettingsApp *s) {
 
 static void settings_close(SettingsApp *s) {
     if (s->closing) return;
+    settings_cancel_tts_preview(s);
     if (s->cfg.audio_sound_effects) {
         rosie_synth_play(ROSIE_SFX_HIDE, s->cfg.audio_sound_volume);
     }
@@ -3396,14 +3830,48 @@ static void settings_move_position_2d(SettingsApp *s, int dx, int dy) {
 }
 
 static void settings_switch_category(SettingsApp *s, int next_idx, int dir) {
-    if (next_idx == s->cat_idx) return;
+    if (next_idx < 0 || next_idx >= SET_CAT_COUNT || next_idx == s->cat_idx) return;
     s->prev_cat_idx = s->cat_idx;
     s->prev_opt_val = s->opt_spring.value;
     s->cat_swap_dir = (dir >= 0) ? +1 : -1;
     s->cat_idx      = next_idx;
+    s->scope        = (next_idx >= SET_ROSIE_CATS) ? 1 : 0;
+    s->scope_cat[s->scope] = next_idx;
     s->pill_kick.velocity += 110.0; /* gentle fluid macOS Dock width breath on category glide */
     vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
     vox_spring_reset(&s->cat_swap_spring, 0.0);
+}
+
+static void settings_switch_scope(SettingsApp *s) {
+    if (!s) return;
+    custom_theme_flush_save(s);
+    cap_tuner_flush_save(s);
+    s->custom_studio = false;
+    s->editing       = false;
+    s->focus_rail    = false;
+
+    int next_scope = 1 - s->scope;
+    int next_cat   = s->scope_cat[next_scope];
+    int sc_start   = scope_cat_start(next_scope);
+    int sc_count   = scope_cat_count(next_scope);
+    if (next_cat < sc_start || next_cat >= sc_start + sc_count) next_cat = sc_start;
+
+    int dir = (next_scope > s->scope) ? +1 : -1;
+    s->prev_cat_idx = s->cat_idx;
+    s->prev_opt_val = s->opt_spring.value;
+    s->cat_swap_dir = dir;
+    s->scope        = next_scope;
+    s->cat_idx      = next_cat;
+    s->scope_cat[next_scope] = next_cat;
+
+    vox_spring_reset(&s->cat_lens, (double)(next_cat - sc_start));
+    vox_spring_reset(&s->opt_spring, (double)s->opt_idx[next_cat]);
+    vox_spring_reset(&s->cat_swap_spring, 0.0);
+    s->pill_kick.velocity += 125.0;
+    if (s->cfg.audio_sound_effects) {
+        settings_play_sfx_throttled(s, ROSIE_SFX_START, s->cfg.audio_sound_volume * 0.75);
+    }
+    sync_mic_meter(s);
 }
 
 static void custom_studio_step_channel(SettingsApp *s, int dir, bool fine) {
@@ -3509,13 +3977,15 @@ static gboolean on_key_pressed(
             s->editing        = false;
             if (s->debug_unlocked) {
                 s->focus_rail = false;
-                settings_switch_category(s, 1, +1); /* HUD */
-                s->opt_idx[1] = 7;                  /* Hidden Mascot · Dev */
+                s->scope      = 0;
+                settings_switch_category(s, 0, -1); /* HUD (index 0 in Rosie scope) */
+                vox_spring_reset(&s->cat_lens, 0.0);
+                s->opt_idx[0] = 7;                  /* Hidden Mascot · Dev */
                 vox_spring_reset(&s->opt_spring, 7.0);
                 rosie_mascot_trigger_wake(&s->debug_mascot);
-            } else if (s->opt_idx[1] >= kCategories[1].opt_count) {
-                s->opt_idx[1] = kCategories[1].opt_count - 1;
-                if (s->cat_idx == 1) vox_spring_reset(&s->opt_spring, (double)s->opt_idx[1]);
+            } else if (s->opt_idx[0] >= kCategories[0].opt_count) {
+                s->opt_idx[0] = kCategories[0].opt_count - 1;
+                if (s->cat_idx == 0) vox_spring_reset(&s->opt_spring, (double)s->opt_idx[0]);
             }
             sync_mic_meter(s);
             return TRUE;
@@ -3604,14 +4074,8 @@ static gboolean on_key_pressed(
     }
 
     if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
-        int dir = (keyval == GDK_KEY_ISO_Left_Tab || (state & GDK_SHIFT_MASK)) ? -1 : +1;
-        custom_theme_flush_save(s);
-        cap_tuner_flush_save(s);
-        s->custom_studio = false;
-        s->editing       = false;
-        s->focus_rail    = false;
-        settings_switch_category(s, (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT, dir);
-        sync_mic_meter(s);
+        /* Tab cleanly toggles between Scope 0 (Rosie UX) and Scope 1 (System Engine)! */
+        settings_switch_scope(s);
         return TRUE;
     }
 
@@ -3631,7 +4095,10 @@ static gboolean on_key_pressed(
         } else if (s->editing) {
             settings_step_value(s, -1);
         } else if (s->focus_rail) {
-            settings_switch_category(s, (s->cat_idx - 1 + SET_CAT_COUNT) % SET_CAT_COUNT, -1);
+            int st = scope_cat_start(s->scope);
+            int sc = scope_cat_count(s->scope);
+            int li = ((s->cat_idx - st) - 1 + sc) % sc;
+            settings_switch_category(s, st + li, -1);
         } else {
             int n = cat_visible_opt_count(s, s->cat_idx);
             s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] - 1 + n) % n;
@@ -3645,7 +4112,10 @@ static gboolean on_key_pressed(
         } else if (s->editing) {
             settings_step_value(s, +1);
         } else if (s->focus_rail) {
-            settings_switch_category(s, (s->cat_idx + 1) % SET_CAT_COUNT, +1);
+            int st = scope_cat_start(s->scope);
+            int sc = scope_cat_count(s->scope);
+            int li = ((s->cat_idx - st) + 1) % sc;
+            settings_switch_category(s, st + li, +1);
         } else {
             int n = cat_visible_opt_count(s, s->cat_idx);
             s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + 1) % n;
@@ -3755,7 +4225,10 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
     } else if (s->editing) {
         settings_step_value(s, dir);
     } else if (s->focus_rail) {
-        settings_switch_category(s, (s->cat_idx + dir + SET_CAT_COUNT) % SET_CAT_COUNT, dir);
+        int st = scope_cat_start(s->scope);
+        int sc = scope_cat_count(s->scope);
+        int li = ((s->cat_idx - st) + dir + sc) % sc;
+        settings_switch_category(s, st + li, dir);
     } else {
         int n = cat_visible_opt_count(s, s->cat_idx);
         s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n;
@@ -3770,12 +4243,20 @@ static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, g
     if (w <= 0) return;
 
     if (!s->editing) {
-        /* Hit-test against exact proportional category centers */
-        int best = 0;
+        /* Clicking the right-side `System ⇥` / `Rosie ⇥` switcher flips scopes immediately! */
+        if (s->scope_btn_x0 > 0.0 && x >= s->scope_btn_x0) {
+            settings_switch_scope(s);
+            return;
+        }
+        /* Hit-test against exact proportional category centers in active scope */
+        int st = scope_cat_start(s->scope);
+        int sc = scope_cat_count(s->scope);
+        int best = st;
         double best_d = 1e9;
-        for (int i = 0; i < SET_CAT_COUNT; i++) {
-            double d = fabs(x - s->cat_slot_cx[i]);
-            if (d < best_d) { best_d = d; best = i; }
+        for (int li = 0; li < sc; li++) {
+            int gi = st + li;
+            double d = fabs(x - s->cat_slot_cx[gi]);
+            if (d < best_d) { best_d = d; best = gi; }
         }
         int dir = (best >= s->cat_idx) ? +1 : -1;
         s->focus_rail = false;
@@ -3873,7 +4354,7 @@ static void on_activate(GtkApplication *app, gpointer ud) {
     s->wrapper   = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     s->rail_pill = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(s->rail_pill, "settings-pill");
-    gtk_widget_set_size_request(s->rail_pill, (int)SET_PILL_BROWSE_W, SET_PILL_H);
+    gtk_widget_set_size_request(s->rail_pill, (int)SET_PILL_BROWSE_W_ROSIE, SET_PILL_H);
 
     s->rail_area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(s->rail_area, TRUE);
@@ -3904,8 +4385,9 @@ static void on_activate(GtkApplication *app, gpointer ud) {
 }
 
 static gboolean on_sigterm(gpointer ud) {
-    settings_close((SettingsApp *)ud);
-    return G_SOURCE_REMOVE;
+    SettingsApp *s = (SettingsApp *)ud;
+    settings_close(s);
+    return G_SOURCE_CONTINUE; /* removed explicitly on exit in vox_settings_run */
 }
 
 int vox_settings_run(const char *config_path) {
@@ -3946,19 +4428,24 @@ int vox_settings_run(const char *config_path) {
     vox_write_atomic(pid_file, my_pid);
 
     vox_config_load(&s.cfg, s.config_path, NULL, NULL);
+    settings_scan_vlms(&s);
+    settings_scan_voices(&s);
     g_autofree char *colors_path = vox_theme_colors_path();
     vox_theme_load(&s.theme, colors_path);
     s.active_lang = vox_active_language(&s.paths, &s.cfg);
     rosie_hw_probe(&s.hw);
 
+    s.scope            = 0; /* Rosie UX scope */
+    s.scope_cat[0]     = 0; /* HUD */
+    s.scope_cat[1]     = SET_ROSIE_CATS; /* Models */
     s.focus_rail       = false;
     s.editing          = false;
-    s.cat_idx          = 1; /* HUD */
-    s.prev_cat_idx     = 1;
+    s.cat_idx          = 0; /* HUD */
+    s.prev_cat_idx     = 0;
     s.prev_opt_val     = 0.0;
     s.cat_swap_dir     = +1;
     s.last_edge_margin = -1;
-    s.last_pill_req_w  = (int)SET_PILL_BROWSE_W;
+    s.last_pill_req_w  = (int)SET_PILL_BROWSE_W_ROSIE;
 
     s.glow_rgba        = (uint8_t *)g_malloc0((size_t)SET_GLOW_TEX_W * (size_t)SET_GLOW_TEX_H * 4U);
 
@@ -3966,14 +4453,14 @@ int vox_settings_run(const char *config_path) {
     for (int i = 0; i < SET_CAT_COUNT; i++) {
         vox_spring_init(&s.cat_glow[i], (i == s.cat_idx) ? 1.0 : 0.0, 125.0, 22.5);
     }
-    vox_spring_init(&s.cat_lens,             (double)s.cat_idx, 115.0, 21.5);
+    vox_spring_init(&s.cat_lens,             0.0, 115.0, 21.5);
     vox_spring_init(&s.cat_swap_spring,      1.0, 290.0, 35.0);
     vox_spring_init(&s.focus_spring,         1.0, 260.0, 33.0);
     vox_spring_init(&s.opt_spring,           0.0, 260.0, 33.0);
     vox_spring_init(&s.edit_spring,          0.0, 250.0, 32.0);
     vox_spring_init(&s.custom_studio_spring, 0.0, 210.0, 29.0);
     vox_spring_init(&s.custom_stop_lens,     0.0, 130.0, 22.5);
-    vox_spring_init(&s.pill_w_spring,        SET_PILL_BROWSE_W, 220.0, 30.0);
+    vox_spring_init(&s.pill_w_spring,        SET_PILL_BROWSE_W_ROSIE, 220.0, 30.0);
     vox_spring_init(&s.pill_kick,            0.0, 120.0, 18.5);
     vox_spring_init(&s.choice_spring,        0.0, 260.0, 33.0);
     vox_spring_init(&s.meter_spring,         0.0, 320.0, 28.0);
@@ -3985,6 +4472,7 @@ int vox_settings_run(const char *config_path) {
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &s);
     int status = g_application_run(G_APPLICATION(app), 0, NULL);
 
+    settings_cancel_tts_preview(&s);
     if (sig_id) g_source_remove(sig_id);
     unlink(pid_file);
     if (s.mic_stream) vox_audio_backend()->stop(s.mic_stream);

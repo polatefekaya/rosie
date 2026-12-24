@@ -23,8 +23,11 @@ typedef struct RosieVisionSpecialist RosieVisionSpecialist;
 RosieVisionSpecialist *rosie_vision_specialist_new(void);
 void                   rosie_vision_specialist_free(RosieVisionSpecialist *vs);
 
-/* True if a dedicated 8B GUI vision specialist model + mmproj + CLI binary are available. */
+/* True if a dedicated GUI vision specialist model + mmproj + CLI binary are available. */
 bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs);
+
+/* Dynamically select a specific local vision model ("auto", "off", filename, or full path). */
+void rosie_vision_specialist_select(RosieVisionSpecialist *vs, const char *model_spec);
 
 /* Ground `instruction` on an RGB888 screenshot (`W x H`) using Tool-Cortex v5.3.
  * Returns true with exact pixel `(x_out, y_out)` on success. */

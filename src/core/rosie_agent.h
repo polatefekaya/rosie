@@ -34,7 +34,7 @@
 extern "C" {
 #endif
 
-#define ROSIE_AGENT_MAX_STEPS       24
+#define ROSIE_AGENT_MAX_STEPS       80
 #define ROSIE_AGENT_TRAIL_CAP        6
 
 typedef enum {
@@ -69,6 +69,7 @@ typedef enum {
     ROSIE_AG_WATCH,         /* 32-frame cycle-filtered calm watcher + WeaveMem delta */
     ROSIE_AG_NOTIFY,        /* non-blocking progress ping to HUD + OS notification */
     ROSIE_AG_ASK,           /* pause & ask user a question (voice or keyboard reply) */
+    ROSIE_AG_BACKSTEP,      /* Bank-4 causal rollback: step missed target -> retry cleanly */
     ROSIE_AG_DONE,
     ROSIE_AG_ABORT
 } RosieAgentActionKind;
