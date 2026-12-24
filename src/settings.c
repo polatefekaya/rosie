@@ -1255,19 +1255,14 @@ static void settings_populate_blur_list(SettingsApp *s, OptId id, bool preserve_
     if (id == OID_HW_TIER) {
         settings_scan_main_models(s);
         active_idx = settings_active_main_model_idx(s);
-        char hdr[64];
-        snprintf(hdr, sizeof(hdr), "MAIN MODELS  ·  %d AVAILABLE", s->main_model_count);
-        rosie_blur_list_set_chrome(&s->blur_list, hdr,
-                                   "+ Open Models Folder",
-                                   "Drop any .gguf (+ optional mmproj) into ~/.local/share/rosie/models");
+        rosie_blur_list_set_chrome(&s->blur_list, "", "+ Open Folder", "");
         for (int i = 0; i < s->main_model_count; i++) {
             bool act = (i == active_idx);
             rosie_blur_list_add(&s->blur_list,
                                 s->main_model_ids[i],
                                 s->main_model_labels[i],
                                 s->main_model_badges[i],
-                                s->main_model_subs[i],
-                                "Enter Select",
+                                "", "",
                                 act ? ROSIE_BL_ACTIVE : ROSIE_BL_READY,
                                 act);
         }
@@ -1275,107 +1270,69 @@ static void settings_populate_blur_list(SettingsApp *s, OptId id, bool preserve_
         settings_scan_vlms(s);
         const char *vm = (s->cfg.agent_vision_model && *s->cfg.agent_vision_model)
             ? s->cfg.agent_vision_model : (s->cfg.agent_vision_specialist ? "auto" : "off");
-        char hdr[64];
-        snprintf(hdr, sizeof(hdr), "VISUAL MODELS  ·  %d DETECTED", MAX(0, s->vlm_count - 2));
-        rosie_blur_list_set_chrome(&s->blur_list, hdr,
-                                   "+ Open Models Folder",
-                                   "Drop any VLM .gguf + matching mmproj.gguf here");
+        rosie_blur_list_set_chrome(&s->blur_list, "", "+ Open Folder", "");
         for (int i = 0; i < s->vlm_count; i++) {
             bool act = rosie_str_ieq(s->vlm_names[i], vm);
             if (act) active_idx = i;
             bool is_off = rosie_str_ieq(s->vlm_names[i], "off");
             bool is_auto = rosie_str_ieq(s->vlm_names[i], "auto");
-            const char *badge = is_off ? "Disabled" : (is_auto ? "Smart Auto" : "VLM · mmproj");
-            const char *sub   = is_off ? "Uses Local OCR + Main Model only (0 extra VRAM)"
-                              : (is_auto ? "Automatically selects best local VLM on demand"
-                                         : "Pinned local vision grounder (0 MB idle VRAM)");
+            const char *badge = is_off ? "Off" : (is_auto ? "Auto" : "Vision");
             rosie_blur_list_add(&s->blur_list,
                                 s->vlm_names[i],
                                 s->vlm_labels[i],
                                 badge,
-                                sub,
-                                "Enter Select",
+                                "", "",
                                 act ? ROSIE_BL_ACTIVE : (is_off ? ROSIE_BL_MUTED : ROSIE_BL_READY),
                                 act);
         }
     } else if (id == OID_TTS_ENGINE) {
         settings_scan_tts_engines(s);
         const char *cur = (s->cfg.tts_engine && *s->cfg.tts_engine) ? s->cfg.tts_engine : "supertonic3";
-        char hdr[64];
-        snprintf(hdr, sizeof(hdr), "TTS ENGINES  ·  %d INSTALLED", s->tts_engine_count);
-        rosie_blur_list_set_chrome(&s->blur_list, hdr,
-                                   "+ Open TTS Folder",
-                                   "Add any engine folder with run_tts or engine.json (HTTP/ONNX/GPU)");
+        rosie_blur_list_set_chrome(&s->blur_list, "", "+ Open Folder", "");
         for (int i = 0; i < s->tts_engine_count; i++) {
             RosieTtsEngineInfo info;
             bool ok = rosie_tts_engine_probe(s->tts_engine_names[i], &info);
             bool act = rosie_str_ieq(s->tts_engine_names[i], cur);
             if (act) active_idx = i;
-            char badge[40];
-            if (info.device[0] && info.languages[0]) {
-                snprintf(badge, sizeof(badge), "%.18s · %.14s", info.device, info.languages);
-            } else if (info.device[0]) {
-                rosie_strlcpy(badge, info.device, sizeof(badge));
-            } else {
-                rosie_strlcpy(badge, ok ? "Ready" : "Missing", sizeof(badge));
-            }
+            const char *badge = info.device[0] ? info.device : (ok ? "Local" : "Missing");
             rosie_blur_list_add(&s->blur_list,
                                 s->tts_engine_names[i],
                                 info.name[0] ? info.name : s->tts_engine_labels[i],
                                 badge,
-                                info.description[0] ? info.description : "Local pluggable TTS engine",
-                                "Enter Select · Space Test",
+                                "", "",
                                 act ? ROSIE_BL_ACTIVE : (ok ? ROSIE_BL_READY : ROSIE_BL_MUTED),
                                 act);
         }
     } else if (id == OID_TTS_VOICE) {
         settings_scan_voices(s);
         const char *cur = (s->cfg.tts_voice && *s->cfg.tts_voice) ? s->cfg.tts_voice : "F1";
-        const char *eng = (s->cfg.tts_engine && *s->cfg.tts_engine) ? s->cfg.tts_engine : "supertonic3";
-        char hdr[64];
-        snprintf(hdr, sizeof(hdr), "SPEAKERS  ·  %s", eng);
-        rosie_blur_list_set_chrome(&s->blur_list, hdr,
-                                   "+ Open Voices Folder",
-                                   "Drop custom .wav voice clones (Chatterbox) or voice styles here");
+        rosie_blur_list_set_chrome(&s->blur_list, "", "+ Open Folder", "");
         for (int i = 0; i < s->tts_voice_count; i++) {
             bool act = rosie_str_ieq(s->tts_voice_names[i], cur);
             if (act) active_idx = i;
             rosie_blur_list_add(&s->blur_list,
                                 s->tts_voice_names[i],
                                 s->tts_voice_labels[i],
-                                act ? "Active" : "Ready",
-                                "Press Space to preview this speaker live",
-                                "Enter Select · Space Test",
+                                "",
+                                "", "",
                                 act ? ROSIE_BL_ACTIVE : ROSIE_BL_READY,
                                 act);
         }
     } else if (id == OID_AG_SKILLS) {
         settings_scan_skills(s);
         uint32_t cnt = s->skills_store ? s->skills_store->count : 0u;
-        char hdr[64];
-        snprintf(hdr, sizeof(hdr), "SEMANTIC SKILLS  ·  %u SAVED", cnt);
-        rosie_blur_list_set_chrome(&s->blur_list, hdr,
-                                   "+ Open Skills Folder",
-                                   "Say \"Hey Rosie, save that as a skill\" or edit .md playbooks here");
+        rosie_blur_list_set_chrome(&s->blur_list, "", "+ Open Folder", "");
         for (uint32_t i = 0; i < cnt; i++) {
             const RosieSkill *sk = &s->skills_store->items[i];
-            const char *trig = (sk->n_triggers > 0 && sk->triggers[0][0]) ? sk->triggers[0] : "semantic match";
-            char sub[120];
-            if (sk->description[0]) {
-                snprintf(sub, sizeof(sub), "\"%.44s\" · %.64s", trig, sk->description);
-            } else {
-                snprintf(sub, sizeof(sub), "Trigger: \"%.64s\"", trig);
-            }
             rosie_blur_list_add(&s->blur_list,
                                 sk->path,
                                 sk->name[0] ? sk->name : sk->slug,
                                 sk->enabled ? "On" : "Off",
-                                sub,
-                                "Enter Toggle · Del Delete",
+                                "", "",
                                 sk->enabled ? ROSIE_BL_ACTIVE : ROSIE_BL_MUTED,
                                 sk->enabled);
         }
-        active_idx = (cnt > 0u) ? 0 : 0;
+        active_idx = 0;
     }
 
     int init_sel = (prev_sel >= 0) ? prev_sel : active_idx;
