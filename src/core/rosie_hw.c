@@ -268,6 +268,12 @@ RosieVramPlan rosie_hw_plan_vram_offload(const RosieVramPlanInput *in) {
     /* Conservative F16 KV + compute scratch estimate (NEVER assumes KV quantization!) */
     uint64_t kv_scratch_mb = 384ULL + ((uint64_t)n_ctx * 96ULL) / 1024ULL;
     if (kv_scratch_mb < 512ULL) kv_scratch_mb = 512ULL;
+    /* Large multimodal models (>= 8 GiB + ViT mmproj) allocate ~1.2-1.6 GiB of extra Vulkan
+     * compute/attention scratch on 4K image prefill; budget this headroom so partial-RAM
+     * offloading never triggers 99% VRAM eviction thrashing! */
+    if (mmproj_mb > 0ULL && model_mb >= 8000ULL) {
+        kv_scratch_mb += 1280ULL;
+    }
 
     /* 1. Explicit CPU-only mode */
     if (in->requested_layers == 0) {
