@@ -91,6 +91,43 @@ static int mmproj_precision_rank(const char *fname) {
     return rank;
 }
 
+/* Extract the model stem before quantization suffixes (preserving version dots like "1.5" or "2.5"!).
+ * E.g. "UI-Venus-1.5-30B-A3B.i1-IQ4_XS.gguf" -> "UI-Venus-1.5-30B-A3B"
+ *      "Qwen3VL-8B-Instruct-Q4_K_M.gguf"     -> "Qwen3VL-8B-Instruct"
+ */
+static void extract_vlm_model_stem(const char *fname, char *out, size_t cap) {
+    if (!fname || !out || cap == 0u) return;
+    out[0] = '\0';
+    size_t len = strlen(fname);
+    if (len > 5u && rosie_str_ieq(fname + len - 5u, ".gguf")) len -= 5u;
+    if (len >= cap) len = cap - 1u;
+    memcpy(out, fname, len);
+    out[len] = '\0';
+
+    /* Strip trailing quant segment after '.' when not a version digit (e.g. ".Q4_K_M", ".i1-IQ4_XS") */
+    for (size_t i = 0u; out[i]; i++) {
+        if (out[i] == '.' && out[i + 1u] && !g_ascii_isdigit(out[i + 1u])) {
+            out[i] = '\0';
+            break;
+        }
+    }
+    /* Strip trailing "-Q..." / "-IQ..." / "-F16" / "-BF16" quant tag */
+    char *dash = strrchr(out, '-');
+    if (dash && dash > out) {
+        if (dash[1] == 'Q' || dash[1] == 'q' ||
+            strncmp(dash + 1, "IQ", 2) == 0 || strncmp(dash + 1, "iq", 2) == 0 ||
+            rosie_str_ieq(dash + 1, "F16") || rosie_str_ieq(dash + 1, "BF16")) {
+            *dash = '\0';
+        }
+    }
+}
+
+static size_t common_prefix_ci(const char *a, const char *b) {
+    size_t n = 0u;
+    while (a[n] && b[n] && g_ascii_tolower(a[n]) == g_ascii_tolower(b[n])) n++;
+    return n;
+}
+
 static bool find_any_vlm_in_dir(const char *dir, const char *match_substr,
                                 char *m_out, size_t mcap, char *p_out, size_t pcap) {
     GDir *d = g_dir_open(dir, 0, NULL);
@@ -100,29 +137,34 @@ static bool find_any_vlm_in_dir(const char *dir, const char *match_substr,
     while ((name = g_dir_read_name(d)) != NULL) {
         if (!g_str_has_suffix(name, ".gguf") || strstr(name, "mmproj") != NULL) continue;
         if (match_substr && *match_substr && strstr(name, match_substr) == NULL) continue;
-        /* Look for highest-precision matching mmproj (F16/BF16 > Q8_0 > other) in same directory */
+        /* Match the exact model's mmproj (preventing e.g. 8B mmproj pairing with 30B-A3B!),
+         * preferring exact stem match -> longest common prefix -> highest precision (F16/BF16 > Q8_0). */
         GDir *d2 = g_dir_open(dir, 0, NULL);
         if (!d2) continue;
         const char *n2 = NULL;
-        char stem[48] = "";
-        size_t sl = 0u;
-        while (name[sl] && name[sl] != '.' && sl + 1u < sizeof(stem)) { stem[sl] = name[sl]; sl++; }
-        stem[sl] = '\0';
+        char full_stem[96] = "";
+        extract_vlm_model_stem(name, full_stem, sizeof(full_stem));
         char short_stem[24] = "";
         size_t ssl = 0u;
-        while (stem[ssl] && stem[ssl] != '-' && ssl + 1u < sizeof(short_stem)) { short_stem[ssl] = stem[ssl]; ssl++; }
+        while (full_stem[ssl] && full_stem[ssl] != '-' && ssl + 1u < sizeof(short_stem)) {
+            short_stem[ssl] = full_stem[ssl];
+            ssl++;
+        }
         short_stem[ssl] = '\0';
 
-        int best_rank = -1;
+        int best_score = -1;
         char cur_p[512] = "";
         while ((n2 = g_dir_read_name(d2)) != NULL) {
             if (!g_str_has_suffix(n2, ".gguf") || strstr(n2, "mmproj") == NULL) continue;
-            if ((stem[0] && strstr(n2, stem)) || (short_stem[0] && strlen(short_stem) >= 4u && strstr(n2, short_stem))) {
-                int r = mmproj_precision_rank(n2);
-                if (r > best_rank) {
-                    best_rank = r;
-                    snprintf(cur_p, sizeof(cur_p), "%s/%s", dir, n2);
-                }
+            bool exact_stem = (full_stem[0] && strstr(n2, full_stem) != NULL);
+            size_t pref     = common_prefix_ci(full_stem, n2);
+            bool short_hit  = (short_stem[0] && strlen(short_stem) >= 4u && strstr(n2, short_stem) != NULL);
+            if (!exact_stem && pref < 6u && !short_hit) continue;
+
+            int score = (exact_stem ? 1000 : 0) + (int)pref * 10 + mmproj_precision_rank(n2);
+            if (score > best_score) {
+                best_score = score;
+                snprintf(cur_p, sizeof(cur_p), "%s/%s", dir, n2);
             }
         }
         g_dir_close(d2);
