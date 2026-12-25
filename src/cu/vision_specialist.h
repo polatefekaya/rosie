@@ -14,14 +14,28 @@
 #ifndef ROSIE_CU_VISION_SPECIALIST_H
 #define ROSIE_CU_VISION_SPECIALIST_H
 
+#include "core/rosie_config.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 typedef struct RosieVisionSpecialist RosieVisionSpecialist;
 
+/* Optional generalist-to-specialist visual morphology hint callback (invoked ONLY on high entropy). */
+typedef bool (*RosieVisionPriorExpandFn)(void *userdata, const char *instruction,
+                                         char *hint_out, size_t hint_cap);
+
 RosieVisionSpecialist *rosie_vision_specialist_new(void);
 void                   rosie_vision_specialist_free(RosieVisionSpecialist *vs);
+
+/* Apply all optional `[agent]` grounding knobs from `RosieConfig` (zero hardcoded overrides!). */
+void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieConfig *cfg);
+
+/* Attach an optional generalist visual-prior expander (used only when `vision_prior_expand = true`). */
+void rosie_vision_specialist_set_prior_expander(RosieVisionSpecialist *vs,
+                                                RosieVisionPriorExpandFn cb,
+                                                void *userdata);
 
 /* True if a dedicated GUI vision specialist model + mmproj + CLI binary are available. */
 bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs);

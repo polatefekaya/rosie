@@ -118,6 +118,33 @@ char *rosie_gemma_generate_vision(
     double                 *total_ms_out
 );
 
+/* Persistent-KV foveal continuation: appends a 1:1 zoomed crop as turn 2 directly onto the live
+ * Stage-1 global vision KV cache (zero re-encoding of the full screenshot, preserves full-res
+ * global layout context). Returns NULL if no vision KV is active, context would overflow, or
+ * model chat template does not support clean multi-turn continuation (caller falls back to VISION2).
+ */
+char *rosie_gemma_generate_vision_continue(
+    const RosieConfig      *cfg,
+    const char             *user_prompt,
+    const RosieScreenImage *crop_img,
+    float                   temperature,
+    int                     max_tokens,
+    double                 *encode_ms_out,
+    double                 *total_ms_out
+);
+
+/* White-box Stage-1 KV multi-peak coordinate proposals: reuses the live Stage-1 vision KV cache
+ * (zero 2nd image encode!) and branches alternative top-K coordinate digit hypotheses at both the
+ * first coordinate (X/Y) and second coordinate token positions via logit suppression.
+ * Writes up to `max_proposals` candidate JSON strings into `out_bufs` and returns count produced.
+ */
+size_t rosie_gemma_generate_vision_proposals(
+    const RosieConfig *cfg,
+    size_t             max_proposals,
+    int                max_tokens,
+    char             (*out_bufs)[256]
+);
+
 /* Telemetry from the most recent generation call (for diagnostics & A/B benchmarking). */
 typedef struct {
     double      encode_ms;
@@ -130,6 +157,10 @@ typedef struct {
     size_t      spec_accepted;
     bool        spec_active;
     const char *kv_type_name;
+    double      coord_entropy;     /* mean Shannon entropy (nats) over emitted numeric coord tokens */
+    double      coord_max_entropy; /* peak Shannon entropy over emitted numeric coord tokens */
+    double      coord_min_margin;  /* min (p1 - p2) probability margin over numeric coord tokens */
+    size_t      coord_tokens;      /* number of numeric tokens observed (0 = unavailable) */
 } RosieGemmaLastStats;
 
 void rosie_gemma_get_last_stats(RosieGemmaLastStats *out);

@@ -64,8 +64,26 @@ typedef enum {
     ROSIE_GROUND_MODE_ANCHOR_ZOOM,
     ROSIE_GROUND_MODE_ZOOM_BOX,
     ROSIE_GROUND_MODE_BACKTRACKED,
-    ROSIE_GROUND_MODE_ABSENT_REFUSED
+    ROSIE_GROUND_MODE_ABSENT_REFUSED,
+    ROSIE_GROUND_MODE_ZOOM_FAST,
+    ROSIE_GROUND_MODE_PARALLAX,
+    ROSIE_GROUND_MODE_FOVEAL_KV,
+    ROSIE_GROUND_MODE_BEAM_2X2,
+    ROSIE_GROUND_MODE_ENTROPY_FAST
 } RosieGroundMode;
+
+/* Model-agnostic pure-C17 configuration for `rosie_cu_ground_multiscale()`. */
+typedef struct {
+    bool    yx_box_order;       /* true for [ymin,xmin,ymax,xmax] models; false for [x1,y1,x2,y2] */
+    int32_t max_stage1_side;    /* 0 = auto (2560px: native 1080p/2.5K, 4x pixels vs 1280px on 4K/5K) */
+    bool    raw_single_pass;    /* true = Stage-1 only (for honest same-weight A/B evaluation) */
+    bool    enable_entropy_gate;/* white-box coordinate logit entropy/margin gating */
+    bool    enable_foveal_kv;   /* persistent Stage-1 global KV + 1:1 foveal crop continuation */
+    bool    enable_beam_search; /* high-entropy multi-peak KV proposals + 2x2 composite tournament */
+    bool    enable_backtrack;   /* true = Stage-2 honest absence verification + 1x exclusion retry */
+    bool    enable_parallax;    /* true = Stage-3 shifted parallax consensus on tiny/divergent hits */
+    bool    enable_prior_expand;/* optional generalist visual morphology hint on high-entropy misses */
+} RosieCuGroundSpec;
 
 typedef struct {
     bool            ok;
@@ -88,6 +106,24 @@ typedef struct {
     int32_t out_h;
 } RosieFoldGeom;
 
+/* Optional white-box logit telemetry from the most recent vision call (-1 = unavailable). */
+typedef struct {
+    double coord_entropy;     /* mean Shannon entropy (nats) over emitted numeric coord tokens */
+    double coord_max_entropy; /* peak Shannon entropy over emitted numeric coord tokens */
+    double coord_min_margin;  /* min (p1 - p2) top1-top2 margin over numeric coord tokens */
+    size_t coord_tokens;
+} RosieCuVisionMeta;
+
+/* Geometry of a 2x2 composite tournament sheet produced by `rosie_cu_rgb_stitch_2x2()`. */
+typedef struct {
+    size_t      n_tiles;
+    int32_t     cell_side;
+    int32_t     border;
+    int32_t     out_w;
+    int32_t     out_h;
+    RosieCuRect tile_rects[4];
+} RosieStitch2x2Geom;
+
 /* Pluggable Vision Vtable (Dependency Inversion: local libmtmd Gemma 4 | Qwen3-VL | Cloud). */
 typedef struct {
     const char *name;
@@ -104,6 +140,23 @@ typedef struct {
                             const char *sys_prompt, const char *user_prompt,
                             int max_tokens,
                             char *out_buf, size_t out_cap);
+    /* Optional persistent-KV foveal continuation: appends 1:1 crop directly onto Stage-1 global KV. */
+    bool (*ask_vision_continue)(void *ctx,
+                                const uint8_t *rgb_crop, int32_t w, int32_t h,
+                                const char *user_prompt,
+                                int max_tokens,
+                                char *out_buf, size_t out_cap);
+    /* Optional Stage-1 KV multi-peak coordinate proposals (returns count written <= max_proposals). */
+    size_t (*ask_vision_proposals)(void *ctx,
+                                   size_t max_proposals,
+                                   int max_tokens,
+                                   char (*out_bufs)[256]);
+    /* Optional white-box coordinate logit telemetry from the immediately preceding vision call. */
+    bool (*get_last_meta)(void *ctx, RosieCuVisionMeta *meta_out);
+    /* Optional generalist-to-specialist visual morphology cue (invoked ONLY on high entropy). */
+    bool (*expand_visual_prior)(void *ctx,
+                                const char *instruction,
+                                char *hint_out, size_t hint_cap);
 } RosieCuVisionBackend;
 
 bool rosie_cu_rgb_resize_bilinear(const uint8_t *src_rgb, int32_t sw, int32_t sh,
@@ -134,6 +187,19 @@ void rosie_cu_rgb_draw_roi_frame(uint8_t *rgb, int32_t w, int32_t h, RosieCuRect
  * Returns true if enhancement was applied, false if patch already had healthy contrast. */
 bool rosie_cu_rgb_contrast_lens(uint8_t *rgb, int32_t w, int32_t h);
 
+/* Pure-C17 2x2 Composite Contact-Sheet Stitcher for Single-Pass Discriminative Tournaments.
+ * Crops 2..4 regions from `screen_rgb`, resizes each to `cell_side x cell_side`, applies optical
+ * contrast lens on dark patches, stitches with high-contrast dividers + crisp corner badges A/B/C/D.
+ * Caller frees `*out_rgb` with `free()`. */
+bool rosie_cu_rgb_stitch_2x2(const uint8_t *screen_rgb, int32_t W, int32_t H,
+                             const RosieCuRect *tile_rects, size_t n_tiles,
+                             int32_t cell_side, int32_t border,
+                             uint8_t **out_rgb, RosieStitch2x2Geom *geom_out);
+
+/* Exact inverse coordinate map from normalized 0..1000 composite coords -> winning tile index & screen px. */
+bool rosie_cu_stitch_2x2_unmap(const RosieStitch2x2Geom *geom, float nx, float ny,
+                               size_t *tile_idx_out, float *orig_px_out, float *orig_py_out);
+
 /* 3-Scale Geometric Consensus: fuse Global (P0) + 1:1 Context Zoom (P1) + Shifted Parallax (P2).
  * Returns true if a consensus point was selected; sets `*severe_div_out = true` when all views
  * diverge sharply (indicating a hallucination / empty crop that should trigger backtracking). */
@@ -156,9 +222,24 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
 
 bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out);
 
+/* Model-agnostic normalized 0..1000 box/point/absent parser (handles xy, yx, 0..1 floats,
+ * raw >1000 pixels, `<point>`, and `{"absent": true}`). */
+bool rosie_cu_ground_parse_box(const char *raw_text, bool yx_order, int32_t img_w, int32_t img_h,
+                               float *x1_out, float *y1_out, float *x2_out, float *y2_out,
+                               bool *absent_out);
+
 RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *vision_ctx,
                                       const uint8_t *screen_rgb, int32_t W, int32_t H,
                                       const RosieSceneGraph *scene, const char *instruction);
+
+/* Portable, model-agnostic multi-scale visual grounding engine (Stage-1 unstarved native-aspect
+ * scout + Ultrawide folding -> Stage-2 proportional-FOV Context-Preserving VISION2 + Exclusion-Mask
+ * Backtracking -> Stage-3 Adaptive Shifted Parallax + 3-Scale Geometric Consensus).
+ * ZERO GLib / ZERO GTK / ZERO OS dependencies — shared identically on Linux, Windows & macOS! */
+RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision, void *vision_ctx,
+                                             const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                             const char *instruction,
+                                             const RosieCuGroundSpec *spec_opt);
 
 const char *rosie_cu_ground_mode_name(RosieGroundMode mode);
 

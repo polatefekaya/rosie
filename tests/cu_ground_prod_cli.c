@@ -70,9 +70,20 @@ static uint8_t *read_file_bytes(const char *path, size_t *len_out) {
 int main(int argc, char **argv) {
     const char *mode_arg = "specialist"; /* "specialist" | "gemma4" | "hybrid" */
     const char *model_spec = "auto";
+    const char *cfg_path = NULL;
+    int ov_max_side = -1, ov_max_tok = -1;
+    int ov_entropy = -1, ov_foveal = -1, ov_beam = -1, ov_backtrack = -1, ov_prior = -1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode_arg = argv[++i];
         else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_spec = argv[++i];
+        else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) cfg_path = argv[++i];
+        else if (strcmp(argv[i], "--max-side") == 0 && i + 1 < argc) ov_max_side = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) ov_max_tok = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--entropy-gate") == 0 && i + 1 < argc) ov_entropy = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--foveal-kv") == 0 && i + 1 < argc) ov_foveal = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--beam-search") == 0 && i + 1 < argc) ov_beam = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--backtrack") == 0 && i + 1 < argc) ov_backtrack = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--prior-expand") == 0 && i + 1 < argc) ov_prior = atoi(argv[++i]);
     }
 
     bool use_spec  = (strcmp(mode_arg, "specialist") == 0 || strcmp(mode_arg, "hybrid") == 0);
@@ -80,12 +91,22 @@ int main(int argc, char **argv) {
 
     RosieConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    rosie_config_load(&cfg, NULL, NULL, NULL);
+    rosie_config_load(&cfg, cfg_path, NULL, NULL);
+    if (ov_max_side >= 0)  cfg.agent_vision_max_side     = ov_max_side;
+    if (ov_max_tok >= 0)   cfg.agent_vision_max_tokens   = ov_max_tok;
+    if (ov_entropy >= 0)   cfg.agent_vision_entropy_gate = (ov_entropy != 0);
+    if (ov_foveal >= 0)    cfg.agent_vision_foveal_kv    = (ov_foveal != 0);
+    if (ov_beam >= 0)      cfg.agent_vision_beam_search  = (ov_beam != 0);
+    if (ov_backtrack >= 0) cfg.agent_vision_backtrack    = (ov_backtrack != 0);
+    if (ov_prior >= 0)     cfg.agent_vision_prior_expand = (ov_prior != 0);
 
     RosieVisionSpecialist *vs = NULL;
     if (use_spec) {
         vs = rosie_vision_specialist_new();
-        if (vs) rosie_vision_specialist_select(vs, model_spec);
+        if (vs) {
+            rosie_vision_specialist_configure(vs, &cfg);
+            rosie_vision_specialist_select(vs, model_spec);
+        }
         if (!vs || !rosie_vision_specialist_available(vs)) {
             fprintf(stderr, "rosie-cu-ground-prod: specialist unavailable for spec='%s'\n", model_spec);
             rosie_vision_specialist_free(vs);

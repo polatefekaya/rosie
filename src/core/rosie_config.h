@@ -249,6 +249,13 @@ typedef struct {
     bool                    agent_ocr_enabled;       /* local ONNX OCR text grounding (0 MB VRAM, default true) */
     bool                    agent_vision_specialist; /* legacy alias -> vision_model != "off" */
     char                   *agent_vision_model;      /* "auto" | "off" | <any local VLM GGUF filename/path> */
+    int                     agent_vision_max_side;   /* Stage-1 global scout max side px (0=auto 2560, default 2560) */
+    int                     agent_vision_max_tokens; /* 0=auto architecture-aware (3072 dynamic / 1120 gemma4) */
+    bool                    agent_vision_entropy_gate; /* white-box logit entropy gating (default true) */
+    bool                    agent_vision_foveal_kv;    /* persistent global KV + foveal crop append (default true) */
+    bool                    agent_vision_beam_search;  /* high-entropy multi-peak proposals + 2x2 tournament (default true) */
+    bool                    agent_vision_backtrack;    /* Stage-2 absence verification + exclusion retry (default false) */
+    bool                    agent_vision_prior_expand; /* optional generalist visual morphology hint (default false) */
     bool                    agent_uijit_enabled;     /* persistent UI-JIT SLAM workflow learning (default true) */
     bool                    agent_watch_notify;      /* OS/HUD notifications on settled WATCH deltas (default true) */
     char                   *agent_safety_tier;       /* "strict" | "balanced" (default) | "auto" */

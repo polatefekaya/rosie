@@ -18,25 +18,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static const char *const k_v5_sys_stage1 =
-    "You are a precise desktop GUI grounding specialist.\n"
-    "Locate the exact UI element requested by the user on this screenshot.\n"
-    "Reply ONLY with ONE JSON object in 0-1000 normalized coordinates [x1, y1, x2, y2]:\n"
-    "{\"box_2d\": [x1, y1, x2, y2]}";
-
-static const char *const k_v5_sys_zoom_ctx =
-    "You are Rosie's Context-Preserving 1:1 GUI Microscope.\n"
-    "Image 1 is the full desktop with a cyan rectangle marking the zoomed region.\n"
-    "Image 2 is the crisp zoomed view of ONLY that cyan rectangle.\n"
-    "Locate the exact UI element requested by the user INSIDE Image 2.\n"
-    "Reply ONLY with ONE JSON object in 0-1000 normalized coordinates [x1, y1, x2, y2] of Image 2:\n"
-    "{\"box_2d\": [x1, y1, x2, y2]}";
-
-static const char *const k_v5_sys_zoom =
-    "You are a 1:1 desktop GUI microscope. Locate the requested UI element inside this zoomed crop.\n"
-    "Reply ONLY with ONE JSON object in 0-1000 normalized coordinates [x1, y1, x2, y2]:\n"
-    "{\"box_2d\": [x1, y1, x2, y2]}";
-
 struct RosieVisionSpecialist {
     char            cli_path[512];
     char            model_path[512];
@@ -45,6 +26,20 @@ struct RosieVisionSpecialist {
     char            tmp_dir[256];
     bool            available;
     bool            yx_box_order; /* true for Gemma/Gemini [y1,x1,y2,x2]; false for Qwen/Venus/Owl [x1,y1,x2,y2] */
+
+    /* Config-driven optional grounding capabilities (populated from [agent] in config.toml) */
+    int             vision_max_side;
+    int             vision_max_tokens;
+    bool            enable_entropy_gate;
+    bool            enable_foveal_kv;
+    bool            enable_beam_search;
+    bool            enable_backtrack;
+    bool            enable_prior_expand;
+
+    RosieVisionPriorExpandFn prior_cb;
+    void                    *prior_ud;
+    RosieCuVisionMeta        last_meta;
+    bool                     has_last_meta;
 
     pid_t           pid;
     FILE           *to_child;
@@ -245,11 +240,22 @@ static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
         }
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
-        execl(vs->cli_path, vs->cli_path,
-              "--model", vs->model_path,
-              "--mmproj", vs->mmproj_path,
-              "--ctx", "8192",
-              (char *)NULL);
+        char vmax_str[32] = "";
+        if (vs->vision_max_tokens > 0) {
+            snprintf(vmax_str, sizeof(vmax_str), "%d", vs->vision_max_tokens);
+            execl(vs->cli_path, vs->cli_path,
+                  "--model", vs->model_path,
+                  "--mmproj", vs->mmproj_path,
+                  "--ctx", "6144",
+                  "--vision-max-tokens", vmax_str,
+                  (char *)NULL);
+        } else {
+            execl(vs->cli_path, vs->cli_path,
+                  "--model", vs->model_path,
+                  "--mmproj", vs->mmproj_path,
+                  "--ctx", "6144",
+                  (char *)NULL);
+        }
         _exit(127);
     }
 
@@ -283,7 +289,12 @@ static bool write_bin_file(const char *path, const void *data, size_t len) {
     return ok;
 }
 
-static bool parse_worker_text_json(const char *json_line, char *text_out, size_t text_cap) {
+static bool parse_worker_text_json(RosieVisionSpecialist *vs, const char *json_line,
+                                   char *text_out, size_t text_cap) {
+    if (vs) {
+        vs->has_last_meta = false;
+        vs->last_meta = (RosieCuVisionMeta){ -1.0, -1.0, -1.0, 0u };
+    }
     if (!json_line || !text_out || text_cap == 0) return false;
     text_out[0] = '\0';
     g_autoptr(JsonParser) p = json_parser_new();
@@ -291,10 +302,26 @@ static bool parse_worker_text_json(const char *json_line, char *text_out, size_t
     JsonNode *root = json_parser_get_root(p);
     if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return false;
     JsonObject *obj = json_node_get_object(root);
+    if (json_object_has_member(obj, "ok") && !json_object_get_boolean_member(obj, "ok")) {
+        return false;
+    }
     if (!json_object_has_member(obj, "text")) return false;
     const char *t = json_object_get_string_member(obj, "text");
     if (!t) return false;
     rosie_strlcpy(text_out, t, text_cap);
+    if (vs && json_object_has_member(obj, "coord_tokens")) {
+        gint64 ct = json_object_get_int_member(obj, "coord_tokens");
+        if (ct > 0) {
+            vs->last_meta.coord_tokens      = (size_t)ct;
+            vs->last_meta.coord_entropy     = json_object_has_member(obj, "coord_entropy")
+                ? json_object_get_double_member(obj, "coord_entropy") : -1.0;
+            vs->last_meta.coord_max_entropy = json_object_has_member(obj, "coord_max_entropy")
+                ? json_object_get_double_member(obj, "coord_max_entropy") : -1.0;
+            vs->last_meta.coord_min_margin  = json_object_has_member(obj, "coord_min_margin")
+                ? json_object_get_double_member(obj, "coord_min_margin") : -1.0;
+            vs->has_last_meta = true;
+        }
+    }
     return true;
 }
 
@@ -319,7 +346,7 @@ static bool worker_ask1_locked(RosieVisionSpecialist *vs,
         stop_worker_locked(vs);
         return false;
     }
-    return parse_worker_text_json(line, text_out, text_cap);
+    return parse_worker_text_json(vs, line, text_out, text_cap);
 }
 
 static bool worker_ask2_locked(RosieVisionSpecialist *vs,
@@ -347,39 +374,99 @@ static bool worker_ask2_locked(RosieVisionSpecialist *vs,
         stop_worker_locked(vs);
         return false;
     }
-    return parse_worker_text_json(line, text_out, text_cap);
+    return parse_worker_text_json(vs, line, text_out, text_cap);
 }
 
-/* Model-agnostic box/point parser supporting:
- *   - Qwen3-VL / UI-Venus-1.5 / GUI-Owl / MAI-UI [x1, y1, x2, y2] in 0..1000
- *   - Gemma / Gemini [y1, x1, y2, x2] in 0..1000 (`yx_order = true`)
- *   - 0.0..1.0 float models (handled inside `rosie_cu_ground_parse_response`)
- *   - Raw pixel-coordinate models (`> 1000`, auto-scaled using `img_w`, `img_h`)
- */
-static bool parse_vlm_box(const char *raw, bool yx_order, int32_t img_w, int32_t img_h,
-                          float *x1, float *y1, float *x2, float *y2) {
-    RosieGroundParsed p;
-    if (!rosie_cu_ground_parse_response(raw, &p)) return false;
-    if (p.kind == ROSIE_GROUND_BOX2D) {
-        if (yx_order) {
-            *x1 = p.x1; *y1 = p.y1; *x2 = p.x2; *y2 = p.y2;
-        } else {
-            *x1 = p.y1; *y1 = p.x1; *x2 = p.y2; *y2 = p.x2;
-        }
-    } else if (p.kind == ROSIE_GROUND_XY) {
-        *x1 = *x2 = p.x;
-        *y1 = *y2 = p.y;
-    } else {
+static bool worker_ask_cont_locked(RosieVisionSpecialist *vs,
+                                   const uint8_t *rgb, int32_t w, int32_t h,
+                                   const char *usr_p, int max_tok,
+                                   char *text_out, size_t text_cap) {
+    char p_img[320], p_usr[320];
+    snprintf(p_img, sizeof(p_img), "%s/img_cont.rgb", vs->tmp_dir);
+    snprintf(p_usr, sizeof(p_usr), "%s/usr_cont.txt", vs->tmp_dir);
+    if (!write_bin_file(p_img, rgb, (size_t)w * (size_t)h * 3u) ||
+        !write_bin_file(p_usr, usr_p, strlen(usr_p))) {
         return false;
     }
-    /* Auto-scale raw pixel outputs (> 1000) back to canonical 0..1000 normalized space */
-    if ((*x1 > 1005.0f || *x2 > 1005.0f || *y1 > 1005.0f || *y2 > 1005.0f) && img_w > 0 && img_h > 0) {
-        *x1 = (*x1 / (float)img_w) * 1000.0f;
-        *x2 = (*x2 / (float)img_w) * 1000.0f;
-        *y1 = (*y1 / (float)img_h) * 1000.0f;
-        *y2 = (*y2 / (float)img_h) * 1000.0f;
+    fprintf(vs->to_child, "VISION_CONT %d %d %d %s %s\n", w, h, max_tok, p_img, p_usr);
+    fflush(vs->to_child);
+
+    char line[2048] = "";
+    if (!fgets(line, sizeof(line), vs->from_child)) {
+        stop_worker_locked(vs);
+        return false;
     }
+    return parse_worker_text_json(vs, line, text_out, text_cap);
+}
+
+static size_t worker_propose_locked(RosieVisionSpecialist *vs,
+                                    size_t max_proposals, int max_tok,
+                                    char (*out_bufs)[256]) {
+    if (!vs || !out_bufs || max_proposals == 0u || !vs->to_child || !vs->from_child) return 0u;
+    fprintf(vs->to_child, "VISION_PROPOSE %zu %d\n", max_proposals, max_tok);
+    fflush(vs->to_child);
+
+    char line[4096] = "";
+    if (!fgets(line, sizeof(line), vs->from_child)) {
+        stop_worker_locked(vs);
+        return 0u;
+    }
+    g_autoptr(JsonParser) p = json_parser_new();
+    if (!json_parser_load_from_data(p, line, -1, NULL)) return 0u;
+    JsonNode *root = json_parser_get_root(p);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return 0u;
+    JsonObject *obj = json_node_get_object(root);
+    if (!json_object_has_member(obj, "proposals")) return 0u;
+    JsonArray *arr = json_object_get_array_member(obj, "proposals");
+    if (!arr) return 0u;
+    guint len = json_array_get_length(arr);
+    size_t n = 0u;
+    for (guint i = 0; i < len && n < max_proposals; i++) {
+        const char *s = json_array_get_string_element(arr, i);
+        if (s && *s) {
+            rosie_strlcpy(out_bufs[n++], s, 256u);
+        }
+    }
+    return n;
+}
+
+/* Vision backend vtable adapters delegating to the persistent CLI worker (caller holds vs->mu). */
+static bool spec_be_ask1(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                         const char *sys_p, const char *usr_p, int max_tok,
+                         char *out, size_t out_cap) {
+    return worker_ask1_locked((RosieVisionSpecialist *)ctx, rgb, w, h, sys_p, usr_p, max_tok, out, out_cap);
+}
+
+static bool spec_be_ask2(void *ctx,
+                         const uint8_t *rgb1, int32_t w1, int32_t h1,
+                         const uint8_t *rgb2, int32_t w2, int32_t h2,
+                         const char *sys_p, const char *usr_p, int max_tok,
+                         char *out, size_t out_cap) {
+    return worker_ask2_locked((RosieVisionSpecialist *)ctx,
+                              rgb1, w1, h1, rgb2, w2, h2, sys_p, usr_p, max_tok, out, out_cap);
+}
+
+static bool spec_be_ask_cont(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                             const char *usr_p, int max_tok,
+                             char *out, size_t out_cap) {
+    return worker_ask_cont_locked((RosieVisionSpecialist *)ctx, rgb, w, h, usr_p, max_tok, out, out_cap);
+}
+
+static size_t spec_be_propose(void *ctx, size_t max_proposals, int max_tok, char (*out_bufs)[256]) {
+    return worker_propose_locked((RosieVisionSpecialist *)ctx, max_proposals, max_tok, out_bufs);
+}
+
+static bool spec_be_get_meta(void *ctx, RosieCuVisionMeta *meta_out) {
+    RosieVisionSpecialist *vs = (RosieVisionSpecialist *)ctx;
+    if (!vs || !meta_out || !vs->has_last_meta) return false;
+    *meta_out = vs->last_meta;
     return true;
+}
+
+static bool spec_be_expand_prior(void *ctx, const char *instruction, char *hint_out, size_t hint_cap) {
+    RosieVisionSpecialist *vs = (RosieVisionSpecialist *)ctx;
+    if (!vs || !vs->prior_cb) return false;
+    return vs->prior_cb(vs->prior_ud, instruction, hint_out, hint_cap);
 }
 
 /* ---------- Public API ---------- */
@@ -387,13 +474,45 @@ static bool parse_vlm_box(const char *raw, bool yx_order, int32_t img_w, int32_t
 RosieVisionSpecialist *rosie_vision_specialist_new(void) {
     RosieVisionSpecialist *vs = (RosieVisionSpecialist *)calloc(1u, sizeof(*vs));
     if (!vs) return NULL;
-    vs->pid = -1;
+    vs->pid                 = -1;
+    vs->vision_max_side     = 2560;
+    vs->vision_max_tokens   = 0;
+    vs->enable_entropy_gate = true;
+    vs->enable_foveal_kv    = false;
+    vs->enable_beam_search  = false;
+    vs->enable_backtrack    = false;
+    vs->enable_prior_expand = false;
     pthread_mutex_init(&vs->mu, NULL);
     const char *rt = g_get_user_runtime_dir();
     snprintf(vs->tmp_dir, sizeof(vs->tmp_dir), "%s/rosie-vspec", rt ? rt : "/tmp");
     g_mkdir_with_parents(vs->tmp_dir, 0700);
     resolve_paths(vs);
     return vs;
+}
+
+void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieConfig *cfg) {
+    if (!vs || !cfg) return;
+    pthread_mutex_lock(&vs->mu);
+    bool tok_changed = (vs->vision_max_tokens != cfg->agent_vision_max_tokens);
+    vs->vision_max_side     = (cfg->agent_vision_max_side > 0) ? cfg->agent_vision_max_side : 2560;
+    vs->vision_max_tokens   = cfg->agent_vision_max_tokens;
+    vs->enable_entropy_gate = cfg->agent_vision_entropy_gate;
+    vs->enable_foveal_kv    = cfg->agent_vision_foveal_kv;
+    vs->enable_beam_search  = cfg->agent_vision_beam_search;
+    vs->enable_backtrack    = cfg->agent_vision_backtrack;
+    vs->enable_prior_expand = cfg->agent_vision_prior_expand;
+    if (tok_changed) stop_worker_locked(vs);
+    pthread_mutex_unlock(&vs->mu);
+}
+
+void rosie_vision_specialist_set_prior_expander(RosieVisionSpecialist *vs,
+                                                RosieVisionPriorExpandFn cb,
+                                                void *userdata) {
+    if (!vs) return;
+    pthread_mutex_lock(&vs->mu);
+    vs->prior_cb = cb;
+    vs->prior_ud = userdata;
+    pthread_mutex_unlock(&vs->mu);
 }
 
 void rosie_vision_specialist_free(RosieVisionSpecialist *vs) {
@@ -444,135 +563,47 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
         return false;
     }
 
-    /* Stage 1: Native-aspect-ratio global scout (`max_side <= 1280`, zero distortion!) */
-    int32_t max_wh = (W > H) ? W : H;
-    float s1_scale = (max_wh > 1280) ? (1280.0f / (float)max_wh) : 1.0f;
-    int32_t sw = (int32_t)((float)W * s1_scale + 0.5f);
-    int32_t sh = (int32_t)((float)H * s1_scale + 0.5f);
-    if (sw < 64) sw = 64;
-    if (sh < 64) sh = 64;
+    const RosieCuVisionBackend vbe = {
+        .name                 = vs->model_name,
+        .ask_vision           = spec_be_ask1,
+        .ask_vision_pair      = spec_be_ask2,
+        .ask_vision_continue  = spec_be_ask_cont,
+        .ask_vision_proposals = spec_be_propose,
+        .get_last_meta        = spec_be_get_meta,
+        .expand_visual_prior  = vs->prior_cb ? spec_be_expand_prior : NULL,
+    };
 
-    uint8_t *s1_rgb = (uint8_t *)malloc((size_t)sw * (size_t)sh * 3u);
-    if (!s1_rgb || !rosie_cu_rgb_resize_bilinear(rgb, W, H, s1_rgb, sw, sh)) {
-        free(s1_rgb);
-        pthread_mutex_unlock(&vs->mu);
-        return false;
+    RosieCuGroundSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.yx_box_order        = vs->yx_box_order;
+    spec.max_stage1_side     = (vs->vision_max_side > 0) ? vs->vision_max_side : 2560;
+    spec.enable_entropy_gate = vs->enable_entropy_gate;
+    spec.enable_foveal_kv    = vs->enable_foveal_kv;
+    spec.enable_beam_search  = vs->enable_beam_search;
+    spec.enable_backtrack    = vs->enable_backtrack;
+    spec.enable_parallax     = true;
+    spec.enable_prior_expand = vs->enable_prior_expand;
+
+    const char *raw_env = getenv("ROSIE_VISION_RAW");
+    if (raw_env && (*raw_env == '1' || *raw_env == 't' || *raw_env == 'T')) {
+        spec.raw_single_pass = true;
+    }
+    const char *s1_env = getenv("ROSIE_VISION_MAX_SIDE");
+    if (s1_env && atoi(s1_env) >= 640) {
+        spec.max_stage1_side = atoi(s1_env);
     }
 
-    char usr[512], raw1[512] = "";
-    snprintf(usr, sizeof(usr), "Locate the UI element to click for: %s", instruction);
-    bool ok1 = worker_ask1_locked(vs, s1_rgb, sw, sh, k_v5_sys_stage1, usr, 48, raw1, sizeof(raw1));
-    free(s1_rgb);
-
-    float bx1 = 0, by1 = 0, bx2 = 0, by2 = 0;
-    if (!ok1 || !parse_vlm_box(raw1, vs->yx_box_order, sw, sh, &bx1, &by1, &bx2, &by2)) {
-        fprintf(stderr, "rosie-vision: stage1 parse failed ok=%d raw='%.120s'\n", ok1 ? 1 : 0, raw1);
-        fflush(stderr);
-        pthread_mutex_unlock(&vs->mu);
-        return false;
-    }
-
-    float p0x = ((bx1 + bx2) * 0.5f) * (float)W / 1000.0f;
-    float p0y = ((by1 + by2) * 0.5f) * (float)H / 1000.0f;
-    float bw  = fabsf(bx2 - bx1) * (float)W / 1000.0f;
-    float bh  = fabsf(by2 - by1) * (float)H / 1000.0f;
-
-    /* Nyquist 1:1 passthrough on compact screens (<= 1480px) */
-    if (max_wh <= 1480) {
-        *x_out = (int32_t)(p0x + 0.5f);
-        *y_out = (int32_t)(p0y + 0.5f);
-        if (mode_out && mode_cap > 0) rosie_strlcpy(mode_out, "v5-s1-1to1", mode_cap);
-        pthread_mutex_unlock(&vs->mu);
-        return true;
-    }
-
-    /* Stage 2: Context-Preserving Multi-Image `VISION2` `[Global + Cyan ROI, Box-Scaled 1:1 Crop]` */
-    int32_t min_wh = (W < H) ? W : H;
-    int32_t z_side = (max_wh >= 2200) ? 560 : 520;
-    int32_t need_side = (int32_t)(fmaxf(bw, bh) * 2.4f);
-    if (need_side > z_side) z_side = need_side;
-    if (z_side > min_wh) z_side = min_wh;
-
-    RosieCuRect zrect = rosie_cu_ground_clamp_square(W, H, p0x, p0y, z_side);
-    int32_t gw = 640;
-    int32_t gh = (int32_t)((int64_t)H * 640 / W);
-    if (gh < 64) gh = 64;
-    if (gh > 640) { gh = 640; gw = (int32_t)((int64_t)W * 640 / H); }
-
-    uint8_t *gmap = (uint8_t *)malloc((size_t)gw * (size_t)gh * 3u);
-    uint8_t *zc   = (uint8_t *)malloc((size_t)zrect.w * (size_t)zrect.h * 3u);
-    uint8_t *zd   = (uint8_t *)malloc(768u * 768u * 3u);
-
-    float p1x = p0x, p1y = p0y;
-    bool has_p1 = false;
-    if (gmap && zc && zd &&
-        rosie_cu_rgb_resize_bilinear(rgb, W, H, gmap, gw, gh) &&
-        rosie_cu_rgb_crop(rgb, W, H, zrect, zc) &&
-        rosie_cu_rgb_resize_bilinear(zc, zrect.w, zrect.h, zd, 768, 768)) {
-        RosieCuRect groi = {
-            (int32_t)((int64_t)zrect.x * gw / W),
-            (int32_t)((int64_t)zrect.y * gh / H),
-            (int32_t)((int64_t)zrect.w * gw / W),
-            (int32_t)((int64_t)zrect.h * gh / H),
-        };
-        rosie_cu_rgb_draw_roi_frame(gmap, gw, gh, groi, 0u, 240u, 255u, 3);
-        (void)rosie_cu_rgb_contrast_lens(zd, 768, 768);
-
-        char u2[512], raw2[512] = "";
-        snprintf(u2, sizeof(u2), "Locate the UI element to click INSIDE Image 2 for: %s", instruction);
-        if (worker_ask2_locked(vs, gmap, gw, gh, zd, 768, 768, k_v5_sys_zoom_ctx, u2, 48, raw2, sizeof(raw2))) {
-            float zx1, zy1, zx2, zy2;
-            if (parse_vlm_box(raw2, vs->yx_box_order, 768, 768, &zx1, &zy1, &zx2, &zy2)) {
-                p1x = (float)zrect.x + ((zx1 + zx2) * 0.5f) * (float)zrect.w / 1000.0f;
-                p1y = (float)zrect.y + ((zy1 + zy2) * 0.5f) * (float)zrect.h / 1000.0f;
-                has_p1 = true;
-            }
-        }
-    }
-    free(gmap); free(zc); free(zd);
-
-    /* Stage 3: Adaptive Shifted Parallax — skip redundant 3rd VLM pass (~35% faster!) when
-     * Stage 1 Global and Stage 2 1:1 Context Zoom already agree within 18 px on a clear target! */
-    float p2x = p1x, p2y = p1y;
-    bool has_p2 = false;
-    float s12_dist = hypotf(p1x - p0x, p1y - p0y);
-    bool need_parallax = has_p1 && (s12_dist > 18.0f || fmaxf(bw, bh) < 34.0f);
-    if (need_parallax) {
-        int32_t p_side = (int32_t)((float)zrect.w * 0.68f);
-        if (p_side < 280) p_side = 280;
-        if (p_side > min_wh) p_side = min_wh;
-        RosieCuRect qrect = rosie_cu_ground_clamp_square(W, H, p1x + 18.0f, p1y - 14.0f, p_side);
-        uint8_t *qc = (uint8_t *)malloc((size_t)qrect.w * (size_t)qrect.h * 3u);
-        uint8_t *qd = (uint8_t *)malloc(768u * 768u * 3u);
-        if (qc && qd && rosie_cu_rgb_crop(rgb, W, H, qrect, qc) &&
-            rosie_cu_rgb_resize_bilinear(qc, qrect.w, qrect.h, qd, 768, 768)) {
-            (void)rosie_cu_rgb_contrast_lens(qd, 768, 768);
-            char raw3[512] = "";
-            if (worker_ask1_locked(vs, qd, 768, 768, k_v5_sys_zoom, usr, 48, raw3, sizeof(raw3))) {
-                float qx1, qy1, qx2, qy2;
-                if (parse_vlm_box(raw3, vs->yx_box_order, 768, 768, &qx1, &qy1, &qx2, &qy2)) {
-                    p2x = (float)qrect.x + ((qx1 + qx2) * 0.5f) * (float)qrect.w / 1000.0f;
-                    p2y = (float)qrect.y + ((qy1 + qy2) * 0.5f) * (float)qrect.h / 1000.0f;
-                    has_p2 = true;
-                }
-            }
-        }
-        free(qc); free(qd);
-    }
-
-    float fx = p1x, fy = p1y;
-    bool sdiv = false;
-    if (has_p1) {
-        (void)rosie_cu_ground_fuse_3scale(p0x, p0y, true, p1x, p1y, p2x, p2y, has_p2, &fx, &fy, &sdiv);
-    } else {
-        fx = p0x; fy = p0y;
-    }
-
-    *x_out = (int32_t)(fx + 0.5f);
-    *y_out = (int32_t)(fy + 0.5f);
+    RosieGroundResult gr = rosie_cu_ground_multiscale(&vbe, vs, rgb, W, H, instruction, &spec);
     if (mode_out && mode_cap > 0) {
-        rosie_strlcpy(mode_out, has_p2 ? "v5-plx" : (has_p1 ? "v5-zoom-fast" : "v5-s1"), mode_cap);
+        rosie_strlcpy(mode_out, rosie_cu_ground_mode_name(gr.mode), mode_cap);
     }
+    if (!gr.ok || gr.target_absent) {
+        pthread_mutex_unlock(&vs->mu);
+        return false;
+    }
+
+    *x_out = (int32_t)(gr.px + 0.5f);
+    *y_out = (int32_t)(gr.py + 0.5f);
     pthread_mutex_unlock(&vs->mu);
     return true;
 }

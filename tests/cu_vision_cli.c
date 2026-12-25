@@ -66,6 +66,8 @@ int main(int argc, char **argv) {
             cfg.llm_mmproj_path = rosie_strdup(argv[++i]);
         } else if (strcmp(argv[i], "--ctx") == 0) {
             cfg.llm_n_ctx = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--vision-max-tokens") == 0) {
+            cfg.agent_vision_max_tokens = atoi(argv[++i]);
         }
     }
 
@@ -110,14 +112,64 @@ int main(int argc, char **argv) {
             char *resp = rosie_gemma_generate_vision(&cfg, sys_txt, usr_txt, &img, 0.0f, max_tok, &enc_ms, &tot_ms);
             RosieGemmaLastStats st;
             rosie_gemma_get_last_stats(&st);
-            printf("{\"ok\":%s,\"encode_ms\":%.1f,\"total_ms\":%.1f,\"prompt_tokens\":%zu,\"text\":",
-                   resp ? "true" : "false", enc_ms, tot_ms, st.prompt_tokens);
+            printf("{\"ok\":%s,\"encode_ms\":%.1f,\"total_ms\":%.1f,\"prompt_tokens\":%zu,"
+                   "\"coord_entropy\":%.4f,\"coord_max_entropy\":%.4f,\"coord_min_margin\":%.4f,\"coord_tokens\":%zu,\"text\":",
+                   resp ? "true" : "false", enc_ms, tot_ms, st.prompt_tokens,
+                   st.coord_entropy, st.coord_max_entropy, st.coord_min_margin, st.coord_tokens);
             print_json_escaped(resp ? resp : "");
             printf("}\n");
             fflush(stdout);
 
             free(resp);
             free(rgb); free(sys_txt); free(usr_txt);
+        } else if (strncmp(line, "VISION_CONT ", 12) == 0) {
+            int w = 0, h = 0, max_tok = 48;
+            char rgb_path[512] = "", usr_path[512] = "";
+            if (sscanf(line + 12, "%d %d %d %511s %511s", &w, &h, &max_tok, rgb_path, usr_path) != 5) {
+                printf("{\"ok\":false,\"error\":\"bad-args\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            size_t need = (size_t)w * (size_t)h * 3u;
+            uint8_t *rgb = (uint8_t *)malloc(need);
+            FILE *rf = rgb ? fopen(rgb_path, "rb") : NULL;
+            size_t got = rf ? fread(rgb, 1, need, rf) : 0u;
+            if (rf) fclose(rf);
+            char *usr_txt = read_text_file(usr_path);
+            if (!rgb || got != need || !usr_txt) {
+                free(rgb); free(usr_txt);
+                printf("{\"ok\":false,\"error\":\"read-failed\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            RosieScreenImage img = { .rgb = rgb, .width = w, .height = h };
+            double enc_ms = 0.0, tot_ms = 0.0;
+            char *resp = rosie_gemma_generate_vision_continue(&cfg, usr_txt, &img, 0.0f, max_tok, &enc_ms, &tot_ms);
+            RosieGemmaLastStats st;
+            rosie_gemma_get_last_stats(&st);
+            printf("{\"ok\":%s,\"encode_ms\":%.1f,\"total_ms\":%.1f,\"prompt_tokens\":%zu,"
+                   "\"coord_entropy\":%.4f,\"coord_max_entropy\":%.4f,\"coord_min_margin\":%.4f,\"coord_tokens\":%zu,\"text\":",
+                   resp ? "true" : "false", enc_ms, tot_ms, st.prompt_tokens,
+                   st.coord_entropy, st.coord_max_entropy, st.coord_min_margin, st.coord_tokens);
+            print_json_escaped(resp ? resp : "");
+            printf("}\n");
+            fflush(stdout);
+            free(resp); free(rgb); free(usr_txt);
+        } else if (strncmp(line, "VISION_PROPOSE ", 15) == 0) {
+            int max_props = 8, max_tok = 36;
+            (void)sscanf(line + 15, "%d %d", &max_props, &max_tok);
+            if (max_props < 1) max_props = 1;
+            if (max_props > 8) max_props = 8;
+            char bufs[8][256];
+            memset(bufs, 0, sizeof(bufs));
+            size_t n_got = rosie_gemma_generate_vision_proposals(&cfg, (size_t)max_props, max_tok, bufs);
+            printf("{\"ok\":%s,\"proposals\":[", n_got > 0u ? "true" : "false");
+            for (size_t pi = 0; pi < n_got; pi++) {
+                if (pi > 0u) putchar(',');
+                print_json_escaped(bufs[pi]);
+            }
+            printf("]}\n");
+            fflush(stdout);
         } else if (strncmp(line, "VISION2 ", 8) == 0) {
             int w1 = 0, h1 = 0, w2 = 0, h2 = 0, max_tok = 64;
             char rgb1_path[512] = "", rgb2_path[512] = "", sys_path[512] = "", usr_path[512] = "";
@@ -153,8 +205,10 @@ int main(int argc, char **argv) {
             char *resp = rosie_gemma_generate_vision_multi(&cfg, sys_txt, usr_txt, imgs, 2u, 0.0f, max_tok, &enc_ms, &tot_ms);
             RosieGemmaLastStats st;
             rosie_gemma_get_last_stats(&st);
-            printf("{\"ok\":%s,\"encode_ms\":%.1f,\"total_ms\":%.1f,\"prompt_tokens\":%zu,\"text\":",
-                   resp ? "true" : "false", enc_ms, tot_ms, st.prompt_tokens);
+            printf("{\"ok\":%s,\"encode_ms\":%.1f,\"total_ms\":%.1f,\"prompt_tokens\":%zu,"
+                   "\"coord_entropy\":%.4f,\"coord_max_entropy\":%.4f,\"coord_min_margin\":%.4f,\"coord_tokens\":%zu,\"text\":",
+                   resp ? "true" : "false", enc_ms, tot_ms, st.prompt_tokens,
+                   st.coord_entropy, st.coord_max_entropy, st.coord_min_margin, st.coord_tokens);
             print_json_escaped(resp ? resp : "");
             printf("}\n");
             fflush(stdout);

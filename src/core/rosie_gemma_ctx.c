@@ -20,6 +20,7 @@
   #include <mtmd-helper.h>
   #include <mtmd.h>
 #endif
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,13 +65,25 @@ static bool                  g_draft_mem_shared  = false;
 #ifdef ROSIE_HAS_MTMD
 static mtmd_context         *g_mtmd              = NULL;
 static char                 *g_loaded_mmproj     = NULL;
+static int                   g_loaded_vmax_tok   = 0;
 #endif
 static char                 *g_loaded_path       = NULL;
 static int                   g_loaded_n_ctx      = 0;
+static int                   g_loaded_n_batch    = 1024;
 static int                   g_loaded_gpu_layers = -1;
 static bool                  g_loaded_gpu        = false;
 static enum ggml_type        g_loaded_kv_type    = GGML_TYPE_F16;
 static bool                  g_backend_inited    = false;
+
+/* Persistent Stage-1 vision KV state (for zero-reencode Foveal KV continuation & KV beam proposals). */
+static bool                  g_vis_kv_valid          = false;
+static llama_pos             g_vis_kv_prompt_pos     = 0;
+static llama_pos             g_vis_kv_end_pos        = 0;
+static size_t                g_vis_kv_used_tokens    = 0;
+static llama_token           g_vis_gen_tokens[96];
+static size_t                g_vis_gen_len           = 0;
+static int                   g_vis_coord1_idx        = -1; /* index in g_vis_gen_tokens of 1st number's 1st digit */
+static int                   g_vis_coord2_idx        = -1; /* index in g_vis_gen_tokens of 2nd number's 1st digit */
 
 /* System-prompt KV prefix cache for fast consecutive text AND audio/preview calls.
  * Gemma 4 uses hybrid Sliding-Window Attention (n_swa=512) + shared KV layers, so we ONLY reuse
@@ -134,6 +147,10 @@ static void reset_prefix_cache_locked(void) {
     g_cached_len     = 0;
     g_last_max_pos   = 0;
     g_last_was_audio = false;
+    g_vis_kv_valid   = false;
+    g_vis_gen_len    = 0;
+    g_vis_coord1_idx = -1;
+    g_vis_coord2_idx = -1;
 }
 
 static char *extract_ollama_layer_blob(const char *root, const char *manifest, const char *media_type) {
@@ -323,7 +340,8 @@ static void unload_locked(void) {
         g_mtmd = NULL;
     }
     free(g_loaded_mmproj);
-    g_loaded_mmproj = NULL;
+    g_loaded_mmproj   = NULL;
+    g_loaded_vmax_tok = 0;
 #endif
     if (g_ctx) {
         llama_free(g_ctx);
@@ -400,6 +418,40 @@ static void try_load_draft_locked(const RosieConfig *cfg, const char *draft_path
     g_loaded_draft = rosie_strdup(draft_path);
 }
 
+static bool is_gemma4_arch(const struct llama_model *model);
+
+#ifdef ROSIE_HAS_MTMD
+/* DRY, architecture-aware libmtmd parameter builder (zero model-name hardcoding!).
+ * - Fixed-budget SigLIP encoders (`gemma4`): stay locked at native max 1120 tokens even at high n_ctx
+ *   so we never extrapolate out-of-distribution embeddings or trigger non-causal ubatch asserts.
+ * - Dynamic M-RoPE ViTs (Qwen3-VL / UI-Venus / GUI-Owl / etc.): unlock up to 4096 tokens when
+ *   n_ctx >= 8192 so 2.5K/4K/5K desktop frames aren't starved down to 1280x720! */
+static int resolve_vision_max_tokens(const struct llama_model *model, const RosieConfig *cfg, int n_ctx) {
+    bool fixed_gemma4 = model && is_gemma4_arch(model);
+    int default_max = (!fixed_gemma4 && n_ctx >= 6144) ? 3072 : 1120;
+    int hard_cap    = fixed_gemma4 ? 1120 : ((n_ctx > 512) ? (n_ctx - 512) : 1120);
+    if (hard_cap > 8192) hard_cap = 8192;
+    const char *vmax_env = rosie_env("ROSIE_VISION_MAX_TOKENS");
+    int vmax = 0;
+    if (vmax_env && *vmax_env) vmax = atoi(vmax_env);
+    else if (cfg && cfg->agent_vision_max_tokens > 0) vmax = cfg->agent_vision_max_tokens;
+    else vmax = default_max;
+    if (vmax >= 70 && vmax <= hard_cap) return vmax;
+    return (default_max <= hard_cap) ? default_max : hard_cap;
+}
+
+static void configure_mtmd_params(struct mtmd_context_params *mp, const struct llama_model *model,
+                                  const RosieConfig *cfg, bool want_gpu, int n_ctx) {
+    *mp = mtmd_context_params_default();
+    mp->use_gpu          = want_gpu;
+    mp->print_timings    = false;
+    mp->n_threads        = (cfg && cfg->llm_threads > 0) ? cfg->llm_threads : 4;
+    mp->flash_attn_type  = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    mp->warmup           = true;
+    mp->image_max_tokens = resolve_vision_max_tokens(model, cfg, n_ctx);
+}
+#endif
+
 static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
     char *mmproj = NULL;
     char *draft  = NULL;
@@ -428,8 +480,12 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
                          g_loaded_n_ctx >= want_ctx && g_loaded_gpu == want_gpu &&
                          g_loaded_gpu_layers == want_layers && g_loaded_kv_type == want_kv);
 #ifdef ROSIE_HAS_MTMD
+    int want_vmax = (text_matches && want_audio)
+        ? resolve_vision_max_tokens(g_model, cfg, g_loaded_n_ctx)
+        : 0;
     bool audio_matches = (!want_audio) ||
-                         (g_mtmd && mmproj && rosie_str_eq(g_loaded_mmproj, mmproj));
+                         (g_mtmd && mmproj && rosie_str_eq(g_loaded_mmproj, mmproj) &&
+                          g_loaded_vmax_tok == want_vmax);
 #else
     bool audio_matches = !want_audio;
 #endif
@@ -443,21 +499,16 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
     }
 
 #ifdef ROSIE_HAS_MTMD
-    if (text_matches && want_audio && !g_mtmd && mmproj && rosie_fs_exists(mmproj)) {
-        struct mtmd_context_params mp = mtmd_context_params_default();
-        mp.use_gpu         = want_gpu;
-        mp.print_timings   = false;
-        mp.n_threads       = (cfg && cfg->llm_threads > 0) ? cfg->llm_threads : 4;
-        mp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-        mp.warmup          = true;
-        const char *vmax_env = rosie_env("ROSIE_VISION_MAX_TOKENS");
-        int vmax = (vmax_env && *vmax_env) ? atoi(vmax_env) : 1120;
-        if (vmax >= 70 && vmax <= 2240) mp.image_max_tokens = vmax;
+    if (text_matches && want_audio && mmproj && rosie_fs_exists(mmproj)) {
+        if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = NULL; free(g_loaded_mmproj); g_loaded_mmproj = NULL; g_loaded_vmax_tok = 0; }
+        struct mtmd_context_params mp;
+        configure_mtmd_params(&mp, g_model, cfg, want_gpu, g_loaded_n_ctx);
         mtmd_log_set(quiet_ggml_log, NULL);
         mtmd_helper_log_set(quiet_ggml_log, NULL);
         g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
         if (g_mtmd && (mtmd_support_audio(g_mtmd) || mtmd_support_vision(g_mtmd))) {
-            g_loaded_mmproj = mmproj;
+            g_loaded_mmproj   = mmproj;
+            g_loaded_vmax_tok = mp.image_max_tokens;
             try_load_draft_locked(cfg, draft, want_gpu);
             free(path);
             free(draft);
@@ -498,10 +549,11 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
         return false;
     }
 
+    int want_batch = want_audio ? 1024 : 512;
     struct llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = (uint32_t)want_ctx;
-    cparams.n_batch         = want_audio ? 1024 : 512;
-    cparams.n_ubatch        = want_audio ? 1024 : 512;
+    cparams.n_batch         = (uint32_t)want_batch;
+    cparams.n_ubatch        = (uint32_t)want_batch;
     cparams.type_k          = want_kv;
     cparams.type_v          = want_kv;
     cparams.swa_full        = true; /* Full-size SWA cells -> exact KV prefix reuse up to n_ctx! */
@@ -530,6 +582,7 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
 
     g_loaded_path       = path;
     g_loaded_n_ctx      = want_ctx;
+    g_loaded_n_batch    = want_batch;
     g_loaded_gpu_layers = want_layers;
     g_loaded_gpu        = want_gpu;
     g_loaded_kv_type    = want_kv;
@@ -543,22 +596,16 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
             free(mmproj);
             return false;
         }
-        struct mtmd_context_params mp = mtmd_context_params_default();
-        mp.use_gpu         = want_gpu;
-        mp.print_timings   = false;
-        mp.n_threads       = (cfg && cfg->llm_threads > 0) ? cfg->llm_threads : 4;
-        mp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-        mp.warmup          = true;
-        const char *vmax_env = rosie_env("ROSIE_VISION_MAX_TOKENS");
-        int vmax = (vmax_env && *vmax_env) ? atoi(vmax_env) : 1120;
-        if (vmax >= 70 && vmax <= 2240) mp.image_max_tokens = vmax;
+        struct mtmd_context_params mp;
+        configure_mtmd_params(&mp, g_model, cfg, want_gpu, want_ctx);
         g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
         if (!g_mtmd || (!mtmd_support_audio(g_mtmd) && !mtmd_support_vision(g_mtmd))) {
             if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = NULL; }
             free(mmproj);
             return false;
         }
-        g_loaded_mmproj = mmproj;
+        g_loaded_mmproj   = mmproj;
+        g_loaded_vmax_tok = mp.image_max_tokens;
         return true;
     }
 #endif
@@ -868,6 +915,46 @@ done:
     return final_out;
 }
 
+static bool piece_has_digit(const char *piece, int32_t len) {
+    if (!piece || len <= 0) return false;
+    for (int32_t i = 0; i < len; i++) {
+        if (piece[i] >= '0' && piece[i] <= '9') return true;
+    }
+    return false;
+}
+
+static void measure_coord_logit_stats(
+    const float *logits, int32_t n_vocab,
+    double *ent_sum, double *ent_max, double *min_margin, size_t *cnt
+) {
+    if (!logits || n_vocab <= 1) return;
+    float max1 = -1e30f, max2 = -1e30f;
+    for (int32_t i = 0; i < n_vocab; i++) {
+        float v = logits[i];
+        if (v > max1) { max2 = max1; max1 = v; }
+        else if (v > max2) { max2 = v; }
+    }
+    double z = 0.0, s = 0.0;
+    for (int32_t i = 0; i < n_vocab; i++) {
+        float d = logits[i] - max1;
+        if (d < -18.0f) continue;
+        double e = exp((double)d);
+        z += e;
+        s += (double)d * e;
+    }
+    if (z <= 0.0) return;
+    double h = log(z) - (s / z);
+    if (h < 0.0) h = 0.0;
+    double p1 = 1.0 / z;
+    double p2 = exp((double)(max2 - max1)) / z;
+    double m  = p1 - p2;
+    if (m < 0.0) m = 0.0;
+    *ent_sum += h;
+    if (h > *ent_max) *ent_max = h;
+    if (*cnt == 0u || m < *min_margin) *min_margin = m;
+    (*cnt)++;
+}
+
 static char *sample_loop_locked(
     struct llama_batch_ext *batch,
     llama_pos               start_pos,
@@ -876,16 +963,18 @@ static char *sample_loop_locked(
     const atomic_bool      *cancel,
     bool                    is_preview,
     RosieGemmaStreamCb      on_partial,
-    void                   *userdata
+    void                   *userdata,
+    bool                    record_vision_coords
 ) {
     /* Fast lossless path: shared-KV Gemma 4 MTP speculative decoding when greedy! */
-    if (g_draft_ctx && g_draft_mem_shared && temperature <= 0.01f && max_gen >= 4) {
+    if (!record_vision_coords && g_draft_ctx && g_draft_mem_shared && temperature <= 0.01f && max_gen >= 4) {
         return sample_loop_speculative_locked(
             batch, start_pos, max_gen, cancel, is_preview, on_partial, userdata
         );
     }
 
     const struct llama_vocab *vocab = llama_model_get_vocab(g_model);
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
 
     struct llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     struct llama_sampler *smpl = llama_sampler_chain_init(sparams);
@@ -904,13 +993,61 @@ static char *sample_loop_locked(
     bool aborted = false;
     size_t gen_n = 0;
 
+    /* White-box coordinate logit telemetry & branch point recorder (zero extra forward passes!) */
+    bool   in_coords      = false;
+    bool   seen_comma     = false;
+    double c_ent_sum      = 0.0;
+    double c_ent_max      = 0.0;
+    double c_min_margin   = 1.0;
+    size_t c_cnt          = 0u;
+    if (record_vision_coords) {
+        g_vis_gen_len    = 0u;
+        g_vis_coord1_idx = -1;
+        g_vis_coord2_idx = -1;
+    }
+
     for (int32_t step = 0; step < max_gen; step++) {
         if ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview))) {
             aborted = true;
             break;
         }
+        const float *logits = record_vision_coords ? llama_get_logits_ith(g_ctx, -1) : NULL;
         llama_token tok = llama_sampler_sample(smpl, g_ctx, -1);
         if (llama_vocab_is_eog(vocab, tok)) break;
+
+        if (record_vision_coords) {
+            char pbuf[128];
+            int32_t plen = llama_token_to_piece(vocab, tok, pbuf, (int32_t)sizeof(pbuf), 0, false);
+            bool has_dig = piece_has_digit(pbuf, plen);
+            bool opened_now = false;
+            bool comma_now  = false;
+            if (plen > 0) {
+                for (int32_t i = 0; i < plen; i++) {
+                    if (pbuf[i] == '[' || pbuf[i] == '(' || pbuf[i] == '>') opened_now = true;
+                    if (in_coords && pbuf[i] == ',') comma_now = true;
+                }
+            }
+            if (opened_now) in_coords = true;
+            if (in_coords && has_dig) {
+                bool is_coarse_anchor = false;
+                if (g_vis_coord1_idx < 0 && !seen_comma) {
+                    g_vis_coord1_idx = (int)gen_n;
+                    is_coarse_anchor = true;
+                } else if (g_vis_coord2_idx < 0 && seen_comma) {
+                    g_vis_coord2_idx = (int)gen_n;
+                    is_coarse_anchor = true;
+                }
+                /* Measure white-box spatial uncertainty strictly on the coarse leading digits
+                 * (hundreds digit of X1 and Y1), never noisy ones-digit subpixel jitter! */
+                if (is_coarse_anchor && logits) {
+                    measure_coord_logit_stats(logits, n_vocab, &c_ent_sum, &c_ent_max, &c_min_margin, &c_cnt);
+                }
+            }
+            if (comma_now) seen_comma = true;
+            if (g_vis_gen_len < ROSIE_ARRAY_LEN(g_vis_gen_tokens)) {
+                g_vis_gen_tokens[g_vis_gen_len++] = tok;
+            }
+        }
 
         emit_token_piece(vocab, tok, &accum, &last_emit_us, on_partial, userdata);
         if (hist) {
@@ -927,10 +1064,14 @@ static char *sample_loop_locked(
         if (!decode_tokens_ext(g_ctx, batch, &tok, 1, cur_pos++, true, false)) break;
     }
 
-    g_last_stats.gen_tokens    = gen_n;
-    g_last_stats.spec_drafted  = 0;
-    g_last_stats.spec_accepted = 0;
-    g_last_stats.spec_active   = false;
+    g_last_stats.gen_tokens        = gen_n;
+    g_last_stats.spec_drafted      = 0;
+    g_last_stats.spec_accepted     = 0;
+    g_last_stats.spec_active       = false;
+    g_last_stats.coord_tokens      = c_cnt;
+    g_last_stats.coord_entropy     = (c_cnt > 0u) ? (c_ent_sum / (double)c_cnt) : -1.0;
+    g_last_stats.coord_max_entropy = (c_cnt > 0u) ? c_ent_max : -1.0;
+    g_last_stats.coord_min_margin  = (c_cnt > 0u) ? c_min_margin : -1.0;
 
     free(hist);
     llama_sampler_free(smpl);
@@ -1047,6 +1188,7 @@ char *rosie_gemma_generate_text(
 
     const char *kv_name = "f16";
     (void)resolve_kv_type(cfg, &kv_name);
+    g_vis_kv_valid = false;
     memset(&g_last_stats, 0, sizeof(g_last_stats));
     g_last_stats.kv_type_name = kv_name;
 
@@ -1100,7 +1242,7 @@ char *rosie_gemma_generate_text(
 
     int64_t t_dec0 = rosie_time_monotonic_us();
     char *final_out = sample_loop_locked(
-        batch, (llama_pos)actual, temperature, max_gen, NULL, false, on_partial, userdata
+        batch, (llama_pos)actual, temperature, max_gen, NULL, false, on_partial, userdata, false
     );
     g_last_max_pos = (llama_pos)(actual + (int32_t)g_last_stats.gen_tokens + 4);
     g_last_stats.decode_ms = (double)(rosie_time_monotonic_us() - t_dec0) / 1000.0;
@@ -1157,6 +1299,7 @@ char *rosie_gemma_generate_audio_vision(
 
     const char *kv_name = "f16";
     (void)resolve_kv_type(cfg, &kv_name);
+    g_vis_kv_valid = false;
     memset(&g_last_stats, 0, sizeof(g_last_stats));
     g_last_stats.kv_type_name = kv_name;
 
@@ -1308,7 +1451,7 @@ char *rosie_gemma_generate_audio_vision(
 
     int64_t t_dec0 = rosie_time_monotonic_us();
     char *final_out = sample_loop_locked(
-        batch, new_n_past, temperature, max_gen, cancel, is_preview, on_partial, userdata
+        batch, new_n_past, temperature, max_gen, cancel, is_preview, on_partial, userdata, false
     );
     g_last_max_pos = (llama_pos)(new_n_past + (llama_pos)g_last_stats.gen_tokens + 4);
     if (!final_out && ((cancel && atomic_load((atomic_bool *)cancel)) || (is_preview && atomic_load(&g_preempt_preview)))) {
@@ -1386,6 +1529,7 @@ char *rosie_gemma_generate_vision_multi(
 
     const char *kv_name = "f16";
     (void)resolve_kv_type(cfg, &kv_name);
+    g_vis_kv_valid = false;
     memset(&g_last_stats, 0, sizeof(g_last_stats));
     g_last_stats.kv_type_name = kv_name;
 
@@ -1468,7 +1612,8 @@ char *rosie_gemma_generate_vision_multi(
 
     int64_t t_enc0 = rosie_time_monotonic_us();
     llama_pos new_n_past = 0;
-    int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, 1024, true, &new_n_past);
+    int32_t eval_batch = (g_loaded_n_batch > 0) ? g_loaded_n_batch : 1024;
+    int32_t eval_rc = mtmd_helper_eval_chunks(g_mtmd, g_ctx, chunks, 0, 0, eval_batch, true, &new_n_past);
     double enc_ms = (double)(rosie_time_monotonic_us() - t_enc0) / 1000.0;
     g_last_stats.encode_ms = enc_ms;
     if (encode_ms_out) *encode_ms_out = enc_ms;
@@ -1492,9 +1637,19 @@ char *rosie_gemma_generate_vision_multi(
     if (max_gen < 1) max_gen = 1;
 
     int64_t t_dec0 = rosie_time_monotonic_us();
-    char *final_out = sample_loop_locked(batch, new_n_past, temperature, max_gen, NULL, false, NULL, NULL);
+    char *final_out = sample_loop_locked(batch, new_n_past, temperature, max_gen, NULL, false, NULL, NULL, true);
     g_last_stats.decode_ms = (double)(rosie_time_monotonic_us() - t_dec0) / 1000.0;
     llama_batch_ext_free(batch);
+
+    /* Preserve Stage-1 KV state for zero-reencode Foveal KV continuation & multi-peak KV proposals! */
+    if (final_out && n_imgs == 1u && g_last_stats.gen_tokens > 0u) {
+        g_vis_kv_valid       = true;
+        g_vis_kv_prompt_pos  = new_n_past;
+        g_vis_kv_end_pos     = new_n_past + (llama_pos)g_last_stats.gen_tokens;
+        g_vis_kv_used_tokens = total_in_tokens + g_last_stats.gen_tokens;
+    } else {
+        g_vis_kv_valid = false;
+    }
 
     double tot_ms = (double)(rosie_time_monotonic_us() - t_total0) / 1000.0;
     g_last_stats.total_ms = tot_ms;
@@ -1518,6 +1673,333 @@ char *rosie_gemma_generate_vision(
     return rosie_gemma_generate_vision_multi(
         cfg, system_prompt, user_prompt, img, 1u, temperature, max_tokens, encode_ms_out, total_ms_out
     );
+}
+
+#ifdef ROSIE_HAS_MTMD
+static char *format_chat_continuation(
+    const struct llama_model *model,
+    const char               *marker,
+    const char               *user_prompt
+) {
+    const char *u = user_prompt ? user_prompt : "";
+    if (is_gemma4_arch(model)) {
+        return rosie_asprintf("<turn|>\n<|turn>user\n%s\n%s<turn|>\n<|turn>model\n", marker, u);
+    }
+    const char *tmpl = llama_model_chat_template(model, NULL);
+    if (tmpl && (strstr(tmpl, "<|im_start|>") || strstr(tmpl, "<|im_end|>"))) {
+        return rosie_asprintf("<|im_end|>\n<|im_start|>user\n%s\n%s<|im_end|>\n<|im_start|>assistant\n", marker, u);
+    }
+    if (tmpl && strstr(tmpl, "<|eot_id|>")) {
+        return rosie_asprintf(
+            "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n%s\n%s"
+            "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+            marker, u
+        );
+    }
+    return NULL;
+}
+#endif
+
+char *rosie_gemma_generate_vision_continue(
+    const RosieConfig      *cfg,
+    const char             *user_prompt,
+    const RosieScreenImage *crop_img,
+    float                   temperature,
+    int                     max_tokens,
+    double                 *encode_ms_out,
+    double                 *total_ms_out
+) {
+    if (encode_ms_out) *encode_ms_out = 0.0;
+    if (total_ms_out)  *total_ms_out  = 0.0;
+#ifndef ROSIE_HAS_MTMD
+    (void)cfg; (void)user_prompt; (void)crop_img; (void)temperature; (void)max_tokens;
+    return NULL;
+#else
+    if (!cfg || !crop_img || !crop_img->rgb || crop_img->width <= 0 || crop_img->height <= 0) return NULL;
+
+    int64_t t_total0 = rosie_time_monotonic_us();
+    ensure_ctx_lock();
+    rosie_mutex_lock(&g_ctx_lock);
+
+    if (!g_vis_kv_valid || !g_model || !g_ctx || !g_mtmd || !mtmd_support_vision(g_mtmd) ||
+        g_vis_kv_end_pos <= 0) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    const char *marker = mtmd_get_marker(g_mtmd);
+    if (!marker || !*marker) marker = mtmd_default_marker();
+
+    char *cont_prompt = format_chat_continuation(g_model, marker, user_prompt);
+    if (!cont_prompt) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    mtmd_bitmap *bmp = mtmd_bitmap_init((uint32_t)crop_img->width, (uint32_t)crop_img->height, crop_img->rgb);
+    if (!bmp) {
+        free(cont_prompt);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    mtmd_input_chunks *chunks = mtmd_input_chunks_init();
+    struct mtmd_input_text inp = {
+        .text          = cont_prompt,
+        .text_len      = strlen(cont_prompt),
+        .add_special   = false,
+        .parse_special = true,
+    };
+    const mtmd_bitmap *bmps[1] = { bmp };
+    int32_t tok_rc = mtmd_tokenize(g_mtmd, chunks, &inp, bmps, 1u);
+    mtmd_bitmap_free(bmp);
+    free(cont_prompt);
+
+    if (tok_rc != 0) {
+        mtmd_input_chunks_free(chunks);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    size_t add_tokens = mtmd_helper_get_n_tokens(chunks);
+    if (add_tokens == 0u || (int)(g_vis_kv_used_tokens + add_tokens) >= g_loaded_n_ctx - 48) {
+        mtmd_input_chunks_free(chunks);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    const char *kv_name = "f16";
+    (void)resolve_kv_type(cfg, &kv_name);
+    g_vis_kv_valid = false;
+    memset(&g_last_stats, 0, sizeof(g_last_stats));
+    g_last_stats.kv_type_name         = kv_name;
+    g_last_stats.prefix_cached_tokens = g_vis_kv_used_tokens;
+    g_last_stats.prompt_tokens        = add_tokens;
+
+    int64_t t_enc0 = rosie_time_monotonic_us();
+    llama_pos new_n_past = g_vis_kv_end_pos;
+    int32_t eval_batch = (g_loaded_n_batch > 0) ? g_loaded_n_batch : 1024;
+    int32_t eval_rc = mtmd_helper_eval_chunks(
+        g_mtmd, g_ctx, chunks, g_vis_kv_end_pos, 0, eval_batch, true, &new_n_past
+    );
+    double enc_ms = (double)(rosie_time_monotonic_us() - t_enc0) / 1000.0;
+    g_last_stats.encode_ms = enc_ms;
+    if (encode_ms_out) *encode_ms_out = enc_ms;
+    mtmd_input_chunks_free(chunks);
+
+    if (eval_rc != 0) {
+        g_vis_kv_valid = false;
+        llama_memory_clear(llama_get_memory(g_ctx), true);
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    struct llama_batch_ext *batch = llama_batch_ext_init(g_ctx);
+    if (!batch) {
+        g_vis_kv_valid = false;
+        rosie_mutex_unlock(&g_ctx_lock);
+        return NULL;
+    }
+
+    int32_t max_gen = g_loaded_n_ctx - (int32_t)(g_vis_kv_used_tokens + add_tokens) - 8;
+    if (max_tokens > 0 && max_gen > max_tokens) max_gen = max_tokens;
+    if (max_gen > 256) max_gen = 256;
+    if (max_gen < 1) max_gen = 1;
+
+    int64_t t_dec0 = rosie_time_monotonic_us();
+    char *final_out = sample_loop_locked(batch, new_n_past, temperature, max_gen, NULL, false, NULL, NULL, true);
+    g_last_stats.decode_ms = (double)(rosie_time_monotonic_us() - t_dec0) / 1000.0;
+    llama_batch_ext_free(batch);
+
+    g_vis_kv_valid = false;
+    double tot_ms = (double)(rosie_time_monotonic_us() - t_total0) / 1000.0;
+    g_last_stats.total_ms = tot_ms;
+    rosie_mutex_unlock(&g_ctx_lock);
+    if (total_ms_out) *total_ms_out = tot_ms;
+    return final_out;
+#endif
+}
+
+static void branch_coord_alternatives_locked(
+    struct llama_batch_ext   *batch,
+    const struct llama_vocab *vocab,
+    int                       branch_idx,
+    size_t                    n_alts,
+    int                       max_tokens,
+    char                    (*out_bufs)[256],
+    size_t                   *n_out,
+    size_t                    max_out
+) {
+    if (branch_idx < 1 || (size_t)branch_idx >= g_vis_gen_len || *n_out >= max_out || n_alts == 0u) return;
+
+    llama_memory_t mem = llama_get_memory(g_ctx);
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    llama_pos branch_pos  = g_vis_kv_prompt_pos + (llama_pos)branch_idx;
+    llama_token orig_tok  = g_vis_gen_tokens[branch_idx];
+
+    /* Roll back ONLY the generated suffix from (branch_pos - 1) and re-decode 1 prefix token! */
+    if (!llama_memory_seq_rm(mem, 0, branch_pos - 1, -1)) return;
+    if (!decode_tokens_ext(g_ctx, batch, &g_vis_gen_tokens[branch_idx - 1], 1, branch_pos - 1, true, false)) {
+        return;
+    }
+
+    const float *logits = llama_get_logits_ith(g_ctx, -1);
+    if (!logits || n_vocab <= 1) return;
+
+    float max_logit = -1e30f;
+    for (int32_t i = 0; i < n_vocab; i++) {
+        if (logits[i] > max_logit) max_logit = logits[i];
+    }
+
+    /* Select top `n_alts` alternative digit-containing tokens within 9.5 nats of max_logit.
+     * Allowing up to 6 candidates lets downstream 2D Spatial NMS discard boundary-jitter neighbors
+     * (e.g. 499 vs 504) and surface genuinely disjoint distant screen panels! */
+    llama_token alt_toks[6] = {
+        LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL,
+        LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL
+    };
+    float alt_sc[6] = { -1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f };
+    if (n_alts > 6u) n_alts = 6u;
+    const float floor_logit = max_logit - 9.5f;
+
+    for (int32_t i = 0; i < n_vocab; i++) {
+        if (i == orig_tok || logits[i] < floor_logit) continue;
+        if (logits[i] <= alt_sc[n_alts - 1u]) continue;
+        char pbuf[64];
+        int32_t plen = llama_token_to_piece(vocab, (llama_token)i, pbuf, (int32_t)sizeof(pbuf), 0, false);
+        if (!piece_has_digit(pbuf, plen)) continue;
+        size_t pos = n_alts - 1u;
+        alt_toks[pos] = (llama_token)i;
+        alt_sc[pos]   = logits[i];
+        while (pos > 0u && alt_sc[pos] > alt_sc[pos - 1u]) {
+            float ts = alt_sc[pos - 1u]; alt_sc[pos - 1u] = alt_sc[pos]; alt_sc[pos] = ts;
+            llama_token tt = alt_toks[pos - 1u]; alt_toks[pos - 1u] = alt_toks[pos]; alt_toks[pos] = tt;
+            pos--;
+        }
+    }
+
+    struct llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    struct llama_sampler *smpl = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+
+    for (size_t a = 0; a < n_alts && *n_out < max_out; a++) {
+        if (alt_toks[a] == LLAMA_TOKEN_NULL) break;
+        if (!llama_memory_seq_rm(mem, 0, branch_pos, -1)) break;
+
+        RosieStr sb;
+        rosie_str_init(&sb, 128u);
+        for (int k = 0; k < branch_idx; k++) {
+            emit_token_piece(vocab, g_vis_gen_tokens[k], &sb, NULL, NULL, NULL);
+        }
+        emit_token_piece(vocab, alt_toks[a], &sb, NULL, NULL, NULL);
+
+        llama_pos cur_pos = branch_pos;
+        if (decode_tokens_ext(g_ctx, batch, &alt_toks[a], 1, cur_pos++, true, false)) {
+            int limit = (max_tokens > 4 && max_tokens <= 48) ? max_tokens : 20;
+            int commas = 0;
+            if (sb.data) {
+                for (const char *q = sb.data; *q; q++) if (*q == ',') commas++;
+            }
+            for (int step = 0; step < limit; step++) {
+                llama_token tok = llama_sampler_sample(smpl, g_ctx, -1);
+                if (llama_vocab_is_eog(vocab, tok)) break;
+                char pbuf[64];
+                int32_t plen = llama_token_to_piece(vocab, tok, pbuf, (int32_t)sizeof(pbuf), 0, false);
+                bool hit_2nd_comma = false;
+                for (int32_t pi = 0; pi < plen; pi++) {
+                    if (pbuf[pi] == ',') {
+                        commas++;
+                        if (commas >= 2) { hit_2nd_comma = true; break; }
+                    }
+                }
+                if (hit_2nd_comma) {
+                    /* Early-exit right after [x1, y1] (~3x faster KV branching!) */
+                    rosie_str_append(&sb, "]}");
+                    break;
+                }
+                if (plen > 0) rosie_str_append_len(&sb, pbuf, (size_t)plen);
+                if (sb.data && strchr(sb.data, '}')) break;
+                if (!decode_tokens_ext(g_ctx, batch, &tok, 1, cur_pos++, true, false)) break;
+            }
+        }
+        char *clean = rosie_llm_sanitize_output(sb.data);
+        rosie_str_clear(&sb);
+        if (clean && *clean) {
+            rosie_strlcpy(out_bufs[(*n_out)++], clean, 256u);
+        }
+        free(clean);
+    }
+
+    llama_sampler_free(smpl);
+}
+
+size_t rosie_gemma_generate_vision_proposals(
+    const RosieConfig *cfg,
+    size_t             max_proposals,
+    int                max_tokens,
+    char             (*out_bufs)[256]
+) {
+    (void)cfg;
+    if (!out_bufs || max_proposals == 0u) return 0u;
+    ensure_ctx_lock();
+    rosie_mutex_lock(&g_ctx_lock);
+
+    if (!g_vis_kv_valid || !g_model || !g_ctx || g_vis_gen_len < 2u || g_vis_coord1_idx < 1) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return 0u;
+    }
+
+    const struct llama_vocab *vocab = llama_model_get_vocab(g_model);
+    struct llama_batch_ext *batch = llama_batch_ext_init(g_ctx);
+    if (!batch) {
+        rosie_mutex_unlock(&g_ctx_lock);
+        return 0u;
+    }
+
+    char x_bufs[6][256];
+    char y_bufs[4][256];
+    memset(x_bufs, 0, sizeof(x_bufs));
+    memset(y_bufs, 0, sizeof(y_bufs));
+    size_t nx = 0u, ny = 0u;
+    size_t want_c1 = (max_proposals >= 5u) ? 5u : max_proposals;
+    branch_coord_alternatives_locked(batch, vocab, g_vis_coord1_idx, want_c1, max_tokens, x_bufs, &nx, 6u);
+
+    /* Also branch at 2nd coordinate (Y) to explore alternative rows along the same vertical toolbar! */
+    if (g_vis_coord2_idx > g_vis_coord1_idx && (size_t)g_vis_coord2_idx < g_vis_gen_len) {
+        llama_memory_t mem = llama_get_memory(g_ctx);
+        llama_pos c1_pos = g_vis_kv_prompt_pos + (llama_pos)g_vis_coord1_idx;
+        if (llama_memory_seq_rm(mem, 0, c1_pos, -1)) {
+            int32_t mid_len = (int32_t)(g_vis_coord2_idx - g_vis_coord1_idx);
+            if (mid_len > 0 && decode_tokens_ext(g_ctx, batch, &g_vis_gen_tokens[g_vis_coord1_idx],
+                                                 mid_len, c1_pos, false, false)) {
+                branch_coord_alternatives_locked(batch, vocab, g_vis_coord2_idx, 3u, max_tokens,
+                                                 y_bufs, &ny, 4u);
+            }
+        }
+    }
+
+    /* Interleave X-branches and Y-branches [X0, Y0, X1, Y1, X2, Y2, ...] so BOTH cross-panel X
+     * and same-toolbar vertical Y hypotheses get slots in the 2x2 tournament! */
+    size_t n_out = 0u, ix = 0u, iy = 0u;
+    while (n_out < max_proposals && (ix < nx || iy < ny)) {
+        if (ix < nx && n_out < max_proposals) rosie_strlcpy(out_bufs[n_out++], x_bufs[ix++], 256u);
+        if (iy < ny && n_out < max_proposals) rosie_strlcpy(out_bufs[n_out++], y_bufs[iy++], 256u);
+    }
+
+    /* Non-destructively restore Stage-1 generated suffix so VISION_CONT stays 100% valid! */
+    llama_memory_t mem = llama_get_memory(g_ctx);
+    llama_pos c1_pos = g_vis_kv_prompt_pos + (llama_pos)g_vis_coord1_idx;
+    if (llama_memory_seq_rm(mem, 0, c1_pos, -1) &&
+        decode_tokens_ext(g_ctx, batch, &g_vis_gen_tokens[g_vis_coord1_idx],
+                          (int32_t)(g_vis_gen_len - (size_t)g_vis_coord1_idx), c1_pos, false, false)) {
+        g_vis_kv_valid = true;
+    } else {
+        g_vis_kv_valid = false;
+    }
+
+    llama_batch_ext_free(batch);
+    rosie_mutex_unlock(&g_ctx_lock);
+    return n_out;
 }
 
 void rosie_gemma_get_last_stats(RosieGemmaLastStats *out) {

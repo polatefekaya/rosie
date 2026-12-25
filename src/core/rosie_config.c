@@ -831,6 +831,22 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             } else {
                 free(s);
             }
+        } else if (rosie_str_eq(key, "vision_max_side")) {
+            int ms = (int)strtol(val, NULL, 10);
+            cfg->agent_vision_max_side = (ms <= 0) ? 0 : ROSIE_CLAMP(ms, 640, 4096);
+        } else if (rosie_str_eq(key, "vision_max_tokens")) {
+            int mt = (int)strtol(val, NULL, 10);
+            cfg->agent_vision_max_tokens = (mt <= 0) ? 0 : ROSIE_CLAMP(mt, 70, 8192);
+        } else if (rosie_str_eq(key, "vision_entropy_gate")) {
+            cfg->agent_vision_entropy_gate = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_foveal_kv")) {
+            cfg->agent_vision_foveal_kv = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_beam_search")) {
+            cfg->agent_vision_beam_search = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_backtrack")) {
+            cfg->agent_vision_backtrack = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_prior_expand")) {
+            cfg->agent_vision_prior_expand = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "uijit_enabled")) {
             cfg->agent_uijit_enabled = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "watch_notify")) {
@@ -1069,6 +1085,13 @@ void rosie_config_load(
         .agent_ocr_enabled           = true,
         .agent_vision_specialist     = true,
         .agent_vision_model          = rosie_strdup("auto"),
+        .agent_vision_max_side       = 2560,
+        .agent_vision_max_tokens     = 0,
+        .agent_vision_entropy_gate   = true,
+        .agent_vision_foveal_kv      = false,
+        .agent_vision_beam_search    = false,
+        .agent_vision_backtrack      = false,
+        .agent_vision_prior_expand   = false,
         .agent_uijit_enabled         = true,
         .agent_watch_notify          = true,
         .agent_safety_tier           = rosie_strdup("balanced"),

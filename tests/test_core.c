@@ -6091,6 +6091,248 @@ static bool test_core_m21_native_guide_yield_and_5fps_stream(void) {
     return true;
 }
 
+typedef struct {
+    int               s1_calls;
+    int               s2_calls;
+    int               cont_calls;
+    int               propose_calls;
+    int               tourn_calls;
+    int               prior_calls;
+    int               parallax_calls;
+    int32_t           last_s1_w;
+    int32_t           last_s1_h;
+    int32_t           last_s2_crop_w;
+    bool              force_s2_absent_once;
+    bool              simulate_high_entropy;
+    bool              simulate_low_entropy;
+    bool              saw_visual_hint;
+    RosieCuVisionMeta cur_meta;
+} M22GroundMock;
+
+static bool m22_ask1(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                     const char *sys_p, const char *usr_p, int max_tok,
+                     char *out, size_t cap) {
+    (void)rgb; (void)max_tok;
+    M22GroundMock *m = (M22GroundMock *)ctx;
+    if (strstr(usr_p, "Visual hint:") != NULL) m->saw_visual_hint = true;
+
+    if (strstr(sys_p, "2x2 composite sheet") != NULL) {
+        m->tourn_calls++;
+        /* Pick Panel B (top-right quadrant -> nx ~ 750, ny ~ 250) to overturn wrong Stage-1 Panel A! */
+        rosie_strlcpy(out, "{\"box_2d\": [740, 240, 760, 260]}", cap);
+        return true;
+    }
+    if (strstr(usr_p, "darkened red-hatched") != NULL) {
+        m->s1_calls++;
+        m->last_s1_w = w; m->last_s1_h = h;
+        rosie_strlcpy(out, "{\"box_2d\": [740, 590, 760, 610]}", cap);
+        return true;
+    }
+    if (w == 768 && h == 768) {
+        m->parallax_calls++;
+        rosie_strlcpy(out, "{\"box_2d\": [490, 490, 510, 510]}", cap);
+        return true;
+    }
+    m->s1_calls++;
+    m->last_s1_w = w; m->last_s1_h = h;
+    if (m->simulate_high_entropy) {
+        m->cur_meta = (RosieCuVisionMeta){ 1.15, 1.45, 0.12, 4u };
+        rosie_strlcpy(out, "{\"box_2d\": [100, 100, 120, 120]}", cap);
+    } else if (m->simulate_low_entropy) {
+        m->cur_meta = (RosieCuVisionMeta){ 0.04, 0.08, 0.94, 4u };
+        rosie_strlcpy(out, "{\"box_2d\": [490, 490, 510, 510]}", cap);
+    } else if (m->force_s2_absent_once) {
+        m->cur_meta = (RosieCuVisionMeta){ 0.40, 0.50, 0.55, 4u };
+        rosie_strlcpy(out, "{\"box_2d\": [100, 100, 120, 120]}", cap);
+    } else {
+        m->cur_meta = (RosieCuVisionMeta){ 0.40, 0.50, 0.55, 4u };
+        rosie_strlcpy(out, "{\"box_2d\": [490, 490, 510, 510]}", cap);
+    }
+    return true;
+}
+
+static bool m22_ask2(void *ctx, const uint8_t *rgb1, int32_t w1, int32_t h1,
+                     const uint8_t *rgb2, int32_t w2, int32_t h2,
+                     const char *sys_p, const char *usr_p, int max_tok,
+                     char *out, size_t cap) {
+    (void)rgb1; (void)w1; (void)h1; (void)rgb2; (void)h2; (void)sys_p; (void)max_tok;
+    M22GroundMock *m = (M22GroundMock *)ctx;
+    if (strstr(usr_p, "Visual hint:") != NULL) m->saw_visual_hint = true;
+    m->s2_calls++;
+    m->last_s2_crop_w = w2;
+    if (m->force_s2_absent_once && m->s2_calls == 1) {
+        rosie_strlcpy(out, "{\"absent\": true}", cap);
+        return true;
+    }
+    rosie_strlcpy(out, "{\"box_2d\": [490, 490, 510, 510]}", cap);
+    return true;
+}
+
+static bool m22_ask_cont(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                         const char *usr_p, int max_tok, char *out, size_t cap) {
+    (void)rgb; (void)h; (void)max_tok;
+    M22GroundMock *m = (M22GroundMock *)ctx;
+    if (strstr(usr_p, "Visual hint:") != NULL) m->saw_visual_hint = true;
+    m->cont_calls++;
+    m->last_s2_crop_w = w;
+    if (m->simulate_low_entropy) {
+        m->cur_meta = (RosieCuVisionMeta){ 0.05, 0.09, 0.92, 4u };
+    }
+    rosie_strlcpy(out, "{\"box_2d\": [492, 492, 508, 508]}", cap);
+    return true;
+}
+
+static size_t m22_propose(void *ctx, size_t max_props, int max_tok, char (*out_bufs)[256]) {
+    (void)max_tok;
+    M22GroundMock *m = (M22GroundMock *)ctx;
+    m->propose_calls++;
+    if (max_props < 2u) return 0u;
+    /* Proposal 0 is near Stage-1 (will be NMS-suppressed), Proposal 1 is distant true target at (80%, 70%) */
+    rosie_strlcpy(out_bufs[0], "{\"box_2d\": [105, 105, 125, 125]}", 256u);
+    rosie_strlcpy(out_bufs[1], "{\"box_2d\": [790, 690, 810, 710]}", 256u);
+    return 2u;
+}
+
+static bool m22_get_meta(void *ctx, RosieCuVisionMeta *meta_out) {
+    M22GroundMock *m = (M22GroundMock *)ctx;
+    if (m->cur_meta.coord_tokens == 0u) return false;
+    *meta_out = m->cur_meta;
+    return true;
+}
+
+static bool m22_expand_prior(void *ctx, const char *instr, char *hint_out, size_t cap) {
+    (void)instr;
+    M22GroundMock *m = (M22GroundMock *)ctx;
+    m->prior_calls++;
+    rosie_strlcpy(hint_out, "Small wireframe grid icon on the right toolbar", cap);
+    return true;
+}
+
+static bool test_core_m22_portable_multiscale_grounder_and_backtrack(void) {
+    /* 1. Optional [agent] vision_* config persistence & round-trip */
+    char tmp_cfg[256];
+    snprintf(tmp_cfg, sizeof(tmp_cfg), "/tmp/rosie_test_m22_cfg_%lld.toml", (long long)rosie_time_monotonic_us());
+    remove(tmp_cfg);
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_max_side", "1920"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_max_tokens", "2048"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_entropy_gate", "false"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_foveal_kv", "true"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_beam_search", "true"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_backtrack", "true"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_prior_expand", "true"));
+    RosieConfig cfg = {0};
+    rosie_config_load(&cfg, tmp_cfg, NULL, NULL);
+    ASSERT_EQ_INT(cfg.agent_vision_max_side, 1920);
+    ASSERT_EQ_INT(cfg.agent_vision_max_tokens, 2048);
+    ASSERT_TRUE(!cfg.agent_vision_entropy_gate);
+    ASSERT_TRUE(cfg.agent_vision_foveal_kv);
+    ASSERT_TRUE(cfg.agent_vision_beam_search);
+    ASSERT_TRUE(cfg.agent_vision_backtrack);
+    ASSERT_TRUE(cfg.agent_vision_prior_expand);
+    rosie_config_clear(&cfg);
+    remove(tmp_cfg);
+
+    /* 2. Model-agnostic box parser (xy, yx, 0..1 float, raw pixel >1000, absent) */
+    float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    bool abs_f = false;
+    ASSERT_TRUE(rosie_cu_ground_parse_box("{\"box_2d\":[100,200,300,400]}", false, 1920, 1080, &x1, &y1, &x2, &y2, &abs_f));
+    ASSERT_TRUE(!abs_f && x1 == 100.0f && y1 == 200.0f && x2 == 300.0f && y2 == 400.0f);
+    ASSERT_TRUE(rosie_cu_ground_parse_box("{\"box_2d\":[200,100,400,300]}", true, 1920, 1080, &x1, &y1, &x2, &y2, &abs_f));
+    ASSERT_TRUE(!abs_f && x1 == 100.0f && y1 == 200.0f && x2 == 300.0f && y2 == 400.0f);
+    ASSERT_TRUE(rosie_cu_ground_parse_box("{\"box_2d\":[1920,540,1920,540]}", false, 3840, 2160, &x1, &y1, &x2, &y2, &abs_f));
+    ASSERT_TRUE(fabsf(x1 - 500.0f) < 1.0f && fabsf(y1 - 250.0f) < 1.0f);
+    ASSERT_TRUE(!rosie_cu_ground_parse_box("{\"absent\":true}", false, 1920, 1080, &x1, &y1, &x2, &y2, &abs_f));
+    ASSERT_TRUE(abs_f);
+
+    /* 3. Pure-C17 2x2 Composite Contact-Sheet Stitch + Exact Inverse Quadrant Unmapping */
+    const int32_t W = 3840, H = 2160;
+    uint8_t *img4k = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    ASSERT_TRUE(img4k != NULL);
+    RosieCuRect trects[4] = {
+        { 100,  100, 400, 400 },
+        { 2800, 200, 400, 400 },
+        { 200, 1400, 400, 400 },
+        { 3000, 1500, 400, 400 },
+    };
+    uint8_t *sheet = NULL;
+    RosieStitch2x2Geom sgeom;
+    ASSERT_TRUE(rosie_cu_rgb_stitch_2x2(img4k, W, H, trects, 4u, 256, 6, &sheet, &sgeom) && sheet != NULL);
+    ASSERT_EQ_INT(sgeom.out_w, 2 * 256 + 3 * 6);
+    size_t qidx = 99u;
+    float ux = 0.0f, uy = 0.0f;
+    ASSERT_TRUE(rosie_cu_stitch_2x2_unmap(&sgeom, 750.0f, 750.0f, &qidx, &ux, &uy));
+    ASSERT_EQ_INT((int)qidx, 3);
+    ASSERT_TRUE(fabsf(ux - 3200.0f) < 12.0f && fabsf(uy - 1700.0f) < 12.0f);
+    free(sheet);
+
+    /* 4. Unstarved 4K Stage-1 (2560x1440) + Proportional FOV + Exclusion Backtrack */
+    M22GroundMock mk;
+    memset(&mk, 0, sizeof(mk));
+    mk.force_s2_absent_once = true;
+    const RosieCuVisionBackend vbe_basic = { .name = "mock-vlm", .ask_vision = m22_ask1, .ask_vision_pair = m22_ask2 };
+    RosieCuGroundSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.max_stage1_side  = 2560;
+    spec.enable_backtrack = true;
+
+    RosieGroundResult gr = rosie_cu_ground_multiscale(&vbe_basic, &mk, img4k, W, H, "Extrude tool", &spec);
+    ASSERT_TRUE(gr.ok && !gr.target_absent);
+    ASSERT_EQ_INT(gr.mode, ROSIE_GROUND_MODE_BACKTRACKED);
+    ASSERT_EQ_INT((int)gr.backtracks, 1);
+    ASSERT_EQ_INT(mk.last_s1_w, 2560);
+    ASSERT_EQ_INT(mk.last_s1_h, 1440);
+    ASSERT_TRUE(mk.last_s2_crop_w >= 900);
+    ASSERT_TRUE(fabsf(gr.px - 2880.0f) < 40.0f && fabsf(gr.py - 1296.0f) < 40.0f);
+
+    /* 5. White-box Entropy Gate + Persistent Foveal KV Fast Exit (skips Stage-3 parallax!) */
+    const RosieCuVisionBackend vbe_full = {
+        .name                 = "mock-v7",
+        .ask_vision           = m22_ask1,
+        .ask_vision_pair      = m22_ask2,
+        .ask_vision_continue  = m22_ask_cont,
+        .ask_vision_proposals = m22_propose,
+        .get_last_meta        = m22_get_meta,
+        .expand_visual_prior  = m22_expand_prior,
+    };
+    memset(&mk, 0, sizeof(mk));
+    mk.simulate_low_entropy = true;
+    memset(&spec, 0, sizeof(spec));
+    spec.max_stage1_side     = 2560;
+    spec.enable_entropy_gate = true;
+    spec.enable_foveal_kv    = true;
+    spec.enable_beam_search  = true;
+    spec.enable_parallax     = true;
+    spec.enable_prior_expand = true;
+    RosieGroundResult gr_fast = rosie_cu_ground_multiscale(&vbe_full, &mk, img4k, W, H, "Save button", &spec);
+    ASSERT_TRUE(gr_fast.ok && gr_fast.mode == ROSIE_GROUND_MODE_ENTROPY_FAST);
+    ASSERT_EQ_INT(mk.cont_calls, 1);
+    ASSERT_EQ_INT(mk.propose_calls, 0);
+    ASSERT_EQ_INT(mk.prior_calls, 0);    /* never pollutes low-entropy hits! */
+    ASSERT_EQ_INT(mk.parallax_calls, 0); /* skipped redundant Stage-3! */
+
+    /* 6. High-Entropy Multi-Peak KV Proposals + 2x2 Tournament + Prior Cue Overturns Wrong Stage-1! */
+    memset(&mk, 0, sizeof(mk));
+    mk.simulate_high_entropy = true;
+    RosieGroundResult gr_beam = rosie_cu_ground_multiscale(&vbe_full, &mk, img4k, W, H, "Orthographic view", &spec);
+    ASSERT_TRUE(gr_beam.ok && gr_beam.mode == ROSIE_GROUND_MODE_BEAM_2X2);
+    ASSERT_EQ_INT(mk.propose_calls, 1);
+    ASSERT_EQ_INT(mk.tourn_calls, 1);
+    ASSERT_EQ_INT(mk.prior_calls, 1);
+    ASSERT_TRUE(mk.saw_visual_hint);
+    /* Overturned Stage-1 (384, 216) -> Proposal 1 true region near (3072, 1512)! */
+    ASSERT_TRUE(fabsf(gr_beam.px - 3072.0f) < 60.0f && fabsf(gr_beam.py - 1512.0f) < 60.0f);
+
+    /* 7. Raw single-pass mode stops cleanly after 1 call */
+    memset(&mk, 0, sizeof(mk));
+    spec.raw_single_pass = true;
+    RosieGroundResult gr_raw = rosie_cu_ground_multiscale(&vbe_full, &mk, img4k, W, H, "Center button", &spec);
+    ASSERT_TRUE(gr_raw.ok && gr_raw.mode == ROSIE_GROUND_MODE_S1_DIRECT && gr_raw.vision_calls == 1u);
+    ASSERT_EQ_INT(mk.s2_calls, 0);
+
+    free(img4k);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -6132,6 +6374,7 @@ int main(void) {
     run_case("m19.5: Fluent NL Steer, Auto-Add/Replan, Chat & Voice", test_core_m19_5_fluent_nl_steer_chat_queue_and_voice);
     run_case("m20: Multi-Bridge Registry, PTY+OSC133, MCP, CDP & A11y", test_core_m20_universal_multi_bridge_pty_mcp_cdp_a11y);
     run_case("m21: Native Visual Guide, Human Yield & 5FPS Stream",    test_core_m21_native_guide_yield_and_5fps_stream);
+    run_case("m22: Portable Multiscale Grounder, 2560px & Backtrack",  test_core_m22_portable_multiscale_grounder_and_backtrack);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

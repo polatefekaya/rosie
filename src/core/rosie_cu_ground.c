@@ -274,6 +274,159 @@ bool rosie_cu_rgb_contrast_lens(uint8_t *rgb, int32_t w, int32_t h) {
     return true;
 }
 
+static void draw_panel_badge(uint8_t *rgb, int32_t w, int32_t h, int32_t bx, int32_t by, size_t idx) {
+    static const uint8_t k_glyphs[4][7] = {
+        { 0x0Eu, 0x11u, 0x11u, 0x1Fu, 0x11u, 0x11u, 0x11u }, /* A */
+        { 0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x11u, 0x11u, 0x1Eu }, /* B */
+        { 0x0Eu, 0x11u, 0x10u, 0x10u, 0x10u, 0x11u, 0x0Eu }, /* C */
+        { 0x1Cu, 0x12u, 0x11u, 0x11u, 0x11u, 0x12u, 0x1Cu }, /* D */
+    };
+    if (!rgb || idx >= 4u) return;
+    const int32_t scale = 2;
+    const int32_t pad = 4;
+    const int32_t bw = 5 * scale + pad * 2;
+    const int32_t bh = 7 * scale + pad * 2;
+
+    for (int32_t dy = 0; dy < bh; dy++) {
+        int32_t py = by + dy;
+        if (py < 0 || py >= h) continue;
+        uint8_t *row = rgb + (size_t)py * (size_t)w * 3u;
+        for (int32_t dx = 0; dx < bw; dx++) {
+            int32_t px = bx + dx;
+            if (px < 0 || px >= w) continue;
+            bool border = (dx == 0 || dy == 0 || dx + 1 == bw || dy + 1 == bh);
+            row[px * 3 + 0] = border ? 0u : 18u;
+            row[px * 3 + 1] = border ? 240u : 20u;
+            row[px * 3 + 2] = border ? 255u : 28u;
+        }
+    }
+    for (int32_t gy = 0; gy < 7; gy++) {
+        uint8_t bits = k_glyphs[idx][gy];
+        for (int32_t gx = 0; gx < 5; gx++) {
+            if (((bits >> (4 - gx)) & 1u) == 0u) continue;
+            for (int32_t sy = 0; sy < scale; sy++) {
+                int32_t py = by + pad + gy * scale + sy;
+                if (py < 0 || py >= h) continue;
+                uint8_t *row = rgb + (size_t)py * (size_t)w * 3u;
+                for (int32_t sx = 0; sx < scale; sx++) {
+                    int32_t px = bx + pad + gx * scale + sx;
+                    if (px < 0 || px >= w) continue;
+                    row[px * 3 + 0] = 255u;
+                    row[px * 3 + 1] = 255u;
+                    row[px * 3 + 2] = 255u;
+                }
+            }
+        }
+    }
+}
+
+bool rosie_cu_rgb_stitch_2x2(const uint8_t *screen_rgb, int32_t W, int32_t H,
+                             const RosieCuRect *tile_rects, size_t n_tiles,
+                             int32_t cell_side, int32_t border,
+                             uint8_t **out_rgb, RosieStitch2x2Geom *geom_out) {
+    if (!screen_rgb || !tile_rects || !out_rgb || !geom_out || W <= 0 || H <= 0 || n_tiles < 2u) {
+        return false;
+    }
+    *out_rgb = NULL;
+    memset(geom_out, 0, sizeof(*geom_out));
+    if (n_tiles > 4u) n_tiles = 4u;
+    if (cell_side < 128) cell_side = 128;
+    if (cell_side > 640) cell_side = 640;
+    if (border < 2) border = 2;
+    if (border > 16) border = 16;
+
+    const int32_t out_w = 2 * cell_side + 3 * border;
+    const int32_t out_h = 2 * cell_side + 3 * border;
+    uint8_t *canvas = (uint8_t *)calloc((size_t)out_w * (size_t)out_h * 3u, 1u);
+    if (!canvas) return false;
+
+    /* High-contrast cyan divider cross between the 4 tiles so visual self-attention separates panels cleanly */
+    const int32_t mid0 = border + cell_side;
+    for (int32_t y = 0; y < out_h; y++) {
+        uint8_t *row = canvas + (size_t)y * (size_t)out_w * 3u;
+        bool on_h_mid = (y >= mid0 && y < mid0 + border);
+        for (int32_t x = 0; x < out_w; x++) {
+            bool on_v_mid = (x >= mid0 && x < mid0 + border);
+            if (on_h_mid || on_v_mid) {
+                row[x * 3 + 0] = 0u;
+                row[x * 3 + 1] = 220u;
+                row[x * 3 + 2] = 255u;
+            }
+        }
+    }
+
+    uint8_t *cell = (uint8_t *)malloc((size_t)cell_side * (size_t)cell_side * 3u);
+    if (!cell) { free(canvas); return false; }
+
+    for (size_t q = 0; q < n_tiles; q++) {
+        RosieCuRect r = tile_rects[q];
+        if (r.x < 0) r.x = 0;
+        if (r.y < 0) r.y = 0;
+        if (r.w <= 0) r.w = 1;
+        if (r.h <= 0) r.h = 1;
+        if (r.x + r.w > W) r.w = W - r.x;
+        if (r.y + r.h > H) r.h = H - r.y;
+        geom_out->tile_rects[q] = r;
+
+        uint8_t *crop = (uint8_t *)malloc((size_t)r.w * (size_t)r.h * 3u);
+        if (!crop) { free(cell); free(canvas); return false; }
+        bool ok = rosie_cu_rgb_crop(screen_rgb, W, H, r, crop) &&
+                  rosie_cu_rgb_resize_bilinear(crop, r.w, r.h, cell, cell_side, cell_side);
+        free(crop);
+        if (!ok) { free(cell); free(canvas); return false; }
+        (void)rosie_cu_rgb_contrast_lens(cell, cell_side, cell_side);
+
+        int32_t col = (int32_t)(q & 1u);
+        int32_t row_idx = (int32_t)(q >> 1u);
+        int32_t ox = border + col * (cell_side + border);
+        int32_t oy = border + row_idx * (cell_side + border);
+        const size_t rb = (size_t)cell_side * 3u;
+        for (int32_t y = 0; y < cell_side; y++) {
+            memcpy(canvas + ((size_t)(oy + y) * (size_t)out_w + (size_t)ox) * 3u,
+                   cell + (size_t)y * rb, rb);
+        }
+        draw_panel_badge(canvas, out_w, out_h, ox + 4, oy + 4, q);
+    }
+
+    free(cell);
+    geom_out->n_tiles   = n_tiles;
+    geom_out->cell_side = cell_side;
+    geom_out->border    = border;
+    geom_out->out_w     = out_w;
+    geom_out->out_h     = out_h;
+    *out_rgb = canvas;
+    return true;
+}
+
+bool rosie_cu_stitch_2x2_unmap(const RosieStitch2x2Geom *geom, float nx, float ny,
+                               size_t *tile_idx_out, float *orig_px_out, float *orig_py_out) {
+    if (!geom || geom->n_tiles < 2u || geom->cell_side <= 0 || geom->out_w <= 0 || geom->out_h <= 0 ||
+        !orig_px_out || !orig_py_out) {
+        return false;
+    }
+    float cx = nx * (float)geom->out_w / 1000.0f;
+    float cy = ny * (float)geom->out_h / 1000.0f;
+    int col = (cx >= (float)geom->out_w * 0.5f) ? 1 : 0;
+    int row = (cy >= (float)geom->out_h * 0.5f) ? 1 : 0;
+    size_t q = (size_t)(row * 2 + col);
+    if (q >= geom->n_tiles) q = 0u;
+
+    int32_t ox = geom->border + (int32_t)(q & 1u) * (geom->cell_side + geom->border);
+    int32_t oy = geom->border + (int32_t)(q >> 1u) * (geom->cell_side + geom->border);
+    float u = (cx - (float)ox) / (float)geom->cell_side;
+    float v = (cy - (float)oy) / (float)geom->cell_side;
+    if (u < 0.0f) u = 0.0f;
+    if (u > 1.0f) u = 1.0f;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+
+    const RosieCuRect *tr = &geom->tile_rects[q];
+    *orig_px_out = (float)tr->x + u * (float)tr->w;
+    *orig_py_out = (float)tr->y + v * (float)tr->h;
+    if (tile_idx_out) *tile_idx_out = q;
+    return true;
+}
+
 bool rosie_cu_ground_fuse_3scale(float p0x, float p0y, bool has_p0,
                                  float p1x, float p1y,
                                  float p2x, float p2y, bool has_p2,
@@ -895,6 +1048,519 @@ RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *
     return res;
 }
 
+bool rosie_cu_ground_parse_box(const char *raw_text, bool yx_order, int32_t img_w, int32_t img_h,
+                               float *x1_out, float *y1_out, float *x2_out, float *y2_out,
+                               bool *absent_out) {
+    if (absent_out) *absent_out = false;
+    if (!raw_text || !x1_out || !y1_out || !x2_out || !y2_out) return false;
+
+    RosieGroundParsed p;
+    if (!rosie_cu_ground_parse_response(raw_text, &p)) return false;
+    if (p.kind == ROSIE_GROUND_ABSENT) {
+        if (absent_out) *absent_out = true;
+        return false;
+    }
+    if (p.kind == ROSIE_GROUND_BOX2D) {
+        if (yx_order) {
+            *x1_out = p.x1; *y1_out = p.y1; *x2_out = p.x2; *y2_out = p.y2;
+        } else {
+            *x1_out = p.y1; *y1_out = p.x1; *x2_out = p.y2; *y2_out = p.x2;
+        }
+    } else if (p.kind == ROSIE_GROUND_XY) {
+        *x1_out = *x2_out = p.x;
+        *y1_out = *y2_out = p.y;
+    } else {
+        return false;
+    }
+
+    /* Auto-scale raw pixel outputs (> 1000) back to canonical 0..1000 normalized space */
+    if ((*x1_out > 1005.0f || *x2_out > 1005.0f || *y1_out > 1005.0f || *y2_out > 1005.0f) &&
+        img_w > 0 && img_h > 0) {
+        *x1_out = (*x1_out / (float)img_w) * 1000.0f;
+        *x2_out = (*x2_out / (float)img_w) * 1000.0f;
+        *y1_out = (*y1_out / (float)img_h) * 1000.0f;
+        *y2_out = (*y2_out / (float)img_h) * 1000.0f;
+    }
+    if (*x1_out > *x2_out) { float t = *x1_out; *x1_out = *x2_out; *x2_out = t; }
+    if (*y1_out > *y2_out) { float t = *y1_out; *y1_out = *y2_out; *y2_out = t; }
+    return true;
+}
+
+RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision, void *vision_ctx,
+                                             const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                             const char *instruction,
+                                             const RosieCuGroundSpec *spec_opt) {
+    RosieGroundResult res;
+    memset(&res, 0, sizeof(res));
+    if (!vision || !vision->ask_vision || !screen_rgb || W <= 0 || H <= 0 ||
+        !instruction || !*instruction) {
+        return res;
+    }
+
+    RosieCuGroundSpec spec;
+    if (spec_opt) {
+        spec = *spec_opt;
+    } else {
+        memset(&spec, 0, sizeof(spec));
+        spec.max_stage1_side     = 2560;
+        spec.enable_entropy_gate = true;
+        spec.enable_foveal_kv    = true;
+        spec.enable_beam_search  = true;
+        spec.enable_backtrack    = false;
+        spec.enable_parallax     = true;
+        spec.enable_prior_expand = false;
+    }
+    int32_t max_s1_side = (spec.max_stage1_side > 0) ? spec.max_stage1_side : 2560;
+    const char *coord_fmt = spec.yx_box_order ? "[ymin, xmin, ymax, xmax]" : "[x1, y1, x2, y2]";
+
+    char sys_s1[384], sys_s2[512], sys_s3[320], sys_tourn[512];
+    snprintf(sys_s1, sizeof(sys_s1),
+        "You are a precise desktop GUI grounding specialist.\n"
+        "Locate the exact UI element requested by the user on this screenshot.\n"
+        "Reply ONLY with ONE JSON object in 0-1000 normalized coordinates %s:\n"
+        "{\"box_2d\": %s}",
+        coord_fmt, coord_fmt);
+    if (spec.enable_backtrack) {
+        snprintf(sys_s2, sizeof(sys_s2),
+            "You are Rosie's Context-Preserving 1:1 GUI Microscope.\n"
+            "Image 1 is the full desktop with a cyan rectangle marking the zoomed region.\n"
+            "Image 2 is the crisp zoomed view of ONLY that cyan rectangle.\n"
+            "If the requested UI element IS inside Image 2, locate it and reply ONLY with:\n"
+            "{\"box_2d\": %s} (0-1000 normalized coordinates of Image 2).\n"
+            "If the requested UI element is CLEARLY NOT inside Image 2 (wrong region of the screen), reply ONLY with:\n"
+            "{\"absent\": true}",
+            coord_fmt);
+    } else {
+        snprintf(sys_s2, sizeof(sys_s2),
+            "You are Rosie's Context-Preserving 1:1 GUI Microscope.\n"
+            "Image 1 is the full desktop with a cyan rectangle marking the zoomed region.\n"
+            "Image 2 is the crisp zoomed view of ONLY that cyan rectangle.\n"
+            "Locate the exact UI element requested by the user INSIDE Image 2.\n"
+            "Reply ONLY with ONE JSON object in 0-1000 normalized coordinates %s of Image 2:\n"
+            "{\"box_2d\": %s}",
+            coord_fmt, coord_fmt);
+    }
+    snprintf(sys_s3, sizeof(sys_s3),
+        "You are a 1:1 desktop GUI microscope. Locate the requested UI element inside this zoomed crop.\n"
+        "Reply ONLY with ONE JSON object in 0-1000 normalized coordinates %s:\n"
+        "{\"box_2d\": %s}",
+        coord_fmt, coord_fmt);
+    snprintf(sys_tourn, sizeof(sys_tourn),
+        "You see a 2x2 composite sheet of 1:1 zoomed candidate panels (A, B, C, D) from a desktop screenshot.\n"
+        "Compare all panels side-by-side, find the ONE panel that truly contains the requested UI element, "
+        "and reply ONLY with its exact 0-1000 bounding box in THIS composite image:\n"
+        "{\"box_2d\": %s}",
+        coord_fmt);
+
+    /* Ultrawide optical folding (`W/H > 2.1`) for distortion-free Stage-1 scouting */
+    uint8_t *folded_rgb = NULL;
+    RosieFoldGeom fgeom;
+    memset(&fgeom, 0, sizeof(fgeom));
+    fgeom.orig_w = W;
+    fgeom.orig_h = H;
+    fgeom.out_w  = W;
+    fgeom.out_h  = H;
+    const uint8_t *scout_src = screen_rgb;
+    int32_t scout_w = W, scout_h = H;
+    if ((float)W > (float)H * 2.1f &&
+        rosie_cu_rgb_fold_ultrawide(screen_rgb, W, H, &folded_rgb, &fgeom) && folded_rgb) {
+        scout_src = folded_rgb;
+        scout_w   = fgeom.out_w;
+        scout_h   = fgeom.out_h;
+    }
+
+    int32_t scout_max = (scout_w > scout_h) ? scout_w : scout_h;
+    float s1_scale = (scout_max > max_s1_side) ? ((float)max_s1_side / (float)scout_max) : 1.0f;
+    int32_t sw = (int32_t)((float)scout_w * s1_scale + 0.5f);
+    int32_t sh = (int32_t)((float)scout_h * s1_scale + 0.5f);
+    if (sw < 64) sw = 64;
+    if (sh < 64) sh = 64;
+
+    uint8_t *s1_base = (uint8_t *)malloc((size_t)sw * (size_t)sh * 3u);
+    if (!s1_base || !rosie_cu_rgb_resize_bilinear(scout_src, scout_w, scout_h, s1_base, sw, sh)) {
+        free(s1_base);
+        free(folded_rgb);
+        return res;
+    }
+    free(folded_rgb);
+
+    int32_t max_wh = (W > H) ? W : H;
+    int32_t min_wh = (W < H) ? W : H;
+    char usr1[512];
+    snprintf(usr1, sizeof(usr1), "Locate the UI element to click for: %s", instruction);
+
+    bool has_exclude = false;
+    RosieCuRect excl_rect = { 0, 0, 0, 0 };
+    float saved_p0x = 0.0f, saved_p0y = 0.0f;
+    bool  has_saved_p0 = false;
+
+    int max_attempts = spec.enable_backtrack ? 2 : 1;
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
+        uint8_t *s1_buf = s1_base;
+        uint8_t *s1_masked = NULL;
+        if (attempt > 0 && has_exclude && !fgeom.folded) {
+            s1_masked = (uint8_t *)malloc((size_t)sw * (size_t)sh * 3u);
+            if (s1_masked) {
+                memcpy(s1_masked, s1_base, (size_t)sw * (size_t)sh * 3u);
+                RosieCuRect sm = {
+                    (int32_t)((int64_t)excl_rect.x * sw / W),
+                    (int32_t)((int64_t)excl_rect.y * sh / H),
+                    (int32_t)((int64_t)excl_rect.w * sw / W),
+                    (int32_t)((int64_t)excl_rect.h * sh / H),
+                };
+                rosie_cu_rgb_dim_rect(s1_masked, sw, sh, sm);
+                s1_buf = s1_masked;
+            }
+        }
+
+        char raw1[512] = "";
+        char u_try[640];
+        if (attempt == 0) {
+            snprintf(u_try, sizeof(u_try), "%s", usr1);
+        } else {
+            snprintf(u_try, sizeof(u_try),
+                     "The darkened red-hatched region was already checked and did NOT contain the target. "
+                     "Search the REST of the screen and locate the UI element to click for: %s",
+                     instruction);
+        }
+        bool ok1 = vision->ask_vision(vision_ctx, s1_buf, sw, sh, sys_s1, u_try, 48, raw1, sizeof(raw1));
+        res.vision_calls++;
+        free(s1_masked);
+
+        float bx1 = 0, by1 = 0, bx2 = 0, by2 = 0;
+        bool s1_abs = false;
+        if (!ok1 || !rosie_cu_ground_parse_box(raw1, spec.yx_box_order, sw, sh,
+                                               &bx1, &by1, &bx2, &by2, &s1_abs)) {
+            if (has_saved_p0) {
+                res.ok   = true;
+                res.px   = saved_p0x;
+                res.py   = saved_p0y;
+                res.mode = ROSIE_GROUND_MODE_S1_DIRECT;
+            } else if (s1_abs) {
+                res.target_absent = true;
+                res.mode = ROSIE_GROUND_MODE_ABSENT_REFUSED;
+            }
+            free(s1_base);
+            return res;
+        }
+
+        float p0x = 0.0f, p0y = 0.0f;
+        float bw = 0.0f, bh = 0.0f;
+        if (fgeom.folded) {
+            rosie_cu_fold_unmap_norm(&fgeom, (bx1 + bx2) * 0.5f, (by1 + by2) * 0.5f, &p0x, &p0y);
+            bw = fabsf(bx2 - bx1) * (float)fgeom.half_w / 1000.0f;
+            bh = fabsf(by2 - by1) * (float)H / 500.0f;
+        } else {
+            p0x = ((bx1 + bx2) * 0.5f) * (float)W / 1000.0f;
+            p0y = ((by1 + by2) * 0.5f) * (float)H / 1000.0f;
+            bw  = fabsf(bx2 - bx1) * (float)W / 1000.0f;
+            bh  = fabsf(by2 - by1) * (float)H / 1000.0f;
+        }
+        if (attempt == 0) {
+            saved_p0x = p0x; saved_p0y = p0y; has_saved_p0 = true;
+        }
+
+        /* Stage 1 white-box entropy & margin check (zero extra forward passes!) */
+        RosieCuVisionMeta s1_meta = { -1.0, -1.0, -1.0, 0u };
+        bool has_s1_meta = (vision->get_last_meta && vision->get_last_meta(vision_ctx, &s1_meta) &&
+                            s1_meta.coord_tokens > 0u);
+        bool high_s1_entropy = has_s1_meta &&
+            (s1_meta.coord_max_entropy > 0.75 || s1_meta.coord_min_margin < 0.30);
+        bool very_conf_s1 = spec.enable_entropy_gate && has_s1_meta &&
+            (s1_meta.coord_max_entropy < 0.18 && s1_meta.coord_min_margin > 0.80);
+
+        /* Raw single-pass mode OR Nyquist 1:1 passthrough on compact screens (<= 1480px) */
+        if (spec.raw_single_pass || max_wh <= 1480) {
+            res.ok   = true;
+            res.px   = p0x;
+            res.py   = p0y;
+            res.mode = ROSIE_GROUND_MODE_S1_DIRECT;
+            free(s1_base);
+            return res;
+        }
+
+        /* Optional Generalist-to-Specialist Visual Morphology Cue ONLY when Stage-1 is uncertain */
+        char active_instr[768];
+        snprintf(active_instr, sizeof(active_instr), "%s", instruction);
+        if (spec.enable_prior_expand && attempt == 0 && vision->expand_visual_prior &&
+            (!spec.enable_entropy_gate || high_s1_entropy)) {
+            char cue[256] = "";
+            if (vision->expand_visual_prior(vision_ctx, instruction, cue, sizeof(cue)) && cue[0]) {
+                snprintf(active_instr, sizeof(active_instr), "%s (Visual hint: %s)", instruction, cue);
+            }
+        }
+
+        /* Stage 2 Proportional-FOV size: 24% of max side (520px on 1080p, ~920px on 4K) */
+        int32_t prop_side = (int32_t)((float)max_wh * 0.24f + 0.5f);
+        int32_t z_side = prop_side;
+        if (z_side < 520) z_side = 520;
+        if (z_side > 960) z_side = 960;
+        int32_t need_side = (int32_t)(fmaxf(bw, bh) * 2.4f);
+        if (need_side > z_side) z_side = need_side;
+        if (z_side > min_wh) z_side = min_wh;
+
+        /* Invention #1 + #2: High-Entropy Multi-Peak KV Proposals + 2x2 Composite Tournament!
+         * Reuses Stage-1 KV (~120ms, zero 2nd image encode) to surface spatially disjoint regions
+         * when Stage-1 is uncertain, then compares all candidate regions side-by-side at 1:1! */
+        bool beam_overturned = false;
+        bool beam_ran = false;
+        float beam_px = p0x, beam_py = p0y;
+        bool want_beam = spec.enable_beam_search && attempt == 0 && !fgeom.folded &&
+                         vision->ask_vision_proposals &&
+                         (!spec.enable_entropy_gate || high_s1_entropy);
+        if (want_beam) {
+            char prop_raws[8][256];
+            memset(prop_raws, 0, sizeof(prop_raws));
+            size_t n_props = vision->ask_vision_proposals(vision_ctx, 8u, 36, prop_raws);
+            float cand_x[4] = { p0x, 0, 0, 0 };
+            float cand_y[4] = { p0y, 0, 0, 0 };
+            size_t n_cands = 1u;
+            const float nms_r = fmaxf(220.0f, (float)z_side * 0.45f);
+
+            for (size_t pi = 0; pi < n_props && n_cands < 4u; pi++) {
+                float px1 = 0, py1 = 0, px2 = 0, py2 = 0;
+                bool p_abs = false;
+                if (!rosie_cu_ground_parse_box(prop_raws[pi], spec.yx_box_order, sw, sh,
+                                               &px1, &py1, &px2, &py2, &p_abs)) {
+                    continue;
+                }
+                float cx = ((px1 + px2) * 0.5f) * (float)W / 1000.0f;
+                float cy = ((py1 + py2) * 0.5f) * (float)H / 1000.0f;
+                bool disjoint = true;
+                for (size_t k = 0; k < n_cands; k++) {
+                    if (hypotf(cx - cand_x[k], cy - cand_y[k]) < nms_r) {
+                        disjoint = false;
+                        break;
+                    }
+                }
+                if (disjoint) {
+                    cand_x[n_cands] = cx;
+                    cand_y[n_cands] = cy;
+                    n_cands++;
+                }
+            }
+
+            if (n_cands >= 2u) {
+                int32_t t_side = (int32_t)((float)z_side * 0.78f);
+                if (t_side < 420) t_side = 420;
+                if (t_side > 640) t_side = 640;
+                if (t_side > min_wh) t_side = min_wh;
+
+                RosieCuRect trects[4];
+                for (size_t k = 0; k < n_cands; k++) {
+                    trects[k] = rosie_cu_ground_clamp_square(W, H, cand_x[k], cand_y[k], t_side);
+                }
+                uint8_t *sheet = NULL;
+                RosieStitch2x2Geom sgeom;
+                if (rosie_cu_rgb_stitch_2x2(screen_rgb, W, H, trects, n_cands, 448, 6, &sheet, &sgeom) && sheet) {
+                    char ut[1024], rt[512] = "";
+                    snprintf(ut, sizeof(ut),
+                             "Compare panels A..%c and locate the exact UI element for: %s",
+                             (char)('A' + (int)(n_cands - 1u)), active_instr);
+                    bool okt = vision->ask_vision(vision_ctx, sheet, sgeom.out_w, sgeom.out_h,
+                                                  sys_tourn, ut, 48, rt, sizeof(rt));
+                    res.vision_calls++;
+                    free(sheet);
+                    if (okt) {
+                        float tx1 = 0, ty1 = 0, tx2 = 0, ty2 = 0;
+                        bool t_abs = false;
+                        size_t win_q = 0u;
+                        if (rosie_cu_ground_parse_box(rt, spec.yx_box_order, sgeom.out_w, sgeom.out_h,
+                                                      &tx1, &ty1, &tx2, &ty2, &t_abs) &&
+                            rosie_cu_stitch_2x2_unmap(&sgeom, (tx1 + tx2) * 0.5f, (ty1 + ty2) * 0.5f,
+                                                      &win_q, &beam_px, &beam_py)) {
+                            beam_ran = true;
+                            /* Pure geometric non-overlap guard: ONLY overturn Stage-1 when the
+                             * winning panel lies OUTSIDE Stage-1's own VISION2 crop FOV!
+                             * Prevents overwriting crisp Stage-2 hits with overlapping neighbor tiles. */
+                            if (win_q > 0u && hypotf(beam_px - p0x, beam_py - p0y) >= (float)z_side * 0.45f) {
+                                p0x = beam_px;
+                                p0y = beam_py;
+                                beam_overturned = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        RosieCuRect zrect = rosie_cu_ground_clamp_square(W, H, p0x, p0y, z_side);
+        int32_t zd_side = (zrect.w > 768) ? ((zrect.w > 960) ? 960 : zrect.w) : 768;
+
+        int32_t gw = 640;
+        int32_t gh = (int32_t)((int64_t)H * 640 / W);
+        if (gh < 64) gh = 64;
+        if (gh > 640) { gh = 640; gw = (int32_t)((int64_t)W * 640 / H); }
+
+        uint8_t *zc = (uint8_t *)malloc((size_t)zrect.w * (size_t)zrect.h * 3u);
+        uint8_t *zd = (uint8_t *)malloc((size_t)zd_side * (size_t)zd_side * 3u);
+
+        float p1x = p0x, p1y = p0y;
+        bool has_p1 = false;
+        bool z_absent = false;
+        bool used_foveal_kv = false;
+        RosieCuVisionMeta s2_meta = { -1.0, -1.0, -1.0, 0u };
+        bool has_s2_meta = false;
+
+        if (zc && zd &&
+            rosie_cu_rgb_crop(screen_rgb, W, H, zrect, zc) &&
+            rosie_cu_rgb_resize_bilinear(zc, zrect.w, zrect.h, zd, zd_side, zd_side)) {
+            (void)rosie_cu_rgb_contrast_lens(zd, zd_side, zd_side);
+
+            char raw2[512] = "";
+            bool ok2 = false;
+
+            /* Invention #3: Persistent Global KV + Foveal Re-Injection (4x sharper global KV, 0 re-encode!)
+             * Used when Stage-1 KV is live (i.e. 2x2 tournament didn't overwrite KV). */
+            if (spec.enable_foveal_kv && !beam_ran && !fgeom.folded && vision->ask_vision_continue) {
+                int rx1 = (int)((int64_t)zrect.x * 1000 / W);
+                int ry1 = (int)((int64_t)zrect.y * 1000 / H);
+                int rx2 = (int)((int64_t)(zrect.x + zrect.w) * 1000 / W);
+                int ry2 = (int)((int64_t)(zrect.y + zrect.h) * 1000 / H);
+                char u_cont[1280];
+                if (spec.enable_backtrack) {
+                    snprintf(u_cont, sizeof(u_cont),
+                             "Here is a crisp 1:1 zoomed view of region [%d, %d, %d, %d] from the screenshot above.\n"
+                             "Locate the exact UI element INSIDE this zoomed crop for: %s\n"
+                             "Reply ONLY with {\"box_2d\": %s} in 0-1000 coordinates of THIS zoomed crop, "
+                             "or {\"absent\": true} if it is clearly NOT inside this zoomed crop.",
+                             rx1, ry1, rx2, ry2, active_instr, coord_fmt);
+                } else {
+                    snprintf(u_cont, sizeof(u_cont),
+                             "Here is a crisp 1:1 zoomed view of region [%d, %d, %d, %d] from the screenshot above.\n"
+                             "Locate the exact UI element INSIDE this zoomed crop for: %s\n"
+                             "Reply ONLY with {\"box_2d\": %s} in 0-1000 coordinates of THIS zoomed crop.",
+                             rx1, ry1, rx2, ry2, active_instr, coord_fmt);
+                }
+                ok2 = vision->ask_vision_continue(vision_ctx, zd, zd_side, zd_side, u_cont, 48, raw2, sizeof(raw2));
+                /* Guard against autoregressive Turn-1 echo (identical box string repeated verbatim):
+                 * fall back seamlessly to stateless VISION2 if the model copied its Turn-1 answer! */
+                if (ok2 && strcmp(raw2, raw1) == 0) {
+                    ok2 = false;
+                }
+                if (ok2) used_foveal_kv = true;
+            }
+
+            if (!ok2 && vision->ask_vision_pair) {
+                uint8_t *gmap = (uint8_t *)malloc((size_t)gw * (size_t)gh * 3u);
+                if (gmap && rosie_cu_rgb_resize_bilinear(screen_rgb, W, H, gmap, gw, gh)) {
+                    RosieCuRect groi = {
+                        (int32_t)((int64_t)zrect.x * gw / W),
+                        (int32_t)((int64_t)zrect.y * gh / H),
+                        (int32_t)((int64_t)zrect.w * gw / W),
+                        (int32_t)((int64_t)zrect.h * gh / H),
+                    };
+                    rosie_cu_rgb_draw_roi_frame(gmap, gw, gh, groi, 0u, 240u, 255u, 3);
+                    char u2[1024];
+                    snprintf(u2, sizeof(u2), "Locate the UI element to click INSIDE Image 2 for: %s", active_instr);
+                    ok2 = vision->ask_vision_pair(vision_ctx, gmap, gw, gh, zd, zd_side, zd_side,
+                                                  sys_s2, u2, 48, raw2, sizeof(raw2));
+                }
+                free(gmap);
+            }
+            if (!ok2) {
+                char u2s[1024];
+                snprintf(u2s, sizeof(u2s), "Locate the UI element to click for: %s", active_instr);
+                ok2 = vision->ask_vision(vision_ctx, zd, zd_side, zd_side,
+                                         sys_s3, u2s, 48, raw2, sizeof(raw2));
+            }
+            res.vision_calls++;
+            if (ok2) {
+                has_s2_meta = (vision->get_last_meta && vision->get_last_meta(vision_ctx, &s2_meta) &&
+                               s2_meta.coord_tokens > 0u);
+                float zx1 = 0, zy1 = 0, zx2 = 0, zy2 = 0;
+                if (rosie_cu_ground_parse_box(raw2, spec.yx_box_order, zd_side, zd_side,
+                                              &zx1, &zy1, &zx2, &zy2, &z_absent)) {
+                    p1x = (float)zrect.x + ((zx1 + zx2) * 0.5f) * (float)zrect.w / 1000.0f;
+                    p1y = (float)zrect.y + ((zy1 + zy2) * 0.5f) * (float)zrect.h / 1000.0f;
+                    has_p1 = true;
+                }
+            }
+        }
+        free(zc); free(zd);
+
+        /* Exclusion-Mask Backtracking: Stage-2 confirmed target is NOT in this zoomed region! */
+        if (z_absent && spec.enable_backtrack && attempt == 0 && !fgeom.folded) {
+            excl_rect = zrect;
+            has_exclude = true;
+            res.backtracks++;
+            continue;
+        }
+
+        /* Stage 3: Entropy-Gated Adaptive Shifted Parallax */
+        float p2x = p1x, p2y = p1y;
+        bool has_p2 = false;
+        float s12_dist = hypotf(p1x - p0x, p1y - p0y);
+        bool high_s2_entropy = spec.enable_entropy_gate && has_s2_meta &&
+            (s2_meta.coord_max_entropy > 0.72 || s2_meta.coord_min_margin < 0.38);
+        bool very_conf_s2 = spec.enable_entropy_gate && has_s2_meta &&
+            (s2_meta.coord_max_entropy < 0.22 && s2_meta.coord_min_margin > 0.75);
+
+        bool need_parallax = false;
+        if (spec.enable_parallax && has_p1) {
+            if (high_s2_entropy) {
+                need_parallax = true;
+            } else if (very_conf_s1 && very_conf_s2 && s12_dist <= 24.0f) {
+                need_parallax = false; /* entropy-gated fast exit on rock-solid targets! */
+            } else {
+                need_parallax = (s12_dist > 18.0f || fmaxf(bw, bh) < 34.0f);
+            }
+        }
+        if (need_parallax) {
+            int32_t p_side = (int32_t)((float)zrect.w * 0.62f);
+            if (p_side < 280) p_side = 280;
+            if (p_side > 640) p_side = 640;
+            if (p_side > min_wh) p_side = min_wh;
+            RosieCuRect qrect = rosie_cu_ground_clamp_square(W, H, p1x + 18.0f, p1y - 14.0f, p_side);
+            uint8_t *qc = (uint8_t *)malloc((size_t)qrect.w * (size_t)qrect.h * 3u);
+            uint8_t *qd = (uint8_t *)malloc(768u * 768u * 3u);
+            if (qc && qd && rosie_cu_rgb_crop(screen_rgb, W, H, qrect, qc) &&
+                rosie_cu_rgb_resize_bilinear(qc, qrect.w, qrect.h, qd, 768, 768)) {
+                (void)rosie_cu_rgb_contrast_lens(qd, 768, 768);
+                char u3[1024], raw3[512] = "";
+                snprintf(u3, sizeof(u3), "Locate the UI element to click for: %s", active_instr);
+                if (vision->ask_vision(vision_ctx, qd, 768, 768, sys_s3, u3, 48, raw3, sizeof(raw3))) {
+                    res.vision_calls++;
+                    float qx1 = 0, qy1 = 0, qx2 = 0, qy2 = 0;
+                    bool q_abs = false;
+                    if (rosie_cu_ground_parse_box(raw3, spec.yx_box_order, 768, 768,
+                                                  &qx1, &qy1, &qx2, &qy2, &q_abs)) {
+                        p2x = (float)qrect.x + ((qx1 + qx2) * 0.5f) * (float)qrect.w / 1000.0f;
+                        p2y = (float)qrect.y + ((qy1 + qy2) * 0.5f) * (float)qrect.h / 1000.0f;
+                        has_p2 = true;
+                    }
+                }
+            }
+            free(qc); free(qd);
+        }
+
+        float fx = p1x, fy = p1y;
+        bool sdiv = false;
+        if (has_p1) {
+            (void)rosie_cu_ground_fuse_3scale(p0x, p0y, true, p1x, p1y, p2x, p2y, has_p2, &fx, &fy, &sdiv);
+        } else {
+            fx = p0x; fy = p0y;
+        }
+
+        res.ok = true;
+        res.px = fx;
+        res.py = fy;
+        if (attempt > 0)                      res.mode = ROSIE_GROUND_MODE_BACKTRACKED;
+        else if (beam_overturned)             res.mode = ROSIE_GROUND_MODE_BEAM_2X2;
+        else if (has_p2)                      res.mode = ROSIE_GROUND_MODE_PARALLAX;
+        else if (used_foveal_kv && very_conf_s1 && very_conf_s2)
+                                              res.mode = ROSIE_GROUND_MODE_ENTROPY_FAST;
+        else if (used_foveal_kv)              res.mode = ROSIE_GROUND_MODE_FOVEAL_KV;
+        else if (has_p1)                      res.mode = ROSIE_GROUND_MODE_ZOOM_FAST;
+        else                                  res.mode = ROSIE_GROUND_MODE_S1_DIRECT;
+        free(s1_base);
+        return res;
+    }
+
+    free(s1_base);
+    return res;
+}
+
 const char *rosie_cu_ground_mode_name(RosieGroundMode mode) {
     switch (mode) {
         case ROSIE_GROUND_MODE_OCR_SOM:        return "ocr-som";
@@ -903,6 +1569,11 @@ const char *rosie_cu_ground_mode_name(RosieGroundMode mode) {
         case ROSIE_GROUND_MODE_ZOOM_BOX:       return "zoom-box";
         case ROSIE_GROUND_MODE_BACKTRACKED:    return "backtrack";
         case ROSIE_GROUND_MODE_ABSENT_REFUSED: return "absent";
+        case ROSIE_GROUND_MODE_ZOOM_FAST:      return "v5-zoom-fast";
+        case ROSIE_GROUND_MODE_PARALLAX:       return "v5-plx";
+        case ROSIE_GROUND_MODE_FOVEAL_KV:      return "v7-foveal-kv";
+        case ROSIE_GROUND_MODE_BEAM_2X2:       return "v7-beam-2x2";
+        case ROSIE_GROUND_MODE_ENTROPY_FAST:   return "v7-ent-fast";
         default:                               return "fail";
     }
 }

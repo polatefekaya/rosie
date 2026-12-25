@@ -1840,8 +1840,11 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         (void)rosie_mcp_hub_attach(&la->bridges, &la->mcp_hub, 90);
     }
     la->specialist = rosie_vision_specialist_new();
-    if (la->specialist && la->cfg.agent_vision_model) {
-        rosie_vision_specialist_select(la->specialist, la->cfg.agent_vision_model);
+    if (la->specialist) {
+        rosie_vision_specialist_configure(la->specialist, &la->cfg);
+        if (la->cfg.agent_vision_model) {
+            rosie_vision_specialist_select(la->specialist, la->cfg.agent_vision_model);
+        }
     }
     const char *home = g_get_home_dir();
     if (home && *home) {
@@ -1988,7 +1991,10 @@ void rosie_linux_agent_update_config(RosieLinuxAgent *la, const VoxConfig *cfg) 
         rosie_strlcpy(vmod, la->cfg.agent_vision_model, sizeof(vmod));
     }
     pthread_mutex_unlock(&la->cfg_mu);
-    if (la->specialist) rosie_vision_specialist_select(la->specialist, vmod);
+    if (la->specialist) {
+        rosie_vision_specialist_configure(la->specialist, &la->cfg);
+        rosie_vision_specialist_select(la->specialist, vmod);
+    }
 }
 
 bool rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal) {

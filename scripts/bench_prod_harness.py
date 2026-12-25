@@ -248,8 +248,8 @@ def load_screenspot_pro_full(limit: int = 0):
 
 
 class ProductionGroundWorker:
-    def __init__(self, bin_path: str, mode: str, model: str):
-        cmd = [bin_path, "--mode", mode, "--model", model]
+    def __init__(self, bin_path: str, mode: str, model: str, extra_args=None):
+        cmd = [bin_path, "--mode", mode, "--model", model] + list(extra_args or [])
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1,
@@ -382,6 +382,10 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="0 = FULL official dataset (no truncation)")
     ap.add_argument("--osworld-raw", action="store_true", help="Use unrefined OSWorld-G.json (564) instead of refined (510)")
     ap.add_argument("--bin", default="./build/rosie-cu-ground-prod")
+    ap.add_argument("--tag", default="", help="Optional run tag appended to trace filename to preserve old traces")
+    ap.add_argument("--only-failed", default="", help="Previous JSONL trace path: run ONLY its failed cases!")
+    ap.add_argument("--sample-passed", type=int, default=0, help="With --only-failed, also sample N previously-passing cases to check regressions")
+    ap.add_argument("--extra-cli-args", nargs="*", default=[], help="Extra config flags forwarded to rosie-cu-ground-prod")
     ap.add_argument("--download-only", action="store_true", help="Only download/cache full datasets without running GPU")
     args = ap.parse_args()
 
@@ -398,21 +402,44 @@ def main():
             tasks, title = load_screenspot_pro_full(args.limit)
             loaded.append((s, title, tasks))
 
+    if args.only_failed:
+        prev_failed, prev_passed = set(), []
+        with open(args.only_failed, "r", encoding="utf-8") as pf:
+            for line in pf:
+                try:
+                    row = json.loads(line)
+                    if row.get("hit"):
+                        prev_passed.append(row["id"])
+                    else:
+                        prev_failed.add(row["id"])
+                except Exception:
+                    pass
+        keep_ids = set(prev_failed)
+        if args.sample_passed > 0 and prev_passed:
+            step = max(1, len(prev_passed) // args.sample_passed)
+            keep_ids.update(prev_passed[::step][:args.sample_passed])
+        filtered = []
+        for s, title, tasks in loaded:
+            ft = [t for t in tasks if t["id"] in keep_ids]
+            filtered.append((s, f"{title} [ONLY-FAILED={len(prev_failed)}, +PASSED={len(keep_ids)-len(prev_failed)}]", ft))
+        loaded = filtered
+
     for s, title, tasks in loaded:
         print(f"[DATASET READY] {s}: {title} -> {len(tasks)} official samples cached.", flush=True)
     if args.download_only:
         return 0
 
-    worker = ProductionGroundWorker(args.bin, args.mode, args.model)
+    worker = ProductionGroundWorker(args.bin, args.mode, args.model, args.extra_cli_args)
     summary = []
+    sfx = f"-{args.tag}" if args.tag else ""
     try:
         for s, title, tasks in loaded:
-            out_jsonl = f"build/prod-bench-{args.mode}-{s}.jsonl"
+            out_jsonl = f"build/prod-bench-{args.mode}{sfx}-{s}.jsonl"
             summary.append(eval_full_suite(s, title, tasks, worker, out_jsonl))
     finally:
         worker.close()
 
-    with open(f"build/prod-bench-{args.mode}-summary.json", "w", encoding="utf-8") as f:
+    with open(f"build/prod-bench-{args.mode}{sfx}-summary.json", "w", encoding="utf-8") as f:
         json.dump({"harness": worker.info, "results": summary}, f, indent=2)
     return 0
 
