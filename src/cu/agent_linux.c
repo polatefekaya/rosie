@@ -845,6 +845,16 @@ static bool lx_bridge_read(void *ctx, char *out, size_t cap) {
     return la && la->bridge && rosie_cu_bridge_read_text(la->bridge, out, cap, 1000);
 }
 
+static bool lx_bridge_back(void *ctx) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_back(la->bridge, 1000);
+}
+
+static bool lx_bridge_wait_text(void *ctx, const char *needle, int timeout_ms) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_wait_text(la->bridge, needle, timeout_ms);
+}
+
 /* Stuck-Only Tiered Planner Escalation (model-agnostic OpenAI-compatible endpoint).
  * Fires ONLY on a single stuck step (`unchanged_streak >= 2` or `backstep_count >= 1`). */
 static bool lx_decide_escalate(void *ctx, const char *sys_prompt, const char *user_prompt,
@@ -1501,10 +1511,11 @@ static void write_agent_runtime_files(RosieLinuxAgent *la, const RosieAgentSnaps
     rosie_json_append_escaped(&js, snap->status_line);
     rosie_str_append(&js, "\",\"prompt\":\"");
     rosie_json_append_escaped(&js, snap->prompt_text);
-    rosie_str_append_fmt(&js, "\",\"stats\":{\"wm\":%u,\"a11y\":%u,\"vision\":%u,\"shell\":%u,\"jit\":%u,\"tools\":%u,\"bridge\":%u,\"escalate\":%u,\"contracts\":%u},\"trail\":[",
+    rosie_str_append_fmt(&js, "\",\"stats\":{\"wm\":%u,\"a11y\":%u,\"vision\":%u,\"shell\":%u,\"jit\":%u,\"tools\":%u,\"bridge\":%u,\"escalate\":%u,\"contracts\":%u,\"cycles\":%u,\"drifts\":%u,\"facts\":%u},\"trail\":[",
                          snap->wm_hits, snap->a11y_hits, snap->vision_hits, snap->shell_hits,
                          snap->jit_hits, snap->tool_hits, snap->bridge_hits,
-                         snap->escalate_hits, snap->contract_blocks);
+                         snap->escalate_hits, snap->contract_blocks,
+                         snap->cycle_breaks, snap->drift_recoveries, snap->ledger_facts);
     for (uint32_t i = 0; i < snap->trail_count; i++) {
         if (i > 0u) rosie_str_append_char(&js, ',');
         rosie_str_append_fmt(&js, "{\"step\":%u,\"ch\":\"", snap->trail[i].step_num);
@@ -1701,6 +1712,8 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .bridge_scroll     = lx_bridge_scroll,
         .bridge_navigate   = lx_bridge_navigate,
         .bridge_read       = lx_bridge_read,
+        .bridge_back       = lx_bridge_back,
+        .bridge_wait_text  = lx_bridge_wait_text,
         .decide_escalate   = lx_decide_escalate,
     };
     la->agent = rosie_agent_new(&host, la);

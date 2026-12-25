@@ -947,3 +947,62 @@ bool rosie_cu_bridge_read_text(RosieCuBridge *b, char *out, size_t out_cap, int 
     free(resp);
     return got && out[0] != '\0';
 }
+
+bool rosie_cu_bridge_back(RosieCuBridge *b, int timeout_ms) {
+    if (!b) return false;
+    char *resp = bridge_rpc_call(b, "\"op\":\"back\"", timeout_ms);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_wait_text(RosieCuBridge *b, const char *needle, int timeout_ms) {
+    if (!b) return false;
+    int wait_ms = (timeout_ms > 0) ? timeout_ms : 3000;
+    if (wait_ms > 15000) wait_ms = 15000;
+
+    RosieStr body;
+    rosie_str_init(&body, (needle ? strlen(needle) : 0u) + 96u);
+    rosie_str_append_fmt(&body, "\"op\":\"wait\",\"timeout_ms\":%d,\"text\":\"", wait_ms);
+    if (needle && *needle) rosie_json_append_escaped(&body, needle);
+    rosie_str_append_char(&body, '"');
+
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", wait_ms + 600);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_fill_form(RosieCuBridge *b,
+                               const RosieBridgeFormField *fields, size_t n_fields,
+                               uint32_t submit_elem_id, const char *submit_label,
+                               int timeout_ms) {
+    if (!b || !fields || n_fields == 0u) return false;
+    RosieStr body;
+    rosie_str_init(&body, 256u + n_fields * 96u);
+    rosie_str_append(&body, "\"op\":\"fill_form\",\"fields\":[");
+    for (size_t i = 0u; i < n_fields; i++) {
+        if (i > 0u) rosie_str_append_char(&body, ',');
+        rosie_str_append_fmt(&body, "{\"elem\":%u,\"label\":\"", fields[i].elem_id);
+        if (fields[i].label && *fields[i].label) rosie_json_append_escaped(&body, fields[i].label);
+        rosie_str_append(&body, "\",\"text\":\"");
+        if (fields[i].text && *fields[i].text) rosie_json_append_escaped(&body, fields[i].text);
+        rosie_str_append(&body, "\"}");
+    }
+    rosie_str_append_fmt(&body, "],\"submit_elem\":%u,\"submit_label\":\"", submit_elem_id);
+    if (submit_label && *submit_label) rosie_json_append_escaped(&body, submit_label);
+    rosie_str_append_char(&body, '"');
+
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms > 0 ? timeout_ms : 1500);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}

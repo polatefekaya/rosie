@@ -1,12 +1,14 @@
 /* Pure C17 Universal Local Semantic UI Bridge (`RosieCuBridge`).
  *
  * ONE localhost RFC 6455 JSON WebSocket server (`ws://127.0.0.1:7879`) speaking a minimal
- * 6-verb Universal Semantic UI Protocol (`observe`, `click`, `type`, `scroll`, `navigate`, `read`).
+ * 9-verb Universal Semantic UI Protocol v2 (`observe`, `click`, `type`, `scroll`,
+ * `navigate`, `read`, `back`, `wait`, `fill_form`).
  *
  * Zero per-browser / per-editor adapter sprawl in C:
  *   - ONE standard Manifest V3 WebExtension (`extensions/rosie-browser-bridge/`) connects
- *     identically from Firefox, Zen, Chrome, Brave, Edge, and Helium.
- *   - Any future Electron app, IDE plugin, or custom tool can speak the exact same 6 verbs.
+ *     identically from Firefox, Zen, Chrome, Brave, Edge, and Helium (including Shadow DOM
+ *     and same-origin iframes).
+ *   - Any future Electron app, IDE plugin, or custom tool can speak the exact same verbs.
  *   - Gracefully returns false when no client is connected so Rosie falls back seamlessly
  *     to AT-SPI2 -> PP-OCRv4 -> Vision without breaking anything.
  *
@@ -69,6 +71,24 @@ bool rosie_cu_bridge_navigate(RosieCuBridge *b, const char *url, int timeout_ms)
 
 /* Verb 6 (`read`): Extract clean visible text from the active document/viewport. */
 bool rosie_cu_bridge_read_text(RosieCuBridge *b, char *out, size_t out_cap, int timeout_ms);
+
+/* Verb 7 (`back`): Navigate active tab/view back in session history (deterministic drift recovery). */
+bool rosie_cu_bridge_back(RosieCuBridge *b, int timeout_ms);
+
+/* Verb 8 (`wait`): Wait via MutationObserver until `needle` appears in visible DOM (or DOM settles if empty). */
+bool rosie_cu_bridge_wait_text(RosieCuBridge *b, const char *needle, int timeout_ms);
+
+/* Verb 9 (`fill_form`): Atomically fill N form fields + optional submit click in ONE RPC round-trip. */
+typedef struct {
+    uint32_t    elem_id;
+    const char *label;
+    const char *text;
+} RosieBridgeFormField;
+
+bool rosie_cu_bridge_fill_form(RosieCuBridge *b,
+                               const RosieBridgeFormField *fields, size_t n_fields,
+                               uint32_t submit_elem_id, const char *submit_label,
+                               int timeout_ms);
 
 /* Pure JSON helper (unit-tested directly without sockets!): parse a bridge `observe` response
  * into `scene_io` with `ROSIE_SRC_BRIDGE` nodes, `url`, `title`, and `active_editable`.

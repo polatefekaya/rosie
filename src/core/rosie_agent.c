@@ -17,7 +17,7 @@
 #include <string.h>
 
 static const char *const k_agent_plan_prompt =
-    "You are Rosie's concise desktop task planner. Break the user's goal into an ordered list of 1 to 6 short, concrete atomic substeps.\n"
+    "You are Rosie's concise desktop task planner. Break the user's goal into an ordered list of 1 to 12 short, concrete atomic substeps.\n"
     "Rules:\n"
     "- Deduplicate repeated sentences from spoken transcripts, NEVER split one action into two synonymous lines (e.g. 'Press Escape' + 'Exit fullscreen' is ONE step).\n"
     "- Keep EVERY distinct action requested by the user — NEVER drop the final clause (e.g. 'and then return to the homepage').\n"
@@ -45,7 +45,7 @@ static const char *const k_agent_sys_prompt =
     "- Verify: if an action missed or had 0 effect, call BACKSTEP \"<why>\" or pick another channel.\n"
     "- Spoken Answers: if the answer is ALREADY in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, put the exact concise answer directly in DONE's \"arg\"! Call LOOK \"<question>\" ONLY for pixels not in text (images/thumbnails/charts). Never put 'Goal is satisfied' in DONE's \"arg\".\n"
     "ACTIONS:\n"
-    "DONE \"<answer>\" | BACKSTEP \"<why>\" | WORKSPACE \"<1..10|next|prev>\" | FOCUS_WIN \"<app>\" | OPEN_URL \"<url>\" | OPEN_APP \"<cmd>\" | SHELL \"<cmd>\" | LOOK \"<q>\" | READ_SCREEN | CLICK <id> | FIND_CLICK \"<desc>\" | TYPE [<id>] \"<text>\" (submit:true/false) | KEY \"<combo>\" | SCROLL \"up|down\" (amount) | SCROLL_UNTIL \"<text>\" (arg2:up|down) | HOVER_PROBE \"<x,y>\" | REMEMBER \"<k>\" (arg2:\"<v>\") | WATCH <3..60> \"<why>\" | SCHEDULE \"<when>\" (arg2:\"<cmd>\") | NOTIFY \"<msg>\" | ASK \"<q>\"\n"
+    "DONE \"<answer>\" | BACKSTEP \"<why>\" | GO_BACK | WAIT_TEXT \"<text>\" | WORKSPACE \"<1..10|next|prev>\" | FOCUS_WIN \"<app>\" | OPEN_URL \"<url>\" | OPEN_APP \"<cmd>\" | SHELL \"<cmd>\" | LOOK \"<q>\" | READ_SCREEN | CLICK <id> | FIND_CLICK \"<desc>\" | TYPE [<id>] \"<text>\" (submit:true/false) | KEY \"<combo>\" | SCROLL \"up|down\" (amount) | SCROLL_UNTIL \"<text>\" (arg2:up|down) | HOVER_PROBE \"<x,y>\" | REMEMBER \"<k>\" (arg2:\"<v>\") | WATCH <3..60> \"<why>\" | SCHEDULE \"<when>\" (arg2:\"<cmd>\") | NOTIFY \"<msg>\" | ASK \"<q>\"\n"
     "Reply ONLY ONE compact JSON object:\n"
     "{\"thought\":\"<=10 words\",\"action\":\"...\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
 
@@ -53,6 +53,7 @@ struct RosieAgent {
     RosieAgentHost     host;
     void              *host_ctx;
     RosieCuMemory      mem;
+    RosieCuLedger      ledger;
     RosieCuExecutor    exec;
     RosieAaptTree      aapt;
     RosieUiJitGraph    uijit;
@@ -81,7 +82,7 @@ struct RosieAgent {
     char               recovery_hint[256];
 
     RosieAgentSnapshot snap;
-    char               plan_steps[6][256];
+    char               plan_steps[ROSIE_LEDGER_MAX_MILESTONES][256];
     uint32_t           n_plan_steps;
     uint32_t           plan_idx;
     char               workflow_key[64];
@@ -106,6 +107,7 @@ struct RosieAgent {
     bool               last_mutating_ok;
     uint32_t           done_reject_count;
     bool               escalated_last_step;
+    bool               cycle_triggered;
     char               banned_sigs[8][96];
     uint32_t           n_banned_sigs;
 };
@@ -437,6 +439,9 @@ static RosieAgentActionKind map_action_name(const char *name) {
     if (rosie_str_ieq(name, "ASK")     || rosie_str_ieq(name, "ASK_USER")) return ROSIE_AG_ASK;
     if (rosie_str_ieq(name, "BACKSTEP") || rosie_str_ieq(name, "BACKTRACK") ||
         rosie_str_ieq(name, "UNDO")) return ROSIE_AG_BACKSTEP;
+    if (rosie_str_ieq(name, "GO_BACK") || rosie_str_ieq(name, "NAV_BACK") ||
+        rosie_str_ieq(name, "BROWSER_BACK") || rosie_str_ieq(name, "BACK")) return ROSIE_AG_GO_BACK;
+    if (rosie_str_ieq(name, "WAIT_TEXT") || rosie_str_ieq(name, "WAIT_FOR")) return ROSIE_AG_WAIT_TEXT;
     if (rosie_str_ieq(name, "DONE")    || rosie_str_ieq(name, "FINISH")) return ROSIE_AG_DONE;
     if (rosie_str_ieq(name, "ABORT"))  return ROSIE_AG_ABORT;
     return ROSIE_AG_NONE;
@@ -698,6 +703,13 @@ static void build_step_prompt(const RosieAgent *a,
             rosie_str_append_fmt(&s, "BLACKBOARD_MEMORY:\n%s", bb);
         }
     }
+    if (a->ledger.n_facts > 0u || a->ledger.active_idx > 0u ||
+        a->ledger.n_milestones > 4u || a->ledger.n_dead_pairs > 0u) {
+        char lbuf[900] = "";
+        if (rosie_cu_ledger_format(&a->ledger, lbuf, sizeof(lbuf)) > 0u && lbuf[0]) {
+            rosie_str_append(&s, lbuf);
+        }
+    }
 
     if (scene && scene->n_nodes > 0u) {
         rosie_str_append(&s, "A11Y_ELEMENTS:\n");
@@ -795,7 +807,7 @@ static void parse_plan_lines(RosieAgent *a, const char *raw) {
     if (*trim == '{') return;
 
     const char *p = raw;
-    while (*p && a->n_plan_steps < 6u) {
+    while (*p && a->n_plan_steps < ROSIE_LEDGER_MAX_MILESTONES) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
         char line[256];
@@ -1125,6 +1137,7 @@ static void *agent_worker_main(void *arg) {
         rosie_strlcpy(a->plan_steps[0], a->snap.goal, sizeof(a->plan_steps[0]));
         a->n_plan_steps = 1u;
         a->plan_idx     = 0u;
+        rosie_cu_ledger_add_milestone(&a->ledger, a->plan_steps[0]);
         pthread_mutex_unlock(&a->mu);
     } else if (a->host.decide_next && !atomic_load(&a->stop_req)) {
         pthread_mutex_lock(&a->mu);
@@ -1147,10 +1160,13 @@ static void *agent_worker_main(void *arg) {
         } else {
             snprintf(plan_prompt, sizeof(plan_prompt), "USER GOAL: %.480s", a->snap.goal);
         }
-        char plan_raw[768] = "";
+        char plan_raw[1536] = "";
         if (a->host.decide_next(a->host_ctx, k_agent_plan_prompt, plan_prompt, plan_raw, sizeof(plan_raw))) {
             pthread_mutex_lock(&a->mu);
             parse_plan_lines(a, plan_raw);
+            for (uint32_t mi = 0u; mi < a->n_plan_steps; mi++) {
+                rosie_cu_ledger_add_milestone(&a->ledger, a->plan_steps[mi]);
+            }
             pthread_mutex_unlock(&a->mu);
         }
     }
@@ -1262,10 +1278,12 @@ static void *agent_worker_main(void *arg) {
         if (!from_uijit) {
             pthread_mutex_lock(&a->mu);
             rosie_strlcpy(a->snap.active_app, scene->app_id[0] ? scene->app_id : "desktop", sizeof(a->snap.active_app));
-            char prompt_buf[4096];
+            char prompt_buf[6144];
             build_step_prompt(a, win_list, clip_buf, scene, prompt_buf, sizeof(prompt_buf));
+            bool boundary_critic = (a->ledger.n_milestones >= 4u && cur_step >= 6u && (cur_step % 6u) == 0u);
             bool should_escalate = (a->host.decide_escalate != NULL) &&
-                                   (a->unchanged_streak >= 2u || a->backstep_count >= 1u) &&
+                                   (a->unchanged_streak >= 2u || a->backstep_count >= 1u ||
+                                    a->cycle_triggered || boundary_critic) &&
                                    !a->escalated_last_step;
             rosie_strlcpy(a->snap.channel, should_escalate ? "Escalate" : "Gemma 4", sizeof(a->snap.channel));
             a->snap.phase = ROSIE_APHASE_THINKING;
@@ -1276,7 +1294,7 @@ static void *agent_worker_main(void *arg) {
 
             if (atomic_load(&a->stop_req)) continue;
 
-            /* 2) Decide single next step: fast local model by default; stuck-only escalation on deadlock! */
+            /* 2) Decide single next step: fast local model by default; stuck/cycle/boundary escalation! */
             char raw_resp[512] = "";
             bool got_dec = false;
             if (should_escalate) {
@@ -1286,6 +1304,7 @@ static void *agent_worker_main(void *arg) {
                     pthread_mutex_lock(&a->mu);
                     a->snap.escalate_hits++;
                     a->escalated_last_step = true;
+                    a->cycle_triggered = false;
                     pthread_mutex_unlock(&a->mu);
                 }
             }
@@ -1376,7 +1395,8 @@ static void *agent_worker_main(void *arg) {
                    act.kind != ROSIE_AG_WATCH) {
             if (a->n_banned_sigs >= 3u || a->unchanged_streak >= 5u) {
                 force_ask_stuck = true;
-            } else if (agent_is_banned_locked(a, pre_sig)) {
+            } else if (agent_is_banned_locked(a, pre_sig) ||
+                       rosie_cu_ledger_is_dead_at_state(&a->ledger, node_hash_before, pre_sig)) {
                 skip_banned_retry = true;
                 a->unchanged_streak++;
                 if (act.kind == ROSIE_AG_TYPE) {
@@ -1484,6 +1504,7 @@ static void *agent_worker_main(void *arg) {
                 if (a->backstep_count <= 2u) {
                     if (a->plan_idx >= 2u) a->plan_idx -= 2u;
                     else a->plan_idx = 0u;
+                    rosie_cu_ledger_rewind(&a->ledger, 2u);
                     a->last_typed_text[0] = '\0';
                     snprintf(a->recovery_hint, sizeof(a->recovery_hint),
                              "BACKSTEP #%u (%.60s): previous attempt (%.40s) missed! Use a more specific target "
@@ -1720,6 +1741,8 @@ static void *agent_worker_main(void *arg) {
                     rosie_cu_mem_set_reg(&a->mem, "watch_delta", delta_txt, ROSIE_REG_NEEDED_NOW,
                                          scene->win_id, wres.changed_roi, wts);
                     rosie_strlcpy(a->snap.last_notice, delta_txt, sizeof(a->snap.last_notice));
+                    (void)rosie_cu_ledger_ingest_text(&a->ledger, "watch", delta_txt);
+                    a->snap.ledger_facts = a->ledger.n_facts;
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc,
                                         wres.settled ? "settled" : "busy", true);
@@ -1731,7 +1754,10 @@ static void *agent_worker_main(void *arg) {
                     );
                 }
                 a->unchanged_streak = 0u;
-                if (wres.settled && a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                if (wres.settled && a->plan_idx < a->n_plan_steps) {
+                    a->plan_idx++;
+                    rosie_cu_ledger_complete_active(&a->ledger, delta_txt[0] ? delta_txt : "settled", scene);
+                }
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
 
@@ -1780,9 +1806,14 @@ static void *agent_worker_main(void *arg) {
                     rosie_cu_mem_set_reg(&a->mem, "visual_answer", ans, ROSIE_REG_NEEDED_NOW,
                                          scene->win_id, (RosieCuRect){ 0, 0, 0, 0 }, lts);
                     rosie_cu_mem_record_interval(&a->mem, scene->win_id, ans, lts);
+                    (void)rosie_cu_ledger_ingest_text(&a->ledger, "vision", ans);
+                    a->snap.ledger_facts = a->ledger.n_facts;
                     a->snap.vision_hits++;
                     a->unchanged_streak = 0u;
-                    if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                    if (a->plan_idx < a->n_plan_steps) {
+                        a->plan_idx++;
+                        rosie_cu_ledger_complete_active(&a->ledger, ans, scene);
+                    }
                     snprintf(step_desc, sizeof(step_desc), "%.110s", ans);
                     agent_push_trail_locked(a, cur_step, chan, step_desc, "seen", true);
                     rosie_strlcpy(a->snap.status_line, ans, sizeof(a->snap.status_line));
@@ -1858,7 +1889,12 @@ static void *agent_worker_main(void *arg) {
                                                node_hash_before, rbuf, NULL, rts);
                     rosie_cu_mem_set_reg(&a->mem, "screen_read", rbuf, ROSIE_REG_NEEDED_NOW,
                                          scene->win_id, (RosieCuRect){ 0, 0, 0, 0 }, rts);
-                    if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                    (void)rosie_cu_ledger_ingest_text(&a->ledger, chan, rbuf);
+                    a->snap.ledger_facts = a->ledger.n_facts;
+                    if (a->plan_idx < a->n_plan_steps) {
+                        a->plan_idx++;
+                        rosie_cu_ledger_complete_active(&a->ledger, step_desc, scene);
+                    }
                     a->unchanged_streak = 0u;
                 } else {
                     a->unchanged_streak++;
@@ -1877,8 +1913,13 @@ static void *agent_worker_main(void *arg) {
                 pthread_mutex_lock(&a->mu);
                 ok = rosie_cu_mem_set_reg(&a->mem, k, v, ROSIE_REG_NEEDED_NOW, scene->win_id,
                                           (RosieCuRect){ 0, 0, 0, 0 }, (uint64_t)rosie_time_monotonic_us());
+                rosie_cu_ledger_set_fact(&a->ledger, k, v, "remember");
+                a->snap.ledger_facts = a->ledger.n_facts;
                 a->snap.tool_hits++;
-                if (ok && a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                if (ok && a->plan_idx < a->n_plan_steps) {
+                    a->plan_idx++;
+                    rosie_cu_ledger_complete_active(&a->ledger, step_desc, scene);
+                }
                 agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "saved" : "full", ok);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
@@ -2046,8 +2087,15 @@ static void *agent_worker_main(void *arg) {
                 if (ok) {
                     a->snap.shell_hits++;
                     snprintf(a->last_shell_out, sizeof(a->last_shell_out), "(rc=%d) %.940s", rc, sout);
+                    if (sout[0]) {
+                        (void)rosie_cu_ledger_ingest_text(&a->ledger, "shell", sout);
+                        a->snap.ledger_facts = a->ledger.n_facts;
+                    }
                     a->unchanged_streak = same_sh ? (a->unchanged_streak + 1u) : 1u;
-                    if (!same_sh && a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                    if (!same_sh && a->plan_idx < a->n_plan_steps) {
+                        a->plan_idx++;
+                        rosie_cu_ledger_complete_active(&a->ledger, sout[0] ? sout : step_desc, scene);
+                    }
                 } else {
                     snprintf(a->last_shell_out, sizeof(a->last_shell_out), "(failed rc=%d)", rc);
                     a->unchanged_streak++;
@@ -2301,6 +2349,82 @@ static void *agent_worker_main(void *arg) {
                 if (ok) mutates_ui = true;
                 break;
 
+            case ROSIE_AG_GO_BACK: {
+                chan = "Nav";
+                rosie_strlcpy(step_desc, "Going back", sizeof(step_desc));
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                if ((scene->url[0] || (a->host.bridge_available && a->host.bridge_available(a->host_ctx))) &&
+                    a->host.bridge_back && a->host.bridge_back(a->host_ctx)) {
+                    chan = "Bridge";
+                    ok = true;
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.bridge_hits++;
+                    pthread_mutex_unlock(&a->mu);
+                } else if (a->host.input && a->host.input->key_combo) {
+                    chan = "Key";
+                    ok = a->host.input->key_combo("Alt+Left");
+                }
+                if (ok) mutates_ui = true;
+                break;
+            }
+
+            case ROSIE_AG_WAIT_TEXT: {
+                chan = "Wait";
+                snprintf(step_desc, sizeof(step_desc), "Waiting for \"%.64s\"", act.arg1);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_WATCHING;
+                rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                if (a->host.bridge_wait_text && a->host.bridge_wait_text(a->host_ctx, act.arg1, 4000)) {
+                    chan = "Bridge";
+                    ok = true;
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.bridge_hits++;
+                    pthread_mutex_unlock(&a->mu);
+                } else {
+                    agent_sleep(a, 450u);
+                    char rbuf[512] = "";
+                    if (a->host.bridge_read && a->host.bridge_read(a->host_ctx, rbuf, sizeof(rbuf)) &&
+                        (!act.arg1[0] || strstr(rbuf, act.arg1) != NULL)) {
+                        chan = "Bridge";
+                        ok = true;
+                    } else if (a->host.read_terminal && a->host.read_terminal(a->host_ctx, rbuf, sizeof(rbuf)) &&
+                               (!act.arg1[0] || strstr(rbuf, act.arg1) != NULL)) {
+                        chan = "Term";
+                        ok = true;
+                    }
+                }
+                pthread_mutex_lock(&a->mu);
+                a->snap.tool_hits++;
+                if (ok) {
+                    if (act.arg1[0]) {
+                        snprintf(a->last_read_text, sizeof(a->last_read_text), "APPEARED: %s", act.arg1);
+                        rosie_cu_ledger_set_fact(&a->ledger, "waited_text", act.arg1, "wait");
+                        a->snap.ledger_facts = a->ledger.n_facts;
+                    }
+                    a->unchanged_streak = 0u;
+                    a->recovery_hint[0] = '\0';
+                    if (a->plan_idx < a->n_plan_steps) {
+                        a->plan_idx++;
+                        rosie_cu_ledger_complete_active(&a->ledger, step_desc, scene);
+                    }
+                } else {
+                    a->unchanged_streak++;
+                    snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                             "WAIT_TEXT \"%.60s\" timed out — call READ_SCREEN or try another action.", act.arg1);
+                }
+                agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "appeared" : "timeout", ok);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                continue;
+            }
+
             default:
                 break;
         }
@@ -2353,6 +2477,7 @@ static void *agent_worker_main(void *arg) {
                 scene, &post_sc, post_changed, NULL
             );
         }
+        bool drift_rolled_back = false;
         if (!ok) {
             a->unchanged_streak++;
             agent_ban_sig_locked(a, sig);
@@ -2367,26 +2492,86 @@ static void *agent_worker_main(void *arg) {
                 rosie_strlcpy(a->recovery_hint, post_v.hint, sizeof(a->recovery_hint));
             }
         } else {
-            a->unchanged_streak = 0u;
-            a->escalated_last_step = false;
-            a->n_banned_sigs = 0u;
-            a->recovery_hint[0] = '\0';
-            if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
-            if (act.kind == ROSIE_AG_TYPE && act.submit && a->plan_idx < a->n_plan_steps) {
-                char low_next[160];
-                rosie_strlcpy(low_next, a->plan_steps[a->plan_idx], sizeof(low_next));
-                for (char *q = low_next; *q; q++) *q = (char)tolower((unsigned char)*q);
-                bool nav_triggered = (scene->url[0] && post_sc.url[0] && strcmp(scene->url, post_sc.url) != 0);
-                if (nav_triggered ||
-                    strstr(low_next, "enter") || strstr(low_next, "return") ||
-                    strstr(low_next, "send")  || strstr(low_next, "submit")) {
+            /* Milestone 18 Semantic Drift Guard: catch accidental cross-domain click derailment! */
+            bool is_click = (act.kind == ROSIE_AG_CLICK_A11Y || act.kind == ROSIE_AG_FIND_CLICK);
+            const char *cur_sub = (a->plan_idx < a->n_plan_steps) ? a->plan_steps[a->plan_idx] : a->snap.goal;
+            RosieDriftVerdict dv = rosie_cu_ledger_check_drift(&a->ledger, is_click, cur_sub, scene, &post_sc);
+            if (dv.drifted) {
+                /* Double-check the overall goal does not intentionally target the new domain */
+                RosieDriftVerdict gv = rosie_cu_ledger_check_drift(&a->ledger, is_click, a->snap.goal, scene, &post_sc);
+                dv.drifted = gv.drifted;
+            }
+            if (dv.drifted) {
+                a->ledger.drift_recoveries++;
+                a->snap.drift_recoveries = a->ledger.drift_recoveries;
+                agent_ban_sig_locked(a, sig);
+                step_ok = false;
+                outcome = "drift-recovered";
+                drift_rolled_back = true;
+                pthread_mutex_unlock(&a->mu);
+                bool went_back = false;
+                if (a->host.bridge_back) {
+                    went_back = a->host.bridge_back(a->host_ctx);
+                } else if (a->host.input && a->host.input->key_combo) {
+                    went_back = a->host.input->key_combo("Alt+Left");
+                }
+                if (went_back) agent_sleep(a, 50u);
+                pthread_mutex_lock(&a->mu);
+                if (went_back) {
+                    snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                             "DRIFT GUARD: %.110s — automatically navigated back! Do NOT click that link again; pick the right element on this page.",
+                             dv.reason);
+                } else {
+                    rosie_strlcpy(a->recovery_hint, dv.recovery_hint, sizeof(a->recovery_hint));
+                }
+            } else {
+                a->unchanged_streak = 0u;
+                a->escalated_last_step = false;
+                a->cycle_triggered = false;
+                a->n_banned_sigs = 0u;
+                a->recovery_hint[0] = '\0';
+                if (a->plan_idx < a->n_plan_steps) {
                     a->plan_idx++;
+                    rosie_cu_ledger_complete_active(&a->ledger, step_desc, &post_sc);
+                }
+                if (act.kind == ROSIE_AG_TYPE && act.submit && a->plan_idx < a->n_plan_steps) {
+                    char low_next[160];
+                    rosie_strlcpy(low_next, a->plan_steps[a->plan_idx], sizeof(low_next));
+                    for (char *q = low_next; *q; q++) *q = (char)tolower((unsigned char)*q);
+                    bool nav_triggered = (scene->url[0] && post_sc.url[0] && strcmp(scene->url, post_sc.url) != 0);
+                    if (nav_triggered ||
+                        strstr(low_next, "enter") || strstr(low_next, "return") ||
+                        strstr(low_next, "send")  || strstr(low_next, "submit")) {
+                        a->plan_idx++;
+                        rosie_cu_ledger_complete_active(&a->ledger, post_sc.url[0] ? post_sc.url : "submitted", &post_sc);
+                    }
                 }
             }
         }
         if (mutates_ui) {
             a->had_mutating_action = true;
             a->last_mutating_ok    = step_ok;
+        }
+
+        /* Milestone 18 Full-Mission Ledger Transition + 2/3-Step Oscillation Anti-Cycle Guard */
+        rosie_cu_ledger_record_step(&a->ledger, node_hash_before, node_hash_after, sig, step_ok, &post_sc);
+        a->snap.ledger_facts = a->ledger.n_facts;
+        if (!drift_rolled_back) {
+            char cyc_reason[160] = "";
+            if (rosie_cu_ledger_detect_cycle(&a->ledger, cyc_reason, sizeof(cyc_reason))) {
+                a->ledger.cycle_breaks++;
+                a->snap.cycle_breaks = a->ledger.cycle_breaks;
+                a->cycle_triggered = true;
+                agent_ban_sig_locked(a, sig);
+                if (step_ok && a->plan_idx > 0u) {
+                    a->plan_idx--;
+                    rosie_cu_ledger_rewind(&a->ledger, 1u);
+                }
+                snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                         "ANTI-CYCLE GUARD: %.120s! Do NOT repeat oscillating actions — pick a completely different element or channel.",
+                         cyc_reason);
+                outcome = "cycle-break";
+            }
         }
 
         /* Bank-4 Causal Episode + O(1) Dead-End Table */
@@ -2445,6 +2630,7 @@ RosieAgent *rosie_agent_new(const RosieAgentHost *host, void *host_ctx) {
     a->host = *host;
     a->host_ctx = host_ctx;
     rosie_cu_mem_init(&a->mem);
+    rosie_cu_ledger_init(&a->ledger);
     rosie_cu_exec_init(&a->exec, host->input);
     rosie_aapt_init(&a->aapt);
     rosie_uijit_init(&a->uijit);
@@ -2520,6 +2706,7 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->last_mutating_ok = false;
     a->done_reject_count = 0u;
     a->escalated_last_step = false;
+    a->cycle_triggered = false;
     a->last_typed_text[0] = '\0';
     a->last_typed_step = 0u;
     a->last_typed_win  = 0u;
@@ -2536,6 +2723,7 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     atomic_store(&a->stop_req, false);
     rosie_cu_exec_clear_kill(&a->exec);
     rosie_cu_mem_init(&a->mem);
+    rosie_cu_ledger_init(&a->ledger);
     rosie_cu_mem_set_reg(&a->mem, "goal", goal, ROSIE_REG_NEEDED_NOW, 0u,
                          (RosieCuRect){ 0, 0, 0, 0 }, (uint64_t)rosie_time_monotonic_us());
 
@@ -2734,6 +2922,10 @@ RosieAgentState rosie_agent_get_state(RosieAgent *a) {
 
 const RosieUiJitGraph *rosie_agent_get_uijit(const RosieAgent *a) {
     return a ? &a->uijit : NULL;
+}
+
+const RosieCuLedger *rosie_agent_get_ledger(const RosieAgent *a) {
+    return a ? &a->ledger : NULL;
 }
 
 bool rosie_agent_add_aapt_rules(RosieAgent *a, const char *spec_text) {

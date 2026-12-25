@@ -4250,10 +4250,14 @@ typedef struct {
     bool     stop;
     int      rpcs_handled;
     char     cur_url[128];
+    char     prev_url[128];
     char     typed_val[128];
     bool     active_editable;
     bool     submitted;
     int      scroll_total;
+    int      back_calls;
+    int      wait_calls;
+    int      fill_form_calls;
 } M17MockBrowser;
 
 static bool m17_raw_send_all(RosieSocket fd, const uint8_t *buf, size_t len) {
@@ -4386,6 +4390,19 @@ static void m17_mock_browser_run(M17MockBrowser *mb) {
         } else if (strstr(req, "\"op\":\"read\"")) {
             snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"text\":\"Results for %s: 42 items\"}",
                      rid, mb->typed_val);
+        } else if (strstr(req, "\"op\":\"back\"")) {
+            mb->back_calls++;
+            if (mb->prev_url[0]) {
+                rosie_strlcpy(mb->cur_url, mb->prev_url, sizeof(mb->cur_url));
+            }
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"url\":\"%s\"}", rid, mb->cur_url);
+        } else if (strstr(req, "\"op\":\"wait\"")) {
+            mb->wait_calls++;
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"matched\":\"ok\"}", rid);
+        } else if (strstr(req, "\"op\":\"fill_form\"")) {
+            mb->fill_form_calls++;
+            mb->submitted = true;
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"filled\":2,\"submitted\":true}", rid);
         } else {
             snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":false}", rid);
         }
@@ -4726,6 +4743,339 @@ static bool test_core_m17_universal_cu_bridge_term_contracts_escalation(void) {
     return true;
 }
 
+/* ---------- Milestone 18: World Ledger, Anti-Cycle, Drift, Auto-Facts & Bridge v2 ---------- */
+
+typedef struct {
+    bool drifted;
+    bool back_called;
+    bool wait_called;
+    bool target_clicked;
+    int  page_state; /* 0 = app.local/home, 1 = ads.promo.local, 2 = app.local/done */
+    int  dec_step;
+    int  osc_step;
+    int  escalate_calls;
+} M18AgentCtx;
+
+static bool m18_capture_drift(void *ctx, RosieSceneGraph *sc, uint32_t *chg) {
+    M18AgentCtx *c = (M18AgentCtx *)ctx;
+    rosie_scene_init(sc, 10u + (uint64_t)c->page_state, 1280, 720, "firefox", "App", 1000ULL);
+    if (c->page_state == 0) {
+        rosie_strlcpy(sc->url, "https://app.local/home", sizeof(sc->url));
+        RosieSceneNode n1 = { .role = ROSIE_ROLE_LINK, .source_mask = ROSIE_SRC_BRIDGE, .bridge_elem_id = 1u,
+                              .state_flags = ROSIE_UI_STATE_VISIBLE, .rect = { 40, 40, 120, 32 }, .label = "Ad Link" };
+        RosieSceneNode n2 = { .role = ROSIE_ROLE_BUTTON, .source_mask = ROSIE_SRC_BRIDGE, .bridge_elem_id = 2u,
+                              .state_flags = ROSIE_UI_STATE_VISIBLE, .rect = { 40, 100, 140, 32 }, .label = "Export" };
+        rosie_scene_upsert_node(sc, &n1, 0.5f);
+        rosie_scene_upsert_node(sc, &n2, 0.5f);
+    } else if (c->page_state == 1) {
+        rosie_strlcpy(sc->url, "https://ads.promo.local/offer", sizeof(sc->url));
+        RosieSceneNode n1 = { .role = ROSIE_ROLE_BUTTON, .source_mask = ROSIE_SRC_BRIDGE, .bridge_elem_id = 9u,
+                              .state_flags = ROSIE_UI_STATE_VISIBLE, .rect = { 40, 40, 120, 32 }, .label = "Buy Ad" };
+        rosie_scene_upsert_node(sc, &n1, 0.5f);
+    } else {
+        rosie_strlcpy(sc->url, "https://app.local/exported", sizeof(sc->url));
+        RosieSceneNode n1 = { .role = ROSIE_ROLE_TEXT_BLOCK, .source_mask = ROSIE_SRC_BRIDGE, .bridge_elem_id = 3u,
+                              .state_flags = ROSIE_UI_STATE_VISIBLE, .rect = { 40, 40, 200, 32 }, .label = "Export Complete" };
+        rosie_scene_upsert_node(sc, &n1, 0.5f);
+    }
+    rosie_scene_finalize(sc, NULL, NULL);
+    if (chg) *chg = 4u;
+    return true;
+}
+
+static bool m18_bridge_avail(void *ctx) { (void)ctx; return true; }
+static bool m18_bridge_click(void *ctx, uint32_t eid, const char *lbl) {
+    (void)lbl;
+    M18AgentCtx *c = (M18AgentCtx *)ctx;
+    if (eid == 1u) { c->page_state = 1; c->drifted = true; return true; }
+    if (eid == 2u) { c->page_state = 2; c->target_clicked = true; return true; }
+    return false;
+}
+static bool m18_bridge_back(void *ctx) {
+    M18AgentCtx *c = (M18AgentCtx *)ctx;
+    c->back_called = true;
+    c->page_state = 0;
+    return true;
+}
+static bool m18_bridge_wait(void *ctx, const char *needle, int timeout_ms) {
+    (void)timeout_ms;
+    M18AgentCtx *c = (M18AgentCtx *)ctx;
+    if (needle && strstr(needle, "Export Complete")) {
+        c->wait_called = true;
+        return true;
+    }
+    return false;
+}
+static bool m18_decide_drift(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    M18AgentCtx *c = (M18AgentCtx *)ctx;
+    if (strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Click Export\nWait for Export Complete", cap);
+        return true;
+    }
+    int s = c->dec_step++;
+    if (s == 0) {
+        rosie_strlcpy(out, "{\"thought\":\"click\",\"action\":\"CLICK\",\"id\":1,\"arg\":\"\"}", cap);
+    } else if (s == 1) {
+        ASSERT_TRUE(strstr(usr, "DRIFT GUARD") != NULL);
+        rosie_strlcpy(out, "{\"thought\":\"click export\",\"action\":\"CLICK\",\"id\":2,\"arg\":\"\"}", cap);
+    } else if (s == 2) {
+        rosie_strlcpy(out, "{\"thought\":\"wait confirm\",\"action\":\"WAIT_TEXT\",\"id\":0,\"arg\":\"Export Complete\"}", cap);
+    } else {
+        rosie_strlcpy(out, "{\"thought\":\"done\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Export Complete\"}", cap);
+    }
+    return true;
+}
+
+static bool m18_capture_osc(void *ctx, RosieSceneGraph *sc, uint32_t *chg) {
+    M18AgentCtx *c = (M18AgentCtx *)ctx;
+    rosie_scene_init(sc, 50u + (uint64_t)c->page_state, 1280, 720, "firefox", "Tabs", 1000ULL);
+    if (c->page_state == 0) {
+        rosie_strlcpy(sc->url, "https://tabs.local/a", sizeof(sc->url));
+        RosieSceneNode n1 = { .role = ROSIE_ROLE_TAB, .source_mask = ROSIE_SRC_BRIDGE, .bridge_elem_id = 10u,
+                              .state_flags = ROSIE_UI_STATE_VISIBLE, .rect = { 20, 20, 80, 30 }, .label = "Tab B" };
+        RosieSceneNode n2 = { .role = ROSIE_ROLE_BUTTON, .source_mask = ROSIE_SRC_BRIDGE, .bridge_elem_id = 30u,
+                              .state_flags = ROSIE_UI_STATE_VISIBLE, .rect = { 120, 20, 100, 30 }, .label = "Finish" };
+        rosie_scene_upsert_node(sc, &n1, 0.5f);
+        rosie_scene_upsert_node(sc, &n2, 0.5f);
+    } else if (c->page_state == 1) {
+        rosie_strlcpy(sc->url, "https://tabs.local/b", sizeof(sc->url));
+        RosieSceneNode n1 = { .role = ROSIE_ROLE_TAB, .source_mask = ROSIE_SRC_BRIDGE, .bridge_elem_id = 20u,
+                              .state_flags = ROSIE_UI_STATE_VISIBLE, .rect = { 20, 20, 80, 30 }, .label = "Tab A" };
+        rosie_scene_upsert_node(sc, &n1, 0.5f);
+    } else {
+        rosie_strlcpy(sc->url, "https://tabs.local/done", sizeof(sc->url));
+    }
+    rosie_scene_finalize(sc, NULL, NULL);
+    if (chg) *chg = 4u;
+    return true;
+}
+static bool m18_osc_click(void *ctx, uint32_t eid, const char *lbl) {
+    (void)lbl;
+    M18AgentCtx *c = (M18AgentCtx *)ctx;
+    if (eid == 10u) { c->page_state = 1; return true; }
+    if (eid == 20u) { c->page_state = 0; return true; }
+    if (eid == 30u) { c->page_state = 2; c->target_clicked = true; return true; }
+    return false;
+}
+static bool m18_decide_osc_local(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    (void)usr;
+    M18AgentCtx *c = (M18AgentCtx *)ctx;
+    if (strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Open right tab\nClick Finish", cap);
+        return true;
+    }
+    if (c->page_state == 2) {
+        rosie_strlcpy(out, "{\"thought\":\"done\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Finished cleanly\"}", cap);
+        return true;
+    }
+    c->osc_step++;
+    rosie_strlcpy(out, "{\"thought\":\"toggle\",\"action\":\"CLICK\",\"id\":1,\"arg\":\"\"}", cap);
+    return true;
+}
+static bool m18_decide_osc_escalate(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    (void)sys;
+    M18AgentCtx *c = (M18AgentCtx *)ctx;
+    c->escalate_calls++;
+    ASSERT_TRUE(strstr(usr, "ANTI-CYCLE GUARD") != NULL);
+    rosie_strlcpy(out, "{\"thought\":\"escape cycle\",\"action\":\"CLICK\",\"id\":2,\"arg\":\"\"}", cap);
+    return true;
+}
+
+static bool test_core_m18_world_ledger_anticycle_drift_and_bridge_v2(void) {
+    /* 1. RosieCuLedger: 12-milestone collapse + <=900 byte budget + distinct prefix-keyed Auto-Facts */
+    {
+        RosieCuLedger lg;
+        rosie_cu_ledger_init(&lg);
+        for (int i = 0; i < ROSIE_LEDGER_MAX_MILESTONES; i++) {
+            char step_buf[128];
+            snprintf(step_buf, sizeof(step_buf), "Milestone step %d perform verified action", i + 1);
+            rosie_cu_ledger_add_milestone(&lg, step_buf);
+        }
+        /* Regression test: bare shell prompt `$ ` must NEVER hang ingest_text! */
+        (void)rosie_cu_ledger_ingest_text(&lg, "term", "$ cargo build\npolat@dev:~/app$ ");
+        ASSERT_EQ_INT((int)lg.n_milestones, ROSIE_LEDGER_MAX_MILESTONES);
+        ASSERT_EQ_INT(lg.milestones[0].status, ROSIE_MS_ACTIVE);
+
+        RosieSceneGraph sc;
+        rosie_scene_init(&sc, 1u, 1280, 720, "firefox", "Portal", 100ULL);
+        rosie_strlcpy(sc.url, "https://portal.local/step", sizeof(sc.url));
+        for (int i = 0; i < 10; i++) {
+            rosie_cu_ledger_complete_active(&lg, "verified ok", &sc);
+        }
+        ASSERT_EQ_INT((int)lg.active_idx, 10);
+        ASSERT_EQ_INT(lg.milestones[9].status, ROSIE_MS_VERIFIED);
+        ASSERT_EQ_INT(lg.milestones[10].status, ROSIE_MS_ACTIVE);
+
+        uint32_t added = rosie_cu_ledger_ingest_text(
+            &lg, "shell",
+            "Release v3.8.2 build BLD-2026-884 ticket TKT-551 total $80.00\n"
+            "error[E0425]: cannot find value in https://ci.local/job/42\n"
+        );
+        ASSERT_TRUE(added >= 5u);
+
+        char fbuf[1024] = "";
+        size_t flen = rosie_cu_ledger_format(&lg, fbuf, sizeof(fbuf));
+        ASSERT_TRUE(flen > 60u && flen <= 900u);
+        ASSERT_TRUE(strstr(fbuf, "LEDGER_VERIFIED:") != NULL);
+        ASSERT_TRUE(strstr(fbuf, "BLD-2026-884") != NULL);
+        ASSERT_TRUE(strstr(fbuf, "TKT-551") != NULL);
+        ASSERT_TRUE(strstr(fbuf, "v3.8.2") != NULL);
+        ASSERT_TRUE(strstr(fbuf, "$80.00") != NULL);
+        ASSERT_TRUE(strstr(fbuf, "E0425") != NULL);
+
+        /* Persistent dead `(state_hash, act_sig)` survives later unrelated successes */
+        rosie_cu_ledger_record_step(&lg, 111ULL, 111ULL, "5:1:BadBtn", false, &sc);
+        rosie_cu_ledger_record_step(&lg, 222ULL, 333ULL, "5:2:GoodBtn", true, &sc);
+        ASSERT_TRUE(rosie_cu_ledger_is_dead_at_state(&lg, 111ULL, "5:1:BadBtn"));
+        ASSERT_TRUE(!rosie_cu_ledger_is_dead_at_state(&lg, 222ULL, "5:1:BadBtn"));
+
+        /* Period-2 (`A->B->A->B`) and Period-3 (`A->B->C->A->B->C`) cycle detection */
+        RosieCuLedger lg2;
+        rosie_cu_ledger_init(&lg2);
+        rosie_cu_ledger_record_step(&lg2, 10ULL, 20ULL, "CLICK:1", true, NULL);
+        rosie_cu_ledger_record_step(&lg2, 20ULL, 10ULL, "CLICK:2", true, NULL);
+        rosie_cu_ledger_record_step(&lg2, 10ULL, 20ULL, "CLICK:1", true, NULL);
+        rosie_cu_ledger_record_step(&lg2, 20ULL, 10ULL, "CLICK:2", true, NULL);
+        char cyc[128] = "";
+        ASSERT_TRUE(rosie_cu_ledger_detect_cycle(&lg2, cyc, sizeof(cyc)));
+        ASSERT_TRUE(strstr(cyc, "2-step") != NULL);
+
+        RosieCuLedger lg3;
+        rosie_cu_ledger_init(&lg3);
+        rosie_cu_ledger_record_step(&lg3, 1ULL, 2ULL, "A", true, NULL);
+        rosie_cu_ledger_record_step(&lg3, 2ULL, 3ULL, "B", true, NULL);
+        rosie_cu_ledger_record_step(&lg3, 3ULL, 1ULL, "C", true, NULL);
+        rosie_cu_ledger_record_step(&lg3, 1ULL, 2ULL, "A", true, NULL);
+        rosie_cu_ledger_record_step(&lg3, 2ULL, 3ULL, "B", true, NULL);
+        rosie_cu_ledger_record_step(&lg3, 3ULL, 1ULL, "C", true, NULL);
+        ASSERT_TRUE(rosie_cu_ledger_detect_cycle(&lg3, cyc, sizeof(cyc)));
+        ASSERT_TRUE(strstr(cyc, "3-step") != NULL);
+
+        /* Cross-domain Semantic Drift Detector */
+        RosieSceneGraph s_before, s_after;
+        rosie_scene_init(&s_before, 1u, 1280, 720, "firefox", "Shop", 10ULL);
+        rosie_scene_init(&s_after, 2u, 1280, 720, "firefox", "Promo", 20ULL);
+        rosie_strlcpy(s_before.url, "https://shop.local/cart", sizeof(s_before.url));
+        rosie_strlcpy(s_after.url, "https://ads.evil.local/deal", sizeof(s_after.url));
+        RosieDriftVerdict d_hit = rosie_cu_ledger_check_drift(&lg, true, "Click Checkout button", &s_before, &s_after);
+        ASSERT_TRUE(d_hit.drifted && d_hit.can_go_back);
+        RosieDriftVerdict d_ok = rosie_cu_ledger_check_drift(&lg, true, "Open external ads.evil.local deal", &s_before, &s_after);
+        ASSERT_TRUE(!d_ok.drifted);
+    }
+
+    /* 2. Action parser for GO_BACK and WAIT_TEXT */
+    {
+        RosieAgentAction a;
+        ASSERT_TRUE(rosie_agent_parse_action("{\"thought\":\"back\",\"action\":\"GO_BACK\",\"arg\":\"\"}", &a));
+        ASSERT_EQ_INT(a.kind, ROSIE_AG_GO_BACK);
+        ASSERT_TRUE(rosie_agent_parse_action("{\"thought\":\"wait\",\"action\":\"WAIT_TEXT\",\"arg\":\"Order Confirmed\"}", &a));
+        ASSERT_EQ_INT(a.kind, ROSIE_AG_WAIT_TEXT);
+        ASSERT_STR_EQ(a.arg1, "Order Confirmed");
+    }
+
+    /* 3. Bridge v2 real loopback WS RPC E2E: back + wait_text + fill_form */
+    {
+        RosieCuBridge *br = rosie_cu_bridge_start(0u);
+        ASSERT_TRUE(br != NULL);
+        M17MockBrowser mb;
+        memset(&mb, 0, sizeof(mb));
+        mb.port = rosie_cu_bridge_port(br);
+        rosie_strlcpy(mb.prev_url, "https://shop.local/cart", sizeof(mb.prev_url));
+        rosie_strlcpy(mb.cur_url, "https://ads.promo.local/offer", sizeof(mb.cur_url));
+#ifdef _WIN32
+        HANDLE mth = CreateThread(NULL, 0, m17_mock_browser_thread, &mb, 0, NULL);
+        ASSERT_TRUE(mth != NULL);
+#else
+        pthread_t mth;
+        ASSERT_EQ_INT(pthread_create(&mth, NULL, m17_mock_browser_thread, &mb), 0);
+#endif
+        for (int i = 0; i < 200 && !rosie_cu_bridge_connected(br); i++) rosie_sleep_ms(10);
+        ASSERT_TRUE(rosie_cu_bridge_connected(br));
+
+        ASSERT_TRUE(rosie_cu_bridge_back(br, 1500));
+        ASSERT_EQ_INT(mb.back_calls, 1);
+        ASSERT_STR_EQ(mb.cur_url, "https://shop.local/cart");
+
+        ASSERT_TRUE(rosie_cu_bridge_wait_text(br, "Order Confirmed", 1500));
+        ASSERT_EQ_INT(mb.wait_calls, 1);
+
+        RosieBridgeFormField ff[2] = {
+            { .elem_id = 11u, .label = "Name", .text = "Ada" },
+            { .elem_id = 12u, .label = "City", .text = "London" },
+        };
+        ASSERT_TRUE(rosie_cu_bridge_fill_form(br, ff, 2u, 13u, "Submit", 1500));
+        ASSERT_EQ_INT(mb.fill_form_calls, 1);
+
+        mb.stop = true;
+#ifdef _WIN32
+        WaitForSingleObject(mth, INFINITE);
+        CloseHandle(mth);
+#else
+        pthread_join(mth, NULL);
+#endif
+        rosie_cu_bridge_stop(br);
+    }
+
+    /* 4. Live RosieAgent E2E: Cross-Domain Auto-Drift Rollback + WAIT_TEXT */
+    {
+        M18AgentCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        RosieAgentHost host;
+        memset(&host, 0, sizeof(host));
+        host.name             = "m18-drift-e2e";
+        host.capture_scene    = m18_capture_drift;
+        host.decide_next      = m18_decide_drift;
+        host.sleep_ms         = ma_sleep_zero;
+        host.bridge_available = m18_bridge_avail;
+        host.bridge_click     = m18_bridge_click;
+        host.bridge_back      = m18_bridge_back;
+        host.bridge_wait_text = m18_bridge_wait;
+
+        RosieAgent *ag = rosie_agent_new(&host, &ctx);
+        ASSERT_TRUE(ag != NULL);
+        ASSERT_TRUE(rosie_agent_start(ag, "Click Export and wait for Export Complete", 12u));
+        for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+        ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+
+        RosieAgentSnapshot snap;
+        rosie_agent_get_snapshot(ag, &snap);
+        ASSERT_TRUE(ctx.drifted && ctx.back_called && ctx.target_clicked && ctx.wait_called);
+        ASSERT_EQ_INT((int)snap.drift_recoveries, 1);
+        ASSERT_TRUE(snap.ledger_facts >= 1u);
+        rosie_agent_free(ag);
+    }
+
+    /* 5. Live RosieAgent E2E: Oscillation Anti-Cycle Guard + Escalation Escape */
+    {
+        M18AgentCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        RosieAgentHost host;
+        memset(&host, 0, sizeof(host));
+        host.name             = "m18-cycle-e2e";
+        host.capture_scene    = m18_capture_osc;
+        host.decide_next      = m18_decide_osc_local;
+        host.decide_escalate  = m18_decide_osc_escalate;
+        host.sleep_ms         = ma_sleep_zero;
+        host.bridge_available = m18_bridge_avail;
+        host.bridge_click     = m18_osc_click;
+
+        RosieAgent *ag = rosie_agent_new(&host, &ctx);
+        ASSERT_TRUE(ag != NULL);
+        ASSERT_TRUE(rosie_agent_start(ag, "Open the right tab and click Finish", 12u));
+        for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+        ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+
+        RosieAgentSnapshot snap;
+        rosie_agent_get_snapshot(ag, &snap);
+        ASSERT_TRUE(ctx.target_clicked);
+        ASSERT_TRUE(snap.cycle_breaks >= 1u);
+        ASSERT_EQ_INT(ctx.escalate_calls, 1);
+        rosie_agent_free(ag);
+    }
+
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -4762,6 +5112,7 @@ int main(void) {
     run_case("m16: Chat, Steer, Echo Guard & Remote VWP1 E2E", test_core_m16_chat_steer_echo_remote_e2e);
     run_case("m16.5: First-Class Chat Core & Remote Chat E2E", test_core_m16_5_first_class_chat_and_remote_sync);
     run_case("m17: Universal CU Bridge, Term, Contracts & Escalate", test_core_m17_universal_cu_bridge_term_contracts_escalation);
+    run_case("m18: World Ledger, Anti-Cycle, Drift & Bridge v2",   test_core_m18_world_ledger_anticycle_drift_and_bridge_v2);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

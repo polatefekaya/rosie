@@ -21,6 +21,7 @@
 
 #include "core/rosie_cu_aapt.h"
 #include "core/rosie_cu_exec.h"
+#include "core/rosie_cu_ledger.h"
 #include "core/rosie_cu_memory.h"
 #include "core/rosie_cu_scene.h"
 #include "core/rosie_cu_tools.h"
@@ -85,6 +86,8 @@ typedef enum {
     ROSIE_AG_NOTIFY,        /* non-blocking progress ping to HUD + OS notification */
     ROSIE_AG_ASK,           /* pause & ask user a question (voice or keyboard reply) */
     ROSIE_AG_BACKSTEP,      /* Bank-4 causal rollback: step missed target -> retry cleanly */
+    ROSIE_AG_GO_BACK,       /* Browser/UI history back (Bridge v2 `back` -> Alt+Left fallback) */
+    ROSIE_AG_WAIT_TEXT,     /* Deterministic DOM/text wait (Bridge v2 `wait` -> MutationObserver) */
     ROSIE_AG_DONE,
     ROSIE_AG_ABORT
 } RosieAgentActionKind;
@@ -140,6 +143,9 @@ typedef struct {
     uint32_t            bridge_hits;
     uint32_t            escalate_hits;
     uint32_t            contract_blocks;
+    uint32_t            cycle_breaks;
+    uint32_t            drift_recoveries;
+    uint32_t            ledger_facts;
     uint64_t            updated_us;
 } RosieAgentSnapshot;
 
@@ -227,9 +233,12 @@ typedef struct {
     bool (*bridge_scroll)(void *ctx, int32_t dy);
     bool (*bridge_navigate)(void *ctx, const char *url);
     bool (*bridge_read)(void *ctx, char *out, size_t cap);
+    bool (*bridge_back)(void *ctx);
+    bool (*bridge_wait_text)(void *ctx, const char *needle, int timeout_ms);
 
     /* Optional stronger planner called ONLY on a single stuck step (`unchanged_streak >= 2`
-     * or `backstep_count >= 1`), immediately dropping back to `decide_next` once unstuck. */
+     * or `backstep_count >= 1` or oscillation cycle / milestone boundary), immediately dropping
+     * back to `decide_next` once unstuck. */
     bool (*decide_escalate)(void *ctx, const char *sys_prompt, const char *user_prompt,
                             char *raw_out, size_t raw_cap);
 } RosieAgentHost;
@@ -270,8 +279,9 @@ void            rosie_agent_get_snapshot(RosieAgent *a, RosieAgentSnapshot *out)
 RosieAgentState rosie_agent_get_state(RosieAgent *a);
 const char     *rosie_agent_state_name(RosieAgentState st);
 
-/* Accessors for diagnostics & unit tests (UI-JIT graph & AAPT rules). */
+/* Accessors for diagnostics & unit tests (UI-JIT graph, World Ledger & AAPT rules). */
 const RosieUiJitGraph *rosie_agent_get_uijit(const RosieAgent *a);
+const RosieCuLedger   *rosie_agent_get_ledger(const RosieAgent *a);
 bool                   rosie_agent_add_aapt_rules(RosieAgent *a, const char *spec_text);
 
 /* Pure deterministic helpers (unit-tested directly in `tests/test_core.c`!): */

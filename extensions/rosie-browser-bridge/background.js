@@ -1,8 +1,8 @@
-/* Rosie Universal Semantic UI Bridge — MV3 Background Client (Firefox + Chromium).
+/* Rosie Universal Semantic UI Bridge v2 — MV3 Background Client (Firefox + Chromium).
  *
  * Maintains one lightweight localhost-only WebSocket connection to `ws://127.0.0.1:7879`
- * and routes the 6-verb Universal Semantic UI Protocol (`observe`, `click`, `type`,
- * `scroll`, `navigate`, `read`) to the currently active browser tab.
+ * and routes the 9-verb Universal Semantic UI Protocol v2 (`observe`, `click`, `type`,
+ * `scroll`, `navigate`, `read`, `back`, `wait`, `fill_form`) to the active browser tab.
  */
 const BRIDGE_URL = "ws://127.0.0.1:7879/bridge";
 const ALARM_NAME = "rosie-bridge-keepalive";
@@ -59,6 +59,18 @@ async function handleRpc(req) {
       await api.tabs.update(tab.id, { url });
       sendJson({ id, ok: true, url });
       return;
+    }
+
+    if (op === "back") {
+      if (api.tabs && typeof api.tabs.goBack === "function") {
+        try {
+          await api.tabs.goBack(tab.id);
+          sendJson({ id, ok: true, url: tab.url || "" });
+          return;
+        } catch (_) {
+          /* Fall through to content script history.back() for SPA / unsupported tab states */
+        }
+      }
     }
 
     const res = await sendToTab(tab.id, req);

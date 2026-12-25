@@ -1,7 +1,8 @@
-/* Rosie Universal Semantic UI Bridge — Content Script (6-Verb DOM Executor).
+/* Rosie Universal Semantic UI Bridge v2 — Content Script (9-Verb DOM Executor).
  *
- * Site-agnostic (ZERO hardcoded site selectors): works on any web app, SPA, Shadow DOM,
- * or form using standard ARIA roles, semantic HTML tags, focus state, and native value setters.
+ * Site-agnostic (ZERO hardcoded site selectors): works on any web app, SPA, open Shadow DOM,
+ * same-origin iframe, or form using standard ARIA roles, semantic HTML tags, focus state,
+ * native value setters, and MutationObserver DOM-settle waiting.
  */
 (() => {
   if (window.__rosieBridgeInstalled) return;
@@ -10,6 +11,24 @@
   const api = typeof browser !== "undefined" ? browser : chrome;
   const elemMap = new Map();
   let nextElemId = 1;
+
+  const INTERACTIVE_SELECTOR = [
+    "input:not([type='hidden'])",
+    "textarea",
+    "[contenteditable='true']",
+    "[contenteditable='']",
+    "button",
+    "a[href]",
+    "select",
+    "[role='button']",
+    "[role='textbox']",
+    "[role='searchbox']",
+    "[role='combobox']",
+    "[role='tab']",
+    "[role='link']",
+    "[role='checkbox']",
+    "[role='menuitem']"
+  ].join(",");
 
   function isEditableEl(el) {
     if (!el || el.nodeType !== 1) return false;
@@ -52,32 +71,94 @@
     const aria = el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("title");
     if (aria && aria.trim()) return aria.trim().slice(0, 96);
     if (el.id) {
-      const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (lbl && lbl.innerText && lbl.innerText.trim()) return lbl.innerText.trim().slice(0, 96);
+      try {
+        const root = typeof el.getRootNode === "function" ? el.getRootNode() : document;
+        const scope = root && typeof root.querySelector === "function" ? root : document;
+        const lbl = scope.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl && lbl.innerText && lbl.innerText.trim()) return lbl.innerText.trim().slice(0, 96);
+      } catch (_) {}
     }
     const txt = (el.innerText || el.textContent || el.getAttribute("name") || "").replace(/\s+/g, " ").trim();
     return txt.slice(0, 96);
   }
 
-  function isVisible(el) {
+  function isVisibleRect(el, offX, offY) {
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
     const r = el.getBoundingClientRect();
-    if (r.width < 6 || r.height < 6) return false;
-    if (r.bottom < 0 || r.right < 0 || r.top > window.innerHeight || r.left > window.innerWidth) {
-      return false;
+    if (r.width < 6 || r.height < 6) return null;
+    const left = r.left + offX;
+    const top = r.top + offY;
+    const right = left + r.width;
+    const bottom = top + r.height;
+    if (bottom < 0 || right < 0 || top > window.innerHeight || left > window.innerWidth) {
+      return null;
     }
-    const st = window.getComputedStyle(el);
+    const st = win.getComputedStyle(el);
     if (!st || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) < 0.05) {
-      return false;
+      return null;
     }
-    return true;
+    return { left, top, width: r.width, height: r.height };
   }
 
   function deepActiveElement() {
     let el = document.activeElement;
-    while (el && el.shadowRoot && el.shadowRoot.activeElement) {
-      el = el.shadowRoot.activeElement;
+    for (let depth = 0; el && depth < 12; depth++) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+        continue;
+      }
+      if ((el.tagName || "").toLowerCase() === "iframe") {
+        try {
+          if (el.contentDocument && el.contentDocument.activeElement) {
+            el = el.contentDocument.activeElement;
+            continue;
+          }
+        } catch (_) {}
+      }
+      break;
     }
     return el;
+  }
+
+  /* Recursively walk main DOM, open Shadow DOM roots, and accessible same-origin iframes. */
+  function collectInteractive(root, offX, offY, out, seen, depth) {
+    if (!root || depth > 6 || out.length >= 256) return;
+    let matches = [];
+    try {
+      matches = root.querySelectorAll(INTERACTIVE_SELECTOR);
+    } catch (_) {
+      matches = [];
+    }
+    for (const el of matches) {
+      if (out.length >= 256) break;
+      if (seen.has(el)) continue;
+      seen.add(el);
+      out.push({ el, offX, offY });
+    }
+
+    let allNodes = [];
+    try {
+      allNodes = root.querySelectorAll("*");
+    } catch (_) {
+      allNodes = [];
+    }
+    for (const node of allNodes) {
+      if (out.length >= 256) break;
+      if (node.shadowRoot) {
+        collectInteractive(node.shadowRoot, offX, offY, out, seen, depth + 1);
+      }
+      if ((node.tagName || "").toLowerCase() === "iframe") {
+        try {
+          const idoc = node.contentDocument;
+          if (idoc) {
+            const ir = node.getBoundingClientRect();
+            collectInteractive(idoc, offX + ir.left, offY + ir.top, out, seen, depth + 1);
+          }
+        } catch (_) {
+          /* Cross-origin iframe — safely skipped */
+        }
+      }
+    }
   }
 
   function observeDom() {
@@ -88,35 +169,19 @@
     const activeEditable = isEditableEl(active);
     let focusedElemId = 0;
 
-    const selector = [
-      "input:not([type='hidden'])",
-      "textarea",
-      "[contenteditable='true']",
-      "[contenteditable='']",
-      "button",
-      "a[href]",
-      "select",
-      "[role='button']",
-      "[role='textbox']",
-      "[role='searchbox']",
-      "[role='combobox']",
-      "[role='tab']",
-      "[role='link']",
-      "[role='checkbox']",
-      "[role='menuitem']"
-    ].join(",");
-
-    const candidates = Array.from(document.querySelectorAll(selector));
+    const candidates = [];
+    collectInteractive(document, 0, 0, candidates, new Set(), 0);
     const elements = [];
 
     /* Prioritize editable inputs first so dense pages never crowd out search/form fields */
-    candidates.sort((a, b) => (isEditableEl(b) ? 1 : 0) - (isEditableEl(a) ? 1 : 0));
+    candidates.sort((a, b) => (isEditableEl(b.el) ? 1 : 0) - (isEditableEl(a.el) ? 1 : 0));
 
-    for (const el of candidates) {
+    for (const item of candidates) {
       if (elements.length >= 64) break;
-      if (!isVisible(el)) continue;
+      const rect = isVisibleRect(item.el, item.offX, item.offY);
+      if (!rect) continue;
 
-      const r = el.getBoundingClientRect();
+      const el = item.el;
       const id = nextElemId++;
       const focused = (el === active);
       const editable = isEditableEl(el);
@@ -129,10 +194,10 @@
         role: classifyRole(el),
         label: elementLabel(el),
         value: val,
-        x: Math.round(r.left),
-        y: Math.round(r.top),
-        w: Math.round(r.width),
-        h: Math.round(r.height),
+        x: Math.round(rect.left),
+        y: Math.round(rect.top),
+        w: Math.round(rect.width),
+        h: Math.round(rect.height),
         focused,
         editable,
         checked: Boolean(el.checked || el.getAttribute("aria-checked") === "true"),
@@ -163,6 +228,14 @@
         if (!el || !el.isConnected) continue;
         if (elementLabel(el).toLowerCase().includes(needle)) return el;
       }
+      /* Fresh scan fallback if elemMap was stale */
+      const fresh = [];
+      collectInteractive(document, 0, 0, fresh, new Set(), 0);
+      for (const item of fresh) {
+        if (item.el && item.el.isConnected && elementLabel(item.el).toLowerCase().includes(needle)) {
+          return item.el;
+        }
+      }
     }
     return null;
   }
@@ -185,9 +258,13 @@
       el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
       return;
     }
-    const proto = el.tagName.toLowerCase() === "textarea"
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype;
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const tag = (el.tagName || "").toLowerCase();
+    const proto = tag === "textarea"
+      ? (win.HTMLTextAreaElement || HTMLTextAreaElement).prototype
+      : (tag === "select"
+        ? (win.HTMLSelectElement || HTMLSelectElement).prototype
+        : (win.HTMLInputElement || HTMLInputElement).prototype);
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
     if (desc && desc.set) desc.set.call(el, text);
     else el.value = text;
@@ -196,7 +273,7 @@
   }
 
   function typeElement(elemId, text, submit) {
-    let el = elemId ? resolveElement(elemId, "") : deepActiveElement();
+    const el = elemId ? resolveElement(elemId, "") : deepActiveElement();
     if (!isEditableEl(el)) return { ok: false, error: "target is not editable" };
     el.scrollIntoView({ block: "center", inline: "nearest" });
     el.focus();
@@ -217,15 +294,127 @@
     return { ok: true, value: String(text || "").slice(0, 96) };
   }
 
+  function collectVisibleText(root, acc, depth) {
+    if (!root || depth > 4) return;
+    try {
+      if (root.body && root.body.innerText) {
+        acc.push(root.body.innerText);
+      } else if (root.textContent) {
+        acc.push(root.textContent);
+      }
+      const iframes = root.querySelectorAll ? root.querySelectorAll("iframe") : [];
+      for (const f of iframes) {
+        try {
+          if (f.contentDocument) collectVisibleText(f.contentDocument, acc, depth + 1);
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
   function readVisibleText() {
-    const raw = (document.body && document.body.innerText) ? document.body.innerText : "";
+    const parts = [];
+    collectVisibleText(document, parts, 0);
+    const raw = parts.join("\n");
     const clean = raw.replace(/\n{3,}/g, "\n\n").trim().slice(0, 2000);
     return { ok: true, url: location.href, title: document.title || "", text: clean };
   }
 
+  function waitDomSettle(timeoutMs, quietMs) {
+    return new Promise((resolve) => {
+      const target = document.body || document.documentElement;
+      if (!target) {
+        resolve({ ok: true, settled: true });
+        return;
+      }
+      let done = false;
+      let quietTimer = null;
+      let hardTimer = null;
+      const obs = new MutationObserver(() => {
+        if (quietTimer) clearTimeout(quietTimer);
+        quietTimer = setTimeout(() => finish(true), quietMs);
+      });
+      function finish(settled) {
+        if (done) return;
+        done = true;
+        obs.disconnect();
+        if (quietTimer) clearTimeout(quietTimer);
+        if (hardTimer) clearTimeout(hardTimer);
+        resolve({ ok: true, settled });
+      }
+      obs.observe(target, { childList: true, subtree: true, characterData: true, attributes: true });
+      quietTimer = setTimeout(() => finish(true), quietMs);
+      hardTimer = setTimeout(() => finish(false), timeoutMs);
+    });
+  }
+
+  function waitForText(needle, timeoutMs) {
+    const limit = Math.max(250, Math.min(Number(timeoutMs) || 3000, 15000));
+    const q = String(needle || "").trim().toLowerCase();
+    if (!q) return waitDomSettle(limit, 220);
+
+    const hasMatch = () => readVisibleText().text.toLowerCase().includes(q);
+    if (hasMatch()) return Promise.resolve({ ok: true, matched: needle });
+
+    return new Promise((resolve) => {
+      const target = document.body || document.documentElement;
+      if (!target) {
+        resolve({ ok: false, error: "no document body" });
+        return;
+      }
+      let done = false;
+      let hardTimer = null;
+      const obs = new MutationObserver(() => {
+        if (hasMatch()) finish(true);
+      });
+      function finish(found) {
+        if (done) return;
+        done = true;
+        obs.disconnect();
+        if (hardTimer) clearTimeout(hardTimer);
+        resolve(found ? { ok: true, matched: needle } : { ok: false, error: "wait text timeout" });
+      }
+      obs.observe(target, { childList: true, subtree: true, characterData: true, attributes: true });
+      hardTimer = setTimeout(() => finish(hasMatch()), limit);
+    });
+  }
+
+  function fillForm(fields, submitElem, submitLabel) {
+    if (!Array.isArray(fields) || fields.length === 0) {
+      return { ok: false, error: "no fields" };
+    }
+    let filled = 0;
+    for (const f of fields) {
+      if (!f || typeof f !== "object") continue;
+      const el = resolveElement(Number(f.elem) || 0, typeof f.label === "string" ? f.label : "");
+      if (!el || !isEditableEl(el)) continue;
+      el.scrollIntoView({ block: "center", inline: "nearest" });
+      el.focus();
+      setNativeValue(el, String(f.text || ""));
+      filled++;
+    }
+    let submitted = false;
+    if ((Number(submitElem) > 0) || (typeof submitLabel === "string" && submitLabel.trim())) {
+      const res = clickElement(Number(submitElem) || 0, submitLabel || "");
+      submitted = Boolean(res && res.ok);
+    }
+    return { ok: filled > 0, filled, submitted };
+  }
+
   api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    const op = msg && msg.op;
+    if (op === "wait") {
+      (async () => {
+        try {
+          const res = await waitForText(msg.text, msg.timeout_ms);
+          sendResponse(res);
+        } catch (err) {
+          sendResponse({ ok: false, error: String(err || "wait error") });
+        }
+      })();
+      return true;
+    }
+
     try {
-      const op = msg && msg.op;
       if (op === "observe") {
         sendResponse(observeDom());
       } else if (op === "click") {
@@ -238,6 +427,11 @@
         sendResponse({ ok: true });
       } else if (op === "read") {
         sendResponse(readVisibleText());
+      } else if (op === "back") {
+        window.history.back();
+        sendResponse({ ok: true });
+      } else if (op === "fill_form") {
+        sendResponse(fillForm(msg.fields, msg.submit_elem, msg.submit_label));
       } else {
         sendResponse({ ok: false, error: "unknown op" });
       }

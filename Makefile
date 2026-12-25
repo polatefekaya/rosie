@@ -193,6 +193,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_bridge.c \
              src/core/rosie_cu_term.c \
              src/core/rosie_cu_contracts.c \
+             src/core/rosie_cu_ledger.c \
              src/core/rosie_skills.c \
              src/core/rosie_chat.c \
              src/core/rosie_agent.c \
@@ -255,7 +256,7 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-vision-multi cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
+.PHONY: all clean install uninstall info test cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-vision-multi cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
 
 all: $(TARGET)
 
@@ -364,6 +365,18 @@ cu-real-agent-e2e:
 	      -o build/rosie-cu-real-agent-e2e $(NET_LIBS) -lllama -lggml -lggml-base -lmtmd -lm -lpthread
 	./build/rosie-cu-real-agent-e2e
 
+cu-long-horizon:
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc $(NET_CFLAGS) -DROSIE_HAS_MTMD=1 \
+	      -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+	      -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+	      -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\" \
+	      tests/cu_long_horizon_e2e.c $(CORE_SRCS) src/core/rosie_gemma_ctx.c \
+	      src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c \
+	      -o build/rosie-cu-long-horizon $(NET_LIBS) -lllama -lggml -lggml-base -lmtmd -lm -lpthread
+	./build/rosie-cu-long-horizon
+
 cu-vision-multi: cu-vision-cli
 	@mkdir -p build
 	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
@@ -375,7 +388,7 @@ cu-vision-multi: cu-vision-cli
 	      $(shell pkg-config --libs cairo pangocairo glib-2.0 json-glib-1.0) -lm -lpthread
 	./build/rosie-cu-vision-multi
 
-cu-regression: test cu-live-bench cu-gym cu-bench cu-e2e cu-real-agent-e2e cu-vision-multi
+cu-regression: test cu-live-bench cu-gym cu-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-vision-multi
 	@echo "ALL REAL REGRESSION SUITES COMPLETE."
 
 cu-screenspot: $(CU_GEN_DEPS)
