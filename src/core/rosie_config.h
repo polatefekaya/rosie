@@ -252,8 +252,12 @@ typedef struct {
     int                     agent_vision_max_side;   /* Stage-1 global scout max side px (0=auto 2560, default 2560) */
     int                     agent_vision_max_tokens; /* 0=auto architecture-aware (3072 dynamic / 1120 gemma4) */
     bool                    agent_vision_entropy_gate; /* white-box logit entropy gating (default true) */
-    bool                    agent_vision_foveal_kv;    /* persistent global KV + foveal crop append (default true) */
-    bool                    agent_vision_beam_search;  /* high-entropy multi-peak proposals + 2x2 tournament (default true) */
+    bool                    agent_vision_cascade;      /* post-Stage-2 confidence cascade (default true) */
+    bool                    agent_vision_ocr_propose;  /* lazy native-res OCR spatial candidate fallback (default true) */
+    bool                    agent_vision_4k_quadrants; /* 4K/5K 1:1 quadrant pyramid on severe uncertainty (default true) */
+    bool                    agent_vision_hover_verify; /* live-OS tooltip verification for uncertain icons (default true) */
+    bool                    agent_vision_foveal_kv;    /* persistent global KV + foveal crop append (default false) */
+    bool                    agent_vision_beam_search;  /* experimental 2x2 collage tournament (default false) */
     bool                    agent_vision_backtrack;    /* Stage-2 absence verification + exclusion retry (default false) */
     bool                    agent_vision_prior_expand; /* optional generalist visual morphology hint (default false) */
     bool                    agent_uijit_enabled;     /* persistent UI-JIT SLAM workflow learning (default true) */

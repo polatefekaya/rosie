@@ -623,6 +623,94 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
     return take;
 }
 
+float rosie_cu_ground_score_tooltip(const char *instruction, const char *tooltip_text) {
+    if (!instruction || !*instruction || !tooltip_text || !*tooltip_text) return 0.0f;
+    char ins[512], tip[256];
+    to_lower_copy(instruction, ins, sizeof(ins));
+    to_lower_copy(tooltip_text, tip, sizeof(tip));
+    if (!tip[0]) return 0.0f;
+    if (strcmp(ins, tip) == 0) return 1.0f;
+
+    /* Extract content tokens from tooltip (the concise UI label) and measure fraction matched in instruction */
+    char ttoks[16][32];
+    size_t nt = 0u;
+    for (const char *p = tip; *p && nt < 16u; ) {
+        while (*p && !isalnum((unsigned char)*p) && *p != '_' && *p != '+' && *p != '-') p++;
+        if (!*p) break;
+        size_t len = 0u;
+        while (p[len] && (isalnum((unsigned char)p[len]) || p[len] == '_' || p[len] == '+' || p[len] == '-')) len++;
+        if (len >= 2u && len < sizeof(ttoks[0])) {
+            char tmp[32];
+            memcpy(tmp, p, len);
+            tmp[len] = '\0';
+            if (!is_fn_word(tmp)) memcpy(ttoks[nt++], tmp, len + 1u);
+        }
+        p += len;
+    }
+    if (nt == 0u) return strstr(ins, tip) ? 0.8f : 0.0f;
+    float hits = 0.0f;
+    for (size_t i = 0; i < nt; i++) {
+        if (contains_word(ins, ttoks[i])) hits += 1.0f;
+        else if (strlen(ttoks[i]) >= 4u && strstr(ins, ttoks[i])) hits += 0.7f;
+    }
+    float score = hits / (float)nt;
+    if (score > 1.0f) score = 1.0f;
+    return score;
+}
+
+size_t rosie_cu_ocr_propose_candidates(const RosieCuOcrBackend *ocr_be, RosieCuOcr *ocr,
+                                       const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                       const char *instruction,
+                                       float *xs_out, float *ys_out, size_t max_out) {
+    if (!ocr_be || !ocr_be->extract_roi || !ocr || !screen_rgb || W <= 0 || H <= 0 ||
+        !instruction || !*instruction || !xs_out || !ys_out || max_out == 0u) {
+        return 0u;
+    }
+    RosieSceneGraph *sc = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
+    if (!sc) return 0u;
+    rosie_scene_init(sc, 1u, W, H, "desktop", "ocr_propose", 0u);
+
+    if (W >= 2560 || H >= 1600) {
+        /* 2x2 overlapping native 1:1 OCR scan so 10px 4K/5K menu labels are never blurred by 4x downscale */
+        int32_t qw = (W * 55) / 100;
+        int32_t qh = (H * 55) / 100;
+        if (qw > W) qw = W;
+        if (qh > H) qh = H;
+        RosieCuRect quads[4] = {
+            { 0,      0,      qw, qh },
+            { W - qw, 0,      qw, qh },
+            { 0,      H - qh, qw, qh },
+            { W - qw, H - qh, qw, qh },
+        };
+        for (int q = 0; q < 4; q++) {
+            (void)ocr_be->extract_roi(ocr, screen_rgb, W, H, W * 3, quads[q], sc);
+        }
+    } else {
+        RosieCuRect full = { 0, 0, W, H };
+        (void)ocr_be->extract_roi(ocr, screen_rgb, W, H, W * 3, full, sc);
+    }
+
+    uint32_t ranked[16];
+    size_t n_rank = rosie_cu_ground_rank_scene(sc, instruction, ranked, 16u);
+    size_t n_out = 0u;
+    for (size_t i = 0; i < n_rank && n_out < max_out; i++) {
+        const RosieSceneNode *nd = &sc->nodes[ranked[i]];
+        float cx = (float)nd->rect.x + (float)nd->rect.w * 0.5f;
+        float cy = (float)nd->rect.y + (float)nd->rect.h * 0.5f;
+        bool dup = false;
+        for (size_t k = 0; k < n_out; k++) {
+            if (hypotf(cx - xs_out[k], cy - ys_out[k]) < 160.0f) { dup = true; break; }
+        }
+        if (!dup) {
+            xs_out[n_out] = cx;
+            ys_out[n_out] = cy;
+            n_out++;
+        }
+    }
+    free(sc);
+    return n_out;
+}
+
 static RosieGroundDir parse_dir_token(const char *s) {
     if (!s) return ROSIE_DIR_NEAR;
     char lo[32];
@@ -1086,6 +1174,86 @@ bool rosie_cu_ground_parse_box(const char *raw_text, bool yx_order, int32_t img_
     return true;
 }
 
+/* DRY helper: run standard in-distribution Stage-2 `VISION2` ([Global+Cyan ROI, 1:1 Crop])
+ * around `(cx, cy)` with square FOV `z_side`. Never uses synthetic collages! */
+static bool eval_stage2_vision2(const RosieCuVisionBackend *vision, void *vision_ctx,
+                                const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                float cx, float cy, int32_t z_side,
+                                bool yx_box_order,
+                                const char *sys_s2, const char *sys_s3, const char *active_instr,
+                                RosieCuRect *zrect_out,
+                                float *px_out, float *py_out,
+                                bool *absent_out,
+                                RosieCuVisionMeta *meta_out, bool *has_meta_out,
+                                uint32_t *vision_calls_io) {
+    if (absent_out)   *absent_out   = false;
+    if (has_meta_out) *has_meta_out = false;
+    if (meta_out)     *meta_out     = (RosieCuVisionMeta){ -1.0, -1.0, -1.0, 0u };
+
+    RosieCuRect zrect = rosie_cu_ground_clamp_square(W, H, cx, cy, z_side);
+    if (zrect_out) *zrect_out = zrect;
+    int32_t zd_side = (zrect.w > 768) ? ((zrect.w > 960) ? 960 : zrect.w) : 768;
+
+    int32_t gw = 640;
+    int32_t gh = (int32_t)((int64_t)H * 640 / (W > 0 ? W : 1));
+    if (gh < 64) gh = 64;
+    if (gh > 640) { gh = 640; gw = (int32_t)((int64_t)W * 640 / (H > 0 ? H : 1)); }
+
+    uint8_t *zc = (uint8_t *)malloc((size_t)zrect.w * (size_t)zrect.h * 3u);
+    uint8_t *zd = (uint8_t *)malloc((size_t)zd_side * (size_t)zd_side * 3u);
+    bool parsed = false;
+
+    if (zc && zd &&
+        rosie_cu_rgb_crop(screen_rgb, W, H, zrect, zc) &&
+        rosie_cu_rgb_resize_bilinear(zc, zrect.w, zrect.h, zd, zd_side, zd_side)) {
+        (void)rosie_cu_rgb_contrast_lens(zd, zd_side, zd_side);
+
+        char raw2[512] = "";
+        bool ok2 = false;
+        if (vision->ask_vision_pair) {
+            uint8_t *gmap = (uint8_t *)malloc((size_t)gw * (size_t)gh * 3u);
+            if (gmap && rosie_cu_rgb_resize_bilinear(screen_rgb, W, H, gmap, gw, gh)) {
+                RosieCuRect groi = {
+                    (int32_t)((int64_t)zrect.x * gw / W),
+                    (int32_t)((int64_t)zrect.y * gh / H),
+                    (int32_t)((int64_t)zrect.w * gw / W),
+                    (int32_t)((int64_t)zrect.h * gh / H),
+                };
+                rosie_cu_rgb_draw_roi_frame(gmap, gw, gh, groi, 0u, 240u, 255u, 3);
+                char u2[1024];
+                snprintf(u2, sizeof(u2), "Locate the UI element to click INSIDE Image 2 for: %s", active_instr);
+                ok2 = vision->ask_vision_pair(vision_ctx, gmap, gw, gh, zd, zd_side, zd_side,
+                                              sys_s2, u2, 48, raw2, sizeof(raw2));
+            }
+            free(gmap);
+        }
+        if (!ok2) {
+            char u2s[1024];
+            snprintf(u2s, sizeof(u2s), "Locate the UI element to click for: %s", active_instr);
+            ok2 = vision->ask_vision(vision_ctx, zd, zd_side, zd_side, sys_s3, u2s, 48, raw2, sizeof(raw2));
+        }
+        if (vision_calls_io) (*vision_calls_io)++;
+        if (ok2) {
+            if (meta_out && has_meta_out && vision->get_last_meta &&
+                vision->get_last_meta(vision_ctx, meta_out) && meta_out->coord_tokens > 0u) {
+                *has_meta_out = true;
+            }
+            float zx1 = 0, zy1 = 0, zx2 = 0, zy2 = 0;
+            bool zabs = false;
+            if (rosie_cu_ground_parse_box(raw2, yx_box_order, zd_side, zd_side,
+                                          &zx1, &zy1, &zx2, &zy2, &zabs)) {
+                *px_out = (float)zrect.x + ((zx1 + zx2) * 0.5f) * (float)zrect.w / 1000.0f;
+                *py_out = (float)zrect.y + ((zy1 + zy2) * 0.5f) * (float)zrect.h / 1000.0f;
+                parsed = true;
+            }
+            if (absent_out) *absent_out = zabs;
+        }
+    }
+    free(zc);
+    free(zd);
+    return parsed;
+}
+
 RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision, void *vision_ctx,
                                              const uint8_t *screen_rgb, int32_t W, int32_t H,
                                              const char *instruction,
@@ -1104,8 +1272,11 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         memset(&spec, 0, sizeof(spec));
         spec.max_stage1_side     = 2560;
         spec.enable_entropy_gate = true;
-        spec.enable_foveal_kv    = true;
-        spec.enable_beam_search  = true;
+        spec.enable_cascade      = true;
+        spec.enable_ocr_propose  = true;
+        spec.enable_4k_quadrants = true;
+        spec.enable_foveal_kv    = false;
+        spec.enable_beam_search  = false;
         spec.enable_backtrack    = false;
         spec.enable_parallax     = true;
         spec.enable_prior_expand = false;
@@ -1299,25 +1470,21 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         if (need_side > z_side) z_side = need_side;
         if (z_side > min_wh) z_side = min_wh;
 
-        /* Invention #1 + #2: High-Entropy Multi-Peak KV Proposals + 2x2 Composite Tournament!
-         * Reuses Stage-1 KV (~120ms, zero 2nd image encode) to surface spatially disjoint regions
-         * when Stage-1 is uncertain, then compares all candidate regions side-by-side at 1:1! */
-        bool beam_overturned = false;
-        bool beam_ran = false;
-        float beam_px = p0x, beam_py = p0y;
-        bool want_beam = spec.enable_beam_search && attempt == 0 && !fgeom.folded &&
-                         vision->ask_vision_proposals &&
-                         (!spec.enable_entropy_gate || high_s1_entropy);
-        if (want_beam) {
+        /* Stage 1 white-box KV Multi-Peak Proposal Extraction (zero 2nd image encode, non-destructive!).
+         * Extracted while Stage-1 KV is still live whenever Stage-1 is uncertain and either the
+         * Post-Stage-2 Confidence Cascade OR legacy 2x2 beam tournament is enabled. */
+        float kv_alt_x[3] = { 0, 0, 0 };
+        float kv_alt_y[3] = { 0, 0, 0 };
+        size_t n_kv_alts = 0u;
+        bool want_props = (spec.enable_cascade || spec.enable_beam_search) && attempt == 0 && !fgeom.folded &&
+                          vision->ask_vision_proposals &&
+                          (!spec.enable_entropy_gate || high_s1_entropy);
+        if (want_props) {
             char prop_raws[8][256];
             memset(prop_raws, 0, sizeof(prop_raws));
             size_t n_props = vision->ask_vision_proposals(vision_ctx, 8u, 36, prop_raws);
-            float cand_x[4] = { p0x, 0, 0, 0 };
-            float cand_y[4] = { p0y, 0, 0, 0 };
-            size_t n_cands = 1u;
             const float nms_r = fmaxf(220.0f, (float)z_side * 0.45f);
-
-            for (size_t pi = 0; pi < n_props && n_cands < 4u; pi++) {
+            for (size_t pi = 0; pi < n_props && n_kv_alts < 3u; pi++) {
                 float px1 = 0, py1 = 0, px2 = 0, py2 = 0;
                 bool p_abs = false;
                 if (!rosie_cu_ground_parse_box(prop_raws[pi], spec.yx_box_order, sw, sh,
@@ -1326,58 +1493,65 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
                 }
                 float cx = ((px1 + px2) * 0.5f) * (float)W / 1000.0f;
                 float cy = ((py1 + py2) * 0.5f) * (float)H / 1000.0f;
-                bool disjoint = true;
-                for (size_t k = 0; k < n_cands; k++) {
-                    if (hypotf(cx - cand_x[k], cy - cand_y[k]) < nms_r) {
-                        disjoint = false;
-                        break;
-                    }
+                if (hypotf(cx - p0x, cy - p0y) < nms_r) continue;
+                bool dup = false;
+                for (size_t k = 0; k < n_kv_alts; k++) {
+                    if (hypotf(cx - kv_alt_x[k], cy - kv_alt_y[k]) < nms_r) { dup = true; break; }
                 }
-                if (disjoint) {
-                    cand_x[n_cands] = cx;
-                    cand_y[n_cands] = cy;
-                    n_cands++;
+                if (!dup) {
+                    kv_alt_x[n_kv_alts] = cx;
+                    kv_alt_y[n_kv_alts] = cy;
+                    n_kv_alts++;
                 }
             }
+        }
 
-            if (n_cands >= 2u) {
-                int32_t t_side = (int32_t)((float)z_side * 0.78f);
-                if (t_side < 420) t_side = 420;
-                if (t_side > 640) t_side = 640;
-                if (t_side > min_wh) t_side = min_wh;
+        /* Optional experimental 2x2 Composite Tournament (default OFF; opt-in via config.toml) */
+        bool beam_overturned = false;
+        bool beam_ran = false;
+        float beam_px = p0x, beam_py = p0y;
+        if (spec.enable_beam_search && n_kv_alts >= 1u) {
+            float cand_x[4] = { p0x, 0, 0, 0 };
+            float cand_y[4] = { p0y, 0, 0, 0 };
+            size_t n_cands = 1u;
+            for (size_t k = 0; k < n_kv_alts && n_cands < 4u; k++) {
+                cand_x[n_cands] = kv_alt_x[k];
+                cand_y[n_cands] = kv_alt_y[k];
+                n_cands++;
+            }
+            int32_t t_side = (int32_t)((float)z_side * 0.78f);
+            if (t_side < 420) t_side = 420;
+            if (t_side > 640) t_side = 640;
+            if (t_side > min_wh) t_side = min_wh;
 
-                RosieCuRect trects[4];
-                for (size_t k = 0; k < n_cands; k++) {
-                    trects[k] = rosie_cu_ground_clamp_square(W, H, cand_x[k], cand_y[k], t_side);
-                }
-                uint8_t *sheet = NULL;
-                RosieStitch2x2Geom sgeom;
-                if (rosie_cu_rgb_stitch_2x2(screen_rgb, W, H, trects, n_cands, 448, 6, &sheet, &sgeom) && sheet) {
-                    char ut[1024], rt[512] = "";
-                    snprintf(ut, sizeof(ut),
-                             "Compare panels A..%c and locate the exact UI element for: %s",
-                             (char)('A' + (int)(n_cands - 1u)), active_instr);
-                    bool okt = vision->ask_vision(vision_ctx, sheet, sgeom.out_w, sgeom.out_h,
-                                                  sys_tourn, ut, 48, rt, sizeof(rt));
-                    res.vision_calls++;
-                    free(sheet);
-                    if (okt) {
-                        float tx1 = 0, ty1 = 0, tx2 = 0, ty2 = 0;
-                        bool t_abs = false;
-                        size_t win_q = 0u;
-                        if (rosie_cu_ground_parse_box(rt, spec.yx_box_order, sgeom.out_w, sgeom.out_h,
-                                                      &tx1, &ty1, &tx2, &ty2, &t_abs) &&
-                            rosie_cu_stitch_2x2_unmap(&sgeom, (tx1 + tx2) * 0.5f, (ty1 + ty2) * 0.5f,
-                                                      &win_q, &beam_px, &beam_py)) {
-                            beam_ran = true;
-                            /* Pure geometric non-overlap guard: ONLY overturn Stage-1 when the
-                             * winning panel lies OUTSIDE Stage-1's own VISION2 crop FOV!
-                             * Prevents overwriting crisp Stage-2 hits with overlapping neighbor tiles. */
-                            if (win_q > 0u && hypotf(beam_px - p0x, beam_py - p0y) >= (float)z_side * 0.45f) {
-                                p0x = beam_px;
-                                p0y = beam_py;
-                                beam_overturned = true;
-                            }
+            RosieCuRect trects[4];
+            for (size_t k = 0; k < n_cands; k++) {
+                trects[k] = rosie_cu_ground_clamp_square(W, H, cand_x[k], cand_y[k], t_side);
+            }
+            uint8_t *sheet = NULL;
+            RosieStitch2x2Geom sgeom;
+            if (rosie_cu_rgb_stitch_2x2(screen_rgb, W, H, trects, n_cands, 448, 6, &sheet, &sgeom) && sheet) {
+                char ut[1024], rt[512] = "";
+                snprintf(ut, sizeof(ut),
+                         "Compare panels A..%c and locate the exact UI element for: %s",
+                         (char)('A' + (int)(n_cands - 1u)), active_instr);
+                bool okt = vision->ask_vision(vision_ctx, sheet, sgeom.out_w, sgeom.out_h,
+                                              sys_tourn, ut, 48, rt, sizeof(rt));
+                res.vision_calls++;
+                free(sheet);
+                if (okt) {
+                    float tx1 = 0, ty1 = 0, tx2 = 0, ty2 = 0;
+                    bool t_abs = false;
+                    size_t win_q = 0u;
+                    if (rosie_cu_ground_parse_box(rt, spec.yx_box_order, sgeom.out_w, sgeom.out_h,
+                                                  &tx1, &ty1, &tx2, &ty2, &t_abs) &&
+                        rosie_cu_stitch_2x2_unmap(&sgeom, (tx1 + tx2) * 0.5f, (ty1 + ty2) * 0.5f,
+                                                  &win_q, &beam_px, &beam_py)) {
+                        beam_ran = true;
+                        if (win_q > 0u && hypotf(beam_px - p0x, beam_py - p0y) >= (float)z_side * 0.45f) {
+                            p0x = beam_px;
+                            p0y = beam_py;
+                            beam_overturned = true;
                         }
                     }
                 }
@@ -1387,14 +1561,6 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         RosieCuRect zrect = rosie_cu_ground_clamp_square(W, H, p0x, p0y, z_side);
         int32_t zd_side = (zrect.w > 768) ? ((zrect.w > 960) ? 960 : zrect.w) : 768;
 
-        int32_t gw = 640;
-        int32_t gh = (int32_t)((int64_t)H * 640 / W);
-        if (gh < 64) gh = 64;
-        if (gh > 640) { gh = 640; gw = (int32_t)((int64_t)W * 640 / H); }
-
-        uint8_t *zc = (uint8_t *)malloc((size_t)zrect.w * (size_t)zrect.h * 3u);
-        uint8_t *zd = (uint8_t *)malloc((size_t)zd_side * (size_t)zd_side * 3u);
-
         float p1x = p0x, p1y = p0y;
         bool has_p1 = false;
         bool z_absent = false;
@@ -1402,22 +1568,19 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         RosieCuVisionMeta s2_meta = { -1.0, -1.0, -1.0, 0u };
         bool has_s2_meta = false;
 
-        if (zc && zd &&
-            rosie_cu_rgb_crop(screen_rgb, W, H, zrect, zc) &&
-            rosie_cu_rgb_resize_bilinear(zc, zrect.w, zrect.h, zd, zd_side, zd_side)) {
-            (void)rosie_cu_rgb_contrast_lens(zd, zd_side, zd_side);
-
-            char raw2[512] = "";
-            bool ok2 = false;
-
-            /* Invention #3: Persistent Global KV + Foveal Re-Injection (4x sharper global KV, 0 re-encode!)
-             * Used when Stage-1 KV is live (i.e. 2x2 tournament didn't overwrite KV). */
-            if (spec.enable_foveal_kv && !beam_ran && !fgeom.folded && vision->ask_vision_continue) {
+        /* Stage 2A: Optional persistent global KV + foveal crop continuation (opt-in via config.toml) */
+        if (spec.enable_foveal_kv && !beam_ran && !fgeom.folded && vision->ask_vision_continue) {
+            uint8_t *zc = (uint8_t *)malloc((size_t)zrect.w * (size_t)zrect.h * 3u);
+            uint8_t *zd = (uint8_t *)malloc((size_t)zd_side * (size_t)zd_side * 3u);
+            if (zc && zd &&
+                rosie_cu_rgb_crop(screen_rgb, W, H, zrect, zc) &&
+                rosie_cu_rgb_resize_bilinear(zc, zrect.w, zrect.h, zd, zd_side, zd_side)) {
+                (void)rosie_cu_rgb_contrast_lens(zd, zd_side, zd_side);
                 int rx1 = (int)((int64_t)zrect.x * 1000 / W);
                 int ry1 = (int)((int64_t)zrect.y * 1000 / H);
                 int rx2 = (int)((int64_t)(zrect.x + zrect.w) * 1000 / W);
                 int ry2 = (int)((int64_t)(zrect.y + zrect.h) * 1000 / H);
-                char u_cont[1280];
+                char u_cont[1280], raw2[512] = "";
                 if (spec.enable_backtrack) {
                     snprintf(u_cont, sizeof(u_cont),
                              "Here is a crisp 1:1 zoomed view of region [%d, %d, %d, %d] from the screenshot above.\n"
@@ -1432,52 +1595,183 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
                              "Reply ONLY with {\"box_2d\": %s} in 0-1000 coordinates of THIS zoomed crop.",
                              rx1, ry1, rx2, ry2, active_instr, coord_fmt);
                 }
-                ok2 = vision->ask_vision_continue(vision_ctx, zd, zd_side, zd_side, u_cont, 48, raw2, sizeof(raw2));
-                /* Guard against autoregressive Turn-1 echo (identical box string repeated verbatim):
-                 * fall back seamlessly to stateless VISION2 if the model copied its Turn-1 answer! */
-                if (ok2 && strcmp(raw2, raw1) == 0) {
-                    ok2 = false;
+                bool okc = vision->ask_vision_continue(vision_ctx, zd, zd_side, zd_side, u_cont, 48, raw2, sizeof(raw2));
+                if (okc && strcmp(raw2, raw1) != 0) {
+                    res.vision_calls++;
+                    used_foveal_kv = true;
+                    has_s2_meta = (vision->get_last_meta && vision->get_last_meta(vision_ctx, &s2_meta) &&
+                                   s2_meta.coord_tokens > 0u);
+                    float zx1 = 0, zy1 = 0, zx2 = 0, zy2 = 0;
+                    if (rosie_cu_ground_parse_box(raw2, spec.yx_box_order, zd_side, zd_side,
+                                                  &zx1, &zy1, &zx2, &zy2, &z_absent)) {
+                        p1x = (float)zrect.x + ((zx1 + zx2) * 0.5f) * (float)zrect.w / 1000.0f;
+                        p1y = (float)zrect.y + ((zy1 + zy2) * 0.5f) * (float)zrect.h / 1000.0f;
+                        has_p1 = true;
+                    }
                 }
-                if (ok2) used_foveal_kv = true;
+            }
+            free(zc); free(zd);
+        }
+
+        /* Stage 2B: Default Rock-Solid In-Distribution Native VISION2 ([Global + Cyan ROI, 1:1 Crop]) */
+        if (!used_foveal_kv) {
+            has_p1 = eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H, p0x, p0y, z_side,
+                                         spec.yx_box_order, sys_s2, sys_s3, active_instr,
+                                         &zrect, &p1x, &p1y, &z_absent, &s2_meta, &has_s2_meta,
+                                         &res.vision_calls);
+        }
+
+        /* ============================================================================
+         * Milestone 23: Zero-Regression Post-Stage-2 Confidence Cascade!
+         * ONLY fires when Stage-2 on P0 is genuinely uncertain/absent -> mathematically
+         * ~0% regression on confident passing hits! Uses ONLY native in-distribution
+         * VISION2 (zero synthetic collages!) across KV proposals, lazy 4K OCR proposals,
+         * and (when severely lost on >=3200px) 1:1 native 4K/5K overlapping quadrants.
+         * ============================================================================ */
+        int cascade_win_src = 0; /* 0=none, 1=KV proposal, 2=native OCR, 3=4K 1:1 quadrant */
+        bool s2_uncertain = (!has_p1 || z_absent ||
+                             (has_s2_meta && (s2_meta.coord_max_entropy > 0.72 || s2_meta.coord_min_margin < 0.35)));
+        if (spec.enable_cascade && s2_uncertain && attempt == 0 && !fgeom.folded) {
+            float c_x[4] = { 0 };
+            float c_y[4] = { 0 };
+            int   c_src[4] = { 0 };
+            size_t nc = 0u;
+            const float min_sep = fmaxf(220.0f, (float)z_side * 0.45f);
+
+            /* 1) Lazy native-res OCR spatial candidates (0 MB VRAM): ONLY invoke when Stage-1
+             * actually downscaled the screenshot (`s1_scale < 0.99f`, e.g. 4K/5K displays where
+             * tiny 10px labels blur below Nyquist). On native 1:1 1080p frames the VLM already
+             * reads every pixel natively, so single-word OCR distractors are skipped cleanly! */
+            if (spec.enable_ocr_propose && s1_scale < 0.99f && vision->propose_text_candidates) {
+                float ox[3] = { 0 }, oy[3] = { 0 };
+                size_t no = vision->propose_text_candidates(vision_ctx, screen_rgb, W, H, instruction, ox, oy, 2u);
+                for (size_t i = 0; i < no && nc < 3u; i++) {
+                    if (hypotf(ox[i] - p0x, oy[i] - p0y) < min_sep) continue;
+                    bool dup = false;
+                    for (size_t k = 0; k < nc; k++) {
+                        if (hypotf(ox[i] - c_x[k], oy[i] - c_y[k]) < min_sep) { dup = true; break; }
+                    }
+                    if (!dup) { c_x[nc] = ox[i]; c_y[nc] = oy[i]; c_src[nc] = 2; nc++; }
+                }
+            }
+            /* 2) Distant Stage-1 KV logit-branched proposals (already extracted in <400ms!) */
+            for (size_t i = 0; i < n_kv_alts && nc < 3u; i++) {
+                if (hypotf(kv_alt_x[i] - p0x, kv_alt_y[i] - p0y) < min_sep) continue;
+                bool dup = false;
+                for (size_t k = 0; k < nc; k++) {
+                    if (hypotf(kv_alt_x[i] - c_x[k], kv_alt_y[i] - c_y[k]) < min_sep) { dup = true; break; }
+                }
+                if (!dup) { c_x[nc] = kv_alt_x[i]; c_y[nc] = kv_alt_y[i]; c_src[nc] = 1; nc++; }
             }
 
-            if (!ok2 && vision->ask_vision_pair) {
-                uint8_t *gmap = (uint8_t *)malloc((size_t)gw * (size_t)gh * 3u);
-                if (gmap && rosie_cu_rgb_resize_bilinear(screen_rgb, W, H, gmap, gw, gh)) {
-                    RosieCuRect groi = {
-                        (int32_t)((int64_t)zrect.x * gw / W),
-                        (int32_t)((int64_t)zrect.y * gh / H),
-                        (int32_t)((int64_t)zrect.w * gw / W),
-                        (int32_t)((int64_t)zrect.h * gh / H),
-                    };
-                    rosie_cu_rgb_draw_roi_frame(gmap, gw, gh, groi, 0u, 240u, 255u, 3);
-                    char u2[1024];
-                    snprintf(u2, sizeof(u2), "Locate the UI element to click INSIDE Image 2 for: %s", active_instr);
-                    ok2 = vision->ask_vision_pair(vision_ctx, gmap, gw, gh, zd, zd_side, zd_side,
-                                                  sys_s2, u2, 48, raw2, sizeof(raw2));
+            /* Evaluate up to 2 distant candidates via native VISION2; accept ONLY on decisive confidence win! */
+            size_t eval_limit = (nc > 2u) ? 2u : nc;
+            for (size_t ci = 0; ci < eval_limit; ci++) {
+                RosieCuRect arect;
+                float ax = 0.0f, ay = 0.0f;
+                bool a_abs = false, has_ameta = false;
+                RosieCuVisionMeta ameta = { -1.0, -1.0, -1.0, 0u };
+                bool a_ok = eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H, c_x[ci], c_y[ci], z_side,
+                                                spec.yx_box_order, sys_s2, sys_s3, active_instr,
+                                                &arect, &ax, &ay, &a_abs, &ameta, &has_ameta,
+                                                &res.vision_calls);
+                if (!a_ok || a_abs) continue;
+
+                bool decisive_win = false;
+                if (!has_p1 || z_absent) {
+                    decisive_win = true;
+                } else if (has_ameta && has_s2_meta) {
+                    decisive_win = (ameta.coord_max_entropy + 0.18 < s2_meta.coord_max_entropy &&
+                                    ameta.coord_min_margin > s2_meta.coord_min_margin + 0.15);
                 }
-                free(gmap);
-            }
-            if (!ok2) {
-                char u2s[1024];
-                snprintf(u2s, sizeof(u2s), "Locate the UI element to click for: %s", active_instr);
-                ok2 = vision->ask_vision(vision_ctx, zd, zd_side, zd_side,
-                                         sys_s3, u2s, 48, raw2, sizeof(raw2));
-            }
-            res.vision_calls++;
-            if (ok2) {
-                has_s2_meta = (vision->get_last_meta && vision->get_last_meta(vision_ctx, &s2_meta) &&
-                               s2_meta.coord_tokens > 0u);
-                float zx1 = 0, zy1 = 0, zx2 = 0, zy2 = 0;
-                if (rosie_cu_ground_parse_box(raw2, spec.yx_box_order, zd_side, zd_side,
-                                              &zx1, &zy1, &zx2, &zy2, &z_absent)) {
-                    p1x = (float)zrect.x + ((zx1 + zx2) * 0.5f) * (float)zrect.w / 1000.0f;
-                    p1y = (float)zrect.y + ((zy1 + zy2) * 0.5f) * (float)zrect.h / 1000.0f;
+                if (decisive_win) {
+                    p0x = c_x[ci]; p0y = c_y[ci];
+                    p1x = ax; p1y = ay;
+                    zrect = arect;
                     has_p1 = true;
+                    z_absent = false;
+                    s2_meta = ameta;
+                    has_s2_meta = has_ameta;
+                    cascade_win_src = c_src[ci];
+                    if (has_s2_meta && s2_meta.coord_max_entropy < 0.35 && s2_meta.coord_min_margin > 0.65) {
+                        break; /* locked in with crisp certainty! */
+                    }
+                }
+            }
+
+            /* 3) 4K/5K Native 1:1 Overlapping Quadrant Pyramid: ONLY when max_wh >= 3200 AND STILL severely lost! */
+            bool still_lost = (!has_p1 || z_absent ||
+                               (has_s2_meta && s2_meta.coord_max_entropy > 0.95 && s2_meta.coord_min_margin < 0.25));
+            if (spec.enable_4k_quadrants && still_lost && max_wh >= 3200) {
+                int32_t qw = (W * 55) / 100;
+                int32_t qh = (H * 55) / 100;
+                if (qw > W) qw = W;
+                if (qh > H) qh = H;
+                RosieCuRect qtiles[4] = {
+                    { 0,      0,      qw, qh },
+                    { W - qw, 0,      qw, qh },
+                    { 0,      H - qh, qw, qh },
+                    { W - qw, H - qh, qw, qh },
+                };
+                int p0_quad = (p0x >= (float)W * 0.5f ? 1 : 0) + (p0y >= (float)H * 0.5f ? 2 : 0);
+                int probed = 0;
+                for (int qi = 0; qi < 4 && probed < 2; qi++) {
+                    if (qi == p0_quad) continue;
+                    probed++;
+                    RosieCuRect qr = qtiles[qi];
+                    int32_t qmax = (qr.w > qr.h) ? qr.w : qr.h;
+                    float qsc = (qmax > 2048) ? (2048.0f / (float)qmax) : 1.0f;
+                    int32_t dw = (int32_t)((float)qr.w * qsc + 0.5f);
+                    int32_t dh = (int32_t)((float)qr.h * qsc + 0.5f);
+                    uint8_t *qc = (uint8_t *)malloc((size_t)qr.w * (size_t)qr.h * 3u);
+                    uint8_t *qd = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
+                    bool qhit = false;
+                    float qpx = 0.0f, qpy = 0.0f;
+                    RosieCuVisionMeta qmeta = { -1.0, -1.0, -1.0, 0u };
+                    bool has_qmeta = false;
+                    if (qc && qd && rosie_cu_rgb_crop(screen_rgb, W, H, qr, qc) &&
+                        rosie_cu_rgb_resize_bilinear(qc, qr.w, qr.h, qd, dw, dh)) {
+                        char rawq[512] = "";
+                        if (vision->ask_vision(vision_ctx, qd, dw, dh, sys_s1, usr1, 48, rawq, sizeof(rawq))) {
+                            res.vision_calls++;
+                            has_qmeta = (vision->get_last_meta && vision->get_last_meta(vision_ctx, &qmeta) &&
+                                         qmeta.coord_tokens > 0u);
+                            float qx1 = 0, qy1 = 0, qx2 = 0, qy2 = 0;
+                            bool qabs = false;
+                            if (rosie_cu_ground_parse_box(rawq, spec.yx_box_order, dw, dh,
+                                                          &qx1, &qy1, &qx2, &qy2, &qabs) && !qabs) {
+                                qpx = (float)qr.x + ((qx1 + qx2) * 0.5f) * (float)qr.w / 1000.0f;
+                                qpy = (float)qr.y + ((qy1 + qy2) * 0.5f) * (float)qr.h / 1000.0f;
+                                qhit = true;
+                            }
+                        }
+                    }
+                    free(qc); free(qd);
+                    if (qhit && has_qmeta && qmeta.coord_max_entropy < 0.45 && qmeta.coord_min_margin > 0.55) {
+                        RosieCuRect arect;
+                        float ax = qpx, ay = qpy;
+                        bool a_abs = false, has_ameta = false;
+                        RosieCuVisionMeta ameta = { -1.0, -1.0, -1.0, 0u };
+                        bool a_ok = eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H, qpx, qpy, z_side,
+                                                        spec.yx_box_order, sys_s2, sys_s3, active_instr,
+                                                        &arect, &ax, &ay, &a_abs, &ameta, &has_ameta,
+                                                        &res.vision_calls);
+                        if (a_ok && !a_abs && (!has_ameta || (ameta.coord_max_entropy < s2_meta.coord_max_entropy - 0.15 &&
+                                                              ameta.coord_min_margin > s2_meta.coord_min_margin + 0.12))) {
+                            p0x = qpx; p0y = qpy;
+                            p1x = ax;  p1y = ay;
+                            zrect = arect;
+                            has_p1 = true;
+                            z_absent = false;
+                            s2_meta = ameta;
+                            has_s2_meta = has_ameta;
+                            cascade_win_src = 3;
+                            break;
+                        }
+                    }
                 }
             }
         }
-        free(zc); free(zd);
 
         /* Exclusion-Mask Backtracking: Stage-2 confirmed target is NOT in this zoomed region! */
         if (z_absent && spec.enable_backtrack && attempt == 0 && !fgeom.folded) {
@@ -1542,10 +1836,22 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
             fx = p0x; fy = p0y;
         }
 
-        res.ok = true;
-        res.px = fx;
-        res.py = fy;
+        res.ok             = true;
+        res.px             = fx;
+        res.py             = fy;
+        res.low_confidence = high_s2_entropy || (has_s1_meta && high_s1_entropy && !has_s2_meta);
+        res.n_alts         = 0u;
+        for (size_t k = 0; k < n_kv_alts && res.n_alts < 3u; k++) {
+            if (hypotf(kv_alt_x[k] - fx, kv_alt_y[k] - fy) >= 48.0f) {
+                res.alt_px[res.n_alts] = kv_alt_x[k];
+                res.alt_py[res.n_alts] = kv_alt_y[k];
+                res.n_alts++;
+            }
+        }
         if (attempt > 0)                      res.mode = ROSIE_GROUND_MODE_BACKTRACKED;
+        else if (cascade_win_src == 1)        res.mode = ROSIE_GROUND_MODE_CASCADE_KV;
+        else if (cascade_win_src == 2)        res.mode = ROSIE_GROUND_MODE_CASCADE_OCR;
+        else if (cascade_win_src == 3)        res.mode = ROSIE_GROUND_MODE_QUADRANT_1X1;
         else if (beam_overturned)             res.mode = ROSIE_GROUND_MODE_BEAM_2X2;
         else if (has_p2)                      res.mode = ROSIE_GROUND_MODE_PARALLAX;
         else if (used_foveal_kv && very_conf_s1 && very_conf_s2)
@@ -1574,6 +1880,9 @@ const char *rosie_cu_ground_mode_name(RosieGroundMode mode) {
         case ROSIE_GROUND_MODE_FOVEAL_KV:      return "v7-foveal-kv";
         case ROSIE_GROUND_MODE_BEAM_2X2:       return "v7-beam-2x2";
         case ROSIE_GROUND_MODE_ENTROPY_FAST:   return "v7-ent-fast";
+        case ROSIE_GROUND_MODE_CASCADE_KV:     return "v8-cascade-kv";
+        case ROSIE_GROUND_MODE_CASCADE_OCR:    return "v8-cascade-ocr";
+        case ROSIE_GROUND_MODE_QUADRANT_1X1:   return "v8-quad-1x1";
         default:                               return "fail";
     }
 }

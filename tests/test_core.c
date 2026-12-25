@@ -6333,6 +6333,174 @@ static bool test_core_m22_portable_multiscale_grounder_and_backtrack(void) {
     return true;
 }
 
+typedef struct {
+    int               s2_calls;
+    int               ocr_prop_calls;
+    int               quad_calls;
+    int               scenario; /* 0=confident P0, 1=KV cascade win, 2=OCR cascade win, 3=4K quadrant win */
+    RosieCuVisionMeta cur_meta;
+} M23CascadeMock;
+
+static bool m23_ask1(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                     const char *sys_p, const char *usr_p, int max_tok,
+                     char *out, size_t cap) {
+    (void)rgb; (void)sys_p; (void)usr_p; (void)max_tok;
+    M23CascadeMock *m = (M23CascadeMock *)ctx;
+    if (w == 2048 || (w <= 2048 && h <= 1200 && w != 2560)) {
+        /* 4K 1:1 overlapping quadrant scout! */
+        m->quad_calls++;
+        if (m->scenario == 3 && m->quad_calls == 1) {
+            m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.12, 0.90, 2u };
+            rosie_strlcpy(out, "{\"box_2d\": [500, 500, 520, 520]}", cap);
+            return true;
+        }
+        m->cur_meta = (RosieCuVisionMeta){ 1.20, 1.40, 0.05, 2u };
+        rosie_strlcpy(out, "{\"box_2d\": [100, 100, 120, 120]}", cap);
+        return true;
+    }
+    if (m->scenario == 0) {
+        m->cur_meta = (RosieCuVisionMeta){ 0.80, 0.90, 0.25, 2u }; /* uncertain S1, but S2 will be confident! */
+    } else {
+        m->cur_meta = (RosieCuVisionMeta){ 1.10, 1.35, 0.08, 2u };
+    }
+    rosie_strlcpy(out, "{\"box_2d\": [100, 100, 120, 120]}", cap);
+    return true;
+}
+
+static bool m23_ask2(void *ctx, const uint8_t *rgb1, int32_t w1, int32_t h1,
+                     const uint8_t *rgb2, int32_t w2, int32_t h2,
+                     const char *sys_p, const char *usr_p, int max_tok,
+                     char *out, size_t cap) {
+    (void)rgb1; (void)w1; (void)h1; (void)rgb2; (void)w2; (void)h2; (void)sys_p; (void)usr_p; (void)max_tok;
+    M23CascadeMock *m = (M23CascadeMock *)ctx;
+    int call = ++m->s2_calls;
+    if (m->scenario == 0) {
+        /* P0 is crystal-clear confident -> cascade MUST NOT fire! */
+        m->cur_meta = (RosieCuVisionMeta){ 0.06, 0.10, 0.92, 2u };
+        rosie_strlcpy(out, "{\"box_2d\": [490, 490, 510, 510]}", cap);
+        return true;
+    }
+    if (call == 1) {
+        /* P0 is genuinely lost/uncertain in 1:1 zoom */
+        m->cur_meta = (RosieCuVisionMeta){ 1.15, 1.40, 0.05, 2u };
+        rosie_strlcpy(out, "{\"box_2d\": [490, 490, 510, 510]}", cap);
+        return true;
+    }
+    /* Candidate P_alt / P_ocr / P_quad snaps sharply! */
+    m->cur_meta = (RosieCuVisionMeta){ 0.09, 0.14, 0.88, 2u };
+    rosie_strlcpy(out, "{\"box_2d\": [490, 490, 510, 510]}", cap);
+    return true;
+}
+
+static size_t m23_propose_kv(void *ctx, size_t max_p, int max_tok, char (*out_bufs)[256]) {
+    (void)max_tok;
+    M23CascadeMock *m = (M23CascadeMock *)ctx;
+    if (m->scenario == 3 || max_p < 1u) return 0u;
+    rosie_strlcpy(out_bufs[0], "{\"box_2d\": [800, 700, 820, 720]}", 256u);
+    return 1u;
+}
+
+static size_t m23_propose_ocr(void *ctx, const uint8_t *rgb, int32_t W, int32_t H,
+                              const char *instr, float *xs, float *ys, size_t max_out) {
+    (void)rgb; (void)W; (void)H; (void)instr;
+    M23CascadeMock *m = (M23CascadeMock *)ctx;
+    m->ocr_prop_calls++;
+    if (m->scenario == 2 && max_out >= 1u) {
+        xs[0] = 3100.0f;
+        ys[0] = 1600.0f;
+        return 1u;
+    }
+    return 0u;
+}
+
+static bool m23_get_meta(void *ctx, RosieCuVisionMeta *meta_out) {
+    M23CascadeMock *m = (M23CascadeMock *)ctx;
+    if (m->cur_meta.coord_tokens == 0u) return false;
+    *meta_out = m->cur_meta;
+    return true;
+}
+
+static bool test_core_m23_zero_regression_cascade_ocr_quadrants_and_hover(void) {
+    /* 1. Optional [agent] Milestone 23 config round-trip */
+    char tmp_cfg[256];
+    snprintf(tmp_cfg, sizeof(tmp_cfg), "/tmp/rosie_test_m23_cfg_%lld.toml", (long long)rosie_time_monotonic_us());
+    remove(tmp_cfg);
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_cascade", "false"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_ocr_propose", "false"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_4k_quadrants", "false"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_hover_verify", "false"));
+    RosieConfig cfg = {0};
+    rosie_config_load(&cfg, tmp_cfg, NULL, NULL);
+    ASSERT_TRUE(!cfg.agent_vision_cascade);
+    ASSERT_TRUE(!cfg.agent_vision_ocr_propose);
+    ASSERT_TRUE(!cfg.agent_vision_4k_quadrants);
+    ASSERT_TRUE(!cfg.agent_vision_hover_verify);
+    rosie_config_clear(&cfg);
+    remove(tmp_cfg);
+
+    /* 2. Language-agnostic live hover tooltip lexical scorer */
+    ASSERT_TRUE(rosie_cu_ground_score_tooltip("Activate orthographic projection", "Orthographic Projection") > 0.95f);
+    ASSERT_TRUE(rosie_cu_ground_score_tooltip("click extrude boss base", "Extrude Boss/Base") > 0.95f);
+    ASSERT_TRUE(rosie_cu_ground_score_tooltip("save project file", "Delete Layer") < 0.05f);
+
+    const int32_t W = 3840, H = 2160;
+    uint8_t *img4k = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    ASSERT_TRUE(img4k != NULL);
+
+    const RosieCuVisionBackend vbe = {
+        .name                    = "mock-m23",
+        .ask_vision              = m23_ask1,
+        .ask_vision_pair         = m23_ask2,
+        .ask_vision_proposals    = m23_propose_kv,
+        .get_last_meta           = m23_get_meta,
+        .propose_text_candidates = m23_propose_ocr,
+    };
+    RosieCuGroundSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.max_stage1_side     = 2560;
+    spec.enable_entropy_gate = true;
+    spec.enable_cascade      = true;
+    spec.enable_ocr_propose  = true;
+    spec.enable_4k_quadrants = true;
+    spec.enable_parallax     = false;
+
+    /* 3. Zero-Regression Guarantee: confident Stage-2 on P0 NEVER triggers cascade or lazy OCR! */
+    M23CascadeMock mk;
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 0;
+    RosieGroundResult r0 = rosie_cu_ground_multiscale(&vbe, &mk, img4k, W, H, "Open Settings", &spec);
+    ASSERT_TRUE(r0.ok && !r0.low_confidence);
+    ASSERT_EQ_INT(mk.s2_calls, 1);
+    ASSERT_EQ_INT(mk.ocr_prop_calls, 0);
+    ASSERT_EQ_INT(mk.quad_calls, 0);
+    ASSERT_TRUE(r0.n_alts >= 1u); /* still exports runner-up candidate for live hover verify */
+
+    /* 4. KV Cascade Recovery when Stage-2 on P0 is uncertain and distant P_alt snaps sharply! */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 1;
+    RosieGroundResult r1 = rosie_cu_ground_multiscale(&vbe, &mk, img4k, W, H, "Extrude tool", &spec);
+    ASSERT_TRUE(r1.ok && r1.mode == ROSIE_GROUND_MODE_CASCADE_KV);
+    ASSERT_TRUE(fabsf(r1.px - 3110.0f) < 60.0f && fabsf(r1.py - 1533.0f) < 60.0f);
+
+    /* 5. Lazy Native-4K OCR Spatial Candidate Recovery! */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 2;
+    RosieGroundResult r2 = rosie_cu_ground_multiscale(&vbe, &mk, img4k, W, H, "Click Highlights", &spec);
+    ASSERT_TRUE(r2.ok && r2.mode == ROSIE_GROUND_MODE_CASCADE_OCR);
+    ASSERT_EQ_INT(mk.ocr_prop_calls, 1);
+    ASSERT_TRUE(fabsf(r2.px - 3100.0f) < 60.0f && fabsf(r2.py - 1600.0f) < 60.0f);
+
+    /* 6. 4K Native 1:1 Overlapping Quadrant Pyramid when P0 is severely lost! */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 3;
+    RosieGroundResult r3 = rosie_cu_ground_multiscale(&vbe, &mk, img4k, W, H, "Tiny CAD icon", &spec);
+    ASSERT_TRUE(r3.ok && r3.mode == ROSIE_GROUND_MODE_QUADRANT_1X1);
+    ASSERT_TRUE(mk.quad_calls >= 1);
+
+    free(img4k);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -6375,6 +6543,7 @@ int main(void) {
     run_case("m20: Multi-Bridge Registry, PTY+OSC133, MCP, CDP & A11y", test_core_m20_universal_multi_bridge_pty_mcp_cdp_a11y);
     run_case("m21: Native Visual Guide, Human Yield & 5FPS Stream",    test_core_m21_native_guide_yield_and_5fps_stream);
     run_case("m22: Portable Multiscale Grounder, 2560px & Backtrack",  test_core_m22_portable_multiscale_grounder_and_backtrack);
+    run_case("m23: Zero-Regression Cascade, Lazy OCR, 4K Quad & Hover",test_core_m23_zero_regression_cascade_ocr_quadrants_and_hover);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

@@ -667,6 +667,24 @@ static void mask_rgb_rect_dark(uint8_t *rgb, int32_t W, int32_t H, RosieCuRect r
     }
 }
 
+static size_t lx_propose_text_candidates(void *ctx,
+                                         const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                         const char *instruction,
+                                         float *xs_out, float *ys_out, size_t max_out) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la) return 0u;
+    pthread_mutex_lock(&la->cfg_mu);
+    bool use_ocr = la->cfg.agent_ocr_enabled;
+    pthread_mutex_unlock(&la->cfg_mu);
+    if (!use_ocr) return 0u;
+    ensure_ocr_init(la);
+    if (!la->ocr || !la->ocr_be) return 0u;
+    return rosie_cu_ocr_propose_candidates(la->ocr_be, la->ocr, screen_rgb, W, H, instruction, xs_out, ys_out, max_out);
+}
+
+static bool lx_hover_probe(void *ctx, const char *app_id, int32_t x, int32_t y,
+                           RosieHoverProbeResult *res_out);
+
 static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !visual_query || !*visual_query || !x_out || !y_out) return false;
@@ -752,14 +770,52 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         }
     }
 
-    /* Path B (Pure-Visual / Dark-Mode / Icon Specialist): On-demand UI-Venus-1.5-8B Tool-Cortex v5.3
-     * (auto-unloaded back to 0 MB VRAM the instant the mission ends!). */
+    /* Path B (Pure-Visual / Dark-Mode / Icon Specialist): On-demand VLM specialist with
+     * Post-Stage-2 Confidence Cascade + Live Hover-Tooltip Self-Verification for uncertain icons! */
     if (has_spec) {
         char smode[32] = "";
-        if (rosie_vision_specialist_ground(la->specialist, vis_rgb, la->last_w, la->last_h,
-                                           visual_query, x_out, y_out, smode, sizeof(smode))) {
-            fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [specialist %dx%d] -> ok=1 pos=(%d,%d) mode=%s\n",
-                    visual_query, la->last_w, la->last_h, *x_out, *y_out, smode);
+        RosieGroundResult sres;
+        if (rosie_vision_specialist_ground_ex(la->specialist, vis_rgb, la->last_w, la->last_h,
+                                              visual_query, x_out, y_out, smode, sizeof(smode), &sres)) {
+            pthread_mutex_lock(&la->cfg_mu);
+            bool hover_verify = la->cfg.agent_vision_hover_verify && la->cfg.agent_ocr_enabled;
+            pthread_mutex_unlock(&la->cfg_mu);
+
+            /* Milestone 23: Live-OS Hover-Tooltip Self-Verification for uncertain unlabeled icons!
+             * Uses native OS tooltips + RosieIconAtlas (0 ms on cached icons) to disambiguate look-alike
+             * CAD/IDE/DAW glyphs before committing a blind click — 100% app & model agnostic! */
+            if (hover_verify && sres.low_confidence && sres.n_alts > 0u) {
+                const char *app_id = la->last_scene.app_id[0] ? la->last_scene.app_id : "desktop";
+                RosieHoverProbeResult h0 = {0};
+                float best_sc = 0.0f;
+                int32_t best_x = *x_out, best_y = *y_out;
+                if (lx_hover_probe(la, app_id, *x_out, *y_out, &h0) && h0.found && h0.tooltip[0]) {
+                    best_sc = rosie_cu_ground_score_tooltip(visual_query, h0.tooltip);
+                }
+                if (best_sc < 0.45f) {
+                    size_t try_n = (sres.n_alts > 2u) ? 2u : sres.n_alts;
+                    for (size_t k = 0; k < try_n; k++) {
+                        int32_t ax = (int32_t)(sres.alt_px[k] + 0.5f);
+                        int32_t ay = (int32_t)(sres.alt_py[k] + 0.5f);
+                        RosieHoverProbeResult hk = {0};
+                        if (lx_hover_probe(la, app_id, ax, ay, &hk) && hk.found && hk.tooltip[0]) {
+                            float sc = rosie_cu_ground_score_tooltip(visual_query, hk.tooltip);
+                            if (sc >= 0.45f && sc > best_sc + 0.15f) {
+                                best_sc = sc;
+                                best_x  = ax;
+                                best_y  = ay;
+                                rosie_strlcpy(smode, "v8-hover-verified", sizeof(smode));
+                            }
+                        }
+                    }
+                    *x_out = best_x;
+                    *y_out = best_y;
+                }
+            }
+
+            fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [specialist %dx%d] -> ok=1 pos=(%d,%d) mode=%s low_conf=%d alts=%zu\n",
+                    visual_query, la->last_w, la->last_h, *x_out, *y_out, smode,
+                    sres.low_confidence ? 1 : 0, sres.n_alts);
             fflush(stderr);
             free(clean_rgb);
             return true;
@@ -1842,6 +1898,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     la->specialist = rosie_vision_specialist_new();
     if (la->specialist) {
         rosie_vision_specialist_configure(la->specialist, &la->cfg);
+        rosie_vision_specialist_set_text_proposer(la->specialist, lx_propose_text_candidates, la);
         if (la->cfg.agent_vision_model) {
             rosie_vision_specialist_select(la->specialist, la->cfg.agent_vision_model);
         }

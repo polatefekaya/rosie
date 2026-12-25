@@ -839,6 +839,14 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             cfg->agent_vision_max_tokens = (mt <= 0) ? 0 : ROSIE_CLAMP(mt, 70, 8192);
         } else if (rosie_str_eq(key, "vision_entropy_gate")) {
             cfg->agent_vision_entropy_gate = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_cascade")) {
+            cfg->agent_vision_cascade = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_ocr_propose")) {
+            cfg->agent_vision_ocr_propose = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_4k_quadrants")) {
+            cfg->agent_vision_4k_quadrants = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_hover_verify")) {
+            cfg->agent_vision_hover_verify = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "vision_foveal_kv")) {
             cfg->agent_vision_foveal_kv = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "vision_beam_search")) {
@@ -1088,6 +1096,10 @@ void rosie_config_load(
         .agent_vision_max_side       = 2560,
         .agent_vision_max_tokens     = 0,
         .agent_vision_entropy_gate   = true,
+        .agent_vision_cascade        = true,
+        .agent_vision_ocr_propose    = true,
+        .agent_vision_4k_quadrants   = true,
+        .agent_vision_hover_verify   = true,
         .agent_vision_foveal_kv      = false,
         .agent_vision_beam_search    = false,
         .agent_vision_backtrack      = false,

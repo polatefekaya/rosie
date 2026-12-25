@@ -31,6 +31,9 @@ struct RosieVisionSpecialist {
     int             vision_max_side;
     int             vision_max_tokens;
     bool            enable_entropy_gate;
+    bool            enable_cascade;
+    bool            enable_ocr_propose;
+    bool            enable_4k_quadrants;
     bool            enable_foveal_kv;
     bool            enable_beam_search;
     bool            enable_backtrack;
@@ -38,6 +41,8 @@ struct RosieVisionSpecialist {
 
     RosieVisionPriorExpandFn prior_cb;
     void                    *prior_ud;
+    RosieVisionTextProposeFn text_prop_cb;
+    void                    *text_prop_ud;
     RosieCuVisionMeta        last_meta;
     bool                     has_last_meta;
 
@@ -61,17 +66,16 @@ static void update_model_meta(RosieVisionSpecialist *vs) {
     }
 }
 
-static bool find_pair(const char *dir, const char *model_f, const char *mmproj_f,
-                      char *m_out, size_t mcap, char *p_out, size_t pcap) {
-    char mp[512], pp[512];
-    snprintf(mp, sizeof(mp), "%s/%s", dir, model_f);
-    snprintf(pp, sizeof(pp), "%s/%s", dir, mmproj_f);
-    if (rosie_fs_exists(mp) && rosie_fs_exists(pp)) {
-        rosie_strlcpy(m_out, mp, mcap);
-        rosie_strlcpy(p_out, pp, pcap);
-        return true;
-    }
-    return false;
+/* Score mmproj precision universally across ANY VLM GGUF: unquantized F16/BF16 > Q8_0 > other. */
+static int mmproj_precision_rank(const char *fname) {
+    if (!fname) return 0;
+    char *low = rosie_utf8_tolower(fname);
+    if (!low) return 1;
+    int rank = 1;
+    if (strstr(low, "f16") || strstr(low, "bf16") || strstr(low, "fp16")) rank = 3;
+    else if (strstr(low, "q8_0") || strstr(low, "q8"))                    rank = 2;
+    free(low);
+    return rank;
 }
 
 static bool find_any_vlm_in_dir(const char *dir, const char *match_substr,
@@ -83,11 +87,10 @@ static bool find_any_vlm_in_dir(const char *dir, const char *match_substr,
     while ((name = g_dir_read_name(d)) != NULL) {
         if (!g_str_has_suffix(name, ".gguf") || strstr(name, "mmproj") != NULL) continue;
         if (match_substr && *match_substr && strstr(name, match_substr) == NULL) continue;
-        /* Look for matching mmproj in same directory */
+        /* Look for highest-precision matching mmproj (F16/BF16 > Q8_0 > other) in same directory */
         GDir *d2 = g_dir_open(dir, 0, NULL);
         if (!d2) continue;
         const char *n2 = NULL;
-        /* Match shared prefix token before first '.' or '-' */
         char stem[48] = "";
         size_t sl = 0u;
         while (name[sl] && name[sl] != '.' && sl + 1u < sizeof(stem)) { stem[sl] = name[sl]; sl++; }
@@ -97,16 +100,24 @@ static bool find_any_vlm_in_dir(const char *dir, const char *match_substr,
         while (stem[ssl] && stem[ssl] != '-' && ssl + 1u < sizeof(short_stem)) { short_stem[ssl] = stem[ssl]; ssl++; }
         short_stem[ssl] = '\0';
 
+        int best_rank = -1;
+        char cur_p[512] = "";
         while ((n2 = g_dir_read_name(d2)) != NULL) {
             if (!g_str_has_suffix(n2, ".gguf") || strstr(n2, "mmproj") == NULL) continue;
             if ((stem[0] && strstr(n2, stem)) || (short_stem[0] && strlen(short_stem) >= 4u && strstr(n2, short_stem))) {
-                snprintf(best_m, sizeof(best_m), "%s/%s", dir, name);
-                snprintf(best_p, sizeof(best_p), "%s/%s", dir, n2);
-                break;
+                int r = mmproj_precision_rank(n2);
+                if (r > best_rank) {
+                    best_rank = r;
+                    snprintf(cur_p, sizeof(cur_p), "%s/%s", dir, n2);
+                }
             }
         }
         g_dir_close(d2);
-        if (best_m[0]) break;
+        if (cur_p[0]) {
+            snprintf(best_m, sizeof(best_m), "%s/%s", dir, name);
+            rosie_strlcpy(best_p, cur_p, sizeof(best_p));
+            break;
+        }
     }
     g_dir_close(d);
     if (best_m[0] && best_p[0]) {
@@ -169,17 +180,16 @@ static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec)
         }
     }
 
-    /* 4) Preferred GUI-tuned order, then dynamic fallback to ANY local VLM GGUF+mmproj! */
-    static const struct { const char *m; const char *p; } k_models[] = {
-        { "UI-Venus-1.5-8B.Q4_K_M.gguf",        "UI-Venus-1.5-8B.mmproj-Q8_0.gguf" },
-        { "GUI-Owl-1.5-8B-Instruct.Q4_K_M.gguf","GUI-Owl-1.5-8B-Instruct.mmproj-Q8_0.gguf" },
-        { "Qwen3VL-8B-Instruct-Q4_K_M.gguf",    "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf" },
+    /* 4) Preferred GUI-tuned order (always prefers F16/BF16 mmproj over Q8_0!), then dynamic ANY local VLM! */
+    static const char *const k_pref_stems[] = {
+        "UI-Venus-1.5",
+        "GUI-Owl-1.5",
+        "Qwen3VL-8B",
     };
     for (size_t d = 0; d < ROSIE_ARRAY_LEN(dirs); d++) {
-        for (size_t k = 0; k < ROSIE_ARRAY_LEN(k_models); k++) {
-            if (find_pair(dirs[d], k_models[k].m, k_models[k].p,
-                          vs->model_path, sizeof(vs->model_path),
-                          vs->mmproj_path, sizeof(vs->mmproj_path))) {
+        for (size_t k = 0; k < ROSIE_ARRAY_LEN(k_pref_stems); k++) {
+            if (find_any_vlm_in_dir(dirs[d], k_pref_stems[k], vs->model_path, sizeof(vs->model_path),
+                                    vs->mmproj_path, sizeof(vs->mmproj_path))) {
                 vs->available = true;
                 update_model_meta(vs);
                 return;
@@ -469,6 +479,15 @@ static bool spec_be_expand_prior(void *ctx, const char *instruction, char *hint_
     return vs->prior_cb(vs->prior_ud, instruction, hint_out, hint_cap);
 }
 
+static size_t spec_be_propose_text(void *ctx,
+                                   const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                   const char *instruction,
+                                   float *xs_out, float *ys_out, size_t max_out) {
+    RosieVisionSpecialist *vs = (RosieVisionSpecialist *)ctx;
+    if (!vs || !vs->text_prop_cb) return 0u;
+    return vs->text_prop_cb(vs->text_prop_ud, screen_rgb, W, H, instruction, xs_out, ys_out, max_out);
+}
+
 /* ---------- Public API ---------- */
 
 RosieVisionSpecialist *rosie_vision_specialist_new(void) {
@@ -478,6 +497,9 @@ RosieVisionSpecialist *rosie_vision_specialist_new(void) {
     vs->vision_max_side     = 2560;
     vs->vision_max_tokens   = 0;
     vs->enable_entropy_gate = true;
+    vs->enable_cascade      = true;
+    vs->enable_ocr_propose  = true;
+    vs->enable_4k_quadrants = true;
     vs->enable_foveal_kv    = false;
     vs->enable_beam_search  = false;
     vs->enable_backtrack    = false;
@@ -497,6 +519,9 @@ void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieCon
     vs->vision_max_side     = (cfg->agent_vision_max_side > 0) ? cfg->agent_vision_max_side : 2560;
     vs->vision_max_tokens   = cfg->agent_vision_max_tokens;
     vs->enable_entropy_gate = cfg->agent_vision_entropy_gate;
+    vs->enable_cascade      = cfg->agent_vision_cascade;
+    vs->enable_ocr_propose  = cfg->agent_vision_ocr_propose;
+    vs->enable_4k_quadrants = cfg->agent_vision_4k_quadrants;
     vs->enable_foveal_kv    = cfg->agent_vision_foveal_kv;
     vs->enable_beam_search  = cfg->agent_vision_beam_search;
     vs->enable_backtrack    = cfg->agent_vision_backtrack;
@@ -512,6 +537,16 @@ void rosie_vision_specialist_set_prior_expander(RosieVisionSpecialist *vs,
     pthread_mutex_lock(&vs->mu);
     vs->prior_cb = cb;
     vs->prior_ud = userdata;
+    pthread_mutex_unlock(&vs->mu);
+}
+
+void rosie_vision_specialist_set_text_proposer(RosieVisionSpecialist *vs,
+                                               RosieVisionTextProposeFn cb,
+                                               void *userdata) {
+    if (!vs) return;
+    pthread_mutex_lock(&vs->mu);
+    vs->text_prop_cb = cb;
+    vs->text_prop_ud = userdata;
     pthread_mutex_unlock(&vs->mu);
 }
 
@@ -547,11 +582,13 @@ void rosie_vision_specialist_unload(RosieVisionSpecialist *vs) {
     pthread_mutex_unlock(&vs->mu);
 }
 
-bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
-                                    const uint8_t *rgb, int32_t W, int32_t H,
-                                    const char *instruction,
-                                    int32_t *x_out, int32_t *y_out,
-                                    char *mode_out, size_t mode_cap) {
+bool rosie_vision_specialist_ground_ex(RosieVisionSpecialist *vs,
+                                       const uint8_t *rgb, int32_t W, int32_t H,
+                                       const char *instruction,
+                                       int32_t *x_out, int32_t *y_out,
+                                       char *mode_out, size_t mode_cap,
+                                       RosieGroundResult *detail_out) {
+    if (detail_out) memset(detail_out, 0, sizeof(*detail_out));
     if (!vs || !rgb || W <= 0 || H <= 0 || !instruction || !*instruction || !x_out || !y_out) {
         return false;
     }
@@ -564,13 +601,14 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
     }
 
     const RosieCuVisionBackend vbe = {
-        .name                 = vs->model_name,
-        .ask_vision           = spec_be_ask1,
-        .ask_vision_pair      = spec_be_ask2,
-        .ask_vision_continue  = spec_be_ask_cont,
-        .ask_vision_proposals = spec_be_propose,
-        .get_last_meta        = spec_be_get_meta,
-        .expand_visual_prior  = vs->prior_cb ? spec_be_expand_prior : NULL,
+        .name                    = vs->model_name,
+        .ask_vision              = spec_be_ask1,
+        .ask_vision_pair         = spec_be_ask2,
+        .ask_vision_continue     = spec_be_ask_cont,
+        .ask_vision_proposals    = spec_be_propose,
+        .get_last_meta           = spec_be_get_meta,
+        .expand_visual_prior     = vs->prior_cb ? spec_be_expand_prior : NULL,
+        .propose_text_candidates = vs->text_prop_cb ? spec_be_propose_text : NULL,
     };
 
     RosieCuGroundSpec spec;
@@ -578,6 +616,9 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
     spec.yx_box_order        = vs->yx_box_order;
     spec.max_stage1_side     = (vs->vision_max_side > 0) ? vs->vision_max_side : 2560;
     spec.enable_entropy_gate = vs->enable_entropy_gate;
+    spec.enable_cascade      = vs->enable_cascade;
+    spec.enable_ocr_propose  = vs->enable_ocr_propose;
+    spec.enable_4k_quadrants = vs->enable_4k_quadrants;
     spec.enable_foveal_kv    = vs->enable_foveal_kv;
     spec.enable_beam_search  = vs->enable_beam_search;
     spec.enable_backtrack    = vs->enable_backtrack;
@@ -594,6 +635,7 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
     }
 
     RosieGroundResult gr = rosie_cu_ground_multiscale(&vbe, vs, rgb, W, H, instruction, &spec);
+    if (detail_out) *detail_out = gr;
     if (mode_out && mode_cap > 0) {
         rosie_strlcpy(mode_out, rosie_cu_ground_mode_name(gr.mode), mode_cap);
     }
@@ -606,4 +648,12 @@ bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
     *y_out = (int32_t)(gr.py + 0.5f);
     pthread_mutex_unlock(&vs->mu);
     return true;
+}
+
+bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
+                                    const uint8_t *rgb, int32_t W, int32_t H,
+                                    const char *instruction,
+                                    int32_t *x_out, int32_t *y_out,
+                                    char *mode_out, size_t mode_cap) {
+    return rosie_vision_specialist_ground_ex(vs, rgb, W, H, instruction, x_out, y_out, mode_out, mode_cap, NULL);
 }

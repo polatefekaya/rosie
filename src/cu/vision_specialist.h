@@ -15,6 +15,7 @@
 #define ROSIE_CU_VISION_SPECIALIST_H
 
 #include "core/rosie_config.h"
+#include "core/rosie_cu_ground.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -25,6 +26,12 @@ typedef struct RosieVisionSpecialist RosieVisionSpecialist;
 /* Optional generalist-to-specialist visual morphology hint callback (invoked ONLY on high entropy). */
 typedef bool (*RosieVisionPriorExpandFn)(void *userdata, const char *instruction,
                                          char *hint_out, size_t hint_cap);
+
+/* Optional lazy native-resolution OCR/A11y spatial candidate proposer (0 MB VRAM). */
+typedef size_t (*RosieVisionTextProposeFn)(void *userdata,
+                                           const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                           const char *instruction,
+                                           float *xs_out, float *ys_out, size_t max_out);
 
 RosieVisionSpecialist *rosie_vision_specialist_new(void);
 void                   rosie_vision_specialist_free(RosieVisionSpecialist *vs);
@@ -37,6 +44,11 @@ void rosie_vision_specialist_set_prior_expander(RosieVisionSpecialist *vs,
                                                 RosieVisionPriorExpandFn cb,
                                                 void *userdata);
 
+/* Attach an optional lazy native-res OCR spatial proposer (used only when Stage-2 is uncertain). */
+void rosie_vision_specialist_set_text_proposer(RosieVisionSpecialist *vs,
+                                               RosieVisionTextProposeFn cb,
+                                               void *userdata);
+
 /* True if a dedicated GUI vision specialist model + mmproj + CLI binary are available. */
 bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs);
 
@@ -46,8 +58,16 @@ void rosie_vision_specialist_select(RosieVisionSpecialist *vs, const char *model
 /* Returns basename of the currently selected vision model GGUF (or "" if unavailable). */
 const char *rosie_vision_specialist_model_name(const RosieVisionSpecialist *vs);
 
-/* Ground `instruction` on an RGB888 screenshot (`W x H`) using Tool-Cortex v5.3.
- * Returns true with exact pixel `(x_out, y_out)` on success. */
+/* Ground `instruction` on an RGB888 screenshot (`W x H`), optionally returning full
+ * `RosieGroundResult` telemetry (including `low_confidence` & runner-up candidates for live hover verify). */
+bool rosie_vision_specialist_ground_ex(RosieVisionSpecialist *vs,
+                                       const uint8_t *rgb, int32_t W, int32_t H,
+                                       const char *instruction,
+                                       int32_t *x_out, int32_t *y_out,
+                                       char *mode_out, size_t mode_cap,
+                                       RosieGroundResult *detail_out);
+
+/* Backwards-compatible wrapper around `rosie_vision_specialist_ground_ex()`. */
 bool rosie_vision_specialist_ground(RosieVisionSpecialist *vs,
                                     const uint8_t *rgb, int32_t W, int32_t H,
                                     const char *instruction,

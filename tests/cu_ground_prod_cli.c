@@ -67,12 +67,27 @@ static uint8_t *read_file_bytes(const char *path, size_t *len_out) {
     return buf;
 }
 
+typedef struct {
+    const RosieCuOcrBackend *be;
+    RosieCuOcr              *ocr;
+} CliOcrCtx;
+
+static size_t cli_propose_text_candidates(void *ctx,
+                                          const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                          const char *instruction,
+                                          float *xs_out, float *ys_out, size_t max_out) {
+    CliOcrCtx *oc = (CliOcrCtx *)ctx;
+    if (!oc || !oc->be || !oc->ocr) return 0u;
+    return rosie_cu_ocr_propose_candidates(oc->be, oc->ocr, screen_rgb, W, H, instruction, xs_out, ys_out, max_out);
+}
+
 int main(int argc, char **argv) {
     const char *mode_arg = "specialist"; /* "specialist" | "gemma4" | "hybrid" */
     const char *model_spec = "auto";
     const char *cfg_path = NULL;
     int ov_max_side = -1, ov_max_tok = -1;
-    int ov_entropy = -1, ov_foveal = -1, ov_beam = -1, ov_backtrack = -1, ov_prior = -1;
+    int ov_entropy = -1, ov_cascade = -1, ov_ocr_prop = -1, ov_quad = -1;
+    int ov_foveal = -1, ov_beam = -1, ov_backtrack = -1, ov_prior = -1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode_arg = argv[++i];
         else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_spec = argv[++i];
@@ -80,6 +95,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--max-side") == 0 && i + 1 < argc) ov_max_side = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) ov_max_tok = atoi(argv[++i]);
         else if (strcmp(argv[i], "--entropy-gate") == 0 && i + 1 < argc) ov_entropy = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--cascade") == 0 && i + 1 < argc) ov_cascade = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ocr-propose") == 0 && i + 1 < argc) ov_ocr_prop = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--quadrants") == 0 && i + 1 < argc) ov_quad = atoi(argv[++i]);
         else if (strcmp(argv[i], "--foveal-kv") == 0 && i + 1 < argc) ov_foveal = atoi(argv[++i]);
         else if (strcmp(argv[i], "--beam-search") == 0 && i + 1 < argc) ov_beam = atoi(argv[++i]);
         else if (strcmp(argv[i], "--backtrack") == 0 && i + 1 < argc) ov_backtrack = atoi(argv[++i]);
@@ -95,33 +113,42 @@ int main(int argc, char **argv) {
     if (ov_max_side >= 0)  cfg.agent_vision_max_side     = ov_max_side;
     if (ov_max_tok >= 0)   cfg.agent_vision_max_tokens   = ov_max_tok;
     if (ov_entropy >= 0)   cfg.agent_vision_entropy_gate = (ov_entropy != 0);
+    if (ov_cascade >= 0)   cfg.agent_vision_cascade      = (ov_cascade != 0);
+    if (ov_ocr_prop >= 0)  cfg.agent_vision_ocr_propose  = (ov_ocr_prop != 0);
+    if (ov_quad >= 0)      cfg.agent_vision_4k_quadrants = (ov_quad != 0);
     if (ov_foveal >= 0)    cfg.agent_vision_foveal_kv    = (ov_foveal != 0);
     if (ov_beam >= 0)      cfg.agent_vision_beam_search  = (ov_beam != 0);
     if (ov_backtrack >= 0) cfg.agent_vision_backtrack    = (ov_backtrack != 0);
     if (ov_prior >= 0)     cfg.agent_vision_prior_expand = (ov_prior != 0);
 
-    RosieVisionSpecialist *vs = NULL;
-    if (use_spec) {
-        vs = rosie_vision_specialist_new();
-        if (vs) {
-            rosie_vision_specialist_configure(vs, &cfg);
-            rosie_vision_specialist_select(vs, model_spec);
-        }
-        if (!vs || !rosie_vision_specialist_available(vs)) {
-            fprintf(stderr, "rosie-cu-ground-prod: specialist unavailable for spec='%s'\n", model_spec);
-            rosie_vision_specialist_free(vs);
-            rosie_config_clear(&cfg);
-            return 2;
-        }
-    }
-
-    const RosieCuOcrBackend *ocr_be = use_gemma ? rosie_cu_ocr_backend() : NULL;
+    bool want_ocr = use_gemma || (use_spec && cfg.agent_vision_ocr_propose);
+    const RosieCuOcrBackend *ocr_be = want_ocr ? rosie_cu_ocr_backend() : NULL;
     RosieCuOcr *ocr = NULL;
     if (ocr_be && ocr_be->create) {
         const char *home = getenv("HOME");
         char odir[512];
         snprintf(odir, sizeof(odir), "%s/.local/share/rosie/models/ocr", home ? home : "");
         ocr = ocr_be->create(odir);
+    }
+    CliOcrCtx ocr_ctx = { .be = ocr_be, .ocr = ocr };
+
+    RosieVisionSpecialist *vs = NULL;
+    if (use_spec) {
+        vs = rosie_vision_specialist_new();
+        if (vs) {
+            rosie_vision_specialist_configure(vs, &cfg);
+            if (ocr && cfg.agent_vision_ocr_propose) {
+                rosie_vision_specialist_set_text_proposer(vs, cli_propose_text_candidates, &ocr_ctx);
+            }
+            rosie_vision_specialist_select(vs, model_spec);
+        }
+        if (!vs || !rosie_vision_specialist_available(vs)) {
+            fprintf(stderr, "rosie-cu-ground-prod: specialist unavailable for spec='%s'\n", model_spec);
+            rosie_vision_specialist_free(vs);
+            if (ocr && ocr_be && ocr_be->destroy) ocr_be->destroy(ocr);
+            rosie_config_clear(&cfg);
+            return 2;
+        }
     }
 
     RosieCuVisionBackend gemma_be = {

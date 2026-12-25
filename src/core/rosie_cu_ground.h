@@ -69,7 +69,10 @@ typedef enum {
     ROSIE_GROUND_MODE_PARALLAX,
     ROSIE_GROUND_MODE_FOVEAL_KV,
     ROSIE_GROUND_MODE_BEAM_2X2,
-    ROSIE_GROUND_MODE_ENTROPY_FAST
+    ROSIE_GROUND_MODE_ENTROPY_FAST,
+    ROSIE_GROUND_MODE_CASCADE_KV,
+    ROSIE_GROUND_MODE_CASCADE_OCR,
+    ROSIE_GROUND_MODE_QUADRANT_1X1
 } RosieGroundMode;
 
 /* Model-agnostic pure-C17 configuration for `rosie_cu_ground_multiscale()`. */
@@ -78,8 +81,11 @@ typedef struct {
     int32_t max_stage1_side;    /* 0 = auto (2560px: native 1080p/2.5K, 4x pixels vs 1280px on 4K/5K) */
     bool    raw_single_pass;    /* true = Stage-1 only (for honest same-weight A/B evaluation) */
     bool    enable_entropy_gate;/* white-box coordinate logit entropy/margin gating */
+    bool    enable_cascade;     /* post-Stage-2 confidence-verified cascade (zero-regression!) */
+    bool    enable_ocr_propose; /* lazy native-res OCR spatial candidate fallback when Stage-2 uncertain */
+    bool    enable_4k_quadrants;/* 4K/5K native 1:1 quadrant pyramid on severe Stage-2 uncertainty */
     bool    enable_foveal_kv;   /* persistent Stage-1 global KV + 1:1 foveal crop continuation */
-    bool    enable_beam_search; /* high-entropy multi-peak KV proposals + 2x2 composite tournament */
+    bool    enable_beam_search; /* experimental 2x2 composite collage tournament */
     bool    enable_backtrack;   /* true = Stage-2 honest absence verification + 1x exclusion retry */
     bool    enable_parallax;    /* true = Stage-3 shifted parallax consensus on tiny/divergent hits */
     bool    enable_prior_expand;/* optional generalist visual morphology hint on high-entropy misses */
@@ -88,8 +94,12 @@ typedef struct {
 typedef struct {
     bool            ok;
     bool            target_absent;
+    bool            low_confidence; /* true when final Stage-2 entropy remains high (for live hover verify!) */
     float           px;        /* predicted click X in original screen pixel coordinates */
     float           py;        /* predicted click Y in original screen pixel coordinates */
+    float           alt_px[3]; /* spatially disjoint runner-up candidates for live hover-tooltip verify */
+    float           alt_py[3];
+    size_t          n_alts;
     RosieGroundMode mode;
     uint32_t        matched_som_id;
     uint32_t        vision_calls;
@@ -157,6 +167,13 @@ typedef struct {
     bool (*expand_visual_prior)(void *ctx,
                                 const char *instruction,
                                 char *hint_out, size_t hint_cap);
+    /* Optional lazy native-resolution OCR/A11y spatial candidate proposer (0 MB VRAM).
+     * Invoked ONLY when Stage-2 on P0 is uncertain; candidates are NEVER clicked blindly —
+     * they are fed through standard native VISION2 verification! */
+    size_t (*propose_text_candidates)(void *ctx,
+                                      const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                      const char *instruction,
+                                      float *xs_out, float *ys_out, size_t max_out);
 } RosieCuVisionBackend;
 
 bool rosie_cu_rgb_resize_bilinear(const uint8_t *src_rgb, int32_t sw, int32_t sh,
@@ -219,6 +236,18 @@ RosieCuRect rosie_cu_ground_directional_roi(int32_t W, int32_t H, float lx, floa
 /* Language-agnostic lexical SceneGraph ranker (ZERO English action keyword lists). */
 size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *instruction,
                                   uint32_t *node_indices_out, size_t max_out);
+
+/* Language-agnostic lexical overlap scorer between a user instruction and a live OS hover tooltip
+ * (returns [0.0..1.0], ZERO hardcoded English/app keyword tables). */
+float rosie_cu_ground_score_tooltip(const char *instruction, const char *tooltip_text);
+
+/* Universal, 0-VRAM native-resolution OCR spatial candidate proposer (2x2 overlapping native 1:1
+ * tiles on >=2560px frames so tiny 10px 4K labels stay crisp). Returns count of deduplicated
+ * candidate centers `(x, y)` written to `xs_out/ys_out` (<= max_out). */
+size_t rosie_cu_ocr_propose_candidates(const RosieCuOcrBackend *ocr_be, RosieCuOcr *ocr,
+                                       const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                       const char *instruction,
+                                       float *xs_out, float *ys_out, size_t max_out);
 
 bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out);
 
