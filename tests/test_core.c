@@ -5321,6 +5321,228 @@ static bool test_core_m19_hierarchical_task_queue_controls_and_resume(void) {
     return true;
 }
 
+/* ---------- Test 36 (Milestone 19.5): Fluent NL Steering, Auto-Add/Replan/Skip, Chat Queue Ops & Voice ---------- */
+
+typedef struct {
+    int  steer_calls;
+    int  replan_calls;
+    bool saw_fact_after_replan;
+    bool ran_added_phase;
+    bool ran_replanned_phase;
+    bool ran_final_after_skip;
+    bool skipped_optional_executed;
+    int  step_mode; /* 0 = add test, 1 = replan test, 2 = skip test */
+} M195Ctx;
+
+static bool m195_run_shell(void *ctx, const char *cmd, char *out, size_t cap, int *exit_code) {
+    (void)ctx;
+    if (exit_code) *exit_code = 0;
+    if (cmd && strstr(cmd, "build")) {
+        rosie_strlcpy(out, "BUILD=BLD-991\n", cap);
+        return true;
+    }
+    rosie_strlcpy(out, "OK\n", cap);
+    return true;
+}
+
+static bool m195_decide_next(void *ctx, const char *sys_prompt, const char *user_prompt,
+                             char *raw_out, size_t raw_cap) {
+    M195Ctx *m = (M195Ctx *)ctx;
+    /* 1. Natural-language steer controller */
+    if (sys_prompt && strstr(sys_prompt, "live task controller")) {
+        m->steer_calls++;
+        if (strstr(user_prompt, "audit")) {
+            rosie_strlcpy(raw_out, "{\"intent\":\"add\",\"title\":\"Final Audit\",\"arg\":\"Run final audit check\"}", raw_cap);
+        } else if (strstr(user_prompt, "prod")) {
+            rosie_strlcpy(raw_out, "{\"intent\":\"replan\",\"title\":\"Verify Prod\",\"arg\":\"Verify production with carried build ID\"}", raw_cap);
+        } else if (strstr(user_prompt, "skip")) {
+            rosie_strlcpy(raw_out, "{\"intent\":\"skip\",\"title\":\"\",\"arg\":\"\"}", raw_cap);
+        } else {
+            rosie_strlcpy(raw_out, "{\"intent\":\"adjust\",\"title\":\"\",\"arg\":\"keep going\"}", raw_cap);
+        }
+        return true;
+    }
+    /* 2. Replanner / splitter */
+    if (sys_prompt && strstr(sys_prompt, "mission splitter")) {
+        m->replan_calls++;
+        rosie_strlcpy(raw_out, "PHASE: Verify Prod | GOAL: Verify production using carried build ID | EXPECT: prod-ok\n", raw_cap);
+        return true;
+    }
+    /* 3. Step-0 planner */
+    if (sys_prompt && strstr(sys_prompt, "task planner")) {
+        rosie_strlcpy(raw_out, "Complete the current phase", raw_cap);
+        return true;
+    }
+    /* 4. Step execution (match active phase GOAL: line, not BLACKBOARD_MEMORY) */
+    if (strstr(user_prompt, "GOAL: Read build info")) {
+        if (strstr(user_prompt, "BLD-991")) {
+            rosie_strlcpy(raw_out, "{\"thought\":\"got build\",\"action\":\"DONE\",\"arg\":\"BLD-991\"}", raw_cap);
+        } else {
+            rosie_strlcpy(raw_out, "{\"thought\":\"read build\",\"action\":\"SHELL\",\"arg\":\"cat build\"}", raw_cap);
+        }
+        return true;
+    }
+    if (strstr(user_prompt, "GOAL: Run final audit check")) {
+        m->ran_added_phase = true;
+        rosie_strlcpy(raw_out, "{\"thought\":\"audited\",\"action\":\"DONE\",\"arg\":\"Audit OK\"}", raw_cap);
+        return true;
+    }
+    if (strstr(user_prompt, "GOAL: Verify production")) {
+        if (strstr(user_prompt, "BLD-991")) m->saw_fact_after_replan = true;
+        m->ran_replanned_phase = true;
+        rosie_strlcpy(raw_out, "{\"thought\":\"prod ok\",\"action\":\"DONE\",\"arg\":\"Prod verified BLD-991\"}", raw_cap);
+        return true;
+    }
+    if (strstr(user_prompt, "GOAL: Optional step")) {
+        m->skipped_optional_executed = true;
+        rosie_strlcpy(raw_out, "{\"thought\":\"opt\",\"action\":\"DONE\",\"arg\":\"opt\"}", raw_cap);
+        return true;
+    }
+    if (strstr(user_prompt, "GOAL: Final verify")) {
+        m->ran_final_after_skip = true;
+        rosie_strlcpy(raw_out, "{\"thought\":\"final\",\"action\":\"DONE\",\"arg\":\"Final OK\"}", raw_cap);
+        return true;
+    }
+    rosie_strlcpy(raw_out, "{\"thought\":\"done\",\"action\":\"DONE\",\"arg\":\"Done\"}", raw_cap);
+    return true;
+}
+
+static bool test_core_m19_5_fluent_nl_steer_chat_queue_and_voice(void) {
+    /* 1. Natural auto-split heuristics (2-URL auto-split + SINGLE self-exit + atomic replan) */
+    ASSERT_TRUE(rosie_cu_queue_should_split("Open https://site-a.local and copy the code, then open https://site-b.local and submit it"));
+    ASSERT_TRUE(!rosie_cu_queue_should_split("Open https://site-a.local and click Save"));
+
+    RosieTaskQueue q;
+    rosie_cu_queue_init(&q, "Simple task", false);
+    ASSERT_EQ_INT((int)rosie_cu_queue_parse_llm_phases(&q, "SINGLE"), 0);
+    ASSERT_EQ_INT((int)q.n_tasks, 0);
+
+    ASSERT_EQ_INT((int)rosie_cu_queue_parse_explicit(&q, "P1 :: One || P2 :: Two"), 2);
+    q.active_idx = 1u;
+    /* Atomic replan: returning SINGLE must NOT wipe existing queue! */
+    ASSERT_EQ_INT((int)rosie_cu_queue_replan_tail(&q, "SINGLE"), 0);
+    ASSERT_EQ_INT((int)q.n_tasks, 2);
+
+    /* 2. Steer intent parser across all 9 intents + fallback */
+    RosieSteerIntent si;
+    ASSERT_TRUE(rosie_cu_queue_parse_steer_intent("{\"intent\":\"add\",\"title\":\"Check Logs\",\"arg\":\"Check server logs\"}", "fallback", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_ADD_PHASE);
+    ASSERT_STR_EQ(si.title, "Check Logs");
+    ASSERT_STR_EQ(si.arg, "Check server logs");
+
+    ASSERT_TRUE(rosie_cu_queue_parse_steer_intent("{\"intent\":\"replan\",\"arg\":\"Deploy to prod instead\"}", "fb", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_REPLAN_TAIL);
+    ASSERT_TRUE(rosie_cu_queue_parse_steer_intent("{\"intent\":\"skip\"}", "fb", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_SKIP_PHASE);
+    ASSERT_TRUE(rosie_cu_queue_parse_steer_intent("{\"intent\":\"retry\"}", "fb", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_RETRY_PHASE);
+    ASSERT_TRUE(rosie_cu_queue_parse_steer_intent("{\"intent\":\"pause\"}", "fb", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_PAUSE);
+    ASSERT_TRUE(rosie_cu_queue_parse_steer_intent("{\"intent\":\"resume\"}", "fb", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_RESUME);
+    ASSERT_TRUE(rosie_cu_queue_parse_steer_intent("{\"intent\":\"approve\"}", "fb", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_APPROVE);
+    ASSERT_TRUE(rosie_cu_queue_parse_steer_intent("{\"intent\":\"stop\"}", "fb", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_STOP);
+    /* Non-JSON or action JSON gracefully falls back to ADJUST with fallback_note */
+    ASSERT_TRUE(!rosie_cu_queue_parse_steer_intent("{\"action\":\"CLICK\",\"id\":1}", "try right button", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_ADJUST);
+    ASSERT_STR_EQ(si.arg, "try right button");
+
+    /* 3. RosieChatReply queue_op parsing */
+    RosieChatReply crep;
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"say\":\"Sure, adding that to the queue!\",\"task\":\"\",\"steer\":\"Check server logs\",\"queue_op\":\"add\",\"look_cursor\":false,\"end_chat\":false}",
+        &crep));
+    ASSERT_STR_EQ(crep.queue_op, "add");
+    ASSERT_STR_EQ(crep.steer, "Check server logs");
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"say\":\"Skipping ahead now.\",\"queue_op\":\"skip\"}", &crep));
+    ASSERT_STR_EQ(crep.queue_op, "skip");
+
+    /* 4. Natural wake-addressed mid-flight voice steering (EN + TR) without hijacking idle dictation! */
+    char varg[160] = "";
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Hey Rosie, actually skip this and check the logs instead", "running", varg, sizeof(varg)),
+                  ROSIE_AVCMD_STEER);
+    ASSERT_TRUE(strstr(varg, "skip this and check the logs") != NULL);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Rosie sonra testleri de çalıştır", "running", varg, sizeof(varg)),
+                  ROSIE_AVCMD_STEER);
+    ASSERT_TRUE(strstr(varg, "testleri") != NULL);
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Hey Rosie, also run audit after", "confirming", varg, sizeof(varg)),
+                  ROSIE_AVCMD_STEER);
+    /* Explicit stop still wins at 0 ms even when addressed */
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Hey Rosie stop agent", "running", varg, sizeof(varg)),
+                  ROSIE_AVCMD_STOP);
+    /* Idle dictation mentioning Rosie NEVER hijacks! */
+    ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Rosie is a great local assistant", "idle", varg, sizeof(varg)),
+                  ROSIE_AVCMD_NONE);
+
+    /* 5. Live Threaded RosieAgent E2E: NL Auto-Add + NL Auto-Replan (with Carried Fact!) + NL Auto-Skip */
+    M195Ctx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    RosieAgentHost host;
+    memset(&host, 0, sizeof(host));
+    host.name          = "m19.5-fluent-e2e";
+    host.run_shell     = m195_run_shell;
+    host.capture_scene = m19_capture_scene;
+    host.decide_next   = m195_decide_next;
+    host.sleep_ms      = ma_sleep_zero;
+
+    /* 5a: NL Auto-Add at checkpoint -> appends Phase 2 -> approves -> runs added phase */
+    RosieAgent *ag = rosie_agent_new(&host, &mctx);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start_managed(ag, "Read :: Read build info || Dummy :: Final verify", 20u, true, true));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_CONFIRMING; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_CONFIRMING);
+    ASSERT_TRUE(rosie_agent_steer(ag, "oh by the way also run final audit after"));
+    rosie_sleep_ms(40);
+    /* Still politely paused at checkpoint, now with 3 phases! Approve to run remaining phases */
+    ASSERT_TRUE(rosie_agent_approve(ag));
+    for (int i = 0; i < 400; i++) {
+        RosieAgentState st = rosie_agent_get_state(ag);
+        if (st == ROSIE_AGENT_DONE) break;
+        if (st == ROSIE_AGENT_CONFIRMING) rosie_agent_approve(ag);
+        rosie_sleep_ms(5);
+    }
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    RosieTaskQueue q_add;
+    rosie_agent_copy_queue(ag, &q_add);
+    ASSERT_EQ_INT((int)q_add.n_tasks, 3);
+    ASSERT_TRUE(mctx.ran_added_phase);
+    rosie_agent_free(ag);
+
+    /* 5b: NL Auto-Replan at checkpoint -> replaces tail while keeping carried BLD-991! */
+    memset(&mctx, 0, sizeof(mctx));
+    ag = rosie_agent_new(&host, &mctx);
+    ASSERT_TRUE(rosie_agent_start_managed(ag, "Read :: Read build info || Staging :: Optional step", 20u, true, true));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_CONFIRMING; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_CONFIRMING);
+    ASSERT_TRUE(rosie_agent_steer(ag, "actually forget staging, verify prod instead"));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    ASSERT_TRUE(mctx.replan_calls >= 1);
+    ASSERT_TRUE(mctx.ran_replanned_phase && mctx.saw_fact_after_replan);
+    ASSERT_TRUE(!mctx.skipped_optional_executed);
+    rosie_agent_free(ag);
+
+    /* 5c: NL Auto-Skip at checkpoint -> skips Phase 2 and finishes Phase 3! */
+    memset(&mctx, 0, sizeof(mctx));
+    ag = rosie_agent_new(&host, &mctx);
+    ASSERT_TRUE(rosie_agent_start_managed(ag, "Read :: Read build info || Opt :: Optional step || End :: Final verify", 20u, true, true));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_CONFIRMING; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_CONFIRMING);
+    ASSERT_TRUE(rosie_agent_steer(ag, "skip this optional step and move on"));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    RosieTaskQueue q_skip;
+    rosie_agent_copy_queue(ag, &q_skip);
+    ASSERT_EQ_INT((int)q_skip.phases_skipped, 1);
+    ASSERT_TRUE(mctx.ran_final_after_skip && !mctx.skipped_optional_executed);
+    rosie_agent_free(ag);
+
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -5359,6 +5581,7 @@ int main(void) {
     run_case("m17: Universal CU Bridge, Term, Contracts & Escalate", test_core_m17_universal_cu_bridge_term_contracts_escalation);
     run_case("m18: World Ledger, Anti-Cycle, Drift & Bridge v2",   test_core_m18_world_ledger_anticycle_drift_and_bridge_v2);
     run_case("m19: Task Queue, Split, Carryover, Controls & Resume", test_core_m19_hierarchical_task_queue_controls_and_resume);
+    run_case("m19.5: Fluent NL Steer, Auto-Add/Replan, Chat & Voice", test_core_m19_5_fluent_nl_steer_chat_queue_and_voice);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

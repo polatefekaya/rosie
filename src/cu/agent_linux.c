@@ -764,7 +764,9 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
     RosieRemoteClient *rcli = la->remote_cli;
     pthread_mutex_unlock(&la->cfg_mu);
 
-    bool is_planner      = (strstr(sys_prompt, "task planner") != NULL);
+    bool is_planner      = (strstr(sys_prompt, "task planner") != NULL ||
+                            strstr(sys_prompt, "mission splitter") != NULL ||
+                            strstr(sys_prompt, "live task controller") != NULL);
     bool is_skill_author = (strstr(sys_prompt, "Rosie Skill Markdown") != NULL);
     bool is_chat         = (strstr(sys_prompt, "continuous hands-free voice chat") != NULL);
     int  max_tok         = is_skill_author ? 900 : (is_chat ? 220 : 320);
@@ -1992,15 +1994,31 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     /* Serialize turns cleanly so rapid voice + keyboard + remote inputs never interleave! */
     pthread_mutex_lock(&la->chat_turn_mu);
 
-    char task_status[256] = "";
+    char task_status[320] = "";
     RosieAgentSnapshot snap;
     memset(&snap, 0, sizeof(snap));
     rosie_linux_agent_get_snapshot(la, &snap);
     if (snap.state == ROSIE_AGENT_RUNNING || snap.state == ROSIE_AGENT_WATCHING ||
-        snap.state == ROSIE_AGENT_ASKING || snap.state == ROSIE_AGENT_CONFIRMING) {
-        snprintf(task_status, sizeof(task_status), "%s: %.180s",
-                 rosie_agent_state_name(snap.state),
-                 snap.status_line[0] ? snap.status_line : snap.goal);
+        snap.state == ROSIE_AGENT_PAUSED  || snap.state == ROSIE_AGENT_ASKING   ||
+        snap.state == ROSIE_AGENT_CONFIRMING) {
+        if (snap.phase_total > 1u) {
+            snprintf(task_status, sizeof(task_status), "%s (Phase %u/%u: %.64s): %.140s",
+                     rosie_agent_state_name(snap.state),
+                     snap.phase_idx, snap.phase_total,
+                     snap.phase_title[0] ? snap.phase_title : snap.goal,
+                     snap.status_line[0] ? snap.status_line : snap.goal);
+        } else {
+            snprintf(task_status, sizeof(task_status), "%s: %.180s",
+                     rosie_agent_state_name(snap.state),
+                     snap.status_line[0] ? snap.status_line : snap.goal);
+        }
+    } else if (la->queue_path[0]) {
+        RosieTaskQueue saved_q;
+        if (rosie_cu_queue_load(&saved_q, la->queue_path) && rosie_cu_queue_has_remaining(&saved_q)) {
+            snprintf(task_status, sizeof(task_status),
+                     "saved_queue_paused (%u/%u done, resumable): %.140s",
+                     saved_q.phases_completed, saved_q.n_tasks, saved_q.mission_goal);
+        }
     }
 
     char cur_lang[16] = "en";
@@ -2082,8 +2100,33 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     emit_chat_snapshot_locked(la);
     pthread_mutex_unlock(&la->chat_mu);
 
-    /* Seamless background task handoff / live steering while chatting! */
-    if (reply_out->steer[0]) {
+    /* Seamless background task handoff / fluent natural queue orchestration while chatting! */
+    if (reply_out->queue_op[0]) {
+        const char *qop = reply_out->queue_op;
+        if (rosie_str_ieq(qop, "add") && reply_out->steer[0]) {
+            (void)rosie_linux_agent_add_subtask(la, NULL, reply_out->steer);
+        } else if (rosie_str_ieq(qop, "replan") && reply_out->steer[0]) {
+            char rp_note[300];
+            snprintf(rp_note, sizeof(rp_note), "Change the remaining plan to: %.240s", reply_out->steer);
+            (void)rosie_linux_agent_steer(la, rp_note);
+        } else if (rosie_str_ieq(qop, "skip")) {
+            (void)rosie_linux_agent_skip_phase(la);
+        } else if (rosie_str_ieq(qop, "retry")) {
+            (void)rosie_linux_agent_retry_phase(la);
+        } else if (rosie_str_ieq(qop, "pause")) {
+            rosie_linux_agent_pause(la);
+        } else if (rosie_str_ieq(qop, "resume")) {
+            rosie_linux_agent_resume(la);
+        } else if (rosie_str_ieq(qop, "approve")) {
+            (void)rosie_linux_agent_approve(la);
+        } else if (rosie_str_ieq(qop, "stop")) {
+            rosie_linux_agent_stop(la);
+        } else if (rosie_str_ieq(qop, "resume_queue")) {
+            (void)rosie_linux_agent_resume_queue(la);
+        } else if (reply_out->steer[0]) {
+            (void)rosie_linux_agent_steer(la, reply_out->steer);
+        }
+    } else if (reply_out->steer[0]) {
         (void)rosie_linux_agent_steer(la, reply_out->steer);
     } else if (reply_out->task[0]) {
         (void)rosie_linux_agent_start(la, reply_out->task);

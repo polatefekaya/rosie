@@ -78,12 +78,39 @@ typedef struct {
 void        rosie_cu_queue_init(RosieTaskQueue *q, const char *mission_goal, bool checkpoint_mode);
 const char *rosie_cu_queue_status_name(RosieSubTaskStatus st);
 
-/* Heuristic gate: returns true ONLY when a goal is genuinely multi-phase (explicit `||` / `\n`
- * separators OR >= 140 chars with >= 3 distinct action clauses), keeping short tasks 0 ms! */
+/* Heuristic gate: returns true when a goal is genuinely multi-phase (explicit `||` / `\n`,
+ * >= 2 distinct URLs, or >= 220 chars with >= 5 distinct action clauses). */
 bool rosie_cu_queue_should_split(const char *goal);
 
-/* System prompt instructing any LLM to decompose a long goal into 2..8 self-contained phases. */
+/* System prompt instructing any LLM to decompose a long goal into 2..5 self-contained phases
+ * (or reply `SINGLE` when the goal belongs cleanly in one focused phase). */
 const char *rosie_cu_queue_splitter_prompt(void);
+
+/* Universal Natural-Language Mid-Flight Steering Interpreter (zero hardcoded keywords!).
+ * Classifies ANY natural user utterance (EN/TR/any language) into a structured queue operation. */
+typedef enum {
+    ROSIE_STEER_ADJUST = 0,     /* tweak/guide current step without changing queue structure */
+    ROSIE_STEER_ADD_PHASE,      /* append a new manageable phase to the end of the queue */
+    ROSIE_STEER_REPLAN_TAIL,    /* revise remaining pending phases (keep completed phases & facts!) */
+    ROSIE_STEER_SKIP_PHASE,     /* skip current phase and advance to next */
+    ROSIE_STEER_RETRY_PHASE,    /* restart current phase cleanly */
+    ROSIE_STEER_PAUSE,          /* pause execution */
+    ROSIE_STEER_RESUME,         /* resume execution */
+    ROSIE_STEER_APPROVE,        /* approve current checkpoint / confirm */
+    ROSIE_STEER_STOP            /* stop mission cleanly (persisting queue for later resume) */
+} RosieSteerIntentKind;
+
+typedef struct {
+    RosieSteerIntentKind kind;
+    char                 title[96];
+    char                 arg[256];
+} RosieSteerIntent;
+
+const char *rosie_cu_queue_steer_prompt(void);
+size_t      rosie_cu_queue_build_steer_prompt(const RosieTaskQueue *q, const char *user_note,
+                                              char *out, size_t out_cap);
+bool        rosie_cu_queue_parse_steer_intent(const char *raw_llm, const char *fallback_note,
+                                              RosieSteerIntent *out);
 
 /* Parse deterministic user-delimited phases (`A || B || C` or newline-separated).
  * Returns number of phases added (0 if no explicit delimiter was present). */

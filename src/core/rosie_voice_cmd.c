@@ -480,15 +480,29 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
     }
 
     const char *f = folded_raw;
-    static const char *const kLead[] = {
-        "hey rosie ", "hey rosy ", "hey rozi ", "ok ", "okay ", "um ", "uh ", "please ",
+    static const char *const kWakeLead[] = {
+        "hey rosie ", "hey rosy ", "hey rozi ", "hey rosey ",
+        "rosie ", "rosy ", "rozi ", "rosey ",
     };
+    static const char *const kFillerLead[] = {
+        "ok ", "okay ", "um ", "uh ", "please ",
+    };
+    bool addressed_rosie = false;
     bool chg = true;
     while (chg) {
         chg = false;
-        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kLead); i++) {
-            if (rosie_str_starts_with(f, kLead[i])) {
-                f += strlen(kLead[i]);
+        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kWakeLead); i++) {
+            if (rosie_str_starts_with(f, kWakeLead[i])) {
+                f += strlen(kWakeLead[i]);
+                addressed_rosie = true;
+                chg = true;
+                break;
+            }
+        }
+        if (chg) continue;
+        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kFillerLead); i++) {
+            if (rosie_str_starts_with(f, kFillerLead[i])) {
+                f += strlen(kFillerLead[i]);
                 chg = true;
                 break;
             }
@@ -657,7 +671,7 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
     free(folded_raw);
 
     /* 5) Explicit mid-flight steering ("tell agent ..." / "steer agent ..." / "ajana söyle ...") */
-    if (is_running) {
+    if (is_running || is_confirming) {
         static const char *const kSteerPfx[] = {
             "tell agent", "steer agent", "steer rosie", "tell rosie", "ajana söyle",
         };
@@ -676,6 +690,21 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
         for (size_t i = 0; i < ROSIE_ARRAY_LEN(kChatPfx); i++) {
             if (strip_orig_prefix_words(text, kChatPfx[i], arg_out, arg_cap)) {
                 return ROSIE_AVCMD_CHAT_START;
+            }
+        }
+    }
+
+    /* 5c) Fluent natural mid-flight voice steering: when a task is active and the user addresses
+     * Rosie directly ("Hey Rosie, actually skip this and check the logs instead" / "Rosie sonra
+     * testleri de çalıştır"), route straight into the LLM steering controller instead of pasting!
+     */
+    if ((is_running || is_confirming) && addressed_rosie) {
+        static const char *const kWakeStrip[] = {
+            "rosie", "rosy", "rozi", "rosey",
+        };
+        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kWakeStrip); i++) {
+            if (strip_orig_prefix_words(text, kWakeStrip[i], arg_out, arg_cap)) {
+                return ROSIE_AVCMD_STEER;
             }
         }
     }

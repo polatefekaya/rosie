@@ -17,11 +17,12 @@ static const char *const k_chat_sys_prompt =
     "- If the user asks you to DO something on the computer (open an app/site, run a workflow, check a terminal, click/type something, switch workspace, etc.) while chatting:\n"
     "    * Put a natural brief confirmation in \"say\" (e.g. \"Sure, opening that now. What else?\").\n"
     "    * Put the exact concrete desktop task in \"task\".\n"
-    "- If a background task is ALREADY running and the user wants to adjust or redirect it, put the short instruction in \"steer\" instead of \"task\".\n"
+    "- If a background task is ALREADY running and the user wants to adjust, redirect, or control its plan naturally:\n"
+    "    * Set \"queue_op\" to \"add\" (append extra phase, put new phase goal in \"steer\"), \"replan\" (change remaining plan, put new target in \"steer\"), \"skip\", \"retry\", \"pause\", \"resume\", \"approve\", \"stop\", or \"resume_queue\" (resume a saved queue); OR leave \"queue_op\":\"\" and put a small hint in \"steer\".\n"
     "- If the user asks about something on screen / under their mouse (e.g. \"what is this?\", \"what does this error mean?\") and VISUAL_CONTEXT is not yet provided, set \"look_cursor\":true and give a brief \"say\" like \"Let me take a look.\".\n"
     "- If the user says goodbye or asks to stop chatting, set \"end_chat\":true and give a warm short farewell in \"say\".\n"
     "Reply ONLY with ONE compact JSON object:\n"
-    "{\"say\":\"...\",\"task\":\"\",\"steer\":\"\",\"look_cursor\":false,\"end_chat\":false}";
+    "{\"say\":\"...\",\"task\":\"\",\"steer\":\"\",\"queue_op\":\"\",\"look_cursor\":false,\"end_chat\":false}";
 
 const char *rosie_chat_phase_name(RosieChatPhase phase) {
     switch (phase) {
@@ -370,7 +371,7 @@ static const char *find_best_chat_json(const char *cleaned) {
     const char *p = cleaned;
     while ((p = strchr(p, '{')) != NULL) {
         if (strstr(p, "\"say\"") || strstr(p, "\"reply\"") || strstr(p, "\"response\"") ||
-            strstr(p, "\"task\"") || strstr(p, "\"steer\"") ||
+            strstr(p, "\"task\"") || strstr(p, "\"steer\"") || strstr(p, "\"queue_op\"") ||
             strstr(p, "\"look_cursor\"") || strstr(p, "\"end_chat\"")) {
             best = p;
         }
@@ -394,6 +395,7 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
                        chat_extract_json_str(brace, "message", raw_say, sizeof(raw_say));
         bool has_task  = chat_extract_json_str(brace, "task", out->task, sizeof(out->task));
         bool has_steer = chat_extract_json_str(brace, "steer", out->steer, sizeof(out->steer));
+        bool has_qop   = chat_extract_json_str(brace, "queue_op", out->queue_op, sizeof(out->queue_op));
         (void)chat_extract_json_bool(brace, "look_cursor", &out->look_cursor);
         (void)chat_extract_json_bool(brace, "end_chat", &out->end_chat);
 
@@ -401,9 +403,10 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
             rosie_chat_sanitize_speech(raw_say, out->say, sizeof(out->say));
         }
 
-        if (has_say || has_task || has_steer || out->look_cursor || out->end_chat) {
+        if (has_say || has_task || has_steer || has_qop || out->look_cursor || out->end_chat) {
             if (!out->say[0]) {
                 if (out->task[0])          rosie_strlcpy(out->say, "On it.", sizeof(out->say));
+                else if (out->queue_op[0]) rosie_strlcpy(out->say, "Updating the plan now.", sizeof(out->say));
                 else if (out->steer[0])    rosie_strlcpy(out->say, "Got it, adjusting now.", sizeof(out->say));
                 else if (out->look_cursor) rosie_strlcpy(out->say, "Let me take a look.", sizeof(out->say));
                 else if (out->end_chat)    rosie_strlcpy(out->say, "Talk soon!", sizeof(out->say));

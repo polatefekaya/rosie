@@ -76,7 +76,8 @@ typedef struct {
 typedef struct {
     char say[512];         /* spoken response for Rosie TTS (always concise, natural speech) */
     char task[384];        /* optional desktop task to launch in background ("" if none) */
-    char steer[256];       /* optional mid-flight steering note for an already-running task */
+    char steer[256];       /* optional mid-flight steering / queue-op argument */
+    char queue_op[24];     /* optional natural queue op: ""|"add"|"replan"|"skip"|"retry"|"pause"|"resume"|"approve"|"stop"|"resume_queue" */
     bool look_cursor;      /* true if model wants a live cursor-ROI visual inspection */
     bool end_chat;         /* true if user wants to end continuous chat mode */
 } RosieChatReply;

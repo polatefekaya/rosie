@@ -603,7 +603,7 @@ int main(void) {
     if (f4) { fputs("COMMIT=SHA-9F2A\n", f4); fclose(f4); }
 
     const char *qpath = "/tmp/rosie_m19_marathon_queue.json";
-    int passed = 0, total = 5;
+    int passed = 0, total = 8;
     double grand_ms = 0.0;
     int grand_calls = 0;
 
@@ -810,6 +810,136 @@ int main(void) {
         rosie_agent_free(ag);
     }
 
+    /* ---- M-6: Fluent Natural-Language Mid-Flight Auto-Add (Zero Keywords!) ---- */
+    {
+        remove(qpath);
+        browser.scenario = 5; browser.m5_clicks = 0;
+        browser.m5_reloaded = browser.m5_audited = false;
+        rosie_strlcpy(browser.url, "https://ops.local/panel", sizeof(browser.url));
+
+        MarathonHost h;
+        memset(&h, 0, sizeof(h));
+        h.cfg = cfg; h.bridge = br; h.browser = &browser;
+        rosie_strlcpy(h.active_app, "firefox", sizeof(h.active_app));
+        rosie_strlcpy(h.workspace, "1", sizeof(h.workspace));
+
+        RosieAgentHost host = make_host(qpath);
+        RosieAgent *ag = rosie_agent_new(&host, &h);
+        rosie_agent_start_managed(
+            ag,
+            "Open https://ops.local/panel and click Reload Cache to reload the cache",
+            12u, false, false
+        );
+        /* Speak naturally mid-flight while Phase 1 is running — NO explicit add command! */
+        rosie_sleep_ms(35);
+        bool steered = rosie_agent_steer(
+            ag,
+            "oh by the way, after you finish that also open https://ops.local/panel, click Run Audit, read the audit code, and report it"
+        );
+        RosieAgentSnapshot sn; RosieTaskQueue fq;
+        bool done = wait_done_auto(ag, &sn, &fq);
+        bool ok = steered && done && browser.m5_reloaded && browser.m5_audited &&
+                  fq.n_tasks >= 2u && ci_has(sn.status_line, "AUD-2026");
+        if (ok) passed++;
+        grand_ms += h.total_llm_ms; grand_calls += h.llm_calls;
+        printf("  [%s] M-6 Fluent NL Mid-Flight Auto-Add       phases=%u/%u steps=%2u llm=%2d (%.2fs) ans=\"%.24s\"\n",
+               ok ? "PASS" : "FAIL", fq.phases_completed, fq.n_tasks, sn.step,
+               h.llm_calls, h.total_llm_ms / 1000.0, sn.status_line);
+        rosie_agent_free(ag);
+    }
+
+    /* ---- M-7: Fluent Natural-Language Mid-Flight Auto-Replan with Carried Facts ---- */
+    {
+        remove(qpath);
+        memset(&browser.f1, 0, sizeof(browser.f1));
+        browser.scenario = 3; browser.foc1 = browser.token_verified = false;
+        rosie_strlcpy(browser.url, "about:blank", sizeof(browser.url));
+
+        MarathonHost h;
+        memset(&h, 0, sizeof(h));
+        h.cfg = cfg; h.bridge = br; h.browser = &browser;
+        rosie_strlcpy(h.active_app, "firefox", sizeof(h.active_app));
+        rosie_strlcpy(h.workspace, "1", sizeof(h.workspace));
+
+        RosieAgentHost host = make_host(qpath);
+        RosieAgent *ag = rosie_agent_new(&host, &h);
+        rosie_agent_start_managed(
+            ag,
+            "Read Token :: Run shell `cat /tmp/rosie_m19_tok.txt` and report the token || "
+            "Staging Echo :: Run shell `echo staging` and finish",
+            32u, true, true /* checkpoint_mode = true */
+        );
+        /* Wait for Phase 1 checkpoint pause (TOK-7731 is now carried!) */
+        for (int i = 0; i < 6000 && rosie_agent_get_state(ag) != ROSIE_AGENT_CONFIRMING &&
+                        rosie_agent_get_state(ag) != ROSIE_AGENT_DONE &&
+                        rosie_agent_get_state(ag) != ROSIE_AGENT_FAILED; i++) {
+            rosie_sleep_ms(10);
+        }
+        bool hit_ckpt = (rosie_agent_get_state(ag) == ROSIE_AGENT_CONFIRMING);
+        /* Naturally redirect the remaining plan to a brand-new target using carried TOK-7731! */
+        bool steered = hit_ckpt && rosie_agent_steer(
+            ag,
+            "actually forget staging, change the plan to open https://verify.local/check, enter the carried token into Access Token, click Verify Token, and report the verification status"
+        );
+        RosieAgentSnapshot sn; RosieTaskQueue fq;
+        bool done = steered && wait_done_auto(ag, &sn, &fq);
+        bool ok = hit_ckpt && steered && done &&
+                  browser.token_verified && ci_has(browser.f1, "TOK-7731");
+        if (ok) passed++;
+        grand_ms += h.total_llm_ms; grand_calls += h.llm_calls;
+        printf("  [%s] M-7 Fluent NL Auto-Replan + Carryover   phases=%u/%u tok=%-8s llm=%2d (%.2fs)\n",
+               ok ? "PASS" : "FAIL", fq.phases_completed, fq.n_tasks, browser.f1,
+               h.llm_calls, h.total_llm_ms / 1000.0);
+        rosie_agent_free(ag);
+    }
+
+    /* ---- M-8: Fluent Natural-Language Mid-Flight Auto-Skip (Zero Keywords!) ---- */
+    {
+        remove(qpath);
+        memset(&browser.f1, 0, sizeof(browser.f1));
+        browser.scenario = 3; browser.foc1 = browser.token_verified = false;
+        rosie_strlcpy(browser.url, "about:blank", sizeof(browser.url));
+
+        MarathonHost h;
+        memset(&h, 0, sizeof(h));
+        h.cfg = cfg; h.bridge = br; h.browser = &browser;
+        rosie_strlcpy(h.active_app, "firefox", sizeof(h.active_app));
+        rosie_strlcpy(h.workspace, "1", sizeof(h.workspace));
+
+        RosieAgentHost host = make_host(qpath);
+        RosieAgent *ag = rosie_agent_new(&host, &h);
+        rosie_agent_start_managed(
+            ag,
+            "Read Token :: Run shell `cat /tmp/rosie_m19_tok.txt` and report the token || "
+            "Optional Note :: Run shell `echo optional` and finish || "
+            "Verify Token :: Open https://verify.local/check, enter the carried token into Access Token, click Verify Token, and report the verification status",
+            36u, true, true /* checkpoint_mode = true */
+        );
+        /* Wait for Phase 1 checkpoint (active_idx is now Phase 2 = Optional Note!) */
+        for (int i = 0; i < 6000 && rosie_agent_get_state(ag) != ROSIE_AGENT_CONFIRMING &&
+                        rosie_agent_get_state(ag) != ROSIE_AGENT_DONE &&
+                        rosie_agent_get_state(ag) != ROSIE_AGENT_FAILED; i++) {
+            rosie_sleep_ms(10);
+        }
+        bool hit_ckpt = (rosie_agent_get_state(ag) == ROSIE_AGENT_CONFIRMING);
+        /* Naturally tell Rosie to skip the optional phase! */
+        bool steered = hit_ckpt && rosie_agent_steer(
+            ag,
+            "forget that optional note part and just jump straight to the next phase"
+        );
+        RosieAgentSnapshot sn; RosieTaskQueue fq;
+        bool done = steered && wait_done_auto(ag, &sn, &fq);
+        bool ok = hit_ckpt && steered && done &&
+                  fq.phases_skipped == 1u && fq.phases_completed == 2u &&
+                  browser.token_verified && ci_has(browser.f1, "TOK-7731");
+        if (ok) passed++;
+        grand_ms += h.total_llm_ms; grand_calls += h.llm_calls;
+        printf("  [%s] M-8 Fluent NL Mid-Flight Auto-Skip      phases=%u/%u skip=%u tok=%-8s llm=%2d (%.2fs)\n",
+               ok ? "PASS" : "FAIL", fq.phases_completed, fq.n_tasks, fq.phases_skipped, browser.f1,
+               h.llm_calls, h.total_llm_ms / 1000.0);
+        rosie_agent_free(ag);
+    }
+
     remove(qpath);
     remove("/tmp/rosie_m19_svc.txt");
     remove("/tmp/rosie_m19_coupon.txt");
@@ -826,5 +956,5 @@ int main(void) {
            grand_calls, grand_ms / 1000.0,
            grand_calls > 0 ? (grand_ms / (double)grand_calls) : 0.0);
     printf("==============================================================================\n");
-    return (passed >= 4) ? 0 : 1;
+    return (passed >= 7) ? 0 : 1;
 }

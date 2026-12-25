@@ -84,8 +84,10 @@ struct RosieAgent {
     bool               confirm_approved;
     bool               reply_pending;
     bool               asked_once;
+    bool               steer_pending;
     char               reply_buf[256];
     char               steer_notes[384];
+    char               pending_steer_msg[384];
     char               recovery_hint[256];
 
     RosieAgentSnapshot snap;
@@ -1130,6 +1132,177 @@ static void agent_sync_queue_snap_locked(RosieAgent *a) {
     }
 }
 
+/* Milestone 19.5: Fluent Natural-Language Mid-Flight Steering Controller.
+ * Classifies any natural user remark (EN/TR/any language) into structured queue control
+ * (add phase, replan tail, skip, retry, pause, resume, approve, stop, or in-place adjust).
+ * Returns: 0 = continue current phase/wait, 1 = phase changed (break inner loop), 2 = stopped.
+ */
+static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
+                                       bool *mission_finished_or_aborted) {
+    if (!a) return 0;
+    char msg[384] = "";
+    char sprompt[1400] = "";
+
+    pthread_mutex_lock(&a->mu);
+    if (!a->steer_pending) {
+        pthread_mutex_unlock(&a->mu);
+        return 0;
+    }
+    rosie_strlcpy(msg, a->pending_steer_msg, sizeof(msg));
+    a->steer_pending = false;
+    a->pending_steer_msg[0] = '\0';
+    (void)rosie_cu_queue_build_steer_prompt(&a->queue, msg, sprompt, sizeof(sprompt));
+    pthread_mutex_unlock(&a->mu);
+
+    char raw[384] = "";
+    if (a->host.decide_next) {
+        (void)a->host.decide_next(a->host_ctx, rosie_cu_queue_steer_prompt(),
+                                  sprompt, raw, sizeof(raw));
+    }
+    RosieSteerIntent si;
+    (void)rosie_cu_queue_parse_steer_intent(raw, msg, &si);
+
+    pthread_mutex_lock(&a->mu);
+    switch (si.kind) {
+        case ROSIE_STEER_ADD_PHASE: {
+            a->steer_notes[0] = '\0';
+            const char *add_goal  = si.arg[0] ? si.arg : msg;
+            const char *add_title = si.title[0] ? si.title : NULL;
+            if (rosie_cu_queue_add_task(&a->queue, add_title, add_goal, NULL, ROSIE_QUEUE_DEFAULT_BUDGET)) {
+                uint32_t tot_b = 0u;
+                for (uint32_t qi = 0u; qi < a->queue.n_tasks; qi++) tot_b += a->queue.tasks[qi].step_budget;
+                if (tot_b > a->snap.max_steps) {
+                    a->snap.max_steps = (tot_b <= ROSIE_AGENT_MAX_STEPS) ? tot_b : ROSIE_AGENT_MAX_STEPS;
+                }
+                agent_sync_queue_snap_locked(a);
+                agent_persist_queue_locked(a);
+                char notice[180];
+                snprintf(notice, sizeof(notice), "Added phase %u: %.110s",
+                         a->queue.n_tasks, a->queue.tasks[a->queue.n_tasks - 1u].title);
+                rosie_strlcpy(a->snap.last_notice, notice, sizeof(a->snap.last_notice));
+                agent_push_trail_locked(a, cur_step, "Queue", notice, "added", true);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                if (a->host.notify_user) {
+                    a->host.notify_user(a->host_ctx, "Rosie Queue", notice, false, false);
+                }
+                return 0;
+            }
+            pthread_mutex_unlock(&a->mu);
+            return 0;
+        }
+
+        case ROSIE_STEER_REPLAN_TAIL: {
+            a->steer_notes[0] = '\0';
+            rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
+            const char *new_dir = si.arg[0] ? si.arg : msg;
+            char rprompt[1600] = "";
+            (void)rosie_cu_queue_build_replan_prompt(&a->queue, new_dir, rprompt, sizeof(rprompt));
+            pthread_mutex_unlock(&a->mu);
+
+            char rraw[1536] = "";
+            bool got_rp = a->host.decide_next &&
+                          a->host.decide_next(a->host_ctx, rosie_cu_queue_splitter_prompt(),
+                                              rprompt, rraw, sizeof(rraw));
+
+            pthread_mutex_lock(&a->mu);
+            uint32_t repl_n = got_rp ? rosie_cu_queue_replan_tail(&a->queue, rraw) : 0u;
+            if (repl_n == 0u) {
+                uint32_t keep = (a->queue.active_idx < a->queue.n_tasks) ? a->queue.active_idx : a->queue.n_tasks;
+                a->queue.n_tasks = keep;
+                (void)rosie_cu_queue_add_task(&a->queue, si.title[0] ? si.title : NULL,
+                                              new_dir, NULL, ROSIE_QUEUE_DEFAULT_BUDGET);
+                for (uint32_t qi = 0u; qi < a->queue.n_tasks; qi++) a->queue.tasks[qi].id = qi + 1u;
+            }
+            uint32_t tot_b = 0u;
+            for (uint32_t qi = 0u; qi < a->queue.n_tasks; qi++) tot_b += a->queue.tasks[qi].step_budget;
+            if (tot_b > a->snap.max_steps) {
+                a->snap.max_steps = (tot_b <= ROSIE_AGENT_MAX_STEPS) ? tot_b : ROSIE_AGENT_MAX_STEPS;
+            }
+            a->pause_req = false;
+            a->confirm_answered = false;
+            agent_sync_queue_snap_locked(a);
+            agent_persist_queue_locked(a);
+            char notice[180];
+            const RosieSubTask *ncur = rosie_cu_queue_current_const(&a->queue);
+            snprintf(notice, sizeof(notice), "Replanned -> %.120s", ncur ? ncur->title : new_dir);
+            rosie_strlcpy(a->snap.last_notice, notice, sizeof(a->snap.last_notice));
+            rosie_strlcpy(a->snap.status_line, notice, sizeof(a->snap.status_line));
+            agent_push_trail_locked(a, cur_step, "Queue", notice, "replan", true);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            if (a->host.notify_user) {
+                a->host.notify_user(a->host_ctx, "Rosie Plan Updated", notice, false, false);
+            }
+            return 1;
+        }
+
+        case ROSIE_STEER_SKIP_PHASE: {
+            a->steer_notes[0] = '\0';
+            rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
+            rosie_cu_queue_skip_current(&a->queue, "Skipped by natural steering");
+            (void)rosie_cu_queue_advance(&a->queue);
+            a->pause_req = false;
+            agent_sync_queue_snap_locked(a);
+            agent_persist_queue_locked(a);
+            agent_push_trail_locked(a, cur_step, "Queue", "Skipped phase", "skipped", true);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            return 1;
+        }
+
+        case ROSIE_STEER_RETRY_PHASE: {
+            a->steer_notes[0] = '\0';
+            rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
+            rosie_cu_queue_retry_current(&a->queue);
+            a->pause_req = false;
+            agent_persist_queue_locked(a);
+            agent_push_trail_locked(a, cur_step, "Queue", "Retrying phase", "retry", true);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            return 1;
+        }
+
+        case ROSIE_STEER_PAUSE:
+            a->steer_notes[0] = '\0';
+            a->pause_req = true;
+            pthread_mutex_unlock(&a->mu);
+            return 0;
+
+        case ROSIE_STEER_RESUME:
+        case ROSIE_STEER_APPROVE:
+            a->steer_notes[0] = '\0';
+            a->pause_req = false;
+            a->confirm_approved = true;
+            a->confirm_answered = true;
+            pthread_mutex_unlock(&a->mu);
+            return 0;
+
+        case ROSIE_STEER_STOP:
+            a->steer_notes[0] = '\0';
+            atomic_store(&a->stop_req, true);
+            a->snap.state = ROSIE_AGENT_STOPPED;
+            rosie_strlcpy(a->snap.status_line, "Stopped by user", sizeof(a->snap.status_line));
+            agent_persist_queue_locked(a);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            if (mission_finished_or_aborted) *mission_finished_or_aborted = true;
+            return 2;
+
+        case ROSIE_STEER_ADJUST:
+        default:
+            rosie_strlcpy(a->steer_notes, si.arg[0] ? si.arg : msg, sizeof(a->steer_notes));
+            a->unchanged_streak    = 0u;
+            a->n_banned_sigs       = 0u;
+            a->ledger.n_dead_pairs = 0u;
+            a->recovery_hint[0]    = '\0';
+            agent_push_trail_locked(a, cur_step, "Steer", a->steer_notes, "adjusted", true);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            return 0;
+    }
+}
+
 static void *agent_worker_main(void *arg) {
     RosieAgent *a = (RosieAgent *)arg;
     if (a->job_kind == 1 || a->job_kind == 2) {
@@ -1361,11 +1534,18 @@ static void *agent_worker_main(void *arg) {
 
         for (;;) {
         pthread_mutex_lock(&a->mu);
-        while (a->pause_req && !atomic_load(&a->stop_req)) {
+        while (a->pause_req && !a->steer_pending && !atomic_load(&a->stop_req)) {
             a->snap.state = ROSIE_AGENT_PAUSED;
             rosie_strlcpy(a->snap.status_line, "Paused — say 'resume agent' or press Enter", sizeof(a->snap.status_line));
             agent_emit_snapshot_locked(a);
             pthread_cond_wait(&a->cv, &a->mu);
+        }
+        if (a->steer_pending && !atomic_load(&a->stop_req)) {
+            uint32_t st_step = a->snap.step;
+            pthread_mutex_unlock(&a->mu);
+            int sr = agent_process_pending_steer(a, st_step, &mission_finished_or_aborted);
+            if (sr == 2 || sr == 1) break;
+            continue;
         }
         if (atomic_load(&a->stop_req)) {
             a->snap.state = ROSIE_AGENT_STOPPED;
@@ -1842,9 +2022,23 @@ static void *agent_worker_main(void *arg) {
                         }
 
                         pthread_mutex_lock(&a->mu);
-                        while (!a->confirm_answered && !a->phase_skip_req && !a->phase_retry_req &&
-                               !atomic_load(&a->stop_req)) {
-                            pthread_cond_wait(&a->cv, &a->mu);
+                        for (;;) {
+                            while (!a->confirm_answered && !a->phase_skip_req && !a->phase_retry_req &&
+                                   !a->steer_pending && !atomic_load(&a->stop_req)) {
+                                pthread_cond_wait(&a->cv, &a->mu);
+                            }
+                            if (a->steer_pending && !atomic_load(&a->stop_req)) {
+                                pthread_mutex_unlock(&a->mu);
+                                int sr = agent_process_pending_steer(a, cur_step, &mission_finished_or_aborted);
+                                if (sr == 2 || sr == 1) goto exit_phase_inner;
+                                pthread_mutex_lock(&a->mu);
+                                if (a->confirm_answered || a->phase_skip_req || a->phase_retry_req ||
+                                    atomic_load(&a->stop_req)) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
                         }
                         a->snap.prompt_text[0] = '\0';
                         if (atomic_load(&a->stop_req)) {
@@ -3051,8 +3245,10 @@ bool rosie_agent_start_managed(RosieAgent *a, const char *goal, uint32_t max_ste
     a->confirm_approved = false;
     a->reply_pending = false;
     a->asked_once = false;
+    a->steer_pending = false;
     a->reply_buf[0] = '\0';
     a->steer_notes[0] = '\0';
+    a->pending_steer_msg[0] = '\0';
     a->recovery_hint[0] = '\0';
     a->last_shell_out[0] = '\0';
     a->last_read_text[0] = '\0';
@@ -3141,7 +3337,9 @@ bool rosie_agent_resume_queue(RosieAgent *a) {
     a->confirm_approved    = false;
     a->reply_pending       = false;
     a->asked_once          = false;
+    a->steer_pending       = false;
     a->steer_notes[0]      = '\0';
+    a->pending_steer_msg[0] = '\0';
     a->recovery_hint[0]    = '\0';
     atomic_store(&a->stop_req, false);
     rosie_cu_exec_clear_kill(&a->exec);
@@ -3313,12 +3511,14 @@ bool rosie_agent_steer(RosieAgent *a, const char *note) {
     if (!a || !note || !*note) return false;
     pthread_mutex_lock(&a->mu);
     if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
-        a->snap.state == ROSIE_AGENT_PAUSED) {
+        a->snap.state == ROSIE_AGENT_PAUSED  || a->snap.state == ROSIE_AGENT_CONFIRMING) {
         rosie_strlcpy(a->steer_notes, note, sizeof(a->steer_notes));
-        a->unchanged_streak = 0u;
-        a->n_banned_sigs    = 0u;
+        rosie_strlcpy(a->pending_steer_msg, note, sizeof(a->pending_steer_msg));
+        a->steer_pending       = true;
+        a->unchanged_streak    = 0u;
+        a->n_banned_sigs       = 0u;
         a->ledger.n_dead_pairs = 0u;
-        a->recovery_hint[0] = '\0';
+        a->recovery_hint[0]    = '\0';
         snprintf(a->snap.last_notice, sizeof(a->snap.last_notice), "Steering: %.160s", note);
         agent_emit_snapshot_locked(a);
         pthread_cond_broadcast(&a->cv);

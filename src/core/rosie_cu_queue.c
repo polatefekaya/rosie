@@ -13,16 +13,33 @@
 static const char *const k_queue_splitter_prompt =
     "You are Rosie's hierarchical mission splitter. Split a complex multi-app or multi-page goal into 2 to 5 clean, independent, ordered PHASES.\n"
     "Rules:\n"
+    "- If the goal is already a single simple task on one app/page, reply ONLY with: SINGLE\n"
     "- Group related actions on the SAME app or page into ONE phase (e.g. 'Open URL, fill both inputs, and click Submit' is ONE phase; NEVER create 1-click micro-phases).\n"
     "- Every phase GOAL must be self-contained and explicitly state exact values, URLs, files, or plain-English references to prior facts.\n"
     "- NEVER write angle-bracket placeholders like <id>, <token>, or <error_code> in a GOAL — write 'the Build ID from CARRIED_FACTS' instead!\n"
     "- Keep EVERY requirement from the user's original goal — NEVER drop the final reporting/verification phase.\n"
     "- Format STRICTLY one phase per line:\n"
     "  PHASE: <short 2-5 word title> | GOAL: <concrete actionable phase goal> | EXPECT: <key fact or outcome>\n"
-    "Reply ONLY with the PHASE lines, nothing else.";
+    "Reply ONLY with SINGLE or the PHASE lines, nothing else.";
+
+static const char *const k_queue_steer_prompt =
+    "You are Rosie's natural-language live task controller. The user spoke naturally (in any language) while a task queue is active.\n"
+    "Classify their intent into ONE exact JSON object:\n"
+    "- \"add\": user wants to append an EXTRA task/step AFTER the current work (e.g. 'oh also check X after', 'sonra şunu da yap'). Put a short 2-4 word \"title\" and full concrete \"arg\" goal.\n"
+    "- \"replan\": user wants to CHANGE / REPLACE the remaining plan or switch to a DIFFERENT target/destination (e.g. 'forget staging, deploy to prod instead', 'planı değiştir şunu yap'). Put the updated remaining objective in \"arg\".\n"
+    "- \"skip\": user wants to skip the current phase and move to the next existing phase (e.g. 'skip this part', 'forget this optional step, move on', 'bu kısmı geç').\n"
+    "- \"retry\": user wants to redo/restart the current phase from scratch (e.g. 'try that part again', 'baştan dene').\n"
+    "- \"pause\" / \"resume\" / \"approve\" / \"stop\": user wants to pause, continue, approve checkpoint, or stop completely.\n"
+    "- \"adjust\": user is giving a small hint/correction for the CURRENT active step without changing the queue (put concise hint in \"arg\").\n"
+    "Reply ONLY ONE compact JSON object:\n"
+    "{\"intent\":\"adjust|add|replan|skip|retry|pause|resume|approve|stop\",\"title\":\"\",\"arg\":\"\"}";
 
 const char *rosie_cu_queue_splitter_prompt(void) {
     return k_queue_splitter_prompt;
+}
+
+const char *rosie_cu_queue_steer_prompt(void) {
+    return k_queue_steer_prompt;
 }
 
 const char *rosie_cu_queue_status_name(RosieSubTaskStatus st) {
@@ -61,6 +78,16 @@ bool rosie_cu_queue_should_split(const char *goal) {
     if (!goal || !*goal) return false;
     /* Explicit user phase delimiters always split deterministically */
     if (strstr(goal, "||") != NULL || strchr(goal, '\n') != NULL) return true;
+
+    /* 2+ distinct URLs in one request (e.g. site A -> site B) naturally deserve separate phases! */
+    uint32_t url_cnt = 0u;
+    for (const char *u = goal; *u; u++) {
+        if (strncmp(u, "https://", 8) == 0 || strncmp(u, "http://", 7) == 0) {
+            url_cnt++;
+            u += 6;
+            if (url_cnt >= 2u) return true;
+        }
+    }
 
     size_t len = strlen(goal);
     if (len < 280u) return false;
@@ -186,6 +213,9 @@ static uint32_t parse_phases_into(RosieTaskQueue *q, const char *raw) {
     const char *trim = raw;
     while (*trim && isspace((unsigned char)*trim)) trim++;
     if (*trim == '{') return 0u;
+    if (ci_prefix(trim, "SINGLE") && (trim[6] == '\0' || isspace((unsigned char)trim[6]) || trim[6] == '.')) {
+        return 0u;
+    }
 
     uint32_t added = 0u;
     const char *p = raw;
@@ -269,14 +299,16 @@ uint32_t rosie_cu_queue_parse_llm_phases(RosieTaskQueue *q, const char *raw) {
 
 uint32_t rosie_cu_queue_replan_tail(RosieTaskQueue *q, const char *raw_llm_phases) {
     if (!q || !raw_llm_phases || !*raw_llm_phases) return 0u;
-    /* Keep all tasks before `active_idx` intact; replace `[active_idx .. n_tasks)` */
-    uint32_t keep = (q->active_idx < q->n_tasks) ? q->active_idx : q->n_tasks;
-    q->n_tasks = keep;
-    uint32_t added = parse_phases_into(q, raw_llm_phases);
-    /* Reassign sequential 1-based IDs cleanly */
-    for (uint32_t i = 0u; i < q->n_tasks; i++) {
-        q->tasks[i].id = i + 1u;
+    /* Atomic tail replace: keep [0 .. active_idx) intact; only commit if >= 1 valid phase parsed */
+    RosieTaskQueue tmp = *q;
+    uint32_t keep = (tmp.active_idx < tmp.n_tasks) ? tmp.active_idx : tmp.n_tasks;
+    tmp.n_tasks = keep;
+    uint32_t added = parse_phases_into(&tmp, raw_llm_phases);
+    if (added == 0u) return 0u;
+    for (uint32_t i = 0u; i < tmp.n_tasks; i++) {
+        tmp.tasks[i].id = i + 1u;
     }
+    *q = tmp;
     return added;
 }
 
@@ -754,4 +786,70 @@ size_t rosie_cu_queue_format_pretty(const RosieTaskQueue *q, char *out, size_t o
     size_t written = strlen(out);
     rosie_str_clear(&s);
     return written;
+}
+
+size_t rosie_cu_queue_build_steer_prompt(const RosieTaskQueue *q, const char *user_note,
+                                         char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return 0u;
+    out[0] = '\0';
+    RosieStr s;
+    rosie_str_init(&s, 1024u);
+    if (q && q->n_tasks > 0u) {
+        rosie_str_append_fmt(&s, "MISSION: %.240s\nQUEUE (%u phases):\n", q->mission_goal, q->n_tasks);
+        for (uint32_t i = 0u; i < q->n_tasks; i++) {
+            const RosieSubTask *t = &q->tasks[i];
+            const char *cur = (i == q->active_idx) ? " <-- ACTIVE" : "";
+            rosie_str_append_fmt(&s, "  %u. [%s] %.60s%s\n",
+                                 t->id, rosie_cu_queue_status_name(t->status), t->title, cur);
+        }
+    }
+    rosie_str_append_fmt(&s, "USER_SAID_NOW: %.320s\nClassify the intent as ONE JSON object.",
+                         (user_note && *user_note) ? user_note : "");
+    rosie_strlcpy(out, s.data ? s.data : "", out_cap);
+    size_t written = strlen(out);
+    rosie_str_clear(&s);
+    return written;
+}
+
+bool rosie_cu_queue_parse_steer_intent(const char *raw_llm, const char *fallback_note,
+                                       RosieSteerIntent *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    out->kind = ROSIE_STEER_ADJUST;
+    if (fallback_note && *fallback_note) {
+        rosie_strlcpy(out->arg, fallback_note, sizeof(out->arg));
+    }
+    if (!raw_llm || !*raw_llm) return false;
+
+    const char *brace = strchr(raw_llm, '{');
+    if (!brace) return false;
+
+    char intent[32] = "";
+    if (!q_get_str(brace, "intent", intent, sizeof(intent))) return false;
+    (void)q_get_str(brace, "title", out->title, sizeof(out->title));
+    char arg_s[256] = "";
+    if (q_get_str(brace, "arg", arg_s, sizeof(arg_s)) && arg_s[0]) {
+        rosie_strlcpy(out->arg, arg_s, sizeof(out->arg));
+    }
+
+    if (rosie_str_ieq(intent, "add") || rosie_str_ieq(intent, "add_phase") || rosie_str_ieq(intent, "append")) {
+        out->kind = ROSIE_STEER_ADD_PHASE;
+    } else if (rosie_str_ieq(intent, "replan") || rosie_str_ieq(intent, "replan_tail") || rosie_str_ieq(intent, "change_plan")) {
+        out->kind = ROSIE_STEER_REPLAN_TAIL;
+    } else if (rosie_str_ieq(intent, "skip") || rosie_str_ieq(intent, "skip_phase")) {
+        out->kind = ROSIE_STEER_SKIP_PHASE;
+    } else if (rosie_str_ieq(intent, "retry") || rosie_str_ieq(intent, "retry_phase")) {
+        out->kind = ROSIE_STEER_RETRY_PHASE;
+    } else if (rosie_str_ieq(intent, "pause")) {
+        out->kind = ROSIE_STEER_PAUSE;
+    } else if (rosie_str_ieq(intent, "resume")) {
+        out->kind = ROSIE_STEER_RESUME;
+    } else if (rosie_str_ieq(intent, "approve") || rosie_str_ieq(intent, "next")) {
+        out->kind = ROSIE_STEER_APPROVE;
+    } else if (rosie_str_ieq(intent, "stop") || rosie_str_ieq(intent, "cancel")) {
+        out->kind = ROSIE_STEER_STOP;
+    } else {
+        out->kind = ROSIE_STEER_ADJUST;
+    }
+    return true;
 }
