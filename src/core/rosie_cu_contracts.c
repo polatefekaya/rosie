@@ -22,10 +22,11 @@ static bool ci_contains(const char *hay, const char *needle) {
 
 bool rosie_cu_app_is_terminal(const char *app_id) {
     if (!app_id || !*app_id) return false;
+    if (rosie_str_ieq(app_id, "st") || rosie_str_ieq(app_id, "st-256color")) return true;
     static const char *const k_terms[] = {
         "kitty", "alacritty", "wezterm", "ghostty", "foot", "konsole",
         "gnome-terminal", "xfce4-terminal", "tilix", "terminator", "xterm",
-        "urxvt", "st", "tmux", "wt.exe", "windowsterminal", "cmd.exe",
+        "urxvt", "tmux", "wt.exe", "windowsterminal", "cmd.exe",
         "powershell", "pwsh", "iterm", "terminal"
     };
     for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_terms); i++) {

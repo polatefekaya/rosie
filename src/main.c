@@ -3,6 +3,7 @@
 #include "audio/audio.h"
 #include "cli/commands.h"
 #include "config.h"
+#include "core/rosie_cu_bridge.h"
 #include "hud.h"
 #include "llm/llm.h"
 #include "mascot_lab.h"
@@ -61,6 +62,19 @@ static void print_help(void) {
 }
 
 int main(int argc, char **argv) {
+    /* Zero-overhead Native Messaging host mode (invoked by Firefox/Chromium via symlink
+     * `rosie-native-bridge` or `rosie bridge-stdio` — skips GTK/Vulkan/Gemma init!). */
+    if (argc > 0 && argv[0]) {
+        const char *base = strrchr(argv[0], '/');
+        base = base ? (base + 1) : argv[0];
+        if (strcmp(base, "rosie-native-bridge") == 0) {
+            return rosie_cu_bridge_run_stdio_proxy(ROSIE_CU_BRIDGE_DEFAULT_PORT);
+        }
+    }
+    if (argc > 1 && strcmp(argv[1], "bridge-stdio") == 0) {
+        return rosie_cu_bridge_run_stdio_proxy(ROSIE_CU_BRIDGE_DEFAULT_PORT);
+    }
+
     const char *subcmd   = "daemon";
     const char *cfg_path = NULL;
     const char *pos_ovr  = NULL;

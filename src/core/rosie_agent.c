@@ -593,9 +593,12 @@ bool rosie_agent_parse_action(const char *raw, RosieAgentAction *out) {
                 if (sec > 60) sec = 60;
                 out->watch_secs = (uint32_t)sec;
             } else if (out->kind == ROSIE_AG_CLICK_A11Y && out->a11y_id == 0u && out->arg1[0]) {
-                /* If model wrote CLICK "visual text" instead of numeric id, route cleanly to FIND_CLICK! */
+                /* If model wrote CLICK "10" or CLICK "[10] Button ..." instead of numeric id, extract id cleanly;
+                 * otherwise route descriptive text to FIND_CLICK. */
                 if (isdigit((unsigned char)out->arg1[0])) {
                     out->a11y_id = (uint32_t)atoi(out->arg1);
+                } else if (out->arg1[0] == '[' && isdigit((unsigned char)out->arg1[1])) {
+                    out->a11y_id = (uint32_t)atoi(out->arg1 + 1);
                 } else {
                     out->kind = ROSIE_AG_FIND_CLICK;
                 }

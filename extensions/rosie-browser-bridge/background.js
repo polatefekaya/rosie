@@ -1,17 +1,30 @@
 /* Rosie Universal Semantic UI Bridge v2 — MV3 Background Client (Firefox + Chromium).
  *
- * Maintains one lightweight localhost-only WebSocket connection to `ws://127.0.0.1:7879`
- * and routes the 9-verb Universal Semantic UI Protocol v2 (`observe`, `click`, `type`,
- * `scroll`, `navigate`, `read`, `back`, `wait`, `fill_form`) to the active browser tab.
+ * Dual-transport localhost bridge to Rosie's 9-verb Universal Semantic UI Protocol v2
+ * (`observe`, `click`, `type`, `scroll`, `navigate`, `read`, `back`, `wait`, `fill_form`):
+ *   1) Preferred: Native Messaging (`connectNative("rosie_bridge")`) — completely immune to
+ *      Firefox 162+ HTTPS-First / Mixed-Content / Local-Network-Access restrictions!
+ *   2) Automatic fallback: direct localhost WebSocket (`ws://127.0.0.1:7879/bridge`) when
+ *      running without the native messaging host manifest installed.
  */
+const NATIVE_HOST = "rosie_bridge";
 const BRIDGE_URL = "ws://127.0.0.1:7879/bridge";
 const ALARM_NAME = "rosie-bridge-keepalive";
 const api = typeof browser !== "undefined" ? browser : chrome;
 
+let nativePort = null;
 let ws = null;
 let reconnectTimer = null;
 
 function sendJson(obj) {
+  if (nativePort) {
+    try {
+      nativePort.postMessage(obj);
+      return;
+    } catch (_) {
+      nativePort = null;
+    }
+  }
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));
   }
@@ -95,7 +108,7 @@ function scheduleReconnect(delayMs) {
   }, delayMs);
 }
 
-function connect() {
+function connectWebSocket() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -129,7 +142,36 @@ function connect() {
   }
 }
 
-/* Keep MV3 service worker awake and auto-reconnect cleanly when Rosie daemon starts/restarts */
+function connect() {
+  if (nativePort) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  /* 1) Preferred: Native Messaging (bypasses Firefox 162+ HTTPS-First / Mixed-Content ws:// upgrade!) */
+  if (api.runtime && typeof api.runtime.connectNative === "function") {
+    try {
+      const port = api.runtime.connectNative(NATIVE_HOST);
+      nativePort = port;
+      port.onMessage.addListener((msg) => {
+        if (msg && typeof msg === "object") handleRpc(msg);
+      });
+      port.onDisconnect.addListener(() => {
+        if (nativePort === port) nativePort = null;
+        /* If native host failed to launch (not installed), fall back to direct WebSocket */
+        connectWebSocket();
+      });
+      return;
+    } catch (_) {
+      nativePort = null;
+    }
+  }
+
+  /* 2) Fallback: Direct localhost WebSocket */
+  connectWebSocket();
+}
+
+/* Keep MV3 worker awake and auto-reconnect cleanly when Rosie daemon starts/restarts */
 if (api.alarms) {
   api.alarms.create(ALARM_NAME, { periodInMinutes: 0.4 });
   api.alarms.onAlarm.addListener((alarm) => {

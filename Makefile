@@ -465,6 +465,9 @@ cu-lab-adversarial: cu-vision-cli
 
 install: $(TARGET) $(if $(filter 1,$(NEED_MTMD)),build/rosie-cu-vision-cli,)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/rosie
+	ln -sf rosie $(PREFIX)/bin/rosie-native-bridge
+	@mkdir -p $(HOME)/.mozilla/native-messaging-hosts
+	@printf '{\n  "name": "rosie_bridge",\n  "description": "Rosie Universal Semantic UI Bridge Native Host",\n  "path": "%s/bin/rosie-native-bridge",\n  "type": "stdio",\n  "allowed_extensions": ["rosie-bridge@localhost"]\n}\n' "$(PREFIX)" > $(HOME)/.mozilla/native-messaging-hosts/rosie_bridge.json
 	@if [ -f build/rosie-cu-vision-cli ]; then \
 		install -Dm755 build/rosie-cu-vision-cli $(PREFIX)/bin/rosie-cu-vision-cli; \
 		echo "Installed rosie-cu-vision-cli to $(PREFIX)/bin/rosie-cu-vision-cli"; \

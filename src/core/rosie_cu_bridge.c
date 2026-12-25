@@ -16,12 +16,15 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <fcntl.h>
+#include <io.h>
 #include <winsock2.h>
 #include <windows.h>
 #else
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -405,7 +408,7 @@ typedef struct {
     bool          active;
     bool          upgraded;
     RosieSocket   fd;
-    char          hs_buf[2048];
+    char          hs_buf[8192];
     size_t        hs_len;
     RosieWsReader reader;
     uint64_t      last_active_us;
@@ -471,20 +474,51 @@ static bool step_client_handshake(BrClient *c) {
     while (c->hs_len < sizeof(c->hs_buf) - 1u) {
         int rc = br_sock_recv(c->fd, (uint8_t *)(c->hs_buf + c->hs_len),
                               sizeof(c->hs_buf) - 1u - c->hs_len);
-        if (rc == -2) return true; /* wait for more bytes */
-        if (rc <= 0) return false;
+        if (rc == -2) {
+            if (c->hs_len > 0u) {
+                fprintf(stderr, "rosie-bridge: handshake waiting (fd=%d len=%zu b0=0x%02x b1=0x%02x head=\"%.80s\")\n",
+                        (int)c->fd, c->hs_len,
+                        (unsigned)(uint8_t)c->hs_buf[0],
+                        c->hs_len > 1u ? (unsigned)(uint8_t)c->hs_buf[1] : 0u,
+                        c->hs_buf);
+                fflush(stderr);
+            }
+            return true; /* wait for more bytes */
+        }
+        if (rc <= 0) {
+            fprintf(stderr, "rosie-bridge: handshake recv closed/err (fd=%d rc=%d len=%zu)\n",
+                    (int)c->fd, rc, c->hs_len);
+            fflush(stderr);
+            return false;
+        }
         c->hs_len += (size_t)rc;
         c->hs_buf[c->hs_len] = '\0';
+
+        /* Reject TLS ClientHello (0x16 0x03) immediately instead of hanging waiting for \r\n\r\n */
+        if (c->hs_len >= 2u && (uint8_t)c->hs_buf[0] == 0x16u && (uint8_t)c->hs_buf[1] == 0x03u) {
+            fprintf(stderr, "rosie-bridge: rejected TLS ClientHello on plain ws:// port (fd=%d len=%zu)\n",
+                    (int)c->fd, c->hs_len);
+            fflush(stderr);
+            return false;
+        }
 
         char *end = strstr(c->hs_buf, "\r\n\r\n");
         if (!end) continue;
 
         size_t hdr_bytes = (size_t)(end - c->hs_buf) + 4u;
         *end = '\0';
-        if (!rosie_str_starts_with(c->hs_buf, "GET ")) return false;
+        if (!rosie_str_starts_with(c->hs_buf, "GET ")) {
+            fprintf(stderr, "rosie-bridge: handshake non-GET (fd=%d head=\"%.60s\")\n", (int)c->fd, c->hs_buf);
+            fflush(stderr);
+            return false;
+        }
 
         char key[128] = "";
-        if (!extract_ws_key_header(c->hs_buf, key, sizeof(key))) return false;
+        if (!extract_ws_key_header(c->hs_buf, key, sizeof(key))) {
+            fprintf(stderr, "rosie-bridge: handshake missing Sec-WebSocket-Key (fd=%d len=%zu)\n", (int)c->fd, hdr_bytes);
+            fflush(stderr);
+            return false;
+        }
         char accept[64] = "";
         if (!rosie_ws_compute_accept(key, accept, sizeof(accept))) return false;
 
@@ -511,8 +545,12 @@ static bool step_client_handshake(BrClient *c) {
         }
         c->upgraded = true;
         c->last_active_us = (uint64_t)rosie_time_monotonic_us();
+        fprintf(stderr, "rosie-bridge: client upgraded to WebSocket (fd=%d hdr=%zu)\n", (int)c->fd, hdr_bytes);
+        fflush(stderr);
         return true;
     }
+    fprintf(stderr, "rosie-bridge: handshake overflow >%zu bytes (fd=%d)\n", sizeof(c->hs_buf), (int)c->fd);
+    fflush(stderr);
     return false;
 }
 
@@ -565,6 +603,8 @@ static bool pump_client_ws(RosieCuBridge *b, BrClient *c) {
         } else if (ev == ROSIE_WS_MSG_PONG) {
             c->last_active_us = (uint64_t)rosie_time_monotonic_us();
         } else {
+            fprintf(stderr, "rosie-bridge: closing client (ws_ev=%d)\n", (int)ev);
+            fflush(stderr);
             return false;
         }
     }
@@ -866,8 +906,16 @@ static char *bridge_rpc_call(RosieCuBridge *b, const char *body_after_id, int ti
 bool rosie_cu_bridge_observe(RosieCuBridge *b, RosieSceneGraph *scene_io, int timeout_ms) {
     if (!b || !scene_io) return false;
     char *resp = bridge_rpc_call(b, "\"op\":\"observe\"", timeout_ms);
-    if (!resp) return false;
+    if (!resp) {
+        fprintf(stderr, "rosie-bridge: observe RPC timeout/no-resp\n");
+        fflush(stderr);
+        return false;
+    }
     bool ok = rosie_cu_bridge_parse_observe_json(resp, scene_io);
+    if (!ok) {
+        fprintf(stderr, "rosie-bridge: observe returned error: %.200s\n", resp);
+        fflush(stderr);
+    }
     free(resp);
     return ok;
 }
@@ -1005,4 +1053,229 @@ bool rosie_cu_bridge_fill_form(RosieCuBridge *b,
     (void)json_get_bool(resp, "ok", &ok);
     free(resp);
     return ok;
+}
+
+/* ---------- Native Messaging Stdio <-> Localhost WS Proxy (Firefox 162+ & Chromium) ---------- */
+
+static void br_sleep_ms(int ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static bool br_ws_send_masked_text(RosieSocket fd, const uint8_t *payload, size_t len) {
+    size_t need = len + 20u;
+    uint8_t stack_buf[1536];
+    uint8_t *buf = (need <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(need);
+    if (!buf) return false;
+    size_t flen = rosie_ws_encode_frame(buf, need, ROSIE_WS_OP_TEXT, true, payload, len);
+    bool ok = (flen > 0u) && br_sock_send_all(fd, buf, flen, 1500);
+    if (buf != stack_buf) free(buf);
+    return ok;
+}
+
+static bool nm_write_msg(const uint8_t *data, size_t len) {
+    if (!data || len == 0u || len > 1024u * 1024u) return false;
+    uint8_t hdr[4] = {
+        (uint8_t)(len & 0xFFu),
+        (uint8_t)((len >> 8) & 0xFFu),
+        (uint8_t)((len >> 16) & 0xFFu),
+        (uint8_t)((len >> 24) & 0xFFu),
+    };
+    if (fwrite(hdr, 1u, 4u, stdout) != 4u) return false;
+    if (fwrite(data, 1u, len, stdout) != len) return false;
+    return fflush(stdout) == 0;
+}
+
+typedef struct {
+    BrSync      sync;
+    RosieSocket ws_fd;
+    bool        ws_ready;
+    bool        eof;
+} NmProxyState;
+
+static void nm_stdin_loop(NmProxyState *st) {
+    for (;;) {
+        uint8_t hdr[4];
+        if (fread(hdr, 1u, 4u, stdin) != 4u) break;
+        uint32_t mlen = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
+                        ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+        if (mlen == 0u || mlen > 1024u * 1024u) break;
+        uint8_t *buf = (uint8_t *)malloc(mlen + 1u);
+        if (!buf) break;
+        if (fread(buf, 1u, mlen, stdin) != mlen) {
+            free(buf);
+            break;
+        }
+        buf[mlen] = '\0';
+
+        br_lock(&st->sync);
+        if (st->ws_ready && st->ws_fd != ROSIE_INVALID_SOCKET) {
+            if (!br_ws_send_masked_text(st->ws_fd, buf, mlen)) {
+                st->ws_ready = false;
+            }
+        }
+        br_unlock(&st->sync);
+        free(buf);
+    }
+    br_lock(&st->sync);
+    st->eof = true;
+    br_broadcast(&st->sync);
+    br_unlock(&st->sync);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI nm_stdin_thread(LPVOID p) {
+    nm_stdin_loop((NmProxyState *)p);
+    return 0;
+}
+#else
+static void *nm_stdin_thread(void *p) {
+    nm_stdin_loop((NmProxyState *)p);
+    return NULL;
+}
+#endif
+
+static RosieSocket nm_connect_ws(uint16_t port) {
+    RosieSocket fd = rosie_sock_connect("127.0.0.1", (int)port, 1500);
+    if (fd == ROSIE_INVALID_SOCKET) return ROSIE_INVALID_SOCKET;
+
+    static const char k_req[] =
+        "GET /bridge HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: cm9zaWUtbmF0aXZlLWJyaWRnZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if (!br_sock_send_all(fd, (const uint8_t *)k_req, sizeof(k_req) - 1u, 1500)) {
+        rosie_sock_close(fd);
+        return ROSIE_INVALID_SOCKET;
+    }
+
+    char resp[512];
+    size_t rlen = 0u;
+    int64_t deadline = rosie_time_monotonic_us() + 1500000;
+    bool upgraded = false;
+    while (rlen + 1u < sizeof(resp)) {
+        int64_t rem = (deadline - rosie_time_monotonic_us()) / 1000;
+        if (rem <= 0 || !rosie_sock_wait_io(fd, true, false, (int)rem)) break;
+        int rc = br_sock_recv(fd, (uint8_t *)(resp + rlen), sizeof(resp) - 1u - rlen);
+        if (rc <= 0) break;
+        rlen += (size_t)rc;
+        resp[rlen] = '\0';
+        if (strstr(resp, "\r\n\r\n") != NULL) {
+            upgraded = (strstr(resp, " 101 ") != NULL);
+            break;
+        }
+    }
+    if (!upgraded) {
+        rosie_sock_close(fd);
+        return ROSIE_INVALID_SOCKET;
+    }
+    rosie_sock_set_nonblocking(fd, true);
+    return fd;
+}
+
+int rosie_cu_bridge_run_stdio_proxy(uint16_t port) {
+    if (port == 0u) port = ROSIE_CU_BRIDGE_DEFAULT_PORT;
+    if (!rosie_net_init()) return 1;
+#ifdef _WIN32
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
+
+    NmProxyState st;
+    memset(&st, 0, sizeof(st));
+    st.ws_fd = ROSIE_INVALID_SOCKET;
+    br_sync_init(&st.sync);
+
+#ifdef _WIN32
+    st.sync.th = CreateThread(NULL, 0, nm_stdin_thread, &st, 0, NULL);
+    st.sync.th_alive = (st.sync.th != NULL);
+#else
+    st.sync.th_alive = (pthread_create(&st.sync.th, NULL, nm_stdin_thread, &st) == 0);
+#endif
+    if (!st.sync.th_alive) {
+        br_sync_destroy(&st.sync);
+        return 1;
+    }
+
+    for (;;) {
+        br_lock(&st.sync);
+        bool done = st.eof;
+        br_unlock(&st.sync);
+        if (done) break;
+
+        RosieSocket fd = nm_connect_ws(port);
+        if (fd == ROSIE_INVALID_SOCKET) {
+            br_sleep_ms(600);
+            continue;
+        }
+
+        br_lock(&st.sync);
+        st.ws_fd    = fd;
+        st.ws_ready = true;
+        br_unlock(&st.sync);
+
+        static const char k_hello[] = "{\"event\":\"hello\",\"client\":\"rosie-native-bridge\"}";
+        (void)br_ws_send_masked_text(fd, (const uint8_t *)k_hello, sizeof(k_hello) - 1u);
+
+        RosieWsReader reader;
+        rosie_ws_reader_init(&reader, false);
+        reader.allow_text = true;
+
+        bool alive = true;
+        while (alive) {
+            br_lock(&st.sync);
+            bool stop = st.eof || !st.ws_ready;
+            br_unlock(&st.sync);
+            if (stop) break;
+
+            if (!rosie_sock_wait_io(fd, true, false, 100)) continue;
+            uint8_t tmp[4096];
+            int rc = br_sock_recv(fd, tmp, sizeof(tmp));
+            if (rc == -2) continue;
+            if (rc <= 0) break;
+            if (!rosie_ws_reader_push(&reader, tmp, (size_t)rc)) break;
+
+            for (;;) {
+                RosieWsEvent ev = rosie_ws_reader_next(&reader);
+                if (ev == ROSIE_WS_MSG_NONE) break;
+                if (ev == ROSIE_WS_MSG_TEXT || ev == ROSIE_WS_MSG_BINARY) {
+                    if (!nm_write_msg(reader.msg_buf, reader.msg_len)) {
+                        alive = false;
+                        break;
+                    }
+                } else if (ev == ROSIE_WS_MSG_PING) {
+                    uint8_t pong[140];
+                    size_t plen = rosie_ws_encode_frame(pong, sizeof(pong), ROSIE_WS_OP_PONG, true,
+                                                        reader.ctrl_buf, reader.ctrl_len);
+                    if (plen > 0u) (void)br_sock_send_all(fd, pong, plen, 1000);
+                } else if (ev != ROSIE_WS_MSG_PONG) {
+                    alive = false;
+                    break;
+                }
+            }
+        }
+
+        rosie_ws_reader_clear(&reader);
+        br_lock(&st.sync);
+        st.ws_ready = false;
+        st.ws_fd    = ROSIE_INVALID_SOCKET;
+        br_unlock(&st.sync);
+        rosie_sock_close(fd);
+    }
+
+#ifdef _WIN32
+    WaitForSingleObject(st.sync.th, 1000);
+    CloseHandle(st.sync.th);
+#else
+    pthread_join(st.sync.th, NULL);
+#endif
+    br_sync_destroy(&st.sync);
+    return 0;
 }

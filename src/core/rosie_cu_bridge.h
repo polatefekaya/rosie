@@ -95,6 +95,13 @@ bool rosie_cu_bridge_fill_form(RosieCuBridge *b,
  */
 bool rosie_cu_bridge_parse_observe_json(const char *json, RosieSceneGraph *scene_io);
 
+/* Native Messaging stdio <-> local ws://127.0.0.1:<port>/bridge proxy.
+ * Allows Firefox (162+ HTTPS-First / Mixed-Content strict) and Chromium MV3 extensions to
+ * connect via `browser.runtime.connectNative("rosie_bridge")` with zero TLS/cert friction.
+ * Returns 0 on clean EOF from browser.
+ */
+int rosie_cu_bridge_run_stdio_proxy(uint16_t port);
+
 #ifdef __cplusplus
 }
 #endif

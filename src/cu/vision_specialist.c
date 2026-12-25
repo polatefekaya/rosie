@@ -193,8 +193,10 @@ static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec)
         }
     }
 
-    /* 4) Preferred GUI-tuned order (always prefers F16/BF16 mmproj over Q8_0!), then dynamic ANY local VLM! */
+    /* 4) Preferred GUI-tuned order (always prefers F16/BF16 mmproj over Q8_0!), then dynamic ANY local VLM!
+     * Keep 8B ahead of generic UI-Venus-1.5 so "auto" stays fast & VRAM-friendly even when 30B-A3B is installed. */
     static const char *const k_pref_stems[] = {
+        "UI-Venus-1.5-8B",
         "UI-Venus-1.5",
         "GUI-Owl-1.5",
         "Qwen3VL-8B",
