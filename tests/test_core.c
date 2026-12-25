@@ -31,6 +31,7 @@
 #include "core/rosie_cu_bridge.h"
 #include "core/rosie_cu_bridges.h"
 #include "core/rosie_cu_cdp.h"
+#include "core/rosie_cu_presence.h"
 #include "core/rosie_cu_pty.h"
 #include "core/rosie_mcp.h"
 #include "core/rosie_cu_term.h"
@@ -5928,6 +5929,168 @@ static bool test_core_m20_universal_multi_bridge_pty_mcp_cdp_a11y(void) {
     return true;
 }
 
+/* ---------- Test 38 (Milestone 21): Native Visual Guide, Human-Priority Yield & 5 FPS Stream Gate ---------- */
+
+typedef struct {
+    int         guide_calls;
+    RosieCuRect last_guide_rect;
+    char        last_guide_label[96];
+    int         click_calls;
+    int         llm_busy_on;
+    int         llm_busy_off;
+    bool        user_took_over;
+    int         step;
+    bool        is_guide_test;
+} M21Ctx;
+
+static bool m21_capture_scene(void *ctx, RosieSceneGraph *out, uint32_t *chg) {
+    (void)ctx;
+    rosie_scene_init(out, 1u, 1280, 720, "app", "Settings", 1000u);
+    RosieSceneNode n;
+    memset(&n, 0, sizeof(n));
+    n.role = ROSIE_ROLE_BUTTON;
+    n.source_mask = ROSIE_SRC_A11Y;
+    n.rect = (RosieCuRect){ 420, 180, 140, 36 };
+    n.state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED;
+    rosie_strlcpy(n.label, "Export PDF", sizeof(n.label));
+    rosie_scene_upsert_node(out, &n, 0.5f);
+    if (chg) *chg = 1u;
+    return true;
+}
+
+static void m21_show_guide(void *ctx, RosieCuRect rect, const char *label, uint32_t dur_ms) {
+    (void)dur_ms;
+    M21Ctx *m = (M21Ctx *)ctx;
+    m->guide_calls++;
+    m->last_guide_rect = rect;
+    rosie_strlcpy(m->last_guide_label, label ? label : "", sizeof(m->last_guide_label));
+}
+
+static bool m21_poll_takeover(void *ctx) {
+    M21Ctx *m = (M21Ctx *)ctx;
+    return m->user_took_over;
+}
+
+static void m21_set_llm_busy(void *ctx, bool busy) {
+    M21Ctx *m = (M21Ctx *)ctx;
+    if (busy) m->llm_busy_on++;
+    else      m->llm_busy_off++;
+}
+
+static bool m21_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    M21Ctx *m = (M21Ctx *)ctx;
+    if (sys && strstr(sys, "live task controller")) {
+        rosie_strlcpy(out, "{\"intent\":\"adjust\",\"arg\":\"continue and finish\"}", cap);
+        return true;
+    }
+    if (sys && strstr(sys, "task planner")) {
+        rosie_strlcpy(out, m->is_guide_test ? "Highlight Export PDF" : "Click Export PDF\nFinish", cap);
+        return true;
+    }
+    m->step++;
+    if (m->is_guide_test) {
+        if (strstr(usr, "VISUAL_GUIDE_AVAILABLE")) {
+            rosie_strlcpy(out, "{\"thought\":\"highlight without clicking\",\"action\":\"GUIDE\",\"id\":1,\"arg\":\"Export PDF is here\"}", cap);
+        } else {
+            rosie_strlcpy(out, "{\"thought\":\"done\",\"action\":\"DONE\",\"arg\":\"missing hint\"}", cap);
+        }
+        return true;
+    }
+    if (m->step == 1) {
+        m->user_took_over = true;
+        rosie_strlcpy(out, "{\"thought\":\"click\",\"action\":\"CLICK\",\"id\":1}", cap);
+    } else {
+        rosie_strlcpy(out, "{\"thought\":\"resumed\",\"action\":\"DONE\",\"arg\":\"Resumed cleanly\"}", cap);
+    }
+    return true;
+}
+
+static bool test_core_m21_native_guide_yield_and_5fps_stream(void) {
+    /* 1. Visual Guide spring/fade lifecycle */
+    RosieGuideState gs;
+    rosie_guide_init(&gs);
+    ASSERT_TRUE(!rosie_guide_eval(&gs, 1000LL).visible);
+    rosie_guide_show(&gs, (RosieCuRect){ 420, 180, 140, 36 }, "Export PDF", 3000u, 1000000LL);
+    RosieGuideFrame f_start = rosie_guide_eval(&gs, 1050000LL);
+    RosieGuideFrame f_mid   = rosie_guide_eval(&gs, 2000000LL);
+    RosieGuideFrame f_end   = rosie_guide_eval(&gs, 4200000LL);
+    ASSERT_TRUE(f_start.visible && f_start.scale > 1.0f && f_start.alpha > 0.0f);
+    ASSERT_TRUE(f_mid.visible && f_mid.alpha > 0.99f);
+    ASSERT_TRUE(!f_end.visible);
+
+    /* 2. Human-Priority Yield Guard: suppresses synthetic clicks + jitter, fires on >= 28px move */
+    RosieYieldGuard yg;
+    rosie_yield_init(&yg, 28);
+    rosie_yield_arm(&yg, 500, 500, 1000000LL);
+    ASSERT_TRUE(!rosie_yield_check_pointer(&yg, 508, 506, 1500000LL));
+    rosie_yield_note_synthetic(&yg, 800, 600, 1600000LL);
+    ASSERT_TRUE(!rosie_yield_check_pointer(&yg, 810, 605, 1700000LL));
+    ASSERT_TRUE(rosie_yield_check_pointer(&yg, 900, 605, 2000000LL));
+    ASSERT_TRUE(rosie_yield_is_triggered(&yg));
+
+    /* 3. Zero-Contention 5 FPS Stream Gate */
+    RosieLiveStreamGate sg;
+    rosie_stream_gate_init(&sg, 5u, true);
+    ASSERT_TRUE(!rosie_stream_gate_should_capture(&sg, 1000000LL));
+    rosie_stream_gate_set_session(&sg, true);
+    ASSERT_TRUE(rosie_stream_gate_should_capture(&sg, 1000000LL));
+    ASSERT_TRUE(!rosie_stream_gate_should_capture(&sg, 1100000LL));
+    rosie_stream_gate_set_llm_busy(&sg, true);
+    ASSERT_TRUE(!rosie_stream_gate_should_capture(&sg, 1300000LL));
+    ASSERT_EQ_INT((int)sg.skipped_llm_busy, 1);
+    rosie_stream_gate_set_llm_busy(&sg, false);
+    rosie_stream_gate_set_game_active(&sg, true);
+    ASSERT_TRUE(!rosie_stream_gate_should_capture(&sg, 1500000LL));
+    rosie_stream_gate_set_game_active(&sg, false);
+    ASSERT_TRUE(rosie_stream_gate_should_capture(&sg, 1500000LL));
+    rosie_stream_gate_note_frame(&sg, 1500000LL, 3u, (RosieCuRect){ 10, 20, 100, 50 });
+    ASSERT_TRUE(rosie_stream_gate_is_frame_fresh(&sg, 1600000LL, 250u));
+    ASSERT_TRUE(!rosie_stream_gate_is_frame_fresh(&sg, 2000000LL, 250u));
+
+    /* 4. Natural bilingual guide-intent detection */
+    ASSERT_TRUE(rosie_goal_requests_guide("Show me where the Export PDF button is"));
+    ASSERT_TRUE(rosie_goal_requests_guide("Ayarlar butonu nerede bana göster"));
+    ASSERT_TRUE(!rosie_goal_requests_guide("Click Export PDF and save"));
+
+    /* 5. Live Threaded RosieAgent E2E: GUIDE without clicking + Human-Priority Yield + Resume */
+    M21Ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.is_guide_test = true;
+    RosieAgentHost host;
+    memset(&host, 0, sizeof(host));
+    host.name               = "m21-presence";
+    host.capture_scene      = m21_capture_scene;
+    host.decide_next        = m21_decide;
+    host.sleep_ms           = ma_sleep_zero;
+    host.show_guide         = m21_show_guide;
+    host.poll_user_takeover = m21_poll_takeover;
+    host.set_llm_busy       = m21_set_llm_busy;
+
+    RosieAgent *ag = rosie_agent_new(&host, &ctx);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Show me where Export PDF is", 6u));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(ctx.guide_calls, 1);
+    ASSERT_EQ_INT(ctx.last_guide_rect.x, 420);
+    ASSERT_STR_EQ(ctx.last_guide_label, "Export PDF is here");
+    ASSERT_TRUE(ctx.llm_busy_on >= 1 && ctx.llm_busy_on == ctx.llm_busy_off);
+    rosie_agent_free(ag);
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.is_guide_test = false;
+    ag = rosie_agent_new(&host, &ctx);
+    ASSERT_TRUE(rosie_agent_start(ag, "Click Export PDF and finish", 6u));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_PAUSED; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_PAUSED);
+    ctx.user_took_over = false;
+    ASSERT_TRUE(rosie_agent_steer(ag, "go ahead and finish now"));
+    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    rosie_agent_free(ag);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -5968,6 +6131,7 @@ int main(void) {
     run_case("m19: Task Queue, Split, Carryover, Controls & Resume", test_core_m19_hierarchical_task_queue_controls_and_resume);
     run_case("m19.5: Fluent NL Steer, Auto-Add/Replan, Chat & Voice", test_core_m19_5_fluent_nl_steer_chat_queue_and_voice);
     run_case("m20: Multi-Bridge Registry, PTY+OSC133, MCP, CDP & A11y", test_core_m20_universal_multi_bridge_pty_mcp_cdp_a11y);
+    run_case("m21: Native Visual Guide, Human Yield & 5FPS Stream",    test_core_m21_native_guide_yield_and_5fps_stream);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

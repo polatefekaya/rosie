@@ -466,6 +466,8 @@ static RosieAgentActionKind map_action_name(const char *name) {
         rosie_str_ieq(name, "MCP_TOOL") || rosie_str_ieq(name, "CALL_TOOL") ||
         rosie_str_ieq(name, "PTY_RUN") || rosie_str_ieq(name, "PTY_SEND") ||
         rosie_str_ieq(name, "PTY_READ")) return ROSIE_AG_TOOL;
+    if (rosie_str_ieq(name, "GUIDE") || rosie_str_ieq(name, "HIGHLIGHT") ||
+        rosie_str_ieq(name, "POINT") || rosie_str_ieq(name, "SHOW_ME")) return ROSIE_AG_GUIDE;
     if (rosie_str_ieq(name, "DONE")    || rosie_str_ieq(name, "FINISH")) return ROSIE_AG_DONE;
     if (rosie_str_ieq(name, "ABORT"))  return ROSIE_AG_ABORT;
     return ROSIE_AG_NONE;
@@ -790,6 +792,14 @@ static void build_step_prompt(const RosieAgent *a,
             );
             rosie_str_append(&s, tbuf);
         }
+    }
+    if (rosie_goal_requests_guide(effective_goal)) {
+        rosie_str_append(
+            &s,
+            "VISUAL_GUIDE_AVAILABLE: The user asked you to SHOW/POINT/HIGHLIGHT without clicking! "
+            "Emit {\"thought\":\"...\",\"action\":\"GUIDE\",\"id\":<a11y_id>,\"arg\":\"<short callout>\"} "
+            "(or \"id\":0 and \"arg\":\"<target description>\" for visual fallback) instead of CLICK.\n"
+        );
     }
 
     if (scene && scene->n_nodes > 0u) {
@@ -1378,6 +1388,8 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
         case ROSIE_STEER_ADJUST:
         default:
             rosie_strlcpy(a->steer_notes, si.arg[0] ? si.arg : msg, sizeof(a->steer_notes));
+            a->pause_req           = false;
+            a->snap.yielded_to_user = false;
             a->unchanged_streak    = 0u;
             a->n_banned_sigs       = 0u;
             a->ledger.n_dead_pairs = 0u;
@@ -1805,9 +1817,30 @@ static void *agent_worker_main(void *arg) {
 
             if (atomic_load(&a->stop_req)) continue;
 
+        /* Milestone 21 Native Human-Priority Yield: if the user physically moved the mouse or took
+         * over input before a mutating action, yield politely into PAUSED instead of fighting! */
+        if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ABORT && act.kind != ROSIE_AG_GUIDE &&
+            a->host.poll_user_takeover && a->host.poll_user_takeover(a->host_ctx)) {
+            pthread_mutex_lock(&a->mu);
+            a->pause_req            = true;
+            a->snap.yielded_to_user = true;
+            a->snap.state           = ROSIE_AGENT_PAUSED;
+            rosie_strlcpy(a->snap.channel, "Yield", sizeof(a->snap.channel));
+            rosie_strlcpy(a->snap.status_line, "Yielded to you — say anything or resume when ready",
+                          sizeof(a->snap.status_line));
+            agent_push_trail_locked(a, cur_step, "Yield", "User took control", "paused", true);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            if (a->host.notify_user) {
+                a->host.notify_user(a->host_ctx, "Rosie Paused", "You have the cursor — tell me whenever to continue.", false, false);
+            }
+            continue;
+        }
+
             /* 2) Decide single next step: fast local model by default; stuck/cycle/boundary escalation! */
             char raw_resp[512] = "";
             bool got_dec = false;
+            if (a->host.set_llm_busy) a->host.set_llm_busy(a->host_ctx, true);
             if (should_escalate) {
                 got_dec = a->host.decide_escalate(a->host_ctx, k_agent_sys_prompt, prompt_buf,
                                                   raw_resp, sizeof(raw_resp));
@@ -1827,6 +1860,7 @@ static void *agent_worker_main(void *arg) {
                 a->escalated_last_step = false;
                 pthread_mutex_unlock(&a->mu);
             }
+            if (a->host.set_llm_busy) a->host.set_llm_busy(a->host_ctx, false);
             if (!got_dec || !rosie_agent_parse_action(raw_resp, &act)) {
                 pthread_mutex_lock(&a->mu);
                 agent_push_trail_locked(a, cur_step, should_escalate ? "Escalate" : "Gemma 4",
@@ -1843,6 +1877,26 @@ static void *agent_worker_main(void *arg) {
         }
 
         if (atomic_load(&a->stop_req)) continue;
+
+        /* Milestone 21 Native Human-Priority Yield: if the user physically moved the mouse or took
+         * over input before a mutating action, yield politely into PAUSED instead of fighting! */
+        if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ABORT && act.kind != ROSIE_AG_GUIDE &&
+            a->host.poll_user_takeover && a->host.poll_user_takeover(a->host_ctx)) {
+            pthread_mutex_lock(&a->mu);
+            a->pause_req            = true;
+            a->snap.yielded_to_user = true;
+            a->snap.state           = ROSIE_AGENT_PAUSED;
+            rosie_strlcpy(a->snap.channel, "Yield", sizeof(a->snap.channel));
+            rosie_strlcpy(a->snap.status_line, "Yielded to you — say anything or resume when ready",
+                          sizeof(a->snap.status_line));
+            agent_push_trail_locked(a, cur_step, "Yield", "User took control", "paused", true);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            if (a->host.notify_user) {
+                a->host.notify_user(a->host_ctx, "Rosie Paused", "You have the cursor — tell me whenever to continue.", false, false);
+            }
+            continue;
+        }
 
         /* Auto-normalize SHELL browser URL launches into instant Tier-1 OPEN_URL! */
         if (act.kind == ROSIE_AG_SHELL) {
@@ -3124,6 +3178,65 @@ static void *agent_worker_main(void *arg) {
                 continue;
             }
 
+            case ROSIE_AG_GUIDE: {
+                chan = "Guide";
+                RosieCuRect grect = { 0, 0, 0, 0 };
+                char glabel[96] = "";
+                const RosieSceneNode *gn = NULL;
+                if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes) {
+                    gn = &scene->nodes[act.a11y_id - 1u];
+                } else if (act.arg1[0]) {
+                    gn = rosie_scene_find_label(scene, act.arg1, ROSIE_ROLE_UNKNOWN);
+                }
+                if (gn && gn->rect.w > 2 && gn->rect.h > 2) {
+                    grect = gn->rect;
+                    rosie_strlcpy(glabel, act.arg2[0] ? act.arg2 : (act.arg1[0] ? act.arg1 : gn->label),
+                                  sizeof(glabel));
+                    ok = true;
+                } else if (act.arg1[0] && a->host.visual_ground) {
+                    int32_t vx = -1, vy = -1;
+                    if (a->host.visual_ground(a->host_ctx, act.arg1, &vx, &vy) && vx >= 0 && vy >= 0) {
+                        grect = (RosieCuRect){ vx > 44 ? vx - 44 : 0, vy > 22 ? vy - 22 : 0, 88, 44 };
+                        rosie_strlcpy(glabel, act.arg2[0] ? act.arg2 : act.arg1, sizeof(glabel));
+                        ok = true;
+                    }
+                }
+                if (!glabel[0]) rosie_strlcpy(glabel, "Right here", sizeof(glabel));
+                snprintf(step_desc, sizeof(step_desc), "Highlighted %.64s", glabel);
+                if (ok) {
+                    if (a->host.show_guide) {
+                        a->host.show_guide(a->host_ctx, grect, glabel, ROSIE_GUIDE_DEFAULT_MS);
+                    }
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.guide_rect        = grect;
+                    rosie_strlcpy(a->snap.guide_label, glabel, sizeof(a->snap.guide_label));
+                    a->snap.guide_duration_ms = ROSIE_GUIDE_DEFAULT_MS;
+                    a->snap.guide_seq++;
+                    a->snap.tool_hits++;
+                    a->snap.state = ROSIE_AGENT_DONE;
+                    a->snap.phase = ROSIE_APHASE_DONE;
+                    rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
+                    rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                    agent_push_trail_locked(a, cur_step, chan, step_desc, "guided", true);
+                    agent_snapshot_completed_mission_locked(a);
+                    agent_emit_snapshot_locked(a);
+                    pthread_mutex_unlock(&a->mu);
+                    if (a->host.notify_user) {
+                        a->host.notify_user(a->host_ctx, "Rosie Guide", step_desc, false, false);
+                    }
+                    free(scene);
+                    return NULL;
+                }
+                pthread_mutex_lock(&a->mu);
+                a->unchanged_streak++;
+                rosie_strlcpy(a->recovery_hint, "Could not locate element to highlight — pick an exact A11Y_ELEMENTS id.",
+                              sizeof(a->recovery_hint));
+                agent_push_trail_locked(a, cur_step, chan, step_desc, "not-found", false);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                continue;
+            }
+
             default:
                 break;
         }
@@ -3637,6 +3750,7 @@ void rosie_agent_resume(RosieAgent *a) {
     if (!a) return;
     pthread_mutex_lock(&a->mu);
     a->pause_req = false;
+    a->snap.yielded_to_user = false;
     pthread_cond_broadcast(&a->cv);
     pthread_mutex_unlock(&a->mu);
 }

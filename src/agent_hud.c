@@ -16,6 +16,7 @@
 #include "agent_hud.h"
 
 #include "core/rosie_base.h"
+#include "core/rosie_cu_presence.h"
 #include "core/rosie_dock.h"
 #include "core/rosie_mascot.h"
 #include "core/rosie_physics.h"
@@ -92,6 +93,17 @@ struct VoxAgentHud {
     int64_t            ripple_start_us;
     double             ripple_t;
     uint32_t           last_click_seq;
+
+    /* Native 144 Hz click-through visual coach highlight overlay (0% idle CPU!) */
+    GtkWidget         *guide_win;
+    GtkWidget         *guide_area;
+    guint              guide_tick_id;
+    RosieGuideState    guide_state;
+    uint32_t           last_guide_seq;
+    int                guide_pad_x;
+    int                guide_pad_top;
+    int                guide_box_w;
+    int                guide_box_h;
 
     GtkWidget         *win;
     GtkWidget         *overlay;
@@ -379,6 +391,147 @@ static void hud_trigger_click_ripple(VoxAgentHud *h, int32_t x, int32_t y) {
         h->ripple_tick_id = gtk_widget_add_tick_callback(h->ripple_win, on_ripple_tick, h, NULL);
     }
     gtk_widget_queue_draw(h->ripple_area);
+}
+
+/* ---------- Native 144 Hz Click-Through Visual Guide Overlay (GUIDE action) ---------- */
+
+static void draw_rounded_box(cairo_t *cr, double x, double y, double w, double h, double r) {
+    if (r > w * 0.5) r = w * 0.5;
+    if (r > h * 0.5) r = h * 0.5;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r,     r, -G_PI * 0.5, 0.0);
+    cairo_arc(cr, x + w - r, y + h - r, r,  0.0,        G_PI * 0.5);
+    cairo_arc(cr, x + r,     y + h - r, r,  G_PI * 0.5, G_PI);
+    cairo_arc(cr, x + r,     y + r,     r,  G_PI,       G_PI * 1.5);
+    cairo_close_path(cr);
+}
+
+static void on_draw_guide(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer ud) {
+    (void)area; (void)width; (void)height;
+    VoxAgentHud *h = (VoxAgentHud *)ud;
+    if (!h) return;
+
+    RosieGuideFrame gf = rosie_guide_eval(&h->guide_state, g_get_monotonic_time());
+    if (!gf.visible || gf.alpha <= 0.01f) return;
+
+    VoxRgb cols[3];
+    vox_render_resolve_palette(h->cfg, &h->theme, cols);
+
+    double bx = (double)h->guide_pad_x;
+    double by = (double)h->guide_pad_top;
+    double bw = (double)h->guide_box_w;
+    double bh = (double)h->guide_box_h;
+    double cx = bx + bw * 0.5;
+    double cy = by + bh * 0.5;
+    double sw = bw * (double)gf.scale;
+    double sh = bh * (double)gf.scale;
+    double rx = cx - sw * 0.5;
+    double ry = cy - sh * 0.5;
+    double a  = (double)gf.alpha;
+    double pulse = (double)gf.pulse;
+
+    /* 1. Soft breathing outer Wild Rose luminous halo */
+    draw_rounded_box(cr, rx - 5.0, ry - 5.0, sw + 10.0, sh + 10.0, 14.0);
+    cairo_set_source_rgba(cr, cols[2].r, cols[2].g, cols[2].b, a * (0.20 + 0.14 * pulse));
+    cairo_set_line_width(cr, 7.0 + 2.0 * pulse);
+    cairo_stroke(cr);
+
+    /* 2. Crisp glowing target border */
+    draw_rounded_box(cr, rx - 2.0, ry - 2.0, sw + 4.0, sh + 4.0, 11.0);
+    cairo_set_source_rgba(cr, cols[0].r * 0.35 + 0.65, cols[0].g * 0.35 + 0.65,
+                          cols[0].b * 0.35 + 0.65, a * 0.94);
+    cairo_set_line_width(cr, 2.2);
+    cairo_stroke(cr);
+
+    /* 3. Floating smoked-obsidian callout pill right above the highlighted control */
+    if (h->guide_state.label[0]) {
+        PangoLayout *ly = pango_cairo_create_layout(cr);
+        PangoFontDescription *fd = pango_font_description_from_string("Sans Bold 10.5");
+        pango_layout_set_font_description(ly, fd);
+        pango_layout_set_text(ly, h->guide_state.label, -1);
+        int tw = 0, th = 0;
+        pango_layout_get_pixel_size(ly, &tw, &th);
+        pango_font_description_free(fd);
+
+        double pw = (double)tw + 24.0;
+        double ph = (double)th + 12.0;
+        double px = cx - pw * 0.5;
+        if (px < 6.0) px = 6.0;
+        if (px + pw > (double)width - 6.0) px = (double)width - pw - 6.0;
+        double py = ry - ph - 12.0;
+        if (py < 4.0) py = ry + sh + 12.0;
+
+        draw_rounded_box(cr, px, py, pw, ph, ph * 0.5);
+        cairo_set_source_rgba(cr, 0.07, 0.07, 0.09, a * 0.90);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, cols[2].r, cols[2].g, cols[2].b, a * 0.65);
+        cairo_set_line_width(cr, 1.2);
+        cairo_stroke(cr);
+
+        cairo_set_source_rgba(cr, 0.97, 0.97, 0.99, a * 0.96);
+        cairo_move_to(cr, px + 12.0, py + (ph - (double)th) * 0.5);
+        pango_cairo_show_layout(cr, ly);
+        g_object_unref(ly);
+    }
+}
+
+static gboolean on_guide_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) {
+    (void)w; (void)clk;
+    VoxAgentHud *h = (VoxAgentHud *)ud;
+    if (!h || !h->guide_win) return G_SOURCE_REMOVE;
+    RosieGuideFrame gf = rosie_guide_eval(&h->guide_state, g_get_monotonic_time());
+    if (!gf.visible) {
+        h->guide_tick_id = 0;
+        rosie_guide_clear(&h->guide_state);
+        gtk_widget_set_visible(h->guide_win, FALSE);
+        return G_SOURCE_REMOVE;
+    }
+    gtk_widget_queue_draw(h->guide_area);
+    return G_SOURCE_CONTINUE;
+}
+
+static void hud_trigger_guide_overlay(VoxAgentHud *h, RosieCuRect target, const char *label, uint32_t dur_ms) {
+    if (!h || !h->guide_win || target.w <= 2 || target.h <= 2) return;
+    rosie_guide_show(&h->guide_state, target, label, dur_ms, g_get_monotonic_time());
+
+    const int pad_x = 96;
+    const int pad_top = 56;
+    const int pad_bot = 56;
+    int win_w = target.w + pad_x * 2;
+    int win_h = target.h + pad_top + pad_bot;
+    if (win_w < 260) win_w = 260;
+    if (win_h < 140) win_h = 140;
+
+    int mx = target.x - (win_w - target.w) / 2;
+    int my = target.y - pad_top;
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
+
+    h->guide_pad_x   = target.x - mx;
+    h->guide_pad_top = target.y - my;
+    h->guide_box_w   = target.w;
+    h->guide_box_h   = target.h;
+
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->guide_area), win_w);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->guide_area), win_h);
+    gtk_window_set_default_size(GTK_WINDOW(h->guide_win), win_w, win_h);
+    gtk_layer_set_margin(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_LEFT, mx);
+    gtk_layer_set_margin(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_TOP,  my);
+
+    gtk_widget_set_visible(h->guide_win, TRUE);
+    gtk_window_present(GTK_WINDOW(h->guide_win));
+
+    GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(h->guide_win));
+    if (surf) {
+        cairo_region_t *empty = cairo_region_create();
+        gdk_surface_set_input_region(surf, empty);
+        cairo_region_destroy(empty);
+    }
+
+    if (h->guide_tick_id == 0) {
+        h->guide_tick_id = gtk_widget_add_tick_callback(h->guide_win, on_guide_tick, h, NULL);
+    }
+    gtk_widget_queue_draw(h->guide_area);
 }
 
 /* ---------- Rail & Input Helpers ---------- */
@@ -1079,6 +1232,24 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
     gtk_window_set_child(GTK_WINDOW(h->ripple_win), h->ripple_area);
     gtk_widget_set_visible(h->ripple_win, FALSE);
 
+    /* Dedicated native click-through visual guide overlay (0% idle CPU!) */
+    rosie_guide_init(&h->guide_state);
+    h->guide_win = gtk_application_window_new(app);
+    gtk_window_set_decorated(GTK_WINDOW(h->guide_win), FALSE);
+    gtk_window_set_resizable(GTK_WINDOW(h->guide_win), FALSE);
+    gtk_widget_add_css_class(h->guide_win, "agent-win");
+    gtk_layer_init_for_window(GTK_WINDOW(h->guide_win));
+    gtk_layer_set_layer(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_LAYER_OVERLAY);
+    gtk_layer_set_namespace(GTK_WINDOW(h->guide_win), "rosie-guide");
+    gtk_layer_set_keyboard_mode(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+    gtk_layer_set_exclusive_zone(GTK_WINDOW(h->guide_win), -1);
+    gtk_layer_set_anchor(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_TOP,  TRUE);
+    gtk_layer_set_anchor(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+    h->guide_area = gtk_drawing_area_new();
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->guide_area), on_draw_guide, h, NULL);
+    gtk_window_set_child(GTK_WINDOW(h->guide_win), h->guide_area);
+    gtk_widget_set_visible(h->guide_win, FALSE);
+
     h->css_provider = gtk_css_provider_new();
     gtk_style_context_add_provider_for_display(
         gdk_display_get_default(),
@@ -1105,6 +1276,11 @@ void vox_agent_hud_free(VoxAgentHud *hud) {
         hud->ripple_tick_id = 0;
     }
     if (hud->ripple_win) gtk_window_destroy(GTK_WINDOW(hud->ripple_win));
+    if (hud->guide_tick_id && hud->guide_win) {
+        gtk_widget_remove_tick_callback(hud->guide_win, hud->guide_tick_id);
+        hud->guide_tick_id = 0;
+    }
+    if (hud->guide_win) gtk_window_destroy(GTK_WINDOW(hud->guide_win));
     if (hud->css_provider) {
         gtk_style_context_remove_provider_for_display(
             gdk_display_get_default(),
@@ -1150,6 +1326,15 @@ void vox_agent_hud_on_snapshot(VoxAgentHud *hud, const RosieAgentSnapshot *snap)
             hud_trigger_click_ripple(hud, snap->last_click_x, snap->last_click_y);
         }
         rosie_mascot_jiggle_kick(&hud->mascot, 0.72);
+    }
+
+    /* Native Visual Coach Highlight: draw glowing click-through target ring on GUIDE! */
+    if (snap->guide_seq != hud->last_guide_seq) {
+        hud->last_guide_seq = snap->guide_seq;
+        if (snap->guide_rect.w > 2 && snap->guide_rect.h > 2) {
+            hud_trigger_guide_overlay(hud, snap->guide_rect, snap->guide_label, snap->guide_duration_ms);
+            hud_play_sfx(hud, ROSIE_SFX_WAKE);
+        }
     }
 
     /* Pillar 3: Expressive phase micro-reactions (blink when spotting target, hop on action!) */

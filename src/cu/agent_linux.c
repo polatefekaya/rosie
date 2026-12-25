@@ -9,6 +9,7 @@
 #include "core/rosie_cu_cdp.h"
 #include "core/rosie_cu_contracts.h"
 #include "core/rosie_cu_ground.h"
+#include "core/rosie_cu_presence.h"
 #include "core/rosie_cu_pty.h"
 #include "core/rosie_cu_retina.h"
 #include "core/rosie_cu_term.h"
@@ -101,6 +102,15 @@ struct RosieLinuxAgent {
     RosieCuTermTracker          term_trk;
     char                        term_last_app[96];
     guint                       specialist_idle_timer;
+
+    /* Milestone 21: Native Real-Time Presence (Zero-Copy 5 FPS Stream + Human-Priority Yield) */
+    RosieYieldGuard             yield_guard;
+    RosieLiveStreamGate         stream_gate;
+    pthread_mutex_t             presence_mu;
+    pthread_t                   stream_th;
+    atomic_bool                 stream_stop;
+    bool                        stream_alive;
+    uint32_t                    last_click_seq_seen;
 };
 
 /* ---------- Subprocess & JSON Helpers ---------- */
@@ -511,12 +521,14 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
         }
     }
     if (la->retina && la->retina_be && la->retina_be->acquire_tiles) {
+        pthread_mutex_lock(&la->presence_mu);
         RosieCuFrameMeta meta;
         memset(&meta, 0, sizeof(meta));
         RosieCuTileHash *hashes = (RosieCuTileHash *)calloc(4096u, sizeof(RosieCuTileHash));
         if (hashes) {
             uint32_t nt = la->retina_be->acquire_tiles(la->retina, 60u, &meta, hashes, 4096u);
             if (nt > 0u && meta.width > 0 && meta.height > 0) {
+                la->stream_gate.zero_copy_supported = true;
                 if (!la->tiles_inited || la->tiles.width != meta.width || la->tiles.height != meta.height) {
                     if (la->tiles_inited) rosie_cu_tiles_free(&la->tiles);
                     la->tiles_inited = rosie_cu_tiles_init(&la->tiles, meta.width, meta.height);
@@ -529,6 +541,8 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
                         *changed_tiles_out = (la->tile_frame_seq == 0u) ? 1u : meaningful;
                     }
                     la->tile_frame_seq++;
+                    rosie_stream_gate_note_frame(&la->stream_gate, rosie_time_monotonic_us(),
+                                                 meaningful, (RosieCuRect){ 0, 0, meta.width, meta.height });
                 }
                 /* Refresh RGB snapshot for optional visual fallback */
                 RosieCuRoiImage roi = {0};
@@ -558,6 +572,7 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
             }
             free(hashes);
         }
+        pthread_mutex_unlock(&la->presence_mu);
     }
 
     if (!got_frame) {
@@ -875,6 +890,98 @@ static bool lx_a11y_set_text(void *ctx, const char *label_hint, RosieCuRect rect
     (void)ctx;
     const RosieCuA11yBackend *a11y = rosie_cu_a11y_backend();
     return a11y && a11y->set_text && a11y->set_text(label_hint, rect_hint, text);
+}
+
+static void lx_show_guide(void *ctx, RosieCuRect rect, const char *label, uint32_t duration_ms) {
+    (void)ctx; (void)duration_ms;
+    fprintf(stderr, "rosie-agent: visual guide -> \"%.64s\" @(%d,%d %dx%d)\n",
+            label ? label : "", rect.x, rect.y, rect.w, rect.h);
+    fflush(stderr);
+}
+
+static bool lx_get_cursor_pos(void *ctx, int32_t *x_out, int32_t *y_out);
+
+static bool lx_poll_user_takeover(void *ctx) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la) return false;
+    int32_t cx = -1, cy = -1;
+    bool got_pos = lx_get_cursor_pos(la, &cx, &cy);
+    pthread_mutex_lock(&la->presence_mu);
+    if (got_pos) {
+        (void)rosie_yield_check_pointer(&la->yield_guard, cx, cy, rosie_time_monotonic_us());
+    }
+    bool trig = rosie_yield_is_triggered(&la->yield_guard);
+    pthread_mutex_unlock(&la->presence_mu);
+    return trig;
+}
+
+static void lx_set_llm_busy(void *ctx, bool busy) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la) return;
+    pthread_mutex_lock(&la->presence_mu);
+    rosie_stream_gate_set_llm_busy(&la->stream_gate, busy);
+    pthread_mutex_unlock(&la->presence_mu);
+}
+
+/* Native 5 FPS Zero-Copy GPU Tile-Delta Streamer + Physical Cursor Yield Monitor.
+ * Runs at 0.00% CPU/GPU when idle, pauses during llama.cpp decode, NEVER spawns grim! */
+static void *presence_stream_thread(void *arg) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)arg;
+    RosieCuTileHash *hashes = (RosieCuTileHash *)calloc(4096u, sizeof(RosieCuTileHash));
+    if (!hashes) return NULL;
+
+    while (!atomic_load(&la->stream_stop)) {
+        bool active = false;
+        bool should_cap = false;
+        int64_t now = rosie_time_monotonic_us();
+
+        pthread_mutex_lock(&la->presence_mu);
+        active = la->stream_gate.session_active;
+        if (active) {
+            should_cap = rosie_stream_gate_should_capture(&la->stream_gate, now);
+        }
+        pthread_mutex_unlock(&la->presence_mu);
+
+        if (!active) {
+            rosie_sleep_ms(60);
+            continue;
+        }
+
+        if (should_cap) {
+            int32_t cx = -1, cy = -1;
+            if (lx_get_cursor_pos(la, &cx, &cy)) {
+                pthread_mutex_lock(&la->presence_mu);
+                (void)rosie_yield_check_pointer(&la->yield_guard, cx, cy, rosie_time_monotonic_us());
+                pthread_mutex_unlock(&la->presence_mu);
+            }
+
+            pthread_mutex_lock(&la->presence_mu);
+            if (la->retina && la->retina_be && la->retina_be->acquire_tiles && !la->stream_gate.llm_busy) {
+                RosieCuFrameMeta meta;
+                memset(&meta, 0, sizeof(meta));
+                uint32_t nt = la->retina_be->acquire_tiles(la->retina, 20u, &meta, hashes, 4096u);
+                if (nt > 0u && meta.width > 0 && meta.height > 0) {
+                    if (!la->tiles_inited || la->tiles.width != meta.width || la->tiles.height != meta.height) {
+                        if (la->tiles_inited) rosie_cu_tiles_free(&la->tiles);
+                        la->tiles_inited = rosie_cu_tiles_init(&la->tiles, meta.width, meta.height);
+                    }
+                    if (la->tiles_inited) {
+                        rosie_cu_tiles_update(&la->tiles, &meta, hashes, nt);
+                        uint32_t meaningful = la->tiles.n_dirty > la->tiles.n_cyclic
+                            ? (la->tiles.n_dirty - la->tiles.n_cyclic) : 0u;
+                        la->tile_frame_seq++;
+                        rosie_stream_gate_note_frame(&la->stream_gate, rosie_time_monotonic_us(),
+                                                     meaningful, (RosieCuRect){ 0, 0, meta.width, meta.height });
+                    }
+                }
+            }
+            pthread_mutex_unlock(&la->presence_mu);
+        }
+        rosie_sleep_ms(40);
+    }
+
+    free(hashes);
+    return NULL;
 }
 
 /* Stuck-Only Tiered Planner Escalation (model-agnostic OpenAI-compatible endpoint).
@@ -1626,6 +1733,29 @@ static void lx_on_snapshot(void *ctx, const RosieAgentSnapshot *snap) {
         }
     }
 
+    /* Native Real-Time Presence sync: arm/disarm 5 FPS zero-copy stream & human-priority yield! */
+    {
+        int64_t now_us = rosie_time_monotonic_us();
+        bool is_live = (snap->state == ROSIE_AGENT_RUNNING || snap->state == ROSIE_AGENT_WATCHING);
+        pthread_mutex_lock(&la->presence_mu);
+        if (snap->click_seq != la->last_click_seq_seen) {
+            la->last_click_seq_seen = snap->click_seq;
+            rosie_yield_note_synthetic(&la->yield_guard, snap->last_click_x, snap->last_click_y, now_us);
+        }
+        if (is_live && !la->stream_gate.session_active) {
+            int32_t cx = -1, cy = -1;
+            pthread_mutex_unlock(&la->presence_mu);
+            (void)lx_get_cursor_pos(la, &cx, &cy);
+            pthread_mutex_lock(&la->presence_mu);
+            rosie_yield_arm(&la->yield_guard, cx, cy, now_us);
+            rosie_stream_gate_set_session(&la->stream_gate, true);
+        } else if (!is_live && la->stream_gate.session_active) {
+            rosie_yield_disarm(&la->yield_guard);
+            rosie_stream_gate_set_session(&la->stream_gate, false);
+        }
+        pthread_mutex_unlock(&la->presence_mu);
+    }
+
     /* Keep continuous Chat HUD & memory in lockstep with any parallel background task! */
     pthread_mutex_lock(&la->chat_mu);
     if (rosie_chat_is_active(&la->chat)) {
@@ -1676,6 +1806,14 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     vox_paths_init(&la->paths);
     la->ui_cb = on_ui_snap;
     la->ui_userdata = userdata;
+    pthread_mutex_init(&la->presence_mu, NULL);
+    rosie_yield_init(&la->yield_guard, ROSIE_YIELD_MIN_MOVE_PX);
+    rosie_stream_gate_init(&la->stream_gate, ROSIE_STREAM_DEFAULT_FPS, false);
+    atomic_store(&la->stream_stop, false);
+    if (pthread_create(&la->stream_th, NULL, presence_stream_thread, la) == 0) {
+        la->stream_alive = true;
+    }
+
     rosie_bridges_init(&la->bridges);
     rosie_pty_mgr_init(&la->pty_mgr);
     rosie_mcp_hub_init(&la->mcp_hub);
@@ -1763,6 +1901,9 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .bridges           = &la->bridges,
         .a11y_invoke       = lx_a11y_invoke,
         .a11y_set_text     = lx_a11y_set_text,
+        .show_guide        = lx_show_guide,
+        .poll_user_takeover = lx_poll_user_takeover,
+        .set_llm_busy      = lx_set_llm_busy,
     };
     la->agent = rosie_agent_new(&host, la);
     if (!la->agent) {
@@ -1779,6 +1920,11 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
 
 void rosie_linux_agent_free(RosieLinuxAgent *la) {
     if (!la) return;
+    if (la->stream_alive) {
+        atomic_store(&la->stream_stop, true);
+        pthread_join(la->stream_th, NULL);
+        la->stream_alive = false;
+    }
     if (la->agent) {
         rosie_agent_free(la->agent);
         la->agent = NULL;
@@ -1821,6 +1967,7 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     pthread_mutex_destroy(&la->chat_turn_mu);
     pthread_mutex_destroy(&la->chat_mu);
     pthread_mutex_destroy(&la->cfg_mu);
+    pthread_mutex_destroy(&la->presence_mu);
     free(la);
 }
 

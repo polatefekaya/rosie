@@ -24,6 +24,7 @@
 #include "core/rosie_cu_exec.h"
 #include "core/rosie_cu_ledger.h"
 #include "core/rosie_cu_memory.h"
+#include "core/rosie_cu_presence.h"
 #include "core/rosie_cu_queue.h"
 #include "core/rosie_cu_scene.h"
 #include "core/rosie_cu_tools.h"
@@ -91,6 +92,7 @@ typedef enum {
     ROSIE_AG_GO_BACK,       /* Browser/UI history back (Bridge v2 `back` -> Alt+Left fallback) */
     ROSIE_AG_WAIT_TEXT,     /* Deterministic DOM/text wait (Bridge v2 `wait` -> MutationObserver) */
     ROSIE_AG_TOOL,          /* Invoke any registered Bridge Registry tool (MCP / PTY / IDE / Watcher) */
+    ROSIE_AG_GUIDE,         /* Visually highlight a UI element + speak guidance WITHOUT clicking it */
     ROSIE_AG_DONE,
     ROSIE_AG_ABORT
 } RosieAgentActionKind;
@@ -135,6 +137,11 @@ typedef struct {
     int32_t             last_click_x;       /* screen X of latest OS click (for subtle ripple) */
     int32_t             last_click_y;       /* screen Y of latest OS click */
     uint32_t            click_seq;          /* increments on every OS click */
+    RosieCuRect         guide_rect;         /* active visual-coach highlight rect (GUIDE action) */
+    char                guide_label[96];    /* concise callout shown next to guide_rect */
+    uint32_t            guide_duration_ms;  /* auto-fade duration in ms */
+    uint32_t            guide_seq;          /* increments on every GUIDE highlight */
+    bool                yielded_to_user;    /* true when agent paused because user moved mouse */
     uint32_t            trail_count;
     RosieAgentTrailItem trail[ROSIE_AGENT_TRAIL_CAP];
     uint32_t            a11y_hits;
@@ -258,6 +265,11 @@ typedef struct {
     RosieBridgeRegistry *bridges;
     bool (*a11y_invoke)(void *ctx, const char *label_hint, RosieCuRect rect_hint);
     bool (*a11y_set_text)(void *ctx, const char *label_hint, RosieCuRect rect_hint, const char *text);
+
+    /* ---- Milestone 21: Native Real-Time Desktop Presence (Visual Guide, Human Yield, 5FPS Stream) ---- */
+    void (*show_guide)(void *ctx, RosieCuRect rect, const char *label, uint32_t duration_ms);
+    bool (*poll_user_takeover)(void *ctx);
+    void (*set_llm_busy)(void *ctx, bool busy);
 } RosieAgentHost;
 
 typedef struct RosieAgent RosieAgent;
