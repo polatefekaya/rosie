@@ -1907,7 +1907,12 @@ static void lx_on_snapshot(void *ctx, const RosieAgentSnapshot *snap) {
         pthread_mutex_lock(&la->presence_mu);
         if (snap->click_seq != la->last_click_seq_seen) {
             la->last_click_seq_seen = snap->click_seq;
-            rosie_yield_note_synthetic(&la->yield_guard, snap->last_click_x, snap->last_click_y, now_us);
+            /* ONLY update synthetic cursor echo when the real OS virtual mouse moved!
+             * DOM Bridge & AT-SPI2 clicks do NOT move the OS cursor; overwriting base_x/base_y
+             * with DOM viewport coordinates would falsely trigger "User took control"! */
+            if (snap->last_click_os_pointer) {
+                rosie_yield_note_synthetic(&la->yield_guard, snap->last_click_x, snap->last_click_y, now_us);
+            }
         }
         if (is_live && !la->stream_gate.session_active) {
             int32_t cx = -1, cy = -1;
@@ -1974,7 +1979,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     la->ui_cb = on_ui_snap;
     la->ui_userdata = userdata;
     pthread_mutex_init(&la->presence_mu, NULL);
-    rosie_yield_init(&la->yield_guard, ROSIE_YIELD_MIN_MOVE_PX);
+    rosie_yield_init(&la->yield_guard, 48);
     rosie_stream_gate_init(&la->stream_gate, ROSIE_STREAM_DEFAULT_FPS, false);
     atomic_store(&la->stream_stop, false);
     if (pthread_create(&la->stream_th, NULL, presence_stream_thread, la) == 0) {
@@ -2250,7 +2255,13 @@ void rosie_linux_agent_pause(RosieLinuxAgent *la) {
 }
 
 void rosie_linux_agent_resume(RosieLinuxAgent *la) {
-    if (la && la->agent) rosie_agent_resume(la->agent);
+    if (!la || !la->agent) return;
+    int32_t cx = -1, cy = -1;
+    (void)lx_get_cursor_pos(la, &cx, &cy);
+    pthread_mutex_lock(&la->presence_mu);
+    rosie_yield_arm(&la->yield_guard, cx, cy, rosie_time_monotonic_us());
+    pthread_mutex_unlock(&la->presence_mu);
+    rosie_agent_resume(la->agent);
 }
 
 bool rosie_linux_agent_approve(RosieLinuxAgent *la) {
@@ -2266,7 +2277,13 @@ bool rosie_linux_agent_reply(RosieLinuxAgent *la, const char *text) {
 }
 
 bool rosie_linux_agent_steer(RosieLinuxAgent *la, const char *note) {
-    return la && la->agent && rosie_agent_steer(la->agent, note);
+    if (!la || !la->agent || !note || !*note) return false;
+    int32_t cx = -1, cy = -1;
+    (void)lx_get_cursor_pos(la, &cx, &cy);
+    pthread_mutex_lock(&la->presence_mu);
+    rosie_yield_arm(&la->yield_guard, cx, cy, rosie_time_monotonic_us());
+    pthread_mutex_unlock(&la->presence_mu);
+    return rosie_agent_steer(la->agent, note);
 }
 
 bool rosie_linux_agent_look_cursor(RosieLinuxAgent *la, const char *question,

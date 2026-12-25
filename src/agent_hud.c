@@ -544,9 +544,15 @@ static int hud_rail_items(const VoxAgentHud *h, const char *labels_out[4]) {
         return 3;
     }
     if (h->ui_mode == AGENT_UI_HUB) {
-        labels_out[0] = "Steer";
-        labels_out[1] = (h->snap.state == ROSIE_AGENT_PAUSED) ? "Resume" : "Pause";
-        labels_out[2] = "Stop";
+        if (h->snap.state == ROSIE_AGENT_PAUSED) {
+            labels_out[0] = "Resume";
+            labels_out[1] = "Steer";
+            labels_out[2] = "Stop";
+        } else {
+            labels_out[0] = "Steer";
+            labels_out[1] = "Pause";
+            labels_out[2] = "Stop";
+        }
         return 3;
     }
     return 0;
@@ -572,6 +578,9 @@ static void hud_sync_input_mode(VoxAgentHud *h) {
             interactive ? GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE
                         : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE
         );
+        if (interactive && h->visible) {
+            gtk_window_present(GTK_WINDOW(h->win));
+        }
     }
 
     GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(h->win));
@@ -669,12 +678,9 @@ static void hud_activate_rail_item(VoxAgentHud *h, int idx) {
     }
 
     if (h->ui_mode == AGENT_UI_HUB) {
-        if (idx == 0) {
-            h->ui_mode = AGENT_UI_INPUT;
-            h->input_is_launch = false;
-            hud_show(h);
-        } else if (idx == 1) {
-            if (h->snap.state == ROSIE_AGENT_PAUSED) {
+        bool paused = (h->snap.state == ROSIE_AGENT_PAUSED);
+        if ((paused && idx == 0) || (!paused && idx == 1)) {
+            if (paused) {
                 hud_play_sfx(h, ROSIE_SFX_START);
                 rosie_linux_agent_resume(h->agent);
             } else {
@@ -683,11 +689,14 @@ static void hud_activate_rail_item(VoxAgentHud *h, int idx) {
             }
             h->ui_mode = AGENT_UI_FOLLOW;
             hud_sync_input_mode(h);
+        } else if ((paused && idx == 1) || (!paused && idx == 0)) {
+            h->ui_mode = AGENT_UI_INPUT;
+            h->input_is_launch = false;
+            hud_show(h);
         } else if (idx == 2) {
             hud_play_sfx(h, ROSIE_SFX_CANCEL);
             rosie_linux_agent_stop(h->agent);
-            h->ui_mode = AGENT_UI_FOLLOW;
-            hud_sync_input_mode(h);
+            hud_hide(h);
         }
     }
 }
@@ -1050,19 +1059,17 @@ static gboolean on_agent_key(GtkEventControllerKey *ctrl, guint keyval,
 
     if (keyval == GDK_KEY_Escape) {
         if (h->ui_mode == AGENT_UI_CONFIRM) {
-            hud_activate_rail_item(h, 1);
+            hud_activate_rail_item(h, 2); /* Stop cleanly on Esc */
             return TRUE;
         }
-        if (h->ui_mode == AGENT_UI_INPUT && h->snap.state == ROSIE_AGENT_ASKING) {
+        if (h->ui_mode == AGENT_UI_HUB ||
+            (h->ui_mode == AGENT_UI_INPUT && !h->input_is_launch && state_is_active(h->snap.state))) {
+            hud_play_sfx(h, ROSIE_SFX_CANCEL);
             rosie_linux_agent_stop(h->agent);
+            hud_hide(h);
             return TRUE;
         }
-        if (state_is_active(h->snap.state)) {
-            h->ui_mode = AGENT_UI_FOLLOW;
-            hud_sync_input_mode(h);
-        } else {
-            hud_hide(h);
-        }
+        hud_hide(h);
         return TRUE;
     }
 
@@ -1362,6 +1369,15 @@ void vox_agent_hud_on_snapshot(VoxAgentHud *hud, const RosieAgentSnapshot *snap)
         if (prev != ROSIE_AGENT_ASKING) hud_play_sfx(hud, ROSIE_SFX_WAKE);
         hud->ui_mode = AGENT_UI_INPUT;
         hud->input_is_launch = false;
+        hud_show(hud);
+        return;
+    }
+
+    if (snap->state == ROSIE_AGENT_PAUSED) {
+        if (prev != ROSIE_AGENT_PAUSED) hud_play_sfx(hud, ROSIE_SFX_PAUSE);
+        if (hud->ui_mode != AGENT_UI_INPUT) {
+            hud->ui_mode = AGENT_UI_HUB;
+        }
         hud_show(hud);
         return;
     }

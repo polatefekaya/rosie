@@ -110,6 +110,7 @@ int vox_cmd_edit(const char *config_path, const char *action) {
         g_unlink(paths.live_preview_json);
         g_unlink(paths.stream_text);
         asr->cancel_recording();
+        vox_write_atomic(paths.agent_cmd, "stop");
         vox_compositor_reset_submap();
         vox_paths_clear(&paths);
         return 0;
@@ -305,6 +306,7 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         g_unlink(paths.stream_text);
         g_unlink(paths.auto_submit);
         asr->cancel_recording();
+        vox_write_atomic(paths.agent_cmd, "stop");
         vox_compositor_reset_submap();
     } else {
         fprintf(stderr, "Usage: rosie pause {ptt-start|ptt-stop|rctrl-tap|pause-toggle|toggle|submit|cancel}\n");

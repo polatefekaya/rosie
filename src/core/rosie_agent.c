@@ -1820,26 +1820,6 @@ static void *agent_worker_main(void *arg) {
 
             if (atomic_load(&a->stop_req)) continue;
 
-        /* Milestone 21 Native Human-Priority Yield: if the user physically moved the mouse or took
-         * over input before a mutating action, yield politely into PAUSED instead of fighting! */
-        if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ABORT && act.kind != ROSIE_AG_GUIDE &&
-            a->host.poll_user_takeover && a->host.poll_user_takeover(a->host_ctx)) {
-            pthread_mutex_lock(&a->mu);
-            a->pause_req            = true;
-            a->snap.yielded_to_user = true;
-            a->snap.state           = ROSIE_AGENT_PAUSED;
-            rosie_strlcpy(a->snap.channel, "Yield", sizeof(a->snap.channel));
-            rosie_strlcpy(a->snap.status_line, "Yielded to you — say anything or resume when ready",
-                          sizeof(a->snap.status_line));
-            agent_push_trail_locked(a, cur_step, "Yield", "User took control", "paused", true);
-            agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
-            if (a->host.notify_user) {
-                a->host.notify_user(a->host_ctx, "Rosie Paused", "You have the cursor — tell me whenever to continue.", false, false);
-            }
-            continue;
-        }
-
             /* 2) Decide single next step: fast local model by default; stuck/cycle/boundary escalation! */
             char raw_resp[512] = "";
             bool got_dec = false;
@@ -1882,8 +1862,10 @@ static void *agent_worker_main(void *arg) {
         if (atomic_load(&a->stop_req)) continue;
 
         /* Milestone 21 Native Human-Priority Yield: if the user physically moved the mouse or took
-         * over input before a mutating action, yield politely into PAUSED instead of fighting! */
+         * over input before a mutating action, yield politely into PAUSED instead of fighting!
+         * Never yield on read-only actions (DONE/READ_SCREEN/LOOK/GUIDE) that do not touch input. */
         if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ABORT && act.kind != ROSIE_AG_GUIDE &&
+            act.kind != ROSIE_AG_READ_SCREEN && act.kind != ROSIE_AG_LOOK &&
             a->host.poll_user_takeover && a->host.poll_user_takeover(a->host_ctx)) {
             pthread_mutex_lock(&a->mu);
             a->pause_req            = true;
@@ -2814,6 +2796,7 @@ static void *agent_worker_main(void *arg) {
                                        n->bridge_elem_id > 0u &&
                                        a->host.bridge_click != NULL &&
                                        a->host.bridge_click(a->host_ctx, n->bridge_elem_id, n->label));
+                    bool via_os_ptr = false;
                     if (via_bridge) {
                         chan = "Bridge";
                         ok = true;
@@ -2824,6 +2807,7 @@ static void *agent_worker_main(void *arg) {
                         ok = true;
                     } else if (a->host.input && a->host.input->click) {
                         ok = a->host.input->click(cx, cy, 1, false);
+                        via_os_ptr = ok;
                     }
                     if (ok) {
                         pthread_mutex_lock(&a->mu);
@@ -2832,6 +2816,7 @@ static void *agent_worker_main(void *arg) {
                         a->snap.phase = ROSIE_APHASE_ACTING;
                         a->snap.last_click_x = cx;
                         a->snap.last_click_y = cy;
+                        a->snap.last_click_os_pointer = via_os_ptr;
                         a->snap.click_seq++;
                         rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
@@ -2879,12 +2864,14 @@ static void *agent_worker_main(void *arg) {
                                    sem_hit->bridge_elem_id > 0u &&
                                    a->host.bridge_click != NULL &&
                                    a->host.bridge_click(a->host_ctx, sem_hit->bridge_elem_id, sem_hit->label));
+                    bool via_os_ptr = false;
                     if (via_br) {
                         chan = "Bridge";
                         ok = true;
                     } else if (a->host.input && a->host.input->click) {
                         chan = "A11y";
                         ok = a->host.input->click(cx, cy, 1, false);
+                        via_os_ptr = ok;
                     }
                     if (ok) {
                         pthread_mutex_lock(&a->mu);
@@ -2893,6 +2880,7 @@ static void *agent_worker_main(void *arg) {
                         a->snap.phase = ROSIE_APHASE_ACTING;
                         a->snap.last_click_x = cx;
                         a->snap.last_click_y = cy;
+                        a->snap.last_click_os_pointer = via_os_ptr;
                         a->snap.click_seq++;
                         rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
@@ -2931,6 +2919,7 @@ static void *agent_worker_main(void *arg) {
                         a->snap.phase = ROSIE_APHASE_ACTING;
                         a->snap.last_click_x = vx;
                         a->snap.last_click_y = vy;
+                        a->snap.last_click_os_pointer = true;
                         a->snap.click_seq++;
                         rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);

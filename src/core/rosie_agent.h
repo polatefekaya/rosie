@@ -134,9 +134,10 @@ typedef struct {
     char                status_line[220];   /* current action / thought / summary */
     char                prompt_text[220];   /* ASK question or Tier-2 confirm description */
     char                last_notice[200];   /* latest NOTIFY / update message */
-    int32_t             last_click_x;       /* screen X of latest OS click (for subtle ripple) */
-    int32_t             last_click_y;       /* screen Y of latest OS click */
-    uint32_t            click_seq;          /* increments on every OS click */
+    int32_t             last_click_x;       /* screen X of latest click (for subtle ripple) */
+    int32_t             last_click_y;       /* screen Y of latest click */
+    uint32_t            click_seq;          /* increments on every click */
+    bool                last_click_os_pointer; /* true ONLY when OS virtual mouse actually moved */
     RosieCuRect         guide_rect;         /* active visual-coach highlight rect (GUIDE action) */
     char                guide_label[96];    /* concise callout shown next to guide_rect */
     uint32_t            guide_duration_ms;  /* auto-fade duration in ms */
