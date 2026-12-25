@@ -601,6 +601,12 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
 
     struct llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = want_layers;
+    if (vplan.offloaded_to_ram || (want_layers >= 0 && want_layers < 999)) {
+        /* Disable mmap when splitting layers across VRAM+RAM so GPU-resident layers don't
+         * pollute the OS page cache past physical RAM and cause disk page-fault thrashing! */
+        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+        mparams.lazy_mode = LLAMA_LAZY_MODE_OFF;
+    }
     if (vplan.offloaded_to_ram) {
         fprintf(stderr, "rosie-gemma: VRAM-aware RAM offload -> %d/%d layers on GPU, %d in RAM (mmproj=%s, est_vram=%lluMiB, est_ram=%lluMiB)\n",
                 vplan.gpu_layers, vplan.total_layers, vplan.ram_layers,
