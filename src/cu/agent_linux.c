@@ -511,7 +511,13 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
     /* 2b) Milestone 17: Universal Semantic UI Bridge (DOM/Electron/Editor) when connected! */
     if (la->bridge && rosie_cu_bridge_connected(la->bridge) &&
         !rosie_cu_app_is_terminal(scene_out->app_id)) {
-        (void)rosie_cu_bridge_observe(la->bridge, scene_out, 350);
+        uint32_t before_n = scene_out->n_nodes;
+        bool brok = rosie_cu_bridge_observe(la->bridge, scene_out, 700);
+        fprintf(stderr, "rosie-agent: bridge observe (%s) -> ok=%d elems=+%u url=%.80s\n",
+                scene_out->app_id[0] ? scene_out->app_id : "?", brok ? 1 : 0,
+                scene_out->n_nodes > before_n ? (scene_out->n_nodes - before_n) : 0u,
+                scene_out->url);
+        fflush(stderr);
     }
 
     /* 3) Perceptual screen capture + Vulkan/C17 tile diff (for deterministic no-op loop guard!) */

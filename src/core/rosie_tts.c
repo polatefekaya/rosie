@@ -850,6 +850,10 @@ static bool synthesize_external_engine(RosieTts *tts,
 
     char sp_str[32];
     snprintf(sp_str, sizeof(sp_str), "%.2f", (double)((speed >= 0.5f && speed <= 2.0f) ? speed : 1.0f));
+    /* Locale-independent decimal dot (fixes tr_TR.UTF-8 comma formatting "1,08" breaking Python/JSON!). */
+    for (char *p = sp_str; *p; p++) {
+        if (*p == ',') *p = '.';
+    }
 
     const char *eff_lang  = (lang && *lang) ? lang : "en";
     const char *eff_voice = (voice && *voice) ? voice : "default";

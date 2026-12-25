@@ -400,44 +400,49 @@
     return { ok: filled > 0, filled, submitted };
   }
 
-  api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  function dispatchMessage(msg) {
     const op = msg && msg.op;
     if (op === "wait") {
-      (async () => {
-        try {
-          const res = await waitForText(msg.text, msg.timeout_ms);
-          sendResponse(res);
-        } catch (err) {
-          sendResponse({ ok: false, error: String(err || "wait error") });
-        }
-      })();
-      return true;
+      return waitForText(msg.text, msg.timeout_ms).catch((err) => ({
+        ok: false,
+        error: String(err || "wait error"),
+      }));
     }
-
     try {
-      if (op === "observe") {
-        sendResponse(observeDom());
-      } else if (op === "click") {
-        sendResponse(clickElement(msg.elem, msg.label));
-      } else if (op === "type") {
-        sendResponse(typeElement(msg.elem, msg.text, Boolean(msg.submit)));
-      } else if (op === "scroll") {
+      if (op === "observe") return observeDom();
+      if (op === "click") return clickElement(msg.elem, msg.label);
+      if (op === "type") return typeElement(msg.elem, msg.text, Boolean(msg.submit));
+      if (op === "scroll") {
         const dy = (Number(msg.dy) || 4) * 140;
         window.scrollBy({ top: dy, behavior: "instant" });
-        sendResponse({ ok: true });
-      } else if (op === "read") {
-        sendResponse(readVisibleText());
-      } else if (op === "back") {
-        window.history.back();
-        sendResponse({ ok: true });
-      } else if (op === "fill_form") {
-        sendResponse(fillForm(msg.fields, msg.submit_elem, msg.submit_label));
-      } else {
-        sendResponse({ ok: false, error: "unknown op" });
+        return { ok: true };
       }
+      if (op === "read") return readVisibleText();
+      if (op === "back") {
+        window.history.back();
+        return { ok: true };
+      }
+      if (op === "fill_form") {
+        return fillForm(msg.fields, msg.submit_elem, msg.submit_label);
+      }
+      return { ok: false, error: "unknown op" };
     } catch (err) {
-      sendResponse({ ok: false, error: String(err || "content error") });
+      return { ok: false, error: String(err || "content error") };
     }
-    return false;
-  });
+  }
+
+  /* Firefox MV3 (`browser.*`) expects a returned Promise; Chromium (`chrome.*`) uses sendResponse(). */
+  if (typeof browser !== "undefined" && browser.runtime && browser.runtime.onMessage) {
+    browser.runtime.onMessage.addListener((msg) => Promise.resolve(dispatchMessage(msg)));
+  } else {
+    api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      const out = dispatchMessage(msg);
+      if (out && typeof out.then === "function") {
+        out.then((res) => sendResponse(res)).catch((err) => sendResponse({ ok: false, error: String(err) }));
+        return true;
+      }
+      sendResponse(out);
+      return false;
+    });
+  }
 })();
