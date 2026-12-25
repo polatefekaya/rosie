@@ -7275,7 +7275,7 @@ static bool test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate(void) {
     in_30b.total_layers     = 48u;
     RosieVramPlan p_30b = rosie_hw_plan_vram_offload(&in_30b);
     ASSERT_TRUE(p_30b.offloaded_to_ram && p_30b.mmproj_on_gpu);
-    ASSERT_TRUE(p_30b.gpu_layers >= 14 && p_30b.gpu_layers <= 22);
+    ASSERT_TRUE(p_30b.gpu_layers >= 8 && p_30b.gpu_layers <= 20);
     ASSERT_EQ_INT(p_30b.gpu_layers + p_30b.ram_layers, 48);
     ASSERT_TRUE(p_30b.est_vram_used_mb <= (in_30b.vram_free_mb - in_30b.vram_reserve_mb) + 64ULL);
 
@@ -7285,7 +7285,7 @@ static bool test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate(void) {
     in_8gb.vram_reserve_mb = 768u;
     RosieVramPlan p_8gb = rosie_hw_plan_vram_offload(&in_8gb);
     ASSERT_TRUE(p_8gb.offloaded_to_ram && p_8gb.mmproj_on_gpu);
-    ASSERT_TRUE(p_8gb.gpu_layers >= 24 && p_8gb.gpu_layers < 36);
+    ASSERT_TRUE(p_8gb.gpu_layers >= 20 && p_8gb.gpu_layers < 36);
     ASSERT_EQ_INT(p_8gb.gpu_layers + p_8gb.ram_layers, 36);
 
     /* 2d. 4 GB / tiny GPU (1.2 GiB free) -> safe pure-RAM fallback (zero OOM!) */

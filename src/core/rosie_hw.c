@@ -369,14 +369,17 @@ RosieVramPlan rosie_hw_plan_vram_offload(const RosieVramPlanInput *in) {
         return out;
     }
 
-    /* Partial GPU + RAM overflow: reserve ~10% of weight bytes for shared embed/head overhead */
-    double per_layer_mb = ((double)model_mb * 0.90) / (double)total_l;
+    /* Partial GPU + RAM overflow: llama.cpp keeps output/norm tensors (~6% of model) on GPU too,
+     * so subtract head overhead from weight_budget_mb and divide by true per-layer weight! */
+    uint64_t head_overhead_mb = model_mb / 16ULL;
+    uint64_t layer_budget_mb  = (weight_budget_mb > head_overhead_mb) ? (weight_budget_mb - head_overhead_mb) : 0ULL;
+    double per_layer_mb       = (double)model_mb / (double)total_l;
     if (per_layer_mb < 1.0) per_layer_mb = 1.0;
-    int fit_layers = (int)((double)weight_budget_mb / per_layer_mb);
+    int fit_layers = (int)((double)layer_budget_mb / per_layer_mb);
     if (fit_layers < 0) fit_layers = 0;
     if (fit_layers >= total_l) fit_layers = total_l - 1;
 
-    uint64_t gpu_w = (uint64_t)((double)fit_layers * per_layer_mb + 0.5);
+    uint64_t gpu_w = head_overhead_mb + (uint64_t)((double)fit_layers * per_layer_mb + 0.5);
     if (gpu_w > model_mb) gpu_w = model_mb;
     out.gpu_layers       = fit_layers;
     out.ram_layers       = total_l - fit_layers;
