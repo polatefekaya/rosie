@@ -34,15 +34,21 @@ struct RosieVisionSpecialist {
     bool            enable_cascade;
     bool            enable_ocr_propose;
     bool            enable_4k_quadrants;
+    bool            enable_micro_zoom;
+    bool            enable_geom_router;
     bool            enable_foveal_kv;
     bool            enable_beam_search;
     bool            enable_backtrack;
     bool            enable_prior_expand;
 
-    RosieVisionPriorExpandFn prior_cb;
-    void                    *prior_ud;
-    RosieVisionTextProposeFn text_prop_cb;
-    void                    *text_prop_ud;
+    RosieVisionPriorExpandFn    prior_cb;
+    void                       *prior_ud;
+    RosieVisionPriorImgExpandFn prior_img_cb;
+    void                       *prior_img_ud;
+    RosieVisionGeomRouterFn     geom_router_cb;
+    void                       *geom_router_ud;
+    RosieVisionTextProposeFn    text_prop_cb;
+    void                       *text_prop_ud;
     RosieCuVisionMeta        last_meta;
     bool                     has_last_meta;
 
@@ -335,6 +341,28 @@ static bool parse_worker_text_json(RosieVisionSpecialist *vs, const char *json_l
     return true;
 }
 
+static bool worker_ask_text_locked(RosieVisionSpecialist *vs,
+                                   const char *sys_p, const char *usr_p, int max_tok,
+                                   char *text_out, size_t text_cap) {
+    char p_sys[320], p_usr[320];
+    snprintf(p_sys, sizeof(p_sys), "%s/sys_txt.txt", vs->tmp_dir);
+    snprintf(p_usr, sizeof(p_usr), "%s/usr_txt.txt", vs->tmp_dir);
+    if (!write_bin_file(p_sys, sys_p, strlen(sys_p)) ||
+        !write_bin_file(p_usr, usr_p, strlen(usr_p))) {
+        return false;
+    }
+    fprintf(vs->to_child, "TEXT %d %s %s\n", max_tok, p_sys, p_usr);
+    fflush(vs->to_child);
+
+    char line[2048] = "";
+    if (!fgets(line, sizeof(line), vs->from_child)) {
+        stop_worker_locked(vs);
+        return false;
+    }
+    /* Pass NULL for vs so text routing never overwrites vision coordinate logit telemetry! */
+    return parse_worker_text_json(NULL, line, text_out, text_cap);
+}
+
 static bool worker_ask1_locked(RosieVisionSpecialist *vs,
                                const uint8_t *rgb, int32_t w, int32_t h,
                                const char *sys_p, const char *usr_p, int max_tok,
@@ -479,6 +507,64 @@ static bool spec_be_expand_prior(void *ctx, const char *instruction, char *hint_
     return vs->prior_cb(vs->prior_ud, instruction, hint_out, hint_cap);
 }
 
+static void sanitize_cue_phrase(char *s) {
+    if (!s) return;
+    for (char *p = s; *p; p++) {
+        if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+        else if (*p == '"' || *p == '`') *p = ' ';
+    }
+    rosie_str_trim_inplace(s);
+    /* Reject JSON / raw coordinate dumps so a malformed cue never pollutes Stage-1 */
+    if (s[0] == '{' || s[0] == '[' || strstr(s, "box_2d") != NULL) {
+        s[0] = '\0';
+    }
+}
+
+static bool spec_be_expand_prior_img(void *ctx,
+                                     const uint8_t *rgb, int32_t w, int32_t h,
+                                     const char *instruction,
+                                     char *hint_out, size_t hint_cap) {
+    RosieVisionSpecialist *vs = (RosieVisionSpecialist *)ctx;
+    if (!vs || !rgb || w <= 0 || h <= 0 || !instruction || !hint_out || hint_cap < 8u) return false;
+    hint_out[0] = '\0';
+    if (vs->prior_img_cb) {
+        if (vs->prior_img_cb(vs->prior_img_ud, rgb, w, h, instruction, hint_out, hint_cap)) {
+            sanitize_cue_phrase(hint_out);
+            return hint_out[0] != '\0';
+        }
+        return false;
+    }
+    /* Universal zero-extra-VRAM fallback: ask the active VLM worker itself for a short visual cue! */
+    static const char *const k_sys_cue =
+        "You are a UI visual assistant. Given a screenshot and a user request, name the exact visible "
+        "text label, icon glyph, or visual feature of the target control on screen. "
+        "Reply ONLY with a concise phrase (max 8 words), plain text, NO coordinates and NO JSON.";
+    char usr_cue[512];
+    snprintf(usr_cue, sizeof(usr_cue),
+             "What visible UI label or icon on this screenshot matches: %s", instruction);
+    char raw_cue[256] = "";
+    if (!worker_ask1_locked(vs, rgb, w, h, k_sys_cue, usr_cue, 28, raw_cue, sizeof(raw_cue))) {
+        return false;
+    }
+    sanitize_cue_phrase(raw_cue);
+    if (!raw_cue[0]) return false;
+    rosie_strlcpy(hint_out, raw_cue, hint_cap);
+    return true;
+}
+
+static bool spec_be_route_geometry(void *ctx,
+                                   const char *sys_prompt,
+                                   const char *instruction,
+                                   char *plan_json_out, size_t out_cap) {
+    RosieVisionSpecialist *vs = (RosieVisionSpecialist *)ctx;
+    if (!vs || !sys_prompt || !instruction || !plan_json_out || out_cap < 16u) return false;
+    if (vs->geom_router_cb) {
+        return vs->geom_router_cb(vs->geom_router_ud, sys_prompt, instruction, plan_json_out, out_cap);
+    }
+    /* Universal zero-extra-VRAM fallback: reuse the active VLM worker's cached-prefix TEXT engine! */
+    return worker_ask_text_locked(vs, sys_prompt, instruction, 72, plan_json_out, out_cap);
+}
+
 static size_t spec_be_propose_text(void *ctx,
                                    const uint8_t *screen_rgb, int32_t W, int32_t H,
                                    const char *instruction,
@@ -500,10 +586,12 @@ RosieVisionSpecialist *rosie_vision_specialist_new(void) {
     vs->enable_cascade      = true;
     vs->enable_ocr_propose  = true;
     vs->enable_4k_quadrants = true;
+    vs->enable_micro_zoom   = true;
+    vs->enable_geom_router  = true;
     vs->enable_foveal_kv    = false;
     vs->enable_beam_search  = false;
     vs->enable_backtrack    = false;
-    vs->enable_prior_expand = false;
+    vs->enable_prior_expand = true;
     pthread_mutex_init(&vs->mu, NULL);
     const char *rt = g_get_user_runtime_dir();
     snprintf(vs->tmp_dir, sizeof(vs->tmp_dir), "%s/rosie-vspec", rt ? rt : "/tmp");
@@ -522,6 +610,8 @@ void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieCon
     vs->enable_cascade      = cfg->agent_vision_cascade;
     vs->enable_ocr_propose  = cfg->agent_vision_ocr_propose;
     vs->enable_4k_quadrants = cfg->agent_vision_4k_quadrants;
+    vs->enable_micro_zoom   = cfg->agent_vision_micro_zoom;
+    vs->enable_geom_router  = cfg->agent_vision_geom_router;
     vs->enable_foveal_kv    = cfg->agent_vision_foveal_kv;
     vs->enable_beam_search  = cfg->agent_vision_beam_search;
     vs->enable_backtrack    = cfg->agent_vision_backtrack;
@@ -537,6 +627,26 @@ void rosie_vision_specialist_set_prior_expander(RosieVisionSpecialist *vs,
     pthread_mutex_lock(&vs->mu);
     vs->prior_cb = cb;
     vs->prior_ud = userdata;
+    pthread_mutex_unlock(&vs->mu);
+}
+
+void rosie_vision_specialist_set_prior_img_expander(RosieVisionSpecialist *vs,
+                                                    RosieVisionPriorImgExpandFn cb,
+                                                    void *userdata) {
+    if (!vs) return;
+    pthread_mutex_lock(&vs->mu);
+    vs->prior_img_cb = cb;
+    vs->prior_img_ud = userdata;
+    pthread_mutex_unlock(&vs->mu);
+}
+
+void rosie_vision_specialist_set_geom_router(RosieVisionSpecialist *vs,
+                                             RosieVisionGeomRouterFn cb,
+                                             void *userdata) {
+    if (!vs) return;
+    pthread_mutex_lock(&vs->mu);
+    vs->geom_router_cb = cb;
+    vs->geom_router_ud = userdata;
     pthread_mutex_unlock(&vs->mu);
 }
 
@@ -608,6 +718,8 @@ bool rosie_vision_specialist_ground_ex(RosieVisionSpecialist *vs,
         .ask_vision_proposals    = spec_be_propose,
         .get_last_meta           = spec_be_get_meta,
         .expand_visual_prior     = vs->prior_cb ? spec_be_expand_prior : NULL,
+        .expand_visual_prior_img = spec_be_expand_prior_img,
+        .route_geometry          = spec_be_route_geometry,
         .propose_text_candidates = vs->text_prop_cb ? spec_be_propose_text : NULL,
     };
 
@@ -619,6 +731,8 @@ bool rosie_vision_specialist_ground_ex(RosieVisionSpecialist *vs,
     spec.enable_cascade      = vs->enable_cascade;
     spec.enable_ocr_propose  = vs->enable_ocr_propose;
     spec.enable_4k_quadrants = vs->enable_4k_quadrants;
+    spec.enable_micro_zoom   = vs->enable_micro_zoom;
+    spec.enable_geom_router  = vs->enable_geom_router;
     spec.enable_foveal_kv    = vs->enable_foveal_kv;
     spec.enable_beam_search  = vs->enable_beam_search;
     spec.enable_backtrack    = vs->enable_backtrack;

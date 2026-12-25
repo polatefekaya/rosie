@@ -6501,6 +6501,351 @@ static bool test_core_m23_zero_regression_cascade_ocr_quadrants_and_hover(void) 
     return true;
 }
 
+/* ---------- Milestone 24: Tier 1A (3.5x Micro-Zoom + Smart <=1480px), Tier 1B (4-Primitive Geom Router), Tier 1C (Post-S2 Vision Cue) ---------- */
+
+typedef struct {
+    int               scenario; /* 0=RANGE ok, 1=RANGE square fallback, 2=INTERSECT ok, 3=INTERSECT bad L-axis fallback,
+                                   4=CONTAINER ok, 5=CONTAINER low-conf fallback, 6=MICRO_ZOOM ok, 7=MICRO_ZOOM >48px reject,
+                                   8=PRIOR_EXPAND win, 9=PRIOR_EXPAND skipped on confident S2, 10=compact <=1480px tiny zoom */
+    int               s1_calls;
+    int               s2_calls;
+    int               micro_calls;
+    int               prior_img_calls;
+    int               router_calls;
+    RosieCuVisionMeta cur_meta;
+} M24Mock;
+
+static bool m24_route_geom(void *ctx, const char *sys_p, const char *instr, char *out, size_t cap) {
+    (void)sys_p; (void)instr;
+    M24Mock *m = (M24Mock *)ctx;
+    m->router_calls++;
+    if (m->scenario == 0 || m->scenario == 1) {
+        rosie_strlcpy(out, "{\"kind\":\"range\",\"primary\":\"volume slider track\",\"t\":0.75}", cap);
+    } else if (m->scenario == 2 || m->scenario == 3) {
+        rosie_strlcpy(out, "{\"kind\":\"intersection\",\"primary\":\"column C header\",\"secondary\":\"row 5 header\"}", cap);
+    } else if (m->scenario == 4 || m->scenario == 5) {
+        rosie_strlcpy(out, "{\"kind\":\"container\",\"primary\":\"right Properties pane\",\"secondary\":\"collapse icon\"}", cap);
+    } else {
+        rosie_strlcpy(out, "{\"kind\":\"direct\"}", cap);
+    }
+    return true;
+}
+
+static bool m24_ask1(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                     const char *sys_p, const char *usr_p, int max_tok, char *out, size_t cap) {
+    (void)rgb; (void)w; (void)h; (void)sys_p; (void)max_tok;
+    M24Mock *m = (M24Mock *)ctx;
+    m->s1_calls++;
+    if (m->scenario == 0) {
+        /* Horizontal slider track at x=[200..600] (w=400), y=[500..520] (h=20) on 1920x1080 */
+        rosie_strlcpy(out, "{\"box_2d\": [104, 463, 312, 481]}", cap);
+        m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.10, 0.90, 2u };
+        return true;
+    }
+    if (m->scenario == 1) {
+        if (strstr(usr_p, "entire bar/track")) {
+            /* Bad square box (30x30px) -> fails aspect-ratio invariant, MUST fall back to DIRECT! */
+            rosie_strlcpy(out, "{\"box_2d\": [500, 500, 515, 528]}", cap);
+        } else {
+            rosie_strlcpy(out, "{\"box_2d\": [400, 400, 460, 460]}", cap);
+        }
+        m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.10, 0.90, 2u };
+        return true;
+    }
+    if (m->scenario == 2) {
+        /* Valid L-axis: column C header at (600, 100), row 5 header at (80, 450) */
+        m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.10, 0.90, 2u };
+        if (strstr(usr_p, "column C")) {
+            rosie_strlcpy(out, "{\"box_2d\": [300, 80, 325, 105]}", cap);
+        } else {
+            rosie_strlcpy(out, "{\"box_2d\": [30, 405, 54, 430]}", cap);
+        }
+        return true;
+    }
+    if (m->scenario == 3) {
+        /* Inverted L-axis (col header below row header!) -> fails invariant, falls back to DIRECT! */
+        m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.10, 0.90, 2u };
+        if (strstr(usr_p, "column C")) {
+            rosie_strlcpy(out, "{\"box_2d\": [300, 700, 325, 725]}", cap);
+        } else if (strstr(usr_p, "row 5")) {
+            rosie_strlcpy(out, "{\"box_2d\": [40, 200, 60, 220]}", cap);
+        } else {
+            rosie_strlcpy(out, "{\"box_2d\": [500, 500, 560, 560]}", cap);
+        }
+        return true;
+    }
+    if (m->scenario == 4 || m->scenario == 5) {
+        if (strstr(usr_p, "panel, pane, or window")) {
+            /* Right pane: x=[1200..1900], y=[100..900] on 1920x1080 -> norm [625, 93, 990, 833] */
+            rosie_strlcpy(out, "{\"box_2d\": [625, 93, 990, 833]}", cap);
+            m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.10, 0.90, 2u };
+            return true;
+        }
+        if (strstr(usr_p, "collapse icon")) {
+            /* Inside cropped container (~840x992): place icon at center (500, 500) */
+            rosie_strlcpy(out, "{\"box_2d\": [480, 480, 520, 520]}", cap);
+            m->cur_meta = (m->scenario == 5)
+                ? (RosieCuVisionMeta){ 1.20, 1.40, 0.05, 2u }
+                : (RosieCuVisionMeta){ 0.08, 0.10, 0.90, 2u };
+            return true;
+        }
+        /* Full-screen DIRECT fallback */
+        rosie_strlcpy(out, "{\"box_2d\": [200, 200, 260, 260]}", cap);
+        m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.10, 0.90, 2u };
+        return true;
+    }
+    if (m->scenario == 8) {
+        if (strstr(usr_p, "UI cue:")) {
+            /* Cued Stage-1 jumps to true Fillet icon at (75%, 30%)! */
+            rosie_strlcpy(out, "{\"box_2d\": [740, 290, 760, 310]}", cap);
+            m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.12, 0.90, 2u };
+            return true;
+        }
+        /* Initial Stage-1 guesses wrong region at (15%, 15%) */
+        rosie_strlcpy(out, "{\"box_2d\": [140, 140, 160, 160]}", cap);
+        m->cur_meta = (RosieCuVisionMeta){ 1.05, 1.25, 0.10, 2u };
+        return true;
+    }
+    if (m->scenario == 10) {
+        /* Tiny 16x16px box on a 1280x720 compact display -> MUST NOT skip Stage-2! */
+        rosie_strlcpy(out, "{\"box_2d\": [494, 489, 506, 511]}", cap);
+        m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.10, 0.90, 2u };
+        return true;
+    }
+    /* Default scenarios 6, 7, 9: center of 1920x1080 */
+    rosie_strlcpy(out, "{\"box_2d\": [490, 490, 510, 510]}", cap);
+    m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.10, 0.90, 2u };
+    return true;
+}
+
+static bool m24_ask2(void *ctx, const uint8_t *rgb1, int32_t w1, int32_t h1,
+                     const uint8_t *rgb2, int32_t w2, int32_t h2,
+                     const char *sys_p, const char *usr_p, int max_tok, char *out, size_t cap) {
+    (void)rgb1; (void)w1; (void)h1; (void)rgb2; (void)w2; (void)h2; (void)sys_p; (void)max_tok;
+    M24Mock *m = (M24Mock *)ctx;
+    /* Distinguish Stage-3 3.5x micro-zoom (Image 1 is <=512x512 square context!) from Stage-2 (Image 1 is 640x360) */
+    bool is_micro = (w1 <= 512 && h1 <= 512 && w1 == h1);
+    if (is_micro) {
+        m->micro_calls++;
+        m->cur_meta = (RosieCuVisionMeta){ 0.06, 0.09, 0.92, 2u };
+        if (m->scenario == 6) {
+            /* Small crisp 10px local correction inside 220x220 micro patch -> ACCEPTED! */
+            rosie_strlcpy(out, "{\"box_2d\": [535, 535, 555, 555]}", cap);
+        } else {
+            /* Wild 90px hallucinated jump to corner of micro patch -> REJECTED by 48px guard! */
+            rosie_strlcpy(out, "{\"box_2d\": [20, 20, 40, 40]}", cap);
+        }
+        return true;
+    }
+    m->s2_calls++;
+    if (m->scenario == 0) {
+        /* Exact refined track box inside Stage-2 crop: elongated horizontal bar */
+        m->cur_meta = (RosieCuVisionMeta){ 0.06, 0.10, 0.92, 2u };
+        rosie_strlcpy(out, "{\"box_2d\": [200, 485, 800, 515]}", cap);
+        return true;
+    }
+    if (m->scenario == 1 && strstr(usr_p, "entire bar/track")) {
+        /* Still square (40x40px inside ~520px crop) -> MUST fail aspect-ratio invariant! */
+        m->cur_meta = (RosieCuVisionMeta){ 0.06, 0.10, 0.92, 2u };
+        rosie_strlcpy(out, "{\"box_2d\": [465, 465, 535, 535]}", cap);
+        return true;
+    }
+    if (m->scenario == 5 && strstr(usr_p, "collapse icon")) {
+        /* Hop-2 inside container is uncertain -> MUST fall back cleanly to full-screen DIRECT! */
+        m->cur_meta = (RosieCuVisionMeta){ 1.25, 1.45, 0.04, 2u };
+        rosie_strlcpy(out, "{\"box_2d\": [480, 480, 520, 520]}", cap);
+        return true;
+    }
+    if (m->scenario == 6 || m->scenario == 7) {
+        /* Tiny 20x16px stepper box with moderate Stage-2 entropy -> triggers 3.5x micro-zoom! */
+        m->cur_meta = (RosieCuVisionMeta){ 0.30, 0.42, 0.55, 2u };
+        rosie_strlcpy(out, "{\"box_2d\": [481, 485, 519, 515]}", cap);
+        return true;
+    }
+    if (m->scenario == 8) {
+        if (strstr(usr_p, "UI cue:")) {
+            m->cur_meta = (RosieCuVisionMeta){ 0.08, 0.12, 0.90, 2u };
+            rosie_strlcpy(out, "{\"box_2d\": [460, 460, 540, 540]}", cap);
+            return true;
+        }
+        /* Initial P0 Stage-2 is genuinely lost -> triggers Tier 1C vision-grounded cue! */
+        m->cur_meta = (RosieCuVisionMeta){ 1.20, 1.40, 0.05, 2u };
+        rosie_strlcpy(out, "{\"box_2d\": [460, 460, 540, 540]}", cap);
+        return true;
+    }
+    /* Comfortable 80x80px confident control (no micro-zoom, no cascade) */
+    m->cur_meta = (RosieCuVisionMeta){ 0.06, 0.10, 0.92, 2u };
+    rosie_strlcpy(out, "{\"box_2d\": [420, 420, 580, 580]}", cap);
+    return true;
+}
+
+static bool m24_expand_prior_img(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                                 const char *instr, char *hint_out, size_t cap) {
+    (void)rgb; (void)instr;
+    M24Mock *m = (M24Mock *)ctx;
+    m->prior_img_calls++;
+    if (w > 1024 || h > 1024) return false; /* must be compact <=1024px */
+    rosie_strlcpy(hint_out, "Fillet curved corner icon", cap);
+    return true;
+}
+
+static bool m24_get_meta(void *ctx, RosieCuVisionMeta *meta_out) {
+    M24Mock *m = (M24Mock *)ctx;
+    if (m->cur_meta.coord_tokens == 0u) return false;
+    *meta_out = m->cur_meta;
+    return true;
+}
+
+static bool test_core_m24_geom_router_micro_zoom_and_prior_cue(void) {
+    /* 1. Optional [agent] Milestone 24 config defaults + TOML round-trip */
+    char tmp_cfg[256];
+    snprintf(tmp_cfg, sizeof(tmp_cfg), "/tmp/rosie_test_m24_cfg_%lld.toml", (long long)rosie_time_monotonic_us());
+    remove(tmp_cfg);
+    RosieConfig def_cfg = {0};
+    rosie_config_load(&def_cfg, tmp_cfg, NULL, NULL);
+    ASSERT_TRUE(def_cfg.agent_vision_micro_zoom);
+    ASSERT_TRUE(def_cfg.agent_vision_geom_router);
+    ASSERT_TRUE(def_cfg.agent_vision_prior_expand);
+    rosie_config_clear(&def_cfg);
+
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_micro_zoom", "false"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_geom_router", "false"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_prior_expand", "false"));
+    RosieConfig cfg = {0};
+    rosie_config_load(&cfg, tmp_cfg, NULL, NULL);
+    ASSERT_TRUE(!cfg.agent_vision_micro_zoom);
+    ASSERT_TRUE(!cfg.agent_vision_geom_router);
+    ASSERT_TRUE(!cfg.agent_vision_prior_expand);
+    rosie_config_clear(&cfg);
+    remove(tmp_cfg);
+
+    /* 2. Pure geometric parser & invariant unit checks */
+    RosieGeomPlan pl;
+    ASSERT_TRUE(rosie_cu_ground_parse_geom_plan("{\"kind\":\"direct\"}", &pl) && pl.kind == ROSIE_GEOM_DIRECT);
+    ASSERT_TRUE(rosie_cu_ground_parse_geom_plan("{\"kind\":\"range\",\"primary\":\"seek bar\",\"t\":0.8}", &pl) &&
+                pl.kind == ROSIE_GEOM_RANGE && fabsf(pl.fraction - 0.8f) < 0.01f);
+    ASSERT_TRUE(rosie_cu_ground_parse_geom_plan("{\"kind\":\"intersection\",\"primary\":\"col B\",\"secondary\":\"row 4\"}", &pl) &&
+                pl.kind == ROSIE_GEOM_INTERSECTION && strcmp(pl.primary, "col B") == 0 && strcmp(pl.secondary, "row 4") == 0);
+    ASSERT_TRUE(rosie_cu_ground_parse_geom_plan("{\"kind\":\"container\",\"primary\":\"Inspector\",\"secondary\":\"Reset\"}", &pl) &&
+                pl.kind == ROSIE_GEOM_CONTAINER && strcmp(pl.primary, "Inspector") == 0 && strcmp(pl.secondary, "Reset") == 0);
+
+    float px = 0.0f, py = 0.0f;
+    /* Valid horizontal track (400x20, AR=20.0 >= 2.2) at t=0.5 -> exact center */
+    ASSERT_TRUE(rosie_cu_ground_compute_range_point(100.0f, 200.0f, 500.0f, 220.0f, 0.5f, &px, &py));
+    ASSERT_TRUE(fabsf(px - 300.0f) < 1.0f && fabsf(py - 210.0f) < 1.0f);
+    /* Valid vertical scrollbar (16x300, AR=18.75 >= 2.2) at t=0.0 -> near top with pad */
+    ASSERT_TRUE(rosie_cu_ground_compute_range_point(900.0f, 100.0f, 916.0f, 400.0f, 0.0f, &px, &py));
+    ASSERT_TRUE(fabsf(px - 908.0f) < 1.0f && py > 102.0f && py < 120.0f);
+    /* Square button (30x30, AR=1.0 < 2.2) MUST be rejected! */
+    ASSERT_TRUE(!rosie_cu_ground_compute_range_point(100.0f, 100.0f, 130.0f, 130.0f, 0.5f, &px, &py));
+
+    /* Valid L-axis table intersection (col header above & right of row header) */
+    ASSERT_TRUE(rosie_cu_ground_compute_intersection(600.0f, 100.0f, 80.0f, 450.0f, 1920, 1080, &px, &py));
+    ASSERT_TRUE(fabsf(px - 600.0f) < 1.0f && fabsf(py - 450.0f) < 1.0f);
+    /* Inverted headers (col header BELOW row header) MUST be rejected! */
+    ASSERT_TRUE(!rosie_cu_ground_compute_intersection(600.0f, 700.0f, 80.0f, 200.0f, 1920, 1080, &px, &py));
+
+    const int32_t W = 1920, H = 1080;
+    uint8_t *img = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    ASSERT_TRUE(img != NULL);
+
+    const RosieCuVisionBackend vbe = {
+        .name                    = "mock-m24",
+        .ask_vision              = m24_ask1,
+        .ask_vision_pair         = m24_ask2,
+        .get_last_meta           = m24_get_meta,
+        .route_geometry          = m24_route_geom,
+        .expand_visual_prior_img = m24_expand_prior_img,
+    };
+    RosieCuGroundSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.max_stage1_side     = 2560;
+    spec.enable_entropy_gate = true;
+    spec.enable_cascade      = true;
+    spec.enable_micro_zoom   = true;
+    spec.enable_geom_router  = true;
+    spec.enable_prior_expand = true;
+    spec.enable_parallax     = false;
+
+    /* 3. Tier 1B RANGE happy path + square-box invariant fallback to DIRECT */
+    M24Mock mk;
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 0;
+    RosieGroundResult r0 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Set volume to 75%", &spec);
+    ASSERT_TRUE(r0.ok && r0.mode == ROSIE_GROUND_MODE_GEOM_RANGE);
+    ASSERT_TRUE(r0.px > 400.0f && r0.px < 700.0f);
+
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 1;
+    RosieGroundResult r1 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Set volume to 75%", &spec);
+    ASSERT_TRUE(r1.ok && r1.mode != ROSIE_GROUND_MODE_GEOM_RANGE); /* cleanly fell back to DIRECT! */
+
+    /* 4. Tier 1B INTERSECTION happy path + inverted L-axis fallback to DIRECT */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 2;
+    RosieGroundResult r2 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Click cell C5", &spec);
+    ASSERT_TRUE(r2.ok && r2.mode == ROSIE_GROUND_MODE_GEOM_INTERSECT);
+    ASSERT_TRUE(fabsf(r2.px - 600.0f) < 30.0f && fabsf(r2.py - 450.0f) < 30.0f);
+
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 3;
+    RosieGroundResult r3 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Click cell C5", &spec);
+    ASSERT_TRUE(r3.ok && r3.mode != ROSIE_GROUND_MODE_GEOM_INTERSECT);
+
+    /* 5. Tier 1B CONTAINER 2-hop happy path + uncertain Hop-2 fallback to full-screen DIRECT */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 4;
+    RosieGroundResult r4 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Collapse right Properties pane", &spec);
+    ASSERT_TRUE(r4.ok && r4.mode == ROSIE_GROUND_MODE_GEOM_CONTAINER);
+    ASSERT_TRUE(r4.px > 1200.0f && r4.py > 200.0f && r4.py < 800.0f);
+
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 5;
+    RosieGroundResult r5 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Collapse right Properties pane", &spec);
+    ASSERT_TRUE(r5.ok && r5.mode != ROSIE_GROUND_MODE_GEOM_CONTAINER);
+    ASSERT_TRUE(r5.px < 600.0f); /* fell back to full-screen DIRECT at (23%, 23%) */
+
+    /* 6. Tier 1A 3.5x Optical Micro-Zoom on tiny <=44px control + >48px jump rejection guard */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 6;
+    RosieGroundResult r6 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Increment font size stepper", &spec);
+    ASSERT_TRUE(r6.ok && r6.mode == ROSIE_GROUND_MODE_MICRO_ZOOM);
+    ASSERT_EQ_INT(mk.micro_calls, 1);
+
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 7;
+    RosieGroundResult r7 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Increment font size stepper", &spec);
+    ASSERT_TRUE(r7.ok && r7.mode != ROSIE_GROUND_MODE_MICRO_ZOOM); /* wild 90px micro jump cleanly rejected! */
+    ASSERT_EQ_INT(mk.micro_calls, 1);
+    ASSERT_TRUE(fabsf(r7.px - 960.0f) < 25.0f && fabsf(r7.py - 540.0f) < 25.0f);
+
+    /* 7. Tier 1C Post-Stage-2 Vision-Grounded Conceptual Cue: recovers uncertain miss, NEVER fires on confident hit! */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 8;
+    RosieGroundResult r8 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Round sharp corner", &spec);
+    ASSERT_TRUE(r8.ok && r8.mode == ROSIE_GROUND_MODE_PRIOR_EXPAND);
+    ASSERT_EQ_INT(mk.prior_img_calls, 1);
+    ASSERT_TRUE(fabsf(r8.px - 1440.0f) < 60.0f && fabsf(r8.py - 324.0f) < 60.0f);
+
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 9;
+    RosieGroundResult r9 = rosie_cu_ground_multiscale(&vbe, &mk, img, W, H, "Save button", &spec);
+    ASSERT_TRUE(r9.ok && r9.mode == ROSIE_GROUND_MODE_ZOOM_FAST);
+    ASSERT_EQ_INT(mk.prior_img_calls, 0); /* ZERO calls on confident Stage-2 hit! */
+
+    /* 8. Tier 1A Smart <=1480px gate: tiny 16x16px box on 1280x720 STILL zooms to Stage-2! */
+    uint8_t *img_hd = (uint8_t *)calloc(1280u * 720u * 3u, 1u);
+    ASSERT_TRUE(img_hd != NULL);
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 10;
+    RosieGroundResult r10 = rosie_cu_ground_multiscale(&vbe, &mk, img_hd, 1280, 720, "Tiny drag handle", &spec);
+    ASSERT_TRUE(r10.ok && mk.s2_calls >= 1);
+    free(img_hd);
+
+    free(img);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -6544,6 +6889,7 @@ int main(void) {
     run_case("m21: Native Visual Guide, Human Yield & 5FPS Stream",    test_core_m21_native_guide_yield_and_5fps_stream);
     run_case("m22: Portable Multiscale Grounder, 2560px & Backtrack",  test_core_m22_portable_multiscale_grounder_and_backtrack);
     run_case("m23: Zero-Regression Cascade, Lazy OCR, 4K Quad & Hover",test_core_m23_zero_regression_cascade_ocr_quadrants_and_hover);
+    run_case("m24: 4-Prim Geom Router, 3.5x Micro-Zoom & Vision Cue",   test_core_m24_geom_router_micro_zoom_and_prior_cue);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

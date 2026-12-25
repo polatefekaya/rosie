@@ -72,8 +72,28 @@ typedef enum {
     ROSIE_GROUND_MODE_ENTROPY_FAST,
     ROSIE_GROUND_MODE_CASCADE_KV,
     ROSIE_GROUND_MODE_CASCADE_OCR,
-    ROSIE_GROUND_MODE_QUADRANT_1X1
+    ROSIE_GROUND_MODE_QUADRANT_1X1,
+    ROSIE_GROUND_MODE_MICRO_ZOOM,
+    ROSIE_GROUND_MODE_GEOM_RANGE,
+    ROSIE_GROUND_MODE_GEOM_INTERSECT,
+    ROSIE_GROUND_MODE_GEOM_CONTAINER,
+    ROSIE_GROUND_MODE_PRIOR_EXPAND
 } RosieGroundMode;
+
+/* Universal 4-primitive spatial decomposition (model-driven, ZERO hardcoded regexes). */
+typedef enum {
+    ROSIE_GEOM_DIRECT = 0,   /* Standard element click */
+    ROSIE_GEOM_RANGE,        /* Elongated track/slider/scrollbar + normalized fraction t in [0..1] */
+    ROSIE_GEOM_INTERSECTION, /* 2D grid/table/timeline/calendar: X-axis header + Y-axis header */
+    ROSIE_GEOM_CONTAINER     /* 2-hop hierarchical pane/window container -> target inside it */
+} RosieGeomKind;
+
+typedef struct {
+    RosieGeomKind kind;
+    char          primary[160];   /* bar description | x_header | owning container/panel */
+    char          secondary[160]; /* ""              | y_header | target inside container */
+    float         fraction;       /* [0.0..1.0] for ROSIE_GEOM_RANGE */
+} RosieGeomPlan;
 
 /* Model-agnostic pure-C17 configuration for `rosie_cu_ground_multiscale()`. */
 typedef struct {
@@ -84,11 +104,13 @@ typedef struct {
     bool    enable_cascade;     /* post-Stage-2 confidence-verified cascade (zero-regression!) */
     bool    enable_ocr_propose; /* lazy native-res OCR spatial candidate fallback when Stage-2 uncertain */
     bool    enable_4k_quadrants;/* 4K/5K native 1:1 quadrant pyramid on severe Stage-2 uncertainty */
+    bool    enable_micro_zoom;  /* 3.5x optical micro-magnification for tiny <=44px controls */
+    bool    enable_geom_router; /* universal 4-primitive geometric router (DIRECT/RANGE/INTERSECT/CONTAINER) */
     bool    enable_foveal_kv;   /* persistent Stage-1 global KV + 1:1 foveal crop continuation */
     bool    enable_beam_search; /* experimental 2x2 composite collage tournament */
     bool    enable_backtrack;   /* true = Stage-2 honest absence verification + 1x exclusion retry */
     bool    enable_parallax;    /* true = Stage-3 shifted parallax consensus on tiny/divergent hits */
-    bool    enable_prior_expand;/* optional generalist visual morphology hint on high-entropy misses */
+    bool    enable_prior_expand;/* post-Stage-2 vision-grounded conceptual cue on uncertainty */
 } RosieCuGroundSpec;
 
 typedef struct {
@@ -163,10 +185,22 @@ typedef struct {
                                    char (*out_bufs)[256]);
     /* Optional white-box coordinate logit telemetry from the immediately preceding vision call. */
     bool (*get_last_meta)(void *ctx, RosieCuVisionMeta *meta_out);
-    /* Optional generalist-to-specialist visual morphology cue (invoked ONLY on high entropy). */
+    /* Optional generalist-to-specialist visual morphology cue (text-only legacy hook). */
     bool (*expand_visual_prior)(void *ctx,
                                 const char *instruction,
                                 char *hint_out, size_t hint_cap);
+    /* Optional vision-grounded conceptual label cue: inspects compact screenshot + instruction
+     * ONLY inside the Post-Stage-2 Cascade when Stage-2 is uncertain/absent (0 ms on confident hits!). */
+    bool (*expand_visual_prior_img)(void *ctx,
+                                    const uint8_t *rgb, int32_t w, int32_t h,
+                                    const char *instruction,
+                                    char *hint_out, size_t hint_cap);
+    /* Optional model-driven 4-primitive geometric router (DIRECT / RANGE / INTERSECTION / CONTAINER).
+     * Receives the universal system prompt + user instruction; writes compact JSON plan. */
+    bool (*route_geometry)(void *ctx,
+                           const char *sys_prompt,
+                           const char *instruction,
+                           char *plan_json_out, size_t out_cap);
     /* Optional lazy native-resolution OCR/A11y spatial candidate proposer (0 MB VRAM).
      * Invoked ONLY when Stage-2 on P0 is uncertain; candidates are NEVER clicked blindly —
      * they are fed through standard native VISION2 verification! */
@@ -256,6 +290,14 @@ bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out
 bool rosie_cu_ground_parse_box(const char *raw_text, bool yx_order, int32_t img_w, int32_t img_h,
                                float *x1_out, float *y1_out, float *x2_out, float *y2_out,
                                bool *absent_out);
+
+/* Universal 4-primitive geometric router JSON parser & pure geometric invariant evaluators. */
+bool rosie_cu_ground_parse_geom_plan(const char *raw_json, RosieGeomPlan *out);
+bool rosie_cu_ground_compute_range_point(float x1, float y1, float x2, float y2, float t,
+                                         float *px_out, float *py_out);
+bool rosie_cu_ground_compute_intersection(float xh_x, float xh_y, float yh_x, float yh_y,
+                                          int32_t W, int32_t H,
+                                          float *px_out, float *py_out);
 
 RosieGroundResult rosie_cu_ground_run(const RosieCuVisionBackend *vision, void *vision_ctx,
                                       const uint8_t *screen_rgb, int32_t W, int32_t H,

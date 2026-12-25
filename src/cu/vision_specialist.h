@@ -23,9 +23,21 @@
 
 typedef struct RosieVisionSpecialist RosieVisionSpecialist;
 
-/* Optional generalist-to-specialist visual morphology hint callback (invoked ONLY on high entropy). */
+/* Optional generalist-to-specialist visual morphology hint callback (text-only legacy hook). */
 typedef bool (*RosieVisionPriorExpandFn)(void *userdata, const char *instruction,
                                          char *hint_out, size_t hint_cap);
+
+/* Optional vision-grounded conceptual label cue callback (invoked ONLY on Post-Stage-2 uncertainty). */
+typedef bool (*RosieVisionPriorImgExpandFn)(void *userdata,
+                                            const uint8_t *rgb, int32_t w, int32_t h,
+                                            const char *instruction,
+                                            char *hint_out, size_t hint_cap);
+
+/* Optional model-driven 4-primitive geometric router callback (DIRECT/RANGE/INTERSECTION/CONTAINER). */
+typedef bool (*RosieVisionGeomRouterFn)(void *userdata,
+                                        const char *sys_prompt,
+                                        const char *instruction,
+                                        char *plan_json_out, size_t out_cap);
 
 /* Optional lazy native-resolution OCR/A11y spatial candidate proposer (0 MB VRAM). */
 typedef size_t (*RosieVisionTextProposeFn)(void *userdata,
@@ -43,6 +55,16 @@ void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieCon
 void rosie_vision_specialist_set_prior_expander(RosieVisionSpecialist *vs,
                                                 RosieVisionPriorExpandFn cb,
                                                 void *userdata);
+
+/* Attach an optional vision-grounded conceptual cue expander (falls back to worker VISION if NULL). */
+void rosie_vision_specialist_set_prior_img_expander(RosieVisionSpecialist *vs,
+                                                    RosieVisionPriorImgExpandFn cb,
+                                                    void *userdata);
+
+/* Attach an optional geometric router callback (falls back to worker TEXT if NULL). */
+void rosie_vision_specialist_set_geom_router(RosieVisionSpecialist *vs,
+                                             RosieVisionGeomRouterFn cb,
+                                             void *userdata);
 
 /* Attach an optional lazy native-res OCR spatial proposer (used only when Stage-2 is uncertain). */
 void rosie_vision_specialist_set_text_proposer(RosieVisionSpecialist *vs,

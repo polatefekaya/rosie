@@ -256,10 +256,12 @@ typedef struct {
     bool                    agent_vision_ocr_propose;  /* lazy native-res OCR spatial candidate fallback (default true) */
     bool                    agent_vision_4k_quadrants; /* 4K/5K 1:1 quadrant pyramid on severe uncertainty (default true) */
     bool                    agent_vision_hover_verify; /* live-OS tooltip verification for uncertain icons (default true) */
+    bool                    agent_vision_micro_zoom;   /* 3.5x optical micro-zoom for tiny <=44px targets (default true) */
+    bool                    agent_vision_geom_router;  /* universal 4-primitive geometric router (default true) */
     bool                    agent_vision_foveal_kv;    /* persistent global KV + foveal crop append (default false) */
     bool                    agent_vision_beam_search;  /* experimental 2x2 collage tournament (default false) */
     bool                    agent_vision_backtrack;    /* Stage-2 absence verification + exclusion retry (default false) */
-    bool                    agent_vision_prior_expand; /* optional generalist visual morphology hint (default false) */
+    bool                    agent_vision_prior_expand; /* post-Stage-2 vision-grounded conceptual cue (default true) */
     bool                    agent_uijit_enabled;     /* persistent UI-JIT SLAM workflow learning (default true) */
     bool                    agent_watch_notify;      /* OS/HUD notifications on settled WATCH deltas (default true) */
     char                   *agent_safety_tier;       /* "strict" | "balanced" (default) | "auto" */

@@ -847,6 +847,10 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             cfg->agent_vision_4k_quadrants = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "vision_hover_verify")) {
             cfg->agent_vision_hover_verify = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_micro_zoom")) {
+            cfg->agent_vision_micro_zoom = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_geom_router")) {
+            cfg->agent_vision_geom_router = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "vision_foveal_kv")) {
             cfg->agent_vision_foveal_kv = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "vision_beam_search")) {
@@ -1100,10 +1104,12 @@ void rosie_config_load(
         .agent_vision_ocr_propose    = true,
         .agent_vision_4k_quadrants   = true,
         .agent_vision_hover_verify   = true,
+        .agent_vision_micro_zoom     = true,
+        .agent_vision_geom_router    = true,
         .agent_vision_foveal_kv      = false,
         .agent_vision_beam_search    = false,
         .agent_vision_backtrack      = false,
-        .agent_vision_prior_expand   = false,
+        .agent_vision_prior_expand   = true,
         .agent_uijit_enabled         = true,
         .agent_watch_notify          = true,
         .agent_safety_tier           = rosie_strdup("balanced"),

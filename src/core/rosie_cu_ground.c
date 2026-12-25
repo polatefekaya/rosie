@@ -1174,6 +1174,124 @@ bool rosie_cu_ground_parse_box(const char *raw_text, bool yx_order, int32_t img_
     return true;
 }
 
+static const char *const k_sys_geom_router =
+    "You classify a GUI click instruction into ONE of 4 universal geometric tools.\n"
+    "Reply ONLY with ONE JSON object:\n"
+    "1. {\"kind\":\"direct\"} - DEFAULT for almost all clicks (buttons, icons, links, menus, tabs, inputs, checkboxes, or simply clicking a scrollbar/slider without a specific position).\n"
+    "2. {\"kind\":\"range\",\"primary\":\"<full slider, scrollbar, or seekbar>\",\"t\":0.0} - ONLY when the user specifies a concrete fraction, percentage, value, or end along a bar (0.0=left/top/start, 0.25=quarter, 0.5=middle, 0.8=80%, 1.0=right/bottom/end). If no position along the bar is specified, reply {\"kind\":\"direct\"}.\n"
+    "3. {\"kind\":\"intersection\",\"primary\":\"<column header label>\",\"secondary\":\"<row header label>\"} - ONLY for a 2D table, spreadsheet, calendar, or timeline cell defined by a column header AND a row header (e.g. cell G27 -> primary:\"column header G\", secondary:\"row header 27\").\n"
+    "4. {\"kind\":\"container\",\"primary\":\"<owning sub-panel, tab pane, or embedded window>\",\"secondary\":\"<exact target element inside it>\"} - ONLY when the instruction explicitly scopes a generic/repeated icon or button to a SPECIFIC sub-panel or embedded window (e.g. \"collapse all in TODO panel\", \"close terminal\", \"volume of virtual phone\").\n"
+    "When in doubt, ALWAYS reply {\"kind\":\"direct\"}.";
+
+static bool extract_json_str_field(const char *src, const char *key, char *out, size_t cap) {
+    if (!src || !key || !out || cap == 0u) return false;
+    out[0] = '\0';
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(src, pat);
+    if (!p) return false;
+    const char *colon = strchr(p + strlen(pat), ':');
+    if (!colon) return false;
+    const char *q = colon + 1;
+    while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+    if (*q != '"') return false;
+    q++;
+    size_t n = 0u;
+    while (*q && *q != '"' && n + 1u < cap) {
+        if (*q == '\\' && q[1]) q++;
+        out[n++] = *q++;
+    }
+    out[n] = '\0';
+    return n > 0u;
+}
+
+bool rosie_cu_ground_parse_geom_plan(const char *raw_json, RosieGeomPlan *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    out->kind = ROSIE_GEOM_DIRECT;
+    if (!raw_json || !*raw_json) return false;
+
+    char kind_s[32] = "";
+    if (!extract_json_str_field(raw_json, "kind", kind_s, sizeof(kind_s))) return false;
+    char klo[32];
+    to_lower_copy(kind_s, klo, sizeof(klo));
+
+    if (strcmp(klo, "range") == 0) {
+        if (!extract_json_str_field(raw_json, "primary", out->primary, sizeof(out->primary))) return true;
+        float t = 0.5f;
+        const char *tp = strstr(raw_json, "\"t\"");
+        if (!tp) tp = strstr(raw_json, "\"fraction\"");
+        if (tp) {
+            const char *col = strchr(tp, ':');
+            if (col) (void)parse_c_float(col + 1, NULL, &t);
+        }
+        if (t > 1.0f && t <= 100.0f) t *= 0.01f;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        out->kind     = ROSIE_GEOM_RANGE;
+        out->fraction = t;
+        return true;
+    }
+    if (strcmp(klo, "intersection") == 0) {
+        if (extract_json_str_field(raw_json, "primary", out->primary, sizeof(out->primary)) &&
+            extract_json_str_field(raw_json, "secondary", out->secondary, sizeof(out->secondary))) {
+            out->kind = ROSIE_GEOM_INTERSECTION;
+        }
+        return true;
+    }
+    if (strcmp(klo, "container") == 0) {
+        if (extract_json_str_field(raw_json, "primary", out->primary, sizeof(out->primary)) &&
+            extract_json_str_field(raw_json, "secondary", out->secondary, sizeof(out->secondary))) {
+            out->kind = ROSIE_GEOM_CONTAINER;
+        }
+        return true;
+    }
+    return true;
+}
+
+bool rosie_cu_ground_compute_range_point(float x1, float y1, float x2, float y2, float t,
+                                         float *px_out, float *py_out) {
+    if (!px_out || !py_out) return false;
+    if (x2 < x1) { float tmp = x1; x1 = x2; x2 = tmp; }
+    if (y2 < y1) { float tmp = y1; y1 = y2; y2 = tmp; }
+    float bw = x2 - x1;
+    float bh = y2 - y1;
+    float long_s  = fmaxf(bw, bh);
+    float short_s = fmaxf(1.0f, fminf(bw, bh));
+    /* Hard geometric invariant: a real slider/scrollbar/seekbar MUST be elongated (AR >= 2.2)! */
+    if (long_s < 40.0f || (long_s / short_s) < 2.2f) return false;
+
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float pad = (long_s > 18.0f) ? 3.0f : 0.0f;
+    if (bw >= bh) {
+        float px = x1 + t * bw;
+        if (px < x1 + pad) px = x1 + pad;
+        if (px > x2 - pad) px = x2 - pad;
+        *px_out = px;
+        *py_out = (y1 + y2) * 0.5f;
+    } else {
+        float py = y1 + t * bh;
+        if (py < y1 + pad) py = y1 + pad;
+        if (py > y2 - pad) py = y2 - pad;
+        *px_out = (x1 + x2) * 0.5f;
+        *py_out = py;
+    }
+    return true;
+}
+
+bool rosie_cu_ground_compute_intersection(float xh_x, float xh_y, float yh_x, float yh_y,
+                                          int32_t W, int32_t H,
+                                          float *px_out, float *py_out) {
+    if (!px_out || !py_out || W <= 0 || H <= 0) return false;
+    /* Hard L-axis geometric invariant: column header sits ABOVE row header & row header sits LEFT! */
+    if (!(xh_y < yh_y && yh_x < xh_x)) return false;
+    if (xh_x < 0.0f || xh_x >= (float)W || yh_y < 0.0f || yh_y >= (float)H) return false;
+    *px_out = xh_x;
+    *py_out = yh_y;
+    return true;
+}
+
 /* DRY helper: run standard in-distribution Stage-2 `VISION2` ([Global+Cyan ROI, 1:1 Crop])
  * around `(cx, cy)` with square FOV `z_side`. Never uses synthetic collages! */
 static bool eval_stage2_vision2(const RosieCuVisionBackend *vision, void *vision_ctx,
@@ -1183,12 +1301,18 @@ static bool eval_stage2_vision2(const RosieCuVisionBackend *vision, void *vision
                                 const char *sys_s2, const char *sys_s3, const char *active_instr,
                                 RosieCuRect *zrect_out,
                                 float *px_out, float *py_out,
+                                float *box_x1_out, float *box_y1_out,
+                                float *box_x2_out, float *box_y2_out,
                                 bool *absent_out,
                                 RosieCuVisionMeta *meta_out, bool *has_meta_out,
                                 uint32_t *vision_calls_io) {
     if (absent_out)   *absent_out   = false;
     if (has_meta_out) *has_meta_out = false;
     if (meta_out)     *meta_out     = (RosieCuVisionMeta){ -1.0, -1.0, -1.0, 0u };
+    if (box_x1_out)   *box_x1_out   = 0.0f;
+    if (box_y1_out)   *box_y1_out   = 0.0f;
+    if (box_x2_out)   *box_x2_out   = 0.0f;
+    if (box_y2_out)   *box_y2_out   = 0.0f;
 
     RosieCuRect zrect = rosie_cu_ground_clamp_square(W, H, cx, cy, z_side);
     if (zrect_out) *zrect_out = zrect;
@@ -1242,8 +1366,16 @@ static bool eval_stage2_vision2(const RosieCuVisionBackend *vision, void *vision
             bool zabs = false;
             if (rosie_cu_ground_parse_box(raw2, yx_box_order, zd_side, zd_side,
                                           &zx1, &zy1, &zx2, &zy2, &zabs)) {
-                *px_out = (float)zrect.x + ((zx1 + zx2) * 0.5f) * (float)zrect.w / 1000.0f;
-                *py_out = (float)zrect.y + ((zy1 + zy2) * 0.5f) * (float)zrect.h / 1000.0f;
+                float sx1 = (float)zrect.x + zx1 * (float)zrect.w / 1000.0f;
+                float sy1 = (float)zrect.y + zy1 * (float)zrect.h / 1000.0f;
+                float sx2 = (float)zrect.x + zx2 * (float)zrect.w / 1000.0f;
+                float sy2 = (float)zrect.y + zy2 * (float)zrect.h / 1000.0f;
+                *px_out = (sx1 + sx2) * 0.5f;
+                *py_out = (sy1 + sy2) * 0.5f;
+                if (box_x1_out) *box_x1_out = sx1;
+                if (box_y1_out) *box_y1_out = sy1;
+                if (box_x2_out) *box_x2_out = sx2;
+                if (box_y2_out) *box_y2_out = sy2;
                 parsed = true;
             }
             if (absent_out) *absent_out = zabs;
@@ -1254,10 +1386,11 @@ static bool eval_stage2_vision2(const RosieCuVisionBackend *vision, void *vision
     return parsed;
 }
 
-RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision, void *vision_ctx,
-                                             const uint8_t *screen_rgb, int32_t W, int32_t H,
-                                             const char *instruction,
-                                             const RosieCuGroundSpec *spec_opt) {
+static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *vision, void *vision_ctx,
+                                                const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                                const char *instruction,
+                                                const RosieCuGroundSpec *spec_opt,
+                                                bool allow_router) {
     RosieGroundResult res;
     memset(&res, 0, sizeof(res));
     if (!vision || !vision->ask_vision || !screen_rgb || W <= 0 || H <= 0 ||
@@ -1275,11 +1408,13 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         spec.enable_cascade      = true;
         spec.enable_ocr_propose  = true;
         spec.enable_4k_quadrants = true;
+        spec.enable_micro_zoom   = true;
+        spec.enable_geom_router  = true;
         spec.enable_foveal_kv    = false;
         spec.enable_beam_search  = false;
         spec.enable_backtrack    = false;
         spec.enable_parallax     = true;
-        spec.enable_prior_expand = false;
+        spec.enable_prior_expand = true;
     }
     int32_t max_s1_side = (spec.max_stage1_side > 0) ? spec.max_stage1_side : 2560;
     const char *coord_fmt = spec.yx_box_order ? "[ymin, xmin, ymax, xmax]" : "[x1, y1, x2, y2]";
@@ -1359,6 +1494,157 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
     int32_t min_wh = (W < H) ? W : H;
     char usr1[512];
     snprintf(usr1, sizeof(usr1), "Locate the UI element to click for: %s", instruction);
+
+    /* ============================================================================
+     * Milestone 24 (Tier 1B): Universal 4-Primitive Geometric Tool Router!
+     * Model-driven (ZERO hardcoded regexes/apps). Routes ~85-90% of queries directly
+     * to standard DIRECT grounding untouched; handles RANGE (sliders/scrollbars),
+     * INTERSECTION (2D tables/grids/timelines), and CONTAINER (multi-pane scopes)
+     * with hard geometric invariants and automatic zero-regression fallback to DIRECT!
+     * ============================================================================ */
+    if (allow_router && spec.enable_geom_router && !spec.raw_single_pass &&
+        !fgeom.folded && vision->route_geometry) {
+        char plan_raw[512] = "";
+        if (vision->route_geometry(vision_ctx, k_sys_geom_router, instruction, plan_raw, sizeof(plan_raw))) {
+            RosieGeomPlan plan;
+            if (rosie_cu_ground_parse_geom_plan(plan_raw, &plan) && plan.kind != ROSIE_GEOM_DIRECT) {
+                if (plan.kind == ROSIE_GEOM_RANGE) {
+                    /* Locate full track bounding box [tx1,ty1,tx2,ty2] -> compute exact fraction! */
+                    char r_usr[512], r_raw[512] = "";
+                    snprintf(r_usr, sizeof(r_usr),
+                             "Locate the FULL bounding box of the entire bar/track: %s", plan.primary);
+                    if (vision->ask_vision(vision_ctx, s1_base, sw, sh, sys_s1, r_usr, 48, r_raw, sizeof(r_raw))) {
+                        res.vision_calls++;
+                        float rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;
+                        bool rabs = false;
+                        if (rosie_cu_ground_parse_box(r_raw, spec.yx_box_order, sw, sh,
+                                                      &rx1, &ry1, &rx2, &ry2, &rabs) && !rabs) {
+                            float tx1 = rx1 * (float)W / 1000.0f;
+                            float ty1 = ry1 * (float)H / 1000.0f;
+                            float tx2 = rx2 * (float)W / 1000.0f;
+                            float ty2 = ry2 * (float)H / 1000.0f;
+                            float tcx = (tx1 + tx2) * 0.5f, tcy = (ty1 + ty2) * 0.5f;
+                            int32_t r_side = (int32_t)(fmaxf(tx2 - tx1, ty2 - ty1) * 2.2f);
+                            if (r_side < 440) r_side = 440;
+                            if (r_side > 960) r_side = 960;
+                            if (r_side > min_wh) r_side = min_wh;
+                            RosieCuRect rzrect;
+                            float rpx = tcx, rpy = tcy;
+                            float bx1 = tx1, by1 = ty1, bx2 = tx2, by2 = ty2;
+                            bool r2abs = false, has_rm = false;
+                            RosieCuVisionMeta rm = { -1.0, -1.0, -1.0, 0u };
+                            if (eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H, tcx, tcy, r_side,
+                                                    spec.yx_box_order, sys_s2, sys_s3, r_usr,
+                                                    &rzrect, &rpx, &rpy, &bx1, &by1, &bx2, &by2,
+                                                    &r2abs, &rm, &has_rm, &res.vision_calls) && !r2abs) {
+                                tx1 = bx1; ty1 = by1; tx2 = bx2; ty2 = by2;
+                            }
+                            float gx = 0.0f, gy = 0.0f;
+                            if (rosie_cu_ground_compute_range_point(tx1, ty1, tx2, ty2, plan.fraction, &gx, &gy)) {
+                                res.ok   = true;
+                                res.px   = gx;
+                                res.py   = gy;
+                                res.mode = ROSIE_GROUND_MODE_GEOM_RANGE;
+                                free(s1_base);
+                                return res;
+                            }
+                        }
+                    }
+                } else if (plan.kind == ROSIE_GEOM_INTERSECTION) {
+                    /* Locate X-axis column header & Y-axis row header independently -> exact (xh_x, yh_y)! */
+                    char x_q[256], y_q[256], plo[160], slo[160];
+                    to_lower_copy(plan.primary, plo, sizeof(plo));
+                    to_lower_copy(plan.secondary, slo, sizeof(slo));
+                    if (strstr(plo, "column") || strstr(plo, "header")) {
+                        snprintf(x_q, sizeof(x_q), "%s", plan.primary);
+                    } else {
+                        snprintf(x_q, sizeof(x_q), "column header %s", plan.primary);
+                    }
+                    if (strstr(slo, "row") || strstr(slo, "header")) {
+                        snprintf(y_q, sizeof(y_q), "%s", plan.secondary);
+                    } else {
+                        snprintf(y_q, sizeof(y_q), "row header %s", plan.secondary);
+                    }
+                    RosieCuGroundSpec sub = spec;
+                    sub.enable_geom_router  = false;
+                    sub.enable_cascade      = false;
+                    sub.enable_4k_quadrants = false;
+                    sub.enable_prior_expand = false;
+                    sub.enable_beam_search  = false;
+                    RosieGroundResult rx = ground_multiscale_impl(vision, vision_ctx, screen_rgb, W, H,
+                                                                  x_q, &sub, false);
+                    RosieGroundResult ry = ground_multiscale_impl(vision, vision_ctx, screen_rgb, W, H,
+                                                                  y_q, &sub, false);
+                    res.vision_calls += rx.vision_calls + ry.vision_calls;
+                    float ix = 0.0f, iy = 0.0f;
+                    if (rx.ok && ry.ok && !rx.target_absent && !ry.target_absent &&
+                        rosie_cu_ground_compute_intersection(rx.px, rx.py, ry.px, ry.py, W, H, &ix, &iy)) {
+                        res.ok   = true;
+                        res.px   = ix;
+                        res.py   = iy;
+                        res.mode = ROSIE_GROUND_MODE_GEOM_INTERSECT;
+                        free(s1_base);
+                        return res;
+                    }
+                } else if (plan.kind == ROSIE_GEOM_CONTAINER) {
+                    /* 2-Hop Hierarchical Grounding: Hop 1 = owning panel/window, Hop 2 = target inside it! */
+                    char c_usr[512], c_raw[512] = "";
+                    snprintf(c_usr, sizeof(c_usr),
+                             "Locate the FULL bounding box of the panel, pane, or window: %s", plan.primary);
+                    if (vision->ask_vision(vision_ctx, s1_base, sw, sh, sys_s1, c_usr, 48, c_raw, sizeof(c_raw))) {
+                        res.vision_calls++;
+                        float cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
+                        bool cabs = false;
+                        if (rosie_cu_ground_parse_box(c_raw, spec.yx_box_order, sw, sh,
+                                                      &cx1, &cy1, &cx2, &cy2, &cabs) && !cabs) {
+                            float px1 = cx1 * (float)W / 1000.0f;
+                            float py1 = cy1 * (float)H / 1000.0f;
+                            float px2 = cx2 * (float)W / 1000.0f;
+                            float py2 = cy2 * (float)H / 1000.0f;
+                            float cw = px2 - px1, ch = py2 - py1;
+                            /* Hard container invariant: real panel (>=120x100) and narrower than full screen */
+                            if (cw >= 120.0f && ch >= 100.0f && (cw < (float)W * 0.92f || ch < (float)H * 0.92f)) {
+                                float pad_x = cw * 0.12f, pad_y = ch * 0.12f;
+                                int32_t rx0 = (int32_t)floorf(px1 - pad_x);
+                                int32_t ry0 = (int32_t)floorf(py1 - pad_y);
+                                int32_t rx1i = (int32_t)ceilf(px2 + pad_x);
+                                int32_t ry1i = (int32_t)ceilf(py2 + pad_y);
+                                if (rx0 < 0) rx0 = 0;
+                                if (ry0 < 0) ry0 = 0;
+                                if (rx1i > W) rx1i = W;
+                                if (ry1i > H) ry1i = H;
+                                RosieCuRect crect = { rx0, ry0, rx1i - rx0, ry1i - ry0 };
+                                if (crect.w >= 120 && crect.h >= 100) {
+                                    uint8_t *sub_rgb = (uint8_t *)malloc((size_t)crect.w * (size_t)crect.h * 3u);
+                                    if (sub_rgb && rosie_cu_rgb_crop(screen_rgb, W, H, crect, sub_rgb)) {
+                                        RosieCuGroundSpec sub = spec;
+                                        sub.enable_geom_router  = false;
+                                        sub.enable_4k_quadrants = false;
+                                        RosieGroundResult cr = ground_multiscale_impl(
+                                            vision, vision_ctx, sub_rgb, crect.w, crect.h,
+                                            plan.secondary, &sub, false
+                                        );
+                                        res.vision_calls += cr.vision_calls;
+                                        free(sub_rgb);
+                                        if (cr.ok && !cr.target_absent && !cr.low_confidence) {
+                                            res.ok   = true;
+                                            res.px   = (float)crect.x + cr.px;
+                                            res.py   = (float)crect.y + cr.py;
+                                            res.mode = ROSIE_GROUND_MODE_GEOM_CONTAINER;
+                                            free(s1_base);
+                                            return res;
+                                        }
+                                    } else {
+                                        free(sub_rgb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     bool has_exclude = false;
     RosieCuRect excl_rect = { 0, 0, 0, 0 };
@@ -1440,8 +1726,12 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         bool very_conf_s1 = spec.enable_entropy_gate && has_s1_meta &&
             (s1_meta.coord_max_entropy < 0.18 && s1_meta.coord_min_margin > 0.80);
 
-        /* Raw single-pass mode OR Nyquist 1:1 passthrough on compact screens (<= 1480px) */
-        if (spec.raw_single_pass || max_wh <= 1480) {
+        /* Tier 1A: Smart Nyquist passthrough on compact screens (<= 1480px):
+         * Skip Stage-2 ONLY when Stage-1's predicted box is comfortable (>=36px) AND confident!
+         * Tiny targets (<36px: drag endpoints, steppers, single letters) or uncertain hits still zoom! */
+        bool compact_comfortable = (max_wh <= 1480) &&
+            (!spec.enable_micro_zoom || (fminf(bw, bh) >= 36.0f && !high_s1_entropy));
+        if (spec.raw_single_pass || compact_comfortable) {
             res.ok   = true;
             res.px   = p0x;
             res.py   = p0y;
@@ -1450,14 +1740,14 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
             return res;
         }
 
-        /* Optional Generalist-to-Specialist Visual Morphology Cue ONLY when Stage-1 is uncertain */
         char active_instr[768];
         snprintf(active_instr, sizeof(active_instr), "%s", instruction);
-        if (spec.enable_prior_expand && attempt == 0 && vision->expand_visual_prior &&
-            (!spec.enable_entropy_gate || high_s1_entropy)) {
-            char cue[256] = "";
-            if (vision->expand_visual_prior(vision_ctx, instruction, cue, sizeof(cue)) && cue[0]) {
-                snprintf(active_instr, sizeof(active_instr), "%s (Visual hint: %s)", instruction, cue);
+        /* Legacy opt-in 2x2 beam-search path (when cascade is OFF): keep pre-beam visual hint support */
+        if (spec.enable_beam_search && !spec.enable_cascade && spec.enable_prior_expand &&
+            high_s1_entropy && vision->expand_visual_prior) {
+            char hint[256] = "";
+            if (vision->expand_visual_prior(vision_ctx, instruction, hint, sizeof(hint)) && hint[0]) {
+                snprintf(active_instr, sizeof(active_instr), "%s (Visual hint: %s)", instruction, hint);
             }
         }
 
@@ -1562,6 +1852,8 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         int32_t zd_side = (zrect.w > 768) ? ((zrect.w > 960) ? 960 : zrect.w) : 768;
 
         float p1x = p0x, p1y = p0y;
+        float s2_bx1 = 0.0f, s2_by1 = 0.0f, s2_bx2 = 0.0f, s2_by2 = 0.0f;
+        float s2_bw = bw, s2_bh = bh;
         bool has_p1 = false;
         bool z_absent = false;
         bool used_foveal_kv = false;
@@ -1604,8 +1896,14 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
                     float zx1 = 0, zy1 = 0, zx2 = 0, zy2 = 0;
                     if (rosie_cu_ground_parse_box(raw2, spec.yx_box_order, zd_side, zd_side,
                                                   &zx1, &zy1, &zx2, &zy2, &z_absent)) {
-                        p1x = (float)zrect.x + ((zx1 + zx2) * 0.5f) * (float)zrect.w / 1000.0f;
-                        p1y = (float)zrect.y + ((zy1 + zy2) * 0.5f) * (float)zrect.h / 1000.0f;
+                        s2_bx1 = (float)zrect.x + zx1 * (float)zrect.w / 1000.0f;
+                        s2_by1 = (float)zrect.y + zy1 * (float)zrect.h / 1000.0f;
+                        s2_bx2 = (float)zrect.x + zx2 * (float)zrect.w / 1000.0f;
+                        s2_by2 = (float)zrect.y + zy2 * (float)zrect.h / 1000.0f;
+                        p1x    = (s2_bx1 + s2_bx2) * 0.5f;
+                        p1y    = (s2_by1 + s2_by2) * 0.5f;
+                        s2_bw  = fabsf(s2_bx2 - s2_bx1);
+                        s2_bh  = fabsf(s2_by2 - s2_by1);
                         has_p1 = true;
                     }
                 }
@@ -1617,8 +1915,13 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         if (!used_foveal_kv) {
             has_p1 = eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H, p0x, p0y, z_side,
                                          spec.yx_box_order, sys_s2, sys_s3, active_instr,
-                                         &zrect, &p1x, &p1y, &z_absent, &s2_meta, &has_s2_meta,
+                                         &zrect, &p1x, &p1y, &s2_bx1, &s2_by1, &s2_bx2, &s2_by2,
+                                         &z_absent, &s2_meta, &has_s2_meta,
                                          &res.vision_calls);
+            if (has_p1) {
+                s2_bw = fabsf(s2_bx2 - s2_bx1);
+                s2_bh = fabsf(s2_by2 - s2_by1);
+            }
         }
 
         /* ============================================================================
@@ -1669,11 +1972,13 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
             for (size_t ci = 0; ci < eval_limit; ci++) {
                 RosieCuRect arect;
                 float ax = 0.0f, ay = 0.0f;
+                float abx1 = 0, aby1 = 0, abx2 = 0, aby2 = 0;
                 bool a_abs = false, has_ameta = false;
                 RosieCuVisionMeta ameta = { -1.0, -1.0, -1.0, 0u };
                 bool a_ok = eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H, c_x[ci], c_y[ci], z_side,
                                                 spec.yx_box_order, sys_s2, sys_s3, active_instr,
-                                                &arect, &ax, &ay, &a_abs, &ameta, &has_ameta,
+                                                &arect, &ax, &ay, &abx1, &aby1, &abx2, &aby2,
+                                                &a_abs, &ameta, &has_ameta,
                                                 &res.vision_calls);
                 if (!a_ok || a_abs) continue;
 
@@ -1687,6 +1992,8 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
                 if (decisive_win) {
                     p0x = c_x[ci]; p0y = c_y[ci];
                     p1x = ax; p1y = ay;
+                    s2_bw = fabsf(abx2 - abx1);
+                    s2_bh = fabsf(aby2 - aby1);
                     zrect = arect;
                     has_p1 = true;
                     z_absent = false;
@@ -1695,6 +2002,73 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
                     cascade_win_src = c_src[ci];
                     if (has_s2_meta && s2_meta.coord_max_entropy < 0.35 && s2_meta.coord_min_margin > 0.65) {
                         break; /* locked in with crisp certainty! */
+                    }
+                }
+            }
+
+            /* Tier 1C: Post-Stage-2 Vision-Grounded Conceptual Cue (`vision_prior_expand`)!
+             * Runs ONLY when Stage-2 on P0 is STILL uncertain/absent (0 ms on confident hits,
+             * 0 regressions!). Translates functional jargon ("round corner" -> "Fillet") using
+             * the actual screenshot, then accepts ONLY on decisive Stage-2 confidence win! */
+            bool cue_needed = (!has_p1 || z_absent ||
+                               (has_s2_meta && (s2_meta.coord_max_entropy > 0.72 || s2_meta.coord_min_margin < 0.35)));
+            if (spec.enable_prior_expand && cue_needed &&
+                (vision->expand_visual_prior_img || vision->expand_visual_prior)) {
+                char cue[256] = "";
+                bool got_cue = false;
+                if (vision->expand_visual_prior_img) {
+                    int32_t cw = (W > 1024) ? 1024 : W;
+                    int32_t ch = (int32_t)((int64_t)H * cw / W);
+                    if (ch < 64) ch = 64;
+                    if (ch > 1024) { ch = 1024; cw = (int32_t)((int64_t)W * ch / H); }
+                    uint8_t *cimg = (uint8_t *)malloc((size_t)cw * (size_t)ch * 3u);
+                    if (cimg && rosie_cu_rgb_resize_bilinear(screen_rgb, W, H, cimg, cw, ch)) {
+                        got_cue = vision->expand_visual_prior_img(vision_ctx, cimg, cw, ch,
+                                                                  instruction, cue, sizeof(cue));
+                    }
+                    free(cimg);
+                } else if (vision->expand_visual_prior) {
+                    got_cue = vision->expand_visual_prior(vision_ctx, instruction, cue, sizeof(cue));
+                }
+                if (got_cue && cue[0]) {
+                    char cued_instr[896];
+                    snprintf(cued_instr, sizeof(cued_instr), "%s (UI cue: %s)", instruction, cue);
+                    char cued_u1[1024], raw_c1[512] = "";
+                    snprintf(cued_u1, sizeof(cued_u1), "Locate the UI element to click for: %s", cued_instr);
+                    if (vision->ask_vision(vision_ctx, s1_base, sw, sh, sys_s1, cued_u1, 48, raw_c1, sizeof(raw_c1))) {
+                        res.vision_calls++;
+                        float cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
+                        bool cabs = false;
+                        if (rosie_cu_ground_parse_box(raw_c1, spec.yx_box_order, sw, sh,
+                                                      &cx1, &cy1, &cx2, &cy2, &cabs) && !cabs) {
+                            float cpx = ((cx1 + cx2) * 0.5f) * (float)W / 1000.0f;
+                            float cpy = ((cy1 + cy2) * 0.5f) * (float)H / 1000.0f;
+                            RosieCuRect crect;
+                            float ax = cpx, ay = cpy;
+                            float abx1 = 0, aby1 = 0, abx2 = 0, aby2 = 0;
+                            bool a_abs = false, has_ameta = false;
+                            RosieCuVisionMeta ameta = { -1.0, -1.0, -1.0, 0u };
+                            bool a_ok = eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H, cpx, cpy, z_side,
+                                                            spec.yx_box_order, sys_s2, sys_s3, cued_instr,
+                                                            &crect, &ax, &ay, &abx1, &aby1, &abx2, &aby2,
+                                                            &a_abs, &ameta, &has_ameta, &res.vision_calls);
+                            if (a_ok && !a_abs &&
+                                ((!has_p1 || z_absent) ||
+                                 (has_ameta && has_s2_meta &&
+                                  ameta.coord_max_entropy + 0.18 < s2_meta.coord_max_entropy &&
+                                  ameta.coord_min_margin > s2_meta.coord_min_margin + 0.15))) {
+                                p0x = cpx; p0y = cpy;
+                                p1x = ax;  p1y = ay;
+                                s2_bw = fabsf(abx2 - abx1);
+                                s2_bh = fabsf(aby2 - aby1);
+                                zrect = crect;
+                                has_p1 = true;
+                                z_absent = false;
+                                s2_meta = ameta;
+                                has_s2_meta = has_ameta;
+                                cascade_win_src = 4;
+                            }
+                        }
                     }
                 }
             }
@@ -1750,16 +2124,20 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
                     if (qhit && has_qmeta && qmeta.coord_max_entropy < 0.45 && qmeta.coord_min_margin > 0.55) {
                         RosieCuRect arect;
                         float ax = qpx, ay = qpy;
+                        float abx1 = 0, aby1 = 0, abx2 = 0, aby2 = 0;
                         bool a_abs = false, has_ameta = false;
                         RosieCuVisionMeta ameta = { -1.0, -1.0, -1.0, 0u };
                         bool a_ok = eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H, qpx, qpy, z_side,
                                                         spec.yx_box_order, sys_s2, sys_s3, active_instr,
-                                                        &arect, &ax, &ay, &a_abs, &ameta, &has_ameta,
+                                                        &arect, &ax, &ay, &abx1, &aby1, &abx2, &aby2,
+                                                        &a_abs, &ameta, &has_ameta,
                                                         &res.vision_calls);
                         if (a_ok && !a_abs && (!has_ameta || (ameta.coord_max_entropy < s2_meta.coord_max_entropy - 0.15 &&
                                                               ameta.coord_min_margin > s2_meta.coord_min_margin + 0.12))) {
                             p0x = qpx; p0y = qpy;
                             p1x = ax;  p1y = ay;
+                            s2_bw = fabsf(abx2 - abx1);
+                            s2_bh = fabsf(aby2 - aby1);
                             zrect = arect;
                             has_p1 = true;
                             z_absent = false;
@@ -1781,7 +2159,11 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
             continue;
         }
 
-        /* Stage 3: Entropy-Gated Adaptive Shifted Parallax */
+        /* Tier 1A: True 3.5x Optical Micro-Magnification (`220x220 -> 768x768`) via VISION2!
+         * Fires ONLY when Stage-2 localized a tiny control (`max(s2_bw, s2_bh) <= 44px`:
+         * 18x12px twin steppers, 10x38px split dropdowns, 20x20px CAD icons). Always keeps
+         * Stage-2 context + cyan micro-ROI in Image 1 to prevent keyhole blindness! */
+        bool used_micro_zoom = false;
         float p2x = p1x, p2y = p1y;
         bool has_p2 = false;
         float s12_dist = hypotf(p1x - p0x, p1y - p0y);
@@ -1790,8 +2172,71 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         bool very_conf_s2 = spec.enable_entropy_gate && has_s2_meta &&
             (s2_meta.coord_max_entropy < 0.22 && s2_meta.coord_min_margin > 0.75);
 
+        bool want_micro = spec.enable_micro_zoom && has_p1 && !z_absent && vision->ask_vision_pair &&
+                          fmaxf(s2_bw, s2_bh) > 0.0f && fmaxf(s2_bw, s2_bh) <= 44.0f &&
+                          min_wh >= 220 &&
+                          !(very_conf_s1 && very_conf_s2 && s12_dist <= 14.0f);
+        if (want_micro) {
+            int32_t m_side = 220;
+            if (m_side > min_wh) m_side = min_wh;
+            RosieCuRect mrect = rosie_cu_ground_clamp_square(W, H, p1x, p1y, m_side);
+            int32_t cw = (zrect.w > 512) ? 512 : zrect.w;
+            int32_t ch = (zrect.h > 512) ? 512 : zrect.h;
+            uint8_t *z_ctx_raw = (uint8_t *)malloc((size_t)zrect.w * (size_t)zrect.h * 3u);
+            uint8_t *z_ctx_img = (uint8_t *)malloc((size_t)cw * (size_t)ch * 3u);
+            uint8_t *mc        = (uint8_t *)malloc((size_t)mrect.w * (size_t)mrect.h * 3u);
+            uint8_t *md        = (uint8_t *)malloc(768u * 768u * 3u);
+            if (z_ctx_raw && z_ctx_img && mc && md &&
+                rosie_cu_rgb_crop(screen_rgb, W, H, zrect, z_ctx_raw) &&
+                rosie_cu_rgb_resize_bilinear(z_ctx_raw, zrect.w, zrect.h, z_ctx_img, cw, ch) &&
+                rosie_cu_rgb_crop(screen_rgb, W, H, mrect, mc) &&
+                rosie_cu_rgb_resize_bilinear(mc, mrect.w, mrect.h, md, 768, 768)) {
+                RosieCuRect mroi = {
+                    (int32_t)((int64_t)(mrect.x - zrect.x) * cw / (zrect.w > 0 ? zrect.w : 1)),
+                    (int32_t)((int64_t)(mrect.y - zrect.y) * ch / (zrect.h > 0 ? zrect.h : 1)),
+                    (int32_t)((int64_t)mrect.w * cw / (zrect.w > 0 ? zrect.w : 1)),
+                    (int32_t)((int64_t)mrect.h * ch / (zrect.h > 0 ? zrect.h : 1)),
+                };
+                rosie_cu_rgb_draw_roi_frame(z_ctx_img, cw, ch, mroi, 0u, 240u, 255u, 2);
+                (void)rosie_cu_rgb_contrast_lens(md, 768, 768);
+                char um[1024], rawm[512] = "";
+                snprintf(um, sizeof(um), "Locate the UI element to click INSIDE Image 2 for: %s", active_instr);
+                if (vision->ask_vision_pair(vision_ctx, z_ctx_img, cw, ch, md, 768, 768,
+                                            sys_s2, um, 48, rawm, sizeof(rawm))) {
+                    res.vision_calls++;
+                    RosieCuVisionMeta mmeta = { -1.0, -1.0, -1.0, 0u };
+                    bool has_mmeta = (vision->get_last_meta && vision->get_last_meta(vision_ctx, &mmeta) &&
+                                      mmeta.coord_tokens > 0u);
+                    float mx1 = 0, my1 = 0, mx2 = 0, my2 = 0;
+                    bool mabs = false;
+                    if (rosie_cu_ground_parse_box(rawm, spec.yx_box_order, 768, 768,
+                                                  &mx1, &my1, &mx2, &my2, &mabs) && !mabs) {
+                        float mx = (float)mrect.x + ((mx1 + mx2) * 0.5f) * (float)mrect.w / 1000.0f;
+                        float my = (float)mrect.y + ((my1 + my2) * 0.5f) * (float)mrect.h / 1000.0f;
+                        float mdist = hypotf(mx - p1x, my - p1y);
+                        /* Zero-regression local refinement guard: blend crisp (Stage-2, Micro-Zoom) directly
+                         * so coarse Stage-1 can never outvote a 1:1 / 3.5x high-res lock! */
+                        if (mdist <= 18.0f) {
+                            float bx = (p1x + mx) * 0.5f;
+                            float by = (p1y + my) * 0.5f;
+                            p1x = bx; p1y = by;
+                            p2x = bx; p2y = by;
+                            has_p2 = true; used_micro_zoom = true;
+                        } else if (mdist <= 48.0f &&
+                                   (!has_mmeta || !has_s2_meta ||
+                                    (mmeta.coord_max_entropy <= s2_meta.coord_max_entropy + 0.05 &&
+                                     mmeta.coord_min_margin >= s2_meta.coord_min_margin - 0.05))) {
+                            p1x = mx; p1y = my; p2x = mx; p2y = my; has_p2 = true; used_micro_zoom = true;
+                        }
+                    }
+                }
+            }
+            free(z_ctx_raw); free(z_ctx_img); free(mc); free(md);
+        }
+
+        /* Stage 3 Fallback: Entropy-Gated Adaptive Shifted Parallax (when 3.5x micro-zoom didn't run) */
         bool need_parallax = false;
-        if (spec.enable_parallax && has_p1) {
+        if (!used_micro_zoom && spec.enable_parallax && has_p1) {
             if (high_s2_entropy) {
                 need_parallax = true;
             } else if (very_conf_s1 && very_conf_s2 && s12_dist <= 24.0f) {
@@ -1852,7 +2297,9 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
         else if (cascade_win_src == 1)        res.mode = ROSIE_GROUND_MODE_CASCADE_KV;
         else if (cascade_win_src == 2)        res.mode = ROSIE_GROUND_MODE_CASCADE_OCR;
         else if (cascade_win_src == 3)        res.mode = ROSIE_GROUND_MODE_QUADRANT_1X1;
+        else if (cascade_win_src == 4)        res.mode = ROSIE_GROUND_MODE_PRIOR_EXPAND;
         else if (beam_overturned)             res.mode = ROSIE_GROUND_MODE_BEAM_2X2;
+        else if (used_micro_zoom)             res.mode = ROSIE_GROUND_MODE_MICRO_ZOOM;
         else if (has_p2)                      res.mode = ROSIE_GROUND_MODE_PARALLAX;
         else if (used_foveal_kv && very_conf_s1 && very_conf_s2)
                                               res.mode = ROSIE_GROUND_MODE_ENTROPY_FAST;
@@ -1865,6 +2312,13 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
 
     free(s1_base);
     return res;
+}
+
+RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision, void *vision_ctx,
+                                             const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                             const char *instruction,
+                                             const RosieCuGroundSpec *spec_opt) {
+    return ground_multiscale_impl(vision, vision_ctx, screen_rgb, W, H, instruction, spec_opt, true);
 }
 
 const char *rosie_cu_ground_mode_name(RosieGroundMode mode) {
@@ -1883,6 +2337,11 @@ const char *rosie_cu_ground_mode_name(RosieGroundMode mode) {
         case ROSIE_GROUND_MODE_CASCADE_KV:     return "v8-cascade-kv";
         case ROSIE_GROUND_MODE_CASCADE_OCR:    return "v8-cascade-ocr";
         case ROSIE_GROUND_MODE_QUADRANT_1X1:   return "v8-quad-1x1";
+        case ROSIE_GROUND_MODE_MICRO_ZOOM:     return "v9-micro-zoom";
+        case ROSIE_GROUND_MODE_GEOM_RANGE:     return "v9-geom-range";
+        case ROSIE_GROUND_MODE_GEOM_INTERSECT: return "v9-geom-xsect";
+        case ROSIE_GROUND_MODE_GEOM_CONTAINER: return "v9-geom-pane";
+        case ROSIE_GROUND_MODE_PRIOR_EXPAND:   return "v9-prior-cue";
         default:                               return "fail";
     }
 }

@@ -81,12 +81,46 @@ static size_t cli_propose_text_candidates(void *ctx,
     return rosie_cu_ocr_propose_candidates(oc->be, oc->ocr, screen_rgb, W, H, instruction, xs_out, ys_out, max_out);
 }
 
+static bool cli_gemma_route_geometry(void *ctx, const char *sys_prompt, const char *instruction,
+                                     char *plan_json_out, size_t out_cap) {
+    const RosieConfig *cfg = (const RosieConfig *)ctx;
+    if (!cfg || !sys_prompt || !instruction || !plan_json_out || out_cap < 16u) return false;
+    RosieConfig c = *cfg;
+    c.llm_disable_thinking = true;
+    char *resp = rosie_gemma_generate_text(&c, sys_prompt, instruction, 0.0f, 72, NULL, NULL);
+    if (!resp) return false;
+    rosie_strlcpy(plan_json_out, resp, out_cap);
+    free(resp);
+    return plan_json_out[0] != '\0';
+}
+
+static bool cli_gemma_expand_prior_img(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                                       const char *instruction, char *hint_out, size_t hint_cap) {
+    const RosieConfig *cfg = (const RosieConfig *)ctx;
+    if (!cfg || !rgb || w <= 0 || h <= 0 || !instruction || !hint_out || hint_cap < 8u) return false;
+    static const char *const k_sys_cue =
+        "You are a UI visual assistant. Given a screenshot and a user request, name the exact visible "
+        "text label, icon glyph, or visual feature of the target control on screen. "
+        "Reply ONLY with a concise phrase (max 8 words), plain text, NO coordinates and NO JSON.";
+    char usr[512];
+    snprintf(usr, sizeof(usr), "What visible UI label or icon on this screenshot matches: %s", instruction);
+    RosieScreenImage img = { .rgb = (uint8_t *)(uintptr_t)rgb, .width = w, .height = h };
+    RosieConfig c = *cfg;
+    c.llm_disable_thinking = true;
+    char *resp = rosie_gemma_generate_vision(&c, k_sys_cue, usr, &img, 0.0f, 28, NULL, NULL);
+    if (!resp) return false;
+    rosie_strlcpy(hint_out, resp, hint_cap);
+    free(resp);
+    return hint_out[0] != '\0';
+}
+
 int main(int argc, char **argv) {
     const char *mode_arg = "specialist"; /* "specialist" | "gemma4" | "hybrid" */
     const char *model_spec = "auto";
     const char *cfg_path = NULL;
     int ov_max_side = -1, ov_max_tok = -1;
     int ov_entropy = -1, ov_cascade = -1, ov_ocr_prop = -1, ov_quad = -1;
+    int ov_micro_zoom = -1, ov_geom_router = -1;
     int ov_foveal = -1, ov_beam = -1, ov_backtrack = -1, ov_prior = -1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode_arg = argv[++i];
@@ -98,6 +132,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cascade") == 0 && i + 1 < argc) ov_cascade = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ocr-propose") == 0 && i + 1 < argc) ov_ocr_prop = atoi(argv[++i]);
         else if (strcmp(argv[i], "--quadrants") == 0 && i + 1 < argc) ov_quad = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--micro-zoom") == 0 && i + 1 < argc) ov_micro_zoom = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--geom-router") == 0 && i + 1 < argc) ov_geom_router = atoi(argv[++i]);
         else if (strcmp(argv[i], "--foveal-kv") == 0 && i + 1 < argc) ov_foveal = atoi(argv[++i]);
         else if (strcmp(argv[i], "--beam-search") == 0 && i + 1 < argc) ov_beam = atoi(argv[++i]);
         else if (strcmp(argv[i], "--backtrack") == 0 && i + 1 < argc) ov_backtrack = atoi(argv[++i]);
@@ -110,16 +146,18 @@ int main(int argc, char **argv) {
     RosieConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     rosie_config_load(&cfg, cfg_path, NULL, NULL);
-    if (ov_max_side >= 0)  cfg.agent_vision_max_side     = ov_max_side;
-    if (ov_max_tok >= 0)   cfg.agent_vision_max_tokens   = ov_max_tok;
-    if (ov_entropy >= 0)   cfg.agent_vision_entropy_gate = (ov_entropy != 0);
-    if (ov_cascade >= 0)   cfg.agent_vision_cascade      = (ov_cascade != 0);
-    if (ov_ocr_prop >= 0)  cfg.agent_vision_ocr_propose  = (ov_ocr_prop != 0);
-    if (ov_quad >= 0)      cfg.agent_vision_4k_quadrants = (ov_quad != 0);
-    if (ov_foveal >= 0)    cfg.agent_vision_foveal_kv    = (ov_foveal != 0);
-    if (ov_beam >= 0)      cfg.agent_vision_beam_search  = (ov_beam != 0);
-    if (ov_backtrack >= 0) cfg.agent_vision_backtrack    = (ov_backtrack != 0);
-    if (ov_prior >= 0)     cfg.agent_vision_prior_expand = (ov_prior != 0);
+    if (ov_max_side >= 0)    cfg.agent_vision_max_side     = ov_max_side;
+    if (ov_max_tok >= 0)     cfg.agent_vision_max_tokens   = ov_max_tok;
+    if (ov_entropy >= 0)     cfg.agent_vision_entropy_gate = (ov_entropy != 0);
+    if (ov_cascade >= 0)     cfg.agent_vision_cascade      = (ov_cascade != 0);
+    if (ov_ocr_prop >= 0)    cfg.agent_vision_ocr_propose  = (ov_ocr_prop != 0);
+    if (ov_quad >= 0)        cfg.agent_vision_4k_quadrants = (ov_quad != 0);
+    if (ov_micro_zoom >= 0)  cfg.agent_vision_micro_zoom   = (ov_micro_zoom != 0);
+    if (ov_geom_router >= 0) cfg.agent_vision_geom_router  = (ov_geom_router != 0);
+    if (ov_foveal >= 0)      cfg.agent_vision_foveal_kv    = (ov_foveal != 0);
+    if (ov_beam >= 0)        cfg.agent_vision_beam_search  = (ov_beam != 0);
+    if (ov_backtrack >= 0)   cfg.agent_vision_backtrack    = (ov_backtrack != 0);
+    if (ov_prior >= 0)       cfg.agent_vision_prior_expand = (ov_prior != 0);
 
     bool want_ocr = use_gemma || (use_spec && cfg.agent_vision_ocr_propose);
     const RosieCuOcrBackend *ocr_be = want_ocr ? rosie_cu_ocr_backend() : NULL;
@@ -139,6 +177,10 @@ int main(int argc, char **argv) {
             rosie_vision_specialist_configure(vs, &cfg);
             if (ocr && cfg.agent_vision_ocr_propose) {
                 rosie_vision_specialist_set_text_proposer(vs, cli_propose_text_candidates, &ocr_ctx);
+            }
+            if (use_gemma) {
+                rosie_vision_specialist_set_geom_router(vs, cli_gemma_route_geometry, &cfg);
+                rosie_vision_specialist_set_prior_img_expander(vs, cli_gemma_expand_prior_img, &cfg);
             }
             rosie_vision_specialist_select(vs, model_spec);
         }
