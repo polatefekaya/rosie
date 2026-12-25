@@ -81,6 +81,15 @@ static size_t cli_propose_text_candidates(void *ctx,
     return rosie_cu_ocr_propose_candidates(oc->be, oc->ocr, screen_rgb, W, H, instruction, xs_out, ys_out, max_out);
 }
 
+static size_t cli_find_text_anchors(void *ctx,
+                                    const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                    const char *instruction,
+                                    RosieCuTextAnchor *anchors_out, size_t max_out) {
+    CliOcrCtx *oc = (CliOcrCtx *)ctx;
+    if (!oc || !oc->be || !oc->ocr) return 0u;
+    return rosie_cu_ocr_find_anchors(oc->be, oc->ocr, screen_rgb, W, H, instruction, anchors_out, max_out);
+}
+
 static bool cli_gemma_route_geometry(void *ctx, const char *sys_prompt, const char *instruction,
                                      char *plan_json_out, size_t out_cap) {
     const RosieConfig *cfg = (const RosieConfig *)ctx;
@@ -119,7 +128,7 @@ int main(int argc, char **argv) {
     const char *model_spec = "auto";
     const char *cfg_path = NULL;
     int ov_max_side = -1, ov_max_tok = -1;
-    int ov_entropy = -1, ov_cascade = -1, ov_ocr_prop = -1, ov_quad = -1;
+    int ov_entropy = -1, ov_cascade = -1, ov_ocr_prop = -1, ov_ocr_anc = -1, ov_quad = -1;
     int ov_micro_zoom = -1, ov_geom_router = -1;
     int ov_foveal = -1, ov_beam = -1, ov_backtrack = -1, ov_prior = -1;
     for (int i = 1; i < argc; i++) {
@@ -131,6 +140,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--entropy-gate") == 0 && i + 1 < argc) ov_entropy = atoi(argv[++i]);
         else if (strcmp(argv[i], "--cascade") == 0 && i + 1 < argc) ov_cascade = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ocr-propose") == 0 && i + 1 < argc) ov_ocr_prop = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ocr-anchor") == 0 && i + 1 < argc) ov_ocr_anc = atoi(argv[++i]);
         else if (strcmp(argv[i], "--quadrants") == 0 && i + 1 < argc) ov_quad = atoi(argv[++i]);
         else if (strcmp(argv[i], "--micro-zoom") == 0 && i + 1 < argc) ov_micro_zoom = atoi(argv[++i]);
         else if (strcmp(argv[i], "--geom-router") == 0 && i + 1 < argc) ov_geom_router = atoi(argv[++i]);
@@ -151,6 +161,7 @@ int main(int argc, char **argv) {
     if (ov_entropy >= 0)     cfg.agent_vision_entropy_gate = (ov_entropy != 0);
     if (ov_cascade >= 0)     cfg.agent_vision_cascade      = (ov_cascade != 0);
     if (ov_ocr_prop >= 0)    cfg.agent_vision_ocr_propose  = (ov_ocr_prop != 0);
+    if (ov_ocr_anc >= 0)     cfg.agent_vision_ocr_anchor   = (ov_ocr_anc != 0);
     if (ov_quad >= 0)        cfg.agent_vision_4k_quadrants = (ov_quad != 0);
     if (ov_micro_zoom >= 0)  cfg.agent_vision_micro_zoom   = (ov_micro_zoom != 0);
     if (ov_geom_router >= 0) cfg.agent_vision_geom_router  = (ov_geom_router != 0);
@@ -159,7 +170,7 @@ int main(int argc, char **argv) {
     if (ov_backtrack >= 0)   cfg.agent_vision_backtrack    = (ov_backtrack != 0);
     if (ov_prior >= 0)       cfg.agent_vision_prior_expand = (ov_prior != 0);
 
-    bool want_ocr = use_gemma || (use_spec && cfg.agent_vision_ocr_propose);
+    bool want_ocr = use_gemma || (use_spec && (cfg.agent_vision_ocr_propose || cfg.agent_vision_ocr_anchor));
     const RosieCuOcrBackend *ocr_be = want_ocr ? rosie_cu_ocr_backend() : NULL;
     RosieCuOcr *ocr = NULL;
     if (ocr_be && ocr_be->create) {
@@ -177,6 +188,9 @@ int main(int argc, char **argv) {
             rosie_vision_specialist_configure(vs, &cfg);
             if (ocr && cfg.agent_vision_ocr_propose) {
                 rosie_vision_specialist_set_text_proposer(vs, cli_propose_text_candidates, &ocr_ctx);
+            }
+            if (ocr && cfg.agent_vision_ocr_anchor) {
+                rosie_vision_specialist_set_text_anchors(vs, cli_find_text_anchors, &ocr_ctx);
             }
             if (use_gemma) {
                 rosie_vision_specialist_set_geom_router(vs, cli_gemma_route_geometry, &cfg);

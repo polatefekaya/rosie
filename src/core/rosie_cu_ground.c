@@ -658,20 +658,95 @@ float rosie_cu_ground_score_tooltip(const char *instruction, const char *tooltip
     return score;
 }
 
-size_t rosie_cu_ocr_propose_candidates(const RosieCuOcrBackend *ocr_be, RosieCuOcr *ocr,
-                                       const uint8_t *screen_rgb, int32_t W, int32_t H,
-                                       const char *instruction,
-                                       float *xs_out, float *ys_out, size_t max_out) {
+static bool has_explicit_quoted_phrase(const char *instruction) {
+    if (!instruction) return false;
+    for (const char *p = instruction; *p; p++) {
+        if (*p == '"' || *p == '\'') {
+            char qch = *p;
+            const char *end = strchr(p + 1, qch);
+            if (end && (size_t)(end - (p + 1)) >= 3u) return true;
+            if (end) p = end;
+        }
+    }
+    return false;
+}
+
+/* Score one OCR label against instruction (returns score + whether it matched a quoted phrase >=3 chars). */
+static float score_ocr_anchor_label(const char *instruction, const char *label, bool *quoted_hit_out) {
+    if (quoted_hit_out) *quoted_hit_out = false;
+    if (!instruction || !*instruction || !label || !*label) return 0.0f;
+
+    char ins[512], lbl[128];
+    to_lower_copy(instruction, ins, sizeof(ins));
+    to_lower_copy(label, lbl, sizeof(lbl));
+    if (!lbl[0]) return 0.0f;
+
+    float sc = 0.0f;
+    for (const char *p = ins; *p; p++) {
+        if (*p == '"' || *p == '\'') {
+            char qch = *p;
+            const char *end = strchr(p + 1, qch);
+            if (end && end > p + 1) {
+                size_t len = (size_t)(end - (p + 1));
+                if (len >= 3u && len < 64u) {
+                    char qbuf[64];
+                    memcpy(qbuf, p + 1, len);
+                    qbuf[len] = '\0';
+                    if (strcmp(lbl, qbuf) == 0) {
+                        sc += 18.0f;
+                        if (quoted_hit_out) *quoted_hit_out = true;
+                    } else if (contains_word(lbl, qbuf) || (strlen(lbl) >= 3u && contains_word(qbuf, lbl))) {
+                        sc += 13.0f;
+                        if (quoted_hit_out) *quoted_hit_out = true;
+                    } else if (strstr(lbl, qbuf)) {
+                        sc += 9.0f;
+                        if (quoted_hit_out) *quoted_hit_out = true;
+                    }
+                }
+                p = end;
+            }
+        }
+    }
+
+    size_t n_toks = 0u, n_hits = 0u;
+    for (const char *p = ins; *p && n_toks < 24u; ) {
+        while (*p && !isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '+') p++;
+        if (!*p) break;
+        size_t len = 0u;
+        while (p[len] && (isalnum((unsigned char)p[len]) || p[len] == '_' || p[len] == '-' || p[len] == '+')) len++;
+        if (len >= 2u && len < 32u) {
+            char tok[32];
+            memcpy(tok, p, len);
+            tok[len] = '\0';
+            if (!is_fn_word(tok)) {
+                n_toks++;
+                if (strcmp(lbl, tok) == 0) { sc += 9.0f; n_hits++; }
+                else if (contains_word(lbl, tok)) { sc += 4.0f; n_hits++; }
+                else if (len >= 4u && strstr(lbl, tok)) { sc += 2.2f; n_hits++; }
+            }
+        }
+        p += len;
+    }
+    if (n_toks > 0u && n_hits == n_toks) sc += 3.0f;
+    float pen = (float)strlen(lbl) * 0.012f;
+    if (pen > 1.0f) pen = 1.0f;
+    return (sc > pen) ? (sc - pen) : 0.0f;
+}
+
+size_t rosie_cu_ocr_find_anchors(const RosieCuOcrBackend *ocr_be, RosieCuOcr *ocr,
+                                 const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                 const char *instruction,
+                                 RosieCuTextAnchor *anchors_out, size_t max_out) {
     if (!ocr_be || !ocr_be->extract_roi || !ocr || !screen_rgb || W <= 0 || H <= 0 ||
-        !instruction || !*instruction || !xs_out || !ys_out || max_out == 0u) {
+        !instruction || !*instruction || !anchors_out || max_out == 0u) {
         return 0u;
     }
     RosieSceneGraph *sc = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
     if (!sc) return 0u;
-    rosie_scene_init(sc, 1u, W, H, "desktop", "ocr_propose", 0u);
+    rosie_scene_init(sc, 1u, W, H, "desktop", "ocr_anchors", 0u);
 
     if (W >= 2560 || H >= 1600) {
-        /* 2x2 overlapping native 1:1 OCR scan so 10px 4K/5K menu labels are never blurred by 4x downscale */
+        /* 2x2 overlapping native 1:1 OCR scan so 10px 4K/5K menu labels are never blurred by downscale */
         int32_t qw = (W * 55) / 100;
         int32_t qh = (H * 55) / 100;
         if (qw > W) qw = W;
@@ -690,25 +765,63 @@ size_t rosie_cu_ocr_propose_candidates(const RosieCuOcrBackend *ocr_be, RosieCuO
         (void)ocr_be->extract_roi(ocr, screen_rgb, W, H, W * 3, full, sc);
     }
 
-    uint32_t ranked[16];
-    size_t n_rank = rosie_cu_ground_rank_scene(sc, instruction, ranked, 16u);
+    RosieCuTextAnchor cands[ROSIE_SCENE_MAX_NODES];
+    size_t nc = 0u;
+    for (uint32_t i = 0; i < sc->n_nodes && nc < ROSIE_SCENE_MAX_NODES; i++) {
+        const RosieSceneNode *nd = &sc->nodes[i];
+        if (!nd->label[0]) continue;
+        bool qhit = false;
+        float score = score_ocr_anchor_label(instruction, nd->label, &qhit);
+        if (score <= 0.0f) continue;
+        RosieCuTextAnchor a;
+        memset(&a, 0, sizeof(a));
+        a.rect         = nd->rect;
+        a.cx           = (float)nd->rect.x + (float)nd->rect.w * 0.5f;
+        a.cy           = (float)nd->rect.y + (float)nd->rect.h * 0.5f;
+        a.score        = score;
+        a.quoted_match = qhit;
+        snprintf(a.label, sizeof(a.label), "%s", nd->label);
+        cands[nc++] = a;
+    }
+
+    for (size_t i = 1u; i < nc; i++) {
+        RosieCuTextAnchor cur = cands[i];
+        size_t j = i;
+        while (j > 0u && cands[j - 1u].score < cur.score) {
+            cands[j] = cands[j - 1u];
+            j--;
+        }
+        cands[j] = cur;
+    }
+
     size_t n_out = 0u;
-    for (size_t i = 0; i < n_rank && n_out < max_out; i++) {
-        const RosieSceneNode *nd = &sc->nodes[ranked[i]];
-        float cx = (float)nd->rect.x + (float)nd->rect.w * 0.5f;
-        float cy = (float)nd->rect.y + (float)nd->rect.h * 0.5f;
+    for (size_t i = 0u; i < nc && n_out < max_out; i++) {
         bool dup = false;
-        for (size_t k = 0; k < n_out; k++) {
-            if (hypotf(cx - xs_out[k], cy - ys_out[k]) < 160.0f) { dup = true; break; }
+        for (size_t k = 0u; k < n_out; k++) {
+            if (hypotf(cands[i].cx - anchors_out[k].cx, cands[i].cy - anchors_out[k].cy) < 160.0f) {
+                dup = true;
+                break;
+            }
         }
-        if (!dup) {
-            xs_out[n_out] = cx;
-            ys_out[n_out] = cy;
-            n_out++;
-        }
+        if (!dup) anchors_out[n_out++] = cands[i];
     }
     free(sc);
     return n_out;
+}
+
+size_t rosie_cu_ocr_propose_candidates(const RosieCuOcrBackend *ocr_be, RosieCuOcr *ocr,
+                                       const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                       const char *instruction,
+                                       float *xs_out, float *ys_out, size_t max_out) {
+    if (!xs_out || !ys_out || max_out == 0u) return 0u;
+    size_t cap = (max_out > 8u) ? 8u : max_out;
+    RosieCuTextAnchor tmp[8];
+    size_t n = rosie_cu_ocr_find_anchors(ocr_be, ocr, screen_rgb, W, H, instruction, tmp, cap);
+    for (size_t i = 0u; i < n; i++) {
+        xs_out[i] = tmp[i].cx;
+        ys_out[i] = tmp[i].cy;
+    }
+    return n;
 }
 
 static RosieGroundDir parse_dir_token(const char *s) {
@@ -1179,7 +1292,7 @@ static const char *const k_sys_geom_router =
     "Reply ONLY with ONE JSON object:\n"
     "1. {\"kind\":\"direct\"} - DEFAULT for almost all clicks (buttons, icons, links, menus, tabs, inputs, checkboxes, or simply clicking a scrollbar/slider without a specific position).\n"
     "2. {\"kind\":\"range\",\"primary\":\"<full slider, scrollbar, or seekbar>\",\"t\":0.0} - ONLY when the user specifies a concrete fraction, percentage, value, or end along a bar (0.0=left/top/start, 0.25=quarter, 0.5=middle, 0.8=80%, 1.0=right/bottom/end). If no position along the bar is specified, reply {\"kind\":\"direct\"}.\n"
-    "3. {\"kind\":\"intersection\",\"primary\":\"<column header label>\",\"secondary\":\"<row header label>\"} - ONLY for a 2D table, spreadsheet, calendar, or timeline cell defined by a column header AND a row header (e.g. cell G27 -> primary:\"column header G\", secondary:\"row header 27\").\n"
+    "3. {\"kind\":\"intersection\",\"primary\":\"<column header label>\",\"secondary\":\"<row header label>\"} - ONLY for a 2D table, spreadsheet, calendar, or timeline cell defined by a column header AND a row header (e.g. cell G27 -> primary:\"column header G\", secondary:\"row header 27\"; optionally add \"anchor\":\"bottom_right\" ONLY if asked for the lower-right corner of that cell).\n"
     "4. {\"kind\":\"container\",\"primary\":\"<owning sub-panel, tab pane, or embedded window>\",\"secondary\":\"<exact target element inside it>\"} - ONLY when the instruction explicitly scopes a generic/repeated icon or button to a SPECIFIC sub-panel or embedded window (e.g. \"collapse all in TODO panel\", \"close terminal\", \"volume of virtual phone\").\n"
     "When in doubt, ALWAYS reply {\"kind\":\"direct\"}.";
 
@@ -1205,11 +1318,32 @@ static bool extract_json_str_field(const char *src, const char *key, char *out, 
     return n > 0u;
 }
 
+static RosieGeomAnchor parse_geom_anchor_str(const char *s) {
+    if (!s || !*s) return ROSIE_ANCHOR_CENTER;
+    char lo[32];
+    to_lower_copy(s, lo, sizeof(lo));
+    if (strstr(lo, "bottom_right") || strstr(lo, "lower_right") || strstr(lo, "bottom-right")) return ROSIE_ANCHOR_BOTTOM_RIGHT;
+    if (strstr(lo, "bottom_left")  || strstr(lo, "lower_left")  || strstr(lo, "bottom-left"))  return ROSIE_ANCHOR_BOTTOM_LEFT;
+    if (strstr(lo, "top_right")    || strstr(lo, "upper_right") || strstr(lo, "top-right"))    return ROSIE_ANCHOR_TOP_RIGHT;
+    if (strstr(lo, "top_left")     || strstr(lo, "upper_left")  || strstr(lo, "top-left"))     return ROSIE_ANCHOR_TOP_LEFT;
+    if (strcmp(lo, "left") == 0   || strstr(lo, "left_edge"))   return ROSIE_ANCHOR_LEFT_EDGE;
+    if (strcmp(lo, "right") == 0  || strstr(lo, "right_edge"))  return ROSIE_ANCHOR_RIGHT_EDGE;
+    if (strcmp(lo, "top") == 0    || strstr(lo, "top_edge"))    return ROSIE_ANCHOR_TOP_EDGE;
+    if (strcmp(lo, "bottom") == 0 || strstr(lo, "bottom_edge")) return ROSIE_ANCHOR_BOTTOM_EDGE;
+    return ROSIE_ANCHOR_CENTER;
+}
+
 bool rosie_cu_ground_parse_geom_plan(const char *raw_json, RosieGeomPlan *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
-    out->kind = ROSIE_GEOM_DIRECT;
+    out->kind   = ROSIE_GEOM_DIRECT;
+    out->anchor = ROSIE_ANCHOR_CENTER;
     if (!raw_json || !*raw_json) return false;
+
+    char anc_s[32] = "";
+    if (extract_json_str_field(raw_json, "anchor", anc_s, sizeof(anc_s))) {
+        out->anchor = parse_geom_anchor_str(anc_s);
+    }
 
     char kind_s[32] = "";
     if (!extract_json_str_field(raw_json, "kind", kind_s, sizeof(kind_s))) return false;
@@ -1290,6 +1424,63 @@ bool rosie_cu_ground_compute_intersection(float xh_x, float xh_y, float yh_x, fl
     *px_out = xh_x;
     *py_out = yh_y;
     return true;
+}
+
+bool rosie_cu_ground_apply_anchor(float x1, float y1, float x2, float y2,
+                                  RosieGeomAnchor anchor,
+                                  float *px_out, float *py_out) {
+    if (!px_out || !py_out) return false;
+    if (x2 < x1) { float t = x1; x1 = x2; x2 = t; }
+    if (y2 < y1) { float t = y1; y1 = y2; y2 = t; }
+    float bw = x2 - x1;
+    float bh = y2 - y1;
+    float cx = (x1 + x2) * 0.5f;
+    float cy = (y1 + y2) * 0.5f;
+    float inset_x = (bw > 8.0f) ? 2.0f : (bw * 0.15f);
+    float inset_y = (bh > 8.0f) ? 2.0f : (bh * 0.15f);
+    switch (anchor) {
+        case ROSIE_ANCHOR_TOP_LEFT:     *px_out = x1 + inset_x; *py_out = y1 + inset_y; break;
+        case ROSIE_ANCHOR_TOP_RIGHT:    *px_out = x2 - inset_x; *py_out = y1 + inset_y; break;
+        case ROSIE_ANCHOR_BOTTOM_LEFT:  *px_out = x1 + inset_x; *py_out = y2 - inset_y; break;
+        case ROSIE_ANCHOR_BOTTOM_RIGHT: *px_out = x2 - inset_x; *py_out = y2 - inset_y; break;
+        case ROSIE_ANCHOR_LEFT_EDGE:    *px_out = x1 + inset_x; *py_out = cy;           break;
+        case ROSIE_ANCHOR_RIGHT_EDGE:   *px_out = x2 - inset_x; *py_out = cy;           break;
+        case ROSIE_ANCHOR_TOP_EDGE:     *px_out = cx;           *py_out = y1 + inset_y; break;
+        case ROSIE_ANCHOR_BOTTOM_EDGE:  *px_out = cx;           *py_out = y2 - inset_y; break;
+        case ROSIE_ANCHOR_CENTER:
+        default:                        *px_out = cx;           *py_out = cy;           break;
+    }
+    return true;
+}
+
+bool rosie_cu_rgb_patch_changed(const uint8_t *before_rgb, const uint8_t *after_rgb,
+                                int32_t W, int32_t H, int32_t cx, int32_t cy, int32_t radius,
+                                float *diff_ratio_out) {
+    if (diff_ratio_out) *diff_ratio_out = 0.0f;
+    if (!before_rgb || !after_rgb || W <= 0 || H <= 0 || radius <= 0) return false;
+    int32_t x0 = cx - radius; if (x0 < 0) x0 = 0;
+    int32_t y0 = cy - radius; if (y0 < 0) y0 = 0;
+    int32_t x1 = cx + radius; if (x1 > W) x1 = W;
+    int32_t y1 = cy + radius; if (y1 > H) y1 = H;
+    if (x1 <= x0 || y1 <= y0) return false;
+
+    size_t total = 0u, changed = 0u;
+    for (int32_t y = y0; y < y1; y++) {
+        const uint8_t *pb = before_rgb + ((size_t)y * (size_t)W + (size_t)x0) * 3u;
+        const uint8_t *pa = after_rgb  + ((size_t)y * (size_t)W + (size_t)x0) * 3u;
+        for (int32_t x = x0; x < x1; x++) {
+            int dr = (int)pb[0] - (int)pa[0]; if (dr < 0) dr = -dr;
+            int dg = (int)pb[1] - (int)pa[1]; if (dg < 0) dg = -dg;
+            int db = (int)pb[2] - (int)pa[2]; if (db < 0) db = -db;
+            if (dr + dg + db >= 24) changed++;
+            total++;
+            pb += 3;
+            pa += 3;
+        }
+    }
+    float ratio = (total > 0u) ? ((float)changed / (float)total) : 0.0f;
+    if (diff_ratio_out) *diff_ratio_out = ratio;
+    return ratio >= 0.005f;
 }
 
 /* DRY helper: run standard in-distribution Stage-2 `VISION2` ([Global+Cyan ROI, 1:1 Crop])
@@ -1390,7 +1581,7 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
                                                 const uint8_t *screen_rgb, int32_t W, int32_t H,
                                                 const char *instruction,
                                                 const RosieCuGroundSpec *spec_opt,
-                                                bool allow_router) {
+                                                int router_depth) {
     RosieGroundResult res;
     memset(&res, 0, sizeof(res));
     if (!vision || !vision->ask_vision || !screen_rgb || W <= 0 || H <= 0 ||
@@ -1407,6 +1598,7 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
         spec.enable_entropy_gate = true;
         spec.enable_cascade      = true;
         spec.enable_ocr_propose  = true;
+        spec.enable_ocr_anchor   = true;
         spec.enable_4k_quadrants = true;
         spec.enable_micro_zoom   = true;
         spec.enable_geom_router  = true;
@@ -1496,20 +1688,22 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
     snprintf(usr1, sizeof(usr1), "Locate the UI element to click for: %s", instruction);
 
     /* ============================================================================
-     * Milestone 24 (Tier 1B): Universal 4-Primitive Geometric Tool Router!
-     * Model-driven (ZERO hardcoded regexes/apps). Routes ~85-90% of queries directly
-     * to standard DIRECT grounding untouched; handles RANGE (sliders/scrollbars),
-     * INTERSECTION (2D tables/grids/timelines), and CONTAINER (multi-pane scopes)
-     * with hard geometric invariants and automatic zero-regression fallback to DIRECT!
+     * Milestone 24+25 (Tier 1B): Universal Composable 4-Primitive Geometric Router!
+     * Model-driven (ZERO hardcoded regexes/apps). Supports depth-1 composition
+     * (`CONTAINER` -> `RANGE` / `INTERSECTION` / `DIRECT`), micro-track endpoint snap
+     * on short sliders (<=220px), and exact sub-box corner/edge anchor resolution!
      * ============================================================================ */
-    if (allow_router && spec.enable_geom_router && !spec.raw_single_pass &&
+    RosieGeomAnchor direct_anchor = ROSIE_ANCHOR_CENTER;
+    if (router_depth <= 1 && spec.enable_geom_router && !spec.raw_single_pass &&
         !fgeom.folded && vision->route_geometry) {
         char plan_raw[512] = "";
         if (vision->route_geometry(vision_ctx, k_sys_geom_router, instruction, plan_raw, sizeof(plan_raw))) {
             RosieGeomPlan plan;
-            if (rosie_cu_ground_parse_geom_plan(plan_raw, &plan) && plan.kind != ROSIE_GEOM_DIRECT) {
-                if (plan.kind == ROSIE_GEOM_RANGE) {
-                    /* Locate full track bounding box [tx1,ty1,tx2,ty2] -> compute exact fraction! */
+            if (rosie_cu_ground_parse_geom_plan(plan_raw, &plan)) {
+                if (plan.kind == ROSIE_GEOM_DIRECT) {
+                    direct_anchor = plan.anchor;
+                } else if (plan.kind == ROSIE_GEOM_RANGE) {
+                    /* Locate full track bounding box [tx1,ty1,tx2,ty2] -> optional micro-snap -> compute exact fraction! */
                     char r_usr[512], r_raw[512] = "";
                     snprintf(r_usr, sizeof(r_usr),
                              "Locate the FULL bounding box of the entire bar/track: %s", plan.primary);
@@ -1538,20 +1732,47 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
                                                     &rzrect, &rpx, &rpy, &bx1, &by1, &bx2, &by2,
                                                     &r2abs, &rm, &has_rm, &res.vision_calls) && !r2abs) {
                                 tx1 = bx1; ty1 = by1; tx2 = bx2; ty2 = by2;
+                                /* Micro-track endpoint snap on short sliders (<=220px) for sub-pixel [tx1..tx2]! */
+                                float tlong = fmaxf(fabsf(tx2 - tx1), fabsf(ty2 - ty1));
+                                if (spec.enable_micro_zoom && tlong >= 40.0f && tlong <= 220.0f &&
+                                    min_wh >= 240 && vision->ask_vision_pair) {
+                                    int32_t ms = (int32_t)(tlong * 1.85f);
+                                    if (ms < 220) ms = 220;
+                                    if (ms > 340) ms = 340;
+                                    if (ms > min_wh) ms = min_wh;
+                                    RosieCuRect mrz;
+                                    float mpx = rpx, mpy = rpy;
+                                    float mx1 = tx1, my1 = ty1, mx2 = tx2, my2 = ty2;
+                                    bool mabs = false, has_mm = false;
+                                    RosieCuVisionMeta mm = { -1.0, -1.0, -1.0, 0u };
+                                    if (eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H,
+                                                            (tx1 + tx2) * 0.5f, (ty1 + ty2) * 0.5f, ms,
+                                                            spec.yx_box_order, sys_s2, sys_s3, r_usr,
+                                                            &mrz, &mpx, &mpy, &mx1, &my1, &mx2, &my2,
+                                                            &mabs, &mm, &has_mm, &res.vision_calls) && !mabs) {
+                                        float mw = fabsf(mx2 - mx1), mh = fabsf(my2 - my1);
+                                        float mlong = fmaxf(mw, mh), mshort = fmaxf(1.0f, fminf(mw, mh));
+                                        if (mlong >= 40.0f && (mlong / mshort) >= 2.2f) {
+                                            tx1 = mx1; ty1 = my1; tx2 = mx2; ty2 = my2;
+                                        }
+                                    }
+                                }
                             }
                             float gx = 0.0f, gy = 0.0f;
                             if (rosie_cu_ground_compute_range_point(tx1, ty1, tx2, ty2, plan.fraction, &gx, &gy)) {
-                                res.ok   = true;
-                                res.px   = gx;
-                                res.py   = gy;
-                                res.mode = ROSIE_GROUND_MODE_GEOM_RANGE;
+                                res.ok     = true;
+                                res.px     = gx;
+                                res.py     = gy;
+                                res.box_x1 = tx1; res.box_y1 = ty1;
+                                res.box_x2 = tx2; res.box_y2 = ty2;
+                                res.mode   = ROSIE_GROUND_MODE_GEOM_RANGE;
                                 free(s1_base);
                                 return res;
                             }
                         }
                     }
                 } else if (plan.kind == ROSIE_GEOM_INTERSECTION) {
-                    /* Locate X-axis column header & Y-axis row header independently -> exact (xh_x, yh_y)! */
+                    /* Locate X-axis column header & Y-axis row header independently -> exact cell box + anchor! */
                     char x_q[256], y_q[256], plo[160], slo[160];
                     to_lower_copy(plan.primary, plo, sizeof(plo));
                     to_lower_copy(plan.secondary, slo, sizeof(slo));
@@ -1568,26 +1789,37 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
                     RosieCuGroundSpec sub = spec;
                     sub.enable_geom_router  = false;
                     sub.enable_cascade      = false;
+                    sub.enable_ocr_anchor   = false;
                     sub.enable_4k_quadrants = false;
                     sub.enable_prior_expand = false;
                     sub.enable_beam_search  = false;
                     RosieGroundResult rx = ground_multiscale_impl(vision, vision_ctx, screen_rgb, W, H,
-                                                                  x_q, &sub, false);
+                                                                  x_q, &sub, 2);
                     RosieGroundResult ry = ground_multiscale_impl(vision, vision_ctx, screen_rgb, W, H,
-                                                                  y_q, &sub, false);
+                                                                  y_q, &sub, 2);
                     res.vision_calls += rx.vision_calls + ry.vision_calls;
                     float ix = 0.0f, iy = 0.0f;
                     if (rx.ok && ry.ok && !rx.target_absent && !ry.target_absent &&
                         rosie_cu_ground_compute_intersection(rx.px, rx.py, ry.px, ry.py, W, H, &ix, &iy)) {
-                        res.ok   = true;
-                        res.px   = ix;
-                        res.py   = iy;
-                        res.mode = ROSIE_GROUND_MODE_GEOM_INTERSECT;
+                        float cell_x1 = (rx.box_x2 > rx.box_x1 + 4.0f) ? rx.box_x1 : (ix - 12.0f);
+                        float cell_x2 = (rx.box_x2 > rx.box_x1 + 4.0f) ? rx.box_x2 : (ix + 12.0f);
+                        float cell_y1 = (ry.box_y2 > ry.box_y1 + 4.0f) ? ry.box_y1 : (iy - 8.0f);
+                        float cell_y2 = (ry.box_y2 > ry.box_y1 + 4.0f) ? ry.box_y2 : (iy + 8.0f);
+                        if (plan.anchor != ROSIE_ANCHOR_CENTER) {
+                            (void)rosie_cu_ground_apply_anchor(cell_x1, cell_y1, cell_x2, cell_y2,
+                                                               plan.anchor, &ix, &iy);
+                        }
+                        res.ok     = true;
+                        res.px     = ix;
+                        res.py     = iy;
+                        res.box_x1 = cell_x1; res.box_y1 = cell_y1;
+                        res.box_x2 = cell_x2; res.box_y2 = cell_y2;
+                        res.mode   = ROSIE_GROUND_MODE_GEOM_INTERSECT;
                         free(s1_base);
                         return res;
                     }
-                } else if (plan.kind == ROSIE_GEOM_CONTAINER) {
-                    /* 2-Hop Hierarchical Grounding: Hop 1 = owning panel/window, Hop 2 = target inside it! */
+                } else if (plan.kind == ROSIE_GEOM_CONTAINER && router_depth == 0) {
+                    /* 2-Hop Composable Hierarchical Grounding: Hop 1 = owning panel, Hop 2 = RANGE/INTERSECT/DIRECT! */
                     char c_usr[512], c_raw[512] = "";
                     snprintf(c_usr, sizeof(c_usr),
                              "Locate the FULL bounding box of the panel, pane, or window: %s", plan.primary);
@@ -1618,19 +1850,22 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
                                     uint8_t *sub_rgb = (uint8_t *)malloc((size_t)crect.w * (size_t)crect.h * 3u);
                                     if (sub_rgb && rosie_cu_rgb_crop(screen_rgb, W, H, crect, sub_rgb)) {
                                         RosieCuGroundSpec sub = spec;
-                                        sub.enable_geom_router  = false;
                                         sub.enable_4k_quadrants = false;
                                         RosieGroundResult cr = ground_multiscale_impl(
                                             vision, vision_ctx, sub_rgb, crect.w, crect.h,
-                                            plan.secondary, &sub, false
+                                            plan.secondary, &sub, 1
                                         );
                                         res.vision_calls += cr.vision_calls;
                                         free(sub_rgb);
                                         if (cr.ok && !cr.target_absent && !cr.low_confidence) {
-                                            res.ok   = true;
-                                            res.px   = (float)crect.x + cr.px;
-                                            res.py   = (float)crect.y + cr.py;
-                                            res.mode = ROSIE_GROUND_MODE_GEOM_CONTAINER;
+                                            res.ok     = true;
+                                            res.px     = (float)crect.x + cr.px;
+                                            res.py     = (float)crect.y + cr.py;
+                                            res.box_x1 = (float)crect.x + cr.box_x1;
+                                            res.box_y1 = (float)crect.y + cr.box_y1;
+                                            res.box_x2 = (float)crect.x + cr.box_x2;
+                                            res.box_y2 = (float)crect.y + cr.box_y2;
+                                            res.mode   = ROSIE_GROUND_MODE_GEOM_CONTAINER;
                                             free(s1_base);
                                             return res;
                                         }
@@ -1925,15 +2160,89 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
         }
 
         /* ============================================================================
+         * Milestone 25: Universal OCR Contradiction Cross-Check & Landmark-Anchored VISION2!
+         * Zero-VRAM multi-sensor cross-check: when the user quotes a literal label or on
+         * downscaled 4K/5K frames, if native OCR finds an unambiguous matching landmark >240px
+         * away AND P0's Stage-2 crop contains ZERO matching OCR anchor, run native VISION2
+         * around the OCR landmark (so the VLM clicks checkboxes/icons NEXT to labels, never
+         * blindly clicking decoys!). Also flags word-locked micro-zoom for sub-word targets!
+         * ============================================================================ */
+        int cascade_win_src = 0; /* 0=none, 1=KV, 2=OCR cascade, 3=4K quad, 4=prior cue, 5=OCR anchor */
+        bool s2_uncertain = (!has_p1 || z_absent ||
+                             (has_s2_meta && (s2_meta.coord_max_entropy > 0.72 || s2_meta.coord_min_margin < 0.35)));
+        bool word_locked_micro = false;
+        if (spec.enable_ocr_anchor && vision->find_text_anchors && attempt == 0 && !fgeom.folded &&
+            (has_explicit_quoted_phrase(instruction) || s1_scale < 0.99f || s2_uncertain)) {
+            RosieCuTextAnchor anchors[4];
+            size_t na = vision->find_text_anchors(vision_ctx, screen_rgb, W, H, instruction, anchors, 4u);
+            if (na > 0u) {
+                bool p1_has_anchor = false;
+                float crop_r = (float)z_side * 0.55f;
+                for (size_t ai = 0u; ai < na; ai++) {
+                    if (has_p1 && hypotf(anchors[ai].cx - p1x, anchors[ai].cy - p1y) <= crop_r) {
+                        p1_has_anchor = true;
+                        if (anchors[ai].quoted_match &&
+                            hypotf(anchors[ai].cx - p1x, anchors[ai].cy - p1y) <= 120.0f &&
+                            anchors[ai].rect.w >= 20 && anchors[ai].rect.h <= 36) {
+                            word_locked_micro = true;
+                        }
+                    }
+                }
+                bool strong_a0 = (anchors[0].quoted_match && anchors[0].score >= 12.0f) ||
+                                 (s1_scale < 0.99f && anchors[0].score >= 8.5f);
+                if (!p1_has_anchor && strong_a0 &&
+                    (!has_p1 || hypotf(anchors[0].cx - p1x, anchors[0].cy - p1y) > 240.0f)) {
+                    RosieCuRect arect;
+                    float ax = 0.0f, ay = 0.0f;
+                    float abx1 = 0, aby1 = 0, abx2 = 0, aby2 = 0;
+                    bool a_abs = false, has_ameta = false;
+                    RosieCuVisionMeta ameta = { -1.0, -1.0, -1.0, 0u };
+                    bool a_ok = eval_stage2_vision2(vision, vision_ctx, screen_rgb, W, H,
+                                                    anchors[0].cx, anchors[0].cy, z_side,
+                                                    spec.yx_box_order, sys_s2, sys_s3, active_instr,
+                                                    &arect, &ax, &ay, &abx1, &aby1, &abx2, &aby2,
+                                                    &a_abs, &ameta, &has_ameta, &res.vision_calls);
+                    if (a_ok && !a_abs) {
+                        bool accept_anchor = false;
+                        if (!has_p1 || z_absent || s2_uncertain) {
+                            accept_anchor = true;
+                        } else if (anchors[0].quoted_match &&
+                                   (!has_ameta || (ameta.coord_max_entropy < 0.55 && ameta.coord_min_margin > 0.45))) {
+                            accept_anchor = true;
+                        } else if (has_ameta && has_s2_meta &&
+                                   ameta.coord_max_entropy + 0.12 < s2_meta.coord_max_entropy &&
+                                   ameta.coord_min_margin > s2_meta.coord_min_margin + 0.10) {
+                            accept_anchor = true;
+                        }
+                        if (accept_anchor) {
+                            p0x = anchors[0].cx; p0y = anchors[0].cy;
+                            p1x = ax; p1y = ay;
+                            s2_bx1 = abx1; s2_by1 = aby1; s2_bx2 = abx2; s2_by2 = aby2;
+                            s2_bw = fabsf(abx2 - abx1);
+                            s2_bh = fabsf(aby2 - aby1);
+                            zrect = arect;
+                            has_p1 = true;
+                            z_absent = false;
+                            s2_meta = ameta;
+                            has_s2_meta = has_ameta;
+                            s2_uncertain = (has_s2_meta && (s2_meta.coord_max_entropy > 0.72 || s2_meta.coord_min_margin < 0.35));
+                            cascade_win_src = 5;
+                            if (anchors[0].quoted_match && anchors[0].rect.w >= 20 && anchors[0].rect.h <= 36) {
+                                word_locked_micro = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* ============================================================================
          * Milestone 23: Zero-Regression Post-Stage-2 Confidence Cascade!
          * ONLY fires when Stage-2 on P0 is genuinely uncertain/absent -> mathematically
          * ~0% regression on confident passing hits! Uses ONLY native in-distribution
          * VISION2 (zero synthetic collages!) across KV proposals, lazy 4K OCR proposals,
          * and (when severely lost on >=3200px) 1:1 native 4K/5K overlapping quadrants.
          * ============================================================================ */
-        int cascade_win_src = 0; /* 0=none, 1=KV proposal, 2=native OCR, 3=4K 1:1 quadrant */
-        bool s2_uncertain = (!has_p1 || z_absent ||
-                             (has_s2_meta && (s2_meta.coord_max_entropy > 0.72 || s2_meta.coord_min_margin < 0.35)));
         if (spec.enable_cascade && s2_uncertain && attempt == 0 && !fgeom.folded) {
             float c_x[4] = { 0 };
             float c_y[4] = { 0 };
@@ -2172,10 +2481,11 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
         bool very_conf_s2 = spec.enable_entropy_gate && has_s2_meta &&
             (s2_meta.coord_max_entropy < 0.22 && s2_meta.coord_min_margin > 0.75);
 
+        float micro_thresh = high_s2_entropy ? 48.0f : 44.0f;
         bool want_micro = spec.enable_micro_zoom && has_p1 && !z_absent && vision->ask_vision_pair &&
-                          fmaxf(s2_bw, s2_bh) > 0.0f && fmaxf(s2_bw, s2_bh) <= 44.0f &&
                           min_wh >= 220 &&
-                          !(very_conf_s1 && very_conf_s2 && s12_dist <= 14.0f);
+                          (word_locked_micro ||
+                           (fmaxf(s2_bw, s2_bh) > 0.0f && fmaxf(s2_bw, s2_bh) <= micro_thresh));
         if (want_micro) {
             int32_t m_side = 220;
             if (m_side > min_wh) m_side = min_wh;
@@ -2280,10 +2590,21 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
         } else {
             fx = p0x; fy = p0y;
         }
+        /* Apply explicit non-center sub-box anchor (corner/edge/border) when requested by router! */
+        if (direct_anchor != ROSIE_ANCHOR_CENTER && has_p1 && s2_bx2 > s2_bx1 + 4.0f && s2_by2 > s2_by1 + 4.0f) {
+            (void)rosie_cu_ground_apply_anchor(s2_bx1, s2_by1, s2_bx2, s2_by2, direct_anchor, &fx, &fy);
+        }
 
         res.ok             = true;
         res.px             = fx;
         res.py             = fy;
+        if (has_p1 && s2_bx2 > s2_bx1 && s2_by2 > s2_by1) {
+            res.box_x1 = s2_bx1; res.box_y1 = s2_by1;
+            res.box_x2 = s2_bx2; res.box_y2 = s2_by2;
+        } else {
+            res.box_x1 = fx - bw * 0.5f; res.box_y1 = fy - bh * 0.5f;
+            res.box_x2 = fx + bw * 0.5f; res.box_y2 = fy + bh * 0.5f;
+        }
         res.low_confidence = high_s2_entropy || (has_s1_meta && high_s1_entropy && !has_s2_meta);
         res.n_alts         = 0u;
         for (size_t k = 0; k < n_kv_alts && res.n_alts < 3u; k++) {
@@ -2294,6 +2615,7 @@ static RosieGroundResult ground_multiscale_impl(const RosieCuVisionBackend *visi
             }
         }
         if (attempt > 0)                      res.mode = ROSIE_GROUND_MODE_BACKTRACKED;
+        else if (cascade_win_src == 5)        res.mode = ROSIE_GROUND_MODE_OCR_ANCHOR;
         else if (cascade_win_src == 1)        res.mode = ROSIE_GROUND_MODE_CASCADE_KV;
         else if (cascade_win_src == 2)        res.mode = ROSIE_GROUND_MODE_CASCADE_OCR;
         else if (cascade_win_src == 3)        res.mode = ROSIE_GROUND_MODE_QUADRANT_1X1;
@@ -2318,7 +2640,7 @@ RosieGroundResult rosie_cu_ground_multiscale(const RosieCuVisionBackend *vision,
                                              const uint8_t *screen_rgb, int32_t W, int32_t H,
                                              const char *instruction,
                                              const RosieCuGroundSpec *spec_opt) {
-    return ground_multiscale_impl(vision, vision_ctx, screen_rgb, W, H, instruction, spec_opt, true);
+    return ground_multiscale_impl(vision, vision_ctx, screen_rgb, W, H, instruction, spec_opt, 0);
 }
 
 const char *rosie_cu_ground_mode_name(RosieGroundMode mode) {
@@ -2342,6 +2664,7 @@ const char *rosie_cu_ground_mode_name(RosieGroundMode mode) {
         case ROSIE_GROUND_MODE_GEOM_INTERSECT: return "v9-geom-xsect";
         case ROSIE_GROUND_MODE_GEOM_CONTAINER: return "v9-geom-pane";
         case ROSIE_GROUND_MODE_PRIOR_EXPAND:   return "v9-prior-cue";
+        case ROSIE_GROUND_MODE_OCR_ANCHOR:     return "v10-ocr-anchor";
         default:                               return "fail";
     }
 }

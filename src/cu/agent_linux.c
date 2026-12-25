@@ -76,11 +76,14 @@ struct RosieLinuxAgent {
     size_t                      tb_rgba_cap;
     bool                        tb_inited;
 
-    /* Drop A/C: Sleep-inhibit cookie + persistent UI-JIT, Semantic Skills & Task Queue paths */
+    /* Drop A/C: Sleep-inhibit cookie + persistent UI-JIT, Icon Atlas, Skills & Task Queue paths */
     uint32_t                    sleep_cookie;
     char                        uijit_path[512];
+    char                        icon_atlas_path[512];
     char                        skills_dir[512];
     char                        queue_path[512];
+    RosieGroundResult           last_ground_res;
+    bool                        has_last_ground;
     atomic_bool                 stop_watch;
 
     uint32_t                    last_notif_id;
@@ -682,6 +685,16 @@ static size_t lx_propose_text_candidates(void *ctx,
     return rosie_cu_ocr_propose_candidates(la->ocr_be, la->ocr, screen_rgb, W, H, instruction, xs_out, ys_out, max_out);
 }
 
+static size_t lx_find_text_anchors(void *ctx, const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                   const char *instruction,
+                                   RosieCuTextAnchor *anchors_out, size_t max_out) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la) return 0u;
+    ensure_ocr_init(la);
+    if (!la->ocr || !la->ocr_be) return 0u;
+    return rosie_cu_ocr_find_anchors(la->ocr_be, la->ocr, screen_rgb, W, H, instruction, anchors_out, max_out);
+}
+
 #ifdef ROSIE_HAS_MTMD
 /* Co-resident generalist (`Gemma 4 E4B`) 4-primitive geometric router (~60-80ms via KV prefix cache, 0 extra VRAM). */
 static bool lx_route_geometry(void *ctx, const char *sys_prompt, const char *instruction,
@@ -725,10 +738,13 @@ static bool lx_expand_visual_prior_img(void *ctx, const uint8_t *rgb, int32_t w,
 
 static bool lx_hover_probe(void *ctx, const char *app_id, int32_t x, int32_t y,
                            RosieHoverProbeResult *res_out);
+static void ensure_toolbelt_init(RosieLinuxAgent *la);
 
 static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !visual_query || !*visual_query || !x_out || !y_out) return false;
+    la->has_last_ground = false;
+    memset(&la->last_ground_res, 0, sizeof(la->last_ground_res));
     /* Reuse fresh (< 300ms) Wayland Retina frame directly to avoid redundant grim fork (~200ms saved!) */
     int64_t frame_age_us = rosie_time_monotonic_us() - la->last_rgb_us;
     if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0 || frame_age_us > 300000) {
@@ -761,6 +777,26 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         memcpy(clean_rgb, la->last_rgb, frame_bytes);
         mask_rgb_rect_dark(clean_rgb, la->last_w, la->last_h, self_hud);
         vis_rgb = clean_rgb;
+    }
+
+    /* Milestone 25: Persistent Self-Learning Icon Atlas fast-path (<1ms, 0 VLM calls, dHash-guarded!).
+     * Any previously hover-verified unlabeled icon for this app is resolved instantaneously as long
+     * as its live 28x28 visual patch hash still matches on screen! */
+    ensure_toolbelt_init(la);
+    {
+        const char *app_id = la->last_scene.app_id[0] ? la->last_scene.app_id : "desktop";
+        float atlas_sc = 0.0f;
+        int32_t ax = -1, ay = -1;
+        if (rosie_cu_atlas_find_by_query(&la->toolbelt.icon_atlas, app_id, visual_query,
+                                         vis_rgb, la->last_w, la->last_h, &ax, &ay, &atlas_sc)) {
+            *x_out = ax;
+            *y_out = ay;
+            fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [icon-atlas %s sc=%.2f] -> ok=1 pos=(%d,%d) (<1ms)\n",
+                    visual_query, app_id, atlas_sc, ax, ay);
+            fflush(stderr);
+            free(clean_rgb);
+            return true;
+        }
     }
 
     RosieSceneGraph ground_scene = la->last_scene;
@@ -854,6 +890,8 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
                 }
             }
 
+            la->last_ground_res = sres;
+            la->has_last_ground = true;
             fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [specialist %dx%d] -> ok=1 pos=(%d,%d) mode=%s low_conf=%d alts=%zu\n",
                     visual_query, la->last_w, la->last_h, *x_out, *y_out, smode,
                     sres.low_confidence ? 1 : 0, sres.n_alts);
@@ -871,6 +909,44 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         return true;
     }
     return false;
+}
+
+/* Milestone 25: Live post-click visual effect check (<5ms diff). If a low-confidence visual click
+ * mutated <0.5% of BOTH the local 144x144 patch and the screen, propose the top runner-up candidate! */
+static bool lx_verify_visual_click(void *ctx, int32_t x, int32_t y,
+                                   int32_t *retry_x_out, int32_t *retry_y_out) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (retry_x_out) *retry_x_out = -1;
+    if (retry_y_out) *retry_y_out = -1;
+    if (!la || !la->last_rgb || la->last_w <= 0 || la->last_h <= 0) return true;
+    pthread_mutex_lock(&la->cfg_mu);
+    bool enabled = la->cfg.agent_vision_click_verify;
+    pthread_mutex_unlock(&la->cfg_mu);
+    if (!enabled) return true;
+
+    rosie_sleep_ms(140u);
+    uint8_t *after_rgb = NULL;
+    int32_t aw = 0, ah = 0;
+    if (!capture_rgb_via_grim(&after_rgb, &aw, &ah) || !after_rgb || aw != la->last_w || ah != la->last_h) {
+        free(after_rgb);
+        return true;
+    }
+    float local_diff = 0.0f, global_diff = 0.0f;
+    bool local_chg  = rosie_cu_rgb_patch_changed(la->last_rgb, after_rgb, aw, ah, x, y, 72, &local_diff);
+    bool global_chg = rosie_cu_rgb_patch_changed(la->last_rgb, after_rgb, aw, ah, aw / 2, ah / 2, aw / 2, &global_diff);
+    free(after_rgb);
+    if (local_chg || global_chg) return true;
+
+    if (la->has_last_ground && la->last_ground_res.low_confidence && la->last_ground_res.n_alts > 0u) {
+        if (retry_x_out) *retry_x_out = (int32_t)(la->last_ground_res.alt_px[0] + 0.5f);
+        if (retry_y_out) *retry_y_out = (int32_t)(la->last_ground_res.alt_py[0] + 0.5f);
+        fprintf(stderr, "rosie-agent: post-click no-op at (%d,%d) (diff=%.4f/%.4f) -> retrying runner-up (%d,%d)\n",
+                x, y, local_diff, global_diff,
+                retry_x_out ? *retry_x_out : -1, retry_y_out ? *retry_y_out : -1);
+        fflush(stderr);
+        return false;
+    }
+    return true;
 }
 
 static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_prompt,
@@ -1339,6 +1415,9 @@ static void ensure_toolbelt_init(RosieLinuxAgent *la) {
     rosie_cu_tools_init(&la->toolbelt, &k_agent_tb_host, la,
                         la->tiles_inited ? &la->tiles : NULL,
                         &la->tracker, &la->tb_mem, &la->tb_exec);
+    if (la->icon_atlas_path[0]) {
+        (void)rosie_cu_atlas_load(&la->toolbelt.icon_atlas, la->icon_atlas_path);
+    }
 }
 
 static void copy_tail_compact(const char *src, char *out, size_t cap) {
@@ -1686,6 +1765,9 @@ static bool lx_hover_probe(void *ctx, const char *app_id, int32_t x, int32_t y,
     if (!la || !res_out) return false;
     ensure_toolbelt_init(la);
     *res_out = rosie_cu_tool_hover_probe(&la->toolbelt, app_id ? app_id : "desktop", x, y, 420u);
+    if (res_out->found && !res_out->from_atlas_cache && la->icon_atlas_path[0]) {
+        (void)rosie_cu_atlas_save(&la->toolbelt.icon_atlas, la->icon_atlas_path);
+    }
     return true;
 }
 
@@ -1940,6 +2022,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     if (la->specialist) {
         rosie_vision_specialist_configure(la->specialist, &la->cfg);
         rosie_vision_specialist_set_text_proposer(la->specialist, lx_propose_text_candidates, la);
+        rosie_vision_specialist_set_text_anchors(la->specialist, lx_find_text_anchors, la);
 #ifdef ROSIE_HAS_MTMD
         rosie_vision_specialist_set_geom_router(la->specialist, lx_route_geometry, la);
         rosie_vision_specialist_set_prior_img_expander(la->specialist, lx_expand_visual_prior_img, la);
@@ -1953,6 +2036,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         g_autofree char *rdir = g_build_filename(home, ".local", "share", "rosie", NULL);
         g_mkdir_with_parents(rdir, 0700);
         snprintf(la->uijit_path, sizeof(la->uijit_path), "%s/uijit.bin", rdir);
+        snprintf(la->icon_atlas_path, sizeof(la->icon_atlas_path), "%s/icon_atlas.bin", rdir);
         snprintf(la->queue_path, sizeof(la->queue_path), "%s/task_queue.json", rdir);
     }
     {
@@ -1974,6 +2058,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .run_shell         = lx_run_shell,
         .capture_scene     = lx_capture_scene,
         .visual_ground     = lx_visual_ground,
+        .verify_visual_click = lx_verify_visual_click,
         .look_screen       = lx_look_screen,
         .get_cursor_pos    = lx_get_cursor_pos,
         .input             = rosie_cu_input_backend(),

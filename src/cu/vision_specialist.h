@@ -45,6 +45,12 @@ typedef size_t (*RosieVisionTextProposeFn)(void *userdata,
                                            const char *instruction,
                                            float *xs_out, float *ys_out, size_t max_out);
 
+/* Optional rich OCR spatial anchor finder (word rect + lexical score + quoted_match, 0 MB VRAM). */
+typedef size_t (*RosieVisionTextAnchorsFn)(void *userdata,
+                                           const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                           const char *instruction,
+                                           RosieCuTextAnchor *anchors_out, size_t max_out);
+
 RosieVisionSpecialist *rosie_vision_specialist_new(void);
 void                   rosie_vision_specialist_free(RosieVisionSpecialist *vs);
 
@@ -70,6 +76,11 @@ void rosie_vision_specialist_set_geom_router(RosieVisionSpecialist *vs,
 void rosie_vision_specialist_set_text_proposer(RosieVisionSpecialist *vs,
                                                RosieVisionTextProposeFn cb,
                                                void *userdata);
+
+/* Attach an optional rich OCR anchor finder (contradiction check + landmark VISION2 + word micro-zoom). */
+void rosie_vision_specialist_set_text_anchors(RosieVisionSpecialist *vs,
+                                              RosieVisionTextAnchorsFn cb,
+                                              void *userdata);
 
 /* True if a dedicated GUI vision specialist model + mmproj + CLI binary are available. */
 bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs);

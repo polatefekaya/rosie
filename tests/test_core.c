@@ -6846,6 +6846,371 @@ static bool test_core_m24_geom_router_micro_zoom_and_prior_cue(void) {
     return true;
 }
 
+/* ---------- Milestone 25: OCR Contradiction/Anchor, Composable CONTAINER->RANGE, Cell Corners, Persistent Icon Atlas & Click Verify ---------- */
+
+typedef struct {
+    int               scenario; /* 0=OCR contradiction recovery, 1=OCR zero-reg when P1 has anchor,
+                                   2=Composable CONTAINER->RANGE, 3=INTERSECTION bottom_right corner,
+                                   4=Word-locked 3.5x micro-zoom */
+    int               s2_calls;
+    int               micro_calls;
+    int               route_calls;
+    RosieCuVisionMeta cur_meta;
+} M25Mock;
+
+static bool m25_route_geom(void *ctx, const char *sys_p, const char *instr, char *out, size_t cap) {
+    (void)sys_p;
+    M25Mock *m = (M25Mock *)ctx;
+    m->route_calls++;
+    if (m->scenario == 2) {
+        if (strstr(instr, "Slide Transition")) {
+            rosie_strlcpy(out, "{\"kind\":\"container\",\"primary\":\"Slide Transition panel\",\"secondary\":\"bottom of the scrollbar\"}", cap);
+        } else {
+            rosie_strlcpy(out, "{\"kind\":\"range\",\"primary\":\"vertical scrollbar\",\"t\":0.9}", cap);
+        }
+        return true;
+    }
+    if (m->scenario == 3) {
+        rosie_strlcpy(out, "{\"kind\":\"intersection\",\"primary\":\"column I\",\"secondary\":\"row 27\",\"anchor\":\"bottom_right\"}", cap);
+        return true;
+    }
+    rosie_strlcpy(out, "{\"kind\":\"direct\"}", cap);
+    return true;
+}
+
+static bool m25_ask1(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                     const char *sys_p, const char *usr_p, int max_tok, char *out, size_t cap) {
+    (void)rgb; (void)w; (void)h; (void)sys_p; (void)max_tok;
+    M25Mock *m = (M25Mock *)ctx;
+    m->cur_meta = (RosieCuVisionMeta){ 0.06, 0.09, 0.92, 2u };
+    if (m->scenario == 0) {
+        /* VLM confidently guesses WRONG corner (15%, 15%) when "Master Objects" is at (1600, 480)! */
+        rosie_strlcpy(out, "{\"box_2d\": [140, 140, 160, 160]}", cap);
+        return true;
+    }
+    if (m->scenario == 1) {
+        /* VLM already locks near "Master Objects" at (1600, 480) -> norm (833, 444) */
+        rosie_strlcpy(out, "{\"box_2d\": [820, 430, 846, 458]}", cap);
+        return true;
+    }
+    if (m->scenario == 2) {
+        if (strstr(usr_p, "panel, pane, or window")) {
+            /* Right panel x=[1400..1900], y=[100..900] -> norm [729, 93, 990, 833] */
+            rosie_strlcpy(out, "{\"box_2d\": [729, 93, 990, 833]}", cap);
+        } else {
+            /* Vertical scrollbar inside cropped container (~600x992): x=[920..960], y=[150..850] */
+            rosie_strlcpy(out, "{\"box_2d\": [920, 150, 960, 850]}", cap);
+        }
+        return true;
+    }
+    if (m->scenario == 3) {
+        if (strstr(usr_p, "column I")) {
+            /* Column I spans x=[700..820] -> center 760, width 120px */
+            rosie_strlcpy(out, "{\"box_2d\": [365, 80, 427, 105]}", cap);
+        } else {
+            /* Row 27 spans y=[740..780] -> center 760, height 40px */
+            rosie_strlcpy(out, "{\"box_2d\": [20, 685, 55, 722]}", cap);
+        }
+        return true;
+    }
+    /* Scenario 4: near quoted word "virtual" at (960, 540) */
+    rosie_strlcpy(out, "{\"box_2d\": [480, 485, 520, 515]}", cap);
+    return true;
+}
+
+static bool m25_ask2(void *ctx, const uint8_t *rgb1, int32_t w1, int32_t h1,
+                     const uint8_t *rgb2, int32_t w2, int32_t h2,
+                     const char *sys_p, const char *usr_p, int max_tok, char *out, size_t cap) {
+    (void)rgb1; (void)rgb2; (void)w2; (void)h2; (void)sys_p; (void)max_tok;
+    M25Mock *m = (M25Mock *)ctx;
+    bool is_micro = (w1 <= 512 && h1 <= 512 && w1 == h1);
+    if (is_micro) {
+        m->micro_calls++;
+        m->cur_meta = (RosieCuVisionMeta){ 0.05, 0.08, 0.94, 2u };
+        rosie_strlcpy(out, "{\"box_2d\": [510, 495, 530, 515]}", cap);
+        return true;
+    }
+    m->s2_calls++;
+    m->cur_meta = (RosieCuVisionMeta){ 0.06, 0.10, 0.91, 2u };
+    if (m->scenario == 2 && strstr(usr_p, "entire bar/track")) {
+        /* Vertical scrollbar box inside Stage-2 crop: elongated vertical (AR > 10) */
+        rosie_strlcpy(out, "{\"box_2d\": [485, 100, 515, 900]}", cap);
+        return true;
+    }
+    if (m->scenario == 3) {
+        if (strstr(usr_p, "column I")) {
+            /* Column header width ~120px inside 520px crop: [385..615] -> width ~120px */
+            rosie_strlcpy(out, "{\"box_2d\": [385, 470, 615, 530]}", cap);
+        } else {
+            /* Row header height ~40px inside 520px crop: [462..538] -> height ~40px */
+            rosie_strlcpy(out, "{\"box_2d\": [450, 462, 550, 538]}", cap);
+        }
+        return true;
+    }
+    if (m->scenario == 4) {
+        /* Comfortable 60x28px box -> normal micro-zoom wouldn't fire, ONLY word-locked micro-zoom fires! */
+        rosie_strlcpy(out, "{\"box_2d\": [440, 475, 560, 525]}", cap);
+        return true;
+    }
+    rosie_strlcpy(out, "{\"box_2d\": [440, 440, 560, 560]}", cap);
+    return true;
+}
+
+static size_t m25_find_anchors(void *ctx, const uint8_t *rgb, int32_t W, int32_t H,
+                               const char *instr, RosieCuTextAnchor *out, size_t max_out) {
+    (void)rgb; (void)W; (void)H; (void)instr;
+    M25Mock *m = (M25Mock *)ctx;
+    if (max_out < 1u) return 0u;
+    memset(&out[0], 0, sizeof(out[0]));
+    if (m->scenario == 0 || m->scenario == 1) {
+        out[0].rect = (RosieCuRect){ 1540, 468, 120, 24 };
+        out[0].cx = 1600.0f; out[0].cy = 480.0f;
+        out[0].score = 18.0f; out[0].quoted_match = true;
+        rosie_strlcpy(out[0].label, "Master Objects", sizeof(out[0].label));
+        return 1u;
+    }
+    if (m->scenario == 4) {
+        out[0].rect = (RosieCuRect){ 930, 528, 60, 22 };
+        out[0].cx = 960.0f; out[0].cy = 539.0f;
+        out[0].score = 18.0f; out[0].quoted_match = true;
+        rosie_strlcpy(out[0].label, "virtual", sizeof(out[0].label));
+        return 1u;
+    }
+    return 0u;
+}
+
+static bool m25_get_meta(void *ctx, RosieCuVisionMeta *meta_out) {
+    M25Mock *m = (M25Mock *)ctx;
+    if (m->cur_meta.coord_tokens == 0u) return false;
+    *meta_out = m->cur_meta;
+    return true;
+}
+
+static int g_m25_clicks = 0;
+static int32_t g_m25_last_cx = -1, g_m25_last_cy = -1;
+static bool m25_mock_click(int32_t x, int32_t y, int btn, bool dbl) {
+    (void)btn; (void)dbl;
+    g_m25_clicks++; g_m25_last_cx = x; g_m25_last_cy = y;
+    return true;
+}
+static bool m25_mock_vground(void *ctx, const char *q, int32_t *x, int32_t *y) {
+    (void)ctx; (void)q; *x = 100; *y = 100; return true;
+}
+static bool m25_mock_verify_click(void *ctx, int32_t x, int32_t y, int32_t *rx, int32_t *ry) {
+    (void)ctx; (void)x; (void)y;
+    *rx = 220; *ry = 330;
+    return false; /* simulate dead no-op click -> triggers ONE automatic recovery click at (220, 330)! */
+}
+static bool m25_mock_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    (void)usr;
+    int *st = (int *)ctx;
+    if (sys && strstr(sys, "task planner")) { rosie_strlcpy(out, "Click icon", cap); return true; }
+    if ((*st)++ == 0) rosie_strlcpy(out, "{\"thought\":\"click\",\"action\":\"FIND_CLICK\",\"arg\":\"icon\"}", cap);
+    else              rosie_strlcpy(out, "{\"thought\":\"done\",\"action\":\"DONE\",\"arg\":\"ok\"}", cap);
+    return true;
+}
+
+static bool test_core_m25_ocr_anchor_composable_container_atlas_and_click_verify(void) {
+    /* 1. Config defaults + TOML round-trip for vision_ocr_anchor & vision_click_verify */
+    char tmp_cfg[256];
+    snprintf(tmp_cfg, sizeof(tmp_cfg), "/tmp/rosie_test_m25_cfg_%lld.toml", (long long)rosie_time_monotonic_us());
+    remove(tmp_cfg);
+    RosieConfig def_cfg = {0};
+    rosie_config_load(&def_cfg, tmp_cfg, NULL, NULL);
+    ASSERT_TRUE(def_cfg.agent_vision_ocr_anchor);
+    ASSERT_TRUE(def_cfg.agent_vision_click_verify);
+    rosie_config_clear(&def_cfg);
+
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_ocr_anchor", "false"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_click_verify", "false"));
+    RosieConfig cfg = {0};
+    rosie_config_load(&cfg, tmp_cfg, NULL, NULL);
+    ASSERT_TRUE(!cfg.agent_vision_ocr_anchor);
+    ASSERT_TRUE(!cfg.agent_vision_click_verify);
+    rosie_config_clear(&cfg);
+    remove(tmp_cfg);
+
+    /* 2. Sub-box anchor math + JSON anchor parsing */
+    RosieGeomPlan pl;
+    ASSERT_TRUE(rosie_cu_ground_parse_geom_plan(
+        "{\"kind\":\"intersection\",\"primary\":\"I\",\"secondary\":\"27\",\"anchor\":\"bottom_right\"}", &pl));
+    ASSERT_EQ_INT(pl.kind, ROSIE_GEOM_INTERSECTION);
+    ASSERT_EQ_INT(pl.anchor, ROSIE_ANCHOR_BOTTOM_RIGHT);
+    float ax = 0, ay = 0;
+    ASSERT_TRUE(rosie_cu_ground_apply_anchor(100.0f, 200.0f, 200.0f, 240.0f, ROSIE_ANCHOR_BOTTOM_RIGHT, &ax, &ay));
+    ASSERT_TRUE(fabsf(ax - 198.0f) < 0.5f && fabsf(ay - 238.0f) < 0.5f);
+    ASSERT_TRUE(rosie_cu_ground_apply_anchor(100.0f, 200.0f, 200.0f, 240.0f, ROSIE_ANCHOR_TOP_LEFT, &ax, &ay));
+    ASSERT_TRUE(fabsf(ax - 102.0f) < 0.5f && fabsf(ay - 202.0f) < 0.5f);
+
+    /* 3. Pure-C17 post-click pixel diff check */
+    uint8_t *fb0 = (uint8_t *)calloc(320u * 240u * 3u, 1u);
+    uint8_t *fb1 = (uint8_t *)calloc(320u * 240u * 3u, 1u);
+    ASSERT_TRUE(fb0 != NULL && fb1 != NULL);
+    float diff_r = 0.0f;
+    ASSERT_TRUE(!rosie_cu_rgb_patch_changed(fb0, fb1, 320, 240, 100, 100, 40, &diff_r));
+    /* Paint a 20x20 changed badge inside patch -> >= 0.5% pixels mutated */
+    for (int y = 90; y < 110; y++) {
+        for (int x = 90; x < 110; x++) {
+            fb1[(y * 320 + x) * 3 + 0] = 200u;
+        }
+    }
+    ASSERT_TRUE(rosie_cu_rgb_patch_changed(fb0, fb1, 320, 240, 100, 100, 40, &diff_r) && diff_r > 0.05f);
+    free(fb0); free(fb1);
+
+    const int32_t W = 1920, H = 1080;
+    uint8_t *img = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    ASSERT_TRUE(img != NULL);
+
+    const RosieCuVisionBackend vbe = {
+        .name              = "mock-m25",
+        .ask_vision        = m25_ask1,
+        .ask_vision_pair   = m25_ask2,
+        .get_last_meta     = m25_get_meta,
+        .route_geometry    = m25_route_geom,
+        .find_text_anchors = m25_find_anchors,
+    };
+    RosieCuGroundSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.max_stage1_side     = 2560;
+    spec.enable_entropy_gate = true;
+    spec.enable_cascade      = true;
+    spec.enable_ocr_anchor   = true;
+    spec.enable_micro_zoom   = true;
+    spec.enable_geom_router  = true;
+    spec.enable_parallax     = false;
+
+    /* 4. OCR Contradiction Cross-Check recovers confidently-wrong VLM on quoted label! */
+    M25Mock mk;
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 0;
+    RosieGroundResult r0 = rosie_cu_ground_multiscale(
+        &vbe, &mk, img, W, H, "Click checkbox next to \"Master Objects\"", &spec);
+    ASSERT_TRUE(r0.ok && r0.mode == ROSIE_GROUND_MODE_OCR_ANCHOR);
+    ASSERT_TRUE(fabsf(r0.px - 1600.0f) < 40.0f && fabsf(r0.py - 480.0f) < 40.0f);
+
+    /* 5. Zero-Regression Guarantee: when P1 already sits near the matching anchor, OCR does NOT re-run VISION2! */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 1;
+    RosieGroundResult r1 = rosie_cu_ground_multiscale(
+        &vbe, &mk, img, W, H, "Click checkbox next to \"Master Objects\"", &spec);
+    ASSERT_TRUE(r1.ok && r1.mode != ROSIE_GROUND_MODE_OCR_ANCHOR);
+    ASSERT_EQ_INT(mk.s2_calls, 1);
+
+    /* 6. Composable 2-Hop CONTAINER -> RANGE (panel first, then scrollbar bottom inside panel!) */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 2;
+    RosieGroundResult r2 = rosie_cu_ground_multiscale(
+        &vbe, &mk, img, W, H, "Click bottom of scroll bar in the \"Slide Transition\" panel", &spec);
+    ASSERT_TRUE(r2.ok && r2.mode == ROSIE_GROUND_MODE_GEOM_CONTAINER);
+    ASSERT_EQ_INT(mk.route_calls, 2); /* depth 0 = CONTAINER, depth 1 = RANGE! */
+    ASSERT_TRUE(r2.px > 1400.0f && r2.py > 650.0f);
+
+    /* 7. Sub-Box INTERSECTION with anchor="bottom_right" hits exact lower-right corner of cell I27! */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 3;
+    RosieGroundResult r3 = rosie_cu_ground_multiscale(
+        &vbe, &mk, img, W, H, "Click lower right corner of cell I27", &spec);
+    ASSERT_TRUE(r3.ok && r3.mode == ROSIE_GROUND_MODE_GEOM_INTERSECT);
+    /* Column center ~760, width ~120 -> right corner ~818! Row center ~760, height ~40 -> bottom ~778! */
+    ASSERT_TRUE(r3.px > 800.0f && r3.px < 830.0f);
+    ASSERT_TRUE(r3.py > 770.0f && r3.py < 790.0f);
+
+    /* 8. Word-Locked 3.5x Micro-Zoom fires on quoted word even when S2 box is 60x28px! */
+    memset(&mk, 0, sizeof(mk));
+    mk.scenario = 4;
+    RosieGroundResult r4 = rosie_cu_ground_multiscale(
+        &vbe, &mk, img, W, H, "Click letter 't' in the word \"virtual\"", &spec);
+    ASSERT_TRUE(r4.ok && r4.mode == ROSIE_GROUND_MODE_MICRO_ZOOM);
+    ASSERT_EQ_INT(mk.micro_calls, 1);
+
+    /* 9. Persistent Self-Learning RosieIconAtlas (CRC32 save/load + live RGB888 dHash verification!) */
+    uint8_t *icon_rgb = (uint8_t *)calloc(320u * 240u * 3u, 1u);
+    ASSERT_TRUE(icon_rgb != NULL);
+    /* Draw a distinct geometric icon glyph at (100, 100) */
+    for (int y = 88; y < 112; y++) {
+        for (int x = 88; x < 112; x++) {
+            uint8_t v = ((x - 88) < 12) ? 230u : 40u;
+            if (y == 99 || y == 100) v = 250u;
+            icon_rgb[(y * 320 + x) * 3 + 0] = v;
+            icon_rgb[(y * 320 + x) * 3 + 1] = (uint8_t)(v / 2u);
+            icon_rgb[(y * 320 + x) * 3 + 2] = 180u;
+        }
+    }
+    /* Compute exact dHash via RGBA extract so atlas entry matches live RGB pixels */
+    uint8_t rgba_patch[28u * 28u * 4u];
+    for (int y = 0; y < 28; y++) {
+        for (int x = 0; x < 28; x++) {
+            const uint8_t *sp = icon_rgb + ((size_t)(86 + y) * 320u + (size_t)(86 + x)) * 3u;
+            uint8_t *dp = rgba_patch + ((size_t)y * 28u + (size_t)x) * 4u;
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255u;
+        }
+    }
+    RosieCuPatchDesc pdesc;
+    ASSERT_TRUE(rosie_cu_reid_extract(rgba_patch, 28, 28, 28 * 4, (RosieCuRect){ 0, 0, 28, 28 }, &pdesc));
+    uint64_t dh = pdesc.grad_dhash ? pdesc.grad_dhash : pdesc.brief[0];
+    ASSERT_TRUE(dh != 0ULL);
+
+    RosieIconAtlas atlas;
+    memset(&atlas, 0, sizeof(atlas));
+    atlas.count = 1u;
+    rosie_strlcpy(atlas.entries[0].app_id, "blender", sizeof(atlas.entries[0].app_id));
+    atlas.entries[0].icon_dhash64 = dh;
+    rosie_strlcpy(atlas.entries[0].tooltip, "Orthographic Projection", sizeof(atlas.entries[0].tooltip));
+    atlas.entries[0].last_x = 100;
+    atlas.entries[0].last_y = 100;
+    atlas.entries[0].hits   = 1u;
+
+    char atlas_path[256];
+    snprintf(atlas_path, sizeof(atlas_path), "/tmp/rosie_test_atlas_%lld.bin", (long long)rosie_time_monotonic_us());
+    ASSERT_TRUE(rosie_cu_atlas_save(&atlas, atlas_path));
+
+    RosieIconAtlas loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    ASSERT_TRUE(rosie_cu_atlas_load(&loaded, atlas_path));
+    ASSERT_EQ_INT((int)loaded.count, 1);
+
+    int32_t lx = -1, ly = -1;
+    float lsc = 0.0f;
+    ASSERT_TRUE(rosie_cu_atlas_find_by_query(&loaded, "blender", "Activate orthographic projection",
+                                             icon_rgb, 320, 240, &lx, &ly, &lsc));
+    ASSERT_EQ_INT(lx, 100);
+    ASSERT_EQ_INT(ly, 100);
+    ASSERT_TRUE(lsc >= 0.95f);
+
+    /* Mutate the icon pixels (simulate window resize/layout change) -> live dHash guard MUST reject stale entry! */
+    memset(icon_rgb, 128, 320u * 240u * 3u);
+    ASSERT_TRUE(!rosie_cu_atlas_find_by_query(&loaded, "blender", "Activate orthographic projection",
+                                              icon_rgb, 320, 240, &lx, &ly, &lsc));
+    remove(atlas_path);
+    free(icon_rgb);
+
+    /* 10. Live Agent Post-Click No-Op Verification + Automatic Single Runner-Up Retry! */
+    g_m25_clicks = 0; g_m25_last_cx = -1; g_m25_last_cy = -1;
+    static const RosieCuInputBackend k_m25_in = { .name = "mock-in", .click = m25_mock_click };
+    int m25_step = 0;
+    RosieAgentHost ahost;
+    memset(&ahost, 0, sizeof(ahost));
+    ahost.name                = "m25-verify-host";
+    ahost.capture_scene       = ma_capture_scene;
+    ahost.visual_ground       = m25_mock_vground;
+    ahost.verify_visual_click = m25_mock_verify_click;
+    ahost.input               = &k_m25_in;
+    ahost.decide_next         = m25_mock_decide;
+    ahost.sleep_ms            = ma_sleep_zero;
+    RosieAgent *ag = rosie_agent_new(&ahost, &m25_step);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Click the icon", 4u));
+    for (int i = 0; i < 200 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(g_m25_clicks, 2); /* 1 initial no-op click (100,100) + 1 runner-up recovery click (220,330)! */
+    ASSERT_EQ_INT(g_m25_last_cx, 220);
+    ASSERT_EQ_INT(g_m25_last_cy, 330);
+    rosie_agent_free(ag);
+
+    free(img);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -6890,6 +7255,7 @@ int main(void) {
     run_case("m22: Portable Multiscale Grounder, 2560px & Backtrack",  test_core_m22_portable_multiscale_grounder_and_backtrack);
     run_case("m23: Zero-Regression Cascade, Lazy OCR, 4K Quad & Hover",test_core_m23_zero_regression_cascade_ocr_quadrants_and_hover);
     run_case("m24: 4-Prim Geom Router, 3.5x Micro-Zoom & Vision Cue",   test_core_m24_geom_router_micro_zoom_and_prior_cue);
+    run_case("m25: OCR Anchor, Container->Range, Corners, Atlas & Click", test_core_m25_ocr_anchor_composable_container_atlas_and_click_verify);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

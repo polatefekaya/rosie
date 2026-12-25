@@ -77,7 +77,8 @@ typedef enum {
     ROSIE_GROUND_MODE_GEOM_RANGE,
     ROSIE_GROUND_MODE_GEOM_INTERSECT,
     ROSIE_GROUND_MODE_GEOM_CONTAINER,
-    ROSIE_GROUND_MODE_PRIOR_EXPAND
+    ROSIE_GROUND_MODE_PRIOR_EXPAND,
+    ROSIE_GROUND_MODE_OCR_ANCHOR
 } RosieGroundMode;
 
 /* Universal 4-primitive spatial decomposition (model-driven, ZERO hardcoded regexes). */
@@ -88,12 +89,36 @@ typedef enum {
     ROSIE_GEOM_CONTAINER     /* 2-hop hierarchical pane/window container -> target inside it */
 } RosieGeomKind;
 
+/* Optional sub-box target anchor (for corners, autofill handles, resize borders, text edges). */
+typedef enum {
+    ROSIE_ANCHOR_CENTER = 0,
+    ROSIE_ANCHOR_TOP_LEFT,
+    ROSIE_ANCHOR_TOP_RIGHT,
+    ROSIE_ANCHOR_BOTTOM_LEFT,
+    ROSIE_ANCHOR_BOTTOM_RIGHT,
+    ROSIE_ANCHOR_LEFT_EDGE,
+    ROSIE_ANCHOR_RIGHT_EDGE,
+    ROSIE_ANCHOR_TOP_EDGE,
+    ROSIE_ANCHOR_BOTTOM_EDGE
+} RosieGeomAnchor;
+
 typedef struct {
-    RosieGeomKind kind;
-    char          primary[160];   /* bar description | x_header | owning container/panel */
-    char          secondary[160]; /* ""              | y_header | target inside container */
-    float         fraction;       /* [0.0..1.0] for ROSIE_GEOM_RANGE */
+    RosieGeomKind   kind;
+    RosieGeomAnchor anchor;        /* defaults to ROSIE_ANCHOR_CENTER */
+    char            primary[160];  /* bar description | x_header | owning container/panel */
+    char            secondary[160];/* ""              | y_header | target inside container */
+    float           fraction;      /* [0.0..1.0] for ROSIE_GEOM_RANGE */
 } RosieGeomPlan;
+
+/* Scored OCR spatial anchor (word/line bounding box + lexical match confidence, 0 MB VRAM). */
+typedef struct {
+    RosieCuRect rect;
+    float       cx;
+    float       cy;
+    float       score;
+    bool        quoted_match;
+    char        label[96];
+} RosieCuTextAnchor;
 
 /* Model-agnostic pure-C17 configuration for `rosie_cu_ground_multiscale()`. */
 typedef struct {
@@ -103,8 +128,9 @@ typedef struct {
     bool    enable_entropy_gate;/* white-box coordinate logit entropy/margin gating */
     bool    enable_cascade;     /* post-Stage-2 confidence-verified cascade (zero-regression!) */
     bool    enable_ocr_propose; /* lazy native-res OCR spatial candidate fallback when Stage-2 uncertain */
+    bool    enable_ocr_anchor;  /* OCR contradiction cross-check, landmark VISION2 & word-locked micro-zoom */
     bool    enable_4k_quadrants;/* 4K/5K native 1:1 quadrant pyramid on severe Stage-2 uncertainty */
-    bool    enable_micro_zoom;  /* 3.5x optical micro-magnification for tiny <=44px controls */
+    bool    enable_micro_zoom;  /* 3.5x optical micro-magnification for tiny <=36px controls */
     bool    enable_geom_router; /* universal 4-primitive geometric router (DIRECT/RANGE/INTERSECT/CONTAINER) */
     bool    enable_foveal_kv;   /* persistent Stage-1 global KV + 1:1 foveal crop continuation */
     bool    enable_beam_search; /* experimental 2x2 composite collage tournament */
@@ -119,6 +145,10 @@ typedef struct {
     bool            low_confidence; /* true when final Stage-2 entropy remains high (for live hover verify!) */
     float           px;        /* predicted click X in original screen pixel coordinates */
     float           py;        /* predicted click Y in original screen pixel coordinates */
+    float           box_x1;    /* predicted element bounding box in screen pixels (0 if point-only) */
+    float           box_y1;
+    float           box_x2;
+    float           box_y2;
     float           alt_px[3]; /* spatially disjoint runner-up candidates for live hover-tooltip verify */
     float           alt_py[3];
     size_t          n_alts;
@@ -208,6 +238,12 @@ typedef struct {
                                       const uint8_t *screen_rgb, int32_t W, int32_t H,
                                       const char *instruction,
                                       float *xs_out, float *ys_out, size_t max_out);
+    /* Optional rich OCR spatial anchor finder (word rect + lexical score + quoted_match, 0 MB VRAM).
+     * Used for spatial contradiction detection, landmark-anchored VISION2, and word-locked micro-zoom. */
+    size_t (*find_text_anchors)(void *ctx,
+                                const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                const char *instruction,
+                                RosieCuTextAnchor *anchors_out, size_t max_out);
 } RosieCuVisionBackend;
 
 bool rosie_cu_rgb_resize_bilinear(const uint8_t *src_rgb, int32_t sw, int32_t sh,
@@ -275,13 +311,28 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
  * (returns [0.0..1.0], ZERO hardcoded English/app keyword tables). */
 float rosie_cu_ground_score_tooltip(const char *instruction, const char *tooltip_text);
 
-/* Universal, 0-VRAM native-resolution OCR spatial candidate proposer (2x2 overlapping native 1:1
- * tiles on >=2560px frames so tiny 10px 4K labels stay crisp). Returns count of deduplicated
- * candidate centers `(x, y)` written to `xs_out/ys_out` (<= max_out). */
+/* Universal, 0-VRAM native-resolution OCR spatial anchor finder (word rect + lexical score +
+ * quoted-phrase detection; 2x2 overlapping 1:1 tiles on >=2560px). */
+size_t rosie_cu_ocr_find_anchors(const RosieCuOcrBackend *ocr_be, RosieCuOcr *ocr,
+                                 const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                 const char *instruction,
+                                 RosieCuTextAnchor *anchors_out, size_t max_out);
+
+/* Thin wrapper returning just deduplicated centers `(x, y)` from `rosie_cu_ocr_find_anchors()`. */
 size_t rosie_cu_ocr_propose_candidates(const RosieCuOcrBackend *ocr_be, RosieCuOcr *ocr,
                                        const uint8_t *screen_rgb, int32_t W, int32_t H,
                                        const char *instruction,
                                        float *xs_out, float *ys_out, size_t max_out);
+
+/* Pure-C17 sub-box anchor resolver (center, corners, edges for handles/dividers/autofill). */
+bool rosie_cu_ground_apply_anchor(float x1, float y1, float x2, float y2,
+                                  RosieGeomAnchor anchor,
+                                  float *px_out, float *py_out);
+
+/* Pure-C17 local post-click pixel diff check (returns true if >= 0.5% pixels in patch changed). */
+bool rosie_cu_rgb_patch_changed(const uint8_t *before_rgb, const uint8_t *after_rgb,
+                                int32_t W, int32_t H, int32_t cx, int32_t cy, int32_t radius,
+                                float *diff_ratio_out);
 
 bool rosie_cu_ground_parse_response(const char *raw_text, RosieGroundParsed *out);
 

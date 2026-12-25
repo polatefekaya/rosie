@@ -183,6 +183,11 @@ typedef struct {
     /* Hybrid visual grounding (C17 PP-OCRv4 SOM -> UI-Venus-1.5-8B specialist fallback). */
     bool (*visual_ground)(void *ctx, const char *visual_query, int32_t *x_out, int32_t *y_out);
 
+    /* Optional post-click visual effect verification: returns true if the click visibly mutated the UI;
+     * returns false on a dead no-op click and may propose ONE safe runner-up `(retry_x, retry_y)`. */
+    bool (*verify_visual_click)(void *ctx, int32_t x, int32_t y,
+                                int32_t *retry_x_out, int32_t *retry_y_out);
+
     /* Universal multimodal visual comprehension (resident VLM, 0 MB extra VRAM):
      * inspects full screen or optional `roi_opt` (e.g. WATCH changed_roi or cursor ROI) and answers `question`.
      */

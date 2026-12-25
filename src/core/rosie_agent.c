@@ -2911,6 +2911,17 @@ static void *agent_worker_main(void *arg) {
                 if (a->host.visual_ground && a->host.visual_ground(a->host_ctx, act.arg1, &vx, &vy) &&
                     vx >= 0 && vy >= 0 && a->host.input && a->host.input->click) {
                     ok = a->host.input->click(vx, vy, 1, false);
+                    /* Milestone 25: Live post-click visual effect check + safe single runner-up retry */
+                    if (ok && a->host.verify_visual_click && tier == ROSIE_TIER_1_AUTO) {
+                        int32_t rx = -1, ry = -1;
+                        if (!a->host.verify_visual_click(a->host_ctx, vx, vy, &rx, &ry) &&
+                            rx >= 0 && ry >= 0 && (rx != vx || ry != vy)) {
+                            if (a->host.input->click(rx, ry, 1, false)) {
+                                vx = rx;
+                                vy = ry;
+                            }
+                        }
+                    }
                     if (ok) {
                         pthread_mutex_lock(&a->mu);
                         a->snap.vision_hits++;

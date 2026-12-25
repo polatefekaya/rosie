@@ -160,6 +160,17 @@ RosieHoverProbeResult rosie_cu_tool_hover_probe(RosieCuToolbelt *tb, const char 
 const RosieIconAtlasEntry *rosie_cu_atlas_lookup(const RosieIconAtlas *atlas,
                                                  const char *app_id, uint64_t dhash64);
 
+/* Lookup a previously hover-learned icon by user instruction + live RGB888 dHash verification
+ * (< 1 ms, 0 VLM calls, immune to stale layout shifts!). Returns true if score >= 0.70 and live patch matches. */
+bool rosie_cu_atlas_find_by_query(const RosieIconAtlas *atlas, const char *app_id,
+                                  const char *instruction,
+                                  const uint8_t *rgb, int32_t W, int32_t H,
+                                  int32_t *x_out, int32_t *y_out, float *score_out);
+
+/* Atomic binary persistence with magic header + CRC32 integrity verification (`icon_atlas.bin`). */
+bool rosie_cu_atlas_save(const RosieIconAtlas *atlas, const char *path);
+bool rosie_cu_atlas_load(RosieIconAtlas *atlas, const char *path);
+
 /* Tool 6: Automatic 0.1ms Vulkan/HashME "What Just Changed" Diff Lens. */
 RosieDiffResult rosie_cu_tool_diff_after_action(RosieCuToolbelt *tb);
 

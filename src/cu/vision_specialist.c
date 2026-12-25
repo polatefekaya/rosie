@@ -33,6 +33,7 @@ struct RosieVisionSpecialist {
     bool            enable_entropy_gate;
     bool            enable_cascade;
     bool            enable_ocr_propose;
+    bool            enable_ocr_anchor;
     bool            enable_4k_quadrants;
     bool            enable_micro_zoom;
     bool            enable_geom_router;
@@ -49,6 +50,8 @@ struct RosieVisionSpecialist {
     void                       *geom_router_ud;
     RosieVisionTextProposeFn    text_prop_cb;
     void                       *text_prop_ud;
+    RosieVisionTextAnchorsFn    text_anchors_cb;
+    void                       *text_anchors_ud;
     RosieCuVisionMeta        last_meta;
     bool                     has_last_meta;
 
@@ -574,6 +577,15 @@ static size_t spec_be_propose_text(void *ctx,
     return vs->text_prop_cb(vs->text_prop_ud, screen_rgb, W, H, instruction, xs_out, ys_out, max_out);
 }
 
+static size_t spec_be_find_text_anchors(void *ctx,
+                                        const uint8_t *screen_rgb, int32_t W, int32_t H,
+                                        const char *instruction,
+                                        RosieCuTextAnchor *anchors_out, size_t max_out) {
+    RosieVisionSpecialist *vs = (RosieVisionSpecialist *)ctx;
+    if (!vs || !vs->text_anchors_cb) return 0u;
+    return vs->text_anchors_cb(vs->text_anchors_ud, screen_rgb, W, H, instruction, anchors_out, max_out);
+}
+
 /* ---------- Public API ---------- */
 
 RosieVisionSpecialist *rosie_vision_specialist_new(void) {
@@ -585,6 +597,7 @@ RosieVisionSpecialist *rosie_vision_specialist_new(void) {
     vs->enable_entropy_gate = true;
     vs->enable_cascade      = true;
     vs->enable_ocr_propose  = true;
+    vs->enable_ocr_anchor   = true;
     vs->enable_4k_quadrants = true;
     vs->enable_micro_zoom   = true;
     vs->enable_geom_router  = true;
@@ -609,6 +622,7 @@ void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieCon
     vs->enable_entropy_gate = cfg->agent_vision_entropy_gate;
     vs->enable_cascade      = cfg->agent_vision_cascade;
     vs->enable_ocr_propose  = cfg->agent_vision_ocr_propose;
+    vs->enable_ocr_anchor   = cfg->agent_vision_ocr_anchor;
     vs->enable_4k_quadrants = cfg->agent_vision_4k_quadrants;
     vs->enable_micro_zoom   = cfg->agent_vision_micro_zoom;
     vs->enable_geom_router  = cfg->agent_vision_geom_router;
@@ -657,6 +671,16 @@ void rosie_vision_specialist_set_text_proposer(RosieVisionSpecialist *vs,
     pthread_mutex_lock(&vs->mu);
     vs->text_prop_cb = cb;
     vs->text_prop_ud = userdata;
+    pthread_mutex_unlock(&vs->mu);
+}
+
+void rosie_vision_specialist_set_text_anchors(RosieVisionSpecialist *vs,
+                                              RosieVisionTextAnchorsFn cb,
+                                              void *userdata) {
+    if (!vs) return;
+    pthread_mutex_lock(&vs->mu);
+    vs->text_anchors_cb = cb;
+    vs->text_anchors_ud = userdata;
     pthread_mutex_unlock(&vs->mu);
 }
 
@@ -721,6 +745,7 @@ bool rosie_vision_specialist_ground_ex(RosieVisionSpecialist *vs,
         .expand_visual_prior_img = spec_be_expand_prior_img,
         .route_geometry          = spec_be_route_geometry,
         .propose_text_candidates = vs->text_prop_cb ? spec_be_propose_text : NULL,
+        .find_text_anchors       = vs->text_anchors_cb ? spec_be_find_text_anchors : NULL,
     };
 
     RosieCuGroundSpec spec;
@@ -730,6 +755,7 @@ bool rosie_vision_specialist_ground_ex(RosieVisionSpecialist *vs,
     spec.enable_entropy_gate = vs->enable_entropy_gate;
     spec.enable_cascade      = vs->enable_cascade;
     spec.enable_ocr_propose  = vs->enable_ocr_propose;
+    spec.enable_ocr_anchor   = vs->enable_ocr_anchor;
     spec.enable_4k_quadrants = vs->enable_4k_quadrants;
     spec.enable_micro_zoom   = vs->enable_micro_zoom;
     spec.enable_geom_router  = vs->enable_geom_router;

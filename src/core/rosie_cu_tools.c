@@ -206,6 +206,128 @@ static uint64_t icon_dhash_at(const uint8_t *rgba, int32_t W, int32_t H, int32_t
     return sig.grad_dhash ? sig.grad_dhash : sig.brief[0];
 }
 
+/* Compute exact same perceptual icon dHash directly on an RGB888 frame (zero full-frame conversion!). */
+static uint64_t icon_dhash_at_rgb(const uint8_t *rgb, int32_t W, int32_t H, int32_t cx, int32_t cy) {
+    if (!rgb || W <= 0 || H <= 0) return 0ULL;
+    RosieCuRect roi = { cx - 14, cy - 14, 28, 28 };
+    if (roi.x < 0) roi.x = 0;
+    if (roi.y < 0) roi.y = 0;
+    if (roi.x + roi.w > W) roi.w = W - roi.x;
+    if (roi.y + roi.h > H) roi.h = H - roi.y;
+    if (roi.w < 8 || roi.h < 8 || roi.w > 28 || roi.h > 28) return 0ULL;
+    uint8_t patch[28u * 28u * 4u];
+    for (int32_t y = 0; y < roi.h; y++) {
+        const uint8_t *src = rgb + ((size_t)(roi.y + y) * (size_t)W + (size_t)roi.x) * 3u;
+        uint8_t       *dst = patch + (size_t)y * (size_t)roi.w * 4u;
+        for (int32_t x = 0; x < roi.w; x++) {
+            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255u;
+            src += 3; dst += 4;
+        }
+    }
+    RosieCuPatchDesc sig;
+    RosieCuRect local = { 0, 0, roi.w, roi.h };
+    if (!rosie_cu_reid_extract(patch, roi.w, roi.h, roi.w * 4, local, &sig)) return 0ULL;
+    return sig.grad_dhash ? sig.grad_dhash : sig.brief[0];
+}
+
+bool rosie_cu_atlas_find_by_query(const RosieIconAtlas *atlas, const char *app_id,
+                                  const char *instruction,
+                                  const uint8_t *rgb, int32_t W, int32_t H,
+                                  int32_t *x_out, int32_t *y_out, float *score_out) {
+    if (score_out) *score_out = 0.0f;
+    if (!atlas || atlas->count == 0u || !instruction || !*instruction ||
+        !rgb || W <= 0 || H <= 0 || !x_out || !y_out) {
+        return false;
+    }
+    float best_sc = 0.0f;
+    const RosieIconAtlasEntry *best = NULL;
+    for (uint32_t i = 0; i < atlas->count; i++) {
+        const RosieIconAtlasEntry *e = &atlas->entries[i];
+        if (!e->tooltip[0] || e->icon_dhash64 == 0ULL) continue;
+        if (app_id && *app_id && e->app_id[0] && strcmp(e->app_id, app_id) != 0) continue;
+        if (e->last_x < 0 || e->last_x >= W || e->last_y < 0 || e->last_y >= H) continue;
+        float sc = rosie_cu_ground_score_tooltip(instruction, e->tooltip);
+        if (sc < 0.70f || sc <= best_sc) continue;
+        /* Live visual guard: verify the exact icon patch is still present at (last_x, last_y)! */
+        uint64_t live_dh = icon_dhash_at_rgb(rgb, W, H, e->last_x, e->last_y);
+        if (live_dh != 0ULL && rosie_cu_hamming64(live_dh, e->icon_dhash64) <= 8u) {
+            best_sc = sc;
+            best = e;
+        }
+    }
+    if (!best) return false;
+    *x_out = best->last_x;
+    *y_out = best->last_y;
+    if (score_out) *score_out = best_sc;
+    return true;
+}
+
+static uint32_t atlas_crc32(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+typedef struct {
+    char     magic[4]; /* "RINA" */
+    uint32_t version;  /* 1 */
+    uint32_t count;
+    uint32_t crc32;
+} RosieIconAtlasDiskHdr;
+
+bool rosie_cu_atlas_save(const RosieIconAtlas *atlas, const char *path) {
+    if (!atlas || !path || !*path) return false;
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+
+    uint32_t cnt = (atlas->count <= ROSIE_ICON_ATLAS_MAX) ? atlas->count : ROSIE_ICON_ATLAS_MAX;
+    size_t body_bytes = (size_t)cnt * sizeof(RosieIconAtlasEntry);
+    RosieIconAtlasDiskHdr hdr;
+    memcpy(hdr.magic, "RINA", 4u);
+    hdr.version = 1u;
+    hdr.count   = cnt;
+    hdr.crc32   = atlas_crc32((const uint8_t *)atlas->entries, body_bytes);
+
+    bool ok = (fwrite(&hdr, sizeof(hdr), 1u, f) == 1u) &&
+              (body_bytes == 0u || fwrite(atlas->entries, 1u, body_bytes, f) == body_bytes);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) { remove(tmp); return false; }
+    if (rename(tmp, path) != 0) { remove(tmp); return false; }
+    return true;
+}
+
+bool rosie_cu_atlas_load(RosieIconAtlas *atlas, const char *path) {
+    if (!atlas || !path || !*path) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    RosieIconAtlasDiskHdr hdr;
+    if (fread(&hdr, sizeof(hdr), 1u, f) != 1u ||
+        memcmp(hdr.magic, "RINA", 4u) != 0 ||
+        hdr.version != 1u ||
+        hdr.count > ROSIE_ICON_ATLAS_MAX) {
+        fclose(f);
+        return false;
+    }
+    RosieIconAtlasEntry tmp_ent[ROSIE_ICON_ATLAS_MAX];
+    size_t body_bytes = (size_t)hdr.count * sizeof(RosieIconAtlasEntry);
+    bool ok = (body_bytes == 0u || fread(tmp_ent, 1u, body_bytes, f) == body_bytes);
+    fclose(f);
+    if (!ok || atlas_crc32((const uint8_t *)tmp_ent, body_bytes) != hdr.crc32) {
+        return false;
+    }
+    memset(atlas, 0, sizeof(*atlas));
+    if (body_bytes > 0u) memcpy(atlas->entries, tmp_ent, body_bytes);
+    atlas->count = hdr.count;
+    return true;
+}
+
 RosieDiffResult rosie_cu_tool_diff_after_action(RosieCuToolbelt *tb) {
     RosieDiffResult out;
     memset(&out, 0, sizeof(out));
