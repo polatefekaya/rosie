@@ -20,6 +20,7 @@
 #define ROSIE_CORE_AGENT_H
 
 #include "core/rosie_cu_aapt.h"
+#include "core/rosie_cu_bridges.h"
 #include "core/rosie_cu_exec.h"
 #include "core/rosie_cu_ledger.h"
 #include "core/rosie_cu_memory.h"
@@ -89,6 +90,7 @@ typedef enum {
     ROSIE_AG_BACKSTEP,      /* Bank-4 causal rollback: step missed target -> retry cleanly */
     ROSIE_AG_GO_BACK,       /* Browser/UI history back (Bridge v2 `back` -> Alt+Left fallback) */
     ROSIE_AG_WAIT_TEXT,     /* Deterministic DOM/text wait (Bridge v2 `wait` -> MutationObserver) */
+    ROSIE_AG_TOOL,          /* Invoke any registered Bridge Registry tool (MCP / PTY / IDE / Watcher) */
     ROSIE_AG_DONE,
     ROSIE_AG_ABORT
 } RosieAgentActionKind;
@@ -251,6 +253,11 @@ typedef struct {
      * back to `decide_next` once unstuck. */
     bool (*decide_escalate)(void *ctx, const char *sys_prompt, const char *user_prompt,
                             char *raw_out, size_t raw_cap);
+
+    /* ---- Milestone 20: Universal Multi-Bridge Registry (MCP / PTY / IDE / CDP / Actionable A11y) ---- */
+    RosieBridgeRegistry *bridges;
+    bool (*a11y_invoke)(void *ctx, const char *label_hint, RosieCuRect rect_hint);
+    bool (*a11y_set_text)(void *ctx, const char *label_hint, RosieCuRect rect_hint, const char *text);
 } RosieAgentHost;
 
 typedef struct RosieAgent RosieAgent;

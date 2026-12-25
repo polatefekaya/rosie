@@ -1,0 +1,25 @@
+{
+  "name": "rosie-ide-bridge",
+  "displayName": "Rosie Universal IDE Bridge",
+  "description": "Zero-dependency semantic bridge connecting VS Code, Cursor, Windsurf, VSCodium, and Antigravity IDE to Rosie's local Universal Semantic UI Bridge (files, live LSP diagnostics, tasks, terminals).",
+  "version": "1.0.0",
+  "publisher": "rosie-local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "Rosie IDE Bridge",
+      "properties": {
+        "rosieBridge.url": {
+          "type": "string",
+          "default": "ws://127.0.0.1:7879/bridge",
+          "description": "Local Rosie Universal Semantic UI Bridge WebSocket endpoint."
+        }
+      }
+    }
+  }
+}

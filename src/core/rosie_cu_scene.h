@@ -102,6 +102,9 @@ typedef struct {
 typedef struct {
     const char *name;
     bool (*snapshot_focused)(RosieSceneGraph *graph_io, uint32_t max_nodes);
+    /* Optional background-safe actionable hooks (AT-SPI2 Action/EditableText, Win32 UIA Invoke/Value) */
+    bool (*invoke_action)(const char *label_hint, RosieCuRect rect_hint);
+    bool (*set_text)(const char *label_hint, RosieCuRect rect_hint, const char *text);
 } RosieCuA11yBackend;
 
 /* Platform-agnostic Dirty-Tile Micro-OCR Backend Vtable (`PP-OCRv4 INT8` ONNX). */

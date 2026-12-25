@@ -191,6 +191,10 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_ground.c \
              src/core/rosie_cu_tools.c \
              src/core/rosie_cu_bridge.c \
+             src/core/rosie_cu_bridges.c \
+             src/core/rosie_cu_pty.c \
+             src/core/rosie_cu_cdp.c \
+             src/core/rosie_mcp.c \
              src/core/rosie_cu_term.c \
              src/core/rosie_cu_contracts.c \
              src/core/rosie_cu_ledger.c \
@@ -390,6 +394,18 @@ cu-marathon:
 	      -o build/rosie-cu-marathon $(NET_LIBS) -lllama -lggml -lggml-base -lmtmd -lm -lpthread
 	./build/rosie-cu-marathon
 
+cu-bridges-e2e:
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc $(NET_CFLAGS) -DROSIE_HAS_MTMD=1 \
+	      -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+	      -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+	      -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\" \
+	      tests/cu_bridges_e2e.c $(CORE_SRCS) src/core/rosie_gemma_ctx.c \
+	      src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c \
+	      -o build/rosie-cu-bridges-e2e $(NET_LIBS) -lllama -lggml -lggml-base -lmtmd -lm -lpthread
+	./build/rosie-cu-bridges-e2e
+
 cu-vision-multi: cu-vision-cli
 	@mkdir -p build
 	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
@@ -401,7 +417,7 @@ cu-vision-multi: cu-vision-cli
 	      $(shell pkg-config --libs cairo pangocairo glib-2.0 json-glib-1.0) -lm -lpthread
 	./build/rosie-cu-vision-multi
 
-cu-regression: test cu-live-bench cu-gym cu-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-marathon cu-vision-multi
+cu-regression: test cu-live-bench cu-gym cu-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-marathon cu-bridges-e2e cu-vision-multi
 	@echo "ALL REAL REGRESSION SUITES COMPLETE."
 
 cu-screenspot: $(CU_GEN_DEPS)
@@ -527,15 +543,16 @@ WIN_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-functi
               -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
               -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
 WIN_CXXFLAGS := -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Wshadow -Isrc -O2
-WIN_LIBS := -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 -lole32 -ld3d11 -ldxgi -ld2d1 -ldwrite -lwinmm -lm
+WIN_LIBS := -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 -lole32 -loleaut32 -luuid -ld3d11 -ldxgi -ld2d1 -ldwrite -lwinmm -lm
 
 .PHONY: win32-check
 win32-check:
 	@mkdir -p build/win32
 	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o build/win32/rosie_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
-	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o -o build/win32/rosie.exe $(WIN_LIBS)
-	@echo "Cross-compiled Windows GPU binaries cleanly: build/win32/rosie.exe & build/win32/rosie_core_tests.exe"
+	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_uia.cpp -o build/win32/win_uia.o
+	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o -o build/win32/rosie.exe $(WIN_LIBS)
+	@echo "Cross-compiled Windows GPU+UIA binaries cleanly: build/win32/rosie.exe & build/win32/rosie_core_tests.exe"
 
 info:
 	@echo "ASR_BACKEND     = $(ASR_BACKEND)"

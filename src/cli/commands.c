@@ -6,7 +6,10 @@
 #include "compositor/compositor.h"
 #include "config.h"
 #include "core/rosie_codec.h"
+#include "core/rosie_cu_bridges.h"
+#include "core/rosie_cu_pty.h"
 #include "core/rosie_cu_queue.h"
+#include "core/rosie_mcp.h"
 #include "core/rosie_hw.h"
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
@@ -1242,6 +1245,43 @@ int vox_cmd_agent(const char *config_path, const char *action, const char *arg) 
         printf("%s\n", (st && *st) ? st : "{\"state\":\"idle\"}");
         vox_paths_clear(&p);
         return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "bridges") == 0) {
+        const char *home = g_get_home_dir();
+        g_autofree char *mcp_cfg = home ? g_build_filename(home, ".config", "rosie", "mcp.json", NULL) : NULL;
+        printf("Rosie Universal Multi-Bridge Stack:\n");
+        printf("  1. Browser / IDE WS Bridge : ws://127.0.0.1:%d/bridge (MV3 Browser + VS Code/Cursor/Windsurf IDE)\n",
+               ROSIE_CU_BRIDGE_DEFAULT_PORT);
+        printf("  2. Universal PTY / ConPTY  : POSIX PTY + OSC 133 + background event watcher (built-in)\n");
+        printf("  3. Universal CDP Bridge    : Chromium/Electron/WebView2 --remote-debugging-port (built-in)\n");
+        printf("  4. Actionable OS A11y      : Linux AT-SPI2 Action/EditableText + Windows UIA Invoke/Value\n");
+        printf("  5. Native MCP Client       : %s (%s)\n",
+               mcp_cfg ? mcp_cfg : "~/.config/rosie/mcp.json",
+               (mcp_cfg && g_file_test(mcp_cfg, G_FILE_TEST_EXISTS)) ? "configured" : "not configured yet");
+        vox_paths_clear(&p);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "pty") == 0) {
+        if (!arg || !*arg) {
+            fprintf(stderr, "Usage: rosie agent pty \"<command>\"\n");
+            vox_paths_clear(&p);
+            return 1;
+        }
+        RosiePtySession *ps = rosie_pty_spawn("cli", arg, NULL);
+        if (!ps) {
+            fprintf(stderr, "rosie: failed to spawn PTY session\n");
+            vox_paths_clear(&p);
+            return 1;
+        }
+        int ec = 0;
+        char out[4096] = "";
+        (void)rosie_pty_wait_settled(ps, 15000, &ec, out, sizeof(out));
+        rosie_pty_close(ps);
+        if (out[0]) printf("%s\n", out);
+        vox_paths_clear(&p);
+        return ec == 0 ? 0 : 1;
     }
 
     if (g_ascii_strcasecmp(act, "queue") == 0) {

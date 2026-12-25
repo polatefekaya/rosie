@@ -281,6 +281,17 @@ RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
         return ROSIE_TIER_1_AUTO;
     }
 
+    if (act->kind == ROSIE_AG_TOOL) {
+        if ((rosie_str_ieq(act->arg1, "pty_run") || rosie_str_ieq(act->arg1, "pty_send")) &&
+            rosie_agent_is_destructive_shell(act->arg2)) {
+            if (reason_out && reason_cap > 0) {
+                snprintf(reason_out, reason_cap, "Confirm destructive PTY command: %.110s", act->arg2);
+            }
+            return ROSIE_TIER_2_CONFIRM;
+        }
+        return ROSIE_TIER_1_AUTO;
+    }
+
     if (act->kind == ROSIE_AG_OPEN_APP) {
         if (label_has_destructive_verb(act->arg1)) {
             if (reason_out && reason_cap > 0) {
@@ -451,6 +462,10 @@ static RosieAgentActionKind map_action_name(const char *name) {
     if (rosie_str_ieq(name, "GO_BACK") || rosie_str_ieq(name, "NAV_BACK") ||
         rosie_str_ieq(name, "BROWSER_BACK") || rosie_str_ieq(name, "BACK")) return ROSIE_AG_GO_BACK;
     if (rosie_str_ieq(name, "WAIT_TEXT") || rosie_str_ieq(name, "WAIT_FOR")) return ROSIE_AG_WAIT_TEXT;
+    if (rosie_str_ieq(name, "TOOL") || rosie_str_ieq(name, "BRIDGE_TOOL") ||
+        rosie_str_ieq(name, "MCP_TOOL") || rosie_str_ieq(name, "CALL_TOOL") ||
+        rosie_str_ieq(name, "PTY_RUN") || rosie_str_ieq(name, "PTY_SEND") ||
+        rosie_str_ieq(name, "PTY_READ")) return ROSIE_AG_TOOL;
     if (rosie_str_ieq(name, "DONE")    || rosie_str_ieq(name, "FINISH")) return ROSIE_AG_DONE;
     if (rosie_str_ieq(name, "ABORT"))  return ROSIE_AG_ABORT;
     return ROSIE_AG_NONE;
@@ -499,6 +514,45 @@ bool rosie_agent_parse_action(const char *raw, RosieAgentAction *out) {
                 }
             }
             (void)extract_json_str(brace, "arg2", out->arg2, sizeof(out->arg2));
+            /* For TOOL actions, also accept raw JSON object in `"args":{...}` / `"arguments":{...}` or `"arg2":{...}` */
+            if (out->kind == ROSIE_AG_TOOL) {
+                if (rosie_str_ieq(act_name, "PTY_RUN") || rosie_str_ieq(act_name, "PTY_SEND") ||
+                    rosie_str_ieq(act_name, "PTY_READ")) {
+                    char orig_arg[256];
+                    rosie_strlcpy(orig_arg, out->arg1, sizeof(orig_arg));
+                    if (rosie_str_ieq(act_name, "PTY_RUN"))       rosie_strlcpy(out->arg1, "pty_run", sizeof(out->arg1));
+                    else if (rosie_str_ieq(act_name, "PTY_SEND")) rosie_strlcpy(out->arg1, "pty_send", sizeof(out->arg1));
+                    else                                          rosie_strlcpy(out->arg1, "pty_read", sizeof(out->arg1));
+                    if (!out->arg2[0] && orig_arg[0]) {
+                        if (orig_arg[0] == '{') rosie_strlcpy(out->arg2, orig_arg, sizeof(out->arg2));
+                        else snprintf(out->arg2, sizeof(out->arg2), "{\"cmd\":\"%.220s\"}", orig_arg);
+                    }
+                }
+                if (!out->arg2[0]) {
+                    const char *ak = strstr(brace, "\"args\"");
+                    if (!ak) ak = strstr(brace, "\"arguments\"");
+                    if (!ak) ak = strstr(brace, "\"arg2\"");
+                    if (ak) {
+                        const char *ob = strchr(ak, '{');
+                        if (ob) {
+                            int dep = 0;
+                            bool ins = false;
+                            const char *ep = ob;
+                            while (*ep) {
+                                if (ins) { if (*ep == '\\' && ep[1]) ep++; else if (*ep == '"') ins = false; }
+                                else if (*ep == '"') ins = true;
+                                else if (*ep == '{') dep++;
+                                else if (*ep == '}') { dep--; if (dep == 0) { ep++; break; } }
+                                ep++;
+                            }
+                            size_t olen = (size_t)(ep - ob);
+                            if (olen >= sizeof(out->arg2)) olen = sizeof(out->arg2) - 1u;
+                            memcpy(out->arg2, ob, olen);
+                            out->arg2[olen] = '\0';
+                        }
+                    }
+                }
+            }
             if (strstr(brace, "\"submit\":true") || strstr(brace, "\"submit\": true")) {
                 out->submit = true;
             }
@@ -727,6 +781,16 @@ static void build_step_prompt(const RosieAgent *a,
             rosie_str_append(&s, lbuf);
         }
     }
+    if (a->host.bridges) {
+        char tbuf[768] = "";
+        if (rosie_bridges_format_tools(a->host.bridges, tbuf, sizeof(tbuf)) > 0u && tbuf[0]) {
+            rosie_str_append(
+                &s,
+                "AVAILABLE_BRIDGE_TOOLS (invoke with {\"thought\":\"...\",\"action\":\"TOOL\",\"arg\":\"<tool_name>\",\"arg2\":\"<json_args>\"}):\n"
+            );
+            rosie_str_append(&s, tbuf);
+        }
+    }
 
     if (scene && scene->n_nodes > 0u) {
         rosie_str_append(&s, "A11Y_ELEMENTS:\n");
@@ -849,6 +913,28 @@ static void parse_plan_lines(RosieAgent *a, const char *raw) {
             /* Deduplicate identical consecutive lines */
             bool dup = (a->n_plan_steps > 0u && rosie_str_ieq(a->plan_steps[a->n_plan_steps - 1u], s));
             if (!dup && !meta_end) {
+                /* Coalesce consecutive "Report X" / "Report Y" lines into ONE final spoken-report step! */
+                bool cur_rep = (strncmp(low_l, "report ", 7) == 0 || strncmp(low_l, "state ", 6) == 0 ||
+                                strncmp(low_l, "return ", 7) == 0 || strncmp(low_l, "tell ", 5) == 0);
+                if (cur_rep && a->n_plan_steps > 0u) {
+                    char prev_l[256];
+                    rosie_strlcpy(prev_l, a->plan_steps[a->n_plan_steps - 1u], sizeof(prev_l));
+                    for (char *q = prev_l; *q; q++) *q = (char)tolower((unsigned char)*q);
+                    bool prev_rep = (strncmp(prev_l, "report ", 7) == 0 || strncmp(prev_l, "state ", 6) == 0 ||
+                                     strncmp(prev_l, "return ", 7) == 0 || strncmp(prev_l, "tell ", 5) == 0);
+                    if (prev_rep) {
+                        const char *rest = strchr(s, ' ');
+                        if (rest && rest[1]) {
+                            char merged[256];
+                            snprintf(merged, sizeof(merged), "%.180s, and %.64s",
+                                     a->plan_steps[a->n_plan_steps - 1u], rest + 1);
+                            rosie_strlcpy(a->plan_steps[a->n_plan_steps - 1u], merged, sizeof(a->plan_steps[0]));
+                            if (!eol) break;
+                            p = eol + 1;
+                            continue;
+                        }
+                    }
+                }
                 rosie_strlcpy(a->plan_steps[a->n_plan_steps++], s, sizeof(a->plan_steps[0]));
             }
         }
@@ -1624,6 +1710,21 @@ static void *agent_worker_main(void *arg) {
         if (a->host.list_windows)   a->host.list_windows(a->host_ctx, win_list, sizeof(win_list));
         if (a->host.read_clipboard) a->host.read_clipboard(a->host_ctx, clip_buf, sizeof(clip_buf));
         if (a->host.capture_scene)  a->host.capture_scene(a->host_ctx, scene, &pre_changed);
+        if (a->host.bridges) {
+            RosieBridgeEvent bev;
+            if (rosie_bridges_poll_event(a->host.bridges, &bev) && bev.summary[0]) {
+                pthread_mutex_lock(&a->mu);
+                (void)rosie_cu_ledger_ingest_text(&a->ledger, bev.provider[0] ? bev.provider : "bridge", bev.summary);
+                a->snap.ledger_facts = a->ledger.n_facts;
+                rosie_strlcpy(a->snap.last_notice, bev.summary, sizeof(a->snap.last_notice));
+                agent_push_trail_locked(a, cur_step, "Event", bev.summary, "event", true);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                if (a->host.notify_user) {
+                    a->host.notify_user(a->host_ctx, "Rosie Bridge Event", bev.summary, false, false);
+                }
+            }
+        }
         uint64_t node_hash_before = rosie_uijit_fingerprint_node(scene);
         uint64_t now_us = (uint64_t)rosie_time_monotonic_us();
 
@@ -2659,6 +2760,11 @@ static void *agent_worker_main(void *arg) {
                     if (via_bridge) {
                         chan = "Bridge";
                         ok = true;
+                    } else if ((n->source_mask & ROSIE_SRC_A11Y) != 0u &&
+                               a->host.a11y_invoke != NULL &&
+                               a->host.a11y_invoke(a->host_ctx, n->label, n->rect)) {
+                        chan = "A11y";
+                        ok = true;
                     } else if (a->host.input && a->host.input->click) {
                         ok = a->host.input->click(cx, cy, 1, false);
                     }
@@ -2845,15 +2951,28 @@ static void *agent_worker_main(void *arg) {
                     a->snap.bridge_hits++;
                     pthread_mutex_unlock(&a->mu);
                 } else {
-                    if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
-                        const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
-                        a->host.input->click(n->rect.x + n->rect.w / 2, n->rect.y + n->rect.h / 2, 1, false);
-                        agent_sleep(a, 80u);
+                    bool typed_via_a11y = false;
+                    if (!act.submit && act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes &&
+                        a->host.a11y_set_text != NULL) {
+                        const RosieSceneNode *an = &scene->nodes[act.a11y_id - 1u];
+                        if ((an->source_mask & ROSIE_SRC_A11Y) != 0u) {
+                            typed_via_a11y = a->host.a11y_set_text(a->host_ctx, an->label, an->rect, txt);
+                        }
                     }
-                    ok = a->host.input && a->host.input->type_utf8 && a->host.input->type_utf8(txt);
-                    if (ok && act.submit && a->host.input && a->host.input->key_combo) {
-                        agent_sleep(a, 60u);
-                        a->host.input->key_combo("Return");
+                    if (typed_via_a11y) {
+                        chan = "A11y";
+                        ok = true;
+                    } else {
+                        if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
+                            const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
+                            a->host.input->click(n->rect.x + n->rect.w / 2, n->rect.y + n->rect.h / 2, 1, false);
+                            agent_sleep(a, 80u);
+                        }
+                        ok = a->host.input && a->host.input->type_utf8 && a->host.input->type_utf8(txt);
+                        if (ok && act.submit && a->host.input && a->host.input->key_combo) {
+                            agent_sleep(a, 60u);
+                            a->host.input->key_combo("Return");
+                        }
                     }
                 }
                 if (ok) {
@@ -2959,6 +3078,47 @@ static void *agent_worker_main(void *arg) {
                              "WAIT_TEXT \"%.60s\" timed out — call READ_SCREEN or try another action.", act.arg1);
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "appeared" : "timeout", ok);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                continue;
+            }
+
+            case ROSIE_AG_TOOL: {
+                chan = "Tool";
+                const char *tname = act.arg1[0] ? act.arg1 : "";
+                const char *targs = act.arg2[0] ? act.arg2 : "{}";
+                snprintf(step_desc, sizeof(step_desc), "Tool %.64s", tname);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+
+                char tout[960] = "";
+                ok = a->host.bridges && tname[0] &&
+                     rosie_bridges_call_tool(a->host.bridges, tname, targs, tout, sizeof(tout), 6000);
+                pthread_mutex_lock(&a->mu);
+                if (ok) {
+                    a->snap.tool_hits++;
+                    a->snap.bridge_hits++;
+                    snprintf(a->last_read_text, sizeof(a->last_read_text), "TOOL(%.48s): %.920s", tname, tout);
+                    if (tout[0]) {
+                        (void)rosie_cu_ledger_ingest_text(&a->ledger, tname, tout);
+                        a->snap.ledger_facts = a->ledger.n_facts;
+                    }
+                    a->unchanged_streak = 0u;
+                    a->recovery_hint[0] = '\0';
+                    if (a->plan_idx < a->n_plan_steps) {
+                        a->plan_idx++;
+                        rosie_cu_ledger_complete_active(&a->ledger, tout[0] ? tout : step_desc, scene);
+                    }
+                } else {
+                    a->unchanged_streak++;
+                    snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                             "Bridge tool \"%.48s\" failed — verify tool name & JSON args or try another channel.", tname);
+                }
+                agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "ok" : "err", ok);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
                 continue;

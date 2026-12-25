@@ -29,6 +29,10 @@
 #include "core/rosie_cu_ground.h"
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_bridge.h"
+#include "core/rosie_cu_bridges.h"
+#include "core/rosie_cu_cdp.h"
+#include "core/rosie_cu_pty.h"
+#include "core/rosie_mcp.h"
 #include "core/rosie_cu_term.h"
 #include "core/rosie_cu_contracts.h"
 #include "core/rosie_agent.h"
@@ -5543,6 +5547,387 @@ static bool test_core_m19_5_fluent_nl_steer_chat_queue_and_voice(void) {
     return true;
 }
 
+/* ---------- Test 37 (Milestone 20): Universal Multi-Bridge Registry, Live PTY+OSC133, Real MCP, CDP & Actionable A11y ---------- */
+
+#ifndef _WIN32
+#include <sys/socket.h>
+
+typedef struct {
+    RosieSocket   lfd;
+    int           port;
+    volatile bool stop;
+    char          input_val[128];
+    bool          clicked;
+    bool          navigated;
+    bool          backed;
+} M20CdpMock;
+
+static void *m20_cdp_server_thread(void *arg) {
+    M20CdpMock *s = (M20CdpMock *)arg;
+    while (!s->stop) {
+        if (!rosie_sock_wait_io(s->lfd, true, false, 30)) continue;
+        RosieSocket cfd = rosie_sock_accept(s->lfd, NULL, 0);
+        if (cfd == ROSIE_INVALID_SOCKET) continue;
+
+        char req[2048];
+        size_t rlen = 0u;
+        while (rlen + 1u < sizeof(req) && rosie_sock_wait_io(cfd, true, false, 300)) {
+            ssize_t n = recv(cfd, req + rlen, sizeof(req) - 1u - rlen, 0);
+            if (n <= 0) break;
+            rlen += (size_t)n;
+            req[rlen] = '\0';
+            if (strstr(req, "\r\n\r\n")) break;
+        }
+        if (strstr(req, "GET /json/list")) {
+            char body[512];
+            snprintf(body, sizeof(body),
+                     "[{\"id\":\"T1\",\"type\":\"page\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:%d/devtools/page/T1\"}]",
+                     s->port);
+            char resp[768];
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     strlen(body), body);
+            (void)send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            rosie_sock_close(cfd);
+            continue;
+        }
+        if (strstr(req, "Upgrade: websocket")) {
+            char acc[64] = "";
+            (void)rosie_ws_compute_accept("dGhlIHNhbXBsZSBub25jZQ==", acc, sizeof(acc));
+            char hs[256];
+            snprintf(hs, sizeof(hs),
+                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+                     acc);
+            (void)send(cfd, hs, strlen(hs), MSG_NOSIGNAL);
+
+            RosieWsReader wr;
+            rosie_ws_reader_init(&wr, true);
+            wr.allow_text = true;
+            while (!s->stop) {
+                RosieWsEvent ev = rosie_ws_reader_next(&wr);
+                if (ev == ROSIE_WS_MSG_NONE) {
+                    if (!rosie_sock_wait_io(cfd, true, false, 30)) continue;
+                    uint8_t tmp[4096];
+                    ssize_t n = recv(cfd, tmp, sizeof(tmp), 0);
+                    if (n <= 0) break;
+                    rosie_ws_reader_push(&wr, tmp, (size_t)n);
+                    continue;
+                }
+                if (ev != ROSIE_WS_MSG_TEXT) {
+                    if (ev == ROSIE_WS_MSG_CLOSE || ev == ROSIE_WS_MSG_ERR) break;
+                    continue;
+                }
+                char *msg = rosie_strndup((const char *)wr.msg_buf, wr.msg_len);
+                int id = 1;
+                const char *ip = msg ? strstr(msg, "\"id\":") : NULL;
+                if (ip) id = atoi(ip + 5);
+
+                char reply[2048] = "";
+                if (msg && strstr(msg, "Page.navigate")) {
+                    s->navigated = true;
+                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{\"frameId\":\"F1\"}}", id);
+                } else if (msg && strstr(msg, "querySelectorAll")) {
+                    const char *obs_json =
+                        "{\\\"ok\\\":true,\\\"url\\\":\\\"app://electron/home\\\",\\\"title\\\":\\\"Electron App\\\","
+                        "\\\"width\\\":1280,\\\"height\\\":720,\\\"active_editable\\\":false,"
+                        "\\\"elements\\\":[{\\\"id\\\":1,\\\"role\\\":\\\"input\\\",\\\"label\\\":\\\"Release Tag\\\",\\\"value\\\":\\\"\\\",\\\"x\\\":100,\\\"y\\\":120,\\\"w\\\":240,\\\"h\\\":32,\\\"focused\\\":false,\\\"editable\\\":true},"
+                        "{\\\"id\\\":2,\\\"role\\\":\\\"button\\\",\\\"label\\\":\\\"Promote\\\",\\\"value\\\":\\\"\\\",\\\"x\\\":100,\\\"y\\\":170,\\\"w\\\":120,\\\"h\\\":34,\\\"focused\\\":false,\\\"editable\\\":false}]}";
+                    snprintf(reply, sizeof(reply),
+                             "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"%s\"}}}",
+                             id, obs_json);
+                } else if (msg && strstr(msg, "el.click()")) {
+                    s->clicked = true;
+                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"true\"}}}", id);
+                } else if (msg && strstr(msg, "el.value=")) {
+                    rosie_strlcpy(s->input_val, "typed-ok", sizeof(s->input_val));
+                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"true\"}}}", id);
+                } else if (msg && strstr(msg, "history.back")) {
+                    s->backed = true;
+                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"true\"}}}", id);
+                } else {
+                    snprintf(reply, sizeof(reply), "{\"id\":%d,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"CDP_TEXT_OK\"}}}", id);
+                }
+                free(msg);
+                uint8_t frame[2560];
+                size_t flen = rosie_ws_encode_frame(frame, sizeof(frame), ROSIE_WS_OP_TEXT, false,
+                                                    (const uint8_t *)reply, strlen(reply));
+                if (flen > 0u) (void)send(cfd, frame, flen, MSG_NOSIGNAL);
+            }
+            rosie_ws_reader_clear(&wr);
+        }
+        rosie_sock_close(cfd);
+    }
+    return NULL;
+}
+#endif
+
+typedef struct {
+    int  a11y_invoke_hits;
+    int  a11y_set_hits;
+    bool tool_seen;
+    int  step;
+} M20AgentCtx;
+
+static bool m20_capture_scene(void *ctx, RosieSceneGraph *out, uint32_t *changed) {
+    (void)ctx;
+    rosie_scene_init(out, 1u, 1280, 720, "native-app", "Native App", 1000u);
+    RosieSceneNode n;
+    memset(&n, 0, sizeof(n));
+    n.role = ROSIE_ROLE_BUTTON;
+    n.source_mask = ROSIE_SRC_A11Y;
+    n.rect = (RosieCuRect){ 100, 100, 120, 36 };
+    n.state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED;
+    rosie_strlcpy(n.label, "Apply Native", sizeof(n.label));
+    rosie_scene_upsert_node(out, &n, 0.5f);
+    if (changed) *changed = 1u;
+    return true;
+}
+
+static bool m20_a11y_invoke(void *ctx, const char *label_hint, RosieCuRect rect_hint) {
+    (void)rect_hint;
+    M20AgentCtx *m = (M20AgentCtx *)ctx;
+    if (label_hint && strstr(label_hint, "Apply Native")) {
+        m->a11y_invoke_hits++;
+        return true;
+    }
+    return false;
+}
+
+static bool m20_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    (void)sys;
+    M20AgentCtx *m = (M20AgentCtx *)ctx;
+    if (sys && strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Call bridge tool\nClick Apply Native\nDone", cap);
+        return true;
+    }
+    if (strstr(usr, "AVAILABLE_BRIDGE_TOOLS")) m->tool_seen = true;
+    m->step++;
+    if (m->step == 1) {
+        rosie_strlcpy(out, "{\"thought\":\"call mcp\",\"action\":\"TOOL\",\"arg\":\"ping_release\",\"args\":{\"env\":\"prod\"}}", cap);
+    } else if (m->step == 2) {
+        rosie_strlcpy(out, "{\"thought\":\"click native\",\"action\":\"CLICK\",\"id\":1}", cap);
+    } else {
+        rosie_strlcpy(out, "{\"thought\":\"finish\",\"action\":\"DONE\",\"arg\":\"REL-M20-OK\"}", cap);
+    }
+    return true;
+}
+
+static bool m20_mock_tool_ready(void *ctx) { (void)ctx; return true; }
+static size_t m20_mock_tool_fmt(void *ctx, char *out, size_t cap) {
+    (void)ctx;
+    rosie_strlcpy(out, "  - ping_release: Check release tag (args: env)\n", cap);
+    return strlen(out);
+}
+static bool m20_mock_tool_call(void *ctx, const char *name, const char *args,
+                               char *out, size_t cap, int timeout_ms) {
+    (void)ctx; (void)timeout_ms;
+    if (rosie_str_ieq(name, "ping_release") && strstr(args, "prod")) {
+        rosie_strlcpy(out, "RELEASE=REL-M20-OK", cap);
+        return true;
+    }
+    return false;
+}
+
+static bool test_core_m20_universal_multi_bridge_pty_mcp_cdp_a11y(void) {
+    /* 1. Pure OSC 133 chunked parser (both BEL and ST terminators + exit codes) */
+    {
+        RosieOsc133Parser p;
+        rosie_osc133_init(&p);
+        const char *c1 = "\033]133;A\007$ \033]133;B\007ls\n\033]133;";
+        const char *c2 = "C\007file.c\n\033]133;D;0\033\\";
+        rosie_osc133_feed(&p, c1, strlen(c1));
+        rosie_osc133_feed(&p, c2, strlen(c2));
+        ASSERT_TRUE(p.saw_osc133);
+        ASSERT_EQ_INT((int)p.cmd_started_count, 1);
+        ASSERT_EQ_INT((int)p.cmd_finished_count, 1);
+        ASSERT_EQ_INT(p.last_exit_code, 0);
+        ASSERT_TRUE(p.ev_cmd_done_pending);
+
+        const char *c3 = "\033]133;C\007bad\n\033]133;D;42\007";
+        rosie_osc133_feed(&p, c3, strlen(c3));
+        ASSERT_EQ_INT(p.last_exit_code, 42);
+        ASSERT_EQ_INT((int)p.cmd_finished_count, 2);
+    }
+
+    /* 2. Pure MCP JSON-RPC 2.0 parsers & CDP URL discovery parser */
+    {
+        RosieMcpTool tools[4];
+        const char *tjson =
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":["
+            "{\"name\":\"lookup_release\",\"description\":\"Get latest release\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"env\":{\"type\":\"string\"},\"ring\":{\"type\":\"string\"}}}},"
+            "{\"name\":\"file_ticket\",\"description\":\"Open deploy ticket\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}"
+            "]}}";
+        ASSERT_EQ_INT((int)rosie_mcp_parse_tools_list_json(tjson, tools, 4u), 2);
+        ASSERT_STR_EQ(tools[0].name, "lookup_release");
+        ASSERT_TRUE(strstr(tools[0].args_hint, "env") != NULL && strstr(tools[0].args_hint, "ring") != NULL);
+        ASSERT_STR_EQ(tools[1].name, "file_ticket");
+
+        char cres[128] = "";
+        ASSERT_TRUE(rosie_mcp_parse_tool_result_json(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"REL-2026-X9\"}]}}",
+            cres, sizeof(cres)));
+        ASSERT_STR_EQ(cres, "REL-2026-X9");
+
+        char cdp_path[128] = "";
+        ASSERT_TRUE(rosie_cu_cdp_parse_ws_path(
+            "[{\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/page/ABC123\"}]",
+            cdp_path, sizeof(cdp_path)));
+        ASSERT_STR_EQ(cdp_path, "/devtools/page/ABC123");
+    }
+
+    /* 3. RosieBridgeRegistry + RosieAgent ROSIE_AG_TOOL + Actionable A11y Invoke */
+    {
+        RosieBridgeRegistry reg;
+        rosie_bridges_init(&reg);
+        RosieBridgeProvider prov;
+        memset(&prov, 0, sizeof(prov));
+        prov.name         = "mock-mcp";
+        prov.kind         = ROSIE_BR_KIND_MCP;
+        prov.caps         = ROSIE_BR_CAP_TOOLS | ROSIE_BR_CAP_BACKGROUND;
+        prov.priority     = 90;
+        prov.is_ready     = m20_mock_tool_ready;
+        prov.format_tools = m20_mock_tool_fmt;
+        prov.call_tool    = m20_mock_tool_call;
+        ASSERT_TRUE(rosie_bridges_register(&reg, &prov));
+        ASSERT_EQ_INT((int)rosie_bridges_ready_count(&reg, ROSIE_BR_KIND_MCP), 1);
+
+        M20AgentCtx actx;
+        memset(&actx, 0, sizeof(actx));
+        RosieAgentHost host;
+        memset(&host, 0, sizeof(host));
+        host.name          = "m20-bridge-agent";
+        host.capture_scene = m20_capture_scene;
+        host.decide_next   = m20_decide;
+        host.sleep_ms      = ma_sleep_zero;
+        host.bridges       = &reg;
+        host.a11y_invoke   = m20_a11y_invoke;
+
+        RosieAgent *ag = rosie_agent_new(&host, &actx);
+        ASSERT_TRUE(ag != NULL);
+        ASSERT_TRUE(rosie_agent_start(ag, "Check release via tool and apply", 8u));
+        for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+        ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
+        ASSERT_TRUE(actx.tool_seen);
+        ASSERT_EQ_INT(actx.a11y_invoke_hits, 1);
+        rosie_agent_free(ag);
+    }
+
+#ifndef _WIN32
+    /* 4. Live POSIX PTY + OSC 133 Background Session + Event Watcher */
+    {
+        RosiePtyManager pm;
+        rosie_pty_mgr_init(&pm);
+        RosieBridgeRegistry reg;
+        rosie_bridges_init(&reg);
+        ASSERT_TRUE(rosie_pty_mgr_attach(&reg, &pm, 70));
+
+        char tout[512] = "";
+        ASSERT_TRUE(rosie_bridges_call_tool(
+            &reg, "pty_run",
+            "{\"session\":\"build\",\"cmd\":\"printf '\\\\033[32mPTY_TOKEN=M20-PTY-77\\\\033[0m\\\\n'\"}",
+            tout, sizeof(tout), 3000));
+        ASSERT_TRUE(strstr(tout, "M20-PTY-77") != NULL);
+
+        RosieBridgeEvent ev;
+        ASSERT_TRUE(rosie_bridges_poll_event(&reg, &ev));
+        ASSERT_EQ_INT(ev.kind, ROSIE_BR_EV_PROCESS_EXIT);
+        ASSERT_EQ_INT(ev.exit_code, 0);
+
+        /* Interactive persistent PTY shell session (background send_line without focus theft) */
+        ASSERT_TRUE(rosie_bridges_call_tool(
+            &reg, "pty_send",
+            "{\"session\":\"sh1\",\"input\":\"echo PERSIST-OK-42\"}",
+            tout, sizeof(tout), 3000));
+        ASSERT_TRUE(strstr(tout, "PERSIST-OK-42") != NULL);
+        rosie_pty_mgr_shutdown(&pm);
+    }
+
+    /* 5. Live Real MCP Stdio Server E2E (spawns live JSON-RPC 2.0 server via mcp.json!) */
+    {
+        const char *srv_path = "/tmp/rosie_m20_mcp_test_srv.py";
+        const char *cfg_path = "/tmp/rosie_m20_mcp_test_cfg.json";
+        const char *py_srv =
+            "import sys, json\n"
+            "for line in sys.stdin:\n"
+            "  line = line.strip()\n"
+            "  if not line: continue\n"
+            "  msg = json.loads(line)\n"
+            "  mid = msg.get('id')\n"
+            "  m = msg.get('method', '')\n"
+            "  if m == 'initialize':\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'test','version':'1'}}}), flush=True)\n"
+            "  elif m == 'tools/list':\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'echo_code','description':'Return formatted code','inputSchema':{'type':'object','properties':{'code':{'type':'string'}}}}]}}), flush=True)\n"
+            "  elif m == 'tools/call':\n"
+            "    code = msg.get('params',{}).get('arguments',{}).get('code','NONE')\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'MCP_OK:' + str(code)}]}}), flush=True)\n";
+        ASSERT_TRUE(rosie_fs_write_atomic(srv_path, py_srv, strlen(py_srv)));
+        const char *cfg_json =
+            "{\"mcpServers\":{\"demo\":{\"command\":\"python3\",\"args\":[\"-u\",\"/tmp/rosie_m20_mcp_test_srv.py\"]}}}";
+        ASSERT_TRUE(rosie_fs_write_atomic(cfg_path, cfg_json, strlen(cfg_json)));
+
+        RosieMcpHub hub;
+        rosie_mcp_hub_init(&hub);
+        ASSERT_EQ_INT((int)rosie_mcp_hub_load_config(&hub, cfg_path, 3000), 1);
+
+        RosieBridgeRegistry reg;
+        rosie_bridges_init(&reg);
+        ASSERT_TRUE(rosie_mcp_hub_attach(&reg, &hub, 90));
+
+        char tcat[512] = "";
+        ASSERT_TRUE(rosie_bridges_format_tools(&reg, tcat, sizeof(tcat)) > 0u);
+        ASSERT_TRUE(strstr(tcat, "echo_code") != NULL);
+
+        char mres[256] = "";
+        ASSERT_TRUE(rosie_bridges_call_tool(&reg, "echo_code", "{\"code\":\"Z900\"}", mres, sizeof(mres), 3000));
+        ASSERT_STR_EQ(mres, "MCP_OK:Z900");
+
+        rosie_mcp_hub_shutdown(&hub);
+        remove(srv_path);
+        remove(cfg_path);
+    }
+
+    /* 6. Live Loopback CDP Bridge E2E (/json/list -> WS -> observe/click/type/navigate/back/read) */
+    {
+        M20CdpMock mock;
+        memset(&mock, 0, sizeof(mock));
+        mock.lfd = rosie_sock_listen("127.0.0.1", 0, &mock.port);
+        ASSERT_TRUE(mock.lfd != ROSIE_INVALID_SOCKET && mock.port > 0);
+        pthread_t th;
+        ASSERT_EQ_INT(pthread_create(&th, NULL, m20_cdp_server_thread, &mock), 0);
+
+        RosieCuCdp *cdp = rosie_cu_cdp_connect((uint16_t)mock.port, 2000);
+        ASSERT_TRUE(cdp != NULL && rosie_cu_cdp_connected(cdp));
+
+        RosieBridgeRegistry reg;
+        rosie_bridges_init(&reg);
+        ASSERT_TRUE(rosie_cu_cdp_attach(&reg, cdp, "electron-cdp", 60));
+
+        RosieSceneGraph sc;
+        rosie_scene_init(&sc, 1u, 1280, 720, "electron", "Electron", 1000u);
+        ASSERT_TRUE(rosie_bridges_observe(&reg, &sc, 1500));
+        ASSERT_STR_EQ(sc.url, "app://electron/home");
+        ASSERT_EQ_INT((int)sc.n_nodes, 2);
+
+        ASSERT_TRUE(rosie_bridges_act(&reg, ROSIE_BR_KIND_CDP, "type", 1u, "v6", NULL, false, NULL, 0u, 1500));
+        ASSERT_TRUE(rosie_bridges_act(&reg, ROSIE_BR_KIND_CDP, "click", 2u, "Promote", NULL, false, NULL, 0u, 1500));
+        ASSERT_TRUE(rosie_bridges_act(&reg, ROSIE_BR_KIND_CDP, "navigate", 0u, "app://electron/next", NULL, false, NULL, 0u, 1500));
+        ASSERT_TRUE(rosie_bridges_act(&reg, ROSIE_BR_KIND_CDP, "back", 0u, NULL, NULL, false, NULL, 0u, 1500));
+        char rtxt[128] = "";
+        ASSERT_TRUE(rosie_bridges_read(&reg, ROSIE_BR_KIND_CDP, rtxt, sizeof(rtxt), 1500));
+        ASSERT_STR_EQ(rtxt, "CDP_TEXT_OK");
+        ASSERT_TRUE(mock.clicked && mock.navigated && mock.backed && mock.input_val[0] != '\0');
+
+        rosie_cu_cdp_close(cdp);
+        mock.stop = true;
+        pthread_join(th, NULL);
+        rosie_sock_close(mock.lfd);
+    }
+#endif
+
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -5582,6 +5967,7 @@ int main(void) {
     run_case("m18: World Ledger, Anti-Cycle, Drift & Bridge v2",   test_core_m18_world_ledger_anticycle_drift_and_bridge_v2);
     run_case("m19: Task Queue, Split, Carryover, Controls & Resume", test_core_m19_hierarchical_task_queue_controls_and_resume);
     run_case("m19.5: Fluent NL Steer, Auto-Add/Replan, Chat & Voice", test_core_m19_5_fluent_nl_steer_chat_queue_and_voice);
+    run_case("m20: Multi-Bridge Registry, PTY+OSC133, MCP, CDP & A11y", test_core_m20_universal_multi_bridge_pty_mcp_cdp_a11y);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

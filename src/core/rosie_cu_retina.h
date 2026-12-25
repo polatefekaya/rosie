@@ -56,7 +56,11 @@ typedef struct {
 } RosieCuTileHash;
 
 /* Static size check ensuring exact match with Vulkan std430 SSBO stride. */
+#ifdef __cplusplus
+static_assert(sizeof(RosieCuTileHash) == 32, "RosieCuTileHash must be 32 bytes for Vulkan std430");
+#else
 _Static_assert(sizeof(RosieCuTileHash) == 32, "RosieCuTileHash must be 32 bytes for Vulkan std430");
+#endif
 
 typedef struct {
     uint64_t    frame_seq;

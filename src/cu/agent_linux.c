@@ -5,13 +5,17 @@
 #include "compositor/compositor.h"
 #include "core/rosie_base.h"
 #include "core/rosie_cu_bridge.h"
+#include "core/rosie_cu_bridges.h"
+#include "core/rosie_cu_cdp.h"
 #include "core/rosie_cu_contracts.h"
 #include "core/rosie_cu_ground.h"
+#include "core/rosie_cu_pty.h"
 #include "core/rosie_cu_retina.h"
 #include "core/rosie_cu_term.h"
 #include "core/rosie_cu_tiles.h"
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_tracker.h"
+#include "core/rosie_mcp.h"
 #include "core/rosie_os_services.h"
 #include "core/rosie_skills.h"
 #include "cu/vision_specialist.h"
@@ -89,8 +93,11 @@ struct RosieLinuxAgent {
     void                       *chat_cb_ud;
     RosieRemoteClient          *remote_cli;
 
-    /* Milestone 17: Universal Local Semantic UI Bridge + Universal Terminal Delta Engine */
+    /* Milestone 17+20: Universal Multi-Bridge Registry (Browser/IDE WS + PTY + MCP + Actionable A11y) */
     RosieCuBridge              *bridge;
+    RosieBridgeRegistry         bridges;
+    RosiePtyManager             pty_mgr;
+    RosieMcpHub                 mcp_hub;
     RosieCuTermTracker          term_trk;
     char                        term_last_app[96];
     guint                       specialist_idle_timer;
@@ -856,6 +863,18 @@ static bool lx_bridge_back(void *ctx) {
 static bool lx_bridge_wait_text(void *ctx, const char *needle, int timeout_ms) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     return la && la->bridge && rosie_cu_bridge_wait_text(la->bridge, needle, timeout_ms);
+}
+
+static bool lx_a11y_invoke(void *ctx, const char *label_hint, RosieCuRect rect_hint) {
+    (void)ctx;
+    const RosieCuA11yBackend *a11y = rosie_cu_a11y_backend();
+    return a11y && a11y->invoke_action && a11y->invoke_action(label_hint, rect_hint);
+}
+
+static bool lx_a11y_set_text(void *ctx, const char *label_hint, RosieCuRect rect_hint, const char *text) {
+    (void)ctx;
+    const RosieCuA11yBackend *a11y = rosie_cu_a11y_backend();
+    return a11y && a11y->set_text && a11y->set_text(label_hint, rect_hint, text);
 }
 
 /* Stuck-Only Tiered Planner Escalation (model-agnostic OpenAI-compatible endpoint).
@@ -1657,14 +1676,30 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     vox_paths_init(&la->paths);
     la->ui_cb = on_ui_snap;
     la->ui_userdata = userdata;
+    rosie_bridges_init(&la->bridges);
+    rosie_pty_mgr_init(&la->pty_mgr);
+    rosie_mcp_hub_init(&la->mcp_hub);
     if (la->cfg.agent_bridge_enabled) {
         uint16_t bport = (la->cfg.agent_bridge_port > 0 && la->cfg.agent_bridge_port <= 65535)
                          ? (uint16_t)la->cfg.agent_bridge_port : ROSIE_CU_BRIDGE_DEFAULT_PORT;
         la->bridge = rosie_cu_bridge_start(bport);
         if (la->bridge) {
+            (void)rosie_bridges_attach_ws_bridge(&la->bridges, la->bridge, "ws-bridge", ROSIE_BR_KIND_BROWSER, 50);
             fprintf(stderr, "rosie-agent: Universal Semantic UI Bridge listening on ws://127.0.0.1:%u\n",
                     (unsigned)rosie_cu_bridge_port(la->bridge));
         }
+    }
+    (void)rosie_pty_mgr_attach(&la->bridges, &la->pty_mgr, 70);
+    {
+        const char *home_mcp = g_get_home_dir();
+        if (home_mcp && *home_mcp) {
+            g_autofree char *mcp_cfg = g_build_filename(home_mcp, ".config", "rosie", "mcp.json", NULL);
+            uint32_t loaded_mcp = rosie_mcp_hub_load_config(&la->mcp_hub, mcp_cfg, 2500);
+            if (loaded_mcp > 0u) {
+                fprintf(stderr, "rosie-agent: loaded %u MCP server(s) from %s\n", loaded_mcp, mcp_cfg);
+            }
+        }
+        (void)rosie_mcp_hub_attach(&la->bridges, &la->mcp_hub, 90);
     }
     la->specialist = rosie_vision_specialist_new();
     if (la->specialist && la->cfg.agent_vision_model) {
@@ -1725,6 +1760,9 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .bridge_back       = lx_bridge_back,
         .bridge_wait_text  = lx_bridge_wait_text,
         .decide_escalate   = lx_decide_escalate,
+        .bridges           = &la->bridges,
+        .a11y_invoke       = lx_a11y_invoke,
+        .a11y_set_text     = lx_a11y_set_text,
     };
     la->agent = rosie_agent_new(&host, la);
     if (!la->agent) {
@@ -1749,6 +1787,8 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
         rosie_cu_bridge_stop(la->bridge);
         la->bridge = NULL;
     }
+    rosie_mcp_hub_shutdown(&la->mcp_hub);
+    rosie_pty_mgr_shutdown(&la->pty_mgr);
     if (la->tiles_inited) {
         rosie_cu_tiles_free(&la->tiles);
         la->tiles_inited = false;
