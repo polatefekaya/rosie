@@ -194,6 +194,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_bridges.c \
              src/core/rosie_cu_pty.c \
              src/core/rosie_cu_cdp.c \
+             src/core/rosie_cu_bidi.c \
              src/core/rosie_mcp.c \
              src/core/rosie_cu_term.c \
              src/core/rosie_cu_contracts.c \
@@ -556,8 +557,9 @@ fuzz:
 test-eval-audit:
 	python3 tests/test_eval_audit.py
 
-# Real-World Open-Source E2E Benchmark (Real Headless Chromium 159 + Real HTTP/SQLite + Real PTY + Real MCP + Real Gemma 4 E4B)
-bench-realworld:
+# Real-World Open-Source E2E Benchmark (Real Headless Firefox 162 BiDi + Chromium 159 CDP + SQLite + PTY + MCP + Gemma 4 E4B)
+.PHONY: bench-realworld-firefox bench-realworld-chromium
+build/rosie-bench-realworld: tests/cu_realworld_e2e.c $(CORE_SRCS) src/core/rosie_gemma_ctx.c
 	@mkdir -p build
 	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
 	      -Isrc $(NET_CFLAGS) -DROSIE_HAS_MTMD=1 \
@@ -567,7 +569,35 @@ bench-realworld:
 	      tests/cu_realworld_e2e.c $(CORE_SRCS) src/core/rosie_gemma_ctx.c \
 	      src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c \
 	      -o build/rosie-bench-realworld $(NET_LIBS) -lllama -lggml -lggml-base -lmtmd -lm -lpthread
-	./build/rosie-bench-realworld
+
+bench-realworld-firefox: build/rosie-bench-realworld
+	./build/rosie-bench-realworld --browser firefox
+
+bench-realworld-chromium: build/rosie-bench-realworld
+	./build/rosie-bench-realworld --browser chromium
+
+bench-realworld: build/rosie-bench-realworld
+	./build/rosie-bench-realworld --browser firefox
+	./build/rosie-bench-realworld --browser chromium
+
+# Production C17 Visual Grounding CLI (ZERO Python grounding fork — invokes exact production
+# `src/cu/vision_specialist.c` + `src/core/rosie_cu_ground.c` + `src/cu/ocr_onnx.c` directly!)
+.PHONY: bench-ai-labs-full
+build/rosie-cu-ground-prod: tests/cu_ground_prod_cli.c src/cu/vision_specialist.c src/cu/ocr_onnx.c $(CORE_SRCS) src/core/rosie_gemma_ctx.c
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc $(NET_CFLAGS) -DROSIE_HAS_MTMD=1 -DROSIE_HAS_ONNX=1 -isystem /usr/include/onnxruntime \
+	      $(patsubst -I%,-isystem %,$(shell pkg-config --cflags glib-2.0 gio-2.0 json-glib-1.0)) \
+	      -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+	      -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+	      -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\" \
+	      tests/cu_ground_prod_cli.c src/cu/vision_specialist.c src/cu/ocr_onnx.c $(CORE_SRCS) src/core/rosie_gemma_ctx.c \
+	      src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c \
+	      -o build/rosie-cu-ground-prod $(NET_LIBS) $(shell pkg-config --libs glib-2.0 gio-2.0 json-glib-1.0) \
+	      -lonnxruntime -lllama -lggml -lggml-base -lmtmd -lm -lpthread
+
+bench-ai-labs-full: build/rosie-cu-vision-cli build/rosie-cu-ground-prod
+	python3 scripts/bench_prod_harness.py --suite all --mode specialist --limit 0
 
 # Cross-compile verification of Windows C17 core tests + Win32 GPU platform shell from Linux (requires mingw-w64)
 MINGW_CC  := x86_64-w64-mingw32-gcc

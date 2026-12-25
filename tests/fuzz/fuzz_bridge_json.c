@@ -1,5 +1,6 @@
 /* Clang libFuzzer + ASan/UBSan harness for untrusted Bridge / CDP / MCP JSON parsers. */
 #define _POSIX_C_SOURCE 200809L
+#include "core/rosie_cu_bidi.h"
 #include "core/rosie_cu_bridge.h"
 #include "core/rosie_cu_cdp.h"
 #include "core/rosie_mcp.h"
@@ -25,9 +26,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         free(scene);
     }
 
-    /* 2. Chromium /json/list ws path parser */
+    /* 2. Chromium /json/list ws path parser & Firefox W3C BiDi parsers */
     char ws_path[256] = "";
     (void)rosie_cu_cdp_parse_ws_path(s, ws_path, sizeof(ws_path));
+    char ctx_id[128] = "";
+    (void)rosie_cu_bidi_parse_context_id(s, ctx_id, sizeof(ctx_id));
+    char bidi_val[1024] = "";
+    (void)rosie_cu_bidi_extract_eval_value(s, bidi_val, sizeof(bidi_val));
 
     /* 3. MCP tools/list & tools/call JSON-RPC parsers */
     RosieMcpTool tools[ROSIE_MCP_MAX_TOOLS];

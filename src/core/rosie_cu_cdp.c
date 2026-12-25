@@ -291,9 +291,8 @@ bool rosie_cu_cdp_eval(RosieCuCdp *cdp, const char *js_expr,
     return ok;
 }
 
-bool rosie_cu_cdp_observe(RosieCuCdp *cdp, RosieSceneGraph *scene_io, int timeout_ms) {
-    if (!cdp || !scene_io) return false;
-    static const char *const k_obs_js =
+const char *rosie_cu_dom_observe_js(void) {
+    return
         "JSON.stringify((()=>{const els=[];let id=1;window.__rosieMap=new Map();"
         "const getLbl=(el)=>{const a=el.getAttribute('aria-label')||el.placeholder||'';"
         "if(a.trim())return a.trim();if(el.id){const lb=document.querySelector('label[for=\"'+CSS.escape(el.id)+'\"]');"
@@ -325,21 +324,29 @@ bool rosie_cu_cdp_observe(RosieCuCdp *cdp, RosieSceneGraph *scene_io, int timeou
         "const aety=ae?(ae.getAttribute('type')||'text').toLowerCase():'';"
         "const actEd=!!(ae&&(aet==='textarea'||ae.isContentEditable||(aet==='input'&&!['button','submit','reset','checkbox','radio','hidden'].includes(aety))));"
         "return {ok:true,url:location.href,title:document.title,width:innerWidth,height:innerHeight,active_editable:actEd,elements:els};})())";
-
-    char *val = (char *)calloc(1u, 32768u);
-    bool ok = val && rosie_cu_cdp_eval(cdp, k_obs_js, val, 32768u, timeout_ms) &&
-              rosie_cu_bridge_parse_observe_json(val, scene_io);
-    free(val);
-    return ok;
 }
 
-bool rosie_cu_cdp_click(RosieCuCdp *cdp, uint32_t elem_id, const char *label_hint, int timeout_ms) {
+const char *rosie_cu_dom_read_js(void) {
+    return
+        "(()=>{const full=(document.body&&document.body.innerText||'').trim();"
+        "const maxY=Math.max(0,(document.documentElement.scrollHeight||0)-innerHeight);"
+        "if(maxY<=40&&full.length<=2400)return full;"
+        "const vis=[];const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n;"
+        "while((n=w.nextNode())){const t=(n.nodeValue||'').trim();if(!t)continue;"
+        "const p=n.parentElement;if(!p)continue;const cs=getComputedStyle(p);"
+        "if(cs.display==='none'||cs.visibility==='hidden')continue;"
+        "const r=p.getBoundingClientRect();"
+        "if(r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight)vis.push(t);}"
+        "const vt=vis.join(' ').replace(/\\s+/g,' ').trim();"
+        "const hdr='[scroll '+Math.round(scrollY)+'/'+Math.round(maxY)+'px] ';"
+        "return (hdr+(vt||full)).slice(0,3500);})()";
+}
+
+void rosie_cu_dom_build_click_js(RosieStr *out, uint32_t elem_id, const char *label_hint) {
     RosieStr hint_esc;
     rosie_str_init(&hint_esc, 64u);
     if (label_hint && *label_hint) rosie_json_append_escaped(&hint_esc, label_hint);
-    RosieStr js;
-    rosie_str_init(&js, hint_esc.len + 360u);
-    rosie_str_append_fmt(&js,
+    rosie_str_append_fmt(out,
         "(()=>{let el=window.__rosieMap&&window.__rosieMap.get(%u);"
         "const h=\"%s\".toLowerCase();"
         "if(!el&&h){for(const [,v] of (window.__rosieMap||[]))"
@@ -347,22 +354,14 @@ bool rosie_cu_cdp_click(RosieCuCdp *cdp, uint32_t elem_id, const char *label_hin
         "if(!el||!el.isConnected)return 'false';"
         "el.scrollIntoView({block:'center',inline:'nearest'});el.focus();el.click();return 'true';})()",
         elem_id, hint_esc.data ? hint_esc.data : "");
-    char res[32] = "";
-    bool ok = rosie_cu_cdp_eval(cdp, js.data, res, sizeof(res), timeout_ms) && strcmp(res, "true") == 0;
-    rosie_str_clear(&js);
     rosie_str_clear(&hint_esc);
-    return ok;
 }
 
-bool rosie_cu_cdp_type(RosieCuCdp *cdp, uint32_t elem_id, const char *text, bool submit, int timeout_ms) {
-    if (!text) return false;
+void rosie_cu_dom_build_type_js(RosieStr *out, uint32_t elem_id, const char *text, bool submit) {
     RosieStr esc;
-    rosie_str_init(&esc, strlen(text) + 16u);
-    rosie_json_append_escaped(&esc, text);
-
-    RosieStr js;
-    rosie_str_init(&js, esc.len * 3u + 640u);
-    rosie_str_append_fmt(&js,
+    rosie_str_init(&esc, (text ? strlen(text) : 0u) + 16u);
+    if (text) rosie_json_append_escaped(&esc, text);
+    rosie_str_append_fmt(out,
         "(()=>{let el=(%u>0&&window.__rosieMap)?window.__rosieMap.get(%u):document.activeElement;"
         "if(!el||!el.isConnected)return 'false';el.focus();"
         "if('value' in el){const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;"
@@ -376,10 +375,36 @@ bool rosie_cu_cdp_type(RosieCuCdp *cdp, uint32_t elem_id, const char *text, bool
         submit ? "el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true}));"
                  "el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,bubbles:true}));"
                  "if(el.form)el.form.requestSubmit();" : "");
+    rosie_str_clear(&esc);
+}
+
+bool rosie_cu_cdp_observe(RosieCuCdp *cdp, RosieSceneGraph *scene_io, int timeout_ms) {
+    if (!cdp || !scene_io) return false;
+    char *val = (char *)calloc(1u, 32768u);
+    bool ok = val && rosie_cu_cdp_eval(cdp, rosie_cu_dom_observe_js(), val, 32768u, timeout_ms) &&
+              rosie_cu_bridge_parse_observe_json(val, scene_io);
+    free(val);
+    return ok;
+}
+
+bool rosie_cu_cdp_click(RosieCuCdp *cdp, uint32_t elem_id, const char *label_hint, int timeout_ms) {
+    RosieStr js;
+    rosie_str_init(&js, 400u);
+    rosie_cu_dom_build_click_js(&js, elem_id, label_hint);
     char res[32] = "";
     bool ok = rosie_cu_cdp_eval(cdp, js.data, res, sizeof(res), timeout_ms) && strcmp(res, "true") == 0;
     rosie_str_clear(&js);
-    rosie_str_clear(&esc);
+    return ok;
+}
+
+bool rosie_cu_cdp_type(RosieCuCdp *cdp, uint32_t elem_id, const char *text, bool submit, int timeout_ms) {
+    if (!text) return false;
+    RosieStr js;
+    rosie_str_init(&js, strlen(text) * 3u + 680u);
+    rosie_cu_dom_build_type_js(&js, elem_id, text, submit);
+    char res[32] = "";
+    bool ok = rosie_cu_cdp_eval(cdp, js.data, res, sizeof(res), timeout_ms) && strcmp(res, "true") == 0;
+    rosie_str_clear(&js);
     return ok;
 }
 
@@ -420,20 +445,7 @@ bool rosie_cu_cdp_back(RosieCuCdp *cdp, int timeout_ms) {
 }
 
 bool rosie_cu_cdp_read_text(RosieCuCdp *cdp, char *out, size_t out_cap, int timeout_ms) {
-    static const char *const k_read_js =
-        "(()=>{const full=(document.body&&document.body.innerText||'').trim();"
-        "const maxY=Math.max(0,(document.documentElement.scrollHeight||0)-innerHeight);"
-        "if(maxY<=40&&full.length<=2400)return full;"
-        "const vis=[];const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n;"
-        "while((n=w.nextNode())){const t=(n.nodeValue||'').trim();if(!t)continue;"
-        "const p=n.parentElement;if(!p)continue;const cs=getComputedStyle(p);"
-        "if(cs.display==='none'||cs.visibility==='hidden')continue;"
-        "const r=p.getBoundingClientRect();"
-        "if(r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight)vis.push(t);}"
-        "const vt=vis.join(' ').replace(/\\s+/g,' ').trim();"
-        "const hdr='[scroll '+Math.round(scrollY)+'/'+Math.round(maxY)+'px] ';"
-        "return (hdr+(vt||full)).slice(0,3500);})()";
-    return rosie_cu_cdp_eval(cdp, k_read_js, out, out_cap, timeout_ms) && out[0] != '\0';
+    return rosie_cu_cdp_eval(cdp, rosie_cu_dom_read_js(), out, out_cap, timeout_ms) && out[0] != '\0';
 }
 
 /* ---------- RosieBridgeRegistry Provider Adapter ---------- */

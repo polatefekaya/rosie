@@ -13,6 +13,7 @@
 #ifndef ROSIE_CORE_CU_CDP_H
 #define ROSIE_CORE_CU_CDP_H
 
+#include "core/rosie_base.h"
 #include "core/rosie_cu_bridges.h"
 #include "core/rosie_cu_scene.h"
 
@@ -49,6 +50,12 @@ bool rosie_cu_cdp_parse_ws_path(const char *json_list, char *path_out, size_t pa
 
 /* Register `RosieCuCdp` into `RosieBridgeRegistry` as a `ROSIE_BR_KIND_CDP` provider. */
 bool rosie_cu_cdp_attach(RosieBridgeRegistry *reg, RosieCuCdp *cdp, const char *name, int priority);
+
+/* Shared DRY DOM JS helpers reused identically by both Chromium CDP and Firefox WebDriver BiDi. */
+const char *rosie_cu_dom_observe_js(void);
+const char *rosie_cu_dom_read_js(void);
+void        rosie_cu_dom_build_click_js(RosieStr *out, uint32_t elem_id, const char *label_hint);
+void        rosie_cu_dom_build_type_js(RosieStr *out, uint32_t elem_id, const char *text, bool submit);
 
 #ifdef __cplusplus
 }

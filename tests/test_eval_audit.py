@@ -89,6 +89,17 @@ class TestEvaluatorAudit(unittest.TestCase):
             self.assertAlmostEqual(ux, px, delta=4.0)
             self.assertAlmostEqual(uy, py, delta=4.0)
 
+    def test_osworld_g_polygon_raycast_exact(self):
+        """OSWorld-G includes 40 polygon targets; ray-casting must match exact interior vs exterior."""
+        import scripts.bench_prod_harness as prod
+        # Diamond polygon centered at (100, 100) with radius 20
+        diamond = [100, 80, 120, 100, 100, 120, 80, 100]
+        self.assertTrue(prod.point_in_polygon(100, 100, diamond))
+        self.assertTrue(prod.point_in_polygon(108, 100, diamond))
+        # Corners of bounding box (81, 81) are OUTSIDE the diamond!
+        self.assertFalse(prod.point_in_polygon(81, 81, diamond))
+        self.assertFalse(prod.point_in_polygon(119, 119, diamond))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
