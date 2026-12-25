@@ -1,5 +1,6 @@
 /* Pure C17 minimalist, leak-free TOML configuration reader for Rosie (zero GLib). */
 #include "rosie_config.h"
+#include "rosie_hw.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -402,6 +403,25 @@ static void parse_string_array(const char *val, RosieVec *dest, size_t max_items
     }
 }
 
+static int parse_gpu_layers_val(const char *val) {
+    if (!val || !*val) return ROSIE_GPU_LAYERS_AUTO;
+    char *s = unquote_string(val);
+    int res = ROSIE_GPU_LAYERS_AUTO;
+    if (s) {
+        if (rosie_str_ieq(s, "auto"))      res = ROSIE_GPU_LAYERS_AUTO;
+        else if (rosie_str_ieq(s, "all"))  res = ROSIE_GPU_LAYERS_ALL;
+        else if (rosie_str_ieq(s, "cpu"))  res = 0;
+        else {
+            int n = (int)strtol(s, NULL, 10);
+            if (n == ROSIE_GPU_LAYERS_AUTO)     res = ROSIE_GPU_LAYERS_AUTO;
+            else if (n == ROSIE_GPU_LAYERS_ALL) res = ROSIE_GPU_LAYERS_ALL;
+            else                                res = ROSIE_CLAMP(n, 0, 999);
+        }
+        free(s);
+    }
+    return res;
+}
+
 static void apply_kv(RosieConfig *cfg, const char *section, const char *key, const char *val) {
     if (rosie_str_eq(section, "") || rosie_str_eq(section, "hud")) {
         if (rosie_str_eq(key, "position")) {
@@ -464,7 +484,11 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
         } else if (rosie_str_eq(key, "n_ctx")) {
             cfg->llm_n_ctx = ROSIE_CLAMP((int)strtol(val, NULL, 10), 512, 32768);
         } else if (rosie_str_eq(key, "gpu_layers")) {
-            cfg->llm_gpu_layers = ROSIE_CLAMP((int)strtol(val, NULL, 10), 0, 999);
+            cfg->llm_gpu_layers = parse_gpu_layers_val(val);
+        } else if (rosie_str_eq(key, "ram_offload")) {
+            cfg->llm_ram_offload = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vram_reserve_mb")) {
+            cfg->llm_vram_reserve_mb = ROSIE_CLAMP((int)strtol(val, NULL, 10), 256, 8192);
         } else if (rosie_str_eq(key, "threads")) {
             cfg->llm_threads = ROSIE_CLAMP((int)strtol(val, NULL, 10), 0, 32);
         } else if (rosie_str_eq(key, "idle_unload_secs")) {
@@ -831,6 +855,8 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             } else {
                 free(s);
             }
+        } else if (rosie_str_eq(key, "vision_gpu_layers")) {
+            cfg->agent_vision_gpu_layers = parse_gpu_layers_val(val);
         } else if (rosie_str_eq(key, "vision_max_side")) {
             int ms = (int)strtol(val, NULL, 10);
             cfg->agent_vision_max_side = (ms <= 0) ? 0 : ROSIE_CLAMP(ms, 640, 4096);
@@ -1011,7 +1037,9 @@ void rosie_config_load(
         .llm_mmproj_path        = NULL,
         .llm_timeout_ms         = 15000,
         .llm_n_ctx              = 4096,
-        .llm_gpu_layers              = 99,
+        .llm_gpu_layers              = ROSIE_GPU_LAYERS_AUTO,
+        .llm_ram_offload             = true,
+        .llm_vram_reserve_mb         = 1024,
         .llm_threads                 = 0,
 #ifdef _WIN32
         .llm_idle_unload_secs        = 300,
@@ -1101,6 +1129,7 @@ void rosie_config_load(
         .agent_ocr_enabled           = true,
         .agent_vision_specialist     = true,
         .agent_vision_model          = rosie_strdup("auto"),
+        .agent_vision_gpu_layers     = ROSIE_GPU_LAYERS_AUTO,
         .agent_vision_max_side       = 2560,
         .agent_vision_max_tokens     = 0,
         .agent_vision_entropy_gate   = true,

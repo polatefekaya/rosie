@@ -68,6 +68,15 @@ int main(int argc, char **argv) {
             cfg.llm_n_ctx = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--vision-max-tokens") == 0) {
             cfg.agent_vision_max_tokens = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--gpu-layers") == 0) {
+            const char *gv = argv[++i];
+            if (rosie_str_ieq(gv, "auto"))      cfg.llm_gpu_layers = -2;
+            else if (rosie_str_ieq(gv, "all"))  cfg.llm_gpu_layers = -1;
+            else                                cfg.llm_gpu_layers = atoi(gv);
+        } else if (strcmp(argv[i], "--ram-offload") == 0) {
+            cfg.llm_ram_offload = (atoi(argv[++i]) != 0);
+        } else if (strcmp(argv[i], "--vram-reserve-mb") == 0) {
+            cfg.llm_vram_reserve_mb = atoi(argv[++i]);
         }
     }
 

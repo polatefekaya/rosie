@@ -103,26 +103,6 @@ static bool cli_gemma_route_geometry(void *ctx, const char *sys_prompt, const ch
     return plan_json_out[0] != '\0';
 }
 
-static bool cli_gemma_expand_prior_img(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
-                                       const char *instruction, char *hint_out, size_t hint_cap) {
-    const RosieConfig *cfg = (const RosieConfig *)ctx;
-    if (!cfg || !rgb || w <= 0 || h <= 0 || !instruction || !hint_out || hint_cap < 8u) return false;
-    static const char *const k_sys_cue =
-        "You are a UI visual assistant. Given a screenshot and a user request, name the exact visible "
-        "text label, icon glyph, or visual feature of the target control on screen. "
-        "Reply ONLY with a concise phrase (max 8 words), plain text, NO coordinates and NO JSON.";
-    char usr[512];
-    snprintf(usr, sizeof(usr), "What visible UI label or icon on this screenshot matches: %s", instruction);
-    RosieScreenImage img = { .rgb = (uint8_t *)(uintptr_t)rgb, .width = w, .height = h };
-    RosieConfig c = *cfg;
-    c.llm_disable_thinking = true;
-    char *resp = rosie_gemma_generate_vision(&c, k_sys_cue, usr, &img, 0.0f, 28, NULL, NULL);
-    if (!resp) return false;
-    rosie_strlcpy(hint_out, resp, hint_cap);
-    free(resp);
-    return hint_out[0] != '\0';
-}
-
 int main(int argc, char **argv) {
     const char *mode_arg = "specialist"; /* "specialist" | "gemma4" | "hybrid" */
     const char *model_spec = "auto";
@@ -193,8 +173,9 @@ int main(int argc, char **argv) {
                 rosie_vision_specialist_set_text_anchors(vs, cli_find_text_anchors, &ocr_ctx);
             }
             if (use_gemma) {
+                /* Gemma 4 E4B handles pure-text geometric routing (CONTAINER/RANGE/INTERSECT);
+                 * the high-res F16-ViT vision specialist keeps its own sharp visual prior cues! */
                 rosie_vision_specialist_set_geom_router(vs, cli_gemma_route_geometry, &cfg);
-                rosie_vision_specialist_set_prior_img_expander(vs, cli_gemma_expand_prior_img, &cfg);
             }
             rosie_vision_specialist_select(vs, model_spec);
         }
@@ -260,9 +241,8 @@ int main(int argc, char **argv) {
                     RosieCuRect full = { 0, 0, W, H };
                     (void)ocr_be->extract_roi(ocr, rgb, W, H, W * 3, full, sc);
                 }
-                uint32_t ranked[4];
-                size_t n_match = rosie_cu_ground_rank_scene(sc, instruction, ranked, 4u);
-                if (n_match > 0u || !use_spec) {
+                bool try_ocr_fast = !use_spec || rosie_cu_ground_should_try_ocr_fastpath(sc, instruction);
+                if (try_ocr_fast) {
                     RosieGroundResult gr = rosie_cu_ground_run(
                         &gemma_be, &cfg, rgb, W, H, sc, instruction
                     );

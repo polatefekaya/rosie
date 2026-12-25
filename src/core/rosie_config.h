@@ -128,8 +128,10 @@ typedef struct {
     char               *llm_gguf_path;        /* optional explicit .gguf path for LLM_BACKEND=llamacpp */
     char               *llm_mmproj_path;      /* optional explicit audio mmproj path for Gemma 4 audio */
     int                 llm_timeout_ms;
-    int                 llm_n_ctx;            /* context window for built-in llama.cpp (default 1536) */
-    int                 llm_gpu_layers;       /* GPU layers for built-in llama.cpp (default 99 = all) */
+    int                 llm_n_ctx;            /* context window for built-in llama.cpp (default 4096) */
+    int                 llm_gpu_layers;       /* -2="auto" VRAM-aware RAM overflow, -1="all", 0=CPU, 1..999=exact */
+    bool                llm_ram_offload;      /* auto overflow excess layers to RAM instead of OOM (default true) */
+    int                 llm_vram_reserve_mb;  /* VRAM safety reserve in MiB kept free for OS/Vulkan (default 1024) */
     int                 llm_threads;          /* CPU threads for built-in llama.cpp (0 = auto) */
     int                 llm_idle_unload_secs; /* 0 = stay resident; >0 = auto-free VRAM after N idle secs */
     bool                llm_use_gpu;          /* default true (Vulkan/CUDA/Metal) */
@@ -249,6 +251,7 @@ typedef struct {
     bool                    agent_ocr_enabled;       /* local ONNX OCR text grounding (0 MB VRAM, default true) */
     bool                    agent_vision_specialist; /* legacy alias -> vision_model != "off" */
     char                   *agent_vision_model;      /* "auto" | "off" | <any local VLM GGUF filename/path> */
+    int                     agent_vision_gpu_layers; /* -2="auto" VRAM->RAM overflow, -1="all", 0=CPU, 1..999 */
     int                     agent_vision_max_side;   /* Stage-1 global scout max side px (0=auto 2560, default 2560) */
     int                     agent_vision_max_tokens; /* 0=auto architecture-aware (3072 dynamic / 1120 gemma4) */
     bool                    agent_vision_entropy_gate; /* white-box logit entropy gating (default true) */

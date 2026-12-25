@@ -6,6 +6,7 @@
 
 #include "core/rosie_base.h"
 #include "core/rosie_cu_ground.h"
+#include "core/rosie_hw.h"
 
 #include <fcntl.h>
 #include <glib.h>
@@ -28,6 +29,9 @@ struct RosieVisionSpecialist {
     bool            yx_box_order; /* true for Gemma/Gemini [y1,x1,y2,x2]; false for Qwen/Venus/Owl [x1,y1,x2,y2] */
 
     /* Config-driven optional grounding capabilities (populated from [agent] in config.toml) */
+    int             vision_gpu_layers;
+    int             vram_reserve_mb;
+    bool            ram_offload;
     int             vision_max_side;
     int             vision_max_tokens;
     bool            enable_entropy_gate;
@@ -259,13 +263,19 @@ static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
         }
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
-        char vmax_str[32] = "";
+        char vmax_str[32] = "", gl_str[32] = "", res_str[32] = "", ro_str[8] = "";
+        snprintf(gl_str, sizeof(gl_str), "%d", vs->vision_gpu_layers);
+        snprintf(res_str, sizeof(res_str), "%d", vs->vram_reserve_mb > 0 ? vs->vram_reserve_mb : 1024);
+        snprintf(ro_str, sizeof(ro_str), "%d", vs->ram_offload ? 1 : 0);
         if (vs->vision_max_tokens > 0) {
             snprintf(vmax_str, sizeof(vmax_str), "%d", vs->vision_max_tokens);
             execl(vs->cli_path, vs->cli_path,
                   "--model", vs->model_path,
                   "--mmproj", vs->mmproj_path,
                   "--ctx", "6144",
+                  "--gpu-layers", gl_str,
+                  "--ram-offload", ro_str,
+                  "--vram-reserve-mb", res_str,
                   "--vision-max-tokens", vmax_str,
                   (char *)NULL);
         } else {
@@ -273,6 +283,9 @@ static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
                   "--model", vs->model_path,
                   "--mmproj", vs->mmproj_path,
                   "--ctx", "6144",
+                  "--gpu-layers", gl_str,
+                  "--ram-offload", ro_str,
+                  "--vram-reserve-mb", res_str,
                   (char *)NULL);
         }
         _exit(127);
@@ -592,6 +605,9 @@ RosieVisionSpecialist *rosie_vision_specialist_new(void) {
     RosieVisionSpecialist *vs = (RosieVisionSpecialist *)calloc(1u, sizeof(*vs));
     if (!vs) return NULL;
     vs->pid                 = -1;
+    vs->vision_gpu_layers   = ROSIE_GPU_LAYERS_AUTO;
+    vs->vram_reserve_mb     = 1024;
+    vs->ram_offload         = true;
     vs->vision_max_side     = 2560;
     vs->vision_max_tokens   = 0;
     vs->enable_entropy_gate = true;
@@ -616,7 +632,13 @@ RosieVisionSpecialist *rosie_vision_specialist_new(void) {
 void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieConfig *cfg) {
     if (!vs || !cfg) return;
     pthread_mutex_lock(&vs->mu);
-    bool tok_changed = (vs->vision_max_tokens != cfg->agent_vision_max_tokens);
+    bool worker_restart = (vs->vision_max_tokens != cfg->agent_vision_max_tokens ||
+                           vs->vision_gpu_layers != cfg->agent_vision_gpu_layers ||
+                           vs->vram_reserve_mb   != cfg->llm_vram_reserve_mb ||
+                           vs->ram_offload       != cfg->llm_ram_offload);
+    vs->vision_gpu_layers   = cfg->agent_vision_gpu_layers;
+    vs->vram_reserve_mb     = (cfg->llm_vram_reserve_mb >= 256) ? cfg->llm_vram_reserve_mb : 1024;
+    vs->ram_offload         = cfg->llm_ram_offload;
     vs->vision_max_side     = (cfg->agent_vision_max_side > 0) ? cfg->agent_vision_max_side : 2560;
     vs->vision_max_tokens   = cfg->agent_vision_max_tokens;
     vs->enable_entropy_gate = cfg->agent_vision_entropy_gate;
@@ -630,7 +652,7 @@ void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieCon
     vs->enable_beam_search  = cfg->agent_vision_beam_search;
     vs->enable_backtrack    = cfg->agent_vision_backtrack;
     vs->enable_prior_expand = cfg->agent_vision_prior_expand;
-    if (tok_changed) stop_worker_locked(vs);
+    if (worker_restart) stop_worker_locked(vs);
     pthread_mutex_unlock(&vs->mu);
 }
 

@@ -245,6 +245,142 @@ const char *rosie_hw_tier_name(RosieHwTier tier) {
     return rosie_hw_tier_spec(tier).tier_name;
 }
 
+RosieVramPlan rosie_hw_plan_vram_offload(const RosieVramPlanInput *in) {
+    RosieVramPlan out;
+    memset(&out, 0, sizeof(out));
+    if (!in) return out;
+
+    uint64_t model_mb  = (in->model_file_bytes + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL);
+    uint64_t mmproj_mb = (in->mmproj_file_bytes + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL);
+
+    /* Estimate transformer layer count from GGUF size when caller doesn't know exact architecture count */
+    int total_l = (int)in->total_layers;
+    if (total_l <= 0) {
+        if (model_mb <= 3200ULL)       total_l = 28;
+        else if (model_mb <= 6500ULL)  total_l = 36;
+        else if (model_mb <= 12500ULL) total_l = 44;
+        else if (model_mb <= 23000ULL) total_l = 48; /* 15B-16B dense / 30B-A3B MoE */
+        else                           total_l = 64; /* 32B+ dense */
+    }
+    out.total_layers = total_l;
+
+    uint32_t n_ctx = (in->n_ctx >= 512u) ? in->n_ctx : 4096u;
+    /* Conservative F16 KV + compute scratch estimate (NEVER assumes KV quantization!) */
+    uint64_t kv_scratch_mb = 384ULL + ((uint64_t)n_ctx * 96ULL) / 1024ULL;
+    if (kv_scratch_mb < 512ULL) kv_scratch_mb = 512ULL;
+
+    /* 1. Explicit CPU-only mode */
+    if (in->requested_layers == 0) {
+        out.gpu_layers       = 0;
+        out.ram_layers       = total_l;
+        out.mmproj_on_gpu    = false;
+        out.offloaded_to_ram = (model_mb > 0ULL);
+        out.est_vram_used_mb = 0ULL;
+        out.est_ram_used_mb  = model_mb + mmproj_mb + kv_scratch_mb;
+        return out;
+    }
+
+    /* 2. Explicit full GPU offload (-1) OR RAM offloading explicitly disabled */
+    if (in->requested_layers == ROSIE_GPU_LAYERS_ALL ||
+        (in->requested_layers == ROSIE_GPU_LAYERS_AUTO && !in->allow_ram_offload)) {
+        out.gpu_layers       = 999;
+        out.ram_layers       = 0;
+        out.mmproj_on_gpu    = true;
+        out.offloaded_to_ram = false;
+        out.est_vram_used_mb = model_mb + mmproj_mb + kv_scratch_mb;
+        out.est_ram_used_mb  = 0ULL;
+        return out;
+    }
+
+    /* 3. Explicit user-pinned GPU layer count (1..999) */
+    if (in->requested_layers > 0) {
+        int gl = in->requested_layers;
+        if (gl >= total_l) {
+            out.gpu_layers       = gl;
+            out.ram_layers       = 0;
+            out.mmproj_on_gpu    = true;
+            out.offloaded_to_ram = false;
+            out.est_vram_used_mb = model_mb + mmproj_mb + kv_scratch_mb;
+            out.est_ram_used_mb  = 0ULL;
+        } else {
+            uint64_t gpu_w = (model_mb * (uint64_t)gl) / (uint64_t)total_l;
+            out.gpu_layers       = gl;
+            out.ram_layers       = total_l - gl;
+            out.mmproj_on_gpu    = in->keep_mmproj_on_gpu;
+            out.offloaded_to_ram = true;
+            out.est_vram_used_mb = gpu_w + (out.mmproj_on_gpu ? mmproj_mb : 0ULL) + kv_scratch_mb;
+            out.est_ram_used_mb  = (model_mb - gpu_w) + (out.mmproj_on_gpu ? 0ULL : mmproj_mb);
+        }
+        return out;
+    }
+
+    /* 4. Auto VRAM-aware RAM overflow (ROSIE_GPU_LAYERS_AUTO):
+     *    - If model + mmproj + F16 KV fits inside (vram_free - reserve) -> 999 (100% GPU, 0ms penalty!)
+     *    - Otherwise -> pin mmproj on GPU if space permits, put as many layers as fit in VRAM,
+     *      and overflow ONLY the remaining layers cleanly into system RAM! */
+    uint64_t reserve_mb = (in->vram_reserve_mb >= 256u) ? (uint64_t)in->vram_reserve_mb : 1024ULL;
+    if (in->vram_free_mb <= reserve_mb + 256ULL) {
+        /* Essentially no usable discrete VRAM -> safe pure-RAM fallback */
+        out.gpu_layers       = 0;
+        out.ram_layers       = total_l;
+        out.mmproj_on_gpu    = false;
+        out.offloaded_to_ram = (model_mb > 0ULL);
+        out.est_vram_used_mb = 0ULL;
+        out.est_ram_used_mb  = model_mb + mmproj_mb + kv_scratch_mb;
+        return out;
+    }
+
+    uint64_t usable_mb = in->vram_free_mb - reserve_mb;
+    bool mm_gpu = false;
+    if (in->keep_mmproj_on_gpu && mmproj_mb > 0ULL) {
+        if (mmproj_mb + kv_scratch_mb + 256ULL <= usable_mb) {
+            mm_gpu = true;
+        }
+    } else if (mmproj_mb == 0ULL) {
+        mm_gpu = true;
+    }
+
+    uint64_t fixed_gpu_mb = kv_scratch_mb + (mm_gpu ? mmproj_mb : 0ULL);
+    if (usable_mb <= fixed_gpu_mb) {
+        out.gpu_layers       = 0;
+        out.ram_layers       = total_l;
+        out.mmproj_on_gpu    = false;
+        out.offloaded_to_ram = (model_mb > 0ULL);
+        out.est_vram_used_mb = 0ULL;
+        out.est_ram_used_mb  = model_mb + mmproj_mb + kv_scratch_mb;
+        return out;
+    }
+
+    uint64_t weight_budget_mb = usable_mb - fixed_gpu_mb;
+    if (model_mb <= weight_budget_mb) {
+        /* Fits 100% in GPU VRAM with safety reserve intact -> full GPU! */
+        out.gpu_layers       = 999;
+        out.ram_layers       = 0;
+        out.mmproj_on_gpu    = mm_gpu;
+        out.offloaded_to_ram = false;
+        out.est_vram_used_mb = model_mb + fixed_gpu_mb;
+        out.est_ram_used_mb  = mm_gpu ? 0ULL : mmproj_mb;
+        return out;
+    }
+
+    /* Partial GPU + RAM overflow: reserve ~10% of weight bytes for shared embed/head overhead */
+    double per_layer_mb = ((double)model_mb * 0.90) / (double)total_l;
+    if (per_layer_mb < 1.0) per_layer_mb = 1.0;
+    int fit_layers = (int)((double)weight_budget_mb / per_layer_mb);
+    if (fit_layers < 0) fit_layers = 0;
+    if (fit_layers >= total_l) fit_layers = total_l - 1;
+
+    uint64_t gpu_w = (uint64_t)((double)fit_layers * per_layer_mb + 0.5);
+    if (gpu_w > model_mb) gpu_w = model_mb;
+    out.gpu_layers       = fit_layers;
+    out.ram_layers       = total_l - fit_layers;
+    out.mmproj_on_gpu    = mm_gpu;
+    out.offloaded_to_ram = true;
+    out.est_vram_used_mb = gpu_w + fixed_gpu_mb;
+    out.est_ram_used_mb  = (model_mb - gpu_w) + (mm_gpu ? 0ULL : mmproj_mb);
+    return out;
+}
+
 char *rosie_hw_models_dir(void) {
     char *data = rosie_user_data_dir();
     char *dir  = rosie_fs_join3(data, "rosie", "models");

@@ -12,7 +12,14 @@
 
 #include "rosie_audio_dsp.h"
 #include "rosie_base.h"
+#include "rosie_hw.h"
 #include "rosie_prompt.h"
+
+#ifdef _WIN32
+  #include <sys/stat.h>
+#else
+  #include <sys/stat.h>
+#endif
 
 #include <ggml-backend.h>
 #include <llama.h>
@@ -452,6 +459,18 @@ static void configure_mtmd_params(struct mtmd_context_params *mp, const struct l
 }
 #endif
 
+static uint64_t gguf_file_bytes(const char *path) {
+    if (!path || !*path) return 0ULL;
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(path, &st) == 0 && st.st_size > 0) return (uint64_t)st.st_size;
+#else
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size > 0) return (uint64_t)st.st_size;
+#endif
+    return 0ULL;
+}
+
 static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
     char *mmproj = NULL;
     char *draft  = NULL;
@@ -473,8 +492,50 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
         int vc = atoi(vctx_env);
         if (vc > want_ctx && vc <= 32768) want_ctx = vc;
     }
-    bool want_gpu    = cfg ? cfg->llm_use_gpu : true;
-    int  want_layers = want_gpu ? ((cfg && cfg->llm_gpu_layers > 0) ? cfg->llm_gpu_layers : 99) : 0;
+    bool want_gpu = cfg ? cfg->llm_use_gpu : true;
+    int  req_layers = want_gpu ? (cfg ? cfg->llm_gpu_layers : ROSIE_GPU_LAYERS_AUTO) : 0;
+    if (want_gpu && req_layers == 0) want_gpu = false;
+
+    /* Compute deterministic VRAM-aware GPU vs RAM layer split (keeps KV cache strictly F16!) */
+    RosieVramPlan vplan;
+    memset(&vplan, 0, sizeof(vplan));
+    bool want_mmproj_gpu = want_gpu;
+    int  want_layers     = 0;
+    if (!want_gpu) {
+        want_layers     = 0;
+        want_mmproj_gpu = false;
+    } else if (req_layers == ROSIE_GPU_LAYERS_AUTO) {
+        RosieHwInfo hw;
+        rosie_hw_probe(&hw);
+        /* If already loaded this exact model, add back our own weight size when checking free VRAM */
+        uint64_t cur_free_mb = hw.vram_free_mb;
+        if (g_model && g_loaded_path && rosie_str_eq(g_loaded_path, path)) {
+            cur_free_mb += (gguf_file_bytes(path) / (1024ULL * 1024ULL));
+            if (g_loaded_mmproj) cur_free_mb += (gguf_file_bytes(g_loaded_mmproj) / (1024ULL * 1024ULL));
+            if (cur_free_mb > hw.vram_total_mb && hw.vram_total_mb > 0ULL) cur_free_mb = hw.vram_total_mb;
+        }
+        RosieVramPlanInput vin = {
+            .model_file_bytes   = gguf_file_bytes(path),
+            .mmproj_file_bytes  = (want_audio && mmproj) ? gguf_file_bytes(mmproj) : 0ULL,
+            .n_ctx              = (uint32_t)want_ctx,
+            .total_layers       = 0u,
+            .vram_free_mb       = cur_free_mb,
+            .ram_total_mb       = hw.ram_total_mb,
+            .vram_reserve_mb    = (cfg && cfg->llm_vram_reserve_mb >= 256) ? (uint32_t)cfg->llm_vram_reserve_mb : 1024u,
+            .requested_layers   = ROSIE_GPU_LAYERS_AUTO,
+            .allow_ram_offload  = cfg ? cfg->llm_ram_offload : true,
+            .keep_mmproj_on_gpu = true,
+        };
+        vplan = rosie_hw_plan_vram_offload(&vin);
+        want_layers     = vplan.gpu_layers;
+        want_mmproj_gpu = vplan.mmproj_on_gpu;
+    } else if (req_layers == ROSIE_GPU_LAYERS_ALL) {
+        want_layers     = 999;
+        want_mmproj_gpu = true;
+    } else {
+        want_layers     = req_layers;
+        want_mmproj_gpu = true;
+    }
 
     bool text_matches = (g_model && g_ctx && rosie_str_eq(g_loaded_path, path) &&
                          g_loaded_n_ctx >= want_ctx && g_loaded_gpu == want_gpu &&
@@ -540,6 +601,14 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
 
     struct llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = want_layers;
+    if (vplan.offloaded_to_ram) {
+        fprintf(stderr, "rosie-gemma: VRAM-aware RAM offload -> %d/%d layers on GPU, %d in RAM (mmproj=%s, est_vram=%lluMiB, est_ram=%lluMiB)\n",
+                vplan.gpu_layers, vplan.total_layers, vplan.ram_layers,
+                want_mmproj_gpu ? "GPU" : "RAM",
+                (unsigned long long)vplan.est_vram_used_mb,
+                (unsigned long long)vplan.est_ram_used_mb);
+        fflush(stderr);
+    }
 
     g_model = llama_model_load_from_file(path, mparams);
     if (!g_model) {
@@ -597,7 +666,7 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
             return false;
         }
         struct mtmd_context_params mp;
-        configure_mtmd_params(&mp, g_model, cfg, want_gpu, want_ctx);
+        configure_mtmd_params(&mp, g_model, cfg, want_mmproj_gpu, want_ctx);
         g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
         if (!g_mtmd || (!mtmd_support_audio(g_mtmd) && !mtmd_support_vision(g_mtmd))) {
             if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = NULL; }

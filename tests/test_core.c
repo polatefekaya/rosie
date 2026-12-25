@@ -7211,6 +7211,134 @@ static bool test_core_m25_ocr_anchor_composable_container_atlas_and_click_verify
     return true;
 }
 
+/* ---------- Milestone 26: Configurable VRAM-Aware RAM Offloading & Hybrid OCR Fast-Path Gate ---------- */
+
+static bool test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate(void) {
+    /* 1. Config defaults + TOML round-trip for gpu_layers ("auto"/"all"/"cpu"/int), ram_offload, vram_reserve_mb, vision_gpu_layers */
+    char tmp_cfg[256];
+    snprintf(tmp_cfg, sizeof(tmp_cfg), "/tmp/rosie_test_m26_cfg_%lld.toml", (long long)rosie_time_monotonic_us());
+    remove(tmp_cfg);
+
+    RosieConfig def_cfg = {0};
+    rosie_config_load(&def_cfg, tmp_cfg, NULL, NULL);
+    ASSERT_EQ_INT(def_cfg.llm_gpu_layers, ROSIE_GPU_LAYERS_AUTO);
+    ASSERT_TRUE(def_cfg.llm_ram_offload);
+    ASSERT_EQ_INT(def_cfg.llm_vram_reserve_mb, 1024);
+    ASSERT_EQ_INT(def_cfg.agent_vision_gpu_layers, ROSIE_GPU_LAYERS_AUTO);
+    rosie_config_clear(&def_cfg);
+
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "llm", "gpu_layers", "\"all\""));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "llm", "ram_offload", "false"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "llm", "vram_reserve_mb", "1536"));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_gpu_layers", "24"));
+    RosieConfig cfg = {0};
+    rosie_config_load(&cfg, tmp_cfg, NULL, NULL);
+    ASSERT_EQ_INT(cfg.llm_gpu_layers, ROSIE_GPU_LAYERS_ALL);
+    ASSERT_TRUE(!cfg.llm_ram_offload);
+    ASSERT_EQ_INT(cfg.llm_vram_reserve_mb, 1536);
+    ASSERT_EQ_INT(cfg.agent_vision_gpu_layers, 24);
+    rosie_config_clear(&cfg);
+
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "llm", "gpu_layers", "\"cpu\""));
+    ASSERT_TRUE(rosie_config_write_key(tmp_cfg, "agent", "vision_gpu_layers", "\"auto\""));
+    memset(&cfg, 0, sizeof(cfg));
+    rosie_config_load(&cfg, tmp_cfg, NULL, NULL);
+    ASSERT_EQ_INT(cfg.llm_gpu_layers, 0);
+    ASSERT_EQ_INT(cfg.agent_vision_gpu_layers, ROSIE_GPU_LAYERS_AUTO);
+    rosie_config_clear(&cfg);
+    remove(tmp_cfg);
+
+    /* 2. Pure-C17 VRAM-aware GPU/RAM layer planner across 4B/8B/30B-A3B & 4GB/8GB/16GB GPUs (F16 KV!) */
+    const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+
+    /* 2a. 16 GB GPU (9.3 GiB free alongside Gemma 4) + 8B Q4_K_M (5.0 GiB + 1.07 GiB F16 mmproj) -> 100% GPU! */
+    RosieVramPlanInput in_fit = {
+        .model_file_bytes   = 5ULL * GiB,
+        .mmproj_file_bytes  = 1100ULL * 1024ULL * 1024ULL,
+        .n_ctx              = 6144u,
+        .total_layers       = 36u,
+        .vram_free_mb       = 9300ULL,
+        .ram_total_mb       = 16384ULL,
+        .vram_reserve_mb    = 1024u,
+        .requested_layers   = ROSIE_GPU_LAYERS_AUTO,
+        .allow_ram_offload  = true,
+        .keep_mmproj_on_gpu = true,
+    };
+    RosieVramPlan p_fit = rosie_hw_plan_vram_offload(&in_fit);
+    ASSERT_EQ_INT(p_fit.gpu_layers, 999);
+    ASSERT_EQ_INT(p_fit.ram_layers, 0);
+    ASSERT_TRUE(p_fit.mmproj_on_gpu && !p_fit.offloaded_to_ram);
+
+    /* 2b. 16 GB GPU (9.3 GiB free) + 30B-A3B MoE (17.5 GiB + 1.07 GiB mmproj, 48 layers) -> clean GPU+RAM split! */
+    RosieVramPlanInput in_30b = in_fit;
+    in_30b.model_file_bytes = 17920ULL * 1024ULL * 1024ULL;
+    in_30b.total_layers     = 48u;
+    RosieVramPlan p_30b = rosie_hw_plan_vram_offload(&in_30b);
+    ASSERT_TRUE(p_30b.offloaded_to_ram && p_30b.mmproj_on_gpu);
+    ASSERT_TRUE(p_30b.gpu_layers >= 14 && p_30b.gpu_layers <= 22);
+    ASSERT_EQ_INT(p_30b.gpu_layers + p_30b.ram_layers, 48);
+    ASSERT_TRUE(p_30b.est_vram_used_mb <= (in_30b.vram_free_mb - in_30b.vram_reserve_mb) + 64ULL);
+
+    /* 2c. 8 GB GPU (6.8 GiB free) + 8B Q4_K_M (5.0 GiB + 1.07 GiB mmproj, 36 layers) -> partial RAM overflow! */
+    RosieVramPlanInput in_8gb = in_fit;
+    in_8gb.vram_free_mb    = 6800ULL;
+    in_8gb.vram_reserve_mb = 768u;
+    RosieVramPlan p_8gb = rosie_hw_plan_vram_offload(&in_8gb);
+    ASSERT_TRUE(p_8gb.offloaded_to_ram && p_8gb.mmproj_on_gpu);
+    ASSERT_TRUE(p_8gb.gpu_layers >= 24 && p_8gb.gpu_layers < 36);
+    ASSERT_EQ_INT(p_8gb.gpu_layers + p_8gb.ram_layers, 36);
+
+    /* 2d. 4 GB / tiny GPU (1.2 GiB free) -> safe pure-RAM fallback (zero OOM!) */
+    RosieVramPlanInput in_tiny = in_fit;
+    in_tiny.vram_free_mb = 1200ULL;
+    RosieVramPlan p_tiny = rosie_hw_plan_vram_offload(&in_tiny);
+    ASSERT_EQ_INT(p_tiny.gpu_layers, 0);
+    ASSERT_TRUE(!p_tiny.mmproj_on_gpu && p_tiny.offloaded_to_ram);
+
+    /* 2e. Explicit user overrides: disabled ram_offload -> 999; explicit 20 layers -> 20/16 split; 0 -> CPU */
+    RosieVramPlanInput in_off = in_8gb;
+    in_off.allow_ram_offload = false;
+    ASSERT_EQ_INT(rosie_hw_plan_vram_offload(&in_off).gpu_layers, 999);
+
+    RosieVramPlanInput in_pin = in_30b;
+    in_pin.requested_layers = 20;
+    RosieVramPlan p_pin = rosie_hw_plan_vram_offload(&in_pin);
+    ASSERT_EQ_INT(p_pin.gpu_layers, 20);
+    ASSERT_EQ_INT(p_pin.ram_layers, 28);
+    ASSERT_TRUE(p_pin.offloaded_to_ram);
+
+    RosieVramPlanInput in_cpu = in_fit;
+    in_cpu.requested_layers = 0;
+    RosieVramPlan p_cpu = rosie_hw_plan_vram_offload(&in_cpu);
+    ASSERT_EQ_INT(p_cpu.gpu_layers, 0);
+    ASSERT_TRUE(!p_cpu.mmproj_on_gpu);
+
+    /* 3. Hybrid OCR Fast-Path Precision Gate (blocks partial-word hijacks, allows exact/multi-word/quoted!) */
+    RosieSceneGraph sc;
+    rosie_scene_init(&sc, 1u, 3840, 2160, "pro_app", "Workspace", 0ULL);
+    RosieSceneNode n_ins = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 400, 20, 60, 20 }, .source_mask = ROSIE_SRC_OCR, .label = "Insert" };
+    RosieSceneNode n_and = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 100, 20, 80, 20 }, .source_mask = ROSIE_SRC_OCR, .label = "Android" };
+    RosieSceneNode n_pkg = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 1700, 1660, 180, 28 }, .source_mask = ROSIE_SRC_OCR, .label = "Python Packages" };
+    RosieSceneNode n_clp = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 140, 48, 70, 22 }, .source_mask = ROSIE_SRC_OCR, .label = "Clipboard" };
+    RosieSceneNode n_sav = { .role = ROSIE_ROLE_TEXT_BLOCK, .rect = { 200, 200, 80, 24 }, .source_mask = ROSIE_SRC_OCR, .label = "Save As" };
+    rosie_scene_upsert_node(&sc, &n_ins, 0.5f);
+    rosie_scene_upsert_node(&sc, &n_and, 0.5f);
+    rosie_scene_upsert_node(&sc, &n_pkg, 0.5f);
+    rosie_scene_upsert_node(&sc, &n_clp, 0.5f);
+    rosie_scene_upsert_node(&sc, &n_sav, 0.5f);
+
+    /* Partial 1-word matches MUST be rejected so 4B Gemma 4 never hijacks icon clicks! */
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "insert legend to plot"));
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "insert text box"));
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "open contacts of the android machine"));
+    /* Multi-word exact label, single-word exact label, and quoted label MUST pass! */
+    ASSERT_TRUE(rosie_cu_ground_should_try_ocr_fastpath(&sc, "add python packages in pycharm"));
+    ASSERT_TRUE(rosie_cu_ground_should_try_ocr_fastpath(&sc, "clipboard"));
+    ASSERT_TRUE(rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click \"Save As\" in the menu"));
+
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -7256,6 +7384,7 @@ int main(void) {
     run_case("m23: Zero-Regression Cascade, Lazy OCR, 4K Quad & Hover",test_core_m23_zero_regression_cascade_ocr_quadrants_and_hover);
     run_case("m24: 4-Prim Geom Router, 3.5x Micro-Zoom & Vision Cue",   test_core_m24_geom_router_micro_zoom_and_prior_cue);
     run_case("m25: OCR Anchor, Container->Range, Corners, Atlas & Click", test_core_m25_ocr_anchor_composable_container_atlas_and_click_verify);
+    run_case("m26: VRAM-Aware RAM Offload & Hybrid OCR Fast-Path Gate",  test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

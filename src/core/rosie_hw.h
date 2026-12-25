@@ -41,6 +41,36 @@ void rosie_hw_probe(RosieHwInfo *out);
 /* Resolve concrete Gemma 4 parameters for a given hardware tier. */
 RosieTierSpec rosie_hw_tier_spec(RosieHwTier tier);
 
+/* Configurable GPU layer offloading sentinels (shared by config.toml, llama.cpp & vision worker). */
+#define ROSIE_GPU_LAYERS_AUTO (-2) /* Auto-size GPU layers from live free VRAM; overflow excess layers cleanly to RAM */
+#define ROSIE_GPU_LAYERS_ALL  (-1) /* Force full GPU offload (999 layers, no RAM overflow cap) */
+
+typedef struct {
+    uint64_t model_file_bytes;   /* GGUF weight file size on disk */
+    uint64_t mmproj_file_bytes;  /* Optional vision/audio mmproj GGUF size (0 if none) */
+    uint32_t n_ctx;              /* Context window (F16 KV budget estimated conservatively — no KV quant!) */
+    uint32_t total_layers;       /* Model transformer layer count (0 = auto-estimate from GGUF size) */
+    uint64_t vram_free_mb;       /* Live free GPU VRAM in MiB (from rosie_hw_probe()) */
+    uint64_t ram_total_mb;       /* Total system RAM in MiB */
+    uint32_t vram_reserve_mb;    /* Safety headroom kept free for compositor/Vulkan/compute graph (default 1024) */
+    int      requested_layers;   /* ROSIE_GPU_LAYERS_AUTO (-2), ROSIE_GPU_LAYERS_ALL (-1), 0 (CPU), or 1..999 */
+    bool     allow_ram_offload;  /* false -> AUTO falls back to full GPU (999) when GPU is enabled */
+    bool     keep_mmproj_on_gpu; /* true -> reserve mmproj VRAM first so ViT stays fast on GPU */
+} RosieVramPlanInput;
+
+typedef struct {
+    int      gpu_layers;         /* Concrete n_gpu_layers passed to llama.cpp (0..999) */
+    int      ram_layers;         /* Number of layers cleanly overflowed to system RAM */
+    int      total_layers;       /* Effective transformer layer count used in planning */
+    bool     mmproj_on_gpu;      /* Whether mmproj fits cleanly on GPU */
+    bool     offloaded_to_ram;   /* True when model exceeded free VRAM and split GPU + RAM */
+    uint64_t est_vram_used_mb;   /* Estimated GPU VRAM usage in MiB */
+    uint64_t est_ram_used_mb;    /* Estimated system RAM usage for overflow layers in MiB */
+} RosieVramPlan;
+
+/* Pure-C17 deterministic VRAM-aware GPU/RAM layer splitter (zero OS/GPU API calls — 100% testable). */
+RosieVramPlan rosie_hw_plan_vram_offload(const RosieVramPlanInput *in);
+
 /* Human-readable tier name ("high", "balanced", "light"). */
 const char *rosie_hw_tier_name(RosieHwTier tier);
 

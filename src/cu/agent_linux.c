@@ -711,29 +711,6 @@ static bool lx_route_geometry(void *ctx, const char *sys_prompt, const char *ins
     free(resp);
     return plan_json_out[0] != '\0';
 }
-
-/* Co-resident generalist (`Gemma 4 E4B`) vision-grounded conceptual label cue (ONLY called on Post-Stage-2 uncertainty!). */
-static bool lx_expand_visual_prior_img(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
-                                       const char *instruction, char *hint_out, size_t hint_cap) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    if (!la || !rgb || w <= 0 || h <= 0 || !instruction || !hint_out || hint_cap < 8u) return false;
-    pthread_mutex_lock(&la->cfg_mu);
-    VoxConfig cfg_copy = la->cfg;
-    pthread_mutex_unlock(&la->cfg_mu);
-    cfg_copy.llm_disable_thinking = true;
-    static const char *const k_sys_cue =
-        "You are a UI visual assistant. Given a screenshot and a user request, name the exact visible "
-        "text label, icon glyph, or visual feature of the target control on screen. "
-        "Reply ONLY with a concise phrase (max 8 words), plain text, NO coordinates and NO JSON.";
-    char usr[512];
-    snprintf(usr, sizeof(usr), "What visible UI label or icon on this screenshot matches: %s", instruction);
-    RosieScreenImage img = { .rgb = (uint8_t *)(uintptr_t)rgb, .width = w, .height = h };
-    char *resp = rosie_gemma_generate_vision(&cfg_copy, k_sys_cue, usr, &img, 0.0f, 28, NULL, NULL);
-    if (!resp) return false;
-    rosie_strlcpy(hint_out, resp, hint_cap);
-    free(resp);
-    return hint_out[0] != '\0';
-}
 #endif
 
 static bool lx_hover_probe(void *ctx, const char *app_id, int32_t x, int32_t y,
@@ -825,16 +802,16 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         RosieCuVisionBackend gemma_single = *vbe;
         gemma_single.ask_vision_pair = NULL;
 
-        /* Only run full Gemma 4 grounding upfront when OCR actually has candidate labels for this query
-         * (or when no 8B specialist exists); avoids wasting 2s on a 4B blind guess before escalating! */
-        uint32_t ranked[4];
-        size_t n_match = rosie_cu_ground_rank_scene(&ground_scene, visual_query, ranked, 4u);
-        if (n_match > 0u || !has_spec) {
+        /* Only allow 4B Gemma 4 upfront `ocr-som` fast-path on HIGH-PRECISION exact/quoted/multi-word
+         * OCR matches (prevents 1-word partial labels like "Insert" from hijacking 4K icon clicks
+         * away from the 8B Vision Specialist!). */
+        bool try_ocr_fast = !has_spec || rosie_cu_ground_should_try_ocr_fastpath(&ground_scene, visual_query);
+        if (try_ocr_fast) {
             gr = rosie_cu_ground_run(
                 &gemma_single, &cfg_copy, vis_rgb, la->last_w, la->last_h, &ground_scene, visual_query
             );
-            fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [gemma4+ocr=%u match=%zu %dx%d] -> ok=%d abs=%d pos=(%.0f,%.0f) mode=%s calls=%u\n",
-                    visual_query, ocr_n, n_match, la->last_w, la->last_h, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0,
+            fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [gemma4+ocr=%u fast=%d %dx%d] -> ok=%d abs=%d pos=(%.0f,%.0f) mode=%s calls=%u\n",
+                    visual_query, ocr_n, try_ocr_fast ? 1 : 0, la->last_w, la->last_h, gr.ok ? 1 : 0, gr.target_absent ? 1 : 0,
                     gr.px, gr.py, rosie_cu_ground_mode_name(gr.mode), gr.vision_calls);
             fflush(stderr);
             if (gr.ok && !gr.target_absent &&
@@ -2024,8 +2001,9 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         rosie_vision_specialist_set_text_proposer(la->specialist, lx_propose_text_candidates, la);
         rosie_vision_specialist_set_text_anchors(la->specialist, lx_find_text_anchors, la);
 #ifdef ROSIE_HAS_MTMD
+        /* Gemma 4 E4B owns pure-text geometric routing (100% CONTAINER precision); the high-res F16-ViT
+         * vision specialist keeps its own sharp visual prior cues so 4B 1024px blurs never poison 4K icons! */
         rosie_vision_specialist_set_geom_router(la->specialist, lx_route_geometry, la);
-        rosie_vision_specialist_set_prior_img_expander(la->specialist, lx_expand_visual_prior_img, la);
 #endif
         if (la->cfg.agent_vision_model) {
             rosie_vision_specialist_select(la->specialist, la->cfg.agent_vision_model);

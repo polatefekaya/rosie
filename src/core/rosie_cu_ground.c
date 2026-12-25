@@ -623,6 +623,71 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
     return take;
 }
 
+bool rosie_cu_ground_should_try_ocr_fastpath(const RosieSceneGraph *scene, const char *instruction) {
+    if (!scene || scene->n_nodes == 0u || !instruction || !*instruction) return false;
+
+    char ins[512];
+    to_lower_copy(instruction, ins, sizeof(ins));
+
+    /* Extract quoted phrases (>=3 chars) and content tokens from instruction */
+    char quoted[4][64];
+    size_t n_quoted = 0u;
+    for (const char *p = ins; *p && n_quoted < 4u; p++) {
+        if (*p == '"' || *p == '\'') {
+            char qch = *p;
+            const char *end = strchr(p + 1, qch);
+            if (end && end > p + 1) {
+                size_t len = (size_t)(end - (p + 1));
+                if (len >= 3u && len < sizeof(quoted[0])) {
+                    memcpy(quoted[n_quoted], p + 1, len);
+                    quoted[n_quoted][len] = '\0';
+                    n_quoted++;
+                }
+                p = end;
+            }
+        }
+    }
+
+    char toks[16][32];
+    size_t n_toks = 0u;
+    for (const char *p = ins; *p && n_toks < 16u; ) {
+        while (*p && !isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '+') p++;
+        if (!*p) break;
+        size_t len = 0u;
+        while (p[len] && (isalnum((unsigned char)p[len]) || p[len] == '_' || p[len] == '-' || p[len] == '+')) len++;
+        if (len >= 2u && len < sizeof(toks[0])) {
+            char tmp[32];
+            memcpy(tmp, p, len);
+            tmp[len] = '\0';
+            if (!is_fn_word(tmp)) memcpy(toks[n_toks++], tmp, len + 1u);
+        }
+        p += len;
+    }
+
+    for (uint32_t i = 0; i < scene->n_nodes; i++) {
+        if (!scene->nodes[i].label[0]) continue;
+        char lbl[128];
+        to_lower_copy(scene->nodes[i].label, lbl, sizeof(lbl));
+        if (!lbl[0]) continue;
+
+        /* 1) Exact match on an explicit quoted phrase (e.g. "Save As", "Normal") */
+        for (size_t q = 0u; q < n_quoted; q++) {
+            if (strcmp(lbl, quoted[q]) == 0 || contains_word(lbl, quoted[q])) return true;
+        }
+        /* 2) Single-word instruction matching an OCR label verbatim (e.g. "clipboard", "Settings") */
+        if (n_toks == 1u && strcmp(lbl, toks[0]) == 0) return true;
+        /* 3) Multi-word instruction: require >= 2 distinct content words matching the SAME OCR box! */
+        if (n_toks >= 2u) {
+            size_t matched = 0u;
+            for (size_t t = 0u; t < n_toks; t++) {
+                if (contains_word(lbl, toks[t])) matched++;
+            }
+            if (matched >= 2u) return true;
+        }
+    }
+    return false;
+}
+
 float rosie_cu_ground_score_tooltip(const char *instruction, const char *tooltip_text) {
     if (!instruction || !*instruction || !tooltip_text || !*tooltip_text) return 0.0f;
     char ins[512], tip[256];

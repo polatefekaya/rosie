@@ -63,6 +63,8 @@ typedef struct {
     char *model;
     int   n_ctx;
     int   gpu_layers;
+    bool  ram_offload;
+    int   vram_reserve_mb;
     int   threads;
     bool  use_gpu;
     bool  want_audio;
@@ -71,13 +73,15 @@ typedef struct {
 static void run_warmup_job(LlamaWarmupArgs *a) {
     if (!a) return;
     RosieConfig tmp = {
-        .llm_gguf_path   = a->gguf_path,
-        .llm_mmproj_path = a->mmproj_path,
-        .llm_model       = a->model,
-        .llm_n_ctx       = a->n_ctx,
-        .llm_gpu_layers  = a->gpu_layers,
-        .llm_threads     = a->threads,
-        .llm_use_gpu     = a->use_gpu,
+        .llm_gguf_path       = a->gguf_path,
+        .llm_mmproj_path     = a->mmproj_path,
+        .llm_model           = a->model,
+        .llm_n_ctx           = a->n_ctx,
+        .llm_gpu_layers      = a->gpu_layers,
+        .llm_ram_offload     = a->ram_offload,
+        .llm_vram_reserve_mb = a->vram_reserve_mb,
+        .llm_threads         = a->threads,
+        .llm_use_gpu         = a->use_gpu,
     };
     (void)rosie_gemma_preload(&tmp, a->want_audio);
     free(a->gguf_path);
@@ -105,9 +109,11 @@ static void llamacpp_warmup(const VoxConfig *cfg) {
     a->gguf_path   = cfg->llm_gguf_path ? rosie_strdup(cfg->llm_gguf_path) : NULL;
     a->mmproj_path = cfg->llm_mmproj_path ? rosie_strdup(cfg->llm_mmproj_path) : NULL;
     a->model       = cfg->llm_model ? rosie_strdup(cfg->llm_model) : rosie_strdup("gemma4:e4b");
-    a->n_ctx       = cfg->llm_n_ctx;
-    a->gpu_layers  = cfg->llm_gpu_layers;
-    a->threads     = cfg->llm_threads;
+    a->n_ctx           = cfg->llm_n_ctx;
+    a->gpu_layers      = cfg->llm_gpu_layers;
+    a->ram_offload     = cfg->llm_ram_offload;
+    a->vram_reserve_mb = cfg->llm_vram_reserve_mb;
+    a->threads         = cfg->llm_threads;
     a->use_gpu     = cfg->llm_use_gpu;
 #ifdef ROSIE_HAS_MTMD
     a->want_audio  = true;

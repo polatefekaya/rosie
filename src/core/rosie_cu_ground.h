@@ -307,6 +307,11 @@ RosieCuRect rosie_cu_ground_directional_roi(int32_t W, int32_t H, float lx, floa
 size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *instruction,
                                   uint32_t *node_indices_out, size_t max_out);
 
+/* High-precision gate for upfront 4B `ocr-som` fast-path when a dedicated vision specialist exists:
+ * returns true ONLY for exact quoted labels, single-word exact labels, or >=2 content-word matches,
+ * preventing 1-word partial matches (e.g. "Insert" tab) from hijacking icon clicks! */
+bool rosie_cu_ground_should_try_ocr_fastpath(const RosieSceneGraph *scene, const char *instruction);
+
 /* Language-agnostic lexical overlap scorer between a user instruction and a live OS hover tooltip
  * (returns [0.0..1.0], ZERO hardcoded English/app keyword tables). */
 float rosie_cu_ground_score_tooltip(const char *instruction, const char *tooltip_text);
