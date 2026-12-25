@@ -525,6 +525,50 @@ test:
 	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) -o $(TEST_BIN) $(TEST_LIBS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
 
+# Open-Source-Grade Chaos, Concurrency & Zero-FD-Leak Stress Suite (ASan + UBSan)
+.PHONY: test-stress fuzz test-eval-audit bench-realworld check-ci
+check-ci: test test-stress test-eval-audit win32-check
+	$(MAKE) fuzz FUZZ_SECONDS=3
+test-stress:
+	@mkdir -p build
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_stress.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o build/rosie-stress-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-stress-tests
+
+# Continuous Coverage-Guided Clang libFuzzer + ASan + UBSan + LSan Suite (6 core attack surfaces)
+FUZZ_SECONDS ?= 5
+FUZZ_TARGETS := fuzz_vwp fuzz_ws fuzz_osc133_term fuzz_bridge_json fuzz_cortex_agent fuzz_config_skills
+FUZZ_CFLAGS  := -std=c17 -D_POSIX_C_SOURCE=200809L -O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+                -Isrc $(NET_CFLAGS) \
+                -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
+                -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+                -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" \
+                -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+                -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\"
+fuzz:
+	@mkdir -p build/fuzz
+	@set -e; for t in $(FUZZ_TARGETS); do \
+		echo "=== libFuzzer + ASan/UBSan/LSan: $$t ($(FUZZ_SECONDS)s) ==="; \
+		clang $(FUZZ_CFLAGS) tests/fuzz/$$t.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o build/fuzz/$$t $(NET_LIBS) -lm -lpthread; \
+		ASAN_OPTIONS=detect_leaks=1 ./build/fuzz/$$t -max_total_time=$(FUZZ_SECONDS) -max_len=4096 -print_final_stats=1 2>&1 | grep -E "Done |stat::|SUMMARY:|ERROR:|AddressSanitizer|UndefinedBehaviorSanitizer"; \
+	done
+
+# Independent Audit of Official Grounding Benchmark Evaluator (OSWorld-G / ScreenSpot-v2 / ScreenSpot-Pro)
+test-eval-audit:
+	python3 tests/test_eval_audit.py
+
+# Real-World Open-Source E2E Benchmark (Real Headless Chromium 159 + Real HTTP/SQLite + Real PTY + Real MCP + Real Gemma 4 E4B)
+bench-realworld:
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
+	      -Isrc $(NET_CFLAGS) -DROSIE_HAS_MTMD=1 \
+	      -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \
+	      -DROSIE_DEFAULT_LLM_URL=\"$(DEFAULT_LLM_URL)\" -DROSIE_DEFAULT_LLM_MODEL=\"$(DEFAULT_LLM_MODEL)\" \
+	      -DROSIE_DEFAULT_PREVIEW_MODEL=\"$(DEFAULT_PREVIEW_MODEL)\" \
+	      tests/cu_realworld_e2e.c $(CORE_SRCS) src/core/rosie_gemma_ctx.c \
+	      src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c \
+	      -o build/rosie-bench-realworld $(NET_LIBS) -lllama -lggml -lggml-base -lmtmd -lm -lpthread
+	./build/rosie-bench-realworld
+
 # Cross-compile verification of Windows C17 core tests + Win32 GPU platform shell from Linux (requires mingw-w64)
 MINGW_CC  := x86_64-w64-mingw32-gcc
 MINGW_CXX := x86_64-w64-mingw32-g++
