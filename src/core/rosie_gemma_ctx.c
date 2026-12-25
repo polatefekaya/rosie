@@ -505,30 +505,31 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
         want_layers     = 0;
         want_mmproj_gpu = false;
     } else if (req_layers == ROSIE_GPU_LAYERS_AUTO) {
-        RosieHwInfo hw;
-        rosie_hw_probe(&hw);
-        /* If already loaded this exact model, add back our own weight size when checking free VRAM */
-        uint64_t cur_free_mb = hw.vram_free_mb;
-        if (g_model && g_loaded_path && rosie_str_eq(g_loaded_path, path)) {
-            cur_free_mb += (gguf_file_bytes(path) / (1024ULL * 1024ULL));
-            if (g_loaded_mmproj) cur_free_mb += (gguf_file_bytes(g_loaded_mmproj) / (1024ULL * 1024ULL));
-            if (cur_free_mb > hw.vram_total_mb && hw.vram_total_mb > 0ULL) cur_free_mb = hw.vram_total_mb;
+        if (g_model && g_ctx && g_loaded_gpu && g_loaded_path && rosie_str_eq(g_loaded_path, path) &&
+            g_loaded_n_ctx >= want_ctx && g_loaded_kv_type == want_kv) {
+            /* Keep already-loaded auto layer split stable — never let VRAM-probe jitter unload
+             * and reload a 16 GB model from disk on every single forward pass! */
+            want_layers     = g_loaded_gpu_layers;
+            want_mmproj_gpu = true;
+        } else {
+            RosieHwInfo hw;
+            rosie_hw_probe(&hw);
+            RosieVramPlanInput vin = {
+                .model_file_bytes   = gguf_file_bytes(path),
+                .mmproj_file_bytes  = (want_audio && mmproj) ? gguf_file_bytes(mmproj) : 0ULL,
+                .n_ctx              = (uint32_t)want_ctx,
+                .total_layers       = 0u,
+                .vram_free_mb       = hw.vram_free_mb,
+                .ram_total_mb       = hw.ram_total_mb,
+                .vram_reserve_mb    = (cfg && cfg->llm_vram_reserve_mb >= 256) ? (uint32_t)cfg->llm_vram_reserve_mb : 1024u,
+                .requested_layers   = ROSIE_GPU_LAYERS_AUTO,
+                .allow_ram_offload  = cfg ? cfg->llm_ram_offload : true,
+                .keep_mmproj_on_gpu = true,
+            };
+            vplan = rosie_hw_plan_vram_offload(&vin);
+            want_layers     = vplan.gpu_layers;
+            want_mmproj_gpu = vplan.mmproj_on_gpu;
         }
-        RosieVramPlanInput vin = {
-            .model_file_bytes   = gguf_file_bytes(path),
-            .mmproj_file_bytes  = (want_audio && mmproj) ? gguf_file_bytes(mmproj) : 0ULL,
-            .n_ctx              = (uint32_t)want_ctx,
-            .total_layers       = 0u,
-            .vram_free_mb       = cur_free_mb,
-            .ram_total_mb       = hw.ram_total_mb,
-            .vram_reserve_mb    = (cfg && cfg->llm_vram_reserve_mb >= 256) ? (uint32_t)cfg->llm_vram_reserve_mb : 1024u,
-            .requested_layers   = ROSIE_GPU_LAYERS_AUTO,
-            .allow_ram_offload  = cfg ? cfg->llm_ram_offload : true,
-            .keep_mmproj_on_gpu = true,
-        };
-        vplan = rosie_hw_plan_vram_offload(&vin);
-        want_layers     = vplan.gpu_layers;
-        want_mmproj_gpu = vplan.mmproj_on_gpu;
     } else if (req_layers == ROSIE_GPU_LAYERS_ALL) {
         want_layers     = 999;
         want_mmproj_gpu = true;
