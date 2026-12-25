@@ -852,6 +852,10 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
         } else if (rosie_str_eq(key, "escalate_api_key")) {
             free(cfg->agent_escalate_api_key);
             cfg->agent_escalate_api_key = unquote_string(val);
+        } else if (rosie_str_eq(key, "task_auto_split")) {
+            cfg->agent_task_auto_split = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "task_checkpoints")) {
+            cfg->agent_task_checkpoints = rosie_str_ieq(val, "true");
         }
     }
 
@@ -1073,6 +1077,8 @@ void rosie_config_load(
         .agent_escalate_model        = rosie_strdup(""),
         .agent_escalate_url          = rosie_strdup(""),
         .agent_escalate_api_key      = rosie_strdup(""),
+        .agent_task_auto_split       = true,
+        .agent_task_checkpoints      = false,
         .tts_enabled                 = true,
         .tts_engine                  = rosie_strdup("supertonic3"),
         .tts_model_dir               = NULL,

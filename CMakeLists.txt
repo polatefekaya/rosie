@@ -43,6 +43,7 @@ add_library(rosie_core STATIC
     src/core/rosie_cu_term.c
     src/core/rosie_cu_contracts.c
     src/core/rosie_cu_ledger.c
+    src/core/rosie_cu_queue.c
     src/core/rosie_skills.c
     src/core/rosie_chat.c
     src/core/rosie_agent.c

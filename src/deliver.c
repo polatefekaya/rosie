@@ -253,6 +253,9 @@ char *vox_deliver_process_transcript_ex(
                     case ROSIE_AVCMD_LOOK_CURSOR:  payload = g_strdup_printf("look-cursor %s", ag_arg); break;
                     case ROSIE_AVCMD_SKILL_SAVE:   payload = g_strdup_printf("skill-save %s", ag_arg); break;
                     case ROSIE_AVCMD_SKILL_REFINE: payload = g_strdup_printf("skill-refine %s", ag_arg); break;
+                    case ROSIE_AVCMD_SKIP_PHASE:   payload = g_strdup("skip"); break;
+                    case ROSIE_AVCMD_RETRY_PHASE:  payload = g_strdup("retry"); break;
+                    case ROSIE_AVCMD_RESUME_QUEUE: payload = g_strdup("resume-queue"); break;
                     default: break;
                 }
             }

@@ -5076,6 +5076,251 @@ static bool test_core_m18_world_ledger_anticycle_drift_and_bridge_v2(void) {
     return true;
 }
 
+/* ---------- Milestone 19: Hierarchical Manageable Task Queue, Split, Controls & Disk Resume ---------- */
+
+typedef struct {
+    int  phase_calls;
+    bool saw_carried_fact_in_p3;
+    bool p3_done;
+    bool p4_done;
+} M19AgentCtx;
+
+static bool m19_run_shell(void *ctx, const char *cmd, char *out, size_t cap, int *rc) {
+    (void)ctx;
+    if (rc) *rc = 0;
+    if (cmd && strstr(cmd, "build")) rosie_strlcpy(out, "BUILD_ID=BLD-5510", cap);
+    else                             rosie_strlcpy(out, "ok", cap);
+    return true;
+}
+
+static bool m19_capture_scene(void *ctx, RosieSceneGraph *sc, uint32_t *chg) {
+    (void)ctx;
+    rosie_scene_init(sc, 77u, 1280, 720, "firefox", "Portal", 1000ULL);
+    rosie_strlcpy(sc->url, "https://portal.local/phase", sizeof(sc->url));
+    if (chg) *chg = 4u;
+    return true;
+}
+
+static bool m19_decide_next(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    M19AgentCtx *c = (M19AgentCtx *)ctx;
+    if (strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Execute phase step", cap);
+        return true;
+    }
+    c->phase_calls++;
+    if (strstr(usr, "Read build info")) {
+        if (strstr(usr, "BLD-5510")) {
+            rosie_strlcpy(out, "{\"thought\":\"done p1\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Found BLD-5510\"}", cap);
+        } else {
+            rosie_strlcpy(out, "{\"thought\":\"read build\",\"action\":\"SHELL\",\"id\":0,\"arg\":\"echo build\"}", cap);
+        }
+        return true;
+    }
+    if (strstr(usr, "Optional cleanup")) {
+        /* Slow loop so test can call rosie_agent_skip_phase() mid-flight! */
+        rosie_sleep_ms(35);
+        rosie_strlcpy(out, "{\"thought\":\"wait\",\"action\":\"SHELL\",\"id\":0,\"arg\":\"echo cleanup\"}", cap);
+        return true;
+    }
+    if (strstr(usr, "Deploy build")) {
+        if (strstr(usr, "BLD-5510")) c->saw_carried_fact_in_p3 = true;
+        c->p3_done = true;
+        rosie_strlcpy(out, "{\"thought\":\"done p3\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Deployed BLD-5510\"}", cap);
+        return true;
+    }
+    if (strstr(usr, "Final audit")) {
+        c->p4_done = true;
+        rosie_strlcpy(out, "{\"thought\":\"done p4\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Audit complete for BLD-5510\"}", cap);
+        return true;
+    }
+    rosie_strlcpy(out, "{\"thought\":\"done\",\"action\":\"DONE\",\"id\":0,\"arg\":\"ok\"}", cap);
+    return true;
+}
+
+static bool test_core_m19_hierarchical_task_queue_controls_and_resume(void) {
+    /* 1. Config defaults & TOML roundtrip for [agent] task_auto_split / task_checkpoints */
+    {
+        RosieConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        rosie_config_load(&cfg, NULL, NULL, NULL);
+        ASSERT_TRUE(cfg.agent_task_auto_split);
+        ASSERT_TRUE(!cfg.agent_task_checkpoints);
+        rosie_config_clear(&cfg);
+
+        const char *tmp_dir = getenv("TEMP");
+        if (!tmp_dir || !*tmp_dir) tmp_dir = getenv("TMP");
+        if (!tmp_dir || !*tmp_dir) tmp_dir = "/tmp";
+        char cpath[256];
+        snprintf(cpath, sizeof(cpath), "%s/rosie_m19_cfg.toml", tmp_dir);
+        FILE *fp = fopen(cpath, "wb");
+        ASSERT_TRUE(fp != NULL);
+        fputs("[agent]\ntask_auto_split = false\ntask_checkpoints = true\n", fp);
+        fclose(fp);
+        memset(&cfg, 0, sizeof(cfg));
+        rosie_config_load(&cfg, cpath, NULL, NULL);
+        ASSERT_TRUE(!cfg.agent_task_auto_split);
+        ASSERT_TRUE(cfg.agent_task_checkpoints);
+        rosie_config_clear(&cfg);
+        remove(cpath);
+    }
+
+    /* 2. Bilingual Voice Commands for phase queue controls */
+    {
+        char arg[128] = "";
+        ASSERT_EQ_INT(rosie_voice_cmd_match_agent("Hey Rosie, skip phase", "running", arg, sizeof(arg)), ROSIE_AVCMD_SKIP_PHASE);
+        ASSERT_EQ_INT(rosie_voice_cmd_match_agent("sonraki aşama", "running", arg, sizeof(arg)), ROSIE_AVCMD_SKIP_PHASE);
+        ASSERT_EQ_INT(rosie_voice_cmd_match_agent("retry phase", "running", arg, sizeof(arg)), ROSIE_AVCMD_RETRY_PHASE);
+        ASSERT_EQ_INT(rosie_voice_cmd_match_agent("resume queue", "idle", arg, sizeof(arg)), ROSIE_AVCMD_RESUME_QUEUE);
+        ASSERT_EQ_INT(rosie_voice_cmd_match_agent("kuyruğa devam et", "idle", arg, sizeof(arg)), ROSIE_AVCMD_RESUME_QUEUE);
+    }
+
+    /* 3. Pure RosieTaskQueue: split gate, explicit & LLM parsing, tail replan, carryover & atomic save/load */
+    {
+        ASSERT_TRUE(!rosie_cu_queue_should_split("Click Export Report"));
+        ASSERT_TRUE(rosie_cu_queue_should_split("Phase A || Phase B || Phase C"));
+        ASSERT_TRUE(rosie_cu_queue_should_split(
+            "First switch to workspace 2, run shell to read the release tag and build commit hash, then focus kitty and read the test runner output, then open https://incidents.local/new to file the build report, then open https://ci.local/deploy, dismiss notice, fill version and target ring, launch canary, then read live status and finally report the complete verification confirmation."));
+
+        RosieTaskQueue q;
+        rosie_cu_queue_init(&q, "Ship release", true);
+        ASSERT_EQ_INT((int)rosie_cu_queue_parse_explicit(&q, "Audit :: Read build || Fix :: Patch code || Ship :: Deploy"), 3);
+        ASSERT_STR_EQ(q.tasks[0].title, "Audit");
+        ASSERT_STR_EQ(q.tasks[0].goal, "Read build");
+        ASSERT_STR_EQ(q.tasks[2].title, "Ship");
+
+        RosieTaskQueue q2;
+        rosie_cu_queue_init(&q2, "Big mission", false);
+        const char *llm_phases =
+            "PHASE: Gather Build | GOAL: Run shell to read build ID | EXPECT: BLD-991\n"
+            "PHASE: File Ticket | GOAL: Enter build ID in bug portal | EXPECT: BUG-42\n"
+            "PHASE: Deploy Canary | GOAL: Launch canary with build ID | EXPECT: Healthy\n";
+        ASSERT_EQ_INT((int)rosie_cu_queue_parse_llm_phases(&q2, llm_phases), 3);
+        ASSERT_STR_EQ(q2.tasks[0].title, "Gather Build");
+        ASSERT_STR_EQ(q2.tasks[1].expected_output, "BUG-42");
+
+        /* Complete Phase 1 + absorb facts from RosieCuLedger */
+        RosieCuLedger lg;
+        rosie_cu_ledger_init(&lg);
+        (void)rosie_cu_ledger_ingest_text(&lg, "shell", "BUILD=BLD-991 VERSION=v5.1.0");
+        rosie_cu_queue_absorb_ledger(&q2, &lg);
+        ASSERT_TRUE(rosie_cu_queue_complete_current(&q2, "Found BLD-991", 2u));
+        ASSERT_TRUE(rosie_cu_queue_advance(&q2));
+        ASSERT_EQ_INT((int)q2.active_idx, 1);
+
+        /* Replan tail replaces ONLY pending phases [1..N), keeping completed Phase 1 intact! */
+        uint32_t rep = rosie_cu_queue_replan_tail(
+            &q2,
+            "PHASE: Hotfix First | GOAL: Patch build error | EXPECT: green\n"
+            "PHASE: Deploy Final | GOAL: Deploy BLD-991 | EXPECT: live\n"
+        );
+        ASSERT_EQ_INT((int)rep, 2);
+        ASSERT_EQ_INT((int)q2.n_tasks, 3);
+        ASSERT_EQ_INT(q2.tasks[0].status, ROSIE_TASK_DONE);
+        ASSERT_STR_EQ(q2.tasks[1].title, "Hotfix First");
+
+        /* Compact handoff strictly <= 700 bytes and preserves carried facts */
+        char hbuf[800] = "";
+        size_t hlen = rosie_cu_queue_format_handoff(&q2, hbuf, sizeof(hbuf));
+        ASSERT_TRUE(hlen > 40u && hlen <= 700u);
+        ASSERT_TRUE(strstr(hbuf, "COMPLETED_PHASES:") != NULL);
+        ASSERT_TRUE(strstr(hbuf, "BLD-991") != NULL);
+        ASSERT_TRUE(strstr(hbuf, "v5.1.0") != NULL);
+
+        /* Atomic disk save/load roundtrip (including crash recovery RUNNING -> PENDING) */
+        q2.tasks[1].status = ROSIE_TASK_RUNNING;
+        const char *tmp_dir = getenv("TEMP");
+        if (!tmp_dir || !*tmp_dir) tmp_dir = getenv("TMP");
+        if (!tmp_dir || !*tmp_dir) tmp_dir = "/tmp";
+        char qpath[256];
+        snprintf(qpath, sizeof(qpath), "%s/rosie_m19_queue_test.json", tmp_dir);
+        ASSERT_TRUE(rosie_cu_queue_save(&q2, qpath));
+
+        RosieTaskQueue loaded;
+        ASSERT_TRUE(rosie_cu_queue_load(&loaded, qpath));
+        ASSERT_EQ_INT((int)loaded.n_tasks, 3);
+        ASSERT_EQ_INT((int)loaded.active_idx, 1);
+        ASSERT_EQ_INT(loaded.tasks[0].status, ROSIE_TASK_DONE);
+        ASSERT_EQ_INT(loaded.tasks[1].status, ROSIE_TASK_PENDING); /* restored cleanly from RUNNING! */
+        ASSERT_TRUE(loaded.n_facts >= 2u);
+        remove(qpath);
+    }
+
+    /* 4. Live RosieAgent E2E: Checkpoint Pause -> Crash/Free -> Disk Resume -> Skip P2 -> Carry Fact to P3 -> Dynamic Add P4! */
+    {
+        const char *tmp_dir = getenv("TEMP");
+        if (!tmp_dir || !*tmp_dir) tmp_dir = getenv("TMP");
+        if (!tmp_dir || !*tmp_dir) tmp_dir = "/tmp";
+        char qpath[256];
+        snprintf(qpath, sizeof(qpath), "%s/rosie_m19_agent_resume.json", tmp_dir);
+        remove(qpath);
+
+        M19AgentCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        RosieAgentHost host;
+        memset(&host, 0, sizeof(host));
+        host.name          = "m19-queue-e2e";
+        host.run_shell     = m19_run_shell;
+        host.capture_scene = m19_capture_scene;
+        host.decide_next   = m19_decide_next;
+        host.sleep_ms      = ma_sleep_zero;
+        host.queue_path    = qpath;
+
+        RosieAgent *ag1 = rosie_agent_new(&host, &ctx);
+        ASSERT_TRUE(ag1 != NULL);
+        ASSERT_TRUE(rosie_agent_start_managed(
+            ag1,
+            "Audit :: Read build info || Cleanup :: Optional cleanup || Deploy :: Deploy build",
+            30u, true, true));
+
+        /* Wait until Phase 1 completes and pauses at Checkpoint 1 (ROSIE_AGENT_CONFIRMING)! */
+        for (int i = 0; i < 400 && rosie_agent_get_state(ag1) != ROSIE_AGENT_CONFIRMING; i++) rosie_sleep_ms(5);
+        ASSERT_EQ_INT(rosie_agent_get_state(ag1), ROSIE_AGENT_CONFIRMING);
+
+        /* Simulate full daemon restart: stop & free ag1 completely! */
+        rosie_agent_stop(ag1);
+        rosie_agent_free(ag1);
+
+        /* Boot brand new ag2 and resume directly from disk `task_queue.json`! */
+        RosieAgent *ag2 = rosie_agent_new(&host, &ctx);
+        ASSERT_TRUE(ag2 != NULL);
+        ASSERT_TRUE(rosie_agent_resume_queue(ag2));
+
+        /* Dynamically append Phase 4 mid-flight AND skip Phase 2 ("Optional cleanup")! */
+        ASSERT_TRUE(rosie_agent_add_subtask(ag2, "Audit Final", "Final audit"));
+        rosie_sleep_ms(15);
+        ASSERT_TRUE(rosie_agent_skip_phase(ag2));
+
+        /* Phase 3 finishes -> pauses at Checkpoint before Phase 4 -> approve! */
+        for (int i = 0; i < 400 && rosie_agent_get_state(ag2) != ROSIE_AGENT_CONFIRMING &&
+                        rosie_agent_get_state(ag2) != ROSIE_AGENT_DONE; i++) {
+            rosie_sleep_ms(5);
+        }
+        if (rosie_agent_get_state(ag2) == ROSIE_AGENT_CONFIRMING) {
+            ASSERT_TRUE(rosie_agent_approve(ag2));
+        }
+
+        for (int i = 0; i < 400 && rosie_agent_get_state(ag2) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+        ASSERT_EQ_INT(rosie_agent_get_state(ag2), ROSIE_AGENT_DONE);
+
+        RosieTaskQueue final_q;
+        rosie_agent_copy_queue(ag2, &final_q);
+        ASSERT_TRUE(ctx.saw_carried_fact_in_p3);
+        ASSERT_TRUE(ctx.p3_done && ctx.p4_done);
+        ASSERT_EQ_INT((int)final_q.n_tasks, 4);
+        ASSERT_EQ_INT((int)final_q.phases_completed, 3);
+        ASSERT_EQ_INT((int)final_q.phases_skipped, 1);
+        ASSERT_EQ_INT(final_q.tasks[0].status, ROSIE_TASK_DONE);
+        ASSERT_EQ_INT(final_q.tasks[1].status, ROSIE_TASK_SKIPPED);
+        ASSERT_EQ_INT(final_q.tasks[2].status, ROSIE_TASK_DONE);
+        ASSERT_EQ_INT(final_q.tasks[3].status, ROSIE_TASK_DONE);
+
+        rosie_agent_free(ag2);
+        remove(qpath);
+    }
+
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -5113,6 +5358,7 @@ int main(void) {
     run_case("m16.5: First-Class Chat Core & Remote Chat E2E", test_core_m16_5_first_class_chat_and_remote_sync);
     run_case("m17: Universal CU Bridge, Term, Contracts & Escalate", test_core_m17_universal_cu_bridge_term_contracts_escalation);
     run_case("m18: World Ledger, Anti-Cycle, Drift & Bridge v2",   test_core_m18_world_ledger_anticycle_drift_and_bridge_v2);
+    run_case("m19: Task Queue, Split, Carryover, Controls & Resume", test_core_m19_hierarchical_task_queue_controls_and_resume);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

@@ -1458,6 +1458,20 @@ static void on_runtime_dir_changed(
                 vox_agent_hud_toggle_hub(h->agent_hud);
             } else if (g_ascii_strcasecmp(cmd, "run") == 0 && arg) {
                 rosie_linux_agent_start(h->agent, arg);
+            } else if (g_ascii_strcasecmp(cmd, "plan") == 0 && arg) {
+                rosie_linux_agent_start_managed(h->agent, arg, true, false);
+            } else if (g_ascii_strcasecmp(cmd, "plan-step") == 0 && arg) {
+                rosie_linux_agent_start_managed(h->agent, arg, true, true);
+            } else if (g_ascii_strcasecmp(cmd, "resume-queue") == 0) {
+                rosie_linux_agent_resume_queue(h->agent);
+            } else if (g_ascii_strcasecmp(cmd, "skip") == 0) {
+                rosie_linux_agent_skip_phase(h->agent);
+            } else if (g_ascii_strcasecmp(cmd, "retry") == 0) {
+                rosie_linux_agent_retry_phase(h->agent);
+            } else if (g_ascii_strcasecmp(cmd, "add") == 0 && arg) {
+                rosie_linux_agent_add_subtask(h->agent, NULL, arg);
+            } else if (g_ascii_strcasecmp(cmd, "next") == 0) {
+                rosie_linux_agent_approve(h->agent);
             } else if (g_ascii_strcasecmp(cmd, "skill-save") == 0) {
                 rosie_linux_agent_skill_save(h->agent, arg);
             } else if (g_ascii_strcasecmp(cmd, "skill-refine") == 0) {

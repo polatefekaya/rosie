@@ -59,7 +59,10 @@ typedef enum {
     ROSIE_AVCMD_CHAT_END,
     ROSIE_AVCMD_LOOK_CURSOR,
     ROSIE_AVCMD_SKILL_SAVE,
-    ROSIE_AVCMD_SKILL_REFINE
+    ROSIE_AVCMD_SKILL_REFINE,
+    ROSIE_AVCMD_SKIP_PHASE,
+    ROSIE_AVCMD_RETRY_PHASE,
+    ROSIE_AVCMD_RESUME_QUEUE
 } RosieAgentVoiceCmd;
 
 RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,

@@ -21,7 +21,7 @@ static const char *const k_agent_plan_prompt =
     "Rules:\n"
     "- Deduplicate repeated sentences from spoken transcripts, NEVER split one action into two synonymous lines (e.g. 'Press Escape' + 'Exit fullscreen' is ONE step).\n"
     "- Keep EVERY distinct action requested by the user — NEVER drop the final clause (e.g. 'and then return to the homepage').\n"
-    "- Keep typing and pressing Enter as ONE combined step ('Type \"...\" and press Enter') — NEVER split one multi-sentence message into multiple 'State ...' or 'Write ...' lines!\n"
+    "- Keep typing and pressing Enter as ONE combined step ('Type \"...\" and press Enter') — NEVER split one multi-sentence message or filling one form field into two lines (e.g. 'Enter Service' + 'Enter SVC-904' is ONE line: 'Type \"SVC-904\" into Service')!\n"
     "- Keep each step concise, one concrete action per line (no numbering, no markdown, no bullets).\n"
     "- Example input: 'switch to workspace 2, open youtube.com, click the search bar, type lofi beats and press enter'\n"
     "  Output:\n"
@@ -54,13 +54,20 @@ struct RosieAgent {
     void              *host_ctx;
     RosieCuMemory      mem;
     RosieCuLedger      ledger;
+    RosieTaskQueue     queue;
     RosieCuExecutor    exec;
     RosieAaptTree      aapt;
     RosieUiJitGraph    uijit;
     char               uijit_path[512];
     char               skills_dir[512];
+    char               queue_path[512];
 
-    int                job_kind; /* 0 = mission, 1 = skill save, 2 = skill refine */
+    int                job_kind; /* 0 = mission, 1 = skill save, 2 = skill refine, 3 = resume queue */
+    bool               force_split_req;
+    bool               checkpoint_mode_req;
+    bool               phase_skip_req;
+    bool               phase_retry_req;
+    char               active_phase_goal[512];
     char               skill_req_arg[256];
     char               active_skill_playbook[2048];
     char               last_completed_goal[512];
@@ -631,7 +638,15 @@ static void build_step_prompt(const RosieAgent *a,
     RosieStr s;
     rosie_str_init(&s, 2048);
 
-    rosie_str_append_fmt(&s, "GOAL: %s\nSTEP: %u/%u\n", a->snap.goal, a->snap.step, a->snap.max_steps);
+    const char *effective_goal = (a->queue.n_tasks > 1u && a->active_phase_goal[0])
+                                 ? a->active_phase_goal : a->snap.goal;
+    rosie_str_append_fmt(&s, "GOAL: %s\nSTEP: %u/%u\n", effective_goal, a->snap.step, a->snap.max_steps);
+    if (a->queue.n_tasks > 1u) {
+        char qbuf[720] = "";
+        if (rosie_cu_queue_format_handoff(&a->queue, qbuf, sizeof(qbuf)) > 0u && qbuf[0]) {
+            rosie_str_append(&s, qbuf);
+        }
+    }
     if (a->active_skill_playbook[0]) {
         rosie_str_append_fmt(&s, "ACTIVE_SKILL_PLAYBOOK (follow these adaptive steps!):\n%.900s\n",
                              a->active_skill_playbook);
@@ -1094,6 +1109,27 @@ static bool goal_is_single_clause(const char *goal) {
     return true;
 }
 
+static void agent_persist_queue_locked(const RosieAgent *a) {
+    if (a && a->queue_path[0] && a->queue.n_tasks > 0u) {
+        (void)rosie_cu_queue_save(&a->queue, a->queue_path);
+    }
+}
+
+static void agent_sync_queue_snap_locked(RosieAgent *a) {
+    if (!a) return;
+    a->snap.phase_total           = a->queue.n_tasks;
+    a->snap.queue_checkpoint_mode = a->queue.checkpoint_mode;
+    const RosieSubTask *cur = rosie_cu_queue_current_const(&a->queue);
+    if (cur) {
+        a->snap.phase_idx = a->queue.active_idx + 1u;
+        rosie_strlcpy(a->snap.phase_title, cur->title, sizeof(a->snap.phase_title));
+        rosie_strlcpy(a->active_phase_goal, cur->goal, sizeof(a->active_phase_goal));
+    } else {
+        a->snap.phase_idx = a->queue.n_tasks;
+        a->snap.phase_title[0] = '\0';
+    }
+}
+
 static void *agent_worker_main(void *arg) {
     RosieAgent *a = (RosieAgent *)arg;
     if (a->job_kind == 1 || a->job_kind == 2) {
@@ -1105,7 +1141,7 @@ static void *agent_worker_main(void *arg) {
 
     /* Milestone 15: Live Semantic Markdown Skills matching (<1 ms trigger -> semantic catalog fallback) */
     char skill_catalog[640] = "";
-    {
+    if (a->job_kind == 0) {
         char sdir[512] = "";
         if (a->skills_dir[0]) rosie_strlcpy(sdir, a->skills_dir, sizeof(sdir));
         else {
@@ -1131,47 +1167,199 @@ static void *agent_worker_main(void *arg) {
         }
     }
 
-    /* Step 0: Fast 1-shot Goal-to-Checklist Decomposition (skipped on simple 1-clause goals!) */
-    if (!a->active_skill_playbook[0] && goal_is_single_clause(a->snap.goal)) {
+    /* Milestone 19: Hierarchical Mission Splitting into Manageable Sub-Tasks (`RosieTaskQueue`)!
+     * Short single-phase goals bypass the splitter at 0 ms overhead; complex/explicit goals split cleanly! */
+    if (a->job_kind == 0) {
         pthread_mutex_lock(&a->mu);
-        rosie_strlcpy(a->plan_steps[0], a->snap.goal, sizeof(a->plan_steps[0]));
-        a->n_plan_steps = 1u;
-        a->plan_idx     = 0u;
-        rosie_cu_ledger_add_milestone(&a->ledger, a->plan_steps[0]);
-        pthread_mutex_unlock(&a->mu);
-    } else if (a->host.decide_next && !atomic_load(&a->stop_req)) {
-        pthread_mutex_lock(&a->mu);
-        a->snap.phase = ROSIE_APHASE_PLANNING;
-        if (!a->active_skill_playbook[0]) {
-            rosie_strlcpy(a->snap.status_line, "Planning steps", sizeof(a->snap.status_line));
-            agent_emit_snapshot_locked(a);
-        }
+        rosie_cu_queue_init(&a->queue, a->snap.goal, a->checkpoint_mode_req);
+        uint32_t exp_n = rosie_cu_queue_parse_explicit(&a->queue, a->snap.goal);
+        bool want_llm_split = (exp_n == 0u) && !a->active_skill_playbook[0] &&
+                              (a->force_split_req ||
+                               (a->host.task_auto_split && rosie_cu_queue_should_split(a->snap.goal)));
         pthread_mutex_unlock(&a->mu);
 
-        char plan_prompt[2048];
-        if (a->active_skill_playbook[0]) {
-            snprintf(plan_prompt, sizeof(plan_prompt),
-                     "USER GOAL: %.480s\n\nMATCHED_SKILL_PLAYBOOK:\n%.1200s",
-                     a->snap.goal, a->active_skill_playbook);
-        } else if (skill_catalog[0]) {
-            snprintf(plan_prompt, sizeof(plan_prompt),
-                     "USER GOAL: %.480s\n\nAVAILABLE_SKILLS (use if relevant):\n%.512s",
-                     a->snap.goal, skill_catalog);
-        } else {
-            snprintf(plan_prompt, sizeof(plan_prompt), "USER GOAL: %.480s", a->snap.goal);
-        }
-        char plan_raw[1536] = "";
-        if (a->host.decide_next(a->host_ctx, k_agent_plan_prompt, plan_prompt, plan_raw, sizeof(plan_raw))) {
+        if (want_llm_split && a->host.decide_next && !atomic_load(&a->stop_req)) {
             pthread_mutex_lock(&a->mu);
-            parse_plan_lines(a, plan_raw);
-            for (uint32_t mi = 0u; mi < a->n_plan_steps; mi++) {
-                rosie_cu_ledger_add_milestone(&a->ledger, a->plan_steps[mi]);
-            }
+            a->snap.phase = ROSIE_APHASE_PLANNING;
+            rosie_strlcpy(a->snap.status_line, "Splitting mission into manageable phases", sizeof(a->snap.status_line));
+            agent_emit_snapshot_locked(a);
             pthread_mutex_unlock(&a->mu);
+
+            char split_raw[1536] = "";
+            if (a->host.decide_next(a->host_ctx, rosie_cu_queue_splitter_prompt(),
+                                    a->snap.goal, split_raw, sizeof(split_raw))) {
+                RosieTaskQueue tmp_q;
+                rosie_cu_queue_init(&tmp_q, a->snap.goal, a->checkpoint_mode_req);
+                if (rosie_cu_queue_parse_llm_phases(&tmp_q, split_raw) > 0u) {
+                    pthread_mutex_lock(&a->mu);
+                    /* Preserve any tasks dynamically appended via rosie_agent_add_subtask() during splitting! */
+                    for (uint32_t di = 0u; di < a->queue.n_tasks; di++) {
+                        (void)rosie_cu_queue_add_task(&tmp_q, a->queue.tasks[di].title,
+                                                      a->queue.tasks[di].goal,
+                                                      a->queue.tasks[di].expected_output,
+                                                      a->queue.tasks[di].step_budget);
+                    }
+                    a->queue = tmp_q;
+                    pthread_mutex_unlock(&a->mu);
+                }
+            }
         }
+
+        pthread_mutex_lock(&a->mu);
+        if (a->queue.n_tasks == 0u) {
+            (void)rosie_cu_queue_add_task(&a->queue, NULL, a->snap.goal, NULL, a->snap.max_steps);
+        } else if (a->queue.n_tasks > 1u) {
+            uint32_t total_budget = 0u;
+            for (uint32_t i = 0u; i < a->queue.n_tasks; i++) total_budget += a->queue.tasks[i].step_budget;
+            if (total_budget > a->snap.max_steps) {
+                a->snap.max_steps = (total_budget <= ROSIE_AGENT_MAX_STEPS) ? total_budget : ROSIE_AGENT_MAX_STEPS;
+            }
+        }
+        agent_sync_queue_snap_locked(a);
+        agent_persist_queue_locked(a);
+        pthread_mutex_unlock(&a->mu);
+    } else {
+        /* Resuming persisted queue: ensure max_steps accommodates remaining phase budgets */
+        pthread_mutex_lock(&a->mu);
+        uint32_t rem_budget = 0u;
+        for (uint32_t i = a->queue.active_idx; i < a->queue.n_tasks; i++) {
+            if (a->queue.tasks[i].status != ROSIE_TASK_DONE &&
+                a->queue.tasks[i].status != ROSIE_TASK_SKIPPED) {
+                rem_budget += a->queue.tasks[i].step_budget;
+            }
+        }
+        if (rem_budget > a->snap.max_steps) {
+            a->snap.max_steps = (rem_budget <= ROSIE_AGENT_MAX_STEPS) ? rem_budget : ROSIE_AGENT_MAX_STEPS;
+        }
+        agent_sync_queue_snap_locked(a);
+        pthread_mutex_unlock(&a->mu);
     }
 
+    char last_phase_done_msg[220] = "All phases completed.";
+
+    /* Outer Hierarchical Phase Supervisor Loop (runs 1 iteration for single-phase goals, N for split missions!) */
     for (;;) {
+        pthread_mutex_lock(&a->mu);
+        if (atomic_load(&a->stop_req)) {
+            a->snap.state = ROSIE_AGENT_STOPPED;
+            rosie_strlcpy(a->snap.status_line, "Stopped by user", sizeof(a->snap.status_line));
+            agent_persist_queue_locked(a);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            break;
+        }
+        while (a->queue.active_idx < a->queue.n_tasks &&
+               (a->queue.tasks[a->queue.active_idx].status == ROSIE_TASK_DONE ||
+                a->queue.tasks[a->queue.active_idx].status == ROSIE_TASK_SKIPPED)) {
+            a->queue.active_idx++;
+        }
+        RosieSubTask *cur_phase = rosie_cu_queue_current(&a->queue);
+        if (!cur_phase) {
+            agent_sync_queue_snap_locked(a);
+            agent_persist_queue_locked(a);
+            agent_snapshot_completed_mission_locked(a);
+            a->snap.state = ROSIE_AGENT_DONE;
+            a->snap.phase = ROSIE_APHASE_DONE;
+            rosie_strlcpy(a->snap.channel, "Done", sizeof(a->snap.channel));
+            rosie_strlcpy(a->snap.status_line, last_phase_done_msg, sizeof(a->snap.status_line));
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            if (a->host.notify_user) {
+                a->host.notify_user(a->host_ctx, "Rosie Finished", last_phase_done_msg, false, false);
+            }
+            break;
+        }
+
+        bool is_multi_phase = (a->queue.n_tasks > 1u);
+        rosie_cu_queue_mark_running(&a->queue);
+        agent_sync_queue_snap_locked(a);
+        char phase_goal[512];
+        rosie_strlcpy(phase_goal, cur_phase->goal, sizeof(phase_goal));
+        uint32_t phase_budget = is_multi_phase ? cur_phase->step_budget : a->snap.max_steps;
+        if (phase_budget < 4u) phase_budget = 4u;
+        uint32_t phase_steps_taken = 0u;
+
+        /* Fresh per-phase local context seeded with ALL verified carried-over queue facts! */
+        a->n_plan_steps        = 0u;
+        a->plan_idx            = 0u;
+        a->unchanged_streak    = 0u;
+        a->backstep_count      = 0u;
+        a->watch_streak        = 0u;
+        a->n_banned_sigs       = 0u;
+        a->done_reject_count   = 0u;
+        a->had_mutating_action = false;
+        a->last_mutating_ok    = false;
+        a->escalated_last_step = false;
+        a->cycle_triggered     = false;
+        a->phase_skip_req      = false;
+        a->phase_retry_req     = false;
+        a->last_typed_text[0]  = '\0';
+        a->last_act_sig[0]     = '\0';
+        a->last_act_ok         = false;
+        a->last_shell_out[0]   = '\0';
+        a->last_read_text[0]   = '\0';
+        a->last_diff_text[0]   = '\0';
+        rosie_cu_ledger_init(&a->ledger);
+        rosie_cu_queue_seed_ledger(&a->queue, &a->ledger);
+        a->snap.ledger_facts = a->ledger.n_facts;
+        if (is_multi_phase) {
+            snprintf(a->snap.status_line, sizeof(a->snap.status_line),
+                     "Phase %u/%u: %.140s", a->queue.active_idx + 1u, a->queue.n_tasks, cur_phase->title);
+        }
+        agent_persist_queue_locked(a);
+        agent_emit_snapshot_locked(a);
+        pthread_mutex_unlock(&a->mu);
+
+        /* Step 0 (Per-Phase): Fast 1-shot Goal-to-Checklist Decomposition (skipped on simple 1-clause goals!) */
+        if (!a->active_skill_playbook[0] && goal_is_single_clause(phase_goal)) {
+            pthread_mutex_lock(&a->mu);
+            rosie_strlcpy(a->plan_steps[0], phase_goal, sizeof(a->plan_steps[0]));
+            a->n_plan_steps = 1u;
+            a->plan_idx     = 0u;
+            rosie_cu_ledger_add_milestone(&a->ledger, a->plan_steps[0]);
+            pthread_mutex_unlock(&a->mu);
+        } else if (a->host.decide_next && !atomic_load(&a->stop_req)) {
+            pthread_mutex_lock(&a->mu);
+            a->snap.phase = ROSIE_APHASE_PLANNING;
+            if (!a->active_skill_playbook[0]) {
+                rosie_strlcpy(a->snap.status_line, "Planning steps", sizeof(a->snap.status_line));
+                agent_emit_snapshot_locked(a);
+            }
+            pthread_mutex_unlock(&a->mu);
+
+            char plan_prompt[2400];
+            if (a->active_skill_playbook[0]) {
+                snprintf(plan_prompt, sizeof(plan_prompt),
+                         "USER GOAL: %.480s\n\nMATCHED_SKILL_PLAYBOOK:\n%.1200s",
+                         phase_goal, a->active_skill_playbook);
+            } else if (is_multi_phase) {
+                char qh[700] = "";
+                pthread_mutex_lock(&a->mu);
+                (void)rosie_cu_queue_format_handoff(&a->queue, qh, sizeof(qh));
+                pthread_mutex_unlock(&a->mu);
+                snprintf(plan_prompt, sizeof(plan_prompt),
+                         "USER GOAL: %.480s\n\n%.700s", phase_goal, qh);
+            } else if (skill_catalog[0]) {
+                snprintf(plan_prompt, sizeof(plan_prompt),
+                         "USER GOAL: %.480s\n\nAVAILABLE_SKILLS (use if relevant):\n%.512s",
+                         phase_goal, skill_catalog);
+            } else {
+                snprintf(plan_prompt, sizeof(plan_prompt), "USER GOAL: %.480s", phase_goal);
+            }
+            char plan_raw[1536] = "";
+            if (a->host.decide_next(a->host_ctx, k_agent_plan_prompt, plan_prompt, plan_raw, sizeof(plan_raw))) {
+                pthread_mutex_lock(&a->mu);
+                parse_plan_lines(a, plan_raw);
+                for (uint32_t mi = 0u; mi < a->n_plan_steps; mi++) {
+                    rosie_cu_ledger_add_milestone(&a->ledger, a->plan_steps[mi]);
+                }
+                pthread_mutex_unlock(&a->mu);
+            }
+        }
+
+        bool mission_finished_or_aborted = false;
+
+        for (;;) {
         pthread_mutex_lock(&a->mu);
         while (a->pause_req && !atomic_load(&a->stop_req)) {
             a->snap.state = ROSIE_AGENT_PAUSED;
@@ -1182,23 +1370,65 @@ static void *agent_worker_main(void *arg) {
         if (atomic_load(&a->stop_req)) {
             a->snap.state = ROSIE_AGENT_STOPPED;
             rosie_strlcpy(a->snap.status_line, "Stopped by user", sizeof(a->snap.status_line));
+            agent_persist_queue_locked(a);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            mission_finished_or_aborted = true;
+            break;
+        }
+        if (a->phase_skip_req) {
+            a->phase_skip_req = false;
+            rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
+            rosie_cu_queue_skip_current(&a->queue, "Skipped by user");
+            (void)rosie_cu_queue_advance(&a->queue);
+            agent_sync_queue_snap_locked(a);
+            agent_persist_queue_locked(a);
+            agent_push_trail_locked(a, a->snap.step, "Queue", "Skipped phase", "skipped", true);
             agent_emit_snapshot_locked(a);
             pthread_mutex_unlock(&a->mu);
             break;
         }
-        if (a->snap.step >= a->snap.max_steps) {
+        if (a->phase_retry_req) {
+            a->phase_retry_req = false;
+            rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
+            rosie_cu_queue_retry_current(&a->queue);
+            agent_persist_queue_locked(a);
+            agent_push_trail_locked(a, a->snap.step, "Queue", "Retrying phase", "retry", true);
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            break;
+        }
+        if (phase_steps_taken >= phase_budget || a->snap.step >= ROSIE_AGENT_MAX_STEPS) {
+            rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
+            RosieSubTask *pt = rosie_cu_queue_current(&a->queue);
+            if (a->queue.n_tasks > 1u && pt && pt->retries < pt->max_retries &&
+                a->snap.step + 4u <= ROSIE_AGENT_MAX_STEPS) {
+                rosie_cu_queue_retry_current(&a->queue);
+                rosie_strlcpy(a->recovery_hint,
+                              "Phase retry: previous attempt hit step budget — check CARRIED_FACTS and take the direct path!",
+                              sizeof(a->recovery_hint));
+                agent_persist_queue_locked(a);
+                agent_push_trail_locked(a, a->snap.step, "Queue", "Auto-retrying phase", "retry", false);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                break;
+            }
+            rosie_cu_queue_fail_current(&a->queue, "Reached step cap", phase_steps_taken);
+            agent_persist_queue_locked(a);
             a->snap.state = ROSIE_AGENT_FAILED;
             snprintf(a->snap.status_line, sizeof(a->snap.status_line),
-                     "Reached step cap (%u) — use 'rosie agent reply' to guide next step", a->snap.max_steps);
+                     "Reached step cap (%u) — use 'rosie agent resume-queue' or 'retry'", a->snap.max_steps);
             agent_emit_snapshot_locked(a);
             pthread_mutex_unlock(&a->mu);
             if (a->host.notify_user) {
                 a->host.notify_user(a->host_ctx, "Rosie Agent Paused", a->snap.status_line, false, false);
             }
+            mission_finished_or_aborted = true;
             break;
         }
 
         a->snap.step++;
+        phase_steps_taken++;
         uint32_t cur_step = a->snap.step;
         a->snap.state = ROSIE_AGENT_RUNNING;
         rosie_strlcpy(a->snap.channel, "Observe", sizeof(a->snap.channel));
@@ -1571,7 +1801,94 @@ static void *agent_worker_main(void *arg) {
                 if (a->uijit_path[0] && a->uijit.n_edges > 0u) {
                     (void)rosie_uijit_save(&a->uijit, a->uijit_path);
                 }
+
+                /* Milestone 19: Absorb phase facts & advance hierarchical queue (or checkpoint pause!) */
                 pthread_mutex_lock(&a->mu);
+                (void)rosie_cu_ledger_ingest_text(&a->ledger, "phase", msg);
+                rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
+                a->snap.ledger_facts = a->queue.n_facts > a->ledger.n_facts ? a->queue.n_facts : a->ledger.n_facts;
+                rosie_strlcpy(last_phase_done_msg, msg, sizeof(last_phase_done_msg));
+                rosie_cu_queue_complete_current(&a->queue, msg, phase_steps_taken);
+                bool has_more_phases = (a->queue.n_tasks > 1u) && rosie_cu_queue_advance(&a->queue);
+                agent_sync_queue_snap_locked(a);
+                if (has_more_phases) {
+                    char psum[128];
+                    snprintf(psum, sizeof(psum), "Phase %u/%u done: %.72s",
+                             a->queue.active_idx, a->queue.n_tasks, msg);
+                    agent_push_trail_locked(a, cur_step, "Phase", psum, "done", true);
+                    rosie_strlcpy(a->snap.last_notice, psum, sizeof(a->snap.last_notice));
+                    bool want_ckpt = a->queue.checkpoint_mode;
+                    if (want_ckpt) {
+                        RosieSubTask *nxt = rosie_cu_queue_current(&a->queue);
+                        if (nxt) nxt->status = ROSIE_TASK_CHECKPOINT;
+                        agent_persist_queue_locked(a);
+                        a->confirm_answered = false;
+                        a->confirm_approved = false;
+                        a->phase_skip_req   = false;
+                        a->phase_retry_req  = false;
+                        a->snap.state = ROSIE_AGENT_CONFIRMING;
+                        a->snap.phase = ROSIE_APHASE_ASKING;
+                        rosie_strlcpy(a->snap.channel, "Checkpoint", sizeof(a->snap.channel));
+                        snprintf(a->snap.prompt_text, sizeof(a->snap.prompt_text),
+                                 "Phase %u/%u done (%.60s). Continue to Phase %u: %.60s?",
+                                 a->queue.active_idx, a->queue.n_tasks, msg,
+                                 a->queue.active_idx + 1u, nxt ? nxt->title : "next");
+                        rosie_strlcpy(a->snap.status_line, a->snap.prompt_text, sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+
+                        if (a->host.notify_user) {
+                            a->host.notify_user(a->host_ctx, "Rosie Phase Checkpoint", a->snap.prompt_text, false, true);
+                        }
+
+                        pthread_mutex_lock(&a->mu);
+                        while (!a->confirm_answered && !a->phase_skip_req && !a->phase_retry_req &&
+                               !atomic_load(&a->stop_req)) {
+                            pthread_cond_wait(&a->cv, &a->mu);
+                        }
+                        a->snap.prompt_text[0] = '\0';
+                        if (atomic_load(&a->stop_req)) {
+                            /* Keep queue persisted at NEXT phase so `resume-queue` picks up cleanly! */
+                            agent_persist_queue_locked(a);
+                            a->snap.state = ROSIE_AGENT_STOPPED;
+                            rosie_strlcpy(a->snap.status_line, "Paused at checkpoint — saved for resume", sizeof(a->snap.status_line));
+                            agent_emit_snapshot_locked(a);
+                            pthread_mutex_unlock(&a->mu);
+                            mission_finished_or_aborted = true;
+                            goto exit_phase_inner;
+                        }
+                        if (a->phase_retry_req) {
+                            a->phase_retry_req = false;
+                            if (a->queue.active_idx > 0u) a->queue.active_idx--;
+                            rosie_cu_queue_retry_current(&a->queue);
+                            agent_sync_queue_snap_locked(a);
+                            agent_persist_queue_locked(a);
+                        } else if (a->phase_skip_req || (a->confirm_answered && !a->confirm_approved)) {
+                            a->phase_skip_req = false;
+                            rosie_cu_queue_skip_current(&a->queue, "Skipped at checkpoint");
+                            (void)rosie_cu_queue_advance(&a->queue);
+                            agent_sync_queue_snap_locked(a);
+                            agent_persist_queue_locked(a);
+                        } else {
+                            RosieSubTask *nx2 = rosie_cu_queue_current(&a->queue);
+                            if (nx2 && nx2->status == ROSIE_TASK_CHECKPOINT) nx2->status = ROSIE_TASK_PENDING;
+                            agent_persist_queue_locked(a);
+                        }
+                        a->snap.state = ROSIE_AGENT_RUNNING;
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        goto exit_phase_inner;
+                    }
+                    agent_persist_queue_locked(a);
+                    agent_emit_snapshot_locked(a);
+                    pthread_mutex_unlock(&a->mu);
+                    if (a->host.notify_user) {
+                        a->host.notify_user(a->host_ctx, "Rosie Phase Complete", psum, false, false);
+                    }
+                    goto exit_phase_inner;
+                }
+
+                agent_persist_queue_locked(a);
                 agent_push_trail_locked(a, cur_step, "Done", msg, "done", true);
                 agent_snapshot_completed_mission_locked(a);
                 a->snap.state = ROSIE_AGENT_DONE;
@@ -1590,6 +1907,20 @@ static void *agent_worker_main(void *arg) {
             case ROSIE_AG_ABORT: {
                 const char *msg = act.arg1[0] ? act.arg1 : "Aborted.";
                 pthread_mutex_lock(&a->mu);
+                rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
+                RosieSubTask *pt = rosie_cu_queue_current(&a->queue);
+                if (a->queue.n_tasks > 1u && pt && pt->retries < pt->max_retries) {
+                    rosie_cu_queue_retry_current(&a->queue);
+                    snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                             "Previous phase attempt aborted (%.100s) — retry with a fresh approach!", msg);
+                    agent_persist_queue_locked(a);
+                    agent_push_trail_locked(a, cur_step, "Queue", "Retrying aborted phase", "retry", false);
+                    agent_emit_snapshot_locked(a);
+                    pthread_mutex_unlock(&a->mu);
+                    goto exit_phase_inner;
+                }
+                rosie_cu_queue_fail_current(&a->queue, msg, phase_steps_taken);
+                agent_persist_queue_locked(a);
                 agent_push_trail_locked(a, cur_step, "Abort", msg, "aborted", false);
                 a->snap.state = ROSIE_AGENT_FAILED;
                 rosie_strlcpy(a->snap.status_line, msg, sizeof(a->snap.status_line));
@@ -1663,6 +1994,7 @@ static void *agent_worker_main(void *arg) {
                     agent_push_trail_locked(a, cur_step, "Ask", step_desc, "replied", true);
                     a->unchanged_streak = 0u;
                     a->n_banned_sigs = 0u;
+                    a->ledger.n_dead_pairs = 0u;
                     a->recovery_hint[0] = '\0';
                 }
                 a->reply_pending = false;
@@ -1882,6 +2214,10 @@ static void *agent_worker_main(void *arg) {
                 }
                 uint64_t rts = (uint64_t)rosie_time_monotonic_us();
                 pthread_mutex_lock(&a->mu);
+                char rs_sig[128];
+                snprintf(rs_sig, sizeof(rs_sig), "RS:%.48s:%.48s", scene->app_id, scene->url);
+                bool same_rs = (strcmp(rs_sig, a->last_act_sig) == 0);
+                rosie_strlcpy(a->last_act_sig, rs_sig, sizeof(a->last_act_sig));
                 a->snap.tool_hits++;
                 if (ok) {
                     rosie_strlcpy(a->last_read_text, rbuf, sizeof(a->last_read_text));
@@ -1891,15 +2227,24 @@ static void *agent_worker_main(void *arg) {
                                          scene->win_id, (RosieCuRect){ 0, 0, 0, 0 }, rts);
                     (void)rosie_cu_ledger_ingest_text(&a->ledger, chan, rbuf);
                     a->snap.ledger_facts = a->ledger.n_facts;
-                    if (a->plan_idx < a->n_plan_steps) {
-                        a->plan_idx++;
-                        rosie_cu_ledger_complete_active(&a->ledger, step_desc, scene);
+                    if (!same_rs) {
+                        if (a->plan_idx < a->n_plan_steps) {
+                            a->plan_idx++;
+                            rosie_cu_ledger_complete_active(&a->ledger, step_desc, scene);
+                        }
+                        a->unchanged_streak = 0u;
+                    } else {
+                        a->unchanged_streak++;
+                        rosie_strlcpy(
+                            a->recovery_hint,
+                            "You ALREADY read this screen/terminal text into SCREEN_OR_TERMINAL_TEXT above! Do NOT call READ_SCREEN again — use the text for the next step or emit DONE now.",
+                            sizeof(a->recovery_hint)
+                        );
                     }
-                    a->unchanged_streak = 0u;
                 } else {
                     a->unchanged_streak++;
                 }
-                agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "ok" : "empty", ok);
+                agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? (same_rs ? "already-read" : "ok") : "empty", ok);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
                 continue;
@@ -2615,7 +2960,11 @@ static void *agent_worker_main(void *arg) {
         agent_push_trail_locked(a, cur_step, from_uijit ? "JIT" : chan, step_desc, outcome, step_ok);
         agent_emit_snapshot_locked(a);
         pthread_mutex_unlock(&a->mu);
-    }
+        } /* end inner phase step loop */
+
+    exit_phase_inner:
+        if (mission_finished_or_aborted) break;
+    } /* end outer hierarchical phase loop */
 
     free(scene);
     return NULL;
@@ -2631,6 +2980,7 @@ RosieAgent *rosie_agent_new(const RosieAgentHost *host, void *host_ctx) {
     a->host_ctx = host_ctx;
     rosie_cu_mem_init(&a->mem);
     rosie_cu_ledger_init(&a->ledger);
+    rosie_cu_queue_init(&a->queue, "", host->task_checkpoint_mode);
     rosie_cu_exec_init(&a->exec, host->input);
     rosie_aapt_init(&a->aapt);
     rosie_uijit_init(&a->uijit);
@@ -2640,6 +2990,9 @@ RosieAgent *rosie_agent_new(const RosieAgentHost *host, void *host_ctx) {
     }
     if (host->skills_dir && host->skills_dir[0]) {
         rosie_strlcpy(a->skills_dir, host->skills_dir, sizeof(a->skills_dir));
+    }
+    if (host->queue_path && host->queue_path[0]) {
+        rosie_strlcpy(a->queue_path, host->queue_path, sizeof(a->queue_path));
     }
     pthread_mutex_init(&a->mu, NULL);
     pthread_cond_init(&a->cv, NULL);
@@ -2661,7 +3014,8 @@ void rosie_agent_free(RosieAgent *a) {
     free(a);
 }
 
-bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
+bool rosie_agent_start_managed(RosieAgent *a, const char *goal, uint32_t max_steps,
+                               bool force_split, bool checkpoint_mode) {
     if (!a || !goal || !*goal) return false;
     /* Cleanly join any previously finished mission thread before starting a new one */
     pthread_mutex_lock(&a->mu);
@@ -2684,7 +3038,12 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     rosie_strlcpy(a->snap.goal, goal, sizeof(a->snap.goal));
     rosie_strlcpy(a->snap.channel, "Start", sizeof(a->snap.channel));
     snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Starting: %.160s", goal);
-    a->job_kind = 0;
+    a->job_kind            = 0;
+    a->force_split_req     = force_split;
+    a->checkpoint_mode_req = checkpoint_mode;
+    a->phase_skip_req      = false;
+    a->phase_retry_req     = false;
+    a->active_phase_goal[0] = '\0';
     a->skill_req_arg[0] = '\0';
     a->active_skill_playbook[0] = '\0';
     a->pause_req = false;
@@ -2736,6 +3095,113 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
     a->snap.state = ROSIE_AGENT_FAILED;
     pthread_mutex_unlock(&a->mu);
     return false;
+}
+
+bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
+    if (!a) return false;
+    return rosie_agent_start_managed(a, goal, max_steps, false, a->host.task_checkpoint_mode);
+}
+
+bool rosie_agent_resume_queue(RosieAgent *a) {
+    if (!a || !a->queue_path[0]) return false;
+    pthread_mutex_lock(&a->mu);
+    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
+        a->snap.state == ROSIE_AGENT_CONFIRMING || a->snap.state == ROSIE_AGENT_ASKING ||
+        a->snap.state == ROSIE_AGENT_PAUSED) {
+        pthread_mutex_unlock(&a->mu);
+        return false;
+    }
+    bool old_alive = a->thread_alive;
+    pthread_t old_th = a->thread;
+    a->thread_alive = false;
+    pthread_mutex_unlock(&a->mu);
+    if (old_alive) pthread_join(old_th, NULL);
+
+    RosieTaskQueue loaded;
+    if (!rosie_cu_queue_load(&loaded, a->queue_path) || !rosie_cu_queue_has_remaining(&loaded)) {
+        return false;
+    }
+
+    pthread_mutex_lock(&a->mu);
+    a->queue = loaded;
+    memset(&a->snap, 0, sizeof(a->snap));
+    a->snap.state = ROSIE_AGENT_RUNNING;
+    a->snap.max_steps = ROSIE_AGENT_MAX_STEPS;
+    rosie_strlcpy(a->snap.goal, a->queue.mission_goal, sizeof(a->snap.goal));
+    rosie_strlcpy(a->snap.channel, "Resume", sizeof(a->snap.channel));
+    snprintf(a->snap.status_line, sizeof(a->snap.status_line),
+             "Resuming phase %u/%u", a->queue.active_idx + 1u, a->queue.n_tasks);
+    a->job_kind            = 3;
+    a->force_split_req     = false;
+    a->checkpoint_mode_req = a->queue.checkpoint_mode;
+    a->phase_skip_req      = false;
+    a->phase_retry_req     = false;
+    a->pause_req           = false;
+    a->confirm_answered    = false;
+    a->confirm_approved    = false;
+    a->reply_pending       = false;
+    a->asked_once          = false;
+    a->steer_notes[0]      = '\0';
+    a->recovery_hint[0]    = '\0';
+    atomic_store(&a->stop_req, false);
+    rosie_cu_exec_clear_kill(&a->exec);
+    rosie_cu_mem_init(&a->mem);
+    rosie_cu_ledger_init(&a->ledger);
+    rosie_cu_queue_seed_ledger(&a->queue, &a->ledger);
+    agent_sync_queue_snap_locked(a);
+
+    if (pthread_create(&a->thread, NULL, agent_worker_main, a) == 0) {
+        a->thread_alive = true;
+        agent_emit_snapshot_locked(a);
+        pthread_mutex_unlock(&a->mu);
+        return true;
+    }
+    a->snap.state = ROSIE_AGENT_FAILED;
+    pthread_mutex_unlock(&a->mu);
+    return false;
+}
+
+bool rosie_agent_skip_phase(RosieAgent *a) {
+    if (!a) return false;
+    pthread_mutex_lock(&a->mu);
+    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
+        a->snap.state == ROSIE_AGENT_CONFIRMING || a->snap.state == ROSIE_AGENT_PAUSED) {
+        a->phase_skip_req = true;
+        a->pause_req      = false;
+        pthread_cond_broadcast(&a->cv);
+        pthread_mutex_unlock(&a->mu);
+        return true;
+    }
+    pthread_mutex_unlock(&a->mu);
+    return false;
+}
+
+bool rosie_agent_retry_phase(RosieAgent *a) {
+    if (!a) return false;
+    pthread_mutex_lock(&a->mu);
+    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
+        a->snap.state == ROSIE_AGENT_CONFIRMING || a->snap.state == ROSIE_AGENT_PAUSED) {
+        a->phase_retry_req = true;
+        a->pause_req       = false;
+        pthread_cond_broadcast(&a->cv);
+        pthread_mutex_unlock(&a->mu);
+        return true;
+    }
+    pthread_mutex_unlock(&a->mu);
+    return false;
+}
+
+bool rosie_agent_add_subtask(RosieAgent *a, const char *title, const char *goal) {
+    if (!a || !goal || !*goal) return false;
+    pthread_mutex_lock(&a->mu);
+    bool ok = rosie_cu_queue_add_task(&a->queue, title, goal, NULL, ROSIE_QUEUE_DEFAULT_BUDGET);
+    if (ok) {
+        a->snap.phase_total = a->queue.n_tasks;
+        agent_persist_queue_locked(a);
+        agent_emit_snapshot_locked(a);
+    }
+    pthread_mutex_unlock(&a->mu);
+    return ok;
 }
 
 static bool agent_start_skill_job(RosieAgent *a, int kind, const char *arg) {
@@ -2851,6 +3317,7 @@ bool rosie_agent_steer(RosieAgent *a, const char *note) {
         rosie_strlcpy(a->steer_notes, note, sizeof(a->steer_notes));
         a->unchanged_streak = 0u;
         a->n_banned_sigs    = 0u;
+        a->ledger.n_dead_pairs = 0u;
         a->recovery_hint[0] = '\0';
         snprintf(a->snap.last_notice, sizeof(a->snap.last_notice), "Steering: %.160s", note);
         agent_emit_snapshot_locked(a);
@@ -2926,6 +3393,19 @@ const RosieUiJitGraph *rosie_agent_get_uijit(const RosieAgent *a) {
 
 const RosieCuLedger *rosie_agent_get_ledger(const RosieAgent *a) {
     return a ? &a->ledger : NULL;
+}
+
+const RosieTaskQueue *rosie_agent_get_queue(const RosieAgent *a) {
+    return a ? &a->queue : NULL;
+}
+
+void rosie_agent_copy_queue(RosieAgent *a, RosieTaskQueue *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!a) return;
+    pthread_mutex_lock(&a->mu);
+    *out = a->queue;
+    pthread_mutex_unlock(&a->mu);
 }
 
 bool rosie_agent_add_aapt_rules(RosieAgent *a, const char *spec_text) {

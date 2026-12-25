@@ -522,6 +522,22 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
         free(folded_raw);
         return ROSIE_AVCMD_HUB;
     }
+    if (rosie_str_eq(f, "skip phase") || rosie_str_eq(f, "skip step") ||
+        rosie_str_eq(f, "next phase") || rosie_str_eq(f, "sonraki aşama") ||
+        rosie_str_eq(f, "aşamayı geç")) {
+        free(folded_raw);
+        return ROSIE_AVCMD_SKIP_PHASE;
+    }
+    if (rosie_str_eq(f, "retry phase") || rosie_str_eq(f, "retry step") ||
+        rosie_str_eq(f, "aşamayı tekrarla") || rosie_str_eq(f, "tekrar dene")) {
+        free(folded_raw);
+        return ROSIE_AVCMD_RETRY_PHASE;
+    }
+    if (rosie_str_eq(f, "resume queue") || rosie_str_eq(f, "resume tasks") ||
+        rosie_str_eq(f, "continue mission") || rosie_str_eq(f, "kuyruğa devam et")) {
+        free(folded_raw);
+        return ROSIE_AVCMD_RESUME_QUEUE;
+    }
 
     /* 1b) Continuous voice chat triggers (bilingual EN + TR) */
     if (rosie_str_eq(f, "chat") || rosie_str_eq(f, "rosie chat") ||

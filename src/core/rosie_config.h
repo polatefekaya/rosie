@@ -257,6 +257,8 @@ typedef struct {
     char                   *agent_escalate_model;    /* optional stuck-only tiered planner model ("" = disabled) */
     char                   *agent_escalate_url;      /* optional OpenAI-compatible URL for stuck-only escalation */
     char                   *agent_escalate_api_key;  /* optional API key for stuck-only escalation endpoint */
+    bool                    agent_task_auto_split;   /* auto-split complex long-horizon goals into phases (default true) */
+    bool                    agent_task_checkpoints;  /* pause for approval between phases (default false) */
 
     /* Local Neural Text-to-Speech & Conversational Loop ([tts] in config.toml — Milestone 14+). */
     bool                    tts_enabled;             /* local neural ONNX TTS (0 MB VRAM, default true) */

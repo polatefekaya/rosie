@@ -71,10 +71,11 @@ struct RosieLinuxAgent {
     size_t                      tb_rgba_cap;
     bool                        tb_inited;
 
-    /* Drop A/C: Sleep-inhibit cookie + persistent UI-JIT & Semantic Skills paths */
+    /* Drop A/C: Sleep-inhibit cookie + persistent UI-JIT, Semantic Skills & Task Queue paths */
     uint32_t                    sleep_cookie;
     char                        uijit_path[512];
     char                        skills_dir[512];
+    char                        queue_path[512];
     atomic_bool                 stop_watch;
 
     uint32_t                    last_notif_id;
@@ -1511,11 +1512,14 @@ static void write_agent_runtime_files(RosieLinuxAgent *la, const RosieAgentSnaps
     rosie_json_append_escaped(&js, snap->status_line);
     rosie_str_append(&js, "\",\"prompt\":\"");
     rosie_json_append_escaped(&js, snap->prompt_text);
-    rosie_str_append_fmt(&js, "\",\"stats\":{\"wm\":%u,\"a11y\":%u,\"vision\":%u,\"shell\":%u,\"jit\":%u,\"tools\":%u,\"bridge\":%u,\"escalate\":%u,\"contracts\":%u,\"cycles\":%u,\"drifts\":%u,\"facts\":%u},\"trail\":[",
+    rosie_str_append_fmt(&js, "\",\"stats\":{\"wm\":%u,\"a11y\":%u,\"vision\":%u,\"shell\":%u,\"jit\":%u,\"tools\":%u,\"bridge\":%u,\"escalate\":%u,\"contracts\":%u,\"cycles\":%u,\"drifts\":%u,\"facts\":%u,\"phase\":%u,\"phases\":%u},\"phase_title\":\"",
                          snap->wm_hits, snap->a11y_hits, snap->vision_hits, snap->shell_hits,
                          snap->jit_hits, snap->tool_hits, snap->bridge_hits,
                          snap->escalate_hits, snap->contract_blocks,
-                         snap->cycle_breaks, snap->drift_recoveries, snap->ledger_facts);
+                         snap->cycle_breaks, snap->drift_recoveries, snap->ledger_facts,
+                         snap->phase_idx, snap->phase_total);
+    rosie_json_append_escaped(&js, snap->phase_title);
+    rosie_str_append(&js, "\",\"trail\":[");
     for (uint32_t i = 0; i < snap->trail_count; i++) {
         if (i > 0u) rosie_str_append_char(&js, ',');
         rosie_str_append_fmt(&js, "{\"step\":%u,\"ch\":\"", snap->trail[i].step_num);
@@ -1669,6 +1673,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         g_autofree char *rdir = g_build_filename(home, ".local", "share", "rosie", NULL);
         g_mkdir_with_parents(rdir, 0700);
         snprintf(la->uijit_path, sizeof(la->uijit_path), "%s/uijit.bin", rdir);
+        snprintf(la->queue_path, sizeof(la->queue_path), "%s/task_queue.json", rdir);
     }
     {
         char *sdir = rosie_skills_default_dir();
@@ -1706,6 +1711,9 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .diff_after_action = lx_diff_after_action,
         .uijit_path        = (la->cfg.agent_uijit_enabled && la->uijit_path[0]) ? la->uijit_path : NULL,
         .skills_dir        = la->skills_dir[0] ? la->skills_dir : NULL,
+        .queue_path        = la->queue_path[0] ? la->queue_path : NULL,
+        .task_auto_split   = la->cfg.agent_task_auto_split,
+        .task_checkpoint_mode = la->cfg.agent_task_checkpoints,
         .bridge_available  = lx_bridge_available,
         .bridge_click      = lx_bridge_click,
         .bridge_type       = lx_bridge_type,
@@ -1799,12 +1807,45 @@ bool rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal) {
     pthread_mutex_lock(&la->cfg_mu);
     bool enabled = la->cfg.agent_enabled;
     int max_s = la->cfg.agent_max_steps;
+    bool ckpt = la->cfg.agent_task_checkpoints;
     pthread_mutex_unlock(&la->cfg_mu);
     if (!enabled) return false;
     atomic_store(&la->stop_watch, false);
     uint32_t cap = (max_s <= 0) ? ROSIE_AGENT_MAX_STEPS
                  : ((max_s >= 4 && max_s <= ROSIE_AGENT_MAX_STEPS) ? (uint32_t)max_s : 20u);
-    return rosie_agent_start(la->agent, goal, cap);
+    return rosie_agent_start_managed(la->agent, goal, cap, false, ckpt);
+}
+
+bool rosie_linux_agent_start_managed(RosieLinuxAgent *la, const char *goal,
+                                     bool force_split, bool checkpoint_mode) {
+    if (!la || !la->agent) return false;
+    pthread_mutex_lock(&la->cfg_mu);
+    bool enabled = la->cfg.agent_enabled;
+    int max_s = la->cfg.agent_max_steps;
+    pthread_mutex_unlock(&la->cfg_mu);
+    if (!enabled) return false;
+    atomic_store(&la->stop_watch, false);
+    uint32_t cap = (max_s <= 0) ? ROSIE_AGENT_MAX_STEPS
+                 : ((max_s >= 4 && max_s <= ROSIE_AGENT_MAX_STEPS) ? (uint32_t)max_s : 20u);
+    return rosie_agent_start_managed(la->agent, goal, cap, force_split, checkpoint_mode);
+}
+
+bool rosie_linux_agent_resume_queue(RosieLinuxAgent *la) {
+    if (!la || !la->agent) return false;
+    atomic_store(&la->stop_watch, false);
+    return rosie_agent_resume_queue(la->agent);
+}
+
+bool rosie_linux_agent_skip_phase(RosieLinuxAgent *la) {
+    return la && la->agent && rosie_agent_skip_phase(la->agent);
+}
+
+bool rosie_linux_agent_retry_phase(RosieLinuxAgent *la) {
+    return la && la->agent && rosie_agent_retry_phase(la->agent);
+}
+
+bool rosie_linux_agent_add_subtask(RosieLinuxAgent *la, const char *title, const char *goal) {
+    return la && la->agent && rosie_agent_add_subtask(la->agent, title, goal);
 }
 
 bool rosie_linux_agent_skill_save(RosieLinuxAgent *la, const char *hint) {

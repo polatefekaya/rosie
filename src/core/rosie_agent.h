@@ -23,6 +23,7 @@
 #include "core/rosie_cu_exec.h"
 #include "core/rosie_cu_ledger.h"
 #include "core/rosie_cu_memory.h"
+#include "core/rosie_cu_queue.h"
 #include "core/rosie_cu_scene.h"
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_uijit.h"
@@ -146,6 +147,10 @@ typedef struct {
     uint32_t            cycle_breaks;
     uint32_t            drift_recoveries;
     uint32_t            ledger_facts;
+    uint32_t            phase_idx;            /* 1-based active phase (0 = single-phase / idle) */
+    uint32_t            phase_total;          /* total phases in active RosieTaskQueue */
+    bool                queue_checkpoint_mode;
+    char                phase_title[96];
     uint64_t            updated_us;
 } RosieAgentSnapshot;
 
@@ -226,6 +231,11 @@ typedef struct {
     /* ---- Milestone 15: Semantic Markdown Skills Directory (`~/.config/rosie/skills`) ---- */
     const char *skills_dir;
 
+    /* ---- Milestone 19: Persistent Crash-Safe Hierarchical Task Queue Path ---- */
+    const char *queue_path;
+    bool        task_auto_split;       /* default true when unset? host controls explicit opt-in/out */
+    bool        task_checkpoint_mode;  /* true = pause for user approval between phases */
+
     /* ---- Milestone 17: Universal Local Semantic UI Bridge + Stuck-Only Escalation ---- */
     bool (*bridge_available)(void *ctx);
     bool (*bridge_click)(void *ctx, uint32_t bridge_elem_id, const char *label_hint);
@@ -250,6 +260,18 @@ void        rosie_agent_free(RosieAgent *a);
 
 /* Start a new live agent mission (cancels any completed/idle state; returns false if busy). */
 bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps);
+
+/* Milestone 19: Start a hierarchically split managed mission (optional forced split & phase checkpoints). */
+bool rosie_agent_start_managed(RosieAgent *a, const char *goal, uint32_t max_steps,
+                               bool force_split, bool checkpoint_mode);
+
+/* Resume an interrupted/checkpointed task queue directly from `host.queue_path`! */
+bool rosie_agent_resume_queue(RosieAgent *a);
+
+/* Live phase controls for active hierarchical missions (thread-safe). */
+bool rosie_agent_skip_phase(RosieAgent *a);
+bool rosie_agent_retry_phase(RosieAgent *a);
+bool rosie_agent_add_subtask(RosieAgent *a, const char *title, const char *goal);
 
 /* Conversational Ask-Before-Saving & Voice Refinement for Semantic Markdown Skills. */
 bool rosie_agent_start_skill_save(RosieAgent *a, const char *hint);
@@ -279,9 +301,11 @@ void            rosie_agent_get_snapshot(RosieAgent *a, RosieAgentSnapshot *out)
 RosieAgentState rosie_agent_get_state(RosieAgent *a);
 const char     *rosie_agent_state_name(RosieAgentState st);
 
-/* Accessors for diagnostics & unit tests (UI-JIT graph, World Ledger & AAPT rules). */
+/* Accessors for diagnostics & unit tests (UI-JIT graph, World Ledger, Task Queue & AAPT rules). */
 const RosieUiJitGraph *rosie_agent_get_uijit(const RosieAgent *a);
 const RosieCuLedger   *rosie_agent_get_ledger(const RosieAgent *a);
+const RosieTaskQueue  *rosie_agent_get_queue(const RosieAgent *a);
+void                   rosie_agent_copy_queue(RosieAgent *a, RosieTaskQueue *out);
 bool                   rosie_agent_add_aapt_rules(RosieAgent *a, const char *spec_text);
 
 /* Pure deterministic helpers (unit-tested directly in `tests/test_core.c`!): */

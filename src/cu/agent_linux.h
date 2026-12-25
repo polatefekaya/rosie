@@ -38,6 +38,12 @@ void rosie_linux_agent_set_remote(RosieLinuxAgent *la, RosieRemoteClient *remote
 
 /* Mission & live controls (thread-safe, callable from HUD, CLI IPC, D-Bus, or voice). */
 bool            rosie_linux_agent_start(RosieLinuxAgent *la, const char *goal);
+bool            rosie_linux_agent_start_managed(RosieLinuxAgent *la, const char *goal,
+                                                bool force_split, bool checkpoint_mode);
+bool            rosie_linux_agent_resume_queue(RosieLinuxAgent *la);
+bool            rosie_linux_agent_skip_phase(RosieLinuxAgent *la);
+bool            rosie_linux_agent_retry_phase(RosieLinuxAgent *la);
+bool            rosie_linux_agent_add_subtask(RosieLinuxAgent *la, const char *title, const char *goal);
 bool            rosie_linux_agent_skill_save(RosieLinuxAgent *la, const char *hint);
 bool            rosie_linux_agent_skill_refine(RosieLinuxAgent *la, const char *query);
 void            rosie_linux_agent_stop(RosieLinuxAgent *la);

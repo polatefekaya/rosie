@@ -6,6 +6,7 @@
 #include "compositor/compositor.h"
 #include "config.h"
 #include "core/rosie_codec.h"
+#include "core/rosie_cu_queue.h"
 #include "core/rosie_hw.h"
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
@@ -1243,8 +1244,25 @@ int vox_cmd_agent(const char *config_path, const char *action, const char *arg) 
         return 0;
     }
 
-    if ((g_ascii_strcasecmp(act, "run") == 0 || g_ascii_strcasecmp(act, "reply") == 0 ||
-         g_ascii_strcasecmp(act, "steer") == 0) && (!arg || !*arg)) {
+    if (g_ascii_strcasecmp(act, "queue") == 0) {
+        const char *home = g_get_home_dir();
+        g_autofree char *qpath = home ? g_build_filename(home, ".local", "share", "rosie", "task_queue.json", NULL) : NULL;
+        RosieTaskQueue q;
+        char pretty[2048] = "";
+        if (qpath && rosie_cu_queue_load(&q, qpath)) {
+            rosie_cu_queue_format_pretty(&q, pretty, sizeof(pretty));
+        } else {
+            rosie_strlcpy(pretty, "No active or saved task queue.\n", sizeof(pretty));
+        }
+        fputs(pretty, stdout);
+        vox_paths_clear(&p);
+        return 0;
+    }
+
+    if ((g_ascii_strcasecmp(act, "run") == 0 || g_ascii_strcasecmp(act, "plan") == 0 ||
+         g_ascii_strcasecmp(act, "plan-step") == 0 || g_ascii_strcasecmp(act, "add") == 0 ||
+         g_ascii_strcasecmp(act, "reply") == 0 || g_ascii_strcasecmp(act, "steer") == 0) &&
+        (!arg || !*arg)) {
         fprintf(stderr, "Usage: rosie agent %s \"<text>\"\n", act);
         vox_paths_clear(&p);
         return 1;
