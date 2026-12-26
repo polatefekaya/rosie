@@ -78,15 +78,28 @@ async function findMatchingTab(queryStr) {
     const ul = String(t.url || "").toLowerCase();
     let sc = 0;
     if (tl === ql || ul === ql) sc = 100;
-    else if (tl.includes(ql) || ul.includes(ql)) sc = 60;
+    else if (tl.length >= 6 && ql.includes(tl)) sc = 85;
+    else if (tl.includes(ql) || ul.includes(ql)) sc = 70;
     else {
-      /* Token overlap fallback (handles minor voice typos like "google drive" vs "drive.google.com") */
-      const toks = ql.split(/[\s./_-]+/).filter((w) => w.length >= 3);
-      let hits = 0;
-      for (const w of toks) {
-        if (tl.includes(w) || ul.includes(w)) hits++;
+      /* Universal bidirectional token overlap (zero hardcoded browser names; handles OS window
+       * title suffixes and voice typos cleanly across every browser & OS). */
+      const splitRe = /[\s./_\-\u2014\u2013|•:,]+/;
+      const qToks = ql.split(splitRe).filter((w) => w.length >= 3);
+      const tToks = tl.split(splitRe).filter((w) => w.length >= 3);
+      let qHits = 0;
+      for (const w of qToks) {
+        if (tl.includes(w) || ul.includes(w)) qHits++;
       }
-      if (toks.length > 0 && hits > 0) sc = Math.round((45 * hits) / toks.length);
+      let tHits = 0;
+      for (const w of tToks) {
+        if (ql.includes(w)) tHits++;
+      }
+      const qRatio = qToks.length > 0 ? qHits / qToks.length : 0;
+      const tRatio = tToks.length > 0 ? tHits / tToks.length : 0;
+      const bestRatio = Math.max(qRatio, tRatio);
+      if (bestRatio >= 0.34 && (qHits > 0 || tHits > 0)) {
+        sc = Math.round(60 * bestRatio);
+      }
     }
     if (sc > 0 && !t.active) sc += 5;
     if (sc > bestScore) { bestScore = sc; best = t; }

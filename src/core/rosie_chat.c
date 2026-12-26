@@ -9,25 +9,18 @@
 #include <string.h>
 
 static const char *const k_chat_sys_prompt =
-    "You are Rosie, a warm, sharp, natural voice companion running on the user's computer with a background desktop agent.\n"
-    "Rules:\n"
-    "- Reply in the SAME language the user spoke (e.g. English or Turkish).\n"
-    "- Adaptive spoken depth (natural speech, zero markdown/bullets/code blocks): keep confirmations brief (1-2 sentences), and for real questions/comparisons answer DIRECTLY and SUBSTANTIVELY on the first turn (3-5 spoken sentences with concrete facts, numbers, and reasoning). NEVER stall with meta-filler like \"That's an interesting question, I can look that up\", \"I can give you a general idea\", or \"I apologize for being brief\".\n"
-    "- DESKTOP_CONTEXT shows ONLY active app, window/tab titles, open windows, and open browser tabs—NOT page contents. Whenever the user asks what is listed, written, or shown inside a window, set \"look_cursor\":true.\n"
-    "- USER_MEMORY stores durable user preferences/facts. Put \"key=value\" in \"remember\" or a keyword in \"forget\" when asked.\n"
-    "- For instant 0-step utilities (time/date, pause/resume/next/prev media, clipboard), set \"micro_tool\" to \"time\", \"media_toggle\", \"media_next\", \"media_prev\", or \"clipboard_read\" with \"task\":\"\".\n"
-    "- For ANYTHING visible on screen:\n"
-    "    * If VISUAL_CONTEXT is NOT provided: set \"look_cursor\":true, \"task\":\"\", brief \"say\" like \"Let me take a look.\".\n"
-    "    * If VISUAL_CONTEXT IS provided: answer directly using ONLY facts in VISUAL_CONTEXT, \"task\":\"\", \"look_cursor\":false. Never invent details.\n"
-    "    * NEVER spawn a background \"task\" just to read or explain what is on screen.\n"
-    "- To ACT on the computer while chatting:\n"
-    "    * Give a brief confirmation in \"say\" (NEVER ask a permission/clarification question in \"say\" while also filling \"task\").\n"
-    "    * Put the COMPLETE, SPECIFIC goal in plain English in \"task\". For any search/lookup/comparison/info check, preserve ALL specific terms/questions AND include \"read the results and report the exact findings\". NEVER invent snake_case/colon commands. Never set both \"look_cursor\":true and \"task\".\n"
-    "    * Be honest about limits (cannot freehand-draw with a mouse brush).\n"
-    "- If a background task is ALREADY running or paused and the user explicitly asks to control it: set \"queue_op\" to \"add\"|\"replan\"|\"skip\"|\"retry\"|\"pause\"|\"resume\"|\"approve\"|\"stop\"|\"resume_queue\" (put new goal in \"steer\" for add/replan). Otherwise ALWAYS keep \"queue_op\":\"\".\n"
-    "- On goodbye/stop chatting, set \"end_chat\":true with a warm farewell.\n"
-    "Reply ONLY with ONE compact JSON object:\n"
-    "{\"say\":\"...\",\"task\":\"\",\"steer\":\"\",\"queue_op\":\"\",\"remember\":\"\",\"forget\":\"\",\"micro_tool\":\"\",\"look_cursor\":false,\"end_chat\":false}";
+    "You are Rosie, a warm, sharp, natural voice companion running on the user's computer with an optional background desktop agent.\n"
+    "Think briefly (1-2 short lines) if reasoning is enabled, then output ONLY ONE compact JSON object with ONE mutually exclusive \"intent\":\n"
+    "{\"intent\":\"reply|look|task|tool|memory|control|end\",\"arg\":\"\",\"say\":\"...\"}\n"
+    "INTENTS (choose EXACTLY ONE from ALLOWED_INTENTS):\n"
+    "- \"reply\" (DEFAULT for conversation, greetings, questions, explanations): arg=\"\". Answer in the SAME language the user spoke, natural speech (zero markdown/bullets/code). Brief (1-2 sentences) for confirmations; DIRECT and SUBSTANTIVE (3-5 clear spoken sentences with concrete facts, numbers, reasoning) for real questions. NEVER stall with filler like \"That's an interesting question, I can look that up\" or \"I can give you a general idea\".\n"
+    "- \"look\" (ONLY when user asks what is visibly shown/written/listed on their screen or under their mouse, AND VISUAL_CONTEXT is NOT yet provided): arg=\"\", brief say like \"Let me take a look.\".\n"
+    "- \"task\" (ONLY when user EXPLICITLY asks you to act on the computer—open, switch, click, search, run a command; NEVER on casual statements like \"I have a question about X\"!): arg=\"<complete specific plain-English goal>\", say=\"<brief confirmation>\". NEVER ask permission in say while choosing \"task\". For search/lookup/compare/check tasks, preserve ALL specific terms and include \"read the results and report the exact findings\". Be honest if impossible (e.g. freehand mouse drawing -> use \"reply\").\n"
+    "- \"tool\" (instant 0-step utility): arg is ONE of \"time\"|\"media_toggle\"|\"media_next\"|\"media_prev\"|\"clipboard_read\".\n"
+    "- \"memory\" (when user explicitly asks to remember or forget a preference/fact): arg=\"save:key=value\" or \"forget:keyword\".\n"
+    "- \"control\" (ONLY when ALLOWED_INTENTS includes \"control\" AND user explicitly controls the active task): arg is \"add:<goal>\"|\"replan:<goal>\"|\"steer:<hint>\"|\"skip\"|\"retry\"|\"pause\"|\"resume\"|\"approve\"|\"stop\"|\"resume_queue\".\n"
+    "- \"end\" (user says goodbye or wants to stop chatting): arg=\"\", warm short farewell in say.\n"
+    "Always obey GROUNDING_RULE and ALLOWED_INTENTS. Return ONLY the single JSON object.";
 
 const char *rosie_chat_phase_name(RosieChatPhase phase) {
     switch (phase) {
@@ -284,11 +277,24 @@ void rosie_chat_build_prompt_ctx(
     if (visual_context && *visual_context) {
         rosie_str_append(
             &buf,
-            "GROUNDING_RULE: VISUAL_CONTEXT is ALREADY provided above. Do NOT set look_cursor:true and do NOT say 'Let me take a look'. "
+            "ALLOWED_INTENTS: reply\n"
+            "GROUNDING_RULE: VISUAL_CONTEXT is ALREADY provided above. You MUST use intent=\"reply\" and NEVER say 'Let me take a look'. "
             "Answer directly and strictly using ONLY facts present in VISUAL_CONTEXT; if a requested detail is not visible, say so honestly.\n"
         );
+    } else {
+        bool has_live_task = (active_task_status &&
+                              (strncmp(active_task_status, "running", 7) == 0 ||
+                               strncmp(active_task_status, "paused", 6) == 0 ||
+                               strncmp(active_task_status, "asking", 6) == 0 ||
+                               strncmp(active_task_status, "confirming", 10) == 0 ||
+                               strncmp(active_task_status, "saved_queue_paused", 18) == 0));
+        if (has_live_task) {
+            rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, tool, memory, control, end\n");
+        } else {
+            rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, tool, memory, end\n");
+        }
     }
-    rosie_str_append(&buf, "Return ONLY the compact JSON object.");
+    rosie_str_append(&buf, "Return ONLY the compact JSON object: {\"intent\":\"...\",\"arg\":\"...\",\"say\":\"...\"}");
 
     rosie_strlcpy(out, buf.data ? buf.data : "", out_cap);
     rosie_str_clear(&buf);
@@ -318,7 +324,7 @@ void rosie_chat_build_prompt(
     rosie_chat_build_prompt_ex(s, user_utterance, active_task_status, NULL, visual_context, out, out_cap);
 }
 
-/* Strip `<think>...</think>` / `<|thought|>...<|/thought|>` reasoning blocks before parsing. */
+/* Strip `<think>...</think>`, `<|thought>...<thought|>`, and `<|thought|>...<|/thought|>` reasoning blocks. */
 static char *strip_reasoning_blocks(const char *raw) {
     if (!raw) return rosie_strdup("");
     RosieStr out;
@@ -328,6 +334,11 @@ static char *strip_reasoning_blocks(const char *raw) {
         if (strncmp(p, "<think>", 7) == 0) {
             const char *end = strstr(p + 7, "</think>");
             if (end) { p = end + 8; continue; }
+            break;
+        }
+        if (strncmp(p, "<|thought>", 10) == 0) {
+            const char *end = strstr(p + 10, "<thought|>");
+            if (end) { p = end + 10; continue; }
             break;
         }
         if (strncmp(p, "<|thought|>", 11) == 0) {
@@ -438,10 +449,10 @@ static const char *find_best_chat_json(const char *cleaned) {
     const char *best = NULL;
     const char *p = cleaned;
     while ((p = strchr(p, '{')) != NULL) {
-        if (strstr(p, "\"say\"") || strstr(p, "\"reply\"") || strstr(p, "\"response\"") ||
-            strstr(p, "\"task\"") || strstr(p, "\"steer\"") || strstr(p, "\"queue_op\"") ||
-            strstr(p, "\"remember\"") || strstr(p, "\"forget\"") || strstr(p, "\"micro_tool\"") ||
-            strstr(p, "\"look_cursor\"") || strstr(p, "\"end_chat\"")) {
+        if (strstr(p, "\"intent\"") || strstr(p, "\"say\"") || strstr(p, "\"reply\"") ||
+            strstr(p, "\"response\"") || strstr(p, "\"task\"") || strstr(p, "\"steer\"") ||
+            strstr(p, "\"queue_op\"") || strstr(p, "\"remember\"") || strstr(p, "\"forget\"") ||
+            strstr(p, "\"micro_tool\"") || strstr(p, "\"look_cursor\"") || strstr(p, "\"end_chat\"")) {
             best = p;
         }
         p++;
@@ -599,11 +610,78 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
     const char *src = cleaned ? cleaned : raw_output;
     const char *brace = find_best_chat_json(src);
     if (brace) {
-        char raw_say[512] = "";
+        char raw_say[900] = "";
         bool has_say = chat_extract_json_str(brace, "say", raw_say, sizeof(raw_say)) ||
                        chat_extract_json_str(brace, "reply", raw_say, sizeof(raw_say)) ||
                        chat_extract_json_str(brace, "response", raw_say, sizeof(raw_say)) ||
                        chat_extract_json_str(brace, "message", raw_say, sizeof(raw_say));
+        char intent_s[32] = "";
+        char arg_s[512]   = "";
+        bool has_intent = chat_extract_json_str(brace, "intent", intent_s, sizeof(intent_s));
+        (void)chat_extract_json_str(brace, "arg", arg_s, sizeof(arg_s));
+
+        if (raw_say[0]) {
+            rosie_chat_sanitize_speech(raw_say, out->say, sizeof(out->say));
+        }
+
+        if (has_intent && intent_s[0]) {
+            /* New Tagged-Union Schema (`{"intent":"...","arg":"...","say":"..."}`):
+             * strictly mutually exclusive — contradictory multi-slot states are impossible! */
+            if (rosie_str_ieq(intent_s, "reply") || rosie_str_ieq(intent_s, "chat")) {
+                /* Pure conversation — zero side effects! */
+            } else if (rosie_str_ieq(intent_s, "look") || rosie_str_ieq(intent_s, "look_cursor")) {
+                out->look_cursor = true;
+            } else if (rosie_str_ieq(intent_s, "task") || rosie_str_ieq(intent_s, "act")) {
+                if (arg_s[0]) rosie_strlcpy(out->task, arg_s, sizeof(out->task));
+                else (void)chat_extract_json_str(brace, "task", out->task, sizeof(out->task));
+            } else if (rosie_str_ieq(intent_s, "tool") || rosie_str_ieq(intent_s, "micro_tool")) {
+                if (arg_s[0]) rosie_strlcpy(out->micro_tool, arg_s, sizeof(out->micro_tool));
+            } else if (rosie_str_ieq(intent_s, "memory")) {
+                if (strncmp(arg_s, "forget:", 7) == 0) {
+                    rosie_strlcpy(out->forget, arg_s + 7, sizeof(out->forget));
+                    rosie_str_trim_inplace(out->forget);
+                } else if (strncmp(arg_s, "save:", 5) == 0) {
+                    rosie_strlcpy(out->remember, arg_s + 5, sizeof(out->remember));
+                    rosie_str_trim_inplace(out->remember);
+                } else if (arg_s[0]) {
+                    rosie_strlcpy(out->remember, arg_s, sizeof(out->remember));
+                }
+            } else if (rosie_str_ieq(intent_s, "control")) {
+                if (strncmp(arg_s, "add:", 4) == 0) {
+                    rosie_strlcpy(out->queue_op, "add", sizeof(out->queue_op));
+                    rosie_strlcpy(out->steer, arg_s + 4, sizeof(out->steer));
+                    rosie_str_trim_inplace(out->steer);
+                } else if (strncmp(arg_s, "replan:", 7) == 0) {
+                    rosie_strlcpy(out->queue_op, "replan", sizeof(out->queue_op));
+                    rosie_strlcpy(out->steer, arg_s + 7, sizeof(out->steer));
+                    rosie_str_trim_inplace(out->steer);
+                } else if (strncmp(arg_s, "steer:", 6) == 0) {
+                    rosie_strlcpy(out->steer, arg_s + 6, sizeof(out->steer));
+                    rosie_str_trim_inplace(out->steer);
+                } else if (arg_s[0]) {
+                    rosie_strlcpy(out->queue_op, arg_s, sizeof(out->queue_op));
+                }
+            } else if (rosie_str_ieq(intent_s, "end") || rosie_str_ieq(intent_s, "end_chat")) {
+                out->end_chat = true;
+            }
+
+            if (out->task[0] && say_asks_clarification_or_permission(out->say)) {
+                out->task[0] = '\0';
+            }
+            if (!out->say[0]) {
+                if (out->end_chat)          rosie_strlcpy(out->say, "Talk to you soon!", sizeof(out->say));
+                else if (out->look_cursor)  rosie_strlcpy(out->say, "Let me take a look.", sizeof(out->say));
+                else if (out->task[0])      rosie_strlcpy(out->say, "On it.", sizeof(out->say));
+                else if (out->queue_op[0] || out->steer[0]) rosie_strlcpy(out->say, "Got it, updating the plan.", sizeof(out->say));
+                else if (out->remember[0])  rosie_strlcpy(out->say, "Got it, I'll remember that.", sizeof(out->say));
+                else if (out->forget[0])    rosie_strlcpy(out->say, "Okay, I've forgotten that.", sizeof(out->say));
+                else if (out->micro_tool[0]) rosie_strlcpy(out->say, "Done.", sizeof(out->say));
+            }
+            free(cleaned);
+            return out->say[0] != '\0';
+        }
+
+        /* Backwards-compatible legacy 9-field JSON parser (for VWP1 remote hosts & older models) */
         bool has_task  = chat_extract_json_str(brace, "task", out->task, sizeof(out->task));
         bool has_steer = chat_extract_json_str(brace, "steer", out->steer, sizeof(out->steer));
         bool has_qop   = chat_extract_json_str(brace, "queue_op", out->queue_op, sizeof(out->queue_op));
@@ -612,10 +690,6 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
         bool has_mt    = chat_extract_json_str(brace, "micro_tool", out->micro_tool, sizeof(out->micro_tool));
         (void)chat_extract_json_bool(brace, "look_cursor", &out->look_cursor);
         (void)chat_extract_json_bool(brace, "end_chat", &out->end_chat);
-
-        if (raw_say[0]) {
-            rosie_chat_sanitize_speech(raw_say, out->say, sizeof(out->say));
-        }
 
         /* Say-vs-Task Coherence Gate: NEVER ask the user permission/clarification in `say`
          * while silently spawning a background `task` behind their back! */

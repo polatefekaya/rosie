@@ -1014,10 +1014,13 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
                             strstr(sys_prompt, "mission splitter") != NULL ||
                             strstr(sys_prompt, "live task controller") != NULL);
     bool is_skill_author = (strstr(sys_prompt, "Rosie Skill Markdown") != NULL);
-    bool is_chat         = (strstr(sys_prompt, "continuous hands-free voice chat") != NULL);
+    bool is_chat         = (strstr(sys_prompt, "voice companion running on the user's computer") != NULL ||
+                            strstr(sys_prompt, "continuous hands-free voice chat") != NULL);
     bool is_chat_grounded = (is_chat && strstr(user_prompt, "VISUAL_CONTEXT (") != NULL);
+    bool use_chat_think  = (is_chat && !is_chat_grounded && cfg_copy.llm_chat_thinking);
+    if (use_chat_think) cfg_copy.llm_disable_thinking = false;
     float temp           = (is_chat && !is_chat_grounded) ? 0.35f : 0.0f;
-    int  max_tok         = is_skill_author ? 900 : (is_chat ? 440 : 380);
+    int  max_tok         = is_skill_author ? 900 : (use_chat_think ? 720 : (is_chat ? 440 : 380));
     (void)is_planner;
 
     /* Milestone 16: Transparent VWP1 GPU offloading when thin-client Remote mode is connected! */
@@ -2598,25 +2601,43 @@ void rosie_linux_agent_chat_record_greeting(RosieLinuxAgent *la, const char *gre
     pthread_mutex_unlock(&la->chat_mu);
 }
 
-/* Gather live desktop context for Voice Chat (~0-15ms, 0 LLM cost) via portable core formatter. */
-static void build_chat_desktop_context(RosieLinuxAgent *la, char *out, size_t cap) {
+/* Gather live desktop context for Voice Chat (~0-15ms, 0 LLM cost) via portable core formatter.
+ * Minimal by default (1-line active window only) so background workspace tabs never bait casual
+ * conversation into launching unrequested tasks; expands open windows/tabs ONLY when the user's
+ * utterance actually references windows, tabs, or workspaces! */
+static bool utterance_mentions_windows_or_tabs(const char *utterance) {
+    if (!utterance || !*utterance) return false;
+    char *low = rosie_utf8_tolower(utterance);
+    if (!low) return false;
+    bool m = (strstr(low, "tab") != NULL || strstr(low, "window") != NULL ||
+              strstr(low, "workspace") != NULL || strstr(low, "open ") != NULL ||
+              strstr(low, "switch") != NULL || strstr(low, "close") != NULL ||
+              strstr(low, "sekme") != NULL || strstr(low, "pencere") != NULL ||
+              strstr(low, "açık") != NULL || strstr(low, "geç") != NULL);
+    free(low);
+    return m;
+}
+
+static void build_chat_desktop_context(RosieLinuxAgent *la, const char *utterance, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
     if (!la) return;
 
     VoxWindowContext wctx = {0};
     vox_compositor_query_active(&wctx);
-    bool is_browser = rosie_cu_app_is_browser(wctx.app_class);
+    bool want_full = utterance_mentions_windows_or_tabs(utterance);
 
     char win_list[512] = "";
-    (void)lx_list_windows(la, win_list, sizeof(win_list));
-
     RosieSceneGraph *bscene = NULL;
-    if (is_browser && la->bridge && rosie_cu_bridge_connected(la->bridge)) {
-        bscene = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
-        if (bscene && !rosie_cu_bridge_observe(la->bridge, bscene, 250)) {
-            free(bscene);
-            bscene = NULL;
+    if (want_full) {
+        (void)lx_list_windows(la, win_list, sizeof(win_list));
+        bool is_browser = rosie_cu_app_is_browser(wctx.app_class);
+        if (is_browser && la->bridge && rosie_cu_bridge_connected(la->bridge)) {
+            bscene = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
+            if (bscene && !rosie_cu_bridge_observe(la->bridge, bscene, 250)) {
+                free(bscene);
+                bscene = NULL;
+            }
         }
     }
 
@@ -2758,7 +2779,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
 
     if (!ok) {
         char desktop_ctx[1024] = "";
-        build_chat_desktop_context(la, desktop_ctx, sizeof(desktop_ctx));
+        build_chat_desktop_context(la, user_utterance, desktop_ctx, sizeof(desktop_ctx));
         const char *dctx_opt = desktop_ctx[0] ? desktop_ctx : NULL;
 
         char user_mem_buf[480] = "";

@@ -137,6 +137,7 @@ typedef struct {
     bool                llm_use_gpu;          /* default true (Vulkan/CUDA/Metal) */
     bool                llm_on_demand_loading;/* true = unload LLM VRAM after each dictation */
     bool                llm_disable_thinking;
+    bool                llm_chat_thinking;    /* default true: brief native thinking in Voice Chat (never slows dictation!) */
     bool                llm_speculative;      /* default true: 94 MB Gemma 4 MTP shared-KV draft */
     char               *llm_kv_cache;         /* "f16" (default, 8/8 accuracy) | "q8_0" | "q4_0" */
     bool                llm_screen_context;   /* opt-in 0-VRAM active-window vision spelling context (default false) */

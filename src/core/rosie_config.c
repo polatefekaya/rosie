@@ -499,6 +499,8 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             cfg->llm_on_demand_loading = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "disable_thinking")) {
             cfg->llm_disable_thinking = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "chat_thinking")) {
+            cfg->llm_chat_thinking = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "speculative")) {
             cfg->llm_speculative = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "kv_cache")) {
@@ -1051,6 +1053,7 @@ void rosie_config_load(
         .llm_use_gpu                 = true,
         .llm_on_demand_loading  = false,
         .llm_disable_thinking        = true,
+        .llm_chat_thinking           = true,
         .llm_speculative             = true,
         .llm_kv_cache                = rosie_strdup("f16"),
         .llm_screen_context          = false,

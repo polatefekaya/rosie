@@ -233,8 +233,16 @@ char *vox_deliver_process_transcript_ex(
         }
         if (acmd != ROSIE_AVCMD_NONE || chat_active) {
             g_autofree char *payload = NULL;
+            bool ag_busy = (ag_state && (strcmp(ag_state, "running") == 0 ||
+                                         strcmp(ag_state, "watching") == 0 ||
+                                         strcmp(ag_state, "asking") == 0 ||
+                                         strcmp(ag_state, "confirming") == 0));
             if (acmd == ROSIE_AVCMD_NONE && chat_active) {
-                payload = g_strdup_printf("chat %s", raw_transcript);
+                if (!ag_busy && rosie_voice_cmd_is_chat_exit(raw_transcript)) {
+                    payload = g_strdup("chat-end");
+                } else {
+                    payload = g_strdup_printf("chat %s", raw_transcript);
+                }
             } else {
                 switch (acmd) {
                     case ROSIE_AVCMD_RUN:          payload = g_strdup_printf("run %s", ag_arg); break;

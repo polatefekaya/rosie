@@ -8209,6 +8209,146 @@ static bool test_core_m33_read_before_done_and_chat_handoff(void) {
     return true;
 }
 
+typedef struct {
+    int  switch_calls;
+    int  focus_calls;
+    int  saw_fail_hint;
+} M34StrikeMock;
+
+static bool m34_switch_fail(void *ctx, const char *q) {
+    (void)q;
+    M34StrikeMock *m = (M34StrikeMock *)ctx;
+    m->switch_calls++;
+    return false; /* simulate failing action on step 1 */
+}
+
+static bool m34_focus_ok(void *ctx, const char *q) {
+    (void)q;
+    M34StrikeMock *m = (M34StrikeMock *)ctx;
+    m->focus_calls++;
+    return true;
+}
+
+static bool m34_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    M34StrikeMock *m = (M34StrikeMock *)ctx;
+    if (sys && strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Switch to Firefox\nFocus browser", cap);
+        return true;
+    }
+    if (m->focus_calls > 0) {
+        rosie_strlcpy(out, "{\"thought\":\"done\",\"action\":\"DONE\",\"arg\":\"Focused Firefox cleanly.\"}", cap);
+        return true;
+    }
+    if (usr && strstr(usr, "FAILED — do NOT repeat it")) {
+        m->saw_fail_hint = 1;
+        rosie_strlcpy(out, "{\"thought\":\"use focus instead\",\"action\":\"FOCUS_WIN\",\"arg\":\"firefox\"}", cap);
+        return true;
+    }
+    rosie_strlcpy(out, "{\"thought\":\"try switch tab\",\"action\":\"SWITCH_TAB\",\"arg\":\"missing-tab\"}", cap);
+    return true;
+}
+
+static bool test_core_m34_tagged_union_chat_thinking_strike_and_cancel(void) {
+    /* 1) Tagged-Union Chat Schema: all 7 intents + Gemma 4 <|thought>...<thought|> stripping */
+    RosieChatReply r;
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "<|thought>User just greeted me. No OS action requested.<thought|>\n"
+        "{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"Hey! I'm ready whenever you are.\"}", &r));
+    ASSERT_STR_EQ(r.say, "Hey! I'm ready whenever you are.");
+    ASSERT_TRUE(!r.look_cursor && !r.end_chat && !r.task[0] && !r.queue_op[0] && !r.micro_tool[0]);
+
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "<think>User asked what is on screen.</think>{\"intent\":\"look\",\"arg\":\"\",\"say\":\"Let me take a look.\"}", &r));
+    ASSERT_TRUE(r.look_cursor && !r.task[0] && !r.end_chat);
+
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"intent\":\"task\",\"arg\":\"Compare espresso vs filter caffeine and report findings\",\"say\":\"Sure, checking that now.\"}", &r));
+    ASSERT_STR_EQ(r.task, "Compare espresso vs filter caffeine and report findings");
+    ASSERT_TRUE(!r.look_cursor && !r.end_chat);
+
+    ASSERT_TRUE(rosie_chat_parse_reply("{\"intent\":\"tool\",\"arg\":\"media_toggle\",\"say\":\"Paused.\"}", &r));
+    ASSERT_STR_EQ(r.micro_tool, "media_toggle");
+    ASSERT_TRUE(!r.task[0]);
+
+    ASSERT_TRUE(rosie_chat_parse_reply("{\"intent\":\"memory\",\"arg\":\"save:editor=neovim\",\"say\":\"Got it.\"}", &r));
+    ASSERT_STR_EQ(r.remember, "editor=neovim");
+    ASSERT_TRUE(rosie_chat_parse_reply("{\"intent\":\"memory\",\"arg\":\"forget:editor\",\"say\":\"Forgotten.\"}", &r));
+    ASSERT_STR_EQ(r.forget, "editor");
+
+    ASSERT_TRUE(rosie_chat_parse_reply("{\"intent\":\"control\",\"arg\":\"add:run unit tests\",\"say\":\"Added.\"}", &r));
+    ASSERT_STR_EQ(r.queue_op, "add");
+    ASSERT_STR_EQ(r.steer, "run unit tests");
+    ASSERT_TRUE(rosie_chat_parse_reply("{\"intent\":\"control\",\"arg\":\"steer:use branch dev\",\"say\":\"Steering.\"}", &r));
+    ASSERT_TRUE(!r.queue_op[0]);
+    ASSERT_STR_EQ(r.steer, "use branch dev");
+    ASSERT_TRUE(rosie_chat_parse_reply("{\"intent\":\"control\",\"arg\":\"skip\",\"say\":\"Skipping.\"}", &r));
+    ASSERT_STR_EQ(r.queue_op, "skip");
+
+    ASSERT_TRUE(rosie_chat_parse_reply("{\"intent\":\"end\",\"arg\":\"\",\"say\":\"See you later!\"}", &r));
+    ASSERT_TRUE(r.end_chat && !r.task[0] && !r.look_cursor);
+
+    /* 2) Dynamic ALLOWED_INTENTS gating in chat prompt */
+    RosieChatSession cs;
+    rosie_chat_init(&cs);
+    rosie_chat_start(&cs, "en");
+    char pbuf[2048];
+    rosie_chat_build_prompt_ctx(&cs, "I have a question about coffee", "idle", NULL, NULL, NULL, pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, tool, memory, end") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "control") == NULL);
+
+    rosie_chat_build_prompt_ctx(&cs, "Skip this step", "running: opening page", NULL, NULL, NULL, pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, tool, memory, control, end") != NULL);
+
+    rosie_chat_build_prompt_ctx(&cs, "What is on screen?", "idle", NULL, NULL, "Terminal showing tests", pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply\n") != NULL);
+
+    /* 3) Configurable chat_thinking default + override */
+    RosieConfig cfg = {0};
+    rosie_config_load(&cfg, "/nonexistent/rosie_m34_missing.toml", NULL, NULL);
+    ASSERT_TRUE(cfg.llm_chat_thinking);
+    ASSERT_TRUE(cfg.llm_disable_thinking);
+    rosie_config_clear(&cfg);
+
+    /* 4) 1-Strike Failed-Action Guard E2E: fails ONCE -> immediate recovery hint -> adapts without 6x loop */
+    M34StrikeMock sm = {0};
+    RosieAgentHost sh = {
+        .name              = "m34-host",
+        .capture_scene     = m33_capture_scene,
+        .decide_next       = m34_decide,
+        .bridge_switch_tab = m34_switch_fail,
+        .focus_window      = m34_focus_ok,
+        .sleep_ms          = ma_sleep_zero,
+    };
+    RosieAgent *ag = rosie_agent_new(&sh, &sm);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Switch to Firefox", 8u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(sm.switch_calls, 1); /* failed ONCE, never repeated 6x! */
+    ASSERT_EQ_INT(sm.saw_fail_hint, 1);
+    ASSERT_EQ_INT(sm.focus_calls, 1);
+    rosie_agent_free(ag);
+
+    /* 5) Unified Single-Owner Cancel/Exit Semantics (ASK abort + active Chat exit) */
+    char arg[128] = "";
+    ASSERT_EQ_INT((int)rosie_voice_cmd_match_agent("I didn't say you should go and check", "asking", arg, sizeof(arg)),
+                  (int)ROSIE_AVCMD_STOP);
+    ASSERT_EQ_INT((int)rosie_voice_cmd_match_agent("Never mind, forget it", "asking", arg, sizeof(arg)),
+                  (int)ROSIE_AVCMD_STOP);
+    ASSERT_EQ_INT((int)rosie_voice_cmd_match_agent("Ben bunu istemedim", "asking", arg, sizeof(arg)),
+                  (int)ROSIE_AVCMD_STOP);
+    ASSERT_EQ_INT((int)rosie_voice_cmd_match_agent("Use workspace 2", "asking", arg, sizeof(arg)),
+                  (int)ROSIE_AVCMD_REPLY);
+
+    ASSERT_TRUE(rosie_voice_cmd_is_chat_exit("bye"));
+    ASSERT_TRUE(rosie_voice_cmd_is_chat_exit("Stop it."));
+    ASSERT_TRUE(rosie_voice_cmd_is_chat_exit("kapat"));
+    ASSERT_TRUE(rosie_voice_cmd_is_chat_exit("Never mind"));
+    ASSERT_TRUE(!rosie_voice_cmd_is_chat_exit("I have a question about coffee"));
+    ASSERT_TRUE(!rosie_voice_cmd_is_chat_exit("Don't stop talking about caffeine"));
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8261,6 +8401,7 @@ int main(void) {
     run_case("m30: SCROLL_AT, Mod-Drag, Localized Click Diff & Percept",  test_core_m30_scroll_at_mod_drag_click_diff_and_perception);
     run_case("m31: Coherence Gate, Pass-2 Guard, MicroRouter & TabGuard", test_core_m31_coherence_pass2_micro_router_and_tab_guard);
     run_case("m33: Read-Before-Done Invariant & Chat Finding Handoff",   test_core_m33_read_before_done_and_chat_handoff);
+    run_case("m34: Tagged-Union Chat, Thinking, 1-Strike Ban & Cancel",  test_core_m34_tagged_union_chat_thinking_strike_and_cancel);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

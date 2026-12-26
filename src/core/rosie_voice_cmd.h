@@ -69,6 +69,11 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
                                                const char *agent_state,
                                                char *arg_out, size_t arg_cap);
 
+/* True if `text` is a short standalone exit/stop phrase while Voice Chat is active
+ * (e.g. "bye", "exit", "stop", "never mind", "kapat", "görüşürüz") — never hijacks
+ * normal multi-word conversational sentences! */
+bool rosie_voice_cmd_is_chat_exit(const char *text);
+
 #ifdef __cplusplus
 }
 #endif

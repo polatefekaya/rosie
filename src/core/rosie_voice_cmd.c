@@ -605,9 +605,22 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
         }
     }
 
-    /* 3) Context-sensitive ASK Reply (ONLY when agent explicitly paused to ask you a question!) */
+    /* 3) Context-sensitive ASK Reply (ONLY when agent explicitly paused to ask you a question!)
+     * Detect negative/abort intent cleanly so "I didn't say you should check!" cancels the task
+     * instead of waking the agent back up to keep running! */
     if (is_asking) {
-        if (rosie_str_eq(f, "stop") || rosie_str_eq(f, "cancel") || rosie_str_eq(f, "iptal")) {
+        if (rosie_str_eq(f, "stop") || rosie_str_eq(f, "cancel") || rosie_str_eq(f, "abort") ||
+            rosie_str_eq(f, "durdur") || rosie_str_eq(f, "dur") ||
+            strstr(f, "never mind") != NULL || strstr(f, "nevermind") != NULL ||
+            strstr(f, "forget it") != NULL || strstr(f, "no thanks") != NULL ||
+            strstr(f, "stop it") != NULL || strstr(f, "iptal") != NULL ||
+            strstr(f, "vazgeç") != NULL ||
+            strstr(f, "didn t say") != NULL || strstr(f, "didnt say") != NULL ||
+            strstr(f, "didn t ask") != NULL || strstr(f, "didnt ask") != NULL ||
+            strstr(f, "don t do") != NULL || strstr(f, "dont do") != NULL ||
+            strstr(f, "stop the") != NULL || strstr(f, "cancel the") != NULL ||
+            strstr(f, "istemedim") != NULL || strstr(f, "söylemedim") != NULL ||
+            strstr(f, "yapma") != NULL) {
             free(folded_raw);
             return ROSIE_AVCMD_STOP;
         }
@@ -721,4 +734,45 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
     }
 
     return ROSIE_AVCMD_NONE;
+}
+
+bool rosie_voice_cmd_is_chat_exit(const char *text) {
+    if (!text || !*text) return false;
+    if (strlen(text) > 40u) return false;
+    char *folded_raw = fold_cmd_text(text);
+    if (!folded_raw || !*folded_raw) {
+        free(folded_raw);
+        return false;
+    }
+    const char *f = folded_raw;
+    static const char *const kLead[] = {
+        "hey rosie ", "hey rosy ", "hey rozi ", "hey rosey ",
+        "rosie ", "rosy ", "rozi ", "rosey ",
+        "ok ", "okay ", "please ",
+    };
+    bool chg = true;
+    while (chg) {
+        chg = false;
+        for (size_t i = 0; i < ROSIE_ARRAY_LEN(kLead); i++) {
+            if (rosie_str_starts_with(f, kLead[i])) {
+                f += strlen(kLead[i]);
+                chg = true;
+                break;
+            }
+        }
+    }
+    bool ex = (rosie_str_eq(f, "bye") || rosie_str_eq(f, "goodbye") ||
+               rosie_str_eq(f, "see ya") || rosie_str_eq(f, "see you") ||
+               rosie_str_eq(f, "exit") || rosie_str_eq(f, "quit") ||
+               rosie_str_eq(f, "stop") || rosie_str_eq(f, "stop it") ||
+               rosie_str_eq(f, "cancel") || rosie_str_eq(f, "shut up") ||
+               rosie_str_eq(f, "never mind") || rosie_str_eq(f, "nevermind") ||
+               rosie_str_eq(f, "that s all") || rosie_str_eq(f, "thats all") ||
+               rosie_str_eq(f, "close chat") || rosie_str_eq(f, "done") ||
+               rosie_str_eq(f, "kapat") || rosie_str_eq(f, "çık") ||
+               rosie_str_eq(f, "dur") || rosie_str_eq(f, "yeter") ||
+               rosie_str_eq(f, "görüşürüz") || rosie_str_eq(f, "hoşça kal") ||
+               rosie_str_eq(f, "vazgeç"));
+    free(folded_raw);
+    return ex;
 }

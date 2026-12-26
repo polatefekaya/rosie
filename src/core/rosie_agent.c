@@ -1723,7 +1723,7 @@ static void *agent_worker_main(void *arg) {
                     );
                 } else {
                     snprintf(a->recovery_hint, sizeof(a->recovery_hint),
-                             "Action '%.64s' already failed — choose a COMPLETELY DIFFERENT action (e.g. FIND_CLICK, OPEN_URL, KEY, SCROLL, or DONE)!",
+                             "Action '%.64s' already failed — do NOT repeat it! Choose a COMPLETELY DIFFERENT action (e.g. FOCUS_WIN, WORKSPACE, FIND_CLICK, OPEN_URL, READ_SCREEN, KEY, SCROLL, or DONE)!",
                              act.arg1);
                 }
             }
@@ -3331,6 +3331,11 @@ static void *agent_worker_main(void *arg) {
             a->unchanged_streak++;
             agent_ban_sig_locked(a, sig);
             step_ok = false;
+            if (!a->recovery_hint[0]) {
+                snprintf(a->recovery_hint, sizeof(a->recovery_hint),
+                         "Previous step '%.72s' FAILED — do NOT repeat it! Use a different action (e.g. FOCUS_WIN, WORKSPACE, OPEN_URL, FIND_CLICK, READ_SCREEN, or SHELL).",
+                         step_desc);
+            }
         } else if (mutates_ui && post_v.status == ROSIE_CONTRACT_REJECT) {
             a->unchanged_streak++;
             a->snap.contract_blocks++;
