@@ -17,6 +17,7 @@
 #include <glib.h>
 #include <math.h>
 #include <onnxruntime_c_api.h>
+#include "core/rosie_onnx.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,9 +129,7 @@ static OrtSession *load_ort_session(const OrtApi *ort, OrtEnv *env, const char *
         ort->ReleaseStatus(st);
         return NULL;
     }
-    ort_release_if_err(ort, ort->SetIntraOpNumThreads(opts, 1));
-    ort_release_if_err(ort, ort->SetInterOpNumThreads(opts, 1));
-    ort_release_if_err(ort, ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC));
+    (void)rosie_onnx_configure_session(ort, opts, ROSIE_ONNX_PROFILE_LIGHTWEIGHT);
 
     OrtSession *sess = NULL;
     st = ort->CreateSession(env, path, opts, &sess);

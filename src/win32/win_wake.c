@@ -22,6 +22,7 @@
   #if __has_include(<onnxruntime_c_api.h>)
     #define ROSIE_WIN_HAS_ORT 1
     #include <onnxruntime_c_api.h>
+    #include "core/rosie_onnx.h"
   #endif
 #endif
 
@@ -173,9 +174,7 @@ static OrtSession *load_ort_session_w(const OrtApi *ort, OrtEnv *env, const wcha
     OrtSessionOptions *opts = NULL;
     OrtStatus *st = ort->CreateSessionOptions(&opts);
     if (st) { ort->ReleaseStatus(st); return NULL; }
-    ort_release_if_err(ort, ort->SetIntraOpNumThreads(opts, 1));
-    ort_release_if_err(ort, ort->SetInterOpNumThreads(opts, 1));
-    ort_release_if_err(ort, ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_BASIC));
+    (void)rosie_onnx_configure_session(ort, opts, ROSIE_ONNX_PROFILE_LIGHTWEIGHT);
 
     OrtSession *sess = NULL;
     st = ort->CreateSession(env, path, opts, &sess);

@@ -5,11 +5,11 @@
 #include "core/rosie_tts.h"
 
 #include "core/rosie_base.h"
-#include "core/rosie_hw.h"
 #include "core/rosie_sound.h"
 
 #ifdef ROSIE_HAS_ONNX
 #include <onnxruntime_c_api.h>
+#include "core/rosie_onnx.h"
 #endif
 
 #include <ctype.h>
@@ -509,16 +509,7 @@ static bool ensure_loaded_locked(RosieTts *t, const char *voice_name) {
         t->load_failed = true;
         return false;
     }
-    /* Dynamic cross-platform physical-core intra-op threading (Linux sysfs, Windows API, macOS sysctl).
-     * Never hardcodes core counts or assumes SMT; caps at 8 physical cores so small neural tensors
-     * avoid thread-pool barrier overhead while leaving cores free for audio/UI/LLM. */
-    int n_threads = rosie_hw_choose_onnx_threads(rosie_hw_physical_cores(), 8);
-    tts_release_st(t->api, t->api->SetIntraOpNumThreads(opts, n_threads));
-    tts_release_st(t->api, t->api->SetInterOpNumThreads(opts, 1));
-    tts_release_st(t->api, t->api->SetSessionExecutionMode(opts, ORT_SEQUENTIAL));
-    tts_release_st(t->api, t->api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL));
-    tts_release_st(t->api, t->api->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0"));
-    tts_release_st(t->api, t->api->AddSessionConfigEntry(opts, "session.set_denormal_as_zero", "1"));
+    int n_threads = rosie_onnx_configure_session(t->api, opts, ROSIE_ONNX_PROFILE_HEAVY);
 
     OrtStatus *s1 = t->api->CreateSession(t->env, p_dp,  opts, &t->dp_sess);
     OrtStatus *s2 = t->api->CreateSession(t->env, p_enc, opts, &t->enc_sess);

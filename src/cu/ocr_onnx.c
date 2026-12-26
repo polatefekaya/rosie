@@ -11,10 +11,10 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "core/rosie_cu_scene.h"
-#include "core/rosie_hw.h"
 
 #ifdef ROSIE_HAS_ONNX
 #include <onnxruntime_c_api.h>
+#include "core/rosie_onnx.h"
 #endif
 
 #include <ctype.h>
@@ -565,13 +565,7 @@ static RosieCuOcr *ocr_create(const char *model_dir) {
                 o->api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &o->mem_info) == NULL) {
                 OrtSessionOptions *opts = NULL;
                 if (o->api->CreateSessionOptions(&opts) == NULL && opts) {
-                    int n_threads = rosie_hw_choose_onnx_threads(rosie_hw_physical_cores(), 8);
-                    ort_release_status(o->api, o->api->SetIntraOpNumThreads(opts, n_threads));
-                    ort_release_status(o->api, o->api->SetInterOpNumThreads(opts, 1));
-                    ort_release_status(o->api, o->api->SetSessionExecutionMode(opts, ORT_SEQUENTIAL));
-                    ort_release_status(o->api, o->api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL));
-                    ort_release_status(o->api, o->api->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0"));
-                    ort_release_status(o->api, o->api->AddSessionConfigEntry(opts, "session.set_denormal_as_zero", "1"));
+                    int n_threads = rosie_onnx_configure_session(o->api, opts, ROSIE_ONNX_PROFILE_HEAVY);
                     OrtStatus *sd = o->api->CreateSession(o->env, det_path, opts, &o->det_sess);
                     OrtStatus *sr = o->api->CreateSession(o->env, rec_path, opts, &o->rec_sess);
                     ort_release_status(o->api, sd);

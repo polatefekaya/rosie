@@ -13,6 +13,7 @@
 
 #ifdef ROSIE_HAS_ONNX
 #include <onnxruntime_c_api.h>
+#include "core/rosie_onnx.h"
 #endif
 
 struct RosieCuOnnxTracker {
@@ -43,10 +44,7 @@ static RosieCuOnnxTracker *onnx_create(const char *model_path) {
     OrtSessionOptions *opts = NULL;
     st = t->api->CreateSessionOptions(&opts);
     if (st) { t->api->ReleaseStatus(st); t->api->ReleaseEnv(t->env); free(t); return NULL; }
-    st = t->api->SetIntraOpNumThreads(opts, 2);
-    if (st) t->api->ReleaseStatus(st);
-    st = t->api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL);
-    if (st) t->api->ReleaseStatus(st);
+    (void)rosie_onnx_configure_session(t->api, opts, ROSIE_ONNX_PROFILE_EMBEDDING);
     st = t->api->CreateSession(t->env, model_path, opts, &t->session);
     t->api->ReleaseSessionOptions(opts);
     if (st) {
