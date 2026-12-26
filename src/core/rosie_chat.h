@@ -21,7 +21,7 @@ extern "C" {
 
 #define ROSIE_CHAT_MAX_TURNS     16
 #define ROSIE_CHAT_RECENT_CAP    4
-#define ROSIE_CHAT_TURN_TEXT_CAP 384
+#define ROSIE_CHAT_TURN_TEXT_CAP 512
 
 typedef enum {
     ROSIE_CHAT_ROLE_USER = 0,
@@ -51,7 +51,7 @@ typedef struct {
     uint32_t       turn_count;
     bool           task_running;
     char           last_user[220];
-    char           last_rosie[320];
+    char           last_rosie[512];
     char           active_task[180];
     char           lang[16];
     uint32_t       recent_count;
@@ -74,7 +74,7 @@ typedef struct {
 
 /* Parsed model reply from a single chat turn (model-agnostic JSON with plain-text fallback). */
 typedef struct {
-    char say[512];         /* spoken response for Rosie TTS (always concise, natural speech) */
+    char say[900];         /* spoken response for Rosie TTS (natural speech, adaptive depth) */
     char task[384];        /* optional desktop task to launch in background ("" if none) */
     char steer[256];       /* optional mid-flight steering / queue-op argument */
     char queue_op[24];     /* optional natural queue op: ""|"add"|"replan"|"skip"|"retry"|"pause"|"resume"|"approve"|"stop"|"resume_queue" */

@@ -2550,15 +2550,30 @@ static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata) {
             rosie_tts_speak_async(h->tts, &h->cfg, spoken, "auto",
                                   h->cfg.tts_auto_listen ? on_tts_ask_done : NULL, h);
         }
+    } else if (snap->state == ROSIE_AGENT_DONE && h->last_tts_agent_state != ROSIE_AGENT_DONE &&
+               snap->status_line[0]) {
+        if (!chat_owns_voice) {
+            if (h->cfg.tts_speak_notify) {
+                rosie_tts_speak_async(h->tts, &h->cfg, snap->status_line, "auto", NULL, NULL);
+            }
+        } else {
+            /* Continuous Chat handoff: when an info-gathering / substantive background task
+             * finishes with real extracted findings, speak them cleanly once TTS/mic are idle
+             * (never cutting off Chat mid-sentence!) and re-arm hands-free listen for follow-ups. */
+            bool substantive = (strcmp(snap->status_line, "Done.") != 0 &&
+                                (rosie_agent_goal_requires_reading(snap->goal) ||
+                                 strlen(snap->status_line) > 28u));
+            if (substantive && !rosie_tts_is_speaking(h->tts) && h->asr_state == VOX_ASR_IDLE) {
+                rosie_tts_speak_async(h->tts, &h->cfg, snap->status_line, "auto",
+                                      on_tts_ask_done, h);
+            }
+        }
     } else if (h->cfg.tts_speak_notify && !chat_owns_voice) {
         if (snap->last_notice[0] && strcmp(snap->last_notice, h->last_tts_notice) != 0 &&
             strncmp(snap->last_notice, "Steer:", 6) != 0 &&
             strncmp(snap->last_notice, "Steering:", 9) != 0) {
             rosie_strlcpy(h->last_tts_notice, snap->last_notice, sizeof(h->last_tts_notice));
             rosie_tts_speak_async(h->tts, &h->cfg, snap->last_notice, "auto", NULL, NULL);
-        } else if (snap->state == ROSIE_AGENT_DONE && h->last_tts_agent_state != ROSIE_AGENT_DONE &&
-                   snap->status_line[0]) {
-            rosie_tts_speak_async(h->tts, &h->cfg, snap->status_line, "auto", NULL, NULL);
         }
     }
     if (snap->state != ROSIE_AGENT_ASKING && snap->state != ROSIE_AGENT_CONFIRMING) {

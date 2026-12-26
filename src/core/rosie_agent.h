@@ -117,7 +117,7 @@ typedef struct {
     int32_t              scroll_dy;   /* >0 down, <0 up */
     uint32_t             watch_secs;
     bool                 submit;      /* for TYPE: press Return immediately after typing */
-    char                 arg1[256];   /* window/app/url/query/text/key/cmd/mem_key/when */
+    char                 arg1[512];   /* window/app/url/query/text/key/cmd/mem_key/when/answer */
     char                 arg2[256];   /* optional secondary text (TYPE id text, REMEMBER val, SCHEDULE cmd) */
     char                 thought[160];/* brief 1-line user-visible rationale */
 } RosieAgentAction;
@@ -139,7 +139,7 @@ typedef struct {
     char                goal[512];
     char                active_app[64];
     char                channel[16];
-    char                status_line[220];   /* current action / thought / summary */
+    char                status_line[512];   /* current action / thought / extracted answer summary */
     char                prompt_text[220];   /* ASK question or Tier-2 confirm description */
     char                last_notice[200];   /* latest NOTIFY / update message */
     int32_t             last_click_x;       /* screen X of latest click (for subtle ripple) */
@@ -349,6 +349,7 @@ void                   rosie_agent_copy_queue(RosieAgent *a, RosieTaskQueue *out
 bool                   rosie_agent_add_aapt_rules(RosieAgent *a, const char *spec_text);
 
 /* Pure deterministic helpers (unit-tested directly in `tests/test_core.c`!): */
+bool            rosie_agent_goal_requires_reading(const char *goal);
 bool            rosie_agent_parse_action(const char *raw, RosieAgentAction *out);
 RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
                                             const RosieAgentAction *act,

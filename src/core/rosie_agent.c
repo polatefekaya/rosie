@@ -22,6 +22,7 @@ static const char *const k_agent_plan_prompt =
     "Rules:\n"
     "- Deduplicate repeated sentences from spoken transcripts, NEVER split one action into two synonymous lines (e.g. 'Press Escape' + 'Exit fullscreen' is ONE step).\n"
     "- Keep EVERY distinct action requested by the user — NEVER drop the final clause (e.g. 'and then return to the homepage').\n"
+    "- For ANY information-gathering goal (search, look up, research, compare, find out, check status/logs, read and report), ALWAYS include a final step to read the actual results (and open a specific result/item if the overview snippet is too brief) and report the concrete extracted facts.\n"
     "- Keep typing and pressing Enter as ONE combined step ('Type \"...\" and press Enter') — NEVER split one multi-sentence message or filling one form field into two lines (e.g. 'Enter Service' + 'Enter SVC-904' is ONE line: 'Type \"SVC-904\" into Service')!\n"
     "- Keep each step concise, one concrete action per line (no numbering, no markdown, no bullets).\n"
     "- Example input: 'switch to workspace 2, open youtube.com, click the search bar, type lofi beats and press enter'\n"
@@ -44,7 +45,7 @@ static const char *const k_agent_sys_prompt =
     "- Inputs & Pointers: prefer CLICK <id> or TYPE <id> \"text\" with \"submit\":true; use FIND_CLICK / DOUBLE_CLICK / RIGHT_CLICK for visual icons or canvas controls; use SCROLL_AT \"<pane or x,y>\" (arg2:\"up|down\") to scroll a specific panel in multi-pane apps; use DRAG \"<from>\" with \"arg2\":\"<to>\" (optional prefix like \"middle:500,400\" or \"shift+middle:500,400\" for 3D orbit/pan).\n"
     "- Terminals/CLIs: use WATCH until spinning output settles, READ_SCREEN for raw text, REMEMBER to save facts.\n"
     "- Verify & Anti-Loop: NEVER repeat an action that just failed or stayed on the same URL; pick a different channel or call BACKSTEP / DONE / ASK.\n"
-    "- Spoken Answers: if the answer is ALREADY in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, put the exact concise answer directly in DONE's \"arg\"! Call LOOK \"<question>\" ONLY once per screen state. Never put 'Goal is satisfied' in DONE's \"arg\".\n"
+    "- Spoken Answers & Info-Gathering: for ANY search, lookup, comparison, research, or check-and-report goal, NEVER call DONE immediately after navigating or pressing Enter! First call READ_SCREEN (or LOOK) to read the actual results — open a specific result/item if the overview is too brief — and put the concrete extracted facts/numbers directly in DONE's \"arg\"! If the answer is ALREADY in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, put the exact answer directly in DONE's \"arg\". Call LOOK \"<question>\" ONLY once per screen state. Never put 'Goal is satisfied' or 'search is complete' in DONE's \"arg\".\n"
     "ACTIONS:\n"
     "DONE \"<answer>\" | BACKSTEP \"<why>\" | GO_BACK | WAIT_TEXT \"<text>\" | WORKSPACE \"<1..10|next|prev>\" | FOCUS_WIN \"<app>\" | SWITCH_TAB \"<query|index>\" | NEW_TAB \"<url>\" | CLOSE_TAB [\"<query>\"] | OPEN_URL \"<url>\" | OPEN_APP \"<cmd>\" | SHELL \"<cmd>\" | LOOK \"<q>\" | READ_SCREEN | CLICK <id> | FIND_CLICK \"<desc>\" | DOUBLE_CLICK [<id>] [\"<desc>\"] | RIGHT_CLICK [<id>] [\"<desc>\"] | DRAG \"<from>\" (arg2:\"<to>\") | TYPE [<id>] \"<text>\" (submit:true/false) | KEY \"<combo>\" | SCROLL \"up|down\" (amount) | SCROLL_AT \"<pane or x,y>\" (arg2:up|down, amount) | SCROLL_UNTIL \"<text>\" (arg2:up|down) | HOVER_PROBE \"<x,y>\" | REMEMBER \"<k>\" (arg2:\"<v>\") | WATCH <3..60> \"<why>\" | SCHEDULE \"<when>\" (arg2:\"<cmd>\") | NOTIFY \"<msg>\" | ASK \"<q>\"\n"
     "Reply ONLY ONE compact JSON object:\n"
@@ -125,6 +126,7 @@ struct RosieAgent {
     bool               last_act_ok;
     bool               had_mutating_action;
     bool               last_mutating_ok;
+    bool               read_nudge_sent;
     uint32_t           done_reject_count;
     bool               escalated_last_step;
     bool               cycle_triggered;
@@ -191,6 +193,36 @@ static bool type_payloads_similar(const char *a, const char *b) {
         }
     }
     return (total >= 2 && matched * 100 >= total * 45);
+}
+
+bool rosie_agent_goal_requires_reading(const char *goal) {
+    if (!goal || !*goal) return false;
+    char *low = rosie_utf8_tolower(goal);
+    if (!low) return false;
+
+    bool has_info_verb =
+        (strstr(low, "find out") != NULL || strstr(low, "look up") != NULL ||
+         strstr(low, "research") != NULL || strstr(low, "compare") != NULL ||
+         strstr(low, "summarize") != NULL || strstr(low, "report") != NULL ||
+         strstr(low, "tell me") != NULL || strstr(low, "read the") != NULL ||
+         strstr(low, "read and") != NULL || strstr(low, "check what") != NULL ||
+         strstr(low, "what is") != NULL || strstr(low, "how much") != NULL ||
+         strstr(low, "how many") != NULL || strstr(low, "araştır") != NULL ||
+         strstr(low, "karşılaştır") != NULL || strstr(low, "özetle") != NULL ||
+         strstr(low, "oku ve") != NULL || strstr(low, "bana söyle") != NULL);
+
+    if (!has_info_verb && (strstr(low, "search") != NULL || strstr(low, "ara ") != NULL)) {
+        if (strstr(low, "for ") != NULL || strstr(low, "about ") != NULL ||
+            strstr(low, "tell") != NULL || strstr(low, "answer") != NULL ||
+            strstr(low, "find") != NULL || strstr(low, "read") != NULL ||
+            strstr(low, "check") != NULL || strstr(low, "explain") != NULL ||
+            strstr(low, "söyle") != NULL || strstr(low, "oku") != NULL) {
+            has_info_verb = true;
+        }
+    }
+
+    free(low);
+    return has_info_verb;
 }
 
 /* Detect generic internal chain-of-thought boilerplate so Rosie NEVER speaks it aloud! */
@@ -1185,6 +1217,7 @@ static void *agent_worker_main(void *arg) {
         a->last_obs_win             = 0u;
         agent_invalidate_page_perception_locked(a);
         a->n_banned_sigs       = 0u;
+        a->read_nudge_sent     = false;
         a->done_reject_count   = 0u;
         a->had_mutating_action = false;
         a->last_mutating_ok    = false;
@@ -1837,6 +1870,36 @@ static void *agent_worker_main(void *arg) {
                     pthread_mutex_unlock(&a->mu);
                 }
 
+                /* Contract 3b (Universal Read-Before-Done Invariant):
+                 * For information-gathering goals (search/research/compare/read-and-report in ANY
+                 * app), NEVER stop at navigation/submit without reading the actual result first! */
+                if (!force_done_idempotent) {
+                    const char *eff_g = (a->queue.n_tasks > 1u && a->active_phase_goal[0])
+                                        ? a->active_phase_goal : a->snap.goal;
+                    pthread_mutex_lock(&a->mu);
+                    bool missing_read = (!a->read_nudge_sent &&
+                                         rosie_agent_goal_requires_reading(eff_g) &&
+                                         a->last_read_text[0] == '\0' &&
+                                         a->last_look_answer[0] == '\0' &&
+                                         a->last_shell_out[0] == '\0');
+                    if (missing_read) {
+                        a->read_nudge_sent = true;
+                        a->snap.contract_blocks++;
+                        rosie_strlcpy(
+                            a->recovery_hint,
+                            "You have NOT read the actual result yet! Call READ_SCREEN (or LOOK) to extract the real facts/numbers from the current view (click into a specific result/source first if needed), then put the concrete answer in DONE.",
+                            sizeof(a->recovery_hint)
+                        );
+                        agent_push_trail_locked(a, cur_step, "Contract", "Reading results before finishing", "needs-read", false);
+                        rosie_strlcpy(a->snap.channel, "Contract", sizeof(a->snap.channel));
+                        rosie_strlcpy(a->snap.status_line, "Reading results", sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        continue;
+                    }
+                    pthread_mutex_unlock(&a->mu);
+                }
+
                 /* Spoken-Answer Discipline: NEVER speak internal chain-of-thought boilerplate!
                  * Prefer real explicit DONE arg -> LOOK visual answer -> WATCH/NOTIFY summary -> "Done."
                  */
@@ -2251,6 +2314,11 @@ static void *agent_worker_main(void *arg) {
                         snprintf(step_desc, sizeof(step_desc), "%.110s", ans);
                         agent_push_trail_locked(a, cur_step, "Vision", step_desc, "seen", true);
                         rosie_strlcpy(a->snap.status_line, ans, sizeof(a->snap.status_line));
+                        rosie_strlcpy(
+                            a->recovery_hint,
+                            "You now have the visual answer in SCREEN_OR_TERMINAL_TEXT above! Put the exact concise facts directly in DONE's \"arg\".",
+                            sizeof(a->recovery_hint)
+                        );
                         agent_emit_snapshot_locked(a);
                         pthread_mutex_unlock(&a->mu);
                         continue;
@@ -2303,6 +2371,11 @@ static void *agent_worker_main(void *arg) {
                             rosie_cu_ledger_complete_active(&a->ledger, step_desc, scene);
                         }
                         a->unchanged_streak = 0u;
+                        rosie_strlcpy(
+                            a->recovery_hint,
+                            "You now have the text in SCREEN_OR_TERMINAL_TEXT above! Put the exact extracted facts/numbers directly in DONE's \"arg\" (or click a specific result if more detail is needed).",
+                            sizeof(a->recovery_hint)
+                        );
                     } else {
                         a->unchanged_streak++;
                         rosie_strlcpy(
@@ -3516,6 +3589,7 @@ bool rosie_agent_start_managed(RosieAgent *a, const char *goal, uint32_t max_ste
     a->last_act_ok = false;
     a->had_mutating_action = false;
     a->last_mutating_ok = false;
+    a->read_nudge_sent = false;
     a->done_reject_count = 0u;
     a->escalated_last_step = false;
     a->cycle_triggered = false;

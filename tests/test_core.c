@@ -8118,6 +8118,97 @@ static bool test_core_m31_coherence_pass2_micro_router_and_tab_guard(void) {
     return true;
 }
 
+typedef struct {
+    int  step;
+    int  read_calls;
+    int  saw_read_nudge;
+} M33ReadMock;
+
+static bool m33_capture_scene(void *ctx, RosieSceneGraph *out, uint32_t *t) {
+    (void)ctx;
+    if (t) *t = 1u;
+    rosie_scene_init(out, 1u, 1280, 720, "firefox", "Coffee Caffeine Comparison", 100u);
+    rosie_strlcpy(out->url, "https://example.org/search?q=coffee", sizeof(out->url));
+    return true;
+}
+
+static bool m33_read_screen(void *ctx, char *out, size_t cap) {
+    M33ReadMock *m = (M33ReadMock *)ctx;
+    m->read_calls++;
+    rosie_strlcpy(out, "Single espresso shot: ~63 mg caffeine (30 ml). Brewed filter coffee (240 ml): ~95-120 mg.", cap);
+    return true;
+}
+
+static bool m33_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    M33ReadMock *m = (M33ReadMock *)ctx;
+    if (sys && strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Search for espresso vs filter coffee caffeine\nRead results and report", cap);
+        return true;
+    }
+    m->step++;
+    if (usr && strstr(usr, "NOT read the actual result yet")) {
+        m->saw_read_nudge = 1;
+        rosie_strlcpy(out, "{\"thought\":\"read the page now\",\"action\":\"READ_SCREEN\",\"arg\":\"\"}", cap);
+        return true;
+    }
+    if (m->read_calls > 0) {
+        rosie_strlcpy(
+            out,
+            "{\"thought\":\"report extracted caffeine facts\",\"action\":\"DONE\",\"arg\":\"A single 30 ml espresso shot has about 63 mg of caffeine, while a 240 ml cup of filter coffee has roughly 95 to 120 mg.\"}",
+            cap
+        );
+        return true;
+    }
+    /* Premature DONE right after navigation — must be blocked by Read-Before-Done invariant! */
+    rosie_strlcpy(out, "{\"thought\":\"done\",\"action\":\"DONE\",\"arg\":\"Search is complete.\"}", cap);
+    return true;
+}
+
+static bool test_core_m33_read_before_done_and_chat_handoff(void) {
+    /* 1) Universal goal classifier (app-agnostic EN + TR) */
+    ASSERT_TRUE(rosie_agent_goal_requires_reading("Search Google for espresso vs filter coffee caffeine"));
+    ASSERT_TRUE(rosie_agent_goal_requires_reading("Research the latest Ryzen BIOS changelog and tell me"));
+    ASSERT_TRUE(rosie_agent_goal_requires_reading("Compare RTX 5070 and RX 9070 XT performance"));
+    ASSERT_TRUE(rosie_agent_goal_requires_reading("Kahve kafein oranlarını araştır ve bana söyle"));
+    ASSERT_TRUE(!rosie_agent_goal_requires_reading("Open Spotify"));
+    ASSERT_TRUE(!rosie_agent_goal_requires_reading("Switch to workspace 2"));
+    ASSERT_TRUE(!rosie_agent_goal_requires_reading("Close this tab"));
+
+    /* 2) E2E Read-Before-Done Invariant: premature DONE is blocked once -> forces READ_SCREEN -> real answer in DONE! */
+    M33ReadMock m = {0};
+    RosieAgentHost h = {
+        .name             = "m33-host",
+        .capture_scene    = m33_capture_scene,
+        .decide_next      = m33_decide,
+        .bridge_available = m31_bridge_avail,
+        .bridge_read      = m33_read_screen,
+        .sleep_ms         = ma_sleep_zero,
+    };
+    RosieAgent *ag = rosie_agent_new(&h, &m);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Search for espresso vs filter coffee caffeine and tell me", 8u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(m.saw_read_nudge, 1);
+    ASSERT_EQ_INT(m.read_calls, 1);
+    RosieAgentSnapshot snap = {0};
+    rosie_agent_get_snapshot(ag, &snap);
+    ASSERT_TRUE(strstr(snap.status_line, "63 mg") != NULL);
+    ASSERT_TRUE(strstr(snap.status_line, "95 to 120 mg") != NULL);
+    rosie_agent_free(ag);
+
+    /* 3) Chat retains full extracted task findings in memory and prompt context */
+    RosieChatSession cs;
+    rosie_chat_init(&cs);
+    rosie_chat_start(&cs, "en");
+    rosie_chat_record_task_result(&cs, "Compare espresso vs filter coffee caffeine", snap.status_line);
+    char pbuf[2048];
+    rosie_chat_build_prompt(&cs, "Which one has more per ml?", NULL, NULL, pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "63 mg") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "95 to 120 mg") != NULL);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8169,6 +8260,7 @@ int main(void) {
     run_case("m29: UserMemory, Pipelined TTS, Portable Ctx & MicroTools", test_core_m29_memory_pipelined_tts_and_portable_ctx);
     run_case("m30: SCROLL_AT, Mod-Drag, Localized Click Diff & Percept",  test_core_m30_scroll_at_mod_drag_click_diff_and_perception);
     run_case("m31: Coherence Gate, Pass-2 Guard, MicroRouter & TabGuard", test_core_m31_coherence_pass2_micro_router_and_tab_guard);
+    run_case("m33: Read-Before-Done Invariant & Chat Finding Handoff",   test_core_m33_read_before_done_and_chat_handoff);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

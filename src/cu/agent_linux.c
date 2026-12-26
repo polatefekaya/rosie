@@ -1017,7 +1017,7 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
     bool is_chat         = (strstr(sys_prompt, "continuous hands-free voice chat") != NULL);
     bool is_chat_grounded = (is_chat && strstr(user_prompt, "VISUAL_CONTEXT (") != NULL);
     float temp           = (is_chat && !is_chat_grounded) ? 0.35f : 0.0f;
-    int  max_tok         = is_skill_author ? 900 : (is_chat ? 220 : 320);
+    int  max_tok         = is_skill_author ? 900 : (is_chat ? 440 : 380);
     (void)is_planner;
 
     /* Milestone 16: Transparent VWP1 GPU offloading when thin-client Remote mode is connected! */
@@ -2124,7 +2124,9 @@ static void lx_on_snapshot(void *ctx, const RosieAgentSnapshot *snap) {
         pthread_mutex_unlock(&la->presence_mu);
     }
 
-    /* Keep continuous Chat HUD & memory in lockstep with any parallel background task! */
+    /* Keep continuous Chat HUD & memory in lockstep with any parallel background task!
+     * Even if chat auto-closed during a long lookup, record the finding in the 15-min rolling
+     * memory buffer when a recent chat exists so follow-ups retain what the agent discovered! */
     pthread_mutex_lock(&la->chat_mu);
     if (rosie_chat_is_active(&la->chat)) {
         if (snap->state == ROSIE_AGENT_DONE && snap->status_line[0]) {
@@ -2138,6 +2140,8 @@ static void lx_on_snapshot(void *ctx, const RosieAgentSnapshot *snap) {
             rosie_chat_set_task_status(&la->chat, false, snap->status_line);
             emit_chat_snapshot_locked(la);
         }
+    } else if (snap->state == ROSIE_AGENT_DONE && snap->status_line[0] && la->chat.turn_count > 0u) {
+        rosie_chat_record_task_result(&la->chat, snap->goal, snap->status_line);
     }
     pthread_mutex_unlock(&la->chat_mu);
 
@@ -2764,7 +2768,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
         const char *umem_opt = user_mem_buf[0] ? user_mem_buf : NULL;
 
         char *prompt = (char *)calloc(1u, 6656u);
-        char *raw    = (char *)calloc(1u, 1024u);
+        char *raw    = (char *)calloc(1u, 2048u);
         if (prompt && raw) {
             pthread_mutex_lock(&la->chat_mu);
             /* Build prompt excluding the just-appended USER turn duplication (pass history up to prior turn) */
@@ -2773,7 +2777,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
             rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, NULL, prompt, 6656u);
             pthread_mutex_unlock(&la->chat_mu);
 
-            ok = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
+            ok = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 2048u) &&
                  rosie_chat_parse_reply(raw, reply_out);
 
             /* Guard against fake read/look pseudo-tasks (e.g. "read_screen_area:right_panel",
@@ -2800,7 +2804,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                     rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, vis_ans, prompt, 6656u);
                     pthread_mutex_unlock(&la->chat_mu);
                     RosieChatReply vis_rep;
-                    bool got_vis = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
+                    bool got_vis = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 2048u) &&
                                    rosie_chat_parse_reply(raw, &vis_rep);
                     /* Hard Pass-2 Grounding Guard: NEVER throw away `vis_ans` if Pass 2 re-triggered
                      * `look_cursor:true` or emitted filler like "Let me take a look"! */
