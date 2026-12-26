@@ -719,3 +719,156 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
     free(cleaned);
     return out->say[0] != '\0';
 }
+
+void rosie_chat_summarize_activity(const char *raw_status, bool task_running, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!raw_status || !*raw_status) {
+        rosie_strlcpy(out, task_running ? "Working" : "Done", cap);
+        return;
+    }
+
+    char clean[256] = "";
+    rosie_chat_sanitize_speech(raw_status, clean, sizeof(clean));
+    if (!clean[0]) {
+        rosie_strlcpy(out, task_running ? "Working" : "Done", cap);
+        return;
+    }
+
+    if (!task_running) {
+        /* Completed summary: keep concise & clean for the brief celebratory whisper */
+        size_t len = strlen(clean);
+        if (len > 54u) {
+            size_t cut = 52u;
+            while (cut > 20u && clean[cut] != ' ') cut--;
+            if (clean[cut] != ' ') cut = 52u;
+            while (cut > 0u && ((unsigned char)clean[cut] & 0xC0u) == 0x80u) cut--;
+            clean[cut] = '\0';
+            while (cut > 0u && (clean[cut - 1u] == ' ' || clean[cut - 1u] == ',' || clean[cut - 1u] == '.')) {
+                clean[--cut] = '\0';
+            }
+            snprintf(out, cap, "%s…", clean);
+        } else {
+            rosie_strlcpy(out, clean, cap);
+        }
+        return;
+    }
+
+    char *low = rosie_utf8_tolower(clean);
+    const char *calm = NULL;
+    if (low) {
+        if (strstr(low, "blocked") != NULL || strstr(low, "contract") != NULL ||
+            strstr(low, "trying another") != NULL || strstr(low, "verifying") != NULL ||
+            strstr(low, "focusing input") != NULL || strstr(low, "guard") != NULL) {
+            calm = "Adjusting approach";
+        } else if (strstr(low, "read page") != NULL || strstr(low, "read screen") != NULL ||
+                   strstr(low, "read terminal") != NULL || strstr(low, "reading results") != NULL ||
+                   strstr(low, "taking a look") != NULL || strstr(low, "looking") != NULL) {
+            calm = "Reading results";
+        } else if (strstr(low, "switching tab") != NULL || strstr(low, "opening new tab") != NULL ||
+                   strstr(low, "opening ") != NULL || strstr(low, "navigat") != NULL) {
+            calm = "Navigating";
+        } else if (strstr(low, "switching to workspace") != NULL || strstr(low, "switching to ") != NULL) {
+            calm = "Switching view";
+        } else if (strstr(low, "typing") != NULL) {
+            calm = "Entering text";
+        } else if (strstr(low, "clicking") != NULL || strstr(low, "double-click") != NULL ||
+                   strstr(low, "right-click") != NULL || strstr(low, "dragging") != NULL) {
+            calm = "Interacting";
+        } else if (strstr(low, "scroll") != NULL) {
+            calm = "Browsing";
+        } else if (strstr(low, "running ") != NULL || strstr(low, "shell") != NULL) {
+            calm = "Running command";
+        } else if (strstr(low, "waiting") != NULL || strstr(low, "watching") != NULL) {
+            calm = "Waiting for response";
+        } else if (strncmp(low, "starting:", 9) == 0 || strncmp(low, "starting ", 9) == 0) {
+            calm = "Starting task";
+        } else if (strstr(low, "planning") != NULL || strstr(low, "thinking") != NULL) {
+            calm = "Planning steps";
+        }
+    }
+    free(low);
+
+    if (calm) {
+        rosie_strlcpy(out, calm, cap);
+        return;
+    }
+
+    size_t len = strlen(clean);
+    if (len > 46u) {
+        size_t cut = 44u;
+        while (cut > 16u && clean[cut] != ' ') cut--;
+        if (clean[cut] != ' ') cut = 44u;
+        while (cut > 0u && ((unsigned char)clean[cut] & 0xC0u) == 0x80u) cut--;
+        clean[cut] = '\0';
+        snprintf(out, cap, "%s…", clean);
+    } else {
+        rosie_strlcpy(out, clean, cap);
+    }
+}
+
+int rosie_chat_wrap_caption(const char *text, int max_lines, size_t max_chars_per_line,
+                            char *lines_flat, size_t line_stride) {
+    if (!lines_flat || line_stride < 8u || max_lines <= 0) return 0;
+    for (int i = 0; i < max_lines; i++) lines_flat[(size_t)i * line_stride] = '\0';
+    if (!text || !*text) return 0;
+
+    size_t cap_chars = (max_chars_per_line >= 24u) ? max_chars_per_line : 68u;
+    if (cap_chars + 4u >= line_stride) cap_chars = line_stride - 5u;
+
+    size_t total_len = strlen(text);
+    /* Balance 2-line captions so they don't leave a lone orphan word on line 2 */
+    size_t eff_max = cap_chars;
+    if (max_lines >= 2 && total_len > cap_chars && total_len <= (cap_chars * 2u - 12u)) {
+        eff_max = total_len / 2u + 8u;
+        if (eff_max > cap_chars) eff_max = cap_chars;
+    }
+
+    const char *p = text;
+    int n = 0;
+    while (*p && n < max_lines) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+
+        char *dst = lines_flat + (size_t)n * line_stride;
+        size_t rem = strlen(p);
+        if (rem <= eff_max) {
+            rosie_strlcpy(dst, p, line_stride);
+            n++;
+            break;
+        }
+
+        size_t cut = eff_max;
+        while (cut > 20u && p[cut] != ' ') cut--;
+        if (p[cut] != ' ') cut = eff_max;
+        while (cut > 0u && ((unsigned char)p[cut] & 0xC0u) == 0x80u) cut--;
+
+        if (n == max_lines - 1) {
+            size_t max_copy = (line_stride > 4u) ? (line_stride - 4u) : 0u;
+            size_t copy = (cut < max_copy) ? cut : max_copy;
+            while (copy > 0u && ((unsigned char)p[copy] & 0xC0u) == 0x80u) copy--;
+            memcpy(dst, p, copy);
+            dst[copy] = '\0';
+            while (copy > 0u && (dst[copy - 1u] == ' ' || dst[copy - 1u] == ',' ||
+                                 dst[copy - 1u] == ';' || dst[copy - 1u] == ':')) {
+                dst[--copy] = '\0';
+            }
+            /* Append UTF-8 ellipsis ("…", 3 bytes) if meaningful text remains */
+            const char *rest = p + cut;
+            while (*rest == ' ') rest++;
+            if (*rest && copy + 3u < line_stride) {
+                memcpy(dst + copy, "\xE2\x80\xA6", 4u);
+            }
+            n++;
+            break;
+        }
+
+        size_t copy = (cut + 1u < line_stride) ? cut : (line_stride - 1u);
+        while (copy > 0u && ((unsigned char)p[copy] & 0xC0u) == 0x80u) copy--;
+        memcpy(dst, p, copy);
+        dst[copy] = '\0';
+        n++;
+        p += cut;
+    }
+    return n;
+}

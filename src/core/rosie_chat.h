@@ -170,6 +170,16 @@ bool rosie_chat_detect_micro_tool(const char *utterance, char *tool_out, size_t 
  * expresses intent matching `queue_op` (and for live ops, when a task is active or paused). */
 bool rosie_chat_user_allows_queue_op(const char *utterance, const char *queue_op, bool task_active_or_paused);
 
+/* Distill raw atomic agent substeps ("Switching tab to...", "Contract...", "Read page (1023 chars)")
+ * into a calm, human-friendly high-level activity label for the Chat/Agent HUDs (zero internal jargon). */
+void rosie_chat_summarize_activity(const char *raw_status, bool task_running, char *out, size_t cap);
+
+/* UTF-8-safe balanced multi-line word wrapper for floating optical HUD captions.
+ * Writes up to `max_lines` NUL-terminated lines into `lines_flat` (each slot `line_stride` bytes),
+ * appending a clean UTF-8 ellipsis ("…") if text overflows the final line. Returns line count. */
+int rosie_chat_wrap_caption(const char *text, int max_lines, size_t max_chars_per_line,
+                            char *lines_flat, size_t line_stride);
+
 #ifdef __cplusplus
 }
 #endif

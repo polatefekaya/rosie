@@ -174,6 +174,20 @@ void vox_dock_draw_rail(
     RosieDockLayout       *layout_out
 );
 
+/* Paint a borderless, pill-less floating activity whisper: a soft breathing glowing status dot
+ * beside crisp HiDPI optical text, centered cleanly as one cohesive unit around `(cx, cy)`. */
+void vox_dock_draw_status_whisper(
+    VoxDockRenderer *r,
+    cairo_t         *cr,
+    const char      *label,
+    double           cx,
+    double           cy,
+    VoxRgb           dot_rgb,
+    double           alpha,
+    double           blur_mix,
+    double           pulse_01
+);
+
 /* Compute ideal pill width for `count` dock labels using the exact 12pt cached mask metrics. */
 double vox_dock_measure_ideal_width(
     VoxDockRenderer   *r,

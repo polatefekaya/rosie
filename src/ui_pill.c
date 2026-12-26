@@ -628,3 +628,54 @@ void vox_dock_draw_rail(
         );
     }
 }
+
+void vox_dock_draw_status_whisper(
+    VoxDockRenderer *r,
+    cairo_t         *cr,
+    const char      *label,
+    double           cx,
+    double           cy,
+    VoxRgb           dot_rgb,
+    double           alpha,
+    double           blur_mix,
+    double           pulse_01
+) {
+    if (!r || !cr || !label || !*label || alpha <= 0.01) return;
+
+    double sx = 1.0, sy = 1.0;
+    cairo_surface_get_device_scale(cairo_get_target(cr), &sx, &sy);
+    double dev_scale = fmax(1.0, fmax(sx, sy));
+
+    const DockCachedMask *cm = get_cached_mask(r, label, 10, 500, dev_scale);
+    double text_w = cm ? cm->w : (double)strlen(label) * 6.5;
+
+    const double dot_r = 3.1;
+    const double gap   = 8.5;
+    double total_w = dot_r * 2.0 + gap + text_w;
+    double left_x  = cx - total_w * 0.5;
+    double dot_x   = left_x + dot_r;
+    double text_x  = left_x + dot_r * 2.0 + gap;
+
+    double p = CLAMP(pulse_01, 0.0, 1.0);
+    /* Soft radial aura breathing behind the status dot (zero opaque box!) */
+    vox_dock_paint_soft_aura(r, cr, dot_x, cy, 11.0 + 4.0 * p, 11.0 + 4.0 * p, dot_rgb, alpha * (0.48 + 0.28 * p));
+
+    cairo_save(cr);
+    cairo_arc(cr, dot_x, cy, dot_r * (0.92 + 0.16 * p), 0.0, 2.0 * M_PI);
+    cairo_set_source_rgba(cr,
+                          CLAMP(dot_rgb.r * 0.85 + 0.15, 0.0, 1.0),
+                          CLAMP(dot_rgb.g * 0.85 + 0.15, 0.0, 1.0),
+                          CLAMP(dot_rgb.b * 0.85 + 0.15, 0.0, 1.0),
+                          alpha * 0.94);
+    cairo_fill(cr);
+    cairo_restore(cr);
+
+    double tr = CLAMP(dot_rgb.r * 0.35 + 0.65, 0.0, 1.0);
+    double tg = CLAMP(dot_rgb.g * 0.35 + 0.65, 0.0, 1.0);
+    double tb = CLAMP(dot_rgb.b * 0.35 + 0.65, 0.0, 1.0);
+    vox_dock_draw_text_dof(
+        r, cr, label, text_x, cy, -1,
+        10, 500, 0.96 + 0.04 * (1.0 - CLAMP(blur_mix, 0.0, 1.0)), blur_mix,
+        tr, tg, tb, alpha * 0.88, true, false
+    );
+}

@@ -8349,6 +8349,42 @@ static bool test_core_m34_tagged_union_chat_thinking_strike_and_cancel(void) {
     return true;
 }
 
+static bool test_core_m35_calm_activity_and_balanced_caption_wrap(void) {
+    /* 1) Calm high-level activity distillation (hides internal Contract/Guard/atomic spam!) */
+    char lbl[80] = "";
+    rosie_chat_summarize_activity("Blocked unrequested CLOSE_TAB", true, lbl, sizeof(lbl));
+    ASSERT_STR_EQ(lbl, "Adjusting approach");
+    rosie_chat_summarize_activity("Switching tab to coffee bean caffeine content - Google'da Ara", true, lbl, sizeof(lbl));
+    ASSERT_STR_EQ(lbl, "Navigating");
+    rosie_chat_summarize_activity("Read page (1023 chars)", true, lbl, sizeof(lbl));
+    ASSERT_STR_EQ(lbl, "Reading results");
+    rosie_chat_summarize_activity("Typing espresso vs filter caffeine", true, lbl, sizeof(lbl));
+    ASSERT_STR_EQ(lbl, "Entering text");
+    rosie_chat_summarize_activity("Switching to workspace 2", true, lbl, sizeof(lbl));
+    ASSERT_STR_EQ(lbl, "Switching view");
+    rosie_chat_summarize_activity("Single roasted Arabica coffee bean averages 1.2-1.9 mg of caffeine, while Robusta averages 2.2-2.9 mg.",
+                                  false, lbl, sizeof(lbl));
+    ASSERT_TRUE(strstr(lbl, "Arabica") != NULL && strstr(lbl, "\xE2\x80\xA6") != NULL);
+
+    /* 2) UTF-8-safe balanced 4-line caption wrapper with clean ellipsis */
+    char lines[4][96];
+    int n = rosie_chat_wrap_caption(
+        "Single roasted Arabica coffee bean averages 1.2 to 1.9 mg of caffeine, while Robusta beans contain approximately 2.2 to 2.9 mg. "
+        "In terms of brewed cups, a single espresso shot has roughly 63 mg, whereas an 8 ounce cup of filter coffee delivers 95 to 120 mg depending on roast and grind size.",
+        4, 72u, &lines[0][0], sizeof(lines[0])
+    );
+    ASSERT_EQ_INT(n, 4);
+    ASSERT_TRUE(strstr(lines[0], "Arabica") != NULL);
+    ASSERT_TRUE(strstr(lines[3], "\xE2\x80\xA6") != NULL);
+
+    /* Short Turkish UTF-8 line must never split mid-codepoint or add bogus ellipsis */
+    n = rosie_chat_wrap_caption("Şekerli filtre kahve ve espresso karşılaştırması hazır.", 4, 72u,
+                                &lines[0][0], sizeof(lines[0]));
+    ASSERT_EQ_INT(n, 1);
+    ASSERT_STR_EQ(lines[0], "Şekerli filtre kahve ve espresso karşılaştırması hazır.");
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8402,6 +8438,7 @@ int main(void) {
     run_case("m31: Coherence Gate, Pass-2 Guard, MicroRouter & TabGuard", test_core_m31_coherence_pass2_micro_router_and_tab_guard);
     run_case("m33: Read-Before-Done Invariant & Chat Finding Handoff",   test_core_m33_read_before_done_and_chat_handoff);
     run_case("m34: Tagged-Union Chat, Thinking, 1-Strike Ban & Cancel",  test_core_m34_tagged_union_chat_thinking_strike_and_cancel);
+    run_case("m35: Calm Activity Summarizer & 4-Line Caption Wrapper",   test_core_m35_calm_activity_and_balanced_caption_wrap);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;
