@@ -1518,6 +1518,11 @@ static void on_runtime_dir_changed(
                 rosie_linux_agent_resume(h->agent);
             } else if (g_ascii_strcasecmp(cmd, "stop") == 0 || g_ascii_strcasecmp(cmd, "cancel") == 0) {
                 rosie_linux_agent_stop(h->agent);
+                if (rosie_linux_agent_is_chatting(h->agent)) {
+                    rosie_linux_agent_chat_end(h->agent);
+                }
+                if (h->tts) rosie_tts_stop(h->tts);
+                vox_compositor_reset_submap();
             }
         }
     } else if (g_strcmp0(name, "audio.sock") == 0 && !h->audio_chan && !h->asr_daemon) {
@@ -2185,7 +2190,10 @@ static void on_chat_hud_submit(const char *text, void *userdata) {
 
 static void on_chat_hud_close(void *userdata) {
     HudApp *h = (HudApp *)userdata;
-    if (h && h->agent) rosie_linux_agent_chat_end(h->agent);
+    if (!h) return;
+    if (h->tts) rosie_tts_stop(h->tts);
+    if (h->agent) rosie_linux_agent_chat_end(h->agent);
+    vox_compositor_reset_submap();
 }
 
 static void on_chat_ui_snap(const RosieChatSnapshot *snap, void *userdata) {

@@ -3821,6 +3821,21 @@ bool rosie_agent_reply(RosieAgent *a, const char *text) {
     return rosie_agent_steer(a, text);
 }
 
+static bool question_wants_pointer_crop(const char *q) {
+    if (!q || !*q) return true;
+    char low[256];
+    size_t n = 0;
+    for (; q[n] && n + 1 < sizeof(low); n++) {
+        low[n] = (char)tolower((unsigned char)q[n]);
+    }
+    low[n] = '\0';
+    /* Explicit pointer-local phrases use a generous crop around the cursor;
+     * general screen/panel/code/error questions inspect the full screen + full-res OCR! */
+    return (strstr(low, "cursor") != NULL || strstr(low, "mouse") != NULL ||
+            strstr(low, "pointer") != NULL || strstr(low, "pointing") != NULL ||
+            strstr(low, "imle") != NULL || strstr(low, "fare") != NULL);
+}
+
 bool rosie_agent_look_cursor(RosieAgent *a, const char *question,
                              char *answer_out, size_t answer_cap) {
     if (!a || !a->host.look_screen || !answer_out || answer_cap == 0) return false;
@@ -3829,7 +3844,8 @@ bool rosie_agent_look_cursor(RosieAgent *a, const char *question,
     RosieCuRect roi = { 0, 0, 0, 0 };
     const RosieCuRect *roi_ptr = NULL;
     int32_t cx = -1, cy = -1;
-    if (a->host.get_cursor_pos && a->host.get_cursor_pos(a->host_ctx, &cx, &cy) &&
+    if (question_wants_pointer_crop(question) &&
+        a->host.get_cursor_pos && a->host.get_cursor_pos(a->host_ctx, &cx, &cy) &&
         cx >= 0 && cy >= 0) {
         int32_t rx = cx - 320;
         int32_t ry = cy - 240;

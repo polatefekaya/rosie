@@ -3906,6 +3906,10 @@ static bool test_core_m16_chat_steer_echo_remote_e2e(void) {
     ASSERT_EQ_INT(mock.last_roi.w, 640);
     ASSERT_EQ_INT(mock.last_roi.h, 480);
     ASSERT_TRUE(strstr(look_ans, "line 42") != NULL);
+    /* Non-pointer screen/panel queries must inspect full screen instead of cropping away panels */
+    ASSERT_TRUE(rosie_agent_look_cursor(ag, "What is on the right panel?", look_ans, sizeof(look_ans)));
+    ASSERT_EQ_INT(mock.cursor_calls, 1);
+    ASSERT_EQ_INT(mock.look_calls, 2);
     rosie_agent_free(ag);
 
     RosieTts *tts = rosie_tts_new("/nonexistent/dir");

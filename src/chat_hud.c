@@ -66,6 +66,7 @@ struct RosieChatHud {
 
     RosieChatSnapshot  snap;
     RosieChatPhase     prev_phase;
+    bool               prev_task_running;
     bool               was_speaking;
     bool               input_open;
     bool               visible;
@@ -74,6 +75,8 @@ struct RosieChatHud {
     guint              tick_id;
     int64_t            last_tick_us;
     int64_t            auto_hide_us;
+    int64_t            task_done_until_us;
+    char               last_done_task[128];
 
     GtkWidget         *win;
     GtkWidget         *overlay;
@@ -467,13 +470,26 @@ static gboolean on_chat_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userda
         chat_hide(h);
     }
 
+    /* Safety auto-dismiss if hands-free voice chat sits silently idle for >= 45s with no task running. */
+    if (h->snap.active && !speaking && !h->input_open && !h->snap.task_running &&
+        h->snap.phase == ROSIE_CHAT_PHASE_LISTENING && h->snap.updated_us > 0 &&
+        (now - h->snap.updated_us) >= 45000000LL) {
+        h->snap.active = false;
+        if (h->on_close) h->on_close(h->cb_userdata);
+        chat_hide(h);
+    }
+
     bool closed_settled = rosie_dock_step(&h->dock, dt, CHAT_INPUT_PILL_W);
     rosie_spring_step(&h->text_xfade, 1.0, dt);
     rosie_spring_step(&h->mic_spring, h->mic_target, dt);
 
+    /* Celebratory sage-mint glow lasts 2.8s after a background task finishes, then fades back to rose! */
+    bool task_done_pulse = (!h->snap.task_running && h->snap.active_task[0] != '\0' &&
+                            h->task_done_until_us > 0 && now < h->task_done_until_us);
     double target_gold = (h->snap.phase == ROSIE_CHAT_PHASE_LOOKING) ? 1.0 : 0.0;
-    double target_sage = (!h->snap.task_running && h->snap.active_task[0] != '\0') ? 1.0 : 0.0;
-    double target_task = (h->snap.active_task[0] != '\0') ? 1.0 : 0.0;
+    double target_sage = task_done_pulse ? 1.0 : 0.0;
+    double target_task = (h->snap.active_task[0] != '\0' &&
+                          (h->snap.task_running || task_done_pulse)) ? 1.0 : 0.0;
     rosie_spring_step(&h->mood_gold, target_gold, dt);
     rosie_spring_step(&h->mood_sage, target_sage, dt);
     rosie_spring_step(&h->task_reveal, target_task, dt);
@@ -551,15 +567,12 @@ static gboolean on_chat_key(GtkEventControllerKey *ctrl, guint keyval,
     if (!h) return FALSE;
 
     if (keyval == GDK_KEY_Escape) {
-        if (h->input_open) {
-            h->input_open = false;
-            chat_sync_input_mode(h);
-            if (!h->snap.active) {
-                if (h->on_close) h->on_close(h->cb_userdata);
-                chat_hide(h);
-            }
-            return TRUE;
-        }
+        h->input_open = false;
+        chat_sync_input_mode(h);
+        if (h->tts) rosie_tts_stop(h->tts);
+        if (h->on_close) h->on_close(h->cb_userdata);
+        chat_hide(h);
+        return TRUE;
     }
     return FALSE;
 }
@@ -703,8 +716,20 @@ void rosie_chat_hud_update_theme(RosieChatHud *hud, const VoxConfig *cfg, const 
 void rosie_chat_hud_on_snapshot(RosieChatHud *hud, const RosieChatSnapshot *snap) {
     if (!hud || !snap) return;
     RosieChatPhase prev = hud->prev_phase;
-    hud->snap       = *snap;
-    hud->prev_phase = snap->phase;
+    bool was_running    = hud->prev_task_running;
+    hud->snap              = *snap;
+    hud->prev_phase        = snap->phase;
+    hud->prev_task_running = snap->task_running;
+
+    if (snap->task_running) {
+        hud->task_done_until_us = 0;
+        hud->last_done_task[0]  = '\0';
+    } else if (snap->active_task[0] != '\0' &&
+               (was_running || strcmp(hud->last_done_task, snap->active_task) != 0)) {
+        /* Pulse celebratory sage-green for 2.8s when a background task completes, never forever! */
+        rosie_strlcpy(hud->last_done_task, snap->active_task, sizeof(hud->last_done_task));
+        hud->task_done_until_us = g_get_monotonic_time() + 2800000LL;
+    }
 
     if (prev == ROSIE_CHAT_PHASE_LOOKING && snap->phase != ROSIE_CHAT_PHASE_LOOKING) {
         rosie_mascot_trigger_blink(&hud->mascot, false);

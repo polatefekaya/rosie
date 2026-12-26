@@ -1549,9 +1549,57 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
     free(owned_rgb);
     owned_rgb = NULL;
 
-    /* Aspect-preserving resize to <= 896 px max edge (sharp text + natural thumbnails!) */
+    /* Run local PP-OCRv4 (0 MB VRAM) on the UNSCALED full-res crop BEFORE downscaling so
+     * Gemma 4 gets exact verbatim code, numbers, panel metrics, and titles without guessing! */
+    RosieStr ocr_ctx;
+    rosie_str_init(&ocr_ctx, 512);
+    if (cfg_copy.agent_ocr_enabled) {
+        ensure_ocr_init(la);
+        if (la->ocr && la->ocr_be && la->ocr_be->extract_roi) {
+            RosieSceneGraph *osc = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
+            if (osc) {
+                rosie_scene_init(osc, 1u, cw, ch, "desktop", "look_ocr", 0u);
+                RosieCuRect full_crop = { 0, 0, cw, ch };
+                uint32_t on = la->ocr_be->extract_roi(la->ocr, crop_rgb, cw, ch, cw * 3, full_crop, osc);
+                if (on > 0u) {
+                    /* Simple top-to-bottom (16px row band), left-to-right reading order */
+                    uint32_t idx[ROSIE_SCENE_MAX_NODES];
+                    uint32_t cnt = osc->n_nodes;
+                    for (uint32_t i = 0; i < cnt; i++) idx[i] = i;
+                    for (uint32_t i = 1; i < cnt; i++) {
+                        uint32_t key = idx[i];
+                        int32_t ky = osc->nodes[key].rect.y / 18;
+                        int32_t kx = osc->nodes[key].rect.x;
+                        uint32_t j = i;
+                        while (j > 0) {
+                            int32_t py = osc->nodes[idx[j - 1u]].rect.y / 18;
+                            int32_t px = osc->nodes[idx[j - 1u]].rect.x;
+                            if (py < ky || (py == ky && px <= kx)) break;
+                            idx[j] = idx[j - 1u];
+                            j--;
+                        }
+                        idx[j] = key;
+                    }
+                    int32_t prev_band = -1;
+                    for (uint32_t i = 0; i < cnt && ocr_ctx.len < 1400u; i++) {
+                        const RosieSceneNode *nd = &osc->nodes[idx[i]];
+                        if (!nd->label[0]) continue;
+                        int32_t band = nd->rect.y / 18;
+                        if (ocr_ctx.len > 0u) {
+                            rosie_str_append(&ocr_ctx, (band != prev_band) ? "\n" : " | ");
+                        }
+                        rosie_str_append(&ocr_ctx, nd->label);
+                        prev_band = band;
+                    }
+                }
+                free(osc);
+            }
+        }
+    }
+
+    /* Aspect-preserving resize to <= 1440 px max edge (uses Gemma 4's crisp 1120 vision tokens!) */
     int32_t dw = cw, dh = ch;
-    const int32_t max_edge = 896;
+    const int32_t max_edge = 1440;
     if (dw > max_edge || dh > max_edge) {
         if (dw >= dh) {
             dh = (int32_t)((int64_t)dh * max_edge / dw);
@@ -1565,22 +1613,30 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
     }
 
     uint8_t *vbuf = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
-    if (!vbuf) { free(crop_rgb); return false; }
+    if (!vbuf) { free(crop_rgb); rosie_str_clear(&ocr_ctx); return false; }
     bool r_ok = rosie_cu_rgb_resize_bilinear(crop_rgb, cw, ch, vbuf, dw, dh);
     free(crop_rgb);
-    if (!r_ok) { free(vbuf); return false; }
+    if (!r_ok) { free(vbuf); rosie_str_clear(&ocr_ctx); return false; }
 
     bool got = false;
 #ifdef ROSIE_HAS_MTMD
     static const char *const k_look_sys =
         "You are Rosie's eyes looking directly at the user's live desktop screenshot. "
-        "Answer the user's question directly and naturally in 1 to 2 concise spoken sentences. "
-        "Plain prose only: no markdown, no bullets, no brackets, and do NOT say 'The user is showing' or 'The screen shows'. "
-        "When asked what someone replied or what text says, state the actual content clearly.";
+        "Use EXACT_VISIBLE_TEXT (verbatim OCR from the full-resolution screen) together with the image so every number, code line, metric, and title is 100% accurate. "
+        "Answer the user's question directly and naturally in 1 to 3 concise spoken sentences. "
+        "Plain prose only: no markdown, no bullets, no brackets, and do NOT invent values that are not actually visible.";
     const char *q = (question && *question) ? question : "Describe what is currently shown on screen.";
+    RosieStr full_q;
+    rosie_str_init(&full_q, 2048);
+    rosie_str_append_fmt(&full_q, "USER_QUESTION: %s", q);
+    if (ocr_ctx.data && ocr_ctx.len > 0u) {
+        rosie_str_append_fmt(&full_q, "\n\nEXACT_VISIBLE_TEXT:\n%s", ocr_ctx.data);
+    }
     RosieScreenImage simg = { .rgb = vbuf, .width = dw, .height = dh };
     double enc_ms = 0.0, tot_ms = 0.0;
-    char *resp = rosie_gemma_generate_vision(&cfg_copy, k_look_sys, q, &simg, 0.1f, 160, &enc_ms, &tot_ms);
+    char *resp = rosie_gemma_generate_vision(&cfg_copy, k_look_sys, full_q.data ? full_q.data : q,
+                                             &simg, 0.1f, 220, &enc_ms, &tot_ms);
+    rosie_str_clear(&full_q);
     if (resp && *resp) {
         rosie_str_trim_inplace(resp);
         /* Strip stray markdown stars/backticks for clean TTS speech */
@@ -1592,13 +1648,15 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
         answer_out[o] = '\0';
         rosie_str_trim_inplace(answer_out);
         got = (answer_out[0] != '\0');
-        fprintf(stderr, "rosie-agent: look_screen(%dx%d, %.0fms) -> %.120s\n", dw, dh, tot_ms, answer_out);
+        fprintf(stderr, "rosie-agent: look_screen(%dx%d, ocr=%zuB, %.0fms) -> %.120s\n",
+                dw, dh, ocr_ctx.len, tot_ms, answer_out);
     }
     free(resp);
 #else
     (void)cfg_copy;
     (void)question;
 #endif
+    rosie_str_clear(&ocr_ctx);
     free(vbuf);
     return got;
 }
@@ -2444,10 +2502,22 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
             ok = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
                  rosie_chat_parse_reply(raw, reply_out);
 
-            /* Pointer-Aware Vision Co-Pilot inside chat */
+            /* Guard against fake read/look pseudo-tasks (e.g. "read_screen_area:right_panel",
+             * "look_cursor:true", "analyze_code:...") — treat them as direct visual inspection! */
+            if (ok && reply_out->task[0] &&
+                (strncmp(reply_out->task, "read_screen", 11) == 0 ||
+                 strncmp(reply_out->task, "look_cursor", 11) == 0 ||
+                 strncmp(reply_out->task, "analyze_", 8) == 0 ||
+                 strncmp(reply_out->task, "inspect_", 8) == 0)) {
+                reply_out->task[0] = '\0';
+                reply_out->look_cursor = true;
+            }
+
+            /* Screen & Pointer-Aware Vision Co-Pilot inside chat */
             if (ok && reply_out->look_cursor) {
+                reply_out->task[0] = '\0';
                 rosie_linux_agent_chat_set_phase(la, ROSIE_CHAT_PHASE_LOOKING);
-                char vis_ans[384] = "";
+                char vis_ans[768] = "";
                 if (rosie_linux_agent_look_cursor(la, user_utterance, vis_ans, sizeof(vis_ans)) && vis_ans[0]) {
                     rosie_linux_agent_chat_set_phase(la, ROSIE_CHAT_PHASE_THINKING);
                     pthread_mutex_lock(&la->chat_mu);
@@ -2458,6 +2528,13 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                     RosieChatReply vis_rep;
                     if (lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
                         rosie_chat_parse_reply(raw, &vis_rep)) {
+                        /* We just read the screen — never re-trigger a bogus read/look task! */
+                        if (strncmp(vis_rep.task, "read_screen", 11) == 0 ||
+                            strncmp(vis_rep.task, "look_cursor", 11) == 0 ||
+                            strncmp(vis_rep.task, "analyze_", 8) == 0 ||
+                            strncmp(vis_rep.task, "inspect_", 8) == 0) {
+                            vis_rep.task[0] = '\0';
+                        }
                         *reply_out = vis_rep;
                         reply_out->look_cursor = true;
                     } else {
