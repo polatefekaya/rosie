@@ -62,6 +62,15 @@ bool vox_caption_get_bounds(const VoxCaption *cap, double *top_y_out, double *he
 /* Update from plain UTF-8 text (e.g. token-by-token LLM stream or paused buffer). */
 void vox_caption_set_plain(VoxCaption *cap, const char *utf8_text, VoxCaptionMode mode);
 
+/* Feed streamed/final target text into the portable zero-alloc paced word-waterfall. */
+void vox_caption_waterfall_set(VoxCaption *cap, const char *utf8_text, bool streaming);
+
+/* Advance the paced word-waterfall by `dt` seconds (releases <=2 words/frame, zero malloc!). */
+bool vox_caption_waterfall_step(VoxCaption *cap, double dt);
+
+/* Return the current waterfall target string (empty string if none). */
+const char *vox_caption_waterfall_target(const VoxCaption *cap);
+
 /* Change visual mode without clearing existing words (e.g. KINETIC -> SETTLING). */
 void vox_caption_set_mode(VoxCaption *cap, VoxCaptionMode mode);
 

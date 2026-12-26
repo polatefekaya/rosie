@@ -166,6 +166,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_synth.c \
              src/core/rosie_shortcuts.c \
              src/core/rosie_dock.c \
+             src/core/rosie_caption.c \
              src/core/rosie_meeting_dsp.c \
              src/core/rosie_meeting.c \
              src/core/rosie_meeting_ui.c \

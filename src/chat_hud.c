@@ -61,11 +61,7 @@ struct RosieChatHud {
     double             mic_target;
     double             idle_blink_t;
 
-    /* Live paced word-waterfall state (smoothly decodes 100 tok/s GPU bursts into steady 144 Hz word pops) */
-    char               cur_text[1024];    /* full latest target text */
-    size_t             shown_len;         /* bytes of cur_text currently revealed in VoxCaption */
-    double             word_budget;       /* smooth word-reveal accumulator */
-    bool               streaming_active;
+    /* Quiet echo + calm activity whisper strings (waterfall state lives in portable RosieCaptionEngine) */
     char               prev_user_line[96];
     char               calm_task_label[80];
 
@@ -129,40 +125,10 @@ static void chat_resolve_mood_palette(const RosieChatHud *h, VoxRgb out[3]) {
     }
 }
 
-static bool chat_is_same_stream_prefix(const char *prev, const char *next) {
-    if (!prev || !*prev || !next || !*next) return false;
-    /* Compare up to the first word (or shorter length) so neither 1-char starts nor final
-     * sanitization trims ever trigger a full-caption wipe/re-pop blink! */
-    size_t p_len = strlen(prev);
-    size_t n_len = strlen(next);
-    size_t min_l = (p_len < n_len) ? p_len : n_len;
-    if (min_l == 0u) return false;
-    if (strncmp(prev, next, min_l) == 0) return true;
-    /* Match first complete word (case-insensitive) in case streaming sanitized trailing punctuation */
-    const char *p_sp = strchr(prev, ' ');
-    const char *n_sp = strchr(next, ' ');
-    if (p_sp && n_sp) {
-        size_t pw = (size_t)(p_sp - prev);
-        size_t nw = (size_t)(n_sp - next);
-        if (pw == nw && pw >= 2u && g_ascii_strncasecmp(prev, next, pw) == 0) return true;
-    }
-    return false;
-}
-
 static void chat_sync_display_text(RosieChatHud *h) {
     char next_clean[1024] = "";
     if (h->snap.streaming && h->snap.last_rosie[0]) {
         rosie_chat_sanitize_speech(h->snap.last_rosie, next_clean, sizeof(next_clean));
-        /* Whole-word hold-back during active streaming: hold back only an unfinished trailing
-         * subword (~20 ms until the next space arrives) so every word pops in whole & crisp
-         * ONCE — zero mid-word line-center reflow jitter and 3x fewer glyph surface rebuilds! */
-        size_t nlen = strlen(next_clean);
-        if (nlen > 0u && !isspace((unsigned char)next_clean[nlen - 1u])) {
-            char *last_sp = strrchr(next_clean, ' ');
-            if (last_sp && last_sp > next_clean) {
-                *last_sp = '\0';
-            }
-        }
     } else if (h->snap.phase == ROSIE_CHAT_PHASE_THINKING) {
         rosie_strlcpy(next_clean, "Thinking", sizeof(next_clean));
     } else if (h->snap.phase == ROSIE_CHAT_PHASE_LOOKING) {
@@ -194,84 +160,10 @@ static void chat_sync_display_text(RosieChatHud *h) {
         h->prev_user_line[0] = '\0';
     }
 
-    if (strcmp(next_clean, h->cur_text) != 0) {
-        /* Seamless paced word-waterfall:
-         * - When `next_clean` extends or commits `cur_text`, keep `shown_len` right where it is
-         *   and let `on_chat_tick()` release 1–2 words per frame smoothly at 144 Hz (ZERO burst
-         *   stutters even when a fast GPU dumps 15 words in 50 ms!).
-         * - Short static status strings ("Thinking", "Listening") appear immediately.
-         * - Genuinely new replies clear first so fresh words glide & pop up cleanly. */
-        bool is_stream_grow =
-            (h->snap.streaming || h->streaming_active) &&
-            chat_is_same_stream_prefix(h->cur_text, next_clean);
-
-        rosie_strlcpy(h->cur_text, next_clean, sizeof(h->cur_text));
-        size_t new_len = strlen(h->cur_text);
-
-        if (!h->cur_text[0]) {
-            if (h->caption) vox_caption_clear(h->caption);
-            h->shown_len   = 0u;
-            h->word_budget = 0.0;
-        } else if (is_stream_grow) {
-            if (h->shown_len > new_len) h->shown_len = new_len;
-        } else if (!h->snap.streaming && new_len <= 32u) {
-            if (h->caption) {
-                vox_caption_clear(h->caption);
-                vox_caption_set_plain(h->caption, h->cur_text, VOX_CAP_STREAMING);
-            }
-            h->shown_len   = new_len;
-            h->word_budget = 0.0;
-        } else {
-            if (h->caption) vox_caption_clear(h->caption);
-            h->shown_len   = 0u;
-            h->word_budget = 1.0; /* reveal first word immediately on next VSync tick */
-        }
-        h->streaming_active = h->snap.streaming;
-    } else {
-        h->streaming_active = h->snap.streaming;
+    /* Delegate streaming hold-back & zero-alloc paced word-waterfall to portable RosieCaptionEngine! */
+    if (h->caption) {
+        vox_caption_waterfall_set(h->caption, next_clean, h->snap.streaming);
     }
-}
-
-static void chat_advance_word_waterfall(RosieChatHud *h, double dt) {
-    if (!h || !h->caption || !h->cur_text[0]) return;
-    size_t target_len = strlen(h->cur_text);
-    if (h->shown_len >= target_len) return;
-
-    /* Count remaining words so reveal pace adapts smoothly without ever bursting >2 words/frame! */
-    size_t rem_words = 0u;
-    bool in_w = false;
-    for (size_t i = h->shown_len; i < target_len; i++) {
-        bool sp = isspace((unsigned char)h->cur_text[i]) != 0;
-        if (!sp && !in_w) { rem_words++; in_w = true; }
-        else if (sp) { in_w = false; }
-    }
-
-    double rate_wps = 22.0;
-    if (rem_words > 24u)      rate_wps = 52.0;
-    else if (rem_words > 12u) rate_wps = 36.0;
-    else if (rem_words > 5u)  rate_wps = 28.0;
-    if (!h->snap.streaming && rem_words > 3u) rate_wps += 12.0;
-
-    h->word_budget += rate_wps * dt;
-    int step_words = (int)floor(h->word_budget);
-    if (step_words <= 0) return;
-    if (step_words > 2) step_words = 2; /* hard cap <=2 word rasterizations/frame (<0.2 ms CPU!) */
-    h->word_budget -= (double)step_words;
-    if (h->word_budget > 2.0) h->word_budget = 2.0;
-
-    size_t pos = h->shown_len;
-    for (int w = 0; w < step_words && pos < target_len; w++) {
-        while (pos < target_len && isspace((unsigned char)h->cur_text[pos])) pos++;
-        while (pos < target_len && !isspace((unsigned char)h->cur_text[pos])) pos++;
-    }
-    if (pos == h->shown_len) return;
-    h->shown_len = pos;
-
-    char slice[1024];
-    size_t copy = (pos < sizeof(slice) - 1u) ? pos : (sizeof(slice) - 1u);
-    memcpy(slice, h->cur_text, copy);
-    slice[copy] = '\0';
-    vox_caption_set_plain(h->caption, slice, VOX_CAP_STREAMING);
 }
 
 static void chat_sync_input_mode(RosieChatHud *h) {
@@ -394,23 +286,13 @@ static void rosie_chat_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
         h->cfg, mood_pal, ep, pulse, h->dock.anim_time
     );
 
-    /* Tight Cairo bounds around mascot + caption + readability mist (cuts per-frame CPU fill
-     * & Vulkan texture upload by 2.5-4x vs a full 1440x620 surface when GPU LLM is active!). */
+    /* Constant fixed Cairo bounds (1200x620) — NEVER changes size when lines wrap so GTK4's
+     * Vulkan renderer reuses a SINGLE pre-allocated staging image with ZERO vkAllocateMemory
+     * stalls right at the start of streaming! */
     double bx0 = fmax(0.0, cx - 600.0);
     double bx1 = fmin((double)sw, cx + 600.0);
-    double by0 = 0.0, by1 = (double)sh;
-    double prev_top = 0.0, prev_h = 0.0;
-    if (h->caption && vox_caption_get_bounds(h->caption, &prev_top, &prev_h)) {
-        if (above) {
-            by0 = fmax(0.0, prev_top - 150.0);
-            by1 = (double)sh;
-        } else {
-            by0 = 0.0;
-            by1 = fmin((double)sh, prev_top + prev_h + 150.0);
-        }
-    }
     graphene_rect_t bounds = GRAPHENE_RECT_INIT(
-        (float)bx0, (float)by0, (float)fmax(1.0, bx1 - bx0), (float)fmax(1.0, by1 - by0)
+        (float)bx0, 0.0f, (float)fmax(1.0, bx1 - bx0), (float)sh
     );
     cairo_t *cr = gtk_snapshot_append_cairo(snap, &bounds);
     if (!cr) return;
@@ -457,8 +339,9 @@ static void rosie_chat_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
 
     /* Quiet user utterance echo — floats cleanly above/below the kinetic caption while thinking/looking */
     double ue_a = CLAMP(h->user_echo.value, 0.0, 1.0);
+    const char *wf_tgt = h->caption ? vox_caption_waterfall_target(h->caption) : "";
     if (ue_a > 0.02 && h->prev_user_line[0] &&
-        g_ascii_strncasecmp(h->prev_user_line, h->cur_text, 20) != 0) {
+        g_ascii_strncasecmp(h->prev_user_line, wf_tgt, 20) != 0) {
         double cap_top = mascot_cy + dir * 72.0;
         double cap_h   = 26.0;
         (void)vox_caption_get_bounds(h->caption, &cap_top, &cap_h);
@@ -534,8 +417,10 @@ static gboolean on_chat_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userda
     }
 
     bool closed_settled = rosie_dock_step(&h->dock, dt, CHAT_INPUT_PILL_W);
-    chat_advance_word_waterfall(h, dt);
-    if (h->caption) vox_caption_step(h->caption, dt);
+    if (h->caption) {
+        (void)vox_caption_waterfall_step(h->caption, dt);
+        vox_caption_step(h->caption, dt);
+    }
     rosie_spring_step(&h->mic_spring, h->mic_target, dt);
 
     /* Celebratory sage-mint glow lasts 2.8s after a background task finishes, then fades back to rose! */
@@ -610,9 +495,6 @@ static gboolean on_chat_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userda
         h->visible = false;
         h->dock.closing = false;
         h->input_region_synced = false;
-        h->cur_text[0] = '\0';
-        h->shown_len   = 0u;
-        h->word_budget = 0.0;
         h->prev_user_line[0] = '\0';
         if (h->caption) vox_caption_clear(h->caption);
         gtk_widget_set_visible(h->win, FALSE);

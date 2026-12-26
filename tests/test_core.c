@@ -4,6 +4,7 @@
  */
 #include "core/rosie_audio_dsp.h"
 #include "core/rosie_base.h"
+#include "core/rosie_caption.h"
 #include "core/rosie_codec.h"
 #include "core/rosie_config.h"
 #include "core/rosie_dock.h"
@@ -8919,6 +8920,66 @@ static bool test_core_m44_sentence_streaming_tts_and_queue_lifecycle(void) {
     return true;
 }
 
+static bool test_core_m49_zero_alloc_portable_caption_engine(void) {
+    /* 1) Flat stack struct — ZERO heap allocations across init, waterfall, layout & clear! */
+    RosieCaptionEngine eng;
+    rosie_caption_init(&eng);
+    rosie_caption_set_limits(&eng, 180u, 12u);
+    ASSERT_TRUE(!rosie_caption_has_text(&eng));
+
+    /* 2) Streaming whole-word hold-back holds incomplete trailing subword ("coffe") */
+    rosie_caption_waterfall_set(&eng, "Filter coffee is brewed with hot wate", true);
+    ASSERT_STR_EQ(eng.wf_target, "Filter coffee is brewed with hot");
+    ASSERT_TRUE(rosie_caption_waterfall_step(&eng, 1.0 / 144.0));
+    ASSERT_TRUE(eng.word_count >= 1u && eng.word_count <= 2u); /* hard <=2 words/tick cap! */
+    ASSERT_STR_EQ(eng.words[0].text, "Filter");
+
+    /* Step smoothly until all 6 words are revealed */
+    for (int f = 0; f < 120; f++) {
+        (void)rosie_caption_waterfall_step(&eng, 1.0 / 144.0);
+        rosie_caption_step(&eng, 1.0 / 144.0);
+    }
+    ASSERT_EQ_INT((int)eng.word_count, 6);
+    ASSERT_STR_EQ(eng.words[5].text, "hot");
+
+    /* 3) Final stream commit preserves settled word 0's spring value & appends final word cleanly! */
+    double settled_alpha = eng.words[0].alpha.value;
+    ASSERT_TRUE(settled_alpha > 0.90);
+    rosie_caption_waterfall_set(&eng, "Filter coffee is brewed with hot water.", false);
+    for (int f = 0; f < 60; f++) {
+        (void)rosie_caption_waterfall_step(&eng, 1.0 / 144.0);
+        rosie_caption_step(&eng, 1.0 / 144.0);
+    }
+    ASSERT_EQ_INT((int)eng.word_count, 7);
+    ASSERT_STR_EQ(eng.words[6].text, "water.");
+    ASSERT_TRUE(eng.words[0].alpha.value >= 0.95); /* Never cleared or blinked! */
+
+    /* 4) In-place trailing-word extension preserves active spring without respawning */
+    uint32_t gen_before = eng.words[6].content_gen;
+    eng.words[6].pos_init = true;
+    rosie_caption_set_plain(&eng, "Filter coffee is brewed with hot water...", ROSIE_CAP_STREAMING);
+    ASSERT_EQ_INT((int)eng.word_count, 7);
+    ASSERT_STR_EQ(eng.words[6].text, "water...");
+    ASSERT_TRUE(eng.words[6].content_gen != gen_before);
+    ASSERT_TRUE(eng.words[6].pos_init); /* Preserved in-place! */
+
+    /* 5) Portable line layout & bounds calculation (zero GLib / zero Cairo / zero malloc) */
+    for (size_t i = 0u; i < eng.word_count; i++) {
+        eng.words[i].width    = 64.0;
+        eng.words[i].height   = 22.0;
+        eng.words[i].baseline = 17.0;
+    }
+    rosie_caption_layout(&eng, 720.0, 520.0, 220.0, 8.0, 6.0, 18.0, true, ROSIE_CAP_ALIGN_CENTER);
+    ASSERT_TRUE(eng.line_count >= 2u);
+    double top_y = 0.0, total_h = 0.0;
+    ASSERT_TRUE(rosie_caption_get_bounds(&eng, &top_y, &total_h));
+    ASSERT_TRUE(total_h >= 48.0 && top_y > 14.0);
+
+    rosie_caption_clear(&eng);
+    ASSERT_TRUE(!rosie_caption_has_text(&eng));
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8981,6 +9042,7 @@ int main(void) {
     run_case("m42: Bilingual EN+TR TTS Normalizer & Sentence Chunks",  test_core_m42_bilingual_tts_normalizer_and_sentence_chunks);
     run_case("m43: Chat Live Streaming Say & Full Multi-Line Display", test_core_m43_chat_streaming_say_and_full_multiline_display);
     run_case("m44: Sentence-Streaming TTS Queue & Early-Speech Gate", test_core_m44_sentence_streaming_tts_and_queue_lifecycle);
+    run_case("m49: Zero-Alloc Portable Kinetic Caption & Waterfall Core", test_core_m49_zero_alloc_portable_caption_engine);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;
