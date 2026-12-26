@@ -968,14 +968,29 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
 
     char *resp = NULL;
 #ifdef ROSIE_HAS_MTMD
-    /* Give Gemma 4 LIVE EYES on action steps; skip vision on pure-text Step-0 task planner,
-     * continuous chat turns, and Semantic Skill Markdown authoring (~80-250 ms!).
+    /* Give Gemma 4 CRISP ASPECT-PRESERVING LIVE EYES on action steps (never distorted 640x640!);
+     * use 1280px max edge on sparse-A11y/native visual apps (Blender, GIMP, games, canvas) and
+     * 1120px max edge on normal desktop/browser frames — zero extra VRAM, masked against self-HUD.
      */
     if (!is_planner && !is_skill_author && !is_chat && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
-        const int32_t vw = 640, vh = 640;
+        bool sparse_ui = (la->last_scene.n_nodes < 3u ||
+                          strstr(user_prompt, "A11Y_ELEMENTS: (none") != NULL);
+        const int32_t max_edge = sparse_ui ? 1280 : 1120;
+        int32_t src_w = la->last_w;
+        int32_t src_h = la->last_h;
+        int32_t vw = src_w, vh = src_h;
+        int32_t max_wh = src_w > src_h ? src_w : src_h;
+        if (max_wh > max_edge) {
+            vw = (int32_t)(((int64_t)src_w * max_edge + max_wh / 2) / max_wh);
+            vh = (int32_t)(((int64_t)src_h * max_edge + max_wh / 2) / max_wh);
+        }
+        if (vw < 64) vw = 64;
+        if (vh < 64) vh = 64;
         uint8_t *vbuf = (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u);
         if (vbuf) {
-            if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
+            if (rosie_cu_rgb_resize_bilinear(la->last_rgb, src_w, src_h, vbuf, vw, vh)) {
+                RosieCuRect self_hud = compute_self_hud_rect(vw, vh, &cfg_copy);
+                mask_rgb_rect_dark(vbuf, vw, vh, self_hud);
                 RosieScreenImage simg = { .rgb = vbuf, .width = vw, .height = vh };
                 resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt, user_prompt,
                                                    &simg, is_chat ? 0.4f : 0.0f, max_tok, NULL, NULL);
@@ -2451,6 +2466,68 @@ void rosie_linux_agent_chat_record_greeting(RosieLinuxAgent *la, const char *gre
     pthread_mutex_unlock(&la->chat_mu);
 }
 
+/* Gather live desktop context for Voice Chat (~0-15ms, 0 LLM cost):
+ * active app, window title, open windows, and live browser URL + open tabs when active! */
+static void build_chat_desktop_context(RosieLinuxAgent *la, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!la) return;
+
+    RosieStr s;
+    rosie_str_init(&s, 512);
+
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    const char *app = (wctx.app_class && *wctx.app_class) ? wctx.app_class : "unknown";
+    const char *title = (wctx.title && *wctx.title) ? wctx.title : "";
+    rosie_str_append_fmt(&s, "  ACTIVE_APP: %s | ACTIVE_WINDOW_TITLE: %.120s\n", app, title);
+
+    bool is_browser = false;
+    if (wctx.app_class && *wctx.app_class) {
+        char *cl = rosie_utf8_tolower(wctx.app_class);
+        if (cl) {
+            is_browser = (strstr(cl, "firefox") != NULL || strstr(cl, "zen") != NULL ||
+                          strstr(cl, "chrom") != NULL || strstr(cl, "brave") != NULL ||
+                          strstr(cl, "vivaldi") != NULL || strstr(cl, "edge") != NULL ||
+                          strstr(cl, "librewolf") != NULL);
+            free(cl);
+        }
+    }
+    vox_compositor_clear(&wctx);
+
+    char win_list[512] = "";
+    if (lx_list_windows(la, win_list, sizeof(win_list)) && win_list[0]) {
+        rosie_str_append_fmt(&s, "  OPEN_WINDOWS:\n%s", win_list);
+    }
+
+    if (is_browser && la->bridge && rosie_cu_bridge_connected(la->bridge)) {
+        RosieSceneGraph *bscene = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
+        if (bscene) {
+            if (rosie_cu_bridge_observe(la->bridge, bscene, 250)) {
+                if (bscene->url[0]) {
+                    rosie_str_append_fmt(&s, "  ACTIVE_URL: %.140s\n", bscene->url);
+                }
+                if (bscene->n_tabs > 0u) {
+                    rosie_str_append(&s, "  OPEN_TABS: ");
+                    uint32_t max_t = bscene->n_tabs < 8u ? bscene->n_tabs : 8u;
+                    for (uint32_t i = 0u; i < max_t; i++) {
+                        const RosieSceneTab *tb = &bscene->tabs[i];
+                        if (i > 0u) rosie_str_append(&s, " | ");
+                        rosie_str_append_fmt(&s, "[%u%s] %.40s",
+                                             tb->id, tb->active ? "*" : "",
+                                             tb->title[0] ? tb->title : "untitled");
+                    }
+                    rosie_str_append_char(&s, '\n');
+                }
+            }
+            free(bscene);
+        }
+    }
+
+    rosie_strlcpy(out, s.data ? s.data : "", cap);
+    rosie_str_clear(&s);
+}
+
 bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance, RosieChatReply *reply_out) {
     if (!la || !user_utterance || !*user_utterance || !reply_out) return false;
     memset(reply_out, 0, sizeof(*reply_out));
@@ -2510,14 +2587,18 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     }
 
     if (!ok) {
-        char *prompt = (char *)calloc(1u, 4096u);
+        char desktop_ctx[1024] = "";
+        build_chat_desktop_context(la, desktop_ctx, sizeof(desktop_ctx));
+        const char *dctx_opt = desktop_ctx[0] ? desktop_ctx : NULL;
+
+        char *prompt = (char *)calloc(1u, 6144u);
         char *raw    = (char *)calloc(1u, 1024u);
         if (prompt && raw) {
             pthread_mutex_lock(&la->chat_mu);
             /* Build prompt excluding the just-appended USER turn duplication (pass history up to prior turn) */
             RosieChatSession prior = la->chat;
             if (prior.turn_count > 0u) prior.turn_count--;
-            rosie_chat_build_prompt(&prior, user_utterance, task_status, NULL, prompt, 4096u);
+            rosie_chat_build_prompt_ex(&prior, user_utterance, task_status, dctx_opt, NULL, prompt, 6144u);
             pthread_mutex_unlock(&la->chat_mu);
 
             ok = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
@@ -2544,7 +2625,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                     pthread_mutex_lock(&la->chat_mu);
                     prior = la->chat;
                     if (prior.turn_count > 0u) prior.turn_count--;
-                    rosie_chat_build_prompt(&prior, user_utterance, task_status, vis_ans, prompt, 4096u);
+                    rosie_chat_build_prompt_ex(&prior, user_utterance, task_status, dctx_opt, vis_ans, prompt, 6144u);
                     pthread_mutex_unlock(&la->chat_mu);
                     RosieChatReply vis_rep;
                     if (lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&

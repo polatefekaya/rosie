@@ -7575,6 +7575,125 @@ static bool test_core_m27_tabs_pointer_tools_and_loop_guard(void) {
     return true;
 }
 
+typedef struct {
+    int  look_calls;
+    int  step;
+    int  saw_auto_look_text;
+    int  saw_native_vision_tools;
+    int  saw_sparse_native_hint;
+    char app_id[32];
+    int  n_nodes;
+} M28Mock;
+
+static bool m28_capture_scene(void *ctx, RosieSceneGraph *out, uint32_t *changed) {
+    M28Mock *m = (M28Mock *)ctx;
+    rosie_scene_init(out, 28u, 1920, 1080, m->app_id, "Blender 4.3 - Scene.blend", 2801u);
+    if (m->n_nodes > 0) {
+        RosieSceneNode n = {0};
+        n.role = ROSIE_ROLE_BUTTON;
+        n.source_mask = ROSIE_SRC_A11Y;
+        n.state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED;
+        rosie_strlcpy(n.label, "File", sizeof(n.label));
+        n.rect = (RosieCuRect){ 10, 10, 40, 24 };
+        rosie_scene_upsert_node(out, &n, 0.7f);
+    }
+    rosie_scene_finalize(out, NULL, NULL);
+    if (changed) *changed = 1u;
+    return true;
+}
+
+static bool m28_look(void *ctx, const char *q, const RosieCuRect *roi, char *out, size_t cap) {
+    (void)q; (void)roi;
+    M28Mock *m = (M28Mock *)ctx;
+    m->look_calls++;
+    rosie_strlcpy(out, "Blender 3D Viewport with Outliner on right and Cube selected.", cap);
+    return true;
+}
+
+static bool m28_decide(void *ctx, const char *sys, const char *prompt, char *raw, size_t cap) {
+    (void)sys;
+    M28Mock *m = (M28Mock *)ctx;
+    if (strstr(prompt, "Blender 3D Viewport") != NULL) m->saw_auto_look_text = 1;
+    if (strstr(prompt, "FIND_CLICK / DOUBLE_CLICK / RIGHT_CLICK / DRAG") != NULL) m->saw_native_vision_tools = 1;
+    if (strstr(prompt, "NATIVE_VISUAL_HINT:") != NULL) m->saw_sparse_native_hint = 1;
+    m->step++;
+    rosie_strlcpy(raw, "{\"thought\":\"done\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Inspected native app\"}", cap);
+    return true;
+}
+
+static bool test_core_m28_live_chat_context_and_native_visual(void) {
+    /* 1) Live Desktop Context injection inside Voice Chat (`rosie_chat_build_prompt_ex`) */
+    RosieChatSession chat;
+    rosie_chat_init(&chat);
+    rosie_chat_start(&chat, "en");
+    rosie_chat_append(&chat, ROSIE_CHAT_ROLE_USER, "Hey Rosie");
+    rosie_chat_append(&chat, ROSIE_CHAT_ROLE_ASSISTANT, "Hey! What are we working on?");
+
+    char pbuf[2048] = "";
+    const char *dctx =
+        "  ACTIVE_APP: blender | ACTIVE_WINDOW_TITLE: Scene.blend - Blender\n"
+        "  OPEN_WINDOWS:\n"
+        "  - [blender] Scene.blend - Blender\n"
+        "  - [firefox] Google Drive\n";
+    rosie_chat_build_prompt_ex(&chat, "What window am I in right now?", NULL, dctx, NULL, pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "DESKTOP_CONTEXT:") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "ACTIVE_APP: blender") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "OPEN_WINDOWS:") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "USER_NOW: What window am I in right now?") != NULL);
+
+    /* Backwards-compatible wrapper omits DESKTOP_CONTEXT cleanly */
+    char pbuf_compat[2048] = "";
+    rosie_chat_build_prompt(&chat, "Hello again", NULL, NULL, pbuf_compat, sizeof(pbuf_compat));
+    ASSERT_TRUE(strstr(pbuf_compat, "DESKTOP_CONTEXT:") == NULL);
+    ASSERT_TRUE(strstr(pbuf_compat, "USER_NOW: Hello again") != NULL);
+
+    /* 2) Universal Native-App 0-A11y Auto-Visual Fallback (non-browser: url == "", app_id == "blender") */
+    M28Mock mock = {0};
+    rosie_strlcpy(mock.app_id, "blender", sizeof(mock.app_id));
+    mock.n_nodes = 0;
+    RosieAgentHost host = {
+        .name          = "m28-host",
+        .capture_scene = m28_capture_scene,
+        .look_screen   = m28_look,
+        .decide_next   = m28_decide,
+    };
+    RosieAgent *ag = rosie_agent_new(&host, &mock);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Check Blender viewport", 4u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(mock.look_calls, 1);
+    ASSERT_EQ_INT(mock.saw_auto_look_text, 1);
+    ASSERT_EQ_INT(mock.saw_native_vision_tools, 1);
+    rosie_agent_free(ag);
+
+    /* 3) Sparse Native-App (n_nodes == 1, url == "") emits NATIVE_VISUAL_HINT without unnecessary auto-look */
+    memset(&mock, 0, sizeof(mock));
+    rosie_strlcpy(mock.app_id, "gimp", sizeof(mock.app_id));
+    mock.n_nodes = 1;
+    ag = rosie_agent_new(&host, &mock);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Select brush tool in GIMP", 4u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(mock.look_calls, 0);
+    ASSERT_EQ_INT(mock.saw_sparse_native_hint, 1);
+    rosie_agent_free(ag);
+
+    /* 4) Terminal apps (e.g. kitty) MUST skip auto-look even when n_nodes == 0 */
+    memset(&mock, 0, sizeof(mock));
+    rosie_strlcpy(mock.app_id, "kitty", sizeof(mock.app_id));
+    mock.n_nodes = 0;
+    ag = rosie_agent_new(&host, &mock);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Check git status in terminal", 4u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(mock.look_calls, 0);
+    rosie_agent_free(ag);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -7622,6 +7741,7 @@ int main(void) {
     run_case("m25: OCR Anchor, Container->Range, Corners, Atlas & Click", test_core_m25_ocr_anchor_composable_container_atlas_and_click_verify);
     run_case("m26: VRAM-Aware RAM Offload & Hybrid OCR Fast-Path Gate",  test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate);
     run_case("m27: Browser Tabs, DRAG/RClick/DClick, Inval & LoopGuard", test_core_m27_tabs_pointer_tools_and_loop_guard);
+    run_case("m28: Live Chat Desktop Context & Universal Native Visual",  test_core_m28_live_chat_context_and_native_visual);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

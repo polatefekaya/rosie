@@ -865,8 +865,11 @@ static void build_step_prompt(const RosieAgent *a,
             }
             rosie_str_append_char(&s, '\n');
         }
+        if (scene->n_nodes < 3u && !scene->url[0] && !rosie_cu_app_is_terminal(scene->app_id)) {
+            rosie_str_append(&s, "NATIVE_VISUAL_HINT: Sparse A11y tree — prefer FIND_CLICK, DOUBLE_CLICK, RIGHT_CLICK, or DRAG (8B Vision Specialist) for canvas, toolbar, and icon targets.\n");
+        }
     } else {
-        rosie_str_append(&s, "A11Y_ELEMENTS: (none exposed — use FOCUS_WIN, KEY, SHELL, or FIND_CLICK)\n");
+        rosie_str_append(&s, "A11Y_ELEMENTS: (none exposed — use FIND_CLICK / DOUBLE_CLICK / RIGHT_CLICK / DRAG with 8B Vision Specialist, or FOCUS_WIN, KEY, SHELL)\n");
     }
 
     if (a->snap.trail_count > 0u) {
@@ -1823,16 +1826,19 @@ static void *agent_worker_main(void *arg) {
             bool need_auto_look = (a->host.look_screen != NULL &&
                                    a->last_look_answer[0] == '\0' &&
                                    !rosie_cu_app_is_terminal(scene->app_id) &&
-                                   (scene->page_restricted || (scene->url[0] && scene->n_nodes == 0u)));
+                                   (scene->page_restricted ||
+                                    (scene->n_nodes == 0u && (scene->app_id[0] != '\0' || scene->url[0] != '\0'))));
             pthread_mutex_unlock(&a->mu);
 
-            /* Auto-Visual Fallback on restricted/error/canvas pages: one fast 1440px+OCR look
-             * so the planner immediately sees what is on screen instead of flailing blindly! */
+            /* Universal Auto-Visual Fallback on restricted browser pages OR any 0-A11y native desktop app
+             * (Blender, GIMP, games, Electron/Qt/Vulkan canvases): one crisp 1440px+OCR look so the
+             * planner immediately sees the live screen instead of flailing blindly! */
             if (need_auto_look && !atomic_load(&a->stop_req)) {
                 char auto_ans[512] = "";
-                if (a->host.look_screen(a->host_ctx,
-                        "Briefly state what page, error, or canvas content is shown on screen.",
-                        NULL, auto_ans, sizeof(auto_ans)) && auto_ans[0]) {
+                const char *auto_q = scene->url[0]
+                    ? "Briefly state what page, error, or canvas content is shown on screen."
+                    : "Briefly describe the active application window, main panels, toolbars, and visible text on screen.";
+                if (a->host.look_screen(a->host_ctx, auto_q, NULL, auto_ans, sizeof(auto_ans)) && auto_ans[0]) {
                     pthread_mutex_lock(&a->mu);
                     rosie_strlcpy(a->last_look_answer, auto_ans, sizeof(a->last_look_answer));
                     rosie_strlcpy(a->last_read_text, auto_ans, sizeof(a->last_read_text));

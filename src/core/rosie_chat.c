@@ -14,6 +14,7 @@ static const char *const k_chat_sys_prompt =
     "Rules:\n"
     "- Respond in the SAME language the user spoke (e.g. English or Turkish).\n"
     "- Keep \"say\" crisp, friendly, and spoken-natural (1 to 3 short sentences, zero markdown, zero bullets, zero code blocks).\n"
+    "- DESKTOP_CONTEXT (when present) tells you the user's current active app, window title, open windows, and open browser tabs—use it naturally to understand what they mean by \"this window\", \"this tab\", or \"what I have open\", without reciting it unprompted.\n"
     "- If the user asks about ANYTHING visible on their screen (reading text, explaining code/notebook, checking a panel, numbers, errors, status, or what is under their mouse):\n"
     "    * If VISUAL_CONTEXT is NOT yet provided: set \"look_cursor\":true, leave \"task\":\"\", and give a brief \"say\" like \"Let me take a look.\".\n"
     "    * If VISUAL_CONTEXT IS already provided: answer directly using ONLY the facts in VISUAL_CONTEXT, with \"task\":\"\" and \"look_cursor\":false. Never invent numbers or details not present in VISUAL_CONTEXT.\n"
@@ -214,10 +215,11 @@ const char *rosie_chat_system_prompt(void) {
     return k_chat_sys_prompt;
 }
 
-void rosie_chat_build_prompt(
+void rosie_chat_build_prompt_ex(
     const RosieChatSession *s,
     const char             *user_utterance,
     const char             *active_task_status,
+    const char             *desktop_context,
     const char             *visual_context,
     char                   *out,
     size_t                  out_cap
@@ -234,6 +236,10 @@ void rosie_chat_build_prompt(
         rosie_str_append_fmt(&buf, "ACTIVE_BACKGROUND_TASK: running: %s\n", s->active_task);
     } else {
         rosie_str_append(&buf, "ACTIVE_BACKGROUND_TASK: none\n");
+    }
+
+    if (desktop_context && *desktop_context) {
+        rosie_str_append_fmt(&buf, "DESKTOP_CONTEXT:\n%s\n", desktop_context);
     }
 
     if (visual_context && *visual_context) {
@@ -273,6 +279,17 @@ void rosie_chat_build_prompt(
 
     rosie_strlcpy(out, buf.data ? buf.data : "", out_cap);
     rosie_str_clear(&buf);
+}
+
+void rosie_chat_build_prompt(
+    const RosieChatSession *s,
+    const char             *user_utterance,
+    const char             *active_task_status,
+    const char             *visual_context,
+    char                   *out,
+    size_t                  out_cap
+) {
+    rosie_chat_build_prompt_ex(s, user_utterance, active_task_status, NULL, visual_context, out, out_cap);
 }
 
 /* Strip `<think>...</think>` / `<|thought|>...<|/thought|>` reasoning blocks before parsing. */

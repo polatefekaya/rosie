@@ -108,8 +108,20 @@ void rosie_chat_record_task_result(RosieChatSession *s, const char *goal, const 
 const char *rosie_chat_system_prompt(void);
 
 /* Build compact, token-budgeted user prompt containing rolling history, active background task
- * status (if any), optional live cursor visual description, and the latest spoken utterance.
+ * status (if any), optional live desktop context (active app/window/open windows/tabs), optional
+ * live screen/cursor visual description, and the latest spoken utterance.
  */
+void rosie_chat_build_prompt_ex(
+    const RosieChatSession *s,
+    const char             *user_utterance,
+    const char             *active_task_status,
+    const char             *desktop_context,
+    const char             *visual_context,
+    char                   *out,
+    size_t                  out_cap
+);
+
+/* Backwards-compatible wrapper for callers without live desktop context. */
 void rosie_chat_build_prompt(
     const RosieChatSession *s,
     const char             *user_utterance,
