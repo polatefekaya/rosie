@@ -872,14 +872,35 @@ const char *rosie_vision_specialist_model_name(const RosieVisionSpecialist *vs) 
     return (vs && vs->model_name[0]) ? vs->model_name : "";
 }
 
-bool rosie_vision_specialist_ask_text(RosieVisionSpecialist *vs,
-                                      const char *sys_prompt,
-                                      const char *user_prompt,
-                                      float temperature,
-                                      int max_tokens,
-                                      bool allow_thinking,
-                                      char *out_buf,
-                                      size_t out_cap) {
+static bool parse_worker_partial_json(const char *json_line, char *text_out, size_t text_cap) {
+    if (!json_line || !text_out || text_cap == 0u) return false;
+    if (strstr(json_line, "\"partial\":true") == NULL) return false;
+    text_out[0] = '\0';
+    g_autoptr(JsonParser) p = json_parser_new();
+    if (!json_parser_load_from_data(p, json_line, -1, NULL)) return false;
+    JsonNode *root = json_parser_get_root(p);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return false;
+    JsonObject *obj = json_node_get_object(root);
+    if (!json_object_has_member(obj, "partial") || !json_object_get_boolean_member(obj, "partial")) {
+        return false;
+    }
+    if (!json_object_has_member(obj, "text")) return false;
+    const char *t = json_object_get_string_member(obj, "text");
+    if (!t) return false;
+    rosie_strlcpy(text_out, t, text_cap);
+    return true;
+}
+
+bool rosie_vision_specialist_ask_text_stream(RosieVisionSpecialist *vs,
+                                             const char *sys_prompt,
+                                             const char *user_prompt,
+                                             float temperature,
+                                             int max_tokens,
+                                             bool allow_thinking,
+                                             RosieVisionStreamCb on_partial,
+                                             void *userdata,
+                                             char *out_buf,
+                                             size_t out_cap) {
     if (!vs || !sys_prompt || !user_prompt || !out_buf || out_cap == 0u) return false;
     out_buf[0] = '\0';
     pthread_mutex_lock(&vs->mu);
@@ -897,21 +918,45 @@ bool rosie_vision_specialist_ask_text(RosieVisionSpecialist *vs,
     }
     int tx100 = (temperature > 0.0f) ? (int)(temperature * 100.0f + 0.5f) : 0;
     int mt = (max_tokens > 0) ? max_tokens : 440;
-    fprintf(vs->to_child, "TEXT_EX %d %d %d %s %s\n", mt, tx100, allow_thinking ? 1 : 0, p_sys, p_usr);
+    fprintf(vs->to_child, "%s %d %d %d %s %s\n",
+            on_partial ? "TEXT_STREAM" : "TEXT_EX",
+            mt, tx100, allow_thinking ? 1 : 0, p_sys, p_usr);
     fflush(vs->to_child);
 
     char *line = NULL;
     size_t lcap = 0u;
-    ssize_t n = getline(&line, &lcap, vs->from_child);
     bool ok = false;
-    if (n <= 0 || !line) {
-        stop_worker_locked(vs);
-    } else {
+    char pbuf[2048];
+    for (;;) {
+        ssize_t n = getline(&line, &lcap, vs->from_child);
+        if (n <= 0 || !line) {
+            stop_worker_locked(vs);
+            break;
+        }
+        if (on_partial && parse_worker_partial_json(line, pbuf, sizeof(pbuf))) {
+            on_partial(pbuf, userdata);
+            continue;
+        }
         ok = parse_worker_text_json(NULL, line, out_buf, out_cap) && out_buf[0] != '\0';
+        break;
     }
     free(line);
     pthread_mutex_unlock(&vs->mu);
     return ok;
+}
+
+bool rosie_vision_specialist_ask_text(RosieVisionSpecialist *vs,
+                                      const char *sys_prompt,
+                                      const char *user_prompt,
+                                      float temperature,
+                                      int max_tokens,
+                                      bool allow_thinking,
+                                      char *out_buf,
+                                      size_t out_cap) {
+    return rosie_vision_specialist_ask_text_stream(
+        vs, sys_prompt, user_prompt, temperature, max_tokens, allow_thinking,
+        NULL, NULL, out_buf, out_cap
+    );
 }
 
 bool rosie_vision_specialist_ask_vision(RosieVisionSpecialist *vs,

@@ -49,6 +49,30 @@ static void print_json_escaped(const char *s) {
     putchar('"');
 }
 
+typedef struct {
+    int64_t last_emit_us;
+    size_t  last_len;
+} CliStreamState;
+
+static void cli_on_stream_partial(const char *partial, void *ud) {
+    if (!partial || !*partial) return;
+    CliStreamState *st = (CliStreamState *)ud;
+    size_t len = strlen(partial);
+    int64_t now = rosie_time_monotonic_us();
+    if (st && st->last_emit_us > 0 && (now - st->last_emit_us) < 22000LL &&
+        len >= st->last_len && (len - st->last_len) < 12u) {
+        return;
+    }
+    if (st) {
+        st->last_emit_us = now;
+        st->last_len = len;
+    }
+    fputs("{\"partial\":true,\"text\":", stdout);
+    print_json_escaped(partial);
+    fputs("}\n", stdout);
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
     RosieConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -262,10 +286,12 @@ int main(int argc, char **argv) {
             fflush(stdout);
             free(resp);
             free(rgb); free(sys_txt); free(usr_txt);
-        } else if (strncmp(line, "TEXT_EX ", 8) == 0) {
+        } else if (strncmp(line, "TEXT_STREAM ", 12) == 0 || strncmp(line, "TEXT_EX ", 8) == 0) {
+            bool do_stream = (strncmp(line, "TEXT_STREAM ", 12) == 0);
+            const char *args = do_stream ? (line + 12) : (line + 8);
             int max_tok = 440, temp_x100 = 0, allow_think = 0;
             char sys_path[512] = "", usr_path[512] = "";
-            if (sscanf(line + 8, "%d %d %d %511s %511s",
+            if (sscanf(args, "%d %d %d %511s %511s",
                        &max_tok, &temp_x100, &allow_think, sys_path, usr_path) != 5) {
                 printf("{\"ok\":false,\"error\":\"bad-args\"}\n");
                 fflush(stdout);
@@ -283,12 +309,22 @@ int main(int argc, char **argv) {
             cfg.llm_disable_thinking = (allow_think == 0);
             float temp = (temp_x100 > 0) ? ((float)temp_x100 / 100.0f) : 0.0f;
             RosieGemmaLastStats st;
-            char *resp = rosie_gemma_generate_text(&cfg, sys_txt, usr_txt, temp, max_tok, NULL, NULL);
+            CliStreamState sst = {0};
+            char *resp = rosie_gemma_generate_text(
+                &cfg, sys_txt, usr_txt, temp, max_tok,
+                do_stream ? cli_on_stream_partial : NULL,
+                do_stream ? &sst : NULL
+            );
             if ((!resp || !*resp) && allow_think != 0) {
                 /* Defense-in-depth: if reasoning exhausted max_tok inside `<think>`, retry cleanly non-thinking! */
                 free(resp);
                 cfg.llm_disable_thinking = true;
-                resp = rosie_gemma_generate_text(&cfg, sys_txt, usr_txt, temp, max_tok, NULL, NULL);
+                memset(&sst, 0, sizeof(sst));
+                resp = rosie_gemma_generate_text(
+                    &cfg, sys_txt, usr_txt, temp, max_tok,
+                    do_stream ? cli_on_stream_partial : NULL,
+                    do_stream ? &sst : NULL
+                );
             }
             cfg.llm_disable_thinking = prev_no_think;
             rosie_gemma_get_last_stats(&st);

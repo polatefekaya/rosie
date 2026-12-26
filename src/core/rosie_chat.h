@@ -21,7 +21,7 @@ extern "C" {
 
 #define ROSIE_CHAT_MAX_TURNS     16
 #define ROSIE_CHAT_RECENT_CAP    4
-#define ROSIE_CHAT_TURN_TEXT_CAP 512
+#define ROSIE_CHAT_TURN_TEXT_CAP 1024
 
 typedef enum {
     ROSIE_CHAT_ROLE_USER = 0,
@@ -50,8 +50,9 @@ typedef struct {
     uint32_t       seq;
     uint32_t       turn_count;
     bool           task_running;
+    bool           streaming;
     char           last_user[220];
-    char           last_rosie[512];
+    char           last_rosie[1024];
     char           active_task[180];
     char           lang[16];
     uint32_t       recent_count;
@@ -68,6 +69,7 @@ typedef struct {
     char           folded_context[384]; /* compact memory of older evicted turns */
     char           active_task[180];
     bool           task_running;
+    char           streaming_say[1024]; /* live in-flight streaming spoken text (not yet committed) */
     char           last_lang[16];
     int64_t        last_activity_us;
 } RosieChatSession;
@@ -100,6 +102,9 @@ bool rosie_chat_is_stale(const RosieChatSession *s, int64_t now_us, uint32_t idl
 
 /* Produce an immutable UI / wire snapshot from the current session state. */
 void rosie_chat_get_snapshot(const RosieChatSession *s, RosieChatSnapshot *out);
+
+/* Update the live streaming caption preview during LLM generation (cleared on commit/phase reset). */
+void rosie_chat_set_streaming_preview(RosieChatSession *s, const char *partial_say);
 
 /* Append a turn to the rolling memory ring (folds evicted turn into compact context). */
 void rosie_chat_append(RosieChatSession *s, RosieChatRole role, const char *text);
@@ -155,6 +160,12 @@ void rosie_chat_sanitize_speech(const char *raw, char *out, size_t out_cap);
  * alias keys, and gracefully falls back to clean plain spoken text for ANY local/remote model).
  */
 bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out);
+
+/* Incrementally extract live readable spoken text from a partial streaming LLM output
+ * (`{"intent":"reply","arg":"","say":"...`) without flashing JSON syntax or `<think>` blocks.
+ * Returns true once at least 1 spoken character is ready for real-time HUD streaming.
+ */
+bool rosie_chat_extract_streaming_say(const char *partial_raw, char *out, size_t out_cap);
 
 /* True if a Pass-2 chat reply (after VISUAL_CONTEXT was already supplied) erroneously tried to
  * re-trigger look_cursor or spoke filler like "Let me take a look" instead of answering. */

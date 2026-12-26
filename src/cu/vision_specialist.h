@@ -108,6 +108,8 @@ void rosie_vision_specialist_select(RosieVisionSpecialist *vs, const char *model
 /* Returns basename of the currently selected vision model GGUF (or "" if unavailable). */
 const char *rosie_vision_specialist_model_name(const RosieVisionSpecialist *vs);
 
+typedef void (*RosieVisionStreamCb)(const char *partial_text, void *userdata);
+
 /* General-purpose text inference on a role worker (e.g. Dynamic Brain Slot for Chat & Agent). */
 bool rosie_vision_specialist_ask_text(RosieVisionSpecialist *vs,
                                       const char *sys_prompt,
@@ -117,6 +119,18 @@ bool rosie_vision_specialist_ask_text(RosieVisionSpecialist *vs,
                                       bool allow_thinking,
                                       char *out_buf,
                                       size_t out_cap);
+
+/* Streaming text inference on a role worker: fires `on_partial` live as tokens arrive. */
+bool rosie_vision_specialist_ask_text_stream(RosieVisionSpecialist *vs,
+                                             const char *sys_prompt,
+                                             const char *user_prompt,
+                                             float temperature,
+                                             int max_tokens,
+                                             bool allow_thinking,
+                                             RosieVisionStreamCb on_partial,
+                                             void *userdata,
+                                             char *out_buf,
+                                             size_t out_cap);
 
 /* General-purpose multimodal vision+text inference on a role worker (requires paired `mmproj`). */
 bool rosie_vision_specialist_ask_vision(RosieVisionSpecialist *vs,

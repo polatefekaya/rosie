@@ -73,6 +73,7 @@ void rosie_chat_end(RosieChatSession *s) {
     if (!s) return;
     s->active           = false;
     s->phase            = ROSIE_CHAT_PHASE_IDLE;
+    s->streaming_say[0] = '\0';
     s->seq++;
     s->last_activity_us = rosie_time_monotonic_us();
 }
@@ -83,11 +84,31 @@ bool rosie_chat_is_active(const RosieChatSession *s) {
 
 void rosie_chat_set_phase(RosieChatSession *s, RosieChatPhase phase) {
     if (!s) return;
+    if (phase != ROSIE_CHAT_PHASE_SPEAKING) {
+        s->streaming_say[0] = '\0';
+    }
     if (s->phase != phase) {
         s->phase = phase;
         s->seq++;
     }
     s->last_activity_us = rosie_time_monotonic_us();
+}
+
+void rosie_chat_set_streaming_preview(RosieChatSession *s, const char *partial_say) {
+    if (!s) return;
+    if (!partial_say || !*partial_say) {
+        if (s->streaming_say[0]) {
+            s->streaming_say[0] = '\0';
+            s->seq++;
+        }
+        return;
+    }
+    if (strcmp(s->streaming_say, partial_say) != 0) {
+        rosie_strlcpy(s->streaming_say, partial_say, sizeof(s->streaming_say));
+        s->phase = ROSIE_CHAT_PHASE_SPEAKING;
+        s->seq++;
+        s->last_activity_us = rosie_time_monotonic_us();
+    }
 }
 
 void rosie_chat_set_task_status(RosieChatSession *s, bool running, const char *status_line) {
@@ -139,6 +160,10 @@ void rosie_chat_get_snapshot(const RosieChatSession *s, RosieChatSnapshot *out) 
             rosie_strlcpy(out->last_rosie, t->text, sizeof(out->last_rosie));
         }
     }
+    if (s->streaming_say[0]) {
+        rosie_strlcpy(out->last_rosie, s->streaming_say, sizeof(out->last_rosie));
+        out->streaming = true;
+    }
 
     uint32_t start = (s->turn_count > ROSIE_CHAT_RECENT_CAP)
                    ? (s->turn_count - ROSIE_CHAT_RECENT_CAP)
@@ -173,6 +198,9 @@ static void fold_evicted_turn(RosieChatSession *s, const RosieChatTurn *evicted)
 
 void rosie_chat_append(RosieChatSession *s, RosieChatRole role, const char *text) {
     if (!s || !text || !*text) return;
+    if (role == ROSIE_CHAT_ROLE_ASSISTANT || role == ROSIE_CHAT_ROLE_USER) {
+        s->streaming_say[0] = '\0';
+    }
     if (s->turn_count >= ROSIE_CHAT_MAX_TURNS) {
         fold_evicted_turn(s, &s->turns[0]);
         memmove(&s->turns[0], &s->turns[1],
@@ -193,14 +221,20 @@ void rosie_chat_record_task_result(RosieChatSession *s, const char *goal, const 
     if (!s || (!goal && !result)) return;
     char note[ROSIE_CHAT_TURN_TEXT_CAP];
     if (goal && *goal && result && *result) {
-        snprintf(note, sizeof(note), "Background task \"%.110s\" finished: %.360s", goal, result);
+        snprintf(note, sizeof(note), "Background task \"%.110s\" finished: %.860s", goal, result);
     } else if (result && *result) {
-        snprintf(note, sizeof(note), "Background task finished: %.460s", result);
+        snprintf(note, sizeof(note), "Background task finished: %.940s", result);
     } else {
-        snprintf(note, sizeof(note), "Background task \"%.360s\" finished.", goal);
+        snprintf(note, sizeof(note), "Background task \"%.860s\" finished.", goal);
     }
     rosie_chat_set_task_status(s, false, (result && *result) ? result : "Done");
     rosie_chat_append(s, ROSIE_CHAT_ROLE_TASK_RESULT, note);
+    /* Surface substantive extracted agent findings directly in the readable Chat HUD stream
+     * so the user can read every word the agent found without truncation! */
+    if (result && *result && strcmp(result, "Done.") != 0 && strlen(result) > 28u &&
+        s->phase != ROSIE_CHAT_PHASE_THINKING && s->phase != ROSIE_CHAT_PHASE_LOOKING) {
+        rosie_chat_append(s, ROSIE_CHAT_ROLE_ASSISTANT, result);
+    }
 }
 
 const char *rosie_chat_system_prompt(void) {
@@ -734,6 +768,69 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
     rosie_chat_sanitize_speech(src, out->say, sizeof(out->say));
     free(cleaned);
     return out->say[0] != '\0';
+}
+
+bool rosie_chat_extract_streaming_say(const char *partial_raw, char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return false;
+    out[0] = '\0';
+    if (!partial_raw || !*partial_raw) return false;
+
+    char *cleaned = strip_reasoning_blocks(partial_raw);
+    const char *p = cleaned ? cleaned : partial_raw;
+    while (*p && isspace((unsigned char)*p)) p++;
+
+    /* Skip leading markdown code fence if a model wraps JSON in ```json */
+    if (strncmp(p, "```", 3) == 0) {
+        const char *nl = strchr(p + 3, '\n');
+        if (!nl) { free(cleaned); return false; }
+        p = nl + 1;
+        while (*p && isspace((unsigned char)*p)) p++;
+    }
+    if (!*p) { free(cleaned); return false; }
+
+    if (*p == '{') {
+        /* Incremental JSON `"say":"..."` extractor: never flashes raw JSON keys/braces! */
+        static const char *const k_keys[] = { "\"say\"", "\"reply\"", "\"response\"", "\"message\"" };
+        const char *val_start = NULL;
+        for (size_t ki = 0u; ki < ROSIE_ARRAY_LEN(k_keys) && !val_start; ki++) {
+            const char *k = strstr(p, k_keys[ki]);
+            if (!k) continue;
+            const char *q = k + strlen(k_keys[ki]);
+            while (*q && isspace((unsigned char)*q)) q++;
+            if (*q != ':') continue;
+            q++;
+            while (*q && isspace((unsigned char)*q)) q++;
+            if (*q == '"') val_start = q + 1;
+        }
+        if (!val_start) { free(cleaned); return false; }
+
+        char raw_val[1024];
+        size_t o = 0u;
+        for (const char *q = val_start; *q && o + 1u < sizeof(raw_val); q++) {
+            if (*q == '"') break;
+            if (*q == '\\') {
+                if (!q[1]) break; /* incomplete escape sequence at stream boundary */
+                q++;
+                if (*q == 'n' || *q == 'r' || *q == 't') raw_val[o++] = ' ';
+                else if (*q == '"' || *q == '\\' || *q == '/') raw_val[o++] = *q;
+                continue;
+            }
+            raw_val[o++] = *q;
+        }
+        raw_val[o] = '\0';
+        rosie_chat_sanitize_speech(raw_val, out, out_cap);
+        free(cleaned);
+        return out[0] != '\0';
+    }
+
+    /* Non-JSON plain-text stream fallback (ignore incomplete opening `<think` tag) */
+    if (*p == '<' && (strncmp(p, "<think", 6) == 0 || strncmp(p, "<|thought", 9) == 0)) {
+        free(cleaned);
+        return false;
+    }
+    rosie_chat_sanitize_speech(p, out, out_cap);
+    free(cleaned);
+    return out[0] != '\0';
 }
 
 void rosie_chat_summarize_activity(const char *raw_status, bool task_running, char *out, size_t cap) {

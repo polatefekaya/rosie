@@ -8796,6 +8796,60 @@ static bool test_core_m42_bilingual_tts_normalizer_and_sentence_chunks(void) {
     return true;
 }
 
+static bool test_core_m43_chat_streaming_say_and_full_multiline_display(void) {
+    char out[1024] = "";
+
+    /* 1) While still inside JSON preamble or <think> block, emit nothing (never flash JSON!) */
+    ASSERT_TRUE(!rosie_chat_extract_streaming_say("{\"intent\":\"reply\",\"arg\":\"\",", out, sizeof(out)));
+    ASSERT_TRUE(!rosie_chat_extract_streaming_say("<think>checking caffeine facts...", out, sizeof(out)));
+
+    /* 2) As soon as `"say":"` begins streaming, extract live unescaped words cleanly! */
+    ASSERT_TRUE(rosie_chat_extract_streaming_say(
+        "{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"Filter coffee has about 95 milligrams",
+        out, sizeof(out)));
+    ASSERT_STR_EQ(out, "Filter coffee has about 95 milligrams");
+
+    /* Handles escaped quotes, newlines, and <think> prefix cleanly */
+    ASSERT_TRUE(rosie_chat_extract_streaming_say(
+        "<think>done</think>\n{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"Called \\\"pour-over\\\"\\nin cafés",
+        out, sizeof(out)));
+    ASSERT_STR_EQ(out, "Called \"pour-over\" in cafés");
+
+    /* 3) Streaming preview sets snapshot.streaming=true without polluting turn ring; commit clears it */
+    RosieChatSession s;
+    rosie_chat_start(&s, "en");
+    rosie_chat_append(&s, ROSIE_CHAT_ROLE_USER, "explain filter coffee");
+    rosie_chat_set_streaming_preview(&s, "Filter coffee is brewed slowly");
+    RosieChatSnapshot snap;
+    rosie_chat_get_snapshot(&s, &snap);
+    ASSERT_TRUE(snap.streaming);
+    ASSERT_STR_EQ(snap.last_rosie, "Filter coffee is brewed slowly");
+    ASSERT_EQ_INT((int)snap.turn_count, 1);
+
+    /* 4) Long multi-line explanation (>600 chars) fits cleanly without 4-line truncation! */
+    const char *long_msg =
+        "Daily limit is 400 milligrams of caffeine, which is roughly 3 to 4 mugs of filter coffee "
+        "or 5 to 6 cups of Turkish coffee. During pregnancy, health guidelines recommend keeping intake "
+        "below 200 milligrams per day. Drinking too much caffeine can trigger heart palpitations, "
+        "insomnia, stomach acidity, and restlessness, especially if consumed late in the afternoon. "
+        "Spacing your cups out by an hour or two with water helps keep energy steady without jitters.";
+    rosie_chat_append(&s, ROSIE_CHAT_ROLE_ASSISTANT, long_msg);
+    rosie_chat_get_snapshot(&s, &snap);
+    ASSERT_TRUE(!snap.streaming);
+    ASSERT_STR_EQ(snap.last_rosie, long_msg);
+
+    char lines[12][112];
+    int n_lines = rosie_chat_wrap_caption(snap.last_rosie, 12, 84u, &lines[0][0], 112u);
+    ASSERT_TRUE(n_lines >= 5 && n_lines <= 12);
+    ASSERT_TRUE(strstr(lines[n_lines - 1], "jitters.") != NULL); /* Zero ellipsis cut-off! */
+
+    /* 5) Substantive agent findings surface straight into readable Chat last_rosie */
+    rosie_chat_record_task_result(&s, "search coffee limits", long_msg);
+    rosie_chat_get_snapshot(&s, &snap);
+    ASSERT_STR_EQ(snap.last_rosie, long_msg);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8856,6 +8910,7 @@ int main(void) {
     run_case("m39: Canonical (Action, ID) & Element Oscillation Lock", test_core_m39_elem_id_runaway_loop_lock);
     run_case("m40: Dynamic Brain Slot Config & Cooperative VRAM Swap", test_core_m40_dynamic_brain_config_and_cooperative_vram_swap);
     run_case("m42: Bilingual EN+TR TTS Normalizer & Sentence Chunks",  test_core_m42_bilingual_tts_normalizer_and_sentence_chunks);
+    run_case("m43: Chat Live Streaming Say & Full Multi-Line Display", test_core_m43_chat_streaming_say_and_full_multiline_display);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

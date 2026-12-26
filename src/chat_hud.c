@@ -20,9 +20,10 @@
 #include <string.h>
 
 #define CHAT_INPUT_PILL_W 500.0
-#define CHAT_SURF_H       500
-#define CHAT_MAX_LINES    4
-#define CHAT_LINE_STRIDE  96
+#define CHAT_SURF_H       620
+#define CHAT_MAX_LINES    12
+#define CHAT_LINE_STRIDE  112
+#define CHAT_LINE_CHARS   84u
 
 typedef struct _RosieChatCanvas {
     GtkWidget    parent_instance;
@@ -59,12 +60,13 @@ struct RosieChatHud {
     double             mic_target;
     double             idle_blink_t;
 
-    /* Dual-generation 4-line balanced captions for zero-snap liquid cross-dissolve */
-    char               cur_text[512];
+    /* Dual-generation multi-line balanced captions (up to 12 lines) with flicker-free live streaming */
+    char               cur_text[1024];
     char               cur_lines[CHAT_MAX_LINES][CHAT_LINE_STRIDE];
     int                cur_n_lines;
     char               out_lines[CHAT_MAX_LINES][CHAT_LINE_STRIDE];
     int                out_n_lines;
+    bool               streaming_active;
     char               prev_user_line[96];
     char               calm_task_label[80];
 
@@ -125,8 +127,10 @@ static void chat_resolve_mood_palette(const RosieChatHud *h, VoxRgb out[3]) {
 }
 
 static void chat_sync_display_text(RosieChatHud *h) {
-    char next_clean[512] = "";
-    if (h->snap.phase == ROSIE_CHAT_PHASE_THINKING) {
+    char next_clean[1024] = "";
+    if (h->snap.streaming && h->snap.last_rosie[0]) {
+        rosie_chat_sanitize_speech(h->snap.last_rosie, next_clean, sizeof(next_clean));
+    } else if (h->snap.phase == ROSIE_CHAT_PHASE_THINKING) {
         rosie_strlcpy(next_clean, "Thinking", sizeof(next_clean));
     } else if (h->snap.phase == ROSIE_CHAT_PHASE_LOOKING) {
         rosie_strlcpy(next_clean, "Taking a look", sizeof(next_clean));
@@ -158,20 +162,40 @@ static void chat_sync_display_text(RosieChatHud *h) {
     }
 
     if (strcmp(next_clean, h->cur_text) != 0) {
-        if (h->cur_n_lines > 0 && h->cur_text[0]) {
-            h->out_n_lines = h->cur_n_lines;
-            for (int i = 0; i < h->cur_n_lines && i < CHAT_MAX_LINES; i++) {
-                rosie_strlcpy(h->out_lines[i], h->cur_lines[i], sizeof(h->out_lines[i]));
+        /* Detect seamless streaming extension (next_clean extends cur_text, or commits the
+         * streamed prefix): update lines in place with ZERO blur flicker! Only run the liquid
+         * cross-dissolve when a genuinely new reply replaces an old one. */
+        size_t cur_len = strlen(h->cur_text);
+        size_t nxt_len = strlen(next_clean);
+        bool is_stream_grow =
+            (cur_len >= 2u && nxt_len >= cur_len &&
+             (h->snap.streaming || h->streaming_active) &&
+             strncmp(next_clean, h->cur_text, cur_len > 12u ? cur_len - 4u : cur_len) == 0);
+
+        if (!is_stream_grow) {
+            if (h->cur_n_lines > 0 && h->cur_text[0]) {
+                h->out_n_lines = h->cur_n_lines;
+                for (int i = 0; i < h->cur_n_lines && i < CHAT_MAX_LINES; i++) {
+                    rosie_strlcpy(h->out_lines[i], h->cur_lines[i], sizeof(h->out_lines[i]));
+                }
+            } else {
+                h->out_n_lines = 0;
             }
+            rosie_spring_reset(&h->text_xfade, 0.0);
         } else {
             h->out_n_lines = 0;
+            if (h->text_xfade.value < 0.85) {
+                rosie_spring_reset(&h->text_xfade, 1.0);
+            }
         }
+        h->streaming_active = h->snap.streaming;
         rosie_strlcpy(h->cur_text, next_clean, sizeof(h->cur_text));
         h->cur_n_lines = rosie_chat_wrap_caption(
-            h->cur_text, CHAT_MAX_LINES, 72u,
+            h->cur_text, CHAT_MAX_LINES, CHAT_LINE_CHARS,
             &h->cur_lines[0][0], CHAT_LINE_STRIDE
         );
-        rosie_spring_reset(&h->text_xfade, 0.0);
+    } else {
+        h->streaming_active = h->snap.streaming;
     }
 }
 
@@ -316,7 +340,7 @@ static void rosie_chat_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     bool xmoving = fabs(h->text_xfade.velocity) > 0.015 || fabs(1.0 - xt) > 0.004;
 
     int n_main = h->cur_n_lines > 0 ? h->cur_n_lines : 1;
-    const double line_h = 22.0;
+    const double line_h = (n_main > 5) ? 20.5 : 22.0;
     double extra_h = (double)(n_main - 1) * line_h;
 
     /* Reserve a calm floating slot for the breathing activity whisper when multitasking */
@@ -326,11 +350,16 @@ static void rosie_chat_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     double base_y = has_task_whisper ? (mascot_cy + dir * (48.0 + 26.0 * task_a))
                                      : (mascot_cy + dir * 52.0);
     double top_line_y = above ? (base_y - extra_h) : base_y;
-    double user_y     = above ? (top_line_y - 26.0) : (base_y + extra_h + 26.0);
+    /* Keep multi-line replies cleanly inside the 620px transparent surface */
+    if (above && top_line_y < 24.0) top_line_y = 24.0;
+    if (!above && top_line_y + extra_h > (double)sh - 24.0) {
+        top_line_y = fmax(24.0, (double)sh - 24.0 - extra_h);
+    }
+    double user_y     = above ? (top_line_y - 24.0) : (top_line_y + extra_h + 24.0);
 
     /* Clamped atmospheric readability mist (<=0.62 alpha -> Hyprland blurs ONLY input pill!) */
     double mist_cy = top_line_y + extra_h * 0.5 + dir * 8.0;
-    double mist_ry = (n_main > 1) ? (76.0 + extra_h * 0.60) : 66.0;
+    double mist_ry = (n_main > 1) ? (76.0 + extra_h * 0.62) : 66.0;
     double max_ry_top = mist_cy - 6.0;
     double max_ry_bot = (double)sh - mist_cy - 6.0;
     if (mist_ry > max_ry_top) mist_ry = fmax(24.0, max_ry_top);
@@ -338,7 +367,7 @@ static void rosie_chat_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
 
     vox_dock_paint_soft_mist(
         h->dock_r, cr, cx, mist_cy,
-        (n_main > 1) ? 490.0 : 370.0,
+        (n_main > 4) ? 560.0 : ((n_main > 1) ? 500.0 : 370.0),
         mist_ry,
         0.58 * ep
     );

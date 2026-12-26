@@ -1075,8 +1075,9 @@ static void lx_prepare_vram_for_brain(RosieLinuxAgent *la, const VoxConfig *cfg)
     }
 }
 
-static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_prompt,
-                           char *raw_out, size_t raw_cap) {
+static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char *user_prompt,
+                                  RosieVisionStreamCb on_partial, void *stream_ud,
+                                  char *raw_out, size_t raw_cap) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !sys_prompt || !user_prompt || !raw_out || raw_cap == 0) return false;
 
@@ -1095,7 +1096,7 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
     bool use_chat_think  = (is_chat && !is_chat_grounded && cfg_copy.llm_chat_thinking);
     if (use_chat_think) cfg_copy.llm_disable_thinking = false;
     float temp           = (is_chat && !is_chat_grounded) ? 0.35f : 0.0f;
-    int  max_tok         = is_skill_author ? 900 : (use_chat_think ? 720 : (is_chat ? 440 : 380));
+    int  max_tok         = is_skill_author ? 900 : (use_chat_think ? 720 : (is_chat ? 520 : 380));
     (void)is_planner;
 
     /* Milestone 16: Transparent VWP1 GPU offloading when thin-client Remote mode is connected! */
@@ -1134,9 +1135,9 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
             }
         }
         if (!got_brain) {
-            got_brain = rosie_vision_specialist_ask_text(
+            got_brain = rosie_vision_specialist_ask_text_stream(
                 la->brain, sys_prompt, user_prompt,
-                temp, max_tok, false, bbuf, sizeof(bbuf));
+                temp, max_tok, false, on_partial, stream_ud, bbuf, sizeof(bbuf));
         }
         if (got_brain && bbuf[0]) {
             resp = rosie_strdup(bbuf);
@@ -1144,9 +1145,7 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
         }
     }
 #ifdef ROSIE_HAS_MTMD
-    /* Fallback to resident Gemma 4 E4B when Dynamic Brain Slot is disabled or unavailable!
-     * Uses crisp aspect-preserving live eyes (1280px sparse-A11y / 1120px desktop, masked against self-HUD).
-     */
+    /* Fallback to resident Gemma 4 E4B when Dynamic Brain Slot is disabled or unavailable! */
     if (!resp && !is_planner && !is_skill_author && !is_chat && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
         bool sparse_ui = (la->last_scene.n_nodes < 3u ||
                           strstr(user_prompt, "A11Y_ELEMENTS: (none") != NULL);
@@ -1166,7 +1165,7 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
     }
     if (!resp) {
         resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt,
-                                         temp, max_tok, NULL, NULL);
+                                         temp, max_tok, on_partial, stream_ud);
     }
 #else
     if (!resp) {
@@ -1185,6 +1184,11 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
     fflush(stderr);
     free(resp);
     return true;
+}
+
+static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_prompt,
+                           char *raw_out, size_t raw_cap) {
+    return lx_decide_next_stream(ctx, sys_prompt, user_prompt, NULL, NULL, raw_out, raw_cap);
 }
 
 static bool lx_bridge_available(void *ctx) {
@@ -2902,6 +2906,27 @@ static bool execute_chat_micro_tool(RosieLinuxAgent *la, const char *tool, const
     return false;
 }
 
+typedef struct {
+    RosieLinuxAgent *la;
+    int64_t          last_push_us;
+} ChatStreamPushCtx;
+
+static void on_chat_stream_partial(const char *partial_raw, void *ud) {
+    ChatStreamPushCtx *sc = (ChatStreamPushCtx *)ud;
+    if (!sc || !sc->la || !partial_raw || !*partial_raw) return;
+    int64_t now = rosie_time_monotonic_us();
+    if (sc->last_push_us > 0 && (now - sc->last_push_us) < 32000LL) return;
+
+    char clean[1024] = "";
+    if (!rosie_chat_extract_streaming_say(partial_raw, clean, sizeof(clean))) return;
+
+    sc->last_push_us = now;
+    pthread_mutex_lock(&sc->la->chat_mu);
+    rosie_chat_set_streaming_preview(&sc->la->chat, clean);
+    emit_chat_snapshot_locked(sc->la);
+    pthread_mutex_unlock(&sc->la->chat_mu);
+}
+
 bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance, RosieChatReply *reply_out) {
     if (!la || !user_utterance || !*user_utterance || !reply_out) return false;
     memset(reply_out, 0, sizeof(*reply_out));
@@ -3006,7 +3031,9 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
             rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, NULL, prompt, 6656u);
             pthread_mutex_unlock(&la->chat_mu);
 
-            ok = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 2048u) &&
+            ChatStreamPushCtx sctx = { .la = la, .last_push_us = 0 };
+            ok = lx_decide_next_stream(la, rosie_chat_system_prompt(), prompt,
+                                       on_chat_stream_partial, &sctx, raw, 2048u) &&
                  rosie_chat_parse_reply(raw, reply_out);
 
             /* Guard against fake read/look pseudo-tasks (e.g. "read_screen_area:right_panel",
@@ -3033,7 +3060,9 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                     rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, vis_ans, prompt, 6656u);
                     pthread_mutex_unlock(&la->chat_mu);
                     RosieChatReply vis_rep;
-                    bool got_vis = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 2048u) &&
+                    ChatStreamPushCtx sctx2 = { .la = la, .last_push_us = 0 };
+                    bool got_vis = lx_decide_next_stream(la, rosie_chat_system_prompt(), prompt,
+                                                         on_chat_stream_partial, &sctx2, raw, 2048u) &&
                                    rosie_chat_parse_reply(raw, &vis_rep);
                     /* Hard Pass-2 Grounding Guard: NEVER throw away `vis_ans` if Pass 2 re-triggered
                      * `look_cursor:true` or emitted filler like "Let me take a look"! */
