@@ -82,7 +82,6 @@ struct RosieChatHud {
     int                last_edge_margin;
     guint              tick_id;
     int64_t            last_tick_us;
-    int64_t            last_draw_us;
     int64_t            last_mic_active_us;
     int64_t            auto_hide_us;
     int64_t            task_done_until_us;
@@ -605,12 +604,7 @@ static gboolean on_chat_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userda
         gtk_widget_set_opacity(h->win, ep);
     }
     vox_dock_apply_edge_margin(h->wrapper, h->cfg, ep, &h->last_edge_margin);
-    /* Pace full Cairo + Vulkan surface redraws cleanly (~72 Hz on 144 Hz / 60 Hz on 60 Hz)
-     * while stepping spring physics every tick -> halves GPU upload bandwidth during LLM decode! */
-    if (h->last_draw_us == 0 || (now - h->last_draw_us) >= 13000LL) {
-        h->last_draw_us = now;
-        gtk_widget_queue_draw(h->bg_area);
-    }
+    gtk_widget_queue_draw(h->bg_area);
 
     if (closed_settled) {
         h->visible = false;

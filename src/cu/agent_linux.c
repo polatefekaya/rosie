@@ -2233,13 +2233,6 @@ static gboolean schedule_brain_idle_main(gpointer data) {
         g_source_remove(la->brain_idle_timer);
         la->brain_idle_timer = 0u;
     }
-    pthread_mutex_lock(&la->chat_mu);
-    if (la->chat_snap_idle_id) {
-        g_source_remove(la->chat_snap_idle_id);
-        la->chat_snap_idle_id = 0u;
-    }
-    la->chat_cb = NULL;
-    pthread_mutex_unlock(&la->chat_mu);
     pthread_mutex_lock(&la->cfg_mu);
     guint secs = (la->cfg.agent_brain_idle_secs >= 15) ? (guint)la->cfg.agent_brain_idle_secs : 120u;
     pthread_mutex_unlock(&la->cfg_mu);
