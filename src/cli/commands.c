@@ -217,6 +217,11 @@ int vox_cmd_pause(const char *config_path, const char *action) {
                     g_unlink(paths.tap_timestamp);
                     g_unlink(paths.edit_selection);
                     g_unlink(paths.auto_submit);
+                    /* Explicit PTT dictation hotkey always exits any lingering voice chat cleanly! */
+                    if (paths.chat_state && g_file_test(paths.chat_state, G_FILE_TEST_EXISTS)) {
+                        g_unlink(paths.chat_state);
+                        if (paths.agent_cmd) vox_write_atomic(paths.agent_cmd, "chat-end");
+                    }
                     asr->start_recording();
                 }
             }
@@ -294,6 +299,10 @@ int vox_cmd_pause(const char *config_path, const char *action) {
             g_unlink(paths.tap_timestamp);
             g_unlink(paths.edit_selection);
             g_unlink(paths.auto_submit);
+            if (st == VOX_ASR_IDLE && paths.chat_state && g_file_test(paths.chat_state, G_FILE_TEST_EXISTS)) {
+                g_unlink(paths.chat_state);
+                if (paths.agent_cmd) vox_write_atomic(paths.agent_cmd, "chat-end");
+            }
             asr->toggle_recording();
         }
     } else if (g_strcmp0(action, "cancel") == 0) {
@@ -305,6 +314,7 @@ int vox_cmd_pause(const char *config_path, const char *action) {
         g_unlink(paths.live_preview_json);
         g_unlink(paths.stream_text);
         g_unlink(paths.auto_submit);
+        if (paths.chat_state) g_unlink(paths.chat_state);
         asr->cancel_recording();
         vox_write_atomic(paths.agent_cmd, "stop");
         vox_compositor_reset_submap();

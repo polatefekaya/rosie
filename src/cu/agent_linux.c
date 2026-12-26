@@ -2304,11 +2304,15 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     memset(&empty, 0, sizeof(empty));
     empty.state = ROSIE_AGENT_IDLE;
     write_agent_runtime_files(la, &empty);
+    /* Clear any stale chat_state file left over from a previous daemon run/crash so
+     * normal dictations on boot are NEVER hijacked by a phantom inactive chat! */
+    if (la->paths.chat_state) unlink(la->paths.chat_state);
     return la;
 }
 
 void rosie_linux_agent_free(RosieLinuxAgent *la) {
     if (!la) return;
+    if (la->paths.chat_state) unlink(la->paths.chat_state);
     if (la->stream_alive) {
         atomic_store(&la->stream_stop, true);
         pthread_join(la->stream_th, NULL);
@@ -2552,6 +2556,16 @@ bool rosie_linux_agent_is_chatting(RosieLinuxAgent *la) {
     bool act = rosie_chat_is_active(&la->chat);
     pthread_mutex_unlock(&la->chat_mu);
     return act;
+}
+
+bool rosie_linux_agent_expire_stale_chat(RosieLinuxAgent *la, uint32_t idle_timeout_secs) {
+    if (!la) return false;
+    pthread_mutex_lock(&la->chat_mu);
+    bool stale = rosie_chat_is_stale(&la->chat, rosie_time_monotonic_us(), idle_timeout_secs);
+    pthread_mutex_unlock(&la->chat_mu);
+    if (!stale) return false;
+    rosie_linux_agent_chat_end(la);
+    return true;
 }
 
 void rosie_linux_agent_chat_set_phase(RosieLinuxAgent *la, RosieChatPhase phase) {

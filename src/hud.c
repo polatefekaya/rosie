@@ -629,7 +629,11 @@ static void hud_begin_handsfree_listen_ex(HudApp *h, bool barge_in) {
         /* Never auto-open the hands-free mic while Rosie's own TTS speaker output is active (prevents echo self-replies!) */
         if (h->tts && rosie_tts_is_speaking(h->tts)) return;
     }
-    /* Pre-warm GPU TTS worker asynchronously while the user speaks so first reply has 0 cold start! */
+    /* Never let a forgotten idle chat (>90s silent, no active task) hijack a fresh wake dictation! */
+    if (h->agent) {
+        (void)rosie_linux_agent_expire_stale_chat(h->agent, 90u);
+    }
+    /* Pre-warm TTS worker asynchronously while the user speaks so first reply has 0 cold start! */
     if (h->tts) rosie_tts_prewarm_async(h->tts, &h->cfg);
     const VoxAsrBackend *asr = vox_asr_backend();
     if (asr->get_state(&h->paths) == VOX_ASR_IDLE && !vox_is_paused(&h->paths)) {
@@ -1265,6 +1269,8 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
             hud_enter_paused(h);
             return;
         }
+        bool was_auto_stop = h->auto_stop_active;
+        bool heard_speech  = h->auto_stop_heard_speech;
         h->edit_mode        = false;
         h->translate_mode   = false;
         h->submit_mode      = false;
@@ -1274,6 +1280,16 @@ static void hud_on_asr_state(HudApp *h, VoxAsrState next) {
         h->accumulated_secs = 0.0;
         if (h->chat_hud) rosie_chat_hud_set_audio_level(h->chat_hud, 0.0);
         g_unlink(h->paths.wake_session);
+        /* If continuous voice chat auto-opened the mic and timed out with zero speech (user
+         * finished chatting and walked away), cleanly close chat mode while preserving the
+         * 15-minute memory in RAM so future dictations are NEVER hijacked! */
+        if (h->agent && rosie_linux_agent_is_chatting(h->agent) &&
+            was_auto_stop && !heard_speech && prev_asr == VOX_ASR_RECORDING) {
+            RosieAgentState ast = rosie_linux_agent_get_state(h->agent);
+            if (ast != ROSIE_AGENT_RUNNING && ast != ROSIE_AGENT_WATCHING) {
+                rosie_linux_agent_chat_end(h->agent);
+            }
+        }
         /* Resume ONLY the media players that Rosie itself paused! */
         if (!h->preview_mode) {
             rosie_media_resume_paused();
@@ -1556,7 +1572,11 @@ static void on_runtime_dir_changed(
                     }
                 }
             } else if (g_ascii_strcasecmp(cmd, "chat") == 0 && arg) {
-                hud_spawn_chat_or_look(h, false, arg);
+                /* Plain "chat <text>" ONLY continues an already-active chat session — explicit
+                 * chat entry always goes through "chat-start" so stale files never hijack dictation! */
+                if (rosie_linux_agent_is_chatting(h->agent)) {
+                    hud_spawn_chat_or_look(h, false, arg);
+                }
             } else if (g_ascii_strcasecmp(cmd, "chat-input") == 0) {
                 if (h->tts) rosie_tts_prewarm_async(h->tts, &h->cfg);
                 if (!rosie_linux_agent_is_chatting(h->agent)) {
