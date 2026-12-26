@@ -696,6 +696,32 @@ static bool is_gemma4_arch(const struct llama_model *model) {
     return rosie_str_starts_with(arch, "gemma4");
 }
 
+/* Universal detection of `<think>...</think>` reasoning chat templates (Qwen3, Qwen3.5,
+ * Holo-3.1, DeepSeek-R1, etc.) strictly from the GGUF's embedded Jinja template metadata. */
+static bool template_uses_think_tags(const char *tmpl) {
+    return tmpl && strstr(tmpl, "<think>") != NULL && strstr(tmpl, "</think>") != NULL;
+}
+
+static char *append_no_think_if_needed(char *prompt, const char *tmpl, const RosieConfig *cfg) {
+    if (!prompt || !cfg || !cfg->llm_disable_thinking || !template_uses_think_tags(tmpl)) {
+        return prompt;
+    }
+    size_t len = strlen(prompt);
+    static const char k_open[]   = "<think>\n";
+    static const char k_closed[] = "</think>";
+    if (len >= sizeof(k_closed) - 1u &&
+        strstr(prompt + (len > 32u ? len - 32u : 0u), k_closed) != NULL) {
+        return prompt;
+    }
+    const char *suffix = (len >= sizeof(k_open) - 1u &&
+                          strcmp(prompt + len - (sizeof(k_open) - 1u), k_open) == 0)
+        ? "\n</think>\n\n"
+        : "<think>\n\n</think>\n\n";
+    char *out = rosie_asprintf("%s%s", prompt, suffix);
+    free(prompt);
+    return out;
+}
+
 static char *format_chat_prompt(
     const struct llama_model *model,
     const RosieConfig        *cfg,
@@ -726,17 +752,18 @@ static char *format_chat_prompt(
                 int32_t wrote = llama_chat_apply_template(tmpl, msgs, 2, true, buf, needed + 1);
                 if (wrote > 0) {
                     buf[wrote] = '\0';
-                    return buf;
+                    return append_no_think_if_needed(buf, tmpl, cfg);
                 }
                 free(buf);
             }
         }
     }
 
-    return rosie_asprintf(
+    char *fallback = rosie_asprintf(
         "<|im_start|>system\n%s<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
         system_prompt, user_content
     );
+    return append_no_think_if_needed(fallback, tmpl, cfg);
 }
 
 static bool decode_tokens_ext(
@@ -1754,6 +1781,7 @@ char *rosie_gemma_generate_vision(
 #ifdef ROSIE_HAS_MTMD
 static char *format_chat_continuation(
     const struct llama_model *model,
+    const RosieConfig        *cfg,
     const char               *marker,
     const char               *user_prompt
 ) {
@@ -1763,14 +1791,16 @@ static char *format_chat_continuation(
     }
     const char *tmpl = llama_model_chat_template(model, NULL);
     if (tmpl && (strstr(tmpl, "<|im_start|>") || strstr(tmpl, "<|im_end|>"))) {
-        return rosie_asprintf("<|im_end|>\n<|im_start|>user\n%s\n%s<|im_end|>\n<|im_start|>assistant\n", marker, u);
+        char *p = rosie_asprintf("<|im_end|>\n<|im_start|>user\n%s\n%s<|im_end|>\n<|im_start|>assistant\n", marker, u);
+        return append_no_think_if_needed(p, tmpl, cfg);
     }
     if (tmpl && strstr(tmpl, "<|eot_id|>")) {
-        return rosie_asprintf(
+        char *p = rosie_asprintf(
             "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n%s\n%s"
             "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
             marker, u
         );
+        return append_no_think_if_needed(p, tmpl, cfg);
     }
     return NULL;
 }
@@ -1806,7 +1836,7 @@ char *rosie_gemma_generate_vision_continue(
     const char *marker = mtmd_get_marker(g_mtmd);
     if (!marker || !*marker) marker = mtmd_default_marker();
 
-    char *cont_prompt = format_chat_continuation(g_model, marker, user_prompt);
+    char *cont_prompt = format_chat_continuation(g_model, cfg, marker, user_prompt);
     if (!cont_prompt) {
         rosie_mutex_unlock(&g_ctx_lock);
         return NULL;
