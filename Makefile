@@ -444,7 +444,7 @@ cu-screenspot: $(CU_GEN_DEPS)
 	      $(shell pkg-config --libs $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
 	python3 scripts/bench_screenspot_pro.py --limit 18
 
-build/rosie-cu-vision-cli: tests/cu_vision_cli.c src/core/rosie_gemma_ctx.c
+build/rosie-cu-vision-cli: tests/cu_vision_cli.c src/core/rosie_gemma_ctx.c src/core/rosie_hw.c src/core/rosie_base.c src/core/rosie_config.c
 	@mkdir -p build
 	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
 	      -Isrc -DROSIE_HAS_MTMD=1 \
