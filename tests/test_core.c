@@ -8550,6 +8550,50 @@ static bool test_core_m37_bridge_window_identity_orphan_steer_and_focus_yield(vo
     return true;
 }
 
+static bool test_core_m38_asr_window_title_poisoning_and_chat_switch(void) {
+    /* 1) Browser/prose window titles are NEVER injected into audio ASR prompts (prevents echo!) */
+    RosieConfig cfg = {0};
+    rosie_config_load(&cfg, NULL, NULL, NULL);
+    const char *yt_title = "\"We Don't Believe in Divorce\" says the most delusional \"Pick Me.\" — Mozilla Firefox";
+    char *prose_p = rosie_llm_build_audio_dictation_prompt_ex(&cfg, "en", "prose", yt_title, NULL);
+    ASSERT_TRUE(prose_p != NULL);
+    ASSERT_TRUE(strstr(prose_p, "Divorce") == NULL);
+    ASSERT_TRUE(strstr(prose_p, "Pick Me") == NULL);
+    free(prose_p);
+
+    /* Code/terminal profiles still get safe unquoted filename context + anti-repeat rule */
+    char *code_p = rosie_llm_build_audio_dictation_prompt_ex(&cfg, "en", "code", "\"hud.c\" — rosie", NULL);
+    ASSERT_TRUE(code_p != NULL);
+    ASSERT_TRUE(strstr(code_p, "hud.c") != NULL);
+    ASSERT_TRUE(strstr(code_p, "NEVER transcribe or repeat") != NULL);
+    ASSERT_TRUE(strstr(code_p, "\"hud.c\"") == NULL);
+    free(code_p);
+    rosie_config_clear(&cfg);
+
+    /* 2) Post-ASR window-title echo detector catches verbatim & substring browser title leaks */
+    ASSERT_TRUE(rosie_is_window_title_echo(
+        "\"We Don't Believe in Divorce\" says the most delusional \"Pick Me.\"",
+        yt_title));
+    ASSERT_TRUE(!rosie_is_window_title_echo("chat", yt_title));
+    ASSERT_TRUE(!rosie_is_window_title_echo("switch to chat", yt_title));
+    ASSERT_TRUE(!rosie_is_window_title_echo("check the latest news on cars", yt_title));
+
+    /* 3) Natural chat-switch phrases (EN + TR) all trigger ROSIE_AVCMD_CHAT_START */
+    char arg[128] = "";
+    ASSERT_EQ_INT((int)rosie_voice_cmd_match_agent("switch to chat", "idle", arg, sizeof(arg)),
+                  (int)ROSIE_AVCMD_CHAT_START);
+    ASSERT_EQ_INT((int)rosie_voice_cmd_match_agent("Hey Rosie, switch to chat mode.", "idle", arg, sizeof(arg)),
+                  (int)ROSIE_AVCMD_CHAT_START);
+    ASSERT_EQ_INT((int)rosie_voice_cmd_match_agent("open chat", "idle", arg, sizeof(arg)),
+                  (int)ROSIE_AVCMD_CHAT_START);
+    ASSERT_EQ_INT((int)rosie_voice_cmd_match_agent("sohbete geç", "idle", arg, sizeof(arg)),
+                  (int)ROSIE_AVCMD_CHAT_START);
+    ASSERT_EQ_INT((int)rosie_voice_cmd_match_agent("switch to chat how are you", "idle", arg, sizeof(arg)),
+                  (int)ROSIE_AVCMD_CHAT_START);
+    ASSERT_STR_EQ(arg, "how are you");
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8606,6 +8650,7 @@ int main(void) {
     run_case("m35: Calm Activity Summarizer & 4-Line Caption Wrapper",   test_core_m35_calm_activity_and_balanced_caption_wrap);
     run_case("m36: Same-URL 2-Strike Redirect Recovery & Read Guard",    test_core_m36_same_url_2strike_redirect_recovery);
     run_case("m37: Bridge Window Identity, Orphan Steer & Focus Yield", test_core_m37_bridge_window_identity_orphan_steer_and_focus_yield);
+    run_case("m38: ASR Window-Title Echo Guard & Chat Switch Triggers", test_core_m38_asr_window_title_poisoning_and_chat_switch);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

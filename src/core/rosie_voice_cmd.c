@@ -555,10 +555,15 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
 
     /* 1b) Continuous voice chat triggers (bilingual EN + TR) */
     if (rosie_str_eq(f, "chat") || rosie_str_eq(f, "rosie chat") ||
-        rosie_str_eq(f, "start chat") || rosie_str_eq(f, "lets chat") ||
+        rosie_str_eq(f, "start chat") || rosie_str_eq(f, "open chat") ||
+        rosie_str_eq(f, "enter chat") || rosie_str_eq(f, "chat mode") ||
+        rosie_str_eq(f, "switch to chat") || rosie_str_eq(f, "switch to chat mode") ||
+        rosie_str_eq(f, "go to chat") || rosie_str_eq(f, "lets chat") ||
         rosie_str_eq(f, "let s chat") || rosie_str_eq(f, "chat with me") ||
         rosie_str_eq(f, "talk to me") || rosie_str_eq(f, "sohbet edelim") ||
-        rosie_str_eq(f, "sohbet başlat") || rosie_str_eq(f, "konuşalım")) {
+        rosie_str_eq(f, "sohbet başlat") || rosie_str_eq(f, "sohbete geç") ||
+        rosie_str_eq(f, "sohbet aç") || rosie_str_eq(f, "sohbeti aç") ||
+        rosie_str_eq(f, "sohbet modu") || rosie_str_eq(f, "konuşalım")) {
         free(folded_raw);
         return ROSIE_AVCMD_CHAT_START;
     }
@@ -698,7 +703,8 @@ RosieAgentVoiceCmd rosie_voice_cmd_match_agent(const char *text,
     /* 5b) Start chat with an immediate opening prompt ("rosie chat <msg>" / "sohbet <msg>") */
     {
         static const char *const kChatPfx[] = {
-            "rosie chat", "chat with me", "start chat", "sohbet edelim",
+            "rosie chat", "chat with me", "start chat", "switch to chat",
+            "open chat", "sohbet edelim", "sohbete geç",
         };
         for (size_t i = 0; i < ROSIE_ARRAY_LEN(kChatPfx); i++) {
             if (strip_orig_prefix_words(text, kChatPfx[i], arg_out, arg_cap)) {

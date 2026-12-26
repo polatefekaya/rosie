@@ -304,3 +304,31 @@ char *rosie_strip_whisper_hallucinations(const char *text, bool short_clip) {
 
     return work;
 }
+
+bool rosie_is_window_title_echo(const char *transcript, const char *window_title) {
+    if (!transcript || !*transcript || !window_title || !*window_title) return false;
+    char *ft = fold_phrase(transcript);
+    char *fw = fold_phrase(window_title);
+    bool echo = false;
+    if (ft && fw && *ft && *fw) {
+        size_t tlen = strlen(ft);
+        size_t wlen = strlen(fw);
+        size_t t_words = 1u;
+        for (size_t i = 0; i < tlen; i++) {
+            if (ft[i] == ' ') t_words++;
+        }
+        /* Require >= 4 words so short legitimate commands ("chat", "open firefox") never false-match */
+        if (t_words >= 4u) {
+            if (rosie_str_eq(ft, fw)) {
+                echo = true;
+            } else if (tlen >= 20u && wlen >= tlen && strstr(fw, ft) != NULL) {
+                echo = true;
+            } else if (wlen >= 20u && tlen >= wlen && strstr(ft, fw) != NULL && (tlen - wlen) <= 16u) {
+                echo = true;
+            }
+        }
+    }
+    free(ft);
+    free(fw);
+    return echo;
+}

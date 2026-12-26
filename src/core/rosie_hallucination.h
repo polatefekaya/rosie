@@ -18,6 +18,11 @@ extern "C" {
  */
 char *rosie_strip_whisper_hallucinations(const char *text, bool short_clip);
 
+/* True when an ASR transcript is a verbatim/near-verbatim prompt-leakage echo of the focused
+ * OS window title (e.g. a quoted browser tab headline spilled instead of short spoken audio).
+ */
+bool rosie_is_window_title_echo(const char *transcript, const char *window_title);
+
 #ifdef __cplusplus
 }
 #endif

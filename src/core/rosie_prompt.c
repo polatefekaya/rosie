@@ -239,9 +239,24 @@ char *rosie_llm_build_audio_dictation_prompt_styled(
         }
     }
 
-    if (window_title && *window_title) {
-        rosie_str_append(&s, "Active window: ");
-        append_sanitized_snippet(&s, window_title, 72, false);
+    /* Only inject active window title for code/terminal profiles (where filenames/paths help spelling).
+     * NEVER inject arbitrary browser/prose tab headlines (e.g. quoted YouTube/news titles) into the
+     * audio ASR prompt — short 1-2 word voice commands otherwise risk verbatim title-echo leakage! */
+    if (window_title && *window_title && app_profile &&
+        (rosie_str_eq(app_profile, "code") || rosie_str_eq(app_profile, "terminal"))) {
+        rosie_str_append(&s, "Active window (context only, NEVER transcribe or repeat this title): ");
+        size_t emitted = 0;
+        for (const char *p = window_title; *p && emitted < 72u; p++) {
+            unsigned char c = (unsigned char)*p;
+            if (c == '"' || c == '\'') continue;
+            if (c == '\n' || c == '\r' || c == '\t') {
+                rosie_str_append_char(&s, ' ');
+                emitted++;
+            } else if (c >= 0x20u) {
+                rosie_str_append_char(&s, (char)c);
+                emitted++;
+            }
+        }
         rosie_str_append(&s, ". ");
     }
     append_tone_hint(&s, tone_hint);
@@ -267,7 +282,7 @@ char *rosie_llm_build_audio_dictation_prompt_styled(
         rosie_str_append(&s, ". ");
     }
 
-    rosie_str_append(&s, "Output only the transcribed text. If only silence or noise, output nothing.");
+    rosie_str_append(&s, "Output ONLY the exact words spoken in the audio. If only silence or noise, output nothing.");
     return rosie_str_take(&s);
 }
 

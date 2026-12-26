@@ -471,6 +471,37 @@ char *rosie_pipeline_transcribe_audio_opts(
         );
         free(sys);
     }
+    /* Defense-in-depth: if multimodal ASR still echoed the active window title verbatim on a
+     * short/quiet clip, discard the echo and retry cleanly with a zero-context raw audio prompt! */
+    if (out && *out && o->window_title && *o->window_title &&
+        rosie_is_window_title_echo(out, o->window_title)) {
+        free(out);
+        out = NULL;
+        char *raw_sys = rosie_llm_build_audio_raw_prompt(cfg, o->lang);
+        if (raw_sys) {
+            out = rosie_gemma_generate_audio_vision(
+                cfg,
+                raw_sys,
+                "Transcribe only what the speaker said.",
+                use_pcm,
+                use_len,
+                NULL,
+                0.0f,
+                o->max_tokens > 0 ? o->max_tokens : 256,
+                cancel,
+                false,
+                on_partial,
+                userdata,
+                encode_ms_out,
+                total_ms_out
+            );
+            free(raw_sys);
+            if (out && rosie_is_window_title_echo(out, o->window_title)) {
+                free(out);
+                out = NULL;
+            }
+        }
+    }
     free(dsp_pcm);
     return out;
 #endif
