@@ -164,7 +164,31 @@ void rosie_hw_probe(RosieHwInfo *out) {
         closedir(drm);
     }
 
-    /* Fallback for proprietary NVIDIA driver via /proc/driver/nvidia/gpus */
+    /* Fallback for proprietary NVIDIA driver on Linux: query exact total & free VRAM via nvidia-smi
+     * (handles RTX 30/40/50, L4, A100, H100 accurately; skipped completely when DRM sysfs succeeded). */
+    if (best_vram_mb == 0) {
+        FILE *nvp = popen("nvidia-smi --query-gpu=memory.total,memory.free,name "
+                          "--format=csv,noheader,nounits 2>/dev/null", "r");
+        if (nvp) {
+            char line[256];
+            while (fgets(line, sizeof(line), nvp)) {
+                unsigned long long tot_mb = 0, free_mb = 0;
+                char name_buf[128] = {0};
+                if (sscanf(line, " %llu , %llu , %127[^\r\n]", &tot_mb, &free_mb, name_buf) >= 2 &&
+                    tot_mb > best_vram_mb) {
+                    best_vram_mb = (uint64_t)tot_mb;
+                    out->vram_total_mb = (uint64_t)tot_mb;
+                    out->vram_free_mb  = (free_mb <= tot_mb) ? (uint64_t)free_mb : (uint64_t)tot_mb;
+                    out->has_discrete_gpu = (tot_mb >= 2048ULL);
+                    char *tr = rosie_str_trim_inplace(name_buf);
+                    if (tr && *tr) rosie_strlcpy(out->gpu_name, tr, sizeof(out->gpu_name));
+                }
+            }
+            pclose(nvp);
+        }
+    }
+
+    /* Last-resort fallback for proprietary NVIDIA driver when nvidia-smi is unavailable */
     if (best_vram_mb == 0) {
         DIR *nv = opendir("/proc/driver/nvidia/gpus");
         if (nv) {
