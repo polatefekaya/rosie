@@ -120,9 +120,20 @@
     return el;
   }
 
-  /* Recursively walk main DOM, open Shadow DOM roots, and accessible same-origin iframes. */
+  function isInMainLandmark(el) {
+    if (!el || typeof el.closest !== "function") return false;
+    try {
+      return Boolean(el.closest("main, [role='main'], article"));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /* Recursively walk main DOM, open Shadow DOM roots, and accessible same-origin iframes.
+   * Filter to visible in-viewport nodes BEFORE capping so hidden nav menus never crowd out
+   * visible main-content links or controls. */
   function collectInteractive(root, offX, offY, out, seen, depth) {
-    if (!root || depth > 6 || out.length >= 256) return;
+    if (!root || depth > 6 || out.length >= 512) return;
     let matches = [];
     try {
       matches = root.querySelectorAll(INTERACTIVE_SELECTOR);
@@ -130,10 +141,12 @@
       matches = [];
     }
     for (const el of matches) {
-      if (out.length >= 256) break;
+      if (out.length >= 512) break;
       if (seen.has(el)) continue;
       seen.add(el);
-      out.push({ el, offX, offY });
+      const rect = isVisibleRect(el, offX, offY);
+      if (!rect) continue;
+      out.push({ el, offX, offY, rect });
     }
 
     let allNodes = [];
@@ -143,7 +156,7 @@
       allNodes = [];
     }
     for (const node of allNodes) {
-      if (out.length >= 256) break;
+      if (out.length >= 512) break;
       if (node.shadowRoot) {
         collectInteractive(node.shadowRoot, offX, offY, out, seen, depth + 1);
       }
@@ -173,12 +186,13 @@
     collectInteractive(document, 0, 0, candidates, new Set(), 0);
     const elements = [];
 
-    /* Prioritize editable inputs first so dense pages never crowd out search/form fields */
-    candidates.sort((a, b) => (isEditableEl(b.el) ? 1 : 0) - (isEditableEl(a.el) ? 1 : 0));
+    /* Universal W3C semantic priority: editable inputs (3) > main/article landmark elements (2) > chrome (1) */
+    const tierOf = (el) => (isEditableEl(el) ? 3 : (isInMainLandmark(el) ? 2 : 1));
+    candidates.sort((a, b) => tierOf(b.el) - tierOf(a.el));
 
     for (const item of candidates) {
       if (elements.length >= 64) break;
-      const rect = isVisibleRect(item.el, item.offX, item.offY);
+      const rect = item.rect || isVisibleRect(item.el, item.offX, item.offY);
       if (!rect) continue;
 
       const el = item.el;
@@ -297,10 +311,22 @@
   function collectVisibleText(root, acc, depth) {
     if (!root || depth > 4) return;
     try {
-      if (root.body && root.body.innerText) {
-        acc.push(root.body.innerText);
-      } else if (root.textContent) {
-        acc.push(root.textContent);
+      /* Prefer W3C semantic main content landmark (`<main>`, `[role="main"]`, `<article>`)
+       * so page reads capture real content instead of leading header/navigation menus! */
+      let pickedMain = false;
+      if (root.querySelector) {
+        const mainEl = root.querySelector("main, [role='main'], article");
+        if (mainEl && mainEl.innerText && mainEl.innerText.trim().length >= 80) {
+          acc.push(mainEl.innerText);
+          pickedMain = true;
+        }
+      }
+      if (!pickedMain) {
+        if (root.body && root.body.innerText) {
+          acc.push(root.body.innerText);
+        } else if (root.textContent) {
+          acc.push(root.textContent);
+        }
       }
       const iframes = root.querySelectorAll ? root.querySelectorAll("iframe") : [];
       for (const f of iframes) {

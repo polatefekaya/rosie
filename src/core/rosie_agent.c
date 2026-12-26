@@ -42,7 +42,7 @@ static const char *const k_agent_sys_prompt =
     "RULES:\n"
     "- Autonomous: NEVER call ASK unless CURRENT_SUBSTEP explicitly requires user input and you have not asked yet.\n"
     "- Browser Tabs & URLs: if OPEN_TABS already contains the requested tab, use SWITCH_TAB \"<title or domain>\" (NEVER open a duplicate tab!). Use OPEN_URL \"https://...\" or NEW_TAB \"https://...\" for new pages (never SHELL firefox). NEVER call CLOSE_TAB unless the user's goal explicitly asks to close a tab! If ACTIVE_WINDOW url already matches the goal, call DONE immediately!\n"
-    "- Inputs & Pointers: prefer CLICK <id> or TYPE <id> \"text\" with \"submit\":true; use FIND_CLICK / DOUBLE_CLICK / RIGHT_CLICK for visual icons or canvas controls; use SCROLL_AT \"<pane or x,y>\" (arg2:\"up|down\") to scroll a specific panel in multi-pane apps; use DRAG \"<from>\" with \"arg2\":\"<to>\" (optional prefix like \"middle:500,400\" or \"shift+middle:500,400\" for 3D orbit/pan).\n"
+    "- Inputs & Pointers: prefer CLICK <id> or TYPE <id> \"text\" with \"submit\":true ONLY when that <id>'s label actually matches your target (NEVER click an unrelated element ID to guess!). If your target is not in A11Y_ELEMENTS, use OPEN_URL (if you know/saw its URL), FIND_CLICK \"<exact visible text or icon>\", or SCROLL! Use DOUBLE_CLICK / RIGHT_CLICK / SCROLL_AT / DRAG as needed.\n"
     "- Terminals/CLIs: use WATCH until spinning output settles, READ_SCREEN for raw text, REMEMBER to save facts.\n"
     "- Verify & Anti-Loop: NEVER repeat an action that just failed or stayed on the same URL; pick a different channel or call BACKSTEP / DONE / ASK.\n"
     "- Spoken Answers & Info-Gathering: for ANY search, lookup, comparison, research, or check-and-report goal, NEVER call DONE immediately after navigating or pressing Enter! First call READ_SCREEN (or LOOK) to read the actual results — open a specific result/item if the overview is too brief — and put the concrete extracted facts/numbers directly in DONE's \"arg\"! If the answer is ALREADY in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, put the exact answer directly in DONE's \"arg\". Call LOOK \"<question>\" ONLY once per screen state. Never put 'Goal is satisfied' or 'search is complete' in DONE's \"arg\".\n"
@@ -102,7 +102,7 @@ struct RosieAgent {
     uint32_t           jit_step_ord;
     uint32_t           deopt_edge_id;
     char               last_shell_out[1024];
-    char               last_read_text[1024];
+    char               last_read_text[2048];
     char               last_look_answer[512];
     char               last_look_url[256];
     uint64_t           last_look_hash;
@@ -1662,7 +1662,18 @@ static void *agent_worker_main(void *arg) {
                     if (strcmp(pre_sig, a->same_url_act_sig) == 0 &&
                         strcmp(scene->url, a->same_url_act_url) == 0) {
                         a->same_url_act_count++;
-                        if (a->same_url_act_count >= 3u) {
+                        if (a->same_url_act_count == 2u) {
+                            /* 2-strike redirect BEFORE hard-killing: block duplicate click/action on
+                             * the exact same unchanged page and nudge the model to try another target/tool! */
+                            skip_banned_retry = true;
+                            agent_ban_sig_locked(a, pre_sig);
+                            a->unchanged_streak++;
+                            rosie_strlcpy(
+                                a->recovery_hint,
+                                "You ALREADY ran that exact action on this page and the page did not change! Do NOT repeat it — pick a DIFFERENT target or channel (OPEN_URL if you saw the URL, FIND_CLICK, SCROLL, or DONE).",
+                                sizeof(a->recovery_hint)
+                            );
+                        } else if (a->same_url_act_count >= 4u) {
                             abort_loop = true;
                             abort_msg = "Stopped: repeated the same action on the same page without progress.";
                         }
@@ -2326,7 +2337,7 @@ static void *agent_worker_main(void *arg) {
                 }
                 /* Drop A / M17: Lossless Terminal -> Universal Bridge DOM Read -> PP-OCRv4 + A11y! */
                 chan = "Read";
-                char rbuf[1024] = "";
+                char rbuf[2048] = "";
                 bool got_term = a->host.read_terminal && a->host.read_terminal(a->host_ctx, rbuf, sizeof(rbuf));
                 if (got_term && rbuf[0]) {
                     chan = "Term";
@@ -2378,9 +2389,10 @@ static void *agent_worker_main(void *arg) {
                         );
                     } else {
                         a->unchanged_streak++;
+                        agent_ban_sig_locked(a, pre_sig);
                         rosie_strlcpy(
                             a->recovery_hint,
-                            "You ALREADY read this screen/terminal text into SCREEN_OR_TERMINAL_TEXT above! Do NOT call READ_SCREEN again — use the text for the next step or emit DONE now.",
+                            "You ALREADY read this screen/terminal text into SCREEN_OR_TERMINAL_TEXT above! Do NOT call READ_SCREEN again — use the text, SCROLL down for more, OPEN_URL/CLICK a result, or emit DONE now.",
                             sizeof(a->recovery_hint)
                         );
                     }

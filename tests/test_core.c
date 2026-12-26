@@ -8385,6 +8385,91 @@ static bool test_core_m35_calm_activity_and_balanced_caption_wrap(void) {
     return true;
 }
 
+typedef struct {
+    int  click_calls;
+    int  open_url_calls;
+    int  saw_redirect_hint;
+} M36RedirectMock;
+
+static bool m36_capture_scene(void *ctx, RosieSceneGraph *out, uint32_t *t) {
+    M36RedirectMock *m = (M36RedirectMock *)ctx;
+    if (t) *t = 1u;
+    if (m->open_url_calls > 0) {
+        rosie_scene_init(out, 2u, 1280, 720, "firefox", "LLM Explorer News", 100u);
+        rosie_strlcpy(out->url, "https://llm-explorer.com/", sizeof(out->url));
+        return true;
+    }
+    rosie_scene_init(out, 1u, 1280, 720, "firefox", "latest news on LLMs - Search", 100u);
+    rosie_strlcpy(out->url, "https://www.google.com/search?q=latest+news+on+LLMs", sizeof(out->url));
+    RosieSceneNode n = {0};
+    n.role = ROSIE_ROLE_LINK;
+    n.source_mask = ROSIE_SRC_BRIDGE;
+    n.bridge_elem_id = 31u;
+    n.state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED;
+    n.rect = (RosieCuRect){ 120, 220, 260, 28 };
+    rosie_strlcpy(n.label, "MasterClass", sizeof(n.label));
+    rosie_scene_upsert_node(out, &n, 0.95f);
+    rosie_scene_finalize(out, NULL, NULL);
+    return true;
+}
+
+static bool m36_bridge_click(void *ctx, uint32_t elem_id, const char *label) {
+    (void)elem_id; (void)label;
+    M36RedirectMock *m = (M36RedirectMock *)ctx;
+    m->click_calls++;
+    return true; /* returns ok even though page URL does not change (replays 15:43:08 bug!) */
+}
+
+static bool m36_bridge_nav(void *ctx, const char *url) {
+    (void)url;
+    M36RedirectMock *m = (M36RedirectMock *)ctx;
+    m->open_url_calls++;
+    return true;
+}
+
+static bool m36_decide(void *ctx, const char *sys, const char *usr, char *out, size_t cap) {
+    M36RedirectMock *m = (M36RedirectMock *)ctx;
+    if (sys && strstr(sys, "task planner")) {
+        rosie_strlcpy(out, "Open LLM Explorer", cap);
+        return true;
+    }
+    if (m->open_url_calls > 0) {
+        rosie_strlcpy(out, "{\"thought\":\"arrived\",\"action\":\"DONE\",\"arg\":\"Opened LLM Explorer.\"}", cap);
+        return true;
+    }
+    if (usr && strstr(usr, "page did not change")) {
+        m->saw_redirect_hint = 1;
+        rosie_strlcpy(out, "{\"thought\":\"navigate directly\",\"action\":\"OPEN_URL\",\"arg\":\"https://llm-explorer.com\"}", cap);
+        return true;
+    }
+    /* First two attempts try clicking id:31 -> 2nd attempt must be redirected, NOT executed or killed! */
+    rosie_strlcpy(out, "{\"thought\":\"click result\",\"action\":\"CLICK\",\"id\":1,\"arg\":\"MasterClass\"}", cap);
+    return true;
+}
+
+static bool test_core_m36_same_url_2strike_redirect_recovery(void) {
+    M36RedirectMock m = {0};
+    RosieAgentHost h = {
+        .name             = "m36-host",
+        .capture_scene    = m36_capture_scene,
+        .decide_next      = m36_decide,
+        .bridge_available = m31_bridge_avail,
+        .bridge_click     = m36_bridge_click,
+        .bridge_navigate  = m36_bridge_nav,
+        .sleep_ms         = ma_sleep_zero,
+    };
+    RosieAgent *ag = rosie_agent_new(&h, &m);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Open LLM Explorer", 8u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(m.click_calls, 1); /* duplicate click was blocked before executing a 2nd time! */
+    ASSERT_EQ_INT(m.saw_redirect_hint, 1);
+    ASSERT_EQ_INT(m.open_url_calls, 1);
+    rosie_agent_free(ag);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8439,6 +8524,7 @@ int main(void) {
     run_case("m33: Read-Before-Done Invariant & Chat Finding Handoff",   test_core_m33_read_before_done_and_chat_handoff);
     run_case("m34: Tagged-Union Chat, Thinking, 1-Strike Ban & Cancel",  test_core_m34_tagged_union_chat_thinking_strike_and_cancel);
     run_case("m35: Calm Activity Summarizer & 4-Line Caption Wrapper",   test_core_m35_calm_activity_and_balanced_caption_wrap);
+    run_case("m36: Same-URL 2-Strike Redirect Recovery & Read Guard",    test_core_m36_same_url_2strike_redirect_recovery);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;
