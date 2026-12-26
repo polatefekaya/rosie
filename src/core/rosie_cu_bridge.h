@@ -90,8 +90,18 @@ bool rosie_cu_bridge_fill_form(RosieCuBridge *b,
                                uint32_t submit_elem_id, const char *submit_label,
                                int timeout_ms);
 
+/* Verb 10 (`switch_tab`): Focus an existing browser tab by 1-based index, title, or URL substring. */
+bool rosie_cu_bridge_switch_tab(RosieCuBridge *b, const char *query, int timeout_ms);
+
+/* Verb 11 (`new_tab`): Open a new browser tab (optionally navigating to `url`). */
+bool rosie_cu_bridge_new_tab(RosieCuBridge *b, const char *url, int timeout_ms);
+
+/* Verb 12 (`close_tab`): Close the active browser tab (or tab matching `query`). */
+bool rosie_cu_bridge_close_tab(RosieCuBridge *b, const char *query, int timeout_ms);
+
 /* Pure JSON helper (unit-tested directly without sockets!): parse a bridge `observe` response
- * into `scene_io` with `ROSIE_SRC_BRIDGE` nodes, `url`, `title`, and `active_editable`.
+ * into `scene_io` with `ROSIE_SRC_BRIDGE` nodes, `url`, `title`, `tabs[]`, `page_restricted`,
+ * and `active_editable`.
  */
 bool rosie_cu_bridge_parse_observe_json(const char *json, RosieSceneGraph *scene_io);
 

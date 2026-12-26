@@ -36,18 +36,18 @@ static const char *const k_agent_plan_prompt =
     "Reply ONLY with the step lines, one per line.";
 
 static const char *const k_agent_sys_prompt =
-    "You are Rosie, an autonomous hybrid desktop agent. Execute ONE action for CURRENT_SUBSTEP; skip [x] DONE steps; call DONE only when all steps finish.\n"
+    "You are Rosie, an autonomous hybrid desktop agent. Execute ONE action for CURRENT_SUBSTEP; skip [x] DONE steps; call DONE immediately once the goal is satisfied.\n"
     "RULES:\n"
     "- Autonomous: NEVER call ASK unless CURRENT_SUBSTEP explicitly requires user input and you have not asked yet.\n"
-    "- URLs: use OPEN_URL \"https://...\" (never SHELL firefox).\n"
-    "- Inputs: prefer CLICK <id> or TYPE <id> \"text\" with \"submit\":true; for FIND_CLICK describe the input box explicitly.\n"
+    "- Browser Tabs & URLs: if OPEN_TABS already contains the requested tab, use SWITCH_TAB \"<title or domain>\" (NEVER open a duplicate tab!). Use OPEN_URL \"https://...\" or NEW_TAB \"https://...\" for new pages (never SHELL firefox). If ACTIVE_WINDOW url already matches the goal, call DONE immediately!\n"
+    "- Inputs & Pointers: prefer CLICK <id> or TYPE <id> \"text\" with \"submit\":true; use FIND_CLICK / DOUBLE_CLICK / RIGHT_CLICK for visual icons or canvas controls; use DRAG \"<from>\" with \"arg2\":\"<to>\" (coords like \"500,400\" or visual descriptions) for sliders, drag-and-drop, or drawing.\n"
     "- Terminals/CLIs: use WATCH until spinning output settles, READ_SCREEN for raw text, REMEMBER to save facts.\n"
-    "- Verify: if an action missed or had 0 effect, call BACKSTEP \"<why>\" or pick another channel.\n"
-    "- Spoken Answers: if the answer is ALREADY in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, put the exact concise answer directly in DONE's \"arg\"! Call LOOK \"<question>\" ONLY for pixels not in text (images/thumbnails/charts). Never put 'Goal is satisfied' in DONE's \"arg\".\n"
+    "- Verify & Anti-Loop: NEVER repeat an action that just failed or stayed on the same URL; pick a different channel or call BACKSTEP / DONE / ASK.\n"
+    "- Spoken Answers: if the answer is ALREADY in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, put the exact concise answer directly in DONE's \"arg\"! Call LOOK \"<question>\" ONLY once per screen state. Never put 'Goal is satisfied' in DONE's \"arg\".\n"
     "ACTIONS:\n"
-    "DONE \"<answer>\" | BACKSTEP \"<why>\" | GO_BACK | WAIT_TEXT \"<text>\" | WORKSPACE \"<1..10|next|prev>\" | FOCUS_WIN \"<app>\" | OPEN_URL \"<url>\" | OPEN_APP \"<cmd>\" | SHELL \"<cmd>\" | LOOK \"<q>\" | READ_SCREEN | CLICK <id> | FIND_CLICK \"<desc>\" | TYPE [<id>] \"<text>\" (submit:true/false) | KEY \"<combo>\" | SCROLL \"up|down\" (amount) | SCROLL_UNTIL \"<text>\" (arg2:up|down) | HOVER_PROBE \"<x,y>\" | REMEMBER \"<k>\" (arg2:\"<v>\") | WATCH <3..60> \"<why>\" | SCHEDULE \"<when>\" (arg2:\"<cmd>\") | NOTIFY \"<msg>\" | ASK \"<q>\"\n"
+    "DONE \"<answer>\" | BACKSTEP \"<why>\" | GO_BACK | WAIT_TEXT \"<text>\" | WORKSPACE \"<1..10|next|prev>\" | FOCUS_WIN \"<app>\" | SWITCH_TAB \"<query|index>\" | NEW_TAB \"<url>\" | CLOSE_TAB [\"<query>\"] | OPEN_URL \"<url>\" | OPEN_APP \"<cmd>\" | SHELL \"<cmd>\" | LOOK \"<q>\" | READ_SCREEN | CLICK <id> | FIND_CLICK \"<desc>\" | DOUBLE_CLICK [<id>] [\"<desc>\"] | RIGHT_CLICK [<id>] [\"<desc>\"] | DRAG \"<from>\" (arg2:\"<to>\") | TYPE [<id>] \"<text>\" (submit:true/false) | KEY \"<combo>\" | SCROLL \"up|down\" (amount) | SCROLL_UNTIL \"<text>\" (arg2:up|down) | HOVER_PROBE \"<x,y>\" | REMEMBER \"<k>\" (arg2:\"<v>\") | WATCH <3..60> \"<why>\" | SCHEDULE \"<when>\" (arg2:\"<cmd>\") | NOTIFY \"<msg>\" | ASK \"<q>\"\n"
     "Reply ONLY ONE compact JSON object:\n"
-    "{\"thought\":\"<=10 words\",\"action\":\"...\",\"id\":0,\"arg\":\"...\",\"submit\":false}\n";
+    "{\"thought\":\"<=10 words\",\"action\":\"...\",\"id\":0,\"arg\":\"...\",\"arg2\":\"\",\"submit\":false}\n";
 
 struct RosieAgent {
     RosieAgentHost     host;
@@ -102,11 +102,21 @@ struct RosieAgent {
     char               last_shell_out[1024];
     char               last_read_text[1024];
     char               last_look_answer[512];
+    char               last_look_url[256];
+    uint64_t           last_look_hash;
+    uint64_t           last_look_win;
+    char               last_obs_url[256];
+    uint64_t           last_obs_win;
     RosieCuRect        last_watch_roi;
     char               last_diff_text[256];
     uint32_t           unchanged_streak;
     uint32_t           backstep_count;
     uint32_t           watch_streak;
+    uint32_t           consecutive_look_count;
+    uint32_t           consecutive_scroll_count;
+    char               same_url_act_sig[128];
+    char               same_url_act_url[256];
+    uint32_t           same_url_act_count;
     char               last_typed_text[256];
     uint32_t           last_typed_step;
     uint64_t           last_typed_win;
@@ -439,8 +449,14 @@ static RosieAgentActionKind map_action_name(const char *name) {
     if (rosie_str_ieq(name, "FOCUS_WIN") || rosie_str_ieq(name, "FOCUS"))  return ROSIE_AG_FOCUS_WIN;
     if (rosie_str_ieq(name, "OPEN_APP")  || rosie_str_ieq(name, "LAUNCH")) return ROSIE_AG_OPEN_APP;
     if (rosie_str_ieq(name, "OPEN_URL")  || rosie_str_ieq(name, "URL"))    return ROSIE_AG_OPEN_URL;
+    if (rosie_str_ieq(name, "SWITCH_TAB") || rosie_str_ieq(name, "TAB"))   return ROSIE_AG_SWITCH_TAB;
+    if (rosie_str_ieq(name, "NEW_TAB"))   return ROSIE_AG_NEW_TAB;
+    if (rosie_str_ieq(name, "CLOSE_TAB")) return ROSIE_AG_CLOSE_TAB;
     if (rosie_str_ieq(name, "CLICK")     || rosie_str_ieq(name, "CLICK_A11Y")) return ROSIE_AG_CLICK_A11Y;
     if (rosie_str_ieq(name, "FIND_CLICK") || rosie_str_ieq(name, "VISION_CLICK")) return ROSIE_AG_FIND_CLICK;
+    if (rosie_str_ieq(name, "DOUBLE_CLICK") || rosie_str_ieq(name, "DBLCLICK")) return ROSIE_AG_DOUBLE_CLICK;
+    if (rosie_str_ieq(name, "RIGHT_CLICK")  || rosie_str_ieq(name, "RCLICK"))   return ROSIE_AG_RIGHT_CLICK;
+    if (rosie_str_ieq(name, "DRAG")         || rosie_str_ieq(name, "MOUSE_DRAG")) return ROSIE_AG_DRAG;
     if (rosie_str_ieq(name, "TYPE"))   return ROSIE_AG_TYPE;
     if (rosie_str_ieq(name, "KEY")     || rosie_str_ieq(name, "PRESS"))  return ROSIE_AG_KEY;
     if (rosie_str_ieq(name, "SCROLL")) return ROSIE_AG_SCROLL;
@@ -760,6 +776,21 @@ static void build_step_prompt(const RosieAgent *a,
                                  scene->url, scene->active_editable ? "yes" : "no");
         }
         rosie_str_append_char(&s, '\n');
+        if (scene->page_restricted) {
+            rosie_str_append(&s, "PAGE_NOTE: Restricted/error browser page (no DOM scripts). Use SWITCH_TAB, OPEN_URL, GO_BACK, or DONE.\n");
+        }
+        if (scene->n_tabs > 0u) {
+            rosie_str_append(&s, "OPEN_TABS: ");
+            for (uint32_t ti = 0u; ti < scene->n_tabs; ti++) {
+                const RosieSceneTab *tb = &scene->tabs[ti];
+                if (ti > 0u) rosie_str_append(&s, " | ");
+                rosie_str_append_fmt(&s, "[%u%s] %.44s (%.60s)",
+                                     tb->id, tb->active ? "*" : "",
+                                     tb->title[0] ? tb->title : "untitled",
+                                     tb->url[0]   ? tb->url   : "");
+            }
+            rosie_str_append_char(&s, '\n');
+        }
     }
     if (clip_preview && *clip_preview) {
         rosie_str_append_fmt(&s, "CLIPBOARD: %.120s\n", clip_preview);
@@ -888,6 +919,46 @@ static void agent_ban_sig_locked(RosieAgent *a, const char *sig) {
     if (a->n_banned_sigs < 8u) {
         rosie_strlcpy(a->banned_sigs[a->n_banned_sigs++], sig, sizeof(a->banned_sigs[0]));
     }
+}
+
+/* Invalidate stale visual/text perception whenever URL or window changes so old error pages
+ * (e.g. SSL warnings) can NEVER poison subsequent steps on a newly loaded destination page! */
+static void agent_invalidate_page_perception_locked(RosieAgent *a) {
+    a->last_look_answer[0]    = '\0';
+    a->last_read_text[0]      = '\0';
+    a->last_look_url[0]       = '\0';
+    a->last_look_hash         = 0u;
+    a->last_look_win          = 0u;
+    a->consecutive_look_count = 0u;
+    for (uint32_t i = 0u; i < a->mem.n_regs; i++) {
+        if (strcmp(a->mem.regs[i].key, "visual_answer") == 0) {
+            a->mem.regs[i].status   = ROSIE_REG_STALE;
+            a->mem.regs[i].value[0] = '\0';
+        }
+    }
+}
+
+/* Resolve either explicit "x,y" coordinates, a matching DOM/A11y label, or 8B Vision Specialist! */
+static bool resolve_point_or_vision(RosieAgent *a, const RosieSceneGraph *scene,
+                                    const char *spec, int32_t *x_out, int32_t *y_out) {
+    if (!a || !spec || !*spec || !x_out || !y_out) return false;
+    int px = -1, py = -1;
+    if (sscanf(spec, " %d , %d", &px, &py) == 2 && px >= 0 && py >= 0) {
+        *x_out = px;
+        *y_out = py;
+        return true;
+    }
+    if (scene) {
+        const RosieSceneNode *hit = rosie_scene_find_label(scene, spec, ROSIE_ROLE_UNKNOWN);
+        if (hit) {
+            *x_out = hit->rect.x + hit->rect.w / 2;
+            *y_out = hit->rect.y + hit->rect.h / 2;
+            return true;
+        }
+    }
+    return a->host.visual_ground &&
+           a->host.visual_ground(a->host_ctx, spec, x_out, y_out) &&
+           *x_out >= 0 && *y_out >= 0;
 }
 
 static void parse_plan_lines(RosieAgent *a, const char *raw) {
@@ -1559,6 +1630,14 @@ static void *agent_worker_main(void *arg) {
         a->unchanged_streak    = 0u;
         a->backstep_count      = 0u;
         a->watch_streak        = 0u;
+        a->consecutive_look_count   = 0u;
+        a->consecutive_scroll_count = 0u;
+        a->same_url_act_sig[0]      = '\0';
+        a->same_url_act_url[0]      = '\0';
+        a->same_url_act_count       = 0u;
+        a->last_obs_url[0]          = '\0';
+        a->last_obs_win             = 0u;
+        agent_invalidate_page_perception_locked(a);
         a->n_banned_sigs       = 0u;
         a->done_reject_count   = 0u;
         a->had_mutating_action = false;
@@ -1725,6 +1804,45 @@ static void *agent_worker_main(void *arg) {
         if (a->host.list_windows)   a->host.list_windows(a->host_ctx, win_list, sizeof(win_list));
         if (a->host.read_clipboard) a->host.read_clipboard(a->host_ctx, clip_buf, sizeof(clip_buf));
         if (a->host.capture_scene)  a->host.capture_scene(a->host_ctx, scene, &pre_changed);
+
+        /* Automatic Perception Invalidation: whenever the live URL or active window changes,
+         * wipe stale LOOK/READ_SCREEN text so old error pages NEVER haunt new navigations! */
+        {
+            pthread_mutex_lock(&a->mu);
+            bool url_changed = (a->last_obs_url[0] && scene->url[0] &&
+                                strcmp(a->last_obs_url, scene->url) != 0);
+            bool win_changed = (a->last_obs_win != 0u && scene->win_id != 0u &&
+                                a->last_obs_win != scene->win_id);
+            if (url_changed || win_changed) {
+                agent_invalidate_page_perception_locked(a);
+                a->same_url_act_count       = 0u;
+                a->consecutive_scroll_count = 0u;
+            }
+            if (scene->url[0])    rosie_strlcpy(a->last_obs_url, scene->url, sizeof(a->last_obs_url));
+            if (scene->win_id != 0u) a->last_obs_win = scene->win_id;
+            bool need_auto_look = (a->host.look_screen != NULL &&
+                                   a->last_look_answer[0] == '\0' &&
+                                   !rosie_cu_app_is_terminal(scene->app_id) &&
+                                   (scene->page_restricted || (scene->url[0] && scene->n_nodes == 0u)));
+            pthread_mutex_unlock(&a->mu);
+
+            /* Auto-Visual Fallback on restricted/error/canvas pages: one fast 1440px+OCR look
+             * so the planner immediately sees what is on screen instead of flailing blindly! */
+            if (need_auto_look && !atomic_load(&a->stop_req)) {
+                char auto_ans[512] = "";
+                if (a->host.look_screen(a->host_ctx,
+                        "Briefly state what page, error, or canvas content is shown on screen.",
+                        NULL, auto_ans, sizeof(auto_ans)) && auto_ans[0]) {
+                    pthread_mutex_lock(&a->mu);
+                    rosie_strlcpy(a->last_look_answer, auto_ans, sizeof(a->last_look_answer));
+                    rosie_strlcpy(a->last_read_text, auto_ans, sizeof(a->last_read_text));
+                    rosie_strlcpy(a->last_look_url, scene->url, sizeof(a->last_look_url));
+                    a->last_look_hash = scene->structural_hash;
+                    a->last_look_win  = scene->win_id;
+                    pthread_mutex_unlock(&a->mu);
+                }
+            }
+        }
         if (a->host.bridges) {
             RosieBridgeEvent bev;
             if (rosie_bridges_poll_event(a->host.bridges, &bev) && bev.summary[0]) {
@@ -1926,9 +2044,75 @@ static void *agent_worker_main(void *arg) {
         bool force_done_idempotent = false;
         bool skip_banned_retry = false;
         pthread_mutex_lock(&a->mu);
+        /* Hard C17 repetition & oscillation enforcer (catches reload loops, duplicate LOOKs, and scroll ping-pong!) */
+        {
+            bool abort_loop = false;
+            const char *abort_msg = NULL;
+            if (act.kind == ROSIE_AG_LOOK) {
+                bool same_screen = (a->last_look_answer[0] != '\0' &&
+                                    a->last_look_win == scene->win_id &&
+                                    a->last_look_hash == scene->structural_hash &&
+                                    strcmp(a->last_look_url, scene->url) == 0);
+                if (same_screen) {
+                    a->consecutive_look_count++;
+                    if (a->consecutive_look_count >= 2u) {
+                        abort_loop = true;
+                        abort_msg = "Stopped: target not found on screen after repeated visual checks.";
+                    } else {
+                        skip_banned_retry = true;
+                        rosie_strlcpy(a->recovery_hint,
+                                      "You ALREADY looked at this exact unchanged screen above! Pick a concrete action (SWITCH_TAB, OPEN_URL, FIND_CLICK, DONE) instead of LOOK.",
+                                      sizeof(a->recovery_hint));
+                    }
+                }
+            } else if (act.kind == ROSIE_AG_SCROLL) {
+                a->consecutive_scroll_count++;
+                if (a->consecutive_scroll_count >= 4u) {
+                    abort_loop = true;
+                    abort_msg = "Stopped: repeated scrolling did not find the target.";
+                }
+            } else {
+                a->consecutive_scroll_count = 0u;
+                a->consecutive_look_count   = 0u;
+                if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ASK &&
+                    act.kind != ROSIE_AG_NOTIFY && act.kind != ROSIE_AG_WATCH &&
+                    act.kind != ROSIE_AG_DRAG && scene->url[0]) {
+                    if (strcmp(pre_sig, a->same_url_act_sig) == 0 &&
+                        strcmp(scene->url, a->same_url_act_url) == 0) {
+                        a->same_url_act_count++;
+                        if (a->same_url_act_count >= 3u) {
+                            abort_loop = true;
+                            abort_msg = "Stopped: repeated the same action on the same page without progress.";
+                        }
+                    } else {
+                        rosie_strlcpy(a->same_url_act_sig, pre_sig, sizeof(a->same_url_act_sig));
+                        rosie_strlcpy(a->same_url_act_url, scene->url, sizeof(a->same_url_act_url));
+                        a->same_url_act_count = 1u;
+                    }
+                }
+            }
+            if (abort_loop && abort_msg) {
+                rosie_strlcpy(a->snap.status_line, abort_msg, sizeof(a->snap.status_line));
+                a->snap.state = ROSIE_AGENT_FAILED;
+                a->snap.phase = ROSIE_APHASE_DONE;
+                agent_push_trail_locked(a, cur_step, "LoopGuard", abort_msg, "stopped", false);
+                agent_emit_snapshot_locked(a);
+                mission_finished_or_aborted = true;
+            }
+            if (abort_loop) {
+                pthread_mutex_unlock(&a->mu);
+                break;
+            }
+            if (skip_banned_retry) {
+                pthread_mutex_unlock(&a->mu);
+                continue;
+            }
+        }
+
         bool is_idempotent = (act.kind == ROSIE_AG_WORKSPACE ||
                               act.kind == ROSIE_AG_FOCUS_WIN ||
-                              act.kind == ROSIE_AG_OPEN_URL);
+                              act.kind == ROSIE_AG_OPEN_URL ||
+                              act.kind == ROSIE_AG_SWITCH_TAB);
         bool on_final_substep = (a->n_plan_steps == 0u || a->plan_idx + 1u >= a->n_plan_steps);
         if (is_idempotent && a->last_act_ok && strcmp(pre_sig, a->last_act_sig) == 0) {
             if (on_final_substep) {
@@ -2469,6 +2653,9 @@ static void *agent_worker_main(void *arg) {
                 if (looked) {
                     rosie_strlcpy(a->last_look_answer, ans, sizeof(a->last_look_answer));
                     rosie_strlcpy(a->last_read_text, ans, sizeof(a->last_read_text));
+                    rosie_strlcpy(a->last_look_url, scene->url, sizeof(a->last_look_url));
+                    a->last_look_hash = scene->structural_hash;
+                    a->last_look_win  = scene->win_id;
                     rosie_cu_mem_set_reg(&a->mem, "visual_answer", ans, ROSIE_REG_NEEDED_NOW,
                                          scene->win_id, (RosieCuRect){ 0, 0, 0, 0 }, lts);
                     rosie_cu_mem_record_interval(&a->mem, scene->win_id, ans, lts);
@@ -2687,6 +2874,7 @@ static void *agent_worker_main(void *arg) {
                 pthread_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
                 ok = a->host.switch_workspace && a->host.switch_workspace(a->host_ctx, act.arg1);
@@ -2699,6 +2887,7 @@ static void *agent_worker_main(void *arg) {
                 pthread_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
                 ok = a->host.focus_window && a->host.focus_window(a->host_ctx, act.arg1);
@@ -2711,11 +2900,149 @@ static void *agent_worker_main(void *arg) {
                 pthread_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
                 ok = a->host.open_app && a->host.open_app(a->host_ctx, act.arg1);
                 if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 500u); }
                 break;
+
+            case ROSIE_AG_SWITCH_TAB: {
+                chan = "Bridge";
+                snprintf(step_desc, sizeof(step_desc), "Switching tab to %.56s", act.arg1);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_invalidate_page_perception_locked(a);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
+                    a->host.bridge_switch_tab && a->host.bridge_switch_tab(a->host_ctx, act.arg1)) {
+                    ok = true;
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.bridge_hits++;
+                    pthread_mutex_unlock(&a->mu);
+                    mutates_ui = true;
+                    agent_sleep(a, 280u);
+                }
+                break;
+            }
+
+            case ROSIE_AG_NEW_TAB: {
+                chan = "Bridge";
+                snprintf(step_desc, sizeof(step_desc), "Opening new tab %.52s", act.arg1);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_invalidate_page_perception_locked(a);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
+                    a->host.bridge_new_tab && a->host.bridge_new_tab(a->host_ctx, act.arg1)) {
+                    ok = true;
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.bridge_hits++;
+                    pthread_mutex_unlock(&a->mu);
+                    mutates_ui = true;
+                    agent_sleep(a, act.arg1[0] ? 1200u : 250u);
+                } else if (act.arg1[0] && a->host.open_url && a->host.open_url(a->host_ctx, act.arg1)) {
+                    chan = "URL";
+                    ok = true;
+                    mutates_ui = true;
+                    agent_sleep(a, 1800u);
+                }
+                break;
+            }
+
+            case ROSIE_AG_CLOSE_TAB: {
+                chan = "Bridge";
+                snprintf(step_desc, sizeof(step_desc), "Closing tab %.56s", act.arg1);
+                pthread_mutex_lock(&a->mu);
+                a->snap.phase = ROSIE_APHASE_ACTING;
+                rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_invalidate_page_perception_locked(a);
+                agent_emit_snapshot_locked(a);
+                pthread_mutex_unlock(&a->mu);
+                if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
+                    a->host.bridge_close_tab && a->host.bridge_close_tab(a->host_ctx, act.arg1)) {
+                    ok = true;
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.bridge_hits++;
+                    pthread_mutex_unlock(&a->mu);
+                    mutates_ui = true;
+                    agent_sleep(a, 220u);
+                } else if (a->host.input && a->host.input->key_combo && a->host.input->key_combo("Ctrl+w")) {
+                    chan = "Key";
+                    ok = true;
+                    mutates_ui = true;
+                    agent_sleep(a, 220u);
+                }
+                break;
+            }
+
+            case ROSIE_AG_DOUBLE_CLICK:
+            case ROSIE_AG_RIGHT_CLICK: {
+                bool is_right = (act.kind == ROSIE_AG_RIGHT_CLICK);
+                chan = "Pointer";
+                int32_t tx = -1, ty = -1;
+                if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes) {
+                    const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
+                    tx = n->rect.x + n->rect.w / 2;
+                    ty = n->rect.y + n->rect.h / 2;
+                    snprintf(step_desc, sizeof(step_desc), "%s %.56s",
+                             is_right ? "Right-clicking" : "Double-clicking",
+                             n->label[0] ? n->label : "element");
+                } else if (act.arg1[0]) {
+                    snprintf(step_desc, sizeof(step_desc), "%s %.56s",
+                             is_right ? "Right-clicking" : "Double-clicking", act.arg1);
+                    if (resolve_point_or_vision(a, scene, act.arg1, &tx, &ty)) {
+                        chan = "Vision";
+                    }
+                }
+                if (tx >= 0 && ty >= 0 && a->host.input && a->host.input->click) {
+                    ok = a->host.input->click(tx, ty, is_right ? 3 : 1, !is_right);
+                    if (ok) {
+                        pthread_mutex_lock(&a->mu);
+                        if (strcmp(chan, "Vision") == 0) a->snap.vision_hits++;
+                        else a->snap.a11y_hits++;
+                        a->snap.phase = ROSIE_APHASE_ACTING;
+                        a->snap.last_click_x = tx;
+                        a->snap.last_click_y = ty;
+                        a->snap.last_click_os_pointer = true;
+                        a->snap.click_seq++;
+                        rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        mutates_ui = true;
+                    }
+                }
+                break;
+            }
+
+            case ROSIE_AG_DRAG: {
+                chan = "Pointer";
+                snprintf(step_desc, sizeof(step_desc), "Dragging %.32s -> %.32s", act.arg1, act.arg2);
+                int32_t x1 = -1, y1 = -1, x2 = -1, y2 = -1;
+                if (resolve_point_or_vision(a, scene, act.arg1, &x1, &y1) &&
+                    resolve_point_or_vision(a, scene, act.arg2, &x2, &y2) &&
+                    a->host.input && a->host.input->drag) {
+                    ok = a->host.input->drag(x1, y1, x2, y2, 260u);
+                    if (ok) {
+                        pthread_mutex_lock(&a->mu);
+                        a->snap.vision_hits++;
+                        a->snap.phase = ROSIE_APHASE_ACTING;
+                        a->snap.last_click_x = x2;
+                        a->snap.last_click_y = y2;
+                        a->snap.last_click_os_pointer = true;
+                        a->snap.click_seq++;
+                        rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                        agent_emit_snapshot_locked(a);
+                        pthread_mutex_unlock(&a->mu);
+                        mutates_ui = true;
+                    }
+                }
+                break;
+            }
 
             case ROSIE_AG_OPEN_URL: {
                 chan = "URL";
@@ -2734,6 +3061,7 @@ static void *agent_worker_main(void *arg) {
                 pthread_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
                 if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
@@ -3003,6 +3331,7 @@ static void *agent_worker_main(void *arg) {
                 pthread_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
 
@@ -3086,6 +3415,7 @@ static void *agent_worker_main(void *arg) {
                 pthread_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
+                agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
                 if ((scene->url[0] || (a->host.bridge_available && a->host.bridge_available(a->host_ctx))) &&

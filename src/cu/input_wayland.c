@@ -195,6 +195,43 @@ static bool wl_click(int32_t x, int32_t y, int button, bool double_click) {
     return true;
 }
 
+static bool wl_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t duration_ms) {
+    pthread_mutex_lock(&g_vp_mu);
+    bool has_vp = vp_ensure_locked();
+    if (!has_vp || !g_vp.vp) {
+        pthread_mutex_unlock(&g_vp_mu);
+        return false;
+    }
+
+    vp_move_cursor_locked(x1, y1);
+    rosie_sleep_ms(18);
+    zwlr_virtual_pointer_v1_button(g_vp.vp, now_ms(), BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    zwlr_virtual_pointer_v1_frame(g_vp.vp);
+    wl_display_flush(g_vp.dpy);
+    rosie_sleep_ms(24);
+
+    if (duration_ms < 80u) duration_ms = 240u;
+    if (duration_ms > 2000u) duration_ms = 2000u;
+    const int steps = 16;
+    uint32_t step_ms = duration_ms / (uint32_t)steps;
+    if (step_ms < 6u) step_ms = 6u;
+
+    for (int i = 1; i <= steps; i++) {
+        double t = (double)i / (double)steps;
+        int32_t cx = x1 + (int32_t)((double)(x2 - x1) * t + 0.5);
+        int32_t cy = y1 + (int32_t)((double)(y2 - y1) * t + 0.5);
+        vp_move_cursor_locked(cx, cy);
+        rosie_sleep_ms(step_ms);
+    }
+
+    rosie_sleep_ms(18);
+    zwlr_virtual_pointer_v1_button(g_vp.vp, now_ms(), BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+    zwlr_virtual_pointer_v1_frame(g_vp.vp);
+    wl_display_flush(g_vp.dpy);
+    pthread_mutex_unlock(&g_vp_mu);
+    return true;
+}
+
 static bool wl_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy) {
     pthread_mutex_lock(&g_vp_mu);
     bool has_vp = vp_ensure_locked();
@@ -315,6 +352,7 @@ static void wl_release_all(void) {
 static const RosieCuInputBackend k_wl_input_backend = {
     .name        = "linux-wayland-virtual-pointer-input",
     .click       = wl_click,
+    .drag        = wl_drag,
     .scroll      = wl_scroll,
     .type_utf8   = wl_type_utf8,
     .key_combo   = wl_key_combo,

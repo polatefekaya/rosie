@@ -37,6 +37,63 @@ async function getActiveTab() {
   return fallback && fallback.length > 0 ? fallback[0] : null;
 }
 
+async function listWindowTabs(activeTab) {
+  try {
+    const q = (activeTab && typeof activeTab.windowId === "number")
+      ? { windowId: activeTab.windowId }
+      : { currentWindow: true };
+    const raw = await api.tabs.query(q);
+    if (!raw || !raw.length) return [];
+    return raw.slice(0, 16).map((t, idx) => ({
+      index: idx + 1,
+      id: typeof t.id === "number" ? t.id : (idx + 1),
+      active: Boolean(t.active),
+      title: String(t.title || "").slice(0, 92),
+      url: String(t.url || "").slice(0, 156),
+    }));
+  } catch (_) {
+    return [];
+  }
+}
+
+async function findMatchingTab(queryStr) {
+  const raw = await api.tabs.query({});
+  if (!raw || !raw.length) return null;
+  const q = String(queryStr || "").trim();
+  if (!q) return null;
+  const num = Number(q);
+  if (Number.isInteger(num) && num >= 1) {
+    /* Match 1-based tab index in current window first, then exact tab.id */
+    const curWin = await api.tabs.query({ currentWindow: true });
+    if (curWin && num <= curWin.length) return curWin[num - 1];
+    const byId = raw.find((t) => t.id === num);
+    if (byId) return byId;
+  }
+  const ql = q.toLowerCase();
+  /* Prefer non-active matching tab when switching, then any matching tab */
+  let best = null;
+  let bestScore = -1;
+  for (const t of raw) {
+    const tl = String(t.title || "").toLowerCase();
+    const ul = String(t.url || "").toLowerCase();
+    let sc = 0;
+    if (tl === ql || ul === ql) sc = 100;
+    else if (tl.includes(ql) || ul.includes(ql)) sc = 60;
+    else {
+      /* Token overlap fallback (handles minor voice typos like "google drive" vs "drive.google.com") */
+      const toks = ql.split(/[\s./_-]+/).filter((w) => w.length >= 3);
+      let hits = 0;
+      for (const w of toks) {
+        if (tl.includes(w) || ul.includes(w)) hits++;
+      }
+      if (toks.length > 0 && hits > 0) sc = Math.round((45 * hits) / toks.length);
+    }
+    if (sc > 0 && !t.active) sc += 5;
+    if (sc > bestScore) { bestScore = sc; best = t; }
+  }
+  return bestScore > 0 ? best : null;
+}
+
 async function sendToTab(tabId, msg) {
   try {
     return await api.tabs.sendMessage(tabId, msg);
@@ -57,6 +114,42 @@ async function handleRpc(req) {
   if (!id || !op) return;
 
   try {
+    if (op === "switch_tab") {
+      const q = typeof req.query === "string" ? req.query : "";
+      const match = await findMatchingTab(q);
+      if (!match || typeof match.id !== "number") {
+        sendJson({ id, ok: false, error: "no matching tab for: " + q });
+        return;
+      }
+      await api.tabs.update(match.id, { active: true });
+      if (api.windows && typeof match.windowId === "number") {
+        try { await api.windows.update(match.windowId, { focused: true }); } catch (_) {}
+      }
+      sendJson({ id, ok: true, url: match.url || "", title: match.title || "" });
+      return;
+    }
+
+    if (op === "new_tab") {
+      const url = typeof req.url === "string" ? req.url.trim() : "";
+      const opts = { active: true };
+      if (url && (url.startsWith("http://") || url.startsWith("https://"))) opts.url = url;
+      const created = await api.tabs.create(opts);
+      sendJson({ id, ok: true, url: (created && created.url) || url });
+      return;
+    }
+
+    if (op === "close_tab") {
+      const q = typeof req.query === "string" ? req.query.trim() : "";
+      const target = q ? await findMatchingTab(q) : await getActiveTab();
+      if (!target || typeof target.id !== "number") {
+        sendJson({ id, ok: false, error: "no tab to close" });
+        return;
+      }
+      await api.tabs.remove(target.id);
+      sendJson({ id, ok: true });
+      return;
+    }
+
     const tab = await getActiveTab();
     if (!tab || typeof tab.id !== "number") {
       sendJson({ id, ok: false, error: "no active tab" });
@@ -87,6 +180,29 @@ async function handleRpc(req) {
     }
 
     const res = await sendToTab(tab.id, req);
+    if (op === "observe") {
+      const tabs = await listWindowTabs(tab);
+      if (res && typeof res === "object" && res.ok) {
+        res.id = id;
+        res.tabs = tabs;
+        if (!res.url && tab.url) res.url = tab.url;
+        if (!res.title && tab.title) res.title = tab.title;
+        sendJson(res);
+      } else {
+        /* Restricted/SSL-error/internal browser page: still return URL, title, and open tabs! */
+        sendJson({
+          id,
+          ok: true,
+          restricted: true,
+          url: tab.url || "",
+          title: tab.title || "",
+          tabs,
+          elements: [],
+        });
+      }
+      return;
+    }
+
     if (res && typeof res === "object") {
       res.id = id;
       if (!res.url && tab.url) res.url = tab.url;

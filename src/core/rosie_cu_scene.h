@@ -19,6 +19,7 @@ extern "C" {
 
 #define ROSIE_SCENE_MAX_NODES   256
 #define ROSIE_SCENE_MAX_EDGES   512
+#define ROSIE_SCENE_MAX_TABS    16
 
 typedef enum {
     ROSIE_ROLE_UNKNOWN = 0,
@@ -82,6 +83,13 @@ typedef struct {
 } RosieSceneEdge;
 
 typedef struct {
+    uint32_t id;
+    bool     active;
+    char     title[96];
+    char     url[160];
+} RosieSceneTab;
+
+typedef struct {
     uint64_t       win_id;
     uint64_t       timestamp_us;
     uint64_t       structural_hash; /* deterministic hash of roles+labels+states (ignores animations!) */
@@ -91,6 +99,9 @@ typedef struct {
     char           title[192];
     char           url[256];       /* live document URL when exposed by Universal Bridge */
     bool           active_editable;/* true when bridge/OS confirms an editable field has focus */
+    bool           page_restricted;/* true on browser SSL-error / internal pages lacking DOM script access */
+    RosieSceneTab  tabs[ROSIE_SCENE_MAX_TABS];
+    uint32_t       n_tabs;
     RosieSceneNode nodes[ROSIE_SCENE_MAX_NODES];
     uint32_t       n_nodes;
     RosieSceneEdge edges[ROSIE_SCENE_MAX_EDGES];

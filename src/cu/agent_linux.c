@@ -1027,6 +1027,21 @@ static bool lx_bridge_navigate(void *ctx, const char *url) {
     return la && la->bridge && rosie_cu_bridge_navigate(la->bridge, url, 1200);
 }
 
+static bool lx_bridge_switch_tab(void *ctx, const char *query) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_switch_tab(la->bridge, query, 1200);
+}
+
+static bool lx_bridge_new_tab(void *ctx, const char *url) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_new_tab(la->bridge, url, 1200);
+}
+
+static bool lx_bridge_close_tab(void *ctx, const char *query) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_close_tab(la->bridge, query, 1200);
+}
+
 static bool lx_bridge_read(void *ctx, char *out, size_t cap) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     return la && la->bridge && rosie_cu_bridge_read_text(la->bridge, out, cap, 1000);
@@ -2137,6 +2152,9 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .bridge_type       = lx_bridge_type,
         .bridge_scroll     = lx_bridge_scroll,
         .bridge_navigate   = lx_bridge_navigate,
+        .bridge_switch_tab = lx_bridge_switch_tab,
+        .bridge_new_tab    = lx_bridge_new_tab,
+        .bridge_close_tab  = lx_bridge_close_tab,
         .bridge_read       = lx_bridge_read,
         .bridge_back       = lx_bridge_back,
         .bridge_wait_text  = lx_bridge_wait_text,

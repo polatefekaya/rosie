@@ -73,8 +73,14 @@ typedef enum {
     ROSIE_AG_FOCUS_WIN,
     ROSIE_AG_OPEN_APP,
     ROSIE_AG_OPEN_URL,
+    ROSIE_AG_SWITCH_TAB,    /* Switch to existing browser tab by index, title, or URL substring */
+    ROSIE_AG_NEW_TAB,       /* Open a new browser tab (optional URL) */
+    ROSIE_AG_CLOSE_TAB,     /* Close active browser tab (or matching query) */
     ROSIE_AG_CLICK_A11Y,
-    ROSIE_AG_FIND_CLICK,    /* hybrid PP-OCRv4 SOM -> UI-Venus-1.5-8B visual fallback */
+    ROSIE_AG_FIND_CLICK,    /* hybrid PP-OCRv4 SOM -> 8B Vision Specialist visual click */
+    ROSIE_AG_DOUBLE_CLICK,  /* Double-click element ID or Vision Specialist target */
+    ROSIE_AG_RIGHT_CLICK,   /* Right-click element ID or Vision Specialist target */
+    ROSIE_AG_DRAG,          /* Smooth pointer drag from arg1 -> arg2 (coords or Vision Specialist!) */
     ROSIE_AG_TYPE,
     ROSIE_AG_KEY,
     ROSIE_AG_SCROLL,
@@ -257,6 +263,9 @@ typedef struct {
     bool (*bridge_type)(void *ctx, uint32_t bridge_elem_id, const char *text, bool submit);
     bool (*bridge_scroll)(void *ctx, int32_t dy);
     bool (*bridge_navigate)(void *ctx, const char *url);
+    bool (*bridge_switch_tab)(void *ctx, const char *query);
+    bool (*bridge_new_tab)(void *ctx, const char *url);
+    bool (*bridge_close_tab)(void *ctx, const char *query);
     bool (*bridge_read)(void *ctx, char *out, size_t cap);
     bool (*bridge_back)(void *ctx);
     bool (*bridge_wait_text)(void *ctx, const char *needle, int timeout_ms);

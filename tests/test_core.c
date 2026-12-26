@@ -7374,6 +7374,207 @@ static bool test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate(void) {
     return true;
 }
 
+typedef struct {
+    int  step;
+    int  switch_tab_calls;
+    int  drag_calls;
+    int  rclick_calls;
+    int  dclick_calls;
+    int  look_calls;
+    int  seen_stale_warning_after_nav;
+    int  last_drag[4];
+    bool mode_reload_loop;
+    char cur_url[128];
+    bool restricted;
+} M27Mock;
+
+static M27Mock *g_m27 = NULL;
+
+static bool m27_input_click(int32_t x, int32_t y, int btn, bool dbl) {
+    (void)x; (void)y;
+    if (!g_m27) return false;
+    if (btn == 3) g_m27->rclick_calls++;
+    if (dbl)      g_m27->dclick_calls++;
+    return true;
+}
+static bool m27_input_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t ms) {
+    (void)ms;
+    if (!g_m27) return false;
+    g_m27->drag_calls++;
+    g_m27->last_drag[0] = x1; g_m27->last_drag[1] = y1;
+    g_m27->last_drag[2] = x2; g_m27->last_drag[3] = y2;
+    return true;
+}
+static bool m27_bridge_avail(void *ctx) { (void)ctx; return true; }
+static bool m27_bridge_switch_tab(void *ctx, const char *q) {
+    M27Mock *m = (M27Mock *)ctx;
+    m->switch_tab_calls++;
+    if (q && strstr(q, "Drive")) {
+        rosie_strlcpy(m->cur_url, "https://drive.google.com/drive/u/0/home", sizeof(m->cur_url));
+        m->restricted = false;
+        return true;
+    }
+    return false;
+}
+static bool m27_bridge_click(void *ctx, uint32_t eid, const char *lbl) {
+    (void)ctx; (void)eid; (void)lbl;
+    return true;
+}
+static bool m27_capture_scene(void *ctx, RosieSceneGraph *sc, uint32_t *ct) {
+    M27Mock *m = (M27Mock *)ctx;
+    if (ct) *ct = 1u;
+    rosie_scene_init(sc, 100u, 1920, 1080, "firefox", m->restricted ? "Warning: Security Risk" : "Google Drive", 0u);
+    rosie_strlcpy(sc->url, m->cur_url, sizeof(sc->url));
+    sc->page_restricted = m->restricted;
+    sc->n_tabs = 2u;
+    sc->tabs[0] = (RosieSceneTab){ .id = 1u, .active = m->restricted, .title = "Warning: Security Risk", .url = "https://google-drive.com/" };
+    sc->tabs[1] = (RosieSceneTab){ .id = 2u, .active = !m->restricted, .title = "Google Drive", .url = "https://drive.google.com/drive/u/0/home" };
+    if (!m->restricted) {
+        RosieSceneNode n = {0};
+        n.role = ROSIE_ROLE_BUTTON; n.source_mask = ROSIE_SRC_BRIDGE; n.bridge_elem_id = 2u;
+        n.state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED;
+        n.rect = (RosieCuRect){ 40, 80, 120, 36 };
+        rosie_strlcpy(n.label, "Drive", sizeof(n.label));
+        rosie_scene_upsert_node(sc, &n, 0.7f);
+    }
+    /* Flip node count slightly on reload-loop test to prove LoopGuard catches reload loops too! */
+    if (m->mode_reload_loop && (m->step % 2 == 1)) {
+        RosieSceneNode n2 = {0};
+        n2.role = ROSIE_ROLE_LINK; n2.source_mask = ROSIE_SRC_BRIDGE; n2.bridge_elem_id = 3u;
+        n2.state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED;
+        n2.rect = (RosieCuRect){ 200, 80, 80, 32 };
+        rosie_strlcpy(n2.label, "Home", sizeof(n2.label));
+        rosie_scene_upsert_node(sc, &n2, 0.7f);
+    }
+    rosie_scene_finalize(sc, NULL, NULL);
+    return true;
+}
+static bool m27_look(void *ctx, const char *q, const RosieCuRect *roi, char *out, size_t cap) {
+    (void)q; (void)roi;
+    M27Mock *m = (M27Mock *)ctx;
+    m->look_calls++;
+    rosie_strlcpy(out, m->restricted ? "SSL Security Warning page shown" : "Google Drive files shown", cap);
+    return true;
+}
+static bool m27_visual_ground(void *ctx, const char *q, int32_t *x, int32_t *y) {
+    (void)ctx;
+    if (q && strstr(q, "slider")) { *x = 300; *y = 400; return true; }
+    if (q && strstr(q, "end"))    { *x = 700; *y = 400; return true; }
+    *x = 500; *y = 500;
+    return true;
+}
+static bool m27_decide(void *ctx, const char *sys, const char *prompt, char *raw, size_t cap) {
+    (void)sys;
+    M27Mock *m = (M27Mock *)ctx;
+    if (m->mode_reload_loop) {
+        m->step++;
+        rosie_strlcpy(raw, "{\"thought\":\"click logo\",\"action\":\"CLICK\",\"id\":1,\"arg\":\"\"}", cap);
+        return true;
+    }
+    if (m->step == 0) {
+        /* Step 1: on restricted page -> auto-look ran, OPEN_TABS must be visible -> SWITCH_TAB! */
+        if (!strstr(prompt, "OPEN_TABS:") || !strstr(prompt, "PAGE_NOTE:")) return false;
+        m->step++;
+        rosie_strlcpy(raw, "{\"thought\":\"switch to drive tab\",\"action\":\"SWITCH_TAB\",\"id\":0,\"arg\":\"Drive\"}", cap);
+        return true;
+    }
+    if (m->step == 1) {
+        /* Step 2: AFTER SWITCH_TAB to Drive, stale SSL warning text MUST be invalidated! */
+        if (strstr(prompt, "SSL Security Warning") != NULL) {
+            m->seen_stale_warning_after_nav = 1;
+        }
+        m->step++;
+        rosie_strlcpy(raw, "{\"thought\":\"drag slider\",\"action\":\"DRAG\",\"id\":0,\"arg\":\"volume slider\",\"arg2\":\"right end\"}", cap);
+        return true;
+    }
+    if (m->step == 2) {
+        m->step++;
+        rosie_strlcpy(raw, "{\"thought\":\"right click\",\"action\":\"RIGHT_CLICK\",\"id\":1,\"arg\":\"\"}", cap);
+        return true;
+    }
+    m->step++;
+    rosie_strlcpy(raw, "{\"thought\":\"all done\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Switched to Drive and adjusted slider\"}", cap);
+    return true;
+}
+
+static bool test_core_m27_tabs_pointer_tools_and_loop_guard(void) {
+    /* 1) Bridge observe JSON parser: restricted SSL page + open tabs[] */
+    RosieSceneGraph sc = {0};
+    rosie_scene_init(&sc, 1u, 1920, 1080, "firefox", "", 0u);
+    const char *obs_json =
+        "{\"id\":7,\"ok\":true,\"restricted\":true,\"url\":\"https://google-drive.com/\","
+        "\"title\":\"Warning: Security Risk\",\"tabs\":["
+        "{\"index\":1,\"active\":true,\"title\":\"Warning: Security Risk\",\"url\":\"https://google-drive.com/\"},"
+        "{\"index\":2,\"active\":false,\"title\":\"Google Drive\",\"url\":\"https://drive.google.com/drive/u/0/home\"}"
+        "],\"elements\":[]}";
+    ASSERT_TRUE(rosie_cu_bridge_parse_observe_json(obs_json, &sc));
+    ASSERT_TRUE(sc.page_restricted);
+    ASSERT_EQ_INT((int)sc.n_tabs, 2);
+    ASSERT_TRUE(sc.tabs[0].active && !sc.tabs[1].active);
+    ASSERT_STR_EQ(sc.tabs[1].title, "Google Drive");
+
+    /* 2) Action parser for new tools: SWITCH_TAB, NEW_TAB, CLOSE_TAB, DOUBLE_CLICK, RIGHT_CLICK, DRAG */
+    RosieAgentAction a = {0};
+    ASSERT_TRUE(rosie_agent_parse_action("{\"action\":\"SWITCH_TAB\",\"arg\":\"Drive\"}", &a));
+    ASSERT_EQ_INT((int)a.kind, (int)ROSIE_AG_SWITCH_TAB);
+    ASSERT_TRUE(rosie_agent_parse_action("{\"action\":\"NEW_TAB\",\"arg\":\"https://example.com\"}", &a));
+    ASSERT_EQ_INT((int)a.kind, (int)ROSIE_AG_NEW_TAB);
+    ASSERT_TRUE(rosie_agent_parse_action("{\"action\":\"CLOSE_TAB\",\"arg\":\"\"}", &a));
+    ASSERT_EQ_INT((int)a.kind, (int)ROSIE_AG_CLOSE_TAB);
+    ASSERT_TRUE(rosie_agent_parse_action("{\"action\":\"DOUBLE_CLICK\",\"id\":3}", &a));
+    ASSERT_EQ_INT((int)a.kind, (int)ROSIE_AG_DOUBLE_CLICK);
+    ASSERT_TRUE(rosie_agent_parse_action("{\"action\":\"RIGHT_CLICK\",\"arg\":\"folder icon\"}", &a));
+    ASSERT_EQ_INT((int)a.kind, (int)ROSIE_AG_RIGHT_CLICK);
+    ASSERT_TRUE(rosie_agent_parse_action("{\"action\":\"DRAG\",\"arg\":\"500,400\",\"arg2\":\"900,400\"}", &a));
+    ASSERT_EQ_INT((int)a.kind, (int)ROSIE_AG_DRAG);
+
+    /* 3) Full E2E: Auto-Visual on restricted page -> SWITCH_TAB -> Stale Perception Invalidated -> DRAG via Vision -> RIGHT_CLICK -> DONE */
+    M27Mock mock = {0};
+    rosie_strlcpy(mock.cur_url, "https://google-drive.com/", sizeof(mock.cur_url));
+    mock.restricted = true;
+    g_m27 = &mock;
+    RosieCuInputBackend ib = { .name = "m27-in", .click = m27_input_click, .drag = m27_input_drag };
+    RosieAgentHost host = {
+        .name              = "m27-host",
+        .capture_scene     = m27_capture_scene,
+        .visual_ground     = m27_visual_ground,
+        .look_screen       = m27_look,
+        .decide_next       = m27_decide,
+        .input             = &ib,
+        .bridge_available  = m27_bridge_avail,
+        .bridge_switch_tab = m27_bridge_switch_tab,
+        .bridge_click      = m27_bridge_click,
+    };
+    RosieAgent *ag = rosie_agent_new(&host, &mock);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Switch to Google Drive tab and drag volume slider", 12u));
+    for (int i = 0; i < 120 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(mock.look_calls, 1); /* auto-visual fallback ran once on restricted page! */
+    ASSERT_EQ_INT(mock.switch_tab_calls, 1);
+    ASSERT_EQ_INT(mock.seen_stale_warning_after_nav, 0); /* stale SSL warning wiped immediately! */
+    ASSERT_EQ_INT(mock.drag_calls, 1);
+    ASSERT_EQ_INT(mock.last_drag[0], 300);
+    ASSERT_EQ_INT(mock.last_drag[2], 700);
+    ASSERT_EQ_INT(mock.rclick_calls, 1);
+    rosie_agent_free(ag);
+
+    /* 4) Hard C17 Same-URL Reload-Loop Guard (stops in <= 4 steps instead of 20!) */
+    memset(&mock, 0, sizeof(mock));
+    rosie_strlcpy(mock.cur_url, "https://drive.google.com/drive/u/0/home", sizeof(mock.cur_url));
+    mock.restricted = false;
+    mock.mode_reload_loop = true;
+    ag = rosie_agent_new(&host, &mock);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Click Drive logo repeatedly", 12u));
+    for (int i = 0; i < 120 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_FAILED);
+    ASSERT_TRUE(mock.step <= 4); /* hard loop breaker aborted cleanly instead of burning 20 steps! */
+    rosie_agent_free(ag);
+    g_m27 = NULL;
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -7420,6 +7621,7 @@ int main(void) {
     run_case("m24: 4-Prim Geom Router, 3.5x Micro-Zoom & Vision Cue",   test_core_m24_geom_router_micro_zoom_and_prior_cue);
     run_case("m25: OCR Anchor, Container->Range, Corners, Atlas & Click", test_core_m25_ocr_anchor_composable_container_atlas_and_click_verify);
     run_case("m26: VRAM-Aware RAM Offload & Hybrid OCR Fast-Path Gate",  test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate);
+    run_case("m27: Browser Tabs, DRAG/RClick/DClick, Inval & LoopGuard", test_core_m27_tabs_pointer_tools_and_loop_guard);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

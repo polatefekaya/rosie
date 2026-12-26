@@ -312,10 +312,58 @@ bool rosie_cu_bridge_parse_observe_json(const char *json, RosieSceneGraph *scene
     if (json_get_bool(json, "active_editable", &act_edit)) {
         scene_io->active_editable = act_edit;
     }
+    bool restricted = false;
+    if (json_get_bool(json, "restricted", &restricted)) {
+        scene_io->page_restricted = restricted;
+    } else {
+        scene_io->page_restricted = false;
+    }
 
     int64_t vw = 0, vh = 0;
     if (json_get_int(json, "width", &vw) && vw > 0 && scene_io->width == 0) scene_io->width = (int32_t)vw;
     if (json_get_int(json, "height", &vh) && vh > 0 && scene_io->height == 0) scene_io->height = (int32_t)vh;
+
+    /* Parse optional open browser `tabs[]` array so the agent can SWITCH_TAB deterministically! */
+    scene_io->n_tabs = 0u;
+    const char *tabs_arr = json_find_key_shallow(json, "tabs");
+    if (tabs_arr && *tabs_arr == '[') {
+        const char *tp = tabs_arr + 1;
+        while (*tp && scene_io->n_tabs < ROSIE_SCENE_MAX_TABS) {
+            tp = json_skip_ws(tp);
+            if (*tp == ']' || !*tp) break;
+            if (*tp == ',') { tp++; continue; }
+            if (*tp != '{') { tp++; continue; }
+            const char *ts = tp;
+            int tdepth = 0;
+            bool tin = false;
+            while (*tp) {
+                if (*tp == '"' && (tp == ts || tp[-1] != '\\')) tin = !tin;
+                else if (!tin) {
+                    if (*tp == '{') tdepth++;
+                    else if (*tp == '}') {
+                        tdepth--;
+                        if (tdepth == 0) { tp++; break; }
+                    }
+                }
+                tp++;
+            }
+            size_t tlen = (size_t)(tp - ts);
+            if (tlen < 2u || tlen > 1024u) continue;
+            char tbuf[1026];
+            memcpy(tbuf, ts, tlen);
+            tbuf[tlen] = '\0';
+            RosieSceneTab *tb = &scene_io->tabs[scene_io->n_tabs];
+            memset(tb, 0, sizeof(*tb));
+            int64_t tid = 0;
+            if (json_get_int(tbuf, "index", &tid) && tid > 0) tb->id = (uint32_t)tid;
+            else if (json_get_int(tbuf, "id", &tid) && tid > 0) tb->id = (uint32_t)tid;
+            else tb->id = scene_io->n_tabs + 1u;
+            (void)json_get_bool(tbuf, "active", &tb->active);
+            (void)json_get_str(tbuf, "title", tb->title, sizeof(tb->title));
+            (void)json_get_str(tbuf, "url", tb->url, sizeof(tb->url));
+            if (tb->title[0] || tb->url[0]) scene_io->n_tabs++;
+        }
+    }
 
     const char *elems = json_find_key_shallow(json, "elements");
     if (!elems || *elems != '[') {
@@ -999,6 +1047,54 @@ bool rosie_cu_bridge_read_text(RosieCuBridge *b, char *out, size_t out_cap, int 
 bool rosie_cu_bridge_back(RosieCuBridge *b, int timeout_ms) {
     if (!b) return false;
     char *resp = bridge_rpc_call(b, "\"op\":\"back\"", timeout_ms);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_switch_tab(RosieCuBridge *b, const char *query, int timeout_ms) {
+    if (!b || !query || !*query) return false;
+    RosieStr body;
+    rosie_str_init(&body, strlen(query) + 64u);
+    rosie_str_append(&body, "\"op\":\"switch_tab\",\"query\":\"");
+    rosie_json_append_escaped(&body, query);
+    rosie_str_append_char(&body, '"');
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_new_tab(RosieCuBridge *b, const char *url, int timeout_ms) {
+    if (!b) return false;
+    RosieStr body;
+    rosie_str_init(&body, (url ? strlen(url) : 0u) + 64u);
+    rosie_str_append(&body, "\"op\":\"new_tab\",\"url\":\"");
+    if (url && *url) rosie_json_append_escaped(&body, url);
+    rosie_str_append_char(&body, '"');
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_close_tab(RosieCuBridge *b, const char *query, int timeout_ms) {
+    if (!b) return false;
+    RosieStr body;
+    rosie_str_init(&body, (query ? strlen(query) : 0u) + 64u);
+    rosie_str_append(&body, "\"op\":\"close_tab\",\"query\":\"");
+    if (query && *query) rosie_json_append_escaped(&body, query);
+    rosie_str_append_char(&body, '"');
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms);
+    rosie_str_clear(&body);
     if (!resp) return false;
     bool ok = false;
     (void)json_get_bool(resp, "ok", &ok);
