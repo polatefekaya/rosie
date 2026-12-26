@@ -989,17 +989,18 @@ bool rosie_tts_synthesize(RosieTts *tts,
                                             pcm_out, n_samples_out);
 }
 
-/* Split long text cleanly on sentence boundaries for low time-to-first-audio pipelining! */
-static const char *next_tts_chunk(const char *p, char *out, size_t cap, bool first_chunk) {
+/* Split long text cleanly on sentence boundaries.
+ * Fast local ONNX engines (`supertonic3`) pipeline at sentence 1 (>90 chars) for instant TTFA;
+ * external GPU engines (`chatterbox`, `qwen3-tts`) keep up to 250 chars in ONE seamless breath
+ * so multi-sentence replies never stutter across back-to-back GPU subprocesses! */
+static const char *next_tts_chunk(const char *p, char *out, size_t cap, bool first_chunk, bool fast_split) {
     while (*p && isspace((unsigned char)*p)) p++;
     if (!*p) return NULL;
-    size_t max_len = (cap > 220u) ? 220u : (cap - 1u);
+    size_t max_len = fast_split ? ((cap > 220u) ? 220u : (cap - 1u))
+                                : ((cap > 255u) ? 255u : (cap - 1u));
     size_t len = strlen(p);
     size_t cut = len;
-    /* On chunk 1 of a multi-sentence reply (>90 chars), flush at the first sentence end so
-     * audio starts speaking immediately while sentence 2 pre-synthesizes in parallel!
-     */
-    if (first_chunk && len > 90u) {
+    if (fast_split && first_chunk && len > 90u) {
         for (size_t i = 20u; i < len && i <= max_len; i++) {
             if ((p[i - 1u] == '.' || p[i - 1u] == '!' || p[i - 1u] == '?') &&
                 (p[i] == ' ' || p[i] == '\n')) {
@@ -1070,7 +1071,8 @@ static void *tts_worker_main(void *arg) {
         size_t cur_n   = 0u;
         bool   cur_ok  = false;
 
-        cursor = next_tts_chunk(cursor, chunk, sizeof(chunk), first);
+        bool fast_split = (strcmp(job.engine, "supertonic3") == 0);
+        cursor = next_tts_chunk(cursor, chunk, sizeof(chunk), first, fast_split);
         first = false;
         if (cursor && !atomic_load(&t->stop_req)) {
             cur_ok = rosie_tts_synthesize_with_engine(t, job.engine, chunk, job.lang, job.voice,
@@ -1080,7 +1082,7 @@ static void *tts_worker_main(void *arg) {
         while (cur_ok && cur_pcm && cur_n > 0u && !atomic_load(&t->stop_req)) {
             /* Pre-synthesize next sentence in parallel while current sentence plays! */
             char next_chunk[260];
-            const char *next_cursor = next_tts_chunk(cursor, next_chunk, sizeof(next_chunk), false);
+            const char *next_cursor = next_tts_chunk(cursor, next_chunk, sizeof(next_chunk), false, fast_split);
             TtsPrefetchArg pf;
             pthread_t pf_th;
             bool pf_spawned = false;

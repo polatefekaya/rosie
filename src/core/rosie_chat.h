@@ -85,6 +85,7 @@ typedef struct {
 /* Lifecycle & state transitions */
 void        rosie_chat_init(RosieChatSession *s);
 void        rosie_chat_start(RosieChatSession *s, const char *lang);
+void        rosie_chat_resume_or_start(RosieChatSession *s, const char *lang, uint32_t max_age_secs);
 void        rosie_chat_end(RosieChatSession *s);
 bool        rosie_chat_is_active(const RosieChatSession *s);
 void        rosie_chat_set_phase(RosieChatSession *s, RosieChatPhase phase);

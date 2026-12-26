@@ -620,6 +620,8 @@ static void hud_sync_network_server(HudApp *h) {
 
 static void hud_begin_handsfree_listen(HudApp *h) {
     if (!h || h->preview_mode) return;
+    /* Never open the hands-free mic while Rosie's own TTS speaker output is active (prevents echo self-replies!) */
+    if (h->tts && rosie_tts_is_speaking(h->tts)) return;
     const VoxAsrBackend *asr = vox_asr_backend();
     if (asr->get_state(&h->paths) == VOX_ASR_IDLE && !vox_is_paused(&h->paths)) {
         /* Pause wake listener cleanly before handing the mic to Voxtype + live preview. */
@@ -2447,8 +2449,13 @@ static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata) {
         return;
     }
 
+/* Suppress redundant agent DONE/notice TTS while continuous Chat owns the voice channel!
+     * Chat already receives task results in memory and flashes a 2.8s green pulse on ChatHud;
+     * firing a second TTS from the agent mid-flight cuts off Chat mid-sentence and causes echo repeats. */
+    bool chat_owns_voice = (h->agent && rosie_linux_agent_is_chatting(h->agent));
+
     if (snap->state == ROSIE_AGENT_STOPPED) {
-        rosie_tts_stop(h->tts);
+        if (!chat_owns_voice) rosie_tts_stop(h->tts);
         h->last_tts_prompt[0] = '\0';
         h->last_tts_notice[0] = '\0';
     } else if ((snap->state == ROSIE_AGENT_ASKING || snap->state == ROSIE_AGENT_CONFIRMING) &&
@@ -2465,7 +2472,7 @@ static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata) {
             rosie_tts_speak_async(h->tts, &h->cfg, spoken, "auto",
                                   h->cfg.tts_auto_listen ? on_tts_ask_done : NULL, h);
         }
-    } else if (h->cfg.tts_speak_notify) {
+    } else if (h->cfg.tts_speak_notify && !chat_owns_voice) {
         if (snap->last_notice[0] && strcmp(snap->last_notice, h->last_tts_notice) != 0 &&
             strncmp(snap->last_notice, "Steer:", 6) != 0 &&
             strncmp(snap->last_notice, "Steering:", 9) != 0) {
@@ -2473,9 +2480,7 @@ static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata) {
             rosie_tts_speak_async(h->tts, &h->cfg, snap->last_notice, "auto", NULL, NULL);
         } else if (snap->state == ROSIE_AGENT_DONE && h->last_tts_agent_state != ROSIE_AGENT_DONE &&
                    snap->status_line[0]) {
-            bool auto_l = (h->agent && rosie_linux_agent_is_chatting(h->agent));
-            rosie_tts_speak_async(h->tts, &h->cfg, snap->status_line, "auto",
-                                  auto_l ? on_tts_ask_done : NULL, h);
+            rosie_tts_speak_async(h->tts, &h->cfg, snap->status_line, "auto", NULL, NULL);
         }
     }
     if (snap->state != ROSIE_AGENT_ASKING && snap->state != ROSIE_AGENT_CONFIRMING) {

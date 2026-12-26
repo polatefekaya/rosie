@@ -4122,6 +4122,12 @@ static bool test_core_m16_5_first_class_chat_and_remote_sync(void) {
     }
     ASSERT_EQ_INT((int)s.turn_count, ROSIE_CHAT_MAX_TURNS);
     ASSERT_TRUE(s.folded_context[0] != '\0'); /* evicted turns preserved in folded digest! */
+    /* Resuming within 15 minutes must preserve conversational memory (never lobotomize!) */
+    rosie_chat_end(&s);
+    rosie_chat_resume_or_start(&s, "tr", 900u);
+    ASSERT_TRUE(rosie_chat_is_active(&s));
+    ASSERT_EQ_INT((int)s.turn_count, ROSIE_CHAT_MAX_TURNS);
+    ASSERT_TRUE(s.folded_context[0] != '\0');
 
     rosie_chat_set_task_status(&s, true, "Opening Firefox");
     rosie_chat_set_phase(&s, ROSIE_CHAT_PHASE_SPEAKING);

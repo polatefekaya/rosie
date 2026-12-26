@@ -2744,7 +2744,23 @@ static void *agent_worker_main(void *arg) {
                     a->snap.bridge_hits++;
                     pthread_mutex_unlock(&a->mu);
                     mutates_ui = true;
-                    agent_sleep(a, 350u);
+                    /* Wait up to 2.0s (in 250ms polls) for browser navigation URL to actually change
+                     * so slow sites like Instagram/Reddit never fail post-verification & open 3 tabs! */
+                    char prev_url[256];
+                    rosie_strlcpy(prev_url, scene ? scene->url : "", sizeof(prev_url));
+                    for (int wi = 0; wi < 8 && !atomic_load(&a->stop_req); wi++) {
+                        agent_sleep(a, 250u);
+                        if (a->host.capture_scene && prev_url[0]) {
+                            RosieSceneGraph *chk = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
+                            if (chk) {
+                                uint32_t ct = 0u;
+                                bool got_c = a->host.capture_scene(a->host_ctx, chk, &ct);
+                                bool changed = got_c && chk->url[0] && strcmp(chk->url, prev_url) != 0;
+                                free(chk);
+                                if (changed) break;
+                            }
+                        }
+                    }
                 } else {
                     ok = a->host.open_url && a->host.open_url(a->host_ctx, act.arg1);
                     if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 2200u); }
@@ -3387,6 +3403,18 @@ static void *agent_worker_main(void *arg) {
                          cyc_reason);
                 outcome = "cycle-break";
             }
+        }
+
+        if (mutates_ui && !step_ok && a->unchanged_streak >= 4u) {
+            /* Hard circuit-breaker: never bash the exact same dead button 12 times like a zombie! */
+            rosie_strlcpy(a->snap.status_line,
+                          "Stopped: repeated actions had no visible effect.",
+                          sizeof(a->snap.status_line));
+            a->snap.state = ROSIE_AGENT_FAILED;
+            a->snap.phase = ROSIE_APHASE_DONE;
+            agent_emit_snapshot_locked(a);
+            pthread_mutex_unlock(&a->mu);
+            break;
         }
 
         /* Bank-4 Causal Episode + O(1) Dead-End Table */

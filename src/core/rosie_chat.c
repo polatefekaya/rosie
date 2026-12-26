@@ -21,6 +21,7 @@ static const char *const k_chat_sys_prompt =
     "- If the user asks you to ACT on the computer (open an app/site, switch workspace, click/type/search something, run a terminal command) while chatting:\n"
     "    * Put a natural brief confirmation in \"say\" (e.g. \"Sure, opening that now.\").\n"
     "    * Put the goal in plain natural English inside \"task\" (e.g. \"Switch to workspace 2 and open https://x.com\"). NEVER invent snake_case or colon commands like read_screen_area:right_panel or look_cursor:true.\n"
+    "    * Be honest about capabilities: the desktop agent can click, type, navigate URLs, scroll, and run commands, but CANNOT freehand-draw shapes with a mouse brush on art canvases. Say so politely instead of launching a doomed task.\n"
     "    * NEVER set both \"look_cursor\":true and a non-empty \"task\" in the same reply.\n"
     "- If a background task is ALREADY running and the user wants to adjust, redirect, or control its plan naturally:\n"
     "    * Set \"queue_op\" to \"add\" (append extra phase, put new phase goal in \"steer\"), \"replan\" (change remaining plan, put new target in \"steer\"), \"skip\", \"retry\", \"pause\", \"resume\", \"approve\", \"stop\", or \"resume_queue\"; OR leave \"queue_op\":\"\" and put a small hint in \"steer\".\n"
@@ -54,6 +55,25 @@ void rosie_chat_start(RosieChatSession *s, const char *lang) {
     s->seq              = next_seq;
     s->last_activity_us = rosie_time_monotonic_us();
     rosie_strlcpy(s->last_lang, (lang && *lang) ? lang : "en", sizeof(s->last_lang));
+}
+
+void rosie_chat_resume_or_start(RosieChatSession *s, const char *lang, uint32_t max_age_secs) {
+    if (!s) return;
+    int64_t now = rosie_time_monotonic_us();
+    bool has_recent = (s->last_activity_us > 0 && now >= s->last_activity_us &&
+                       (s->turn_count > 0u || s->folded_context[0] != '\0') &&
+                       (now - s->last_activity_us) < (int64_t)max_age_secs * 1000000LL);
+    if (!has_recent) {
+        rosie_chat_start(s, lang);
+        return;
+    }
+    s->active           = true;
+    s->phase            = ROSIE_CHAT_PHASE_LISTENING;
+    s->task_running     = false;
+    s->active_task[0]   = '\0';
+    s->seq++;
+    s->last_activity_us = now;
+    if (lang && *lang) rosie_strlcpy(s->last_lang, lang, sizeof(s->last_lang));
 }
 
 void rosie_chat_end(RosieChatSession *s) {
@@ -224,9 +244,10 @@ void rosie_chat_build_prompt(
         rosie_str_append_fmt(&buf, "EARLIER_CONTEXT: %s\n", s->folded_context);
     }
 
-    /* Strict token-budgeted history window: keep newest turns within <= 1600 chars so TTFT stays tiny! */
+    /* Token-budgeted history window: keep newest turns within <= 3200 chars so Rosie retains
+     * multi-minute conversational memory & recent task outcomes without blowing prefill latency! */
     if (s && s->turn_count > 0u) {
-        const size_t kHistBudget = 1600u;
+        const size_t kHistBudget = 3200u;
         size_t used = 0u;
         uint32_t first_idx = s->turn_count;
         for (uint32_t rev = s->turn_count; rev > 0u; rev--) {

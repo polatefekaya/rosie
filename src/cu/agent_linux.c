@@ -2369,7 +2369,8 @@ void rosie_linux_agent_set_chat_cb(RosieLinuxAgent *la, RosieLinuxChatUiCb cb, v
 void rosie_linux_agent_chat_start(RosieLinuxAgent *la, const char *lang) {
     if (!la) return;
     pthread_mutex_lock(&la->chat_mu);
-    rosie_chat_start(&la->chat, lang);
+    /* Preserve recent conversation memory across wakes / brief pauses (15 min rolling window)! */
+    rosie_chat_resume_or_start(&la->chat, lang, 900u);
     emit_chat_snapshot_locked(la);
     pthread_mutex_unlock(&la->chat_mu);
     if (la->paths.chat_state) vox_write_atomic(la->paths.chat_state, "active");
@@ -2469,7 +2470,9 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     char cur_lang[16] = "en";
     pthread_mutex_lock(&la->chat_mu);
     if (!rosie_chat_is_active(&la->chat)) {
-        rosie_chat_start(&la->chat, la->cfg.primary_language ? la->cfg.primary_language : "en");
+        rosie_chat_resume_or_start(&la->chat,
+                                   la->cfg.primary_language ? la->cfg.primary_language : "en",
+                                   900u);
         if (la->paths.chat_state) vox_write_atomic(la->paths.chat_state, "active");
     }
     rosie_strlcpy(cur_lang, la->chat.last_lang[0] ? la->chat.last_lang : "en", sizeof(cur_lang));
@@ -2565,35 +2568,42 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     pthread_mutex_unlock(&la->chat_mu);
 
     /* Seamless background task handoff / fluent natural queue orchestration while chatting! */
+    bool qop_handled = false;
     if (reply_out->queue_op[0]) {
         const char *qop = reply_out->queue_op;
         if (rosie_str_ieq(qop, "add") && reply_out->steer[0]) {
-            (void)rosie_linux_agent_add_subtask(la, NULL, reply_out->steer);
+            qop_handled = rosie_linux_agent_add_subtask(la, NULL, reply_out->steer);
         } else if (rosie_str_ieq(qop, "replan") && reply_out->steer[0]) {
             char rp_note[300];
             snprintf(rp_note, sizeof(rp_note), "Change the remaining plan to: %.240s", reply_out->steer);
-            (void)rosie_linux_agent_steer(la, rp_note);
+            qop_handled = rosie_linux_agent_steer(la, rp_note);
         } else if (rosie_str_ieq(qop, "skip")) {
-            (void)rosie_linux_agent_skip_phase(la);
+            qop_handled = rosie_linux_agent_skip_phase(la);
         } else if (rosie_str_ieq(qop, "retry")) {
-            (void)rosie_linux_agent_retry_phase(la);
+            qop_handled = rosie_linux_agent_retry_phase(la);
         } else if (rosie_str_ieq(qop, "pause")) {
             rosie_linux_agent_pause(la);
+            qop_handled = true;
         } else if (rosie_str_ieq(qop, "resume")) {
             rosie_linux_agent_resume(la);
+            qop_handled = true;
         } else if (rosie_str_ieq(qop, "approve")) {
-            (void)rosie_linux_agent_approve(la);
+            qop_handled = rosie_linux_agent_approve(la);
         } else if (rosie_str_ieq(qop, "stop")) {
             rosie_linux_agent_stop(la);
+            qop_handled = true;
         } else if (rosie_str_ieq(qop, "resume_queue")) {
-            (void)rosie_linux_agent_resume_queue(la);
+            qop_handled = rosie_linux_agent_resume_queue(la);
         } else if (reply_out->steer[0]) {
-            (void)rosie_linux_agent_steer(la, reply_out->steer);
+            qop_handled = rosie_linux_agent_steer(la, reply_out->steer);
         }
-    } else if (reply_out->steer[0]) {
-        (void)rosie_linux_agent_steer(la, reply_out->steer);
-    } else if (reply_out->task[0]) {
-        (void)rosie_linux_agent_start(la, reply_out->task);
+    }
+    if (!qop_handled) {
+        if (reply_out->steer[0] && rosie_linux_agent_steer(la, reply_out->steer)) {
+            qop_handled = true;
+        } else if (reply_out->task[0]) {
+            (void)rosie_linux_agent_start(la, reply_out->task);
+        }
     }
 
     pthread_mutex_unlock(&la->chat_turn_mu);
