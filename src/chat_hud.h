@@ -49,6 +49,9 @@ void rosie_chat_hud_pulse_task_handoff(RosieChatHud *hud);
 /* Open/toggle the sleek frosted pill text input bar for typing inside chat mode. */
 void rosie_chat_hud_toggle_input(RosieChatHud *hud);
 
+/* Unconditionally dismiss the Chat HUD immediately (used by Esc / `rosie cancel` / `chat-end`). */
+void rosie_chat_hud_force_hide(RosieChatHud *hud);
+
 bool rosie_chat_hud_is_visible(const RosieChatHud *hud);
 
 #endif /* ROSIE_CHAT_HUD_H */

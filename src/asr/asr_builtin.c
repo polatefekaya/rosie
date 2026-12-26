@@ -188,7 +188,7 @@ static void on_builtin_pcm(const float *samples, size_t count, void *userdata) {
         atomic_store(&d->level_hi_bits, hi_b);
         atomic_store(&d->level_db_bits, db_b);
         if (!atomic_exchange(&d->level_pending, true)) {
-            g_idle_add(deliver_audio_level_main, d);
+            g_idle_add_full(G_PRIORITY_DEFAULT, deliver_audio_level_main, d, NULL);
         }
     }
 
@@ -225,10 +225,10 @@ static void on_builtin_pcm(const float *samples, size_t count, void *userdata) {
     g_mutex_unlock(&d->lock);
 
     if (trigger_chunk) {
-        g_idle_add(on_chunk_trigger_main, d);
+        g_idle_add_full(G_PRIORITY_DEFAULT, on_chunk_trigger_main, d, NULL);
     }
     if (hit_limit) {
-        g_idle_add(on_max_duration_reached_main, d);
+        g_idle_add_full(G_PRIORITY_DEFAULT, on_max_duration_reached_main, d, NULL);
     }
 }
 

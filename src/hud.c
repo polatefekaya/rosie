@@ -425,7 +425,7 @@ static void hud_rem_on_chat_snap(const VwpChatSnapMsg *vs, void *userdata) {
     rosie_strlcpy(d->snap.last_user, vs->last_user, sizeof(d->snap.last_user));
     rosie_strlcpy(d->snap.last_rosie, vs->last_rosie, sizeof(d->snap.last_rosie));
     rosie_strlcpy(d->snap.active_task, vs->active_task, sizeof(d->snap.active_task));
-    g_idle_add(on_rem_chat_snap_main, d);
+    g_idle_add_full(G_PRIORITY_DEFAULT, on_rem_chat_snap_main, d, NULL);
 }
 
 static bool hud_remote_tts_fn(
@@ -700,7 +700,7 @@ static void on_wake_triggered(float score, void *userdata) {
     WakeTriggerMsg *msg = g_new0(WakeTriggerMsg, 1);
     msg->h        = h;
     msg->barge_in = barge_in;
-    g_idle_add(on_wake_trigger_main, msg);
+    g_idle_add_full(G_PRIORITY_DEFAULT, on_wake_trigger_main, msg, NULL);
 }
 
 static void hud_sync_wake_listener(HudApp *h) {
@@ -1384,7 +1384,7 @@ static void on_chat_stream_tts(const char *sentence, void *userdata) {
     } else {
         rosie_strlcpy(m->sentence, sentence, sizeof(m->sentence));
     }
-    g_idle_add(on_chat_stream_tts_main, m);
+    g_idle_add_full(G_PRIORITY_DEFAULT, on_chat_stream_tts_main, m, NULL);
 }
 
 static gboolean on_chat_worker_done_main(gpointer data) {
@@ -1436,7 +1436,7 @@ static gpointer chat_worker_thread(gpointer data) {
             t->ok = rosie_linux_agent_chat_turn(t->h->agent, t->input, &t->reply);
         }
     }
-    g_idle_add(on_chat_worker_done_main, t);
+    g_idle_add_full(G_PRIORITY_DEFAULT, on_chat_worker_done_main, t, NULL);
     return NULL;
 }
 
@@ -1632,7 +1632,14 @@ static void on_runtime_dir_changed(
                 if (h->chat_hud) rosie_chat_hud_toggle_input(h->chat_hud);
             } else if (g_ascii_strcasecmp(cmd, "chat-end") == 0) {
                 rosie_linux_agent_chat_end(h->agent);
+                if (h->chat_hud) rosie_chat_hud_force_hide(h->chat_hud);
                 if (h->tts) rosie_tts_stop(h->tts);
+                if (h->asr_state == VOX_ASR_RECORDING || h->mode == VOX_MODE_RECORDING) {
+                    h->auto_stop_active = false;
+                    h->auto_stop_fired  = true;
+                    g_unlink(h->paths.wake_session);
+                    vox_asr_backend()->cancel_recording();
+                }
             } else if (g_ascii_strcasecmp(cmd, "look-cursor") == 0) {
                 hud_spawn_chat_or_look(h, true, arg ? arg : "");
             } else if (g_ascii_strcasecmp(cmd, "approve") == 0) {
@@ -1645,10 +1652,15 @@ static void on_runtime_dir_changed(
                 rosie_linux_agent_resume(h->agent);
             } else if (g_ascii_strcasecmp(cmd, "stop") == 0 || g_ascii_strcasecmp(cmd, "cancel") == 0) {
                 rosie_linux_agent_stop(h->agent);
-                if (rosie_linux_agent_is_chatting(h->agent)) {
-                    rosie_linux_agent_chat_end(h->agent);
-                }
+                rosie_linux_agent_chat_end(h->agent);
+                if (h->chat_hud) rosie_chat_hud_force_hide(h->chat_hud);
                 if (h->tts) rosie_tts_stop(h->tts);
+                if (h->asr_state == VOX_ASR_RECORDING || h->mode == VOX_MODE_RECORDING) {
+                    h->auto_stop_active = false;
+                    h->auto_stop_fired  = true;
+                    g_unlink(h->paths.wake_session);
+                    vox_asr_backend()->cancel_recording();
+                }
                 vox_compositor_reset_submap();
             }
         }
@@ -2549,7 +2561,7 @@ static gboolean on_tts_auto_listen_main(gpointer userdata) {
 
 static void on_tts_ask_done(bool completed, void *userdata) {
     if (completed && userdata) {
-        g_idle_add(on_tts_auto_listen_main, userdata);
+        g_idle_add_full(G_PRIORITY_DEFAULT, on_tts_auto_listen_main, userdata, NULL);
     }
 }
 
@@ -2664,7 +2676,7 @@ static gpointer call_probe_thread(gpointer data) {
     if (lb && lb->detect_active_call) {
         m->found = lb->detect_active_call(m->app, sizeof(m->app));
     }
-    g_idle_add(on_call_probe_done, m);
+    g_idle_add_full(G_PRIORITY_DEFAULT, on_call_probe_done, m, NULL);
     return NULL;
 }
 

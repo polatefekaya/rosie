@@ -1144,7 +1144,7 @@ static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char 
         }
         if (got_brain && bbuf[0]) {
             resp = rosie_strdup(bbuf);
-            g_idle_add(schedule_brain_idle_main, la);
+            g_idle_add_full(G_PRIORITY_DEFAULT, schedule_brain_idle_main, la, NULL);
         }
     }
 #ifdef ROSIE_HAS_MTMD
@@ -1919,7 +1919,7 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
                                                0.0f, 260, false, bbuf, sizeof(bbuf))) {
             resp = rosie_strdup(bbuf);
             tot_ms = (double)(rosie_time_monotonic_us() - bt0) / 1000.0;
-            g_idle_add(schedule_brain_idle_main, la);
+            g_idle_add_full(G_PRIORITY_DEFAULT, schedule_brain_idle_main, la, NULL);
         }
     }
     if (!resp) {
@@ -2197,10 +2197,11 @@ static gboolean dispatch_chat_snap_main(gpointer data) {
 
 static void emit_chat_snapshot_locked(RosieLinuxAgent *la) {
     if (!la || !la->chat_cb) return;
-    /* Coalesce rapid token-stream snapshots into a single pending GTK idle callback so fast
-     * 100 tok/s GPU bursts never flood or stall the 144 Hz UI main loop! */
+    /* Coalesce rapid token-stream snapshots into a single pending GTK callback at
+     * G_PRIORITY_DEFAULT (0 — strictly ABOVE GTK4's 144 Hz frame clock at priority 120!)
+     * so high-refresh redraws NEVER starve streaming updates or close/Esc events! */
     if (la->chat_snap_idle_id == 0u) {
-        la->chat_snap_idle_id = g_idle_add(dispatch_chat_snap_main, la);
+        la->chat_snap_idle_id = g_idle_add_full(G_PRIORITY_DEFAULT, dispatch_chat_snap_main, la, NULL);
     }
 }
 
@@ -2288,9 +2289,9 @@ static void lx_on_snapshot(void *ctx, const RosieAgentSnapshot *snap) {
     if (la->specialist) {
         if (snap->state == ROSIE_AGENT_DONE || snap->state == ROSIE_AGENT_STOPPED ||
             snap->state == ROSIE_AGENT_FAILED || snap->state == ROSIE_AGENT_IDLE) {
-            g_idle_add(schedule_specialist_idle_main, la);
+            g_idle_add_full(G_PRIORITY_DEFAULT, schedule_specialist_idle_main, la, NULL);
         } else if (snap->state == ROSIE_AGENT_RUNNING) {
-            g_idle_add(cancel_specialist_idle_main, la);
+            g_idle_add_full(G_PRIORITY_DEFAULT, cancel_specialist_idle_main, la, NULL);
         }
     }
 
@@ -2347,7 +2348,7 @@ static void lx_on_snapshot(void *ctx, const RosieAgentSnapshot *snap) {
         UiDispatchMsg *m = g_new0(UiDispatchMsg, 1);
         m->la = la;
         m->snap = *snap;
-        g_idle_add(dispatch_ui_snap_main, m);
+        g_idle_add_full(G_PRIORITY_DEFAULT, dispatch_ui_snap_main, m, NULL);
     }
 }
 

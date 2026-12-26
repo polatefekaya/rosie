@@ -603,7 +603,7 @@ static void *meeting_worker_main(void *arg) {
             g_mutex_unlock(&eng->lock);
 
             play_sfx(&cfg_copy, ROSIE_SFX_SENT);
-            if (disp) g_idle_add(finish_dispatch_main, disp);
+            if (disp) g_idle_add_full(G_PRIORITY_DEFAULT, finish_dispatch_main, disp, NULL);
             free(title);
             free(summary);
             free(actions);
@@ -1272,7 +1272,7 @@ static gpointer async_file_transcribe_thread(gpointer data) {
     g_mutex_unlock(&eng->lock);
 
     play_sfx(&cfg_local, rc == 0 ? ROSIE_SFX_SENT : ROSIE_SFX_CANCEL);
-    if (disp) g_idle_add(finish_dispatch_main, disp);
+    if (disp) g_idle_add_full(G_PRIORITY_DEFAULT, finish_dispatch_main, disp, NULL);
 
     rosie_config_clear(&cfg_local);
     free(fj->file_path);
