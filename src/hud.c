@@ -1417,6 +1417,9 @@ static gboolean on_chat_worker_done_main(gpointer data) {
                        h->agent && rosie_linux_agent_is_chatting(h->agent)) {
                 rosie_linux_agent_chat_set_phase(h->agent, ROSIE_CHAT_PHASE_LISTENING);
             }
+        } else if (h->tts) {
+            /* Always close any early streaming TTS turn cleanly if reply failed/aborted */
+            rosie_tts_finish_stream(h->tts, NULL, NULL);
         }
     }
     free(t);

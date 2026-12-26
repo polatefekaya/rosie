@@ -17,6 +17,8 @@
 extern "C" {
 #endif
 
+typedef struct RosieSoundStream RosieSoundStream;
+
 typedef struct {
     const char *name;
     /* Asynchronously play mono float32 PCM (`samples` in [-1..1]) at `sample_rate` Hz.
@@ -26,6 +28,11 @@ typedef struct {
      * timing & <20 ms barge-in cancellation when `*cancel` turns true). Optional (NULL-safe). */
     bool (*play_pcm_blocking)(const float *samples, size_t n_samples, int sample_rate,
                               const atomic_bool *cancel);
+    /* Optional gapless continuous PCM stream for zero-gap multi-sentence TTS playback.
+     * When NULL, `RosieTts` automatically falls back to `play_pcm_blocking`. */
+    RosieSoundStream *(*stream_open)(int sample_rate, const atomic_bool *cancel);
+    bool              (*stream_write)(RosieSoundStream *st, const float *samples, size_t n_samples);
+    bool              (*stream_close)(RosieSoundStream *st, bool drain);
 } RosieSoundBackend;
 
 /* Provided by whichever sound backend is linked in for the target platform. */

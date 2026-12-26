@@ -8893,6 +8893,29 @@ static bool test_core_m44_sentence_streaming_tts_and_queue_lifecycle(void) {
     rosie_tts_finish_stream(tts, NULL, NULL);
     rosie_tts_free(tts);
     rosie_config_clear(&cfg);
+
+    /* 4) Natural 210-char single sentence stays intact (NEVER chopped mid-sentence!), while
+     *    an ultra-long >260-char run-on prefers a comma clause boundary over a raw space. */
+    const char *long_single =
+        "Microphones work by converting sound waves into electrical signals using a diaphragm "
+        "that vibrates when hit by sound, which then moves a coil within a magnetic field "
+        "to generate an audio waveform cleanly.";
+    char cbuf[260] = "";
+    const char *rem = rosie_tts_next_chunk(long_single, cbuf, sizeof(cbuf), true, true);
+    ASSERT_TRUE(rem && *rem == '\0');
+    ASSERT_STR_EQ(cbuf, long_single);
+
+    const char *runon =
+        "Early studio microphones from the seventies used vacuum tubes and simple analog circuits "
+        "that introduced noticeable thermal noise floor and limited high-frequency response, "
+        "whereas modern solid-state condenser capsules with precision digital converters capture "
+        "every subtle vocal detail effortlessly without distortion.";
+    char r1[260] = "", r2[260] = "";
+    rem = rosie_tts_next_chunk(runon, r1, sizeof(r1), true, true);
+    ASSERT_TRUE(rem && *rem != '\0');
+    ASSERT_TRUE(r1[strlen(r1) - 1u] == ',' || r1[strlen(r1) - 2u] == ',');
+    rem = rosie_tts_next_chunk(rem, r2, sizeof(r2), false, true);
+    ASSERT_TRUE(rem && *rem == '\0' && strstr(r2, "distortion.") != NULL);
     return true;
 }
 

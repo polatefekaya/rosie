@@ -198,10 +198,244 @@ static bool pw_sound_play_pcm_blocking(const float *samples, size_t n_samples, i
     return pw_run_job_sync(&job);
 }
 
+/* ---------- Gapless Continuous PipeWire Speech Stream (Zero Inter-Sentence Gaps!) ---------- */
+
+struct RosieSoundStream {
+    struct pw_thread_loop *loop;
+    struct pw_stream      *stream;
+    pthread_mutex_t        mu;
+    pthread_cond_t         cv;
+    float                 *ring;
+    size_t                 cap;
+    size_t                 head;
+    size_t                 len;
+    int                    sample_rate;
+    const atomic_bool     *cancel;
+    bool                   eof;
+    int                    tail_empty;
+    atomic_bool            done;
+};
+
+static void on_speech_stream_process(void *userdata) {
+    RosieSoundStream *st = (RosieSoundStream *)userdata;
+    struct pw_buffer *b = pw_stream_dequeue_buffer(st->stream);
+    if (!b) return;
+
+    struct spa_buffer *buf = b->buffer;
+    if (buf && buf->n_datas > 0 && buf->datas[0].data != NULL) {
+        float *dst = (float *)buf->datas[0].data;
+        uint32_t max_frames = buf->datas[0].maxsize / (uint32_t)sizeof(float);
+        if (max_frames > 1024) max_frames = 1024;
+        if (max_frames == 0)   max_frames = 256;
+
+        bool cancelled = (st->cancel && atomic_load(st->cancel));
+        size_t take = 0u;
+
+        pthread_mutex_lock(&st->mu);
+        if (!cancelled && st->len > 0u) {
+            take = (st->len < (size_t)max_frames) ? st->len : (size_t)max_frames;
+            size_t first = st->cap - st->head;
+            if (first > take) first = take;
+            memcpy(dst, st->ring + st->head, first * sizeof(float));
+            if (take > first) {
+                memcpy(dst + first, st->ring, (take - first) * sizeof(float));
+            }
+            st->head = (st->head + take) % st->cap;
+            st->len -= take;
+            st->tail_empty = 0;
+        }
+        if (take < (size_t)max_frames) {
+            memset(dst + take, 0, ((size_t)max_frames - take) * sizeof(float));
+            if (cancelled) {
+                atomic_store(&st->done, true);
+                pthread_cond_signal(&st->cv);
+            } else if (st->eof) {
+                st->tail_empty++;
+                if (st->tail_empty >= 5) {
+                    atomic_store(&st->done, true);
+                    pthread_cond_signal(&st->cv);
+                }
+            }
+        }
+        pthread_mutex_unlock(&st->mu);
+
+        buf->datas[0].chunk->offset = 0;
+        buf->datas[0].chunk->stride = (int32_t)sizeof(float);
+        buf->datas[0].chunk->size   = max_frames * (uint32_t)sizeof(float);
+    }
+    pw_stream_queue_buffer(st->stream, b);
+}
+
+static const struct pw_stream_events kSpeechStreamEvents = {
+    PW_VERSION_STREAM_EVENTS,
+    .process = on_speech_stream_process,
+};
+
+static RosieSoundStream *pw_speech_stream_open(int sample_rate, const atomic_bool *cancel) {
+    if (sample_rate < 8000) return NULL;
+    pthread_mutex_lock(&g_pw_init_mu);
+    if (!g_pw_sfx_init) {
+        pw_init(NULL, NULL);
+        g_pw_sfx_init = true;
+    }
+    pthread_mutex_unlock(&g_pw_init_mu);
+
+    RosieSoundStream *st = (RosieSoundStream *)calloc(1u, sizeof(*st));
+    if (!st) return NULL;
+    st->sample_rate = sample_rate;
+    st->cancel      = cancel;
+    st->cap         = (size_t)sample_rate * 4u; /* initial 4s ring, grows automatically if needed */
+    st->ring        = (float *)malloc(st->cap * sizeof(float));
+    if (!st->ring) {
+        free(st);
+        return NULL;
+    }
+    pthread_mutex_init(&st->mu, NULL);
+    pthread_cond_init(&st->cv, NULL);
+    atomic_init(&st->done, false);
+
+    st->loop = pw_thread_loop_new("rosie-voice-tts", NULL);
+    if (!st->loop) {
+        free(st->ring);
+        pthread_cond_destroy(&st->cv);
+        pthread_mutex_destroy(&st->mu);
+        free(st);
+        return NULL;
+    }
+
+    struct pw_properties *props = pw_properties_new(
+        PW_KEY_MEDIA_TYPE,     "Audio",
+        PW_KEY_MEDIA_CATEGORY, "Playback",
+        PW_KEY_MEDIA_ROLE,     "Assistant",
+        PW_KEY_APP_NAME,       "rosie",
+        PW_KEY_NODE_NAME,      "rosie-voice-tts",
+        NULL
+    );
+    st->stream = pw_stream_new_simple(
+        pw_thread_loop_get_loop(st->loop),
+        "rosie-voice-tts",
+        props,
+        &kSpeechStreamEvents,
+        st
+    );
+    if (!st->stream) {
+        pw_thread_loop_destroy(st->loop);
+        free(st->ring);
+        pthread_cond_destroy(&st->cv);
+        pthread_mutex_destroy(&st->mu);
+        free(st);
+        return NULL;
+    }
+
+    uint8_t pod_buf[1024];
+    struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+    struct spa_audio_info_raw info = {
+        .format   = SPA_AUDIO_FORMAT_F32,
+        .channels = 1,
+        .rate     = (uint32_t)sample_rate,
+    };
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+    const struct spa_pod *params[1] = {
+        spa_format_audio_raw_build(&pb, SPA_PARAM_EnumFormat, &info),
+    };
+#pragma GCC diagnostic pop
+
+    enum pw_stream_flags flags =
+        PW_STREAM_FLAG_AUTOCONNECT |
+        PW_STREAM_FLAG_MAP_BUFFERS |
+        PW_STREAM_FLAG_RT_PROCESS;
+
+    if (pw_stream_connect(st->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) != 0 ||
+        pw_thread_loop_start(st->loop) != 0) {
+        pw_stream_destroy(st->stream);
+        pw_thread_loop_destroy(st->loop);
+        free(st->ring);
+        pthread_cond_destroy(&st->cv);
+        pthread_mutex_destroy(&st->mu);
+        free(st);
+        return NULL;
+    }
+    return st;
+}
+
+static bool pw_speech_stream_write(RosieSoundStream *st, const float *samples, size_t n_samples) {
+    if (!st || !samples || n_samples == 0u) return false;
+    if (st->cancel && atomic_load(st->cancel)) return false;
+
+    pthread_mutex_lock(&st->mu);
+    if (st->len + n_samples > st->cap) {
+        size_t new_cap = st->cap ? st->cap : 65536u;
+        while (new_cap < st->len + n_samples) new_cap *= 2u;
+        float *nr = (float *)malloc(new_cap * sizeof(float));
+        if (!nr) {
+            pthread_mutex_unlock(&st->mu);
+            return false;
+        }
+        if (st->len > 0u) {
+            size_t first = st->cap - st->head;
+            if (first > st->len) first = st->len;
+            memcpy(nr, st->ring + st->head, first * sizeof(float));
+            if (st->len > first) {
+                memcpy(nr + first, st->ring, (st->len - first) * sizeof(float));
+            }
+        }
+        free(st->ring);
+        st->ring = nr;
+        st->cap  = new_cap;
+        st->head = 0u;
+    }
+
+    size_t tail = (st->head + st->len) % st->cap;
+    size_t first = st->cap - tail;
+    if (first > n_samples) first = n_samples;
+    memcpy(st->ring + tail, samples, first * sizeof(float));
+    if (n_samples > first) {
+        memcpy(st->ring, samples + first, (n_samples - first) * sizeof(float));
+    }
+    st->len += n_samples;
+    pthread_mutex_unlock(&st->mu);
+    return true;
+}
+
+static bool pw_speech_stream_close(RosieSoundStream *st, bool drain) {
+    if (!st) return false;
+    pthread_mutex_lock(&st->mu);
+    st->eof = true;
+    if (!drain) atomic_store(&st->done, true);
+    int waited_ms = 0;
+    while (drain && !atomic_load(&st->done) && waited_ms < 90000) {
+        if (st->cancel && atomic_load(st->cancel)) break;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 50000000L; /* 50 ms polling slice for snappy <20ms cancel wakeup */
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&st->cv, &st->mu, &ts);
+        waited_ms += 50;
+    }
+    pthread_mutex_unlock(&st->mu);
+
+    bool ok = !(st->cancel && atomic_load(st->cancel));
+    pw_thread_loop_stop(st->loop);
+    pw_stream_destroy(st->stream);
+    pw_thread_loop_destroy(st->loop);
+    free(st->ring);
+    pthread_cond_destroy(&st->cv);
+    pthread_mutex_destroy(&st->mu);
+    free(st);
+    return ok;
+}
+
 static const RosieSoundBackend kPwSoundBackend = {
     .name              = "pipewire",
     .play_pcm          = pw_sound_play_pcm,
     .play_pcm_blocking = pw_sound_play_pcm_blocking,
+    .stream_open       = pw_speech_stream_open,
+    .stream_write      = pw_speech_stream_write,
+    .stream_close      = pw_speech_stream_close,
 };
 
 const RosieSoundBackend *rosie_sound_backend(void) {

@@ -102,6 +102,7 @@ struct RosieLinuxAgent {
     pthread_mutex_t             chat_turn_mu;
     RosieLinuxChatUiCb          chat_cb;
     void                       *chat_cb_ud;
+    guint                       chat_snap_idle_id;
     RosieLinuxChatStreamTtsCb   chat_stream_tts_cb;
     void                       *chat_stream_tts_ud;
     RosieRemoteClient          *remote_cli;
@@ -2178,26 +2179,29 @@ static void write_agent_runtime_files(RosieLinuxAgent *la, const RosieAgentSnaps
     rosie_str_clear(&js);
 }
 
-typedef struct {
-    RosieLinuxAgent   *la;
-    RosieChatSnapshot  snap;
-} ChatUiDispatchMsg;
-
 static gboolean dispatch_chat_snap_main(gpointer data) {
-    ChatUiDispatchMsg *m = (ChatUiDispatchMsg *)data;
-    if (m && m->la && m->la->chat_cb) {
-        m->la->chat_cb(&m->snap, m->la->chat_cb_ud);
-    }
-    g_free(m);
+    RosieLinuxAgent *la = (RosieLinuxAgent *)data;
+    if (!la) return G_SOURCE_REMOVE;
+    RosieChatSnapshot  snap;
+    RosieLinuxChatUiCb cb = NULL;
+    void              *ud = NULL;
+    pthread_mutex_lock(&la->chat_mu);
+    la->chat_snap_idle_id = 0u;
+    cb = la->chat_cb;
+    ud = la->chat_cb_ud;
+    if (cb) rosie_chat_get_snapshot(&la->chat, &snap);
+    pthread_mutex_unlock(&la->chat_mu);
+    if (cb) cb(&snap, ud);
     return G_SOURCE_REMOVE;
 }
 
 static void emit_chat_snapshot_locked(RosieLinuxAgent *la) {
     if (!la || !la->chat_cb) return;
-    ChatUiDispatchMsg *m = g_new0(ChatUiDispatchMsg, 1);
-    m->la = la;
-    rosie_chat_get_snapshot(&la->chat, &m->snap);
-    g_idle_add(dispatch_chat_snap_main, m);
+    /* Coalesce rapid token-stream snapshots into a single pending GTK idle callback so fast
+     * 100 tok/s GPU bursts never flood or stall the 144 Hz UI main loop! */
+    if (la->chat_snap_idle_id == 0u) {
+        la->chat_snap_idle_id = g_idle_add(dispatch_chat_snap_main, la);
+    }
 }
 
 static gboolean brain_idle_unload_cb(gpointer data) {
@@ -2228,6 +2232,13 @@ static gboolean schedule_brain_idle_main(gpointer data) {
         g_source_remove(la->brain_idle_timer);
         la->brain_idle_timer = 0u;
     }
+    pthread_mutex_lock(&la->chat_mu);
+    if (la->chat_snap_idle_id) {
+        g_source_remove(la->chat_snap_idle_id);
+        la->chat_snap_idle_id = 0u;
+    }
+    la->chat_cb = NULL;
+    pthread_mutex_unlock(&la->chat_mu);
     pthread_mutex_lock(&la->cfg_mu);
     guint secs = (la->cfg.agent_brain_idle_secs >= 15) ? (guint)la->cfg.agent_brain_idle_secs : 120u;
     pthread_mutex_unlock(&la->cfg_mu);
@@ -2549,6 +2560,13 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
         g_source_remove(la->brain_idle_timer);
         la->brain_idle_timer = 0u;
     }
+    pthread_mutex_lock(&la->chat_mu);
+    if (la->chat_snap_idle_id) {
+        g_source_remove(la->chat_snap_idle_id);
+        la->chat_snap_idle_id = 0u;
+    }
+    la->chat_cb = NULL;
+    pthread_mutex_unlock(&la->chat_mu);
     if (la->brain) {
         rosie_vision_specialist_free(la->brain);
         la->brain = NULL;

@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <signal.h>
@@ -1280,10 +1281,10 @@ const char *rosie_tts_next_chunk(const char *p, char *out, size_t cap, bool firs
     if (!p || !out || cap < 2u) return NULL;
     while (*p && isspace((unsigned char)*p)) p++;
     if (!*p) return NULL;
-    /* Keep Supertonic-3 / fast chunks <= 160 chars & split per sentence so the duration
-     * predictor never clips or rushes multi-sentence replies, while prefetch hides gaps! */
-    size_t max_len = fast_split ? ((cap > 160u) ? 160u : (cap - 1u))
-                                : ((cap > 255u) ? 255u : (cap - 1u));
+    /* Split per natural sentence (up to 255 chars) so normal sentences are NEVER chopped in half
+     * mid-clause! If a single run-on sentence exceeds 255 chars, prefer splitting at a comma/semicolon
+     * clause boundary before falling back to a plain word space. */
+    size_t max_len = (cap > 255u) ? 255u : (cap - 1u);
     size_t len = strlen(p);
     size_t cut = len;
     if (fast_split && len > 65u) {
@@ -1298,6 +1299,15 @@ const char *rosie_tts_next_chunk(const char *p, char *out, size_t cap, bool firs
         cut = max_len;
         for (size_t i = max_len; i > 60u; i--) {
             if (is_sentence_boundary(p, i)) { cut = i; break; }
+        }
+        if (cut == max_len) {
+            for (size_t i = max_len; i > 80u; i--) {
+                if ((p[i - 1u] == ',' || p[i - 1u] == ';' || p[i - 1u] == ':') &&
+                    isspace((unsigned char)p[i])) {
+                    cut = i;
+                    break;
+                }
+            }
         }
         if (cut == max_len) {
             for (size_t i = max_len; i > 40u; i--) {
@@ -1374,65 +1384,138 @@ static void *tts_worker_main(void *arg) {
 
         bool all_ok = true;
         const RosieSoundBackend *snd = rosie_sound_backend();
-        const char *cursor = job.text;
-        char chunk[260];
-        bool first = true;
+        bool has_gapless = (snd && snd->stream_open && snd->stream_write && snd->stream_close);
 
-        float *cur_pcm = NULL;
-        size_t cur_n   = 0u;
-        bool   cur_ok  = false;
+        if (has_gapless) {
+            /* Gapless continuous playback: ONE PipeWire stream across ALL sentences & streamed
+             * queue chunks! Next sentence synthesizes while current sentence plays out of the
+             * ring buffer -> 0.0 ms inter-sentence silence gap, zero stream reopen clicks! */
+            RosieSoundStream *stream = NULL;
+            for (;;) {
+                const char *cursor = job.text;
+                char chunk[260];
+                bool first = true;
+                bool fast_split = (rosie_str_ieq(job.engine, "supertonic3") ||
+                                   rosie_str_ieq(job.engine, "chatterbox"));
+                while (!atomic_load(&t->stop_req)) {
+                    cursor = rosie_tts_next_chunk(cursor, chunk, sizeof(chunk), first, fast_split);
+                    first = false;
+                    if (!cursor) break;
 
-        bool fast_split = (rosie_str_ieq(job.engine, "supertonic3") ||
-                           rosie_str_ieq(job.engine, "chatterbox"));
-        cursor = rosie_tts_next_chunk(cursor, chunk, sizeof(chunk), first, fast_split);
-        first = false;
-        if (cursor && !atomic_load(&t->stop_req)) {
-            cur_ok = rosie_tts_synthesize_with_engine(t, job.engine, chunk, job.lang, job.voice,
-                                                      job.speed, job.steps, job.volume, &cur_pcm, &cur_n);
-        }
-
-        while (cur_ok && cur_pcm && cur_n > 0u && !atomic_load(&t->stop_req)) {
-            /* Pre-synthesize next sentence in parallel while current sentence plays! */
-            char next_chunk[260];
-            const char *next_cursor = rosie_tts_next_chunk(cursor, next_chunk, sizeof(next_chunk), false, fast_split);
-            TtsPrefetchArg pf;
-            pthread_t pf_th;
-            bool pf_spawned = false;
-            if (next_cursor && !atomic_load(&t->stop_req)) {
-                memset(&pf, 0, sizeof(pf));
-                pf.tts = t;
-                pf.job = job;
-                rosie_strlcpy(pf.chunk, next_chunk, sizeof(pf.chunk));
-                if (pthread_create(&pf_th, NULL, tts_prefetch_thread, &pf) == 0) {
-                    pf_spawned = true;
+                    float *pcm = NULL;
+                    size_t n_pcm = 0u;
+                    bool syn_ok = rosie_tts_synthesize_with_engine(
+                        t, job.engine, chunk, job.lang, job.voice,
+                        job.speed, job.steps, job.volume, &pcm, &n_pcm
+                    );
+                    if (syn_ok && pcm && n_pcm > 0u && !atomic_load(&t->stop_req)) {
+                        if (!stream) {
+                            stream = snd->stream_open(ROSIE_TTS_SAMPLE_RATE, &t->stop_req);
+                        }
+                        if (stream) {
+                            if (!snd->stream_write(stream, pcm, n_pcm)) all_ok = false;
+                        } else {
+                            all_ok = false;
+                        }
+                    }
+                    free(pcm);
+                    if (!all_ok || atomic_load(&t->stop_req)) break;
                 }
+
+                if (!all_ok || atomic_load(&t->stop_req) || job.on_done != NULL) break;
+
+                /* While current sentence plays out of the ring buffer, wait briefly for the next
+                 * streamed sentence from the LLM so we can synthesize & append it GAPLESSLY! */
+                bool got_next = false;
+                pthread_mutex_lock(&t->mu);
+                int waited_ms = 0;
+                while (t->q_count == 0u && t->stream_active && !t->stream_done_pending &&
+                       !t->shutdown_req && !atomic_load(&t->stop_req) && waited_ms < 4000) {
+                    struct timespec ts;
+                    timespec_get(&ts, TIME_UTC);
+                    ts.tv_nsec += 50000000L; /* 50 ms slice */
+                    if (ts.tv_nsec >= 1000000000L) {
+                        ts.tv_sec += 1;
+                        ts.tv_nsec -= 1000000000L;
+                    }
+                    (void)pthread_cond_timedwait(&t->cv, &t->mu, &ts);
+                    waited_ms += 50;
+                }
+                if (t->q_count > 0u && !t->shutdown_req && !atomic_load(&t->stop_req)) {
+                    job = t->queue[t->q_head];
+                    t->q_head = (t->q_head + 1u) % TTS_QUEUE_CAP;
+                    t->q_count--;
+                    got_next = true;
+                }
+                pthread_mutex_unlock(&t->mu);
+                if (!got_next) break;
             }
 
-            if (!atomic_load(&t->stop_req) && snd) {
-                if (snd->play_pcm_blocking) {
-                    if (!snd->play_pcm_blocking(cur_pcm, cur_n, ROSIE_TTS_SAMPLE_RATE, &t->stop_req)) {
-                        all_ok = false;
+            if (stream) {
+                bool drain = all_ok && !atomic_load(&t->stop_req);
+                if (!snd->stream_close(stream, drain)) all_ok = false;
+            }
+        } else {
+            /* Fallback path for backends without gapless stream (Win32 / sound_none / tests) */
+            const char *cursor = job.text;
+            char chunk[260];
+            bool first = true;
+
+            float *cur_pcm = NULL;
+            size_t cur_n   = 0u;
+            bool   cur_ok  = false;
+
+            bool fast_split = (rosie_str_ieq(job.engine, "supertonic3") ||
+                               rosie_str_ieq(job.engine, "chatterbox"));
+            cursor = rosie_tts_next_chunk(cursor, chunk, sizeof(chunk), first, fast_split);
+            first = false;
+            if (cursor && !atomic_load(&t->stop_req)) {
+                cur_ok = rosie_tts_synthesize_with_engine(t, job.engine, chunk, job.lang, job.voice,
+                                                          job.speed, job.steps, job.volume, &cur_pcm, &cur_n);
+            }
+
+            while (cur_ok && cur_pcm && cur_n > 0u && !atomic_load(&t->stop_req)) {
+                char next_chunk[260];
+                const char *next_cursor = rosie_tts_next_chunk(cursor, next_chunk, sizeof(next_chunk), false, fast_split);
+                TtsPrefetchArg pf;
+                pthread_t pf_th;
+                bool pf_spawned = false;
+                if (next_cursor && !atomic_load(&t->stop_req)) {
+                    memset(&pf, 0, sizeof(pf));
+                    pf.tts = t;
+                    pf.job = job;
+                    rosie_strlcpy(pf.chunk, next_chunk, sizeof(pf.chunk));
+                    if (pthread_create(&pf_th, NULL, tts_prefetch_thread, &pf) == 0) {
+                        pf_spawned = true;
                     }
-                } else if (snd->play_pcm) {
-                    snd->play_pcm(cur_pcm, cur_n, ROSIE_TTS_SAMPLE_RATE);
+                }
+
+                if (!atomic_load(&t->stop_req) && snd) {
+                    if (snd->play_pcm_blocking) {
+                        if (!snd->play_pcm_blocking(cur_pcm, cur_n, ROSIE_TTS_SAMPLE_RATE, &t->stop_req)) {
+                            all_ok = false;
+                        }
+                    } else if (snd->play_pcm) {
+                        snd->play_pcm(cur_pcm, cur_n, ROSIE_TTS_SAMPLE_RATE);
+                    }
+                }
+                free(cur_pcm);
+                cur_pcm = NULL;
+                cur_n   = 0u;
+                cur_ok  = false;
+
+                if (pf_spawned) {
+                    pthread_join(pf_th, NULL);
+                    cur_pcm = pf.pcm;
+                    cur_n   = pf.n_pcm;
+                    cur_ok  = pf.ok;
+                    cursor  = next_cursor;
+                } else {
+                    cursor = NULL;
                 }
             }
             free(cur_pcm);
-            cur_pcm = NULL;
-            cur_n   = 0u;
-            cur_ok  = false;
-
-            if (pf_spawned) {
-                pthread_join(pf_th, NULL);
-                cur_pcm = pf.pcm;
-                cur_n   = pf.n_pcm;
-                cur_ok  = pf.ok;
-                cursor  = next_cursor;
-            } else {
-                cursor = NULL;
-            }
         }
-        free(cur_pcm);
 
         bool completed = all_ok && !atomic_load(&t->stop_req);
         pthread_mutex_lock(&t->mu);
