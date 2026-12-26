@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,9 +25,13 @@ struct RosieVisionSpecialist {
     char            model_path[512];
     char            mmproj_path[512];
     char            model_name[128];
+    char            role_tag[32];
     char            tmp_dir[256];
     bool            available;
+    bool            require_mmproj;
     bool            yx_box_order; /* true for Gemma/Gemini [y1,x1,y2,x2]; false for Qwen/Venus/Owl [x1,y1,x2,y2] */
+    int             n_ctx;
+    uint64_t        est_vram_mb;
 
     /* Config-driven optional grounding capabilities (populated from [agent] in config.toml) */
     int             vision_gpu_layers;
@@ -68,6 +73,7 @@ struct RosieVisionSpecialist {
 static void update_model_meta(RosieVisionSpecialist *vs) {
     vs->model_name[0] = '\0';
     vs->yx_box_order  = false;
+    vs->est_vram_mb   = 0u;
     if (!vs->model_path[0]) return;
     const char *slash = strrchr(vs->model_path, '/');
     const char *base  = slash ? (slash + 1) : vs->model_path;
@@ -77,6 +83,12 @@ static void update_model_meta(RosieVisionSpecialist *vs) {
         vs->yx_box_order = (strstr(low, "gemma") != NULL || strstr(low, "gemini") != NULL);
         free(low);
     }
+    struct stat st;
+    uint64_t bytes = 0u;
+    if (stat(vs->model_path, &st) == 0 && st.st_size > 0) bytes += (uint64_t)st.st_size;
+    if (vs->mmproj_path[0] && stat(vs->mmproj_path, &st) == 0 && st.st_size > 0) bytes += (uint64_t)st.st_size;
+    /* File weights + ~1024 MiB KV/compute buffer budget */
+    vs->est_vram_mb = (bytes > 0u) ? ((bytes / (1024u * 1024u)) + 1024u) : 6144u;
 }
 
 /* Score mmproj precision universally across ANY VLM GGUF: unquantized F16/BF16 > Q8_0 > other. */
@@ -128,7 +140,48 @@ static size_t common_prefix_ci(const char *a, const char *b) {
     return n;
 }
 
-static bool find_any_vlm_in_dir(const char *dir, const char *match_substr,
+static bool find_mmproj_for_file(const char *dir, const char *model_fname,
+                                 char *p_out, size_t pcap) {
+    if (!dir || !model_fname || !p_out || pcap == 0u) return false;
+    p_out[0] = '\0';
+    GDir *d2 = g_dir_open(dir, 0, NULL);
+    if (!d2) return false;
+
+    char full_stem[96] = "";
+    extract_vlm_model_stem(model_fname, full_stem, sizeof(full_stem));
+    char short_stem[24] = "";
+    size_t ssl = 0u;
+    while (full_stem[ssl] && full_stem[ssl] != '-' && ssl + 1u < sizeof(short_stem)) {
+        short_stem[ssl] = full_stem[ssl];
+        ssl++;
+    }
+    short_stem[ssl] = '\0';
+
+    int best_score = -1;
+    char cur_p[512] = "";
+    const char *n2 = NULL;
+    while ((n2 = g_dir_read_name(d2)) != NULL) {
+        if (!g_str_has_suffix(n2, ".gguf") || strstr(n2, "mmproj") == NULL) continue;
+        bool exact_stem = (full_stem[0] && strstr(n2, full_stem) != NULL);
+        size_t pref     = common_prefix_ci(full_stem, n2);
+        bool short_hit  = (short_stem[0] && strlen(short_stem) >= 4u && strstr(n2, short_stem) != NULL);
+        if (!exact_stem && pref < 6u && !short_hit) continue;
+
+        int score = (exact_stem ? 1000 : 0) + (int)pref * 10 + mmproj_precision_rank(n2);
+        if (score > best_score) {
+            best_score = score;
+            snprintf(cur_p, sizeof(cur_p), "%s/%s", dir, n2);
+        }
+    }
+    g_dir_close(d2);
+    if (cur_p[0]) {
+        rosie_strlcpy(p_out, cur_p, pcap);
+        return true;
+    }
+    return false;
+}
+
+static bool find_any_vlm_in_dir(const char *dir, const char *match_substr, bool require_mmproj,
                                 char *m_out, size_t mcap, char *p_out, size_t pcap) {
     GDir *d = g_dir_open(dir, 0, NULL);
     if (!d) return false;
@@ -137,45 +190,16 @@ static bool find_any_vlm_in_dir(const char *dir, const char *match_substr,
     while ((name = g_dir_read_name(d)) != NULL) {
         if (!g_str_has_suffix(name, ".gguf") || strstr(name, "mmproj") != NULL) continue;
         if (match_substr && *match_substr && strstr(name, match_substr) == NULL) continue;
-        /* Match the exact model's mmproj (preventing e.g. 8B mmproj pairing with 30B-A3B!),
-         * preferring exact stem match -> longest common prefix -> highest precision (F16/BF16 > Q8_0). */
-        GDir *d2 = g_dir_open(dir, 0, NULL);
-        if (!d2) continue;
-        const char *n2 = NULL;
-        char full_stem[96] = "";
-        extract_vlm_model_stem(name, full_stem, sizeof(full_stem));
-        char short_stem[24] = "";
-        size_t ssl = 0u;
-        while (full_stem[ssl] && full_stem[ssl] != '-' && ssl + 1u < sizeof(short_stem)) {
-            short_stem[ssl] = full_stem[ssl];
-            ssl++;
-        }
-        short_stem[ssl] = '\0';
-
-        int best_score = -1;
         char cur_p[512] = "";
-        while ((n2 = g_dir_read_name(d2)) != NULL) {
-            if (!g_str_has_suffix(n2, ".gguf") || strstr(n2, "mmproj") == NULL) continue;
-            bool exact_stem = (full_stem[0] && strstr(n2, full_stem) != NULL);
-            size_t pref     = common_prefix_ci(full_stem, n2);
-            bool short_hit  = (short_stem[0] && strlen(short_stem) >= 4u && strstr(n2, short_stem) != NULL);
-            if (!exact_stem && pref < 6u && !short_hit) continue;
-
-            int score = (exact_stem ? 1000 : 0) + (int)pref * 10 + mmproj_precision_rank(n2);
-            if (score > best_score) {
-                best_score = score;
-                snprintf(cur_p, sizeof(cur_p), "%s/%s", dir, n2);
-            }
-        }
-        g_dir_close(d2);
-        if (cur_p[0]) {
+        bool has_p = find_mmproj_for_file(dir, name, cur_p, sizeof(cur_p));
+        if (has_p || !require_mmproj) {
             snprintf(best_m, sizeof(best_m), "%s/%s", dir, name);
             rosie_strlcpy(best_p, cur_p, sizeof(best_p));
             break;
         }
     }
     g_dir_close(d);
-    if (best_m[0] && best_p[0]) {
+    if (best_m[0] && (best_p[0] || !require_mmproj)) {
         rosie_strlcpy(m_out, best_m, mcap);
         rosie_strlcpy(p_out, best_p, pcap);
         return true;
@@ -188,7 +212,7 @@ static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec)
     vs->model_path[0] = '\0';
     vs->mmproj_path[0] = '\0';
 
-    if (spec && rosie_str_ieq(spec, "off")) return;
+    if (!spec || !*spec || rosie_str_ieq(spec, "off")) return;
 
     /* 1) Find `rosie-cu-vision-cli` binary */
     const char *home = g_get_home_dir();
@@ -208,15 +232,36 @@ static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec)
     }
     if (!vs->cli_path[0]) return;
 
-    /* 2) Env override takes highest priority */
-    const char *em = getenv("ROSIE_VISION_MODEL");
-    const char *ep = getenv("ROSIE_VISION_MMPROJ");
-    if (em && ep && rosie_fs_exists(em) && rosie_fs_exists(ep)) {
-        rosie_strlcpy(vs->model_path, em, sizeof(vs->model_path));
-        rosie_strlcpy(vs->mmproj_path, ep, sizeof(vs->mmproj_path));
-        vs->available = true;
-        update_model_meta(vs);
-        return;
+    /* 2) Env override takes highest priority (vision specialist role only) */
+    if (vs->require_mmproj) {
+        const char *em = getenv("ROSIE_VISION_MODEL");
+        const char *ep = getenv("ROSIE_VISION_MMPROJ");
+        if (em && ep && rosie_fs_exists(em) && rosie_fs_exists(ep)) {
+            rosie_strlcpy(vs->model_path, em, sizeof(vs->model_path));
+            rosie_strlcpy(vs->mmproj_path, ep, sizeof(vs->mmproj_path));
+            vs->available = true;
+            update_model_meta(vs);
+            return;
+        }
+    }
+
+    /* 2b) Direct absolute/relative path to any GGUF file (pairs sibling mmproj when present!) */
+    if (!rosie_str_ieq(spec, "auto") && strchr(spec, '/') != NULL && rosie_fs_exists(spec)) {
+        rosie_strlcpy(vs->model_path, spec, sizeof(vs->model_path));
+        const char *sl = strrchr(spec, '/');
+        if (sl && sl > spec) {
+            char dir[512];
+            size_t dlen = (size_t)(sl - spec);
+            if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1u;
+            memcpy(dir, spec, dlen);
+            dir[dlen] = '\0';
+            (void)find_mmproj_for_file(dir, sl + 1, vs->mmproj_path, sizeof(vs->mmproj_path));
+        }
+        if (vs->mmproj_path[0] || !vs->require_mmproj) {
+            vs->available = true;
+            update_model_meta(vs);
+            return;
+        }
     }
 
     char user_dir[512];
@@ -224,35 +269,47 @@ static void resolve_paths_with_spec(RosieVisionSpecialist *vs, const char *spec)
     const char *dirs[] = { user_dir, "/mnt/cachy_storage/rosie-models" };
 
     /* 3) Explicit user-selected model substring/name (model-size agnostic!) */
-    if (spec && *spec && !rosie_str_ieq(spec, "auto")) {
+    if (!rosie_str_ieq(spec, "auto")) {
         for (size_t d = 0; d < ROSIE_ARRAY_LEN(dirs); d++) {
-            if (find_any_vlm_in_dir(dirs[d], spec, vs->model_path, sizeof(vs->model_path),
+            if (find_any_vlm_in_dir(dirs[d], spec, vs->require_mmproj, vs->model_path, sizeof(vs->model_path),
                                     vs->mmproj_path, sizeof(vs->mmproj_path))) {
                 vs->available = true;
                 update_model_meta(vs);
                 return;
             }
         }
+        return; /* Explicit brain/vision model requested but not found -> stay disabled cleanly! */
     }
 
-    /* 4) Preferred GUI-tuned order (always prefers F16/BF16 mmproj over Q8_0!), then dynamic ANY local VLM!
-     * Keep 8B ahead of generic UI-Venus-1.5 so "auto" stays fast & VRAM-friendly even when 30B-A3B is installed. */
-    static const char *const k_pref_stems[] = {
+    /* 4) "auto" discovery:
+     *    - Vision Specialist role (`require_mmproj=true`): prefers GUI-tuned specialists first.
+     *    - Brain role (`require_mmproj=false`): prefers generalist chat/agent models (Qwen3.5, Ministral, etc.). */
+    static const char *const k_vspec_stems[] = {
         "UI-Venus-1.5-8B",
+        "KV-Ground-8B",
         "UI-Venus-1.5",
         "GUI-Owl-1.5",
         "Qwen3VL-8B",
     };
+    static const char *const k_brain_stems[] = {
+        "Qwen3.5-9B",
+        "Qwen3.5",
+        "Ministral",
+        "Gemma-4-12B",
+    };
+    const char *const *stems = vs->require_mmproj ? k_vspec_stems : k_brain_stems;
+    size_t n_stems = vs->require_mmproj ? ROSIE_ARRAY_LEN(k_vspec_stems) : ROSIE_ARRAY_LEN(k_brain_stems);
     for (size_t d = 0; d < ROSIE_ARRAY_LEN(dirs); d++) {
-        for (size_t k = 0; k < ROSIE_ARRAY_LEN(k_pref_stems); k++) {
-            if (find_any_vlm_in_dir(dirs[d], k_pref_stems[k], vs->model_path, sizeof(vs->model_path),
+        for (size_t k = 0; k < n_stems; k++) {
+            if (find_any_vlm_in_dir(dirs[d], stems[k], vs->require_mmproj, vs->model_path, sizeof(vs->model_path),
                                     vs->mmproj_path, sizeof(vs->mmproj_path))) {
                 vs->available = true;
                 update_model_meta(vs);
                 return;
             }
         }
-        if (find_any_vlm_in_dir(dirs[d], NULL, vs->model_path, sizeof(vs->model_path),
+        if (vs->require_mmproj &&
+            find_any_vlm_in_dir(dirs[d], NULL, true, vs->model_path, sizeof(vs->model_path),
                                 vs->mmproj_path, sizeof(vs->mmproj_path))) {
             vs->available = true;
             update_model_meta(vs);
@@ -307,31 +364,38 @@ static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
         }
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
-        char vmax_str[32] = "", gl_str[32] = "", res_str[32] = "", ro_str[8] = "";
+        char vmax_str[32] = "", gl_str[32] = "", res_str[32] = "", ro_str[8] = "", ctx_str[32] = "";
         snprintf(gl_str, sizeof(gl_str), "%d", vs->vision_gpu_layers);
         snprintf(res_str, sizeof(res_str), "%d", vs->vram_reserve_mb > 0 ? vs->vram_reserve_mb : 1024);
         snprintf(ro_str, sizeof(ro_str), "%d", vs->ram_offload ? 1 : 0);
+        snprintf(ctx_str, sizeof(ctx_str), "%d", vs->n_ctx >= 2048 ? vs->n_ctx : 6144);
+        const char *argv[20];
+        int ac = 0;
+        argv[ac++] = vs->cli_path;
+        argv[ac++] = "--model";
+        argv[ac++] = vs->model_path;
+        if (vs->mmproj_path[0]) {
+            argv[ac++] = "--mmproj";
+            argv[ac++] = vs->mmproj_path;
+        } else {
+            argv[ac++] = "--mmproj";
+            argv[ac++] = "";
+        }
+        argv[ac++] = "--ctx";
+        argv[ac++] = ctx_str;
+        argv[ac++] = "--gpu-layers";
+        argv[ac++] = gl_str;
+        argv[ac++] = "--ram-offload";
+        argv[ac++] = ro_str;
+        argv[ac++] = "--vram-reserve-mb";
+        argv[ac++] = res_str;
         if (vs->vision_max_tokens > 0) {
             snprintf(vmax_str, sizeof(vmax_str), "%d", vs->vision_max_tokens);
-            execl(vs->cli_path, vs->cli_path,
-                  "--model", vs->model_path,
-                  "--mmproj", vs->mmproj_path,
-                  "--ctx", "6144",
-                  "--gpu-layers", gl_str,
-                  "--ram-offload", ro_str,
-                  "--vram-reserve-mb", res_str,
-                  "--vision-max-tokens", vmax_str,
-                  (char *)NULL);
-        } else {
-            execl(vs->cli_path, vs->cli_path,
-                  "--model", vs->model_path,
-                  "--mmproj", vs->mmproj_path,
-                  "--ctx", "6144",
-                  "--gpu-layers", gl_str,
-                  "--ram-offload", ro_str,
-                  "--vram-reserve-mb", res_str,
-                  (char *)NULL);
+            argv[ac++] = "--vision-max-tokens";
+            argv[ac++] = vmax_str;
         }
+        argv[ac] = NULL;
+        execv(vs->cli_path, (char *const *)argv);
         _exit(127);
     }
 
@@ -347,12 +411,15 @@ static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
 
     char line[512] = "";
     if (!fgets(line, sizeof(line), vs->from_child) || strstr(line, "\"ready\":true") == NULL) {
-        fprintf(stderr, "rosie-vision: specialist failed to start (%s)\n", line);
+        fprintf(stderr, "rosie-%s: worker failed to start (%s)\n",
+                vs->role_tag[0] ? vs->role_tag : "vision", line);
         fflush(stderr);
         stop_worker_locked(vs);
         return false;
     }
-    fprintf(stderr, "rosie-vision: specialist ready (%s)\n", vs->model_path);
+    fprintf(stderr, "rosie-%s: worker ready (%s, vision=%s, est=%llu MiB)\n",
+            vs->role_tag[0] ? vs->role_tag : "vision", vs->model_name,
+            vs->mmproj_path[0] ? "on" : "off", (unsigned long long)vs->est_vram_mb);
     fflush(stderr);
     return true;
 }
@@ -645,10 +712,15 @@ static size_t spec_be_find_text_anchors(void *ctx,
 
 /* ---------- Public API ---------- */
 
-RosieVisionSpecialist *rosie_vision_specialist_new(void) {
+RosieVisionSpecialist *rosie_vision_specialist_new_for_role(const char *role_tag,
+                                                            int n_ctx,
+                                                            bool require_mmproj) {
     RosieVisionSpecialist *vs = (RosieVisionSpecialist *)calloc(1u, sizeof(*vs));
     if (!vs) return NULL;
     vs->pid                 = -1;
+    vs->require_mmproj      = require_mmproj;
+    vs->n_ctx               = (n_ctx >= 2048) ? n_ctx : 6144;
+    rosie_strlcpy(vs->role_tag, (role_tag && *role_tag) ? role_tag : "vspec", sizeof(vs->role_tag));
     vs->vision_gpu_layers   = ROSIE_GPU_LAYERS_AUTO;
     vs->vram_reserve_mb     = 1024;
     vs->ram_offload         = true;
@@ -667,10 +739,31 @@ RosieVisionSpecialist *rosie_vision_specialist_new(void) {
     vs->enable_prior_expand = true;
     pthread_mutex_init(&vs->mu, NULL);
     const char *rt = g_get_user_runtime_dir();
-    snprintf(vs->tmp_dir, sizeof(vs->tmp_dir), "%s/rosie-vspec", rt ? rt : "/tmp");
+    snprintf(vs->tmp_dir, sizeof(vs->tmp_dir), "%s/rosie-%s", rt ? rt : "/tmp", vs->role_tag);
     g_mkdir_with_parents(vs->tmp_dir, 0700);
-    resolve_paths(vs);
+    if (require_mmproj) resolve_paths(vs);
     return vs;
+}
+
+RosieVisionSpecialist *rosie_vision_specialist_new(void) {
+    return rosie_vision_specialist_new_for_role("vspec", 6144, true);
+}
+
+void rosie_vision_specialist_configure_brain(RosieVisionSpecialist *vs, const RosieConfig *cfg) {
+    if (!vs || !cfg) return;
+    pthread_mutex_lock(&vs->mu);
+    int want_ctx = (cfg->agent_brain_ctx >= 2048) ? cfg->agent_brain_ctx : 8192;
+    int want_res = (cfg->llm_vram_reserve_mb >= 256) ? cfg->llm_vram_reserve_mb : 1024;
+    bool worker_restart = (vs->n_ctx             != want_ctx ||
+                           vs->vision_gpu_layers != cfg->agent_brain_gpu_layers ||
+                           vs->vram_reserve_mb   != want_res ||
+                           vs->ram_offload       != cfg->llm_ram_offload);
+    vs->n_ctx             = want_ctx;
+    vs->vision_gpu_layers = cfg->agent_brain_gpu_layers;
+    vs->vram_reserve_mb   = want_res;
+    vs->ram_offload       = cfg->llm_ram_offload;
+    if (worker_restart) stop_worker_locked(vs);
+    pthread_mutex_unlock(&vs->mu);
 }
 
 void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieConfig *cfg) {
@@ -767,8 +860,108 @@ bool rosie_vision_specialist_is_loaded(const RosieVisionSpecialist *vs) {
     return vs && vs->pid > 0 && vs->to_child != NULL && vs->from_child != NULL;
 }
 
+bool rosie_vision_specialist_has_vision(const RosieVisionSpecialist *vs) {
+    return vs && vs->available && vs->mmproj_path[0] != '\0';
+}
+
+uint64_t rosie_vision_specialist_est_vram_mb(const RosieVisionSpecialist *vs) {
+    return (vs && vs->available) ? vs->est_vram_mb : 0u;
+}
+
 const char *rosie_vision_specialist_model_name(const RosieVisionSpecialist *vs) {
     return (vs && vs->model_name[0]) ? vs->model_name : "";
+}
+
+bool rosie_vision_specialist_ask_text(RosieVisionSpecialist *vs,
+                                      const char *sys_prompt,
+                                      const char *user_prompt,
+                                      float temperature,
+                                      int max_tokens,
+                                      bool allow_thinking,
+                                      char *out_buf,
+                                      size_t out_cap) {
+    if (!vs || !sys_prompt || !user_prompt || !out_buf || out_cap == 0u) return false;
+    out_buf[0] = '\0';
+    pthread_mutex_lock(&vs->mu);
+    if (!ensure_worker_locked(vs)) {
+        pthread_mutex_unlock(&vs->mu);
+        return false;
+    }
+    char p_sys[320], p_usr[320];
+    snprintf(p_sys, sizeof(p_sys), "%s/brain_sys.txt", vs->tmp_dir);
+    snprintf(p_usr, sizeof(p_usr), "%s/brain_usr.txt", vs->tmp_dir);
+    if (!write_bin_file(p_sys, sys_prompt, strlen(sys_prompt)) ||
+        !write_bin_file(p_usr, user_prompt, strlen(user_prompt))) {
+        pthread_mutex_unlock(&vs->mu);
+        return false;
+    }
+    int tx100 = (temperature > 0.0f) ? (int)(temperature * 100.0f + 0.5f) : 0;
+    int mt = (max_tokens > 0) ? max_tokens : 440;
+    fprintf(vs->to_child, "TEXT_EX %d %d %d %s %s\n", mt, tx100, allow_thinking ? 1 : 0, p_sys, p_usr);
+    fflush(vs->to_child);
+
+    char *line = NULL;
+    size_t lcap = 0u;
+    ssize_t n = getline(&line, &lcap, vs->from_child);
+    bool ok = false;
+    if (n <= 0 || !line) {
+        stop_worker_locked(vs);
+    } else {
+        ok = parse_worker_text_json(NULL, line, out_buf, out_cap) && out_buf[0] != '\0';
+    }
+    free(line);
+    pthread_mutex_unlock(&vs->mu);
+    return ok;
+}
+
+bool rosie_vision_specialist_ask_vision(RosieVisionSpecialist *vs,
+                                        const uint8_t *rgb,
+                                        int32_t w,
+                                        int32_t h,
+                                        const char *sys_prompt,
+                                        const char *user_prompt,
+                                        float temperature,
+                                        int max_tokens,
+                                        bool allow_thinking,
+                                        char *out_buf,
+                                        size_t out_cap) {
+    if (!vs || !rgb || w <= 0 || h <= 0 || !sys_prompt || !user_prompt || !out_buf || out_cap == 0u) {
+        return false;
+    }
+    out_buf[0] = '\0';
+    pthread_mutex_lock(&vs->mu);
+    if (!vs->mmproj_path[0] || !ensure_worker_locked(vs)) {
+        pthread_mutex_unlock(&vs->mu);
+        return false;
+    }
+    char p_img[320], p_sys[320], p_usr[320];
+    snprintf(p_img, sizeof(p_img), "%s/brain_img.rgb", vs->tmp_dir);
+    snprintf(p_sys, sizeof(p_sys), "%s/brain_vsys.txt", vs->tmp_dir);
+    snprintf(p_usr, sizeof(p_usr), "%s/brain_vusr.txt", vs->tmp_dir);
+    if (!write_bin_file(p_img, rgb, (size_t)w * (size_t)h * 3u) ||
+        !write_bin_file(p_sys, sys_prompt, strlen(sys_prompt)) ||
+        !write_bin_file(p_usr, user_prompt, strlen(user_prompt))) {
+        pthread_mutex_unlock(&vs->mu);
+        return false;
+    }
+    int tx100 = (temperature > 0.0f) ? (int)(temperature * 100.0f + 0.5f) : 0;
+    int mt = (max_tokens > 0) ? max_tokens : 380;
+    fprintf(vs->to_child, "VISION_EX %d %d %d %d %d %s %s %s\n",
+            w, h, mt, tx100, allow_thinking ? 1 : 0, p_img, p_sys, p_usr);
+    fflush(vs->to_child);
+
+    char *line = NULL;
+    size_t lcap = 0u;
+    ssize_t n = getline(&line, &lcap, vs->from_child);
+    bool ok = false;
+    if (n <= 0 || !line) {
+        stop_worker_locked(vs);
+    } else {
+        ok = parse_worker_text_json(NULL, line, out_buf, out_cap) && out_buf[0] != '\0';
+    }
+    free(line);
+    pthread_mutex_unlock(&vs->mu);
+    return ok;
 }
 
 void rosie_vision_specialist_select(RosieVisionSpecialist *vs, const char *model_spec) {

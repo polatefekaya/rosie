@@ -71,6 +71,8 @@ struct RosieLinuxAgent {
     RosieCuOcr                 *ocr;
     bool                        ocr_tried;
     RosieVisionSpecialist      *specialist;
+    RosieVisionSpecialist      *brain;
+    guint                       brain_idle_timer;
 
     /* Drop B: Unified 10-Tool Active Perception Toolbelt (DRY reuse of rosie_cu_tools.c!) */
     RosieCuToolbelt             toolbelt;
@@ -901,15 +903,29 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         }
 
         /* Cooperative VRAM Budget Guard (universal across any GPU size!):
-         * If loading the 8B Vision Specialist would overflow free VRAM (<7600 MiB free, e.g. 16 GiB GPU
-         * with co-resident Gemma 4 + Chatterbox ROCm), cleanly unload GPU TTS first so the specialist
-         * stays 100% in VRAM (~2s) instead of spilling to host RAM (~78s)! */
+         * 1) If the Dynamic Brain Slot is loaded and free VRAM is tight for the Vision Specialist,
+         *    cooperatively unload the Brain slot to RAM/page-cache so the Specialist gets full VRAM!
+         * 2) If VRAM is still tight (e.g. GPU TTS worker), release GPU TTS cleanly too. */
         if (!rosie_vision_specialist_is_loaded(la->specialist)) {
             RosieHwInfo hw = {0};
             rosie_hw_probe(&hw);
-            if (hw.vram_free_mb > 0u && hw.vram_free_mb < 7600u) {
-                fprintf(stderr, "rosie-agent: VRAM tight (%llu MiB free < 7600 MiB) — releasing GPU TTS worker before loading Vision Specialist\n",
-                        (unsigned long long)hw.vram_free_mb);
+            uint64_t spec_need = rosie_vision_specialist_est_vram_mb(la->specialist);
+            if (spec_need < 6400u) spec_need = 6400u;
+            uint64_t reserve = (cfg_copy.llm_vram_reserve_mb >= 256)
+                ? (uint64_t)cfg_copy.llm_vram_reserve_mb : 1024u;
+            if (la->brain && rosie_vision_specialist_is_loaded(la->brain) &&
+                rosie_hw_vram_should_evict_peer(hw.vram_free_mb, spec_need, reserve)) {
+                fprintf(stderr, "rosie-agent: cooperative VRAM swap (%llu MiB free < %llu+%llu MiB) — unloading brain slot (%s) for Vision Specialist\n",
+                        (unsigned long long)hw.vram_free_mb, (unsigned long long)spec_need,
+                        (unsigned long long)reserve, rosie_vision_specialist_model_name(la->brain));
+                fflush(stderr);
+                rosie_vision_specialist_unload(la->brain);
+                rosie_sleep_ms(140);
+                rosie_hw_probe(&hw);
+            }
+            if (hw.vram_free_mb > 0u && hw.vram_free_mb < (spec_need + reserve)) {
+                fprintf(stderr, "rosie-agent: VRAM tight (%llu MiB free < %llu MiB) — releasing GPU TTS worker before loading Vision Specialist\n",
+                        (unsigned long long)hw.vram_free_mb, (unsigned long long)(spec_need + reserve));
                 fflush(stderr);
                 rosie_tts_release_gpu_memory(&cfg_copy);
                 rosie_sleep_ms(180);
@@ -1015,6 +1031,38 @@ static bool lx_verify_visual_click(void *ctx, int32_t x, int32_t y,
     return true;
 }
 
+static gboolean schedule_brain_idle_main(gpointer data);
+
+/* Cooperative VRAM Slot Coordinator for the Dynamic Brain Slot:
+ * Before spawning the Brain worker, unload the Vision Specialist (and GPU TTS if still tight)
+ * whenever free VRAM cannot hold both models simultaneously with full GPU layers. */
+static void lx_prepare_vram_for_brain(RosieLinuxAgent *la, const VoxConfig *cfg) {
+    if (!la || !la->brain || !rosie_vision_specialist_available(la->brain)) return;
+    if (rosie_vision_specialist_is_loaded(la->brain)) return;
+
+    RosieHwInfo hw = {0};
+    rosie_hw_probe(&hw);
+    uint64_t brain_need = rosie_vision_specialist_est_vram_mb(la->brain);
+    if (brain_need < 5120u) brain_need = 5120u;
+    uint64_t reserve = (cfg && cfg->llm_vram_reserve_mb >= 256)
+        ? (uint64_t)cfg->llm_vram_reserve_mb : 1024u;
+
+    if (la->specialist && rosie_vision_specialist_is_loaded(la->specialist) &&
+        rosie_hw_vram_should_evict_peer(hw.vram_free_mb, brain_need, reserve)) {
+        fprintf(stderr, "rosie-agent: cooperative VRAM swap (%llu MiB free < %llu+%llu MiB) — unloading Vision Specialist for brain slot (%s)\n",
+                (unsigned long long)hw.vram_free_mb, (unsigned long long)brain_need,
+                (unsigned long long)reserve, rosie_vision_specialist_model_name(la->brain));
+        fflush(stderr);
+        rosie_vision_specialist_unload(la->specialist);
+        rosie_sleep_ms(140);
+        rosie_hw_probe(&hw);
+    }
+    if (cfg && hw.vram_free_mb > 0u && hw.vram_free_mb < (brain_need + reserve)) {
+        rosie_tts_release_gpu_memory(cfg);
+        rosie_sleep_ms(140);
+    }
+}
+
 static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_prompt,
                            char *raw_out, size_t raw_cap) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
@@ -1049,12 +1097,45 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
     }
 
     char *resp = NULL;
+    bool use_brain = (la->brain && rosie_vision_specialist_available(la->brain));
+    if (use_brain) {
+        lx_prepare_vram_for_brain(la, &cfg_copy);
+        char bbuf[4096] = "";
+        bool got_brain = false;
+        if (!is_planner && !is_skill_author && !is_chat &&
+            rosie_vision_specialist_has_vision(la->brain) &&
+            la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+            bool sparse_ui = (la->last_scene.n_nodes < 3u ||
+                              strstr(user_prompt, "A11Y_ELEMENTS: (none") != NULL);
+            int32_t vw = 0, vh = 0;
+            rosie_cu_planner_frame_dims(la->last_w, la->last_h, sparse_ui, &vw, &vh);
+            uint8_t *vbuf = (vw > 0 && vh > 0) ? (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u) : NULL;
+            if (vbuf) {
+                if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
+                    RosieCuRect self_hud = compute_self_hud_rect(vw, vh, &cfg_copy);
+                    mask_rgb_rect_dark(vbuf, vw, vh, self_hud);
+                    got_brain = rosie_vision_specialist_ask_vision(
+                        la->brain, vbuf, vw, vh, sys_prompt, user_prompt,
+                        temp, max_tok, use_chat_think, bbuf, sizeof(bbuf));
+                }
+                free(vbuf);
+            }
+        }
+        if (!got_brain) {
+            got_brain = rosie_vision_specialist_ask_text(
+                la->brain, sys_prompt, user_prompt,
+                temp, max_tok, use_chat_think, bbuf, sizeof(bbuf));
+        }
+        if (got_brain && bbuf[0]) {
+            resp = rosie_strdup(bbuf);
+            g_idle_add(schedule_brain_idle_main, la);
+        }
+    }
 #ifdef ROSIE_HAS_MTMD
-    /* Give Gemma 4 CRISP ASPECT-PRESERVING LIVE EYES on action steps (never distorted 640x640!);
-     * use 1280px max edge on sparse-A11y/native visual apps (Blender, GIMP, games, canvas) and
-     * 1120px max edge on normal desktop/browser frames — zero extra VRAM, masked against self-HUD.
+    /* Fallback to resident Gemma 4 E4B when Dynamic Brain Slot is disabled or unavailable!
+     * Uses crisp aspect-preserving live eyes (1280px sparse-A11y / 1120px desktop, masked against self-HUD).
      */
-    if (!is_planner && !is_skill_author && !is_chat && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+    if (!resp && !is_planner && !is_skill_author && !is_chat && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
         bool sparse_ui = (la->last_scene.n_nodes < 3u ||
                           strstr(user_prompt, "A11Y_ELEMENTS: (none") != NULL);
         int32_t vw = 0, vh = 0;
@@ -1076,14 +1157,19 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
                                          temp, max_tok, NULL, NULL);
     }
 #else
-    const VoxLlmBackend *llm = vox_llm_backend();
-    if (llm && llm->transform) {
-        resp = llm->transform(&cfg_copy, user_prompt, sys_prompt, is_chat ? "chat" : "agent", NULL, NULL);
+    if (!resp) {
+        const VoxLlmBackend *llm = vox_llm_backend();
+        if (llm && llm->transform) {
+            resp = llm->transform(&cfg_copy, user_prompt, sys_prompt, is_chat ? "chat" : "agent", NULL, NULL);
+        }
     }
 #endif
     if (!resp) return false;
     rosie_strlcpy(raw_out, resp, raw_cap);
-    fprintf(stderr, "rosie-agent: decide -> %.200s\n", resp);
+    fprintf(stderr, "rosie-agent: decide [%s] -> %.200s\n",
+            (use_brain && rosie_vision_specialist_is_loaded(la->brain))
+                ? rosie_vision_specialist_model_name(la->brain) : "resident",
+            resp);
     fflush(stderr);
     free(resp);
     return true;
@@ -1804,8 +1890,23 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
     }
     RosieScreenImage simg = { .rgb = vbuf, .width = dw, .height = dh };
     double enc_ms = 0.0, tot_ms = 0.0;
-    char *resp = rosie_gemma_generate_vision(&cfg_copy, k_look_sys, full_q.data ? full_q.data : q,
-                                             &simg, 0.0f, 260, &enc_ms, &tot_ms);
+    char *resp = NULL;
+    if (la->brain && rosie_vision_specialist_has_vision(la->brain)) {
+        lx_prepare_vram_for_brain(la, &cfg_copy);
+        int64_t bt0 = rosie_time_monotonic_us();
+        char bbuf[1024] = "";
+        if (rosie_vision_specialist_ask_vision(la->brain, vbuf, dw, dh, k_look_sys,
+                                               full_q.data ? full_q.data : q,
+                                               0.0f, 260, false, bbuf, sizeof(bbuf))) {
+            resp = rosie_strdup(bbuf);
+            tot_ms = (double)(rosie_time_monotonic_us() - bt0) / 1000.0;
+            g_idle_add(schedule_brain_idle_main, la);
+        }
+    }
+    if (!resp) {
+        resp = rosie_gemma_generate_vision(&cfg_copy, k_look_sys, full_q.data ? full_q.data : q,
+                                           &simg, 0.0f, 260, &enc_ms, &tot_ms);
+    }
     rosie_str_clear(&full_q);
     if (resp && *resp) {
         rosie_str_trim_inplace(resp);
@@ -2081,6 +2182,41 @@ static void emit_chat_snapshot_locked(RosieLinuxAgent *la) {
     g_idle_add(dispatch_chat_snap_main, m);
 }
 
+static gboolean brain_idle_unload_cb(gpointer data) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)data;
+    if (!la) return G_SOURCE_REMOVE;
+    la->brain_idle_timer = 0u;
+    bool chat_live = false;
+    pthread_mutex_lock(&la->chat_mu);
+    chat_live = rosie_chat_is_active(&la->chat);
+    pthread_mutex_unlock(&la->chat_mu);
+    RosieAgentState st = rosie_linux_agent_get_state(la);
+    if (la->brain && !chat_live && st != ROSIE_AGENT_RUNNING && st != ROSIE_AGENT_WATCHING) {
+        fprintf(stderr, "rosie-brain: idle timeout — unloading %s back to 0 MB VRAM\n",
+                rosie_vision_specialist_model_name(la->brain));
+        fflush(stderr);
+        rosie_vision_specialist_unload(la->brain);
+    } else if (la->brain && rosie_vision_specialist_is_loaded(la->brain)) {
+        /* Still chatting or running an agent task -> re-arm cleanly */
+        schedule_brain_idle_main(la);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean schedule_brain_idle_main(gpointer data) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)data;
+    if (!la) return G_SOURCE_REMOVE;
+    if (la->brain_idle_timer) {
+        g_source_remove(la->brain_idle_timer);
+        la->brain_idle_timer = 0u;
+    }
+    pthread_mutex_lock(&la->cfg_mu);
+    guint secs = (la->cfg.agent_brain_idle_secs >= 15) ? (guint)la->cfg.agent_brain_idle_secs : 120u;
+    pthread_mutex_unlock(&la->cfg_mu);
+    la->brain_idle_timer = g_timeout_add_seconds(secs, brain_idle_unload_cb, la);
+    return G_SOURCE_REMOVE;
+}
+
 static gboolean specialist_idle_unload_cb(gpointer data) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)data;
     if (!la) return G_SOURCE_REMOVE;
@@ -2095,6 +2231,14 @@ static gboolean specialist_idle_unload_cb(gpointer data) {
 static gboolean schedule_specialist_idle_main(gpointer data) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)data;
     if (!la) return G_SOURCE_REMOVE;
+    if (la->brain_idle_timer) {
+        g_source_remove(la->brain_idle_timer);
+        la->brain_idle_timer = 0u;
+    }
+    if (la->brain) {
+        rosie_vision_specialist_free(la->brain);
+        la->brain = NULL;
+    }
     if (la->specialist_idle_timer) {
         g_source_remove(la->specialist_idle_timer);
         la->specialist_idle_timer = 0u;
@@ -2258,6 +2402,20 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
             rosie_vision_specialist_select(la->specialist, la->cfg.agent_vision_model);
         }
     }
+    la->brain = rosie_vision_specialist_new_for_role("brain", la->cfg.agent_brain_ctx, false);
+    if (la->brain) {
+        rosie_vision_specialist_configure_brain(la->brain, &la->cfg);
+        if (la->cfg.agent_brain_model && la->cfg.agent_brain_model[0]) {
+            rosie_vision_specialist_select(la->brain, la->cfg.agent_brain_model);
+        }
+        if (rosie_vision_specialist_available(la->brain)) {
+            fprintf(stderr, "rosie-agent: dynamic brain slot armed (%s, vision=%s, idle=%ds)\n",
+                    rosie_vision_specialist_model_name(la->brain),
+                    rosie_vision_specialist_has_vision(la->brain) ? "on" : "off",
+                    la->cfg.agent_brain_idle_secs);
+            fflush(stderr);
+        }
+    }
     const char *home = g_get_home_dir();
     pthread_mutex_init(&la->user_mem_mu, NULL);
     if (home && *home) {
@@ -2377,6 +2535,14 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
         la->ocr_be->destroy(la->ocr);
         la->ocr = NULL;
     }
+    if (la->brain_idle_timer) {
+        g_source_remove(la->brain_idle_timer);
+        la->brain_idle_timer = 0u;
+    }
+    if (la->brain) {
+        rosie_vision_specialist_free(la->brain);
+        la->brain = NULL;
+    }
     if (la->specialist_idle_timer) {
         g_source_remove(la->specialist_idle_timer);
         la->specialist_idle_timer = 0u;
@@ -2415,13 +2581,21 @@ void rosie_linux_agent_update_config(RosieLinuxAgent *la, const VoxConfig *cfg) 
     pthread_mutex_lock(&la->cfg_mu);
     reload_owned_config(la);
     char vmod[128] = "auto";
+    char bmod[256] = "off";
     if (la->cfg.agent_vision_model && la->cfg.agent_vision_model[0]) {
         rosie_strlcpy(vmod, la->cfg.agent_vision_model, sizeof(vmod));
+    }
+    if (la->cfg.agent_brain_model && la->cfg.agent_brain_model[0]) {
+        rosie_strlcpy(bmod, la->cfg.agent_brain_model, sizeof(bmod));
     }
     pthread_mutex_unlock(&la->cfg_mu);
     if (la->specialist) {
         rosie_vision_specialist_configure(la->specialist, &la->cfg);
         rosie_vision_specialist_select(la->specialist, vmod);
+    }
+    if (la->brain) {
+        rosie_vision_specialist_configure_brain(la->brain, &la->cfg);
+        rosie_vision_specialist_select(la->brain, bmod);
     }
 }
 

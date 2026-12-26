@@ -859,6 +859,20 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             }
         } else if (rosie_str_eq(key, "vision_gpu_layers")) {
             cfg->agent_vision_gpu_layers = parse_gpu_layers_val(val);
+        } else if (rosie_str_eq(key, "brain_model")) {
+            char *s = unquote_string(val);
+            if (s && *s) {
+                free(cfg->agent_brain_model);
+                cfg->agent_brain_model = s;
+            } else {
+                free(s);
+            }
+        } else if (rosie_str_eq(key, "brain_ctx")) {
+            cfg->agent_brain_ctx = ROSIE_CLAMP((int)strtol(val, NULL, 10), 2048, 32768);
+        } else if (rosie_str_eq(key, "brain_gpu_layers")) {
+            cfg->agent_brain_gpu_layers = parse_gpu_layers_val(val);
+        } else if (rosie_str_eq(key, "brain_idle_secs")) {
+            cfg->agent_brain_idle_secs = ROSIE_CLAMP((int)strtol(val, NULL, 10), 15, 3600);
         } else if (rosie_str_eq(key, "vision_max_side")) {
             int ms = (int)strtol(val, NULL, 10);
             cfg->agent_vision_max_side = (ms <= 0) ? 0 : ROSIE_CLAMP(ms, 640, 4096);
@@ -996,6 +1010,7 @@ void rosie_config_clear(RosieConfig *cfg) {
     free(cfg->meeting_template);   cfg->meeting_template = NULL;
     free(cfg->meeting_export_dir); cfg->meeting_export_dir = NULL;
     free(cfg->agent_vision_model); cfg->agent_vision_model = NULL;
+    free(cfg->agent_brain_model);  cfg->agent_brain_model  = NULL;
     free(cfg->agent_safety_tier);  cfg->agent_safety_tier = NULL;
     free(cfg->agent_escalate_model);   cfg->agent_escalate_model = NULL;
     free(cfg->agent_escalate_url);     cfg->agent_escalate_url = NULL;
@@ -1135,6 +1150,10 @@ void rosie_config_load(
         .agent_vision_specialist     = true,
         .agent_vision_model          = rosie_strdup("auto"),
         .agent_vision_gpu_layers     = ROSIE_GPU_LAYERS_AUTO,
+        .agent_brain_model           = rosie_strdup("off"),
+        .agent_brain_ctx             = 8192,
+        .agent_brain_gpu_layers      = ROSIE_GPU_LAYERS_AUTO,
+        .agent_brain_idle_secs       = 120,
         .agent_vision_max_side       = 2560,
         .agent_vision_max_tokens     = 0,
         .agent_vision_entropy_gate   = true,

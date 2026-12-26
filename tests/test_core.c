@@ -8706,6 +8706,49 @@ static bool test_core_m39_elem_id_runaway_loop_lock(void) {
     return true;
 }
 
+static bool test_core_m40_dynamic_brain_config_and_cooperative_vram_swap(void) {
+    /* 1) Defaults stay backwards-compatible (`brain_model = "off"`, auto GPU layers, 8192 ctx, 120s idle) */
+    RosieConfig def = {0};
+    rosie_config_load(&def, NULL, NULL, NULL);
+    ASSERT_STR_EQ(def.agent_brain_model, "off");
+    ASSERT_EQ_INT(def.agent_brain_ctx, 8192);
+    ASSERT_EQ_INT(def.agent_brain_gpu_layers, ROSIE_GPU_LAYERS_AUTO);
+    ASSERT_EQ_INT(def.agent_brain_idle_secs, 120);
+    rosie_config_clear(&def);
+
+    /* 2) Custom [agent] brain_* TOML knobs parse and clamp cleanly */
+    char *rdir = rosie_user_runtime_dir();
+    char *tmp = rosie_fs_join(rdir ? rdir : "/tmp", "test_m40_brain.toml");
+    free(rdir);
+    const char *toml =
+        "[agent]\n"
+        "brain_model = \"Qwen3.5-9B-UD-Q4_K_XL.gguf\"\n"
+        "brain_ctx = 12288\n"
+        "brain_gpu_layers = \"all\"\n"
+        "brain_idle_secs = 90\n";
+    ASSERT_TRUE(rosie_fs_write_atomic(tmp, toml, strlen(toml)));
+    RosieConfig cfg = {0};
+    rosie_config_load(&cfg, tmp, NULL, NULL);
+    ASSERT_STR_EQ(cfg.agent_brain_model, "Qwen3.5-9B-UD-Q4_K_XL.gguf");
+    ASSERT_EQ_INT(cfg.agent_brain_ctx, 12288);
+    ASSERT_EQ_INT(cfg.agent_brain_gpu_layers, ROSIE_GPU_LAYERS_ALL);
+    ASSERT_EQ_INT(cfg.agent_brain_idle_secs, 90);
+    rosie_config_clear(&cfg);
+    rosie_fs_unlink(tmp);
+    free(tmp);
+
+    /* 3) Pure-C17 Cooperative VRAM Slot Eviction Policy (zero OS/GPU hardcoding) */
+    /* 16 GB GPU with Gemma 4 + Brain already loaded (~3.5 GB free) vs 6.8 GB Vision Specialist -> MUST evict peer! */
+    ASSERT_TRUE(rosie_hw_vram_should_evict_peer(3500u, 6800u, 1024u));
+    /* 24+ GB GPU with 12 GB free vs 6.8 GB Vision Specialist -> plenty of headroom, keep both! */
+    ASSERT_TRUE(!rosie_hw_vram_should_evict_peer(12000u, 6800u, 1024u));
+    /* Unknown VRAM probe (0 MiB) -> safely evict peer slot */
+    ASSERT_TRUE(rosie_hw_vram_should_evict_peer(0u, 6800u, 1024u));
+    /* Zero incoming model -> never evict */
+    ASSERT_TRUE(!rosie_hw_vram_should_evict_peer(1000u, 0u, 1024u));
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8764,6 +8807,7 @@ int main(void) {
     run_case("m37: Bridge Window Identity, Orphan Steer & Focus Yield", test_core_m37_bridge_window_identity_orphan_steer_and_focus_yield);
     run_case("m38: ASR Window-Title Echo Guard & Chat Switch Triggers", test_core_m38_asr_window_title_poisoning_and_chat_switch);
     run_case("m39: Canonical (Action, ID) & Element Oscillation Lock", test_core_m39_elem_id_runaway_loop_lock);
+    run_case("m40: Dynamic Brain Slot Config & Cooperative VRAM Swap", test_core_m40_dynamic_brain_config_and_cooperative_vram_swap);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

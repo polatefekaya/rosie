@@ -419,6 +419,15 @@ const char *rosie_hw_tier_name(RosieHwTier tier) {
     return rosie_hw_tier_spec(tier).tier_name;
 }
 
+bool rosie_hw_vram_should_evict_peer(uint64_t free_vram_mb,
+                                     uint64_t incoming_mb,
+                                     uint64_t reserve_mb) {
+    if (incoming_mb == 0u) return false;
+    if (free_vram_mb == 0u) return true; /* Unknown VRAM headroom -> safely evict peer slot */
+    uint64_t eff_reserve = (reserve_mb >= 256u) ? reserve_mb : 1024u;
+    return free_vram_mb < (incoming_mb + eff_reserve);
+}
+
 RosieVramPlan rosie_hw_plan_vram_offload(const RosieVramPlanInput *in) {
     RosieVramPlan out;
     memset(&out, 0, sizeof(out));

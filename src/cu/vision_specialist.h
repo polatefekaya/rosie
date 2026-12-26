@@ -52,10 +52,18 @@ typedef size_t (*RosieVisionTextAnchorsFn)(void *userdata,
                                            RosieCuTextAnchor *anchors_out, size_t max_out);
 
 RosieVisionSpecialist *rosie_vision_specialist_new(void);
+/* Create a dedicated role-scoped worker instance (e.g. role="brain", n_ctx=8192, require_mmproj=false)
+ * reusing the exact same persistent libllama/libmtmd subprocess runtime with isolated temp files. */
+RosieVisionSpecialist *rosie_vision_specialist_new_for_role(const char *role_tag,
+                                                            int n_ctx,
+                                                            bool require_mmproj);
 void                   rosie_vision_specialist_free(RosieVisionSpecialist *vs);
 
 /* Apply all optional `[agent]` grounding knobs from `RosieConfig` (zero hardcoded overrides!). */
 void rosie_vision_specialist_configure(RosieVisionSpecialist *vs, const RosieConfig *cfg);
+
+/* Apply `[agent]` dynamic brain slot knobs (`brain_ctx`, `brain_gpu_layers`, VRAM reserve/offload). */
+void rosie_vision_specialist_configure_brain(RosieVisionSpecialist *vs, const RosieConfig *cfg);
 
 /* Attach an optional generalist visual-prior expander (used only when `vision_prior_expand = true`). */
 void rosie_vision_specialist_set_prior_expander(RosieVisionSpecialist *vs,
@@ -88,11 +96,40 @@ bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs);
 /* True if the vision specialist worker process is currently loaded and resident in VRAM. */
 bool rosie_vision_specialist_is_loaded(const RosieVisionSpecialist *vs);
 
+/* True if the currently selected model has a paired multimodal vision projector (`mmproj`). */
+bool rosie_vision_specialist_has_vision(const RosieVisionSpecialist *vs);
+
+/* Dynamically estimated VRAM footprint (MiB) from GGUF + mmproj file sizes + KV headroom. */
+uint64_t rosie_vision_specialist_est_vram_mb(const RosieVisionSpecialist *vs);
+
 /* Dynamically select a specific local vision model ("auto", "off", filename, or full path). */
 void rosie_vision_specialist_select(RosieVisionSpecialist *vs, const char *model_spec);
 
 /* Returns basename of the currently selected vision model GGUF (or "" if unavailable). */
 const char *rosie_vision_specialist_model_name(const RosieVisionSpecialist *vs);
+
+/* General-purpose text inference on a role worker (e.g. Dynamic Brain Slot for Chat & Agent). */
+bool rosie_vision_specialist_ask_text(RosieVisionSpecialist *vs,
+                                      const char *sys_prompt,
+                                      const char *user_prompt,
+                                      float temperature,
+                                      int max_tokens,
+                                      bool allow_thinking,
+                                      char *out_buf,
+                                      size_t out_cap);
+
+/* General-purpose multimodal vision+text inference on a role worker (requires paired `mmproj`). */
+bool rosie_vision_specialist_ask_vision(RosieVisionSpecialist *vs,
+                                        const uint8_t *rgb,
+                                        int32_t w,
+                                        int32_t h,
+                                        const char *sys_prompt,
+                                        const char *user_prompt,
+                                        float temperature,
+                                        int max_tokens,
+                                        bool allow_thinking,
+                                        char *out_buf,
+                                        size_t out_cap);
 
 /* Ground `instruction` on an RGB888 screenshot (`W x H`), optionally returning full
  * `RosieGroundResult` telemetry (including `low_confidence` & runner-up candidates for live hover verify). */

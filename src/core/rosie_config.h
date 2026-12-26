@@ -253,6 +253,10 @@ typedef struct {
     bool                    agent_vision_specialist; /* legacy alias -> vision_model != "off" */
     char                   *agent_vision_model;      /* "auto" | "off" | <any local VLM GGUF filename/path> */
     int                     agent_vision_gpu_layers; /* -2="auto" VRAM->RAM overflow, -1="all", 0=CPU, 1..999 */
+    char                   *agent_brain_model;       /* optional dynamic Chat+Agent brain: "off" | <GGUF name/path> */
+    int                     agent_brain_ctx;         /* context window for dynamic brain slot (default 8192) */
+    int                     agent_brain_gpu_layers;  /* -2="auto" VRAM->RAM overflow, -1="all", 0=CPU, 1..999 */
+    int                     agent_brain_idle_secs;   /* auto-unload idle brain back to 0 MB VRAM (default 120s) */
     int                     agent_vision_max_side;   /* Stage-1 global scout max side px (0=auto 2560, default 2560) */
     int                     agent_vision_max_tokens; /* 0=auto architecture-aware (3072 dynamic / 1120 gemma4) */
     bool                    agent_vision_entropy_gate; /* white-box logit entropy gating (default true) */

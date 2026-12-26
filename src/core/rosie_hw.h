@@ -80,6 +80,13 @@ typedef struct {
 /* Pure-C17 deterministic VRAM-aware GPU/RAM layer splitter (zero OS/GPU API calls — 100% testable). */
 RosieVramPlan rosie_hw_plan_vram_offload(const RosieVramPlanInput *in);
 
+/* Cooperative dynamic VRAM slot eviction check: returns true if a peer worker slot (e.g. Brain
+ * <-> Vision Specialist) should be unloaded first so the incoming model (`incoming_mb`) fits
+ * cleanly on GPU with `reserve_mb` safety headroom (always returns true when `free_vram_mb == 0`). */
+bool rosie_hw_vram_should_evict_peer(uint64_t free_vram_mb,
+                                     uint64_t incoming_mb,
+                                     uint64_t reserve_mb);
+
 /* Human-readable tier name ("high", "balanced", "light"). */
 const char *rosie_hw_tier_name(RosieHwTier tier);
 

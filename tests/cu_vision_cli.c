@@ -80,8 +80,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!rosie_gemma_preload(&cfg, true)) {
-        fprintf(stderr, "rosie-cu-vision-cli: failed to preload multimodal model\n");
+    bool want_mmproj = (cfg.llm_mmproj_path != NULL && cfg.llm_mmproj_path[0] != '\0');
+    if (!rosie_gemma_preload(&cfg, want_mmproj)) {
+        fprintf(stderr, "rosie-cu-vision-cli: failed to preload model\n");
         rosie_config_clear(&cfg);
         return 1;
     }
@@ -222,6 +223,75 @@ int main(int argc, char **argv) {
             printf("}\n");
             fflush(stdout);
             free(resp); free(rgb1); free(rgb2); free(sys_txt); free(usr_txt);
+        } else if (strncmp(line, "VISION_EX ", 10) == 0) {
+            int w = 0, h = 0, max_tok = 380, temp_x100 = 0, allow_think = 0;
+            char rgb_path[512] = "", sys_path[512] = "", usr_path[512] = "";
+            if (sscanf(line + 10, "%d %d %d %d %d %511s %511s %511s",
+                       &w, &h, &max_tok, &temp_x100, &allow_think, rgb_path, sys_path, usr_path) != 8) {
+                printf("{\"ok\":false,\"error\":\"bad-args\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            size_t need = (size_t)w * (size_t)h * 3u;
+            uint8_t *rgb = (uint8_t *)malloc(need);
+            FILE *rf = rgb ? fopen(rgb_path, "rb") : NULL;
+            size_t got = rf ? fread(rgb, 1, need, rf) : 0u;
+            if (rf) fclose(rf);
+
+            char *sys_txt = read_text_file(sys_path);
+            char *usr_txt = read_text_file(usr_path);
+            if (!rgb || got != need || !sys_txt || !usr_txt) {
+                free(rgb); free(sys_txt); free(usr_txt);
+                printf("{\"ok\":false,\"error\":\"read-failed\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            bool prev_no_think = cfg.llm_disable_thinking;
+            cfg.llm_disable_thinking = (allow_think == 0);
+            float temp = (temp_x100 > 0) ? ((float)temp_x100 / 100.0f) : 0.0f;
+            RosieScreenImage img = { .rgb = rgb, .width = w, .height = h };
+            double enc_ms = 0.0, tot_ms = 0.0;
+            char *resp = rosie_gemma_generate_vision(&cfg, sys_txt, usr_txt, &img, temp, max_tok, &enc_ms, &tot_ms);
+            cfg.llm_disable_thinking = prev_no_think;
+            RosieGemmaLastStats st;
+            rosie_gemma_get_last_stats(&st);
+            printf("{\"ok\":%s,\"encode_ms\":%.1f,\"total_ms\":%.1f,\"prompt_tokens\":%zu,\"text\":",
+                   resp ? "true" : "false", enc_ms, tot_ms, st.prompt_tokens);
+            print_json_escaped(resp ? resp : "");
+            printf("}\n");
+            fflush(stdout);
+            free(resp);
+            free(rgb); free(sys_txt); free(usr_txt);
+        } else if (strncmp(line, "TEXT_EX ", 8) == 0) {
+            int max_tok = 440, temp_x100 = 0, allow_think = 0;
+            char sys_path[512] = "", usr_path[512] = "";
+            if (sscanf(line + 8, "%d %d %d %511s %511s",
+                       &max_tok, &temp_x100, &allow_think, sys_path, usr_path) != 5) {
+                printf("{\"ok\":false,\"error\":\"bad-args\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            char *sys_txt = read_text_file(sys_path);
+            char *usr_txt = read_text_file(usr_path);
+            if (!sys_txt || !usr_txt) {
+                free(sys_txt); free(usr_txt);
+                printf("{\"ok\":false,\"error\":\"read-failed\"}\n");
+                fflush(stdout);
+                continue;
+            }
+            bool prev_no_think = cfg.llm_disable_thinking;
+            cfg.llm_disable_thinking = (allow_think == 0);
+            float temp = (temp_x100 > 0) ? ((float)temp_x100 / 100.0f) : 0.0f;
+            RosieGemmaLastStats st;
+            char *resp = rosie_gemma_generate_text(&cfg, sys_txt, usr_txt, temp, max_tok, NULL, NULL);
+            cfg.llm_disable_thinking = prev_no_think;
+            rosie_gemma_get_last_stats(&st);
+            printf("{\"ok\":%s,\"encode_ms\":%.1f,\"total_ms\":%.1f,\"text\":",
+                   resp ? "true" : "false", st.encode_ms, st.total_ms);
+            print_json_escaped(resp ? resp : "");
+            printf("}\n");
+            fflush(stdout);
+            free(resp); free(sys_txt); free(usr_txt);
         } else if (strncmp(line, "TEXT ", 5) == 0) {
             int max_tok = 64;
             char sys_path[512] = "", usr_path[512] = "";
