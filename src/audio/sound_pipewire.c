@@ -52,9 +52,9 @@ static void on_sfx_process(void *userdata) {
         if (copy < (size_t)max_frames) {
             memset(dst + copy, 0, ((size_t)max_frames - copy) * sizeof(float));
             job->tail_empty++;
-            /* Let PipeWire drain its hardware playback ring completely before closing stream
-             * (~350 ms for speech streams so endings never clip, while barge-in exits in <20 ms!). */
-            int drain_need = (job->total > (size_t)(job->sample_rate / 2)) ? 18 : 5;
+            /* Let PipeWire drain its hardware playback ring cleanly without dead air
+             * (~115 ms for speech streams so endings never clip while mic handoff feels instant!). */
+            int drain_need = (job->total > (size_t)(job->sample_rate / 2)) ? 5 : 4;
             if (cancelled || job->tail_empty >= drain_need) {
                 atomic_store(&job->done, true);
                 pw_thread_loop_signal(job->loop, false);

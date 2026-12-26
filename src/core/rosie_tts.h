@@ -92,6 +92,19 @@ bool rosie_tts_speak_async(RosieTts *tts,
                            RosieTtsDoneCb on_done,
                            void *userdata);
 
+/* Append a streamed sentence to the TTS FIFO queue WITHOUT interrupting ongoing speech.
+ * Used for real-time sentence-streaming TTS while the LLM is still generating later sentences. */
+bool rosie_tts_enqueue_async(RosieTts *tts,
+                             const RosieConfig *cfg,
+                             const char *text,
+                             const char *lang);
+
+/* Mark the end of a streamed TTS turn and attach `on_done` to fire as soon as the final queued
+ * sentence finishes speaking (or immediately on the worker thread if already drained). */
+void rosie_tts_finish_stream(RosieTts *tts,
+                             RosieTtsDoneCb on_done,
+                             void *userdata);
+
 /* Synchronous synthesis into caller-freed float32 mono PCM (`*pcm_out` at 44100 Hz).
  * Used by unit tests and `rosie speak`. Returns false if models are missing or synthesis fails. */
 bool rosie_tts_synthesize(RosieTts *tts,

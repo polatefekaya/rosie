@@ -102,6 +102,8 @@ struct RosieLinuxAgent {
     pthread_mutex_t             chat_turn_mu;
     RosieLinuxChatUiCb          chat_cb;
     void                       *chat_cb_ud;
+    RosieLinuxChatStreamTtsCb   chat_stream_tts_cb;
+    void                       *chat_stream_tts_ud;
     RosieRemoteClient          *remote_cli;
 
     /* Milestone 29: Cross-Session Persistent User Memory (`~/.local/share/rosie/memory.jsonl`) */
@@ -2736,6 +2738,14 @@ void rosie_linux_agent_set_chat_cb(RosieLinuxAgent *la, RosieLinuxChatUiCb cb, v
     pthread_mutex_unlock(&la->chat_mu);
 }
 
+void rosie_linux_agent_set_stream_tts_cb(RosieLinuxAgent *la, RosieLinuxChatStreamTtsCb cb, void *userdata) {
+    if (!la) return;
+    pthread_mutex_lock(&la->chat_mu);
+    la->chat_stream_tts_cb = cb;
+    la->chat_stream_tts_ud = userdata;
+    pthread_mutex_unlock(&la->chat_mu);
+}
+
 void rosie_linux_agent_chat_start(RosieLinuxAgent *la, const char *lang) {
     if (!la) return;
     pthread_mutex_lock(&la->chat_mu);
@@ -2909,6 +2919,8 @@ static bool execute_chat_micro_tool(RosieLinuxAgent *la, const char *tool, const
 typedef struct {
     RosieLinuxAgent *la;
     int64_t          last_push_us;
+    size_t           spoken_len;
+    char             spoken_prefix[1024];
 } ChatStreamPushCtx;
 
 static void on_chat_stream_partial(const char *partial_raw, void *ud) {
@@ -2921,10 +2933,29 @@ static void on_chat_stream_partial(const char *partial_raw, void *ud) {
     if (!rosie_chat_extract_streaming_say(partial_raw, clean, sizeof(clean))) return;
 
     sc->last_push_us = now;
+    RosieLinuxChatStreamTtsCb tts_cb = NULL;
+    void                     *tts_ud = NULL;
     pthread_mutex_lock(&sc->la->chat_mu);
     rosie_chat_set_streaming_preview(&sc->la->chat, clean);
     emit_chat_snapshot_locked(sc->la);
+    tts_cb = sc->la->chat_stream_tts_cb;
+    tts_ud = sc->la->chat_stream_tts_ud;
     pthread_mutex_unlock(&sc->la->chat_mu);
+
+    /* Real-time sentence-streaming TTS: as soon as Sentence 1 finishes streaming (and intent is
+     * safe to speak early, i.e. not "look" or "tool"), begin neural synthesis immediately while
+     * the LLM is still streaming Sentences 2 & 3! */
+    if (tts_cb && rosie_chat_stream_can_speak_early(partial_raw)) {
+        char sent[384];
+        size_t next_off = 0u;
+        while ((next_off = rosie_chat_stream_pop_sentence(clean, sc->spoken_len, sent, sizeof(sent))) > 0u) {
+            sc->spoken_len = next_off;
+            size_t copy = (next_off < sizeof(sc->spoken_prefix) - 1u) ? next_off : (sizeof(sc->spoken_prefix) - 1u);
+            memcpy(sc->spoken_prefix, clean, copy);
+            sc->spoken_prefix[copy] = '\0';
+            tts_cb(sent, tts_ud);
+        }
+    }
 }
 
 bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance, RosieChatReply *reply_out) {
@@ -3031,7 +3062,9 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
             rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, NULL, prompt, 6656u);
             pthread_mutex_unlock(&la->chat_mu);
 
-            ChatStreamPushCtx sctx = { .la = la, .last_push_us = 0 };
+            ChatStreamPushCtx sctx;
+            memset(&sctx, 0, sizeof(sctx));
+            sctx.la = la;
             ok = lx_decide_next_stream(la, rosie_chat_system_prompt(), prompt,
                                        on_chat_stream_partial, &sctx, raw, 2048u) &&
                  rosie_chat_parse_reply(raw, reply_out);
@@ -3048,7 +3081,19 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
             }
 
             /* Screen & Pointer-Aware Vision Co-Pilot inside chat */
+            ChatStreamPushCtx *final_sctx = &sctx;
+            ChatStreamPushCtx  sctx2;
+            memset(&sctx2, 0, sizeof(sctx2));
             if (ok && reply_out->look_cursor) {
+                if (sctx.spoken_len > 0u) {
+                    /* Cancel any early streamed TTS if Pass 1 ended up escalating to vision */
+                    pthread_mutex_lock(&la->chat_mu);
+                    RosieLinuxChatStreamTtsCb tcb = la->chat_stream_tts_cb;
+                    void                     *tud = la->chat_stream_tts_ud;
+                    pthread_mutex_unlock(&la->chat_mu);
+                    if (tcb) tcb(NULL, tud);
+                    sctx.spoken_len = 0u;
+                }
                 reply_out->task[0] = '\0';
                 rosie_linux_agent_chat_set_phase(la, ROSIE_CHAT_PHASE_LOOKING);
                 char vis_ans[1200] = "";
@@ -3060,7 +3105,8 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                     rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, vis_ans, prompt, 6656u);
                     pthread_mutex_unlock(&la->chat_mu);
                     RosieChatReply vis_rep;
-                    ChatStreamPushCtx sctx2 = { .la = la, .last_push_us = 0 };
+                    sctx2.la = la;
+                    final_sctx = &sctx2;
                     bool got_vis = lx_decide_next_stream(la, rosie_chat_system_prompt(), prompt,
                                                          on_chat_stream_partial, &sctx2, raw, 2048u) &&
                                    rosie_chat_parse_reply(raw, &vis_rep);
@@ -3076,10 +3122,26 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                         *reply_out = vis_rep;
                         reply_out->look_cursor = true;
                     } else {
+                        if (sctx2.spoken_len > 0u) {
+                            pthread_mutex_lock(&la->chat_mu);
+                            RosieLinuxChatStreamTtsCb tcb = la->chat_stream_tts_cb;
+                            void                     *tud = la->chat_stream_tts_ud;
+                            pthread_mutex_unlock(&la->chat_mu);
+                            if (tcb) tcb(NULL, tud);
+                            sctx2.spoken_len = 0u;
+                        }
                         memset(reply_out, 0, sizeof(*reply_out));
                         rosie_chat_sanitize_speech(vis_ans, reply_out->say, sizeof(reply_out->say));
                         reply_out->look_cursor = true;
                     }
+                }
+            }
+            if (ok && final_sctx->spoken_len > 0u && final_sctx->spoken_prefix[0]) {
+                size_t pfx_len = strlen(final_sctx->spoken_prefix);
+                /* Verify final `say` starts with the exact streamed prefix we already spoke! */
+                if (pfx_len <= strlen(reply_out->say) &&
+                    strncmp(reply_out->say, final_sctx->spoken_prefix, pfx_len) == 0) {
+                    reply_out->streamed_spoken_len = pfx_len;
                 }
             }
         }
@@ -3112,6 +3174,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
         if (execute_chat_micro_tool(la, reply_out->micro_tool, cur_lang,
                                     reply_out->say, sizeof(reply_out->say))) {
             reply_out->task[0] = '\0';
+            reply_out->streamed_spoken_len = 0u;
         }
     }
 

@@ -60,6 +60,14 @@ struct VoxCaption {
     double                expr_min_px;
     double                expr_max_px;
     double                expr_curve;
+    int                   max_words;
+    int                   max_lines;
+    double                tint_r;
+    double                tint_g;
+    double                tint_b;
+    double                last_top_y;
+    double                last_total_h;
+    bool                  has_bounds;
     double                last_dt;
     VoxSpring             mode_alpha;
     VoxSpring             mist_cx;
@@ -170,6 +178,11 @@ VoxCaption *vox_caption_new(void) {
     cap->expr_min_px = 16.0;
     cap->expr_max_px = 29.0;
     cap->expr_curve  = 1.0;
+    cap->max_words   = CAPTION_MAX_WORDS;
+    cap->max_lines   = CAPTION_MAX_LINES;
+    cap->tint_r      = 0.96;
+    cap->tint_g      = 0.97;
+    cap->tint_b      = 0.97;
     cap->last_dt     = 0.016;
     vox_spring_init(&cap->mode_alpha, 0.0, 210.0, 24.0);
     vox_spring_init(&cap->mist_cx,    0.0, 200.0, 24.0);
@@ -190,9 +203,42 @@ void vox_caption_free(VoxCaption *cap) {
 void vox_caption_clear(VoxCaption *cap) {
     if (!cap) return;
     g_ptr_array_set_size(cap->words, 0);
-    cap->mode      = VOX_CAP_HIDDEN;
-    cap->mist_init = false;
+    cap->mode       = VOX_CAP_HIDDEN;
+    cap->mist_init  = false;
+    cap->has_bounds = false;
     vox_spring_reset(&cap->mode_alpha, 0.0);
+}
+
+void vox_caption_set_limits(VoxCaption *cap, int max_words, int max_lines) {
+    if (!cap) return;
+    if (max_words > 0) cap->max_words = max_words;
+    if (max_lines > 0) cap->max_lines = max_lines;
+}
+
+void vox_caption_set_tint(VoxCaption *cap, double r, double g, double b) {
+    if (!cap) return;
+    r = CLAMP(r, 0.0, 1.0);
+    g = CLAMP(g, 0.0, 1.0);
+    b = CLAMP(b, 0.0, 1.0);
+    if (fabs(cap->tint_r - r) < 0.01 &&
+        fabs(cap->tint_g - g) < 0.01 &&
+        fabs(cap->tint_b - b) < 0.01) {
+        return;
+    }
+    cap->tint_r = r;
+    cap->tint_g = g;
+    cap->tint_b = b;
+    for (guint i = 0; i < cap->words->len; i++) {
+        AnimWord *w = (AnimWord *)g_ptr_array_index(cap->words, i);
+        w->dirty = true;
+    }
+}
+
+bool vox_caption_get_bounds(const VoxCaption *cap, double *top_y_out, double *height_out) {
+    if (!cap || !cap->has_bounds) return false;
+    if (top_y_out)  *top_y_out  = cap->last_top_y;
+    if (height_out) *height_out = cap->last_total_h;
+    return true;
 }
 
 void vox_caption_set_mapping(VoxCaption *cap, double min_px, double max_px, double curve) {
@@ -240,7 +286,8 @@ void vox_caption_set_kinetic(
 
     if (!words || count == 0) return;
 
-    size_t offset = (count > CAPTION_MAX_WORDS) ? (count - CAPTION_MAX_WORDS) : 0;
+    size_t max_w = (cap->max_words > 0) ? (size_t)cap->max_words : (size_t)CAPTION_MAX_WORDS;
+    size_t offset = (count > max_w) ? (count - max_w) : 0;
     const VoxCaptionWordInput *in = words + offset;
     size_t in_len = count - offset;
 
@@ -310,9 +357,26 @@ void vox_caption_set_plain(VoxCaption *cap, const char *utf8_text, VoxCaptionMod
     bool style_changed = (cap->mode != mode);
     cap->mode = mode;
 
-    size_t offset = (items->len > CAPTION_MAX_WORDS) ? (items->len - CAPTION_MAX_WORDS) : 0;
+    size_t max_w = (cap->max_words > 0) ? (size_t)cap->max_words : (size_t)CAPTION_MAX_WORDS;
+    size_t offset = (items->len > max_w) ? (items->len - max_w) : 0;
     const VoxCaptionWordInput *in = &g_array_index(items, VoxCaptionWordInput, offset);
     size_t in_len = items->len - offset;
+
+    /* Preserve surviving word springs even when leading words scroll off a long stream! */
+    guint old_len = cap->words->len;
+    if (offset > 0u && old_len > 0u && in_len > 0u) {
+        guint shift = 0u;
+        for (guint s = 0u; s < old_len; s++) {
+            AnimWord *ow = (AnimWord *)g_ptr_array_index(cap->words, s);
+            if (g_strcmp0(ow->text, in[0].text) == 0) {
+                shift = s;
+                break;
+            }
+        }
+        if (shift > 0u && shift < old_len) {
+            g_ptr_array_remove_range(cap->words, 0, shift);
+        }
+    }
 
     guint lcp = 0;
     guint limit = MIN(cap->words->len, (guint)in_len);
@@ -401,7 +465,7 @@ static void ensure_word_surface(VoxCaption *cap, AnimWord *w, double dev_scale) 
     pango_cairo_show_layout(wcr, layout);
 
     cairo_move_to(wcr, WORD_SURF_PAD, WORD_SURF_PAD);
-    cairo_set_source_rgba(wcr, 0.96, 0.97, 0.97, 1.0);
+    cairo_set_source_rgba(wcr, cap->tint_r, cap->tint_g, cap->tint_b, 1.0);
     pango_cairo_show_layout(wcr, layout);
 
     cairo_destroy(wcr);
@@ -508,7 +572,8 @@ void vox_caption_draw(
         g_array_append_val(lines, ln);
     }
 
-    guint first_line = (lines->len > CAPTION_MAX_LINES) ? (lines->len - CAPTION_MAX_LINES) : 0;
+    guint max_l = (cap->max_lines > 0) ? (guint)cap->max_lines : (guint)CAPTION_MAX_LINES;
+    guint first_line = (lines->len > max_l) ? (lines->len - max_l) : 0;
     if (lines->len == first_line) return;
 
     double total_h = 0.0;
@@ -523,7 +588,10 @@ void vox_caption_draw(
     double top_y = place_above
         ? (anchor_y - CAPTION_GAP_FROM_PILL - total_h)
         : (anchor_y + CAPTION_GAP_FROM_PILL);
-    if (top_y < 10.0) top_y = 10.0;
+    if (top_y < 14.0) top_y = 14.0;
+    cap->last_top_y   = top_y;
+    cap->last_total_h = total_h;
+    cap->has_bounds   = true;
 
     double dt = cap->last_dt;
     double target_mcx = anchor_x;
@@ -547,6 +615,7 @@ void vox_caption_draw(
 
     double rx = fmax(80.0, cap->mist_w.value * 0.68 + 64.0);
     double ry = fmax(28.0, cap->mist_h.value * 0.92 + 34.0);
+    if (ry > cap->mist_cy.value - 4.0) ry = fmax(24.0, cap->mist_cy.value - 4.0);
     paint_readability_mist(cap, cr, cap->mist_cx.value, cap->mist_cy.value, rx, ry, global_a);
 
     /* Fast cached bitmap blit for every visible word — aligned to left, center, or right edge! */

@@ -8850,6 +8850,52 @@ static bool test_core_m43_chat_streaming_say_and_full_multiline_display(void) {
     return true;
 }
 
+static bool test_core_m44_sentence_streaming_tts_and_queue_lifecycle(void) {
+    /* 1) Early-speech gate blocks "look" / "tool" intents (where say gets replaced)
+     *    and allows "reply" / "task" / plain-text streams immediately. */
+    ASSERT_TRUE(!rosie_chat_stream_can_speak_early("{\"intent\":\"look\",\"arg\":\"\",\"say\":\"Let me look"));
+    ASSERT_TRUE(!rosie_chat_stream_can_speak_early("{\"intent\":\"tool\",\"arg\":\"time\",\"say\":\"Checking"));
+    ASSERT_TRUE(!rosie_chat_stream_can_speak_early("<think>thinking about coffee"));
+    ASSERT_TRUE(rosie_chat_stream_can_speak_early("{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"Filter coffee"));
+    ASSERT_TRUE(rosie_chat_stream_can_speak_early("{\"intent\":\"task\",\"arg\":\"open firefox\",\"say\":\"Sure, opening"));
+    ASSERT_TRUE(rosie_chat_stream_can_speak_early("Plain text response starting now."));
+
+    /* 2) Incremental sentence popper respects decimals ("10.98"), abbreviations ("Dr.", "vs."),
+     *    waits until trailing space arrives, and advances cleanly across multiple sentences. */
+    char sent[256] = "";
+    ASSERT_EQ_INT((int)rosie_chat_stream_pop_sentence("The price is 10.98 dollars", 0u, sent, sizeof(sent)), 0);
+    ASSERT_EQ_INT((int)rosie_chat_stream_pop_sentence("Dr. Smith checked vs. tea", 0u, sent, sizeof(sent)), 0);
+    ASSERT_EQ_INT((int)rosie_chat_stream_pop_sentence("Wait until space arrives.", 0u, sent, sizeof(sent)), 0);
+
+    const char *streamed = "Filter coffee has about 95 milligrams of caffeine. "
+                           "Espresso has around 63 milligrams per shot. "
+                           "Dr. Smith recommends staying under 400 milligrams daily";
+    size_t off1 = rosie_chat_stream_pop_sentence(streamed, 0u, sent, sizeof(sent));
+    ASSERT_TRUE(off1 > 0u);
+    ASSERT_STR_EQ(sent, "Filter coffee has about 95 milligrams of caffeine.");
+
+    size_t off2 = rosie_chat_stream_pop_sentence(streamed, off1, sent, sizeof(sent));
+    ASSERT_TRUE(off2 > off1);
+    ASSERT_STR_EQ(sent, "Espresso has around 63 milligrams per shot.");
+
+    /* Third sentence has no terminal punctuation + space yet -> returns 0 (tail spoken at finish!) */
+    ASSERT_EQ_INT((int)rosie_chat_stream_pop_sentence(streamed, off2, sent, sizeof(sent)), 0);
+
+    /* 3) Streaming TTS FIFO queue lifecycle (enqueue + stop + finish_stream -> 0 ASan leaks) */
+    RosieConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    rosie_config_load(&cfg, NULL, NULL, NULL);
+    RosieTts *tts = rosie_tts_new("/tmp/nonexistent-rosie-tts-m44");
+    ASSERT_TRUE(tts != NULL);
+    ASSERT_TRUE(rosie_tts_enqueue_async(tts, &cfg, "First streamed sentence.", "en"));
+    ASSERT_TRUE(rosie_tts_enqueue_async(tts, &cfg, "Second streamed sentence.", "en"));
+    rosie_tts_stop(tts);
+    rosie_tts_finish_stream(tts, NULL, NULL);
+    rosie_tts_free(tts);
+    rosie_config_clear(&cfg);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8911,6 +8957,7 @@ int main(void) {
     run_case("m40: Dynamic Brain Slot Config & Cooperative VRAM Swap", test_core_m40_dynamic_brain_config_and_cooperative_vram_swap);
     run_case("m42: Bilingual EN+TR TTS Normalizer & Sentence Chunks",  test_core_m42_bilingual_tts_normalizer_and_sentence_chunks);
     run_case("m43: Chat Live Streaming Say & Full Multi-Line Display", test_core_m43_chat_streaming_say_and_full_multiline_display);
+    run_case("m44: Sentence-Streaming TTS Queue & Early-Speech Gate", test_core_m44_sentence_streaming_tts_and_queue_lifecycle);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

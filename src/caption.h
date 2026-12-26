@@ -49,6 +49,16 @@ void vox_caption_set_kinetic(
 /* Update expressive voice-to-typography mapping bounds & response curve live. */
 void vox_caption_set_mapping(VoxCaption *cap, double min_px, double max_px, double curve);
 
+/* Configure maximum retained words and visible wrapped lines (defaults: 28 words, 3 lines).
+ * Chat HUD raises these (e.g. 180 words, 12 lines) while dictation preview keeps its compact 3 lines. */
+void vox_caption_set_limits(VoxCaption *cap, int max_words, int max_lines);
+
+/* Set foreground glyph tint RGB [0..1] (defaults to luminous white 0.96, 0.97, 0.97). */
+void vox_caption_set_tint(VoxCaption *cap, double r, double g, double b);
+
+/* Read the vertical bounding box painted on the most recent draw pass (for positioning echoes). */
+bool vox_caption_get_bounds(const VoxCaption *cap, double *top_y_out, double *height_out);
+
 /* Update from plain UTF-8 text (e.g. token-by-token LLM stream or paused buffer). */
 void vox_caption_set_plain(VoxCaption *cap, const char *utf8_text, VoxCaptionMode mode);
 

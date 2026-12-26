@@ -1354,6 +1354,39 @@ typedef struct {
     bool           ok;
 } ChatWorkerTask;
 
+typedef struct {
+    HudApp *h;
+    char    sentence[384];
+    bool    is_cancel;
+} ChatStreamTtsMsg;
+
+static gboolean on_chat_stream_tts_main(gpointer data) {
+    ChatStreamTtsMsg *m = (ChatStreamTtsMsg *)data;
+    if (m && m->h && m->h->tts && m->h->cfg.tts_enabled) {
+        if (m->is_cancel) {
+            rosie_tts_stop(m->h->tts);
+        } else if (m->sentence[0]) {
+            rosie_tts_enqueue_async(m->h->tts, &m->h->cfg, m->sentence, "auto");
+        }
+    }
+    free(m);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_chat_stream_tts(const char *sentence, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h) return;
+    ChatStreamTtsMsg *m = (ChatStreamTtsMsg *)calloc(1u, sizeof(*m));
+    if (!m) return;
+    m->h = h;
+    if (!sentence || !*sentence) {
+        m->is_cancel = true;
+    } else {
+        rosie_strlcpy(m->sentence, sentence, sizeof(m->sentence));
+    }
+    g_idle_add(on_chat_stream_tts_main, m);
+}
+
 static gboolean on_chat_worker_done_main(gpointer data) {
     ChatWorkerTask *t = (ChatWorkerTask *)data;
     if (t && t->h) {
@@ -1367,8 +1400,19 @@ static gboolean on_chat_worker_done_main(gpointer data) {
             if (h->tts && h->cfg.tts_enabled) {
                 bool auto_l = (!t->is_look_cursor && !t->reply.end_chat &&
                                h->agent && rosie_linux_agent_is_chatting(h->agent));
-                rosie_tts_speak_async(h->tts, &h->cfg, t->reply.say, "auto",
-                                      auto_l ? on_tts_ask_done : NULL, h);
+                if (!t->is_look_cursor && t->reply.streamed_spoken_len > 0u) {
+                    size_t say_len = strlen(t->reply.say);
+                    const char *tail = (t->reply.streamed_spoken_len < say_len)
+                        ? (t->reply.say + t->reply.streamed_spoken_len) : "";
+                    while (*tail == ' ') tail++;
+                    if (*tail) {
+                        rosie_tts_enqueue_async(h->tts, &h->cfg, tail, "auto");
+                    }
+                    rosie_tts_finish_stream(h->tts, auto_l ? on_tts_ask_done : NULL, h);
+                } else {
+                    rosie_tts_speak_async(h->tts, &h->cfg, t->reply.say, "auto",
+                                          auto_l ? on_tts_ask_done : NULL, h);
+                }
             } else if (!t->is_look_cursor && !t->reply.end_chat &&
                        h->agent && rosie_linux_agent_is_chatting(h->agent)) {
                 rosie_linux_agent_chat_set_phase(h->agent, ROSIE_CHAT_PHASE_LISTENING);
@@ -2471,6 +2515,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         h->chat_hud  = rosie_chat_hud_new(app, &h->cfg, &h->theme, on_chat_hud_submit, on_chat_hud_close, h);
         rosie_chat_hud_set_tts(h->chat_hud, h->tts);
         rosie_linux_agent_set_chat_cb(h->agent, on_chat_ui_snap, h);
+        rosie_linux_agent_set_stream_tts_cb(h->agent, on_chat_stream_tts, h);
         hud_sync_remote_client(h);
     }
 }

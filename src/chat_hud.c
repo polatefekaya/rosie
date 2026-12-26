@@ -1,6 +1,7 @@
 /* First-Class 144 Hz Pill-Less Wild Rose Chat HUD (`RosieChatHud`). */
 #include "chat_hud.h"
 
+#include "caption.h"
 #include "core/rosie_base.h"
 #include "core/rosie_dock.h"
 #include "core/rosie_mascot.h"
@@ -21,9 +22,9 @@
 
 #define CHAT_INPUT_PILL_W 500.0
 #define CHAT_SURF_H       620
+#define CHAT_MAX_WORDS    180
 #define CHAT_MAX_LINES    12
-#define CHAT_LINE_STRIDE  112
-#define CHAT_LINE_CHARS   84u
+#define CHAT_MAX_WIDTH    780.0
 
 typedef struct _RosieChatCanvas {
     GtkWidget    parent_instance;
@@ -48,10 +49,10 @@ struct RosieChatHud {
     RosieChatCloseCb   on_close;
     void              *cb_userdata;
 
-    /* Living 144 Hz Wild Rose Mascot rig + smooth mood & cross-dissolve springs */
+    /* Living 144 Hz Wild Rose Mascot rig + smooth mood springs */
     RosieMascotEngine  mascot;
     RosieMascotPose    mascot_pose;
-    RosieSpring        text_xfade;   /* 0..1 liquid cross-dissolve between outgoing & incoming reply */
+    VoxCaption        *caption;      /* Shared 144 Hz live-preview kinetic word-pop caption engine */
     RosieSpring        mood_gold;    /* 0..1 warm editorial gold while inspecting cursor */
     RosieSpring        mood_sage;    /* 0..1 subtle botanical sage tint when parallel task finishes */
     RosieSpring        task_reveal;  /* 0..1 smooth float-in for calm activity whisper */
@@ -60,12 +61,8 @@ struct RosieChatHud {
     double             mic_target;
     double             idle_blink_t;
 
-    /* Dual-generation multi-line balanced captions (up to 12 lines) with flicker-free live streaming */
+    /* Live streaming text state for flicker-free word-pop animations (up to 12 lines) */
     char               cur_text[1024];
-    char               cur_lines[CHAT_MAX_LINES][CHAT_LINE_STRIDE];
-    int                cur_n_lines;
-    char               out_lines[CHAT_MAX_LINES][CHAT_LINE_STRIDE];
-    int                out_n_lines;
     bool               streaming_active;
     char               prev_user_line[96];
     char               calm_task_label[80];
@@ -162,9 +159,11 @@ static void chat_sync_display_text(RosieChatHud *h) {
     }
 
     if (strcmp(next_clean, h->cur_text) != 0) {
-        /* Detect seamless streaming extension (next_clean extends cur_text, or commits the
-         * streamed prefix): update lines in place with ZERO blur flicker! Only run the liquid
-         * cross-dissolve when a genuinely new reply replaces an old one. */
+        /* Seamless live-preview word-pop streaming:
+         * - When `next_clean` extends `cur_text` (or commits a streamed prefix), feed directly
+         *   into `VoxCaption` WITHOUT clearing so settled prefix words stay razor-sharp while
+         *   each newly streamed word glides & spring-pops in at 144 Hz!
+         * - When a genuinely new turn starts, clear first so fresh words sweep up cleanly. */
         size_t cur_len = strlen(h->cur_text);
         size_t nxt_len = strlen(next_clean);
         bool is_stream_grow =
@@ -172,28 +171,16 @@ static void chat_sync_display_text(RosieChatHud *h) {
              (h->snap.streaming || h->streaming_active) &&
              strncmp(next_clean, h->cur_text, cur_len > 12u ? cur_len - 4u : cur_len) == 0);
 
-        if (!is_stream_grow) {
-            if (h->cur_n_lines > 0 && h->cur_text[0]) {
-                h->out_n_lines = h->cur_n_lines;
-                for (int i = 0; i < h->cur_n_lines && i < CHAT_MAX_LINES; i++) {
-                    rosie_strlcpy(h->out_lines[i], h->cur_lines[i], sizeof(h->out_lines[i]));
-                }
+        if (h->caption) {
+            if (!next_clean[0]) {
+                vox_caption_clear(h->caption);
             } else {
-                h->out_n_lines = 0;
-            }
-            rosie_spring_reset(&h->text_xfade, 0.0);
-        } else {
-            h->out_n_lines = 0;
-            if (h->text_xfade.value < 0.85) {
-                rosie_spring_reset(&h->text_xfade, 1.0);
+                if (!is_stream_grow) vox_caption_clear(h->caption);
+                vox_caption_set_plain(h->caption, next_clean, VOX_CAP_STREAMING);
             }
         }
         h->streaming_active = h->snap.streaming;
         rosie_strlcpy(h->cur_text, next_clean, sizeof(h->cur_text));
-        h->cur_n_lines = rosie_chat_wrap_caption(
-            h->cur_text, CHAT_MAX_LINES, CHAT_LINE_CHARS,
-            &h->cur_lines[0][0], CHAT_LINE_STRIDE
-        );
     } else {
         h->streaming_active = h->snap.streaming;
     }
@@ -335,92 +322,45 @@ static void rosie_chat_canvas_snapshot(GtkWidget *widget, GtkSnapshot *snap) {
     vox_dock_paint_soft_mist(h->dock_r, cr, cx, mascot_cy, 128.0, 46.0, 0.44 * ep);
     vox_render_mascot_rose(cr, cx, mascot_cy, mascot_r, &h->mascot_pose, acc_ptr, use_accent);
 
-    /* Liquid cross-dissolve floating conversation stream (ZERO boxes or coded prefixes!) */
-    double xt = CLAMP(h->text_xfade.value, 0.0, 1.0);
-    bool xmoving = fabs(h->text_xfade.velocity) > 0.015 || fabs(1.0 - xt) > 0.004;
-
-    int n_main = h->cur_n_lines > 0 ? h->cur_n_lines : 1;
-    const double line_h = (n_main > 5) ? 20.5 : 22.0;
-    double extra_h = (double)(n_main - 1) * line_h;
-
     /* Reserve a calm floating slot for the breathing activity whisper when multitasking */
     double task_a = CLAMP(h->task_reveal.value, 0.0, 1.0);
     bool has_task_whisper = (h->calm_task_label[0] != '\0' && task_a > 0.02);
     double task_y = mascot_cy + dir * 46.0;
-    double base_y = has_task_whisper ? (mascot_cy + dir * (48.0 + 26.0 * task_a))
-                                     : (mascot_cy + dir * 52.0);
-    double top_line_y = above ? (base_y - extra_h) : base_y;
-    /* Keep multi-line replies cleanly inside the 620px transparent surface */
-    if (above && top_line_y < 24.0) top_line_y = 24.0;
-    if (!above && top_line_y + extra_h > (double)sh - 24.0) {
-        top_line_y = fmax(24.0, (double)sh - 24.0 - extra_h);
+
+    /* Live-preview-grade 144 Hz Kinetic Word-Pop Caption (exact typography, spacing, drop shadow,
+     * billowing 1/4-res readability mist, and per-word spring animations as dictation preview!) */
+    if (h->caption && vox_caption_has_text(h->caption)) {
+        double tr = 0.96, tg = 0.97, tb = 0.98;
+        if (h->snap.phase == ROSIE_CHAT_PHASE_LOOKING) {
+            tr = 1.00; tg = 0.90; tb = 0.62;
+        } else if (h->snap.phase == ROSIE_CHAT_PHASE_THINKING && !h->snap.streaming) {
+            tr = 0.90; tg = 0.93; tb = 0.98;
+        }
+        vox_caption_set_tint(h->caption, tr, tg, tb);
+        double cap_anchor_y = has_task_whisper
+            ? (mascot_cy + dir * (54.0 + 24.0 * task_a))
+            : (mascot_cy + dir * 34.0);
+        vox_caption_draw(h->caption, cr, cx, cap_anchor_y, CHAT_MAX_WIDTH, above, VOX_CAP_ALIGN_CENTER);
     }
-    double user_y     = above ? (top_line_y - 24.0) : (top_line_y + extra_h + 24.0);
 
-    /* Clamped atmospheric readability mist (<=0.62 alpha -> Hyprland blurs ONLY input pill!) */
-    double mist_cy = top_line_y + extra_h * 0.5 + dir * 8.0;
-    double mist_ry = (n_main > 1) ? (76.0 + extra_h * 0.62) : 66.0;
-    double max_ry_top = mist_cy - 6.0;
-    double max_ry_bot = (double)sh - mist_cy - 6.0;
-    if (mist_ry > max_ry_top) mist_ry = fmax(24.0, max_ry_top);
-    if (mist_ry > max_ry_bot) mist_ry = fmax(24.0, max_ry_bot);
-
-    vox_dock_paint_soft_mist(
-        h->dock_r, cr, cx, mist_cy,
-        (n_main > 4) ? 560.0 : ((n_main > 1) ? 500.0 : 370.0),
-        mist_ry,
-        0.58 * ep
-    );
-
-    /* A) Outgoing primary lines lifting & dissolving softly into optical DoF blur */
-    if (xmoving && h->out_n_lines > 0 && xt < 0.96) {
-        double out_a = pow(1.0 - xt, 1.35) * 0.66 * ep;
-        double out_blur = CLAMP(xt * 0.72, 0.0, 1.0);
-        double out_shift = dir * (22.0 * xt);
-        double out_extra = (double)(h->out_n_lines - 1) * line_h;
-        double out_top = above ? (base_y - out_extra) : base_y;
-        int out_pt = (h->out_n_lines > 1) ? 12 : 13;
-        for (int li = 0; li < h->out_n_lines; li++) {
+    /* Quiet user utterance echo — floats cleanly above/below the kinetic caption while thinking/looking */
+    double ue_a = CLAMP(h->user_echo.value, 0.0, 1.0);
+    if (ue_a > 0.02 && h->prev_user_line[0] &&
+        g_ascii_strncasecmp(h->prev_user_line, h->cur_text, 20) != 0) {
+        double cap_top = mascot_cy + dir * 72.0;
+        double cap_h   = 26.0;
+        (void)vox_caption_get_bounds(h->caption, &cap_top, &cap_h);
+        double user_y = above ? (cap_top - 22.0) : (cap_top + cap_h + 22.0);
+        if (user_y > 20.0 && user_y < (double)sh - 20.0) {
             vox_dock_draw_text_dof(
-                h->dock_r, cr, h->out_lines[li], cx, out_top + (double)li * line_h + out_shift, 0,
-                out_pt, PANGO_WEIGHT_SEMIBOLD, 1.0 - 0.05 * xt, out_blur,
-                0.92, 0.94, 0.98, out_a, true, true
+                h->dock_r, cr, h->prev_user_line, cx, user_y, 0,
+                11, PANGO_WEIGHT_NORMAL, 0.96, 0.22 + (1.0 - ue_a) * 0.42,
+                0.88, 0.90, 0.95, 0.48 * ue_a * ep, true, false
             );
         }
     }
 
-    /* B) Incoming primary Rosie reply gliding smoothly into crisp focus */
-    double pr = 0.98, pg = 0.99, pb = 1.00;
-    if (h->snap.phase == ROSIE_CHAT_PHASE_LOOKING) { pr = 1.00; pg = 0.90; pb = 0.62; }
-    else if (h->snap.phase == ROSIE_CHAT_PHASE_THINKING) { pr = 0.92; pg = 0.94; pb = 0.98; }
-
-    double in_a     = pow(xt, 0.80) * 0.98 * ep;
-    double in_blur  = CLAMP((1.0 - xt) * 0.44, 0.0, 1.0);
-    double in_shift = -dir * (12.0 * (1.0 - xt));
-    double in_scale = 0.95 + 0.05 * xt;
-    int main_pt     = (n_main > 1) ? 12 : 13;
-
-    for (int li = 0; li < h->cur_n_lines; li++) {
-        vox_dock_draw_text_dof(
-            h->dock_r, cr, h->cur_lines[li], cx, top_line_y + (double)li * line_h + in_shift, 0,
-            main_pt, PANGO_WEIGHT_SEMIBOLD, in_scale, in_blur,
-            pr, pg, pb, in_a, true, xmoving
-        );
-    }
-
-    /* C) Quiet user utterance echo — visible softly while thinking/looking, then dissolves out */
-    double ue_a = CLAMP(h->user_echo.value, 0.0, 1.0);
-    if (ue_a > 0.02 && h->prev_user_line[0] &&
-        g_ascii_strncasecmp(h->prev_user_line, h->cur_text, 20) != 0 &&
-        user_y > 24.0 && user_y < (double)sh - 24.0) {
-        vox_dock_draw_text_dof(
-            h->dock_r, cr, h->prev_user_line, cx, user_y, 0,
-            10, PANGO_WEIGHT_NORMAL, 0.94, 0.28 + (1.0 - ue_a) * 0.45,
-            0.88, 0.90, 0.95, 0.46 * ue_a * ep, true, xmoving
-        );
-    }
-
-    /* D) Calm high-level activity whisper with glowing breathing status dot (no raw atomic spam!) */
+    /* Calm high-level activity whisper (no raw atomic spam!) */
     if (has_task_whisper) {
         VoxRgb dot_col = h->snap.task_running
             ? mood_pal[2]
@@ -479,7 +419,7 @@ static gboolean on_chat_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userda
     }
 
     bool closed_settled = rosie_dock_step(&h->dock, dt, CHAT_INPUT_PILL_W);
-    rosie_spring_step(&h->text_xfade, 1.0, dt);
+    if (h->caption) vox_caption_step(h->caption, dt);
     rosie_spring_step(&h->mic_spring, h->mic_target, dt);
 
     /* Celebratory sage-mint glow lasts 2.8s after a background task finishes, then fades back to rose! */
@@ -551,9 +491,8 @@ static gboolean on_chat_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userda
         h->visible = false;
         h->dock.closing = false;
         h->cur_text[0] = '\0';
-        h->cur_n_lines = 0;
-        h->out_n_lines = 0;
         h->prev_user_line[0] = '\0';
+        if (h->caption) vox_caption_clear(h->caption);
         gtk_widget_set_visible(h->win, FALSE);
         chat_stop_ticking(h);
         return G_SOURCE_REMOVE;
@@ -614,10 +553,11 @@ RosieChatHud *rosie_chat_hud_new(GtkApplication    *app,
     h->on_close    = on_close;
     h->cb_userdata = userdata;
     h->dock_r      = vox_dock_renderer_new();
+    h->caption     = vox_caption_new();
+    vox_caption_set_limits(h->caption, CHAT_MAX_WORDS, CHAT_MAX_LINES);
 
     rosie_dock_init(&h->dock, CHAT_INPUT_PILL_W, 0, 0);
     rosie_mascot_init(&h->mascot, 7);
-    rosie_spring_init(&h->text_xfade,  1.0, 210.0, 28.5);
     rosie_spring_init(&h->mood_gold,   0.0, 120.0, 22.0);
     rosie_spring_init(&h->mood_sage,   0.0, 120.0, 22.0);
     rosie_spring_init(&h->task_reveal, 0.0, 180.0, 26.0);
@@ -690,6 +630,7 @@ void rosie_chat_hud_free(RosieChatHud *hud) {
         g_clear_object(&hud->css_provider);
     }
     if (hud->win) gtk_window_destroy(GTK_WINDOW(hud->win));
+    vox_caption_free(hud->caption);
     vox_dock_renderer_free(hud->dock_r);
     g_free(hud);
 }

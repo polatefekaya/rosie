@@ -85,6 +85,7 @@ typedef struct {
     char micro_tool[32];   /* optional 0-step instant tool: ""|"time"|"media_toggle"|"media_next"|"media_prev"|"clipboard_read" */
     bool look_cursor;      /* true if model wants a live cursor-ROI visual inspection */
     bool end_chat;         /* true if user wants to end continuous chat mode */
+    size_t streamed_spoken_len; /* bytes of `say` already enqueued to streaming TTS during generation */
 } RosieChatReply;
 
 /* Lifecycle & state transitions */
@@ -166,6 +167,16 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out);
  * Returns true once at least 1 spoken character is ready for real-time HUD streaming.
  */
 bool rosie_chat_extract_streaming_say(const char *partial_raw, char *out, size_t out_cap);
+
+/* True when a partial streaming chat reply is safe to speak aloud sentence-by-sentence
+ * (returns false for `"intent":"look"` / `"intent":"tool"` where `say` will be replaced!). */
+bool rosie_chat_stream_can_speak_early(const char *partial_raw);
+
+/* Pop the next complete sentence from `full_say` starting at `spoken_offset` (respecting decimals
+ * like "10.98" and abbreviations like "Dr."/"vs."). Returns the new byte offset if a complete
+ * sentence was copied into `sent_out`, or 0 if no complete sentence boundary is ready yet. */
+size_t rosie_chat_stream_pop_sentence(const char *full_say, size_t spoken_offset,
+                                      char *sent_out, size_t sent_cap);
 
 /* True if a Pass-2 chat reply (after VISUAL_CONTEXT was already supplied) erroneously tried to
  * re-trigger look_cursor or spoke filler like "Let me take a look" instead of answering. */

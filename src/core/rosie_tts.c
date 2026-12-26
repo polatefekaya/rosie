@@ -38,6 +38,7 @@
 #define TTS_LDIM          24
 #define TTS_LATENT_DIM    (TTS_LDIM * TTS_COMPRESS) /* 144 */
 #define TTS_CHUNK_SIZE    (TTS_BASE_CHUNK * TTS_COMPRESS) /* 3072 */
+#define TTS_QUEUE_CAP     16u
 
 typedef struct {
     char           text[1536];
@@ -49,7 +50,6 @@ typedef struct {
     int            steps;
     RosieTtsDoneCb on_done;
     void          *userdata;
-    bool           valid;
 } TtsJob;
 
 struct RosieTts {
@@ -86,7 +86,13 @@ struct RosieTts {
     atomic_int_fast64_t last_spoke_end_us;
     RosieTtsRemoteFn remote_fn;
     void            *remote_ud;
-    TtsJob          pending;
+    TtsJob          queue[TTS_QUEUE_CAP];
+    size_t          q_head;
+    size_t          q_count;
+    RosieTtsDoneCb  stream_done_cb;
+    void           *stream_done_ud;
+    bool            stream_done_pending;
+    bool            stream_active;
 };
 
 /* ---------- Pure-C17 Locale-Safe JSON Number Array Helpers ---------- */
@@ -924,9 +930,9 @@ static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *
         float *wptr = NULL;
         if (api->GetTensorShapeElementCount(winfo, &total_wav) == NULL &&
             api->GetTensorMutableData(v_wav, (void **)&wptr) == NULL && wptr && total_wav > 0u) {
-            /* Keep the full vocoder release tail (never clip the final syllable!) + 180 ms clean pad */
+            /* Keep the full vocoder release tail (never clip the final syllable!) + 40 ms clean pad */
             size_t take = total_wav;
-            size_t pad  = (size_t)(ROSIE_TTS_SAMPLE_RATE / 5); /* 200 ms clean silence pad */
+            size_t pad  = (size_t)(ROSIE_TTS_SAMPLE_RATE / 25); /* 40 ms clean silence pad */
             float *out_pcm = (float *)calloc(take + pad, sizeof(float));
             if (out_pcm) {
                 float gain = (volume >= 0.05f && volume <= 1.2f) ? volume : 0.85f;
@@ -1327,14 +1333,29 @@ static void *tts_worker_main(void *arg) {
     RosieTts *t = (RosieTts *)arg;
     for (;;) {
         pthread_mutex_lock(&t->mu);
-        while (!t->pending.valid && !t->prewarm_req && !t->shutdown_req) {
+        while (t->q_count == 0u && !t->stream_done_pending && !t->prewarm_req && !t->shutdown_req) {
             pthread_cond_wait(&t->cv, &t->mu);
         }
         if (t->shutdown_req) {
             pthread_mutex_unlock(&t->mu);
             break;
         }
-        if (t->prewarm_req && !t->pending.valid) {
+        if (t->q_count == 0u && t->stream_done_pending) {
+            RosieTtsDoneCb done_cb = t->stream_done_cb;
+            void          *done_ud = t->stream_done_ud;
+            t->stream_done_cb      = NULL;
+            t->stream_done_ud      = NULL;
+            t->stream_done_pending = false;
+            t->stream_active       = false;
+            bool ok_done = !atomic_load(&t->stop_req);
+            pthread_mutex_unlock(&t->mu);
+            if (done_cb) {
+                if (ok_done) rosie_sleep_ms(45);
+                done_cb(ok_done, done_ud);
+            }
+            continue;
+        }
+        if (t->prewarm_req && t->q_count == 0u) {
             t->prewarm_req = false;
 #ifdef ROSIE_HAS_ONNX
             char pv[64];
@@ -1344,8 +1365,9 @@ static void *tts_worker_main(void *arg) {
             pthread_mutex_unlock(&t->mu);
             continue;
         }
-        TtsJob job = t->pending;
-        t->pending.valid = false;
+        TtsJob job = t->queue[t->q_head];
+        t->q_head  = (t->q_head + 1u) % TTS_QUEUE_CAP;
+        t->q_count--;
         atomic_store(&t->stop_req, false);
         atomic_store(&t->speaking, true);
         pthread_mutex_unlock(&t->mu);
@@ -1413,12 +1435,31 @@ static void *tts_worker_main(void *arg) {
         free(cur_pcm);
 
         bool completed = all_ok && !atomic_load(&t->stop_req);
+        pthread_mutex_lock(&t->mu);
+        if (completed && t->q_count > 0u && !job.on_done) {
+            /* Seamless sentence-to-sentence streaming: keep `speaking = true` and drain next! */
+            pthread_mutex_unlock(&t->mu);
+            continue;
+        }
         atomic_store(&t->last_spoke_end_us, rosie_time_monotonic_us());
         atomic_store(&t->speaking, false);
-        if (job.on_done) {
-            /* Room-reverb settle before firing auto-listen so mic never hears speaker echo! */
-            if (completed) rosie_sleep_ms(320);
-            job.on_done(completed, job.userdata);
+        RosieTtsDoneCb done_cb = job.on_done;
+        void          *done_ud = job.userdata;
+        if (!done_cb && t->stream_done_pending) {
+            done_cb = t->stream_done_cb;
+            done_ud = t->stream_done_ud;
+            t->stream_done_cb      = NULL;
+            t->stream_done_ud      = NULL;
+            t->stream_done_pending = false;
+            t->stream_active       = false;
+        }
+        pthread_mutex_unlock(&t->mu);
+
+        if (done_cb) {
+            /* Crisp ~45 ms settle (combined with ~115 ms PipeWire drain + 40 ms pad -> ~180 ms
+             * total handoff, zero awkward 1-second silence gap before opening the mic!). */
+            if (completed) rosie_sleep_ms(45);
+            done_cb(completed, done_ud);
         }
     }
     return NULL;
@@ -1446,7 +1487,12 @@ void rosie_tts_free(RosieTts *tts) {
     atomic_store(&tts->stop_req, true);
     pthread_mutex_lock(&tts->mu);
     tts->shutdown_req = true;
-    tts->pending.valid = false;
+    tts->q_head = 0u;
+    tts->q_count = 0u;
+    tts->stream_done_cb = NULL;
+    tts->stream_done_ud = NULL;
+    tts->stream_done_pending = false;
+    tts->stream_active = false;
     pthread_cond_broadcast(&tts->cv);
     pthread_mutex_unlock(&tts->mu);
     if (tts->worker_alive) pthread_join(tts->worker, NULL);
@@ -1494,7 +1540,12 @@ void rosie_tts_stop(RosieTts *tts) {
     if (!tts) return;
     atomic_store(&tts->stop_req, true);
     pthread_mutex_lock(&tts->mu);
-    tts->pending.valid = false;
+    tts->q_head = 0u;
+    tts->q_count = 0u;
+    tts->stream_done_cb = NULL;
+    tts->stream_done_ud = NULL;
+    tts->stream_done_pending = false;
+    tts->stream_active = false;
     pthread_mutex_unlock(&tts->mu);
 }
 
@@ -1611,6 +1662,32 @@ void rosie_tts_release_gpu_memory(const RosieConfig *cfg) {
 #endif
 }
 
+static void tts_fill_job(TtsJob *j,
+                         const RosieConfig *cfg,
+                         const char *text,
+                         const char *lang,
+                         RosieTtsDoneCb on_done,
+                         void *userdata) {
+    memset(j, 0, sizeof(*j));
+    rosie_strlcpy(j->engine, (cfg && cfg->tts_engine && *cfg->tts_engine) ? cfg->tts_engine : "supertonic3",
+                  sizeof(j->engine));
+    const char *fb = (cfg && cfg->primary_language && *cfg->primary_language) ? cfg->primary_language : "en";
+    const char *dl = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
+        ? lang : rosie_tts_detect_lang(text, fb);
+    rosie_tts_normalize_spoken(text, dl, j->text, sizeof(j->text));
+    if (!j->text[0]) {
+        rosie_strlcpy(j->text, text, sizeof(j->text));
+    }
+    rosie_strlcpy(j->lang, dl, sizeof(j->lang));
+    rosie_strlcpy(j->voice, (cfg && cfg->tts_voice && *cfg->tts_voice) ? cfg->tts_voice : "F1",
+                  sizeof(j->voice));
+    j->speed    = cfg ? (float)cfg->tts_speed : 1.08f;
+    j->volume   = cfg ? (float)cfg->tts_volume : 0.85f;
+    j->steps    = cfg ? cfg->tts_steps : 5;
+    j->on_done  = on_done;
+    j->userdata = userdata;
+}
+
 bool rosie_tts_speak_async(RosieTts *tts,
                            const RosieConfig *cfg,
                            const char *text,
@@ -1623,26 +1700,53 @@ bool rosie_tts_speak_async(RosieTts *tts,
     /* Interrupt any prior utterance cleanly so latest question/update speaks right away */
     atomic_store(&tts->stop_req, true);
     pthread_mutex_lock(&tts->mu);
-    memset(&tts->pending, 0, sizeof(tts->pending));
-    rosie_strlcpy(tts->pending.engine, (cfg && cfg->tts_engine && *cfg->tts_engine) ? cfg->tts_engine : "supertonic3",
-                  sizeof(tts->pending.engine));
-    const char *fb = (cfg && cfg->primary_language && *cfg->primary_language) ? cfg->primary_language : "en";
-    const char *dl = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
-        ? lang : rosie_tts_detect_lang(text, fb);
-    rosie_tts_normalize_spoken(text, dl, tts->pending.text, sizeof(tts->pending.text));
-    if (!tts->pending.text[0]) {
-        rosie_strlcpy(tts->pending.text, text, sizeof(tts->pending.text));
-    }
-    rosie_strlcpy(tts->pending.lang, dl, sizeof(tts->pending.lang));
-    rosie_strlcpy(tts->pending.voice, (cfg && cfg->tts_voice && *cfg->tts_voice) ? cfg->tts_voice : "F1",
-                  sizeof(tts->pending.voice));
-    tts->pending.speed    = cfg ? (float)cfg->tts_speed : 1.08f;
-    tts->pending.volume   = cfg ? (float)cfg->tts_volume : 0.85f;
-    tts->pending.steps    = cfg ? cfg->tts_steps : 5;
-    tts->pending.on_done  = on_done;
-    tts->pending.userdata = userdata;
-    tts->pending.valid    = true;
+    tts->q_head              = 0u;
+    tts->q_count             = 0u;
+    tts->stream_done_cb      = NULL;
+    tts->stream_done_ud      = NULL;
+    tts->stream_done_pending = false;
+    tts->stream_active       = false;
+    tts_fill_job(&tts->queue[0], cfg, text, lang, on_done, userdata);
+    tts->q_count             = 1u;
     pthread_cond_signal(&tts->cv);
     pthread_mutex_unlock(&tts->mu);
     return true;
+}
+
+bool rosie_tts_enqueue_async(RosieTts *tts,
+                             const RosieConfig *cfg,
+                             const char *text,
+                             const char *lang) {
+    if (!tts || !text || !*text || !tts->worker_alive) return false;
+    if (cfg && !cfg->tts_enabled) return false;
+
+    pthread_mutex_lock(&tts->mu);
+    if (tts->q_count >= TTS_QUEUE_CAP) {
+        pthread_mutex_unlock(&tts->mu);
+        return false;
+    }
+    size_t idx = (tts->q_head + tts->q_count) % TTS_QUEUE_CAP;
+    tts_fill_job(&tts->queue[idx], cfg, text, lang, NULL, NULL);
+    tts->q_count++;
+    tts->stream_active       = true;
+    tts->stream_done_pending = false;
+    pthread_cond_signal(&tts->cv);
+    pthread_mutex_unlock(&tts->mu);
+    return true;
+}
+
+void rosie_tts_finish_stream(RosieTts *tts,
+                             RosieTtsDoneCb on_done,
+                             void *userdata) {
+    if (!tts || !tts->worker_alive) return;
+    pthread_mutex_lock(&tts->mu);
+    if (!tts->stream_active) {
+        pthread_mutex_unlock(&tts->mu);
+        return;
+    }
+    tts->stream_done_cb      = on_done;
+    tts->stream_done_ud      = userdata;
+    tts->stream_done_pending = true;
+    pthread_cond_signal(&tts->cv);
+    pthread_mutex_unlock(&tts->mu);
 }

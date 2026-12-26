@@ -833,6 +833,105 @@ bool rosie_chat_extract_streaming_say(const char *partial_raw, char *out, size_t
     return out[0] != '\0';
 }
 
+bool rosie_chat_stream_can_speak_early(const char *partial_raw) {
+    if (!partial_raw || !*partial_raw) return false;
+    char *cleaned = strip_reasoning_blocks(partial_raw);
+    const char *p = cleaned ? cleaned : partial_raw;
+    while (*p && isspace((unsigned char)*p)) p++;
+
+    if (strncmp(p, "```", 3) == 0) {
+        const char *nl = strchr(p + 3, '\n');
+        if (!nl) { free(cleaned); return false; }
+        p = nl + 1;
+        while (*p && isspace((unsigned char)*p)) p++;
+    }
+    if (!*p) { free(cleaned); return false; }
+
+    if (*p == '{') {
+        char intent_s[32] = "";
+        if (chat_extract_json_str(p, "intent", intent_s, sizeof(intent_s)) && intent_s[0]) {
+            bool block = (rosie_str_ieq(intent_s, "look") ||
+                          rosie_str_ieq(intent_s, "look_cursor") ||
+                          rosie_str_ieq(intent_s, "tool") ||
+                          rosie_str_ieq(intent_s, "micro_tool"));
+            free(cleaned);
+            return !block;
+        }
+        /* Legacy 9-field JSON: allow early speech only once `"say"` is present and neither
+         * `"look_cursor": true` nor a non-empty `"micro_tool"` appeared before it. */
+        bool has_look = false;
+        (void)chat_extract_json_bool(p, "look_cursor", &has_look);
+        char mt[32] = "";
+        (void)chat_extract_json_str(p, "micro_tool", mt, sizeof(mt));
+        bool ok = (!has_look && !mt[0] && strstr(p, "\"say\"") != NULL);
+        free(cleaned);
+        return ok;
+    }
+
+    if (*p == '<' && (strncmp(p, "<think", 6) == 0 || strncmp(p, "<|thought", 9) == 0)) {
+        free(cleaned);
+        return false;
+    }
+    free(cleaned);
+    return true;
+}
+
+static bool chat_is_stream_sentence_end(const char *s, size_t i) {
+    char c = s[i - 1u];
+    if (c != '.' && c != '!' && c != '?') return false;
+    if (s[i] != ' ' && s[i] != '\n' && s[i] != '\t') return false;
+    if (c == '.') {
+        /* Never split decimals ("10.98", "v3.5"), ellipsis ("..."), single initials ("J. K."),
+         * or common abbreviations ("Dr.", "Mr.", "Ms.", "vs.", "St."). */
+        if (i >= 2u && s[i - 2u] == '.') return false;
+        if (i >= 2u && isdigit((unsigned char)s[i - 2u]) && isdigit((unsigned char)s[i + 1u])) return false;
+        if (i >= 2u && isalpha((unsigned char)s[i - 2u]) &&
+            (i == 2u || isspace((unsigned char)s[i - 3u]))) return false;
+        if (i >= 3u && (i == 3u || isspace((unsigned char)s[i - 4u]))) {
+            if ((s[i - 3u] == 'D' && s[i - 2u] == 'r') ||
+                (s[i - 3u] == 'M' && (s[i - 2u] == 'r' || s[i - 2u] == 's')) ||
+                (s[i - 3u] == 'v' && s[i - 2u] == 's') ||
+                (s[i - 3u] == 'S' && s[i - 2u] == 't')) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+size_t rosie_chat_stream_pop_sentence(const char *full_say, size_t spoken_offset,
+                                      char *sent_out, size_t sent_cap) {
+    if (!full_say || !sent_out || sent_cap < 4u) return 0u;
+    sent_out[0] = '\0';
+    size_t total = strlen(full_say);
+    if (spoken_offset >= total) return 0u;
+
+    size_t start = spoken_offset;
+    while (start < total && isspace((unsigned char)full_say[start])) start++;
+    if (start >= total) return 0u;
+
+    const char *sub = full_say + start;
+    size_t rem = total - start;
+    if (rem < 16u) return 0u;
+
+    /* Require at least 14 chars + trailing whitespace after punctuation so we never clip a decimal
+     * or tiny fragment mid-token while the LLM is still streaming the next word. */
+    for (size_t i = 14u; i < rem; i++) {
+        if (chat_is_stream_sentence_end(sub, i)) {
+            size_t copy = i;
+            if (copy >= sent_cap) copy = sent_cap - 1u;
+            while (copy > 0u && ((unsigned char)sub[copy] & 0xC0u) == 0x80u) copy--;
+            memcpy(sent_out, sub, copy);
+            sent_out[copy] = '\0';
+            rosie_str_trim_inplace(sent_out);
+            size_t next_off = start + i;
+            while (next_off < total && isspace((unsigned char)full_say[next_off])) next_off++;
+            return sent_out[0] ? next_off : 0u;
+        }
+    }
+    return 0u;
+}
+
 void rosie_chat_summarize_activity(const char *raw_status, bool task_running, char *out, size_t cap) {
     if (!out || cap == 0u) return;
     out[0] = '\0';
