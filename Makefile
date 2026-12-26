@@ -201,8 +201,11 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_ledger.c \
              src/core/rosie_cu_presence.c \
              src/core/rosie_cu_queue.c \
+             src/core/rosie_cu_desktop_ctx.c \
+             src/core/rosie_memory.c \
              src/core/rosie_skills.c \
              src/core/rosie_chat.c \
+             src/core/rosie_agent_parse.c \
              src/core/rosie_agent.c \
              src/core/rosie_tts.c
 

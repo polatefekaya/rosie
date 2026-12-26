@@ -66,6 +66,8 @@ typedef struct {
     const char *name;
     bool (*click)(int32_t x, int32_t y, int button, bool double_click);
     bool (*drag)(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t duration_ms);
+    bool (*drag_ex)(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                    int button, const char *modifier, uint32_t duration_ms);
     bool (*scroll)(int32_t x, int32_t y, int32_t dx, int32_t dy);
     bool (*type_utf8)(const char *text);
     bool (*key_combo)(const char *combo);

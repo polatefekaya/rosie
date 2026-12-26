@@ -15,6 +15,8 @@ static const char *const k_chat_sys_prompt =
     "- Respond in the SAME language the user spoke (e.g. English or Turkish).\n"
     "- Keep \"say\" crisp, friendly, and spoken-natural (1 to 3 short sentences, zero markdown, zero bullets, zero code blocks).\n"
     "- DESKTOP_CONTEXT (when present) tells you the user's current active app, window title, open windows, and open browser tabs—use it naturally to understand what they mean by \"this window\", \"this tab\", or \"what I have open\", without reciting it unprompted.\n"
+    "- USER_MEMORY (when present) stores durable user preferences/facts across sessions. If the user explicitly asks you to remember a preference/path/habit, put \"key=value\" in \"remember\". If they ask you to forget something, put the keyword in \"forget\".\n"
+    "- For instant 0-step utilities (current time/date, pause/resume/next/previous music, reading clipboard), set \"micro_tool\" to \"time\", \"media_toggle\", \"media_next\", \"media_prev\", or \"clipboard_read\" with \"task\":\"\" instead of launching a full desktop agent!\n"
     "- If the user asks about ANYTHING visible on their screen (reading text, explaining code/notebook, checking a panel, numbers, errors, status, or what is under their mouse):\n"
     "    * If VISUAL_CONTEXT is NOT yet provided: set \"look_cursor\":true, leave \"task\":\"\", and give a brief \"say\" like \"Let me take a look.\".\n"
     "    * If VISUAL_CONTEXT IS already provided: answer directly using ONLY the facts in VISUAL_CONTEXT, with \"task\":\"\" and \"look_cursor\":false. Never invent numbers or details not present in VISUAL_CONTEXT.\n"
@@ -28,7 +30,7 @@ static const char *const k_chat_sys_prompt =
     "    * Set \"queue_op\" to \"add\" (append extra phase, put new phase goal in \"steer\"), \"replan\" (change remaining plan, put new target in \"steer\"), \"skip\", \"retry\", \"pause\", \"resume\", \"approve\", \"stop\", or \"resume_queue\"; OR leave \"queue_op\":\"\" and put a small hint in \"steer\".\n"
     "- If the user says goodbye or asks to stop chatting, set \"end_chat\":true and give a warm short farewell in \"say\".\n"
     "Reply ONLY with ONE compact JSON object:\n"
-    "{\"say\":\"...\",\"task\":\"\",\"steer\":\"\",\"queue_op\":\"\",\"look_cursor\":false,\"end_chat\":false}";
+    "{\"say\":\"...\",\"task\":\"\",\"steer\":\"\",\"queue_op\":\"\",\"remember\":\"\",\"forget\":\"\",\"micro_tool\":\"\",\"look_cursor\":false,\"end_chat\":false}";
 
 const char *rosie_chat_phase_name(RosieChatPhase phase) {
     switch (phase) {
@@ -215,11 +217,12 @@ const char *rosie_chat_system_prompt(void) {
     return k_chat_sys_prompt;
 }
 
-void rosie_chat_build_prompt_ex(
+void rosie_chat_build_prompt_ctx(
     const RosieChatSession *s,
     const char             *user_utterance,
     const char             *active_task_status,
     const char             *desktop_context,
+    const char             *user_memory,
     const char             *visual_context,
     char                   *out,
     size_t                  out_cap
@@ -236,6 +239,12 @@ void rosie_chat_build_prompt_ex(
         rosie_str_append_fmt(&buf, "ACTIVE_BACKGROUND_TASK: running: %s\n", s->active_task);
     } else {
         rosie_str_append(&buf, "ACTIVE_BACKGROUND_TASK: none\n");
+    }
+
+    if (user_memory && *user_memory) {
+        rosie_str_append(&buf, user_memory);
+        size_t ulen = strlen(user_memory);
+        if (ulen > 0u && user_memory[ulen - 1u] != '\n') rosie_str_append_char(&buf, '\n');
     }
 
     if (desktop_context && *desktop_context) {
@@ -279,6 +288,19 @@ void rosie_chat_build_prompt_ex(
 
     rosie_strlcpy(out, buf.data ? buf.data : "", out_cap);
     rosie_str_clear(&buf);
+}
+
+void rosie_chat_build_prompt_ex(
+    const RosieChatSession *s,
+    const char             *user_utterance,
+    const char             *active_task_status,
+    const char             *desktop_context,
+    const char             *visual_context,
+    char                   *out,
+    size_t                  out_cap
+) {
+    rosie_chat_build_prompt_ctx(s, user_utterance, active_task_status, desktop_context,
+                                NULL, visual_context, out, out_cap);
 }
 
 void rosie_chat_build_prompt(
@@ -414,6 +436,7 @@ static const char *find_best_chat_json(const char *cleaned) {
     while ((p = strchr(p, '{')) != NULL) {
         if (strstr(p, "\"say\"") || strstr(p, "\"reply\"") || strstr(p, "\"response\"") ||
             strstr(p, "\"task\"") || strstr(p, "\"steer\"") || strstr(p, "\"queue_op\"") ||
+            strstr(p, "\"remember\"") || strstr(p, "\"forget\"") || strstr(p, "\"micro_tool\"") ||
             strstr(p, "\"look_cursor\"") || strstr(p, "\"end_chat\"")) {
             best = p;
         }
@@ -438,6 +461,9 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
         bool has_task  = chat_extract_json_str(brace, "task", out->task, sizeof(out->task));
         bool has_steer = chat_extract_json_str(brace, "steer", out->steer, sizeof(out->steer));
         bool has_qop   = chat_extract_json_str(brace, "queue_op", out->queue_op, sizeof(out->queue_op));
+        bool has_rem   = chat_extract_json_str(brace, "remember", out->remember, sizeof(out->remember));
+        bool has_fgt   = chat_extract_json_str(brace, "forget", out->forget, sizeof(out->forget));
+        bool has_mt    = chat_extract_json_str(brace, "micro_tool", out->micro_tool, sizeof(out->micro_tool));
         (void)chat_extract_json_bool(brace, "look_cursor", &out->look_cursor);
         (void)chat_extract_json_bool(brace, "end_chat", &out->end_chat);
 
@@ -445,13 +471,17 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
             rosie_chat_sanitize_speech(raw_say, out->say, sizeof(out->say));
         }
 
-        if (has_say || has_task || has_steer || has_qop || out->look_cursor || out->end_chat) {
+        if (has_say || has_task || has_steer || has_qop || has_rem || has_fgt || has_mt ||
+            out->look_cursor || out->end_chat) {
             if (!out->say[0]) {
-                if (out->task[0])          rosie_strlcpy(out->say, "On it.", sizeof(out->say));
-                else if (out->queue_op[0]) rosie_strlcpy(out->say, "Updating the plan now.", sizeof(out->say));
-                else if (out->steer[0])    rosie_strlcpy(out->say, "Got it, adjusting now.", sizeof(out->say));
-                else if (out->look_cursor) rosie_strlcpy(out->say, "Let me take a look.", sizeof(out->say));
-                else if (out->end_chat)    rosie_strlcpy(out->say, "Talk soon!", sizeof(out->say));
+                if (out->task[0])            rosie_strlcpy(out->say, "On it.", sizeof(out->say));
+                else if (out->queue_op[0])   rosie_strlcpy(out->say, "Updating the plan now.", sizeof(out->say));
+                else if (out->steer[0])      rosie_strlcpy(out->say, "Got it, adjusting now.", sizeof(out->say));
+                else if (out->remember[0])   rosie_strlcpy(out->say, "Got it, I'll remember that.", sizeof(out->say));
+                else if (out->forget[0])     rosie_strlcpy(out->say, "Done, forgotten.", sizeof(out->say));
+                else if (out->micro_tool[0]) rosie_strlcpy(out->say, "Done.", sizeof(out->say));
+                else if (out->look_cursor)   rosie_strlcpy(out->say, "Let me take a look.", sizeof(out->say));
+                else if (out->end_chat)      rosie_strlcpy(out->say, "Talk soon!", sizeof(out->say));
             }
             free(cleaned);
             return out->say[0] != '\0';

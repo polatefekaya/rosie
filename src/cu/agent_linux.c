@@ -8,6 +8,7 @@
 #include "core/rosie_cu_bridges.h"
 #include "core/rosie_cu_cdp.h"
 #include "core/rosie_cu_contracts.h"
+#include "core/rosie_cu_desktop_ctx.h"
 #include "core/rosie_cu_ground.h"
 #include "core/rosie_cu_presence.h"
 #include "core/rosie_cu_pty.h"
@@ -17,6 +18,7 @@
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_tracker.h"
 #include "core/rosie_mcp.h"
+#include "core/rosie_memory.h"
 #include "core/rosie_os_services.h"
 #include "core/rosie_skills.h"
 #include "cu/vision_specialist.h"
@@ -31,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 extern const RosieCuRetinaBackend *rosie_cu_retina_backend(void);
@@ -96,6 +99,10 @@ struct RosieLinuxAgent {
     RosieLinuxChatUiCb          chat_cb;
     void                       *chat_cb_ud;
     RosieRemoteClient          *remote_cli;
+
+    /* Milestone 29: Cross-Session Persistent User Memory (`~/.local/share/rosie/memory.jsonl`) */
+    RosieUserMemory             user_mem;
+    pthread_mutex_t             user_mem_mu;
 
     /* Milestone 17+20: Universal Multi-Bridge Registry (Browser/IDE WS + PTY + MCP + Actionable A11y) */
     RosieCuBridge              *bridge;
@@ -212,7 +219,18 @@ static bool lx_list_windows(void *ctx, char *out, size_t cap) {
             ? json_object_get_string_member(obj, "title") : "";
         if (!cls || !*cls) continue;
         if (rosie_str_ieq(cls, "rosie") || rosie_str_ieq(cls, "rosie-hud")) continue;
-        rosie_str_append_fmt(&s, "  - [%s] %.68s\n", cls, title ? title : "");
+        long long ws_id = -1;
+        if (json_object_has_member(obj, "workspace")) {
+            JsonObject *wso = json_object_get_object_member(obj, "workspace");
+            if (wso && json_object_has_member(wso, "id")) {
+                ws_id = (long long)json_object_get_int_member(wso, "id");
+            }
+        }
+        if (ws_id > 0) {
+            rosie_str_append_fmt(&s, "  - [ws=%lld] [%s] %.64s\n", ws_id, cls, title ? title : "");
+        } else {
+            rosie_str_append_fmt(&s, "  - [%s] %.68s\n", cls, title ? title : "");
+        }
         shown++;
     }
     rosie_strlcpy(out, s.data ? s.data : "", cap);
@@ -975,20 +993,11 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
     if (!is_planner && !is_skill_author && !is_chat && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
         bool sparse_ui = (la->last_scene.n_nodes < 3u ||
                           strstr(user_prompt, "A11Y_ELEMENTS: (none") != NULL);
-        const int32_t max_edge = sparse_ui ? 1280 : 1120;
-        int32_t src_w = la->last_w;
-        int32_t src_h = la->last_h;
-        int32_t vw = src_w, vh = src_h;
-        int32_t max_wh = src_w > src_h ? src_w : src_h;
-        if (max_wh > max_edge) {
-            vw = (int32_t)(((int64_t)src_w * max_edge + max_wh / 2) / max_wh);
-            vh = (int32_t)(((int64_t)src_h * max_edge + max_wh / 2) / max_wh);
-        }
-        if (vw < 64) vw = 64;
-        if (vh < 64) vh = 64;
-        uint8_t *vbuf = (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u);
+        int32_t vw = 0, vh = 0;
+        rosie_cu_planner_frame_dims(la->last_w, la->last_h, sparse_ui, &vw, &vh);
+        uint8_t *vbuf = (vw > 0 && vh > 0) ? (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u) : NULL;
         if (vbuf) {
-            if (rosie_cu_rgb_resize_bilinear(la->last_rgb, src_w, src_h, vbuf, vw, vh)) {
+            if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
                 RosieCuRect self_hud = compute_self_hud_rect(vw, vh, &cfg_copy);
                 mask_rgb_rect_dark(vbuf, vw, vh, self_hud);
                 RosieScreenImage simg = { .rgb = vbuf, .width = vw, .height = vh };
@@ -2115,12 +2124,17 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         }
     }
     const char *home = g_get_home_dir();
+    pthread_mutex_init(&la->user_mem_mu, NULL);
     if (home && *home) {
         g_autofree char *rdir = g_build_filename(home, ".local", "share", "rosie", NULL);
         g_mkdir_with_parents(rdir, 0700);
         snprintf(la->uijit_path, sizeof(la->uijit_path), "%s/uijit.bin", rdir);
         snprintf(la->icon_atlas_path, sizeof(la->icon_atlas_path), "%s/icon_atlas.bin", rdir);
         snprintf(la->queue_path, sizeof(la->queue_path), "%s/task_queue.json", rdir);
+        char mem_path[512];
+        snprintf(mem_path, sizeof(mem_path), "%s/memory.jsonl", rdir);
+        rosie_usermem_init(&la->user_mem, mem_path);
+        (void)rosie_usermem_load(&la->user_mem);
     }
     {
         char *sdir = rosie_skills_default_dir();
@@ -2180,6 +2194,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .show_guide        = lx_show_guide,
         .poll_user_takeover = lx_poll_user_takeover,
         .set_llm_busy      = lx_set_llm_busy,
+        .user_memory       = &la->user_mem,
     };
     la->agent = rosie_agent_new(&host, la);
     if (!la->agent) {
@@ -2240,6 +2255,7 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     la->last_rgb = NULL;
     vox_paths_clear(&la->paths);
     vox_config_clear(&la->cfg);
+    pthread_mutex_destroy(&la->user_mem_mu);
     pthread_mutex_destroy(&la->chat_turn_mu);
     pthread_mutex_destroy(&la->chat_mu);
     pthread_mutex_destroy(&la->cfg_mu);
@@ -2466,66 +2482,79 @@ void rosie_linux_agent_chat_record_greeting(RosieLinuxAgent *la, const char *gre
     pthread_mutex_unlock(&la->chat_mu);
 }
 
-/* Gather live desktop context for Voice Chat (~0-15ms, 0 LLM cost):
- * active app, window title, open windows, and live browser URL + open tabs when active! */
+/* Gather live desktop context for Voice Chat (~0-15ms, 0 LLM cost) via portable core formatter. */
 static void build_chat_desktop_context(RosieLinuxAgent *la, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
     if (!la) return;
 
-    RosieStr s;
-    rosie_str_init(&s, 512);
-
     VoxWindowContext wctx = {0};
     vox_compositor_query_active(&wctx);
-    const char *app = (wctx.app_class && *wctx.app_class) ? wctx.app_class : "unknown";
-    const char *title = (wctx.title && *wctx.title) ? wctx.title : "";
-    rosie_str_append_fmt(&s, "  ACTIVE_APP: %s | ACTIVE_WINDOW_TITLE: %.120s\n", app, title);
-
-    bool is_browser = false;
-    if (wctx.app_class && *wctx.app_class) {
-        char *cl = rosie_utf8_tolower(wctx.app_class);
-        if (cl) {
-            is_browser = (strstr(cl, "firefox") != NULL || strstr(cl, "zen") != NULL ||
-                          strstr(cl, "chrom") != NULL || strstr(cl, "brave") != NULL ||
-                          strstr(cl, "vivaldi") != NULL || strstr(cl, "edge") != NULL ||
-                          strstr(cl, "librewolf") != NULL);
-            free(cl);
-        }
-    }
-    vox_compositor_clear(&wctx);
+    bool is_browser = rosie_cu_app_is_browser(wctx.app_class);
 
     char win_list[512] = "";
-    if (lx_list_windows(la, win_list, sizeof(win_list)) && win_list[0]) {
-        rosie_str_append_fmt(&s, "  OPEN_WINDOWS:\n%s", win_list);
-    }
+    (void)lx_list_windows(la, win_list, sizeof(win_list));
 
+    RosieSceneGraph *bscene = NULL;
     if (is_browser && la->bridge && rosie_cu_bridge_connected(la->bridge)) {
-        RosieSceneGraph *bscene = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
-        if (bscene) {
-            if (rosie_cu_bridge_observe(la->bridge, bscene, 250)) {
-                if (bscene->url[0]) {
-                    rosie_str_append_fmt(&s, "  ACTIVE_URL: %.140s\n", bscene->url);
-                }
-                if (bscene->n_tabs > 0u) {
-                    rosie_str_append(&s, "  OPEN_TABS: ");
-                    uint32_t max_t = bscene->n_tabs < 8u ? bscene->n_tabs : 8u;
-                    for (uint32_t i = 0u; i < max_t; i++) {
-                        const RosieSceneTab *tb = &bscene->tabs[i];
-                        if (i > 0u) rosie_str_append(&s, " | ");
-                        rosie_str_append_fmt(&s, "[%u%s] %.40s",
-                                             tb->id, tb->active ? "*" : "",
-                                             tb->title[0] ? tb->title : "untitled");
-                    }
-                    rosie_str_append_char(&s, '\n');
-                }
-            }
+        bscene = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
+        if (bscene && !rosie_cu_bridge_observe(la->bridge, bscene, 250)) {
             free(bscene);
+            bscene = NULL;
         }
     }
 
-    rosie_strlcpy(out, s.data ? s.data : "", cap);
-    rosie_str_clear(&s);
+    (void)rosie_cu_format_desktop_context(wctx.app_class, wctx.title,
+                                          win_list[0] ? win_list : NULL,
+                                          bscene, out, cap);
+    free(bscene);
+    vox_compositor_clear(&wctx);
+}
+
+/* Instant 0-step Chat micro-tools (<30ms, zero agent spinup). Returns true if handled. */
+static bool execute_chat_micro_tool(RosieLinuxAgent *la, const char *tool, const char *lang,
+                                    char *say_io, size_t say_cap) {
+    if (!la || !tool || !*tool) return false;
+    bool tr = (lang && strncmp(lang, "tr", 2) == 0);
+
+    if (rosie_str_ieq(tool, "time")) {
+        time_t now = time(NULL);
+        struct tm lt;
+        localtime_r(&now, &lt);
+        if (tr) {
+            snprintf(say_io, say_cap, "Saat %02d:%02d, tarih %02d.%02d.%04d.",
+                     lt.tm_hour, lt.tm_min, lt.tm_mday, lt.tm_mon + 1, lt.tm_year + 1900);
+        } else {
+            char tbuf[64] = "";
+            strftime(tbuf, sizeof(tbuf), "%I:%M %p on %A, %B %d", &lt);
+            snprintf(say_io, say_cap, "It's %s.", tbuf);
+        }
+        return true;
+    }
+    if (rosie_str_ieq(tool, "media_toggle") || rosie_str_ieq(tool, "media_next") ||
+        rosie_str_ieq(tool, "media_prev")) {
+        const char *sub = rosie_str_ieq(tool, "media_next") ? "next"
+                        : rosie_str_ieq(tool, "media_prev") ? "previous" : "play-pause";
+        const char *argv[] = { "playerctl", sub, NULL };
+        int rc = -1;
+        g_autofree char *out = spawn_capture_stdout(argv, &rc);
+        (void)out;
+        if (rc == 0 && !say_io[0]) {
+            rosie_strlcpy(say_io, tr ? "Tamam." : "Done.", say_cap);
+        }
+        return rc == 0;
+    }
+    if (rosie_str_ieq(tool, "clipboard_read")) {
+        char clip[240] = "";
+        if (lx_read_clipboard(la, clip, sizeof(clip)) && clip[0]) {
+            if (tr) snprintf(say_io, say_cap, "Panoda şu var: %.190s", clip);
+            else    snprintf(say_io, say_cap, "Your clipboard has: %.190s", clip);
+        } else {
+            rosie_strlcpy(say_io, tr ? "Panon şu an boş." : "Your clipboard is currently empty.", say_cap);
+        }
+        return true;
+    }
+    return false;
 }
 
 bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance, RosieChatReply *reply_out) {
@@ -2535,7 +2564,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     /* Serialize turns cleanly so rapid voice + keyboard + remote inputs never interleave! */
     pthread_mutex_lock(&la->chat_turn_mu);
 
-    char task_status[320] = "";
+    char task_status[512] = "";
     RosieAgentSnapshot snap;
     memset(&snap, 0, sizeof(snap));
     rosie_linux_agent_get_snapshot(la, &snap);
@@ -2559,6 +2588,15 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
             snprintf(task_status, sizeof(task_status),
                      "saved_queue_paused (%u/%u done, resumable): %.140s",
                      saved_q.phases_completed, saved_q.n_tasks, saved_q.mission_goal);
+        }
+    }
+    /* Append live agent perception (last LOOK/READ + latest step) so follow-ups answer in 0 ms! */
+    {
+        char ag_perc[220] = "";
+        if (la->agent && rosie_agent_get_last_perception(la->agent, ag_perc, sizeof(ag_perc)) && ag_perc[0]) {
+            size_t cur_len = strlen(task_status);
+            snprintf(task_status + cur_len, sizeof(task_status) - cur_len, "%s%.200s",
+                     cur_len > 0u ? " | " : "idle | ", ag_perc);
         }
     }
 
@@ -2591,14 +2629,20 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
         build_chat_desktop_context(la, desktop_ctx, sizeof(desktop_ctx));
         const char *dctx_opt = desktop_ctx[0] ? desktop_ctx : NULL;
 
-        char *prompt = (char *)calloc(1u, 6144u);
+        char user_mem_buf[480] = "";
+        pthread_mutex_lock(&la->user_mem_mu);
+        (void)rosie_usermem_format_prompt(&la->user_mem, user_mem_buf, sizeof(user_mem_buf));
+        pthread_mutex_unlock(&la->user_mem_mu);
+        const char *umem_opt = user_mem_buf[0] ? user_mem_buf : NULL;
+
+        char *prompt = (char *)calloc(1u, 6656u);
         char *raw    = (char *)calloc(1u, 1024u);
         if (prompt && raw) {
             pthread_mutex_lock(&la->chat_mu);
             /* Build prompt excluding the just-appended USER turn duplication (pass history up to prior turn) */
             RosieChatSession prior = la->chat;
             if (prior.turn_count > 0u) prior.turn_count--;
-            rosie_chat_build_prompt_ex(&prior, user_utterance, task_status, dctx_opt, NULL, prompt, 6144u);
+            rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, NULL, prompt, 6656u);
             pthread_mutex_unlock(&la->chat_mu);
 
             ok = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
@@ -2625,7 +2669,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                     pthread_mutex_lock(&la->chat_mu);
                     prior = la->chat;
                     if (prior.turn_count > 0u) prior.turn_count--;
-                    rosie_chat_build_prompt_ex(&prior, user_utterance, task_status, dctx_opt, vis_ans, prompt, 6144u);
+                    rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, vis_ans, prompt, 6656u);
                     pthread_mutex_unlock(&la->chat_mu);
                     RosieChatReply vis_rep;
                     if (lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
@@ -2653,6 +2697,28 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
         rosie_linux_agent_chat_set_phase(la, ROSIE_CHAT_PHASE_LISTENING);
         pthread_mutex_unlock(&la->chat_turn_mu);
         return false;
+    }
+
+    /* Cross-session durable user memory mutations (`remember` / `forget`) */
+    if (reply_out->remember[0] || reply_out->forget[0]) {
+        pthread_mutex_lock(&la->user_mem_mu);
+        bool mem_dirty = false;
+        if (reply_out->remember[0] && rosie_usermem_remember_note(&la->user_mem, reply_out->remember)) {
+            mem_dirty = true;
+        }
+        if (reply_out->forget[0] && rosie_usermem_forget(&la->user_mem, reply_out->forget) > 0u) {
+            mem_dirty = true;
+        }
+        if (mem_dirty) (void)rosie_usermem_save(&la->user_mem);
+        pthread_mutex_unlock(&la->user_mem_mu);
+    }
+
+    /* Instant 0-step micro-tools (<30ms, bypasses background desktop agent!) */
+    if (reply_out->micro_tool[0]) {
+        if (execute_chat_micro_tool(la, reply_out->micro_tool, cur_lang,
+                                    reply_out->say, sizeof(reply_out->say))) {
+            reply_out->task[0] = '\0';
+        }
     }
 
     pthread_mutex_lock(&la->chat_mu);

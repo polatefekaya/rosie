@@ -36,6 +36,8 @@
 #include "core/rosie_mcp.h"
 #include "core/rosie_cu_term.h"
 #include "core/rosie_cu_contracts.h"
+#include "core/rosie_cu_desktop_ctx.h"
+#include "core/rosie_memory.h"
 #include "core/rosie_agent.h"
 #include "core/rosie_chat.h"
 #include "core/rosie_tts.h"
@@ -7694,6 +7696,255 @@ static bool test_core_m28_live_chat_context_and_native_visual(void) {
     return true;
 }
 
+static bool test_core_m29_memory_pipelined_tts_and_portable_ctx(void) {
+    /* 1) Persistent Cross-Session User Memory (upsert, dedup, forget, save/reload, prompt budget) */
+    char mpath[256];
+    snprintf(mpath, sizeof(mpath), "/tmp/rosie_test_usermem_%lld.jsonl",
+             (long long)rosie_time_monotonic_us());
+    remove(mpath);
+
+    RosieUserMemory mem;
+    rosie_usermem_init(&mem, mpath);
+    ASSERT_TRUE(rosie_usermem_remember_note(&mem, "browser = Firefox on workspace 2"));
+    ASSERT_TRUE(rosie_usermem_remember_note(&mem, "repo=~/Projects/Personal/volly"));
+    ASSERT_TRUE(rosie_usermem_upsert(&mem, "Browser", "Firefox Nightly on workspace 2", "preference"));
+    ASSERT_EQ_INT((int)mem.count, 2); /* case-insensitive key dedup */
+    ASSERT_TRUE(rosie_usermem_save(&mem));
+
+    RosieUserMemory reloaded;
+    rosie_usermem_init(&reloaded, mpath);
+    ASSERT_TRUE(rosie_usermem_load(&reloaded));
+    ASSERT_EQ_INT((int)reloaded.count, 2);
+
+    char mbuf[512] = "";
+    ASSERT_TRUE(rosie_usermem_format_prompt(&reloaded, mbuf, sizeof(mbuf)) > 0u);
+    ASSERT_TRUE(strstr(mbuf, "USER_MEMORY:") != NULL);
+    ASSERT_TRUE(strstr(mbuf, "Firefox Nightly on workspace 2") != NULL);
+    ASSERT_TRUE(strstr(mbuf, "~/Projects/Personal/volly") != NULL);
+
+    ASSERT_EQ_INT((int)rosie_usermem_forget(&reloaded, "volly"), 1);
+    ASSERT_EQ_INT((int)reloaded.count, 1);
+    remove(mpath);
+
+    /* 2) Pipelined TTS sentence splitter (splits 2-sentence >85-char replies, ignores decimals & Dr.) */
+    const char *two_sent =
+        "Sure, I checked Dr. Smith's folder and you used 10.98 GB out of 15 GB. Would you like me to clean old backups?";
+    char c1[260] = "", c2[260] = "";
+    const char *p = rosie_tts_next_chunk(two_sent, c1, sizeof(c1), true, true);
+    ASSERT_TRUE(p != NULL && *p != '\0');
+    ASSERT_TRUE(strstr(c1, "Dr. Smith") != NULL);
+    ASSERT_TRUE(strstr(c1, "10.98 GB out of 15 GB.") != NULL);
+    ASSERT_TRUE(strstr(c1, "Would you like") == NULL);
+    p = rosie_tts_next_chunk(p, c2, sizeof(c2), false, true);
+    ASSERT_TRUE(p != NULL);
+    ASSERT_TRUE(strstr(c2, "Would you like me to clean old backups?") != NULL);
+
+    /* Short single-sentence reply stays in one chunk */
+    char cs[260] = "";
+    const char *ps = rosie_tts_next_chunk("Sure, opening Google Drive now.", cs, sizeof(cs), true, true);
+    ASSERT_TRUE(ps != NULL && *ps == '\0');
+    ASSERT_STR_EQ(cs, "Sure, opening Google Drive now.");
+
+    /* 3) Portable planner frame geometry & desktop context formatter */
+    int32_t pw = 0, ph = 0;
+    rosie_cu_planner_frame_dims(2560, 1440, false, &pw, &ph);
+    ASSERT_EQ_INT(pw, 1120);
+    ASSERT_EQ_INT(ph, 630); /* exact 16:9 aspect ratio! */
+    rosie_cu_planner_frame_dims(2560, 1440, true, &pw, &ph);
+    ASSERT_EQ_INT(pw, 1280);
+    ASSERT_EQ_INT(ph, 720);
+    ASSERT_TRUE(rosie_cu_app_is_browser("firefox"));
+    ASSERT_TRUE(rosie_cu_app_is_browser("Brave-browser"));
+    ASSERT_TRUE(!rosie_cu_app_is_browser("blender"));
+
+    char dmod[16] = "", dtgt[64] = "";
+    int dbtn = 0;
+    rosie_cu_parse_drag_spec("shift+middle:400,300", dmod, sizeof(dmod), &dbtn, dtgt, sizeof(dtgt));
+    ASSERT_STR_EQ(dmod, "shift");
+    ASSERT_EQ_INT(dbtn, 2);
+    ASSERT_STR_EQ(dtgt, "400,300");
+    rosie_cu_parse_drag_spec("volume slider", dmod, sizeof(dmod), &dbtn, dtgt, sizeof(dtgt));
+    ASSERT_STR_EQ(dmod, "");
+    ASSERT_EQ_INT(dbtn, 1);
+    ASSERT_STR_EQ(dtgt, "volume slider");
+
+    /* 4) Chat remember / forget / micro_tool JSON parsing + prompt with USER_MEMORY */
+    RosieChatReply crep;
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"say\":\"Got it, I will remember that.\",\"task\":\"\",\"steer\":\"\",\"queue_op\":\"\","
+        "\"remember\":\"editor=Neovim\",\"forget\":\"\",\"micro_tool\":\"\",\"look_cursor\":false,\"end_chat\":false}",
+        &crep));
+    ASSERT_STR_EQ(crep.remember, "editor=Neovim");
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"say\":\"Pausing playback.\",\"micro_tool\":\"media_toggle\"}", &crep));
+    ASSERT_STR_EQ(crep.micro_tool, "media_toggle");
+
+    RosieChatSession csess;
+    rosie_chat_init(&csess);
+    rosie_chat_start(&csess, "en");
+    char pbuf[1024] = "";
+    rosie_chat_build_prompt_ctx(&csess, "What editor do I prefer?", NULL,
+                                "  ACTIVE_APP: kitty | ACTIVE_WINDOW_TITLE: zsh\n",
+                                "USER_MEMORY:\n  - editor: Neovim\n", NULL, pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "USER_MEMORY:") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "editor: Neovim") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "DESKTOP_CONTEXT:") != NULL);
+    return true;
+}
+
+typedef struct {
+    int  step;
+    int  scroll_x;
+    int  scroll_y;
+    int  scroll_dy;
+    int  drag_btn;
+    char drag_mod[16];
+    int  drag_calls;
+    int  saw_user_memory;
+    int  saw_no_change_diff;
+    int  saw_changed_diff;
+    int  diff_calls;
+} M30Mock;
+
+static M30Mock *g_m30 = NULL;
+
+static bool m30_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy) {
+    (void)dx;
+    if (g_m30) { g_m30->scroll_x = x; g_m30->scroll_y = y; g_m30->scroll_dy = dy; }
+    return true;
+}
+static bool m30_drag_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                        int button, const char *modifier, uint32_t duration_ms) {
+    (void)x1; (void)y1; (void)x2; (void)y2; (void)duration_ms;
+    if (g_m30) {
+        g_m30->drag_calls++;
+        g_m30->drag_btn = button;
+        rosie_strlcpy(g_m30->drag_mod, modifier ? modifier : "", sizeof(g_m30->drag_mod));
+    }
+    return true;
+}
+static bool m30_click(int32_t x, int32_t y, int button, bool dbl) {
+    (void)x; (void)y; (void)button; (void)dbl;
+    return true;
+}
+static bool m30_capture_scene(void *ctx, RosieSceneGraph *sc, uint32_t *chg) {
+    (void)ctx;
+    rosie_scene_init(sc, 30u, 1920, 1080, "blender", "Blender 4.3 - Cube.blend", 3001u);
+    RosieSceneNode n = {0};
+    n.role = ROSIE_ROLE_BUTTON;
+    n.source_mask = ROSIE_SRC_A11Y;
+    n.state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED;
+    n.rect = (RosieCuRect){ 1500, 120, 320, 400 };
+    rosie_strlcpy(n.label, "Outliner", sizeof(n.label));
+    rosie_scene_upsert_node(sc, &n, 0.8f);
+    rosie_scene_finalize(sc, NULL, NULL);
+    if (chg) *chg = 1u;
+    return true;
+}
+static bool m30_visual_ground(void *ctx, const char *q, int32_t *x, int32_t *y) {
+    (void)ctx;
+    if (q && strstr(q, "outliner")) { *x = 1660; *y = 320; return true; }
+    *x = 960; *y = 540;
+    return true;
+}
+static bool m30_diff_after(void *ctx, RosieDiffResult *dres, char *new_txt, size_t cap) {
+    M30Mock *m = (M30Mock *)ctx;
+    m->diff_calls++;
+    memset(dres, 0, sizeof(*dres));
+    if (m->diff_calls == 1) {
+        /* Simulate a dead click (0 visual change) to prove NO_VISUAL_CHANGE diagnostic! */
+        dres->changed = false;
+        dres->dirty_tiles = 0u;
+        if (new_txt && cap > 0u) new_txt[0] = '\0';
+    } else {
+        dres->changed = true;
+        dres->dirty_tiles = 12u;
+        dres->changed_bbox = (RosieCuRect){ 1500, 140, 300, 360 };
+        if (new_txt && cap > 0u) rosie_strlcpy(new_txt, "Camera Collection", cap);
+    }
+    return true;
+}
+static bool m30_decide(void *ctx, const char *sys, const char *prompt, char *raw, size_t cap) {
+    (void)sys;
+    M30Mock *m = (M30Mock *)ctx;
+    if (strstr(prompt, "USER_MEMORY:") && strstr(prompt, "blender_orbit")) m->saw_user_memory = 1;
+    if (strstr(prompt, "NO_VISUAL_CHANGE after")) m->saw_no_change_diff = 1;
+    if (strstr(prompt, "changed bbox=(1500,140 300x360)")) m->saw_changed_diff = 1;
+    if (m->step == 0) {
+        m->step++;
+        rosie_strlcpy(raw, "{\"thought\":\"click outliner\",\"action\":\"CLICK\",\"id\":1,\"arg\":\"\"}", cap);
+        return true;
+    }
+    if (m->step == 1) {
+        m->step++;
+        rosie_strlcpy(raw, "{\"thought\":\"scroll outliner\",\"action\":\"SCROLL_AT\",\"arg\":\"outliner\",\"arg2\":\"down\",\"amount\":5}", cap);
+        return true;
+    }
+    if (m->step == 2) {
+        m->step++;
+        rosie_strlcpy(raw, "{\"thought\":\"pan viewport\",\"action\":\"DRAG\",\"arg\":\"shift+middle:400,300\",\"arg2\":\"700,300\"}", cap);
+        return true;
+    }
+    m->step++;
+    rosie_strlcpy(raw, "{\"thought\":\"done\",\"action\":\"DONE\",\"arg\":\"Scrolled Outliner and panned viewport\"}", cap);
+    return true;
+}
+
+static bool test_core_m30_scroll_at_mod_drag_click_diff_and_perception(void) {
+    /* 1) Action parser checks for SCROLL_AT */
+    RosieAgentAction act = {0};
+    ASSERT_TRUE(rosie_agent_parse_action(
+        "{\"action\":\"SCROLL_AT\",\"arg\":\"outliner\",\"arg2\":\"up\",\"amount\":6}", &act));
+    ASSERT_EQ_INT((int)act.kind, (int)ROSIE_AG_SCROLL_AT);
+    ASSERT_STR_EQ(act.arg1, "outliner");
+    ASSERT_EQ_INT(act.scroll_dy, -6);
+
+    /* 2) Full E2E native Blender run: USER_MEMORY -> dead CLICK diff -> SCROLL_AT -> Shift+Middle DRAG -> DONE */
+    RosieUserMemory umem;
+    rosie_usermem_init(&umem, NULL);
+    ASSERT_TRUE(rosie_usermem_upsert(&umem, "blender_orbit", "Use shift+middle drag to pan", "preference"));
+
+    M30Mock mock = {0};
+    g_m30 = &mock;
+    RosieCuInputBackend ib = {
+        .name    = "m30-in",
+        .click   = m30_click,
+        .drag_ex = m30_drag_ex,
+        .scroll  = m30_scroll,
+    };
+    RosieAgentHost host = {
+        .name              = "m30-host",
+        .capture_scene     = m30_capture_scene,
+        .visual_ground     = m30_visual_ground,
+        .diff_after_action = m30_diff_after,
+        .decide_next       = m30_decide,
+        .input             = &ib,
+        .user_memory       = &umem,
+    };
+    RosieAgent *ag = rosie_agent_new(&host, &mock);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Scroll Blender outliner and pan the 3D viewport", 10u));
+    for (int i = 0; i < 120 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(mock.saw_user_memory, 1);
+    ASSERT_EQ_INT(mock.saw_no_change_diff, 1);
+    ASSERT_EQ_INT(mock.saw_changed_diff, 1);
+    ASSERT_EQ_INT(mock.scroll_x, 1660);
+    ASSERT_EQ_INT(mock.scroll_y, 320);
+    ASSERT_EQ_INT(mock.scroll_dy, 5);
+    ASSERT_EQ_INT(mock.drag_calls, 1);
+    ASSERT_EQ_INT(mock.drag_btn, 2);
+    ASSERT_STR_EQ(mock.drag_mod, "shift");
+
+    /* 3) Chat-to-Agent live perception bridge (`rosie_agent_get_last_perception`) */
+    char pinfo[256] = "";
+    ASSERT_TRUE(rosie_agent_get_last_perception(ag, pinfo, sizeof(pinfo)));
+    ASSERT_TRUE(strstr(pinfo, "Last step #") != NULL);
+    rosie_agent_free(ag);
+    g_m30 = NULL;
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -7742,6 +7993,8 @@ int main(void) {
     run_case("m26: VRAM-Aware RAM Offload & Hybrid OCR Fast-Path Gate",  test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate);
     run_case("m27: Browser Tabs, DRAG/RClick/DClick, Inval & LoopGuard", test_core_m27_tabs_pointer_tools_and_loop_guard);
     run_case("m28: Live Chat Desktop Context & Universal Native Visual",  test_core_m28_live_chat_context_and_native_visual);
+    run_case("m29: UserMemory, Pipelined TTS, Portable Ctx & MicroTools", test_core_m29_memory_pipelined_tts_and_portable_ctx);
+    run_case("m30: SCROLL_AT, Mod-Drag, Localized Click Diff & Percept",  test_core_m30_scroll_at_mod_drag_click_diff_and_perception);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

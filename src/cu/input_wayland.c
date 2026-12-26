@@ -195,7 +195,8 @@ static bool wl_click(int32_t x, int32_t y, int button, bool double_click) {
     return true;
 }
 
-static bool wl_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t duration_ms) {
+static bool wl_drag_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                       int button, const char *modifier, uint32_t duration_ms) {
     pthread_mutex_lock(&g_vp_mu);
     bool has_vp = vp_ensure_locked();
     if (!has_vp || !g_vp.vp) {
@@ -203,9 +204,25 @@ static bool wl_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t dur
         return false;
     }
 
+    uint32_t btn_code = BTN_LEFT;
+    if (button == 2) btn_code = BTN_MIDDLE;
+    else if (button == 3) btn_code = BTN_RIGHT;
+
+    const char *wmod = NULL;
+    if (modifier && *modifier) {
+        if (g_ascii_strcasecmp(modifier, "shift") == 0) wmod = "shift";
+        else if (g_ascii_strcasecmp(modifier, "ctrl") == 0 || g_ascii_strcasecmp(modifier, "control") == 0) wmod = "ctrl";
+        else if (g_ascii_strcasecmp(modifier, "alt") == 0) wmod = "alt";
+    }
+
     vp_move_cursor_locked(x1, y1);
     rosie_sleep_ms(18);
-    zwlr_virtual_pointer_v1_button(g_vp.vp, now_ms(), BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    if (wmod) {
+        const char *down_argv[] = { "wtype", "-M", wmod, NULL };
+        (void)spawn_sync_quiet(down_argv);
+        rosie_sleep_ms(14);
+    }
+    zwlr_virtual_pointer_v1_button(g_vp.vp, now_ms(), btn_code, WL_POINTER_BUTTON_STATE_PRESSED);
     zwlr_virtual_pointer_v1_frame(g_vp.vp);
     wl_display_flush(g_vp.dpy);
     rosie_sleep_ms(24);
@@ -225,11 +242,20 @@ static bool wl_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t dur
     }
 
     rosie_sleep_ms(18);
-    zwlr_virtual_pointer_v1_button(g_vp.vp, now_ms(), BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+    zwlr_virtual_pointer_v1_button(g_vp.vp, now_ms(), btn_code, WL_POINTER_BUTTON_STATE_RELEASED);
     zwlr_virtual_pointer_v1_frame(g_vp.vp);
     wl_display_flush(g_vp.dpy);
+    if (wmod) {
+        rosie_sleep_ms(10);
+        const char *up_argv[] = { "wtype", "-m", wmod, NULL };
+        (void)spawn_sync_quiet(up_argv);
+    }
     pthread_mutex_unlock(&g_vp_mu);
     return true;
+}
+
+static bool wl_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t duration_ms) {
+    return wl_drag_ex(x1, y1, x2, y2, 1, NULL, duration_ms);
 }
 
 static bool wl_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy) {
@@ -353,6 +379,7 @@ static const RosieCuInputBackend k_wl_input_backend = {
     .name        = "linux-wayland-virtual-pointer-input",
     .click       = wl_click,
     .drag        = wl_drag,
+    .drag_ex     = wl_drag_ex,
     .scroll      = wl_scroll,
     .type_utf8   = wl_type_utf8,
     .key_combo   = wl_key_combo,

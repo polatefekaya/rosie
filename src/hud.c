@@ -618,10 +618,19 @@ static void hud_sync_network_server(HudApp *h) {
     }
 }
 
-static void hud_begin_handsfree_listen(HudApp *h) {
+static void hud_begin_handsfree_listen_ex(HudApp *h, bool barge_in) {
     if (!h || h->preview_mode) return;
-    /* Never open the hands-free mic while Rosie's own TTS speaker output is active (prevents echo self-replies!) */
-    if (h->tts && rosie_tts_is_speaking(h->tts)) return;
+    if (barge_in) {
+        if (h->tts && rosie_tts_is_speaking(h->tts)) {
+            rosie_tts_stop(h->tts);
+            rosie_sleep_ms(60); /* brief PipeWire buffer drain before opening mic */
+        }
+    } else {
+        /* Never auto-open the hands-free mic while Rosie's own TTS speaker output is active (prevents echo self-replies!) */
+        if (h->tts && rosie_tts_is_speaking(h->tts)) return;
+    }
+    /* Pre-warm GPU TTS worker asynchronously while the user speaks so first reply has 0 cold start! */
+    if (h->tts) rosie_tts_prewarm_async(h->tts, &h->cfg);
     const VoxAsrBackend *asr = vox_asr_backend();
     if (asr->get_state(&h->paths) == VOX_ASR_IDLE && !vox_is_paused(&h->paths)) {
         /* Pause wake listener cleanly before handing the mic to Voxtype + live preview. */
@@ -644,21 +653,50 @@ static void hud_begin_handsfree_listen(HudApp *h) {
     }
 }
 
+static void hud_begin_handsfree_listen(HudApp *h) {
+    hud_begin_handsfree_listen_ex(h, false);
+}
+
+typedef struct {
+    HudApp *h;
+    bool    barge_in;
+} WakeTriggerMsg;
+
 static gboolean on_wake_trigger_main(gpointer userdata) {
-    HudApp *h = (HudApp *)userdata;
+    WakeTriggerMsg *msg = (WakeTriggerMsg *)userdata;
+    HudApp *h = msg ? msg->h : NULL;
+    bool barge = msg ? msg->barge_in : false;
+    g_free(msg);
     if (!h || h->preview_mode) return G_SOURCE_REMOVE;
-    /* Hard speaker-bleed echo guard: never let Rosie's own TTS speakers false-trigger wake! */
-    if (h->tts && rosie_tts_in_echo_guard(h->tts, 600)) return G_SOURCE_REMOVE;
-    hud_begin_handsfree_listen(h);
+    /* Hard speaker-bleed echo guard for normal wakes; high-confidence barge-in overrides speaking cleanly! */
+    if (!barge && h->tts && rosie_tts_in_echo_guard(h->tts, 600)) return G_SOURCE_REMOVE;
+    hud_begin_handsfree_listen_ex(h, barge);
     return G_SOURCE_REMOVE;
 }
 
 static void on_wake_triggered(float score, void *userdata) {
     HudApp *h = (HudApp *)userdata;
-    if (h && h->tts && rosie_tts_in_echo_guard(h->tts, 600)) return;
-    fprintf(stderr, "rosie: wake-word triggered (score=%.2f)\n", (double)score);
-    fflush(stderr);
-    g_idle_add(on_wake_trigger_main, userdata);
+    bool barge_in = false;
+    if (h && h->tts && rosie_tts_in_echo_guard(h->tts, 600)) {
+        float barge_thresh = (float)h->cfg.wake_threshold + 0.16f;
+        if (barge_thresh < 0.72f) barge_thresh = 0.72f;
+        if (barge_thresh > 0.92f) barge_thresh = 0.92f;
+        if (rosie_tts_is_speaking(h->tts) && score >= barge_thresh) {
+            barge_in = true;
+            fprintf(stderr, "rosie: voice barge-in triggered (score=%.2f >= %.2f)\n",
+                    (double)score, (double)barge_thresh);
+            fflush(stderr);
+        } else {
+            return;
+        }
+    } else {
+        fprintf(stderr, "rosie: wake-word triggered (score=%.2f)\n", (double)score);
+        fflush(stderr);
+    }
+    WakeTriggerMsg *msg = g_new0(WakeTriggerMsg, 1);
+    msg->h        = h;
+    msg->barge_in = barge_in;
+    g_idle_add(on_wake_trigger_main, msg);
 }
 
 static void hud_sync_wake_listener(HudApp *h) {
@@ -1483,6 +1521,7 @@ static void on_runtime_dir_changed(
             } else if (g_ascii_strcasecmp(cmd, "steer") == 0 && arg) {
                 rosie_linux_agent_steer(h->agent, arg);
             } else if (g_ascii_strcasecmp(cmd, "chat-start") == 0) {
+                if (h->tts) rosie_tts_prewarm_async(h->tts, &h->cfg);
                 rosie_linux_agent_chat_start(h->agent, h->active_lang ? h->active_lang : h->cfg.primary_language);
                 if (arg && *arg) {
                     hud_spawn_chat_or_look(h, false, arg);
@@ -1501,6 +1540,7 @@ static void on_runtime_dir_changed(
             } else if (g_ascii_strcasecmp(cmd, "chat") == 0 && arg) {
                 hud_spawn_chat_or_look(h, false, arg);
             } else if (g_ascii_strcasecmp(cmd, "chat-input") == 0) {
+                if (h->tts) rosie_tts_prewarm_async(h->tts, &h->cfg);
                 if (!rosie_linux_agent_is_chatting(h->agent)) {
                     rosie_linux_agent_chat_start(h->agent, h->active_lang ? h->active_lang : h->cfg.primary_language);
                 }

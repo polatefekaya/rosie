@@ -74,6 +74,10 @@ void rosie_tts_set_remote_fn(RosieTts *tts, RosieTtsRemoteFn fn, void *userdata)
 /* Instant <20 ms barge-in stop (cancels active PipeWire playback & clears pending queue). */
 void rosie_tts_stop(RosieTts *tts);
 
+/* Fire-and-forget asynchronous pre-warm for pluggable GPU TTS workers (e.g. Chatterbox ROCm).
+ * Rate-limited internally so rapid wake/chat opens never spawn duplicate warm-up probes. */
+void rosie_tts_prewarm_async(RosieTts *tts, const RosieConfig *cfg);
+
 /* Speak `text` asynchronously on the TTS worker thread (non-blocking, interrupts prior speech).
  * `lang` may be "auto", "en", "tr", or NULL (uses `cfg->primary_language` + Turkish detection).
  * `on_done(completed, userdata)` fires once speech finishes (`completed=true`) or is interrupted. */
@@ -112,6 +116,8 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
 const char *rosie_tts_detect_lang(const char *text, const char *fallback_lang);
 size_t      rosie_tts_preprocess_nfkd(const char *utf8_in, const char *lang,
                                       uint16_t *codepoints_out, size_t max_cp);
+const char *rosie_tts_next_chunk(const char *p, char *out, size_t cap,
+                                 bool first_chunk, bool fast_split);
 
 #ifdef __cplusplus
 }

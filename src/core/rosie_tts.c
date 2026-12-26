@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -989,21 +990,41 @@ bool rosie_tts_synthesize(RosieTts *tts,
                                             pcm_out, n_samples_out);
 }
 
-/* Split long text cleanly on sentence boundaries.
- * Fast local ONNX engines (`supertonic3`) pipeline at sentence 1 (>90 chars) for instant TTFA;
- * external GPU engines (`chatterbox`, `qwen3-tts`) keep up to 250 chars in ONE seamless breath
- * so multi-sentence replies never stutter across back-to-back GPU subprocesses! */
-static const char *next_tts_chunk(const char *p, char *out, size_t cap, bool first_chunk, bool fast_split) {
+/* Split long text cleanly on sentence boundaries for low-TTFA pipelined synthesis.
+ * Fast local ONNX (`supertonic3`) and HIP-Graph GPU (`chatterbox`, RTF ~0.29) pipeline sentence 1
+ * (>85 chars) so playback begins in ~600-800ms while sentence 2 pre-synthesizes in parallel!
+ * Avoids false splits on decimal numbers ("10.98", "v1.5") or short abbreviations ("Dr.", "Mr."). */
+static bool is_sentence_boundary(const char *p, size_t i) {
+    char c = p[i - 1u];
+    if (c != '.' && c != '!' && c != '?') return false;
+    if (p[i] != ' ' && p[i] != '\n' && p[i] != '\t') return false;
+    if (c == '.') {
+        if (i >= 2u && isdigit((unsigned char)p[i - 2u]) && isdigit((unsigned char)p[i + 1u])) return false;
+        if (i >= 2u && isalpha((unsigned char)p[i - 2u]) &&
+            (i == 2u || isspace((unsigned char)p[i - 3u]))) return false;
+        if (i >= 3u && (i == 3u || isspace((unsigned char)p[i - 4u]))) {
+            if ((p[i - 3u] == 'D' && p[i - 2u] == 'r') ||
+                (p[i - 3u] == 'M' && (p[i - 2u] == 'r' || p[i - 2u] == 's')) ||
+                (p[i - 3u] == 'v' && p[i - 2u] == 's') ||
+                (p[i - 3u] == 'S' && p[i - 2u] == 't')) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+const char *rosie_tts_next_chunk(const char *p, char *out, size_t cap, bool first_chunk, bool fast_split) {
+    if (!p || !out || cap < 2u) return NULL;
     while (*p && isspace((unsigned char)*p)) p++;
     if (!*p) return NULL;
     size_t max_len = fast_split ? ((cap > 220u) ? 220u : (cap - 1u))
                                 : ((cap > 255u) ? 255u : (cap - 1u));
     size_t len = strlen(p);
     size_t cut = len;
-    if (fast_split && first_chunk && len > 90u) {
-        for (size_t i = 20u; i < len && i <= max_len; i++) {
-            if ((p[i - 1u] == '.' || p[i - 1u] == '!' || p[i - 1u] == '?') &&
-                (p[i] == ' ' || p[i] == '\n')) {
+    if (fast_split && first_chunk && len > 85u) {
+        for (size_t i = 22u; i < len && i <= max_len; i++) {
+            if (is_sentence_boundary(p, i)) {
                 cut = i;
                 break;
             }
@@ -1012,7 +1033,7 @@ static const char *next_tts_chunk(const char *p, char *out, size_t cap, bool fir
     if (cut > max_len) {
         cut = max_len;
         for (size_t i = max_len; i > 60u; i--) {
-            if (p[i - 1u] == '.' || p[i - 1u] == '!' || p[i - 1u] == '?') { cut = i; break; }
+            if (is_sentence_boundary(p, i)) { cut = i; break; }
         }
         if (cut == max_len) {
             for (size_t i = max_len; i > 40u; i--) {
@@ -1071,8 +1092,9 @@ static void *tts_worker_main(void *arg) {
         size_t cur_n   = 0u;
         bool   cur_ok  = false;
 
-        bool fast_split = (strcmp(job.engine, "supertonic3") == 0);
-        cursor = next_tts_chunk(cursor, chunk, sizeof(chunk), first, fast_split);
+        bool fast_split = (rosie_str_ieq(job.engine, "supertonic3") ||
+                           rosie_str_ieq(job.engine, "chatterbox"));
+        cursor = rosie_tts_next_chunk(cursor, chunk, sizeof(chunk), first, fast_split);
         first = false;
         if (cursor && !atomic_load(&t->stop_req)) {
             cur_ok = rosie_tts_synthesize_with_engine(t, job.engine, chunk, job.lang, job.voice,
@@ -1082,7 +1104,7 @@ static void *tts_worker_main(void *arg) {
         while (cur_ok && cur_pcm && cur_n > 0u && !atomic_load(&t->stop_req)) {
             /* Pre-synthesize next sentence in parallel while current sentence plays! */
             char next_chunk[260];
-            const char *next_cursor = next_tts_chunk(cursor, next_chunk, sizeof(next_chunk), false, fast_split);
+            const char *next_cursor = rosie_tts_next_chunk(cursor, next_chunk, sizeof(next_chunk), false, fast_split);
             TtsPrefetchArg pf;
             pthread_t pf_th;
             bool pf_spawned = false;
@@ -1206,6 +1228,67 @@ void rosie_tts_stop(RosieTts *tts) {
     pthread_mutex_lock(&tts->mu);
     tts->pending.valid = false;
     pthread_mutex_unlock(&tts->mu);
+}
+
+#ifndef _WIN32
+typedef struct {
+    char runner[640];
+} TtsPrewarmArg;
+
+static void *tts_prewarm_thread(void *arg) {
+    TtsPrewarmArg *pa = (TtsPrewarmArg *)arg;
+    if (!pa) return NULL;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char *argv[] = { pa->runner, "--prewarm", NULL };
+        execv(pa->runner, argv);
+        _exit(127);
+    } else if (pid > 0) {
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+    }
+    free(pa);
+    return NULL;
+}
+#endif
+
+void rosie_tts_prewarm_async(RosieTts *tts, const RosieConfig *cfg) {
+    if (!tts || !cfg || !cfg->tts_enabled) return;
+    const char *eng = (cfg->tts_engine && *cfg->tts_engine) ? cfg->tts_engine : "supertonic3";
+    if (rosie_str_ieq(eng, "supertonic3")) return;
+#ifndef _WIN32
+    static atomic_llong g_last_prewarm_us = 0;
+    int64_t now = rosie_time_monotonic_us();
+    int64_t prev = atomic_load(&g_last_prewarm_us);
+    if (prev > 0 && now >= prev && (now - prev) < 30000000LL) return; /* 30s rate limit */
+
+    char edir[512];
+    if (!rosie_tts_engine_dir(eng, edir, sizeof(edir))) return;
+    char runner[640];
+    snprintf(runner, sizeof(runner), "%s/run_tts", edir);
+    if (access(runner, X_OK) != 0) return;
+
+    atomic_store(&g_last_prewarm_us, now);
+    TtsPrewarmArg *pa = (TtsPrewarmArg *)calloc(1u, sizeof(*pa));
+    if (!pa) return;
+    rosie_strlcpy(pa->runner, runner, sizeof(pa->runner));
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, tts_prewarm_thread, pa) != 0) {
+        free(pa);
+    }
+    pthread_attr_destroy(&attr);
+#else
+    (void)eng;
+#endif
 }
 
 bool rosie_tts_speak_async(RosieTts *tts,

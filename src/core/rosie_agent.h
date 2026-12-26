@@ -29,6 +29,7 @@
 #include "core/rosie_cu_scene.h"
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_uijit.h"
+#include "core/rosie_memory.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -84,6 +85,7 @@ typedef enum {
     ROSIE_AG_TYPE,
     ROSIE_AG_KEY,
     ROSIE_AG_SCROLL,
+    ROSIE_AG_SCROLL_AT,     /* Move pointer to named pane/coords (A11y/Vision) and scroll that pane */
     ROSIE_AG_SCROLL_UNTIL,  /* HashME-tracked smart scroll until target text appears */
     ROSIE_AG_HOVER_PROBE,   /* tactile tooltip probe + Icon Atlas cache */
     ROSIE_AG_READ_SCREEN,   /* lossless terminal read OR C17 PP-OCRv4 + A11y text read */
@@ -285,6 +287,9 @@ typedef struct {
     void (*show_guide)(void *ctx, RosieCuRect rect, const char *label, uint32_t duration_ms);
     bool (*poll_user_takeover)(void *ctx);
     void (*set_llm_busy)(void *ctx, bool busy);
+
+    /* ---- Milestone 29: Cross-Session Persistent User Memory (optional, read-only during steps) ---- */
+    const RosieUserMemory *user_memory;
 } RosieAgentHost;
 
 typedef struct RosieAgent RosieAgent;
@@ -332,6 +337,7 @@ bool rosie_agent_look_cursor(RosieAgent *a, const char *question,
 
 /* Thread-safe copy of the latest agent HUD snapshot. */
 void            rosie_agent_get_snapshot(RosieAgent *a, RosieAgentSnapshot *out);
+bool            rosie_agent_get_last_perception(RosieAgent *a, char *out, size_t cap);
 RosieAgentState rosie_agent_get_state(RosieAgent *a);
 const char     *rosie_agent_state_name(RosieAgentState st);
 

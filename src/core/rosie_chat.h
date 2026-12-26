@@ -78,6 +78,9 @@ typedef struct {
     char task[384];        /* optional desktop task to launch in background ("" if none) */
     char steer[256];       /* optional mid-flight steering / queue-op argument */
     char queue_op[24];     /* optional natural queue op: ""|"add"|"replan"|"skip"|"retry"|"pause"|"resume"|"approve"|"stop"|"resume_queue" */
+    char remember[220];    /* optional durable fact to persist in cross-session user memory */
+    char forget[128];      /* optional keyword to forget from cross-session user memory */
+    char micro_tool[32];   /* optional 0-step instant tool: ""|"time"|"media_toggle"|"media_next"|"media_prev"|"clipboard_read" */
     bool look_cursor;      /* true if model wants a live cursor-ROI visual inspection */
     bool end_chat;         /* true if user wants to end continuous chat mode */
 } RosieChatReply;
@@ -107,10 +110,22 @@ void rosie_chat_record_task_result(RosieChatSession *s, const char *goal, const 
 /* Model-agnostic system prompt for continuous voice chat + background task handoff. */
 const char *rosie_chat_system_prompt(void);
 
-/* Build compact, token-budgeted user prompt containing rolling history, active background task
- * status (if any), optional live desktop context (active app/window/open windows/tabs), optional
- * live screen/cursor visual description, and the latest spoken utterance.
+/* Build full token-budgeted user prompt containing rolling history, active background task
+ * status, optional live desktop context, optional durable USER_MEMORY, optional live screen/cursor
+ * visual description, and the latest spoken utterance.
  */
+void rosie_chat_build_prompt_ctx(
+    const RosieChatSession *s,
+    const char             *user_utterance,
+    const char             *active_task_status,
+    const char             *desktop_context,
+    const char             *user_memory,
+    const char             *visual_context,
+    char                   *out,
+    size_t                  out_cap
+);
+
+/* Backwards-compatible wrapper with desktop context (no persistent user memory). */
 void rosie_chat_build_prompt_ex(
     const RosieChatSession *s,
     const char             *user_utterance,
