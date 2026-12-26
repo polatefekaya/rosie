@@ -763,6 +763,10 @@ bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs) {
     return vs && vs->available;
 }
 
+bool rosie_vision_specialist_is_loaded(const RosieVisionSpecialist *vs) {
+    return vs && vs->pid > 0 && vs->to_child != NULL && vs->from_child != NULL;
+}
+
 const char *rosie_vision_specialist_model_name(const RosieVisionSpecialist *vs) {
     return (vs && vs->model_name[0]) ? vs->model_name : "";
 }

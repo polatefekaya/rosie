@@ -666,6 +666,17 @@ static bool instruction_targets_non_text_or_offset(const char *ins) {
     return false;
 }
 
+bool rosie_cu_ground_instruction_needs_vision(const char *instruction) {
+    if (!instruction || !*instruction) return true;
+    char ins[256];
+    size_t n = 0u;
+    for (; instruction[n] && n + 1u < sizeof(ins); n++) {
+        ins[n] = (char)tolower((unsigned char)instruction[n]);
+    }
+    ins[n] = '\0';
+    return instruction_targets_non_text_or_offset(ins);
+}
+
 bool rosie_cu_ground_should_try_ocr_fastpath(const RosieSceneGraph *scene, const char *instruction) {
     if (!scene || scene->n_nodes == 0u || !instruction || !*instruction) return false;
 

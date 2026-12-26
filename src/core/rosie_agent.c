@@ -40,7 +40,7 @@ static const char *const k_agent_sys_prompt =
     "You are Rosie, an autonomous hybrid desktop agent. Execute ONE action for CURRENT_SUBSTEP; skip [x] DONE steps; call DONE immediately once the goal is satisfied.\n"
     "RULES:\n"
     "- Autonomous: NEVER call ASK unless CURRENT_SUBSTEP explicitly requires user input and you have not asked yet.\n"
-    "- Browser Tabs & URLs: if OPEN_TABS already contains the requested tab, use SWITCH_TAB \"<title or domain>\" (NEVER open a duplicate tab!). Use OPEN_URL \"https://...\" or NEW_TAB \"https://...\" for new pages (never SHELL firefox). If ACTIVE_WINDOW url already matches the goal, call DONE immediately!\n"
+    "- Browser Tabs & URLs: if OPEN_TABS already contains the requested tab, use SWITCH_TAB \"<title or domain>\" (NEVER open a duplicate tab!). Use OPEN_URL \"https://...\" or NEW_TAB \"https://...\" for new pages (never SHELL firefox). NEVER call CLOSE_TAB unless the user's goal explicitly asks to close a tab! If ACTIVE_WINDOW url already matches the goal, call DONE immediately!\n"
     "- Inputs & Pointers: prefer CLICK <id> or TYPE <id> \"text\" with \"submit\":true; use FIND_CLICK / DOUBLE_CLICK / RIGHT_CLICK for visual icons or canvas controls; use SCROLL_AT \"<pane or x,y>\" (arg2:\"up|down\") to scroll a specific panel in multi-pane apps; use DRAG \"<from>\" with \"arg2\":\"<to>\" (optional prefix like \"middle:500,400\" or \"shift+middle:500,400\" for 3D orbit/pan).\n"
     "- Terminals/CLIs: use WATCH until spinning output settles, READ_SCREEN for raw text, REMEMBER to save facts.\n"
     "- Verify & Anti-Loop: NEVER repeat an action that just failed or stayed on the same URL; pick a different channel or call BACKSTEP / DONE / ASK.\n"
@@ -2504,6 +2504,29 @@ static void *agent_worker_main(void *arg) {
             }
 
             case ROSIE_AG_CLOSE_TAB: {
+                /* Non-Destructive Tab Invariant: NEVER close a user's existing tab unless the goal
+                 * explicitly asked to close/shut/exit a tab! */
+                const char *eff_g = (a->queue.n_tasks > 1u && a->active_phase_goal[0])
+                                    ? a->active_phase_goal : a->snap.goal;
+                char *glow = rosie_utf8_tolower(eff_g ? eff_g : "");
+                bool close_ok = (glow && (strstr(glow, "close") != NULL || strstr(glow, "kapat") != NULL ||
+                                          strstr(glow, "shut") != NULL || strstr(glow, "remove tab") != NULL));
+                free(glow);
+                if (!close_ok) {
+                    chan = "Guard";
+                    snprintf(step_desc, sizeof(step_desc), "Blocked unrequested CLOSE_TAB");
+                    pthread_mutex_lock(&a->mu);
+                    a->unchanged_streak++;
+                    rosie_strlcpy(
+                        a->recovery_hint,
+                        "The user did NOT ask to close any tab! Keep existing tabs open and use NEW_TAB, SWITCH_TAB, or OPEN_URL instead.",
+                        sizeof(a->recovery_hint)
+                    );
+                    agent_push_trail_locked(a, cur_step, chan, step_desc, "blocked", false);
+                    agent_emit_snapshot_locked(a);
+                    pthread_mutex_unlock(&a->mu);
+                    continue;
+                }
                 chan = "Bridge";
                 snprintf(step_desc, sizeof(step_desc), "Closing tab %.56s", act.arg1);
                 pthread_mutex_lock(&a->mu);

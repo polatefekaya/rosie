@@ -17,10 +17,12 @@
 #include "core/rosie_cu_tiles.h"
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_tracker.h"
+#include "core/rosie_hw.h"
 #include "core/rosie_mcp.h"
 #include "core/rosie_memory.h"
 #include "core/rosie_os_services.h"
 #include "core/rosie_skills.h"
+#include "core/rosie_tts.h"
 #include "cu/vision_specialist.h"
 #include "llm/llm.h"
 #ifdef ROSIE_HAS_MTMD
@@ -857,6 +859,48 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
     /* Path B (Pure-Visual / Dark-Mode / Icon Specialist): On-demand VLM specialist with
      * Post-Stage-2 Confidence Cascade + Live Hover-Tooltip Self-Verification for uncertain icons! */
     if (has_spec) {
+        /* Universal Unique-Text OCR Fast-Path (0 MB VRAM, ~150 ms):
+         * If the heavy 8B specialist isn't already resident in VRAM AND the query is a literal text
+         * label (never an icon, glyph, or spatial offset) AND PP-OCRv4 finds ONE strictly unique
+         * high-confidence match outside Rosie's HUD, click it directly without 19s model churn! */
+        if (use_ocr && !rosie_vision_specialist_is_loaded(la->specialist) &&
+            !rosie_cu_ground_instruction_needs_vision(visual_query)) {
+            RosieCuTextAnchor anchors[4];
+            size_t na = lx_find_text_anchors(la, vis_rgb, la->last_w, la->last_h, visual_query, anchors, 4u);
+            if (na == 1u && anchors[0].score >= 8.5f) {
+                int32_t ax = (int32_t)(anchors[0].cx + 0.5f);
+                int32_t ay = (int32_t)(anchors[0].cy + 0.5f);
+                bool in_hud = (self_hud.w > 0 && self_hud.h > 0 &&
+                               ax >= self_hud.x && ax < self_hud.x + self_hud.w &&
+                               ay >= self_hud.y && ay < self_hud.y + self_hud.h);
+                if (!in_hud && ax >= 0 && ay >= 0) {
+                    *x_out = ax;
+                    *y_out = ay;
+                    fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [unique-ocr sc=%.1f %dx%d] -> ok=1 pos=(%d,%d) (0 VRAM)\n",
+                            visual_query, (double)anchors[0].score, la->last_w, la->last_h, ax, ay);
+                    fflush(stderr);
+                    free(clean_rgb);
+                    return true;
+                }
+            }
+        }
+
+        /* Cooperative VRAM Budget Guard (universal across any GPU size!):
+         * If loading the 8B Vision Specialist would overflow free VRAM (<7600 MiB free, e.g. 16 GiB GPU
+         * with co-resident Gemma 4 + Chatterbox ROCm), cleanly unload GPU TTS first so the specialist
+         * stays 100% in VRAM (~2s) instead of spilling to host RAM (~78s)! */
+        if (!rosie_vision_specialist_is_loaded(la->specialist)) {
+            RosieHwInfo hw = {0};
+            rosie_hw_probe(&hw);
+            if (hw.vram_free_mb > 0u && hw.vram_free_mb < 7600u) {
+                fprintf(stderr, "rosie-agent: VRAM tight (%llu MiB free < 7600 MiB) — releasing GPU TTS worker before loading Vision Specialist\n",
+                        (unsigned long long)hw.vram_free_mb);
+                fflush(stderr);
+                rosie_tts_release_gpu_memory(&cfg_copy);
+                rosie_sleep_ms(180);
+            }
+        }
+
         char smode[32] = "";
         RosieGroundResult sres;
         if (rosie_vision_specialist_ground_ex(la->specialist, vis_rgb, la->last_w, la->last_h,
@@ -971,6 +1015,8 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
                             strstr(sys_prompt, "live task controller") != NULL);
     bool is_skill_author = (strstr(sys_prompt, "Rosie Skill Markdown") != NULL);
     bool is_chat         = (strstr(sys_prompt, "continuous hands-free voice chat") != NULL);
+    bool is_chat_grounded = (is_chat && strstr(user_prompt, "VISUAL_CONTEXT (") != NULL);
+    float temp           = (is_chat && !is_chat_grounded) ? 0.35f : 0.0f;
     int  max_tok         = is_skill_author ? 900 : (is_chat ? 220 : 320);
     (void)is_planner;
 
@@ -1002,14 +1048,14 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
                 mask_rgb_rect_dark(vbuf, vw, vh, self_hud);
                 RosieScreenImage simg = { .rgb = vbuf, .width = vw, .height = vh };
                 resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt, user_prompt,
-                                                   &simg, is_chat ? 0.4f : 0.0f, max_tok, NULL, NULL);
+                                                   &simg, temp, max_tok, NULL, NULL);
             }
             free(vbuf);
         }
     }
     if (!resp) {
         resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt,
-                                         is_chat ? 0.4f : 0.0f, max_tok, NULL, NULL);
+                                         temp, max_tok, NULL, NULL);
     }
 #else
     const VoxLlmBackend *llm = vox_llm_backend();
@@ -1657,24 +1703,41 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
     free(crop_rgb);
     if (!r_ok) { free(vbuf); rosie_str_clear(&ocr_ctx); return false; }
 
+    /* Also capture lossless ordered DOM visible text when viewing a bridged browser full-screen
+     * (<15ms, catches exact list/table/track order that visual crops might compress!). */
+    char dom_txt[1200] = "";
+    if (!roi_opt && la->bridge && rosie_cu_bridge_connected(la->bridge)) {
+        VoxWindowContext wctx_l = {0};
+        vox_compositor_query_active(&wctx_l);
+        bool is_br = rosie_cu_app_is_browser(wctx_l.app_class);
+        vox_compositor_clear(&wctx_l);
+        if (is_br) {
+            (void)rosie_cu_bridge_read_text(la->bridge, dom_txt, sizeof(dom_txt), 250);
+        }
+    }
+
     bool got = false;
 #ifdef ROSIE_HAS_MTMD
     static const char *const k_look_sys =
         "You are Rosie's eyes looking directly at the user's live desktop screenshot. "
-        "Use EXACT_VISIBLE_TEXT (verbatim OCR from the full-resolution screen) together with the image so every number, code line, metric, and title is 100% accurate. "
+        "Use EXACT_VISIBLE_TEXT (verbatim full-res OCR) and PAGE_DOM_TEXT (when present) together with the image so every title, list item, track order, number, code line, and metric is 100% accurate. "
+        "Remember standard UI icon polarity: a visible Play triangle icon means media is currently PAUSED; a visible Pause bars icon means media is currently PLAYING. "
         "Answer the user's question directly and naturally in 1 to 3 concise spoken sentences. "
-        "Plain prose only: no markdown, no bullets, no brackets, and do NOT invent values that are not actually visible.";
+        "Plain prose only: no markdown, no bullets, no brackets, and NEVER invent values or names that are not actually visible.";
     const char *q = (question && *question) ? question : "Describe what is currently shown on screen.";
     RosieStr full_q;
-    rosie_str_init(&full_q, 2048);
+    rosie_str_init(&full_q, 3072);
     rosie_str_append_fmt(&full_q, "USER_QUESTION: %s", q);
+    if (dom_txt[0]) {
+        rosie_str_append_fmt(&full_q, "\n\nPAGE_DOM_TEXT:\n%s", dom_txt);
+    }
     if (ocr_ctx.data && ocr_ctx.len > 0u) {
         rosie_str_append_fmt(&full_q, "\n\nEXACT_VISIBLE_TEXT:\n%s", ocr_ctx.data);
     }
     RosieScreenImage simg = { .rgb = vbuf, .width = dw, .height = dh };
     double enc_ms = 0.0, tot_ms = 0.0;
     char *resp = rosie_gemma_generate_vision(&cfg_copy, k_look_sys, full_q.data ? full_q.data : q,
-                                             &simg, 0.1f, 220, &enc_ms, &tot_ms);
+                                             &simg, 0.0f, 260, &enc_ms, &tot_ms);
     rosie_str_clear(&full_q);
     if (resp && *resp) {
         rosie_str_trim_inplace(resp);
@@ -2620,7 +2683,23 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     pthread_mutex_unlock(&la->cfg_mu);
 
     bool ok = false;
-    if (rcli && (rosie_remote_get_caps(rcli) & VWP_CAP_CHAT)) {
+    bool pre_routed_micro = false;
+    /* Fast deterministic 0-step micro-tool pre-router (<30ms, zero LLM/agent overhead):
+     * handles clear standalone requests like "pause the music", "next song", "what time is it",
+     * or "read my clipboard"; falls through cleanly to LLM if unavailable or ambiguous! */
+    {
+        char det_mt[32] = "";
+        if (rosie_chat_detect_micro_tool(user_utterance, det_mt, sizeof(det_mt))) {
+            char mt_say[512] = "";
+            if (execute_chat_micro_tool(la, det_mt, cur_lang, mt_say, sizeof(mt_say))) {
+                rosie_strlcpy(reply_out->say, mt_say[0] ? mt_say : "Done.", sizeof(reply_out->say));
+                rosie_strlcpy(reply_out->micro_tool, det_mt, sizeof(reply_out->micro_tool));
+                ok = true;
+                pre_routed_micro = true;
+            }
+        }
+    }
+    if (!ok && rcli && (rosie_remote_get_caps(rcli) & VWP_CAP_CHAT)) {
         ok = rosie_remote_chat_turn(rcli, cur_lang, user_utterance, reply_out, 30000);
     }
 
@@ -2663,7 +2742,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
             if (ok && reply_out->look_cursor) {
                 reply_out->task[0] = '\0';
                 rosie_linux_agent_chat_set_phase(la, ROSIE_CHAT_PHASE_LOOKING);
-                char vis_ans[768] = "";
+                char vis_ans[1200] = "";
                 if (rosie_linux_agent_look_cursor(la, user_utterance, vis_ans, sizeof(vis_ans)) && vis_ans[0]) {
                     rosie_linux_agent_chat_set_phase(la, ROSIE_CHAT_PHASE_THINKING);
                     pthread_mutex_lock(&la->chat_mu);
@@ -2672,9 +2751,11 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                     rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, vis_ans, prompt, 6656u);
                     pthread_mutex_unlock(&la->chat_mu);
                     RosieChatReply vis_rep;
-                    if (lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
-                        rosie_chat_parse_reply(raw, &vis_rep)) {
-                        /* We just read the screen — never re-trigger a bogus read/look task! */
+                    bool got_vis = lx_decide_next(la, rosie_chat_system_prompt(), prompt, raw, 1024u) &&
+                                   rosie_chat_parse_reply(raw, &vis_rep);
+                    /* Hard Pass-2 Grounding Guard: NEVER throw away `vis_ans` if Pass 2 re-triggered
+                     * `look_cursor:true` or emitted filler like "Let me take a look"! */
+                    if (got_vis && !rosie_chat_reply_is_look_filler(&vis_rep)) {
                         if (strncmp(vis_rep.task, "read_screen", 11) == 0 ||
                             strncmp(vis_rep.task, "look_cursor", 11) == 0 ||
                             strncmp(vis_rep.task, "analyze_", 8) == 0 ||
@@ -2684,7 +2765,9 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                         *reply_out = vis_rep;
                         reply_out->look_cursor = true;
                     } else {
-                        rosie_strlcpy(reply_out->say, vis_ans, sizeof(reply_out->say));
+                        memset(reply_out, 0, sizeof(*reply_out));
+                        rosie_chat_sanitize_speech(vis_ans, reply_out->say, sizeof(reply_out->say));
+                        reply_out->look_cursor = true;
                     }
                 }
             }
@@ -2714,7 +2797,7 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     }
 
     /* Instant 0-step micro-tools (<30ms, bypasses background desktop agent!) */
-    if (reply_out->micro_tool[0]) {
+    if (!pre_routed_micro && reply_out->micro_tool[0]) {
         if (execute_chat_micro_tool(la, reply_out->micro_tool, cur_lang,
                                     reply_out->say, sizeof(reply_out->say))) {
             reply_out->task[0] = '\0';

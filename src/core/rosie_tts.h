@@ -78,6 +78,10 @@ void rosie_tts_stop(RosieTts *tts);
  * Rate-limited internally so rapid wake/chat opens never spawn duplicate warm-up probes. */
 void rosie_tts_prewarm_async(RosieTts *tts, const RosieConfig *cfg);
 
+/* Cooperatively ask any persistent external GPU TTS worker to unload and free VRAM
+ * (e.g. before loading a heavy co-resident 8B Vision Specialist on <=16 GiB GPUs). Safe no-op on CPU/Win32. */
+void rosie_tts_release_gpu_memory(const RosieConfig *cfg);
+
 /* Speak `text` asynchronously on the TTS worker thread (non-blocking, interrupts prior speech).
  * `lang` may be "auto", "en", "tr", or NULL (uses `cfg->primary_language` + Turkish detection).
  * `on_done(completed, userdata)` fires once speech finishes (`completed=true`) or is interrupted. */

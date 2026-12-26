@@ -14,15 +14,15 @@ static const char *const k_chat_sys_prompt =
     "Rules:\n"
     "- Respond in the SAME language the user spoke (e.g. English or Turkish).\n"
     "- Keep \"say\" crisp, friendly, and spoken-natural (1 to 3 short sentences, zero markdown, zero bullets, zero code blocks).\n"
-    "- DESKTOP_CONTEXT (when present) tells you the user's current active app, window title, open windows, and open browser tabs—use it naturally to understand what they mean by \"this window\", \"this tab\", or \"what I have open\", without reciting it unprompted.\n"
+    "- DESKTOP_CONTEXT (when present) tells you ONLY the user's active app, window/tab titles, open windows, and open browser tabs—NOT the contents inside a page or app (e.g. a browser tab title on a music app may show the currently playing song, NOT the playlist order). Whenever the user asks what is listed, written, or shown inside a window, set \"look_cursor\":true.\n"
     "- USER_MEMORY (when present) stores durable user preferences/facts across sessions. If the user explicitly asks you to remember a preference/path/habit, put \"key=value\" in \"remember\". If they ask you to forget something, put the keyword in \"forget\".\n"
     "- For instant 0-step utilities (current time/date, pause/resume/next/previous music, reading clipboard), set \"micro_tool\" to \"time\", \"media_toggle\", \"media_next\", \"media_prev\", or \"clipboard_read\" with \"task\":\"\" instead of launching a full desktop agent!\n"
     "- If the user asks about ANYTHING visible on their screen (reading text, explaining code/notebook, checking a panel, numbers, errors, status, or what is under their mouse):\n"
     "    * If VISUAL_CONTEXT is NOT yet provided: set \"look_cursor\":true, leave \"task\":\"\", and give a brief \"say\" like \"Let me take a look.\".\n"
-    "    * If VISUAL_CONTEXT IS already provided: answer directly using ONLY the facts in VISUAL_CONTEXT, with \"task\":\"\" and \"look_cursor\":false. Never invent numbers or details not present in VISUAL_CONTEXT.\n"
+    "    * If VISUAL_CONTEXT IS already provided: answer directly using ONLY the facts in VISUAL_CONTEXT, with \"task\":\"\" and \"look_cursor\":false. Never invent names, numbers, or details not present in VISUAL_CONTEXT.\n"
     "    * NEVER spawn a background \"task\" just to read, inspect, or explain what is on screen.\n"
     "- If the user asks you to ACT on the computer (open an app/site, switch workspace, click/type/search something, run a terminal command) while chatting:\n"
-    "    * Put a natural brief confirmation in \"say\" (e.g. \"Sure, opening that now.\").\n"
+    "    * Put a natural brief confirmation in \"say\" (e.g. \"Sure, opening that now.\"). NEVER ask a permission/clarification question (like \"Should I...?\" or \"Which workspace?\") in \"say\" while also filling \"task\"!\n"
     "    * Put the goal in plain natural English inside \"task\" (e.g. \"Switch to workspace 2 and open https://x.com\"). NEVER invent snake_case or colon commands like read_screen_area:right_panel or look_cursor:true.\n"
     "    * Be honest about capabilities: the desktop agent can click, type, navigate URLs, scroll, and run commands, but CANNOT freehand-draw shapes with a mouse brush on art canvases. Say so politely instead of launching a doomed task.\n"
     "    * NEVER set both \"look_cursor\":true and a non-empty \"task\" in the same reply.\n"
@@ -284,6 +284,13 @@ void rosie_chat_build_prompt_ctx(
     }
 
     rosie_str_append_fmt(&buf, "USER_NOW: %s\n", (user_utterance && *user_utterance) ? user_utterance : "");
+    if (visual_context && *visual_context) {
+        rosie_str_append(
+            &buf,
+            "GROUNDING_RULE: VISUAL_CONTEXT is ALREADY provided above. Do NOT set look_cursor:true and do NOT say 'Let me take a look'. "
+            "Answer directly and strictly using ONLY facts present in VISUAL_CONTEXT; if a requested detail is not visible, say so honestly.\n"
+        );
+    }
     rosie_str_append(&buf, "Return ONLY the compact JSON object.");
 
     rosie_strlcpy(out, buf.data ? buf.data : "", out_cap);
@@ -445,6 +452,105 @@ static const char *find_best_chat_json(const char *cleaned) {
     return best;
 }
 
+/* True if `say` is asking the user for clarification or permission (contradicts launching a `task`).
+ * Carefully ignores polite closing questions after a confirmation (e.g. "Opening Drive now. Anything else?"). */
+static bool say_asks_clarification_or_permission(const char *say) {
+    if (!say || !*say) return false;
+    char *low = rosie_utf8_tolower(say);
+    if (!low) return false;
+    bool asks = (strstr(low, "should i ") != NULL ||
+                 strstr(low, "would you like me to ") != NULL ||
+                 strstr(low, "do you want me to ") != NULL ||
+                 strstr(low, "shall i ") != NULL ||
+                 strstr(low, "which workspace") != NULL ||
+                 strstr(low, "which tab") != NULL ||
+                 strstr(low, "which window") != NULL ||
+                 strstr(low, "which one") != NULL ||
+                 strstr(low, "could you clarify") != NULL ||
+                 strstr(low, "ister misin") != NULL ||
+                 strstr(low, "açayım mı") != NULL ||
+                 strstr(low, "yapayım mı") != NULL ||
+                 strstr(low, "hangisini") != NULL);
+    free(low);
+    return asks;
+}
+
+bool rosie_chat_reply_is_look_filler(const RosieChatReply *r) {
+    if (!r) return true;
+    if (r->look_cursor) return true;
+    if (!r->say[0]) return true;
+    char *low = rosie_utf8_tolower(r->say);
+    if (!low) return false;
+    bool filler = (strstr(low, "let me take a look") != NULL ||
+                   strstr(low, "let me look") != NULL ||
+                   strstr(low, "taking a look") != NULL ||
+                   strstr(low, "taking another look") != NULL ||
+                   strstr(low, "i need to look") != NULL ||
+                   strstr(low, "let me check the screen") != NULL ||
+                   strstr(low, "ekrana bak") != NULL ||
+                   strstr(low, "bir bakayım") != NULL);
+    free(low);
+    return filler;
+}
+
+bool rosie_chat_detect_micro_tool(const char *utterance, char *tool_out, size_t tool_cap) {
+    if (tool_out && tool_cap > 0u) tool_out[0] = '\0';
+    if (!utterance || !*utterance || !tool_out || tool_cap < 16u) return false;
+    size_t raw_len = strlen(utterance);
+    if (raw_len > 72u) return false; /* multi-clause or long conversational turns go to LLM */
+
+    char *low = rosie_utf8_tolower(utterance);
+    if (!low) return false;
+
+    /* Reject multi-step / navigation / agent-control utterances cleanly */
+    bool multi_or_non_micro =
+        (strstr(low, " and ") != NULL || strstr(low, " then ") != NULL ||
+         strstr(low, " ve ") != NULL || strstr(low, " sonra ") != NULL ||
+         strstr(low, "open ") != NULL || strstr(low, "click") != NULL ||
+         strstr(low, "search") != NULL || strstr(low, "switch") != NULL ||
+         strstr(low, "agent") != NULL || strstr(low, "task") != NULL ||
+         strstr(low, "queue") != NULL || strstr(low, "görev") != NULL ||
+         strstr(low, "aç") != NULL || strstr(low, "tıkla") != NULL);
+    if (multi_or_non_micro) {
+        free(low);
+        return false;
+    }
+
+    const char *matched = NULL;
+    bool has_media_noun = (strstr(low, "music") != NULL || strstr(low, "song") != NULL ||
+                           strstr(low, "track") != NULL || strstr(low, "playback") != NULL ||
+                           strstr(low, "spotify") != NULL || strstr(low, "audio") != NULL ||
+                           strstr(low, "video") != NULL || strstr(low, "müzik") != NULL ||
+                           strstr(low, "müziğ") != NULL || strstr(low, "şarkı") != NULL);
+    if (has_media_noun) {
+        if (strstr(low, "pause") != NULL || strstr(low, "stop") != NULL ||
+            strstr(low, "resume") != NULL || strstr(low, "unpause") != NULL ||
+            strstr(low, "duraklat") != NULL || strstr(low, "durdur") != NULL ||
+            strstr(low, "devam") != NULL) {
+            matched = "media_toggle";
+        } else if (strstr(low, "next") != NULL || strstr(low, "skip") != NULL ||
+                   strstr(low, "sonraki") != NULL || strstr(low, "geç") != NULL) {
+            matched = "media_next";
+        } else if (strstr(low, "previous") != NULL || strstr(low, "prev ") != NULL ||
+                   strstr(low, "önceki") != NULL) {
+            matched = "media_prev";
+        }
+    } else if (strstr(low, "what time is it") != NULL || strstr(low, "what's the time") != NULL ||
+               strstr(low, "whats the time") != NULL || strstr(low, "current time") != NULL ||
+               strstr(low, "saat kaç") != NULL) {
+        matched = "time";
+    } else if (strstr(low, "in my clipboard") != NULL || strstr(low, "read my clipboard") != NULL ||
+               strstr(low, "read clipboard") != NULL || strstr(low, "panoda ne var") != NULL ||
+               strstr(low, "panoyu oku") != NULL) {
+        matched = "clipboard_read";
+    }
+
+    free(low);
+    if (!matched) return false;
+    rosie_strlcpy(tool_out, matched, tool_cap);
+    return true;
+}
+
 bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
     if (!raw_output || !out) return false;
     memset(out, 0, sizeof(*out));
@@ -469,6 +575,12 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
 
         if (raw_say[0]) {
             rosie_chat_sanitize_speech(raw_say, out->say, sizeof(out->say));
+        }
+
+        /* Say-vs-Task Coherence Gate: NEVER ask the user permission/clarification in `say`
+         * while silently spawning a background `task` behind their back! */
+        if (out->task[0] && say_asks_clarification_or_permission(out->say)) {
+            out->task[0] = '\0';
         }
 
         if (has_say || has_task || has_steer || has_qop || has_rem || has_fgt || has_mt ||

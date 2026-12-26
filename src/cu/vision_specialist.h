@@ -85,6 +85,9 @@ void rosie_vision_specialist_set_text_anchors(RosieVisionSpecialist *vs,
 /* True if a dedicated GUI vision specialist model + mmproj + CLI binary are available. */
 bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs);
 
+/* True if the vision specialist worker process is currently loaded and resident in VRAM. */
+bool rosie_vision_specialist_is_loaded(const RosieVisionSpecialist *vs);
+
 /* Dynamically select a specific local vision model ("auto", "off", filename, or full path). */
 void rosie_vision_specialist_select(RosieVisionSpecialist *vs, const char *model_spec);
 

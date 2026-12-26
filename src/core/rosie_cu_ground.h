@@ -311,6 +311,7 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
  * returns true ONLY for exact quoted labels, single-word exact labels, or >=2 content-word matches,
  * preventing 1-word partial matches (e.g. "Insert" tab) from hijacking icon clicks! */
 bool rosie_cu_ground_should_try_ocr_fastpath(const RosieSceneGraph *scene, const char *instruction);
+bool rosie_cu_ground_instruction_needs_vision(const char *instruction);
 
 /* Language-agnostic lexical overlap scorer between a user instruction and a live OS hover tooltip
  * (returns [0.0..1.0], ZERO hardcoded English/app keyword tables). */

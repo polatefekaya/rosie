@@ -156,6 +156,15 @@ void rosie_chat_sanitize_speech(const char *raw, char *out, size_t out_cap);
  */
 bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out);
 
+/* True if a Pass-2 chat reply (after VISUAL_CONTEXT was already supplied) erroneously tried to
+ * re-trigger look_cursor or spoke filler like "Let me take a look" instead of answering. */
+bool rosie_chat_reply_is_look_filler(const RosieChatReply *r);
+
+/* Deterministic, edge-case-safe classifier for standalone 0-step instant micro-tools
+ * (media_toggle/media_next/media_prev/time/clipboard_read). Rejects multi-step or ambiguous
+ * utterances so complex requests always flow to the LLM/Agent cleanly. */
+bool rosie_chat_detect_micro_tool(const char *utterance, char *tool_out, size_t tool_cap);
+
 #ifdef __cplusplus
 }
 #endif

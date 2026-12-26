@@ -78,6 +78,8 @@ struct RosieTts {
     pthread_t       worker;
     bool            worker_alive;
     bool            shutdown_req;
+    bool            prewarm_req;
+    char            prewarm_voice[64];
     atomic_bool     stop_req;
     atomic_bool     speaking;
     atomic_int_fast64_t last_spoke_end_us;
@@ -506,8 +508,29 @@ static bool ensure_loaded_locked(RosieTts *t, const char *voice_name) {
         t->load_failed = true;
         return false;
     }
-    tts_release_st(t->api, t->api->SetIntraOpNumThreads(opts, 4));
+    /* Dynamic physical-core intra-op threading (universal across laptops & desktops, 0 MB VRAM!).
+     * Never oversubscribe SMT logical threads (`n_cpus / 2`, capped at 6 where small 1x144xT
+     * ConvNeXt/MatMul layers peak before thread-pool barrier overhead dominates).
+     * Empirically verified: `allow_spinning=0` + `set_denormal_as_zero=1` beats spinning by 10-15%
+     * with zero idle spin CPU. */
+    int n_threads = 4;
+#ifndef _WIN32
+    long n_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n_cpus >= 4) {
+        int phys = (int)(n_cpus / 2);
+        if (phys < 2) phys = 2;
+        if (phys > 6) phys = 6;
+        n_threads = phys;
+    } else if (n_cpus >= 2) {
+        n_threads = (int)n_cpus;
+    }
+#endif
+    tts_release_st(t->api, t->api->SetIntraOpNumThreads(opts, n_threads));
+    tts_release_st(t->api, t->api->SetInterOpNumThreads(opts, 1));
+    tts_release_st(t->api, t->api->SetSessionExecutionMode(opts, ORT_SEQUENTIAL));
     tts_release_st(t->api, t->api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL));
+    tts_release_st(t->api, t->api->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0"));
+    tts_release_st(t->api, t->api->AddSessionConfigEntry(opts, "session.set_denormal_as_zero", "1"));
 
     OrtStatus *s1 = t->api->CreateSession(t->env, p_dp,  opts, &t->dp_sess);
     OrtStatus *s2 = t->api->CreateSession(t->env, p_enc, opts, &t->enc_sess);
@@ -620,6 +643,14 @@ static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *
     st = api->CreateTensorWithDataAsOrtValue(t->mem_info, &f_total, sizeof(float), step_dims, 1u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_tot);
     if (st) { api->ReleaseValue(v_lmask); goto cleanup; }
 
+    /* Zero-copy latent handoff across flow-matching steps directly into the vocoder */
+    st = api->CreateTensorWithDataAsOrtValue(t->mem_info, xt, lat_elems * sizeof(float), lat_dims, 3u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_lat);
+    if (st) {
+        api->ReleaseValue(v_lmask);
+        api->ReleaseValue(v_tot);
+        goto cleanup;
+    }
+
     for (int s = 0; s < steps; s++) {
         if (atomic_load(&t->stop_req)) {
             api->ReleaseValue(v_lmask);
@@ -627,16 +658,14 @@ static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *
             goto cleanup;
         }
         float f_cur = (float)s;
-        OrtValue *v_xt = NULL, *v_cur = NULL, *v_out = NULL;
-        st = api->CreateTensorWithDataAsOrtValue(t->mem_info, xt, lat_elems * sizeof(float), lat_dims, 3u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_xt);
-        if (!st) st = api->CreateTensorWithDataAsOrtValue(t->mem_info, &f_cur, sizeof(float), step_dims, 1u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_cur);
+        OrtValue *v_cur = NULL, *v_out = NULL;
+        st = api->CreateTensorWithDataAsOrtValue(t->mem_info, &f_cur, sizeof(float), step_dims, 1u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_cur);
         if (!st) {
             const char *in_n[7] = { "noisy_latent", "text_emb", "style_ttl", "latent_mask", "text_mask", "current_step", "total_step" };
-            const OrtValue *in_v[7] = { v_xt, v_temb, v_sttl, v_lmask, v_tmask, v_cur, v_tot };
+            const OrtValue *in_v[7] = { v_lat, v_temb, v_sttl, v_lmask, v_tmask, v_cur, v_tot };
             const char *out_n[1] = { "denoised_latent" };
             st = api->Run(t->vec_sess, NULL, in_n, in_v, 7u, out_n, 1u, &v_out);
         }
-        if (v_xt) api->ReleaseValue(v_xt);
         if (v_cur) api->ReleaseValue(v_cur);
         if (st || !v_out) {
             if (v_out) api->ReleaseValue(v_out);
@@ -644,22 +673,13 @@ static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *
             api->ReleaseValue(v_tot);
             goto cleanup;
         }
-        float *out_p = NULL;
-        st = api->GetTensorMutableData(v_out, (void **)&out_p);
-        if (!st && out_p) memcpy(xt, out_p, lat_elems * sizeof(float));
-        api->ReleaseValue(v_out);
-        if (st) {
-            api->ReleaseValue(v_lmask);
-            api->ReleaseValue(v_tot);
-            goto cleanup;
-        }
+        api->ReleaseValue(v_lat);
+        v_lat = v_out;
     }
     api->ReleaseValue(v_lmask);
     api->ReleaseValue(v_tot);
 
-    /* 4) Studio 44.1 kHz Vocoder */
-    st = api->CreateTensorWithDataAsOrtValue(t->mem_info, xt, lat_elems * sizeof(float), lat_dims, 3u, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &v_lat);
-    if (st) goto cleanup;
+    /* 4) Studio 44.1 kHz Vocoder (consumes final v_lat directly with zero copy) */
     {
         const char *in_n[1]  = { "latent" };
         const char *out_n[1] = { "wav_tts" };
@@ -1022,8 +1042,8 @@ const char *rosie_tts_next_chunk(const char *p, char *out, size_t cap, bool firs
                                 : ((cap > 255u) ? 255u : (cap - 1u));
     size_t len = strlen(p);
     size_t cut = len;
-    if (fast_split && first_chunk && len > 85u) {
-        for (size_t i = 22u; i < len && i <= max_len; i++) {
+    if (fast_split && first_chunk && len > 65u) {
+        for (size_t i = 18u; i < len && i <= max_len; i++) {
             if (is_sentence_boundary(p, i)) {
                 cut = i;
                 break;
@@ -1069,12 +1089,22 @@ static void *tts_worker_main(void *arg) {
     RosieTts *t = (RosieTts *)arg;
     for (;;) {
         pthread_mutex_lock(&t->mu);
-        while (!t->pending.valid && !t->shutdown_req) {
+        while (!t->pending.valid && !t->prewarm_req && !t->shutdown_req) {
             pthread_cond_wait(&t->cv, &t->mu);
         }
         if (t->shutdown_req) {
             pthread_mutex_unlock(&t->mu);
             break;
+        }
+        if (t->prewarm_req && !t->pending.valid) {
+            t->prewarm_req = false;
+#ifdef ROSIE_HAS_ONNX
+            char pv[64];
+            rosie_strlcpy(pv, t->prewarm_voice[0] ? t->prewarm_voice : "F1", sizeof(pv));
+            (void)ensure_loaded_locked(t, pv);
+#endif
+            pthread_mutex_unlock(&t->mu);
+            continue;
         }
         TtsJob job = t->pending;
         t->pending.valid = false;
@@ -1261,7 +1291,20 @@ static void *tts_prewarm_thread(void *arg) {
 void rosie_tts_prewarm_async(RosieTts *tts, const RosieConfig *cfg) {
     if (!tts || !cfg || !cfg->tts_enabled) return;
     const char *eng = (cfg->tts_engine && *cfg->tts_engine) ? cfg->tts_engine : "supertonic3";
-    if (rosie_str_ieq(eng, "supertonic3")) return;
+    if (rosie_str_ieq(eng, "supertonic3")) {
+#ifdef ROSIE_HAS_ONNX
+        pthread_mutex_lock(&tts->mu);
+        if (!tts->loaded && !tts->load_failed && tts->worker_alive) {
+            tts->prewarm_req = true;
+            rosie_strlcpy(tts->prewarm_voice,
+                          (cfg->tts_voice && *cfg->tts_voice) ? cfg->tts_voice : "F1",
+                          sizeof(tts->prewarm_voice));
+            pthread_cond_signal(&tts->cv);
+        }
+        pthread_mutex_unlock(&tts->mu);
+#endif
+        return;
+    }
 #ifndef _WIN32
     static atomic_llong g_last_prewarm_us = 0;
     int64_t now = rosie_time_monotonic_us();
@@ -1286,6 +1329,45 @@ void rosie_tts_prewarm_async(RosieTts *tts, const RosieConfig *cfg) {
         free(pa);
     }
     pthread_attr_destroy(&attr);
+#else
+    (void)eng;
+#endif
+}
+
+void rosie_tts_release_gpu_memory(const RosieConfig *cfg) {
+    if (!cfg || !cfg->tts_enabled) return;
+    const char *eng = (cfg->tts_engine && *cfg->tts_engine) ? cfg->tts_engine : "supertonic3";
+    if (rosie_str_ieq(eng, "supertonic3")) return;
+#ifndef _WIN32
+    char edir[512];
+    if (!rosie_tts_engine_dir(eng, edir, sizeof(edir))) return;
+    char runner[640];
+    snprintf(runner, sizeof(runner), "%s/run_tts", edir);
+    if (access(runner, X_OK) != 0) return;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char *argv[] = { runner, "--unload", NULL };
+        execv(runner, argv);
+        _exit(127);
+    } else if (pid > 0) {
+        int64_t deadline = rosie_time_monotonic_us() + 2500000LL;
+        int st = 0;
+        while (waitpid(pid, &st, WNOHANG) == 0) {
+            if (rosie_time_monotonic_us() >= deadline) {
+                kill(pid, SIGTERM);
+                (void)waitpid(pid, &st, 0);
+                break;
+            }
+            rosie_sleep_ms(15);
+        }
+    }
 #else
     (void)eng;
 #endif

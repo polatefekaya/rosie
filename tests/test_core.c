@@ -7945,6 +7945,145 @@ static bool test_core_m30_scroll_at_mod_drag_click_diff_and_perception(void) {
     return true;
 }
 
+typedef struct {
+    int  step;
+    int  close_tab_calls;
+    int  open_url_calls;
+    int  saw_close_guard_hint;
+    bool allow_close_scenario;
+} M31Mock;
+
+static bool m31_capture_scene(void *ctx, RosieSceneGraph *sc, uint32_t *chg) {
+    (void)ctx;
+    rosie_scene_init(sc, 31u, 1920, 1080, "firefox", "Google Drive - Mozilla Firefox", 3101u);
+    rosie_strlcpy(sc->url, "https://drive.google.com/drive/u/0/my-drive", sizeof(sc->url));
+    RosieSceneNode n = {0};
+    n.role = ROSIE_ROLE_BUTTON;
+    n.source_mask = ROSIE_SRC_BRIDGE;
+    n.bridge_elem_id = 1u;
+    n.state_flags = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED;
+    n.rect = (RosieCuRect){ 20, 20, 100, 32 };
+    rosie_strlcpy(n.label, "My Drive", sizeof(n.label));
+    rosie_scene_upsert_node(sc, &n, 0.9f);
+    rosie_scene_finalize(sc, NULL, NULL);
+    if (chg) *chg = 1u;
+    return true;
+}
+static bool m31_bridge_avail(void *ctx) { (void)ctx; return true; }
+static bool m31_bridge_close(void *ctx, const char *q) {
+    (void)q;
+    ((M31Mock *)ctx)->close_tab_calls++;
+    return true;
+}
+static bool m31_bridge_nav(void *ctx, const char *url) {
+    (void)url;
+    ((M31Mock *)ctx)->open_url_calls++;
+    return true;
+}
+static bool m31_decide(void *ctx, const char *sys, const char *prompt, char *raw, size_t cap) {
+    (void)sys;
+    M31Mock *m = (M31Mock *)ctx;
+    if (strstr(prompt, "did NOT ask to close any tab") != NULL) m->saw_close_guard_hint = 1;
+    if (m->step == 0) {
+        m->step++;
+        rosie_strlcpy(raw, "{\"thought\":\"close tab\",\"action\":\"CLOSE_TAB\",\"id\":0,\"arg\":\"\"}", cap);
+        return true;
+    }
+    if (!m->allow_close_scenario && m->step == 1) {
+        m->step++;
+        rosie_strlcpy(raw, "{\"thought\":\"open spotify\",\"action\":\"OPEN_URL\",\"id\":0,\"arg\":\"https://open.spotify.com\"}", cap);
+        return true;
+    }
+    m->step++;
+    rosie_strlcpy(raw, "{\"thought\":\"done\",\"action\":\"DONE\",\"id\":0,\"arg\":\"Completed cleanly\"}", cap);
+    return true;
+}
+
+static bool test_core_m31_coherence_pass2_micro_router_and_tab_guard(void) {
+    /* 1) Say-vs-Task Coherence Gate: permission/clarification question cancels contradictory task */
+    RosieChatReply r;
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"say\":\"I don't see a Spotify tab right now. Should I try to open Spotify for you?\","
+        "\"task\":\"Open Spotify\"}", &r));
+    ASSERT_STR_EQ(r.task, "");
+
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"say\":\"Which workspace would you like me to switch to?\","
+        "\"task\":\"Switch to workspace 2\"}", &r));
+    ASSERT_STR_EQ(r.task, "");
+
+    /* Polite closing question after a confirmation MUST preserve real task! */
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"say\":\"Sure, opening Google Drive now. Anything else?\","
+        "\"task\":\"Open https://drive.google.com\"}", &r));
+    ASSERT_STR_EQ(r.task, "Open https://drive.google.com");
+
+    /* 2) Pass-2 Look-Filler Guard prevents throwing away real vis_ans */
+    RosieChatReply f1 = {0};
+    rosie_strlcpy(f1.say, "Let me take a look at the screen for you.", sizeof(f1.say));
+    f1.look_cursor = true;
+    ASSERT_TRUE(rosie_chat_reply_is_look_filler(&f1));
+
+    RosieChatReply f2 = {0};
+    rosie_strlcpy(f2.say, "The first song listed is Belki Bir Gun Ozlersin.", sizeof(f2.say));
+    f2.look_cursor = false;
+    ASSERT_TRUE(!rosie_chat_reply_is_look_filler(&f2));
+
+    /* 3) Deterministic Standalone Micro-Tool Pre-Router (with multi-step & agent-control guards!) */
+    char mt[32] = "";
+    ASSERT_TRUE(rosie_chat_detect_micro_tool("Pause the music", mt, sizeof(mt)));
+    ASSERT_STR_EQ(mt, "media_toggle");
+    ASSERT_TRUE(rosie_chat_detect_micro_tool("Müziği duraklat", mt, sizeof(mt)));
+    ASSERT_STR_EQ(mt, "media_toggle");
+    ASSERT_TRUE(rosie_chat_detect_micro_tool("Skip to next song", mt, sizeof(mt)));
+    ASSERT_STR_EQ(mt, "media_next");
+    ASSERT_TRUE(rosie_chat_detect_micro_tool("What time is it?", mt, sizeof(mt)));
+    ASSERT_STR_EQ(mt, "time");
+    ASSERT_TRUE(rosie_chat_detect_micro_tool("Read my clipboard", mt, sizeof(mt)));
+    ASSERT_STR_EQ(mt, "clipboard_read");
+    /* Edge cases that MUST NOT be hijacked as standalone micro-tools: */
+    ASSERT_TRUE(!rosie_chat_detect_micro_tool("Open Spotify and pause music", mt, sizeof(mt)));
+    ASSERT_TRUE(!rosie_chat_detect_micro_tool("Pause the agent task", mt, sizeof(mt)));
+    ASSERT_TRUE(!rosie_chat_detect_micro_tool("Switch to workspace 2", mt, sizeof(mt)));
+
+    /* 4) Unique-text OCR vs Icon/Offset classification */
+    ASSERT_TRUE(!rosie_cu_ground_instruction_needs_vision("Liked Songs"));
+    ASSERT_TRUE(rosie_cu_ground_instruction_needs_vision("gear icon next to Liked Songs"));
+
+    /* 5) Non-Destructive CLOSE_TAB Guard E2E (replays real 14:07:16 failure!) */
+    M31Mock mock = {0};
+    RosieAgentHost host = {
+        .name             = "m31-host",
+        .capture_scene    = m31_capture_scene,
+        .decide_next      = m31_decide,
+        .sleep_ms         = ma_sleep_zero,
+        .bridge_available = m31_bridge_avail,
+        .bridge_close_tab = m31_bridge_close,
+        .bridge_navigate  = m31_bridge_nav,
+    };
+    RosieAgent *ag = rosie_agent_new(&host, &mock);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Open Spotify", 8u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(mock.close_tab_calls, 0); /* Google Drive tab was NOT destroyed! */
+    ASSERT_EQ_INT(mock.saw_close_guard_hint, 1);
+    ASSERT_EQ_INT(mock.open_url_calls, 1);
+    rosie_agent_free(ag);
+
+    /* When user EXPLICITLY asks to close a tab, CLOSE_TAB succeeds normally */
+    memset(&mock, 0, sizeof(mock));
+    mock.allow_close_scenario = true;
+    ag = rosie_agent_new(&host, &mock);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Close this tab", 6u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(mock.close_tab_calls, 1);
+    rosie_agent_free(ag);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -7995,6 +8134,7 @@ int main(void) {
     run_case("m28: Live Chat Desktop Context & Universal Native Visual",  test_core_m28_live_chat_context_and_native_visual);
     run_case("m29: UserMemory, Pipelined TTS, Portable Ctx & MicroTools", test_core_m29_memory_pipelined_tts_and_portable_ctx);
     run_case("m30: SCROLL_AT, Mod-Drag, Localized Click Diff & Percept",  test_core_m30_scroll_at_mod_drag_click_diff_and_perception);
+    run_case("m31: Coherence Gate, Pass-2 Guard, MicroRouter & TabGuard", test_core_m31_coherence_pass2_micro_router_and_tab_guard);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

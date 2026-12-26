@@ -869,6 +869,8 @@ static void hud_reload_configs_if_changed(HudApp *h) {
         double      old_wthr   = h->cfg.wake_threshold;
         int         old_wcd    = h->cfg.wake_cooldown_ms;
         bool        old_wver   = h->cfg.wake_verify_audio;
+        bool        old_tts_en = h->cfg.tts_enabled;
+        g_autofree char *old_tts_eng = g_strdup(h->cfg.tts_engine ? h->cfg.tts_engine : "supertonic3");
         g_autofree char *old_wmod = g_strdup(h->cfg.wake_model ? h->cfg.wake_model : "");
 
         vox_config_load(&h->cfg, h->config_path, h->position_override, h->palette_override);
@@ -908,6 +910,22 @@ static void hud_reload_configs_if_changed(HudApp *h) {
         if (h->agent_hud)   vox_agent_hud_update_theme(h->agent_hud, &h->cfg, &h->theme);
         if (h->chat_hud)    rosie_chat_hud_update_theme(h->chat_hud, &h->cfg, &h->theme);
         if (h->cu_radar)    rosie_cu_radar_set_enabled(h->cu_radar, h->cfg.debug_cu_radar);
+
+        /* Automatic dynamic TTS engine hot-swap: if user switched away from a GPU TTS engine
+         * or disabled TTS in Settings/config.toml, release the old GPU worker VRAM automatically! */
+        const char *new_tts_eng = (h->cfg.tts_engine && *h->cfg.tts_engine) ? h->cfg.tts_engine : "supertonic3";
+        bool tts_changed = (old_tts_en != h->cfg.tts_enabled) || (g_ascii_strcasecmp(old_tts_eng, new_tts_eng) != 0);
+        if (tts_changed) {
+            if (old_tts_en && g_ascii_strcasecmp(old_tts_eng, "supertonic3") != 0 &&
+                (!h->cfg.tts_enabled || g_ascii_strcasecmp(old_tts_eng, new_tts_eng) != 0)) {
+                VoxConfig old_tts_cfg = { .tts_enabled = true, .tts_engine = old_tts_eng };
+                rosie_tts_release_gpu_memory(&old_tts_cfg);
+            }
+            if (h->tts) {
+                rosie_tts_set_engine(h->tts, new_tts_eng);
+                if (h->cfg.tts_enabled) rosie_tts_prewarm_async(h->tts, &h->cfg);
+            }
+        }
     }
 }
 
