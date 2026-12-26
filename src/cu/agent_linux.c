@@ -394,6 +394,8 @@ static bool lx_open_app(void *ctx, const char *app_cmd) {
     return ok == TRUE;
 }
 
+static void lx_focus_connected_browser_if_needed(RosieLinuxAgent *la);
+
 static bool lx_open_url(void *ctx, const char *url) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!url || !*url) return false;
@@ -401,6 +403,16 @@ static bool lx_open_url(void *ctx, const char *url) {
         return false;
     }
     lx_yield_note_focus_jump(la, 1800u);
+
+    /* Universal Bridge-First URL Opening: if a browser is ALREADY running and connected to
+     * Rosie's Semantic UI Bridge (even on another workspace!), open a clean new tab inside it
+     * and focus that browser window instead of spawning a second/different default browser! */
+    if (la && la->bridge && rosie_cu_bridge_connected(la->bridge)) {
+        if (rosie_cu_bridge_new_tab(la->bridge, url, 1500)) {
+            lx_focus_connected_browser_if_needed(la);
+            return true;
+        }
+    }
 
     /* Prefer opening a new tab inside the ALREADY-ACTIVE browser (e.g. Firefox on workspace 2)
      * instead of spawning a completely different default browser via xdg-open! */
@@ -1116,7 +1128,7 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
                     mask_rgb_rect_dark(vbuf, vw, vh, self_hud);
                     got_brain = rosie_vision_specialist_ask_vision(
                         la->brain, vbuf, vw, vh, sys_prompt, user_prompt,
-                        temp, max_tok, use_chat_think, bbuf, sizeof(bbuf));
+                        temp, max_tok, false, bbuf, sizeof(bbuf));
                 }
                 free(vbuf);
             }
@@ -1124,7 +1136,7 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
         if (!got_brain) {
             got_brain = rosie_vision_specialist_ask_text(
                 la->brain, sys_prompt, user_prompt,
-                temp, max_tok, use_chat_think, bbuf, sizeof(bbuf));
+                temp, max_tok, false, bbuf, sizeof(bbuf));
         }
         if (got_brain && bbuf[0]) {
             resp = rosie_strdup(bbuf);
@@ -2231,14 +2243,6 @@ static gboolean specialist_idle_unload_cb(gpointer data) {
 static gboolean schedule_specialist_idle_main(gpointer data) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)data;
     if (!la) return G_SOURCE_REMOVE;
-    if (la->brain_idle_timer) {
-        g_source_remove(la->brain_idle_timer);
-        la->brain_idle_timer = 0u;
-    }
-    if (la->brain) {
-        rosie_vision_specialist_free(la->brain);
-        la->brain = NULL;
-    }
     if (la->specialist_idle_timer) {
         g_source_remove(la->specialist_idle_timer);
         la->specialist_idle_timer = 0u;

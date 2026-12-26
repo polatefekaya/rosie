@@ -284,6 +284,12 @@ int main(int argc, char **argv) {
             float temp = (temp_x100 > 0) ? ((float)temp_x100 / 100.0f) : 0.0f;
             RosieGemmaLastStats st;
             char *resp = rosie_gemma_generate_text(&cfg, sys_txt, usr_txt, temp, max_tok, NULL, NULL);
+            if ((!resp || !*resp) && allow_think != 0) {
+                /* Defense-in-depth: if reasoning exhausted max_tok inside `<think>`, retry cleanly non-thinking! */
+                free(resp);
+                cfg.llm_disable_thinking = true;
+                resp = rosie_gemma_generate_text(&cfg, sys_txt, usr_txt, temp, max_tok, NULL, NULL);
+            }
             cfg.llm_disable_thinking = prev_no_think;
             rosie_gemma_get_last_stats(&st);
             printf("{\"ok\":%s,\"encode_ms\":%.1f,\"total_ms\":%.1f,\"text\":",
