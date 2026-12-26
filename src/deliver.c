@@ -63,12 +63,12 @@ bool vox_deliver_copy_wayland(const char *text) {
     if (!text) return false;
     static const char *const kCmd[] = {"wl-copy", "--type", "text/plain;charset=utf-8", NULL};
     gint stdin_fd = -1;
-    GPid pid = 0;
+    /* Omit G_SPAWN_DO_NOT_REAP_CHILD so GLib double-forks cleanly — zero <defunct> wl-copy zombies! */
     if (!g_spawn_async_with_pipes(
             NULL, (char **)kCmd, NULL,
-            G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD |
+            G_SPAWN_SEARCH_PATH |
             G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-            NULL, NULL, &pid, &stdin_fd, NULL, NULL, NULL)) {
+            NULL, NULL, NULL, &stdin_fd, NULL, NULL, NULL)) {
         return false;
     }
     size_t len = strlen(text);
@@ -79,7 +79,6 @@ bool vox_deliver_copy_wayland(const char *text) {
         off += (size_t)nw;
     }
     close(stdin_fd);
-    g_spawn_close_pid(pid);
     return (off == len);
 }
 

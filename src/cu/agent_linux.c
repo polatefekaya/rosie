@@ -29,12 +29,17 @@
 #include "core/rosie_gemma_ctx.h"
 #endif
 
+#include <errno.h>
+#include <fcntl.h>
 #include <glib.h>
 #include <json-glib/json-glib.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -471,19 +476,123 @@ static bool lx_read_clipboard(void *ctx, char *out, size_t cap) {
 }
 
 static bool lx_run_shell(void *ctx, const char *cmd, char *out, size_t cap, int *exit_code_out) {
-    (void)ctx;
-    if (!cmd || !*cmd || !out || cap == 0) return false;
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (exit_code_out) *exit_code_out = -1;
+    if (!cmd || !*cmd || !out || cap == 0u) return false;
     out[0] = '\0';
-    const char *argv[] = { "timeout", "8", "/bin/sh", "-c", cmd, NULL };
-    int rc = -1;
-    g_autofree char *s = spawn_capture_stdout(argv, &rc);
-    if (exit_code_out) *exit_code_out = rc;
-    if (s) {
-        rosie_strlcpy(out, s, cap);
-        rosie_str_trim_inplace(out);
-        for (char *p = out; *p; p++) {
-            if (*p == '\n' || *p == '\r') *p = ' ';
+
+    /* Process-group isolated non-blocking shell runner:
+     *   - Runs `/bin/sh -c <cmd>` in its own process group (`setpgid`) with stdin=/dev/null.
+     *   - Immune to pipe-inheriting forked daemons (e.g., `xclip`, `wl-copy`, `xdg-open`, `&`):
+     *     returns as soon as `/bin/sh` exits + buffered output flushes (~50 ms) instead of hanging!
+     *   - Hard 8 s wall-clock timeout AND instant <50 ms cancel on `la->stop_watch` (`kill(-pid)`). */
+    int pfd[2] = { -1, -1 };
+    if (pipe(pfd) != 0) return false;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            close(devnull);
         }
+        (void)dup2(pfd[1], STDOUT_FILENO);
+        (void)dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+
+    (void)setpgid(pid, pid);
+    close(pfd[1]);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+
+    size_t len = 0u;
+    int status = 0;
+    bool child_exited = false;
+    bool timed_out = false;
+    bool pipe_eof = false;
+    int64_t deadline_us = rosie_time_monotonic_us() + 8000000LL;
+    int64_t exit_drain_us = 0;
+
+    for (;;) {
+        int64_t now = rosie_time_monotonic_us();
+        if (la && atomic_load(&la->stop_watch)) {
+            timed_out = true;
+            break;
+        }
+        if (!child_exited && now >= deadline_us) {
+            timed_out = true;
+            break;
+        }
+        if (child_exited && (pipe_eof || now >= exit_drain_us)) {
+            break;
+        }
+
+        if (!pipe_eof) {
+            struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
+            int pr = poll(&pf, 1, 50);
+            if (pr > 0) {
+                char tmp[512];
+                for (;;) {
+                    ssize_t nr = read(pfd[0], tmp, sizeof(tmp));
+                    if (nr > 0) {
+                        if (len + 1u < cap) {
+                            size_t take = (size_t)nr;
+                            if (len + take >= cap) take = cap - 1u - len;
+                            memcpy(out + len, tmp, take);
+                            len += take;
+                            out[len] = '\0';
+                        }
+                    } else if (nr == 0) {
+                        pipe_eof = true;
+                        break;
+                    } else {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        if (errno == EINTR) continue;
+                        pipe_eof = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            rosie_sleep_ms(15);
+        }
+
+        if (!child_exited) {
+            pid_t wr = waitpid(pid, &status, WNOHANG);
+            if (wr == pid) {
+                child_exited = true;
+                exit_drain_us = rosie_time_monotonic_us() + 60000LL; /* 60 ms flush for trailing bytes */
+            } else if (wr < 0) {
+                child_exited = true;
+                break;
+            }
+        }
+    }
+
+    close(pfd[0]);
+    if (timed_out || !child_exited) {
+        (void)kill(-pid, SIGKILL);
+        (void)waitpid(pid, &status, 0);
+        if (exit_code_out) *exit_code_out = 124;
+        if (!out[0]) rosie_strlcpy(out, "(command timed out or cancelled)", cap);
+        return false;
+    }
+
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+    if (exit_code_out) *exit_code_out = rc;
+    rosie_str_trim_inplace(out);
+    for (char *p = out; *p; p++) {
+        if (*p == '\n' || *p == '\r') *p = ' ';
     }
     return rc == 0;
 }
