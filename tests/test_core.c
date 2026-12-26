@@ -7346,6 +7346,21 @@ static bool test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate(void) {
     ASSERT_TRUE(rosie_cu_ground_should_try_ocr_fastpath(&sc, "clipboard"));
     ASSERT_TRUE(rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click \"Save As\" in the menu"));
 
+    /* Default hybrid split: Specialist owns 100% of visual clicks unless vision_ocr_fastpath = true */
+    RosieConfig fp_def = {0};
+    rosie_config_load(&fp_def, "/nonexistent_m26_ocr_fp.toml", NULL, NULL);
+    ASSERT_TRUE(!fp_def.agent_vision_ocr_fastpath);
+    rosie_config_clear(&fp_def);
+
+    const char *tmp_fp = "/tmp/rosie_m26_ocr_fp.toml";
+    remove(tmp_fp);
+    ASSERT_TRUE(rosie_config_write_key(tmp_fp, "agent", "vision_ocr_fastpath", "true"));
+    RosieConfig fp_cfg = {0};
+    rosie_config_load(&fp_cfg, tmp_fp, NULL, NULL);
+    ASSERT_TRUE(fp_cfg.agent_vision_ocr_fastpath);
+    rosie_config_clear(&fp_cfg);
+    remove(tmp_fp);
+
     return true;
 }
 

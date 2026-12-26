@@ -787,35 +787,36 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         }
     }
 
-    RosieSceneGraph ground_scene = la->last_scene;
-    uint32_t ocr_n = 0u;
-    if (use_ocr) {
-        ensure_ocr_init(la);
-        if (la->ocr && la->ocr_be && la->ocr_be->extract_roi) {
-            RosieCuRect full_roi = { 0, 0, la->last_w, la->last_h };
-            ocr_n = la->ocr_be->extract_roi(la->ocr, vis_rgb, la->last_w, la->last_h,
-                                            la->last_w * 3, full_roi, &ground_scene);
-            filter_scene_exclude_rect(&ground_scene, self_hud);
-        }
-    }
-
     bool has_spec = (use_spec && la->specialist && rosie_vision_specialist_available(la->specialist));
-    RosieGroundResult gr;
-    memset(&gr, 0, sizeof(gr));
+    RosieGroundResult gr = {0};
 
-    const RosieCuVisionBackend *vbe = rosie_cu_gemma_vision_backend();
+    pthread_mutex_lock(&la->cfg_mu);
+    VoxConfig cfg_copy = la->cfg;
+    bool allow_4b_fastpath = (!has_spec) || la->cfg.agent_vision_ocr_fastpath;
+    pthread_mutex_unlock(&la->cfg_mu);
+
+    /* When a Vision Specialist is active and `vision_ocr_fastpath` is off (the default),
+     * leave 100% of visual clicking to the Specialist + its attached PP-OCRv4 anchors/proposals.
+     * Gemma 4 E4B stays strictly as the text brain (planning, tools, and pure-text geometry routing),
+     * avoiding upfront 4B visual hijacks, redundant full-screen OCR, and extra ViT VRAM pressure. */
+    const RosieCuVisionBackend *vbe = allow_4b_fastpath ? rosie_cu_gemma_vision_backend() : NULL;
     if (vbe && vbe->ask_vision) {
-        pthread_mutex_lock(&la->cfg_mu);
-        VoxConfig cfg_copy = la->cfg;
-        pthread_mutex_unlock(&la->cfg_mu);
+        RosieSceneGraph ground_scene = la->last_scene;
+        uint32_t ocr_n = 0u;
+        if (use_ocr) {
+            ensure_ocr_init(la);
+            if (la->ocr && la->ocr_be && la->ocr_be->extract_roi) {
+                RosieCuRect full_roi = { 0, 0, la->last_w, la->last_h };
+                ocr_n = la->ocr_be->extract_roi(la->ocr, vis_rgb, la->last_w, la->last_h,
+                                                la->last_w * 3, full_roi, &ground_scene);
+                filter_scene_exclude_rect(&ground_scene, self_hud);
+            }
+        }
 
         /* Single-image full-token wrapper so Gemma 4 keeps all 1120 vision tokens per crop! */
         RosieCuVisionBackend gemma_single = *vbe;
         gemma_single.ask_vision_pair = NULL;
 
-        /* Only allow 4B Gemma 4 upfront `ocr-som` fast-path on HIGH-PRECISION exact/quoted/multi-word
-         * OCR matches (prevents 1-word partial labels like "Insert" from hijacking 4K icon clicks
-         * away from the 8B Vision Specialist!). */
         bool try_ocr_fast = !has_spec || rosie_cu_ground_should_try_ocr_fastpath(&ground_scene, visual_query);
         if (try_ocr_fast) {
             gr = rosie_cu_ground_run(

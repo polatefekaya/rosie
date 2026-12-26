@@ -879,6 +879,8 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             cfg->agent_vision_geom_router = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "vision_ocr_anchor")) {
             cfg->agent_vision_ocr_anchor = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "vision_ocr_fastpath")) {
+            cfg->agent_vision_ocr_fastpath = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "vision_click_verify")) {
             cfg->agent_vision_click_verify = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "vision_foveal_kv")) {
@@ -1140,6 +1142,7 @@ void rosie_config_load(
         .agent_vision_micro_zoom     = true,
         .agent_vision_geom_router    = true,
         .agent_vision_ocr_anchor     = true,
+        .agent_vision_ocr_fastpath   = false,
         .agent_vision_click_verify   = true,
         .agent_vision_foveal_kv      = false,
         .agent_vision_beam_search    = false,
