@@ -623,11 +623,58 @@ size_t rosie_cu_ground_rank_scene(const RosieSceneGraph *scene, const char *inst
     return take;
 }
 
+/* Universal linguistic check: does `ins` (lowercased) target a non-text graphical widget,
+ * a spatial offset relative to a text landmark, or a single character inside a word?
+ * Clicking the center of an OCR word box is ONLY semantically valid when the user wants
+ * to click that text label itself — never a checkbox/toggle/icon next to it! */
+static bool instruction_targets_non_text_or_offset(const char *ins) {
+    if (!ins || !*ins) return false;
+
+    /* 1) Non-text graphical widgets & sub-character targets where nearby text is a landmark, not the hitbox */
+    static const char *const k_non_text_words[] = {
+        "checkbox", "toggle", "switch", "radio", "slider", "scrollbar", "scroll",
+        "dropdown", "combobox", "icon", "glyph", "symbol", "arrow", "circle",
+        "square", "triangle", "rectangle", "cross", "dot", "dots", "star",
+        "avatar", "thumbnail", "image", "photo", "picture", "chart", "graph",
+        "divider", "border", "handle", "stepper", "spinner", "swatch", "caret",
+        "chevron", "cell", "column", "row", "grid", "input", "field", "textarea",
+        "cursor", "letter", "character", "exclamation", "punctuation",
+        "parentheses", "bracket", "endpoint", "fullscreen"
+    };
+    for (size_t i = 0u; i < sizeof(k_non_text_words) / sizeof(k_non_text_words[0]); i++) {
+        if (contains_word(ins, k_non_text_words[i])) return true;
+    }
+
+    /* 2) Spatial / relational / sub-text offsets where quoted text is an anchor, NOT the target center */
+    static const char *const k_spatial_phrases[] = {
+        "left of", "right of", "to the left", "to the right",
+        "above ", "below ", "under ", "beneath ", "beside ", "next to ",
+        "adjacent", "opposite", "between ",
+        "before the ", "after the ", "right after ", "right before ", "inside the ",
+        "top-right", "top-left", "bottom-right", "bottom-left",
+        "top right", "top left", "bottom right", "bottom left",
+        "upper right", "upper left", "lower right", "lower left",
+        "corner of", "edge of", "end of", "part of", "way from",
+        "middle option", "right-most", "left-most", "rightmost", "leftmost",
+        "check box", "text box", "search box", "input box", "color picker",
+        "\"x\"", "'x'", "close button", "minimize", "maximize"
+    };
+    for (size_t i = 0u; i < sizeof(k_spatial_phrases) / sizeof(k_spatial_phrases[0]); i++) {
+        if (strstr(ins, k_spatial_phrases[i]) != NULL) return true;
+    }
+
+    return false;
+}
+
 bool rosie_cu_ground_should_try_ocr_fastpath(const RosieSceneGraph *scene, const char *instruction) {
     if (!scene || scene->n_nodes == 0u || !instruction || !*instruction) return false;
 
     char ins[512];
     to_lower_copy(instruction, ins, sizeof(ins));
+
+    /* Never let upfront 4B OCR-SoM hijack non-text controls, spatial offsets, or sub-character clicks!
+     * Those belong to the high-res Vision Specialist (which still uses PP-OCRv4 safely as a landmark!). */
+    if (instruction_targets_non_text_or_offset(ins)) return false;
 
     /* Extract quoted phrases (>=3 chars) and content tokens from instruction */
     char quoted[4][64];
@@ -670,9 +717,12 @@ bool rosie_cu_ground_should_try_ocr_fastpath(const RosieSceneGraph *scene, const
         to_lower_copy(scene->nodes[i].label, lbl, sizeof(lbl));
         if (!lbl[0]) continue;
 
-        /* 1) Exact match on an explicit quoted phrase (e.g. "Save As", "Normal") */
+        /* 1) Exact match on an explicit quoted phrase (e.g. "Save As", "Normal").
+         * For single-word quotes (e.g. "File"), require exact OCR box match so we don't
+         * hijack onto unrelated multi-word labels like "File Explorer Settings". */
         for (size_t q = 0u; q < n_quoted; q++) {
-            if (strcmp(lbl, quoted[q]) == 0 || contains_word(lbl, quoted[q])) return true;
+            if (strcmp(lbl, quoted[q]) == 0) return true;
+            if (strchr(quoted[q], ' ') != NULL && contains_word(lbl, quoted[q])) return true;
         }
         /* 2) Single-word instruction matching an OCR label verbatim (e.g. "clipboard", "Settings") */
         if (n_toks == 1u && strcmp(lbl, toks[0]) == 0) return true;

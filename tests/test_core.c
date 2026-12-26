@@ -7331,7 +7331,17 @@ static bool test_core_m26_vram_ram_offload_and_hybrid_ocr_fastpath_gate(void) {
     ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "insert legend to plot"));
     ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "insert text box"));
     ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "open contacts of the android machine"));
-    /* Multi-word exact label, single-word exact label, and quoted label MUST pass! */
+    /* Non-text widgets, spatial offsets, and sub-character queries MUST bypass upfront OCR-SoM
+     * even when a quoted text landmark exists in the scene! */
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click the \"Save As\" checkbox next to it"));
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click the orange toggle on the top-right of \"Save As\""));
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click the \"X\" button at the top right corner of \"Save As\""));
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click on the exclamation mark of \"Save As\""));
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click on the letter 'S' in \"Save As\""));
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click the \"Save As\" dropdown menu"));
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click the place right after \"Save As\""));
+    ASSERT_TRUE(!rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click \"Save\" in the menu"));
+    /* Plain text labels (multi-word exact, single-word exact, quoted text) MUST still pass! */
     ASSERT_TRUE(rosie_cu_ground_should_try_ocr_fastpath(&sc, "add python packages in pycharm"));
     ASSERT_TRUE(rosie_cu_ground_should_try_ocr_fastpath(&sc, "clipboard"));
     ASSERT_TRUE(rosie_cu_ground_should_try_ocr_fastpath(&sc, "Click \"Save As\" in the menu"));
