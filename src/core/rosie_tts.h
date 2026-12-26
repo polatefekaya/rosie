@@ -118,6 +118,10 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
 
 /* Pure deterministic helpers (unit-tested directly in `tests/test_core.c`!). */
 const char *rosie_tts_detect_lang(const char *text, const char *fallback_lang);
+/* Expand numeric units/ranges/percentages/symbols ("400mg", "3-4", "50%", "25°C", "&")
+ * into natural spoken words for EN and TR before character-level TTS synthesis. */
+void        rosie_tts_normalize_spoken(const char *utf8_in, const char *lang,
+                                       char *out, size_t out_cap);
 size_t      rosie_tts_preprocess_nfkd(const char *utf8_in, const char *lang,
                                       uint16_t *codepoints_out, size_t max_cp);
 const char *rosie_tts_next_chunk(const char *p, char *out, size_t cap,

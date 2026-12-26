@@ -8749,6 +8749,53 @@ static bool test_core_m40_dynamic_brain_config_and_cooperative_vram_swap(void) {
     return true;
 }
 
+static bool test_core_m42_bilingual_tts_normalizer_and_sentence_chunks(void) {
+    char buf[512] = "";
+
+    /* 1) English: units, ranges, slashes, parentheses, percentages, temperature */
+    rosie_tts_normalize_spoken(
+        "Daily limit: 400mg (3-4 mugs filter/5-6 Turkish). Temp 25°C, 99.5% safe & fast vs. slow.",
+        "en", buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, "400 milligrams") != NULL);
+    ASSERT_TRUE(strstr(buf, "3 to 4") != NULL);
+    ASSERT_TRUE(strstr(buf, "5 to 6") != NULL);
+    ASSERT_TRUE(strstr(buf, "25 degrees Celsius") != NULL);
+    ASSERT_TRUE(strstr(buf, "99.5 percent") != NULL);
+    ASSERT_TRUE(strstr(buf, "and fast versus slow") != NULL);
+
+    /* 2) Turkish: units, ranges ("ila"), both %50 and 50% -> "yüzde 50", temperature, connectors */
+    rosie_tts_normalize_spoken(
+        "Günlük limit 400mg (3-4 fincan), bellek 16GB, sıcaklık 25°C, %80 ve 50% başarı, hızlı & temiz.",
+        "tr", buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, "400 miligram") != NULL);
+    ASSERT_TRUE(strstr(buf, "3 ila 4") != NULL);
+    ASSERT_TRUE(strstr(buf, "16 gigabayt") != NULL);
+    ASSERT_TRUE(strstr(buf, "25 derece") != NULL);
+    ASSERT_TRUE(strstr(buf, "yüzde 80") != NULL);
+    ASSERT_TRUE(strstr(buf, "yüzde 50") != NULL);
+    ASSERT_TRUE(strstr(buf, "hızlı ve temiz") != NULL);
+
+    /* 3) Non-unit words & hyphenated prose stay untouched */
+    rosie_tts_normalize_spoken("Well-known image file img.png and -5 degrees.", "en", buf, sizeof(buf));
+    ASSERT_TRUE(strstr(buf, "Well-known") != NULL);
+    ASSERT_TRUE(strstr(buf, "img.png") != NULL);
+    ASSERT_TRUE(strstr(buf, "-5") != NULL);
+
+    /* 4) Per-sentence chunking splits ALL sentences cleanly (<= 160 chars) so Supertonic-3 never clips */
+    const char *three_s =
+        "First sentence gives the daily coffee limit cleanly. "
+        "Second sentence explains the health risks in simple language. "
+        "Third sentence wraps up with a calm reminder.";
+    char c1[260] = "", c2[260] = "", c3[260] = "";
+    const char *p = rosie_tts_next_chunk(three_s, c1, sizeof(c1), true, true);
+    ASSERT_TRUE(p && *p && strstr(c1, "First sentence") && !strstr(c1, "Second sentence"));
+    p = rosie_tts_next_chunk(p, c2, sizeof(c2), false, true);
+    ASSERT_TRUE(p && *p && strstr(c2, "Second sentence") && !strstr(c2, "Third sentence"));
+    p = rosie_tts_next_chunk(p, c3, sizeof(c3), false, true);
+    ASSERT_TRUE(p && *p == '\0' && strstr(c3, "Third sentence"));
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8808,6 +8855,7 @@ int main(void) {
     run_case("m38: ASR Window-Title Echo Guard & Chat Switch Triggers", test_core_m38_asr_window_title_poisoning_and_chat_switch);
     run_case("m39: Canonical (Action, ID) & Element Oscillation Lock", test_core_m39_elem_id_runaway_loop_lock);
     run_case("m40: Dynamic Brain Slot Config & Cooperative VRAM Swap", test_core_m40_dynamic_brain_config_and_cooperative_vram_swap);
+    run_case("m42: Bilingual EN+TR TTS Normalizer & Sentence Chunks",  test_core_m42_bilingual_tts_normalizer_and_sentence_chunks);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

@@ -40,7 +40,7 @@
 #define TTS_CHUNK_SIZE    (TTS_BASE_CHUNK * TTS_COMPRESS) /* 3072 */
 
 typedef struct {
-    char           text[1024];
+    char           text[1536];
     char           engine[64];
     char           lang[16];
     char           voice[64];
@@ -379,6 +379,257 @@ const char *rosie_tts_detect_lang(const char *text, const char *fallback_lang) {
     }
     if (fallback_lang && strlen(fallback_lang) == 2u) return fallback_lang;
     return "en";
+}
+
+/* Match ASCII case-insensitive token at `p` followed by a non-letter word boundary. */
+static bool match_ci_word(const char *p, const char *tok, size_t *tok_len_out) {
+    size_t tl = strlen(tok);
+    for (size_t i = 0u; i < tl; i++) {
+        unsigned char a = (unsigned char)p[i];
+        unsigned char b = (unsigned char)tok[i];
+        if (!a) return false;
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+        if (a != b) return false;
+    }
+    unsigned char nxt = (unsigned char)p[tl];
+    if ((nxt >= 'a' && nxt <= 'z') || (nxt >= 'A' && nxt <= 'Z') || nxt >= 0x80u) return false;
+    if (tok_len_out) *tok_len_out = tl;
+    return true;
+}
+
+static bool str_buf_ends_with_digit(const RosieStr *s) {
+    if (!s || !s->data || s->len == 0u) return false;
+    return isdigit((unsigned char)s->data[s->len - 1u]) != 0;
+}
+
+static void str_buf_append_spaced(RosieStr *s, const char *word) {
+    if (!s || !word || !*word) return;
+    if (s->len > 0u && s->data[s->len - 1u] != ' ' && s->data[s->len - 1u] != '(') {
+        rosie_str_append_char(s, ' ');
+    }
+    rosie_str_append(s, word);
+}
+
+void rosie_tts_normalize_spoken(const char *utf8_in, const char *lang,
+                                char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return;
+    out[0] = '\0';
+    if (!utf8_in || !*utf8_in) return;
+
+    bool is_tr = (lang && rosie_str_ieq(lang, "tr"));
+
+    static const struct {
+        const char *unit;
+        const char *en;
+        const char *tr;
+    } kUnits[] = {
+        { "mcg", "micrograms",  "mikrogram"  },
+        { "ghz", "gigahertz",   "gigahertz"  },
+        { "mhz", "megahertz",   "megahertz"  },
+        { "khz", "kilohertz",   "kilohertz"  },
+        { "mg",  "milligrams",  "miligram"   },
+        { "kg",  "kilograms",   "kilogram"   },
+        { "ml",  "milliliters", "mililitre"  },
+        { "km",  "kilometers",  "kilometre"  },
+        { "cm",  "centimeters", "santimetre" },
+        { "mm",  "millimeters", "milimetre"  },
+        { "ms",  "milliseconds","milisaniye" },
+        { "tb",  "terabytes",   "terabayt"   },
+        { "gb",  "gigabytes",   "gigabayt"   },
+        { "mb",  "megabytes",   "megabayt"   },
+        { "kb",  "kilobytes",   "kilobayt"   },
+    };
+
+    RosieStr s;
+    rosie_str_init(&s, strlen(utf8_in) + 128u);
+
+    const char *p = utf8_in;
+    while (*p) {
+        /* 1) Leading percentage (`%50` or `% 50`): TR -> "yüzde 50", EN -> "50 percent" */
+        if (*p == '%') {
+            const char *q = p + 1;
+            if (*q == ' ') q++;
+            if (isdigit((unsigned char)*q)) {
+                const char *ns = q;
+                while (isdigit((unsigned char)*q) ||
+                       ((*q == '.' || *q == ',') && isdigit((unsigned char)q[1]))) {
+                    q++;
+                }
+                if (is_tr) {
+                    str_buf_append_spaced(&s, "yüzde ");
+                    for (const char *np = ns; np < q; np++) rosie_str_append_char(&s, *np);
+                } else {
+                    if (s.len > 0u && s.data[s.len - 1u] != ' ') rosie_str_append_char(&s, ' ');
+                    for (const char *np = ns; np < q; np++) rosie_str_append_char(&s, *np);
+                    rosie_str_append(&s, " percent");
+                }
+                p = q;
+                continue;
+            }
+            /* Trailing percentage (`50%`, `99.5%`): TR rewrites preceding number -> "yüzde 50" */
+            if (str_buf_ends_with_digit(&s)) {
+                if (is_tr) {
+                    size_t num_start = s.len;
+                    while (num_start > 0u) {
+                        char ch = s.data[num_start - 1u];
+                        if (isdigit((unsigned char)ch) ||
+                            ((ch == '.' || ch == ',') && num_start >= 2u &&
+                             isdigit((unsigned char)s.data[num_start - 2u]))) {
+                            num_start--;
+                        } else {
+                            break;
+                        }
+                    }
+                    char num_tmp[64];
+                    size_t nlen = s.len - num_start;
+                    if (nlen > 0u && nlen < sizeof(num_tmp)) {
+                        memcpy(num_tmp, s.data + num_start, nlen);
+                        num_tmp[nlen] = '\0';
+                        s.len = num_start;
+                        s.data[s.len] = '\0';
+                        str_buf_append_spaced(&s, "yüzde ");
+                        rosie_str_append(&s, num_tmp);
+                    } else {
+                        str_buf_append_spaced(&s, "yüzde");
+                    }
+                } else {
+                    str_buf_append_spaced(&s, "percent");
+                }
+                p++;
+                continue;
+            }
+        }
+
+        /* 2) Degree units (`°C` / `°F`, UTF-8 C2 B0) after a digit */
+        if ((unsigned char)p[0] == 0xC2u && (unsigned char)p[1] == 0xB0u && str_buf_ends_with_digit(&s)) {
+            if (p[2] == 'C' || p[2] == 'c') {
+                str_buf_append_spaced(&s, is_tr ? "derece" : "degrees Celsius");
+                p += 3;
+                continue;
+            }
+            if (p[2] == 'F' || p[2] == 'f') {
+                str_buf_append_spaced(&s, is_tr ? "fahrenhayt" : "degrees Fahrenheit");
+                p += 3;
+                continue;
+            }
+        }
+
+        /* 3) Microgram symbol (`µg` C2 B5 'g' or `μg` CE BC 'g') after a digit */
+        if ((((unsigned char)p[0] == 0xC2u && (unsigned char)p[1] == 0xB5u) ||
+             ((unsigned char)p[0] == 0xCEu && (unsigned char)p[1] == 0xBCu)) &&
+            (p[2] == 'g' || p[2] == 'G') && str_buf_ends_with_digit(&s)) {
+            str_buf_append_spaced(&s, is_tr ? "mikrogram" : "micrograms");
+            p += 3;
+            continue;
+        }
+
+        /* 4) Numeric range (`3-4`, `80–100`, `5—6`): digit + dash + digit -> "to" (EN) / "ila" (TR) */
+        if (str_buf_ends_with_digit(&s)) {
+            size_t dash_len = 0u;
+            if (*p == '-') {
+                dash_len = 1u;
+            } else if ((unsigned char)p[0] == 0xE2u && (unsigned char)p[1] == 0x80u &&
+                       ((unsigned char)p[2] == 0x93u || (unsigned char)p[2] == 0x94u)) {
+                dash_len = 3u;
+            }
+            if (dash_len > 0u && isdigit((unsigned char)p[dash_len])) {
+                rosie_str_append(&s, is_tr ? " ila " : " to ");
+                p += dash_len;
+                continue;
+            }
+        }
+
+        /* 5) Metric / digital units glued to or following a digit (`400mg`, `16 GB`, `500ms`) */
+        {
+            bool after_digit = str_buf_ends_with_digit(&s);
+            const char *uptr = p;
+            if (after_digit && *uptr == ' ' && isalpha((unsigned char)uptr[1])) {
+                uptr++;
+            }
+            if (after_digit && isalpha((unsigned char)*uptr)) {
+                bool matched_u = false;
+                for (size_t ui = 0u; ui < ROSIE_ARRAY_LEN(kUnits); ui++) {
+                    size_t ulen = 0u;
+                    if (match_ci_word(uptr, kUnits[ui].unit, &ulen)) {
+                        str_buf_append_spaced(&s, is_tr ? kUnits[ui].tr : kUnits[ui].en);
+                        p = uptr + ulen;
+                        matched_u = true;
+                        break;
+                    }
+                }
+                if (matched_u) continue;
+            }
+        }
+
+        /* 6) Spoken connectors & common abbreviations */
+        if (*p == '&') {
+            str_buf_append_spaced(&s, is_tr ? "ve" : "and");
+            rosie_str_append_char(&s, ' ');
+            p++;
+            while (*p == ' ') p++;
+            continue;
+        }
+        bool at_word_start = (s.len == 0u || isspace((unsigned char)s.data[s.len - 1u]) ||
+                              s.data[s.len - 1u] == ',' || s.data[s.len - 1u] == '(');
+        if (at_word_start) {
+            size_t alen = 0u;
+            if (match_ci_word(p, "e.g.", &alen)) {
+                rosie_str_append(&s, is_tr ? "örneğin" : "for example");
+                p += alen;
+                continue;
+            }
+            if (match_ci_word(p, "i.e.", &alen)) {
+                rosie_str_append(&s, is_tr ? "yani" : "that is");
+                p += alen;
+                continue;
+            }
+            if (match_ci_word(p, "vs.", &alen) || match_ci_word(p, "vs", &alen)) {
+                rosie_str_append(&s, is_tr ? "karşı" : "versus");
+                p += alen;
+                continue;
+            }
+        }
+
+        /* 7) Slash between words/numbers (not URLs like "https://") -> soft pause ", " */
+        if (*p == '/' && s.len > 0u && s.data[s.len - 1u] != ':' && p[1] != '/' &&
+            isalnum((unsigned char)s.data[s.len - 1u]) && isalnum((unsigned char)p[1])) {
+            rosie_str_append(&s, ", ");
+            p++;
+            continue;
+        }
+
+        /* 8) Parentheses -> soft natural spoken comma pause instead of clipped prosody */
+        if (*p == '(') {
+            if (s.len > 0u && s.data[s.len - 1u] != ' ' && s.data[s.len - 1u] != ',') {
+                rosie_str_append(&s, ", ");
+            } else if (s.len > 1u && s.data[s.len - 1u] == ' ' && s.data[s.len - 2u] != ',') {
+                s.data[s.len - 1u] = ',';
+                rosie_str_append_char(&s, ' ');
+            }
+            p++;
+            continue;
+        }
+        if (*p == ')') {
+            if (p[1] && p[1] != '.' && p[1] != ',' && p[1] != '!' && p[1] != '?' && p[1] != ';') {
+                rosie_str_append(&s, ", ");
+            }
+            p++;
+            continue;
+        }
+
+        /* Collapse duplicate spaces cleanly */
+        if (*p == ' ' && s.len > 0u && s.data[s.len - 1u] == ' ') {
+            p++;
+            continue;
+        }
+        rosie_str_append_char(&s, *p);
+        p++;
+    }
+
+    rosie_strlcpy(out, s.data ? s.data : "", out_cap);
+    rosie_str_trim_inplace(out);
+    rosie_str_clear(&s);
 }
 
 size_t rosie_tts_preprocess_nfkd(const char *utf8_in, const char *lang,
@@ -943,18 +1194,22 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
     const char *eff_lang = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
         ? lang : rosie_tts_detect_lang(text, "en");
 
+    char norm_buf[1536];
+    rosie_tts_normalize_spoken(text, eff_lang, norm_buf, sizeof(norm_buf));
+    const char *eff_text = norm_buf[0] ? norm_buf : text;
+
     /* Optional VWP1 thin-client remote TTS offload (0 MB local VRAM!) */
     pthread_mutex_lock(&tts->mu);
     RosieTtsRemoteFn rfn = tts->remote_fn;
     void *rud = tts->remote_ud;
     pthread_mutex_unlock(&tts->mu);
-    if (rfn && rfn(text, eff_lang, voice, speed, volume, pcm_out, n_samples_out, rud)) {
+    if (rfn && rfn(eff_text, eff_lang, voice, speed, volume, pcm_out, n_samples_out, rud)) {
         return true;
     }
     if (atomic_load(&tts->stop_req)) return false;
 
     if (eng && *eng && !rosie_str_ieq(eng, "supertonic3")) {
-        if (synthesize_external_engine(tts, eng, text, eff_lang, voice, speed, volume, pcm_out, n_samples_out)) {
+        if (synthesize_external_engine(tts, eng, eff_text, eff_lang, voice, speed, volume, pcm_out, n_samples_out)) {
             return true;
         }
         if (atomic_load(&tts->stop_req)) return false;
@@ -967,7 +1222,7 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
         pthread_mutex_unlock(&tts->mu);
         return false;
     }
-    bool ok = synthesize_chunk_locked(tts, text, eff_lang, speed, steps, volume, pcm_out, n_samples_out);
+    bool ok = synthesize_chunk_locked(tts, eff_text, eff_lang, speed, steps, volume, pcm_out, n_samples_out);
     pthread_mutex_unlock(&tts->mu);
     return ok;
 #else
@@ -1015,14 +1270,17 @@ static bool is_sentence_boundary(const char *p, size_t i) {
 }
 
 const char *rosie_tts_next_chunk(const char *p, char *out, size_t cap, bool first_chunk, bool fast_split) {
+    (void)first_chunk;
     if (!p || !out || cap < 2u) return NULL;
     while (*p && isspace((unsigned char)*p)) p++;
     if (!*p) return NULL;
-    size_t max_len = fast_split ? ((cap > 220u) ? 220u : (cap - 1u))
+    /* Keep Supertonic-3 / fast chunks <= 160 chars & split per sentence so the duration
+     * predictor never clips or rushes multi-sentence replies, while prefetch hides gaps! */
+    size_t max_len = fast_split ? ((cap > 160u) ? 160u : (cap - 1u))
                                 : ((cap > 255u) ? 255u : (cap - 1u));
     size_t len = strlen(p);
     size_t cut = len;
-    if (fast_split && first_chunk && len > 65u) {
+    if (fast_split && len > 65u) {
         for (size_t i = 18u; i < len && i <= max_len; i++) {
             if (is_sentence_boundary(p, i)) {
                 cut = i;
@@ -1366,12 +1624,15 @@ bool rosie_tts_speak_async(RosieTts *tts,
     atomic_store(&tts->stop_req, true);
     pthread_mutex_lock(&tts->mu);
     memset(&tts->pending, 0, sizeof(tts->pending));
-    rosie_strlcpy(tts->pending.text, text, sizeof(tts->pending.text));
     rosie_strlcpy(tts->pending.engine, (cfg && cfg->tts_engine && *cfg->tts_engine) ? cfg->tts_engine : "supertonic3",
                   sizeof(tts->pending.engine));
     const char *fb = (cfg && cfg->primary_language && *cfg->primary_language) ? cfg->primary_language : "en";
     const char *dl = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
         ? lang : rosie_tts_detect_lang(text, fb);
+    rosie_tts_normalize_spoken(text, dl, tts->pending.text, sizeof(tts->pending.text));
+    if (!tts->pending.text[0]) {
+        rosie_strlcpy(tts->pending.text, text, sizeof(tts->pending.text));
+    }
     rosie_strlcpy(tts->pending.lang, dl, sizeof(tts->pending.lang));
     rosie_strlcpy(tts->pending.voice, (cfg && cfg->tts_voice && *cfg->tts_voice) ? cfg->tts_voice : "F1",
                   sizeof(tts->pending.voice));
