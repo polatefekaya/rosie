@@ -22,6 +22,7 @@ typedef struct {
     uint64_t    vram_free_mb;
     uint64_t    ram_total_mb;
     int         cpu_threads;
+    int         cpu_physical_cores;
     bool        has_discrete_gpu;
     RosieHwTier recommended_tier;
 } RosieHwInfo;
@@ -35,8 +36,16 @@ typedef struct {
     const char *summary;
 } RosieTierSpec;
 
-/* Probe local GPU VRAM, system RAM, CPU threads, and compute recommended Rosie tier. */
+/* Probe local GPU VRAM, system RAM, CPU threads/physical cores, and compute recommended Rosie tier. */
 void rosie_hw_probe(RosieHwInfo *out);
+
+/* Detect true physical CPU core count dynamically (Linux sysfs topology, macOS sysctl,
+ * Windows GetLogicalProcessorInformationEx) — never hardcodes core counts or guesses SMT! */
+int rosie_hw_physical_cores(void);
+
+/* Choose optimal CPU ONNX intra-op thread count from detected physical core count.
+ * Uses physical cores up to `max_cap` (clamped [1, max_cap]) to avoid SMT contention. */
+int rosie_hw_choose_onnx_threads(int physical_cores, int max_cap);
 
 /* Resolve concrete Gemma 4 parameters for a given hardware tier. */
 RosieTierSpec rosie_hw_tier_spec(RosieHwTier tier);

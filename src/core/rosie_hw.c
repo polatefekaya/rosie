@@ -8,6 +8,9 @@
   #include <dirent.h>
   #include <sys/stat.h>
   #include <unistd.h>
+  #ifdef __APPLE__
+    #include <sys/sysctl.h>
+  #endif
 #endif
 
 #include "rosie_hw.h"
@@ -54,6 +57,148 @@ static const char *pci_vendor_label(const char *vendor_hex) {
     return "Discrete GPU";
 }
 #endif
+
+int rosie_hw_physical_cores(void) {
+#ifdef _WIN32
+    DWORD len = 0;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len) &&
+        GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 0) {
+        BYTE *buf = (BYTE *)malloc((size_t)len);
+        if (buf) {
+            int cores = 0;
+            if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                                                 (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf,
+                                                 &len)) {
+                DWORD off = 0;
+                while (off + sizeof(DWORD) * 2u <= len) {
+                    const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *info =
+                        (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
+                    if (info->Size == 0) break;
+                    if (info->Relationship == RelationProcessorCore) cores++;
+                    off += info->Size;
+                }
+            }
+            free(buf);
+            if (cores > 0) return cores;
+        }
+    }
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (si.dwNumberOfProcessors > 0) ? (int)si.dwNumberOfProcessors : 1;
+#elif defined(__APPLE__)
+    int phys = 0;
+    size_t sz = sizeof(phys);
+    if (sysctlbyname("hw.physicalcpu", &phys, &sz, NULL, 0) == 0 && phys > 0) return phys;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    return (ncpu > 0) ? (int)ncpu : 1;
+#else
+    /* Linux: count unique online (physical_package_id, core_id) pairs from sysfs topology.
+     * Works identically on AMD SMT, Intel Hybrid P+E, non-SMT ARM64, multi-socket, and VMs! */
+    typedef struct { int pkg; int core; } CorePair;
+    CorePair seen[1024];
+    size_t n_seen = 0u;
+
+    DIR *cpudir = opendir("/sys/devices/system/cpu");
+    if (cpudir) {
+        struct dirent *de = NULL;
+        while ((de = readdir(cpudir)) != NULL) {
+            if (strncmp(de->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)de->d_name[3])) continue;
+            bool digits_only = true;
+            for (const char *p = de->d_name + 3; *p; p++) {
+                if (!isdigit((unsigned char)*p)) { digits_only = false; break; }
+            }
+            if (!digits_only) continue;
+
+            /* Skip offline CPUs (cpu0 has no `online` file and is always online) */
+            char p_on[320];
+            snprintf(p_on, sizeof(p_on), "/sys/devices/system/cpu/%s/online", de->d_name);
+            uint64_t on_v = 1u;
+            if (read_u64_file(p_on, &on_v) && on_v == 0u) continue;
+
+            char p_core[320], p_pkg[320];
+            snprintf(p_core, sizeof(p_core), "/sys/devices/system/cpu/%s/topology/core_id", de->d_name);
+            snprintf(p_pkg,  sizeof(p_pkg),  "/sys/devices/system/cpu/%s/topology/physical_package_id", de->d_name);
+
+            FILE *fc = fopen(p_core, "r");
+            if (!fc) continue;
+            int core_id = -1;
+            bool ok_c = (fscanf(fc, "%d", &core_id) == 1);
+            fclose(fc);
+            if (!ok_c || core_id < 0) continue;
+
+            int pkg_id = 0;
+            FILE *fp = fopen(p_pkg, "r");
+            if (fp) {
+                int tmp_pkg = 0;
+                if (fscanf(fp, "%d", &tmp_pkg) == 1 && tmp_pkg >= 0) pkg_id = tmp_pkg;
+                fclose(fp);
+            }
+
+            bool dup = false;
+            for (size_t i = 0u; i < n_seen; i++) {
+                if (seen[i].pkg == pkg_id && seen[i].core == core_id) { dup = true; break; }
+            }
+            if (!dup && n_seen < ROSIE_ARRAY_LEN(seen)) {
+                seen[n_seen].pkg  = pkg_id;
+                seen[n_seen].core = core_id;
+                n_seen++;
+            }
+        }
+        closedir(cpudir);
+    }
+    if (n_seen > 0u) return (int)n_seen;
+
+    /* Fallback when /sys is restricted (e.g., containers): parse /proc/cpuinfo unique pairs */
+    FILE *cf = fopen("/proc/cpuinfo", "r");
+    if (cf) {
+        char line[256];
+        int cur_pkg = 0, cur_core = -1;
+        while (fgets(line, sizeof(line), cf)) {
+            if (line[0] == '\n' || line[0] == '\r') {
+                if (cur_core >= 0) {
+                    bool dup = false;
+                    for (size_t i = 0u; i < n_seen; i++) {
+                        if (seen[i].pkg == cur_pkg && seen[i].core == cur_core) { dup = true; break; }
+                    }
+                    if (!dup && n_seen < ROSIE_ARRAY_LEN(seen)) {
+                        seen[n_seen].pkg  = cur_pkg;
+                        seen[n_seen].core = cur_core;
+                        n_seen++;
+                    }
+                }
+                cur_pkg = 0;
+                cur_core = -1;
+                continue;
+            }
+            int v = 0;
+            if (sscanf(line, "physical id : %d", &v) == 1) cur_pkg = v;
+            else if (sscanf(line, "core id : %d", &v) == 1) cur_core = v;
+        }
+        if (cur_core >= 0) {
+            bool dup = false;
+            for (size_t i = 0u; i < n_seen; i++) {
+                if (seen[i].pkg == cur_pkg && seen[i].core == cur_core) { dup = true; break; }
+            }
+            if (!dup && n_seen < ROSIE_ARRAY_LEN(seen)) {
+                seen[n_seen].pkg  = cur_pkg;
+                seen[n_seen].core = cur_core;
+                n_seen++;
+            }
+        }
+        fclose(cf);
+    }
+    if (n_seen > 0u) return (int)n_seen;
+
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    return (ncpu > 0) ? (int)ncpu : 1;
+#endif
+}
+
+int rosie_hw_choose_onnx_threads(int physical_cores, int max_cap) {
+    int cap = (max_cap > 0) ? max_cap : 8;
+    if (physical_cores < 1) return 1;
+    return (physical_cores > cap) ? cap : physical_cores;
+}
 
 void rosie_hw_probe(RosieHwInfo *out) {
     if (!out) return;
@@ -222,6 +367,11 @@ void rosie_hw_probe(RosieHwInfo *out) {
         }
     }
 #endif
+
+    out->cpu_physical_cores = rosie_hw_physical_cores();
+    if (out->cpu_physical_cores > out->cpu_threads && out->cpu_threads > 0) {
+        out->cpu_physical_cores = out->cpu_threads;
+    }
 
     if (out->vram_total_mb >= 10240) {
         out->recommended_tier = ROSIE_TIER_HIGH;

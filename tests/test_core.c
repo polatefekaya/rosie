@@ -371,6 +371,17 @@ static bool test_core_hw_and_config_writer(void) {
     RosieHwInfo hw;
     rosie_hw_probe(&hw);
     ASSERT_TRUE(hw.cpu_threads >= 1);
+    ASSERT_TRUE(hw.cpu_physical_cores >= 1 && hw.cpu_physical_cores <= hw.cpu_threads);
+    ASSERT_EQ_INT(rosie_hw_physical_cores(), hw.cpu_physical_cores);
+    ASSERT_EQ_INT(rosie_hw_choose_onnx_threads(0, 8), 1);
+    ASSERT_EQ_INT(rosie_hw_choose_onnx_threads(-4, 8), 1);
+    ASSERT_EQ_INT(rosie_hw_choose_onnx_threads(1, 8), 1);
+    ASSERT_EQ_INT(rosie_hw_choose_onnx_threads(2, 8), 2);
+    ASSERT_EQ_INT(rosie_hw_choose_onnx_threads(4, 8), 4);
+    ASSERT_EQ_INT(rosie_hw_choose_onnx_threads(6, 8), 6);
+    ASSERT_EQ_INT(rosie_hw_choose_onnx_threads(8, 8), 8);
+    ASSERT_EQ_INT(rosie_hw_choose_onnx_threads(16, 8), 8);
+    ASSERT_EQ_INT(rosie_hw_choose_onnx_threads(64, 6), 6);
     ASSERT_TRUE(hw.gpu_name[0] != '\0');
     RosieTierSpec sp = rosie_hw_tier_spec(hw.recommended_tier);
     ASSERT_TRUE(sp.model_tag && sp.model_tag[0] != '\0');
@@ -8080,6 +8091,29 @@ static bool test_core_m31_coherence_pass2_micro_router_and_tab_guard(void) {
     for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
     ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
     ASSERT_EQ_INT(mock.close_tab_calls, 1);
+    rosie_agent_free(ag);
+
+    /* 6) Queue-Op Intent Gate: blocks hallucinated resume_queue on casual greetings! */
+    ASSERT_TRUE(!rosie_chat_user_allows_queue_op("How are you?", "resume_queue", false));
+    ASSERT_TRUE(!rosie_chat_user_allows_queue_op("Hey Rosie, what's up?", "resume_queue", true));
+    ASSERT_TRUE(!rosie_chat_user_allows_queue_op("How are you?", "stop", true));
+    ASSERT_TRUE(!rosie_chat_user_allows_queue_op("Pause it", "pause", false));
+    ASSERT_TRUE(rosie_chat_user_allows_queue_op("Resume the task please", "resume_queue", false));
+    ASSERT_TRUE(rosie_chat_user_allows_queue_op("Göreve devam et", "resume_queue", false));
+    ASSERT_TRUE(rosie_chat_user_allows_queue_op("Stop the agent", "stop", true));
+    ASSERT_TRUE(rosie_chat_user_allows_queue_op("Skip this step", "skip", true));
+
+    /* 7) New User Task Cleanly Preempts Stale PAUSED Mission (replays 14:34:42 bug!) */
+    memset(&mock, 0, sizeof(mock));
+    mock.allow_close_scenario = true;
+    ag = rosie_agent_new(&host, &mock);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Close this tab", 6u));
+    rosie_agent_pause(ag);
+    for (int i = 0; i < 20 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(5);
+    ASSERT_TRUE(rosie_agent_start(ag, "Close this tab", 6u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
     rosie_agent_free(ag);
     return true;
 }

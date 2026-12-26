@@ -11,6 +11,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "core/rosie_cu_scene.h"
+#include "core/rosie_hw.h"
 
 #ifdef ROSIE_HAS_ONNX
 #include <onnxruntime_c_api.h>
@@ -564,8 +565,13 @@ static RosieCuOcr *ocr_create(const char *model_dir) {
                 o->api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &o->mem_info) == NULL) {
                 OrtSessionOptions *opts = NULL;
                 if (o->api->CreateSessionOptions(&opts) == NULL && opts) {
-                    ort_release_status(o->api, o->api->SetIntraOpNumThreads(opts, 8));
+                    int n_threads = rosie_hw_choose_onnx_threads(rosie_hw_physical_cores(), 8);
+                    ort_release_status(o->api, o->api->SetIntraOpNumThreads(opts, n_threads));
+                    ort_release_status(o->api, o->api->SetInterOpNumThreads(opts, 1));
+                    ort_release_status(o->api, o->api->SetSessionExecutionMode(opts, ORT_SEQUENTIAL));
                     ort_release_status(o->api, o->api->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL));
+                    ort_release_status(o->api, o->api->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0"));
+                    ort_release_status(o->api, o->api->AddSessionConfigEntry(opts, "session.set_denormal_as_zero", "1"));
                     OrtStatus *sd = o->api->CreateSession(o->env, det_path, opts, &o->det_sess);
                     OrtStatus *sr = o->api->CreateSession(o->env, rec_path, opts, &o->rec_sess);
                     ort_release_status(o->api, sd);
@@ -573,7 +579,8 @@ static RosieCuOcr *ocr_create(const char *model_dir) {
                     o->api->ReleaseSessionOptions(opts);
                     if (o->det_sess && o->rec_sess && load_dict_from_onnx(o)) {
                         o->has_onnx_models = true;
-                        fprintf(stderr, "rosie-ocr: PP-OCRv4 ONNX ready (%zu chars, 0 MB VRAM)\n", o->dict_size);
+                        fprintf(stderr, "rosie-ocr: PP-OCRv4 ONNX ready (%zu chars, threads=%d, 0 MB VRAM)\n",
+                                o->dict_size, n_threads);
                         fflush(stderr);
                     }
                 }

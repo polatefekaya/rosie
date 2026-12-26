@@ -165,6 +165,11 @@ bool rosie_chat_reply_is_look_filler(const RosieChatReply *r);
  * utterances so complex requests always flow to the LLM/Agent cleanly. */
 bool rosie_chat_detect_micro_tool(const char *utterance, char *tool_out, size_t tool_cap);
 
+/* Guard against hallucinated `queue_op` values (e.g. model emitting `"resume_queue"` on a casual
+ * greeting like `"How are you?"`). Returns true ONLY when the user's spoken utterance explicitly
+ * expresses intent matching `queue_op` (and for live ops, when a task is active or paused). */
+bool rosie_chat_user_allows_queue_op(const char *utterance, const char *queue_op, bool task_active_or_paused);
+
 #ifdef __cplusplus
 }
 #endif

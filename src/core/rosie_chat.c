@@ -26,8 +26,9 @@ static const char *const k_chat_sys_prompt =
     "    * Put the goal in plain natural English inside \"task\" (e.g. \"Switch to workspace 2 and open https://x.com\"). NEVER invent snake_case or colon commands like read_screen_area:right_panel or look_cursor:true.\n"
     "    * Be honest about capabilities: the desktop agent can click, type, navigate URLs, scroll, and run commands, but CANNOT freehand-draw shapes with a mouse brush on art canvases. Say so politely instead of launching a doomed task.\n"
     "    * NEVER set both \"look_cursor\":true and a non-empty \"task\" in the same reply.\n"
-    "- If a background task is ALREADY running and the user wants to adjust, redirect, or control its plan naturally:\n"
+    "- If a background task is ALREADY running or paused and the user explicitly asks to control/adjust its plan:\n"
     "    * Set \"queue_op\" to \"add\" (append extra phase, put new phase goal in \"steer\"), \"replan\" (change remaining plan, put new target in \"steer\"), \"skip\", \"retry\", \"pause\", \"resume\", \"approve\", \"stop\", or \"resume_queue\"; OR leave \"queue_op\":\"\" and put a small hint in \"steer\".\n"
+    "    * Otherwise ALWAYS keep \"queue_op\":\"\" — NEVER emit \"resume_queue\" or any other queue_op on greetings, chat, or unrelated questions!\n"
     "- If the user says goodbye or asks to stop chatting, set \"end_chat\":true and give a warm short farewell in \"say\".\n"
     "Reply ONLY with ONE compact JSON object:\n"
     "{\"say\":\"...\",\"task\":\"\",\"steer\":\"\",\"queue_op\":\"\",\"remember\":\"\",\"forget\":\"\",\"micro_tool\":\"\",\"look_cursor\":false,\"end_chat\":false}";
@@ -549,6 +550,49 @@ bool rosie_chat_detect_micro_tool(const char *utterance, char *tool_out, size_t 
     if (!matched) return false;
     rosie_strlcpy(tool_out, matched, tool_cap);
     return true;
+}
+
+bool rosie_chat_user_allows_queue_op(const char *utterance, const char *queue_op, bool task_active_or_paused) {
+    if (!utterance || !*utterance || !queue_op || !*queue_op) return false;
+    char *low = rosie_utf8_tolower(utterance);
+    if (!low) return false;
+
+    bool ok = false;
+    if (rosie_str_ieq(queue_op, "resume_queue") || rosie_str_ieq(queue_op, "resume")) {
+        ok = (strstr(low, "resume") != NULL || strstr(low, "continue") != NULL ||
+              strstr(low, "keep going") != NULL || strstr(low, "pick up") != NULL ||
+              strstr(low, "carry on") != NULL || strstr(low, "devam") != NULL);
+    } else if (rosie_str_ieq(queue_op, "pause")) {
+        ok = task_active_or_paused &&
+             (strstr(low, "pause") != NULL || strstr(low, "hold") != NULL ||
+              strstr(low, "wait") != NULL || strstr(low, "duraklat") != NULL ||
+              strstr(low, "bekle") != NULL);
+    } else if (rosie_str_ieq(queue_op, "stop")) {
+        ok = task_active_or_paused &&
+             (strstr(low, "stop") != NULL || strstr(low, "cancel") != NULL ||
+              strstr(low, "abort") != NULL || strstr(low, "never mind") != NULL ||
+              strstr(low, "durdur") != NULL || strstr(low, "iptal") != NULL ||
+              strstr(low, "vazgeç") != NULL);
+    } else if (rosie_str_ieq(queue_op, "skip")) {
+        ok = task_active_or_paused &&
+             (strstr(low, "skip") != NULL || strstr(low, "next") != NULL ||
+              strstr(low, "atla") != NULL || strstr(low, "geç") != NULL);
+    } else if (rosie_str_ieq(queue_op, "retry")) {
+        ok = task_active_or_paused &&
+             (strstr(low, "retry") != NULL || strstr(low, "try again") != NULL ||
+              strstr(low, "redo") != NULL || strstr(low, "tekrar") != NULL);
+    } else if (rosie_str_ieq(queue_op, "approve")) {
+        ok = task_active_or_paused &&
+             (strstr(low, "approve") != NULL || strstr(low, "yes") != NULL ||
+              strstr(low, "go ahead") != NULL || strstr(low, "confirm") != NULL ||
+              strstr(low, "proceed") != NULL || strstr(low, "ok") != NULL ||
+              strstr(low, "onayla") != NULL || strstr(low, "evet") != NULL);
+    } else if (rosie_str_ieq(queue_op, "add") || rosie_str_ieq(queue_op, "replan")) {
+        ok = task_active_or_paused;
+    }
+
+    free(low);
+    return ok;
 }
 
 bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {

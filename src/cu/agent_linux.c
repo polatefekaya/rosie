@@ -1092,24 +1092,59 @@ static bool lx_bridge_scroll(void *ctx, int32_t dy) {
     return la && la->bridge && rosie_cu_bridge_scroll(la->bridge, dy, 600);
 }
 
+static bool app_is_browser_window(const char *app_id) {
+    if (!app_id || !*app_id) return false;
+    char *low = rosie_utf8_tolower(app_id);
+    if (!low) return false;
+    bool b = (strstr(low, "firefox") != NULL || strstr(low, "chromium") != NULL ||
+              strstr(low, "chrome") != NULL || strstr(low, "brave") != NULL ||
+              strstr(low, "zen") != NULL || strstr(low, "vivaldi") != NULL ||
+              strstr(low, "librewolf") != NULL || strstr(low, "edge") != NULL ||
+              strstr(low, "opera") != NULL || strstr(low, "floorp") != NULL ||
+              strstr(low, "waterfox") != NULL);
+    free(low);
+    return b;
+}
+
+static void lx_focus_connected_browser_if_needed(RosieLinuxAgent *la) {
+    if (!la || app_is_browser_window(la->last_scene.app_id)) return;
+    static const char *const k_browsers[] = {
+        "firefox", "zen", "chromium", "google-chrome", "brave", "vivaldi",
+        "librewolf", "microsoft-edge", "opera", "floorp", "waterfox"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_browsers); i++) {
+        if (lx_focus_window(la, k_browsers[i])) return;
+    }
+}
+
 static bool lx_bridge_navigate(void *ctx, const char *url) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    return la && la->bridge && rosie_cu_bridge_navigate(la->bridge, url, 1200);
+    bool ok = la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
+              rosie_cu_bridge_navigate(la->bridge, url, 1200);
+    if (ok) lx_focus_connected_browser_if_needed(la);
+    return ok;
 }
 
 static bool lx_bridge_switch_tab(void *ctx, const char *query) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    return la && la->bridge && rosie_cu_bridge_switch_tab(la->bridge, query, 1200);
+    bool ok = la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
+              rosie_cu_bridge_switch_tab(la->bridge, query, 1200);
+    if (ok) lx_focus_connected_browser_if_needed(la);
+    return ok;
 }
 
 static bool lx_bridge_new_tab(void *ctx, const char *url) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    return la && la->bridge && rosie_cu_bridge_new_tab(la->bridge, url, 1200);
+    bool ok = la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
+              rosie_cu_bridge_new_tab(la->bridge, url, 1200);
+    if (ok) lx_focus_connected_browser_if_needed(la);
+    return ok;
 }
 
 static bool lx_bridge_close_tab(void *ctx, const char *query) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    return la && la->bridge && rosie_cu_bridge_close_tab(la->bridge, query, 1200);
+    return la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
+           rosie_cu_bridge_close_tab(la->bridge, query, 1200);
 }
 
 static bool lx_bridge_read(void *ctx, char *out, size_t cap) {
@@ -2817,6 +2852,21 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
 
     /* Seamless background task handoff / fluent natural queue orchestration while chatting! */
     bool qop_handled = false;
+    if (reply_out->queue_op[0]) {
+        RosieAgentSnapshot qsnap;
+        memset(&qsnap, 0, sizeof(qsnap));
+        if (la->agent) rosie_agent_get_snapshot(la->agent, &qsnap);
+        bool task_live_or_paused =
+            (qsnap.state == ROSIE_AGENT_RUNNING || qsnap.state == ROSIE_AGENT_WATCHING ||
+             qsnap.state == ROSIE_AGENT_PAUSED  || qsnap.state == ROSIE_AGENT_ASKING ||
+             qsnap.state == ROSIE_AGENT_CONFIRMING);
+        if (!rosie_chat_user_allows_queue_op(user_utterance, reply_out->queue_op, task_live_or_paused)) {
+            fprintf(stderr, "rosie-chat: blocked hallucinated queue_op='%s' for utterance='%.64s'\n",
+                    reply_out->queue_op, user_utterance ? user_utterance : "");
+            fflush(stderr);
+            reply_out->queue_op[0] = '\0';
+        }
+    }
     if (reply_out->queue_op[0]) {
         const char *qop = reply_out->queue_op;
         if (rosie_str_ieq(qop, "add") && reply_out->steer[0]) {

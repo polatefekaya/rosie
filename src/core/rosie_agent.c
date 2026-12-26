@@ -2465,8 +2465,7 @@ static void *agent_worker_main(void *arg) {
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
-                if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
-                    a->host.bridge_switch_tab && a->host.bridge_switch_tab(a->host_ctx, act.arg1)) {
+                if (a->host.bridge_switch_tab && a->host.bridge_switch_tab(a->host_ctx, act.arg1)) {
                     ok = true;
                     pthread_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
@@ -2486,8 +2485,7 @@ static void *agent_worker_main(void *arg) {
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
-                if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
-                    a->host.bridge_new_tab && a->host.bridge_new_tab(a->host_ctx, act.arg1)) {
+                if (a->host.bridge_new_tab && a->host.bridge_new_tab(a->host_ctx, act.arg1)) {
                     ok = true;
                     pthread_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
@@ -2535,8 +2533,7 @@ static void *agent_worker_main(void *arg) {
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
                 pthread_mutex_unlock(&a->mu);
-                if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
-                    a->host.bridge_close_tab && a->host.bridge_close_tab(a->host_ctx, act.arg1)) {
+                if (a->host.bridge_close_tab && a->host.bridge_close_tab(a->host_ctx, act.arg1)) {
                     ok = true;
                     pthread_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
@@ -3463,13 +3460,21 @@ void rosie_agent_free(RosieAgent *a) {
 bool rosie_agent_start_managed(RosieAgent *a, const char *goal, uint32_t max_steps,
                                bool force_split, bool checkpoint_mode) {
     if (!a || !goal || !*goal) return false;
-    /* Cleanly join any previously finished mission thread before starting a new one */
+    /* Cleanly join any previously finished or abandoned (PAUSED / ASKING / CONFIRMING) mission
+     * before starting a brand-new user goal — never silently drop a new task because an old
+     * takeover-paused task is sitting idle! */
     pthread_mutex_lock(&a->mu);
-    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
-        a->snap.state == ROSIE_AGENT_CONFIRMING || a->snap.state == ROSIE_AGENT_ASKING ||
-        a->snap.state == ROSIE_AGENT_PAUSED) {
+    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING) {
         pthread_mutex_unlock(&a->mu);
         return false;
+    }
+    if (a->snap.state == ROSIE_AGENT_PAUSED || a->snap.state == ROSIE_AGENT_ASKING ||
+        a->snap.state == ROSIE_AGENT_CONFIRMING) {
+        atomic_store(&a->stop_req, true);
+        a->pause_req = false;
+        a->confirm_answered = true;
+        a->confirm_approved = false;
+        pthread_cond_broadcast(&a->cv);
     }
     bool old_alive = a->thread_alive;
     pthread_t old_th = a->thread;

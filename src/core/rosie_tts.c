@@ -5,6 +5,7 @@
 #include "core/rosie_tts.h"
 
 #include "core/rosie_base.h"
+#include "core/rosie_hw.h"
 #include "core/rosie_sound.h"
 
 #ifdef ROSIE_HAS_ONNX
@@ -508,23 +509,10 @@ static bool ensure_loaded_locked(RosieTts *t, const char *voice_name) {
         t->load_failed = true;
         return false;
     }
-    /* Dynamic physical-core intra-op threading (universal across laptops & desktops, 0 MB VRAM!).
-     * Never oversubscribe SMT logical threads (`n_cpus / 2`, capped at 6 where small 1x144xT
-     * ConvNeXt/MatMul layers peak before thread-pool barrier overhead dominates).
-     * Empirically verified: `allow_spinning=0` + `set_denormal_as_zero=1` beats spinning by 10-15%
-     * with zero idle spin CPU. */
-    int n_threads = 4;
-#ifndef _WIN32
-    long n_cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n_cpus >= 4) {
-        int phys = (int)(n_cpus / 2);
-        if (phys < 2) phys = 2;
-        if (phys > 6) phys = 6;
-        n_threads = phys;
-    } else if (n_cpus >= 2) {
-        n_threads = (int)n_cpus;
-    }
-#endif
+    /* Dynamic cross-platform physical-core intra-op threading (Linux sysfs, Windows API, macOS sysctl).
+     * Never hardcodes core counts or assumes SMT; caps at 8 physical cores so small neural tensors
+     * avoid thread-pool barrier overhead while leaving cores free for audio/UI/LLM. */
+    int n_threads = rosie_hw_choose_onnx_threads(rosie_hw_physical_cores(), 8);
     tts_release_st(t->api, t->api->SetIntraOpNumThreads(opts, n_threads));
     tts_release_st(t->api, t->api->SetInterOpNumThreads(opts, 1));
     tts_release_st(t->api, t->api->SetSessionExecutionMode(opts, ORT_SEQUENTIAL));
@@ -546,7 +534,8 @@ static bool ensure_loaded_locked(RosieTts *t, const char *voice_name) {
     }
 
     t->loaded = true;
-    fprintf(stderr, "rosie-tts: Supertonic-3 ONNX ready (voice=%s, 44.1 kHz, 0 MB VRAM)\n", t->loaded_voice);
+    fprintf(stderr, "rosie-tts: Supertonic-3 ONNX ready (voice=%s, threads=%d, 44.1 kHz, 0 MB VRAM)\n",
+            t->loaded_voice, n_threads);
     fflush(stderr);
     return true;
 }
