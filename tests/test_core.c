@@ -8594,6 +8594,118 @@ static bool test_core_m38_asr_window_title_poisoning_and_chat_switch(void) {
     return true;
 }
 
+typedef struct {
+    int  decide_calls;
+    int  click_calls;
+    int  type_calls;
+    int  saw_redirect_hint;
+    bool mode_oscillate;
+} M39LoopLockMock;
+
+static bool m39_capture_scene(void *ctx, RosieSceneGraph *out, uint32_t *changed) {
+    (void)ctx;
+    if (changed) *changed = 1u;
+    rosie_scene_init(out, 909u, 1280, 720, "firefox", "Gemini", 100u);
+    rosie_strlcpy(out->url, "https://gemini.google.com/u/1/app", sizeof(out->url));
+    RosieSceneNode n1 = {0};
+    n1.role           = ROSIE_ROLE_TEXT_INPUT;
+    n1.source_mask    = ROSIE_SRC_BRIDGE;
+    n1.bridge_elem_id = 1u;
+    n1.state_flags    = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED | ROSIE_UI_STATE_EDITABLE;
+    n1.rect           = (RosieCuRect){ 200, 600, 500, 48 };
+    rosie_strlcpy(n1.label, "Ask Gemini", sizeof(n1.label));
+    RosieSceneNode n2 = {0};
+    n2.role           = ROSIE_ROLE_BUTTON;
+    n2.source_mask    = ROSIE_SRC_BRIDGE;
+    n2.bridge_elem_id = 5u;
+    n2.state_flags    = ROSIE_UI_STATE_VISIBLE | ROSIE_UI_STATE_ENABLED;
+    n2.rect           = (RosieCuRect){ 20, 120, 140, 36 };
+    rosie_strlcpy(n2.label, "Yeni sohbet", sizeof(n2.label));
+    rosie_scene_upsert_node(out, &n1, 0.95f);
+    rosie_scene_upsert_node(out, &n2, 0.95f);
+    rosie_scene_finalize(out, NULL, NULL);
+    return true;
+}
+
+static bool m39_bridge_click(void *ctx, uint32_t id, const char *label) {
+    (void)id; (void)label;
+    ((M39LoopLockMock *)ctx)->click_calls++;
+    return true;
+}
+
+static bool m39_bridge_type(void *ctx, uint32_t id, const char *txt, bool submit) {
+    (void)id; (void)txt; (void)submit;
+    ((M39LoopLockMock *)ctx)->type_calls++;
+    return true;
+}
+
+static bool m39_decide(void *ctx, const char *sys, const char *prompt, char *out, size_t cap) {
+    M39LoopLockMock *m = (M39LoopLockMock *)ctx;
+    if (sys && strstr(sys, "task planner")) {
+        rosie_strlcpy(out, m->mode_oscillate ? "Submit coffee query" : "Open a new chat", cap);
+        return true;
+    }
+    m->decide_calls++;
+    if (prompt && strstr(prompt, "ALREADY") != NULL) m->saw_redirect_hint = 1;
+    if (!m->mode_oscillate) {
+        /* Reproduce alternating arg wording (`"Yeni sohbet"` vs `""`) on CLICK id:2 (bridge_elem_id=5) */
+        if (m->decide_calls == 1) {
+            snprintf(out, cap, "{\"action\":\"CLICK\",\"id\":2,\"arg\":\"Yeni sohbet\",\"submit\":false}");
+        } else if (m->decide_calls == 2) {
+            snprintf(out, cap, "{\"action\":\"CLICK\",\"id\":2,\"arg\":\"\",\"submit\":false}");
+        } else {
+            snprintf(out, cap, "{\"action\":\"DONE\",\"id\":0,\"arg\":\"New chat is already open\"}");
+        }
+    } else {
+        /* Reproduce TYPE #1 <-> CLICK #1 oscillation with varying prompt strings */
+        if (m->decide_calls == 1) {
+            snprintf(out, cap, "{\"action\":\"TYPE\",\"id\":1,\"arg\":\"filter coffee vs americano\",\"submit\":true}");
+        } else if (m->decide_calls == 2) {
+            snprintf(out, cap, "{\"action\":\"CLICK\",\"id\":1,\"arg\":\"\",\"submit\":true}");
+        } else if (m->decide_calls == 3) {
+            snprintf(out, cap, "{\"action\":\"TYPE\",\"id\":1,\"arg\":\"for filter coffee vs americano\",\"submit\":true}");
+        } else {
+            snprintf(out, cap, "{\"action\":\"DONE\",\"id\":0,\"arg\":\"Submitted query\"}");
+        }
+    }
+    return true;
+}
+
+static bool test_core_m39_elem_id_runaway_loop_lock(void) {
+    /* 1) Alternating arg text on same CLICK id:5 is blocked at attempt #2 -> redirects cleanly! */
+    M39LoopLockMock m1 = {0};
+    RosieAgentHost h = {
+        .name             = "m39-host",
+        .capture_scene    = m39_capture_scene,
+        .decide_next      = m39_decide,
+        .bridge_available = m31_bridge_avail,
+        .bridge_click     = m39_bridge_click,
+        .bridge_type      = m39_bridge_type,
+        .sleep_ms         = ma_sleep_zero,
+    };
+    RosieAgent *ag1 = rosie_agent_new(&h, &m1);
+    ASSERT_TRUE(ag1 != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag1, "Open a new chat", 8u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag1) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag1), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(m1.click_calls, 1); /* 2nd CLICK id:5 with different arg was blocked! */
+    ASSERT_EQ_INT(m1.saw_redirect_hint, 1);
+    rosie_agent_free(ag1);
+
+    /* 2) TYPE #1 <-> CLICK #1 oscillation on unchanged URL blocked at 3rd touch -> redirects cleanly! */
+    M39LoopLockMock m2 = { .mode_oscillate = true };
+    RosieAgent *ag2 = rosie_agent_new(&h, &m2);
+    ASSERT_TRUE(ag2 != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag2, "Submit coffee query", 8u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag2) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag2), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(m2.type_calls, 1); /* 2nd TYPE #1 was blocked on 3rd touch of elem #1! */
+    ASSERT_EQ_INT(m2.click_calls, 1);
+    ASSERT_EQ_INT(m2.saw_redirect_hint, 1);
+    rosie_agent_free(ag2);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8651,6 +8763,7 @@ int main(void) {
     run_case("m36: Same-URL 2-Strike Redirect Recovery & Read Guard",    test_core_m36_same_url_2strike_redirect_recovery);
     run_case("m37: Bridge Window Identity, Orphan Steer & Focus Yield", test_core_m37_bridge_window_identity_orphan_steer_and_focus_yield);
     run_case("m38: ASR Window-Title Echo Guard & Chat Switch Triggers", test_core_m38_asr_window_title_poisoning_and_chat_switch);
+    run_case("m39: Canonical (Action, ID) & Element Oscillation Lock", test_core_m39_elem_id_runaway_loop_lock);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

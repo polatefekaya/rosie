@@ -119,6 +119,8 @@ struct RosieAgent {
     char               same_url_act_sig[128];
     char               same_url_act_url[256];
     uint32_t           same_url_act_count;
+    uint32_t           same_url_elem_id;
+    uint32_t           same_url_elem_count;
     char               last_typed_text[256];
     uint32_t           last_typed_step;
     uint64_t           last_typed_win;
@@ -1213,6 +1215,8 @@ static void *agent_worker_main(void *arg) {
         a->same_url_act_sig[0]      = '\0';
         a->same_url_act_url[0]      = '\0';
         a->same_url_act_count       = 0u;
+        a->same_url_elem_id         = 0u;
+        a->same_url_elem_count      = 0u;
         a->last_obs_url[0]          = '\0';
         a->last_obs_win             = 0u;
         agent_invalidate_page_perception_locked(a);
@@ -1622,6 +1626,17 @@ static void *agent_worker_main(void *arg) {
         /* Hard deterministic dead-action / stuck-loop / idempotent-done guard: */
         char pre_sig[96];
         snprintf(pre_sig, sizeof(pre_sig), "%d:%u:%.48s", (int)act.kind, act.a11y_id, act.arg1);
+        /* Canonical element-target key `(action, a11y_id)` so slight arg wording variations
+         * (e.g. `CLICK 5 "Yeni sohbet"` vs `CLICK 5 ""` or `TYPE 1 "foo"` vs `TYPE 1 "for foo"`)
+         * can NEVER bypass the 2-strike same-URL runaway-loop lock! */
+        char elem_sig[64] = "";
+        bool has_elem_target = (act.a11y_id > 0u &&
+                                (act.kind == ROSIE_AG_CLICK_A11Y || act.kind == ROSIE_AG_DOUBLE_CLICK ||
+                                 act.kind == ROSIE_AG_RIGHT_CLICK || act.kind == ROSIE_AG_TYPE));
+        if (has_elem_target) {
+            snprintf(elem_sig, sizeof(elem_sig), "%d:#%u", (int)act.kind, act.a11y_id);
+        }
+        const char *url_key = elem_sig[0] ? elem_sig : pre_sig;
         bool force_ask_stuck = false;
         bool force_done_idempotent = false;
         bool skip_banned_retry = false;
@@ -1659,28 +1674,57 @@ static void *agent_worker_main(void *arg) {
                 if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ASK &&
                     act.kind != ROSIE_AG_NOTIFY && act.kind != ROSIE_AG_WATCH &&
                     act.kind != ROSIE_AG_DRAG && scene->url[0]) {
-                    if (strcmp(pre_sig, a->same_url_act_sig) == 0 &&
-                        strcmp(scene->url, a->same_url_act_url) == 0) {
+                    bool same_page = (strcmp(scene->url, a->same_url_act_url) == 0);
+                    if (same_page && strcmp(url_key, a->same_url_act_sig) == 0) {
                         a->same_url_act_count++;
                         if (a->same_url_act_count == 2u) {
-                            /* 2-strike redirect BEFORE hard-killing: block duplicate click/action on
-                             * the exact same unchanged page and nudge the model to try another target/tool! */
+                            /* 2-strike redirect BEFORE hard-killing: block duplicate click/type on
+                             * the exact same unchanged page (even if arg text varies) and nudge! */
                             skip_banned_retry = true;
                             agent_ban_sig_locked(a, pre_sig);
+                            if (elem_sig[0]) agent_ban_sig_locked(a, elem_sig);
                             a->unchanged_streak++;
                             rosie_strlcpy(
                                 a->recovery_hint,
-                                "You ALREADY ran that exact action on this page and the page did not change! Do NOT repeat it — pick a DIFFERENT target or channel (OPEN_URL if you saw the URL, FIND_CLICK, SCROLL, or DONE).",
+                                "You ALREADY ran that action on this exact element and the page did not change! Do NOT repeat it — if the goal is already done call DONE or READ_SCREEN, otherwise pick a DIFFERENT element or channel.",
                                 sizeof(a->recovery_hint)
                             );
-                        } else if (a->same_url_act_count >= 4u) {
+                        } else if (a->same_url_act_count >= 3u) {
                             abort_loop = true;
                             abort_msg = "Stopped: repeated the same action on the same page without progress.";
                         }
                     } else {
-                        rosie_strlcpy(a->same_url_act_sig, pre_sig, sizeof(a->same_url_act_sig));
+                        rosie_strlcpy(a->same_url_act_sig, url_key, sizeof(a->same_url_act_sig));
                         rosie_strlcpy(a->same_url_act_url, scene->url, sizeof(a->same_url_act_url));
                         a->same_url_act_count = 1u;
+                    }
+
+                    /* Cross-action oscillation lock on the SAME element (e.g. TYPE #1 <-> CLICK #1):
+                     * allows at most 1 CLICK + 1 TYPE on the same element on an unchanged URL;
+                     * 3rd touch redirects, 4th touch stops cleanly instead of spamming 10x! */
+                    if (!abort_loop && !skip_banned_retry && has_elem_target) {
+                        if (same_page && act.a11y_id == a->same_url_elem_id) {
+                            a->same_url_elem_count++;
+                            if (a->same_url_elem_count == 3u) {
+                                skip_banned_retry = true;
+                                agent_ban_sig_locked(a, elem_sig);
+                                a->unchanged_streak++;
+                                rosie_strlcpy(
+                                    a->recovery_hint,
+                                    "You ALREADY interacted with this exact element multiple times on this page! Do NOT click or re-type into it again — call READ_SCREEN, WAIT_TEXT, DONE, or pick a different element.",
+                                    sizeof(a->recovery_hint)
+                                );
+                            } else if (a->same_url_elem_count >= 4u) {
+                                abort_loop = true;
+                                abort_msg = "Stopped: repeated interactions on the same element without progress.";
+                            }
+                        } else {
+                            a->same_url_elem_id    = act.a11y_id;
+                            a->same_url_elem_count = 1u;
+                        }
+                    } else if (!has_elem_target) {
+                        a->same_url_elem_id    = 0u;
+                        a->same_url_elem_count = 0u;
                     }
                 }
             }
@@ -1723,6 +1767,7 @@ static void *agent_worker_main(void *arg) {
             if (a->n_banned_sigs >= 3u || a->unchanged_streak >= 5u) {
                 force_ask_stuck = true;
             } else if (agent_is_banned_locked(a, pre_sig) ||
+                       (elem_sig[0] && agent_is_banned_locked(a, elem_sig)) ||
                        rosie_cu_ledger_is_dead_at_state(&a->ledger, node_hash_before, pre_sig)) {
                 skip_banned_retry = true;
                 a->unchanged_streak++;
