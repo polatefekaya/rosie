@@ -63,6 +63,7 @@ struct VoxMeetingHud {
     GtkCssProvider    *css_provider;
 
     bool               visible;
+    bool               capture_veiled;
     bool               want_kbd;
     int                last_pill_w;
     int                last_edge_margin;
@@ -867,4 +868,13 @@ void vox_meeting_hud_tick(VoxMeetingHud *h) {
         vox_meeting_snapshot(h->engine, &h->snap);
         hud_begin_show(h);
     }
+}
+
+bool vox_meeting_hud_set_capture_veil(VoxMeetingHud *h, bool veiled) {
+    if (!h || !h->win) return false;
+    h->capture_veiled = veiled;
+    if (!h->visible && !gtk_widget_get_visible(h->win)) return false;
+    gtk_widget_set_opacity(h->win, veiled ? 0.0 : 1.0);
+    if (h->bg_area) gtk_widget_queue_draw(h->bg_area);
+    return true;
 }

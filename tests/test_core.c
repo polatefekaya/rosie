@@ -8980,6 +8980,115 @@ static bool test_core_m49_zero_alloc_portable_caption_engine(void) {
     return true;
 }
 
+typedef struct {
+    int  step_calls;
+    int  vg_calls;
+    int  key_paste_calls;
+    bool saw_clip_paste_hint;
+    bool saw_term_focus_hint;
+} M51TermFastpathMock;
+
+static bool m51_capture_scene(void *ctx, RosieSceneGraph *out, uint32_t *chg) {
+    (void)ctx;
+    rosie_scene_init(out, 901u, 2560, 1440, "kitty", "polat@arch:~/volly", 0u);
+    if (chg) *chg = 1u;
+    return true;
+}
+
+static bool m51_read_clipboard(void *ctx, char *out, size_t cap) {
+    (void)ctx;
+    /* > 120 chars to exercise truncated-preview paste guidance */
+    rosie_strlcpy(out,
+                  "This is a long dictated prompt that exceeds one hundred and twenty characters so the "
+                  "agent must paste it via Ctrl+Shift+V rather than retyping the truncated preview.",
+                  cap);
+    return true;
+}
+
+static bool m51_visual_ground(void *ctx, const char *q, int32_t *x, int32_t *y) {
+    M51TermFastpathMock *m = (M51TermFastpathMock *)ctx;
+    (void)q;
+    m->vg_calls++;
+    if (x) *x = 500;
+    if (y) *y = 500;
+    return true;
+}
+
+static int g_m51_paste_hits = 0;
+static bool m51_key_combo_track(const char *combo) {
+    if (combo && rosie_str_ieq(combo, "Ctrl+Shift+V")) g_m51_paste_hits++;
+    return true;
+}
+
+static bool m51_decide(void *ctx, const char *sys, const char *user, char *raw_out, size_t cap) {
+    M51TermFastpathMock *m = (M51TermFastpathMock *)ctx;
+    if (sys && strstr(sys, "task planner")) {
+        rosie_strlcpy(raw_out, "Click terminal input\nPaste clipboard into terminal", cap);
+        return true;
+    }
+    m->step_calls++;
+    if (user && strstr(user, "truncated preview") && strstr(user, "Ctrl+Shift+V")) {
+        m->saw_clip_paste_hint = true;
+    }
+    if (user && strstr(user, "ALREADY focused")) {
+        m->saw_term_focus_hint = true;
+    }
+    if (m->step_calls == 1) {
+        rosie_strlcpy(raw_out, "{\"thought\":\"click terminal\",\"action\":\"FIND_CLICK\",\"arg\":\"terminal input\"}", cap);
+    } else if (m->step_calls == 2) {
+        rosie_strlcpy(raw_out, "{\"thought\":\"paste clipboard\",\"action\":\"KEY\",\"arg\":\"Ctrl+Shift+V\"}", cap);
+    } else {
+        rosie_strlcpy(raw_out, "{\"thought\":\"done\",\"action\":\"DONE\",\"arg\":\"Pasted into kitty.\"}", cap);
+    }
+    return true;
+}
+
+static bool test_core_m51_terminal_fastpath_clipboard_and_subtask_budget(void) {
+    /* 1) Pure terminal focus-click classifier: fast-paths generic terminal inputs, keeps UI chrome */
+    ASSERT_TRUE(rosie_agent_is_terminal_focus_click("kitty", "terminal input"));
+    ASSERT_TRUE(rosie_agent_is_terminal_focus_click("Alacritty", "command line prompt"));
+    ASSERT_TRUE(rosie_agent_is_terminal_focus_click("wezterm", ""));
+    ASSERT_TRUE(rosie_agent_is_terminal_focus_click("ghostty", "kitty window"));
+    ASSERT_TRUE(!rosie_agent_is_terminal_focus_click("kitty", "close tab button"));
+    ASSERT_TRUE(!rosie_agent_is_terminal_focus_click("kitty", "settings icon"));
+    ASSERT_TRUE(!rosie_agent_is_terminal_focus_click("firefox", "terminal input"));
+    ASSERT_TRUE(!rosie_agent_is_terminal_focus_click("code", "input box"));
+
+    /* 2) End-to-end mock agent: FIND_CLICK "terminal input" on focused kitty bypasses visual_ground
+     *    completely (0 Vision Specialist swaps!) and guides the model to KEY "Ctrl+Shift+V"! */
+    g_m51_paste_hits = 0;
+    M51TermFastpathMock m = {0};
+    RosieCuInputBackend in = { .name = "m51-mock", .key_combo = m51_key_combo_track };
+    RosieAgentHost h = {
+        .name           = "m51-mock-host",
+        .capture_scene  = m51_capture_scene,
+        .read_clipboard = m51_read_clipboard,
+        .visual_ground  = m51_visual_ground,
+        .decide_next    = m51_decide,
+        .input          = &in,
+        .sleep_ms       = ma_sleep_zero,
+    };
+    RosieAgent *ag = rosie_agent_new(&h, &m);
+    ASSERT_TRUE(ag != NULL);
+    ASSERT_TRUE(rosie_agent_start(ag, "Paste my clipboard into kitty", 10u));
+    for (int i = 0; i < 80 && rosie_agent_get_state(ag) == ROSIE_AGENT_RUNNING; i++) rosie_sleep_ms(20);
+    ASSERT_EQ_INT((int)rosie_agent_get_state(ag), (int)ROSIE_AGENT_DONE);
+    ASSERT_EQ_INT(m.vg_calls, 0);          /* ZERO visual_ground calls on already-focused terminal! */
+    ASSERT_EQ_INT(g_m51_paste_hits, 1);    /* Pasted cleanly via Ctrl+Shift+V */
+    ASSERT_TRUE(m.saw_clip_paste_hint);    /* Long clipboard advertised truncated-preview paste hint */
+    ASSERT_TRUE(m.saw_term_focus_hint);    /* Fast-path injected ALREADY focused recovery hint */
+
+    /* 3) Dynamic follow-up subtask queueing grows step budget cleanly */
+    RosieAgentSnapshot before, after;
+    rosie_agent_get_snapshot(ag, &before);
+    ASSERT_TRUE(rosie_agent_add_subtask(ag, "Follow-up", "Run tests and install"));
+    rosie_agent_get_snapshot(ag, &after);
+    ASSERT_TRUE(after.phase_total == before.phase_total + 1u);
+    ASSERT_TRUE(after.max_steps > before.max_steps);
+    rosie_agent_free(ag);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -9043,6 +9152,7 @@ int main(void) {
     run_case("m43: Chat Live Streaming Say & Full Multi-Line Display", test_core_m43_chat_streaming_say_and_full_multiline_display);
     run_case("m44: Sentence-Streaming TTS Queue & Early-Speech Gate", test_core_m44_sentence_streaming_tts_and_queue_lifecycle);
     run_case("m49: Zero-Alloc Portable Kinetic Caption & Waterfall Core", test_core_m49_zero_alloc_portable_caption_engine);
+    run_case("m51: Terminal Focus Fast-Path, Clipboard Paste & Queue Budget", test_core_m51_terminal_fastpath_clipboard_and_subtask_budget);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

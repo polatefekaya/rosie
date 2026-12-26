@@ -38,4 +38,7 @@ void vox_agent_hud_on_snapshot(VoxAgentHud *hud, const RosieAgentSnapshot *snap)
 /* Open/toggle the interactive Agent Dock Hub (Launch mission when idle, Steer/Pause/Stop when active). */
 void vox_agent_hud_toggle_hub(VoxAgentHud *hud);
 
+/* Temporarily make Agent HUD / ripple / guide overlays transparent during vision capture. */
+bool vox_agent_hud_set_capture_veil(VoxAgentHud *hud, bool veiled);
+
 #endif /* ROSIE_AGENT_HUD_H */

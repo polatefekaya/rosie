@@ -71,6 +71,7 @@ struct RosieChatHud {
     bool               was_speaking;
     bool               input_open;
     bool               visible;
+    bool               capture_veiled;
     bool               want_kbd;
     bool               input_region_synced;
     bool               last_interactive;
@@ -484,9 +485,10 @@ static gboolean on_chat_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userda
     rosie_mascot_step(&h->mascot, &minp, dt, &h->mascot_pose);
 
     double ep = CLAMP(h->dock.enter_spring.value, 0.0, 1.0);
-    if (fabs(ep - h->last_opacity) > 0.002) {
-        h->last_opacity = ep;
-        gtk_widget_set_opacity(h->win, ep);
+    double vis_op = h->capture_veiled ? 0.0 : ep;
+    if (fabs(vis_op - h->last_opacity) > 0.002) {
+        h->last_opacity = vis_op;
+        gtk_widget_set_opacity(h->win, vis_op);
     }
     vox_dock_apply_edge_margin(h->wrapper, h->cfg, ep, &h->last_edge_margin);
     gtk_widget_queue_draw(h->bg_area);
@@ -734,6 +736,17 @@ void rosie_chat_hud_force_hide(RosieChatHud *hud) {
     hud->auto_hide_us = 0;
     hud->input_open   = false;
     if (hud->visible) chat_hide(hud);
+}
+
+bool rosie_chat_hud_set_capture_veil(RosieChatHud *hud, bool veiled) {
+    if (!hud || !hud->win) return false;
+    hud->capture_veiled = veiled;
+    if (!hud->visible && !gtk_widget_get_visible(hud->win)) return false;
+    double vis_op = veiled ? 0.0 : CLAMP(hud->dock.enter_spring.value, 0.0, 1.0);
+    hud->last_opacity = vis_op;
+    gtk_widget_set_opacity(hud->win, vis_op);
+    if (hud->bg_area) gtk_widget_queue_draw(hud->bg_area);
+    return true;
 }
 
 bool rosie_chat_hud_is_visible(const RosieChatHud *hud) {

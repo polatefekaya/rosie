@@ -188,6 +188,7 @@ typedef struct {
     RosieLinuxAgent  *agent;
     VoxAgentHud      *agent_hud;
     RosieChatHud     *chat_hud;
+    bool              capture_veiled;
 
     /* Milestone 14: Local Neural Supertonic-3 TTS & Hands-Free Conversational Auto-Listen */
     RosieTts         *tts;
@@ -1387,6 +1388,8 @@ static void on_chat_stream_tts(const char *sentence, void *userdata) {
     g_idle_add_full(G_PRIORITY_DEFAULT, on_chat_stream_tts_main, m, NULL);
 }
 
+static bool hud_on_capture_veil(bool veiled, void *userdata);
+
 static gboolean on_chat_worker_done_main(gpointer data) {
     ChatWorkerTask *t = (ChatWorkerTask *)data;
     if (t && t->h) {
@@ -1853,7 +1856,7 @@ static gboolean on_frame_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer 
     hud_apply_edge_margin(h, MAX(4, target_m));
 
     vox_caption_step(h->caption, dt);
-    gtk_widget_set_opacity(h->win, clamped);
+    gtk_widget_set_opacity(h->win, h->capture_veiled ? 0.0 : clamped);
 
     /* Dynamic spring pill width morphing: breathes wider when speaking loudly and glides
      * smoothly into a sleek compact capsule when transcribing/polishing or paused!
@@ -2540,8 +2543,93 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         rosie_chat_hud_set_tts(h->chat_hud, h->tts);
         rosie_linux_agent_set_chat_cb(h->agent, on_chat_ui_snap, h);
         rosie_linux_agent_set_stream_tts_cb(h->agent, on_chat_stream_tts, h);
+        rosie_linux_agent_set_capture_veil_cb(h->agent, hud_on_capture_veil, h);
         hud_sync_remote_client(h);
     }
+}
+
+typedef struct {
+    HudApp          *h;
+    bool             veiled;
+    bool             any_visible;
+    bool             done;
+    bool             abandoned;
+    pthread_mutex_t  mu;
+    pthread_cond_t   cv;
+} CaptureVeilReq;
+
+static bool hud_apply_capture_veil_main(HudApp *h, bool veiled) {
+    if (!h) return false;
+    h->capture_veiled = veiled;
+    bool any = false;
+    if (h->win && gtk_widget_get_visible(h->win)) {
+        double cur_op = CLAMP(h->opacity_spring.value, 0.0, 1.0);
+        gtk_widget_set_opacity(h->win, veiled ? 0.0 : cur_op);
+        gtk_widget_queue_draw(h->win);
+        any = true;
+    }
+    if (h->chat_hud && rosie_chat_hud_set_capture_veil(h->chat_hud, veiled))       any = true;
+    if (h->agent_hud && vox_agent_hud_set_capture_veil(h->agent_hud, veiled))      any = true;
+    if (h->meeting_hud && vox_meeting_hud_set_capture_veil(h->meeting_hud, veiled)) any = true;
+    return any;
+}
+
+static gboolean on_capture_veil_main(gpointer data) {
+    CaptureVeilReq *req = (CaptureVeilReq *)data;
+    if (!req) return G_SOURCE_REMOVE;
+    bool any = hud_apply_capture_veil_main(req->h, req->veiled);
+    pthread_mutex_lock(&req->mu);
+    req->any_visible = any;
+    req->done = true;
+    bool should_free = req->abandoned;
+    pthread_cond_signal(&req->cv);
+    pthread_mutex_unlock(&req->mu);
+    if (should_free) {
+        pthread_cond_destroy(&req->cv);
+        pthread_mutex_destroy(&req->mu);
+        free(req);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static bool hud_on_capture_veil(bool veiled, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h) return false;
+    if (g_main_context_is_owner(g_main_context_default())) {
+        return hud_apply_capture_veil_main(h, veiled);
+    }
+    CaptureVeilReq *req = (CaptureVeilReq *)calloc(1u, sizeof(CaptureVeilReq));
+    if (!req) return false;
+    req->h = h;
+    req->veiled = veiled;
+    pthread_mutex_init(&req->mu, NULL);
+    pthread_cond_init(&req->cv, NULL);
+
+    g_idle_add_full(G_PRIORITY_HIGH, on_capture_veil_main, req, NULL);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 120000000L; /* 120 ms safety cap so shutdown can never block */
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&req->mu);
+    while (!req->done) {
+        if (pthread_cond_timedwait(&req->cv, &req->mu, &ts) == ETIMEDOUT) break;
+    }
+    bool any = req->any_visible;
+    bool finished = req->done;
+    if (!finished) req->abandoned = true;
+    pthread_mutex_unlock(&req->mu);
+
+    if (finished) {
+        pthread_cond_destroy(&req->cv);
+        pthread_mutex_destroy(&req->mu);
+        free(req);
+    }
+    return any;
 }
 
 static gboolean on_tts_auto_listen_main(gpointer userdata) {

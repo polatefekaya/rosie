@@ -520,6 +520,12 @@ RosieWinHud *rosie_win_hud_create(HINSTANCE hinst, const RosieConfig *cfg) {
                               NULL, NULL, hinst, NULL);
     if (!h->hwnd) { free(h); return NULL; }
     SetWindowLongPtrW(h->hwnd, GWLP_USERDATA, (LONG_PTR)h);
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+    /* Exclude Rosie's HUD from all Windows capture APIs (DXGI/BitBlt/WGC/screenshots) so
+     * Rosie's vision sees 100% unobstructed pixels behind her HUD with zero flicker! */
+    (void)SetWindowDisplayAffinity(h->hwnd, WDA_EXCLUDEFROMCAPTURE);
 
     h->logical_w = HUD_SURF_W;
     h->logical_h = HUD_SURF_H;

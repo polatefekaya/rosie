@@ -350,6 +350,7 @@ bool                   rosie_agent_add_aapt_rules(RosieAgent *a, const char *spe
 
 /* Pure deterministic helpers (unit-tested directly in `tests/test_core.c`!): */
 bool            rosie_agent_goal_requires_reading(const char *goal);
+bool            rosie_agent_is_terminal_focus_click(const char *app_id, const char *target_desc);
 bool            rosie_agent_parse_action(const char *raw, RosieAgentAction *out);
 RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
                                             const RosieAgentAction *act,

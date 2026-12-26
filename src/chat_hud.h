@@ -52,6 +52,10 @@ void rosie_chat_hud_toggle_input(RosieChatHud *hud);
 /* Unconditionally dismiss the Chat HUD immediately (used by Esc / `rosie cancel` / `chat-end`). */
 void rosie_chat_hud_force_hide(RosieChatHud *hud);
 
+/* Temporarily make the Chat HUD transparent during vision screen capture so Rosie never sees
+ * herself and captures 100% unobstructed pixels behind the HUD. Returns true if visible. */
+bool rosie_chat_hud_set_capture_veil(RosieChatHud *hud, bool veiled);
+
 bool rosie_chat_hud_is_visible(const RosieChatHud *hud);
 
 #endif /* ROSIE_CHAT_HUD_H */

@@ -42,8 +42,8 @@ static const char *const k_agent_sys_prompt =
     "RULES:\n"
     "- Autonomous: NEVER call ASK unless CURRENT_SUBSTEP explicitly requires user input and you have not asked yet.\n"
     "- Browser Tabs & URLs: if OPEN_TABS already contains the requested tab, use SWITCH_TAB \"<title or domain>\" (NEVER open a duplicate tab!). Use OPEN_URL \"https://...\" or NEW_TAB \"https://...\" for new pages (never SHELL firefox). NEVER call CLOSE_TAB unless the user's goal explicitly asks to close a tab! If ACTIVE_WINDOW url already matches the goal, call DONE immediately!\n"
-    "- Inputs & Pointers: prefer CLICK <id> or TYPE <id> \"text\" with \"submit\":true ONLY when that <id>'s label actually matches your target (NEVER click an unrelated element ID to guess!). If your target is not in A11Y_ELEMENTS, use OPEN_URL (if you know/saw its URL), FIND_CLICK \"<exact visible text or icon>\", or SCROLL! Use DOUBLE_CLICK / RIGHT_CLICK / SCROLL_AT / DRAG as needed.\n"
-    "- Terminals/CLIs: to type or paste into a focused terminal, use TYPE \"<text>\" (submit:true/false) or KEY \"Ctrl+Shift+V\" (NEVER SHELL xclip/wl-copy); use WATCH until spinning output settles, READ_SCREEN for raw text, REMEMBER to save facts.\n"
+    "- Inputs & Pointers: prefer CLICK <id> or TYPE <id> \"text\" with \"submit\":true ONLY when that <id>'s label actually matches your target (NEVER click an unrelated element ID to guess!). To paste clipboard content, use KEY \"Ctrl+V\" (apps) or KEY \"Ctrl+Shift+V\" (terminals) — NEVER re-type a truncated CLIPBOARD preview! If your target is not in A11Y_ELEMENTS, use OPEN_URL (if you know/saw its URL), FIND_CLICK \"<exact visible text or icon>\", or SCROLL! Use DOUBLE_CLICK / RIGHT_CLICK / SCROLL_AT / DRAG as needed.\n"
+    "- Terminals/CLIs: when ACTIVE_WINDOW is already a terminal, NEVER click the terminal — emit TYPE \"<text>\" (submit:true/false) or KEY \"Ctrl+Shift+V\" (to paste clipboard) directly (NEVER SHELL xclip/wl-copy); use WATCH until spinning output settles, READ_SCREEN for raw text, REMEMBER to save facts. Use WAIT_TEXT only for short literal text expected to appear on screen (never generic phrases like \"full text\").\n"
     "- Verify & Anti-Loop: NEVER repeat an action that just failed or stayed on the same URL; pick a different channel or call BACKSTEP / DONE / ASK.\n"
     "- Spoken Answers & Info-Gathering: for ANY search, lookup, comparison, research, or check-and-report goal, NEVER call DONE immediately after navigating or pressing Enter! First call READ_SCREEN (or LOOK) to read the actual results — open a specific result/item if the overview is too brief — and put the concrete extracted facts/numbers directly in DONE's \"arg\"! If the answer is ALREADY in ACTIVE_WINDOW, A11Y_ELEMENTS, SCREEN_OR_TERMINAL_TEXT, or LAST_SHELL_OUTPUT, put the exact answer directly in DONE's \"arg\". Call LOOK \"<question>\" ONLY once per screen state. Never put 'Goal is satisfied' or 'search is complete' in DONE's \"arg\".\n"
     "ACTIONS:\n"
@@ -227,6 +227,48 @@ bool rosie_agent_goal_requires_reading(const char *goal) {
     return has_info_verb;
 }
 
+/* Pure deterministic guard: when ACTIVE_WINDOW is ALREADY a terminal emulator, generic clicks
+ * targeting the terminal itself or its text input/prompt ("terminal input", "command line",
+ * "kitty", etc.) are redundant no-ops that would otherwise trigger slow visual grounding!
+ * Explicit UI chrome clicks ("tab", "close", "button", "menu", "icon", "link") still pass through.
+ */
+bool rosie_agent_is_terminal_focus_click(const char *app_id, const char *target_desc) {
+    if (!rosie_cu_app_is_terminal(app_id)) return false;
+    if (!target_desc || !*target_desc) return true;
+
+    char *low = rosie_utf8_tolower(target_desc);
+    if (!low) return false;
+    rosie_str_trim_inplace(low);
+    if (!low[0]) { free(low); return true; }
+
+    /* Never suppress explicit chrome/control clicks inside a terminal window. */
+    static const char *const k_chrome[] = {
+        "tab", "button", "btn", "close", "minimize", "maximize", "menu",
+        "icon", "link", "scroll", "split", "settings", "search", "sidebar", "copy"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_chrome); i++) {
+        if (strstr(low, k_chrome[i]) != NULL) {
+            free(low);
+            return false;
+        }
+    }
+
+    static const char *const k_term_input[] = {
+        "terminal", "kitty", "alacritty", "wezterm", "ghostty", "foot", "konsole",
+        "xterm", "console", "shell", "cli", "command", "prompt", "input",
+        "text box", "textbox", "textarea", "chat box", "message box", "cursor", "window"
+    };
+    bool match = false;
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_term_input); i++) {
+        if (strstr(low, k_term_input[i]) != NULL) {
+            match = true;
+            break;
+        }
+    }
+    free(low);
+    return match;
+}
+
 /* Detect generic internal chain-of-thought boilerplate so Rosie NEVER speaks it aloud! */
 static bool is_meta_done_boilerplate(const char *s) {
     if (!s || !*s) return true;
@@ -370,7 +412,20 @@ static void build_step_prompt(const RosieAgent *a,
         }
     }
     if (clip_preview && *clip_preview) {
-        rosie_str_append_fmt(&s, "CLIPBOARD: %.120s\n", clip_preview);
+        size_t clen = strlen(clip_preview);
+        if (clen > 120u) {
+            rosie_str_append_fmt(
+                &s,
+                "CLIPBOARD (%zu chars, truncated preview — paste full text with KEY \"Ctrl+Shift+V\" in terminals or KEY \"Ctrl+V\" in apps; NEVER re-type this preview): %.120s...\n",
+                clen, clip_preview
+            );
+        } else {
+            rosie_str_append_fmt(
+                &s,
+                "CLIPBOARD (paste with KEY \"Ctrl+Shift+V\" in terminals or KEY \"Ctrl+V\" in apps): %s\n",
+                clip_preview
+            );
+        }
     }
     if (a->last_shell_out[0]) {
         rosie_str_append_fmt(&s, "LAST_SHELL_OUTPUT: %s\n", a->last_shell_out);
@@ -2876,12 +2931,45 @@ static void *agent_worker_main(void *arg) {
                         pthread_mutex_unlock(&a->mu);
                         mutates_ui = true;
                     }
+                } else if (rosie_agent_is_terminal_focus_click(scene->app_id, act.arg1)) {
+                    chan = "Term";
+                    rosie_strlcpy(step_desc, "Terminal already focused", sizeof(step_desc));
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.wm_hits++;
+                    a->unchanged_streak = 0u;
+                    if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                    rosie_strlcpy(
+                        a->recovery_hint,
+                        "The terminal window is ALREADY focused and ready for keyboard input — emit TYPE or KEY \"Ctrl+Shift+V\" directly without clicking!",
+                        sizeof(a->recovery_hint)
+                    );
+                    agent_push_trail_locked(a, cur_step, chan, step_desc, "focused", true);
+                    agent_emit_snapshot_locked(a);
+                    pthread_mutex_unlock(&a->mu);
+                    continue;
                 } else {
                     snprintf(step_desc, sizeof(step_desc), "Could not find element");
                 }
                 break;
 
             case ROSIE_AG_FIND_CLICK: {
+                if (rosie_agent_is_terminal_focus_click(scene->app_id, act.arg1)) {
+                    chan = "Term";
+                    rosie_strlcpy(step_desc, "Terminal already focused", sizeof(step_desc));
+                    pthread_mutex_lock(&a->mu);
+                    a->snap.wm_hits++;
+                    a->unchanged_streak = 0u;
+                    if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
+                    rosie_strlcpy(
+                        a->recovery_hint,
+                        "The terminal window is ALREADY focused and ready for keyboard input — emit TYPE or KEY \"Ctrl+Shift+V\" directly without clicking!",
+                        sizeof(a->recovery_hint)
+                    );
+                    agent_push_trail_locked(a, cur_step, chan, step_desc, "focused", true);
+                    agent_emit_snapshot_locked(a);
+                    pthread_mutex_unlock(&a->mu);
+                    continue;
+                }
                 chan = "Vision";
                 snprintf(step_desc, sizeof(step_desc), "Clicking %.64s", act.arg1);
 
@@ -3788,6 +3876,9 @@ bool rosie_agent_add_subtask(RosieAgent *a, const char *title, const char *goal)
     bool ok = rosie_cu_queue_add_task(&a->queue, title, goal, NULL, ROSIE_QUEUE_DEFAULT_BUDGET);
     if (ok) {
         a->snap.phase_total = a->queue.n_tasks;
+        uint32_t grown = a->snap.max_steps + ROSIE_QUEUE_DEFAULT_BUDGET;
+        if (grown > ROSIE_AGENT_MAX_STEPS) grown = ROSIE_AGENT_MAX_STEPS;
+        if (grown > a->snap.max_steps) a->snap.max_steps = grown;
         agent_persist_queue_locked(a);
         agent_emit_snapshot_locked(a);
     }

@@ -68,6 +68,7 @@ struct RosieLinuxAgent {
     int32_t                     last_w;
     int32_t                     last_h;
     int64_t                     last_rgb_us;
+    bool                        last_rgb_veiled;
     uint8_t                    *prev_rgb;
     int32_t                     prev_w;
     int32_t                     prev_h;
@@ -77,6 +78,7 @@ struct RosieLinuxAgent {
     bool                        ocr_tried;
     RosieVisionSpecialist      *specialist;
     RosieVisionSpecialist      *brain;
+    pthread_mutex_t             vram_slot_mu;
     guint                       brain_idle_timer;
 
     /* Drop B: Unified 10-Tool Active Perception Toolbelt (DRY reuse of rosie_cu_tools.c!) */
@@ -110,6 +112,8 @@ struct RosieLinuxAgent {
     guint                       chat_snap_idle_id;
     RosieLinuxChatStreamTtsCb   chat_stream_tts_cb;
     void                       *chat_stream_tts_ud;
+    RosieLinuxCaptureVeilCb     capture_veil_cb;
+    void                       *capture_veil_ud;
     RosieRemoteClient          *remote_cli;
 
     /* Milestone 29: Cross-Session Persistent User Memory (`~/.local/share/rosie/memory.jsonl`) */
@@ -648,6 +652,34 @@ static bool capture_rgb_via_grim(uint8_t **rgb_out, int32_t *w_out, int32_t *h_o
     return true;
 }
 
+/* Capture the 100% unobstructed desktop WITHOUT Rosie's own HUD overlays:
+ * briefly sets Rosie's visible GTK4 layer-shell overlays transparent (opacity 0.0 -> zero pixels,
+ * zero Hyprland blur under ignore_alpha, zero focus loss), captures the full screen, and restores
+ * them immediately. Zero black-box masking, zero cropped HUD strip, portable across compositors! */
+static bool capture_rgb_veiled(RosieLinuxAgent *la, uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
+    RosieLinuxCaptureVeilCb veil_cb = NULL;
+    void                   *veil_ud = NULL;
+    if (la) {
+        pthread_mutex_lock(&la->cfg_mu);
+        veil_cb = la->capture_veil_cb;
+        veil_ud = la->capture_veil_ud;
+        pthread_mutex_unlock(&la->cfg_mu);
+    }
+    bool veiled_any = false;
+    if (veil_cb) {
+        veiled_any = veil_cb(true, veil_ud);
+        if (veiled_any) {
+            /* Allow GTK4 + Wayland compositor 2-3 frames (~28 ms) to present the transparent surface */
+            rosie_sleep_ms(28);
+        }
+    }
+    bool ok = capture_rgb_via_grim(rgb_out, w_out, h_out);
+    if (veiled_any) {
+        (void)veil_cb(false, veil_ud);
+    }
+    return ok;
+}
+
 static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *changed_tiles_out) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !scene_out) return false;
@@ -736,10 +768,11 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
                             }
                         }
                         free(la->last_rgb);
-                        la->last_rgb    = rgb;
-                        la->last_w      = roi.width;
-                        la->last_h      = roi.height;
-                        la->last_rgb_us = rosie_time_monotonic_us();
+                        la->last_rgb        = rgb;
+                        la->last_w          = roi.width;
+                        la->last_h          = roi.height;
+                        la->last_rgb_us     = rosie_time_monotonic_us();
+                        la->last_rgb_veiled = false;
                         got_frame = true;
                     }
                     rosie_cu_roi_clear(&roi);
@@ -770,10 +803,11 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
             }
             if (changed_tiles_out) *changed_tiles_out = diff_cnt;
             free(la->last_rgb);
-            la->last_rgb    = rgb;
-            la->last_w      = w;
-            la->last_h      = h;
-            la->last_rgb_us = rosie_time_monotonic_us();
+            la->last_rgb        = rgb;
+            la->last_w          = w;
+            la->last_h          = h;
+            la->last_rgb_us     = rosie_time_monotonic_us();
+            la->last_rgb_veiled = false;
         }
     }
 
@@ -782,65 +816,6 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
 }
 
 static void ensure_ocr_init(RosieLinuxAgent *la);
-
-/* Compute Rosie's own floating HUD overlay bounding box on `(W, H)` so Rosie NEVER reads
- * or clicks her own HUD pill text ("Visual click ...", "Thinking ...") in OCR or Vision! */
-static RosieCuRect compute_self_hud_rect(int32_t W, int32_t H, const VoxConfig *cfg) {
-    int32_t bw = 760;
-    int32_t bh = 190;
-    if (bw > W) bw = W;
-    if (bh > H) bh = H;
-    int32_t edge = (cfg && cfg->edge_margin_px > 0) ? cfg->edge_margin_px : 26;
-    int32_t side = (cfg && cfg->side_margin_px > 0) ? cfg->side_margin_px : 28;
-    int32_t x = (W - bw) / 2;
-    int32_t y = H - bh;
-    if (cfg) {
-        switch (cfg->position) {
-            case ROSIE_POS_TOP_CENTER:    x = (W - bw) / 2; y = 0; break;
-            case ROSIE_POS_TOP_LEFT:      x = side;         y = 0; break;
-            case ROSIE_POS_TOP_RIGHT:     x = W - bw - side; y = 0; break;
-            case ROSIE_POS_BOTTOM_LEFT:   x = side;         y = H - bh; break;
-            case ROSIE_POS_BOTTOM_RIGHT:  x = W - bw - side; y = H - bh; break;
-            case ROSIE_POS_CENTER:        x = (W - bw) / 2; y = (H - bh) / 2; break;
-            case ROSIE_POS_BOTTOM_CENTER:
-            default:                      x = (W - bw) / 2; y = H - bh - (edge > 26 ? edge - 26 : 0); break;
-        }
-    }
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x + bw > W) bw = W - x;
-    if (y + bh > H) bh = H - y;
-    return (RosieCuRect){ x, y, bw, bh };
-}
-
-static void filter_scene_exclude_rect(RosieSceneGraph *sc, RosieCuRect excl) {
-    if (!sc || excl.w <= 0 || excl.h <= 0) return;
-    uint32_t kept = 0u;
-    for (uint32_t i = 0; i < sc->n_nodes; i++) {
-        const RosieCuRect *r = &sc->nodes[i].rect;
-        int32_t cx = r->x + r->w / 2;
-        int32_t cy = r->y + r->h / 2;
-        bool inside = (cx >= excl.x && cx <= excl.x + excl.w &&
-                       cy >= excl.y && cy <= excl.y + excl.h);
-        if (!inside) {
-            if (kept != i) sc->nodes[kept] = sc->nodes[i];
-            kept++;
-        }
-    }
-    sc->n_nodes = kept;
-}
-
-static void mask_rgb_rect_dark(uint8_t *rgb, int32_t W, int32_t H, RosieCuRect r) {
-    if (!rgb || W <= 0 || H <= 0 || r.w <= 0 || r.h <= 0) return;
-    int32_t x0 = r.x < 0 ? 0 : r.x;
-    int32_t y0 = r.y < 0 ? 0 : r.y;
-    int32_t x1 = (r.x + r.w > W) ? W : (r.x + r.w);
-    int32_t y1 = (r.y + r.h > H) ? H : (r.y + r.h);
-    for (int32_t y = y0; y < y1; y++) {
-        uint8_t *row = rgb + ((size_t)y * (size_t)W + (size_t)x0) * 3u;
-        memset(row, 18, (size_t)(x1 - x0) * 3u);
-    }
-}
 
 static size_t lx_propose_text_candidates(void *ctx,
                                          const uint8_t *screen_rgb, int32_t W, int32_t H,
@@ -894,17 +869,19 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
     if (!la || !visual_query || !*visual_query || !x_out || !y_out) return false;
     la->has_last_ground = false;
     memset(&la->last_ground_res, 0, sizeof(la->last_ground_res));
-    /* Reuse fresh (< 300ms) Wayland Retina frame directly to avoid redundant grim fork (~200ms saved!) */
+    /* Reuse fresh (< 300ms) already-veiled frame; otherwise capture full unobstructed desktop
+     * with Rosie's own HUD overlays briefly veiled so Rosie sees 100% of the screen without herself! */
     int64_t frame_age_us = rosie_time_monotonic_us() - la->last_rgb_us;
-    if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0 || frame_age_us > 300000) {
+    if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0 || !la->last_rgb_veiled || frame_age_us > 300000) {
         uint8_t *fresh_rgb = NULL;
         int32_t fw = 0, fh = 0;
-        if (capture_rgb_via_grim(&fresh_rgb, &fw, &fh)) {
+        if (capture_rgb_veiled(la, &fresh_rgb, &fw, &fh)) {
             free(la->last_rgb);
-            la->last_rgb    = fresh_rgb;
-            la->last_w      = fw;
-            la->last_h      = fh;
-            la->last_rgb_us = rosie_time_monotonic_us();
+            la->last_rgb        = fresh_rgb;
+            la->last_w          = fw;
+            la->last_h          = fh;
+            la->last_rgb_us     = rosie_time_monotonic_us();
+            la->last_rgb_veiled = true;
         }
     }
     if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0) return false;
@@ -914,19 +891,9 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
     pthread_mutex_lock(&la->cfg_mu);
     bool use_ocr  = la->cfg.agent_ocr_enabled;
     bool use_spec = la->cfg.agent_vision_specialist;
-    RosieCuRect self_hud = compute_self_hud_rect(la->last_w, la->last_h, &la->cfg);
     pthread_mutex_unlock(&la->cfg_mu);
 
-    /* Mask Rosie's own floating HUD overlay out of a clean scratch copy so neither PP-OCRv4
-     * nor Gemma 4 nor UI-Venus-1.5-8B can EVER read or click Rosie's own pill! */
-    size_t frame_bytes = (size_t)la->last_w * (size_t)la->last_h * 3u;
-    uint8_t *clean_rgb = (uint8_t *)malloc(frame_bytes);
     const uint8_t *vis_rgb = la->last_rgb;
-    if (clean_rgb) {
-        memcpy(clean_rgb, la->last_rgb, frame_bytes);
-        mask_rgb_rect_dark(clean_rgb, la->last_w, la->last_h, self_hud);
-        vis_rgb = clean_rgb;
-    }
 
     /* Milestone 25: Persistent Self-Learning Icon Atlas fast-path (<1ms, 0 VLM calls, dHash-guarded!).
      * Any previously hover-verified unlabeled icon for this app is resolved instantaneously as long
@@ -943,7 +910,6 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
             fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [icon-atlas %s sc=%.2f] -> ok=1 pos=(%d,%d) (<1ms)\n",
                     visual_query, app_id, atlas_sc, ax, ay);
             fflush(stderr);
-            free(clean_rgb);
             return true;
         }
     }
@@ -970,7 +936,6 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
                 RosieCuRect full_roi = { 0, 0, la->last_w, la->last_h };
                 ocr_n = la->ocr_be->extract_roi(la->ocr, vis_rgb, la->last_w, la->last_h,
                                                 la->last_w * 3, full_roi, &ground_scene);
-                filter_scene_exclude_rect(&ground_scene, self_hud);
             }
         }
 
@@ -991,7 +956,6 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
                 (gr.mode == ROSIE_GROUND_MODE_OCR_SOM || !has_spec)) {
                 *x_out = (int32_t)(gr.px + 0.5f);
                 *y_out = (int32_t)(gr.py + 0.5f);
-                free(clean_rgb);
                 return true;
             }
         }
@@ -1003,7 +967,7 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
         /* Universal Unique-Text OCR Fast-Path (0 MB VRAM, ~150 ms):
          * If the heavy 8B specialist isn't already resident in VRAM AND the query is a literal text
          * label (never an icon, glyph, or spatial offset) AND PP-OCRv4 finds ONE strictly unique
-         * high-confidence match outside Rosie's HUD, click it directly without 19s model churn! */
+         * high-confidence match on screen, click it directly without model churn! */
         if (use_ocr && !rosie_vision_specialist_is_loaded(la->specialist) &&
             !rosie_cu_ground_instruction_needs_vision(visual_query)) {
             RosieCuTextAnchor anchors[4];
@@ -1011,25 +975,23 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
             if (na == 1u && anchors[0].score >= 8.5f) {
                 int32_t ax = (int32_t)(anchors[0].cx + 0.5f);
                 int32_t ay = (int32_t)(anchors[0].cy + 0.5f);
-                bool in_hud = (self_hud.w > 0 && self_hud.h > 0 &&
-                               ax >= self_hud.x && ax < self_hud.x + self_hud.w &&
-                               ay >= self_hud.y && ay < self_hud.y + self_hud.h);
-                if (!in_hud && ax >= 0 && ay >= 0) {
+                if (ax >= 0 && ay >= 0) {
                     *x_out = ax;
                     *y_out = ay;
                     fprintf(stderr, "rosie-agent: visual_ground(\"%.60s\") [unique-ocr sc=%.1f %dx%d] -> ok=1 pos=(%d,%d) (0 VRAM)\n",
                             visual_query, (double)anchors[0].score, la->last_w, la->last_h, ax, ay);
                     fflush(stderr);
-                    free(clean_rgb);
                     return true;
                 }
             }
         }
 
-        /* Cooperative VRAM Budget Guard (universal across any GPU size!):
-         * 1) If the Dynamic Brain Slot is loaded and free VRAM is tight for the Vision Specialist,
-         *    cooperatively unload the Brain slot to RAM/page-cache so the Specialist gets full VRAM!
-         * 2) If VRAM is still tight (e.g. GPU TTS worker), release GPU TTS cleanly too. */
+        /* Serialize cooperative VRAM swap + specialist grounding under `vram_slot_mu` so concurrent
+         * Chat turns CANNOT yank the Vision Specialist out of VRAM mid-load or mid-grounding! */
+        char smode[32] = "";
+        RosieGroundResult sres;
+        memset(&sres, 0, sizeof(sres));
+        pthread_mutex_lock(&la->vram_slot_mu);
         if (!rosie_vision_specialist_is_loaded(la->specialist)) {
             RosieHwInfo hw = {0};
             rosie_hw_probe(&hw);
@@ -1055,11 +1017,11 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
                 rosie_sleep_ms(180);
             }
         }
+        bool spec_ok = rosie_vision_specialist_ground_ex(la->specialist, vis_rgb, la->last_w, la->last_h,
+                                                         visual_query, x_out, y_out, smode, sizeof(smode), &sres);
+        pthread_mutex_unlock(&la->vram_slot_mu);
 
-        char smode[32] = "";
-        RosieGroundResult sres;
-        if (rosie_vision_specialist_ground_ex(la->specialist, vis_rgb, la->last_w, la->last_h,
-                                              visual_query, x_out, y_out, smode, sizeof(smode), &sres)) {
+        if (spec_ok) {
             pthread_mutex_lock(&la->cfg_mu);
             bool hover_verify = la->cfg.agent_vision_hover_verify && la->cfg.agent_ocr_enabled;
             pthread_mutex_unlock(&la->cfg_mu);
@@ -1102,13 +1064,11 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
                     visual_query, la->last_w, la->last_h, *x_out, *y_out, smode,
                     sres.low_confidence ? 1 : 0, sres.n_alts);
             fflush(stderr);
-            free(clean_rgb);
             return true;
         }
     }
 
     /* Last resort fallback if specialist failed to start but Gemma 4 had a visual box */
-    free(clean_rgb);
     if (gr.ok && !gr.target_absent) {
         *x_out = (int32_t)(gr.px + 0.5f);
         *y_out = (int32_t)(gr.py + 0.5f);
@@ -1223,11 +1183,25 @@ static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char 
 
     char *resp = NULL;
     bool use_brain = (la->brain && rosie_vision_specialist_available(la->brain));
+    bool want_step_vision = (!is_planner && !is_skill_author && !is_chat);
+    if (want_step_vision && !la->last_rgb_veiled) {
+        uint8_t *vrgb = NULL;
+        int32_t vw0 = 0, vh0 = 0;
+        if (capture_rgb_veiled(la, &vrgb, &vw0, &vh0)) {
+            free(la->last_rgb);
+            la->last_rgb        = vrgb;
+            la->last_w          = vw0;
+            la->last_h          = vh0;
+            la->last_rgb_us     = rosie_time_monotonic_us();
+            la->last_rgb_veiled = true;
+        }
+    }
     if (use_brain) {
-        lx_prepare_vram_for_brain(la, &cfg_copy);
         char bbuf[4096] = "";
         bool got_brain = false;
-        if (!is_planner && !is_skill_author && !is_chat &&
+        pthread_mutex_lock(&la->vram_slot_mu);
+        lx_prepare_vram_for_brain(la, &cfg_copy);
+        if (want_step_vision &&
             rosie_vision_specialist_has_vision(la->brain) &&
             la->last_rgb && la->last_w > 0 && la->last_h > 0) {
             bool sparse_ui = (la->last_scene.n_nodes < 3u ||
@@ -1237,8 +1211,6 @@ static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char 
             uint8_t *vbuf = (vw > 0 && vh > 0) ? (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u) : NULL;
             if (vbuf) {
                 if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
-                    RosieCuRect self_hud = compute_self_hud_rect(vw, vh, &cfg_copy);
-                    mask_rgb_rect_dark(vbuf, vw, vh, self_hud);
                     got_brain = rosie_vision_specialist_ask_vision(
                         la->brain, vbuf, vw, vh, sys_prompt, user_prompt,
                         temp, max_tok, false, bbuf, sizeof(bbuf));
@@ -1251,6 +1223,7 @@ static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char 
                 la->brain, sys_prompt, user_prompt,
                 temp, max_tok, false, on_partial, stream_ud, bbuf, sizeof(bbuf));
         }
+        pthread_mutex_unlock(&la->vram_slot_mu);
         if (got_brain && bbuf[0]) {
             resp = rosie_strdup(bbuf);
             g_idle_add_full(G_PRIORITY_DEFAULT, schedule_brain_idle_main, la, NULL);
@@ -1258,7 +1231,7 @@ static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char 
     }
 #ifdef ROSIE_HAS_MTMD
     /* Fallback to resident Gemma 4 E4B when Dynamic Brain Slot is disabled or unavailable! */
-    if (!resp && !is_planner && !is_skill_author && !is_chat && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+    if (!resp && want_step_vision && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
         bool sparse_ui = (la->last_scene.n_nodes < 3u ||
                           strstr(user_prompt, "A11Y_ELEMENTS: (none") != NULL);
         int32_t vw = 0, vh = 0;
@@ -1266,8 +1239,6 @@ static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char 
         uint8_t *vbuf = (vw > 0 && vh > 0) ? (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u) : NULL;
         if (vbuf) {
             if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
-                RosieCuRect self_hud = compute_self_hud_rect(vw, vh, &cfg_copy);
-                mask_rgb_rect_dark(vbuf, vw, vh, self_hud);
                 RosieScreenImage simg = { .rgb = vbuf, .width = vw, .height = vh };
                 resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt, user_prompt,
                                                    &simg, temp, max_tok, NULL, NULL);
@@ -1700,6 +1671,7 @@ static bool tb_host_capture(void *ctx, const uint8_t **rgba_out, int32_t *w_out,
     la->last_rgb = rgb;
     la->last_w = w;
     la->last_h = h;
+    la->last_rgb_veiled = false;
 
     *rgba_out = la->tb_rgba;
     *w_out = w;
@@ -1842,7 +1814,7 @@ static uint32_t lx_ocr_scene(void *ctx, RosieSceneGraph *scene_io) {
     if (!la || !scene_io) return 0u;
     uint8_t *rgb = NULL;
     int32_t w = 0, h = 0;
-    if (capture_rgb_via_grim(&rgb, &w, &h)) {
+    if (capture_rgb_veiled(la, &rgb, &w, &h)) {
         free(la->prev_rgb);
         la->prev_rgb = la->last_rgb;
         la->prev_w = la->last_w;
@@ -1850,18 +1822,15 @@ static uint32_t lx_ocr_scene(void *ctx, RosieSceneGraph *scene_io) {
         la->last_rgb = rgb;
         la->last_w = w;
         la->last_h = h;
+        la->last_rgb_us = rosie_time_monotonic_us();
+        la->last_rgb_veiled = true;
     }
     if (!la->last_rgb || la->last_w <= 0 || la->last_h <= 0) return 0u;
     ensure_ocr_init(la);
     if (!la->ocr || !la->ocr_be || !la->ocr_be->extract_roi) return 0u;
     RosieCuRect full = { 0, 0, la->last_w, la->last_h };
-    uint32_t n = la->ocr_be->extract_roi(la->ocr, la->last_rgb, la->last_w, la->last_h,
-                                         la->last_w * 3, full, scene_io);
-    pthread_mutex_lock(&la->cfg_mu);
-    RosieCuRect self_hud = compute_self_hud_rect(la->last_w, la->last_h, &la->cfg);
-    pthread_mutex_unlock(&la->cfg_mu);
-    filter_scene_exclude_rect(scene_io, self_hud);
-    return n;
+    return la->ocr_be->extract_roi(la->ocr, la->last_rgb, la->last_w, la->last_h,
+                                   la->last_w * 3, full, scene_io);
 }
 
 static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *roi_opt,
@@ -1870,11 +1839,11 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
     if (!la || !answer_out || answer_cap == 0u) return false;
     answer_out[0] = '\0';
 
-    /* Capture fresh live pixels (fall back to last frame if compositor busy) */
+    /* Capture fresh 100% unobstructed desktop without Rosie's own HUD overlays! */
     uint8_t *owned_rgb = NULL;
     const uint8_t *src_rgb = NULL;
     int32_t sw = 0, sh = 0;
-    if (capture_rgb_via_grim(&owned_rgb, &sw, &sh) && owned_rgb && sw > 0 && sh > 0) {
+    if (capture_rgb_veiled(la, &owned_rgb, &sw, &sh) && owned_rgb && sw > 0 && sh > 0) {
         src_rgb = owned_rgb;
     } else if (la->last_rgb && la->last_w > 0 && la->last_h > 0) {
         src_rgb = la->last_rgb;
@@ -1884,22 +1853,17 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
         return false;
     }
 
-    /* Mask out Rosie's own floating HUD band so vision never reads Rosie's own status text! */
     pthread_mutex_lock(&la->cfg_mu);
     VoxConfig cfg_copy = la->cfg;
-    RosieCuRect self_hud = compute_self_hud_rect(sw, sh, &la->cfg);
     pthread_mutex_unlock(&la->cfg_mu);
 
-    /* Determine crop rect: either padded `roi_opt` (for WATCH changed_roi) or full screen */
+    /* Determine crop rect: either padded `roi_opt` (for WATCH changed_roi) or 100% full screen */
     int32_t cx0 = 0, cy0 = 0, cx1 = sw, cy1 = sh;
     if (roi_opt && roi_opt->w >= 32 && roi_opt->h >= 24) {
         cx0 = roi_opt->x - 48; if (cx0 < 0) cx0 = 0;
         cy0 = roi_opt->y - 48; if (cy0 < 0) cy0 = 0;
         cx1 = roi_opt->x + roi_opt->w + 48; if (cx1 > sw) cx1 = sw;
         cy1 = roi_opt->y + roi_opt->h + 48; if (cy1 > sh) cy1 = sh;
-    } else if (self_hud.h > 0) {
-        if (self_hud.y > sh / 2) cy1 = self_hud.y;
-        else if (self_hud.y == 0) cy0 = self_hud.h;
     }
     int32_t cw = cx1 - cx0;
     int32_t ch = cy1 - cy0;
@@ -2020,12 +1984,15 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
     double enc_ms = 0.0, tot_ms = 0.0;
     char *resp = NULL;
     if (la->brain && rosie_vision_specialist_has_vision(la->brain)) {
-        lx_prepare_vram_for_brain(la, &cfg_copy);
         int64_t bt0 = rosie_time_monotonic_us();
         char bbuf[1024] = "";
-        if (rosie_vision_specialist_ask_vision(la->brain, vbuf, dw, dh, k_look_sys,
-                                               full_q.data ? full_q.data : q,
-                                               0.0f, 260, false, bbuf, sizeof(bbuf))) {
+        pthread_mutex_lock(&la->vram_slot_mu);
+        lx_prepare_vram_for_brain(la, &cfg_copy);
+        bool bok = rosie_vision_specialist_ask_vision(la->brain, vbuf, dw, dh, k_look_sys,
+                                                      full_q.data ? full_q.data : q,
+                                                      0.0f, 260, false, bbuf, sizeof(bbuf));
+        pthread_mutex_unlock(&la->vram_slot_mu);
+        if (bok && bbuf[0]) {
             resp = rosie_strdup(bbuf);
             tot_ms = (double)(rosie_time_monotonic_us() - bt0) / 1000.0;
             g_idle_add_full(G_PRIORITY_DEFAULT, schedule_brain_idle_main, la, NULL);
@@ -2120,21 +2087,12 @@ static bool lx_watch_until_calm(void *ctx, uint32_t max_secs, RosieWatchCalmResu
     if (max_frames < 5u) max_frames = 5u;
     if (max_frames > 150u) max_frames = 150u;
 
-    /* Exclude Rosie's own floating HUD band from WATCH so her breathing Wild Rose mascot
-     * never creates false dirty tiles!
-     */
+    /* Watch the 100% full screen — Rosie's 32-frame cyclic filter ignores steady breathing
+     * animations, and the post-calm `lx_look_screen()` veils Rosie's overlays so she only
+     * reads the real screen pixels underneath! */
     int32_t fw = la->last_w > 0 ? la->last_w : 2560;
     int32_t fh = la->last_h > 0 ? la->last_h : 1440;
-    pthread_mutex_lock(&la->cfg_mu);
-    RosieCuRect self_hud = compute_self_hud_rect(fw, fh, &la->cfg);
-    pthread_mutex_unlock(&la->cfg_mu);
     RosieCuRect watch_roi = { 0, 0, fw, fh };
-    if (self_hud.h > 0 && self_hud.y > fh / 2) {
-        watch_roi.h = self_hud.y;
-    } else if (self_hud.h > 0 && self_hud.y == 0) {
-        watch_roi.y = self_hud.h;
-        watch_roi.h = fh - self_hud.h;
-    }
 
     /* Run real 32-frame Cycle-Filtered Watcher (6 quiet frames ~= 2.4s calm after streaming stops!) */
     *res_out = rosie_cu_tool_watch_until_calm(&la->toolbelt, watch_roi, 6u, max_frames, poll_ms);
@@ -2324,10 +2282,16 @@ static gboolean brain_idle_unload_cb(gpointer data) {
     pthread_mutex_unlock(&la->chat_mu);
     RosieAgentState st = rosie_linux_agent_get_state(la);
     if (la->brain && !chat_live && st != ROSIE_AGENT_RUNNING && st != ROSIE_AGENT_WATCHING) {
-        fprintf(stderr, "rosie-brain: idle timeout — unloading %s back to 0 MB VRAM\n",
-                rosie_vision_specialist_model_name(la->brain));
-        fflush(stderr);
-        rosie_vision_specialist_unload(la->brain);
+        if (pthread_mutex_trylock(&la->vram_slot_mu) == 0) {
+            fprintf(stderr, "rosie-brain: idle timeout — unloading %s back to 0 MB VRAM\n",
+                    rosie_vision_specialist_model_name(la->brain));
+            fflush(stderr);
+            rosie_vision_specialist_unload(la->brain);
+            pthread_mutex_unlock(&la->vram_slot_mu);
+        } else {
+            /* Active VRAM call in flight — retry cleanly without blocking GTK main loop */
+            schedule_brain_idle_main(la);
+        }
     } else if (la->brain && rosie_vision_specialist_is_loaded(la->brain)) {
         /* Still chatting or running an agent task -> re-arm cleanly */
         schedule_brain_idle_main(la);
@@ -2349,13 +2313,20 @@ static gboolean schedule_brain_idle_main(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static gboolean schedule_specialist_idle_main(gpointer data);
+
 static gboolean specialist_idle_unload_cb(gpointer data) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)data;
     if (!la) return G_SOURCE_REMOVE;
     la->specialist_idle_timer = 0u;
     if (la->specialist && rosie_linux_agent_get_state(la) != ROSIE_AGENT_RUNNING &&
         rosie_linux_agent_get_state(la) != ROSIE_AGENT_WATCHING) {
-        rosie_vision_specialist_unload(la->specialist);
+        if (pthread_mutex_trylock(&la->vram_slot_mu) == 0) {
+            rosie_vision_specialist_unload(la->specialist);
+            pthread_mutex_unlock(&la->vram_slot_mu);
+        } else {
+            schedule_specialist_idle_main(la);
+        }
     }
     return G_SOURCE_REMOVE;
 }
@@ -2473,6 +2444,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     pthread_mutex_init(&la->cfg_mu, NULL);
     pthread_mutex_init(&la->chat_mu, NULL);
     pthread_mutex_init(&la->chat_turn_mu, NULL);
+    pthread_mutex_init(&la->vram_slot_mu, NULL);
     rosie_chat_init(&la->chat);
     rosie_cu_term_init(&la->term_trk);
     reload_owned_config(la);
@@ -2692,6 +2664,7 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     vox_paths_clear(&la->paths);
     vox_config_clear(&la->cfg);
     pthread_mutex_destroy(&la->user_mem_mu);
+    pthread_mutex_destroy(&la->vram_slot_mu);
     pthread_mutex_destroy(&la->chat_turn_mu);
     pthread_mutex_destroy(&la->chat_mu);
     pthread_mutex_destroy(&la->cfg_mu);
@@ -2865,6 +2838,14 @@ void rosie_linux_agent_set_stream_tts_cb(RosieLinuxAgent *la, RosieLinuxChatStre
     la->chat_stream_tts_cb = cb;
     la->chat_stream_tts_ud = userdata;
     pthread_mutex_unlock(&la->chat_mu);
+}
+
+void rosie_linux_agent_set_capture_veil_cb(RosieLinuxAgent *la, RosieLinuxCaptureVeilCb cb, void *userdata) {
+    if (!la) return;
+    pthread_mutex_lock(&la->cfg_mu);
+    la->capture_veil_cb = cb;
+    la->capture_veil_ud = userdata;
+    pthread_mutex_unlock(&la->cfg_mu);
 }
 
 void rosie_linux_agent_chat_start(RosieLinuxAgent *la, const char *lang) {
@@ -3360,11 +3341,24 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
         if (reply_out->steer[0] && rosie_linux_agent_steer(la, reply_out->steer)) {
             qop_handled = true;
         } else if (reply_out->task[0]) {
-            (void)rosie_linux_agent_start(la, reply_out->task);
+            if (!rosie_linux_agent_start(la, reply_out->task)) {
+                RosieAgentState ast = rosie_linux_agent_get_state(la);
+                if (ast == ROSIE_AGENT_RUNNING || ast == ROSIE_AGENT_WATCHING ||
+                    ast == ROSIE_AGENT_PAUSED  || ast == ROSIE_AGENT_ASKING ||
+                    ast == ROSIE_AGENT_CONFIRMING) {
+                    if (rosie_linux_agent_add_subtask(la, NULL, reply_out->task)) {
+                        fprintf(stderr, "rosie-chat: agent busy (%s) — queued follow-up task: %.80s\n",
+                                rosie_agent_state_name(ast), reply_out->task);
+                        fflush(stderr);
+                    }
+                }
+            }
         } else if (reply_out->steer[0] && rosie_chat_should_promote_orphan_steer(reply_out->steer)) {
             fprintf(stderr, "rosie-chat: promoting orphan steer to new task: %.80s\n", reply_out->steer);
             fflush(stderr);
-            (void)rosie_linux_agent_start(la, reply_out->steer);
+            if (!rosie_linux_agent_start(la, reply_out->steer)) {
+                (void)rosie_linux_agent_add_subtask(la, NULL, reply_out->steer);
+            }
         }
     }
 

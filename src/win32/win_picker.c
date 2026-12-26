@@ -528,6 +528,10 @@ bool rosie_win_picker_open(
         return false;
     }
     SetWindowLongPtrW(p->hwnd, GWLP_USERDATA, (LONG_PTR)p);
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+    (void)SetWindowDisplayAffinity(p->hwnd, WDA_EXCLUDEFROMCAPTURE);
 
     p->logical_w = PICK_SURF_W;
     p->logical_h = PICK_SURF_H;

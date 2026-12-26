@@ -122,6 +122,7 @@ struct VoxAgentHud {
     AgentUiMode        ui_mode;
     bool               input_is_launch;
     bool               visible;
+    bool               capture_veiled;
     bool               want_kbd;
     int                last_pill_w;
     int                last_edge_margin;
@@ -1012,7 +1013,7 @@ static gboolean on_agent_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userd
     rosie_mascot_step(&h->mascot, &minp, dt, &h->mascot_pose);
 
     double ep = CLAMP(h->dock.enter_spring.value, 0.0, 1.0);
-    gtk_widget_set_opacity(h->win, ep);
+    gtk_widget_set_opacity(h->win, h->capture_veiled ? 0.0 : ep);
     vox_dock_apply_edge_margin(h->wrapper, h->cfg, ep, &h->last_edge_margin);
 
     if (mode_is_interactive(h->ui_mode)) {
@@ -1421,4 +1422,25 @@ void vox_agent_hud_toggle_hub(VoxAgentHud *hud) {
         hud->input_is_launch = true;
     }
     hud_show(hud);
+}
+
+bool vox_agent_hud_set_capture_veil(VoxAgentHud *hud, bool veiled) {
+    if (!hud) return false;
+    hud->capture_veiled = veiled;
+    bool any_vis = false;
+    if (hud->win && (hud->visible || gtk_widget_get_visible(hud->win))) {
+        double vis_op = veiled ? 0.0 : CLAMP(hud->dock.enter_spring.value, 0.0, 1.0);
+        gtk_widget_set_opacity(hud->win, vis_op);
+        if (hud->bg_area) gtk_widget_queue_draw(hud->bg_area);
+        any_vis = true;
+    }
+    if (hud->ripple_win && gtk_widget_get_visible(hud->ripple_win)) {
+        gtk_widget_set_opacity(hud->ripple_win, veiled ? 0.0 : 1.0);
+        any_vis = true;
+    }
+    if (hud->guide_win && gtk_widget_get_visible(hud->guide_win)) {
+        gtk_widget_set_opacity(hud->guide_win, veiled ? 0.0 : 1.0);
+        any_vis = true;
+    }
+    return any_vis;
 }

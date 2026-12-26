@@ -38,4 +38,7 @@ void vox_meeting_hud_show_call_nudge(VoxMeetingHud *hud, const char *app_name);
 /* Step 144 Hz springs & visibility (called from daemon frame tick or own timer). */
 void vox_meeting_hud_tick(VoxMeetingHud *hud);
 
+/* Temporarily make Meeting HUD transparent during vision capture. */
+bool vox_meeting_hud_set_capture_veil(VoxMeetingHud *hud, bool veiled);
+
 #endif /* ROSIE_MEETING_HUD_H */

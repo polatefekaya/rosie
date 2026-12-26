@@ -25,6 +25,10 @@ typedef struct RosieLinuxAgent RosieLinuxAgent;
 typedef void (*RosieLinuxAgentUiCb)(const RosieAgentSnapshot *snap, void *userdata);
 typedef void (*RosieLinuxChatUiCb)(const RosieChatSnapshot *snap, void *userdata);
 typedef void (*RosieLinuxChatStreamTtsCb)(const char *sentence, void *userdata);
+/* Synchronous capture-veil callback: hides Rosie's own overlays before vision/OCR screenshots
+ * and restores them immediately after so Rosie sees 100% unobstructed pixels behind her HUD.
+ * Returns true if any Rosie overlay was visible and veiled. */
+typedef bool (*RosieLinuxCaptureVeilCb)(bool veiled, void *userdata);
 
 RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
                                        const VoxPaths  *paths,
@@ -62,6 +66,7 @@ RosieAgentState rosie_linux_agent_get_state(RosieLinuxAgent *la);
 /* Milestone 16: Continuous "Hey Rosie, chat" conversation + seamless background task handoff. */
 void rosie_linux_agent_set_chat_cb(RosieLinuxAgent *la, RosieLinuxChatUiCb cb, void *userdata);
 void rosie_linux_agent_set_stream_tts_cb(RosieLinuxAgent *la, RosieLinuxChatStreamTtsCb cb, void *userdata);
+void rosie_linux_agent_set_capture_veil_cb(RosieLinuxAgent *la, RosieLinuxCaptureVeilCb cb, void *userdata);
 void rosie_linux_agent_chat_start(RosieLinuxAgent *la, const char *lang);
 void rosie_linux_agent_chat_end(RosieLinuxAgent *la);
 bool rosie_linux_agent_is_chatting(RosieLinuxAgent *la);
