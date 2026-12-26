@@ -766,7 +766,7 @@ static bool ensure_loaded_locked(RosieTts *t, const char *voice_name) {
         t->load_failed = true;
         return false;
     }
-    int n_threads = rosie_onnx_configure_session(t->api, opts, ROSIE_ONNX_PROFILE_HEAVY);
+    int n_threads = rosie_onnx_configure_session(t->api, opts, ROSIE_ONNX_PROFILE_INTERACTIVE);
 
     OrtStatus *s1 = t->api->CreateSession(t->env, p_dp,  opts, &t->dp_sess);
     OrtStatus *s2 = t->api->CreateSession(t->env, p_enc, opts, &t->enc_sess);

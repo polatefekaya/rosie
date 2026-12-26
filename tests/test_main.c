@@ -294,10 +294,20 @@ static bool test_caption_and_headless_render(void) {
         vox_caption_draw(cap, cr, 872.0, 80.0,  540.0, false, VOX_CAP_ALIGN_RIGHT);
     }
 
-    /* Switch to streaming mode and verify clean draw */
+    /* Switch to streaming mode with multi-line Chat limits, tint, in-place word extension & bounds */
+    vox_caption_set_limits(cap, 180, 12);
+    vox_caption_set_tint(cap, 0.98, 0.95, 0.85);
+    vox_caption_set_plain(cap, "Polished", VOX_CAP_STREAMING);
+    vox_caption_step(cap, 1.0 / 144.0);
+    vox_caption_draw(cap, cr, 450.0, 240.0, 540.0, true, VOX_CAP_ALIGN_CENTER);
+    vox_caption_set_plain(cap, "Polished streaming", VOX_CAP_STREAMING);
+    vox_caption_step(cap, 1.0 / 144.0);
+    vox_caption_draw(cap, cr, 450.0, 240.0, 540.0, true, VOX_CAP_ALIGN_CENTER);
     vox_caption_set_plain(cap, "Polished streaming sentence.", VOX_CAP_STREAMING);
     vox_caption_step(cap, 1.0 / 144.0);
     vox_caption_draw(cap, cr, 450.0, 240.0, 540.0, true, VOX_CAP_ALIGN_CENTER);
+    double top_y = 0.0, cap_h = 0.0;
+    ASSERT_TRUE(vox_caption_get_bounds(cap, &top_y, &cap_h) && cap_h > 10.0);
 
     /* Render ambient glow (normal + Voice Edit), waveform, and processing ribbon scrim */
     VoxConfig cfg = {0};

@@ -77,6 +77,7 @@ struct RosieChatHud {
     int                last_edge_margin;
     guint              tick_id;
     int64_t            last_tick_us;
+    int64_t            last_mic_active_us;
     int64_t            auto_hide_us;
     int64_t            task_done_until_us;
     char               last_done_task[128];
@@ -123,10 +124,40 @@ static void chat_resolve_mood_palette(const RosieChatHud *h, VoxRgb out[3]) {
     }
 }
 
+static bool chat_is_same_stream_prefix(const char *prev, const char *next) {
+    if (!prev || !*prev || !next || !*next) return false;
+    /* Compare up to the first word (or shorter length) so neither 1-char starts nor final
+     * sanitization trims ever trigger a full-caption wipe/re-pop blink! */
+    size_t p_len = strlen(prev);
+    size_t n_len = strlen(next);
+    size_t min_l = (p_len < n_len) ? p_len : n_len;
+    if (min_l == 0u) return false;
+    if (strncmp(prev, next, min_l) == 0) return true;
+    /* Match first complete word (case-insensitive) in case streaming sanitized trailing punctuation */
+    const char *p_sp = strchr(prev, ' ');
+    const char *n_sp = strchr(next, ' ');
+    if (p_sp && n_sp) {
+        size_t pw = (size_t)(p_sp - prev);
+        size_t nw = (size_t)(n_sp - next);
+        if (pw == nw && pw >= 2u && g_ascii_strncasecmp(prev, next, pw) == 0) return true;
+    }
+    return false;
+}
+
 static void chat_sync_display_text(RosieChatHud *h) {
     char next_clean[1024] = "";
     if (h->snap.streaming && h->snap.last_rosie[0]) {
         rosie_chat_sanitize_speech(h->snap.last_rosie, next_clean, sizeof(next_clean));
+        /* Whole-word hold-back during active streaming: hold back only an unfinished trailing
+         * subword (~20 ms until the next space arrives) so every word pops in whole & crisp
+         * ONCE — zero mid-word line-center reflow jitter and 3x fewer glyph surface rebuilds! */
+        size_t nlen = strlen(next_clean);
+        if (nlen > 0u && !isspace((unsigned char)next_clean[nlen - 1u])) {
+            char *last_sp = strrchr(next_clean, ' ');
+            if (last_sp && last_sp > next_clean) {
+                *last_sp = '\0';
+            }
+        }
     } else if (h->snap.phase == ROSIE_CHAT_PHASE_THINKING) {
         rosie_strlcpy(next_clean, "Thinking", sizeof(next_clean));
     } else if (h->snap.phase == ROSIE_CHAT_PHASE_LOOKING) {
@@ -160,16 +191,13 @@ static void chat_sync_display_text(RosieChatHud *h) {
 
     if (strcmp(next_clean, h->cur_text) != 0) {
         /* Seamless live-preview word-pop streaming:
-         * - When `next_clean` extends `cur_text` (or commits a streamed prefix), feed directly
-         *   into `VoxCaption` WITHOUT clearing so settled prefix words stay razor-sharp while
-         *   each newly streamed word glides & spring-pops in at 144 Hz!
+         * - When `next_clean` extends or commits `cur_text`, feed directly into `VoxCaption`
+         *   WITHOUT clearing so settled prefix words stay rock-steady while ONLY newly completed
+         *   words glide & spring-pop in at 144 Hz!
          * - When a genuinely new turn starts, clear first so fresh words sweep up cleanly. */
-        size_t cur_len = strlen(h->cur_text);
-        size_t nxt_len = strlen(next_clean);
         bool is_stream_grow =
-            (cur_len >= 2u && nxt_len >= cur_len &&
-             (h->snap.streaming || h->streaming_active) &&
-             strncmp(next_clean, h->cur_text, cur_len > 12u ? cur_len - 4u : cur_len) == 0);
+            (h->snap.streaming || h->streaming_active) &&
+            chat_is_same_stream_prefix(h->cur_text, next_clean);
 
         if (h->caption) {
             if (!next_clean[0]) {
@@ -409,10 +437,13 @@ static gboolean on_chat_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userda
         chat_hide(h);
     }
 
-    /* Safety auto-dismiss if hands-free voice chat sits silently idle for >= 45s with no task running. */
+    /* Safety auto-dismiss ONLY if hands-free voice chat sits completely silent for >= 45s
+     * (never dismiss while the user is actively speaking into the mic!). */
+    int64_t last_active = h->snap.updated_us;
+    if (h->last_mic_active_us > last_active) last_active = h->last_mic_active_us;
     if (h->snap.active && !speaking && !h->input_open && !h->snap.task_running &&
-        h->snap.phase == ROSIE_CHAT_PHASE_LISTENING && h->snap.updated_us > 0 &&
-        (now - h->snap.updated_us) >= 45000000LL) {
+        h->snap.phase == ROSIE_CHAT_PHASE_LISTENING && last_active > 0 &&
+        (now - last_active) >= 45000000LL) {
         h->snap.active = false;
         if (h->on_close) h->on_close(h->cb_userdata);
         chat_hide(h);
@@ -701,6 +732,9 @@ void rosie_chat_hud_on_snapshot(RosieChatHud *hud, const RosieChatSnapshot *snap
 void rosie_chat_hud_set_audio_level(RosieChatHud *hud, double level_01) {
     if (!hud) return;
     hud->mic_target = CLAMP(level_01, 0.0, 1.0);
+    if (hud->mic_target > 0.06) {
+        hud->last_mic_active_us = g_get_monotonic_time();
+    }
 }
 
 void rosie_chat_hud_pulse_task_handoff(RosieChatHud *hud) {

@@ -19,7 +19,8 @@ extern "C" {
 typedef enum {
     ROSIE_ONNX_PROFILE_LIGHTWEIGHT = 0, /* Always-on tiny streams (wake-word: 1 thread, <1% CPU) */
     ROSIE_ONNX_PROFILE_EMBEDDING,       /* Small crop/vector encoders (up to 2 physical cores) */
-    ROSIE_ONNX_PROFILE_HEAVY,           /* Full neural inference (TTS, OCR, etc.: up to 8 physical cores) */
+    ROSIE_ONNX_PROFILE_INTERACTIVE,     /* Real-time concurrent TTS while 144 Hz UI streams: leaves CPU headroom! */
+    ROSIE_ONNX_PROFILE_HEAVY,           /* Full neural inference (OCR, offline tasks: up to 8 physical cores) */
 } RosieOnnxProfile;
 
 static inline void rosie_onnx_release_status(const OrtApi *api, OrtStatus *st) {
@@ -44,6 +45,13 @@ static inline int rosie_onnx_configure_session(const OrtApi *api,
             n_threads = rosie_hw_choose_onnx_threads(rosie_hw_physical_cores(), 2);
             opt_level = ORT_ENABLE_ALL;
             break;
+        case ROSIE_ONNX_PROFILE_INTERACTIVE: {
+            int phys = rosie_hw_physical_cores();
+            int avail = (phys >= 4) ? (phys - 2) : ((phys > 1) ? (phys - 1) : 1);
+            n_threads = rosie_hw_choose_onnx_threads(avail, 6);
+            opt_level = ORT_ENABLE_ALL;
+            break;
+        }
         case ROSIE_ONNX_PROFILE_HEAVY:
         default:
             n_threads = rosie_hw_choose_onnx_threads(rosie_hw_physical_cores(), 8);

@@ -1677,22 +1677,24 @@ static void hud_push_audio_sample(HudApp *h, float lo, float hi, float db) {
     h->current_db = (double)db;
     if (h->chat_hud && rosie_chat_hud_is_visible(h->chat_hud)) {
         rosie_chat_hud_set_audio_level(h->chat_hud, level);
-        /* Drive hands-free auto-stop on silence directly from mic stream even when dictation pill is hidden! */
-        if (h->mode == VOX_MODE_RECORDING && h->auto_stop_active && !h->auto_stop_fired && !h->preview_mode) {
-            int64_t now = g_get_monotonic_time();
-            if ((double)db > gate_db) {
-                h->auto_stop_heard_speech   = true;
-                h->auto_stop_last_speech_us = now;
-            } else if (h->auto_stop_heard_speech &&
-                       (now - h->auto_stop_last_speech_us) >= (int64_t)h->cfg.auto_stop_silence_ms * 1000LL) {
-                h->auto_stop_fired = true;
-                vox_asr_backend()->stop_recording();
-            } else if (!h->auto_stop_heard_speech &&
-                       (now - h->record_started_us) >= (int64_t)h->cfg.auto_stop_max_wait_ms * 1000LL) {
-                h->auto_stop_fired = true;
-                g_unlink(h->paths.wake_session);
-                vox_asr_backend()->cancel_recording();
-            }
+    }
+    /* Drive hands-free auto-stop on silence directly from the mic stream unconditionally
+     * whenever recording — even if both the dictation pill and Chat HUD are hidden!
+     * Prevents invisible stuck recordings if an overlay closes mid-listen. */
+    if (h->mode == VOX_MODE_RECORDING && h->auto_stop_active && !h->auto_stop_fired && !h->preview_mode) {
+        int64_t now = g_get_monotonic_time();
+        if ((double)db > gate_db) {
+            h->auto_stop_heard_speech   = true;
+            h->auto_stop_last_speech_us = now;
+        } else if (h->auto_stop_heard_speech &&
+                   (now - h->auto_stop_last_speech_us) >= (int64_t)h->cfg.auto_stop_silence_ms * 1000LL) {
+            h->auto_stop_fired = true;
+            vox_asr_backend()->stop_recording();
+        } else if (!h->auto_stop_heard_speech &&
+                   (now - h->record_started_us) >= (int64_t)h->cfg.auto_stop_max_wait_ms * 1000LL) {
+            h->auto_stop_fired = true;
+            g_unlink(h->paths.wake_session);
+            vox_asr_backend()->cancel_recording();
         }
     }
 }
@@ -2317,6 +2319,13 @@ static void on_chat_hud_close(void *userdata) {
     if (!h) return;
     if (h->tts) rosie_tts_stop(h->tts);
     if (h->agent) rosie_linux_agent_chat_end(h->agent);
+    /* Always release the microphone if Chat closes mid-listen so recording never sticks invisibly! */
+    if (h->asr_state == VOX_ASR_RECORDING || h->mode == VOX_MODE_RECORDING) {
+        h->auto_stop_active = false;
+        h->auto_stop_fired  = true;
+        g_unlink(h->paths.wake_session);
+        vox_asr_backend()->cancel_recording();
+    }
     vox_compositor_reset_submap();
 }
 

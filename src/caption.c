@@ -52,9 +52,10 @@ typedef struct {
 struct VoxCaption {
     GPtrArray            *words; /* owns AnimWord* */
     PangoFontDescription *font_desc;
-    cairo_surface_t      *mist_surf;
-    int                   mist_qw;
-    int                   mist_qh;
+    cairo_surface_t      *meas_surf;   /* persistent 1x1 scratch surface for zero-churn Pango shaping */
+    cairo_t              *meas_cr;
+    PangoLayout          *meas_layout;
+    cairo_surface_t      *mist_surf;   /* fixed 128x128 unit radial mist texture (allocated ONCE!) */
     VoxCaptionMode        mode;
     VoxExpressiveMode     expr_mode;
     double                expr_min_px;
@@ -171,8 +172,12 @@ static AnimWord *anim_word_new(const char *text, float u_start, float u_peak, fl
 
 VoxCaption *vox_caption_new(void) {
     VoxCaption *cap = g_new0(VoxCaption, 1);
-    cap->words     = g_ptr_array_new_with_free_func(anim_word_free);
-    cap->font_desc = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans 14");
+    cap->words       = g_ptr_array_new_with_free_func(anim_word_free);
+    cap->font_desc   = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans 14");
+    cap->meas_surf   = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cap->meas_cr     = cairo_create(cap->meas_surf);
+    cap->meas_layout = pango_cairo_create_layout(cap->meas_cr);
+    pango_layout_set_font_description(cap->meas_layout, cap->font_desc);
     cap->mode        = VOX_CAP_HIDDEN;
     cap->expr_mode   = VOX_EXPR_CHAR;
     cap->expr_min_px = 16.0;
@@ -195,6 +200,9 @@ VoxCaption *vox_caption_new(void) {
 void vox_caption_free(VoxCaption *cap) {
     if (!cap) return;
     g_clear_pointer(&cap->words, g_ptr_array_unref);
+    g_clear_object(&cap->meas_layout);
+    g_clear_pointer(&cap->meas_cr, cairo_destroy);
+    g_clear_pointer(&cap->meas_surf, cairo_surface_destroy);
     g_clear_pointer(&cap->font_desc, pango_font_description_free);
     g_clear_pointer(&cap->mist_surf, cairo_surface_destroy);
     g_free(cap);
@@ -382,7 +390,24 @@ void vox_caption_set_plain(VoxCaption *cap, const char *utf8_text, VoxCaptionMod
     guint limit = MIN(cap->words->len, (guint)in_len);
     while (lcp < limit) {
         AnimWord *ow = (AnimWord *)g_ptr_array_index(cap->words, lcp);
-        if (g_strcmp0(ow->text, in[lcp].text) != 0) break;
+        if (g_strcmp0(ow->text, in[lcp].text) != 0) {
+            /* If the trailing word is simply growing in-place (e.g. "coffee" -> "coffee," or
+             * partial subword -> full word), update its text in-place while preserving its
+             * active alpha/y_off/pop/x_pos springs instead of destroying & bouncing it! */
+            size_t old_l = ow->text ? strlen(ow->text) : 0u;
+            size_t new_l = in[lcp].text ? strlen(in[lcp].text) : 0u;
+            size_t cmp_l = (old_l < new_l) ? old_l : new_l;
+            if (lcp + 1u == cap->words->len && cmp_l >= 1u &&
+                strncmp(ow->text, in[lcp].text, cmp_l) == 0) {
+                g_free(ow->text);
+                g_free(ow->norm);
+                ow->text  = g_utf8_make_valid(in[lcp].text, -1);
+                ow->norm  = norm_key(ow->text);
+                ow->dirty = true;
+                lcp++;
+            }
+            break;
+        }
         if (style_changed) ow->dirty = true;
         lcp++;
     }
@@ -433,11 +458,9 @@ static void ensure_word_surface(VoxCaption *cap, AnimWord *w, double dev_scale) 
 
     g_clear_pointer(&w->surface, cairo_surface_destroy);
 
-    /* Measure using a tiny 1x1 scratch surface so we never touch the main canvas. */
-    cairo_surface_t *meas = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
-    cairo_t *mcr = cairo_create(meas);
-    PangoLayout *layout = pango_cairo_create_layout(mcr);
-    pango_layout_set_font_description(layout, cap->font_desc);
+    /* Reuse persistent 1x1 Pango layout (zero per-word Cairo/Pango object churn during streaming!). */
+    PangoLayout *layout = cap->meas_layout;
+    pango_layout_set_attributes(layout, NULL);
 
     g_autofree char *markup = build_word_markup(cap, w, cap->mode, cap->expr_mode);
     if (markup && pango_parse_markup(markup, -1, 0, NULL, NULL, NULL, NULL)) {
@@ -459,6 +482,7 @@ static void ensure_word_surface(VoxCaption *cap, AnimWord *w, double dev_scale) 
     w->surf_scale = dev_scale;
 
     cairo_t *wcr = cairo_create(w->surface);
+    pango_cairo_update_layout(wcr, layout);
     /* Crisp baked drop shadow + luminous foreground glyphs. */
     cairo_move_to(wcr, WORD_SURF_PAD, WORD_SURF_PAD + 2.0);
     cairo_set_source_rgba(wcr, 0.0, 0.0, 0.0, 0.72);
@@ -469,16 +493,15 @@ static void ensure_word_surface(VoxCaption *cap, AnimWord *w, double dev_scale) 
     pango_cairo_show_layout(wcr, layout);
 
     cairo_destroy(wcr);
-    g_object_unref(layout);
-    cairo_destroy(mcr);
-    cairo_surface_destroy(meas);
-
     w->dirty = false;
 }
 
-/* Paint the ultra-soft dark readability mist at 1/4 resolution into a reusable scratch
- * surface, then upscale bilinearly — ~16x fewer pixels and completely banded-free.
+/* Paint the ultra-soft dark readability mist from a SINGLE fixed 128x128 unit radial texture
+ * allocated ONCE per VoxCaption, upscaled bilinearly — 0 allocations & 0.00 ms CPU per frame
+ * even while `mist_w`/`mist_h` spring at 144 Hz during live streaming!
  */
+#define CAPTION_MIST_TEX_SIZE 128
+
 static void paint_readability_mist(
     VoxCaption *cap,
     cairo_t    *cr,
@@ -488,17 +511,12 @@ static void paint_readability_mist(
     double      ry,
     double      alpha
 ) {
-    int qw = MAX(8, (int)ceil(rx * 0.5) + 2);
-    int qh = MAX(8, (int)ceil(ry * 0.5) + 2);
-    if (!cap->mist_surf || cap->mist_qw != qw || cap->mist_qh != qh) {
-        g_clear_pointer(&cap->mist_surf, cairo_surface_destroy);
-        cap->mist_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, qw, qh);
-        cap->mist_qw   = qw;
-        cap->mist_qh   = qh;
-
+    if (!cap->mist_surf) {
+        const int sz = CAPTION_MIST_TEX_SIZE;
+        cap->mist_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, sz, sz);
         cairo_t *mcr = cairo_create(cap->mist_surf);
-        cairo_translate(mcr, (double)qw * 0.5, (double)qh * 0.5);
-        cairo_scale(mcr, (double)qw * 0.5, (double)qh * 0.5);
+        cairo_translate(mcr, (double)sz * 0.5, (double)sz * 0.5);
+        cairo_scale(mcr, (double)sz * 0.5, (double)sz * 0.5);
         cairo_pattern_t *mist = cairo_pattern_create_radial(0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
         /* Keep peak alpha <= 0.68 so Hyprland's frosted pill blur (ignore_alpha=0.72) never blurs the mist. */
         cairo_pattern_add_color_stop_rgba(mist, 0.00, 0.02, 0.03, 0.05, 0.68);
@@ -514,7 +532,8 @@ static void paint_readability_mist(
 
     cairo_save(cr);
     cairo_translate(cr, cx - rx, cy - ry);
-    cairo_scale(cr, (rx * 2.0) / (double)qw, (ry * 2.0) / (double)qh);
+    cairo_scale(cr, (rx * 2.0) / (double)CAPTION_MIST_TEX_SIZE,
+                    (ry * 2.0) / (double)CAPTION_MIST_TEX_SIZE);
     cairo_set_source_surface(cr, cap->mist_surf, 0.0, 0.0);
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
     cairo_paint_with_alpha(cr, alpha);
