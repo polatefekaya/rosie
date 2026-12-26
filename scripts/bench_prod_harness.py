@@ -94,18 +94,19 @@ def point_in_polygon(px: float, py: float, flat_coords) -> bool:
     return inside
 
 
-def load_osworld_g_full(limit: int = 0, use_raw: bool = False):
+def load_osworld_g_full(limit: int = 0, use_raw: bool = False, include_refusals: bool = False):
     fname = "OSWorld-G.json" if use_raw else "OSWorld-G_refined.json"
     jpath = fetch_cached(
         f"https://raw.githubusercontent.com/xlang-ai/OSWorld-G/main/benchmark/{fname}",
         os.path.join(CACHE_DIR, "osworld_g", fname),
     )
     rows = json.load(open(jpath, "r", encoding="utf-8"))
-    # All 510 positive OSWorld-G items: 470 bbox + 40 polygon (exact official evaluator rules!)
+    # All 510 positive OSWorld-G items (470 bbox + 40 polygon), plus optional 54 refusal items (= 564 total)
     valid = [
         r for r in rows
         if (r.get("box_type") == "bbox" and len(r.get("box_coordinates", [])) == 4)
         or (r.get("box_type") == "polygon" and len(r.get("box_coordinates", [])) >= 6)
+        or (include_refusals and r.get("box_type") == "refusal")
     ]
     if limit > 0:
         valid = valid[:limit]
@@ -123,7 +124,17 @@ def load_osworld_g_full(limit: int = 0, use_raw: bool = False):
         if not os.path.exists(ip):
             continue
         cat = (r.get("GUI_types") or ["other"])[0]
-        if r.get("box_type") == "polygon":
+        if r.get("box_type") == "refusal":
+            tasks.append({
+                "id": str(r["id"]),
+                "group": "Refusal",
+                "image_path": ip,
+                "instruction": r["instruction"],
+                "gt_box": (0.0, 0.0, 0.0, 0.0),
+                "gt_polygon": None,
+                "is_refusal": True,
+            })
+        elif r.get("box_type") == "polygon":
             coords = [float(c) for c in r["box_coordinates"]]
             xs, ys = coords[0::2], coords[1::2]
             tasks.append({
@@ -133,6 +144,7 @@ def load_osworld_g_full(limit: int = 0, use_raw: bool = False):
                 "instruction": r["instruction"],
                 "gt_box": (min(xs), min(ys), max(xs), max(ys)),
                 "gt_polygon": coords,
+                "is_refusal": False,
             })
         else:
             bx, by, bw, bh = r["box_coordinates"]
@@ -143,8 +155,10 @@ def load_osworld_g_full(limit: int = 0, use_raw: bool = False):
                 "instruction": r["instruction"],
                 "gt_box": (float(bx), float(by), float(bx + bw), float(by + bh)),
                 "gt_polygon": None,
+                "is_refusal": False,
             })
-    return tasks, f"{fname} FULL (bbox+polygon)"
+    lbl = "FULL (bbox+polygon+refusal)" if include_refusals else "FULL (bbox+polygon)"
+    return tasks, f"{fname} {lbl}"
 
 
 def load_screenspot_v2_full(limit: int = 0):
@@ -314,12 +328,17 @@ def eval_full_suite(suite_key: str, title: str, tasks, worker: ProductionGroundW
         x1, y1, x2, y2 = t["gt_box"]
         poly = t.get("gt_polygon")
         px, py = res.get("x", -1), res.get("y", -1)
-        geom_hit = point_in_polygon(px, py, poly) if poly else ((x1 <= px <= x2) and (y1 <= py <= y2))
-        hit = bool(res.get("ok")) and (not bool(res.get("absent"))) and geom_hit
+        if t.get("is_refusal"):
+            hit = bool(res.get("absent")) or (not bool(res.get("ok")))
+        else:
+            geom_hit = point_in_polygon(px, py, poly) if poly else ((x1 <= px <= x2) and (y1 <= py <= y2))
+            hit = bool(res.get("ok")) and (not bool(res.get("absent"))) and geom_hit
         row = {
             "id": t["id"],
             "group": t["group"],
             "hit": hit,
+            "is_refusal": bool(t.get("is_refusal")),
+            "absent": bool(res.get("absent")),
             "pred": [px, py],
             "gt_box": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
             "mode": res.get("mode", "fail"),
@@ -381,6 +400,7 @@ def main():
     ap.add_argument("--model", default="auto", help="Model spec passed directly to production rosie_vision_specialist_select()")
     ap.add_argument("--limit", type=int, default=0, help="0 = FULL official dataset (no truncation)")
     ap.add_argument("--osworld-raw", action="store_true", help="Use unrefined OSWorld-G.json (564) instead of refined (510)")
+    ap.add_argument("--include-refusals", action="store_true", help="Include the 54 OSWorld-G refusal/negative tasks (564 total)")
     ap.add_argument("--bin", default="./build/rosie-cu-ground-prod")
     ap.add_argument("--tag", default="", help="Optional run tag appended to trace filename to preserve old traces")
     ap.add_argument("--only-failed", default="", help="Previous JSONL trace path: run ONLY its failed cases!")
@@ -393,7 +413,7 @@ def main():
     loaded = []
     for s in suites:
         if s == "osworld_g":
-            tasks, title = load_osworld_g_full(args.limit, args.osworld_raw)
+            tasks, title = load_osworld_g_full(args.limit, args.osworld_raw, args.include_refusals)
             loaded.append((s, title, tasks))
         elif s == "screenspot_v2":
             tasks, title = load_screenspot_v2_full(args.limit)

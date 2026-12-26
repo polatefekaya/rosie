@@ -264,8 +264,11 @@ int main(int argc, char **argv) {
         }
 
         if (!ok && use_spec && vs) {
-            ok = rosie_vision_specialist_ground(vs, rgb, W, H, instruction,
-                                                &gx, &gy, gmode, sizeof(gmode));
+            RosieGroundResult sres;
+            memset(&sres, 0, sizeof(sres));
+            ok = rosie_vision_specialist_ground_ex(vs, rgb, W, H, instruction,
+                                                   &gx, &gy, gmode, sizeof(gmode), &sres);
+            if (!ok) absent = sres.target_absent;
         }
 
         double ms = (double)(rosie_time_monotonic_us() - t0) / 1000.0;
