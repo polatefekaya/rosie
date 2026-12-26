@@ -15,6 +15,30 @@ const api = typeof browser !== "undefined" ? browser : chrome;
 let nativePort = null;
 let ws = null;
 let reconnectTimer = null;
+let bridgeHost = "";
+
+async function detectBridgeHost() {
+  if (bridgeHost) return bridgeHost;
+  try {
+    if (api.runtime && typeof api.runtime.getBrowserInfo === "function") {
+      const info = await api.runtime.getBrowserInfo();
+      if (info && info.name) {
+        bridgeHost = String(info.name).trim().toLowerCase();
+        return bridgeHost;
+      }
+    }
+  } catch (_) {}
+  try {
+    const ua = String((typeof navigator !== "undefined" && navigator.userAgent) || "").toLowerCase();
+    if (ua.includes("firefox") || ua.includes("gecko/")) bridgeHost = "firefox";
+    else if (ua.includes("edg/")) bridgeHost = "edge";
+    else if (ua.includes("opr/") || ua.includes("opera")) bridgeHost = "opera";
+    else if (ua.includes("vivaldi")) bridgeHost = "vivaldi";
+    else if (ua.includes("brave")) bridgeHost = "brave";
+    else if (ua.includes("chrome") || ua.includes("chromium")) bridgeHost = "chromium";
+  } catch (_) {}
+  return bridgeHost;
+}
 
 function sendJson(obj) {
   if (nativePort) {
@@ -70,14 +94,30 @@ async function findMatchingTab(queryStr) {
     if (byId) return byId;
   }
   const ql = q.toLowerCase();
+  const qSingleWord = !/\s/.test(ql);
   /* Prefer non-active matching tab when switching, then any matching tab */
   let best = null;
   let bestScore = -1;
   for (const t of raw) {
     const tl = String(t.title || "").toLowerCase();
     const ul = String(t.url || "").toLowerCase();
+    let host = "";
+    let hostFirst = "";
+    try {
+      const parsed = new URL(String(t.url || ""));
+      host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+      hostFirst = host.split(".")[0] || "";
+    } catch (_) {}
+
+    /* Universal subdomain-app guard: when user asks for a single-word root brand/domain
+     * (e.g. "google") do NOT jump to a distinct subdomain web app (e.g. "gemini.google.com",
+     * "docs.google.com", "mail.google.com") whose primary subdomain differs from the query! */
+    const isDistinctSubdomainApp =
+      qSingleWord && hostFirst && hostFirst !== ql && host.includes("." + ql + ".");
+
     let sc = 0;
-    if (tl === ql || ul === ql) sc = 100;
+    if (tl === ql || ul === ql || (host && (host === ql || hostFirst === ql))) sc = 100;
+    else if (isDistinctSubdomainApp) sc = 0;
     else if (tl.length >= 6 && ql.includes(tl)) sc = 85;
     else if (tl.includes(ql) || ul.includes(ql)) sc = 70;
     else {
@@ -195,8 +235,10 @@ async function handleRpc(req) {
     const res = await sendToTab(tab.id, req);
     if (op === "observe") {
       const tabs = await listWindowTabs(tab);
+      const host = await detectBridgeHost();
       if (res && typeof res === "object" && res.ok) {
         res.id = id;
+        res.host = host;
         res.tabs = tabs;
         if (!res.url && tab.url) res.url = tab.url;
         if (!res.title && tab.title) res.title = tab.title;
@@ -206,6 +248,7 @@ async function handleRpc(req) {
         sendJson({
           id,
           ok: true,
+          host,
           restricted: true,
           url: tab.url || "",
           title: tab.title || "",
@@ -245,8 +288,9 @@ function connectWebSocket() {
     const sock = new WebSocket(BRIDGE_URL);
     ws = sock;
 
-    sock.addEventListener("open", () => {
-      sendJson({ event: "hello", client: "rosie-mv3-bridge" });
+    sock.addEventListener("open", async () => {
+      const host = await detectBridgeHost();
+      sendJson({ event: "hello", client: "rosie-mv3-bridge", host });
     });
 
     sock.addEventListener("message", (ev) => {
@@ -282,6 +326,9 @@ function connect() {
     try {
       const port = api.runtime.connectNative(NATIVE_HOST);
       nativePort = port;
+      detectBridgeHost().then((host) => {
+        if (nativePort === port) sendJson({ event: "hello", client: "rosie-mv3-bridge", host });
+      });
       port.onMessage.addListener((msg) => {
         if (msg && typeof msg === "object") handleRpc(msg);
       });

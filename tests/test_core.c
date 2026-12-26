@@ -8470,6 +8470,86 @@ static bool test_core_m36_same_url_2strike_redirect_recovery(void) {
     return true;
 }
 
+static bool test_core_m37_bridge_window_identity_orphan_steer_and_focus_yield(void) {
+    /* 1) Universal Bridge-to-Focused-Window identity guard blocks cross-browser scene poisoning! */
+    ASSERT_TRUE(!rosie_cu_bridge_matches_window(
+        "helium", "Google - Helium",
+        "firefox", "Debugging - Runtime / this-firefox", "about:debugging#/runtime/this-firefox"));
+    ASSERT_TRUE(rosie_cu_bridge_matches_window(
+        "firefox", "Debugging - Runtime / this-firefox — Mozilla Firefox",
+        "firefox", "Debugging - Runtime / this-firefox", "about:debugging#/runtime/this-firefox"));
+    ASSERT_TRUE(rosie_cu_bridge_matches_window(
+        "org.mozilla.firefox", "New Tab — Mozilla Firefox",
+        "firefox", "New Tab", "about:newtab"));
+    /* Legacy/custom client without `host`: correlates by title, rejects unrelated apps */
+    ASSERT_TRUE(rosie_cu_bridge_matches_window(
+        "chromium", "GitHub - Google Chrome",
+        "", "GitHub", "https://github.com/"));
+    ASSERT_TRUE(!rosie_cu_bridge_matches_window(
+        "code", "main.c - Visual Studio Code",
+        "", "YouTube Music", "https://music.youtube.com/"));
+    /* Headless / empty OS window metadata remains accepted */
+    ASSERT_TRUE(rosie_cu_bridge_matches_window(
+        "", "", "firefox", "Example", "https://example.com"));
+
+    /* End-to-end JSON observe guard: refuses to overwrite Helium's scene with Firefox's DOM! */
+    RosieSceneGraph sc = {0};
+    rosie_strlcpy(sc.app_id, "helium", sizeof(sc.app_id));
+    rosie_strlcpy(sc.title, "Google - Helium", sizeof(sc.title));
+    const char *ff_json =
+        "{\"id\":1,\"ok\":true,\"host\":\"firefox\",\"restricted\":true,"
+        "\"url\":\"about:debugging#/runtime/this-firefox\","
+        "\"title\":\"Debugging - Runtime / this-firefox\","
+        "\"tabs\":[{\"index\":1,\"active\":true,\"title\":\"Gemini\",\"url\":\"https://gemini.google.com\"}],"
+        "\"elements\":[{\"id\":1,\"role\":\"link\",\"label\":\"Reload\",\"x\":10,\"y\":10,\"w\":60,\"h\":24}]}";
+    ASSERT_TRUE(!rosie_cu_bridge_parse_observe_json(ff_json, &sc));
+    ASSERT_STR_EQ(sc.url, "");
+    ASSERT_STR_EQ(sc.title, "Google - Helium");
+    ASSERT_EQ_INT((int)sc.n_tabs, 0);
+    ASSERT_EQ_INT((int)sc.n_nodes, 0);
+
+    /* Same JSON accepted cleanly when Firefox actually IS the focused window */
+    memset(&sc, 0, sizeof(sc));
+    rosie_strlcpy(sc.app_id, "firefox", sizeof(sc.app_id));
+    rosie_strlcpy(sc.title, "Debugging - Runtime / this-firefox — Mozilla Firefox", sizeof(sc.title));
+    ASSERT_TRUE(rosie_cu_bridge_parse_observe_json(ff_json, &sc));
+    ASSERT_STR_EQ(sc.url, "about:debugging#/runtime/this-firefox");
+    ASSERT_EQ_INT((int)sc.n_tabs, 1);
+
+    /* 2) Chat ALLOWED_INTENTS never unlocks `control` for dormant `saved_queue_paused` */
+    RosieChatSession cs;
+    rosie_chat_start(&cs, "en");
+    char pbuf[4096];
+    rosie_chat_build_prompt_ctx(&cs, "switch to workspace 2", "saved_queue_paused: 1/2",
+                                NULL, NULL, NULL, pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, tool, memory, end") != NULL);
+    rosie_chat_build_prompt_ctx(&cs, "pause it", "running: step 2",
+                                NULL, NULL, NULL, pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, tool, memory, control, end") != NULL);
+
+    /* 3) Orphan steer promotion guard: promotes real commands, rejects pure control verbs */
+    ASSERT_TRUE(rosie_chat_should_promote_orphan_steer("switch to workspace 2"));
+    ASSERT_TRUE(!rosie_chat_should_promote_orphan_steer("pause"));
+    ASSERT_TRUE(!rosie_chat_should_promote_orphan_steer("stop"));
+    ASSERT_TRUE(!rosie_chat_should_promote_orphan_steer("resume_queue"));
+    ASSERT_TRUE(!rosie_chat_should_promote_orphan_steer("ok"));
+
+    /* 4) Focus-jump yield suppression absorbs WM cursor warps yet still yields to real user motion */
+    RosieYieldGuard yg;
+    rosie_yield_init(&yg, 48);
+    int64_t t0 = 1000000LL;
+    rosie_yield_arm(&yg, 100, 100, t0);
+    rosie_yield_note_focus_jump(&yg, t0 + 100000LL, 800u);
+    /* Compositor warps cursor +600px at +350ms -> absorbed cleanly, baseline updated to (700, 500) */
+    ASSERT_TRUE(!rosie_yield_check_pointer(&yg, 700, 500, t0 + 450000LL));
+    ASSERT_TRUE(!rosie_yield_is_triggered(&yg));
+    /* After suppression window expires (+1000ms), small jitter stays calm; real 120px move yields! */
+    ASSERT_TRUE(!rosie_yield_check_pointer(&yg, 710, 505, t0 + 1100000LL));
+    ASSERT_TRUE(rosie_yield_check_pointer(&yg, 830, 505, t0 + 1200000LL));
+    ASSERT_TRUE(rosie_yield_is_triggered(&yg));
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -8525,6 +8605,7 @@ int main(void) {
     run_case("m34: Tagged-Union Chat, Thinking, 1-Strike Ban & Cancel",  test_core_m34_tagged_union_chat_thinking_strike_and_cancel);
     run_case("m35: Calm Activity Summarizer & 4-Line Caption Wrapper",   test_core_m35_calm_activity_and_balanced_caption_wrap);
     run_case("m36: Same-URL 2-Strike Redirect Recovery & Read Guard",    test_core_m36_same_url_2strike_redirect_recovery);
+    run_case("m37: Bridge Window Identity, Orphan Steer & Focus Yield", test_core_m37_bridge_window_identity_orphan_steer_and_focus_yield);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

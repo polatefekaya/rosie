@@ -286,8 +286,7 @@ void rosie_chat_build_prompt_ctx(
                               (strncmp(active_task_status, "running", 7) == 0 ||
                                strncmp(active_task_status, "paused", 6) == 0 ||
                                strncmp(active_task_status, "asking", 6) == 0 ||
-                               strncmp(active_task_status, "confirming", 10) == 0 ||
-                               strncmp(active_task_status, "saved_queue_paused", 18) == 0));
+                               strncmp(active_task_status, "confirming", 10) == 0));
         if (has_live_task) {
             rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, tool, memory, control, end\n");
         } else {
@@ -600,6 +599,23 @@ bool rosie_chat_user_allows_queue_op(const char *utterance, const char *queue_op
 
     free(low);
     return ok;
+}
+
+bool rosie_chat_should_promote_orphan_steer(const char *steer) {
+    if (!steer) return false;
+    char tmp[256];
+    rosie_strlcpy(tmp, steer, sizeof(tmp));
+    rosie_str_trim_inplace(tmp);
+    if (strlen(tmp) < 4u) return false;
+
+    static const char *const k_ctrl_only[] = {
+        "pause", "resume", "continue", "stop", "cancel", "abort",
+        "skip", "retry", "approve", "yes", "no", "ok", "okay", "resume_queue"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_ctrl_only); i++) {
+        if (rosie_str_ieq(tmp, k_ctrl_only[i])) return false;
+    }
+    return true;
 }
 
 bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {

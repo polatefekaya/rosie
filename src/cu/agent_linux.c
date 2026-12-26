@@ -108,6 +108,7 @@ struct RosieLinuxAgent {
 
     /* Milestone 17+20: Universal Multi-Bridge Registry (Browser/IDE WS + PTY + MCP + Actionable A11y) */
     RosieCuBridge              *bridge;
+    bool                        bridge_matches_active;
     RosieBridgeRegistry         bridges;
     RosiePtyManager             pty_mgr;
     RosieMcpHub                 mcp_hub;
@@ -256,8 +257,15 @@ static bool hypr_dispatch_lua_or_legacy(const char *lua_expr, const char *legacy
     return false;
 }
 
+static void lx_yield_note_focus_jump(RosieLinuxAgent *la, uint32_t suppress_ms) {
+    if (!la) return;
+    pthread_mutex_lock(&la->presence_mu);
+    rosie_yield_note_focus_jump(&la->yield_guard, rosie_time_monotonic_us(), suppress_ms);
+    pthread_mutex_unlock(&la->presence_mu);
+}
+
 static bool lx_switch_workspace(void *ctx, const char *spec) {
-    (void)ctx;
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!spec || !*spec) return false;
 
     int ws_num = 0;
@@ -298,11 +306,12 @@ static bool lx_switch_workspace(void *ctx, const char *spec) {
         return false;
     }
 
+    lx_yield_note_focus_jump(la, 800u);
     return hypr_dispatch_lua_or_legacy(lua_expr, "workspace", leg_arg);
 }
 
 static bool lx_focus_window(void *ctx, const char *query) {
-    (void)ctx;
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!query || !*query) return false;
     ensure_hyprland_sig_env();
 
@@ -361,17 +370,19 @@ static bool lx_focus_window(void *ctx, const char *query) {
     char target[80];
     snprintf(lua_expr, sizeof(lua_expr), "hl.dsp.focus({ window = \"address:%s\" })", best_addr);
     snprintf(target, sizeof(target), "address:%s", best_addr);
+    lx_yield_note_focus_jump(la, 800u);
     return hypr_dispatch_lua_or_legacy(lua_expr, "focuswindow", target);
 }
 
 static bool lx_open_app(void *ctx, const char *app_cmd) {
-    (void)ctx;
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!app_cmd || !*app_cmd) return false;
     gchar **argv = NULL;
     if (!g_shell_parse_argv(app_cmd, NULL, &argv, NULL) || !argv || !argv[0]) {
         g_strfreev(argv);
         return false;
     }
+    lx_yield_note_focus_jump(la, 1600u);
     GError *err = NULL;
     gboolean ok = g_spawn_async(NULL, argv, NULL,
                                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
@@ -382,11 +393,12 @@ static bool lx_open_app(void *ctx, const char *app_cmd) {
 }
 
 static bool lx_open_url(void *ctx, const char *url) {
-    (void)ctx;
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!url || !*url) return false;
     if (!rosie_str_starts_with(url, "http://") && !rosie_str_starts_with(url, "https://")) {
         return false;
     }
+    lx_yield_note_focus_jump(la, 1800u);
 
     /* Prefer opening a new tab inside the ALREADY-ACTIVE browser (e.g. Firefox on workspace 2)
      * instead of spawning a completely different default browser via xdg-open! */
@@ -528,11 +540,14 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
         (void)a11y->snapshot_focused(scene_out, 48u);
     }
 
-    /* 2b) Milestone 17: Universal Semantic UI Bridge (DOM/Electron/Editor) when connected! */
+    /* 2b) Milestone 17+37: Universal Semantic UI Bridge (DOM/Electron/Editor) when connected
+     * AND identity-matched to the currently focused OS window (prevents cross-browser poisoning)! */
+    la->bridge_matches_active = false;
     if (la->bridge && !rosie_cu_app_is_terminal(scene_out->app_id)) {
         if (rosie_cu_bridge_connected(la->bridge)) {
             uint32_t before_n = scene_out->n_nodes;
             bool brok = rosie_cu_bridge_observe(la->bridge, scene_out, 700);
+            la->bridge_matches_active = brok;
             fprintf(stderr, "rosie-agent: bridge observe (%s) -> ok=%d elems=+%u url=%.80s\n",
                     scene_out->app_id[0] ? scene_out->app_id : "?", brok ? 1 : 0,
                     scene_out->n_nodes > before_n ? (scene_out->n_nodes - before_n) : 0u,
@@ -1076,7 +1091,8 @@ static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_p
 
 static bool lx_bridge_available(void *ctx) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    return la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
+    return la && la->bridge && la->bridge_matches_active &&
+           rosie_cu_bridge_connected(la->bridge) &&
            !rosie_cu_app_is_terminal(la->last_scene.app_id);
 }
 
@@ -1110,7 +1126,11 @@ static bool app_is_browser_window(const char *app_id) {
 }
 
 static void lx_focus_connected_browser_if_needed(RosieLinuxAgent *la) {
-    if (!la || app_is_browser_window(la->last_scene.app_id)) return;
+    if (!la || (la->bridge_matches_active && app_is_browser_window(la->last_scene.app_id))) return;
+    char bhost[64] = "";
+    if (la->bridge && rosie_cu_bridge_active_host(la->bridge, bhost, sizeof(bhost)) && bhost[0]) {
+        if (lx_focus_window(la, bhost)) return;
+    }
     static const char *const k_browsers[] = {
         "firefox", "zen", "chromium", "google-chrome", "brave", "vivaldi",
         "librewolf", "microsoft-edge", "opera", "floorp", "waterfox"
@@ -1122,9 +1142,13 @@ static void lx_focus_connected_browser_if_needed(RosieLinuxAgent *la) {
 
 static bool lx_bridge_navigate(void *ctx, const char *url) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    bool ok = la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
+    bool ok = la && la->bridge && la->bridge_matches_active &&
+              rosie_cu_bridge_connected(la->bridge) &&
               rosie_cu_bridge_navigate(la->bridge, url, 1200);
-    if (ok) lx_focus_connected_browser_if_needed(la);
+    if (ok) {
+        lx_yield_note_focus_jump(la, 700u);
+        lx_focus_connected_browser_if_needed(la);
+    }
     return ok;
 }
 
@@ -1132,7 +1156,10 @@ static bool lx_bridge_switch_tab(void *ctx, const char *query) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     bool ok = la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
               rosie_cu_bridge_switch_tab(la->bridge, query, 1200);
-    if (ok) lx_focus_connected_browser_if_needed(la);
+    if (ok) {
+        lx_yield_note_focus_jump(la, 900u);
+        lx_focus_connected_browser_if_needed(la);
+    }
     return ok;
 }
 
@@ -1140,7 +1167,10 @@ static bool lx_bridge_new_tab(void *ctx, const char *url) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     bool ok = la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
               rosie_cu_bridge_new_tab(la->bridge, url, 1200);
-    if (ok) lx_focus_connected_browser_if_needed(la);
+    if (ok) {
+        lx_yield_note_focus_jump(la, 900u);
+        lx_focus_connected_browser_if_needed(la);
+    }
     return ok;
 }
 
@@ -2940,6 +2970,10 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
             qop_handled = true;
         } else if (reply_out->task[0]) {
             (void)rosie_linux_agent_start(la, reply_out->task);
+        } else if (reply_out->steer[0] && rosie_chat_should_promote_orphan_steer(reply_out->steer)) {
+            fprintf(stderr, "rosie-chat: promoting orphan steer to new task: %.80s\n", reply_out->steer);
+            fflush(stderr);
+            (void)rosie_linux_agent_start(la, reply_out->steer);
         }
     }
 

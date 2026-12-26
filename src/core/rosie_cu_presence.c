@@ -71,25 +71,29 @@ void rosie_yield_init(RosieYieldGuard *y, int32_t threshold_px) {
 
 void rosie_yield_arm(RosieYieldGuard *y, int32_t cur_x, int32_t cur_y, int64_t now_us) {
     if (!y) return;
-    y->armed         = true;
-    y->yielded       = false;
-    y->has_baseline  = (cur_x >= 0 && cur_y >= 0);
-    y->base_x        = cur_x;
-    y->base_y        = cur_y;
-    y->last_synth_us = now_us;
+    y->armed             = true;
+    y->yielded           = false;
+    y->has_baseline      = (cur_x >= 0 && cur_y >= 0);
+    y->base_x            = cur_x;
+    y->base_y            = cur_y;
+    y->last_synth_us     = now_us;
+    y->suppress_until_us = now_us + ROSIE_YIELD_SYNTH_ECHO_US;
 }
 
 void rosie_yield_disarm(RosieYieldGuard *y) {
     if (!y) return;
-    y->armed   = false;
-    y->yielded = false;
+    y->armed             = false;
+    y->yielded           = false;
+    y->suppress_until_us = 0;
 }
 
 void rosie_yield_note_synthetic(RosieYieldGuard *y, int32_t x, int32_t y_pos, int64_t now_us) {
     if (!y) return;
     y->last_synth_us = now_us;
-    y->synth_x       = x;
-    y->synth_y       = y_pos;
+    int64_t until    = now_us + ROSIE_YIELD_SYNTH_ECHO_US;
+    if (until > y->suppress_until_us) y->suppress_until_us = until;
+    y->synth_x = x;
+    y->synth_y = y_pos;
     if (x >= 0 && y_pos >= 0) {
         y->base_x       = x;
         y->base_y       = y_pos;
@@ -97,12 +101,24 @@ void rosie_yield_note_synthetic(RosieYieldGuard *y, int32_t x, int32_t y_pos, in
     }
 }
 
+void rosie_yield_note_focus_jump(RosieYieldGuard *y, int64_t now_us, uint32_t suppress_ms) {
+    if (!y || !y->armed) return;
+    if (suppress_ms < 100u) suppress_ms = 100u;
+    if (suppress_ms > 5000u) suppress_ms = 5000u;
+    int64_t until = now_us + (int64_t)suppress_ms * 1000LL;
+    if (until > y->suppress_until_us) y->suppress_until_us = until;
+    y->last_synth_us = now_us;
+    y->has_baseline  = false;
+    y->yielded       = false;
+}
+
 bool rosie_yield_check_pointer(RosieYieldGuard *y, int32_t px, int32_t py, int64_t now_us) {
     if (!y || !y->armed || px < 0 || py < 0) return false;
     if (y->yielded) return true;
 
-    /* Suppress synthetic-echo motion right after Rosie's own virtual click/move */
-    if (now_us >= y->last_synth_us && (now_us - y->last_synth_us) < ROSIE_YIELD_SYNTH_ECHO_US) {
+    /* Suppress synthetic-echo & compositor focus-warp motion right after Rosie's own actions */
+    if (now_us < y->suppress_until_us ||
+        (now_us >= y->last_synth_us && (now_us - y->last_synth_us) < ROSIE_YIELD_SYNTH_ECHO_US)) {
         y->base_x       = px;
         y->base_y       = py;
         y->has_baseline = true;

@@ -170,6 +170,11 @@ bool rosie_chat_detect_micro_tool(const char *utterance, char *tool_out, size_t 
  * expresses intent matching `queue_op` (and for live ops, when a task is active or paused). */
 bool rosie_chat_user_allows_queue_op(const char *utterance, const char *queue_op, bool task_active_or_paused);
 
+/* Returns true when an orphan `steer` payload (emitted while no background agent is running)
+ * represents a concrete action command (e.g. "switch to workspace 2") that should be promoted
+ * to a new agent task instead of silently dropped, and false for pure control verbs ("pause"). */
+bool rosie_chat_should_promote_orphan_steer(const char *steer);
+
 /* Distill raw atomic agent substeps ("Switching tab to...", "Contract...", "Read page (1023 chars)")
  * into a calm, human-friendly high-level activity label for the Chat/Agent HUDs (zero internal jargon). */
 void rosie_chat_summarize_activity(const char *raw_status, bool task_running, char *out, size_t cap);

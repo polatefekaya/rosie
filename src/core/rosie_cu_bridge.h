@@ -49,6 +49,20 @@ uint16_t rosie_cu_bridge_port(const RosieCuBridge *b);
 bool     rosie_cu_bridge_connected(const RosieCuBridge *b);
 uint32_t rosie_cu_bridge_client_count(const RosieCuBridge *b);
 
+/* Query the host application token reported by the active bridge client (e.g. "firefox",
+ * "chromium", "vscode"). Returns false if none is connected or no host was advertised. */
+bool rosie_cu_bridge_active_host(const RosieCuBridge *b, char *out, size_t out_cap);
+
+/* Universal window-identity correlation guard: returns true if a bridge `observe` payload
+ * (`bridge_host`, `bridge_title`, `bridge_url`) matches the currently focused OS window
+ * (`win_app_id`, `win_title`). Prevents cross-app scene poisoning when another browser or app
+ * is focused. Returns true when OS window metadata is empty (e.g. headless/unit tests). */
+bool rosie_cu_bridge_matches_window(const char *win_app_id,
+                                    const char *win_title,
+                                    const char *bridge_host,
+                                    const char *bridge_title,
+                                    const char *bridge_url);
+
 /* Verb 1 (`observe`): Fetch live DOM/UI interactive elements, URL, title, and `active_editable`,
  * upserting them directly into `scene_io` with `ROSIE_SRC_BRIDGE` and stable `bridge_elem_id`s.
  */

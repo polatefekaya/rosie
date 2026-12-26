@@ -294,6 +294,112 @@ static RosieUiRole map_bridge_role(const char *r) {
     return ROSIE_ROLE_UNKNOWN;
 }
 
+static void ascii_lower_copy(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    size_t i = 0u;
+    if (src) {
+        while (src[i] && i + 1u < cap) {
+            unsigned char c = (unsigned char)src[i];
+            out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+            i++;
+        }
+    }
+    out[i] = '\0';
+}
+
+static bool is_title_stopword(const char *tok, size_t len) {
+    if (len < 3u) return true;
+    static const char *const k_stop[] = {
+        "the", "and", "for", "with", "from", "new", "tab", "page", "home", "http", "https", "www", "com", "org", "net"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_stop); i++) {
+        if (strlen(k_stop[i]) == len && memcmp(tok, k_stop[i], len) == 0) return true;
+    }
+    return false;
+}
+
+static bool has_meaningful_token_overlap(const char *a, const char *b) {
+    if (!a || !*a || !b || !*b) return false;
+    const char *p = a;
+    while (*p) {
+        while (*p && !isalnum((unsigned char)*p)) p++;
+        const char *start = p;
+        while (*p && isalnum((unsigned char)*p)) p++;
+        size_t len = (size_t)(p - start);
+        if (len >= 3u && len < 64u && !is_title_stopword(start, len)) {
+            char tok[64];
+            memcpy(tok, start, len);
+            tok[len] = '\0';
+            if (strstr(b, tok) != NULL) return true;
+        }
+    }
+    return false;
+}
+
+static void extract_url_primary_label(const char *url, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!url || !*url) return;
+    const char *p = strstr(url, "://");
+    p = p ? (p + 3) : url;
+    if (strncmp(p, "www.", 4) == 0) p += 4;
+    size_t n = 0u;
+    while (p[n] && p[n] != '/' && p[n] != '?' && p[n] != '#' && p[n] != ':' && p[n] != '.' && n + 1u < cap) {
+        unsigned char c = (unsigned char)p[n];
+        out[n] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+        n++;
+    }
+    out[n] = '\0';
+}
+
+bool rosie_cu_bridge_matches_window(const char *win_app_id,
+                                    const char *win_title,
+                                    const char *bridge_host,
+                                    const char *bridge_title,
+                                    const char *bridge_url) {
+    bool has_win = (win_app_id && *win_app_id) || (win_title && *win_title);
+    if (!has_win) return true; /* Headless or unit-test scene with no OS window metadata */
+
+    char app[128], wtitle[256], bhost[64], btitle[256], url_lbl[64];
+    ascii_lower_copy(win_app_id, app, sizeof(app));
+    ascii_lower_copy(win_title, wtitle, sizeof(wtitle));
+    ascii_lower_copy(bridge_host, bhost, sizeof(bhost));
+    ascii_lower_copy(bridge_title, btitle, sizeof(btitle));
+    extract_url_primary_label(bridge_url, url_lbl, sizeof(url_lbl));
+
+    /* 1) Host-family identity correlation (e.g. "firefox" in "org.mozilla.firefox" / "Mozilla Firefox") */
+    bool host_match = false;
+    if (bhost[0]) {
+        if ((app[0] && (strstr(app, bhost) != NULL || (strlen(app) >= 3u && strstr(bhost, app) != NULL))) ||
+            (wtitle[0] && strstr(wtitle, bhost) != NULL)) {
+            host_match = true;
+        }
+    }
+    if (host_match) return true;
+
+    /* 2) Universal OS window-title <-> bridge document-title / primary-host correlation */
+    bool title_match = false;
+    if (wtitle[0] && btitle[0]) {
+        if ((strlen(btitle) >= 3u && strstr(wtitle, btitle) != NULL) ||
+            (strlen(wtitle) >= 3u && strstr(btitle, wtitle) != NULL) ||
+            has_meaningful_token_overlap(btitle, wtitle)) {
+            title_match = true;
+        }
+    }
+    if (!title_match && wtitle[0] && strlen(url_lbl) >= 3u &&
+        !is_title_stopword(url_lbl, strlen(url_lbl)) && strstr(wtitle, url_lbl) != NULL) {
+        title_match = true;
+    }
+
+    /* If the bridge explicitly declared a host family that does NOT match the focused app/title,
+     * reject unless the document titles genuinely correlate (guards against cross-browser poisoning). */
+    if (bhost[0]) return title_match;
+
+    /* Legacy/custom bridge client without `host`: reject when both titles exist and share zero overlap */
+    if (strlen(wtitle) >= 4u && strlen(btitle) >= 4u) return title_match;
+    return true;
+}
+
 /* Pure parser: populate `scene_io` from a bridge `observe` JSON payload. */
 bool rosie_cu_bridge_parse_observe_json(const char *json, RosieSceneGraph *scene_io) {
     if (!json || !scene_io) return false;
@@ -302,10 +408,20 @@ bool rosie_cu_bridge_parse_observe_json(const char *json, RosieSceneGraph *scene
 
     char url[256] = "";
     char title[192] = "";
-    if (json_get_str(json, "url", url, sizeof(url)) && url[0]) {
+    char host[64] = "";
+    (void)json_get_str(json, "url", url, sizeof(url));
+    (void)json_get_str(json, "title", title, sizeof(title));
+    (void)json_get_str(json, "host", host, sizeof(host));
+
+    /* Universal cross-app guard: refuse to poison `scene_io` with DOM/URL from a different window! */
+    if (!rosie_cu_bridge_matches_window(scene_io->app_id, scene_io->title, host, title, url)) {
+        return false;
+    }
+
+    if (url[0]) {
         rosie_strlcpy(scene_io->url, url, sizeof(scene_io->url));
     }
-    if (json_get_str(json, "title", title, sizeof(title)) && title[0]) {
+    if (title[0]) {
         rosie_strlcpy(scene_io->title, title, sizeof(scene_io->title));
     }
     bool act_edit = false;
@@ -460,6 +576,7 @@ typedef struct {
     size_t        hs_len;
     RosieWsReader reader;
     uint64_t      last_active_us;
+    char          host[64];
 } BrClient;
 
 struct RosieCuBridge {
@@ -609,6 +726,13 @@ static void handle_client_message(RosieCuBridge *b, BrClient *c, const uint8_t *
     memcpy(txt, msg, len);
     txt[len] = '\0';
     c->last_active_us = (uint64_t)rosie_time_monotonic_us();
+
+    char host_tok[64] = "";
+    if (json_get_str(txt, "host", host_tok, sizeof(host_tok)) && host_tok[0]) {
+        br_lock(&b->sync);
+        rosie_strlcpy(c->host, host_tok, sizeof(c->host));
+        br_unlock(&b->sync);
+    }
 
     int64_t rid = 0;
     if (json_get_int(txt, "id", &rid) && rid > 0) {
@@ -899,6 +1023,17 @@ uint32_t rosie_cu_bridge_client_count(const RosieCuBridge *b) {
 
 bool rosie_cu_bridge_connected(const RosieCuBridge *b) {
     return rosie_cu_bridge_client_count(b) > 0u;
+}
+
+bool rosie_cu_bridge_active_host(const RosieCuBridge *b, char *out, size_t out_cap) {
+    if (!b || !out || out_cap == 0u) return false;
+    out[0] = '\0';
+    br_lock(&((RosieCuBridge *)b)->sync);
+    int idx = pick_best_client(b);
+    bool got = (idx >= 0 && b->clients[idx].host[0] != '\0');
+    if (got) rosie_strlcpy(out, b->clients[idx].host, out_cap);
+    br_unlock(&((RosieCuBridge *)b)->sync);
+    return got;
 }
 
 static char *bridge_rpc_call(RosieCuBridge *b, const char *body_after_id, int timeout_ms) {

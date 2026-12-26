@@ -62,6 +62,7 @@ typedef struct {
     int32_t base_x;
     int32_t base_y;
     int64_t last_synth_us;
+    int64_t suppress_until_us;
     int32_t synth_x;
     int32_t synth_y;
     int32_t threshold_px;
@@ -73,6 +74,10 @@ void rosie_yield_disarm(RosieYieldGuard *y);
 
 /* Record a synthetic pointer move/click performed by Rosie so she never yields to herself! */
 void rosie_yield_note_synthetic(RosieYieldGuard *y, int32_t x_pos, int32_t y_pos, int64_t now_us);
+
+/* Suppress compositor cursor-warp echoes after window/workspace/tab focus jumps for `suppress_ms`
+ * milliseconds; the next sampled cursor position cleanly re-establishes the baseline. */
+void rosie_yield_note_focus_jump(RosieYieldGuard *y, int64_t now_us, uint32_t suppress_ms);
 
 /* Sample real OS cursor position; returns true the instant user physically takes over the mouse. */
 bool rosie_yield_check_pointer(RosieYieldGuard *y, int32_t px, int32_t py, int64_t now_us);
