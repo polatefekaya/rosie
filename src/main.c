@@ -176,6 +176,9 @@ int main(int argc, char **argv) {
         }
         return vox_cmd_skill(cfg_path, extra1, joined[0] ? joined : extra2);
     }
+    if (strcmp(subcmd, "workflow") == 0) {
+        return vox_cmd_workflow(cfg_path, extra1, extra2, extra3);
+    }
     if (strcmp(subcmd, "speak") == 0)      return vox_cmd_speak(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "vocab") == 0)       return vox_cmd_vocab(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "snippet") == 0)     return vox_cmd_snippet(cfg_path, extra1, extra2, extra3);

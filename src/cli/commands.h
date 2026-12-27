@@ -63,6 +63,9 @@ int vox_cmd_chat(const char *config_path, const char *action, const char *arg);
 /* Semantic Markdown Skills (`list|show <name>|toggle <name>|rm <name>|dir|save [hint]|refine <name>`). */
 int vox_cmd_skill(const char *config_path, const char *action, const char *arg);
 
+/* Deterministic Hybrid Workflows (`list|show|new|run|dry-run|run-scheduled|pick-web|pick-native|toggle|rm|schedule|status|dir`). */
+int vox_cmd_workflow(const char *config_path, const char *action, const char *arg1, const char *arg2);
+
 /* Speak text aloud locally via pure-C17 Supertonic-3 ONNX TTS (`rosie speak "<text>"`). */
 int vox_cmd_speak(const char *config_path, const char *text, const char *voice_override);
 

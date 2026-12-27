@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Rosie Semantic UI Bridge",
-  "version": "1.0.0",
-  "description": "Local-only 6-verb Semantic DOM Bridge for Rosie desktop agent (ws://127.0.0.1:7879). Works across Firefox, Zen, Chrome, Brave, Edge, and Helium.",
+  "version": "1.1.0",
+  "description": "Local-only Semantic UI Bridge v3 (Silent Background Workflow Lane + Semantic Anchor Picker + DOM Executor) for Rosie.",
   "permissions": [
     "tabs",
     "scripting",

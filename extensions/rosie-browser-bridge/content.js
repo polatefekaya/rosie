@@ -426,6 +426,352 @@
     return { ok: filled > 0, filled, submitted };
   }
 
+  /* ---------- Protocol v3: Semantic Anchor Engine (Immune to Rotating CSS Classes!) ---------- */
+
+  function elementLandmark(el) {
+    if (!el || typeof el.closest !== "function") return "";
+    const lm = el.closest("dialog, [role='dialog'], main, [role='main'], form, nav, [role='navigation'], article, header, footer, aside");
+    if (!lm) return "";
+    const role = (lm.getAttribute("role") || "").toLowerCase();
+    if (role) return role;
+    return (lm.tagName || "").toLowerCase();
+  }
+
+  function elementTestId(el) {
+    if (!el || !el.getAttribute) return "";
+    const attrs = ["data-testid", "data-test-id", "data-qa", "data-cy", "name"];
+    for (const k of attrs) {
+      const v = (el.getAttribute(k) || "").trim();
+      /* Reject hashed/random-looking generated tokens (e.g. ":r1a:", "x1i10hfl") */
+      if (v && v.length >= 2 && v.length <= 80 && !/^[:_]?r[0-9a-z]+:?$/i.test(v)) {
+        return v;
+      }
+    }
+    return "";
+  }
+
+  function elementNearText(el) {
+    if (!el || !el.parentElement) return "";
+    let cur = el.parentElement;
+    for (let up = 0; cur && up < 3; up++, cur = cur.parentElement) {
+      const peers = cur.querySelectorAll("button, [role='button'], label, h1, h2, h3, [aria-label]");
+      for (const p of peers) {
+        if (p === el || el.contains(p)) continue;
+        const lbl = elementLabel(p);
+        if (lbl && lbl.length >= 2 && lbl.length <= 48) return lbl;
+      }
+    }
+    return "";
+  }
+
+  function buildSemanticAnchor(el) {
+    if (!el || el.nodeType !== 1) return null;
+    const ariaRole = (el.getAttribute("role") || "").trim().toLowerCase();
+    const tag = (el.tagName || "").toLowerCase();
+    const role = ariaRole || (isEditableEl(el) ? "textbox" : (tag === "a" ? "link" : (tag === "button" ? "button" : tag)));
+    const ariaLabel = (
+      el.getAttribute("aria-label") ||
+      el.getAttribute("placeholder") ||
+      el.getAttribute("title") ||
+      ""
+    ).trim().slice(0, 120);
+    const rawText = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    return {
+      role: role.slice(0, 30),
+      aria_label: ariaLabel,
+      test_id: elementTestId(el).slice(0, 90),
+      text_hint: ariaLabel ? "" : rawText,
+      landmark: elementLandmark(el).slice(0, 30),
+      near_text: elementNearText(el).slice(0, 90),
+      contenteditable: Boolean(el.isContentEditable),
+      nth: 0,
+    };
+  }
+
+  function collectAllSemanticNodes(root, out, seen, depth) {
+    if (!root || depth > 6 || out.length >= 1500) return;
+    const sel = INTERACTIVE_SELECTOR + ", article, [role='article'], [role='listitem'], [role='row'], [role='region'], [data-testid], p, h1, h2, h3, div[dir='auto']";
+    let list = [];
+    try { list = root.querySelectorAll(sel); } catch (_) { list = []; }
+    for (const el of list) {
+      if (out.length >= 1500) break;
+      if (seen.has(el)) continue;
+      seen.add(el);
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      out.push(el);
+    }
+    let hosts = [];
+    try { hosts = root.querySelectorAll("*"); } catch (_) { hosts = []; }
+    for (const node of hosts) {
+      if (out.length >= 1500) break;
+      if (node.shadowRoot) collectAllSemanticNodes(node.shadowRoot, out, seen, depth + 1);
+      if ((node.tagName || "").toLowerCase() === "iframe") {
+        try {
+          if (node.contentDocument) collectAllSemanticNodes(node.contentDocument, out, seen, depth + 1);
+        } catch (_) {}
+      }
+    }
+  }
+
+  function scoreAnchorCandidate(el, a) {
+    if (!el || !el.isConnected) return 0;
+    const roleWant = String(a.role || "").trim().toLowerCase();
+    const labelWant = String(a.aria_label || "").trim().toLowerCase();
+    const tidWant = String(a.test_id || "").trim().toLowerCase();
+    const txtWant = String(a.text_hint || "").trim().toLowerCase();
+    const lmWant = String(a.landmark || "").trim().toLowerCase();
+    const nearWant = String(a.near_text || "").trim().toLowerCase();
+
+    let score = 0;
+    if (tidWant) {
+      const tid = elementTestId(el).toLowerCase();
+      if (tid === tidWant) score += 120;
+      else if (tid && tid.includes(tidWant)) score += 60;
+    }
+    if (labelWant) {
+      const lbl = elementLabel(el).toLowerCase();
+      if (lbl === labelWant) score += 100;
+      else if (lbl && lbl.includes(labelWant)) score += 65;
+      else if (lbl && labelWant.includes(lbl) && lbl.length >= 4) score += 40;
+    }
+    if (roleWant) {
+      const ariaR = (el.getAttribute("role") || "").toLowerCase();
+      const clsR = classifyRole(el);
+      const tag = (el.tagName || "").toLowerCase();
+      const matchRole =
+        ariaR === roleWant ||
+        clsR === roleWant ||
+        tag === roleWant ||
+        (roleWant === "textbox" && isEditableEl(el)) ||
+        (roleWant === "input" && isEditableEl(el));
+      if (matchRole) score += 35;
+      else if (roleWant === "textbox" || roleWant === "input") return 0;
+    }
+    if (a.contenteditable) {
+      if (el.isContentEditable) score += 45;
+      else if (isEditableEl(el)) score += 15;
+      else return 0;
+    }
+    if (txtWant) {
+      const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (txt === txtWant) score += 80;
+      else if (txt && txt.includes(txtWant)) score += 50;
+    }
+    if (lmWant) {
+      const lm = elementLandmark(el).toLowerCase();
+      if (lm === lmWant) score += 25;
+    }
+    if (nearWant && score > 0) {
+      const nt = elementNearText(el).toLowerCase();
+      if (nt && nt.includes(nearWant)) score += 30;
+    }
+    return score;
+  }
+
+  function resolveSemanticAnchor(anchor) {
+    if (!anchor || typeof anchor !== "object") return null;
+    const nodes = [];
+    collectAllSemanticNodes(document, nodes, new Set(), 0);
+    const scored = [];
+    for (const el of nodes) {
+      const sc = scoreAnchorCandidate(el, anchor);
+      if (sc >= 35) scored.push({ el, sc });
+    }
+    if (scored.length === 0) return null;
+
+    const maxSc = scored.reduce((m, x) => (x.sc > m ? x.sc : m), 0);
+    const topBand = scored.filter((x) => x.sc >= maxSc - 10);
+    const nth = Number(anchor.nth) || 0;
+    if (nth < 0) {
+      /* -1 selects the last matching element in DOM order (e.g. latest DM / Claude response!) */
+      const idx = topBand.length + nth;
+      return topBand[Math.max(0, Math.min(topBand.length - 1, idx))].el;
+    }
+    if (nth > 0) {
+      const idx = Math.min(topBand.length - 1, nth - 1);
+      return topBand[idx].el;
+    }
+    scored.sort((a, b) => b.sc - a.sc);
+    return scored[0].el;
+  }
+
+  function dispatchSyntheticKey(target, keySpec) {
+    const el = target || deepActiveElement() || document.body;
+    if (!el) return false;
+    const raw = String(keySpec || "Enter").trim();
+    const parts = raw.split("+").map((p) => p.trim()).filter(Boolean);
+    let ctrlKey = false, shiftKey = false, altKey = false, metaKey = false;
+    let mainKey = "Enter";
+    for (const p of parts) {
+      const pl = p.toLowerCase();
+      if (pl === "ctrl" || pl === "control") ctrlKey = true;
+      else if (pl === "shift") shiftKey = true;
+      else if (pl === "alt") altKey = true;
+      else if (pl === "meta" || pl === "super" || pl === "cmd") metaKey = true;
+      else mainKey = (pl === "return" || pl === "enter") ? "Enter" : (pl === "esc" ? "Escape" : p);
+    }
+    const init = {
+      key: mainKey,
+      code: mainKey === "Enter" ? "Enter" : (mainKey === "Escape" ? "Escape" : mainKey),
+      keyCode: mainKey === "Enter" ? 13 : (mainKey === "Escape" ? 27 : 0),
+      which: mainKey === "Enter" ? 13 : (mainKey === "Escape" ? 27 : 0),
+      ctrlKey, shiftKey, altKey, metaKey,
+      bubbles: true, cancelable: true,
+    };
+    el.dispatchEvent(new KeyboardEvent("keydown", init));
+    el.dispatchEvent(new KeyboardEvent("keypress", init));
+    el.dispatchEvent(new KeyboardEvent("keyup", init));
+    return true;
+  }
+
+  function anchorClick(anchor) {
+    const el = resolveSemanticAnchor(anchor);
+    if (!el) return { ok: false, error: "semantic anchor not found" };
+    try { el.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) {}
+    try { el.focus(); } catch (_) {}
+    el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+    el.click();
+    return { ok: true, active_editable: isEditableEl(deepActiveElement()) };
+  }
+
+  function anchorType(anchor, text, submit) {
+    const el = resolveSemanticAnchor(anchor);
+    if (!el || !isEditableEl(el)) return { ok: false, error: "semantic input anchor not found" };
+    try { el.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) {}
+    el.focus();
+    setNativeValue(el, String(text || ""));
+    if (submit) {
+      dispatchSyntheticKey(el, "Enter");
+      if (el.form) {
+        try {
+          if (typeof el.form.requestSubmit === "function") el.form.requestSubmit();
+          else el.form.submit();
+        } catch (_) {}
+      }
+    }
+    return { ok: true, value: String(text || "").slice(0, 96) };
+  }
+
+  function anchorExtract(anchor) {
+    if (!anchor || (!anchor.role && !anchor.aria_label && !anchor.test_id && !anchor.text_hint && !anchor.landmark)) {
+      return readVisibleText();
+    }
+    const el = resolveSemanticAnchor(anchor);
+    if (!el) return { ok: false, error: "extract anchor not found" };
+    const raw = (el.value !== undefined && isEditableEl(el))
+      ? String(el.value)
+      : String(el.innerText || el.textContent || "");
+    const clean = raw.replace(/\n{3,}/g, "\n\n").trim().slice(0, 3500);
+    return { ok: clean.length > 0, text: clean, url: location.href, title: document.title || "" };
+  }
+
+  /* Wild-Rose Shadow-DOM In-Page "Show Me" Element Picker (zero page CSS pollution!). */
+  function startWildRoseElementPicker(promptText, timeoutMs) {
+    const limit = Math.max(5000, Math.min(Number(timeoutMs) || 30000, 90000));
+    return new Promise((resolve) => {
+      const host = document.createElement("div");
+      host.setAttribute("data-rosie-picker", "1");
+      host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;";
+      const shadow = host.attachShadow({ mode: "open" });
+
+      const style = document.createElement("style");
+      style.textContent =
+        ".box{position:fixed;border:2px solid #e3576d;background:rgba(227,87,109,0.14);" +
+        "border-radius:8px;box-shadow:0 0 18px rgba(227,87,109,0.45);transition:all 45ms ease-out;pointer-events:none;display:none;}" +
+        ".pill{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);padding:10px 18px;" +
+        "border-radius:999px;background:rgba(16,17,22,0.92);color:#f7f7fa;font:500 13px/1.3 system-ui,sans-serif;" +
+        "border:1px solid rgba(227,87,109,0.55);box-shadow:0 8px 28px rgba(0,0,0,0.45);pointer-events:none;white-space:nowrap;}" +
+        ".tag{color:#ff8fa3;font-weight:600;margin-right:8px;}";
+      const box = document.createElement("div");
+      box.className = "box";
+      const pill = document.createElement("div");
+      pill.className = "pill";
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = "Rosie Picker";
+      const msg = document.createElement("span");
+      msg.textContent = (promptText && String(promptText).trim())
+        ? `${String(promptText).trim()} — click target (Esc to cancel)`
+        : "Click the element to teach Rosie (Esc to cancel)";
+      pill.appendChild(tag);
+      pill.appendChild(msg);
+      shadow.appendChild(style);
+      shadow.appendChild(box);
+      shadow.appendChild(pill);
+      (document.documentElement || document.body).appendChild(host);
+
+      let done = false;
+      let hovered = null;
+      let rafPending = false;
+      let timer = null;
+
+      function cleanup() {
+        window.removeEventListener("mousemove", onMove, true);
+        window.removeEventListener("click", onClick, true);
+        window.removeEventListener("keydown", onKey, true);
+        if (timer) clearTimeout(timer);
+        if (host.parentNode) host.parentNode.removeChild(host);
+      }
+
+      function finish(res) {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve(res);
+      }
+
+      function updateBox() {
+        rafPending = false;
+        if (!hovered || done) return;
+        const r = hovered.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) { box.style.display = "none"; return; }
+        box.style.display = "block";
+        box.style.left = `${Math.round(r.left)}px`;
+        box.style.top = `${Math.round(r.top)}px`;
+        box.style.width = `${Math.round(r.width)}px`;
+        box.style.height = `${Math.round(r.height)}px`;
+      }
+
+      function onMove(ev) {
+        const el = document.elementFromPoint(ev.clientX, ev.clientY);
+        if (!el || el === host || host.contains(el)) return;
+        hovered = el;
+        if (!rafPending) {
+          rafPending = true;
+          requestAnimationFrame(updateBox);
+        }
+      }
+
+      function onClick(ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        const el = document.elementFromPoint(ev.clientX, ev.clientY) || hovered;
+        const anchor = buildSemanticAnchor(el);
+        if (!anchor) {
+          finish({ ok: false, error: "no element picked" });
+          return;
+        }
+        finish({ ok: true, url: location.href, title: document.title || "", anchor });
+      }
+
+      function onKey(ev) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish({ ok: false, error: "cancelled" });
+        }
+      }
+
+      window.addEventListener("mousemove", onMove, true);
+      window.addEventListener("click", onClick, true);
+      window.addEventListener("keydown", onKey, true);
+      timer = setTimeout(() => finish({ ok: false, error: "picker timeout" }), limit);
+    });
+  }
+
   function dispatchMessage(msg) {
     const op = msg && msg.op;
     if (op === "wait") {
@@ -434,10 +780,28 @@
         error: String(err || "wait error"),
       }));
     }
+    if (op === "wait_calm") {
+      const q = String(msg.text || "").trim();
+      const tmo = Math.max(500, Math.min(Number(msg.timeout_ms) || 15000, 60000));
+      const quiet = Math.max(150, Math.min(Number(msg.quiet_ms) || 1200, 10000));
+      const p = q ? waitForText(q, tmo) : waitDomSettle(tmo, quiet);
+      return p.catch((err) => ({ ok: false, error: String(err || "wait_calm error") }));
+    }
+    if (op === "pick_element") {
+      return startWildRoseElementPicker(msg.prompt, msg.timeout_ms);
+    }
     try {
       if (op === "observe") return observeDom();
       if (op === "click") return clickElement(msg.elem, msg.label);
       if (op === "type") return typeElement(msg.elem, msg.text, Boolean(msg.submit));
+      if (op === "anchor_click") return anchorClick(msg.anchor);
+      if (op === "anchor_type") return anchorType(msg.anchor, msg.text, Boolean(msg.submit));
+      if (op === "anchor_key") {
+        const el = msg.anchor ? resolveSemanticAnchor(msg.anchor) : null;
+        if (el) { try { el.focus(); } catch (_) {} }
+        return { ok: dispatchSyntheticKey(el, msg.key) };
+      }
+      if (op === "anchor_extract") return anchorExtract(msg.anchor);
       if (op === "scroll") {
         const dy = (Number(msg.dy) || 4) * 140;
         window.scrollBy({ top: dy, behavior: "instant" });

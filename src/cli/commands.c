@@ -14,6 +14,8 @@
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
 #include "core/rosie_skills.h"
+#include "core/rosie_workflow.h"
+#include "core/rosie_os_services.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_tls.h"
 #include "core/rosie_tts.h"
@@ -1447,6 +1449,215 @@ int vox_cmd_skill(const char *config_path, const char *action, const char *arg) 
 
     free(store);
     free(sdir);
+    return rc;
+}
+
+extern const RosieOsServices *rosie_os_services(void);
+
+static int workflow_wait_pick_file(const char *pick_path, int max_secs) {
+    for (int i = 0; i < max_secs * 10; i++) {
+        if (g_file_test(pick_path, G_FILE_TEST_EXISTS)) {
+            size_t len = 0u;
+            char *txt = rosie_fs_read_file(pick_path, &len);
+            unlink(pick_path);
+            if (!txt) return 1;
+            if (strncmp(txt, "# CANCELLED", 11) == 0) {
+                fprintf(stderr, "rosie workflow picker: cancelled or timed out.\n");
+                free(txt);
+                return 1;
+            }
+            printf("%s", txt);
+            free(txt);
+            return 0;
+        }
+        rosie_sleep_ms(100);
+    }
+    fprintf(stderr, "rosie workflow picker: timed out waiting for daemon (is rosie daemon running?).\n");
+    return 1;
+}
+
+int vox_cmd_workflow(const char *config_path, const char *action, const char *arg1, const char *arg2) {
+    (void)config_path;
+    const char *act = (action && *action) ? action : "list";
+
+    if (g_ascii_strcasecmp(act, "status") == 0) {
+        const char *rt = g_get_user_runtime_dir();
+        g_autofree char *jpath = g_build_filename(rt ? rt : "/tmp", "rosie", "workflow_status.json", NULL);
+        size_t len = 0u;
+        char *txt = rosie_fs_read_file(jpath, &len);
+        if (!txt) {
+            printf("{\"status\":\"idle\"}\n");
+            return 0;
+        }
+        printf("%s", txt);
+        free(txt);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "run") == 0 ||
+        g_ascii_strcasecmp(act, "dry-run") == 0 ||
+        g_ascii_strcasecmp(act, "run-scheduled") == 0) {
+        if (!arg1 || !*arg1) {
+            fprintf(stderr, "Usage: rosie workflow %s <name>\n", act);
+            return 1;
+        }
+        VoxPaths p;
+        vox_paths_init(&p);
+        const char *verb = g_ascii_strcasecmp(act, "dry-run") == 0 ? "workflow-dry-run"
+                         : (g_ascii_strcasecmp(act, "run-scheduled") == 0 ? "workflow-sched" : "workflow-run");
+        g_autofree char *payload = g_strdup_printf("%s %s", verb, arg1);
+        bool ok = vox_write_atomic(p.agent_cmd, payload);
+        vox_paths_clear(&p);
+        if (ok) printf("Dispatched %s for \"%s\". Run `rosie workflow status` to inspect.\n", verb, arg1);
+        return ok ? 0 : 1;
+    }
+
+    if (g_ascii_strcasecmp(act, "pick-web") == 0 || g_ascii_strcasecmp(act, "pick-native") == 0) {
+        const char *rt = g_get_user_runtime_dir();
+        g_autofree char *pick_path = g_build_filename(rt ? rt : "/tmp", "rosie", "workflow_pick.yaml", NULL);
+        unlink(pick_path);
+        VoxPaths p;
+        vox_paths_init(&p);
+        bool is_web = (g_ascii_strcasecmp(act, "pick-web") == 0);
+        g_autofree char *payload = (arg1 && *arg1)
+            ? g_strdup_printf("%s %s", is_web ? "workflow-pick-web" : "workflow-pick-native", arg1)
+            : g_strdup(is_web ? "workflow-pick-web" : "workflow-pick-native");
+        bool ok = vox_write_atomic(p.agent_cmd, payload);
+        vox_paths_clear(&p);
+        if (!ok) {
+            fprintf(stderr, "rosie workflow %s: failed to signal daemon.\n", act);
+            return 1;
+        }
+        fprintf(stderr, "%s\n",
+                is_web ? "Click the target element in your browser tab (Esc to cancel)..."
+                       : "Drag a selection box over the target UI element (Esc to cancel)...");
+        return workflow_wait_pick_file(pick_path, 50);
+    }
+
+    char *wdir = rosie_workflow_default_dir();
+    if (!wdir) return 1;
+    if (g_ascii_strcasecmp(act, "dir") == 0) {
+        printf("%s\n", wdir);
+        free(wdir);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "new") == 0) {
+        if (!arg1 || !*arg1) {
+            fprintf(stderr, "Usage: rosie workflow new <name> [browser_background|native_fg|hybrid]\n");
+            free(wdir);
+            return 1;
+        }
+        g_mkdir_with_parents(wdir, 0700);
+        RosieWorkflow wf;
+        memset(&wf, 0, sizeof(wf));
+        rosie_strlcpy(wf.name, arg1, sizeof(wf.name));
+        rosie_workflow_slugify(arg1, wf.slug, sizeof(wf.slug));
+        snprintf(wf.path, sizeof(wf.path), "%s/%s.yaml", wdir, wf.slug);
+        rosie_strlcpy(wf.description, "Deterministic Rosie workflow", sizeof(wf.description));
+        wf.enabled = true;
+        wf.default_gate = ROSIE_WF_GATE_CONFIRM;
+        wf.lane = (arg2 && rosie_str_ieq(arg2, "native_fg")) ? ROSIE_WF_LANE_NATIVE_FG
+                : ((arg2 && rosie_str_ieq(arg2, "hybrid")) ? ROSIE_WF_LANE_HYBRID : ROSIE_WF_LANE_BROWSER_BG);
+        wf.n_steps = 1u;
+        if (wf.lane == ROSIE_WF_LANE_NATIVE_FG) {
+            wf.steps[0].kind = ROSIE_WF_STEP_APP;
+            rosie_strlcpy(wf.steps[0].id, "focus_app", sizeof(wf.steps[0].id));
+            rosie_strlcpy(wf.steps[0].app_id, "kitty", sizeof(wf.steps[0].app_id));
+        } else {
+            wf.steps[0].kind = ROSIE_WF_STEP_TAB;
+            rosie_strlcpy(wf.steps[0].id, "open_tab", sizeof(wf.steps[0].id));
+            rosie_strlcpy(wf.steps[0].tab_alias, "main", sizeof(wf.steps[0].tab_alias));
+            rosie_strlcpy(wf.steps[0].url, "https://example.com", sizeof(wf.steps[0].url));
+            wf.steps[0].reuse_tab = true;
+            wf.steps[0].background = true;
+        }
+        bool saved = rosie_workflow_save_file(&wf);
+        if (saved) printf("Created workflow \"%s\" at %s\n", wf.name, wf.path);
+        else       fprintf(stderr, "rosie workflow new: failed to write %s\n", wf.path);
+        free(wdir);
+        return saved ? 0 : 1;
+    }
+
+    RosieWorkflowStore *store = (RosieWorkflowStore *)calloc(1u, sizeof(RosieWorkflowStore));
+    if (!store) { free(wdir); return 1; }
+    rosie_workflow_load_dir(store, wdir);
+    int rc = 0;
+
+    if (g_ascii_strcasecmp(act, "list") == 0) {
+        printf("Rosie Workflows (%u loaded from %s):\n", store->count, wdir);
+        if (store->count == 0u) {
+            printf("  (none yet — run `rosie workflow new \"My Workflow\"` or `rosie workflow pick-web`)\n");
+        }
+        for (uint32_t i = 0u; i < store->count; i++) {
+            const RosieWorkflow *wf = &store->items[i];
+            printf("  [%s] %-24s  %-18s  %2u step(s)  gate=%-7s  %s%s\n",
+                   wf->enabled ? "On " : "Off",
+                   wf->slug,
+                   rosie_workflow_lane_name(wf->lane),
+                   wf->n_steps,
+                   rosie_workflow_gate_name(wf->default_gate),
+                   wf->name,
+                   wf->schedule[0] ? " (scheduled)" : "");
+        }
+    } else if (g_ascii_strcasecmp(act, "show") == 0) {
+        const RosieWorkflow *wf = rosie_workflow_find(store, arg1);
+        if (!wf) {
+            fprintf(stderr, "rosie workflow show: not found: %s\n", arg1 ? arg1 : "(empty)");
+            rc = 1;
+        } else {
+            char *buf = (char *)malloc(32768u);
+            if (buf) {
+                (void)rosie_workflow_format_yaml(wf, buf, 32768u);
+                printf("# %s\n%s", wf->path, buf);
+                free(buf);
+            }
+        }
+    } else if (g_ascii_strcasecmp(act, "toggle") == 0) {
+        const RosieWorkflow *wf = rosie_workflow_find(store, arg1);
+        if (!wf) {
+            fprintf(stderr, "rosie workflow toggle: not found: %s\n", arg1 ? arg1 : "(empty)");
+            rc = 1;
+        } else if (rosie_workflow_set_enabled(wf->path, !wf->enabled)) {
+            printf("Workflow \"%s\" is now %s.\n", wf->name, !wf->enabled ? "On" : "Off");
+        } else {
+            rc = 1;
+        }
+    } else if (g_ascii_strcasecmp(act, "rm") == 0 || g_ascii_strcasecmp(act, "delete") == 0) {
+        const RosieWorkflow *wf = rosie_workflow_find(store, arg1);
+        if (!wf) {
+            fprintf(stderr, "rosie workflow rm: not found: %s\n", arg1 ? arg1 : "(empty)");
+            rc = 1;
+        } else if (rosie_workflow_delete(wf->path)) {
+            printf("Deleted workflow \"%s\" (%s).\n", wf->name, wf->path);
+        } else {
+            rc = 1;
+        }
+    } else if (g_ascii_strcasecmp(act, "schedule") == 0) {
+        const RosieWorkflow *wf = rosie_workflow_find(store, arg1);
+        if (!wf || !arg2 || !*arg2) {
+            fprintf(stderr, "Usage: rosie workflow schedule <name> <when-spec>\n");
+            rc = 1;
+        } else {
+            const RosieOsServices *os = rosie_os_services();
+            char jid[96], cmd[256];
+            snprintf(jid, sizeof(jid), "wf-%s", wf->slug);
+            snprintf(cmd, sizeof(cmd), "rosie workflow run-scheduled %s", wf->slug);
+            if (os && os->schedule_add && os->schedule_add(jid, arg2, cmd)) {
+                printf("Scheduled workflow \"%s\" (%s) -> %s\n", wf->name, arg2, cmd);
+            } else {
+                fprintf(stderr, "rosie workflow schedule: failed to register OS timer.\n");
+                rc = 1;
+            }
+        }
+    } else {
+        fprintf(stderr, "Usage: rosie workflow [list|show <name>|new <name> [lane]|run <name>|dry-run <name>|"
+                        "pick-web [intent]|pick-native [intent]|toggle <name>|rm <name>|schedule <name> <when>|status|dir]\n");
+        rc = 1;
+    }
+
+    free(store);
+    free(wdir);
     return rc;
 }
 

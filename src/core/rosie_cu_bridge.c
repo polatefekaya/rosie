@@ -1286,6 +1286,228 @@ bool rosie_cu_bridge_fill_form(RosieCuBridge *b,
     return ok;
 }
 
+/* ---------- Protocol v3: Silent Background Browser Lane & Semantic Anchor Picker ---------- */
+
+static void append_anchor_json(RosieStr *body, const RosieSemanticAnchor *a) {
+    rosie_str_append(body, "{\"role\":\"");
+    if (a && a->role[0]) rosie_json_append_escaped(body, a->role);
+    rosie_str_append(body, "\",\"aria_label\":\"");
+    if (a && a->aria_label[0]) rosie_json_append_escaped(body, a->aria_label);
+    rosie_str_append(body, "\",\"test_id\":\"");
+    if (a && a->test_id[0]) rosie_json_append_escaped(body, a->test_id);
+    rosie_str_append(body, "\",\"text_hint\":\"");
+    if (a && a->text_hint[0]) rosie_json_append_escaped(body, a->text_hint);
+    rosie_str_append(body, "\",\"landmark\":\"");
+    if (a && a->landmark[0]) rosie_json_append_escaped(body, a->landmark);
+    rosie_str_append(body, "\",\"near_text\":\"");
+    if (a && a->near_text[0]) rosie_json_append_escaped(body, a->near_text);
+    rosie_str_append_fmt(body, "\",\"contenteditable\":%s,\"nth\":%d}",
+                         (a && a->contenteditable) ? "true" : "false",
+                         a ? (int)a->nth : 0);
+}
+
+bool rosie_cu_bridge_parse_anchor_json(const char *json, RosieSemanticAnchor *out) {
+    if (!json || !*json || !out) return false;
+    memset(out, 0, sizeof(*out));
+    const char *scope = json;
+    const char *sub = strstr(json, "\"anchor\"");
+    if (sub) {
+        const char *brace = strchr(sub, '{');
+        if (brace) scope = brace;
+    }
+    (void)json_get_str(scope, "role", out->role, sizeof(out->role));
+    (void)json_get_str(scope, "aria_label", out->aria_label, sizeof(out->aria_label));
+    (void)json_get_str(scope, "test_id", out->test_id, sizeof(out->test_id));
+    (void)json_get_str(scope, "text_hint", out->text_hint, sizeof(out->text_hint));
+    (void)json_get_str(scope, "landmark", out->landmark, sizeof(out->landmark));
+    (void)json_get_str(scope, "near_text", out->near_text, sizeof(out->near_text));
+    (void)json_get_str(scope, "fallback_intent", out->fallback_intent, sizeof(out->fallback_intent));
+    (void)json_get_bool(scope, "contenteditable", &out->contenteditable);
+    int64_t nth = 0;
+    if (json_get_int(scope, "nth", &nth)) out->nth = (int32_t)nth;
+    return rosie_wf_semantic_anchor_valid(out);
+}
+
+bool rosie_cu_bridge_bg_tab(RosieCuBridge *b, const char *url, bool reuse,
+                            int32_t *tab_id_out, int timeout_ms) {
+    if (!b || !url || !*url || !tab_id_out) return false;
+    *tab_id_out = 0;
+    RosieStr body;
+    rosie_str_init(&body, strlen(url) + 96u);
+    rosie_str_append(&body, "\"op\":\"bg_tab\",\"url\":\"");
+    rosie_json_append_escaped(&body, url);
+    rosie_str_append_fmt(&body, "\",\"reuse\":%s", reuse ? "true" : "false");
+
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms > 0 ? timeout_ms : 8000);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    int64_t tid = 0;
+    bool got = json_get_bool(resp, "ok", &ok) && ok && json_get_int(resp, "tab_id", &tid) && tid > 0;
+    free(resp);
+    if (got) *tab_id_out = (int32_t)tid;
+    return got;
+}
+
+bool rosie_cu_bridge_observe_tab(RosieCuBridge *b, int32_t tab_id,
+                                 RosieSceneGraph *scene_io, int timeout_ms) {
+    if (!b || !scene_io) return false;
+    char req[96];
+    if (tab_id > 0) snprintf(req, sizeof(req), "\"op\":\"observe\",\"tab_id\":%d", (int)tab_id);
+    else            rosie_strlcpy(req, "\"op\":\"observe\"", sizeof(req));
+    char *resp = bridge_rpc_call(b, req, timeout_ms > 0 ? timeout_ms : 1200);
+    if (!resp) return false;
+    bool ok = rosie_cu_bridge_parse_observe_json(resp, scene_io);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_anchor_click(RosieCuBridge *b, int32_t tab_id,
+                                  const RosieSemanticAnchor *anchor, int timeout_ms) {
+    if (!b || !anchor) return false;
+    RosieStr body;
+    rosie_str_init(&body, 512u);
+    rosie_str_append_fmt(&body, "\"op\":\"anchor_click\",\"tab_id\":%d,\"anchor\":", (int)tab_id);
+    append_anchor_json(&body, anchor);
+
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms > 0 ? timeout_ms : 2000);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_anchor_type(RosieCuBridge *b, int32_t tab_id,
+                                 const RosieSemanticAnchor *anchor,
+                                 const char *text, bool submit, int timeout_ms) {
+    if (!b || !text) return false;
+    RosieStr body;
+    rosie_str_init(&body, 512u + strlen(text) * 2u);
+    rosie_str_append_fmt(&body, "\"op\":\"anchor_type\",\"tab_id\":%d,\"submit\":%s,\"text\":\"",
+                         (int)tab_id, submit ? "true" : "false");
+    rosie_json_append_escaped(&body, text);
+    rosie_str_append(&body, "\",\"anchor\":");
+    append_anchor_json(&body, anchor);
+
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms > 0 ? timeout_ms : 2500);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_anchor_key(RosieCuBridge *b, int32_t tab_id,
+                                const RosieSemanticAnchor *anchor_opt,
+                                const char *key, int timeout_ms) {
+    if (!b || !key || !*key) return false;
+    RosieStr body;
+    rosie_str_init(&body, 512u);
+    rosie_str_append_fmt(&body, "\"op\":\"anchor_key\",\"tab_id\":%d,\"key\":\"", (int)tab_id);
+    rosie_json_append_escaped(&body, key);
+    rosie_str_append(&body, "\"");
+    if (anchor_opt && rosie_wf_semantic_anchor_valid(anchor_opt)) {
+        rosie_str_append(&body, ",\"anchor\":");
+        append_anchor_json(&body, anchor_opt);
+    }
+
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms > 0 ? timeout_ms : 2000);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_anchor_extract(RosieCuBridge *b, int32_t tab_id,
+                                    const RosieSemanticAnchor *anchor_opt,
+                                    char *out, size_t out_cap, int timeout_ms) {
+    if (!b || !out || out_cap == 0u) return false;
+    out[0] = '\0';
+    RosieStr body;
+    rosie_str_init(&body, 512u);
+    rosie_str_append_fmt(&body, "\"op\":\"anchor_extract\",\"tab_id\":%d", (int)tab_id);
+    if (anchor_opt && rosie_wf_semantic_anchor_valid(anchor_opt)) {
+        rosie_str_append(&body, ",\"anchor\":");
+        append_anchor_json(&body, anchor_opt);
+    }
+
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms > 0 ? timeout_ms : 2500);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    bool got = json_get_bool(resp, "ok", &ok) && ok && json_get_str(resp, "text", out, out_cap);
+    free(resp);
+    return got && out[0] != '\0';
+}
+
+bool rosie_cu_bridge_scroll_tab(RosieCuBridge *b, int32_t tab_id, int32_t dy, int timeout_ms) {
+    if (!b) return false;
+    char req[96];
+    snprintf(req, sizeof(req), "\"op\":\"scroll\",\"tab_id\":%d,\"dy\":%d", (int)tab_id, (int)dy);
+    char *resp = bridge_rpc_call(b, req, timeout_ms > 0 ? timeout_ms : 1200);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_wait_calm(RosieCuBridge *b, int32_t tab_id,
+                               const char *needle_opt, int quiet_ms, int timeout_ms) {
+    if (!b) return false;
+    int w_ms = (timeout_ms > 0) ? timeout_ms : 10000;
+    if (w_ms > 60000) w_ms = 60000;
+    int q_ms = (quiet_ms >= 150) ? quiet_ms : 1200;
+
+    RosieStr body;
+    rosie_str_init(&body, (needle_opt ? strlen(needle_opt) : 0u) + 128u);
+    rosie_str_append_fmt(&body, "\"op\":\"wait_calm\",\"tab_id\":%d,\"quiet_ms\":%d,\"timeout_ms\":%d,\"text\":\"",
+                         (int)tab_id, q_ms, w_ms);
+    if (needle_opt && *needle_opt) rosie_json_append_escaped(&body, needle_opt);
+    rosie_str_append_char(&body, '"');
+
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", w_ms + 1000);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
+bool rosie_cu_bridge_pick_element(RosieCuBridge *b, const char *prompt,
+                                  RosieSemanticAnchor *anchor_out,
+                                  char *page_url_out, size_t url_cap,
+                                  int timeout_ms) {
+    if (!b || !anchor_out) return false;
+    memset(anchor_out, 0, sizeof(*anchor_out));
+    if (page_url_out && url_cap > 0u) page_url_out[0] = '\0';
+
+    int w_ms = (timeout_ms > 0) ? timeout_ms : 30000;
+    RosieStr body;
+    rosie_str_init(&body, (prompt ? strlen(prompt) : 0u) + 128u);
+    rosie_str_append_fmt(&body, "\"op\":\"pick_element\",\"timeout_ms\":%d,\"prompt\":\"", w_ms);
+    if (prompt && *prompt) rosie_json_append_escaped(&body, prompt);
+    rosie_str_append_char(&body, '"');
+
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", w_ms + 1000);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    bool got = json_get_bool(resp, "ok", &ok) && ok &&
+               rosie_cu_bridge_parse_anchor_json(resp, anchor_out);
+    if (got && page_url_out && url_cap > 0u) {
+        (void)json_get_str(resp, "url", page_url_out, url_cap);
+    }
+    free(resp);
+    return got;
+}
+
 /* ---------- Native Messaging Stdio <-> Localhost WS Proxy (Firefox 162+ & Chromium) ---------- */
 
 static void br_sleep_ms(int ms) {

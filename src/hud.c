@@ -1600,6 +1600,20 @@ static void on_runtime_dir_changed(
                 rosie_linux_agent_skill_save(h->agent, arg);
             } else if (g_ascii_strcasecmp(cmd, "skill-refine") == 0) {
                 rosie_linux_agent_skill_refine(h->agent, arg);
+            } else if (g_ascii_strcasecmp(cmd, "workflow-run") == 0 && arg) {
+                rosie_linux_agent_run_workflow(h->agent, arg, false, false);
+            } else if (g_ascii_strcasecmp(cmd, "workflow-dry-run") == 0 && arg) {
+                rosie_linux_agent_run_workflow(h->agent, arg, true, false);
+            } else if (g_ascii_strcasecmp(cmd, "workflow-sched") == 0 && arg) {
+                rosie_linux_agent_run_workflow(h->agent, arg, false, true);
+            } else if (g_ascii_strcasecmp(cmd, "workflow-pick-web") == 0) {
+                const char *rt = g_get_user_runtime_dir();
+                g_autofree char *outp = g_build_filename(rt ? rt : "/tmp", "rosie", "workflow_pick.yaml", NULL);
+                rosie_linux_agent_pick_web_anchor(h->agent, arg, outp);
+            } else if (g_ascii_strcasecmp(cmd, "workflow-pick-native") == 0) {
+                const char *rt = g_get_user_runtime_dir();
+                g_autofree char *outp = g_build_filename(rt ? rt : "/tmp", "rosie", "workflow_pick.yaml", NULL);
+                rosie_linux_agent_pick_native_anchor(h->agent, arg, outp);
             } else if (g_ascii_strcasecmp(cmd, "reply") == 0 && arg) {
                 rosie_linux_agent_reply(h->agent, arg);
             } else if (g_ascii_strcasecmp(cmd, "steer") == 0 && arg) {
@@ -2571,6 +2585,13 @@ static bool hud_apply_capture_veil_main(HudApp *h, bool veiled) {
     if (h->chat_hud && rosie_chat_hud_set_capture_veil(h->chat_hud, veiled))       any = true;
     if (h->agent_hud && vox_agent_hud_set_capture_veil(h->agent_hud, veiled))      any = true;
     if (h->meeting_hud && vox_meeting_hud_set_capture_veil(h->meeting_hud, veiled)) any = true;
+    if (any) {
+        GdkDisplay *disp = gdk_display_get_default();
+        if (disp) {
+            gdk_display_flush(disp);
+            gdk_display_sync(disp);
+        }
+    }
     return any;
 }
 

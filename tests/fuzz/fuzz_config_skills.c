@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "core/rosie_skills.h"
 #include "core/rosie_voice_cmd.h"
+#include "core/rosie_workflow.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -40,6 +41,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     char arg[256] = "";
     (void)rosie_voice_cmd_match_agent(s, "running", arg, sizeof(arg));
     (void)rosie_voice_cmd_match_agent(s, "idle", arg, sizeof(arg));
+
+    RosieWorkflow *wf = (RosieWorkflow *)calloc(1u, sizeof(RosieWorkflow));
+    if (wf) {
+        if (rosie_workflow_parse_yaml(s, "fuzz-wf", "/tmp/fuzz.yaml", wf)) {
+            char ybuf[4096];
+            (void)rosie_workflow_format_yaml(wf, ybuf, sizeof(ybuf));
+        }
+        free(wf);
+    }
+    RosieWorkflowVars vars;
+    rosie_wf_vars_init(&vars);
+    rosie_wf_vars_set(&vars, "x", "val");
+    char exp[256];
+    (void)rosie_wf_expand_vars(&vars, s, exp, sizeof(exp));
 
     free(s);
     return 0;

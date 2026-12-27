@@ -19,6 +19,7 @@
 #define ROSIE_CORE_CU_BRIDGE_H
 
 #include "core/rosie_cu_scene.h"
+#include "core/rosie_workflow_anchor.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -112,6 +113,55 @@ bool rosie_cu_bridge_new_tab(RosieCuBridge *b, const char *url, int timeout_ms);
 
 /* Verb 12 (`close_tab`): Close the active browser tab (or tab matching `query`). */
 bool rosie_cu_bridge_close_tab(RosieCuBridge *b, const char *query, int timeout_ms);
+
+/* ---------- Protocol v3: Silent Background Browser Lane & Semantic Anchor Picker ---------- */
+
+/* Open or reuse a background browser tab WITHOUT activating or stealing window focus!
+ * Writes the browser's numeric `tab_id` into `*tab_id_out` (> 0). */
+bool rosie_cu_bridge_bg_tab(RosieCuBridge *b, const char *url, bool reuse,
+                            int32_t *tab_id_out, int timeout_ms);
+
+/* Observe a specific background `tab_id` (0 = active tab) into `scene_io` without focusing it. */
+bool rosie_cu_bridge_observe_tab(RosieCuBridge *b, int32_t tab_id,
+                                 RosieSceneGraph *scene_io, int timeout_ms);
+
+/* Click an element resolved by `RosieSemanticAnchor` inside `tab_id` (0 = active tab). */
+bool rosie_cu_bridge_anchor_click(RosieCuBridge *b, int32_t tab_id,
+                                  const RosieSemanticAnchor *anchor, int timeout_ms);
+
+/* Focus and set/type text into an element resolved by `RosieSemanticAnchor` in `tab_id`. */
+bool rosie_cu_bridge_anchor_type(RosieCuBridge *b, int32_t tab_id,
+                                 const RosieSemanticAnchor *anchor,
+                                 const char *text, bool submit, int timeout_ms);
+
+/* Dispatch a semantic keyboard key/combo (e.g. "Enter", "Escape", "Ctrl+Enter") in `tab_id`. */
+bool rosie_cu_bridge_anchor_key(RosieCuBridge *b, int32_t tab_id,
+                                const RosieSemanticAnchor *anchor_opt,
+                                const char *key, int timeout_ms);
+
+/* Extract visible text directly from the element matched by `anchor` (or main page if NULL). */
+bool rosie_cu_bridge_anchor_extract(RosieCuBridge *b, int32_t tab_id,
+                                    const RosieSemanticAnchor *anchor_opt,
+                                    char *out, size_t out_cap, int timeout_ms);
+
+/* Scroll `tab_id` vertically (`dy > 0` down, `dy < 0` up) without focusing the tab. */
+bool rosie_cu_bridge_scroll_tab(RosieCuBridge *b, int32_t tab_id, int32_t dy, int timeout_ms);
+
+/* Wait via MutationObserver on `tab_id` until `needle_opt` appears (if non-empty) OR DOM stays
+ * quiet for `quiet_ms` (e.g. waiting for streaming LLM replies to finish!). */
+bool rosie_cu_bridge_wait_calm(RosieCuBridge *b, int32_t tab_id,
+                               const char *needle_opt, int quiet_ms, int timeout_ms);
+
+/* Activate the Wild-Rose in-page "Show Me" element picker inside the active browser tab.
+ * Blocks until the user clicks an element (populating `anchor_out` & optional `page_url_out`)
+ * or presses Escape / times out (returns false). */
+bool rosie_cu_bridge_pick_element(RosieCuBridge *b, const char *prompt,
+                                  RosieSemanticAnchor *anchor_out,
+                                  char *page_url_out, size_t url_cap,
+                                  int timeout_ms);
+
+/* Pure JSON helper (unit-tested directly without sockets!): parse a semantic anchor object. */
+bool rosie_cu_bridge_parse_anchor_json(const char *json, RosieSemanticAnchor *out);
 
 /* Pure JSON helper (unit-tested directly without sockets!): parse a bridge `observe` response
  * into `scene_io` with `ROSIE_SRC_BRIDGE` nodes, `url`, `title`, `tabs[]`, `page_restricted`,

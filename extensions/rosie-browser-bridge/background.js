@@ -161,12 +161,109 @@ async function sendToTab(tabId, msg) {
   }
 }
 
+async function waitForTabComplete(tabId, timeoutMs) {
+  const limit = Math.max(500, Math.min(Number(timeoutMs) || 8000, 20000));
+  try {
+    const cur = await api.tabs.get(tabId);
+    if (cur && cur.status === "complete") return cur;
+  } catch (_) {
+    return null;
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = async () => {
+      if (done) return;
+      done = true;
+      api.tabs.onUpdated.removeListener(onUpd);
+      clearTimeout(timer);
+      try { resolve(await api.tabs.get(tabId)); } catch (_) { resolve(null); }
+    };
+    const onUpd = (id, info) => {
+      if (id === tabId && info && info.status === "complete") finish();
+    };
+    api.tabs.onUpdated.addListener(onUpd);
+    const timer = setTimeout(finish, limit);
+  });
+}
+
+async function openOrReuseBackgroundTab(url, reuse) {
+  const cleanUrl = String(url || "").trim();
+  if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+    return { ok: false, error: "invalid url" };
+  }
+  let targetHost = "";
+  let targetPath = "";
+  try {
+    const u = new URL(cleanUrl);
+    targetHost = u.hostname.toLowerCase().replace(/^www\./, "");
+    targetPath = u.pathname || "/";
+  } catch (_) {
+    return { ok: false, error: "malformed url" };
+  }
+
+  if (reuse) {
+    const all = await api.tabs.query({});
+    let best = null;
+    let bestScore = 0;
+    for (const t of all) {
+      if (!t || typeof t.id !== "number" || !t.url) continue;
+      try {
+        const tu = new URL(t.url);
+        const th = tu.hostname.toLowerCase().replace(/^www\./, "");
+        if (th !== targetHost) continue;
+        let sc = 10;
+        if (targetPath !== "/" && (tu.pathname || "").startsWith(targetPath)) sc = 30;
+        else if (t.url === cleanUrl) sc = 40;
+        if (!t.active) sc += 2; /* Prefer already-background tab so user's view stays untouched */
+        if (sc > bestScore) { bestScore = sc; best = t; }
+      } catch (_) {}
+    }
+    if (best) {
+      /* Reuse silently — DO NOT activate tab or focus window! */
+      if (best.status !== "complete") await waitForTabComplete(best.id, 6000);
+      return { ok: true, tab_id: best.id, url: best.url || cleanUrl, reused: true };
+    }
+  }
+
+  /* Open silently in background (`active: false`) — ZERO focus steal! */
+  const created = await api.tabs.create({ url: cleanUrl, active: false });
+  if (!created || typeof created.id !== "number") {
+    return { ok: false, error: "failed to create background tab" };
+  }
+  const ready = await waitForTabComplete(created.id, 9000);
+  return {
+    ok: true,
+    tab_id: created.id,
+    url: (ready && ready.url) || created.url || cleanUrl,
+    reused: false,
+  };
+}
+
+async function resolveTargetTab(req) {
+  if (req && typeof req.tab_id === "number" && req.tab_id > 0) {
+    try {
+      const specific = await api.tabs.get(req.tab_id);
+      if (specific && typeof specific.id === "number") return specific;
+    } catch (_) {
+      return null;
+    }
+  }
+  return getActiveTab();
+}
+
 async function handleRpc(req) {
   const id = req && typeof req.id === "number" ? req.id : 0;
   const op = req && typeof req.op === "string" ? req.op : "";
   if (!id || !op) return;
 
   try {
+    if (op === "bg_tab") {
+      const res = await openOrReuseBackgroundTab(req.url, Boolean(req.reuse));
+      res.id = id;
+      sendJson(res);
+      return;
+    }
+
     if (op === "switch_tab") {
       const q = typeof req.query === "string" ? req.query : "";
       const match = await findMatchingTab(q);
@@ -184,16 +281,18 @@ async function handleRpc(req) {
 
     if (op === "new_tab") {
       const url = typeof req.url === "string" ? req.url.trim() : "";
-      const opts = { active: true };
+      const opts = { active: req.active === false ? false : true };
       if (url && (url.startsWith("http://") || url.startsWith("https://"))) opts.url = url;
       const created = await api.tabs.create(opts);
-      sendJson({ id, ok: true, url: (created && created.url) || url });
+      sendJson({ id, ok: true, tab_id: created ? created.id : 0, url: (created && created.url) || url });
       return;
     }
 
     if (op === "close_tab") {
       const q = typeof req.query === "string" ? req.query.trim() : "";
-      const target = q ? await findMatchingTab(q) : await getActiveTab();
+      const target = (typeof req.tab_id === "number" && req.tab_id > 0)
+        ? await resolveTargetTab(req)
+        : (q ? await findMatchingTab(q) : await getActiveTab());
       if (!target || typeof target.id !== "number") {
         sendJson({ id, ok: false, error: "no tab to close" });
         return;
@@ -203,9 +302,9 @@ async function handleRpc(req) {
       return;
     }
 
-    const tab = await getActiveTab();
+    const tab = await resolveTargetTab(req);
     if (!tab || typeof tab.id !== "number") {
-      sendJson({ id, ok: false, error: "no active tab" });
+      sendJson({ id, ok: false, error: "no target tab" });
       return;
     }
 
@@ -216,7 +315,10 @@ async function handleRpc(req) {
         return;
       }
       await api.tabs.update(tab.id, { url });
-      sendJson({ id, ok: true, url });
+      if (typeof req.tab_id === "number" && req.tab_id > 0) {
+        await waitForTabComplete(tab.id, 8000);
+      }
+      sendJson({ id, ok: true, tab_id: tab.id, url });
       return;
     }
 

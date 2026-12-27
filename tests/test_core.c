@@ -51,6 +51,8 @@
 #include "core/rosie_server.h"
 #include "core/rosie_shortcuts.h"
 #include "core/rosie_skills.h"
+#include "core/rosie_workflow.h"
+#include "core/rosie_workflow_anchor.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_synth.h"
 #include "core/rosie_tls.h"
@@ -9089,6 +9091,691 @@ static bool test_core_m51_terminal_fastpath_clipboard_and_subtask_budget(void) {
     return true;
 }
 
+/* ---------- Milestone 52: Deterministic Hybrid Workflows, Crop Anchors & Bridge v3 E2E ---------- */
+
+static void m52_draw_distinct_button(uint8_t *rgb, int32_t W, int32_t H,
+                                     int32_t x0, int32_t y0, int32_t bw, int32_t bh) {
+    for (int32_t y = y0; y < y0 + bh && y < H; y++) {
+        if (y < 0) continue;
+        for (int32_t x = x0; x < x0 + bw && x < W; x++) {
+            if (x < 0) continue;
+            int32_t lx = x - x0, ly = y - y0;
+            bool border = (lx < 3 || lx >= bw - 3 || ly < 3 || ly >= bh - 3);
+            bool chevron = (lx > bw / 3 && lx < (2 * bw) / 3 && abs(ly - bh / 2) < (lx - bw / 3) / 2);
+            uint8_t r = border ? 227u : (chevron ? 250u : (uint8_t)(40 + (lx * 140) / bw));
+            uint8_t g = border ? 87u  : (chevron ? 240u : (uint8_t)(30 + (ly * 90) / bh));
+            uint8_t b = border ? 109u : (chevron ? 245u : 75u);
+            size_t off = ((size_t)y * (size_t)W + (size_t)x) * 3u;
+            rgb[off + 0u] = r;
+            rgb[off + 1u] = g;
+            rgb[off + 2u] = b;
+        }
+    }
+}
+
+static bool test_core_m52a_workflow_yaml_vars_and_native_crop_dhash(void) {
+    /* 1) Full 11-step hybrid workflow YAML parse -> format -> re-parse round-trip */
+    const char *sample_yaml =
+        "name: \"Instagram DM Helper via Claude\"\n"
+        "description: \"Silent background browser workflow with Claude reply & native export\"\n"
+        "lane: browser_background\n"
+        "gate: confirm\n"
+        "schedule: \"every 30m\"\n"
+        "enabled: true\n"
+        "triggers:\n"
+        "  - \"check instagram dms\"\n"
+        "  - \"reply to instagram\"\n"
+        "steps:\n"
+        "  - id: open_ig\n"
+        "    action: tab\n"
+        "    tab: ig\n"
+        "    url: \"https://www.instagram.com/direct/inbox/\"\n"
+        "    reuse: true\n"
+        "    background: true\n"
+        "  - id: wait_unread\n"
+        "    action: wait\n"
+        "    tab: ig\n"
+        "    until: \"Unread\"\n"
+        "    timeout_ms: 8000\n"
+        "    on_timeout: stop_quietly\n"
+        "  - id: click_thread\n"
+        "    action: click\n"
+        "    tab: ig\n"
+        "    anchor:\n"
+        "      role: \"button\"\n"
+        "      aria_label: \"Unread thread\"\n"
+        "      landmark: \"main\"\n"
+        "      fallback_intent: \"first unread Instagram DM thread\"\n"
+        "  - id: read_dm\n"
+        "    action: extract\n"
+        "    tab: ig\n"
+        "    into: incoming_dm\n"
+        "    anchor:\n"
+        "      role: \"listitem\"\n"
+        "      landmark: \"main\"\n"
+        "      nth: -1\n"
+        "      fallback_intent: \"latest incoming DM bubble\"\n"
+        "  - id: filter_spam\n"
+        "    action: think\n"
+        "    prompt: \"Is this a real question? Reply yes or no: {{incoming_dm}}\"\n"
+        "    into: is_real\n"
+        "    if_contains: \"yes\"\n"
+        "    on_false: stop_quietly\n"
+        "  - id: open_claude\n"
+        "    action: tab\n"
+        "    tab: claude\n"
+        "    url: \"https://claude.ai/new\"\n"
+        "    reuse: true\n"
+        "    background: true\n"
+        "  - id: ask_claude\n"
+        "    action: type\n"
+        "    tab: claude\n"
+        "    text: \"Draft short reply to: {{incoming_dm}}\"\n"
+        "    submit: true\n"
+        "    anchor:\n"
+        "      role: \"textbox\"\n"
+        "      contenteditable: true\n"
+        "      landmark: \"main\"\n"
+        "      fallback_intent: \"Claude prompt input\"\n"
+        "  - id: wait_claude\n"
+        "    action: wait\n"
+        "    tab: claude\n"
+        "    until: dom_calm\n"
+        "    quiet_ms: 2200\n"
+        "    timeout_ms: 45000\n"
+        "  - id: read_claude\n"
+        "    action: extract\n"
+        "    tab: claude\n"
+        "    into: draft_reply\n"
+        "    anchor:\n"
+        "      role: \"article\"\n"
+        "      nth: -1\n"
+        "      fallback_intent: \"last Claude assistant response\"\n"
+        "  - id: approve_send\n"
+        "    action: gate\n"
+        "    gate_mode: confirm\n"
+        "    prompt: \"Send reply: {{draft_reply}}?\"\n"
+        "  - id: native_export\n"
+        "    action: click\n"
+        "    visual:\n"
+        "      app_id: \"blender\"\n"
+        "      norm_x: 0.250000\n"
+        "      norm_y: 0.300000\n"
+        "      norm_w: 0.125000\n"
+        "      norm_h: 0.083333\n"
+        "      dhash64: \"a1b2c3d4e5f60718\"\n"
+        "      luma_mean: 112\n"
+        "      luma_contrast: 94\n"
+        "      ocr_label: \"Export\"\n"
+        "      intent: \"Export button in Blender\"\n";
+
+    RosieWorkflow wf1, wf2;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(sample_yaml, "ig-claude", "/tmp/ig-claude.yaml", &wf1));
+    ASSERT_STR_EQ(wf1.name, "Instagram DM Helper via Claude");
+    ASSERT_EQ_INT((int)wf1.lane, (int)ROSIE_WF_LANE_BROWSER_BG);
+    ASSERT_EQ_INT((int)wf1.default_gate, (int)ROSIE_WF_GATE_CONFIRM);
+    ASSERT_STR_EQ(wf1.schedule, "every 30m");
+    ASSERT_EQ_INT((int)wf1.n_triggers, 2);
+    ASSERT_EQ_INT((int)wf1.n_steps, 11);
+    ASSERT_EQ_INT((int)wf1.steps[3].semantic.nth, -1);
+    ASSERT_TRUE(wf1.steps[6].semantic.contenteditable);
+    ASSERT_TRUE(wf1.steps[10].has_visual);
+    ASSERT_TRUE(wf1.steps[10].visual.dhash64 == UINT64_C(0xa1b2c3d4e5f60718));
+
+    char yaml_out[16384];
+    size_t ylen = rosie_workflow_format_yaml(&wf1, yaml_out, sizeof(yaml_out));
+    ASSERT_TRUE(ylen > 200u);
+    ASSERT_TRUE(rosie_workflow_parse_yaml(yaml_out, "ig-claude", "/tmp/ig-claude.yaml", &wf2));
+    ASSERT_EQ_INT((int)wf2.n_steps, 11);
+    ASSERT_STR_EQ(wf2.steps[6].text, "Draft short reply to: {{incoming_dm}}");
+    ASSERT_EQ_INT((int)wf2.steps[8].semantic.nth, -1);
+    ASSERT_TRUE(wf2.steps[10].visual.dhash64 == UINT64_C(0xa1b2c3d4e5f60718));
+    ASSERT_STR_EQ(wf2.steps[10].visual.ocr_label, "Export");
+
+    /* Verify default workflow directory lives under `<config>/rosie/workflows` */
+    char *def_wdir = rosie_workflow_default_dir();
+    ASSERT_TRUE(def_wdir != NULL && strstr(def_wdir, "rosie") != NULL && strstr(def_wdir, "workflows") != NULL);
+    free(def_wdir);
+
+    /* 2) Variable store & safe `{{var}}` interpolation */
+    RosieWorkflowVars vars;
+    rosie_wf_vars_init(&vars);
+    ASSERT_TRUE(rosie_wf_vars_set(&vars, "user", "Alex"));
+    ASSERT_TRUE(rosie_wf_vars_set(&vars, "msg", "When does it ship?"));
+    char exp[128] = "";
+    rosie_wf_expand_vars(&vars, "Hi {{user}}: {{msg}} ({{missing}}) {{unclosed", exp, sizeof(exp));
+    ASSERT_STR_EQ(exp, "Hi Alex: When does it ship? () {{unclosed");
+
+    /* 3) Native Screenshot Crop-Anchor: exact match, local shifted relocation (+22,-16 px), and miss! */
+    const int32_t W = 640, H = 480;
+    uint8_t *frame1 = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    uint8_t *frame2 = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    uint8_t *frame3 = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    ASSERT_TRUE(frame1 && frame2 && frame3);
+    memset(frame1, 24, (size_t)W * (size_t)H * 3u);
+    memset(frame2, 24, (size_t)W * (size_t)H * 3u);
+    memset(frame3, 24, (size_t)W * (size_t)H * 3u);
+
+    RosieCuRect orig = { 160, 144, 80, 40 };
+    m52_draw_distinct_button(frame1, W, H, orig.x, orig.y, orig.w, orig.h);
+    /* Frame 2 shifts the button by (+22, -16) px! */
+    m52_draw_distinct_button(frame2, W, H, orig.x + 22, orig.y - 16, orig.w, orig.h);
+
+    RosieVisualAnchor va;
+    ASSERT_TRUE(rosie_wf_visual_build_anchor(frame1, W, H, orig, "blender", "Scene.blend",
+                                             "Export", "Export button", &va));
+    ASSERT_TRUE(rosie_wf_visual_anchor_valid(&va));
+
+    int32_t cx = 0, cy = 0;
+    uint32_t ham = 64u;
+    /* Exact location -> Hamming 0! */
+    ASSERT_TRUE(rosie_wf_visual_locate(&va, frame1, W, H, 48, 10u, &cx, &cy, &ham));
+    ASSERT_EQ_INT((int)ham, 0);
+    ASSERT_EQ_INT(cx, orig.x + orig.w / 2);
+    ASSERT_EQ_INT(cy, orig.y + orig.h / 2);
+
+    /* Shifted location (+22, -16 px) -> coarse-to-fine local search relocates it at 0 VRAM! */
+    ASSERT_TRUE(rosie_wf_visual_locate(&va, frame2, W, H, 48, 10u, &cx, &cy, &ham));
+    ASSERT_TRUE(ham <= 4u);
+    ASSERT_TRUE(abs(cx - (orig.x + 22 + orig.w / 2)) <= 2);
+    ASSERT_TRUE(abs(cy - (orig.y - 16 + orig.h / 2)) <= 2);
+
+    /* Completely absent/blank frame -> clean miss! */
+    ASSERT_TRUE(!rosie_wf_visual_locate(&va, frame3, W, H, 48, 10u, &cx, &cy, &ham));
+
+    free(frame1);
+    free(frame2);
+    free(frame3);
+    return true;
+}
+
+typedef struct {
+    bool     user_busy;
+    bool     fail_first_click;
+    bool     wait_should_timeout;
+    bool     approve_gate;
+    char     think_reply[64];
+    int      bg_tab_calls;
+    int      click_calls;
+    int      heal_browser_calls;
+    int      type_calls;
+    int      key_calls;
+    int      vision_ground_calls;
+    int      native_click_calls;
+    char     last_typed[256];
+    char     last_key[32];
+    uint8_t *native_frame;
+    int32_t  fw;
+    int32_t  fh;
+    int32_t  heal_x;
+    int32_t  heal_y;
+} M52WfMock;
+
+static bool m52_is_busy(void *ctx) { return ((M52WfMock *)ctx)->user_busy; }
+static bool m52_bg_tab(void *ctx, const char *url, bool reuse, int32_t *tid, int tmo) {
+    M52WfMock *m = (M52WfMock *)ctx;
+    (void)reuse; (void)tmo;
+    m->bg_tab_calls++;
+    *tid = (strstr(url, "claude") != NULL) ? 202 : 101;
+    return true;
+}
+static bool m52_br_click(void *ctx, int32_t tid, const RosieSemanticAnchor *a, int tmo) {
+    M52WfMock *m = (M52WfMock *)ctx;
+    (void)tid; (void)tmo;
+    m->click_calls++;
+    if (m->fail_first_click && strcmp(a->aria_label, "Healed Thread") != 0) return false;
+    return true;
+}
+static bool m52_br_heal(void *ctx, int32_t tid, const char *intent, RosieSemanticAnchor *out) {
+    M52WfMock *m = (M52WfMock *)ctx;
+    (void)tid;
+    m->heal_browser_calls++;
+    memset(out, 0, sizeof(*out));
+    rosie_strlcpy(out->role, "button", sizeof(out->role));
+    rosie_strlcpy(out->aria_label, "Healed Thread", sizeof(out->aria_label));
+    rosie_strlcpy(out->fallback_intent, intent ? intent : "", sizeof(out->fallback_intent));
+    return true;
+}
+static bool m52_br_type(void *ctx, int32_t tid, const RosieSemanticAnchor *a,
+                        const char *txt, bool submit, int tmo) {
+    M52WfMock *m = (M52WfMock *)ctx;
+    (void)tid; (void)a; (void)submit; (void)tmo;
+    m->type_calls++;
+    rosie_strlcpy(m->last_typed, txt, sizeof(m->last_typed));
+    return true;
+}
+static bool m52_br_key(void *ctx, int32_t tid, const RosieSemanticAnchor *a, const char *key, int tmo) {
+    M52WfMock *m = (M52WfMock *)ctx;
+    (void)tid; (void)a; (void)tmo;
+    m->key_calls++;
+    rosie_strlcpy(m->last_key, key, sizeof(m->last_key));
+    return true;
+}
+static bool m52_br_extract(void *ctx, int32_t tid, const RosieSemanticAnchor *a,
+                           char *out, size_t cap, int tmo) {
+    (void)ctx; (void)a; (void)tmo;
+    if (tid == 101) rosie_strlcpy(out, "Hey, is the blue jacket in stock?", cap);
+    else            rosie_strlcpy(out, "Yes! The blue jacket is in stock and ships tomorrow.", cap);
+    return true;
+}
+static bool m52_br_wait(void *ctx, int32_t tid, const char *needle, int q, int tmo) {
+    M52WfMock *m = (M52WfMock *)ctx;
+    (void)tid; (void)needle; (void)q; (void)tmo;
+    return !m->wait_should_timeout;
+}
+static bool m52_think(void *ctx, const char *prompt, char *out, size_t cap) {
+    M52WfMock *m = (M52WfMock *)ctx;
+    (void)prompt;
+    rosie_strlcpy(out, m->think_reply[0] ? m->think_reply : "yes", cap);
+    return true;
+}
+static bool m52_gate(void *ctx, const char *prompt) {
+    (void)prompt;
+    return ((M52WfMock *)ctx)->approve_gate;
+}
+static bool m52_capture_rgb(void *ctx, uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
+    M52WfMock *m = (M52WfMock *)ctx;
+    if (!m->native_frame) return false;
+    size_t nb = (size_t)m->fw * (size_t)m->fh * 3u;
+    uint8_t *cp = (uint8_t *)malloc(nb);
+    if (!cp) return false;
+    memcpy(cp, m->native_frame, nb);
+    *rgb_out = cp;
+    *w_out = m->fw;
+    *h_out = m->fh;
+    return true;
+}
+static bool m52_vision_ground(void *ctx, const char *intent, int32_t *cx, int32_t *cy) {
+    M52WfMock *m = (M52WfMock *)ctx;
+    (void)intent;
+    m->vision_ground_calls++;
+    *cx = m->heal_x;
+    *cy = m->heal_y;
+    return true;
+}
+static bool m52_native_click(void *ctx, int32_t x, int32_t y) {
+    (void)x; (void)y;
+    ((M52WfMock *)ctx)->native_click_calls++;
+    return true;
+}
+static bool m52_focus_app(void *ctx, const char *app_id, const char *cmd) {
+    (void)ctx; (void)app_id; (void)cmd;
+    return true;
+}
+
+static bool test_core_m52b_workflow_engine_e2e_bg_lane_self_heal_and_gates(void) {
+    char *rdir = rosie_user_runtime_dir();
+    char *wf_path = rosie_fs_join(rdir ? rdir : "/tmp", "test_m52_ig_claude.yaml");
+    char *nat_path = rosie_fs_join(rdir ? rdir : "/tmp", "test_m52_native.yaml");
+    free(rdir);
+
+    const char *ig_yaml =
+        "name: \"IG Claude Reply\"\n"
+        "lane: browser_background\n"
+        "gate: confirm\n"
+        "steps:\n"
+        "  - id: ig_tab\n"
+        "    action: tab\n"
+        "    tab: ig\n"
+        "    url: \"https://www.instagram.com/direct/inbox/\"\n"
+        "  - id: wait_unread\n"
+        "    action: wait\n"
+        "    tab: ig\n"
+        "    until: \"Unread\"\n"
+        "    on_timeout: stop_quietly\n"
+        "  - id: open_thread\n"
+        "    action: click\n"
+        "    tab: ig\n"
+        "    anchor:\n"
+        "      role: \"button\"\n"
+        "      aria_label: \"Old Broken Label\"\n"
+        "      fallback_intent: \"first unread DM thread\"\n"
+        "  - id: read_dm\n"
+        "    action: extract\n"
+        "    tab: ig\n"
+        "    into: incoming_dm\n"
+        "  - id: check_question\n"
+        "    action: think\n"
+        "    prompt: \"Question? {{incoming_dm}}\"\n"
+        "    into: verdict\n"
+        "    if_equals: \"yes\"\n"
+        "    on_false: stop_quietly\n"
+        "  - id: claude_tab\n"
+        "    action: tab\n"
+        "    tab: claude\n"
+        "    url: \"https://claude.ai/new\"\n"
+        "  - id: ask_claude\n"
+        "    action: type\n"
+        "    tab: claude\n"
+        "    text: \"Reply to: {{incoming_dm}}\"\n"
+        "    submit: true\n"
+        "    anchor:\n"
+        "      role: \"textbox\"\n"
+        "      contenteditable: true\n"
+        "  - id: wait_claude\n"
+        "    action: wait\n"
+        "    tab: claude\n"
+        "    until: dom_calm\n"
+        "    quiet_ms: 1200\n"
+        "  - id: read_claude\n"
+        "    action: extract\n"
+        "    tab: claude\n"
+        "    into: draft_reply\n"
+        "  - id: paste_ig\n"
+        "    action: type\n"
+        "    tab: ig\n"
+        "    text: \"{{draft_reply}}\"\n"
+        "    anchor:\n"
+        "      role: \"textbox\"\n"
+        "      aria_label: \"Message...\"\n"
+        "  - id: confirm_send\n"
+        "    action: gate\n"
+        "    gate_mode: confirm\n"
+        "    prompt: \"Send {{draft_reply}}?\"\n"
+        "  - id: hit_send\n"
+        "    action: key\n"
+        "    tab: ig\n"
+        "    key: \"Return\"\n";
+
+    RosieWorkflowHost h = {
+        .name                = "m52-mock",
+        .is_user_busy        = m52_is_busy,
+        .bg_tab              = m52_bg_tab,
+        .browser_click       = m52_br_click,
+        .browser_type        = m52_br_type,
+        .browser_key         = m52_br_key,
+        .browser_extract     = m52_br_extract,
+        .browser_wait_calm   = m52_br_wait,
+        .heal_browser_anchor = m52_br_heal,
+        .focus_or_open_app   = m52_focus_app,
+        .capture_rgb         = m52_capture_rgb,
+        .vision_ground       = m52_vision_ground,
+        .native_click        = m52_native_click,
+        .sleep_ms            = ma_sleep_zero,
+        .think_local         = m52_think,
+        .confirm_gate        = m52_gate,
+    };
+
+    /* 1) Browser BG lane runs EVEN WHEN user is gaming (`user_busy=true`) + self-heals broken anchor! */
+    RosieWorkflow wf;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(ig_yaml, "ig-claude", wf_path, &wf));
+    M52WfMock m = { .user_busy = true, .fail_first_click = true, .approve_gate = true };
+    RosieWorkflowRunOpts ropts = { .triggered_by_schedule = true, .dry_run = false, .persist_healed = true };
+    RosieWorkflowVars vars;
+    rosie_wf_vars_init(&vars);
+    RosieWorkflowRunReport rep;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wf, &h, &m, &ropts, &vars, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT((int)rep.steps_healed, 1);
+    ASSERT_TRUE(rep.persisted_healed);
+    ASSERT_EQ_INT(m.heal_browser_calls, 1);
+    ASSERT_STR_EQ(m.last_typed, "Yes! The blue jacket is in stock and ships tomorrow.");
+    ASSERT_STR_EQ(m.last_key, "Return");
+    ASSERT_STR_EQ(rosie_wf_vars_get(&vars, "incoming_dm"), "Hey, is the blue jacket in stock?");
+
+    /* Reload persisted healed YAML -> Run #2 uses healed anchor directly (0 heal calls!) */
+    size_t flen = 0u;
+    char *healed_raw = rosie_fs_read_file(wf_path, &flen);
+    ASSERT_TRUE(healed_raw != NULL && strstr(healed_raw, "Healed Thread") != NULL);
+    RosieWorkflow wf_reloaded;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(healed_raw, "ig-claude", wf_path, &wf_reloaded));
+    free(healed_raw);
+    M52WfMock m2 = { .user_busy = true, .fail_first_click = true, .approve_gate = true };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wf_reloaded, &h, &m2, &ropts, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT(m2.heal_browser_calls, 0);
+
+    /* 2) Confirm gate DENIED stops BEFORE hitting Send (`key_calls == 0`)! */
+    M52WfMock m_deny = { .approve_gate = false };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wf_reloaded, &h, &m_deny, &ropts, NULL, &rep), (int)ROSIE_WF_STATUS_DENIED);
+    ASSERT_EQ_INT(m_deny.key_calls, 0);
+
+    /* 3) Think branch false -> stops quietly without touching Claude! */
+    M52WfMock m_spam = { .approve_gate = true };
+    rosie_strlcpy(m_spam.think_reply, "no", sizeof(m_spam.think_reply));
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wf_reloaded, &h, &m_spam, &ropts, NULL, &rep), (int)ROSIE_WF_STATUS_STOPPED_QUIETLY);
+    ASSERT_EQ_INT(m_spam.type_calls, 0);
+
+    /* 4) Dry-run executes 0 real clicks / types / keys! */
+    RosieWorkflowRunOpts dry_opts = { .dry_run = true };
+    M52WfMock m_dry = {0};
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wf_reloaded, &h, &m_dry, &dry_opts, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT(m_dry.bg_tab_calls, 0);
+    ASSERT_EQ_INT(m_dry.click_calls, 0);
+    ASSERT_EQ_INT(m_dry.type_calls, 0);
+    ASSERT_EQ_INT(m_dry.key_calls, 0);
+
+    /* 5) Native Foreground Lane: DEFERRED when scheduled while gaming, SELF-HEALS crop when button moved far! */
+    const int32_t W = 640, H = 480;
+    uint8_t *nframe = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    ASSERT_TRUE(nframe != NULL);
+    memset(nframe, 20, (size_t)W * (size_t)H * 3u);
+    m52_draw_distinct_button(nframe, W, H, 440, 320, 80, 40); /* Moved far away from (40,40)! */
+
+    const char *nat_yaml =
+        "name: \"Blender Export\"\n"
+        "lane: native_fg\n"
+        "gate: auto\n"
+        "steps:\n"
+        "  - id: focus_blender\n"
+        "    action: app\n"
+        "    app: \"blender\"\n"
+        "  - id: click_export\n"
+        "    action: click\n"
+        "    visual:\n"
+        "      app_id: \"blender\"\n"
+        "      norm_x: 0.062500\n"
+        "      norm_y: 0.083333\n"
+        "      norm_w: 0.125000\n"
+        "      norm_h: 0.083333\n"
+        "      dhash64: \"1122334455667788\"\n"
+        "      luma_mean: 120\n"
+        "      luma_contrast: 90\n"
+        "      intent: \"Export button\"\n";
+    RosieWorkflow nwf;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(nat_yaml, "blender-export", nat_path, &nwf));
+
+    /* Scheduled while busy -> DEFERRED (0 clicks!) */
+    M52WfMock mn = { .user_busy = true, .native_frame = nframe, .fw = W, .fh = H, .heal_x = 480, .heal_y = 340 };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&nwf, &h, &mn, &ropts, NULL, &rep), (int)ROSIE_WF_STATUS_DEFERRED);
+    ASSERT_EQ_INT(mn.native_click_calls, 0);
+
+    /* Idle -> Tier-3 Vision self-heals the moved button & persists updated dHash + norm coords! */
+    mn.user_busy = false;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&nwf, &h, &mn, &ropts, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT(mn.vision_ground_calls, 1);
+    ASSERT_EQ_INT(mn.native_click_calls, 1);
+    ASSERT_TRUE(rep.persisted_healed);
+
+    /* Run #2 from disk -> hits Tier-1 Patch-dHash with ZERO Vision calls! */
+    char *nat_healed = rosie_fs_read_file(nat_path, &flen);
+    ASSERT_TRUE(nat_healed != NULL);
+    RosieWorkflow nwf2;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(nat_healed, "blender-export", nat_path, &nwf2));
+    free(nat_healed);
+    mn.vision_ground_calls = 0;
+    mn.native_click_calls = 0;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&nwf2, &h, &mn, &ropts, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT(mn.vision_ground_calls, 0);
+    ASSERT_EQ_INT(mn.native_click_calls, 1);
+    ASSERT_STR_EQ(rep.log[1].tier, "Patch-dHash");
+
+    free(nframe);
+    rosie_fs_unlink(wf_path);
+    rosie_fs_unlink(nat_path);
+    free(wf_path);
+    free(nat_path);
+    return true;
+}
+
+typedef struct {
+    uint16_t port;
+    bool     stop;
+    int      bg_tab_hits;
+    int      anchor_click_hits;
+    int      anchor_type_hits;
+    int      anchor_key_hits;
+    int      anchor_extract_hits;
+    int      wait_calm_hits;
+    int      pick_hits;
+} M52BridgeV3Mock;
+
+static void m52_bridge_v3_client_run(M52BridgeV3Mock *mb) {
+    RosieSocket fd = rosie_sock_connect("127.0.0.1", (int)mb->port, 2000);
+    if (fd == ROSIE_INVALID_SOCKET) return;
+    const char *hs =
+        "GET /bridge HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if (!m17_raw_send_all(fd, (const uint8_t *)hs, strlen(hs))) { rosie_sock_close(fd); return; }
+
+    char rbuf[1024];
+    size_t rlen = 0u;
+    char *hend = NULL;
+    while (!hend && rlen < sizeof(rbuf) - 1u) {
+        if (!rosie_sock_wait_io(fd, true, false, 1500)) break;
+#ifdef _WIN32
+        int n = recv((SOCKET)fd, rbuf + rlen, (int)(sizeof(rbuf) - 1u - rlen), 0);
+#else
+        ssize_t n = recv(fd, rbuf + rlen, sizeof(rbuf) - 1u - rlen, 0);
+#endif
+        if (n <= 0) break;
+        rlen += (size_t)n;
+        rbuf[rlen] = '\0';
+        hend = strstr(rbuf, "\r\n\r\n");
+    }
+    if (!hend || !strstr(rbuf, "101")) { rosie_sock_close(fd); return; }
+
+    RosieWsReader r;
+    rosie_ws_reader_init(&r, false);
+    r.allow_text = true;
+    size_t hbytes = (size_t)(hend - rbuf) + 4u;
+    if (rlen > hbytes) rosie_ws_reader_push(&r, (const uint8_t *)(rbuf + hbytes), rlen - hbytes);
+
+    while (!mb->stop) {
+        RosieWsEvent ev = rosie_ws_reader_next(&r);
+        if (ev == ROSIE_WS_MSG_NONE) {
+            if (!rosie_sock_wait_io(fd, true, false, 40)) continue;
+            uint8_t tmp[2048];
+#ifdef _WIN32
+            int n = recv((SOCKET)fd, (char *)tmp, (int)sizeof(tmp), 0);
+#else
+            ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+#endif
+            if (n <= 0) break;
+            rosie_ws_reader_push(&r, tmp, (size_t)n);
+            continue;
+        }
+        if (ev != ROSIE_WS_MSG_TEXT) {
+            if (ev == ROSIE_WS_MSG_CLOSE || ev == ROSIE_WS_MSG_ERR) break;
+            continue;
+        }
+        char req[2048];
+        size_t cp = r.msg_len < sizeof(req) - 1u ? r.msg_len : sizeof(req) - 1u;
+        memcpy(req, r.msg_buf, cp);
+        req[cp] = '\0';
+
+        int id = 0;
+        const char *idp = strstr(req, "\"id\":");
+        if (idp) id = atoi(idp + 5);
+
+        char resp[1024] = "";
+        if (strstr(req, "\"op\":\"bg_tab\"")) {
+            mb->bg_tab_hits++;
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"tab_id\":42,\"url\":\"https://claude.ai/new\"}", id);
+        } else if (strstr(req, "\"op\":\"anchor_click\"")) {
+            mb->anchor_click_hits++;
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true}", id);
+        } else if (strstr(req, "\"op\":\"anchor_type\"")) {
+            mb->anchor_type_hits++;
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true}", id);
+        } else if (strstr(req, "\"op\":\"anchor_key\"")) {
+            mb->anchor_key_hits++;
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true}", id);
+        } else if (strstr(req, "\"op\":\"anchor_extract\"")) {
+            mb->anchor_extract_hits++;
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"text\":\"Extracted from background tab!\"}", id);
+        } else if (strstr(req, "\"op\":\"wait_calm\"")) {
+            mb->wait_calm_hits++;
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true,\"settled\":true}", id);
+        } else if (strstr(req, "\"op\":\"pick_element\"")) {
+            mb->pick_hits++;
+            snprintf(resp, sizeof(resp),
+                     "{\"id\":%d,\"ok\":true,\"url\":\"https://www.instagram.com/direct/inbox/\","
+                     "\"anchor\":{\"role\":\"textbox\",\"aria_label\":\"Message...\",\"landmark\":\"main\","
+                     "\"near_text\":\"Send\",\"contenteditable\":true,\"nth\":0}}", id);
+        } else {
+            snprintf(resp, sizeof(resp), "{\"id\":%d,\"ok\":true}", id);
+        }
+        uint8_t frame[1280];
+        size_t flen = rosie_ws_encode_frame(frame, sizeof(frame), ROSIE_WS_OP_TEXT, true,
+                                            (const uint8_t *)resp, strlen(resp));
+        if (flen > 0u) (void)m17_raw_send_all(fd, frame, flen);
+    }
+    rosie_ws_reader_clear(&r);
+    rosie_sock_close(fd);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI m52_br_thread(LPVOID p) { m52_bridge_v3_client_run((M52BridgeV3Mock *)p); return 0; }
+#else
+static void *m52_br_thread(void *p) { m52_bridge_v3_client_run((M52BridgeV3Mock *)p); return NULL; }
+#endif
+
+static bool test_core_m52c_bridge_v3_loopback_ws_e2e(void) {
+    RosieCuBridge *br = rosie_cu_bridge_start(0u);
+    ASSERT_TRUE(br != NULL);
+    M52BridgeV3Mock mb = { .port = rosie_cu_bridge_port(br) };
+
+#ifdef _WIN32
+    HANDLE th = CreateThread(NULL, 0, m52_br_thread, &mb, 0, NULL);
+#else
+    pthread_t th;
+    ASSERT_TRUE(pthread_create(&th, NULL, m52_br_thread, &mb) == 0);
+#endif
+    for (int i = 0; i < 60 && !rosie_cu_bridge_connected(br); i++) rosie_sleep_ms(20);
+    ASSERT_TRUE(rosie_cu_bridge_connected(br));
+
+    int32_t tab_id = 0;
+    ASSERT_TRUE(rosie_cu_bridge_bg_tab(br, "https://claude.ai/new", true, &tab_id, 2000));
+    ASSERT_EQ_INT((int)tab_id, 42);
+
+    RosieSemanticAnchor a = { .role = "textbox", .aria_label = "Message...", .landmark = "main", .contenteditable = true };
+    ASSERT_TRUE(rosie_cu_bridge_anchor_click(br, tab_id, &a, 2000));
+    ASSERT_TRUE(rosie_cu_bridge_anchor_type(br, tab_id, &a, "Hello from background lane!", true, 2000));
+    ASSERT_TRUE(rosie_cu_bridge_anchor_key(br, tab_id, &a, "Return", 2000));
+    ASSERT_TRUE(rosie_cu_bridge_wait_calm(br, tab_id, NULL, 1200, 3000));
+
+    char ext[128] = "";
+    ASSERT_TRUE(rosie_cu_bridge_anchor_extract(br, tab_id, &a, ext, sizeof(ext), 2000));
+    ASSERT_STR_EQ(ext, "Extracted from background tab!");
+
+    RosieSemanticAnchor picked;
+    char purl[128] = "";
+    ASSERT_TRUE(rosie_cu_bridge_pick_element(br, "Select DM box", &picked, purl, sizeof(purl), 2000));
+    ASSERT_STR_EQ(purl, "https://www.instagram.com/direct/inbox/");
+    ASSERT_STR_EQ(picked.role, "textbox");
+    ASSERT_STR_EQ(picked.aria_label, "Message...");
+    ASSERT_STR_EQ(picked.near_text, "Send");
+    ASSERT_TRUE(picked.contenteditable);
+
+    ASSERT_EQ_INT(mb.bg_tab_hits, 1);
+    ASSERT_EQ_INT(mb.anchor_click_hits, 1);
+    ASSERT_EQ_INT(mb.anchor_type_hits, 1);
+    ASSERT_EQ_INT(mb.anchor_key_hits, 1);
+    ASSERT_EQ_INT(mb.anchor_extract_hits, 1);
+    ASSERT_EQ_INT(mb.wait_calm_hits, 1);
+    ASSERT_EQ_INT(mb.pick_hits, 1);
+
+    mb.stop = true;
+    rosie_cu_bridge_stop(br);
+#ifdef _WIN32
+    WaitForSingleObject(th, 2000);
+    CloseHandle(th);
+#else
+    pthread_join(th, NULL);
+#endif
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -9153,6 +9840,9 @@ int main(void) {
     run_case("m44: Sentence-Streaming TTS Queue & Early-Speech Gate", test_core_m44_sentence_streaming_tts_and_queue_lifecycle);
     run_case("m49: Zero-Alloc Portable Kinetic Caption & Waterfall Core", test_core_m49_zero_alloc_portable_caption_engine);
     run_case("m51: Terminal Focus Fast-Path, Clipboard Paste & Queue Budget", test_core_m51_terminal_fastpath_clipboard_and_subtask_budget);
+    run_case("m52a: Workflow YAML Round-Trip, Vars & Native Crop dHash",       test_core_m52a_workflow_yaml_vars_and_native_crop_dhash);
+    run_case("m52b: Hybrid Workflow Engine E2E, Self-Heal, Gates & Guard",  test_core_m52b_workflow_engine_e2e_bg_lane_self_heal_and_gates);
+    run_case("m52c: Browser Bridge v3 Loopback WS E2E (BG Tab + Picker)",   test_core_m52c_bridge_v3_loopback_ws_e2e);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;
