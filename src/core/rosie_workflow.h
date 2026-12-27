@@ -23,6 +23,7 @@
 
 #include "core/rosie_cu_scene.h"
 #include "core/rosie_workflow_anchor.h"
+#include "core/rosie_workflow_recover.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -77,6 +78,7 @@ typedef enum {
     ROSIE_WF_STATUS_STOPPED_QUIETLY,
     ROSIE_WF_STATUS_DEFERRED,
     ROSIE_WF_STATUS_DENIED,
+    ROSIE_WF_STATUS_NEEDS_USER,   /* Blocked by login/2FA/CAPTCHA/permission -> needs human action */
     ROSIE_WF_STATUS_FAILED
 } RosieWorkflowStatus;
 
@@ -154,6 +156,7 @@ typedef struct {
     RosieWorkflowStatus  status;
     uint32_t             steps_executed;
     uint32_t             steps_healed;
+    uint32_t             steps_recovered;  /* Obstacles/modals cleared via Vision/Brain escalation */
     uint32_t             failed_step_idx;
     uint32_t             total_ms;
     bool                 persisted_healed;
@@ -177,6 +180,7 @@ typedef struct {
     bool (*browser_key)(void *ctx, int32_t tab_id, const RosieSemanticAnchor *anchor_opt,
                         const char *key, int timeout_ms);
     bool (*browser_scroll)(void *ctx, int32_t tab_id, int32_t dy, int timeout_ms);
+    bool (*browser_navigate)(void *ctx, int32_t tab_id, const char *url, int timeout_ms);
     bool (*browser_extract)(void *ctx, int32_t tab_id, const RosieSemanticAnchor *anchor_opt,
                             char *out, size_t out_cap, int timeout_ms);
     bool (*browser_wait_calm)(void *ctx, int32_t tab_id, const char *needle_opt,
@@ -200,17 +204,26 @@ typedef struct {
     bool (*native_scroll)(void *ctx, int32_t dy);
     void (*sleep_ms)(void *ctx, uint32_t ms);
 
-    /* Bounded Local AI Island (`think`) & Human-in-the-Loop Gate (`confirm`): */
+    /* Bounded Local AI Island (`think`), Stuck-Step Obstacle Diagnosis, & Confirmation Gate: */
     bool (*think_local)(void *ctx, const char *prompt, char *out, size_t out_cap);
+    /* Escalated ONLY when a deterministic step genuinely fails: inspects live background tab DOM
+     * (`is_browser == true`) or live veiled screenshot (`is_browser == false`) and returns a
+     * JSON `RosieWfRecoveryPlan` explaining what is blocking the step and how to clear it. */
+    bool (*diagnose_stuck_step)(void *ctx, bool is_browser, int32_t tab_id,
+                                const char *sys_prompt, const char *user_prompt,
+                                char *raw_json_out, size_t raw_cap);
     bool (*confirm_gate)(void *ctx, const char *prompt);
     void (*on_step_progress)(void *ctx, uint32_t step_idx, uint32_t total_steps,
                              const char *step_id, const char *note);
 } RosieWorkflowHost;
 
 typedef struct {
-    bool triggered_by_schedule; /* Enables automatic Game-Guard deferral for Lane B */
-    bool dry_run;               /* Forces dry-run across every mutating step */
-    bool persist_healed;        /* Auto-saves healed anchors back to `wf->path` (default true) */
+    bool     triggered_by_schedule;   /* Enables automatic Game-Guard deferral for Lane B */
+    bool     dry_run;                 /* Forces dry-run across every mutating step */
+    bool     persist_healed;          /* Auto-saves healed anchors back to `wf->path` (default true) */
+    bool     disable_obstacle_recovery; /* Opt-out of stuck-step Vision/Brain escalation */
+    uint32_t max_step_recoveries;     /* 0 -> default 2 obstacle clearances per stuck step */
+    uint32_t max_total_recoveries;    /* 0 -> default 4 obstacle clearances per workflow run */
 } RosieWorkflowRunOpts;
 
 /* Directory & persistence helpers (~/.config/rosie/workflows or %APPDATA%\Rosie\workflows) */

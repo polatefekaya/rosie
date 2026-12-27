@@ -147,6 +147,9 @@ bool rosie_cu_bridge_anchor_extract(RosieCuBridge *b, int32_t tab_id,
 /* Scroll `tab_id` vertically (`dy > 0` down, `dy < 0` up) without focusing the tab. */
 bool rosie_cu_bridge_scroll_tab(RosieCuBridge *b, int32_t tab_id, int32_t dy, int timeout_ms);
 
+/* Navigate a specific background `tab_id` to `url` without focusing the tab. */
+bool rosie_cu_bridge_navigate_tab(RosieCuBridge *b, int32_t tab_id, const char *url, int timeout_ms);
+
 /* Wait via MutationObserver on `tab_id` until `needle_opt` appears (if non-empty) OR DOM stays
  * quiet for `quiet_ms` (e.g. waiting for streaming LLM replies to finish!). */
 bool rosie_cu_bridge_wait_calm(RosieCuBridge *b, int32_t tab_id,

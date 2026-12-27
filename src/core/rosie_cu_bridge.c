@@ -1457,6 +1457,22 @@ bool rosie_cu_bridge_scroll_tab(RosieCuBridge *b, int32_t tab_id, int32_t dy, in
     return ok;
 }
 
+bool rosie_cu_bridge_navigate_tab(RosieCuBridge *b, int32_t tab_id, const char *url, int timeout_ms) {
+    if (!b || !url || !*url) return false;
+    RosieStr body;
+    rosie_str_init(&body, strlen(url) + 96u);
+    rosie_str_append_fmt(&body, "\"op\":\"navigate\",\"tab_id\":%d,\"url\":\"", (int)tab_id);
+    rosie_json_append_escaped(&body, url);
+    rosie_str_append_char(&body, '"');
+    char *resp = bridge_rpc_call(b, body.data ? body.data : "", timeout_ms > 0 ? timeout_ms : 8000);
+    rosie_str_clear(&body);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
 bool rosie_cu_bridge_wait_calm(RosieCuBridge *b, int32_t tab_id,
                                const char *needle_opt, int quiet_ms, int timeout_ms) {
     if (!b) return false;

@@ -3,6 +3,7 @@
 #include "core/rosie_skills.h"
 #include "core/rosie_voice_cmd.h"
 #include "core/rosie_workflow.h"
+#include "core/rosie_workflow_recover.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -55,6 +56,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     rosie_wf_vars_set(&vars, "x", "val");
     char exp[256];
     (void)rosie_wf_expand_vars(&vars, s, exp, sizeof(exp));
+
+    RosieWfRecoveryPlan plan;
+    if (rosie_wf_recover_parse_plan(s, &plan)) {
+        char rsn[128] = "";
+        (void)rosie_wf_recover_is_safe_autonomous(&plan, rsn, sizeof(rsn));
+    }
 
     free(s);
     return 0;

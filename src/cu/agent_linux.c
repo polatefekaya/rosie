@@ -3422,6 +3422,11 @@ static bool wf_browser_scroll(void *ctx, int32_t tab_id, int32_t dy, int timeout
     return la && la->bridge && rosie_cu_bridge_scroll_tab(la->bridge, tab_id, dy, timeout_ms);
 }
 
+static bool wf_browser_navigate(void *ctx, int32_t tab_id, const char *url, int timeout_ms) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_navigate_tab(la->bridge, tab_id, url, timeout_ms);
+}
+
 static bool wf_browser_extract(void *ctx, int32_t tab_id, const RosieSemanticAnchor *aopt,
                                char *out, size_t out_cap, int timeout_ms) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
@@ -3573,6 +3578,112 @@ static bool wf_think_local(void *ctx, const char *prompt, char *out, size_t out_
     return lx_decide_next_stream(la, k_wf_think_sys, prompt, NULL, NULL, out, out_cap);
 }
 
+/* Stuck-Step Vision/Brain Escalator for Linux Host:
+ *   - Browser BG Lane: inspects live background `tab_id` DOM elements + visible text (0 focus steal!)
+ *     and asks Dynamic Brain (`Qwen3.5-9B`) to diagnose any modal/popup/login wall.
+ *   - Native Desktop Lane: captures a clean veiled screenshot (Rosie invisible!) + PP-OCRv4 text and
+ *     asks Multimodal Vision (`Qwen3.5-9B` vision -> Gemma 4 Vision fallback) what is blocking the UI! */
+static bool wf_diagnose_stuck_step(void *ctx, bool is_browser, int32_t tab_id,
+                                   const char *sys_prompt, const char *user_prompt,
+                                   char *raw_json_out, size_t raw_cap) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la || !sys_prompt || !user_prompt || !raw_json_out || raw_cap == 0u) return false;
+    raw_json_out[0] = '\0';
+
+    if (is_browser) {
+        RosieStr enriched;
+        rosie_str_init(&enriched, 2400u);
+        rosie_str_append(&enriched, user_prompt);
+        if (la->bridge && rosie_cu_bridge_connected(la->bridge)) {
+            RosieSceneGraph *sc = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
+            if (sc && rosie_cu_bridge_observe_tab(la->bridge, tab_id, sc, 2000)) {
+                rosie_str_append_fmt(&enriched, "\nTAB_URL: %.180s\nTAB_TITLE: %.120s\nLIVE_ELEMENTS:\n",
+                                     sc->url, sc->title);
+                uint32_t lim = sc->n_nodes < 36u ? sc->n_nodes : 36u;
+                for (uint32_t i = 0u; i < lim; i++) {
+                    rosie_str_append_fmt(&enriched, "  - role=%d label=\"%.72s\"\n",
+                                         (int)sc->nodes[i].role, sc->nodes[i].label);
+                }
+            }
+            free(sc);
+            char page_txt[700] = "";
+            if (rosie_cu_bridge_anchor_extract(la->bridge, tab_id, NULL, page_txt, sizeof(page_txt), 1500) &&
+                page_txt[0]) {
+                rosie_str_append_fmt(&enriched, "VISIBLE_TEXT:\n%.650s\n", page_txt);
+            }
+        }
+        bool ok = lx_decide_next_stream(la, sys_prompt, enriched.data ? enriched.data : user_prompt,
+                                        NULL, NULL, raw_json_out, raw_cap);
+        rosie_str_clear(&enriched);
+        return ok;
+    }
+
+    /* Native Lane: veiled full-screen visual capture + PP-OCRv4 context -> Multimodal Vision! */
+    uint8_t *rgb = NULL;
+    int32_t W = 0, H = 0;
+    if (!capture_rgb_veiled(la, &rgb, &W, &H) || !rgb || W <= 0 || H <= 0) {
+        return lx_decide_next_stream(la, sys_prompt, user_prompt, NULL, NULL, raw_json_out, raw_cap);
+    }
+
+    char ocr_snippet[700] = "";
+    (void)wf_ocr_read_rect(la, rgb, W, H, (RosieCuRect){ 0, 0, W, H }, ocr_snippet, sizeof(ocr_snippet));
+    RosieStr enriched;
+    rosie_str_init(&enriched, 2048u);
+    rosie_str_append(&enriched, user_prompt);
+    if (ocr_snippet[0]) {
+        rosie_str_append_fmt(&enriched, "\nVISIBLE_SCREEN_OCR:\n%.650s\n", ocr_snippet);
+    }
+
+    int32_t dw = W, dh = H;
+    const int32_t max_edge = 1280;
+    if (dw > max_edge || dh > max_edge) {
+        if (dw >= dh) { dh = (int32_t)((int64_t)dh * max_edge / dw); dw = max_edge; }
+        else          { dw = (int32_t)((int64_t)dw * max_edge / dh); dh = max_edge; }
+        if (dw < 32) dw = 32;
+        if (dh < 32) dh = 32;
+    }
+    uint8_t *vbuf = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
+    bool r_ok = vbuf && rosie_cu_rgb_resize_bilinear(rgb, W, H, vbuf, dw, dh);
+    free(rgb);
+
+    pthread_mutex_lock(&la->cfg_mu);
+    VoxConfig cfg_copy = la->cfg;
+    pthread_mutex_unlock(&la->cfg_mu);
+
+    bool ok = false;
+    if (r_ok && la->brain && rosie_vision_specialist_has_vision(la->brain)) {
+        pthread_mutex_lock(&la->vram_slot_mu);
+        lx_prepare_vram_for_brain(la, &cfg_copy);
+        ok = rosie_vision_specialist_ask_vision(la->brain, vbuf, dw, dh, sys_prompt,
+                                                enriched.data ? enriched.data : user_prompt,
+                                                0.0f, 260, false, raw_json_out, raw_cap);
+        pthread_mutex_unlock(&la->vram_slot_mu);
+        if (ok && raw_json_out[0]) {
+            g_idle_add_full(G_PRIORITY_DEFAULT, schedule_brain_idle_main, la, NULL);
+        }
+    }
+#ifdef ROSIE_HAS_MTMD
+    if (!ok && r_ok) {
+        RosieScreenImage simg = { .rgb = vbuf, .width = dw, .height = dh };
+        char *resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt,
+                                                 enriched.data ? enriched.data : user_prompt,
+                                                 &simg, 0.0f, 260, NULL, NULL);
+        if (resp && *resp) {
+            rosie_strlcpy(raw_json_out, resp, raw_cap);
+            ok = true;
+        }
+        free(resp);
+    }
+#endif
+    free(vbuf);
+    if (!ok) {
+        ok = lx_decide_next_stream(la, sys_prompt, enriched.data ? enriched.data : user_prompt,
+                                   NULL, NULL, raw_json_out, raw_cap);
+    }
+    rosie_str_clear(&enriched);
+    return ok && raw_json_out[0] != '\0';
+}
+
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t  cv;
@@ -3638,10 +3749,11 @@ static void write_workflow_report_json(const RosieWorkflow *wf, const RosieWorkf
     rosie_str_append(&js, "\",\"slug\":\"");
     rosie_json_append_escaped(&js, wf->slug);
     rosie_str_append_fmt(&js, "\",\"lane\":\"%s\",\"status\":\"%s\",\"steps_executed\":%u,"
-                         "\"steps_total\":%u,\"steps_healed\":%u,\"total_ms\":%u,\"summary\":\"",
+                         "\"steps_total\":%u,\"steps_healed\":%u,\"steps_recovered\":%u,\"total_ms\":%u,\"summary\":\"",
                          rosie_workflow_lane_name(wf->lane),
                          rosie_workflow_status_name(rep->status),
-                         rep->steps_executed, wf->n_steps, rep->steps_healed, rep->total_ms);
+                         rep->steps_executed, wf->n_steps, rep->steps_healed,
+                         rep->steps_recovered, rep->total_ms);
     rosie_json_append_escaped(&js, rep->summary);
     rosie_str_append(&js, "\",\"steps\":[");
     for (uint32_t i = 0u; i < rep->log_count; i++) {
@@ -3681,6 +3793,7 @@ static void *wf_runner_thread(void *arg) {
         .browser_type        = wf_browser_type,
         .browser_key         = wf_browser_key,
         .browser_scroll      = wf_browser_scroll,
+        .browser_navigate    = wf_browser_navigate,
         .browser_extract     = wf_browser_extract,
         .browser_wait_calm   = wf_browser_wait_calm,
         .heal_browser_anchor = wf_heal_browser_anchor,
@@ -3695,6 +3808,7 @@ static void *wf_runner_thread(void *arg) {
         .native_scroll       = wf_native_scroll,
         .sleep_ms            = tb_host_sleep,
         .think_local         = wf_think_local,
+        .diagnose_stuck_step = wf_diagnose_stuck_step,
         .confirm_gate        = wf_confirm_gate,
     };
 
@@ -3710,8 +3824,12 @@ static void *wf_runner_thread(void *arg) {
         fprintf(stderr, "rosie-workflow: %s\n", rep->summary);
         fflush(stderr);
         if (rep->status != ROSIE_WF_STATUS_STOPPED_QUIETLY) {
-            lx_notify_user(job->la, "Rosie Workflow", rep->summary,
-                           rep->status == ROSIE_WF_STATUS_FAILED, false);
+            bool urgent = (rep->status == ROSIE_WF_STATUS_FAILED ||
+                           rep->status == ROSIE_WF_STATUS_NEEDS_USER);
+            lx_notify_user(job->la,
+                           rep->status == ROSIE_WF_STATUS_NEEDS_USER ? "Rosie Workflow Needs Attention"
+                                                                     : "Rosie Workflow",
+                           rep->summary, urgent, false);
         }
         free(rep);
     }

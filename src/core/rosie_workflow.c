@@ -61,6 +61,7 @@ const char *rosie_workflow_status_name(RosieWorkflowStatus status) {
         case ROSIE_WF_STATUS_STOPPED_QUIETLY: return "stopped_quietly";
         case ROSIE_WF_STATUS_DEFERRED:        return "deferred";
         case ROSIE_WF_STATUS_DENIED:          return "denied";
+        case ROSIE_WF_STATUS_NEEDS_USER:      return "needs_user";
         case ROSIE_WF_STATUS_FAILED:          return "failed";
     }
     return "failed";
@@ -829,6 +830,325 @@ static bool step_targets_browser(const RosieWorkflow *wf, const RosieWorkflowSte
     return wf->lane == ROSIE_WF_LANE_BROWSER_BG;
 }
 
+static void workflow_sleep(const RosieWorkflowHost *host, void *hctx, uint32_t ms) {
+    if (host && host->sleep_ms) host->sleep_ms(hctx, ms);
+    else rosie_sleep_ms((int)ms);
+}
+
+static const char *step_target_description(const RosieWorkflowStep *st) {
+    if (!st) return "";
+    if (st->has_semantic) {
+        if (st->semantic.fallback_intent[0]) return st->semantic.fallback_intent;
+        if (st->semantic.aria_label[0])      return st->semantic.aria_label;
+        if (st->semantic.text_hint[0])       return st->semantic.text_hint;
+        if (st->semantic.role[0])            return st->semantic.role;
+    }
+    if (st->has_visual) {
+        if (st->visual.intent[0])    return st->visual.intent;
+        if (st->visual.ocr_label[0]) return st->visual.ocr_label;
+        if (st->visual.app_id[0])    return st->visual.app_id;
+    }
+    if (st->until_text[0]) return st->until_text;
+    if (st->url[0])        return st->url;
+    if (st->app_id[0])     return st->app_id;
+    return st->id;
+}
+
+/* Execute ONE deterministic UI step (`click`, `type`, `extract`, or `wait`) — shared cleanly
+ * between the initial happy-path attempt and post-obstacle-recovery retries (DRY!). */
+static bool execute_ui_step(RosieWorkflowStep *st, bool is_browser, int32_t tab_id,
+                            const RosieWorkflowHost *host, void *host_ctx,
+                            RosieWorkflowVars *vars,
+                            const char **tier_out, bool *healed_out,
+                            char *note_out, size_t note_cap,
+                            bool *stop_quietly_out) {
+    *healed_out = false;
+    if (stop_quietly_out) *stop_quietly_out = false;
+    note_out[0] = '\0';
+
+    switch (st->kind) {
+        case ROSIE_WF_STEP_CLICK: {
+            if (is_browser) {
+                *tier_out = "Bridge-Anchor";
+                if (host->browser_click && host->browser_click(host_ctx, tab_id, &st->semantic, 2500)) {
+                    return true;
+                }
+                if (st->semantic.fallback_intent[0] && host->heal_browser_anchor) {
+                    RosieSemanticAnchor new_a;
+                    if (host->heal_browser_anchor(host_ctx, tab_id, st->semantic.fallback_intent, &new_a) &&
+                        host->browser_click && host->browser_click(host_ctx, tab_id, &new_a, 2500)) {
+                        if (!new_a.fallback_intent[0]) {
+                            rosie_strlcpy(new_a.fallback_intent, st->semantic.fallback_intent,
+                                          sizeof(new_a.fallback_intent));
+                        }
+                        st->semantic = new_a;
+                        *tier_out = "Self-Healed";
+                        *healed_out = true;
+                        rosie_strlcpy(note_out, "healed browser anchor", note_cap);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            int32_t cx = -1, cy = -1;
+            if (resolve_native_visual_target(&st->visual, host, host_ctx, &cx, &cy, tier_out, healed_out) &&
+                host->native_click && host->native_click(host_ctx, cx, cy)) {
+                snprintf(note_out, note_cap, "clicked (%d,%d)", (int)cx, (int)cy);
+                return true;
+            }
+            return false;
+        }
+
+        case ROSIE_WF_STEP_TYPE: {
+            char payload[ROSIE_WF_VAR_VAL_CAP];
+            rosie_wf_expand_vars(vars, st->text, payload, sizeof(payload));
+            if (is_browser) {
+                *tier_out = "Bridge-Anchor";
+                if (host->browser_type &&
+                    host->browser_type(host_ctx, tab_id, &st->semantic, payload, st->submit, 3000)) {
+                    return true;
+                }
+                if (st->semantic.fallback_intent[0] && host->heal_browser_anchor) {
+                    RosieSemanticAnchor new_a;
+                    if (host->heal_browser_anchor(host_ctx, tab_id, st->semantic.fallback_intent, &new_a) &&
+                        host->browser_type &&
+                        host->browser_type(host_ctx, tab_id, &new_a, payload, st->submit, 3000)) {
+                        if (!new_a.fallback_intent[0]) {
+                            rosie_strlcpy(new_a.fallback_intent, st->semantic.fallback_intent,
+                                          sizeof(new_a.fallback_intent));
+                        }
+                        st->semantic = new_a;
+                        *tier_out = "Self-Healed";
+                        *healed_out = true;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            int32_t cx = -1, cy = -1;
+            bool focused = !st->has_visual ||
+                           (resolve_native_visual_target(&st->visual, host, host_ctx,
+                                                         &cx, &cy, tier_out, healed_out) &&
+                            host->native_click && host->native_click(host_ctx, cx, cy));
+            return focused && host->native_type && host->native_type(host_ctx, payload, st->submit);
+        }
+
+        case ROSIE_WF_STEP_EXTRACT: {
+            char extracted[ROSIE_WF_VAR_VAL_CAP] = "";
+            bool ok = false;
+            if (is_browser) {
+                *tier_out = "Bridge-Extract";
+                const RosieSemanticAnchor *aopt = st->has_semantic ? &st->semantic : NULL;
+                ok = host->browser_extract &&
+                     host->browser_extract(host_ctx, tab_id, aopt, extracted, sizeof(extracted), 3000);
+                if (!ok && st->has_semantic && st->semantic.fallback_intent[0] && host->heal_browser_anchor) {
+                    RosieSemanticAnchor new_a;
+                    if (host->heal_browser_anchor(host_ctx, tab_id, st->semantic.fallback_intent, &new_a) &&
+                        host->browser_extract &&
+                        host->browser_extract(host_ctx, tab_id, &new_a, extracted, sizeof(extracted), 3000)) {
+                        if (!new_a.fallback_intent[0]) {
+                            rosie_strlcpy(new_a.fallback_intent, st->semantic.fallback_intent,
+                                          sizeof(new_a.fallback_intent));
+                        }
+                        st->semantic = new_a;
+                        *tier_out = "Self-Healed";
+                        *healed_out = true;
+                        ok = true;
+                    }
+                }
+            } else {
+                *tier_out = "Native-OCR";
+                uint8_t *rgb = NULL;
+                int32_t W = 0, H = 0;
+                if (host->capture_rgb && host->ocr_read_rect &&
+                    host->capture_rgb(host_ctx, &rgb, &W, &H) && rgb && W > 0 && H > 0) {
+                    RosieCuRect r = { 0, 0, W, H };
+                    if (st->has_visual && st->visual.norm_w > 0.001f && st->visual.norm_h > 0.001f) {
+                        r.x = (int32_t)(st->visual.norm_x * (float)W + 0.5f);
+                        r.y = (int32_t)(st->visual.norm_y * (float)H + 0.5f);
+                        r.w = (int32_t)(st->visual.norm_w * (float)W + 0.5f);
+                        r.h = (int32_t)(st->visual.norm_h * (float)H + 0.5f);
+                    }
+                    ok = host->ocr_read_rect(host_ctx, rgb, W, H, r, extracted, sizeof(extracted));
+                    free(rgb);
+                }
+            }
+            if (ok && st->into_var[0]) {
+                rosie_wf_vars_set(vars, st->into_var, extracted);
+                snprintf(note_out, note_cap, "%s = %zu chars", st->into_var, strlen(extracted));
+            }
+            return ok;
+        }
+
+        case ROSIE_WF_STEP_WAIT: {
+            char needle[128];
+            rosie_wf_expand_vars(vars, st->until_text, needle, sizeof(needle));
+            int q_ms = st->quiet_ms > 0 ? st->quiet_ms : 1500;
+            int t_ms = st->timeout_ms > 0 ? st->timeout_ms : 15000;
+            bool ok = false;
+            if (is_browser && host->browser_wait_calm) {
+                *tier_out = "Bridge-Wait";
+                ok = host->browser_wait_calm(host_ctx, tab_id, needle[0] ? needle : NULL, q_ms, t_ms);
+            } else {
+                *tier_out = "Wait";
+                uint32_t wait_ms = (uint32_t)(q_ms < t_ms ? q_ms : t_ms);
+                workflow_sleep(host, host_ctx, wait_ms);
+                ok = true;
+            }
+            if (!ok) {
+                if (st->on_timeout == ROSIE_WF_ON_FAIL_STOP_QUIETLY) {
+                    if (stop_quietly_out) *stop_quietly_out = true;
+                    return false;
+                }
+                if (st->on_timeout == ROSIE_WF_ON_FAIL_CONTINUE) {
+                    rosie_strlcpy(note_out, "wait timed out (continuing)", note_cap);
+                    return true;
+                }
+            }
+            return ok;
+        }
+
+        default:
+            return false;
+    }
+}
+
+/* Execute ONE safety-verified obstacle clearance action (modal dismiss or safe nav hop). */
+static bool execute_recovery_action(const RosieWfRecoveryPlan *plan, bool is_browser, int32_t tab_id,
+                                    const RosieWorkflowHost *host, void *host_ctx) {
+    if (!plan || !host) return false;
+    switch (plan->action) {
+        case ROSIE_WF_RACT_KEY:
+            if (is_browser && host->browser_key) {
+                return host->browser_key(host_ctx, tab_id, NULL, plan->key, 2000);
+            }
+            return host->native_key && host->native_key(host_ctx, plan->key);
+
+        case ROSIE_WF_RACT_CLICK_ANCHOR:
+            if (is_browser && host->browser_click) {
+                return host->browser_click(host_ctx, tab_id, &plan->anchor, 2500);
+            }
+            return false;
+
+        case ROSIE_WF_RACT_CLICK_TARGET: {
+            if (is_browser && host->browser_click && plan->target[0]) {
+                RosieSemanticAnchor tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                rosie_strlcpy(tmp.text_hint, plan->target, sizeof(tmp.text_hint));
+                rosie_strlcpy(tmp.aria_label, plan->target, sizeof(tmp.aria_label));
+                return host->browser_click(host_ctx, tab_id, &tmp, 2500);
+            }
+            /* Native click: try 0-VRAM OCR label first, then Vision Specialist grounding! */
+            int32_t cx = -1, cy = -1;
+            bool found = false;
+            if (host->capture_rgb && host->ocr_find_label && plan->target[0]) {
+                uint8_t *rgb = NULL;
+                int32_t W = 0, H = 0;
+                if (host->capture_rgb(host_ctx, &rgb, &W, &H) && rgb && W > 0 && H > 0) {
+                    found = host->ocr_find_label(host_ctx, rgb, W, H, plan->target, &cx, &cy);
+                    free(rgb);
+                }
+            }
+            if (!found && host->vision_ground && plan->target[0]) {
+                found = host->vision_ground(host_ctx, plan->target, &cx, &cy);
+            }
+            return found && host->native_click && host->native_click(host_ctx, cx, cy);
+        }
+
+        case ROSIE_WF_RACT_NAVIGATE:
+            return is_browser && host->browser_navigate &&
+                   host->browser_navigate(host_ctx, tab_id, plan->target, 8000);
+
+        case ROSIE_WF_RACT_NONE:
+        default:
+            return false;
+    }
+}
+
+/* Bounded Stuck-Step Vision/Brain Escalator ("Bro, we're stuck — what's going on here?"):
+ * Returns:
+ *   1 -> obstacle cleared AND retrying the original deterministic step SUCCEEDED!
+ *   2 -> NEEDS_USER (login/2FA/CAPTCHA/payment/safety block) — workflow must pause for human!
+ *   0 -> still failed (unrecoverable or recovery budget exhausted; `diag_out` holds plain diagnosis) */
+static int attempt_stuck_step_recovery(const RosieWorkflow *wf, RosieWorkflowStep *st,
+                                       bool is_browser, int32_t tab_id,
+                                       const RosieWorkflowHost *host, void *host_ctx,
+                                       RosieWorkflowVars *vars,
+                                       uint32_t max_step_rec, uint32_t *total_rec_io,
+                                       uint32_t max_total_rec,
+                                       const char **tier_io, bool *healed_io,
+                                       char *diag_out, size_t diag_cap) {
+    if (!wf || !st || !host || !host->diagnose_stuck_step) return 0;
+    if (diag_out && diag_cap > 0u) diag_out[0] = '\0';
+
+    const char *app_or_url = is_browser ? (st->tab_alias[0] ? st->tab_alias : "browser tab")
+                                        : (st->visual.app_id[0] ? st->visual.app_id : "desktop app");
+
+    for (uint32_t att = 1u; att <= max_step_rec && *total_rec_io < max_total_rec; att++) {
+        char uprompt[2048];
+        rosie_wf_recover_build_prompt(wf->name, st->id, rosie_workflow_step_kind_name(st->kind),
+                                      step_target_description(st), app_or_url, NULL,
+                                      att, max_step_rec, uprompt, sizeof(uprompt));
+        char raw[1024] = "";
+        if (!host->diagnose_stuck_step(host_ctx, is_browser, tab_id,
+                                       rosie_wf_recover_system_prompt(), uprompt, raw, sizeof(raw))) {
+            break;
+        }
+        RosieWfRecoveryPlan plan;
+        if (!rosie_wf_recover_parse_plan(raw, &plan)) {
+            break;
+        }
+
+        if (plan.kind == ROSIE_WF_OBS_NEEDS_USER) {
+            if (diag_out && diag_cap > 0u) {
+                rosie_strlcpy(diag_out, plan.diagnosis[0] ? plan.diagnosis : "Human intervention required",
+                              diag_cap);
+            }
+            return 2;
+        }
+        if (plan.kind == ROSIE_WF_OBS_UNRECOVERABLE) {
+            if (diag_out && diag_cap > 0u) {
+                rosie_strlcpy(diag_out, plan.diagnosis[0] ? plan.diagnosis : "Unrecoverable obstacle",
+                              diag_cap);
+            }
+            return 0;
+        }
+
+        /* Hard Deterministic Safety Gate: NEVER let LLM bypass auth/CAPTCHA/payments/destructive UI! */
+        char safety_reason[160] = "";
+        if (!rosie_wf_recover_is_safe_autonomous(&plan, safety_reason, sizeof(safety_reason))) {
+            if (diag_out && diag_cap > 0u) {
+                snprintf(diag_out, diag_cap, "%.96s (%.56s)",
+                         plan.diagnosis[0] ? plan.diagnosis : "Needs human review", safety_reason);
+            }
+            return 2; /* Promote safely to NEEDS_USER without clicking! */
+        }
+
+        (*total_rec_io)++;
+        if (!execute_recovery_action(&plan, is_browser, tab_id, host, host_ctx)) {
+            if (diag_out && diag_cap > 0u) {
+                rosie_strlcpy(diag_out, plan.diagnosis[0] ? plan.diagnosis : "Recovery action failed", diag_cap);
+            }
+            continue;
+        }
+
+        /* Brief settle for modal close / page redraw, then retry original deterministic step! */
+        workflow_sleep(host, host_ctx, 250u);
+        bool stop_q = false;
+        char retry_note[160] = "";
+        if (execute_ui_step(st, is_browser, tab_id, host, host_ctx, vars,
+                            tier_io, healed_io, retry_note, sizeof(retry_note), &stop_q)) {
+            *tier_io = "Obstacle-Cleared";
+            if (diag_out && diag_cap > 0u) {
+                snprintf(diag_out, diag_cap, "cleared: %.120s",
+                         plan.diagnosis[0] ? plan.diagnosis : rosie_wf_obstacle_kind_name(plan.kind));
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
 RosieWorkflowStatus rosie_workflow_run(RosieWorkflow              *wf,
                                        const RosieWorkflowHost    *host,
                                        void                       *host_ctx,
@@ -845,8 +1165,19 @@ RosieWorkflowStatus rosie_workflow_run(RosieWorkflow              *wf,
         return rep->status;
     }
 
-    RosieWorkflowRunOpts opts = { .triggered_by_schedule = false, .dry_run = false, .persist_healed = true };
-    if (opts_opt) opts = *opts_opt;
+    RosieWorkflowRunOpts opts = {
+        .triggered_by_schedule     = false,
+        .dry_run                   = false,
+        .persist_healed            = true,
+        .disable_obstacle_recovery = false,
+        .max_step_recoveries       = 2u,
+        .max_total_recoveries      = 4u,
+    };
+    if (opts_opt) {
+        opts = *opts_opt;
+        if (opts.max_step_recoveries == 0u)  opts.max_step_recoveries  = 2u;
+        if (opts.max_total_recoveries == 0u) opts.max_total_recoveries = 4u;
+    }
     if (wf->default_gate == ROSIE_WF_GATE_DRY_RUN) opts.dry_run = true;
 
     /* Game-Guard / Presence Deferral:
@@ -866,6 +1197,7 @@ RosieWorkflowStatus rosie_workflow_run(RosieWorkflow              *wf,
 
     TabBinding tabs[ROSIE_WF_MAX_TABS];
     uint32_t n_tabs = 0u;
+    uint32_t total_recoveries = 0u;
     int64_t t_start = rosie_time_monotonic_us();
     bool skip_next = false;
 
@@ -927,77 +1259,60 @@ RosieWorkflowStatus rosie_workflow_run(RosieWorkflow              *wf,
                 break;
             }
 
-            case ROSIE_WF_STEP_CLICK: {
+            case ROSIE_WF_STEP_CLICK:
+            case ROSIE_WF_STEP_TYPE:
+            case ROSIE_WF_STEP_WAIT:
+            case ROSIE_WF_STEP_EXTRACT: {
                 if (opts.dry_run) {
                     tier = "DryRun";
                     ok = true;
-                    snprintf(note, sizeof(note), "would click %s",
-                             st->has_semantic ? st->semantic.aria_label : st->visual.intent);
-                } else if (is_browser) {
-                    tier = "Bridge-Anchor";
-                    if (host->browser_click && host->browser_click(host_ctx, tab_id, &st->semantic, 2500)) {
-                        ok = true;
-                    } else if (st->semantic.fallback_intent[0] && host->heal_browser_anchor) {
-                        RosieSemanticAnchor new_a;
-                        if (host->heal_browser_anchor(host_ctx, tab_id, st->semantic.fallback_intent, &new_a) &&
-                            host->browser_click && host->browser_click(host_ctx, tab_id, &new_a, 2500)) {
-                            if (!new_a.fallback_intent[0]) {
-                                rosie_strlcpy(new_a.fallback_intent, st->semantic.fallback_intent,
-                                              sizeof(new_a.fallback_intent));
-                            }
-                            st->semantic = new_a;
-                            tier = "Self-Healed";
-                            healed = true;
-                            ok = true;
-                            rosie_strlcpy(note, "healed browser anchor", sizeof(note));
-                        }
+                    if (st->kind == ROSIE_WF_STEP_EXTRACT && st->into_var[0]) {
+                        rosie_wf_vars_set(vars, st->into_var, "(dry-run-sample)");
                     }
-                } else {
-                    int32_t cx = -1, cy = -1;
-                    if (resolve_native_visual_target(&st->visual, host, host_ctx, &cx, &cy, &tier, &healed) &&
-                        host->native_click && host->native_click(host_ctx, cx, cy)) {
-                        ok = true;
-                        snprintf(note, sizeof(note), "clicked (%d,%d)", (int)cx, (int)cy);
-                    }
+                    snprintf(note, sizeof(note), "would %s %.80s",
+                             rosie_workflow_step_kind_name(st->kind), step_target_description(st));
+                    break;
                 }
-                break;
-            }
-
-            case ROSIE_WF_STEP_TYPE: {
-                char payload[ROSIE_WF_VAR_VAL_CAP];
-                rosie_wf_expand_vars(vars, st->text, payload, sizeof(payload));
-                if (opts.dry_run) {
-                    tier = "DryRun";
-                    ok = true;
-                    snprintf(note, sizeof(note), "would type %.80s", payload);
-                } else if (is_browser) {
-                    tier = "Bridge-Anchor";
-                    if (host->browser_type &&
-                        host->browser_type(host_ctx, tab_id, &st->semantic, payload, st->submit, 3000)) {
+                bool stop_quietly = false;
+                ok = execute_ui_step(st, is_browser, tab_id, host, host_ctx, vars,
+                                     &tier, &healed, note, sizeof(note), &stop_quietly);
+                if (!ok && stop_quietly) {
+                    uint32_t sms = (uint32_t)((rosie_time_monotonic_us() - s_t0) / 1000);
+                    push_step_log(rep, i, st->id, tier, true, false, sms, "stopped quietly on wait timeout");
+                    rep->steps_executed++;
+                    rep->status = ROSIE_WF_STATUS_STOPPED_QUIETLY;
+                    rep->total_ms = (uint32_t)((rosie_time_monotonic_us() - t_start) / 1000);
+                    snprintf(rep->summary, sizeof(rep->summary),
+                             "Workflow \"%.64s\" stopped quietly at step %.32s (nothing new).", wf->name, st->id);
+                    return rep->status;
+                }
+                /* Stuck-Step Obstacle Recovery Escalator (0 LLM calls on happy path!):
+                 * When a deterministic step genuinely fails, ask Vision/Brain what modal, popup,
+                 * splash screen, or login wall is blocking it — dismiss safely or pause for user! */
+                if (!ok && !opts.disable_obstacle_recovery && host->diagnose_stuck_step) {
+                    char diag[160] = "";
+                    int rstat = attempt_stuck_step_recovery(wf, st, is_browser, tab_id, host, host_ctx,
+                                                            vars, opts.max_step_recoveries,
+                                                            &total_recoveries, opts.max_total_recoveries,
+                                                            &tier, &healed, diag, sizeof(diag));
+                    if (rstat == 1) {
                         ok = true;
-                    } else if (st->semantic.fallback_intent[0] && host->heal_browser_anchor) {
-                        RosieSemanticAnchor new_a;
-                        if (host->heal_browser_anchor(host_ctx, tab_id, st->semantic.fallback_intent, &new_a) &&
-                            host->browser_type &&
-                            host->browser_type(host_ctx, tab_id, &new_a, payload, st->submit, 3000)) {
-                            if (!new_a.fallback_intent[0]) {
-                                rosie_strlcpy(new_a.fallback_intent, st->semantic.fallback_intent,
-                                              sizeof(new_a.fallback_intent));
-                            }
-                            st->semantic = new_a;
-                            tier = "Self-Healed";
-                            healed = true;
-                            ok = true;
-                        }
-                    }
-                } else {
-                    int32_t cx = -1, cy = -1;
-                    bool focused = !st->has_visual ||
-                                   (resolve_native_visual_target(&st->visual, host, host_ctx,
-                                                                 &cx, &cy, &tier, &healed) &&
-                                    host->native_click && host->native_click(host_ctx, cx, cy));
-                    if (focused && host->native_type && host->native_type(host_ctx, payload, st->submit)) {
-                        ok = true;
+                        rep->steps_recovered++;
+                        rosie_strlcpy(note, diag[0] ? diag : "obstacle cleared", sizeof(note));
+                    } else if (rstat == 2) {
+                        uint32_t sms = (uint32_t)((rosie_time_monotonic_us() - s_t0) / 1000);
+                        push_step_log(rep, i, st->id, "Needs-User", false, false, sms, diag);
+                        rep->steps_executed++;
+                        rep->status = ROSIE_WF_STATUS_NEEDS_USER;
+                        rep->failed_step_idx = i;
+                        rep->total_ms = (uint32_t)((rosie_time_monotonic_us() - t_start) / 1000);
+                        snprintf(rep->summary, sizeof(rep->summary),
+                                 "Workflow \"%.64s\" needs your attention at %.32s: %.120s",
+                                 wf->name, st->id, diag[0] ? diag : "login or verification required");
+                        return rep->status;
+                    } else if (diag[0]) {
+                        tier = "Diagnosed";
+                        rosie_strlcpy(note, diag, sizeof(note));
                     }
                 }
                 break;
@@ -1030,94 +1345,6 @@ RosieWorkflowStatus rosie_workflow_run(RosieWorkflow              *wf,
                 } else {
                     tier = "Native-Scroll";
                     ok = host->native_scroll && host->native_scroll(host_ctx, dy);
-                }
-                break;
-            }
-
-            case ROSIE_WF_STEP_WAIT: {
-                char needle[128];
-                rosie_wf_expand_vars(vars, st->until_text, needle, sizeof(needle));
-                int q_ms = st->quiet_ms > 0 ? st->quiet_ms : 1500;
-                int t_ms = st->timeout_ms > 0 ? st->timeout_ms : 15000;
-                if (opts.dry_run) {
-                    tier = "DryRun";
-                    ok = true;
-                    snprintf(note, sizeof(note), "would wait (%s)", needle[0] ? needle : "dom_calm");
-                } else if (is_browser && host->browser_wait_calm) {
-                    tier = "Bridge-Wait";
-                    ok = host->browser_wait_calm(host_ctx, tab_id, needle[0] ? needle : NULL, q_ms, t_ms);
-                } else {
-                    tier = "Wait";
-                    uint32_t wait_ms = (uint32_t)(q_ms < t_ms ? q_ms : t_ms);
-                    if (host->sleep_ms) host->sleep_ms(host_ctx, wait_ms);
-                    else rosie_sleep_ms((int)wait_ms);
-                    ok = true;
-                }
-                if (!ok) {
-                    uint32_t sms = (uint32_t)((rosie_time_monotonic_us() - s_t0) / 1000);
-                    if (st->on_timeout == ROSIE_WF_ON_FAIL_STOP_QUIETLY) {
-                        push_step_log(rep, i, st->id, tier, true, false, sms, "stopped quietly on wait timeout");
-                        rep->steps_executed++;
-                        rep->status = ROSIE_WF_STATUS_STOPPED_QUIETLY;
-                        rep->total_ms = (uint32_t)((rosie_time_monotonic_us() - t_start) / 1000);
-                        snprintf(rep->summary, sizeof(rep->summary),
-                                 "Workflow \"%s\" stopped quietly at step %s (nothing new).", wf->name, st->id);
-                        return rep->status;
-                    }
-                    if (st->on_timeout == ROSIE_WF_ON_FAIL_CONTINUE) {
-                        ok = true;
-                        rosie_strlcpy(note, "wait timed out (continuing)", sizeof(note));
-                    }
-                }
-                break;
-            }
-
-            case ROSIE_WF_STEP_EXTRACT: {
-                char extracted[ROSIE_WF_VAR_VAL_CAP] = "";
-                if (opts.dry_run) {
-                    tier = "DryRun";
-                    ok = true;
-                    rosie_strlcpy(extracted, "(dry-run-sample)", sizeof(extracted));
-                } else if (is_browser) {
-                    tier = "Bridge-Extract";
-                    const RosieSemanticAnchor *aopt = st->has_semantic ? &st->semantic : NULL;
-                    ok = host->browser_extract &&
-                         host->browser_extract(host_ctx, tab_id, aopt, extracted, sizeof(extracted), 3000);
-                    if (!ok && st->has_semantic && st->semantic.fallback_intent[0] && host->heal_browser_anchor) {
-                        RosieSemanticAnchor new_a;
-                        if (host->heal_browser_anchor(host_ctx, tab_id, st->semantic.fallback_intent, &new_a) &&
-                            host->browser_extract &&
-                            host->browser_extract(host_ctx, tab_id, &new_a, extracted, sizeof(extracted), 3000)) {
-                            if (!new_a.fallback_intent[0]) {
-                                rosie_strlcpy(new_a.fallback_intent, st->semantic.fallback_intent,
-                                              sizeof(new_a.fallback_intent));
-                            }
-                            st->semantic = new_a;
-                            tier = "Self-Healed";
-                            healed = true;
-                            ok = true;
-                        }
-                    }
-                } else {
-                    tier = "Native-OCR";
-                    uint8_t *rgb = NULL;
-                    int32_t W = 0, H = 0;
-                    if (host->capture_rgb && host->ocr_read_rect &&
-                        host->capture_rgb(host_ctx, &rgb, &W, &H) && rgb && W > 0 && H > 0) {
-                        RosieCuRect r = { 0, 0, W, H };
-                        if (st->has_visual && st->visual.norm_w > 0.001f && st->visual.norm_h > 0.001f) {
-                            r.x = (int32_t)(st->visual.norm_x * (float)W + 0.5f);
-                            r.y = (int32_t)(st->visual.norm_y * (float)H + 0.5f);
-                            r.w = (int32_t)(st->visual.norm_w * (float)W + 0.5f);
-                            r.h = (int32_t)(st->visual.norm_h * (float)H + 0.5f);
-                        }
-                        ok = host->ocr_read_rect(host_ctx, rgb, W, H, r, extracted, sizeof(extracted));
-                        free(rgb);
-                    }
-                }
-                if (ok && st->into_var[0]) {
-                    rosie_wf_vars_set(vars, st->into_var, extracted);
-                    snprintf(note, sizeof(note), "%s = %zu chars", st->into_var, strlen(extracted));
                 }
                 break;
             }
@@ -1234,7 +1461,8 @@ RosieWorkflowStatus rosie_workflow_run(RosieWorkflow              *wf,
     rep->status = ROSIE_WF_STATUS_OK;
     rep->total_ms = (uint32_t)((rosie_time_monotonic_us() - t_start) / 1000);
     snprintf(rep->summary, sizeof(rep->summary),
-             "Workflow \"%s\" completed %u/%u steps (%u self-healed) in %u ms.",
-             wf->name, rep->steps_executed, wf->n_steps, rep->steps_healed, rep->total_ms);
+             "Workflow \"%.64s\" completed %u/%u steps (%u healed, %u obstacles cleared) in %u ms.",
+             wf->name, rep->steps_executed, wf->n_steps, rep->steps_healed,
+             rep->steps_recovered, rep->total_ms);
     return rep->status;
 }

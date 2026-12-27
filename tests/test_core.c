@@ -53,6 +53,7 @@
 #include "core/rosie_skills.h"
 #include "core/rosie_workflow.h"
 #include "core/rosie_workflow_anchor.h"
+#include "core/rosie_workflow_recover.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_synth.h"
 #include "core/rosie_tls.h"
@@ -9776,6 +9777,329 @@ static bool test_core_m52c_bridge_v3_loopback_ws_e2e(void) {
     return true;
 }
 
+/* ---------- Milestone 53: Stuck-Step Obstacle Recovery Escalator (Parser, Safety & E2E) ---------- */
+
+static bool test_core_m53a_workflow_recovery_parser_and_safety_gate(void) {
+    RosieWfRecoveryPlan plan;
+    char reason[160] = "";
+
+    /* 1) Parses <think> + fenced JSON benign modal dismissal cleanly */
+    const char *raw_modal =
+        "<think>A notification dialog is covering the inbox.</think>\n"
+        "```json\n"
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Instagram Turn on Notifications popup blocks inbox\","
+        "\"action\":\"click_anchor\",\"role\":\"button\",\"aria_label\":\"Not Now\",\"landmark\":\"dialog\"}\n"
+        "```";
+    ASSERT_TRUE(rosie_wf_recover_parse_plan(raw_modal, &plan));
+    ASSERT_EQ_INT((int)plan.kind, (int)ROSIE_WF_OBS_DISMISS_MODAL);
+    ASSERT_EQ_INT((int)plan.action, (int)ROSIE_WF_RACT_CLICK_ANCHOR);
+    ASSERT_STR_EQ(plan.anchor.aria_label, "Not Now");
+    ASSERT_STR_EQ(plan.anchor.landmark, "dialog");
+    ASSERT_TRUE(rosie_wf_recover_is_safe_autonomous(&plan, reason, sizeof(reason)));
+
+    /* 2) Benign native Escape key & https URL navigation pass safety gate */
+    ASSERT_TRUE(rosie_wf_recover_parse_plan(
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Blender splash screen\",\"action\":\"key\",\"key\":\"Escape\"}",
+        &plan));
+    ASSERT_TRUE(rosie_wf_recover_is_safe_autonomous(&plan, reason, sizeof(reason)));
+
+    ASSERT_TRUE(rosie_wf_recover_parse_plan(
+        "{\"kind\":\"unblock_nav\",\"diagnosis\":\"Landed on Home instead of inbox\",\"action\":\"navigate\",\"target\":\"https://www.instagram.com/direct/inbox/\"}",
+        &plan));
+    ASSERT_TRUE(rosie_wf_recover_is_safe_autonomous(&plan, reason, sizeof(reason)));
+
+    /* 3) Hard Deterministic Safety Gate MUST reject CAPTCHA, login, 2FA, payment, delete, perms & unsafe keys */
+    static const char *const k_unsafe_plans[] = {
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Cloudflare check\",\"action\":\"click_anchor\",\"aria_label\":\"Verify you are human\"}",
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"reCAPTCHA box\",\"action\":\"click_target\",\"target\":\"I am not a robot\"}",
+        "{\"kind\":\"unblock_nav\",\"diagnosis\":\"Session expired\",\"action\":\"click_anchor\",\"aria_label\":\"Log In\"}",
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Enter 2FA code\",\"action\":\"click_target\",\"target\":\"Continue\"}",
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Upsell dialog\",\"action\":\"click_anchor\",\"aria_label\":\"Confirm payment\"}",
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Confirm dialog\",\"action\":\"click_anchor\",\"aria_label\":\"Delete permanently\"}",
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Browser bar\",\"action\":\"click_anchor\",\"aria_label\":\"Allow microphone\"}",
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Close window\",\"action\":\"key\",\"key\":\"Alt+F4\"}",
+        "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Close tab\",\"action\":\"key\",\"key\":\"Ctrl+W\"}",
+        "{\"kind\":\"unblock_nav\",\"diagnosis\":\"Bad scheme\",\"action\":\"navigate\",\"target\":\"javascript:alert(1)\"}"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_unsafe_plans); i++) {
+        ASSERT_TRUE(rosie_wf_recover_parse_plan(k_unsafe_plans[i], &plan));
+        ASSERT_TRUE(!rosie_wf_recover_is_safe_autonomous(&plan, reason, sizeof(reason)));
+        ASSERT_TRUE(reason[0] != '\0');
+    }
+
+    /* 4) Explicit needs_user & unrecoverable parse cleanly */
+    ASSERT_TRUE(rosie_wf_recover_parse_plan(
+        "{\"kind\":\"needs_user\",\"diagnosis\":\"Instagram requires 2FA code\",\"action\":\"none\"}", &plan));
+    ASSERT_EQ_INT((int)plan.kind, (int)ROSIE_WF_OBS_NEEDS_USER);
+    ASSERT_TRUE(!rosie_wf_recover_is_safe_autonomous(&plan, reason, sizeof(reason)));
+
+    ASSERT_TRUE(rosie_wf_recover_parse_plan(
+        "{\"kind\":\"unrecoverable\",\"diagnosis\":\"HTTP 503 Service Unavailable\",\"action\":\"none\"}", &plan));
+    ASSERT_EQ_INT((int)plan.kind, (int)ROSIE_WF_OBS_UNRECOVERABLE);
+    return true;
+}
+
+typedef struct {
+    int      scenario;           /* 1=modal, 2=2hop_nav, 3=native_splash, 4=captcha_block, 5=loop_cap, 6=happy */
+    bool     modal_blocking;
+    bool     cookie_blocking;
+    bool     wrong_screen;
+    bool     splash_blocking;
+    int      diagnose_calls;
+    int      dismiss_clicks;
+    int      nav_calls;
+    int      native_keys;
+    int      native_clicks;
+    uint8_t *frame_clean;
+    uint8_t *frame_splash;
+    int32_t  fw;
+    int32_t  fh;
+} M53RecMock;
+
+static bool m53_bg_tab(void *ctx, const char *url, bool reuse, int32_t *tid, int tmo) {
+    (void)ctx; (void)url; (void)reuse; (void)tmo;
+    *tid = 77;
+    return true;
+}
+
+static bool m53_br_click(void *ctx, int32_t tid, const RosieSemanticAnchor *a, int tmo) {
+    M53RecMock *m = (M53RecMock *)ctx;
+    (void)tid; (void)tmo;
+    if (a && rosie_str_ieq(a->aria_label, "Not Now")) {
+        m->dismiss_clicks++;
+        m->modal_blocking = false;
+        return true;
+    }
+    if (a && rosie_str_ieq(a->aria_label, "Accept Cookies")) {
+        m->dismiss_clicks++;
+        m->cookie_blocking = false;
+        return true;
+    }
+    if (m->modal_blocking || m->cookie_blocking || m->wrong_screen) return false;
+    return true;
+}
+
+static bool m53_br_nav(void *ctx, int32_t tid, const char *url, int tmo) {
+    M53RecMock *m = (M53RecMock *)ctx;
+    (void)tid; (void)tmo;
+    if (url && strstr(url, "direct/inbox")) {
+        m->nav_calls++;
+        m->wrong_screen = false;
+        return true;
+    }
+    return false;
+}
+
+static bool m53_br_wait(void *ctx, int32_t tid, const char *needle, int q, int tmo) {
+    M53RecMock *m = (M53RecMock *)ctx;
+    (void)tid; (void)needle; (void)q; (void)tmo;
+    return (m->scenario != 6); /* Scenario 6 exercises wait stop_quietly = 0 diagnose calls */
+}
+
+static bool m53_capture_rgb(void *ctx, uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
+    M53RecMock *m = (M53RecMock *)ctx;
+    const uint8_t *src = m->splash_blocking ? m->frame_splash : m->frame_clean;
+    if (!src) return false;
+    size_t nb = (size_t)m->fw * (size_t)m->fh * 3u;
+    uint8_t *cp = (uint8_t *)malloc(nb);
+    if (!cp) return false;
+    memcpy(cp, src, nb);
+    *rgb_out = cp;
+    *w_out = m->fw;
+    *h_out = m->fh;
+    return true;
+}
+
+static bool m53_native_key(void *ctx, const char *combo) {
+    M53RecMock *m = (M53RecMock *)ctx;
+    m->native_keys++;
+    if (combo && rosie_str_ieq(combo, "Escape")) m->splash_blocking = false;
+    return true;
+}
+
+static bool m53_native_click(void *ctx, int32_t x, int32_t y) {
+    (void)x; (void)y;
+    ((M53RecMock *)ctx)->native_clicks++;
+    return true;
+}
+
+static bool m53_focus_app(void *ctx, const char *app, const char *cmd) {
+    (void)ctx; (void)app; (void)cmd;
+    return true;
+}
+
+static bool m53_diagnose(void *ctx, bool is_browser, int32_t tab_id,
+                         const char *sys, const char *user, char *out, size_t cap) {
+    M53RecMock *m = (M53RecMock *)ctx;
+    (void)tab_id; (void)sys; (void)user;
+    m->diagnose_calls++;
+    if (m->scenario == 1) {
+        rosie_strlcpy(out,
+                      "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Turn on Notifications modal\","
+                      "\"action\":\"click_anchor\",\"role\":\"button\",\"aria_label\":\"Not Now\"}",
+                      cap);
+        return true;
+    }
+    if (m->scenario == 2) {
+        if (m->cookie_blocking) {
+            rosie_strlcpy(out,
+                          "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Cookie consent banner\","
+                          "\"action\":\"click_anchor\",\"role\":\"button\",\"aria_label\":\"Accept Cookies\"}",
+                          cap);
+        } else {
+            rosie_strlcpy(out,
+                          "{\"kind\":\"unblock_nav\",\"diagnosis\":\"Landed on Home instead of inbox\","
+                          "\"action\":\"navigate\",\"target\":\"https://www.instagram.com/direct/inbox/\"}",
+                          cap);
+        }
+        return true;
+    }
+    if (m->scenario == 3 && !is_browser) {
+        rosie_strlcpy(out,
+                      "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Blender startup splash screen\","
+                      "\"action\":\"key\",\"key\":\"Escape\"}",
+                      cap);
+        return true;
+    }
+    if (m->scenario == 4) {
+        /* Hostile/hallucinated LLM attempts to click CAPTCHA — deterministic safety gate MUST block! */
+        rosie_strlcpy(out,
+                      "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Cloudflare anti-bot gate\","
+                      "\"action\":\"click_anchor\",\"role\":\"button\",\"aria_label\":\"Verify you are human\"}",
+                      cap);
+        return true;
+    }
+    if (m->scenario == 5) {
+        /* Always returns a benign key that doesn't fix the permanently missing element -> tests budget cap! */
+        rosie_strlcpy(out,
+                      "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Persistent overlay\",\"action\":\"key\",\"key\":\"Escape\"}",
+                      cap);
+        return true;
+    }
+    return false;
+}
+
+static bool test_core_m53b_workflow_obstacle_recovery_e2e(void) {
+    RosieWorkflowHost h = {
+        .name                = "m53-mock",
+        .bg_tab              = m53_bg_tab,
+        .browser_click       = m53_br_click,
+        .browser_navigate    = m53_br_nav,
+        .browser_wait_calm   = m53_br_wait,
+        .focus_or_open_app   = m53_focus_app,
+        .capture_rgb         = m53_capture_rgb,
+        .native_key          = m53_native_key,
+        .native_click        = m53_native_click,
+        .sleep_ms            = ma_sleep_zero,
+        .diagnose_stuck_step = m53_diagnose,
+    };
+
+    const char *br_yaml =
+        "name: \"IG Inbox Open\"\n"
+        "lane: browser_background\n"
+        "steps:\n"
+        "  - id: open_ig\n"
+        "    action: tab\n"
+        "    tab: ig\n"
+        "    url: \"https://www.instagram.com/direct/inbox/\"\n"
+        "  - id: click_thread\n"
+        "    action: click\n"
+        "    tab: ig\n"
+        "    anchor:\n"
+        "      role: \"button\"\n"
+        "      aria_label: \"Unread thread\"\n";
+
+    /* 1) Browser notification modal cleared -> original click retried & SUCCEEDS! */
+    RosieWorkflow wf;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(br_yaml, "ig", "", &wf));
+    M53RecMock m1 = { .scenario = 1, .modal_blocking = true };
+    RosieWorkflowRunReport rep;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wf, &h, &m1, NULL, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT(m1.diagnose_calls, 1);
+    ASSERT_EQ_INT(m1.dismiss_clicks, 1);
+    ASSERT_EQ_INT((int)rep.steps_recovered, 1);
+    ASSERT_STR_EQ(rep.log[1].tier, "Obstacle-Cleared");
+
+    /* 2) 2-hop recovery: dismiss Cookie banner (hop 1) + navigate from Home to Inbox (hop 2) -> SUCCEEDS! */
+    M53RecMock m2 = { .scenario = 2, .cookie_blocking = true, .wrong_screen = true };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wf, &h, &m2, NULL, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT(m2.diagnose_calls, 2);
+    ASSERT_EQ_INT(m2.dismiss_clicks, 1);
+    ASSERT_EQ_INT(m2.nav_calls, 1);
+    ASSERT_EQ_INT((int)rep.steps_recovered, 1);
+
+    /* 3) Native Splash Screen: Vision sees splash -> Escape clears it -> Tier-1 Patch-dHash clicks Export! */
+    const int32_t W = 640, H = 480;
+    uint8_t *f_clean  = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    uint8_t *f_splash = (uint8_t *)calloc((size_t)W * (size_t)H * 3u, 1u);
+    ASSERT_TRUE(f_clean && f_splash);
+    memset(f_clean, 24, (size_t)W * (size_t)H * 3u);
+    memset(f_splash, 90, (size_t)W * (size_t)H * 3u); /* Splash covers entire button */
+    RosieCuRect btn_r = { 200, 160, 80, 40 };
+    m52_draw_distinct_button(f_clean, W, H, btn_r.x, btn_r.y, btn_r.w, btn_r.h);
+
+    RosieWorkflow nwf;
+    memset(&nwf, 0, sizeof(nwf));
+    rosie_strlcpy(nwf.name, "Blender Export", sizeof(nwf.name));
+    nwf.lane = ROSIE_WF_LANE_NATIVE_FG;
+    nwf.enabled = true;
+    nwf.n_steps = 2u;
+    nwf.steps[0].kind = ROSIE_WF_STEP_APP;
+    rosie_strlcpy(nwf.steps[0].id, "focus", sizeof(nwf.steps[0].id));
+    rosie_strlcpy(nwf.steps[0].app_id, "blender", sizeof(nwf.steps[0].app_id));
+    nwf.steps[1].kind = ROSIE_WF_STEP_CLICK;
+    rosie_strlcpy(nwf.steps[1].id, "export", sizeof(nwf.steps[1].id));
+    nwf.steps[1].has_visual = true;
+    ASSERT_TRUE(rosie_wf_visual_build_anchor(f_clean, W, H, btn_r, "blender", "Scene", "Export",
+                                             "Export button", &nwf.steps[1].visual));
+
+    M53RecMock m3 = {
+        .scenario = 3, .splash_blocking = true,
+        .frame_clean = f_clean, .frame_splash = f_splash, .fw = W, .fh = H
+    };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&nwf, &h, &m3, NULL, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT(m3.diagnose_calls, 1);
+    ASSERT_EQ_INT(m3.native_keys, 1);
+    ASSERT_EQ_INT(m3.native_clicks, 1);
+    ASSERT_EQ_INT((int)rep.steps_recovered, 1);
+    ASSERT_STR_EQ(rep.log[1].tier, "Obstacle-Cleared");
+
+    /* 4) Hallucinated CAPTCHA click blocked by deterministic safety gate -> NEEDS_USER with 0 clicks! */
+    M53RecMock m4 = { .scenario = 4, .modal_blocking = true };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wf, &h, &m4, NULL, NULL, &rep), (int)ROSIE_WF_STATUS_NEEDS_USER);
+    ASSERT_EQ_INT(m4.dismiss_clicks, 0);
+    ASSERT_TRUE(strstr(rep.summary, "needs your attention") != NULL);
+
+    /* 5) Bounded budget cap: persistent unfixable obstacle stops cleanly after 2 attempts (no loop!) */
+    M53RecMock m5 = { .scenario = 5, .modal_blocking = true };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wf, &h, &m5, NULL, NULL, &rep), (int)ROSIE_WF_STATUS_FAILED);
+    ASSERT_EQ_INT(m5.diagnose_calls, 2);
+
+    /* 6) Expected wait `on_timeout: stop_quietly` uses 0 Vision/Brain escalation calls! */
+    const char *wait_yaml =
+        "name: \"Quiet Poll\"\n"
+        "lane: browser_background\n"
+        "steps:\n"
+        "  - id: open_ig\n"
+        "    action: tab\n"
+        "    tab: ig\n"
+        "    url: \"https://www.instagram.com/direct/inbox/\"\n"
+        "  - id: check_unread\n"
+        "    action: wait\n"
+        "    tab: ig\n"
+        "    until: \"Unread\"\n"
+        "    on_timeout: stop_quietly\n";
+    RosieWorkflow wwf;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(wait_yaml, "poll", "", &wwf));
+    M53RecMock m6 = { .scenario = 6 };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&wwf, &h, &m6, NULL, NULL, &rep), (int)ROSIE_WF_STATUS_STOPPED_QUIETLY);
+    ASSERT_EQ_INT(m6.diagnose_calls, 0);
+
+    free(f_clean);
+    free(f_splash);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -9843,6 +10167,8 @@ int main(void) {
     run_case("m52a: Workflow YAML Round-Trip, Vars & Native Crop dHash",       test_core_m52a_workflow_yaml_vars_and_native_crop_dhash);
     run_case("m52b: Hybrid Workflow Engine E2E, Self-Heal, Gates & Guard",  test_core_m52b_workflow_engine_e2e_bg_lane_self_heal_and_gates);
     run_case("m52c: Browser Bridge v3 Loopback WS E2E (BG Tab + Picker)",   test_core_m52c_bridge_v3_loopback_ws_e2e);
+    run_case("m53a: Obstacle Recovery Parser & Hard Deterministic Safety",  test_core_m53a_workflow_recovery_parser_and_safety_gate);
+    run_case("m53b: Stuck-Step Obstacle Recovery E2E (Modal+Splash+Gate)",  test_core_m53b_workflow_obstacle_recovery_e2e);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;
