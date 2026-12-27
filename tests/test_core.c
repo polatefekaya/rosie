@@ -53,6 +53,7 @@
 #include "core/rosie_skills.h"
 #include "core/rosie_workflow.h"
 #include "core/rosie_workflow_anchor.h"
+#include "core/rosie_workflow_builder.h"
 #include "core/rosie_workflow_recover.h"
 #include "core/rosie_workflow_state.h"
 #include "core/rosie_platform_parse.h"
@@ -8299,11 +8300,11 @@ static bool test_core_m34_tagged_union_chat_thinking_strike_and_cancel(void) {
     rosie_chat_start(&cs, "en");
     char pbuf[2048];
     rosie_chat_build_prompt_ctx(&cs, "I have a question about coffee", "idle", NULL, NULL, NULL, pbuf, sizeof(pbuf));
-    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, tool, memory, end") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, end") != NULL);
     ASSERT_TRUE(strstr(pbuf, "control") == NULL);
 
     rosie_chat_build_prompt_ctx(&cs, "Skip this step", "running: opening page", NULL, NULL, NULL, pbuf, sizeof(pbuf));
-    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, tool, memory, control, end") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, control, end") != NULL);
 
     rosie_chat_build_prompt_ctx(&cs, "What is on screen?", "idle", NULL, NULL, "Terminal showing tests", pbuf, sizeof(pbuf));
     ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply\n") != NULL);
@@ -8528,10 +8529,10 @@ static bool test_core_m37_bridge_window_identity_orphan_steer_and_focus_yield(vo
     char pbuf[4096];
     rosie_chat_build_prompt_ctx(&cs, "switch to workspace 2", "saved_queue_paused: 1/2",
                                 NULL, NULL, NULL, pbuf, sizeof(pbuf));
-    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, tool, memory, end") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, end") != NULL);
     rosie_chat_build_prompt_ctx(&cs, "pause it", "running: step 2",
                                 NULL, NULL, NULL, pbuf, sizeof(pbuf));
-    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, tool, memory, control, end") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, control, end") != NULL);
 
     /* 3) Orphan steer promotion guard: promotes real commands, rejects pure control verbs */
     ASSERT_TRUE(rosie_chat_should_promote_orphan_steer("switch to workspace 2"));
@@ -10743,6 +10744,164 @@ static bool test_core_m56_cross_platform_keys_and_x11_ewmh_parsers(void) {
     return true;
 }
 
+static bool test_core_m57_voice_workflow_studio_and_chat_intent(void) {
+    /* 1) Idle utterance parsing: 1-turn create, 2-turn unnamed create, list, stop, dry-run */
+    RosieWfBuilderCmd cmd;
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("Create a workflow to like YouTube videos", false, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_START);
+    ASSERT_STR_EQ(cmd.arg, "like YouTube videos");
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("create a workflow", false, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_START);
+    ASSERT_STR_EQ(cmd.arg, "");
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("list my workflows", false, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_LIST);
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("stop workflow", false, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_STOP);
+
+    /* Non-workflow casual speech must NEVER trigger builder when idle */
+    ASSERT_TRUE(!rosie_wf_builder_parse_utterance("how is the weather today?", false, NULL, &cmd));
+
+    /* 2) Active builder voice step commands */
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("click the like button", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_PICK_CLICK);
+    ASSERT_TRUE(!cmd.prefer_native);
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("click export button on screen", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_PICK_CLICK);
+    ASSERT_TRUE(cmd.prefer_native);
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("type hello world and submit", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_PICK_TYPE);
+    ASSERT_STR_EQ(cmd.arg, "hello world");
+    ASSERT_TRUE(cmd.submit);
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("extract video title", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_PICK_EXTRACT);
+    ASSERT_STR_EQ(cmd.arg, "video-title");
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("wait 3 seconds", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_WAIT);
+    ASSERT_EQ_INT(cmd.wait_ms, 3000);
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("press enter", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_KEY);
+    ASSERT_STR_EQ(cmd.arg, "Return");
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("scroll down", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_SCROLL);
+    ASSERT_EQ_INT(cmd.scroll_dy, 6);
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("undo last step", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_UNDO);
+
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("save and run", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_SAVE_AND_RUN);
+
+    /* 3) Full 2-turn Builder Lifecycle: start unnamed -> rename -> web dedup -> native hybrid -> save -> reload */
+    char dir[256];
+    const char *tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    snprintf(dir, sizeof(dir), "%s/rosie_test_m57_wf", tmp);
+
+    RosieWfBuilder b;
+    rosie_wf_builder_init(&b);
+    ASSERT_TRUE(rosie_wf_builder_start(&b, "", dir));
+    ASSERT_TRUE(b.active && b.awaiting_name);
+    ASSERT_TRUE(rosie_wf_builder_rename(&b, "like YouTube videos", dir));
+    ASSERT_TRUE(!b.awaiting_name);
+    ASSERT_STR_EQ(b.draft.slug, "like-youtube-videos");
+
+    RosieSemanticAnchor a1;
+    memset(&a1, 0, sizeof(a1));
+    rosie_strlcpy(a1.role, "button", sizeof(a1.role));
+    rosie_strlcpy(a1.aria_label, "like this video", sizeof(a1.aria_label));
+
+    char sum[192] = "";
+    ASSERT_TRUE(rosie_wf_builder_add_web_step(&b, ROSIE_WF_STEP_CLICK,
+                                              "https://www.youtube.com/watch?v=abc123",
+                                              &a1, NULL, false, sum, sizeof(sum)));
+    ASSERT_EQ_INT((int)b.draft.n_steps, 2); /* auto tab + click */
+    ASSERT_EQ_INT(b.draft.steps[0].kind, ROSIE_WF_STEP_TAB);
+    ASSERT_STR_EQ(b.draft.steps[0].tab_alias, "youtube");
+    ASSERT_EQ_INT(b.draft.lane, ROSIE_WF_LANE_BROWSER_BG);
+
+    /* Second step on same host MUST deduplicate the `tab` step */
+    RosieSemanticAnchor a2 = a1;
+    rosie_strlcpy(a2.aria_label, "Subscribe", sizeof(a2.aria_label));
+    ASSERT_TRUE(rosie_wf_builder_add_web_step(&b, ROSIE_WF_STEP_CLICK,
+                                              "https://www.youtube.com/watch?v=abc123",
+                                              &a2, NULL, false, sum, sizeof(sum)));
+    ASSERT_EQ_INT((int)b.draft.n_steps, 3);
+
+    /* Native crop step auto-inserts APP focus and upgrades lane to HYBRID */
+    RosieVisualAnchor va;
+    memset(&va, 0, sizeof(va));
+    rosie_strlcpy(va.app_id, "blender", sizeof(va.app_id));
+    rosie_strlcpy(va.ocr_label, "Render", sizeof(va.ocr_label));
+    va.norm_x = 0.5f; va.norm_y = 0.2f; va.norm_w = 0.08f; va.norm_h = 0.04f;
+    va.dhash64 = 0x123456789ABCDEF0ULL;
+    va.window_relative = true;
+    ASSERT_TRUE(rosie_wf_builder_add_native_step(&b, ROSIE_WF_STEP_CLICK, &va, NULL, false, sum, sizeof(sum)));
+    ASSERT_EQ_INT((int)b.draft.n_steps, 5);
+    ASSERT_EQ_INT(b.draft.lane, ROSIE_WF_LANE_HYBRID);
+
+    ASSERT_TRUE(rosie_wf_builder_add_wait(&b, NULL, 1500));
+    ASSERT_TRUE(rosie_wf_builder_add_key(&b, "Return"));
+    ASSERT_TRUE(rosie_wf_builder_add_scroll(&b, 6));
+    ASSERT_EQ_INT((int)b.draft.n_steps, 8);
+    ASSERT_TRUE(rosie_wf_builder_undo(&b));
+    ASSERT_EQ_INT((int)b.draft.n_steps, 7);
+
+    char saved_path[512] = "";
+    ASSERT_TRUE(rosie_wf_builder_save(&b, saved_path, sizeof(saved_path)));
+    ASSERT_TRUE(!b.active);
+    ASSERT_TRUE(saved_path[0] != '\0');
+
+    RosieWorkflowStore *st = (RosieWorkflowStore *)calloc(1u, sizeof(RosieWorkflowStore));
+    ASSERT_TRUE(st != NULL);
+    ASSERT_TRUE(rosie_workflow_load_dir(st, dir) >= 1u);
+    ASSERT_TRUE(st->count >= 1u);
+    const RosieWorkflow *loaded = rosie_workflow_find(st, "like-youtube-videos");
+    ASSERT_TRUE(loaded != NULL);
+    ASSERT_EQ_INT((int)loaded->n_steps, 7);
+    ASSERT_EQ_INT(loaded->lane, ROSIE_WF_LANE_HYBRID);
+
+    /* Saved workflow voice trigger matches directly! */
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("run like youtube videos", false, st, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_RUN);
+    ASSERT_STR_EQ(cmd.arg, "like-youtube-videos");
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("dry run like youtube videos", false, st, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_DRY_RUN);
+    ASSERT_STR_EQ(cmd.arg, "like-youtube-videos");
+    free(st);
+    (void)remove(saved_path);
+
+    /* 4) Chat first-class "workflow" intent & early-speech block */
+    RosieChatReply rep;
+    const char *wf_json = "{\"intent\":\"workflow\",\"arg\":\"create:like YouTube videos\",\"say\":\"Sure, starting workflow studio.\"}";
+    ASSERT_TRUE(rosie_chat_parse_reply(wf_json, &rep));
+    ASSERT_STR_EQ(rep.workflow_op, "create:like YouTube videos");
+    ASSERT_STR_EQ(rep.task, "");
+    ASSERT_TRUE(!rosie_chat_stream_can_speak_early(wf_json));
+
+    /* 5) Regression guard: clarifying question in `say` MUST clear contradictory `task`! */
+    const char *bad_q_task =
+        "{\"intent\":\"task\",\"arg\":\"set up a workflow to automatically like YouTube videos\","
+        "\"say\":\"What specific criteria should the likes be based on, or do you want it to like every video you open?\"}";
+    ASSERT_TRUE(rosie_chat_parse_reply(bad_q_task, &rep));
+    ASSERT_STR_EQ(rep.task, "");
+
+    /* Polite closing question after a confirmation MUST still allow the task to run */
+    const char *ok_close_task =
+        "{\"intent\":\"task\",\"arg\":\"open google drive\",\"say\":\"Opening Drive now. Anything else?\"}";
+    ASSERT_TRUE(rosie_chat_parse_reply(ok_close_task, &rep));
+    ASSERT_STR_EQ(rep.task, "open google drive");
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -10817,6 +10976,7 @@ int main(void) {
     run_case("m54c: Workflow Reliability E2E (Dedupe+Retry+Resume+RAII)",   test_core_m54c_workflow_reliability_primitives_e2e);
     run_case("m55: Unified Pure-C17 JSON Core & Depth-0 Isolation",         test_core_m55_unified_json_core_and_nested_isolation);
     run_case("m56: Cross-Platform Key Combos, Win32 VK & X11 EWMH Parse",   test_core_m56_cross_platform_keys_and_x11_ewmh_parsers);
+    run_case("m57: Voice Workflow Studio Builder & Chat Workflow Intent", test_core_m57_voice_workflow_studio_and_chat_intent);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

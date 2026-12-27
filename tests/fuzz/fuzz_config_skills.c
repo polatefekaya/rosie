@@ -4,6 +4,7 @@
 #include "core/rosie_skills.h"
 #include "core/rosie_voice_cmd.h"
 #include "core/rosie_workflow.h"
+#include "core/rosie_workflow_builder.h"
 #include "core/rosie_workflow_recover.h"
 #include "core/rosie_workflow_state.h"
 
@@ -88,6 +89,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     (void)rosie_platform_parse_x11_xprop(s, &wi);
     RosiePlatformWindowInfo wlist[4];
     (void)rosie_platform_parse_wmctrl_list(s, wlist, 4u);
+
+    RosieWfBuilderCmd wcmd;
+    (void)rosie_wf_builder_parse_utterance(s, false, NULL, &wcmd);
+    (void)rosie_wf_builder_parse_utterance(s, true, NULL, &wcmd);
 
     free(s);
     return 0;

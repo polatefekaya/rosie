@@ -11,11 +11,12 @@
 static const char *const k_chat_sys_prompt =
     "You are Rosie, a warm, sharp, natural voice companion running on the user's computer with an optional background desktop agent.\n"
     "Think briefly (1-2 short lines) if reasoning is enabled, then output ONLY ONE compact JSON object with ONE mutually exclusive \"intent\":\n"
-    "{\"intent\":\"reply|look|task|tool|memory|control|end\",\"arg\":\"\",\"say\":\"...\"}\n"
+    "{\"intent\":\"reply|look|task|workflow|tool|memory|control|end\",\"arg\":\"\",\"say\":\"...\"}\n"
     "INTENTS (choose EXACTLY ONE from ALLOWED_INTENTS):\n"
     "- \"reply\" (DEFAULT for conversation, greetings, questions, explanations): arg=\"\". Answer in the SAME language the user spoke, natural speech (zero markdown/bullets/code). Brief (1-2 sentences) for confirmations; DIRECT and SUBSTANTIVE (3-5 clear spoken sentences with concrete facts, numbers, reasoning) for real questions. NEVER stall with filler like \"That's an interesting question, I can look that up\" or \"I can give you a general idea\".\n"
     "- \"look\" (ONLY when user asks what is visibly shown/written/listed on their screen or under their mouse, AND VISUAL_CONTEXT is NOT yet provided): arg=\"\", brief say like \"Let me take a look.\".\n"
-    "- \"task\" (ONLY when user EXPLICITLY asks you to act on the computer—open, switch, click, search, run a command; NEVER on casual statements like \"I have a question about X\"!): arg=\"<complete specific plain-English goal>\", say=\"<brief confirmation>\". NEVER ask permission in say while choosing \"task\". For search/lookup/compare/check tasks, preserve ALL specific terms and include \"read the results and report the exact findings\". Be honest if impossible (e.g. freehand mouse drawing -> use \"reply\").\n"
+    "- \"task\" (ONLY when user EXPLICITLY asks you to act on the computer—open, switch, click, search, run a command; NEVER on casual statements like \"I have a question about X\" and NEVER to build or run repeatable workflows!): arg=\"<complete specific plain-English goal>\", say=\"<brief confirmation>\". NEVER ask permission or clarifying questions in say while choosing \"task\". For search/lookup/compare/check tasks, preserve ALL specific terms and include \"read the results and report the exact findings\". Be honest if impossible (e.g. freehand mouse drawing -> use \"reply\").\n"
+    "- \"workflow\" (when user asks to create, record, automate, run, dry-run, resume, stop, or list a repeatable Rosie workflow): arg is \"create:<name>\"|\"run:<name>\"|\"dry_run:<name>\"|\"resume:<name>\"|\"stop:<name>\"|\"list\", say=\"<brief confirmation>\".\n"
     "- \"tool\" (instant 0-step utility): arg is ONE of \"time\"|\"media_toggle\"|\"media_next\"|\"media_prev\"|\"clipboard_read\".\n"
     "- \"memory\" (when user explicitly asks to remember or forget a preference/fact): arg=\"save:key=value\" or \"forget:keyword\".\n"
     "- \"control\" (ONLY when ALLOWED_INTENTS includes \"control\" AND user explicitly controls the active task): arg is \"add:<goal>\"|\"replan:<goal>\"|\"steer:<hint>\"|\"skip\"|\"retry\"|\"pause\"|\"resume\"|\"approve\"|\"stop\"|\"resume_queue\".\n"
@@ -322,9 +323,9 @@ void rosie_chat_build_prompt_ctx(
                                strncmp(active_task_status, "asking", 6) == 0 ||
                                strncmp(active_task_status, "confirming", 10) == 0));
         if (has_live_task) {
-            rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, tool, memory, control, end\n");
+            rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, control, end\n");
         } else {
-            rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, tool, memory, end\n");
+            rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, end\n");
         }
     }
     rosie_str_append(&buf, "Return ONLY the compact JSON object: {\"intent\":\"...\",\"arg\":\"...\",\"say\":\"...\"}");
@@ -449,9 +450,10 @@ static const char *find_best_chat_json(const char *cleaned) {
     const char *p = cleaned;
     while ((p = strchr(p, '{')) != NULL) {
         if (strstr(p, "\"intent\"") || strstr(p, "\"say\"") || strstr(p, "\"reply\"") ||
-            strstr(p, "\"response\"") || strstr(p, "\"task\"") || strstr(p, "\"steer\"") ||
-            strstr(p, "\"queue_op\"") || strstr(p, "\"remember\"") || strstr(p, "\"forget\"") ||
-            strstr(p, "\"micro_tool\"") || strstr(p, "\"look_cursor\"") || strstr(p, "\"end_chat\"")) {
+            strstr(p, "\"response\"") || strstr(p, "\"task\"") || strstr(p, "\"workflow_op\"") ||
+            strstr(p, "\"steer\"") || strstr(p, "\"queue_op\"") || strstr(p, "\"remember\"") ||
+            strstr(p, "\"forget\"") || strstr(p, "\"micro_tool\"") || strstr(p, "\"look_cursor\"") ||
+            strstr(p, "\"end_chat\"")) {
             best = p;
         }
         p++;
@@ -478,6 +480,26 @@ static bool say_asks_clarification_or_permission(const char *say) {
                  strstr(low, "açayım mı") != NULL ||
                  strstr(low, "yapayım mı") != NULL ||
                  strstr(low, "hangisini") != NULL);
+    if (!asks && strchr(low, '?') != NULL) {
+        /* Any open-ended clarification question in `say` contradicts launching a background `task`
+         * right away — still allows polite closing questions like "Opening Drive now. Anything else?". */
+        asks = (strstr(low, "what specific") != NULL ||
+                strstr(low, "what criteria") != NULL ||
+                strstr(low, "criteria") != NULL ||
+                strstr(low, "which ") != NULL ||
+                strstr(low, "would you like") != NULL ||
+                strstr(low, "do you want") != NULL ||
+                strstr(low, "can you tell") != NULL ||
+                strstr(low, "can you specify") != NULL ||
+                strstr(low, "what should") != NULL ||
+                strstr(low, "what would") != NULL ||
+                strstr(low, "how should") != NULL ||
+                strstr(low, "how would you like") != NULL ||
+                strstr(low, "hangi ") != NULL ||
+                strstr(low, "ne tür") != NULL ||
+                strstr(low, "belirtir misin") != NULL ||
+                strstr(low, "söyler misin") != NULL);
+    }
     free(low);
     return asks;
 }
@@ -650,6 +672,9 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
             } else if (rosie_str_ieq(intent_s, "task") || rosie_str_ieq(intent_s, "act")) {
                 if (arg_s[0]) rosie_strlcpy(out->task, arg_s, sizeof(out->task));
                 else (void)chat_extract_json_str(brace, "task", out->task, sizeof(out->task));
+            } else if (rosie_str_ieq(intent_s, "workflow")) {
+                if (arg_s[0]) rosie_strlcpy(out->workflow_op, arg_s, sizeof(out->workflow_op));
+                else (void)chat_extract_json_str(brace, "workflow_op", out->workflow_op, sizeof(out->workflow_op));
             } else if (rosie_str_ieq(intent_s, "tool") || rosie_str_ieq(intent_s, "micro_tool")) {
                 if (arg_s[0]) rosie_strlcpy(out->micro_tool, arg_s, sizeof(out->micro_tool));
             } else if (rosie_str_ieq(intent_s, "memory")) {
@@ -688,6 +713,7 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
                 if (out->end_chat)          rosie_strlcpy(out->say, "Talk to you soon!", sizeof(out->say));
                 else if (out->look_cursor)  rosie_strlcpy(out->say, "Let me take a look.", sizeof(out->say));
                 else if (out->task[0])      rosie_strlcpy(out->say, "On it.", sizeof(out->say));
+                else if (out->workflow_op[0]) rosie_strlcpy(out->say, "Got it.", sizeof(out->say));
                 else if (out->queue_op[0] || out->steer[0]) rosie_strlcpy(out->say, "Got it, updating the plan.", sizeof(out->say));
                 else if (out->remember[0])  rosie_strlcpy(out->say, "Got it, I'll remember that.", sizeof(out->say));
                 else if (out->forget[0])    rosie_strlcpy(out->say, "Okay, I've forgotten that.", sizeof(out->say));
@@ -704,6 +730,7 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
         bool has_rem   = chat_extract_json_str(brace, "remember", out->remember, sizeof(out->remember));
         bool has_fgt   = chat_extract_json_str(brace, "forget", out->forget, sizeof(out->forget));
         bool has_mt    = chat_extract_json_str(brace, "micro_tool", out->micro_tool, sizeof(out->micro_tool));
+        bool has_wf    = chat_extract_json_str(brace, "workflow_op", out->workflow_op, sizeof(out->workflow_op));
         (void)chat_extract_json_bool(brace, "look_cursor", &out->look_cursor);
         (void)chat_extract_json_bool(brace, "end_chat", &out->end_chat);
 
@@ -713,10 +740,11 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
             out->task[0] = '\0';
         }
 
-        if (has_say || has_task || has_steer || has_qop || has_rem || has_fgt || has_mt ||
+        if (has_say || has_task || has_wf || has_steer || has_qop || has_rem || has_fgt || has_mt ||
             out->look_cursor || out->end_chat) {
             if (!out->say[0]) {
                 if (out->task[0])            rosie_strlcpy(out->say, "On it.", sizeof(out->say));
+                else if (out->workflow_op[0]) rosie_strlcpy(out->say, "Got it.", sizeof(out->say));
                 else if (out->queue_op[0])   rosie_strlcpy(out->say, "Updating the plan now.", sizeof(out->say));
                 else if (out->steer[0])      rosie_strlcpy(out->say, "Got it, adjusting now.", sizeof(out->say));
                 else if (out->remember[0])   rosie_strlcpy(out->say, "Got it, I'll remember that.", sizeof(out->say));
@@ -818,6 +846,7 @@ bool rosie_chat_stream_can_speak_early(const char *partial_raw) {
         if (chat_extract_json_str(p, "intent", intent_s, sizeof(intent_s)) && intent_s[0]) {
             bool block = (rosie_str_ieq(intent_s, "look") ||
                           rosie_str_ieq(intent_s, "look_cursor") ||
+                          rosie_str_ieq(intent_s, "workflow") ||
                           rosie_str_ieq(intent_s, "tool") ||
                           rosie_str_ieq(intent_s, "micro_tool"));
             free(cleaned);

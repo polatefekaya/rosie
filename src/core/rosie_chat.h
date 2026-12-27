@@ -83,6 +83,7 @@ typedef struct {
     char remember[220];    /* optional durable fact to persist in cross-session user memory */
     char forget[128];      /* optional keyword to forget from cross-session user memory */
     char micro_tool[32];   /* optional 0-step instant tool: ""|"time"|"media_toggle"|"media_next"|"media_prev"|"clipboard_read" */
+    char workflow_op[256]; /* optional workflow studio/control op: "create:<name>"|"run:<name>"|"dry_run:<name>"|"resume:<name>"|"stop:<name>"|"list" */
     bool look_cursor;      /* true if model wants a live cursor-ROI visual inspection */
     bool end_chat;         /* true if user wants to end continuous chat mode */
     size_t streamed_spoken_len; /* bytes of `say` already enqueued to streaming TTS during generation */
