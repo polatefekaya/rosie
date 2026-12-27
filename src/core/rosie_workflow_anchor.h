@@ -44,8 +44,9 @@ typedef struct {
 typedef struct {
     char     app_id[64];         /* focused window class / executable (e.g. "blender", "kitty") */
     char     title_hint[96];     /* optional window title substring */
-    float    norm_x;             /* crop left edge normalized to [0.0 .. 1.0] of screen width */
-    float    norm_y;             /* crop top edge normalized to [0.0 .. 1.0] of screen height */
+    bool     window_relative;    /* true -> norm_* are relative to focused window bbox (survives tiling/moves!) */
+    float    norm_x;             /* crop left edge normalized to [0.0 .. 1.0] of frame width */
+    float    norm_y;             /* crop top edge normalized to [0.0 .. 1.0] of frame height */
     float    norm_w;             /* crop width normalized to [0.0 .. 1.0] */
     float    norm_h;             /* crop height normalized to [0.0 .. 1.0] */
     uint64_t dhash64;            /* 9x8 perceptual difference hash of the cropped target */
@@ -76,7 +77,21 @@ bool rosie_wf_visual_compute_patch(const uint8_t *rgb,
                                    uint8_t       *luma_mean_out,
                                    uint8_t       *luma_contrast_out);
 
-/* Populate a `RosieVisualAnchor` from a user-selected screen crop rectangle on a live RGB888 frame. */
+/* Populate a `RosieVisualAnchor` relative to `frame_rect` (either window bbox when
+ * `window_relative == true` or full screen `{0,0,W,H}`). */
+bool rosie_wf_visual_build_anchor_in_frame(const uint8_t     *rgb,
+                                           int32_t            width,
+                                           int32_t            height,
+                                           RosieCuRect        frame_rect,
+                                           RosieCuRect        crop_rect,
+                                           bool               window_relative,
+                                           const char        *app_id,
+                                           const char        *title_hint,
+                                           const char        *ocr_label,
+                                           const char        *intent,
+                                           RosieVisualAnchor *out);
+
+/* Convenience full-screen wrapper (delegates cleanly to `rosie_wf_visual_build_anchor_in_frame`). */
 bool rosie_wf_visual_build_anchor(const uint8_t     *rgb,
                                   int32_t            width,
                                   int32_t            height,
@@ -87,12 +102,22 @@ bool rosie_wf_visual_build_anchor(const uint8_t     *rgb,
                                   const char        *intent,
                                   RosieVisualAnchor *out);
 
-/* Tier-1 Native Locator (<2 ms, 0 VRAM, 0 LLM calls):
- * Evaluates the saved normalized crop rect first; if shifted, runs a fast coarse-to-fine local
- * template search within `search_radius_px` (e.g. 48 px) around the expected center.
- * Returns true if a strong perceptual match is found (`hamming <= max_hamming`, luma consistent),
- * writing the click center `(cx_out, cy_out)` and actual Hamming distance `hamming_out`.
- */
+/* Tier-1 Native Locator (<2 ms, 0 VRAM, 0 LLM calls) with Window-Frame Projection & Dark<->Light
+ * Polarity-Invariant dHash matching!
+ * If `anchor->window_relative` and `frame_rect_opt` is valid, projects normalized coords inside
+ * the live window bbox so tiled/moved/multi-monitor windows resolve instantaneously. */
+bool rosie_wf_visual_locate_in_frame(const RosieVisualAnchor *anchor,
+                                     const uint8_t           *rgb,
+                                     int32_t                  width,
+                                     int32_t                  height,
+                                     const RosieCuRect       *frame_rect_opt,
+                                     int32_t                  search_radius_px,
+                                     uint32_t                 max_hamming,
+                                     int32_t                 *cx_out,
+                                     int32_t                 *cy_out,
+                                     uint32_t                *hamming_out);
+
+/* Convenience full-screen wrapper (delegates cleanly to `rosie_wf_visual_locate_in_frame`). */
 bool rosie_wf_visual_locate(const RosieVisualAnchor *anchor,
                             const uint8_t           *rgb,
                             int32_t                  width,

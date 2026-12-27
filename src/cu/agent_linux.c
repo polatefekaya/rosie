@@ -51,6 +51,14 @@ extern const RosieCuInputBackend  *rosie_cu_input_backend(void);
 extern const RosieCuVisionBackend *rosie_cu_gemma_vision_backend(void);
 extern const RosieOsServices      *rosie_os_services(void);
 
+#define WF_MAX_ACTIVE_SLOTS 8
+
+typedef struct {
+    bool        active;
+    char        slug[64];
+    atomic_bool cancel_req;
+} WfActiveSlot;
+
 struct RosieLinuxAgent {
     RosieAgent                 *agent;
     VoxConfig                   cfg;
@@ -139,6 +147,10 @@ struct RosieLinuxAgent {
     atomic_bool                 stream_stop;
     bool                        stream_alive;
     uint32_t                    last_click_seq_seen;
+
+    /* Milestone 54: Per-Workflow Single-Instance Lock & Cooperative Cancellation Registry */
+    WfActiveSlot                active_wfs[WF_MAX_ACTIVE_SLOTS];
+    pthread_mutex_t             wf_mu;
 };
 
 /* ---------- Subprocess & JSON Helpers ---------- */
@@ -2447,6 +2459,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
     pthread_mutex_init(&la->chat_mu, NULL);
     pthread_mutex_init(&la->chat_turn_mu, NULL);
     pthread_mutex_init(&la->vram_slot_mu, NULL);
+    pthread_mutex_init(&la->wf_mu, NULL);
     rosie_chat_init(&la->chat);
     rosie_cu_term_init(&la->term_trk);
     reload_owned_config(la);
@@ -2666,6 +2679,7 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     vox_paths_clear(&la->paths);
     vox_config_clear(&la->cfg);
     pthread_mutex_destroy(&la->user_mem_mu);
+    pthread_mutex_destroy(&la->wf_mu);
     pthread_mutex_destroy(&la->vram_slot_mu);
     pthread_mutex_destroy(&la->chat_turn_mu);
     pthread_mutex_destroy(&la->chat_mu);
@@ -3368,7 +3382,71 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     return true;
 }
 
-/* ---------- Milestone 52: Deterministic Hybrid Workflow Host & Native Crop Picker ---------- */
+/* ---------- Milestone 52+54: Deterministic Hybrid Workflow Host & Native Crop Picker ---------- */
+
+typedef struct {
+    RosieLinuxAgent *la;
+    int              slot_idx;
+} WfExecCtx;
+
+static RosieLinuxAgent *wf_ctx_agent(void *ctx) {
+    WfExecCtx *ec = (WfExecCtx *)ctx;
+    return ec ? ec->la : NULL;
+}
+
+static bool wf_is_cancelled(void *ctx) {
+    WfExecCtx *ec = (WfExecCtx *)ctx;
+    if (!ec || !ec->la || ec->slot_idx < 0 || ec->slot_idx >= WF_MAX_ACTIVE_SLOTS) return false;
+    return atomic_load(&ec->la->active_wfs[ec->slot_idx].cancel_req);
+}
+
+static bool wf_get_window_rect_hypr(const char *app_id_opt, RosieCuRect *rect_out) {
+    if (!rect_out) return false;
+    memset(rect_out, 0, sizeof(*rect_out));
+    ensure_hyprland_sig_env();
+    const char *argv[] = { "hyprctl", "activewindow", "-j", NULL };
+    int rc = -1;
+    g_autofree char *raw = spawn_capture_stdout(argv, &rc);
+    if (rc != 0 || !raw || !*raw) return false;
+
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, raw, -1, NULL)) return false;
+    JsonNode *root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return false;
+    JsonObject *obj = json_node_get_object(root);
+
+    if (app_id_opt && *app_id_opt && json_object_has_member(obj, "class")) {
+        const char *cls = json_object_get_string_member(obj, "class");
+        if (cls && *cls) {
+            char *cl = rosie_utf8_tolower(cls);
+            char *al = rosie_utf8_tolower(app_id_opt);
+            bool match = (cl && al && (strstr(cl, al) != NULL || strstr(al, cl) != NULL));
+            free(cl);
+            free(al);
+            if (!match) return false;
+        }
+    }
+    if (!json_object_has_member(obj, "at") || !json_object_has_member(obj, "size")) return false;
+    JsonArray *at = json_object_get_array_member(obj, "at");
+    JsonArray *sz = json_object_get_array_member(obj, "size");
+    if (!at || !sz || json_array_get_length(at) < 2u || json_array_get_length(sz) < 2u) return false;
+
+    int32_t x = (int32_t)json_array_get_int_element(at, 0u);
+    int32_t y = (int32_t)json_array_get_int_element(at, 1u);
+    int32_t w = (int32_t)json_array_get_int_element(sz, 0u);
+    int32_t h = (int32_t)json_array_get_int_element(sz, 1u);
+    if (w <= 0 || h <= 0) return false;
+    rect_out->x = x;
+    rect_out->y = y;
+    rect_out->w = w;
+    rect_out->h = h;
+    return true;
+}
+
+static bool wf_get_window_rect(void *ctx, const char *app_id_opt, RosieCuRect *rect_out) {
+    (void)ctx;
+    return wf_get_window_rect_hypr(app_id_opt, rect_out);
+}
 
 static bool wf_is_user_busy(void *ctx) {
     (void)ctx;
@@ -3395,53 +3473,58 @@ static bool wf_is_user_busy(void *ctx) {
 }
 
 static bool wf_bg_tab(void *ctx, const char *url, bool reuse, int32_t *tab_id_out, int timeout_ms) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     return la && la->bridge && rosie_cu_bridge_connected(la->bridge) &&
            rosie_cu_bridge_bg_tab(la->bridge, url, reuse, tab_id_out, timeout_ms);
 }
 
+static bool wf_browser_close_tab(void *ctx, int32_t tab_id, int timeout_ms) {
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
+    return la && la->bridge && rosie_cu_bridge_close_tab_id(la->bridge, tab_id, timeout_ms);
+}
+
 static bool wf_browser_click(void *ctx, int32_t tab_id, const RosieSemanticAnchor *a, int timeout_ms) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     return la && la->bridge && rosie_cu_bridge_anchor_click(la->bridge, tab_id, a, timeout_ms);
 }
 
 static bool wf_browser_type(void *ctx, int32_t tab_id, const RosieSemanticAnchor *a,
                             const char *text, bool submit, int timeout_ms) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     return la && la->bridge && rosie_cu_bridge_anchor_type(la->bridge, tab_id, a, text, submit, timeout_ms);
 }
 
 static bool wf_browser_key(void *ctx, int32_t tab_id, const RosieSemanticAnchor *aopt,
                            const char *key, int timeout_ms) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     return la && la->bridge && rosie_cu_bridge_anchor_key(la->bridge, tab_id, aopt, key, timeout_ms);
 }
 
 static bool wf_browser_scroll(void *ctx, int32_t tab_id, int32_t dy, int timeout_ms) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     return la && la->bridge && rosie_cu_bridge_scroll_tab(la->bridge, tab_id, dy, timeout_ms);
 }
 
 static bool wf_browser_navigate(void *ctx, int32_t tab_id, const char *url, int timeout_ms) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     return la && la->bridge && rosie_cu_bridge_navigate_tab(la->bridge, tab_id, url, timeout_ms);
 }
 
 static bool wf_browser_extract(void *ctx, int32_t tab_id, const RosieSemanticAnchor *aopt,
                                char *out, size_t out_cap, int timeout_ms) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     return la && la->bridge && rosie_cu_bridge_anchor_extract(la->bridge, tab_id, aopt, out, out_cap, timeout_ms);
 }
 
 static bool wf_browser_wait_calm(void *ctx, int32_t tab_id, const char *needle_opt,
                                  int quiet_ms, int timeout_ms) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     return la && la->bridge && rosie_cu_bridge_wait_calm(la->bridge, tab_id, needle_opt, quiet_ms, timeout_ms);
 }
 
 static bool wf_heal_browser_anchor(void *ctx, int32_t tab_id, const char *fallback_intent,
                                    RosieSemanticAnchor *healed_out) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     if (!la || !la->bridge || !fallback_intent || !*fallback_intent || !healed_out) return false;
     RosieSceneGraph *sc = (RosieSceneGraph *)calloc(1u, sizeof(RosieSceneGraph));
     if (!sc) return false;
@@ -3490,7 +3573,7 @@ static bool wf_heal_browser_anchor(void *ctx, int32_t tab_id, const char *fallba
 }
 
 static bool wf_focus_or_open_app(void *ctx, const char *app_id, const char *cmd_opt) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     if (app_id && *app_id && lx_focus_window(la, app_id)) {
         rosie_sleep_ms(180);
         return true;
@@ -3503,12 +3586,12 @@ static bool wf_focus_or_open_app(void *ctx, const char *app_id, const char *cmd_
 }
 
 static bool wf_capture_rgb(void *ctx, uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
-    return capture_rgb_veiled((RosieLinuxAgent *)ctx, rgb_out, w_out, h_out);
+    return capture_rgb_veiled(wf_ctx_agent(ctx), rgb_out, w_out, h_out);
 }
 
 static bool wf_ocr_find_label(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
                               const char *label, int32_t *cx_out, int32_t *cy_out) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     RosieCuTextAnchor anchors[4];
     size_t n = lx_find_text_anchors(la, rgb, w, h, label, anchors, 4u);
     if (n == 0u || anchors[0].score < 6.5f) return false;
@@ -3517,9 +3600,8 @@ static bool wf_ocr_find_label(void *ctx, const uint8_t *rgb, int32_t w, int32_t 
     return true;
 }
 
-static bool wf_ocr_read_rect(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
-                             RosieCuRect rect, char *out, size_t out_cap) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+static bool wf_ocr_read_rect_la(RosieLinuxAgent *la, const uint8_t *rgb, int32_t w, int32_t h,
+                                RosieCuRect rect, char *out, size_t out_cap) {
     if (!la || !rgb || !out || out_cap == 0u) return false;
     out[0] = '\0';
     ensure_ocr_init(la);
@@ -3538,6 +3620,16 @@ static bool wf_ocr_read_rect(void *ctx, const uint8_t *rgb, int32_t w, int32_t h
     rosie_str_clear(&acc);
     free(sc);
     return n > 0u && out[0] != '\0';
+}
+
+static bool wf_ocr_read_rect(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
+                             RosieCuRect rect, char *out, size_t out_cap) {
+    return wf_ocr_read_rect_la(wf_ctx_agent(ctx), rgb, w, h, rect, out, out_cap);
+}
+
+static bool wf_vision_ground(void *ctx, const char *intent, int32_t *cx_out, int32_t *cy_out) {
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
+    return la && lx_visual_ground(la, intent, cx_out, cy_out);
 }
 
 static bool wf_native_click(void *ctx, int32_t x, int32_t y) {
@@ -3570,7 +3662,7 @@ static bool wf_native_scroll(void *ctx, int32_t dy) {
 }
 
 static bool wf_think_local(void *ctx, const char *prompt, char *out, size_t out_cap) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     if (!la || !prompt || !out || out_cap == 0u) return false;
     static const char *const k_wf_think_sys =
         "You are a bounded step inside a deterministic Rosie workflow. Answer the prompt directly, "
@@ -3586,7 +3678,7 @@ static bool wf_think_local(void *ctx, const char *prompt, char *out, size_t out_
 static bool wf_diagnose_stuck_step(void *ctx, bool is_browser, int32_t tab_id,
                                    const char *sys_prompt, const char *user_prompt,
                                    char *raw_json_out, size_t raw_cap) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    RosieLinuxAgent *la = wf_ctx_agent(ctx);
     if (!la || !sys_prompt || !user_prompt || !raw_json_out || raw_cap == 0u) return false;
     raw_json_out[0] = '\0';
 
@@ -3626,7 +3718,7 @@ static bool wf_diagnose_stuck_step(void *ctx, bool is_browser, int32_t tab_id,
     }
 
     char ocr_snippet[700] = "";
-    (void)wf_ocr_read_rect(la, rgb, W, H, (RosieCuRect){ 0, 0, W, H }, ocr_snippet, sizeof(ocr_snippet));
+    (void)wf_ocr_read_rect_la(la, rgb, W, H, (RosieCuRect){ 0, 0, W, H }, ocr_snippet, sizeof(ocr_snippet));
     RosieStr enriched;
     rosie_str_init(&enriched, 2048u);
     rosie_str_append(&enriched, user_prompt);
@@ -3749,11 +3841,15 @@ static void write_workflow_report_json(const RosieWorkflow *wf, const RosieWorkf
     rosie_str_append(&js, "\",\"slug\":\"");
     rosie_json_append_escaped(&js, wf->slug);
     rosie_str_append_fmt(&js, "\",\"lane\":\"%s\",\"status\":\"%s\",\"steps_executed\":%u,"
-                         "\"steps_total\":%u,\"steps_healed\":%u,\"steps_recovered\":%u,\"total_ms\":%u,\"summary\":\"",
+                         "\"steps_total\":%u,\"steps_healed\":%u,\"steps_recovered\":%u,"
+                         "\"resumed_from_step\":%u,\"retries_used\":%u,\"tabs_closed\":%u,"
+                         "\"dedupe_skipped\":%s,\"total_ms\":%u,\"summary\":\"",
                          rosie_workflow_lane_name(wf->lane),
                          rosie_workflow_status_name(rep->status),
                          rep->steps_executed, wf->n_steps, rep->steps_healed,
-                         rep->steps_recovered, rep->total_ms);
+                         rep->steps_recovered, rep->resumed_from_step,
+                         rep->retries_used, rep->tabs_closed,
+                         rep->dedupe_skipped ? "true" : "false", rep->total_ms);
     rosie_json_append_escaped(&js, rep->summary);
     rosie_str_append(&js, "\",\"steps\":[");
     for (uint32_t i = 0u; i < rep->log_count; i++) {
@@ -3777,9 +3873,43 @@ static void write_workflow_report_json(const RosieWorkflow *wf, const RosieWorkf
 typedef struct {
     RosieLinuxAgent *la;
     RosieWorkflow    wf;
+    int              slot_idx;
     bool             dry_run;
     bool             triggered_by_schedule;
+    bool             resume_from_checkpoint;
 } WfRunJob;
+
+static void wf_release_slot(RosieLinuxAgent *la, int slot_idx) {
+    if (!la || slot_idx < 0 || slot_idx >= WF_MAX_ACTIVE_SLOTS) return;
+    pthread_mutex_lock(&la->wf_mu);
+    la->active_wfs[slot_idx].active = false;
+    la->active_wfs[slot_idx].slug[0] = '\0';
+    atomic_store(&la->active_wfs[slot_idx].cancel_req, false);
+    pthread_mutex_unlock(&la->wf_mu);
+}
+
+static int wf_acquire_slot(RosieLinuxAgent *la, const char *slug) {
+    if (!la || !slug || !*slug) return -1;
+    pthread_mutex_lock(&la->wf_mu);
+    int free_idx = -1;
+    for (int i = 0; i < WF_MAX_ACTIVE_SLOTS; i++) {
+        if (la->active_wfs[i].active) {
+            if (rosie_str_ieq(la->active_wfs[i].slug, slug)) {
+                pthread_mutex_unlock(&la->wf_mu);
+                return -2; /* already running */
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx >= 0) {
+        la->active_wfs[free_idx].active = true;
+        rosie_strlcpy(la->active_wfs[free_idx].slug, slug, sizeof(la->active_wfs[free_idx].slug));
+        atomic_store(&la->active_wfs[free_idx].cancel_req, false);
+    }
+    pthread_mutex_unlock(&la->wf_mu);
+    return free_idx;
+}
 
 static void *wf_runner_thread(void *arg) {
     WfRunJob *job = (WfRunJob *)arg;
@@ -3788,7 +3918,9 @@ static void *wf_runner_thread(void *arg) {
     static const RosieWorkflowHost k_lx_wf_host = {
         .name                = "linux-workflow-host",
         .is_user_busy        = wf_is_user_busy,
+        .is_cancelled        = wf_is_cancelled,
         .bg_tab              = wf_bg_tab,
+        .browser_close_tab   = wf_browser_close_tab,
         .browser_click       = wf_browser_click,
         .browser_type        = wf_browser_type,
         .browser_key         = wf_browser_key,
@@ -3798,10 +3930,11 @@ static void *wf_runner_thread(void *arg) {
         .browser_wait_calm   = wf_browser_wait_calm,
         .heal_browser_anchor = wf_heal_browser_anchor,
         .focus_or_open_app   = wf_focus_or_open_app,
+        .get_window_rect     = wf_get_window_rect,
         .capture_rgb         = wf_capture_rgb,
         .ocr_find_label      = wf_ocr_find_label,
         .ocr_read_rect       = wf_ocr_read_rect,
-        .vision_ground       = lx_visual_ground,
+        .vision_ground       = wf_vision_ground,
         .native_click        = wf_native_click,
         .native_type         = wf_native_type,
         .native_key          = wf_native_key,
@@ -3812,33 +3945,39 @@ static void *wf_runner_thread(void *arg) {
         .confirm_gate        = wf_confirm_gate,
     };
 
+    WfExecCtx exec_ctx = { .la = job->la, .slot_idx = job->slot_idx };
     RosieWorkflowRunOpts opts = {
-        .triggered_by_schedule = job->triggered_by_schedule,
-        .dry_run               = job->dry_run,
-        .persist_healed        = true,
+        .triggered_by_schedule  = job->triggered_by_schedule,
+        .dry_run                = job->dry_run,
+        .persist_healed         = true,
+        .resume_from_checkpoint = job->resume_from_checkpoint,
     };
     RosieWorkflowRunReport *rep = (RosieWorkflowRunReport *)calloc(1u, sizeof(RosieWorkflowRunReport));
     if (rep) {
-        (void)rosie_workflow_run(&job->wf, &k_lx_wf_host, job->la, &opts, NULL, rep);
+        (void)rosie_workflow_run(&job->wf, &k_lx_wf_host, &exec_ctx, &opts, NULL, rep);
         write_workflow_report_json(&job->wf, rep);
         fprintf(stderr, "rosie-workflow: %s\n", rep->summary);
         fflush(stderr);
         if (rep->status != ROSIE_WF_STATUS_STOPPED_QUIETLY) {
             bool urgent = (rep->status == ROSIE_WF_STATUS_FAILED ||
-                           rep->status == ROSIE_WF_STATUS_NEEDS_USER);
-            lx_notify_user(job->la,
-                           rep->status == ROSIE_WF_STATUS_NEEDS_USER ? "Rosie Workflow Needs Attention"
-                                                                     : "Rosie Workflow",
-                           rep->summary, urgent, false);
+                           rep->status == ROSIE_WF_STATUS_NEEDS_USER ||
+                           rep->status == ROSIE_WF_STATUS_CIRCUIT_OPEN);
+            const char *title =
+                (rep->status == ROSIE_WF_STATUS_NEEDS_USER)   ? "Rosie Workflow Needs Attention" :
+                (rep->status == ROSIE_WF_STATUS_CIRCUIT_OPEN) ? "Rosie Workflow Paused (Circuit Open)" :
+                "Rosie Workflow";
+            lx_notify_user(job->la, title, rep->summary, urgent, false);
         }
         free(rep);
     }
+    wf_release_slot(job->la, job->slot_idx);
     free(job);
     return NULL;
 }
 
-bool rosie_linux_agent_run_workflow(RosieLinuxAgent *la, const char *name_or_slug,
-                                    bool dry_run, bool triggered_by_schedule) {
+static bool spawn_workflow_run(RosieLinuxAgent *la, const char *name_or_slug,
+                               bool dry_run, bool triggered_by_schedule,
+                               bool resume_from_checkpoint) {
     if (!la || !name_or_slug || !*name_or_slug) return false;
     char *wdir = rosie_workflow_default_dir();
     if (!wdir) return false;
@@ -3849,12 +3988,30 @@ bool rosie_linux_agent_run_workflow(RosieLinuxAgent *la, const char *name_or_slu
     const RosieWorkflow *found = rosie_workflow_find(store, name_or_slug);
     if (!found) { free(store); return false; }
 
+    int slot = wf_acquire_slot(la, found->slug);
+    if (slot < 0) {
+        if (slot == -2) {
+            RosieWorkflowRunReport rep;
+            memset(&rep, 0, sizeof(rep));
+            rep.status = ROSIE_WF_STATUS_ALREADY_RUNNING;
+            snprintf(rep.summary, sizeof(rep.summary),
+                     "Workflow \"%.64s\" is already running (skipped overlapping trigger).", found->name);
+            write_workflow_report_json(found, &rep);
+            fprintf(stderr, "rosie-workflow: %s\n", rep.summary);
+            fflush(stderr);
+        }
+        free(store);
+        return false;
+    }
+
     WfRunJob *job = (WfRunJob *)calloc(1u, sizeof(WfRunJob));
-    if (!job) { free(store); return false; }
+    if (!job) { wf_release_slot(la, slot); free(store); return false; }
     job->la = la;
     job->wf = *found;
+    job->slot_idx = slot;
     job->dry_run = dry_run;
     job->triggered_by_schedule = triggered_by_schedule;
+    job->resume_from_checkpoint = resume_from_checkpoint;
     free(store);
 
     pthread_t th;
@@ -3863,8 +4020,36 @@ bool rosie_linux_agent_run_workflow(RosieLinuxAgent *la, const char *name_or_slu
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     bool ok = (pthread_create(&th, &attr, wf_runner_thread, job) == 0);
     pthread_attr_destroy(&attr);
-    if (!ok) free(job);
+    if (!ok) {
+        wf_release_slot(la, slot);
+        free(job);
+    }
     return ok;
+}
+
+bool rosie_linux_agent_run_workflow(RosieLinuxAgent *la, const char *name_or_slug,
+                                    bool dry_run, bool triggered_by_schedule) {
+    return spawn_workflow_run(la, name_or_slug, dry_run, triggered_by_schedule, false);
+}
+
+bool rosie_linux_agent_resume_workflow(RosieLinuxAgent *la, const char *name_or_slug) {
+    return spawn_workflow_run(la, name_or_slug, false, false, true);
+}
+
+uint32_t rosie_linux_agent_stop_workflow(RosieLinuxAgent *la, const char *name_or_slug_opt) {
+    if (!la) return 0u;
+    uint32_t stopped = 0u;
+    pthread_mutex_lock(&la->wf_mu);
+    for (int i = 0; i < WF_MAX_ACTIVE_SLOTS; i++) {
+        if (!la->active_wfs[i].active) continue;
+        if (!name_or_slug_opt || !*name_or_slug_opt ||
+            rosie_str_ieq(la->active_wfs[i].slug, name_or_slug_opt)) {
+            atomic_store(&la->active_wfs[i].cancel_req, true);
+            stopped++;
+        }
+    }
+    pthread_mutex_unlock(&la->wf_mu);
+    return stopped;
 }
 
 typedef struct {
@@ -3902,11 +4087,13 @@ static void *wf_picker_thread(void *arg) {
         }
     } else {
         /* Native Screenshot Crop-Anchor Picker:
-         * 1) Capture focused app metadata + veiled full-screen screenshot
+         * 1) Capture focused app metadata + live window bounding box (for window-relative coords!)
          * 2) Let user drag a crisp Wild-Rose selection rectangle with `slurp`
          * 3) Extract PP-OCRv4 text inside crop + compute resolution-independent dHash64! */
         VoxWindowContext wctx = {0};
         vox_compositor_query_active(&wctx);
+        RosieCuRect win_rect = { 0, 0, 0, 0 };
+        bool has_win = wf_get_window_rect_hypr(wctx.app_class, &win_rect);
         const char *sargv[] = {
             "slurp", "-b", "00000044", "-c", "E3576DFF", "-w", "2", "-f", "%x %y %w %h", NULL
         };
@@ -3919,16 +4106,24 @@ static void *wf_picker_thread(void *arg) {
             if (capture_rgb_veiled(job->la, &rgb, &W, &H) && rgb && W > 0 && H > 0) {
                 RosieCuRect r = { cx, cy, cw, ch };
                 char ocr_lbl[96] = "";
-                (void)wf_ocr_read_rect(job->la, rgb, W, H, r, ocr_lbl, sizeof(ocr_lbl));
+                (void)wf_ocr_read_rect_la(job->la, rgb, W, H, r, ocr_lbl, sizeof(ocr_lbl));
+                int32_t rcx = r.x + r.w / 2;
+                int32_t rcy = r.y + r.h / 2;
+                bool in_win = has_win &&
+                              rcx >= win_rect.x && rcx < win_rect.x + win_rect.w &&
+                              rcy >= win_rect.y && rcy < win_rect.y + win_rect.h;
+                RosieCuRect frame = in_win ? win_rect : (RosieCuRect){ 0, 0, W, H };
                 RosieVisualAnchor va;
-                if (rosie_wf_visual_build_anchor(rgb, W, H, r, wctx.app_class, wctx.title,
-                                                 ocr_lbl[0] ? ocr_lbl : NULL,
-                                                 job->prompt[0] ? job->prompt : NULL, &va)) {
+                if (rosie_wf_visual_build_anchor_in_frame(rgb, W, H, frame, r, in_win,
+                                                          wctx.app_class, wctx.title,
+                                                          ocr_lbl[0] ? ocr_lbl : NULL,
+                                                          job->prompt[0] ? job->prompt : NULL, &va)) {
                     char hex[17];
                     rosie_wf_hex64_format(va.dhash64, hex);
                     rosie_str_append(&yaml, "visual:\n");
-                    if (va.app_id[0])     rosie_str_append_fmt(&yaml, "  app_id: \"%s\"\n", va.app_id);
-                    if (va.title_hint[0]) rosie_str_append_fmt(&yaml, "  title_hint: \"%s\"\n", va.title_hint);
+                    if (va.app_id[0])      rosie_str_append_fmt(&yaml, "  app_id: \"%s\"\n", va.app_id);
+                    if (va.title_hint[0])  rosie_str_append_fmt(&yaml, "  title_hint: \"%s\"\n", va.title_hint);
+                    if (va.window_relative) rosie_str_append(&yaml, "  window_relative: true\n");
                     rosie_str_append_fmt(&yaml, "  norm_x: %.6f\n  norm_y: %.6f\n  norm_w: %.6f\n  norm_h: %.6f\n",
                                          (double)va.norm_x, (double)va.norm_y, (double)va.norm_w, (double)va.norm_h);
                     rosie_str_append_fmt(&yaml, "  dhash64: \"%s\"\n  luma_mean: %u\n  luma_contrast: %u\n",

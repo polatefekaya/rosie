@@ -15,6 +15,7 @@
 #include "core/rosie_remote.h"
 #include "core/rosie_skills.h"
 #include "core/rosie_workflow.h"
+#include "core/rosie_workflow_state.h"
 #include "core/rosie_os_services.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_tls.h"
@@ -1496,7 +1497,8 @@ int vox_cmd_workflow(const char *config_path, const char *action, const char *ar
 
     if (g_ascii_strcasecmp(act, "run") == 0 ||
         g_ascii_strcasecmp(act, "dry-run") == 0 ||
-        g_ascii_strcasecmp(act, "run-scheduled") == 0) {
+        g_ascii_strcasecmp(act, "run-scheduled") == 0 ||
+        g_ascii_strcasecmp(act, "resume") == 0) {
         if (!arg1 || !*arg1) {
             fprintf(stderr, "Usage: rosie workflow %s <name>\n", act);
             return 1;
@@ -1504,11 +1506,24 @@ int vox_cmd_workflow(const char *config_path, const char *action, const char *ar
         VoxPaths p;
         vox_paths_init(&p);
         const char *verb = g_ascii_strcasecmp(act, "dry-run") == 0 ? "workflow-dry-run"
-                         : (g_ascii_strcasecmp(act, "run-scheduled") == 0 ? "workflow-sched" : "workflow-run");
+                         : (g_ascii_strcasecmp(act, "run-scheduled") == 0 ? "workflow-sched"
+                         : (g_ascii_strcasecmp(act, "resume") == 0 ? "workflow-resume" : "workflow-run"));
         g_autofree char *payload = g_strdup_printf("%s %s", verb, arg1);
         bool ok = vox_write_atomic(p.agent_cmd, payload);
         vox_paths_clear(&p);
         if (ok) printf("Dispatched %s for \"%s\". Run `rosie workflow status` to inspect.\n", verb, arg1);
+        return ok ? 0 : 1;
+    }
+
+    if (g_ascii_strcasecmp(act, "stop") == 0) {
+        VoxPaths p;
+        vox_paths_init(&p);
+        g_autofree char *payload = (arg1 && *arg1)
+            ? g_strdup_printf("workflow-stop %s", arg1)
+            : g_strdup("workflow-stop");
+        bool ok = vox_write_atomic(p.agent_cmd, payload);
+        vox_paths_clear(&p);
+        if (ok) printf("Signalled cancellation for %s.\n", (arg1 && *arg1) ? arg1 : "all running workflows");
         return ok ? 0 : 1;
     }
 
@@ -1591,14 +1606,25 @@ int vox_cmd_workflow(const char *config_path, const char *action, const char *ar
         }
         for (uint32_t i = 0u; i < store->count; i++) {
             const RosieWorkflow *wf = &store->items[i];
-            printf("  [%s] %-24s  %-18s  %2u step(s)  gate=%-7s  %s%s\n",
+            char badge[48] = "";
+            char *sp = rosie_wf_state_path_for_slug(wf->slug);
+            if (sp) {
+                RosieWorkflowState wst;
+                if (rosie_wf_state_load(&wst, sp)) {
+                    if (wst.circuit_open) snprintf(badge, sizeof(badge), " [CIRCUIT-OPEN:%u]", wst.consecutive_failures);
+                    else if (wst.ckpt.valid) snprintf(badge, sizeof(badge), " [PAUSED@step%u]", wst.ckpt.next_step_idx + 1u);
+                }
+                free(sp);
+            }
+            printf("  [%s] %-24s  %-18s  %2u step(s)  gate=%-7s  %s%s%s\n",
                    wf->enabled ? "On " : "Off",
                    wf->slug,
                    rosie_workflow_lane_name(wf->lane),
                    wf->n_steps,
                    rosie_workflow_gate_name(wf->default_gate),
                    wf->name,
-                   wf->schedule[0] ? " (scheduled)" : "");
+                   wf->schedule[0] ? " (scheduled)" : "",
+                   badge);
         }
     } else if (g_ascii_strcasecmp(act, "show") == 0) {
         const RosieWorkflow *wf = rosie_workflow_find(store, arg1);
@@ -1650,9 +1676,29 @@ int vox_cmd_workflow(const char *config_path, const char *action, const char *ar
                 rc = 1;
             }
         }
+    } else if (g_ascii_strcasecmp(act, "reset-health") == 0) {
+        const RosieWorkflow *wf = rosie_workflow_find(store, arg1);
+        if (!wf) {
+            fprintf(stderr, "rosie workflow reset-health: not found: %s\n", arg1 ? arg1 : "(empty)");
+            rc = 1;
+        } else {
+            char *sp = rosie_wf_state_path_for_slug(wf->slug);
+            RosieWorkflowState wst;
+            rosie_wf_state_init(&wst);
+            if (sp) (void)rosie_wf_state_load(&wst, sp);
+            rosie_wf_state_reset_health(&wst);
+            if (sp && rosie_wf_state_save(&wst, sp)) {
+                printf("Reset SRE circuit breaker & health state for \"%s\".\n", wf->name);
+            } else {
+                fprintf(stderr, "rosie workflow reset-health: failed to save state file.\n");
+                rc = 1;
+            }
+            free(sp);
+        }
     } else {
         fprintf(stderr, "Usage: rosie workflow [list|show <name>|new <name> [lane]|run <name>|dry-run <name>|"
-                        "pick-web [intent]|pick-native [intent]|toggle <name>|rm <name>|schedule <name> <when>|status|dir]\n");
+                        "resume <name>|stop [name]|reset-health <name>|pick-web [intent]|pick-native [intent]|"
+                        "toggle <name>|rm <name>|schedule <name> <when>|status|dir]\n");
         rc = 1;
     }
 

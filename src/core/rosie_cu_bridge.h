@@ -150,6 +150,9 @@ bool rosie_cu_bridge_scroll_tab(RosieCuBridge *b, int32_t tab_id, int32_t dy, in
 /* Navigate a specific background `tab_id` to `url` without focusing the tab. */
 bool rosie_cu_bridge_navigate_tab(RosieCuBridge *b, int32_t tab_id, const char *url, int timeout_ms);
 
+/* Close a specific background `tab_id` cleanly (RAII tab handle cleanup). */
+bool rosie_cu_bridge_close_tab_id(RosieCuBridge *b, int32_t tab_id, int timeout_ms);
+
 /* Wait via MutationObserver on `tab_id` until `needle_opt` appears (if non-empty) OR DOM stays
  * quiet for `quiet_ms` (e.g. waiting for streaming LLM replies to finish!). */
 bool rosie_cu_bridge_wait_calm(RosieCuBridge *b, int32_t tab_id,

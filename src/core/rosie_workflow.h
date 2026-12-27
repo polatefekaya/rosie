@@ -78,7 +78,10 @@ typedef enum {
     ROSIE_WF_STATUS_STOPPED_QUIETLY,
     ROSIE_WF_STATUS_DEFERRED,
     ROSIE_WF_STATUS_DENIED,
-    ROSIE_WF_STATUS_NEEDS_USER,   /* Blocked by login/2FA/CAPTCHA/permission -> needs human action */
+    ROSIE_WF_STATUS_NEEDS_USER,      /* Blocked by login/2FA/CAPTCHA/permission -> needs human action */
+    ROSIE_WF_STATUS_CANCELLED,       /* Cleanly cancelled mid-run via cooperative cancellation */
+    ROSIE_WF_STATUS_CIRCUIT_OPEN,    /* Scheduled run blocked by SRE circuit breaker after N failures */
+    ROSIE_WF_STATUS_ALREADY_RUNNING, /* Per-workflow single-instance lock prevented overlapping run */
     ROSIE_WF_STATUS_FAILED
 } RosieWorkflowStatus;
 
@@ -89,6 +92,7 @@ typedef struct {
     char                      url[256];         /* For `tab` step (supports `{{vars}}`) */
     bool                      reuse_tab;        /* Default true for `tab` */
     bool                      background;       /* Default true for `tab` */
+    bool                      close_on_finish;  /* RAII: auto-close tab on exit (even on fail/cancel) */
     char                      app_id[64];       /* For `app` step */
     char                      app_cmd[160];     /* Optional launch command if not open */
     char                      text[512];        /* For `type` (supports `{{vars}}`) */
@@ -106,6 +110,10 @@ typedef struct {
     RosieWorkflowBranchPolicy on_false;         /* Policy when `think` branch guard is false */
     RosieWorkflowGateMode     gate_mode;        /* Override for `gate` step */
 
+    char                      dedupe_on[96];    /* Idempotency key template (e.g. "{{incoming_dm}}") */
+    int32_t                   retries;          /* Transient UI retries before AI escalation (default 2) */
+    int32_t                   retry_delay_ms;   /* Base exponential backoff delay in ms (default 400) */
+
     bool                      has_semantic;     /* True when `semantic` anchor is populated */
     RosieSemanticAnchor       semantic;
     bool                      has_visual;       /* True when `visual` crop anchor is populated */
@@ -121,6 +129,7 @@ typedef struct {
     RosieWorkflowGateMode default_gate;
     char                  schedule[64];         /* e.g. "every 30m", "daily 09:00", "" */
     bool                  enabled;
+    uint32_t              max_failures;         /* SRE circuit breaker threshold (0 -> default 3) */
     char                  triggers[ROSIE_WF_MAX_TRIGGERS][96];
     uint32_t              n_triggers;
     RosieWorkflowStep     steps[ROSIE_WF_MAX_STEPS];
@@ -157,6 +166,10 @@ typedef struct {
     uint32_t             steps_executed;
     uint32_t             steps_healed;
     uint32_t             steps_recovered;  /* Obstacles/modals cleared via Vision/Brain escalation */
+    uint32_t             resumed_from_step;/* Non-zero when resumed from a durable step checkpoint */
+    uint32_t             retries_used;     /* Total transient retries performed before AI escalation */
+    uint32_t             tabs_closed;      /* Tabs cleaned up via RAII `close_on_finish` */
+    bool                 dedupe_skipped;   /* True when stopped quietly by idempotency hash ring */
     uint32_t             failed_step_idx;
     uint32_t             total_ms;
     bool                 persisted_healed;
@@ -169,11 +182,13 @@ typedef struct {
 typedef struct {
     const char *name;
 
-    /* Presence / Game-Guard check: true if user is actively gaming or typing (defers scheduled Lane B). */
+    /* Presence / Game-Guard & Cooperative Cancellation checks: */
     bool (*is_user_busy)(void *ctx);
+    bool (*is_cancelled)(void *ctx);
 
     /* Silent Background Browser Lane (Protocol v3): */
     bool (*bg_tab)(void *ctx, const char *url, bool reuse, int32_t *tab_id_out, int timeout_ms);
+    bool (*browser_close_tab)(void *ctx, int32_t tab_id, int timeout_ms);
     bool (*browser_click)(void *ctx, int32_t tab_id, const RosieSemanticAnchor *anchor, int timeout_ms);
     bool (*browser_type)(void *ctx, int32_t tab_id, const RosieSemanticAnchor *anchor,
                          const char *text, bool submit, int timeout_ms);
@@ -191,6 +206,8 @@ typedef struct {
 
     /* Native OS Desktop Lane (3-Tier Visual Crop -> OCR -> Vision Specialist Self-Heal): */
     bool (*focus_or_open_app)(void *ctx, const char *app_id, const char *cmd_opt);
+    /* Optional live window bounding box for window-relative visual crop anchors (survives tiling/moves). */
+    bool (*get_window_rect)(void *ctx, const char *app_id_opt, RosieCuRect *rect_out);
     /* Allocate & return fresh RGB888 full-screen buffer (caller frees via free()). */
     bool (*capture_rgb)(void *ctx, uint8_t **rgb_out, int32_t *w_out, int32_t *h_out);
     bool (*ocr_find_label)(void *ctx, const uint8_t *rgb, int32_t w, int32_t h,
@@ -218,12 +235,14 @@ typedef struct {
 } RosieWorkflowHost;
 
 typedef struct {
-    bool     triggered_by_schedule;   /* Enables automatic Game-Guard deferral for Lane B */
-    bool     dry_run;                 /* Forces dry-run across every mutating step */
-    bool     persist_healed;          /* Auto-saves healed anchors back to `wf->path` (default true) */
-    bool     disable_obstacle_recovery; /* Opt-out of stuck-step Vision/Brain escalation */
-    uint32_t max_step_recoveries;     /* 0 -> default 2 obstacle clearances per stuck step */
-    uint32_t max_total_recoveries;    /* 0 -> default 4 obstacle clearances per workflow run */
+    bool        triggered_by_schedule;      /* Enables Game-Guard deferral & SRE circuit breaker */
+    bool        dry_run;                    /* Forces dry-run across every mutating step */
+    bool        persist_healed;             /* Auto-saves healed anchors back to `wf->path` (default true) */
+    bool        disable_obstacle_recovery;  /* Opt-out of stuck-step Vision/Brain escalation */
+    bool        resume_from_checkpoint;     /* Resume from durable checkpoint if valid */
+    const char *state_path_opt;             /* Explicit durable state path (NULL -> auto for saved workflows) */
+    uint32_t    max_step_recoveries;        /* 0 -> default 2 obstacle clearances per stuck step */
+    uint32_t    max_total_recoveries;       /* 0 -> default 4 obstacle clearances per workflow run */
 } RosieWorkflowRunOpts;
 
 /* Directory & persistence helpers (~/.config/rosie/workflows or %APPDATA%\Rosie\workflows) */

@@ -207,6 +207,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_skills.c \
              src/core/rosie_workflow_anchor.c \
              src/core/rosie_workflow_recover.c \
+             src/core/rosie_workflow_state.c \
              src/core/rosie_workflow.c \
              src/core/rosie_chat.c \
              src/core/rosie_agent_parse.c \

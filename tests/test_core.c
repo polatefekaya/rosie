@@ -54,6 +54,7 @@
 #include "core/rosie_workflow.h"
 #include "core/rosie_workflow_anchor.h"
 #include "core/rosie_workflow_recover.h"
+#include "core/rosie_workflow_state.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_synth.h"
 #include "core/rosie_tls.h"
@@ -10100,6 +10101,521 @@ static bool test_core_m53b_workflow_obstacle_recovery_e2e(void) {
     return true;
 }
 
+/* ---------- Milestone 54: Universal Systems-Engineering Reliability Primitives ---------- */
+
+static bool test_core_m54a_workflow_state_store_dedupe_breaker_ckpt(void) {
+    /* 1) Deterministic FNV-1a64 with whitespace normalization */
+    uint64_t h1 = rosie_wf_fnv1a64_normalized("  Hello   world!\n\t ");
+    uint64_t h2 = rosie_wf_fnv1a64_normalized("Hello world!");
+    uint64_t h3 = rosie_wf_fnv1a64_normalized("Hello world?");
+    ASSERT_TRUE(h1 != 0u);
+    ASSERT_TRUE(h1 == h2);
+    ASSERT_TRUE(h1 != h3);
+
+    /* 2) 64-slot FIFO dedupe ring wrap-around & duplicate-insert guard */
+    RosieWorkflowState st;
+    rosie_wf_state_init(&st);
+    uint64_t hashes[80];
+    for (uint32_t i = 0u; i < 80u; i++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "msg-item-%u", i);
+        hashes[i] = rosie_wf_fnv1a64_normalized(buf);
+        rosie_wf_state_dedupe_record(&st, hashes[i]);
+    }
+    ASSERT_EQ_INT((int)st.dedupe_count, (int)ROSIE_WF_DEDUPE_RING_CAP);
+    for (uint32_t i = 0u; i < 16u; i++) {
+        ASSERT_TRUE(!rosie_wf_state_dedupe_seen(&st, hashes[i]));
+    }
+    for (uint32_t i = 16u; i < 80u; i++) {
+        ASSERT_TRUE(rosie_wf_state_dedupe_seen(&st, hashes[i]));
+    }
+    /* Recording an already-present hash must NOT evict another entry */
+    rosie_wf_state_dedupe_record(&st, hashes[79]);
+    ASSERT_TRUE(rosie_wf_state_dedupe_seen(&st, hashes[16]));
+
+    /* 3) SRE Circuit Breaker state machine */
+    ASSERT_TRUE(rosie_wf_state_circuit_allows(&st, true));
+    rosie_wf_state_record_failure(&st, "timeout 1", 1000, 3u);
+    ASSERT_TRUE(!st.circuit_open);
+    ASSERT_TRUE(rosie_wf_state_circuit_allows(&st, true));
+    rosie_wf_state_record_failure(&st, "timeout 2", 2000, 3u);
+    ASSERT_TRUE(!st.circuit_open);
+    rosie_wf_state_record_failure(&st, "login wall", 3000, 3u);
+    ASSERT_TRUE(st.circuit_open);
+    ASSERT_EQ_INT((int)st.consecutive_failures, 3);
+    ASSERT_TRUE(!rosie_wf_state_circuit_allows(&st, true));   /* Scheduled blocked! */
+    ASSERT_TRUE(rosie_wf_state_circuit_allows(&st, false));   /* Manual always allowed! */
+    ASSERT_STR_EQ(st.last_error, "login wall");
+
+    /* 4) Step checkpoint with multiline & escaped chars + atomic disk round-trip */
+    RosieWorkflowVars vars;
+    rosie_wf_vars_init(&vars);
+    rosie_wf_vars_set(&vars, "dm", "Line 1\nLine 2\twith\\slash=ok");
+    rosie_wf_vars_set(&vars, "sender", "alice");
+    rosie_wf_state_save_checkpoint(&st, 4u, &vars, 4000);
+
+    const char *spath = "/tmp/rosie_test_m54a.state";
+    (void)rosie_fs_unlink(spath);
+    ASSERT_TRUE(rosie_wf_state_save(&st, spath));
+
+    RosieWorkflowState loaded;
+    ASSERT_TRUE(rosie_wf_state_load(&loaded, spath));
+    ASSERT_EQ_INT((int)loaded.dedupe_count, (int)ROSIE_WF_DEDUPE_RING_CAP);
+    ASSERT_TRUE(rosie_wf_state_dedupe_seen(&loaded, hashes[16]));
+    ASSERT_TRUE(rosie_wf_state_dedupe_seen(&loaded, hashes[79]));
+    ASSERT_TRUE(!rosie_wf_state_dedupe_seen(&loaded, hashes[0]));
+    ASSERT_TRUE(loaded.circuit_open);
+    ASSERT_EQ_INT((int)loaded.consecutive_failures, 3);
+    ASSERT_STR_EQ(loaded.last_error, "login wall");
+    ASSERT_TRUE(loaded.ckpt.valid);
+    ASSERT_EQ_INT((int)loaded.ckpt.next_step_idx, 4);
+    ASSERT_STR_EQ(rosie_wf_vars_get(&loaded.ckpt.vars, "dm"), "Line 1\nLine 2\twith\\slash=ok");
+    ASSERT_STR_EQ(rosie_wf_vars_get(&loaded.ckpt.vars, "sender"), "alice");
+
+    /* 5) reset_health clears breaker without wiping dedupe ring; record_success clears ckpt too */
+    rosie_wf_state_reset_health(&loaded);
+    ASSERT_TRUE(!loaded.circuit_open);
+    ASSERT_EQ_INT((int)loaded.consecutive_failures, 0);
+    ASSERT_TRUE(rosie_wf_state_dedupe_seen(&loaded, hashes[79]));
+
+    rosie_wf_state_record_success(&loaded, 5000);
+    ASSERT_TRUE(!loaded.ckpt.valid);
+    ASSERT_EQ_INT((int)loaded.last_success_us, 5000);
+
+    (void)rosie_fs_unlink(spath);
+    return true;
+}
+
+static bool test_core_m54b_window_relative_and_polarity_invariant_visual(void) {
+    const int32_t W = 1600, H = 900;
+    size_t sz = (size_t)W * (size_t)H * 3u;
+    uint8_t *f1 = (uint8_t *)malloc(sz);
+    uint8_t *f2 = (uint8_t *)malloc(sz);
+    uint8_t *f3 = (uint8_t *)malloc(sz);
+    uint8_t *f_flat = (uint8_t *)malloc(sz);
+    ASSERT_TRUE(f1 && f2 && f3 && f_flat);
+
+    /* Original window at (100, 80, 500, 360) with button at window-relative (+180, +140) */
+    memset(f1, 28, sz);
+    RosieCuRect win1 = { 100, 80, 500, 360 };
+    RosieCuRect btn1 = { win1.x + 180, win1.y + 140, 84, 42 };
+    m52_draw_distinct_button(f1, W, H, btn1.x, btn1.y, btn1.w, btn1.h);
+
+    RosieVisualAnchor va;
+    ASSERT_TRUE(rosie_wf_visual_build_anchor_in_frame(f1, W, H, win1, btn1, true,
+                                                      "blender", "Scene", "Render",
+                                                      "Render button", &va));
+    ASSERT_TRUE(va.window_relative);
+    ASSERT_TRUE(va.norm_x > 0.35f && va.norm_x < 0.37f); /* 180/500 = 0.36 */
+
+    /* A) Window moved 820 px right & 330 px down -> window-relative locates with hamming == 0! */
+    memset(f2, 28, sz);
+    RosieCuRect win2 = { 920, 410, 500, 360 };
+    RosieCuRect btn2 = { win2.x + 180, win2.y + 140, 84, 42 };
+    m52_draw_distinct_button(f2, W, H, btn2.x, btn2.y, btn2.w, btn2.h);
+
+    int32_t cx = 0, cy = 0;
+    uint32_t ham = 64u;
+    ASSERT_TRUE(rosie_wf_visual_locate_in_frame(&va, f2, W, H, &win2, 48, 11u, &cx, &cy, &ham));
+    ASSERT_EQ_INT((int)ham, 0);
+    ASSERT_TRUE(abs(cx - (btn2.x + btn2.w / 2)) <= 1);
+    ASSERT_TRUE(abs(cy - (btn2.y + btn2.h / 2)) <= 1);
+
+    /* B) Dark <-> Light Theme Flip (255 - rgb) + (+14, -10) px layout shift inside moved window! */
+    memset(f3, 28, sz);
+    RosieCuRect btn3 = { win2.x + 180 + 14, win2.y + 140 - 10, 84, 42 };
+    m52_draw_distinct_button(f3, W, H, btn3.x, btn3.y, btn3.w, btn3.h);
+    for (size_t i = 0u; i < sz; i++) f3[i] = (uint8_t)(255u - f3[i]);
+
+    cx = 0; cy = 0; ham = 64u;
+    ASSERT_TRUE(rosie_wf_visual_locate_in_frame(&va, f3, W, H, &win2, 48, 11u, &cx, &cy, &ham));
+    ASSERT_TRUE(ham <= 2u);
+    ASSERT_TRUE(abs(cx - (btn3.x + btn3.w / 2)) <= 2);
+    ASSERT_TRUE(abs(cy - (btn3.y + btn3.h / 2)) <= 2);
+
+    /* C) Flat uniform light-gray frame MUST NOT falsely match via polarity inversion */
+    memset(f_flat, 210, sz);
+    ASSERT_TRUE(!rosie_wf_visual_locate_in_frame(&va, f_flat, W, H, &win2, 48, 11u, &cx, &cy, &ham));
+
+    /* D) YAML round-trip of all M54 fields */
+    const char *yaml =
+        "name: \"M54 YAML Check\"\n"
+        "lane: hybrid\n"
+        "max_failures: 4\n"
+        "steps:\n"
+        "  - id: open_bg\n"
+        "    action: tab\n"
+        "    tab: tmp\n"
+        "    url: \"https://example.org\"\n"
+        "    close_on_finish: true\n"
+        "  - id: read_msg\n"
+        "    action: extract\n"
+        "    tab: tmp\n"
+        "    into: msg\n"
+        "    dedupe_on: \"{{msg}}\"\n"
+        "    retries: 3\n"
+        "    retry_delay_ms: 250\n"
+        "  - id: click_native\n"
+        "    action: click\n"
+        "    retries: 0\n"
+        "    visual:\n"
+        "      app_id: \"blender\"\n"
+        "      window_relative: true\n"
+        "      norm_x: 0.360000\n"
+        "      norm_y: 0.388889\n"
+        "      norm_w: 0.168000\n"
+        "      norm_h: 0.116667\n"
+        "      dhash64: \"0123456789abcdef\"\n"
+        "      luma_mean: 90\n"
+        "      luma_contrast: 45\n";
+    RosieWorkflow wf1, wf2;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(yaml, "m54-yaml", "", &wf1));
+    ASSERT_EQ_INT((int)wf1.max_failures, 4);
+    ASSERT_TRUE(wf1.steps[0].close_on_finish);
+    ASSERT_STR_EQ(wf1.steps[1].dedupe_on, "{{msg}}");
+    ASSERT_EQ_INT((int)wf1.steps[1].retries, 3);
+    ASSERT_EQ_INT((int)wf1.steps[1].retry_delay_ms, 250);
+    ASSERT_EQ_INT((int)wf1.steps[2].retries, 0);
+    ASSERT_TRUE(wf1.steps[2].visual.window_relative);
+
+    char out[4096];
+    ASSERT_TRUE(rosie_workflow_format_yaml(&wf1, out, sizeof(out)) > 0u);
+    ASSERT_TRUE(rosie_workflow_parse_yaml(out, "m54-yaml", "", &wf2));
+    ASSERT_EQ_INT((int)wf2.max_failures, 4);
+    ASSERT_TRUE(wf2.steps[0].close_on_finish);
+    ASSERT_STR_EQ(wf2.steps[1].dedupe_on, "{{msg}}");
+    ASSERT_EQ_INT((int)wf2.steps[1].retries, 3);
+    ASSERT_EQ_INT((int)wf2.steps[1].retry_delay_ms, 250);
+    ASSERT_EQ_INT((int)wf2.steps[2].retries, 0);
+    ASSERT_TRUE(wf2.steps[2].visual.window_relative);
+
+    free(f1); free(f2); free(f3); free(f_flat);
+    return true;
+}
+
+typedef struct {
+    int      bg_tab_calls;
+    int32_t  next_tab_id;
+    int32_t  alive_tab_id;
+    int32_t  last_closed_tab;
+    int      close_calls;
+    int      extract_calls;
+    int      click_calls;
+    int      type_calls;
+    int      confirm_calls;
+    int      diagnose_calls;
+    int      heal_calls;
+    int      fail_clicks_left;
+    bool     approve_gate;
+    bool     trigger_needs_user;
+    bool     always_fail_click;
+    bool     kill_tab_on_first_click;
+    bool     cancel_after_extract;
+    bool     cancelled;
+    uint32_t sleep_log[8];
+    int      sleep_count;
+    char     extract_payload[128];
+    char     last_typed[256];
+} M54Mock;
+
+static bool m54_is_cancelled(void *ctx) { return ((M54Mock *)ctx)->cancelled; }
+static bool m54_bg_tab(void *ctx, const char *url, bool reuse, int32_t *tid, int ms) {
+    (void)url; (void)ms;
+    M54Mock *m = (M54Mock *)ctx;
+    m->bg_tab_calls++;
+    if (reuse && m->alive_tab_id > 0) {
+        *tid = m->alive_tab_id;
+        return true;
+    }
+    m->alive_tab_id = m->next_tab_id;
+    m->next_tab_id += 32;
+    *tid = m->alive_tab_id;
+    return true;
+}
+static bool m54_close_tab(void *ctx, int32_t tid, int ms) {
+    (void)ms;
+    M54Mock *m = (M54Mock *)ctx;
+    m->close_calls++;
+    m->last_closed_tab = tid;
+    if (m->alive_tab_id == tid) m->alive_tab_id = 0;
+    return true;
+}
+static bool m54_extract(void *ctx, int32_t tid, const RosieSemanticAnchor *a, char *out, size_t cap, int ms) {
+    (void)tid; (void)a; (void)ms;
+    M54Mock *m = (M54Mock *)ctx;
+    m->extract_calls++;
+    rosie_strlcpy(out, m->extract_payload, cap);
+    if (m->cancel_after_extract) m->cancelled = true;
+    return true;
+}
+static bool m54_click(void *ctx, int32_t tid, const RosieSemanticAnchor *a, int ms) {
+    (void)a; (void)ms;
+    M54Mock *m = (M54Mock *)ctx;
+    m->click_calls++;
+    if (m->kill_tab_on_first_click) {
+        m->kill_tab_on_first_click = false;
+        m->alive_tab_id = 0; /* simulate user closing the bound tab mid-run */
+        return false;
+    }
+    if (m->alive_tab_id > 0 && tid != m->alive_tab_id) return false;
+    if (m->always_fail_click || m->trigger_needs_user) return false;
+    if (m->fail_clicks_left > 0) {
+        m->fail_clicks_left--;
+        return false;
+    }
+    return true;
+}
+static bool m54_type(void *ctx, int32_t tid, const RosieSemanticAnchor *a, const char *txt, bool sub, int ms) {
+    (void)tid; (void)a; (void)sub; (void)ms;
+    M54Mock *m = (M54Mock *)ctx;
+    m->type_calls++;
+    rosie_strlcpy(m->last_typed, txt ? txt : "", sizeof(m->last_typed));
+    return true;
+}
+static bool m54_confirm(void *ctx, const char *p) {
+    (void)p;
+    M54Mock *m = (M54Mock *)ctx;
+    m->confirm_calls++;
+    return m->approve_gate;
+}
+static bool m54_heal(void *ctx, int32_t tid, const char *intent, RosieSemanticAnchor *out) {
+    (void)tid; (void)intent; (void)out;
+    ((M54Mock *)ctx)->heal_calls++;
+    return false;
+}
+static bool m54_diagnose(void *ctx, bool br, int32_t tid, const char *sys, const char *usr, char *out, size_t cap) {
+    (void)br; (void)tid; (void)sys; (void)usr;
+    M54Mock *m = (M54Mock *)ctx;
+    m->diagnose_calls++;
+    if (m->trigger_needs_user) {
+        rosie_strlcpy(out, "{\"kind\":\"needs_user\",\"action\":\"none\",\"diagnosis\":\"Login expired\"}", cap);
+        return true;
+    }
+    rosie_strlcpy(out, "{\"kind\":\"unrecoverable\",\"action\":\"none\",\"diagnosis\":\"Server 500\"}", cap);
+    return true;
+}
+static void m54_sleep(void *ctx, uint32_t ms) {
+    M54Mock *m = (M54Mock *)ctx;
+    if (m->sleep_count < 8) m->sleep_log[m->sleep_count++] = ms;
+}
+
+static bool test_core_m54c_workflow_reliability_primitives_e2e(void) {
+    RosieWorkflowHost h = {
+        .name                = "m54-mock",
+        .is_cancelled        = m54_is_cancelled,
+        .bg_tab              = m54_bg_tab,
+        .browser_close_tab   = m54_close_tab,
+        .browser_click       = m54_click,
+        .browser_type        = m54_type,
+        .browser_extract     = m54_extract,
+        .heal_browser_anchor = m54_heal,
+        .diagnose_stuck_step = m54_diagnose,
+        .confirm_gate        = m54_confirm,
+        .sleep_ms            = m54_sleep,
+    };
+
+    /* Case 1: Exact-Once Dedupe Commit Invariant (DENIED must NOT commit; OK commits; 3rd skips!) */
+    const char *st1 = "/tmp/rosie_test_m54c_dedupe.state";
+    (void)rosie_fs_unlink(st1);
+    const char *dedupe_yaml =
+        "name: \"DM Auto Reply\"\n"
+        "lane: browser_background\n"
+        "gate: confirm\n"
+        "steps:\n"
+        "  - id: open_tab\n"
+        "    action: tab\n"
+        "    tab: dm\n"
+        "    url: \"https://chat.example/inbox\"\n"
+        "    close_on_finish: true\n"
+        "  - id: read_dm\n"
+        "    action: extract\n"
+        "    tab: dm\n"
+        "    into: msg\n"
+        "    dedupe_on: \"{{msg}}\"\n"
+        "  - id: ask_ok\n"
+        "    action: gate\n"
+        "    prompt: \"Send reply to {{msg}}?\"\n"
+        "  - id: send_reply\n"
+        "    action: type\n"
+        "    tab: dm\n"
+        "    text: \"ACK: {{msg}}\"\n"
+        "    submit: true\n";
+    RosieWorkflow dwf;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(dedupe_yaml, "dm-reply", "", &dwf));
+    RosieWorkflowRunOpts dopts = { .state_path_opt = st1 };
+    RosieWorkflowRunReport rep;
+
+    M54Mock m1 = { .next_tab_id = 10, .approve_gate = false };
+    rosie_strlcpy(m1.extract_payload, "Hey! Price?", sizeof(m1.extract_payload));
+    ASSERT_EQ_INT((int)rosie_workflow_run(&dwf, &h, &m1, &dopts, NULL, &rep), (int)ROSIE_WF_STATUS_DENIED);
+    ASSERT_EQ_INT(m1.type_calls, 0);
+    ASSERT_EQ_INT((int)rep.tabs_closed, 1); /* RAII closed tab even on DENIED! */
+
+    /* Run 2: User approves -> succeeds & commits dedupe hash */
+    m1.approve_gate = true;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&dwf, &h, &m1, &dopts, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT(m1.type_calls, 1);
+    ASSERT_STR_EQ(m1.last_typed, "ACK: Hey! Price?");
+    ASSERT_EQ_INT((int)rep.tabs_closed, 1);
+
+    /* Run 3: Same message with whitespace jitter -> skipped quietly, 0 sends, 0 confirm prompts! */
+    rosie_strlcpy(m1.extract_payload, "  Hey!   Price?\n ", sizeof(m1.extract_payload));
+    int confirms_before = m1.confirm_calls;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&dwf, &h, &m1, &dopts, NULL, &rep), (int)ROSIE_WF_STATUS_STOPPED_QUIETLY);
+    ASSERT_TRUE(rep.dedupe_skipped);
+    ASSERT_EQ_INT(m1.type_calls, 1);
+    ASSERT_EQ_INT(m1.confirm_calls, confirms_before);
+    ASSERT_EQ_INT((int)rep.tabs_closed, 1);
+    (void)rosie_fs_unlink(st1);
+
+    /* Case 2: Bounded Hydration Backoff Retries (2 transient fails -> 3rd succeeds, 0 LLM/heal!) */
+    const char *retry_yaml =
+        "name: \"SPA Hydration Retry\"\n"
+        "lane: browser_background\n"
+        "steps:\n"
+        "  - id: open\n"
+        "    action: tab\n"
+        "    tab: spa\n"
+        "    url: \"https://spa.example\"\n"
+        "  - id: click_btn\n"
+        "    action: click\n"
+        "    tab: spa\n"
+        "    retries: 2\n"
+        "    retry_delay_ms: 50\n"
+        "    anchor:\n"
+        "      role: \"button\"\n"
+        "      aria_label: \"Submit\"\n"
+        "      fallback_intent: \"Submit button\"\n";
+    RosieWorkflow rwf;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(retry_yaml, "spa", "", &rwf));
+    M54Mock m2 = { .next_tab_id = 10, .fail_clicks_left = 2 };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&rwf, &h, &m2, NULL, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT((int)rep.retries_used, 2);
+    ASSERT_EQ_INT(m2.click_calls, 3);
+    ASSERT_EQ_INT(m2.diagnose_calls, 0);
+    ASSERT_EQ_INT(m2.heal_calls, 0);
+    ASSERT_EQ_INT(m2.sleep_count, 2);
+    ASSERT_EQ_INT((int)m2.sleep_log[0], 50);
+    ASSERT_EQ_INT((int)m2.sleep_log[1], 100);
+
+    /* Case 3: Step Checkpoint & Clean Mid-Run Resume (skips Step 1, keeps {{msg}}, re-binds tab!) */
+    const char *st3 = "/tmp/rosie_test_m54c_ckpt.state";
+    (void)rosie_fs_unlink(st3);
+    const char *ckpt_yaml =
+        "name: \"Checkpoint Resume\"\n"
+        "lane: browser_background\n"
+        "steps:\n"
+        "  - id: open\n"
+        "    action: tab\n"
+        "    tab: app\n"
+        "    url: \"https://app.example\"\n"
+        "    close_on_finish: true\n"
+        "  - id: fetch\n"
+        "    action: extract\n"
+        "    tab: app\n"
+        "    into: payload\n"
+        "  - id: auth_step\n"
+        "    action: click\n"
+        "    tab: app\n"
+        "    retries: 0\n"
+        "    anchor:\n"
+        "      aria_label: \"Continue\"\n"
+        "  - id: post_step\n"
+        "    action: type\n"
+        "    tab: app\n"
+        "    text: \"POST={{payload}}\"\n";
+    RosieWorkflow cwf;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(ckpt_yaml, "ckpt", "", &cwf));
+    M54Mock m3 = { .next_tab_id = 10, .trigger_needs_user = true };
+    rosie_strlcpy(m3.extract_payload, "saved-secret-42", sizeof(m3.extract_payload));
+    RosieWorkflowRunOpts copts = { .state_path_opt = st3 };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&cwf, &h, &m3, &copts, NULL, &rep), (int)ROSIE_WF_STATUS_NEEDS_USER);
+    ASSERT_EQ_INT(m3.extract_calls, 1);
+    ASSERT_EQ_INT((int)rep.tabs_closed, 1);
+
+    /* User logs in -> resume skips extract (Step 1), rebinds tab (Step 0), runs Steps 2..3! */
+    m3.trigger_needs_user = false;
+    copts.resume_from_checkpoint = true;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&cwf, &h, &m3, &copts, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT((int)rep.resumed_from_step, 2);
+    ASSERT_EQ_INT(m3.extract_calls, 1); /* Step 1 was SKIPPED! */
+    ASSERT_STR_EQ(m3.last_typed, "POST=saved-secret-42");
+    ASSERT_EQ_INT((int)rep.tabs_closed, 1);
+    (void)rosie_fs_unlink(st3);
+
+    /* Case 4: Cooperative Cancellation mid-run + RAII tab cleanup */
+    M54Mock m4 = { .next_tab_id = 10, .cancel_after_extract = true };
+    rosie_strlcpy(m4.extract_payload, "hi", sizeof(m4.extract_payload));
+    ASSERT_EQ_INT((int)rosie_workflow_run(&cwf, &h, &m4, NULL, NULL, &rep), (int)ROSIE_WF_STATUS_CANCELLED);
+    ASSERT_EQ_INT(m4.click_calls, 0);
+    ASSERT_EQ_INT((int)rep.tabs_closed, 1);
+
+    /* Case 5: SRE Circuit Breaker E2E (3 scheduled fails -> 4th blocked -> manual OK resets!) */
+    const char *st5 = "/tmp/rosie_test_m54c_breaker.state";
+    (void)rosie_fs_unlink(st5);
+    const char *brk_yaml =
+        "name: \"Breaker Job\"\n"
+        "lane: browser_background\n"
+        "max_failures: 3\n"
+        "steps:\n"
+        "  - id: open\n"
+        "    action: tab\n"
+        "    tab: b\n"
+        "    url: \"https://svc.example\"\n"
+        "  - id: act\n"
+        "    action: click\n"
+        "    tab: b\n"
+        "    retries: 0\n"
+        "    anchor:\n"
+        "      aria_label: \"Go\"\n";
+    RosieWorkflow bwf;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(brk_yaml, "brk", "", &bwf));
+    M54Mock m5 = { .next_tab_id = 10, .always_fail_click = true };
+    RosieWorkflowRunOpts bopts = { .triggered_by_schedule = true, .state_path_opt = st5 };
+    for (int k = 0; k < 3; k++) {
+        ASSERT_EQ_INT((int)rosie_workflow_run(&bwf, &h, &m5, &bopts, NULL, &rep), (int)ROSIE_WF_STATUS_FAILED);
+    }
+    int clicks_before = m5.click_calls;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&bwf, &h, &m5, &bopts, NULL, &rep), (int)ROSIE_WF_STATUS_CIRCUIT_OPEN);
+    ASSERT_EQ_INT((int)rep.steps_executed, 0);
+    ASSERT_EQ_INT(m5.click_calls, clicks_before); /* Zero work done while circuit open! */
+
+    /* Manual run succeeds and closes the circuit breaker cleanly */
+    m5.always_fail_click = false;
+    bopts.triggered_by_schedule = false;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&bwf, &h, &m5, &bopts, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    bopts.triggered_by_schedule = true;
+    ASSERT_EQ_INT((int)rosie_workflow_run(&bwf, &h, &m5, &bopts, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    (void)rosie_fs_unlink(st5);
+
+    /* Case 6: Stale-Tab Auto-Rebind (0 LLM!) + RAII closes the NEW rebound tab_id! */
+    const char *rebind_yaml =
+        "name: \"Stale Tab Rebind\"\n"
+        "lane: browser_background\n"
+        "steps:\n"
+        "  - id: open\n"
+        "    action: tab\n"
+        "    tab: live\n"
+        "    url: \"https://live.example\"\n"
+        "    close_on_finish: true\n"
+        "  - id: act\n"
+        "    action: click\n"
+        "    tab: live\n"
+        "    retries: 0\n"
+        "    anchor:\n"
+        "      aria_label: \"Refresh\"\n";
+    RosieWorkflow swf;
+    ASSERT_TRUE(rosie_workflow_parse_yaml(rebind_yaml, "rebind", "", &swf));
+    M54Mock m6 = { .next_tab_id = 10, .kill_tab_on_first_click = true };
+    ASSERT_EQ_INT((int)rosie_workflow_run(&swf, &h, &m6, NULL, NULL, &rep), (int)ROSIE_WF_STATUS_OK);
+    ASSERT_EQ_INT(m6.bg_tab_calls, 2);       /* 10 opened -> died -> 42 rebound! */
+    ASSERT_EQ_INT(m6.diagnose_calls, 0);     /* 0 LLM calls needed! */
+    ASSERT_STR_EQ(rep.log[1].tier, "Tab-Rebound");
+    ASSERT_EQ_INT((int)rep.tabs_closed, 1);
+    ASSERT_EQ_INT((int)m6.last_closed_tab, 42); /* RAII closed the NEW rebound tab_id! */
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -10169,6 +10685,9 @@ int main(void) {
     run_case("m52c: Browser Bridge v3 Loopback WS E2E (BG Tab + Picker)",   test_core_m52c_bridge_v3_loopback_ws_e2e);
     run_case("m53a: Obstacle Recovery Parser & Hard Deterministic Safety",  test_core_m53a_workflow_recovery_parser_and_safety_gate);
     run_case("m53b: Stuck-Step Obstacle Recovery E2E (Modal+Splash+Gate)",  test_core_m53b_workflow_obstacle_recovery_e2e);
+    run_case("m54a: Durable State Store (Dedupe Ring, Breaker & Ckpt)",     test_core_m54a_workflow_state_store_dedupe_breaker_ckpt);
+    run_case("m54b: Window-Relative & Polarity-Invariant Visual Anchor",    test_core_m54b_window_relative_and_polarity_invariant_visual);
+    run_case("m54c: Workflow Reliability E2E (Dedupe+Retry+Resume+RAII)",   test_core_m54c_workflow_reliability_primitives_e2e);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

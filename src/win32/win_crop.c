@@ -158,14 +158,24 @@ bool rosie_win_pick_native_crop(HINSTANCE hinst,
     if (!anchor_out) return false;
     memset(anchor_out, 0, sizeof(*anchor_out));
 
-    /* Capture foreground app metadata & clean screen BEFORE showing crop overlay */
+    /* Capture foreground app metadata, window rect & clean screen BEFORE showing crop overlay */
     char title_utf8[96] = "";
+    RosieCuRect win_rect = { 0, 0, 0, 0 };
+    bool has_win_rect = false;
     HWND fg = GetForegroundWindow();
     if (fg) {
         wchar_t wtitle[96];
         int n = GetWindowTextW(fg, wtitle, (int)(sizeof(wtitle) / sizeof(wtitle[0])));
         if (n > 0) {
             WideCharToMultiByte(CP_UTF8, 0, wtitle, -1, title_utf8, (int)sizeof(title_utf8), NULL, NULL);
+        }
+        RECT wr;
+        if (GetWindowRect(fg, &wr) && wr.right > wr.left && wr.bottom > wr.top) {
+            win_rect.x = (int32_t)wr.left;
+            win_rect.y = (int32_t)wr.top;
+            win_rect.w = (int32_t)(wr.right - wr.left);
+            win_rect.h = (int32_t)(wr.bottom - wr.top);
+            has_win_rect = true;
         }
     }
 
@@ -208,7 +218,14 @@ bool rosie_win_pick_native_crop(HINSTANCE hinst,
         int32_t y1 = st.p0.y > st.p1.y ? (int32_t)st.p0.y : (int32_t)st.p1.y;
         RosieCuRect r = { x0, y0, x1 - x0, y1 - y0 };
         if (r.w >= 4 && r.h >= 4) {
-            ok = rosie_wf_visual_build_anchor(rgb, W, H, r, "win32", title_utf8, NULL, intent, anchor_out);
+            int32_t rcx = r.x + r.w / 2;
+            int32_t rcy = r.y + r.h / 2;
+            bool in_win = has_win_rect &&
+                          rcx >= win_rect.x && rcx < win_rect.x + win_rect.w &&
+                          rcy >= win_rect.y && rcy < win_rect.y + win_rect.h;
+            RosieCuRect frame = in_win ? win_rect : (RosieCuRect){ 0, 0, W, H };
+            ok = rosie_wf_visual_build_anchor_in_frame(rgb, W, H, frame, r, in_win,
+                                                       "win32", title_utf8, NULL, intent, anchor_out);
         }
     }
     free(rgb);

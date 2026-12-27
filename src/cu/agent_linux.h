@@ -76,12 +76,14 @@ void rosie_linux_agent_chat_get_snapshot(RosieLinuxAgent *la, RosieChatSnapshot 
 void rosie_linux_agent_chat_record_greeting(RosieLinuxAgent *la, const char *greeting);
 bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance, RosieChatReply *reply_out);
 
-/* Milestone 52: Deterministic Hybrid Workflows (Silent Browser BG Lane + Native Visual Crop Lane). */
-bool rosie_linux_agent_run_workflow(RosieLinuxAgent *la, const char *name_or_slug,
-                                    bool dry_run, bool triggered_by_schedule);
-bool rosie_linux_agent_pick_web_anchor(RosieLinuxAgent *la, const char *prompt,
-                                       const char *out_yaml_path);
-bool rosie_linux_agent_pick_native_anchor(RosieLinuxAgent *la, const char *intent,
-                                          const char *out_yaml_path);
+/* Milestone 52+54: Deterministic Hybrid Workflows (Silent Browser BG Lane + Native Visual Crop Lane). */
+bool     rosie_linux_agent_run_workflow(RosieLinuxAgent *la, const char *name_or_slug,
+                                        bool dry_run, bool triggered_by_schedule);
+bool     rosie_linux_agent_resume_workflow(RosieLinuxAgent *la, const char *name_or_slug);
+uint32_t rosie_linux_agent_stop_workflow(RosieLinuxAgent *la, const char *name_or_slug_opt);
+bool     rosie_linux_agent_pick_web_anchor(RosieLinuxAgent *la, const char *prompt,
+                                           const char *out_yaml_path);
+bool     rosie_linux_agent_pick_native_anchor(RosieLinuxAgent *la, const char *intent,
+                                              const char *out_yaml_path);
 
 #endif /* ROSIE_CU_AGENT_LINUX_H */

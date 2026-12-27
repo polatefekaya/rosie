@@ -1606,6 +1606,10 @@ static void on_runtime_dir_changed(
                 rosie_linux_agent_run_workflow(h->agent, arg, true, false);
             } else if (g_ascii_strcasecmp(cmd, "workflow-sched") == 0 && arg) {
                 rosie_linux_agent_run_workflow(h->agent, arg, false, true);
+            } else if (g_ascii_strcasecmp(cmd, "workflow-resume") == 0 && arg) {
+                rosie_linux_agent_resume_workflow(h->agent, arg);
+            } else if (g_ascii_strcasecmp(cmd, "workflow-stop") == 0) {
+                (void)rosie_linux_agent_stop_workflow(h->agent, arg);
             } else if (g_ascii_strcasecmp(cmd, "workflow-pick-web") == 0) {
                 const char *rt = g_get_user_runtime_dir();
                 g_autofree char *outp = g_build_filename(rt ? rt : "/tmp", "rosie", "workflow_pick.yaml", NULL);

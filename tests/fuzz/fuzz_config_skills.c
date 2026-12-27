@@ -4,6 +4,7 @@
 #include "core/rosie_voice_cmd.h"
 #include "core/rosie_workflow.h"
 #include "core/rosie_workflow_recover.h"
+#include "core/rosie_workflow_state.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -61,6 +62,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (rosie_wf_recover_parse_plan(s, &plan)) {
         char rsn[128] = "";
         (void)rosie_wf_recover_is_safe_autonomous(&plan, rsn, sizeof(rsn));
+    }
+
+    RosieWorkflowState *wst = (RosieWorkflowState *)calloc(1u, sizeof(RosieWorkflowState));
+    if (wst) {
+        if (rosie_wf_state_parse(s, wst)) {
+            char sbuf[4096];
+            (void)rosie_wf_state_format(wst, sbuf, sizeof(sbuf));
+        }
+        (void)rosie_wf_fnv1a64_normalized(s);
+        free(wst);
     }
 
     free(s);

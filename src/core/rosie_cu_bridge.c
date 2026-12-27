@@ -1473,6 +1473,18 @@ bool rosie_cu_bridge_navigate_tab(RosieCuBridge *b, int32_t tab_id, const char *
     return ok;
 }
 
+bool rosie_cu_bridge_close_tab_id(RosieCuBridge *b, int32_t tab_id, int timeout_ms) {
+    if (!b || tab_id <= 0) return false;
+    char req[64];
+    snprintf(req, sizeof(req), "\"op\":\"close_tab\",\"tab_id\":%d", (int)tab_id);
+    char *resp = bridge_rpc_call(b, req, timeout_ms > 0 ? timeout_ms : 2000);
+    if (!resp) return false;
+    bool ok = false;
+    (void)json_get_bool(resp, "ok", &ok);
+    free(resp);
+    return ok;
+}
+
 bool rosie_cu_bridge_wait_calm(RosieCuBridge *b, int32_t tab_id,
                                const char *needle_opt, int quiet_ms, int timeout_ms) {
     if (!b) return false;

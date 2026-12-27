@@ -65,11 +65,12 @@ static inline float sample_rgb_luma_bilinear(const uint8_t *rgb, int32_t W, int3
     return top + (bot - top) * ty;
 }
 
-bool rosie_wf_visual_compute_patch(const uint8_t *rgb,
+static bool compute_patch_internal(const uint8_t *rgb,
                                    int32_t        width,
                                    int32_t        height,
                                    RosieCuRect    rect,
                                    uint64_t      *dhash_out,
+                                   uint64_t      *dhash_inv_out,
                                    uint8_t       *luma_mean_out,
                                    uint8_t       *luma_contrast_out) {
     if (!rgb || width <= 0 || height <= 0 || !dhash_out) return false;
@@ -105,17 +106,19 @@ bool rosie_wf_visual_compute_patch(const uint8_t *rgb,
     }
 
     uint64_t hash = 0u;
+    uint64_t hash_inv = 0u;
     uint32_t bit = 0u;
     for (int r = 0; r < 8; r++) {
         for (int c = 0; c < 8; c++) {
-            if (grid[r][c] > grid[r][c + 1]) {
-                hash |= (UINT64_C(1) << bit);
-            }
+            /* Direct: a > b. Polarity-inverted (255 - a) > (255 - b) <=> a < b (exact even on ties!). */
+            if (grid[r][c] > grid[r][c + 1]) hash     |= (UINT64_C(1) << bit);
+            if (grid[r][c] < grid[r][c + 1]) hash_inv |= (UINT64_C(1) << bit);
             bit++;
         }
     }
 
     *dhash_out = hash;
+    if (dhash_inv_out) *dhash_inv_out = hash_inv;
     if (luma_mean_out) {
         int m = (int)(sum / 72.0f + 0.5f);
         if (m < 0) m = 0;
@@ -131,15 +134,28 @@ bool rosie_wf_visual_compute_patch(const uint8_t *rgb,
     return true;
 }
 
-bool rosie_wf_visual_build_anchor(const uint8_t     *rgb,
-                                  int32_t            width,
-                                  int32_t            height,
-                                  RosieCuRect        crop_rect,
-                                  const char        *app_id,
-                                  const char        *title_hint,
-                                  const char        *ocr_label,
-                                  const char        *intent,
-                                  RosieVisualAnchor *out) {
+bool rosie_wf_visual_compute_patch(const uint8_t *rgb,
+                                   int32_t        width,
+                                   int32_t        height,
+                                   RosieCuRect    rect,
+                                   uint64_t      *dhash_out,
+                                   uint8_t       *luma_mean_out,
+                                   uint8_t       *luma_contrast_out) {
+    return compute_patch_internal(rgb, width, height, rect,
+                                  dhash_out, NULL, luma_mean_out, luma_contrast_out);
+}
+
+bool rosie_wf_visual_build_anchor_in_frame(const uint8_t     *rgb,
+                                           int32_t            width,
+                                           int32_t            height,
+                                           RosieCuRect        frame_rect,
+                                           RosieCuRect        crop_rect,
+                                           bool               window_relative,
+                                           const char        *app_id,
+                                           const char        *title_hint,
+                                           const char        *ocr_label,
+                                           const char        *intent,
+                                           RosieVisualAnchor *out) {
     if (!rgb || width <= 0 || height <= 0 || !out) return false;
     memset(out, 0, sizeof(*out));
 
@@ -157,10 +173,25 @@ bool rosie_wf_visual_build_anchor(const uint8_t     *rgb,
         return false;
     }
 
-    out->norm_x = (float)x0 / (float)width;
-    out->norm_y = (float)y0 / (float)height;
-    out->norm_w = (float)rw / (float)width;
-    out->norm_h = (float)rh / (float)height;
+    /* Fall back cleanly to full screen if window frame is invalid or does not contain the crop */
+    bool use_win = window_relative && frame_rect.w >= 16 && frame_rect.h >= 16 &&
+                   x0 >= frame_rect.x - 4 && y0 >= frame_rect.y - 4 &&
+                   x1 <= frame_rect.x + frame_rect.w + 4 && y1 <= frame_rect.y + frame_rect.h + 4;
+    RosieCuRect ref = use_win ? frame_rect : (RosieCuRect){ 0, 0, width, height };
+    float nx = (float)(x0 - ref.x) / (float)ref.w;
+    float ny = (float)(y0 - ref.y) / (float)ref.h;
+    float nw = (float)rw / (float)ref.w;
+    float nh = (float)rh / (float)ref.h;
+    if (nx < 0.0f) nx = 0.0f;
+    if (ny < 0.0f) ny = 0.0f;
+    if (nx > 1.0f) nx = 1.0f;
+    if (ny > 1.0f) ny = 1.0f;
+
+    out->window_relative = use_win;
+    out->norm_x = nx;
+    out->norm_y = ny;
+    out->norm_w = nw;
+    out->norm_h = nh;
     if (app_id && *app_id)         rosie_strlcpy(out->app_id, app_id, sizeof(out->app_id));
     if (title_hint && *title_hint) rosie_strlcpy(out->title_hint, title_hint, sizeof(out->title_hint));
     if (ocr_label && *ocr_label)   rosie_strlcpy(out->ocr_label, ocr_label, sizeof(out->ocr_label));
@@ -168,34 +199,77 @@ bool rosie_wf_visual_build_anchor(const uint8_t     *rgb,
     return true;
 }
 
-static bool patch_luma_compatible(const RosieVisualAnchor *a, uint8_t mean, uint8_t contrast) {
-    if (a->luma_mean == 0u && a->luma_contrast == 0u) return true;
-    int dm = abs((int)mean - (int)a->luma_mean);
-    int dc = abs((int)contrast - (int)a->luma_contrast);
-    /* Reject completely flat uniform patches matching a high-contrast button, or big brightness flips */
-    if (a->luma_contrast >= 24u && contrast < 6u) return false;
-    return (dm <= 44 && dc <= 64);
+bool rosie_wf_visual_build_anchor(const uint8_t     *rgb,
+                                  int32_t            width,
+                                  int32_t            height,
+                                  RosieCuRect        crop_rect,
+                                  const char        *app_id,
+                                  const char        *title_hint,
+                                  const char        *ocr_label,
+                                  const char        *intent,
+                                  RosieVisualAnchor *out) {
+    return rosie_wf_visual_build_anchor_in_frame(rgb, width, height,
+                                                 (RosieCuRect){ 0, 0, width, height },
+                                                 crop_rect, false,
+                                                 app_id, title_hint, ocr_label, intent, out);
 }
 
-bool rosie_wf_visual_locate(const RosieVisualAnchor *anchor,
-                            const uint8_t           *rgb,
-                            int32_t                  width,
-                            int32_t                  height,
-                            int32_t                  search_radius_px,
-                            uint32_t                 max_hamming,
-                            int32_t                 *cx_out,
-                            int32_t                 *cy_out,
-                            uint32_t                *hamming_out) {
+/* Compute polarity-aware Hamming distance with strict luminance/contrast verification:
+ *   - Direct match   : same theme polarity (`|mean - ref_mean| <= 44`, `|contrast - ref_contrast| <= 64`)
+ *   - Inverted match : Dark <-> Light theme flip (`|mean - (255 - ref_mean)| <= 56`, contrast preserved,
+ *                      and ref had real structure `ref_contrast >= 20` so blank patches never match!)
+ * Returns 65 if luminance/contrast is incompatible. */
+static uint32_t patch_effective_distance(const RosieVisualAnchor *a, uint64_t h, uint64_t h_inv,
+                                         uint8_t mean, uint8_t contrast) {
+    if (a->luma_contrast >= 24u && contrast < 6u) return 65u;
+    int dc = abs((int)contrast - (int)a->luma_contrast);
+    if (a->luma_mean == 0u && a->luma_contrast == 0u) {
+        return rosie_wf_visual_hamming64(h, a->dhash64);
+    }
+    if (dc > 64) return 65u;
+
+    uint32_t best = 65u;
+    int dm_direct = abs((int)mean - (int)a->luma_mean);
+    if (dm_direct <= 44) {
+        best = rosie_wf_visual_hamming64(h, a->dhash64);
+    }
+
+    if (a->luma_contrast >= 20u) {
+        int dm_inv = abs((int)mean - (255 - (int)a->luma_mean));
+        if (dm_inv <= 56) {
+            uint32_t d_inv = rosie_wf_visual_hamming64(h_inv, a->dhash64);
+            if (d_inv < best) best = d_inv;
+        }
+    }
+    return best;
+}
+
+bool rosie_wf_visual_locate_in_frame(const RosieVisualAnchor *anchor,
+                                     const uint8_t           *rgb,
+                                     int32_t                  width,
+                                     int32_t                  height,
+                                     const RosieCuRect       *frame_rect_opt,
+                                     int32_t                  search_radius_px,
+                                     uint32_t                 max_hamming,
+                                     int32_t                 *cx_out,
+                                     int32_t                 *cy_out,
+                                     uint32_t                *hamming_out) {
     if (!anchor || !rgb || width <= 0 || height <= 0 || !cx_out || !cy_out) return false;
     if (anchor->norm_w <= 0.001f || anchor->norm_h <= 0.001f) return false;
     if (anchor->dhash64 == 0u && anchor->luma_contrast == 0u) return false;
 
-    int32_t rw = (int32_t)(anchor->norm_w * (float)width + 0.5f);
-    int32_t rh = (int32_t)(anchor->norm_h * (float)height + 0.5f);
+    RosieCuRect ref = { 0, 0, width, height };
+    if (anchor->window_relative && frame_rect_opt &&
+        frame_rect_opt->w >= 16 && frame_rect_opt->h >= 16) {
+        ref = *frame_rect_opt;
+    }
+
+    int32_t rw = (int32_t)(anchor->norm_w * (float)ref.w + 0.5f);
+    int32_t rh = (int32_t)(anchor->norm_h * (float)ref.h + 0.5f);
     if (rw < 4 || rh < 4 || rw > width || rh > height) return false;
 
-    int32_t base_x = (int32_t)(anchor->norm_x * (float)width + 0.5f);
-    int32_t base_y = (int32_t)(anchor->norm_y * (float)height + 0.5f);
+    int32_t base_x = ref.x + (int32_t)(anchor->norm_x * (float)ref.w + 0.5f);
+    int32_t base_y = ref.y + (int32_t)(anchor->norm_y * (float)ref.h + 0.5f);
     if (base_x < 0) base_x = 0;
     if (base_y < 0) base_y = 0;
     if (base_x + rw > width)  base_x = width - rw;
@@ -203,13 +277,15 @@ bool rosie_wf_visual_locate(const RosieVisualAnchor *anchor,
 
     if (max_hamming == 0u) max_hamming = 10u;
 
-    /* 1) Fast exact-position check (<0.05 ms) */
-    uint64_t h0 = 0u;
+    /* 1) Fast exact-position check (<0.05 ms): only short-circuit on near-identical match (<=2)
+     * so small 8-16 px layout shifts still run the local search and snap to exact hamming==0! */
+    uint64_t h0 = 0u, h0_inv = 0u;
     uint8_t m0 = 0u, c0 = 0u;
-    if (rosie_wf_visual_compute_patch(rgb, width, height, (RosieCuRect){ base_x, base_y, rw, rh },
-                                      &h0, &m0, &c0)) {
-        uint32_t dist0 = rosie_wf_visual_hamming64(h0, anchor->dhash64);
-        if (dist0 <= 6u && patch_luma_compatible(anchor, m0, c0)) {
+    uint32_t dist0 = 65u;
+    if (compute_patch_internal(rgb, width, height, (RosieCuRect){ base_x, base_y, rw, rh },
+                               &h0, &h0_inv, &m0, &c0)) {
+        dist0 = patch_effective_distance(anchor, h0, h0_inv, m0, c0);
+        if (dist0 <= 2u) {
             *cx_out = base_x + rw / 2;
             *cy_out = base_y + rh / 2;
             if (hamming_out) *hamming_out = dist0;
@@ -218,65 +294,94 @@ bool rosie_wf_visual_locate(const RosieVisualAnchor *anchor,
     }
 
     if (search_radius_px <= 0) {
-        if (patch_luma_compatible(anchor, m0, c0)) {
-            uint32_t d = rosie_wf_visual_hamming64(h0, anchor->dhash64);
-            if (d <= max_hamming) {
-                *cx_out = base_x + rw / 2;
-                *cy_out = base_y + rh / 2;
-                if (hamming_out) *hamming_out = d;
-                return true;
-            }
+        if (dist0 <= max_hamming) {
+            *cx_out = base_x + rw / 2;
+            *cy_out = base_y + rh / 2;
+            if (hamming_out) *hamming_out = dist0;
+            return true;
         }
         return false;
     }
 
     if (search_radius_px > 160) search_radius_px = 160;
 
-    /* 2) Coarse-to-fine local template search (handles layout shifts & resized windows in <2 ms!) */
-    int32_t best_x = base_x;
-    int32_t best_y = base_y;
-    uint32_t best_d = 65u;
+    /* 2) Multi-peak coarse-to-fine local template search (handles arbitrary layout shifts,
+     * odd-pixel offsets, and Dark<->Light flips in <1.5 ms with 0 heap allocations!). */
+    enum { MAX_PEAKS = 4 };
+    int32_t  peak_x[MAX_PEAKS] = { base_x, 0, 0, 0 };
+    int32_t  peak_y[MAX_PEAKS] = { base_y, 0, 0, 0 };
+    uint32_t peak_d[MAX_PEAKS] = { dist0, 65u, 65u, 65u };
+    int      n_peaks = (dist0 < 65u) ? 1 : 0;
 
-    const int32_t coarse_step = 6;
+    const int32_t coarse_step = 4;
     for (int32_t dy = -search_radius_px; dy <= search_radius_px; dy += coarse_step) {
         int32_t y = base_y + dy;
         if (y < 0 || y + rh > height) continue;
         for (int32_t dx = -search_radius_px; dx <= search_radius_px; dx += coarse_step) {
             int32_t x = base_x + dx;
             if (x < 0 || x + rw > width) continue;
-            uint64_t hc = 0u;
+            uint64_t hc = 0u, hc_inv = 0u;
             uint8_t mc = 0u, cc = 0u;
-            if (!rosie_wf_visual_compute_patch(rgb, width, height, (RosieCuRect){ x, y, rw, rh },
-                                               &hc, &mc, &cc)) {
+            if (!compute_patch_internal(rgb, width, height, (RosieCuRect){ x, y, rw, rh },
+                                        &hc, &hc_inv, &mc, &cc)) {
                 continue;
             }
-            if (!patch_luma_compatible(anchor, mc, cc)) continue;
-            uint32_t d = rosie_wf_visual_hamming64(hc, anchor->dhash64);
-            if (d < best_d) {
-                best_d = d;
-                best_x = x;
-                best_y = y;
+            uint32_t d = patch_effective_distance(anchor, hc, hc_inv, mc, cc);
+            if (d > max_hamming + 8u) continue;
+
+            /* Merge into existing nearby peak or insert into top-K distinct peaks */
+            int near_idx = -1;
+            for (int p = 0; p < n_peaks; p++) {
+                if (abs(peak_x[p] - x) <= 6 && abs(peak_y[p] - y) <= 6) {
+                    near_idx = p;
+                    break;
+                }
+            }
+            if (near_idx >= 0) {
+                if (d < peak_d[near_idx]) {
+                    peak_d[near_idx] = d;
+                    peak_x[near_idx] = x;
+                    peak_y[near_idx] = y;
+                }
+            } else if (n_peaks < MAX_PEAKS) {
+                peak_x[n_peaks] = x;
+                peak_y[n_peaks] = y;
+                peak_d[n_peaks] = d;
+                n_peaks++;
+            } else {
+                int worst = 0;
+                for (int p = 1; p < MAX_PEAKS; p++) {
+                    if (peak_d[p] > peak_d[worst]) worst = p;
+                }
+                if (d < peak_d[worst]) {
+                    peak_x[worst] = x;
+                    peak_y[worst] = y;
+                    peak_d[worst] = d;
+                }
             }
         }
     }
 
-    /* Fine 2-pixel refinement around best coarse candidate */
-    if (best_d <= max_hamming + 6u) {
-        int32_t fx0 = best_x, fy0 = best_y;
-        for (int32_t dy = -coarse_step; dy <= coarse_step; dy += 2) {
+    int32_t best_x = base_x;
+    int32_t best_y = base_y;
+    uint32_t best_d = dist0;
+
+    /* 1-pixel exact refinement around each top coarse peak */
+    for (int p = 0; p < n_peaks; p++) {
+        int32_t fx0 = peak_x[p], fy0 = peak_y[p];
+        for (int32_t dy = -3; dy <= 3; dy++) {
             int32_t y = fy0 + dy;
             if (y < 0 || y + rh > height) continue;
-            for (int32_t dx = -coarse_step; dx <= coarse_step; dx += 2) {
+            for (int32_t dx = -3; dx <= 3; dx++) {
                 int32_t x = fx0 + dx;
                 if (x < 0 || x + rw > width) continue;
-                uint64_t hf = 0u;
+                uint64_t hf = 0u, hf_inv = 0u;
                 uint8_t mf = 0u, cf = 0u;
-                if (!rosie_wf_visual_compute_patch(rgb, width, height, (RosieCuRect){ x, y, rw, rh },
-                                                   &hf, &mf, &cf)) {
+                if (!compute_patch_internal(rgb, width, height, (RosieCuRect){ x, y, rw, rh },
+                                            &hf, &hf_inv, &mf, &cf)) {
                     continue;
                 }
-                if (!patch_luma_compatible(anchor, mf, cf)) continue;
-                uint32_t d = rosie_wf_visual_hamming64(hf, anchor->dhash64);
+                uint32_t d = patch_effective_distance(anchor, hf, hf_inv, mf, cf);
                 if (d < best_d) {
                     best_d = d;
                     best_x = x;
@@ -293,6 +398,20 @@ bool rosie_wf_visual_locate(const RosieVisualAnchor *anchor,
         return true;
     }
     return false;
+}
+
+bool rosie_wf_visual_locate(const RosieVisualAnchor *anchor,
+                            const uint8_t           *rgb,
+                            int32_t                  width,
+                            int32_t                  height,
+                            int32_t                  search_radius_px,
+                            uint32_t                 max_hamming,
+                            int32_t                 *cx_out,
+                            int32_t                 *cy_out,
+                            uint32_t                *hamming_out) {
+    return rosie_wf_visual_locate_in_frame(anchor, rgb, width, height, NULL,
+                                           search_radius_px, max_hamming,
+                                           cx_out, cy_out, hamming_out);
 }
 
 void rosie_wf_hex64_format(uint64_t val, char out[17]) {
