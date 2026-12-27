@@ -35,6 +35,11 @@ void vox_meeting_hud_open_finish(VoxMeetingHud *hud);
 void vox_meeting_hud_open_file_picker(VoxMeetingHud *hud);
 void vox_meeting_hud_show_call_nudge(VoxMeetingHud *hud, const char *app_name);
 
+/* Optional callback invoked when the user dismisses a Call Nudge so the daemon records
+ * a per-call cooldown and never nags again during the same call session. */
+typedef void (*VoxMeetingNudgeDismissCb)(const char *app_name, void *userdata);
+void vox_meeting_hud_set_nudge_dismiss_cb(VoxMeetingHud *hud, VoxMeetingNudgeDismissCb cb, void *userdata);
+
 /* Step 144 Hz springs & visibility (called from daemon frame tick or own timer). */
 void vox_meeting_hud_tick(VoxMeetingHud *hud);
 

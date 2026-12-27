@@ -1,6 +1,8 @@
-/* Linux Live Meeting Engine — Dual-Track PipeWire Capture, Echo Gate, Diarizer,
- * 0-VRAM Vision Bookmarks, Mid-Call Q&A, Live Subtitles, Opus Playback & File Transcribe.
+/* Linux Live Meeting Engine — Dual-Track PipeWire Capture + Sample-Aligned Mixer,
+ * Neural ONNX + Retroactive AHC Speaker ID, 2-Tier Priority Queue, Dynamic Brain Synthesis,
+ * Capture-Veiled Vision Bookmarks, Persistent Q&A, Warm Daemon RPC & File Transcribe.
  */
+#define _POSIX_C_SOURCE 200809L
 #include "meeting.h"
 
 #include "audio/audio.h"
@@ -10,6 +12,7 @@
 #include "core/rosie_prompt.h"
 #include "core/rosie_screen.h"
 #include "core/rosie_sound.h"
+#include "core/rosie_speaker.h"
 #include "core/rosie_synth.h"
 #include "llm/llm.h"
 
@@ -25,10 +28,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-#define BOOKMARK_RING_SECS 28
+#define BOOKMARK_RING_SECS    28
 #define BOOKMARK_RING_SAMPLES (ROSIE_MEETING_SR * BOOKMARK_RING_SECS)
-#define SUBTITLE_RING_SECS 4
+#define SUBTITLE_RING_SECS    4
 #define SUBTITLE_RING_SAMPLES (ROSIE_MEETING_SR * SUBTITLE_RING_SECS)
 
 typedef enum {
@@ -46,11 +50,20 @@ typedef struct {
     size_t            pcm_len;
     int64_t           offset_ms;
     int64_t           recent_ms;
-    char             *text;           /* question or template_name */
-    RosieScreenImage  screen_img;     /* for MJOB_BOOKMARK */
+    int64_t           live_now_ms;
+    char             *text;       /* question or template_name */
+    RosieScreenImage  screen_img; /* for MJOB_BOOKMARK */
     VoxMeetingDoneCb  done_cb;
     void             *done_userdata;
 } MeetingJob;
+
+/* Thread-safe deep-copied config snapshot (eliminates use-after-free on config reload!) */
+typedef struct {
+    RosieConfig cfg;
+    char       *vault_dir;
+    bool        diarize_on;
+    RosieSubtitleMode sub_mode;
+} WorkerCfgSnap;
 
 struct VoxMeetingEngine {
     GMutex                  lock;
@@ -58,6 +71,11 @@ struct VoxMeetingEngine {
     VoxConfig               cfg;
     VoxPaths                paths;
     char                   *vault_dir;
+
+    VoxMeetingBrainFn       brain_fn;
+    void                   *brain_ud;
+    VoxMeetingVeilFn        veil_fn;
+    void                   *veil_ud;
 
     bool                    active;
     bool                    paused;
@@ -74,15 +92,23 @@ struct VoxMeetingEngine {
     VoxAudioStream         *mic_stream;
     RosieLoopbackStream    *sys_stream;
     RosieEchoGate           echo_gate;
+    RosieDualTrackMixer     mixer;
     RosieTrackChunker       mic_chunker;
     RosieTrackChunker       sys_chunker;
-    RosieSpeakerCluster     diarizer;
     RosieOpusArchive       *archive;
+
+    /* Unified Neural ONNX + Pure-C17 Retroactive AHC Speaker Identity */
+    RosieSpeakerEncoder    *spk_enc;
+    RosieSpeakerVault       spk_vault;
+    char                   *spk_vault_path;
+    RosieSpkSession         spk_session;
+    size_t                  segs_since_recluster;
+    char                    asr_prev_tail[160];
 
     float                   you_level;
     float                   other_level;
 
-    /* Rolling mixed audio ring for Vision Bookmarks (28 s) & Live Subtitles (4 s) */
+    /* Rolling mixed audio ring for Vision Bookmarks (28 s) & Translate Subtitles (4 s) */
     float                  *bm_ring;
     size_t                  bm_ring_pos;
     bool                    bm_ring_filled;
@@ -95,15 +121,17 @@ struct VoxMeetingEngine {
 
     /* Live UI feedback strings */
     char                    subtitle_text[512];
-    char                    subtitle_speaker[32];
+    char                    subtitle_speaker[64];
     int64_t                 subtitle_updated_us;
+    char                    last_transcript[256];
     char                    last_answer[2048];
     char                    last_question[256];
     int64_t                 answer_updated_us;
     char                    flash_msg[128];
     int64_t                 flash_until_us;
 
-    /* Worker thread & job queue */
+    /* 2-Tier Priority Worker Queue (`hi_jobs` for Ask/Bookmark/Finish preempt `jobs` chunks!) */
+    GQueue                 *hi_jobs;
     GQueue                 *jobs;
     pthread_t               worker;
     bool                    worker_running;
@@ -124,6 +152,37 @@ static void meeting_job_free(MeetingJob *j) {
     free(j);
 }
 
+static void worker_cfg_snap_init(WorkerCfgSnap *sn, const VoxMeetingEngine *eng) {
+    memset(sn, 0, sizeof(*sn));
+    char *cpath = rosie_config_default_path();
+    rosie_config_load(&sn->cfg, cpath, NULL, NULL);
+    free(cpath);
+    sn->cfg.meeting_capture_mode  = eng->cfg.meeting_capture_mode;
+    sn->cfg.meeting_archive_audio = eng->cfg.meeting_archive_audio;
+    sn->cfg.meeting_call_nudge    = eng->cfg.meeting_call_nudge;
+    sn->cfg.meeting_diarize       = eng->cfg.meeting_diarize;
+    sn->cfg.audio_sound_effects   = eng->cfg.audio_sound_effects;
+    sn->cfg.audio_sound_volume    = eng->cfg.audio_sound_volume;
+    if (eng->cfg.meeting_template) {
+        free(sn->cfg.meeting_template);
+        sn->cfg.meeting_template = rosie_strdup(eng->cfg.meeting_template);
+    }
+    if (eng->cfg.meeting_export_dir) {
+        free(sn->cfg.meeting_export_dir);
+        sn->cfg.meeting_export_dir = rosie_strdup(eng->cfg.meeting_export_dir);
+    }
+    sn->vault_dir  = rosie_strdup(eng->vault_dir ? eng->vault_dir : "");
+    sn->diarize_on = eng->cfg.meeting_diarize;
+    sn->sub_mode   = eng->subtitle_mode;
+}
+
+static void worker_cfg_snap_clear(WorkerCfgSnap *sn) {
+    if (!sn) return;
+    rosie_config_clear(&sn->cfg);
+    free(sn->vault_dir);
+    memset(sn, 0, sizeof(*sn));
+}
+
 static int64_t elapsed_ms_locked(const VoxMeetingEngine *eng) {
     if (!eng->active) return 0;
     int64_t now = g_get_monotonic_time();
@@ -140,31 +199,93 @@ static void set_flash_locked(VoxMeetingEngine *eng, const char *msg, int duratio
     eng->flash_until_us = g_get_monotonic_time() + (int64_t)duration_ms * 1000;
 }
 
-static void enqueue_job_locked(VoxMeetingEngine *eng, MeetingJob *j) {
-    if (!eng->jobs) {
+char *vox_meeting_status_path(void) {
+    char *rt = rosie_user_runtime_dir();
+    if (!rt) return rosie_strdup("/tmp/rosie_meeting_status.json");
+    char *p = rosie_fs_join3(rt, "rosie", "meeting_status.json");
+    free(rt);
+    return p;
+}
+
+static void write_status_json_locked(const VoxMeetingEngine *eng) {
+    char *spath = vox_meeting_status_path();
+    if (!spath) return;
+    char *dir = rosie_fs_dirname(spath);
+    if (dir) { (void)rosie_fs_mkdir_p(dir); free(dir); }
+
+    RosieStr js;
+    rosie_str_init(&js, 512u);
+    rosie_str_append_fmt(
+        &js,
+        "{\"active\":%s,\"paused\":%s,\"summarizing\":%s,\"asking\":%s,\"bookmarking\":%s,"
+        "\"id\":\"",
+        eng->active ? "true" : "false",
+        eng->paused ? "true" : "false",
+        eng->summarizing ? "true" : "false",
+        eng->asking ? "true" : "false",
+        eng->bookmarking ? "true" : "false"
+    );
+    rosie_json_append_escaped(&js, eng->record.id ? eng->record.id : "");
+    rosie_str_append(&js, "\",\"capture\":\"");
+    rosie_json_append_escaped(&js, rosie_meeting_capture_name(eng->capture_mode));
+    rosie_str_append(&js, "\",\"speaker_backend\":\"");
+    rosie_json_append_escaped(&js, rosie_spk_encoder_backend_name(eng->spk_enc));
+    rosie_str_append_fmt(
+        &js,
+        "\",\"elapsed_ms\":%lld,\"segments\":%zu,\"notes\":%zu,\"bookmarks\":%zu,\"qas\":%zu,"
+        "\"last_transcript\":\"",
+        (long long)elapsed_ms_locked(eng),
+        eng->record.segments.len,
+        eng->record.notes.len,
+        eng->record.bookmarks.len,
+        eng->record.qas.len
+    );
+    rosie_json_append_escaped(&js, eng->last_transcript);
+    rosie_str_append(&js, "\",\"last_answer\":\"");
+    rosie_json_append_escaped(&js, eng->last_answer);
+    rosie_str_append(&js, "\"}\n");
+
+    (void)rosie_fs_write_atomic(spath, js.data ? js.data : "", js.len);
+    rosie_str_clear(&js);
+    free(spath);
+}
+
+/* Tune chunker responsiveness: snappy single-pass chunks when live Original Subtitles are on! */
+static void tune_chunkers_locked(VoxMeetingEngine *eng) {
+    bool fast_cc = (eng->subtitle_mode == ROSIE_SUB_ORIGINAL);
+    eng->sys_chunker.min_chunk_ms   = fast_cc ? 1300 : 2400;
+    eng->sys_chunker.pause_flush_ms = fast_cc ? 550  : 900;
+    eng->sys_chunker.max_chunk_ms   = fast_cc ? 8000 : 22000;
+    eng->mic_chunker.min_chunk_ms   = fast_cc ? 1300 : 2400;
+    eng->mic_chunker.pause_flush_ms = fast_cc ? 550  : 900;
+    eng->mic_chunker.max_chunk_ms   = fast_cc ? 8000 : 22000;
+}
+
+static void enqueue_job_locked(VoxMeetingEngine *eng, MeetingJob *j, bool high_prio) {
+    GQueue *q = high_prio ? eng->hi_jobs : eng->jobs;
+    if (!q) {
         meeting_job_free(j);
         return;
     }
-    /* Cap backlog so slow CPUs never exhaust RAM */
-    if (j->kind == MJOB_SUBTITLE && g_queue_get_length(eng->jobs) > 2) {
+    if (!high_prio && j->kind == MJOB_SUBTITLE && g_queue_get_length(q) > 2) {
         meeting_job_free(j);
         return;
     }
-    if (j->kind == MJOB_CHUNK && g_queue_get_length(eng->jobs) > 16) {
+    if (!high_prio && j->kind == MJOB_CHUNK && g_queue_get_length(q) > 16) {
         meeting_job_free(j);
         return;
     }
-    g_queue_push_tail(eng->jobs, j);
+    g_queue_push_tail(q, j);
     g_cond_signal(&eng->job_cond);
 }
 
 static void push_ring(float *ring, size_t cap, size_t *pos, bool *filled, const float *pcm, size_t n) {
-    if (!ring || !pcm || n == 0) return;
-    for (size_t i = 0; i < n; i++) {
+    if (!ring || !pcm || n == 0u) return;
+    for (size_t i = 0u; i < n; i++) {
         ring[*pos] = pcm[i];
         (*pos)++;
         if (*pos >= cap) {
-            *pos = 0;
+            *pos = 0u;
             if (filled) *filled = true;
         }
     }
@@ -172,13 +293,13 @@ static void push_ring(float *ring, size_t cap, size_t *pos, bool *filled, const 
 
 static float *snapshot_ring(const float *ring, size_t cap, size_t pos, bool filled, size_t *out_len) {
     size_t count = filled ? cap : pos;
-    if (!ring || count == 0) {
-        if (out_len) *out_len = 0;
+    if (!ring || count == 0u) {
+        if (out_len) *out_len = 0u;
         return NULL;
     }
     float *out = (float *)malloc(count * sizeof(float));
     if (!out) {
-        if (out_len) *out_len = 0;
+        if (out_len) *out_len = 0u;
         return NULL;
     }
     if (!filled) {
@@ -199,13 +320,35 @@ static float rms_to_visual(float rms) {
     return ROSIE_CLAMP(norm, 0.0f, 1.0f);
 }
 
+static void flush_chunkers_to_queue_locked(VoxMeetingEngine *eng) {
+    float *pcm = NULL;
+    size_t len = 0u;
+    int64_t ms = 0;
+    if (rosie_track_chunker_flush(&eng->sys_chunker, &pcm, &len, &ms)) {
+        MeetingJob *cj = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
+        if (cj) {
+            cj->kind = MJOB_CHUNK; cj->track = ROSIE_TRACK_OTHER;
+            cj->pcm = pcm; cj->pcm_len = len; cj->offset_ms = ms;
+            enqueue_job_locked(eng, cj, false);
+        } else free(pcm);
+    }
+    if (rosie_track_chunker_flush(&eng->mic_chunker, &pcm, &len, &ms)) {
+        MeetingJob *cj = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
+        if (cj) {
+            cj->kind = MJOB_CHUNK; cj->track = ROSIE_TRACK_YOU;
+            cj->pcm = pcm; cj->pcm_len = len; cj->offset_ms = ms;
+            enqueue_job_locked(eng, cj, false);
+        } else free(pcm);
+    }
+}
+
 /* =========================================================================
- * Real-Time Audio Capture Callbacks (PipeWire RT threads — keep lock tiny!)
+ * Real-Time Audio Capture Callbacks (PipeWire RT threads)
  * ========================================================================= */
 
 static void on_sys_samples(const float *pcm, size_t n, void *userdata) {
     VoxMeetingEngine *eng = (VoxMeetingEngine *)userdata;
-    if (!eng || !pcm || n == 0) return;
+    if (!eng || !pcm || n == 0u) return;
 
     g_mutex_lock(&eng->lock);
     if (!eng->active || eng->paused) {
@@ -217,67 +360,67 @@ static void on_sys_samples(const float *pcm, size_t n, void *userdata) {
     float env = rosie_echo_gate_feed_sys(&eng->echo_gate, pcm, n);
     eng->other_level = eng->other_level * 0.65f + rms_to_visual(env) * 0.35f;
 
-    int64_t now_ms = elapsed_ms_locked(eng);
-    if (eng->archive) {
-        rosie_opus_archive_write(eng->archive, pcm, n);
+    /* Sample-aligned You + Other soft-clip mix into BOTH .vma archive AND 28s bookmark ring! */
+    float stack_mix[2048];
+    float *mixed = (n <= ROSIE_ARRAY_LEN(stack_mix)) ? stack_mix : (float *)malloc(n * sizeof(float));
+    if (mixed) {
+        rosie_dual_mixer_mix_sys(&eng->mixer, pcm, n, mixed);
+        if (eng->archive) rosie_opus_archive_write(eng->archive, mixed, n);
+        push_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES, &eng->bm_ring_pos, &eng->bm_ring_filled, mixed, n);
+        if (mixed != stack_mix) free(mixed);
     }
-    push_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES, &eng->bm_ring_pos, &eng->bm_ring_filled, pcm, n);
 
-    /* Fast live subtitle trigger every ~2.2 s when subtitles enabled & audio active */
-    if (eng->subtitle_mode != ROSIE_SUB_OFF) {
+    int64_t now_ms = elapsed_ms_locked(eng);
+
+    /* Only fire separate `MJOB_SUBTITLE` for live TRANSLATION (Original CC reuses single-pass chunks!) */
+    if (eng->subtitle_mode == ROSIE_SUB_TRANSLATE) {
         push_ring(eng->sub_ring, SUBTITLE_RING_SAMPLES, &eng->sub_ring_pos, NULL, pcm, n);
         eng->sub_ring_new += n;
         int64_t now_us = g_get_monotonic_time();
-        if (eng->sub_ring_new >= (size_t)(ROSIE_MEETING_SR * 22 / 10) &&
-            now_us - eng->last_sub_job_us >= 1900000 &&
+        if (eng->sub_ring_new >= (size_t)(ROSIE_MEETING_SR * 24 / 10) &&
+            now_us - eng->last_sub_job_us >= 2100000 &&
             env >= 0.012f) {
-            size_t snap_n = 0;
+            size_t snap_n = 0u;
             float *snap = snapshot_ring(eng->sub_ring, SUBTITLE_RING_SAMPLES,
                                         eng->sub_ring_pos,
                                         eng->sub_ring_new >= SUBTITLE_RING_SAMPLES, &snap_n);
-            eng->sub_ring_new = 0;
+            eng->sub_ring_new = 0u;
             eng->last_sub_job_us = now_us;
-            if (snap && snap_n >= 8000) {
-                MeetingJob *sj = (MeetingJob *)calloc(1, sizeof(MeetingJob));
+            if (snap && snap_n >= 8000u) {
+                MeetingJob *sj = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
                 if (sj) {
                     sj->kind      = MJOB_SUBTITLE;
                     sj->track     = ROSIE_TRACK_OTHER;
                     sj->pcm       = snap;
                     sj->pcm_len   = snap_n;
                     sj->offset_ms = now_ms;
-                    enqueue_job_locked(eng, sj);
-                } else {
-                    free(snap);
-                }
-            } else {
-                free(snap);
-            }
+                    enqueue_job_locked(eng, sj, false);
+                } else free(snap);
+            } else free(snap);
         }
     }
 
     float *chunk_pcm = NULL;
-    size_t chunk_len = 0;
+    size_t chunk_len = 0u;
     int64_t chunk_ms = 0;
     if (rosie_track_chunker_feed(&eng->sys_chunker, pcm, n, now_ms, false,
                                  &chunk_pcm, &chunk_len, &chunk_ms)) {
-        MeetingJob *j = (MeetingJob *)calloc(1, sizeof(MeetingJob));
+        MeetingJob *j = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
         if (j) {
             j->kind      = MJOB_CHUNK;
             j->track     = ROSIE_TRACK_OTHER;
             j->pcm       = chunk_pcm;
             j->pcm_len   = chunk_len;
             j->offset_ms = chunk_ms;
-            enqueue_job_locked(eng, j);
-        } else {
-            free(chunk_pcm);
-        }
+            enqueue_job_locked(eng, j, false);
+        } else free(chunk_pcm);
     }
     g_mutex_unlock(&eng->lock);
 }
 
 static void on_mic_samples(const float *pcm, size_t n, void *userdata) {
     VoxMeetingEngine *eng = (VoxMeetingEngine *)userdata;
-    if (!eng || !pcm || n == 0) return;
+    if (!eng || !pcm || n == 0u) return;
 
     g_mutex_lock(&eng->lock);
     if (!eng->active || eng->paused || eng->capture_mode != ROSIE_MEETING_DUAL) {
@@ -291,47 +434,61 @@ static void on_mic_samples(const float *pcm, size_t n, void *userdata) {
     eng->you_level = bleed ? (eng->you_level * 0.80f)
                            : (eng->you_level * 0.65f + rms_to_visual(mic_env) * 0.35f);
 
-    int64_t now_ms = elapsed_ms_locked(eng);
-    if (!bleed && mic_env >= 0.015f) {
-        push_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES, &eng->bm_ring_pos, &eng->bm_ring_filled, pcm, n);
+    /* Feed clean mic samples into sample-aligned mixer (or directly archive if sys stream unavailable) */
+    if (!bleed) {
+        if (eng->sys_stream) {
+            rosie_dual_mixer_push_mic(&eng->mixer, pcm, n);
+        } else {
+            if (eng->archive) rosie_opus_archive_write(eng->archive, pcm, n);
+            push_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES, &eng->bm_ring_pos, &eng->bm_ring_filled, pcm, n);
+        }
     }
 
+    int64_t now_ms = elapsed_ms_locked(eng);
     float *chunk_pcm = NULL;
-    size_t chunk_len = 0;
+    size_t chunk_len = 0u;
     int64_t chunk_ms = 0;
     if (rosie_track_chunker_feed(&eng->mic_chunker, pcm, n, now_ms, bleed,
                                  &chunk_pcm, &chunk_len, &chunk_ms)) {
-        MeetingJob *j = (MeetingJob *)calloc(1, sizeof(MeetingJob));
+        MeetingJob *j = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
         if (j) {
             j->kind      = MJOB_CHUNK;
             j->track     = ROSIE_TRACK_YOU;
             j->pcm       = chunk_pcm;
             j->pcm_len   = chunk_len;
             j->offset_ms = chunk_ms;
-            enqueue_job_locked(eng, j);
-        } else {
-            free(chunk_pcm);
-        }
+            enqueue_job_locked(eng, j, false);
+        } else free(chunk_pcm);
     }
     g_mutex_unlock(&eng->lock);
 }
 
 /* =========================================================================
- * Local Multimodal Inference Helpers (Zero Extra VRAM — Reuses Resident Gemma 4)
+ * Local Multimodal & Dynamic Brain Inference Helpers
  * ========================================================================= */
 
 static char *infer_audio_chunk(
     const VoxConfig   *cfg,
     const char        *sys_prompt,
+    const char        *prev_tail_opt,
     const float       *pcm,
     size_t             n,
     const atomic_bool *cancel,
     int                max_tokens
 ) {
 #ifdef ROSIE_HAS_MTMD
-    if (!pcm || n < 3200) return NULL;
+    if (!pcm || n < 3200u) return NULL;
+    char user_p[320];
+    if (prev_tail_opt && prev_tail_opt[0]) {
+        snprintf(user_p, sizeof(user_p),
+                 "Previous context (for spelling continuity only, do not repeat): \"%.140s\"\n"
+                 "Transcribe ONLY the new speech in this audio clip accurately.",
+                 prev_tail_opt);
+    } else {
+        rosie_strlcpy(user_p, "Transcribe the speech accurately.", sizeof(user_p));
+    }
     char *raw = rosie_gemma_generate_audio(
-        cfg, sys_prompt, "Transcribe the speech accurately.",
+        cfg, sys_prompt, user_p,
         pcm, n, 0.0f, max_tokens, cancel, false, NULL, NULL, NULL, NULL
     );
     if (!raw) return NULL;
@@ -340,7 +497,7 @@ static char *infer_audio_chunk(
     if (!clean || !*clean) { free(clean); return NULL; }
     return clean;
 #else
-    (void)cfg; (void)sys_prompt; (void)pcm; (void)n; (void)cancel; (void)max_tokens;
+    (void)cfg; (void)sys_prompt; (void)prev_tail_opt; (void)pcm; (void)n; (void)cancel; (void)max_tokens;
     return NULL;
 #endif
 }
@@ -356,7 +513,7 @@ static char *infer_audio_vision_bookmark(
 #ifdef ROSIE_HAS_MTMD
     char *raw = rosie_gemma_generate_audio_vision(
         cfg, sys_prompt, "Capture the key points shown on this screen/slide and spoken in the audio.",
-        (pcm && n >= 3200) ? pcm : NULL, (pcm && n >= 3200) ? n : 0,
+        (pcm && n >= 3200u) ? pcm : NULL, (pcm && n >= 3200u) ? n : 0u,
         (img && img->rgb) ? img : NULL,
         0.1f, 220, cancel, false, NULL, NULL, NULL, NULL
     );
@@ -370,12 +527,37 @@ static char *infer_audio_vision_bookmark(
 #endif
 }
 
-static char *infer_text_llm(
-    const VoxConfig *cfg,
-    const char      *sys_prompt,
-    const char      *user_content,
-    int              max_tokens
+/* Prefer Rosie's dynamic Brain (`Qwen3.5-9B`) for meeting synthesis & Q&A when wired;
+ * seamlessly falls back to local Gemma 4 E4B when standalone or Brain unavailable! */
+static char *infer_text_smart(
+    VoxMeetingEngine *eng_opt,
+    const VoxConfig  *cfg,
+    const char       *sys_prompt,
+    const char       *user_content,
+    int               max_tokens
 ) {
+    VoxMeetingBrainFn bfn = NULL;
+    void             *bud = NULL;
+    if (eng_opt) {
+        g_mutex_lock(&eng_opt->lock);
+        bfn = eng_opt->brain_fn;
+        bud = eng_opt->brain_ud;
+        g_mutex_unlock(&eng_opt->lock);
+    }
+    if (bfn) {
+        size_t cap = (max_tokens > 400) ? 8192u : 3072u;
+        char *buf = (char *)calloc(1u, cap);
+        if (buf) {
+            if (bfn(sys_prompt, user_content, max_tokens, buf, cap, bud) && buf[0]) {
+                char *clean = rosie_llm_sanitize_output(buf);
+                free(buf);
+                if (clean && *clean) return clean;
+                free(clean);
+            } else {
+                free(buf);
+            }
+        }
+    }
 #ifdef ROSIE_HAS_MTMD
     char *raw = rosie_gemma_generate_text(cfg, sys_prompt, user_content, 0.15f, max_tokens, NULL, NULL);
     if (!raw) return NULL;
@@ -422,8 +604,27 @@ static gboolean finish_dispatch_main(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+/* Sync any retroactively re-clustered speaker labels back into `record` + JSONL + Markdown */
+static size_t apply_recluster_locked(VoxMeetingEngine *eng, const char *vault_dir) {
+    size_t changed = rosie_spk_session_recluster(&eng->spk_session, &eng->spk_vault);
+    if (changed == 0u || !eng->record.id) return 0u;
+    size_t synced = 0u;
+    for (size_t i = 0u; i < eng->spk_session.count; i++) {
+        const RosieSpkObs *o = &eng->spk_session.obs[i];
+        if (o->is_you || o->seg_idx >= eng->record.segments.len) continue;
+        if (rosie_meeting_relabel_segment(vault_dir, &eng->record, o->seg_idx, o->label)) {
+            synced++;
+        }
+    }
+    if (synced > 0u) {
+        (void)rosie_meeting_export_markdown(vault_dir, &eng->record);
+        fprintf(stderr, "rosie-meeting: retroactive AHC re-clustered %zu segment label(s)\n", synced);
+    }
+    return synced;
+}
+
 /* =========================================================================
- * Background Inference Worker Thread
+ * 2-Tier Priority Background Inference Worker Thread
  * ========================================================================= */
 
 static void *meeting_worker_main(void *arg) {
@@ -431,68 +632,103 @@ static void *meeting_worker_main(void *arg) {
 
     while (!atomic_load(&eng->stop_worker)) {
         g_mutex_lock(&eng->lock);
-        while (!atomic_load(&eng->stop_worker) && g_queue_is_empty(eng->jobs)) {
+        while (!atomic_load(&eng->stop_worker) &&
+               g_queue_is_empty(eng->hi_jobs) && g_queue_is_empty(eng->jobs)) {
             g_cond_wait(&eng->job_cond, &eng->lock);
         }
-        MeetingJob *job = (MeetingJob *)g_queue_pop_head(eng->jobs);
-        VoxConfig cfg_copy = {0};
-        char *vault_copy = NULL;
-        RosieSubtitleMode sub_mode = eng->subtitle_mode;
-        bool diarize_on = eng->cfg.meeting_diarize;
+        /* Always drain high-priority interactive jobs (Ask/Bookmark/Finish) BEFORE chunk backlog! */
+        MeetingJob *job = !g_queue_is_empty(eng->hi_jobs)
+                        ? (MeetingJob *)g_queue_pop_head(eng->hi_jobs)
+                        : (MeetingJob *)g_queue_pop_head(eng->jobs);
+        WorkerCfgSnap snap;
+        memset(&snap, 0, sizeof(snap));
+        char prev_tail[160] = "";
         if (job) {
-            vault_copy = rosie_strdup(eng->vault_dir);
-            /* Snapshot lightweight config pointers via reload path or shared read */
-            cfg_copy = eng->cfg;
+            worker_cfg_snap_init(&snap, eng);
+            rosie_strlcpy(prev_tail, eng->asr_prev_tail, sizeof(prev_tail));
         }
         g_mutex_unlock(&eng->lock);
 
-        if (!job) {
-            free(vault_copy);
-            continue;
-        }
+        if (!job) continue;
 
-        if (job->kind == MJOB_CHUNK && job->pcm && job->pcm_len > 0) {
-            char speaker[32];
-            if (job->track == ROSIE_TRACK_YOU) {
-                rosie_strlcpy(speaker, "You", sizeof(speaker));
-            } else if (diarize_on) {
-                g_mutex_lock(&eng->lock);
-                int sid = rosie_speaker_cluster_assign(&eng->diarizer, job->pcm, job->pcm_len);
-                g_mutex_unlock(&eng->lock);
-                if (sid > 0) snprintf(speaker, sizeof(speaker), "Speaker %d", sid);
-                else         rosie_strlcpy(speaker, "Other", sizeof(speaker));
-            } else {
-                rosie_strlcpy(speaker, "Other", sizeof(speaker));
+        if (job->kind == MJOB_CHUNK && job->pcm && job->pcm_len > 0u) {
+            /* Extract neural ONNX (or 32-dim FFT fallback) embedding outside the lock! */
+            float emb[ROSIE_SPK_MAX_DIM];
+            uint32_t emb_dim = 0u;
+            float quality = 0.5f;
+            bool overlap = false;
+            bool has_emb = false;
+            if (job->track != ROSIE_TRACK_YOU && snap.diarize_on) {
+                has_emb = rosie_spk_encoder_extract(eng->spk_enc, job->pcm, job->pcm_len,
+                                                    emb, &emb_dim, &quality, &overlap);
             }
 
-            char *sys_p = rosie_llm_build_audio_dictation_prompt(&cfg_copy, "auto", "prose");
-            char *txt = infer_audio_chunk(&cfg_copy, sys_p, job->pcm, job->pcm_len, &eng->cancel_llm, 256);
+            char *sys_p = rosie_llm_build_audio_dictation_prompt(&snap.cfg, "auto", "prose");
+            char *txt = infer_audio_chunk(&snap.cfg, sys_p, prev_tail, job->pcm, job->pcm_len,
+                                          &eng->cancel_llm, 256);
             free(sys_p);
 
             if (txt && *txt) {
-                int64_t dur_ms = (int64_t)((job->pcm_len * 1000) / ROSIE_MEETING_SR);
+                int64_t dur_ms = (int64_t)((job->pcm_len * 1000u) / ROSIE_MEETING_SR);
+                float dur_s = (float)dur_ms / 1000.0f;
+
                 g_mutex_lock(&eng->lock);
                 if (eng->record.id) {
-                    rosie_meeting_append_segment(vault_copy, &eng->record, job->offset_ms, dur_ms, speaker, txt);
+                    char speaker[64] = "Other";
+                    size_t seg_idx = eng->record.segments.len;
+                    if (job->track == ROSIE_TRACK_YOU) {
+                        rosie_spk_session_add_obs(&eng->spk_session, seg_idx, NULL, 0u, dur_s, 1.0f,
+                                                  true, false, &eng->spk_vault, speaker, sizeof(speaker), NULL);
+                    } else if (snap.diarize_on) {
+                        rosie_spk_session_add_obs(&eng->spk_session, seg_idx,
+                                                  has_emb ? emb : NULL, has_emb ? emb_dim : 0u,
+                                                  dur_s, quality, false, overlap,
+                                                  &eng->spk_vault, speaker, sizeof(speaker), NULL);
+                    }
+
+                    rosie_meeting_append_segment(snap.vault_dir, &eng->record,
+                                                 job->offset_ms, dur_ms, speaker, txt);
+
+                    /* Save rolling tail (~120 chars) for next chunk spelling continuity */
+                    size_t tlen = strlen(txt);
+                    const char *tail_src = (tlen > 120u) ? (txt + (tlen - 120u)) : txt;
+                    rosie_strlcpy(eng->asr_prev_tail, tail_src, sizeof(eng->asr_prev_tail));
+                    snprintf(eng->last_transcript, sizeof(eng->last_transcript),
+                             "%s: %.190s", speaker, txt);
+
                     if (eng->subtitle_mode == ROSIE_SUB_ORIGINAL) {
                         rosie_strlcpy(eng->subtitle_text, txt, sizeof(eng->subtitle_text));
                         rosie_strlcpy(eng->subtitle_speaker, speaker, sizeof(eng->subtitle_speaker));
                         eng->subtitle_updated_us = g_get_monotonic_time();
                     }
+
+                    /* Subtle key-moment indicator when a decision/deadline is spoken */
+                    if (rosie_meeting_detect_key_moment(txt) && g_get_monotonic_time() > eng->flash_until_us) {
+                        set_flash_locked(eng, "★ Key moment noted", 2000);
+                    }
+
+                    /* Periodic retroactive global AHC re-clustering every 6 remote segments */
+                    eng->segs_since_recluster++;
+                    if (snap.diarize_on && eng->segs_since_recluster >= 6u) {
+                        eng->segs_since_recluster = 0u;
+                        (void)apply_recluster_locked(eng, snap.vault_dir);
+                    }
+                    write_status_json_locked(eng);
                 }
                 g_mutex_unlock(&eng->lock);
             }
             free(txt);
-        } else if (job->kind == MJOB_SUBTITLE && job->pcm && job->pcm_len > 0 && sub_mode != ROSIE_SUB_OFF) {
-            bool do_tr = (sub_mode == ROSIE_SUB_TRANSLATE);
-            const char *tgt = rosie_config_resolve_translate_target(&cfg_copy, cfg_copy.primary_language);
-            char *sys_p = rosie_meeting_build_subtitle_system(&cfg_copy, do_tr, tgt);
-            char *txt = infer_audio_chunk(&cfg_copy, sys_p, job->pcm, job->pcm_len, &eng->cancel_llm, 96);
+        } else if (job->kind == MJOB_SUBTITLE && job->pcm && job->pcm_len > 0u &&
+                   snap.sub_mode == ROSIE_SUB_TRANSLATE) {
+            const char *tgt = rosie_config_resolve_translate_target(&snap.cfg, snap.cfg.primary_language);
+            char *sys_p = rosie_meeting_build_subtitle_system(&snap.cfg, true, tgt);
+            char *txt = infer_audio_chunk(&snap.cfg, sys_p, NULL, job->pcm, job->pcm_len,
+                                          &eng->cancel_llm, 96);
             free(sys_p);
             if (txt && *txt) {
                 g_mutex_lock(&eng->lock);
                 rosie_strlcpy(eng->subtitle_text, txt, sizeof(eng->subtitle_text));
-                rosie_strlcpy(eng->subtitle_speaker, do_tr ? tgt : "CC", sizeof(eng->subtitle_speaker));
+                rosie_strlcpy(eng->subtitle_speaker, tgt ? tgt : "CC", sizeof(eng->subtitle_speaker));
                 eng->subtitle_updated_us = g_get_monotonic_time();
                 g_mutex_unlock(&eng->lock);
             }
@@ -505,7 +741,7 @@ static void *meeting_worker_main(void *arg) {
 
             if (mid && job->screen_img.rgb) {
                 img_rel = rosie_asprintf("assets/%s_%lld.png", mid, (long long)job->offset_ms);
-                char *abs_png = rosie_fs_join(vault_copy, img_rel);
+                char *abs_png = rosie_fs_join(snap.vault_dir, img_rel);
                 if (!save_rgb_png(&job->screen_img, abs_png)) {
                     free(img_rel);
                     img_rel = NULL;
@@ -514,8 +750,8 @@ static void *meeting_worker_main(void *arg) {
             }
             free(mid);
 
-            char *sys_p = rosie_meeting_build_bookmark_system(&cfg_copy);
-            char *cap = infer_audio_vision_bookmark(&cfg_copy, sys_p, job->pcm, job->pcm_len,
+            char *sys_p = rosie_meeting_build_bookmark_system(&snap.cfg);
+            char *cap = infer_audio_vision_bookmark(&snap.cfg, sys_p, job->pcm, job->pcm_len,
                                                     &job->screen_img, &eng->cancel_llm);
             free(sys_p);
             if (!cap || !*cap) {
@@ -525,49 +761,63 @@ static void *meeting_worker_main(void *arg) {
 
             g_mutex_lock(&eng->lock);
             if (eng->record.id) {
-                rosie_meeting_append_bookmark(vault_copy, &eng->record, job->offset_ms, img_rel, cap);
+                rosie_meeting_append_bookmark(snap.vault_dir, &eng->record, job->offset_ms, img_rel, cap);
                 set_flash_locked(eng, "★ Highlight saved", 2400);
+                write_status_json_locked(eng);
             }
             eng->bookmarking = false;
             g_mutex_unlock(&eng->lock);
-            play_sfx(&cfg_copy, ROSIE_SFX_SENT);
+            fprintf(stderr, "rosie-meeting: bookmark saved at %lldms (img=%s)\n",
+                    (long long)job->offset_ms, img_rel ? img_rel : "none");
+            play_sfx(&snap.cfg, ROSIE_SFX_SENT);
             free(img_rel);
             free(cap);
         } else if (job->kind == MJOB_ASK) {
             g_mutex_lock(&eng->lock);
+            int64_t live_ms = job->live_now_ms > 0 ? job->live_now_ms : elapsed_ms_locked(eng);
             char *qa_sys  = rosie_meeting_build_qa_system();
-            char *qa_user = rosie_meeting_build_qa_user(&eng->record, job->text, job->recent_ms);
+            char *qa_user = rosie_meeting_build_qa_user_at(&eng->record, job->text, job->recent_ms, live_ms);
             g_mutex_unlock(&eng->lock);
 
-            char *ans = infer_text_llm(&cfg_copy, qa_sys, qa_user, 320);
+            char *ans = infer_text_smart(eng, &snap.cfg, qa_sys, qa_user, 384);
             free(qa_sys);
             free(qa_user);
 
+            const char *q_txt = (job->text && *job->text) ? job->text : "What did I miss?";
+            const char *a_txt = (ans && *ans) ? ans : "Not enough transcript yet to answer.";
+
             g_mutex_lock(&eng->lock);
-            rosie_strlcpy(eng->last_question, job->text ? job->text : "What did I miss?", sizeof(eng->last_question));
-            rosie_strlcpy(eng->last_answer,
-                          (ans && *ans) ? ans : "No enough transcript yet to answer.",
-                          sizeof(eng->last_answer));
+            rosie_strlcpy(eng->last_question, q_txt, sizeof(eng->last_question));
+            rosie_strlcpy(eng->last_answer, a_txt, sizeof(eng->last_answer));
             eng->answer_updated_us = g_get_monotonic_time();
             eng->asking = false;
+            if (eng->record.id && ans && *ans) {
+                rosie_meeting_append_qa(snap.vault_dir, &eng->record, live_ms, q_txt, a_txt);
+            }
+            write_status_json_locked(eng);
             g_mutex_unlock(&eng->lock);
-            play_sfx(&cfg_copy, ROSIE_SFX_SENT);
+            fprintf(stderr, "rosie-meeting: ask(\"%.60s\") -> \"%.120s\"\n", q_txt, a_txt);
+            play_sfx(&snap.cfg, ROSIE_SFX_SENT);
             free(ans);
         } else if (job->kind == MJOB_FINISH) {
             const char *tpl = (job->text && *job->text) ? job->text
-                              : (cfg_copy.meeting_template ? cfg_copy.meeting_template : "general");
+                              : (snap.cfg.meeting_template ? snap.cfg.meeting_template : "general");
             bool skip_llm = rosie_str_ieq(tpl, "raw");
 
+            /* Final retroactive global AHC pass across ALL segments before generating summary! */
             char *title = NULL, *summary = NULL, *actions = NULL;
             g_mutex_lock(&eng->lock);
-            size_t seg_n = eng->record.segments.len;
+            if (snap.diarize_on) (void)apply_recluster_locked(eng, snap.vault_dir);
+            size_t seg_n  = eng->record.segments.len;
             size_t note_n = eng->record.notes.len;
-            char *sum_sys  = (!skip_llm && (seg_n > 0 || note_n > 0)) ? rosie_meeting_build_summary_system(&cfg_copy, tpl) : NULL;
-            char *sum_user = (!skip_llm && (seg_n > 0 || note_n > 0)) ? rosie_meeting_build_summary_user(&eng->record) : NULL;
+            char *sum_sys  = (!skip_llm && (seg_n > 0u || note_n > 0u))
+                           ? rosie_meeting_build_summary_system(&snap.cfg, tpl) : NULL;
+            char *sum_user = (!skip_llm && (seg_n > 0u || note_n > 0u))
+                           ? rosie_meeting_build_summary_user(&eng->record) : NULL;
             g_mutex_unlock(&eng->lock);
 
             if (sum_sys && sum_user) {
-                char *llm_out = infer_text_llm(&cfg_copy, sum_sys, sum_user, 768);
+                char *llm_out = infer_text_smart(eng, &snap.cfg, sum_sys, sum_user, 896);
                 if (llm_out) {
                     rosie_meeting_parse_summary_output(llm_out, &title, &summary, &actions);
                     free(llm_out);
@@ -577,21 +827,23 @@ static void *meeting_worker_main(void *arg) {
             free(sum_user);
 
             FinishDispatch *disp = NULL;
+            char fin_id[64] = "";
             g_mutex_lock(&eng->lock);
             if (eng->record.id) {
+                rosie_strlcpy(fin_id, eng->record.id, sizeof(fin_id));
                 if (title || summary || actions) {
-                    rosie_meeting_set_summary(vault_copy, &eng->record, tpl, title, summary, actions);
+                    rosie_meeting_set_summary(snap.vault_dir, &eng->record, tpl, title, summary, actions);
                 } else {
-                    rosie_meeting_export_markdown(vault_copy, &eng->record);
+                    rosie_meeting_export_markdown(snap.vault_dir, &eng->record);
                 }
                 if (job->done_cb) {
-                    disp = (FinishDispatch *)calloc(1, sizeof(FinishDispatch));
+                    disp = (FinishDispatch *)calloc(1u, sizeof(FinishDispatch));
                     if (disp) {
                         disp->cb       = job->done_cb;
                         disp->userdata = job->done_userdata;
                         disp->id       = rosie_strdup(eng->record.id);
                         disp->title    = rosie_strdup(eng->record.title ? eng->record.title : eng->record.id);
-                        disp->md_path  = rosie_meeting_md_path(vault_copy, eng->record.id);
+                        disp->md_path  = rosie_meeting_md_path(snap.vault_dir, eng->record.id);
                     }
                 }
             }
@@ -600,9 +852,13 @@ static void *meeting_worker_main(void *arg) {
             eng->summarizing = false;
             rosie_meeting_record_clear(&eng->record);
             rosie_meeting_record_init(&eng->record);
+            rosie_spk_session_clear(&eng->spk_session);
+            write_status_json_locked(eng);
             g_mutex_unlock(&eng->lock);
 
-            play_sfx(&cfg_copy, ROSIE_SFX_SENT);
+            fprintf(stderr, "rosie-meeting: finished %s (%zu segs, tpl=%s, title=\"%s\")\n",
+                    fin_id, seg_n, tpl, title ? title : "(untitled)");
+            play_sfx(&snap.cfg, ROSIE_SFX_SENT);
             if (disp) g_idle_add_full(G_PRIORITY_DEFAULT, finish_dispatch_main, disp, NULL);
             free(title);
             free(summary);
@@ -610,7 +866,7 @@ static void *meeting_worker_main(void *arg) {
         }
 
         meeting_job_free(job);
-        free(vault_copy);
+        worker_cfg_snap_clear(&snap);
     }
     return NULL;
 }
@@ -620,18 +876,24 @@ static void *meeting_worker_main(void *arg) {
  * ========================================================================= */
 
 VoxMeetingEngine *vox_meeting_engine_new(const VoxConfig *cfg, const VoxPaths *paths) {
-    VoxMeetingEngine *eng = (VoxMeetingEngine *)calloc(1, sizeof(VoxMeetingEngine));
+    VoxMeetingEngine *eng = (VoxMeetingEngine *)calloc(1u, sizeof(VoxMeetingEngine));
     if (!eng) return NULL;
     g_mutex_init(&eng->lock);
     g_cond_init(&eng->job_cond);
     rosie_meeting_record_init(&eng->record);
     rosie_echo_gate_init(&eng->echo_gate);
+    rosie_dual_mixer_init(&eng->mixer);
     rosie_track_chunker_init(&eng->mic_chunker);
     rosie_track_chunker_init(&eng->sys_chunker);
-    rosie_speaker_cluster_init(&eng->diarizer);
+
+    eng->spk_enc        = rosie_spk_encoder_new(NULL);
+    eng->spk_vault_path = rosie_spk_vault_default_path();
+    rosie_spk_vault_init(&eng->spk_vault);
+    if (eng->spk_vault_path) (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
 
     eng->bm_ring  = (float *)calloc(BOOKMARK_RING_SAMPLES, sizeof(float));
     eng->sub_ring = (float *)calloc(SUBTITLE_RING_SAMPLES, sizeof(float));
+    eng->hi_jobs  = g_queue_new();
     eng->jobs     = g_queue_new();
     atomic_init(&eng->stop_worker, false);
     atomic_init(&eng->cancel_llm, false);
@@ -649,10 +911,9 @@ VoxMeetingEngine *vox_meeting_engine_new(const VoxConfig *cfg, const VoxPaths *p
         eng->cfg.audio_sound_volume    = cfg->audio_sound_volume;
         eng->subtitle_mode             = cfg->meeting_subtitles;
     }
-    if (paths) {
-        vox_paths_init(&eng->paths);
-    }
+    if (paths) vox_paths_init(&eng->paths);
     eng->vault_dir = rosie_meeting_vault_dir(&eng->cfg);
+    write_status_json_locked(eng);
 
     if (pthread_create(&eng->worker, NULL, meeting_worker_main, eng) == 0) {
         eng->worker_running = true;
@@ -691,14 +952,19 @@ void vox_meeting_engine_free(VoxMeetingEngine *eng) {
         eng->worker_running = false;
     }
 
+    if (eng->hi_jobs) {
+        while (!g_queue_is_empty(eng->hi_jobs)) meeting_job_free((MeetingJob *)g_queue_pop_head(eng->hi_jobs));
+        g_queue_free(eng->hi_jobs);
+    }
     if (eng->jobs) {
-        while (!g_queue_is_empty(eng->jobs)) {
-            meeting_job_free((MeetingJob *)g_queue_pop_head(eng->jobs));
-        }
+        while (!g_queue_is_empty(eng->jobs)) meeting_job_free((MeetingJob *)g_queue_pop_head(eng->jobs));
         g_queue_free(eng->jobs);
     }
     rosie_track_chunker_clear(&eng->mic_chunker);
     rosie_track_chunker_clear(&eng->sys_chunker);
+    rosie_spk_session_clear(&eng->spk_session);
+    rosie_spk_encoder_free(eng->spk_enc);
+    free(eng->spk_vault_path);
     rosie_meeting_record_clear(&eng->record);
     rosie_config_clear(&eng->cfg);
     vox_paths_clear(&eng->paths);
@@ -708,6 +974,22 @@ void vox_meeting_engine_free(VoxMeetingEngine *eng) {
     g_cond_clear(&eng->job_cond);
     g_mutex_clear(&eng->lock);
     free(eng);
+}
+
+void vox_meeting_engine_set_brain(VoxMeetingEngine *eng, VoxMeetingBrainFn fn, void *userdata) {
+    if (!eng) return;
+    g_mutex_lock(&eng->lock);
+    eng->brain_fn = fn;
+    eng->brain_ud = userdata;
+    g_mutex_unlock(&eng->lock);
+}
+
+void vox_meeting_engine_set_veil(VoxMeetingEngine *eng, VoxMeetingVeilFn fn, void *userdata) {
+    if (!eng) return;
+    g_mutex_lock(&eng->lock);
+    eng->veil_fn = fn;
+    eng->veil_ud = userdata;
+    g_mutex_unlock(&eng->lock);
 }
 
 void vox_meeting_engine_reload_config(VoxMeetingEngine *eng, const VoxConfig *cfg) {
@@ -742,25 +1024,39 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
     const char *tpl = eng->cfg.meeting_template ? eng->cfg.meeting_template : "general";
 
     if (!rosie_meeting_create(eng->vault_dir, mode, tpl, archive, &eng->record)) {
+        fprintf(stderr, "rosie-meeting: failed to create meeting record in %s\n", eng->vault_dir);
         g_mutex_unlock(&eng->lock);
         return false;
     }
 
     rosie_echo_gate_init(&eng->echo_gate);
+    rosie_dual_mixer_init(&eng->mixer);
     rosie_track_chunker_clear(&eng->mic_chunker);
     rosie_track_chunker_init(&eng->mic_chunker);
     rosie_track_chunker_clear(&eng->sys_chunker);
     rosie_track_chunker_init(&eng->sys_chunker);
-    rosie_speaker_cluster_init(&eng->diarizer);
-    eng->bm_ring_pos = 0;
+
+    /* Reload latest voiceprint vault & init fresh two-phase AHC session */
+    if (eng->spk_vault_path) (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
+    rosie_spk_session_clear(&eng->spk_session);
+    rosie_spk_session_init(&eng->spk_session,
+                           rosie_spk_encoder_backend_name(eng->spk_enc),
+                           rosie_spk_encoder_dim(eng->spk_enc),
+                           "You");
+    eng->segs_since_recluster = 0u;
+    eng->asr_prev_tail[0] = '\0';
+    eng->last_transcript[0] = '\0';
+
+    eng->bm_ring_pos = 0u;
     eng->bm_ring_filled = false;
-    eng->sub_ring_pos = 0;
-    eng->sub_ring_new = 0;
+    eng->sub_ring_pos = 0u;
+    eng->sub_ring_new = 0u;
     eng->subtitle_text[0] = '\0';
     eng->last_answer[0] = '\0';
     eng->last_question[0] = '\0';
     eng->capture_mode = mode;
     eng->subtitle_mode = eng->cfg.meeting_subtitles;
+    tune_chunkers_locked(eng);
     eng->paused = false;
     eng->paused_accum_ms = 0;
     eng->pause_started_us = 0;
@@ -777,7 +1073,10 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
     }
 
     set_flash_locked(eng, mode == ROSIE_MEETING_DUAL ? "Meeting live · Dual" : "System capture live", 2200);
-    VoxConfig cfg_snap = eng->cfg;
+    bool sfx_on = eng->cfg.audio_sound_effects;
+    float sfx_vol = eng->cfg.audio_sound_volume;
+    char rec_id[64] = "";
+    rosie_strlcpy(rec_id, eng->record.id ? eng->record.id : "", sizeof(rec_id));
     g_mutex_unlock(&eng->lock);
 
     /* Start PipeWire streams outside the mutex so RT callbacks never deadlock */
@@ -786,12 +1085,32 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
     VoxAudioStream *ms = (mode == ROSIE_MEETING_DUAL && vox_audio_backend()->start)
         ? vox_audio_backend()->start(on_mic_samples, eng) : NULL;
 
+    /* Fail loudly if BOTH audio streams failed to open — never pretend to record silence! */
+    if (!ss && !ms) {
+        fprintf(stderr, "rosie-meeting: failed to open PipeWire audio streams (mode=%s)\n",
+                rosie_meeting_capture_name(mode));
+        g_mutex_lock(&eng->lock);
+        if (eng->archive) { rosie_opus_archive_close(eng->archive); eng->archive = NULL; }
+        if (eng->record.id) rosie_meeting_delete(eng->vault_dir, eng->record.id);
+        rosie_meeting_record_clear(&eng->record);
+        rosie_meeting_record_init(&eng->record);
+        eng->active = false;
+        set_flash_locked(eng, "Audio capture failed", 3000);
+        write_status_json_locked(eng);
+        g_mutex_unlock(&eng->lock);
+        return false;
+    }
+
     g_mutex_lock(&eng->lock);
     eng->sys_stream = ss;
     eng->mic_stream = ms;
+    write_status_json_locked(eng);
     g_mutex_unlock(&eng->lock);
 
-    play_sfx(&cfg_snap, ROSIE_SFX_START);
+    fprintf(stderr, "rosie-meeting: started %s (mode=%s, sys=%d, mic=%d, speaker=%s, profiles=%zu)\n",
+            rec_id, rosie_meeting_capture_name(mode), ss != NULL, ms != NULL,
+            rosie_spk_encoder_backend_name(eng->spk_enc), eng->spk_vault.count);
+    if (sfx_on) rosie_synth_play(ROSIE_SFX_START, sfx_vol);
     return true;
 }
 
@@ -806,6 +1125,7 @@ bool vox_meeting_start_subtitles(VoxMeetingEngine *eng) {
     RosieSubtitleMode m = (eng->cfg.meeting_subtitles == ROSIE_SUB_TRANSLATE)
         ? ROSIE_SUB_TRANSLATE : ROSIE_SUB_ORIGINAL;
     eng->subtitle_mode = m;
+    tune_chunkers_locked(eng);
     set_flash_locked(eng, m == ROSIE_SUB_TRANSLATE ? "Live Subtitles · Translate" : "Live Subtitles · System", 2400);
     g_mutex_unlock(&eng->lock);
     return true;
@@ -816,6 +1136,9 @@ void vox_meeting_toggle_pause(VoxMeetingEngine *eng) {
     g_mutex_lock(&eng->lock);
     if (!eng->active || eng->summarizing) { g_mutex_unlock(&eng->lock); return; }
     if (!eng->paused) {
+        /* Flush any buffered in-flight speech cleanly BEFORE pausing so resuming never stitches
+         * pre-pause + post-pause audio into a corrupted/hallucinated segment! */
+        flush_chunkers_to_queue_locked(eng);
         eng->paused = true;
         eng->pause_started_us = g_get_monotonic_time();
         set_flash_locked(eng, "Meeting paused", 1800);
@@ -827,9 +1150,11 @@ void vox_meeting_toggle_pause(VoxMeetingEngine *eng) {
         eng->paused = false;
         set_flash_locked(eng, "Meeting resumed", 1800);
     }
-    VoxConfig cfg_snap = eng->cfg;
+    write_status_json_locked(eng);
+    bool sfx_on = eng->cfg.audio_sound_effects;
+    float sfx_vol = eng->cfg.audio_sound_volume;
     g_mutex_unlock(&eng->lock);
-    play_sfx(&cfg_snap, ROSIE_SFX_PAUSE);
+    if (sfx_on) rosie_synth_play(ROSIE_SFX_PAUSE, sfx_vol);
 }
 
 void vox_meeting_set_dictation_duck(VoxMeetingEngine *eng, bool active) {
@@ -843,6 +1168,7 @@ void vox_meeting_cycle_subtitles(VoxMeetingEngine *eng) {
     if (!eng) return;
     g_mutex_lock(&eng->lock);
     eng->subtitle_mode = (RosieSubtitleMode)(((int)eng->subtitle_mode + 1) % 3);
+    tune_chunkers_locked(eng);
     const char *msg = (eng->subtitle_mode == ROSIE_SUB_ORIGINAL) ? "Subtitles · Original"
                     : (eng->subtitle_mode == ROSIE_SUB_TRANSLATE) ? "Subtitles · Translate"
                     : "Subtitles · Off";
@@ -855,6 +1181,7 @@ void vox_meeting_set_subtitles(VoxMeetingEngine *eng, RosieSubtitleMode mode) {
     if (!eng) return;
     g_mutex_lock(&eng->lock);
     eng->subtitle_mode = mode;
+    tune_chunkers_locked(eng);
     if (mode == ROSIE_SUB_OFF) eng->subtitle_text[0] = '\0';
     g_mutex_unlock(&eng->lock);
 }
@@ -866,9 +1193,31 @@ void vox_meeting_add_note(VoxMeetingEngine *eng, const char *note_text) {
     int64_t ms = elapsed_ms_locked(eng);
     rosie_meeting_append_note(eng->vault_dir, &eng->record, ms, note_text);
     set_flash_locked(eng, "✎ Note saved", 2000);
-    VoxConfig cfg_snap = eng->cfg;
+    write_status_json_locked(eng);
+    bool sfx_on = eng->cfg.audio_sound_effects;
+    float sfx_vol = eng->cfg.audio_sound_volume;
     g_mutex_unlock(&eng->lock);
-    play_sfx(&cfg_snap, ROSIE_SFX_SENT);
+    fprintf(stderr, "rosie-meeting: note at %lldms: \"%.80s\"\n", (long long)ms, note_text);
+    if (sfx_on) rosie_synth_play(ROSIE_SFX_SENT, sfx_vol);
+}
+
+size_t vox_meeting_rename_speaker(VoxMeetingEngine *eng, const char *old_name, const char *new_name) {
+    if (!eng || !old_name || !*old_name || !new_name || !*new_name) return 0u;
+    g_mutex_lock(&eng->lock);
+    size_t updated = 0u;
+    if (eng->active && eng->record.id) {
+        (void)rosie_spk_session_rename_and_enroll(&eng->spk_session, old_name, new_name,
+                                                  &eng->spk_vault, eng->spk_vault_path);
+        updated = rosie_meeting_rename_speaker(eng->vault_dir, &eng->record, old_name, new_name);
+        if (updated > 0u) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "%s -> %s", old_name, new_name);
+            set_flash_locked(eng, msg, 2400);
+            write_status_json_locked(eng);
+        }
+    }
+    g_mutex_unlock(&eng->lock);
+    return updated;
 }
 
 void vox_meeting_trigger_bookmark(VoxMeetingEngine *eng) {
@@ -880,26 +1229,36 @@ void vox_meeting_trigger_bookmark(VoxMeetingEngine *eng) {
     }
     eng->bookmarking = true;
     int64_t ms = elapsed_ms_locked(eng);
-    size_t pcm_len = 0;
+    size_t pcm_len = 0u;
     float *pcm = snapshot_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES,
                                eng->bm_ring_pos, eng->bm_ring_filled, &pcm_len);
     set_flash_locked(eng, "★ Capturing slide…", 2600);
-    VoxConfig cfg_snap = eng->cfg;
+    bool sfx_on = eng->cfg.audio_sound_effects;
+    float sfx_vol = eng->cfg.audio_sound_volume;
+    VoxMeetingVeilFn vfn = eng->veil_fn;
+    void            *vud = eng->veil_ud;
     g_mutex_unlock(&eng->lock);
 
-    play_sfx(&cfg_snap, ROSIE_SFX_WAKE);
+    if (sfx_on) rosie_synth_play(ROSIE_SFX_WAKE, sfx_vol);
 
-    /* Grab active window RGB frame outside lock (uses Milestone 11 RosieScreenBackend vtable!) */
+    /* Veil Rosie's own overlays before taking slide screenshot so Rosie NEVER screenshots herself! */
+    bool veiled = (vfn && vfn(true, vud));
+    if (veiled) rosie_sleep_ms(30);
+
     RosieScreenImage img = {0};
     const RosieScreenBackend *scr = rosie_screen_backend();
     if (scr && scr->capture_active_window) {
-        scr->capture_active_window(640, &img);
+        scr->capture_active_window(800, &img);
     }
+    if (veiled) (void)vfn(false, vud);
 
-    MeetingJob *j = (MeetingJob *)calloc(1, sizeof(MeetingJob));
+    MeetingJob *j = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
     if (!j) {
         free(pcm);
         rosie_screen_image_clear(&img);
+        g_mutex_lock(&eng->lock);
+        eng->bookmarking = false;
+        g_mutex_unlock(&eng->lock);
         return;
     }
     j->kind       = MJOB_BOOKMARK;
@@ -909,7 +1268,7 @@ void vox_meeting_trigger_bookmark(VoxMeetingEngine *eng) {
     j->screen_img = img;
 
     g_mutex_lock(&eng->lock);
-    enqueue_job_locked(eng, j);
+    enqueue_job_locked(eng, j, true); /* High priority! */
     g_mutex_unlock(&eng->lock);
 }
 
@@ -918,14 +1277,16 @@ void vox_meeting_ask(VoxMeetingEngine *eng, const char *question, int64_t recent
     g_mutex_lock(&eng->lock);
     if (!eng->active || !eng->record.id) { g_mutex_unlock(&eng->lock); return; }
     eng->asking = true;
+    int64_t live_ms = elapsed_ms_locked(eng);
     set_flash_locked(eng, "Thinking…", 4000);
 
-    MeetingJob *j = (MeetingJob *)calloc(1, sizeof(MeetingJob));
+    MeetingJob *j = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
     if (j) {
-        j->kind      = MJOB_ASK;
-        j->text      = rosie_strdup((question && *question) ? question : "Summarize what I just missed in 3 short bullets.");
-        j->recent_ms = recent_only_ms;
-        enqueue_job_locked(eng, j);
+        j->kind        = MJOB_ASK;
+        j->text        = rosie_strdup((question && *question) ? question : "Summarize what I just missed in 3 short bullets.");
+        j->recent_ms   = recent_only_ms;
+        j->live_now_ms = live_ms;
+        enqueue_job_locked(eng, j, true); /* High priority! */
     } else {
         eng->asking = false;
     }
@@ -947,38 +1308,19 @@ void vox_meeting_finish(VoxMeetingEngine *eng, const char *template_name, VoxMee
     eng->summarizing = true;
     eng->record.duration_ms = elapsed_ms_locked(eng);
     set_flash_locked(eng, "Summarizing meeting…", 15000);
+    write_status_json_locked(eng);
 
-    /* Stop live audio streams cleanly first */
     stop_streams_locked(eng);
+    flush_chunkers_to_queue_locked(eng);
 
-    /* Flush any tail speech from both tracks into the job queue before MJOB_FINISH */
-    float *pcm = NULL;
-    size_t len = 0;
-    int64_t ms = 0;
-    if (rosie_track_chunker_flush(&eng->sys_chunker, &pcm, &len, &ms)) {
-        MeetingJob *cj = (MeetingJob *)calloc(1, sizeof(MeetingJob));
-        if (cj) {
-            cj->kind = MJOB_CHUNK; cj->track = ROSIE_TRACK_OTHER;
-            cj->pcm = pcm; cj->pcm_len = len; cj->offset_ms = ms;
-            enqueue_job_locked(eng, cj);
-        } else free(pcm);
-    }
-    if (rosie_track_chunker_flush(&eng->mic_chunker, &pcm, &len, &ms)) {
-        MeetingJob *cj = (MeetingJob *)calloc(1, sizeof(MeetingJob));
-        if (cj) {
-            cj->kind = MJOB_CHUNK; cj->track = ROSIE_TRACK_YOU;
-            cj->pcm = pcm; cj->pcm_len = len; cj->offset_ms = ms;
-            enqueue_job_locked(eng, cj);
-        } else free(pcm);
-    }
-
-    MeetingJob *fj = (MeetingJob *)calloc(1, sizeof(MeetingJob));
+    /* Finish runs AFTER all pending chunks drain (enqueue on normal queue tail!) */
+    MeetingJob *fj = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
     if (fj) {
         fj->kind          = MJOB_FINISH;
         fj->text          = template_name ? rosie_strdup(template_name) : NULL;
         fj->done_cb       = on_done;
         fj->done_userdata = userdata;
-        enqueue_job_locked(eng, fj);
+        enqueue_job_locked(eng, fj, false);
     }
     g_mutex_unlock(&eng->lock);
 }
@@ -988,22 +1330,25 @@ void vox_meeting_cancel(VoxMeetingEngine *eng) {
     atomic_store(&eng->cancel_llm, true);
     g_mutex_lock(&eng->lock);
     stop_streams_locked(eng);
-    while (!g_queue_is_empty(eng->jobs)) {
-        meeting_job_free((MeetingJob *)g_queue_pop_head(eng->jobs));
-    }
-    if (eng->record.id && eng->record.segments.len == 0 && eng->record.notes.len == 0 && eng->record.bookmarks.len == 0) {
+    while (!g_queue_is_empty(eng->hi_jobs)) meeting_job_free((MeetingJob *)g_queue_pop_head(eng->hi_jobs));
+    while (!g_queue_is_empty(eng->jobs))    meeting_job_free((MeetingJob *)g_queue_pop_head(eng->jobs));
+    if (eng->record.id) {
         rosie_meeting_delete(eng->vault_dir, eng->record.id);
     }
     rosie_meeting_record_clear(&eng->record);
     rosie_meeting_record_init(&eng->record);
+    rosie_spk_session_clear(&eng->spk_session);
     eng->active = false;
     eng->paused = false;
     eng->summarizing = false;
     eng->asking = false;
     eng->bookmarking = false;
-    VoxConfig cfg_snap = eng->cfg;
+    write_status_json_locked(eng);
+    bool sfx_on = eng->cfg.audio_sound_effects;
+    float sfx_vol = eng->cfg.audio_sound_volume;
     g_mutex_unlock(&eng->lock);
-    play_sfx(&cfg_snap, ROSIE_SFX_CANCEL);
+    fprintf(stderr, "rosie-meeting: cancelled & discarded live meeting draft\n");
+    if (sfx_on) rosie_synth_play(ROSIE_SFX_CANCEL, sfx_vol);
 }
 
 void vox_meeting_snapshot(VoxMeetingEngine *eng, VoxMeetingSnapshot *out) {
@@ -1030,6 +1375,7 @@ void vox_meeting_snapshot(VoxMeetingEngine *eng, VoxMeetingSnapshot *out) {
     rosie_strlcpy(out->subtitle_text, eng->subtitle_text, sizeof(out->subtitle_text));
     rosie_strlcpy(out->subtitle_speaker, eng->subtitle_speaker, sizeof(out->subtitle_speaker));
     out->subtitle_updated_us = eng->subtitle_updated_us;
+    rosie_strlcpy(out->last_transcript, eng->last_transcript, sizeof(out->last_transcript));
     rosie_strlcpy(out->last_answer, eng->last_answer, sizeof(out->last_answer));
     rosie_strlcpy(out->last_question, eng->last_question, sizeof(out->last_question));
     out->answer_updated_us   = eng->answer_updated_us;
@@ -1049,14 +1395,19 @@ bool vox_meeting_is_active(VoxMeetingEngine *eng) {
 }
 
 /* =========================================================================
- * Vault Operations & Standalone File Transcribe (`rosie meeting transcribe`)
+ * Vault Operations, Cancellable Playback & Neural-Diarized File Transcribe
  * ========================================================================= */
 
 char *vox_meeting_vault_ask(const VoxConfig *cfg, const RosieMeetingRecord *rec, const char *question) {
     if (!cfg || !rec || !question || !*question) return NULL;
+    /* Try warm running daemon first (0 cold-load, uses dynamic Qwen3.5-9B Brain!) */
+    if (rec->id) {
+        char *daemon_ans = vox_meeting_rpc_vault_ask_via_daemon(rec->id, question);
+        if (daemon_ans) return daemon_ans;
+    }
     char *sys_p = rosie_meeting_build_qa_system();
     char *usr_p = rosie_meeting_build_qa_user(rec, question, 0);
-    char *ans   = infer_text_llm(cfg, sys_p, usr_p, 384);
+    char *ans   = infer_text_smart(NULL, cfg, sys_p, usr_p, 384);
     free(sys_p);
     free(usr_p);
     return ans;
@@ -1070,9 +1421,13 @@ bool vox_meeting_vault_resummarize(
 ) {
     if (!cfg || !vault_dir || !rec || !rec->id) return false;
     const char *tpl = (template_name && *template_name) ? template_name : "general";
+    if (vox_meeting_rpc_vault_resummarize_via_daemon(rec->id, tpl)) {
+        (void)rosie_meeting_load(vault_dir, rec->id, rec);
+        return true;
+    }
     char *sys_p = rosie_meeting_build_summary_system(cfg, tpl);
     char *usr_p = rosie_meeting_build_summary_user(rec);
-    char *raw   = infer_text_llm(cfg, sys_p, usr_p, 768);
+    char *raw   = infer_text_smart(NULL, cfg, sys_p, usr_p, 896);
     free(sys_p);
     free(usr_p);
     if (!raw) return false;
@@ -1087,40 +1442,61 @@ bool vox_meeting_vault_resummarize(
     return ok;
 }
 
+bool vox_meeting_vault_play_slice_cancellable(
+    const char               *vault_dir,
+    const RosieMeetingRecord *rec,
+    int64_t                   start_ms,
+    int64_t                   duration_ms,
+    const atomic_bool        *cancel
+) {
+    if (!vault_dir || !rec || !rec->audio_rel) return false;
+    const RosieSoundBackend *sb = rosie_sound_backend();
+    if (!sb) return false;
+
+    char *apath = rosie_meeting_audio_path(vault_dir, rec);
+    if (!apath) return false;
+    float *pcm = NULL;
+    size_t len = 0u;
+    bool ok = rosie_opus_archive_read_range(apath, start_ms, duration_ms, &pcm, &len);
+    free(apath);
+    if (!ok || !pcm || len == 0u) { free(pcm); return false; }
+
+    bool played = false;
+    if (cancel && sb->play_pcm_blocking) {
+        played = sb->play_pcm_blocking(pcm, len, ROSIE_MEETING_SR, cancel);
+    } else if (sb->play_pcm) {
+        played = sb->play_pcm(pcm, len, ROSIE_MEETING_SR);
+    }
+    free(pcm);
+    return played;
+}
+
 bool vox_meeting_vault_play_slice(
     const char               *vault_dir,
     const RosieMeetingRecord *rec,
     int64_t                   start_ms,
     int64_t                   duration_ms
 ) {
-    if (!vault_dir || !rec || !rec->audio_rel) return false;
-    const RosieSoundBackend *sb = rosie_sound_backend();
-    if (!sb || !sb->play_pcm) return false;
-
-    char *apath = rosie_meeting_audio_path(vault_dir, rec);
-    if (!apath) return false;
-    float *pcm = NULL;
-    size_t len = 0;
-    bool ok = rosie_opus_archive_read_range(apath, start_ms, duration_ms > 0 ? duration_ms : 15000, &pcm, &len);
-    free(apath);
-    if (!ok || !pcm || len == 0) { free(pcm); return false; }
-
-    bool played = sb->play_pcm(pcm, len, ROSIE_MEETING_SR);
-    free(pcm);
-    return played;
+    return vox_meeting_vault_play_slice_cancellable(vault_dir, rec, start_ms,
+                                                    duration_ms > 0 ? duration_ms : 0, NULL);
 }
 
-int vox_meeting_transcribe_file(const VoxConfig *cfg, const char *file_path, const char *template_name) {
+static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
+                                    const VoxConfig  *cfg,
+                                    const char       *file_path,
+                                    const char       *template_name,
+                                    char             *out_id_buf,
+                                    size_t            out_id_cap) {
+    if (out_id_buf && out_id_cap > 0u) out_id_buf[0] = '\0';
     if (!cfg || !file_path || !*file_path) {
         fprintf(stderr, "Usage: rosie meeting transcribe <audio-or-video-file> [--template <name>]\n");
         return 1;
     }
 
-    printf("Decoding %s -> 16 kHz mono PCM...\n", file_path);
     float *pcm = NULL;
-    size_t total = 0;
-    if (!rosie_meeting_decode_audio_file(file_path, &pcm, &total) || !pcm || total == 0) {
-        fprintf(stderr, "rosie: failed to decode '%s' (ensure WAV or ffmpeg installed).\n", file_path);
+    size_t total = 0u;
+    if (!rosie_meeting_decode_audio_file(file_path, &pcm, &total) || !pcm || total == 0u) {
+        fprintf(stderr, "rosie-meeting: failed to decode '%s' (ensure WAV or ffmpeg installed).\n", file_path);
         free(pcm);
         return 1;
     }
@@ -1130,13 +1506,11 @@ int vox_meeting_transcribe_file(const VoxConfig *cfg, const char *file_path, con
                       : (cfg->meeting_template ? cfg->meeting_template : "lecture");
     RosieMeetingRecord rec = {0};
     if (!rosie_meeting_create(vault_dir, ROSIE_MEETING_SYSTEM, tpl, false, &rec)) {
-        fprintf(stderr, "rosie: failed to create meeting record in %s\n", vault_dir);
         free(vault_dir);
         free(pcm);
         return 1;
     }
 
-    /* Seed initial title from file basename */
     const char *base = strrchr(file_path, '/');
     base = base ? (base + 1) : file_path;
     free(rec.title);
@@ -1144,35 +1518,62 @@ int vox_meeting_transcribe_file(const VoxConfig *cfg, const char *file_path, con
 
     RosieTrackChunker chunker;
     rosie_track_chunker_init(&chunker);
-    RosieSpeakerCluster diarizer;
-    rosie_speaker_cluster_init(&diarizer);
+
+    /* Reuse engine's neural ONNX encoder + persistent voiceprint vault (or init standalone!) */
+    RosieSpeakerEncoder *owned_enc = eng_opt ? NULL : rosie_spk_encoder_new(NULL);
+    RosieSpeakerEncoder *enc = eng_opt ? eng_opt->spk_enc : owned_enc;
+    RosieSpeakerVault vault;
+    rosie_spk_vault_init(&vault);
+    char *vpath = rosie_spk_vault_default_path();
+    if (vpath) (void)rosie_spk_vault_load(&vault, vpath);
+    free(vpath);
+
+    RosieSpkSession spk_sess;
+    rosie_spk_session_init(&spk_sess, rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc), "You");
 
     char *sys_p = rosie_llm_build_audio_dictation_prompt(cfg, "auto", "prose");
     atomic_bool never_cancel = ATOMIC_VAR_INIT(false);
+    char prev_tail[160] = "";
 
-    const size_t step = 1600; /* 100 ms blocks */
-    int64_t total_ms = (int64_t)((total * 1000) / ROSIE_MEETING_SR);
-    printf("Transcribing %.1f s locally via Gemma 4...\n", (double)total_ms / 1000.0);
+    const size_t step = 1600u; /* 100 ms blocks */
+    int64_t total_ms = (int64_t)((total * 1000u) / ROSIE_MEETING_SR);
+    if (!eng_opt) {
+        printf("Transcribing %.1f s locally (ASR=Gemma4, Speaker=%s, %zu enrolled profiles)...\n",
+               (double)total_ms / 1000.0, rosie_spk_encoder_backend_name(enc), vault.count);
+    }
 
-    for (size_t off = 0; off < total; off += step) {
+    for (size_t off = 0u; off < total; off += step) {
         size_t take = (total - off < step) ? (total - off) : step;
-        int64_t cur_ms = (int64_t)((off * 1000) / ROSIE_MEETING_SR);
+        int64_t cur_ms = (int64_t)((off * 1000u) / ROSIE_MEETING_SR);
         float *cpcm = NULL;
-        size_t clen = 0;
+        size_t clen = 0u;
         int64_t cms = 0;
         if (rosie_track_chunker_feed(&chunker, pcm + off, take, cur_ms, false, &cpcm, &clen, &cms)) {
-            int sid = cfg->meeting_diarize ? rosie_speaker_cluster_assign(&diarizer, cpcm, clen) : 0;
-            char spk[32];
-            if (sid > 0) snprintf(spk, sizeof(spk), "Speaker %d", sid);
-            else         rosie_strlcpy(spk, "Speaker", sizeof(spk));
+            char spk[64] = "Speaker";
+            float emb[ROSIE_SPK_MAX_DIM];
+            uint32_t edim = 0u;
+            float q = 0.5f;
+            bool ov = false;
+            bool got_e = cfg->meeting_diarize &&
+                         rosie_spk_encoder_extract(enc, cpcm, clen, emb, &edim, &q, &ov);
 
-            char *txt = infer_audio_chunk(cfg, sys_p, cpcm, clen, &never_cancel, 256);
+            char *txt = infer_audio_chunk(cfg, sys_p, prev_tail, cpcm, clen, &never_cancel, 256);
             if (txt && *txt) {
-                char tb[24];
-                rosie_meeting_fmt_time(cms, tb, sizeof(tb));
-                printf("  [%s] %s: %s\n", tb, spk, txt);
-                rosie_meeting_append_segment(vault_dir, &rec, cms,
-                                             (int64_t)((clen * 1000) / ROSIE_MEETING_SR), spk, txt);
+                int64_t dur_ms = (int64_t)((clen * 1000u) / ROSIE_MEETING_SR);
+                if (cfg->meeting_diarize) {
+                    rosie_spk_session_add_obs(&spk_sess, rec.segments.len,
+                                              got_e ? emb : NULL, got_e ? edim : 0u,
+                                              (float)dur_ms / 1000.0f, q, false, ov,
+                                              &vault, spk, sizeof(spk), NULL);
+                }
+                rosie_meeting_append_segment(vault_dir, &rec, cms, dur_ms, spk, txt);
+                size_t tl = strlen(txt);
+                rosie_strlcpy(prev_tail, (tl > 120u) ? (txt + tl - 120u) : txt, sizeof(prev_tail));
+                if (!eng_opt) {
+                    char tb[24];
+                    rosie_meeting_fmt_time(cms, tb, sizeof(tb));
+                    printf("  [%s] %s: %s\n", tb, spk, txt);
+                }
             }
             free(txt);
             free(cpcm);
@@ -1180,40 +1581,285 @@ int vox_meeting_transcribe_file(const VoxConfig *cfg, const char *file_path, con
     }
 
     float *tail = NULL;
-    size_t tlen = 0;
+    size_t tlen = 0u;
     int64_t tms = 0;
     if (rosie_track_chunker_flush(&chunker, &tail, &tlen, &tms)) {
-        int sid = cfg->meeting_diarize ? rosie_speaker_cluster_assign(&diarizer, tail, tlen) : 0;
-        char spk[32];
-        if (sid > 0) snprintf(spk, sizeof(spk), "Speaker %d", sid);
-        else         rosie_strlcpy(spk, "Speaker", sizeof(spk));
-        char *txt = infer_audio_chunk(cfg, sys_p, tail, tlen, &never_cancel, 256);
+        char spk[64] = "Speaker";
+        float emb[ROSIE_SPK_MAX_DIM];
+        uint32_t edim = 0u;
+        float q = 0.5f;
+        bool ov = false;
+        bool got_e = cfg->meeting_diarize &&
+                     rosie_spk_encoder_extract(enc, tail, tlen, emb, &edim, &q, &ov);
+        char *txt = infer_audio_chunk(cfg, sys_p, prev_tail, tail, tlen, &never_cancel, 256);
         if (txt && *txt) {
-            rosie_meeting_append_segment(vault_dir, &rec, tms,
-                                         (int64_t)((tlen * 1000) / ROSIE_MEETING_SR), spk, txt);
+            int64_t dur_ms = (int64_t)((tlen * 1000u) / ROSIE_MEETING_SR);
+            if (cfg->meeting_diarize) {
+                rosie_spk_session_add_obs(&spk_sess, rec.segments.len,
+                                          got_e ? emb : NULL, got_e ? edim : 0u,
+                                          (float)dur_ms / 1000.0f, q, false, ov,
+                                          &vault, spk, sizeof(spk), NULL);
+            }
+            rosie_meeting_append_segment(vault_dir, &rec, tms, dur_ms, spk, txt);
         }
         free(txt);
         free(tail);
     }
+
+    /* Retroactive global AHC re-clustering across the entire file! */
+    if (cfg->meeting_diarize && rosie_spk_session_recluster(&spk_sess, &vault) > 0u) {
+        for (size_t i = 0u; i < spk_sess.count; i++) {
+            const RosieSpkObs *o = &spk_sess.obs[i];
+            if (!o->is_you && o->seg_idx < rec.segments.len) {
+                (void)rosie_meeting_relabel_segment(vault_dir, &rec, o->seg_idx, o->label);
+            }
+        }
+    }
+
     rec.duration_ms = total_ms;
     free(sys_p);
     rosie_track_chunker_clear(&chunker);
+    rosie_spk_session_clear(&spk_sess);
+    rosie_spk_encoder_free(owned_enc);
     free(pcm);
 
-    if (rec.segments.len > 0 && !rosie_str_ieq(tpl, "raw")) {
-        printf("Synthesizing '%s' summary...\n", tpl);
-        vox_meeting_vault_resummarize(cfg, vault_dir, &rec, tpl);
+    if (rec.segments.len > 0u && !rosie_str_ieq(tpl, "raw")) {
+        char *sum_s = rosie_meeting_build_summary_system(cfg, tpl);
+        char *sum_u = rosie_meeting_build_summary_user(&rec);
+        char *raw   = infer_text_smart(eng_opt, cfg, sum_s, sum_u, 896);
+        free(sum_s);
+        free(sum_u);
+        if (raw) {
+            char *t = NULL, *s = NULL, *a = NULL;
+            rosie_meeting_parse_summary_output(raw, &t, &s, &a);
+            free(raw);
+            rosie_meeting_set_summary(vault_dir, &rec, tpl, t, s, a);
+            free(t); free(s); free(a);
+        } else {
+            rosie_meeting_export_markdown(vault_dir, &rec);
+        }
     } else {
         rosie_meeting_export_markdown(vault_dir, &rec);
     }
 
-    char *md_path = rosie_meeting_md_path(vault_dir, rec.id);
-    printf("\nSaved to Vault: %s\n", md_path ? md_path : rec.id);
-    printf("Open anytime with `rosie meeting pick` or `Ctrl+Alt+H` -> Tab (Meetings).\n");
-    free(md_path);
+    if (out_id_buf && out_id_cap > 0u && rec.id) rosie_strlcpy(out_id_buf, rec.id, out_id_cap);
+    if (!eng_opt) {
+        char *md_path = rosie_meeting_md_path(vault_dir, rec.id);
+        printf("\nSaved to Vault: %s\n", md_path ? md_path : rec.id);
+        free(md_path);
+    }
     rosie_meeting_record_clear(&rec);
     free(vault_dir);
     return 0;
+}
+
+int vox_meeting_transcribe_file(const VoxConfig *cfg, const char *file_path, const char *template_name) {
+    return transcribe_file_internal(NULL, cfg, file_path, template_name, NULL, 0u);
+}
+
+/* =========================================================================
+ * Warm Daemon RPC (CLI `transcribe` & Vault `Ask`/`Resummarize` reuse warm GPU!)
+ * ========================================================================= */
+
+static char *meeting_rpc_out_path(void) {
+    char *rt = rosie_user_runtime_dir();
+    if (!rt) return rosie_strdup("/tmp/rosie_meeting_rpc_out.txt");
+    char *p = rosie_fs_join3(rt, "rosie", "meeting_rpc_out.txt");
+    free(rt);
+    return p;
+}
+
+static bool meeting_daemon_is_alive(void) {
+    char *spath = vox_meeting_status_path();
+    bool exists = spath && rosie_fs_exists(spath);
+    free(spath);
+    return exists;
+}
+
+static char *send_meeting_rpc_and_wait(const char *payload, int max_secs) {
+    if (!payload || !*payload || !meeting_daemon_is_alive()) return NULL;
+    char *outp = meeting_rpc_out_path();
+    if (!outp) return NULL;
+    (void)rosie_fs_unlink(outp);
+
+    VoxPaths p = {0};
+    vox_paths_init(&p);
+    bool sent = vox_write_atomic(p.meeting_cmd, payload);
+    vox_paths_clear(&p);
+    if (!sent) { free(outp); return NULL; }
+
+    for (int i = 0; i < max_secs * 10; i++) {
+        if (rosie_fs_exists(outp)) {
+            char *res = rosie_fs_read_file(outp, NULL);
+            (void)rosie_fs_unlink(outp);
+            free(outp);
+            return res;
+        }
+        rosie_sleep_ms(100);
+    }
+    free(outp);
+    return NULL;
+}
+
+bool vox_meeting_rpc_transcribe_via_daemon(const char *file_path, const char *tpl_opt,
+                                           char *out_buf, size_t out_cap) {
+    if (!file_path || !*file_path) return false;
+    char *cmd = rosie_asprintf("rpc-transcribe %s|%s", (tpl_opt && *tpl_opt) ? tpl_opt : "", file_path);
+    if (!cmd) return false;
+    char *res = send_meeting_rpc_and_wait(cmd, 180);
+    free(cmd);
+    if (!res) return false;
+    bool ok = strncmp(res, "OK ", 3) == 0;
+    if (ok && out_buf && out_cap > 0u) {
+        rosie_strlcpy(out_buf, res + 3, out_cap);
+        rosie_str_trim_inplace(out_buf);
+    }
+    free(res);
+    return ok;
+}
+
+char *vox_meeting_rpc_vault_ask_via_daemon(const char *meeting_id, const char *question) {
+    if (!meeting_id || !*meeting_id || !question || !*question) return NULL;
+    char *cmd = rosie_asprintf("rpc-vault-ask %s|%s", meeting_id, question);
+    if (!cmd) return NULL;
+    char *res = send_meeting_rpc_and_wait(cmd, 60);
+    free(cmd);
+    if (!res) return NULL;
+    if (strncmp(res, "OK ", 3) == 0) {
+        char *ans = rosie_strdup(res + 3);
+        free(res);
+        return ans;
+    }
+    free(res);
+    return NULL;
+}
+
+bool vox_meeting_rpc_vault_resummarize_via_daemon(const char *meeting_id, const char *tpl) {
+    if (!meeting_id || !*meeting_id) return false;
+    char *cmd = rosie_asprintf("rpc-vault-resum %s|%s", meeting_id, (tpl && *tpl) ? tpl : "general");
+    if (!cmd) return false;
+    char *res = send_meeting_rpc_and_wait(cmd, 90);
+    free(cmd);
+    if (!res) return false;
+    bool ok = strncmp(res, "OK", 2) == 0;
+    free(res);
+    return ok;
+}
+
+typedef struct {
+    VoxMeetingEngine *eng;
+    char             *cmd;
+    char             *arg;
+} RpcJob;
+
+static gpointer rpc_worker_thread(gpointer data) {
+    RpcJob *rj = (RpcJob *)data;
+    VoxMeetingEngine *eng = rj->eng;
+    WorkerCfgSnap snap;
+    g_mutex_lock(&eng->lock);
+    worker_cfg_snap_init(&snap, eng);
+    g_mutex_unlock(&eng->lock);
+
+    char *outp = meeting_rpc_out_path();
+    char *reply = NULL;
+
+    if (rosie_str_ieq(rj->cmd, "rpc-transcribe") && rj->arg) {
+        const char *bar = strchr(rj->arg, '|');
+        char tpl[64] = "";
+        const char *fpath = rj->arg;
+        if (bar) {
+            size_t tl = (size_t)(bar - rj->arg);
+            if (tl >= sizeof(tpl)) tl = sizeof(tpl) - 1u;
+            memcpy(tpl, rj->arg, tl);
+            tpl[tl] = '\0';
+            fpath = bar + 1;
+        }
+        char new_id[64] = "";
+        int rc = transcribe_file_internal(eng, &snap.cfg, fpath, tpl[0] ? tpl : NULL, new_id, sizeof(new_id));
+        if (rc == 0 && new_id[0]) {
+            char *mdp = rosie_meeting_md_path(snap.vault_dir, new_id);
+            reply = rosie_asprintf("OK %s", mdp ? mdp : new_id);
+            free(mdp);
+        } else {
+            reply = rosie_strdup("ERR transcribe failed");
+        }
+    } else if (rosie_str_ieq(rj->cmd, "rpc-vault-ask") && rj->arg) {
+        const char *bar = strchr(rj->arg, '|');
+        if (bar) {
+            char mid[64] = "";
+            size_t ml = (size_t)(bar - rj->arg);
+            if (ml >= sizeof(mid)) ml = sizeof(mid) - 1u;
+            memcpy(mid, rj->arg, ml);
+            mid[ml] = '\0';
+            const char *q = bar + 1;
+            RosieMeetingRecord rec;
+            rosie_meeting_record_init(&rec);
+            if (rosie_meeting_load(snap.vault_dir, mid, &rec)) {
+                char *sp = rosie_meeting_build_qa_system();
+                char *up = rosie_meeting_build_qa_user(&rec, q, 0);
+                char *ans = infer_text_smart(eng, &snap.cfg, sp, up, 384);
+                free(sp); free(up);
+                reply = ans ? rosie_asprintf("OK %s", ans) : rosie_strdup("ERR empty answer");
+                free(ans);
+            } else {
+                reply = rosie_strdup("ERR meeting not found");
+            }
+            rosie_meeting_record_clear(&rec);
+        }
+    } else if (rosie_str_ieq(rj->cmd, "rpc-vault-resum") && rj->arg) {
+        const char *bar = strchr(rj->arg, '|');
+        if (bar) {
+            char mid[64] = "";
+            size_t ml = (size_t)(bar - rj->arg);
+            if (ml >= sizeof(mid)) ml = sizeof(mid) - 1u;
+            memcpy(mid, rj->arg, ml);
+            mid[ml] = '\0';
+            const char *tpl = bar[1] ? (bar + 1) : "general";
+            RosieMeetingRecord rec;
+            rosie_meeting_record_init(&rec);
+            if (rosie_meeting_load(snap.vault_dir, mid, &rec)) {
+                char *sp = rosie_meeting_build_summary_system(&snap.cfg, tpl);
+                char *up = rosie_meeting_build_summary_user(&rec);
+                char *raw = infer_text_smart(eng, &snap.cfg, sp, up, 896);
+                free(sp); free(up);
+                if (raw) {
+                    char *t = NULL, *s = NULL, *a = NULL;
+                    rosie_meeting_parse_summary_output(raw, &t, &s, &a);
+                    free(raw);
+                    bool ok = rosie_meeting_set_summary(snap.vault_dir, &rec, tpl, t, s, a);
+                    free(t); free(s); free(a);
+                    reply = rosie_strdup(ok ? "OK" : "ERR save failed");
+                } else {
+                    reply = rosie_strdup("ERR llm failed");
+                }
+            } else {
+                reply = rosie_strdup("ERR meeting not found");
+            }
+            rosie_meeting_record_clear(&rec);
+        }
+    }
+
+    if (outp) {
+        const char *out_txt = reply ? reply : "ERR invalid rpc";
+        (void)rosie_fs_write_atomic(outp, out_txt, strlen(out_txt));
+        free(outp);
+    }
+    free(reply);
+    worker_cfg_snap_clear(&snap);
+    free(rj->cmd);
+    free(rj->arg);
+    free(rj);
+    return NULL;
+}
+
+void vox_meeting_handle_rpc(VoxMeetingEngine *eng, const char *rpc_cmd, const char *arg) {
+    if (!eng || !rpc_cmd || !*rpc_cmd) return;
+    RpcJob *rj = (RpcJob *)calloc(1u, sizeof(RpcJob));
+    if (!rj) return;
+    rj->eng = eng;
+    rj->cmd = rosie_strdup(rpc_cmd);
+    rj->arg = arg ? rosie_strdup(arg) : NULL;
+    g_thread_unref(g_thread_new("rosie-mtg-rpc", rpc_worker_thread, rj));
 }
 
 typedef struct {
@@ -1228,53 +1874,44 @@ static gpointer async_file_transcribe_thread(gpointer data) {
     AsyncFileJob *fj = (AsyncFileJob *)data;
     VoxMeetingEngine *eng = fj->eng;
 
+    WorkerCfgSnap snap;
     g_mutex_lock(&eng->lock);
-    VoxConfig cfg_local = {0};
-    char *cpath = rosie_config_default_path();
-    rosie_config_load(&cfg_local, cpath, NULL, NULL);
-    free(cpath);
-    cfg_local.meeting_diarize = eng->cfg.meeting_diarize;
+    worker_cfg_snap_init(&snap, eng);
     eng->summarizing = true;
     set_flash_locked(eng, "Transcribing file…", 600000);
     g_mutex_unlock(&eng->lock);
 
     const char *tpl = (fj->template_name && *fj->template_name) ? fj->template_name
-                      : (cfg_local.meeting_template ? cfg_local.meeting_template : "lecture");
+                      : (snap.cfg.meeting_template ? snap.cfg.meeting_template : "lecture");
+    char new_id[64] = "";
+    int rc = transcribe_file_internal(eng, &snap.cfg, fj->file_path, tpl, new_id, sizeof(new_id));
 
-    int rc = vox_meeting_transcribe_file(&cfg_local, fj->file_path, tpl);
-
-    /* Find the newly created record (newest in vault) to report title/path cleanly */
-    char *vdir = rosie_meeting_vault_dir(&cfg_local);
-    RosieVec recs;
-    rosie_meeting_vault_list(vdir, &recs);
     FinishDispatch *disp = NULL;
-    if (rc == 0 && fj->done_cb && recs.len > 0) {
-        const RosieMeetingRecord *newest = (const RosieMeetingRecord *)recs.items[0];
-        disp = (FinishDispatch *)calloc(1, sizeof(FinishDispatch));
+    if (rc == 0 && fj->done_cb && new_id[0]) {
+        RosieMeetingRecord rec;
+        rosie_meeting_record_init(&rec);
+        (void)rosie_meeting_load(snap.vault_dir, new_id, &rec);
+        disp = (FinishDispatch *)calloc(1u, sizeof(FinishDispatch));
         if (disp) {
             disp->cb       = fj->done_cb;
             disp->userdata = fj->done_userdata;
-            disp->id       = rosie_strdup(newest->id ? newest->id : "");
-            disp->title    = rosie_strdup(newest->title ? newest->title : "Transcribed File");
-            disp->md_path  = rosie_meeting_md_path(vdir, newest->id);
+            disp->id       = rosie_strdup(new_id);
+            disp->title    = rosie_strdup(rec.title ? rec.title : "Transcribed File");
+            disp->md_path  = rosie_meeting_md_path(snap.vault_dir, new_id);
         }
+        rosie_meeting_record_clear(&rec);
     }
-    rosie_vec_clear(&recs);
-    free(vdir);
 
     g_mutex_lock(&eng->lock);
     eng->summarizing = false;
-    if (rc == 0) {
-        set_flash_locked(eng, "File saved to Vault", 3500);
-    } else {
-        set_flash_locked(eng, "File decode failed", 3200);
-    }
+    set_flash_locked(eng, rc == 0 ? "File saved to Vault" : "File decode failed", 3400);
+    write_status_json_locked(eng);
     g_mutex_unlock(&eng->lock);
 
-    play_sfx(&cfg_local, rc == 0 ? ROSIE_SFX_SENT : ROSIE_SFX_CANCEL);
+    play_sfx(&snap.cfg, rc == 0 ? ROSIE_SFX_SENT : ROSIE_SFX_CANCEL);
     if (disp) g_idle_add_full(G_PRIORITY_DEFAULT, finish_dispatch_main, disp, NULL);
 
-    rosie_config_clear(&cfg_local);
+    worker_cfg_snap_clear(&snap);
     free(fj->file_path);
     free(fj->template_name);
     free(fj);
@@ -1289,7 +1926,7 @@ void vox_meeting_transcribe_file_async(
     void             *userdata
 ) {
     if (!eng || !file_path || !*file_path) return;
-    AsyncFileJob *fj = (AsyncFileJob *)calloc(1, sizeof(AsyncFileJob));
+    AsyncFileJob *fj = (AsyncFileJob *)calloc(1u, sizeof(AsyncFileJob));
     if (!fj) return;
     fj->eng           = eng;
     fj->file_path     = rosie_strdup(file_path);

@@ -59,6 +59,7 @@
 #include "core/rosie_workflow_state.h"
 #include "core/rosie_platform_parse.h"
 #include "core/rosie_sound.h"
+#include "core/rosie_speaker.h"
 #include "core/rosie_synth.h"
 #include "core/rosie_tls.h"
 #include "core/rosie_voice_cmd.h"
@@ -2037,7 +2038,7 @@ static bool test_core_milestone12(void) {
     ASSERT_TRUE(!rosie_mhub_ui_wants_keyboard(&mui));
     ASSERT_TRUE(rosie_mhub_ui_toggle(&mui, true, ROSIE_MEETING_DUAL));
     ASSERT_EQ_INT(mui.mode, ROSIE_MHUB_ACTIONS);
-    ASSERT_EQ_INT(rosie_mhub_ui_confirm(&mui, 5, "engineering"), ROSIE_MACT_OPEN_FINISH);
+    ASSERT_EQ_INT(rosie_mhub_ui_confirm(&mui, 6, "engineering"), ROSIE_MACT_OPEN_FINISH);
     ASSERT_EQ_INT(mui.mode, ROSIE_MHUB_FINISH_TPL);
     ASSERT_EQ_INT(rosie_mhub_ui_escape(&mui), ROSIE_MACT_DISMISS);
     ASSERT_TRUE(!rosie_mhub_ui_wants_keyboard(&mui));
@@ -2046,8 +2047,13 @@ static bool test_core_milestone12(void) {
     rosie_vault_ui_init(&vui);
     vui.mode = ROSIE_VUI_INSPECT;
     ASSERT_EQ_INT(rosie_vault_ui_dock_count(&vui), ROSIE_VACT_COUNT);
+    ASSERT_STR_EQ(rosie_vault_ui_dock_label(&vui, ROSIE_VACT_TOGGLE_TRANSCRIPT), "Notes");
+    rosie_vault_ui_cycle_tab(&vui);
     ASSERT_STR_EQ(rosie_vault_ui_dock_label(&vui, ROSIE_VACT_TOGGLE_TRANSCRIPT), "Transcript");
-    vui.show_transcript = true;
+    rosie_vault_ui_cycle_tab(&vui);
+    ASSERT_TRUE(vui.show_transcript);
+    ASSERT_STR_EQ(rosie_vault_ui_dock_label(&vui, ROSIE_VACT_TOGGLE_TRANSCRIPT), "Tasks");
+    rosie_vault_ui_cycle_tab(&vui);
     ASSERT_STR_EQ(rosie_vault_ui_dock_label(&vui, ROSIE_VACT_TOGGLE_TRANSCRIPT), "Summary");
 
     free(rt);
@@ -11268,6 +11274,441 @@ static bool test_core_m59_unified_intent_and_portable_studio_e2e(void) {
     return true;
 }
 
+/* ---------- Milestone 60: First-Class Portable Meetings, Neural Speaker ID, AHC & Vault RAG ---------- */
+static void m60_synth_voice(float *pcm, size_t n, float f0_hz, float form1_hz, float form2_hz, float amp) {
+    const float sr = 16000.0f;
+    for (size_t i = 0u; i < n; i++) {
+        float t = (float)i / sr;
+        /* Harmonic glottal pulse modulated by distinct formant envelope */
+        float env = 0.55f + 0.45f * sinf(2.0f * 3.14159265f * 3.2f * t);
+        float s = 0.50f * sinf(2.0f * 3.14159265f * f0_hz * t)
+                + 0.35f * sinf(2.0f * 3.14159265f * form1_hz * t)
+                + 0.25f * sinf(2.0f * 3.14159265f * form2_hz * t)
+                + 0.15f * sinf(2.0f * 3.14159265f * (form2_hz + f0_hz) * t);
+        pcm[i] = amp * env * s;
+    }
+}
+
+static bool test_core_m60_meetings_and_speaker_id(void) {
+    /* 1. Pure-C17 80-bin Kaldi log-Mel filterbank + CMVN */
+    float pcm_a[32000], pcm_a2[32000], pcm_b[32000];
+    m60_synth_voice(pcm_a,  32000u, 115.0f, 480.0f, 1150.0f, 0.35f);
+    m60_synth_voice(pcm_a2, 32000u, 118.0f, 495.0f, 1180.0f, 0.28f);
+    m60_synth_voice(pcm_b,  32000u, 245.0f, 820.0f, 2450.0f, 0.35f);
+
+    float *fb = NULL;
+    size_t n_frames = 0u;
+    ASSERT_TRUE(rosie_spk_compute_fbank80(pcm_a, 32000u, &fb, &n_frames));
+    ASSERT_TRUE(fb != NULL && n_frames >= 190u);
+    /* Verify CMVN zero-mean property on bin 10 */
+    double mean10 = 0.0;
+    for (size_t f = 0u; f < n_frames; f++) mean10 += fb[f * 80u + 10u];
+    mean10 /= (double)n_frames;
+    ASSERT_TRUE(fabs(mean10) < 1e-3);
+    free(fb);
+
+    /* 2. Speaker encoder extraction (always works even with NULL -> pure-C17 dsp32 fallback) */
+    float emb_a[ROSIE_SPK_MAX_DIM], emb_a2[ROSIE_SPK_MAX_DIM], emb_b[ROSIE_SPK_MAX_DIM];
+    uint32_t dim_a = 0, dim_a2 = 0, dim_b = 0;
+    float q_a = 0, q_b = 0;
+    bool ov_a = false, ov_b = false;
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, pcm_a,  32000u, emb_a,  &dim_a,  &q_a, &ov_a));
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, pcm_a2, 32000u, emb_a2, &dim_a2, NULL, NULL));
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, pcm_b,  32000u, emb_b,  &dim_b,  &q_b, &ov_b));
+    ASSERT_EQ_INT((int)dim_a, ROSIE_SPK_DSP_DIM);
+    ASSERT_EQ_INT((int)dim_b, ROSIE_SPK_DSP_DIM);
+    float sim_same = rosie_spk_cosine(emb_a, emb_a2, dim_a);
+    float sim_diff = rosie_spk_cosine(emb_a, emb_b,  dim_a);
+    ASSERT_TRUE(sim_same > 0.90f);
+    ASSERT_TRUE(sim_same > sim_diff + 0.15f);
+
+    /* 3. Persistent Multi-Prototype Voiceprint Vault + Margin-Gated Tiers + Backend Isolation */
+    char tmp_dir[256], vp_path[320];
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/rosie_test_m60", base_tmp);
+    rosie_fs_mkdir_p(tmp_dir);
+    snprintf(vp_path, sizeof(vp_path), "%s/speakers.json", tmp_dir);
+    rosie_fs_unlink(vp_path);
+
+    RosieSpeakerVault vault;
+    rosie_spk_vault_init(&vault);
+    ASSERT_TRUE(rosie_spk_vault_enroll(&vault, "Alex", "dsp32", emb_a, dim_a));
+    ASSERT_TRUE(rosie_spk_vault_enroll(&vault, "Maya", "dsp32", emb_b, dim_b));
+    ASSERT_EQ_INT((int)vault.count, 2);
+    ASSERT_TRUE(rosie_spk_vault_save(&vault, vp_path));
+
+    RosieSpeakerVault loaded;
+    rosie_spk_vault_init(&loaded);
+    ASSERT_TRUE(rosie_spk_vault_load(&loaded, vp_path));
+    ASSERT_EQ_INT((int)loaded.count, 2);
+
+    char hit_name[64] = "";
+    float hit_sim = 0.0f;
+    RosieSpkMatchTier tier = rosie_spk_vault_match(&loaded, "dsp32", emb_a2, dim_a2, hit_name, sizeof(hit_name), &hit_sim);
+    ASSERT_TRUE(tier == ROSIE_SPK_MATCH_HIGH || tier == ROSIE_SPK_MATCH_MEDIUM);
+    ASSERT_STR_EQ(hit_name, "Alex");
+    /* Cross-backend query MUST NOT collide! */
+    ASSERT_EQ_INT((int)rosie_spk_vault_match(&loaded, "onnx", emb_a2, dim_a2, hit_name, sizeof(hit_name), NULL),
+                  (int)ROSIE_SPK_MATCH_NONE);
+    ASSERT_TRUE(rosie_spk_vault_rename(&loaded, "Maya", "Maya Lin"));
+    ASSERT_TRUE(rosie_spk_vault_delete(&loaded, "Maya Lin"));
+    ASSERT_EQ_INT((int)loaded.count, 1);
+
+    /* 4. Two-Phase Session: Online + Retroactive AHC Clustering + You Cannot-Link + Rename & Enroll */
+    RosieSpkSession sess;
+    rosie_spk_session_init(&sess, "dsp32", dim_a, "You");
+    char lbl[64] = "";
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 0u, emb_a,  dim_a,  2.0f, 0.9f, true,  false, NULL, lbl, sizeof(lbl), NULL));
+    ASSERT_STR_EQ(lbl, "You");
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 1u, emb_a,  dim_a,  2.0f, 0.9f, false, false, NULL, lbl, sizeof(lbl), NULL));
+    ASSERT_STR_EQ(lbl, "Speaker 1");
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 2u, emb_b,  dim_b,  2.0f, 0.9f, false, false, NULL, lbl, sizeof(lbl), NULL));
+    ASSERT_STR_EQ(lbl, "Speaker 2");
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 3u, emb_a2, dim_a2, 2.0f, 0.9f, false, false, NULL, lbl, sizeof(lbl), NULL));
+    ASSERT_STR_EQ(lbl, "Speaker 1");
+    /* Run retroactive AHC with vault containing Alex (emb_a): Speaker 1 segments -> "Alex", You stays "You"! */
+    (void)rosie_spk_session_recluster(&sess, &loaded);
+    ASSERT_STR_EQ(sess.obs[0].label, "You");
+    ASSERT_TRUE(strncmp(sess.obs[1].label, "Alex", 4) == 0);
+    ASSERT_STR_EQ(sess.obs[1].label, sess.obs[3].label);
+    ASSERT_TRUE(strcmp(sess.obs[2].label, sess.obs[1].label) != 0);
+
+    /* Rename Speaker 2 -> "Sam" & verify enrollment into vault */
+    size_t ren = rosie_spk_session_rename_and_enroll(&sess, sess.obs[2].label, "Sam", &loaded, vp_path);
+    ASSERT_EQ_INT((int)ren, 1);
+    ASSERT_STR_EQ(sess.obs[2].label, "Sam");
+    ASSERT_EQ_INT((int)loaded.count, 2);
+    rosie_spk_session_clear(&sess);
+
+    /* 5. Dual-Track Soft-Clipping Mixer & Chunker Overlap Retention */
+    RosieDualTrackMixer mixer;
+    rosie_dual_mixer_init(&mixer);
+    float mic_in[320], sys_in[320], mixed[320];
+    for (int i = 0; i < 320; i++) { mic_in[i] = 0.7f; sys_in[i] = 0.7f; }
+    rosie_dual_mixer_push_mic(&mixer, mic_in, 320u);
+    rosie_dual_mixer_mix_sys(&mixer, sys_in, 320u, mixed);
+    ASSERT_TRUE(mixed[100] > 0.85f && mixed[100] <= 1.0f); /* soft-clipped, zero distortion overflow */
+
+    RosieTrackChunker chk;
+    rosie_track_chunker_init(&chk);
+    chk.min_chunk_ms = 600;
+    chk.max_chunk_ms = 1500;
+    chk.overlap_ms   = 300; /* 1.5s hard slice, 300ms overlap */
+    float *chunk_pcm = NULL;
+    size_t chunk_n = 0u;
+    int64_t chunk_ms = 0;
+    bool fired = false;
+    for (int step = 0; step < 60 && !fired; step++) {
+        fired = rosie_track_chunker_feed(&chk, pcm_a + (step % 10) * 1600, 800u,
+                                         (int64_t)step * 50, false, &chunk_pcm, &chunk_n, &chunk_ms);
+    }
+    ASSERT_TRUE(fired && chunk_pcm != NULL && chunk_n >= 24000u);
+    /* Verify overlap pre-roll retained cleanly for next chunk! */
+    ASSERT_TRUE(chk.len > 0u && chk.in_speech);
+    free(chunk_pcm);
+    rosie_track_chunker_clear(&chk);
+
+    /* 6. Storage: Persisted Q&A, Speaker Rename, None-Action Filtering, Live Miss Cutoff & Vault RAG */
+    char vdir[320];
+    snprintf(vdir, sizeof(vdir), "%s/vault", tmp_dir);
+    rosie_fs_mkdir_p(vdir);
+    RosieMeetingRecord rec;
+    ASSERT_TRUE(rosie_meeting_create(vdir, ROSIE_MEETING_DUAL, "general", false, &rec));
+    ASSERT_TRUE(rosie_meeting_append_segment(vdir, &rec, 5000,   4000, "Speaker 1", "We decided to ship Quantum Engine on Friday."));
+    ASSERT_TRUE(rosie_meeting_append_segment(vdir, &rec, 185000, 4000, "Speaker 2", "Great, I will handle the Vulkan shader audit."));
+    ASSERT_TRUE(rosie_meeting_append_qa(vdir, &rec, 190000, "What did I miss?", "Vulkan shader audit was assigned."));
+
+    /* Verify live_now_ms cutoff slices ONLY the last 120s (excludes the 5s segment!) */
+    char *miss_prompt = rosie_meeting_build_qa_user_at(&rec, "What did I miss?", 120000, 190000);
+    ASSERT_TRUE(miss_prompt != NULL);
+    ASSERT_TRUE(strstr(miss_prompt, "Vulkan shader audit") != NULL);
+    ASSERT_TRUE(strstr(miss_prompt, "Quantum Engine") == NULL);
+    free(miss_prompt);
+
+    /* Verify None: None action item filtering */
+    char *t_out = NULL, *s_out = NULL, *a_out = NULL;
+    rosie_meeting_parse_summary_output(
+        "TITLE: Quantum Launch Sync\n"
+        "SUMMARY:\n- Shipping Quantum Engine on Friday.\n"
+        "ACTION ITEMS:\n- [ ] None: None\n- [ ] N/A\n",
+        &t_out, &s_out, &a_out
+    );
+    ASSERT_STR_EQ(t_out, "Quantum Launch Sync");
+    ASSERT_TRUE(a_out == NULL || a_out[0] == '\0');
+    ASSERT_TRUE(rosie_meeting_set_summary(vdir, &rec, "general", t_out, s_out, a_out));
+    free(t_out); free(s_out); free(a_out);
+
+    /* Verify retroactive speaker rename persists across reload */
+    ASSERT_EQ_INT((int)rosie_meeting_rename_speaker(vdir, &rec, "Speaker 2", "Alex"), 1);
+    RosieMeetingRecord rec2;
+    rosie_meeting_record_init(&rec2);
+    ASSERT_TRUE(rosie_meeting_load(vdir, rec.id, &rec2));
+    ASSERT_EQ_INT((int)rec2.qas.len, 1);
+    ASSERT_STR_EQ(((RosieMeetingSegment *)rec2.segments.items[1])->speaker, "Alex");
+
+    /* Verify Cross-Meeting Vault RAG hits Quantum Engine AND stays silent on unrelated chat */
+    char rag[1024] = "";
+    ASSERT_TRUE(rosie_meeting_build_vault_rag_context(vdir, "What did Alex say about Quantum Engine?", rag, sizeof(rag)) > 0u);
+    ASSERT_TRUE(strstr(rag, "Quantum Launch Sync") != NULL);
+    ASSERT_TRUE(strstr(rag, "Alex") != NULL);
+    ASSERT_EQ_INT((int)rosie_meeting_build_vault_rag_context(vdir, "hi there", rag, sizeof(rag)), 0);
+
+    /* 7. Updated Meeting Hub (2-step Discard, Missed?, Passive Nudge) & Vault (2-step Delete) */
+    RosieMeetingHubUi mhub;
+    rosie_mhub_ui_init(&mhub);
+    mhub.mode = ROSIE_MHUB_CALL_NUDGE;
+    ASSERT_TRUE(!rosie_mhub_ui_wants_keyboard(&mhub)); /* passive nudge never steals keyboard! */
+    ASSERT_TRUE(rosie_mhub_ui_toggle(&mhub, true, ROSIE_MEETING_DUAL));
+    ASSERT_EQ_INT(rosie_mhub_ui_item_count(&mhub), 8);
+    ASSERT_EQ_INT(rosie_mhub_ui_confirm(&mhub, 3, "general"), ROSIE_MACT_MISS);
+    ASSERT_TRUE(rosie_mhub_ui_toggle(&mhub, true, ROSIE_MEETING_DUAL));
+    ASSERT_STR_EQ(rosie_mhub_ui_item_label(&mhub, 7, false), "Discard");
+    ASSERT_EQ_INT(rosie_mhub_ui_confirm(&mhub, 7, "general"), ROSIE_MACT_NONE); /* 1st click arms */
+    ASSERT_STR_EQ(rosie_mhub_ui_item_label(&mhub, 7, false), "Discard?");
+    ASSERT_EQ_INT(rosie_mhub_ui_confirm(&mhub, 7, "general"), ROSIE_MACT_CANCEL_MEETING); /* 2nd click confirms */
+
+    RosieVaultUi vui2;
+    rosie_vault_ui_init(&vui2);
+    vui2.mode = ROSIE_VUI_INSPECT;
+    vui2.action_idx = ROSIE_VACT_DELETE;
+    ASSERT_STR_EQ(rosie_vault_ui_dock_label(&vui2, ROSIE_VACT_DELETE), "Delete");
+    vui2.delete_armed = true;
+    ASSERT_STR_EQ(rosie_vault_ui_dock_label(&vui2, ROSIE_VACT_DELETE), "Confirm?");
+    rosie_vault_ui_dock_step(&vui2, -1);
+    ASSERT_TRUE(!vui2.delete_armed); /* stepping away auto-disarms */
+
+    ASSERT_TRUE(rosie_meeting_delete(vdir, rec.id));
+    rosie_meeting_record_clear(&rec);
+    rosie_meeting_record_clear(&rec2);
+    rosie_fs_unlink(vp_path);
+    return true;
+}
+
+static void m60b_apply_telephony_degrade(const float *in, float *out, size_t n, uint32_t seed) {
+    /* 300 Hz HPF + 3400 Hz LPF + -10 dB gain + 8-bit quantization + light hiss */
+    float hp_prev_in = 0.0f, hp_prev_out = 0.0f;
+    float lp_prev = 0.0f;
+    const float hp_a = 0.89f;   /* ~300 Hz @ 16 kHz */
+    const float lp_a = 0.57f;   /* ~3400 Hz @ 16 kHz */
+    uint32_t rng = seed ? seed : 0x12345678u;
+    for (size_t i = 0u; i < n; i++) {
+        float x = in[i];
+        float hp = hp_a * (hp_prev_out + x - hp_prev_in);
+        hp_prev_in = x;
+        hp_prev_out = hp;
+        float lp = lp_prev + lp_a * (hp - lp_prev);
+        lp_prev = lp;
+        /* Attenuate -10 dB, add hiss, quantize to ~7-bit VoIP step */
+        rng = rng * 1664525u + 1013904223u;
+        float noise = (((float)(rng >> 16) / 32768.0f) - 1.0f) * 0.004f;
+        float y = lp * 0.32f + noise;
+        y = floorf(y * 96.0f + 0.5f) / 96.0f;
+        out[i] = y;
+    }
+}
+
+static bool test_core_m60b_hard_adversarial_meeting_and_speaker(void) {
+    const size_t N2S = 32000u; /* 2.0 s @ 16 kHz */
+    float *v1 = (float *)calloc(N2S, sizeof(float));
+    float *v2 = (float *)calloc(N2S, sizeof(float));
+    float *v3 = (float *)calloc(N2S, sizeof(float));
+    float *v4 = (float *)calloc(N2S, sizeof(float));
+    float *v1_low = (float *)calloc(N2S, sizeof(float));
+    float *v2_low = (float *)calloc(N2S, sizeof(float));
+    float *ov = (float *)calloc(N2S, sizeof(float));
+    ASSERT_TRUE(v1 && v2 && v3 && v4 && v1_low && v2_low && ov);
+
+    /* 4 distinct speakers across male/female formant & pitch space */
+    m60_synth_voice(v1, N2S, 108.0f, 430.0f, 1080.0f, 0.35f); /* Low male */
+    m60_synth_voice(v2, N2S, 248.0f, 840.0f, 2550.0f, 0.35f); /* High female */
+    m60_synth_voice(v3, N2S, 148.0f, 610.0f, 1780.0f, 0.35f); /* Baritone / mid */
+    m60_synth_voice(v4, N2S, 198.0f, 520.0f, 2100.0f, 0.35f); /* Alto female */
+
+    /* 1. Low-bitrate telephony degradation (300-3400 Hz bandpass + -10 dB + 7-bit quant + hiss) */
+    m60b_apply_telephony_degrade(v1, v1_low, N2S, 111u);
+    m60b_apply_telephony_degrade(v2, v2_low, N2S, 222u);
+
+    float e1[ROSIE_SPK_MAX_DIM], e2[ROSIE_SPK_MAX_DIM], e3[ROSIE_SPK_MAX_DIM], e4[ROSIE_SPK_MAX_DIM];
+    float e1_low[ROSIE_SPK_MAX_DIM], e2_low[ROSIE_SPK_MAX_DIM], e_ov[ROSIE_SPK_MAX_DIM];
+    uint32_t d1 = 0, d2 = 0, d3 = 0, d4 = 0, d1l = 0, d2l = 0, dov = 0;
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, v1,     N2S, e1,     &d1,  NULL, NULL));
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, v2,     N2S, e2,     &d2,  NULL, NULL));
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, v3,     N2S, e3,     &d3,  NULL, NULL));
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, v4,     N2S, e4,     &d4,  NULL, NULL));
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, v1_low, N2S, e1_low, &d1l, NULL, NULL));
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, v2_low, N2S, e2_low, &d2l, NULL, NULL));
+
+    /* Same voice under telephony degradation must still beat cross-voice similarity cleanly! */
+    float s11_low = rosie_spk_cosine(e1, e1_low, d1);
+    float s12_low = rosie_spk_cosine(e1, e2_low, d1);
+    float s22_low = rosie_spk_cosine(e2, e2_low, d2);
+    float s21_low = rosie_spk_cosine(e2, e1_low, d2);
+    ASSERT_TRUE(s11_low > s12_low + 0.15f);
+    ASSERT_TRUE(s22_low > s21_low + 0.15f);
+
+    /* Multi-prototype vault: enroll clean + telephony prototype -> matches degraded speech cleanly */
+    RosieSpeakerVault mv;
+    rosie_spk_vault_init(&mv);
+    ASSERT_TRUE(rosie_spk_vault_enroll(&mv, "Alex", "dsp32", e1, d1));
+    ASSERT_TRUE(rosie_spk_vault_enroll(&mv, "Alex", "dsp32", e1_low, d1l));
+    ASSERT_TRUE(rosie_spk_vault_enroll(&mv, "Maya", "dsp32", e2, d2));
+    ASSERT_TRUE(rosie_spk_vault_enroll(&mv, "Maya", "dsp32", e2_low, d2l));
+    char mname[64] = "";
+    ASSERT_TRUE(rosie_spk_vault_match(&mv, "dsp32", e1_low, d1l, mname, sizeof(mname), NULL) >= ROSIE_SPK_MATCH_MEDIUM);
+    ASSERT_STR_EQ(mname, "Alex");
+    ASSERT_TRUE(rosie_spk_vault_match(&mv, "dsp32", e2_low, d2l, mname, sizeof(mname), NULL) >= ROSIE_SPK_MATCH_MEDIUM);
+    ASSERT_STR_EQ(mname, "Maya");
+
+    /* 2. Overlapping simultaneous crosstalk + 4-speaker retroactive AHC + 1-to-1 vault matching */
+    for (size_t i = 0u; i < N2S; i++) ov[i] = 0.5f * v1[i] + 0.5f * v2[i];
+    ASSERT_TRUE(rosie_spk_encoder_extract(NULL, ov, N2S, e_ov, &dov, NULL, NULL));
+
+    RosieSpkSession sess;
+    rosie_spk_session_init(&sess, "dsp32", d1, "You");
+    char lb[64] = "";
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 0u, e1,     d1,  2.5f, 0.9f, true,  false, &mv, lb, sizeof(lb), NULL)); /* You */
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 1u, e1,     d1,  2.5f, 0.9f, false, false, &mv, lb, sizeof(lb), NULL)); /* Alex */
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 2u, e_ov,   dov, 2.0f, 0.5f, false, true,  &mv, lb, sizeof(lb), NULL)); /* Overlap! */
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 3u, e2,     d2,  2.5f, 0.9f, false, false, &mv, lb, sizeof(lb), NULL)); /* Maya */
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 4u, e3,     d3,  2.5f, 0.9f, false, false, &mv, lb, sizeof(lb), NULL)); /* Unknown 3 */
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 5u, e4,     d4,  2.5f, 0.9f, false, false, &mv, lb, sizeof(lb), NULL)); /* Unknown 4 */
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 6u, e1_low, d1l, 2.0f, 0.7f, false, false, &mv, lb, sizeof(lb), NULL)); /* Alex degraded */
+    ASSERT_TRUE(rosie_spk_session_add_obs(&sess, 7u, e2_low, d2l, 2.0f, 0.7f, false, false, &mv, lb, sizeof(lb), NULL)); /* Maya degraded */
+
+    (void)rosie_spk_session_recluster(&sess, &mv);
+    ASSERT_STR_EQ(sess.obs[0].label, "You");
+    ASSERT_TRUE(strncmp(sess.obs[1].label, "Alex", 4) == 0);
+    ASSERT_TRUE(strncmp(sess.obs[3].label, "Maya", 4) == 0);
+    /* Overlap MUST NOT merge Alex and Maya into the same cluster! */
+    ASSERT_TRUE(sess.obs[1].cluster_id != sess.obs[3].cluster_id);
+    ASSERT_TRUE(sess.obs[4].cluster_id != sess.obs[1].cluster_id);
+    ASSERT_TRUE(sess.obs[4].cluster_id != sess.obs[3].cluster_id);
+    /* 1-to-1 vault uniqueness: Unknown speakers MUST NOT steal Alex or Maya! */
+    ASSERT_TRUE(strncmp(sess.obs[4].label, "Alex", 4) != 0 && strncmp(sess.obs[4].label, "Maya", 4) != 0);
+    ASSERT_TRUE(strncmp(sess.obs[5].label, "Alex", 4) != 0 && strncmp(sess.obs[5].label, "Maya", 4) != 0);
+    rosie_spk_session_clear(&sess);
+
+    /* 3. Long continuous zero-silence monologue (36 seconds -> multiple hard slices with overlap) */
+    RosieTrackChunker long_chk;
+    rosie_track_chunker_init(&long_chk);
+    long_chk.min_chunk_ms   = 2000;
+    long_chk.pause_flush_ms = 900;
+    long_chk.max_chunk_ms   = 10000; /* 10s hard slice */
+    long_chk.overlap_ms     = 1200;  /* 1.2s pre-roll overlap */
+    int long_chunks = 0;
+    int64_t prev_start = -1;
+    for (int step = 0; step < 720; step++) { /* 720 * 50 ms = 36 s non-stop speech */
+        float *cp = NULL;
+        size_t cl = 0u;
+        int64_t cms = 0;
+        if (rosie_track_chunker_feed(&long_chk, v1 + ((step % 40) * 800), 800u,
+                                     (int64_t)step * 50, false, &cp, &cl, &cms)) {
+            ASSERT_TRUE(cp != NULL && cl >= 150000u);
+            if (prev_start >= 0) {
+                /* Each next chunk starts ~8.8s after previous (10s - 1.2s overlap)! */
+                ASSERT_TRUE(cms > prev_start + 7000 && cms < prev_start + 10000);
+            }
+            prev_start = cms;
+            long_chunks++;
+            free(cp);
+        }
+    }
+    ASSERT_TRUE(long_chunks >= 3);
+    /* Final flush recovers trailing tail cleanly */
+    float *tail_p = NULL; size_t tail_l = 0u; int64_t tail_ms = 0;
+    ASSERT_TRUE(rosie_track_chunker_flush(&long_chk, &tail_p, &tail_l, &tail_ms));
+    ASSERT_TRUE(tail_p != NULL && tail_l > 0u);
+    free(tail_p);
+    rosie_track_chunker_clear(&long_chk);
+
+    /* 4. Scattered / audio-gated / click bursts + Echo Gate suppression */
+    RosieEchoGate eg;
+    rosie_echo_gate_init(&eg);
+    float sil[800];
+    memset(sil, 0, sizeof(sil));
+    float click[800];
+    memset(click, 0, sizeof(click));
+    for (int i = 0; i < 40; i++) click[i] = 0.45f * sinf((float)i * 0.9f); /* 2.5 ms pop */
+
+    RosieTrackChunker scat_chk;
+    rosie_track_chunker_init(&scat_chk);
+    scat_chk.min_chunk_ms   = 800;
+    scat_chk.pause_flush_ms = 700;
+    int scat_chunks = 0;
+    int64_t t_ms = 0;
+    /* Feed 20 frames silence + 2 brief clicks + 20 frames echo-bleed gated + 2s real speech + 1.5s silence
+     * + 2 clicks + 2s real speech + 1.5s silence */
+    for (int f = 0; f < 220; f++, t_ms += 50) {
+        const float *blk = sil;
+        bool gated = false;
+        if (f == 10 || f == 14 || f == 125) {
+            blk = click;
+        } else if (f >= 25 && f < 45) {
+            /* Strong speaker bleed into mic -> Echo Gate MUST flag as bleed! */
+            (void)rosie_echo_gate_feed_sys(&eg, v2 + ((f - 25) * 800), 800u);
+            float bleed[800];
+            for (int k = 0; k < 800; k++) bleed[k] = v2[(f - 25) * 800 + k] * 0.25f;
+            float mrms = 0.0f;
+            gated = rosie_echo_gate_is_bleed(&eg, bleed, 800u, &mrms);
+            if (f >= 27) ASSERT_TRUE(gated); /* after 100ms echo ring fills */
+            blk = bleed;
+            float *cp = NULL; size_t cl = 0u; int64_t cms = 0;
+            if (rosie_track_chunker_feed(&scat_chk, blk, 800u, t_ms, gated, &cp, &cl, &cms)) {
+                scat_chunks++;
+                free(cp);
+            }
+            continue;
+        } else if (f >= 55 && f < 95) {
+            blk = v1 + ((f - 55) * 800);
+        } else if (f >= 140 && f < 180) {
+            blk = v2 + ((f - 140) * 800);
+        }
+        float *cp = NULL; size_t cl = 0u; int64_t cms = 0;
+        if (rosie_track_chunker_feed(&scat_chk, blk, 800u, t_ms, gated, &cp, &cl, &cms)) {
+            scat_chunks++;
+            free(cp);
+        }
+    }
+    ASSERT_EQ_INT(scat_chunks, 2); /* Exactly the 2 real speech bursts — ZERO clicks, ZERO bleed! */
+    rosie_track_chunker_clear(&scat_chk);
+
+    /* 5. Huge 2-hour transcript (250 segments, >45 KB) -> QA prompt cap <= 22 KB + accurate 2-min miss */
+    RosieMeetingRecord big;
+    rosie_meeting_record_init(&big);
+    big.id = rosie_strdup("2026-12-27_big");
+    big.title = rosie_strdup("Two Hour Architecture Review");
+    for (int i = 0; i < 250; i++) {
+        RosieMeetingSegment *seg = (RosieMeetingSegment *)calloc(1, sizeof(RosieMeetingSegment));
+        ASSERT_TRUE(seg != NULL);
+        seg->offset_ms = (int64_t)i * 28800; /* spans 0 .. 7,171,200 ms (~2 hours) */
+        seg->duration_ms = 5000;
+        seg->speaker = rosie_strdup((i % 2 == 0) ? "Alex" : "Maya");
+        char txt[220];
+        snprintf(txt, sizeof(txt),
+                 "Segment %03d discussing distributed Vulkan pipeline caching, memory arenas, and latency budgets.",
+                 i);
+        seg->text = rosie_strdup(txt);
+        rosie_vec_push(&big.segments, seg);
+    }
+    char *qa_full = rosie_meeting_build_qa_user_at(&big, "What was decided at the end?", 0, 7200000);
+    ASSERT_TRUE(qa_full != NULL);
+    ASSERT_TRUE(strlen(qa_full) <= 23000u);            /* Rolling tail cap prevents LLM context overflow! */
+    ASSERT_TRUE(strstr(qa_full, "Segment 249") != NULL); /* Keeps latest segments! */
+    ASSERT_TRUE(strstr(qa_full, "Segment 000") == NULL); /* Evicts oldest segments cleanly! */
+    free(qa_full);
+
+    char *qa_miss = rosie_meeting_build_qa_user_at(&big, "What did I miss?", 120000, 7200000);
+    ASSERT_TRUE(qa_miss != NULL);
+    ASSERT_TRUE(strstr(qa_miss, "Segment 249") != NULL);
+    ASSERT_TRUE(strstr(qa_miss, "Segment 200") == NULL); /* Strictly within last 2 minutes! */
+    free(qa_miss);
+    rosie_meeting_record_clear(&big);
+
+    free(v1); free(v2); free(v3); free(v4); free(v1_low); free(v2_low); free(ov);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -11345,6 +11786,8 @@ int main(void) {
     run_case("m57: Voice Workflow Studio Builder & Chat Workflow Intent", test_core_m57_voice_workflow_studio_and_chat_intent);
     run_case("m58: Universal Workflow Hardening (2D Hash, LLM Studio, Sched)", test_core_m58_universal_workflow_hardening);
     run_case("m59: Unified LLM Intent Engine & Portable RosieWfStudioHost",   test_core_m59_unified_intent_and_portable_studio_e2e);
+    run_case("m60: Portable Meetings Redesign, Speaker ID, AHC & Vault RAG",  test_core_m60_meetings_and_speaker_id);
+    run_case("m60b: Hard Adversarial Meetings (Overlap, Long, Low-Bit, Gate)", test_core_m60b_hard_adversarial_meeting_and_speaker);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

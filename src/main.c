@@ -26,8 +26,8 @@ static void print_help(void) {
         "  postprocess             Clean raw dictation from stdin (guard + commands + snippets + LLM)\n"
         "  edit [toggle|start|cancel]  Voice Edit: transform highlighted selection by voice\n"
         "  translate [toggle|start|cancel]  One-pass speech-to-translated-text (0 extra VRAM)\n"
-        "  meeting [hub|start|system|stop|pause|bookmark|note|ask|miss|subtitles|pick|list|transcribe <file>]\n"
-        "                          Local dual-track Meeting & System-Audio mode (no cloud bot)\n"
+        "  meeting [hub|start|system|status|stop|pause|bookmark|note|ask|miss|subtitles|pick|list|show|search|delete|rename-speaker|speakers|transcribe <file>]\n"
+        "                          Local dual-track Meeting, Neural Speaker ID & Vault (no cloud bot)\n"
         "  agent [hub|run <goal>|status|reply <msg>|steer <note>|look [q]|approve|deny|pause|resume|stop]\n"
         "                          Live Hybrid Desktop Agent (Gemma 4 + AT-SPI2 + Vulkan + Voice)\n"
         "  chat [start|end|<msg>]  Continuous hands-free voice chat with background task handoff\n"
@@ -122,7 +122,53 @@ int main(int argc, char **argv) {
     if (strcmp(subcmd, "postprocess") == 0) return vox_cmd_postprocess(cfg_path);
     if (strcmp(subcmd, "edit") == 0)        return vox_cmd_edit(cfg_path, extra1);
     if (strcmp(subcmd, "translate") == 0)   return vox_cmd_translate(cfg_path, extra1);
-    if (strcmp(subcmd, "meeting") == 0)     return vox_cmd_meeting(cfg_path, extra1, extra2, extra3);
+    if (strcmp(subcmd, "meeting") == 0) {
+        /* Support unquoted multi-word text (`note`, `ask`, `search`), `--template <name>` on
+         * `transcribe`, and 3-arg `rename-speaker <id> <old> <new>` cleanly! */
+        const char *m_act = NULL;
+        const char *m_a1  = NULL;
+        const char *m_a2  = NULL;
+        const char *m_a3  = NULL;
+        const char *m_tpl = NULL;
+        char joined[1024] = "";
+        size_t jpos = 0u;
+        int pos_idx = 0;
+
+        for (int i = arg_start; i < argc; i++) {
+            if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--position") == 0 ||
+                strcmp(argv[i], "--palette") == 0) {
+                i++;
+                continue;
+            }
+            if ((strcmp(argv[i], "--template") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
+                m_tpl = argv[++i];
+                continue;
+            }
+            if (argv[i][0] == '-') continue;
+            if (pos_idx == 0) {
+                m_act = argv[i];
+            } else {
+                if (pos_idx == 1)      m_a1 = argv[i];
+                else if (pos_idx == 2) m_a2 = argv[i];
+                else if (pos_idx == 3) m_a3 = argv[i];
+                if (jpos > 0u && jpos + 1u < sizeof(joined)) joined[jpos++] = ' ';
+                size_t alen = strlen(argv[i]);
+                if (jpos + alen >= sizeof(joined)) alen = sizeof(joined) - 1u - jpos;
+                memcpy(joined + jpos, argv[i], alen);
+                jpos += alen;
+                joined[jpos] = '\0';
+            }
+            pos_idx++;
+        }
+
+        if (m_act && (strcmp(m_act, "note") == 0 || strcmp(m_act, "ask") == 0 || strcmp(m_act, "search") == 0)) {
+            return vox_cmd_meeting(cfg_path, m_act, joined[0] ? joined : m_a1, NULL, NULL);
+        }
+        if (m_act && strcmp(m_act, "transcribe") == 0) {
+            return vox_cmd_meeting(cfg_path, m_act, m_a1, m_tpl ? m_tpl : m_a2, NULL);
+        }
+        return vox_cmd_meeting(cfg_path, m_act, m_a1, m_a2, m_a3);
+    }
     if (strcmp(subcmd, "agent") == 0) {
         /* Join multi-word goals/replies cleanly so `rosie agent run check git status` works unquoted! */
         char joined[512] = "";

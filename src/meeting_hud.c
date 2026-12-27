@@ -74,6 +74,15 @@ struct VoxMeetingHud {
     VoxMeetingSnapshot snap;
     char              *nudge_app;
     int64_t            nudge_until_us;
+    VoxMeetingNudgeDismissCb nudge_dismiss_cb;
+    void              *nudge_dismiss_ud;
+    int64_t            last_seen_answer_us;
+    double             answer_scroll;
+    double             answer_scroll_target;
+    int                last_region_x;
+    int                last_region_y;
+    int                last_region_w;
+    int                last_region_h;
 };
 
 static bool hud_is_recording(const VoxMeetingHud *h) {
@@ -90,24 +99,63 @@ static void hud_play_sfx(const VoxMeetingHud *h, RosieSfxKind kind) {
     }
 }
 
+static void hud_sync_input_region(VoxMeetingHud *h, bool force) {
+    if (!h || !h->win) return;
+    GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(h->win));
+    if (!surf) return;
+
+    bool interactive = rosie_mhub_ui_wants_keyboard(&h->ui);
+    if (interactive) {
+        if (force || h->last_region_w != -1) {
+            gdk_surface_set_input_region(surf, NULL);
+            h->last_region_w = -1;
+        }
+        return;
+    }
+
+    /* Collapsed recording pill or passive Call Nudge: ONLY the pill rect accepts clicks,
+     * leaving 99% of the screen completely click-through AND never stealing keyboard focus! */
+    if (h->visible && (hud_is_recording(h) || hud_nudge_active(h)) && h->pill_box) {
+        graphene_rect_t pb;
+        if (gtk_widget_compute_bounds(h->pill_box, h->win, &pb) && pb.size.width > 8.0f && pb.size.height > 8.0f) {
+            cairo_rectangle_int_t r = {
+                .x = (int)floor(pb.origin.x),
+                .y = (int)floor(pb.origin.y),
+                .width  = (int)ceil(pb.size.width),
+                .height = (int)ceil(pb.size.height),
+            };
+            if (force || r.x != h->last_region_x || r.y != h->last_region_y ||
+                r.width != h->last_region_w || r.height != h->last_region_h) {
+                cairo_region_t *reg = cairo_region_create_rectangle(&r);
+                gdk_surface_set_input_region(surf, reg);
+                cairo_region_destroy(reg);
+                h->last_region_x = r.x;
+                h->last_region_y = r.y;
+                h->last_region_w = r.width;
+                h->last_region_h = r.height;
+            }
+            return;
+        }
+    }
+
+    if (force || h->last_region_w != 0) {
+        cairo_region_t *empty = cairo_region_create();
+        gdk_surface_set_input_region(surf, empty);
+        cairo_region_destroy(empty);
+        h->last_region_w = 0;
+    }
+}
+
 static void hud_sync_input_mode(VoxMeetingHud *h) {
     if (!h || !h->win) return;
-    bool interactive = rosie_mhub_ui_wants_keyboard(&h->ui) || hud_nudge_active(h);
+    /* Call Nudge is strictly passive — NEVER grab KEYBOARD_MODE_EXCLUSIVE while user is typing! */
+    bool interactive = rosie_mhub_ui_wants_keyboard(&h->ui);
     if (interactive != h->want_kbd) {
         h->want_kbd = interactive;
         rosie_overlay_set_keyboard_exclusive(GTK_WINDOW(h->win), interactive);
     }
 
-    GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(h->win));
-    if (surf) {
-        if (!interactive) {
-            cairo_region_t *empty = cairo_region_create();
-            gdk_surface_set_input_region(surf, empty);
-            cairo_region_destroy(empty);
-        } else {
-            gdk_surface_set_input_region(surf, NULL);
-        }
-    }
+    hud_sync_input_region(h, true);
 
     bool text_mode = (h->ui.mode == ROSIE_MHUB_NOTE_INPUT || h->ui.mode == ROSIE_MHUB_ASK_INPUT);
     gtk_widget_set_visible(h->pill_area,   !text_mode);
@@ -144,6 +192,7 @@ static double hud_target_pill_width(VoxMeetingHud *h) {
         }
         return vox_dock_measure_ideal_width(h->dock_r, labels, n, 440.0, 740.0);
     }
+    if (h->ui.mode == ROSIE_MHUB_ANSWER) return 440.0;
     if (hud_nudge_active(h)) return MTG_PILL_NUDGE_W;
     return MTG_PILL_COLLAPSED_W;
 }
@@ -256,6 +305,12 @@ static void hud_execute_cmd(VoxMeetingHud *h, RosieMeetingUiCommand cmd) {
             hud_play_sfx(h, ROSIE_SFX_START);
             hud_sync_input_mode(h);
             break;
+        case ROSIE_MACT_MISS:
+            vox_meeting_ask(h->engine, "Summarize what I just missed in 3 short bullets.", 120000);
+            hud_play_sfx(h, ROSIE_SFX_SENT);
+            hud_refresh_dock_items(h);
+            hud_sync_input_mode(h);
+            break;
         case ROSIE_MACT_CYCLE_SUBTITLES:
             vox_meeting_cycle_subtitles(h->engine);
             hud_play_sfx(h, ROSIE_SFX_PAUSE);
@@ -289,6 +344,16 @@ static void hud_execute_cmd(VoxMeetingHud *h, RosieMeetingUiCommand cmd) {
                 hud_play_sfx(h, ROSIE_SFX_SENT);
             }
             vox_meeting_clear_answer(h->engine);
+            hud_refresh_dock_items(h);
+            hud_sync_input_mode(h);
+            break;
+        case ROSIE_MACT_PIN_ANSWER:
+            if (h->snap.last_answer[0]) {
+                vox_meeting_add_note(h->engine, h->snap.last_answer);
+                hud_play_sfx(h, ROSIE_SFX_SENT);
+            }
+            vox_meeting_clear_answer(h->engine);
+            h->ui.mode = ROSIE_MHUB_COLLAPSED;
             hud_refresh_dock_items(h);
             hud_sync_input_mode(h);
             break;
@@ -334,31 +399,44 @@ static void draw_meeting_floating_layer(
     /* Verbatim `settings.c` 4-stop readability mist (<= 0.66 alpha -> Hyprland blurs ONLY the pill!) */
     vox_dock_paint_soft_mist(h->dock_r, cr, opt_cx, pill_cy + dir * 64.0, 500.0, 82.0, 0.90 * ep);
 
-    /* 1. Live Q&A Answer floating cleanly above the pill */
-    if (h->snap.last_answer[0] && (now - h->snap.answer_updated_us) < 15000000LL) {
+    /* 1. Persistent scrollable Live Q&A Answer Card (no 15 s auto-vanish — stays until Esc/Copy/Pin!) */
+    if (h->ui.mode == ROSIE_MHUB_ANSWER && h->snap.last_answer[0]) {
+        double box_w = fmin((double)w - 140.0, 780.0);
+        double box_h = 200.0;
+        double box_x = opt_cx - box_w * 0.5;
+        double box_y = above ? fmax(16.0, pill_cy - pill_h * 0.5 - 24.0 - box_h)
+                             : (pill_cy + pill_h * 0.5 + 24.0);
+
+        vox_dock_paint_soft_mist(h->dock_r, cr, opt_cx, box_y + box_h * 0.5, box_w * 0.62, box_h * 0.68, 0.94 * ep);
+
+        const char *qhdr = h->snap.last_question[0] ? h->snap.last_question : "Ask Rosie";
+        vox_dock_draw_text_smooth(h->dock_r, cr, qhdr, opt_cx, box_y + 10.0, 0,
+                                  12, 600, 1.0, ac.r, ac.g, ac.b, 0.96 * ep, true, false);
+
+        cairo_save(cr);
+        cairo_rectangle(cr, box_x, box_y + 24.0, box_w, box_h - 28.0);
+        cairo_clip(cr);
+
         PangoLayout *pl = pango_cairo_create_layout(cr);
         PangoFontDescription *fd = pango_font_description_from_string("Adwaita Sans, Fira Sans, Noto Sans");
-        pango_font_description_set_size(fd, 12 * PANGO_SCALE);
+        pango_font_description_set_size(fd, 11 * PANGO_SCALE);
         pango_font_description_set_weight(fd, PANGO_WEIGHT_MEDIUM);
         pango_layout_set_font_description(pl, fd);
-        pango_layout_set_width(pl, (int)(fmin((double)w - 160.0, 760.0) * PANGO_SCALE));
-        pango_layout_set_alignment(pl, PANGO_ALIGN_CENTER);
+        pango_layout_set_width(pl, (int)(box_w * PANGO_SCALE));
         pango_layout_set_wrap(pl, PANGO_WRAP_WORD_CHAR);
-        pango_layout_set_ellipsize(pl, PANGO_ELLIPSIZE_END);
-        pango_layout_set_height(pl, -4);
+        pango_layout_set_line_spacing(pl, 1.25f);
         pango_layout_set_text(pl, h->snap.last_answer, -1);
-        int tw = 0, th = 0;
-        pango_layout_get_pixel_size(pl, &tw, &th);
-        double lx = opt_cx - (double)tw * 0.5;
-        double ly = above ? (base_y - (double)th + 6.0) : (base_y - 6.0);
-        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.70 * ep);
-        cairo_move_to(cr, lx, ly + 1.8);
+
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.72 * ep);
+        cairo_move_to(cr, box_x, box_y + 26.0 - h->answer_scroll + 1.5);
         pango_cairo_show_layout(cr, pl);
         cairo_set_source_rgba(cr, 0.97, 0.98, 1.0, 0.96 * ep);
-        cairo_move_to(cr, lx, ly);
+        cairo_move_to(cr, box_x, box_y + 26.0 - h->answer_scroll);
         pango_cairo_show_layout(cr, pl);
+
         pango_font_description_free(fd);
         g_object_unref(pl);
+        cairo_restore(cr);
         return;
     }
 
@@ -484,9 +562,16 @@ static void on_draw_pill(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
     }
 
     double cy = (double)height * 0.5;
+    if (h->ui.mode == ROSIE_MHUB_ANSWER) {
+        vox_dock_draw_text_smooth(h->dock_r, cr,
+                                  "Enter: Copy   ·   N: Pin as Note   ·   ↑↓ Scroll   ·   Esc: Close",
+                                  (double)width * 0.5, cy, 0, 11, 600, 1.0,
+                                  0.96, 0.97, 1.0, 0.90 * ep, false, false);
+        return;
+    }
     if (hud_nudge_active(h)) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "%s active  ·  Start Meeting?", h->nudge_app);
+        char msg[112];
+        snprintf(msg, sizeof(msg), "%s active  ·  Click to Record  ·  ✕", h->nudge_app);
         vox_dock_draw_text_smooth(h->dock_r, cr, msg, (double)width * 0.5, cy, 0, 12, 600, 1.0,
                                   0.96, 0.97, 1.0, 0.92 * ep, false, false);
         return;
@@ -539,6 +624,9 @@ static gboolean on_key_pressed(
 
     if (keyval == GDK_KEY_Escape) {
         if (hud_nudge_active(h) && h->ui.mode == ROSIE_MHUB_COLLAPSED) {
+            if (h->nudge_dismiss_cb && h->nudge_app) {
+                h->nudge_dismiss_cb(h->nudge_app, h->nudge_dismiss_ud);
+            }
             hud_play_sfx(h, ROSIE_SFX_HIDE);
             hud_begin_hide(h);
             return TRUE;
@@ -550,6 +638,21 @@ static gboolean on_key_pressed(
 
     if (h->ui.mode == ROSIE_MHUB_NOTE_INPUT || h->ui.mode == ROSIE_MHUB_ASK_INPUT) {
         return FALSE;
+    }
+
+    if (h->ui.mode == ROSIE_MHUB_ANSWER) {
+        if (keyval == GDK_KEY_Up)   { h->answer_scroll_target = fmax(0.0, h->answer_scroll_target - 48.0); return TRUE; }
+        if (keyval == GDK_KEY_Down) { h->answer_scroll_target += 48.0; return TRUE; }
+        if (keyval == GDK_KEY_n || keyval == GDK_KEY_N) {
+            hud_execute_cmd(h, ROSIE_MACT_PIN_ANSWER);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_c || keyval == GDK_KEY_C) {
+            RosieMeetingUiCommand cmd = rosie_mhub_ui_confirm(&h->ui, -1, "general");
+            hud_execute_cmd(h, cmd);
+            return TRUE;
+        }
+        return TRUE;
     }
 
     if (hud_nudge_active(h) && h->ui.mode == ROSIE_MHUB_COLLAPSED) {
@@ -601,13 +704,38 @@ static void on_entry_activate(GtkEntry *entry, gpointer ud) {
 }
 
 static void on_pill_click(GtkGestureClick *g, int n_press, double x, double y, gpointer ud) {
-    (void)g; (void)n_press; (void)y;
+    (void)n_press; (void)y;
     VoxMeetingHud *h = (VoxMeetingHud *)ud;
     if (!h) return;
+    guint btn = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g));
     if (hud_nudge_active(h) && h->ui.mode == ROSIE_MHUB_COLLAPSED) {
+        double pw = (double)gtk_widget_get_width(h->pill_area);
+        if (btn == 3 || (pw > 60.0 && x >= pw - 42.0)) {
+            if (h->nudge_dismiss_cb && h->nudge_app) {
+                h->nudge_dismiss_cb(h->nudge_app, h->nudge_dismiss_ud);
+            }
+            hud_play_sfx(h, ROSIE_SFX_HIDE);
+            hud_begin_hide(h);
+            return;
+        }
         g_clear_pointer(&h->nudge_app, g_free);
         h->nudge_until_us = 0;
         hud_execute_cmd(h, ROSIE_MACT_START_DUAL);
+        return;
+    }
+    if (h->ui.mode == ROSIE_MHUB_ANSWER) {
+        double pw = (double)gtk_widget_get_width(h->pill_area);
+        if (pw > 120.0 && x < pw * 0.35) {
+            hud_execute_cmd(h, ROSIE_MACT_COPY_ANSWER);
+        } else if (pw > 120.0 && x < pw * 0.72) {
+            hud_execute_cmd(h, ROSIE_MACT_PIN_ANSWER);
+        } else {
+            hud_execute_cmd(h, ROSIE_MACT_DISMISS);
+        }
+        return;
+    }
+    if (h->ui.mode == ROSIE_MHUB_COLLAPSED && hud_is_recording(h)) {
+        vox_meeting_hud_toggle_hub(h);
         return;
     }
     int n = rosie_mhub_ui_item_count(&h->ui);
@@ -634,6 +762,16 @@ static gboolean on_meeting_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) {
     h->last_tick_us = now;
 
     vox_meeting_snapshot(h->engine, &h->snap);
+    /* Promote newly arrived live Q&A / "What did I miss?" answers into persistent scrollable card! */
+    if (h->snap.answer_updated_us > h->last_seen_answer_us && h->snap.last_answer[0]) {
+        h->last_seen_answer_us = h->snap.answer_updated_us;
+        h->answer_scroll = 0.0;
+        h->answer_scroll_target = 0.0;
+        h->ui.mode = ROSIE_MHUB_ANSWER;
+        hud_begin_show(h);
+    }
+    h->answer_scroll += (h->answer_scroll_target - h->answer_scroll) * fmin(1.0, dt * 14.0);
+
     bool rec   = hud_is_recording(h);
     bool nudge = hud_nudge_active(h);
     bool want_vis = rec || nudge || rosie_mhub_ui_wants_keyboard(&h->ui);
@@ -665,6 +803,7 @@ static gboolean on_meeting_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) {
     double ep = CLAMP(h->dock.enter_spring.value, 0.0, 1.0);
     gtk_widget_set_opacity(h->pill_box, ep);
     vox_dock_apply_edge_margin(h->wrapper, h->cfg, ep, &h->last_edge_margin);
+    hud_sync_input_region(h, false);
     gtk_widget_queue_draw(h->bg_area);
     gtk_widget_queue_draw(h->pill_area);
     return G_SOURCE_CONTINUE;
@@ -738,6 +877,7 @@ VoxMeetingHud *vox_meeting_hud_new(
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->pill_area), on_draw_pill, h, NULL);
 
     GtkGesture *click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 0); /* accept left + right clicks */
     g_signal_connect(click, "pressed", G_CALLBACK(on_pill_click), h);
     gtk_widget_add_controller(h->pill_area, GTK_EVENT_CONTROLLER(click));
 
@@ -845,6 +985,12 @@ void vox_meeting_hud_open_finish(VoxMeetingHud *h) {
     }
     hud_play_sfx(h, ROSIE_SFX_START);
     hud_begin_show(h);
+}
+
+void vox_meeting_hud_set_nudge_dismiss_cb(VoxMeetingHud *h, VoxMeetingNudgeDismissCb cb, void *userdata) {
+    if (!h) return;
+    h->nudge_dismiss_cb = cb;
+    h->nudge_dismiss_ud = userdata;
 }
 
 void vox_meeting_hud_show_call_nudge(VoxMeetingHud *h, const char *app_name) {

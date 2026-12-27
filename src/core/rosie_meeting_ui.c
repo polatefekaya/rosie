@@ -11,11 +11,11 @@ static const char *const kLauncherLabels[] = {
 };
 
 static const char *const kActionLabels[] = {
-    "Bookmark", "Note", "Ask", "Subtitles", "Pause", "Finish"
+    "Bookmark", "Note", "Ask", "Missed?", "Subtitles", "Pause", "Finish", "Discard"
 };
 
 static const char *const kVaultDockLabels[ROSIE_VACT_COUNT] = {
-    "Copy", "Actions", "Ask", "Template", "Transcript", "Play", "Open", "Import", "Delete"
+    "Copy", "Actions", "Ask", "Template", "Notes", "Rename", "Play", "Open", "Import", "Delete"
 };
 
 void rosie_mhub_ui_init(RosieMeetingHubUi *ui) {
@@ -34,12 +34,14 @@ bool rosie_mhub_ui_toggle(RosieMeetingHubUi *ui, bool meeting_active, RosieMeeti
         ui->selected_idx = (default_cap == ROSIE_MEETING_SYSTEM) ? 1 : 0;
         return true;
     }
-    if (ui->mode == ROSIE_MHUB_COLLAPSED) {
+    if (ui->mode == ROSIE_MHUB_COLLAPSED || ui->mode == ROSIE_MHUB_CALL_NUDGE) {
         ui->mode = ROSIE_MHUB_ACTIONS;
         ui->selected_idx = 0;
+        ui->discard_armed = false;
         return true;
     }
     ui->mode = ROSIE_MHUB_COLLAPSED;
+    ui->discard_armed = false;
     return false;
 }
 
@@ -57,7 +59,8 @@ const char *rosie_mhub_ui_item_label(const RosieMeetingHubUi *ui, int idx, bool 
         return idx < (int)ROSIE_ARRAY_LEN(kLauncherLabels) ? kLauncherLabels[idx] : "";
     }
     if (ui->mode == ROSIE_MHUB_ACTIONS) {
-        if (idx == 4 && is_paused) return "Resume";
+        if (idx == 5 && is_paused) return "Resume";
+        if (idx == 7 && ui->discard_armed) return "Discard?";
         return idx < (int)ROSIE_ARRAY_LEN(kActionLabels) ? kActionLabels[idx] : "";
     }
     if (ui->mode == ROSIE_MHUB_FINISH_TPL) {
@@ -76,6 +79,9 @@ void rosie_mhub_ui_step(RosieMeetingHubUi *ui, int delta) {
         ui->selected_idx = ui->template_idx;
     } else {
         ui->selected_idx = (ui->selected_idx + delta % n + n) % n;
+        if (ui->mode == ROSIE_MHUB_ACTIONS && ui->selected_idx != 7) {
+            ui->discard_armed = false;
+        }
     }
 }
 
@@ -103,13 +109,15 @@ RosieMeetingUiCommand rosie_mhub_ui_confirm(RosieMeetingHubUi *ui, int idx_overr
         }
     }
     if (ui->mode == ROSIE_MHUB_ACTIONS) {
+        if (idx != 7) ui->discard_armed = false;
         switch (idx) {
             case 0: ui->mode = ROSIE_MHUB_COLLAPSED;  return ROSIE_MACT_BOOKMARK;
             case 1: ui->mode = ROSIE_MHUB_NOTE_INPUT; return ROSIE_MACT_OPEN_NOTE;
             case 2: ui->mode = ROSIE_MHUB_ASK_INPUT;  return ROSIE_MACT_OPEN_ASK;
-            case 3: ui->mode = ROSIE_MHUB_COLLAPSED;  return ROSIE_MACT_CYCLE_SUBTITLES;
-            case 4: ui->mode = ROSIE_MHUB_COLLAPSED;  return ROSIE_MACT_TOGGLE_PAUSE;
-            case 5:
+            case 3: ui->mode = ROSIE_MHUB_COLLAPSED;  return ROSIE_MACT_MISS;
+            case 4: ui->mode = ROSIE_MHUB_COLLAPSED;  return ROSIE_MACT_CYCLE_SUBTITLES;
+            case 5: ui->mode = ROSIE_MHUB_COLLAPSED;  return ROSIE_MACT_TOGGLE_PAUSE;
+            case 6:
                 ui->mode = ROSIE_MHUB_FINISH_TPL;
                 ui->template_idx = 0;
                 if (default_tpl && *default_tpl) {
@@ -122,6 +130,14 @@ RosieMeetingUiCommand rosie_mhub_ui_confirm(RosieMeetingHubUi *ui, int idx_overr
                 }
                 ui->selected_idx = ui->template_idx;
                 return ROSIE_MACT_OPEN_FINISH;
+            case 7:
+                if (!ui->discard_armed) {
+                    ui->discard_armed = true;
+                    return ROSIE_MACT_NONE;
+                }
+                ui->discard_armed = false;
+                ui->mode = ROSIE_MHUB_COLLAPSED;
+                return ROSIE_MACT_CANCEL_MEETING;
             default:
                 return ROSIE_MACT_NONE;
         }
@@ -137,11 +153,12 @@ RosieMeetingUiCommand rosie_mhub_ui_confirm(RosieMeetingHubUi *ui, int idx_overr
 RosieMeetingUiCommand rosie_mhub_ui_escape(RosieMeetingHubUi *ui) {
     if (!ui || ui->mode == ROSIE_MHUB_COLLAPSED) return ROSIE_MACT_NONE;
     ui->mode = ROSIE_MHUB_COLLAPSED;
+    ui->discard_armed = false;
     return ROSIE_MACT_DISMISS;
 }
 
 bool rosie_mhub_ui_wants_keyboard(const RosieMeetingHubUi *ui) {
-    return ui && ui->mode != ROSIE_MHUB_COLLAPSED;
+    return ui && ui->mode != ROSIE_MHUB_COLLAPSED && ui->mode != ROSIE_MHUB_CALL_NUDGE;
 }
 
 /* ---------- Meeting Vault State Machine ---------- */
@@ -158,10 +175,35 @@ int rosie_vault_ui_dock_count(const RosieVaultUi *ui) {
     return 0;
 }
 
+const char *rosie_vault_ui_tab_name(RosieVaultTab tab) {
+    switch (tab) {
+        case ROSIE_VTAB_SUMMARY:    return "Summary";
+        case ROSIE_VTAB_NOTES:      return "Notes & Highlights";
+        case ROSIE_VTAB_TRANSCRIPT: return "Transcript";
+        case ROSIE_VTAB_ACTIONS:    return "Action Items";
+        default:                    return "Summary";
+    }
+}
+
+void rosie_vault_ui_cycle_tab(RosieVaultUi *ui) {
+    if (!ui) return;
+    ui->tab = (RosieVaultTab)(((int)ui->tab + 1) % (int)ROSIE_VTAB_COUNT);
+    ui->show_transcript = (ui->tab == ROSIE_VTAB_TRANSCRIPT);
+}
+
 const char *rosie_vault_ui_dock_label(const RosieVaultUi *ui, int idx) {
     if (!ui || idx < 0) return "";
     if (ui->mode == ROSIE_VUI_INSPECT) {
-        if (idx == ROSIE_VACT_TOGGLE_TRANSCRIPT && ui->show_transcript) return "Summary";
+        if (idx == ROSIE_VACT_TOGGLE_TRANSCRIPT) {
+            /* Show the NEXT view label so the user always knows what clicking switches to! */
+            RosieVaultTab next = (RosieVaultTab)(((int)ui->tab + 1) % (int)ROSIE_VTAB_COUNT);
+            if (next == ROSIE_VTAB_SUMMARY)    return "Summary";
+            if (next == ROSIE_VTAB_NOTES)      return "Notes";
+            if (next == ROSIE_VTAB_TRANSCRIPT) return "Transcript";
+            return "Tasks";
+        }
+        if (idx == ROSIE_VACT_PLAY_AUDIO && ui->playing_audio) return "Stop";
+        if (idx == ROSIE_VACT_DELETE && ui->delete_armed)      return "Confirm?";
         return idx < ROSIE_VACT_COUNT ? kVaultDockLabels[idx] : "";
     }
     if (ui->mode == ROSIE_VUI_TEMPLATE) {
@@ -179,5 +221,6 @@ void rosie_vault_ui_dock_step(RosieVaultUi *ui, int delta) {
         ui->template_idx = (ui->template_idx + delta % n + n) % n;
     } else if (ui->mode == ROSIE_VUI_INSPECT) {
         ui->action_idx = (ui->action_idx + delta % n + n) % n;
+        if (ui->action_idx != ROSIE_VACT_DELETE) ui->delete_armed = false;
     }
 }

@@ -168,6 +168,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_dock.c \
              src/core/rosie_caption.c \
              src/core/rosie_meeting_dsp.c \
+             src/core/rosie_speaker.c \
              src/core/rosie_meeting.c \
              src/core/rosie_meeting_ui.c \
              src/core/rosie_hw.c \

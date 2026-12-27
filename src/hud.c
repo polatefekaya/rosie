@@ -13,6 +13,7 @@
 #include "compositor/compositor.h"
 #include "config.h"
 #include "core/rosie_glow.h"
+#include "core/rosie_intent.h"
 #include "core/rosie_loopback.h"
 #include "core/rosie_mascot.h"
 #include "core/rosie_media.h"
@@ -181,6 +182,8 @@ typedef struct {
     VoxMeetingHud    *meeting_hud;
     guint             call_nudge_timer_id;
     bool              call_nudge_inflight;
+    bool              call_nudge_shown_for_call;
+    char              call_nudge_dismissed_app[64];
 
     /* Milestone 13 Dev Debug Overlay: Live Tile & 4-Tier Moving-Object Radar (`[debug] cu_radar`) */
     RosieCuRadar     *cu_radar;
@@ -221,6 +224,12 @@ static void hud_sync_wake_listener(HudApp *h);
 static void hud_sync_network_server(HudApp *h);
 static void hud_sync_remote_client(HudApp *h);
 static gboolean on_call_nudge_timer(gpointer userdata);
+static bool hud_meeting_brain_fn(const char *sys_prompt, const char *user_prompt,
+                                 int max_tokens, char *out, size_t out_cap, void *userdata);
+static bool hud_meeting_is_active_fn(void *userdata);
+static bool hud_meeting_voice_action_cb(int intent_id, const char *arg,
+                                        char *reply_out, size_t reply_cap, void *userdata);
+static void hud_on_call_nudge_dismissed(const char *app_name, void *userdata);
 static void on_agent_ui_snap(const RosieAgentSnapshot *snap, void *userdata);
 static void on_chat_ui_snap(const RosieChatSnapshot *snap, void *userdata);
 static void on_tts_ask_done(bool completed, void *userdata);
@@ -1565,6 +1574,26 @@ static void on_runtime_dir_changed(
                 else     vox_meeting_hud_open_finish(h->meeting_hud);
             } else if (g_ascii_strcasecmp(cmd, "cancel") == 0) {
                 vox_meeting_cancel(h->meeting);
+            } else if (g_ascii_strcasecmp(cmd, "rename-speaker") == 0 && arg) {
+                const char *sep = strchr(arg, '|');
+                if (!sep) sep = strchr(arg, '=');
+                if (sep) {
+                    char old_n[64] = "", new_n[64] = "";
+                    size_t olen = (size_t)(sep - arg);
+                    if (olen >= sizeof(old_n)) olen = sizeof(old_n) - 1u;
+                    memcpy(old_n, arg, olen);
+                    old_n[olen] = '\0';
+                    rosie_strlcpy(new_n, sep + 1, sizeof(new_n));
+                    rosie_str_trim_inplace(old_n);
+                    rosie_str_trim_inplace(new_n);
+                    if (old_n[0] && new_n[0]) {
+                        vox_meeting_rename_speaker(h->meeting, old_n, new_n);
+                    }
+                }
+            } else if (g_ascii_strcasecmp(cmd, "rpc-transcribe") == 0 ||
+                       g_ascii_strcasecmp(cmd, "rpc-vault-ask") == 0 ||
+                       g_ascii_strcasecmp(cmd, "rpc-vault-resum") == 0) {
+                vox_meeting_handle_rpc(h->meeting, cmd, arg);
             }
         }
     } else if (g_strcmp0(name, "agent.cmd") == 0 && h->agent && h->agent_hud) {
@@ -2559,6 +2588,13 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
         rosie_linux_agent_set_chat_cb(h->agent, on_chat_ui_snap, h);
         rosie_linux_agent_set_stream_tts_cb(h->agent, on_chat_stream_tts, h);
         rosie_linux_agent_set_capture_veil_cb(h->agent, hud_on_capture_veil, h);
+
+        /* Milestone 60: Unify Meeting Engine with Dynamic Brain, HUD Capture Veil,
+         * Per-Call Nudge Cooldown & Language-Agnostic Voice Control! */
+        vox_meeting_engine_set_brain(h->meeting, hud_meeting_brain_fn, h);
+        vox_meeting_engine_set_veil(h->meeting, hud_on_capture_veil, h);
+        vox_meeting_hud_set_nudge_dismiss_cb(h->meeting_hud, hud_on_call_nudge_dismissed, h);
+        rosie_linux_agent_set_meeting_host(h->agent, hud_meeting_is_active_fn, hud_meeting_voice_action_cb, h);
         hud_sync_remote_client(h);
     }
 }
@@ -2768,12 +2804,86 @@ typedef struct {
     bool    found;
 } CallProbeMsg;
 
+static bool hud_meeting_brain_fn(const char *sys_prompt, const char *user_prompt,
+                                 int max_tokens, char *out, size_t out_cap, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->agent) return false;
+    return rosie_linux_agent_think_text(h->agent, sys_prompt, user_prompt, max_tokens, out, out_cap);
+}
+
+static bool hud_meeting_is_active_fn(void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    return h && h->meeting && vox_meeting_is_active(h->meeting);
+}
+
+static bool hud_meeting_voice_action_cb(int intent_id, const char *arg,
+                                        char *reply_out, size_t reply_cap, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->meeting || !vox_meeting_is_active(h->meeting)) return false;
+    switch (intent_id) {
+        case ROSIE_MEET_INTENT_BOOKMARK:
+            vox_meeting_trigger_bookmark(h->meeting);
+            if (reply_out && reply_cap > 0u) rosie_strlcpy(reply_out, "Slide bookmarked.", reply_cap);
+            return true;
+        case ROSIE_MEET_INTENT_NOTE:
+            if (arg && *arg) {
+                vox_meeting_add_note(h->meeting, arg);
+                if (reply_out && reply_cap > 0u) rosie_strlcpy(reply_out, "Note saved.", reply_cap);
+                return true;
+            }
+            return false;
+        case ROSIE_MEET_INTENT_ASK:
+            vox_meeting_ask(h->meeting, (arg && *arg) ? arg : "Summarize the meeting so far.", 0);
+            if (reply_out && reply_cap > 0u) rosie_strlcpy(reply_out, "Checking the meeting transcript.", reply_cap);
+            return true;
+        case ROSIE_MEET_INTENT_SUMMARIZE:
+            vox_meeting_ask(h->meeting, "Summarize what I just missed in 3 short bullets.", 120000);
+            if (reply_out && reply_cap > 0u) rosie_strlcpy(reply_out, "Summarizing the last two minutes.", reply_cap);
+            return true;
+        case ROSIE_MEET_INTENT_PAUSE:
+        case ROSIE_MEET_INTENT_RESUME: {
+            VoxMeetingSnapshot snap;
+            vox_meeting_snapshot(h->meeting, &snap);
+            bool want_pause = (intent_id == ROSIE_MEET_INTENT_PAUSE);
+            if (snap.paused != want_pause) vox_meeting_toggle_pause(h->meeting);
+            if (reply_out && reply_cap > 0u) {
+                rosie_strlcpy(reply_out, want_pause ? "Meeting paused." : "Meeting resumed.", reply_cap);
+            }
+            return true;
+        }
+        case ROSIE_MEET_INTENT_STOP:
+            vox_meeting_finish(h->meeting, (arg && *arg) ? arg : NULL, NULL, NULL);
+            if (reply_out && reply_cap > 0u) rosie_strlcpy(reply_out, "Finishing and summarizing the meeting.", reply_cap);
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void hud_on_call_nudge_dismissed(const char *app_name, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h) return;
+    if (app_name && *app_name) {
+        rosie_strlcpy(h->call_nudge_dismissed_app, app_name, sizeof(h->call_nudge_dismissed_app));
+    }
+    h->call_nudge_shown_for_call = true;
+}
+
 static gboolean on_call_probe_done(gpointer data) {
     CallProbeMsg *m = (CallProbeMsg *)data;
     if (m->h) {
         m->h->call_nudge_inflight = false;
-        if (m->found && m->h->meeting_hud && m->h->cfg.meeting_call_nudge) {
-            vox_meeting_hud_show_call_nudge(m->h->meeting_hud, m->app);
+        if (!m->found) {
+            /* Call ended -> re-arm nudge cleanly for the next call session! */
+            m->h->call_nudge_shown_for_call = false;
+            m->h->call_nudge_dismissed_app[0] = '\0';
+        } else if (m->h->meeting_hud && m->h->cfg.meeting_call_nudge) {
+            bool dismissed = m->h->call_nudge_dismissed_app[0] &&
+                             rosie_str_ieq(m->h->call_nudge_dismissed_app, m->app);
+            if (!dismissed && !m->h->call_nudge_shown_for_call) {
+                m->h->call_nudge_shown_for_call = true;
+                vox_meeting_hud_show_call_nudge(m->h->meeting_hud, m->app);
+            }
         }
     }
     free(m);

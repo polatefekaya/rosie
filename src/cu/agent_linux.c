@@ -18,7 +18,9 @@
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_tracker.h"
 #include "core/rosie_hw.h"
+#include "core/rosie_intent.h"
 #include "core/rosie_mcp.h"
+#include "core/rosie_meeting.h"
 #include "core/rosie_memory.h"
 #include "core/rosie_os_services.h"
 #include "core/rosie_platform_parse.h"
@@ -156,6 +158,11 @@ struct RosieLinuxAgent {
     WfActiveSlot                active_wfs[WF_MAX_ACTIVE_SLOTS];
     RosieWfBuilder              wf_builder;
     pthread_mutex_t             wf_mu;
+
+    /* Milestone 60: Decoupled Meeting Host Callback (live voice control without coupling) */
+    RosieLinuxMeetingActiveFn   meeting_active_fn;
+    RosieLinuxMeetingHostCb     meeting_action_cb;
+    void                       *meeting_host_ud;
 };
 
 /* ---------- Subprocess & JSON Helpers ---------- */
@@ -1497,6 +1504,26 @@ static bool lx_ask_text_only(RosieLinuxAgent *la, const char *sys_prompt, const 
                              int max_tok, char *raw_out, size_t raw_cap) {
     return lx_llm_dispatch(la, sys_prompt, user_prompt, false, false, false,
                            0.0f, max_tok > 0 ? max_tok : 320, NULL, NULL, raw_out, raw_cap);
+}
+
+bool rosie_linux_agent_think_text(RosieLinuxAgent *la, const char *sys_prompt,
+                                  const char *user_prompt, int max_tokens,
+                                  char *out, size_t out_cap) {
+    if (!la || !sys_prompt || !user_prompt || !out || out_cap == 0u) return false;
+    return lx_llm_dispatch(la, sys_prompt, user_prompt, false, false, false,
+                           0.15f, max_tokens > 0 ? max_tokens : 768, NULL, NULL, out, out_cap);
+}
+
+void rosie_linux_agent_set_meeting_host(RosieLinuxAgent *la,
+                                        RosieLinuxMeetingActiveFn is_active_fn,
+                                        RosieLinuxMeetingHostCb   action_cb,
+                                        void                     *userdata) {
+    if (!la) return;
+    pthread_mutex_lock(&la->cfg_mu);
+    la->meeting_active_fn = is_active_fn;
+    la->meeting_action_cb = action_cb;
+    la->meeting_host_ud   = userdata;
+    pthread_mutex_unlock(&la->cfg_mu);
 }
 
 static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char *user_prompt,
@@ -3374,10 +3401,41 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     bool ok = false;
     bool pre_routed_micro = false;
     bool pre_routed_wf = false;
+
+    /* Milestone 60: Language-agnostic Live Meeting Voice Control via unified `rosie_intent_meeting_schema()`.
+     * Active ONLY while a meeting is live, so normal chat has 0 overhead when idle. */
+    pthread_mutex_lock(&la->cfg_mu);
+    RosieLinuxMeetingActiveFn mtg_active = la->meeting_active_fn;
+    RosieLinuxMeetingHostCb   mtg_cb     = la->meeting_action_cb;
+    void                     *mtg_ud     = la->meeting_host_ud;
+    pthread_mutex_unlock(&la->cfg_mu);
+
+    if (mtg_active && mtg_cb && mtg_active(mtg_ud)) {
+        const RosieIntentSchema *mschema = rosie_intent_meeting_schema();
+        char msys[1536], musr[768], mraw[384];
+        rosie_intent_build_system_prompt(mschema, msys, sizeof(msys));
+        rosie_intent_build_user_prompt("A live meeting is currently recording.", cur_lang,
+                                       user_utterance, musr, sizeof(musr));
+        if (lx_ask_text_only(la, msys, musr, 128, mraw, sizeof(mraw))) {
+            RosieIntentResult mres;
+            if (rosie_intent_parse_json(mschema, mraw, &mres) &&
+                mres.action_id != ROSIE_MEET_INTENT_NONE &&
+                mres.action_id != ROSIE_MEET_INTENT_CHAT) {
+                char cb_say[512] = "";
+                if (mtg_cb(mres.action_id, mres.arg, cb_say, sizeof(cb_say), mtg_ud)) {
+                    const char *spoken = cb_say[0] ? cb_say : (mres.say[0] ? mres.say : "Done.");
+                    rosie_strlcpy(reply_out->say, spoken, sizeof(reply_out->say));
+                    ok = true;
+                    pre_routed_wf = true;
+                }
+            }
+        }
+    }
+
     /* Fast deterministic 0-step Voice Workflow Studio & deterministic workflow pre-router:
      * handles creating/recording/picking/saving/running/stopping workflows directly via
      * Wild-Rose browser picker + native crop picker + deterministic workflow engine (zero LLM!). */
-    if (wf_try_chat_preroute(la, user_utterance, cur_lang, reply_out)) {
+    if (!ok && wf_try_chat_preroute(la, user_utterance, cur_lang, reply_out)) {
         ok = true;
         pre_routed_wf = true;
     }
@@ -3405,20 +3463,39 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
         build_chat_desktop_context(la, user_utterance, desktop_ctx, sizeof(desktop_ctx));
         const char *dctx_opt = desktop_ctx[0] ? desktop_ctx : NULL;
 
-        char user_mem_buf[480] = "";
+        char user_mem_buf[2048] = "";
         pthread_mutex_lock(&la->user_mem_mu);
-        (void)rosie_usermem_format_prompt(&la->user_mem, user_mem_buf, sizeof(user_mem_buf));
+        (void)rosie_usermem_format_prompt(&la->user_mem, user_mem_buf, 480u);
         pthread_mutex_unlock(&la->user_mem_mu);
+
+        /* Milestone 60: Cross-Meeting Local Vault RAG (0 overhead when unrelated; grounds past
+         * meetings, decisions, speakers & quotes directly into Rosie Chat!) */
+        {
+            pthread_mutex_lock(&la->cfg_mu);
+            char *vdir = rosie_meeting_vault_dir(&la->cfg);
+            pthread_mutex_unlock(&la->cfg_mu);
+            if (vdir) {
+                char mtg_rag[1480] = "";
+                if (rosie_meeting_build_vault_rag_context(vdir, user_utterance, mtg_rag, sizeof(mtg_rag)) > 0u) {
+                    size_t ulen = strlen(user_mem_buf);
+                    if (ulen + 2u < sizeof(user_mem_buf)) {
+                        snprintf(user_mem_buf + ulen, sizeof(user_mem_buf) - ulen, "%s%s",
+                                 ulen > 0u ? "\n\n" : "", mtg_rag);
+                    }
+                }
+                free(vdir);
+            }
+        }
         const char *umem_opt = user_mem_buf[0] ? user_mem_buf : NULL;
 
-        char *prompt = (char *)calloc(1u, 6656u);
+        char *prompt = (char *)calloc(1u, 8192u);
         char *raw    = (char *)calloc(1u, 2048u);
         if (prompt && raw) {
             pthread_mutex_lock(&la->chat_mu);
             /* Build prompt excluding the just-appended USER turn duplication (pass history up to prior turn) */
             RosieChatSession prior = la->chat;
             if (prior.turn_count > 0u) prior.turn_count--;
-            rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, NULL, prompt, 6656u);
+            rosie_chat_build_prompt_ctx(&prior, user_utterance, task_status, dctx_opt, umem_opt, NULL, prompt, 8192u);
             pthread_mutex_unlock(&la->chat_mu);
 
             ChatStreamPushCtx sctx;

@@ -42,12 +42,14 @@ typedef enum {
     ROSIE_MACT_BOOKMARK,
     ROSIE_MACT_OPEN_NOTE,
     ROSIE_MACT_OPEN_ASK,
+    ROSIE_MACT_MISS,
     ROSIE_MACT_CYCLE_SUBTITLES,
     ROSIE_MACT_TOGGLE_PAUSE,
     ROSIE_MACT_OPEN_FINISH,
     ROSIE_MACT_FINISH_TEMPLATE, /* uses template_idx (or "raw" if >= builtin count) */
     ROSIE_MACT_CANCEL_MEETING,
     ROSIE_MACT_COPY_ANSWER,
+    ROSIE_MACT_PIN_ANSWER,
     ROSIE_MACT_DISMISS,
 } RosieMeetingUiCommand;
 
@@ -55,6 +57,7 @@ typedef struct {
     RosieMeetingHubMode mode;
     int                 selected_idx;
     int                 template_idx;
+    bool                discard_armed; /* 2-step safe confirmation before discarding live meeting */
 } RosieMeetingHubUi;
 
 void rosie_mhub_ui_init(RosieMeetingHubUi *ui);
@@ -81,17 +84,27 @@ bool rosie_mhub_ui_wants_keyboard(const RosieMeetingHubUi *ui);
 /* ---------- Meeting Vault State Machine (Unified with History Picker!) ---------- */
 typedef enum {
     ROSIE_VUI_WHEEL = 0,     /* Open-space DoF blurred meeting wheel above search pill */
-    ROSIE_VUI_INSPECT,       /* Open-space Summary/Transcript above morphing action dock pill */
+    ROSIE_VUI_INSPECT,       /* Open-space Summary/Notes/Transcript above morphing action dock pill */
     ROSIE_VUI_ASK,           /* Pill morphs into borderless Ask input */
     ROSIE_VUI_TEMPLATE,      /* Pill morphs into Re-summarize Template strip */
+    ROSIE_VUI_RENAME,        /* Pill morphs into Speaker Rename input ("Speaker 2 = Alex") */
 } RosieVaultUiMode;
+
+typedef enum {
+    ROSIE_VTAB_SUMMARY = 0,
+    ROSIE_VTAB_NOTES,        /* Quick Notes + ★ Visual Highlights + Q&As */
+    ROSIE_VTAB_TRANSCRIPT,
+    ROSIE_VTAB_ACTIONS,
+    ROSIE_VTAB_COUNT
+} RosieVaultTab;
 
 typedef enum {
     ROSIE_VACT_COPY_SUMMARY = 0,
     ROSIE_VACT_COPY_ACTIONS,
     ROSIE_VACT_ASK,
     ROSIE_VACT_TEMPLATE,
-    ROSIE_VACT_TOGGLE_TRANSCRIPT,
+    ROSIE_VACT_TOGGLE_TRANSCRIPT, /* Cycles Summary -> Notes & Slides -> Transcript -> Actions */
+    ROSIE_VACT_RENAME_SPEAKER,
     ROSIE_VACT_PLAY_AUDIO,
     ROSIE_VACT_OPEN_MD,
     ROSIE_VACT_IMPORT_FILE,
@@ -103,13 +116,18 @@ typedef struct {
     RosieVaultUiMode mode;
     int              action_idx;
     int              template_idx;
-    bool             show_transcript;
+    RosieVaultTab    tab;
+    bool             show_transcript; /* kept in sync with `tab == ROSIE_VTAB_TRANSCRIPT` */
+    bool             delete_armed;    /* 2-step confirmation before permanent vault deletion */
+    bool             playing_audio;   /* toggles Play / Stop label */
 } RosieVaultUi;
 
 void        rosie_vault_ui_init(RosieVaultUi *ui);
 int         rosie_vault_ui_dock_count(const RosieVaultUi *ui);
 const char *rosie_vault_ui_dock_label(const RosieVaultUi *ui, int idx);
 void        rosie_vault_ui_dock_step(RosieVaultUi *ui, int delta);
+void        rosie_vault_ui_cycle_tab(RosieVaultUi *ui);
+const char *rosie_vault_ui_tab_name(RosieVaultTab tab);
 
 #ifdef __cplusplus
 }

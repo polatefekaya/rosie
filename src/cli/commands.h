@@ -51,8 +51,8 @@ int vox_cmd_pair(const char *config_path, const char *action, const char *arg);
 /* Inspect or remove local cached GGUF models (`status` | `remove`). */
 int vox_cmd_models(const char *config_path, const char *action);
 
-/* Local Meeting & System-Audio Mode (`hub|toggle|start|system|pause|bookmark|note|ask|miss|subtitles|stop|cancel|pick|list|transcribe`). */
-int vox_cmd_meeting(const char *config_path, const char *action, const char *arg1, const char *arg2);
+/* Local Meeting & System-Audio Mode (`hub|start|system|status|pause|bookmark|note|ask|miss|subtitles|stop|cancel|pick|list|show|search|delete|rename-speaker|speakers|transcribe`). */
+int vox_cmd_meeting(const char *config_path, const char *action, const char *arg1, const char *arg2, const char *arg3);
 
 /* Live Hybrid Desktop Agent (`run <goal>|hub|status|reply <text>|steer <note>|look [q]|approve|deny|pause|resume|stop`). */
 int vox_cmd_agent(const char *config_path, const char *action, const char *arg);

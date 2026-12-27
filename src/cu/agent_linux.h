@@ -86,4 +86,16 @@ bool     rosie_linux_agent_pick_web_anchor(RosieLinuxAgent *la, const char *prom
 bool     rosie_linux_agent_pick_native_anchor(RosieLinuxAgent *la, const char *intent,
                                               const char *out_yaml_path);
 
+/* Milestone 60: Reusable Dynamic Brain Text Synthesis & Decoupled Meeting Voice Host. */
+typedef bool (*RosieLinuxMeetingActiveFn)(void *userdata);
+typedef bool (*RosieLinuxMeetingHostCb)(int intent_id, const char *arg,
+                                        char *reply_out, size_t reply_cap, void *userdata);
+bool rosie_linux_agent_think_text(RosieLinuxAgent *la, const char *sys_prompt,
+                                  const char *user_prompt, int max_tokens,
+                                  char *out, size_t out_cap);
+void rosie_linux_agent_set_meeting_host(RosieLinuxAgent *la,
+                                        RosieLinuxMeetingActiveFn is_active_fn,
+                                        RosieLinuxMeetingHostCb   action_cb,
+                                        void                     *userdata);
+
 #endif /* ROSIE_CU_AGENT_LINUX_H */

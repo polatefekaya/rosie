@@ -1,0 +1,173 @@
+/* Pure C17 Portable Speaker Identity, Retroactive AHC Diarization & Multi-Prototype Voiceprint Vault.
+ *
+ * ZERO GLib / ZERO GTK / ZERO Wayland / ZERO Win32 dependencies — 100% portable C17 across
+ * Linux, Windows, and macOS.
+ *
+ * Architecture:
+ *   1. Neural ONNX Speaker Encoder (0 MB VRAM, CPU via shared `rosie_onnx.h`, Kaldi 80-bin fbank
+ *      for CAM++ / WeSpeaker ResNet34 / ECAPA-TDNN / ERes2NetV2) with automatic pure-C17 32-dim
+ *      FFT-mel + pitch acoustic fallback when no `.onnx` file is installed yet.
+ *   2. Per-Segment Embedding Observations + Retroactive Average-Linkage AHC Re-Clustering with
+ *      Quality Weighting (`duration * snr`), Overlap Exclusion, and Must-Link/Cannot-Link rules.
+ *   3. Persistent Multi-Prototype Voiceprint Vault (`~/.local/share/rosie/speakers.json`) with
+ *      margin-gated calibrated confidence tiers (`HIGH` -> "Alex", `MEDIUM` -> "Alex?", `NONE`).
+ */
+#ifndef ROSIE_CORE_SPEAKER_H
+#define ROSIE_CORE_SPEAKER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ROSIE_SPK_MAX_DIM      512
+#define ROSIE_SPK_DSP_DIM      32
+#define ROSIE_SPK_MAX_PROTOS   5
+#define ROSIE_SPK_MAX_PROFILES 64
+#define ROSIE_SPK_MAX_CLUSTERS 12
+
+typedef enum {
+    ROSIE_SPK_MATCH_NONE = 0,   /* Low confidence -> stay anonymous ("Speaker N") */
+    ROSIE_SPK_MATCH_MEDIUM,     /* Moderate confidence -> suggest ("Alex?") */
+    ROSIE_SPK_MATCH_HIGH        /* High confidence + margin -> auto-tag ("Alex") */
+} RosieSpkMatchTier;
+
+typedef struct {
+    char     name[64];
+    char     backend[16]; /* "onnx" or "dsp32" — prevents cross-backend cosine collisions */
+    uint32_t dim;
+    uint32_t n_protos;
+    float    protos[ROSIE_SPK_MAX_PROTOS][ROSIE_SPK_MAX_DIM];
+    uint32_t counts[ROSIE_SPK_MAX_PROTOS];
+    int64_t  updated_ts;
+} RosieSpeakerProfile;
+
+typedef struct {
+    RosieSpeakerProfile items[ROSIE_SPK_MAX_PROFILES];
+    size_t              count;
+} RosieSpeakerVault;
+
+typedef struct {
+    size_t   seg_idx;       /* Index into RosieMeetingRecord.segments */
+    uint32_t dim;
+    float    emb[ROSIE_SPK_MAX_DIM];
+    float    weight;        /* duration_s * snr_quality */
+    bool     is_you;        /* Hard hardware mic track (Cannot-Link vs remote clusters) */
+    bool     is_overlap;    /* Crosstalk/multi-voice segment (excluded from centroid drift) */
+    int      cluster_id;    /* 0 = You, 1..N = remote speaker cluster */
+    int      locked_group;  /* >0 when user explicitly assigned/merged this segment */
+    char     label[64];     /* Current assigned label ("You", "Alex", "Alex?", "Speaker 2") */
+} RosieSpkObs;
+
+typedef struct {
+    RosieSpkObs *obs;
+    size_t       count;
+    size_t       cap;
+    char         backend[16];
+    uint32_t     dim;
+    char         self_name[64];
+    /* Optional user-assigned cluster overrides: locked_group -> name */
+    char         locked_names[ROSIE_SPK_MAX_CLUSTERS][64];
+    int          next_locked_group;
+} RosieSpkSession;
+
+typedef struct RosieSpeakerEncoder RosieSpeakerEncoder;
+
+/* ---------- 1. Neural ONNX + Pure-C17 Fallback Speaker Encoder ---------- */
+
+/* Create encoder. Auto-discovers `.onnx` speaker model in `model_dir_opt` (or default
+ * `~/.local/share/rosie/models/speaker/`). Always succeeds (falls back cleanly to pure-C17
+ * 32-dim FFT acoustic voiceprint when no ONNX model is present). */
+RosieSpeakerEncoder *rosie_spk_encoder_new(const char *model_dir_opt);
+void                 rosie_spk_encoder_free(RosieSpeakerEncoder *enc);
+bool                 rosie_spk_encoder_is_neural(const RosieSpeakerEncoder *enc);
+const char          *rosie_spk_encoder_backend_name(const RosieSpeakerEncoder *enc);
+uint32_t             rosie_spk_encoder_dim(const RosieSpeakerEncoder *enc);
+
+/* Extract an L2-normalized embedding from 16 kHz mono F32 PCM (`n >= 4800` / 0.3 s).
+ * Writes estimated acoustic quality [0.1..1.0] to `*quality_out` and overlap flag to `*overlap_out`.
+ * Works even when `enc == NULL` (uses pure-C17 32-dim FFT fallback). */
+bool rosie_spk_encoder_extract(RosieSpeakerEncoder *enc,
+                               const float         *pcm,
+                               size_t               n,
+                               float               *emb_out,
+                               uint32_t            *dim_out,
+                               float               *quality_out,
+                               bool                *overlap_out);
+
+/* Pure-C17 80-bin Kaldi log-Mel filterbank extractor (16 kHz, 25 ms window, 10 ms hop, CMVN).
+ * Exposed for unit testing and shared neural audio models. Caller frees `*out_fbank`. */
+bool rosie_spk_compute_fbank80(const float *pcm, size_t n, float **out_fbank, size_t *out_frames);
+
+/* ---------- 2. Persistent Multi-Prototype Voiceprint Vault ---------- */
+
+char *rosie_spk_vault_default_path(void);
+void  rosie_spk_vault_init(RosieSpeakerVault *v);
+bool  rosie_spk_vault_load(RosieSpeakerVault *v, const char *path);
+bool  rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path);
+
+/* Enroll a unit-normalized embedding under `name` (deduplicates near-identical prototypes via
+ * EMA or populates one of `ROSIE_SPK_MAX_PROTOS` distinct exemplar slots for mic invariance). */
+bool rosie_spk_vault_enroll(RosieSpeakerVault *v,
+                            const char        *name,
+                            const char        *backend,
+                            const float       *emb,
+                            uint32_t           dim);
+
+/* Delete or rename a profile in the vault. */
+bool rosie_spk_vault_delete(RosieSpeakerVault *v, const char *name);
+bool rosie_spk_vault_rename(RosieSpeakerVault *v, const char *old_name, const char *new_name);
+
+/* Match a query embedding against all same-backend profiles with margin-gated confidence.
+ * Returns matched tier and writes winning profile name & cosine similarity. */
+RosieSpkMatchTier rosie_spk_vault_match(const RosieSpeakerVault *v,
+                                        const char              *backend,
+                                        const float             *emb,
+                                        uint32_t                 dim,
+                                        char                    *name_out,
+                                        size_t                   name_cap,
+                                        float                   *sim_out);
+
+/* ---------- 3. Per-Meeting Two-Phase Diarization Session (Online + Retroactive AHC) ---------- */
+
+void rosie_spk_session_init(RosieSpkSession *s, const char *backend, uint32_t dim, const char *self_name_opt);
+void rosie_spk_session_clear(RosieSpkSession *s);
+
+/* Phase 1 (Live Online): record segment observation and assign an immediate best speaker label. */
+bool rosie_spk_session_add_obs(RosieSpkSession         *s,
+                               size_t                   seg_idx,
+                               const float             *emb,
+                               uint32_t                 dim,
+                               float                    duration_s,
+                               float                    quality,
+                               bool                     is_you,
+                               bool                     is_overlap,
+                               const RosieSpeakerVault *vault_opt,
+                               char                    *label_out,
+                               size_t                   label_cap,
+                               RosieSpkMatchTier       *tier_out);
+
+/* Phase 2 (Retroactive Global AHC): re-cluster ALL non-overlap remote observations using
+ * Average-Linkage Agglomerative Hierarchical Clustering + 1-to-1 margin-gated vault matching.
+ * Returns count of observations whose label changed (caller syncs `RosieMeetingRecord`!). */
+size_t rosie_spk_session_recluster(RosieSpkSession *s, const RosieSpeakerVault *vault_opt);
+
+/* Retroactively rename a speaker label in the session, lock Must-Link for all its segments,
+ * and enroll its cleanest exemplars into `vault_opt` (and persist if `vault_path_opt != NULL`). */
+size_t rosie_spk_session_rename_and_enroll(RosieSpkSession   *s,
+                                           const char        *old_label,
+                                           const char        *new_name,
+                                           RosieSpeakerVault *vault_opt,
+                                           const char        *vault_path_opt);
+
+/* Cosine similarity helper for unit-normalized vectors. */
+float rosie_spk_cosine(const float *a, const float *b, uint32_t dim);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ROSIE_CORE_SPEAKER_H */

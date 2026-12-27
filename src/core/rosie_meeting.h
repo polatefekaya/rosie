@@ -35,6 +35,12 @@ typedef struct {
 } RosieMeetingBookmark;
 
 typedef struct {
+    int64_t offset_ms;
+    char   *question;
+    char   *answer;
+} RosieMeetingQa;
+
+typedef struct {
     char                   *id;             /* "YYYY-MM-DD_HH-MM-SS" */
     char                   *title;          /* Auto-generated or user title */
     int64_t                 created_ts;     /* Unix wall seconds */
@@ -47,6 +53,7 @@ typedef struct {
     RosieVec                segments;       /* owns RosieMeetingSegment* */
     RosieVec                notes;          /* owns RosieMeetingNote* */
     RosieVec                bookmarks;      /* owns RosieMeetingBookmark* */
+    RosieVec                qas;            /* owns RosieMeetingQa* (persisted mid-call Q&A!) */
 } RosieMeetingRecord;
 
 /* Resolve meeting vault directory (~/.local/share/rosie/meetings or cfg->meeting_export_dir).
@@ -91,6 +98,31 @@ bool rosie_meeting_append_bookmark(
     int64_t             offset_ms,
     const char         *image_rel,
     const char         *caption
+);
+
+bool rosie_meeting_append_qa(
+    const char         *vault_dir,
+    RosieMeetingRecord *r,
+    int64_t             offset_ms,
+    const char         *question,
+    const char         *answer
+);
+
+/* Retroactively rename every segment/summary/action occurrence of `old_name` to `new_name`
+ * (appends crash-safe JSONL event + refreshes Obsidian Markdown atomically). Returns updated count. */
+size_t rosie_meeting_rename_speaker(
+    const char         *vault_dir,
+    RosieMeetingRecord *r,
+    const char         *old_name,
+    const char         *new_name
+);
+
+/* Retroactively relabel a single segment (used by AHC re-clustering). */
+bool rosie_meeting_relabel_segment(
+    const char         *vault_dir,
+    RosieMeetingRecord *r,
+    size_t              seg_idx,
+    const char         *new_speaker
 );
 
 bool rosie_meeting_set_summary(
@@ -152,6 +184,26 @@ char *rosie_meeting_build_qa_user(
     const char               *question,
     int64_t                   recent_only_ms
 );
+/* Live-clock variant: pass `live_now_ms` so "What did I miss?" slices accurately during active calls
+ * even before `r->duration_ms` is finalized, with a safe 20 KB rolling context cap. */
+char *rosie_meeting_build_qa_user_at(
+    const RosieMeetingRecord *r,
+    const char               *question,
+    int64_t                   recent_only_ms,
+    int64_t                   live_now_ms
+);
+
+/* Cross-Meeting Local Vault RAG: ranks saved meetings matching `query` and formats a crisp
+ * `<= out_cap` grounded context block for Rosie Chat (returns bytes written, 0 if no match). */
+size_t rosie_meeting_build_vault_rag_context(
+    const char *vault_dir,
+    const char *query,
+    char       *out,
+    size_t      out_cap
+);
+
+/* Lightweight pure-C17 detector for high-signal moments (decisions, deadlines, action commitments). */
+bool rosie_meeting_detect_key_moment(const char *text);
 
 /* Build 0-VRAM Vision Bookmark prompt (Gemma 4 Audio + Vision on active slide + recent 30 s audio). */
 char *rosie_meeting_build_bookmark_system(const RosieConfig *cfg);

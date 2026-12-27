@@ -18,6 +18,7 @@
 #include "core/rosie_workflow_state.h"
 #include "core/rosie_os_services.h"
 #include "core/rosie_sound.h"
+#include "core/rosie_speaker.h"
 #include "core/rosie_tls.h"
 #include "core/rosie_tts.h"
 #include "deliver.h"
@@ -1155,9 +1156,34 @@ int vox_cmd_snippet(const char *config_path, const char *action, const char *tri
     return 0;
 }
 
-int vox_cmd_meeting(const char *config_path, const char *action, const char *arg1, const char *arg2) {
+static char *resolve_meeting_id_alloc(const char *vdir, const char *id_or_latest) {
+    if (!vdir || !id_or_latest || !*id_or_latest) return NULL;
+    if (g_ascii_strcasecmp(id_or_latest, "latest") == 0 || g_ascii_strcasecmp(id_or_latest, "last") == 0) {
+        RosieVec recs;
+        rosie_meeting_vault_list(vdir, &recs);
+        char *res = NULL;
+        if (recs.len > 0u) {
+            const RosieMeetingRecord *r = (const RosieMeetingRecord *)recs.items[0];
+            if (r && r->id) res = rosie_strdup(r->id);
+        }
+        rosie_vec_clear(&recs);
+        return res;
+    }
+    return rosie_strdup(id_or_latest);
+}
+
+int vox_cmd_meeting(const char *config_path, const char *action, const char *arg1, const char *arg2, const char *arg3) {
     g_autofree char *cfg_file = config_path ? g_strdup(config_path) : vox_config_default_path();
     const char *act = (action && *action) ? action : "hub";
+
+    if (g_ascii_strcasecmp(act, "status") == 0) {
+        char *spath = vox_meeting_status_path();
+        char *raw = spath ? rosie_fs_read_file(spath, NULL) : NULL;
+        printf("%s\n", (raw && *raw) ? raw : "{\"active\":false}");
+        free(raw);
+        free(spath);
+        return 0;
+    }
 
     if (g_ascii_strcasecmp(act, "pick") == 0 || g_ascii_strcasecmp(act, "vault") == 0) {
         VoxPaths paths = {0};
@@ -1222,6 +1248,201 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
         return 0;
     }
 
+    if (g_ascii_strcasecmp(act, "show") == 0) {
+        if (!arg1 || !*arg1) {
+            fprintf(stderr, "Usage: rosie meeting show <id|latest>\n");
+            return 1;
+        }
+        VoxConfig cfg = {0};
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        char *vdir = rosie_meeting_vault_dir(&cfg);
+        char *id   = resolve_meeting_id_alloc(vdir, arg1);
+        int rc = 1;
+        if (id) {
+            char *mp = rosie_meeting_md_path(vdir, id);
+            char *md = mp ? rosie_fs_read_file(mp, NULL) : NULL;
+            if (!md) {
+                RosieMeetingRecord rec;
+                rosie_meeting_record_init(&rec);
+                if (rosie_meeting_load(vdir, id, &rec)) {
+                    rosie_meeting_export_markdown(vdir, &rec);
+                    md = mp ? rosie_fs_read_file(mp, NULL) : NULL;
+                }
+                rosie_meeting_record_clear(&rec);
+            }
+            if (md) {
+                printf("%s\n", md);
+                rc = 0;
+                free(md);
+            } else {
+                fprintf(stderr, "rosie-meeting: meeting '%s' not found in %s\n", id, vdir);
+            }
+            free(mp);
+            free(id);
+        } else {
+            fprintf(stderr, "rosie-meeting: no meetings in %s\n", vdir);
+        }
+        free(vdir);
+        vox_config_clear(&cfg);
+        return rc;
+    }
+
+    if (g_ascii_strcasecmp(act, "search") == 0) {
+        if (!arg1 || !*arg1) {
+            fprintf(stderr, "Usage: rosie meeting search <query>\n");
+            return 1;
+        }
+        VoxConfig cfg = {0};
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        char *vdir = rosie_meeting_vault_dir(&cfg);
+        RosieVec recs;
+        rosie_meeting_vault_list(vdir, &recs);
+        size_t hits = 0u;
+        for (size_t i = 0u; i < recs.len; i++) {
+            const RosieMeetingRecord *r = (const RosieMeetingRecord *)recs.items[i];
+            if (rosie_meeting_matches_query(r, arg1)) {
+                char dur[24];
+                rosie_meeting_fmt_time(r->duration_ms, dur, sizeof(dur));
+                printf("  [%s · %s] %s\n", r->id, dur, r->title ? r->title : r->id);
+                hits++;
+            }
+        }
+        if (hits == 0u) printf("No meetings matched '%s'.\n", arg1);
+        rosie_vec_clear(&recs);
+        free(vdir);
+        vox_config_clear(&cfg);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "delete") == 0 || g_ascii_strcasecmp(act, "rm") == 0) {
+        if (!arg1 || !*arg1) {
+            fprintf(stderr, "Usage: rosie meeting delete <id>\n");
+            return 1;
+        }
+        VoxConfig cfg = {0};
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        char *vdir = rosie_meeting_vault_dir(&cfg);
+        char *jp   = rosie_meeting_jsonl_path(vdir, arg1);
+        bool exists = jp && rosie_fs_exists(jp);
+        free(jp);
+        int rc = 1;
+        if (exists && rosie_meeting_delete(vdir, arg1)) {
+            printf("Deleted meeting %s\n", arg1);
+            rc = 0;
+        } else {
+            fprintf(stderr, "rosie-meeting: meeting '%s' not found\n", arg1);
+        }
+        free(vdir);
+        vox_config_clear(&cfg);
+        return rc;
+    }
+
+    if (g_ascii_strcasecmp(act, "rename-speaker") == 0) {
+        if (!arg1 || !*arg1 || !arg2 || !*arg2 || !arg3 || !*arg3) {
+            fprintf(stderr, "Usage: rosie meeting rename-speaker <id|latest|live> <old_speaker> <new_name>\n");
+            return 1;
+        }
+        if (g_ascii_strcasecmp(arg1, "live") == 0 || g_ascii_strcasecmp(arg1, "active") == 0) {
+            VoxPaths p = {0};
+            vox_paths_init(&p);
+            g_autofree char *payload = g_strdup_printf("rename-speaker %s|%s", arg2, arg3);
+            bool ok = vox_write_atomic(p.meeting_cmd, payload);
+            vox_paths_clear(&p);
+            if (ok) printf("Sent live speaker rename '%s' -> '%s' to Rosie daemon.\n", arg2, arg3);
+            return ok ? 0 : 1;
+        }
+        VoxConfig cfg = {0};
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        char *vdir = rosie_meeting_vault_dir(&cfg);
+        char *id   = resolve_meeting_id_alloc(vdir, arg1);
+        int rc = 1;
+        if (id) {
+            RosieMeetingRecord rec;
+            rosie_meeting_record_init(&rec);
+            if (rosie_meeting_load(vdir, id, &rec)) {
+                size_t chg = rosie_meeting_rename_speaker(vdir, &rec, arg2, arg3);
+                char *sp_path = rosie_spk_vault_default_path();
+                if (sp_path) {
+                    RosieSpeakerVault sv;
+                    rosie_spk_vault_init(&sv);
+                    if (rosie_spk_vault_load(&sv, sp_path) &&
+                        rosie_spk_vault_rename(&sv, arg2, arg3)) {
+                        rosie_spk_vault_save(&sv, sp_path);
+                    }
+                    free(sp_path);
+                }
+                printf("Renamed '%s' -> '%s' in %s (%zu segments updated)\n", arg2, arg3, id, chg);
+                rc = 0;
+            } else {
+                fprintf(stderr, "rosie-meeting: meeting '%s' not found\n", id);
+            }
+            rosie_meeting_record_clear(&rec);
+            free(id);
+        }
+        free(vdir);
+        vox_config_clear(&cfg);
+        return rc;
+    }
+
+    if (g_ascii_strcasecmp(act, "speakers") == 0) {
+        char *sp_path = rosie_spk_vault_default_path();
+        RosieSpeakerVault sv;
+        rosie_spk_vault_init(&sv);
+        if (sp_path) rosie_spk_vault_load(&sv, sp_path);
+
+        if (arg1 && g_ascii_strcasecmp(arg1, "setup") == 0) {
+            const char *home = g_get_home_dir();
+            g_autofree char *mdir = g_build_filename(home ? home : ".", ".local", "share", "rosie", "models", "speaker", NULL);
+            g_autofree char *mpath = g_build_filename(mdir, "campplus.onnx", NULL);
+            rosie_fs_mkdir_p(mdir);
+            printf("Downloading WeSpeaker CAM++ ONNX speaker encoder (~28 MB, Apache-2.0, 0 MB VRAM) -> %s\n", mpath);
+            const char *url = "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx";
+            const char *argv[] = {"curl", "-fSL", "-o", mpath, url, NULL};
+            int st = 0;
+            GError *err = NULL;
+            bool ok = g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &st, &err);
+            if (!ok || st != 0) {
+                fprintf(stderr, "Failed to download CAM++ ONNX speaker model: %s\n", err ? err->message : "curl failed");
+                if (err) g_error_free(err);
+                free(sp_path);
+                return 1;
+            }
+            RosieSpeakerEncoder *test_enc = rosie_spk_encoder_new(mdir);
+            printf("Installed neural speaker encoder: backend=%s dim=%u (restart rosie.service to activate)\n",
+                   rosie_spk_encoder_backend_name(test_enc), rosie_spk_encoder_dim(test_enc));
+            rosie_spk_encoder_free(test_enc);
+            free(sp_path);
+            return 0;
+        }
+
+        if (arg1 && (g_ascii_strcasecmp(arg1, "rm") == 0 || g_ascii_strcasecmp(arg1, "delete") == 0)) {
+            if (!arg2 || !*arg2) {
+                fprintf(stderr, "Usage: rosie meeting speakers rm <name>\n");
+                free(sp_path);
+                return 1;
+            }
+            bool ok = rosie_spk_vault_delete(&sv, arg2) && sp_path && rosie_spk_vault_save(&sv, sp_path);
+            if (ok) printf("Removed speaker voiceprint '%s'\n", arg2);
+            else    fprintf(stderr, "Speaker '%s' not found in voiceprint vault\n", arg2);
+            free(sp_path);
+            return ok ? 0 : 1;
+        }
+
+        RosieSpeakerEncoder *enc = rosie_spk_encoder_new(NULL);
+        printf("Rosie Speaker Voiceprints (%zu profile%s, encoder=%s %u-dim):\n",
+               sv.count, sv.count == 1 ? "" : "s",
+               rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc));
+        for (size_t i = 0u; i < sv.count; i++) {
+            const RosieSpeakerProfile *pr = &sv.items[i];
+            printf("  %2zu. %-24s  [%s · %u-dim · %u prototype%s]\n",
+                   i + 1u, pr->name, pr->backend, pr->dim, pr->n_protos,
+                   pr->n_protos == 1u ? "" : "s");
+        }
+        rosie_spk_encoder_free(enc);
+        free(sp_path);
+        return 0;
+    }
+
     if (g_ascii_strcasecmp(act, "transcribe") == 0) {
         if (!arg1 || !*arg1) {
             /* No file argument -> open native GTK4 File Chooser via running daemon! */
@@ -1230,6 +1451,12 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
             bool ok = vox_write_atomic(p.meeting_cmd, "transcribe-pick");
             vox_paths_clear(&p);
             return ok ? 0 : 1;
+        }
+        /* Try warm Daemon RPC first (0 duplicate VRAM, ~2 s instead of 16 s cold load!) */
+        char rpc_out[512] = "";
+        if (vox_meeting_rpc_transcribe_via_daemon(arg1, arg2, rpc_out, sizeof(rpc_out))) {
+            printf("Transcribed (warm daemon): %s\n", rpc_out);
+            return 0;
         }
         VoxConfig cfg = {0};
         vox_config_load(&cfg, cfg_file, NULL, NULL);

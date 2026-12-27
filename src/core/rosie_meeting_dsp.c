@@ -122,6 +122,7 @@ void rosie_track_chunker_init(RosieTrackChunker *c) {
     c->min_chunk_ms   = 2400;
     c->pause_flush_ms = 900;
     c->max_chunk_ms   = 22000;
+    c->overlap_ms     = 1200;
     c->speech_thresh  = 0.012f;
 }
 
@@ -229,7 +230,31 @@ bool rosie_track_chunker_feed(
 
     int total_ms = (int)((c->len * 1000) / ROSIE_MEETING_SR);
     if (total_ms >= c->max_chunk_ms) {
-        return chunker_emit(c, out_pcm, out_len, out_start_ms);
+        /* Hard upper cap hit mid-monologue: emit chunk AND retain `overlap_ms` pre-roll tail
+         * so words right at the 22 s boundary are NEVER chopped in half! */
+        size_t keep_n = (c->overlap_ms > 0)
+                      ? (size_t)(((int64_t)c->overlap_ms * ROSIE_MEETING_SR) / 1000)
+                      : 0u;
+        if (keep_n >= c->len) keep_n = 0u;
+        float *tail_copy = NULL;
+        if (keep_n > 0u) {
+            tail_copy = (float *)malloc(keep_n * sizeof(float));
+            if (tail_copy) memcpy(tail_copy, c->pcm + (c->len - keep_n), keep_n * sizeof(float));
+            else keep_n = 0u;
+        }
+        int64_t next_start = now_ms - (int64_t)((keep_n * 1000u) / ROSIE_MEETING_SR);
+        if (next_start < 0) next_start = 0;
+        bool emitted = chunker_emit(c, out_pcm, out_len, out_start_ms);
+        if (tail_copy && keep_n > 0u) {
+            if (chunker_append(c, tail_copy, keep_n)) {
+                c->in_speech = true;
+                c->chunk_start_ms = next_start;
+                c->speech_frames = (int)((keep_n * 1000u) / ROSIE_MEETING_SR);
+                c->silence_frames = 0;
+            }
+            free(tail_copy);
+        }
+        return emitted;
     }
     return false;
 }
@@ -847,4 +872,45 @@ bool rosie_meeting_decode_audio_file(const char *path, float **out_pcm, size_t *
     *out_pcm = pcm;
     *out_len = len;
     return true;
+}
+
+/* =========================================================================
+ * 6. Sample-Aligned Dual-Track Soft-Clip Mixer
+ * ========================================================================= */
+
+void rosie_dual_mixer_init(RosieDualTrackMixer *m) {
+    if (m) memset(m, 0, sizeof(*m));
+}
+
+void rosie_dual_mixer_push_mic(RosieDualTrackMixer *m, const float *mic_pcm, size_t n) {
+    if (!m || !mic_pcm || n == 0u) return;
+    for (size_t i = 0u; i < n; i++) {
+        m->mic_ring[m->mic_write] = mic_pcm[i];
+        m->mic_write = (m->mic_write + 1u) % ROSIE_DUAL_MIX_RING;
+        if (m->mic_avail < ROSIE_DUAL_MIX_RING) {
+            m->mic_avail++;
+        } else {
+            /* Drop oldest mic sample if system stream stalled */
+            m->mic_read = (m->mic_read + 1u) % ROSIE_DUAL_MIX_RING;
+        }
+    }
+}
+
+void rosie_dual_mixer_mix_sys(RosieDualTrackMixer *m, const float *sys_pcm, size_t n, float *mixed_out) {
+    if (!sys_pcm || !mixed_out || n == 0u) return;
+    if (!m || m->mic_avail == 0u) {
+        memcpy(mixed_out, sys_pcm, n * sizeof(float));
+        return;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        float mic_s = 0.0f;
+        if (m->mic_avail > 0u) {
+            mic_s = m->mic_ring[m->mic_read];
+            m->mic_read = (m->mic_read + 1u) % ROSIE_DUAL_MIX_RING;
+            m->mic_avail--;
+        }
+        float sum = sys_pcm[i] + mic_s;
+        /* Soft-clip only above +/-0.85 so normal speech stays 100% linear */
+        mixed_out[i] = (fabsf(sum) <= 0.85f) ? sum : tanhf(sum);
+    }
 }

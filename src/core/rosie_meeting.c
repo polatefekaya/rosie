@@ -125,12 +125,21 @@ static void bookmark_free(void *ptr) {
     free(b);
 }
 
+static void qa_free(void *ptr) {
+    RosieMeetingQa *q = (RosieMeetingQa *)ptr;
+    if (!q) return;
+    free(q->question);
+    free(q->answer);
+    free(q);
+}
+
 void rosie_meeting_record_init(RosieMeetingRecord *r) {
     if (!r) return;
     memset(r, 0, sizeof(*r));
     rosie_vec_init(&r->segments, segment_free);
     rosie_vec_init(&r->notes, note_free);
     rosie_vec_init(&r->bookmarks, bookmark_free);
+    rosie_vec_init(&r->qas, qa_free);
 }
 
 void rosie_meeting_record_clear(RosieMeetingRecord *r) {
@@ -144,6 +153,7 @@ void rosie_meeting_record_clear(RosieMeetingRecord *r) {
     rosie_vec_clear(&r->segments);
     rosie_vec_clear(&r->notes);
     rosie_vec_clear(&r->bookmarks);
+    rosie_vec_clear(&r->qas);
     memset(r, 0, sizeof(*r));
 }
 
@@ -332,6 +342,7 @@ bool rosie_meeting_append_segment(
     return ok;
 }
 
+
 bool rosie_meeting_append_note(
     const char         *vault_dir,
     RosieMeetingRecord *r,
@@ -356,6 +367,7 @@ bool rosie_meeting_append_note(
     if (ok) rosie_meeting_export_markdown(vault_dir, r);
     return ok;
 }
+
 
 bool rosie_meeting_append_bookmark(
     const char         *vault_dir,
@@ -388,6 +400,7 @@ bool rosie_meeting_append_bookmark(
     if (ok) rosie_meeting_export_markdown(vault_dir, r);
     return ok;
 }
+
 
 bool rosie_meeting_set_summary(
     const char         *vault_dir,
@@ -430,6 +443,126 @@ bool rosie_meeting_set_summary(
     bool ok = append_jsonl_line(vault_dir, r->id, line.data);
     rosie_str_clear(&line);
     if (ok) rosie_meeting_export_markdown(vault_dir, r);
+    return ok;
+}
+
+bool rosie_meeting_append_qa(
+    const char         *vault_dir,
+    RosieMeetingRecord *r,
+    int64_t             offset_ms,
+    const char         *question,
+    const char         *answer
+) {
+    if (!vault_dir || !r || !r->id || !answer || !*answer) return false;
+    RosieMeetingQa *q = (RosieMeetingQa *)calloc(1, sizeof(RosieMeetingQa));
+    if (!q) return false;
+    q->offset_ms = offset_ms < 0 ? 0 : offset_ms;
+    q->question  = rosie_strdup((question && *question) ? question : "What did I miss?");
+    q->answer    = rosie_strdup(answer);
+    rosie_vec_push(&r->qas, q);
+
+    RosieStr line;
+    rosie_str_init(&line, strlen(answer) + 160);
+    rosie_str_append_fmt(&line, "{\"type\":\"qa\",\"ms\":%lld,\"q\":", (long long)q->offset_ms);
+    append_json_str(&line, q->question);
+    rosie_str_append(&line, ",\"a\":");
+    append_json_str(&line, q->answer);
+    rosie_str_append_char(&line, '}');
+    bool ok = append_jsonl_line(vault_dir, r->id, line.data);
+    rosie_str_clear(&line);
+    if (ok) rosie_meeting_export_markdown(vault_dir, r);
+    return ok;
+}
+
+static bool ascii_strncaseeq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        if (!a[i] || !b[i]) return false;
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+    }
+    return true;
+}
+
+static char *replace_speaker_text_alloc(const char *src, const char *old_name, const char *new_name) {
+    if (!src || !old_name || !*old_name || !new_name) return src ? rosie_strdup(src) : NULL;
+    size_t olen = strlen(old_name);
+    RosieStr out;
+    rosie_str_init(&out, strlen(src) + 64);
+    const char *p = src;
+    while (*p) {
+        if (ascii_strncaseeq(p, old_name, olen)) {
+            bool left_ok  = (p == src || !isalnum((unsigned char)p[-1]));
+            bool right_ok = (!isalnum((unsigned char)p[olen]));
+            if (left_ok && right_ok) {
+                rosie_str_append(&out, new_name);
+                p += olen;
+                continue;
+            }
+        }
+        rosie_str_append_char(&out, *p++);
+    }
+    return rosie_str_take(&out);
+}
+
+size_t rosie_meeting_rename_speaker(
+    const char         *vault_dir,
+    RosieMeetingRecord *r,
+    const char         *old_name,
+    const char         *new_name
+) {
+    if (!vault_dir || !r || !r->id || !old_name || !*old_name || !new_name || !*new_name) return 0u;
+    size_t updated = 0u;
+    for (size_t i = 0u; i < r->segments.len; i++) {
+        RosieMeetingSegment *seg = (RosieMeetingSegment *)r->segments.items[i];
+        if (seg && seg->speaker && rosie_str_ieq(seg->speaker, old_name)) {
+            free(seg->speaker);
+            seg->speaker = rosie_strdup(new_name);
+            updated++;
+        }
+    }
+    if (r->summary_md && *r->summary_md) {
+        char *ns = replace_speaker_text_alloc(r->summary_md, old_name, new_name);
+        if (ns) { free(r->summary_md); r->summary_md = ns; }
+    }
+    if (r->action_items_md && *r->action_items_md) {
+        char *na = replace_speaker_text_alloc(r->action_items_md, old_name, new_name);
+        if (na) { free(r->action_items_md); r->action_items_md = na; }
+    }
+    if (updated > 0u) {
+        RosieStr line;
+        rosie_str_init(&line, 160);
+        rosie_str_append(&line, "{\"type\":\"rename_speaker\",\"old\":");
+        append_json_str(&line, old_name);
+        rosie_str_append(&line, ",\"new\":");
+        append_json_str(&line, new_name);
+        rosie_str_append_char(&line, '}');
+        (void)append_jsonl_line(vault_dir, r->id, line.data);
+        rosie_str_clear(&line);
+        (void)rosie_meeting_export_markdown(vault_dir, r);
+    }
+    return updated;
+}
+
+bool rosie_meeting_relabel_segment(
+    const char         *vault_dir,
+    RosieMeetingRecord *r,
+    size_t              seg_idx,
+    const char         *new_speaker
+) {
+    if (!vault_dir || !r || !r->id || seg_idx >= r->segments.len || !new_speaker || !*new_speaker) {
+        return false;
+    }
+    RosieMeetingSegment *seg = (RosieMeetingSegment *)r->segments.items[seg_idx];
+    if (!seg || (seg->speaker && strcmp(seg->speaker, new_speaker) == 0)) return false;
+    free(seg->speaker);
+    seg->speaker = rosie_strdup(new_speaker);
+
+    RosieStr line;
+    rosie_str_init(&line, 128);
+    rosie_str_append_fmt(&line, "{\"type\":\"relabel_seg\",\"idx\":%zu,\"speaker\":", seg_idx);
+    append_json_str(&line, new_speaker);
+    rosie_str_append_char(&line, '}');
+    bool ok = append_jsonl_line(vault_dir, r->id, line.data);
+    rosie_str_clear(&line);
     return ok;
 }
 
@@ -508,6 +641,18 @@ bool rosie_meeting_export_markdown(const char *vault_dir, const RosieMeetingReco
                 rosie_str_append_fmt(&md, "%s\n\n", b->caption);
             }
         }
+    }
+
+    if (r->qas.len > 0) {
+        rosie_str_append(&md, "## Q&A\n\n");
+        for (size_t i = 0; i < r->qas.len; i++) {
+            const RosieMeetingQa *q = (const RosieMeetingQa *)r->qas.items[i];
+            char tb[24];
+            rosie_meeting_fmt_time(q->offset_ms, tb, sizeof(tb));
+            rosie_str_append_fmt(&md, "- `[%s]` **Q:** %s\n  - **A:** %s\n",
+                                 tb, q->question ? q->question : "", q->answer ? q->answer : "");
+        }
+        rosie_str_append_char(&md, '\n');
     }
 
     rosie_str_append(&md, "## Transcript\n\n");
@@ -629,6 +774,55 @@ bool rosie_meeting_load(const char *vault_dir, const char *id, RosieMeetingRecor
             if (sm) { free(out->summary_md); out->summary_md = sm; }
             char *ac = rosie_json_extract_string(line, "actions");
             if (ac) { free(out->action_items_md); out->action_items_md = ac; }
+        } else if (rosie_str_eq(type, "qa")) {
+            char *a = rosie_json_extract_string(line, "a");
+            if (a && *a) {
+                RosieMeetingQa *q = (RosieMeetingQa *)calloc(1, sizeof(RosieMeetingQa));
+                if (q) {
+                    int64_t ms = 0;
+                    rosie_json_extract_int64(line, "ms", &ms);
+                    q->offset_ms = ms;
+                    q->question  = rosie_json_extract_string(line, "q");
+                    if (!q->question) q->question = rosie_strdup("Question");
+                    q->answer    = a;
+                    rosie_vec_push(&out->qas, q);
+                } else {
+                    free(a);
+                }
+            } else {
+                free(a);
+            }
+        } else if (rosie_str_eq(type, "rename_speaker")) {
+            char *on = rosie_json_extract_string(line, "old");
+            char *nn = rosie_json_extract_string(line, "new");
+            if (on && *on && nn && *nn) {
+                for (size_t i = 0u; i < out->segments.len; i++) {
+                    RosieMeetingSegment *seg = (RosieMeetingSegment *)out->segments.items[i];
+                    if (seg && seg->speaker && rosie_str_ieq(seg->speaker, on)) {
+                        free(seg->speaker);
+                        seg->speaker = rosie_strdup(nn);
+                    }
+                }
+                if (out->summary_md) {
+                    char *ns = replace_speaker_text_alloc(out->summary_md, on, nn);
+                    if (ns) { free(out->summary_md); out->summary_md = ns; }
+                }
+                if (out->action_items_md) {
+                    char *na = replace_speaker_text_alloc(out->action_items_md, on, nn);
+                    if (na) { free(out->action_items_md); out->action_items_md = na; }
+                }
+            }
+            free(on);
+            free(nn);
+        } else if (rosie_str_eq(type, "relabel_seg")) {
+            int64_t sidx = -1;
+            char *spk = rosie_json_extract_string(line, "speaker");
+            if (rosie_json_extract_int64(line, "idx", &sidx) && sidx >= 0 &&
+                (size_t)sidx < out->segments.len && spk && *spk) {
+                RosieMeetingSegment *seg = (RosieMeetingSegment *)out->segments.items[(size_t)sidx];
+                if (seg) { free(seg->speaker); seg->speaker = spk; spk = NULL; }
+            }
+            free(spk);
         }
         free(type);
     }
@@ -909,7 +1103,23 @@ void rosie_meeting_parse_summary_output(
                    rosie_str_ieq(trim, "## Action Items")) {
             mode = 2;
         } else if (mode == 2) {
-            if (*trim && !rosie_str_ieq(trim, "None") && !rosie_str_ieq(trim, "- None")) {
+            /* Filter out empty/placeholder action items like "- [ ] None: None", "- [ ] N/A", "None mentioned" */
+            char *low_a = rosie_utf8_tolower(trim);
+            bool is_empty_act = !*trim || !low_a ||
+                rosie_str_ieq(trim, "none") || rosie_str_ieq(trim, "- none") ||
+                rosie_str_ieq(trim, "* none") || rosie_str_ieq(trim, "none.") ||
+                rosie_str_ieq(trim, "n/a") || rosie_str_ieq(trim, "- n/a") ||
+                strstr(low_a, "none: none") != NULL ||
+                rosie_str_ieq(low_a, "- [ ] none") ||
+                rosie_str_ieq(low_a, "- [ ] n/a") ||
+                rosie_str_ieq(low_a, "- [ ] none.") ||
+                rosie_str_ieq(low_a, "none mentioned") ||
+                rosie_str_ieq(low_a, "none mentioned.") ||
+                rosie_str_ieq(low_a, "- none mentioned") ||
+                rosie_str_ieq(low_a, "no action items") ||
+                rosie_str_ieq(low_a, "no action items.");
+            free(low_a);
+            if (!is_empty_act) {
                 if (actions.len > 0) rosie_str_append_char(&actions, '\n');
                 rosie_str_append(&actions, cursor);
             }
@@ -943,16 +1153,27 @@ char *rosie_meeting_build_qa_system(void) {
     );
 }
 
-char *rosie_meeting_build_qa_user(
+char *rosie_meeting_build_qa_user_at(
     const RosieMeetingRecord *r,
     const char               *question,
-    int64_t                   recent_only_ms
+    int64_t                   recent_only_ms,
+    int64_t                   live_now_ms
 ) {
     RosieStr s;
     rosie_str_init(&s, 4096);
+
+    int64_t ref_ms = live_now_ms;
+    if (r) {
+        if (r->duration_ms > ref_ms) ref_ms = r->duration_ms;
+        if (r->segments.len > 0) {
+            const RosieMeetingSegment *last = (const RosieMeetingSegment *)r->segments.items[r->segments.len - 1];
+            int64_t end_ms = last->offset_ms + last->duration_ms;
+            if (end_ms > ref_ms) ref_ms = end_ms;
+        }
+    }
     int64_t cutoff = 0;
-    if (r && recent_only_ms > 0 && r->duration_ms > recent_only_ms) {
-        cutoff = r->duration_ms - recent_only_ms;
+    if (recent_only_ms > 0 && ref_ms > recent_only_ms) {
+        cutoff = ref_ms - recent_only_ms;
     }
 
     if (r && r->summary_md && *r->summary_md && recent_only_ms <= 0) {
@@ -983,10 +1204,25 @@ char *rosie_meeting_build_qa_user(
         rosie_str_append_char(&s, '\n');
     }
     rosie_str_append(&s, "=== TRANSCRIPT ===\n");
-    if (r) {
-        for (size_t i = 0; i < r->segments.len; i++) {
+    if (r && r->segments.len > 0) {
+        /* Cap transcript portion at 20 KB newest-first so 1-hour calls never overflow local LLM ctx! */
+        const size_t budget = 20000u;
+        size_t start_idx = r->segments.len;
+        size_t acc = 0u;
+        for (size_t i = r->segments.len; i > 0; i--) {
+            const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i - 1];
+            if (seg->offset_ms + seg->duration_ms < cutoff) break;
+            size_t need = strlen(seg->text) + 32u;
+            if (acc + need > budget && start_idx < r->segments.len) break;
+            acc += need;
+            start_idx = i - 1;
+        }
+        if (start_idx > 0 && cutoff == 0) {
+            rosie_str_append(&s, "[...earlier segments omitted for context length...]\n");
+        }
+        for (size_t i = start_idx; i < r->segments.len; i++) {
             const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
-            if (seg->offset_ms < cutoff) continue;
+            if (seg->offset_ms + seg->duration_ms < cutoff) continue;
             char tb[24];
             rosie_meeting_fmt_time(seg->offset_ms, tb, sizeof(tb));
             rosie_str_append_fmt(&s, "[%s] %s: %s\n", tb, seg->speaker, seg->text);
@@ -995,6 +1231,185 @@ char *rosie_meeting_build_qa_user(
     rosie_str_append(&s, "\nQUESTION: ");
     rosie_str_append(&s, (question && *question) ? question : "Summarize what I just missed in 3 short bullets.");
     return rosie_str_take(&s);
+}
+
+char *rosie_meeting_build_qa_user(
+    const RosieMeetingRecord *r,
+    const char               *question,
+    int64_t                   recent_only_ms
+) {
+    return rosie_meeting_build_qa_user_at(r, question, recent_only_ms, 0);
+}
+
+static bool is_rag_stopword(const char *tok) {
+    static const char *const k_stop[] = {
+        "the", "and", "for", "that", "this", "with", "what", "when", "where", "who",
+        "did", "does", "was", "were", "are", "have", "has", "about", "from", "into",
+        "last", "our", "meeting", "meetings", "call", "rosie", "say", "said", "tell",
+        "bir", "ve", "ile", "ne", "neler", "toplantı", "toplantıda", "toplantıdaki", "hakkında"
+    };
+    if (!tok || strlen(tok) < 3u) return true;
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_stop); i++) {
+        if (strcmp(tok, k_stop[i]) == 0) return true;
+    }
+    return false;
+}
+
+size_t rosie_meeting_build_vault_rag_context(
+    const char *vault_dir,
+    const char *query,
+    char       *out,
+    size_t      out_cap
+) {
+    if (!out || out_cap == 0u) return 0u;
+    out[0] = '\0';
+    if (!vault_dir || !*vault_dir || !query || !*query) return 0u;
+
+    /* Extract meaningful lowercase query tokens */
+    char *qlow = rosie_utf8_tolower(query);
+    if (!qlow) return 0u;
+    /* Track whether the raw query explicitly referenced a meeting/call/transcript (in EN/TR/common) */
+    bool has_meeting_cue = (strstr(qlow, "meeting") != NULL || strstr(qlow, "call") != NULL ||
+                            strstr(qlow, "transcript") != NULL || strstr(qlow, "toplant") != NULL ||
+                            strstr(qlow, "vault") != NULL || strstr(qlow, "notes") != NULL);
+
+    char *tokens[16];
+    size_t n_tok = 0u;
+    char *p = qlow;
+    while (*p && n_tok < 16u) {
+        while (*p && (isspace((unsigned char)*p) || ispunct((unsigned char)*p))) p++;
+        if (!*p) break;
+        char *s = p;
+        while (*p && !isspace((unsigned char)*p) && !ispunct((unsigned char)*p)) p++;
+        if (*p) *p++ = '\0';
+        if (!is_rag_stopword(s)) tokens[n_tok++] = s;
+    }
+
+    if (n_tok == 0u && !has_meeting_cue) {
+        free(qlow);
+        return 0u;
+    }
+
+    RosieVec recs;
+    rosie_meeting_vault_list(vault_dir, &recs);
+    if (recs.len == 0u) {
+        rosie_vec_clear(&recs);
+        free(qlow);
+        return 0u;
+    }
+
+    /* Score each meeting by token hits (title=4, summary/actions/notes=3, speaker/transcript=2) */
+    size_t best_idx[3] = {0, 0, 0};
+    int    best_sc[3]  = {0, 0, 0};
+    size_t n_hits = 0u;
+
+    for (size_t i = 0u; i < recs.len; i++) {
+        const RosieMeetingRecord *r = (const RosieMeetingRecord *)recs.items[i];
+        int sc = 0;
+        if (n_tok == 0u) {
+            /* Generic query like "summarize my last meeting" -> return newest meeting! */
+            sc = (i == 0u) ? 5 : 0;
+        } else {
+            for (size_t t = 0u; t < n_tok; t++) {
+                if (haystack_contains_ci(r->title, tokens[t]))           sc += 4;
+                if (haystack_contains_ci(r->summary_md, tokens[t]))      sc += 3;
+                if (haystack_contains_ci(r->action_items_md, tokens[t])) sc += 3;
+                for (size_t ni = 0u; ni < r->notes.len; ni++) {
+                    const RosieMeetingNote *n = (const RosieMeetingNote *)r->notes.items[ni];
+                    if (haystack_contains_ci(n->text, tokens[t])) { sc += 3; break; }
+                }
+                for (size_t si = 0u; si < r->segments.len; si++) {
+                    const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[si];
+                    if (haystack_contains_ci(seg->text, tokens[t]) ||
+                        haystack_contains_ci(seg->speaker, tokens[t])) {
+                        sc += 2;
+                        break;
+                    }
+                }
+            }
+        }
+        int min_sc = has_meeting_cue ? 2 : 3;
+        if (sc < min_sc) continue;
+        /* Insert into top-3 sorted descending */
+        for (size_t k = 0u; k < 3u; k++) {
+            if (k >= n_hits || sc > best_sc[k]) {
+                for (size_t m = 2u; m > k; m--) {
+                    best_sc[m] = best_sc[m - 1u];
+                    best_idx[m] = best_idx[m - 1u];
+                }
+                best_sc[k] = sc;
+                best_idx[k] = i;
+                if (n_hits < 3u) n_hits++;
+                break;
+            }
+        }
+    }
+
+    if (n_hits == 0u) {
+        rosie_vec_clear(&recs);
+        free(qlow);
+        return 0u;
+    }
+
+    RosieStr sb;
+    rosie_str_init(&sb, 1024u);
+    rosie_str_append(&sb, "RELEVANT SAVED MEETINGS:\n");
+    for (size_t k = 0u; k < n_hits; k++) {
+        const RosieMeetingRecord *r = (const RosieMeetingRecord *)recs.items[best_idx[k]];
+        char dur[24];
+        rosie_meeting_fmt_time(r->duration_ms, dur, sizeof(dur));
+        rosie_str_append_fmt(&sb, "- [%s | %s] %s\n", r->id, dur, r->title ? r->title : r->id);
+        if (r->summary_md && r->summary_md[0]) {
+            rosie_str_append_fmt(&sb, "  Summary: %.450s\n", r->summary_md);
+        }
+        if (r->action_items_md && r->action_items_md[0]) {
+            rosie_str_append_fmt(&sb, "  Actions: %.260s\n", r->action_items_md);
+        }
+        if (r->notes.len > 0) {
+            const RosieMeetingNote *n = (const RosieMeetingNote *)r->notes.items[0];
+            rosie_str_append_fmt(&sb, "  Note: %.160s\n", n->text);
+        }
+        /* Include up to 2 matching transcript lines for concrete quotes */
+        int shown = 0;
+        for (size_t si = 0u; si < r->segments.len && shown < 2; si++) {
+            const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[si];
+            bool match = (n_tok == 0u);
+            for (size_t t = 0u; !match && t < n_tok; t++) {
+                if (haystack_contains_ci(seg->text, tokens[t]) ||
+                    haystack_contains_ci(seg->speaker, tokens[t])) match = true;
+            }
+            if (match) {
+                char tb[24];
+                rosie_meeting_fmt_time(seg->offset_ms, tb, sizeof(tb));
+                rosie_str_append_fmt(&sb, "  [%s] %s: %.200s\n", tb, seg->speaker, seg->text);
+                shown++;
+            }
+        }
+    }
+
+    rosie_strlcpy(out, sb.data ? sb.data : "", out_cap);
+    size_t written = strlen(out);
+    rosie_str_clear(&sb);
+    rosie_vec_clear(&recs);
+    free(qlow);
+    return written;
+}
+
+bool rosie_meeting_detect_key_moment(const char *text) {
+    if (!text || !*text) return false;
+    char *low = rosie_utf8_tolower(text);
+    if (!low) return false;
+    static const char *const k_cues[] = {
+        "i will ", "i'll ", "we decided", "let's ship", "deadline", "by friday",
+        "by monday", "by tomorrow", "action item", "follow up", "commit to",
+        "agreed to", "blocker", "critical bug", "karar verdik", "teslim", "yapacağım", "hallederim"
+    };
+    bool hit = false;
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_cues); i++) {
+        if (strstr(low, k_cues[i]) != NULL) { hit = true; break; }
+    }
+    free(low);
+    return hit;
 }
 
 char *rosie_meeting_build_bookmark_system(const RosieConfig *cfg) {

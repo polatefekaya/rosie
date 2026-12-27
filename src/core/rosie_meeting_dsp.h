@@ -64,6 +64,7 @@ typedef struct {
     int      min_chunk_ms;    /* Min speech before pause flush (default 2400 ms) */
     int      pause_flush_ms;  /* Silence tail to flush cleanly (default 900 ms) */
     int      max_chunk_ms;    /* Hard upper cap (default 22000 ms) */
+    int      overlap_ms;      /* Pre-roll overlap retained on max_chunk_ms slice (default 1200 ms) */
     float    speech_thresh;   /* RMS floor (default 0.012) */
 } RosieTrackChunker;
 
@@ -142,6 +143,24 @@ int64_t rosie_opus_archive_duration_ms(const char *path);
  * available) to 16 kHz mono F32 PCM. Caller frees `*out_pcm` with `free()`.
  */
 bool rosie_meeting_decode_audio_file(const char *path, float **out_pcm, size_t *out_len);
+
+/* ---------- 6. Sample-Aligned Dual-Track Soft-Clip Mixer (You + Other -> Mono) ---------- */
+/* Fixes Dual-Call half-mute .vma archives & scrambled bookmark rings: buffers recent mic samples
+ * and mixes them sample-for-sample with incoming system audio via `tanhf()` soft-clipping. */
+#define ROSIE_DUAL_MIX_RING 16000 /* 1 second @ 16 kHz */
+
+typedef struct {
+    float  mic_ring[ROSIE_DUAL_MIX_RING];
+    size_t mic_read;
+    size_t mic_write;
+    size_t mic_avail;
+} RosieDualTrackMixer;
+
+void   rosie_dual_mixer_init(RosieDualTrackMixer *m);
+void   rosie_dual_mixer_push_mic(RosieDualTrackMixer *m, const float *mic_pcm, size_t n);
+/* Mix `sys_pcm[0..n)` with available mic samples (or pass through cleanly in system-only mode)
+ * into `mixed_out[0..n)`. Always writes `n` soft-clipped samples. */
+void   rosie_dual_mixer_mix_sys(RosieDualTrackMixer *m, const float *sys_pcm, size_t n, float *mixed_out);
 
 #ifdef __cplusplus
 }
