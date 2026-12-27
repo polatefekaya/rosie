@@ -21,6 +21,7 @@
 #include "core/rosie_gemma_ctx.h"
 #endif
 
+#include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib.h>
 #include <math.h>
@@ -29,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #define BOOKMARK_RING_SECS    28
@@ -1753,7 +1755,16 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
     rosie_spk_encoder_free(owned_enc);
     free(pcm);
 
-    if (rec.segments.len > 0u && !rosie_str_ieq(tpl, "raw")) {
+    /* Never pollute the Vault with empty 00:00 ghost meetings from pure-silence/unvoiced files! */
+    if (rec.segments.len == 0u) {
+        fprintf(stderr, "rosie-meeting: no speech detected in '%s'\n", file_path);
+        if (rec.id) (void)rosie_meeting_delete(vault_dir, rec.id);
+        rosie_meeting_record_clear(&rec);
+        free(vault_dir);
+        return 1;
+    }
+
+    if (!rosie_str_ieq(tpl, "raw")) {
         char *sum_s = rosie_meeting_build_summary_system(cfg, tpl);
         char *sum_u = rosie_meeting_build_summary_user(&rec);
         char *raw   = infer_text_smart(eng_opt, cfg, sum_s, sum_u, 896);
@@ -1806,46 +1817,76 @@ static bool meeting_daemon_is_alive(void) {
     return exists;
 }
 
+static char *meeting_rpc_lock_path(void) {
+    char *rt = rosie_user_runtime_dir();
+    if (!rt) return rosie_strdup("/tmp/rosie_meeting_rpc.lock");
+    char *p = rosie_fs_join3(rt, "rosie", "meeting_rpc.lock");
+    free(rt);
+    return p;
+}
+
 static char *send_meeting_rpc_and_wait(const char *payload, int max_secs) {
     if (!payload || !*payload || !meeting_daemon_is_alive()) return NULL;
     char *outp = meeting_rpc_out_path();
-    if (!outp) return NULL;
+    char *lckp = meeting_rpc_lock_path();
+    if (!outp || !lckp) { free(outp); free(lckp); return NULL; }
+
+    /* Serialize concurrent CLI/Vault RPC clients cleanly via flock() so parallel callers
+     * NEVER overwrite each other's `meeting.cmd` or `meeting_rpc_out.txt`! */
+    char *ldir = rosie_fs_dirname(lckp);
+    if (ldir) { (void)rosie_fs_mkdir_p(ldir); free(ldir); }
+    int lfd = open(lckp, O_CREAT | O_RDWR, 0600);
+    free(lckp);
+    if (lfd >= 0) (void)flock(lfd, LOCK_EX);
+
     (void)rosie_fs_unlink(outp);
 
     VoxPaths p = {0};
     vox_paths_init(&p);
     bool sent = vox_write_atomic(p.meeting_cmd, payload);
     vox_paths_clear(&p);
-    if (!sent) { free(outp); return NULL; }
-
-    for (int i = 0; i < max_secs * 10; i++) {
-        if (rosie_fs_exists(outp)) {
-            char *res = rosie_fs_read_file(outp, NULL);
-            (void)rosie_fs_unlink(outp);
-            free(outp);
-            return res;
+    char *res = NULL;
+    if (sent) {
+        for (int i = 0; i < max_secs * 10; i++) {
+            if (rosie_fs_exists(outp)) {
+                res = rosie_fs_read_file(outp, NULL);
+                (void)rosie_fs_unlink(outp);
+                break;
+            }
+            rosie_sleep_ms(100);
         }
-        rosie_sleep_ms(100);
+    }
+    if (lfd >= 0) {
+        (void)flock(lfd, LOCK_UN);
+        close(lfd);
     }
     free(outp);
-    return NULL;
+    return res;
 }
 
-bool vox_meeting_rpc_transcribe_via_daemon(const char *file_path, const char *tpl_opt,
-                                           char *out_buf, size_t out_cap) {
-    if (!file_path || !*file_path) return false;
+int vox_meeting_rpc_transcribe_via_daemon(const char *file_path, const char *tpl_opt,
+                                          char *out_buf, size_t out_cap) {
+    if (!file_path || !*file_path) return -1;
     char *cmd = rosie_asprintf("rpc-transcribe %s|%s", (tpl_opt && *tpl_opt) ? tpl_opt : "", file_path);
-    if (!cmd) return false;
+    if (!cmd) return 0;
     char *res = send_meeting_rpc_and_wait(cmd, 180);
     free(cmd);
-    if (!res) return false;
-    bool ok = strncmp(res, "OK ", 3) == 0;
-    if (ok && out_buf && out_cap > 0u) {
-        rosie_strlcpy(out_buf, res + 3, out_cap);
+    if (!res) return 0; /* Daemon offline / unreachable */
+    if (strncmp(res, "OK ", 3) == 0) {
+        if (out_buf && out_cap > 0u) {
+            rosie_strlcpy(out_buf, res + 3, out_cap);
+            rosie_str_trim_inplace(out_buf);
+        }
+        free(res);
+        return 1;
+    }
+    if (out_buf && out_cap > 0u) {
+        const char *msg = (strncmp(res, "ERR ", 4) == 0) ? (res + 4) : res;
+        rosie_strlcpy(out_buf, msg, out_cap);
         rosie_str_trim_inplace(out_buf);
     }
     free(res);
-    return ok;
+    return -1; /* Daemon responded cleanly with an error (e.g. missing file or pure silence) */
 }
 
 char *vox_meeting_rpc_vault_ask_via_daemon(const char *meeting_id, const char *question) {

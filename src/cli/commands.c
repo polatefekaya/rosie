@@ -1625,9 +1625,14 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
         }
         /* Try warm Daemon RPC first (0 duplicate VRAM, ~2 s instead of 16 s cold load!) */
         char rpc_out[512] = "";
-        if (vox_meeting_rpc_transcribe_via_daemon(arg1, arg2, rpc_out, sizeof(rpc_out))) {
+        int rpc_rc = vox_meeting_rpc_transcribe_via_daemon(arg1, arg2, rpc_out, sizeof(rpc_out));
+        if (rpc_rc > 0) {
             printf("Transcribed (warm daemon): %s\n", rpc_out);
             return 0;
+        }
+        if (rpc_rc < 0) {
+            fprintf(stderr, "rosie-meeting: %s\n", rpc_out[0] ? rpc_out : "transcribe failed");
+            return 1;
         }
         VoxConfig cfg = {0};
         vox_config_load(&cfg, cfg_file, NULL, NULL);

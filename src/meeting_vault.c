@@ -347,8 +347,8 @@ static gpointer vault_worker_fn(gpointer data) {
         g_mutex_unlock(&v->mu);
     } else if (j->kind == 2) {
         char rpc_out[256] = "";
-        int rc = vox_meeting_rpc_transcribe_via_daemon(j->arg, NULL, rpc_out, sizeof(rpc_out))
-            ? 0 : vox_meeting_transcribe_file(v->cfg, j->arg, NULL);
+        int rrc = vox_meeting_rpc_transcribe_via_daemon(j->arg, NULL, rpc_out, sizeof(rpc_out));
+        int rc = (rrc > 0) ? 0 : ((rrc < 0) ? 1 : vox_meeting_transcribe_file(v->cfg, j->arg, NULL));
         g_mutex_lock(&v->mu);
         g_free(v->pending_status);
         v->pending_status = g_strdup(rc == 0 ? "File imported to Vault" : "Import failed");

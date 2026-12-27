@@ -519,6 +519,13 @@ size_t rosie_meeting_rename_speaker(
             updated++;
         }
     }
+    for (size_t i = 0u; i < r->notes.len; i++) {
+        RosieMeetingNote *n = (RosieMeetingNote *)r->notes.items[i];
+        if (n && n->text && *n->text) {
+            char *nn = replace_speaker_text_alloc(n->text, old_name, new_name);
+            if (nn) { free(n->text); n->text = nn; }
+        }
+    }
     if (r->summary_md && *r->summary_md) {
         char *ns = replace_speaker_text_alloc(r->summary_md, old_name, new_name);
         if (ns) { free(r->summary_md); r->summary_md = ns; }
@@ -803,6 +810,13 @@ bool rosie_meeting_load(const char *vault_dir, const char *id, RosieMeetingRecor
                         seg->speaker = rosie_strdup(nn);
                     }
                 }
+                for (size_t i = 0u; i < out->notes.len; i++) {
+                    RosieMeetingNote *n = (RosieMeetingNote *)out->notes.items[i];
+                    if (n && n->text && *n->text) {
+                        char *nt = replace_speaker_text_alloc(n->text, on, nn);
+                        if (nt) { free(n->text); n->text = nt; }
+                    }
+                }
                 if (out->summary_md) {
                     char *ns = replace_speaker_text_alloc(out->summary_md, on, nn);
                     if (ns) { free(out->summary_md); out->summary_md = ns; }
@@ -1013,7 +1027,8 @@ char *rosie_meeting_build_summary_system(const RosieConfig *cfg, const char *tem
         "SUMMARY:\n"
         "<structured concise Markdown bullets following the template>\n"
         "ACTIONS:\n"
-        "- [ ] <Owner>: <action item> (or write 'None' if there are no concrete actions)\n\n"
+        "- [ ] <Owner>: <action item>\n\n"
+        "If there are no concrete action items, write None under ACTIONS. Do NOT repeat Action Items inside SUMMARY.\n\n"
         "Template instructions:\n"
     );
     rosie_str_append(&s, guidance);
@@ -1121,9 +1136,21 @@ void rosie_meeting_parse_summary_output(
         } else if (rosie_str_ieq(trim, "SUMMARY:") || rosie_str_ieq(trim, "## Summary")) {
             mode = 1;
         } else if (rosie_str_ieq(trim, "ACTIONS:") || rosie_str_ieq(trim, "ACTION ITEMS:") ||
-                   rosie_str_ieq(trim, "## Action Items")) {
+                   rosie_str_ieq(trim, "## Action Items") || rosie_str_ieq(trim, "**Action Items**") ||
+                   rosie_str_ieq(trim, "**Action Items**:") || rosie_str_ieq(trim, "**Action Items:**") ||
+                   rosie_str_ieq(trim, "- **Action Items**") || rosie_str_ieq(trim, "- **Action Items**:") ||
+                   rosie_str_ieq(trim, "- **Action Items:**") || rosie_str_ieq(trim, "Action Items:")) {
             mode = 2;
         } else if (mode == 2) {
+            /* Strip any accidental prompt hint echo like "(or write 'None' ...)" */
+            char *hint_p = strstr(cursor, "(or write 'None'");
+            if (!hint_p) hint_p = strstr(cursor, "(or write \"None\"");
+            if (hint_p) {
+                *hint_p = '\0';
+                rosie_str_trim_inplace(cursor);
+                trim = cursor;
+                while (*trim && isspace((unsigned char)*trim)) trim++;
+            }
             /* Filter out empty/placeholder action items like "- [ ] None: None", "- [ ] N/A", "None mentioned" */
             char *low_a = rosie_utf8_tolower(trim);
             bool is_empty_act = !*trim || !low_a ||

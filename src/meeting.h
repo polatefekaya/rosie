@@ -87,9 +87,10 @@ void vox_meeting_transcribe_file_async(
     void             *userdata
 );
 
-/* Warm Daemon RPC handlers (eliminates 16 s duplicate Gemma 4 cold-loads from CLI & Vault!). */
+/* Warm Daemon RPC handlers (eliminates 16 s duplicate Gemma 4 cold-loads from CLI & Vault!).
+ * `vox_meeting_rpc_transcribe_via_daemon` returns: 1 = OK, -1 = daemon rejected (e.g. missing/silent), 0 = daemon offline. */
 void vox_meeting_handle_rpc(VoxMeetingEngine *eng, const char *rpc_cmd, const char *arg);
-bool vox_meeting_rpc_transcribe_via_daemon(const char *file_path, const char *tpl_opt,
+int  vox_meeting_rpc_transcribe_via_daemon(const char *file_path, const char *tpl_opt,
                                            char *out_buf, size_t out_cap);
 char *vox_meeting_rpc_vault_ask_via_daemon(const char *meeting_id, const char *question);
 bool vox_meeting_rpc_vault_resummarize_via_daemon(const char *meeting_id, const char *tpl);

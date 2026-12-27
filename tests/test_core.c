@@ -11867,6 +11867,25 @@ static bool test_core_m61_autonomous_meetings_turn_split_tasks_export(void) {
     ASSERT_TRUE(jsn && strstr(jsn, "\"title\":\"Shader Audit Sync\"") && strstr(jsn, "\"segments\":["));
     free(srt); free(vtt); free(slk); free(jsn);
 
+    /* Regression guards caught by live torture suite:
+     *  - Markdown `**Action Items**` heading inside summary extracts cleanly into actions_out
+     *  - Prompt hint echo `(or write 'None'...)` stripped cleanly
+     *  - `rename_speaker` also updates auto-highlighted notes (`★ Blocker (Speaker 1)` -> `Alex`) */
+    char *rt2 = NULL, *rs2 = NULL, *ra2 = NULL;
+    rosie_meeting_parse_summary_output(
+        "TITLE: Bilingual Sync\n"
+        "SUMMARY:\n- Key takeaway.\n\n**Action Items**\n"
+        "- [ ] Speaker 1: Ship fix (or write 'None' if there are no concrete actions)\n",
+        &rt2, &rs2, &ra2
+    );
+    ASSERT_STR_EQ(rt2, "Bilingual Sync");
+    ASSERT_TRUE(ra2 && strstr(ra2, "Ship fix") != NULL && strstr(ra2, "or write") == NULL);
+    free(rt2); free(rs2); free(ra2);
+
+    ASSERT_TRUE(rosie_meeting_append_note(vdir, &rec, 1200, "★ Blocker (Alex): critical bug"));
+    ASSERT_TRUE(rosie_meeting_rename_speaker(vdir, &rec, "Alex", "Polat") >= 1u);
+    ASSERT_TRUE(strstr(((RosieMeetingNote *)rec.notes.items[0])->text, "★ Blocker (Polat):") != NULL);
+
     ASSERT_TRUE(rosie_meeting_delete(vdir, rec.id));
     rosie_meeting_record_clear(&rec);
     rosie_meeting_record_clear(&rec2);
