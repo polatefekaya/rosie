@@ -23,6 +23,10 @@ typedef enum {
 /* Direct in-process audio-level callback for built-in ASR (avoids external audio.sock). */
 typedef void (*VoxAsrAudioLevelCb)(float lo, float hi, float db, void *userdata);
 
+/* Optional post-delivery dictation PCM callback (fires AFTER text is pasted -> 0 ms latency!).
+ * Used by Rosie's Speaker Identity Core to silently learn & adapt the owner's ("You") voiceprint. */
+typedef void (*VoxAsrAudioDoneCb)(const float *pcm, size_t n_samples, void *userdata);
+
 typedef struct {
     const char *name;
     VoxAsrState (*get_state)(const VoxPaths *paths);
@@ -41,6 +45,7 @@ typedef struct {
     void        (*daemon_reload)(void *handle, const VoxConfig *cfg);
     void        (*daemon_stop)(void *handle);
     bool        (*daemon_get_mascot_audio)(void *handle, RosieMascotAudioFrame *out);
+    void        (*daemon_set_audio_done_cb)(void *handle, VoxAsrAudioDoneCb cb, void *userdata);
 } VoxAsrBackend;
 
 /* Provided by whichever src/asr/asr_<ASR_BACKEND>.c is compiled in. */

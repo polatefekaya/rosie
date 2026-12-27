@@ -1389,6 +1389,7 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
                         rosie_spk_vault_rename(&sv, arg2, arg3)) {
                         rosie_spk_vault_save(&sv, sp_path);
                     }
+                    rosie_spk_vault_clear(&sv);
                     free(sp_path);
                 }
                 printf("Renamed '%s' -> '%s' in %s (%zu segments updated)\n", arg2, arg3, id, chg);
@@ -1424,6 +1425,7 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
             if (!ok || st != 0) {
                 fprintf(stderr, "Failed to download CAM++ ONNX speaker model: %s\n", err ? err->message : "curl failed");
                 if (err) g_error_free(err);
+                rosie_spk_vault_clear(&sv);
                 free(sp_path);
                 return 1;
             }
@@ -1431,6 +1433,7 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
             printf("Installed neural speaker encoder: backend=%s dim=%u (restart rosie.service to activate)\n",
                    rosie_spk_encoder_backend_name(test_enc), rosie_spk_encoder_dim(test_enc));
             rosie_spk_encoder_free(test_enc);
+            rosie_spk_vault_clear(&sv);
             free(sp_path);
             return 0;
         }
@@ -1438,6 +1441,7 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
         if (arg1 && g_ascii_strcasecmp(arg1, "enroll") == 0) {
             if (!arg2 || !*arg2) {
                 fprintf(stderr, "Usage: rosie meeting speakers enroll <name> [audio-file]\n");
+                rosie_spk_vault_clear(&sv);
                 free(sp_path);
                 return 1;
             }
@@ -1447,6 +1451,7 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
                 if (!rosie_meeting_decode_audio_file(arg3, &pcm, &n_pcm) || !pcm || n_pcm < 16000u) {
                     fprintf(stderr, "rosie-meeting: could not decode '%s'\n", arg3);
                     free(pcm);
+                    rosie_spk_vault_clear(&sv);
                     free(sp_path);
                     return 1;
                 }
@@ -1462,6 +1467,7 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
                     fprintf(stderr, "rosie-meeting: failed to open microphone for enrollment\n");
                     free(er.buf);
                     g_mutex_clear(&er.mu);
+                    rosie_spk_vault_clear(&sv);
                     free(sp_path);
                     return 1;
                 }
@@ -1483,27 +1489,109 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
             size_t added = rosie_spk_enroll_pcm(enc, &sv, arg2, pcm, n_pcm);
             bool saved = (added > 0u) && sp_path && rosie_spk_vault_save(&sv, sp_path);
             if (saved) {
-                printf("Enrolled '%s' (%zu prototype%s, encoder=%s %u-dim)\n",
+                const RosieSpeakerProfile *pr = rosie_spk_vault_find(&sv, arg2, rosie_spk_encoder_backend_name(enc));
+                printf("Enrolled '%s' (%zu sample%s -> %u/%u prototypes, %u total samples, encoder=%s %u-dim)\n",
                        arg2, added, added == 1u ? "" : "s",
+                       pr ? pr->n_protos : (unsigned)added, (unsigned)ROSIE_SPK_MAX_PROTOS,
+                       pr ? pr->total_samples : (unsigned)added,
                        rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc));
             } else {
                 fprintf(stderr, "rosie-meeting: audio too short/quiet to enroll '%s'\n", arg2);
             }
             rosie_spk_encoder_free(enc);
             free(pcm);
+            rosie_spk_vault_clear(&sv);
             free(sp_path);
             return saved ? 0 : 1;
+        }
+
+        if (arg1 && (g_ascii_strcasecmp(arg1, "verify") == 0 || g_ascii_strcasecmp(arg1, "identify") == 0)) {
+            bool is_any = (!arg2 || !*arg2 ||
+                           g_ascii_strcasecmp(arg2, "any") == 0 ||
+                           g_ascii_strcasecmp(arg1, "identify") == 0);
+            const char *file_arg = (g_ascii_strcasecmp(arg1, "identify") == 0) ? arg2 : arg3;
+            float *pcm = NULL;
+            size_t n_pcm = 0u;
+            if (file_arg && *file_arg) {
+                if (!rosie_meeting_decode_audio_file(file_arg, &pcm, &n_pcm) || !pcm || n_pcm < 16000u) {
+                    fprintf(stderr, "rosie-meeting: could not decode '%s'\n", file_arg);
+                    free(pcm);
+                    rosie_spk_vault_clear(&sv);
+                    free(sp_path);
+                    return 1;
+                }
+            } else {
+                EnrollMicRec er = {0};
+                er.cap = ROSIE_MEETING_SR * 4u;
+                er.buf = (float *)calloc(er.cap, sizeof(float));
+                g_mutex_init(&er.mu);
+                VoxAudioStream *st = (er.buf && vox_audio_backend()->start)
+                    ? vox_audio_backend()->start(on_enroll_mic_samples, &er) : NULL;
+                if (!st) {
+                    fprintf(stderr, "rosie-meeting: failed to open microphone for verification\n");
+                    free(er.buf);
+                    g_mutex_clear(&er.mu);
+                    rosie_spk_vault_clear(&sv);
+                    free(sp_path);
+                    return 1;
+                }
+                printf("Speak naturally for 4 seconds to %s...\n", is_any ? "identify speaker" : "verify voice");
+                fflush(stdout);
+                for (int t = 0; t < 42; t++) {
+                    rosie_sleep_ms(100);
+                    g_mutex_lock(&er.mu);
+                    bool full = (er.len >= er.cap);
+                    g_mutex_unlock(&er.mu);
+                    if (full) break;
+                }
+                vox_audio_backend()->stop(st);
+                pcm = er.buf;
+                n_pcm = er.len;
+                g_mutex_clear(&er.mu);
+            }
+
+            RosieSpeakerEncoder *enc = rosie_spk_encoder_new(NULL);
+            int64_t t0 = g_get_monotonic_time();
+            int rc = 1;
+            if (is_any) {
+                char matched[64] = "";
+                float sim = 0.0f, margin = 0.0f;
+                RosieSpkMatchTier tr = rosie_spk_identify_pcm(enc, &sv, pcm, n_pcm,
+                                                              matched, sizeof(matched), &sim, &margin);
+                double ms = (double)(g_get_monotonic_time() - t0) / 1000.0;
+                const char *ts = (tr == ROSIE_SPK_MATCH_HIGH) ? "HIGH"
+                               : (tr == ROSIE_SPK_MATCH_MEDIUM) ? "MEDIUM" : "NONE";
+                printf("IDENTIFY: %-16s  [tier=%s · sim=%.3f · margin=%.3f · %.1f ms · %s %u-dim]\n",
+                       matched[0] ? matched : "(unknown)", ts, (double)sim, (double)margin, ms,
+                       rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc));
+                rc = (tr == ROSIE_SPK_MATCH_HIGH) ? 0 : 1;
+            } else {
+                float sim = 0.0f, margin = 0.0f;
+                bool ok = rosie_spk_verify_speaker(enc, &sv, arg2, pcm, n_pcm, &sim, &margin);
+                double ms = (double)(g_get_monotonic_time() - t0) / 1000.0;
+                printf("%s: '%s'  [sim=%.3f · margin=%.3f · %.1f ms · %s %u-dim]\n",
+                       ok ? "VERIFIED" : "REJECTED", arg2, (double)sim, (double)margin, ms,
+                       rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc));
+                rc = ok ? 0 : 1;
+            }
+            rosie_spk_encoder_free(enc);
+            free(pcm);
+            rosie_spk_vault_clear(&sv);
+            free(sp_path);
+            return rc;
         }
 
         if (arg1 && (g_ascii_strcasecmp(arg1, "rm") == 0 || g_ascii_strcasecmp(arg1, "delete") == 0)) {
             if (!arg2 || !*arg2) {
                 fprintf(stderr, "Usage: rosie meeting speakers rm <name>\n");
+                rosie_spk_vault_clear(&sv);
                 free(sp_path);
                 return 1;
             }
             bool ok = rosie_spk_vault_delete(&sv, arg2) && sp_path && rosie_spk_vault_save(&sv, sp_path);
             if (ok) printf("Removed speaker voiceprint '%s'\n", arg2);
             else    fprintf(stderr, "Speaker '%s' not found in voiceprint vault\n", arg2);
+            rosie_spk_vault_clear(&sv);
             free(sp_path);
             return ok ? 0 : 1;
         }
@@ -1514,11 +1602,14 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
                rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc));
         for (size_t i = 0u; i < sv.count; i++) {
             const RosieSpeakerProfile *pr = &sv.items[i];
-            printf("  %2zu. %-24s  [%s · %u-dim · %u prototype%s]\n",
-                   i + 1u, pr->name, pr->backend, pr->dim, pr->n_protos,
-                   pr->n_protos == 1u ? "" : "s");
+            printf("  %2zu. %-22s  [%s · %u-dim · %u/%u prototypes · %u samples%s]\n",
+                   i + 1u, pr->name, pr->backend, pr->dim,
+                   pr->n_protos, (unsigned)ROSIE_SPK_MAX_PROTOS,
+                   pr->total_samples ? pr->total_samples : pr->n_protos,
+                   pr->anchor_locked ? " · anchored" : "");
         }
         rosie_spk_encoder_free(enc);
+        rosie_spk_vault_clear(&sv);
         free(sp_path);
         return 0;
     }

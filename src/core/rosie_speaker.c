@@ -570,6 +570,98 @@ void rosie_spk_vault_init(RosieSpeakerVault *v) {
     if (v) memset(v, 0, sizeof(*v));
 }
 
+void rosie_spk_vault_clear(RosieSpeakerVault *v) {
+    if (!v) return;
+    free(v->items);
+    memset(v, 0, sizeof(*v));
+}
+
+static bool vault_reserve(RosieSpeakerVault *v, size_t need) {
+    if (!v) return false;
+    if (need <= v->cap) return true;
+    size_t ncap = v->cap ? (v->cap * 2u) : 8u;
+    while (ncap < need) ncap *= 2u;
+    if (ncap > ROSIE_SPK_MAX_PROFILES) ncap = ROSIE_SPK_MAX_PROFILES;
+    if (need > ncap) return false;
+    RosieSpeakerProfile *grown = (RosieSpeakerProfile *)realloc(v->items, ncap * sizeof(RosieSpeakerProfile));
+    if (!grown) return false;
+    v->items = grown;
+    v->cap   = ncap;
+    return true;
+}
+
+bool rosie_spk_vault_copy(RosieSpeakerVault *dst, const RosieSpeakerVault *src) {
+    if (!dst || !src) return false;
+    rosie_spk_vault_clear(dst);
+    if (src->count == 0u) return true;
+    if (!vault_reserve(dst, src->count)) return false;
+    memcpy(dst->items, src->items, src->count * sizeof(RosieSpeakerProfile));
+    dst->count = src->count;
+    return true;
+}
+
+/* Locale-independent ASCII JSON float parser (immune to LC_NUMERIC=tr_TR/de_DE/fr_FR commas!). */
+static bool parse_json_float_c(const char *s, float *out_val, const char **end_out) {
+    if (!s || !out_val) return false;
+    const char *p = s;
+    bool neg = false;
+    if (*p == '-') { neg = true; p++; }
+    else if (*p == '+') { p++; }
+
+    bool has_digit = false;
+    double val = 0.0;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10.0 + (double)(*p - '0');
+        has_digit = true;
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        double frac = 0.1;
+        while (*p >= '0' && *p <= '9') {
+            val += (double)(*p - '0') * frac;
+            frac *= 0.1;
+            has_digit = true;
+            p++;
+        }
+    }
+    if (!has_digit) return false;
+
+    if (*p == 'e' || *p == 'E') {
+        const char *ep = p + 1;
+        bool eneg = false;
+        if (*ep == '-') { eneg = true; ep++; }
+        else if (*ep == '+') { ep++; }
+        int exp_v = 0;
+        bool has_e = false;
+        while (*ep >= '0' && *ep <= '9') {
+            if (exp_v < 300) exp_v = exp_v * 10 + (*ep - '0');
+            has_e = true;
+            ep++;
+        }
+        if (has_e) {
+            val *= pow(10.0, eneg ? -(double)exp_v : (double)exp_v);
+            p = ep;
+        }
+    }
+    *out_val = (float)(neg ? -val : val);
+    if (end_out) *end_out = p;
+    return true;
+}
+
+/* Locale-independent 5-decimal ASCII JSON float formatter (always emits '.', never ','). */
+static void append_json_float5_c(RosieStr *sb, float v) {
+    if (!isfinite(v)) v = 0.0f;
+    long long scaled = (long long)llround((double)v * 100000.0);
+    if (scaled < 0) {
+        rosie_str_append_char(sb, '-');
+        scaled = -scaled;
+    }
+    long long ip = scaled / 100000LL;
+    long long fp = scaled % 100000LL;
+    rosie_str_append_fmt(sb, "%lld.%05lld", ip, fp);
+}
+
 static bool parse_float_array(const char *p, float *out, uint32_t max_n, uint32_t *got_out) {
     if (!p || !out || !got_out) return false;
     *got_out = 0u;
@@ -580,9 +672,9 @@ static bool parse_float_array(const char *p, float *out, uint32_t max_n, uint32_
     while (*p && *p != ']') {
         while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) p++;
         if (*p == ']' || !*p) break;
-        char *end = NULL;
-        float val = strtof(p, &end);
-        if (!end || end == p) break;
+        const char *end = NULL;
+        float val = 0.0f;
+        if (!parse_json_float_c(p, &val, &end) || !end || end == p) break;
         if (n < max_n) out[n++] = val;
         p = end;
     }
@@ -592,7 +684,7 @@ static bool parse_float_array(const char *p, float *out, uint32_t max_n, uint32_
 
 bool rosie_spk_vault_load(RosieSpeakerVault *v, const char *path) {
     if (!v || !path || !*path) return false;
-    rosie_spk_vault_init(v);
+    rosie_spk_vault_clear(v);
     char *raw = rosie_fs_read_file(path, NULL);
     if (!raw) return false;
 
@@ -622,12 +714,17 @@ bool rosie_spk_vault_load(RosieSpeakerVault *v, const char *path) {
         if (slice) {
             RosieSpeakerProfile prof;
             memset(&prof, 0, sizeof(prof));
-            int64_t dim64 = 0, ts64 = 0;
+            int64_t dim64 = 0, ts64 = 0, created64 = 0, samples64 = 0;
+            bool anchored = true;
             if (rosie_json_get_str(slice, "name", prof.name, sizeof(prof.name)) && prof.name[0] &&
                 rosie_json_get_str(slice, "backend", prof.backend, sizeof(prof.backend)) &&
                 rosie_json_get_int(slice, "dim", &dim64) && dim64 >= 8 && dim64 <= ROSIE_SPK_MAX_DIM) {
                 prof.dim = (uint32_t)dim64;
                 if (rosie_json_get_int(slice, "updated_ts", &ts64)) prof.updated_ts = ts64;
+                if (rosie_json_get_int(slice, "created_ts", &created64)) prof.created_ts = created64;
+                else prof.created_ts = prof.updated_ts;
+                if (rosie_json_get_bool(slice, "anchor_locked", &anchored)) prof.anchor_locked = anchored;
+                else prof.anchor_locked = true; /* v1 backwards-compat: slot 0 is anchor */
 
                 /* Parse `"protos": [[...], [...]]` */
                 const char *pr = rosie_json_find_key_shallow(slice, "protos");
@@ -658,7 +755,14 @@ bool rosie_spk_vault_load(RosieSpeakerVault *v, const char *path) {
                         }
                     }
                 }
-                if (prof.n_protos > 0u) {
+                if (rosie_json_get_int(slice, "total_samples", &samples64) && samples64 > 0) {
+                    prof.total_samples = (uint32_t)samples64;
+                } else {
+                    uint32_t sum_c = 0u;
+                    for (uint32_t i = 0u; i < prof.n_protos; i++) sum_c += prof.counts[i];
+                    prof.total_samples = sum_c;
+                }
+                if (prof.n_protos > 0u && vault_reserve(v, v->count + 1u)) {
                     v->items[v->count++] = prof;
                 }
             }
@@ -678,15 +782,26 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
 
     RosieStr sb;
     rosie_str_init(&sb, 4096u);
-    rosie_str_append(&sb, "{\n  \"version\": 1,\n  \"profiles\": [\n");
+    rosie_str_append(&sb, "{\n  \"version\": 2,\n  \"profiles\": [\n");
     for (size_t i = 0u; i < v->count; i++) {
         const RosieSpeakerProfile *pr = &v->items[i];
+        uint32_t tot_s = pr->total_samples;
+        if (tot_s == 0u) {
+            for (uint32_t k = 0u; k < pr->n_protos; k++) tot_s += pr->counts[k] ? pr->counts[k] : 1u;
+        }
+        int64_t created = pr->created_ts ? pr->created_ts : pr->updated_ts;
         rosie_str_append(&sb, "    {\"name\":\"");
         rosie_json_append_escaped(&sb, pr->name);
         rosie_str_append(&sb, "\",\"backend\":\"");
         rosie_json_append_escaped(&sb, pr->backend);
-        rosie_str_append_fmt(&sb, "\",\"dim\":%u,\"updated_ts\":%lld,\"counts\":[",
-                             pr->dim, (long long)pr->updated_ts);
+        rosie_str_append_fmt(&sb,
+                             "\",\"dim\":%u,\"anchor_locked\":%s,\"total_samples\":%u,"
+                             "\"created_ts\":%lld,\"updated_ts\":%lld,\"counts\":[",
+                             pr->dim,
+                             pr->anchor_locked ? "true" : "false",
+                             tot_s,
+                             (long long)created,
+                             (long long)pr->updated_ts);
         for (uint32_t k = 0u; k < pr->n_protos; k++) {
             if (k > 0u) rosie_str_append_char(&sb, ',');
             rosie_str_append_fmt(&sb, "%u", pr->counts[k] ? pr->counts[k] : 1u);
@@ -697,7 +812,7 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
             rosie_str_append_char(&sb, '[');
             for (uint32_t d = 0u; d < pr->dim; d++) {
                 if (d > 0u) rosie_str_append_char(&sb, ',');
-                rosie_str_append_fmt(&sb, "%.5f", (double)pr->protos[k][d]);
+                append_json_float5_c(&sb, pr->protos[k][d]);
             }
             rosie_str_append_char(&sb, ']');
         }
@@ -712,11 +827,37 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
     return ok;
 }
 
-bool rosie_spk_vault_enroll(RosieSpeakerVault *v,
-                            const char        *name,
-                            const char        *backend,
-                            const float       *emb,
-                            uint32_t           dim) {
+static void backend_thresholds(const char *backend, float *merge_t, float *high_t, float *med_t, float *margin_t) {
+    bool is_neural = (backend && rosie_str_ieq(backend, "onnx"));
+    if (merge_t)  *merge_t  = is_neural ? 0.63f : 0.78f;
+    if (high_t)   *high_t   = is_neural ? 0.64f : 0.85f;
+    if (med_t)    *med_t    = is_neural ? 0.52f : 0.76f;
+    if (margin_t) *margin_t = is_neural ? 0.06f : 0.05f;
+}
+
+static float backend_anchor_floor(const char *backend) {
+    bool is_neural = (backend && rosie_str_ieq(backend, "onnx"));
+    return is_neural ? 0.54f : 0.74f;
+}
+
+const RosieSpeakerProfile *rosie_spk_vault_find(const RosieSpeakerVault *v,
+                                                const char              *name,
+                                                const char              *backend_opt) {
+    if (!v || !name || !*name) return NULL;
+    for (size_t i = 0u; i < v->count; i++) {
+        if (!rosie_str_ieq(v->items[i].name, name)) continue;
+        if (backend_opt && *backend_opt && !rosie_str_ieq(v->items[i].backend, backend_opt)) continue;
+        return &v->items[i];
+    }
+    return NULL;
+}
+
+bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
+                           const char        *name,
+                           const char        *backend,
+                           const float       *emb,
+                           uint32_t           dim,
+                           bool               user_confirmed) {
     if (!v || !name || !*name || !backend || !*backend || !emb || dim < 8u || dim > ROSIE_SPK_MAX_DIM) {
         return false;
     }
@@ -733,28 +874,79 @@ bool rosie_spk_vault_enroll(RosieSpeakerVault *v,
             break;
         }
     }
+
+    int64_t now_ts = rosie_time_wall_secs();
     if (!target) {
-        if (v->count >= ROSIE_SPK_MAX_PROFILES) return false;
+        /* Unsupervised adaptation NEVER invents a new speaker profile! */
+        if (!user_confirmed) return false;
+        if (v->count >= ROSIE_SPK_MAX_PROFILES || !vault_reserve(v, v->count + 1u)) return false;
         target = &v->items[v->count++];
         memset(target, 0, sizeof(*target));
         rosie_strlcpy(target->name, name, sizeof(target->name));
         rosie_strlcpy(target->backend, backend, sizeof(target->backend));
         target->dim = dim;
+        memcpy(target->protos[0], unit, dim * sizeof(float));
+        target->counts[0]     = 1u;
+        target->n_protos      = 1u;
+        target->anchor_locked = true;
+        target->total_samples = 1u;
+        target->created_ts    = now_ts;
+        target->updated_ts    = now_ts;
+        return true;
     }
 
-    target->updated_ts = rosie_time_wall_secs();
+    if (target->n_protos == 0u) {
+        if (!user_confirmed) return false;
+        memcpy(target->protos[0], unit, dim * sizeof(float));
+        target->counts[0]     = 1u;
+        target->n_protos      = 1u;
+        target->anchor_locked = true;
+        target->total_samples++;
+        if (target->created_ts == 0) target->created_ts = now_ts;
+        target->updated_ts    = now_ts;
+        return true;
+    }
 
-    /* If closely matching an existing prototype (>0.92), refine it via EMA; otherwise add a new
-     * distinct exemplar slot (up to ROSIE_SPK_MAX_PROTOS) for mic/room/codec resilience! */
-    int best_p = -1;
-    float best_s = -2.0f;
-    for (uint32_t k = 0u; k < target->n_protos; k++) {
+    /* Anchor Drift Guard: unsupervised updates MUST corroborate immutable slot 0 anchor
+     * AND achieve strong similarity against the existing prototype bank! */
+    float anchor_s = rosie_spk_cosine(target->protos[0], unit, dim);
+    int best_p = 0;
+    float best_s = anchor_s;
+    for (uint32_t k = 1u; k < target->n_protos; k++) {
         float s = rosie_spk_cosine(target->protos[k], unit, dim);
         if (s > best_s) { best_s = s; best_p = (int)k; }
     }
-    if (best_p >= 0 && best_s >= 0.92f) {
+
+    if (!user_confirmed) {
+        float a_floor = backend_anchor_floor(backend);
+        float high_t = 0.66f;
+        backend_thresholds(backend, NULL, &high_t, NULL, NULL);
+        float adapt_floor = high_t - 0.04f; /* e.g. 0.62 for ONNX, 0.81 for dsp32 */
+        if (target->anchor_locked && anchor_s < a_floor) {
+            return false; /* Mathematically rejects drift away from confirmed anchor */
+        }
+        if (best_s < adapt_floor) {
+            return false;
+        }
+    }
+
+    target->updated_ts = now_ts;
+    target->total_samples++;
+
+    /* Near-duplicate hit: refine matching non-anchor slot via capped EMA; protect slot 0 anchor! */
+    if (best_p == 0 && best_s >= 0.90f) {
+        if (user_confirmed && best_s >= 0.94f && !target->anchor_locked) {
+            for (uint32_t d = 0u; d < dim; d++) {
+                target->protos[0][d] = target->protos[0][d] * 0.92f + unit[d] * 0.08f;
+            }
+            (void)l2_normalize(target->protos[0], dim);
+        }
+        target->counts[0]++;
+        return true;
+    }
+    if (best_p > 0 && best_s >= 0.90f) {
         uint32_t cnt = target->counts[best_p];
-        float w = (cnt < 8u) ? (1.0f / (float)(cnt + 1u)) : 0.12f;
+        float w = (cnt < 10u) ? (1.0f / (float)(cnt + 1u)) : 0.08f;
         for (uint32_t d = 0u; d < dim; d++) {
             target->protos[best_p][d] = target->protos[best_p][d] * (1.0f - w) + unit[d] * w;
         }
@@ -762,20 +954,54 @@ bool rosie_spk_vault_enroll(RosieSpeakerVault *v,
         target->counts[best_p]++;
         return true;
     }
+
+    /* Genuinely diverse condition: populate next free exemplar slot (up to 8)! */
     if (target->n_protos < ROSIE_SPK_MAX_PROTOS) {
         uint32_t slot = target->n_protos++;
         memcpy(target->protos[slot], unit, dim * sizeof(float));
         target->counts[slot] = 1u;
         return true;
     }
-    /* Replace least-seen prototype slot */
-    uint32_t worst = 0u;
-    for (uint32_t k = 1u; k < target->n_protos; k++) {
-        if (target->counts[k] < target->counts[worst]) worst = k;
+
+    /* Diversity-Preserving Redundancy Merge when all 8 slots are full:
+     * NEVER touch slot 0 (anchor)! Merge the two most similar non-anchor slots (1..7)
+     * into the stronger one, freeing a slot for the new diverse condition! */
+    uint32_t mp = 1u, mq = 2u;
+    float max_pair = -2.0f;
+    for (uint32_t p = 1u; p < target->n_protos; p++) {
+        for (uint32_t q = p + 1u; q < target->n_protos; q++) {
+            float ps = rosie_spk_cosine(target->protos[p], target->protos[q], dim);
+            if (ps > max_pair) {
+                max_pair = ps;
+                mp = p;
+                mq = q;
+            }
+        }
     }
-    memcpy(target->protos[worst], unit, dim * sizeof(float));
-    target->counts[worst] = 1u;
+    uint32_t keep = (target->counts[mp] >= target->counts[mq]) ? mp : mq;
+    uint32_t drop = (keep == mp) ? mq : mp;
+    double wk = (double)(target->counts[keep] ? target->counts[keep] : 1u);
+    double wd = (double)(target->counts[drop] ? target->counts[drop] : 1u);
+    double wsum = wk + wd;
+    for (uint32_t d = 0u; d < dim; d++) {
+        target->protos[keep][d] = (float)(((double)target->protos[keep][d] * wk +
+                                           (double)target->protos[drop][d] * wd) / wsum);
+    }
+    (void)l2_normalize(target->protos[keep], dim);
+    target->counts[keep] = (target->counts[keep] ? target->counts[keep] : 1u) +
+                           (target->counts[drop] ? target->counts[drop] : 1u);
+
+    memcpy(target->protos[drop], unit, dim * sizeof(float));
+    target->counts[drop] = 1u;
     return true;
+}
+
+bool rosie_spk_vault_enroll(RosieSpeakerVault *v,
+                            const char        *name,
+                            const char        *backend,
+                            const float       *emb,
+                            uint32_t           dim) {
+    return rosie_spk_vault_adapt(v, name, backend, emb, dim, true);
 }
 
 bool rosie_spk_vault_delete(RosieSpeakerVault *v, const char *name) {
@@ -808,37 +1034,33 @@ bool rosie_spk_vault_rename(RosieSpeakerVault *v, const char *old_name, const ch
 }
 
 static float profile_best_sim(const RosieSpeakerProfile *pr, const float *emb, uint32_t dim) {
-    float best1 = -2.0f, best2 = -2.0f;
-    for (uint32_t k = 0u; k < pr->n_protos; k++) {
+    if (!pr || pr->n_protos == 0u) return -2.0f;
+    float anchor_s = rosie_spk_cosine(pr->protos[0], emb, dim);
+    float best1 = anchor_s, best2 = -2.0f;
+    for (uint32_t k = 1u; k < pr->n_protos; k++) {
         float s = rosie_spk_cosine(pr->protos[k], emb, dim);
         if (s > best1) { best2 = best1; best1 = s; }
         else if (s > best2) { best2 = s; }
     }
-    /* Slight boost when multiple prototypes corroborate the match */
-    if (best2 > -1.0f) return best1 * 0.80f + best2 * 0.20f;
+    /* Top-2 + anchor-corroborated score: rewards diverse learned slots while preventing drift! */
+    if (best2 > -1.0f) return best1 * 0.72f + best2 * 0.18f + anchor_s * 0.10f;
     return best1;
 }
 
-static void backend_thresholds(const char *backend, float *merge_t, float *high_t, float *med_t, float *margin_t) {
-    bool is_neural = (backend && rosie_str_ieq(backend, "onnx"));
-    if (merge_t)  *merge_t  = is_neural ? 0.63f : 0.78f;
-    if (high_t)   *high_t   = is_neural ? 0.66f : 0.85f;
-    if (med_t)    *med_t    = is_neural ? 0.52f : 0.76f;
-    if (margin_t) *margin_t = is_neural ? 0.06f : 0.05f;
-}
-
-RosieSpkMatchTier rosie_spk_vault_match(const RosieSpeakerVault *v,
-                                        const char              *backend,
-                                        const float             *emb,
-                                        uint32_t                 dim,
-                                        char                    *name_out,
-                                        size_t                   name_cap,
-                                        float                   *sim_out) {
+RosieSpkMatchTier rosie_spk_vault_match_ex(const RosieSpeakerVault *v,
+                                           const char              *backend,
+                                           const float             *emb,
+                                           uint32_t                 dim,
+                                           char                    *name_out,
+                                           size_t                   name_cap,
+                                           float                   *sim_out,
+                                           float                   *margin_out) {
     if (name_out && name_cap > 0u) name_out[0] = '\0';
     if (sim_out) *sim_out = 0.0f;
+    if (margin_out) *margin_out = 0.0f;
     if (!v || v->count == 0u || !backend || !emb || dim == 0u) return ROSIE_SPK_MATCH_NONE;
 
-    float high_t = 0.68f, med_t = 0.54f, margin_t = 0.06f;
+    float high_t = 0.66f, med_t = 0.52f, margin_t = 0.06f;
     backend_thresholds(backend, NULL, &high_t, &med_t, &margin_t);
 
     float best1 = -2.0f, best2 = -2.0f;
@@ -859,6 +1081,7 @@ RosieSpkMatchTier rosie_spk_vault_match(const RosieSpeakerVault *v,
     if (sim_out) *sim_out = best1;
 
     float margin = (best2 > -1.0f) ? (best1 - best2) : 1.0f;
+    if (margin_out) *margin_out = margin;
     if (best1 >= high_t && margin >= margin_t) {
         if (name_out && name_cap > 0u) rosie_strlcpy(name_out, win->name, name_cap);
         return ROSIE_SPK_MATCH_HIGH;
@@ -868,6 +1091,16 @@ RosieSpkMatchTier rosie_spk_vault_match(const RosieSpeakerVault *v,
         return ROSIE_SPK_MATCH_MEDIUM;
     }
     return ROSIE_SPK_MATCH_NONE;
+}
+
+RosieSpkMatchTier rosie_spk_vault_match(const RosieSpeakerVault *v,
+                                        const char              *backend,
+                                        const float             *emb,
+                                        uint32_t                 dim,
+                                        char                    *name_out,
+                                        size_t                   name_cap,
+                                        float                   *sim_out) {
+    return rosie_spk_vault_match_ex(v, backend, emb, dim, name_out, name_cap, sim_out, NULL);
 }
 
 /* =========================================================================
@@ -937,18 +1170,18 @@ bool rosie_spk_session_add_obs(RosieSpkSession         *s,
     float q_w   = ROSIE_CLAMP(quality, 0.1f, 1.0f);
     o->weight   = dur_w * q_w;
 
+    if (emb && dim == s->dim) {
+        o->dim = dim;
+        memcpy(o->emb, emb, dim * sizeof(float));
+        (void)l2_normalize(o->emb, dim);
+    }
+
     if (is_you) {
         o->cluster_id = 0;
         rosie_strlcpy(o->label, s->self_name, sizeof(o->label));
         if (label_out && label_cap > 0u) rosie_strlcpy(label_out, o->label, label_cap);
         if (tier_out) *tier_out = ROSIE_SPK_MATCH_HIGH;
         return true;
-    }
-
-    if (emb && dim == s->dim) {
-        o->dim = dim;
-        memcpy(o->emb, emb, dim * sizeof(float));
-        (void)l2_normalize(o->emb, dim);
     }
 
     float merge_t = 0.58f;
@@ -1232,16 +1465,18 @@ size_t rosie_spk_session_rename_and_enroll(RosieSpkSession   *s,
 
     size_t updated = 0u;
     bool enrolled_any = false;
+    char sugg_label[68];
+    snprintf(sugg_label, sizeof(sugg_label), "%.63s?", old_label);
     for (size_t i = 0u; i < s->count; i++) {
         RosieSpkObs *o = &s->obs[i];
         if (o->is_you) continue;
-        if (rosie_str_ieq(o->label, old_label)) {
+        if (rosie_str_ieq(o->label, old_label) || rosie_str_ieq(o->label, sugg_label)) {
             rosie_strlcpy(o->label, new_name, sizeof(o->label));
             if (lg > 0) o->locked_group = lg;
             updated++;
             /* Enroll clean non-overlap exemplars with strong acoustic weight */
             if (vault_opt && !o->is_overlap && o->dim == s->dim && o->weight >= 0.8f) {
-                if (rosie_spk_vault_enroll(vault_opt, new_name, s->backend, o->emb, o->dim)) {
+                if (rosie_spk_vault_adapt(vault_opt, new_name, s->backend, o->emb, o->dim, true)) {
                     enrolled_any = true;
                 }
             }
@@ -1251,6 +1486,108 @@ size_t rosie_spk_session_rename_and_enroll(RosieSpkSession   *s,
         (void)rosie_spk_vault_save(vault_opt, vault_path_opt);
     }
     return updated;
+}
+
+size_t rosie_spk_session_adapt_vault(const RosieSpkSession *s,
+                                     RosieSpeakerVault     *vault,
+                                     const char            *vault_path_opt) {
+    if (!s || !vault || s->count == 0u || s->dim < 8u) return 0u;
+
+    float high_t = 0.66f, margin_t = 0.06f;
+    backend_thresholds(s->backend, NULL, &high_t, NULL, &margin_t);
+    /* Strict continuous-adaptation thresholds: never unsupervised-adapt uncertain matches! */
+    float adapt_sim_t    = high_t + 0.03f;
+    float adapt_margin_t = margin_t + 0.04f;
+
+    size_t adapted = 0u;
+
+    /* 1. Continuously adapt "You" from clean non-overlap Dual-Call mic observations */
+    for (size_t i = 0u; i < s->count; i++) {
+        const RosieSpkObs *o = &s->obs[i];
+        if (!o->is_you || o->is_overlap || o->dim != s->dim || o->weight < 1.2f) continue;
+        bool exists = (rosie_spk_vault_find(vault, s->self_name, s->backend) != NULL);
+        if (!exists && o->weight < 1.8f) continue; /* Need >=2s clean speech for initial anchor */
+        if (rosie_spk_vault_adapt(vault, s->self_name, s->backend, o->emb, o->dim, !exists)) {
+            adapted++;
+        }
+    }
+
+    /* 2. Continuously adapt high-confidence or user-confirmed remote speaker clusters */
+    int max_cid = 0;
+    for (size_t i = 0u; i < s->count; i++) {
+        if (!s->obs[i].is_you && s->obs[i].cluster_id > max_cid) max_cid = s->obs[i].cluster_id;
+    }
+
+    for (int cid = 1; cid <= max_cid; cid++) {
+        float cent[ROSIE_SPK_MAX_DIM];
+        if (!compute_cluster_centroid(s, cid, cent)) continue;
+
+        /* Check if this cluster was explicitly confirmed by the user */
+        int lg = 0;
+        for (size_t i = 0u; i < s->count; i++) {
+            const RosieSpkObs *o = &s->obs[i];
+            if (!o->is_you && o->cluster_id == cid && o->locked_group > 0) {
+                lg = o->locked_group;
+                break;
+            }
+        }
+
+        char target_name[64] = "";
+        bool confirmed = false;
+        if (lg > 0 && lg <= ROSIE_SPK_MAX_CLUSTERS && s->locked_names[lg - 1][0]) {
+            rosie_strlcpy(target_name, s->locked_names[lg - 1], sizeof(target_name));
+            confirmed = true;
+        } else {
+            float sim = 0.0f, margin = 0.0f;
+            RosieSpkMatchTier tr = rosie_spk_vault_match_ex(vault, s->backend, cent, s->dim,
+                                                            target_name, sizeof(target_name),
+                                                            &sim, &margin);
+            bool strong_adapt = (sim >= adapt_sim_t && margin >= adapt_margin_t);
+            bool wide_margin  = (sim >= high_t && margin >= (margin_t + 0.10f));
+            if (tr != ROSIE_SPK_MATCH_HIGH || !target_name[0] || !(strong_adapt || wide_margin)) {
+                continue;
+            }
+        }
+
+        /* Adapt with cluster centroid first */
+        if (rosie_spk_vault_adapt(vault, target_name, s->backend, cent, s->dim, confirmed)) {
+            adapted++;
+        }
+
+        /* Also adapt with up to 3 cleanest individual non-overlap observations for condition diversity */
+        size_t top_idx[3] = {0u, 0u, 0u};
+        float  top_w[3]   = {-1.0f, -1.0f, -1.0f};
+        for (size_t i = 0u; i < s->count; i++) {
+            const RosieSpkObs *o = &s->obs[i];
+            if (o->is_you || o->is_overlap || o->cluster_id != cid ||
+                o->dim != s->dim || o->weight < 1.2f) {
+                continue;
+            }
+            for (int r = 0; r < 3; r++) {
+                if (o->weight > top_w[r]) {
+                    for (int sh = 2; sh > r; sh--) {
+                        top_w[sh]   = top_w[sh - 1];
+                        top_idx[sh] = top_idx[sh - 1];
+                    }
+                    top_w[r]   = o->weight;
+                    top_idx[r] = i;
+                    break;
+                }
+            }
+        }
+        for (int r = 0; r < 3; r++) {
+            if (top_w[r] < 1.2f) continue;
+            const RosieSpkObs *o = &s->obs[top_idx[r]];
+            if (rosie_spk_vault_adapt(vault, target_name, s->backend, o->emb, o->dim, confirmed)) {
+                adapted++;
+            }
+        }
+    }
+
+    if (adapted > 0u && vault_path_opt && *vault_path_opt) {
+        (void)rosie_spk_vault_save(vault, vault_path_opt);
+    }
+    return adapted;
 }
 
 /* =========================================================================
@@ -1406,14 +1743,164 @@ size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
         return enrolled;
     }
 
-    for (size_t off = 0u; off + seg_n <= n && enrolled < ROSIE_SPK_MAX_PROTOS; off += seg_n) {
-        float emb[ROSIE_SPK_MAX_DIM];
-        uint32_t dim = 0u;
+    /* Extract clean 2.5 s windows first, compute their quality-weighted centroid as the
+     * rock-solid slot-0 anchor (avoids noisy/half-silent leading windows weakening the anchor!),
+     * then enroll individual diverse windows into slots 1..k for acoustic invariance. */
+    float    w_embs[ROSIE_SPK_MAX_PROTOS][ROSIE_SPK_MAX_DIM];
+    float    w_qs[ROSIE_SPK_MAX_PROTOS];
+    uint32_t dim = 0u;
+    size_t   nw = 0u;
+    for (size_t off = 0u; off + seg_n <= n && nw < ROSIE_SPK_MAX_PROTOS; off += seg_n) {
+        uint32_t wd = 0u;
         float q = 0.0f;
         bool ov = false;
-        if (rosie_spk_encoder_extract(enc, pcm + off, seg_n, emb, &dim, &q, &ov) && !ov && q >= 0.35f) {
-            if (rosie_spk_vault_enroll(vault, name, be, emb, dim)) enrolled++;
+        if (rosie_spk_encoder_extract(enc, pcm + off, seg_n, w_embs[nw], &wd, &q, &ov) &&
+            wd > 0u && !ov && q >= 0.35f) {
+            if (dim == 0u) dim = wd;
+            if (wd == dim) {
+                w_qs[nw] = q;
+                nw++;
+            }
         }
     }
+    if (nw == 0u || dim == 0u) return 0u;
+
+    if (nw >= 2u) {
+        double acc[ROSIE_SPK_MAX_DIM] = {0};
+        double wsum = 0.0;
+        for (size_t k = 0u; k < nw; k++) {
+            for (uint32_t d = 0u; d < dim; d++) acc[d] += (double)w_embs[k][d] * (double)w_qs[k];
+            wsum += (double)w_qs[k];
+        }
+        if (wsum > 0.0) {
+            float cent[ROSIE_SPK_MAX_DIM];
+            for (uint32_t d = 0u; d < dim; d++) cent[d] = (float)(acc[d] / wsum);
+            if (l2_normalize(cent, dim)) {
+                if (rosie_spk_vault_enroll(vault, name, be, cent, dim)) enrolled++;
+            }
+        }
+    }
+    for (size_t k = 0u; k < nw; k++) {
+        if (rosie_spk_vault_enroll(vault, name, be, w_embs[k], dim)) enrolled++;
+    }
     return enrolled;
+}
+
+/* Extract a high-SNR unit embedding from arbitrary-length 16 kHz mono PCM (>= 1.0 s).
+ * For clips > 4.0 s, averages up to 3 cleanest non-overlap 2.5 s windows so leading/trailing
+ * silence never degrades identification or owner verification accuracy! */
+static bool extract_clean_query_emb(RosieSpeakerEncoder *enc,
+                                    const float         *pcm,
+                                    size_t               n,
+                                    float               *emb_out,
+                                    uint32_t            *dim_out) {
+    if (!pcm || n < 16000u || !emb_out || !dim_out) return false;
+    *dim_out = 0u;
+
+    const size_t win_n = 40000u; /* 2.5 s */
+    if (n <= 64000u) {
+        float q = 0.0f;
+        bool ov = false;
+        uint32_t dim = 0u;
+        if (!rosie_spk_encoder_extract(enc, pcm, n, emb_out, &dim, &q, &ov) ||
+            dim == 0u || ov || q < 0.25f) {
+            return false;
+        }
+        *dim_out = dim;
+        return true;
+    }
+
+    double acc[ROSIE_SPK_MAX_DIM] = {0};
+    double wsum = 0.0;
+    uint32_t dim = 0u;
+    size_t used = 0u;
+    size_t step = (n - win_n) / 3u;
+    if (step < 16000u) step = 16000u;
+
+    for (size_t off = 0u; off + win_n <= n && used < 3u; off += step) {
+        float w_emb[ROSIE_SPK_MAX_DIM];
+        uint32_t wd = 0u;
+        float q = 0.0f;
+        bool ov = false;
+        if (!rosie_spk_encoder_extract(enc, pcm + off, win_n, w_emb, &wd, &q, &ov) ||
+            wd == 0u || ov || q < 0.28f) {
+            continue;
+        }
+        if (dim == 0u) dim = wd;
+        if (wd != dim) continue;
+        for (uint32_t d = 0u; d < dim; d++) acc[d] += (double)w_emb[d] * (double)q;
+        wsum += (double)q;
+        used++;
+    }
+    if (used == 0u || dim == 0u || wsum <= 0.0) return false;
+    for (uint32_t d = 0u; d < dim; d++) emb_out[d] = (float)(acc[d] / wsum);
+    if (!l2_normalize(emb_out, dim)) return false;
+    *dim_out = dim;
+    return true;
+}
+
+RosieSpkMatchTier rosie_spk_identify_pcm(RosieSpeakerEncoder     *enc,
+                                         const RosieSpeakerVault *vault,
+                                         const float             *pcm,
+                                         size_t                   n,
+                                         char                    *name_out,
+                                         size_t                   name_cap,
+                                         float                   *sim_out,
+                                         float                   *margin_out) {
+    if (name_out && name_cap > 0u) name_out[0] = '\0';
+    if (sim_out) *sim_out = 0.0f;
+    if (margin_out) *margin_out = 0.0f;
+    if (!vault || vault->count == 0u || !pcm || n < 16000u) return ROSIE_SPK_MATCH_NONE;
+
+    float emb[ROSIE_SPK_MAX_DIM];
+    uint32_t dim = 0u;
+    if (!extract_clean_query_emb(enc, pcm, n, emb, &dim)) return ROSIE_SPK_MATCH_NONE;
+
+    const char *be = rosie_spk_encoder_backend_name(enc);
+    return rosie_spk_vault_match_ex(vault, be, emb, dim, name_out, name_cap, sim_out, margin_out);
+}
+
+bool rosie_spk_verify_speaker(RosieSpeakerEncoder     *enc,
+                              const RosieSpeakerVault *vault,
+                              const char              *expected_name,
+                              const float             *pcm,
+                              size_t                   n,
+                              float                   *sim_out,
+                              float                   *margin_out) {
+    if (sim_out) *sim_out = 0.0f;
+    if (margin_out) *margin_out = 0.0f;
+    if (!vault || !expected_name || !*expected_name || !pcm || n < 16000u) return false;
+
+    const char *be = rosie_spk_encoder_backend_name(enc);
+    const RosieSpeakerProfile *target = rosie_spk_vault_find(vault, expected_name, be);
+    if (!target || target->n_protos == 0u) return false;
+
+    float emb[ROSIE_SPK_MAX_DIM];
+    uint32_t dim = 0u;
+    if (!extract_clean_query_emb(enc, pcm, n, emb, &dim) || dim != target->dim) return false;
+
+    float target_sim = profile_best_sim(target, emb, dim);
+    float anchor_sim = rosie_spk_cosine(target->protos[0], emb, dim);
+
+    float best_other = -2.0f;
+    for (size_t i = 0u; i < vault->count; i++) {
+        const RosieSpeakerProfile *pr = &vault->items[i];
+        if (pr == target || pr->dim != dim || !rosie_str_ieq(pr->backend, be) || pr->n_protos == 0u) {
+            continue;
+        }
+        float os = profile_best_sim(pr, emb, dim);
+        if (os > best_other) best_other = os;
+    }
+
+    float margin = (best_other > -1.0f) ? (target_sim - best_other) : 1.0f;
+    if (sim_out) *sim_out = target_sim;
+    if (margin_out) *margin_out = margin;
+
+    float high_t = 0.66f, margin_t = 0.06f;
+    backend_thresholds(be, NULL, &high_t, NULL, &margin_t);
+    float a_floor = backend_anchor_floor(be);
+
+    return (target_sim >= high_t) &&
+           (!target->anchor_locked || anchor_sim >= a_floor) &&
+           (margin >= margin_t);
 }

@@ -812,6 +812,7 @@ static void on_entry_activate(GtkEntry *entry, gpointer ud) {
                                 rosie_spk_vault_rename(&sv, old_n, new_n)) {
                                 rosie_spk_vault_save(&sv, sp_path);
                             }
+                            rosie_spk_vault_clear(&sv);
                             free(sp_path);
                         }
                         g_free(v->status_msg);

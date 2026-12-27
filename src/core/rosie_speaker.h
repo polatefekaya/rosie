@@ -25,7 +25,7 @@ extern "C" {
 
 #define ROSIE_SPK_MAX_DIM      512
 #define ROSIE_SPK_DSP_DIM      32
-#define ROSIE_SPK_MAX_PROTOS   5
+#define ROSIE_SPK_MAX_PROTOS   8
 #define ROSIE_SPK_MAX_PROFILES 64
 #define ROSIE_SPK_MAX_CLUSTERS 12
 
@@ -42,12 +42,16 @@ typedef struct {
     uint32_t n_protos;
     float    protos[ROSIE_SPK_MAX_PROTOS][ROSIE_SPK_MAX_DIM];
     uint32_t counts[ROSIE_SPK_MAX_PROTOS];
+    bool     anchor_locked; /* Slot 0 is an immutable confirmed anchor (prevents centroid drift) */
+    uint32_t total_samples; /* Cumulative clean observations learned into this profile */
+    int64_t  created_ts;
     int64_t  updated_ts;
 } RosieSpeakerProfile;
 
 typedef struct {
-    RosieSpeakerProfile items[ROSIE_SPK_MAX_PROFILES];
-    size_t              count;
+    RosieSpeakerProfile *items;
+    size_t               count;
+    size_t               cap;
 } RosieSpeakerVault;
 
 typedef struct {
@@ -106,23 +110,51 @@ bool rosie_spk_compute_fbank80(const float *pcm, size_t n, float **out_fbank, si
 
 char *rosie_spk_vault_default_path(void);
 void  rosie_spk_vault_init(RosieSpeakerVault *v);
+void  rosie_spk_vault_clear(RosieSpeakerVault *v);
+bool  rosie_spk_vault_copy(RosieSpeakerVault *dst, const RosieSpeakerVault *src);
 bool  rosie_spk_vault_load(RosieSpeakerVault *v, const char *path);
 bool  rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path);
 
-/* Enroll a unit-normalized embedding under `name` (deduplicates near-identical prototypes via
- * EMA or populates one of `ROSIE_SPK_MAX_PROTOS` distinct exemplar slots for mic invariance). */
+/* Anchor-protected continuous voiceprint adaptation:
+ * - Slot 0 is the immutable confirmed anchor (never overwritten by unsupervised adaptation).
+ * - Unsupervised updates (`user_confirmed == false`) require strict anchor consistency to prevent
+ *   centroid drift across sessions.
+ * - Diverse conditions fill up to `ROSIE_SPK_MAX_PROTOS` (8) slots; when full, the two most
+ *   redundant non-anchor slots merge together so rare acoustic conditions are preserved! */
+bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
+                           const char        *name,
+                           const char        *backend,
+                           const float       *emb,
+                           uint32_t           dim,
+                           bool               user_confirmed);
+
+/* User-confirmed enrollment (delegates to `rosie_spk_vault_adapt(..., true)`). */
 bool rosie_spk_vault_enroll(RosieSpeakerVault *v,
                             const char        *name,
                             const char        *backend,
                             const float       *emb,
                             uint32_t           dim);
 
+/* Lookup a profile by name (and optional backend filter). */
+const RosieSpeakerProfile *rosie_spk_vault_find(const RosieSpeakerVault *v,
+                                                const char              *name,
+                                                const char              *backend_opt);
+
 /* Delete or rename a profile in the vault. */
 bool rosie_spk_vault_delete(RosieSpeakerVault *v, const char *name);
 bool rosie_spk_vault_rename(RosieSpeakerVault *v, const char *old_name, const char *new_name);
 
-/* Match a query embedding against all same-backend profiles with margin-gated confidence.
- * Returns matched tier and writes winning profile name & cosine similarity. */
+/* Match a query embedding against all same-backend profiles with Top-2 + anchor-corroborated
+ * margin-gated confidence. Exposes both cosine similarity and runner-up margin. */
+RosieSpkMatchTier rosie_spk_vault_match_ex(const RosieSpeakerVault *v,
+                                           const char              *backend,
+                                           const float             *emb,
+                                           uint32_t                 dim,
+                                           char                    *name_out,
+                                           size_t                   name_cap,
+                                           float                   *sim_out,
+                                           float                   *margin_out);
+
 RosieSpkMatchTier rosie_spk_vault_match(const RosieSpeakerVault *v,
                                         const char              *backend,
                                         const float             *emb,
@@ -163,6 +195,13 @@ size_t rosie_spk_session_rename_and_enroll(RosieSpkSession   *s,
                                            RosieSpeakerVault *vault_opt,
                                            const char        *vault_path_opt);
 
+/* Post-meeting continuous adaptation: automatically strengthens enrolled profiles (and "You")
+ * from high-confidence, high-margin, non-overlap clusters while rejecting drifted/uncertain audio.
+ * Saves atomically to `vault_path_opt` if any profile changed. Returns count of adapted prototypes. */
+size_t rosie_spk_session_adapt_vault(const RosieSpkSession *s,
+                                     RosieSpeakerVault     *vault,
+                                     const char            *vault_path_opt);
+
 /* Cosine similarity helper for unit-normalized vectors. */
 float rosie_spk_cosine(const float *a, const float *b, uint32_t dim);
 
@@ -190,6 +229,29 @@ size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
                             const char          *name,
                             const float         *pcm,
                             size_t               n);
+
+/* Fast one-call speaker identification from 16 kHz mono PCM (`n >= 16000` / 1.0 s).
+ * Averages up to 3 clean voiced windows for longer clips, rejects silence/overlap, and
+ * matches against `vault` with Top-2 + anchor-corroborated margin gating. */
+RosieSpkMatchTier rosie_spk_identify_pcm(RosieSpeakerEncoder     *enc,
+                                         const RosieSpeakerVault *vault,
+                                         const float             *pcm,
+                                         size_t                   n,
+                                         char                    *name_out,
+                                         size_t                   name_cap,
+                                         float                   *sim_out,
+                                         float                   *margin_out);
+
+/* Strict 1:N + 1:1 speaker verification (e.g. verify `"You"` / owner voice anywhere in Rosie!).
+ * Returns true ONLY when `expected_name` exists in `vault`, clears `high_t`, corroborates its
+ * immutable anchor, AND beats every other enrolled speaker by at least `margin_t`. */
+bool rosie_spk_verify_speaker(RosieSpeakerEncoder     *enc,
+                              const RosieSpeakerVault *vault,
+                              const char              *expected_name,
+                              const float             *pcm,
+                              size_t                   n,
+                              float                   *sim_out,
+                              float                   *margin_out);
 
 #ifdef __cplusplus
 }

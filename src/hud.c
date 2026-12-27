@@ -1765,6 +1765,12 @@ static void hud_push_audio_sample(HudApp *h, float lo, float hi, float db) {
     }
 }
 
+static void on_asr_audio_done_learn_owner(const float *pcm, size_t n_samples, void *userdata) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->meeting) return;
+    vox_meeting_learn_owner_voice_async(h->meeting, pcm, n_samples);
+}
+
 static void on_builtin_audio_level(float lo, float hi, float db, void *userdata) {
     hud_push_audio_sample((HudApp *)userdata, lo, hi, db);
 }
@@ -2569,6 +2575,9 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
 
         /* Initialize Milestone 12 Local Meeting Engine + Ambient Corner HUD + Call Auto-Nudge */
         h->meeting     = vox_meeting_engine_new(&h->cfg, &h->paths);
+        if (h->asr_daemon && h->meeting && vox_asr_backend()->daemon_set_audio_done_cb) {
+            vox_asr_backend()->daemon_set_audio_done_cb(h->asr_daemon, on_asr_audio_done_learn_owner, h);
+        }
         h->meeting_hud = vox_meeting_hud_new(app, h->meeting, &h->cfg, &h->theme);
         h->call_nudge_timer_id = g_timeout_add_seconds(6, on_call_nudge_timer, h);
         vox_compositor_shortcuts_daemon_start(&h->cfg);

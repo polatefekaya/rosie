@@ -11482,6 +11482,8 @@ static bool test_core_m60_meetings_and_speaker_id(void) {
     ASSERT_TRUE(rosie_meeting_delete(vdir, rec.id));
     rosie_meeting_record_clear(&rec);
     rosie_meeting_record_clear(&rec2);
+    rosie_spk_vault_clear(&vault);
+    rosie_spk_vault_clear(&loaded);
     rosie_fs_unlink(vp_path);
     return true;
 }
@@ -11705,6 +11707,7 @@ static bool test_core_m60b_hard_adversarial_meeting_and_speaker(void) {
     ASSERT_TRUE(strstr(qa_miss, "Segment 200") == NULL); /* Strictly within last 2 minutes! */
     free(qa_miss);
     rosie_meeting_record_clear(&big);
+    rosie_spk_vault_clear(&mv);
 
     free(v1); free(v2); free(v3); free(v4); free(v1_low); free(v2_low); free(ov);
     return true;
@@ -11764,6 +11767,7 @@ static bool test_core_m61_autonomous_meetings_turn_split_tasks_export(void) {
     size_t added = rosie_spk_enroll_pcm(NULL, &ev, "Polat", mono_1spk, N6S);
     ASSERT_TRUE(added >= 1u && ev.count == 1u);
     ASSERT_STR_EQ(ev.items[0].name, "Polat");
+    rosie_spk_vault_clear(&ev);
 
     /* 3. Autonomous Slide-Change Watcher (rejects video motion, captures settled slides, respects cooldown) */
     const int SW = 160, SH = 90;
@@ -11893,6 +11897,183 @@ static bool test_core_m61_autonomous_meetings_turn_split_tasks_export(void) {
     return true;
 }
 
+static void m62_make_unit_vec(float *out, uint32_t dim, const float *base, uint32_t orth_axis, float alpha) {
+    /* Blend `base` (weight cos) with unit orthogonal perturbation on `orth_axis` (weight sin) */
+    double n2 = 0.0;
+    for (uint32_t i = 0u; i < dim; i++) {
+        float v = base[i] * cosf(alpha) + ((i == orth_axis) ? sinf(alpha) : 0.0f);
+        out[i] = v;
+        n2 += (double)v * (double)v;
+    }
+    float inv = (float)(1.0 / sqrt(n2));
+    for (uint32_t i = 0u; i < dim; i++) out[i] *= inv;
+}
+
+static bool test_core_m62_continuous_adaptation_anchor_guard_and_owner_verify(void) {
+    const uint32_t D = 32u;
+    float anchor[32] = {0};
+    anchor[0] = 1.0f;
+
+    /* 1. Anchor-Protected 8-Slot Diversity Bank & Redundancy-Pair Merge */
+    RosieSpeakerVault v;
+    rosie_spk_vault_init(&v);
+    /* Unsupervised adapt MUST NOT invent a brand-new profile */
+    ASSERT_TRUE(!rosie_spk_vault_adapt(&v, "Ghost", "onnx", anchor, D, false));
+    ASSERT_EQ_INT((int)v.count, 0);
+
+    /* Confirmed enrollment creates locked slot-0 anchor */
+    ASSERT_TRUE(rosie_spk_vault_enroll(&v, "You", "onnx", anchor, D));
+    ASSERT_EQ_INT((int)v.count, 1);
+    ASSERT_TRUE(v.items[0].anchor_locked);
+    ASSERT_EQ_INT((int)v.items[0].n_protos, 1);
+    ASSERT_EQ_INT((int)v.items[0].total_samples, 1);
+
+    /* Feed 9 genuinely diverse conditions (cos(0.75) ~= 0.73 >= anchor_floor 0.56) across axes 1..9:
+     * bank fills to 8 slots, then merges redundant non-anchor pairs WITHOUT EVER mutating slot 0! */
+    float cond[32];
+    for (uint32_t ax = 1u; ax <= 9u; ax++) {
+        m62_make_unit_vec(cond, D, anchor, ax, 0.75f);
+        ASSERT_TRUE(rosie_spk_vault_adapt(&v, "You", "onnx", cond, D, false));
+    }
+    ASSERT_EQ_INT((int)v.items[0].n_protos, ROSIE_SPK_MAX_PROTOS);
+    ASSERT_EQ_INT((int)v.items[0].total_samples, 10);
+    /* Slot 0 (anchor) MUST be 100% immutable! */
+    ASSERT_TRUE(rosie_spk_cosine(v.items[0].protos[0], anchor, D) > 0.9999f);
+
+    /* 2. Adversarial Anti-Drift Attack: 20 gradual impostors (orthogonal / far from anchor) */
+    float imp[32] = {0};
+    imp[15] = 1.0f;
+    for (int step = 0; step < 20; step++) {
+        /* Try angles far beyond anchor_floor (cos(1.15) ~= 0.41 < 0.56) */
+        m62_make_unit_vec(cond, D, anchor, (uint32_t)(12 + (step % 8)), 1.15f);
+        ASSERT_TRUE(!rosie_spk_vault_adapt(&v, "You", "onnx", cond, D, false));
+    }
+    ASSERT_TRUE(!rosie_spk_vault_adapt(&v, "You", "onnx", imp, D, false));
+    /* Sample count unchanged and anchor intact! */
+    ASSERT_EQ_INT((int)v.items[0].total_samples, 10);
+    ASSERT_TRUE(rosie_spk_cosine(v.items[0].protos[0], anchor, D) > 0.9999f);
+
+    /* Impostor MUST NOT match "You" */
+    char mname[64] = "";
+    float msim = 0.0f, mmarg = 0.0f;
+    ASSERT_EQ_INT((int)rosie_spk_vault_match_ex(&v, "onnx", imp, D, mname, sizeof(mname), &msim, &mmarg),
+                  (int)ROSIE_SPK_MATCH_NONE);
+
+    /* 3. JSON v2 Persistence Round-Trip (even under comma-decimal LC_NUMERIC!) + Legacy v1 Compat */
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+    char v2_path[256], v1_path[256];
+    snprintf(v2_path, sizeof(v2_path), "%s/rosie_test_m62_v2.json", base_tmp);
+    snprintf(v1_path, sizeof(v1_path), "%s/rosie_test_m62_v1.json", base_tmp);
+    const char *saved_loc = setlocale(LC_NUMERIC, NULL);
+    char saved_loc_buf[64] = "C";
+    if (saved_loc) rosie_strlcpy(saved_loc_buf, saved_loc, sizeof(saved_loc_buf));
+    (void)setlocale(LC_NUMERIC, "tr_TR.UTF-8"); /* exercises comma-decimal locale when installed! */
+    ASSERT_TRUE(rosie_spk_vault_save(&v, v2_path));
+
+    RosieSpeakerVault v_reloaded;
+    rosie_spk_vault_init(&v_reloaded);
+    ASSERT_TRUE(rosie_spk_vault_load(&v_reloaded, v2_path));
+    (void)setlocale(LC_NUMERIC, saved_loc_buf);
+    ASSERT_EQ_INT((int)v_reloaded.count, 1);
+    ASSERT_TRUE(v_reloaded.items[0].anchor_locked);
+    ASSERT_EQ_INT((int)v_reloaded.items[0].n_protos, ROSIE_SPK_MAX_PROTOS);
+    ASSERT_EQ_INT((int)v_reloaded.items[0].total_samples, 10);
+    ASSERT_TRUE(v_reloaded.items[0].created_ts > 0);
+    ASSERT_TRUE(rosie_spk_cosine(v_reloaded.items[0].protos[0], anchor, D) > 0.9995f);
+
+    /* Legacy v1 JSON (no anchor_locked / total_samples / created_ts) loads cleanly with anchor locked! */
+    const char *v1_json =
+        "{\n  \"version\": 1,\n  \"profiles\": [\n"
+        "    {\"name\":\"Legacy\",\"backend\":\"onnx\",\"dim\":8,\"updated_ts\":1700000000,\"counts\":[3],"
+        "\"protos\":[[1,0,0,0,0,0,0,0]]}\n"
+        "  ]\n}\n";
+    ASSERT_TRUE(rosie_fs_write_atomic(v1_path, v1_json, strlen(v1_json)));
+    RosieSpeakerVault v1_loaded;
+    rosie_spk_vault_init(&v1_loaded);
+    ASSERT_TRUE(rosie_spk_vault_load(&v1_loaded, v1_path));
+    ASSERT_EQ_INT((int)v1_loaded.count, 1);
+    ASSERT_STR_EQ(v1_loaded.items[0].name, "Legacy");
+    ASSERT_TRUE(v1_loaded.items[0].anchor_locked);
+    ASSERT_EQ_INT((int)v1_loaded.items[0].total_samples, 3);
+    rosie_spk_vault_clear(&v1_loaded);
+
+    /* 4. Post-Meeting Continuous Adaptation (`rosie_spk_session_adapt_vault`) + `"Alex?"` Confirmation */
+    float alex_anc[32] = {0}; alex_anc[20] = 1.0f;
+    float alex_hi[32], alex_med[32], you_mic[32];
+    m62_make_unit_vec(alex_hi,  D, alex_anc, 21u, 0.45f); /* cos ~= 0.90 -> strict HIGH -> auto-adapts! */
+    m62_make_unit_vec(alex_med, D, alex_anc, 22u, 0.96f); /* cos ~= 0.57 -> MEDIUM "Alex?" -> MUST NOT auto-adapt! */
+    m62_make_unit_vec(you_mic,  D, anchor,   10u, 0.60f); /* cos ~= 0.83 -> adapts "You"! */
+
+    ASSERT_TRUE(rosie_spk_vault_enroll(&v_reloaded, "Alex", "onnx", alex_anc, D));
+    uint32_t alex_samples_before = rosie_spk_vault_find(&v_reloaded, "Alex", "onnx")->total_samples;
+
+    /* Session A: MEDIUM-only "Alex?" MUST NOT auto-adapt unsupervised! */
+    RosieSpkSession s_med;
+    rosie_spk_session_init(&s_med, "onnx", D, "You");
+    char lbl[64] = "";
+    ASSERT_TRUE(rosie_spk_session_add_obs(&s_med, 0u, alex_med, D, 3.0f, 0.9f, false, false, &v_reloaded, lbl, sizeof(lbl), NULL));
+    ASSERT_STR_EQ(lbl, "Alex?");
+    (void)rosie_spk_session_recluster(&s_med, &v_reloaded);
+    ASSERT_EQ_INT((int)rosie_spk_session_adapt_vault(&s_med, &v_reloaded, NULL), 0);
+    ASSERT_EQ_INT((int)rosie_spk_vault_find(&v_reloaded, "Alex", "onnx")->total_samples, (int)alex_samples_before);
+
+    /* User confirms "Alex?" -> "Alex" (even passing "Alex" without '?' matches "Alex?"!) */
+    ASSERT_EQ_INT((int)rosie_spk_session_rename_and_enroll(&s_med, "Alex", "Alex", &v_reloaded, v2_path), 1);
+    ASSERT_STR_EQ(s_med.obs[0].label, "Alex");
+    ASSERT_TRUE(rosie_spk_vault_find(&v_reloaded, "Alex", "onnx")->n_protos == 2u);
+    rosie_spk_session_clear(&s_med);
+
+    /* Session B: High-confidence Alex + Dual-Call "You" -> both auto-adapt & persist! */
+    RosieSpkSession s_hi;
+    rosie_spk_session_init(&s_hi, "onnx", D, "You");
+    ASSERT_TRUE(rosie_spk_session_add_obs(&s_hi, 0u, you_mic, D, 3.0f, 0.9f, true,  false, &v_reloaded, lbl, sizeof(lbl), NULL));
+    ASSERT_STR_EQ(lbl, "You");
+    ASSERT_TRUE(rosie_spk_session_add_obs(&s_hi, 1u, alex_hi, D, 3.0f, 0.9f, false, false, &v_reloaded, lbl, sizeof(lbl), NULL));
+    ASSERT_STR_EQ(lbl, "Alex");
+    (void)rosie_spk_session_recluster(&s_hi, &v_reloaded);
+    uint32_t you_before = rosie_spk_vault_find(&v_reloaded, "You", "onnx")->total_samples;
+    size_t n_ad = rosie_spk_session_adapt_vault(&s_hi, &v_reloaded, v2_path);
+    ASSERT_TRUE(n_ad >= 2u);
+    ASSERT_TRUE(rosie_spk_vault_find(&v_reloaded, "You", "onnx")->total_samples > you_before);
+    rosie_spk_session_clear(&s_hi);
+
+    /* 5. Reusable Fast One-Call Owner Verification & Speaker ID (`identify_pcm` + `verify_speaker`) */
+    const size_t N3S = 48000u; /* 3.0 s @ 16 kHz */
+    float *owner_pcm = (float *)calloc(N3S, sizeof(float));
+    float *owner_q2  = (float *)calloc(N3S, sizeof(float));
+    float *other_pcm = (float *)calloc(N3S, sizeof(float));
+    ASSERT_TRUE(owner_pcm && owner_q2 && other_pcm);
+    m60_synth_voice(owner_pcm, N3S, 128.0f, 480.0f, 1250.0f, 0.35f);
+    m60_synth_voice(owner_q2,  N3S, 130.0f, 490.0f, 1270.0f, 0.22f); /* Quieter unseen owner sample */
+    m60_synth_voice(other_pcm, N3S, 245.0f, 830.0f, 2520.0f, 0.35f); /* Impostor / colleague */
+
+    RosieSpeakerVault pv;
+    rosie_spk_vault_init(&pv);
+    ASSERT_TRUE(rosie_spk_enroll_pcm(NULL, &pv, "You",       owner_pcm, N3S) >= 1u);
+    ASSERT_TRUE(rosie_spk_enroll_pcm(NULL, &pv, "Colleague", other_pcm, N3S) >= 1u);
+
+    float vsim = 0.0f, vmarg = 0.0f;
+    ASSERT_TRUE(rosie_spk_verify_speaker(NULL, &pv, "You", owner_q2, N3S, &vsim, &vmarg));
+    ASSERT_TRUE(vsim >= 0.85f && vmarg >= 0.05f);
+    ASSERT_TRUE(!rosie_spk_verify_speaker(NULL, &pv, "You", other_pcm, N3S, &vsim, &vmarg));
+
+    char id_name[64] = "";
+    RosieSpkMatchTier id_tier = rosie_spk_identify_pcm(NULL, &pv, owner_q2, N3S, id_name, sizeof(id_name), &vsim, &vmarg);
+    ASSERT_EQ_INT((int)id_tier, (int)ROSIE_SPK_MATCH_HIGH);
+    ASSERT_STR_EQ(id_name, "You");
+
+    free(owner_pcm);
+    free(owner_q2);
+    free(other_pcm);
+    rosie_spk_vault_clear(&pv);
+    rosie_spk_vault_clear(&v);
+    rosie_spk_vault_clear(&v_reloaded);
+    rosie_fs_unlink(v2_path);
+    rosie_fs_unlink(v1_path);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -11973,6 +12154,7 @@ int main(void) {
     run_case("m60: Portable Meetings Redesign, Speaker ID, AHC & Vault RAG",  test_core_m60_meetings_and_speaker_id);
     run_case("m60b: Hard Adversarial Meetings (Overlap, Long, Low-Bit, Gate)", test_core_m60b_hard_adversarial_meeting_and_speaker);
     run_case("m61: Autonomous Meetings (Turn-Split, Slide, Moments, Tasks, Export)", test_core_m61_autonomous_meetings_turn_split_tasks_export);
+    run_case("m62: Anchor-Protected Continuous Adaptation & Owner Verification",       test_core_m62_continuous_adaptation_anchor_guard_and_owner_verify);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

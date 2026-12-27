@@ -41,6 +41,8 @@ typedef struct {
     VoxPreviewEngine  *preview;
     VoxAsrAudioLevelCb level_cb;
     void              *level_userdata;
+    VoxAsrAudioDoneCb  audio_done_cb;
+    void              *audio_done_userdata;
 
     int                srv_fd;
     GIOChannel        *srv_chan;
@@ -522,9 +524,9 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         fflush(stderr);
     }
 
-    /* Release session PCM buffer immediately -> 0 bytes idle audio memory! */
-    g_free(job->pcm);
-    g_free(job);
+    bool should_learn_owner = (!atomic_load(&d->cancel_requested) &&
+                               raw_text && *raw_text &&
+                               job->pcm && job->pcm_len >= (size_t)(VOX_AUDIO_SAMPLE_RATE * 2));
 
     if (!atomic_load(&d->cancel_requested)) {
         bool auto_submit = false;
@@ -550,6 +552,20 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         g_unlink(d->paths.stream_text);
         g_unlink(d->paths.auto_submit);
     }
+
+    if (should_learn_owner) {
+        g_mutex_lock(&d->lock);
+        VoxAsrAudioDoneCb done_cb = d->audio_done_cb;
+        void             *done_ud = d->audio_done_userdata;
+        g_mutex_unlock(&d->lock);
+        if (done_cb) {
+            done_cb(job->pcm, job->pcm_len, done_ud);
+        }
+    }
+
+    /* Release session PCM buffer immediately -> 0 bytes idle audio memory! */
+    g_free(job->pcm);
+    g_free(job);
 
     vox_config_clear(&cfg);
     daemon_set_state(d, VOX_ASR_IDLE);
@@ -1011,19 +1027,29 @@ static bool builtin_check_health(char *detail_out, size_t detail_cap) {
     return model_ok && gpu_ok && sock_ok;
 }
 
+static void builtin_daemon_set_audio_done_cb(void *handle, VoxAsrAudioDoneCb cb, void *userdata) {
+    BuiltinDaemon *d = (BuiltinDaemon *)handle;
+    if (!d) return;
+    g_mutex_lock(&d->lock);
+    d->audio_done_cb       = cb;
+    d->audio_done_userdata = userdata;
+    g_mutex_unlock(&d->lock);
+}
+
 static const VoxAsrBackend kBuiltinBackend = {
-    .name              = "builtin",
-    .get_state         = builtin_get_state,
-    .start_recording   = builtin_start,
-    .stop_recording    = builtin_stop,
-    .toggle_recording  = builtin_toggle,
-    .cancel_recording  = builtin_cancel,
-    .max_duration_secs = builtin_max_duration,
-    .set_language      = builtin_set_language,
-    .check_health      = builtin_check_health,
-    .daemon_start      = builtin_daemon_start,
-    .daemon_reload     = builtin_daemon_reload,
-    .daemon_stop       = builtin_daemon_stop,
+    .name                     = "builtin",
+    .get_state                = builtin_get_state,
+    .start_recording          = builtin_start,
+    .stop_recording           = builtin_stop,
+    .toggle_recording         = builtin_toggle,
+    .cancel_recording         = builtin_cancel,
+    .max_duration_secs        = builtin_max_duration,
+    .set_language             = builtin_set_language,
+    .check_health             = builtin_check_health,
+    .daemon_start             = builtin_daemon_start,
+    .daemon_reload            = builtin_daemon_reload,
+    .daemon_stop              = builtin_daemon_stop,
+    .daemon_set_audio_done_cb = builtin_daemon_set_audio_done_cb,
 };
 
 const VoxAsrBackend *vox_asr_backend(void) {

@@ -73,6 +73,13 @@ void   vox_meeting_ask(VoxMeetingEngine *eng, const char *question, int64_t rece
 void   vox_meeting_clear_answer(VoxMeetingEngine *eng);
 size_t vox_meeting_rename_speaker(VoxMeetingEngine *eng, const char *old_name, const char *new_name);
 
+/* Silent background owner ("You") voiceprint learning from regular dictation (0 ms latency, 0 MB VRAM). */
+void vox_meeting_learn_owner_voice_async(VoxMeetingEngine *eng, const float *pcm, size_t n_samples);
+
+/* Thread-safe 1:N + 1:1 owner voice verification reusing the daemon's warm CPU speaker encoder. */
+bool vox_meeting_verify_owner_pcm(VoxMeetingEngine *eng, const float *pcm, size_t n_samples,
+                                  float *sim_out, float *margin_out);
+
 /* Finish meeting & run structured summary with chosen template (`NULL` = config default, `"raw"` = skip LLM). */
 typedef void (*VoxMeetingDoneCb)(const char *meeting_id, const char *title, const char *md_path, void *userdata);
 void vox_meeting_finish(VoxMeetingEngine *eng, const char *template_name, VoxMeetingDoneCb on_done, void *userdata);

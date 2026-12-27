@@ -43,6 +43,7 @@ typedef enum {
     MJOB_BOOKMARK,
     MJOB_ASK,
     MJOB_SUBTITLE,
+    MJOB_LEARN_OWNER,
     MJOB_FINISH,
 } MeetingJobKind;
 
@@ -748,14 +749,18 @@ static void *meeting_worker_main(void *arg) {
                         char speaker[64] = "Other";
                         size_t seg_idx = eng->record.segments.len;
                         if (job->track == ROSIE_TRACK_YOU) {
-                            rosie_spk_session_add_obs(&eng->spk_session, seg_idx, NULL, 0u, dur_s, 1.0f,
-                                                      true, false, &eng->spk_vault, speaker, sizeof(speaker), NULL);
-                            /* Automatic silent self-enrollment of "You" from clean Dual-Call mic speech! */
+                            rosie_spk_session_add_obs(&eng->spk_session, seg_idx,
+                                                      has_emb ? emb : NULL, has_emb ? emb_dim : 0u,
+                                                      dur_s, has_emb ? quality : 1.0f,
+                                                      true, overlap, &eng->spk_vault,
+                                                      speaker, sizeof(speaker), NULL);
+                            /* Automatic silent anchor-protected self-enrollment/adaptation of "You" from Dual-Call mic! */
                             if (has_emb && !overlap && quality >= 0.60f && sub_len >= 32000u &&
                                 eng->you_self_enrolled < ROSIE_SPK_MAX_PROTOS) {
-                                if (rosie_spk_vault_enroll(&eng->spk_vault, "You",
-                                                           rosie_spk_encoder_backend_name(eng->spk_enc),
-                                                           emb, emb_dim)) {
+                                const char *be = rosie_spk_encoder_backend_name(eng->spk_enc);
+                                bool has_you = (rosie_spk_vault_find(&eng->spk_vault, "You", be) != NULL);
+                                if (rosie_spk_vault_adapt(&eng->spk_vault, "You", be,
+                                                          emb, emb_dim, !has_you)) {
                                     eng->you_self_enrolled++;
                                     if (eng->spk_vault_path) {
                                         (void)rosie_spk_vault_save(&eng->spk_vault, eng->spk_vault_path);
@@ -893,15 +898,57 @@ static void *meeting_worker_main(void *arg) {
             fprintf(stderr, "rosie-meeting: ask(\"%.60s\") -> \"%.120s\"\n", q_txt, a_txt);
             play_sfx(&snap.cfg, ROSIE_SFX_SENT);
             free(ans);
+        } else if (job->kind == MJOB_LEARN_OWNER && job->pcm && job->pcm_len >= 32000u) {
+            /* Silent background owner ("You") voiceprint learning from regular dictation (0 MB VRAM, 0 ms UX latency!) */
+            float emb[ROSIE_SPK_MAX_DIM];
+            uint32_t emb_dim = 0u;
+            float quality = 0.0f;
+            bool overlap = false;
+            bool has_emb = rosie_spk_encoder_extract(eng->spk_enc, job->pcm, job->pcm_len,
+                                                     emb, &emb_dim, &quality, &overlap);
+            if (has_emb && !overlap && quality >= 0.55f) {
+                const char *be = rosie_spk_encoder_backend_name(eng->spk_enc);
+                g_mutex_lock(&eng->lock);
+                if (!eng->active && eng->spk_vault_path) {
+                    (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
+                }
+                const RosieSpeakerProfile *existing = rosie_spk_vault_find(&eng->spk_vault, "You", be);
+                bool can_init = (!existing && job->pcm_len >= 40000u && quality >= 0.65f);
+                if ((existing || can_init) &&
+                    rosie_spk_vault_adapt(&eng->spk_vault, "You", be, emb, emb_dim, !existing)) {
+                    if (eng->spk_vault_path) {
+                        (void)rosie_spk_vault_save(&eng->spk_vault, eng->spk_vault_path);
+                    }
+                    const RosieSpeakerProfile *updated = rosie_spk_vault_find(&eng->spk_vault, "You", be);
+                    if (updated) {
+                        fprintf(stderr,
+                                "rosie-speaker: %s owner voiceprint 'You' (%u/%u prototypes, %u samples, q=%.2f)\n",
+                                existing ? "auto-adapted" : "enrolled initial",
+                                updated->n_protos, (unsigned)ROSIE_SPK_MAX_PROTOS,
+                                updated->total_samples, (double)quality);
+                    }
+                }
+                g_mutex_unlock(&eng->lock);
+            }
         } else if (job->kind == MJOB_FINISH) {
             const char *tpl = (job->text && *job->text) ? job->text
                               : (snap.cfg.meeting_template ? snap.cfg.meeting_template : "general");
             bool skip_llm = rosie_str_ieq(tpl, "raw");
 
-            /* Final retroactive global AHC pass across ALL segments before generating summary! */
+            /* Final retroactive global AHC pass + continuous voiceprint adaptation before summary! */
             char *title = NULL, *summary = NULL, *actions = NULL;
             g_mutex_lock(&eng->lock);
-            if (snap.diarize_on) (void)apply_recluster_locked(eng, snap.vault_dir);
+            if (snap.diarize_on) {
+                (void)apply_recluster_locked(eng, snap.vault_dir);
+                size_t adapted = rosie_spk_session_adapt_vault(&eng->spk_session,
+                                                               &eng->spk_vault,
+                                                               eng->spk_vault_path);
+                if (adapted > 0u) {
+                    fprintf(stderr,
+                            "rosie-speaker: auto-adapted %zu voiceprint prototype(s) from meeting\n",
+                            adapted);
+                }
+            }
             size_t seg_n  = eng->record.segments.len;
             size_t note_n = eng->record.notes.len;
             char *sum_sys  = (!skip_llm && (seg_n > 0u || note_n > 0u))
@@ -1057,6 +1104,7 @@ void vox_meeting_engine_free(VoxMeetingEngine *eng) {
     rosie_track_chunker_clear(&eng->mic_chunker);
     rosie_track_chunker_clear(&eng->sys_chunker);
     rosie_spk_session_clear(&eng->spk_session);
+    rosie_spk_vault_clear(&eng->spk_vault);
     rosie_spk_encoder_free(eng->spk_enc);
     free(eng->spk_vault_path);
     rosie_meeting_record_clear(&eng->record);
@@ -1317,6 +1365,56 @@ size_t vox_meeting_rename_speaker(VoxMeetingEngine *eng, const char *old_name, c
     }
     g_mutex_unlock(&eng->lock);
     return updated;
+}
+
+void vox_meeting_learn_owner_voice_async(VoxMeetingEngine *eng, const float *pcm, size_t n_samples) {
+    if (!eng || !pcm || n_samples < 32000u) return;
+    g_mutex_lock(&eng->lock);
+    bool skip = (eng->active || !eng->cfg.meeting_diarize || g_queue_get_length(eng->jobs) > 4u);
+    g_mutex_unlock(&eng->lock);
+    if (skip) return;
+
+    /* Copy at most 6.0 s from the middle of the utterance (skips key-press/release edges) */
+    const size_t max_n = ROSIE_MEETING_SR * 6u;
+    size_t take = (n_samples > max_n) ? max_n : n_samples;
+    size_t off  = (n_samples > max_n) ? ((n_samples - max_n) / 2u) : 0u;
+    float *copy = (float *)malloc(take * sizeof(float));
+    if (!copy) return;
+    memcpy(copy, pcm + off, take * sizeof(float));
+
+    MeetingJob *j = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
+    if (!j) { free(copy); return; }
+    j->kind    = MJOB_LEARN_OWNER;
+    j->pcm     = copy;
+    j->pcm_len = take;
+    g_mutex_lock(&eng->lock);
+    if (!eng->active && eng->cfg.meeting_diarize && g_queue_get_length(eng->jobs) <= 4u) {
+        enqueue_job_locked(eng, j, false);
+        j = NULL;
+    }
+    g_mutex_unlock(&eng->lock);
+    if (j) meeting_job_free(j);
+}
+
+bool vox_meeting_verify_owner_pcm(VoxMeetingEngine *eng, const float *pcm, size_t n_samples,
+                                  float *sim_out, float *margin_out) {
+    if (sim_out) *sim_out = 0.0f;
+    if (margin_out) *margin_out = 0.0f;
+    if (!eng || !pcm || n_samples < 16000u) return false;
+
+    RosieSpeakerVault vcopy;
+    rosie_spk_vault_init(&vcopy);
+    g_mutex_lock(&eng->lock);
+    bool copied = rosie_spk_vault_copy(&vcopy, &eng->spk_vault);
+    g_mutex_unlock(&eng->lock);
+    if (!copied) {
+        rosie_spk_vault_clear(&vcopy);
+        return false;
+    }
+
+    bool ok = rosie_spk_verify_speaker(eng->spk_enc, &vcopy, "You", pcm, n_samples, sim_out, margin_out);
+    rosie_spk_vault_clear(&vcopy);
+    return ok;
 }
 
 static void trigger_bookmark_internal(VoxMeetingEngine *eng, bool is_auto) {
@@ -1696,7 +1794,6 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
     rosie_spk_vault_init(&vault);
     char *vpath = rosie_spk_vault_default_path();
     if (vpath) (void)rosie_spk_vault_load(&vault, vpath);
-    free(vpath);
 
     RosieSpkSession spk_sess;
     rosie_spk_session_init(&spk_sess, rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc), "You");
@@ -1738,12 +1835,23 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
         free(tail);
     }
 
-    /* Retroactive global AHC re-clustering across the entire file! */
-    if (cfg->meeting_diarize && rosie_spk_session_recluster(&spk_sess, &vault) > 0u) {
-        for (size_t i = 0u; i < spk_sess.count; i++) {
-            const RosieSpkObs *o = &spk_sess.obs[i];
-            if (!o->is_you && o->seg_idx < rec.segments.len) {
-                (void)rosie_meeting_relabel_segment(vault_dir, &rec, o->seg_idx, o->label);
+    /* Retroactive global AHC re-clustering + continuous voiceprint adaptation across the file! */
+    if (cfg->meeting_diarize) {
+        if (rosie_spk_session_recluster(&spk_sess, &vault) > 0u) {
+            for (size_t i = 0u; i < spk_sess.count; i++) {
+                const RosieSpkObs *o = &spk_sess.obs[i];
+                if (!o->is_you && o->seg_idx < rec.segments.len) {
+                    (void)rosie_meeting_relabel_segment(vault_dir, &rec, o->seg_idx, o->label);
+                }
+            }
+        }
+        size_t adapted = rosie_spk_session_adapt_vault(&spk_sess, &vault, vpath);
+        if (adapted > 0u) {
+            fprintf(stderr, "rosie-speaker: auto-adapted %zu voiceprint prototype(s) from file\n", adapted);
+            if (eng_opt && vpath) {
+                g_mutex_lock(&eng_opt->lock);
+                (void)rosie_spk_vault_load(&eng_opt->spk_vault, vpath);
+                g_mutex_unlock(&eng_opt->lock);
             }
         }
     }
@@ -1752,6 +1860,8 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
     free(sys_p);
     rosie_track_chunker_clear(&chunker);
     rosie_spk_session_clear(&spk_sess);
+    rosie_spk_vault_clear(&vault);
+    free(vpath);
     rosie_spk_encoder_free(owned_enc);
     free(pcm);
 

@@ -44,6 +44,8 @@ typedef struct {
     VoxPreviewEngine  *preview;
     VoxAsrAudioLevelCb level_cb;
     void              *level_userdata;
+    VoxAsrAudioDoneCb  audio_done_cb;
+    void              *audio_done_userdata;
 
     int                srv_fd;
     GIOChannel        *srv_chan;
@@ -743,8 +745,9 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         }
     }
 
-    g_free(job->pcm);
-    g_free(job);
+    bool should_learn_owner = (!atomic_load(&d->cancel_requested) &&
+                               combined && *combined &&
+                               job->pcm && job->pcm_len >= (size_t)(VOX_AUDIO_SAMPLE_RATE * 2));
 
     if (!atomic_load(&d->cancel_requested)) {
         if (tail_send) {
@@ -779,6 +782,20 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         g_unlink(d->paths.stream_text);
         g_unlink(d->paths.auto_submit);
     }
+
+    /* Post-delivery owner voiceprint hook: runs AFTER text is pasted (0 ms dictation latency!) */
+    if (should_learn_owner) {
+        g_mutex_lock(&d->lock);
+        VoxAsrAudioDoneCb done_cb = d->audio_done_cb;
+        void             *done_ud = d->audio_done_userdata;
+        g_mutex_unlock(&d->lock);
+        if (done_cb) {
+            done_cb(job->pcm, job->pcm_len, done_ud);
+        }
+    }
+
+    g_free(job->pcm);
+    g_free(job);
 
     vox_config_clear(&cfg);
     daemon_set_state(d, VOX_ASR_IDLE);
@@ -1286,20 +1303,30 @@ static bool gemma_daemon_get_mascot_audio(void *handle, RosieMascotAudioFrame *o
     return fresh;
 }
 
+static void gemma_daemon_set_audio_done_cb(void *handle, VoxAsrAudioDoneCb cb, void *userdata) {
+    GemmaAsrDaemon *d = (GemmaAsrDaemon *)handle;
+    if (!d) return;
+    g_mutex_lock(&d->lock);
+    d->audio_done_cb       = cb;
+    d->audio_done_userdata = userdata;
+    g_mutex_unlock(&d->lock);
+}
+
 static const VoxAsrBackend kGemma4AsrBackend = {
-    .name                    = "gemma4",
-    .get_state               = gemma_get_state,
-    .start_recording         = gemma_start_recording,
-    .stop_recording          = gemma_stop_recording,
-    .toggle_recording        = gemma_toggle_recording,
-    .cancel_recording        = gemma_cancel_recording,
-    .max_duration_secs       = gemma_max_duration_secs,
-    .set_language            = gemma_set_language,
-    .check_health            = gemma_check_health,
-    .daemon_start            = gemma_daemon_start,
-    .daemon_reload           = gemma_daemon_reload,
-    .daemon_stop             = gemma_daemon_stop,
-    .daemon_get_mascot_audio = gemma_daemon_get_mascot_audio,
+    .name                     = "gemma4",
+    .get_state                = gemma_get_state,
+    .start_recording          = gemma_start_recording,
+    .stop_recording           = gemma_stop_recording,
+    .toggle_recording         = gemma_toggle_recording,
+    .cancel_recording         = gemma_cancel_recording,
+    .max_duration_secs        = gemma_max_duration_secs,
+    .set_language             = gemma_set_language,
+    .check_health             = gemma_check_health,
+    .daemon_start             = gemma_daemon_start,
+    .daemon_reload            = gemma_daemon_reload,
+    .daemon_stop              = gemma_daemon_stop,
+    .daemon_get_mascot_audio  = gemma_daemon_get_mascot_audio,
+    .daemon_set_audio_done_cb = gemma_daemon_set_audio_done_cb,
 };
 
 const VoxAsrBackend *vox_asr_backend(void) {
