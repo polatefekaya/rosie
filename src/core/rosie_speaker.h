@@ -166,6 +166,31 @@ size_t rosie_spk_session_rename_and_enroll(RosieSpkSession   *s,
 /* Cosine similarity helper for unit-normalized vectors. */
 float rosie_spk_cosine(const float *a, const float *b, uint32_t dim);
 
+/* ---------- 4. Sub-Segment Turn-Change Diarization & Direct PCM Enrollment ---------- */
+#define ROSIE_SPK_MAX_SPLITS 4
+
+typedef struct {
+    size_t start_sample;
+    size_t end_sample;
+} RosieSpkSpan;
+
+/* Detect sharp mid-chunk speaker turn changes inside a long (`>= 4.4 s`) 16 kHz mono chunk
+ * via sliding-window speaker embeddings + local-minimum RMS micro-pause snapping.
+ * Always writes 1..ROSIE_SPK_MAX_SPLITS contiguous spans covering `[0, n)` and returns span count. */
+size_t rosie_spk_detect_turn_splits(RosieSpeakerEncoder *enc,
+                                    const float         *pcm,
+                                    size_t               n,
+                                    RosieSpkSpan        *spans_out,
+                                    size_t               max_spans);
+
+/* Enroll clean voiced windows from arbitrary 16 kHz mono PCM under `name` into `vault`.
+ * Returns number of prototypes enrolled (0 if audio was too quiet/short). */
+size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
+                            RosieSpeakerVault   *vault,
+                            const char          *name,
+                            const float         *pcm,
+                            size_t               n);
+
 #ifdef __cplusplus
 }
 #endif

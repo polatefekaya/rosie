@@ -26,7 +26,7 @@ static void print_help(void) {
         "  postprocess             Clean raw dictation from stdin (guard + commands + snippets + LLM)\n"
         "  edit [toggle|start|cancel]  Voice Edit: transform highlighted selection by voice\n"
         "  translate [toggle|start|cancel]  One-pass speech-to-translated-text (0 extra VRAM)\n"
-        "  meeting [hub|start|system|status|stop|pause|bookmark|note|ask|miss|subtitles|pick|list|show|search|delete|rename-speaker|speakers|transcribe <file>]\n"
+        "  meeting [hub|start|system|status|stop|pause|bookmark|note|ask|miss|subtitles|pick|list|show|search|tasks|export|delete|rename-speaker|speakers|transcribe <file>]\n"
         "                          Local dual-track Meeting, Neural Speaker ID & Vault (no cloud bot)\n"
         "  agent [hub|run <goal>|status|reply <msg>|steer <note>|look [q]|approve|deny|pause|resume|stop]\n"
         "                          Live Hybrid Desktop Agent (Gemma 4 + AT-SPI2 + Vulkan + Voice)\n"
@@ -130,6 +130,8 @@ int main(int argc, char **argv) {
         const char *m_a2  = NULL;
         const char *m_a3  = NULL;
         const char *m_tpl = NULL;
+        const char *m_fmt = NULL;
+        bool        m_all = false;
         char joined[1024] = "";
         size_t jpos = 0u;
         int pos_idx = 0;
@@ -142,6 +144,14 @@ int main(int argc, char **argv) {
             }
             if ((strcmp(argv[i], "--template") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
                 m_tpl = argv[++i];
+                continue;
+            }
+            if ((strcmp(argv[i], "--format") == 0 || strcmp(argv[i], "-f") == 0) && i + 1 < argc) {
+                m_fmt = argv[++i];
+                continue;
+            }
+            if (strcmp(argv[i], "--all") == 0) {
+                m_all = true;
                 continue;
             }
             if (argv[i][0] == '-') continue;
@@ -166,6 +176,12 @@ int main(int argc, char **argv) {
         }
         if (m_act && strcmp(m_act, "transcribe") == 0) {
             return vox_cmd_meeting(cfg_path, m_act, m_a1, m_tpl ? m_tpl : m_a2, NULL);
+        }
+        if (m_act && strcmp(m_act, "export") == 0) {
+            return vox_cmd_meeting(cfg_path, m_act, m_a1, m_fmt ? m_fmt : m_a2, NULL);
+        }
+        if (m_act && strcmp(m_act, "tasks") == 0 && m_all && !m_a1) {
+            return vox_cmd_meeting(cfg_path, m_act, "all", NULL, NULL);
         }
         return vox_cmd_meeting(cfg_path, m_act, m_a1, m_a2, m_a3);
     }

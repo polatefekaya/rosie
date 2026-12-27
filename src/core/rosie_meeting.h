@@ -214,6 +214,48 @@ char *rosie_meeting_build_subtitle_system(const RosieConfig *cfg, bool translate
 /* Format milliseconds as "MM:SS" or "H:MM:SS" into `buf`. */
 void rosie_meeting_fmt_time(int64_t ms, char *buf, size_t cap);
 
+/* ---------- Milestone 61: Interactive Action Items, Cross-Meeting Task Aggregator & Multi-Format Export ---------- */
+typedef struct {
+    char   meeting_id[64];
+    char   meeting_title[128];
+    size_t action_idx;
+    char   owner[64];
+    char   text[256];
+    bool   done;
+} RosieMeetingTask;
+
+/* Parse all `- [ ]` / `- [x]` action items from a single meeting record. Returns count written. */
+size_t rosie_meeting_parse_actions(const RosieMeetingRecord *r,
+                                   RosieMeetingTask         *out,
+                                   size_t                    max_out);
+
+/* Toggle action item `action_idx` (`[ ]` <-> `[x]`) in `r`, append crash-safe `"action_toggle"` JSONL
+ * event, and refresh Obsidian Markdown atomically. */
+bool rosie_meeting_toggle_action(const char         *vault_dir,
+                                 RosieMeetingRecord *r,
+                                 size_t              action_idx,
+                                 bool               *new_done_out);
+
+/* Collect open (or all) action items across EVERY saved meeting in `vault_dir`, optionally filtered by owner. */
+size_t rosie_meeting_collect_tasks(const char       *vault_dir,
+                                   bool              include_done,
+                                   const char       *owner_filter,
+                                   RosieMeetingTask *out,
+                                   size_t            max_out);
+
+typedef enum {
+    ROSIE_EXPORT_MD = 0,
+    ROSIE_EXPORT_SRT,
+    ROSIE_EXPORT_VTT,
+    ROSIE_EXPORT_SLACK,
+    ROSIE_EXPORT_JSON
+} RosieMeetingExportFmt;
+
+bool  rosie_meeting_parse_export_fmt(const char *s, RosieMeetingExportFmt *out);
+/* Render a meeting record into Markdown, SubRip (.srt), WebVTT (.vtt), Slack/Discord mrkdwn, or JSON.
+ * Caller frees returned string with free(). */
+char *rosie_meeting_export_format(const RosieMeetingRecord *r, RosieMeetingExportFmt fmt);
+
 #ifdef __cplusplus
 }
 #endif

@@ -15,6 +15,7 @@
 #include "core/rosie_hw.h"
 #include "core/rosie_loopback.h"
 #include "core/rosie_meeting.h"
+#include "core/rosie_meeting_auto.h"
 #include "core/rosie_meeting_dsp.h"
 #include "core/rosie_meeting_ui.h"
 #include "core/rosie_cu_retina.h"
@@ -11709,6 +11710,170 @@ static bool test_core_m60b_hard_adversarial_meeting_and_speaker(void) {
     return true;
 }
 
+static void m61_fill_slide(uint8_t *rgb, int w, int h, int pattern_id) {
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            uint8_t r = 24, g = 28, b = 36;
+            if (pattern_id == 0) {
+                /* Slide A: bright left sidebar + dark right code pane */
+                if (x < w / 3) { r = 230; g = 232; b = 240; }
+            } else if (pattern_id == 1) {
+                /* Slide B: bright top banner + large center chart box */
+                if (y < h / 4) { r = 240; g = 210; b = 180; }
+                else if (x > w / 4 && x < (w * 3) / 4 && y > h / 3 && y < (h * 4) / 5) {
+                    r = 210; g = 235; b = 250;
+                }
+            } else if (pattern_id == 2) {
+                /* Slide C: inverted dark top + bright bottom split */
+                if (y > h / 2) { r = 235; g = 240; b = 245; }
+            } else {
+                /* Moving video frame: checkerboard phase-shifted by pattern_id */
+                int blk = (((x + pattern_id * 19) / 16) + ((y + pattern_id * 13) / 16)) & 1;
+                r = g = b = blk ? 220 : 30;
+            }
+            size_t off = ((size_t)y * (size_t)w + (size_t)x) * 3u;
+            rgb[off] = r; rgb[off + 1] = g; rgb[off + 2] = b;
+        }
+    }
+}
+
+static bool test_core_m61_autonomous_meetings_turn_split_tasks_export(void) {
+    /* 1. Sub-segment turn-change diarization (single speaker = 1 span; back-to-back 2 speakers = 2 spans!) */
+    const size_t N6S = 96000u; /* 6.0 s @ 16 kHz */
+    float *mono_1spk = (float *)calloc(N6S, sizeof(float));
+    float *turn_2spk = (float *)calloc(N6S, sizeof(float));
+    ASSERT_TRUE(mono_1spk && turn_2spk);
+
+    m60_synth_voice(mono_1spk, N6S, 112.0f, 450.0f, 1120.0f, 0.35f);
+    /* First 3.0s = voice A (low male), 80ms quiet dip, next 3.0s = voice B (high female) */
+    m60_synth_voice(turn_2spk, 47360u, 112.0f, 450.0f, 1120.0f, 0.35f);
+    m60_synth_voice(turn_2spk + 48640u, N6S - 48640u, 250.0f, 840.0f, 2550.0f, 0.35f);
+
+    RosieSpkSpan sp1[ROSIE_SPK_MAX_SPLITS], sp2[ROSIE_SPK_MAX_SPLITS];
+    ASSERT_EQ_INT((int)rosie_spk_detect_turn_splits(NULL, mono_1spk, N6S, sp1, ROSIE_SPK_MAX_SPLITS), 1);
+    size_t n2 = rosie_spk_detect_turn_splits(NULL, turn_2spk, N6S, sp2, ROSIE_SPK_MAX_SPLITS);
+    ASSERT_EQ_INT((int)n2, 2);
+    ASSERT_EQ_INT((int)sp2[0].start_sample, 0);
+    ASSERT_EQ_INT((int)sp2[1].end_sample, (int)N6S);
+    /* Split snapped cleanly near the 3.0 s (48000) speaker change! */
+    ASSERT_TRUE(sp2[0].end_sample > 36000u && sp2[0].end_sample < 60000u);
+
+    /* 2. Direct PCM enrollment (`rosie_spk_enroll_pcm`) */
+    RosieSpeakerVault ev;
+    rosie_spk_vault_init(&ev);
+    size_t added = rosie_spk_enroll_pcm(NULL, &ev, "Polat", mono_1spk, N6S);
+    ASSERT_TRUE(added >= 1u && ev.count == 1u);
+    ASSERT_STR_EQ(ev.items[0].name, "Polat");
+
+    /* 3. Autonomous Slide-Change Watcher (rejects video motion, captures settled slides, respects cooldown) */
+    const int SW = 160, SH = 90;
+    uint8_t *fr = (uint8_t *)malloc((size_t)SW * (size_t)SH * 3u);
+    ASSERT_TRUE(fr != NULL);
+    RosieSlideWatcher sw;
+    rosie_slide_watcher_init(&sw);
+
+    m61_fill_slide(fr, SW, SH, 0);
+    ASSERT_TRUE(!rosie_slide_watcher_feed(&sw, fr, SW, SH, 3, 4000)); /* baseline */
+    ASSERT_TRUE(!rosie_slide_watcher_feed(&sw, fr, SW, SH, 3, 8000)); /* unchanged */
+
+    /* Continuous video motion (different pattern every probe) -> MUST NEVER fire! */
+    for (int p = 3; p <= 8; p++) {
+        m61_fill_slide(fr, SW, SH, p);
+        ASSERT_TRUE(!rosie_slide_watcher_feed(&sw, fr, SW, SH, 3, (int64_t)p * 4000));
+    }
+
+    /* New static Slide B: probe 1 arms settle, probe 2 fires! */
+    m61_fill_slide(fr, SW, SH, 1);
+    ASSERT_TRUE(!rosie_slide_watcher_feed(&sw, fr, SW, SH, 3, 40000));
+    ASSERT_TRUE(rosie_slide_watcher_feed(&sw, fr, SW, SH, 3, 44000));
+    ASSERT_EQ_INT(sw.auto_count, 1);
+
+    /* Slide C within 25s cooldown -> suppressed until cooldown expires! */
+    m61_fill_slide(fr, SW, SH, 2);
+    ASSERT_TRUE(!rosie_slide_watcher_feed(&sw, fr, SW, SH, 3, 52000));
+    ASSERT_TRUE(!rosie_slide_watcher_feed(&sw, fr, SW, SH, 3, 56000));
+    ASSERT_TRUE(rosie_slide_watcher_feed(&sw, fr, SW, SH, 3, 72000));
+    ASSERT_EQ_INT(sw.auto_count, 2);
+    free(fr);
+
+    /* 4. Autonomous Key-Moment Watcher (EN + TR + cooldown + dedupe) */
+    RosieMomentWatcher mw;
+    rosie_moment_watcher_init(&mw);
+    char mlbl[256] = "";
+    ASSERT_EQ_INT((int)rosie_moment_watcher_eval(&mw, 1000, "Alex", "Good morning everyone, nice weather today.", mlbl, sizeof(mlbl)),
+                  (int)ROSIE_MOMENT_NONE);
+    ASSERT_EQ_INT((int)rosie_moment_watcher_eval(&mw, 5000, "Alex", "We have a critical bug blocking the release right now.", mlbl, sizeof(mlbl)),
+                  (int)ROSIE_MOMENT_BLOCKER);
+    ASSERT_TRUE(strstr(mlbl, "★ Blocker (Alex):") != NULL);
+    /* Within 12s cooldown -> suppressed */
+    ASSERT_EQ_INT((int)rosie_moment_watcher_eval(&mw, 9000, "Sam", "I will finish the audit by Friday.", mlbl, sizeof(mlbl)),
+                  (int)ROSIE_MOMENT_NONE);
+    /* After cooldown -> Turkish deadline caught! */
+    ASSERT_EQ_INT((int)rosie_moment_watcher_eval(&mw, 20000, "Polat", "Cuma gününe kadar yeni sürümü teslim edeceğiz.", mlbl, sizeof(mlbl)),
+                  (int)ROSIE_MOMENT_DEADLINE);
+    ASSERT_TRUE(strstr(mlbl, "★ Deadline (Polat):") != NULL);
+
+    /* 5. Action Toggle, Cross-Meeting Task Aggregator, Auto-Task Chat RAG & Multi-Format Export */
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+    char vdir[256];
+    snprintf(vdir, sizeof(vdir), "%s/rosie_test_m61_vault", base_tmp);
+    rosie_fs_mkdir_p(vdir);
+
+    RosieMeetingRecord rec;
+    ASSERT_TRUE(rosie_meeting_create(vdir, ROSIE_MEETING_DUAL, "engineering", false, &rec));
+    ASSERT_TRUE(rosie_meeting_append_segment(vdir, &rec, 1000, 4200, "Alex", "Let us ship the shader cache audit."));
+    ASSERT_TRUE(rosie_meeting_append_segment(vdir, &rec, 6000, 3800, "Maya", "I will update the architecture docs tomorrow."));
+    ASSERT_TRUE(rosie_meeting_set_summary(vdir, &rec, "engineering", "Shader Audit Sync",
+                                          "- Reviewed shader cache audit.",
+                                          "- [ ] Alex: Ship shader cache audit\n- [ ] Maya: Update architecture docs"));
+
+    RosieMeetingTask parsed[8];
+    ASSERT_EQ_INT((int)rosie_meeting_parse_actions(&rec, parsed, 8u), 2);
+    ASSERT_STR_EQ(parsed[0].owner, "Alex");
+    ASSERT_TRUE(!parsed[0].done);
+
+    bool now_done = false;
+    ASSERT_TRUE(rosie_meeting_toggle_action(vdir, &rec, 0u, &now_done));
+    ASSERT_TRUE(now_done);
+
+    /* Reload from disk and verify checkbox toggle persisted! */
+    RosieMeetingRecord rec2;
+    rosie_meeting_record_init(&rec2);
+    ASSERT_TRUE(rosie_meeting_load(vdir, rec.id, &rec2));
+    ASSERT_EQ_INT((int)rosie_meeting_parse_actions(&rec2, parsed, 8u), 2);
+    ASSERT_TRUE(parsed[0].done);
+    ASSERT_TRUE(!parsed[1].done);
+
+    /* Cross-meeting open tasks aggregator & Chat RAG task injection */
+    RosieMeetingTask open_tasks[16];
+    ASSERT_EQ_INT((int)rosie_meeting_collect_tasks(vdir, false, NULL, open_tasks, 16u), 1);
+    ASSERT_STR_EQ(open_tasks[0].owner, "Maya");
+    ASSERT_EQ_INT((int)rosie_meeting_collect_tasks(vdir, true, NULL, open_tasks, 16u), 2);
+
+    char rag[1024] = "";
+    ASSERT_TRUE(rosie_meeting_build_vault_rag_context(vdir, "What open tasks do we still have?", rag, sizeof(rag)) > 0u);
+    ASSERT_TRUE(strstr(rag, "OPEN ACTION ITEMS ACROSS MEETINGS") != NULL);
+    ASSERT_TRUE(strstr(rag, "Update architecture docs") != NULL);
+
+    /* Multi-format exports: SRT, VTT, Slack, JSON */
+    char *srt = rosie_meeting_export_format(&rec2, ROSIE_EXPORT_SRT);
+    char *vtt = rosie_meeting_export_format(&rec2, ROSIE_EXPORT_VTT);
+    char *slk = rosie_meeting_export_format(&rec2, ROSIE_EXPORT_SLACK);
+    char *jsn = rosie_meeting_export_format(&rec2, ROSIE_EXPORT_JSON);
+    ASSERT_TRUE(srt && strstr(srt, "00:00:01,000 --> 00:00:05,200") && strstr(srt, "Alex: Let us ship"));
+    ASSERT_TRUE(vtt && strncmp(vtt, "WEBVTT", 6) == 0 && strstr(vtt, "00:00:06.000 -->"));
+    ASSERT_TRUE(slk && strstr(slk, "*Shader Audit Sync*") && strstr(slk, "*Action Items*"));
+    ASSERT_TRUE(jsn && strstr(jsn, "\"title\":\"Shader Audit Sync\"") && strstr(jsn, "\"segments\":["));
+    free(srt); free(vtt); free(slk); free(jsn);
+
+    ASSERT_TRUE(rosie_meeting_delete(vdir, rec.id));
+    rosie_meeting_record_clear(&rec);
+    rosie_meeting_record_clear(&rec2);
+    free(mono_1spk); free(turn_2spk);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -11788,6 +11953,7 @@ int main(void) {
     run_case("m59: Unified LLM Intent Engine & Portable RosieWfStudioHost",   test_core_m59_unified_intent_and_portable_studio_e2e);
     run_case("m60: Portable Meetings Redesign, Speaker ID, AHC & Vault RAG",  test_core_m60_meetings_and_speaker_id);
     run_case("m60b: Hard Adversarial Meetings (Overlap, Long, Low-Bit, Gate)", test_core_m60b_hard_adversarial_meeting_and_speaker);
+    run_case("m61: Autonomous Meetings (Turn-Split, Slide, Moments, Tasks, Export)", test_core_m61_autonomous_meetings_turn_split_tasks_export);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

@@ -17,6 +17,7 @@
 #include "core/rosie_workflow.h"
 #include "core/rosie_workflow_state.h"
 #include "core/rosie_os_services.h"
+#include "core/rosie_meeting_dsp.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_tls.h"
@@ -1156,6 +1157,25 @@ int vox_cmd_snippet(const char *config_path, const char *action, const char *tri
     return 0;
 }
 
+typedef struct {
+    float  *buf;
+    size_t  len;
+    size_t  cap;
+    GMutex  mu;
+} EnrollMicRec;
+
+static void on_enroll_mic_samples(const float *pcm, size_t n, void *ud) {
+    EnrollMicRec *r = (EnrollMicRec *)ud;
+    if (!r || !pcm || n == 0u) return;
+    g_mutex_lock(&r->mu);
+    if (r->len < r->cap) {
+        size_t take = (r->cap - r->len < n) ? (r->cap - r->len) : n;
+        memcpy(r->buf + r->len, pcm, take * sizeof(float));
+        r->len += take;
+    }
+    g_mutex_unlock(&r->mu);
+}
+
 static char *resolve_meeting_id_alloc(const char *vdir, const char *id_or_latest) {
     if (!vdir || !id_or_latest || !*id_or_latest) return NULL;
     if (g_ascii_strcasecmp(id_or_latest, "latest") == 0 || g_ascii_strcasecmp(id_or_latest, "last") == 0) {
@@ -1415,6 +1435,66 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
             return 0;
         }
 
+        if (arg1 && g_ascii_strcasecmp(arg1, "enroll") == 0) {
+            if (!arg2 || !*arg2) {
+                fprintf(stderr, "Usage: rosie meeting speakers enroll <name> [audio-file]\n");
+                free(sp_path);
+                return 1;
+            }
+            float *pcm = NULL;
+            size_t n_pcm = 0u;
+            if (arg3 && *arg3) {
+                if (!rosie_meeting_decode_audio_file(arg3, &pcm, &n_pcm) || !pcm || n_pcm < 16000u) {
+                    fprintf(stderr, "rosie-meeting: could not decode '%s'\n", arg3);
+                    free(pcm);
+                    free(sp_path);
+                    return 1;
+                }
+            } else {
+                /* Record 5 seconds from live PipeWire mic */
+                EnrollMicRec er = {0};
+                er.cap = ROSIE_MEETING_SR * 5u;
+                er.buf = (float *)calloc(er.cap, sizeof(float));
+                g_mutex_init(&er.mu);
+                VoxAudioStream *st = (er.buf && vox_audio_backend()->start)
+                    ? vox_audio_backend()->start(on_enroll_mic_samples, &er) : NULL;
+                if (!st) {
+                    fprintf(stderr, "rosie-meeting: failed to open microphone for enrollment\n");
+                    free(er.buf);
+                    g_mutex_clear(&er.mu);
+                    free(sp_path);
+                    return 1;
+                }
+                printf("Speak naturally for 5 seconds to enroll '%s'...\n", arg2);
+                fflush(stdout);
+                for (int t = 0; t < 52; t++) {
+                    rosie_sleep_ms(100);
+                    g_mutex_lock(&er.mu);
+                    bool full = (er.len >= er.cap);
+                    g_mutex_unlock(&er.mu);
+                    if (full) break;
+                }
+                vox_audio_backend()->stop(st);
+                pcm = er.buf;
+                n_pcm = er.len;
+                g_mutex_clear(&er.mu);
+            }
+            RosieSpeakerEncoder *enc = rosie_spk_encoder_new(NULL);
+            size_t added = rosie_spk_enroll_pcm(enc, &sv, arg2, pcm, n_pcm);
+            bool saved = (added > 0u) && sp_path && rosie_spk_vault_save(&sv, sp_path);
+            if (saved) {
+                printf("Enrolled '%s' (%zu prototype%s, encoder=%s %u-dim)\n",
+                       arg2, added, added == 1u ? "" : "s",
+                       rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc));
+            } else {
+                fprintf(stderr, "rosie-meeting: audio too short/quiet to enroll '%s'\n", arg2);
+            }
+            rosie_spk_encoder_free(enc);
+            free(pcm);
+            free(sp_path);
+            return saved ? 0 : 1;
+        }
+
         if (arg1 && (g_ascii_strcasecmp(arg1, "rm") == 0 || g_ascii_strcasecmp(arg1, "delete") == 0)) {
             if (!arg2 || !*arg2) {
                 fprintf(stderr, "Usage: rosie meeting speakers rm <name>\n");
@@ -1441,6 +1521,97 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
         rosie_spk_encoder_free(enc);
         free(sp_path);
         return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "tasks") == 0) {
+        VoxConfig cfg = {0};
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        char *vdir = rosie_meeting_vault_dir(&cfg);
+
+        if (arg1 && (g_ascii_strcasecmp(arg1, "toggle") == 0 || g_ascii_strcasecmp(arg1, "done") == 0)) {
+            if (!arg2 || !*arg2 || !arg3 || !*arg3) {
+                fprintf(stderr, "Usage: rosie meeting tasks toggle <meeting_id|latest> <index>\n");
+                free(vdir);
+                vox_config_clear(&cfg);
+                return 1;
+            }
+            char *id = resolve_meeting_id_alloc(vdir, arg2);
+            int idx = atoi(arg3);
+            int rc = 1;
+            if (id && idx >= 0) {
+                RosieMeetingRecord rec;
+                rosie_meeting_record_init(&rec);
+                bool done = false;
+                if (rosie_meeting_load(vdir, id, &rec) &&
+                    rosie_meeting_toggle_action(vdir, &rec, (size_t)idx, &done)) {
+                    printf("[%c] Task #%d in %s\n", done ? 'x' : ' ', idx, id);
+                    rc = 0;
+                } else {
+                    fprintf(stderr, "rosie-meeting: task #%d not found in '%s'\n", idx, id);
+                }
+                rosie_meeting_record_clear(&rec);
+            }
+            free(id);
+            free(vdir);
+            vox_config_clear(&cfg);
+            return rc;
+        }
+
+        bool inc_done = (arg1 && g_ascii_strcasecmp(arg1, "all") == 0);
+        const char *owner = (arg1 && !inc_done) ? arg1 : NULL;
+        RosieMeetingTask tasks[64];
+        size_t nt = rosie_meeting_collect_tasks(vdir, inc_done, owner, tasks, 64u);
+        printf("Rosie Meeting Tasks (%zu %s%s%s):\n",
+               nt, inc_done ? "total" : "open",
+               owner ? " for " : "", owner ? owner : "");
+        for (size_t i = 0u; i < nt; i++) {
+            printf("  [%c] #%zu  %-12s  %s  (%s · %s)\n",
+                   tasks[i].done ? 'x' : ' ',
+                   tasks[i].action_idx,
+                   tasks[i].owner[0] ? tasks[i].owner : "-",
+                   tasks[i].text,
+                   tasks[i].meeting_id,
+                   tasks[i].meeting_title);
+        }
+        free(vdir);
+        vox_config_clear(&cfg);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "export") == 0) {
+        if (!arg1 || !*arg1) {
+            fprintf(stderr, "Usage: rosie meeting export <id|latest> [srt|vtt|slack|json|md]\n");
+            return 1;
+        }
+        RosieMeetingExportFmt fmt = ROSIE_EXPORT_MD;
+        if (arg2 && *arg2 && !rosie_meeting_parse_export_fmt(arg2, &fmt)) {
+            fprintf(stderr, "Unknown export format '%s' (supported: srt, vtt, slack, json, md)\n", arg2);
+            return 1;
+        }
+        VoxConfig cfg = {0};
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        char *vdir = rosie_meeting_vault_dir(&cfg);
+        char *id   = resolve_meeting_id_alloc(vdir, arg1);
+        int rc = 1;
+        if (id) {
+            RosieMeetingRecord rec;
+            rosie_meeting_record_init(&rec);
+            if (rosie_meeting_load(vdir, id, &rec)) {
+                char *out = rosie_meeting_export_format(&rec, fmt);
+                if (out) {
+                    printf("%s", out);
+                    free(out);
+                    rc = 0;
+                }
+            } else {
+                fprintf(stderr, "rosie-meeting: meeting '%s' not found\n", id);
+            }
+            rosie_meeting_record_clear(&rec);
+            free(id);
+        }
+        free(vdir);
+        vox_config_clear(&cfg);
+        return rc;
     }
 
     if (g_ascii_strcasecmp(act, "transcribe") == 0) {

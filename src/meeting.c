@@ -8,6 +8,7 @@
 #include "audio/audio.h"
 #include "core/rosie_base.h"
 #include "core/rosie_loopback.h"
+#include "core/rosie_meeting_auto.h"
 #include "core/rosie_meeting_dsp.h"
 #include "core/rosie_prompt.h"
 #include "core/rosie_screen.h"
@@ -103,7 +104,13 @@ struct VoxMeetingEngine {
     char                   *spk_vault_path;
     RosieSpkSession         spk_session;
     size_t                  segs_since_recluster;
+    int                     you_self_enrolled;
     char                    asr_prev_tail[160];
+
+    /* Milestone 61: Zero-Button Autonomous Meeting Intelligence (Slide Watcher + Key Moments) */
+    RosieSlideWatcher       slide_watcher;
+    RosieMomentWatcher      moment_watcher;
+    int64_t                 next_slide_probe_us;
 
     float                   you_level;
     float                   other_level;
@@ -623,6 +630,8 @@ static size_t apply_recluster_locked(VoxMeetingEngine *eng, const char *vault_di
     return synced;
 }
 
+static void trigger_bookmark_internal(VoxMeetingEngine *eng, bool is_auto);
+
 /* =========================================================================
  * 2-Tier Priority Background Inference Worker Thread
  * ========================================================================= */
@@ -631,10 +640,25 @@ static void *meeting_worker_main(void *arg) {
     VoxMeetingEngine *eng = (VoxMeetingEngine *)arg;
 
     while (!atomic_load(&eng->stop_worker)) {
+        bool run_slide_probe = false;
+        int64_t probe_elapsed_ms = 0;
+
         g_mutex_lock(&eng->lock);
         while (!atomic_load(&eng->stop_worker) &&
                g_queue_is_empty(eng->hi_jobs) && g_queue_is_empty(eng->jobs)) {
-            g_cond_wait(&eng->job_cond, &eng->lock);
+            if (eng->active && !eng->paused && !eng->bookmarking && !eng->summarizing) {
+                int64_t now_us = g_get_monotonic_time();
+                if (eng->next_slide_probe_us <= 0) eng->next_slide_probe_us = now_us + 4000000LL;
+                if (now_us >= eng->next_slide_probe_us) {
+                    eng->next_slide_probe_us = now_us + 4000000LL;
+                    run_slide_probe = true;
+                    probe_elapsed_ms = elapsed_ms_locked(eng);
+                    break;
+                }
+                g_cond_wait_until(&eng->job_cond, &eng->lock, eng->next_slide_probe_us);
+            } else {
+                g_cond_wait(&eng->job_cond, &eng->lock);
+            }
         }
         /* Always drain high-priority interactive jobs (Ask/Bookmark/Finish) BEFORE chunk backlog! */
         MeetingJob *job = !g_queue_is_empty(eng->hi_jobs)
@@ -646,78 +670,146 @@ static void *meeting_worker_main(void *arg) {
         if (job) {
             worker_cfg_snap_init(&snap, eng);
             rosie_strlcpy(prev_tail, eng->asr_prev_tail, sizeof(prev_tail));
+            run_slide_probe = false;
         }
         g_mutex_unlock(&eng->lock);
+
+        /* Autonomous zero-button slide-change probe (4s cadence, 0% CPU when idle, zero flicker!) */
+        if (run_slide_probe) {
+            const RosieScreenBackend *scr = rosie_screen_backend();
+            if (scr && scr->capture_active_window) {
+                RosieScreenImage thumb = {0};
+                if (scr->capture_active_window(320, &thumb) && thumb.rgb &&
+                    thumb.width >= 32 && thumb.height >= 32) {
+                    g_mutex_lock(&eng->lock);
+                    bool fire = eng->active && !eng->paused && !eng->bookmarking &&
+                                rosie_slide_watcher_feed(&eng->slide_watcher, thumb.rgb,
+                                                         thumb.width, thumb.height, 3, probe_elapsed_ms);
+                    g_mutex_unlock(&eng->lock);
+                    rosie_screen_image_clear(&thumb);
+                    if (fire) {
+                        fprintf(stderr, "rosie-meeting: auto-detected settled slide change at %lldms\n",
+                                (long long)probe_elapsed_ms);
+                        trigger_bookmark_internal(eng, true);
+                    }
+                } else {
+                    rosie_screen_image_clear(&thumb);
+                }
+            }
+            continue;
+        }
 
         if (!job) continue;
 
         if (job->kind == MJOB_CHUNK && job->pcm && job->pcm_len > 0u) {
-            /* Extract neural ONNX (or 32-dim FFT fallback) embedding outside the lock! */
-            float emb[ROSIE_SPK_MAX_DIM];
-            uint32_t emb_dim = 0u;
-            float quality = 0.5f;
-            bool overlap = false;
-            bool has_emb = false;
-            if (job->track != ROSIE_TRACK_YOU && snap.diarize_on) {
-                has_emb = rosie_spk_encoder_extract(eng->spk_enc, job->pcm, job->pcm_len,
-                                                    emb, &emb_dim, &quality, &overlap);
+            /* Sub-segment turn-change diarization: split rapid back-to-back speaker turns BEFORE ASR! */
+            RosieSpkSpan spans[ROSIE_SPK_MAX_SPLITS];
+            size_t n_spans = 1u;
+            spans[0].start_sample = 0u;
+            spans[0].end_sample   = job->pcm_len;
+            if (job->track != ROSIE_TRACK_YOU && snap.diarize_on && job->pcm_len >= 70400u) {
+                n_spans = rosie_spk_detect_turn_splits(eng->spk_enc, job->pcm, job->pcm_len,
+                                                       spans, ROSIE_SPK_MAX_SPLITS);
+                if (n_spans > 1u) {
+                    fprintf(stderr, "rosie-meeting: split %.1fs chunk into %zu sub-turns at speaker change\n",
+                            (double)job->pcm_len / (double)ROSIE_MEETING_SR, n_spans);
+                }
             }
 
             char *sys_p = rosie_llm_build_audio_dictation_prompt(&snap.cfg, "auto", "prose");
-            char *txt = infer_audio_chunk(&snap.cfg, sys_p, prev_tail, job->pcm, job->pcm_len,
-                                          &eng->cancel_llm, 256);
-            free(sys_p);
+            for (size_t sp = 0u; sp < n_spans && !atomic_load(&eng->cancel_llm); sp++) {
+                const float *sub_pcm = job->pcm + spans[sp].start_sample;
+                size_t       sub_len = spans[sp].end_sample - spans[sp].start_sample;
+                if (sub_len < 4800u) continue;
+                int64_t sub_ms = job->offset_ms + (int64_t)((spans[sp].start_sample * 1000u) / ROSIE_MEETING_SR);
 
-            if (txt && *txt) {
-                int64_t dur_ms = (int64_t)((job->pcm_len * 1000u) / ROSIE_MEETING_SR);
-                float dur_s = (float)dur_ms / 1000.0f;
-
-                g_mutex_lock(&eng->lock);
-                if (eng->record.id) {
-                    char speaker[64] = "Other";
-                    size_t seg_idx = eng->record.segments.len;
-                    if (job->track == ROSIE_TRACK_YOU) {
-                        rosie_spk_session_add_obs(&eng->spk_session, seg_idx, NULL, 0u, dur_s, 1.0f,
-                                                  true, false, &eng->spk_vault, speaker, sizeof(speaker), NULL);
-                    } else if (snap.diarize_on) {
-                        rosie_spk_session_add_obs(&eng->spk_session, seg_idx,
-                                                  has_emb ? emb : NULL, has_emb ? emb_dim : 0u,
-                                                  dur_s, quality, false, overlap,
-                                                  &eng->spk_vault, speaker, sizeof(speaker), NULL);
-                    }
-
-                    rosie_meeting_append_segment(snap.vault_dir, &eng->record,
-                                                 job->offset_ms, dur_ms, speaker, txt);
-
-                    /* Save rolling tail (~120 chars) for next chunk spelling continuity */
-                    size_t tlen = strlen(txt);
-                    const char *tail_src = (tlen > 120u) ? (txt + (tlen - 120u)) : txt;
-                    rosie_strlcpy(eng->asr_prev_tail, tail_src, sizeof(eng->asr_prev_tail));
-                    snprintf(eng->last_transcript, sizeof(eng->last_transcript),
-                             "%s: %.190s", speaker, txt);
-
-                    if (eng->subtitle_mode == ROSIE_SUB_ORIGINAL) {
-                        rosie_strlcpy(eng->subtitle_text, txt, sizeof(eng->subtitle_text));
-                        rosie_strlcpy(eng->subtitle_speaker, speaker, sizeof(eng->subtitle_speaker));
-                        eng->subtitle_updated_us = g_get_monotonic_time();
-                    }
-
-                    /* Subtle key-moment indicator when a decision/deadline is spoken */
-                    if (rosie_meeting_detect_key_moment(txt) && g_get_monotonic_time() > eng->flash_until_us) {
-                        set_flash_locked(eng, "★ Key moment noted", 2000);
-                    }
-
-                    /* Periodic retroactive global AHC re-clustering every 6 remote segments */
-                    eng->segs_since_recluster++;
-                    if (snap.diarize_on && eng->segs_since_recluster >= 6u) {
-                        eng->segs_since_recluster = 0u;
-                        (void)apply_recluster_locked(eng, snap.vault_dir);
-                    }
-                    write_status_json_locked(eng);
+                /* Extract neural ONNX (or 32-dim FFT fallback) embedding outside the lock! */
+                float emb[ROSIE_SPK_MAX_DIM];
+                uint32_t emb_dim = 0u;
+                float quality = 0.5f;
+                bool overlap = false;
+                bool has_emb = false;
+                if (snap.diarize_on &&
+                    (job->track != ROSIE_TRACK_YOU || sub_len >= 32000u)) {
+                    has_emb = rosie_spk_encoder_extract(eng->spk_enc, sub_pcm, sub_len,
+                                                        emb, &emb_dim, &quality, &overlap);
                 }
-                g_mutex_unlock(&eng->lock);
+
+                char *txt = infer_audio_chunk(&snap.cfg, sys_p, prev_tail, sub_pcm, sub_len,
+                                              &eng->cancel_llm, 256);
+                if (txt && *txt) {
+                    int64_t dur_ms = (int64_t)((sub_len * 1000u) / ROSIE_MEETING_SR);
+                    float dur_s = (float)dur_ms / 1000.0f;
+
+                    g_mutex_lock(&eng->lock);
+                    if (eng->record.id) {
+                        char speaker[64] = "Other";
+                        size_t seg_idx = eng->record.segments.len;
+                        if (job->track == ROSIE_TRACK_YOU) {
+                            rosie_spk_session_add_obs(&eng->spk_session, seg_idx, NULL, 0u, dur_s, 1.0f,
+                                                      true, false, &eng->spk_vault, speaker, sizeof(speaker), NULL);
+                            /* Automatic silent self-enrollment of "You" from clean Dual-Call mic speech! */
+                            if (has_emb && !overlap && quality >= 0.60f && sub_len >= 32000u &&
+                                eng->you_self_enrolled < ROSIE_SPK_MAX_PROTOS) {
+                                if (rosie_spk_vault_enroll(&eng->spk_vault, "You",
+                                                           rosie_spk_encoder_backend_name(eng->spk_enc),
+                                                           emb, emb_dim)) {
+                                    eng->you_self_enrolled++;
+                                    if (eng->spk_vault_path) {
+                                        (void)rosie_spk_vault_save(&eng->spk_vault, eng->spk_vault_path);
+                                    }
+                                }
+                            }
+                        } else if (snap.diarize_on) {
+                            rosie_spk_session_add_obs(&eng->spk_session, seg_idx,
+                                                      has_emb ? emb : NULL, has_emb ? emb_dim : 0u,
+                                                      dur_s, quality, false, overlap,
+                                                      &eng->spk_vault, speaker, sizeof(speaker), NULL);
+                        }
+
+                        rosie_meeting_append_segment(snap.vault_dir, &eng->record,
+                                                     sub_ms, dur_ms, speaker, txt);
+
+                        /* Save rolling tail (~120 chars) for next chunk/sub-turn spelling continuity */
+                        size_t tlen = strlen(txt);
+                        const char *tail_src = (tlen > 120u) ? (txt + (tlen - 120u)) : txt;
+                        rosie_strlcpy(eng->asr_prev_tail, tail_src, sizeof(eng->asr_prev_tail));
+                        rosie_strlcpy(prev_tail, tail_src, sizeof(prev_tail));
+                        snprintf(eng->last_transcript, sizeof(eng->last_transcript),
+                                 "%s: %.190s", speaker, txt);
+
+                        if (eng->subtitle_mode == ROSIE_SUB_ORIGINAL) {
+                            rosie_strlcpy(eng->subtitle_text, txt, sizeof(eng->subtitle_text));
+                            rosie_strlcpy(eng->subtitle_speaker, speaker, sizeof(eng->subtitle_speaker));
+                            eng->subtitle_updated_us = g_get_monotonic_time();
+                        }
+
+                        /* Autonomous Key-Moment Auto-Highlighter: logs high-signal decisions/deadlines/blockers! */
+                        char moment_lbl[256] = "";
+                        RosieMomentKind mk = rosie_moment_watcher_eval(&eng->moment_watcher, sub_ms,
+                                                                       speaker, txt, moment_lbl, sizeof(moment_lbl));
+                        if (mk != ROSIE_MOMENT_NONE && moment_lbl[0]) {
+                            (void)rosie_meeting_append_note(snap.vault_dir, &eng->record, sub_ms, moment_lbl);
+                            if (g_get_monotonic_time() > eng->flash_until_us) {
+                                char badge[64];
+                                snprintf(badge, sizeof(badge), "★ %s noted", rosie_moment_kind_name(mk));
+                                set_flash_locked(eng, badge, 2200);
+                            }
+                        }
+
+                        /* Periodic retroactive global AHC re-clustering every 6 remote segments */
+                        eng->segs_since_recluster++;
+                        if (snap.diarize_on && eng->segs_since_recluster >= 6u) {
+                            eng->segs_since_recluster = 0u;
+                            (void)apply_recluster_locked(eng, snap.vault_dir);
+                        }
+                        write_status_json_locked(eng);
+                    }
+                    g_mutex_unlock(&eng->lock);
+                }
+                free(txt);
             }
-            free(txt);
+            free(sys_p);
         } else if (job->kind == MJOB_SUBTITLE && job->pcm && job->pcm_len > 0u &&
                    snap.sub_mode == ROSIE_SUB_TRANSLATE) {
             const char *tgt = rosie_config_resolve_translate_target(&snap.cfg, snap.cfg.primary_language);
@@ -1044,6 +1136,10 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
                            rosie_spk_encoder_dim(eng->spk_enc),
                            "You");
     eng->segs_since_recluster = 0u;
+    eng->you_self_enrolled = 0;
+    rosie_slide_watcher_init(&eng->slide_watcher);
+    rosie_moment_watcher_init(&eng->moment_watcher);
+    eng->next_slide_probe_us = g_get_monotonic_time() + 5000000LL;
     eng->asr_prev_tail[0] = '\0';
     eng->last_transcript[0] = '\0';
 
@@ -1105,6 +1201,7 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
     eng->sys_stream = ss;
     eng->mic_stream = ms;
     write_status_json_locked(eng);
+    g_cond_signal(&eng->job_cond); /* wake worker so autonomous slide watcher begins its 4s cycle */
     g_mutex_unlock(&eng->lock);
 
     fprintf(stderr, "rosie-meeting: started %s (mode=%s, sys=%d, mic=%d, speaker=%s, profiles=%zu)\n",
@@ -1220,7 +1317,7 @@ size_t vox_meeting_rename_speaker(VoxMeetingEngine *eng, const char *old_name, c
     return updated;
 }
 
-void vox_meeting_trigger_bookmark(VoxMeetingEngine *eng) {
+static void trigger_bookmark_internal(VoxMeetingEngine *eng, bool is_auto) {
     if (!eng) return;
     g_mutex_lock(&eng->lock);
     if (!eng->active || !eng->record.id || eng->bookmarking) {
@@ -1229,11 +1326,12 @@ void vox_meeting_trigger_bookmark(VoxMeetingEngine *eng) {
     }
     eng->bookmarking = true;
     int64_t ms = elapsed_ms_locked(eng);
+    if (!is_auto) rosie_slide_watcher_note_manual(&eng->slide_watcher, ms);
     size_t pcm_len = 0u;
     float *pcm = snapshot_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES,
                                eng->bm_ring_pos, eng->bm_ring_filled, &pcm_len);
-    set_flash_locked(eng, "★ Capturing slide…", 2600);
-    bool sfx_on = eng->cfg.audio_sound_effects;
+    set_flash_locked(eng, is_auto ? "★ Auto-captured slide" : "★ Capturing slide…", 2600);
+    bool sfx_on = !is_auto && eng->cfg.audio_sound_effects;
     float sfx_vol = eng->cfg.audio_sound_volume;
     VoxMeetingVeilFn vfn = eng->veil_fn;
     void            *vud = eng->veil_ud;
@@ -1270,6 +1368,10 @@ void vox_meeting_trigger_bookmark(VoxMeetingEngine *eng) {
     g_mutex_lock(&eng->lock);
     enqueue_job_locked(eng, j, true); /* High priority! */
     g_mutex_unlock(&eng->lock);
+}
+
+void vox_meeting_trigger_bookmark(VoxMeetingEngine *eng) {
+    trigger_bookmark_internal(eng, false);
 }
 
 void vox_meeting_ask(VoxMeetingEngine *eng, const char *question, int64_t recent_only_ms) {
@@ -1481,6 +1583,72 @@ bool vox_meeting_vault_play_slice(
                                                     duration_ms > 0 ? duration_ms : 0, NULL);
 }
 
+static void process_file_chunk_subturns(
+    const VoxConfig         *cfg,
+    const char              *vault_dir,
+    RosieMeetingRecord      *rec,
+    RosieSpeakerEncoder     *enc,
+    RosieSpkSession         *spk_sess,
+    const RosieSpeakerVault *vault,
+    RosieMomentWatcher      *mw,
+    const char              *sys_p,
+    char                    *prev_tail,
+    size_t                   prev_tail_cap,
+    const float             *cpcm,
+    size_t                   clen,
+    int64_t                  cms,
+    bool                     quiet,
+    atomic_bool             *never_cancel
+) {
+    RosieSpkSpan spans[ROSIE_SPK_MAX_SPLITS];
+    size_t n_spans = 1u;
+    spans[0].start_sample = 0u;
+    spans[0].end_sample   = clen;
+    if (cfg->meeting_diarize && clen >= 70400u) {
+        n_spans = rosie_spk_detect_turn_splits(enc, cpcm, clen, spans, ROSIE_SPK_MAX_SPLITS);
+    }
+
+    for (size_t sp = 0u; sp < n_spans; sp++) {
+        const float *sub_pcm = cpcm + spans[sp].start_sample;
+        size_t       sub_len = spans[sp].end_sample - spans[sp].start_sample;
+        if (sub_len < 4800u) continue;
+        int64_t sub_ms = cms + (int64_t)((spans[sp].start_sample * 1000u) / ROSIE_MEETING_SR);
+
+        char spk[64] = "Speaker";
+        float emb[ROSIE_SPK_MAX_DIM];
+        uint32_t edim = 0u;
+        float q = 0.5f;
+        bool ov = false;
+        bool got_e = cfg->meeting_diarize &&
+                     rosie_spk_encoder_extract(enc, sub_pcm, sub_len, emb, &edim, &q, &ov);
+
+        char *txt = infer_audio_chunk(cfg, sys_p, prev_tail, sub_pcm, sub_len, never_cancel, 256);
+        if (txt && *txt) {
+            int64_t dur_ms = (int64_t)((sub_len * 1000u) / ROSIE_MEETING_SR);
+            if (cfg->meeting_diarize) {
+                rosie_spk_session_add_obs(spk_sess, rec->segments.len,
+                                          got_e ? emb : NULL, got_e ? edim : 0u,
+                                          (float)dur_ms / 1000.0f, q, false, ov,
+                                          vault, spk, sizeof(spk), NULL);
+            }
+            rosie_meeting_append_segment(vault_dir, rec, sub_ms, dur_ms, spk, txt);
+            char moment_lbl[256] = "";
+            if (mw && rosie_moment_watcher_eval(mw, sub_ms, spk, txt, moment_lbl, sizeof(moment_lbl)) != ROSIE_MOMENT_NONE &&
+                moment_lbl[0]) {
+                (void)rosie_meeting_append_note(vault_dir, rec, sub_ms, moment_lbl);
+            }
+            size_t tl = strlen(txt);
+            rosie_strlcpy(prev_tail, (tl > 120u) ? (txt + tl - 120u) : txt, prev_tail_cap);
+            if (!quiet) {
+                char tb[24];
+                rosie_meeting_fmt_time(sub_ms, tb, sizeof(tb));
+                printf("  [%s] %s: %s\n", tb, spk, txt);
+            }
+        }
+        free(txt);
+    }
+}
+
 static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
                                     const VoxConfig  *cfg,
                                     const char       *file_path,
@@ -1542,6 +1710,8 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
                (double)total_ms / 1000.0, rosie_spk_encoder_backend_name(enc), vault.count);
     }
 
+    RosieMomentWatcher file_mw;
+    rosie_moment_watcher_init(&file_mw);
     for (size_t off = 0u; off < total; off += step) {
         size_t take = (total - off < step) ? (total - off) : step;
         int64_t cur_ms = (int64_t)((off * 1000u) / ROSIE_MEETING_SR);
@@ -1549,33 +1719,9 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
         size_t clen = 0u;
         int64_t cms = 0;
         if (rosie_track_chunker_feed(&chunker, pcm + off, take, cur_ms, false, &cpcm, &clen, &cms)) {
-            char spk[64] = "Speaker";
-            float emb[ROSIE_SPK_MAX_DIM];
-            uint32_t edim = 0u;
-            float q = 0.5f;
-            bool ov = false;
-            bool got_e = cfg->meeting_diarize &&
-                         rosie_spk_encoder_extract(enc, cpcm, clen, emb, &edim, &q, &ov);
-
-            char *txt = infer_audio_chunk(cfg, sys_p, prev_tail, cpcm, clen, &never_cancel, 256);
-            if (txt && *txt) {
-                int64_t dur_ms = (int64_t)((clen * 1000u) / ROSIE_MEETING_SR);
-                if (cfg->meeting_diarize) {
-                    rosie_spk_session_add_obs(&spk_sess, rec.segments.len,
-                                              got_e ? emb : NULL, got_e ? edim : 0u,
-                                              (float)dur_ms / 1000.0f, q, false, ov,
-                                              &vault, spk, sizeof(spk), NULL);
-                }
-                rosie_meeting_append_segment(vault_dir, &rec, cms, dur_ms, spk, txt);
-                size_t tl = strlen(txt);
-                rosie_strlcpy(prev_tail, (tl > 120u) ? (txt + tl - 120u) : txt, sizeof(prev_tail));
-                if (!eng_opt) {
-                    char tb[24];
-                    rosie_meeting_fmt_time(cms, tb, sizeof(tb));
-                    printf("  [%s] %s: %s\n", tb, spk, txt);
-                }
-            }
-            free(txt);
+            process_file_chunk_subturns(cfg, vault_dir, &rec, enc, &spk_sess, &vault, &file_mw,
+                                        sys_p, prev_tail, sizeof(prev_tail), cpcm, clen, cms,
+                                        eng_opt != NULL, &never_cancel);
             free(cpcm);
         }
     }
@@ -1584,25 +1730,9 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
     size_t tlen = 0u;
     int64_t tms = 0;
     if (rosie_track_chunker_flush(&chunker, &tail, &tlen, &tms)) {
-        char spk[64] = "Speaker";
-        float emb[ROSIE_SPK_MAX_DIM];
-        uint32_t edim = 0u;
-        float q = 0.5f;
-        bool ov = false;
-        bool got_e = cfg->meeting_diarize &&
-                     rosie_spk_encoder_extract(enc, tail, tlen, emb, &edim, &q, &ov);
-        char *txt = infer_audio_chunk(cfg, sys_p, prev_tail, tail, tlen, &never_cancel, 256);
-        if (txt && *txt) {
-            int64_t dur_ms = (int64_t)((tlen * 1000u) / ROSIE_MEETING_SR);
-            if (cfg->meeting_diarize) {
-                rosie_spk_session_add_obs(&spk_sess, rec.segments.len,
-                                          got_e ? emb : NULL, got_e ? edim : 0u,
-                                          (float)dur_ms / 1000.0f, q, false, ov,
-                                          &vault, spk, sizeof(spk), NULL);
-            }
-            rosie_meeting_append_segment(vault_dir, &rec, tms, dur_ms, spk, txt);
-        }
-        free(txt);
+        process_file_chunk_subturns(cfg, vault_dir, &rec, enc, &spk_sess, &vault, &file_mw,
+                                    sys_p, prev_tail, sizeof(prev_tail), tail, tlen, tms,
+                                    eng_opt != NULL, &never_cancel);
         free(tail);
     }
 

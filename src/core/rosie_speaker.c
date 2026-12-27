@@ -1252,3 +1252,168 @@ size_t rosie_spk_session_rename_and_enroll(RosieSpkSession   *s,
     }
     return updated;
 }
+
+/* =========================================================================
+ * 4. Sub-Segment Turn-Change Diarization & Direct PCM Enrollment
+ * ========================================================================= */
+
+static size_t snap_to_energy_valley(const float *pcm, size_t n, size_t center) {
+    const size_t half_win = 320u;  /* 20 ms RMS window (40 ms total) */
+    const size_t search   = 5120u; /* +/- 320 ms around candidate split */
+    size_t lo = (center > search + half_win) ? (center - search) : half_win;
+    size_t hi = (center + search + half_win < n) ? (center + search) : (n > half_win ? n - half_win : center);
+    if (lo >= hi) return center;
+
+    size_t best_pos = center;
+    double best_e = 1e30;
+    for (size_t pos = lo; pos <= hi; pos += 160u) { /* 10 ms stride */
+        double e = 0.0;
+        for (size_t i = pos - half_win; i < pos + half_win; i++) {
+            e += (double)pcm[i] * (double)pcm[i];
+        }
+        if (e < best_e) {
+            best_e = e;
+            best_pos = pos;
+        }
+    }
+    return best_pos;
+}
+
+size_t rosie_spk_detect_turn_splits(RosieSpeakerEncoder *enc,
+                                    const float         *pcm,
+                                    size_t               n,
+                                    RosieSpkSpan        *spans_out,
+                                    size_t               max_spans) {
+    if (!spans_out || max_spans == 0u || n == 0u) return 0u;
+    spans_out[0].start_sample = 0u;
+    spans_out[0].end_sample   = n;
+    if (!pcm || max_spans == 1u || n < 70400u) return 1u; /* < 4.4 s -> single turn */
+
+    const size_t win_n = 25600u; /* 1.6 s window */
+    const size_t hop_n = 12800u; /* 0.8 s hop */
+    const size_t max_w = 30u;
+    float  w_emb[30][ROSIE_SPK_MAX_DIM];
+    size_t w_mid[30];
+    bool   w_ok[30];
+    memset(w_ok, 0, sizeof(w_ok));
+
+    uint32_t dim = 0u;
+    size_t nw = 0u;
+    for (size_t off = 0u; off + win_n <= n && nw < max_w; off += hop_n) {
+        double e = 0.0;
+        for (size_t i = 0u; i < win_n; i += 4u) e += (double)pcm[off + i] * (double)pcm[off + i];
+        float rms = (float)sqrt(e / (double)(win_n / 4u));
+        w_mid[nw] = off + win_n / 2u;
+        if (rms >= 0.014f) {
+            uint32_t wd = 0u;
+            bool wov = false;
+            if (rosie_spk_encoder_extract(enc, pcm + off, win_n, w_emb[nw], &wd, NULL, &wov) &&
+                wd > 0u && !wov) {
+                if (dim == 0u) dim = wd;
+                if (wd == dim) w_ok[nw] = true;
+            }
+        }
+        nw++;
+    }
+    if (nw < 4u || dim == 0u) return 1u;
+
+    bool is_neural = rosie_spk_encoder_is_neural(enc);
+    /* Strict turn-change threshold: prevents false splits on single-speaker intonation shifts,
+     * while reliably catching real back-to-back speaker turns! */
+    float split_t = is_neural ? 0.44f : 0.64f;
+
+    /* Compute adjacent-window similarity curve for local-minimum detection */
+    float adj[30];
+    for (size_t i = 0u; i + 1u < nw; i++) {
+        adj[i] = (w_ok[i] && w_ok[i + 1u]) ? rosie_spk_cosine(w_emb[i], w_emb[i + 1u], dim) : 1.0f;
+    }
+
+    size_t split_pts[ROSIE_SPK_MAX_SPLITS];
+    size_t n_splits = 0u;
+    size_t max_sp = (max_spans > ROSIE_SPK_MAX_SPLITS ? ROSIE_SPK_MAX_SPLITS : max_spans) - 1u;
+    size_t last_split_w = 0u;
+
+    for (size_t k = 1u; k + 2u < nw && n_splits < max_sp; k++) {
+        if (k < last_split_w + 2u) continue; /* Enforce >= 1.6 s minimum turn length */
+        if (!w_ok[k] || !w_ok[k + 1u]) continue;
+        if (adj[k] >= split_t) continue;
+        /* Require local minimum on the similarity curve */
+        if (k > 0u && adj[k] > adj[k - 1u]) continue;
+        if (k + 2u < nw && adj[k] > adj[k + 1u]) continue;
+
+        /* Confirm genuine turn change via left-segment vs right-lookahead centroids */
+        float lc[ROSIE_SPK_MAX_DIM] = {0}, rc[ROSIE_SPK_MAX_DIM] = {0};
+        int ln = 0, rn = 0;
+        for (size_t i = last_split_w; i <= k; i++) {
+            if (!w_ok[i]) continue;
+            for (uint32_t d = 0u; d < dim; d++) lc[d] += w_emb[i][d];
+            ln++;
+        }
+        size_t r_end = (k + 3u < nw) ? (k + 3u) : (nw - 1u);
+        for (size_t i = k + 1u; i <= r_end; i++) {
+            if (!w_ok[i]) continue;
+            for (uint32_t d = 0u; d < dim; d++) rc[d] += w_emb[i][d];
+            rn++;
+        }
+        if (ln < 1 || rn < 1) continue;
+        if (!l2_normalize(lc, dim) || !l2_normalize(rc, dim)) continue;
+        if (rosie_spk_cosine(lc, rc, dim) >= split_t) continue;
+
+        size_t raw_cut = (w_mid[k] + w_mid[k + 1u]) / 2u;
+        size_t snapped = snap_to_energy_valley(pcm, n, raw_cut);
+        /* Ensure snapped cut leaves >= 1.2 s on both sides */
+        size_t prev_cut = (n_splits > 0u) ? split_pts[n_splits - 1u] : 0u;
+        if (snapped > prev_cut + 19200u && snapped + 19200u < n) {
+            split_pts[n_splits++] = snapped;
+            last_split_w = k + 1u;
+        }
+    }
+
+    if (n_splits == 0u) return 1u;
+
+    size_t out_n = 0u;
+    size_t cur = 0u;
+    for (size_t i = 0u; i < n_splits; i++) {
+        spans_out[out_n].start_sample = cur;
+        spans_out[out_n].end_sample   = split_pts[i];
+        cur = split_pts[i];
+        out_n++;
+    }
+    spans_out[out_n].start_sample = cur;
+    spans_out[out_n].end_sample   = n;
+    out_n++;
+    return out_n;
+}
+
+size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
+                            RosieSpeakerVault   *vault,
+                            const char          *name,
+                            const float         *pcm,
+                            size_t               n) {
+    if (!vault || !name || !*name || !pcm || n < 16000u) return 0u;
+    const char *be = rosie_spk_encoder_backend_name(enc);
+    const size_t seg_n = 40000u; /* 2.5 s exemplar slices */
+    size_t enrolled = 0u;
+
+    if (n <= seg_n + 8000u) {
+        float emb[ROSIE_SPK_MAX_DIM];
+        uint32_t dim = 0u;
+        float q = 0.0f;
+        bool ov = false;
+        if (rosie_spk_encoder_extract(enc, pcm, n, emb, &dim, &q, &ov) && !ov && q >= 0.30f) {
+            if (rosie_spk_vault_enroll(vault, name, be, emb, dim)) enrolled++;
+        }
+        return enrolled;
+    }
+
+    for (size_t off = 0u; off + seg_n <= n && enrolled < ROSIE_SPK_MAX_PROTOS; off += seg_n) {
+        float emb[ROSIE_SPK_MAX_DIM];
+        uint32_t dim = 0u;
+        float q = 0.0f;
+        bool ov = false;
+        if (rosie_spk_encoder_extract(enc, pcm + off, seg_n, emb, &dim, &q, &ov) && !ov && q >= 0.35f) {
+            if (rosie_spk_vault_enroll(vault, name, be, emb, dim)) enrolled++;
+        }
+    }
+    return enrolled;
+}

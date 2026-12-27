@@ -67,6 +67,7 @@ typedef struct VaultState {
     char            *status_msg;
     double           scroll_y;
     double           scroll_target;
+    int              focus_line;      /* focused segment (Transcript) or task index (Action Items) */
     VoxSpring        wheel_spring;
 
     atomic_bool      audio_cancel;
@@ -136,6 +137,49 @@ static void vault_reload_list(VaultState *v, const char *query) {
     vault_filter_list(v, query);
 }
 
+static void vault_rebuild_focus_views(VaultState *v) {
+    g_clear_pointer(&v->transcript_txt, g_free);
+    g_clear_pointer(&v->actions_txt, g_free);
+    const RosieMeetingRecord *r = vault_selected_rec(v);
+    if (!r) return;
+
+    RosieStr tr;
+    rosie_str_init(&tr, 1024);
+    for (size_t i = 0; i < r->segments.len; i++) {
+        const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+        char ts[24];
+        rosie_meeting_fmt_time(seg->offset_ms, ts, sizeof(ts));
+        const char *mark = (v->ui.tab == ROSIE_VTAB_TRANSCRIPT && (int)i == v->focus_line) ? "▸ " : "  ";
+        rosie_str_append_fmt(&tr, "%s[%s] %s: %s\n",
+                             mark, ts,
+                             seg->speaker ? seg->speaker : "Speaker",
+                             seg->text ? seg->text : "");
+    }
+    if (tr.len > 0) v->transcript_txt = g_strdup(tr.data);
+    rosie_str_clear(&tr);
+
+    RosieMeetingTask tasks[32];
+    size_t nt = rosie_meeting_parse_actions(r, tasks, 32u);
+    if (nt > 0u) {
+        RosieStr ac;
+        rosie_str_init(&ac, 512);
+        for (size_t i = 0u; i < nt; i++) {
+            const char *mark = (v->ui.tab == ROSIE_VTAB_ACTIONS && (int)i == v->focus_line) ? "▸ " : "  ";
+            if (tasks[i].owner[0]) {
+                rosie_str_append_fmt(&ac, "%s[%c] %s: %s\n",
+                                     mark, tasks[i].done ? 'x' : ' ', tasks[i].owner, tasks[i].text);
+            } else {
+                rosie_str_append_fmt(&ac, "%s[%c] %s\n",
+                                     mark, tasks[i].done ? 'x' : ' ', tasks[i].text);
+            }
+        }
+        v->actions_txt = g_strdup(ac.data);
+        rosie_str_clear(&ac);
+    } else if (r->action_items_md && r->action_items_md[0]) {
+        v->actions_txt = g_strdup(r->action_items_md);
+    }
+}
+
 static void vault_load_detail(VaultState *v) {
     g_clear_pointer(&v->summary_txt, g_free);
     g_clear_pointer(&v->notes_txt, g_free);
@@ -144,6 +188,7 @@ static void vault_load_detail(VaultState *v) {
     g_clear_pointer(&v->qa_answer, g_free);
     v->scroll_y = 0.0;
     v->scroll_target = 0.0;
+    v->focus_line = 0;
 
     const RosieMeetingRecord *r = vault_selected_rec(v);
     if (!r) return;
@@ -151,15 +196,12 @@ static void vault_load_detail(VaultState *v) {
     if (r->summary_md && r->summary_md[0]) {
         v->summary_txt = g_strdup(r->summary_md);
     }
-    if (r->action_items_md && r->action_items_md[0]) {
-        v->actions_txt = g_strdup(r->action_items_md);
-    }
 
     /* Tab 2: Quick Notes + ★ Visual Highlights (Bookmarks) + Persisted Mid-Call Q&As */
     RosieStr nt;
     rosie_str_init(&nt, 512);
     if (r->notes.len > 0) {
-        rosie_str_append(&nt, "Quick Notes\n");
+        rosie_str_append(&nt, "Quick Notes & Key Moments\n");
         for (size_t i = 0; i < r->notes.len; i++) {
             const RosieMeetingNote *n = (const RosieMeetingNote *)r->notes.items[i];
             char ts[24];
@@ -195,19 +237,7 @@ static void vault_load_detail(VaultState *v) {
     if (nt.len > 0) v->notes_txt = g_strdup(nt.data);
     rosie_str_clear(&nt);
 
-    RosieStr tr;
-    rosie_str_init(&tr, 1024);
-    for (size_t i = 0; i < r->segments.len; i++) {
-        const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
-        char ts[24];
-        rosie_meeting_fmt_time(seg->offset_ms, ts, sizeof(ts));
-        rosie_str_append_fmt(&tr, "[%s] %s: %s\n",
-                             ts,
-                             seg->speaker ? seg->speaker : "Speaker",
-                             seg->text ? seg->text : "");
-    }
-    if (tr.len > 0) v->transcript_txt = g_strdup(tr.data);
-    rosie_str_clear(&tr);
+    vault_rebuild_focus_views(v);
 }
 
 static void vault_sync_pill_widgets(VaultState *v) {
@@ -275,6 +305,7 @@ typedef struct {
     int         kind; /* 0 = Ask, 1 = Re-summarize, 2 = Import file, 3 = Play audio */
     char       *arg;
     char       *rec_id;
+    int64_t     start_ms;
 } VaultJob;
 
 static gpointer vault_worker_fn(gpointer data) {
@@ -329,7 +360,7 @@ static gpointer vault_worker_fn(gpointer data) {
         rosie_meeting_record_init(&rec);
         bool ok = false;
         if (j->rec_id && rosie_meeting_load(v->vault_dir, j->rec_id, &rec)) {
-            ok = vox_meeting_vault_play_slice_cancellable(v->vault_dir, &rec, 0, 0, &v->audio_cancel);
+            ok = vox_meeting_vault_play_slice_cancellable(v->vault_dir, &rec, j->start_ms, 0, &v->audio_cancel);
         }
         rosie_meeting_record_clear(&rec);
         atomic_store(&v->audio_playing, false);
@@ -417,6 +448,8 @@ static void vault_execute_dock_action(VaultState *v, int idx) {
             rosie_vault_ui_cycle_tab(&v->ui);
             v->scroll_y = 0.0;
             v->scroll_target = 0.0;
+            v->focus_line = 0;
+            vault_rebuild_focus_views(v);
             vault_play_sfx(v, ROSIE_SFX_PAUSE);
             break;
         case ROSIE_VACT_RENAME_SPEAKER:
@@ -430,6 +463,12 @@ static void vault_execute_dock_action(VaultState *v, int idx) {
                 atomic_store(&v->audio_cancel, true);
                 vault_play_sfx(v, ROSIE_SFX_PAUSE);
             } else if (r->id) {
+                int64_t seek_ms = 0;
+                if (v->ui.tab == ROSIE_VTAB_TRANSCRIPT && v->focus_line >= 0 &&
+                    (size_t)v->focus_line < r->segments.len) {
+                    const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[(size_t)v->focus_line];
+                    if (seg) seek_ms = seg->offset_ms;
+                }
                 atomic_store(&v->audio_cancel, false);
                 atomic_store(&v->audio_playing, true);
                 v->ui.playing_audio = true;
@@ -437,6 +476,13 @@ static void vault_execute_dock_action(VaultState *v, int idx) {
                 j->v = v;
                 j->kind = 3;
                 j->rec_id = g_strdup(r->id);
+                j->start_ms = seek_ms;
+                if (seek_ms > 0) {
+                    char tb[24];
+                    rosie_meeting_fmt_time(seek_ms, tb, sizeof(tb));
+                    g_free(v->status_msg);
+                    v->status_msg = g_strdup_printf("Playing from %s", tb);
+                }
                 g_thread_unref(g_thread_new("rosie-vault-play", vault_worker_fn, j));
                 vault_play_sfx(v, ROSIE_SFX_START);
             }
@@ -853,8 +899,54 @@ static gboolean on_key_pressed(
             vault_play_sfx(v, ROSIE_SFX_PAUSE);
             return TRUE;
         }
-        if (keyval == GDK_KEY_Up)   { v->scroll_target = fmax(0.0, v->scroll_target - 54.0); return TRUE; }
-        if (keyval == GDK_KEY_Down) { v->scroll_target += 54.0; return TRUE; }
+        if (keyval == GDK_KEY_Up || keyval == GDK_KEY_Down) {
+            const RosieMeetingRecord *r = vault_selected_rec(v);
+            int dir = (keyval == GDK_KEY_Down) ? +1 : -1;
+            if (r && v->ui.tab == ROSIE_VTAB_TRANSCRIPT && r->segments.len > 0u) {
+                v->focus_line = CLAMP(v->focus_line + dir, 0, (int)r->segments.len - 1);
+                v->scroll_target = fmax(0.0, (double)v->focus_line * 26.0 - 60.0);
+                vault_rebuild_focus_views(v);
+                return TRUE;
+            }
+            if (r && v->ui.tab == ROSIE_VTAB_ACTIONS) {
+                RosieMeetingTask tmp[32];
+                size_t nt = rosie_meeting_parse_actions(r, tmp, 32u);
+                if (nt > 0u) {
+                    v->focus_line = CLAMP(v->focus_line + dir, 0, (int)nt - 1);
+                    vault_rebuild_focus_views(v);
+                    return TRUE;
+                }
+            }
+            v->scroll_target = fmax(0.0, v->scroll_target + (double)dir * 54.0);
+            return TRUE;
+        }
+        /* In Action Items tab: Space toggles checkbox live (- [ ] <-> - [x]) with ZERO extra buttons! */
+        if (keyval == GDK_KEY_space && v->ui.tab == ROSIE_VTAB_ACTIONS) {
+            const RosieMeetingRecord *r = vault_selected_rec(v);
+            if (r && r->id) {
+                RosieMeetingRecord rec;
+                rosie_meeting_record_init(&rec);
+                bool now_done = false;
+                if (rosie_meeting_load(v->vault_dir, r->id, &rec) &&
+                    rosie_meeting_toggle_action(v->vault_dir, &rec, (size_t)v->focus_line, &now_done)) {
+                    int keep_focus = v->focus_line;
+                    vault_reload_list(v, "");
+                    vault_load_detail(v);
+                    v->focus_line = keep_focus;
+                    vault_rebuild_focus_views(v);
+                    g_free(v->status_msg);
+                    v->status_msg = g_strdup(now_done ? "Task marked done" : "Task reopened");
+                    vault_play_sfx(v, ROSIE_SFX_SENT);
+                }
+                rosie_meeting_record_clear(&rec);
+            }
+            return TRUE;
+        }
+        /* In Transcript tab: P jumps audio playback directly to the focused [MM:SS] segment! */
+        if ((keyval == GDK_KEY_p || keyval == GDK_KEY_P) && v->ui.tab == ROSIE_VTAB_TRANSCRIPT) {
+            vault_execute_dock_action(v, ROSIE_VACT_PLAY_AUDIO);
+            return TRUE;
+        }
         if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
             vault_execute_dock_action(v, v->ui.action_idx);
             return TRUE;
