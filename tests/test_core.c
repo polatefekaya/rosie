@@ -39,6 +39,7 @@
 #include "core/rosie_cu_contracts.h"
 #include "core/rosie_cu_desktop_ctx.h"
 #include "core/rosie_memory.h"
+#include "core/rosie_intent.h"
 #include "core/rosie_agent.h"
 #include "core/rosie_chat.h"
 #include "core/rosie_tts.h"
@@ -10902,6 +10903,371 @@ static bool test_core_m57_voice_workflow_studio_and_chat_intent(void) {
     return true;
 }
 
+static void m58_draw_gradient_btn(uint8_t *rgb, int32_t W, int32_t H,
+                                  int32_t x0, int32_t y0, int32_t bw, int32_t bh, bool invert) {
+    for (int32_t y = y0; y < y0 + bh && y < H; y++) {
+        if (y < 0) continue;
+        for (int32_t x = x0; x < x0 + bw && x < W; x++) {
+            if (x < 0) continue;
+            int32_t lx = x - x0, ly = y - y0;
+            bool border = (lx < 3 || lx >= bw - 3 || ly < 3 || ly >= bh - 3);
+            bool icon = (lx > bw / 3 && lx < (2 * bw) / 3 && abs(ly - bh / 2) < (lx - bw / 3) / 2);
+            uint8_t r = border ? 227u : (icon ? 250u : (uint8_t)(40 + (lx * 140) / bw));
+            uint8_t g = border ? 87u  : (icon ? 240u : (uint8_t)(30 + (ly * 90) / bh));
+            uint8_t b = border ? 109u : (icon ? 245u : 75u);
+            if (invert) { r = (uint8_t)(255 - r); g = (uint8_t)(255 - g); b = (uint8_t)(255 - b); }
+            size_t off = ((size_t)y * (size_t)W + (size_t)x) * 3u;
+            rgb[off] = r; rgb[off + 1] = g; rgb[off + 2] = b;
+        }
+    }
+}
+
+static bool test_core_m58_universal_workflow_hardening(void) {
+    /* 1) Hybrid 2D dHash+aHash & Boundary-Peak Rejection (no 43-px off-center false clicks!) */
+    const int32_t W = 1280, H = 720;
+    size_t sz = (size_t)W * (size_t)H * 3u;
+    uint8_t *f_orig = (uint8_t *)malloc(sz);
+    uint8_t *f_far  = (uint8_t *)malloc(sz);
+    uint8_t *f_flip = (uint8_t *)malloc(sz);
+    uint8_t *f_flat = (uint8_t *)malloc(sz);
+    ASSERT_TRUE(f_orig && f_far && f_flip && f_flat);
+    memset(f_orig, 24, sz);
+    memset(f_far,  24, sz);
+    memset(f_flip, 230, sz);
+    memset(f_flat, 24, sz);
+
+    RosieCuRect r0 = { 320, 180, 120, 48 };
+    m58_draw_gradient_btn(f_orig, W, H, r0.x, r0.y, r0.w, r0.h, false);
+    m58_draw_gradient_btn(f_far,  W, H, r0.x + 80, r0.y + 10, r0.w, r0.h, false); /* shifted > 48px radius */
+    m58_draw_gradient_btn(f_flip, W, H, r0.x, r0.y, r0.w, r0.h, true);            /* Dark->Light flip */
+    for (int32_t y = r0.y; y < r0.y + r0.h; y++) {
+        for (int32_t x = r0.x; x < r0.x + r0.w; x++) {
+            size_t o = ((size_t)y * (size_t)W + (size_t)x) * 3u;
+            f_flat[o] = 60u; f_flat[o + 1] = 120u; f_flat[o + 2] = 220u;
+        }
+    }
+
+    RosieVisualAnchor a_btn, a_flat;
+    ASSERT_TRUE(rosie_wf_visual_build_anchor(f_orig, W, H, r0, "app", "", "Go", "Go btn", &a_btn));
+    ASSERT_TRUE(rosie_wf_visual_build_anchor(f_flat, W, H, r0, "app", "", "",   "Flat",   &a_flat));
+    ASSERT_EQ_INT((int)a_flat.luma_contrast, 0);
+    ASSERT_TRUE(a_flat.dhash64 == 0u);
+
+    int32_t cx = 0, cy = 0;
+    uint32_t ham = 64u;
+    /* Out-of-radius 80px shift MUST cleanly miss so Tier-2 OCR / Tier-3 Vision self-heals */
+    ASSERT_TRUE(!rosie_wf_visual_locate(&a_btn, f_far, W, H, 48, 11u, &cx, &cy, &ham));
+    /* Dark->Light invert MUST hit exact center with hamming==0 */
+    ASSERT_TRUE(rosie_wf_visual_locate(&a_btn, f_flip, W, H, 48, 11u, &cx, &cy, &ham));
+    ASSERT_EQ_INT((int)ham, 0);
+    ASSERT_EQ_INT(cx, r0.x + r0.w / 2);
+    ASSERT_EQ_INT(cy, r0.y + r0.h / 2);
+    /* Flat solid button MUST NOT false-match */
+    ASSERT_TRUE(!rosie_wf_visual_locate(&a_flat, f_flat, W, H, 48, 11u, &cx, &cy, &ham));
+
+    /* 1.5x Resolution/DPI scale MUST still hit within 2px */
+    const int32_t W2 = 1920, H2 = 1080;
+    uint8_t *f_1080 = (uint8_t *)malloc((size_t)W2 * (size_t)H2 * 3u);
+    ASSERT_TRUE(f_1080 != NULL);
+    memset(f_1080, 24, (size_t)W2 * (size_t)H2 * 3u);
+    m58_draw_gradient_btn(f_1080, W2, H2, 480, 270, 180, 72, false);
+    ASSERT_TRUE(rosie_wf_visual_locate(&a_btn, f_1080, W2, H2, 48, 11u, &cx, &cy, &ham));
+    ASSERT_TRUE(ham <= 4u);
+    ASSERT_TRUE(abs(cx - 570) <= 2 && abs(cy - 306) <= 2);
+    free(f_orig); free(f_far); free(f_flip); free(f_flat); free(f_1080);
+
+    /* 2) Hybrid Web -> Native Lane Isolation & Undo Restoration */
+    RosieWfBuilder b;
+    rosie_wf_builder_init(&b);
+    ASSERT_TRUE(rosie_wf_builder_start(&b, "Hybrid Isolation", "/tmp"));
+    RosieSemanticAnchor sa;
+    memset(&sa, 0, sizeof(sa));
+    rosie_strlcpy(sa.role, "button", sizeof(sa.role));
+    rosie_strlcpy(sa.aria_label, "Copy", sizeof(sa.aria_label));
+    ASSERT_TRUE(rosie_wf_builder_add_web_step(&b, ROSIE_WF_STEP_EXTRACT,
+                                              "https://claude.ai/new", &sa, "draft", false, NULL, 0u));
+    ASSERT_TRUE(!b.last_target_is_native);
+    ASSERT_STR_EQ(b.last_tab_alias, "claude");
+
+    RosieVisualAnchor va;
+    memset(&va, 0, sizeof(va));
+    rosie_strlcpy(va.app_id, "kitty", sizeof(va.app_id));
+    va.norm_x = 0.1f; va.norm_y = 0.1f; va.norm_w = 0.2f; va.norm_h = 0.1f;
+    va.dhash64 = 0x1122334455667788ULL;
+    ASSERT_TRUE(rosie_wf_builder_add_native_step(&b, ROSIE_WF_STEP_CLICK, &va, NULL, false, NULL, 0u));
+    ASSERT_TRUE(b.last_target_is_native);
+    ASSERT_STR_EQ(b.last_tab_alias, "");
+
+    /* Subsequent key, wait, scroll MUST stay on native lane (empty tab_alias!) */
+    ASSERT_TRUE(rosie_wf_builder_add_key(&b, "Ctrl+V"));
+    ASSERT_STR_EQ(b.draft.steps[b.draft.n_steps - 1u].tab_alias, "");
+    ASSERT_TRUE(rosie_wf_builder_add_wait(&b, NULL, 1000));
+    ASSERT_STR_EQ(b.draft.steps[b.draft.n_steps - 1u].tab_alias, "");
+    ASSERT_TRUE(rosie_wf_builder_add_scroll(&b, 4));
+    ASSERT_STR_EQ(b.draft.steps[b.draft.n_steps - 1u].tab_alias, "");
+
+    /* Undo back past native steps restores browser tab lane cleanly */
+    ASSERT_TRUE(rosie_wf_builder_undo(&b)); /* scroll */
+    ASSERT_TRUE(rosie_wf_builder_undo(&b)); /* wait */
+    ASSERT_TRUE(rosie_wf_builder_undo(&b)); /* key */
+    ASSERT_TRUE(rosie_wf_builder_undo(&b)); /* native click */
+    ASSERT_TRUE(rosie_wf_builder_undo(&b)); /* native app */
+    ASSERT_TRUE(!b.last_target_is_native);
+    ASSERT_STR_EQ(b.last_tab_alias, "claude");
+
+    /* 3) Universal Language-Agnostic LLM Studio Prompt & JSON Parser (EN + TR + <think>) */
+    char studio_prompt[1536] = "";
+    ASSERT_TRUE(rosie_wf_builder_build_llm_prompt(&b, "kopyaladigin cevabi yapistirip gonder",
+                                                  "tr", studio_prompt, sizeof(studio_prompt)) > 0u);
+    ASSERT_TRUE(strstr(studio_prompt, "{{draft}}") != NULL);
+    ASSERT_TRUE(strstr(studio_prompt, "USER_LANG: tr") != NULL);
+
+    RosieWfBuilderCmd cmd;
+    const char *tr_type_json =
+        "<think>user wants to paste {{draft}} and submit</think>\n"
+        "{\"action\":\"pick_type\",\"arg\":\"{{draft}}\",\"submit\":true,\"native\":false,"
+        "\"say\":\"Kopyalanan taslagi yazip gondermek icin alani sec.\"}";
+    ASSERT_TRUE(rosie_wf_builder_parse_llm_json(tr_type_json, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_PICK_TYPE);
+    ASSERT_STR_EQ(cmd.arg, "{{draft}}");
+    ASSERT_TRUE(cmd.submit && !cmd.prefer_native);
+    ASSERT_TRUE(strstr(cmd.say, "taslagi") != NULL);
+
+    const char *calm_wait_json =
+        "{\"action\":\"wait\",\"arg\":\"\",\"wait_ms\":2000,\"say\":\"Claude bitene kadar bekleyecegim.\"}";
+    ASSERT_TRUE(rosie_wf_builder_parse_llm_json(calm_wait_json, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_WAIT);
+    ASSERT_STR_EQ(cmd.arg, "");
+    ASSERT_EQ_INT(cmd.wait_ms, 2000);
+
+    const char *key_json = "{\"action\":\"key\",\"arg\":\"Ctrl+V\"}";
+    ASSERT_TRUE(rosie_wf_builder_parse_llm_json(key_json, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_KEY);
+    ASSERT_STR_EQ(cmd.arg, "Ctrl+V");
+
+    const char *think_json =
+        "{\"action\":\"think\",\"arg\":\"Reply warmly to: {{draft}}\",\"var\":\"final reply\",\"if_contains\":\"yes\"}";
+    ASSERT_TRUE(rosie_wf_builder_parse_llm_json(think_json, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_THINK);
+    ASSERT_STR_EQ(cmd.var_name, "final_reply");
+    ASSERT_STR_EQ(cmd.if_contains, "yes");
+    ASSERT_TRUE(rosie_wf_builder_add_think(&b, cmd.arg, cmd.var_name, cmd.if_contains));
+
+    const char *gate_json = "{\"action\":\"gate\",\"arg\":\"Gondermeden once onaylayayim mi?\"}";
+    ASSERT_TRUE(rosie_wf_builder_parse_llm_json(gate_json, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_GATE);
+    ASSERT_TRUE(rosie_wf_builder_add_gate(&b, cmd.arg, ROSIE_WF_GATE_CONFIRM));
+
+    const char *chat_json = "{\"action\":\"chat\",\"say\":\"Su an 4 adim kayitli.\"}";
+    ASSERT_TRUE(rosie_wf_builder_parse_llm_json(chat_json, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_CHAT);
+    ASSERT_STR_EQ(cmd.say, "Su an 4 adim kayitli.");
+
+    /* 4) Offline fallback fixes ("stop the workflow" & "press Ctrl+V") */
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("stop the workflow", false, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_STOP);
+    ASSERT_STR_EQ(cmd.arg, "");
+    ASSERT_TRUE(rosie_wf_builder_parse_utterance("press Ctrl+V", true, NULL, &cmd));
+    ASSERT_EQ_INT(cmd.action, ROSIE_WFB_KEY);
+    ASSERT_STR_EQ(cmd.arg, "Ctrl+V");
+
+    /* 5) Portable Schedule Normalizer */
+    char cal[128] = "";
+    ASSERT_TRUE(rosie_workflow_normalize_schedule("every 30m", cal, sizeof(cal)));
+    ASSERT_STR_EQ(cal, "*:0/30");
+    ASSERT_TRUE(rosie_workflow_normalize_schedule("every 2 hours", cal, sizeof(cal)));
+    ASSERT_STR_EQ(cal, "0/2:00");
+    ASSERT_TRUE(rosie_workflow_normalize_schedule("every 1 hour", cal, sizeof(cal)));
+    ASSERT_STR_EQ(cal, "hourly");
+    ASSERT_TRUE(rosie_workflow_normalize_schedule("daily at 9:05", cal, sizeof(cal)));
+    ASSERT_STR_EQ(cal, "*-*-* 09:05:00");
+    ASSERT_TRUE(rosie_workflow_normalize_schedule("weekdays 08:30", cal, sizeof(cal)));
+    ASSERT_STR_EQ(cal, "Mon..Fri *-*-* 08:30:00");
+    ASSERT_TRUE(rosie_workflow_normalize_schedule("*:0/15", cal, sizeof(cal)));
+    ASSERT_STR_EQ(cal, "*:0/15");
+    ASSERT_TRUE(!rosie_workflow_normalize_schedule("whenever", cal, sizeof(cal)));
+    ASSERT_TRUE(!rosie_workflow_normalize_schedule("every 0m", cal, sizeof(cal)));
+    ASSERT_TRUE(!rosie_workflow_normalize_schedule("every 99m", cal, sizeof(cal)));
+    ASSERT_TRUE(!rosie_workflow_normalize_schedule("daily 25:99", cal, sizeof(cal)));
+    ASSERT_TRUE(!rosie_workflow_normalize_schedule("every 30m; rm -rf /", cal, sizeof(cal)));
+    return true;
+}
+
+typedef struct {
+    int  lock_depth;
+    int  llm_calls;
+    int  web_picks;
+    int  run_calls;
+    int  stop_calls;
+    bool saw_var_in_prompt;
+    char last_run_slug[64];
+    char last_stop_arg[64];
+    char last_cue[256];
+} M59StudioMock;
+
+static void m59_lock(void *c)   { ((M59StudioMock *)c)->lock_depth++; }
+static void m59_unlock(void *c) { ((M59StudioMock *)c)->lock_depth--; }
+static bool m59_br_conn(void *c) { (void)c; return true; }
+static void m59_cue(void *c, const char *s) {
+    rosie_strlcpy(((M59StudioMock *)c)->last_cue, s ? s : "", sizeof(((M59StudioMock *)c)->last_cue));
+}
+static bool m59_pick_web(void *c, const char *prompt, RosieSemanticAnchor *a, char *url, size_t ucap) {
+    M59StudioMock *m = (M59StudioMock *)c;
+    m->web_picks++;
+    memset(a, 0, sizeof(*a));
+    rosie_strlcpy(a->role, (m->web_picks == 3) ? "textbox" : "button", sizeof(a->role));
+    rosie_strlcpy(a->aria_label, (prompt && *prompt) ? prompt : "Element", sizeof(a->aria_label));
+    rosie_strlcpy(url, "https://www.instagram.com/direct/inbox/", ucap);
+    return true;
+}
+static bool m59_llm(void *c, const char *sys, const char *usr, char *out, size_t cap) {
+    (void)sys;
+    M59StudioMock *m = (M59StudioMock *)c;
+    m->llm_calls++;
+    if (strstr(usr, "{{msg}}") != NULL) m->saw_var_in_prompt = true;
+    if (strstr(usr, "son mesaji") != NULL) {
+        rosie_strlcpy(out, "<think>extract latest dm</think>{\"action\":\"pick_extract\",\"arg\":\"latest message\",\"var\":\"msg\"}", cap);
+        return true;
+    }
+    if (strstr(usr, "cevap yazip") != NULL) {
+        rosie_strlcpy(out, "{\"action\":\"pick_type\",\"arg\":\"{{msg}}\",\"submit\":true}", cap);
+        return true;
+    }
+    if (strstr(usr, "onay al") != NULL) {
+        rosie_strlcpy(out, "{\"action\":\"gate\",\"arg\":\"Mesaji gondereyim mi?\",\"say\":\"Onay kapisi eklendi.\"}", cap);
+        return true;
+    }
+    if (strstr(usr, "kaydet ve calistir") != NULL) {
+        rosie_strlcpy(out, "{\"action\":\"save_and_run\"}", cap);
+        return true;
+    }
+    return false;
+}
+static bool m59_run(void *c, const char *slug, bool dry) {
+    (void)dry;
+    M59StudioMock *m = (M59StudioMock *)c;
+    m->run_calls++;
+    rosie_strlcpy(m->last_run_slug, slug ? slug : "", sizeof(m->last_run_slug));
+    return true;
+}
+static uint32_t m59_stop(void *c, const char *slug) {
+    M59StudioMock *m = (M59StudioMock *)c;
+    m->stop_calls++;
+    rosie_strlcpy(m->last_stop_arg, slug ? slug : "<ALL>", sizeof(m->last_stop_arg));
+    return 1u;
+}
+
+static bool test_core_m59_unified_intent_and_portable_studio_e2e(void) {
+    /* 1) Shared `<think>` / `<thought>`-safe JSON object locator */
+    const char *nested = "<think>draft {fake:1}</think>\n```json\n{\"action\":\"recap\",\"arg\":\"last 5m\"}\n```";
+    const char *obj = rosie_json_find_llm_object(nested);
+    ASSERT_TRUE(obj != NULL);
+    ASSERT_TRUE(strstr(obj, "\"recap\"") != NULL);
+
+    /* 2) Unified `rosie_intent` engine reused for Meeting schema (with alias matching!) */
+    char msys[1536] = "";
+    ASSERT_TRUE(rosie_intent_build_system_prompt(rosie_intent_meeting_schema(), msys, sizeof(msys)) > 80u);
+    ASSERT_TRUE(strstr(msys, "bookmark") != NULL && strstr(msys, "summarize") != NULL);
+
+    RosieIntentResult mres;
+    ASSERT_TRUE(rosie_intent_parse_json(rosie_intent_meeting_schema(), nested, &mres));
+    ASSERT_EQ_INT(mres.action_id, ROSIE_MEET_INTENT_SUMMARIZE);
+    ASSERT_STR_EQ(mres.arg, "last 5m");
+
+    ASSERT_TRUE(rosie_intent_parse_json(rosie_intent_meeting_schema(),
+                                        "{\"intent\":\"mark\",\"arg\":\"budget decision\",\"say\":\"Isaretledim.\"}",
+                                        &mres));
+    ASSERT_EQ_INT(mres.action_id, ROSIE_MEET_INTENT_BOOKMARK);
+    ASSERT_STR_EQ(mres.arg, "budget decision");
+    ASSERT_STR_EQ(mres.say, "Isaretledim.");
+
+    /* 3) Agent mid-flight steer parser now backed by unified `rosie_intent` (`<think>`-safe!) */
+    RosieSteerIntent si;
+    ASSERT_TRUE(rosie_cu_queue_parse_steer_intent(
+        "<thought>user wants extra step</thought>{\"intent\":\"add_phase\",\"title\":\"Verify\",\"arg\":\"check output\"}",
+        "fallback", &si));
+    ASSERT_EQ_INT(si.kind, ROSIE_STEER_ADD_PHASE);
+    ASSERT_STR_EQ(si.title, "Verify");
+    ASSERT_STR_EQ(si.arg, "check output");
+
+    /* 4) Portable `RosieWfStudioHost` full multi-turn E2E (ZERO Linux/GTK/Win32 deps!) */
+    char dir[256];
+    const char *tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    snprintf(dir, sizeof(dir), "%s/rosie_test_m59_studio", tmp);
+
+    M59StudioMock mock;
+    memset(&mock, 0, sizeof(mock));
+    RosieWfStudioHost host = {
+        .lock              = m59_lock,
+        .unlock            = m59_unlock,
+        .bridge_connected  = m59_br_conn,
+        .speak_cue         = m59_cue,
+        .llm_decide        = m59_llm,
+        .pick_web          = m59_pick_web,
+        .pick_native       = NULL,
+        .run_workflow      = m59_run,
+        .resume_workflow   = NULL,
+        .stop_workflow     = m59_stop,
+        .workflows_dir_opt = dir,
+    };
+
+    RosieWfBuilder b;
+    rosie_wf_builder_init(&b);
+    char say[512] = "";
+
+    /* Turn 1: Chat Brain emits `workflow_op = "create"` -> asks for name */
+    ASSERT_TRUE(rosie_wf_studio_handle_llm_op(&b, &host, &mock, "create", "tr", say, sizeof(say)));
+    ASSERT_TRUE(b.active && b.awaiting_name);
+    ASSERT_EQ_INT(mock.lock_depth, 0);
+
+    /* Turn 2: User names workflow -> renames & runs picker #1 (auto tab + click) */
+    ASSERT_TRUE(rosie_wf_studio_handle_utterance(&b, &host, &mock, "Instagram DM Yardimcisi", "tr", say, sizeof(say)));
+    ASSERT_TRUE(b.active && !b.awaiting_name);
+    ASSERT_EQ_INT(mock.web_picks, 1);
+    ASSERT_EQ_INT((int)b.draft.n_steps, 2);
+
+    /* Turn 3: Turkish extract step via unified LLM -> picker #2 extracts `{{msg}}` */
+    ASSERT_TRUE(rosie_wf_studio_handle_utterance(&b, &host, &mock, "son mesaji oku", "tr", say, sizeof(say)));
+    ASSERT_EQ_INT(mock.web_picks, 2);
+    ASSERT_STR_EQ(b.draft.steps[2].into_var, "msg");
+
+    /* Turn 4: Turkish type step -> LLM prompt includes `{{msg}}`, picker #3 writes `{{msg}}` */
+    ASSERT_TRUE(rosie_wf_studio_handle_utterance(&b, &host, &mock, "cevap yazip gonder", "tr", say, sizeof(say)));
+    ASSERT_TRUE(mock.saw_var_in_prompt);
+    ASSERT_EQ_INT(mock.web_picks, 3);
+    ASSERT_STR_EQ(b.draft.steps[3].text, "{{msg}}");
+    ASSERT_TRUE(b.draft.steps[3].submit);
+
+    /* Turn 5: Turkish confirmation gate step */
+    ASSERT_TRUE(rosie_wf_studio_handle_utterance(&b, &host, &mock, "gondermeden onay al", "tr", say, sizeof(say)));
+    ASSERT_EQ_INT(b.draft.steps[4].kind, ROSIE_WF_STEP_GATE);
+    ASSERT_STR_EQ(say, "Onay kapisi eklendi.");
+
+    /* Turn 6: Save and run -> persists YAML to disk and triggers run_workflow */
+    char saved_file[512];
+    rosie_strlcpy(saved_file, b.draft.path, sizeof(saved_file));
+    ASSERT_TRUE(rosie_wf_studio_handle_utterance(&b, &host, &mock, "kaydet ve calistir", "tr", say, sizeof(say)));
+    ASSERT_TRUE(!b.active);
+    ASSERT_EQ_INT(mock.run_calls, 1);
+    ASSERT_STR_EQ(mock.last_run_slug, "instagram-dm-yardimcisi");
+    ASSERT_EQ_INT(mock.lock_depth, 0);
+
+    /* Turn 7: Idle exact trigger fast-path runs saved workflow with ZERO extra LLM calls! */
+    int llm_before = mock.llm_calls;
+    ASSERT_TRUE(rosie_wf_studio_handle_utterance(&b, &host, &mock, "instagram dm yardimcisi", "tr", say, sizeof(say)));
+    ASSERT_EQ_INT(mock.llm_calls, llm_before);
+    ASSERT_EQ_INT(mock.run_calls, 2);
+
+    /* Turn 8: `stop:workflow` clears generic "workflow" noun and stops ALL active workflows */
+    ASSERT_TRUE(rosie_wf_studio_handle_llm_op(&b, &host, &mock, "stop:workflow", "en", say, sizeof(say)));
+    ASSERT_EQ_INT(mock.stop_calls, 1);
+    ASSERT_STR_EQ(mock.last_stop_arg, "<ALL>");
+
+    (void)remove(saved_file);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -10977,6 +11343,8 @@ int main(void) {
     run_case("m55: Unified Pure-C17 JSON Core & Depth-0 Isolation",         test_core_m55_unified_json_core_and_nested_isolation);
     run_case("m56: Cross-Platform Key Combos, Win32 VK & X11 EWMH Parse",   test_core_m56_cross_platform_keys_and_x11_ewmh_parsers);
     run_case("m57: Voice Workflow Studio Builder & Chat Workflow Intent", test_core_m57_voice_workflow_studio_and_chat_intent);
+    run_case("m58: Universal Workflow Hardening (2D Hash, LLM Studio, Sched)", test_core_m58_universal_workflow_hardening);
+    run_case("m59: Unified LLM Intent Engine & Portable RosieWfStudioHost",   test_core_m59_unified_intent_and_portable_studio_e2e);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

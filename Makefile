@@ -205,6 +205,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_cu_desktop_ctx.c \
              src/core/rosie_memory.c \
              src/core/rosie_skills.c \
+             src/core/rosie_intent.c \
              src/core/rosie_workflow_anchor.c \
              src/core/rosie_workflow_recover.c \
              src/core/rosie_workflow_state.c \

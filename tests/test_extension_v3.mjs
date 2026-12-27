@@ -312,4 +312,128 @@ assert.equal(bgOutbox[0].routed_tab_id, 7);
 assert.equal(focusSteals, 0, "background workflow MUST NEVER steal window focus!");
 assert.equal(tabActivated, 0, "background workflow MUST NEVER steal active tab!");
 
-console.log("PASS: MV3 Extension v3 E2E (Rotating CSS Anchors + Wild-Rose Picker + Silent BG Tab Lane)");
+/* ---------- Test 3 (M58): Universal W3C Picker Promotion, Visibility Filtering & Title Wait ---------- */
+{
+  const doc = { title: "Example Domain", activeElement: null };
+  const bind = (el) => { el._doc = doc; return el; };
+  const body = bind(new MockEl("body"));
+  const main = bind(new MockEl("main"));
+  body.appendChild(main);
+
+  /* 3a) Nested <path> inside <svg> inside <button aria-label="Like this video"> (YouTube/SPA icon button) */
+  const likeBtn = bind(new MockEl("button", { "aria-label": "Like this video" }, ""));
+  const svg = bind(new MockEl("svg", {}, ""));
+  const pathEl = bind(new MockEl("path", {}, ""));
+  svg.appendChild(pathEl);
+  likeBtn.appendChild(svg);
+  main.appendChild(likeBtn);
+
+  /* 3b) Inner <p> inside ProseMirror/Lexical contenteditable textbox */
+  const pmHost = bind(new MockEl("div", {
+    role: "textbox",
+    "aria-label": "Message Claude",
+    contenteditable: "true",
+  }, ""));
+  const pmPara = bind(new MockEl("p", {}, ""));
+  pmHost.appendChild(pmPara);
+  main.appendChild(pmHost);
+
+  /* 3c) Hidden ghost "Send" button (visibility:hidden) shadowing real visible "Send" button */
+  const ghostDrawer = bind(new MockEl("div", { "aria-hidden": "true" }, ""));
+  const ghostSend = bind(new MockEl("button", {}, "Send"));
+  ghostSend.style.visibility = "hidden";
+  ghostDrawer.appendChild(ghostSend);
+  main.appendChild(ghostDrawer);
+
+  const realSend = bind(new MockEl("button", {}, "Send"));
+  main.appendChild(realSend);
+
+  let hoveredEl = pathEl;
+  doc.body = body;
+  doc.documentElement = body;
+  doc.querySelectorAll = (s) => body.querySelectorAll(s);
+  doc.querySelector = (s) => body.querySelector(s);
+  doc.createElement = (t) => bind(new MockEl(t));
+  doc.elementFromPoint = () => hoveredEl;
+  doc.createRange = () => ({ selectNodeContents() {} });
+  doc.execCommand = (cmd, _ui, val) => {
+    if (cmd === "insertText" && doc.activeElement) {
+      doc.activeElement.textContent = String(val);
+      return true;
+    }
+    return false;
+  };
+
+  const listeners = new Map();
+  let messageHandler = null;
+  const ctx = vm.createContext({
+    window: {
+      innerWidth: 1920,
+      innerHeight: 1080,
+      scrollBy() {},
+      history: { back() {} },
+      getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+      getComputedStyle: (el) => ({
+        display: el.style.display || "block",
+        visibility: el.style.visibility || "visible",
+        opacity: el.style.opacity || "1",
+      }),
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      removeEventListener(ev) { listeners.delete(ev); },
+      HTMLInputElement: class {},
+      HTMLTextAreaElement: class {},
+      HTMLSelectElement: class {},
+    },
+    document: doc,
+    location: { href: "https://claude.ai/new" },
+    MouseEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+    KeyboardEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+    InputEvent: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+    Event: class { constructor(t, o) { this.type = t; Object.assign(this, o); } },
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout,
+    clearTimeout,
+    CSS: { escape: (s) => s },
+    browser: { runtime: { onMessage: { addListener(fn) { messageHandler = fn; } } } },
+  });
+  ctx.window.window = ctx.window;
+  vm.runInContext(contentCode, ctx);
+  const send = (msg) => Promise.resolve(messageHandler(msg));
+
+  /* Clicking inner <path> promotes to enclosing <button> & anchor_click hits real button */
+  hoveredEl = pathEl;
+  const p1 = send({ op: "pick_element", prompt: "Like", timeout_ms: 5000 });
+  listeners.get("click")({ clientX: 30, clientY: 30, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
+  const r1 = await p1;
+  assert.equal(r1.ok, true);
+  assert.equal(r1.anchor.role, "button", "SVG <path> must promote to enclosing <button>");
+  assert.equal(r1.anchor.aria_label, "Like this video");
+  const c1 = await send({ op: "anchor_click", anchor: r1.anchor });
+  assert.equal(c1.ok, true);
+  assert.equal(likeBtn.clicked, 1);
+
+  /* Clicking inner <p> inside ProseMirror promotes to contenteditable host & types via insertText */
+  hoveredEl = pmPara;
+  const p2 = send({ op: "pick_element", prompt: "Prompt", timeout_ms: 5000 });
+  listeners.get("click")({ clientX: 30, clientY: 30, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
+  const r2 = await p2;
+  assert.equal(r2.ok, true);
+  assert.equal(r2.anchor.role, "textbox");
+  assert.equal(r2.anchor.contenteditable, true, "ProseMirror <p> must promote to contenteditable host");
+  const t2 = await send({ op: "anchor_type", anchor: r2.anchor, text: "Hello Claude!", submit: false });
+  assert.equal(t2.ok, true);
+  assert.equal(pmHost.textContent, "Hello Claude!");
+
+  /* Hidden ghost button MUST be skipped so visible "Send" button is clicked */
+  const c3 = await send({ op: "anchor_click", anchor: { role: "button", text_hint: "Send", landmark: "main" } });
+  assert.equal(c3.ok, true);
+  assert.equal(ghostSend.clicked, 0, "hidden ghost button MUST NOT be clicked!");
+  assert.equal(realSend.clicked, 1, "visible Send button MUST be clicked!");
+
+  /* wait_calm matches document.title even when body text does not repeat the title */
+  const w4 = await send({ op: "wait_calm", needle: "Example Domain", quiet_ms: 10, timeout_ms: 500 });
+  assert.equal(w4.ok, true, "wait_calm must match document.title!");
+}
+
+console.log("PASS: MV3 Extension v3 E2E (Rotating CSS Anchors + Wild-Rose Picker + Silent BG Tab Lane + M58 W3C Hardening)");

@@ -277,6 +277,11 @@ RosieWorkflowStatus rosie_workflow_run(RosieWorkflow            *wf,
                                        RosieWorkflowVars        *vars_io,
                                        RosieWorkflowRunReport   *report_out);
 
+/* Portable schedule normalizer: translates human-friendly intervals ("every 30m", "every 2 hours",
+ * "daily 09:00", "weekdays 08:30", "hourly") OR native systemd OnCalendar specs ("*:0/15",
+ * "Mon 09:00") into a validated canonical calendar expression. Returns false on invalid specs. */
+bool rosie_workflow_normalize_schedule(const char *spec, char *calendar_out, size_t cap);
+
 /* Human-readable enum name helpers */
 const char *rosie_workflow_lane_name(RosieWorkflowLane lane);
 const char *rosie_workflow_gate_name(RosieWorkflowGateMode gate);

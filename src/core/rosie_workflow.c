@@ -220,6 +220,124 @@ void rosie_workflow_slugify(const char *name, char *slug_out, size_t cap) {
     if (o == 0u) rosie_strlcpy(slug_out, "workflow", cap);
 }
 
+static bool parse_hhmm(const char *s, int *hh_out, int *mm_out) {
+    if (!s) return false;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!isdigit((unsigned char)*s)) return false;
+    char *end = NULL;
+    long hh = strtol(s, &end, 10);
+    if (!end || *end != ':' || hh < 0 || hh > 23) return false;
+    const char *mp = end + 1;
+    if (!isdigit((unsigned char)*mp)) return false;
+    long mm = strtol(mp, &end, 10);
+    if (!end || mm < 0 || mm > 59) return false;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0') return false;
+    *hh_out = (int)hh;
+    *mm_out = (int)mm;
+    return true;
+}
+
+bool rosie_workflow_normalize_schedule(const char *spec, char *calendar_out, size_t cap) {
+    if (!spec || !calendar_out || cap == 0u) return false;
+    calendar_out[0] = '\0';
+
+    char buf[128];
+    rosie_strlcpy(buf, spec, sizeof(buf));
+    rosie_str_trim_inplace(buf);
+    if (!buf[0]) return false;
+
+    /* Reject control characters and shell metacharacters */
+    for (const char *p = buf; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20u || c == 0x7fu || strchr(";&|`$()<>\\\"'", (int)c) != NULL) {
+            return false;
+        }
+    }
+
+    char low[128];
+    size_t blen = strlen(buf);
+    for (size_t i = 0u; i < blen && i + 1u < sizeof(low); i++) {
+        low[i] = (char)tolower((unsigned char)buf[i]);
+    }
+    low[blen < sizeof(low) ? blen : sizeof(low) - 1u] = '\0';
+
+    /* 1) Standard canonical shorthands */
+    static const char *const k_shorthands[] = {
+        "minutely", "hourly", "daily", "monthly", "weekly", "yearly", "quarterly", "semiannually"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_shorthands); i++) {
+        if (strcmp(low, k_shorthands[i]) == 0) {
+            rosie_strlcpy(calendar_out, k_shorthands[i], cap);
+            return true;
+        }
+    }
+
+    /* 2) "every Nm" / "every N minutes" / "Nm" / "every Nh" / "every N hours" / "Nh" */
+    const char *p = low;
+    bool had_every = false;
+    if (strncmp(p, "every ", 6) == 0) {
+        had_every = true;
+        p += 6;
+        while (*p == ' ' || *p == '\t') p++;
+    }
+    if (isdigit((unsigned char)*p)) {
+        int hh = 0, mm = 0;
+        if (!had_every && parse_hhmm(p, &hh, &mm)) {
+            snprintf(calendar_out, cap, "*-*-* %02d:%02d:00", hh, mm);
+            return true;
+        }
+        char *end = NULL;
+        long n = strtol(p, &end, 10);
+        if (end && end > p) {
+            while (*end == ' ' || *end == '\t') end++;
+            if (strcmp(end, "m") == 0 || strcmp(end, "min") == 0 || strcmp(end, "mins") == 0 ||
+                strcmp(end, "minute") == 0 || strcmp(end, "minutes") == 0) {
+                if (n < 1 || n > 59) return false;
+                snprintf(calendar_out, cap, "*:0/%ld", n);
+                return true;
+            }
+            if (strcmp(end, "h") == 0 || strcmp(end, "hr") == 0 || strcmp(end, "hrs") == 0 ||
+                strcmp(end, "hour") == 0 || strcmp(end, "hours") == 0) {
+                if (n < 1 || n > 23) return false;
+                if (n == 1) rosie_strlcpy(calendar_out, "hourly", cap);
+                else        snprintf(calendar_out, cap, "0/%ld:00", n);
+                return true;
+            }
+        }
+    }
+
+    /* 3) "daily [at] HH:MM" / "every day [at] HH:MM" / "weekdays [at] HH:MM" */
+    int hh = 0, mm = 0;
+    if (strncmp(low, "daily ", 6) == 0 || strncmp(low, "every day ", 10) == 0) {
+        const char *t = (strncmp(low, "daily ", 6) == 0) ? (low + 6) : (low + 10);
+        while (*t == ' ' || *t == '\t') t++;
+        if (strncmp(t, "at ", 3) == 0) t += 3;
+        if (parse_hhmm(t, &hh, &mm)) {
+            snprintf(calendar_out, cap, "*-*-* %02d:%02d:00", hh, mm);
+            return true;
+        }
+        return false;
+    }
+    if (strncmp(low, "weekdays ", 9) == 0) {
+        const char *t = low + 9;
+        while (*t == ' ' || *t == '\t') t++;
+        if (strncmp(t, "at ", 3) == 0) t += 3;
+        if (parse_hhmm(t, &hh, &mm)) {
+            snprintf(calendar_out, cap, "Mon..Fri *-*-* %02d:%02d:00", hh, mm);
+            return true;
+        }
+        return false;
+    }
+
+    /* 4) Native systemd OnCalendar expression (must contain ':' or '*' or "..") */
+    if (strchr(buf, ':') != NULL || strchr(buf, '*') != NULL || strstr(buf, "..") != NULL) {
+        rosie_strlcpy(calendar_out, buf, cap);
+        return true;
+    }
+    return false;
+}
+
 /* ---------- Zero-Dependency Declarative YAML Parser & Round-Trip Serializer ---------- */
 
 static void unquote_yaml_val(const char *raw, char *out, size_t cap) {

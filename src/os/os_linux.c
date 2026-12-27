@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include "core/rosie_os_services.h"
+#include "core/rosie_workflow.h"
 
 #include <gio/gio.h>
 #include <pthread.h>
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define MAX_LINUX_TIMERS 32
@@ -175,36 +177,44 @@ static void linux_timer_cancel(RosieTimerId id) {
     pthread_mutex_unlock(&g_tm_mu);
 }
 
-/* Persistent/transient scheduling via `systemd --user` timers. */
-static bool linux_schedule_add(const char *job_id, const char *spec, const char *command) {
-    if (!job_id || !*job_id || !spec || !*spec || !command || !*command) return false;
-    char unit[128];
-    snprintf(unit, sizeof(unit), "rosie-job-%s", job_id);
-    const char *argv[] = {
-        "systemd-run", "--user", "--unit", unit, "--on-calendar", spec,
-        "/bin/sh", "-c", command, NULL
-    };
-    GError *err = NULL;
-    gboolean ok = g_spawn_async(NULL, (char **)argv, NULL,
-                                G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
-                                G_SPAWN_STDERR_TO_DEV_NULL,
-                                NULL, NULL, NULL, &err);
-    if (err) g_error_free(err);
-    return ok == TRUE;
-}
-
+/* Persistent/transient scheduling via `systemd --user` timers (synchronous exit verification). */
 static bool linux_schedule_remove(const char *job_id) {
     if (!job_id || !*job_id) return false;
     char unit[144];
     snprintf(unit, sizeof(unit), "rosie-job-%s.timer", job_id);
     const char *argv[] = { "systemctl", "--user", "stop", unit, NULL };
+    gint status = 0;
     GError *err = NULL;
-    gboolean ok = g_spawn_async(NULL, (char **)argv, NULL,
-                                G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
-                                G_SPAWN_STDERR_TO_DEV_NULL,
-                                NULL, NULL, NULL, &err);
+    gboolean ok = g_spawn_sync(NULL, (char **)argv, NULL,
+                               G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
+                               G_SPAWN_STDERR_TO_DEV_NULL,
+                               NULL, NULL, NULL, NULL, &status, &err);
     if (err) g_error_free(err);
-    return ok == TRUE;
+    return ok == TRUE && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool linux_schedule_add(const char *job_id, const char *spec, const char *command) {
+    if (!job_id || !*job_id || !spec || !*spec || !command || !*command) return false;
+    char norm[128];
+    if (!rosie_workflow_normalize_schedule(spec, norm, sizeof(norm))) return false;
+
+    /* Replace any existing timer for this job_id cleanly so re-scheduling is idempotent */
+    (void)linux_schedule_remove(job_id);
+
+    char unit[128];
+    snprintf(unit, sizeof(unit), "rosie-job-%s", job_id);
+    const char *argv[] = {
+        "systemd-run", "--user", "--unit", unit, "--on-calendar", norm,
+        "/bin/sh", "-c", command, NULL
+    };
+    gint status = 0;
+    GError *err = NULL;
+    gboolean ok = g_spawn_sync(NULL, (char **)argv, NULL,
+                               G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL |
+                               G_SPAWN_STDERR_TO_DEV_NULL,
+                               NULL, NULL, NULL, NULL, &status, &err);
+    if (err) g_error_free(err);
+    return ok == TRUE && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 /* Native D-Bus `org.freedesktop.Notifications` with clickable action buttons! */

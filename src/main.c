@@ -42,6 +42,8 @@ static void print_help(void) {
         "  history [pick|paste <N>|--json|clear]  Browse, fuzzy-pick & paste, or clear history\n"
         "  settings                Open the 144 Hz visual Quick-Settings HUD (arrow keys)\n"
         "  skill [list|show|toggle|rm|dir|save|refine]  Manage Semantic Markdown voice skills\n"
+        "  workflow [list|show|new|run|dry-run|resume|stop|pick-web|pick-native|schedule|status|rm]\n"
+        "                          Deterministic hybrid browser/desktop workflows & voice studio\n"
         "  wake [status|toggle|on|off|setup]      Manage opt-in local wake-word listener\n"
         "  pair [connect <uri>|rotate]            Show TLS 1.3 server pairing URI/QR or connect client\n"
         "  models [status|remove]                 Inspect or remove local cached GGUF models\n"
@@ -177,7 +179,58 @@ int main(int argc, char **argv) {
         return vox_cmd_skill(cfg_path, extra1, joined[0] ? joined : extra2);
     }
     if (strcmp(subcmd, "workflow") == 0) {
-        return vox_cmd_workflow(cfg_path, extra1, extra2, extra3);
+        /* Collect positional args after `rosie workflow <action>` so unquoted multi-word names,
+         * picker intents, and human schedules ("every 30m", "daily 09:00") work naturally! */
+        const char *pos_args[64];
+        int n_pos = 0;
+        for (int i = arg_start; i < argc && n_pos < 64; i++) {
+            if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--position") == 0 ||
+                strcmp(argv[i], "--palette") == 0) {
+                i++;
+                continue;
+            }
+            if (argv[i][0] == '-') continue;
+            pos_args[n_pos++] = argv[i];
+        }
+        const char *wf_act = (n_pos > 0) ? pos_args[0] : NULL;
+        char arg1_buf[512] = "";
+        char arg2_buf[256] = "";
+        if (wf_act && n_pos > 1) {
+            if (strcmp(wf_act, "schedule") == 0) {
+                snprintf(arg1_buf, sizeof(arg1_buf), "%s", pos_args[1]);
+                size_t p = 0;
+                for (int i = 2; i < n_pos; i++) {
+                    if (p > 0 && p + 1 < sizeof(arg2_buf)) arg2_buf[p++] = ' ';
+                    size_t l = strlen(pos_args[i]);
+                    if (p + l >= sizeof(arg2_buf)) l = sizeof(arg2_buf) - 1 - p;
+                    memcpy(arg2_buf + p, pos_args[i], l);
+                    p += l;
+                    arg2_buf[p] = '\0';
+                }
+            } else {
+                int end_idx = n_pos;
+                if (strcmp(wf_act, "new") == 0 && n_pos >= 3) {
+                    const char *last = pos_args[n_pos - 1];
+                    if (strcmp(last, "browser_background") == 0 || strcmp(last, "native_fg") == 0 ||
+                        strcmp(last, "native") == 0 || strcmp(last, "hybrid") == 0) {
+                        snprintf(arg2_buf, sizeof(arg2_buf), "%s", last);
+                        end_idx = n_pos - 1;
+                    }
+                }
+                size_t p = 0;
+                for (int i = 1; i < end_idx; i++) {
+                    if (p > 0 && p + 1 < sizeof(arg1_buf)) arg1_buf[p++] = ' ';
+                    size_t l = strlen(pos_args[i]);
+                    if (p + l >= sizeof(arg1_buf)) l = sizeof(arg1_buf) - 1 - p;
+                    memcpy(arg1_buf + p, pos_args[i], l);
+                    p += l;
+                    arg1_buf[p] = '\0';
+                }
+            }
+        }
+        return vox_cmd_workflow(cfg_path, wf_act,
+                                arg1_buf[0] ? arg1_buf : NULL,
+                                arg2_buf[0] ? arg2_buf : NULL);
     }
     if (strcmp(subcmd, "speak") == 0)      return vox_cmd_speak(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "vocab") == 0)       return vox_cmd_vocab(cfg_path, extra1, extra2);

@@ -1503,15 +1503,30 @@ int vox_cmd_workflow(const char *config_path, const char *action, const char *ar
             fprintf(stderr, "Usage: rosie workflow %s <name>\n", act);
             return 1;
         }
+        /* Validate workflow existence BEFORE dispatching so nonexistent slugs fail fast (rc=1)! */
+        char *wdir_chk = rosie_workflow_default_dir();
+        RosieWorkflowStore *st_chk = (RosieWorkflowStore *)calloc(1u, sizeof(RosieWorkflowStore));
+        char resolved_slug[64] = "";
+        if (wdir_chk && st_chk) {
+            (void)rosie_workflow_load_dir(st_chk, wdir_chk);
+            const RosieWorkflow *found = rosie_workflow_find(st_chk, arg1);
+            if (found) rosie_strlcpy(resolved_slug, found->slug, sizeof(resolved_slug));
+        }
+        free(st_chk);
+        free(wdir_chk);
+        if (!resolved_slug[0]) {
+            fprintf(stderr, "rosie workflow %s: workflow not found: %s\n", act, arg1);
+            return 1;
+        }
         VoxPaths p;
         vox_paths_init(&p);
         const char *verb = g_ascii_strcasecmp(act, "dry-run") == 0 ? "workflow-dry-run"
                          : (g_ascii_strcasecmp(act, "run-scheduled") == 0 ? "workflow-sched"
                          : (g_ascii_strcasecmp(act, "resume") == 0 ? "workflow-resume" : "workflow-run"));
-        g_autofree char *payload = g_strdup_printf("%s %s", verb, arg1);
+        g_autofree char *payload = g_strdup_printf("%s %s", verb, resolved_slug);
         bool ok = vox_write_atomic(p.agent_cmd, payload);
         vox_paths_clear(&p);
-        if (ok) printf("Dispatched %s for \"%s\". Run `rosie workflow status` to inspect.\n", verb, arg1);
+        if (ok) printf("Dispatched %s for \"%s\". Run `rosie workflow status` to inspect.\n", verb, resolved_slug);
         return ok ? 0 : 1;
     }
 
@@ -1662,18 +1677,28 @@ int vox_cmd_workflow(const char *config_path, const char *action, const char *ar
     } else if (g_ascii_strcasecmp(act, "schedule") == 0) {
         const RosieWorkflow *wf = rosie_workflow_find(store, arg1);
         if (!wf || !arg2 || !*arg2) {
-            fprintf(stderr, "Usage: rosie workflow schedule <name> <when-spec>\n");
+            fprintf(stderr, "Usage: rosie workflow schedule <name> <when-spec>\n"
+                            "Examples: \"every 30m\", \"every 2h\", \"daily 09:00\", \"weekdays 08:30\", \"*:0/15\"\n");
             rc = 1;
         } else {
-            const RosieOsServices *os = rosie_os_services();
-            char jid[96], cmd[256];
-            snprintf(jid, sizeof(jid), "wf-%s", wf->slug);
-            snprintf(cmd, sizeof(cmd), "rosie workflow run-scheduled %s", wf->slug);
-            if (os && os->schedule_add && os->schedule_add(jid, arg2, cmd)) {
-                printf("Scheduled workflow \"%s\" (%s) -> %s\n", wf->name, arg2, cmd);
-            } else {
-                fprintf(stderr, "rosie workflow schedule: failed to register OS timer.\n");
+            char norm[128] = "";
+            if (!rosie_workflow_normalize_schedule(arg2, norm, sizeof(norm))) {
+                fprintf(stderr, "rosie workflow schedule: invalid schedule \"%s\" "
+                                "(try \"every 30m\", \"every 2h\", \"daily 09:00\", \"weekdays 08:30\", or systemd OnCalendar).\n",
+                        arg2);
                 rc = 1;
+            } else {
+                const RosieOsServices *os = rosie_os_services();
+                char jid[96], cmd[256];
+                snprintf(jid, sizeof(jid), "wf-%s", wf->slug);
+                snprintf(cmd, sizeof(cmd), "rosie workflow run-scheduled %s", wf->slug);
+                if (os && os->schedule_add && os->schedule_add(jid, norm, cmd)) {
+                    printf("Scheduled workflow \"%s\" (%s -> %s) -> %s\n", wf->name, arg2, norm, cmd);
+                } else {
+                    fprintf(stderr, "rosie workflow schedule: failed to register OS timer for \"%s\" (normalized: \"%s\").\n",
+                            arg2, norm);
+                    rc = 1;
+                }
             }
         }
     } else if (g_ascii_strcasecmp(act, "reset-health") == 0) {

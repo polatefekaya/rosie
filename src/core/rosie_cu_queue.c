@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "core/rosie_cu_queue.h"
 #include "core/rosie_base.h"
+#include "core/rosie_intent.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -811,6 +812,28 @@ size_t rosie_cu_queue_build_steer_prompt(const RosieTaskQueue *q, const char *us
     return written;
 }
 
+static const RosieIntentActionSpec k_steer_intent_actions[] = {
+    { ROSIE_STEER_ADD_PHASE,   "add",     "add_phase|append",             "append a new phase to the task queue" },
+    { ROSIE_STEER_REPLAN_TAIL, "replan",  "replan_tail|change_plan",      "replan remaining phases from here" },
+    { ROSIE_STEER_SKIP_PHASE,  "skip",    "skip_phase",                   "skip the active phase" },
+    { ROSIE_STEER_RETRY_PHASE, "retry",   "retry_phase",                  "retry the active phase" },
+    { ROSIE_STEER_PAUSE,       "pause",   NULL,                           "pause execution" },
+    { ROSIE_STEER_RESUME,      "resume",  NULL,                           "resume execution" },
+    { ROSIE_STEER_APPROVE,     "approve", "next",                         "approve current checkpoint" },
+    { ROSIE_STEER_STOP,        "stop",    "cancel",                       "stop the active mission" },
+    { ROSIE_STEER_ADJUST,      "adjust",  "steer|hint",                   "apply an adjustment note to the current phase" },
+};
+
+static const RosieIntentSchema k_steer_intent_schema = {
+    .role_line    = "You classify mid-flight user steering instructions for Rosie's desktop agent.",
+    .action_key   = "intent",
+    .extra_fields = ",\"title\":\"\"",
+    .actions      = k_steer_intent_actions,
+    .n_actions    = ROSIE_ARRAY_LEN(k_steer_intent_actions),
+    .default_id   = ROSIE_STEER_ADJUST,
+    .include_say  = false,
+};
+
 bool rosie_cu_queue_parse_steer_intent(const char *raw_llm, const char *fallback_note,
                                        RosieSteerIntent *out) {
     if (!out) return false;
@@ -821,35 +844,10 @@ bool rosie_cu_queue_parse_steer_intent(const char *raw_llm, const char *fallback
     }
     if (!raw_llm || !*raw_llm) return false;
 
-    const char *brace = strchr(raw_llm, '{');
-    if (!brace) return false;
-
-    char intent[32] = "";
-    if (!q_get_str(brace, "intent", intent, sizeof(intent))) return false;
-    (void)q_get_str(brace, "title", out->title, sizeof(out->title));
-    char arg_s[256] = "";
-    if (q_get_str(brace, "arg", arg_s, sizeof(arg_s)) && arg_s[0]) {
-        rosie_strlcpy(out->arg, arg_s, sizeof(out->arg));
-    }
-
-    if (rosie_str_ieq(intent, "add") || rosie_str_ieq(intent, "add_phase") || rosie_str_ieq(intent, "append")) {
-        out->kind = ROSIE_STEER_ADD_PHASE;
-    } else if (rosie_str_ieq(intent, "replan") || rosie_str_ieq(intent, "replan_tail") || rosie_str_ieq(intent, "change_plan")) {
-        out->kind = ROSIE_STEER_REPLAN_TAIL;
-    } else if (rosie_str_ieq(intent, "skip") || rosie_str_ieq(intent, "skip_phase")) {
-        out->kind = ROSIE_STEER_SKIP_PHASE;
-    } else if (rosie_str_ieq(intent, "retry") || rosie_str_ieq(intent, "retry_phase")) {
-        out->kind = ROSIE_STEER_RETRY_PHASE;
-    } else if (rosie_str_ieq(intent, "pause")) {
-        out->kind = ROSIE_STEER_PAUSE;
-    } else if (rosie_str_ieq(intent, "resume")) {
-        out->kind = ROSIE_STEER_RESUME;
-    } else if (rosie_str_ieq(intent, "approve") || rosie_str_ieq(intent, "next")) {
-        out->kind = ROSIE_STEER_APPROVE;
-    } else if (rosie_str_ieq(intent, "stop") || rosie_str_ieq(intent, "cancel")) {
-        out->kind = ROSIE_STEER_STOP;
-    } else {
-        out->kind = ROSIE_STEER_ADJUST;
-    }
+    RosieIntentResult res;
+    if (!rosie_intent_parse_json(&k_steer_intent_schema, raw_llm, &res)) return false;
+    out->kind = (RosieSteerIntentKind)res.action_id;
+    if (res.title[0]) rosie_strlcpy(out->title, res.title, sizeof(out->title));
+    if (res.arg[0])   rosie_strlcpy(out->arg, res.arg, sizeof(out->arg));
     return true;
 }

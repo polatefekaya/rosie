@@ -4354,418 +4354,73 @@ static void chat_speak_live_prompt(RosieLinuxAgent *la, const char *msg) {
     if (tts_cb) tts_cb(msg, tts_ud);
 }
 
-static bool wf_pick_and_add_step(RosieLinuxAgent *la,
-                                 RosieWorkflowStepKind kind,
-                                 const char *target_hint,
-                                 const char *text_or_var,
-                                 bool submit,
-                                 bool prefer_native,
-                                 const char *announce_prefix,
-                                 bool tr,
-                                 char *say_out,
-                                 size_t say_cap) {
-    bool use_web = (!prefer_native && la->bridge && rosie_cu_bridge_connected(la->bridge));
-    char cue[320] = "";
-    if (use_web) {
-        if (tr) {
-            snprintf(cue, sizeof(cue), "%s%sTarayıcında hedef öğeye tıkla veya Escape'e bas.",
-                     announce_prefix ? announce_prefix : "", announce_prefix ? " " : "");
-        } else {
-            snprintf(cue, sizeof(cue), "%s%sClick the target element in your browser, or press Escape.",
-                     announce_prefix ? announce_prefix : "", announce_prefix ? " " : "");
-        }
-    } else {
-        if (tr) {
-            snprintf(cue, sizeof(cue), "%s%sEkranda hedef alanın etrafına kutu çiz veya Escape'e bas.",
-                     announce_prefix ? announce_prefix : "", announce_prefix ? " " : "");
-        } else {
-            snprintf(cue, sizeof(cue), "%s%sDrag a box around the target on screen, or press Escape.",
-                     announce_prefix ? announce_prefix : "", announce_prefix ? " " : "");
-        }
-    }
-    chat_speak_live_prompt(la, cue);
-
-    bool added = false;
-    char summary[256] = "";
-    if (use_web) {
-        RosieSemanticAnchor anchor;
-        char url[256] = "";
-        const char *prompt = (target_hint && *target_hint) ? target_hint : "Select target element";
-        if (rosie_cu_bridge_pick_element(la->bridge, prompt, &anchor, url, sizeof(url), 45000)) {
-            if (target_hint && *target_hint && !anchor.fallback_intent[0]) {
-                rosie_strlcpy(anchor.fallback_intent, target_hint, sizeof(anchor.fallback_intent));
-            }
-            pthread_mutex_lock(&la->wf_mu);
-            added = rosie_wf_builder_add_web_step(&la->wf_builder, kind, url, &anchor,
-                                                  text_or_var, submit, summary, sizeof(summary));
-            pthread_mutex_unlock(&la->wf_mu);
-        }
-    } else {
-        RosieVisualAnchor va;
-        if (wf_pick_native_anchor_sync(la, target_hint, &va)) {
-            pthread_mutex_lock(&la->wf_mu);
-            added = rosie_wf_builder_add_native_step(&la->wf_builder, kind, &va,
-                                                     text_or_var, submit, summary, sizeof(summary));
-            pthread_mutex_unlock(&la->wf_mu);
-        }
-    }
-
-    if (added) {
-        if (tr) {
-            snprintf(say_out, say_cap, "%s Başka adım eklemek için 'tıkla', 'yaz' ya da bitirmek için 'kaydet ve çalıştır' diyebilirsin.",
-                     summary);
-        } else {
-            snprintf(say_out, say_cap, "%s Say another step, or say 'save' or 'save and run'.", summary);
-        }
-    } else {
-        if (tr) {
-            rosie_strlcpy(say_out,
-                          "Seçim atlandı, iş akışı taslağı hala açık. 'Tıkla', 'yaz', 'bekle', 'kaydet' veya 'iptal' diyebilirsin.",
-                          say_cap);
-        } else {
-            rosie_strlcpy(say_out,
-                          "No problem, skipped picking for now. Say 'click', 'type', 'wait', 'save', or 'cancel'.",
-                          say_cap);
-        }
-    }
-    return true;
+/* Thin Linux adapter for portable pure-C17 `RosieWfStudioHost` (zero duplicated state logic!) */
+static void lx_studio_lock(void *ctx) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    pthread_mutex_lock(&la->wf_mu);
+}
+static void lx_studio_unlock(void *ctx) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    pthread_mutex_unlock(&la->wf_mu);
+}
+static bool lx_studio_bridge_connected(void *ctx) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge && rosie_cu_bridge_connected(la->bridge);
+}
+static void lx_studio_speak_cue(void *ctx, const char *cue_text) {
+    chat_speak_live_prompt((RosieLinuxAgent *)ctx, cue_text);
+}
+static bool lx_studio_llm_decide(void *ctx, const char *sys_prompt, const char *user_prompt,
+                                 char *raw_out, size_t raw_cap) {
+    return lx_decide_next(ctx, sys_prompt, user_prompt, raw_out, raw_cap);
+}
+static bool lx_studio_pick_web(void *ctx, const char *prompt, RosieSemanticAnchor *anchor_out,
+                               char *url_out, size_t url_cap) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    return la && la->bridge &&
+           rosie_cu_bridge_pick_element(la->bridge, prompt, anchor_out, url_out, url_cap, 45000);
+}
+static bool lx_studio_pick_native(void *ctx, const char *prompt, RosieVisualAnchor *visual_out) {
+    return wf_pick_native_anchor_sync((RosieLinuxAgent *)ctx, prompt, visual_out);
+}
+static bool lx_studio_run_workflow(void *ctx, const char *slug, bool dry_run) {
+    return rosie_linux_agent_run_workflow((RosieLinuxAgent *)ctx, slug, dry_run, false);
+}
+static bool lx_studio_resume_workflow(void *ctx, const char *slug) {
+    return rosie_linux_agent_resume_workflow((RosieLinuxAgent *)ctx, slug);
+}
+static uint32_t lx_studio_stop_workflow(void *ctx, const char *slug_or_null) {
+    return rosie_linux_agent_stop_workflow((RosieLinuxAgent *)ctx, slug_or_null);
 }
 
-static bool wf_exec_chat_cmd(RosieLinuxAgent *la, const RosieWfBuilderCmd *cmd,
-                             const char *lang, RosieChatReply *reply_out) {
-    if (!la || !cmd || !reply_out) return false;
-    bool tr = (lang && strncmp(lang, "tr", 2) == 0);
-
-    switch (cmd->action) {
-        case ROSIE_WFB_START: {
-            char wf_name[96] = "";
-            bool awaiting = false;
-            pthread_mutex_lock(&la->wf_mu);
-            rosie_wf_builder_start(&la->wf_builder, cmd->arg, NULL);
-            rosie_strlcpy(wf_name, la->wf_builder.draft.name, sizeof(wf_name));
-            awaiting = la->wf_builder.awaiting_name;
-            pthread_mutex_unlock(&la->wf_mu);
-
-            if (awaiting) {
-                rosie_strlcpy(reply_out->say,
-                              tr ? "İş akışı stüdyosu hazır! Bu iş akışına ne ad verelim?"
-                                 : "Workflow studio ready! What should we call this workflow?",
-                              sizeof(reply_out->say));
-                return true;
-            }
-            bool bridge_ok = (la->bridge && rosie_cu_bridge_connected(la->bridge));
-            if (bridge_ok || cmd->prefer_native) {
-                char pfx[160];
-                if (tr) snprintf(pfx, sizeof(pfx), "'%.80s' iş akışı başlatıldı.", wf_name);
-                else    snprintf(pfx, sizeof(pfx), "Recording workflow '%.80s'.", wf_name);
-                return wf_pick_and_add_step(la, ROSIE_WF_STEP_CLICK, wf_name, NULL, false,
-                                            cmd->prefer_native, pfx, tr,
-                                            reply_out->say, sizeof(reply_out->say));
-            }
-            if (tr) {
-                snprintf(reply_out->say, sizeof(reply_out->say),
-                         "'%.80s' iş akışı açıldı. Tarayıcı eklentisi bağlıyken 'tıkla', ya da masaüstü için 'ekrandan tıkla' de.",
-                         wf_name);
-            } else {
-                snprintf(reply_out->say, sizeof(reply_out->say),
-                         "Recording workflow '%.80s'. Open your browser with the Rosie extension and say 'click', or say 'click on screen' to crop a native button.",
-                         wf_name);
-            }
-            return true;
-        }
-        case ROSIE_WFB_PICK_CLICK:
-            return wf_pick_and_add_step(la, ROSIE_WF_STEP_CLICK, cmd->arg, NULL, false,
-                                        cmd->prefer_native, NULL, tr,
-                                        reply_out->say, sizeof(reply_out->say));
-        case ROSIE_WFB_PICK_TYPE:
-            return wf_pick_and_add_step(la, ROSIE_WF_STEP_TYPE, "text input field",
-                                        cmd->arg, cmd->submit, cmd->prefer_native, NULL, tr,
-                                        reply_out->say, sizeof(reply_out->say));
-        case ROSIE_WFB_PICK_EXTRACT:
-            return wf_pick_and_add_step(la, ROSIE_WF_STEP_EXTRACT, "element to read",
-                                        cmd->arg, false, cmd->prefer_native, NULL, tr,
-                                        reply_out->say, sizeof(reply_out->say));
-        case ROSIE_WFB_WAIT: {
-            uint32_t n = 0u;
-            pthread_mutex_lock(&la->wf_mu);
-            bool added = rosie_wf_builder_add_wait(&la->wf_builder, cmd->arg, cmd->wait_ms);
-            n = la->wf_builder.draft.n_steps;
-            pthread_mutex_unlock(&la->wf_mu);
-            if (added) {
-                snprintf(reply_out->say, sizeof(reply_out->say),
-                         tr ? "Bekleme adımı eklendi (%u adım). Devam edebilir veya 'kaydet' diyebilirsin."
-                            : "Added a wait step (%u steps total). Say another step or 'save'.", n);
-            } else {
-                rosie_strlcpy(reply_out->say, tr ? "Adım eklenemedi." : "Could not add wait step.", sizeof(reply_out->say));
-            }
-            return true;
-        }
-        case ROSIE_WFB_KEY: {
-            uint32_t n = 0u;
-            pthread_mutex_lock(&la->wf_mu);
-            bool added = rosie_wf_builder_add_key(&la->wf_builder, cmd->arg);
-            n = la->wf_builder.draft.n_steps;
-            pthread_mutex_unlock(&la->wf_mu);
-            if (added) {
-                snprintf(reply_out->say, sizeof(reply_out->say),
-                         tr ? "'%.32s' tuş adımı eklendi (%u adım)." : "Added key press '%.32s' (%u steps total).",
-                         cmd->arg, n);
-            } else {
-                rosie_strlcpy(reply_out->say, tr ? "Tuş adımı eklenemedi." : "Could not add key step.", sizeof(reply_out->say));
-            }
-            return true;
-        }
-        case ROSIE_WFB_SCROLL: {
-            uint32_t n = 0u;
-            pthread_mutex_lock(&la->wf_mu);
-            bool added = rosie_wf_builder_add_scroll(&la->wf_builder, cmd->scroll_dy);
-            n = la->wf_builder.draft.n_steps;
-            pthread_mutex_unlock(&la->wf_mu);
-            if (added) {
-                snprintf(reply_out->say, sizeof(reply_out->say),
-                         tr ? "Kaydırma adımı eklendi (%u adım)." : "Added scroll step (%u steps total).", n);
-            } else {
-                rosie_strlcpy(reply_out->say, tr ? "Kaydırma eklenemedi." : "Could not add scroll step.", sizeof(reply_out->say));
-            }
-            return true;
-        }
-        case ROSIE_WFB_UNDO: {
-            uint32_t n = 0u;
-            pthread_mutex_lock(&la->wf_mu);
-            bool undone = rosie_wf_builder_undo(&la->wf_builder);
-            n = la->wf_builder.draft.n_steps;
-            pthread_mutex_unlock(&la->wf_mu);
-            if (undone) {
-                snprintf(reply_out->say, sizeof(reply_out->say),
-                         tr ? "Son adım geri alındı, şimdi %u adım var." : "Removed the last step, now at %u steps.", n);
-            } else {
-                rosie_strlcpy(reply_out->say, tr ? "Geri alınacak adım yok." : "No steps to undo yet.", sizeof(reply_out->say));
-            }
-            return true;
-        }
-        case ROSIE_WFB_SAVE:
-        case ROSIE_WFB_SAVE_AND_RUN: {
-            char slug[64] = "", name[96] = "", saved_path[512] = "";
-            uint32_t n = 0u;
-            bool saved = false;
-            pthread_mutex_lock(&la->wf_mu);
-            n = la->wf_builder.draft.n_steps;
-            rosie_strlcpy(slug, la->wf_builder.draft.slug, sizeof(slug));
-            rosie_strlcpy(name, la->wf_builder.draft.name, sizeof(name));
-            if (n > 0u) {
-                saved = rosie_wf_builder_save(&la->wf_builder, saved_path, sizeof(saved_path));
-            }
-            pthread_mutex_unlock(&la->wf_mu);
-            if (n == 0u) {
-                rosie_strlcpy(reply_out->say,
-                              tr ? "Henüz hiç adım eklenmedi. Önce 'tıkla' deyip bir öğe seç, ya da 'iptal' de."
-                                 : "This workflow has no steps yet. Say 'click' to pick an element first, or 'cancel' to discard.",
-                              sizeof(reply_out->say));
-                return true;
-            }
-            if (!saved) {
-                rosie_strlcpy(reply_out->say,
-                              tr ? "İş akışı dosyası kaydedilemedi." : "I couldn't save the workflow file to disk.",
-                              sizeof(reply_out->say));
-                return true;
-            }
-            if (cmd->action == ROSIE_WFB_SAVE_AND_RUN) {
-                bool ran = rosie_linux_agent_run_workflow(la, slug, false, false);
-                snprintf(reply_out->say, sizeof(reply_out->say),
-                         tr ? "'%.64s' kaydedildi (%u adım)%s"
-                            : "Saved workflow '%.64s' (%u steps)%s",
-                         name, n,
-                         ran ? (tr ? " ve şimdi çalıştırıyorum." : " and running it now.")
-                             : (tr ? ", ama başlatılamadı." : ", though I couldn't start it right now."));
-            } else {
-                snprintf(reply_out->say, sizeof(reply_out->say),
-                         tr ? "'%.64s' iş akışını %u adımla kaydettim. İstediğin zaman 'çalıştır %.48s' diyebilirsin."
-                            : "Saved workflow '%.64s' with %u steps. Anytime you want, just say 'run %.48s'.",
-                         name, n, name);
-            }
-            return true;
-        }
-        case ROSIE_WFB_CANCEL:
-            pthread_mutex_lock(&la->wf_mu);
-            rosie_wf_builder_cancel(&la->wf_builder);
-            pthread_mutex_unlock(&la->wf_mu);
-            rosie_strlcpy(reply_out->say,
-                          tr ? "İş akışı taslağı iptal edildi." : "Discarded the workflow draft.",
-                          sizeof(reply_out->say));
-            return true;
-        case ROSIE_WFB_RUN:
-        case ROSIE_WFB_DRY_RUN:
-        case ROSIE_WFB_RESUME: {
-            char target[128] = "";
-            rosie_strlcpy(target, cmd->arg, sizeof(target));
-            if (!target[0]) {
-                RosieWorkflowStore *st = (RosieWorkflowStore *)calloc(1u, sizeof(RosieWorkflowStore));
-                char *dir = rosie_workflow_default_dir();
-                if (st && dir && rosie_workflow_load_dir(st, dir) && st->count == 1u) {
-                    rosie_strlcpy(target, st->items[0].slug, sizeof(target));
-                }
-                free(dir);
-                free(st);
-            }
-            if (!target[0]) {
-                rosie_strlcpy(reply_out->say,
-                              tr ? "Hangi iş akışını çalıştırmamı istersin? 'İş akışlarını listele' diyebilirsin."
-                                 : "Which workflow would you like to run? Say 'list my workflows' to hear them.",
-                              sizeof(reply_out->say));
-                return true;
-            }
-            bool started = (cmd->action == ROSIE_WFB_RESUME)
-                         ? rosie_linux_agent_resume_workflow(la, target)
-                         : rosie_linux_agent_run_workflow(la, target, cmd->action == ROSIE_WFB_DRY_RUN, false);
-            if (started) {
-                const char *verb = (cmd->action == ROSIE_WFB_RESUME) ? (tr ? "devam ettiriyorum" : "Resuming")
-                                 : (cmd->action == ROSIE_WFB_DRY_RUN) ? (tr ? "test ediyorum" : "Dry-running")
-                                 : (tr ? "çalıştırıyorum" : "Running");
-                if (tr) snprintf(reply_out->say, sizeof(reply_out->say), "'%.64s' iş akışını %s.", target, verb);
-                else    snprintf(reply_out->say, sizeof(reply_out->say), "%s workflow '%.64s' now.", verb, target);
-            } else {
-                if (tr) snprintf(reply_out->say, sizeof(reply_out->say), "'%.64s' adında kayıtlı bir iş akışı bulamadım.", target);
-                else    snprintf(reply_out->say, sizeof(reply_out->say), "I couldn't find or start workflow '%.64s'. Say 'list my workflows' to check.", target);
-            }
-            return true;
-        }
-        case ROSIE_WFB_STOP: {
-            uint32_t n = rosie_linux_agent_stop_workflow(la, cmd->arg[0] ? cmd->arg : NULL);
-            if (n > 0u) {
-                snprintf(reply_out->say, sizeof(reply_out->say),
-                         tr ? "%u aktif iş akışı durduruldu." : "Stopping %u running workflow%s.",
-                         n, n == 1u ? "" : "s");
-            } else {
-                rosie_strlcpy(reply_out->say,
-                              tr ? "Şu an çalışan bir iş akışı yok." : "No workflows are running right now.",
-                              sizeof(reply_out->say));
-            }
-            return true;
-        }
-        case ROSIE_WFB_LIST: {
-            RosieWorkflowStore *st = (RosieWorkflowStore *)calloc(1u, sizeof(RosieWorkflowStore));
-            char *dir = rosie_workflow_default_dir();
-            if (st && dir) (void)rosie_workflow_load_dir(st, dir);
-            free(dir);
-            if (!st || st->count == 0u) {
-                rosie_strlcpy(reply_out->say,
-                              tr ? "Henüz kayıtlı iş akışın yok. 'Yeni iş akışı oluştur' diyerek hemen kaydedebilirsin."
-                                 : "You don't have any saved workflows yet. Say 'create a workflow' followed by what it should do to record one.",
-                              sizeof(reply_out->say));
-            } else {
-                RosieStr list;
-                rosie_str_init(&list, 256u);
-                rosie_str_append_fmt(&list, tr ? "%u kayıtlı iş akışın var: " : "You have %u saved workflow%s: ",
-                                     st->count, tr ? "" : (st->count == 1u ? "" : "s"));
-                for (uint32_t i = 0u; i < st->count && i < 8u; i++) {
-                    if (i > 0u) rosie_str_append(&list, ", ");
-                    rosie_str_append(&list, st->items[i].name);
-                }
-                rosie_str_append(&list, ".");
-                rosie_strlcpy(reply_out->say, list.data ? list.data : "", sizeof(reply_out->say));
-                rosie_str_clear(&list);
-            }
-            free(st);
-            return true;
-        }
-        case ROSIE_WFB_NONE:
-            break;
-    }
-    return false;
-}
+static const RosieWfStudioHost k_lx_wf_studio_host = {
+    .lock              = lx_studio_lock,
+    .unlock            = lx_studio_unlock,
+    .bridge_connected  = lx_studio_bridge_connected,
+    .speak_cue         = lx_studio_speak_cue,
+    .llm_decide        = lx_studio_llm_decide,
+    .pick_web          = lx_studio_pick_web,
+    .pick_native       = lx_studio_pick_native,
+    .run_workflow      = lx_studio_run_workflow,
+    .resume_workflow   = lx_studio_resume_workflow,
+    .stop_workflow     = lx_studio_stop_workflow,
+    .workflows_dir_opt = NULL,
+};
 
 static bool wf_try_chat_preroute(RosieLinuxAgent *la, const char *user_utterance,
                                  const char *lang, RosieChatReply *reply_out) {
     if (!la || !user_utterance || !*user_utterance || !reply_out) return false;
-
-    bool b_active = false, b_awaiting = false;
-    pthread_mutex_lock(&la->wf_mu);
-    b_active   = la->wf_builder.active;
-    b_awaiting = la->wf_builder.awaiting_name;
-    pthread_mutex_unlock(&la->wf_mu);
-
-    /* 2-turn naming flow: Turn 1 "create a workflow" -> Turn 2 "like YouTube videos"! */
-    if (b_active && b_awaiting) {
-        RosieWfBuilderCmd ctrl;
-        if (rosie_wf_builder_parse_utterance(user_utterance, true, NULL, &ctrl) &&
-            (ctrl.action == ROSIE_WFB_CANCEL || ctrl.action == ROSIE_WFB_LIST ||
-             ctrl.action == ROSIE_WFB_STOP   || ctrl.action == ROSIE_WFB_SAVE)) {
-            return wf_exec_chat_cmd(la, &ctrl, lang, reply_out);
-        }
-        bool tr = (lang && strncmp(lang, "tr", 2) == 0);
-        char wf_name[96] = "";
-        pthread_mutex_lock(&la->wf_mu);
-        rosie_wf_builder_rename(&la->wf_builder, user_utterance, NULL);
-        rosie_strlcpy(wf_name, la->wf_builder.draft.name, sizeof(wf_name));
-        pthread_mutex_unlock(&la->wf_mu);
-
-        bool bridge_ok = (la->bridge && rosie_cu_bridge_connected(la->bridge));
-        if (bridge_ok) {
-            char pfx[160];
-            if (tr) snprintf(pfx, sizeof(pfx), "'%.80s' adı verildi.", wf_name);
-            else    snprintf(pfx, sizeof(pfx), "Named it '%.80s'.", wf_name);
-            return wf_pick_and_add_step(la, ROSIE_WF_STEP_CLICK, wf_name, NULL, false, false,
-                                        pfx, tr, reply_out->say, sizeof(reply_out->say));
-        }
-        if (tr) {
-            snprintf(reply_out->say, sizeof(reply_out->say),
-                     "'%.80s' adı verildi. Tarayıcıda öğe seçmek için 'tıkla', masaüstü için 'ekrandan tıkla' de.",
-                     wf_name);
-        } else {
-            snprintf(reply_out->say, sizeof(reply_out->say),
-                     "Named it '%.80s'. Say 'click' to pick an element, or 'click on screen' to crop a native app button.",
-                     wf_name);
-        }
-        return true;
-    }
-
-    RosieWorkflowStore *st = NULL;
-    if (!b_active) {
-        st = (RosieWorkflowStore *)calloc(1u, sizeof(RosieWorkflowStore));
-        char *dir = rosie_workflow_default_dir();
-        if (st && dir) (void)rosie_workflow_load_dir(st, dir);
-        free(dir);
-    }
-
-    RosieWfBuilderCmd cmd;
-    bool matched = rosie_wf_builder_parse_utterance(user_utterance, b_active, st, &cmd);
-    free(st);
-    if (!matched) return false;
-    return wf_exec_chat_cmd(la, &cmd, lang, reply_out);
+    return rosie_wf_studio_handle_utterance(&la->wf_builder, &k_lx_wf_studio_host, la,
+                                            user_utterance, lang,
+                                            reply_out->say, sizeof(reply_out->say));
 }
 
 static bool wf_handle_llm_op(RosieLinuxAgent *la, const char *workflow_op,
                              const char *lang, RosieChatReply *reply_out) {
     if (!la || !workflow_op || !*workflow_op || !reply_out) return false;
-    RosieWfBuilderCmd cmd;
-    memset(&cmd, 0, sizeof(cmd));
-
-    if (strncmp(workflow_op, "create:", 7) == 0) {
-        cmd.action = ROSIE_WFB_START;
-        rosie_strlcpy(cmd.arg, workflow_op + 7, sizeof(cmd.arg));
-    } else if (rosie_str_ieq(workflow_op, "create")) {
-        cmd.action = ROSIE_WFB_START;
-    } else if (strncmp(workflow_op, "run:", 4) == 0) {
-        cmd.action = ROSIE_WFB_RUN;
-        rosie_strlcpy(cmd.arg, workflow_op + 4, sizeof(cmd.arg));
-    } else if (strncmp(workflow_op, "dry_run:", 8) == 0) {
-        cmd.action = ROSIE_WFB_DRY_RUN;
-        rosie_strlcpy(cmd.arg, workflow_op + 8, sizeof(cmd.arg));
-    } else if (strncmp(workflow_op, "resume:", 7) == 0) {
-        cmd.action = ROSIE_WFB_RESUME;
-        rosie_strlcpy(cmd.arg, workflow_op + 7, sizeof(cmd.arg));
-    } else if (strncmp(workflow_op, "stop:", 5) == 0) {
-        cmd.action = ROSIE_WFB_STOP;
-        rosie_strlcpy(cmd.arg, workflow_op + 5, sizeof(cmd.arg));
-    } else if (rosie_str_ieq(workflow_op, "stop")) {
-        cmd.action = ROSIE_WFB_STOP;
-    } else if (rosie_str_ieq(workflow_op, "list")) {
-        cmd.action = ROSIE_WFB_LIST;
-    } else {
-        return false;
-    }
-    rosie_str_trim_inplace(cmd.arg);
-    return wf_exec_chat_cmd(la, &cmd, lang, reply_out);
+    return rosie_wf_studio_handle_llm_op(&la->wf_builder, &k_lx_wf_studio_host, la,
+                                         workflow_op, lang,
+                                         reply_out->say, sizeof(reply_out->say));
 }
 
 static bool spawn_wf_picker_job(RosieLinuxAgent *la, bool is_web,

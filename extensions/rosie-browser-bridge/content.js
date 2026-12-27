@@ -268,8 +268,28 @@
   function setNativeValue(el, text) {
     if (el.isContentEditable) {
       el.focus();
-      el.textContent = text;
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      const doc = el.ownerDocument || document;
+      /* Universal rich-editor path (ProseMirror, Lexical, DraftJS, Slate, Quill):
+       * selectAll + execCommand("insertText") triggers framework input handlers cleanly! */
+      let applied = false;
+      try {
+        if (typeof doc.execCommand === "function") {
+          const sel = (doc.defaultView || window).getSelection && (doc.defaultView || window).getSelection();
+          if (sel && typeof doc.createRange === "function") {
+            const range = doc.createRange();
+            range.selectNodeContents(el);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          applied = Boolean(doc.execCommand("insertText", false, text));
+        }
+      } catch (_) {
+        applied = false;
+      }
+      if (!applied) {
+        el.textContent = text;
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      }
       return;
     }
     const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
@@ -378,7 +398,10 @@
     const q = String(needle || "").trim().toLowerCase();
     if (!q) return waitDomSettle(limit, 220);
 
-    const hasMatch = () => readVisibleText().text.toLowerCase().includes(q);
+    const hasMatch = () => {
+      const titleL = String(document.title || "").toLowerCase();
+      return titleL.includes(q) || readVisibleText().text.toLowerCase().includes(q);
+    };
     if (hasMatch()) return Promise.resolve({ ok: true, matched: needle });
 
     return new Promise((resolve) => {
@@ -464,7 +487,53 @@
     return "";
   }
 
-  function buildSemanticAnchor(el) {
+  /* Universal W3C semantic target promotion (zero site-specific rules!):
+   * - Inside any contenteditable/textbox host (ProseMirror, Lexical, DraftJS, Slate):
+   *   walk up to the outermost editable root so clicking child <p>/<span> captures the real editor.
+   * - Inside any interactive control (<button>, <a href>, [role=button/tab/menuitem/link/...]):
+   *   promote child <svg>/<path>/<span>/<img> up to the semantic interactive control! */
+  function promoteSemanticTarget(el) {
+    if (!el || el.nodeType !== 1) return el;
+    const EDITABLE_HOST_SEL = "[contenteditable='true'], [contenteditable=''], [role='textbox'], [role='searchbox'], [role='combobox'], textarea, input";
+    const CONTROL_HOST_SEL = "button, a[href], summary, select, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='switch'], [role='radio'], [role='option']";
+    if (typeof el.closest === "function") {
+      const edHost = el.closest(EDITABLE_HOST_SEL);
+      if (edHost) {
+        let top = edHost;
+        while (top.parentElement && typeof top.parentElement.closest === "function") {
+          const outer = top.parentElement.closest(EDITABLE_HOST_SEL);
+          if (!outer || outer === top) break;
+          top = outer;
+        }
+        return top;
+      }
+      const ctrlHost = el.closest(CONTROL_HOST_SEL);
+      if (ctrlHost) return ctrlHost;
+    }
+    return el;
+  }
+
+  function isSemanticNodeVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    let cur = el;
+    for (let depth = 0; cur && cur.nodeType === 1 && depth < 8; depth++, cur = cur.parentElement) {
+      if (cur.getAttribute && cur.getAttribute("aria-hidden") === "true") return false;
+      try {
+        const st = win.getComputedStyle(cur);
+        if (st && (st.display === "none" || st.visibility === "hidden" ||
+                   st.visibility === "collapse" || parseFloat(st.opacity) < 0.05)) {
+          return false;
+        }
+      } catch (_) {}
+    }
+    return true;
+  }
+
+  function buildSemanticAnchor(rawEl) {
+    const el = promoteSemanticTarget(rawEl);
     if (!el || el.nodeType !== 1) return null;
     const ariaRole = (el.getAttribute("role") || "").trim().toLowerCase();
     const tag = (el.tagName || "").toLowerCase();
@@ -497,8 +566,7 @@
       if (out.length >= 1500) break;
       if (seen.has(el)) continue;
       seen.add(el);
-      const r = el.getBoundingClientRect();
-      if (r.width < 2 || r.height < 2) continue;
+      if (!isSemanticNodeVisible(el)) continue;
       out.push(el);
     }
     let hosts = [];
@@ -735,9 +803,9 @@
       }
 
       function onMove(ev) {
-        const el = document.elementFromPoint(ev.clientX, ev.clientY);
-        if (!el || el === host || host.contains(el)) return;
-        hovered = el;
+        const raw = document.elementFromPoint(ev.clientX, ev.clientY);
+        if (!raw || raw === host || host.contains(raw)) return;
+        hovered = promoteSemanticTarget(raw);
         if (!rafPending) {
           rafPending = true;
           requestAnimationFrame(updateBox);

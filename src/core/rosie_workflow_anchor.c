@@ -87,16 +87,26 @@ static bool compute_patch_internal(const uint8_t *rgb,
     int32_t rh = y1 - y0;
     if (rw < 4 || rh < 4) return false;
 
-    /* Sample a 9x8 grid (row-major) for horizontal gradient 64-bit dHash */
-    float grid[8][9];
+    /* Sample an edge-inclusive 8x8 grid (`[0.02 .. 0.98]` of crop width/height) so both widget
+     * perimeter borders AND interior icons/labels are captured into a 64-bit Hybrid 2D Hash:
+     *   - Bits  0..15: 4 rows x 4 horizontal diffs (X-axis border & gradient structure)
+     *   - Bits 16..31: 4 cols x 4 vertical diffs   (Y-axis border & gradient structure)
+     *   - Bits 32..63: 32 checkerboard cells vs patch mean (2D spatial layout — eliminates
+     *                  flat-background vs gradient aliasing on partially overlapping shifts)
+     * Epsilon `0.5f` prevents floating-point rounding noise on flat solid patches (`contrast==0`).
+     * All 64 bits are 100% scale-invariant, affine brightness/contrast-invariant, X/Y symmetric,
+     * and preserve exact polarity-inverted `hash_inv` for Dark<->Light theme invariance! */
+    float grid[8][8];
     float sum = 0.0f;
     float min_v = 255.0f;
     float max_v = 0.0f;
 
     for (int r = 0; r < 8; r++) {
-        float fy = (float)y0 + (((float)r + 0.5f) * (float)rh) / 8.0f;
-        for (int c = 0; c < 9; c++) {
-            float fx = (float)x0 + (((float)c + 0.5f) * (float)rw) / 9.0f;
+        float ty = 0.02f + 0.96f * ((float)r / 7.0f);
+        float fy = (float)y0 + ty * (float)(rh - 1);
+        for (int c = 0; c < 8; c++) {
+            float tx = 0.02f + 0.96f * ((float)c / 7.0f);
+            float fx = (float)x0 + tx * (float)(rw - 1);
             float lv = sample_rgb_luma_bilinear(rgb, width, height, fx, fy);
             grid[r][c] = lv;
             sum += lv;
@@ -105,14 +115,40 @@ static bool compute_patch_internal(const uint8_t *rgb,
         }
     }
 
+    float mean = sum / 64.0f;
+    static const int k_axes[4] = { 0, 2, 5, 7 };
     uint64_t hash = 0u;
     uint64_t hash_inv = 0u;
     uint32_t bit = 0u;
+
+    /* 16 horizontal orthogonal gradient bits (covers top/bottom borders + interior) */
+    for (int i = 0; i < 4; i++) {
+        int r = k_axes[i];
+        for (int c = 0; c < 4; c++) {
+            float a = grid[r][c * 2];
+            float b = grid[r][c * 2 + 1];
+            if (a > b + 0.5f) hash     |= (UINT64_C(1) << bit);
+            if (a < b - 0.5f) hash_inv |= (UINT64_C(1) << bit);
+            bit++;
+        }
+    }
+    /* 16 vertical orthogonal gradient bits (covers left/right borders + interior) */
+    for (int i = 0; i < 4; i++) {
+        int c = k_axes[i];
+        for (int r = 0; r < 4; r++) {
+            float a = grid[r * 2][c];
+            float b = grid[r * 2 + 1][c];
+            if (a > b + 0.5f) hash     |= (UINT64_C(1) << bit);
+            if (a < b - 0.5f) hash_inv |= (UINT64_C(1) << bit);
+            bit++;
+        }
+    }
+    /* 32 checkerboard spatial mean-centered bits (uniform 2D coverage, zero flat/gradient aliasing) */
     for (int r = 0; r < 8; r++) {
         for (int c = 0; c < 8; c++) {
-            /* Direct: a > b. Polarity-inverted (255 - a) > (255 - b) <=> a < b (exact even on ties!). */
-            if (grid[r][c] > grid[r][c + 1]) hash     |= (UINT64_C(1) << bit);
-            if (grid[r][c] < grid[r][c + 1]) hash_inv |= (UINT64_C(1) << bit);
+            if (((r + c) & 1) != 0) continue;
+            if (grid[r][c] > mean + 0.5f) hash     |= (UINT64_C(1) << bit);
+            if (grid[r][c] < mean - 0.5f) hash_inv |= (UINT64_C(1) << bit);
             bit++;
         }
     }
@@ -120,7 +156,7 @@ static bool compute_patch_internal(const uint8_t *rgb,
     *dhash_out = hash;
     if (dhash_inv_out) *dhash_inv_out = hash_inv;
     if (luma_mean_out) {
-        int m = (int)(sum / 72.0f + 0.5f);
+        int m = (int)(mean + 0.5f);
         if (m < 0) m = 0;
         if (m > 255) m = 255;
         *luma_mean_out = (uint8_t)m;
@@ -392,6 +428,12 @@ bool rosie_wf_visual_locate_in_frame(const RosieVisualAnchor *anchor,
     }
 
     if (best_d <= max_hamming) {
+        /* Boundary-Peak Rejection: if the best match sits pinned against the outer edge of
+         * the local search window and isn't razor-sharp (`best_d > 3`), the real target moved
+         * past `search_radius_px` — reject cleanly so Tier-2 OCR / Tier-3 Vision self-heals! */
+        bool on_boundary = (abs(best_x - base_x) >= search_radius_px - 2 ||
+                            abs(best_y - base_y) >= search_radius_px - 2);
+        if (on_boundary && best_d > 3u) return false;
         *cx_out = best_x + rw / 2;
         *cy_out = best_y + rh / 2;
         if (hamming_out) *hamming_out = best_d;

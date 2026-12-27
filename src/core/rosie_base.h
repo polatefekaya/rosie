@@ -136,6 +136,7 @@ char   *rosie_user_runtime_dir(void); /* $XDG_RUNTIME_DIR | %TEMP% | $TMPDIR */
 
 /* ---------- Lightweight JSON Helpers (zero external JSON library) ---------- */
 bool        rosie_json_append_escaped(RosieStr *s, const char *raw);
+const char *rosie_json_find_llm_object(const char *raw);
 const char *rosie_json_find_key_shallow(const char *obj, const char *key);
 bool        rosie_json_parse_string_buf(const char *val_ptr, char *out, size_t out_cap);
 bool        rosie_json_get_str(const char *obj, const char *key, char *out, size_t out_cap);

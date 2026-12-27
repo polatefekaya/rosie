@@ -838,6 +838,26 @@ static const char *json_skip_ws(const char *p) {
     return p;
 }
 
+const char *rosie_json_find_llm_object(const char *raw) {
+    if (!raw || !*raw) return NULL;
+    const char *scan = raw;
+    /* Advance past any closing reasoning tag (`</think>`, `</thought>`, `<|/thought|>`) */
+    static const char *const k_close_tags[] = { "</think>", "</thought>", "<|/thought|>" };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_close_tags); i++) {
+        const char *hit = NULL;
+        const char *p = scan;
+        while ((p = strstr(p, k_close_tags[i])) != NULL) {
+            hit = p + strlen(k_close_tags[i]);
+            p = hit;
+        }
+        if (hit && hit > scan) scan = hit;
+    }
+    /* Prefer JSON object after reasoning/fences; fall back to first object in raw if needed */
+    const char *obj = strchr(scan, '{');
+    if (!obj && scan != raw) obj = strchr(raw, '{');
+    return obj;
+}
+
 static void buf_append_utf8(char *out, size_t cap, size_t *pos, uint32_t cp) {
     if (!out || !pos || cap == 0u) return;
     if (cp < 0x80u) {

@@ -109,12 +109,7 @@ bool rosie_wf_recover_parse_plan(const char *raw_response, RosieWfRecoveryPlan *
     if (!raw_response || !*raw_response || !plan_out) return false;
     memset(plan_out, 0, sizeof(*plan_out));
 
-    /* Skip any leading `<think>...</think>` reasoning block */
-    const char *scan = raw_response;
-    const char *end_think = strstr(scan, "</think>");
-    if (end_think) scan = end_think + 8;
-
-    const char *obj = strchr(scan, '{');
+    const char *obj = rosie_json_find_llm_object(raw_response);
     if (!obj) return false;
 
     /* Scope nested `"anchor": { ... }` cleanly while staying backwards-compatible with flat JSON */
