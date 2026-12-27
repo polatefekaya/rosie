@@ -1,49 +1,25 @@
-/* Wayland active-window screen capture backend (grim + Hyprland/Sway geometry + GdkPixbuf downscale).
+/* Cross-Display-Server Linux active-window screen capture backend (Wayland + X11 + KDE/GNOME).
  *
  * Used strictly on-demand when opt-in `[llm] screen_context = true` is enabled so Gemma 4 E4B's
  * already-loaded vision encoder sees exact variable names, filenames, and contacts with 0 extra VRAM.
  */
+#include "compositor/compositor.h"
 #include "core/rosie_screen.h"
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib.h>
 #include <glib/gstdio.h>
-#include <json-glib/json-glib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static bool query_hyprland_active_geom(char *geom_out, size_t cap) {
-    if (!g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return false;
-    g_autofree char *hyprctl = g_find_program_in_path("hyprctl");
-    if (!hyprctl) return false;
-
-    char *argv[] = { hyprctl, "activewindow", "-j", NULL };
-    g_autofree char *out = NULL;
+static bool spawn_capture_tool(char **argv) {
     int status = 0;
-    if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &out, NULL, &status, NULL) ||
-        status != 0 || !out || !*out) {
-        return false;
-    }
-
-    g_autoptr(JsonParser) parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, out, -1, NULL)) return false;
-    JsonNode *root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return false;
-    JsonObject *obj = json_node_get_object(root);
-    if (!json_object_has_member(obj, "at") || !json_object_has_member(obj, "size")) return false;
-
-    JsonArray *at = json_object_get_array_member(obj, "at");
-    JsonArray *sz = json_object_get_array_member(obj, "size");
-    if (!at || !sz || json_array_get_length(at) < 2 || json_array_get_length(sz) < 2) return false;
-
-    int x = (int)json_array_get_int_element(at, 0);
-    int y = (int)json_array_get_int_element(at, 1);
-    int w = (int)json_array_get_int_element(sz, 0);
-    int h = (int)json_array_get_int_element(sz, 1);
-    if (w < 32 || h < 32) return false;
-    snprintf(geom_out, cap, "%d,%d %dx%d", x, y, w, h);
-    return true;
+    return g_spawn_sync(
+        NULL, argv, NULL,
+        G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+        NULL, NULL, NULL, NULL, &status, NULL
+    ) && (status == 0);
 }
 
 static bool wayland_capture_active_window(int max_dim, RosieScreenImage *out) {
@@ -51,21 +27,39 @@ static bool wayland_capture_active_window(int max_dim, RosieScreenImage *out) {
     memset(out, 0, sizeof(*out));
     if (max_dim < 64) max_dim = 448;
 
-    g_autofree char *grim = g_find_program_in_path("grim");
-    if (!grim) return false;
-
-    char geom[64] = "";
-    bool has_geom = query_hyprland_active_geom(geom, sizeof(geom));
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    bool has_geom = (wctx.has_rect && wctx.w >= 32 && wctx.h >= 32);
+    char wl_geom[64] = "";
+    char x11_geom[64] = "";
+    if (has_geom) {
+        snprintf(wl_geom, sizeof(wl_geom), "%d,%d %dx%d", wctx.x, wctx.y, wctx.w, wctx.h);
+        snprintf(x11_geom, sizeof(x11_geom), "%dx%d+%d+%d", wctx.w, wctx.h, wctx.x, wctx.y);
+    }
+    vox_compositor_clear(&wctx);
 
     g_autofree char *tmp_png = g_build_filename(g_get_user_runtime_dir(), "rosie-screen-ctx.png", NULL);
-    char *argv_geom[] = { grim, "-t", "png", "-l", "0", "-g", geom, tmp_png, NULL };
-    char *argv_full[] = { grim, "-t", "png", "-l", "0", tmp_png, NULL };
-    int status = 0;
-    bool ok = g_spawn_sync(
-        NULL, has_geom ? argv_geom : argv_full, NULL,
-        G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-        NULL, NULL, NULL, NULL, &status, NULL
-    ) && (status == 0);
+    bool ok = false;
+
+    if (vox_compositor_is_x11()) {
+        char *maim_g[]   = { "maim", "-g", x11_geom, tmp_png, NULL };
+        char *maim_f[]   = { "maim", tmp_png, NULL };
+        char *scrot_f[]  = { "scrot", "-o", tmp_png, NULL };
+        char *import_f[] = { "import", "-window", "root", tmp_png, NULL };
+        ok = (has_geom && spawn_capture_tool(maim_g)) ||
+             spawn_capture_tool(maim_f) ||
+             spawn_capture_tool(scrot_f) ||
+             spawn_capture_tool(import_f);
+    } else {
+        char *grim_g[]  = { "grim", "-t", "png", "-l", "0", "-g", wl_geom, tmp_png, NULL };
+        char *grim_f[]  = { "grim", "-t", "png", "-l", "0", tmp_png, NULL };
+        char *spec_f[]  = { "spectacle", "-b", "-n", "-o", tmp_png, NULL };
+        char *gnome_f[] = { "gnome-screenshot", "-f", tmp_png, NULL };
+        ok = (has_geom && spawn_capture_tool(grim_g)) ||
+             spawn_capture_tool(grim_f) ||
+             spawn_capture_tool(spec_f) ||
+             spawn_capture_tool(gnome_f);
+    }
 
     if (!ok) {
         g_unlink(tmp_png);

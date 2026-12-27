@@ -5,6 +5,7 @@
  * optical DoF blur, 4-stop mist, 4-stop clipped bottom aura, 20px slide, and 144 Hz GPU glow.
  */
 #include "ui_pill.h"
+#include "ui_overlay.h"
 
 #include "core/rosie_base.h"
 #include "core/rosie_glow.h"
@@ -104,10 +105,10 @@ void vox_dock_apply_position(
     int em = cfg->edge_margin_px;
     int sm = cfg->side_margin_px;
 
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,    FALSE);
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, FALSE);
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   FALSE);
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  FALSE);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,    false);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, false);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   false);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  false);
 
     gtk_widget_set_margin_top(wrapper, 0);
     gtk_widget_set_margin_bottom(wrapper, 0);
@@ -119,9 +120,9 @@ void vox_dock_apply_position(
     gtk_window_set_default_size(win, VOX_DOCK_SURF_W, VOX_DOCK_SURF_H);
 
     if (pos == VOX_POS_BOTTOM_CENTER || pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_BOTTOM_RIGHT) {
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-        if (pos == VOX_POS_BOTTOM_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
-        if (pos == VOX_POS_BOTTOM_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, true);
+        if (pos == VOX_POS_BOTTOM_LEFT)  rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  true);
+        if (pos == VOX_POS_BOTTOM_RIGHT) rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, true);
         gtk_widget_set_valign(wrapper, GTK_ALIGN_END);
         gtk_widget_set_margin_bottom(wrapper, em);
         if (pos == VOX_POS_BOTTOM_LEFT) {
@@ -134,9 +135,9 @@ void vox_dock_apply_position(
             gtk_widget_set_halign(wrapper, GTK_ALIGN_CENTER);
         }
     } else if (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT) {
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
-        if (pos == VOX_POS_TOP_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
-        if (pos == VOX_POS_TOP_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP, true);
+        if (pos == VOX_POS_TOP_LEFT)  rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  true);
+        if (pos == VOX_POS_TOP_RIGHT) rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, true);
         gtk_widget_set_valign(wrapper, GTK_ALIGN_START);
         gtk_widget_set_margin_top(wrapper, em);
         if (pos == VOX_POS_TOP_LEFT) {

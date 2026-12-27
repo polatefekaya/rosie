@@ -14,6 +14,7 @@
  *      pulses cleanly at the exact desktop coordinate whenever Rosie clicks (0.00% idle CPU).
  */
 #include "agent_hud.h"
+#include "ui_overlay.h"
 
 #include "core/rosie_base.h"
 #include "core/rosie_chat.h"
@@ -355,8 +356,8 @@ static void hud_trigger_click_ripple(VoxAgentHud *h, int32_t x, int32_t y) {
     int my = y - (RIPPLE_SIZE_PX / 2);
     if (mx < 0) mx = 0;
     if (my < 0) my = 0;
-    gtk_layer_set_margin(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_LEFT, mx);
-    gtk_layer_set_margin(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_TOP,  my);
+    rosie_overlay_set_margin(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_LEFT, mx);
+    rosie_overlay_set_margin(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_TOP,  my);
 
     h->ripple_start_us = g_get_monotonic_time();
     h->ripple_t = 0.0;
@@ -499,8 +500,8 @@ static void hud_trigger_guide_overlay(VoxAgentHud *h, RosieCuRect target, const 
     gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->guide_area), win_w);
     gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(h->guide_area), win_h);
     gtk_window_set_default_size(GTK_WINDOW(h->guide_win), win_w, win_h);
-    gtk_layer_set_margin(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_LEFT, mx);
-    gtk_layer_set_margin(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_TOP,  my);
+    rosie_overlay_set_margin(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_LEFT, mx);
+    rosie_overlay_set_margin(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_TOP,  my);
 
     gtk_widget_set_visible(h->guide_win, TRUE);
     gtk_window_present(GTK_WINDOW(h->guide_win));
@@ -557,11 +558,7 @@ static void hud_sync_input_mode(VoxAgentHud *h) {
     bool interactive = mode_is_interactive(h->ui_mode);
     if (interactive != h->want_kbd) {
         h->want_kbd = interactive;
-        gtk_layer_set_keyboard_mode(
-            GTK_WINDOW(h->win),
-            interactive ? GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE
-                        : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE
-        );
+        rosie_overlay_set_keyboard_exclusive(GTK_WINDOW(h->win), interactive);
         if (interactive && h->visible) {
             gtk_window_present(GTK_WINDOW(h->win));
         }
@@ -1157,10 +1154,7 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
     gtk_window_set_resizable(GTK_WINDOW(h->win), FALSE);
     gtk_widget_add_css_class(h->win, "agent-win");
 
-    gtk_layer_init_for_window(GTK_WINDOW(h->win));
-    gtk_layer_set_layer(GTK_WINDOW(h->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-    gtk_layer_set_namespace(GTK_WINDOW(h->win), "rosie-hud");
-    gtk_layer_set_keyboard_mode(GTK_WINDOW(h->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+    rosie_overlay_init(GTK_WINDOW(h->win), "rosie-hud", false);
 
     h->overlay = gtk_overlay_new();
     AgentGlowCanvas *canvas = g_object_new(agent_glow_canvas_get_type(), NULL);
@@ -1216,13 +1210,9 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
     gtk_widget_add_css_class(h->ripple_win, "agent-win");
     gtk_window_set_default_size(GTK_WINDOW(h->ripple_win), RIPPLE_SIZE_PX, RIPPLE_SIZE_PX);
 
-    gtk_layer_init_for_window(GTK_WINDOW(h->ripple_win));
-    gtk_layer_set_layer(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-    gtk_layer_set_namespace(GTK_WINDOW(h->ripple_win), "rosie-ripple");
-    gtk_layer_set_keyboard_mode(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-    gtk_layer_set_exclusive_zone(GTK_WINDOW(h->ripple_win), -1);
-    gtk_layer_set_anchor(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_TOP,  TRUE);
-    gtk_layer_set_anchor(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+    rosie_overlay_init(GTK_WINDOW(h->ripple_win), "rosie-ripple", false);
+    rosie_overlay_set_anchor(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_TOP,  true);
+    rosie_overlay_set_anchor(GTK_WINDOW(h->ripple_win), GTK_LAYER_SHELL_EDGE_LEFT, true);
 
     h->ripple_area = gtk_drawing_area_new();
     gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(h->ripple_area), RIPPLE_SIZE_PX);
@@ -1237,13 +1227,9 @@ VoxAgentHud *vox_agent_hud_new(GtkApplication  *app,
     gtk_window_set_decorated(GTK_WINDOW(h->guide_win), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(h->guide_win), FALSE);
     gtk_widget_add_css_class(h->guide_win, "agent-win");
-    gtk_layer_init_for_window(GTK_WINDOW(h->guide_win));
-    gtk_layer_set_layer(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-    gtk_layer_set_namespace(GTK_WINDOW(h->guide_win), "rosie-guide");
-    gtk_layer_set_keyboard_mode(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-    gtk_layer_set_exclusive_zone(GTK_WINDOW(h->guide_win), -1);
-    gtk_layer_set_anchor(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_TOP,  TRUE);
-    gtk_layer_set_anchor(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+    rosie_overlay_init(GTK_WINDOW(h->guide_win), "rosie-guide", false);
+    rosie_overlay_set_anchor(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_TOP,  true);
+    rosie_overlay_set_anchor(GTK_WINDOW(h->guide_win), GTK_LAYER_SHELL_EDGE_LEFT, true);
     h->guide_area = gtk_drawing_area_new();
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->guide_area), on_draw_guide, h, NULL);
     gtk_window_set_child(GTK_WINDOW(h->guide_win), h->guide_area);

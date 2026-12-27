@@ -6,6 +6,7 @@
  *  - Detaches the 60 FPS frame timer completely whenever the HUD is hidden (0.0% idle CPU).
  */
 #include "hud.h"
+#include "ui_overlay.h"
 
 #include "asr/asr.h"
 #include "caption.h"
@@ -796,14 +797,14 @@ static void hud_apply_position(HudApp *h) {
     int em = h->cfg.edge_margin_px;
     int sm = h->cfg.side_margin_px;
 
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,    FALSE);
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, FALSE);
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   FALSE);
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  FALSE);
-    gtk_layer_set_margin(win, GTK_LAYER_SHELL_EDGE_TOP,    0);
-    gtk_layer_set_margin(win, GTK_LAYER_SHELL_EDGE_BOTTOM, 0);
-    gtk_layer_set_margin(win, GTK_LAYER_SHELL_EDGE_LEFT,   0);
-    gtk_layer_set_margin(win, GTK_LAYER_SHELL_EDGE_RIGHT,  0);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,    false);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, false);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   false);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  false);
+    rosie_overlay_set_margin(win, GTK_LAYER_SHELL_EDGE_TOP,    0);
+    rosie_overlay_set_margin(win, GTK_LAYER_SHELL_EDGE_BOTTOM, 0);
+    rosie_overlay_set_margin(win, GTK_LAYER_SHELL_EDGE_LEFT,   0);
+    rosie_overlay_set_margin(win, GTK_LAYER_SHELL_EDGE_RIGHT,  0);
 
     gtk_widget_set_margin_top(h->wrapper, 0);
     gtk_widget_set_margin_bottom(h->wrapper, 0);
@@ -811,9 +812,9 @@ static void hud_apply_position(HudApp *h) {
     gtk_widget_set_margin_end(h->wrapper, 0);
 
     if (pos == VOX_POS_BOTTOM_CENTER || pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_BOTTOM_RIGHT) {
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-        if (pos == VOX_POS_BOTTOM_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
-        if (pos == VOX_POS_BOTTOM_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, true);
+        if (pos == VOX_POS_BOTTOM_LEFT)  rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  true);
+        if (pos == VOX_POS_BOTTOM_RIGHT) rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, true);
         gtk_widget_set_size_request(h->overlay, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_widget_set_size_request(h->glow_area, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_window_set_default_size(win, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
@@ -830,9 +831,9 @@ static void hud_apply_position(HudApp *h) {
         }
 
     } else if (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT) {
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
-        if (pos == VOX_POS_TOP_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
-        if (pos == VOX_POS_TOP_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP, true);
+        if (pos == VOX_POS_TOP_LEFT)  rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  true);
+        if (pos == VOX_POS_TOP_RIGHT) rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, true);
         gtk_widget_set_size_request(h->overlay, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_widget_set_size_request(h->glow_area, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
         gtk_window_set_default_size(win, HORIZ_SURF_WIDTH, HORIZ_SURF_HEIGHT);
@@ -2405,11 +2406,7 @@ static void on_activate(GtkApplication *app, gpointer userdata) {
     g_signal_connect(h->win, "map",     G_CALLBACK(hud_apply_click_through), NULL);
     g_signal_connect(h->win, "realize", G_CALLBACK(hud_apply_click_through), NULL);
 
-    gtk_layer_init_for_window(GTK_WINDOW(h->win));
-    gtk_layer_set_namespace(GTK_WINDOW(h->win), "rosie-hud");
-    gtk_layer_set_layer(GTK_WINDOW(h->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-    gtk_layer_set_keyboard_mode(GTK_WINDOW(h->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-    gtk_layer_set_exclusive_zone(GTK_WINDOW(h->win), -1);
+    rosie_overlay_init(GTK_WINDOW(h->win), "rosie-hud", false);
 
     h->overlay = gtk_overlay_new();
 

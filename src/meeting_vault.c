@@ -8,6 +8,7 @@
  *   - Floating open-space Depth-of-Field meeting wheel + floating open-space reader above the pill
  */
 #include "meeting_vault.h"
+#include "ui_overlay.h"
 
 #include "core/rosie_base.h"
 #include "core/rosie_dock.h"
@@ -857,11 +858,7 @@ static void on_activate(GtkApplication *app, gpointer ud) {
     gtk_window_set_decorated(GTK_WINDOW(v->win), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(v->win), FALSE);
 
-    gtk_layer_init_for_window(GTK_WINDOW(v->win));
-    gtk_layer_set_layer(GTK_WINDOW(v->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-    gtk_layer_set_namespace(GTK_WINDOW(v->win), "rosie-hud");
-    gtk_layer_set_keyboard_mode(GTK_WINDOW(v->win), GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
-    gtk_layer_set_exclusive_zone(GTK_WINDOW(v->win), -1);
+    rosie_overlay_init(GTK_WINDOW(v->win), "rosie-hud", true);
 
     v->overlay = gtk_overlay_new();
     v->bg_area = vault_glow_canvas_new(v);

@@ -55,6 +55,7 @@
 #include "core/rosie_workflow_anchor.h"
 #include "core/rosie_workflow_recover.h"
 #include "core/rosie_workflow_state.h"
+#include "core/rosie_platform_parse.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_synth.h"
 #include "core/rosie_tls.h"
@@ -10667,6 +10668,81 @@ static bool test_core_m55_unified_json_core_and_nested_isolation(void) {
     return true;
 }
 
+static bool test_core_m56_cross_platform_keys_and_x11_ewmh_parsers(void) {
+    /* 1) Portable key combo normalization -> X11 xdotool + Win32 VK codes */
+    RosiePlatformKeyCombo kc;
+    char xfmt[64] = "";
+    ASSERT_TRUE(rosie_platform_parse_key_combo("Ctrl+Shift+V", &kc));
+    ASSERT_TRUE(kc.ctrl && kc.shift && !kc.alt && !kc.super_key);
+    ASSERT_STR_EQ(kc.key, "v");
+    ASSERT_TRUE(rosie_platform_format_xdotool_combo(&kc, xfmt, sizeof(xfmt)));
+    ASSERT_STR_EQ(xfmt, "ctrl+shift+v");
+    ASSERT_EQ_INT((int)rosie_platform_key_to_vk(kc.key), (int)'V');
+
+    ASSERT_TRUE(rosie_platform_parse_key_combo("Win+1", &kc));
+    ASSERT_TRUE(kc.super_key && !kc.ctrl);
+    ASSERT_STR_EQ(kc.key, "1");
+    ASSERT_TRUE(rosie_platform_format_xdotool_combo(&kc, xfmt, sizeof(xfmt)));
+    ASSERT_STR_EQ(xfmt, "super+1");
+    ASSERT_EQ_INT((int)rosie_platform_key_to_vk(kc.key), (int)'1');
+
+    ASSERT_TRUE(rosie_platform_parse_key_combo("Alt+Tab", &kc));
+    ASSERT_TRUE(rosie_platform_format_xdotool_combo(&kc, xfmt, sizeof(xfmt)));
+    ASSERT_STR_EQ(xfmt, "alt+Tab");
+    ASSERT_EQ_INT((int)rosie_platform_key_to_vk(kc.key), 0x09);
+
+    ASSERT_TRUE(rosie_platform_parse_key_combo("Enter", &kc));
+    ASSERT_STR_EQ(kc.key, "Return");
+    ASSERT_EQ_INT((int)rosie_platform_key_to_vk(kc.key), 0x0D);
+    ASSERT_EQ_INT((int)rosie_platform_key_to_vk("Escape"), 0x1B);
+    ASSERT_EQ_INT((int)rosie_platform_key_to_vk("Delete"), 0x2E);
+    ASSERT_EQ_INT((int)rosie_platform_key_to_vk("F12"), 0x7B);
+    ASSERT_EQ_INT((int)rosie_platform_key_to_vk("Prior"), 0x21);
+    ASSERT_EQ_INT((int)rosie_platform_key_to_vk("NotAKey"), 0);
+
+    ASSERT_TRUE(rosie_platform_parse_key_combo("Super", &kc));
+    ASSERT_TRUE(rosie_platform_format_xdotool_combo(&kc, xfmt, sizeof(xfmt)));
+    ASSERT_STR_EQ(xfmt, "Super_L");
+
+    /* 2) X11 `xdotool getwindowgeometry --shell` parser */
+    int32_t gx = 0, gy = 0, gw = 0, gh = 0;
+    const char *geo = "WINDOW=37748743\nX=120\nY=64\nWIDTH=1280\nHEIGHT=720\nSCREEN=0\n";
+    ASSERT_TRUE(rosie_platform_parse_x11_geometry(geo, &gx, &gy, &gw, &gh));
+    ASSERT_EQ_INT(gx, 120); ASSERT_EQ_INT(gy, 64);
+    ASSERT_EQ_INT(gw, 1280); ASSERT_EQ_INT(gh, 720);
+    ASSERT_TRUE(!rosie_platform_parse_x11_geometry("X=0\nY=0\nWIDTH=0\nHEIGHT=100\n", &gx, &gy, &gw, &gh));
+
+    /* 3) X11 EWMH `xprop` parser (WM_CLASS, _NET_WM_NAME with escaped quotes, _NET_WM_STATE_FULLSCREEN) */
+    RosiePlatformWindowInfo wi;
+    memset(&wi, 0, sizeof(wi));
+    const char *xp =
+        "WM_CLASS(STRING) = \"firefox\", \"Firefox\"\n"
+        "_NET_WM_NAME(UTF8_STRING) = \"Rosie \\\"Docs\\\" — Mozilla Firefox\"\n"
+        "_NET_WM_STATE(ATOM) = _NET_WM_STATE_ABOVE, _NET_WM_STATE_FULLSCREEN\n";
+    ASSERT_TRUE(rosie_platform_parse_x11_xprop(xp, &wi));
+    ASSERT_STR_EQ(wi.app_class, "Firefox");
+    ASSERT_STR_EQ(wi.title, "Rosie \"Docs\" — Mozilla Firefox");
+    ASSERT_TRUE(wi.fullscreen);
+
+    /* 4) X11 `wmctrl -lpGx` window list parser (i3/XFCE/MATE/KDE-X11/GNOME-X11) */
+    const char *wmlist =
+        "0x02400007  0 4123   100  80   1200 800  kitty.kitty          archbox ~/Projects/volly\n"
+        "0x03800012  1 5200   0    0    1920 1080 Navigator.firefox    archbox GitHub - Rosie\n";
+    RosiePlatformWindowInfo wins[8];
+    uint32_t nw = rosie_platform_parse_wmctrl_list(wmlist, wins, 8u);
+    ASSERT_EQ_INT((int)nw, 2);
+    ASSERT_STR_EQ(wins[0].win_id, "0x02400007");
+    ASSERT_EQ_INT((int)wins[0].workspace, 0);
+    ASSERT_STR_EQ(wins[0].app_class, "kitty");
+    ASSERT_STR_EQ(wins[0].title, "~/Projects/volly");
+    ASSERT_TRUE(wins[0].has_rect && wins[0].x == 100 && wins[0].w == 1200);
+    ASSERT_STR_EQ(wins[1].win_id, "0x03800012");
+    ASSERT_EQ_INT((int)wins[1].workspace, 1);
+    ASSERT_STR_EQ(wins[1].app_class, "firefox");
+    ASSERT_STR_EQ(wins[1].title, "GitHub - Rosie");
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -10740,6 +10816,7 @@ int main(void) {
     run_case("m54b: Window-Relative & Polarity-Invariant Visual Anchor",    test_core_m54b_window_relative_and_polarity_invariant_visual);
     run_case("m54c: Workflow Reliability E2E (Dedupe+Retry+Resume+RAII)",   test_core_m54c_workflow_reliability_primitives_e2e);
     run_case("m55: Unified Pure-C17 JSON Core & Depth-0 Isolation",         test_core_m55_unified_json_core_and_nested_isolation);
+    run_case("m56: Cross-Platform Key Combos, Win32 VK & X11 EWMH Parse",   test_core_m56_cross_platform_keys_and_x11_ewmh_parsers);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

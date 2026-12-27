@@ -11,6 +11,7 @@
  *    via a cached premultiplied-alpha separable box blur (zero per-frame blur CPU cost).
  */
 #include "picker.h"
+#include "ui_overlay.h"
 
 #include "physics.h"
 #include "core/rosie_synth.h"
@@ -596,10 +597,10 @@ static void picker_apply_position(PickerApp *p) {
     VoxPosition pos = p->cfg->position;
     int sm = p->cfg->side_margin_px;
 
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,    FALSE);
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, FALSE);
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   FALSE);
-    gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  FALSE);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP,    false);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, false);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,   false);
+    rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT,  false);
 
     int surf_w = (pos == VOX_POS_CENTER) ? PICKER_CENTER_W : PICKER_SURF_W;
     int surf_h = (pos == VOX_POS_CENTER) ? PICKER_CENTER_H : PICKER_SURF_H;
@@ -610,9 +611,9 @@ static void picker_apply_position(PickerApp *p) {
     gtk_window_set_default_size(win, surf_w, surf_h);
 
     if (pos == VOX_POS_BOTTOM_CENTER || pos == VOX_POS_BOTTOM_LEFT || pos == VOX_POS_BOTTOM_RIGHT) {
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-        if (pos == VOX_POS_BOTTOM_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
-        if (pos == VOX_POS_BOTTOM_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_BOTTOM, true);
+        if (pos == VOX_POS_BOTTOM_LEFT)  rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  true);
+        if (pos == VOX_POS_BOTTOM_RIGHT) rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, true);
         gtk_widget_set_valign(p->wrapper, GTK_ALIGN_END);
         if (pos == VOX_POS_BOTTOM_LEFT) {
             gtk_widget_set_halign(p->wrapper, GTK_ALIGN_START);
@@ -624,9 +625,9 @@ static void picker_apply_position(PickerApp *p) {
             gtk_widget_set_halign(p->wrapper, GTK_ALIGN_CENTER);
         }
     } else if (pos == VOX_POS_TOP_CENTER || pos == VOX_POS_TOP_LEFT || pos == VOX_POS_TOP_RIGHT) {
-        gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
-        if (pos == VOX_POS_TOP_LEFT)  gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  TRUE);
-        if (pos == VOX_POS_TOP_RIGHT) gtk_layer_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+        rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_TOP, true);
+        if (pos == VOX_POS_TOP_LEFT)  rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_LEFT,  true);
+        if (pos == VOX_POS_TOP_RIGHT) rosie_overlay_set_anchor(win, GTK_LAYER_SHELL_EDGE_RIGHT, true);
         gtk_widget_set_valign(p->wrapper, GTK_ALIGN_START);
         if (pos == VOX_POS_TOP_LEFT) {
             gtk_widget_set_halign(p->wrapper, GTK_ALIGN_START);
@@ -681,7 +682,7 @@ static void picker_teardown_window(PickerApp *p) {
         /* Release Wayland EXCLUSIVE keyboard grab & destroy layer surface BEFORE returning
          * so Hyprland immediately restores keyboard focus to the user's app before wtype pastes!
          */
-        gtk_layer_set_keyboard_mode(GTK_WINDOW(p->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+        rosie_overlay_set_keyboard_exclusive(GTK_WINDOW(p->win), false);
         gtk_widget_set_visible(p->win, FALSE);
         gtk_window_destroy(GTK_WINDOW(p->win));
         p->win = NULL;
@@ -1068,11 +1069,7 @@ static void on_picker_activate(GtkApplication *app, gpointer userdata) {
     gtk_window_set_decorated(GTK_WINDOW(p->win), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(p->win), FALSE);
 
-    gtk_layer_init_for_window(GTK_WINDOW(p->win));
-    gtk_layer_set_namespace(GTK_WINDOW(p->win), "rosie-hud");
-    gtk_layer_set_layer(GTK_WINDOW(p->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-    gtk_layer_set_keyboard_mode(GTK_WINDOW(p->win), GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
-    gtk_layer_set_exclusive_zone(GTK_WINDOW(p->win), -1);
+    rosie_overlay_init(GTK_WINDOW(p->win), "rosie-hud", true);
 
     GtkEventController *key_ctrl = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(key_ctrl, GTK_PHASE_CAPTURE);

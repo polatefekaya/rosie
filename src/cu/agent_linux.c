@@ -21,10 +21,12 @@
 #include "core/rosie_mcp.h"
 #include "core/rosie_memory.h"
 #include "core/rosie_os_services.h"
+#include "core/rosie_platform_parse.h"
 #include "core/rosie_skills.h"
 #include "core/rosie_tts.h"
 #include "core/rosie_workflow.h"
 #include "cu/vision_specialist.h"
+#include "deliver.h"
 #include "llm/llm.h"
 #ifdef ROSIE_HAS_MTMD
 #include "core/rosie_gemma_ctx.h"
@@ -32,6 +34,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib.h>
 #include <json-glib/json-glib.h>
 #include <poll.h>
@@ -201,10 +204,38 @@ static void ensure_hyprland_sig_env(void) {
     g_dir_close(d);
 }
 
+static bool lx_list_windows_x11(char *out, size_t cap) {
+    const char *argv[] = { "wmctrl", "-lpGx", NULL };
+    int rc = -1;
+    g_autofree char *raw = spawn_capture_stdout(argv, &rc);
+    if (rc != 0 || !raw || !*raw) return false;
+    RosiePlatformWindowInfo wins[24];
+    uint32_t nw = rosie_platform_parse_wmctrl_list(raw, wins, 24u);
+    if (nw == 0u) return false;
+    RosieStr s;
+    rosie_str_init(&s, 512u);
+    uint32_t shown = 0u;
+    for (uint32_t i = 0u; i < nw && shown < 14u; i++) {
+        if (!wins[i].app_class[0] && !wins[i].title[0]) continue;
+        if (rosie_str_ieq(wins[i].app_class, "rosie") || rosie_str_ieq(wins[i].app_class, "rosie-hud")) continue;
+        if (wins[i].workspace >= 0) {
+            rosie_str_append_fmt(&s, "  - [ws=%d] [%s] %.64s\n",
+                                 (int)wins[i].workspace + 1, wins[i].app_class, wins[i].title);
+        } else {
+            rosie_str_append_fmt(&s, "  - [%s] %.68s\n", wins[i].app_class, wins[i].title);
+        }
+        shown++;
+    }
+    rosie_strlcpy(out, s.data ? s.data : "", cap);
+    rosie_str_clear(&s);
+    return shown > 0u;
+}
+
 static bool lx_list_windows(void *ctx, char *out, size_t cap) {
     (void)ctx;
     if (!out || cap == 0) return false;
     out[0] = '\0';
+    if (vox_compositor_is_x11()) return lx_list_windows_x11(out, cap);
     ensure_hyprland_sig_env();
 
     const char *argv[] = { "hyprctl", "clients", "-j", NULL };
@@ -334,12 +365,103 @@ static bool lx_switch_workspace(void *ctx, const char *spec) {
     }
 
     lx_yield_note_focus_jump(la, 800u);
+    if (vox_compositor_is_x11()) {
+        if (ws_num > 0) {
+            char desk[16];
+            snprintf(desk, sizeof(desk), "%d", ws_num - 1);
+            const char *argv[] = { "wmctrl", "-s", desk, NULL };
+            int rc = -1;
+            g_autofree char *out = spawn_capture_stdout(argv, &rc);
+            return rc == 0;
+        }
+        return false;
+    }
+    if (g_getenv("SWAYSOCK")) {
+        char cmd[64];
+        if (ws_num > 0) snprintf(cmd, sizeof(cmd), "workspace number %d", ws_num);
+        else snprintf(cmd, sizeof(cmd), "workspace %s", (rel_leg && rel_leg[0] == '+') ? "next" : "prev");
+        const char *argv[] = { "swaymsg", cmd, NULL };
+        int rc = -1;
+        g_autofree char *out = spawn_capture_stdout(argv, &rc);
+        return rc == 0;
+    }
+    if (g_getenv("NIRI_SOCKET")) {
+        if (ws_num > 0) {
+            char idx[16];
+            snprintf(idx, sizeof(idx), "%d", ws_num);
+            const char *argv[] = { "niri", "msg", "action", "focus-workspace", idx, NULL };
+            int rc = -1;
+            g_autofree char *out = spawn_capture_stdout(argv, &rc);
+            return rc == 0;
+        }
+        const char *act = (rel_leg && rel_leg[0] == '+') ? "focus-workspace-down" : "focus-workspace-up";
+        const char *argv[] = { "niri", "msg", "action", act, NULL };
+        int rc = -1;
+        g_autofree char *out = spawn_capture_stdout(argv, &rc);
+        return rc == 0;
+    }
     return hypr_dispatch_lua_or_legacy(lua_expr, "workspace", leg_arg);
+}
+
+static int score_window_query(const char *qlow, const char *cls, const char *title) {
+    char *clow = rosie_utf8_tolower(cls ? cls : "");
+    char *tlow = rosie_utf8_tolower(title ? title : "");
+    int score = 0;
+    if (clow && qlow && rosie_str_eq(clow, qlow)) score = 100;
+    else if (clow && qlow && strstr(clow, qlow)) score = 80;
+    else if (tlow && qlow && strstr(tlow, qlow)) score = 60;
+    else if (qlow && clow && *clow && strstr(qlow, clow)) score = 45;
+    else if (qlow && clow && strstr(qlow, "terminal") &&
+             (strstr(clow, "kitty") || strstr(clow, "alacritty") || strstr(clow, "foot") ||
+              strstr(clow, "wezterm") || strstr(clow, "ghostty") || strstr(clow, "konsole") ||
+              strstr(clow, "xterm") || strstr(clow, "gnome-terminal"))) score = 70;
+    else if (qlow && clow && strstr(qlow, "browser") &&
+             (strstr(clow, "firefox") || strstr(clow, "chrom") || strstr(clow, "brave") || strstr(clow, "zen"))) score = 70;
+    else if (qlow && clow && (strstr(qlow, "editor") || strstr(qlow, "vscode")) &&
+             (strstr(clow, "code") || strstr(clow, "cursor") || strstr(clow, "zed"))) score = 70;
+    free(clow);
+    free(tlow);
+    return score;
+}
+
+static bool lx_focus_window_x11(RosieLinuxAgent *la, const char *query) {
+    const char *argv[] = { "wmctrl", "-lpGx", NULL };
+    int rc = -1;
+    g_autofree char *raw = spawn_capture_stdout(argv, &rc);
+    if (rc != 0 || !raw || !*raw) return false;
+    RosiePlatformWindowInfo wins[32];
+    uint32_t nw = rosie_platform_parse_wmctrl_list(raw, wins, 32u);
+    char *qlow = rosie_utf8_tolower(query);
+    char best_id[32] = "";
+    int best_sc = 0;
+    for (uint32_t i = 0u; i < nw; i++) {
+        int sc = score_window_query(qlow, wins[i].app_class, wins[i].title);
+        if (sc > best_sc) {
+            best_sc = sc;
+            rosie_strlcpy(best_id, wins[i].win_id, sizeof(best_id));
+        }
+    }
+    free(qlow);
+    if (!best_id[0]) return false;
+    lx_yield_note_focus_jump(la, 800u);
+    const char *act[] = { "wmctrl", "-i", "-a", best_id, NULL };
+    g_autofree char *out = spawn_capture_stdout(act, &rc);
+    return rc == 0;
 }
 
 static bool lx_focus_window(void *ctx, const char *query) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!query || !*query) return false;
+    if (vox_compositor_is_x11()) return lx_focus_window_x11(la, query);
+    if (g_getenv("SWAYSOCK")) {
+        char cmd[128];
+        snprintf(cmd, sizeof(cmd), "[app_id=\"(?i)%s\"] focus", query);
+        const char *sargv[] = { "swaymsg", cmd, NULL };
+        int rc = -1;
+        lx_yield_note_focus_jump(la, 800u);
+        g_autofree char *out = spawn_capture_stdout(sargv, &rc);
+        return rc == 0;
+    }
     ensure_hyprland_sig_env();
 
     const char *argv[] = { "hyprctl", "clients", "-j", NULL };
@@ -368,23 +490,7 @@ static bool lx_focus_window(void *ctx, const char *query) {
             ? json_object_get_string_member(obj, "title") : "";
         if (!addr || !*addr) continue;
 
-        char *clow = rosie_utf8_tolower(cls ? cls : "");
-        char *tlow = rosie_utf8_tolower(title ? title : "");
-        int score = 0;
-        if (clow && qlow && rosie_str_eq(clow, qlow)) score = 100;
-        else if (clow && qlow && strstr(clow, qlow)) score = 80;
-        else if (tlow && qlow && strstr(tlow, qlow)) score = 60;
-        else if (qlow && clow && *clow && strstr(qlow, clow)) score = 45;
-        else if (qlow && clow && strstr(qlow, "terminal") &&
-                 (strstr(clow, "kitty") || strstr(clow, "alacritty") || strstr(clow, "foot") ||
-                  strstr(clow, "wezterm") || strstr(clow, "ghostty") || strstr(clow, "konsole"))) score = 70;
-        else if (qlow && clow && strstr(qlow, "browser") &&
-                 (strstr(clow, "firefox") || strstr(clow, "chrom") || strstr(clow, "brave") || strstr(clow, "zen"))) score = 70;
-        else if (qlow && clow && (strstr(qlow, "editor") || strstr(qlow, "vscode")) &&
-                 (strstr(clow, "code") || strstr(clow, "cursor") || strstr(clow, "zed"))) score = 70;
-        free(clow);
-        free(tlow);
-
+        int score = score_window_query(qlow, cls, title);
         if (score > best_score) {
             best_score = score;
             rosie_strlcpy(best_addr, addr, sizeof(best_addr));
@@ -480,10 +586,8 @@ static bool lx_read_clipboard(void *ctx, char *out, size_t cap) {
     (void)ctx;
     if (!out || cap == 0) return false;
     out[0] = '\0';
-    const char *argv[] = { "wl-paste", "--no-newline", NULL };
-    int rc = -1;
-    g_autofree char *s = spawn_capture_stdout(argv, &rc);
-    if (rc != 0 || !s) return false;
+    g_autofree char *s = vox_deliver_read_selection();
+    if (!s || !*s) return false;
     rosie_strlcpy(out, s, cap);
     rosie_str_trim_inplace(out);
     for (char *p = out; *p; p++) {
@@ -614,18 +718,82 @@ static bool lx_run_shell(void *ctx, const char *cmd, char *out, size_t cap, int 
     return rc == 0;
 }
 
-static bool capture_rgb_via_grim(uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
-    /* Write to tmpfs PPM file so binary `\0` pixels are never truncated by NUL-terminated stdout! */
-    const char *rt = g_get_user_runtime_dir();
-    g_autofree char *ppm_path = g_build_filename(rt ? rt : "/tmp", "rosie-agent-frame.ppm", NULL);
-    const char *argv[] = { "grim", "-t", "ppm", ppm_path, NULL };
+static bool load_png_to_rgb888(const char *path, uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
+    g_autoptr(GdkPixbuf) pb = gdk_pixbuf_new_from_file(path, NULL);
+    if (!pb) return false;
+    int w = gdk_pixbuf_get_width(pb);
+    int h = gdk_pixbuf_get_height(pb);
+    int ch = gdk_pixbuf_get_n_channels(pb);
+    int stride = gdk_pixbuf_get_rowstride(pb);
+    const guchar *src = gdk_pixbuf_get_pixels(pb);
+    if (w <= 0 || h <= 0 || ch < 3 || !src) return false;
+    uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3u);
+    if (!rgb) return false;
+    for (int y = 0; y < h; y++) {
+        const guchar *row = src + (size_t)y * (size_t)stride;
+        uint8_t *dst = rgb + (size_t)y * (size_t)w * 3u;
+        if (ch == 3) {
+            memcpy(dst, row, (size_t)w * 3u);
+        } else {
+            for (int x = 0; x < w; x++) {
+                dst[x * 3 + 0] = row[x * ch + 0];
+                dst[x * 3 + 1] = row[x * ch + 1];
+                dst[x * 3 + 2] = row[x * ch + 2];
+            }
+        }
+    }
+    *rgb_out = rgb;
+    *w_out = (int32_t)w;
+    *h_out = (int32_t)h;
+    return true;
+}
+
+static bool spawn_quiet_capture(const char *const *argv) {
     gint status = 0;
     GError *err = NULL;
     gboolean ok = g_spawn_sync(NULL, (char **)argv, NULL,
                                G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
                                NULL, NULL, NULL, NULL, &status, &err);
     if (err) g_error_free(err);
-    if (!ok || status != 0) return false;
+    return ok == TRUE && status == 0;
+}
+
+static bool capture_rgb_via_png_tools(const char *const *const *cmds, size_t n_cmds,
+                                      const char *png_path,
+                                      uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
+    for (size_t i = 0u; i < n_cmds; i++) {
+        if (spawn_quiet_capture(cmds[i])) {
+            bool ok = load_png_to_rgb888(png_path, rgb_out, w_out, h_out);
+            unlink(png_path);
+            if (ok) return true;
+        }
+    }
+    unlink(png_path);
+    return false;
+}
+
+static bool capture_rgb_via_grim(uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
+    const char *rt = g_get_user_runtime_dir();
+    if (vox_compositor_is_x11()) {
+        g_autofree char *png_path = g_build_filename(rt ? rt : "/tmp", "rosie-agent-frame.png", NULL);
+        const char *maim_cmd[]   = { "maim", png_path, NULL };
+        const char *scrot_cmd[]  = { "scrot", "-o", png_path, NULL };
+        const char *import_cmd[] = { "import", "-window", "root", png_path, NULL };
+        const char *const *cmds[3] = { maim_cmd, scrot_cmd, import_cmd };
+        return capture_rgb_via_png_tools(cmds, 3u, png_path, rgb_out, w_out, h_out);
+    }
+
+    /* Fast Wayland wlroots path: tmpfs PPM avoids PNG compression (~15 ms) */
+    g_autofree char *ppm_path = g_build_filename(rt ? rt : "/tmp", "rosie-agent-frame.ppm", NULL);
+    const char *argv[] = { "grim", "-t", "ppm", ppm_path, NULL };
+    if (!spawn_quiet_capture(argv)) {
+        /* Fallback for KDE Plasma Wayland (`spectacle`) and GNOME Wayland (`gnome-screenshot`) */
+        g_autofree char *png_path = g_build_filename(rt ? rt : "/tmp", "rosie-agent-frame.png", NULL);
+        const char *spec_cmd[]  = { "spectacle", "-b", "-n", "-o", png_path, NULL };
+        const char *gnome_cmd[] = { "gnome-screenshot", "-f", png_path, NULL };
+        const char *const *cmds[2] = { spec_cmd, gnome_cmd };
+        return capture_rgb_via_png_tools(cmds, 2u, png_path, rgb_out, w_out, h_out);
+    }
 
     size_t len = 0;
     char *buf = rosie_fs_read_file(ppm_path, &len);
@@ -4078,11 +4246,14 @@ static void *wf_picker_thread(void *arg) {
         vox_compositor_query_active(&wctx);
         RosieCuRect win_rect = { wctx.x, wctx.y, wctx.w, wctx.h };
         bool has_win = (wctx.has_rect && wctx.w > 0 && wctx.h > 0);
-        const char *sargv[] = {
+        const char *wl_argv[] = {
             "slurp", "-b", "00000044", "-c", "E3576DFF", "-w", "2", "-f", "%x %y %w %h", NULL
         };
+        const char *x11_argv[] = {
+            "slop", "-c", "0.89,0.34,0.43,0.95", "-b", "2", "-f", "%x %y %w %h", NULL
+        };
         int rc = -1;
-        g_autofree char *geom = spawn_capture_stdout(sargv, &rc);
+        g_autofree char *geom = spawn_capture_stdout(vox_compositor_is_x11() ? x11_argv : wl_argv, &rc);
         int cx = 0, cy = 0, cw = 0, ch = 0;
         if (rc == 0 && geom && sscanf(geom, "%d %d %d %d", &cx, &cy, &cw, &ch) == 4 && cw >= 4 && ch >= 4) {
             uint8_t *rgb = NULL;

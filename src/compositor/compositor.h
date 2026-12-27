@@ -27,8 +27,11 @@ void vox_compositor_clear(VoxWindowContext *ctx);
 void vox_compositor_set_submap(const char *submap);
 void vox_compositor_reset_submap(void);
 
-/* Return detected compositor name ("hyprland", "sway", "niri", or "wayland"). */
+/* Return detected compositor/session name ("hyprland", "sway", "niri", "x11", or "wayland"). */
 const char *vox_compositor_name(void);
+
+/* True when running inside an X11 session (DISPLAY set without WAYLAND_DISPLAY). */
+bool vox_compositor_is_x11(void);
 
 /* Return active global shortcut backend ("hyprland-lua", "hyprland-conf", "sway", "niri", "xdg-portal", "none"). */
 const char *vox_compositor_shortcuts_backend(void);

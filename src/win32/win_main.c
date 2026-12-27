@@ -27,6 +27,7 @@
   #include "core/rosie_gemma_ctx.h"
 #endif
 
+#include "win_agent.h"
 #include "win_audio.h"
 #include "win_deliver.h"
 #include "win_game_guard.h"
@@ -76,6 +77,7 @@ typedef struct {
     HWND             msg_hwnd;
     RosieWinHud     *hud;
     RosieWinWake    *wake;
+    RosieWinAgent   *win_agent;
     char             wake_mic_bound[128];
     RosieConfig      cfg;
     char            *cfg_path;
@@ -340,6 +342,7 @@ static void sync_remote_client(void) {
         .userdata     = &g_app,
     };
     g_app.remote = rosie_remote_create(&p, &cbs);
+    if (g_app.win_agent) rosie_win_agent_set_remote(g_app.win_agent, g_app.remote);
     rosie_strlcpy(g_app.rem_host_bound, host, sizeof(g_app.rem_host_bound));
     g_app.rem_port_bound = port;
     rosie_strlcpy(g_app.rem_token_bound, tok, sizeof(g_app.rem_token_bound));
@@ -1221,6 +1224,9 @@ static void on_win_settings_changed(const RosieConfig *cfg, void *userdata) {
     if (g_app.hud && cfg) {
         rosie_win_hud_reload_config(g_app.hud, cfg);
     }
+    if (g_app.win_agent && cfg) {
+        rosie_win_agent_update_config(g_app.win_agent, cfg);
+    }
     sync_wake_listener();
     sync_network_server();
     sync_remote_client();
@@ -1653,8 +1659,9 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
         return 1;
     }
 
-    g_app.hud  = rosie_win_hud_create(hinst, &g_app.cfg);
-    g_app.wake = rosie_win_wake_create();
+    g_app.hud       = rosie_win_hud_create(hinst, &g_app.cfg);
+    g_app.wake      = rosie_win_wake_create();
+    g_app.win_agent = rosie_win_agent_new(hinst, &g_app.cfg);
     rosie_win_tray_create(g_app.msg_hwnd);
     rosie_win_hotkeys_install(g_app.msg_hwnd, g_app.cfg.double_tap_ms);
     SetTimer(g_app.msg_hwnd, GUARD_TIMER_ID, GUARD_INTERVAL_MS, NULL);
@@ -1695,6 +1702,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     if (rosie_win_settings_is_open()) rosie_win_settings_request_close();
     if (rosie_win_picker_is_open())   rosie_win_picker_close();
     cancel_recording();
+    if (g_app.win_agent) { rosie_win_agent_free(g_app.win_agent); g_app.win_agent = NULL; }
     if (g_app.remote) { rosie_remote_destroy(g_app.remote); g_app.remote = NULL; }
     if (g_app.net_server) { rosie_server_stop(g_app.net_server); g_app.net_server = NULL; }
     rosie_win_wake_destroy(g_app.wake);

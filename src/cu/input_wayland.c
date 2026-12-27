@@ -7,8 +7,10 @@
  *               `Super+1`, `Return`, `Escape`, etc.) via `wtype`.
  */
 #define _POSIX_C_SOURCE 200809L
+#include "compositor/compositor.h"
 #include "core/rosie_cu_exec.h"
 #include "core/rosie_base.h"
+#include "core/rosie_platform_parse.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 
 #include <glib.h>
@@ -158,7 +160,113 @@ static void vp_move_cursor_locked(int32_t x, int32_t y) {
     }
 }
 
+/* ---------- X11 Fallback Input via `xdotool` (i3, XFCE, MATE, Cinnamon, KDE/GNOME-X11) ---------- */
+
+static bool x11_click(int32_t x, int32_t y, int button, bool double_click) {
+    char sx[24], sy[24], sbtn[8];
+    snprintf(sx, sizeof(sx), "%d", x < 0 ? 0 : x);
+    snprintf(sy, sizeof(sy), "%d", y < 0 ? 0 : y);
+    if (button == 0) {
+        const char *argv[] = { "xdotool", "mousemove", "--sync", sx, sy, NULL };
+        return spawn_sync_quiet(argv);
+    }
+    int xb = (button == 2) ? 2 : (button == 3 ? 3 : 1);
+    snprintf(sbtn, sizeof(sbtn), "%d", xb);
+    if (double_click) {
+        const char *argv[] = {
+            "xdotool", "mousemove", "--sync", sx, sy, "click", "--repeat", "2", "--delay", "45", sbtn, NULL
+        };
+        return spawn_sync_quiet(argv);
+    }
+    const char *argv[] = { "xdotool", "mousemove", "--sync", sx, sy, "click", sbtn, NULL };
+    return spawn_sync_quiet(argv);
+}
+
+static bool x11_drag_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                        int button, const char *modifier, uint32_t duration_ms) {
+    char sx1[24], sy1[24], sx2[24], sy2[24], sbtn[8];
+    snprintf(sx1, sizeof(sx1), "%d", x1 < 0 ? 0 : x1);
+    snprintf(sy1, sizeof(sy1), "%d", y1 < 0 ? 0 : y1);
+    snprintf(sx2, sizeof(sx2), "%d", x2 < 0 ? 0 : x2);
+    snprintf(sy2, sizeof(sy2), "%d", y2 < 0 ? 0 : y2);
+    int xb = (button == 2) ? 2 : (button == 3 ? 3 : 1);
+    snprintf(sbtn, sizeof(sbtn), "%d", xb);
+
+    const char *xmod = NULL;
+    if (modifier && *modifier) {
+        if (g_ascii_strcasecmp(modifier, "shift") == 0) xmod = "Shift_L";
+        else if (g_ascii_strcasecmp(modifier, "ctrl") == 0 || g_ascii_strcasecmp(modifier, "control") == 0) xmod = "Control_L";
+        else if (g_ascii_strcasecmp(modifier, "alt") == 0) xmod = "Alt_L";
+    }
+    if (xmod) {
+        const char *md[] = { "xdotool", "keydown", xmod, NULL };
+        (void)spawn_sync_quiet(md);
+    }
+    const char *start_argv[] = { "xdotool", "mousemove", "--sync", sx1, sy1, "mousedown", sbtn, NULL };
+    bool ok = spawn_sync_quiet(start_argv);
+    if (ok) {
+        uint32_t wait_ms = (duration_ms >= 40u && duration_ms <= 2000u) ? duration_ms : 160u;
+        rosie_sleep_ms(wait_ms / 2u);
+        const char *end_argv[] = { "xdotool", "mousemove", "--sync", sx2, sy2, "mouseup", sbtn, NULL };
+        ok = spawn_sync_quiet(end_argv);
+    }
+    if (xmod) {
+        const char *mu[] = { "xdotool", "keyup", xmod, NULL };
+        (void)spawn_sync_quiet(mu);
+    }
+    return ok;
+}
+
+static bool x11_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy) {
+    char sx[24], sy[24], scnt[16];
+    snprintf(sx, sizeof(sx), "%d", x < 0 ? 0 : x);
+    snprintf(sy, sizeof(sy), "%d", y < 0 ? 0 : y);
+    const char *mv[] = { "xdotool", "mousemove", "--sync", sx, sy, NULL };
+    (void)spawn_sync_quiet(mv);
+    bool ok = true;
+    if (dy != 0) {
+        int steps = dy > 0 ? dy : -dy;
+        if (steps > 12) steps = 12;
+        snprintf(scnt, sizeof(scnt), "%d", steps);
+        const char *btn = (dy > 0) ? "5" : "4";
+        const char *argv[] = { "xdotool", "click", "--repeat", scnt, "--delay", "14", btn, NULL };
+        ok = spawn_sync_quiet(argv);
+    }
+    if (dx != 0) {
+        int steps = dx > 0 ? dx : -dx;
+        if (steps > 12) steps = 12;
+        snprintf(scnt, sizeof(scnt), "%d", steps);
+        const char *btn = (dx > 0) ? "7" : "6";
+        const char *argv[] = { "xdotool", "click", "--repeat", scnt, "--delay", "14", btn, NULL };
+        ok = spawn_sync_quiet(argv) && ok;
+    }
+    return ok;
+}
+
+static bool x11_type_utf8(const char *text) {
+    if (!text || !*text) return true;
+    const char *argv[] = { "xdotool", "type", "--clearmodifiers", "--delay", "4", "--", text, NULL };
+    return spawn_sync_quiet(argv);
+}
+
+static bool x11_key_combo(const char *combo) {
+    RosiePlatformKeyCombo kc;
+    char xfmt[96] = "";
+    if (!rosie_platform_parse_key_combo(combo, &kc) ||
+        !rosie_platform_format_xdotool_combo(&kc, xfmt, sizeof(xfmt))) {
+        return false;
+    }
+    const char *argv[] = { "xdotool", "key", "--clearmodifiers", xfmt, NULL };
+    return spawn_sync_quiet(argv);
+}
+
+static void x11_release_all(void) {
+    const char *argv[] = { "xdotool", "keyup", "Control_L", "Alt_L", "Shift_L", "Super_L", NULL };
+    (void)spawn_sync_quiet(argv);
+}
+
 static bool wl_click(int32_t x, int32_t y, int button, bool double_click) {
+    if (vox_compositor_is_x11()) return x11_click(x, y, button, double_click);
     pthread_mutex_lock(&g_vp_mu);
     bool has_vp = vp_ensure_locked();
     vp_move_cursor_locked(x, y);
@@ -197,6 +305,7 @@ static bool wl_click(int32_t x, int32_t y, int button, bool double_click) {
 
 static bool wl_drag_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
                        int button, const char *modifier, uint32_t duration_ms) {
+    if (vox_compositor_is_x11()) return x11_drag_ex(x1, y1, x2, y2, button, modifier, duration_ms);
     pthread_mutex_lock(&g_vp_mu);
     bool has_vp = vp_ensure_locked();
     if (!has_vp || !g_vp.vp) {
@@ -259,6 +368,7 @@ static bool wl_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, uint32_t dur
 }
 
 static bool wl_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy) {
+    if (vox_compositor_is_x11()) return x11_scroll(x, y, dx, dy);
     pthread_mutex_lock(&g_vp_mu);
     bool has_vp = vp_ensure_locked();
     vp_move_cursor_locked(x, y);
@@ -299,68 +409,38 @@ static bool wl_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy) {
 
 static bool wl_type_utf8(const char *text) {
     if (!text || !*text) return true;
+    if (vox_compositor_is_x11()) return x11_type_utf8(text);
     const char *argv[] = { "wtype", "--", text, NULL };
-    return spawn_sync_quiet(argv);
-}
-
-static const char *map_wtype_mod(const char *tok) {
-    if (g_ascii_strcasecmp(tok, "ctrl") == 0 || g_ascii_strcasecmp(tok, "control") == 0) return "ctrl";
-    if (g_ascii_strcasecmp(tok, "alt") == 0)   return "alt";
-    if (g_ascii_strcasecmp(tok, "shift") == 0) return "shift";
-    if (g_ascii_strcasecmp(tok, "super") == 0 || g_ascii_strcasecmp(tok, "meta") == 0 ||
-        g_ascii_strcasecmp(tok, "win") == 0 || g_ascii_strcasecmp(tok, "logo") == 0) return "logo";
-    return NULL;
-}
-
-static const char *map_wtype_key(const char *tok) {
-    if (g_ascii_strcasecmp(tok, "enter") == 0 || g_ascii_strcasecmp(tok, "return") == 0) return "Return";
-    if (g_ascii_strcasecmp(tok, "esc") == 0 || g_ascii_strcasecmp(tok, "escape") == 0)   return "Escape";
-    if (g_ascii_strcasecmp(tok, "tab") == 0)       return "Tab";
-    if (g_ascii_strcasecmp(tok, "space") == 0)     return "space";
-    if (g_ascii_strcasecmp(tok, "backspace") == 0) return "BackSpace";
-    if (g_ascii_strcasecmp(tok, "delete") == 0 || g_ascii_strcasecmp(tok, "del") == 0) return "Delete";
-    if (g_ascii_strcasecmp(tok, "up") == 0)        return "Up";
-    if (g_ascii_strcasecmp(tok, "down") == 0)      return "Down";
-    if (g_ascii_strcasecmp(tok, "left") == 0)      return "Left";
-    if (g_ascii_strcasecmp(tok, "right") == 0)     return "Right";
-    if (g_ascii_strcasecmp(tok, "home") == 0)      return "Home";
-    if (g_ascii_strcasecmp(tok, "end") == 0)       return "End";
-    if (g_ascii_strcasecmp(tok, "pageup") == 0 || g_ascii_strcasecmp(tok, "pgup") == 0)   return "Prior";
-    if (g_ascii_strcasecmp(tok, "pagedown") == 0 || g_ascii_strcasecmp(tok, "pgdn") == 0) return "Next";
-    return tok;
+    if (spawn_sync_quiet(argv)) return true;
+    const char *yd[] = { "ydotool", "type", "--", text, NULL };
+    return spawn_sync_quiet(yd);
 }
 
 static bool wl_key_combo(const char *combo) {
     if (!combo || !*combo) return false;
+    if (vox_compositor_is_x11()) return x11_key_combo(combo);
 
-    /* Split combos like "Ctrl+Shift+T", "Alt+Tab", "Return", "Super+1" into wtype args. */
-    char buf[128];
-    rosie_strlcpy(buf, combo, sizeof(buf));
-    const char *mods[6];
+    /* Split combos like "Ctrl+Shift+T", "Alt+Tab", "Return", "Super+1" via unified core parser. */
+    RosiePlatformKeyCombo kc;
+    if (!rosie_platform_parse_key_combo(combo, &kc)) return false;
+
+    const char *mods[4];
     int n_mods = 0;
-    const char *key = NULL;
+    if (kc.ctrl)      mods[n_mods++] = "ctrl";
+    if (kc.alt)       mods[n_mods++] = "alt";
+    if (kc.shift)     mods[n_mods++] = "shift";
+    if (kc.super_key) mods[n_mods++] = "logo";
 
-    char *saveptr = NULL;
-    for (char *tok = strtok_r(buf, "+ ", &saveptr); tok; tok = strtok_r(NULL, "+ ", &saveptr)) {
-        const char *m = map_wtype_mod(tok);
-        if (m && n_mods < 6) {
-            mods[n_mods++] = m;
-        } else {
-            key = map_wtype_key(tok);
-        }
-    }
-    if (!key && n_mods == 0) return false;
-
-    const char *argv[32];
+    const char *argv[24];
     int argc = 0;
     argv[argc++] = "wtype";
     for (int i = 0; i < n_mods; i++) {
         argv[argc++] = "-M";
         argv[argc++] = mods[i];
     }
-    if (key) {
+    if (kc.key[0]) {
         argv[argc++] = "-k";
-        argv[argc++] = key;
+        argv[argc++] = kc.key;
     }
     for (int i = n_mods - 1; i >= 0; i--) {
         argv[argc++] = "-m";
@@ -371,12 +451,13 @@ static bool wl_key_combo(const char *combo) {
 }
 
 static void wl_release_all(void) {
+    if (vox_compositor_is_x11()) { x11_release_all(); return; }
     const char *argv[] = { "wtype", "-m", "ctrl", "-m", "alt", "-m", "shift", "-m", "logo", NULL };
     spawn_sync_quiet(argv);
 }
 
 static const RosieCuInputBackend k_wl_input_backend = {
-    .name        = "linux-wayland-virtual-pointer-input",
+    .name        = "linux-wayland-x11-input",
     .click       = wl_click,
     .drag        = wl_drag,
     .drag_ex     = wl_drag_ex,

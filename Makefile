@@ -209,6 +209,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_workflow_recover.c \
              src/core/rosie_workflow_state.c \
              src/core/rosie_workflow.c \
+             src/core/rosie_platform_parse.c \
              src/core/rosie_chat.c \
              src/core/rosie_agent_parse.c \
              src/core/rosie_agent.c \
@@ -225,6 +226,7 @@ SRCS := $(CORE_SRCS) \
         src/deliver.c \
         src/caption.c \
         src/render.c \
+        src/ui_overlay.c \
         src/ui_pill.c \
         src/ui_list.c \
         src/mascot_render.c \
@@ -628,6 +630,8 @@ WIN_SRCS := $(CORE_SRCS) \
             src/win32/win_hud.c \
             src/win32/win_picker.c \
             src/win32/win_crop.c \
+            src/win32/win_input.c \
+            src/win32/win_agent.c \
             src/win32/win_settings.c \
             src/win32/win_main.c
 WIN_NET_CFLAGS := $(if $(wildcard build/win32-deps/include/mbedtls/ssl.h),-DROSIE_HAS_TLS=1 -isystem build/win32-deps/include,) \

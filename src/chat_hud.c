@@ -1,5 +1,6 @@
 /* First-Class 144 Hz Pill-Less Wild Rose Chat HUD (`RosieChatHud`). */
 #include "chat_hud.h"
+#include "ui_overlay.h"
 
 #include "caption.h"
 #include "core/rosie_base.h"
@@ -175,11 +176,7 @@ static void chat_sync_input_mode(RosieChatHud *h) {
     }
     if (interactive != h->want_kbd) {
         h->want_kbd = interactive;
-        gtk_layer_set_keyboard_mode(
-            GTK_WINDOW(h->win),
-            interactive ? GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE
-                        : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE
-        );
+        rosie_overlay_set_keyboard_exclusive(GTK_WINDOW(h->win), interactive);
     }
 
     GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(h->win));
@@ -575,10 +572,7 @@ RosieChatHud *rosie_chat_hud_new(GtkApplication    *app,
     gtk_window_set_resizable(GTK_WINDOW(h->win), FALSE);
     gtk_widget_add_css_class(h->win, "chat-win");
 
-    gtk_layer_init_for_window(GTK_WINDOW(h->win));
-    gtk_layer_set_layer(GTK_WINDOW(h->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-    gtk_layer_set_namespace(GTK_WINDOW(h->win), "rosie-hud");
-    gtk_layer_set_keyboard_mode(GTK_WINDOW(h->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+    rosie_overlay_init(GTK_WINDOW(h->win), "rosie-hud", false);
 
     h->overlay = gtk_overlay_new();
     RosieChatCanvas *canvas = g_object_new(rosie_chat_canvas_get_type(), NULL);

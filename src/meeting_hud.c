@@ -10,6 +10,7 @@
  *     can NEVER steal arrow keys / Enter / Esc; empty click-through region when collapsed!
  */
 #include "meeting_hud.h"
+#include "ui_overlay.h"
 
 #include "core/rosie_base.h"
 #include "core/rosie_dock.h"
@@ -94,11 +95,7 @@ static void hud_sync_input_mode(VoxMeetingHud *h) {
     bool interactive = rosie_mhub_ui_wants_keyboard(&h->ui) || hud_nudge_active(h);
     if (interactive != h->want_kbd) {
         h->want_kbd = interactive;
-        gtk_layer_set_keyboard_mode(
-            GTK_WINDOW(h->win),
-            interactive ? GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE
-                        : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE
-        );
+        rosie_overlay_set_keyboard_exclusive(GTK_WINDOW(h->win), interactive);
     }
 
     GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(h->win));
@@ -724,11 +721,7 @@ VoxMeetingHud *vox_meeting_hud_new(
     gtk_window_set_decorated(GTK_WINDOW(h->win), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(h->win), FALSE);
 
-    gtk_layer_init_for_window(GTK_WINDOW(h->win));
-    gtk_layer_set_layer(GTK_WINDOW(h->win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-    gtk_layer_set_namespace(GTK_WINDOW(h->win), "rosie-hud");
-    gtk_layer_set_keyboard_mode(GTK_WINDOW(h->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-    gtk_layer_set_exclusive_zone(GTK_WINDOW(h->win), -1);
+    rosie_overlay_init(GTK_WINDOW(h->win), "rosie-hud", false);
 
     h->overlay = gtk_overlay_new();
     h->bg_area = meeting_glow_canvas_new(h);

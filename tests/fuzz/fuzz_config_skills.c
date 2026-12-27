@@ -1,5 +1,6 @@
 /* Clang libFuzzer + ASan/UBSan harness for Semantic Markdown Skills & Prompt/Voice Cmd parsers. */
 #define _POSIX_C_SOURCE 200809L
+#include "core/rosie_platform_parse.h"
 #include "core/rosie_skills.h"
 #include "core/rosie_voice_cmd.h"
 #include "core/rosie_workflow.h"
@@ -73,6 +74,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         (void)rosie_wf_fnv1a64_normalized(s);
         free(wst);
     }
+
+    RosiePlatformKeyCombo kc;
+    if (rosie_platform_parse_key_combo(s, &kc)) {
+        char xfmt[64];
+        (void)rosie_platform_format_xdotool_combo(&kc, xfmt, sizeof(xfmt));
+        (void)rosie_platform_key_to_vk(kc.key);
+    }
+    int32_t gx, gy, gw, gh;
+    (void)rosie_platform_parse_x11_geometry(s, &gx, &gy, &gw, &gh);
+    RosiePlatformWindowInfo wi;
+    memset(&wi, 0, sizeof(wi));
+    (void)rosie_platform_parse_x11_xprop(s, &wi);
+    RosiePlatformWindowInfo wlist[4];
+    (void)rosie_platform_parse_wmctrl_list(s, wlist, 4u);
 
     free(s);
     return 0;

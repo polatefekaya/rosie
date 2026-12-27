@@ -22,11 +22,20 @@ static void on_llm_stream_token(const char *partial_text, void *userdata) {
 }
 
 char *vox_deliver_read_selection(void) {
-    static const char *const kPrimary[]   = {"wl-paste", "--primary", "--no-newline", NULL};
-    static const char *const kClipboard[] = {"wl-paste", "--no-newline", NULL};
-    const char *const *cmds[2] = {kPrimary, kClipboard};
+    static const char *const kWlPrimary[]   = {"wl-paste", "--primary", "--no-newline", NULL};
+    static const char *const kWlClipboard[] = {"wl-paste", "--no-newline", NULL};
+    static const char *const kX11Primary[]  = {"xclip", "-o", "-selection", "primary", NULL};
+    static const char *const kX11Clip[]     = {"xclip", "-o", "-selection", "clipboard", NULL};
+    static const char *const kXselPrim[]    = {"xsel", "-op", NULL};
+    static const char *const kXselClip[]    = {"xsel", "-ob", NULL};
 
-    for (size_t i = 0; i < 2; i++) {
+    const char *const *wl_cmds[2]  = { kWlPrimary, kWlClipboard };
+    const char *const *x11_cmds[4] = { kX11Primary, kX11Clip, kXselPrim, kXselClip };
+    bool is_x11 = vox_compositor_is_x11();
+    const char *const **cmds = is_x11 ? x11_cmds : wl_cmds;
+    size_t n_cmds = is_x11 ? 4u : 2u;
+
+    for (size_t i = 0; i < n_cmds; i++) {
         g_autofree char *out = NULL;
         gint status = 0;
         if (g_spawn_sync(NULL, (char **)cmds[i], NULL,
@@ -43,29 +52,37 @@ char *vox_deliver_read_selection(void) {
 }
 
 static char *read_clipboard_exact(void) {
-    static const char *const kCmd[] = {"wl-paste", "--type", "text/plain;charset=utf-8", "--no-newline", NULL};
-    char *out = NULL;
-    gint status = 0;
-    if (!g_spawn_sync(NULL, (char **)kCmd, NULL,
-                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
-                      NULL, NULL, &out, NULL, &status, NULL) || status != 0) {
+    static const char *const kWlCmd[]   = {"wl-paste", "--type", "text/plain;charset=utf-8", "--no-newline", NULL};
+    static const char *const kXclipCmd[] = {"xclip", "-o", "-selection", "clipboard", NULL};
+    static const char *const kXselCmd[]  = {"xsel", "-ob", NULL};
+    const char *const *wl_list[1]  = { kWlCmd };
+    const char *const *x11_list[2] = { kXclipCmd, kXselCmd };
+    bool is_x11 = vox_compositor_is_x11();
+    const char *const **cmds = is_x11 ? x11_list : wl_list;
+    size_t n_cmds = is_x11 ? 2u : 1u;
+
+    for (size_t i = 0; i < n_cmds; i++) {
+        char *out = NULL;
+        gint status = 0;
+        if (g_spawn_sync(NULL, (char **)cmds[i], NULL,
+                         G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                         NULL, NULL, &out, NULL, &status, NULL) && status == 0) {
+            if (out && strlen(out) > 1024 * 1024) {
+                g_free(out);
+                return NULL; /* skip restoring huge >1 MB blobs */
+            }
+            return out;
+        }
         g_free(out);
-        return NULL;
     }
-    if (out && strlen(out) > 1024 * 1024) {
-        g_free(out);
-        return NULL; /* skip restoring huge >1 MB blobs */
-    }
-    return out;
+    return NULL;
 }
 
-bool vox_deliver_copy_wayland(const char *text) {
-    if (!text) return false;
-    static const char *const kCmd[] = {"wl-copy", "--type", "text/plain;charset=utf-8", NULL};
+static bool pipe_text_to_cmd(const char *const *argv, const char *text) {
     gint stdin_fd = -1;
-    /* Omit G_SPAWN_DO_NOT_REAP_CHILD so GLib double-forks cleanly — zero <defunct> wl-copy zombies! */
+    /* Omit G_SPAWN_DO_NOT_REAP_CHILD so GLib double-forks cleanly — zero <defunct> clipboard zombies! */
     if (!g_spawn_async_with_pipes(
-            NULL, (char **)kCmd, NULL,
+            NULL, (char **)argv, NULL,
             G_SPAWN_SEARCH_PATH |
             G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
             NULL, NULL, NULL, &stdin_fd, NULL, NULL, NULL)) {
@@ -82,6 +99,17 @@ bool vox_deliver_copy_wayland(const char *text) {
     return (off == len);
 }
 
+bool vox_deliver_copy_wayland(const char *text) {
+    if (!text) return false;
+    if (vox_compositor_is_x11()) {
+        static const char *const kXclip[] = {"xclip", "-i", "-selection", "clipboard", NULL};
+        static const char *const kXsel[]  = {"xsel", "-ib", NULL};
+        return pipe_text_to_cmd(kXclip, text) || pipe_text_to_cmd(kXsel, text);
+    }
+    static const char *const kWlCopy[] = {"wl-copy", "--type", "text/plain;charset=utf-8", NULL};
+    return pipe_text_to_cmd(kWlCopy, text);
+}
+
 static gpointer restore_clipboard_thread(gpointer data) {
     char *saved = (char *)data;
     g_usleep(220000); /* give focused app 220 ms to finish reading pasted text */
@@ -92,15 +120,26 @@ static gpointer restore_clipboard_thread(gpointer data) {
     return NULL;
 }
 
+static bool spawn_key_cmd(const char *const *argv) {
+    gint status = 0;
+    return g_spawn_sync(
+        NULL, (char **)argv, NULL,
+        G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+        NULL, NULL, NULL, NULL, &status, NULL
+    ) && status == 0;
+}
+
 void vox_deliver_send_return(void) {
     /* 180 ms settle ensures terminal bracketed-paste debounce never swallows Return after Ctrl+Shift+V. */
     g_usleep(180000);
-    const char *const kRet[] = {"wtype", "-k", "Return", NULL};
-    g_spawn_sync(
-        NULL, (char **)kRet, NULL,
-        G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-        NULL, NULL, NULL, NULL, NULL, NULL
-    );
+    if (vox_compositor_is_x11()) {
+        static const char *const kXRet[] = {"xdotool", "key", "--clearmodifiers", "Return", NULL};
+        (void)spawn_key_cmd(kXRet);
+        return;
+    }
+    static const char *const kWlRet[] = {"wtype", "-k", "Return", NULL};
+    static const char *const kYdRet[] = {"ydotool", "key", "28:1", "28:0", NULL};
+    if (!spawn_key_cmd(kWlRet)) (void)spawn_key_cmd(kYdRet);
 }
 
 bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool auto_submit) {
@@ -118,18 +157,22 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
         return false;
     }
 
-    /* Brief settle so wl-copy publishes the clipboard offer before Ctrl+V hits the app. */
+    /* Brief settle so clipboard server publishes the offer before Ctrl+V hits the app. */
     g_usleep(20000);
 
-    const char *const kPasteNorm[] = {"wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl", NULL};
-    const char *const kPasteTerm[] = {"wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl", NULL};
-    g_spawn_sync(
-        NULL,
-        (char **)(is_term ? kPasteTerm : kPasteNorm),
-        NULL,
-        G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-        NULL, NULL, NULL, NULL, NULL, NULL
-    );
+    if (vox_compositor_is_x11()) {
+        static const char *const kXPasteNorm[] = {"xdotool", "key", "--clearmodifiers", "ctrl+v", NULL};
+        static const char *const kXPasteTerm[] = {"xdotool", "key", "--clearmodifiers", "ctrl+shift+v", NULL};
+        (void)spawn_key_cmd(is_term ? kXPasteTerm : kXPasteNorm);
+    } else {
+        static const char *const kPasteNorm[] = {"wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl", NULL};
+        static const char *const kPasteTerm[] = {"wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl", NULL};
+        static const char *const kYdNorm[]    = {"ydotool", "key", "29:1", "47:1", "47:0", "29:0", NULL};
+        static const char *const kYdTerm[]    = {"ydotool", "key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0", NULL};
+        if (!spawn_key_cmd(is_term ? kPasteTerm : kPasteNorm)) {
+            (void)spawn_key_cmd(is_term ? kYdTerm : kYdNorm);
+        }
+    }
 
     if (auto_submit) {
         vox_deliver_send_return();

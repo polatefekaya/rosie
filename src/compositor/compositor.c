@@ -2,6 +2,7 @@
 #include "compositor.h"
 
 #include "core/rosie_base.h"
+#include "core/rosie_platform_parse.h"
 #include "core/rosie_shortcuts.h"
 #include "shortcut_portal.h"
 
@@ -39,6 +40,12 @@ static const char *classify_profile(const char *app_class, const char *title) {
     return "prose";
 }
 
+bool vox_compositor_is_x11(void) {
+    const char *wl = g_getenv("WAYLAND_DISPLAY");
+    const char *x11 = g_getenv("DISPLAY");
+    return (!wl || !*wl) && (x11 && *x11);
+}
+
 const char *vox_compositor_name(void) {
 #if ROSIE_ENABLE_HYPRLAND
     if (g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return "hyprland";
@@ -49,6 +56,7 @@ const char *vox_compositor_name(void) {
 #if ROSIE_ENABLE_NIRI
     if (g_getenv("NIRI_SOCKET")) return "niri";
 #endif
+    if (vox_compositor_is_x11()) return "x11";
     return "wayland";
 }
 
@@ -236,10 +244,57 @@ static bool query_niri(VoxWindowContext *ctx) {
 }
 #endif
 
+static bool query_x11(VoxWindowContext *ctx) {
+    const char *id_argv[] = { "xdotool", "getactivewindow", NULL };
+    g_autofree char *wid_raw = NULL;
+    int status = 0;
+    if (!g_spawn_sync(NULL, (char **)id_argv, NULL,
+                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, &wid_raw, NULL, &status, NULL) || status != 0 || !wid_raw) {
+        return false;
+    }
+    g_strstrip(wid_raw);
+    if (!*wid_raw) return false;
+
+    RosiePlatformWindowInfo wi;
+    memset(&wi, 0, sizeof(wi));
+
+    const char *xp_argv[] = {
+        "xprop", "-id", wid_raw, "WM_CLASS", "_NET_WM_NAME", "WM_NAME", "_NET_WM_STATE", NULL
+    };
+    g_autofree char *xp_out = NULL;
+    if (g_spawn_sync(NULL, (char **)xp_argv, NULL,
+                     G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                     NULL, NULL, &xp_out, NULL, &status, NULL) && status == 0 && xp_out) {
+        (void)rosie_platform_parse_x11_xprop(xp_out, &wi);
+    }
+
+    const char *geo_argv[] = { "xdotool", "getwindowgeometry", "--shell", wid_raw, NULL };
+    g_autofree char *geo_out = NULL;
+    if (g_spawn_sync(NULL, (char **)geo_argv, NULL,
+                     G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                     NULL, NULL, &geo_out, NULL, &status, NULL) && status == 0 && geo_out) {
+        if (rosie_platform_parse_x11_geometry(geo_out, &wi.x, &wi.y, &wi.w, &wi.h)) {
+            wi.has_rect = true;
+        }
+    }
+
+    if (!wi.app_class[0] && !wi.title[0] && !wi.has_rect) return false;
+    if (wi.app_class[0]) ctx->app_class = g_strdup(wi.app_class);
+    if (wi.title[0])     ctx->title     = g_strdup(wi.title);
+    ctx->has_rect   = wi.has_rect;
+    ctx->x          = wi.x;
+    ctx->y          = wi.y;
+    ctx->w          = wi.w;
+    ctx->h          = wi.h;
+    ctx->fullscreen = wi.fullscreen;
+    return true;
+}
+
 void vox_compositor_query_active(VoxWindowContext *ctx) {
     *ctx = (VoxWindowContext){ .profile = "prose" };
 #if ROSIE_ENABLE_HYPRLAND
-    if (query_hyprland(ctx)) {
+    if (!vox_compositor_is_x11() && query_hyprland(ctx)) {
         ctx->profile = classify_profile(ctx->app_class, ctx->title);
         return;
     }
@@ -256,6 +311,10 @@ void vox_compositor_query_active(VoxWindowContext *ctx) {
         return;
     }
 #endif
+    if (vox_compositor_is_x11() && query_x11(ctx)) {
+        ctx->profile = classify_profile(ctx->app_class, ctx->title);
+        return;
+    }
 }
 
 void vox_compositor_clear(VoxWindowContext *ctx) {
