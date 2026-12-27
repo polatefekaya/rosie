@@ -135,9 +135,14 @@ char   *rosie_user_data_dir(void);    /* ~/.local/share | %LOCALAPPDATA% | ~/Lib
 char   *rosie_user_runtime_dir(void); /* $XDG_RUNTIME_DIR | %TEMP% | $TMPDIR */
 
 /* ---------- Lightweight JSON Helpers (zero external JSON library) ---------- */
-bool  rosie_json_append_escaped(RosieStr *s, const char *raw);
-char *rosie_json_extract_string(const char *json, const char *key);
-bool  rosie_json_extract_int64(const char *json, const char *key, int64_t *out_val);
+bool        rosie_json_append_escaped(RosieStr *s, const char *raw);
+const char *rosie_json_find_key_shallow(const char *obj, const char *key);
+bool        rosie_json_parse_string_buf(const char *val_ptr, char *out, size_t out_cap);
+bool        rosie_json_get_str(const char *obj, const char *key, char *out, size_t out_cap);
+bool        rosie_json_get_int(const char *obj, const char *key, int64_t *out_val);
+bool        rosie_json_get_bool(const char *obj, const char *key, bool *out_val);
+char       *rosie_json_extract_string(const char *json, const char *key);
+bool        rosie_json_extract_int64(const char *json, const char *key, int64_t *out_val);
 
 #ifdef __cplusplus
 }

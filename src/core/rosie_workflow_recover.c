@@ -96,44 +96,11 @@ size_t rosie_wf_recover_build_prompt(const char *workflow_name,
     return (len < out_cap) ? len : (out_cap - 1u);
 }
 
-/* Extract a JSON string value for `"key":"..."` handling standard escapes safely.
- * Loops past occurrences where `"key"` appears as a JSON string value (e.g. `"action":"key"`). */
-static bool extract_json_str(const char *obj, const char *key, char *out, size_t cap) {
-    if (!obj || !key || !out || cap == 0u) return false;
-    out[0] = '\0';
-    char needle[64];
-    snprintf(needle, sizeof(needle), "\"%s\"", key);
-    size_t nlen = strlen(needle);
-    const char *scan = obj;
-    const char *p = NULL;
-    while ((scan = strstr(scan, needle)) != NULL) {
-        const char *q = scan + nlen;
-        while (*q && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
-        if (*q == ':') {
-            p = q + 1;
-            break;
-        }
-        scan += nlen;
+static bool extract_json_str_trimmed(const char *obj, const char *key, char *out, size_t cap) {
+    if (!rosie_json_get_str(obj, key, out, cap)) return false;
+    for (char *q = out; *q; q++) {
+        if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
     }
-    if (!p) return false;
-    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
-    if (*p != '"') return false;
-    p++;
-
-    size_t o = 0u;
-    while (*p && *p != '"' && o + 1u < cap) {
-        if (*p == '\\' && p[1]) {
-            p++;
-            if (*p == 'n')      out[o++] = ' ';
-            else if (*p == 't') out[o++] = ' ';
-            else if (*p == 'r') { /* skip */ }
-            else                out[o++] = *p;
-            p++;
-        } else {
-            out[o++] = *p++;
-        }
-    }
-    out[o] = '\0';
     rosie_str_trim_inplace(out);
     return out[0] != '\0';
 }
@@ -150,17 +117,21 @@ bool rosie_wf_recover_parse_plan(const char *raw_response, RosieWfRecoveryPlan *
     const char *obj = strchr(scan, '{');
     if (!obj) return false;
 
+    /* Scope nested `"anchor": { ... }` cleanly while staying backwards-compatible with flat JSON */
+    const char *anchor_obj = rosie_json_find_key_shallow(obj, "anchor");
+    if (!anchor_obj || *anchor_obj != '{') anchor_obj = obj;
+
     char kind_s[48] = "";
     char act_s[48]  = "";
-    (void)extract_json_str(obj, "kind", kind_s, sizeof(kind_s));
-    (void)extract_json_str(obj, "diagnosis", plan_out->diagnosis, sizeof(plan_out->diagnosis));
-    (void)extract_json_str(obj, "action", act_s, sizeof(act_s));
-    (void)extract_json_str(obj, "key", plan_out->key, sizeof(plan_out->key));
-    (void)extract_json_str(obj, "target", plan_out->target, sizeof(plan_out->target));
-    (void)extract_json_str(obj, "role", plan_out->anchor.role, sizeof(plan_out->anchor.role));
-    (void)extract_json_str(obj, "aria_label", plan_out->anchor.aria_label, sizeof(plan_out->anchor.aria_label));
-    (void)extract_json_str(obj, "text_hint", plan_out->anchor.text_hint, sizeof(plan_out->anchor.text_hint));
-    (void)extract_json_str(obj, "landmark", plan_out->anchor.landmark, sizeof(plan_out->anchor.landmark));
+    (void)extract_json_str_trimmed(obj, "kind", kind_s, sizeof(kind_s));
+    (void)extract_json_str_trimmed(obj, "diagnosis", plan_out->diagnosis, sizeof(plan_out->diagnosis));
+    (void)extract_json_str_trimmed(obj, "action", act_s, sizeof(act_s));
+    (void)extract_json_str_trimmed(obj, "key", plan_out->key, sizeof(plan_out->key));
+    (void)extract_json_str_trimmed(obj, "target", plan_out->target, sizeof(plan_out->target));
+    (void)extract_json_str_trimmed(anchor_obj, "role", plan_out->anchor.role, sizeof(plan_out->anchor.role));
+    (void)extract_json_str_trimmed(anchor_obj, "aria_label", plan_out->anchor.aria_label, sizeof(plan_out->anchor.aria_label));
+    (void)extract_json_str_trimmed(anchor_obj, "text_hint", plan_out->anchor.text_hint, sizeof(plan_out->anchor.text_hint));
+    (void)extract_json_str_trimmed(anchor_obj, "landmark", plan_out->anchor.landmark, sizeof(plan_out->anchor.landmark));
 
     if (rosie_str_ieq(kind_s, "dismiss_modal") || rosie_str_ieq(kind_s, "modal") ||
         rosie_str_ieq(kind_s, "popup")) {

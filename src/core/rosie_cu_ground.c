@@ -1,6 +1,8 @@
 /* Pure C17 Platform-Agnostic Model-Driven Visual Tool-Cortex (v3.1 — Zero Brittle Heuristics). */
 #include "core/rosie_cu_ground.h"
 
+#include "core/rosie_base.h"
+
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -1424,24 +1426,8 @@ static const char *const k_sys_geom_router =
 
 static bool extract_json_str_field(const char *src, const char *key, char *out, size_t cap) {
     if (!src || !key || !out || cap == 0u) return false;
-    out[0] = '\0';
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(src, pat);
-    if (!p) return false;
-    const char *colon = strchr(p + strlen(pat), ':');
-    if (!colon) return false;
-    const char *q = colon + 1;
-    while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
-    if (*q != '"') return false;
-    q++;
-    size_t n = 0u;
-    while (*q && *q != '"' && n + 1u < cap) {
-        if (*q == '\\' && q[1]) q++;
-        out[n++] = *q++;
-    }
-    out[n] = '\0';
-    return n > 0u;
+    const char *obj = strchr(src, '{');
+    return rosie_json_get_str(obj ? obj : src, key, out, cap) && out[0] != '\0';
 }
 
 static RosieGeomAnchor parse_geom_anchor_str(const char *s) {

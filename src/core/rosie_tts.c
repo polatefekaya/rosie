@@ -132,20 +132,10 @@ bool rosie_tts_engine_dir(const char *engine_name, char *out, size_t cap) {
 
 static void extract_json_str_field(const char *json, const char *key, char *out, size_t cap) {
     if (!json || !key || !out || cap == 0u) return;
-    char pat[80];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return;
-    p += strlen(pat);
-    while (*p && (*p == ' ' || *p == '\t' || *p == ':' || *p == '\r' || *p == '\n')) p++;
-    if (*p != '"') return;
-    p++;
-    size_t w = 0u;
-    while (*p && *p != '"' && w + 1u < cap) {
-        if (*p == '\\' && p[1]) p++;
-        out[w++] = *p++;
+    char tmp[256];
+    if (rosie_json_get_str(json, key, tmp, sizeof(tmp)) && tmp[0]) {
+        rosie_strlcpy(out, tmp, cap);
     }
-    out[w] = '\0';
 }
 
 bool rosie_tts_engine_probe(const char *engine_name, RosieTtsEngineInfo *out) {

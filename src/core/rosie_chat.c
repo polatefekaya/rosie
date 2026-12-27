@@ -430,50 +430,16 @@ void rosie_chat_sanitize_speech(const char *raw, char *out, size_t out_cap) {
 }
 
 static bool chat_extract_json_str(const char *s, const char *key, char *out, size_t cap) {
-    if (!s || !key || !out || cap == 0) return false;
-    out[0] = '\0';
-    char pat[48];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(s, pat);
-    if (!p) return false;
-    p += strlen(pat);
-    while (*p && (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r')) p++;
-    if (*p != '"') return false;
-    p++;
-    size_t n = 0;
-    while (*p && *p != '"' && n + 1 < cap) {
-        if (*p == '\\' && p[1]) {
-            p++;
-            if (*p == 'n' || *p == 'r' || *p == 't') out[n++] = ' ';
-            else if (*p == '"' || *p == '\\' || *p == '/') out[n++] = *p;
-            else out[n++] = *p;
-        } else {
-            out[n++] = *p;
-        }
-        p++;
+    if (!rosie_json_get_str(s, key, out, cap)) return false;
+    for (char *q = out; *q; q++) {
+        if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
     }
-    out[n] = '\0';
     rosie_str_trim_inplace(out);
     return true;
 }
 
 static bool chat_extract_json_bool(const char *s, const char *key, bool *out) {
-    if (!s || !key || !out) return false;
-    char pat[48];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(s, pat);
-    if (!p) return false;
-    p += strlen(pat);
-    while (*p && (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r')) p++;
-    if (strncmp(p, "true", 4) == 0) {
-        *out = true;
-        return true;
-    }
-    if (strncmp(p, "false", 5) == 0) {
-        *out = false;
-        return true;
-    }
-    return false;
+    return rosie_json_get_bool(s, key, out);
 }
 
 /* Locate the LAST JSON object `{...}` containing any recognized chat schema key. */

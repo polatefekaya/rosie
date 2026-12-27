@@ -1161,29 +1161,89 @@ static void lx_prepare_vram_for_brain(RosieLinuxAgent *la, const VoxConfig *cfg)
     }
 }
 
-static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char *user_prompt,
-                                  RosieVisionStreamCb on_partial, void *stream_ud,
-                                  char *raw_out, size_t raw_cap) {
-    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
-    if (!la || !sys_prompt || !user_prompt || !raw_out || raw_cap == 0) return false;
+/* Unified Multimodal Vision helper (DRY):
+ * Handles optional bilinear downscaling, cooperative VRAM eviction under `vram_slot_mu`,
+ * Dynamic Brain Vision (`Qwen3.5-9B`) -> idle unload timer, and resident Gemma 4 Vision fallback. */
+static bool lx_ask_multimodal_vision(RosieLinuxAgent *la, const VoxConfig *cfg_copy,
+                                     const uint8_t *rgb, int32_t W, int32_t H,
+                                     int32_t target_w, int32_t target_h, int32_t max_edge,
+                                     const char *sys_prompt, const char *user_prompt,
+                                     float temp, int max_tok,
+                                     char *out, size_t out_cap, double *tot_ms_out) {
+    if (!la || !cfg_copy || !rgb || W <= 0 || H <= 0 || !sys_prompt || !user_prompt ||
+        !out || out_cap == 0u) {
+        return false;
+    }
+    out[0] = '\0';
+    if (tot_ms_out) *tot_ms_out = 0.0;
+
+    int32_t dw = (target_w > 0) ? target_w : W;
+    int32_t dh = (target_h > 0) ? target_h : H;
+    if (target_w <= 0 && target_h <= 0 && max_edge > 0 && (dw > max_edge || dh > max_edge)) {
+        if (dw >= dh) { dh = (int32_t)((int64_t)dh * max_edge / dw); dw = max_edge; }
+        else          { dw = (int32_t)((int64_t)dw * max_edge / dh); dh = max_edge; }
+        if (dw < 32) dw = 32;
+        if (dh < 32) dh = 32;
+    }
+
+    uint8_t *resized = NULL;
+    const uint8_t *use_rgb = rgb;
+    if (dw != W || dh != H) {
+        resized = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
+        if (!resized || !rosie_cu_rgb_resize_bilinear(rgb, W, H, resized, dw, dh)) {
+            free(resized);
+            return false;
+        }
+        use_rgb = resized;
+    }
+
+    int64_t t0 = rosie_time_monotonic_us();
+    bool ok = false;
+    if (la->brain && rosie_vision_specialist_has_vision(la->brain)) {
+        pthread_mutex_lock(&la->vram_slot_mu);
+        lx_prepare_vram_for_brain(la, cfg_copy);
+        ok = rosie_vision_specialist_ask_vision(la->brain, use_rgb, dw, dh, sys_prompt,
+                                                user_prompt, temp, max_tok, false, out, out_cap);
+        pthread_mutex_unlock(&la->vram_slot_mu);
+        if (ok && out[0]) {
+            if (tot_ms_out) *tot_ms_out = (double)(rosie_time_monotonic_us() - t0) / 1000.0;
+            g_idle_add_full(G_PRIORITY_DEFAULT, schedule_brain_idle_main, la, NULL);
+        } else {
+            ok = false;
+        }
+    }
+#ifdef ROSIE_HAS_MTMD
+    if (!ok) {
+        RosieScreenImage simg = { .rgb = use_rgb, .width = dw, .height = dh };
+        double enc_ms = 0.0, g_tot_ms = 0.0;
+        char *resp = rosie_gemma_generate_vision(cfg_copy, sys_prompt, user_prompt,
+                                                 &simg, temp, max_tok, &enc_ms, &g_tot_ms);
+        if (resp && *resp) {
+            rosie_strlcpy(out, resp, out_cap);
+            if (tot_ms_out) *tot_ms_out = g_tot_ms;
+            ok = true;
+        }
+        free(resp);
+    }
+#endif
+    free(resized);
+    return ok && out[0] != '\0';
+}
+
+/* Unified explicit-mode LLM dispatcher (never guesses vision attachment via prompt substrings!). */
+static bool lx_llm_dispatch(RosieLinuxAgent *la, const char *sys_prompt, const char *user_prompt,
+                            bool attach_screen, bool is_chat, bool use_chat_think,
+                            float temp, int max_tok,
+                            RosieVisionStreamCb on_partial, void *stream_ud,
+                            char *raw_out, size_t raw_cap) {
+    if (!la || !sys_prompt || !user_prompt || !raw_out || raw_cap == 0u) return false;
+    raw_out[0] = '\0';
 
     pthread_mutex_lock(&la->cfg_mu);
     VoxConfig cfg_copy = la->cfg;
     RosieRemoteClient *rcli = la->remote_cli;
     pthread_mutex_unlock(&la->cfg_mu);
-
-    bool is_planner      = (strstr(sys_prompt, "task planner") != NULL ||
-                            strstr(sys_prompt, "mission splitter") != NULL ||
-                            strstr(sys_prompt, "live task controller") != NULL);
-    bool is_skill_author = (strstr(sys_prompt, "Rosie Skill Markdown") != NULL);
-    bool is_chat         = (strstr(sys_prompt, "voice companion running on the user's computer") != NULL ||
-                            strstr(sys_prompt, "continuous hands-free voice chat") != NULL);
-    bool is_chat_grounded = (is_chat && strstr(user_prompt, "VISUAL_CONTEXT (") != NULL);
-    bool use_chat_think  = (is_chat && !is_chat_grounded && cfg_copy.llm_chat_thinking);
     if (use_chat_think) cfg_copy.llm_disable_thinking = false;
-    float temp           = (is_chat && !is_chat_grounded) ? 0.35f : 0.0f;
-    int  max_tok         = is_skill_author ? 900 : (use_chat_think ? 720 : (is_chat ? 520 : 380));
-    (void)is_planner;
 
     /* Milestone 16: Transparent VWP1 GPU offloading when thin-client Remote mode is connected! */
     if (rcli && (rosie_remote_get_caps(rcli) & VWP_CAP_LLM)) {
@@ -1195,92 +1255,104 @@ static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char 
         }
     }
 
-    char *resp = NULL;
-    bool use_brain = (la->brain && rosie_vision_specialist_available(la->brain));
-    bool want_step_vision = (!is_planner && !is_skill_author && !is_chat);
-    if (want_step_vision && !la->last_rgb_veiled) {
-        uint8_t *vrgb = NULL;
-        int32_t vw0 = 0, vh0 = 0;
-        if (capture_rgb_veiled(la, &vrgb, &vw0, &vh0)) {
-            free(la->last_rgb);
-            la->last_rgb        = vrgb;
-            la->last_w          = vw0;
-            la->last_h          = vh0;
-            la->last_rgb_us     = rosie_time_monotonic_us();
-            la->last_rgb_veiled = true;
+    if (attach_screen) {
+        if (!la->last_rgb_veiled) {
+            uint8_t *vrgb = NULL;
+            int32_t vw0 = 0, vh0 = 0;
+            if (capture_rgb_veiled(la, &vrgb, &vw0, &vh0)) {
+                free(la->last_rgb);
+                la->last_rgb        = vrgb;
+                la->last_w          = vw0;
+                la->last_h          = vh0;
+                la->last_rgb_us     = rosie_time_monotonic_us();
+                la->last_rgb_veiled = true;
+            }
         }
-    }
-    if (use_brain) {
-        char bbuf[4096] = "";
-        bool got_brain = false;
-        pthread_mutex_lock(&la->vram_slot_mu);
-        lx_prepare_vram_for_brain(la, &cfg_copy);
-        if (want_step_vision &&
-            rosie_vision_specialist_has_vision(la->brain) &&
-            la->last_rgb && la->last_w > 0 && la->last_h > 0) {
+        if (la->last_rgb && la->last_w > 0 && la->last_h > 0) {
             bool sparse_ui = (la->last_scene.n_nodes < 3u ||
                               strstr(user_prompt, "A11Y_ELEMENTS: (none") != NULL);
             int32_t vw = 0, vh = 0;
             rosie_cu_planner_frame_dims(la->last_w, la->last_h, sparse_ui, &vw, &vh);
-            uint8_t *vbuf = (vw > 0 && vh > 0) ? (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u) : NULL;
-            if (vbuf) {
-                if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
-                    got_brain = rosie_vision_specialist_ask_vision(
-                        la->brain, vbuf, vw, vh, sys_prompt, user_prompt,
-                        temp, max_tok, false, bbuf, sizeof(bbuf));
-                }
-                free(vbuf);
+            if (lx_ask_multimodal_vision(la, &cfg_copy, la->last_rgb, la->last_w, la->last_h,
+                                         vw, vh, 0, sys_prompt, user_prompt, temp, max_tok,
+                                         raw_out, raw_cap, NULL)) {
+                fprintf(stderr, "rosie-agent: decide [%s] -> %.200s\n",
+                        (la->brain && rosie_vision_specialist_is_loaded(la->brain))
+                            ? rosie_vision_specialist_model_name(la->brain) : "resident",
+                        raw_out);
+                fflush(stderr);
+                return true;
             }
         }
-        if (!got_brain) {
-            got_brain = rosie_vision_specialist_ask_text_stream(
-                la->brain, sys_prompt, user_prompt,
-                temp, max_tok, false, on_partial, stream_ud, bbuf, sizeof(bbuf));
-        }
+    }
+
+    /* Text-only path: Dynamic Brain slot -> resident Gemma 4 E4B -> fallback LLM backend */
+    if (la->brain && rosie_vision_specialist_available(la->brain)) {
+        pthread_mutex_lock(&la->vram_slot_mu);
+        lx_prepare_vram_for_brain(la, &cfg_copy);
+        bool got_brain = rosie_vision_specialist_ask_text_stream(
+            la->brain, sys_prompt, user_prompt,
+            temp, max_tok, false, on_partial, stream_ud, raw_out, raw_cap);
         pthread_mutex_unlock(&la->vram_slot_mu);
-        if (got_brain && bbuf[0]) {
-            resp = rosie_strdup(bbuf);
+        if (got_brain && raw_out[0]) {
             g_idle_add_full(G_PRIORITY_DEFAULT, schedule_brain_idle_main, la, NULL);
+            fprintf(stderr, "rosie-agent: decide [%s] -> %.200s\n",
+                    rosie_vision_specialist_model_name(la->brain), raw_out);
+            fflush(stderr);
+            return true;
         }
     }
+
+    char *resp = NULL;
 #ifdef ROSIE_HAS_MTMD
-    /* Fallback to resident Gemma 4 E4B when Dynamic Brain Slot is disabled or unavailable! */
-    if (!resp && want_step_vision && la->last_rgb && la->last_w > 0 && la->last_h > 0) {
-        bool sparse_ui = (la->last_scene.n_nodes < 3u ||
-                          strstr(user_prompt, "A11Y_ELEMENTS: (none") != NULL);
-        int32_t vw = 0, vh = 0;
-        rosie_cu_planner_frame_dims(la->last_w, la->last_h, sparse_ui, &vw, &vh);
-        uint8_t *vbuf = (vw > 0 && vh > 0) ? (uint8_t *)malloc((size_t)vw * (size_t)vh * 3u) : NULL;
-        if (vbuf) {
-            if (rosie_cu_rgb_resize_bilinear(la->last_rgb, la->last_w, la->last_h, vbuf, vw, vh)) {
-                RosieScreenImage simg = { .rgb = vbuf, .width = vw, .height = vh };
-                resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt, user_prompt,
-                                                   &simg, temp, max_tok, NULL, NULL);
-            }
-            free(vbuf);
-        }
-    }
-    if (!resp) {
-        resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt,
-                                         temp, max_tok, on_partial, stream_ud);
-    }
+    resp = rosie_gemma_generate_text(&cfg_copy, sys_prompt, user_prompt,
+                                     temp, max_tok, on_partial, stream_ud);
 #else
-    if (!resp) {
-        const VoxLlmBackend *llm = vox_llm_backend();
-        if (llm && llm->transform) {
-            resp = llm->transform(&cfg_copy, user_prompt, sys_prompt, is_chat ? "chat" : "agent", NULL, NULL);
-        }
+    const VoxLlmBackend *llm = vox_llm_backend();
+    if (llm && llm->transform) {
+        resp = llm->transform(&cfg_copy, user_prompt, sys_prompt, is_chat ? "chat" : "agent", NULL, NULL);
     }
 #endif
+    (void)is_chat;
     if (!resp) return false;
     rosie_strlcpy(raw_out, resp, raw_cap);
-    fprintf(stderr, "rosie-agent: decide [%s] -> %.200s\n",
-            (use_brain && rosie_vision_specialist_is_loaded(la->brain))
-                ? rosie_vision_specialist_model_name(la->brain) : "resident",
-            resp);
+    fprintf(stderr, "rosie-agent: decide [resident] -> %.200s\n", resp);
     fflush(stderr);
     free(resp);
     return true;
+}
+
+/* Explicit zero-vision text call for background workflows, DOM healing, and browser diagnosis. */
+static bool lx_ask_text_only(RosieLinuxAgent *la, const char *sys_prompt, const char *user_prompt,
+                             int max_tok, char *raw_out, size_t raw_cap) {
+    return lx_llm_dispatch(la, sys_prompt, user_prompt, false, false, false,
+                           0.0f, max_tok > 0 ? max_tok : 320, NULL, NULL, raw_out, raw_cap);
+}
+
+static bool lx_decide_next_stream(void *ctx, const char *sys_prompt, const char *user_prompt,
+                                  RosieVisionStreamCb on_partial, void *stream_ud,
+                                  char *raw_out, size_t raw_cap) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la || !sys_prompt || !user_prompt || !raw_out || raw_cap == 0u) return false;
+
+    pthread_mutex_lock(&la->cfg_mu);
+    bool chat_think_cfg = la->cfg.llm_chat_thinking;
+    pthread_mutex_unlock(&la->cfg_mu);
+
+    bool is_planner      = (strstr(sys_prompt, "task planner") != NULL ||
+                            strstr(sys_prompt, "mission splitter") != NULL ||
+                            strstr(sys_prompt, "live task controller") != NULL);
+    bool is_skill_author = (strstr(sys_prompt, "Rosie Skill Markdown") != NULL);
+    bool is_chat         = (strstr(sys_prompt, "voice companion running on the user's computer") != NULL ||
+                            strstr(sys_prompt, "continuous hands-free voice chat") != NULL);
+    bool is_chat_grounded = (is_chat && strstr(user_prompt, "VISUAL_CONTEXT (") != NULL);
+    bool use_chat_think  = (is_chat && !is_chat_grounded && chat_think_cfg);
+    bool attach_screen   = (!is_planner && !is_skill_author && !is_chat);
+    float temp           = (is_chat && !is_chat_grounded) ? 0.35f : 0.0f;
+    int  max_tok         = is_skill_author ? 900 : (use_chat_think ? 720 : (is_chat ? 520 : 380));
+
+    return lx_llm_dispatch(la, sys_prompt, user_prompt, attach_screen, is_chat, use_chat_think,
+                           temp, max_tok, on_partial, stream_ud, raw_out, raw_cap);
 }
 
 static bool lx_decide_next(void *ctx, const char *sys_prompt, const char *user_prompt,
@@ -1994,34 +2066,17 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
     if (ocr_ctx.data && ocr_ctx.len > 0u) {
         rosie_str_append_fmt(&full_q, "\n\nEXACT_VISIBLE_TEXT:\n%s", ocr_ctx.data);
     }
-    RosieScreenImage simg = { .rgb = vbuf, .width = dw, .height = dh };
-    double enc_ms = 0.0, tot_ms = 0.0;
-    char *resp = NULL;
-    if (la->brain && rosie_vision_specialist_has_vision(la->brain)) {
-        int64_t bt0 = rosie_time_monotonic_us();
-        char bbuf[1024] = "";
-        pthread_mutex_lock(&la->vram_slot_mu);
-        lx_prepare_vram_for_brain(la, &cfg_copy);
-        bool bok = rosie_vision_specialist_ask_vision(la->brain, vbuf, dw, dh, k_look_sys,
-                                                      full_q.data ? full_q.data : q,
-                                                      0.0f, 260, false, bbuf, sizeof(bbuf));
-        pthread_mutex_unlock(&la->vram_slot_mu);
-        if (bok && bbuf[0]) {
-            resp = rosie_strdup(bbuf);
-            tot_ms = (double)(rosie_time_monotonic_us() - bt0) / 1000.0;
-            g_idle_add_full(G_PRIORITY_DEFAULT, schedule_brain_idle_main, la, NULL);
-        }
-    }
-    if (!resp) {
-        resp = rosie_gemma_generate_vision(&cfg_copy, k_look_sys, full_q.data ? full_q.data : q,
-                                           &simg, 0.0f, 260, &enc_ms, &tot_ms);
-    }
+    double tot_ms = 0.0;
+    char vresp[1024] = "";
+    bool vok = lx_ask_multimodal_vision(la, &cfg_copy, vbuf, dw, dh, dw, dh, 0,
+                                        k_look_sys, full_q.data ? full_q.data : q,
+                                        0.0f, 260, vresp, sizeof(vresp), &tot_ms);
     rosie_str_clear(&full_q);
-    if (resp && *resp) {
-        rosie_str_trim_inplace(resp);
+    if (vok && vresp[0]) {
+        rosie_str_trim_inplace(vresp);
         /* Strip stray markdown stars/backticks for clean TTS speech */
         size_t o = 0;
-        for (const char *p = resp; *p && o + 1u < answer_cap; p++) {
+        for (const char *p = vresp; *p && o + 1u < answer_cap; p++) {
             if (*p == '*' || *p == '`') continue;
             answer_out[o++] = (*p == '\n' || *p == '\r') ? ' ' : *p;
         }
@@ -2031,7 +2086,6 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
         fprintf(stderr, "rosie-agent: look_screen(%dx%d, ocr=%zuB, %.0fms) -> %.120s\n",
                 dw, dh, ocr_ctx.len, tot_ms, answer_out);
     }
-    free(resp);
 #else
     (void)cfg_copy;
     (void)question;
@@ -3400,76 +3454,41 @@ static bool wf_is_cancelled(void *ctx) {
     return atomic_load(&ec->la->active_wfs[ec->slot_idx].cancel_req);
 }
 
-static bool wf_get_window_rect_hypr(const char *app_id_opt, RosieCuRect *rect_out) {
-    if (!rect_out) return false;
-    memset(rect_out, 0, sizeof(*rect_out));
-    ensure_hyprland_sig_env();
-    const char *argv[] = { "hyprctl", "activewindow", "-j", NULL };
-    int rc = -1;
-    g_autofree char *raw = spawn_capture_stdout(argv, &rc);
-    if (rc != 0 || !raw || !*raw) return false;
-
-    g_autoptr(JsonParser) parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, raw, -1, NULL)) return false;
-    JsonNode *root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return false;
-    JsonObject *obj = json_node_get_object(root);
-
-    if (app_id_opt && *app_id_opt && json_object_has_member(obj, "class")) {
-        const char *cls = json_object_get_string_member(obj, "class");
-        if (cls && *cls) {
-            char *cl = rosie_utf8_tolower(cls);
-            char *al = rosie_utf8_tolower(app_id_opt);
-            bool match = (cl && al && (strstr(cl, al) != NULL || strstr(al, cl) != NULL));
-            free(cl);
-            free(al);
-            if (!match) return false;
-        }
-    }
-    if (!json_object_has_member(obj, "at") || !json_object_has_member(obj, "size")) return false;
-    JsonArray *at = json_object_get_array_member(obj, "at");
-    JsonArray *sz = json_object_get_array_member(obj, "size");
-    if (!at || !sz || json_array_get_length(at) < 2u || json_array_get_length(sz) < 2u) return false;
-
-    int32_t x = (int32_t)json_array_get_int_element(at, 0u);
-    int32_t y = (int32_t)json_array_get_int_element(at, 1u);
-    int32_t w = (int32_t)json_array_get_int_element(sz, 0u);
-    int32_t h = (int32_t)json_array_get_int_element(sz, 1u);
-    if (w <= 0 || h <= 0) return false;
-    rect_out->x = x;
-    rect_out->y = y;
-    rect_out->w = w;
-    rect_out->h = h;
-    return true;
-}
-
 static bool wf_get_window_rect(void *ctx, const char *app_id_opt, RosieCuRect *rect_out) {
     (void)ctx;
-    return wf_get_window_rect_hypr(app_id_opt, rect_out);
+    if (!rect_out) return false;
+    memset(rect_out, 0, sizeof(*rect_out));
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    bool ok = false;
+    if (wctx.has_rect && wctx.w > 0 && wctx.h > 0) {
+        bool cls_ok = true;
+        if (app_id_opt && *app_id_opt && wctx.app_class && *wctx.app_class) {
+            char *cl = rosie_utf8_tolower(wctx.app_class);
+            char *al = rosie_utf8_tolower(app_id_opt);
+            cls_ok = (cl && al && (strstr(cl, al) != NULL || strstr(al, cl) != NULL));
+            free(cl);
+            free(al);
+        }
+        if (cls_ok) {
+            rect_out->x = wctx.x;
+            rect_out->y = wctx.y;
+            rect_out->w = wctx.w;
+            rect_out->h = wctx.h;
+            ok = true;
+        }
+    }
+    vox_compositor_clear(&wctx);
+    return ok;
 }
 
 static bool wf_is_user_busy(void *ctx) {
     (void)ctx;
-    ensure_hyprland_sig_env();
-    const char *argv[] = { "hyprctl", "activewindow", "-j", NULL };
-    int rc = -1;
-    g_autofree char *raw = spawn_capture_stdout(argv, &rc);
-    if (rc != 0 || !raw || !*raw) return false;
-
-    g_autoptr(JsonParser) parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, raw, -1, NULL)) return false;
-    JsonNode *root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return false;
-    JsonObject *obj = json_node_get_object(root);
-    if (json_object_has_member(obj, "fullscreen")) {
-        JsonNode *fn = json_object_get_member(obj, "fullscreen");
-        if (JSON_NODE_HOLDS_VALUE(fn)) {
-            GType gt = json_node_get_value_type(fn);
-            if (gt == G_TYPE_BOOLEAN && json_node_get_boolean(fn)) return true;
-            if ((gt == G_TYPE_INT64 || gt == G_TYPE_INT) && json_node_get_int(fn) != 0) return true;
-        }
-    }
-    return false;
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    bool busy = wctx.fullscreen;
+    vox_compositor_clear(&wctx);
+    return busy;
 }
 
 static bool wf_bg_tab(void *ctx, const char *url, bool reuse, int32_t *tab_id_out, int timeout_ms) {
@@ -3546,8 +3565,7 @@ static bool wf_heal_browser_anchor(void *ctx, int32_t tab_id, const char *fallba
         "TARGET_INTENT. Reply ONLY with the integer index (or 0 if absent).";
 
     char raw[64] = "";
-    bool ok_llm = lx_decide_next_stream(la, k_heal_sys, prompt.data ? prompt.data : "", NULL, NULL,
-                                        raw, sizeof(raw));
+    bool ok_llm = lx_ask_text_only(la, k_heal_sys, prompt.data ? prompt.data : "", 48, raw, sizeof(raw));
     rosie_str_clear(&prompt);
     if (!ok_llm) { free(sc); return false; }
 
@@ -3667,14 +3685,14 @@ static bool wf_think_local(void *ctx, const char *prompt, char *out, size_t out_
     static const char *const k_wf_think_sys =
         "You are a bounded step inside a deterministic Rosie workflow. Answer the prompt directly, "
         "concisely, and with plain text only (no markdown fences, no commentary).";
-    return lx_decide_next_stream(la, k_wf_think_sys, prompt, NULL, NULL, out, out_cap);
+    return lx_ask_text_only(la, k_wf_think_sys, prompt, 380, out, out_cap);
 }
 
 /* Stuck-Step Vision/Brain Escalator for Linux Host:
- *   - Browser BG Lane: inspects live background `tab_id` DOM elements + visible text (0 focus steal!)
- *     and asks Dynamic Brain (`Qwen3.5-9B`) to diagnose any modal/popup/login wall.
+ *   - Browser BG Lane: inspects live background `tab_id` DOM elements + visible text (0 focus steal,
+ *     0 desktop screenshot!) and asks Dynamic Brain (`Qwen3.5-9B`) to diagnose any modal/login wall.
  *   - Native Desktop Lane: captures a clean veiled screenshot (Rosie invisible!) + PP-OCRv4 text and
- *     asks Multimodal Vision (`Qwen3.5-9B` vision -> Gemma 4 Vision fallback) what is blocking the UI! */
+ *     calls shared `lx_ask_multimodal_vision()`! */
 static bool wf_diagnose_stuck_step(void *ctx, bool is_browser, int32_t tab_id,
                                    const char *sys_prompt, const char *user_prompt,
                                    char *raw_json_out, size_t raw_cap) {
@@ -3704,17 +3722,17 @@ static bool wf_diagnose_stuck_step(void *ctx, bool is_browser, int32_t tab_id,
                 rosie_str_append_fmt(&enriched, "VISIBLE_TEXT:\n%.650s\n", page_txt);
             }
         }
-        bool ok = lx_decide_next_stream(la, sys_prompt, enriched.data ? enriched.data : user_prompt,
-                                        NULL, NULL, raw_json_out, raw_cap);
+        bool ok = lx_ask_text_only(la, sys_prompt, enriched.data ? enriched.data : user_prompt,
+                                   260, raw_json_out, raw_cap);
         rosie_str_clear(&enriched);
         return ok;
     }
 
-    /* Native Lane: veiled full-screen visual capture + PP-OCRv4 context -> Multimodal Vision! */
+    /* Native Lane: veiled full-screen visual capture + PP-OCRv4 context -> unified Multimodal Vision! */
     uint8_t *rgb = NULL;
     int32_t W = 0, H = 0;
     if (!capture_rgb_veiled(la, &rgb, &W, &H) || !rgb || W <= 0 || H <= 0) {
-        return lx_decide_next_stream(la, sys_prompt, user_prompt, NULL, NULL, raw_json_out, raw_cap);
+        return lx_ask_text_only(la, sys_prompt, user_prompt, 260, raw_json_out, raw_cap);
     }
 
     char ocr_snippet[700] = "";
@@ -3726,51 +3744,17 @@ static bool wf_diagnose_stuck_step(void *ctx, bool is_browser, int32_t tab_id,
         rosie_str_append_fmt(&enriched, "\nVISIBLE_SCREEN_OCR:\n%.650s\n", ocr_snippet);
     }
 
-    int32_t dw = W, dh = H;
-    const int32_t max_edge = 1280;
-    if (dw > max_edge || dh > max_edge) {
-        if (dw >= dh) { dh = (int32_t)((int64_t)dh * max_edge / dw); dw = max_edge; }
-        else          { dw = (int32_t)((int64_t)dw * max_edge / dh); dh = max_edge; }
-        if (dw < 32) dw = 32;
-        if (dh < 32) dh = 32;
-    }
-    uint8_t *vbuf = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
-    bool r_ok = vbuf && rosie_cu_rgb_resize_bilinear(rgb, W, H, vbuf, dw, dh);
-    free(rgb);
-
     pthread_mutex_lock(&la->cfg_mu);
     VoxConfig cfg_copy = la->cfg;
     pthread_mutex_unlock(&la->cfg_mu);
 
-    bool ok = false;
-    if (r_ok && la->brain && rosie_vision_specialist_has_vision(la->brain)) {
-        pthread_mutex_lock(&la->vram_slot_mu);
-        lx_prepare_vram_for_brain(la, &cfg_copy);
-        ok = rosie_vision_specialist_ask_vision(la->brain, vbuf, dw, dh, sys_prompt,
-                                                enriched.data ? enriched.data : user_prompt,
-                                                0.0f, 260, false, raw_json_out, raw_cap);
-        pthread_mutex_unlock(&la->vram_slot_mu);
-        if (ok && raw_json_out[0]) {
-            g_idle_add_full(G_PRIORITY_DEFAULT, schedule_brain_idle_main, la, NULL);
-        }
-    }
-#ifdef ROSIE_HAS_MTMD
-    if (!ok && r_ok) {
-        RosieScreenImage simg = { .rgb = vbuf, .width = dw, .height = dh };
-        char *resp = rosie_gemma_generate_vision(&cfg_copy, sys_prompt,
-                                                 enriched.data ? enriched.data : user_prompt,
-                                                 &simg, 0.0f, 260, NULL, NULL);
-        if (resp && *resp) {
-            rosie_strlcpy(raw_json_out, resp, raw_cap);
-            ok = true;
-        }
-        free(resp);
-    }
-#endif
-    free(vbuf);
+    bool ok = lx_ask_multimodal_vision(la, &cfg_copy, rgb, W, H, 0, 0, 1280,
+                                       sys_prompt, enriched.data ? enriched.data : user_prompt,
+                                       0.0f, 260, raw_json_out, raw_cap, NULL);
+    free(rgb);
     if (!ok) {
-        ok = lx_decide_next_stream(la, sys_prompt, enriched.data ? enriched.data : user_prompt,
-                                   NULL, NULL, raw_json_out, raw_cap);
+        ok = lx_ask_text_only(la, sys_prompt, enriched.data ? enriched.data : user_prompt,
+                              260, raw_json_out, raw_cap);
     }
     rosie_str_clear(&enriched);
     return ok && raw_json_out[0] != '\0';
@@ -4092,8 +4076,8 @@ static void *wf_picker_thread(void *arg) {
          * 3) Extract PP-OCRv4 text inside crop + compute resolution-independent dHash64! */
         VoxWindowContext wctx = {0};
         vox_compositor_query_active(&wctx);
-        RosieCuRect win_rect = { 0, 0, 0, 0 };
-        bool has_win = wf_get_window_rect_hypr(wctx.app_class, &win_rect);
+        RosieCuRect win_rect = { wctx.x, wctx.y, wctx.w, wctx.h };
+        bool has_win = (wctx.has_rect && wctx.w > 0 && wctx.h > 0);
         const char *sargv[] = {
             "slurp", "-b", "00000044", "-c", "E3576DFF", "-w", "2", "-f", "%x %y %w %h", NULL
         };

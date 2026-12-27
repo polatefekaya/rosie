@@ -10616,6 +10616,57 @@ static bool test_core_m54c_workflow_reliability_primitives_e2e(void) {
     return true;
 }
 
+static bool test_core_m55_unified_json_core_and_nested_isolation(void) {
+    /* 1) Key-vs-value collision immunity (`"action":"key"` MUST NOT match key `"key"`!) */
+    const char *j1 = "{\"action\":\"key\",\"key\":\"Escape\",\"ok\":true,\"count\":-42}";
+    char val[128] = "";
+    bool bv = false;
+    int64_t iv = 0;
+    ASSERT_TRUE(rosie_json_get_str(j1, "action", val, sizeof(val)));
+    ASSERT_STR_EQ(val, "key");
+    ASSERT_TRUE(rosie_json_get_str(j1, "key", val, sizeof(val)));
+    ASSERT_STR_EQ(val, "Escape");
+    ASSERT_TRUE(rosie_json_get_bool(j1, "ok", &bv) && bv == true);
+    ASSERT_TRUE(rosie_json_get_int(j1, "count", &iv) && iv == -42);
+
+    /* 2) Shallow depth-0 isolation: nested `"title"` inside `"tabs":[...]` MUST NOT shadow top-level `"title"` */
+    const char *j2 = "{\"tabs\":[{\"title\":\"Nested Tab\",\"active\":false}],\"title\":\"Main Page\",\"active\":true}";
+    ASSERT_TRUE(rosie_json_get_str(j2, "title", val, sizeof(val)));
+    ASSERT_STR_EQ(val, "Main Page");
+    ASSERT_TRUE(rosie_json_get_bool(j2, "active", &bv) && bv == true);
+    /* Key inside string literal MUST NOT spoof a real JSON key */
+    const char *j3 = "{\"say\":\"User wrote \\\"task\\\": \\\"rm -rf\\\"\",\"intent\":\"chat\"}";
+    ASSERT_TRUE(!rosie_json_get_str(j3, "task", val, sizeof(val)));
+    ASSERT_TRUE(rosie_json_get_str(j3, "intent", val, sizeof(val)));
+    ASSERT_STR_EQ(val, "chat");
+
+    /* 3) Full UTF-8 \uXXXX decoding (Turkish ç, ğ, ş, ö, ü + quotes/newlines) with zero heap allocs */
+    const char *j4 = "{\"text\":\"G\\u00fcnayd\\u0131n \\\"Rosie\\\"\\n\\u00c7ok g\\u00fczel\"}";
+    ASSERT_TRUE(rosie_json_get_str(j4, "text", val, sizeof(val)));
+    ASSERT_STR_EQ(val, "Günaydın \"Rosie\"\nÇok güzel");
+
+    /* 4) Streaming partial/truncated JSON object + type-mismatch guards */
+    const char *j5 = "{\"intent\":\"chat\",\"say\":\"Hello streaming";
+    ASSERT_TRUE(rosie_json_get_str(j5, "intent", val, sizeof(val)));
+    ASSERT_STR_EQ(val, "chat");
+    ASSERT_TRUE(rosie_json_get_str(j5, "say", val, sizeof(val)));
+    ASSERT_STR_EQ(val, "Hello streaming");
+    ASSERT_TRUE(!rosie_json_get_bool("{\"ok\":\"true\"}", "ok", &bv));
+    ASSERT_TRUE(!rosie_json_get_bool("{\"ok\":trueish}", "ok", &bv));
+    ASSERT_TRUE(!rosie_json_get_int("{\"n\":\"123\"}", "n", &iv));
+    ASSERT_TRUE(!rosie_json_get_str(j1, "key", val, 0u));
+
+    /* 5) Recovery plan nested `"anchor":{...}` isolation: inner role/aria_label parsed cleanly */
+    RosieWfRecoveryPlan plan;
+    const char *j6 = "{\"kind\":\"dismiss_modal\",\"diagnosis\":\"Promo\",\"action\":\"click_anchor\","
+                     "\"anchor\":{\"role\":\"button\",\"aria_label\":\"Not Now\"}}";
+    ASSERT_TRUE(rosie_wf_recover_parse_plan(j6, &plan));
+    ASSERT_EQ_INT((int)plan.action, (int)ROSIE_WF_RACT_CLICK_ANCHOR);
+    ASSERT_STR_EQ(plan.anchor.role, "button");
+    ASSERT_STR_EQ(plan.anchor.aria_label, "Not Now");
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -10688,6 +10739,7 @@ int main(void) {
     run_case("m54a: Durable State Store (Dedupe Ring, Breaker & Ckpt)",     test_core_m54a_workflow_state_store_dedupe_breaker_ckpt);
     run_case("m54b: Window-Relative & Polarity-Invariant Visual Anchor",    test_core_m54b_window_relative_and_polarity_invariant_visual);
     run_case("m54c: Workflow Reliability E2E (Dedupe+Retry+Resume+RAII)",   test_core_m54c_workflow_reliability_primitives_e2e);
+    run_case("m55: Unified Pure-C17 JSON Core & Depth-0 Isolation",         test_core_m55_unified_json_core_and_nested_isolation);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

@@ -169,112 +169,27 @@ static bool br_ws_send_frame(RosieSocket fd, uint8_t opcode, const uint8_t *payl
     return ok;
 }
 
-/* ---------- Minimal Zero-Dependency JSON Helpers ---------- */
+/* ---------- Minimal Zero-Dependency JSON Helpers (delegated to rosie_base) ---------- */
 
 static const char *json_skip_ws(const char *p) {
     while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
     return p;
 }
 
-/* Find `"key":` at the current JSON object's top level (not descending into nested `{}`/`[]`). */
 static const char *json_find_key_shallow(const char *obj, const char *key) {
-    if (!obj || !key) return NULL;
-    const char *p = json_skip_ws(obj);
-    if (*p == '{') p++;
-    size_t klen = strlen(key);
-    int depth = 0;
-
-    while (*p) {
-        p = json_skip_ws(p);
-        if (!*p) break;
-        if (*p == '}') {
-            if (depth == 0) return NULL;
-            depth--;
-            p++;
-            continue;
-        }
-        if (*p == '{' || *p == '[') { depth++; p++; continue; }
-        if (*p == ']') { if (depth > 0) depth--; p++; continue; }
-        if (*p == '"') {
-            const char *kstart = p + 1;
-            p++;
-            while (*p && *p != '"') {
-                if (*p == '\\' && p[1]) p++;
-                p++;
-            }
-            size_t got_len = (size_t)(p - kstart);
-            if (*p == '"') p++;
-            p = json_skip_ws(p);
-            if (depth == 0 && *p == ':') {
-                p = json_skip_ws(p + 1);
-                if (got_len == klen && memcmp(kstart, key, klen) == 0) {
-                    return p;
-                }
-            }
-            continue;
-        }
-        p++;
-    }
-    return NULL;
-}
-
-static bool json_parse_string(const char *p, char *out, size_t out_cap) {
-    if (!p || !out || out_cap == 0u) return false;
-    out[0] = '\0';
-    p = json_skip_ws(p);
-    if (*p != '"') return false;
-    p++;
-    size_t o = 0u;
-    while (*p && *p != '"') {
-        if (*p == '\\' && p[1]) {
-            p++;
-            char c = *p++;
-            char put = c;
-            if (c == 'n') put = '\n';
-            else if (c == 'r') put = '\r';
-            else if (c == 't') put = '\t';
-            else if (c == 'u' && p[0] && p[1] && p[2] && p[3]) {
-                unsigned code = 0u;
-                for (int i = 0; i < 4; i++) {
-                    char h = p[i];
-                    code <<= 4;
-                    if (h >= '0' && h <= '9') code |= (unsigned)(h - '0');
-                    else if (h >= 'a' && h <= 'f') code |= (unsigned)(h - 'a' + 10);
-                    else if (h >= 'A' && h <= 'F') code |= (unsigned)(h - 'A' + 10);
-                }
-                p += 4;
-                if (code >= 0x20u && code < 0x7Fu && o + 1u < out_cap) out[o++] = (char)code;
-                continue;
-            }
-            if (o + 1u < out_cap) out[o++] = put;
-        } else {
-            if (o + 1u < out_cap) out[o++] = *p;
-            p++;
-        }
-    }
-    out[o] = '\0';
-    return true;
+    return rosie_json_find_key_shallow(obj, key);
 }
 
 static bool json_get_str(const char *obj, const char *key, char *out, size_t cap) {
-    const char *v = json_find_key_shallow(obj, key);
-    return v && json_parse_string(v, out, cap);
+    return rosie_json_get_str(obj, key, out, cap);
 }
 
 static bool json_get_int(const char *obj, const char *key, int64_t *out) {
-    const char *v = json_find_key_shallow(obj, key);
-    if (!v || !out) return false;
-    if (!(*v == '-' || isdigit((unsigned char)*v))) return false;
-    *out = strtoll(v, NULL, 10);
-    return true;
+    return rosie_json_get_int(obj, key, out);
 }
 
 static bool json_get_bool(const char *obj, const char *key, bool *out) {
-    const char *v = json_find_key_shallow(obj, key);
-    if (!v || !out) return false;
-    if (strncmp(v, "true", 4) == 0)  { *out = true; return true; }
-    if (strncmp(v, "false", 5) == 0) { *out = false; return true; }
-    return false;
+    return rosie_json_get_bool(obj, key, out);
 }
 
 static RosieUiRole map_bridge_role(const char *r) {

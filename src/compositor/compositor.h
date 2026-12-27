@@ -5,11 +5,18 @@
 #include "config.h"
 
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef struct {
-    char *app_class;   /* e.g. "kitty", "code", "discord" (heap owned) */
-    char *title;       /* focused window title (heap owned) */
-    const char *profile; /* static string: "code" | "terminal" | "chat" | "prose" */
+    char       *app_class;  /* e.g. "kitty", "code", "discord" (heap owned) */
+    char       *title;      /* focused window title (heap owned) */
+    const char *profile;    /* static string: "code" | "terminal" | "chat" | "prose" */
+    bool        has_rect;   /* true when compositor reported focused window geometry */
+    int32_t     x;
+    int32_t     y;
+    int32_t     w;
+    int32_t     h;
+    bool        fullscreen; /* true when focused window is fullscreen (Game-Guard) */
 } VoxWindowContext;
 
 /* Query the active Wayland compositor for the focused window & classify its profile. */

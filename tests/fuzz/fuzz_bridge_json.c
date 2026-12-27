@@ -1,5 +1,6 @@
 /* Clang libFuzzer + ASan/UBSan harness for untrusted Bridge / CDP / MCP JSON parsers. */
 #define _POSIX_C_SOURCE 200809L
+#include "core/rosie_base.h"
 #include "core/rosie_cu_bidi.h"
 #include "core/rosie_cu_bridge.h"
 #include "core/rosie_cu_cdp.h"
@@ -39,6 +40,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     (void)rosie_mcp_parse_tools_list_json(s, tools, ROSIE_MCP_MAX_TOOLS);
     char res_out[1024] = "";
     (void)rosie_mcp_parse_tool_result_json(s, res_out, sizeof(res_out));
+
+    /* 4. Unified pure-C17 rosie_base JSON field extractors */
+    char jstr[256] = "";
+    int64_t jint = 0;
+    bool jbool = false;
+    (void)rosie_json_get_str(s, "key", jstr, sizeof(jstr));
+    (void)rosie_json_get_str(s, "title", jstr, sizeof(jstr));
+    (void)rosie_json_get_int(s, "id", &jint);
+    (void)rosie_json_get_bool(s, "ok", &jbool);
 
     free(s);
     return 0;

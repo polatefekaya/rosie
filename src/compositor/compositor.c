@@ -53,7 +53,30 @@ const char *vox_compositor_name(void) {
 }
 
 #if ROSIE_ENABLE_HYPRLAND
+static bool hyprland_ensure_sig(void) {
+    if (g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return true;
+    const char *rt = g_get_user_runtime_dir();
+    if (!rt || !*rt) return false;
+    g_autofree char *hdir = g_build_filename(rt, "hypr", NULL);
+    GDir *d = g_dir_open(hdir, 0, NULL);
+    if (!d) return false;
+    const char *ent = NULL;
+    bool found = false;
+    while ((ent = g_dir_read_name(d)) != NULL) {
+        if (ent[0] == '.') continue;
+        g_autofree char *sock = g_build_filename(hdir, ent, ".socket.sock", NULL);
+        if (g_file_test(sock, G_FILE_TEST_EXISTS)) {
+            g_setenv("HYPRLAND_INSTANCE_SIGNATURE", ent, FALSE);
+            found = true;
+            break;
+        }
+    }
+    g_dir_close(d);
+    return found;
+}
+
 static bool query_hyprland(VoxWindowContext *ctx) {
+    if (!hyprland_ensure_sig()) return false;
     const char *argv[] = {"hyprctl", "activewindow", "-j", NULL};
     g_autofree char *out = NULL;
     int status = 0;
@@ -72,6 +95,93 @@ static bool query_hyprland(VoxWindowContext *ctx) {
     }
     if (json_object_has_member(obj, "title")) {
         ctx->title = g_strdup(json_object_get_string_member(obj, "title"));
+    }
+    if (json_object_has_member(obj, "at") && json_object_has_member(obj, "size")) {
+        JsonArray *at = json_object_get_array_member(obj, "at");
+        JsonArray *sz = json_object_get_array_member(obj, "size");
+        if (at && sz && json_array_get_length(at) >= 2u && json_array_get_length(sz) >= 2u) {
+            int32_t x = (int32_t)json_array_get_int_element(at, 0u);
+            int32_t y = (int32_t)json_array_get_int_element(at, 1u);
+            int32_t w = (int32_t)json_array_get_int_element(sz, 0u);
+            int32_t h = (int32_t)json_array_get_int_element(sz, 1u);
+            if (w > 0 && h > 0) {
+                ctx->has_rect = true;
+                ctx->x = x; ctx->y = y; ctx->w = w; ctx->h = h;
+            }
+        }
+    }
+    if (json_object_has_member(obj, "fullscreen")) {
+        JsonNode *fn = json_object_get_member(obj, "fullscreen");
+        if (JSON_NODE_HOLDS_VALUE(fn)) {
+            GType gt = json_node_get_value_type(fn);
+            if (gt == G_TYPE_BOOLEAN) ctx->fullscreen = json_node_get_boolean(fn);
+            else if (gt == G_TYPE_INT64 || gt == G_TYPE_INT) ctx->fullscreen = (json_node_get_int(fn) != 0);
+        }
+    }
+    return true;
+}
+#endif
+
+#if ROSIE_ENABLE_SWAY
+static JsonObject *sway_find_focused(JsonNode *node) {
+    if (!node || !JSON_NODE_HOLDS_OBJECT(node)) return NULL;
+    JsonObject *obj = json_node_get_object(node);
+    if (json_object_has_member(obj, "focused") && json_object_get_boolean_member(obj, "focused")) {
+        return obj;
+    }
+    static const char *const k_kids[2] = { "nodes", "floating_nodes" };
+    for (int k = 0; k < 2; k++) {
+        if (!json_object_has_member(obj, k_kids[k])) continue;
+        JsonArray *arr = json_object_get_array_member(obj, k_kids[k]);
+        if (!arr) continue;
+        guint n = json_array_get_length(arr);
+        for (guint i = 0u; i < n; i++) {
+            JsonObject *hit = sway_find_focused(json_array_get_element(arr, i));
+            if (hit) return hit;
+        }
+    }
+    return NULL;
+}
+
+static bool query_sway(VoxWindowContext *ctx) {
+    const char *argv[] = {"swaymsg", "-t", "get_tree", NULL};
+    g_autofree char *out = NULL;
+    int status = 0;
+    if (!g_spawn_sync(NULL, (char **)argv, NULL,
+                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, &out, NULL, &status, NULL) || status != 0 || !out) {
+        return false;
+    }
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, out, -1, NULL)) return false;
+    JsonObject *obj = sway_find_focused(json_parser_get_root(parser));
+    if (!obj) return false;
+    if (json_object_has_member(obj, "app_id") && !json_object_get_null_member(obj, "app_id")) {
+        ctx->app_class = g_strdup(json_object_get_string_member(obj, "app_id"));
+    } else if (json_object_has_member(obj, "window_properties")) {
+        JsonObject *wp = json_object_get_object_member(obj, "window_properties");
+        if (wp && json_object_has_member(wp, "class")) {
+            ctx->app_class = g_strdup(json_object_get_string_member(wp, "class"));
+        }
+    }
+    if (json_object_has_member(obj, "name") && !json_object_get_null_member(obj, "name")) {
+        ctx->title = g_strdup(json_object_get_string_member(obj, "name"));
+    }
+    if (json_object_has_member(obj, "rect")) {
+        JsonObject *rc = json_object_get_object_member(obj, "rect");
+        if (rc) {
+            int32_t x = (int32_t)json_object_get_int_member_with_default(rc, "x", 0);
+            int32_t y = (int32_t)json_object_get_int_member_with_default(rc, "y", 0);
+            int32_t w = (int32_t)json_object_get_int_member_with_default(rc, "width", 0);
+            int32_t h = (int32_t)json_object_get_int_member_with_default(rc, "height", 0);
+            if (w > 0 && h > 0) {
+                ctx->has_rect = true;
+                ctx->x = x; ctx->y = y; ctx->w = w; ctx->h = h;
+            }
+        }
+    }
+    if (json_object_has_member(obj, "fullscreen_mode")) {
+        ctx->fullscreen = (json_object_get_int_member(obj, "fullscreen_mode") != 0);
     }
     return true;
 }
@@ -98,6 +208,30 @@ static bool query_niri(VoxWindowContext *ctx) {
     if (json_object_has_member(obj, "title")) {
         ctx->title = g_strdup(json_object_get_string_member(obj, "title"));
     }
+    if (json_object_has_member(obj, "is_fullscreen")) {
+        ctx->fullscreen = json_object_get_boolean_member(obj, "is_fullscreen");
+    }
+    if (json_object_has_member(obj, "layout")) {
+        JsonObject *lay = json_object_get_object_member(obj, "layout");
+        if (lay && json_object_has_member(lay, "window_size") &&
+            json_object_has_member(lay, "tile_pos_in_workspace_view")) {
+            JsonNode *posn = json_object_get_member(lay, "tile_pos_in_workspace_view");
+            JsonArray *sz  = json_object_get_array_member(lay, "window_size");
+            if (posn && JSON_NODE_HOLDS_ARRAY(posn) && sz && json_array_get_length(sz) >= 2u) {
+                JsonArray *pos = json_node_get_array(posn);
+                if (pos && json_array_get_length(pos) >= 2u) {
+                    int32_t x = (int32_t)json_array_get_double_element(pos, 0u);
+                    int32_t y = (int32_t)json_array_get_double_element(pos, 1u);
+                    int32_t w = (int32_t)json_array_get_int_element(sz, 0u);
+                    int32_t h = (int32_t)json_array_get_int_element(sz, 1u);
+                    if (w > 0 && h > 0) {
+                        ctx->has_rect = true;
+                        ctx->x = x; ctx->y = y; ctx->w = w; ctx->h = h;
+                    }
+                }
+            }
+        }
+    }
     return true;
 }
 #endif
@@ -105,7 +239,13 @@ static bool query_niri(VoxWindowContext *ctx) {
 void vox_compositor_query_active(VoxWindowContext *ctx) {
     *ctx = (VoxWindowContext){ .profile = "prose" };
 #if ROSIE_ENABLE_HYPRLAND
-    if (g_getenv("HYPRLAND_INSTANCE_SIGNATURE") && query_hyprland(ctx)) {
+    if (query_hyprland(ctx)) {
+        ctx->profile = classify_profile(ctx->app_class, ctx->title);
+        return;
+    }
+#endif
+#if ROSIE_ENABLE_SWAY
+    if (g_getenv("SWAYSOCK") && query_sway(ctx)) {
         ctx->profile = classify_profile(ctx->app_class, ctx->title);
         return;
     }
@@ -122,7 +262,10 @@ void vox_compositor_clear(VoxWindowContext *ctx) {
     if (!ctx) return;
     g_clear_pointer(&ctx->app_class, g_free);
     g_clear_pointer(&ctx->title, g_free);
-    ctx->profile = "prose";
+    ctx->profile    = "prose";
+    ctx->has_rect   = false;
+    ctx->x = ctx->y = ctx->w = ctx->h = 0;
+    ctx->fullscreen = false;
 }
 
 void vox_compositor_set_submap(const char *submap) {

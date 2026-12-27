@@ -833,6 +833,155 @@ bool rosie_json_append_escaped(RosieStr *s, const char *raw) {
     return true;
 }
 
+static const char *json_skip_ws(const char *p) {
+    while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static void buf_append_utf8(char *out, size_t cap, size_t *pos, uint32_t cp) {
+    if (!out || !pos || cap == 0u) return;
+    if (cp < 0x80u) {
+        if (*pos + 1u < cap) out[(*pos)++] = (char)cp;
+    } else if (cp < 0x800u) {
+        if (*pos + 2u < cap) {
+            out[(*pos)++] = (char)(0xC0u | (cp >> 6));
+            out[(*pos)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp < 0x10000u) {
+        if (*pos + 3u < cap) {
+            out[(*pos)++] = (char)(0xE0u | (cp >> 12));
+            out[(*pos)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[(*pos)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp <= 0x10FFFFu) {
+        if (*pos + 4u < cap) {
+            out[(*pos)++] = (char)(0xF0u | (cp >> 18));
+            out[(*pos)++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[(*pos)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[(*pos)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+}
+
+/* Find `"key":` at the current JSON object's top level (depth 0 only).
+ * Skips string values and nested `{}`/`[]` so `"action":"key"` NEVER collides with `"key":"Escape"`. */
+const char *rosie_json_find_key_shallow(const char *obj, const char *key) {
+    if (!obj || !key || !*key) return NULL;
+    const char *p = json_skip_ws(obj);
+    if (*p == '{') p++;
+    size_t klen = strlen(key);
+    int depth = 0;
+
+    while (*p) {
+        p = json_skip_ws(p);
+        if (!*p) break;
+        if (*p == '}') {
+            if (depth == 0) return NULL;
+            depth--;
+            p++;
+            continue;
+        }
+        if (*p == '{' || *p == '[') { depth++; p++; continue; }
+        if (*p == ']') { if (depth > 0) depth--; p++; continue; }
+        if (*p == '"') {
+            const char *kstart = p + 1;
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            size_t got_len = (size_t)(p - kstart);
+            if (*p == '"') p++;
+            p = json_skip_ws(p);
+            if (depth == 0 && *p == ':') {
+                p = json_skip_ws(p + 1);
+                if (got_len == klen && memcmp(kstart, key, klen) == 0) {
+                    return p;
+                }
+            }
+            continue;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+bool rosie_json_parse_string_buf(const char *val_ptr, char *out, size_t out_cap) {
+    if (!val_ptr || !out || out_cap == 0u) return false;
+    out[0] = '\0';
+    const char *p = json_skip_ws(val_ptr);
+    if (*p != '"') return false;
+    p++;
+
+    size_t o = 0u;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            p++;
+            char c = *p++;
+            if (c == 'n')      { if (o + 1u < out_cap) out[o++] = '\n'; }
+            else if (c == 'r') { if (o + 1u < out_cap) out[o++] = '\r'; }
+            else if (c == 't') { if (o + 1u < out_cap) out[o++] = '\t'; }
+            else if (c == 'u' && p[0] && p[1] && p[2] && p[3]) {
+                bool hex_ok = true;
+                uint32_t cp = 0u;
+                for (int i = 0; i < 4; i++) {
+                    char h = p[i];
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9')      cp |= (uint32_t)(h - '0');
+                    else if (h >= 'a' && h <= 'f') cp |= (uint32_t)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') cp |= (uint32_t)(h - 'A' + 10);
+                    else { hex_ok = false; break; }
+                }
+                if (hex_ok) {
+                    p += 4;
+                    if (cp >= 0x20u || cp == '\n' || cp == '\r' || cp == '\t') {
+                        buf_append_utf8(out, out_cap, &o, cp);
+                    }
+                }
+            } else {
+                if (o + 1u < out_cap) out[o++] = c;
+            }
+        } else {
+            if (o + 1u < out_cap) out[o++] = *p;
+            p++;
+        }
+    }
+    out[o] = '\0';
+    return true;
+}
+
+bool rosie_json_get_str(const char *obj, const char *key, char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return false;
+    out[0] = '\0';
+    const char *v = rosie_json_find_key_shallow(obj, key);
+    return v && rosie_json_parse_string_buf(v, out, out_cap);
+}
+
+bool rosie_json_get_int(const char *obj, const char *key, int64_t *out_val) {
+    const char *v = rosie_json_find_key_shallow(obj, key);
+    if (!v || !out_val) return false;
+    if (!(*v == '-' || isdigit((unsigned char)*v))) return false;
+    char *end = NULL;
+    long long val = strtoll(v, &end, 10);
+    if (end == v) return false;
+    *out_val = (int64_t)val;
+    return true;
+}
+
+bool rosie_json_get_bool(const char *obj, const char *key, bool *out_val) {
+    const char *v = rosie_json_find_key_shallow(obj, key);
+    if (!v || !out_val) return false;
+    if (strncmp(v, "true", 4) == 0 && !isalnum((unsigned char)v[4])) {
+        *out_val = true;
+        return true;
+    }
+    if (strncmp(v, "false", 5) == 0 && !isalnum((unsigned char)v[5])) {
+        *out_val = false;
+        return true;
+    }
+    return false;
+}
+
 static const char *find_json_key_value(const char *json, const char *key) {
     if (!json || !key) return NULL;
     char *needle = rosie_asprintf("\"%s\"", key);
