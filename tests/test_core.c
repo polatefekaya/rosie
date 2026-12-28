@@ -14982,6 +14982,260 @@ static bool test_core_m76_m77_real_human_vault_identity_iot_runtime(void) {
     return true;
 }
 
+/* =========================================================================
+ * Milestone 78: Universal 10-Domain OS Control Plane, HAL, RBAC & Runtime E2E
+ * ========================================================================= */
+
+typedef struct {
+    int  probe_calls;
+    int  exec_calls;
+    char last_verb[48];
+    char last_arg1[128];
+    char last_arg2[128];
+    int  llm_mode;
+} M78MockCtx;
+
+static uint32_t m78_hal_probe(void *ctx, RosieOsEnvInfo *out) {
+    M78MockCtx *m = (M78MockCtx *)ctx;
+    if (m) m->probe_calls++;
+    memset(out, 0, sizeof(*out));
+    rosie_strlcpy(out->os_name, "mock-os", sizeof(out->os_name));
+    rosie_strlcpy(out->desktop_env, "hyprland", sizeof(out->desktop_env));
+    rosie_strlcpy(out->audio_backend, "wpctl", sizeof(out->audio_backend));
+    rosie_strlcpy(out->net_backend, "nmcli", sizeof(out->net_backend));
+    rosie_strlcpy(out->svc_backend, "systemd", sizeof(out->svc_backend));
+    out->caps = ROSIE_OSCAP_ALL;
+    return out->caps;
+}
+
+static bool m78_hal_exec(void *ctx, const RosieOsEnvInfo *env,
+                         const char *verb, const char *arg1, const char *arg2,
+                         RosieOsCtrlResult *res) {
+    (void)env;
+    M78MockCtx *m = (M78MockCtx *)ctx;
+    if (m) {
+        m->exec_calls++;
+        rosie_strlcpy(m->last_verb, verb ? verb : "", sizeof(m->last_verb));
+        rosie_strlcpy(m->last_arg1, arg1 ? arg1 : "", sizeof(m->last_arg1));
+        rosie_strlcpy(m->last_arg2, arg2 ? arg2 : "", sizeof(m->last_arg2));
+    }
+    rosie_strlcpy(res->backend, "mock-hal", sizeof(res->backend));
+    snprintf(res->summary, sizeof(res->summary), "Executed %s (%s)", verb ? verb : "", arg1 ? arg1 : "");
+    rosie_strlcpy(res->data, "mock-data", sizeof(res->data));
+    res->ok = true;
+    return true;
+}
+
+static bool m78_llm_chat(void *ctx, const char *sys_prompt, const char *user_prompt,
+                         char *out, size_t out_cap) {
+    (void)sys_prompt;
+    M78MockCtx *m = (M78MockCtx *)ctx;
+    if (!m || !out || out_cap == 0u) return false;
+    if (m->llm_mode == 1) {
+        /* Model returns structured OS control intent for volume */
+        rosie_strlcpy(out, "{\"intent\":\"os\",\"arg\":\"sys:sys.audio.volume|55\",\"say\":\"Setting volume.\"}", out_cap);
+        return true;
+    }
+    if (m->llm_mode == 2) {
+        /* Model returns destructive Tier-2 OS intent without confirmation */
+        rosie_strlcpy(out, "{\"intent\":\"os\",\"arg\":\"sys:sys.power.sleep\",\"say\":\"Sleeping now.\"}", out_cap);
+        return true;
+    }
+    if (user_prompt && strstr(user_prompt, "os_control:") != NULL) {
+        rosie_strlcpy(out, "{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"OS capabilities visible.\"}", out_cap);
+        return true;
+    }
+    rosie_strlcpy(out, "{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"ok\"}", out_cap);
+    return true;
+}
+
+static bool test_core_m78_universal_os_control_plane(void) {
+    char root[256];
+#ifdef _WIN32
+    const char *tmp_base = getenv("TEMP");
+    if (!tmp_base || !*tmp_base) tmp_base = ".";
+#else
+    const char *tmp_base = "/tmp";
+#endif
+    snprintf(root, sizeof(root), "%s/rosie_m78_test_%llu",
+             tmp_base, (unsigned long long)(rosie_time_monotonic_us() & 0xFFFFFFFFULL));
+    ASSERT_TRUE(rosie_fs_mkdir_p(root));
+
+    char audit_path[320];
+    snprintf(audit_path, sizeof(audit_path), "%s/audit.jsonl", root);
+
+    /* 1. Mock HAL Probe, Capability Digest & Verb/Safety Validators */
+    M78MockCtx m;
+    memset(&m, 0, sizeof(m));
+    RosieOsControlHal hal = { .name = "mock-hal", .probe_env = m78_hal_probe, .exec_verb = m78_hal_exec };
+    RosieOsControl ctrl;
+    rosie_os_ctrl_init(&ctrl, &hal, &m);
+    rosie_strlcpy(ctrl.audit_path, audit_path, sizeof(ctrl.audit_path));
+
+    char caps_buf[256] = "";
+    ASSERT_TRUE(rosie_os_ctrl_format_caps(&ctrl, caps_buf, sizeof(caps_buf)) > 0u);
+    ASSERT_TRUE(strstr(caps_buf, "os_control:") != NULL);
+    ASSERT_TRUE(strstr(caps_buf, "audio=wpctl") != NULL);
+    ASSERT_EQ_INT(m.probe_calls, 1);
+
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.health"));
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.audio.volume"));
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.win.workspace"));
+    ASSERT_TRUE(!rosie_os_ctrl_is_valid_verb("sys.rm_rf"));
+    ASSERT_TRUE(!rosie_os_ctrl_is_valid_verb("shell.exec"));
+
+    ASSERT_TRUE(rosie_os_ctrl_requires_tier2("sys.power.sleep", NULL));
+    ASSERT_TRUE(rosie_os_ctrl_requires_tier2("sys.proc.kill", "spotify"));
+    ASSERT_TRUE(rosie_os_ctrl_requires_tier2("sys.svc.restart", "nginx"));
+    ASSERT_TRUE(rosie_os_ctrl_requires_tier2("sys.net.wifi", "off"));
+    ASSERT_TRUE(!rosie_os_ctrl_requires_tier2("sys.health", NULL));
+    ASSERT_TRUE(!rosie_os_ctrl_requires_tier2("sys.audio.volume", "40"));
+
+    ASSERT_TRUE(rosie_os_ctrl_is_protected_process("systemd"));
+    ASSERT_TRUE(rosie_os_ctrl_is_protected_process("Hyprland"));
+    ASSERT_TRUE(rosie_os_ctrl_is_protected_process("csrss.exe"));
+    ASSERT_TRUE(rosie_os_ctrl_is_protected_process("rosie"));
+    ASSERT_TRUE(!rosie_os_ctrl_is_protected_process("spotify"));
+
+    /* 2. All 10 Domains + 3-Tier RBAC + Injection Blocking + Audit Logging */
+    RosieAuthzCtx owner, owner_t2, guest;
+    rosie_authz_ctx_init(&owner,    "Polat", ROSIE_ROLE_OWNER,   root);
+    rosie_authz_ctx_init(&owner_t2, "Polat", ROSIE_ROLE_OWNER,   root);
+    owner_t2.tier2_confirmed = true;
+    rosie_authz_ctx_init(&guest,    "Guest", ROSIE_ROLE_CONTACT, root);
+
+    static const struct { const char *v; const char *a1; const char *a2; } k_10_domains[] = {
+        { "sys.audio.volume",  "40",             NULL },
+        { "sys.display.list",  NULL,             NULL },
+        { "sys.net.status",    NULL,             NULL },
+        { "sys.bt.status",     NULL,             NULL },
+        { "sys.power.battery", NULL,             NULL },
+        { "sys.win.workspace", "2",              NULL },
+        { "sys.health",        NULL,             NULL },
+        { "sys.proc.list",     "firefox",        NULL },
+        { "sys.svc.status",    "rosie.service",  NULL },
+        { "sys.clip.write",    "Hello M78",      NULL },
+        { "sys.dnd",           "on",             NULL },
+        { "sys.timer",         "300",            "Tea" }
+    };
+    RosieOsCtrlResult sr;
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_10_domains); i++) {
+        ASSERT_TRUE(rosie_os_ctrl_exec(&ctrl, &owner, k_10_domains[i].v, k_10_domains[i].a1, k_10_domains[i].a2, &sr));
+        ASSERT_EQ_INT((int)sr.authz, (int)ROSIE_AUTHZ_ALLOW);
+        ASSERT_STR_EQ(m.last_verb, k_10_domains[i].v);
+    }
+    ASSERT_EQ_INT(m.exec_calls, (int)ROSIE_ARRAY_LEN(k_10_domains));
+
+    /* Guest denied, injection denied, Tier-3 protected kill denied, Tier-2 requires confirm */
+    int calls_before = m.exec_calls;
+    ASSERT_TRUE(!rosie_os_ctrl_exec(&ctrl, &guest, "sys.health", NULL, NULL, &sr));
+    ASSERT_EQ_INT((int)sr.authz, (int)ROSIE_AUTHZ_DENY);
+    ASSERT_TRUE(!rosie_os_ctrl_exec(&ctrl, &owner_t2, "sys.proc.kill", "1", NULL, &sr));
+    ASSERT_EQ_INT((int)sr.authz, (int)ROSIE_AUTHZ_DENY);
+    ASSERT_TRUE(!rosie_os_ctrl_exec(&ctrl, &owner_t2, "sys.proc.kill", "systemd", NULL, &sr));
+    ASSERT_EQ_INT((int)sr.authz, (int)ROSIE_AUTHZ_DENY);
+    ASSERT_TRUE(!rosie_os_ctrl_exec(&ctrl, &owner_t2, "sys.svc.status", "rosie; id", NULL, &sr));
+    ASSERT_EQ_INT((int)sr.authz, (int)ROSIE_AUTHZ_DENY);
+    ASSERT_TRUE(!rosie_os_ctrl_exec(&ctrl, &owner, "sys.power.sleep", NULL, NULL, &sr));
+    ASSERT_EQ_INT((int)sr.authz, (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    ASSERT_EQ_INT(m.exec_calls, calls_before);
+
+    ASSERT_TRUE(rosie_os_ctrl_exec(&ctrl, &owner_t2, "sys.power.sleep", NULL, NULL, &sr));
+    ASSERT_EQ_INT((int)sr.authz, (int)ROSIE_AUTHZ_ALLOW);
+    ASSERT_EQ_INT(m.exec_calls, calls_before + 1);
+
+    /* 3. ActionBus 4-Way Fast-Path Routing + Dispatch */
+    RosieActionBus bus;
+    rosie_action_bus_init(&bus);
+    bus.os_ctrl = &ctrl;
+    rosie_strlcpy(bus.audit_path, audit_path, sizeof(bus.audit_path));
+
+    RosieRouteDecision rd;
+    rosie_action_bus_route(&bus, "What is my system health?", &rd);
+    ASSERT_EQ_INT((int)rd.kind, (int)ROSIE_ROUTE_FAST_PATH);
+    ASSERT_STR_EQ(rd.verb, "sys.health");
+
+    rosie_action_bus_route(&bus, "Check my battery level", &rd);
+    ASSERT_EQ_INT((int)rd.kind, (int)ROSIE_ROUTE_FAST_PATH);
+    ASSERT_STR_EQ(rd.verb, "sys.power.battery");
+
+    RosieActionReq areq;
+    RosieActionRes ares;
+    memset(&areq, 0, sizeof(areq));
+    rosie_strlcpy(areq.verb, "sys.disk", sizeof(areq.verb));
+    ASSERT_TRUE(rosie_action_bus_dispatch(&bus, &owner, &areq, &ares));
+    ASSERT_STR_EQ(ares.layer, "L1-Sys");
+    ASSERT_TRUE(strstr(ares.output, "Executed sys.disk") != NULL);
+
+    /* 4. Portable C17 Bounded Recursive File Search (skips .git, matches case-insensitively) */
+    char sub_ok[320], sub_git[320], f_ok[384], f_git[384];
+    snprintf(sub_ok,  sizeof(sub_ok),  "%s/docs", root);
+    snprintf(sub_git, sizeof(sub_git), "%s/.git", root);
+    ASSERT_TRUE(rosie_fs_mkdir_p(sub_ok));
+    ASSERT_TRUE(rosie_fs_mkdir_p(sub_git));
+    snprintf(f_ok,  sizeof(f_ok),  "%s/Quarterly_Budget_2026.txt", sub_ok);
+    snprintf(f_git, sizeof(f_git), "%s/Budget_Secret.txt", sub_git);
+    ASSERT_TRUE(rosie_fs_write_atomic_mode(f_ok,  "ok", 2u, 0600u));
+    ASSERT_TRUE(rosie_fs_write_atomic_mode(f_git, "skip", 4u, 0600u));
+    char found_buf[512] = "";
+    size_t nfound = rosie_os_ctrl_find_files(root, "budget", found_buf, sizeof(found_buf));
+    ASSERT_EQ_INT((int)nfound, 1);
+    ASSERT_TRUE(strstr(found_buf, "Quarterly_Budget_2026.txt") != NULL);
+    ASSERT_TRUE(strstr(found_buf, "Budget_Secret.txt") == NULL);
+
+    /* 5. Real Native Host Probe + Telemetry + Disk + Battery (portable on Linux & Win32!) */
+    RosieOsControl native_ctrl;
+    rosie_os_ctrl_init(&native_ctrl, NULL, NULL);
+    uint32_t ncaps = rosie_os_ctrl_probe(&native_ctrl, NULL);
+    ASSERT_TRUE((ncaps & ROSIE_OSCAP_TELEMETRY) != 0u);
+    ASSERT_TRUE(rosie_os_ctrl_exec(&native_ctrl, &owner, "sys.health", NULL, NULL, &sr));
+    ASSERT_TRUE(sr.ok && sr.summary[0] != '\0');
+    ASSERT_TRUE(rosie_os_ctrl_exec(&native_ctrl, &owner, "sys.disk", NULL, NULL, &sr));
+    ASSERT_TRUE(sr.ok && sr.summary[0] != '\0');
+    ASSERT_TRUE(rosie_os_ctrl_exec(&native_ctrl, &owner, "sys.power.battery", NULL, NULL, &sr));
+    ASSERT_TRUE(sr.ok && sr.summary[0] != '\0');
+
+    /* 6. RosieRuntime End-to-End OS Control Wiring (Self-State + sys: Intent + Tier-2 Gate) */
+    RosieRuntimeHost rhost;
+    memset(&rhost, 0, sizeof(rhost));
+    rhost.ctx      = &m;
+    rhost.llm_chat = m78_llm_chat;
+    RosieRuntime rt;
+    ASSERT_TRUE(rosie_runtime_init(&rt, root, NULL, &rhost));
+    /* Swap runtime's os_ctrl HAL to our deterministic mock for zero side effects */
+    rosie_os_ctrl_init(&rt.os_ctrl, &hal, &m);
+    rosie_strlcpy(rt.os_ctrl.audit_path, rt.audit_path, sizeof(rt.os_ctrl.audit_path));
+
+    RosieChatReply rep;
+    RosieTurnOutcome tout;
+    m.llm_mode = 0;
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, NULL, 0u, "Hello Rosie", "en", NULL, &rep, &tout));
+    ASSERT_STR_EQ(rep.say, "OS capabilities visible.");
+
+    m.llm_mode = 1;
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, NULL, 0u, "Set volume to 55", "en", NULL, &rep, &tout));
+    ASSERT_STR_EQ(m.last_verb, "sys.audio.volume");
+    ASSERT_STR_EQ(m.last_arg1, "55");
+    ASSERT_TRUE(strstr(rep.say, "Executed sys.audio.volume") != NULL);
+
+    m.llm_mode = 2;
+    int pre_sleep = m.exec_calls;
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, NULL, 0u, "Put my PC to sleep", "en", NULL, &rep, &tout));
+    ASSERT_EQ_INT(m.exec_calls, pre_sleep);
+    ASSERT_TRUE(strstr(rep.say, "confirmation") != NULL);
+
+    /* 7. Tamper-evident audit log verification */
+    size_t a_entries = 0u, a_bad = 0u;
+    ASSERT_TRUE(rosie_audit_verify_file(audit_path, &a_entries, &a_bad));
+    ASSERT_TRUE(a_entries >= 18u && a_bad == 0u);
+
+    rosie_runtime_clear(&rt);
+    m73_rm_file_quiet(f_ok);
+    m73_rm_file_quiet(f_git);
+    m73_rm_file_quiet(audit_path);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -15075,6 +15329,7 @@ int main(void) {
     run_case("m72: Config Deep-Clone C-10 & Remote Refcount/Multi-Slot C-11/H-15", test_core_m72_config_clone_and_remote_refcount_multislot);
     run_case("m73: Hub Nav/Status, Privacy/PQ Config, IoT JSON & Self-Aware Chat", test_core_m73_hub_model_privacy_iot_and_self_aware_chat);
     run_case("m76/m77: Real-Human VAD Trim, Renamed Vault, Dual IoT & RosieRuntime", test_core_m76_m77_real_human_vault_identity_iot_runtime);
+    run_case("m78: Universal 10-Domain OS Control Plane, HAL, RBAC & Runtime E2E", test_core_m78_universal_os_control_plane);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

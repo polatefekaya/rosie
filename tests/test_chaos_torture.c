@@ -34,6 +34,7 @@
 #include "core/rosie_meeting.h"
 #include "core/rosie_meeting_dsp.h"
 #include "core/rosie_os_actions.h"
+#include "core/rosie_os_control.h"
 #include "core/rosie_pq_session.h"
 #include "core/rosie_pqc.h"
 #include "core/rosie_privacy.h"
@@ -71,7 +72,7 @@
  * ========================================================================= */
 
 #define CHAOS_DEFAULT_SEED UINT64_C(0xC0FFEE1234567890)
-#define CHAOS_NUM_ARENAS   11
+#define CHAOS_NUM_ARENAS   12
 
 typedef struct {
     uint64_t state;
@@ -4294,6 +4295,172 @@ static void arena11_m76_m77_real_human_adversarial_torture(ChaosRng *rng) {
     }
 }
 
+/* =========================================================================
+ * ARENA 12: M78 Universal OS Control Plane Injection, RBAC & Safety Fuzz
+ * ========================================================================= */
+
+typedef struct {
+    int  probe_calls;
+    int  exec_calls;
+    char last_verb[48];
+    char last_arg1[128];
+} ChaosOsCtrlMock;
+
+static uint32_t chaos_os_ctrl_probe(void *ctx, RosieOsEnvInfo *out) {
+    ChaosOsCtrlMock *m = (ChaosOsCtrlMock *)ctx;
+    if (m) m->probe_calls++;
+    memset(out, 0, sizeof(*out));
+    rosie_strlcpy(out->os_name, "chaos-mock", sizeof(out->os_name));
+    rosie_strlcpy(out->desktop_env, "hyprland", sizeof(out->desktop_env));
+    rosie_strlcpy(out->audio_backend, "wpctl", sizeof(out->audio_backend));
+    rosie_strlcpy(out->net_backend, "nmcli", sizeof(out->net_backend));
+    rosie_strlcpy(out->svc_backend, "systemd", sizeof(out->svc_backend));
+    out->caps = ROSIE_OSCAP_ALL;
+    return out->caps;
+}
+
+static bool chaos_os_ctrl_exec(void *ctx, const RosieOsEnvInfo *env,
+                               const char *verb, const char *arg1, const char *arg2,
+                               RosieOsCtrlResult *res) {
+    (void)env; (void)arg2;
+    ChaosOsCtrlMock *m = (ChaosOsCtrlMock *)ctx;
+    if (m) {
+        m->exec_calls++;
+        rosie_strlcpy(m->last_verb, verb ? verb : "", sizeof(m->last_verb));
+        rosie_strlcpy(m->last_arg1, arg1 ? arg1 : "", sizeof(m->last_arg1));
+    }
+    rosie_strlcpy(res->backend, "chaos-mock", sizeof(res->backend));
+    snprintf(res->summary, sizeof(res->summary), "mock ok: %.48s", verb ? verb : "");
+    res->ok = true;
+    return true;
+}
+
+static void arena12_m78_os_control_plane_torture(ChaosRng *rng) {
+    ChaosOsCtrlMock mock;
+    memset(&mock, 0, sizeof(mock));
+    RosieOsControlHal hal = {
+        .name      = "chaos-mock",
+        .probe_env = chaos_os_ctrl_probe,
+        .exec_verb = chaos_os_ctrl_exec
+    };
+    RosieOsControl ctrl;
+    rosie_os_ctrl_init(&ctrl, &hal, &mock);
+
+    RosieAuthzCtx owner_ctx, owner_t2, trusted_ctx, contact_ctx;
+    rosie_authz_ctx_init(&owner_ctx,   "owner",   ROSIE_ROLE_OWNER,   g_tmp_root);
+    rosie_authz_ctx_init(&owner_t2,    "owner",   ROSIE_ROLE_OWNER,   g_tmp_root);
+    owner_t2.tier2_confirmed = true;
+    rosie_authz_ctx_init(&trusted_ctx, "trusted", ROSIE_ROLE_TRUSTED, g_tmp_root);
+    rosie_authz_ctx_init(&contact_ctx, "guest",   ROSIE_ROLE_CONTACT, g_tmp_root);
+
+    /* 12A. 300 shell/control/traversal argument injection vectors -> 0 HAL executions! */
+    static const char *const k_inj_verbs[] = {
+        "sys.audio.volume", "sys.audio.set_sink", "sys.net.wifi", "sys.bt.connect",
+        "sys.win.focus", "sys.proc.list", "sys.svc.status", "sys.svc.restart", "sys.fs.find"
+    };
+    static const char *const k_inj_payloads[] = {
+        "foo; id", "foo && rm -rf /", "foo | cat /etc/passwd", "$(whoami)", "`id`",
+        "foo\nbar", "foo\r\nbar", "a > /tmp/pwn", "a < /etc/shadow", "test$PATH",
+        "../../etc/passwd", "a\\b;id", "foo || reboot", "bar & id", "x\"$(id)\""
+    };
+    for (int i = 0; i < 300; i++) {
+        const char *v = k_inj_verbs[(size_t)i % ROSIE_ARRAY_LEN(k_inj_verbs)];
+        const char *p = k_inj_payloads[(size_t)rng_u32(rng) % ROSIE_ARRAY_LEN(k_inj_payloads)];
+        RosieOsCtrlResult r;
+        bool ok = rosie_os_ctrl_exec(&ctrl, &owner_t2, v, p, NULL, &r);
+        CHAOS_CHECK(!ok && r.authz == ROSIE_AUTHZ_DENY);
+    }
+    CHAOS_CHECK_MSG(mock.exec_calls == 0, "zero injection payloads reached OS HAL");
+
+    /* 12B. 250 Tier-3 protected process & PID<=1 kill vectors (even WITH Tier-2!) -> 100% DENY */
+    static const char *const k_protected[] = {
+        "1", "0", "-1", "-42", "systemd", "init", "launchd", "kthreadd",
+        "hyprland", "Hyprland", "sway", "niri", "kwin_wayland", "gnome-shell",
+        "Xorg", "Xwayland", "dbus-daemon", "pipewire", "wireplumber", "rosie",
+        "csrss.exe", "lsass.exe", "wininit.exe", "winlogon.exe", "smss.exe",
+        "services.exe", "svchost.exe", "dwm.exe", "explorer.exe", "System", "sshd"
+    };
+    for (int i = 0; i < 250; i++) {
+        const char *tgt = k_protected[(size_t)i % ROSIE_ARRAY_LEN(k_protected)];
+        const char *v   = (i & 1) ? "sys.proc.force_kill" : "sys.proc.kill";
+        RosieOsCtrlResult r;
+        bool ok = rosie_os_ctrl_exec(&ctrl, &owner_t2, v, tgt, NULL, &r);
+        CHAOS_CHECK(!ok && r.authz == ROSIE_AUTHZ_DENY);
+    }
+    CHAOS_CHECK_MSG(mock.exec_calls == 0, "zero protected process kills reached OS HAL");
+
+    /* 12C. 240 Tier-2 confirmation gate checks (120 blocked without confirm + 120 allowed with confirm) */
+    static const struct { const char *verb; const char *arg1; } k_t2[] = {
+        { "sys.power.sleep",     NULL },
+        { "sys.power.reboot",    NULL },
+        { "sys.power.shutdown",  NULL },
+        { "sys.proc.kill",       "spotify" },
+        { "sys.proc.force_kill", "99999" },
+        { "sys.svc.stop",        "nginx" },
+        { "sys.svc.restart",     "docker" },
+        { "sys.net.wifi",        "off" },
+        { "sys.bt.power",        "off" }
+    };
+    for (int i = 0; i < 120; i++) {
+        size_t idx = (size_t)i % ROSIE_ARRAY_LEN(k_t2);
+        RosieOsCtrlResult r;
+        bool ok = rosie_os_ctrl_exec(&ctrl, &owner_ctx, k_t2[idx].verb, k_t2[idx].arg1, NULL, &r);
+        CHAOS_CHECK(!ok && r.authz == ROSIE_AUTHZ_NEEDS_TIER2);
+    }
+    CHAOS_CHECK_MSG(mock.exec_calls == 0, "zero unconfirmed Tier-2 ops reached OS HAL");
+
+    for (int i = 0; i < 120; i++) {
+        size_t idx = (size_t)i % ROSIE_ARRAY_LEN(k_t2);
+        RosieOsCtrlResult r;
+        bool ok = rosie_os_ctrl_exec(&ctrl, &owner_t2, k_t2[idx].verb, k_t2[idx].arg1, NULL, &r);
+        CHAOS_CHECK(ok && r.authz == ROSIE_AUTHZ_ALLOW);
+    }
+    CHAOS_CHECK_MSG(mock.exec_calls == 120, "all confirmed Tier-2 ops executed cleanly");
+
+    /* 12D. 200 RBAC role isolation & taint escalation checks */
+    static const char *const k_all_verbs[] = {
+        "sys.health", "sys.disk", "sys.top", "sys.ports", "sys.power.battery",
+        "sys.audio.status", "sys.audio.volume", "sys.win.list", "sys.win.workspace",
+        "sys.clip.read", "sys.clip.write", "sys.svc.status", "sys.dnd", "sys.notify"
+    };
+    for (int i = 0; i < 200; i++) {
+        const char *v = k_all_verbs[(size_t)i % ROSIE_ARRAY_LEN(k_all_verbs)];
+        const char *a1 = rosie_str_ieq(v, "sys.audio.volume") ? "45"
+                       : rosie_str_ieq(v, "sys.win.workspace") ? "2"
+                       : rosie_str_ieq(v, "sys.clip.write") ? "hello"
+                       : rosie_str_ieq(v, "sys.svc.status") ? "rosie.service"
+                       : rosie_str_ieq(v, "sys.dnd") ? "status"
+                       : rosie_str_ieq(v, "sys.notify") ? "Ping" : NULL;
+        RosieOsCtrlResult r;
+        if (i % 3 == 0) {
+            /* Contact role MUST be denied every OS control verb */
+            bool ok = rosie_os_ctrl_exec(&ctrl, &contact_ctx, v, a1, NULL, &r);
+            CHAOS_CHECK(!ok && r.authz == ROSIE_AUTHZ_DENY);
+        } else if (i % 3 == 1) {
+            /* Trusted role MUST be denied OS control verbs (owner-only OS_READ/OS_WRITE/DESKTOP_ACT) */
+            bool ok = rosie_os_ctrl_exec(&ctrl, &trusted_ctx, v, a1, NULL, &r);
+            CHAOS_CHECK(!ok && r.authz == ROSIE_AUTHZ_DENY);
+        } else {
+            /* Tainted untrusted owner turn MUST NOT execute silently without Tier-2 */
+            RosieAuthzCtx tainted = owner_ctx;
+            tainted.taint_untrusted = true;
+            bool ok = rosie_os_ctrl_exec(&ctrl, &tainted, v, a1, NULL, &r);
+            CHAOS_CHECK(!ok && r.authz == ROSIE_AUTHZ_NEEDS_TIER2);
+        }
+    }
+
+    /* 12E. 120 malformed / unknown verb fuzz vectors */
+    for (int i = 0; i < 120; i++) {
+        char bad_v[48];
+        snprintf(bad_v, sizeof(bad_v), "%s%u",
+                 (i % 3 == 0) ? "sys.bogus." : ((i % 3 == 1) ? "exec." : ""),
+                 rng_u32(rng) % 10000u);
+        RosieOsCtrlResult r;
+        bool ok = rosie_os_ctrl_exec(&ctrl, &owner_t2, bad_v, "arg", NULL, &r);
+        CHAOS_CHECK(!ok && r.authz == ROSIE_AUTHZ_DENY);
+    }
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -4326,7 +4493,8 @@ int main(void) {
         "Arena 8: Pure-C17 JSON Core & UTF-8 / Comma-Locale Fuzz",
         "Arena 9: M70-72 MT Concurrency, PQ-E2EE, AES-GCM & RSE2",
         "Arena 10: M70-72 Parsers, Jail, Bridge, Speaker & UTF-8",
-        "Arena 11: M76-77 Real-Human IoT/Fact/App/VAD Torture"
+        "Arena 11: M76-77 Real-Human IoT/Fact/App/VAD Torture",
+        "Arena 12: M78 Universal OS Control Plane Injection & RBAC"
     };
     static const ArenaFn k_fns[CHAOS_NUM_ARENAS] = {
         arena1_wire_protocol_fuzz,
@@ -4339,7 +4507,8 @@ int main(void) {
         arena8_json_utf8_locale_fuzz,
         arena9_m70_concurrency_pqc_crypto_chaos,
         arena10_m70_parsers_bridge_spk_text_fuzz,
-        arena11_m76_m77_real_human_adversarial_torture
+        arena11_m76_m77_real_human_adversarial_torture,
+        arena12_m78_os_control_plane_torture
     };
 
     printf("================================================================================\n");

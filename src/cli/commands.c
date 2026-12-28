@@ -14,6 +14,7 @@
 #include "core/rosie_mcp.h"
 #include "core/rosie_hw.h"
 #include "core/rosie_os_actions.h"
+#include "core/rosie_os_control.h"
 #include "core/rosie_pqc.h"
 #include "core/rosie_privacy.h"
 #include "core/rosie_qr.h"
@@ -2768,6 +2769,49 @@ int vox_cmd_os(const char *action, const char *arg1, const char *arg2, const cha
 
     fprintf(stderr, "Usage: rosie os [known-dir <kind>|terminal-plan <term> <dir> [cmd...]|deeplink <semantic-id>]\n");
     return 1;
+}
+
+int vox_cmd_sys(const char *action, const char *arg1, const char *arg2, bool confirmed) {
+    g_autofree char *ddir = rosie_default_data_dir();
+    g_autofree char *audit_path = g_build_filename(ddir, "audit.jsonl", NULL);
+
+    RosieOsControl ctrl;
+    rosie_os_ctrl_init(&ctrl, NULL, NULL);
+    rosie_strlcpy(ctrl.audit_path, audit_path, sizeof(ctrl.audit_path));
+
+    if (!action || !*action || g_ascii_strcasecmp(action, "caps") == 0 ||
+        g_ascii_strcasecmp(action, "status") == 0) {
+        char caps_line[256] = "";
+        (void)rosie_os_ctrl_format_caps(&ctrl, caps_line, sizeof(caps_line));
+        printf("%s\n", caps_line);
+        printf("  os=%s desktop=%s audio=%s net=%s svc=%s caps=0x%04x\n",
+               ctrl.env.os_name[0] ? ctrl.env.os_name : "unknown",
+               ctrl.env.desktop_env[0] ? ctrl.env.desktop_env : "unknown",
+               ctrl.env.audio_backend[0] ? ctrl.env.audio_backend : "none",
+               ctrl.env.net_backend[0] ? ctrl.env.net_backend : "none",
+               ctrl.env.svc_backend[0] ? ctrl.env.svc_backend : "none",
+               (unsigned)ctrl.env.caps);
+        return 0;
+    }
+
+    RosieAuthzCtx owner_ctx;
+    rosie_authz_ctx_init(&owner_ctx, "owner", ROSIE_ROLE_OWNER, ddir);
+    owner_ctx.tier2_confirmed = confirmed;
+
+    RosieOsCtrlResult res;
+    memset(&res, 0, sizeof(res));
+    bool ok = rosie_os_ctrl_exec(&ctrl, &owner_ctx, action, arg1, arg2, &res);
+
+    const char *authz_s = (res.authz == ROSIE_AUTHZ_ALLOW) ? "ALLOW"
+                        : (res.authz == ROSIE_AUTHZ_NEEDS_TIER2) ? "NEED_TIER2"
+                        : "DENY";
+    printf("verb=%s ok=%s authz=%s backend=%s\n",
+           action, ok ? "true" : "false", authz_s,
+           res.backend[0] ? res.backend : "-");
+    if (res.summary[0]) printf("summary: %s\n", res.summary);
+    if (res.data[0])    printf("data:\n%s\n", res.data);
+    if (res.error[0])   fprintf(stderr, "error: %s\n", res.error);
+    return ok ? 0 : 1;
 }
 
 int vox_cmd_audit(const char *action) {

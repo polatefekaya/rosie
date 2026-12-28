@@ -29,6 +29,7 @@
 #include "core/rosie_meeting.h"
 #include "core/rosie_memory.h"
 #include "core/rosie_os_actions.h"
+#include "core/rosie_os_control.h"
 #include "core/rosie_os_services.h"
 #include "core/rosie_platform_parse.h"
 #include "core/rosie_pqc.h"
@@ -224,6 +225,7 @@ struct RosieLinuxAgent {
     uint8_t                     enc_key[ROSIE_AES256_KEY_BYTES];
     bool                        has_enc_key;
     RosieOsActions              os_actions;
+    RosieOsControl              os_ctrl;
     RosieChatStore              chat_store;
     RosieIotHub                 iot_hub;
     AgentIotRuntime             iot_rt;
@@ -3518,6 +3520,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
             la->identity.session_owner_role = ROSIE_ROLE_OWNER;
             la->identity.last_turn_ms       = rosie_time_monotonic_us() / 1000LL;
             rosie_os_actions_init(&la->os_actions, NULL, NULL);
+            rosie_os_ctrl_init(&la->os_ctrl, NULL, NULL);
             (void)rosie_chat_store_init(&la->chat_store, ddir, NULL, NULL);
             if (rosie_chat_store_load_or_create_key(ddir, la->enc_key) == 0) {
                 la->has_enc_key = true;
@@ -3526,6 +3529,7 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
             agent_iot_load_if_configured(&la->iot_hub, &la->iot_rt);
             rosie_action_bus_init(&la->action_bus);
             la->action_bus.os_actions    = &la->os_actions;
+            la->action_bus.os_ctrl       = &la->os_ctrl;
             la->action_bus.chat_store    = &la->chat_store;
             la->action_bus.vault_enc_key = la->has_enc_key ? la->enc_key : NULL;
             la->action_bus.iot           = &la->iot_hub;
@@ -3534,6 +3538,8 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
                      "%s/audit.jsonl", ddir);
             rosie_strlcpy(la->os_actions.audit_path, la->action_bus.audit_path,
                           sizeof(la->os_actions.audit_path));
+            rosie_strlcpy(la->os_ctrl.audit_path, la->action_bus.audit_path,
+                          sizeof(la->os_ctrl.audit_path));
             la->bus_ready = true;
             /* Sync persisted [privacy] settings onto live identity FSM on startup. */
             la->privacy_auto_hush_enabled  = la->cfg.privacy_auto_hush;
@@ -4677,6 +4683,15 @@ static void agent_build_chat_self_ctx(RosieLinuxAgent *la,
         rosie_str_append(&sb, "smart_home: restricted\n");
     }
 
+    /* M78: Inject probed OS control plane capabilities so Rosie knows exact host subsystems. */
+    if (la->bus_ready) {
+        char oscaps[256] = "";
+        if (rosie_os_ctrl_format_caps(&la->os_ctrl, oscaps, sizeof(oscaps)) > 0u) {
+            rosie_str_append(&sb, oscaps);
+            rosie_str_append_char(&sb, '\n');
+        }
+    }
+
     /* M76: Inject mtime-cached Drop-Vault inventory (`VAULT_FILES:`) when not incognito! */
     if (!tout->authz.incognito) {
         char vinv[420] = "";
@@ -5297,9 +5312,9 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
         return;
     }
 
-    /* 4. "os": deeplink:<settings.*> | known_dir:<home|desktop|downloads|documents|pictures|music> */
+    /* 4. "os": deeplink:<settings.*> | known_dir:<...> | app:<name> | sys:<verb>|<arg1>|<arg2> */
     if (reply_out->os_op[0]) {
-        char op[128];
+        char op[256];
         rosie_strlcpy(op, reply_out->os_op, sizeof(op));
         rosie_str_trim_inplace(op);
         reply_out->task[0] = '\0';
@@ -5405,6 +5420,45 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
                 rosie_strlcpy(reply_out->say,
                               is_tr ? "Uygulamayı açıyorum." : "Launching that app now.",
                               sizeof(reply_out->say));
+            }
+        } else if (strncmp(op, "sys:", 4) == 0) {
+            char spec[256];
+            rosie_strlcpy(spec, op + 4, sizeof(spec));
+            rosie_str_trim_inplace(spec);
+            char *p1 = strchr(spec, '|');
+            char *p2 = NULL;
+            if (p1) {
+                *p1++ = '\0';
+                p2 = strchr(p1, '|');
+                if (p2) *p2++ = '\0';
+            }
+            RosieActionReq areq;
+            RosieActionRes ares;
+            memset(&areq, 0, sizeof(areq));
+            memset(&ares, 0, sizeof(ares));
+            rosie_strlcpy(areq.verb, spec, sizeof(areq.verb));
+            if (p1 && *p1) rosie_strlcpy(areq.arg1, p1, sizeof(areq.arg1));
+            if (p2 && *p2) rosie_strlcpy(areq.arg2, p2, sizeof(areq.arg2));
+            bool ok = rosie_action_bus_dispatch(&la->action_bus, &tout->authz, &areq, &ares);
+            if (ares.authz == ROSIE_AUTHZ_NEEDS_TIER2) {
+                rosie_strlcpy(reply_out->say,
+                              is_tr ? "Bu sistem işlemi için açık onay gerekiyor."
+                                    : "That system action requires explicit confirmation before I run it.",
+                              sizeof(reply_out->say));
+            } else if (ares.authz == ROSIE_AUTHZ_DENY) {
+                rosie_strlcpy(reply_out->say,
+                              ares.error[0] ? ares.error
+                                            : (is_tr ? "Bu sistem işlemi için sahip profili gerekiyor."
+                                                     : "That system action is not permitted for the active profile."),
+                              sizeof(reply_out->say));
+            } else if (!ok) {
+                rosie_strlcpy(reply_out->say,
+                              ares.error[0] ? ares.error
+                                            : (is_tr ? "Sistem komutu başarısız oldu."
+                                                     : "That system command failed."),
+                              sizeof(reply_out->say));
+            } else if (ares.output[0]) {
+                rosie_strlcpy(reply_out->say, ares.output, sizeof(reply_out->say));
             }
         }
         return;

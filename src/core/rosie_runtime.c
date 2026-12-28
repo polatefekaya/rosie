@@ -568,13 +568,14 @@ bool rosie_runtime_init(RosieRuntime *rt,
     }
 
     rosie_identity_init(&rt->identity, rt->data_dir, true);
-    /* Seed owner name from enrolled owner profile (supports custom names like "Polat") */
+    /* Seed owner name from enrolled owner profile (supports custom names like "Polat"),
+     * falling back to "You" on fresh personal-desktop installs before voice enrollment. */
     const RosieSpeakerProfile *own = rosie_spk_vault_find_owner(&rt->spk_vault, NULL);
-    if (own && own->name[0]) {
-        rosie_strlcpy(rt->identity.session_owner, own->name, sizeof(rt->identity.session_owner));
-        rt->identity.session_owner_role = ROSIE_ROLE_OWNER;
-        rt->identity.last_turn_ms = rosie_time_monotonic_us() / 1000LL;
-    }
+    rosie_strlcpy(rt->identity.session_owner,
+                  (own && own->name[0]) ? own->name : "You",
+                  sizeof(rt->identity.session_owner));
+    rt->identity.session_owner_role = ROSIE_ROLE_OWNER;
+    rt->identity.last_turn_ms = rosie_time_monotonic_us() / 1000LL;
 
     rosie_chat_init(&rt->chat);
     rt->has_enc_key = (rosie_chat_store_load_or_create_key(rt->data_dir, rt->enc_key) == 0);
@@ -594,11 +595,14 @@ bool rosie_runtime_init(RosieRuntime *rt,
 
     rosie_os_actions_init(&rt->os_actions, rt->host.os_host, rt->host.os_host_ctx);
     rosie_strlcpy(rt->os_actions.audit_path, rt->audit_path, sizeof(rt->os_actions.audit_path));
+    rosie_os_ctrl_init(&rt->os_ctrl, NULL, NULL);
+    rosie_strlcpy(rt->os_ctrl.audit_path, rt->audit_path, sizeof(rt->os_ctrl.audit_path));
 
     rt_reload_iot_locked(rt);
 
     rosie_action_bus_init(&rt->action_bus);
     rt->action_bus.os_actions    = &rt->os_actions;
+    rt->action_bus.os_ctrl       = &rt->os_ctrl;
     rt->action_bus.chat_store    = &rt->chat_store;
     rt->action_bus.iot           = &rt->iot_hub;
     rt->action_bus.vault_enc_key = rt->has_enc_key ? rt->enc_key : NULL;
@@ -742,6 +746,13 @@ size_t rosie_runtime_build_self_state(RosieRuntime *rt,
         }
     } else {
         rosie_str_append(&sb, "smart_home: restricted\n");
+    }
+    {
+        char oscaps[256] = "";
+        if (rosie_os_ctrl_format_caps(&rt->os_ctrl, oscaps, sizeof(oscaps)) > 0u) {
+            rosie_str_append(&sb, oscaps);
+            rosie_str_append_char(&sb, '\n');
+        }
     }
     rosie_mutex_unlock(&rt->mu);
 
@@ -929,7 +940,7 @@ static void rt_exec_structured_intents(RosieRuntime *rt,
     }
 
     if (rep->os_op[0]) {
-        char op[128];
+        char op[256];
         rosie_strlcpy(op, rep->os_op, sizeof(op));
         rosie_str_trim_inplace(op);
         if (strncmp(op, "deeplink:", 9) == 0) {
@@ -958,6 +969,41 @@ static void rt_exec_structured_intents(RosieRuntime *rt,
             } else if (!rep->say[0]) {
                 rosie_strlcpy(rep->say, ores.output, sizeof(rep->say));
             }
+        } else if (strncmp(op, "sys:", 4) == 0) {
+            char spec[256];
+            rosie_strlcpy(spec, op + 4, sizeof(spec));
+            rosie_str_trim_inplace(spec);
+            char *p1 = strchr(spec, '|');
+            char *p2 = NULL;
+            if (p1) {
+                *p1++ = '\0';
+                p2 = strchr(p1, '|');
+                if (p2) *p2++ = '\0';
+            }
+            RosieActionReq req;
+            RosieActionRes res;
+            memset(&req, 0, sizeof(req));
+            memset(&res, 0, sizeof(res));
+            rosie_strlcpy(req.verb, spec, sizeof(req.verb));
+            if (p1 && *p1) rosie_strlcpy(req.arg1, p1, sizeof(req.arg1));
+            if (p2 && *p2) rosie_strlcpy(req.arg2, p2, sizeof(req.arg2));
+            bool ok = rosie_action_bus_dispatch(&rt->action_bus, &tout->authz, &req, &res);
+            if (res.authz == ROSIE_AUTHZ_NEEDS_TIER2) {
+                rosie_strlcpy(rep->say,
+                              is_tr ? "Bu sistem işlemi için açık onay gerekiyor."
+                                    : "That system action requires explicit confirmation before I run it.",
+                              sizeof(rep->say));
+            } else if (res.authz == ROSIE_AUTHZ_DENY) {
+                rosie_strlcpy(rep->say,
+                              res.error[0] ? res.error
+                                           : (is_tr ? "Bu sistem işlemi için yetki gerekiyor."
+                                                    : "That system action is not permitted for the active profile."),
+                              sizeof(rep->say));
+            } else if (!ok) {
+                rosie_strlcpy(rep->say, res.error[0] ? res.error : "That system command failed.", sizeof(rep->say));
+            } else if (res.output[0]) {
+                rosie_strlcpy(rep->say, res.output, sizeof(rep->say));
+            }
         }
         return;
     }
@@ -975,7 +1021,7 @@ static void rt_exec_structured_intents(RosieRuntime *rt,
             RosieActionRes res;
             memset(&req, 0, sizeof(req));
             memset(&res, 0, sizeof(res));
-            rosie_strlcpy(req.verb, "iot.command", sizeof(req.verb));
+            rosie_strlcpy(req.verb, "iot.execute", sizeof(req.verb));
             rosie_strlcpy(req.arg1, dev, sizeof(req.arg1));
             rosie_strlcpy(req.arg2, act, sizeof(req.arg2));
             rosie_mutex_lock(&rt->mu);

@@ -82,6 +82,9 @@ int vox_cmd_vault(const char *action, const char *arg1);
 /* Cross-platform OS actions helper (`known-dir <kind>|terminal-plan <term> <dir> [cmd...]|deeplink <id>`). */
 int vox_cmd_os(const char *action, const char *arg1, const char *arg2, const char *const *extra_argv, size_t extra_argc);
 
+/* Universal 10-domain OS control plane (`caps|<sys.verb> [arg1] [arg2] [--confirm]`). */
+int vox_cmd_sys(const char *action, const char *arg1, const char *arg2, bool confirmed);
+
 /* Verify SHA-256 hash-chained tamper-evident audit log (`rosie audit [verify]`). */
 int vox_cmd_audit(const char *action);
 

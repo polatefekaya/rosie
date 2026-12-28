@@ -51,6 +51,7 @@ static void print_help(void) {
         "                          Manage speaker RBAC roles & personal voice preferences\n"
         "  vault search <query>    Search personal & shared Drop-Vault with hard path-jail authz\n"
         "  os [known-dir|terminal-plan|deeplink]  Cross-platform OS folders, terminals & deep-links\n"
+        "  sys [caps|<sys.verb> [a1] [a2] [--confirm]]  Universal 10-domain OS control plane\n"
         "  audit [verify]          Verify SHA-256 hash-chained tamper-evident audit log\n"
         "  pqc self-test           Run live FIPS 203 ML-KEM-768, X25519, AES-256-GCM & Argon2id test\n"
         "  wake [status|toggle|on|off|setup]      Manage opt-in local wake-word listener\n"
@@ -304,6 +305,19 @@ int main(int argc, char **argv) {
                           n_os > 2 ? rest[2] : NULL,
                           n_os > 3 ? &rest[3] : NULL,
                           n_os > 3 ? (size_t)(n_os - 3) : 0u);
+    }
+    if (strcmp(subcmd, "sys") == 0) {
+        bool confirmed = false;
+        const char *spos[4] = { NULL, NULL, NULL, NULL };
+        int n_spos = 0;
+        for (int i = 0; i < n_rest; i++) {
+            if (strcmp(rest[i], "--confirm") == 0 || strcmp(rest[i], "-y") == 0) {
+                confirmed = true;
+                continue;
+            }
+            if (n_spos < 3) spos[n_spos++] = rest[i];
+        }
+        return vox_cmd_sys(spos[0], spos[1], spos[2], confirmed);
     }
     if (strcmp(subcmd, "audit") == 0)      return vox_cmd_audit(extra1);
     if (strcmp(subcmd, "pqc") == 0)        return vox_cmd_pqc(extra1);

@@ -85,6 +85,80 @@ void rosie_action_bus_route(const RosieActionBus *bus,
         }
     }
 
+    /* 2b. Deterministic Fast-Path Universal OS Control Plane (M78: <25 ms, 0 Vision!) */
+    if (bus && bus->os_ctrl) {
+        if (strstr(low, "battery level") != NULL || strstr(low, "battery status") != NULL ||
+            strstr(low, "how much battery") != NULL || strstr(low, "pil durumu") != NULL ||
+            strstr(low, "şarjım kaç") != NULL) {
+            out->kind = ROSIE_ROUTE_FAST_PATH;
+            rosie_strlcpy(out->verb, "sys.power.battery", sizeof(out->verb));
+            rosie_strlcpy(out->reason, "direct OS battery query", sizeof(out->reason));
+            free(low);
+            return;
+        }
+        if (strstr(low, "system health") != NULL || strstr(low, "cpu and ram") != NULL ||
+            strstr(low, "ram usage") != NULL || strstr(low, "vram usage") != NULL ||
+            strstr(low, "sistem durumu") != NULL) {
+            out->kind = ROSIE_ROUTE_FAST_PATH;
+            rosie_strlcpy(out->verb, "sys.health", sizeof(out->verb));
+            rosie_strlcpy(out->reason, "direct OS health telemetry", sizeof(out->reason));
+            free(low);
+            return;
+        }
+        if (strstr(low, "disk space") != NULL || strstr(low, "free storage") != NULL ||
+            strstr(low, "disk usage") != NULL || strstr(low, "disk alanı") != NULL) {
+            out->kind = ROSIE_ROUTE_FAST_PATH;
+            rosie_strlcpy(out->verb, "sys.disk", sizeof(out->verb));
+            rosie_strlcpy(out->reason, "direct OS disk query", sizeof(out->reason));
+            free(low);
+            return;
+        }
+        if (strstr(low, "lock my screen") != NULL || strstr(low, "lock the screen") != NULL ||
+            strstr(low, "lock computer") != NULL || strstr(low, "ekranı kilitle") != NULL) {
+            out->kind = ROSIE_ROUTE_FAST_PATH;
+            rosie_strlcpy(out->verb, "sys.power.lock", sizeof(out->verb));
+            rosie_strlcpy(out->reason, "direct OS screen lock", sizeof(out->reason));
+            free(low);
+            return;
+        }
+        if (strstr(low, "mute volume") != NULL || strstr(low, "mute audio") != NULL ||
+            strstr(low, "sesi kapat") != NULL) {
+            out->kind = ROSIE_ROUTE_FAST_PATH;
+            rosie_strlcpy(out->verb, "sys.audio.mute", sizeof(out->verb));
+            rosie_strlcpy(out->arg1, "on", sizeof(out->arg1));
+            rosie_strlcpy(out->reason, "direct OS audio mute", sizeof(out->reason));
+            free(low);
+            return;
+        }
+        if (strstr(low, "unmute volume") != NULL || strstr(low, "unmute audio") != NULL ||
+            strstr(low, "sesi aç") != NULL) {
+            out->kind = ROSIE_ROUTE_FAST_PATH;
+            rosie_strlcpy(out->verb, "sys.audio.mute", sizeof(out->verb));
+            rosie_strlcpy(out->arg1, "off", sizeof(out->arg1));
+            rosie_strlcpy(out->reason, "direct OS audio unmute", sizeof(out->reason));
+            free(low);
+            return;
+        }
+        if (strstr(low, "do not disturb on") != NULL || strstr(low, "enable do not disturb") != NULL ||
+            strstr(low, "rahatsız etme modunu aç") != NULL) {
+            out->kind = ROSIE_ROUTE_FAST_PATH;
+            rosie_strlcpy(out->verb, "sys.dnd", sizeof(out->verb));
+            rosie_strlcpy(out->arg1, "on", sizeof(out->arg1));
+            rosie_strlcpy(out->reason, "direct OS DND enable", sizeof(out->reason));
+            free(low);
+            return;
+        }
+        if (strstr(low, "do not disturb off") != NULL || strstr(low, "disable do not disturb") != NULL ||
+            strstr(low, "rahatsız etme modunu kapat") != NULL) {
+            out->kind = ROSIE_ROUTE_FAST_PATH;
+            rosie_strlcpy(out->verb, "sys.dnd", sizeof(out->verb));
+            rosie_strlcpy(out->arg1, "off", sizeof(out->arg1));
+            rosie_strlcpy(out->reason, "direct OS DND disable", sizeof(out->reason));
+            free(low);
+            return;
+        }
+    }
+
     /* 3. Fast-Path Personal File Vault RAG or Past-Chat Search */
     if (strstr(low, "my notes") != NULL || strstr(low, "my files") != NULL ||
         strstr(low, "in my vault") != NULL || strstr(low, "notlarım") != NULL ||
@@ -157,6 +231,50 @@ bool rosie_action_bus_dispatch(RosieActionBus       *bus,
     if (!bus || !authz || !req || !req->verb[0]) {
         rosie_strlcpy(res->error, "invalid action bus request", sizeof(res->error));
         return false;
+    }
+
+    /* ---------- L1: Universal 10-Domain OS Control Plane (M78) ---------- */
+    if (strncmp(req->verb, "sys.", 4) == 0) {
+        rosie_strlcpy(res->layer, "L1-Sys", sizeof(res->layer));
+        if (!bus->os_ctrl) {
+            rosie_strlcpy(res->error, "os_ctrl backend not attached", sizeof(res->error));
+            record_bus_audit(bus, authz, req, res);
+            return false;
+        }
+        RosieOsCtrlResult sr;
+        memset(&sr, 0, sizeof(sr));
+        RosieAuthzCtx eff_authz = *authz;
+        if (req->flag_bool) eff_authz.tier2_confirmed = true;
+        bool ok = rosie_os_ctrl_exec(bus->os_ctrl, &eff_authz, req->verb,
+                                     req->arg1[0] ? req->arg1 : NULL,
+                                     req->arg2[0] ? req->arg2 : NULL,
+                                     &sr);
+        res->ok                    = ok;
+        res->authz                 = sr.authz;
+        res->needs_vision_fallback = sr.needs_vision_fallback;
+        bool include_data = (rosie_str_ieq(req->verb, "sys.top") ||
+                             rosie_str_ieq(req->verb, "sys.ports") ||
+                             rosie_str_ieq(req->verb, "sys.win.list") ||
+                             rosie_str_ieq(req->verb, "sys.proc.list") ||
+                             rosie_str_ieq(req->verb, "sys.audio.sinks") ||
+                             rosie_str_ieq(req->verb, "sys.display.list") ||
+                             rosie_str_ieq(req->verb, "sys.net.status") ||
+                             rosie_str_ieq(req->verb, "sys.net.ip") ||
+                             rosie_str_ieq(req->verb, "sys.bt.devices") ||
+                             rosie_str_ieq(req->verb, "sys.svc.list") ||
+                             rosie_str_ieq(req->verb, "sys.svc.logs") ||
+                             rosie_str_ieq(req->verb, "sys.clip.read") ||
+                             rosie_str_ieq(req->verb, "sys.fs.find"));
+        if (include_data && sr.summary[0] && sr.data[0]) {
+            snprintf(res->output, sizeof(res->output), "%.480s\n%.1500s", sr.summary, sr.data);
+        } else if (sr.summary[0]) {
+            rosie_strlcpy(res->output, sr.summary, sizeof(res->output));
+        } else if (sr.data[0]) {
+            rosie_strlcpy(res->output, sr.data, sizeof(res->output));
+        }
+        if (sr.error[0]) rosie_strlcpy(res->error, sr.error, sizeof(res->error));
+        record_bus_audit(bus, authz, req, res);
+        return ok;
     }
 
     /* ---------- L1 / L2: Portable OS Actions & Verified Semantic Deep Links ---------- */
@@ -275,7 +393,7 @@ bool rosie_action_bus_dispatch(RosieActionBus       *bus,
     }
 
     /* ---------- L1: Zero-Bloat Local IoT Control ---------- */
-    if (rosie_str_ieq(req->verb, "iot.execute")) {
+    if (rosie_str_ieq(req->verb, "iot.execute") || rosie_str_ieq(req->verb, "iot.command")) {
         rosie_strlcpy(res->layer, "L1-IoT", sizeof(res->layer));
         if (!bus->iot || !bus->iot->enabled) {
             rosie_strlcpy(res->error, "iot hub not enabled", sizeof(res->error));

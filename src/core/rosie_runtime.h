@@ -24,6 +24,7 @@
 #include "core/rosie_identity.h"
 #include "core/rosie_iot.h"
 #include "core/rosie_os_actions.h"
+#include "core/rosie_os_control.h"
 #include "core/rosie_pqc.h"
 #include "core/rosie_privacy.h"
 #include "core/rosie_speaker.h"
@@ -101,6 +102,7 @@ typedef struct {
     RosieChatStore    chat_store;
     RosieUserMemory   user_mem;
     RosieOsActions    os_actions;
+    RosieOsControl    os_ctrl;
     RosieIotHub       iot_hub;
     RosieRuntimeIot   iot_rt;
     RosieActionBus    action_bus;

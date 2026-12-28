@@ -21,6 +21,7 @@
 #include "core/rosie_cu_bridges.h"
 #include "core/rosie_iot.h"
 #include "core/rosie_os_actions.h"
+#include "core/rosie_os_control.h"
 #include "core/rosie_vault_rag.h"
 #include "core/rosie_workflow.h"
 
@@ -55,9 +56,9 @@ typedef struct {
 typedef struct {
     char        verb[48];          /* "os.fs_copy", "os.fs_move", "os.fs_list", "os.fs_mkdir",
                                     * "os.fs_delete", "os.open_file", "os.open_terminal",
-                                    * "os.run_argv", "os.deep_link", "vault.search",
-                                    * "chat.search", "chat.remember", "chat.forget",
-                                    * "iot.execute", "bridge.tool" */
+                                    * "os.run_argv", "os.deep_link", "sys.<domain>.<action>",
+                                    * "vault.search", "chat.search", "chat.remember",
+                                    * "chat.forget", "iot.execute", "bridge.tool" */
     char        arg1[512];         /* src / path / dir / semantic_id / query / device / tool_name */
     char        arg2[512];         /* dst / cmd / value / action / args_json */
     char        room[48];          /* Optional satellite/client room for IoT resolution */
@@ -81,6 +82,7 @@ typedef struct {
 
 typedef struct {
     RosieOsActions       *os_actions;     /* Optional L1/L2 portable OS actions */
+    RosieOsControl       *os_ctrl;        /* Optional L1 universal 10-domain OS control plane (M78) */
     RosieChatStore       *chat_store;     /* Optional L1 scoped chat & memory store */
     const RosieEmbedder  *embedder;       /* Optional 0-VRAM ONNX RAG embedder */
     const uint8_t        *vault_enc_key;  /* Optional 32B AES-256-GCM key for .enc vault files */
