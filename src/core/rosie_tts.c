@@ -193,6 +193,7 @@ struct RosieTts {
     atomic_bool     stop_req;
     atomic_bool     speaking;
     atomic_int_fast64_t last_spoke_end_us;
+    atomic_int_fast64_t last_used_us;
     RosieTtsRemoteFn remote_fn;
     void            *remote_ud;
     RosieTtsRefFn    remote_ref;
@@ -883,6 +884,7 @@ static bool ensure_loaded_locked(RosieTts *t, const char *voice_name) {
     }
 
     t->loaded = true;
+    atomic_store(&t->last_used_us, rosie_time_monotonic_us());
     fprintf(stderr, "rosie-tts: Supertonic-3 ONNX ready (voice=%s, threads=%d, 44.1 kHz, 0 MB VRAM)\n",
             t->loaded_voice, n_threads);
     fflush(stderr);
@@ -1492,6 +1494,7 @@ static bool synthesize_with_engine_ex(RosieTts *tts,
     }
     bool ok = synthesize_chunk_locked(tts, eff_text, eff_lang, speed, steps, volume,
                                       respect_stop_req, pcm_out, n_samples_out);
+    atomic_store(&tts->last_used_us, rosie_time_monotonic_us());
     tts_mutex_unlock(&tts->synth_mu);
     return ok;
 #else
@@ -1856,6 +1859,7 @@ RosieTts *rosie_tts_new(const char *model_dir) {
     atomic_init(&t->stop_req, false);
     atomic_init(&t->speaking, false);
     atomic_init(&t->last_spoke_end_us, 0);
+    atomic_init(&t->last_used_us, 0);
     if (tts_thread_create(&t->worker, tts_worker_main, t)) {
         t->worker_alive = true;
     }
@@ -1900,6 +1904,53 @@ void rosie_tts_free(RosieTts *tts) {
     tts_mutex_destroy(&tts->synth_mu);
     tts_mutex_destroy(&tts->mu);
     free(tts);
+}
+
+bool rosie_tts_unload_idle(RosieTts *tts, uint32_t idle_secs) {
+    if (!tts || idle_secs == 0u) return false;
+#ifdef ROSIE_HAS_ONNX
+    if (atomic_load(&tts->speaking)) return false;
+    int64_t lu = atomic_load(&tts->last_used_us);
+    if (lu <= 0) return false;
+    int64_t now = rosie_time_monotonic_us();
+    if (now < lu || (now - lu) < (int64_t)idle_secs * 1000000LL) return false;
+
+    tts_mutex_lock(&tts->synth_mu);
+    if (!tts->loaded || atomic_load(&tts->speaking)) {
+        tts_mutex_unlock(&tts->synth_mu);
+        return false;
+    }
+    int64_t lu2 = atomic_load(&tts->last_used_us);
+    int64_t now2 = rosie_time_monotonic_us();
+    if (lu2 <= 0 || now2 < lu2 || (now2 - lu2) < (int64_t)idle_secs * 1000000LL) {
+        tts_mutex_unlock(&tts->synth_mu);
+        return false;
+    }
+    if (tts->api) {
+        if (tts->voc_sess) { tts->api->ReleaseSession(tts->voc_sess); tts->voc_sess = NULL; }
+        if (tts->vec_sess) { tts->api->ReleaseSession(tts->vec_sess); tts->vec_sess = NULL; }
+        if (tts->enc_sess) { tts->api->ReleaseSession(tts->enc_sess); tts->enc_sess = NULL; }
+        if (tts->dp_sess)  { tts->api->ReleaseSession(tts->dp_sess);  tts->dp_sess  = NULL; }
+        if (tts->mem_info) { tts->api->ReleaseMemoryInfo(tts->mem_info); tts->mem_info = NULL; }
+        if (tts->env)      { tts->api->ReleaseEnv(tts->env);          tts->env      = NULL; }
+    }
+    free(tts->indexer);   tts->indexer = NULL;
+    free(tts->style_ttl); tts->style_ttl = NULL;
+    free(tts->style_dp);  tts->style_dp = NULL;
+    tts->loaded_voice[0] = '\0';
+    tts->loaded = false;
+    tts->load_failed = false;
+    atomic_store(&tts->last_used_us, 0);
+    tts_mutex_unlock(&tts->synth_mu);
+
+    rosie_mem_trim();
+    fprintf(stderr, "rosie-tts: idle timeout (%us) — unloaded Supertonic-3 ONNX to reclaim RAM\n", idle_secs);
+    fflush(stderr);
+    return true;
+#else
+    (void)tts; (void)idle_secs;
+    return false;
+#endif
 }
 
 bool rosie_tts_is_speaking(const RosieTts *tts) {

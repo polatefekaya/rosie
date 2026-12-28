@@ -15368,6 +15368,67 @@ static bool test_core_m79_startup_short_cue_and_calibration(void) {
     return true;
 }
 
+static bool test_core_m83_os_gpu_spoken_top_and_ram_reclaim(void) {
+    /* 1. sys.gpu + telemetry verb aliases must resolve cleanly in RosieOsControl */
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.gpu"));
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.vram"));
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.gpu.vram"));
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.gpu.status"));
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.ram"));
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.memory"));
+    ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.cpu"));
+    ASSERT_TRUE(!rosie_os_ctrl_is_valid_verb("sys.nonexistent_bogus"));
+
+    /* 2. Execute sys.vram alias & sys.top against native OS HAL and ActionBus */
+    RosieOsControl ctrl;
+    rosie_os_ctrl_init(&ctrl, NULL, NULL);
+    (void)rosie_os_ctrl_probe(&ctrl, NULL);
+
+    RosieAuthzCtx authz;
+    memset(&authz, 0, sizeof(authz));
+    authz.role = ROSIE_ROLE_OWNER;
+    rosie_strlcpy(authz.identity_id, "Polat", sizeof(authz.identity_id));
+    authz.caps_mask = rosie_role_default_caps(ROSIE_ROLE_OWNER);
+
+    RosieOsCtrlResult gpu_res;
+    memset(&gpu_res, 0, sizeof(gpu_res));
+    bool gpu_ok = rosie_os_ctrl_exec(&ctrl, &authz, "sys.vram", "", "", &gpu_res);
+    /* Even on headless/CI without a DRM GPU, alias must NEVER fail as "unknown sys.* verb"! */
+    ASSERT_TRUE(strstr(gpu_res.summary, "unknown sys") == NULL);
+    ASSERT_TRUE(strstr(gpu_res.error, "unknown sys") == NULL);
+    if (gpu_ok) {
+        ASSERT_TRUE(strstr(gpu_res.summary, "VRAM") != NULL || strstr(gpu_res.summary, "GPU") != NULL);
+    }
+
+    /* 3. sys.top via ActionBus MUST produce a natural spoken summary with ZERO raw '\t' table lines */
+    RosieActionBus bus;
+    rosie_action_bus_init(&bus);
+    bus.os_ctrl = &ctrl;
+
+    RosieActionReq areq;
+    memset(&areq, 0, sizeof(areq));
+    rosie_strlcpy(areq.verb, "sys.top", sizeof(areq.verb));
+    rosie_strlcpy(areq.arg1, "mem", sizeof(areq.arg1));
+
+    RosieActionRes ares;
+    memset(&ares, 0, sizeof(ares));
+    ASSERT_TRUE(rosie_action_bus_dispatch(&bus, &authz, &areq, &ares));
+    ASSERT_TRUE(ares.ok);
+    ASSERT_TRUE(ares.output[0] != '\0');
+    ASSERT_TRUE(strchr(ares.output, '\t') == NULL);
+    ASSERT_TRUE(strstr(ares.output, "Top memory processes") != NULL);
+
+    /* 4. Portable memory allocator arena/trim + TTS idle-unload safety on NULL/unloaded engine */
+    rosie_mem_configure_arenas();
+    rosie_mem_trim();
+    ASSERT_TRUE(!rosie_tts_unload_idle(NULL, 180u));
+    RosieTts *tts = rosie_tts_new(NULL);
+    ASSERT_TRUE(tts != NULL);
+    ASSERT_TRUE(!rosie_tts_unload_idle(tts, 180u));
+    rosie_tts_free(tts);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -15463,6 +15524,7 @@ int main(void) {
     run_case("m76/m77: Real-Human VAD Trim, Renamed Vault, Dual IoT & RosieRuntime", test_core_m76_m77_real_human_vault_identity_iot_runtime);
     run_case("m78: Universal 10-Domain OS Control Plane, HAL, RBAC & Runtime E2E", test_core_m78_universal_os_control_plane);
     run_case("m79: Startup Short-Cue Owner Continuity & Single-Speaker Calibration", test_core_m79_startup_short_cue_and_calibration);
+    run_case("m83: GPU/VRAM Aliases, Natural sys.top Summary & RAM Reclaim",          test_core_m83_os_gpu_spoken_top_and_ram_reclaim);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

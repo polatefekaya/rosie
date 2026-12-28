@@ -24,8 +24,24 @@
   #include <sys/stat.h>
   #include <time.h>
   #include <unistd.h>
+  #if defined(__GLIBC__)
+    #include <malloc.h>
+  #endif
   #define ROSIE_PATH_SEP '/'
 #endif
+
+void rosie_mem_configure_arenas(void) {
+#if defined(__GLIBC__) && !defined(_WIN32)
+    /* Cap glibc per-thread 64 MiB malloc arenas to prevent multi-thread RSS bloat. */
+    (void)mallopt(M_ARENA_MAX, 2);
+#endif
+}
+
+void rosie_mem_trim(void) {
+#if defined(__GLIBC__) && !defined(_WIN32)
+    (void)malloc_trim(0);
+#endif
+}
 
 /* ---------- RosieStr ---------- */
 

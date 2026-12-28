@@ -505,7 +505,7 @@ def main() -> int:
     nrestarts_start = service_nrestarts()
 
     print("================================================================================", flush=True)
-    print("  ROSIE ZERO-CLI LIVE HUMAN-SIMULATION E2E SUITE (77 REAL UI + VOICE + VWP CASES)", flush=True)
+    print("  ROSIE ZERO-CLI LIVE HUMAN-SIMULATION E2E SUITE (80 REAL UI + VOICE + VWP CASES)", flush=True)
     print("================================================================================", flush=True)
 
     try:
@@ -961,20 +961,49 @@ def main() -> int:
         _, sinks_out, _ = run_cmd(["pactl", "list", "short", "sinks"])
         S.check("C75", "Original PipeWire default mic restored & zero leaked virtual sinks", cur_def == orig_default_source and "rosie_e2e_vmic" not in sinks_out, f"source={cur_def}")
 
+        # Live verification of M83 telemetry & vault fixes over real remote phone chat (ZERO CLI!)
+        ok_gpu, say_gpu, _, _ = cli.chat_req(CHAT_OP_TURN, "How much GPU VRAM am I using right now?", lang="en")
+        gpu_low = say_gpu.lower()
+        S.check(
+            "C76",
+            "Live GPU VRAM query returns real GB usage with zero raw 'unknown sys' error leak",
+            ok_gpu and "unknown sys" not in gpu_low and ("gb" in gpu_low or "vram" in gpu_low or "gpu" in gpu_low),
+            f"say={say_gpu[:90]!r}",
+        )
+
+        ok_top, say_top, _, _ = cli.chat_req(CHAT_OP_TURN, "What processes are using the most RAM right now?", lang="en")
+        S.check(
+            "C77",
+            "Live top-memory query returns natural spoken summary (zero raw tab-separated PID dump)",
+            ok_top and len(say_top) > 10 and "\t" not in say_top and "unknown sys" not in say_top.lower(),
+            f"say={say_top[:90]!r}",
+        )
+
+        ok_vlist, say_vlist, _, _ = cli.chat_req(CHAT_OP_TURN, "What files are inside my personal vault?", lang="en")
+        vl_low = say_vlist.lower()
+        S.check(
+            "C78",
+            "Live vault listing names real neaslator-runbook.md without self-contradicting access denial",
+            ok_vlist and "neaslator" in vl_low and "do not have access" not in vl_low and "don't have access" not in vl_low,
+            f"say={say_vlist[:90]!r}",
+        )
+
         rc_act2, out_act2, _ = run_cmd(["systemctl", "--user", "is-active", "rosie.service"])
         nrestarts_end = service_nrestarts()
         S.check(
-            "C76",
-            "rosie.service stayed continuously active across all 75 live cases (0 restarts, 0 leaked overlays)",
+            "C79",
+            "rosie.service stayed continuously active across all 78 live cases (0 restarts, 0 leaked overlays)",
             rc_act2 == 0 and out_act2.strip() == "active" and nrestarts_end == nrestarts_start and len(rosie_layers()) == 0,
             f"restarts={nrestarts_end - nrestarts_start}",
         )
 
         spk_path = data_dir / "speakers.json"
-        runbook_path = data_dir / "files" / "owner" / "neaslator-runbook.md"
+        rb_owner = data_dir / "files" / "owner" / "neaslator-runbook.md"
+        rb_named = data_dir / "files" / owner_name / "neaslator-runbook.md"
+        runbook_path = rb_named if rb_named.exists() else rb_owner
         spk_ok = spk_path.exists() and (owner_name in spk_path.read_text(encoding="utf-8"))
         rb_ok = runbook_path.exists() and runbook_path.stat().st_size > 10000
-        S.check("C77", "User real speakers.json & neaslator-runbook.md 100% intact", spk_ok and rb_ok)
+        S.check("C80", "User real speakers.json & neaslator-runbook.md 100% intact", spk_ok and rb_ok)
 
     finally:
         # Guaranteed clean restoration even on unexpected failure

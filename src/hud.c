@@ -3852,6 +3852,8 @@ static gboolean on_call_nudge_timer(gpointer userdata) {
     }
     hud_reap_finished_threads(h);
     hud_sync_agent_live_flags(h);
+    if (h->tts)   (void)rosie_tts_unload_idle(h->tts, 180u);
+    if (h->agent) (void)rosie_linux_agent_reclaim_idle(h->agent, 180u);
     if (!h->cfg.meeting_call_nudge || h->call_nudge_inflight) {
         return G_SOURCE_CONTINUE;
     }

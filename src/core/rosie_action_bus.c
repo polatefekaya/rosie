@@ -314,8 +314,7 @@ bool rosie_action_bus_dispatch(RosieActionBus       *bus,
         res->ok                    = ok;
         res->authz                 = sr.authz;
         res->needs_vision_fallback = sr.needs_vision_fallback;
-        bool include_data = (rosie_str_ieq(req->verb, "sys.top") ||
-                             rosie_str_ieq(req->verb, "sys.ports") ||
+        bool include_data = (rosie_str_ieq(req->verb, "sys.ports") ||
                              rosie_str_ieq(req->verb, "sys.win.list") ||
                              rosie_str_ieq(req->verb, "sys.proc.list") ||
                              rosie_str_ieq(req->verb, "sys.audio.sinks") ||

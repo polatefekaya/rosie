@@ -925,9 +925,20 @@ static void rt_exec_structured_intents(RosieRuntime *rt,
             }
         } else if (rosie_str_ieq(op, "open_private") || rosie_str_ieq(op, "open_shared")) {
             bool shared = rosie_str_ieq(op, "open_shared");
-            const char *sub = shared ? "everyone" : rosie_authz_canon_identity(tout->authz.identity_id, tout->authz.role);
+            const char *sub = shared ? "everyone"
+                                     : (tout->authz.role == ROSIE_ROLE_OWNER
+                                            ? "owner"
+                                            : rosie_authz_canon_identity(tout->authz.identity_id, tout->authz.role));
             char vpath[640];
             snprintf(vpath, sizeof(vpath), "%s/files/%.64s", tout->authz.data_dir, (sub && *sub) ? sub : "owner");
+            if (!shared && tout->authz.role == ROSIE_ROLE_OWNER &&
+                tout->authz.identity_id[0] && !rosie_str_ieq(tout->authz.identity_id, "owner")) {
+                char alt_path[640];
+                snprintf(alt_path, sizeof(alt_path), "%s/files/%.64s", tout->authz.data_dir, tout->authz.identity_id);
+                if (!rosie_fs_exists(vpath) && rosie_fs_exists(alt_path)) {
+                    rosie_strlcpy(vpath, alt_path, sizeof(vpath));
+                }
+            }
             (void)rosie_fs_mkdir_p(vpath);
             char canon[512] = "";
             if (rosie_authz_check_path(&tout->authz, vpath, ROSIE_OP_READ, canon, sizeof(canon), NULL, 0u) == ROSIE_AUTHZ_ALLOW &&

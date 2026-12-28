@@ -89,6 +89,11 @@ void rosie_tts_stop(RosieTts *tts);
  * Rate-limited internally so rapid wake/chat opens never spawn duplicate warm-up probes. */
 void rosie_tts_prewarm_async(RosieTts *tts, const RosieConfig *cfg);
 
+/* Cooperatively unload resident CPU ONNX TTS sessions after `idle_secs` of inactivity
+ * (frees ~400+ MiB RSS; reloads transparently in ~150 ms on the next spoken reply).
+ * Returns true if sessions were unloaded. */
+bool rosie_tts_unload_idle(RosieTts *tts, uint32_t idle_secs);
+
 /* Cooperatively ask any persistent external GPU TTS worker to unload and free VRAM
  * (e.g. before loading a heavy co-resident 8B Vision Specialist on <=16 GiB GPUs). Safe no-op on CPU/Win32. */
 void rosie_tts_release_gpu_memory(const RosieConfig *cfg);

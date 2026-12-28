@@ -126,6 +126,7 @@ struct RosieLinuxAgent {
     const RosieCuOcrBackend    *ocr_be;
     RosieCuOcr                 *ocr;
     bool                        ocr_tried;
+    int64_t                     ocr_last_used_us;
     RosieVisionSpecialist      *specialist;
     RosieVisionSpecialist      *brain;
     pthread_mutex_t             vram_slot_mu;
@@ -2494,12 +2495,37 @@ static gboolean dispatch_ui_snap_main(gpointer data) {
 /* ---------- Drop A/B: Terminal Read, C17 OCR, Cycle-Filtered Watch & Toolbelt ---------- */
 
 static void ensure_ocr_init_locked(RosieLinuxAgent *la) {
+    la->ocr_last_used_us = rosie_time_monotonic_us();
     if (la->ocr_tried) return;
     la->ocr_tried = true;
     la->ocr_be = rosie_cu_ocr_backend();
     if (la->ocr_be && la->ocr_be->create) {
         la->ocr = la->ocr_be->create(NULL);
     }
+}
+
+bool rosie_linux_agent_reclaim_idle(RosieLinuxAgent *la, uint32_t idle_secs) {
+    if (!la || idle_secs == 0u || atomic_load(&la->shutting_down)) return false;
+    bool unloaded = false;
+    int64_t now = rosie_time_monotonic_us();
+    pthread_mutex_lock(&la->ocr_mu);
+    if (la->ocr && la->ocr_last_used_us > 0 && now >= la->ocr_last_used_us &&
+        (now - la->ocr_last_used_us) >= (int64_t)idle_secs * 1000000LL) {
+        if (la->ocr_be && la->ocr_be->destroy) {
+            la->ocr_be->destroy(la->ocr);
+        }
+        la->ocr = NULL;
+        la->ocr_tried = false;
+        la->ocr_last_used_us = 0;
+        unloaded = true;
+    }
+    pthread_mutex_unlock(&la->ocr_mu);
+    if (unloaded) {
+        rosie_mem_trim();
+        fprintf(stderr, "rosie-ocr: idle timeout (%us) — unloaded PP-OCRv4 ONNX to reclaim RAM\n", idle_secs);
+        fflush(stderr);
+    }
+    return unloaded;
 }
 
 /* Note: caller holds `la->toolbelt_mu` when invoking `rosie_cu_tool_*` which invokes `tb_host_capture`. */
@@ -5313,10 +5339,21 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
                 return;
             }
             const char *sub = shared ? "everyone"
-                                     : rosie_authz_canon_identity(tout->authz.identity_id, tout->authz.role);
+                                     : (tout->authz.role == ROSIE_ROLE_OWNER
+                                            ? "owner"
+                                            : rosie_authz_canon_identity(tout->authz.identity_id, tout->authz.role));
             if (!sub || !*sub) sub = "owner";
             char vpath[640];
             snprintf(vpath, sizeof(vpath), "%s/files/%.64s", tout->authz.data_dir, sub);
+            /* If a renamed owner already placed files under files/<identity_id> while files/owner is absent, open that. */
+            if (!shared && tout->authz.role == ROSIE_ROLE_OWNER &&
+                tout->authz.identity_id[0] && !rosie_str_ieq(tout->authz.identity_id, "owner")) {
+                char alt_path[640];
+                snprintf(alt_path, sizeof(alt_path), "%s/files/%.64s", tout->authz.data_dir, tout->authz.identity_id);
+                if (!rosie_fs_exists(vpath) && rosie_fs_exists(alt_path)) {
+                    rosie_strlcpy(vpath, alt_path, sizeof(vpath));
+                }
+            }
             (void)g_mkdir_with_parents(vpath, 0700);
             (void)chmod(vpath, 0700);
 
@@ -5511,11 +5548,28 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
                                                      : "That system action is not permitted for the active profile."),
                               sizeof(reply_out->say));
             } else if (!ok) {
-                rosie_strlcpy(reply_out->say,
-                              ares.error[0] ? ares.error
-                                            : (is_tr ? "Sistem komutu başarısız oldu."
-                                                     : "That system command failed."),
-                              sizeof(reply_out->say));
+                /* Automatic desktop-agent fallback when an OS verb needs live GUI/terminal interaction
+                 * (e.g., typing into an open terminal), and NEVER leak raw internal error codes aloud! */
+                if ((ares.needs_vision_fallback ||
+                     (ares.error[0] && strstr(ares.error, "unknown sys.* verb") != NULL)) &&
+                    user_utterance && *user_utterance &&
+                    (tout->authz.caps_mask & ROSIE_CAP_DESKTOP_ACT) != 0u) {
+                    fprintf(stderr, "rosie-chat: os_op '%s' unavailable (%s) — promoting to desktop agent task\n",
+                            areq.verb, ares.error[0] ? ares.error : "fallback");
+                    fflush(stderr);
+                    rosie_strlcpy(reply_out->task, user_utterance, sizeof(reply_out->task));
+                    if (!reply_out->say[0]) {
+                        rosie_strlcpy(reply_out->say,
+                                      is_tr ? "Bunu masaüstünde doğrudan yapıyorum."
+                                            : "On it — handling that on your desktop now.",
+                                      sizeof(reply_out->say));
+                    }
+                } else {
+                    rosie_strlcpy(reply_out->say,
+                                  is_tr ? "Bu sistem komutu şu an çalıştırılamadı."
+                                        : "I couldn't run that system command directly.",
+                                  sizeof(reply_out->say));
+                }
             } else if (ares.output[0]) {
                 rosie_strlcpy(reply_out->say, ares.output, sizeof(reply_out->say));
             }
@@ -6408,7 +6462,21 @@ static size_t rpc_split_pipes(const char *s, char parts[][256], size_t max_parts
 static void rpc_make_owner_authz(RosieLinuxAgent *la, RosieAuthzCtx *authz) {
     char *dd = rosie_user_data_dir();
     char *rd = dd ? rosie_fs_join(dd, "rosie") : NULL;
-    rosie_authz_ctx_init(authz, "owner", ROSIE_ROLE_OWNER, rd ? rd : "");
+    char owner_id[64] = "owner";
+    char *vpath = rosie_spk_vault_default_path();
+    if (vpath) {
+        RosieSpeakerVault sv;
+        rosie_spk_vault_init(&sv);
+        if (rosie_spk_vault_load(&sv, vpath)) {
+            const RosieSpeakerProfile *op = rosie_spk_vault_find_owner(&sv, NULL);
+            if (op && op->name[0]) {
+                rosie_strlcpy(owner_id, op->name, sizeof(owner_id));
+            }
+        }
+        rosie_spk_vault_clear(&sv);
+        free(vpath);
+    }
+    rosie_authz_ctx_init(authz, owner_id, ROSIE_ROLE_OWNER, rd ? rd : "");
     free(rd);
     free(dd);
     authz->incognito = rosie_linux_agent_is_incognito(la);

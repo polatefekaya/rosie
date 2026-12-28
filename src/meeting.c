@@ -144,6 +144,7 @@ struct VoxMeetingEngine {
     GPtrArray              *aux_threads; /* owns AuxThreadEntry* */
 
     /* Unified Neural ONNX + Pure-C17 Retroactive AHC Speaker Identity */
+    GMutex                  spk_enc_mu;
     RosieSpeakerEncoder    *spk_enc;
     RosieSpeakerVault       spk_vault;
     char                   *spk_vault_path;
@@ -695,6 +696,17 @@ static void *meeting_ingest_thread_main(void *arg) {
  * Local Multimodal & Dynamic Brain Inference Helpers
  * ========================================================================= */
 
+static RosieSpeakerEncoder *meeting_ensure_spk_enc(VoxMeetingEngine *eng) {
+    if (!eng) return NULL;
+    g_mutex_lock(&eng->spk_enc_mu);
+    if (!eng->spk_enc) {
+        eng->spk_enc = rosie_spk_encoder_new(NULL);
+    }
+    RosieSpeakerEncoder *enc = eng->spk_enc;
+    g_mutex_unlock(&eng->spk_enc_mu);
+    return enc;
+}
+
 static char *infer_audio_chunk(
     const VoxConfig   *cfg,
     const char        *sys_prompt,
@@ -1180,10 +1192,11 @@ static void *meeting_worker_main(void *arg) {
             uint32_t emb_dim = 0u;
             float quality = 0.0f;
             bool overlap = false;
-            bool has_emb = rosie_spk_encoder_extract(eng->spk_enc, job->pcm, job->pcm_len,
+            RosieSpeakerEncoder *learn_enc = meeting_ensure_spk_enc(eng);
+            bool has_emb = rosie_spk_encoder_extract(learn_enc, job->pcm, job->pcm_len,
                                                      emb, &emb_dim, &quality, &overlap);
             if (has_emb && !overlap && quality >= 0.55f) {
-                const char *be = rosie_spk_encoder_backend_name(eng->spk_enc);
+                const char *be = rosie_spk_encoder_backend_name(learn_enc);
                 g_mutex_lock(&eng->lock);
                 if (!eng->active && eng->spk_vault_path) {
                     (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
@@ -1340,7 +1353,10 @@ VoxMeetingEngine *vox_meeting_engine_new(const VoxConfig *cfg, const VoxPaths *p
     rosie_track_chunker_init(&eng->mic_chunker);
     rosie_track_chunker_init(&eng->sys_chunker);
 
-    eng->spk_enc        = rosie_spk_encoder_new(NULL);
+    /* Lazy speaker encoder: do NOT load a duplicate 28 MB campplus.onnx at daemon startup!
+     * Loaded on demand only when an actual meeting/transcription/verification runs. */
+    g_mutex_init(&eng->spk_enc_mu);
+    eng->spk_enc        = NULL;
     eng->spk_vault_path = rosie_spk_vault_default_path();
     rosie_spk_vault_init(&eng->spk_vault);
     if (eng->spk_vault_path) (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
@@ -1453,6 +1469,7 @@ void vox_meeting_engine_free(VoxMeetingEngine *eng) {
     rosie_spk_session_clear(&eng->spk_session);
     rosie_spk_vault_clear(&eng->spk_vault);
     rosie_spk_encoder_free(eng->spk_enc);
+    g_mutex_clear(&eng->spk_enc_mu);
     free(eng->spk_vault_path);
     rosie_meeting_record_clear(&eng->record);
     rosie_config_clear(&eng->cfg);
@@ -1521,12 +1538,13 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
     atomic_store_explicit(&eng->paused_atomic, false, memory_order_release);
 
     /* Reload latest voiceprint vault & init fresh two-phase AHC session */
+    RosieSpeakerEncoder *start_enc = meeting_ensure_spk_enc(eng);
     if (eng->spk_vault_path) (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
     const RosieSpeakerProfile *own_pr = rosie_spk_vault_find_owner(&eng->spk_vault, NULL);
     rosie_spk_session_clear(&eng->spk_session);
     rosie_spk_session_init(&eng->spk_session,
-                           rosie_spk_encoder_backend_name(eng->spk_enc),
-                           rosie_spk_encoder_dim(eng->spk_enc),
+                           rosie_spk_encoder_backend_name(start_enc),
+                           rosie_spk_encoder_dim(start_enc),
                            (own_pr && own_pr->name[0]) ? own_pr->name : "You");
     eng->segs_since_recluster = 0u;
     eng->you_self_enrolled = 0;
@@ -1810,7 +1828,8 @@ bool vox_meeting_verify_owner_pcm(VoxMeetingEngine *eng, const float *pcm, size_
 
     const RosieSpeakerProfile *own_v = rosie_spk_vault_find_owner(&vcopy, NULL);
     const char *own_nm = (own_v && own_v->name[0]) ? own_v->name : "You";
-    bool ok = rosie_spk_verify_speaker(eng->spk_enc, &vcopy, own_nm, pcm, n_samples, sim_out, margin_out);
+    RosieSpeakerEncoder *ver_enc = meeting_ensure_spk_enc(eng);
+    bool ok = rosie_spk_verify_speaker(ver_enc, &vcopy, own_nm, pcm, n_samples, sim_out, margin_out);
     rosie_spk_vault_clear(&vcopy);
     return ok;
 }
@@ -2237,8 +2256,8 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
     rosie_track_chunker_init(&chunker);
 
     /* Reuse engine's neural ONNX encoder + persistent voiceprint vault (or init standalone!) */
-    RosieSpeakerEncoder *owned_enc = eng_opt ? NULL : rosie_spk_encoder_new(NULL);
-    RosieSpeakerEncoder *enc = eng_opt ? eng_opt->spk_enc : owned_enc;
+    RosieSpeakerEncoder *owned_enc = (eng_opt && eng_opt->spk_enc) ? NULL : rosie_spk_encoder_new(NULL);
+    RosieSpeakerEncoder *enc = (eng_opt && eng_opt->spk_enc) ? eng_opt->spk_enc : owned_enc;
     RosieSpeakerVault vault;
     rosie_spk_vault_init(&vault);
     char *vpath = rosie_spk_vault_default_path();

@@ -78,6 +78,7 @@ static const RosieOsVerbSpec k_os_verbs[] = {
     { "sys.win.fullscreen",    ROSIE_CAP_DESKTOP_ACT, false, false, false },
     /* Telemetry & Health */
     { "sys.health",            ROSIE_CAP_OS_READ,     false, false, false },
+    { "sys.gpu",               ROSIE_CAP_OS_READ,     false, false, false },
     { "sys.disk",              ROSIE_CAP_OS_READ,     false, false, true  },
     { "sys.top",               ROSIE_CAP_OS_READ,     false, false, false },
     { "sys.ports",             ROSIE_CAP_OS_READ,     false, false, false },
@@ -105,6 +106,16 @@ static const RosieOsVerbSpec k_os_verbs[] = {
 
 static const RosieOsVerbSpec *find_verb_spec(const char *verb) {
     if (!verb || !*verb) return NULL;
+    /* Universal natural telemetry aliases (prevents LLM verb-name guesses from failing!) */
+    if (rosie_str_ieq(verb, "sys.vram") || rosie_str_ieq(verb, "sys.gpu.vram") ||
+        rosie_str_ieq(verb, "sys.gpu.status") || rosie_str_ieq(verb, "sys.gpu_vram") ||
+        rosie_str_ieq(verb, "sys.gpu.memory") || rosie_str_ieq(verb, "sys.gpu.info")) {
+        verb = "sys.gpu";
+    } else if (rosie_str_ieq(verb, "sys.ram") || rosie_str_ieq(verb, "sys.memory") ||
+               rosie_str_ieq(verb, "sys.mem") || rosie_str_ieq(verb, "sys.cpu") ||
+               rosie_str_ieq(verb, "sys.status")) {
+        verb = "sys.health";
+    }
     for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_os_verbs); i++) {
         if (rosie_str_ieq(verb, k_os_verbs[i].verb)) return &k_os_verbs[i];
     }
@@ -1087,7 +1098,7 @@ static bool lx_exec_verb(void *ctx,
     }
 
     /* --- 6. SYSTEM TELEMETRY & HEALTH (100% Direct Kernel C — ZERO subprocesses!) --- */
-    if (rosie_str_ieq(verb, "sys.health")) {
+    if (rosie_str_ieq(verb, "sys.health") || rosie_str_ieq(verb, "sys.gpu")) {
         rosie_strlcpy(res->backend, "linux-procfs-sysfs", sizeof(res->backend));
         uint64_t id1=0, tot1=0, id2=0, tot2=0;
         double cpu_pct = 0.0;
@@ -1172,6 +1183,51 @@ static bool lx_exec_verb(void *ctx,
         return true;
     }
 
+    if (rosie_str_ieq(verb, "sys.gpu")) {
+        rosie_strlcpy(res->backend, "linux-drm-sysfs", sizeof(res->backend));
+        double vram_used_gb = 0.0, vram_tot_gb = 0.0;
+        int gpu_busy = -1;
+        for (int c = 0; c < 4; c++) {
+            char vt_p[128], vu_p[128], gb_p[128], vt_s[64] = "", vu_s[64] = "", gb_s[32] = "";
+            snprintf(vt_p, sizeof(vt_p), "/sys/class/drm/card%d/device/mem_info_vram_total", c);
+            snprintf(vu_p, sizeof(vu_p), "/sys/class/drm/card%d/device/mem_info_vram_used", c);
+            snprintf(gb_p, sizeof(gb_p), "/sys/class/drm/card%d/device/gpu_busy_percent", c);
+            if (lx_read_small_file(vt_p, vt_s, sizeof(vt_s)) && lx_read_small_file(vu_p, vu_s, sizeof(vu_s))) {
+                double tot_b  = strtod(vt_s, NULL);
+                double used_b = strtod(vu_s, NULL);
+                if (tot_b > 0.0) {
+                    vram_tot_gb  = tot_b / (1024.0 * 1024.0 * 1024.0);
+                    vram_used_gb = used_b / (1024.0 * 1024.0 * 1024.0);
+                    if (lx_read_small_file(gb_p, gb_s, sizeof(gb_s))) {
+                        gpu_busy = atoi(gb_s);
+                    }
+                    break;
+                }
+            }
+        }
+        if (vram_tot_gb > 0.1) {
+            double pct = (vram_used_gb * 100.0) / vram_tot_gb;
+            double free_gb = (vram_tot_gb > vram_used_gb) ? (vram_tot_gb - vram_used_gb) : 0.0;
+            if (gpu_busy >= 0) {
+                snprintf(res->summary, sizeof(res->summary),
+                         "GPU VRAM is %.1f GB used out of %.1f GB (%.0f%% used, %.1f GB free), with GPU load at %d%%.",
+                         vram_used_gb, vram_tot_gb, pct, free_gb, gpu_busy);
+            } else {
+                snprintf(res->summary, sizeof(res->summary),
+                         "GPU VRAM is %.1f GB used out of %.1f GB (%.0f%% used, %.1f GB free).",
+                         vram_used_gb, vram_tot_gb, pct, free_gb);
+            }
+            snprintf(res->data, sizeof(res->data),
+                     "vram_used_gb=%.2f\nvram_total_gb=%.2f\nvram_free_gb=%.2f\nvram_used_pct=%.1f\ngpu_busy_pct=%d\n",
+                     vram_used_gb, vram_tot_gb, free_gb, pct, gpu_busy);
+            res->ok = true;
+            return true;
+        }
+        rosie_strlcpy(res->summary, "GPU VRAM telemetry is not exposed by this system's graphics driver.", sizeof(res->summary));
+        res->ok = true;
+        return true;
+    }
+
     if (rosie_str_ieq(verb, "sys.disk")) {
         rosie_strlcpy(res->backend, "posix-statvfs", sizeof(res->backend));
         const char *path = arg1[0] ? arg1 : "/";
@@ -1207,9 +1263,23 @@ static bool lx_exec_verb(void *ctx,
         rosie_strlcpy(res->data, sb.data ? sb.data : "", sizeof(res->data));
         rosie_str_clear(&sb);
         if (show > 0u) {
-            snprintf(res->summary, sizeof(res->summary), "Top memory process: %s (%.0f MB); %zu process%s matched.",
-                     procs[0].comm, (double)procs[0].rss_kb / 1024.0,
-                     total_matched, total_matched == 1u ? "" : "es");
+            RosieStr sum;
+            rosie_str_init(&sum, 256u);
+            size_t spoken = (show < 4u) ? show : 4u;
+            rosie_str_append(&sum, "Top memory processes: ");
+            for (size_t i = 0u; i < spoken; i++) {
+                double mb = (double)procs[i].rss_kb / 1024.0;
+                if (i > 0u) rosie_str_append(&sum, (i + 1u == spoken) ? ", and " : ", ");
+                if (mb >= 1024.0) {
+                    rosie_str_append_fmt(&sum, "%s at %.1f GB", procs[i].comm, mb / 1024.0);
+                } else {
+                    rosie_str_append_fmt(&sum, "%s at %.0f MB", procs[i].comm, mb);
+                }
+            }
+            rosie_str_append_fmt(&sum, " (%zu process%s scanned).",
+                                 total_matched, total_matched == 1u ? "" : "es");
+            rosie_strlcpy(res->summary, sum.data ? sum.data : "", sizeof(res->summary));
+            rosie_str_clear(&sum);
         } else {
             rosie_strlcpy(res->summary, "No matching processes found.", sizeof(res->summary));
         }
@@ -1588,7 +1658,7 @@ static bool win_exec_verb(void *ctx,
     int ec = -1;
     char out[2048] = "";
 
-    if (rosie_str_ieq(verb, "sys.health")) {
+    if (rosie_str_ieq(verb, "sys.health") || rosie_str_ieq(verb, "sys.gpu")) {
         rosie_strlcpy(res->backend, "win32-kernel", sizeof(res->backend));
         MEMORYSTATUSEX ms;
         memset(&ms, 0, sizeof(ms));
@@ -1990,7 +2060,7 @@ bool rosie_os_ctrl_exec(RosieOsControl *ctrl,
     }
 
     (void)rosie_os_ctrl_probe(ctrl, NULL);
-    bool ok = ctrl->hal->exec_verb(ctrl->hal_ctx, &ctrl->env, verb, a1, a2, res);
+    bool ok = ctrl->hal->exec_verb(ctrl->hal_ctx, &ctrl->env, sp->verb, a1, a2, res);
     if (ctrl->audit_path[0]) {
         (void)rosie_audit_append(ctrl->audit_path, authz, verb, a1[0] ? a1 : "(none)",
                                  res->authz, ok ? (res->backend[0] ? res->backend : "ok") : (res->error[0] ? res->error : "failed"));

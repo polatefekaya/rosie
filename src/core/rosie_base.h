@@ -151,6 +151,10 @@ bool        rosie_json_get_bool(const char *obj, const char *key, bool *out_val)
 char       *rosie_json_extract_string(const char *json, const char *key);
 bool        rosie_json_extract_int64(const char *json, const char *key, int64_t *out_val);
 
+/* ---------- Portable Allocator Arena / Reclaim Hints (Linux glibc / no-op elsewhere) ---------- */
+void rosie_mem_configure_arenas(void);
+void rosie_mem_trim(void);
+
 #ifdef __cplusplus
 }
 #endif

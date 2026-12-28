@@ -103,6 +103,8 @@ static void join_args(const char *const *v, int from, int to, char *out, size_t 
 #define ROSIE_MAX_CLI_ARGS 256
 
 int main(int argc, char **argv) {
+    /* Cap glibc per-thread malloc arenas before spawning GTK/ONNX/llama worker threads. */
+    rosie_mem_configure_arenas();
     /* Never die on broken client sockets/pipes (control socket, WebSockets, bridges, wl-copy). */
     signal(SIGPIPE, SIG_IGN);
 

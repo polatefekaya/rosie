@@ -65,6 +65,12 @@ static inline int rosie_onnx_configure_session(const OrtApi *api,
     rosie_onnx_release_status(api, api->SetSessionGraphOptimizationLevel(opts, opt_level));
     rosie_onnx_release_status(api, api->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0"));
     rosie_onnx_release_status(api, api->AddSessionConfigEntry(opts, "session.set_denormal_as_zero", "1"));
+    /* Prevent ORT's CPU BFCArena from hoarding peak activation scratch tensors (e.g. 1440x810 OCR
+     * or long TTS vocoder buffers) forever in daemon RSS after inference finishes! */
+    if (profile != ROSIE_ONNX_PROFILE_LIGHTWEIGHT) {
+        rosie_onnx_release_status(api, api->DisableCpuMemArena(opts));
+        rosie_onnx_release_status(api, api->DisableMemPattern(opts));
+    }
     return n_threads;
 }
 

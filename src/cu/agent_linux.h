@@ -77,6 +77,8 @@ void rosie_linux_agent_chat_end(RosieLinuxAgent *la);
 void rosie_linux_agent_cancel_chat(RosieLinuxAgent *la);
 bool rosie_linux_agent_is_chatting(RosieLinuxAgent *la);
 bool rosie_linux_agent_expire_stale_chat(RosieLinuxAgent *la, uint32_t idle_timeout_secs);
+/* Cooperatively unload idle heavy CPU ONNX models (e.g. PP-OCRv4) and trim allocator arenas. */
+bool rosie_linux_agent_reclaim_idle(RosieLinuxAgent *la, uint32_t idle_secs);
 void rosie_linux_agent_chat_set_phase(RosieLinuxAgent *la, RosieChatPhase phase);
 void rosie_linux_agent_chat_get_snapshot(RosieLinuxAgent *la, RosieChatSnapshot *out);
 void rosie_linux_agent_chat_record_greeting(RosieLinuxAgent *la, const char *greeting);
