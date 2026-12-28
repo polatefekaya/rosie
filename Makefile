@@ -217,6 +217,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_pqc.c \
              src/core/rosie_authz.c \
              src/core/rosie_privacy.c \
+             src/core/rosie_identity.c \
              src/core/rosie_chat.c \
              src/core/rosie_agent_parse.c \
              src/core/rosie_agent.c \

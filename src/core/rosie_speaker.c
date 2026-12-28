@@ -682,6 +682,21 @@ static bool parse_float_array(const char *p, float *out, uint32_t max_n, uint32_
     return n > 0u;
 }
 
+static RosieRole default_role_for_name(const char *name) {
+    if (name && (rosie_str_ieq(name, "You") || rosie_str_ieq(name, "owner"))) {
+        return ROSIE_ROLE_OWNER;
+    }
+    /* Non-owner profiles default strictly to transcript-only CONTACT (never auto-trusted!). */
+    return ROSIE_ROLE_CONTACT;
+}
+
+static bool role_is_valid(RosieRole role) {
+    return role == ROSIE_ROLE_SANDBOX ||
+           role == ROSIE_ROLE_CONTACT ||
+           role == ROSIE_ROLE_TRUSTED ||
+           role == ROSIE_ROLE_OWNER;
+}
+
 bool rosie_spk_vault_load(RosieSpeakerVault *v, const char *path) {
     if (!v || !path || !*path) return false;
     rosie_spk_vault_clear(v);
@@ -725,6 +740,16 @@ bool rosie_spk_vault_load(RosieSpeakerVault *v, const char *path) {
                 else prof.created_ts = prof.updated_ts;
                 if (rosie_json_get_bool(slice, "anchor_locked", &anchored)) prof.anchor_locked = anchored;
                 else prof.anchor_locked = true; /* v1 backwards-compat: slot 0 is anchor */
+
+                /* v3 role & voice/language preferences (v1/v2 default: "You"/"owner" -> OWNER, else CONTACT) */
+                char role_str[32] = "";
+                if (rosie_json_get_str(slice, "role", role_str, sizeof(role_str)) && role_str[0]) {
+                    prof.role = rosie_role_parse(role_str);
+                } else {
+                    prof.role = default_role_for_name(prof.name);
+                }
+                (void)rosie_json_get_str(slice, "preferred_lang", prof.preferred_lang, sizeof(prof.preferred_lang));
+                (void)rosie_json_get_str(slice, "tts_voice", prof.tts_voice, sizeof(prof.tts_voice));
 
                 /* Parse `"protos": [[...], [...]]` */
                 const char *pr = rosie_json_find_key_shallow(slice, "protos");
@@ -782,7 +807,7 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
 
     RosieStr sb;
     rosie_str_init(&sb, 4096u);
-    rosie_str_append(&sb, "{\n  \"version\": 2,\n  \"profiles\": [\n");
+    rosie_str_append(&sb, "{\n  \"version\": 3,\n  \"profiles\": [\n");
     for (size_t i = 0u; i < v->count; i++) {
         const RosieSpeakerProfile *pr = &v->items[i];
         uint32_t tot_s = pr->total_samples;
@@ -794,6 +819,12 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
         rosie_json_append_escaped(&sb, pr->name);
         rosie_str_append(&sb, "\",\"backend\":\"");
         rosie_json_append_escaped(&sb, pr->backend);
+        rosie_str_append(&sb, "\",\"role\":\"");
+        rosie_json_append_escaped(&sb, rosie_role_name(pr->role));
+        rosie_str_append(&sb, "\",\"preferred_lang\":\"");
+        rosie_json_append_escaped(&sb, pr->preferred_lang);
+        rosie_str_append(&sb, "\",\"tts_voice\":\"");
+        rosie_json_append_escaped(&sb, pr->tts_voice);
         rosie_str_append_fmt(&sb,
                              "\",\"dim\":%u,\"anchor_locked\":%s,\"total_samples\":%u,"
                              "\"created_ts\":%lld,\"updated_ts\":%lld,\"counts\":[",
@@ -892,6 +923,7 @@ bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
         target->total_samples = 1u;
         target->created_ts    = now_ts;
         target->updated_ts    = now_ts;
+        target->role          = default_role_for_name(name);
         return true;
     }
 
@@ -1027,6 +1059,42 @@ bool rosie_spk_vault_rename(RosieSpeakerVault *v, const char *old_name, const ch
         if (rosie_str_ieq(v->items[i].name, old_name)) {
             rosie_strlcpy(v->items[i].name, new_name, sizeof(v->items[i].name));
             v->items[i].updated_ts = rosie_time_wall_secs();
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool rosie_spk_vault_set_role(RosieSpeakerVault *v, const char *name, RosieRole role) {
+    if (!v || !name || !*name || !role_is_valid(role)) return false;
+    bool changed = false;
+    int64_t now_ts = rosie_time_wall_secs();
+    for (size_t i = 0u; i < v->count; i++) {
+        if (rosie_str_ieq(v->items[i].name, name)) {
+            v->items[i].role = role;
+            v->items[i].updated_ts = now_ts;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool rosie_spk_vault_set_prefs(RosieSpeakerVault *v,
+                               const char        *name,
+                               const char        *lang_opt,
+                               const char        *voice_opt) {
+    if (!v || !name || !*name) return false;
+    bool changed = false;
+    int64_t now_ts = rosie_time_wall_secs();
+    for (size_t i = 0u; i < v->count; i++) {
+        if (rosie_str_ieq(v->items[i].name, name)) {
+            if (lang_opt) {
+                rosie_strlcpy(v->items[i].preferred_lang, lang_opt, sizeof(v->items[i].preferred_lang));
+            }
+            if (voice_opt) {
+                rosie_strlcpy(v->items[i].tts_voice, voice_opt, sizeof(v->items[i].tts_voice));
+            }
+            v->items[i].updated_ts = now_ts;
             changed = true;
         }
     }
@@ -1789,11 +1857,15 @@ size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
 /* Extract a high-SNR unit embedding from arbitrary-length 16 kHz mono PCM (>= 1.0 s).
  * For clips > 4.0 s, averages up to 3 cleanest non-overlap 2.5 s windows so leading/trailing
  * silence never degrades identification or owner verification accuracy! */
-static bool extract_clean_query_emb(RosieSpeakerEncoder *enc,
-                                    const float         *pcm,
-                                    size_t               n,
-                                    float               *emb_out,
-                                    uint32_t            *dim_out) {
+static bool extract_clean_query_emb_ex(RosieSpeakerEncoder *enc,
+                                       const float         *pcm,
+                                       size_t               n,
+                                       float               *emb_out,
+                                       uint32_t            *dim_out,
+                                       float               *quality_out,
+                                       bool                *overlap_out) {
+    if (quality_out) *quality_out = 0.0f;
+    if (overlap_out) *overlap_out = false;
     if (!pcm || n < 16000u || !emb_out || !dim_out) return false;
     *dim_out = 0u;
 
@@ -1802,8 +1874,10 @@ static bool extract_clean_query_emb(RosieSpeakerEncoder *enc,
         float q = 0.0f;
         bool ov = false;
         uint32_t dim = 0u;
-        if (!rosie_spk_encoder_extract(enc, pcm, n, emb_out, &dim, &q, &ov) ||
-            dim == 0u || ov || q < 0.25f) {
+        bool extracted = rosie_spk_encoder_extract(enc, pcm, n, emb_out, &dim, &q, &ov);
+        if (quality_out) *quality_out = q;
+        if (overlap_out) *overlap_out = ov;
+        if (!extracted || dim == 0u || ov || q < 0.25f) {
             return false;
         }
         *dim_out = dim;
@@ -1814,6 +1888,8 @@ static bool extract_clean_query_emb(RosieSpeakerEncoder *enc,
     double wsum = 0.0;
     uint32_t dim = 0u;
     size_t used = 0u;
+    bool saw_overlap = false;
+    float best_q = 0.0f;
     size_t step = (n - win_n) / 3u;
     if (step < 16000u) step = 16000u;
 
@@ -1822,21 +1898,191 @@ static bool extract_clean_query_emb(RosieSpeakerEncoder *enc,
         uint32_t wd = 0u;
         float q = 0.0f;
         bool ov = false;
-        if (!rosie_spk_encoder_extract(enc, pcm + off, win_n, w_emb, &wd, &q, &ov) ||
-            wd == 0u || ov || q < 0.28f) {
+        if (!rosie_spk_encoder_extract(enc, pcm + off, win_n, w_emb, &wd, &q, &ov)) {
             continue;
         }
+        if (q > best_q) best_q = q;
+        if (ov) { saw_overlap = true; continue; }
+        if (wd == 0u || q < 0.28f) continue;
         if (dim == 0u) dim = wd;
         if (wd != dim) continue;
         for (uint32_t d = 0u; d < dim; d++) acc[d] += (double)w_emb[d] * (double)q;
         wsum += (double)q;
         used++;
     }
-    if (used == 0u || dim == 0u || wsum <= 0.0) return false;
+    if (used == 0u || dim == 0u || wsum <= 0.0) {
+        if (quality_out) *quality_out = best_q;
+        if (overlap_out) *overlap_out = saw_overlap;
+        return false;
+    }
     for (uint32_t d = 0u; d < dim; d++) emb_out[d] = (float)(acc[d] / wsum);
     if (!l2_normalize(emb_out, dim)) return false;
     *dim_out = dim;
+    if (quality_out) *quality_out = (float)(wsum / (double)used);
+    if (overlap_out) *overlap_out = false;
     return true;
+}
+
+static bool extract_clean_query_emb(RosieSpeakerEncoder *enc,
+                                    const float         *pcm,
+                                    size_t               n,
+                                    float               *emb_out,
+                                    uint32_t            *dim_out) {
+    return extract_clean_query_emb_ex(enc, pcm, n, emb_out, dim_out, NULL, NULL);
+}
+
+static uint64_t spk_splitmix64(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+/* Deterministic pure-C17 symmetric AS-Norm z-score against a 64-vector isotropic unit cohort
+ * seeded solely by `dim` (zero external files, zero heap, < 0.05 ms CPU, 100% thread-safe). */
+static float compute_asnorm_z(const float *q_emb, const float *m_emb, uint32_t dim, float raw_sim) {
+    if (!q_emb || !m_emb || dim < 8u || dim > ROSIE_SPK_MAX_DIM) return 0.0f;
+    const uint32_t k_cohort = 64u;
+    uint64_t rng = 0x524F53494541534EULL ^ ((uint64_t)dim * 0x9E3779B97F4A7C15ULL);
+
+    double sq = 0.0, sq2 = 0.0;
+    double sm = 0.0, sm2 = 0.0;
+    float  c[ROSIE_SPK_MAX_DIM];
+    uint32_t valid = 0u;
+
+    for (uint32_t k = 0u; k < k_cohort; k++) {
+        for (uint32_t d = 0u; d < dim; d++) {
+            /* Sum of 4 centered uniforms approximates a Gaussian coordinate with zero trig/log. */
+            uint64_t r = spk_splitmix64(&rng);
+            int32_t u0 = (int32_t)((r >>  0) & 0xFFFFu) - 32768;
+            int32_t u1 = (int32_t)((r >> 16) & 0xFFFFu) - 32768;
+            int32_t u2 = (int32_t)((r >> 32) & 0xFFFFu) - 32768;
+            int32_t u3 = (int32_t)((r >> 48) & 0xFFFFu) - 32768;
+            c[d] = (float)(u0 + u1 + u2 + u3);
+        }
+        if (!l2_normalize(c, dim)) continue;
+
+        double dq = 0.0, dm = 0.0;
+        for (uint32_t d = 0u; d < dim; d++) {
+            dq += (double)q_emb[d] * (double)c[d];
+            dm += (double)m_emb[d] * (double)c[d];
+        }
+        sq  += dq;
+        sq2 += dq * dq;
+        sm  += dm;
+        sm2 += dm * dm;
+        valid++;
+    }
+    if (valid == 0u) return 0.0f;
+
+    double mu_q  = sq / (double)valid;
+    double var_q = sq2 / (double)valid - mu_q * mu_q;
+    double sd_q  = (var_q > 1e-8) ? sqrt(var_q) : 1e-4;
+
+    double mu_m  = sm / (double)valid;
+    double var_m = sm2 / (double)valid - mu_m * mu_m;
+    double sd_m  = (var_m > 1e-8) ? sqrt(var_m) : 1e-4;
+
+    double z_q = ((double)raw_sim - mu_q) / sd_q;
+    double z_m = ((double)raw_sim - mu_m) / sd_m;
+    return (float)(0.5 * (z_q + z_m));
+}
+
+RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
+                                            const RosieSpeakerVault *vault,
+                                            const float             *pcm,
+                                            size_t                   n,
+                                            RosieSpkAntispoofFn      antispoof_opt,
+                                            void                    *antispoof_ud,
+                                            RosieSpkIdResult        *out) {
+    RosieSpkIdResult res;
+    memset(&res, 0, sizeof(res));
+    res.tier       = ROSIE_SPK_MATCH_NONE;
+    res.role       = ROSIE_ROLE_SANDBOX;
+    res.duration_s = (float)n / (float)SPK_SR;
+
+    /* Pluggable anti-spoof hook runs before biometric matching so spoofed clips are always flagged. */
+    if (antispoof_opt && pcm && n > 0u) {
+        float spoof_prob = antispoof_opt(pcm, n, antispoof_ud);
+        if (spoof_prob > 0.65f) {
+            res.spoof_suspected = true;
+            res.tier = ROSIE_SPK_MATCH_NONE;
+            if (out) *out = res;
+            return ROSIE_SPK_MATCH_NONE;
+        }
+    }
+
+    /* Duration gate: < 1.2 s (< 19200 samples @ 16 kHz) NEVER returns HIGH or MEDIUM. */
+    if (!pcm || n < 19200u || !vault || vault->count == 0u) {
+        if (out) *out = res;
+        return ROSIE_SPK_MATCH_NONE;
+    }
+
+    float emb[ROSIE_SPK_MAX_DIM];
+    uint32_t dim = 0u;
+    float q = 0.0f;
+    bool ov = false;
+    bool ok = extract_clean_query_emb_ex(enc, pcm, n, emb, &dim, &q, &ov);
+    res.quality = q;
+    res.overlap = ov;
+    if (!ok || dim == 0u) {
+        if (out) *out = res;
+        return ROSIE_SPK_MATCH_NONE;
+    }
+
+    res.emb_dim = dim;
+    memcpy(res.emb, emb, dim * sizeof(float));
+
+    const char *be = rosie_spk_encoder_backend_name(enc);
+    float high_t = 0.66f, med_t = 0.52f, margin_t = 0.06f;
+    backend_thresholds(be, NULL, &high_t, &med_t, &margin_t);
+
+    /* Stricter bar for 1.2–2.2 s clips; full calibrated M62 bar for >= 2.2 s clips. */
+    float eff_high_t   = (n < 35200u) ? (high_t + 0.05f) : high_t;
+    float eff_margin_t = (n < 35200u) ? (margin_t + 0.08f) : margin_t;
+
+    float best1 = -2.0f, best2 = -2.0f;
+    const RosieSpeakerProfile *win = NULL;
+    for (size_t i = 0u; i < vault->count; i++) {
+        const RosieSpeakerProfile *pr = &vault->items[i];
+        if (pr->dim != dim || !rosie_str_ieq(pr->backend, be) || pr->n_protos == 0u) continue;
+        float s = profile_best_sim(pr, emb, dim);
+        if (s > best1) {
+            best2 = best1;
+            best1 = s;
+            win   = pr;
+        } else if (s > best2) {
+            best2 = s;
+        }
+    }
+    if (!win) {
+        if (out) *out = res;
+        return ROSIE_SPK_MATCH_NONE;
+    }
+
+    float margin = (best2 > -1.0f) ? (best1 - best2) : 1.0f;
+    res.sim        = best1;
+    res.margin     = margin;
+    res.anchor_sim = rosie_spk_cosine(win->protos[0], emb, dim);
+    res.asnorm_z   = compute_asnorm_z(emb, win->protos[0], dim, best1);
+
+    if (best1 >= eff_high_t && margin >= eff_margin_t) {
+        res.tier = ROSIE_SPK_MATCH_HIGH;
+    } else if (best1 >= med_t) {
+        res.tier = ROSIE_SPK_MATCH_MEDIUM;
+    } else {
+        res.tier = ROSIE_SPK_MATCH_NONE;
+    }
+
+    if (res.tier != ROSIE_SPK_MATCH_NONE) {
+        rosie_strlcpy(res.name, win->name, sizeof(res.name));
+        res.role = win->role;
+        rosie_strlcpy(res.preferred_lang, win->preferred_lang, sizeof(res.preferred_lang));
+        rosie_strlcpy(res.tts_voice, win->tts_voice, sizeof(res.tts_voice));
+    }
+
+    if (out) *out = res;
+    return res.tier;
 }
 
 RosieSpkMatchTier rosie_spk_identify_pcm(RosieSpeakerEncoder     *enc,

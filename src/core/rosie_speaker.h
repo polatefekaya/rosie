@@ -15,6 +15,8 @@
 #ifndef ROSIE_CORE_SPEAKER_H
 #define ROSIE_CORE_SPEAKER_H
 
+#include "core/rosie_authz.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -36,16 +38,19 @@ typedef enum {
 } RosieSpkMatchTier;
 
 typedef struct {
-    char     name[64];
-    char     backend[16]; /* "onnx" or "dsp32" — prevents cross-backend cosine collisions */
-    uint32_t dim;
-    uint32_t n_protos;
-    float    protos[ROSIE_SPK_MAX_PROTOS][ROSIE_SPK_MAX_DIM];
-    uint32_t counts[ROSIE_SPK_MAX_PROTOS];
-    bool     anchor_locked; /* Slot 0 is an immutable confirmed anchor (prevents centroid drift) */
-    uint32_t total_samples; /* Cumulative clean observations learned into this profile */
-    int64_t  created_ts;
-    int64_t  updated_ts;
+    char      name[64];
+    char      backend[16]; /* "onnx" or "dsp32" — prevents cross-backend cosine collisions */
+    uint32_t  dim;
+    uint32_t  n_protos;
+    float     protos[ROSIE_SPK_MAX_PROTOS][ROSIE_SPK_MAX_DIM];
+    uint32_t  counts[ROSIE_SPK_MAX_PROTOS];
+    bool      anchor_locked; /* Slot 0 is an immutable confirmed anchor (prevents centroid drift) */
+    uint32_t  total_samples; /* Cumulative clean observations learned into this profile */
+    int64_t   created_ts;
+    int64_t   updated_ts;
+    RosieRole role;               /* Default: OWNER for "You"/"owner", CONTACT for everyone else */
+    char      preferred_lang[16]; /* Optional ISO/BCP-47 language hint (e.g. "en", "tr") */
+    char      tts_voice[48];      /* Optional preferred TTS voice ID */
 } RosieSpeakerProfile;
 
 typedef struct {
@@ -144,6 +149,13 @@ const RosieSpeakerProfile *rosie_spk_vault_find(const RosieSpeakerVault *v,
 bool rosie_spk_vault_delete(RosieSpeakerVault *v, const char *name);
 bool rosie_spk_vault_rename(RosieSpeakerVault *v, const char *old_name, const char *new_name);
 
+/* Vault admin helpers: explicitly assign RBAC role or language/TTS preferences by speaker name. */
+bool rosie_spk_vault_set_role(RosieSpeakerVault *v, const char *name, RosieRole role);
+bool rosie_spk_vault_set_prefs(RosieSpeakerVault *v,
+                               const char        *name,
+                               const char        *lang_opt,
+                               const char        *voice_opt);
+
 /* Match a query embedding against all same-backend profiles with Top-2 + anchor-corroborated
  * margin-gated confidence. Exposes both cosine similarity and runner-up margin. */
 RosieSpkMatchTier rosie_spk_vault_match_ex(const RosieSpeakerVault *v,
@@ -229,6 +241,42 @@ size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
                             const char          *name,
                             const float         *pcm,
                             size_t               n);
+
+/* Optional pluggable anti-spoof / replay / deepfake detector hook (OCP).
+ * Returns spoof probability in [0..1]; values > 0.65f flag `spoof_suspected` and force NONE. */
+typedef float (*RosieSpkAntispoofFn)(const float *pcm, size_t n, void *userdata);
+
+typedef struct {
+    RosieSpkMatchTier tier;
+    char              name[64];
+    RosieRole         role;
+    char              preferred_lang[16];
+    char              tts_voice[48];
+    float             sim;
+    float             asnorm_z;
+    float             margin;
+    float             anchor_sim;
+    float             quality;
+    bool              overlap;
+    bool              spoof_suspected;
+    float             duration_s;
+    uint32_t          emb_dim;
+    float             emb[ROSIE_SPK_MAX_DIM];
+} RosieSpkIdResult;
+
+/* Duration-aware biometric identification with deterministic AS-Norm calibration and optional
+ * anti-spoof hook:
+ *   - n < 19200 (< 1.2 s)       : NEVER returns HIGH/MEDIUM (sets duration_s, returns NONE).
+ *   - 19200 <= n < 35200 (1.2-2.2 s): stricter HIGH bar (high_t + 0.05, margin_t + 0.08).
+ *   - n >= 35200 (>= 2.2 s)     : full calibrated M62 bar.
+ * Populates role, preferences, AS-Norm z-score, and embedding for safe downstream adaptation. */
+RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
+                                            const RosieSpeakerVault *vault,
+                                            const float             *pcm,
+                                            size_t                   n,
+                                            RosieSpkAntispoofFn      antispoof_opt,
+                                            void                    *antispoof_ud,
+                                            RosieSpkIdResult        *out);
 
 /* Fast one-call speaker identification from 16 kHz mono PCM (`n >= 16000` / 1.0 s).
  * Averages up to 3 clean voiced windows for longer clips, rejects silence/overlap, and

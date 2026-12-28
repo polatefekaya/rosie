@@ -62,6 +62,7 @@
 #include "core/rosie_pqc.h"
 #include "core/rosie_authz.h"
 #include "core/rosie_privacy.h"
+#include "core/rosie_identity.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_synth.h"
@@ -12352,6 +12353,199 @@ static bool test_core_m63_pqc_authz_jail_and_privacy_guard(void) {
     return true;
 }
 
+static float m64_fake_spoof_high(const float *pcm, size_t n, void *ud) {
+    (void)pcm; (void)n; (void)ud;
+    return 0.91f; /* Simulated AI clone / phone replay detection! */
+}
+
+static bool test_core_m64_copresence_identity_meeting_isolation_and_tier2(void) {
+    /* 1. Vault v3 Role Default Isolation: "You" -> OWNER, meeting contacts -> CONTACT (NEVER auto-trusted!) */
+    const size_t N3S = 48000u; /* 3.0 s @ 16 kHz */
+    float *pcm_you    = (float *)calloc(N3S, sizeof(float));
+    float *pcm_furkan = (float *)calloc(N3S, sizeof(float));
+    float *pcm_alex   = (float *)calloc(N3S, sizeof(float));
+    ASSERT_TRUE(pcm_you && pcm_furkan && pcm_alex);
+    m60_synth_voice(pcm_you,    N3S, 125.0f, 470.0f, 1220.0f, 0.35f);
+    m60_synth_voice(pcm_furkan, N3S, 240.0f, 820.0f, 2480.0f, 0.35f);
+    m60_synth_voice(pcm_alex,   N3S, 175.0f, 640.0f, 1850.0f, 0.35f);
+
+    RosieSpeakerVault v;
+    rosie_spk_vault_init(&v);
+    ASSERT_TRUE(rosie_spk_enroll_pcm(NULL, &v, "You",    pcm_you,    N3S) >= 1u);
+    ASSERT_TRUE(rosie_spk_enroll_pcm(NULL, &v, "Furkan", pcm_furkan, N3S) >= 1u);
+    ASSERT_TRUE(rosie_spk_enroll_pcm(NULL, &v, "Alex",   pcm_alex,   N3S) >= 1u);
+
+    const RosieSpeakerProfile *p_you    = rosie_spk_vault_find(&v, "You",    NULL);
+    const RosieSpeakerProfile *p_furkan = rosie_spk_vault_find(&v, "Furkan", NULL);
+    const RosieSpeakerProfile *p_alex   = rosie_spk_vault_find(&v, "Alex",   NULL);
+    ASSERT_TRUE(p_you && p_furkan && p_alex);
+    ASSERT_EQ_INT((int)p_you->role,    (int)ROSIE_ROLE_OWNER);
+    ASSERT_EQ_INT((int)p_furkan->role, (int)ROSIE_ROLE_CONTACT); /* Never auto-trusted! */
+    ASSERT_EQ_INT((int)p_alex->role,   (int)ROSIE_ROLE_CONTACT);
+
+    /* Explicit Owner grant promotes ONLY Furkan to TRUSTED; Alex stays CONTACT! */
+    ASSERT_TRUE(rosie_spk_vault_set_role(&v, "Furkan", ROSIE_ROLE_TRUSTED));
+    ASSERT_TRUE(rosie_spk_vault_set_prefs(&v, "Furkan", "tr", "tr_f1"));
+    ASSERT_TRUE(rosie_spk_vault_set_prefs(&v, "You",    "en", "en_m1"));
+
+    /* v3 persistence round-trip preserves roles + prefs */
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+    char v3_path[256];
+    snprintf(v3_path, sizeof(v3_path), "%s/rosie_test_m64_v3.json", base_tmp);
+    ASSERT_TRUE(rosie_spk_vault_save(&v, v3_path));
+    RosieSpeakerVault v3;
+    rosie_spk_vault_init(&v3);
+    ASSERT_TRUE(rosie_spk_vault_load(&v3, v3_path));
+    ASSERT_EQ_INT((int)rosie_spk_vault_find(&v3, "You",    NULL)->role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_EQ_INT((int)rosie_spk_vault_find(&v3, "Furkan", NULL)->role, (int)ROSIE_ROLE_TRUSTED);
+    ASSERT_EQ_INT((int)rosie_spk_vault_find(&v3, "Alex",   NULL)->role, (int)ROSIE_ROLE_CONTACT);
+    ASSERT_STR_EQ(rosie_spk_vault_find(&v3, "Furkan", NULL)->preferred_lang, "tr");
+
+    /* 2. Duration Gate (<1.2s rejected), AS-Norm z-score & Anti-Spoof Rejection */
+    RosieSpkIdResult id_short = {0}, id_you = {0}, id_spoof = {0};
+    ASSERT_EQ_INT((int)rosie_spk_identify_pcm_ex(NULL, &v3, pcm_you, 16000u, NULL, NULL, &id_short),
+                  (int)ROSIE_SPK_MATCH_NONE); /* 1.0s < 1.2s -> NEVER elevates! */
+    ASSERT_EQ_INT((int)rosie_spk_identify_pcm_ex(NULL, &v3, pcm_you, N3S, NULL, NULL, &id_you),
+                  (int)ROSIE_SPK_MATCH_HIGH);
+    ASSERT_STR_EQ(id_you.name, "You");
+    ASSERT_EQ_INT((int)id_you.role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_TRUE(id_you.asnorm_z > 0.5f);
+    ASSERT_EQ_INT((int)rosie_spk_identify_pcm_ex(NULL, &v3, pcm_you, N3S, m64_fake_spoof_high, NULL, &id_spoof),
+                  (int)ROSIE_SPK_MATCH_NONE);
+    ASSERT_TRUE(id_spoof.spoof_suspected);
+
+    /* 3. Decoupled Session Owner + Turn Speaker Co-Presence FSM */
+    RosieSessionAuth sa;
+    rosie_identity_init(&sa, "/tmp/rosie_m64_data", true);
+    int64_t t = 100000;
+
+    RosieSpkIdResult spk_you = id_you;
+    RosieSpkIdResult spk_furkan = {0};
+    rosie_strlcpy(spk_furkan.name, "Furkan", sizeof(spk_furkan.name));
+    spk_furkan.tier = ROSIE_SPK_MATCH_HIGH; spk_furkan.role = ROSIE_ROLE_TRUSTED;
+    spk_furkan.duration_s = 2.6f; spk_furkan.quality = 0.9f;
+    rosie_strlcpy(spk_furkan.preferred_lang, "tr", sizeof(spk_furkan.preferred_lang));
+
+    RosieSpkIdResult spk_alex = {0};
+    rosie_strlcpy(spk_alex.name, "Alex", sizeof(spk_alex.name));
+    spk_alex.tier = ROSIE_SPK_MATCH_HIGH; spk_alex.role = ROSIE_ROLE_CONTACT;
+    spk_alex.duration_s = 2.8f; spk_alex.quality = 0.9f;
+
+    /* Turn 1: Owner ("You") starts session cleanly */
+    RosieTurnInput in = { .spk = &spk_you, .utterance_text = "Check my notes", .mic_rms = 0.14f, .local_hour = 14, .now_ms = t };
+    RosieTurnOutcome out = {0};
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_STR_EQ(sa.session_owner, "You");
+    ASSERT_EQ_INT((int)out.effective_role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_TRUE(!out.is_co_speaker && out.allow_voiceprint_adapt);
+    ASSERT_EQ_INT((int)out.sfx_cue, (int)ROSIE_SFX_UNLOCK);
+
+    /* Turn 2 (ADVERSARIAL): Meeting CONTACT ("Alex") speaks -> HARD SANDBOX, ZERO switch offer, ZERO everyone access! */
+    t += 3000;
+    in.spk = &spk_alex; in.utterance_text = "Open my notes"; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_STR_EQ(sa.session_owner, "You"); /* Polat's session NOT killed! */
+    ASSERT_EQ_INT((int)out.effective_role, (int)ROSIE_ROLE_SANDBOX);
+    ASSERT_TRUE(!out.should_offer_switch && !out.allow_voiceprint_adapt);
+    ASSERT_EQ_INT((int)rosie_authz_check_cap(&out.authz, ROSIE_CAP_FILES_EVERYONE, false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+
+    /* Turn 3 (CO-PRESENCE SILENT GUARD): Owner speaks right after Alex -> prefers silent display! */
+    t += 4000;
+    in.spk = &spk_you; in.utterance_text = "Read my private vault"; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_EQ_INT((int)out.effective_role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_TRUE(out.prefer_silent_display);
+
+    /* Turn 4: Trusted Furkan chimes in collaboratively -> Polat's chat stays alive, Polat private caps STRIPPED! */
+    t += 3000;
+    in.spk = &spk_furkan; in.utterance_text = "Also check the Vulkan latency"; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_STR_EQ(sa.session_owner, "You"); /* Still Polat's session! */
+    ASSERT_TRUE(out.is_co_speaker && !out.should_offer_switch && !out.allow_voiceprint_adapt);
+    ASSERT_EQ_INT((int)rosie_authz_check_cap(&out.authz, ROSIE_CAP_FILES_PRIVATE, false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+    ASSERT_EQ_INT((int)rosie_authz_check_cap(&out.authz, ROSIE_CAP_TERMINAL,      false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+
+    /* Turn 5: Furkan speaks 2nd consecutive turn -> polite switch offer! */
+    t += 3000;
+    in.spk = &spk_furkan; in.utterance_text = "And what about my notes?"; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_TRUE(out.should_offer_switch);
+    ASSERT_TRUE(strstr(out.switch_prompt, "Furkan") != NULL);
+    /* Only Furkan can confirm Furkan's switch (Alex cannot hijack!) */
+    ASSERT_TRUE(!rosie_identity_confirm_switch(&sa, "Alex", t + 1000));
+    ASSERT_TRUE(rosie_identity_confirm_switch(&sa, "Furkan", t + 1000));
+    ASSERT_STR_EQ(sa.session_owner, "Furkan");
+
+    /* Turn 6 (ADVERSARIAL): Echo bleed & Vault playback of "You" -> IGNORED, ZERO unlock! */
+    rosie_identity_panic_lock(&sa);
+    t += 2000;
+    in.spk = &spk_you; in.echo_bleed = true; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_TRUE(out.bleed_or_playback_ignored);
+    ASSERT_EQ_INT((int)out.effective_role, (int)ROSIE_ROLE_SANDBOX);
+    ASSERT_TRUE(sa.privacy.locked); /* Bleed MUST NOT unlock panic lock! */
+    in.echo_bleed = false;
+
+    rosie_identity_set_playback_active(&sa, true);
+    t += 2000; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_TRUE(out.bleed_or_playback_ignored && sa.privacy.locked);
+    rosie_identity_set_playback_active(&sa, false);
+
+    /* Clean Owner voice unlocks panic lock cleanly */
+    t += 2000; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_TRUE(!sa.privacy.locked && out.effective_role == ROSIE_ROLE_OWNER);
+
+    /* Active meeting FREEZES profile switching! */
+    rosie_identity_set_meeting_active(&sa, true);
+    t += 2000; in.spk = &spk_furkan; in.utterance_text = "Switch to my profile"; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_TRUE(!out.should_offer_switch);
+    rosie_identity_set_meeting_active(&sa, false);
+
+    /* Cold/hoarse voice MEDIUM on personal desktop -> calm confirm -> temporary grace without voiceprint adapt! */
+    RosieSpkIdResult spk_cold = spk_you;
+    spk_cold.tier = ROSIE_SPK_MATCH_MEDIUM;
+    t += 2000; in.spk = &spk_cold; in.utterance_text = "Open notes"; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_TRUE(out.needs_cold_voice_confirm && out.effective_role == ROSIE_ROLE_SANDBOX);
+    rosie_identity_grant_cold_voice_grace(&sa, "You", t + 500, 3600000);
+    t += 1000; in.now_ms = t;
+    rosie_identity_eval_turn(&sa, &in, &out);
+    ASSERT_EQ_INT((int)out.effective_role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_TRUE(!out.allow_voiceprint_adapt); /* NEVER pollutes anchor while sick! */
+
+    /* 4. Tier-2 Dynamic 4-Digit CSPRNG Liveness Challenge (EN + TR + single-use + expiry!) */
+    char code[8] = "";
+    ASSERT_TRUE(rosie_identity_start_tier2_challenge(&sa, "Delete archive", t, code));
+    ASSERT_EQ_INT((int)strlen(code), 4);
+    /* Wrong speaker (Furkan) speaking the right code MUST FAIL! */
+    ASSERT_TRUE(!rosie_identity_verify_tier2_challenge(&sa, code, "Furkan", false, t + 1000));
+    /* Build Turkish spoken digits for the CSPRNG code */
+    static const char *const k_tr_digits[10] = {
+        "sıfır", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz"
+    };
+    char tr_spoken[128];
+    snprintf(tr_spoken, sizeof(tr_spoken), "%s %s %s %s",
+             k_tr_digits[code[0] - '0'], k_tr_digits[code[1] - '0'],
+             k_tr_digits[code[2] - '0'], k_tr_digits[code[3] - '0']);
+    ASSERT_TRUE(rosie_identity_verify_tier2_challenge(&sa, tr_spoken, "You", false, t + 2000));
+    /* Single-use: replaying the same code MUST FAIL! */
+    ASSERT_TRUE(!rosie_identity_verify_tier2_challenge(&sa, tr_spoken, "You", false, t + 3000));
+
+    /* Mid-session revocation immediately wipes active session */
+    rosie_identity_revoke(&sa, "You");
+    ASSERT_STR_EQ(sa.session_owner, "");
+
+    rosie_spk_vault_clear(&v);
+    rosie_spk_vault_clear(&v3);
+    rosie_fs_unlink(v3_path);
+    free(pcm_you); free(pcm_furkan); free(pcm_alex);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -12434,6 +12628,7 @@ int main(void) {
     run_case("m61: Autonomous Meetings (Turn-Split, Slide, Moments, Tasks, Export)", test_core_m61_autonomous_meetings_turn_split_tasks_export);
     run_case("m62: Anchor-Protected Continuous Adaptation & Owner Verification",       test_core_m62_continuous_adaptation_anchor_guard_and_owner_verify);
     run_case("m63: PQC ML-KEM-768/X25519/Argon2id, RBAC Jail, Audit & Privacy",     test_core_m63_pqc_authz_jail_and_privacy_guard);
+    run_case("m64: Co-Presence Voice Identity, Contact Isolation, AS-Norm & Tier2", test_core_m64_copresence_identity_meeting_isolation_and_tier2);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;
