@@ -5,10 +5,13 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import dev.rosie.android.data.ChatSessionStore
+import dev.rosie.android.data.CompanionSyncParser
 import dev.rosie.android.data.PrefsBacking
+import dev.rosie.android.data.ServerSettingsSnap
 import dev.rosie.android.data.SmartHomeStore
 import dev.rosie.android.data.VaultCacheStore
 import dev.rosie.android.data.VoiceProfileStore
+import dev.rosie.android.data.VoiceSilenceVad
 import dev.rosie.android.data.WorkflowStore
 import dev.rosie.android.ime.RosieMicRecorder
 import dev.rosie.android.mascot.MascotAudioFrame
@@ -20,19 +23,21 @@ import dev.rosie.android.net.RosieConfigData
 import dev.rosie.android.net.RosiePrefs
 import dev.rosie.android.net.RosieTtsPlayer
 import dev.rosie.android.net.VwpProtocol
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Central Companion App session coordinator bridging VWP1.2 networking, audio capture/TTS playback,
- * real-time 5-band Wild-Rose spectral analysis, and all local/synced stores.
+ * Central Companion App session coordinator bridging VWP1.2 networking, hands-free silence VAD,
+ * live expressive preview (`MSG_PREVIEW`), real token-by-token streaming (`MSG_DELTA`),
+ * early-sentence Supertonic TTS playback (`MSG_TTS_AUDIO`), and real desktop state sync (`@sync:all`).
  *
  * Strict Client/Server Isolation:
  *  - Normal phone chat (`VOICE_CHAT` / `sendChatMessage`) runs 100% headlessly on the desktop
  *    server (`desktopMic = false`, isolated server `remote_chat` session) -> ZERO desktop HUD
  *    popups and ZERO desktop speaker playback!
  *  - Explicit **Remote Dictate to Desktop** (`REMOTE_DICTATE`, `startRemoteDictate()`) sets
- *    `desktopMic = true` ONLY when deliberately triggered from the Control -> Dictate surface,
- *    and NEVER echoes dictated desktop text into the phone's chat stream.
+ *    `desktopMic = true` ONLY when deliberately triggered from Control -> Dictate.
  */
 class RosieSessionHub(context: Context) {
 
@@ -40,6 +45,8 @@ class RosieSessionHub(context: Context) {
         fun onConnectionChanged(connected: Boolean, hello: VwpProtocol.HelloMsg?, rttMs: Double, error: String?) {}
         fun onConfigChanged(cfg: RosieConfigData) {}
         fun onChatUpdated() {}
+        fun onStreamingReplyUpdated(partialText: String) {}
+        fun onPreviewUpdated(msg: VwpProtocol.PreviewMsg?) {}
         fun onMascotStateChanged(state: MascotState, whisper: String) {}
         fun onAudioFrame(frame: MascotAudioFrame) {}
         fun onAgentSnapChanged(snap: VwpProtocol.AgentSnapMsg) {}
@@ -47,11 +54,13 @@ class RosieSessionHub(context: Context) {
         fun onVaultUpdated(ok: Boolean, status: String) {}
         fun onHistoryUpdated() {}
         fun onSpeakerUpdated(ctx: VwpProtocol.SpeakerCtxMsg) {}
+        fun onServerSyncUpdated() {}
         fun onRemoteDictationResult(text: String) {}
         fun onToast(message: String) {}
     }
 
     enum class MicTarget { NONE, VOICE_CHAT, REMOTE_DICTATE, ENROLL_VOICE }
+    private enum class RpcKind { SYNC, VAULT_SEARCH, OP }
 
     val prefs = RosiePrefs(context)
     val chatStore = ChatSessionStore(PrefsBacking(context, "rosie_chat_store"))
@@ -65,10 +74,16 @@ class RosieSessionHub(context: Context) {
     private val micAudioFrame = MascotAudioFrame()
     private val uiAudioFrameA = MascotAudioFrame()
     private val uiAudioFrameB = MascotAudioFrame()
+    private val vad = VoiceSilenceVad()
+    private val autoStopScheduled = AtomicBoolean(false)
+    private val pendingRpc = ConcurrentHashMap<Int, RpcKind>()
+
     @Volatile private var useFrameA = true
     @Volatile private var lastAudioBroadcastMs = 0L
 
     var cfg: RosieConfigData = prefs.load()
+        private set
+    var serverSettings: ServerSettingsSnap = ServerSettingsSnap()
         private set
     var connected: Boolean = false
         private set
@@ -94,17 +109,26 @@ class RosieSessionHub(context: Context) {
     var lastRemoteDictationText: String = ""
         private set
 
+    /** Live streaming reply text while Qwen 3.5 9B generates tokens on server (`""` when idle). */
+    var streamingReplyText: String = ""
+        private set
+    /** Live expressive preview words while speaking (`null` when not dictating). */
+    var livePreview: VwpProtocol.PreviewMsg? = null
+        private set
+
     var micTarget: MicTarget = MicTarget.NONE
         private set
     private var activeSessionTarget: MicTarget = MicTarget.NONE
     private var enrollProfileId: String? = null
     private var pendingVaultQuery: String = ""
     private var chatInFlight: Boolean = false
+    private var streamedTtsSentLen: Int = 0
+    private var streamedTtsActive: Boolean = false
     private var mic: RosieMicRecorder? = null
 
     private fun dispatchAudioFrameThrottled(src: MascotAudioFrame) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastAudioBroadcastMs < 22L) return // ~45 Hz cap -> silky smooth, zero UI queue bloat
+        if (now - lastAudioBroadcastMs < 22L) return
         lastAudioBroadcastMs = now
         val target = if (useFrameA) uiAudioFrameA else uiAudioFrameB
         useFrameA = !useFrameA
@@ -152,8 +176,12 @@ class RosieSessionHub(context: Context) {
                     if (micTarget == MicTarget.NONE && !chatInFlight && !ttsPlayer.isSpeaking) {
                         setMascot(MascotState.IDLE, defaultIdleWhisper())
                     }
-                    client.requestHistory(0L, 40)
+                    syncFromServer()
+                    client.requestHistory(0L, 45)
                 } else if (!connected) {
+                    chatInFlight = false
+                    clearStreamingReply()
+                    clearLivePreview()
                     if (gameModePaused) setMascot(MascotState.PAUSED, "Game mode")
                     else if (cfg.isConfigured) setMascot(MascotState.IDLE, "Offline")
                 }
@@ -180,10 +208,34 @@ class RosieSessionHub(context: Context) {
             }
         }
 
+        override fun onPreview(msg: VwpProtocol.PreviewMsg) {
+            mainHandler.post {
+                if (micTarget == MicTarget.VOICE_CHAT || micTarget == MicTarget.REMOTE_DICTATE ||
+                    activeSessionTarget == MicTarget.VOICE_CHAT || activeSessionTarget == MicTarget.REMOTE_DICTATE
+                ) {
+                    livePreview = msg
+                    for (o in observers) o.onPreviewUpdated(msg)
+                }
+            }
+        }
+
+        override fun onDelta(text: String) {
+            mainHandler.post {
+                if (chatInFlight && text.isNotBlank()) {
+                    val clean = ChatSessionStore.cleanProse(text)
+                    streamingReplyText = clean
+                    setMascot(MascotState.POLISHING, "Replying")
+                    for (o in observers) o.onStreamingReplyUpdated(clean)
+                    maybeEnqueueEarlySentenceTts(clean)
+                }
+            }
+        }
+
         override fun onFinal(msg: VwpProtocol.FinalMsg) {
             mainHandler.post {
                 val target = activeSessionTarget
                 activeSessionTarget = MicTarget.NONE
+                clearLivePreview()
                 val spoken = msg.finalText.ifBlank { msg.pasteText }.trim()
                 if (spoken.isEmpty()) {
                     setMascot(MascotState.IDLE, defaultIdleWhisper())
@@ -222,6 +274,7 @@ class RosieSessionHub(context: Context) {
         override fun onChatResp(msg: VwpProtocol.ChatRespMsg) {
             mainHandler.post {
                 chatInFlight = false
+                clearStreamingReply()
                 if (!msg.ok) {
                     setMascot(MascotState.ALERT, "Unavailable")
                     for (o in observers) o.onToast("Chat request failed")
@@ -237,13 +290,18 @@ class RosieSessionHub(context: Context) {
                     )
                     for (o in observers) o.onChatUpdated()
                 }
-                if (reply.isNotEmpty() && cfg.ttsEnabled && lastHello?.hasCap(VwpProtocol.CAP_TTS) != false) {
-                    client.sendTtsReq(
-                        text = ChatSessionStore.cleanProse(reply),
-                        lang = cfg.lang,
-                        voice = cfg.ttsVoice,
-                        speedX100 = (cfg.ttsSpeed * 100f).toInt().coerceIn(75, 150),
-                    )
+                val cleanReply = ChatSessionStore.cleanProse(reply)
+                if (cleanReply.isNotEmpty() && cfg.ttsEnabled && lastHello?.hasCap(VwpProtocol.CAP_TTS) != false) {
+                    val tail = if (streamedTtsActive && streamedTtsSentLen in 1 until cleanReply.length) {
+                        cleanReply.substring(streamedTtsSentLen).trim()
+                    } else if (streamedTtsActive && streamedTtsSentLen >= cleanReply.length) {
+                        ""
+                    } else {
+                        cleanReply
+                    }
+                    if (tail.isNotEmpty()) {
+                        requestPhoneTts(tail)
+                    }
                 } else {
                     setMascot(MascotState.SENT, "Done")
                     mainHandler.postDelayed({
@@ -252,19 +310,20 @@ class RosieSessionHub(context: Context) {
                         }
                     }, 850L)
                 }
+                streamedTtsSentLen = 0
+                streamedTtsActive = false
             }
         }
 
         override fun onChatSnap(msg: VwpProtocol.ChatSnapMsg) {
             mainHandler.post {
                 chatSnap = msg
-                // Never let desktop chat HUD snapshots override phone client's local session state
             }
         }
 
         override fun onTtsAudio(msg: VwpProtocol.TtsAudioMsg) {
             if (cfg.ttsEnabled && msg.ok && msg.audioBytes.isNotEmpty()) {
-                ttsPlayer.play(msg)
+                ttsPlayer.enqueue(msg)
             }
         }
 
@@ -283,7 +342,7 @@ class RosieSessionHub(context: Context) {
         }
 
         override fun onOrbState(msg: VwpProtocol.OrbStateMsg) {
-            // Ignored when idle/disconnected to prevent desktop mic chatter waking phone orb
+            // Ignored so desktop mic chatter never hijacks the phone mascot
         }
 
         override fun onApprovalReq(msg: VwpProtocol.ApprovalReqMsg) {
@@ -296,9 +355,20 @@ class RosieSessionHub(context: Context) {
 
         override fun onVaultResp(msg: VwpProtocol.VaultRespMsg) {
             mainHandler.post {
+                val kind = pendingRpc.remove(msg.reqId) ?: RpcKind.VAULT_SEARCH
+                if (kind == RpcKind.SYNC || kind == RpcKind.OP) {
+                    val bundle = CompanionSyncParser.parse(msg.results)
+                    if (bundle != null) {
+                        applySyncBundle(bundle)
+                    }
+                    if (!msg.ok && kind == RpcKind.OP) {
+                        for (o in observers) o.onToast("Action couldn't complete on desktop")
+                    }
+                    return@post
+                }
                 if (msg.ok) {
                     val docs = vaultStore.updateVaultResults(pendingVaultQuery, msg.results)
-                    val status = if (docs.isEmpty()) "No matching documents" else "${docs.size} result${if (docs.size == 1) "" else "s"}"
+                    val status = if (docs.isEmpty()) "No matching documents" else "${docs.size} document${if (docs.size == 1) "" else "s"}"
                     for (o in observers) o.onVaultUpdated(true, status)
                 } else {
                     for (o in observers) o.onVaultUpdated(false, "Vault search unavailable")
@@ -309,6 +379,8 @@ class RosieSessionHub(context: Context) {
         override fun onError(code: Int, message: String) {
             mainHandler.post {
                 chatInFlight = false
+                clearStreamingReply()
+                clearLivePreview()
                 activeSessionTarget = MicTarget.NONE
                 if (micTarget != MicTarget.NONE) stopMicCapture(cancel = true)
                 setMascot(MascotState.ALERT, message.take(32))
@@ -316,6 +388,88 @@ class RosieSessionHub(context: Context) {
             }
         }
     })
+
+    private fun applySyncBundle(bundle: dev.rosie.android.data.CompanionSyncBundle) {
+        agentSnap = bundle.agentSnap
+        workflowStore.syncFromServer(bundle.workflows)
+        smartHomeStore.syncFromServer(bundle.iotBridge, bundle.iotDevices)
+        voiceProfileStore.syncFromServer(bundle.profiles, bundle.activeSpeaker)
+        serverSettings = bundle.settings
+
+        // Keep local vault overview populated when user hasn't run a specific search yet
+        if (vaultStore.lastQuery.isBlank() && bundle.vaultOverview.isNotBlank()) {
+            vaultStore.updateVaultResults("", bundle.vaultOverview)
+            for (o in observers) o.onVaultUpdated(true, "${vaultStore.documents.size} vault notes")
+        }
+
+        // Sync key server-side settings cleanly without overwriting phone-only theme prefs
+        val cfgChanged = cfg.incognito != bundle.settings.incognito ||
+            cfg.iotMqttHost != bundle.iotBridge.mqttHost ||
+            cfg.iotMqttPort != bundle.iotBridge.mqttPort ||
+            cfg.iotHaUrl != bundle.iotBridge.haUrl
+        if (cfgChanged) {
+            cfg = cfg.copy(
+                incognito = bundle.settings.incognito,
+                iotMqttHost = bundle.iotBridge.mqttHost,
+                iotMqttPort = bundle.iotBridge.mqttPort,
+                iotHaUrl = bundle.iotBridge.haUrl,
+            )
+            prefs.save(cfg)
+            for (o in observers) o.onConfigChanged(cfg)
+        }
+
+        for (o in observers) {
+            o.onAgentSnapChanged(agentSnap)
+            o.onSpeakerUpdated(voiceProfileStore.activeSpeaker)
+            o.onServerSyncUpdated()
+        }
+    }
+
+    private fun clearStreamingReply() {
+        if (streamingReplyText.isNotEmpty()) {
+            streamingReplyText = ""
+            for (o in observers) o.onStreamingReplyUpdated("")
+        }
+    }
+
+    private fun clearLivePreview() {
+        if (livePreview != null) {
+            livePreview = null
+            for (o in observers) o.onPreviewUpdated(null)
+        }
+    }
+
+    private fun maybeEnqueueEarlySentenceTts(cleanPartial: String) {
+        if (!cfg.ttsEnabled || lastHello?.hasCap(VwpProtocol.CAP_TTS) == false) return
+        if (cleanPartial.length <= streamedTtsSentLen + 26) return
+        val searchFrom = streamedTtsSentLen + 18
+        var endIdx = -1
+        for (i in searchFrom until cleanPartial.length - 1) {
+            val c = cleanPartial[i]
+            val next = cleanPartial[i + 1]
+            if ((c == '.' || c == '!' || c == '?') && (next == ' ' || next == '\n')) {
+                endIdx = i + 1
+                break
+            }
+        }
+        if (endIdx > streamedTtsSentLen) {
+            val sentence = cleanPartial.substring(streamedTtsSentLen, endIdx).trim()
+            if (sentence.length >= 12) {
+                streamedTtsSentLen = endIdx
+                streamedTtsActive = true
+                requestPhoneTts(sentence)
+            }
+        }
+    }
+
+    private fun requestPhoneTts(text: String) {
+        client.sendTtsReq(
+            text = text,
+            lang = cfg.lang,
+            voice = cfg.ttsVoice,
+            speedX100 = (cfg.ttsSpeed * 100f).toInt().coerceIn(75, 150),
+        )
+    }
 
     fun addObserver(o: Observer) {
         observers.addIfAbsent(o)
@@ -357,11 +511,11 @@ class RosieSessionHub(context: Context) {
     }
 
     fun defaultIdleWhisper(): String = when {
-        !cfg.isConfigured -> "Pair your desktop to begin"
+        !cfg.isConfigured -> "Pair your desktop in Settings"
         gameModePaused -> "Game mode active"
         !connected -> "Reconnecting"
         cfg.incognito || chatStore.activeWindow().incognito -> "Incognito"
-        else -> "Ready"
+        else -> "Tap to speak"
     }
 
     fun currentPrivacyHalo(): Int = when {
@@ -376,12 +530,93 @@ class RosieSessionHub(context: Context) {
         for (o in observers) o.onMascotStateChanged(state, whisper)
     }
 
+    // ---------- Real Server Sync & Mutations (`@sync:all` + `@op:*`) ----------
+
+    fun syncFromServer(): Boolean {
+        if (!connected) return false
+        val id = client.sendVaultQuery("@sync:all")
+        if (id > 0) pendingRpc[id] = RpcKind.SYNC
+        return id > 0
+    }
+
+    private fun sendCompanionOp(opPayload: String): Boolean {
+        if (!connected) {
+            for (o in observers) o.onToast("Desktop server offline")
+            return false
+        }
+        val id = client.sendVaultQuery("@op:$opPayload")
+        if (id > 0) pendingRpc[id] = RpcKind.OP
+        return id > 0
+    }
+
+    private fun sanitizeArg(s: String): String =
+        s.replace('|', ' ').replace('\n', ' ').replace('\r', ' ').trim()
+
+    fun toggleSmartDevice(idOrName: String): Boolean =
+        sendCompanionOp("iot_toggle|${sanitizeArg(idOrName)}")
+
+    fun addSmartDevice(name: String, room: String, kind: SmartHomeStore.Kind, endpoint: String): Boolean =
+        sendCompanionOp("iot_add|${sanitizeArg(name)}|${sanitizeArg(room)}|${kind.name.lowercase()}|${sanitizeArg(endpoint)}")
+
+    fun removeSmartDevice(idOrName: String): Boolean =
+        sendCompanionOp("iot_remove|${sanitizeArg(idOrName)}")
+
+    fun saveSmartBridges(
+        mqttEnabled: Boolean,
+        mqttHost: String,
+        mqttPort: Int,
+        haEnabled: Boolean,
+        haUrl: String,
+        haToken: String,
+    ): Boolean {
+        val tok = haToken.trim().ifEmpty { "__KEEP__" }
+        return sendCompanionOp(
+            "iot_config|${if (mqttEnabled) 1 else 0}|${sanitizeArg(mqttHost)}|${mqttPort.coerceIn(1, 65535)}|" +
+                "${if (haEnabled) 1 else 0}|${sanitizeArg(haUrl)}|${sanitizeArg(tok)}",
+        )
+    }
+
+    fun discoverSmartDevices(): Boolean = sendCompanionOp("iot_discover")
+
+    fun runWorkflow(slug: String, dryRun: Boolean): Boolean {
+        workflowStore.markStatus(slug, if (dryRun) "Dry run" else "Running")
+        for (o in observers) o.onServerSyncUpdated()
+        return sendCompanionOp("${if (dryRun) "wf_dry" else "wf_run"}|${sanitizeArg(slug)}")
+    }
+
+    fun stopWorkflow(slug: String = ""): Boolean =
+        sendCompanionOp(if (slug.isBlank()) "wf_stop" else "wf_stop|${sanitizeArg(slug)}")
+
+    fun saveWorkflow(name: String, description: String, schedule: String, lane: String = "browser_bg"): Boolean =
+        sendCompanionOp("wf_save|${sanitizeArg(name)}|${sanitizeArg(description)}|${sanitizeArg(schedule)}|${sanitizeArg(lane)}")
+
+    fun deleteWorkflow(slug: String): Boolean =
+        sendCompanionOp("wf_delete|${sanitizeArg(slug)}")
+
+    fun renameProfile(oldName: String, newName: String): Boolean =
+        sendCompanionOp("profile_rename|${sanitizeArg(oldName)}|${sanitizeArg(newName)}")
+
+    fun setProfileRole(name: String, roleName: String): Boolean =
+        sendCompanionOp("profile_role|${sanitizeArg(name)}|${sanitizeArg(roleName)}")
+
+    fun setProfilePrefs(name: String, lang: String, voice: String): Boolean =
+        sendCompanionOp("profile_prefs|${sanitizeArg(name)}|${sanitizeArg(lang)}|${sanitizeArg(voice)}")
+
+    fun deleteProfile(name: String): Boolean =
+        sendCompanionOp("profile_delete|${sanitizeArg(name)}")
+
+    fun updateServerSetting(key: String, value: String): Boolean =
+        sendCompanionOp("settings|${sanitizeArg(key)}|${sanitizeArg(value)}")
+
     // ---------- Headless Phone Chat & Voice-to-Chat (NEVER wakes desktop HUD/speakers) ----------
 
     fun sendChatMessage(rawText: String) {
         val text = rawText.trim()
         if (text.isEmpty()) return
         ttsPlayer.stop()
+        streamedTtsSentLen = 0
+        streamedTtsActive = false
+        clearStreamingReply()
         chatStore.appendMessage(ChatSessionStore.Role.USER, text)
         for (o in observers) o.onChatUpdated()
 
@@ -409,12 +644,21 @@ class RosieSessionHub(context: Context) {
             return
         }
         ttsPlayer.stop()
-        client.sendTtsReq(
-            text = ChatSessionStore.cleanProse(text),
-            lang = cfg.lang,
-            voice = cfg.ttsVoice,
-            speedX100 = (cfg.ttsSpeed * 100f).toInt().coerceIn(75, 150),
-        )
+        requestPhoneTts(ChatSessionStore.cleanProse(text))
+    }
+
+    fun testVoiceOnPhone() {
+        if (!connected) {
+            for (o in observers) o.onToast("Connect to desktop server first")
+            return
+        }
+        ttsPlayer.stop()
+        val sample = if (cfg.lang.startsWith("tr", ignoreCase = true)) {
+            "Merhaba, ben Rosie. Telefon ses çıkışı net çalışıyor."
+        } else {
+            "Hi, I am Rosie. Your phone voice playback is working clearly."
+        }
+        requestPhoneTts(sample)
     }
 
     fun startVoiceChatCapture(): Boolean {
@@ -439,10 +683,23 @@ class RosieSessionHub(context: Context) {
             for (o in observers) o.onToast("Server unavailable")
             return false
         }
+        vad.reset()
+        autoStopScheduled.set(false)
+        clearLivePreview()
+
         val recorder = RosieMicRecorder { samples, count, _ ->
             client.feedPcm(samples, count)
             RosieMascotMath.analyzePcm16(samples, count, RosieAudioEncoder.SAMPLE_RATE, 1.0, micAudioFrame)
             dispatchAudioFrameThrottled(micAudioFrame)
+            if (cfg.autoSendVoice && vad.feed(samples, count, RosieAudioEncoder.SAMPLE_RATE)) {
+                if (autoStopScheduled.compareAndSet(false, true)) {
+                    mainHandler.post {
+                        if (micTarget == MicTarget.VOICE_CHAT) {
+                            stopMicCapture(cancel = false)
+                        }
+                    }
+                }
+            }
         }
         if (!recorder.start()) {
             client.cancelSession()
@@ -481,10 +738,23 @@ class RosieSessionHub(context: Context) {
             for (o in observers) o.onToast("Server unavailable")
             return false
         }
+        vad.reset()
+        autoStopScheduled.set(false)
+        clearLivePreview()
+
         val recorder = RosieMicRecorder { samples, count, _ ->
             client.feedPcm(samples, count)
             RosieMascotMath.analyzePcm16(samples, count, RosieAudioEncoder.SAMPLE_RATE, 1.0, micAudioFrame)
             dispatchAudioFrameThrottled(micAudioFrame)
+            if (cfg.autoSendVoice && vad.feed(samples, count, RosieAudioEncoder.SAMPLE_RATE)) {
+                if (autoStopScheduled.compareAndSet(false, true)) {
+                    mainHandler.post {
+                        if (micTarget == MicTarget.REMOTE_DICTATE) {
+                            stopMicCapture(cancel = false)
+                        }
+                    }
+                }
+            }
         }
         if (!recorder.start()) {
             client.cancelSession()
@@ -498,10 +768,10 @@ class RosieSessionHub(context: Context) {
         return true
     }
 
-    fun startVoiceEnrollment(profileId: String): Boolean {
+    fun startVoiceEnrollment(profileName: String): Boolean {
         ttsPlayer.stop()
         if (micTarget != MicTarget.NONE) stopMicCapture(cancel = true)
-        enrollProfileId = profileId
+        enrollProfileId = profileName
         val recorder = RosieMicRecorder { samples, count, _ ->
             RosieMascotMath.analyzePcm16(samples, count, RosieAudioEncoder.SAMPLE_RATE, 1.0, micAudioFrame)
             dispatchAudioFrameThrottled(micAudioFrame)
@@ -513,7 +783,7 @@ class RosieSessionHub(context: Context) {
         }
         mic = recorder
         micTarget = MicTarget.ENROLL_VOICE
-        setMascot(MascotState.LISTENING, "Recording voice sample")
+        setMascot(MascotState.LISTENING, "Recording sample")
         return true
     }
 
@@ -522,6 +792,7 @@ class RosieSessionHub(context: Context) {
         micTarget = MicTarget.NONE
         mic?.stop()
         mic = null
+        autoStopScheduled.set(false)
         val zero = MascotAudioFrame()
         for (o in observers) o.onAudioFrame(zero)
 
@@ -529,6 +800,7 @@ class RosieSessionHub(context: Context) {
             MicTarget.VOICE_CHAT -> {
                 if (cancel) {
                     activeSessionTarget = MicTarget.NONE
+                    clearLivePreview()
                     client.cancelSession()
                     setMascot(MascotState.CANCELLED, "Cancelled")
                 } else {
@@ -539,6 +811,7 @@ class RosieSessionHub(context: Context) {
             MicTarget.REMOTE_DICTATE -> {
                 if (cancel) {
                     activeSessionTarget = MicTarget.NONE
+                    clearLivePreview()
                     client.cancelSession()
                     setMascot(MascotState.CANCELLED, "Cancelled")
                 } else {
@@ -547,36 +820,17 @@ class RosieSessionHub(context: Context) {
                 }
             }
             MicTarget.ENROLL_VOICE -> {
-                val pid = enrollProfileId
                 enrollProfileId = null
-                if (!cancel && pid != null) {
-                    val updated = voiceProfileStore.recordSample(pid)
-                    if (updated != null && connected) {
-                        client.sendChatReq(
-                            VwpProtocol.CHAT_OP_TURN,
-                            "Enroll voice sample for profile ${updated.name} (${VwpProtocol.roleName(updated.role)}, lang=${updated.lang})",
-                            cfg.lang,
-                        )
-                    }
-                    setMascot(MascotState.SENT, "Voice sample saved")
-                    for (o in observers) o.onSpeakerUpdated(voiceProfileStore.activeSpeaker)
-                } else {
-                    setMascot(MascotState.IDLE, defaultIdleWhisper())
-                }
+                setMascot(MascotState.IDLE, defaultIdleWhisper())
             }
             MicTarget.NONE -> Unit
         }
     }
 
-    // ---------- Agent, Approval, Vault, Smart Home, Server Controls ----------
+    // ---------- Agent, Approval, Vault, Server Controls ----------
 
-    fun sendAgentCommand(cmd: String, arg: String = ""): Boolean {
-        if (!connected) {
-            for (o in observers) o.onToast("Desktop server offline")
-            return false
-        }
-        return client.sendAgentCmd(cmd, arg) > 0
-    }
+    fun sendAgentCommand(cmd: String, arg: String = ""): Boolean =
+        sendCompanionOp("agent|${sanitizeArg(cmd)}|${sanitizeArg(arg)}")
 
     fun submitApproval(approved: Boolean, code: String) {
         val req = pendingApproval ?: return
@@ -587,12 +841,15 @@ class RosieSessionHub(context: Context) {
     }
 
     fun queryVault(query: String): Boolean {
-        pendingVaultQuery = query.trim()
+        val q = query.trim()
+        pendingVaultQuery = q
         if (!connected) {
             for (o in observers) o.onVaultUpdated(false, "Desktop server offline")
             return false
         }
-        return client.sendVaultQuery(pendingVaultQuery) > 0
+        val id = client.sendVaultQuery(q.ifEmpty { "*" })
+        if (id > 0) pendingRpc[id] = RpcKind.VAULT_SEARCH
+        return id > 0
     }
 
     fun refreshHistory(): Boolean {
@@ -605,16 +862,20 @@ class RosieSessionHub(context: Context) {
         if (micTarget != MicTarget.NONE) stopMicCapture(cancel = true)
         updateConfig { it.copy(incognito = true) }
         if (connected) {
-            client.sendAgentCmd("stop", "panic-lock")
+            updateServerSetting("panic_lock", "1")
+            sendAgentCommand("stop", "panic-lock")
             client.sendChatReq(VwpProtocol.CHAT_OP_END, "", cfg.lang)
         }
         setMascot(MascotState.ALERT, "Panic lock active")
-        for (o in observers) o.onToast("Panic lock active · Incognito on")
+        for (o in observers) o.onToast("Panic lock active")
     }
 
     fun syncLanguageToServer(lang: String) {
         updateConfig { it.copy(lang = lang) }
-        if (connected) client.sendLangSet(lang)
+        if (connected) {
+            client.sendLangSet(lang)
+            updateServerSetting("lang", lang)
+        }
     }
 
     fun shutdown() {

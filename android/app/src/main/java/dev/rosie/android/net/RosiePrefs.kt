@@ -32,6 +32,7 @@ data class RosieConfigData(
     val ttsEnabled: Boolean = true,
     val ttsSpeed: Float = 1.08f,
     val ttsVoice: String = "F1",
+    val autoSendVoice: Boolean = true,
     val incognito: Boolean = false,
     val desktopMicDefault: Boolean = false,
     // Smart Home unified broker settings (synced to server via commands)
@@ -130,6 +131,7 @@ class RosiePrefs(context: Context) {
         ttsEnabled = sp.getBoolean("tts_enabled", true),
         ttsSpeed = sp.getFloat("tts_speed", 1.08f),
         ttsVoice = sp.getString("tts_voice", "F1") ?: "F1",
+        autoSendVoice = sp.getBoolean("auto_send_voice", true),
         incognito = sp.getBoolean("incognito", false),
         desktopMicDefault = sp.getBoolean("desktop_mic_default", false),
         iotMqttHost = sp.getString("iot_mqtt_host", "") ?: "",
@@ -163,6 +165,7 @@ class RosiePrefs(context: Context) {
             .putBoolean("tts_enabled", cfg.ttsEnabled)
             .putFloat("tts_speed", cfg.ttsSpeed.coerceIn(0.75f, 1.50f))
             .putString("tts_voice", cfg.ttsVoice)
+            .putBoolean("auto_send_voice", cfg.autoSendVoice)
             .putBoolean("incognito", cfg.incognito)
             .putBoolean("desktop_mic_default", cfg.desktopMicDefault)
             .putString("iot_mqtt_host", cfg.iotMqttHost.trim())

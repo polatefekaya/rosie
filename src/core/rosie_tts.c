@@ -891,6 +891,7 @@ static bool ensure_loaded_locked(RosieTts *t, const char *voice_name) {
 
 static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *lang,
                                     float speed, int total_steps, float volume,
+                                    bool respect_stop_req,
                                     float **pcm_out, size_t *n_out) {
     uint16_t cps[512];
     size_t n_cp = rosie_tts_preprocess_nfkd(chunk, lang, cps, 512u);
@@ -991,7 +992,7 @@ static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *
     }
 
     for (int s = 0; s < steps; s++) {
-        if (atomic_load(&t->stop_req)) {
+        if (respect_stop_req && atomic_load(&t->stop_req)) {
             api->ReleaseValue(v_lmask);
             api->ReleaseValue(v_tot);
             goto cleanup;
@@ -1278,11 +1279,12 @@ static bool synthesize_external_engine(RosieTts *tts,
                                        const char *voice,
                                        float speed,
                                        float volume,
+                                       bool respect_stop_req,
                                        float **pcm_out,
                                        size_t *n_samples_out) {
 #ifdef _WIN32
     (void)tts; (void)engine_name; (void)text; (void)lang; (void)voice;
-    (void)speed; (void)volume; (void)pcm_out; (void)n_samples_out;
+    (void)speed; (void)volume; (void)respect_stop_req; (void)pcm_out; (void)n_samples_out;
     return false;
 #else
     char edir[512];
@@ -1407,7 +1409,7 @@ static bool synthesize_external_engine(RosieTts *tts,
             if (errno == EINTR) continue;
             break;
         }
-        if (tts && atomic_load(&tts->stop_req)) {
+        if (respect_stop_req && tts && atomic_load(&tts->stop_req)) {
             cancelled = true;
             tts_terminate_and_reap(pid, &status);
             break;
@@ -1424,7 +1426,7 @@ static bool synthesize_external_engine(RosieTts *tts,
 #endif
 }
 
-bool rosie_tts_synthesize_with_engine(RosieTts *tts,
+static bool synthesize_with_engine_ex(RosieTts *tts,
                                       const char *engine_name,
                                       const char *text,
                                       const char *lang,
@@ -1432,6 +1434,7 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
                                       float speed,
                                       int steps,
                                       float volume,
+                                      bool respect_stop_req,
                                       float **pcm_out,
                                       size_t *n_samples_out) {
     if (!tts || !text || !*text || !pcm_out || !n_samples_out) return false;
@@ -1469,13 +1472,14 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
     } else if (rud && runref) {
         runref(rud);
     }
-    if (atomic_load(&tts->stop_req)) return false;
+    if (respect_stop_req && atomic_load(&tts->stop_req)) return false;
 
     if (eng_buf[0] && !rosie_str_ieq(eng_buf, "supertonic3")) {
-        if (synthesize_external_engine(tts, eng_buf, eff_text, eff_lang, voice, speed, volume, pcm_out, n_samples_out)) {
+        if (synthesize_external_engine(tts, eng_buf, eff_text, eff_lang, voice, speed, volume,
+                                       respect_stop_req, pcm_out, n_samples_out)) {
             return true;
         }
-        if (atomic_load(&tts->stop_req)) return false;
+        if (respect_stop_req && atomic_load(&tts->stop_req)) return false;
         /* Graceful fallback to built-in Supertonic-3 if the pluggable runner is unavailable */
     }
 
@@ -1486,13 +1490,30 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
         tts_mutex_unlock(&tts->synth_mu);
         return false;
     }
-    bool ok = synthesize_chunk_locked(tts, eff_text, eff_lang, speed, steps, volume, pcm_out, n_samples_out);
+    bool ok = synthesize_chunk_locked(tts, eff_text, eff_lang, speed, steps, volume,
+                                      respect_stop_req, pcm_out, n_samples_out);
     tts_mutex_unlock(&tts->synth_mu);
     return ok;
 #else
     (void)eff_lang; (void)voice; (void)speed; (void)steps; (void)volume;
     return false;
 #endif
+}
+
+bool rosie_tts_synthesize_with_engine(RosieTts *tts,
+                                      const char *engine_name,
+                                      const char *text,
+                                      const char *lang,
+                                      const char *voice,
+                                      float speed,
+                                      int steps,
+                                      float volume,
+                                      float **pcm_out,
+                                      size_t *n_samples_out) {
+    /* Synchronous/server synthesis is isolated from desktop playback barge-in (`stop_req`) so a
+     * prior local Escape/stop on desktop NEVER breaks remote phone/satellite TTS requests. */
+    return synthesize_with_engine_ex(tts, engine_name, text, lang, voice, speed, steps, volume,
+                                     false, pcm_out, n_samples_out);
 }
 
 bool rosie_tts_synthesize(RosieTts *tts,
@@ -1603,10 +1624,10 @@ typedef struct {
 
 static void *tts_prefetch_thread(void *arg) {
     TtsPrefetchArg *pf = (TtsPrefetchArg *)arg;
-    pf->ok = rosie_tts_synthesize_with_engine(pf->tts, pf->job.engine, pf->chunk,
-                                              pf->job.lang, pf->job.voice,
-                                              pf->job.speed, pf->job.steps, pf->job.volume,
-                                              &pf->pcm, &pf->n_pcm);
+    pf->ok = synthesize_with_engine_ex(pf->tts, pf->job.engine, pf->chunk,
+                                       pf->job.lang, pf->job.voice,
+                                       pf->job.speed, pf->job.steps, pf->job.volume,
+                                       true, &pf->pcm, &pf->n_pcm);
     return NULL;
 }
 
@@ -1680,9 +1701,9 @@ static void *tts_worker_main(void *arg) {
 
                     float *pcm = NULL;
                     size_t n_pcm = 0u;
-                    bool syn_ok = rosie_tts_synthesize_with_engine(
+                    bool syn_ok = synthesize_with_engine_ex(
                         t, job.engine, chunk, job.lang, job.voice,
-                        job.speed, job.steps, job.volume, &pcm, &n_pcm
+                        job.speed, job.steps, job.volume, true, &pcm, &n_pcm
                     );
                     if (syn_ok && pcm && n_pcm > 0u && !atomic_load(&t->stop_req)) {
                         if (!stream) {
@@ -1742,8 +1763,9 @@ static void *tts_worker_main(void *arg) {
             cursor = rosie_tts_next_chunk(cursor, chunk, sizeof(chunk), first, fast_split);
             first = false;
             if (cursor && !atomic_load(&t->stop_req)) {
-                cur_ok = rosie_tts_synthesize_with_engine(t, job.engine, chunk, job.lang, job.voice,
-                                                          job.speed, job.steps, job.volume, &cur_pcm, &cur_n);
+                cur_ok = synthesize_with_engine_ex(t, job.engine, chunk, job.lang, job.voice,
+                                                   job.speed, job.steps, job.volume, true,
+                                                   &cur_pcm, &cur_n);
                 if (!cur_ok && !atomic_load(&t->stop_req)) all_ok = false;
             }
 

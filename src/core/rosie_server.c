@@ -265,6 +265,7 @@ typedef enum {
     JOB_LLM_REQ,
     JOB_TTS_REQ,
     JOB_CHAT_REQ,
+    JOB_VAULT_QUERY,
 } ServerJobKind;
 
 typedef struct ServerJob {
@@ -1020,9 +1021,16 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         vwp_buf_init(&frame, 1024);
         RosieChatReply rep;
         memset(&rep, 0, sizeof(rep));
-        bool ok = srv->hooks.chat_op &&
-                  srv->hooks.chat_op((VwpChatOp)j->chat_op, j->lang,
-                                     j->llm_user ? j->llm_user : "", &rep, srv->hooks.userdata);
+        bool ok = false;
+        if (srv->hooks.chat_op_stream) {
+            StreamDeltaCtx dctx = { .srv = srv, .conn_id = j->conn_id, .session_seq = j->session_seq };
+            ok = srv->hooks.chat_op_stream((VwpChatOp)j->chat_op, j->lang,
+                                           j->llm_user ? j->llm_user : "", &rep,
+                                           on_pipeline_delta, &dctx, srv->hooks.userdata);
+        } else if (srv->hooks.chat_op) {
+            ok = srv->hooks.chat_op((VwpChatOp)j->chat_op, j->lang,
+                                    j->llm_user ? j->llm_user : "", &rep, srv->hooks.userdata);
+        }
         VwpChatRespMsg resp;
         memset(&resp, 0, sizeof(resp));
         resp.req_id      = j->req_id;
@@ -1034,6 +1042,36 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         rosie_strlcpy(resp.steer, rep.steer, sizeof(resp.steer));
         if (vwp_encode_chat_resp(&frame, j->session_seq, &resp)) {
             client_send_vwp(srv, j->conn_id, &frame);
+        }
+        vwp_buf_clear(&frame);
+        rosie_mutex_lock(&srv->mu);
+        srv->total_requests++;
+        rosie_mutex_unlock(&srv->mu);
+        rosie_config_clear(&cfg);
+        return;
+    }
+
+    if (j->kind == JOB_VAULT_QUERY) {
+        VwpBuf frame;
+        vwp_buf_init(&frame, 2048);
+        const size_t kResCap = 65536u;
+        char *res_buf = (char *)calloc(1u, kResCap);
+        bool ok = false;
+        if (res_buf && srv->hooks.vault_query) {
+            ok = srv->hooks.vault_query(j->llm_user ? j->llm_user : "",
+                                        res_buf, kResCap, srv->hooks.userdata);
+        }
+        VwpVaultRespMsg vr;
+        memset(&vr, 0, sizeof(vr));
+        vr.req_id  = j->req_id;
+        vr.ok      = ok;
+        vr.results = res_buf ? res_buf : "";
+        if (vwp_encode_vault_resp(&frame, j->session_seq, &vr)) {
+            client_send_vwp(srv, j->conn_id, &frame);
+        }
+        if (res_buf) {
+            rosie_secure_zero(res_buf, strlen(res_buf));
+            free(res_buf);
         }
         vwp_buf_clear(&frame);
         rosie_mutex_lock(&srv->mu);
@@ -2342,6 +2380,34 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                 }
             }
             vwp_chat_req_clear(&creq);
+            break;
+        }
+
+        case VWP_MSG_VAULT_QUERY: {
+            VwpVaultQueryMsg vq;
+            if (!vwp_decode_vault_query(payload, plen, &vq)) break;
+            if (!cli->is_owner || cli->is_satellite) {
+                VwpVaultRespMsg deny_vr = { .req_id = vq.req_id, .ok = false, .results = "Owner role required" };
+                if (vwp_encode_vault_resp(&out, hdr.seq, &deny_vr)) {
+                    client_send_vwp_direct(cli, &out);
+                }
+                break;
+            }
+            ServerJob *vj = (ServerJob *)calloc(1, sizeof(*vj));
+            if (vj) {
+                vj->kind        = JOB_VAULT_QUERY;
+                vj->conn_id     = cli->conn_id;
+                vj->session_seq = hdr.seq;
+                vj->req_id      = vq.req_id;
+                vj->llm_user    = rosie_strdup(vq.query);
+                if (!job_enqueue(srv, vj)) {
+                    job_free(vj);
+                    VwpVaultRespMsg busy_vr = { .req_id = vq.req_id, .ok = false, .results = "" };
+                    if (vwp_encode_vault_resp(&out, hdr.seq, &busy_vr)) {
+                        client_send_vwp_direct(cli, &out);
+                    }
+                }
+            }
             break;
         }
 

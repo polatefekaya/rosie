@@ -117,6 +117,27 @@ typedef struct {
         void           *userdata
     );
 
+    /* Optional (Milestone 82): streaming remote continuous chat (`VWP_MSG_DELTA` while generating).
+     * When set, preferred over `chat_op`; emits incremental cleaned text via `on_delta`. */
+    bool (*chat_op_stream)(
+        VwpChatOp       op,
+        const char     *lang,
+        const char     *text,
+        RosieChatReply *reply_out,
+        void          (*on_delta)(const char *partial_text, void *delta_ud),
+        void           *delta_ud,
+        void           *userdata
+    );
+
+    /* Optional (Milestone 82): owner-authenticated Drop-Vault search & Companion State RPC
+     * (`VWP_MSG_VAULT_QUERY` -> `VWP_MSG_VAULT_RESP`). Gated on `cli->is_owner && !cli->is_satellite`. */
+    bool (*vault_query)(
+        const char *query,
+        char       *results_out,
+        size_t      results_cap,
+        void       *userdata
+    );
+
     /* Optional override for server cert directory (NULL -> default ~/.local/share/rosie/server). */
     const char *cert_dir_override;
 

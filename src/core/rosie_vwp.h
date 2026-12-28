@@ -390,7 +390,7 @@ typedef struct {
 
 typedef struct {
     uint32_t req_id;
-    char     query[256];
+    char     query[1024];
 } VwpVaultQueryMsg;
 
 typedef struct {

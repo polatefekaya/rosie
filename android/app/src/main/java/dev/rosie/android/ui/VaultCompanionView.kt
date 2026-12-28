@@ -11,16 +11,15 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import dev.rosie.android.data.VaultCacheStore
 import dev.rosie.android.design.RosieComponents
 import dev.rosie.android.design.RosieRow
 import dev.rosie.android.design.RosieTokens
 import dev.rosie.android.net.VwpProtocol
 
 /**
- * Borderless Personal Drop-Vault & Dictation History surface.
- * Zero card wrappers — clean hairline-separated rows directly on obsidian canvas,
- * with a full-bleed `RosieBottomSheet` reader for reading, copying, or asking Rosie.
+ * Borderless Real Drop-Vault & Dictation History surface:
+ *  - Auto-populated with real owner Drop-Vault documents on connect + live BM25 search
+ *  - Smooth inline expandable document reader (Copy / Ask Rosie right inline — ZERO bottom-sheet spam!)
  */
 class VaultCompanionView(
     context: Context,
@@ -35,6 +34,7 @@ class VaultCompanionView(
     private val listBox: LinearLayout
 
     private var activeScope: Int = 0 // 0=All, 1=Private, 2=Shared, 3=History
+    private var expandedDocKey: String? = null
 
     init {
         orientation = LinearLayout.VERTICAL
@@ -42,14 +42,13 @@ class VaultCompanionView(
 
         val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
 
-        // Minimal borderless search row
         val searchRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(g, RosieTokens.dp(context, 10f), g, RosieTokens.dp(context, 8f))
         }
         searchInput = EditText(context).apply {
-            hint = "Search vault notes"
+            hint = "Search Drop-Vault"
             textSize = RosieTokens.Type.BODY_SP
             typeface = RosieTokens.Type.REGULAR
             setTextColor(RosieTokens.INK_PRIMARY)
@@ -74,7 +73,6 @@ class VaultCompanionView(
         addView(searchRow)
         addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
 
-        // Quiet inline scope filter strip (zero boxed chips!)
         val scopeRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -106,7 +104,7 @@ class VaultCompanionView(
         addView(scopeRow)
 
         statusLine = TextView(context).apply {
-            text = "Search your encrypted Drop-Vault or browse synced dictations"
+            text = "Encrypted Drop-Vault synced from desktop"
             textSize = RosieTokens.Type.CAPTION_SP
             typeface = RosieTokens.Type.REGULAR
             setTextColor(RosieTokens.INK_MUTED)
@@ -120,7 +118,7 @@ class VaultCompanionView(
         }
         listBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, RosieTokens.dp(context, 24f))
+            setPadding(0, 0, 0, RosieTokens.dp(context, 28f))
         }
         scroll.addView(listBox)
         addView(scroll)
@@ -131,12 +129,9 @@ class VaultCompanionView(
 
     private fun runSearch() {
         val q = searchInput.text.toString().trim()
-        if (q.isEmpty()) {
-            statusLine.text = "Enter a keyword to search your Drop-Vault"
-            return
-        }
-        statusLine.text = "Searching…"
-        hub.queryVault(q)
+        statusLine.text = if (q.isEmpty()) "Refreshing vault…" else "Searching…"
+        statusLine.setTextColor(RosieTokens.INK_MUTED)
+        hub.queryVault(q.ifEmpty { "*" })
     }
 
     fun onVaultResult(ok: Boolean, status: String) {
@@ -160,6 +155,8 @@ class VaultCompanionView(
 
     fun render() {
         listBox.removeAllViews()
+        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
         if (activeScope == 3) {
             renderHistoryList(hub.vaultStore.history)
             return
@@ -172,13 +169,12 @@ class VaultCompanionView(
             }
         }
         if (docs.isEmpty()) {
-            val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
             listBox.addView(TextView(context).apply {
-                setPadding(g, RosieTokens.dp(context, 24f), g, 0)
-                text = if (hub.vaultStore.lastQuery.isBlank()) {
-                    "Search your personal Drop-Vault above, or switch to History for recent dictations."
-                } else {
-                    "No matching documents for \"${hub.vaultStore.lastQuery}\"."
+                setPadding(g, RosieTokens.dp(context, 22f), g, 0)
+                text = when {
+                    !hub.connected -> "Connect to your desktop server to browse your Drop-Vault."
+                    hub.vaultStore.lastQuery.isBlank() -> "Your Drop-Vault is empty. Drop files into your desktop vault or search above."
+                    else -> "No matching documents for \"${hub.vaultStore.lastQuery}\"."
                 }
                 textSize = RosieTokens.Type.BODY_SP
                 setTextColor(RosieTokens.INK_MUTED)
@@ -188,24 +184,55 @@ class VaultCompanionView(
         }
         for ((i, doc) in docs.withIndex()) {
             if (i > 0) listBox.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
+            val key = "${doc.path}|${doc.title}|$i"
+            val expanded = expandedDocKey == key
             val r = RosieRow(
                 context,
                 title = doc.title,
-                subtitle = doc.excerpt,
+                subtitle = if (expanded) doc.path.ifBlank { doc.scope } else doc.excerpt,
                 trailingText = doc.scope,
-                showChevron = true,
             ).apply {
-                setOnClickListener { openDocumentSheet(doc) }
+                setOnClickListener {
+                    expandedDocKey = if (expanded) null else key
+                    render()
+                }
             }
             listBox.addView(r)
+
+            if (expanded) {
+                val detail = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(g, 0, g, RosieTokens.dp(context, 14f))
+                }
+                detail.addView(TextView(context).apply {
+                    text = doc.fullText
+                    textSize = RosieTokens.Type.BODY_SP
+                    setTextColor(RosieTokens.INK_PRIMARY)
+                    setLineSpacing(0f, 1.40f)
+                    setTextIsSelectable(true)
+                    setPadding(0, 0, 0, RosieTokens.dp(context, 10f))
+                })
+                val actions = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.START
+                }
+                actions.addView(RosieComponents.textAction(context, "Copy", RosieTokens.INK_SECONDARY) {
+                    copyText(doc.fullText)
+                })
+                actions.addView(RosieComponents.textAction(context, "Ask Rosie", accent) {
+                    onAskInChat("Summarize my vault note '${doc.title}': ${doc.excerpt}")
+                })
+                detail.addView(actions)
+                listBox.addView(detail)
+            }
         }
     }
 
     private fun renderHistoryList(items: List<VwpProtocol.HistItem>) {
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
         if (items.isEmpty()) {
-            val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
             listBox.addView(TextView(context).apply {
-                setPadding(g, RosieTokens.dp(context, 24f), g, 0)
+                setPadding(g, RosieTokens.dp(context, 22f), g, 0)
                 text = "No recent dictations synced from desktop yet."
                 textSize = RosieTokens.Type.BODY_SP
                 setTextColor(RosieTokens.INK_MUTED)
@@ -220,44 +247,13 @@ class VaultCompanionView(
                 title = item.text,
                 subtitle = profileLabel,
             ).apply {
-                setOnClickListener {
-                    copyText(item.text)
-                }
+                setOnClickListener { copyText(item.text) }
                 setOnLongClickListener {
                     onAskInChat(item.text)
                     true
                 }
             }
             listBox.addView(r)
-        }
-    }
-
-    private fun openDocumentSheet(doc: VaultCacheStore.VaultDoc) {
-        val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        RosieComponents.showBottomSheet(context, doc.title, doc.path.ifBlank { doc.scope }) { body, dismiss ->
-            body.addView(TextView(context).apply {
-                text = doc.fullText
-                textSize = RosieTokens.Type.BODY_SP
-                setTextColor(RosieTokens.INK_PRIMARY)
-                setLineSpacing(0f, 1.4f)
-                setTextIsSelectable(true)
-                setPadding(0, 0, 0, RosieTokens.dp(context, 16f))
-            })
-            body.addView(RosieComponents.hairline(context))
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
-                setPadding(0, RosieTokens.dp(context, 14f), 0, 0)
-            }
-            row.addView(RosieComponents.textAction(context, "Copy", RosieTokens.INK_SECONDARY) {
-                copyText(doc.fullText)
-                dismiss()
-            })
-            row.addView(RosieComponents.accentButton(context, "Ask Rosie", accent, solid = true) {
-                dismiss()
-                onAskInChat("Summarize my vault note '${doc.title}': ${doc.excerpt}")
-            })
-            body.addView(row)
         }
     }
 

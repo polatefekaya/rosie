@@ -1,6 +1,7 @@
 package dev.rosie.android.ui
 
 import android.content.Context
+import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -20,11 +21,11 @@ import dev.rosie.android.net.VwpProtocol
 
 /**
  * Borderless Desktop Control Surface:
- *  - Segmented cleanly into `Agent` · `Workflows` · `Dictate` (zero card-in-card clutter!)
- *  - `Agent`: live Wild-Rose desktop mirror, steer/launch input, Pause / Resume / Stop, Tier-2 review
- *  - `Workflows`: clean hairline-separated list + bottom-sheet editor & run actions
- *  - `Dictate`: explicit opt-in **Remote Dictate to Desktop** (`VWP_FLAG_DESKTOP_MIC = true`),
- *    strictly separated from phone chat so desktop only receives typed dictation when chosen here!
+ *  - `Agent`: real desktop agent mirror + Pause/Resume/Stop + inline run/steer (`@op:agent|...`)
+ *  - `Workflows`: 100% real desktop workflows synced from `@sync:all` with inline expandable
+ *    actions (`Run` · `Dry run` · `Delete` — zero bottom-sheet spam!)
+ *  - `Dictate`: explicit opt-in Remote Dictate to Desktop (`desktopMic = true`) with live
+ *    voice preview and hands-free auto-stop
  */
 class AgentStudioView(
     context: Context,
@@ -53,11 +54,13 @@ class AgentStudioView(
     private val stopBtn: TextView
     private val runBtn: TextView
 
-    // Workflows
+    // Workflows (inline expandable — zero bottom-sheet spam)
     private val workflowsList: LinearLayout
+    private var expandedWorkflowId: String? = null
 
     // Remote Dictate
     private val dictateStatusLabel: TextView
+    private val dictatePreviewLabel: TextView
     private val dictateActionBtn: TextView
     private val dictateLastText: TextView
 
@@ -87,7 +90,7 @@ class AgentStudioView(
         // ==================== 1. AGENT PANE ====================
         agentPane = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 24f))
+            setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 28f))
         }
 
         approvalBanner = LinearLayout(context).apply {
@@ -108,15 +111,14 @@ class AgentStudioView(
         })
         agentPane.addView(approvalBanner)
 
-        // Live Wild-Rose desktop mirror in open obsidian space
         val hero = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(g, RosieTokens.dp(context, 12f), g, RosieTokens.dp(context, 14f))
+            setPadding(g, RosieTokens.dp(context, 10f), g, RosieTokens.dp(context, 14f))
         }
         mascotView = RosieMascotView(context).apply {
             radiusFraction = 0.36f
-            haloAlpha = 0.28f
+            haloAlpha = 0.30f
         }
         agentStateText = TextView(context).apply {
             text = "Idle"
@@ -142,13 +144,12 @@ class AgentStudioView(
             setPadding(0, RosieTokens.dp(context, 4f), 0, 0)
             visibility = GONE
         }
-        hero.addView(mascotView, LayoutParams(RosieTokens.dp(context, 84f), RosieTokens.dp(context, 84f)))
+        hero.addView(mascotView, LayoutParams(RosieTokens.dp(context, 88f), RosieTokens.dp(context, 88f)))
         hero.addView(agentStateText)
         hero.addView(agentGoalText)
         hero.addView(agentMetaText)
         agentPane.addView(hero)
 
-        // Quiet inline transport actions
         val controlsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -169,7 +170,6 @@ class AgentStudioView(
         agentPane.addView(controlsRow)
         agentPane.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
 
-        // Direct task / steer composer
         agentPane.addView(RosieComponents.sectionHeader(context, "Run or steer on desktop"))
         val inputArea = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -212,16 +212,16 @@ class AgentStudioView(
         workflowsPane = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = GONE
-            setPadding(0, RosieTokens.dp(context, 6f), 0, RosieTokens.dp(context, 24f))
+            setPadding(0, RosieTokens.dp(context, 6f), 0, RosieTokens.dp(context, 28f))
         }
         workflowsPane.addView(
             RosieComponents.sectionHeader(
                 context,
-                title = "Saved workflows",
-                actionLabel = "New",
+                title = "Desktop workflows",
+                actionLabel = "+ New",
                 accentColor = RosiePalettes.accentColor(hub.cfg.palette),
                 topPaddingDp = 14f,
-            ) { openWorkflowEditor(null) },
+            ) { openNewWorkflowSheet() },
         )
         workflowsList = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -233,10 +233,10 @@ class AgentStudioView(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             visibility = GONE
-            setPadding(g, RosieTokens.dp(context, 26f), g, RosieTokens.dp(context, 24f))
+            setPadding(g, RosieTokens.dp(context, 22f), g, RosieTokens.dp(context, 28f))
         }
         dictateMascot = RosieMascotView(context).apply {
-            radiusFraction = 0.38f
+            radiusFraction = 0.36f
             haloAlpha = 0.34f
             onMascotTap = { toggleRemoteDictate() }
         }
@@ -246,7 +246,16 @@ class AgentStudioView(
             typeface = RosieTokens.Type.REGULAR
             setTextColor(RosieTokens.INK_SECONDARY)
             gravity = Gravity.CENTER
-            setPadding(0, RosieTokens.dp(context, 10f), 0, RosieTokens.dp(context, 18f))
+            setPadding(0, RosieTokens.dp(context, 10f), 0, RosieTokens.dp(context, 8f))
+        }
+        dictatePreviewLabel = TextView(context).apply {
+            textSize = 15f
+            typeface = RosieTokens.Type.REGULAR
+            setTextColor(RosieTokens.INK_PRIMARY)
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.32f)
+            setPadding(0, RosieTokens.dp(context, 4f), 0, RosieTokens.dp(context, 14f))
+            visibility = GONE
         }
         dictateActionBtn = RosieComponents.accentButton(
             context,
@@ -254,17 +263,18 @@ class AgentStudioView(
             accentColor = RosiePalettes.accentColor(hub.cfg.palette),
             solid = true,
         ) { toggleRemoteDictate() }
-        dictatePane.addView(dictateMascot, LayoutParams(RosieTokens.dp(context, 124f), RosieTokens.dp(context, 124f)))
+        dictatePane.addView(dictateMascot, LayoutParams(RosieTokens.dp(context, 128f), RosieTokens.dp(context, 128f)))
         dictatePane.addView(dictateStatusLabel)
+        dictatePane.addView(dictatePreviewLabel)
         dictatePane.addView(dictateActionBtn)
 
         dictatePane.addView(View(context).apply {
-            layoutParams = LayoutParams(1, RosieTokens.dp(context, 26f))
+            layoutParams = LayoutParams(1, RosieTokens.dp(context, 24f))
         })
         dictatePane.addView(RosieComponents.hairline(context))
 
         dictateLastText = TextView(context).apply {
-            text = "Spoken text here types straight into your active desktop window without entering phone chat."
+            text = "Spoken text here types directly into your active desktop window without entering phone chat."
             textSize = RosieTokens.Type.SUBTITLE_SP
             typeface = RosieTokens.Type.REGULAR
             setTextColor(RosieTokens.INK_MUTED)
@@ -301,10 +311,21 @@ class AgentStudioView(
         workflowsPane.visibility = if (idx == 1) VISIBLE else GONE
         dictatePane.visibility = if (idx == 2) VISIBLE else GONE
         syncMascotActivity()
+        if (idx == 1 && hub.connected) hub.syncFromServer()
     }
 
     fun feedAudio(frame: MascotAudioFrame) {
         if (activeSegment == 2) dictateMascot.feedAudio(frame)
+    }
+
+    fun renderLivePreview(msg: VwpProtocol.PreviewMsg?) {
+        if (msg == null || msg.words.isEmpty() || hub.micTarget != RosieSessionHub.MicTarget.REMOTE_DICTATE) {
+            dictatePreviewLabel.visibility = GONE
+            dictatePreviewLabel.text = ""
+            return
+        }
+        dictatePreviewLabel.text = msg.words.joinToString(" ") { it.text }
+        dictatePreviewLabel.visibility = VISIBLE
     }
 
     fun onMascotUpdate(state: MascotState, whisper: String) {
@@ -315,6 +336,7 @@ class AgentStudioView(
     }
 
     fun onRemoteDictationResult(text: String) {
+        dictatePreviewLabel.visibility = GONE
         dictateLastText.text = "Typed on desktop:\n\"$text\""
         dictateLastText.setTextColor(RosieTokens.INK_PRIMARY)
         refreshDictateUi("Typed on desktop")
@@ -338,7 +360,7 @@ class AgentStudioView(
         val accent = RosiePalettes.accentColor(hub.cfg.palette)
         val live = hub.micTarget == RosieSessionHub.MicTarget.REMOTE_DICTATE
         dictateActionBtn.text = if (live) "Stop & type on desktop" else "Start desktop dictation"
-        dictateActionBtn.background = android.graphics.drawable.GradientDrawable().apply {
+        dictateActionBtn.background = GradientDrawable().apply {
             setColor(if (live) RosieTokens.CORAL else accent)
             cornerRadius = RosieTokens.dpf(context, 20f)
         }
@@ -352,7 +374,7 @@ class AgentStudioView(
         mascotView.setPersonalityName(hub.cfg.mascotPersonality)
         dictateMascot.setTheme(hub.cfg.palette)
         dictateMascot.setPersonalityName(hub.cfg.mascotPersonality)
-        runBtn.background = android.graphics.drawable.GradientDrawable().apply {
+        runBtn.background = GradientDrawable().apply {
             setColor(accent)
             cornerRadius = RosieTokens.dpf(context, 20f)
         }
@@ -409,12 +431,7 @@ class AgentStudioView(
                     setPadding(0, 0, 0, RosieTokens.dp(context, 12f))
                 })
             }
-            val codeWrap = RosieComponents.underlineInput(
-                context,
-                hintText = "Confirmation code",
-                initial = req.tier2Code,
-                accentColor = RosieTokens.AMBER,
-            )
+            val codeWrap = RosieComponents.underlineInput(context, "Confirmation code", req.tier2Code, RosieTokens.AMBER)
             body.addView(codeWrap)
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -435,99 +452,83 @@ class AgentStudioView(
 
     fun renderWorkflows() {
         workflowsList.removeAllViews()
+        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
         val items = hub.workflowStore.list()
         if (items.isEmpty()) {
             workflowsList.addView(TextView(context).apply {
-                val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
-                setPadding(g, RosieTokens.dp(context, 24f), g, 0)
-                text = "No workflows saved yet."
+                setPadding(g, RosieTokens.dp(context, 22f), g, 0)
+                text = if (!hub.connected) {
+                    "Connect to your desktop server to load saved workflows."
+                } else {
+                    "No desktop workflows saved yet. Tap + New to create one."
+                }
                 textSize = RosieTokens.Type.BODY_SP
                 setTextColor(RosieTokens.INK_MUTED)
+                setLineSpacing(0f, 1.35f)
             })
             return
         }
         for ((i, wf) in items.withIndex()) {
             if (i > 0) workflowsList.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
+            val expanded = expandedWorkflowId == wf.id
+            val sub = buildString {
+                if (wf.description.isNotBlank()) append(wf.description)
+                else append("${wf.stepsCount} step${if (wf.stepsCount == 1) "" else "s"}")
+                if (wf.lastStatus.isNotBlank()) append(" · ${wf.lastStatus}")
+            }
             val r = RosieRow(
                 context,
                 title = wf.name,
-                subtitle = wf.steps,
-                trailingText = wf.schedule,
-                showChevron = true,
+                subtitle = sub,
+                trailingText = wf.schedule.ifBlank { "Manual" },
             ).apply {
-                setOnClickListener { openWorkflowActions(wf) }
+                setOnClickListener {
+                    expandedWorkflowId = if (expanded) null else wf.id
+                    renderWorkflows()
+                }
             }
             workflowsList.addView(r)
+
+            // Smooth inline expandable action bar (ZERO bottom-sheet popup per row!)
+            if (expanded) {
+                val actions = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.START
+                    setPadding(g, 0, g, RosieTokens.dp(context, 12f))
+                }
+                actions.addView(RosieComponents.textAction(context, "Run", accent) {
+                    if (hub.runWorkflow(wf.id, dryRun = false)) {
+                        Toast.makeText(context, "Running ${wf.name}", Toast.LENGTH_SHORT).show()
+                    }
+                })
+                actions.addView(RosieComponents.textAction(context, "Dry run", RosieTokens.INK_SECONDARY) {
+                    if (hub.runWorkflow(wf.id, dryRun = true)) {
+                        Toast.makeText(context, "Dry run started", Toast.LENGTH_SHORT).show()
+                    }
+                })
+                actions.addView(RosieComponents.textAction(context, "Stop", RosieTokens.AMBER) {
+                    hub.stopWorkflow(wf.id)
+                })
+                actions.addView(RosieComponents.textAction(context, "Delete", RosieTokens.CORAL) {
+                    expandedWorkflowId = null
+                    hub.deleteWorkflow(wf.id)
+                })
+                workflowsList.addView(actions)
+            }
         }
     }
 
-    private fun openWorkflowActions(wf: WorkflowStore.WorkflowItem) {
+    private fun openNewWorkflowSheet() {
         val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        RosieComponents.showBottomSheet(context, wf.name, wf.schedule) { body, dismiss ->
-            body.addView(TextView(context).apply {
-                text = wf.steps
-                textSize = RosieTokens.Type.BODY_SP
-                setTextColor(RosieTokens.INK_SECONDARY)
-                setLineSpacing(0f, 1.32f)
-                setPadding(0, 0, 0, RosieTokens.dp(context, 14f))
-            })
-            body.addView(RosieComponents.hairline(context))
-            body.addView(RosieRow(context, "Run on desktop", "Execute live via Rosie server").apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                titleView.setTextColor(accent)
-                setOnClickListener {
-                    if (hub.sendAgentCommand("run", hub.workflowStore.buildGoal(wf, dryRun = false))) {
-                        hub.workflowStore.markStatus(wf.id, "Running")
-                        renderWorkflows()
-                        Toast.makeText(context, "Started ${wf.name}", Toast.LENGTH_SHORT).show()
-                    }
-                    dismiss()
-                }
-            })
-            body.addView(RosieComponents.hairline(context))
-            body.addView(RosieRow(context, "Dry run", "Preview steps without clicking").apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                setOnClickListener {
-                    if (hub.sendAgentCommand("run", hub.workflowStore.buildGoal(wf, dryRun = true))) {
-                        hub.workflowStore.markStatus(wf.id, "Dry run")
-                        renderWorkflows()
-                    }
-                    dismiss()
-                }
-            })
-            body.addView(RosieComponents.hairline(context))
-            body.addView(RosieRow(context, "Edit workflow").apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                setOnClickListener {
-                    dismiss()
-                    openWorkflowEditor(wf)
-                }
-            })
-            body.addView(RosieComponents.hairline(context))
-            body.addView(RosieRow(context, "Delete").apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                titleView.setTextColor(RosieTokens.CORAL)
-                setOnClickListener {
-                    hub.workflowStore.delete(wf.id)
-                    renderWorkflows()
-                    dismiss()
-                }
-            })
-        }
-    }
-
-    private fun openWorkflowEditor(existing: WorkflowStore.WorkflowItem?) {
-        val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        RosieComponents.showBottomSheet(
-            context,
-            title = if (existing == null) "New workflow" else "Edit workflow",
-        ) { body, dismiss ->
-            val nameWrap = RosieComponents.underlineInput(context, "Name", existing?.name ?: "", accent)
-            val stepsWrap = RosieComponents.underlineInput(context, "Steps to run", existing?.steps ?: "", accent, singleLine = false)
-            val schedWrap = RosieComponents.underlineInput(context, "Schedule (e.g. Manual or 08:00 Daily)", existing?.schedule ?: "Manual", accent)
+        RosieComponents.showBottomSheet(context, "New desktop workflow", "Saved directly to desktop Rosie") { body, dismiss ->
+            val nameWrap = RosieComponents.underlineInput(context, "Workflow name", "", accent)
+            val descWrap = RosieComponents.underlineInput(context, "Description or goal", "", accent, singleLine = false)
+            val schedWrap = RosieComponents.underlineInput(context, "Schedule (optional, e.g. daily 09:00)", "", accent)
             body.addView(nameWrap)
-            body.addView(stepsWrap)
+            body.addView(descWrap)
             body.addView(schedWrap)
+
             val btns = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END
@@ -536,19 +537,10 @@ class AgentStudioView(
             btns.addView(RosieComponents.textAction(context, "Cancel", RosieTokens.INK_SECONDARY) { dismiss() })
             btns.addView(RosieComponents.accentButton(context, "Save", accent, solid = true) {
                 val nm = RosieComponents.extractInput(nameWrap).text.toString().trim()
-                val st = RosieComponents.extractInput(stepsWrap).text.toString().trim()
-                val sc = RosieComponents.extractInput(schedWrap).text.toString().trim().ifEmpty { "Manual" }
-                if (nm.isNotEmpty() && st.isNotEmpty()) {
-                    hub.workflowStore.upsert(
-                        WorkflowStore.WorkflowItem(
-                            id = existing?.id ?: "",
-                            name = nm,
-                            trigger = existing?.trigger ?: nm,
-                            steps = st,
-                            schedule = sc,
-                        ),
-                    )
-                    renderWorkflows()
+                val desc = RosieComponents.extractInput(descWrap).text.toString().trim()
+                val sched = RosieComponents.extractInput(schedWrap).text.toString().trim()
+                if (nm.isNotEmpty()) {
+                    hub.saveWorkflow(nm, desc, sched)
                     dismiss()
                 }
             })

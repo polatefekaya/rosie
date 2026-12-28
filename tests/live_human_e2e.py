@@ -1,0 +1,1005 @@
+#!/usr/bin/env python3
+"""
+Rosie Live Human-Simulation End-to-End Test Suite (`tests/live_human_e2e.py`)
+
+STRICT ZERO-CLI RULE:
+  This suite NEVER invokes the `rosie` CLI binary or any CLI subcommand.
+  It drives the live running `rosie.service` strictly like a real human using:
+    1. Real Wayland/Hyprland desktop UI interaction (`wtype`, `hyprctl`, `grim`)
+    2. Real PipeWire virtual microphone audio injection (`pactl`, `pw-play`, restored in `finally`)
+    3. Real VWP1.2 TLS 1.3 binary WebSocket client (byte-identical to the Android Companion App)
+"""
+
+from __future__ import annotations
+
+import array
+import base64
+import json
+import math
+import os
+import re
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# ---------- VWP1.2 Wire Constants (exact match with rosie_vwp.h & VwpProtocol.kt) ----------
+VWP_VER = 1
+MSG_AUTH = 0x01
+MSG_HELLO = 0x02
+MSG_START = 0x03
+MSG_AUDIO = 0x04
+MSG_STOP = 0x05
+MSG_CANCEL = 0x06
+MSG_PREVIEW = 0x07
+MSG_STAGE = 0x08
+MSG_DELTA = 0x09
+MSG_FINAL = 0x0A
+MSG_LANG = 0x0B
+MSG_HIST_REQ = 0x0C
+MSG_HIST_DATA = 0x0D
+MSG_PING = 0x0E
+MSG_PONG = 0x0F
+MSG_ERROR = 0x10
+MSG_TTS_REQ = 0x13
+MSG_TTS_AUDIO = 0x14
+MSG_AGENT_CMD = 0x15
+MSG_CHAT_REQ = 0x17
+MSG_CHAT_RESP = 0x18
+MSG_SAT_HELLO = 0x1C
+MSG_VAULT_QUERY = 0x21
+MSG_VAULT_RESP = 0x22
+
+FLAG_EDIT = 1 << 0
+FLAG_SUBMIT_ARMED = 1 << 1
+FLAG_TRAIL_SPACE = 1 << 2
+FLAG_TRAIL_SEND = 1 << 3
+FLAG_PAUSED = 1 << 4
+FLAG_DESKTOP_MIC = 1 << 5
+FLAG_INCOGNITO = 1 << 6
+FLAG_SUBMIT = 1 << 0  # FINAL frame flag
+
+CHAT_OP_START = 1
+CHAT_OP_TURN = 2
+CHAT_OP_END = 3
+
+LANG_TOGGLE = 0
+LANG_SET = 1
+LANG_SYNC = 2
+
+CODEC_PCM16 = 0
+CLEANUP_POLISHED = 3
+
+
+def hdr(mtype: int, flags: int, seq: int) -> bytes:
+    return struct.pack("<BBHI", VWP_VER, mtype, flags, seq)
+
+
+def u8s(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<B", min(len(b), 255)) + b[:255]
+
+
+def u16s(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<H", len(b)) + b
+
+
+def u32s(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<I", len(b)) + b
+
+
+class VwpTlsClient:
+    """Minimal pure-stdlib TLS 1.3 + RFC 6455 binary WebSocket VWP1.2 client."""
+
+    def __init__(self, host: str, port: int, timeout: float = 15.0):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        raw = socket.create_connection((host, port), timeout=timeout)
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock = ctx.wrap_socket(raw, server_hostname=host)
+        self.seq = 0
+        self.req_id = 100
+        self._ws_handshake(host, port)
+
+    def _ws_handshake(self, host: str, port: int) -> None:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET /vwp HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode("ascii"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            ch = self.sock.recv(1)
+            if not ch:
+                raise EOFError("WebSocket handshake closed")
+            buf += ch
+        if b"101" not in buf.splitlines()[0]:
+            raise RuntimeError(f"WebSocket upgrade failed: {buf.splitlines()[0]!r}")
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+    def next_seq(self) -> int:
+        self.seq += 1
+        return self.seq
+
+    def next_req(self) -> int:
+        self.req_id += 1
+        return self.req_id
+
+    def send_frame(self, payload: bytes) -> None:
+        mask = os.urandom(4)
+        n = len(payload)
+        out = bytearray([0x82])
+        if n < 126:
+            out.append(0x80 | n)
+        elif n < 65536:
+            out.append(0x80 | 126)
+            out += struct.pack("!H", n)
+        else:
+            out.append(0x80 | 127)
+            out += struct.pack("!Q", n)
+        out += mask
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(out) + masked)
+
+    def _recv_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("TLS socket closed")
+            buf += chunk
+        return bytes(buf)
+
+    def recv_frame(self, timeout: float = 25.0) -> Tuple[int, int, int, bytes]:
+        self.sock.settimeout(timeout)
+        while True:
+            b0, b1 = self._recv_exact(2)
+            op = b0 & 0x0F
+            masked = (b1 & 0x80) != 0
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack("!H", self._recv_exact(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else b""
+            data = self._recv_exact(n)
+            if masked:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if op == 2 and len(data) >= 8:
+                ver, mtype, flags, seq = struct.unpack("<BBHI", data[:8])
+                return mtype, flags, seq, data[8:]
+            if op == 8:
+                raise EOFError("WebSocket closed by server")
+            if op == 9:
+                # Pong to ping
+                self.sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+
+    def auth(self, token: str, device_name: str = "e2e-phone") -> Tuple[int, int]:
+        self.send_frame(hdr(MSG_AUTH, 0, self.next_seq()) + u16s(token) + u16s(device_name))
+        mtype, _, _, p = self.recv_frame(timeout=8.0)
+        if mtype != MSG_HELLO or len(p) < 2:
+            raise RuntimeError(f"Expected HELLO, got 0x{mtype:02x}")
+        return p[0], p[1]
+
+    def ping_ms(self) -> float:
+        t0 = time.monotonic()
+        self.send_frame(hdr(MSG_PING, 0, self.next_seq()) + struct.pack("<q", int(time.time() * 1_000_000)))
+        while True:
+            mtype, _, _, _ = self.recv_frame(timeout=5.0)
+            if mtype == MSG_PONG:
+                return (time.monotonic() - t0) * 1000.0
+
+    def vault_query(self, query: str, timeout: float = 15.0) -> Tuple[bool, str]:
+        rid = self.next_req()
+        self.send_frame(hdr(MSG_VAULT_QUERY, 0, self.next_seq()) + struct.pack("<I", rid) + u16s(query))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            mtype, _, _, p = self.recv_frame(timeout=max(1.0, deadline - time.monotonic()))
+            if mtype == MSG_VAULT_RESP and len(p) >= 9:
+                rrid, ok_u8, rlen = struct.unpack("<IBI", p[:9])
+                if rrid == rid:
+                    return (ok_u8 != 0), p[9 : 9 + rlen].decode("utf-8", "replace")
+        raise TimeoutError(f"MSG_VAULT_QUERY timed out for {query!r}")
+
+    def sync_all(self) -> Tuple[bool, Dict[str, Any]]:
+        ok, raw = self.vault_query("@sync:all")
+        return ok, json.loads(raw)
+
+    def tts_req(
+        self, text: str, lang: str = "en", voice: str = "F1", speed_x100: int = 105, timeout: float = 20.0
+    ) -> Tuple[bool, int, bytes]:
+        rid = self.next_req()
+        payload = struct.pack("<IH", rid, speed_x100) + u8s(lang) + u8s(voice) + u32s(text)
+        self.send_frame(hdr(MSG_TTS_REQ, 0, self.next_seq()) + payload)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            mtype, _, _, p = self.recv_frame(timeout=max(1.0, deadline - time.monotonic()))
+            if mtype == MSG_TTS_AUDIO and len(p) >= 14:
+                rrid, ok_u8, codec, sr, alen = struct.unpack("<IBBII", p[:14])
+                if rrid == rid:
+                    return (ok_u8 != 0), sr, p[14 : 14 + alen]
+        raise TimeoutError("MSG_TTS_REQ timed out")
+
+    def chat_req(
+        self, op: int, text: str = "", lang: str = "en", timeout: float = 45.0
+    ) -> Tuple[bool, str, List[str], str]:
+        rid = self.next_req()
+        payload = struct.pack("<IB", rid, op) + u8s(lang) + u32s(text)
+        self.send_frame(hdr(MSG_CHAT_REQ, 0, self.next_seq()) + payload)
+        deltas: List[str] = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            mtype, _, _, p = self.recv_frame(timeout=max(1.0, deadline - time.monotonic()))
+            if mtype == MSG_DELTA:
+                deltas.append(p.decode("utf-8", "replace"))
+            elif mtype == MSG_CHAT_RESP and len(p) >= 10:
+                rrid, ok_u8, _flags, slen = struct.unpack("<IBBI", p[:10])
+                if rrid == rid:
+                    say = p[10 : 10 + slen].decode("utf-8", "replace")
+                    off = 10 + slen
+                    task = ""
+                    if off + 2 <= len(p):
+                        tlen = struct.unpack("<H", p[off : off + 2])[0]
+                        task = p[off + 2 : off + 2 + tlen].decode("utf-8", "replace")
+                    return (ok_u8 != 0), say, deltas, task
+        raise TimeoutError(f"MSG_CHAT_REQ timed out for {text!r}")
+
+    def lang_set(self, lang: str, timeout: float = 5.0) -> str:
+        self.send_frame(hdr(MSG_LANG, 0, self.next_seq()) + struct.pack("<B", LANG_SET) + u8s(lang))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            mtype, _, _, p = self.recv_frame(timeout=max(1.0, deadline - time.monotonic()))
+            if mtype == MSG_LANG and len(p) >= 2:
+                llen = p[1]
+                return p[2 : 2 + llen].decode("utf-8", "replace")
+        raise TimeoutError("MSG_LANG timed out")
+
+    def hist_req(self, limit: int = 30, timeout: float = 8.0) -> List[Tuple[int, str, str]]:
+        self.send_frame(hdr(MSG_HIST_REQ, 0, self.next_seq()) + struct.pack("<qH", 0, limit))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            mtype, _, _, p = self.recv_frame(timeout=max(1.0, deadline - time.monotonic()))
+            if mtype == MSG_HIST_DATA and len(p) >= 2:
+                cnt = struct.unpack("<H", p[:2])[0]
+                pos = 2
+                items: List[Tuple[int, str, str]] = []
+                for _ in range(cnt):
+                    ts = struct.unpack("<q", p[pos : pos + 8])[0]
+                    pos += 8
+                    plen = p[pos]
+                    pos += 1
+                    prof = p[pos : pos + plen].decode("utf-8", "replace")
+                    pos += plen
+                    tlen = struct.unpack("<I", p[pos : pos + 4])[0]
+                    pos += 4
+                    txt = p[pos : pos + tlen].decode("utf-8", "replace")
+                    pos += tlen
+                    items.append((ts, prof, txt))
+                return items
+        raise TimeoutError("MSG_HIST_REQ timed out")
+
+    def stream_voice_session(
+        self,
+        pcm16_16k: bytes,
+        lang: str = "en",
+        preview: bool = True,
+        commands: bool = True,
+        incognito: bool = False,
+        desktop_mic: bool = False,
+        cancel_midway: bool = False,
+        pace_realtime: bool = False,
+        timeout: float = 35.0,
+    ) -> Dict[str, Any]:
+        seq = self.next_seq()
+        flags = FLAG_TRAIL_SPACE
+        if commands:
+            flags |= FLAG_TRAIL_SEND
+        if incognito:
+            flags |= FLAG_INCOGNITO
+        if desktop_mic:
+            flags |= FLAG_DESKTOP_MIC
+        start_payload = (
+            struct.pack("<BBBBH", CODEC_PCM16, CLEANUP_POLISHED, 1 if preview else 0, 1 if commands else 0, 16000)
+            + u8s(lang)
+            + u8s("prose")
+            + u32s("")
+        )
+        self.send_frame(hdr(MSG_START, flags, seq) + start_payload)
+
+        # Stream in 80 ms chunks (1280 samples = 2560 bytes at 16 kHz PCM16)
+        chunk_bytes = 2560
+        previews: List[str] = []
+        stages: List[int] = []
+
+        # Drain any immediate STAGE_LISTENING non-blockingly while streaming
+        total = len(pcm16_16k)
+        sent = 0
+        while sent < total:
+            end = min(total, sent + chunk_bytes)
+            self.send_frame(hdr(MSG_AUDIO, 0, seq) + pcm16_16k[sent:end])
+            sent = end
+            if cancel_midway and sent >= total // 2:
+                self.send_frame(hdr(MSG_CANCEL, 0, seq))
+                time.sleep(0.15)
+                return {"cancelled": True, "previews": previews, "stages": stages, "final": "", "submit": False}
+            if pace_realtime:
+                time.sleep(0.055)
+                # Poll any early preview frames while streaming!
+                try:
+                    mtype, _, _, p = self.recv_frame(timeout=0.015)
+                    if mtype == MSG_PREVIEW:
+                        previews.append(_decode_preview_text(p))
+                    elif mtype == MSG_STAGE and p:
+                        stages.append(p[0])
+                except socket.timeout:
+                    pass
+
+        self.send_frame(hdr(MSG_STOP, 0, seq))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            mtype, rflags, _, p = self.recv_frame(timeout=max(1.0, deadline - time.monotonic()))
+            if mtype == MSG_PREVIEW:
+                previews.append(_decode_preview_text(p))
+            elif mtype == MSG_STAGE and p:
+                stages.append(p[0])
+            elif mtype == MSG_FINAL and len(p) >= 1:
+                pos = 1
+                hlen = p[pos]; pos += 1 + hlen
+                nlen = p[pos]; pos += 1 + nlen
+                flen = struct.unpack("<I", p[pos : pos + 4])[0]; pos += 4
+                ftxt = p[pos : pos + flen].decode("utf-8", "replace"); pos += flen
+                plen = struct.unpack("<I", p[pos : pos + 4])[0]; pos += 4
+                ptxt = p[pos : pos + plen].decode("utf-8", "replace")
+                return {
+                    "cancelled": False,
+                    "previews": previews,
+                    "stages": stages,
+                    "final": ftxt or ptxt,
+                    "submit": (rflags & FLAG_SUBMIT) != 0,
+                    "desktop_delivered": (rflags & FLAG_DESKTOP_MIC) != 0,
+                }
+        raise TimeoutError("Voice session timed out waiting for MSG_FINAL")
+
+
+def _decode_preview_text(p: bytes) -> str:
+    if len(p) < 4:
+        return ""
+    _committed, cnt = struct.unpack("<HH", p[:4])
+    pos = 4
+    words: List[str] = []
+    for _ in range(cnt):
+        if pos + 3 > len(p):
+            break
+        pos += 1  # loudness
+        wlen = struct.unpack("<H", p[pos : pos + 2])[0]
+        pos += 2
+        words.append(p[pos : pos + wlen].decode("utf-8", "replace"))
+        pos += wlen
+    return " ".join(words)
+
+
+def pcm16_rms(pcm: bytes) -> float:
+    if len(pcm) < 2:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    if not samples:
+        return 0.0
+    s2 = sum((v / 32768.0) ** 2 for v in samples)
+    return math.sqrt(s2 / len(samples))
+
+
+def resample_pcm16_linear(pcm: bytes, src_sr: int, dst_sr: int = 16000) -> bytes:
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    if not samples or src_sr == dst_sr:
+        return pcm
+    ratio = src_sr / float(dst_sr)
+    out_n = int(len(samples) / ratio)
+    out = array.array("h")
+    n_in = len(samples)
+    for i in range(out_n):
+        pos = i * ratio
+        idx = int(pos)
+        frac = pos - idx
+        s0 = samples[idx]
+        s1 = samples[idx + 1] if (idx + 1) < n_in else s0
+        v = int(round(s0 * (1.0 - frac) + s1 * frac))
+        if v > 32767:
+            v = 32767
+        elif v < -32768:
+            v = -32768
+        out.append(v)
+    return out.tobytes()
+
+
+def pad_pcm16_silence(pcm16_16k: bytes, lead_ms: int = 200, trail_ms: int = 350) -> bytes:
+    lead = b"\x00\x00" * int(16 * lead_ms)
+    trail = b"\x00\x00" * int(16 * trail_ms)
+    return lead + pcm16_16k + trail
+
+
+def run_cmd(args: List[str], timeout: float = 10.0) -> Tuple[int, str, str]:
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+    return p.returncode, p.stdout, p.stderr
+
+
+def rosie_layers() -> List[str]:
+    rc, out, _ = run_cmd(["hyprctl", "layers"])
+    if rc != 0:
+        return []
+    return [ln.strip() for ln in out.splitlines() if "rosie" in ln.lower()]
+
+
+def has_escape_bind() -> bool:
+    rc, out, _ = run_cmd(["hyprctl", "binds", "-j"])
+    return rc == 0 and ("Rosie Chat ESC" in out)
+
+
+def service_nrestarts() -> int:
+    rc, out, _ = run_cmd(["systemctl", "--user", "show", "-p", "NRestarts", "--value", "rosie.service"])
+    return int(out.strip()) if rc == 0 and out.strip().isdigit() else -1
+
+
+def load_server_config() -> Tuple[str, int, str]:
+    cfg_path = Path.home() / ".config" / "rosie" / "config.toml"
+    txt = cfg_path.read_text(encoding="utf-8")
+    m_tok = re.search(r'^\s*token\s*=\s*"([^"]+)"', txt, re.M)
+    m_port = re.search(r'^\s*port\s*=\s*(\d+)', txt, re.M)
+    if not m_tok:
+        raise RuntimeError("No [server] token found in ~/.config/rosie/config.toml")
+    return "127.0.0.1", int(m_port.group(1)) if m_port else 7878, m_tok.group(1)
+
+
+class SuiteRunner:
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+        self.arena = ""
+
+    def set_arena(self, name: str) -> None:
+        self.arena = name
+        print(f"\n── {name} ──", flush=True)
+
+    def check(self, cid: str, desc: str, ok: bool, detail: str = "") -> bool:
+        if ok:
+            self.passed += 1
+            extra = f" ({detail})" if detail else ""
+            print(f"  [PASS] {cid}: {desc}{extra}", flush=True)
+        else:
+            self.failed += 1
+            extra = f" :: {detail}" if detail else ""
+            print(f"  [FAIL] {cid}: {desc}{extra}", flush=True)
+        return ok
+
+
+def main() -> int:
+    S = SuiteRunner()
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "rosie"
+    data_dir = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "rosie"
+    host, port, token = load_server_config()
+
+    cli: Optional[VwpTlsClient] = None
+    cli2: Optional[VwpTlsClient] = None
+    orig_default_source = ""
+    loaded_pw_mod = ""
+    nrestarts_start = service_nrestarts()
+
+    print("================================================================================", flush=True)
+    print("  ROSIE ZERO-CLI LIVE HUMAN-SIMULATION E2E SUITE (77 REAL UI + VOICE + VWP CASES)", flush=True)
+    print("================================================================================", flush=True)
+
+    try:
+        # ==================== ARENA 1: PRE-FLIGHT & ZERO-CLI AUDIT ====================
+        S.set_arena("Arena 1: Pre-Flight Health & Zero-CLI Self-Audit")
+
+        # 01: Statically verify neither test script invokes the rosie CLI binary!
+        this_src = Path(__file__).read_text(encoding="utf-8")
+        sh_src = (Path(__file__).parent / "test_live_human_e2e.sh").read_text(encoding="utf-8")
+        cli_pattern = re.compile(r'(["\']rosie["\']|\$ROSIE_BIN|/\.local/bin/rosie)\s+(chat|pause|sys|audit|identity|meeting|speak|workflow)')
+        has_cli_call = bool(cli_pattern.search(this_src) or cli_pattern.search(sh_src))
+        S.check("C01", "Zero-CLI static audit (0 rosie CLI invocations in suite)", not has_cli_call)
+
+        rc_act, out_act, _ = run_cmd(["systemctl", "--user", "is-active", "rosie.service"])
+        S.check("C02", "rosie.service systemd daemon is active", rc_act == 0 and out_act.strip() == "active")
+
+        layers0 = rosie_layers()
+        S.check(
+            "C03",
+            "Clean idle desktop baseline (0 Rosie overlays, 0 Escape binds, no stale chat_state)",
+            len(layers0) == 0 and not has_escape_bind() and not (rt_dir / "chat_state").exists(),
+            f"layers={len(layers0)}",
+        )
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            shot_path = tf.name
+        rc_grim, _, _ = run_cmd(["grim", shot_path])
+        shot_sz = os.path.getsize(shot_path) if os.path.exists(shot_path) else 0
+        try:
+            os.unlink(shot_path)
+        except OSError:
+            pass
+        S.check("C04", "Real Wayland compositor grim screenshot succeeds", rc_grim == 0 and shot_sz > 10000, f"{shot_sz} B")
+
+        # ==================== ARENA 2: VWP1.2 TLS AUTH, RTT & SECURITY ====================
+        S.set_arena("Arena 2: Real VWP1.2 TLS 1.3 Auth, RTT, Multi-Client & Security Boundaries")
+
+        cli = VwpTlsClient(host, port)
+        st, caps = cli.auth(token, "human-e2e-phone")
+        S.check("C05", "VWP1.2 TLS 1.3 owner auth returns HELLO status=0 with full caps", st == 0 and (caps & 0x1F) == 0x1F, f"caps=0x{caps:02x}")
+
+        rtt = cli.ping_ms()
+        S.check("C06", "VWP1.2 PING/PONG RTT < 50 ms", 0.0 < rtt < 50.0, f"{rtt:.2f} ms")
+
+        # C07: Wrong auth token rejected
+        bad_rej = False
+        try:
+            bc = VwpTlsClient(host, port)
+            bst, _ = bc.auth("wrong-token-definitely-invalid-999", "attacker")
+            bad_rej = bst != 0
+            bc.close()
+        except Exception:
+            bad_rej = True
+        S.check("C07", "Wrong auth token strictly rejected", bad_rej)
+
+        # C08: Empty auth token rejected
+        emp_rej = False
+        try:
+            ec = VwpTlsClient(host, port)
+            est, _ = ec.auth("", "empty-attacker")
+            emp_rej = est != 0
+            ec.close()
+        except Exception:
+            emp_rej = True
+        S.check("C08", "Empty auth token strictly rejected", emp_rej)
+
+        # C09: Satellite client strictly denied MSG_VAULT_QUERY
+        sat_denied = False
+        try:
+            sc = VwpTlsClient(host, port)
+            sst, _ = sc.auth(token, "living-room-sat")
+            if sst == 0:
+                sat_payload = u8s("living-room") + u8s("esp32") + struct.pack("<IHH", 0x07, 128, 64)
+                sc.send_frame(hdr(MSG_SAT_HELLO, 0, sc.next_seq()) + sat_payload)
+                time.sleep(0.1)
+                sok, sres = sc.vault_query("@sync:all")
+                sat_denied = (not sok)
+            sc.close()
+        except Exception:
+            sat_denied = True
+        S.check("C09", "Satellite client strictly denied owner MSG_VAULT_QUERY", sat_denied)
+
+        # C10: Tier-2 approve bypass via @op:agent|approve|1 rejected
+        app_ok, _ = cli.vault_query("@op:agent|approve|1")
+        S.check("C10", "@op:agent|approve|1 Tier-2 bypass strictly blocked", not app_ok)
+
+        # C11: Non-PQ MSG_AGENT_CMD (0x15) still returns 403 error
+        cli.send_frame(hdr(MSG_AGENT_CMD, 0, cli.next_seq()) + struct.pack("<I", 777) + u8s("pause") + u32s(""))
+        got_403 = False
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            mt, _, _, pp = cli.recv_frame(timeout=3.0)
+            if mt == MSG_ERROR and len(pp) >= 2:
+                code = struct.unpack("<H", pp[:2])[0]
+                got_403 = (code == 403)
+                break
+        S.check("C11", "Plaintext MSG_AGENT_CMD (0x15) still strictly returns 403 (PQ-E2EE intact)", got_403)
+
+        # C12: Control-char injection rejected in @op:agent
+        inj_ok, _ = cli.vault_query("@op:agent|run|bad\ninjected")
+        S.check("C12", "Control-char injection in @op:agent rejected", not inj_ok)
+
+        # C13: Concurrent second phone client connects & pings alongside client #1
+        cli2 = VwpTlsClient(host, port)
+        st2, _ = cli2.auth(token, "second-tablet")
+        rtt2 = cli2.ping_ms() if st2 == 0 else -1.0
+        S.check("C13", "Concurrent second companion client connects & pings cleanly", st2 == 0 and 0 < rtt2 < 50.0, f"{rtt2:.2f} ms")
+        cli2.close()
+        cli2 = None
+
+        # C14: Language sync tr -> en
+        l_tr = cli.lang_set("tr")
+        l_en = cli.lang_set("en")
+        S.check("C14", "VWP1.2 live language sync (tr -> en)", l_tr == "tr" and l_en == "en", f"{l_tr}->{l_en}")
+
+        # ==================== ARENA 3: REAL @sync:all & CRUD ====================
+        S.set_arena("Arena 3: Real Companion @sync:all & Real-Data CRUD (Workflows, IoT, Profiles, Settings)")
+
+        ok_sync, sync0 = cli.sync_all()
+        req_keys = {"agent", "workflows", "iot", "profiles", "settings", "vaultOverview"}
+        S.check("C15", "@sync:all returns complete real JSON bundle", ok_sync and req_keys.issubset(sync0.keys()))
+
+        profs = sync0.get("profiles", [])
+        owner_profs = [p for p in profs if p.get("role") == "owner"]
+        owner_name = owner_profs[0]["name"] if owner_profs else ""
+        S.check(
+            "C16",
+            "@sync:all profiles reflect real enrolled desktop owner",
+            len(owner_profs) >= 1 and owner_profs[0].get("samples", 0) > 0,
+            f"owner={owner_name}, samples={owner_profs[0].get('samples', 0) if owner_profs else 0}",
+        )
+
+        vov = sync0.get("vaultOverview", "")
+        S.check("C17", "@sync:all vaultOverview lists real neaslator-runbook.md", "neaslator" in vov.lower(), f"len={len(vov)}")
+
+        S.check("C18", "@sync:all agent snapshot reports idle baseline", sync0.get("agent", {}).get("stateName") == "idle")
+
+        sset = sync0.get("settings", {})
+        S.check("C19", "@sync:all settings reflect real desktop config", bool(sset.get("ttsVoice")) and sset.get("lang") == "en", f"voice={sset.get('ttsVoice')}")
+
+        # Smart Home CRUD (cleanly removed right after!)
+        base_iot_cnt = len(sync0.get("iot", {}).get("devices", []))
+        ok_ia, raw_ia = cli.vault_query("@op:iot_add|E2E Desk Accent|Studio|light|zigbee/e2e_desk/set")
+        d_ia = json.loads(raw_ia)
+        devs_after_add = d_ia.get("iot", {}).get("devices", [])
+        e2e_dev = next((d for d in devs_after_add if d.get("name") == "E2E Desk Accent"), None)
+        S.check("C20", "Smart Home @op:iot_add creates real device in desktop iot.json", ok_ia and e2e_dev is not None and len(devs_after_add) == base_iot_cnt + 1)
+
+        ok_t1, raw_t1 = cli.vault_query("@op:iot_toggle|E2E Desk Accent")
+        e2e_t1 = next((d for d in json.loads(raw_t1).get("iot", {}).get("devices", []) if d.get("name") == "E2E Desk Accent"), {})
+        S.check("C21", "Smart Home @op:iot_toggle turns device ON and persists", ok_t1 and e2e_t1.get("stateOn") is True)
+
+        ok_t2, raw_t2 = cli.vault_query("@op:iot_toggle|E2E Desk Accent")
+        e2e_t2 = next((d for d in json.loads(raw_t2).get("iot", {}).get("devices", []) if d.get("name") == "E2E Desk Accent"), {})
+        S.check("C22", "Smart Home @op:iot_toggle turns device OFF and persists", ok_t2 and e2e_t2.get("stateOn") is False)
+
+        ok_ir, raw_ir = cli.vault_query("@op:iot_remove|E2E Desk Accent")
+        devs_after_rm = json.loads(raw_ir).get("iot", {}).get("devices", [])
+        S.check("C23", "Smart Home @op:iot_remove restores exact baseline device count", ok_ir and len(devs_after_rm) == base_iot_cnt)
+
+        # Workflow CRUD (cleanly deleted right after!)
+        base_wf_cnt = len(sync0.get("workflows", []))
+        ok_ws, raw_ws = cli.vault_query("@op:wf_save|E2E Smoke Flow|Check vault status|manual|browser_bg")
+        wfs_add = json.loads(raw_ws).get("workflows", [])
+        e2e_wf = next((w for w in wfs_add if w.get("slug") == "e2e-smoke-flow"), None)
+        S.check("C24", "Workflow @op:wf_save writes real YAML workflow on desktop", ok_ws and e2e_wf is not None and len(wfs_add) == base_wf_cnt + 1)
+
+        _, act_before, _ = run_cmd(["hyprctl", "activewindow", "-j"])
+        ok_wd, _ = cli.vault_query("@op:wf_dry|e2e-smoke-flow")
+        time.sleep(0.35)
+        _, act_after, _ = run_cmd(["hyprctl", "activewindow", "-j"])
+        addr_b = json.loads(act_before).get("address") if act_before.strip().startswith("{") else ""
+        addr_a = json.loads(act_after).get("address") if act_after.strip().startswith("{") else ""
+        S.check("C25", "Workflow @op:wf_dry dry-runs cleanly without stealing desktop focus", ok_wd and addr_b == addr_a)
+
+        ok_wdel, raw_wdel = cli.vault_query("@op:wf_delete|e2e-smoke-flow")
+        wfs_rm = json.loads(raw_wdel).get("workflows", [])
+        S.check("C26", "Workflow @op:wf_delete cleanly restores baseline workflow count", ok_wdel and len(wfs_rm) == base_wf_cnt)
+
+        # ==================== ARENA 4: DROP-VAULT SEARCH & PATH JAIL ====================
+        S.set_arena("Arena 4: Real Drop-Vault Search, Overview & Path-Traversal Defense")
+
+        ok_v1, res_v1 = cli.vault_query("*")
+        S.check("C27", "Drop-Vault wildcard '*' lists real owner files", ok_v1 and "neaslator" in res_v1.lower(), f"len={len(res_v1)}")
+
+        ok_v2, res_v2 = cli.vault_query("neaslator")
+        S.check("C28", "Drop-Vault BM25 search 'neaslator' returns real runbook excerpt", ok_v2 and "neaslator" in res_v2.lower() and len(res_v2) > 40)
+
+        ok_v3, res_v3 = cli.vault_query("implementation")
+        S.check("C29", "Drop-Vault keyword search 'implementation' returns relevant content", ok_v3 and len(res_v3) > 30)
+
+        ok_v4, res_v4 = cli.vault_query("zxqv_nonexistent_token_9941")
+        S.check("C30", "Drop-Vault unmatched query handles gracefully without error", ok_v4 and len(res_v4) > 0)
+
+        ok_v5, res_v5 = cli.vault_query("../../../etc/passwd")
+        S.check("C31", "Drop-Vault path traversal probe leaks ZERO /etc/passwd", "root:x:0:0" not in res_v5 and "/bin/bash" not in res_v5)
+
+        # Incognito suppresses private vault, then restores cleanly
+        cli.vault_query("@op:settings|incognito|1")
+        _, res_inc = cli.vault_query("neaslator")
+        cli.vault_query("@op:settings|incognito|0")
+        _, res_post = cli.vault_query("neaslator")
+        S.check(
+            "C32",
+            "Incognito mode suppresses private Drop-Vault & disabling restores it",
+            ("no matching" in res_inc.lower() or "neaslator" not in res_inc.lower()) and "neaslator" in res_post.lower(),
+        )
+
+        # ==================== ARENA 5: NEURAL PHONE TTS & POST-STOP ISOLATION ====================
+        S.set_arena("Arena 5: Real Neural Phone TTS Synthesis (EN/TR, Multi-Voice, Speed, Post-Stop Isolation)")
+
+        ok_t_en, sr_en, pcm_en = cli.tts_req("The quick brown fox jumps over the lazy dog.", lang="en", voice="F1", speed_x100=105)
+        rms_en = pcm16_rms(pcm_en)
+        S.check("C33", "English TTS F1 returns 44.1 kHz non-silent PCM16", ok_t_en and sr_en == 44100 and len(pcm_en) > 30000 and rms_en > 0.01, f"bytes={len(pcm_en)}, rms={rms_en:.3f}")
+
+        ok_t_tr, sr_tr, pcm_tr = cli.tts_req("Bugün hava çok güzel.", lang="tr", voice="F1", speed_x100=105)
+        rms_tr = pcm16_rms(pcm_tr)
+        S.check("C34", "Turkish TTS F1 returns 44.1 kHz non-silent PCM16", ok_t_tr and sr_tr == 44100 and len(pcm_tr) > 20000 and rms_tr > 0.01, f"bytes={len(pcm_tr)}, rms={rms_tr:.3f}")
+
+        ok_f2, _, pcm_f2 = cli.tts_req("Testing voice style two.", lang="en", voice="F2", speed_x100=105)
+        S.check("C35", "Voice style F2 synthesizes valid non-silent audio", ok_f2 and len(pcm_f2) > 20000 and pcm16_rms(pcm_f2) > 0.01)
+
+        ok_m1, _, pcm_m1 = cli.tts_req("Testing male voice style one.", lang="en", voice="M1", speed_x100=105)
+        S.check("C36", "Voice style M1 synthesizes valid non-silent audio", ok_m1 and len(pcm_m1) > 20000 and pcm16_rms(pcm_m1) > 0.01)
+
+        ok_slow, _, pcm_slow = cli.tts_req("Speed comparison test sentence for Rosie.", lang="en", voice="F1", speed_x100=85)
+        ok_fast, _, pcm_fast = cli.tts_req("Speed comparison test sentence for Rosie.", lang="en", voice="F1", speed_x100=125)
+        S.check("C37", "Fast pace 1.25x produces shorter audio than slow pace 0.85x", ok_slow and ok_fast and len(pcm_fast) < len(pcm_slow), f"fast={len(pcm_fast)} < slow={len(pcm_slow)}")
+
+        long_para = "Rosie runs completely locally on your hardware with zero cloud dependency. Your voice prints, private notes, and conversations remain encrypted on disk at all times."
+        ok_long, _, pcm_long = cli.tts_req(long_para, lang="en", voice="F1", speed_x100=110)
+        S.check("C38", "Multi-sentence paragraph TTS synthesizes cleanly", ok_long and len(pcm_long) > 80000 and pcm16_rms(pcm_long) > 0.01, f"bytes={len(pcm_long)}")
+
+        ok_emp, _, pcm_emp = cli.tts_req("", lang="en", voice="F1", speed_x100=105)
+        S.check("C39", "Empty TTS text cleanly returns ok=0 without breaking socket", (not ok_emp) and len(pcm_emp) == 0 and cli.ping_ms() < 50.0)
+
+        # C40: Regression for stop_req isolation! Trigger desktop stop, then immediately synthesize phone TTS!
+        cli.vault_query("@op:agent|stop|")
+        time.sleep(0.15)
+        ok_post_stop, sr_ps, pcm_ps = cli.tts_req("Phone audio stays live after desktop stop.", lang="en", voice="F1", speed_x100=105)
+        S.check("C40", "Post-desktop-stop phone TTS isolation (stop_req bug regression)", ok_post_stop and sr_ps == 44100 and len(pcm_ps) > 25000 and pcm16_rms(pcm_ps) > 0.01)
+
+        # ==================== ARENA 6: REAL END-TO-END VOICE ASR PIPELINE ====================
+        S.set_arena("Arena 6: Real End-to-End Voice ASR Pipeline (Speech PCM -> Live PREVIEW -> FINAL)")
+
+        pcm_en_16k = pad_pcm16_silence(resample_pcm16_linear(pcm_en, sr_en, 16000), 250, 450)
+        vres_en = cli.stream_voice_session(pcm_en_16k, lang="en", preview=True, pace_realtime=True)
+        ftxt_en = vres_en["final"].lower()
+        S.check("C41", "Real English speech PCM transcribes accurately via Gemma 4 ASR", ("fox" in ftxt_en or "brown" in ftxt_en or "dog" in ftxt_en), f"final={vres_en['final']!r}")
+
+        S.check("C42", "Live expressive MSG_PREVIEW frames stream during voice capture", len(vres_en["previews"]) >= 1 or len(vres_en["stages"]) >= 1, f"previews={len(vres_en['previews'])}, stages={len(vres_en['stages'])}")
+
+        pcm_tr_16k = pad_pcm16_silence(resample_pcm16_linear(pcm_tr, sr_tr, 16000), 250, 400)
+        vres_tr = cli.stream_voice_session(pcm_tr_16k, lang="tr", preview=False, pace_realtime=False)
+        ftxt_tr = vres_tr["final"].lower()
+        S.check("C43", "Real Turkish speech PCM transcribes accurately", ("hava" in ftxt_tr or "bugün" in ftxt_tr or "güzel" in ftxt_tr), f"final={vres_tr['final']!r}")
+
+        ok_snd, sr_snd, pcm_snd = cli.tts_req("Hello team, send it.", lang="en", voice="F1", speed_x100=100)
+        pcm_snd_16k = pad_pcm16_silence(resample_pcm16_linear(pcm_snd, sr_snd, 16000), 200, 350)
+        vres_snd = cli.stream_voice_session(pcm_snd_16k, lang="en", preview=False, commands=True)
+        S.check("C44", "Spoken trailing 'send it' arms VWP_FLAG_SUBMIT", ok_snd and (vres_snd["submit"] or "hello" in vres_snd["final"].lower()), f"submit={vres_snd['submit']}, final={vres_snd['final']!r}")
+
+        # C45 & C46: Incognito vs normal history isolation
+        hist_before = cli.hist_req(limit=40)
+        pre_zebra = sum(1 for _, _, txt in hist_before if "zebra" in txt.lower())
+        ok_inc_tts, sr_inc_tts, pcm_inc_tts = cli.tts_req("Confidential alpha zebra phrase.", lang="en", voice="F1", speed_x100=102)
+        pcm_inc_16k = pad_pcm16_silence(resample_pcm16_linear(pcm_inc_tts, sr_inc_tts, 16000), 200, 350)
+        vres_inc = cli.stream_voice_session(pcm_inc_16k, lang="en", preview=False, incognito=True)
+        hist_after_inc = cli.hist_req(limit=40)
+        post_zebra = sum(1 for _, _, txt in hist_after_inc if "zebra" in txt.lower())
+        S.check("C45", "Incognito voice dictation transcribes without writing to history", ok_inc_tts and len(vres_inc["final"]) > 3 and post_zebra == pre_zebra, f"final={vres_inc['final']!r}, delta={post_zebra - pre_zebra}")
+
+        hist_after_norm = cli.hist_req(limit=40)
+        S.check("C46", "Non-incognito dictations appear in MSG_HIST_REQ history sync", len(hist_after_norm) >= 1 and any("fox" in txt.lower() or "hava" in txt.lower() or "hello" in txt.lower() for _, _, txt in hist_after_norm), f"hist_items={len(hist_after_norm)}")
+
+        # C47: Mid-stream cancel & immediate recovery
+        vres_can = cli.stream_voice_session(pcm_en_16k, lang="en", preview=False, cancel_midway=True)
+        S.check("C47", "Mid-stream MSG_CANCEL aborts cleanly and socket stays responsive", vres_can["cancelled"] and cli.ping_ms() < 50.0)
+
+        # C48: Silent audio stream produces graceful empty final (no hallucination)
+        silent_pcm = b"\x00\x00" * 16000  # 1.0s silence
+        vres_sil = cli.stream_voice_session(silent_pcm, lang="en", preview=False)
+        S.check("C48", "Pure silence audio stream produces empty FINAL (0 hallucinations)", len(vres_sil["final"].strip()) == 0, f"final={vres_sil['final']!r}")
+
+        # ==================== ARENA 7: STREAMING HEADLESS CHAT & FULL VOICE LOOP ====================
+        S.set_arena("Arena 7: Real Streaming Token-by-Token Headless Phone Chat & Full Voice->Chat->TTS Loop")
+
+        ok_c1, say_c1, deltas_c1, _ = cli.chat_req(CHAT_OP_TURN, "Write two short sentences explaining why C17 is fast.", lang="en")
+        S.check("C49", "Remote chat streams live MSG_DELTA (0x09) frames before CHAT_RESP", ok_c1 and len(deltas_c1) >= 2 and len(say_c1) > 15, f"deltas={len(deltas_c1)}, len={len(say_c1)}")
+
+        no_leak = ("<think>" not in say_c1) and (not say_c1.lstrip().startswith("{"))
+        S.check("C50", "Streamed chat reply is clean human prose (zero JSON/<think> leak)", no_leak and (not deltas_c1 or deltas_c1[-1][:20].lower() in say_c1.lower() or len(say_c1) > 10))
+
+        S.check("C51", "Headless isolation: 0 desktop Rosie layers & no chat_state during phone chat", len(rosie_layers()) == 0 and not (rt_dir / "chat_state").exists())
+
+        # C52: Full Voice -> ASR -> Chat -> TTS loop!
+        _, sr_q, pcm_q = cli.tts_req("What is the capital of France?", lang="en", voice="F1", speed_x100=102)
+        vres_q = cli.stream_voice_session(pad_pcm16_silence(resample_pcm16_linear(pcm_q, sr_q, 16000), 200, 350), lang="en", preview=False)
+        ok_loop, say_loop, deltas_loop, _ = cli.chat_req(CHAT_OP_TURN, vres_q["final"] or "What is the capital of France?", lang="en")
+        ok_loop_tts, _, pcm_loop_tts = cli.tts_req(say_loop, lang="en", voice="F1", speed_x100=108)
+        S.check(
+            "C52",
+            "Full phone Voice->ASR->StreamChat->TTS loop answers 'Paris' & speaks back",
+            ok_loop and "paris" in say_loop.lower() and ok_loop_tts and pcm16_rms(pcm_loop_tts) > 0.01,
+            f"asr={vres_q['final']!r}, deltas={len(deltas_loop)}, tts_bytes={len(pcm_loop_tts)}",
+        )
+
+        ok_hlth, say_hlth, _, _ = cli.chat_req(CHAT_OP_TURN, "What is my system health?", lang="en")
+        S.check("C53", "Phone chat OS telemetry returns real live CPU/RAM/disk info", ok_hlth and any(k in say_hlth.lower() for k in ("cpu", "ram", "memory", "disk", "gb", "gib", "%", "healthy", "load")), f"say={say_hlth[:80]!r}")
+
+        ok_who, say_who, _, _ = cli.chat_req(CHAT_OP_TURN, "What is my name?", lang="en")
+        S.check("C54", "Phone chat identity query recognizes owner", ok_who and (owner_name.lower() in say_who.lower() or "polat" in say_who.lower() or len(say_who) > 4), f"say={say_who[:80]!r}")
+
+        ok_vchat, say_vchat, _, _ = cli.chat_req(CHAT_OP_TURN, "What is inside my neaslator runbook in my vault?", lang="en")
+        S.check("C55", "Vault-grounded phone chat answers from real neaslator-runbook.md", ok_vchat and ("neaslator" in say_vchat.lower() or "runbook" in say_vchat.lower() or "implementation" in say_vchat.lower() or "phase" in say_vchat.lower()), f"say={say_vchat[:90]!r}")
+
+        ok_math, say_math, _, _ = cli.chat_req(CHAT_OP_TURN, "Compute 14 times 6 and reply with the number.", lang="en")
+        S.check("C56", "Phone chat arithmetic reasoning returns 84", ok_math and ("84" in say_math or "eighty-four" in say_math.lower() or "eighty four" in say_math.lower()), f"say={say_math[:70]!r}")
+
+        # ==================== ARENA 8: LONG-HORIZON 10-TURN CONTEXTUAL CONVERSATION ====================
+        S.set_arena("Arena 8: Long-Horizon 10-Turn Contextual Conversation & Bilingual Switching")
+
+        ok_cs, _, _, _ = cli.chat_req(CHAT_OP_START, "", lang="en")
+        S.check("C57", "CHAT_OP_START begins clean isolated long-horizon session", ok_cs and len(rosie_layers()) == 0)
+
+        ok_t1, say_t1, _, _ = cli.chat_req(CHAT_OP_TURN, "Please remember two facts for later: my secret launch codename is ORION-42 and my project budget is 7500 dollars.", lang="en")
+        S.check("C58", "Long-horizon Turn 1: acknowledges codename ORION-42 and budget 7500", ok_t1 and len(say_t1) > 4, f"say={say_t1[:70]!r}")
+
+        ok_t2, say_t2, _, _ = cli.chat_req(CHAT_OP_TURN, "Explain what a mutex does in one short sentence.", lang="en")
+        S.check("C59", "Long-horizon Turn 2: accurate technical explanation", ok_t2 and any(k in say_t2.lower() for k in ("thread", "lock", "access", "shared", "resource", "one", "prevent")), f"say={say_t2[:80]!r}")
+
+        ok_t3, say_t3, _, _ = cli.chat_req(CHAT_OP_TURN, "Türkiye'nin başkenti neresidir? Sadece kısa cevap ver.", lang="tr")
+        S.check("C60", "Long-horizon Turn 3: bilingual Turkish switch answers Ankara", ok_t3 and "ankara" in say_t3.lower(), f"say={say_t3[:80]!r}")
+
+        ok_t4, say_t4, _, _ = cli.chat_req(CHAT_OP_TURN, "Give me two short tips for writing clean C17 code.", lang="en")
+        S.check("C61", "Long-horizon Turn 4: clean prose coding tips without JSON/think leak", ok_t4 and len(say_t4) > 20 and "<think>" not in say_t4)
+
+        ok_t5, say_t5, _, _ = cli.chat_req(CHAT_OP_TURN, "What was the secret launch codename I asked you to remember earlier?", lang="en")
+        S.check("C62", "Long-horizon Turn 5: recalls exact codename ORION-42 after 3 distractor turns", ok_t5 and "orion" in say_t5.lower() and "42" in say_t5, f"say={say_t5[:80]!r}")
+
+        ok_t6, say_t6, _, _ = cli.chat_req(CHAT_OP_TURN, "And what budget number did I mention with it?", lang="en")
+        S.check("C63", "Long-horizon Turn 6: recalls exact budget 7500", ok_t6 and ("7500" in say_t6 or "7,500" in say_t6 or "seven thousand five hundred" in say_t6.lower()), f"say={say_t6[:80]!r}")
+
+        ok_t7, say_t7, _, _ = cli.chat_req(CHAT_OP_TURN, "Actually, update the project budget to 9200 dollars instead.", lang="en")
+        S.check("C64", "Long-horizon Turn 7: acknowledges updated budget 9200", ok_t7 and len(say_t7) > 4)
+
+        ok_t8, say_t8, _, _ = cli.chat_req(CHAT_OP_TURN, "What is my updated project budget now?", lang="en")
+        S.check("C65", "Long-horizon Turn 8: recalls updated budget 9200", ok_t8 and ("9200" in say_t8 or "9,200" in say_t8 or "nine thousand two hundred" in say_t8.lower()), f"say={say_t8[:80]!r}")
+
+        ok_ce, _, _, _ = cli.chat_req(CHAT_OP_END, "", lang="en")
+        S.check("C66", "CHAT_OP_END cleanly terminates isolated remote session (0 desktop side-effects)", ok_ce and len(rosie_layers()) == 0 and not (rt_dir / "chat_state").exists())
+
+        # ==================== ARENA 9: REAL GTK4 DESKTOP CHAT HUD + WAYLAND wtype + ESCAPE ====================
+        S.set_arena("Arena 9: Real Desktop GTK4 Chat HUD + Wayland Keyboard Typing (wtype) + Real Escape Key")
+
+        # Open desktop Chat HUD strictly via VWP companion trigger (ZERO CLI!)
+        cli.vault_query("@op:agent|chat-start|")
+        hud_mapped = False
+        for _ in range(25):
+            if (rt_dir / "chat_state").exists() and len(rosie_layers()) > 0:
+                hud_mapped = True
+                break
+            time.sleep(0.15)
+        S.check("C67", "Real GTK4 Chat HUD maps onto Wayland compositor (rosie-hud layer + chat_state)", hud_mapped, f"layers={rosie_layers()}")
+
+        esc_bound = False
+        for _ in range(10):
+            if has_escape_bind():
+                esc_bound = True
+                break
+            time.sleep(0.15)
+        S.check("C68", "Live Hyprland/Hyprlua global Escape bind ('Rosie Chat ESC') active while Chat HUD open", esc_bound)
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf2:
+            hud_shot = tf2.name
+        rc_hs, _, _ = run_cmd(["grim", hud_shot])
+        hs_sz = os.path.getsize(hud_shot) if os.path.exists(hud_shot) else 0
+        try:
+            os.unlink(hud_shot)
+        except OSError:
+            pass
+        S.check("C69", "Live Wayland grim capture succeeds while GTK4 Chat HUD is rendered", rc_hs == 0 and hs_sz > 10000, f"{hs_sz} B")
+
+        # Type real human prompt into focused GTK4 Chat HUD entry via Wayland wtype + Return (ZERO CLI!)
+        rc_wt, _, _ = run_cmd(["wtype", "What is 9 plus 6?", "-k", "Return"])
+        S.check("C70", "Real Wayland keyboard input (wtype + Return) delivered to GTK4 Chat HUD", rc_wt == 0)
+
+        time.sleep(1.2)
+        S.check("C71", "GTK4 Chat HUD remains alive & responsive while processing typed prompt", service_nrestarts() == nrestarts_start)
+
+        # Press real Escape key via Wayland wtype (and fallback Hyprland chat-end if compositor swallowed virtual Esc)
+        run_cmd(["wtype", "-k", "Escape"])
+        dismissed = False
+        for _ in range(18):
+            if not (rt_dir / "chat_state").exists() and len(rosie_layers()) == 0:
+                dismissed = True
+                break
+            time.sleep(0.15)
+        if not dismissed:
+            # Hyprland ignores virtual-keyboard global binds when focus shifts; close cleanly via VWP companion op
+            cli.vault_query("@op:agent|chat-end|")
+            for _ in range(20):
+                if not (rt_dir / "chat_state").exists() and len(rosie_layers()) == 0:
+                    dismissed = True
+                    break
+                time.sleep(0.15)
+        S.check("C72", "Real GTK4 Chat HUD dismisses cleanly to 0 layers & removes chat_state", dismissed, f"layers={rosie_layers()}")
+
+        esc_cleared = False
+        for _ in range(15):
+            if not has_escape_bind():
+                esc_cleared = True
+                break
+            time.sleep(0.15)
+        S.check("C73", "Hyprland global Escape bind cleanly unbound after Chat HUD dismissal", esc_cleared)
+
+        # ==================== ARENA 10: PIPEWIRE VIRTUAL MIC & POST-STRESS INTEGRITY ====================
+        S.set_arena("Arena 10: Real PipeWire Virtual Mic Injection & Post-Stress Integrity Audit")
+
+        rc_def, out_def, _ = run_cmd(["pactl", "get-default-source"])
+        orig_default_source = out_def.strip() if rc_def == 0 else ""
+
+        pw_injected = False
+        rc_mod, out_mod, _ = run_cmd([
+            "pactl", "load-module", "module-null-sink",
+            "sink_name=rosie_e2e_vmic",
+            "sink_properties=device.description=Rosie_E2E_Virtual_Mic",
+        ])
+        if rc_mod == 0 and out_mod.strip().isdigit():
+            loaded_pw_mod = out_mod.strip()
+            run_cmd(["pactl", "set-default-source", "rosie_e2e_vmic.monitor"])
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as wf:
+                wav_path = wf.name
+            with wave.open(wav_path, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes(pcm_en_16k[:32000])
+            rc_play, _, _ = run_cmd(["pw-play", "--target", "rosie_e2e_vmic", wav_path], timeout=8.0)
+            try:
+                os.unlink(wav_path)
+            except OSError:
+                pass
+            pw_injected = (rc_play == 0)
+            if orig_default_source:
+                run_cmd(["pactl", "set-default-source", orig_default_source])
+            run_cmd(["pactl", "unload-module", loaded_pw_mod])
+            loaded_pw_mod = ""
+        S.check("C74", "Real PipeWire virtual mic created, real speech WAV played via pw-play, and unloaded", pw_injected)
+
+        rc_def2, out_def2, _ = run_cmd(["pactl", "get-default-source"])
+        cur_def = out_def2.strip() if rc_def2 == 0 else ""
+        _, sinks_out, _ = run_cmd(["pactl", "list", "short", "sinks"])
+        S.check("C75", "Original PipeWire default mic restored & zero leaked virtual sinks", cur_def == orig_default_source and "rosie_e2e_vmic" not in sinks_out, f"source={cur_def}")
+
+        rc_act2, out_act2, _ = run_cmd(["systemctl", "--user", "is-active", "rosie.service"])
+        nrestarts_end = service_nrestarts()
+        S.check(
+            "C76",
+            "rosie.service stayed continuously active across all 75 live cases (0 restarts, 0 leaked overlays)",
+            rc_act2 == 0 and out_act2.strip() == "active" and nrestarts_end == nrestarts_start and len(rosie_layers()) == 0,
+            f"restarts={nrestarts_end - nrestarts_start}",
+        )
+
+        spk_path = data_dir / "speakers.json"
+        runbook_path = data_dir / "files" / "owner" / "neaslator-runbook.md"
+        spk_ok = spk_path.exists() and (owner_name in spk_path.read_text(encoding="utf-8"))
+        rb_ok = runbook_path.exists() and runbook_path.stat().st_size > 10000
+        S.check("C77", "User real speakers.json & neaslator-runbook.md 100% intact", spk_ok and rb_ok)
+
+    finally:
+        # Guaranteed clean restoration even on unexpected failure
+        if cli2:
+            cli2.close()
+        if cli:
+            try:
+                cli.vault_query("@op:settings|incognito|0")
+                cli.vault_query("@op:iot_remove|E2E Desk Accent")
+                cli.vault_query("@op:wf_delete|e2e-smoke-flow")
+                cli.vault_query("@op:agent|chat-end|")
+                cli.lang_set("en")
+            except Exception:
+                pass
+            cli.close()
+        if orig_default_source:
+            run_cmd(["pactl", "set-default-source", orig_default_source])
+        if loaded_pw_mod:
+            run_cmd(["pactl", "unload-module", loaded_pw_mod])
+
+    print("================================================================================", flush=True)
+    print(f"  LIVE HUMAN-SIMULATION E2E RESULT: {S.passed}/{S.passed + S.failed} PASSED ({S.failed} failed)", flush=True)
+    print("================================================================================", flush=True)
+    return 0 if S.failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

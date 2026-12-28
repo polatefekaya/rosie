@@ -695,6 +695,112 @@ static bool hud_srv_chat_op(
     return false;
 }
 
+static bool hud_srv_chat_op_stream(
+    VwpChatOp       op,
+    const char     *lang,
+    const char     *text,
+    RosieChatReply *reply_out,
+    void          (*on_delta)(const char *partial_text, void *delta_ud),
+    void           *delta_ud,
+    void           *userdata
+) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->agent) return false;
+    if (op == VWP_CHAT_OP_TURN && text && *text && reply_out) {
+        return rosie_linux_agent_chat_turn_remote_stream(h->agent, text, lang, on_delta, delta_ud, reply_out);
+    }
+    return hud_srv_chat_op(op, lang, text, reply_out, userdata);
+}
+
+static bool hud_srv_vault_query(
+    const char *query,
+    char       *results_out,
+    size_t      results_cap,
+    void       *userdata
+) {
+    HudApp *h = (HudApp *)userdata;
+    if (!h || !h->agent || !results_out || results_cap < 4u) return false;
+    if (atomic_load_explicit(&h->shutting_down, memory_order_acquire)) return false;
+
+    const char *q = query ? query : "";
+    while (*q == ' ' || *q == '\t') q++;
+
+    /* Owner-authenticated companion agent control (`@op:agent|<cmd>|<arg>`) — strictly blocks "approve"
+     * so Tier-2 confirmation codes can NEVER be bypassed via companion RPC. */
+    if (strncmp(q, "@op:agent|", 10u) == 0) {
+        const char *rest = q + 10;
+        const char *bar = strchr(rest, '|');
+        char cmd[48] = "";
+        char arg[512] = "";
+        if (bar) {
+            size_t clen = (size_t)(bar - rest);
+            if (clen >= sizeof(cmd)) clen = sizeof(cmd) - 1u;
+            memcpy(cmd, rest, clen);
+            cmd[clen] = '\0';
+            rosie_strlcpy(arg, bar + 1, sizeof(arg));
+        } else {
+            rosie_strlcpy(cmd, rest, sizeof(cmd));
+        }
+        if (g_ascii_strcasecmp(cmd, "approve") == 0) {
+            rosie_strlcpy(results_out, "{\"ok\":false,\"error\":\"Tier-2 approval requires confirmation code\"}", results_cap);
+            return false;
+        }
+        bool ok = hud_srv_agent_cmd(cmd, arg, h);
+        rosie_linux_agent_companion_rpc(h->agent, "@sync:all", results_out, results_cap);
+        return ok;
+    }
+
+    /* Owner-authenticated desktop settings updates (`@op:settings|<key>|<val>`) */
+    if (strncmp(q, "@op:settings|", 13u) == 0) {
+        const char *rest = q + 13;
+        const char *bar = strchr(rest, '|');
+        char key[64] = "";
+        char val[128] = "";
+        if (bar) {
+            size_t klen = (size_t)(bar - rest);
+            if (klen >= sizeof(key)) klen = sizeof(key) - 1u;
+            memcpy(key, rest, klen);
+            key[klen] = '\0';
+            rosie_strlcpy(val, bar + 1, sizeof(val));
+        } else {
+            rosie_strlcpy(key, rest, sizeof(key));
+        }
+        bool ok = false;
+        g_autofree char *cfg_path = rosie_config_default_path();
+        if (strcmp(key, "incognito") == 0) {
+            bool on = (strcmp(val, "1") == 0 || g_ascii_strcasecmp(val, "true") == 0);
+            rosie_linux_agent_set_incognito(h->agent, on);
+            if (cfg_path) rosie_config_write_key(cfg_path, "privacy", "incognito", on ? "true" : "false");
+            ok = true;
+        } else if (strcmp(key, "panic_lock") == 0) {
+            rosie_linux_agent_panic_lock(h->agent);
+            ok = true;
+        } else if (strcmp(key, "lang") == 0 && val[0] && !hud_str_has_ctrl(val)) {
+            hud_srv_set_active_lang(val, h);
+            if (cfg_path) rosie_config_write_string(cfg_path, "languages", "primary", val);
+            ok = true;
+        } else if (strcmp(key, "tts_voice") == 0 && val[0] && !hud_str_has_ctrl(val)) {
+            if (cfg_path) ok = rosie_config_write_string(cfg_path, "tts", "voice", val);
+        } else if (strcmp(key, "tts_speed") == 0 && val[0]) {
+            double sp = g_ascii_strtod(val, NULL);
+            if (sp >= 0.5 && sp <= 2.0 && cfg_path) {
+                char num[32];
+                g_ascii_formatd(num, sizeof(num), "%.2f", sp);
+                ok = rosie_config_write_key(cfg_path, "tts", "speed", num);
+            }
+        } else if (strcmp(key, "palette") == 0 && val[0] && !hud_str_has_ctrl(val)) {
+            if (cfg_path) ok = rosie_config_write_string(cfg_path, "ui", "palette", val);
+        } else if (strcmp(key, "wake_enabled") == 0) {
+            bool on = (strcmp(val, "1") == 0 || g_ascii_strcasecmp(val, "true") == 0);
+            if (cfg_path) ok = rosie_config_write_key(cfg_path, "wake", "enabled", on ? "true" : "false");
+        }
+        rosie_linux_agent_companion_rpc(h->agent, "@sync:all", results_out, results_cap);
+        return ok;
+    }
+
+    return rosie_linux_agent_companion_rpc(h->agent, q, results_out, results_cap);
+}
+
 typedef struct {
     HudApp           *h;
     RosieChatSnapshot snap;
@@ -957,6 +1063,8 @@ static void hud_sync_network_server(HudApp *h) {
         .tts_synthesize     = hud_srv_tts_synthesize,
         .agent_cmd          = hud_srv_agent_cmd,
         .chat_op            = hud_srv_chat_op,
+        .chat_op_stream     = hud_srv_chat_op_stream,
+        .vault_query        = hud_srv_vault_query,
         .pq_pairing_pin     = pq_pin,
         .userdata           = h,
     };

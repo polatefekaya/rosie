@@ -14,14 +14,13 @@ import dev.rosie.android.design.RosieRow
 import dev.rosie.android.design.RosieToggle
 import dev.rosie.android.design.RosieTokens
 import dev.rosie.android.mascot.MascotAudioFrame
-import dev.rosie.android.mascot.MascotState
-import dev.rosie.android.mascot.RosieMascotView
 import dev.rosie.android.net.VwpProtocol
 
 /**
- * Borderless Smart Home (simultaneous MQTT + Home Assistant) & Voice Profiles panes.
- * Zero nested cards, zero uppercase labels — pure hairline-separated `RosieRow` items with
- * spring `RosieToggle` switches and bottom-sheet enrollment/editing.
+ * Real-Data Smart Home (simultaneous MQTT + Home Assistant) & Voice Profiles (`speakers.json`).
+ *
+ *  - ZERO hardcoded fake devices or fake profiles — 100% synced from desktop `@sync:all`!
+ *  - Direct 1-tap spring toggles + smooth inline expandable bridge/profile editors (ZERO bottom-sheet spam!).
  */
 class SmartHomeProfilesView(
     context: Context,
@@ -34,7 +33,10 @@ class SmartHomeProfilesView(
 
     private var mode: Mode = Mode.SMART_HOME
     private val contentBox: LinearLayout
-    private var activeSheetMascot: RosieMascotView? = null
+
+    private var bridgeEditorOpen: Boolean = false
+    private var expandedDeviceId: String? = null
+    private var expandedProfileName: String? = null
 
     init {
         orientation = LinearLayout.VERTICAL
@@ -46,7 +48,7 @@ class SmartHomeProfilesView(
         }
         contentBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, RosieTokens.dp(context, 28f))
+            setPadding(0, 0, 0, RosieTokens.dp(context, 32f))
         }
         scroll.addView(contentBox)
         addView(scroll)
@@ -61,8 +63,8 @@ class SmartHomeProfilesView(
         }
     }
 
-    fun feedAudio(frame: MascotAudioFrame) {
-        activeSheetMascot?.feedAudio(frame)
+    fun feedAudio(@Suppress("UNUSED_PARAMETER") frame: MascotAudioFrame) {
+        // Reserved for live enrollment audio visualization
     }
 
     fun refreshTheme() {
@@ -74,53 +76,65 @@ class SmartHomeProfilesView(
         if (mode == Mode.SMART_HOME) renderSmartHome() else renderProfiles()
     }
 
-    // ==================== SMART HOME (Simultaneous MQTT + HA) ====================
+    // ==================== SMART HOME (Real Desktop MQTT + HA) ====================
 
     private fun renderSmartHome() {
         val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        val mqttConfigured = hub.cfg.iotMqttHost.isNotBlank()
-        val haConfigured = hub.cfg.iotHaUrl.isNotBlank()
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
+        val bridge = hub.smartHomeStore.bridge
+        val mqttOn = bridge.mqttEnabled && bridge.mqttHost.isNotBlank()
+        val haOn = bridge.haEnabled && bridge.haUrl.isNotBlank()
 
-        // Broker summary row (tap to configure simultaneous MQTT + Home Assistant)
         val brokerStatus = when {
-            mqttConfigured && haConfigured -> "MQTT + Home Assistant active"
-            mqttConfigured -> "MQTT connected · Add Home Assistant"
-            haConfigured -> "Home Assistant connected · Add MQTT"
-            else -> "Configure MQTT and Home Assistant"
+            !hub.connected -> "Connect to desktop to manage bridges"
+            mqttOn && haOn -> "MQTT + Home Assistant active"
+            mqttOn -> "MQTT active (${bridge.mqttHost})"
+            haOn -> "Home Assistant active"
+            else -> "Not configured · tap to set up MQTT & Home Assistant"
         }
         val brokerRow = RosieRow(
             context,
             title = "Smart home bridges",
             subtitle = brokerStatus,
-            showChevron = true,
+            trailingText = if (bridgeEditorOpen) "Close" else "Edit",
         ).apply {
-            setDotColor(if (mqttConfigured || haConfigured) RosieTokens.SAGE else RosieTokens.INK_MUTED)
-            setOnClickListener { openBrokerSheet() }
+            setDotColor(if (mqttOn || haOn) RosieTokens.SAGE else RosieTokens.INK_MUTED)
+            setOnClickListener {
+                bridgeEditorOpen = !bridgeEditorOpen
+                render()
+            }
         }
         contentBox.addView(brokerRow)
+
+        if (bridgeEditorOpen) {
+            contentBox.addView(buildInlineBridgeEditor(bridge, accent))
+        }
         contentBox.addView(RosieComponents.hairline(context))
 
         val devices = hub.smartHomeStore.list()
         val rooms = hub.smartHomeStore.rooms()
 
-        // Quick discover + add header
         contentBox.addView(
             RosieComponents.sectionHeader(
                 context,
                 title = "Devices (${devices.size})",
-                actionLabel = "Add",
+                actionLabel = "+ Add",
                 accentColor = accent,
                 topPaddingDp = 16f,
             ) { openAddDeviceSheet() },
         )
 
         if (devices.isEmpty()) {
-            val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
             contentBox.addView(TextView(context).apply {
-                setPadding(g, RosieTokens.dp(context, 16f), g, 0)
-                text = "No smart home devices added yet."
+                setPadding(g, RosieTokens.dp(context, 14f), g, RosieTokens.dp(context, 8f))
+                text = if (!hub.connected) {
+                    "Connect to your desktop server to load smart home devices."
+                } else {
+                    "No smart home devices configured on desktop yet. Configure MQTT or Home Assistant above, or tap + Add."
+                }
                 textSize = RosieTokens.Type.BODY_SP
                 setTextColor(RosieTokens.INK_MUTED)
+                setLineSpacing(0f, 1.35f)
             })
             return
         }
@@ -128,95 +142,146 @@ class SmartHomeProfilesView(
         for (room in rooms) {
             val roomDevs = devices.filter { it.room == room }
             if (roomDevs.isEmpty()) continue
-            contentBox.addView(RosieComponents.sectionHeader(context, room, topPaddingDp = 16f))
+            contentBox.addView(RosieComponents.sectionHeader(context, room, topPaddingDp = 14f))
             for ((idx, dev) in roomDevs.withIndex()) {
                 if (idx > 0) contentBox.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
-                val backendName = if (dev.backend == SmartHomeStore.Backend.MQTT) "MQTT" else "Home Assistant"
                 val sub = buildString {
-                    append(backendName)
+                    append(dev.backend.badge)
                     if (dev.detail.isNotBlank()) append(" · ${dev.detail}")
                 }
+                val expanded = expandedDeviceId == dev.id
                 val r = RosieRow(context, title = dev.name, subtitle = sub)
                 if (dev.kind == SmartHomeStore.Kind.LOCK) {
-                    val locked = dev.locked
-                    r.setDotColor(if (locked) RosieTokens.SAGE else RosieTokens.AMBER)
-                    r.setTrailing(if (locked) "Locked" else "Unlocked", if (locked) RosieTokens.SAGE else RosieTokens.AMBER)
-                    r.setOnClickListener { triggerDevice(dev) }
+                    r.setDotColor(if (dev.locked) RosieTokens.SAGE else RosieTokens.AMBER)
+                    r.setTrailing(if (dev.locked) "Locked" else "Unlocked", if (dev.locked) RosieTokens.SAGE else RosieTokens.AMBER)
+                    r.setOnClickListener { hub.toggleSmartDevice(dev.id) }
                 } else {
                     val toggle = RosieToggle(context).apply {
                         setAccentColor(accent)
                         setChecked(dev.isOn)
-                        onCheckedChanged = { triggerDevice(dev) }
+                        onCheckedChanged = { hub.toggleSmartDevice(dev.id) }
                     }
                     r.setAccessory(toggle)
-                    r.setOnClickListener { toggle.performClick() }
-                }
-                r.setOnLongClickListener {
-                    openDeviceOptions(dev)
-                    true
+                    r.setOnClickListener {
+                        expandedDeviceId = if (expanded) null else dev.id
+                        render()
+                    }
                 }
                 contentBox.addView(r)
+
+                if (expanded) {
+                    val actions = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.START
+                        setPadding(g, 0, g, RosieTokens.dp(context, 10f))
+                    }
+                    actions.addView(RosieComponents.textAction(context, "Toggle", accent) {
+                        hub.toggleSmartDevice(dev.id)
+                    })
+                    actions.addView(RosieComponents.textAction(context, "Remove", RosieTokens.CORAL) {
+                        expandedDeviceId = null
+                        hub.removeSmartDevice(dev.id)
+                    })
+                    contentBox.addView(actions)
+                }
             }
         }
     }
 
-    private fun triggerDevice(dev: SmartHomeStore.Device) {
-        val toggled = hub.smartHomeStore.toggleDevice(dev.id) ?: return
-        val (_, cmd) = toggled
-        if (hub.connected) {
-            hub.client.sendChatReq(VwpProtocol.CHAT_OP_TURN, cmd, hub.cfg.lang)
-        } else {
-            Toast.makeText(context, "Saved locally · server offline", Toast.LENGTH_SHORT).show()
-        }
-        render()
-    }
+    private fun buildInlineBridgeEditor(bridge: SmartHomeStore.BridgeConfig, accent: Int): LinearLayout {
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
+        return LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(g, RosieTokens.dp(context, 4f), g, RosieTokens.dp(context, 16f))
 
-    private fun openDeviceOptions(dev: SmartHomeStore.Device) {
-        RosieComponents.showBottomSheet(context, dev.name, "${dev.room} · ${dev.kind.label}") { body, dismiss ->
-            body.addView(RosieRow(context, "Remove device").apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                titleView.setTextColor(RosieTokens.CORAL)
-                setOnClickListener {
-                    hub.smartHomeStore.removeDevice(dev.id)
-                    render()
-                    dismiss()
+            var mqttEn = bridge.mqttEnabled
+            var haEn = bridge.haEnabled
+
+            val mqttToggle = RosieToggle(context).apply {
+                setAccentColor(accent)
+                setChecked(mqttEn)
+                onCheckedChanged = { mqttEn = it }
+            }
+            addView(RosieRow(context, "Enable MQTT", "Local broker alongside Home Assistant").apply {
+                setPadding(0, RosieTokens.dp(context, 8f), 0, RosieTokens.dp(context, 8f))
+                setAccessory(mqttToggle)
+                setOnClickListener { mqttToggle.performClick() }
+            })
+            val mqttWrap = RosieComponents.underlineInput(context, "MQTT host (e.g. 192.168.1.20)", bridge.mqttHost, accent)
+            val portWrap = RosieComponents.underlineInput(context, "MQTT port", bridge.mqttPort.toString(), accent)
+            addView(mqttWrap)
+            addView(portWrap)
+
+            val haToggle = RosieToggle(context).apply {
+                setAccentColor(accent)
+                setChecked(haEn)
+                onCheckedChanged = { haEn = it }
+            }
+            addView(RosieRow(context, "Enable Home Assistant", "REST & WebSocket bridge").apply {
+                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 8f))
+                setAccessory(haToggle)
+                setOnClickListener { haToggle.performClick() }
+            })
+            val haUrlWrap = RosieComponents.underlineInput(context, "Home Assistant URL", bridge.haUrl, accent)
+            val haTokWrap = RosieComponents.underlineInput(
+                context,
+                if (bridge.hasHaToken) "Access token (saved on desktop — leave blank to keep)" else "Home Assistant access token",
+                "",
+                accent,
+            )
+            addView(haUrlWrap)
+            addView(haTokWrap)
+
+            val btns = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, RosieTokens.dp(context, 14f), 0, 0)
+            }
+            btns.addView(RosieComponents.textAction(context, "Discover", RosieTokens.SAGE) {
+                if (hub.discoverSmartDevices()) {
+                    Toast.makeText(context, "Discovering devices on desktop…", Toast.LENGTH_SHORT).show()
                 }
             })
+            btns.addView(RosieComponents.accentButton(context, "Save to desktop", accent, solid = true) {
+                val mh = RosieComponents.extractInput(mqttWrap).text.toString().trim()
+                val mp = RosieComponents.extractInput(portWrap).text.toString().trim().toIntOrNull() ?: 1883
+                val hu = RosieComponents.extractInput(haUrlWrap).text.toString().trim()
+                val ht = RosieComponents.extractInput(haTokWrap).text.toString().trim()
+                if (hub.saveSmartBridges(mqttEn || mh.isNotBlank(), mh, mp, haEn || hu.isNotBlank(), hu, ht)) {
+                    bridgeEditorOpen = false
+                    Toast.makeText(context, "Saved smart home bridges", Toast.LENGTH_SHORT).show()
+                    render()
+                }
+            })
+            addView(btns)
         }
     }
 
     private fun openAddDeviceSheet() {
         val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        RosieComponents.showBottomSheet(context, "Add smart device") { body, dismiss ->
-            val nameWrap = RosieComponents.underlineInput(context, "Device name (e.g. Desk Lamp)", "", accent)
-            val roomWrap = RosieComponents.underlineInput(context, "Room (e.g. Studio)", "Studio", accent)
+        RosieComponents.showBottomSheet(context, "Add smart device", "Saved to desktop iot.json") { body, dismiss ->
+            val nameWrap = RosieComponents.underlineInput(context, "Device name", "", accent)
+            val roomWrap = RosieComponents.underlineInput(context, "Room (e.g. Office)", "Office", accent)
+            val endpointWrap = RosieComponents.underlineInput(context, "HA entity ID or MQTT topic (optional)", "", accent)
             body.addView(nameWrap)
             body.addView(roomWrap)
+            body.addView(endpointWrap)
 
-            var chosenBackend = SmartHomeStore.Backend.HA
             var chosenKind = SmartHomeStore.Kind.LIGHT
-
-            val backendRow = RosieRow(context, "Bridge", trailingText = "Home Assistant").apply {
+            val kindRow = RosieRow(context, "Device type", trailingText = chosenKind.label).apply {
                 setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
                 setOnClickListener {
-                    chosenBackend = if (chosenBackend == SmartHomeStore.Backend.HA) {
-                        SmartHomeStore.Backend.MQTT
-                    } else {
-                        SmartHomeStore.Backend.HA
-                    }
-                    setTrailing(if (chosenBackend == SmartHomeStore.Backend.MQTT) "MQTT" else "Home Assistant", accent)
-                }
-            }
-            val kindRow = RosieRow(context, "Device type", trailingText = "Light").apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                setOnClickListener {
-                    val vals = SmartHomeStore.Kind.entries
+                    val vals = listOf(
+                        SmartHomeStore.Kind.LIGHT,
+                        SmartHomeStore.Kind.SWITCH,
+                        SmartHomeStore.Kind.CLIMATE,
+                        SmartHomeStore.Kind.LOCK,
+                        SmartHomeStore.Kind.MEDIA,
+                    )
                     chosenKind = vals[(vals.indexOf(chosenKind) + 1) % vals.size]
                     setTrailing(chosenKind.label, accent)
                 }
             }
-            body.addView(backendRow)
-            body.addView(RosieComponents.hairline(context))
             body.addView(kindRow)
 
             val btns = LinearLayout(context).apply {
@@ -228,9 +293,9 @@ class SmartHomeProfilesView(
             btns.addView(RosieComponents.accentButton(context, "Add", accent, solid = true) {
                 val nm = RosieComponents.extractInput(nameWrap).text.toString().trim()
                 val rm = RosieComponents.extractInput(roomWrap).text.toString().trim()
+                val ep = RosieComponents.extractInput(endpointWrap).text.toString().trim()
                 if (nm.isNotEmpty()) {
-                    hub.smartHomeStore.addDevice(nm, rm, chosenKind, chosenBackend)
-                    render()
+                    hub.addSmartDevice(nm, rm, chosenKind, ep)
                     dismiss()
                 }
             })
@@ -238,252 +303,117 @@ class SmartHomeProfilesView(
         }
     }
 
-    private fun openBrokerSheet() {
-        val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        RosieComponents.showBottomSheet(
-            context,
-            title = "Smart home bridges",
-            subtitle = "Use MQTT and Home Assistant side by side",
-        ) { body, dismiss ->
-            val mqttWrap = RosieComponents.underlineInput(context, "MQTT broker host (e.g. 192.168.1.20)", hub.cfg.iotMqttHost, accent)
-            val portWrap = RosieComponents.underlineInput(context, "MQTT port", hub.cfg.iotMqttPort.toString(), accent)
-            val haUrlWrap = RosieComponents.underlineInput(context, "Home Assistant URL (e.g. http://homeassistant.local:8123)", hub.cfg.iotHaUrl, accent)
-            val haTokWrap = RosieComponents.underlineInput(context, "Home Assistant access token", hub.cfg.iotHaToken, accent)
-            body.addView(mqttWrap)
-            body.addView(portWrap)
-            body.addView(haUrlWrap)
-            body.addView(haTokWrap)
-
-            val btns = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
-                setPadding(0, RosieTokens.dp(context, 18f), 0, 0)
-            }
-            btns.addView(RosieComponents.textAction(context, "Cancel", RosieTokens.INK_SECONDARY) { dismiss() })
-            btns.addView(RosieComponents.accentButton(context, "Save", accent, solid = true) {
-                hub.updateConfig {
-                    it.copy(
-                        iotMqttHost = RosieComponents.extractInput(mqttWrap).text.toString().trim(),
-                        iotMqttPort = RosieComponents.extractInput(portWrap).text.toString().trim().toIntOrNull() ?: 1883,
-                        iotHaUrl = RosieComponents.extractInput(haUrlWrap).text.toString().trim(),
-                        iotHaToken = RosieComponents.extractInput(haTokWrap).text.toString().trim(),
-                    )
-                }
-                render()
-                dismiss()
-            })
-            body.addView(btns)
-        }
-    }
-
-    // ==================== VOICE PROFILES ====================
+    // ==================== VOICE PROFILES (Real Desktop speakers.json) ====================
 
     private fun renderProfiles() {
         val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
         val spk = hub.voiceProfileStore.activeSpeaker
-        val spkName = spk.speakerName.ifBlank { "You" }
-        val spkSub = buildString {
-            append(VwpProtocol.roleName(spk.role))
-            append(" · ")
-            append(RosieTokens.languageLabel(spk.lang))
-            if (spk.isCoSpeaker) append(" · Co-presence active")
-        }
 
-        // Active recognized speaker row cleanly inside Profiles (never cluttering Home!)
-        contentBox.addView(RosieComponents.sectionHeader(context, "Active voice", topPaddingDp = 12f))
-        val activeRow = RosieRow(
-            context,
-            title = spkName,
-            subtitle = spkSub,
-            trailingText = VwpProtocol.haloName(spk.halo),
-        ).apply {
+        if (spk.speakerName.isNotBlank()) {
+            contentBox.addView(RosieComponents.sectionHeader(context, "Active speaker", topPaddingDp = 12f))
+            val spkSub = buildString {
+                append(VwpProtocol.roleName(spk.role))
+                append(" · ")
+                append(RosieTokens.languageLabel(spk.lang))
+                if (spk.isCoSpeaker) append(" · Co-presence active")
+            }
             val haloCol = when (spk.halo) {
                 VwpProtocol.HALO_OWNER -> RosieTokens.SAGE
                 VwpProtocol.HALO_TRUSTED -> accent
                 VwpProtocol.HALO_INCOGNITO -> RosieTokens.INCOGNITO
                 else -> RosieTokens.AMBER
             }
-            setDotColor(haloCol)
-            setTrailing(VwpProtocol.haloName(spk.halo), haloCol)
+            contentBox.addView(RosieRow(context, title = spk.speakerName, subtitle = spkSub).apply {
+                setDotColor(haloCol)
+                setTrailing(VwpProtocol.haloName(spk.halo), haloCol)
+            })
+            contentBox.addView(RosieComponents.hairline(context))
         }
-        contentBox.addView(activeRow)
-        contentBox.addView(RosieComponents.hairline(context))
-
-        contentBox.addView(
-            RosieComponents.sectionHeader(
-                context,
-                title = "Voice profiles",
-                actionLabel = "Add",
-                accentColor = accent,
-                topPaddingDp = 18f,
-            ) { openProfileEditor(null) },
-        )
 
         val profiles = hub.voiceProfileStore.list()
+        contentBox.addView(RosieComponents.sectionHeader(context, "Enrolled voice profiles (${profiles.size})", topPaddingDp = 16f))
+
+        if (profiles.isEmpty()) {
+            contentBox.addView(TextView(context).apply {
+                setPadding(g, RosieTokens.dp(context, 16f), g, 0)
+                text = if (!hub.connected) {
+                    "Connect to your desktop server to view enrolled voice profiles."
+                } else {
+                    "No voice profiles enrolled on desktop yet."
+                }
+                textSize = RosieTokens.Type.BODY_SP
+                setTextColor(RosieTokens.INK_MUTED)
+                setLineSpacing(0f, 1.35f)
+            })
+            return
+        }
+
+        val roles = listOf("owner", "trusted", "contact")
+        val langs = listOf("en", "tr", "de", "fr", "es")
+        val voices = listOf("F1", "F2", "F3", "M1", "M2")
+
         for ((i, prof) in profiles.withIndex()) {
             if (i > 0) contentBox.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
+            val expanded = expandedProfileName == prof.name
             val sub = "${VwpProtocol.roleName(prof.role)} · ${RosieTokens.languageLabel(prof.lang)} · ${prof.enrolledSamples} sample${if (prof.enrolledSamples == 1) "" else "s"}"
             val r = RosieRow(
                 context,
                 title = prof.name,
                 subtitle = sub,
                 trailingText = prof.voiceStyle,
-                showChevron = true,
             ).apply {
-                setOnClickListener { openProfileDetailSheet(prof) }
+                setOnClickListener {
+                    expandedProfileName = if (expanded) null else prof.name
+                    render()
+                }
             }
             contentBox.addView(r)
-        }
-    }
 
-    private fun openProfileDetailSheet(prof: VoiceProfileStore.VoiceProfile) {
-        val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        val dlg = RosieComponents.showBottomSheet(
-            context,
-            title = prof.name,
-            subtitle = "${VwpProtocol.roleName(prof.role)} · ${RosieTokens.languageLabel(prof.lang)} · ${prof.enrolledSamples} samples",
-        ) { body, dismiss ->
-            // Living Wild-Rose voice capture orb inside the enrollment sheet
-            val orbWrap = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, RosieTokens.dp(context, 8f), 0, RosieTokens.dp(context, 14f))
-            }
-            val enrollOrb = RosieMascotView(context).apply {
-                setTheme(hub.cfg.palette)
-                setPersonalityName(hub.cfg.mascotPersonality)
-                radiusFraction = 0.38f
-                haloAlpha = 0.30f
-            }
-            activeSheetMascot = enrollOrb
-            val hintTxt = TextView(context).apply {
-                text = "Tap below and speak a natural sentence to improve accuracy"
-                textSize = RosieTokens.Type.SUBTITLE_SP
-                setTextColor(RosieTokens.INK_SECONDARY)
-                gravity = Gravity.CENTER
-                setPadding(0, RosieTokens.dp(context, 6f), 0, RosieTokens.dp(context, 12f))
-            }
-            val recBtn = RosieComponents.accentButton(context, "Record voice sample", accent, solid = true) {}
-            recBtn.setOnClickListener {
-                if (!hasMicPermission()) {
-                    requestMicPermission()
-                    return@setOnClickListener
+            // Smooth inline profile controls (ZERO bottom-sheet spam!)
+            if (expanded) {
+                val panel = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(g, RosieTokens.dp(context, 2f), g, RosieTokens.dp(context, 14f))
                 }
-                if (hub.micTarget == RosieSessionHub.MicTarget.ENROLL_VOICE) {
-                    hub.stopMicCapture(cancel = false)
-                    enrollOrb.setState(MascotState.SENT)
-                    recBtn.text = "Record voice sample"
-                    hintTxt.text = "Voice sample saved"
-                    render()
-                } else if (hub.startVoiceEnrollment(prof.id)) {
-                    enrollOrb.setState(MascotState.LISTENING)
-                    recBtn.text = "Stop & save sample"
-                    hintTxt.text = "Listening — speak clearly for 3–5 seconds"
-                }
-            }
-            orbWrap.addView(enrollOrb, LayoutParams(RosieTokens.dp(context, 92f), RosieTokens.dp(context, 92f)))
-            orbWrap.addView(hintTxt)
-            orbWrap.addView(recBtn)
-            body.addView(orbWrap)
-            body.addView(RosieComponents.hairline(context))
+                val renameWrap = RosieComponents.underlineInput(context, "Display name", prof.name, accent)
+                panel.addView(renameWrap)
 
-            body.addView(RosieRow(context, "Edit profile").apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                setOnClickListener {
-                    dismiss()
-                    openProfileEditor(prof)
+                val rowBtns = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.START
+                    setPadding(0, RosieTokens.dp(context, 10f), 0, 0)
                 }
-            })
-            if (hub.voiceProfileStore.list().size > 1) {
-                body.addView(RosieComponents.hairline(context))
-                body.addView(RosieRow(context, "Delete profile").apply {
-                    setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                    titleView.setTextColor(RosieTokens.CORAL)
-                    setOnClickListener {
-                        hub.voiceProfileStore.delete(prof.id)
-                        render()
-                        dismiss()
+                rowBtns.addView(RosieComponents.textAction(context, "Save name", accent) {
+                    val nextName = RosieComponents.extractInput(renameWrap).text.toString().trim()
+                    if (nextName.isNotEmpty() && nextName != prof.name) {
+                        expandedProfileName = nextName
+                        hub.renameProfile(prof.name, nextName)
                     }
                 })
-            }
-        }
-        dlg.setOnDismissListener {
-            if (hub.micTarget == RosieSessionHub.MicTarget.ENROLL_VOICE) {
-                hub.stopMicCapture(cancel = true)
-            }
-            activeSheetMascot?.setActive(false)
-            activeSheetMascot = null
-        }
-    }
+                rowBtns.addView(RosieComponents.textAction(context, "Role: ${VwpProtocol.roleName(prof.role)}", RosieTokens.INK_SECONDARY) {
+                    val cur = VwpProtocol.roleName(prof.role).lowercase()
+                    val next = roles[(roles.indexOf(cur).coerceAtLeast(0) + 1) % roles.size]
+                    hub.setProfileRole(prof.name, next)
+                })
+                rowBtns.addView(RosieComponents.textAction(context, "Lang: ${prof.lang}", RosieTokens.INK_SECONDARY) {
+                    val next = langs[(langs.indexOf(prof.lang.lowercase()).coerceAtLeast(0) + 1) % langs.size]
+                    hub.setProfilePrefs(prof.name, next, prof.voiceStyle)
+                })
+                rowBtns.addView(RosieComponents.textAction(context, "Voice: ${prof.voiceStyle}", RosieTokens.INK_SECONDARY) {
+                    val next = voices[(voices.indexOf(prof.voiceStyle).coerceAtLeast(0) + 1) % voices.size]
+                    hub.setProfilePrefs(prof.name, prof.lang, next)
+                })
+                panel.addView(rowBtns)
 
-    private fun openProfileEditor(existing: VoiceProfileStore.VoiceProfile?) {
-        val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        RosieComponents.showBottomSheet(
-            context,
-            title = if (existing == null) "New voice profile" else "Edit profile",
-        ) { body, dismiss ->
-            val nameWrap = RosieComponents.underlineInput(context, "Name", existing?.name ?: "", accent)
-            body.addView(nameWrap)
-
-            var chosenRole = existing?.role ?: VwpProtocol.ROLE_TRUSTED
-            var chosenLang = existing?.lang ?: hub.cfg.lang
-            var chosenVoice = existing?.voiceStyle ?: "F1"
-
-            val roles = listOf(VwpProtocol.ROLE_OWNER, VwpProtocol.ROLE_TRUSTED, VwpProtocol.ROLE_CONTACT)
-            val langs = listOf("en", "tr", "de", "fr", "es")
-            val voices = listOf("F1", "F2", "F3", "M1", "M2")
-
-            val roleRow = RosieRow(context, "Access role", trailingText = VwpProtocol.roleName(chosenRole)).apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                setOnClickListener {
-                    chosenRole = roles[(roles.indexOf(chosenRole).coerceAtLeast(0) + 1) % roles.size]
-                    setTrailing(VwpProtocol.roleName(chosenRole), accent)
+                if (profiles.size > 1 && prof.role != VwpProtocol.ROLE_OWNER) {
+                    panel.addView(RosieComponents.textAction(context, "Delete profile", RosieTokens.CORAL) {
+                        expandedProfileName = null
+                        hub.deleteProfile(prof.name)
+                    })
                 }
+                contentBox.addView(panel)
             }
-            val langRow = RosieRow(context, "Language", trailingText = RosieTokens.languageLabel(chosenLang)).apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                setOnClickListener {
-                    chosenLang = langs[(langs.indexOf(chosenLang).coerceAtLeast(0) + 1) % langs.size]
-                    setTrailing(RosieTokens.languageLabel(chosenLang), accent)
-                }
-            }
-            val voiceRow = RosieRow(context, "Voice style", trailingText = chosenVoice).apply {
-                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
-                setOnClickListener {
-                    chosenVoice = voices[(voices.indexOf(chosenVoice).coerceAtLeast(0) + 1) % voices.size]
-                    setTrailing(chosenVoice, accent)
-                }
-            }
-            body.addView(roleRow)
-            body.addView(RosieComponents.hairline(context))
-            body.addView(langRow)
-            body.addView(RosieComponents.hairline(context))
-            body.addView(voiceRow)
-
-            val btns = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
-                setPadding(0, RosieTokens.dp(context, 18f), 0, 0)
-            }
-            btns.addView(RosieComponents.textAction(context, "Cancel", RosieTokens.INK_SECONDARY) { dismiss() })
-            btns.addView(RosieComponents.accentButton(context, "Save", accent, solid = true) {
-                val nm = RosieComponents.extractInput(nameWrap).text.toString().trim()
-                if (nm.isNotEmpty()) {
-                    hub.voiceProfileStore.upsert(
-                        VoiceProfileStore.VoiceProfile(
-                            id = existing?.id ?: "",
-                            name = nm,
-                            role = chosenRole,
-                            lang = chosenLang,
-                            voiceStyle = chosenVoice,
-                            enrolledSamples = existing?.enrolledSamples ?: 0,
-                        ),
-                    )
-                    render()
-                    dismiss()
-                }
-            })
-            body.addView(btns)
         }
     }
 }

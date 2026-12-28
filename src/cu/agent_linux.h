@@ -118,6 +118,8 @@ bool rosie_linux_agent_chat_turn_ex(RosieLinuxAgent  *la,
                                     RosieTurnOutcome *outcome_out_opt);
 /* Headless remote-client chat API (VWP1.2 phone/satellite): runs strictly on the server GPU
  * using an isolated `remote_chat` session and NEVER wakes the desktop Chat HUD or speakers! */
+typedef void (*RosieLinuxRemoteDeltaCb)(const char *partial_say, void *userdata);
+
 void rosie_linux_agent_remote_chat_start(RosieLinuxAgent *la, const char *lang);
 void rosie_linux_agent_remote_chat_end(RosieLinuxAgent *la);
 void rosie_linux_agent_remote_chat_get_snapshot(RosieLinuxAgent *la, RosieChatSnapshot *out);
@@ -125,6 +127,17 @@ bool rosie_linux_agent_chat_turn_remote(RosieLinuxAgent *la,
                                         const char      *user_utterance,
                                         const char      *lang_opt,
                                         RosieChatReply  *reply_out);
+bool rosie_linux_agent_chat_turn_remote_stream(RosieLinuxAgent        *la,
+                                               const char             *user_utterance,
+                                               const char             *lang_opt,
+                                               RosieLinuxRemoteDeltaCb on_delta,
+                                               void                   *delta_ud,
+                                               RosieChatReply         *reply_out);
+/* Owner-authenticated Drop-Vault search & live Companion RPC (`@sync:all`, `@op:*`). */
+bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
+                                     const char      *query,
+                                     char            *out,
+                                     size_t           out_cap);
 bool rosie_linux_agent_get_last_turn_outcome(RosieLinuxAgent *la, RosieTurnOutcome *out);
 void rosie_linux_agent_on_screen_lock(RosieLinuxAgent *la);
 void rosie_linux_agent_panic_lock(RosieLinuxAgent *la);

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -16,10 +17,12 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import dev.rosie.android.design.RosieAuraBackdrop
 import dev.rosie.android.design.RosieComponents
 import dev.rosie.android.design.RosieNavBar
-import dev.rosie.android.design.RosieStatusDot
 import dev.rosie.android.design.RosieTokens
 import dev.rosie.android.mascot.MascotAudioFrame
 import dev.rosie.android.mascot.MascotState
@@ -33,13 +36,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.max
 
 /**
  * Rosie Android Companion App Shell:
- *  - Pure smoked-obsidian canvas (`#08090D`) with ultra-lightweight downsampled `RosieAuraBackdrop`
- *  - Minimal borderless header (`Rosie` + quiet glowing status dot & label)
+ *  - Pure edge-to-edge smoked-obsidian canvas (`#08090D`) with zero top header clutter
+ *    (connection host, status, and RTT ms live cleanly in Settings!)
+ *  - Proper `WindowInsetsCompat` (`systemBars | ime`) handling so nothing clips at the status bar,
+ *    navigation bar, or behind the soft keyboard!
  *  - 4 cohesive borderless workspaces: `Chat` · `Control` · `Spaces` · `Settings`
- *  - Smoked-obsidian bottom-sheet Tier-2 security approval whenever desktop requests elevation
  */
 class MainActivity : AppCompatActivity() {
 
@@ -54,8 +59,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hub: RosieSessionHub
 
     private lateinit var auraBackdrop: RosieAuraBackdrop
-    private lateinit var statusDot: RosieStatusDot
-    private lateinit var statusText: TextView
+    private lateinit var mainColumn: LinearLayout
     private lateinit var contentFrame: FrameLayout
     private lateinit var navBar: RosieNavBar
 
@@ -84,7 +88,7 @@ class MainActivity : AppCompatActivity() {
             rttMs: Double,
             error: String?,
         ) {
-            refreshHeaderStatus()
+            chatView.updateConnectionHint()
             settingsView.refresh()
         }
 
@@ -94,6 +98,15 @@ class MainActivity : AppCompatActivity() {
 
         override fun onChatUpdated() {
             chatView.renderMessages()
+        }
+
+        override fun onStreamingReplyUpdated(partialText: String) {
+            chatView.renderStreamingReply(partialText)
+        }
+
+        override fun onPreviewUpdated(msg: VwpProtocol.PreviewMsg?) {
+            chatView.renderLivePreview(msg)
+            controlView.renderLivePreview(msg)
         }
 
         override fun onMascotStateChanged(state: MascotState, whisper: String) {
@@ -129,7 +142,13 @@ class MainActivity : AppCompatActivity() {
 
         override fun onSpeakerUpdated(ctx: VwpProtocol.SpeakerCtxMsg) {
             spacesView.homeProfilesView.render()
-            refreshHeaderStatus()
+        }
+
+        override fun onServerSyncUpdated() {
+            controlView.renderAgentSnap(hub.agentSnap)
+            controlView.renderWorkflows()
+            spacesView.render()
+            settingsView.refresh()
         }
 
         override fun onRemoteDictationResult(text: String) {
@@ -144,11 +163,24 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // True edge-to-edge obsidian window with light-on-dark system bar icons
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        WindowCompat.getInsetsController(window, window.decorView)?.apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
         hub = RosieSessionHub(this)
         hub.addObserver(hubObserver)
         RosiePalettes.setCustomColors(hub.cfg.customColor0, hub.cfg.customColor1, hub.cfg.customColor2)
 
-        setContentView(buildShell())
+        val root = buildShell()
+        setContentView(root)
+        applySafeInsets(root)
+
         handleIncomingIntent(intent)
         applyThemeAcrossViews()
         hub.start()
@@ -162,9 +194,10 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         hub.reloadConfig(reconnectIfNeeded = false)
+        if (hub.connected) hub.syncFromServer()
         auraBackdrop.setActive(true)
         setActiveTabAnim(true)
-        refreshHeaderStatus()
+        chatView.updateConnectionHint()
         settingsView.refresh()
     }
 
@@ -180,6 +213,23 @@ class MainActivity : AppCompatActivity() {
         hub.shutdown()
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun applySafeInsets(root: View) {
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeOpen = ime.bottom > sys.bottom + RosieTokens.dp(this, 48f)
+
+            val topPad = sys.top + RosieTokens.dp(this, 4f)
+            val bottomPad = max(sys.bottom, ime.bottom)
+            mainColumn.setPadding(sys.left, topPad, sys.right, bottomPad)
+
+            // Hide bottom nav while soft keyboard is raised so composers sit flush with zero clipping!
+            navBar.visibility = if (imeOpen) View.GONE else View.VISIBLE
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -207,6 +257,8 @@ class MainActivity : AppCompatActivity() {
     private fun buildShell(): View {
         val frame = FrameLayout(this).apply {
             setBackgroundColor(RosieTokens.CANVAS)
+            clipChildren = false
+            clipToPadding = false
         }
 
         auraBackdrop = RosieAuraBackdrop(this).apply {
@@ -218,8 +270,10 @@ class MainActivity : AppCompatActivity() {
         frame.addView(auraBackdrop)
 
         val maxColW = minOf(resources.displayMetrics.widthPixels, RosieTokens.dp(this, 560f))
-        val column = LinearLayout(this).apply {
+        mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             layoutParams = FrameLayout.LayoutParams(
                 maxColW,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -227,51 +281,10 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        val g = RosieTokens.dp(this, RosieTokens.Space.GUTTER)
-
-        // Quiet borderless header
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(g, RosieTokens.dp(this@MainActivity, 14f), g, RosieTokens.dp(this@MainActivity, 10f))
-        }
-        header.addView(TextView(this).apply {
-            text = "Rosie"
-            textSize = RosieTokens.Type.DISPLAY_SP
-            typeface = RosieTokens.Type.MEDIUM
-            setTextColor(RosieTokens.INK_PRIMARY)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-
-        val statusTouch = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(RosieTokens.dp(this@MainActivity, 8f), RosieTokens.dp(this@MainActivity, 6f), 0, RosieTokens.dp(this@MainActivity, 6f))
-            background = RosieComponents.borderlessRipple(this@MainActivity)
-            setOnClickListener {
-                if (!hub.cfg.isConfigured || !hub.connected) {
-                    selectTab(Tab.SETTINGS)
-                } else {
-                    hub.client.ping()
-                }
-            }
-        }
-        statusDot = RosieStatusDot(this).apply {
-            (layoutParams as LinearLayout.LayoutParams).rightMargin = RosieTokens.dp(this@MainActivity, 6f)
-        }
-        statusText = TextView(this).apply {
-            text = "Not paired"
-            textSize = 13f
-            typeface = RosieTokens.Type.MEDIUM
-            setTextColor(RosieTokens.INK_SECONDARY)
-        }
-        statusTouch.addView(statusDot)
-        statusTouch.addView(statusText)
-        header.addView(statusTouch)
-        column.addView(header)
-
-        // Workspace Content Container
+        // Full-bleed Workspace Content Container (zero redundant "Rosie" / "XXms" top header!)
         contentFrame = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
@@ -282,7 +295,13 @@ class MainActivity : AppCompatActivity() {
             permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
         }
 
-        chatView = ChatCompanionView(this, hub, reqMic, hasMic)
+        chatView = ChatCompanionView(
+            context = this,
+            hub = hub,
+            requestMicPermission = reqMic,
+            hasMicPermission = hasMic,
+            onOpenSettings = { selectTab(Tab.SETTINGS) },
+        )
         controlView = AgentStudioView(this, hub, hasMic, reqMic)
         spacesView = SpacesView(this, hub, hasMic, reqMic) { prompt ->
             selectTab(Tab.CHAT)
@@ -301,15 +320,15 @@ class MainActivity : AppCompatActivity() {
         contentFrame.addView(controlView)
         contentFrame.addView(spacesView)
         contentFrame.addView(settingsView)
-        column.addView(contentFrame)
+        mainColumn.addView(contentFrame)
 
-        // Borderless hairline bottom navigation bar (zero floating dock box!)
+        // Quiet hairline bottom navigation bar
         navBar = RosieNavBar(this, Tab.entries.map { it.label }) { idx ->
             selectTab(Tab.entries[idx])
         }
-        column.addView(navBar)
+        mainColumn.addView(navBar)
 
-        frame.addView(column)
+        frame.addView(mainColumn)
         selectTab(Tab.CHAT)
         return frame
     }
@@ -323,6 +342,9 @@ class MainActivity : AppCompatActivity() {
 
         navBar.select(tab.ordinal, animate = true)
         setActiveTabAnim(true)
+        if (hub.connected && (tab == Tab.CONTROL || tab == Tab.SPACES)) {
+            hub.syncFromServer()
+        }
         if (tab == Tab.SPACES) spacesView.render()
         if (tab == Tab.SETTINGS) settingsView.refresh()
     }
@@ -341,92 +363,58 @@ class MainActivity : AppCompatActivity() {
         controlView.refreshTheme()
         spacesView.refreshTheme()
         settingsView.refresh()
-        refreshHeaderStatus()
-    }
-
-    private fun refreshHeaderStatus() {
-        val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        when {
-            hub.connected -> {
-                val rtt = if (hub.rttMs > 0.0) " · ${hub.rttMs.toInt()} ms" else ""
-                val inc = if (hub.cfg.incognito) "Incognito" else "Online$rtt"
-                val col = if (hub.cfg.incognito) RosieTokens.INCOGNITO else RosieTokens.SAGE
-                statusDot.setColor(col)
-                statusText.text = inc
-                statusText.setTextColor(col)
-            }
-            hub.gameModePaused -> {
-                statusDot.setColor(RosieTokens.AMBER)
-                statusText.text = "Game mode"
-                statusText.setTextColor(RosieTokens.AMBER)
-            }
-            !hub.cfg.isConfigured -> {
-                statusDot.setColor(accent)
-                statusText.text = "Pair desktop"
-                statusText.setTextColor(accent)
-            }
-            else -> {
-                statusDot.setColor(RosieTokens.CORAL)
-                statusText.text = "Offline"
-                statusText.setTextColor(RosieTokens.CORAL)
-            }
-        }
     }
 
     private fun launchQrScanner() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            qrLauncher.launch(Intent(this, QrScanActivity::class.java))
-        } else {
-            permLauncher.launch(arrayOf(Manifest.permission.CAMERA))
-        }
+        qrLauncher.launch(Intent(this, QrScanActivity::class.java))
     }
 
     private fun applyPairingString(raw: String?) {
         val parsed = RosiePairUri.parse(raw)
         if (parsed == null) {
-            Toast.makeText(this, "Invalid rosie:// pairing link", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Invalid pairing link", Toast.LENGTH_SHORT).show()
             return
         }
-        hub.prefs.applyPairUri(parsed)
-        hub.reloadConfig(reconnectIfNeeded = true)
+        hub.updateConfig(reconnect = true) {
+            it.copy(host = parsed.host, port = parsed.port, token = parsed.token, certPin = parsed.certPin)
+        }
+        Toast.makeText(this, "Paired with ${parsed.host}:${parsed.port}", Toast.LENGTH_SHORT).show()
         runProbe()
     }
 
     private fun runProbe() {
-        val snap = hub.cfg
-        statusText.text = "Connecting…"
+        val cfg = hub.cfg
+        if (!cfg.isConfigured) {
+            Toast.makeText(this, "Enter host and token first", Toast.LENGTH_SHORT).show()
+            return
+        }
         scope.launch {
-            val res = withContext(Dispatchers.IO) { RosieClient.probe(snap, 3500L) }
+            val res = withContext(Dispatchers.IO) { RosieClient.probe(cfg) }
             if (res.ok) {
-                Toast.makeText(
-                    this@MainActivity,
-                    "Connected · ${res.serverModel} · ${res.rttMs.toInt()} ms",
-                    Toast.LENGTH_SHORT,
-                ).show()
-                hub.client.connect(snap)
+                Toast.makeText(this@MainActivity, "Connected (${res.rttMs.toInt()} ms)", Toast.LENGTH_SHORT).show()
+                hub.client.connect(cfg)
             } else {
-                Toast.makeText(this@MainActivity, res.error.ifBlank { "Connection failed" }, Toast.LENGTH_SHORT).show()
-                refreshHeaderStatus()
-                settingsView.refresh()
+                Toast.makeText(this@MainActivity, res.error ?: "Connection failed", Toast.LENGTH_LONG).show()
             }
+            settingsView.refresh()
         }
     }
 
     private fun showGlobalApprovalSheet(req: VwpProtocol.ApprovalReqMsg) {
         dismissApprovalSheet()
-        val detail = listOf(req.target, req.detail).filter { it.isNotBlank() }.joinToString("\n")
         approvalSheet = RosieComponents.showBottomSheet(
-            ctx = this,
-            title = "Tier-2 approval required",
+            this,
+            title = "Tier-2 approval",
             subtitle = req.action,
             cancelable = false,
         ) { body, dismiss ->
-            if (detail.isNotBlank()) {
+            if (req.target.isNotBlank() || req.detail.isNotBlank()) {
                 body.addView(TextView(this).apply {
-                    text = detail
+                    text = listOf(req.target, req.detail).filter { it.isNotBlank() }.joinToString("\n")
                     textSize = RosieTokens.Type.SUBTITLE_SP
                     setTextColor(RosieTokens.INK_SECONDARY)
-                    setPadding(0, 0, 0, RosieTokens.dp(this@MainActivity, 12f))
+                    setLineSpacing(0f, 1.35f)
+                    setPadding(0, 0, 0, RosieTokens.dp(this@MainActivity, 14f))
                 })
             }
             val codeWrap = RosieComponents.underlineInput(
@@ -454,7 +442,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dismissApprovalSheet() {
-        approvalSheet?.dismiss()
+        try {
+            approvalSheet?.dismiss()
+        } catch (_: Throwable) {
+        }
         approvalSheet = null
     }
 

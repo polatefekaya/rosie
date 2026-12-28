@@ -4491,23 +4491,35 @@ static bool execute_chat_micro_tool(RosieLinuxAgent *la, const char *tool, const
 }
 
 typedef struct {
-    RosieLinuxAgent *la;
-    uint64_t         cancel_gen;
-    int64_t          last_push_us;
-    size_t           spoken_len;
-    bool             suppress_tts;
-    char             spoken_prefix[1024];
+    RosieLinuxAgent        *la;
+    uint64_t                cancel_gen;
+    int64_t                 last_push_us;
+    size_t                  spoken_len;
+    bool                    suppress_tts;
+    bool                    headless_remote;
+    RosieLinuxRemoteDeltaCb remote_delta_cb;
+    void                   *remote_delta_ud;
+    char                    last_remote_say[1024];
+    char                    spoken_prefix[1024];
 } ChatStreamPushCtx;
 
 static void on_chat_stream_partial(const char *partial_raw, void *ud) {
     ChatStreamPushCtx *sc = (ChatStreamPushCtx *)ud;
     if (!sc || !sc->la || !partial_raw || !*partial_raw) return;
-    if (agent_chat_turn_cancelled(sc->la, sc->cancel_gen)) return;
+    if (!sc->headless_remote && agent_chat_turn_cancelled(sc->la, sc->cancel_gen)) return;
     int64_t now = rosie_time_monotonic_us();
     if (sc->last_push_us > 0 && (now - sc->last_push_us) < 32000LL) return;
 
     char clean[1024] = "";
     if (!rosie_chat_extract_streaming_say(partial_raw, clean, sizeof(clean))) return;
+    if (sc->headless_remote) {
+        if (sc->remote_delta_cb && clean[0] && strcmp(clean, sc->last_remote_say) != 0) {
+            sc->last_push_us = now;
+            rosie_strlcpy(sc->last_remote_say, clean, sizeof(sc->last_remote_say));
+            sc->remote_delta_cb(clean, sc->remote_delta_ud);
+        }
+        return;
+    }
     if (agent_chat_turn_cancelled(sc->la, sc->cancel_gen)) return;
 
     sc->last_push_us = now;
@@ -5589,16 +5601,18 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
     }
 }
 
-static bool agent_chat_turn_impl(RosieLinuxAgent  *la,
-                                 const char       *user_utterance,
-                                 const char       *lang_ovr,
-                                 const float      *pcm_opt,
-                                 size_t            n_pcm,
-                                 float             mic_rms,
-                                 bool              echo_bleed,
-                                 bool              headless_remote,
-                                 RosieChatReply   *reply_out,
-                                 RosieTurnOutcome *outcome_out_opt) {
+static bool agent_chat_turn_impl(RosieLinuxAgent        *la,
+                                 const char             *user_utterance,
+                                 const char             *lang_ovr,
+                                 const float            *pcm_opt,
+                                 size_t                  n_pcm,
+                                 float                   mic_rms,
+                                 bool                    echo_bleed,
+                                 bool                    headless_remote,
+                                 RosieLinuxRemoteDeltaCb remote_delta_cb,
+                                 void                   *remote_delta_ud,
+                                 RosieChatReply         *reply_out,
+                                 RosieTurnOutcome       *outcome_out_opt) {
     if (!la || !user_utterance || !*user_utterance || !reply_out) return false;
     memset(reply_out, 0, sizeof(*reply_out));
     if (outcome_out_opt) memset(outcome_out_opt, 0, sizeof(*outcome_out_opt));
@@ -5967,12 +5981,16 @@ static bool agent_chat_turn_impl(RosieLinuxAgent  *la,
 
             ChatStreamPushCtx sctx;
             memset(&sctx, 0, sizeof(sctx));
-            sctx.la           = la;
-            sctx.cancel_gen   = turn_cancel_gen;
-            sctx.suppress_tts = silent_tts;
+            sctx.la              = la;
+            sctx.cancel_gen      = turn_cancel_gen;
+            sctx.suppress_tts    = silent_tts;
+            sctx.headless_remote = headless_remote;
+            sctx.remote_delta_cb = remote_delta_cb;
+            sctx.remote_delta_ud = remote_delta_ud;
+            bool use_stream_cb = !headless_remote || (remote_delta_cb != NULL);
             ok = lx_decide_next_stream(la, rosie_chat_system_prompt(), prompt,
-                                       headless_remote ? NULL : on_chat_stream_partial,
-                                       headless_remote ? NULL : &sctx, raw, 2048u) &&
+                                       use_stream_cb ? on_chat_stream_partial : NULL,
+                                       use_stream_cb ? &sctx : NULL, raw, 2048u) &&
                  (headless_remote || !agent_chat_turn_cancelled(la, turn_cancel_gen)) &&
                  rosie_chat_parse_reply(raw, reply_out);
 
@@ -6012,13 +6030,16 @@ static bool agent_chat_turn_impl(RosieLinuxAgent  *la,
                                                    umem_opt, self_opt, vis_ans, prompt, 8192u);
                     pthread_mutex_unlock(&la->chat_mu);
                     RosieChatReply vis_rep;
-                    sctx2.la           = la;
-                    sctx2.cancel_gen   = turn_cancel_gen;
-                    sctx2.suppress_tts = silent_tts;
+                    sctx2.la              = la;
+                    sctx2.cancel_gen      = turn_cancel_gen;
+                    sctx2.suppress_tts    = silent_tts;
+                    sctx2.headless_remote = headless_remote;
+                    sctx2.remote_delta_cb = remote_delta_cb;
+                    sctx2.remote_delta_ud = remote_delta_ud;
                     final_sctx = &sctx2;
                     bool got_vis = lx_decide_next_stream(la, rosie_chat_system_prompt(), prompt,
-                                                         headless_remote ? NULL : on_chat_stream_partial,
-                                                         headless_remote ? NULL : &sctx2, raw, 2048u) &&
+                                                         use_stream_cb ? on_chat_stream_partial : NULL,
+                                                         use_stream_cb ? &sctx2 : NULL, raw, 2048u) &&
                                    (headless_remote || !agent_chat_turn_cancelled(la, turn_cancel_gen)) &&
                                    rosie_chat_parse_reply(raw, &vis_rep);
                     if (got_vis && !rosie_chat_reply_is_look_filler(&vis_rep)) {
@@ -6295,11 +6316,11 @@ bool rosie_linux_agent_chat_turn_ex(RosieLinuxAgent  *la,
                                     RosieChatReply   *reply_out,
                                     RosieTurnOutcome *outcome_out_opt) {
     return agent_chat_turn_impl(la, user_utterance, NULL, pcm_opt, n_pcm, mic_rms, echo_bleed,
-                                false, reply_out, outcome_out_opt);
+                                false, NULL, NULL, reply_out, outcome_out_opt);
 }
 
 bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance, RosieChatReply *reply_out) {
-    return agent_chat_turn_impl(la, user_utterance, NULL, NULL, 0u, 0.0f, false, false, reply_out, NULL);
+    return agent_chat_turn_impl(la, user_utterance, NULL, NULL, 0u, 0.0f, false, false, NULL, NULL, reply_out, NULL);
 }
 
 void rosie_linux_agent_remote_chat_start(RosieLinuxAgent *la, const char *lang) {
@@ -6330,7 +6351,493 @@ bool rosie_linux_agent_chat_turn_remote(RosieLinuxAgent *la,
                                         const char      *lang_opt,
                                         RosieChatReply  *reply_out) {
     return agent_chat_turn_impl(la, user_utterance, lang_opt, NULL, 0u, 0.0f, false,
-                                true, reply_out, NULL);
+                                true, NULL, NULL, reply_out, NULL);
+}
+
+bool rosie_linux_agent_chat_turn_remote_stream(RosieLinuxAgent        *la,
+                                               const char             *user_utterance,
+                                               const char             *lang_opt,
+                                               RosieLinuxRemoteDeltaCb on_delta,
+                                               void                   *delta_ud,
+                                               RosieChatReply         *reply_out) {
+    return agent_chat_turn_impl(la, user_utterance, lang_opt, NULL, 0u, 0.0f, false,
+                                true, on_delta, delta_ud, reply_out, NULL);
+}
+
+/* ---------- Milestone 82: Owner-Authenticated Companion Sync & Real-Data RPC ---------- */
+
+static void rpc_json_kv_str(RosieStr *sb, bool *first, const char *key, const char *val) {
+    if (!*first) rosie_str_append_char(sb, ',');
+    *first = false;
+    rosie_str_append_char(sb, '"');
+    rosie_str_append(sb, key);
+    rosie_str_append(sb, "\":\"");
+    rosie_json_append_escaped(sb, val ? val : "");
+    rosie_str_append_char(sb, '"');
+}
+
+static void rpc_json_kv_bool(RosieStr *sb, bool *first, const char *key, bool val) {
+    if (!*first) rosie_str_append_char(sb, ',');
+    *first = false;
+    rosie_str_append_fmt(sb, "\"%s\":%s", key, val ? "true" : "false");
+}
+
+static void rpc_json_kv_int(RosieStr *sb, bool *first, const char *key, long long val) {
+    if (!*first) rosie_str_append_char(sb, ',');
+    *first = false;
+    rosie_str_append_fmt(sb, "\"%s\":%lld", key, val);
+}
+
+static size_t rpc_split_pipes(const char *s, char parts[][256], size_t max_parts) {
+    if (!s || max_parts == 0u) return 0u;
+    size_t count = 0u;
+    const char *p = s;
+    while (count < max_parts) {
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        if (len >= 256u) len = 255u;
+        memcpy(parts[count], p, len);
+        parts[count][len] = '\0';
+        count++;
+        if (!bar) break;
+        p = bar + 1;
+    }
+    return count;
+}
+
+static void rpc_make_owner_authz(RosieLinuxAgent *la, RosieAuthzCtx *authz) {
+    char *dd = rosie_user_data_dir();
+    char *rd = dd ? rosie_fs_join(dd, "rosie") : NULL;
+    rosie_authz_ctx_init(authz, "owner", ROSIE_ROLE_OWNER, rd ? rd : "");
+    free(rd);
+    free(dd);
+    authz->incognito = rosie_linux_agent_is_incognito(la);
+}
+
+static void rpc_build_sync_json(RosieLinuxAgent *la, char *out, size_t out_cap) {
+    RosieStr sb;
+    rosie_str_init(&sb, 4096u);
+    rosie_str_append_char(&sb, '{');
+
+    /* 1) Live Desktop Agent Snapshot */
+    RosieAgentSnapshot asnap;
+    rosie_linux_agent_get_snapshot(la, &asnap);
+    rosie_str_append(&sb, "\"agent\":{");
+    bool af = true;
+    rpc_json_kv_int(&sb, &af, "state", (long long)asnap.state);
+    rpc_json_kv_str(&sb, &af, "stateName", rosie_agent_state_name(asnap.state));
+    rpc_json_kv_int(&sb, &af, "step", (long long)asnap.step);
+    rpc_json_kv_int(&sb, &af, "maxSteps", (long long)asnap.max_steps);
+    rpc_json_kv_str(&sb, &af, "channel", asnap.channel);
+    rpc_json_kv_str(&sb, &af, "statusLine", asnap.status_line);
+    rpc_json_kv_str(&sb, &af, "promptText", asnap.prompt_text);
+    rpc_json_kv_str(&sb, &af, "lastNotice", asnap.last_notice);
+    rosie_str_append_char(&sb, '}');
+
+    /* 2) Real Desktop Workflows */
+    rosie_str_append(&sb, ",\"workflows\":[");
+    RosieWorkflowStore *wstore = (RosieWorkflowStore *)calloc(1u, sizeof(RosieWorkflowStore));
+    if (wstore) {
+        char *wdir = rosie_workflow_default_dir();
+        if (wdir) {
+            uint32_t nw = rosie_workflow_load_dir(wstore, wdir);
+            for (uint32_t i = 0u; i < nw; i++) {
+                const RosieWorkflow *w = &wstore->items[i];
+                if (i > 0u) rosie_str_append_char(&sb, ',');
+                rosie_str_append_char(&sb, '{');
+                bool wf = true;
+                rpc_json_kv_str(&sb, &wf, "slug", w->slug);
+                rpc_json_kv_str(&sb, &wf, "name", w->name);
+                rpc_json_kv_str(&sb, &wf, "description", w->description);
+                rpc_json_kv_str(&sb, &wf, "lane", rosie_workflow_lane_name(w->lane));
+                rpc_json_kv_str(&sb, &wf, "schedule", w->schedule);
+                rpc_json_kv_bool(&sb, &wf, "enabled", w->enabled);
+                rpc_json_kv_int(&sb, &wf, "stepsCount", (long long)w->n_steps);
+                rosie_str_append_char(&sb, '}');
+            }
+            free(wdir);
+        }
+        free(wstore);
+    }
+    rosie_str_append_char(&sb, ']');
+
+    /* 3) Real Smart Home (Simultaneous MQTT + Home Assistant) */
+    RosieIotConfig icfg;
+    rosie_iot_config_init(&icfg);
+    (void)rosie_iot_config_load(NULL, &icfg);
+    rosie_str_append(&sb, ",\"iot\":{");
+    bool i_f = true;
+    rpc_json_kv_bool(&sb, &i_f, "enabled", icfg.enabled);
+    rpc_json_kv_bool(&sb, &i_f, "mqttEnabled", icfg.mqtt_enabled);
+    rpc_json_kv_bool(&sb, &i_f, "haEnabled", icfg.ha_enabled);
+    rpc_json_kv_str(&sb, &i_f, "mqttHost", icfg.mqtt_host);
+    rpc_json_kv_int(&sb, &i_f, "mqttPort", (long long)icfg.mqtt_port);
+    rpc_json_kv_str(&sb, &i_f, "haUrl", icfg.ha_url);
+    rpc_json_kv_bool(&sb, &i_f, "hasHaToken", icfg.ha_token[0] != '\0');
+    rpc_json_kv_str(&sb, &i_f, "defaultRoom", icfg.default_room);
+    rosie_str_append(&sb, ",\"devices\":[");
+    pthread_mutex_lock(&la->iot_mu);
+    (void)agent_iot_reload_if_changed(&la->iot_hub, &la->iot_rt);
+    for (size_t i = 0u; i < icfg.device_count; i++) {
+        const RosieIotDevice *d = &icfg.devices[i];
+        bool live_on = d->state_on;
+        const char *live_str = d->state_str;
+        for (size_t j = 0u; j < la->iot_hub.count; j++) {
+            if (rosie_str_ieq(la->iot_hub.devices[j].id, d->id)) {
+                live_on = la->iot_hub.devices[j].state_on;
+                if (la->iot_hub.devices[j].state_str[0]) live_str = la->iot_hub.devices[j].state_str;
+                break;
+            }
+        }
+        if (i > 0u) rosie_str_append_char(&sb, ',');
+        rosie_str_append_char(&sb, '{');
+        bool df = true;
+        rpc_json_kv_str(&sb, &df, "id", d->id);
+        rpc_json_kv_str(&sb, &df, "name", d->name);
+        rpc_json_kv_str(&sb, &df, "room", d->room);
+        rpc_json_kv_str(&sb, &df, "kind", rosie_iot_dev_kind_name(d->kind));
+        rpc_json_kv_bool(&sb, &df, "stateOn", live_on);
+        rpc_json_kv_str(&sb, &df, "stateStr", live_str);
+        rpc_json_kv_str(&sb, &df, "mqttTopic", d->mqtt_cmd_topic);
+        rpc_json_kv_str(&sb, &df, "haEntity", d->ha_entity_id);
+        rosie_str_append_char(&sb, '}');
+    }
+    pthread_mutex_unlock(&la->iot_mu);
+    rosie_str_append(&sb, "]}");
+    rosie_iot_config_clear(&icfg);
+
+    /* 4) Real Voice Profiles (`speakers.json`) */
+    rosie_str_append(&sb, ",\"profiles\":[");
+    char active_spk[64] = "";
+    pthread_mutex_lock(&la->identity_mu);
+    agent_reload_spk_vault_locked(la);
+    if (la->has_last_outcome && la->last_outcome.authz.identity_id[0]) {
+        rosie_strlcpy(active_spk, la->last_outcome.authz.identity_id, sizeof(active_spk));
+    } else {
+        const RosieSpeakerProfile *ow = rosie_spk_vault_find_owner(&la->spk_vault, NULL);
+        if (ow && ow->name[0]) rosie_strlcpy(active_spk, ow->name, sizeof(active_spk));
+    }
+    for (size_t i = 0u; i < la->spk_vault.count; i++) {
+        const RosieSpeakerProfile *p = &la->spk_vault.items[i];
+        if (i > 0u) rosie_str_append_char(&sb, ',');
+        rosie_str_append_char(&sb, '{');
+        bool pf = true;
+        rpc_json_kv_str(&sb, &pf, "name", p->name);
+        rpc_json_kv_str(&sb, &pf, "role", rosie_role_name(p->role));
+        rpc_json_kv_int(&sb, &pf, "samples", (long long)p->total_samples);
+        rpc_json_kv_str(&sb, &pf, "lang", p->preferred_lang[0] ? p->preferred_lang : "en");
+        rpc_json_kv_str(&sb, &pf, "voice", p->tts_voice[0] ? p->tts_voice : "F1");
+        rpc_json_kv_str(&sb, &pf, "backend", p->backend);
+        rosie_str_append_char(&sb, '}');
+    }
+    pthread_mutex_unlock(&la->identity_mu);
+    rosie_str_append_char(&sb, ']');
+    rosie_str_append(&sb, ",\"activeSpeaker\":\"");
+    rosie_json_append_escaped(&sb, active_spk);
+    rosie_str_append_char(&sb, '"');
+
+    /* 5) Real Desktop Settings Snapshot */
+    VoxConfig csnap;
+    agent_clone_config(la, &csnap);
+    rosie_str_append(&sb, ",\"settings\":{");
+    bool sf = true;
+    rpc_json_kv_str(&sb, &sf, "lang", csnap.primary_language ? csnap.primary_language : "en");
+    rpc_json_kv_str(&sb, &sf, "secondaryLang", csnap.secondary_language ? csnap.secondary_language : "tr");
+    rpc_json_kv_str(&sb, &sf, "palette", vox_palette_name(csnap.palette));
+    rpc_json_kv_str(&sb, &sf, "ttsVoice", csnap.tts_voice ? csnap.tts_voice : "F1");
+    rpc_json_kv_int(&sb, &sf, "ttsSpeedX100", (long long)(csnap.tts_speed * 100.0 + 0.5));
+    rpc_json_kv_bool(&sb, &sf, "incognito", rosie_linux_agent_is_incognito(la));
+    rpc_json_kv_bool(&sb, &sf, "locked", rosie_linux_agent_is_locked(la));
+    rpc_json_kv_bool(&sb, &sf, "wakeEnabled", csnap.wake_enabled);
+    vox_config_clear(&csnap);
+    rosie_str_append_char(&sb, '}');
+
+    /* 6) Real Drop-Vault Overview */
+    RosieAuthzCtx authz;
+    rpc_make_owner_authz(la, &authz);
+    char vbuf[8192] = "";
+    const uint8_t *ek = la->has_enc_key ? la->enc_key : NULL;
+    (void)rosie_runtime_vault_search_or_overview(&authz, ek, "", vbuf, sizeof(vbuf));
+    rosie_str_append(&sb, ",\"vaultOverview\":\"");
+    rosie_json_append_escaped(&sb, vbuf);
+    rosie_str_append_char(&sb, '"');
+
+    rosie_str_append_char(&sb, '}');
+    rosie_strlcpy(out, sb.data ? sb.data : "{}", out_cap);
+    rosie_str_clear(&sb);
+}
+
+bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
+                                     const char      *query,
+                                     char            *out,
+                                     size_t           out_cap) {
+    if (!la || !out || out_cap < 4u) return false;
+    out[0] = '\0';
+    const char *q = query ? query : "";
+    while (*q == ' ' || *q == '\t') q++;
+
+    if (strcmp(q, "@sync:all") == 0) {
+        rpc_build_sync_json(la, out, out_cap);
+        return true;
+    }
+
+    if (strncmp(q, "@op:", 4u) == 0) {
+        char parts[8][256];
+        memset(parts, 0, sizeof(parts));
+        size_t np = rpc_split_pipes(q + 4, parts, 8u);
+        const char *op = parts[0];
+
+        if (strcmp(op, "iot_toggle") == 0 && np >= 2u && parts[1][0]) {
+            RosieAuthzCtx authz;
+            rpc_make_owner_authz(la, &authz);
+            RosieIotResult ires;
+            memset(&ires, 0, sizeof(ires));
+            bool dispatched = false;
+            bool toggled = false;
+            pthread_mutex_lock(&la->iot_mu);
+            (void)agent_iot_reload_if_changed(&la->iot_hub, &la->iot_rt);
+            if (la->iot_hub.enabled) {
+                dispatched = rosie_iot_execute(&la->iot_hub, &authz, parts[1], NULL, "toggle", NULL, &ires);
+            }
+            if (dispatched) {
+                toggled = true;
+            } else {
+                for (size_t i = 0u; i < la->iot_hub.count; i++) {
+                    if (rosie_str_ieq(la->iot_hub.devices[i].id, parts[1]) ||
+                        rosie_str_ieq(la->iot_hub.devices[i].name, parts[1])) {
+                        la->iot_hub.devices[i].state_on = !la->iot_hub.devices[i].state_on;
+                        rosie_strlcpy(la->iot_hub.devices[i].state_str,
+                                      la->iot_hub.devices[i].state_on ? "on" : "off",
+                                      sizeof(la->iot_hub.devices[i].state_str));
+                        toggled = true;
+                        break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&la->iot_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return toggled;
+        }
+
+        if (strcmp(op, "iot_add") == 0 && np >= 4u && parts[1][0]) {
+            RosieIotConfig icfg;
+            rosie_iot_config_init(&icfg);
+            (void)rosie_iot_config_load(NULL, &icfg);
+            RosieIotDevice dev;
+            memset(&dev, 0, sizeof(dev));
+            rosie_workflow_slugify(parts[1], dev.id, sizeof(dev.id));
+            if (!dev.id[0]) rosie_strlcpy(dev.id, "device", sizeof(dev.id));
+            rosie_strlcpy(dev.name, parts[1], sizeof(dev.name));
+            rosie_strlcpy(dev.room, parts[2][0] ? parts[2] : "Office", sizeof(dev.room));
+            dev.kind = rosie_iot_dev_kind_parse(parts[3]);
+            if (np >= 5u && parts[4][0]) {
+                if (strchr(parts[4], '/')) {
+                    rosie_strlcpy(dev.mqtt_cmd_topic, parts[4], sizeof(dev.mqtt_cmd_topic));
+                } else {
+                    rosie_strlcpy(dev.ha_entity_id, parts[4], sizeof(dev.ha_entity_id));
+                }
+            }
+            rosie_strlcpy(dev.state_str, "off", sizeof(dev.state_str));
+            bool ok = rosie_iot_config_upsert_device(&icfg, &dev) &&
+                      rosie_iot_config_save(NULL, &icfg);
+            pthread_mutex_lock(&la->iot_mu);
+            (void)agent_iot_reload_if_changed(&la->iot_hub, &la->iot_rt);
+            (void)rosie_iot_hub_apply_config(&la->iot_hub, &icfg);
+            pthread_mutex_unlock(&la->iot_mu);
+            rosie_iot_config_clear(&icfg);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+
+        if (strcmp(op, "iot_remove") == 0 && np >= 2u && parts[1][0]) {
+            RosieIotConfig icfg;
+            rosie_iot_config_init(&icfg);
+            bool ok = false;
+            if (rosie_iot_config_load(NULL, &icfg)) {
+                size_t w = 0u;
+                for (size_t i = 0u; i < icfg.device_count; i++) {
+                    if (rosie_str_ieq(icfg.devices[i].id, parts[1]) ||
+                        rosie_str_ieq(icfg.devices[i].name, parts[1])) {
+                        ok = true;
+                        continue;
+                    }
+                    if (w != i) icfg.devices[w] = icfg.devices[i];
+                    w++;
+                }
+                icfg.device_count = w;
+                if (ok) ok = rosie_iot_config_save(NULL, &icfg);
+                pthread_mutex_lock(&la->iot_mu);
+                (void)agent_iot_reload_if_changed(&la->iot_hub, &la->iot_rt);
+                (void)rosie_iot_hub_apply_config(&la->iot_hub, &icfg);
+                pthread_mutex_unlock(&la->iot_mu);
+            }
+            rosie_iot_config_clear(&icfg);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+
+        if (strcmp(op, "iot_config") == 0 && np >= 6u) {
+            RosieIotConfig icfg;
+            rosie_iot_config_init(&icfg);
+            (void)rosie_iot_config_load(NULL, &icfg);
+            icfg.mqtt_enabled = (parts[1][0] == '1' || rosie_str_ieq(parts[1], "true"));
+            rosie_strlcpy(icfg.mqtt_host, parts[2], sizeof(icfg.mqtt_host));
+            int pnum = atoi(parts[3]);
+            icfg.mqtt_port = (pnum >= 1 && pnum <= 65535) ? pnum : 1883;
+            icfg.ha_enabled = (parts[4][0] == '1' || rosie_str_ieq(parts[4], "true"));
+            rosie_strlcpy(icfg.ha_url, parts[5], sizeof(icfg.ha_url));
+            if (np >= 7u && parts[6][0] && strcmp(parts[6], "__KEEP__") != 0) {
+                rosie_strlcpy(icfg.ha_token, parts[6], sizeof(icfg.ha_token));
+            }
+            rosie_iot_config_sync_flags(&icfg);
+            bool ok = rosie_iot_config_save(NULL, &icfg);
+            pthread_mutex_lock(&la->iot_mu);
+            (void)agent_iot_reload_if_changed(&la->iot_hub, &la->iot_rt);
+            (void)rosie_iot_hub_apply_config(&la->iot_hub, &icfg);
+            pthread_mutex_unlock(&la->iot_mu);
+            rosie_iot_config_clear(&icfg);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+
+        if (strcmp(op, "iot_discover") == 0) {
+            RosieIotConfig icfg;
+            rosie_iot_config_init(&icfg);
+            (void)rosie_iot_config_load(NULL, &icfg);
+            char sum[256] = "";
+            int n = rosie_iot_discover_live(&icfg, sum, sizeof(sum));
+            if (n > 0) {
+                (void)rosie_iot_config_save(NULL, &icfg);
+                pthread_mutex_lock(&la->iot_mu);
+                (void)rosie_iot_hub_apply_config(&la->iot_hub, &icfg);
+                pthread_mutex_unlock(&la->iot_mu);
+            }
+            rosie_iot_config_clear(&icfg);
+            rpc_build_sync_json(la, out, out_cap);
+            return n >= 0;
+        }
+
+        if (strcmp(op, "wf_run") == 0 && np >= 2u && parts[1][0]) {
+            bool ok = rosie_linux_agent_run_workflow(la, parts[1], false, false);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "wf_dry") == 0 && np >= 2u && parts[1][0]) {
+            bool ok = rosie_linux_agent_run_workflow(la, parts[1], true, false);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "wf_stop") == 0) {
+            (void)rosie_linux_agent_stop_workflow(la, (np >= 2u && parts[1][0]) ? parts[1] : NULL);
+            rpc_build_sync_json(la, out, out_cap);
+            return true;
+        }
+        if (strcmp(op, "wf_delete") == 0 && np >= 2u && parts[1][0]) {
+            bool ok = false;
+            RosieWorkflowStore *wstore = (RosieWorkflowStore *)calloc(1u, sizeof(RosieWorkflowStore));
+            char *wdir = rosie_workflow_default_dir();
+            if (wstore && wdir) {
+                (void)rosie_workflow_load_dir(wstore, wdir);
+                const RosieWorkflow *wf = rosie_workflow_find(wstore, parts[1]);
+                if (wf && wf->path[0]) ok = rosie_workflow_delete(wf->path);
+            }
+            free(wdir);
+            free(wstore);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "wf_save") == 0 && np >= 2u && parts[1][0]) {
+            RosieWorkflow *wf = (RosieWorkflow *)calloc(1u, sizeof(RosieWorkflow));
+            char *wdir = rosie_workflow_default_dir();
+            bool ok = false;
+            if (wf && wdir) {
+                (void)rosie_fs_mkdir_p(wdir);
+                rosie_workflow_slugify(parts[1], wf->slug, sizeof(wf->slug));
+                if (!wf->slug[0]) rosie_strlcpy(wf->slug, "workflow", sizeof(wf->slug));
+                snprintf(wf->path, sizeof(wf->path), "%s/%s.yaml", wdir, wf->slug);
+                rosie_strlcpy(wf->name, parts[1], sizeof(wf->name));
+                if (np >= 3u) rosie_strlcpy(wf->description, parts[2], sizeof(wf->description));
+                if (np >= 4u) rosie_strlcpy(wf->schedule, parts[3], sizeof(wf->schedule));
+                wf->enabled = true;
+                wf->lane = (np >= 5u && rosie_str_ieq(parts[4], "native_fg"))
+                    ? ROSIE_WF_LANE_NATIVE_FG : ROSIE_WF_LANE_BROWSER_BG;
+                wf->n_steps = 1u;
+                rosie_strlcpy(wf->steps[0].id, "step_1", sizeof(wf->steps[0].id));
+                wf->steps[0].kind = ROSIE_WF_STEP_THINK;
+                rosie_strlcpy(wf->steps[0].prompt,
+                              wf->description[0] ? wf->description : wf->name,
+                              sizeof(wf->steps[0].prompt));
+                rosie_strlcpy(wf->steps[0].into_var, "result", sizeof(wf->steps[0].into_var));
+                ok = rosie_workflow_save_file(wf);
+            }
+            free(wdir);
+            free(wf);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+
+        if (strcmp(op, "profile_rename") == 0 && np >= 3u && parts[1][0] && parts[2][0]) {
+            pthread_mutex_lock(&la->identity_mu);
+            agent_reload_spk_vault_locked(la);
+            bool ok = rosie_spk_vault_rename(&la->spk_vault, parts[1], parts[2]) &&
+                      la->spk_vault_path[0] &&
+                      rosie_spk_vault_save(&la->spk_vault, la->spk_vault_path);
+            if (ok) la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+            pthread_mutex_unlock(&la->identity_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "profile_role") == 0 && np >= 3u && parts[1][0] && parts[2][0]) {
+            RosieRole role = rosie_role_parse(parts[2]);
+            pthread_mutex_lock(&la->identity_mu);
+            agent_reload_spk_vault_locked(la);
+            bool ok = rosie_spk_vault_set_role(&la->spk_vault, parts[1], role) &&
+                      la->spk_vault_path[0] &&
+                      rosie_spk_vault_save(&la->spk_vault, la->spk_vault_path);
+            if (ok) la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+            pthread_mutex_unlock(&la->identity_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "profile_prefs") == 0 && np >= 4u && parts[1][0]) {
+            pthread_mutex_lock(&la->identity_mu);
+            agent_reload_spk_vault_locked(la);
+            bool ok = rosie_spk_vault_set_prefs(&la->spk_vault, parts[1],
+                                                parts[2][0] ? parts[2] : NULL,
+                                                parts[3][0] ? parts[3] : NULL) &&
+                      la->spk_vault_path[0] &&
+                      rosie_spk_vault_save(&la->spk_vault, la->spk_vault_path);
+            if (ok) la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+            pthread_mutex_unlock(&la->identity_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "profile_delete") == 0 && np >= 2u && parts[1][0]) {
+            pthread_mutex_lock(&la->identity_mu);
+            agent_reload_spk_vault_locked(la);
+            bool ok = rosie_spk_vault_delete(&la->spk_vault, parts[1]) &&
+                      la->spk_vault_path[0] &&
+                      rosie_spk_vault_save(&la->spk_vault, la->spk_vault_path);
+            if (ok) la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+            pthread_mutex_unlock(&la->identity_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+
+        snprintf(out, out_cap, "{\"ok\":false,\"error\":\"unknown op\"}");
+        return false;
+    }
+
+    /* Standard Drop-Vault search / overview (`""` or `"*"` lists all owner vault docs!) */
+    RosieAuthzCtx authz;
+    rpc_make_owner_authz(la, &authz);
+    const char *eff_q = (strcmp(q, "*") == 0) ? "" : q;
+    const uint8_t *ek = la->has_enc_key ? la->enc_key : NULL;
+    size_t n = rosie_runtime_vault_search_or_overview(&authz, ek, eff_q, out, out_cap);
+    if (n == 0u) {
+        rosie_strlcpy(out, "No matching documents in your Drop-Vault.", out_cap);
+    }
+    return true;
 }
 
 /* ---------- Milestone 52+54: Deterministic Hybrid Workflow Host & Native Crop Picker ---------- */
