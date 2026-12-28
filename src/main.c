@@ -42,7 +42,8 @@ static void print_help(void) {
         "  notice [title] [body]   Route a notification (or SWAYNC_* env) to the HUD\n"
         "  lang [toggle|primary|secondary|get]    Switch active spoken language with HUD animation\n"
         "  history [pick|paste <N>|--json|clear]  Browse, fuzzy-pick & paste, or clear history\n"
-        "  settings                Open the 144 Hz visual Quick-Settings HUD (arrow keys)\n"
+        "  menu | hub              Open the 144 Hz Rosie Main Menu Hub (Chat · Meeting · Vault · Profiles · Settings)\n"
+        "  settings [--direct]     Open Rosie Menu Hub (or jump straight to Settings with --direct)\n"
         "  skill [list|show|toggle|rm|dir|save|refine]  Manage Semantic Markdown voice skills\n"
         "  workflow [list|show|new|run|dry-run|resume|stop|pick-web|pick-native|schedule|status|rm]\n"
         "                          Deterministic hybrid browser/desktop workflows & voice studio\n"
@@ -314,7 +315,19 @@ int main(int argc, char **argv) {
     if (strcmp(subcmd, "notice") == 0)      return vox_cmd_notice(extra1, extra2, NULL);
     if (strcmp(subcmd, "lang") == 0)        return vox_cmd_lang(cfg_path, extra1);
     if (strcmp(subcmd, "history") == 0)     return vox_cmd_history(cfg_path, extra1, extra2);
-    if (strcmp(subcmd, "settings") == 0)    return vox_cmd_settings(cfg_path);
+    if (strcmp(subcmd, "menu") == 0 || strcmp(subcmd, "hub") == 0) {
+        return vox_cmd_settings_ex(cfg_path, false);
+    }
+    if (strcmp(subcmd, "settings") == 0) {
+        bool direct = false;
+        for (int i = 0; i < n_rest; i++) {
+            if (rest[i] && strcmp(rest[i], "--direct") == 0) {
+                direct = true;
+                break;
+            }
+        }
+        return vox_cmd_settings_ex(cfg_path, direct);
+    }
     if (strcmp(subcmd, "mascot-lab") == 0)  return vox_mascot_lab_run(cfg_path);
     if (strcmp(subcmd, "cu-radar") == 0)    return rosie_cu_radar_run_cli(extra1, extra2);
     if (strcmp(subcmd, "wake") == 0)        return vox_cmd_wake(cfg_path, extra1, extra2);

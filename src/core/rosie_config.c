@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -760,10 +761,29 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
         } else if (rosie_str_eq(key, "token")) {
             free(cfg->server_token);
             cfg->server_token = unquote_string(val);
+        } else if (rosie_str_eq(key, "pq_pin")) {
+            free(cfg->server_pq_pin);
+            cfg->server_pq_pin = unquote_string(val);
         } else if (rosie_str_eq(key, "allow_wake_from_idle")) {
             cfg->server_allow_wake_from_idle = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "pause_in_game_mode")) {
             cfg->server_pause_in_game_mode = rosie_str_ieq(val, "true");
+        }
+    }
+
+    if (rosie_str_eq(section, "privacy")) {
+        if (rosie_str_eq(key, "auto_hush")) {
+            cfg->privacy_auto_hush = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "incognito")) {
+            cfg->privacy_incognito = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "idle_lock_min")) {
+            cfg->privacy_idle_lock_min = ROSIE_CLAMP((int)strtol(val, NULL, 10), 0, 1440);
+        } else if (rosie_str_eq(key, "quiet_hours")) {
+            cfg->privacy_quiet_hours = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "quiet_start_hour")) {
+            cfg->privacy_quiet_start_hour = ROSIE_CLAMP((int)strtol(val, NULL, 10), 0, 23);
+        } else if (rosie_str_eq(key, "quiet_end_hour")) {
+            cfg->privacy_quiet_end_hour = ROSIE_CLAMP((int)strtol(val, NULL, 10), 0, 23);
         }
     }
 
@@ -1004,6 +1024,7 @@ void rosie_config_clear(RosieConfig *cfg) {
     free(cfg->server_bind);        cfg->server_bind = NULL;
     free(cfg->server_public_host); cfg->server_public_host = NULL;
     free(cfg->server_token);       cfg->server_token = NULL;
+    free(cfg->server_pq_pin);      cfg->server_pq_pin = NULL;
     free(cfg->remote_host);        cfg->remote_host = NULL;
     free(cfg->remote_token);       cfg->remote_token = NULL;
     free(cfg->remote_cert_pin);    cfg->remote_cert_pin = NULL;
@@ -1123,6 +1144,7 @@ void rosie_config_clone(RosieConfig *dst, const RosieConfig *src) {
     dst->server_bind            = NULL;
     dst->server_public_host     = NULL;
     dst->server_token           = NULL;
+    dst->server_pq_pin          = NULL;
     dst->remote_host            = NULL;
     dst->remote_token           = NULL;
     dst->remote_cert_pin        = NULL;
@@ -1167,6 +1189,7 @@ void rosie_config_clone(RosieConfig *dst, const RosieConfig *src) {
     dst->server_bind            = cfg_dup_opt_str(src->server_bind);
     dst->server_public_host     = cfg_dup_opt_str(src->server_public_host);
     dst->server_token           = cfg_dup_opt_str(src->server_token);
+    dst->server_pq_pin          = cfg_dup_opt_str(src->server_pq_pin);
     dst->remote_host            = cfg_dup_opt_str(src->remote_host);
     dst->remote_token           = cfg_dup_opt_str(src->remote_token);
     dst->remote_cert_pin        = cfg_dup_opt_str(src->remote_cert_pin);
@@ -1284,8 +1307,15 @@ void rosie_config_load(
         .server_public_host          = rosie_strdup(""),
         .server_port                 = 7878,
         .server_token                = rosie_strdup(""),
+        .server_pq_pin               = rosie_strdup(""),
         .server_allow_wake_from_idle = true,
         .server_pause_in_game_mode   = true,
+        .privacy_auto_hush           = true,
+        .privacy_incognito           = false,
+        .privacy_idle_lock_min       = 10,
+        .privacy_quiet_hours         = false,
+        .privacy_quiet_start_hour    = 22,
+        .privacy_quiet_end_hour      = 7,
         .remote_enabled              = false,
         .remote_host                 = rosie_strdup(""),
         .remote_port                 = 7878,
@@ -1592,9 +1622,54 @@ bool rosie_config_write_key(
         rosie_str_append_fmt(&out, "%s = %s\n", key, toml_value);
     }
 
+    char *dir = rosie_fs_dirname(config_path);
+    if (dir && *dir && !rosie_str_eq(dir, ".")) {
+        (void)rosie_fs_mkdir_p(dir);
+    }
+    free(dir);
+
     bool ok = rosie_fs_write_atomic(config_path, out.data ? out.data : "", out.len);
     rosie_str_clear(&out);
     return ok;
+}
+
+static char *format_toml_string(const char *s);
+
+bool rosie_config_write_string(
+    const char *config_path,
+    const char *section,
+    const char *key,
+    const char *value
+) {
+    if (!config_path || !*config_path || !key || !*key) return false;
+    char *qs = format_toml_string(value ? value : "");
+    if (!qs) return false;
+    bool ok = rosie_config_write_key(config_path, section, key, qs);
+    free(qs);
+    return ok;
+}
+
+bool rosie_config_save_privacy(const char *config_path, const RosieConfig *cfg) {
+    if (!config_path || !*config_path || !cfg) return false;
+    char num[32];
+    bool ok = true;
+    ok = ok && rosie_config_write_key(config_path, "privacy", "auto_hush",
+                                      cfg->privacy_auto_hush ? "true" : "false");
+    ok = ok && rosie_config_write_key(config_path, "privacy", "incognito",
+                                      cfg->privacy_incognito ? "true" : "false");
+    snprintf(num, sizeof(num), "%d", ROSIE_CLAMP(cfg->privacy_idle_lock_min, 0, 1440));
+    ok = ok && rosie_config_write_key(config_path, "privacy", "idle_lock_min", num);
+    ok = ok && rosie_config_write_key(config_path, "privacy", "quiet_hours",
+                                      cfg->privacy_quiet_hours ? "true" : "false");
+    snprintf(num, sizeof(num), "%d", ROSIE_CLAMP(cfg->privacy_quiet_start_hour, 0, 23));
+    ok = ok && rosie_config_write_key(config_path, "privacy", "quiet_start_hour", num);
+    snprintf(num, sizeof(num), "%d", ROSIE_CLAMP(cfg->privacy_quiet_end_hour, 0, 23));
+    ok = ok && rosie_config_write_key(config_path, "privacy", "quiet_end_hour", num);
+    return ok;
+}
+
+bool rosie_config_save_server_pq_pin(const char *config_path, const char *pq_pin) {
+    return rosie_config_write_string(config_path, "server", "pq_pin", pq_pin ? pq_pin : "");
 }
 
 static char *format_toml_string(const char *s) {

@@ -890,7 +890,11 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
 }
 
 int vox_cmd_settings(const char *config_path) {
-    return vox_settings_run(config_path);
+    return vox_settings_run_ex(config_path, false);
+}
+
+int vox_cmd_settings_ex(const char *config_path, bool start_in_settings) {
+    return vox_settings_run_ex(config_path, start_in_settings);
 }
 
 int vox_cmd_doctor(const char *config_path) {

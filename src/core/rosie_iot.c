@@ -1558,3 +1558,343 @@ bool rosie_iot_ingest_ha_state_json(RosieIotHub *hub, const char *json) {
     target->state_on = state_string_is_on(state_val);
     return true;
 }
+
+/* ---------- 5. Portable IoT Config Persistence (`~/.config/rosie/iot.json`) ---------- */
+
+const char *rosie_iot_backend_name(RosieIotBackend backend) {
+    switch (backend) {
+    case ROSIE_IOT_BACKEND_MQTT: return "mqtt";
+    case ROSIE_IOT_BACKEND_HA:   return "ha";
+    case ROSIE_IOT_BACKEND_OFF:
+    default:                     return "off";
+    }
+}
+
+bool rosie_iot_backend_parse(const char *name, RosieIotBackend *out) {
+    if (!name || !out) return false;
+    if (ascii_ieq(name, "off") || ascii_ieq(name, "none") || ascii_ieq(name, "disabled")) {
+        *out = ROSIE_IOT_BACKEND_OFF;
+        return true;
+    }
+    if (ascii_ieq(name, "mqtt")) {
+        *out = ROSIE_IOT_BACKEND_MQTT;
+        return true;
+    }
+    if (ascii_ieq(name, "ha") || ascii_ieq(name, "homeassistant") || ascii_ieq(name, "home_assistant")) {
+        *out = ROSIE_IOT_BACKEND_HA;
+        return true;
+    }
+    return false;
+}
+
+const char *rosie_iot_dev_kind_name(RosieIotDevKind kind) {
+    switch (kind) {
+    case ROSIE_IOT_DEV_LIGHT:   return "light";
+    case ROSIE_IOT_DEV_SWITCH:  return "switch";
+    case ROSIE_IOT_DEV_CLIMATE: return "climate";
+    case ROSIE_IOT_DEV_MEDIA:   return "media";
+    case ROSIE_IOT_DEV_LOCK:    return "lock";
+    case ROSIE_IOT_DEV_ALARM:   return "alarm";
+    case ROSIE_IOT_DEV_SENSOR:  return "sensor";
+    default:                    return "switch";
+    }
+}
+
+RosieIotDevKind rosie_iot_dev_kind_parse(const char *name) {
+    if (!name || !*name) return ROSIE_IOT_DEV_SWITCH;
+    if (ascii_ieq(name, "light"))                                    return ROSIE_IOT_DEV_LIGHT;
+    if (ascii_ieq(name, "climate") || ascii_ieq(name, "thermostat")) return ROSIE_IOT_DEV_CLIMATE;
+    if (ascii_ieq(name, "media") || ascii_ieq(name, "media_player")) return ROSIE_IOT_DEV_MEDIA;
+    if (ascii_ieq(name, "lock"))                                     return ROSIE_IOT_DEV_LOCK;
+    if (ascii_ieq(name, "alarm") || ascii_ieq(name, "alarm_control_panel")) {
+        return ROSIE_IOT_DEV_ALARM;
+    }
+    if (ascii_ieq(name, "sensor"))                                   return ROSIE_IOT_DEV_SENSOR;
+    return ROSIE_IOT_DEV_SWITCH;
+}
+
+void rosie_iot_config_init(RosieIotConfig *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->enabled   = false;
+    cfg->backend   = ROSIE_IOT_BACKEND_OFF;
+    cfg->mqtt_port = 1883;
+}
+
+void rosie_iot_config_clear(RosieIotConfig *cfg) {
+    if (!cfg) return;
+    rosie_secure_zero(cfg->mqtt_pass, sizeof(cfg->mqtt_pass));
+    rosie_secure_zero(cfg->ha_token, sizeof(cfg->ha_token));
+    rosie_iot_config_init(cfg);
+}
+
+char *rosie_iot_config_default_path(void) {
+    const char *env = rosie_env("ROSIE_IOT_CONFIG");
+    if (env && *env) return rosie_strdup(env);
+    char *cfg_dir = rosie_user_config_dir();
+    if (!cfg_dir) return NULL;
+    char *path = rosie_fs_join3(cfg_dir, "rosie", "iot.json");
+    free(cfg_dir);
+    return path;
+}
+
+/* Locate the matching closing brace/bracket for `open_ch` starting at `*p == open_ch`.
+ * Respects JSON string literals and backslash escapes. Returns pointer to `close_ch` or NULL. */
+static const char *find_json_matching(const char *p, char open_ch, char close_ch) {
+    if (!p || *p != open_ch) return NULL;
+    int depth = 0;
+    bool in_str = false;
+    for (; *p; p++) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) {
+                p++;
+            } else if (*p == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (*p == '"') {
+            in_str = true;
+        } else if (*p == open_ch) {
+            depth++;
+        } else if (*p == close_ch) {
+            depth--;
+            if (depth == 0) return p;
+        }
+    }
+    return NULL;
+}
+
+static void iot_append_json_kv_str(RosieStr *out, const char *key, const char *val, bool comma) {
+    rosie_str_append(out, "  \"");
+    rosie_json_append_escaped(out, key);
+    rosie_str_append(out, "\": \"");
+    rosie_json_append_escaped(out, val ? val : "");
+    rosie_str_append(out, comma ? "\",\n" : "\"\n");
+}
+
+static void iot_append_dev_kv_str(RosieStr *out, const char *key, const char *val, bool comma) {
+    rosie_str_append(out, "      \"");
+    rosie_json_append_escaped(out, key);
+    rosie_str_append(out, "\": \"");
+    rosie_json_append_escaped(out, val ? val : "");
+    rosie_str_append(out, comma ? "\",\n" : "\"\n");
+}
+
+bool rosie_iot_config_load(const char *path, RosieIotConfig *out) {
+    if (!out) return false;
+    rosie_iot_config_init(out);
+
+    char *owned_path = NULL;
+    const char *use_path = path;
+    if (!use_path || !*use_path) {
+        owned_path = rosie_iot_config_default_path();
+        use_path = owned_path;
+    }
+    if (!use_path || !*use_path) {
+        free(owned_path);
+        return false;
+    }
+
+    size_t raw_len = 0u;
+    char *raw = rosie_fs_read_file(use_path, &raw_len);
+    free(owned_path);
+    if (!raw || raw_len == 0u) {
+        free(raw);
+        return false;
+    }
+
+    const char *start = skip_ws(raw);
+    size_t trim_len = strlen(start);
+    while (trim_len > 0u &&
+           (start[trim_len - 1u] == ' ' || start[trim_len - 1u] == '\t' ||
+            start[trim_len - 1u] == '\r' || start[trim_len - 1u] == '\n')) {
+        trim_len--;
+    }
+
+    if (!is_valid_single_json_object(start, trim_len)) {
+        rosie_secure_zero(raw, raw_len);
+        free(raw);
+        return false;
+    }
+
+    /* Compatibility with `agent_privacy_env.h`: if `"enabled"` is omitted, default true
+     * unless `"backend"` is explicitly `"off"`. */
+    bool has_enabled = rosie_json_get_bool(start, "enabled", &out->enabled);
+    if (!has_enabled) out->enabled = true;
+
+    char backend_str[32] = {0};
+    bool has_backend = false;
+    if (rosie_json_get_str(start, "backend", backend_str, sizeof(backend_str))) {
+        has_backend = rosie_iot_backend_parse(backend_str, &out->backend);
+    }
+
+    (void)rosie_json_get_str(start, "mqtt_host", out->mqtt_host, sizeof(out->mqtt_host));
+    int64_t port_i64 = 1883;
+    if (rosie_json_get_int(start, "mqtt_port", &port_i64)) {
+        out->mqtt_port = (port_i64 >= 1 && port_i64 <= 65535) ? (int)port_i64 : 1883;
+    }
+    (void)rosie_json_get_str(start, "mqtt_user", out->mqtt_user, sizeof(out->mqtt_user));
+    (void)rosie_json_get_str(start, "mqtt_pass", out->mqtt_pass, sizeof(out->mqtt_pass));
+    (void)rosie_json_get_str(start, "ha_url", out->ha_url, sizeof(out->ha_url));
+    (void)rosie_json_get_str(start, "ha_token", out->ha_token, sizeof(out->ha_token));
+    (void)rosie_json_get_str(start, "default_room", out->default_room, sizeof(out->default_room));
+
+    if (!has_backend) {
+        if (!out->enabled) {
+            out->backend = ROSIE_IOT_BACKEND_OFF;
+        } else if (out->ha_url[0]) {
+            out->backend = ROSIE_IOT_BACKEND_HA;
+        } else if (out->mqtt_host[0]) {
+            out->backend = ROSIE_IOT_BACKEND_MQTT;
+        } else {
+            out->backend = ROSIE_IOT_BACKEND_OFF;
+        }
+    } else if (!has_enabled && out->backend == ROSIE_IOT_BACKEND_OFF) {
+        out->enabled = false;
+    }
+
+    const char *devs = rosie_json_find_key_shallow(start, "devices");
+    if (devs && *devs == '[') {
+        const char *arr_end = find_json_matching(devs, '[', ']');
+        const char *p = devs + 1;
+        while (arr_end && p < arr_end && out->device_count < ROSIE_IOT_MAX_DEVICES) {
+            p = skip_ws(p);
+            if (p >= arr_end || *p == ']') break;
+            if (*p == ',') {
+                p++;
+                continue;
+            }
+            if (*p != '{') break;
+            const char *obj_end = find_json_matching(p, '{', '}');
+            if (!obj_end || obj_end >= arr_end) break;
+
+            char *obj_slice = rosie_strndup(p, (size_t)(obj_end - p + 1));
+            if (obj_slice) {
+                RosieIotDevice dev;
+                memset(&dev, 0, sizeof(dev));
+                (void)rosie_json_get_str(obj_slice, "id", dev.id, sizeof(dev.id));
+                (void)rosie_json_get_str(obj_slice, "name", dev.name, sizeof(dev.name));
+                (void)rosie_json_get_str(obj_slice, "room", dev.room, sizeof(dev.room));
+                (void)rosie_json_get_str(obj_slice, "mqtt_cmd_topic",
+                                         dev.mqtt_cmd_topic, sizeof(dev.mqtt_cmd_topic));
+                (void)rosie_json_get_str(obj_slice, "ha_entity_id",
+                                         dev.ha_entity_id, sizeof(dev.ha_entity_id));
+                char kind_str[32] = {0};
+                if (rosie_json_get_str(obj_slice, "kind", kind_str, sizeof(kind_str))) {
+                    dev.kind = rosie_iot_dev_kind_parse(kind_str);
+                } else {
+                    dev.kind = ROSIE_IOT_DEV_SWITCH;
+                }
+                if (dev.id[0] || dev.name[0]) {
+                    if (!dev.id[0])   rosie_strlcpy(dev.id, dev.name, sizeof(dev.id));
+                    if (!dev.name[0]) rosie_strlcpy(dev.name, dev.id, sizeof(dev.name));
+                    out->devices[out->device_count++] = dev;
+                }
+                free(obj_slice);
+            }
+            p = obj_end + 1;
+        }
+    }
+
+    rosie_secure_zero(raw, raw_len);
+    free(raw);
+    return true;
+}
+
+bool rosie_iot_config_save(const char *path, const RosieIotConfig *cfg) {
+    if (!cfg) return false;
+
+    char *owned_path = NULL;
+    const char *use_path = path;
+    if (!use_path || !*use_path) {
+        owned_path = rosie_iot_config_default_path();
+        use_path = owned_path;
+    }
+    if (!use_path || !*use_path) {
+        free(owned_path);
+        return false;
+    }
+
+    char *dir = rosie_fs_dirname(use_path);
+    if (dir && *dir && !rosie_str_eq(dir, ".")) {
+        (void)rosie_fs_mkdir_p(dir);
+    }
+    free(dir);
+
+    int port = (cfg->mqtt_port >= 1 && cfg->mqtt_port <= 65535) ? cfg->mqtt_port : 1883;
+    bool effective_enabled = cfg->enabled && (cfg->backend != ROSIE_IOT_BACKEND_OFF);
+
+    RosieStr json;
+    rosie_str_init(&json, 512u + cfg->device_count * 192u);
+    rosie_str_append(&json, "{\n");
+    rosie_str_append_fmt(&json, "  \"enabled\": %s,\n", effective_enabled ? "true" : "false");
+    iot_append_json_kv_str(&json, "backend", rosie_iot_backend_name(cfg->backend), true);
+    iot_append_json_kv_str(&json, "mqtt_host", cfg->mqtt_host, true);
+    rosie_str_append_fmt(&json, "  \"mqtt_port\": %d,\n", port);
+    iot_append_json_kv_str(&json, "mqtt_user", cfg->mqtt_user, true);
+    iot_append_json_kv_str(&json, "mqtt_pass", cfg->mqtt_pass, true);
+    iot_append_json_kv_str(&json, "ha_url", cfg->ha_url, true);
+    iot_append_json_kv_str(&json, "ha_token", cfg->ha_token, true);
+    iot_append_json_kv_str(&json, "default_room", cfg->default_room, true);
+    rosie_str_append(&json, "  \"devices\": [");
+
+    size_t n = cfg->device_count;
+    if (n > ROSIE_IOT_MAX_DEVICES) n = ROSIE_IOT_MAX_DEVICES;
+    if (n > 0u) rosie_str_append_char(&json, '\n');
+
+    size_t written_devs = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const RosieIotDevice *d = &cfg->devices[i];
+        if (!d->id[0] && !d->name[0]) continue;
+        if (written_devs > 0u) rosie_str_append(&json, ",\n");
+        const char *id_val   = d->id[0] ? d->id : d->name;
+        const char *name_val = d->name[0] ? d->name : d->id;
+        rosie_str_append(&json, "    {\n");
+        iot_append_dev_kv_str(&json, "id", id_val, true);
+        iot_append_dev_kv_str(&json, "name", name_val, true);
+        iot_append_dev_kv_str(&json, "room", d->room, true);
+        iot_append_dev_kv_str(&json, "kind", rosie_iot_dev_kind_name(d->kind), true);
+        iot_append_dev_kv_str(&json, "mqtt_cmd_topic", d->mqtt_cmd_topic, true);
+        iot_append_dev_kv_str(&json, "ha_entity_id", d->ha_entity_id, false);
+        rosie_str_append(&json, "    }");
+        written_devs++;
+    }
+    if (written_devs > 0u) {
+        rosie_str_append(&json, "\n  ]\n}\n");
+    } else {
+        rosie_str_append(&json, "]\n}\n");
+    }
+
+    bool ok = false;
+    if (json.data) {
+        ok = rosie_fs_write_atomic_mode(use_path, json.data, json.len, 0600u);
+        rosie_secure_zero(json.data, json.cap);
+    }
+    rosie_str_clear(&json);
+    free(owned_path);
+    return ok;
+}
+
+bool rosie_iot_hub_apply_config(RosieIotHub *hub, const RosieIotConfig *cfg) {
+    if (!hub || !cfg) return false;
+    hub->count = 0u;
+    memset(hub->devices, 0, sizeof(hub->devices));
+
+    size_t n = cfg->device_count;
+    if (n > ROSIE_IOT_MAX_DEVICES) n = ROSIE_IOT_MAX_DEVICES;
+    for (size_t i = 0u; i < n; i++) {
+        const RosieIotDevice *d = &cfg->devices[i];
+        if (!d->id[0] && !d->name[0]) continue;
+        RosieIotDevice norm = *d;
+        if (!norm.id[0])   rosie_strlcpy(norm.id, norm.name, sizeof(norm.id));
+        if (!norm.name[0]) rosie_strlcpy(norm.name, norm.id, sizeof(norm.name));
+        (void)rosie_iot_register_device(hub, &norm);
+    }
+
+    /* Dormant invariant: never mark hub enabled without an attached transport. */
+    hub->enabled = cfg->enabled &&
+                   (cfg->backend != ROSIE_IOT_BACKEND_OFF) &&
+                   (hub->transport != NULL);
+    return true;
+}

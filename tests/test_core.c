@@ -69,6 +69,7 @@
 #include "core/rosie_vault_rag.h"
 #include "core/rosie_iot.h"
 #include "core/rosie_action_bus.h"
+#include "core/rosie_hub_model.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_synth.h"
@@ -14122,6 +14123,349 @@ static bool test_core_m72_config_clone_and_remote_refcount_multislot(void) {
     return true;
 }
 
+static bool m73_dummy_mqtt_pub(void *ctx, const char *topic, const char *payload, bool retain) {
+    (void)ctx; (void)topic; (void)payload; (void)retain;
+    return true;
+}
+
+static void m73_rm_file_quiet(const char *path) {
+    if (path && *path) (void)remove(path);
+}
+
+static bool test_core_m73_hub_model_privacy_iot_and_self_aware_chat(void) {
+    /* 1. RosieHubNavState Game-UI Esc back-stack, pillar/action stepping & full registry */
+    RosieHubNavState nav;
+    rosie_hub_nav_init(&nav, false);
+    ASSERT_EQ_INT((int)nav.screen, (int)ROSIE_HUB_SCREEN_HOME);
+    ASSERT_EQ_INT((int)nav.selected_pillar, (int)ROSIE_HUB_PILLAR_CHAT);
+    ASSERT_EQ_INT(nav.selected_action, 0);
+    ASSERT_EQ_INT((int)rosie_hub_nav_current_action(&nav), (int)ROSIE_HUB_ACT_CHAT_START);
+
+    rosie_hub_nav_enter_settings(&nav);
+    ASSERT_EQ_INT((int)nav.screen, (int)ROSIE_HUB_SCREEN_SETTINGS);
+    ASSERT_TRUE(!nav.settings_system_tab);
+    ASSERT_EQ_INT((int)rosie_hub_nav_back(&nav, true), (int)ROSIE_HUB_BACK_EXIT_EDIT);
+    ASSERT_EQ_INT((int)nav.screen, (int)ROSIE_HUB_SCREEN_SETTINGS);
+    ASSERT_EQ_INT((int)rosie_hub_nav_back(&nav, false), (int)ROSIE_HUB_BACK_TO_HOME);
+    ASSERT_EQ_INT((int)nav.screen, (int)ROSIE_HUB_SCREEN_HOME);
+    ASSERT_EQ_INT((int)rosie_hub_nav_back(&nav, false), (int)ROSIE_HUB_BACK_CLOSE);
+
+    rosie_hub_nav_enter_settings_tab(&nav, true);
+    ASSERT_EQ_INT((int)nav.screen, (int)ROSIE_HUB_SCREEN_SETTINGS);
+    ASSERT_TRUE(nav.settings_system_tab);
+    ASSERT_EQ_INT((int)rosie_hub_nav_back(&nav, false), (int)ROSIE_HUB_BACK_TO_HOME);
+
+    /* Pillar & action wraparound stepping */
+    rosie_hub_nav_select_pillar(&nav, ROSIE_HUB_PILLAR_CHAT);
+    rosie_hub_nav_step_pillar(&nav, -1);
+    ASSERT_EQ_INT((int)nav.selected_pillar, (int)ROSIE_HUB_PILLAR_SETTINGS);
+    rosie_hub_nav_step_pillar(&nav, 1);
+    ASSERT_EQ_INT((int)nav.selected_pillar, (int)ROSIE_HUB_PILLAR_CHAT);
+    rosie_hub_nav_step_action(&nav, 1);
+    ASSERT_EQ_INT((int)rosie_hub_nav_current_action(&nav), (int)ROSIE_HUB_ACT_CHAT_SCREEN);
+
+    /* Validate all 5 pillars & all 20 Level-2 actions metadata */
+    ASSERT_EQ_INT((int)rosie_hub_pillar_count(), 5);
+    size_t total_actions = 0u;
+    for (int p = 0; p < (int)ROSIE_HUB_PILLAR_COUNT; p++) {
+        const RosieHubPillarMeta *pm = rosie_hub_pillar_meta((RosieHubPillar)p);
+        ASSERT_TRUE(pm != NULL);
+        ASSERT_EQ_INT((int)pm->id, p);
+        ASSERT_TRUE(pm->label != NULL && pm->label[0] != '\0');
+        ASSERT_TRUE(pm->description != NULL && pm->description[0] != '\0');
+        size_t ac = rosie_hub_pillar_action_count((RosieHubPillar)p);
+        ASSERT_TRUE(ac > 0u && ac == pm->action_count);
+        for (size_t i = 0u; i < ac; i++) {
+            const RosieHubActionMeta *am = rosie_hub_pillar_action((RosieHubPillar)p, i);
+            ASSERT_TRUE(am != NULL);
+            ASSERT_EQ_INT((int)am->pillar, p);
+            ASSERT_TRUE(am->label != NULL && am->label[0] != '\0');
+            ASSERT_TRUE(am->description != NULL && am->description[0] != '\0');
+            const RosieHubActionMeta *by_id = rosie_hub_action_meta(am->id);
+            ASSERT_TRUE(by_id == am);
+        }
+        total_actions += ac;
+    }
+    ASSERT_EQ_INT((int)total_actions, 20);
+    ASSERT_TRUE(rosie_hub_action_meta(ROSIE_HUB_ACT_NONE) == NULL);
+
+    /* 2. Portable Temp Root for Vault Dir, Hub Status, Config & IoT Persistence Tests */
+    char tmp_root[256];
+#ifdef _WIN32
+    snprintf(tmp_root, sizeof(tmp_root), "rosie_m73_test_%lld", (long long)rosie_time_monotonic_us());
+#else
+    snprintf(tmp_root, sizeof(tmp_root), "/tmp/rosie_m73_test_%lu_%lld",
+             (unsigned long)getpid(), (long long)rosie_time_monotonic_us());
+#endif
+    char priv_dir[512] = "";
+    char shared_dir[512] = "";
+    ASSERT_TRUE(rosie_hub_vault_dir(tmp_root, false, priv_dir, sizeof(priv_dir)));
+    ASSERT_TRUE(rosie_hub_vault_dir(tmp_root, true, shared_dir, sizeof(shared_dir)));
+    ASSERT_TRUE(strstr(priv_dir, "files/owner") != NULL || strstr(priv_dir, "files\\owner") != NULL);
+    ASSERT_TRUE(strstr(shared_dir, "files/everyone") != NULL || strstr(shared_dir, "files\\everyone") != NULL);
+#ifndef _WIN32
+    {
+        struct stat st_p, st_s;
+        ASSERT_EQ_INT(stat(priv_dir, &st_p), 0);
+        ASSERT_TRUE(S_ISDIR(st_p.st_mode));
+        ASSERT_EQ_INT((int)(st_p.st_mode & 0777), 0700);
+        ASSERT_EQ_INT(stat(shared_dir, &st_s), 0);
+        ASSERT_TRUE(S_ISDIR(st_s.st_mode));
+        ASSERT_EQ_INT((int)(st_s.st_mode & 0777), 0700);
+    }
+#endif
+
+    /* 3. RosieConfig [privacy] + [server] pq_pin save, load & rosie_config_clone() */
+    char cfg_path[320];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/config.toml", tmp_root);
+    RosieConfig cfg_src;
+    memset(&cfg_src, 0, sizeof(cfg_src));
+    rosie_config_load(&cfg_src, cfg_path, NULL, NULL);
+    ASSERT_TRUE(cfg_src.privacy_auto_hush);
+    ASSERT_TRUE(!cfg_src.privacy_incognito);
+    ASSERT_EQ_INT(cfg_src.privacy_idle_lock_min, 10);
+    ASSERT_TRUE(!cfg_src.privacy_quiet_hours);
+    ASSERT_EQ_INT(cfg_src.privacy_quiet_start_hour, 22);
+    ASSERT_EQ_INT(cfg_src.privacy_quiet_end_hour, 7);
+
+    cfg_src.privacy_auto_hush        = false;
+    cfg_src.privacy_incognito        = true;
+    cfg_src.privacy_idle_lock_min    = 25;
+    cfg_src.privacy_quiet_hours      = true;
+    cfg_src.privacy_quiet_start_hour = 21;
+    cfg_src.privacy_quiet_end_hour   = 6;
+    ASSERT_TRUE(rosie_config_save_privacy(cfg_path, &cfg_src));
+    ASSERT_TRUE(rosie_config_save_server_pq_pin(cfg_path, "948271-rose"));
+    rosie_config_clear(&cfg_src);
+
+    RosieConfig cfg_loaded;
+    memset(&cfg_loaded, 0, sizeof(cfg_loaded));
+    rosie_config_load(&cfg_loaded, cfg_path, NULL, NULL);
+    ASSERT_TRUE(!cfg_loaded.privacy_auto_hush);
+    ASSERT_TRUE(cfg_loaded.privacy_incognito);
+    ASSERT_EQ_INT(cfg_loaded.privacy_idle_lock_min, 25);
+    ASSERT_TRUE(cfg_loaded.privacy_quiet_hours);
+    ASSERT_EQ_INT(cfg_loaded.privacy_quiet_start_hour, 21);
+    ASSERT_EQ_INT(cfg_loaded.privacy_quiet_end_hour, 6);
+    ASSERT_TRUE(cfg_loaded.server_pq_pin != NULL);
+    ASSERT_STR_EQ(cfg_loaded.server_pq_pin, "948271-rose");
+
+    RosieConfig cfg_cloned;
+    memset(&cfg_cloned, 0, sizeof(cfg_cloned));
+    rosie_config_clone(&cfg_cloned, &cfg_loaded);
+    rosie_config_clear(&cfg_loaded);
+    ASSERT_TRUE(!cfg_cloned.privacy_auto_hush);
+    ASSERT_TRUE(cfg_cloned.privacy_incognito);
+    ASSERT_EQ_INT(cfg_cloned.privacy_idle_lock_min, 25);
+    ASSERT_TRUE(cfg_cloned.privacy_quiet_hours);
+    ASSERT_EQ_INT(cfg_cloned.privacy_quiet_start_hour, 21);
+    ASSERT_EQ_INT(cfg_cloned.privacy_quiet_end_hour, 6);
+    ASSERT_TRUE(cfg_cloned.server_pq_pin != NULL);
+    ASSERT_STR_EQ(cfg_cloned.server_pq_pin, "948271-rose");
+
+    /* Verify clearing server_pq_pin round-trips to empty */
+    ASSERT_TRUE(rosie_config_save_server_pq_pin(cfg_path, ""));
+    RosieConfig cfg_cleared_pin;
+    memset(&cfg_cleared_pin, 0, sizeof(cfg_cleared_pin));
+    rosie_config_load(&cfg_cleared_pin, cfg_path, NULL, NULL);
+    ASSERT_TRUE(cfg_cleared_pin.server_pq_pin == NULL || cfg_cleared_pin.server_pq_pin[0] == '\0');
+    rosie_config_clear(&cfg_cleared_pin);
+
+    /* 4. RosieIotConfig save (0600) -> load -> rosie_iot_hub_apply_config (dormant invariant) */
+    char iot_path[320];
+    snprintf(iot_path, sizeof(iot_path), "%s/iot.json", tmp_root);
+    RosieIotConfig icfg;
+    rosie_iot_config_init(&icfg);
+    icfg.enabled   = true;
+    icfg.backend   = ROSIE_IOT_BACKEND_MQTT;
+    icfg.mqtt_port = 8883;
+    rosie_strlcpy(icfg.mqtt_host, "192.168.1.50", sizeof(icfg.mqtt_host));
+    rosie_strlcpy(icfg.mqtt_user, "rosie", sizeof(icfg.mqtt_user));
+    rosie_strlcpy(icfg.mqtt_pass, "p\"a\\ss!", sizeof(icfg.mqtt_pass));
+    rosie_strlcpy(icfg.default_room, "office", sizeof(icfg.default_room));
+    icfg.device_count = 2u;
+    rosie_strlcpy(icfg.devices[0].id, "desk_lamp", sizeof(icfg.devices[0].id));
+    rosie_strlcpy(icfg.devices[0].name, "Desk Lamp", sizeof(icfg.devices[0].name));
+    rosie_strlcpy(icfg.devices[0].room, "office", sizeof(icfg.devices[0].room));
+    rosie_strlcpy(icfg.devices[0].mqtt_cmd_topic, "home/office/lamp/set", sizeof(icfg.devices[0].mqtt_cmd_topic));
+    icfg.devices[0].kind = ROSIE_IOT_DEV_LIGHT;
+    rosie_strlcpy(icfg.devices[1].id, "front_door", sizeof(icfg.devices[1].id));
+    rosie_strlcpy(icfg.devices[1].name, "Front Door", sizeof(icfg.devices[1].name));
+    rosie_strlcpy(icfg.devices[1].room, "hall", sizeof(icfg.devices[1].room));
+    rosie_strlcpy(icfg.devices[1].mqtt_cmd_topic, "home/hall/lock/set", sizeof(icfg.devices[1].mqtt_cmd_topic));
+    icfg.devices[1].kind = ROSIE_IOT_DEV_LOCK;
+
+    ASSERT_TRUE(rosie_iot_config_save(iot_path, &icfg));
+#ifndef _WIN32
+    {
+        struct stat st_iot;
+        ASSERT_EQ_INT(stat(iot_path, &st_iot), 0);
+        ASSERT_EQ_INT((int)(st_iot.st_mode & 0777), 0600);
+    }
+#endif
+    RosieIotConfig iload;
+    ASSERT_TRUE(rosie_iot_config_load(iot_path, &iload));
+    ASSERT_TRUE(iload.enabled);
+    ASSERT_EQ_INT((int)iload.backend, (int)ROSIE_IOT_BACKEND_MQTT);
+    ASSERT_STR_EQ(iload.mqtt_host, "192.168.1.50");
+    ASSERT_EQ_INT(iload.mqtt_port, 8883);
+    ASSERT_STR_EQ(iload.mqtt_user, "rosie");
+    ASSERT_STR_EQ(iload.mqtt_pass, "p\"a\\ss!");
+    ASSERT_STR_EQ(iload.default_room, "office");
+    ASSERT_EQ_INT((int)iload.device_count, 2);
+    ASSERT_STR_EQ(iload.devices[0].name, "Desk Lamp");
+    ASSERT_EQ_INT((int)iload.devices[1].kind, (int)ROSIE_IOT_DEV_LOCK);
+
+    /* Apply to hub: active with transport, dormant with NULL transport or backend=OFF */
+    RosieIotTransport mock_tr = { .name = "mock", .ctx = NULL, .mqtt_publish = m73_dummy_mqtt_pub, .ha_call_service = NULL };
+    RosieIotHub hub;
+    rosie_iot_init(&hub, &mock_tr, NULL);
+    ASSERT_TRUE(rosie_iot_hub_apply_config(&hub, &iload));
+    ASSERT_TRUE(hub.enabled);
+    ASSERT_EQ_INT((int)hub.count, 2);
+    ASSERT_TRUE(rosie_iot_resolve(&hub, "Desk Lamp", "office") != NULL);
+
+    RosieIotHub dormant_hub;
+    rosie_iot_init(&dormant_hub, NULL, NULL);
+    ASSERT_TRUE(rosie_iot_hub_apply_config(&dormant_hub, &iload));
+    ASSERT_TRUE(!dormant_hub.enabled);
+
+    RosieIotConfig off_cfg;
+    rosie_iot_config_init(&off_cfg);
+    off_cfg.enabled = false;
+    off_cfg.backend = ROSIE_IOT_BACKEND_OFF;
+    ASSERT_TRUE(rosie_iot_hub_apply_config(&hub, &off_cfg));
+    ASSERT_TRUE(!hub.enabled);
+
+    /* 5. RosieHubStatus refresh (speakers.json, audit.jsonl, bridge.token, iot.json, whisper) */
+    char spk_path[320], audit_path[320], btok_path[320];
+    snprintf(spk_path, sizeof(spk_path), "%s/speakers.json", tmp_root);
+    snprintf(audit_path, sizeof(audit_path), "%s/audit.jsonl", tmp_root);
+    snprintf(btok_path, sizeof(btok_path), "%s/bridge.token", tmp_root);
+
+    RosieSpeakerVault sv;
+    rosie_spk_vault_init(&sv);
+    float emb_a[ROSIE_SPK_DSP_DIM], emb_b[ROSIE_SPK_DSP_DIM];
+    for (uint32_t i = 0u; i < ROSIE_SPK_DSP_DIM; i++) {
+        emb_a[i] = (i == 0u) ? 1.0f : 0.0f;
+        emb_b[i] = (i == 1u) ? 1.0f : 0.0f;
+    }
+    ASSERT_TRUE(rosie_spk_vault_enroll(&sv, "You", "dsp32", emb_a, ROSIE_SPK_DSP_DIM));
+    ASSERT_TRUE(rosie_spk_vault_enroll(&sv, "Alex", "dsp32", emb_b, ROSIE_SPK_DSP_DIM));
+    ASSERT_TRUE(rosie_spk_vault_set_role(&sv, "Alex", ROSIE_ROLE_TRUSTED));
+    ASSERT_TRUE(rosie_spk_vault_save(&sv, spk_path));
+    rosie_spk_vault_clear(&sv);
+
+    RosieAuthzCtx actx;
+    rosie_authz_ctx_init(&actx, "You", ROSIE_ROLE_OWNER, tmp_root);
+    ASSERT_TRUE(rosie_audit_append(audit_path, &actx, "m73.test", "vault", ROSIE_AUTHZ_ALLOW, "ok"));
+    ASSERT_TRUE(rosie_fs_write_atomic_mode(btok_path, "deadbeefcafebabe", 16u, 0600u));
+
+    RosieHubStatus st;
+    rosie_hub_status_init(&st);
+    ASSERT_TRUE(rosie_hub_status_refresh(&st, &cfg_cloned, tmp_root, iot_path));
+    ASSERT_EQ_INT((int)st.profile_count, 2);
+    ASSERT_TRUE(st.owner_enrolled);
+    ASSERT_STR_EQ(st.owner_name, "You");
+    ASSERT_EQ_INT((int)st.owner_role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_TRUE(st.audit_present && st.audit_ok && st.audit_entries == 1u);
+    ASSERT_TRUE(st.bridge_token_present);
+    ASSERT_TRUE(st.iot_configured && st.iot_enabled && st.iot_device_count == 2u);
+    ASSERT_TRUE(st.incognito && !st.auto_hush && st.quiet_hours && st.idle_lock_min == 25);
+    ASSERT_TRUE(st.whisper[0] != '\0');
+    ASSERT_TRUE(strstr(st.whisper, "Incognito") != NULL);
+    ASSERT_TRUE(strstr(st.whisper, "You") != NULL);
+
+    /* Cached refresh & explicit invalidation both stay consistent */
+    ASSERT_TRUE(rosie_hub_status_refresh(&st, &cfg_cloned, tmp_root, iot_path));
+    ASSERT_TRUE(st.audit_ok && st.audit_entries == 1u);
+    rosie_hub_status_invalidate_cache(&st);
+    ASSERT_TRUE(rosie_hub_status_refresh(&st, &cfg_cloned, tmp_root, iot_path));
+    ASSERT_TRUE(st.audit_ok && st.audit_entries == 1u);
+
+    rosie_iot_config_clear(&icfg);
+    rosie_iot_config_clear(&iload);
+    rosie_config_clear(&cfg_cloned);
+
+    /* 6. RosieChat Self-Aware Prompt, 5 Language-Agnostic Intents & Early-TTS Suppression */
+    RosieChatSession cs;
+    rosie_chat_init(&cs);
+    rosie_chat_start(&cs, "tr");
+    rosie_chat_append(&cs, ROSIE_CHAT_ROLE_USER, "Merhaba Rosie");
+
+    const char *self_ctx =
+        "active_speaker: You (role=owner, voice=F1, lang=tr)\n"
+        "privacy: mode=normal, auto_hush=on, quiet_hours=off, idle_lock_min=10\n"
+        "profiles (2): You(owner,v=F1,l=tr), Alex(trusted)\n"
+        "smart_home (1): Desk Lamp [office,light]\n";
+    char pbuf[4096];
+    rosie_chat_build_prompt_ctx_ex(&cs, "Masadaki lambayi ac", "none", NULL, NULL,
+                                   self_ctx, NULL, pbuf, sizeof(pbuf));
+    ASSERT_TRUE(strstr(pbuf, "ROSIE_SELF_STATE:\n") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "active_speaker: You") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "Desk Lamp") != NULL);
+    ASSERT_TRUE(strstr(pbuf, "privacy, profile, vault, os, iot") != NULL);
+
+    /* Visual grounding rule still locks ALLOWED_INTENTS to reply */
+    char pbuf_vis[4096];
+    rosie_chat_build_prompt_ctx_ex(&cs, "What is here?", "none", NULL, NULL,
+                                   self_ctx, "A blue button", pbuf_vis, sizeof(pbuf_vis));
+    ASSERT_TRUE(strstr(pbuf_vis, "ALLOWED_INTENTS: reply\n") != NULL);
+
+    /* Parse all 5 new structured intents cleanly */
+    RosieChatReply rep;
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"intent\":\"privacy\",\"arg\":\"incognito_on\",\"say\":\"Gizli mod acildi.\"}", &rep));
+    ASSERT_STR_EQ(rep.privacy_op, "incognito_on");
+    ASSERT_STR_EQ(rep.say, "Gizli mod acildi.");
+    ASSERT_TRUE(rep.task[0] == '\0');
+
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"intent\":\"profile\",\"arg\":\"set_voice:M1\",\"say\":\"Sesin M1 yapildi.\"}", &rep));
+    ASSERT_STR_EQ(rep.profile_op, "set_voice:M1");
+
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"intent\":\"vault\",\"arg\":\"search:wifi password\",\"say\":\"Kasada ariyorum.\"}", &rep));
+    ASSERT_STR_EQ(rep.vault_op, "search:wifi password");
+
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"intent\":\"os\",\"arg\":\"deeplink:settings.bluetooth\",\"say\":\"Bluetooth aciliyor.\"}", &rep));
+    ASSERT_STR_EQ(rep.os_op, "deeplink:settings.bluetooth");
+
+    ASSERT_TRUE(rosie_chat_parse_reply(
+        "{\"intent\":\"iot\",\"arg\":\"Desk Lamp|turn_on\",\"say\":\"Masa lambasini aciyorum.\"}", &rep));
+    ASSERT_STR_EQ(rep.iot_op, "Desk Lamp|turn_on");
+
+    /* Early streaming TTS gate MUST suppress all 5 action intents and allow plain reply */
+    ASSERT_TRUE(!rosie_chat_stream_can_speak_early("{\"intent\":\"privacy\",\"arg\":\"status\",\"say\":\"Checking"));
+    ASSERT_TRUE(!rosie_chat_stream_can_speak_early("{\"intent\":\"profile\",\"arg\":\"whoami\",\"say\":\"You are"));
+    ASSERT_TRUE(!rosie_chat_stream_can_speak_early("{\"intent\":\"vault\",\"arg\":\"open_private\",\"say\":\"Opening"));
+    ASSERT_TRUE(!rosie_chat_stream_can_speak_early("{\"intent\":\"os\",\"arg\":\"known_dir:downloads\",\"say\":\"Opening"));
+    ASSERT_TRUE(!rosie_chat_stream_can_speak_early("{\"intent\":\"iot\",\"arg\":\"Desk Lamp|toggle\",\"say\":\"Toggling"));
+    ASSERT_TRUE(rosie_chat_stream_can_speak_early("{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"Sure, happy to help"));
+
+    /* Cleanup temp test files & dirs */
+    m73_rm_file_quiet(cfg_path);
+    m73_rm_file_quiet(iot_path);
+    m73_rm_file_quiet(spk_path);
+    m73_rm_file_quiet(audit_path);
+    m73_rm_file_quiet(btok_path);
+    char files_dir[320];
+    snprintf(files_dir, sizeof(files_dir), "%s/files", tmp_root);
+#ifdef _WIN32
+    (void)RemoveDirectoryA(priv_dir);
+    (void)RemoveDirectoryA(shared_dir);
+    (void)RemoveDirectoryA(files_dir);
+    (void)RemoveDirectoryA(tmp_root);
+#else
+    (void)rmdir(priv_dir);
+    (void)rmdir(shared_dir);
+    (void)rmdir(files_dir);
+    (void)rmdir(tmp_root);
+#endif
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -14213,6 +14557,7 @@ int main(void) {
     run_case("m71a: OS Jail H-03/04, MCP H-05, Authz/Audit H-06/07, RSE2 & KAT",   test_core_m71_os_actions_mcp_authz_audit_rse2_and_aes_kat);
     run_case("m71b: Speaker C-07/H-11, ChatStore C-08, Meeting H-13 & TTS PV-20",  test_core_m71_speaker_chatstore_meeting_and_tts_hardening);
     run_case("m72: Config Deep-Clone C-10 & Remote Refcount/Multi-Slot C-11/H-15", test_core_m72_config_clone_and_remote_refcount_multislot);
+    run_case("m73: Hub Nav/Status, Privacy/PQ Config, IoT JSON & Self-Aware Chat", test_core_m73_hub_model_privacy_iot_and_self_aware_chat);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

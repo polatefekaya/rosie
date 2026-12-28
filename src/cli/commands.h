@@ -2,6 +2,7 @@
 #ifndef ROSIE_COMMANDS_H
 #define ROSIE_COMMANDS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 /* Read raw transcript from stdin, handle pause buffer, Voice Edit, snippets, or faithful LLM cleanup. */
@@ -35,8 +36,9 @@ int vox_cmd_lang(const char *config_path, const char *action);
 /* Query, pick interactively (native Rosie glass wheel), paste, export JSON, or clear history. */
 int vox_cmd_history(const char *config_path, const char *action, const char *arg);
 
-/* Launch the native 144 Hz No Man's Sky–style visual Quick-Settings HUD. */
+/* Launch the native 144 Hz Game-Style Rosie Menu Hub & Quick-Settings HUD. */
 int vox_cmd_settings(const char *config_path);
+int vox_cmd_settings_ex(const char *config_path, bool start_in_settings);
 
 /* Manage opt-in local wake-word engine (setup [model], toggle, on, off, status). */
 int vox_cmd_wake(const char *config_path, const char *action, const char *arg);

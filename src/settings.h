@@ -9,9 +9,16 @@
 
 #include "config.h"
 
-/* Launch the interactive Quick-Settings HUD; writes changes atomically to `config_path`
- * in real time so the running daemon hot-reloads immediately. Returns 0 on normal exit.
+#include <stdbool.h>
+
+/* Launch the unified Game-Style Rosie Hub & Quick-Settings HUD:
+ *  - `start_in_settings == false`: opens Hub Home (5 pillars + Esc-back from Settings)
+ *  - `start_in_settings == true` : opens directly into Settings (`Esc` steps back to Hub Home)
+ * Writes changes atomically to `config_path` in real time so the daemon hot-reloads immediately.
  */
+int vox_settings_run_ex(const char *config_path, bool start_in_settings);
+
+/* Default entry point: opens Rosie Main Menu Hub (`start_in_settings = false`). */
 int vox_settings_run(const char *config_path);
 
 #endif /* ROSIE_SETTINGS_H */

@@ -230,6 +230,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_vault_rag.c \
              src/core/rosie_iot.c \
              src/core/rosie_action_bus.c \
+             src/core/rosie_hub_model.c \
              src/core/rosie_chat.c \
              src/core/rosie_agent_parse.c \
              src/core/rosie_agent.c \

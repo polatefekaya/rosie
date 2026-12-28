@@ -10,15 +10,19 @@
  *  - 3-layer windowed/fullscreen/DXGI Game Guard (`win_game_guard`) -> 0 MB VRAM while gaming!
  *  - 144 Hz DirectComposition + Direct2D + DirectWrite GPU HUD, History Picker & Quick Settings
  */
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 
 #include "core/rosie_audio_dsp.h"
 #include "core/rosie_base.h"
 #include "core/rosie_config.h"
 #include "core/rosie_hallucination.h"
 #include "core/rosie_history.h"
+#include "core/rosie_hub_model.h"
 #include "core/rosie_media.h"
 #include "core/rosie_pipeline.h"
+#include "core/rosie_pqc.h"
 #include "core/rosie_prompt.h"
 #include "core/rosie_remote.h"
 #include "core/rosie_server.h"
@@ -27,6 +31,7 @@
   #include "core/rosie_gemma_ctx.h"
 #endif
 
+#undef WIN32_LEAN_AND_MEAN
 #include "win_agent.h"
 #include "win_audio.h"
 #include "win_deliver.h"
@@ -56,6 +61,7 @@
 #define WM_ROSIE_WAKE_TRIGGER  (WM_APP + 205)
 #define WM_ROSIE_AUTO_STOP     (WM_APP + 206)
 #define WM_ROSIE_BG_CHUNK      (WM_APP + 207)
+#define WM_ROSIE_HUB_ACTION    (WM_APP + 208)
 #define WIN_CHUNK_POLL_SAMPLES (ROSIE_WIN_SAMPLE_RATE / 5) /* 200 ms */
 
 typedef struct {
@@ -96,7 +102,8 @@ typedef struct {
     bool             voice_edit_active;
     bool             auto_submit_armed;
     bool             wake_session;
-    bool             recording_hushed; /* Auto-Hush: foreground was sensitive at record start */
+    bool             recording_hushed; /* Auto-Hush or Incognito: zero history/preview */
+    bool             panic_locked;     /* Panic Lock / Idle Auto-Lock active */
     char            *edit_selection;
     char            *pause_buffer;
     char             last_sentence[200];
@@ -137,6 +144,7 @@ typedef struct {
     char               srv_bind_active[64];
     int                srv_port_active;
     char               srv_token_active[128];
+    char               srv_pq_pin_active[128];
 
     RosieRemoteClient *remote;
     bool               remote_recording;
@@ -185,7 +193,8 @@ static void win_srv_set_lang(const char *lang, void *ud) {
 static void win_srv_deliver_to_desktop(const char *text, bool auto_submit, void *ud) {
     (void)ud;
     if (text && *text) {
-        bool hushed = rosie_win_is_sensitive_foreground(NULL, 0);
+        bool hushed = g_app.cfg.privacy_incognito ||
+                      (g_app.cfg.privacy_auto_hush && rosie_win_is_sensitive_foreground(NULL, 0));
         rosie_win_paste_text_ex(text, g_app.cfg.asr_restore_clipboard, auto_submit, hushed);
     } else if (auto_submit) {
         rosie_win_send_return();
@@ -216,11 +225,20 @@ static void sync_network_server(void) {
         }
     }
 
+    const char *pq_pin = (g_app.cfg.server_pq_pin && *g_app.cfg.server_pq_pin)
+                       ? g_app.cfg.server_pq_pin : rosie_env("ROSIE_PQ_PIN");
+    if (!pq_pin) pq_pin = "";
+
     if (g_app.net_server) {
         if (port == g_app.srv_port_active && strcmp(bind_addr, g_app.srv_bind_active) == 0) {
             if (strcmp(tok, g_app.srv_token_active) != 0) {
                 rosie_server_set_token(g_app.net_server, tok);
                 rosie_strlcpy(g_app.srv_token_active, tok, sizeof(g_app.srv_token_active));
+            }
+            if (strcmp(pq_pin, g_app.srv_pq_pin_active) != 0) {
+                rosie_server_set_pq_pin(g_app.net_server, pq_pin[0] ? pq_pin : NULL);
+                rosie_secure_zero(g_app.srv_pq_pin_active, sizeof(g_app.srv_pq_pin_active));
+                rosie_strlcpy(g_app.srv_pq_pin_active, pq_pin, sizeof(g_app.srv_pq_pin_active));
             }
             return;
         }
@@ -236,12 +254,15 @@ static void sync_network_server(void) {
         .set_active_lang     = win_srv_set_lang,
         .deliver_to_desktop  = win_srv_deliver_to_desktop,
         .userdata            = &g_app,
+        .pq_pairing_pin      = pq_pin[0] ? pq_pin : NULL,
     };
     g_app.net_server = rosie_server_start(bind_addr, port, tok, &hooks);
     if (g_app.net_server) {
         rosie_strlcpy(g_app.srv_bind_active, bind_addr, sizeof(g_app.srv_bind_active));
         g_app.srv_port_active = port;
         rosie_strlcpy(g_app.srv_token_active, tok, sizeof(g_app.srv_token_active));
+        rosie_secure_zero(g_app.srv_pq_pin_active, sizeof(g_app.srv_pq_pin_active));
+        rosie_strlcpy(g_app.srv_pq_pin_active, pq_pin, sizeof(g_app.srv_pq_pin_active));
     }
 }
 
@@ -276,7 +297,8 @@ static void on_win_remote_final(const VwpFinalMsg *fm, void *ud) {
         } else if (fm->action == ROSIE_PIPE_SEND_ONLY) {
             rosie_win_send_return();
         } else if (fm->action == ROSIE_PIPE_DELIVER && fm->final_text && *fm->final_text) {
-            bool hushed = g_app.recording_hushed || rosie_win_is_sensitive_foreground(NULL, 0);
+            bool hushed = g_app.recording_hushed || g_app.cfg.privacy_incognito ||
+                          (g_app.cfg.privacy_auto_hush && rosie_win_is_sensitive_foreground(NULL, 0));
             if (!hushed) {
                 rosie_history_append(g_app.ram_hist_path, g_app.disk_hist_path, &g_app.cfg,
                                      fm->final_text, fm->history_tag[0] ? fm->history_tag : "remote");
@@ -338,6 +360,9 @@ static void sync_remote_client(void) {
     rosie_strlcpy(p.device_name, "rosie-windows", sizeof(p.device_name));
     p.codec_pref = codec;
 
+    const char *env_pq = rosie_env("ROSIE_PQ_PIN");
+    if (env_pq && *env_pq) rosie_strlcpy(p.pq_pin, env_pq, sizeof(p.pq_pin));
+
     RosieRemoteCallbacks cbs = {
         .on_preview   = on_win_remote_preview,
         .on_delta     = on_win_remote_delta,
@@ -347,6 +372,8 @@ static void sync_remote_client(void) {
         .userdata     = &g_app,
     };
     g_app.remote = rosie_remote_create(&p, &cbs);
+    rosie_secure_zero(p.pq_pin, sizeof(p.pq_pin));
+    rosie_secure_zero(p.token, sizeof(p.token));
     if (g_app.win_agent) rosie_win_agent_set_remote(g_app.win_agent, g_app.remote);
     rosie_strlcpy(g_app.rem_host_bound, host, sizeof(g_app.rem_host_bound));
     g_app.rem_port_bound = port;
@@ -357,12 +384,16 @@ static void sync_remote_client(void) {
 
 static void update_tray_tooltip(void) {
     wchar_t tip[128];
-    if (g_app.state == WIN_STATE_RECORDING) {
+    if (g_app.panic_locked) {
+        swprintf(tip, 128, L"Rosie — Locked (Panic Lock)");
+    } else if (g_app.state == WIN_STATE_RECORDING) {
         swprintf(tip, 128, L"Rosie — Recording (%hs)...", g_app.active_lang);
     } else if (g_app.state == WIN_STATE_PROCESSING) {
         swprintf(tip, 128, L"Rosie — Polishing (%hs)...", g_app.active_lang);
     } else if (g_app.manual_game_mode || g_app.auto_game_mode) {
         swprintf(tip, 128, L"Rosie — Game Mode (0 MB VRAM)");
+    } else if (g_app.cfg.privacy_incognito) {
+        swprintf(tip, 128, L"Rosie — Incognito (%hs) | Zero Disk Writes", g_app.active_lang);
     } else if (rosie_win_wake_is_running(g_app.wake)) {
         swprintf(tip, 128, L"Rosie — Ready (%hs) | \"Hey Rosie\" or RCtrl+RAlt", g_app.active_lang);
     } else {
@@ -388,6 +419,7 @@ static void sync_wake_listener(void) {
     if (!g_app.wake) return;
     bool want = g_app.cfg.wake_enabled
              && g_app.state == WIN_STATE_IDLE
+             && !g_app.panic_locked
              && !g_app.manual_game_mode
              && !g_app.auto_game_mode
              && !rosie_win_settings_is_open()
@@ -927,7 +959,8 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     rosie_pipeline_process_transcript(&pin, &pres);
     free(combined);
     free(job->selection);
-    bool job_hushed = job->hushed || rosie_win_is_sensitive_foreground(NULL, 0);
+    bool job_hushed = job->hushed || a->cfg.privacy_incognito ||
+                      (a->cfg.privacy_auto_hush && rosie_win_is_sensitive_foreground(NULL, 0));
     free(job);
 
     if (pres.action == ROSIE_PIPE_BUFFERED) {
@@ -981,12 +1014,15 @@ static void start_recording(bool voice_edit, bool from_wake) {
         g_app.worker_thread = NULL;
     }
 
+    g_app.panic_locked = false;
     free(g_app.edit_selection);
     char hush_reason[64] = "";
-    g_app.recording_hushed  = rosie_win_is_sensitive_foreground(hush_reason, sizeof(hush_reason));
+    bool auto_hush_hit = g_app.cfg.privacy_auto_hush &&
+                         rosie_win_is_sensitive_foreground(hush_reason, sizeof(hush_reason));
+    g_app.recording_hushed  = g_app.cfg.privacy_incognito || auto_hush_hit;
     if (g_app.recording_hushed) {
-        rosie_win_log("auto-hush: sensitive foreground (%s) -> no history, preview, or selection capture",
-                      hush_reason[0] ? hush_reason : "sensitive");
+        rosie_win_log("privacy: %s -> no history, preview, or selection capture",
+                      g_app.cfg.privacy_incognito ? "incognito" : (hush_reason[0] ? hush_reason : "auto-hush"));
     }
     g_app.edit_selection    = (voice_edit && !g_app.recording_hushed) ? rosie_win_capture_selection() : NULL;
     g_app.voice_edit_active = (g_app.edit_selection != NULL);
@@ -1260,7 +1296,34 @@ static void on_win_settings_changed(const RosieConfig *cfg, void *userdata) {
     update_tray_tooltip();
 }
 
-static void open_quick_settings(void) {
+static void on_win_hub_action(RosieHubActionId action, void *userdata) {
+    (void)userdata;
+    if (g_app.msg_hwnd) {
+        PostMessageW(g_app.msg_hwnd, WM_ROSIE_HUB_ACTION, (WPARAM)action, 0);
+    }
+}
+
+static void open_local_dir_validated(const char *utf8_dir) {
+    if (!utf8_dir || !*utf8_dir || !rosie_fs_is_abs(utf8_dir)) return;
+    if (strstr(utf8_dir, "://") || strstr(utf8_dir, "..") ||
+        (utf8_dir[0] == '\\' && utf8_dir[1] == '\\') ||
+        (utf8_dir[0] == '/' && utf8_dir[1] == '/')) return;
+    int wl = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_dir, -1, NULL, 0);
+    if (wl <= 1) return;
+    wchar_t *wdir = (wchar_t *)malloc((size_t)wl * sizeof(wchar_t));
+    if (!wdir) return;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_dir, -1, wdir, wl) > 0) {
+        DWORD attrs = GetFileAttributesW(wdir);
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u &&
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0u) {
+            ShellExecuteW(NULL, L"explore", wdir, NULL, NULL, SW_SHOWNORMAL);
+        }
+    }
+    free(wdir);
+}
+
+static void open_quick_settings(bool start_in_settings) {
     if (rosie_win_settings_is_open()) {
         rosie_win_settings_request_close();
         return;
@@ -1269,16 +1332,18 @@ static void open_quick_settings(void) {
     if (g_app.state == WIN_STATE_RECORDING) cancel_recording();
     if (g_app.state != WIN_STATE_IDLE) return;
 
-    /* Pause idle wake listener while Settings is open so Custom Theme Studio can open the mic cleanly. */
+    /* Pause idle wake listener while Hub/Settings is open so mic meter / 5s enroll opens cleanly. */
     if (g_app.wake) rosie_win_wake_stop(g_app.wake);
 
-    rosie_win_settings_open(
+    rosie_win_settings_open_ex(
         g_app.hinst,
         &g_app.cfg,
         g_app.cfg_path,
         g_app.active_lang,
         g_app.active_mic,
+        start_in_settings,
         on_win_settings_changed,
+        on_win_hub_action,
         NULL
     );
     update_tray_tooltip();
@@ -1307,6 +1372,19 @@ static void run_guard_and_idle_tick(void) {
         int64_t idle_s = (rosie_time_monotonic_us() - g_app.last_activity_us) / 1000000LL;
         if (idle_s >= limit_s) {
             unload_models_now();
+        }
+    }
+
+    if (g_app.cfg.privacy_idle_lock_min > 0 && !g_app.panic_locked && g_app.last_activity_us > 0 &&
+        !rosie_win_settings_is_open() && !rosie_win_picker_is_open()) {
+        int64_t idle_s = (rosie_time_monotonic_us() - g_app.last_activity_us) / 1000000LL;
+        if (idle_s >= (int64_t)g_app.cfg.privacy_idle_lock_min * 60LL) {
+            g_app.panic_locked = true;
+            unload_models_now();
+            rosie_secure_zero(g_app.last_sentence, sizeof(g_app.last_sentence));
+            sync_wake_listener();
+            update_tray_tooltip();
+            rosie_win_log("privacy: idle auto-lock engaged after %d min", g_app.cfg.privacy_idle_lock_min);
         }
     }
 }
@@ -1349,10 +1427,70 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     open_history_picker();
                     break;
                 case ROSIE_HK_SETTINGS:
-                    open_quick_settings();
+                    open_quick_settings(false);
                     break;
             }
             return 0;
+
+        case WM_ROSIE_HUB_ACTION: {
+            RosieHubActionId act = (RosieHubActionId)wp;
+            switch (act) {
+                case ROSIE_HUB_ACT_CHAT_START:
+                    rosie_win_settings_close_sync();
+                    if (g_app.state == WIN_STATE_IDLE) {
+                        start_recording(false, false);
+                        if (g_app.state == WIN_STATE_RECORDING && g_app.hud) {
+                            rosie_win_hud_set_stage(g_app.hud, "Voice Chat");
+                        }
+                    }
+                    break;
+                case ROSIE_HUB_ACT_CHAT_SCREEN:
+                    rosie_win_settings_close_sync();
+                    if (g_app.state == WIN_STATE_IDLE) {
+                        start_recording(false, false);
+                        if (g_app.state == WIN_STATE_RECORDING && g_app.hud) {
+                            rosie_win_hud_set_stage(g_app.hud, "Screen Vision");
+                        }
+                    }
+                    break;
+                case ROSIE_HUB_ACT_CHAT_WORKFLOWS: {
+                    char *dd = rosie_user_data_dir();
+                    char *wf = dd ? rosie_fs_join3(dd, "rosie", "workflows") : NULL;
+                    free(dd);
+                    if (wf) {
+                        (void)rosie_fs_mkdir_p(wf);
+                        open_local_dir_validated(wf);
+                        free(wf);
+                    }
+                    break;
+                }
+                case ROSIE_HUB_ACT_CHAT_PANIC_LOCK:
+                    g_app.panic_locked = true;
+                    rosie_win_settings_close_sync();
+                    if (rosie_win_picker_is_open()) rosie_win_picker_close();
+                    cancel_recording();
+                    if (g_app.wake) rosie_win_wake_stop(g_app.wake);
+                    unload_models_now();
+                    rosie_secure_zero(g_app.last_sentence, sizeof(g_app.last_sentence));
+                    update_tray_tooltip();
+                    rosie_win_log("privacy: panic lock engaged — session sealed, models unloaded");
+                    break;
+                case ROSIE_HUB_ACT_MEETING_START:
+                case ROSIE_HUB_ACT_MEETING_SYSTEM:
+                    rosie_win_settings_close_sync();
+                    if (g_app.state == WIN_STATE_IDLE) {
+                        start_recording(false, false);
+                        if (g_app.state == WIN_STATE_RECORDING && g_app.hud) {
+                            rosie_win_hud_set_stage(g_app.hud,
+                                act == ROSIE_HUB_ACT_MEETING_SYSTEM ? "System Audio" : "Meeting");
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+            return 0;
+        }
 
         case WM_ROSIE_WAKE_TRIGGER:
             if (g_app.state == WIN_STATE_IDLE && !rosie_win_settings_is_open() && !rosie_win_picker_is_open()) {
@@ -1504,7 +1642,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     open_history_picker();
                     break;
                 case ROSIE_TRAY_CMD_SETTINGS:
-                    open_quick_settings();
+                    open_quick_settings(false);
                     break;
                 case ROSIE_TRAY_CMD_GAME_MODE:
                     g_app.manual_game_mode = !g_app.manual_game_mode;
@@ -1758,6 +1896,9 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     rosie_win_hud_destroy(g_app.hud);
     unload_models_now();
 
+    rosie_secure_zero(g_app.srv_token_active, sizeof(g_app.srv_token_active));
+    rosie_secure_zero(g_app.srv_pq_pin_active, sizeof(g_app.srv_pq_pin_active));
+    rosie_secure_zero(g_app.rem_token_bound, sizeof(g_app.rem_token_bound));
     free(g_app.cfg_path);
     free(g_app.ram_hist_path);
     free(g_app.disk_hist_path);

@@ -15,7 +15,7 @@ static const RosieShortcutMeta kShortcutTable[ROSIE_SC_COUNT] = {
     { ROSIE_SC_TRANSLATE,          "translate",          "Translate",     "RCtrl+RAlt+L", "rosie translate toggle" },
     { ROSIE_SC_EDIT,               "edit",               "Voice Edit",    "RCtrl+RAlt+E", "rosie edit toggle" },
     { ROSIE_SC_HISTORY,            "history",            "History",       "RCtrl+RAlt+H", "rosie history pick" },
-    { ROSIE_SC_SETTINGS,           "settings",           "Settings",      "RCtrl+RAlt+,", "rosie settings" },
+    { ROSIE_SC_SETTINGS,           "settings",           "Rosie Menu",    "RCtrl+RAlt+,", "rosie settings" },
     { ROSIE_SC_PASTE_LAST,         "paste_last",         "Paste Last",    "RCtrl+RAlt+V", "rosie paste-last" },
 };
 

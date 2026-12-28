@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Keep in 100% sync with Makefile's CORE_SRCS (74 portable pure-C17 core units;
+# Keep in 100% sync with Makefile's CORE_SRCS (75 portable pure-C17 core units;
 # ZERO GLib / ZERO GTK — builds on Linux, Windows MSVC/MinGW, and macOS Clang).
 set(ROSIE_CORE_SRCS
     src/core/rosie_base.c
@@ -81,6 +81,7 @@ set(ROSIE_CORE_SRCS
     src/core/rosie_vault_rag.c
     src/core/rosie_iot.c
     src/core/rosie_action_bus.c
+    src/core/rosie_hub_model.c
     src/core/rosie_chat.c
     src/core/rosie_agent_parse.c
     src/core/rosie_agent.c

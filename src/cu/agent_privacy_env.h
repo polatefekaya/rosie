@@ -527,6 +527,8 @@ static size_t agent_vault_cache_drop_rag(AgentVaultCache *c,
 
 typedef struct {
     bool              configured;
+    char              cfg_path[512];
+    int64_t           cfg_mtime_us;
     char              mqtt_host[128];
     int               mqtt_port;
     char              mqtt_user[64];
@@ -701,19 +703,45 @@ static RosieIotDevKind agent_iot_parse_kind(const char *s) {
     return ROSIE_IOT_DEV_SWITCH;
 }
 
-/* Load optional `~/.config/rosie/iot.json`. Remains 100% dormant (0 threads, 0 sockets)
- * if the file does not exist or `"enabled"` is false. */
-static void agent_iot_load_if_configured(RosieIotHub *hub, AgentIotRuntime *rt) {
-    if (!hub || !rt) return;
-    memset(rt, 0, sizeof(*rt));
-    rosie_iot_init(hub, NULL, NULL);
+static const char *agent_iot_kind_name(RosieIotDevKind kind) {
+    switch (kind) {
+    case ROSIE_IOT_DEV_LIGHT:   return "light";
+    case ROSIE_IOT_DEV_SWITCH:  return "switch";
+    case ROSIE_IOT_DEV_CLIMATE: return "climate";
+    case ROSIE_IOT_DEV_MEDIA:   return "media";
+    case ROSIE_IOT_DEV_LOCK:    return "lock";
+    case ROSIE_IOT_DEV_ALARM:   return "alarm";
+    case ROSIE_IOT_DEV_SENSOR:  return "sensor";
+    default:                    return "switch";
+    }
+}
 
+static void agent_iot_clear(AgentIotRuntime *rt) {
+    if (!rt) return;
+    rosie_secure_zero(rt->mqtt_pass, sizeof(rt->mqtt_pass));
+    rosie_secure_zero(rt->ha_token, sizeof(rt->ha_token));
+    memset(rt, 0, sizeof(*rt));
+}
+
+static bool agent_iot_resolve_config_path(char *out, size_t cap) {
+    if (!out || cap == 0u) return false;
+    out[0] = '\0';
     const char *xdg = g_getenv("XDG_CONFIG_HOME");
     const char *home = g_get_home_dir();
     g_autofree char *cfg_path = (xdg && *xdg)
         ? g_build_filename(xdg, "rosie", "iot.json", NULL)
         : (home && *home ? g_build_filename(home, ".config", "rosie", "iot.json", NULL) : NULL);
-    if (!cfg_path || !g_file_test(cfg_path, G_FILE_TEST_IS_REGULAR)) return;
+    if (!cfg_path || !*cfg_path) return false;
+    rosie_strlcpy(out, cfg_path, cap);
+    return true;
+}
+
+/* Load optional `~/.config/rosie/iot.json` from `cfg_path` (caller cleared `rt` and set path/mtime).
+ * Remains 100% dormant (0 threads, 0 sockets) if missing or `"enabled"` is false. */
+static void agent_iot_load_from_path(RosieIotHub *hub, AgentIotRuntime *rt, const char *cfg_path) {
+    if (!hub || !rt) return;
+    rosie_iot_init(hub, NULL, NULL);
+    if (!cfg_path || !*cfg_path || !g_file_test(cfg_path, G_FILE_TEST_IS_REGULAR)) return;
 
     size_t len = 0u;
     char *raw = rosie_fs_read_file(cfg_path, &len);
@@ -809,11 +837,33 @@ static void agent_iot_load_if_configured(RosieIotHub *hub, AgentIotRuntime *rt) 
             hub->count, rt->mqtt_host[0] ? 1 : 0, rt->ha_url[0] ? 1 : 0);
 }
 
-static void agent_iot_clear(AgentIotRuntime *rt) {
-    if (!rt) return;
-    rosie_secure_zero(rt->mqtt_pass, sizeof(rt->mqtt_pass));
-    rosie_secure_zero(rt->ha_token, sizeof(rt->ha_token));
-    memset(rt, 0, sizeof(*rt));
+/* Hot-reload `~/.config/rosie/iot.json` via lightweight O(1) stat mtime check.
+ * Returns true if the IoT config was reloaded (or transitioned to dormant). */
+static bool agent_iot_reload_if_changed(RosieIotHub *hub, AgentIotRuntime *rt) {
+    if (!hub || !rt) return false;
+    char path[512] = "";
+    if (!agent_iot_resolve_config_path(path, sizeof(path))) return false;
+    int64_t cur_mt = rosie_fs_mtime_us(path);
+    if (rt->cfg_path[0] && strcmp(rt->cfg_path, path) == 0 && rt->cfg_mtime_us == cur_mt) {
+        return false;
+    }
+    agent_iot_clear(rt);
+    rosie_strlcpy(rt->cfg_path, path, sizeof(rt->cfg_path));
+    rt->cfg_mtime_us = cur_mt;
+    if (cur_mt > 0) {
+        agent_iot_load_from_path(hub, rt, path);
+    } else {
+        rosie_iot_init(hub, NULL, NULL);
+    }
+    return true;
+}
+
+/* Initial load of optional `~/.config/rosie/iot.json`. Remains 100% dormant if missing/disabled. */
+static void agent_iot_load_if_configured(RosieIotHub *hub, AgentIotRuntime *rt) {
+    if (!hub || !rt) return;
+    agent_iot_clear(rt);
+    rosie_iot_init(hub, NULL, NULL);
+    (void)agent_iot_reload_if_changed(hub, rt);
 }
 
 #endif /* ROSIE_CU_AGENT_PRIVACY_ENV_H */

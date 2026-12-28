@@ -222,8 +222,17 @@ typedef struct {
     char               *server_public_host;       /* optional explicit pairing host (domain/Tailscale/WG) */
     int                 server_port;              /* default 7878 */
     char               *server_token;             /* 256-bit hex pre-shared auth token */
+    char               *server_pq_pin;            /* optional persistent PQ-E2EE pairing PIN ("" = unset) */
     bool                server_allow_wake_from_idle; /* allow remote dictation to reload idle model */
     bool                server_pause_in_game_mode;/* reject/pause remote jobs while gaming */
+
+    /* Privacy Guard, Auto-Hush & Quiet Hours ([privacy] in config.toml — M64/M73). */
+    bool                privacy_auto_hush;        /* auto-hush on password managers / private windows (default true) */
+    bool                privacy_incognito;        /* ephemeral zero-disk-write incognito mode (default false) */
+    int                 privacy_idle_lock_min;    /* idle auto-lock timeout in minutes (default 10; 0 = never) */
+    bool                privacy_quiet_hours;      /* enable quiet-hours TTS attenuation (default false) */
+    int                 privacy_quiet_start_hour; /* quiet hours start [0..23] (default 22) */
+    int                 privacy_quiet_end_hour;   /* quiet hours end [0..23] (default 7) */
 
     /* Thin-client remote Rosie server connection ([remote] in config.toml). */
     bool                remote_enabled;           /* true -> 0 MB local VRAM, stream to remote server */
@@ -332,6 +341,20 @@ bool rosie_config_write_key(
     const char *key,
     const char *toml_value
 );
+
+/* Convenience atomic TOML string writer (escapes and quotes `value` automatically). */
+bool rosie_config_write_string(
+    const char *config_path,
+    const char *section,
+    const char *key,
+    const char *value
+);
+
+/* Atomically persist all [privacy] settings from `cfg` (preserving comments & other sections). */
+bool rosie_config_save_privacy(const char *config_path, const RosieConfig *cfg);
+
+/* Atomically persist `[server] pq_pin` (pass NULL or "" to clear). */
+bool rosie_config_save_server_pq_pin(const char *config_path, const char *pq_pin);
 
 /* Match spoken text against [snippets] (case-insensitive, ignores punctuation).
  * Returns borrowed pointer owned by cfg, or NULL if no snippet matched.

@@ -118,7 +118,11 @@ bool rosie_linux_agent_chat_turn_ex(RosieLinuxAgent  *la,
 bool rosie_linux_agent_get_last_turn_outcome(RosieLinuxAgent *la, RosieTurnOutcome *out);
 void rosie_linux_agent_on_screen_lock(RosieLinuxAgent *la);
 void rosie_linux_agent_panic_lock(RosieLinuxAgent *la);
+void rosie_linux_agent_unlock_clear(RosieLinuxAgent *la);
 void rosie_linux_agent_set_incognito(RosieLinuxAgent *la, bool on);
+bool rosie_linux_agent_is_incognito(RosieLinuxAgent *la);
+bool rosie_linux_agent_is_locked(RosieLinuxAgent *la);
+bool rosie_linux_agent_list_workflows(RosieLinuxAgent *la, char *out, size_t cap);
 void rosie_linux_agent_set_meeting_active(RosieLinuxAgent *la, bool active);
 void rosie_linux_agent_set_playback_active(RosieLinuxAgent *la, bool active);
 void rosie_linux_agent_revoke(RosieLinuxAgent *la, const char *identity_name);

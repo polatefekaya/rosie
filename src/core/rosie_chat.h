@@ -84,6 +84,11 @@ typedef struct {
     char forget[128];      /* optional keyword to forget from cross-session user memory */
     char micro_tool[32];   /* optional 0-step instant tool: ""|"time"|"media_toggle"|"media_next"|"media_prev"|"clipboard_read" */
     char workflow_op[256]; /* optional workflow studio/control op: "create:<name>"|"run:<name>"|"dry_run:<name>"|"resume:<name>"|"stop:<name>"|"list" */
+    char privacy_op[32];   /* optional privacy control op: ""|"incognito_on"|"incognito_off"|"lock"|"status" */
+    char profile_op[96];   /* optional speaker profile op: ""|"whoami"|"list"|"set_voice:<id>"|"set_lang:<code|auto>" */
+    char vault_op[256];    /* optional Drop-Vault op: ""|"search:<query>"|"open_private"|"open_shared" */
+    char os_op[128];       /* optional OS deep-link/folder op: ""|"deeplink:<id>"|"known_dir:<kind>" */
+    char iot_op[160];      /* optional smart-home op: ""|"<device_name>|<turn_on|turn_off|toggle|lock|unlock>" */
     bool look_cursor;      /* true if model wants a live cursor-ROI visual inspection */
     bool end_chat;         /* true if user wants to end continuous chat mode */
     size_t streamed_spoken_len; /* bytes of `say` already enqueued to streaming TTS during generation */
@@ -118,9 +123,23 @@ void rosie_chat_record_task_result(RosieChatSession *s, const char *goal, const 
 const char *rosie_chat_system_prompt(void);
 
 /* Build full token-budgeted user prompt containing rolling history, active background task
- * status, optional live desktop context, optional durable USER_MEMORY, optional live screen/cursor
- * visual description, and the latest spoken utterance.
+ * status, optional live desktop context, optional durable USER_MEMORY, optional live
+ * ROSIE_SELF_STATE block (speaker/role, privacy state, enrolled profiles, smart-home devices),
+ * optional live screen/cursor visual description, and the latest spoken utterance.
  */
+void rosie_chat_build_prompt_ctx_ex(
+    const RosieChatSession *s,
+    const char             *user_utterance,
+    const char             *active_task_status,
+    const char             *desktop_context,
+    const char             *user_memory,
+    const char             *self_ctx_opt,
+    const char             *visual_context,
+    char                   *out,
+    size_t                  out_cap
+);
+
+/* Backwards-compatible wrapper without ROSIE_SELF_STATE context. */
 void rosie_chat_build_prompt_ctx(
     const RosieChatSession *s,
     const char             *user_utterance,

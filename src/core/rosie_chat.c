@@ -11,7 +11,7 @@
 static const char *const k_chat_sys_prompt =
     "You are Rosie, a warm, sharp, natural voice companion running on the user's computer with an optional background desktop agent.\n"
     "Think briefly (1-2 short lines) if reasoning is enabled, then output ONLY ONE compact JSON object with ONE mutually exclusive \"intent\":\n"
-    "{\"intent\":\"reply|look|task|workflow|tool|memory|control|end\",\"arg\":\"\",\"say\":\"...\"}\n"
+    "{\"intent\":\"reply|look|task|workflow|tool|memory|privacy|profile|vault|os|iot|control|end\",\"arg\":\"\",\"say\":\"...\"}\n"
     "INTENTS (choose EXACTLY ONE from ALLOWED_INTENTS):\n"
     "- \"reply\" (DEFAULT for conversation, greetings, questions, explanations): arg=\"\". Answer in the SAME language the user spoke, natural speech (zero markdown/bullets/code). Brief (1-2 sentences) for confirmations; DIRECT and SUBSTANTIVE (3-5 clear spoken sentences with concrete facts, numbers, reasoning) for real questions. NEVER stall with filler like \"That's an interesting question, I can look that up\" or \"I can give you a general idea\".\n"
     "- \"look\" (ONLY when user asks what is visibly shown/written/listed on their screen or under their mouse, AND VISUAL_CONTEXT is NOT yet provided): arg=\"\", brief say like \"Let me take a look.\".\n"
@@ -19,6 +19,11 @@ static const char *const k_chat_sys_prompt =
     "- \"workflow\" (when user asks in ANY language to create, record, automate, run, dry-run, resume, stop, or list a repeatable Rosie workflow): arg is \"create:<name>\"|\"create\"|\"run:<name>\"|\"dry_run:<name>\"|\"resume:<name>\"|\"stop\"|\"stop:<name>\"|\"list\", say=\"<brief confirmation in user's language>\". Use bare \"stop\" (without a name) when stopping all/current workflows.\n"
     "- \"tool\" (instant 0-step utility): arg is ONE of \"time\"|\"media_toggle\"|\"media_next\"|\"media_prev\"|\"clipboard_read\".\n"
     "- \"memory\" (when user explicitly asks to remember or forget a preference/fact): arg=\"save:key=value\" or \"forget:keyword\".\n"
+    "- \"privacy\" (incognito mode, panic lock, or privacy/lock status in ANY language): arg=\"incognito_on\"|\"incognito_off\"|\"lock\"|\"status\", say=\"<brief reply in user's language>\".\n"
+    "- \"profile\" (who is speaking, list enrolled voice profiles, or change speaker voice/language in ANY language): arg=\"whoami\"|\"list\"|\"set_voice:<F1|F2|F3|M1|M2>\"|\"set_lang:<code|auto>\", say=\"<brief reply in user's language>\".\n"
+    "- \"vault\" (search personal Drop-Vault files/notes or open private/shared vault folder in ANY language): arg=\"search:<query>\"|\"open_private\"|\"open_shared\", say=\"<brief reply in user's language>\".\n"
+    "- \"os\" (open OS settings page or standard user folder in ANY language): arg=\"deeplink:<settings.wifi|settings.bluetooth|settings.sound|settings.display|settings.power|settings.storage|settings.apps|settings.privacy|settings.updates|settings.keyboard>\"|\"known_dir:<home|desktop|downloads|documents|pictures|music>\", say=\"<brief reply in user's language>\".\n"
+    "- \"iot\" (control a smart-home device listed in ROSIE_SELF_STATE in ANY language): arg=\"<device_name>|<turn_on|turn_off|toggle|lock|unlock>\", say=\"<brief reply in user's language>\".\n"
     "- \"control\" (ONLY when ALLOWED_INTENTS includes \"control\" AND user explicitly controls the active task): arg is \"add:<goal>\"|\"replan:<goal>\"|\"steer:<hint>\"|\"skip\"|\"retry\"|\"pause\"|\"resume\"|\"approve\"|\"stop\"|\"resume_queue\".\n"
     "- \"end\" (user says goodbye or wants to stop chatting): arg=\"\", warm short farewell in say.\n"
     "Always obey GROUNDING_RULE and ALLOWED_INTENTS. Return ONLY the single JSON object.";
@@ -242,12 +247,13 @@ const char *rosie_chat_system_prompt(void) {
     return k_chat_sys_prompt;
 }
 
-void rosie_chat_build_prompt_ctx(
+void rosie_chat_build_prompt_ctx_ex(
     const RosieChatSession *s,
     const char             *user_utterance,
     const char             *active_task_status,
     const char             *desktop_context,
     const char             *user_memory,
+    const char             *self_ctx_opt,
     const char             *visual_context,
     char                   *out,
     size_t                  out_cap
@@ -257,6 +263,15 @@ void rosie_chat_build_prompt_ctx(
 
     RosieStr buf;
     rosie_str_init(&buf, 2048);
+
+    if (self_ctx_opt && *self_ctx_opt) {
+        if (strncmp(self_ctx_opt, "ROSIE_SELF_STATE:", 17) != 0) {
+            rosie_str_append(&buf, "ROSIE_SELF_STATE:\n");
+        }
+        rosie_str_append(&buf, self_ctx_opt);
+        size_t slen = strlen(self_ctx_opt);
+        if (slen > 0u && self_ctx_opt[slen - 1u] != '\n') rosie_str_append_char(&buf, '\n');
+    }
 
     if (active_task_status && *active_task_status) {
         rosie_str_append_fmt(&buf, "ACTIVE_BACKGROUND_TASK: %s\n", active_task_status);
@@ -322,16 +337,39 @@ void rosie_chat_build_prompt_ctx(
                                strncmp(active_task_status, "paused", 6) == 0 ||
                                strncmp(active_task_status, "asking", 6) == 0 ||
                                strncmp(active_task_status, "confirming", 10) == 0));
-        if (has_live_task) {
-            rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, control, end\n");
+        bool has_self = (self_ctx_opt && *self_ctx_opt);
+        if (has_self) {
+            if (has_live_task) {
+                rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, privacy, profile, vault, os, iot, control, end\n");
+            } else {
+                rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, privacy, profile, vault, os, iot, end\n");
+            }
         } else {
-            rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, end\n");
+            if (has_live_task) {
+                rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, control, end\n");
+            } else {
+                rosie_str_append(&buf, "ALLOWED_INTENTS: reply, look, task, workflow, tool, memory, end\n");
+            }
         }
     }
     rosie_str_append(&buf, "Return ONLY the compact JSON object: {\"intent\":\"...\",\"arg\":\"...\",\"say\":\"...\"}");
 
     rosie_strlcpy(out, buf.data ? buf.data : "", out_cap);
     rosie_str_clear(&buf);
+}
+
+void rosie_chat_build_prompt_ctx(
+    const RosieChatSession *s,
+    const char             *user_utterance,
+    const char             *active_task_status,
+    const char             *desktop_context,
+    const char             *user_memory,
+    const char             *visual_context,
+    char                   *out,
+    size_t                  out_cap
+) {
+    rosie_chat_build_prompt_ctx_ex(s, user_utterance, active_task_status, desktop_context,
+                                   user_memory, NULL, visual_context, out, out_cap);
 }
 
 void rosie_chat_build_prompt_ex(
@@ -451,6 +489,8 @@ static const char *find_best_chat_json(const char *cleaned) {
     while ((p = strchr(p, '{')) != NULL) {
         if (strstr(p, "\"intent\"") || strstr(p, "\"say\"") || strstr(p, "\"reply\"") ||
             strstr(p, "\"response\"") || strstr(p, "\"task\"") || strstr(p, "\"workflow_op\"") ||
+            strstr(p, "\"privacy_op\"") || strstr(p, "\"profile_op\"") || strstr(p, "\"vault_op\"") ||
+            strstr(p, "\"os_op\"") || strstr(p, "\"iot_op\"") ||
             strstr(p, "\"steer\"") || strstr(p, "\"queue_op\"") || strstr(p, "\"remember\"") ||
             strstr(p, "\"forget\"") || strstr(p, "\"micro_tool\"") || strstr(p, "\"look_cursor\"") ||
             strstr(p, "\"end_chat\"")) {
@@ -687,6 +727,21 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
                 } else if (arg_s[0]) {
                     rosie_strlcpy(out->remember, arg_s, sizeof(out->remember));
                 }
+            } else if (rosie_str_ieq(intent_s, "privacy")) {
+                if (arg_s[0]) rosie_strlcpy(out->privacy_op, arg_s, sizeof(out->privacy_op));
+                else (void)chat_extract_json_str(brace, "privacy_op", out->privacy_op, sizeof(out->privacy_op));
+            } else if (rosie_str_ieq(intent_s, "profile")) {
+                if (arg_s[0]) rosie_strlcpy(out->profile_op, arg_s, sizeof(out->profile_op));
+                else (void)chat_extract_json_str(brace, "profile_op", out->profile_op, sizeof(out->profile_op));
+            } else if (rosie_str_ieq(intent_s, "vault")) {
+                if (arg_s[0]) rosie_strlcpy(out->vault_op, arg_s, sizeof(out->vault_op));
+                else (void)chat_extract_json_str(brace, "vault_op", out->vault_op, sizeof(out->vault_op));
+            } else if (rosie_str_ieq(intent_s, "os")) {
+                if (arg_s[0]) rosie_strlcpy(out->os_op, arg_s, sizeof(out->os_op));
+                else (void)chat_extract_json_str(brace, "os_op", out->os_op, sizeof(out->os_op));
+            } else if (rosie_str_ieq(intent_s, "iot")) {
+                if (arg_s[0]) rosie_strlcpy(out->iot_op, arg_s, sizeof(out->iot_op));
+                else (void)chat_extract_json_str(brace, "iot_op", out->iot_op, sizeof(out->iot_op));
             } else if (rosie_str_ieq(intent_s, "control")) {
                 if (strncmp(arg_s, "add:", 4) == 0) {
                     rosie_strlcpy(out->queue_op, "add", sizeof(out->queue_op));
@@ -714,6 +769,11 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
                 else if (out->look_cursor)  rosie_strlcpy(out->say, "Let me take a look.", sizeof(out->say));
                 else if (out->task[0])      rosie_strlcpy(out->say, "On it.", sizeof(out->say));
                 else if (out->workflow_op[0]) rosie_strlcpy(out->say, "Got it.", sizeof(out->say));
+                else if (out->privacy_op[0])  rosie_strlcpy(out->say, "Done.", sizeof(out->say));
+                else if (out->profile_op[0])  rosie_strlcpy(out->say, "Done.", sizeof(out->say));
+                else if (out->vault_op[0])    rosie_strlcpy(out->say, "Done.", sizeof(out->say));
+                else if (out->os_op[0])       rosie_strlcpy(out->say, "Opening that now.", sizeof(out->say));
+                else if (out->iot_op[0])      rosie_strlcpy(out->say, "Done.", sizeof(out->say));
                 else if (out->queue_op[0] || out->steer[0]) rosie_strlcpy(out->say, "Got it, updating the plan.", sizeof(out->say));
                 else if (out->remember[0])  rosie_strlcpy(out->say, "Got it, I'll remember that.", sizeof(out->say));
                 else if (out->forget[0])    rosie_strlcpy(out->say, "Okay, I've forgotten that.", sizeof(out->say));
@@ -723,7 +783,7 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
             return out->say[0] != '\0';
         }
 
-        /* Backwards-compatible legacy 9-field JSON parser (for VWP1 remote hosts & older models) */
+        /* Backwards-compatible legacy JSON parser (for VWP1 remote hosts & older models) */
         bool has_task  = chat_extract_json_str(brace, "task", out->task, sizeof(out->task));
         bool has_steer = chat_extract_json_str(brace, "steer", out->steer, sizeof(out->steer));
         bool has_qop   = chat_extract_json_str(brace, "queue_op", out->queue_op, sizeof(out->queue_op));
@@ -731,6 +791,11 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
         bool has_fgt   = chat_extract_json_str(brace, "forget", out->forget, sizeof(out->forget));
         bool has_mt    = chat_extract_json_str(brace, "micro_tool", out->micro_tool, sizeof(out->micro_tool));
         bool has_wf    = chat_extract_json_str(brace, "workflow_op", out->workflow_op, sizeof(out->workflow_op));
+        bool has_priv  = chat_extract_json_str(brace, "privacy_op", out->privacy_op, sizeof(out->privacy_op));
+        bool has_prof  = chat_extract_json_str(brace, "profile_op", out->profile_op, sizeof(out->profile_op));
+        bool has_vlt   = chat_extract_json_str(brace, "vault_op", out->vault_op, sizeof(out->vault_op));
+        bool has_os    = chat_extract_json_str(brace, "os_op", out->os_op, sizeof(out->os_op));
+        bool has_iot   = chat_extract_json_str(brace, "iot_op", out->iot_op, sizeof(out->iot_op));
         (void)chat_extract_json_bool(brace, "look_cursor", &out->look_cursor);
         (void)chat_extract_json_bool(brace, "end_chat", &out->end_chat);
 
@@ -740,11 +805,17 @@ bool rosie_chat_parse_reply(const char *raw_output, RosieChatReply *out) {
             out->task[0] = '\0';
         }
 
-        if (has_say || has_task || has_wf || has_steer || has_qop || has_rem || has_fgt || has_mt ||
+        if (has_say || has_task || has_wf || has_priv || has_prof || has_vlt || has_os || has_iot ||
+            has_steer || has_qop || has_rem || has_fgt || has_mt ||
             out->look_cursor || out->end_chat) {
             if (!out->say[0]) {
                 if (out->task[0])            rosie_strlcpy(out->say, "On it.", sizeof(out->say));
                 else if (out->workflow_op[0]) rosie_strlcpy(out->say, "Got it.", sizeof(out->say));
+                else if (out->privacy_op[0])  rosie_strlcpy(out->say, "Done.", sizeof(out->say));
+                else if (out->profile_op[0])  rosie_strlcpy(out->say, "Done.", sizeof(out->say));
+                else if (out->vault_op[0])    rosie_strlcpy(out->say, "Done.", sizeof(out->say));
+                else if (out->os_op[0])       rosie_strlcpy(out->say, "Opening that now.", sizeof(out->say));
+                else if (out->iot_op[0])      rosie_strlcpy(out->say, "Done.", sizeof(out->say));
                 else if (out->queue_op[0])   rosie_strlcpy(out->say, "Updating the plan now.", sizeof(out->say));
                 else if (out->steer[0])      rosie_strlcpy(out->say, "Got it, adjusting now.", sizeof(out->say));
                 else if (out->remember[0])   rosie_strlcpy(out->say, "Got it, I'll remember that.", sizeof(out->say));
@@ -848,17 +919,27 @@ bool rosie_chat_stream_can_speak_early(const char *partial_raw) {
                           rosie_str_ieq(intent_s, "look_cursor") ||
                           rosie_str_ieq(intent_s, "workflow") ||
                           rosie_str_ieq(intent_s, "tool") ||
-                          rosie_str_ieq(intent_s, "micro_tool"));
+                          rosie_str_ieq(intent_s, "micro_tool") ||
+                          rosie_str_ieq(intent_s, "privacy") ||
+                          rosie_str_ieq(intent_s, "profile") ||
+                          rosie_str_ieq(intent_s, "vault") ||
+                          rosie_str_ieq(intent_s, "os") ||
+                          rosie_str_ieq(intent_s, "iot"));
             free(cleaned);
             return !block;
         }
-        /* Legacy 9-field JSON: allow early speech only once `"say"` is present and neither
-         * `"look_cursor": true` nor a non-empty `"micro_tool"` appeared before it. */
+        /* Legacy JSON: allow early speech only once `"say"` is present and no reply-mutating
+         * action slot appeared before it. */
         bool has_look = false;
         (void)chat_extract_json_bool(p, "look_cursor", &has_look);
         char mt[32] = "";
         (void)chat_extract_json_str(p, "micro_tool", mt, sizeof(mt));
-        bool ok = (!has_look && !mt[0] && strstr(p, "\"say\"") != NULL);
+        bool has_struct_op = (strstr(p, "\"privacy_op\"") != NULL ||
+                              strstr(p, "\"profile_op\"") != NULL ||
+                              strstr(p, "\"vault_op\"") != NULL ||
+                              strstr(p, "\"os_op\"") != NULL ||
+                              strstr(p, "\"iot_op\"") != NULL);
+        bool ok = (!has_look && !mt[0] && !has_struct_op && strstr(p, "\"say\"") != NULL);
         free(cleaned);
         return ok;
     }

@@ -171,6 +171,58 @@ size_t rosie_iot_format_ha_ws_call(uint32_t msg_id,
  * matching device's `state_str` and `state_on`. Returns true if a registered device was updated. */
 bool rosie_iot_ingest_ha_state_json(RosieIotHub *hub, const char *json);
 
+/* ---------- 4. Portable IoT Config Persistence (`~/.config/rosie/iot.json`) ---------- */
+
+#define ROSIE_IOT_MAX_DEVICES 64u
+
+typedef enum {
+    ROSIE_IOT_BACKEND_OFF = 0,
+    ROSIE_IOT_BACKEND_MQTT,
+    ROSIE_IOT_BACKEND_HA
+} RosieIotBackend;
+
+typedef struct {
+    bool            enabled;
+    RosieIotBackend backend;
+    char            mqtt_host[128];
+    int             mqtt_port;       /* Default: 1883 */
+    char            mqtt_user[64];
+    char            mqtt_pass[128];
+    char            ha_url[256];
+    char            ha_token[256];
+    char            default_room[48];
+    RosieIotDevice  devices[ROSIE_IOT_MAX_DEVICES];
+    size_t          device_count;
+} RosieIotConfig;
+
+/* Parse / stringify IoT backend and device kind names. */
+const char     *rosie_iot_backend_name(RosieIotBackend backend);
+bool            rosie_iot_backend_parse(const char *name, RosieIotBackend *out);
+const char     *rosie_iot_dev_kind_name(RosieIotDevKind kind);
+RosieIotDevKind rosie_iot_dev_kind_parse(const char *name);
+
+/* Zero-initialize `cfg` with safe defaults (`enabled = false`, `backend = OFF`, `mqtt_port = 1883`). */
+void  rosie_iot_config_init(RosieIotConfig *cfg);
+
+/* Securely wipe credentials (`mqtt_pass`, `ha_token`) and reset `cfg`. */
+void  rosie_iot_config_clear(RosieIotConfig *cfg);
+
+/* Resolve default IoT config path (`~/.config/rosie/iot.json` or `ROSIE_IOT_CONFIG`).
+ * Caller frees with free(). */
+char *rosie_iot_config_default_path(void);
+
+/* Load IoT configuration JSON from `path` (or default path when `path == NULL`).
+ * Always initializes `*out` with defaults first. Returns true if the file existed and parsed. */
+bool  rosie_iot_config_load(const char *path, RosieIotConfig *out);
+
+/* Atomically save `cfg` to `path` (or default path when `path == NULL`) with 0600 permissions
+ * and full JSON string escaping via `rosie_json_append_escaped`. */
+bool  rosie_iot_config_save(const char *path, const RosieIotConfig *cfg);
+
+/* Apply `cfg`'s enabled state and device registry onto `hub` without altering its transport.
+ * Preserves the dormant invariant (`hub->enabled` is true only if configured AND transport != NULL). */
+bool  rosie_iot_hub_apply_config(RosieIotHub *hub, const RosieIotConfig *cfg);
+
 #ifdef __cplusplus
 }
 #endif

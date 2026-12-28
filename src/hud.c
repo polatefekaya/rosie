@@ -122,6 +122,7 @@ typedef struct {
     char              srv_bind_active[64];
     int               srv_port_active;
     char              srv_token_active[128];
+    char              srv_pq_pin_active[128];
     guint             srv_status_timer_id;
 
     /* Milestone 16: Optional Thin-Client Remote VWP1 Offloading (0 MB local VRAM!) */
@@ -131,6 +132,7 @@ typedef struct {
     int                rem_port_active;
     char               rem_token_active[128];
     char               rem_pin_active[65];
+    char               rem_pq_pin_active[128];
 
     /* H-02: Pending Tier-2 remote approval challenge tracking */
     GMutex             approval_mu;
@@ -598,8 +600,10 @@ static bool hud_is_allowed_remote_agent_cmd(const char *cmd) {
     if (!cmd || !*cmd) return false;
     static const char *const kAllowed[] = {
         "run", "chat", "steer", "reply", "pause", "resume",
-        "stop", "cancel", "next", "look-cursor",
-        "chat-start", "chat-end", "chat-input", "approve", "deny"
+        "stop", "cancel", "next", "look-cursor", "look-screen",
+        "chat-start", "chat-end", "chat-input", "approve", "deny",
+        "incognito-toggle", "incognito-on", "incognito-off",
+        "panic-lock", "workflows-list"
     };
     for (size_t i = 0; i < G_N_ELEMENTS(kAllowed); i++) {
         if (g_ascii_strcasecmp(cmd, kAllowed[i]) == 0) return true;
@@ -752,6 +756,14 @@ static void hud_destroy_remote_off_main(HudApp *h, RosieRemoteClient *old_cli) {
     }
 }
 
+static const char *hud_resolve_pq_pin(const HudApp *h) {
+    if (h && h->cfg.server_pq_pin && h->cfg.server_pq_pin[0]) {
+        return h->cfg.server_pq_pin;
+    }
+    const char *env_pq_pin = rosie_env("ROSIE_PQ_PIN");
+    return (env_pq_pin && *env_pq_pin) ? env_pq_pin : NULL;
+}
+
 static void hud_sync_remote_client(HudApp *h) {
     if (!h || h->preview_mode) return;
     bool want = h->cfg.remote_enabled &&
@@ -767,13 +779,16 @@ static void hud_sync_remote_client(HudApp *h) {
         hud_destroy_remote_off_main(h, old_cli);
         h->rem_host_active[0]  = '\0';
         h->rem_port_active     = 0;
-        h->rem_token_active[0] = '\0';
+        rosie_secure_zero(h->rem_token_active, sizeof(h->rem_token_active));
         h->rem_pin_active[0]   = '\0';
+        rosie_secure_zero(h->rem_pq_pin_active, sizeof(h->rem_pq_pin_active));
         return;
     }
 
     int port = h->cfg.remote_port > 0 ? h->cfg.remote_port : 7878;
     const char *pin = (h->cfg.remote_cert_pin && h->cfg.remote_cert_pin[0]) ? h->cfg.remote_cert_pin : "";
+    const char *pq_pin = hud_resolve_pq_pin(h);
+    const char *pq_s = pq_pin ? pq_pin : "";
     g_mutex_lock(&h->remote_mu);
     RosieRemoteClient *cur_cli = rosie_remote_ref(h->remote_cli);
     g_mutex_unlock(&h->remote_mu);
@@ -781,7 +796,8 @@ static void hud_sync_remote_client(HudApp *h) {
                  port == h->rem_port_active &&
                  strcmp(h->cfg.remote_host, h->rem_host_active) == 0 &&
                  strcmp(h->cfg.remote_token, h->rem_token_active) == 0 &&
-                 strcmp(pin, h->rem_pin_active) == 0);
+                 strcmp(pin, h->rem_pin_active) == 0 &&
+                 strcmp(pq_s, h->rem_pq_pin_active) == 0);
     if (same) {
         if (h->agent) rosie_linux_agent_set_remote(h->agent, cur_cli);
         if (h->tts) {
@@ -807,9 +823,8 @@ static void hud_sync_remote_client(HudApp *h) {
     rp.port = port;
     rosie_strlcpy(rp.token, h->cfg.remote_token, sizeof(rp.token));
     rosie_strlcpy(rp.cert_pin, pin, sizeof(rp.cert_pin));
-    const char *env_pq_pin = rosie_env("ROSIE_PQ_PIN");
-    if (env_pq_pin && *env_pq_pin) {
-        rosie_strlcpy(rp.pq_pin, env_pq_pin, sizeof(rp.pq_pin));
+    if (pq_pin && *pq_pin) {
+        rosie_strlcpy(rp.pq_pin, pq_pin, sizeof(rp.pq_pin));
     }
     rosie_strlcpy(rp.device_name, "rosie-linux", sizeof(rp.device_name));
     rp.codec_pref = h->cfg.remote_codec;
@@ -829,6 +844,7 @@ static void hud_sync_remote_client(HudApp *h) {
         h->rem_port_active = rp.port;
         rosie_strlcpy(h->rem_token_active, h->cfg.remote_token, sizeof(h->rem_token_active));
         rosie_strlcpy(h->rem_pin_active, rp.cert_pin, sizeof(h->rem_pin_active));
+        rosie_strlcpy(h->rem_pq_pin_active, pq_s, sizeof(h->rem_pq_pin_active));
         if (h->agent) rosie_linux_agent_set_remote(h->agent, new_cli);
         if (h->tts) {
             rosie_tts_set_remote_fn_ex(h->tts, hud_remote_tts_fn, new_cli,
@@ -883,6 +899,8 @@ static void hud_sync_network_server(HudApp *h) {
             fprintf(stderr, "rosie: network server stopped\n");
             fflush(stderr);
         }
+        rosie_secure_zero(h->srv_token_active, sizeof(h->srv_token_active));
+        rosie_secure_zero(h->srv_pq_pin_active, sizeof(h->srv_pq_pin_active));
         hud_write_server_status_file(h);
         return;
     }
@@ -890,6 +908,8 @@ static void hud_sync_network_server(HudApp *h) {
     const char *bind_addr = (h->cfg.server_bind && *h->cfg.server_bind) ? h->cfg.server_bind : "0.0.0.0";
     int port = h->cfg.server_port > 0 ? h->cfg.server_port : 7878;
     const char *tok = (h->cfg.server_token && *h->cfg.server_token) ? h->cfg.server_token : "";
+    const char *pq_pin = hud_resolve_pq_pin(h);
+    const char *pq_s = pq_pin ? pq_pin : "";
 
     /* Auto-generate & persist 256-bit auth token on first enable! */
     char gen_tok[65] = "";
@@ -914,6 +934,10 @@ static void hud_sync_network_server(HudApp *h) {
                 rosie_server_set_token(h->net_server, tok);
                 rosie_strlcpy(h->srv_token_active, tok, sizeof(h->srv_token_active));
             }
+            if (strcmp(pq_s, h->srv_pq_pin_active) != 0) {
+                rosie_server_set_pq_pin(h->net_server, pq_pin);
+                rosie_strlcpy(h->srv_pq_pin_active, pq_s, sizeof(h->srv_pq_pin_active));
+            }
             hud_write_server_status_file(h);
             return;
         }
@@ -921,7 +945,6 @@ static void hud_sync_network_server(HudApp *h) {
         h->net_server = NULL;
     }
 
-    const char *env_pq_pin = rosie_env("ROSIE_PQ_PIN");
     RosieServerHooks hooks = {
         .get_config         = hud_srv_get_config,
         .get_history_paths  = hud_srv_get_hist_paths,
@@ -932,7 +955,7 @@ static void hud_sync_network_server(HudApp *h) {
         .tts_synthesize     = hud_srv_tts_synthesize,
         .agent_cmd          = hud_srv_agent_cmd,
         .chat_op            = hud_srv_chat_op,
-        .pq_pairing_pin     = (env_pq_pin && *env_pq_pin) ? env_pq_pin : NULL,
+        .pq_pairing_pin     = pq_pin,
         .userdata           = h,
     };
     h->net_server = rosie_server_start(bind_addr, port, tok, &hooks);
@@ -940,6 +963,7 @@ static void hud_sync_network_server(HudApp *h) {
         rosie_strlcpy(h->srv_bind_active, bind_addr, sizeof(h->srv_bind_active));
         h->srv_port_active = port;
         rosie_strlcpy(h->srv_token_active, tok, sizeof(h->srv_token_active));
+        rosie_strlcpy(h->srv_pq_pin_active, pq_s, sizeof(h->srv_pq_pin_active));
         RosieServerStatus st;
         rosie_server_get_status(h->net_server, &st);
         fprintf(stderr, "rosie: TLS 1.3 binary WebSocket server listening on wss://%s:%d (fp=%.12s...)\n",
@@ -2285,6 +2309,45 @@ static void on_runtime_dir_changed(
                 }
             } else if (g_ascii_strcasecmp(cmd, "look-cursor") == 0) {
                 hud_spawn_chat_or_look(h, true, arg ? arg : "");
+            } else if (g_ascii_strcasecmp(cmd, "look-screen") == 0) {
+                hud_spawn_chat_or_look(h, true, (arg && *arg) ? arg : "What is on my screen right now?");
+            } else if (g_ascii_strcasecmp(cmd, "incognito-toggle") == 0 ||
+                       g_ascii_strcasecmp(cmd, "incognito-on") == 0 ||
+                       g_ascii_strcasecmp(cmd, "incognito-off") == 0) {
+                bool on = (g_ascii_strcasecmp(cmd, "incognito-on") == 0)
+                        ? true
+                        : ((g_ascii_strcasecmp(cmd, "incognito-off") == 0)
+                               ? false
+                               : !rosie_linux_agent_is_incognito(h->agent));
+                bool persist = !(arg && g_ascii_strcasecmp(arg, "ephemeral") == 0);
+                rosie_linux_agent_set_incognito(h->agent, on);
+                if (persist && h->config_path) {
+                    g_mutex_lock(&h->cfg_mu);
+                    h->cfg.privacy_incognito = on;
+                    g_mutex_unlock(&h->cfg_mu);
+                    (void)rosie_config_write_key(h->config_path, "privacy", "incognito",
+                                                 on ? "true" : "false");
+                    int64_t new_mt = vox_file_mtime_us(h->config_path);
+                    if (new_mt > 0) h->config_mtime = new_mt;
+                }
+                hud_show_warning(h, "Rosie", on ? "Incognito mode ON" : "Incognito mode OFF");
+            } else if (g_ascii_strcasecmp(cmd, "panic-lock") == 0) {
+                rosie_linux_agent_panic_lock(h->agent);
+                rosie_linux_agent_chat_end(h->agent);
+                if (h->chat_hud) rosie_chat_hud_force_hide(h->chat_hud);
+                if (h->tts) {
+                    rosie_tts_stop(h->tts);
+                    hud_note_tts_stopped(h);
+                }
+                hud_show_warning(h, "Rosie", "Panic Lock engaged");
+            } else if (g_ascii_strcasecmp(cmd, "unlock-clear") == 0) {
+                rosie_linux_agent_unlock_clear(h->agent);
+                hud_show_warning(h, "Rosie", "Rosie unlocked");
+            } else if (g_ascii_strcasecmp(cmd, "workflows-list") == 0) {
+                char wlist[512] = "";
+                (void)rosie_linux_agent_list_workflows(h->agent, wlist, sizeof(wlist));
+                hud_show_warning(h, "Workflows",
+                                 wlist[0] ? wlist : "No saved workflows yet.");
             } else if (g_ascii_strcasecmp(cmd, "approve") == 0) {
                 rosie_linux_agent_approve(h->agent);
             } else if (g_ascii_strcasecmp(cmd, "deny") == 0) {
@@ -3841,6 +3904,10 @@ int vox_hud_run(const VoxHudOptions *opts) {
     g_object_unref(app);
 
     vox_config_clear(&h.cfg);
+    rosie_secure_zero(h.srv_token_active, sizeof(h.srv_token_active));
+    rosie_secure_zero(h.srv_pq_pin_active, sizeof(h.srv_pq_pin_active));
+    rosie_secure_zero(h.rem_token_active, sizeof(h.rem_token_active));
+    rosie_secure_zero(h.rem_pq_pin_active, sizeof(h.rem_pq_pin_active));
     vox_paths_clear(&h.paths);
     g_free(h.config_path);
     g_free(h.position_override);
