@@ -438,12 +438,24 @@ void rosie_identity_eval_turn(RosieSessionAuth     *a,
         return;
     }
 
-    /* 7. MEDIUM match for OWNER in personal_desktop_mode: cold/hoarse voice handling. */
+    /* 7. MEDIUM match for OWNER in personal_desktop_mode:
+     *    - If the solo owner is ALREADY verified in this active, non-expired, non-locked,
+     *      non-co-occupied session (and was the immediately preceding speaker), NEVER demote
+     *      them to sandbox mid-conversation! Continue the session cleanly with `adapt=false`.
+     *    - Otherwise (cold start, after idle/screen/panic lock, or while co-occupied), honor
+     *      explicit cold-voice grace or request calm confirmation. */
     if (spk->tier == ROSIE_SPK_MATCH_MEDIUM &&
         spk->role == ROSIE_ROLE_OWNER &&
         a->personal_desktop_mode &&
         spk->name[0] != '\0') {
-        if (in->now_ms < a->cold_voice_grace_until_ms) {
+        bool active_solo_owner =
+            a->session_owner[0] != '\0' &&
+            a->session_owner_role == ROSIE_ROLE_OWNER &&
+            rosie_str_ieq(a->session_owner, spk->name) &&
+            !rosie_privacy_is_co_occupied(&a->privacy, in->now_ms) &&
+            a->last_turn_speaker[0] != '\0' &&
+            rosie_str_ieq(a->last_turn_speaker, a->session_owner);
+        if (active_solo_owner || in->now_ms < a->cold_voice_grace_until_ms) {
             if (a->session_owner[0] == '\0') {
                 rosie_strlcpy(a->session_owner, spk->name, sizeof(a->session_owner));
                 a->session_owner_role = ROSIE_ROLE_OWNER;

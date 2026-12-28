@@ -741,6 +741,8 @@ static bool lx_focus_window(void *ctx, const char *query) {
     guint n = json_array_get_length(arr);
     char best_addr[64] = "";
     int best_score = 0;
+    int64_t best_area = -1;
+    bool wants_pip = (qlow && (strstr(qlow, "picture") != NULL || strstr(qlow, "pip") != NULL));
 
     for (guint i = 0; i < n; i++) {
         JsonObject *obj = json_array_get_object_element(arr, i);
@@ -754,8 +756,34 @@ static bool lx_focus_window(void *ctx, const char *query) {
         if (!addr || !*addr) continue;
 
         int score = score_window_query(qlow, cls, title);
-        if (score > best_score) {
+        if (score <= 0) continue;
+
+        /* Prefer real main windows over floating helper/Picture-in-Picture overlays! */
+        bool is_floating = json_object_has_member(obj, "floating") &&
+                           json_object_get_boolean_member(obj, "floating");
+        bool is_pip = false;
+        if (!wants_pip && title && *title) {
+            char *tlo = rosie_utf8_tolower(title);
+            if (tlo) {
+                is_pip = (strstr(tlo, "picture-in-picture") != NULL ||
+                          strstr(tlo, "picture in picture") != NULL ||
+                          strstr(tlo, "resim içinde resim") != NULL);
+                free(tlo);
+            }
+        }
+        if (is_pip) score = score > 2 ? score - 2 : 1;
+        else if (is_floating && !wants_pip) score = score > 1 ? score - 1 : 1;
+
+        int64_t area = 0;
+        if (json_object_has_member(obj, "size")) {
+            JsonArray *sz = json_object_get_array_member(obj, "size");
+            if (sz && json_array_get_length(sz) >= 2) {
+                area = json_array_get_int_element(sz, 0) * json_array_get_int_element(sz, 1);
+            }
+        }
+        if (score > best_score || (score == best_score && area > best_area)) {
             best_score = score;
+            best_area = area;
             rosie_strlcpy(best_addr, addr, sizeof(best_addr));
         }
     }

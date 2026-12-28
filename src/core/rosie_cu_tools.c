@@ -248,9 +248,10 @@ bool rosie_cu_atlas_find_by_query(const RosieIconAtlas *atlas, const char *app_i
         if (e->last_x < 0 || e->last_x >= W || e->last_y < 0 || e->last_y >= H) continue;
         float sc = rosie_cu_ground_score_tooltip(instruction, e->tooltip);
         if (sc < 0.70f || sc <= best_sc) continue;
-        /* Live visual guard: verify the exact icon patch is still present at (last_x, last_y)! */
+        /* Live visual guard: verify exact non-flat icon patch is still present at (last_x, last_y)! */
         uint64_t live_dh = icon_dhash_at_rgb(rgb, W, H, e->last_x, e->last_y);
-        if (live_dh != 0ULL && rosie_cu_hamming64(live_dh, e->icon_dhash64) <= 8u) {
+        if (live_dh != 0ULL && live_dh != UINT64_MAX &&
+            rosie_cu_hamming64(live_dh, e->icon_dhash64) <= 4u) {
             best_sc = sc;
             best = e;
         }

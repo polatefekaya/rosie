@@ -15307,6 +15307,58 @@ static bool test_core_m79_startup_short_cue_and_calibration(void) {
     ASSERT_STR_EQ(r_own.name, "Polat");
     ASSERT_TRUE(rosie_spk_identify_pcm_ex(enc, &sv, stranger, sr * 2u, NULL, NULL, &r_str) != ROSIE_SPK_MATCH_HIGH);
 
+    /* 3. Weighted-centroid anchor match: 1-sample slot-0 MUST NOT veto a genuine match to a 20-sample cluster! */
+    {
+        const uint32_t D = 32u;
+        float anc0[32] = {0}, clus[32] = {0}, query[32] = {0}, imp[32] = {0};
+        anc0[0] = 1.0f;
+        /* cluster at cos ~0.62 to anc0 (passes adapt), weight 20 */
+        clus[0] = 0.62f; clus[1] = sqrtf(1.0f - 0.62f * 0.62f);
+        /* query close to cluster (~0.92), but cos to 1-sample anc0 is only 0.45 (< 0.50!) */
+        query[0] = 0.45f; query[1] = 0.85f; query[2] = sqrtf(1.0f - 0.45f * 0.45f - 0.85f * 0.85f);
+        imp[15] = 1.0f; /* orthogonal stranger */
+
+        RosieSpeakerVault mv;
+        rosie_spk_vault_init(&mv);
+        ASSERT_TRUE(rosie_spk_vault_enroll(&mv, "Polat", "onnx", anc0, D));
+        ASSERT_TRUE(rosie_spk_vault_adapt(&mv, "Polat", "onnx", clus, D, true));
+        mv.items[0].counts[1] = 20u;
+        char mn[64] = "";
+        float msim = 0.0f;
+        ASSERT_EQ_INT((int)rosie_spk_vault_match_ex(&mv, "onnx", query, D, mn, sizeof(mn), &msim, NULL),
+                      (int)ROSIE_SPK_MATCH_HIGH);
+        ASSERT_STR_EQ(mn, "Polat");
+        ASSERT_EQ_INT((int)rosie_spk_vault_match_ex(&mv, "onnx", imp, D, mn, sizeof(mn), &msim, NULL),
+                      (int)ROSIE_SPK_MATCH_NONE);
+        rosie_spk_vault_clear(&mv);
+    }
+
+    /* 4. Active solo verified owner MUST NOT be demoted to sandbox mid-session on a MEDIUM turn! */
+    {
+        RosieSessionAuth sa;
+        rosie_identity_init(&sa, "/tmp/rosie_m80_solo", true);
+        RosieSpkIdResult hi = {0}, med = {0};
+        rosie_strlcpy(hi.name, "Polat", sizeof(hi.name));
+        hi.role = ROSIE_ROLE_OWNER; hi.tier = ROSIE_SPK_MATCH_HIGH; hi.duration_s = 4.0f; hi.sim = 0.78f;
+        med = hi; med.tier = ROSIE_SPK_MATCH_MEDIUM; med.sim = 0.64f;
+
+        RosieTurnInput tin2 = {0};
+        RosieTurnOutcome tout2 = {0};
+        /* Cold MEDIUM before verification -> still asks for confirmation */
+        tin2.spk = &med; tin2.utterance_text = "Open Drive"; tin2.now_ms = 10000;
+        rosie_identity_eval_turn(&sa, &tin2, &tout2);
+        ASSERT_TRUE(tout2.needs_cold_voice_confirm && tout2.effective_role == ROSIE_ROLE_SANDBOX);
+        /* Verify HIGH once -> solo session owner is now Polat */
+        tin2.spk = &hi; tin2.now_ms = 15000;
+        rosie_identity_eval_turn(&sa, &tin2, &tout2);
+        ASSERT_EQ_INT((int)tout2.effective_role, (int)ROSIE_ROLE_OWNER);
+        /* Next turn 60s later in same solo session at MEDIUM -> stays OWNER (no adapt)! */
+        tin2.spk = &med; tin2.now_ms = 75000;
+        rosie_identity_eval_turn(&sa, &tin2, &tout2);
+        ASSERT_EQ_INT((int)tout2.effective_role, (int)ROSIE_ROLE_OWNER);
+        ASSERT_TRUE(!tout2.needs_cold_voice_confirm && !tout2.allow_voiceprint_adapt);
+    }
+
     free(enroll);
     free(short_owner);
     free(stranger);

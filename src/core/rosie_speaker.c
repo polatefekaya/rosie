@@ -1294,6 +1294,24 @@ bool rosie_spk_vault_set_prefs(RosieSpeakerVault *v,
     return changed;
 }
 
+static float profile_anchor_sim(const RosieSpeakerProfile *pr, const float *emb, uint32_t dim) {
+    if (!pr || pr->n_protos == 0u || !emb || dim == 0u || dim > ROSIE_SPK_MAX_DIM) return -2.0f;
+    float s0 = rosie_spk_cosine(pr->protos[0], emb, dim);
+    if (pr->n_protos <= 1u) return s0;
+    /* Weighted centroid of all anchor-verified prototypes: every slot 1..N was already
+     * anchor-gated on admission, so a single noisy 1-sample slot-0 recording never vetoes
+     * a genuine match against the owner's multi-sample cluster! */
+    float cent[ROSIE_SPK_MAX_DIM];
+    memset(cent, 0, dim * sizeof(float));
+    for (uint32_t k = 0u; k < pr->n_protos; k++) {
+        float w = (float)(pr->counts[k] ? pr->counts[k] : 1u);
+        for (uint32_t d = 0u; d < dim; d++) cent[d] += pr->protos[k][d] * w;
+    }
+    if (!l2_normalize(cent, dim)) return s0;
+    float sc = rosie_spk_cosine(cent, emb, dim);
+    return (sc > s0) ? sc : s0;
+}
+
 static float profile_best_sim(const RosieSpeakerProfile *pr, const float *emb, uint32_t dim) {
     if (!pr || pr->n_protos == 0u) return -2.0f;
     float anchor_s = rosie_spk_cosine(pr->protos[0], emb, dim);
@@ -1373,7 +1391,7 @@ RosieSpkMatchTier rosie_spk_vault_match_ex(const RosieSpeakerVault *v,
     if (!win) return ROSIE_SPK_MATCH_NONE;
     if (sim_out) *sim_out = best1;
 
-    float anchor_s = rosie_spk_cosine(win->protos[0], emb, dim);
+    float anchor_s = profile_anchor_sim(win, emb, dim);
     float a_floor  = backend_anchor_floor(backend);
     float eff_high_t = high_t;
     /* H-11: never fabricate `margin = 1.0f` for single-speaker vaults — measure against the real
@@ -2731,7 +2749,7 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     uint32_t real_cohort_sz = 0u;
     res.sim         = best1;
     res.margin      = margin;
-    res.anchor_sim  = rosie_spk_cosine(win->protos[0], emb, dim);
+    res.anchor_sim  = profile_anchor_sim(win, emb, dim);
     res.asnorm_z    = compute_asnorm_z(vault, be, win, emb, win->protos[0], dim, best1, &real_cohort_sz);
     res.cohort_size = real_cohort_sz;
 
