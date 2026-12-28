@@ -316,11 +316,15 @@ typedef struct {
     uint32_t           mtg_ring_next;
 
     char               drop_identity[64];
+    RosieRole          drop_role;
     int64_t            drop_priv_mtime_us;
+    int64_t            drop_owner_mtime_us;
     int64_t            drop_shared_mtime_us;
     uint64_t           drop_dir_sig;
     size_t             drop_file_count;
     int64_t            drop_stat_ts_us;
+    char               drop_inventory[512];
+    uint64_t           drop_inventory_sig;
     AgentRagCacheEntry drop_ring[AGENT_RAG_CACHE_SLOTS];
     uint32_t           drop_ring_next;
 } AgentVaultCache;
@@ -435,6 +439,101 @@ static size_t agent_vault_cache_meeting_rag(AgentVaultCache *c,
     return n;
 }
 
+static uint64_t agent_vault_refresh_drop_sig(AgentVaultCache *c,
+                                             const RosieAuthzCtx *authz,
+                                             const uint8_t *enc_key_opt,
+                                             size_t *file_cnt_out) {
+    if (file_cnt_out) *file_cnt_out = 0u;
+    if (!c || !c->inited || !authz || authz->incognito || !authz->data_dir[0]) return 0u;
+
+    const char *id_sub = authz->identity_id[0] ? authz->identity_id : "sandbox";
+    g_autofree char *priv_dir   = g_build_filename(authz->data_dir, "files", id_sub, NULL);
+    g_autofree char *owner_dir  = (authz->role == ROSIE_ROLE_OWNER && !rosie_str_ieq(id_sub, "owner"))
+                                  ? g_build_filename(authz->data_dir, "files", "owner", NULL)
+                                  : NULL;
+    g_autofree char *shared_dir = g_build_filename(authz->data_dir, "files", "everyone", NULL);
+
+    int64_t pm = rosie_fs_mtime_us(priv_dir);
+    int64_t om = owner_dir ? rosie_fs_mtime_us(owner_dir) : 0;
+    int64_t sm = rosie_fs_mtime_us(shared_dir);
+    if (pm <= 0 && om <= 0 && sm <= 0) return 0u;
+
+    int64_t now = rosie_time_monotonic_us();
+    uint64_t dir_sig = 0u;
+    size_t file_cnt = 0u;
+    bool need_rescan = false;
+
+    pthread_mutex_lock(&c->mu);
+    if (strcmp(c->drop_identity, authz->identity_id) != 0 ||
+        c->drop_role != authz->role ||
+        c->drop_priv_mtime_us != pm ||
+        c->drop_owner_mtime_us != om ||
+        c->drop_shared_mtime_us != sm ||
+        (now - c->drop_stat_ts_us) > 10000000LL) {
+        need_rescan = true;
+    } else {
+        dir_sig  = c->drop_dir_sig;
+        file_cnt = c->drop_file_count;
+    }
+    pthread_mutex_unlock(&c->mu);
+
+    if (need_rescan) {
+        size_t pc = 0u, oc = 0u, sc = 0u;
+        uint64_t ps = (pm > 0) ? agent_dir_signature(priv_dir, &pc) : 0u;
+        uint64_t os = (om > 0 && owner_dir) ? agent_dir_signature(owner_dir, &oc) : 0u;
+        uint64_t ss = (sm > 0) ? agent_dir_signature(shared_dir, &sc) : 0u;
+        dir_sig = ps ^ (os * 0x9E3779B97F4A7C15ULL) ^ (ss * 1099511628211ULL) ^
+                  (enc_key_opt ? 0x5A5A5A5AULL : 0ULL);
+        file_cnt = pc + oc + sc;
+        pthread_mutex_lock(&c->mu);
+        rosie_strlcpy(c->drop_identity, authz->identity_id, sizeof(c->drop_identity));
+        c->drop_role            = authz->role;
+        c->drop_priv_mtime_us   = pm;
+        c->drop_owner_mtime_us  = om;
+        c->drop_shared_mtime_us = sm;
+        c->drop_dir_sig         = dir_sig;
+        c->drop_file_count      = file_cnt;
+        c->drop_stat_ts_us      = now;
+        pthread_mutex_unlock(&c->mu);
+    }
+
+    if (file_cnt_out) *file_cnt_out = file_cnt;
+    return dir_sig;
+}
+
+static size_t agent_vault_cache_inventory(AgentVaultCache *c,
+                                          const RosieAuthzCtx *authz,
+                                          const uint8_t *enc_key_opt,
+                                          char *out,
+                                          size_t out_cap) {
+    if (!out || out_cap == 0u) return 0u;
+    out[0] = '\0';
+    if (!c || !c->inited || !authz || authz->incognito || !authz->data_dir[0]) return 0u;
+
+    size_t file_cnt = 0u;
+    uint64_t dir_sig = agent_vault_refresh_drop_sig(c, authz, enc_key_opt, &file_cnt);
+    if (file_cnt == 0u || dir_sig == 0u) return 0u;
+
+    pthread_mutex_lock(&c->mu);
+    if (c->drop_inventory_sig == dir_sig && c->drop_inventory[0]) {
+        rosie_strlcpy(out, c->drop_inventory, out_cap);
+        pthread_mutex_unlock(&c->mu);
+        return strlen(out);
+    }
+    pthread_mutex_unlock(&c->mu);
+
+    RosieVaultFileInfo items[16];
+    memset(items, 0, sizeof(items));
+    size_t n = rosie_vault_rag_list_files(authz, enc_key_opt, items, 16u);
+    size_t written = rosie_vault_rag_format_inventory(items, n, out, out_cap);
+
+    pthread_mutex_lock(&c->mu);
+    c->drop_inventory_sig = dir_sig;
+    rosie_strlcpy(c->drop_inventory, out, sizeof(c->drop_inventory));
+    pthread_mutex_unlock(&c->mu);
+    return written;
+}
+
 static size_t agent_vault_cache_drop_rag(AgentVaultCache *c,
                                          const RosieAuthzCtx *authz,
                                          const uint8_t *enc_key_opt,
@@ -447,49 +546,11 @@ static size_t agent_vault_cache_drop_rag(AgentVaultCache *c,
         return 0u;
     }
 
-    g_autofree char *priv_dir = g_build_filename(authz->data_dir, "files",
-                                                 authz->identity_id[0] ? authz->identity_id : "sandbox",
-                                                 NULL);
-    g_autofree char *shared_dir = g_build_filename(authz->data_dir, "files", "everyone", NULL);
-    int64_t pm = rosie_fs_mtime_us(priv_dir);
-    int64_t sm = rosie_fs_mtime_us(shared_dir);
-    if (pm <= 0 && sm <= 0) return 0u; /* neither vault folder exists -> 0 disk walk */
-
-    int64_t now = rosie_time_monotonic_us();
-    uint64_t qhash = rosie_hash_fnv1a64(query, strlen(query));
-    uint64_t dir_sig = 0u;
     size_t file_cnt = 0u;
-    bool need_rescan = false;
+    uint64_t dir_sig = agent_vault_refresh_drop_sig(c, authz, enc_key_opt, &file_cnt);
+    if (file_cnt == 0u || dir_sig == 0u) return 0u;
 
-    pthread_mutex_lock(&c->mu);
-    if (strcmp(c->drop_identity, authz->identity_id) != 0 ||
-        c->drop_priv_mtime_us != pm ||
-        c->drop_shared_mtime_us != sm ||
-        (now - c->drop_stat_ts_us) > 10000000LL) {
-        need_rescan = true;
-    } else {
-        dir_sig  = c->drop_dir_sig;
-        file_cnt = c->drop_file_count;
-    }
-    pthread_mutex_unlock(&c->mu);
-
-    if (need_rescan) {
-        size_t pc = 0u, sc = 0u;
-        uint64_t ps = (pm > 0) ? agent_dir_signature(priv_dir, &pc) : 0u;
-        uint64_t ss = (sm > 0) ? agent_dir_signature(shared_dir, &sc) : 0u;
-        dir_sig = ps ^ (ss * 1099511628211ULL) ^ (enc_key_opt ? 0x5A5A5A5AULL : 0ULL);
-        file_cnt = pc + sc;
-        pthread_mutex_lock(&c->mu);
-        rosie_strlcpy(c->drop_identity, authz->identity_id, sizeof(c->drop_identity));
-        c->drop_priv_mtime_us   = pm;
-        c->drop_shared_mtime_us = sm;
-        c->drop_dir_sig         = dir_sig;
-        c->drop_file_count      = file_cnt;
-        c->drop_stat_ts_us      = now;
-        pthread_mutex_unlock(&c->mu);
-    }
-
-    if (file_cnt == 0u) return 0u;
+    uint64_t qhash = rosie_hash_fnv1a64(query, strlen(query));
 
     pthread_mutex_lock(&c->mu);
     for (uint32_t i = 0u; i < AGENT_RAG_CACHE_SLOTS; i++) {
@@ -527,6 +588,8 @@ static size_t agent_vault_cache_drop_rag(AgentVaultCache *c,
 
 typedef struct {
     bool              configured;
+    bool              mqtt_enabled;
+    bool              ha_enabled;
     char              cfg_path[512];
     int64_t           cfg_mtime_us;
     char              mqtt_host[128];
@@ -563,7 +626,7 @@ static bool agent_iot_mqtt_send_all(int fd, const uint8_t *buf, size_t len) {
 /* On-demand zero-thread MQTT 3.1.1 publish: opens TCP socket only when executing a command. */
 static bool agent_iot_mqtt_publish(void *ctx, const char *topic, const char *payload, bool retain) {
     AgentIotRuntime *rt = (AgentIotRuntime *)ctx;
-    if (!rt || !rt->configured || !rt->mqtt_host[0] || !topic || !*topic) return false;
+    if (!rt || !rt->configured || !rt->mqtt_enabled || !rt->mqtt_host[0] || !topic || !*topic) return false;
     int port = (rt->mqtt_port > 0 && rt->mqtt_port <= 65535) ? rt->mqtt_port : 1883;
 
     char port_s[16];
@@ -623,7 +686,7 @@ static bool agent_iot_ha_call_service(void *ctx,
                                       const char *entity_id,
                                       const char *data_json) {
     AgentIotRuntime *rt = (AgentIotRuntime *)ctx;
-    if (!rt || !rt->configured || !rt->ha_url[0]) return false;
+    if (!rt || !rt->configured || !rt->ha_enabled || !rt->ha_url[0]) return false;
     if (!rosie_str_starts_with(rt->ha_url, "http://") &&
         !rosie_str_starts_with(rt->ha_url, "https://")) {
         return false;
@@ -692,17 +755,6 @@ static bool agent_iot_ha_call_service(void *ctx,
     return rc == 0;
 }
 
-static RosieIotDevKind agent_iot_parse_kind(const char *s) {
-    if (!s || !*s) return ROSIE_IOT_DEV_SWITCH;
-    if (rosie_str_ieq(s, "light"))   return ROSIE_IOT_DEV_LIGHT;
-    if (rosie_str_ieq(s, "climate") || rosie_str_ieq(s, "thermostat")) return ROSIE_IOT_DEV_CLIMATE;
-    if (rosie_str_ieq(s, "media"))   return ROSIE_IOT_DEV_MEDIA;
-    if (rosie_str_ieq(s, "lock"))    return ROSIE_IOT_DEV_LOCK;
-    if (rosie_str_ieq(s, "alarm"))   return ROSIE_IOT_DEV_ALARM;
-    if (rosie_str_ieq(s, "sensor"))  return ROSIE_IOT_DEV_SENSOR;
-    return ROSIE_IOT_DEV_SWITCH;
-}
-
 static const char *agent_iot_kind_name(RosieIotDevKind kind) {
     switch (kind) {
     case ROSIE_IOT_DEV_LIGHT:   return "light";
@@ -736,105 +788,46 @@ static bool agent_iot_resolve_config_path(char *out, size_t cap) {
     return true;
 }
 
-/* Load optional `~/.config/rosie/iot.json` from `cfg_path` (caller cleared `rt` and set path/mtime).
- * Remains 100% dormant (0 threads, 0 sockets) if missing or `"enabled"` is false. */
+/* Load optional `~/.config/rosie/iot.json` via canonical portable `rosie_iot_config_load()`.
+ * Supports simultaneous MQTT + Home Assistant operation and remains 100% dormant when off. */
 static void agent_iot_load_from_path(RosieIotHub *hub, AgentIotRuntime *rt, const char *cfg_path) {
     if (!hub || !rt) return;
     rosie_iot_init(hub, NULL, NULL);
     if (!cfg_path || !*cfg_path || !g_file_test(cfg_path, G_FILE_TEST_IS_REGULAR)) return;
 
-    size_t len = 0u;
-    char *raw = rosie_fs_read_file(cfg_path, &len);
-    if (!raw || len == 0u) { free(raw); return; }
-
-    g_autoptr(JsonParser) parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, raw, (gssize)len, NULL)) {
-        free(raw);
+    RosieIotConfig cfg;
+    if (!rosie_iot_config_load(cfg_path, &cfg)) {
+        rosie_iot_config_clear(&cfg);
         return;
     }
-    free(raw);
-    JsonNode *root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return;
-    JsonObject *obj = json_node_get_object(root);
+    rosie_iot_config_sync_flags(&cfg);
+    bool use_mqtt = cfg.mqtt_enabled && cfg.mqtt_host[0] != '\0';
+    bool use_ha   = cfg.ha_enabled && cfg.ha_url[0] != '\0';
+    if (!use_mqtt && !use_ha) {
+        rosie_iot_config_clear(&cfg);
+        return;
+    }
 
-    bool enabled = true;
-    if (json_object_has_member(obj, "enabled")) {
-        enabled = json_object_get_boolean_member(obj, "enabled") == TRUE;
-    }
-    if (!enabled) return;
-
-    if (json_object_has_member(obj, "mqtt_host")) {
-        const char *v = json_object_get_string_member(obj, "mqtt_host");
-        if (v) rosie_strlcpy(rt->mqtt_host, v, sizeof(rt->mqtt_host));
-    }
-    if (json_object_has_member(obj, "mqtt_port")) {
-        rt->mqtt_port = (int)json_object_get_int_member(obj, "mqtt_port");
-    }
-    if (json_object_has_member(obj, "mqtt_user")) {
-        const char *v = json_object_get_string_member(obj, "mqtt_user");
-        if (v) rosie_strlcpy(rt->mqtt_user, v, sizeof(rt->mqtt_user));
-    }
-    if (json_object_has_member(obj, "mqtt_pass")) {
-        const char *v = json_object_get_string_member(obj, "mqtt_pass");
-        if (v) rosie_strlcpy(rt->mqtt_pass, v, sizeof(rt->mqtt_pass));
-    }
-    if (json_object_has_member(obj, "ha_url")) {
-        const char *v = json_object_get_string_member(obj, "ha_url");
-        if (v) rosie_strlcpy(rt->ha_url, v, sizeof(rt->ha_url));
-    }
-    if (json_object_has_member(obj, "ha_token")) {
-        const char *v = json_object_get_string_member(obj, "ha_token");
-        if (v) rosie_strlcpy(rt->ha_token, v, sizeof(rt->ha_token));
-    }
-    if (!rt->mqtt_host[0] && !rt->ha_url[0]) return;
+    rt->mqtt_enabled = use_mqtt;
+    rt->ha_enabled   = use_ha;
+    rosie_strlcpy(rt->mqtt_host, cfg.mqtt_host, sizeof(rt->mqtt_host));
+    rt->mqtt_port = (cfg.mqtt_port > 0) ? (int)cfg.mqtt_port : 1883;
+    rosie_strlcpy(rt->mqtt_user, cfg.mqtt_user, sizeof(rt->mqtt_user));
+    rosie_strlcpy(rt->mqtt_pass, cfg.mqtt_pass, sizeof(rt->mqtt_pass));
+    rosie_strlcpy(rt->ha_url,    cfg.ha_url,    sizeof(rt->ha_url));
+    rosie_strlcpy(rt->ha_token,  cfg.ha_token,  sizeof(rt->ha_token));
 
     rt->configured                = true;
     rt->transport.name            = "linux-ondemand-iot";
     rt->transport.ctx             = rt;
-    rt->transport.mqtt_publish    = rt->mqtt_host[0] ? agent_iot_mqtt_publish : NULL;
-    rt->transport.ha_call_service = rt->ha_url[0] ? agent_iot_ha_call_service : NULL;
+    rt->transport.mqtt_publish    = use_mqtt ? agent_iot_mqtt_publish : NULL;
+    rt->transport.ha_call_service = use_ha ? agent_iot_ha_call_service : NULL;
     rosie_iot_init(hub, &rt->transport, rt);
+    (void)rosie_iot_hub_apply_config(hub, &cfg);
+    rosie_iot_config_clear(&cfg);
 
-    if (json_object_has_member(obj, "devices")) {
-        JsonArray *devs = json_object_get_array_member(obj, "devices");
-        guint n = devs ? json_array_get_length(devs) : 0u;
-        for (guint i = 0u; i < n && i < 64u; i++) {
-            JsonObject *d = json_array_get_object_element(devs, i);
-            if (!d) continue;
-            RosieIotDevice dev;
-            memset(&dev, 0, sizeof(dev));
-            if (json_object_has_member(d, "id")) {
-                const char *v = json_object_get_string_member(d, "id");
-                if (v) rosie_strlcpy(dev.id, v, sizeof(dev.id));
-            }
-            if (json_object_has_member(d, "name")) {
-                const char *v = json_object_get_string_member(d, "name");
-                if (v) rosie_strlcpy(dev.name, v, sizeof(dev.name));
-            }
-            if (json_object_has_member(d, "room")) {
-                const char *v = json_object_get_string_member(d, "room");
-                if (v) rosie_strlcpy(dev.room, v, sizeof(dev.room));
-            }
-            if (json_object_has_member(d, "mqtt_cmd_topic")) {
-                const char *v = json_object_get_string_member(d, "mqtt_cmd_topic");
-                if (v) rosie_strlcpy(dev.mqtt_cmd_topic, v, sizeof(dev.mqtt_cmd_topic));
-            }
-            if (json_object_has_member(d, "ha_entity_id")) {
-                const char *v = json_object_get_string_member(d, "ha_entity_id");
-                if (v) rosie_strlcpy(dev.ha_entity_id, v, sizeof(dev.ha_entity_id));
-            }
-            if (json_object_has_member(d, "kind")) {
-                dev.kind = agent_iot_parse_kind(json_object_get_string_member(d, "kind"));
-            }
-            if (dev.id[0] || dev.name[0]) {
-                if (!dev.id[0]) rosie_strlcpy(dev.id, dev.name, sizeof(dev.id));
-                if (!dev.name[0]) rosie_strlcpy(dev.name, dev.id, sizeof(dev.name));
-                (void)rosie_iot_register_device(hub, &dev);
-            }
-        }
-    }
     fprintf(stderr, "rosie-iot: armed on-demand local hub (%zu device(s), mqtt=%d, ha=%d)\n",
-            hub->count, rt->mqtt_host[0] ? 1 : 0, rt->ha_url[0] ? 1 : 0);
+            hub->count, rt->mqtt_enabled ? 1 : 0, rt->ha_enabled ? 1 : 0);
 }
 
 /* Hot-reload `~/.config/rosie/iot.json` via lightweight O(1) stat mtime check.

@@ -222,6 +222,14 @@ bool rosie_os_open_deeplink(RosieOsActions *oa,
                             const char *arg_opt,
                             RosieOsActionResult *res);
 
+/* Portable direct-exec application launcher (zero shell concatenation, authz-enforced on
+ * `ROSIE_CAP_DESKTOP_ACT`). Resolves friendly names (e.g. "firefox", "code", "notepad",
+ * "calculator", "terminal") across Linux `.desktop`/PATH, Windows exe/AppPaths, and macOS `open -a`. */
+bool rosie_os_launch_app(RosieOsActions *oa,
+                         const RosieAuthzCtx *authz,
+                         const char *app_name,
+                         RosieOsActionResult *res);
+
 #ifdef __cplusplus
 }
 #endif

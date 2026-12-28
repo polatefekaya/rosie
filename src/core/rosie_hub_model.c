@@ -298,16 +298,6 @@ static char *resolve_rosie_data_dir(const char *data_dir_opt) {
     return full;
 }
 
-static const char *role_display_name(RosieRole role) {
-    switch (role) {
-    case ROSIE_ROLE_OWNER:   return "Owner";
-    case ROSIE_ROLE_TRUSTED: return "Trusted";
-    case ROSIE_ROLE_CONTACT: return "Contact";
-    case ROSIE_ROLE_SANDBOX:
-    default:                 return "Sandbox";
-    }
-}
-
 static bool token_file_is_nonempty(const char *path) {
     if (!path || !*path || !rosie_fs_exists(path)) return false;
     size_t len = 0u;
@@ -321,22 +311,19 @@ static bool token_file_is_nonempty(const char *path) {
 }
 
 static void format_status_whisper(RosieHubStatus *st) {
-    const char *owner = st->owner_name[0] ? st->owner_name : "You";
-    const char *role  = role_display_name(st->owner_role);
-    bool audit_alert  = (st->audit_present && !st->audit_ok);
+    bool audit_alert = (st->audit_present && !st->audit_ok);
 
+    /* Keep Hub Home completely clean in normal operation — profiles work silently
+     * in the background and live inside Settings -> Profiles. Only surface abnormal
+     * privacy/security alerts on Home. */
     if (audit_alert && st->incognito) {
-        snprintf(st->whisper, sizeof(st->whisper),
-                 "Audit Alert \xC2\xB7 Incognito \xC2\xB7 %s", owner);
+        rosie_strlcpy(st->whisper, "Audit Alert \xC2\xB7 Incognito", sizeof(st->whisper));
     } else if (audit_alert) {
-        snprintf(st->whisper, sizeof(st->whisper),
-                 "Audit Alert \xC2\xB7 %s", owner);
+        rosie_strlcpy(st->whisper, "Audit Alert", sizeof(st->whisper));
     } else if (st->incognito) {
-        snprintf(st->whisper, sizeof(st->whisper),
-                 "Incognito \xC2\xB7 %s", owner);
+        rosie_strlcpy(st->whisper, "Incognito", sizeof(st->whisper));
     } else {
-        snprintf(st->whisper, sizeof(st->whisper),
-                 "%s \xC2\xB7 %s", owner, role);
+        st->whisper[0] = '\0';
     }
 }
 

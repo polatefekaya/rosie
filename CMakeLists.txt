@@ -82,6 +82,7 @@ set(ROSIE_CORE_SRCS
     src/core/rosie_iot.c
     src/core/rosie_action_bus.c
     src/core/rosie_hub_model.c
+    src/core/rosie_runtime.c
     src/core/rosie_chat.c
     src/core/rosie_agent_parse.c
     src/core/rosie_agent.c

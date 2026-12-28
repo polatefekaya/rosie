@@ -37,6 +37,7 @@
 #include "core/rosie_pq_session.h"
 #include "core/rosie_pqc.h"
 #include "core/rosie_privacy.h"
+#include "core/rosie_runtime.h"
 #include "core/rosie_server.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_tls.h"
@@ -70,7 +71,7 @@
  * ========================================================================= */
 
 #define CHAOS_DEFAULT_SEED UINT64_C(0xC0FFEE1234567890)
-#define CHAOS_NUM_ARENAS   10
+#define CHAOS_NUM_ARENAS   11
 
 typedef struct {
     uint64_t state;
@@ -4167,6 +4168,132 @@ static void arena10_m70_parsers_bridge_spk_text_fuzz(ChaosRng *rng) {
 
 typedef void (*ArenaFn)(ChaosRng *rng);
 
+/* =========================================================================
+ * ARENA 11 — M76/M77 Real-Human Adversarial Fuzz (IoT Discovery, Fact Extract,
+ *            OS App Injection, VAD Silence/NaN/Inf Torture: 1,500+ vectors)
+ * ========================================================================= */
+
+static bool a11_mock_probe(void *ctx, const char *exe) { (void)ctx; return exe && exe[0] != '\0'; }
+static bool a11_mock_spawn(void *ctx, const char *wd, const char *const *argv,
+                           bool wait_exit, int tmo, int *ec, char *so, size_t scap) {
+    (void)ctx; (void)wd; (void)argv; (void)wait_exit; (void)tmo; (void)so; (void)scap;
+    if (ec) *ec = 0;
+    return true;
+}
+
+static void arena11_m76_m77_real_human_adversarial_torture(ChaosRng *rng) {
+    /* 11A. 500 fuzzed Home Assistant / MQTT / Zigbee2MQTT discovery payloads */
+    {
+        char jbuf[1024];
+        RosieIotConfig cfg;
+        for (int i = 0; i < 500; i++) {
+            rosie_iot_config_init(&cfg);
+            size_t len = rng_range(rng, 0u, sizeof(jbuf) - 1u);
+            if (i % 5 == 0) {
+                snprintf(jbuf, sizeof(jbuf),
+                         "[{\"entity_id\":\"light.d_%d\",\"state\":\"on\","
+                         "\"attributes\":{\"friendly_name\":\"Lamp %u \\\"evil\\\"\"}}]",
+                         i, rng_u32(rng));
+            } else if (i % 5 == 1) {
+                snprintf(jbuf, sizeof(jbuf),
+                         "{\"name\":\"Dev_%d\",\"unique_id\":\"u%u\",\"command_topic\":\"home/%u/set\"}",
+                         i, rng_u32(rng), rng_u32(rng));
+            } else {
+                for (size_t k = 0u; k < len; k++) {
+                    static const char k_al[] = "{}[]\":,abcdefghijklmnopqrstuvwxyz0123456789_.-/ \n\t";
+                    jbuf[k] = k_al[rng_u32(rng) % (sizeof(k_al) - 1u)];
+                }
+                jbuf[len] = '\0';
+            }
+            if ((i & 1) == 0) (void)rosie_iot_discover_ha_states_json(&cfg, jbuf);
+            else (void)rosie_iot_discover_mqtt_payload(&cfg, (i % 3 == 0) ? "zigbee2mqtt/bridge/devices"
+                                                                          : "homeassistant/light/fuzz/config", jbuf);
+            CHAOS_CHECK(cfg.device_count <= ROSIE_IOT_MAX_DEVICES);
+            rosie_iot_config_clear(&cfg);
+        }
+    }
+
+    /* 11B. 500 adversarial personal-fact utterances (questions, control chars, digits, huge strings) */
+    {
+        char ubuf[512];
+        for (int i = 0; i < 500; i++) {
+            char fk[32] = "", fv[64] = "";
+            if (i < 100) {
+                snprintf(ubuf, sizeof(ubuf), "What is my name? %u", rng_u32(rng));
+                CHAOS_CHECK(!rosie_runtime_extract_personal_fact(ubuf, fk, sizeof(fk), fv, sizeof(fv)));
+            } else if (i < 200) {
+                snprintf(ubuf, sizeof(ubuf), "My name is 12345_%u", rng_u32(rng));
+                CHAOS_CHECK(!rosie_runtime_extract_personal_fact(ubuf, fk, sizeof(fk), fv, sizeof(fv)));
+            } else if (i < 300) {
+                snprintf(ubuf, sizeof(ubuf), "My name is Polat.");
+                CHAOS_CHECK(rosie_runtime_extract_personal_fact(ubuf, fk, sizeof(fk), fv, sizeof(fv)) &&
+                            strcmp(fv, "Polat") == 0);
+            } else {
+                size_t len = rng_range(rng, 0u, sizeof(ubuf) - 1u);
+                for (size_t k = 0u; k < len; k++) {
+                    ubuf[k] = (char)(1u + (rng_u32(rng) % 126u));
+                }
+                ubuf[len] = '\0';
+                bool got = rosie_runtime_extract_personal_fact(ubuf, fk, sizeof(fk), fv, sizeof(fv));
+                CHAOS_CHECK(!got || (fk[0] != '\0' && strlen(fv) >= 2u && strlen(fv) <= 36u));
+            }
+        }
+    }
+
+    /* 11C. 300 OS app-launch injection & RBAC rejection vectors */
+    {
+        RosieOsActionsHost mh = { .os_name = "linux", .probe_exe = a11_mock_probe, .spawn_argv = a11_mock_spawn };
+        RosieOsActions oa;
+        rosie_os_actions_init(&oa, &mh, NULL);
+        RosieAuthzCtx owner_ctx, guest_ctx;
+        rosie_authz_ctx_init(&owner_ctx, "Polat", ROSIE_ROLE_OWNER, g_tmp_root);
+        rosie_authz_ctx_init(&guest_ctx, "Guest", ROSIE_ROLE_SANDBOX, g_tmp_root);
+
+        static const char *const k_evil_apps[] = {
+            "firefox; rm -rf /", "calc && whoami", "app|cat /etc/passwd",
+            "$(reboot)", "`id`", "../bin/sh", "foo\\bar", "a\nb", "a\"b", "a'b", ""
+        };
+        for (int i = 0; i < 300; i++) {
+            RosieOsActionResult r;
+            if (i < 150) {
+                const char *ev = k_evil_apps[(size_t)i % ROSIE_ARRAY_LEN(k_evil_apps)];
+                CHAOS_CHECK(!rosie_os_launch_app(&oa, &owner_ctx, ev, &r));
+            } else {
+                CHAOS_CHECK(!rosie_os_launch_app(&oa, &guest_ctx, "browser", &r));
+            }
+        }
+    }
+
+    /* 11D. 200 VAD silence/clipping/NaN/Inf speaker ID torture vectors */
+    {
+        RosieSpeakerEncoder *enc = rosie_spk_encoder_new(NULL);
+        RosieSpeakerVault sv;
+        rosie_spk_vault_init(&sv);
+        float base[16000];
+        for (size_t i = 0u; i < 16000u; i++) {
+            base[i] = 0.25f * sinf(2.0f * 3.1415926f * 150.0f * (float)i / 16000.0f);
+        }
+        (void)rosie_spk_enroll_pcm(enc, &sv, "Polat", base, 16000u);
+        (void)rosie_spk_vault_set_role(&sv, "Polat", ROSIE_ROLE_OWNER);
+
+        float buf[4096];
+        for (int i = 0; i < 200; i++) {
+            size_t n = rng_range(rng, 1u, 4096u);
+            for (size_t k = 0u; k < n; k++) {
+                if (i % 4 == 0) buf[k] = 0.0f;
+                else if (i % 4 == 1) buf[k] = (k % 17u == 0u) ? NAN : ((k % 19u == 0u) ? INFINITY : 0.001f);
+                else if (i % 4 == 2) buf[k] = (k & 1u) ? 1.0f : -1.0f;
+                else buf[k] = ((float)(rng_u32(rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.2f;
+            }
+            RosieSpkIdResult res;
+            (void)rosie_spk_identify_pcm_ex(enc, &sv, buf, n, NULL, NULL, &res);
+            CHAOS_CHECK(res.duration_s >= 0.0f && res.duration_s <= 1.0f);
+        }
+        rosie_spk_vault_clear(&sv);
+        rosie_spk_encoder_free(enc);
+    }
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -4198,7 +4325,8 @@ int main(void) {
         "Arena 7: ActionBus 4-Way Router & IoT Authz Torture",
         "Arena 8: Pure-C17 JSON Core & UTF-8 / Comma-Locale Fuzz",
         "Arena 9: M70-72 MT Concurrency, PQ-E2EE, AES-GCM & RSE2",
-        "Arena 10: M70-72 Parsers, Jail, Bridge, Speaker & UTF-8"
+        "Arena 10: M70-72 Parsers, Jail, Bridge, Speaker & UTF-8",
+        "Arena 11: M76-77 Real-Human IoT/Fact/App/VAD Torture"
     };
     static const ArenaFn k_fns[CHAOS_NUM_ARENAS] = {
         arena1_wire_protocol_fuzz,
@@ -4210,7 +4338,8 @@ int main(void) {
         arena7_action_bus_iot_torture,
         arena8_json_utf8_locale_fuzz,
         arena9_m70_concurrency_pqc_crypto_chaos,
-        arena10_m70_parsers_bridge_spk_text_fuzz
+        arena10_m70_parsers_bridge_spk_text_fuzz,
+        arena11_m76_m77_real_human_adversarial_torture
     };
 
     printf("================================================================================\n");

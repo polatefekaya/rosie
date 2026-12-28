@@ -49,6 +49,7 @@
 #include "core/rosie_prompt.h"
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
+#include "core/rosie_runtime.h"
 #include "core/rosie_screen.h"
 #include "core/rosie_server.h"
 #include "core/rosie_shortcuts.h"
@@ -14562,17 +14563,17 @@ static bool test_core_m73_hub_model_privacy_iot_and_self_aware_chat(void) {
     ASSERT_TRUE(st.bridge_token_present);
     ASSERT_TRUE(st.iot_configured && st.iot_enabled && st.iot_device_count == 2u);
     ASSERT_TRUE(st.incognito && !st.auto_hush && st.quiet_hours && st.idle_lock_min == 25);
-    ASSERT_STR_EQ(st.whisper, "Incognito \xC2\xB7 You");
+    ASSERT_STR_EQ(st.whisper, "Incognito");
 
-    /* Normal (non-incognito) whisper stays quiet & minimal: ONLY "You · Owner" */
+    /* Normal (non-incognito) whisper stays completely empty on Hub Home (M76: zero profile/role clutter!) */
     RosieConfig cfg_normal;
     memset(&cfg_normal, 0, sizeof(cfg_normal));
     rosie_config_clone(&cfg_normal, &cfg_cloned);
     cfg_normal.privacy_incognito = false;
     ASSERT_TRUE(rosie_hub_status_refresh(&st, &cfg_normal, tmp_root, iot_path));
-    ASSERT_STR_EQ(st.whisper, "You \xC2\xB7 Owner");
+    ASSERT_STR_EQ(st.whisper, "");
     ASSERT_TRUE(strstr(st.whisper, "Vault Ready") == NULL);
-    ASSERT_TRUE(strstr(st.whisper, "Profile") == NULL);
+    ASSERT_TRUE(strstr(st.whisper, "Owner") == NULL);
     rosie_config_clear(&cfg_normal);
 
     /* Non-directory file path must also be rejected by rosie_os_open_folder() */
@@ -14668,6 +14669,319 @@ static bool test_core_m73_hub_model_privacy_iot_and_self_aware_chat(void) {
     return true;
 }
 
+typedef struct {
+    int  turn;
+    char last_prompt[4096];
+    int  ha_calls;
+    int  mqtt_calls;
+    char last_ha_entity[64];
+    char last_mqtt_topic[128];
+    char last_spawned_exe[64];
+    int  spawn_count;
+} M76MockCtx;
+
+static bool m76_llm_chat(void *ctx, const char *sys, const char *user, char *out, size_t cap) {
+    M76MockCtx *m = (M76MockCtx *)ctx;
+    (void)sys;
+    rosie_strlcpy(m->last_prompt, user ? user : "", sizeof(m->last_prompt));
+    m->turn++;
+    if (m->turn == 1) {
+        /* Intentionally reply WITHOUT emitting intent="memory" (simulates Qwen 3.5 9B bug!) */
+        rosie_strlcpy(out, "{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"Nice to meet you, Polat!\"}", cap);
+    } else if (m->turn == 2) {
+        rosie_strlcpy(out, "{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"Got it, continuing.\"}", cap);
+    } else if (m->turn == 3) {
+        if (strstr(user, "VAULT_SYNTHESIS_CONTEXT") != NULL || strstr(user, "VAULT_FILES:") != NULL) {
+            rosie_strlcpy(out, "{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"Your vault has neaslator-runbook.md about deployment runbooks.\"}", cap);
+        } else {
+            rosie_strlcpy(out, "{\"intent\":\"vault\",\"arg\":\"search:everything\",\"say\":\"Checking your vault.\"}", cap);
+        }
+    } else if (m->turn == 4) {
+        rosie_strlcpy(out, "{\"intent\":\"iot\",\"arg\":\"Office Lamp|turn_on\",\"say\":\"Turning on Office Lamp.\"}", cap);
+    } else if (m->turn == 5) {
+        rosie_strlcpy(out, "{\"intent\":\"iot\",\"arg\":\"Desk Strip|turn_on\",\"say\":\"Turning on Desk Strip.\"}", cap);
+    } else {
+        rosie_strlcpy(out, "{\"intent\":\"reply\",\"arg\":\"\",\"say\":\"Incognito reply.\"}", cap);
+    }
+    return true;
+}
+
+static bool m76_iot_mqtt_pub(void *ctx, const char *topic, const char *payload, bool retain) {
+    M76MockCtx *m = (M76MockCtx *)ctx;
+    (void)payload; (void)retain;
+    m->mqtt_calls++;
+    rosie_strlcpy(m->last_mqtt_topic, topic ? topic : "", sizeof(m->last_mqtt_topic));
+    return true;
+}
+
+static bool m76_iot_ha_call(void *ctx, const char *dom, const char *svc,
+                            const char *eid, const char *data) {
+    M76MockCtx *m = (M76MockCtx *)ctx;
+    (void)dom; (void)svc; (void)data;
+    m->ha_calls++;
+    rosie_strlcpy(m->last_ha_entity, eid ? eid : "", sizeof(m->last_ha_entity));
+    return true;
+}
+
+static bool m76_os_probe(void *ctx, const char *exe) {
+    (void)ctx;
+    return exe && (strcmp(exe, "firefox") == 0 || strcmp(exe, "msedge.exe") == 0);
+}
+
+static bool m76_os_spawn(void *ctx, const char *wd, const char *const *argv,
+                         bool wait_exit, int tmo, int *ec, char *so, size_t scap) {
+    M76MockCtx *m = (M76MockCtx *)ctx;
+    (void)wd; (void)wait_exit; (void)tmo; (void)so; (void)scap;
+    if (ec) *ec = 0;
+    m->spawn_count++;
+    if (argv && argv[0]) rosie_strlcpy(m->last_spawned_exe, argv[0], sizeof(m->last_spawned_exe));
+    return true;
+}
+
+static void m76_synth_voice(float *dst, size_t n, float f0_hz, float amp) {
+    uint32_t st = 0x12345678u;
+    for (size_t i = 0u; i < n; i++) {
+        double t = (double)i / 16000.0;
+        /* Natural syllable modulation + rich vocal harmonics + subtle consonant breath noise */
+        double env = 0.55 + 0.45 * sin(2.0 * 3.141592653589793 * 3.2 * t);
+        double f   = (double)f0_hz * (1.0 + 0.04 * sin(2.0 * 3.141592653589793 * 1.7 * t));
+        double s   = sin(2.0 * 3.141592653589793 * f * t)
+                   + 0.50 * sin(2.0 * 3.141592653589793 * (f * 2.0) * t)
+                   + 0.30 * sin(2.0 * 3.141592653589793 * (f * 3.0) * t)
+                   + 0.18 * sin(2.0 * 3.141592653589793 * (f * 5.0) * t);
+        st = st * 1664525u + 1013904223u;
+        double breath = ((double)((int32_t)(st >> 16) - 32768) / 32768.0) * 0.06;
+        dst[i] = (float)((s * 0.45 + breath) * env * (double)amp);
+    }
+}
+
+static bool test_core_m76_m77_real_human_vault_identity_iot_runtime(void) {
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/rosie_m76_test_%llu",
+             (unsigned long long)(rosie_time_monotonic_us() & 0xFFFFFFFFULL));
+    ASSERT_TRUE(rosie_fs_mkdir_p(root));
+
+    char owner_dir[320], shared_dir[320], spk_path[320], iot_path[320], rb_path[384], wifi_path[384];
+    snprintf(owner_dir,  sizeof(owner_dir),  "%s/files/owner", root);
+    snprintf(shared_dir, sizeof(shared_dir), "%s/files/everyone", root);
+    snprintf(spk_path,   sizeof(spk_path),   "%s/speakers.json", root);
+    snprintf(iot_path,   sizeof(iot_path),   "%s/iot.json", root);
+    snprintf(rb_path,    sizeof(rb_path),    "%s/neaslator-runbook.md", owner_dir);
+    snprintf(wifi_path,  sizeof(wifi_path),  "%s/wifi.txt", shared_dir);
+    ASSERT_TRUE(rosie_fs_mkdir_p(owner_dir));
+    ASSERT_TRUE(rosie_fs_mkdir_p(shared_dir));
+
+    const char *runbook = "# Neaslator Deployment Runbook\nProduction Kubernetes rollout checklist for Polat.\n";
+    const char *wifi    = "Guest Wi-Fi SSID: HomeGuest5G\n";
+    ASSERT_TRUE(rosie_fs_write_atomic_mode(rb_path, runbook, strlen(runbook), 0600u));
+    ASSERT_TRUE(rosie_fs_write_atomic_mode(wifi_path, wifi, strlen(wifi), 0600u));
+
+    /* 1. VAD Silence-Trimmed Biometric Voice ID + Owner Rename ("You" -> "Polat") */
+    RosieSpeakerEncoder *enc = rosie_spk_encoder_new(NULL);
+    ASSERT_TRUE(enc != NULL);
+    RosieSpeakerVault sv;
+    rosie_spk_vault_init(&sv);
+
+    const size_t sr = 16000u;
+    float *enroll_pcm = (float *)calloc(sr * 3u, sizeof(float));
+    ASSERT_TRUE(enroll_pcm != NULL);
+    m76_synth_voice(enroll_pcm, sr * 3u, 145.0f, 0.35f);
+    ASSERT_TRUE(rosie_spk_enroll_pcm(enc, &sv, "You", enroll_pcm, sr * 3u) > 0u);
+    ASSERT_TRUE(rosie_spk_vault_set_role(&sv, "You", ROSIE_ROLE_OWNER));
+    ASSERT_TRUE(rosie_spk_vault_rename(&sv, "You", "Polat"));
+    const RosieSpeakerProfile *own_p = rosie_spk_vault_find_owner(&sv, NULL);
+    ASSERT_TRUE(own_p != NULL);
+    ASSERT_STR_EQ(own_p->name, "Polat");
+    ASSERT_EQ_INT((int)own_p->role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_TRUE(rosie_spk_vault_save(&sv, spk_path));
+
+    /* 1.5s speech + 3.0s auto-stop trailing silence -> VAD must trim silence! */
+    float *padded_long = (float *)calloc(sr * 4u + sr / 2u, sizeof(float));
+    ASSERT_TRUE(padded_long != NULL);
+    m76_synth_voice(padded_long, (size_t)(sr * 3u / 2u), 145.0f, 0.35f);
+    RosieSpkIdResult id_long;
+    (void)rosie_spk_identify_pcm_ex(enc, &sv, padded_long, sr * 4u + sr / 2u, NULL, NULL, &id_long);
+    ASSERT_TRUE(id_long.duration_s >= 1.2f && id_long.duration_s <= 2.1f);
+    ASSERT_STR_EQ(id_long.name, "Polat");
+
+    /* 0.75s short "Yes." + 3.0s trailing silence -> VAD must report voiced duration < 1.2s! */
+    float *padded_short = (float *)calloc(sr * 3u + sr * 3u / 4u, sizeof(float));
+    ASSERT_TRUE(padded_short != NULL);
+    m76_synth_voice(padded_short, (size_t)(sr * 3u / 4u), 145.0f, 0.35f);
+    RosieSpkIdResult id_short;
+    (void)rosie_spk_identify_pcm_ex(enc, &sv, padded_short, sr * 3u + sr * 3u / 4u, NULL, NULL, &id_short);
+    ASSERT_TRUE(id_short.duration_s > 0.4f && id_short.duration_s < 1.2f);
+
+    /* Pure silence (4.0s) -> must NOT match any speaker and report ~0s voiced duration */
+    float *pure_sil = (float *)calloc(sr * 4u, sizeof(float));
+    ASSERT_TRUE(pure_sil != NULL);
+    RosieSpkIdResult id_sil;
+    RosieSpkMatchTier sil_tier = rosie_spk_identify_pcm_ex(enc, &sv, pure_sil, sr * 4u, NULL, NULL, &id_sil);
+    ASSERT_EQ_INT((int)sil_tier, (int)ROSIE_SPK_MATCH_NONE);
+    ASSERT_TRUE(id_sil.duration_s < 0.05f);
+
+    /* 2. Renamed Owner ("Polat") Vault Authz + Inventory + 0-Hit Overview Fallback */
+    RosieAuthzCtx polat_ctx, guest_ctx;
+    rosie_authz_ctx_init(&polat_ctx, "Polat", ROSIE_ROLE_OWNER, root);
+    rosie_authz_ctx_init(&guest_ctx, "Guest", ROSIE_ROLE_SANDBOX, root);
+    char canon[512] = "";
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&polat_ctx, rb_path, ROSIE_OP_READ, canon, sizeof(canon), NULL, 0u),
+                  (int)ROSIE_AUTHZ_ALLOW);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&guest_ctx, rb_path, ROSIE_OP_READ, canon, sizeof(canon), NULL, 0u),
+                  (int)ROSIE_AUTHZ_DENY);
+
+    RosieVaultFileInfo pfiles[8], gfiles[8];
+    size_t pn = rosie_vault_rag_list_files(&polat_ctx, NULL, pfiles, 8u);
+    size_t gn = rosie_vault_rag_list_files(&guest_ctx, NULL, gfiles, 8u);
+    ASSERT_EQ_INT((int)pn, 2);
+    ASSERT_EQ_INT((int)gn, 0);
+
+    char ovw[1024] = "";
+    ASSERT_TRUE(rosie_runtime_vault_search_or_overview(&polat_ctx, NULL, "what files are in my personal vault?", ovw, sizeof(ovw)) > 0u);
+    ASSERT_TRUE(strstr(ovw, "neaslator-runbook.md") != NULL);
+    ASSERT_TRUE(strstr(ovw, "Neaslator Deployment Runbook") != NULL);
+
+    /* 3. SmartThings-Grade Simultaneous Dual MQTT + Home Assistant + Auto-Discovery */
+    RosieIotConfig icfg;
+    rosie_iot_config_init(&icfg);
+    icfg.mqtt_enabled = true;
+    icfg.ha_enabled   = true;
+    rosie_strlcpy(icfg.mqtt_host, "192.168.1.20", sizeof(icfg.mqtt_host));
+    icfg.mqtt_port = 1883;
+    rosie_strlcpy(icfg.ha_url, "http://homeassistant.local:8123", sizeof(icfg.ha_url));
+    rosie_iot_config_sync_flags(&icfg);
+    ASSERT_EQ_INT((int)icfg.backend, (int)ROSIE_IOT_BACKEND_BOTH);
+    ASSERT_TRUE(icfg.enabled && icfg.mqtt_enabled && icfg.ha_enabled);
+
+    const char *ha_states =
+        "["
+        "  {\"entity_id\":\"light.office_lamp\",\"state\":\"off\",\"attributes\":{\"friendly_name\":\"Office Lamp\"}},"
+        "  {\"entity_id\":\"switch.coffee_maker\",\"state\":\"off\",\"attributes\":{\"friendly_name\":\"Coffee Maker\"}},"
+        "  {\"entity_id\":\"sun.sun\",\"state\":\"above_horizon\",\"attributes\":{\"friendly_name\":\"Sun\"}}"
+        "]";
+    ASSERT_EQ_INT((int)rosie_iot_discover_ha_states_json(&icfg, ha_states), 2);
+
+    const char *mqtt_disc =
+        "{\"name\":\"Desk Strip\",\"unique_id\":\"desk_strip_1\",\"command_topic\":\"home/office/desk_strip/set\"}";
+    ASSERT_EQ_INT((int)rosie_iot_discover_mqtt_payload(&icfg, "homeassistant/light/desk_strip/config", mqtt_disc), 1);
+
+    const char *z2m_disc =
+        "[{\"ieee_address\":\"0x00158d\",\"friendly_name\":\"Hall Plug\",\"type\":\"Router\","
+        "\"definition\":{\"description\":\"Smart plug\",\"exposes\":[{\"type\":\"switch\"}]}}]";
+    ASSERT_EQ_INT((int)rosie_iot_discover_mqtt_payload(&icfg, "zigbee2mqtt/bridge/devices", z2m_disc), 1);
+    ASSERT_EQ_INT((int)icfg.device_count, 4);
+
+    ASSERT_TRUE(rosie_iot_config_save(iot_path, &icfg));
+    RosieIotConfig iload;
+    ASSERT_TRUE(rosie_iot_config_load(iot_path, &iload));
+    ASSERT_TRUE(iload.mqtt_enabled && iload.ha_enabled && iload.backend == ROSIE_IOT_BACKEND_BOTH);
+    ASSERT_EQ_INT((int)iload.device_count, 4);
+    rosie_iot_config_clear(&icfg);
+    rosie_iot_config_clear(&iload);
+
+    /* 4. Deterministic Multilingual Personal-Fact Capture (EN + TR + Anti-FP) */
+    char fk[32] = "", fv[64] = "";
+    ASSERT_TRUE(rosie_runtime_extract_personal_fact("My name is Polat.", fk, sizeof(fk), fv, sizeof(fv)));
+    ASSERT_STR_EQ(fk, "name");
+    ASSERT_STR_EQ(fv, "Polat");
+    ASSERT_TRUE(!rosie_runtime_extract_personal_fact("Benim ad\xC4\xB1m Polat, nas\xC4\xB1ls\xC4\xB1n?", fk, sizeof(fk), fv, sizeof(fv)));
+    ASSERT_TRUE(rosie_runtime_extract_personal_fact("Benim ad\xC4\xB1m Polat.", fk, sizeof(fk), fv, sizeof(fv)));
+    ASSERT_STR_EQ(fv, "Polat");
+    ASSERT_TRUE(rosie_runtime_extract_personal_fact("Bana Polat de.", fk, sizeof(fk), fv, sizeof(fv)));
+    ASSERT_STR_EQ(fv, "Polat");
+    ASSERT_TRUE(!rosie_runtime_extract_personal_fact("What is my name?", fk, sizeof(fk), fv, sizeof(fv)));
+    ASSERT_TRUE(!rosie_runtime_extract_personal_fact("I am fine today.", fk, sizeof(fk), fv, sizeof(fv)));
+    ASSERT_TRUE(!rosie_runtime_extract_personal_fact("Bana bir kahve yap.", fk, sizeof(fk), fv, sizeof(fv)));
+
+    /* 5. Portable OS App Launcher (Linux + Win32 + Injection Block + RBAC) */
+    M76MockCtx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    RosieOsActionsHost lx_host = { .os_name = "linux", .probe_exe = m76_os_probe, .spawn_argv = m76_os_spawn };
+    RosieOsActionsHost win_host = { .os_name = "win32", .probe_exe = m76_os_probe, .spawn_argv = m76_os_spawn };
+    RosieOsActions oa_lx, oa_win;
+    rosie_os_actions_init(&oa_lx, &lx_host, &mctx);
+    rosie_os_actions_init(&oa_win, &win_host, &mctx);
+    RosieOsActionResult ores;
+    ASSERT_TRUE(rosie_os_launch_app(&oa_lx, &polat_ctx, "browser", &ores));
+    ASSERT_STR_EQ(mctx.last_spawned_exe, "firefox");
+    ASSERT_TRUE(rosie_os_launch_app(&oa_win, &polat_ctx, "browser", &ores));
+    ASSERT_STR_EQ(mctx.last_spawned_exe, "msedge.exe");
+    ASSERT_TRUE(!rosie_os_launch_app(&oa_lx, &polat_ctx, "firefox; rm -rf /", &ores));
+    ASSERT_TRUE(!rosie_os_launch_app(&oa_lx, &guest_ctx, "browser", &ores));
+
+    /* 6. Full Multi-Turn Portable RosieRuntime E2E (Name Capture + <1.2s Continuity + Vault + Dual IoT + Incognito) */
+    RosieIotTransport mock_tr = {
+        .name = "m76-dual-mock",
+        .ctx = &mctx,
+        .mqtt_publish = m76_iot_mqtt_pub,
+        .ha_call_service = m76_iot_ha_call
+    };
+    RosieRuntimeHost rhost;
+    memset(&rhost, 0, sizeof(rhost));
+    rhost.ctx               = &mctx;
+    rhost.llm_chat          = m76_llm_chat;
+    rhost.os_host           = &lx_host;
+    rhost.os_host_ctx       = &mctx;
+    rhost.iot_transport     = &mock_tr;
+    rhost.iot_transport_ctx = &mctx;
+
+    RosieRuntime rt;
+    ASSERT_TRUE(rosie_runtime_init(&rt, root, iot_path, &rhost));
+    ASSERT_STR_EQ(rt.identity.session_owner, "Polat");
+
+    RosieChatReply rep;
+    RosieTurnOutcome tout;
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, padded_long, sr * 4u + sr / 2u,
+                                        "My name is Polat.", "en", enc, &rep, &tout));
+    ASSERT_EQ_INT((int)tout.effective_role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_STR_EQ(tout.turn_speaker, "Polat");
+
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, padded_short, sr * 3u + sr * 3u / 4u,
+                                        "Yes.", "en", enc, &rep, &tout));
+    ASSERT_EQ_INT((int)tout.effective_role, (int)ROSIE_ROLE_OWNER);
+
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, NULL, 0u,
+                                        "What files do I have in my personal vault?", "en", enc, &rep, &tout));
+    ASSERT_TRUE(strstr(mctx.last_prompt, "VAULT_FILES:") != NULL);
+    ASSERT_TRUE(strstr(mctx.last_prompt, "neaslator-runbook.md") != NULL);
+    ASSERT_TRUE(strstr(mctx.last_prompt, "Polat") != NULL);
+
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, NULL, 0u, "Turn on Office Lamp", "en", enc, &rep, &tout));
+    ASSERT_EQ_INT(mctx.ha_calls, 1);
+    ASSERT_STR_EQ(mctx.last_ha_entity, "light.office_lamp");
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, NULL, 0u, "Turn on Desk Strip", "en", enc, &rep, &tout));
+    ASSERT_EQ_INT(mctx.mqtt_calls, 1);
+    ASSERT_STR_EQ(mctx.last_mqtt_topic, "home/office/desk_strip/set");
+
+    rosie_runtime_set_privacy(&rt, true, true, 10, 23, 7);
+    ASSERT_TRUE(rosie_runtime_chat_turn(&rt, NULL, 0u, "My name is SecretSpy.", "en", enc, &rep, &tout));
+    ASSERT_TRUE(strstr(mctx.last_prompt, "VAULT_FILES:") == NULL);
+    ASSERT_TRUE(strstr(mctx.last_prompt, "USER_MEMORY:") == NULL);
+
+    char mem_path[320];
+    snprintf(mem_path, sizeof(mem_path), "%s/memory.jsonl", root);
+    size_t mlen = 0u;
+    char *mraw = rosie_fs_read_file(mem_path, &mlen);
+    ASSERT_TRUE(mraw != NULL && strstr(mraw, "Polat") != NULL);
+    ASSERT_TRUE(strstr(mraw, "SecretSpy") == NULL);
+    free(mraw);
+
+    rosie_runtime_clear(&rt);
+    rosie_spk_vault_clear(&sv);
+    rosie_spk_encoder_free(enc);
+    free(enroll_pcm);
+    free(padded_long);
+    free(padded_short);
+    free(pure_sil);
+
+    m73_rm_file_quiet(rb_path);
+    m73_rm_file_quiet(wifi_path);
+    m73_rm_file_quiet(spk_path);
+    m73_rm_file_quiet(iot_path);
+    m73_rm_file_quiet(mem_path);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -14760,6 +15074,7 @@ int main(void) {
     run_case("m71b: Speaker C-07/H-11, ChatStore C-08, Meeting H-13 & TTS PV-20",  test_core_m71_speaker_chatstore_meeting_and_tts_hardening);
     run_case("m72: Config Deep-Clone C-10 & Remote Refcount/Multi-Slot C-11/H-15", test_core_m72_config_clone_and_remote_refcount_multislot);
     run_case("m73: Hub Nav/Status, Privacy/PQ Config, IoT JSON & Self-Aware Chat", test_core_m73_hub_model_privacy_iot_and_self_aware_chat);
+    run_case("m76/m77: Real-Human VAD Trim, Renamed Vault, Dual IoT & RosieRuntime", test_core_m76_m77_real_human_vault_identity_iot_runtime);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

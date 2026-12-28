@@ -4216,3 +4216,156 @@ bool rosie_os_open_folder(const char *dir) {
 #endif
 #endif
 }
+
+static bool app_name_is_safe(const char *name) {
+    if (!name || !*name) return false;
+    size_t len = strlen(name);
+    if (len > 96u) return false;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20u || c == 0x7fu) return false;
+        if (c == '/' || c == '\\' || c == ';' || c == '|' || c == '&' ||
+            c == '`' || c == '$' || c == '>' || c == '<' || c == '*' ||
+            c == '?' || c == '"' || c == '\'') {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    const char *alias;
+    const char *linux_exes[4];
+    const char *win_exes[4];
+    const char *mac_app;
+} RosieAppAlias;
+
+static const RosieAppAlias k_app_aliases[] = {
+    { "browser",    { "firefox", "chromium", "google-chrome", "brave" }, { "msedge.exe", "chrome.exe", "firefox.exe", NULL }, "Safari" },
+    { "firefox",    { "firefox", "firefox-esr", NULL, NULL },            { "firefox.exe", NULL, NULL, NULL },                  "Firefox" },
+    { "chrome",     { "google-chrome", "chromium", "google-chrome-stable", NULL }, { "chrome.exe", NULL, NULL, NULL },        "Google Chrome" },
+    { "terminal",   { "kitty", "alacritty", "ghostty", "wezterm" },      { "wt.exe", "powershell.exe", "cmd.exe", NULL },      "Terminal" },
+    { "code",       { "code", "codium", "cursor", NULL },                { "code.exe", "cursor.exe", NULL, NULL },             "Visual Studio Code" },
+    { "vscode",     { "code", "codium", NULL, NULL },                    { "code.exe", NULL, NULL, NULL },                     "Visual Studio Code" },
+    { "files",      { "dolphin", "nautilus", "thunar", "nemo" },         { "explorer.exe", NULL, NULL, NULL },                 "Finder" },
+    { "explorer",   { "dolphin", "nautilus", "thunar", NULL },           { "explorer.exe", NULL, NULL, NULL },                 "Finder" },
+    { "calculator", { "kcalc", "gnome-calculator", "qalculate-gtk", "galculator" }, { "calc.exe", NULL, NULL, NULL },          "Calculator" },
+    { "notepad",    { "kate", "gedit", "gnome-text-editor", "mousepad" },{ "notepad.exe", NULL, NULL, NULL },                  "TextEdit" },
+    { "spotify",    { "spotify", "spotify-launcher", NULL, NULL },       { "Spotify.exe", NULL, NULL, NULL },                  "Spotify" },
+    { "discord",    { "discord", "vesktop", "webcord", NULL },           { "Discord.exe", NULL, NULL, NULL },                  "Discord" },
+    { "obsidian",   { "obsidian", NULL, NULL, NULL },                    { "Obsidian.exe", NULL, NULL, NULL },                 "Obsidian" },
+    { "steam",      { "steam", NULL, NULL, NULL },                       { "steam.exe", NULL, NULL, NULL },                    "Steam" },
+};
+
+bool rosie_os_launch_app(RosieOsActions *oa,
+                         const RosieAuthzCtx *authz,
+                         const char *app_name,
+                         RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    if (!res) res = &local;
+    memset(res, 0, sizeof(*res));
+    res->authz = ROSIE_AUTHZ_DENY;
+
+    if (!oa || !oa->host || !authz || !app_name || !*app_name) {
+        rosie_strlcpy(res->error, "invalid arguments", sizeof(res->error));
+        return false;
+    }
+
+    char reason[128] = "";
+    res->authz = rosie_authz_check_cap(authz, ROSIE_CAP_DESKTOP_ACT, false, reason, sizeof(reason));
+    if (res->authz != ROSIE_AUTHZ_ALLOW) {
+        rosie_strlcpy(res->error, reason[0] ? reason : "desktop action denied", sizeof(res->error));
+        return false;
+    }
+
+    char clean[128];
+    rosie_strlcpy(clean, app_name, sizeof(clean));
+    rosie_str_trim_inplace(clean);
+    if (!app_name_is_safe(clean)) {
+        rosie_strlcpy(res->error, "unsafe application name", sizeof(res->error));
+        return false;
+    }
+
+    const RosieOsActionsHost *h = oa->host;
+    bool is_win = (h->os_name && rosie_str_ieq(h->os_name, "win32"));
+    bool is_mac = (h->os_name && rosie_str_ieq(h->os_name, "macos"));
+
+    if (is_mac) {
+        const char *mac_target = clean;
+        for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_app_aliases); i++) {
+            if (rosie_str_ieq(clean, k_app_aliases[i].alias) && k_app_aliases[i].mac_app) {
+                mac_target = k_app_aliases[i].mac_app;
+                break;
+            }
+        }
+        const char *argv[] = { "open", "-a", mac_target, NULL };
+        if (h->spawn_argv && h->spawn_argv(oa->host_ctx, NULL, argv, false, 0, NULL, NULL, 0u)) {
+            res->ok = true;
+            rosie_strlcpy(res->resolved_target, mac_target, sizeof(res->resolved_target));
+            snprintf(res->output, sizeof(res->output), "Launched %s", mac_target);
+            return true;
+        }
+        rosie_strlcpy(res->error, "application not found", sizeof(res->error));
+        return false;
+    }
+
+    /* 1. Try canonical cross-platform alias candidates via host->probe_exe + host->spawn_argv */
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_app_aliases); i++) {
+        if (!rosie_str_ieq(clean, k_app_aliases[i].alias)) continue;
+        const char *const *cands = is_win ? k_app_aliases[i].win_exes : k_app_aliases[i].linux_exes;
+        for (size_t k = 0u; k < 4u && cands[k]; k++) {
+            if (h->probe_exe && !h->probe_exe(oa->host_ctx, cands[k])) continue;
+            const char *argv[] = { cands[k], NULL };
+            if (h->spawn_argv && h->spawn_argv(oa->host_ctx, NULL, argv, false, 0, NULL, NULL, 0u)) {
+                res->ok = true;
+                rosie_strlcpy(res->resolved_target, cands[k], sizeof(res->resolved_target));
+                snprintf(res->output, sizeof(res->output), "Launched %s", cands[k]);
+                return true;
+            }
+        }
+    }
+
+    /* 2. Direct lowercase exe probe (on Windows also try "<name>.exe") */
+    char low[128] = "";
+    size_t clen = strlen(clean);
+    for (size_t i = 0u; i < clen && i + 1u < sizeof(low); i++) {
+        unsigned char c = (unsigned char)clean[i];
+        low[i] = (c == ' ') ? '-' : (char)tolower(c);
+    }
+    low[clen < sizeof(low) ? clen : sizeof(low) - 1u] = '\0';
+
+    char win_cand[140] = "";
+    if (is_win && !rosie_str_ends_with_ci(low, ".exe")) {
+        snprintf(win_cand, sizeof(win_cand), "%s.exe", low);
+    }
+    const char *direct[3] = { low, win_cand[0] ? win_cand : NULL, clean };
+    for (size_t k = 0u; k < 3u; k++) {
+        if (!direct[k] || !direct[k][0]) continue;
+        if (h->probe_exe && !h->probe_exe(oa->host_ctx, direct[k])) continue;
+        const char *argv[] = { direct[k], NULL };
+        if (h->spawn_argv && h->spawn_argv(oa->host_ctx, NULL, argv, false, 0, NULL, NULL, 0u)) {
+            res->ok = true;
+            rosie_strlcpy(res->resolved_target, direct[k], sizeof(res->resolved_target));
+            snprintf(res->output, sizeof(res->output), "Launched %s", direct[k]);
+            return true;
+        }
+    }
+
+    /* 3. Linux gtk-launch fallback for installed .desktop entries */
+    if (!is_win && h->probe_exe && h->probe_exe(oa->host_ctx, "gtk-launch")) {
+        char desk[144];
+        snprintf(desk, sizeof(desk), "%s.desktop", low);
+        const char *argv[] = { "gtk-launch", desk, NULL };
+        int ec = -1;
+        if (h->spawn_argv && h->spawn_argv(oa->host_ctx, NULL, argv, true, 1500, &ec, NULL, 0u) && ec == 0) {
+            res->ok = true;
+            rosie_strlcpy(res->resolved_target, desk, sizeof(res->resolved_target));
+            snprintf(res->output, sizeof(res->output), "Launched %s", clean);
+            return true;
+        }
+    }
+
+    res->needs_vision_fallback = true;
+    snprintf(res->error, sizeof(res->error), "application '%s' not found", clean);
+    return false;
+}

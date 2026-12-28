@@ -775,8 +775,59 @@ typedef struct {
     const uint8_t       *enc_key_opt;
     bool                 is_shared;
     size_t               files_seen;
-    RosieVec            *chunks;
+    RosieVec            *chunks;     /* Optional: populated during BM25 search */
+    RosieVaultFileInfo  *list_out;   /* Optional: populated during inventory listing */
+    size_t               list_cap;
+    size_t               list_count;
 } VaultScanCtx;
+
+static void build_file_preview(const char *txt, char out[160]) {
+    out[0] = '\0';
+    if (!txt || !*txt) return;
+    /* Find first non-empty meaningful line (preferring Markdown heading / opening sentence). */
+    const char *p = txt;
+    char clean[160];
+    size_t o = 0u;
+    bool prev_ws = true;
+    while (*p && o + 1u < sizeof(clean)) {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!prev_ws && o > 0u) {
+                clean[o++] = ' ';
+                prev_ws = true;
+            }
+            continue;
+        }
+        if (c < 0x20u || c == 0x7Fu) continue;
+        clean[o++] = (char)c;
+        prev_ws = false;
+    }
+    while (o > 0u && clean[o - 1u] == ' ') o--;
+    clean[o] = '\0';
+    utf8_safe_strlcpy(out, clean, 160u);
+}
+
+static void record_scanned_file(VaultScanCtx *sc, const char *rel, const char *txt) {
+    if (!sc || !rel || !txt) return;
+    if (sc->chunks) {
+        chunk_document(rel, sc->is_shared, txt, sc->chunks);
+    }
+    if (sc->list_out && sc->list_count < sc->list_cap) {
+        for (size_t i = 0u; i < sc->list_count; i++) {
+            if (sc->list_out[i].is_shared == sc->is_shared &&
+                rosie_str_ieq(sc->list_out[i].rel_path, rel)) {
+                return; /* Deduplicate when owner/ and alias dir overlap */
+            }
+        }
+        RosieVaultFileInfo *fi = &sc->list_out[sc->list_count++];
+        memset(fi, 0, sizeof(*fi));
+        rosie_strlcpy(fi->rel_path, rel, sizeof(fi->rel_path));
+        fi->size_bytes   = (uint64_t)strlen(txt);
+        fi->is_shared    = sc->is_shared;
+        fi->is_encrypted = is_encrypted_vault_file(path_basename(rel));
+        build_file_preview(txt, fi->preview);
+    }
+}
 
 static void scan_dir_recursive(VaultScanCtx *sc,
                                const char *dir_path,
@@ -820,7 +871,7 @@ static void scan_dir_recursive(VaultScanCtx *sc,
             char *txt = read_authorized_file_text(sc->authz, full, rel, sc->enc_key_opt);
             if (txt) {
                 sc->files_seen++;
-                chunk_document(rel, sc->is_shared, txt, sc->chunks);
+                record_scanned_file(sc, rel, txt);
                 rosie_secure_zero(txt, strlen(txt));
                 free(txt);
             }
@@ -861,7 +912,7 @@ static void scan_dir_recursive(VaultScanCtx *sc,
                 char *txt = read_authorized_file_text(sc->authz, full, rel, sc->enc_key_opt);
                 if (txt) {
                     sc->files_seen++;
-                    chunk_document(rel, sc->is_shared, txt, sc->chunks);
+                    record_scanned_file(sc, rel, txt);
                     rosie_secure_zero(txt, strlen(txt));
                     free(txt);
                 }
@@ -966,11 +1017,30 @@ size_t rosie_vault_rag_search(const RosieAuthzCtx *authz,
     RosieVec chunks;
     rosie_vec_init(&chunks, rag_chunk_free);
 
-    /* 1. Scan private personal vault (`files/<identity>/`) if permitted. */
+    /* 1. Scan private personal vault (`files/owner/` + `files/<identity>/`) if permitted. */
     if ((authz->caps_mask & ROSIE_CAP_FILES_PRIVATE) != 0u) {
+        const char *priv_subs[3] = { NULL, NULL, NULL };
+        size_t n_subs = 0u;
         const char *canon_id = rosie_authz_canon_identity(authz->identity_id, authz->role);
+        if (authz->role == ROSIE_ROLE_OWNER) {
+            priv_subs[n_subs++] = "owner";
+        }
         if (is_safe_private_id(canon_id)) {
-            char *priv_dir = rosie_fs_join3(authz->data_dir, "files", canon_id);
+            bool dup = false;
+            for (size_t k = 0u; k < n_subs; k++) {
+                if (rosie_str_ieq(priv_subs[k], canon_id)) { dup = true; break; }
+            }
+            if (!dup) priv_subs[n_subs++] = canon_id;
+        }
+        if (is_safe_private_id(authz->identity_id)) {
+            bool dup = false;
+            for (size_t k = 0u; k < n_subs; k++) {
+                if (rosie_str_ieq(priv_subs[k], authz->identity_id)) { dup = true; break; }
+            }
+            if (!dup) priv_subs[n_subs++] = authz->identity_id;
+        }
+        for (size_t k = 0u; k < n_subs; k++) {
+            char *priv_dir = rosie_fs_join3(authz->data_dir, "files", priv_subs[k]);
             if (priv_dir) {
                 VaultScanCtx sc = {
                     .authz       = authz,
@@ -981,21 +1051,6 @@ size_t rosie_vault_rag_search(const RosieAuthzCtx *authz,
                 };
                 scan_dir_recursive(&sc, priv_dir, "", 0u);
                 free(priv_dir);
-            }
-        }
-        if (!rosie_str_ieq(canon_id, authz->identity_id) &&
-            is_safe_private_id(authz->identity_id)) {
-            char *alias_dir = rosie_fs_join3(authz->data_dir, "files", authz->identity_id);
-            if (alias_dir) {
-                VaultScanCtx sc = {
-                    .authz       = authz,
-                    .enc_key_opt = enc_key_opt,
-                    .is_shared   = false,
-                    .files_seen  = 0u,
-                    .chunks      = &chunks
-                };
-                scan_dir_recursive(&sc, alias_dir, "", 0u);
-                free(alias_dir);
             }
         }
     }
@@ -1152,6 +1207,111 @@ size_t rosie_vault_rag_format_prompt(const RosieRagHit *hits,
 
         char line[600];
         int n = snprintf(line, sizeof(line), "- %s %s\n", cite, hits[i].excerpt);
+        if (n <= 0) continue;
+        size_t need = (size_t)n;
+        if (need >= sizeof(line)) need = sizeof(line) - 1u;
+        if (buf.len + need >= out_cap) break;
+        rosie_str_append_len(&buf, line, need);
+    }
+
+    size_t written = 0u;
+    if (buf.data && buf.len > 0u) {
+        utf8_safe_strlcpy(out, buf.data, out_cap);
+        written = strlen(out);
+    }
+    rosie_str_clear(&buf);
+    return written;
+}
+
+size_t rosie_vault_rag_list_files(const RosieAuthzCtx *authz,
+                                  const uint8_t *enc_key_opt,
+                                  RosieVaultFileInfo *out,
+                                  size_t max_files) {
+    if (!authz || !authz->data_dir[0] || !out || max_files == 0u) return 0u;
+    if (authz->role == ROSIE_ROLE_SANDBOX || authz->role == ROSIE_ROLE_CONTACT) return 0u;
+
+    VaultScanCtx sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.authz       = authz;
+    sc.enc_key_opt = enc_key_opt;
+    sc.list_out    = out;
+    sc.list_cap    = max_files;
+
+    if ((authz->caps_mask & ROSIE_CAP_FILES_PRIVATE) != 0u) {
+        sc.is_shared = false;
+        const char *priv_subs[3] = { NULL, NULL, NULL };
+        size_t n_subs = 0u;
+        const char *canon_id = rosie_authz_canon_identity(authz->identity_id, authz->role);
+        if (authz->role == ROSIE_ROLE_OWNER) priv_subs[n_subs++] = "owner";
+        if (is_safe_private_id(canon_id)) {
+            bool dup = false;
+            for (size_t k = 0u; k < n_subs; k++) {
+                if (rosie_str_ieq(priv_subs[k], canon_id)) { dup = true; break; }
+            }
+            if (!dup) priv_subs[n_subs++] = canon_id;
+        }
+        if (is_safe_private_id(authz->identity_id)) {
+            bool dup = false;
+            for (size_t k = 0u; k < n_subs; k++) {
+                if (rosie_str_ieq(priv_subs[k], authz->identity_id)) { dup = true; break; }
+            }
+            if (!dup) priv_subs[n_subs++] = authz->identity_id;
+        }
+        for (size_t k = 0u; k < n_subs && sc.list_count < max_files; k++) {
+            char *priv_dir = rosie_fs_join3(authz->data_dir, "files", priv_subs[k]);
+            if (priv_dir) {
+                scan_dir_recursive(&sc, priv_dir, "", 0u);
+                free(priv_dir);
+            }
+        }
+    }
+
+    if ((authz->caps_mask & ROSIE_CAP_FILES_EVERYONE) != 0u && sc.list_count < max_files) {
+        sc.is_shared = true;
+        char *shared_dir = rosie_fs_join3(authz->data_dir, "files", "everyone");
+        if (shared_dir) {
+            scan_dir_recursive(&sc, shared_dir, "", 0u);
+            free(shared_dir);
+        }
+    }
+
+    return sc.list_count;
+}
+
+size_t rosie_vault_rag_format_inventory(const RosieVaultFileInfo *files,
+                                        size_t n_files,
+                                        char *out,
+                                        size_t out_cap) {
+    if (!out || out_cap == 0u) return 0u;
+    out[0] = '\0';
+    if (!files || n_files == 0u) return 0u;
+
+    RosieStr buf;
+    rosie_str_init(&buf, out_cap < 1024u ? out_cap : 1024u);
+    static const char k_hdr[] = "VAULT_FILES:\n";
+    if (sizeof(k_hdr) >= out_cap) {
+        utf8_safe_strlcpy(out, k_hdr, out_cap);
+        rosie_str_clear(&buf);
+        return strlen(out);
+    }
+    rosie_str_append(&buf, k_hdr);
+
+    for (size_t i = 0u; i < n_files; i++) {
+        char sz_str[32];
+        if (files[i].size_bytes >= 1024u) {
+            snprintf(sz_str, sizeof(sz_str), "%llu KB",
+                     (unsigned long long)((files[i].size_bytes + 512u) / 1024u));
+        } else {
+            snprintf(sz_str, sizeof(sz_str), "%llu B", (unsigned long long)files[i].size_bytes);
+        }
+        char line[384];
+        int n = snprintf(line, sizeof(line), "- %s (%s, %s%s)%s%s\n",
+                         files[i].rel_path,
+                         sz_str,
+                         files[i].is_shared ? "shared" : "private",
+                         files[i].is_encrypted ? ", enc" : "",
+                         files[i].preview[0] ? ": " : "",
+                         files[i].preview);
         if (n <= 0) continue;
         size_t need = (size_t)n;
         if (need >= sizeof(line)) need = sizeof(line) - 1u;

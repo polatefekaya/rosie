@@ -175,6 +175,11 @@ const RosieSpeakerProfile *rosie_spk_vault_find(const RosieSpeakerVault *v,
                                                 const char              *name,
                                                 const char              *backend_opt);
 
+/* Lookup the primary OWNER profile (by ROSIE_ROLE_OWNER regardless of custom display name,
+ * falling back to legacy "You"/"owner" if needed). */
+const RosieSpeakerProfile *rosie_spk_vault_find_owner(const RosieSpeakerVault *v,
+                                                      const char              *backend_opt);
+
 /* Delete or rename a profile in the vault. */
 bool rosie_spk_vault_delete(RosieSpeakerVault *v, const char *name);
 bool rosie_spk_vault_rename(RosieSpeakerVault *v, const char *old_name, const char *new_name);

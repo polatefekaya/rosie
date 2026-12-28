@@ -178,12 +178,15 @@ bool rosie_iot_ingest_ha_state_json(RosieIotHub *hub, const char *json);
 typedef enum {
     ROSIE_IOT_BACKEND_OFF = 0,
     ROSIE_IOT_BACKEND_MQTT,
-    ROSIE_IOT_BACKEND_HA
+    ROSIE_IOT_BACKEND_HA,
+    ROSIE_IOT_BACKEND_BOTH
 } RosieIotBackend;
 
 typedef struct {
     bool            enabled;
-    RosieIotBackend backend;
+    bool            mqtt_enabled;    /* Independent toggle: MQTT can run alongside Home Assistant! */
+    bool            ha_enabled;      /* Independent toggle: Home Assistant can run alongside MQTT! */
+    RosieIotBackend backend;         /* Derived summary (OFF / MQTT / HA / BOTH) for legacy callers */
     char            mqtt_host[128];
     int             mqtt_port;       /* Default: 1883 */
     char            mqtt_user[64];
@@ -200,6 +203,29 @@ const char     *rosie_iot_backend_name(RosieIotBackend backend);
 bool            rosie_iot_backend_parse(const char *name, RosieIotBackend *out);
 const char     *rosie_iot_dev_kind_name(RosieIotDevKind kind);
 RosieIotDevKind rosie_iot_dev_kind_parse(const char *name);
+
+/* Synchronize `cfg->backend` and `cfg->enabled` from `cfg->mqtt_enabled` / `cfg->ha_enabled`. */
+void  rosie_iot_config_sync_flags(RosieIotConfig *cfg);
+
+/* Upsert a device into `cfg->devices[]` by matching `id` (or `ha_entity_id` / `mqtt_cmd_topic`). */
+bool  rosie_iot_config_upsert_device(RosieIotConfig *cfg, const RosieIotDevice *dev);
+
+/* Parse a Home Assistant `/api/states` JSON array and upsert controllable entities into `cfg`.
+ * Returns number of devices added or updated. */
+size_t rosie_iot_discover_ha_states_json(RosieIotConfig *cfg, const char *states_json);
+
+/* Parse a Home Assistant MQTT Discovery (`homeassistant/<comp>/.../config`) or Zigbee2MQTT
+ * (`zigbee2mqtt/bridge/devices`) payload and upsert discovered device(s) into `cfg`.
+ * Returns number of devices added or updated. */
+size_t rosie_iot_discover_mqtt_payload(RosieIotConfig *cfg,
+                                       const char *topic,
+                                       const char *payload);
+
+/* Perform live on-demand device auto-discovery against all enabled transports in `cfg`
+ * (Home Assistant `GET /api/states` and/or MQTT retained discovery topics). Zero background
+ * threads; bounded ~2–3 s network timeout. Returns total discovered/updated devices (>= 0),
+ * or -1 if no enabled transport could be reached. */
+int   rosie_iot_discover_live(RosieIotConfig *cfg, char *summary_out, size_t summary_cap);
 
 /* Zero-initialize `cfg` with safe defaults (`enabled = false`, `backend = OFF`, `mqtt_port = 1883`). */
 void  rosie_iot_config_init(RosieIotConfig *cfg);

@@ -90,7 +90,8 @@ enum {
     WIO_OPEN_VAULT_SHARED  = (1u << 7),
     WIO_OPEN_MEETING_VAULT = (1u << 8),
     WIO_OPEN_IOT_CFG       = (1u << 9),
-    WIO_ENROLL_PCM         = (1u << 10)
+    WIO_ENROLL_PCM         = (1u << 10),
+    WIO_DISCOVER_IOT       = (1u << 11)
 };
 
 typedef enum { WOPT_BOOL = 0, WOPT_SLIDER, WOPT_CHOICE, WOPT_ACTION } WinOptKind;
@@ -102,10 +103,10 @@ typedef enum {
     WOID_WAKE_ENABLED, WOID_WAKE_THRESHOLD, WOID_WAKE_VERIFY, WOID_WAKE_COOLDOWN, WOID_AUTO_STOP, WOID_SILENCE_MS, WOID_MAX_WAIT_MS, WOID_AUTO_STOP_TOGGLE,
     WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_TRAILING_SPACE, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
     WOID_PRIV_INCOGNITO, WOID_PRIV_AUTO_HUSH, WOID_PRIV_IDLE_LOCK, WOID_PRIV_QUIET_HOURS, WOID_PRIV_VAULT_PRIV, WOID_PRIV_VAULT_SHARED, WOID_PRIV_AUDIT_VERIFY,
-    WOID_PROF_SELECT, WOID_PROF_ENROLL, WOID_PROF_ROLE, WOID_PROF_LANG, WOID_PROF_VOICE, WOID_PROF_REMOVE,
+    WOID_PROF_SELECT, WOID_PROF_RENAME, WOID_PROF_ENROLL, WOID_PROF_ROLE, WOID_PROF_LANG, WOID_PROF_VOICE, WOID_PROF_REMOVE,
     WOID_HW_TIER, WOID_REMOVE_MODELS, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
     WOID_SRV_ENABLED, WOID_PAIR_HOST, WOID_PAIR_REMOTE, WOID_PQ_PIN, WOID_BRIDGE_TOKEN, WOID_SRV_PORT, WOID_REM_CODEC, WOID_SRV_WAKE, WOID_SRV_GAME_PAUSE, WOID_REM_FALLBACK,
-    WOID_IOT_BACKEND, WOID_IOT_HOST, WOID_IOT_PORT, WOID_IOT_TOKEN, WOID_IOT_DEVICES, WOID_IOT_OPEN_CFG,
+    WOID_IOT_MQTT_ON, WOID_IOT_MQTT_HOST, WOID_IOT_MQTT_PORT, WOID_IOT_MQTT_PASS, WOID_IOT_HA_ON, WOID_IOT_HA_URL, WOID_IOT_HA_TOKEN, WOID_IOT_DISCOVER, WOID_IOT_DEVICES, WOID_IOT_OPEN_CFG,
 } WinOptId;
 
 typedef struct {
@@ -178,12 +179,13 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
     }, 7 },
     { "Profiles", {
         { WOID_PROF_SELECT,       "Profile",       WOPT_CHOICE,   0.0,    0.0,   1.0, false },
+        { WOID_PROF_RENAME,       "Rename",        WOPT_ACTION,   0.0,    0.0,   1.0, false },
         { WOID_PROF_ENROLL,       "Enroll",        WOPT_ACTION,   0.0,    0.0,   1.0, false },
         { WOID_PROF_ROLE,         "Role",          WOPT_CHOICE,   0.0,    3.0,   1.0, false },
         { WOID_PROF_LANG,         "Language",      WOPT_CHOICE,   0.0,   10.0,   1.0, false },
         { WOID_PROF_VOICE,        "Voice",         WOPT_CHOICE,   0.0,    5.0,   1.0, false },
         { WOID_PROF_REMOVE,       "Remove",        WOPT_ACTION,   0.0,    0.0,   1.0, false },
-    }, 6 },
+    }, 7 },
     /* ---- Scope 1: System Engine Settings (indices 7..9) ---- */
     { "Model", {
         { WOID_HW_TIER,           "Model",         WOPT_CHOICE,   0.0,    3.0,   1.0, false },
@@ -209,13 +211,17 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_REM_FALLBACK,      "Fallback",      WOPT_BOOL,     0.0,    1.0,   1.0, false },
     }, 10 },
     { "Smart Home", {
-        { WOID_IOT_BACKEND,       "Backend",       WOPT_CHOICE,   0.0,    2.0,   1.0, false },
-        { WOID_IOT_HOST,          "Host / URL",    WOPT_CHOICE,   0.0,    1.0,   1.0, false },
-        { WOID_IOT_PORT,          "Port",          WOPT_CHOICE,   0.0,    3.0,   1.0, false },
-        { WOID_IOT_TOKEN,         "Secret",        WOPT_CHOICE,   0.0,    1.0,   1.0, false },
+        { WOID_IOT_MQTT_ON,       "MQTT",          WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_IOT_MQTT_HOST,     "MQTT Host",     WOPT_CHOICE,   0.0,    1.0,   1.0, false },
+        { WOID_IOT_MQTT_PORT,     "MQTT Port",     WOPT_CHOICE,   0.0,    3.0,   1.0, false },
+        { WOID_IOT_MQTT_PASS,     "MQTT Auth",     WOPT_CHOICE,   0.0,    1.0,   1.0, false },
+        { WOID_IOT_HA_ON,         "Home Asst",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_IOT_HA_URL,        "HA URL",        WOPT_CHOICE,   0.0,    1.0,   1.0, false },
+        { WOID_IOT_HA_TOKEN,      "HA Token",      WOPT_CHOICE,   0.0,    1.0,   1.0, false },
+        { WOID_IOT_DISCOVER,      "Discover",      WOPT_ACTION,   0.0,    0.0,   1.0, false },
         { WOID_IOT_DEVICES,       "Devices",       WOPT_CHOICE,   0.0,    0.0,   1.0, false },
         { WOID_IOT_OPEN_CFG,      "IoT Config",    WOPT_ACTION,   0.0,    0.0,   1.0, false },
-    }, 6 },
+    }, 10 },
 };
 
 static const char *const kPosNames[]      = { "bottom-center", "bottom-left", "bottom-right", "top-center", "top-left", "top-right", "center" };
@@ -260,11 +266,10 @@ static const char *const kProfLangLabels[]   = { "Auto", "EN", "TR", "DE", "FR",
 static const char *const kProfVoiceCodes[]   = { "", "F1", "F2", "F3", "M1", "M2" };
 static const char *const kProfVoiceLabels[]  = { "Default", "F1", "F2", "F3", "M1", "M2" };
 static const char *const kPqPinLabels[]      = { "Copy PIN", "Rotate PIN", "Clear PIN" };
-static const char *const kIotBackendLabels[] = { "Off", "MQTT", "Home Asst" };
-static const char *const kIotHostLabels[]    = { "Paste Host", "Clear" };
+static const char *const kIotHostLabels[]    = { "Paste Clip", "Clear" };
 static const int         kIotPortVals[]      = { 1883, 8883, 1884, 8884 };
 static const char *const kIotPortLabels[]    = { "1883", "8883 (TLS)", "1884", "8884" };
-static const char *const kIotTokenLabels[]   = { "Paste Token", "Clear" };
+static const char *const kIotTokenLabels[]   = { "Paste Clip", "Clear" };
 
 typedef struct {
     HWND                      hwnd;
@@ -711,17 +716,19 @@ static int opt_choice_count(const WinSettings *s, WinOptId id) {
         case WOID_POSITION: return 7;
         case WOID_THEME: case WOID_PRIMARY_THEME: case WOID_SECONDARY_THEME: return 7;
         case WOID_CAPTIONS: case WOID_KV_CACHE: case WOID_REM_CODEC: case WOID_PAIR_REMOTE:
-        case WOID_PQ_PIN: case WOID_IOT_BACKEND: return 3;
+        case WOID_PQ_PIN: return 3;
         case WOID_HW_TIER: case WOID_CLEANUP_MODE: case WOID_PAIR_HOST:
-        case WOID_PROF_ROLE: case WOID_IOT_PORT: return 4;
+        case WOID_PROF_ROLE: case WOID_IOT_MQTT_PORT: return 4;
         case WOID_IDLE_UNLOAD: case WOID_MAX_RECORD: case WOID_PRIV_IDLE_LOCK: return 5;
         case WOID_PROF_VOICE: return 6;
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return 10;
         case WOID_PROF_LANG: return 11;
         case WOID_HIST_RAM: case WOID_HIST_DISK: return 8;
-        case WOID_REMOVE_MODELS: case WOID_IOT_HOST: case WOID_IOT_TOKEN: return 2;
+        case WOID_REMOVE_MODELS: case WOID_IOT_MQTT_HOST: case WOID_IOT_MQTT_PASS:
+        case WOID_IOT_HA_URL: case WOID_IOT_HA_TOKEN: return 2;
         case WOID_PRIV_VAULT_PRIV: case WOID_PRIV_VAULT_SHARED: case WOID_PRIV_AUDIT_VERIFY:
-        case WOID_PROF_ENROLL: case WOID_PROF_REMOVE: case WOID_BRIDGE_TOKEN: case WOID_IOT_OPEN_CFG: return 1;
+        case WOID_PROF_RENAME: case WOID_PROF_ENROLL: case WOID_PROF_REMOVE:
+        case WOID_BRIDGE_TOKEN: case WOID_IOT_DISCOVER: case WOID_IOT_OPEN_CFG: return 1;
         case WOID_PROF_SELECT:
             return (s && s->spk_vault.count > 0u) ? (int)s->spk_vault.count : 1;
         case WOID_IOT_DEVICES:
@@ -761,6 +768,7 @@ static void opt_choice_label(const WinSettings *s, WinOptId id, int idx, char *b
                 rosie_strlcpy(buf, "None", cap);
             }
             return;
+        case WOID_PROF_RENAME: rosie_strlcpy(buf, "Paste Name", cap); return;
         case WOID_PROF_ENROLL: rosie_strlcpy(buf, "Record 5s Mic", cap); return;
         case WOID_PROF_ROLE: rosie_strlcpy(buf, kProfRoleLabels[iclamp(idx, 0, 3)], cap); return;
         case WOID_PROF_LANG: rosie_strlcpy(buf, kProfLangLabels[iclamp(idx, 0, 10)], cap); return;
@@ -768,10 +776,12 @@ static void opt_choice_label(const WinSettings *s, WinOptId id, int idx, char *b
         case WOID_PROF_REMOVE: rosie_strlcpy(buf, "Delete", cap); return;
         case WOID_PQ_PIN: rosie_strlcpy(buf, kPqPinLabels[iclamp(idx, 0, 2)], cap); return;
         case WOID_BRIDGE_TOKEN: rosie_strlcpy(buf, "Copy Token", cap); return;
-        case WOID_IOT_BACKEND: rosie_strlcpy(buf, kIotBackendLabels[iclamp(idx, 0, 2)], cap); return;
-        case WOID_IOT_HOST: rosie_strlcpy(buf, kIotHostLabels[iclamp(idx, 0, 1)], cap); return;
-        case WOID_IOT_PORT: rosie_strlcpy(buf, kIotPortLabels[iclamp(idx, 0, 3)], cap); return;
-        case WOID_IOT_TOKEN: rosie_strlcpy(buf, kIotTokenLabels[iclamp(idx, 0, 1)], cap); return;
+        case WOID_IOT_MQTT_HOST:
+        case WOID_IOT_HA_URL: rosie_strlcpy(buf, kIotHostLabels[iclamp(idx, 0, 1)], cap); return;
+        case WOID_IOT_MQTT_PORT: rosie_strlcpy(buf, kIotPortLabels[iclamp(idx, 0, 3)], cap); return;
+        case WOID_IOT_MQTT_PASS:
+        case WOID_IOT_HA_TOKEN: rosie_strlcpy(buf, kIotTokenLabels[iclamp(idx, 0, 1)], cap); return;
+        case WOID_IOT_DISCOVER: rosie_strlcpy(buf, "Auto-Sync", cap); return;
         case WOID_IOT_DEVICES:
             if (s && s->iot_cfg.device_count > 0u) {
                 int di = iclamp(idx, 0, (int)s->iot_cfg.device_count - 1);
@@ -870,6 +880,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_PRIV_AUDIT_VERIFY: return 0.0;
         case WOID_PROF_SELECT:
             return (s->spk_vault.count > 0u) ? (double)iclamp(s->prof_idx, 0, (int)s->spk_vault.count - 1) : 0.0;
+        case WOID_PROF_RENAME:      return 0.0;
         case WOID_PROF_ENROLL:      return 0.0;
         case WOID_PROF_ROLE: {
             const RosieSpeakerProfile *pr = active_profile(s);
@@ -898,16 +909,19 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_SRV_WAKE:         return c->server_allow_wake_from_idle ? 1.0 : 0.0;
         case WOID_SRV_GAME_PAUSE:   return c->server_pause_in_game_mode ? 1.0 : 0.0;
         case WOID_REM_FALLBACK:     return c->remote_auto_fallback ? 1.0 : 0.0;
-        case WOID_IOT_BACKEND:
-            return s->iot_cfg.enabled ? (double)iclamp((int)s->iot_cfg.backend, 0, 2) : 0.0;
-        case WOID_IOT_HOST:         return (double)iclamp(s->iot_host_idx, 0, 1);
-        case WOID_IOT_PORT: {
+        case WOID_IOT_MQTT_ON:      return s->iot_cfg.mqtt_enabled ? 1.0 : 0.0;
+        case WOID_IOT_MQTT_HOST:    return (double)iclamp(s->iot_host_idx, 0, 1);
+        case WOID_IOT_MQTT_PORT: {
             int p = s->iot_cfg.mqtt_port > 0 ? s->iot_cfg.mqtt_port : 1883;
             int best = 0;
             for (int i = 0; i < 4; i++) if (abs(kIotPortVals[i] - p) < abs(kIotPortVals[best] - p)) best = i;
             return (double)best;
         }
-        case WOID_IOT_TOKEN:        return (double)iclamp(s->iot_tok_idx, 0, 1);
+        case WOID_IOT_MQTT_PASS:    return (double)iclamp(s->iot_tok_idx, 0, 1);
+        case WOID_IOT_HA_ON:        return s->iot_cfg.ha_enabled ? 1.0 : 0.0;
+        case WOID_IOT_HA_URL:       return (double)iclamp(s->iot_host_idx, 0, 1);
+        case WOID_IOT_HA_TOKEN:     return (double)iclamp(s->iot_tok_idx, 0, 1);
+        case WOID_IOT_DISCOVER:     return 0.0;
         case WOID_IOT_DEVICES:
             return (s->iot_cfg.device_count > 0u) ? (double)iclamp(s->iot_dev_idx, 0, (int)s->iot_cfg.device_count - 1) : 0.0;
         case WOID_IOT_OPEN_CFG:     return 0.0;
@@ -937,14 +951,29 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
         rosie_strlcpy(buf, s->hub_status.bridge_token_present ? "Copy" : "Missing", cap);
         return;
     }
-    if (opt->id == WOID_IOT_HOST) {
-        const char *h = (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA) ? s->iot_cfg.ha_url : s->iot_cfg.mqtt_host;
-        rosie_strlcpy(buf, (h && *h) ? h : "Unset", cap);
+    if (opt->id == WOID_PROF_RENAME) {
+        const RosieSpeakerProfile *pr = active_profile(s);
+        rosie_strlcpy(buf, pr ? pr->name : "—", cap);
         return;
     }
-    if (opt->id == WOID_IOT_TOKEN) {
-        const char *tok = (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA) ? s->iot_cfg.ha_token : s->iot_cfg.mqtt_pass;
-        rosie_strlcpy(buf, (tok && *tok) ? "Saved" : "Unset", cap);
+    if (opt->id == WOID_IOT_MQTT_HOST) {
+        rosie_strlcpy(buf, s->iot_cfg.mqtt_host[0] ? s->iot_cfg.mqtt_host : "Unset", cap);
+        return;
+    }
+    if (opt->id == WOID_IOT_MQTT_PASS) {
+        rosie_strlcpy(buf, s->iot_cfg.mqtt_pass[0] ? "Saved" : "Unset", cap);
+        return;
+    }
+    if (opt->id == WOID_IOT_HA_URL) {
+        rosie_strlcpy(buf, s->iot_cfg.ha_url[0] ? s->iot_cfg.ha_url : "Unset", cap);
+        return;
+    }
+    if (opt->id == WOID_IOT_HA_TOKEN) {
+        rosie_strlcpy(buf, s->iot_cfg.ha_token[0] ? "Saved" : "Unset", cap);
+        return;
+    }
+    if (opt->id == WOID_IOT_DISCOVER) {
+        rosie_strlcpy(buf, "Sync", cap);
         return;
     }
     if (opt->id == WOID_IOT_DEVICES) {
@@ -1241,6 +1270,27 @@ static DWORD WINAPI win_io_worker(LPVOID arg) {
 
             if (jobs & WIO_SAVE_IOT) {
                 (void)rosie_iot_config_save(NULL, &iot_save);
+                need_status = true;
+            }
+            if (jobs & WIO_DISCOVER_IOT) {
+                RosieIotConfig dcfg;
+                rosie_iot_config_init(&dcfg);
+                (void)rosie_iot_config_load(NULL, &dcfg);
+                char msg[192] = "";
+                int found = rosie_iot_discover_live(&dcfg, msg, sizeof(msg));
+                if (found >= 0) {
+                    (void)rosie_iot_config_save(NULL, &dcfg);
+                    if (!msg[0]) snprintf(msg, sizeof(msg), "Synced %zu devices", dcfg.device_count);
+                } else if (!msg[0]) {
+                    rosie_strlcpy(msg, "No Smart Home broker/API reachable", sizeof(msg));
+                }
+                rosie_mutex_lock(&s->probe_mu);
+                rosie_iot_config_clear(&s->io_iot_out);
+                s->io_iot_out = dcfg;
+                s->io_iot_dirty = true;
+                rosie_strlcpy(s->io_toast_out, msg, sizeof(s->io_toast_out));
+                s->io_toast_dirty = true;
+                rosie_mutex_unlock(&s->probe_mu);
                 need_status = true;
             }
             rosie_iot_config_clear(&iot_save);
@@ -1589,81 +1639,123 @@ static void win_exec_prof_remove(WinSettings *s) {
     }
 }
 
-static void win_exec_iot_host(WinSettings *s) {
+static void win_exec_prof_rename(WinSettings *s) {
+    if (!s) return;
+    const RosieSpeakerProfile *pr = active_profile(s);
+    if (!pr) {
+        win_set_toast(s, "No profiles yet — enroll your voice first");
+        return;
+    }
+    char *clip = win_read_clipboard_utf8();
+    if (!clip) {
+        win_set_toast(s, "Copy your desired name to clipboard, then press Rename");
+        return;
+    }
+    char *trim = rosie_str_trim_inplace(clip);
+    if (!trim || !*trim) {
+        free(clip);
+        win_set_toast(s, "Copy your desired name to clipboard, then press Rename");
+        return;
+    }
+    char old_nm[64];
+    rosie_strlcpy(old_nm, pr->name, sizeof(old_nm));
+    if (rosie_spk_vault_rename(&s->spk_vault, old_nm, trim)) {
+        win_io_queue_save_vault(s);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Renamed profile -> %.64s", trim);
+        win_set_toast(s, msg);
+    } else {
+        win_set_toast(s, "Rename failed (duplicate or reserved name)");
+    }
+    free(clip);
+}
+
+static void win_exec_iot_mqtt_host(WinSettings *s) {
     if (!s) return;
     if (s->iot_host_idx == 1) {
         s->iot_cfg.mqtt_host[0] = '\0';
-        s->iot_cfg.ha_url[0]    = '\0';
         win_io_queue_save_iot(s);
-        win_set_toast(s, "Cleared Smart Home Host / URL");
+        win_set_toast(s, "Cleared MQTT Host");
         return;
     }
     char *clip = win_read_clipboard_utf8();
-    if (!clip) {
-        win_set_toast(s, "Clipboard is empty — copy MQTT host or HA URL first");
-        return;
-    }
+    if (!clip) { win_set_toast(s, "Clipboard empty — copy MQTT broker IP/host first"); return; }
     char *trim = rosie_str_trim_inplace(clip);
-    if (!trim || !*trim) {
-        free(clip);
-        win_set_toast(s, "Clipboard is empty — copy MQTT host or HA URL first");
-        return;
-    }
-    bool is_url = rosie_str_starts_with_ci(trim, "http://") ||
-                  rosie_str_starts_with_ci(trim, "https://") ||
-                  rosie_str_starts_with_ci(trim, "ws://") ||
-                  rosie_str_starts_with_ci(trim, "wss://");
-    if (is_url || s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA) {
-        rosie_strlcpy(s->iot_cfg.ha_url, trim, sizeof(s->iot_cfg.ha_url));
-        if (s->iot_cfg.backend == ROSIE_IOT_BACKEND_OFF) {
-            s->iot_cfg.backend = ROSIE_IOT_BACKEND_HA;
-            s->iot_cfg.enabled = true;
-        }
-    } else {
-        rosie_strlcpy(s->iot_cfg.mqtt_host, trim, sizeof(s->iot_cfg.mqtt_host));
-        if (s->iot_cfg.backend == ROSIE_IOT_BACKEND_OFF) {
-            s->iot_cfg.backend = ROSIE_IOT_BACKEND_MQTT;
-            s->iot_cfg.enabled = true;
-        }
-    }
+    if (!trim || !*trim) { free(clip); win_set_toast(s, "Clipboard empty"); return; }
+    rosie_strlcpy(s->iot_cfg.mqtt_host, trim, sizeof(s->iot_cfg.mqtt_host));
+    s->iot_cfg.mqtt_enabled = true;
+    rosie_iot_config_sync_flags(&s->iot_cfg);
     free(clip);
     win_io_queue_save_iot(s);
-    win_set_toast(s, "Saved Smart Home Host / URL");
+    win_set_toast(s, "Saved MQTT Host (0600)");
 }
 
-static void win_exec_iot_token(WinSettings *s) {
+static void win_exec_iot_mqtt_pass(WinSettings *s) {
     if (!s) return;
     if (s->iot_tok_idx == 1) {
-        rosie_secure_zero(s->iot_cfg.ha_token, sizeof(s->iot_cfg.ha_token));
         rosie_secure_zero(s->iot_cfg.mqtt_pass, sizeof(s->iot_cfg.mqtt_pass));
         win_io_queue_save_iot(s);
-        win_set_toast(s, "Cleared Smart Home Auth Token");
+        win_set_toast(s, "Cleared MQTT Password");
         return;
     }
     char *clip = win_read_clipboard_utf8();
-    if (!clip) {
-        win_set_toast(s, "Clipboard is empty — copy HA token or MQTT password first");
-        return;
-    }
+    if (!clip) { win_set_toast(s, "Clipboard empty — copy MQTT password first"); return; }
     size_t clen = strlen(clip);
     char *trim = rosie_str_trim_inplace(clip);
-    if (!trim || !*trim) {
-        rosie_secure_zero(clip, clen);
-        free(clip);
-        win_set_toast(s, "Clipboard is empty — copy HA token or MQTT password first");
-        return;
-    }
-    if (s->iot_cfg.backend == ROSIE_IOT_BACKEND_MQTT) {
+    if (trim && *trim) {
         rosie_secure_zero(s->iot_cfg.mqtt_pass, sizeof(s->iot_cfg.mqtt_pass));
         rosie_strlcpy(s->iot_cfg.mqtt_pass, trim, sizeof(s->iot_cfg.mqtt_pass));
-    } else {
-        rosie_secure_zero(s->iot_cfg.ha_token, sizeof(s->iot_cfg.ha_token));
-        rosie_strlcpy(s->iot_cfg.ha_token, trim, sizeof(s->iot_cfg.ha_token));
+        win_io_queue_save_iot(s);
+        win_set_toast(s, "Saved MQTT Password (0600)");
     }
     rosie_secure_zero(clip, clen);
     free(clip);
+}
+
+static void win_exec_iot_ha_url(WinSettings *s) {
+    if (!s) return;
+    if (s->iot_host_idx == 1) {
+        s->iot_cfg.ha_url[0] = '\0';
+        win_io_queue_save_iot(s);
+        win_set_toast(s, "Cleared Home Assistant URL");
+        return;
+    }
+    char *clip = win_read_clipboard_utf8();
+    if (!clip) { win_set_toast(s, "Clipboard empty — copy Home Assistant URL first"); return; }
+    char *trim = rosie_str_trim_inplace(clip);
+    if (!trim || !*trim) { free(clip); win_set_toast(s, "Clipboard empty"); return; }
+    if (!rosie_str_starts_with_ci(trim, "http://") && !rosie_str_starts_with_ci(trim, "https://")) {
+        snprintf(s->iot_cfg.ha_url, sizeof(s->iot_cfg.ha_url), "http://%s", trim);
+    } else {
+        rosie_strlcpy(s->iot_cfg.ha_url, trim, sizeof(s->iot_cfg.ha_url));
+    }
+    s->iot_cfg.ha_enabled = true;
+    rosie_iot_config_sync_flags(&s->iot_cfg);
+    free(clip);
     win_io_queue_save_iot(s);
-    win_set_toast(s, "Saved Smart Home Token (0600)");
+    win_set_toast(s, "Saved Home Assistant URL (0600)");
+}
+
+static void win_exec_iot_ha_token(WinSettings *s) {
+    if (!s) return;
+    if (s->iot_tok_idx == 1) {
+        rosie_secure_zero(s->iot_cfg.ha_token, sizeof(s->iot_cfg.ha_token));
+        win_io_queue_save_iot(s);
+        win_set_toast(s, "Cleared Home Assistant Token");
+        return;
+    }
+    char *clip = win_read_clipboard_utf8();
+    if (!clip) { win_set_toast(s, "Clipboard empty — copy Home Assistant token first"); return; }
+    size_t clen = strlen(clip);
+    char *trim = rosie_str_trim_inplace(clip);
+    if (trim && *trim) {
+        rosie_secure_zero(s->iot_cfg.ha_token, sizeof(s->iot_cfg.ha_token));
+        rosie_strlcpy(s->iot_cfg.ha_token, trim, sizeof(s->iot_cfg.ha_token));
+        win_io_queue_save_iot(s);
+        win_set_toast(s, "Saved Home Assistant Token (0600)");
+    }
+    rosie_secure_zero(clip, clen);
+    free(clip);
 }
 
 static bool win_exec_single_action_opt(WinSettings *s, WinOptId id) {
@@ -1671,9 +1763,14 @@ static bool win_exec_single_action_opt(WinSettings *s, WinOptId id) {
         case WOID_PRIV_VAULT_PRIV:   win_io_post(s, WIO_OPEN_VAULT_PRIV);   return true;
         case WOID_PRIV_VAULT_SHARED: win_io_post(s, WIO_OPEN_VAULT_SHARED); return true;
         case WOID_PRIV_AUDIT_VERIFY: win_io_post(s, WIO_VERIFY_AUDIT);      return true;
+        case WOID_PROF_RENAME:       win_exec_prof_rename(s);               return true;
         case WOID_PROF_ENROLL:       win_start_enroll(s);                   return true;
         case WOID_PROF_REMOVE:       win_exec_prof_remove(s);               return true;
         case WOID_BRIDGE_TOKEN:      win_io_post(s, WIO_COPY_BRIDGE_TOK);   return true;
+        case WOID_IOT_DISCOVER:
+            win_set_toast(s, "Discovering Smart Home devices\xE2\x80\xA6");
+            win_io_post(s, WIO_DISCOVER_IOT);
+            return true;
         case WOID_IOT_OPEN_CFG:      win_io_post(s, WIO_OPEN_IOT_CFG);      return true;
         default:                     return false;
     }
@@ -2379,9 +2476,11 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
         case WOID_PRIV_VAULT_PRIV:
         case WOID_PRIV_VAULT_SHARED:
         case WOID_PRIV_AUDIT_VERIFY:
+        case WOID_PROF_RENAME:
         case WOID_PROF_ENROLL:
         case WOID_PROF_REMOVE:
         case WOID_BRIDGE_TOKEN:
+        case WOID_IOT_DISCOVER:
         case WOID_IOT_OPEN_CFG:
             break;
         case WOID_PROF_SELECT:
@@ -2470,22 +2569,27 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             if (p) rosie_config_write_key(p, "remote", "auto_fallback",
                                           s->cfg->remote_auto_fallback ? "true" : "false");
             break;
-        case WOID_IOT_BACKEND: {
-            int bidx = iclamp((int)lrint(raw_val), 0, 2);
-            s->iot_cfg.backend = (RosieIotBackend)bidx;
-            s->iot_cfg.enabled = (bidx != (int)ROSIE_IOT_BACKEND_OFF);
+        case WOID_IOT_MQTT_ON:
+            s->iot_cfg.mqtt_enabled = (raw_val > 0.5);
+            rosie_iot_config_sync_flags(&s->iot_cfg);
             win_io_queue_save_iot(s);
             break;
-        }
-        case WOID_IOT_HOST:
+        case WOID_IOT_MQTT_HOST:
+        case WOID_IOT_HA_URL:
             s->iot_host_idx = iclamp((int)lrint(raw_val), 0, 1);
             break;
-        case WOID_IOT_PORT:
+        case WOID_IOT_MQTT_PORT:
             s->iot_cfg.mqtt_port = kIotPortVals[iclamp((int)lrint(raw_val), 0, 3)];
             win_io_queue_save_iot(s);
             break;
-        case WOID_IOT_TOKEN:
+        case WOID_IOT_MQTT_PASS:
+        case WOID_IOT_HA_TOKEN:
             s->iot_tok_idx = iclamp((int)lrint(raw_val), 0, 1);
+            break;
+        case WOID_IOT_HA_ON:
+            s->iot_cfg.ha_enabled = (raw_val > 0.5);
+            rosie_iot_config_sync_flags(&s->iot_cfg);
+            win_io_queue_save_iot(s);
             break;
         case WOID_IOT_DEVICES:
             if (s->iot_cfg.device_count > 0u) {
@@ -2880,14 +2984,17 @@ static void settings_render_frame(WinSettings *s) {
                                 0.86f, 0.90f, 0.95f, hub_a * (0.58f + 0.26f * hfoc), true);
         }
 
+        /* M76: Hub Home stays crisp — zero profile/role clutter; show only toasts or abnormal alerts. */
         const char *whisper = toast_live ? s->toast_msg
-            : (s->hub_status.whisper[0] ? s->hub_status.whisper : "You \xC2\xB7 Owner");
-        rosie_gpu_draw_text(s->gpu, whisper, opt_cx, hwheel_y + dir * 64.0f,
-                            0, 12.5f, toast_live ? 600 : 500, 1.0f, 0.0f,
-                            toast_live ? (float)ac.r : 0.78f,
-                            toast_live ? (float)ac.g : 0.84f,
-                            toast_live ? (float)ac.b : 0.90f,
-                            hub_a * (toast_live ? 0.94f : 0.64f), true);
+            : (s->hub_status.whisper[0] ? s->hub_status.whisper : NULL);
+        if (whisper && whisper[0]) {
+            rosie_gpu_draw_text(s->gpu, whisper, opt_cx, hwheel_y + dir * 64.0f,
+                                0, 12.5f, toast_live ? 600 : 500, 1.0f, 0.0f,
+                                toast_live ? (float)ac.r : 0.78f,
+                                toast_live ? (float)ac.g : 0.84f,
+                                toast_live ? (float)ac.b : 0.90f,
+                                hub_a * (toast_live ? 0.94f : 0.64f), true);
+        }
     }
 
     /* 2C. Live 5s Voice Enrollment floating waveform above pill */
@@ -3124,8 +3231,9 @@ static void settings_render_frame(WinSettings *s) {
                                 s->hub_status.audit_ok ? (float)ac.r : 0.96f,
                                 s->hub_status.audit_ok ? (float)ac.g : 0.34f,
                                 s->hub_status.audit_ok ? (float)ac.b : 0.42f, ea, true);
-        } else if (opt->id == WOID_PROF_SELECT || opt->id == WOID_PROF_ROLE ||
-                   opt->id == WOID_PROF_LANG || opt->id == WOID_PROF_VOICE || opt->id == WOID_PROF_REMOVE) {
+        } else if (opt->id == WOID_PROF_SELECT || opt->id == WOID_PROF_RENAME ||
+                   opt->id == WOID_PROF_ROLE || opt->id == WOID_PROF_LANG ||
+                   opt->id == WOID_PROF_VOICE || opt->id == WOID_PROF_REMOVE) {
             char sp[256];
             const RosieSpeakerProfile *pr = active_profile(s);
             if (toast_live) {
@@ -3142,20 +3250,25 @@ static void settings_render_frame(WinSettings *s) {
             }
             rosie_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 15.5f, 600, 1.0f, 0.0f,
                                 (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
-        } else if (opt->id == WOID_IOT_BACKEND || opt->id == WOID_IOT_HOST ||
-                   opt->id == WOID_IOT_PORT || opt->id == WOID_IOT_TOKEN || opt->id == WOID_IOT_DEVICES) {
+        } else if (opt->id == WOID_IOT_MQTT_ON || opt->id == WOID_IOT_MQTT_HOST ||
+                   opt->id == WOID_IOT_MQTT_PORT || opt->id == WOID_IOT_MQTT_PASS ||
+                   opt->id == WOID_IOT_HA_ON || opt->id == WOID_IOT_HA_URL ||
+                   opt->id == WOID_IOT_HA_TOKEN || opt->id == WOID_IOT_DEVICES) {
             char sp[256];
             if (toast_live) {
                 rosie_strlcpy(sp, s->toast_msg, sizeof(sp));
-            } else if (opt->id == WOID_IOT_HOST) {
-                const char *h = (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA) ? s->iot_cfg.ha_url : s->iot_cfg.mqtt_host;
-                snprintf(sp, sizeof(sp), "%s: %.96s  \xC2\xB7  Enter to Paste (Ctrl+V) or Clear",
-                         (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA) ? "HA URL" : "MQTT Host",
-                         (h && *h) ? h : "(not set)");
-            } else if (opt->id == WOID_IOT_TOKEN) {
-                const char *tok = (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA) ? s->iot_cfg.ha_token : s->iot_cfg.mqtt_pass;
-                snprintf(sp, sizeof(sp), "Auth Token: %s  \xC2\xB7  Enter to Paste (Ctrl+V) or Clear",
-                         (tok && *tok) ? "Configured (0600 masked)" : "Not set");
+            } else if (opt->id == WOID_IOT_MQTT_HOST) {
+                snprintf(sp, sizeof(sp), "MQTT Host: %.96s  \xC2\xB7  Enter to Paste (Ctrl+V) or Clear",
+                         s->iot_cfg.mqtt_host[0] ? s->iot_cfg.mqtt_host : "(not set)");
+            } else if (opt->id == WOID_IOT_MQTT_PASS) {
+                snprintf(sp, sizeof(sp), "MQTT Password: %s  \xC2\xB7  Enter to Paste (Ctrl+V) or Clear",
+                         s->iot_cfg.mqtt_pass[0] ? "Configured (0600 masked)" : "Not set");
+            } else if (opt->id == WOID_IOT_HA_URL) {
+                snprintf(sp, sizeof(sp), "Home Assistant URL: %.96s  \xC2\xB7  Enter to Paste (Ctrl+V) or Clear",
+                         s->iot_cfg.ha_url[0] ? s->iot_cfg.ha_url : "(not set)");
+            } else if (opt->id == WOID_IOT_HA_TOKEN) {
+                snprintf(sp, sizeof(sp), "Home Assistant Token: %s  \xC2\xB7  Enter to Paste (Ctrl+V) or Clear",
+                         s->iot_cfg.ha_token[0] ? "Configured (0600 masked)" : "Not set");
             } else if (opt->id == WOID_IOT_DEVICES) {
                 if (s->iot_cfg.device_count > 0u) {
                     int di = iclamp(s->iot_dev_idx, 0, (int)s->iot_cfg.device_count - 1);
@@ -3166,12 +3279,12 @@ static void settings_render_frame(WinSettings *s) {
                              dv->room[0] ? dv->room : "default",
                              dv->ha_entity_id[0] ? dv->ha_entity_id : (dv->mqtt_cmd_topic[0] ? dv->mqtt_cmd_topic : dv->id));
                 } else {
-                    rosie_strlcpy(sp, "0 devices registered  \xC2\xB7  Open iot.json to add lights/switches", sizeof(sp));
+                    rosie_strlcpy(sp, "0 devices synced  \xC2\xB7  Use Discover to auto-sync HA & MQTT", sizeof(sp));
                 }
             } else {
-                snprintf(sp, sizeof(sp), "Smart Home: %s  \xC2\xB7  Port %d  \xC2\xB7  %zu device(s)",
-                         kIotBackendLabels[iclamp((int)s->iot_cfg.backend, 0, 2)],
-                         s->iot_cfg.mqtt_port > 0 ? s->iot_cfg.mqtt_port : 1883,
+                snprintf(sp, sizeof(sp), "MQTT: %s  \xC2\xB7  Home Asst: %s  \xC2\xB7  %zu device(s)",
+                         s->iot_cfg.mqtt_enabled ? "On" : "Off",
+                         s->iot_cfg.ha_enabled ? "On" : "Off",
                          s->iot_cfg.device_count);
             }
             rosie_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 15.5f, 600, 1.0f, 0.0f,
@@ -3913,14 +4026,24 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     win_paste_and_pair(s);
                     return 0;
                 }
-                if (wp == 'V' && cid == WOID_IOT_HOST) {
+                if (wp == 'V' && cid == WOID_IOT_MQTT_HOST) {
                     s->iot_host_idx = 0;
-                    win_exec_iot_host(s);
+                    win_exec_iot_mqtt_host(s);
                     return 0;
                 }
-                if (wp == 'V' && cid == WOID_IOT_TOKEN) {
+                if (wp == 'V' && cid == WOID_IOT_MQTT_PASS) {
                     s->iot_tok_idx = 0;
-                    win_exec_iot_token(s);
+                    win_exec_iot_mqtt_pass(s);
+                    return 0;
+                }
+                if (wp == 'V' && cid == WOID_IOT_HA_URL) {
+                    s->iot_host_idx = 0;
+                    win_exec_iot_ha_url(s);
+                    return 0;
+                }
+                if (wp == 'V' && cid == WOID_IOT_HA_TOKEN) {
+                    s->iot_tok_idx = 0;
+                    win_exec_iot_ha_token(s);
                     return 0;
                 }
             }
@@ -4013,10 +4136,14 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         win_exec_pair_remote(s);
                     } else if (cid == WOID_PQ_PIN) {
                         win_exec_pq_pin(s);
-                    } else if (cid == WOID_IOT_HOST) {
-                        win_exec_iot_host(s);
-                    } else if (cid == WOID_IOT_TOKEN) {
-                        win_exec_iot_token(s);
+                    } else if (cid == WOID_IOT_MQTT_HOST) {
+                        win_exec_iot_mqtt_host(s);
+                    } else if (cid == WOID_IOT_MQTT_PASS) {
+                        win_exec_iot_mqtt_pass(s);
+                    } else if (cid == WOID_IOT_HA_URL) {
+                        win_exec_iot_ha_url(s);
+                    } else if (cid == WOID_IOT_HA_TOKEN) {
+                        win_exec_iot_ha_token(s);
                     } else if (win_exec_single_action_opt(s, cid)) {
                         /* Executed single-action option directly. */
                     } else if (wp == VK_RETURN && cid == WOID_THEME && (int)lrint(opt_get_value(s, WOID_THEME)) == 6) {

@@ -25,8 +25,11 @@
 #include "core/rosie_pqc.h"
 #include "core/rosie_prompt.h"
 #include "core/rosie_remote.h"
+#include "core/rosie_runtime.h"
 #include "core/rosie_server.h"
+#include "core/rosie_speaker.h"
 #include "core/rosie_tls.h"
+#include "core/rosie_tts.h"
 #ifdef ROSIE_HAS_LLAMA
   #include "core/rosie_gemma_ctx.h"
 #endif
@@ -62,6 +65,8 @@
 #define WM_ROSIE_AUTO_STOP     (WM_APP + 206)
 #define WM_ROSIE_BG_CHUNK      (WM_APP + 207)
 #define WM_ROSIE_HUB_ACTION    (WM_APP + 208)
+#define WM_ROSIE_CHAT_CONTINUE (WM_APP + 209)
+#define WM_ROSIE_HUD_STAGE     (WM_APP + 210)
 #define WIN_CHUNK_POLL_SAMPLES (ROSIE_WIN_SAMPLE_RATE / 5) /* 200 ms */
 
 typedef struct {
@@ -84,6 +89,11 @@ typedef struct {
     RosieWinHud     *hud;
     RosieWinWake    *wake;
     RosieWinAgent   *win_agent;
+    RosieRuntime     runtime;
+    RosieSpeakerEncoder *spk_enc;
+    RosieTts        *tts;
+    bool             chat_mode_active;
+    bool             chat_look_screen;
     char             wake_mic_bound[128];
     RosieConfig      cfg;
     char            *cfg_path;
@@ -844,12 +854,78 @@ typedef struct {
     size_t pcm_len;
     size_t tail_start;
     bool   voice_edit;
+    bool   chat_mode;
+    bool   chat_look;
     bool   paused_seg;
     bool   auto_submit;
     bool   hushed;
     char  *selection;
     char   lang[16];
 } WinJob;
+
+static bool win_rt_llm_chat(void *ctx,
+                            const char *sys_prompt,
+                            const char *user_prompt,
+                            char *out,
+                            size_t out_cap) {
+    WinApp *a = (WinApp *)ctx;
+    if (!a || !out || out_cap == 0u) return false;
+    out[0] = '\0';
+#ifdef ROSIE_HAS_LLAMA
+    char *gen = rosie_gemma_generate_text(&a->cfg, sys_prompt, user_prompt, 0.25f, 384, NULL, NULL);
+    if (gen && *gen) {
+        a->model_loaded = true;
+        rosie_strlcpy(out, gen, out_cap);
+        free(gen);
+        return true;
+    }
+    free(gen);
+#else
+    (void)sys_prompt;
+    (void)user_prompt;
+#endif
+    return false;
+}
+
+static bool win_rt_is_sensitive_window(void *ctx, char *reason_out, size_t reason_cap) {
+    (void)ctx;
+    return rosie_win_is_sensitive_foreground(reason_out, reason_cap);
+}
+
+static void win_rt_desktop_ctx(void *ctx, const char *utterance, char *out, size_t out_cap) {
+    (void)ctx;
+    (void)utterance;
+    if (!out || out_cap == 0u) return;
+    const char *prof = rosie_win_active_app_profile();
+    snprintf(out, out_cap, "active_app_profile: %s\n", prof ? prof : "prose");
+}
+
+static void on_win_chat_tts_done(bool completed, void *userdata) {
+    (void)userdata;
+    if (!g_app.msg_hwnd) return;
+    if (completed && g_app.chat_mode_active && g_app.cfg.tts_auto_listen &&
+        !atomic_load(&g_app.cancel_req)) {
+        PostMessageW(g_app.msg_hwnd, WM_ROSIE_CHAT_CONTINUE, 0, 0);
+    } else {
+        PostMessageW(g_app.msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
+    }
+}
+
+static void win_post_hud_stage(const char *stage) {
+    if (!g_app.msg_hwnd || !stage) return;
+    char *dup = rosie_strdup(stage);
+    if (dup && !PostMessageW(g_app.msg_hwnd, WM_ROSIE_HUD_STAGE, 0, (LPARAM)dup)) {
+        free(dup);
+    }
+}
+
+static void win_post_hud_caption(const char *txt) {
+    if (!g_app.msg_hwnd || !txt) return;
+    char *dup = rosie_strdup(txt);
+    if (dup && !PostMessageW(g_app.msg_hwnd, WM_ROSIE_HUD_CAPTION, 0, (LPARAM)dup)) {
+        free(dup);
+    }
+}
 
 static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     WinJob *job = (WinJob *)arg;
@@ -915,8 +991,6 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     }
 #endif
 
-    free(job->pcm);
-
     char *combined = NULL;
     if (has_bg_prefix && tail_result && *tail_result) {
         combined = rosie_join_transcript_chunks(bg_prefix, tail_result);
@@ -929,12 +1003,62 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     free(tail_result);
 
     if (atomic_load(&a->cancel_req)) {
+        free(job->pcm);
         free(combined);
         free(job->selection);
         free(job);
         PostMessageW(a->msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
         return 0;
     }
+
+    /* M77: Full Windows Voice Chat / Assistant Turn via Portable `RosieRuntime`
+     * (Biometric Speaker ID + Drop-Vault RAG + Encrypted Memory + Dual MQTT/HA IoT + Local TTS)! */
+    if (job->chat_mode) {
+        bool speaking_async = false;
+        if (combined && *combined) {
+            win_post_hud_stage("Thinking");
+            RosieChatReply rep;
+            RosieTurnOutcome tout;
+            memset(&rep, 0, sizeof(rep));
+            memset(&tout, 0, sizeof(tout));
+            bool ok = false;
+            if (a->cfg.remote_enabled && a->remote &&
+                (rosie_remote_get_caps(a->remote) & VWP_CAP_CHAT)) {
+                ok = rosie_remote_chat_turn(a->remote, job->lang, combined, &rep, 30000);
+            }
+            if (!ok) {
+                ok = rosie_runtime_chat_turn(&a->runtime, job->pcm, job->pcm_len,
+                                             combined, job->lang, a->spk_enc, &rep, &tout);
+            }
+            if (ok && rep.say[0] && !atomic_load(&a->cancel_req)) {
+                win_post_hud_stage(rep.end_chat ? "Bye" : "Rosie");
+                win_post_hud_caption(rep.say);
+                if (rep.end_chat) {
+                    a->chat_mode_active = false;
+                }
+                bool silent = (!a->cfg.tts_enabled || tout.tts_text_only || tout.prefer_silent_display);
+                if (!silent && a->tts) {
+                    RosieConfig tcfg = a->cfg;
+                    if (tout.tts_voice[0]) tcfg.tts_voice = tout.tts_voice;
+                    if (tout.tts_gain > 0.0f && tout.tts_gain < 1.0f) {
+                        tcfg.tts_volume *= tout.tts_gain;
+                    }
+                    speaking_async = rosie_tts_speak_async(a->tts, &tcfg, rep.say, job->lang,
+                                                           on_win_chat_tts_done, NULL);
+                }
+            }
+        }
+        free(job->pcm);
+        free(combined);
+        free(job->selection);
+        free(job);
+        if (!speaking_async) {
+            PostMessageW(a->msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
+        }
+        return 0;
+    }
+
+    free(job->pcm);
 
     /* Execute the EXACT SAME pure-C17 unified pipeline as Linux! */
     RosiePipelineInput pin = {
@@ -1165,6 +1289,9 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
     rosie_mutex_unlock(&g_app.pcm_lock);
 
     job->voice_edit  = g_app.voice_edit_active;
+    job->chat_mode   = g_app.chat_mode_active;
+    job->chat_look   = g_app.chat_look_screen;
+    g_app.chat_look_screen = false;
     job->paused_seg  = paused_seg;
     job->auto_submit = auto_submit;
     job->hushed      = g_app.recording_hushed;
@@ -1172,7 +1299,7 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
     g_app.edit_selection = NULL;
     rosie_strlcpy(job->lang, g_app.active_lang, sizeof(job->lang));
 
-    rosie_win_hud_set_stage(g_app.hud, job->voice_edit ? "Editing" : "Polishing");
+    rosie_win_hud_set_stage(g_app.hud, job->chat_mode ? "Thinking" : (job->voice_edit ? "Editing" : "Polishing"));
     rosie_win_hud_set_mode(g_app.hud, ROSIE_GLOW_TRANSCRIBING, job->voice_edit);
     update_tray_tooltip();
 
@@ -1189,6 +1316,9 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
 static void cancel_recording(void) {
     atomic_store(&g_app.cancel_req, true);
     atomic_store(&g_app.preview_active, false);
+    if (g_app.tts) rosie_tts_stop(g_app.tts);
+    g_app.chat_mode_active = false;
+    g_app.chat_look_screen = false;
     rosie_win_hotkeys_set_recording(false);
     if (g_app.remote_recording && g_app.remote) {
         g_app.remote_recording = false;
@@ -1289,6 +1419,18 @@ static void on_win_settings_changed(const RosieConfig *cfg, void *userdata) {
     }
     if (g_app.win_agent && cfg) {
         rosie_win_agent_update_config(g_app.win_agent, cfg);
+    }
+    if (cfg) {
+        rosie_runtime_set_privacy(&g_app.runtime,
+                                  cfg->privacy_incognito,
+                                  cfg->privacy_auto_hush,
+                                  cfg->privacy_idle_lock_min,
+                                  cfg->privacy_quiet_start_hour,
+                                  cfg->privacy_quiet_end_hour);
+        rosie_runtime_reload_configs(&g_app.runtime);
+        if (g_app.tts && cfg->tts_engine && cfg->tts_engine[0]) {
+            rosie_tts_set_engine(g_app.tts, cfg->tts_engine);
+        }
     }
     sync_wake_listener();
     sync_network_server();
@@ -1418,7 +1560,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case ROSIE_HUB_ACT_CHAT_START:
                     rosie_win_settings_close_sync();
                     if (g_app.state == WIN_STATE_IDLE) {
-                        start_recording(false, false);
+                        g_app.chat_mode_active = true;
+                        g_app.chat_look_screen = false;
+                        start_recording(false, true);
                         if (g_app.state == WIN_STATE_RECORDING && g_app.hud) {
                             rosie_win_hud_set_stage(g_app.hud, "Voice Chat");
                         }
@@ -1427,7 +1571,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case ROSIE_HUB_ACT_CHAT_SCREEN:
                     rosie_win_settings_close_sync();
                     if (g_app.state == WIN_STATE_IDLE) {
-                        start_recording(false, false);
+                        g_app.chat_mode_active = true;
+                        g_app.chat_look_screen = true;
+                        start_recording(false, true);
                         if (g_app.state == WIN_STATE_RECORDING && g_app.hud) {
                             rosie_win_hud_set_stage(g_app.hud, "Screen Vision");
                         }
@@ -1527,6 +1673,29 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
+
+        case WM_ROSIE_HUD_STAGE: {
+            char *st = (char *)lp;
+            if (st) {
+                if (g_app.hud) rosie_win_hud_set_stage(g_app.hud, st);
+                free(st);
+            }
+            return 0;
+        }
+
+        case WM_ROSIE_CHAT_CONTINUE:
+            g_app.state = WIN_STATE_IDLE;
+            if (g_app.chat_mode_active && !atomic_load(&g_app.cancel_req)) {
+                start_recording(false, true);
+                if (g_app.state == WIN_STATE_RECORDING && g_app.hud) {
+                    rosie_win_hud_set_stage(g_app.hud, "Listening");
+                }
+            } else {
+                rosie_win_hud_set_mode(g_app.hud, ROSIE_GLOW_HIDDEN, false);
+                sync_wake_listener();
+            }
+            update_tray_tooltip();
+            return 0;
 
         case WM_ROSIE_HUD_KINETIC: {
             WinKineticMsg *km = (WinKineticMsg *)lp;
@@ -1798,6 +1967,26 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     g_app.hud       = rosie_win_hud_create(hinst, &g_app.cfg);
     g_app.wake      = rosie_win_wake_create();
     g_app.win_agent = rosie_win_agent_new(hinst, &g_app.cfg);
+    {
+        RosieRuntimeHost rhost;
+        memset(&rhost, 0, sizeof(rhost));
+        rhost.ctx                 = &g_app;
+        rhost.llm_chat            = win_rt_llm_chat;
+        rhost.desktop_ctx         = win_rt_desktop_ctx;
+        rhost.is_sensitive_window = win_rt_is_sensitive_window;
+        (void)rosie_runtime_init(&g_app.runtime, NULL, NULL, &rhost);
+        rosie_runtime_set_privacy(&g_app.runtime,
+                                  g_app.cfg.privacy_incognito,
+                                  g_app.cfg.privacy_auto_hush,
+                                  g_app.cfg.privacy_idle_lock_min,
+                                  g_app.cfg.privacy_quiet_start_hour,
+                                  g_app.cfg.privacy_quiet_end_hour);
+    }
+    g_app.spk_enc = rosie_spk_encoder_new(NULL);
+    g_app.tts     = rosie_tts_new(NULL);
+    if (g_app.tts && g_app.cfg.tts_engine && g_app.cfg.tts_engine[0]) {
+        rosie_tts_set_engine(g_app.tts, g_app.cfg.tts_engine);
+    }
     rosie_win_tray_create(g_app.msg_hwnd);
     rosie_win_hotkeys_install(g_app.msg_hwnd, g_app.cfg.double_tap_ms);
     SetTimer(g_app.msg_hwnd, GUARD_TIMER_ID, GUARD_INTERVAL_MS, NULL);
@@ -1839,6 +2028,9 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     if (rosie_win_picker_is_open())   rosie_win_picker_close();
     cancel_recording();
     if (g_app.win_agent) { rosie_win_agent_free(g_app.win_agent); g_app.win_agent = NULL; }
+    if (g_app.tts) { rosie_tts_free(g_app.tts); g_app.tts = NULL; }
+    if (g_app.spk_enc) { rosie_spk_encoder_free(g_app.spk_enc); g_app.spk_enc = NULL; }
+    rosie_runtime_clear(&g_app.runtime);
     if (g_app.remote) { rosie_remote_destroy(g_app.remote); g_app.remote = NULL; }
     if (g_app.net_server) { rosie_server_stop(g_app.net_server); g_app.net_server = NULL; }
     rosie_win_wake_destroy(g_app.wake);

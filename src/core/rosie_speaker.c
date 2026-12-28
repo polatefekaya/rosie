@@ -969,6 +969,19 @@ const RosieSpeakerProfile *rosie_spk_vault_find(const RosieSpeakerVault *v,
     return NULL;
 }
 
+const RosieSpeakerProfile *rosie_spk_vault_find_owner(const RosieSpeakerVault *v,
+                                                      const char              *backend_opt) {
+    if (!v || v->count == 0u) return NULL;
+    for (size_t i = 0u; i < v->count; i++) {
+        if (v->items[i].role != ROSIE_ROLE_OWNER) continue;
+        if (backend_opt && *backend_opt && !rosie_str_ieq(v->items[i].backend, backend_opt)) continue;
+        return &v->items[i];
+    }
+    const RosieSpeakerProfile *legacy = rosie_spk_vault_find(v, "You", backend_opt);
+    if (legacy) return legacy;
+    return rosie_spk_vault_find(v, "owner", backend_opt);
+}
+
 static bool vault_adapt_impl(RosieSpeakerVault *v,
                              const char        *name,
                              const char        *backend,
@@ -2505,6 +2518,108 @@ static float compute_asnorm_z(const RosieSpeakerVault   *vault,
     return (float)(0.5 * (z_q + z_m));
 }
 
+/* Frame-RMS VAD speech extractor: strips leading/trailing auto-stop silence (e.g. 3.0s tail)
+ * and long inter-word pauses so CAM++ embeddings are never diluted by silence and short <1.2s
+ * utterances report their true voiced duration rather than raw silence-padded buffer length.
+ * Allocates `*voiced_out` (caller frees) when silence trimming occurs; returns false if original
+ * `pcm` is already mostly active speech (use `pcm` directly without allocation). */
+static bool spk_extract_voiced_pcm(const float *pcm,
+                                   size_t       n,
+                                   float      **voiced_out,
+                                   size_t      *voiced_n_out,
+                                   size_t      *active_samples_out) {
+    if (voiced_out)         *voiced_out         = NULL;
+    if (voiced_n_out)       *voiced_n_out       = 0u;
+    if (active_samples_out) *active_samples_out = n;
+    if (!pcm || n < 3200u) return false;
+
+    const size_t hop = 320u; /* 20 ms @ 16 kHz */
+    size_t n_frames = n / hop;
+    if (n_frames < 10u) return false;
+
+    float *rms = (float *)malloc(n_frames * sizeof(float));
+    if (!rms) return false;
+
+    float peak_rms = 0.0f;
+    float min_rms  = 1e9f;
+    for (size_t f = 0u; f < n_frames; f++) {
+        const float *p = pcm + f * hop;
+        double e = 0.0;
+        for (size_t k = 0u; k < hop; k++) {
+            float s = isfinite(p[k]) ? p[k] : 0.0f;
+            if (s > 1.0f) s = 1.0f;
+            else if (s < -1.0f) s = -1.0f;
+            e += (double)s * (double)s;
+        }
+        float r = sqrtf((float)(e / (double)hop));
+        rms[f] = r;
+        if (r > peak_rms) peak_rms = r;
+        if (r < min_rms)  min_rms  = r;
+    }
+
+    if (peak_rms < 0.005f) {
+        free(rms);
+        if (active_samples_out) *active_samples_out = 0u;
+        return false;
+    }
+
+    /* Adaptive speech threshold: above room noise floor and at least 12% of utterance peak RMS. */
+    float thr = min_rms * 2.5f + 0.004f;
+    float rel_thr = peak_rms * 0.12f;
+    if (rel_thr > thr) thr = rel_thr;
+    if (thr < 0.007f)  thr = 0.007f;
+    if (thr > 0.045f)  thr = 0.045f;
+
+    uint8_t *keep = (uint8_t *)calloc(n_frames, 1u);
+    if (!keep) {
+        free(rms);
+        return false;
+    }
+
+    size_t raw_active = 0u;
+    for (size_t f = 0u; f < n_frames; f++) {
+        if (rms[f] >= thr) {
+            raw_active++;
+            /* Keep 100 ms (5 frames) lead-in and hangover so consonants/tails stay intact. */
+            size_t lo = (f > 5u) ? (f - 5u) : 0u;
+            size_t hi = (f + 5u < n_frames) ? (f + 5u) : (n_frames - 1u);
+            for (size_t j = lo; j <= hi; j++) keep[j] = 1u;
+        }
+    }
+    free(rms);
+
+    size_t kept_frames = 0u;
+    for (size_t f = 0u; f < n_frames; f++) {
+        if (keep[f]) kept_frames++;
+    }
+    size_t kept_samples = kept_frames * hop;
+    if (active_samples_out) *active_samples_out = kept_samples;
+
+    /* If >= 80% of clip is already voiced speech, keep original buffer untouched (zero alloc). */
+    if (raw_active == 0u || kept_frames * 5u >= n_frames * 4u) {
+        free(keep);
+        return false;
+    }
+
+    float *buf = (float *)malloc((kept_samples > 0u ? kept_samples : 1u) * sizeof(float));
+    if (!buf) {
+        free(keep);
+        return false;
+    }
+    size_t out_pos = 0u;
+    for (size_t f = 0u; f < n_frames; f++) {
+        if (!keep[f]) continue;
+        memcpy(buf + out_pos, pcm + f * hop, hop * sizeof(float));
+        out_pos += hop;
+    }
+    free(keep);
+
+    if (voiced_out)   *voiced_out   = buf;
+    else              free(buf);
+    if (voiced_n_out) *voiced_n_out = out_pos;
+    return (voiced_out != NULL && *voiced_out != NULL);
+}
+
 RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
                                             const RosieSpeakerVault *vault,
                                             const float             *pcm,
@@ -2518,12 +2633,30 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     res.role       = ROSIE_ROLE_SANDBOX;
     res.duration_s = (float)n / (float)SPK_SR;
 
+    /* Trim leading/trailing silence (e.g. 3.0s auto-stop tail) BEFORE anti-spoof, duration gate,
+     * and CAM++ embedding extraction so dead silence never dilutes embeddings or liveness stats! */
+    float *voiced_buf = NULL;
+    size_t voiced_n = 0u;
+    size_t active_n = n;
+    const float *eval_pcm = pcm;
+    size_t       eval_n   = n;
+    if (pcm && n >= 3200u) {
+        if (spk_extract_voiced_pcm(pcm, n, &voiced_buf, &voiced_n, &active_n)) {
+            eval_pcm       = voiced_buf;
+            eval_n         = voiced_n;
+            res.duration_s = (float)voiced_n / (float)SPK_SR;
+        } else if (active_n < n) {
+            res.duration_s = (float)active_n / (float)SPK_SR;
+        }
+    }
+
     /* Pluggable anti-spoof hook (falls back to built-in pure-C17 liveness heuristic when NULL). */
-    if (pcm && n > 0u) {
+    if (eval_pcm && eval_n > 0u && active_n >= 3200u) {
         RosieSpkAntispoofFn spoof_fn = antispoof_opt ? antispoof_opt : rosie_spk_antispoof_heuristic;
-        float spoof_prob = spoof_fn(pcm, n, antispoof_opt ? antispoof_ud : NULL);
+        float spoof_prob = spoof_fn(eval_pcm, eval_n, antispoof_opt ? antispoof_ud : NULL);
         res.spoof_prob = spoof_prob;
         if (spoof_prob > 0.65f) {
+            free(voiced_buf);
             res.spoof_suspected = true;
             res.tier = ROSIE_SPK_MATCH_NONE;
             if (out) *out = res;
@@ -2531,8 +2664,9 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
         }
     }
 
-    /* Duration gate: < 1.2 s (< 19200 samples @ 16 kHz) NEVER returns HIGH or MEDIUM. */
-    if (!pcm || n < 19200u || !vault || vault->count == 0u) {
+    /* Duration gate: < 1.2 s (< 19200 voiced samples @ 16 kHz) NEVER returns HIGH or MEDIUM. */
+    if (!eval_pcm || eval_n < 19200u || active_n < 19200u || !vault || vault->count == 0u) {
+        free(voiced_buf);
         if (out) *out = res;
         return ROSIE_SPK_MATCH_NONE;
     }
@@ -2541,7 +2675,8 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     uint32_t dim = 0u;
     float q = 0.0f;
     bool ov = false;
-    bool ok = extract_clean_query_emb_ex(enc, pcm, n, emb, &dim, &q, &ov);
+    bool ok = extract_clean_query_emb_ex(enc, eval_pcm, eval_n, emb, &dim, &q, &ov);
+    free(voiced_buf);
     res.quality = q;
     res.overlap = ov;
     if (!ok || dim == 0u) {
@@ -2556,9 +2691,9 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     float high_t = 0.66f, med_t = 0.52f, margin_t = 0.06f;
     backend_thresholds(be, NULL, &high_t, &med_t, &margin_t);
 
-    /* Stricter bar for 1.2–2.2 s clips; full calibrated M62 bar for >= 2.2 s clips. */
-    float eff_high_t   = (n < 35200u) ? (high_t + 0.05f) : high_t;
-    float eff_margin_t = (n < 35200u) ? (margin_t + 0.08f) : margin_t;
+    /* Stricter bar for 1.2–2.2 s voiced clips; full calibrated M62 bar for >= 2.2 s clips. */
+    float eff_high_t   = (eval_n < 35200u) ? (high_t + 0.05f) : high_t;
+    float eff_margin_t = (eval_n < 35200u) ? (margin_t + 0.08f) : margin_t;
 
     float best1 = -2.0f, best2 = -2.0f;
     size_t n_same = 0u;
@@ -2600,7 +2735,7 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     bool asnorm_pass = true;
     if (real_cohort_sz >= ROSIE_SPK_COHORT_MIN_GATE) {
         res.asnorm_gated = true;
-        float z_min = (n < 35200u) ? 2.0f : 1.5f;
+        float z_min = (eval_n < 35200u) ? 2.0f : 1.5f;
         asnorm_pass = (res.asnorm_z >= z_min);
     }
 

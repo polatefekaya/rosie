@@ -33,6 +33,7 @@
 #include "core/rosie_platform_parse.h"
 #include "core/rosie_pqc.h"
 #include "core/rosie_privacy.h"
+#include "core/rosie_runtime.h"
 #include "core/rosie_skills.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_tts.h"
@@ -3505,14 +3506,17 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
             g_mkdir_with_parents(ddir, 0700);
             (void)chmod(ddir, 0700);
             rosie_identity_init(&la->identity, ddir, true);
-            rosie_strlcpy(la->identity.session_owner, "You", sizeof(la->identity.session_owner));
-            la->identity.session_owner_role = ROSIE_ROLE_OWNER;
-            la->identity.last_turn_ms       = rosie_time_monotonic_us() / 1000LL;
             snprintf(la->spk_vault_path, sizeof(la->spk_vault_path), "%s/speakers.json", ddir);
             int64_t spk_mt = rosie_fs_mtime_us(la->spk_vault_path);
             if (spk_mt > 0 && rosie_spk_vault_load(&la->spk_vault, la->spk_vault_path)) {
                 la->spk_vault_mtime_us = spk_mt;
             }
+            const RosieSpeakerProfile *init_own = rosie_spk_vault_find_owner(&la->spk_vault, NULL);
+            rosie_strlcpy(la->identity.session_owner,
+                          (init_own && init_own->name[0]) ? init_own->name : "You",
+                          sizeof(la->identity.session_owner));
+            la->identity.session_owner_role = ROSIE_ROLE_OWNER;
+            la->identity.last_turn_ms       = rosie_time_monotonic_us() / 1000LL;
             rosie_os_actions_init(&la->os_actions, NULL, NULL);
             (void)rosie_chat_store_init(&la->chat_store, ddir, NULL, NULL);
             if (rosie_chat_store_load_or_create_key(ddir, la->enc_key) == 0) {
@@ -4166,6 +4170,8 @@ void rosie_linux_agent_panic_lock(RosieLinuxAgent *la) {
     (void)rosie_linux_agent_stop_workflow(la, NULL);
 }
 
+static void agent_reload_spk_vault_locked(RosieLinuxAgent *la);
+
 void rosie_linux_agent_unlock_clear(RosieLinuxAgent *la) {
     if (!la) return;
     int64_t now_ms = rosie_time_monotonic_us() / 1000LL;
@@ -4173,7 +4179,11 @@ void rosie_linux_agent_unlock_clear(RosieLinuxAgent *la) {
     if (la->bus_ready) {
         la->identity.privacy.locked = false;
         if (!la->identity.session_owner[0]) {
-            rosie_strlcpy(la->identity.session_owner, "You", sizeof(la->identity.session_owner));
+            agent_reload_spk_vault_locked(la);
+            const RosieSpeakerProfile *uown = rosie_spk_vault_find_owner(&la->spk_vault, NULL);
+            rosie_strlcpy(la->identity.session_owner,
+                          (uown && uown->name[0]) ? uown->name : "You",
+                          sizeof(la->identity.session_owner));
             la->identity.session_owner_role = ROSIE_ROLE_OWNER;
         }
         la->identity.last_turn_ms = now_ms;
@@ -4561,7 +4571,11 @@ static void agent_build_chat_self_ctx(RosieLinuxAgent *la,
     if (tout->preferred_lang[0]) rosie_strlcpy(spk_lang, tout->preferred_lang, sizeof(spk_lang));
 
     const RosieSpeakerProfile *cur_prof = rosie_spk_vault_find(&la->spk_vault, spk_name, NULL);
+    if (!cur_prof && tout->effective_role == ROSIE_ROLE_OWNER) {
+        cur_prof = rosie_spk_vault_find_owner(&la->spk_vault, NULL);
+    }
     if (cur_prof) {
+        if (cur_prof->name[0]) rosie_strlcpy(spk_name, cur_prof->name, sizeof(spk_name));
         if (!spk_voice[0] && cur_prof->tts_voice[0]) {
             rosie_strlcpy(spk_voice, cur_prof->tts_voice, sizeof(spk_voice));
         }
@@ -4661,6 +4675,15 @@ static void agent_build_chat_self_ctx(RosieLinuxAgent *la,
         }
     } else {
         rosie_str_append(&sb, "smart_home: restricted\n");
+    }
+
+    /* M76: Inject mtime-cached Drop-Vault inventory (`VAULT_FILES:`) when not incognito! */
+    if (!tout->authz.incognito) {
+        char vinv[420] = "";
+        const uint8_t *ek = la->has_enc_key ? la->enc_key : NULL;
+        if (agent_vault_cache_inventory(&la->vault_cache, &tout->authz, ek, vinv, sizeof(vinv)) > 0u) {
+            rosie_str_append(&sb, vinv);
+        }
     }
 
     rosie_strlcpy(out, sb.data ? sb.data : "", out_cap);
@@ -4971,6 +4994,56 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
                 }
                 rosie_str_clear(&sb);
             }
+        } else if (strncmp(op, "rename:", 7) == 0) {
+            char new_nm[64];
+            rosie_strlcpy(new_nm, op + 7, sizeof(new_nm));
+            rosie_str_trim_inplace(new_nm);
+            if (!is_member) {
+                rosie_strlcpy(reply_out->say,
+                              is_tr ? "Profil adını değiştirmek için yetkili bir profil gerekiyor."
+                                    : "Only an owner or trusted profile can rename a voice profile.",
+                              sizeof(reply_out->say));
+            } else if (!new_nm[0]) {
+                rosie_strlcpy(reply_out->say,
+                              is_tr ? "Yeni profil adını belirtmelisin."
+                                    : "Please specify the new name for your profile.",
+                              sizeof(reply_out->say));
+            } else {
+                bool renamed = false;
+                char old_nm[64] = "";
+                pthread_mutex_lock(&la->identity_mu);
+                agent_reload_spk_vault_locked(la);
+                if (tout->turn_speaker[0]) rosie_strlcpy(old_nm, tout->turn_speaker, sizeof(old_nm));
+                else if (la->identity.session_owner[0]) rosie_strlcpy(old_nm, la->identity.session_owner, sizeof(old_nm));
+                else {
+                    const RosieSpeakerProfile *op_own = rosie_spk_vault_find_owner(&la->spk_vault, NULL);
+                    rosie_strlcpy(old_nm, (op_own && op_own->name[0]) ? op_own->name : "You", sizeof(old_nm));
+                }
+                if (rosie_spk_vault_rename(&la->spk_vault, old_nm, new_nm) &&
+                    la->spk_vault_path[0] &&
+                    rosie_spk_vault_save(&la->spk_vault, la->spk_vault_path)) {
+                    la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
+                    if (rosie_str_ieq(la->identity.session_owner, old_nm)) {
+                        rosie_strlcpy(la->identity.session_owner, new_nm, sizeof(la->identity.session_owner));
+                    }
+                    rosie_strlcpy(tout->turn_speaker, new_nm, sizeof(tout->turn_speaker));
+                    rosie_strlcpy(tout->authz.identity_id, new_nm, sizeof(tout->authz.identity_id));
+                    renamed = true;
+                }
+                pthread_mutex_unlock(&la->identity_mu);
+                (void)rosie_audit_append(la->action_bus.audit_path, &tout->authz,
+                                         "profile.rename", old_nm,
+                                         renamed ? ROSIE_AUTHZ_ALLOW : ROSIE_AUTHZ_DENY, new_nm);
+                if (renamed) {
+                    if (is_tr) snprintf(reply_out->say, sizeof(reply_out->say), "Profil adın %s olarak güncellendi.", new_nm);
+                    else       snprintf(reply_out->say, sizeof(reply_out->say), "Renamed your profile to %s.", new_nm);
+                } else {
+                    rosie_strlcpy(reply_out->say,
+                                  is_tr ? "Profil adı değiştirilemedi."
+                                        : "I couldn't rename that profile.",
+                                  sizeof(reply_out->say));
+                }
+            }
         } else if (strncmp(op, "set_voice:", 10) == 0 || strncmp(op, "set_lang:", 9) == 0) {
             bool is_voice = (strncmp(op, "set_voice:", 10) == 0);
             const char *val_raw = is_voice ? (op + 10) : (op + 9);
@@ -5104,51 +5177,64 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
                               is_tr ? "Bu profilin kişisel kasayı arama yetkisi yok."
                                     : "Your current profile does not have permission to search the vault.",
                               sizeof(reply_out->say));
-            } else if (ok && ares.output[0]) {
-                if (agent_chat_turn_cancelled(la, turn_cancel_gen)) return;
-                static const char *const k_vault_synth_sys =
-                    "You are Rosie, a continuous hands-free voice chat assistant. "
-                    "Answer the user's question naturally in 2 to 4 concise spoken sentences using ONLY the provided vault excerpts. "
-                    "NEVER read raw code, file syntax, markdown, backticks, headers, or symbol lists aloud; summarize what the files contain in plain conversational speech. "
-                    "Reply ONLY in the user's language as plain spoken text (no JSON, no markdown, no bullets).";
-                char *sprompt = (char *)calloc(1u, 3200u);
-                char *sraw    = (char *)calloc(1u, 1536u);
-                bool synthesized = false;
-                if (sprompt && sraw) {
-                    const char *qtext = (user_utterance && *user_utterance) ? user_utterance : query;
-                    snprintf(sprompt, 3200u,
-                             "VAULT_SYNTHESIS_CONTEXT:\n%.2200s\n\nUSER_LANGUAGE: %s\nUSER_QUESTION: %.320s\n",
-                             ares.output,
-                             (cur_lang && *cur_lang) ? cur_lang : "en",
-                             qtext);
-                    if (lx_decide_next(la, k_vault_synth_sys, sprompt, sraw, 1536u) &&
-                        !agent_chat_turn_cancelled(la, turn_cancel_gen) && sraw[0]) {
-                        RosieChatReply tmp_rep;
-                        memset(&tmp_rep, 0, sizeof(tmp_rep));
-                        if (rosie_chat_parse_reply(sraw, &tmp_rep) && tmp_rep.say[0]) {
-                            rosie_strlcpy(reply_out->say, tmp_rep.say, sizeof(reply_out->say));
-                            synthesized = true;
-                        } else {
-                            char clean[sizeof(reply_out->say)] = "";
-                            rosie_chat_sanitize_speech(sraw, clean, sizeof(clean));
-                            if (clean[0]) {
-                                rosie_strlcpy(reply_out->say, clean, sizeof(reply_out->say));
+            } else {
+                /* M76: If BM25 got 0 hits on a generic query ("what's in my vault?"), fall back to
+                 * authorized Drop-Vault inventory + opening previews instead of saying "not found"! */
+                char fallback_ctx[2048] = "";
+                const char *vctx_ptr = (ok && ares.output[0]) ? ares.output : NULL;
+                if (!vctx_ptr && !tout->authz.incognito) {
+                    const uint8_t *ek = la->has_enc_key ? la->enc_key : NULL;
+                    if (rosie_runtime_vault_search_or_overview(&tout->authz, ek, query,
+                                                               fallback_ctx, sizeof(fallback_ctx)) > 0u) {
+                        vctx_ptr = fallback_ctx;
+                    }
+                }
+                if (vctx_ptr && vctx_ptr[0]) {
+                    if (agent_chat_turn_cancelled(la, turn_cancel_gen)) return;
+                    static const char *const k_vault_synth_sys =
+                        "You are Rosie, a continuous hands-free voice chat assistant. "
+                        "Answer the user's question naturally in 2 to 4 concise spoken sentences using ONLY the provided vault excerpts or inventory. "
+                        "NEVER read raw code, file syntax, markdown, backticks, headers, or symbol lists aloud; summarize what the files contain in plain conversational speech. "
+                        "Reply ONLY in the user's language as plain spoken text (no JSON, no markdown, no bullets).";
+                    char *sprompt = (char *)calloc(1u, 3200u);
+                    char *sraw    = (char *)calloc(1u, 1536u);
+                    bool synthesized = false;
+                    if (sprompt && sraw) {
+                        const char *qtext = (user_utterance && *user_utterance) ? user_utterance : query;
+                        snprintf(sprompt, 3200u,
+                                 "VAULT_SYNTHESIS_CONTEXT:\n%.2200s\n\nUSER_LANGUAGE: %s\nUSER_QUESTION: %.320s\n",
+                                 vctx_ptr,
+                                 (cur_lang && *cur_lang) ? cur_lang : "en",
+                                 qtext);
+                        if (lx_decide_next(la, k_vault_synth_sys, sprompt, sraw, 1536u) &&
+                            !agent_chat_turn_cancelled(la, turn_cancel_gen) && sraw[0]) {
+                            RosieChatReply tmp_rep;
+                            memset(&tmp_rep, 0, sizeof(tmp_rep));
+                            if (rosie_chat_parse_reply(sraw, &tmp_rep) && tmp_rep.say[0]) {
+                                rosie_strlcpy(reply_out->say, tmp_rep.say, sizeof(reply_out->say));
                                 synthesized = true;
+                            } else {
+                                char clean[sizeof(reply_out->say)] = "";
+                                rosie_chat_sanitize_speech(sraw, clean, sizeof(clean));
+                                if (clean[0]) {
+                                    rosie_strlcpy(reply_out->say, clean, sizeof(reply_out->say));
+                                    synthesized = true;
+                                }
                             }
                         }
                     }
+                    free(sprompt);
+                    free(sraw);
+                    if (!synthesized && !agent_chat_turn_cancelled(la, turn_cancel_gen)) {
+                        agent_summarize_vault_filenames(vctx_ptr, is_tr,
+                                                        reply_out->say, sizeof(reply_out->say));
+                    }
+                } else {
+                    rosie_strlcpy(reply_out->say,
+                                  is_tr ? "Kasadaki dosyalarında eşleşen bir kayıt bulamadım."
+                                        : "I didn't find any matching notes or files in your vault.",
+                                  sizeof(reply_out->say));
                 }
-                free(sprompt);
-                free(sraw);
-                if (!synthesized && !agent_chat_turn_cancelled(la, turn_cancel_gen)) {
-                    agent_summarize_vault_filenames(ares.output, is_tr,
-                                                    reply_out->say, sizeof(reply_out->say));
-                }
-            } else {
-                rosie_strlcpy(reply_out->say,
-                              is_tr ? "Kasadaki dosyalarında eşleşen bir kayıt bulamadım."
-                                    : "I didn't find any matching notes or files in your vault.",
-                              sizeof(reply_out->say));
             }
         } else if (rosie_str_ieq(op, "open_private") || rosie_str_ieq(op, "open_shared")) {
             bool shared = rosie_str_ieq(op, "open_shared");
@@ -5295,6 +5381,29 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
             } else if (!reply_out->say[0]) {
                 rosie_strlcpy(reply_out->say,
                               is_tr ? "Klasörü açıyorum." : "Opening that folder now.",
+                              sizeof(reply_out->say));
+            }
+        } else if (strncmp(op, "app:", 4) == 0) {
+            const char *app_nm = op + 4;
+            while (*app_nm == ' ') app_nm++;
+            RosieOsActionResult ores;
+            bool ok = rosie_os_launch_app(&la->os_actions, &tout->authz, app_nm, &ores);
+            (void)rosie_audit_append(la->action_bus.audit_path, &tout->authz,
+                                     "os.launch_app", app_nm, ores.authz,
+                                     ok ? ores.resolved_target : ores.error);
+            if (ores.authz != ROSIE_AUTHZ_ALLOW) {
+                rosie_strlcpy(reply_out->say,
+                              is_tr ? "Uygulama başlatmak için sahip profili gerekiyor."
+                                    : "Only the owner profile can launch desktop applications.",
+                              sizeof(reply_out->say));
+            } else if (!ok) {
+                rosie_strlcpy(reply_out->say,
+                              is_tr ? "Bu uygulamayı doğrudan başlatamadım."
+                                    : "I couldn't launch that application directly.",
+                              sizeof(reply_out->say));
+            } else if (!reply_out->say[0]) {
+                rosie_strlcpy(reply_out->say,
+                              is_tr ? "Uygulamayı açıyorum." : "Launching that app now.",
                               sizeof(reply_out->say));
             }
         }
@@ -5693,12 +5802,18 @@ bool rosie_linux_agent_chat_turn_ex(RosieLinuxAgent  *la,
                 }
             }
 
-            /* Milestone 65: Personal Drop-Vault RAG (hard path-jail authz + C-08 AES-256-GCM key + mtime cache) */
+            /* Milestone 65/76: Personal Drop-Vault RAG (hard path-jail authz + AES-256-GCM + mtime cache) */
             if (la->bus_ready && (!fast_rag_is_vault || !fast_rag_ctx[0])) {
-                char vrag[1024] = "";
+                char vrag[1280] = "";
                 const uint8_t *ek = la->has_enc_key ? la->enc_key : NULL;
-                if (agent_vault_cache_drop_rag(&la->vault_cache, &tout.authz, ek,
-                                               user_utterance, vrag, sizeof(vrag)) > 0u) {
+                size_t vlen = agent_vault_cache_drop_rag(&la->vault_cache, &tout.authz, ek,
+                                                         user_utterance, vrag, sizeof(vrag));
+                /* If BM25 got 0 hits on a generic vault/files question, supply authorized overview! */
+                if (vlen == 0u && fast_rag_is_vault) {
+                    vlen = rosie_runtime_vault_search_or_overview(&tout.authz, ek, user_utterance,
+                                                                  vrag, sizeof(vrag));
+                }
+                if (vlen > 0u) {
                     size_t ulen = strlen(user_mem_buf);
                     if (ulen + 2u < sizeof(user_mem_buf)) {
                         snprintf(user_mem_buf + ulen, sizeof(user_mem_buf) - ulen, "%s%s",
@@ -5709,7 +5824,7 @@ bool rosie_linux_agent_chat_turn_ex(RosieLinuxAgent  *la,
         }
         const char *umem_opt = user_mem_buf[0] ? user_mem_buf : NULL;
 
-        char self_ctx_buf[768] = "";
+        char self_ctx_buf[1280] = "";
         agent_build_chat_self_ctx(la, &tout, cur_lang, self_ctx_buf, sizeof(self_ctx_buf));
         const char *self_opt = self_ctx_buf[0] ? self_ctx_buf : NULL;
 
@@ -5825,29 +5940,43 @@ bool rosie_linux_agent_chat_turn_ex(RosieLinuxAgent  *la,
         return false;
     }
 
-    /* Cross-session durable user memory mutations (`remember` / `forget`) — strictly gated on
-     * `!incognito && !auto_hushed && ROSIE_CAP_MEMORY_PRIVATE` (C-06)! */
-    if (!suppress_disk && (reply_out->remember[0] || reply_out->forget[0]) &&
-        (!la->bus_ready || (tout.authz.caps_mask & ROSIE_CAP_MEMORY_PRIVATE))) {
-        pthread_mutex_lock(&la->user_mem_mu);
-        bool mem_dirty = false;
-        if (reply_out->remember[0] && rosie_usermem_remember_note(&la->user_mem, reply_out->remember)) {
-            mem_dirty = true;
-        }
-        if (reply_out->forget[0] && rosie_usermem_forget(&la->user_mem, reply_out->forget) > 0u) {
-            mem_dirty = true;
-        }
-        if (mem_dirty) (void)rosie_usermem_save(&la->user_mem);
-        pthread_mutex_unlock(&la->user_mem_mu);
-
-        if (la->bus_ready) {
-            if (reply_out->remember[0]) {
-                (void)rosie_chat_store_mem_remember(&la->chat_store, &tout.authz,
-                                                    ROSIE_SCOPE_PRIVATE, "note", reply_out->remember);
+    /* Cross-session durable user memory mutations (`remember` / `forget` + M76 deterministic
+     * personal-fact/name capture) — strictly gated on `!incognito && !auto_hushed && ROSIE_CAP_MEMORY_PRIVATE`! */
+    if (!suppress_disk && (!la->bus_ready || (tout.authz.caps_mask & ROSIE_CAP_MEMORY_PRIVATE))) {
+        char fact_k[32] = "", fact_v[64] = "";
+        bool has_fact = rosie_runtime_extract_personal_fact(user_utterance,
+                                                            fact_k, sizeof(fact_k),
+                                                            fact_v, sizeof(fact_v));
+        if (has_fact || reply_out->remember[0] || reply_out->forget[0]) {
+            pthread_mutex_lock(&la->user_mem_mu);
+            bool mem_dirty = false;
+            if (has_fact) {
+                char fnote[112];
+                snprintf(fnote, sizeof(fnote), "%s=%s", fact_k, fact_v);
+                if (rosie_usermem_remember_note(&la->user_mem, fnote)) mem_dirty = true;
             }
-            if (reply_out->forget[0]) {
-                (void)rosie_chat_store_mem_forget(&la->chat_store, &tout.authz,
-                                                  ROSIE_SCOPE_PRIVATE, reply_out->forget);
+            if (reply_out->remember[0] && rosie_usermem_remember_note(&la->user_mem, reply_out->remember)) {
+                mem_dirty = true;
+            }
+            if (reply_out->forget[0] && rosie_usermem_forget(&la->user_mem, reply_out->forget) > 0u) {
+                mem_dirty = true;
+            }
+            if (mem_dirty) (void)rosie_usermem_save(&la->user_mem);
+            pthread_mutex_unlock(&la->user_mem_mu);
+
+            if (la->bus_ready) {
+                if (has_fact) {
+                    (void)rosie_chat_store_mem_remember(&la->chat_store, &tout.authz,
+                                                        ROSIE_SCOPE_PRIVATE, fact_k, fact_v);
+                }
+                if (reply_out->remember[0]) {
+                    (void)rosie_chat_store_mem_remember(&la->chat_store, &tout.authz,
+                                                        ROSIE_SCOPE_PRIVATE, "note", reply_out->remember);
+                }
+                if (reply_out->forget[0]) {
+                    (void)rosie_chat_store_mem_forget(&la->chat_store, &tout.authz,
+                                                      ROSIE_SCOPE_PRIVATE, reply_out->forget);
+                }
             }
         }
     }

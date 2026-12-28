@@ -1143,17 +1143,26 @@ RosieAuthzDecision rosie_authz_check_path(const RosieAuthzCtx *ctx,
         add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),
                           canon_data, "files", ctx->identity_id,
                           ROSIE_CAP_FILES_PRIVATE, false);
-        /* Map owner alias ("You" <-> "owner") cleanly for owner-role contexts. */
+        /* Map owner private vault cleanly for ANY ROSIE_ROLE_OWNER display name
+         * (e.g. "You", "Polat", "owner") so renaming the owner profile never breaks files/owner/. */
         const char *canon_id = rosie_authz_canon_identity(ctx->identity_id, ctx->role);
         if (canon_id[0] && !rosie_str_ieq(canon_id, ctx->identity_id) &&
             identity_id_is_safe(canon_id)) {
             add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),
                               canon_data, "files", canon_id,
                               ROSIE_CAP_FILES_PRIVATE, false);
-        } else if (ctx->role == ROSIE_ROLE_OWNER && rosie_str_ieq(ctx->identity_id, "owner")) {
-            add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),
-                              canon_data, "files", "You",
-                              ROSIE_CAP_FILES_PRIVATE, false);
+        }
+        if (ctx->role == ROSIE_ROLE_OWNER) {
+            if (!rosie_str_ieq(ctx->identity_id, "owner") && !rosie_str_ieq(canon_id, "owner")) {
+                add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),
+                                  canon_data, "files", "owner",
+                                  ROSIE_CAP_FILES_PRIVATE, false);
+            }
+            if (!rosie_str_ieq(ctx->identity_id, "You") && !rosie_str_ieq(canon_id, "You")) {
+                add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),
+                                  canon_data, "files", "You",
+                                  ROSIE_CAP_FILES_PRIVATE, false);
+            }
         }
     }
     add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),

@@ -66,6 +66,29 @@ size_t rosie_vault_rag_search(const RosieAuthzCtx *authz,
                               RosieRagHit *hits_out,
                               size_t max_hits);
 
+typedef struct {
+    char     rel_path[256];
+    char     preview[160]; /* First heading / opening line (sanitized single line) */
+    uint64_t size_bytes;
+    bool     is_shared;
+    bool     is_encrypted;
+} RosieVaultFileInfo;
+
+/* List all readable files in `authz`'s private (`files/owner/` + `files/<identity>/`) and shared
+ * (`files/everyone/`) vaults. Enforces `rosie_authz_check_path(..., ROSIE_OP_READ, ...)` on EVERY
+ * file before inspecting or returning metadata. Returns count written (<= `max_files`). */
+size_t rosie_vault_rag_list_files(const RosieAuthzCtx *authz,
+                                  const uint8_t *enc_key_opt,
+                                  RosieVaultFileInfo *out,
+                                  size_t max_files);
+
+/* Format a compact `VAULT_FILES:` inventory block for Chat/Agent self-awareness into `out`.
+ * Always NUL-terminates `out` when `out && out_cap > 0`. Returns bytes written (excluding NUL). */
+size_t rosie_vault_rag_format_inventory(const RosieVaultFileInfo *files,
+                                        size_t n_files,
+                                        char *out,
+                                        size_t out_cap);
+
 /* Format a Chat/Agent prompt citation block (`[filename.md §2] ...`) into `out` (`<= out_cap`).
  * Always NUL-terminates `out` when `out && out_cap > 0`. Returns bytes written (excluding NUL). */
 size_t rosie_vault_rag_format_prompt(const RosieRagHit *hits,

@@ -2590,6 +2590,17 @@ int vox_cmd_identity(const char *action, const char *arg1, const char *arg2, con
                 printf("Updated '%s' role -> %s\n", arg1, rosie_role_name(role));
             }
         }
+    } else if (g_ascii_strcasecmp(act, "rename") == 0) {
+        if (!arg1 || !*arg1 || !arg2 || !*arg2) {
+            fprintf(stderr, "Usage: rosie identity rename <old_name> <new_name>\n");
+            rc = 1;
+        } else if (!rosie_spk_vault_rename(&sv, arg1, arg2) || !sp_path || !rosie_spk_vault_save(&sv, sp_path)) {
+            fprintf(stderr, "Could not rename '%s' -> '%s' (not found, duplicate, or reserved)\n", arg1, arg2);
+            rc = 1;
+        } else {
+            rosie_audit_append(audit_path, &owner_ctx, "identity.rename", arg1, ROSIE_AUTHZ_ALLOW, arg2);
+            printf("Renamed identity '%s' -> '%s'\n", arg1, arg2);
+        }
     } else if (g_ascii_strcasecmp(act, "prefs") == 0) {
         if (!arg1 || !*arg1 || !arg2 || !*arg2) {
             fprintf(stderr, "Usage: rosie identity prefs <name> <lang> [tts_voice]\n");
@@ -2602,7 +2613,7 @@ int vox_cmd_identity(const char *action, const char *arg1, const char *arg2, con
                    (arg3 && *arg3) ? " voice=" : "", (arg3 && *arg3) ? arg3 : "");
         }
     } else {
-        fprintf(stderr, "Usage: rosie identity [list|role <name> <owner|trusted|contact>|prefs <name> <lang> [voice]]\n");
+        fprintf(stderr, "Usage: rosie identity [list|rename <old> <new>|role <name> <owner|trusted|contact>|prefs <name> <lang> [voice]]\n");
         rc = 1;
     }
 
@@ -2612,16 +2623,50 @@ int vox_cmd_identity(const char *action, const char *arg1, const char *arg2, con
 }
 
 int vox_cmd_vault(const char *action, const char *arg1) {
-    const char *act = (action && *action) ? action : "search";
-    if (g_ascii_strcasecmp(act, "search") != 0 || !arg1 || !*arg1) {
-        fprintf(stderr, "Usage: rosie vault search <query>\n");
-        return 1;
-    }
+    const char *act = (action && *action) ? action : "list";
     g_autofree char *ddir = rosie_default_data_dir();
     g_autofree char *audit_path = g_build_filename(ddir, "audit.jsonl", NULL);
+
+    /* Resolve actual enrolled owner name (supports renamed owner profiles like "Polat"). */
+    char owner_nm[64] = "owner";
+    char *sp_path = rosie_spk_vault_default_path();
+    if (sp_path) {
+        RosieSpeakerVault sv;
+        rosie_spk_vault_init(&sv);
+        if (rosie_spk_vault_load(&sv, sp_path)) {
+            const RosieSpeakerProfile *op = rosie_spk_vault_find_owner(&sv, NULL);
+            if (op && op->name[0]) rosie_strlcpy(owner_nm, op->name, sizeof(owner_nm));
+        }
+        rosie_spk_vault_clear(&sv);
+        free(sp_path);
+    }
     RosieAuthzCtx owner_ctx;
-    /* Use canonical owner alias "You" so Drop-Vault RAG searches files/You/, files/owner/, AND files/everyone/. */
-    rosie_authz_ctx_init(&owner_ctx, "You", ROSIE_ROLE_OWNER, ddir);
+    rosie_authz_ctx_init(&owner_ctx, owner_nm, ROSIE_ROLE_OWNER, ddir);
+
+    if (g_ascii_strcasecmp(act, "list") == 0) {
+        uint8_t vkey[ROSIE_AES256_KEY_BYTES];
+        memset(vkey, 0, sizeof(vkey));
+        const uint8_t *kp = (rosie_chat_store_load_or_create_key(ddir, vkey) == 0) ? vkey : NULL;
+        RosieVaultFileInfo files[32];
+        memset(files, 0, sizeof(files));
+        size_t n = rosie_vault_rag_list_files(&owner_ctx, kp, files, 32u);
+        rosie_secure_zero(vkey, sizeof(vkey));
+        printf("Rosie Personal Vault (%zu file%s accessible to %s):\n", n, n == 1u ? "" : "s", owner_nm);
+        for (size_t i = 0u; i < n; i++) {
+            printf("  %2zu. %-32s  [%s · %llu bytes]%s%s\n",
+                   i + 1u, files[i].rel_path,
+                   files[i].is_shared ? "shared" : "private",
+                   (unsigned long long)files[i].size_bytes,
+                   files[i].preview[0] ? "  " : "",
+                   files[i].preview);
+        }
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "search") != 0 || !arg1 || !*arg1) {
+        fprintf(stderr, "Usage: rosie vault [list|search <query>]\n");
+        return 1;
+    }
 
     RosieRagHit hits[8];
     memset(hits, 0, sizeof(hits));

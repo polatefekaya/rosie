@@ -1003,13 +1003,16 @@ static void *meeting_worker_main(void *arg) {
                             if (has_emb && !overlap && !chunk_hushed && quality >= 0.60f && sub_len >= 32000u &&
                                 eng->you_self_enrolled < ROSIE_SPK_MAX_PROTOS) {
                                 const char *be = rosie_spk_encoder_backend_name(eng->spk_enc);
-                                const RosieSpeakerProfile *you_pr = rosie_spk_vault_find(&eng->spk_vault, "You", be);
-                                if (you_pr && you_pr->n_protos > 0u &&
-                                    rosie_spk_vault_adapt(&eng->spk_vault, "You", be,
-                                                          emb, emb_dim, false)) {
-                                    eng->you_self_enrolled++;
-                                    if (eng->spk_vault_path) {
-                                        (void)rosie_spk_vault_save(&eng->spk_vault, eng->spk_vault_path);
+                                const RosieSpeakerProfile *you_pr = rosie_spk_vault_find_owner(&eng->spk_vault, be);
+                                if (you_pr && you_pr->n_protos > 0u) {
+                                    char owner_nm[64];
+                                    rosie_strlcpy(owner_nm, you_pr->name, sizeof(owner_nm));
+                                    if (rosie_spk_vault_adapt(&eng->spk_vault, owner_nm, be,
+                                                              emb, emb_dim, false)) {
+                                        eng->you_self_enrolled++;
+                                        if (eng->spk_vault_path) {
+                                            (void)rosie_spk_vault_save(&eng->spk_vault, eng->spk_vault_path);
+                                        }
                                     }
                                 }
                             }
@@ -1185,18 +1188,21 @@ static void *meeting_worker_main(void *arg) {
                 if (!eng->active && eng->spk_vault_path) {
                     (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
                 }
-                const RosieSpeakerProfile *existing = rosie_spk_vault_find(&eng->spk_vault, "You", be);
-                if (existing && existing->n_protos > 0u &&
-                    rosie_spk_vault_adapt(&eng->spk_vault, "You", be, emb, emb_dim, false)) {
-                    if (eng->spk_vault_path) {
-                        (void)rosie_spk_vault_save(&eng->spk_vault, eng->spk_vault_path);
-                    }
-                    const RosieSpeakerProfile *updated = rosie_spk_vault_find(&eng->spk_vault, "You", be);
-                    if (updated) {
-                        fprintf(stderr,
-                                "rosie-speaker: auto-adapted owner voiceprint 'You' (%u/%u prototypes, %u samples, q=%.2f)\n",
-                                updated->n_protos, (unsigned)ROSIE_SPK_MAX_PROTOS,
-                                updated->total_samples, (double)quality);
+                const RosieSpeakerProfile *existing = rosie_spk_vault_find_owner(&eng->spk_vault, be);
+                if (existing && existing->n_protos > 0u) {
+                    char owner_nm[64];
+                    rosie_strlcpy(owner_nm, existing->name, sizeof(owner_nm));
+                    if (rosie_spk_vault_adapt(&eng->spk_vault, owner_nm, be, emb, emb_dim, false)) {
+                        if (eng->spk_vault_path) {
+                            (void)rosie_spk_vault_save(&eng->spk_vault, eng->spk_vault_path);
+                        }
+                        const RosieSpeakerProfile *updated = rosie_spk_vault_find_owner(&eng->spk_vault, be);
+                        if (updated) {
+                            fprintf(stderr,
+                                    "rosie-speaker: auto-adapted owner voiceprint '%s' (%u/%u prototypes, %u samples, q=%.2f)\n",
+                                    updated->name, updated->n_protos, (unsigned)ROSIE_SPK_MAX_PROTOS,
+                                    updated->total_samples, (double)quality);
+                        }
                     }
                 }
                 g_mutex_unlock(&eng->lock);
@@ -1516,11 +1522,12 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
 
     /* Reload latest voiceprint vault & init fresh two-phase AHC session */
     if (eng->spk_vault_path) (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
+    const RosieSpeakerProfile *own_pr = rosie_spk_vault_find_owner(&eng->spk_vault, NULL);
     rosie_spk_session_clear(&eng->spk_session);
     rosie_spk_session_init(&eng->spk_session,
                            rosie_spk_encoder_backend_name(eng->spk_enc),
                            rosie_spk_encoder_dim(eng->spk_enc),
-                           "You");
+                           (own_pr && own_pr->name[0]) ? own_pr->name : "You");
     eng->segs_since_recluster = 0u;
     eng->you_self_enrolled = 0;
     eng->dropped_chunks = 0u;
@@ -1801,7 +1808,9 @@ bool vox_meeting_verify_owner_pcm(VoxMeetingEngine *eng, const float *pcm, size_
         return false;
     }
 
-    bool ok = rosie_spk_verify_speaker(eng->spk_enc, &vcopy, "You", pcm, n_samples, sim_out, margin_out);
+    const RosieSpeakerProfile *own_v = rosie_spk_vault_find_owner(&vcopy, NULL);
+    const char *own_nm = (own_v && own_v->name[0]) ? own_v->name : "You";
+    bool ok = rosie_spk_verify_speaker(eng->spk_enc, &vcopy, own_nm, pcm, n_samples, sim_out, margin_out);
     rosie_spk_vault_clear(&vcopy);
     return ok;
 }
@@ -2235,8 +2244,10 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
     char *vpath = rosie_spk_vault_default_path();
     if (vpath) (void)rosie_spk_vault_load(&vault, vpath);
 
+    const RosieSpeakerProfile *file_own = rosie_spk_vault_find_owner(&vault, NULL);
     RosieSpkSession spk_sess;
-    rosie_spk_session_init(&spk_sess, rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc), "You");
+    rosie_spk_session_init(&spk_sess, rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc),
+                           (file_own && file_own->name[0]) ? file_own->name : "You");
 
     char *sys_p = rosie_llm_build_audio_dictation_prompt(cfg, "auto", "prose");
     atomic_bool local_cancel = ATOMIC_VAR_INIT(false);

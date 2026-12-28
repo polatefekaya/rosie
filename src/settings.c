@@ -224,20 +224,24 @@ typedef enum {
     OID_PRIV_VAULT_PRIV,
     OID_PRIV_VAULT_SHARED,
     OID_PRIV_AUDIT_VERIFY,
-    /* Profiles (M62 / M65 / M73) */
+    /* Profiles (M62 / M65 / M73 / M76) */
     OID_PROF_MANAGE,
+    OID_PROF_RENAME,
     OID_PROF_ENROLL,
     OID_PROF_ROLE,
     OID_PROF_LANG,
     OID_PROF_VOICE,
     OID_PROF_REMOVE,
-    /* Smart Home (M69 / M73) */
-    OID_IOT_BACKEND,
-    OID_IOT_HOST,
-    OID_IOT_PORT,
-    OID_IOT_SECRET,
+    /* Smart Home (M69 / M73 / M76: Simultaneous Dual MQTT + Home Assistant + Auto-Discovery) */
+    OID_IOT_MQTT_ON,
+    OID_IOT_MQTT_HOST,
+    OID_IOT_MQTT_PORT,
+    OID_IOT_MQTT_PASS,
+    OID_IOT_HA_ON,
+    OID_IOT_HA_URL,
+    OID_IOT_HA_TOKEN,
+    OID_IOT_DISCOVER,
     OID_IOT_DEVICES,
-    OID_IOT_TEST,
     /* Network */
     OID_SRV_ENABLED,
     OID_PAIR_HOST,
@@ -382,9 +386,10 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Profiles",
-        .opt_count = 6,
+        .opt_count = 7,
         .opts = {
             { OID_PROF_MANAGE,        "Profile",       "Switch active speaker",                                      OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_PROF_RENAME,        "Rename",        "Give this profile a custom name",                            OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_PROF_ENROLL,        "Enroll",        "5s live mic voiceprint",                                     OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_PROF_ROLE,          "Role",          "Speaker permission tier",                                    OPT_CHOICE,   0.0,    3.0,   1.0, false },
             { OID_PROF_LANG,          "Language",      "Preferred spoken language",                                  OPT_CHOICE,   0.0,    5.0,   1.0, false },
@@ -461,14 +466,17 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Smart Home",
-        .opt_count = 6,
+        .opt_count = 9,
         .opts = {
-            { OID_IOT_BACKEND,        "Backend",      "Off, MQTT, or Home Asst",                                     OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_IOT_HOST,           "Paste Host",   "Paste broker or HA URL",                                      OPT_ACTION,   0.0,    1.0,   1.0, false },
-            { OID_IOT_PORT,           "Port",         "MQTT TCP port",                                               OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_IOT_SECRET,         "Secret",       "Paste or clear auth token",                                   OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_IOT_DEVICES,        "Devices",      "Inspect or add devices",                                      OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_IOT_TEST,           "Test",         "Verify active device route",                                  OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_IOT_MQTT_ON,        "MQTT",         "Enable local MQTT broker",                                    OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_IOT_MQTT_HOST,      "MQTT Host",    "Paste broker IP or hostname",                                 OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_IOT_MQTT_PORT,      "MQTT Port",    "MQTT TCP port (1883 / 8883)",                                 OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_IOT_MQTT_PASS,      "MQTT Auth",    "Paste or clear MQTT password",                                OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_IOT_HA_ON,          "Home Asst",    "Enable Home Assistant REST API",                              OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_IOT_HA_URL,         "HA URL",       "Paste Home Assistant URL",                                    OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_IOT_HA_TOKEN,       "HA Token",     "Paste or clear HA bearer token",                              OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_IOT_DISCOVER,       "Discover",     "Auto-sync devices from HA & MQTT",                            OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_IOT_DEVICES,        "Devices",      "Inspect or remove synced devices",                            OPT_CHOICE,   0.0,    1.0,   1.0, false },
         },
     },
     {
@@ -560,7 +568,6 @@ static const char *const kProfLangLabels[]   = { "Auto", "EN", "TR", "DE", "FR",
 static const char *const kProfVoiceCodes[]   = { "", "F1", "F2", "F3", "M1", "M2" };
 static const char *const kProfVoiceLabels[]  = { "Default", "F1", "F2", "F3", "M1", "M2" };
 
-static const char *const kIotBackendLabels[] = { "Off", "MQTT", "Home Asst" };
 static const int         kIotPortVals[]      = { 1883, 8883 };
 static const char *const kIotPortLabels[]    = { "1883", "8883" };
 static const char *const kIotSecretLabels[]  = { "Keep", "Paste Clip", "Clear" };
@@ -568,8 +575,11 @@ static const char *const kPqPinLabels[]      = { "Copy PIN", "Rotate PIN", "Clea
 
 typedef enum {
     CLIP_PASTE_PAIR_REMOTE = 0,
-    CLIP_PASTE_IOT_HOST,
-    CLIP_PASTE_IOT_SECRET
+    CLIP_PASTE_IOT_MQTT_HOST,
+    CLIP_PASTE_IOT_MQTT_PASS,
+    CLIP_PASTE_IOT_HA_URL,
+    CLIP_PASTE_IOT_HA_TOKEN,
+    CLIP_PASTE_PROF_RENAME
 } ClipPasteMode;
 
 typedef struct {
@@ -779,6 +789,20 @@ typedef struct {
     size_t           enroll_pcm_cap;
     atomic_bool      enroll_capturing;
     atomic_bool      enroll_cancel;
+
+    /* Inline Profile Rename inside the morphed pill (M76) */
+    bool             rename_active;
+    bool             rename_pristine;
+    char             rename_old[64];
+    char             rename_buf[64];
+
+    /* Live Smart Home Auto-Discovery background worker (M76) */
+    bool             iot_disc_busy;
+    bool             iot_disc_done_pending;
+    RosieIotConfig   iot_disc_out_cfg;
+    char             iot_disc_msg[128];
+    GMutex           iot_disc_mu;
+    GThread         *iot_disc_thread;
 } SettingsApp;
 
 /* Locale-independent TOML float formatting (always uses '.' even under Turkish/European LC_NUMERIC!). */
@@ -1715,25 +1739,125 @@ static void settings_profile_remove_selected(SettingsApp *s) {
     }
 }
 
-static void settings_iot_add_sample_device(SettingsApp *s) {
-    if (!s || s->iot_cfg.device_count >= ROSIE_IOT_MAX_DEVICES) {
-        settings_show_toast(s, "IoT device list full", 1.8);
+static void settings_profile_rename_begin(SettingsApp *s) {
+    if (!s || s->closing || atomic_load(&s->shutting_down)) return;
+    settings_reload_speakers(s);
+    const RosieSpeakerProfile *p = settings_selected_speaker(s);
+    if (!p) {
+        settings_show_toast(s, "No profile yet — Enroll Voice first", 1.8);
         return;
     }
-    RosieIotDevice d;
-    memset(&d, 0, sizeof(d));
-    size_t idx = s->iot_cfg.device_count + 1u;
-    snprintf(d.id, sizeof(d.id), "desk_light_%zu", idx);
-    snprintf(d.name, sizeof(d.name), "Desk Light %zu", idx);
-    rosie_strlcpy(d.room, s->iot_cfg.default_room[0] ? s->iot_cfg.default_room : "Office", sizeof(d.room));
-    snprintf(d.mqtt_cmd_topic, sizeof(d.mqtt_cmd_topic), "home/office/desk_light_%zu/set", idx);
-    snprintf(d.ha_entity_id, sizeof(d.ha_entity_id), "light.desk_light_%zu", idx);
-    d.kind = ROSIE_IOT_DEV_LIGHT;
-    s->iot_cfg.devices[s->iot_cfg.device_count++] = d;
-    s->iot_dev_sel = (int)(s->iot_cfg.device_count - 1u);
-    if (rosie_iot_config_save(s->iot_path, &s->iot_cfg)) {
+    rosie_blur_list_close(&s->blur_list);
+    s->editing         = false;
+    s->rename_active   = true;
+    s->rename_pristine = true;
+    rosie_strlcpy(s->rename_old, p->name, sizeof(s->rename_old));
+    rosie_strlcpy(s->rename_buf, p->name, sizeof(s->rename_buf));
+    s->needs_redraw = true;
+}
+
+static void settings_profile_rename_commit(SettingsApp *s) {
+    if (!s || !s->rename_active) return;
+    char trimmed[64];
+    rosie_strlcpy(trimmed, s->rename_buf, sizeof(trimmed));
+    rosie_str_trim_inplace(trimmed);
+    s->rename_active = false;
+    if (!trimmed[0]) {
+        settings_show_toast(s, "Rename cancelled (empty name)", 1.6);
+        return;
+    }
+    if (strcmp(trimmed, s->rename_old) == 0) {
+        settings_show_toast(s, "Profile name unchanged", 1.4);
+        return;
+    }
+    settings_reload_speakers(s);
+    if (rosie_spk_vault_rename(&s->spk_vault, s->rename_old, trimmed) &&
+        rosie_spk_vault_save(&s->spk_vault, s->spk_vault_path)) {
+        settings_reload_speakers(s);
+        for (size_t i = 0u; i < s->spk_vault.count; i++) {
+            if (rosie_str_ieq(s->spk_vault.items[i].name, trimmed)) {
+                s->spk_sel_idx = (int)i;
+                break;
+            }
+        }
         settings_refresh_hub_status(s, false);
-        settings_show_toast(s, "Added sample device (iot.json saved 0600)", 2.0);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Renamed -> %.48s", trimmed);
+        settings_show_toast(s, msg, 2.0);
+        if (s->cfg.audio_sound_effects) {
+            settings_play_sfx_throttled(s, ROSIE_SFX_SENT, s->cfg.audio_sound_volume);
+        }
+    } else {
+        settings_show_toast(s, "Rename failed (duplicate or reserved name)", 2.2);
+    }
+    s->needs_redraw = true;
+}
+
+static gpointer settings_iot_discover_worker(gpointer arg) {
+    SettingsApp *s = (SettingsApp *)arg;
+    if (!s) return NULL;
+    RosieIotConfig cfg_copy;
+    rosie_iot_config_init(&cfg_copy);
+    g_mutex_lock(&s->iot_disc_mu);
+    cfg_copy = s->iot_disc_out_cfg;
+    g_mutex_unlock(&s->iot_disc_mu);
+
+    char msg[128] = "";
+    int found = rosie_iot_discover_live(&cfg_copy, msg, sizeof(msg));
+    if (found >= 0) {
+        (void)rosie_iot_config_save(s->iot_path, &cfg_copy);
+        if (!msg[0]) {
+            snprintf(msg, sizeof(msg), "Synced %zu devices", cfg_copy.device_count);
+        }
+    } else if (!msg[0]) {
+        rosie_strlcpy(msg, "No Smart Home broker/API reachable", sizeof(msg));
+    }
+
+    g_mutex_lock(&s->iot_disc_mu);
+    rosie_iot_config_clear(&s->iot_disc_out_cfg);
+    s->iot_disc_out_cfg      = cfg_copy;
+    rosie_strlcpy(s->iot_disc_msg, msg, sizeof(s->iot_disc_msg));
+    s->iot_disc_done_pending = true;
+    g_mutex_unlock(&s->iot_disc_mu);
+
+    g_mutex_lock(&s->probe_mu);
+    s->probe_dirty = true;
+    g_mutex_unlock(&s->probe_mu);
+    return NULL;
+}
+
+static void settings_iot_discover_start(SettingsApp *s) {
+    if (!s || s->closing || atomic_load(&s->shutting_down)) return;
+    if (s->iot_disc_busy) {
+        settings_show_toast(s, "Discovery already running…", 1.5);
+        return;
+    }
+    rosie_iot_config_sync_flags(&s->iot_cfg);
+    bool can_ha   = s->iot_cfg.ha_enabled && s->iot_cfg.ha_url[0] != '\0';
+    bool can_mqtt = s->iot_cfg.mqtt_enabled && s->iot_cfg.mqtt_host[0] != '\0';
+    if (!can_ha && !can_mqtt) {
+        settings_show_toast(s, "Enable MQTT or Home Asst and paste host/URL first", 2.4);
+        return;
+    }
+    if (s->iot_disc_thread) {
+        GThread *old = s->iot_disc_thread;
+        s->iot_disc_thread = NULL;
+        g_thread_join(old);
+    }
+    g_mutex_lock(&s->iot_disc_mu);
+    rosie_iot_config_clear(&s->iot_disc_out_cfg);
+    s->iot_disc_out_cfg      = s->iot_cfg;
+    s->iot_disc_done_pending = false;
+    s->iot_disc_msg[0]       = '\0';
+    g_mutex_unlock(&s->iot_disc_mu);
+
+    s->iot_disc_busy = true;
+    s->iot_disc_thread = g_thread_new("rosie-iot-disc", settings_iot_discover_worker, s);
+    if (!s->iot_disc_thread) {
+        s->iot_disc_busy = false;
+        settings_show_toast(s, "Could not start Smart Home discovery", 1.8);
+    } else {
+        settings_show_toast(s, "Discovering Smart Home devices…", 2.8);
     }
 }
 
@@ -1905,7 +2029,7 @@ static void settings_populate_blur_list(SettingsApp *s, OptId id, bool preserve_
         }
         active_idx = (s->spk_vault.count > 0u) ? CLAMP(s->spk_sel_idx, 0, (int)s->spk_vault.count - 1) : 0;
     } else if (id == OID_IOT_DEVICES) {
-        rosie_blur_list_set_chrome(&s->blur_list, "Smart Home Devices", "+ Add Sample Device",
+        rosie_blur_list_set_chrome(&s->blur_list, "Smart Home Devices", "+ Discover Devices",
                                    "Enter select · Del remove");
         for (size_t i = 0u; i < s->iot_cfg.device_count; i++) {
             const RosieIotDevice *d = &s->iot_cfg.devices[i];
@@ -1997,8 +2121,9 @@ static void settings_blur_list_activate(SettingsApp *s, bool secondary_test, boo
             s->editing = false;
             settings_enroll_start(s);
         } else if (id == OID_IOT_DEVICES) {
-            settings_iot_add_sample_device(s);
-            settings_populate_blur_list(s, id, true);
+            rosie_blur_list_close(&s->blur_list);
+            s->editing = false;
+            settings_iot_discover_start(s);
         }
         return;
     }
@@ -2235,17 +2360,21 @@ static int opt_choice_count(const SettingsApp *s, OptId id) {
         case OID_PRIV_VAULT_SHARED: return 2;
         case OID_PRIV_AUDIT_VERIFY: return 2;
         case OID_PROF_MANAGE:     return (s && s->spk_vault.count > 0u) ? (int)s->spk_vault.count : 1;
+        case OID_PROF_RENAME:     return 2;
         case OID_PROF_ENROLL:     return 2;
         case OID_PROF_ROLE:       return 4;
         case OID_PROF_LANG:       return 6;
         case OID_PROF_VOICE:      return 6;
         case OID_PROF_REMOVE:     return 2;
-        case OID_IOT_BACKEND:     return 3;
-        case OID_IOT_HOST:        return 2;
-        case OID_IOT_PORT:        return 2;
-        case OID_IOT_SECRET:      return 3;
+        case OID_IOT_MQTT_ON:     return 2;
+        case OID_IOT_MQTT_HOST:   return 2;
+        case OID_IOT_MQTT_PORT:   return 2;
+        case OID_IOT_MQTT_PASS:   return 3;
+        case OID_IOT_HA_ON:       return 2;
+        case OID_IOT_HA_URL:      return 2;
+        case OID_IOT_HA_TOKEN:    return 3;
+        case OID_IOT_DISCOVER:    return 2;
         case OID_IOT_DEVICES:     return (s && s->iot_cfg.device_count > 0u) ? (int)s->iot_cfg.device_count : 1;
-        case OID_IOT_TEST:        return 2;
         default:                  return 2;
     }
 }
@@ -2309,9 +2438,9 @@ static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
         case OID_PROF_ROLE:       return kProfRoleLabels[CLAMP(idx, 0, 3)];
         case OID_PROF_LANG:       return kProfLangLabels[CLAMP(idx, 0, 5)];
         case OID_PROF_VOICE:      return kProfVoiceLabels[CLAMP(idx, 0, 5)];
-        case OID_IOT_BACKEND:     return kIotBackendLabels[CLAMP(idx, 0, 2)];
-        case OID_IOT_PORT:        return kIotPortLabels[CLAMP(idx, 0, 1)];
-        case OID_IOT_SECRET:      return kIotSecretLabels[CLAMP(idx, 0, 2)];
+        case OID_IOT_MQTT_PORT:   return kIotPortLabels[CLAMP(idx, 0, 1)];
+        case OID_IOT_MQTT_PASS:   return kIotSecretLabels[CLAMP(idx, 0, 2)];
+        case OID_IOT_HA_TOKEN:    return kIotSecretLabels[CLAMP(idx, 0, 2)];
         case OID_IOT_DEVICES:
             if (s && s->iot_cfg.device_count > 0u) {
                 const RosieIotDevice *d = &s->iot_cfg.devices[CLAMP(idx, 0, (int)s->iot_cfg.device_count - 1)];
@@ -2529,6 +2658,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_PRIV_AUDIT_VERIFY: return 0.0;
 
         case OID_PROF_MANAGE:      return (double)s->spk_sel_idx;
+        case OID_PROF_RENAME:      return 0.0;
         case OID_PROF_ENROLL:      return 0.0;
         case OID_PROF_ROLE: {
             const RosieSpeakerProfile *sp = settings_selected_speaker(s);
@@ -2548,12 +2678,15 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         }
         case OID_PROF_REMOVE:      return 0.0;
 
-        case OID_IOT_BACKEND:      return (double)CLAMP((int)s->iot_cfg.backend, 0, 2);
-        case OID_IOT_HOST:         return 0.0;
-        case OID_IOT_PORT:         return (s->iot_cfg.mqtt_port == 8883) ? 1.0 : 0.0;
-        case OID_IOT_SECRET:       return 0.0;
+        case OID_IOT_MQTT_ON:      return s->iot_cfg.mqtt_enabled ? 1.0 : 0.0;
+        case OID_IOT_MQTT_HOST:    return 0.0;
+        case OID_IOT_MQTT_PORT:    return (s->iot_cfg.mqtt_port == 8883) ? 1.0 : 0.0;
+        case OID_IOT_MQTT_PASS:    return 0.0;
+        case OID_IOT_HA_ON:        return s->iot_cfg.ha_enabled ? 1.0 : 0.0;
+        case OID_IOT_HA_URL:       return 0.0;
+        case OID_IOT_HA_TOKEN:     return 0.0;
+        case OID_IOT_DISCOVER:     return 0.0;
         case OID_IOT_DEVICES:      return (double)s->iot_dev_sel;
-        case OID_IOT_TEST:         return 0.0;
     }
     return 0.0;
 }
@@ -2612,18 +2745,29 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
         else     snprintf(buf, cap, "%.14s · %s", sp->name, rosie_role_name(sp->role));
         return;
     }
-    if (opt->id == OID_IOT_HOST) {
-        const char *h = (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA)
-            ? s->iot_cfg.ha_url
-            : (s->iot_cfg.mqtt_host[0] ? s->iot_cfg.mqtt_host : s->iot_cfg.ha_url);
-        rosie_strlcpy(buf, (h && *h) ? h : "Paste", cap);
+    if (opt->id == OID_PROF_RENAME) {
+        const RosieSpeakerProfile *sp = settings_selected_speaker(s);
+        snprintf(buf, cap, "%s", sp ? sp->name : "—");
         return;
     }
-    if (opt->id == OID_IOT_SECRET) {
-        bool has_s = (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA)
-            ? (s->iot_cfg.ha_token[0] != '\0')
-            : (s->iot_cfg.mqtt_pass[0] != '\0' || s->iot_cfg.ha_token[0] != '\0');
-        snprintf(buf, cap, "%s", has_s ? "Configured" : "Unset");
+    if (opt->id == OID_IOT_MQTT_HOST) {
+        rosie_strlcpy(buf, s->iot_cfg.mqtt_host[0] ? s->iot_cfg.mqtt_host : "Paste", cap);
+        return;
+    }
+    if (opt->id == OID_IOT_MQTT_PASS) {
+        snprintf(buf, cap, "%s", s->iot_cfg.mqtt_pass[0] ? "Set" : "Unset");
+        return;
+    }
+    if (opt->id == OID_IOT_HA_URL) {
+        rosie_strlcpy(buf, s->iot_cfg.ha_url[0] ? s->iot_cfg.ha_url : "Paste", cap);
+        return;
+    }
+    if (opt->id == OID_IOT_HA_TOKEN) {
+        snprintf(buf, cap, "%s", s->iot_cfg.ha_token[0] ? "Set" : "Unset");
+        return;
+    }
+    if (opt->id == OID_IOT_DISCOVER) {
+        snprintf(buf, cap, "%s", s->iot_disc_busy ? "Syncing…" : "Sync");
         return;
     }
     if (opt->id == OID_IOT_DEVICES) {
@@ -2651,7 +2795,6 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
             case OID_PRIV_PANIC_LOCK:  snprintf(buf, cap, "Lock"); break;
             case OID_PROF_ENROLL:      snprintf(buf, cap, "5s Mic"); break;
             case OID_PROF_REMOVE:      snprintf(buf, cap, "%s", s->spk_remove_armed ? "Confirm" : "Delete"); break;
-            case OID_IOT_TEST:         snprintf(buf, cap, "Check"); break;
             case OID_MTG_RUN_SUBS:     snprintf(buf, cap, "Start"); break;
             case OID_MTG_TRANSCRIBE:   snprintf(buf, cap, "Pick"); break;
             case OID_TTS_TEST:         snprintf(buf, cap, "Speak"); break;
@@ -2983,38 +3126,36 @@ static void settings_apply_iot_clip(SettingsApp *s, ClipPasteMode mode, const ch
         settings_show_toast(s, "Clipboard is empty", 1.8);
         return;
     }
-    if (mode == CLIP_PASTE_IOT_HOST) {
-        if (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA ||
-            rosie_str_starts_with(val, "http://") ||
-            rosie_str_starts_with(val, "https://")) {
+    if (mode == CLIP_PASTE_IOT_MQTT_HOST) {
+        rosie_strlcpy(s->iot_cfg.mqtt_host, val, sizeof(s->iot_cfg.mqtt_host));
+        s->iot_cfg.mqtt_enabled = true;
+        rosie_iot_config_sync_flags(&s->iot_cfg);
+        (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
+        settings_refresh_hub_status(s, false);
+        settings_show_toast(s, "Saved MQTT broker host (0600)", 1.8);
+    } else if (mode == CLIP_PASTE_IOT_MQTT_PASS) {
+        rosie_strlcpy(s->iot_cfg.mqtt_pass, val, sizeof(s->iot_cfg.mqtt_pass));
+        (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
+        settings_show_toast(s, "Saved MQTT password (0600)", 1.8);
+    } else if (mode == CLIP_PASTE_IOT_HA_URL) {
+        if (!rosie_str_starts_with(val, "http://") && !rosie_str_starts_with(val, "https://")) {
+            snprintf(s->iot_cfg.ha_url, sizeof(s->iot_cfg.ha_url), "http://%s", val);
+        } else {
             rosie_strlcpy(s->iot_cfg.ha_url, val, sizeof(s->iot_cfg.ha_url));
-            if (s->iot_cfg.backend == ROSIE_IOT_BACKEND_OFF) {
-                s->iot_cfg.backend = ROSIE_IOT_BACKEND_HA;
-                s->iot_cfg.enabled = true;
-            }
-            (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
-            settings_refresh_hub_status(s, false);
-            settings_show_toast(s, "Saved Home Assistant URL (0600)", 1.8);
-        } else {
-            rosie_strlcpy(s->iot_cfg.mqtt_host, val, sizeof(s->iot_cfg.mqtt_host));
-            if (s->iot_cfg.backend == ROSIE_IOT_BACKEND_OFF) {
-                s->iot_cfg.backend = ROSIE_IOT_BACKEND_MQTT;
-                s->iot_cfg.enabled = true;
-            }
-            (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
-            settings_refresh_hub_status(s, false);
-            settings_show_toast(s, "Saved MQTT broker host (0600)", 1.8);
         }
-    } else if (mode == CLIP_PASTE_IOT_SECRET) {
-        if (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA) {
-            rosie_strlcpy(s->iot_cfg.ha_token, val, sizeof(s->iot_cfg.ha_token));
-            (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
-            settings_show_toast(s, "Saved Home Assistant token (0600)", 1.8);
-        } else {
-            rosie_strlcpy(s->iot_cfg.mqtt_pass, val, sizeof(s->iot_cfg.mqtt_pass));
-            (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
-            settings_show_toast(s, "Saved MQTT password (0600)", 1.8);
-        }
+        s->iot_cfg.ha_enabled = true;
+        rosie_iot_config_sync_flags(&s->iot_cfg);
+        (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
+        settings_refresh_hub_status(s, false);
+        settings_show_toast(s, "Saved Home Assistant URL (0600)", 1.8);
+    } else if (mode == CLIP_PASTE_IOT_HA_TOKEN) {
+        rosie_strlcpy(s->iot_cfg.ha_token, val, sizeof(s->iot_cfg.ha_token));
+        (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
+        settings_show_toast(s, "Saved Home Assistant token (0600)", 1.8);
+    } else if (mode == CLIP_PASTE_PROF_RENAME && s->rename_active) {
+        rosie_strlcpy(s->rename_buf, val, sizeof(s->rename_buf));
+        s->rename_pristine = false;
+        s->needs_redraw = true;
     }
     rosie_secure_zero(copy, strlen(copy));
     free(copy);
@@ -3856,65 +3997,68 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             }
             break;
         }
+        case OID_PROF_RENAME:
+            if ((int)lrint(raw_val) == 1) settings_profile_rename_begin(s);
+            return;
         case OID_PROF_REMOVE:
             if ((int)lrint(raw_val) == 1) settings_profile_remove_selected(s);
             return;
 
-        /* Smart Home (M69 / M73) */
-        case OID_IOT_BACKEND: {
-            int idx = CLAMP((int)lrint(raw_val), 0, 2);
-            s->iot_cfg.backend = (RosieIotBackend)idx;
-            s->iot_cfg.enabled = (s->iot_cfg.backend != ROSIE_IOT_BACKEND_OFF);
+        /* Smart Home (M69 / M73 / M76: Simultaneous MQTT + Home Assistant + Auto-Discovery) */
+        case OID_IOT_MQTT_ON:
+            s->iot_cfg.mqtt_enabled = (raw_val > 0.5);
+            rosie_iot_config_sync_flags(&s->iot_cfg);
             (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
             settings_refresh_hub_status(s, false);
             break;
-        }
-        case OID_IOT_HOST:
-            if ((int)lrint(raw_val) == 1) settings_paste_clip_for(s, CLIP_PASTE_IOT_HOST);
+        case OID_IOT_MQTT_HOST:
+            if ((int)lrint(raw_val) == 1) settings_paste_clip_for(s, CLIP_PASTE_IOT_MQTT_HOST);
             return;
-        case OID_IOT_PORT: {
+        case OID_IOT_MQTT_PORT: {
             int idx = CLAMP((int)lrint(raw_val), 0, 1);
             s->iot_cfg.mqtt_port = kIotPortVals[idx];
             (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
             break;
         }
-        case OID_IOT_SECRET: {
+        case OID_IOT_MQTT_PASS: {
             int idx = CLAMP((int)lrint(raw_val), 0, 2);
             if (idx == 1) {
-                settings_paste_clip_for(s, CLIP_PASTE_IOT_SECRET);
+                settings_paste_clip_for(s, CLIP_PASTE_IOT_MQTT_PASS);
             } else if (idx == 2) {
                 rosie_secure_zero(s->iot_cfg.mqtt_pass, sizeof(s->iot_cfg.mqtt_pass));
-                rosie_secure_zero(s->iot_cfg.ha_token, sizeof(s->iot_cfg.ha_token));
                 (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
-                settings_show_toast(s, "Cleared IoT credentials", 1.8);
+                settings_show_toast(s, "Cleared MQTT password", 1.8);
             }
             return;
         }
+        case OID_IOT_HA_ON:
+            s->iot_cfg.ha_enabled = (raw_val > 0.5);
+            rosie_iot_config_sync_flags(&s->iot_cfg);
+            (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
+            settings_refresh_hub_status(s, false);
+            break;
+        case OID_IOT_HA_URL:
+            if ((int)lrint(raw_val) == 1) settings_paste_clip_for(s, CLIP_PASTE_IOT_HA_URL);
+            return;
+        case OID_IOT_HA_TOKEN: {
+            int idx = CLAMP((int)lrint(raw_val), 0, 2);
+            if (idx == 1) {
+                settings_paste_clip_for(s, CLIP_PASTE_IOT_HA_TOKEN);
+            } else if (idx == 2) {
+                rosie_secure_zero(s->iot_cfg.ha_token, sizeof(s->iot_cfg.ha_token));
+                (void)rosie_iot_config_save(s->iot_path, &s->iot_cfg);
+                settings_show_toast(s, "Cleared Home Assistant token", 1.8);
+            }
+            return;
+        }
+        case OID_IOT_DISCOVER:
+            if ((int)lrint(raw_val) == 1) settings_iot_discover_start(s);
+            return;
         case OID_IOT_DEVICES:
             if (s->iot_cfg.device_count > 0u) {
                 s->iot_dev_sel = CLAMP((int)lrint(raw_val), 0, (int)s->iot_cfg.device_count - 1);
             }
             return;
-        case OID_IOT_TEST: {
-            if ((int)lrint(raw_val) == 1) {
-                if (s->iot_cfg.backend == ROSIE_IOT_BACKEND_OFF) {
-                    settings_show_toast(s, "Smart Home is Off — select MQTT or Home Asst", 2.0);
-                } else if (s->iot_cfg.device_count == 0u) {
-                    settings_show_toast(s, "No devices yet — open Devices to add one", 2.0);
-                } else {
-                    const RosieIotDevice *d = &s->iot_cfg.devices[CLAMP(s->iot_dev_sel, 0, (int)s->iot_cfg.device_count - 1)];
-                    char msg[96];
-                    snprintf(msg, sizeof(msg), "%s · %s (%s)",
-                             d->name[0] ? d->name : d->id,
-                             rosie_iot_backend_name(s->iot_cfg.backend),
-                             (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA)
-                                 ? (d->ha_entity_id[0] ? d->ha_entity_id : "no entity_id")
-                                 : (d->mqtt_cmd_topic[0] ? d->mqtt_cmd_topic : "no topic"));
-                    settings_show_toast(s, msg, 2.4);
-                }
-            }
-            return;
-        }
     }
 
     char vdisp[48];
@@ -3942,17 +4086,23 @@ static void settings_exec_opt_action(SettingsApp *s, const SettingOpt *opt) {
             settings_show_toast(s, "Locked", 1.4);
             settings_close(s);
             break;
+        case OID_PROF_RENAME:
+            settings_profile_rename_begin(s);
+            break;
         case OID_PROF_ENROLL:
             settings_enroll_start(s);
             break;
         case OID_PROF_REMOVE:
             settings_profile_remove_selected(s);
             break;
-        case OID_IOT_HOST:
-            settings_paste_clip_for(s, CLIP_PASTE_IOT_HOST);
+        case OID_IOT_MQTT_HOST:
+            settings_paste_clip_for(s, CLIP_PASTE_IOT_MQTT_HOST);
             break;
-        case OID_IOT_TEST:
-            settings_save_and_apply(s, opt, 1.0);
+        case OID_IOT_HA_URL:
+            settings_paste_clip_for(s, CLIP_PASTE_IOT_HA_URL);
+            break;
+        case OID_IOT_DISCOVER:
+            settings_iot_discover_start(s);
             break;
         case OID_BRIDGE_TOKEN:
             settings_copy_bridge_token(s);
@@ -4409,6 +4559,32 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
     double ed = CLAMP(s->edit_spring.value, 0.0, 1.0);
     double hs = CLAMP(s->hub_spring.value, 0.0, 1.0); /* 0.0 = Hub Home, 1.0 = Settings */
     double cy = (double)height * 0.5;
+
+    /* 0B. INLINE PROFILE RENAME INSIDE THE MORPHED PILL (M76) */
+    if (s->rename_active) {
+        cairo_save(cr);
+        draw_rounded_rect(cr, 0.0, 0.0, (double)width, (double)height, (double)height * 0.5);
+        cairo_clip(cr);
+        paint_soft_aura(s, cr, (double)width * 0.5, (double)height + 2.0,
+                        (double)width * 0.42, 24.0, cols[0], ep * 0.72);
+        cairo_restore(cr);
+
+        draw_text_smooth(s, cr, "Rename", 20.0, cy, -1, 11, 600, 1.0,
+                         0.78, 0.84, 0.94, ep * 0.85, false, true);
+        char edit_disp[80];
+        bool blink = (((int)(s->anim_time * 2.2)) & 1) == 0;
+        snprintf(edit_disp, sizeof(edit_disp), "%s%s",
+                 s->rename_buf[0] ? s->rename_buf : "Type name…",
+                 blink ? "|" : " ");
+        draw_text_smooth(s, cr, edit_disp, (double)width * 0.5, cy, 0, 12, 700, 1.0,
+                         s->rename_buf[0] ? 0.99 : 0.62,
+                         s->rename_buf[0] ? 0.99 : 0.68,
+                         s->rename_buf[0] ? 1.00 : 0.78,
+                         ep, false, true);
+        draw_text_smooth(s, cr, "Enter · Esc", (double)width - 18.0, cy, +1, 10, 600, 1.0,
+                         ac.r, ac.g, ac.b, ep * 0.92, false, true);
+        return;
+    }
 
     /* 0. LIVE 5-SECOND MIC VOICE ENROLLMENT INSIDE THE MORPHED PILL */
     if (s->enroll_active) {
@@ -5535,7 +5711,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     double target_pw = (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME)
         ? SET_PILL_HUB_W
         : scope_browse_pill_w(s->scope);
-    if (s->enroll_active) {
+    if (s->enroll_active || s->rename_active) {
         target_pw = SET_PILL_ENROLL_W;
     } else if (s->blur_list.active) {
         target_pw = SET_PILL_CHOICE_W;
@@ -5595,7 +5771,41 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         }
     }
 
-    bool animating = s->closing || s->needs_redraw || s->custom_dirty || s->cap_dirty || s->enroll_active;
+    /* Live Smart Home Auto-Discovery completion poll */
+    if (s->iot_disc_busy) {
+        bool d_done = false;
+        char d_msg[128] = "";
+        RosieIotConfig d_cfg;
+        rosie_iot_config_init(&d_cfg);
+        g_mutex_lock(&s->iot_disc_mu);
+        d_done = s->iot_disc_done_pending;
+        if (d_done) {
+            s->iot_disc_done_pending = false;
+            d_cfg = s->iot_disc_out_cfg;
+            memset(&s->iot_disc_out_cfg, 0, sizeof(s->iot_disc_out_cfg));
+            rosie_strlcpy(d_msg, s->iot_disc_msg, sizeof(d_msg));
+        }
+        g_mutex_unlock(&s->iot_disc_mu);
+        if (d_done) {
+            if (s->iot_disc_thread) {
+                GThread *th = s->iot_disc_thread;
+                s->iot_disc_thread = NULL;
+                g_thread_join(th);
+            }
+            s->iot_disc_busy = false;
+            rosie_iot_config_clear(&s->iot_cfg);
+            s->iot_cfg = d_cfg;
+            if (s->iot_dev_sel >= (int)s->iot_cfg.device_count) s->iot_dev_sel = 0;
+            settings_refresh_hub_status(s, false);
+            settings_show_toast(s, d_msg[0] ? d_msg : "Discovery complete", 2.6);
+            if (s->cfg.audio_sound_effects) {
+                settings_play_sfx_throttled(s, ROSIE_SFX_SENT, s->cfg.audio_sound_volume);
+            }
+        }
+    }
+
+    bool animating = s->closing || s->needs_redraw || s->custom_dirty || s->cap_dirty ||
+                     s->enroll_active || s->rename_active || s->iot_disc_busy;
     s->needs_redraw = false;
 
     double target_hub = (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS) ? 1.0 : 0.0;
@@ -6087,6 +6297,53 @@ static gboolean on_key_pressed(
     SettingsApp *s = (SettingsApp *)ud;
     if (s->closing) return TRUE;
     s->needs_redraw = true;
+
+    /* Inline Profile Rename key handling (type name, Backspace, Ctrl+V paste, Enter save, Esc cancel) */
+    if (s->rename_active) {
+        if (keyval == GDK_KEY_Escape) {
+            s->rename_active = false;
+            settings_show_toast(s, "Rename cancelled", 1.2);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+            settings_profile_rename_commit(s);
+            return TRUE;
+        }
+        if ((state & GDK_CONTROL_MASK) && (keyval == GDK_KEY_v || keyval == GDK_KEY_V)) {
+            settings_paste_clip_for(s, CLIP_PASTE_PROF_RENAME);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_BackSpace) {
+            if (s->rename_pristine) {
+                s->rename_buf[0] = '\0';
+                s->rename_pristine = false;
+            } else {
+                size_t len = strlen(s->rename_buf);
+                while (len > 0u) {
+                    len--;
+                    unsigned char b = (unsigned char)s->rename_buf[len];
+                    s->rename_buf[len] = '\0';
+                    if ((b & 0xC0u) != 0x80u) break; /* UTF-8 codepoint boundary */
+                }
+            }
+            return TRUE;
+        }
+        gunichar uc = gdk_keyval_to_unicode(keyval);
+        if (uc >= 0x20u && uc != 0x7fu && g_unichar_isprint(uc) && !(state & GDK_CONTROL_MASK)) {
+            if (s->rename_pristine) {
+                s->rename_buf[0] = '\0';
+                s->rename_pristine = false;
+            }
+            char u8[8] = "";
+            gint n = g_unichar_to_utf8(uc, u8);
+            size_t cur_len = strlen(s->rename_buf);
+            if (n > 0 && cur_len + (size_t)n < sizeof(s->rename_buf) - 1u) {
+                memcpy(s->rename_buf + cur_len, u8, (size_t)n);
+                s->rename_buf[cur_len + (size_t)n] = '\0';
+            }
+        }
+        return TRUE;
+    }
 
     /* Live 5s Mic Enrollment controls (Esc cancels, Enter finishes early once >= 1.5 s captured) */
     if (s->enroll_active) {
@@ -6806,6 +7063,7 @@ int vox_settings_run_ex(const char *config_path, bool start_in_settings) {
     g_mutex_init(&s.probe_mu);
     g_mutex_init(&s.mascot_mu);
     g_mutex_init(&s.enroll_mu);
+    g_mutex_init(&s.iot_disc_mu);
     rosie_mascot_init(&s.debug_mascot, 0);
     const char *dbg_env = g_getenv("ROSIE_DEBUG");
     s.debug_unlocked = (dbg_env && g_strcmp0(dbg_env, "1") == 0);
@@ -6832,6 +7090,7 @@ int vox_settings_run_ex(const char *config_path, bool start_in_settings) {
             g_free(s.config_path);
             vox_paths_clear(&s.paths);
             g_mutex_clear(&s.enroll_mu);
+            g_mutex_clear(&s.iot_disc_mu);
             g_mutex_clear(&s.mascot_mu);
             g_mutex_clear(&s.probe_mu);
             return 0;
@@ -6946,6 +7205,10 @@ int vox_settings_run_ex(const char *config_path, bool start_in_settings) {
         g_thread_join(s.enroll_thread);
         s.enroll_thread = NULL;
     }
+    if (s.iot_disc_thread) {
+        g_thread_join(s.iot_disc_thread);
+        s.iot_disc_thread = NULL;
+    }
     if (s.probe_thread) {
         g_thread_join(s.probe_thread);
         s.probe_thread = NULL;
@@ -6981,8 +7244,10 @@ int vox_settings_run_ex(const char *config_path, bool start_in_settings) {
     free(s.skills_store);
     rosie_spk_vault_clear(&s.spk_vault);
     rosie_iot_config_clear(&s.iot_cfg);
+    rosie_iot_config_clear(&s.iot_disc_out_cfg);
     vox_config_clear(&s.cfg);
     vox_paths_clear(&s.paths);
+    g_mutex_clear(&s.iot_disc_mu);
     g_mutex_clear(&s.enroll_mu);
     g_mutex_clear(&s.mascot_mu);
     g_mutex_clear(&s.probe_mu);
