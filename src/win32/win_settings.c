@@ -25,6 +25,7 @@
 #include "core/rosie_hub_model.h"
 #include "core/rosie_hw.h"
 #include "core/rosie_iot.h"
+#include "core/rosie_os_actions.h"
 #include "core/rosie_physics.h"
 #include "core/rosie_pqc.h"
 #include "core/rosie_qr.h"
@@ -92,7 +93,7 @@ enum {
     WIO_ENROLL_PCM         = (1u << 10)
 };
 
-typedef enum { WOPT_BOOL = 0, WOPT_SLIDER, WOPT_CHOICE } WinOptKind;
+typedef enum { WOPT_BOOL = 0, WOPT_SLIDER, WOPT_CHOICE, WOPT_ACTION } WinOptKind;
 
 typedef enum {
     WOID_NOISE_GATE = 0, WOID_PAUSE_MEDIA, WOID_MIC_GAIN, WOID_CEILING_DB, WOID_PREVIEW_ENABLED, WOID_PREVIEW_INTERVAL,
@@ -100,7 +101,7 @@ typedef enum {
     WOID_PRIMARY_LANG, WOID_SECONDARY_LANG, WOID_PRIMARY_THEME, WOID_SECONDARY_THEME,
     WOID_WAKE_ENABLED, WOID_WAKE_THRESHOLD, WOID_WAKE_VERIFY, WOID_WAKE_COOLDOWN, WOID_AUTO_STOP, WOID_SILENCE_MS, WOID_MAX_WAIT_MS, WOID_AUTO_STOP_TOGGLE,
     WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_TRAILING_SPACE, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
-    WOID_PRIV_INCOGNITO, WOID_PRIV_AUTO_HUSH, WOID_PRIV_IDLE_LOCK, WOID_PRIV_QUIET_HOURS, WOID_PRIV_QUIET_START, WOID_PRIV_QUIET_END, WOID_PRIV_VAULT_PRIV, WOID_PRIV_VAULT_SHARED, WOID_PRIV_AUDIT_VERIFY,
+    WOID_PRIV_INCOGNITO, WOID_PRIV_AUTO_HUSH, WOID_PRIV_IDLE_LOCK, WOID_PRIV_QUIET_HOURS, WOID_PRIV_VAULT_PRIV, WOID_PRIV_VAULT_SHARED, WOID_PRIV_AUDIT_VERIFY,
     WOID_PROF_SELECT, WOID_PROF_ENROLL, WOID_PROF_ROLE, WOID_PROF_LANG, WOID_PROF_VOICE, WOID_PROF_REMOVE,
     WOID_HW_TIER, WOID_REMOVE_MODELS, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
     WOID_SRV_ENABLED, WOID_PAIR_HOST, WOID_PAIR_REMOTE, WOID_PQ_PIN, WOID_BRIDGE_TOKEN, WOID_SRV_PORT, WOID_REM_CODEC, WOID_SRV_WAKE, WOID_SRV_GAME_PAUSE, WOID_REM_FALLBACK,
@@ -171,19 +172,17 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_PRIV_AUTO_HUSH,    "Auto-Hush",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_PRIV_IDLE_LOCK,    "Idle Lock",     WOPT_CHOICE,   0.0,    4.0,   1.0, false },
         { WOID_PRIV_QUIET_HOURS,  "Quiet Hours",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_PRIV_QUIET_START,  "Quiet Start",   WOPT_SLIDER,   0.0,   23.0,   1.0, false },
-        { WOID_PRIV_QUIET_END,    "Quiet End",     WOPT_SLIDER,   0.0,   23.0,   1.0, false },
-        { WOID_PRIV_VAULT_PRIV,   "Private Vault", WOPT_CHOICE,   0.0,    0.0,   1.0, false },
-        { WOID_PRIV_VAULT_SHARED, "Shared Vault",  WOPT_CHOICE,   0.0,    0.0,   1.0, false },
-        { WOID_PRIV_AUDIT_VERIFY, "Audit Log",     WOPT_CHOICE,   0.0,    0.0,   1.0, false },
-    }, 9 },
+        { WOID_PRIV_VAULT_PRIV,   "Private Vault", WOPT_ACTION,   0.0,    0.0,   1.0, false },
+        { WOID_PRIV_VAULT_SHARED, "Shared Vault",  WOPT_ACTION,   0.0,    0.0,   1.0, false },
+        { WOID_PRIV_AUDIT_VERIFY, "Audit Log",     WOPT_ACTION,   0.0,    0.0,   1.0, false },
+    }, 7 },
     { "Profiles", {
         { WOID_PROF_SELECT,       "Profile",       WOPT_CHOICE,   0.0,    0.0,   1.0, false },
-        { WOID_PROF_ENROLL,       "Enroll Voice",  WOPT_CHOICE,   0.0,    0.0,   1.0, false },
+        { WOID_PROF_ENROLL,       "Enroll",        WOPT_ACTION,   0.0,    0.0,   1.0, false },
         { WOID_PROF_ROLE,         "Role",          WOPT_CHOICE,   0.0,    3.0,   1.0, false },
         { WOID_PROF_LANG,         "Language",      WOPT_CHOICE,   0.0,   10.0,   1.0, false },
-        { WOID_PROF_VOICE,        "TTS Voice",     WOPT_CHOICE,   0.0,    5.0,   1.0, false },
-        { WOID_PROF_REMOVE,       "Remove",        WOPT_CHOICE,   0.0,    1.0,   1.0, false },
+        { WOID_PROF_VOICE,        "Voice",         WOPT_CHOICE,   0.0,    5.0,   1.0, false },
+        { WOID_PROF_REMOVE,       "Remove",        WOPT_ACTION,   0.0,    0.0,   1.0, false },
     }, 6 },
     /* ---- Scope 1: System Engine Settings (indices 7..9) ---- */
     { "Model", {
@@ -198,24 +197,24 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_GAME_MODE,         "Game Mode",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
     }, 9 },
     { "Network", {
-        { WOID_SRV_ENABLED,       "Host Server",    WOPT_BOOL,    0.0,    1.0,   1.0, false },
-        { WOID_PAIR_HOST,         "Pair Device",    WOPT_CHOICE,  0.0,    3.0,   1.0, false },
-        { WOID_PAIR_REMOTE,       "Connect Remote", WOPT_CHOICE,  0.0,    2.0,   1.0, false },
-        { WOID_PQ_PIN,            "PQ Pairing PIN", WOPT_CHOICE,  0.0,    2.0,   1.0, false },
-        { WOID_BRIDGE_TOKEN,      "Bridge Token",   WOPT_CHOICE,  0.0,    0.0,   1.0, false },
-        { WOID_SRV_PORT,          "Server Port",    WOPT_SLIDER, 7000.0, 9000.0, 10.0, false },
-        { WOID_REM_CODEC,         "Remote Codec",   WOPT_CHOICE,  0.0,    2.0,   1.0, false },
-        { WOID_SRV_WAKE,          "Remote Wake",    WOPT_BOOL,    0.0,    1.0,   1.0, false },
-        { WOID_SRV_GAME_PAUSE,    "Game Pause",     WOPT_BOOL,    0.0,    1.0,   1.0, false },
-        { WOID_REM_FALLBACK,      "Auto Fallback",  WOPT_BOOL,    0.0,    1.0,   1.0, false },
+        { WOID_SRV_ENABLED,       "Host Server",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_PAIR_HOST,         "Pair Device",   WOPT_CHOICE,   0.0,    3.0,   1.0, false },
+        { WOID_PAIR_REMOTE,       "Connect",       WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_PQ_PIN,            "PQ PIN",        WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_BRIDGE_TOKEN,      "Bridge Token",  WOPT_ACTION,   0.0,    0.0,   1.0, false },
+        { WOID_SRV_PORT,          "Port",          WOPT_SLIDER, 7000.0, 9000.0, 10.0, false },
+        { WOID_REM_CODEC,         "Codec",         WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_SRV_WAKE,          "Remote Wake",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_SRV_GAME_PAUSE,    "Game Pause",    WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_REM_FALLBACK,      "Fallback",      WOPT_BOOL,     0.0,    1.0,   1.0, false },
     }, 10 },
     { "Smart Home", {
-        { WOID_IOT_BACKEND,       "Backend",        WOPT_CHOICE,  0.0,    2.0,   1.0, false },
-        { WOID_IOT_HOST,          "Host / URL",     WOPT_CHOICE,  0.0,    1.0,   1.0, false },
-        { WOID_IOT_PORT,          "MQTT Port",      WOPT_CHOICE,  0.0,    3.0,   1.0, false },
-        { WOID_IOT_TOKEN,         "Auth Token",     WOPT_CHOICE,  0.0,    1.0,   1.0, false },
-        { WOID_IOT_DEVICES,       "Devices",        WOPT_CHOICE,  0.0,    0.0,   1.0, false },
-        { WOID_IOT_OPEN_CFG,      "IoT Config",     WOPT_CHOICE,  0.0,    0.0,   1.0, false },
+        { WOID_IOT_BACKEND,       "Backend",       WOPT_CHOICE,   0.0,    2.0,   1.0, false },
+        { WOID_IOT_HOST,          "Host / URL",    WOPT_CHOICE,   0.0,    1.0,   1.0, false },
+        { WOID_IOT_PORT,          "Port",          WOPT_CHOICE,   0.0,    3.0,   1.0, false },
+        { WOID_IOT_TOKEN,         "Secret",        WOPT_CHOICE,   0.0,    1.0,   1.0, false },
+        { WOID_IOT_DEVICES,       "Devices",       WOPT_CHOICE,   0.0,    0.0,   1.0, false },
+        { WOID_IOT_OPEN_CFG,      "IoT Config",    WOPT_ACTION,   0.0,    0.0,   1.0, false },
     }, 6 },
 };
 
@@ -253,20 +252,19 @@ static const int         kDiskVals[]      = { 0, 50, 100, 250, 500, 1000, 5000, 
 static const char *const kDiskLabels[]    = { "Off", "50", "100", "250", "500", "1000", "5000", "50k" };
 
 static const int         kIdleLockVals[]     = { 0, 5, 10, 30, 60 };
-static const char *const kIdleLockLabels[]   = { "Off", "5 min", "10 min", "30 min", "60 min" };
+static const char *const kIdleLockLabels[]   = { "Off", "5m", "10m", "30m", "60m" };
 static const RosieRole   kProfRoles[]        = { ROSIE_ROLE_OWNER, ROSIE_ROLE_TRUSTED, ROSIE_ROLE_CONTACT, ROSIE_ROLE_SANDBOX };
 static const char *const kProfRoleLabels[]   = { "Owner", "Trusted", "Contact", "Sandbox" };
 static const char *const kProfLangCodes[]    = { "", "en", "tr", "de", "fr", "es", "it", "pt", "ja", "ko", "zh" };
 static const char *const kProfLangLabels[]   = { "Auto", "EN", "TR", "DE", "FR", "ES", "IT", "PT", "JA", "KO", "ZH" };
 static const char *const kProfVoiceCodes[]   = { "", "F1", "F2", "F3", "M1", "M2" };
 static const char *const kProfVoiceLabels[]  = { "Default", "F1", "F2", "F3", "M1", "M2" };
-static const char *const kProfRmLabels[]     = { "Keep", "Delete Profile" };
 static const char *const kPqPinLabels[]      = { "Copy PIN", "Rotate PIN", "Clear PIN" };
-static const char *const kIotBackendLabels[] = { "Off", "MQTT", "Home Assistant" };
-static const char *const kIotHostLabels[]    = { "Paste Host/URL", "Clear" };
+static const char *const kIotBackendLabels[] = { "Off", "MQTT", "Home Asst" };
+static const char *const kIotHostLabels[]    = { "Paste Host", "Clear" };
 static const int         kIotPortVals[]      = { 1883, 8883, 1884, 8884 };
 static const char *const kIotPortLabels[]    = { "1883", "8883 (TLS)", "1884", "8884" };
-static const char *const kIotTokenLabels[]   = { "Paste Token", "Clear Token" };
+static const char *const kIotTokenLabels[]   = { "Paste Token", "Clear" };
 
 typedef struct {
     HWND                      hwnd;
@@ -290,8 +288,7 @@ typedef struct {
     int                       pair_remote_idx;
     int                       pq_pin_idx;
     int                       prof_idx;
-    int                       prof_rm_idx;
-    bool                      prof_rm_owner_armed;
+    bool                      prof_rm_armed;
     int                       iot_host_idx;
     int                       iot_tok_idx;
     int                       iot_dev_idx;
@@ -357,6 +354,9 @@ typedef struct {
     double                    hub_slot_cx[ROSIE_HUB_PILLAR_COUNT];
     double                    hub_base_w[ROSIE_HUB_PILLAR_COUNT];
     bool                      hub_w_measured;
+    double                    hub_act_slot_cx[8];
+    int                       hub_act_slot_cnt;
+    double                    hub_act_slot_y;
     int                       last_rosie_cat;
     int                       last_sys_cat;
     char                      toast_msg[192];
@@ -377,6 +377,9 @@ typedef struct {
     double                    cat_slot_cx[SET_CAT_COUNT];
     double                    cat_base_w[SET_CAT_COUNT];
     bool                      cat_w_measured;
+    double                    opt_slot_cx[SET_MAX_OPTS];
+    int                       opt_slot_cnt;
+    double                    opt_slot_y;
     double                    last_pill_x0, last_pill_y0, last_pill_w;
 
     bool                      custom_studio;
@@ -716,9 +719,9 @@ static int opt_choice_count(const WinSettings *s, WinOptId id) {
         case WOID_PRIMARY_LANG: case WOID_SECONDARY_LANG: return 10;
         case WOID_PROF_LANG: return 11;
         case WOID_HIST_RAM: case WOID_HIST_DISK: return 8;
-        case WOID_REMOVE_MODELS: case WOID_PROF_REMOVE: case WOID_IOT_HOST: case WOID_IOT_TOKEN: return 2;
+        case WOID_REMOVE_MODELS: case WOID_IOT_HOST: case WOID_IOT_TOKEN: return 2;
         case WOID_PRIV_VAULT_PRIV: case WOID_PRIV_VAULT_SHARED: case WOID_PRIV_AUDIT_VERIFY:
-        case WOID_PROF_ENROLL: case WOID_BRIDGE_TOKEN: case WOID_IOT_OPEN_CFG: return 1;
+        case WOID_PROF_ENROLL: case WOID_PROF_REMOVE: case WOID_BRIDGE_TOKEN: case WOID_IOT_OPEN_CFG: return 1;
         case WOID_PROF_SELECT:
             return (s && s->spk_vault.count > 0u) ? (int)s->spk_vault.count : 1;
         case WOID_IOT_DEVICES:
@@ -762,7 +765,7 @@ static void opt_choice_label(const WinSettings *s, WinOptId id, int idx, char *b
         case WOID_PROF_ROLE: rosie_strlcpy(buf, kProfRoleLabels[iclamp(idx, 0, 3)], cap); return;
         case WOID_PROF_LANG: rosie_strlcpy(buf, kProfLangLabels[iclamp(idx, 0, 10)], cap); return;
         case WOID_PROF_VOICE: rosie_strlcpy(buf, kProfVoiceLabels[iclamp(idx, 0, 5)], cap); return;
-        case WOID_PROF_REMOVE: rosie_strlcpy(buf, kProfRmLabels[iclamp(idx, 0, 1)], cap); return;
+        case WOID_PROF_REMOVE: rosie_strlcpy(buf, "Delete", cap); return;
         case WOID_PQ_PIN: rosie_strlcpy(buf, kPqPinLabels[iclamp(idx, 0, 2)], cap); return;
         case WOID_BRIDGE_TOKEN: rosie_strlcpy(buf, "Copy Token", cap); return;
         case WOID_IOT_BACKEND: rosie_strlcpy(buf, kIotBackendLabels[iclamp(idx, 0, 2)], cap); return;
@@ -862,8 +865,6 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
             return (double)best;
         }
         case WOID_PRIV_QUIET_HOURS: return c->privacy_quiet_hours ? 1.0 : 0.0;
-        case WOID_PRIV_QUIET_START: return (double)iclamp(c->privacy_quiet_start_hour, 0, 23);
-        case WOID_PRIV_QUIET_END:   return (double)iclamp(c->privacy_quiet_end_hour, 0, 23);
         case WOID_PRIV_VAULT_PRIV:
         case WOID_PRIV_VAULT_SHARED:
         case WOID_PRIV_AUDIT_VERIFY: return 0.0;
@@ -886,7 +887,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
             for (int i = 1; i < 6; i++) if (rosie_str_ieq(kProfVoiceCodes[i], pr->tts_voice)) return (double)i;
             return 0.0;
         }
-        case WOID_PROF_REMOVE:      return (double)iclamp(s->prof_rm_idx, 0, 1);
+        case WOID_PROF_REMOVE:      return 0.0;
         case WOID_SRV_ENABLED:      return c->server_enabled ? 1.0 : 0.0;
         case WOID_PAIR_HOST:        return (double)iclamp(s->pair_host_idx, 0, 3);
         case WOID_PAIR_REMOTE:      return (double)iclamp(s->pair_remote_idx, 0, 2);
@@ -916,9 +917,15 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
 
 static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, char *buf, size_t cap) {
     if (opt->id == WOID_PRIV_AUDIT_VERIFY) {
-        if (!s->hub_status.audit_present) rosie_strlcpy(buf, "No Log", cap);
+        if (!s->hub_status.audit_present) rosie_strlcpy(buf, "Clean", cap);
         else if (s->hub_status.audit_ok)  snprintf(buf, cap, "OK (%zu)", s->hub_status.audit_entries);
         else                              snprintf(buf, cap, "Alert L%zu", s->hub_status.audit_bad_line);
+        return;
+    }
+    if (opt->id == WOID_PROF_SELECT) {
+        const RosieSpeakerProfile *pr = active_profile(s);
+        if (!pr) rosie_strlcpy(buf, "0 profiles", cap);
+        else     snprintf(buf, cap, "%.14s \xC2\xB7 %s", pr->name, kProfRoleLabels[role_to_choice_idx(pr->role)]);
         return;
     }
     if (opt->id == WOID_PQ_PIN) {
@@ -927,7 +934,7 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
         return;
     }
     if (opt->id == WOID_BRIDGE_TOKEN) {
-        rosie_strlcpy(buf, s->hub_status.bridge_token_present ? "Ready" : "None", cap);
+        rosie_strlcpy(buf, s->hub_status.bridge_token_present ? "Copy" : "Missing", cap);
         return;
     }
     if (opt->id == WOID_IOT_HOST) {
@@ -943,6 +950,17 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
     if (opt->id == WOID_IOT_DEVICES) {
         if (s->iot_cfg.device_count == 0u) rosie_strlcpy(buf, "0 Devices", cap);
         else snprintf(buf, cap, "%zu %s", s->iot_cfg.device_count, s->iot_cfg.device_count == 1u ? "Device" : "Devices");
+        return;
+    }
+    if (opt->kind == WOPT_ACTION) {
+        switch (opt->id) {
+            case WOID_PRIV_VAULT_PRIV:
+            case WOID_PRIV_VAULT_SHARED:
+            case WOID_IOT_OPEN_CFG: rosie_strlcpy(buf, "Open", cap); break;
+            case WOID_PROF_ENROLL:  rosie_strlcpy(buf, "5s Mic", cap); break;
+            case WOID_PROF_REMOVE:  rosie_strlcpy(buf, s->prof_rm_armed ? "Confirm" : "Delete", cap); break;
+            default:                rosie_strlcpy(buf, "Run", cap); break;
+        }
         return;
     }
 
@@ -963,8 +981,6 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
         case WOID_WAKE_COOLDOWN:
         case WOID_SILENCE_MS:
         case WOID_MAX_WAIT_MS:      snprintf(buf, cap, "%.1f s", v / 1000.0); break;
-        case WOID_PRIV_QUIET_START:
-        case WOID_PRIV_QUIET_END:   snprintf(buf, cap, "%02d:00", iclamp((int)lrint(v), 0, 23)); break;
         case WOID_SRV_PORT:         snprintf(buf, cap, "%.0f", v); break;
         default:                    snprintf(buf, cap, "%.1f", v); break;
     }
@@ -1043,26 +1059,6 @@ static bool win_path_is_safe_local(const char *utf8_path) {
         if (*q < 0x20u) return false;
     }
     return true;
-}
-
-static bool win_open_local_dir(const char *utf8_dir) {
-    if (!win_path_is_safe_local(utf8_dir)) return false;
-    int wl = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_dir, -1, NULL, 0);
-    if (wl <= 1) return false;
-    wchar_t *wdir = (wchar_t *)malloc((size_t)wl * sizeof(wchar_t));
-    if (!wdir) return false;
-    bool ok = false;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_dir, -1, wdir, wl) > 0) {
-        DWORD attrs = GetFileAttributesW(wdir);
-        if (attrs != INVALID_FILE_ATTRIBUTES &&
-            (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u &&
-            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0u) {
-            HINSTANCE hi = ShellExecuteW(NULL, L"explore", wdir, NULL, NULL, SW_SHOWNORMAL);
-            ok = ((INT_PTR)hi > 32);
-        }
-    }
-    free(wdir);
-    return ok;
 }
 
 static bool win_open_local_file(const char *utf8_file) {
@@ -1418,6 +1414,8 @@ static void win_start_enroll(WinSettings *s) {
         win_set_toast(s, "Out of memory for voice enrollment");
         return;
     }
+    s->editing = false;
+    s->custom_studio = false;
     rosie_mutex_lock(&s->enroll_mu);
     free(s->enroll_pcm);
     s->enroll_pcm     = buf;
@@ -1487,9 +1485,13 @@ static void win_finish_enroll(WinSettings *s, bool cancelled) {
     win_set_toast(s, "Computing voiceprint\xE2\x80\xA6");
 }
 
-static void win_enter_settings_scope(WinSettings *s, bool system_engine, int explicit_cat) {
+static void win_enter_settings_scope(WinSettings *s, bool system_engine, int explicit_cat, bool keep_return_pillar) {
     if (!s) return;
+    RosieHubPillar prev_pillar = s->hub_nav.selected_pillar;
     rosie_hub_nav_enter_settings_tab(&s->hub_nav, system_engine);
+    if (keep_return_pillar) {
+        s->hub_nav.selected_pillar = prev_pillar;
+    }
     int target = explicit_cat;
     if (target < 0) {
         target = system_engine ? s->last_sys_cat : s->last_rosie_cat;
@@ -1504,6 +1506,7 @@ static void win_enter_settings_scope(WinSettings *s, bool system_engine, int exp
     s->editing       = false;
     s->custom_studio = false;
     s->focus_rail    = false;
+    s->prof_rm_armed = false;
     s->pill_kick.velocity += 95.0;
     rosie_spring_reset(&s->cat_lens, (double)(target - s0));
     rosie_spring_reset(&s->opt_spring, (double)s->opt_idx[target]);
@@ -1523,61 +1526,6 @@ static void win_switch_hub_pillar(WinSettings *s, RosieHubPillar next_pillar, in
     s->pill_kick.velocity += 105.0;
     rosie_spring_reset(&s->hub_act_spring, (double)s->hub_nav.selected_action);
     rosie_spring_reset(&s->hub_swap_spring, 0.0);
-}
-
-static void win_cycle_active_profile_role(WinSettings *s) {
-    const RosieSpeakerProfile *pr = active_profile(s);
-    if (!pr) {
-        win_set_toast(s, "No profiles yet — choose Enroll Voice (5s Mic)");
-        return;
-    }
-    char pname[64];
-    rosie_strlcpy(pname, pr->name, sizeof(pname));
-    int next_idx = (role_to_choice_idx(pr->role) + 1) % 4;
-    if (rosie_spk_vault_set_role(&s->spk_vault, pname, kProfRoles[next_idx])) {
-        win_io_queue_save_vault(s);
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%s  \xC2\xB7  Role -> %s", pname, kProfRoleLabels[next_idx]);
-        win_set_toast(s, msg);
-    }
-}
-
-static void win_cycle_active_profile_lang(WinSettings *s) {
-    const RosieSpeakerProfile *pr = active_profile(s);
-    if (!pr) {
-        win_set_toast(s, "No profiles yet — choose Enroll Voice (5s Mic)");
-        return;
-    }
-    char pname[64];
-    rosie_strlcpy(pname, pr->name, sizeof(pname));
-    int cur = 0;
-    for (int i = 1; i < 11; i++) if (rosie_str_ieq(kProfLangCodes[i], pr->preferred_lang)) { cur = i; break; }
-    int nxt = (cur + 1) % 11;
-    if (rosie_spk_vault_set_prefs(&s->spk_vault, pname, kProfLangCodes[nxt], NULL)) {
-        win_io_queue_save_vault(s);
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%s  \xC2\xB7  Language -> %s", pname, kProfLangLabels[nxt]);
-        win_set_toast(s, msg);
-    }
-}
-
-static void win_cycle_active_profile_voice(WinSettings *s) {
-    const RosieSpeakerProfile *pr = active_profile(s);
-    if (!pr) {
-        win_set_toast(s, "No profiles yet — choose Enroll Voice (5s Mic)");
-        return;
-    }
-    char pname[64];
-    rosie_strlcpy(pname, pr->name, sizeof(pname));
-    int cur = 0;
-    for (int i = 1; i < 6; i++) if (rosie_str_ieq(kProfVoiceCodes[i], pr->tts_voice)) { cur = i; break; }
-    int nxt = (cur + 1) % 6;
-    if (rosie_spk_vault_set_prefs(&s->spk_vault, pname, NULL, kProfVoiceCodes[nxt])) {
-        win_io_queue_save_vault(s);
-        char msg[128];
-        snprintf(msg, sizeof(msg), "%s  \xC2\xB7  TTS Voice -> %s", pname, kProfVoiceLabels[nxt]);
-        win_set_toast(s, msg);
-    }
 }
 
 static void win_exec_pq_pin(WinSettings *s) {
@@ -1615,33 +1563,28 @@ static void win_exec_pq_pin(WinSettings *s) {
 }
 
 static void win_exec_prof_remove(WinSettings *s) {
-    if (!s || s->prof_rm_idx != 1) {
-        if (s) s->prof_rm_owner_armed = false;
-        return;
-    }
+    if (!s) return;
     const RosieSpeakerProfile *pr = active_profile(s);
     if (!pr) {
-        win_set_toast(s, "No profile selected to remove");
+        s->prof_rm_armed = false;
+        win_set_toast(s, "No profile selected");
         return;
     }
-    int owner_cnt = 0;
-    for (size_t i = 0u; i < s->spk_vault.count; i++) {
-        if (s->spk_vault.items[i].role == ROSIE_ROLE_OWNER) owner_cnt++;
-    }
-    if (pr->role == ROSIE_ROLE_OWNER && owner_cnt <= 1 && !s->prof_rm_owner_armed) {
-        s->prof_rm_owner_armed = true;
-        win_set_toast(s, "Sole Owner — press Enter again to confirm removal");
+    if (!s->prof_rm_armed) {
+        s->prof_rm_armed = true;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Press again to remove %.40s", pr->name);
+        win_set_toast(s, msg);
         return;
     }
     char pname[64];
     rosie_strlcpy(pname, pr->name, sizeof(pname));
-    s->prof_rm_owner_armed = false;
-    s->prof_rm_idx = 0;
+    s->prof_rm_armed = false;
     if (rosie_spk_vault_delete(&s->spk_vault, pname)) {
         if (s->prof_idx >= (int)s->spk_vault.count && s->prof_idx > 0) s->prof_idx--;
         win_io_queue_save_vault(s);
         char msg[128];
-        snprintf(msg, sizeof(msg), "Removed profile '%s'", pname);
+        snprintf(msg, sizeof(msg), "Removed \xC2\xB7 %s", pname);
         win_set_toast(s, msg);
     }
 }
@@ -1729,6 +1672,7 @@ static bool win_exec_single_action_opt(WinSettings *s, WinOptId id) {
         case WOID_PRIV_VAULT_SHARED: win_io_post(s, WIO_OPEN_VAULT_SHARED); return true;
         case WOID_PRIV_AUDIT_VERIFY: win_io_post(s, WIO_VERIFY_AUDIT);      return true;
         case WOID_PROF_ENROLL:       win_start_enroll(s);                   return true;
+        case WOID_PROF_REMOVE:       win_exec_prof_remove(s);               return true;
         case WOID_BRIDGE_TOKEN:      win_io_post(s, WIO_COPY_BRIDGE_TOK);   return true;
         case WOID_IOT_OPEN_CFG:      win_io_post(s, WIO_OPEN_IOT_CFG);      return true;
         default:                     return false;
@@ -1741,13 +1685,8 @@ static void win_exec_hub_action(WinSettings *s, RosieHubActionId act) {
     switch (act) {
         case ROSIE_HUB_ACT_CHAT_START:
         case ROSIE_HUB_ACT_CHAT_SCREEN:
-        case ROSIE_HUB_ACT_CHAT_PANIC_LOCK:
             if (s->on_hub_action) s->on_hub_action(act, s->on_changed_ud);
             settings_begin_close(s);
-            break;
-        case ROSIE_HUB_ACT_CHAT_WORKFLOWS:
-            if (s->on_hub_action) s->on_hub_action(act, s->on_changed_ud);
-            win_set_toast(s, "Opened Workflows folder");
             break;
         case ROSIE_HUB_ACT_CHAT_INCOGNITO:
             if (s->cfg) {
@@ -1755,9 +1694,7 @@ static void win_exec_hub_action(WinSettings *s, RosieHubActionId act) {
                 if (s->config_path) rosie_config_save_privacy(s->config_path, s->cfg);
                 if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
                 win_io_post(s, WIO_REFRESH_STATUS);
-                win_set_toast(s, s->cfg->privacy_incognito
-                    ? "Incognito On  \xC2\xB7  Zero local disk writes"
-                    : "Incognito Off  \xC2\xB7  Normal privacy mode");
+                win_set_toast(s, s->cfg->privacy_incognito ? "Incognito \xC2\xB7 On" : "Incognito \xC2\xB7 Off");
             }
             break;
         case ROSIE_HUB_ACT_MEETING_START:
@@ -1781,7 +1718,7 @@ static void win_exec_hub_action(WinSettings *s, RosieHubActionId act) {
                 if (s->config_path) rosie_config_write_string(s->config_path, "meeting", "subtitles", mname);
                 if (s->on_changed) s->on_changed(s->cfg, s->on_changed_ud);
                 char msg[96];
-                snprintf(msg, sizeof(msg), "Live Subtitles  \xC2\xB7  %s", mname);
+                snprintf(msg, sizeof(msg), "Subtitles \xC2\xB7 %s", mname);
                 win_set_toast(s, msg);
             }
             break;
@@ -1797,29 +1734,15 @@ static void win_exec_hub_action(WinSettings *s, RosieHubActionId act) {
         case ROSIE_HUB_ACT_VAULT_VERIFY_AUDIT:
             win_io_post(s, WIO_VERIFY_AUDIT);
             break;
-        case ROSIE_HUB_ACT_VAULT_COPY_BRIDGE_TOKEN:
-            win_io_post(s, WIO_COPY_BRIDGE_TOK);
-            break;
         case ROSIE_HUB_ACT_PROFILE_MANAGE:
-            win_enter_settings_scope(s, false, SET_CAT_PROFILES);
+            s->opt_idx[SET_CAT_PROFILES] = 0;
+            win_enter_settings_scope(s, false, SET_CAT_PROFILES, true);
             break;
         case ROSIE_HUB_ACT_PROFILE_ENROLL:
             win_start_enroll(s);
             break;
-        case ROSIE_HUB_ACT_PROFILE_CYCLE_ROLE:
-            win_cycle_active_profile_role(s);
-            break;
-        case ROSIE_HUB_ACT_PROFILE_CYCLE_LANG:
-            win_cycle_active_profile_lang(s);
-            break;
-        case ROSIE_HUB_ACT_PROFILE_CYCLE_VOICE:
-            win_cycle_active_profile_voice(s);
-            break;
         case ROSIE_HUB_ACT_SETTINGS_ROSIE:
-            win_enter_settings_scope(s, false, -1);
-            break;
-        case ROSIE_HUB_ACT_SETTINGS_SYSTEM:
-            win_enter_settings_scope(s, true, -1);
+            win_enter_settings_scope(s, false, -1, false);
             break;
         default:
             break;
@@ -2158,6 +2081,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             if (p) rosie_config_write_key(p, "preview", "interval_ms", tval);
             break;
         case WOID_POSITION: {
+            if (s->hub_nav.screen != ROSIE_HUB_SCREEN_SETTINGS || s->enroll_active) return;
             int idx = iclamp((int)lrint(raw_val), 0, 6);
             s->cfg->position = (RosiePosition)idx;
             snprintf(tval, sizeof(tval), "\"%s\"", kPosNames[idx]);
@@ -2452,25 +2376,18 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             if (p) rosie_config_save_privacy(p, s->cfg);
             win_io_post(s, WIO_REFRESH_STATUS);
             break;
-        case WOID_PRIV_QUIET_START:
-            s->cfg->privacy_quiet_start_hour = iclamp((int)lrint(raw_val), 0, 23);
-            if (p) rosie_config_save_privacy(p, s->cfg);
-            break;
-        case WOID_PRIV_QUIET_END:
-            s->cfg->privacy_quiet_end_hour = iclamp((int)lrint(raw_val), 0, 23);
-            if (p) rosie_config_save_privacy(p, s->cfg);
-            break;
         case WOID_PRIV_VAULT_PRIV:
         case WOID_PRIV_VAULT_SHARED:
         case WOID_PRIV_AUDIT_VERIFY:
         case WOID_PROF_ENROLL:
+        case WOID_PROF_REMOVE:
         case WOID_BRIDGE_TOKEN:
         case WOID_IOT_OPEN_CFG:
             break;
         case WOID_PROF_SELECT:
             if (s->spk_vault.count > 0u) {
                 s->prof_idx = iclamp((int)lrint(raw_val), 0, (int)s->spk_vault.count - 1);
-                s->prof_rm_owner_armed = false;
+                s->prof_rm_armed = false;
             }
             break;
         case WOID_PROF_ROLE: {
@@ -2511,10 +2428,6 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             }
             break;
         }
-        case WOID_PROF_REMOVE:
-            s->prof_rm_idx = iclamp((int)lrint(raw_val), 0, 1);
-            if (s->prof_rm_idx == 0) s->prof_rm_owner_armed = false;
-            break;
         case WOID_SRV_ENABLED:
             s->cfg->server_enabled = (raw_val > 0.5);
             if (p) rosie_config_write_key(p, "server", "enabled", s->cfg->server_enabled ? "true" : "false");
@@ -2586,6 +2499,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
 static void settings_step_value(WinSettings *s, int dir) {
     const WinSettingOpt *opt = current_opt(s);
     double cur = opt_get_value(s, opt->id);
+    if (opt->kind == WOPT_ACTION) return;
     if (opt->kind == WOPT_BOOL) settings_save_and_apply(s, opt, cur > 0.5 ? 0.0 : 1.0);
     else if (opt->kind == WOPT_CHOICE) {
         int n = opt_choice_count(s, opt->id);
@@ -2594,6 +2508,27 @@ static void settings_step_value(WinSettings *s, int dir) {
     } else {
         settings_save_and_apply(s, opt, dclamp(cur + (double)dir * opt->step_v, opt->min_v, opt->max_v));
     }
+}
+
+static void win_activate_current_opt(WinSettings *s, bool is_enter_or_click) {
+    if (!s || s->hub_nav.screen != ROSIE_HUB_SCREEN_SETTINGS || s->enroll_active) return;
+    const WinSettingOpt *opt = current_opt(s);
+    if (!opt) return;
+    if (opt->kind == WOPT_ACTION) {
+        if (win_exec_single_action_opt(s, opt->id)) {
+            s->pill_kick.velocity += 70.0;
+        }
+        return;
+    }
+    if (opt->kind == WOPT_BOOL && is_enter_or_click) {
+        settings_step_value(s, +1);
+        return;
+    }
+    s->editing = true;
+    if (opt->id == WOID_CAPTIONS) s->cap_row = 0;
+    if (opt->id == WOID_PAIR_HOST) { s->net_action_msg[0] = '\0'; win_settings_refresh_pair_qr(s); }
+    rosie_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
+    sync_mic_meter(s);
 }
 
 /* ---------- GPU Previews & Rendering ---------- */
@@ -2721,38 +2656,14 @@ static void hub_action_badge(const WinSettings *s, RosieHubActionId id, char *bu
     buf[0] = '\0';
     if (!s) return;
     switch (id) {
-        case ROSIE_HUB_ACT_CHAT_INCOGNITO:
-            rosie_strlcpy(buf, (s->cfg && s->cfg->privacy_incognito) ? "On" : "Off", cap);
-            break;
         case ROSIE_HUB_ACT_MEETING_SUBTITLES:
             rosie_strlcpy(buf, s->cfg ? rosie_subtitle_mode_name(s->cfg->meeting_subtitles) : "off", cap);
             break;
         case ROSIE_HUB_ACT_VAULT_VERIFY_AUDIT:
-            if (!s->hub_status.audit_present) rosie_strlcpy(buf, "No Log", cap);
+            if (!s->hub_status.audit_present) rosie_strlcpy(buf, "Clean", cap);
             else if (s->hub_status.audit_ok)  snprintf(buf, cap, "OK \xC2\xB7 %zu", s->hub_status.audit_entries);
             else                              snprintf(buf, cap, "Alert L%zu", s->hub_status.audit_bad_line);
             break;
-        case ROSIE_HUB_ACT_VAULT_COPY_BRIDGE_TOKEN:
-            rosie_strlcpy(buf, s->hub_status.bridge_token_present ? "Ready" : "Not Set", cap);
-            break;
-        case ROSIE_HUB_ACT_PROFILE_CYCLE_ROLE: {
-            const RosieSpeakerProfile *pr = active_profile(s);
-            if (pr) rosie_strlcpy(buf, kProfRoleLabels[role_to_choice_idx(pr->role)], cap);
-            else    rosie_strlcpy(buf, "No Profile", cap);
-            break;
-        }
-        case ROSIE_HUB_ACT_PROFILE_CYCLE_LANG: {
-            const RosieSpeakerProfile *pr = active_profile(s);
-            if (pr) rosie_strlcpy(buf, pr->preferred_lang[0] ? pr->preferred_lang : "Auto", cap);
-            else    rosie_strlcpy(buf, "No Profile", cap);
-            break;
-        }
-        case ROSIE_HUB_ACT_PROFILE_CYCLE_VOICE: {
-            const RosieSpeakerProfile *pr = active_profile(s);
-            if (pr) rosie_strlcpy(buf, pr->tts_voice[0] ? pr->tts_voice : "Default", cap);
-            else    rosie_strlcpy(buf, "No Profile", cap);
-            break;
-        }
         default:
             break;
     }
@@ -2760,18 +2671,24 @@ static void hub_action_badge(const WinSettings *s, RosieHubActionId id, char *bu
 
 static void draw_hub_action_row_pass(
     WinSettings *s, RosieHubPillar pillar, double act_val, float opt_cx, float wheel_y, bool above,
-    RosieGlowRgb ac, float alpha, float x_shift, float extra_blur, float row_scale, float foc_a
+    RosieGlowRgb ac, float alpha, float x_shift, float extra_blur, float row_scale, float foc_a,
+    bool record_hit
 ) {
     if (alpha <= 0.01f) return;
     size_t cnt = rosie_hub_pillar_action_count(pillar);
+    if (record_hit) {
+        s->hub_act_slot_cnt = (int)(cnt < 8u ? cnt : 8u);
+        s->hub_act_slot_y   = (double)wheel_y;
+    }
     for (size_t idx = 0u; idx < cnt; idx++) {
         const RosieHubActionMeta *am = rosie_hub_pillar_action(pillar, idx);
         if (!am) continue;
         double rel = (double)idx - act_val;
         double d   = fabs(rel);
+        float ox   = opt_cx + (float)(rel * SET_HUB_OPT_SPACING) + x_shift;
+        if (record_hit && idx < 8u) s->hub_act_slot_cx[idx] = (double)ox;
         if (d > 2.8) continue;
 
-        float ox     = opt_cx + (float)(rel * SET_HUB_OPT_SPACING) + x_shift;
         double focus = exp(-d * d * 2.0);
         float sc     = (float)(0.82 + 0.18 * focus) * row_scale;
         float d_sig  = (float)dclamp((d - 0.72) / 1.25, 0.0, 1.0) * 2.2f;
@@ -2783,13 +2700,17 @@ static void draw_hub_action_row_pass(
             rosie_gpu_draw_aura(s->gpu, ox, wheel_y, 76.0f, 20.0f, tint, alpha * (float)focus * foc_a);
         }
 
+        const char *lbl = am->label;
+        if (am->id == ROSIE_HUB_ACT_CHAT_INCOGNITO && s->cfg && s->cfg->privacy_incognito) {
+            lbl = "Incognito \xC2\xB7 On";
+        }
         char badge[48];
         hub_action_badge(s, am->id, badge, sizeof(badge));
         float label_y = badge[0] ? (wheel_y - (above ? 7.0f : -7.0f)) : wheel_y;
         float lr = am->destructive ? (float)(0.94 + 0.06 * focus) : 0.98f;
         float lg = am->destructive ? (float)(0.74 - 0.18 * focus) : 0.99f;
         float lb = am->destructive ? (float)(0.76 - 0.18 * focus) : 1.00f;
-        rosie_gpu_draw_text(s->gpu, am->label, ox, label_y,
+        rosie_gpu_draw_text(s->gpu, lbl, ox, label_y,
                             0, 17.5f, 600, sc, sigma, lr, lg, lb, fade, true);
 
         if (badge[0]) {
@@ -2805,16 +2726,21 @@ static void draw_hub_action_row_pass(
 
 static void draw_option_row_pass(
     WinSettings *s, int cat_idx, double opt_val, float opt_cx, float wheel_y, bool above,
-    RosieGlowRgb ac, float alpha, float x_shift, float extra_blur, float row_scale, float foc_a
+    RosieGlowRgb ac, float alpha, float x_shift, float extra_blur, float row_scale, float foc_a,
+    bool record_hit
 ) {
     if (alpha <= 0.01f) return;
     const WinSettingCat *cat = &kCats[cat_idx];
+    if (record_hit) {
+        s->opt_slot_cnt = cat->opt_count < SET_MAX_OPTS ? cat->opt_count : SET_MAX_OPTS;
+        s->opt_slot_y   = (double)wheel_y;
+    }
     for (int i = 0; i < cat->opt_count; i++) {
         double rel = (double)i - opt_val;
         double d   = fabs(rel);
+        float ox   = opt_cx + (float)(rel * SET_OPT_SPACING) + x_shift;
+        if (record_hit && i < SET_MAX_OPTS) s->opt_slot_cx[i] = (double)ox;
         if (d > 3.2) continue;
-
-        float ox      = opt_cx + (float)(rel * SET_OPT_SPACING) + x_shift;
         double focus  = exp(-d * d * 2.0);
         float sc      = (float)(0.82 + 0.18 * focus) * row_scale;
         /* Continuous GPU Gaussian sigma (0.0 at center -> silky soft bokeh on flanks!) */
@@ -2938,13 +2864,13 @@ static void settings_render_frame(WinSettings *s) {
             float out_x = -(float)s->hub_swap_dir * 44.0f * (float)hswap_t;
             draw_hub_action_row_pass(s, (RosieHubPillar)s->hub_prev_pillar, s->hub_prev_act_val,
                                      opt_cx, hwheel_y, above, ac, out_a, out_x,
-                                     fmaxf(hfoc_blur, (float)(hswap_t * 2.2)), hrow_sc, hfoc);
+                                     fmaxf(hfoc_blur, (float)(hswap_t * 2.2)), hrow_sc, hfoc, false);
         }
         float in_a = (hswap_mov ? (float)pow(hswap_t, 0.85) : 1.0f) * hrow_a;
         float in_x = hswap_mov ? ((float)s->hub_swap_dir * 44.0f * (float)(1.0 - hswap_t)) : 0.0f;
         float in_b = fmaxf(hfoc_blur, hswap_mov ? (float)((1.0 - hswap_t) * 2.1) : 0.0f);
         draw_hub_action_row_pass(s, s->hub_nav.selected_pillar, s->hub_act_spring.value,
-                                 opt_cx, hwheel_y, above, ac, in_a, in_x, in_b, hrow_sc, hfoc);
+                                 opt_cx, hwheel_y, above, ac, in_a, in_x, in_b, hrow_sc, hfoc, true);
 
         const RosieHubActionMeta *cam = rosie_hub_pillar_action(
             s->hub_nav.selected_pillar, (size_t)iclamp(s->hub_nav.selected_action, 0, 16));
@@ -2955,7 +2881,7 @@ static void settings_render_frame(WinSettings *s) {
         }
 
         const char *whisper = toast_live ? s->toast_msg
-            : (s->hub_status.whisper[0] ? s->hub_status.whisper : "You \xC2\xB7 Owner \xC2\xB7 Vault Ready");
+            : (s->hub_status.whisper[0] ? s->hub_status.whisper : "You \xC2\xB7 Owner");
         rosie_gpu_draw_text(s->gpu, whisper, opt_cx, hwheel_y + dir * 64.0f,
                             0, 12.5f, toast_live ? 600 : 500, 1.0f, 0.0f,
                             toast_live ? (float)ac.r : 0.78f,
@@ -2990,13 +2916,13 @@ static void settings_render_frame(WinSettings *s) {
             float out_a = (float)pow(1.0 - swap_t, 1.45) * row_alpha;
             float out_x = -(float)s->cat_swap_dir * 42.0f * (float)swap_t;
             draw_option_row_pass(s, s->prev_cat_idx, s->prev_opt_val, opt_cx, wheel_y, above, ac,
-                                 out_a, out_x, fmaxf(foc_blur, (float)(swap_t * 2.2)), row_scale, foc);
+                                 out_a, out_x, fmaxf(foc_blur, (float)(swap_t * 2.2)), row_scale, foc, false);
         }
         float in_a = (swap_mov ? (float)pow(swap_t, 0.85) : 1.0f) * row_alpha;
         float in_x = swap_mov ? ((float)s->cat_swap_dir * 42.0f * (float)(1.0 - swap_t)) : 0.0f;
         float in_b = fmaxf(foc_blur, swap_mov ? (float)((1.0 - swap_t) * 2.1) : 0.0f);
         draw_option_row_pass(s, s->cat_idx, s->opt_spring.value, opt_cx, wheel_y, above, ac,
-                             in_a, in_x, in_b, row_scale, foc);
+                             in_a, in_x, in_b, row_scale, foc, true);
 
         const char *scope_line = toast_live ? s->toast_msg
             : (s->hub_nav.settings_system_tab
@@ -3642,7 +3568,10 @@ static void settings_begin_close(WinSettings *s) {
 }
 
 static void settings_move_position_2d(WinSettings *s, int dx, int dy) {
-    if (!s->cfg) return;
+    if (!s || !s->cfg || s->hub_nav.screen != ROSIE_HUB_SCREEN_SETTINGS ||
+        !s->editing || s->enroll_active || current_opt(s)->id != WOID_POSITION) {
+        return;
+    }
     RosiePosition cur = s->cfg->position, nxt = cur;
     if (dx < 0) {
         if      (cur == ROSIE_POS_BOTTOM_RIGHT)  nxt = ROSIE_POS_BOTTOM_CENTER;
@@ -3672,6 +3601,7 @@ static void settings_switch_category(WinSettings *s, int next_idx, int dir) {
     int s0 = scope_start(s), sc = scope_count(s);
     next_idx = iclamp(next_idx, s0, s0 + sc - 1);
     if (next_idx == s->cat_idx) return;
+    s->prof_rm_armed = false;
     s->prev_cat_idx = s->cat_idx;
     s->prev_opt_val = s->opt_spring.value;
     s->cat_swap_dir = (dir >= 0) ? +1 : -1;
@@ -3769,12 +3699,22 @@ static void win_drain_io_results(WinSettings *s) {
         win_set_toast(s, ok ? clip_toast : "Could not access clipboard");
     }
     if (do_open_dir) {
-        bool ok = win_open_local_dir(open_dir);
-        win_set_toast(s, ok ? open_dir_toast : "Could not open local vault directory");
+        bool ok = win_path_is_safe_local(open_dir) && rosie_os_open_folder(open_dir);
+        if (ok) {
+            win_set_toast(s, open_dir_toast);
+            settings_begin_close(s);
+        } else {
+            win_set_toast(s, "Could not open local vault directory");
+        }
     }
     if (do_open_file) {
         bool ok = win_open_local_file(open_file);
-        win_set_toast(s, ok ? open_file_toast : "Could not open local config file");
+        if (ok) {
+            win_set_toast(s, open_file_toast);
+            settings_begin_close(s);
+        } else {
+            win_set_toast(s, "Could not open local config file");
+        }
     }
 }
 
@@ -3918,12 +3858,21 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         rosie_hub_nav_step_action(&s->hub_nav, +1);
                     }
                 } else if (wp == VK_UP || wp == 'K') {
-                    if (s->hub_focus_rail) s->hub_focus_rail = false;
+                    if (s->hub_nav.selected_pillar == ROSIE_HUB_PILLAR_SETTINGS) {
+                        win_enter_settings_scope(s, false, -1, false);
+                    } else if (s->hub_focus_rail) {
+                        s->hub_focus_rail = false;
+                    } else {
+                        RosieHubActionId act = rosie_hub_nav_current_action(&s->hub_nav);
+                        if (act != ROSIE_HUB_ACT_NONE) win_exec_hub_action(s, act);
+                    }
                 } else if (wp == VK_DOWN || wp == 'J') {
                     if (!s->hub_focus_rail) s->hub_focus_rail = true;
                     else settings_begin_close(s);
                 } else if (wp == VK_RETURN || wp == VK_SPACE) {
-                    if (s->hub_focus_rail) {
+                    if (s->hub_nav.selected_pillar == ROSIE_HUB_PILLAR_SETTINGS) {
+                        win_enter_settings_scope(s, false, -1, false);
+                    } else if (s->hub_focus_rail) {
                         s->hub_focus_rail = false;
                     } else {
                         RosieHubActionId act = rosie_hub_nav_current_action(&s->hub_nav);
@@ -3934,14 +3883,16 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
 
             /* ---- Screen 1: Settings Browse & Edit ---- */
-            bool editing_pos = (s->editing && current_opt(s)->id == WOID_POSITION);
+            bool editing_pos = (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS &&
+                                s->editing && !s->enroll_active &&
+                                current_opt(s)->id == WOID_POSITION);
 
             if (ctrl) {
                 WinOptId cid = current_opt(s)->id;
                 if (wp == VK_TAB) {
                     custom_theme_flush_save(s);
                     cap_tuner_flush_save(s);
-                    win_enter_settings_scope(s, !s->hub_nav.settings_system_tab, -1);
+                    win_enter_settings_scope(s, !s->hub_nav.settings_system_tab, -1, false);
                     return 0;
                 }
                 if (wp == 'C' && (cid == WOID_PAIR_HOST || cid == WOID_SRV_ENABLED)) {
@@ -4022,7 +3973,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 RosieHubBackAction ba = rosie_hub_nav_back(&s->hub_nav, s->editing);
                 if (ba == ROSIE_HUB_BACK_EXIT_EDIT) {
                     s->editing = false;
-                    s->prof_rm_owner_armed = false;
+                    s->prof_rm_armed = false;
                     sync_mic_meter(s);
                 } else if (ba == ROSIE_HUB_BACK_TO_HOME) {
                     custom_theme_flush_save(s);
@@ -4030,6 +3981,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     s->editing       = false;
                     s->custom_studio = false;
                     s->hub_focus_rail = false;
+                    s->prof_rm_armed = false;
                     s->pill_kick.velocity += 95.0;
                     rosie_spring_reset(&s->hub_act_spring, (double)s->hub_nav.selected_action);
                     sync_mic_meter(s);
@@ -4041,24 +3993,17 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 if (editing_pos) settings_move_position_2d(s, -1, 0);
                 else if (s->editing) settings_step_value(s, -1);
                 else if (s->focus_rail) settings_step_scope_category(s, -1);
-                else { int n = kCats[s->cat_idx].opt_count; s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] - 1 + n) % n; }
+                else { int n = kCats[s->cat_idx].opt_count; s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] - 1 + n) % n; s->prof_rm_armed = false; }
             } else if (wp == VK_RIGHT || wp == 'L') {
                 if (editing_pos) settings_move_position_2d(s, +1, 0);
                 else if (s->editing) settings_step_value(s, +1);
                 else if (s->focus_rail) settings_step_scope_category(s, +1);
-                else { int n = kCats[s->cat_idx].opt_count; s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + 1) % n; }
+                else { int n = kCats[s->cat_idx].opt_count; s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + 1) % n; s->prof_rm_armed = false; }
             } else if (wp == VK_UP || wp == 'K') {
                 if (editing_pos) settings_move_position_2d(s, 0, -1);
                 else if (s->editing) { if (current_opt(s)->id == WOID_THEME) { custom_theme_enter(s); sync_mic_meter(s); } }
                 else if (s->focus_rail) s->focus_rail = false;
-                else {
-                    const WinSettingOpt *opt = current_opt(s);
-                    s->editing = true;
-                    if (opt->id == WOID_CAPTIONS) s->cap_row = 0;
-                    if (opt->id == WOID_PAIR_HOST) { s->net_action_msg[0] = '\0'; win_settings_refresh_pair_qr(s); }
-                    rosie_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
-                    sync_mic_meter(s);
-                }
+                else win_activate_current_opt(s, false);
             } else if (wp == VK_RETURN || wp == VK_SPACE) {
                 if (s->editing) {
                     WinOptId cid = current_opt(s)->id;
@@ -4068,8 +4013,6 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         win_exec_pair_remote(s);
                     } else if (cid == WOID_PQ_PIN) {
                         win_exec_pq_pin(s);
-                    } else if (cid == WOID_PROF_REMOVE) {
-                        win_exec_prof_remove(s);
                     } else if (cid == WOID_IOT_HOST) {
                         win_exec_iot_host(s);
                     } else if (cid == WOID_IOT_TOKEN) {
@@ -4082,18 +4025,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 } else if (s->focus_rail) {
                     s->focus_rail = false;
                 } else {
-                    const WinSettingOpt *opt = current_opt(s);
-                    if (opt->kind == WOPT_BOOL) {
-                        settings_step_value(s, +1);
-                    } else if (win_exec_single_action_opt(s, opt->id)) {
-                        s->pill_kick.velocity += 70.0;
-                    } else {
-                        s->editing = true;
-                        if (opt->id == WOID_CAPTIONS) s->cap_row = 0;
-                        if (opt->id == WOID_PAIR_HOST) { s->net_action_msg[0] = '\0'; win_settings_refresh_pair_qr(s); }
-                        rosie_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
-                        sync_mic_meter(s);
-                    }
+                    win_activate_current_opt(s, true);
                 }
             } else if (wp == VK_DOWN || wp == 'J') {
                 if (editing_pos) settings_move_position_2d(s, 0, +1);
@@ -4130,7 +4062,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     else if (s->editing && current_opt(s)->id == WOID_CAPTIONS) cap_tuner_step(s, dir);
                     else if (s->editing) settings_step_value(s, dir);
                     else if (s->focus_rail) settings_step_scope_category(s, dir);
-                    else { int n = kCats[s->cat_idx].opt_count; s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n; }
+                    else { int n = kCats[s->cat_idx].opt_count; s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n; s->prof_rm_armed = false; }
                 }
             }
             return 0;
@@ -4153,8 +4085,12 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                             double d = fabs(mx - s->hub_slot_cx[i]);
                             if (d < best_d) { best_d = d; best = i; }
                         }
-                        s->hub_focus_rail = false;
-                        win_switch_hub_pillar(s, (RosieHubPillar)best, (best >= (int)s->hub_nav.selected_pillar) ? +1 : -1);
+                        if (best == (int)ROSIE_HUB_PILLAR_SETTINGS) {
+                            win_enter_settings_scope(s, false, -1, false);
+                        } else {
+                            s->hub_focus_rail = false;
+                            win_switch_hub_pillar(s, (RosieHubPillar)best, (best >= (int)s->hub_nav.selected_pillar) ? +1 : -1);
+                        }
                     } else if (!s->editing) {
                         int s0 = scope_start(s), sc = scope_count(s);
                         int best = s0; double best_d = 1e9;
@@ -4214,37 +4150,42 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                             }
                         } else settings_step_value(s, (lx >= w * 0.5) ? +1 : -1);
                     }
-                } else if (fabs(my - wheel_y) <= 30.0) {
-                    if (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME) {
-                        if (fabs(mx - opt_cx) <= 92.0) {
-                            RosieHubActionId act = rosie_hub_nav_current_action(&s->hub_nav);
-                            if (act != ROSIE_HUB_ACT_NONE) win_exec_hub_action(s, act);
+                } else if (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME && s->hub_act_slot_cnt > 0 &&
+                           fabs(my - s->hub_act_slot_y) <= 30.0) {
+                    int best = -1;
+                    double best_d = 98.0;
+                    for (int i = 0; i < s->hub_act_slot_cnt; i++) {
+                        double d = fabs(mx - s->hub_act_slot_cx[i]);
+                        if (d < best_d) { best_d = d; best = i; }
+                    }
+                    if (best >= 0) {
+                        s->hub_nav.selected_action = best;
+                        s->hub_focus_rail = false;
+                        RosieHubActionId act = rosie_hub_nav_current_action(&s->hub_nav);
+                        if (act != ROSIE_HUB_ACT_NONE) win_exec_hub_action(s, act);
+                    }
+                } else if (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && !s->editing &&
+                           s->opt_slot_cnt > 0 && fabs(my - s->opt_slot_y) <= 32.0) {
+                    int best = -1;
+                    double best_d = 82.0;
+                    for (int i = 0; i < s->opt_slot_cnt; i++) {
+                        double d = fabs(mx - s->opt_slot_cx[i]);
+                        if (d < best_d) { best_d = d; best = i; }
+                    }
+                    if (best >= 0) {
+                        s->focus_rail = false;
+                        if (best == s->opt_idx[s->cat_idx]) {
+                            win_activate_current_opt(s, true);
                         } else {
-                            rosie_hub_nav_step_action(&s->hub_nav, (mx > opt_cx) ? +1 : -1);
-                        }
-                    } else if (!s->editing) {
-                        if (fabs(mx - opt_cx) <= 78.0) {
-                            const WinSettingOpt *opt = current_opt(s);
-                            if (opt->kind == WOPT_BOOL) settings_step_value(s, +1);
-                            else if (win_exec_single_action_opt(s, opt->id)) s->pill_kick.velocity += 70.0;
-                            else {
-                                s->editing = true;
-                                if (opt->id == WOID_CAPTIONS) s->cap_row = 0;
-                                if (opt->id == WOID_PAIR_HOST) { s->net_action_msg[0] = '\0'; win_settings_refresh_pair_qr(s); }
-                                rosie_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
-                                sync_mic_meter(s);
-                            }
-                        } else {
-                            int n = kCats[s->cat_idx].opt_count;
-                            int dir = (mx > opt_cx) ? +1 : -1;
-                            s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n;
+                            s->opt_idx[s->cat_idx] = best;
+                            s->prof_rm_armed = false;
                         }
                     }
                 } else if (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && !s->editing &&
                            fabs(my - (wheel_y + (above ? -48.0 : +48.0))) <= 18.0 &&
                            fabs(mx - opt_cx) <= 180.0) {
                     /* Clicking the subtle scope line toggles Rosie UX <-> System Engine. */
-                    win_enter_settings_scope(s, !s->hub_nav.settings_system_tab, -1);
+                    win_enter_settings_scope(s, !s->hub_nav.settings_system_tab, -1, false);
                 }
             }
             return 0;

@@ -4001,3 +4001,157 @@ bool rosie_os_open_deeplink(RosieOsActions *oa,
     audit_action(oa, authz, "open_deeplink", r->resolved_target, ROSIE_AUTHZ_ALLOW, "ok");
     return true;
 }
+
+/* ---------- 7. Universal Portable Graphical Folder Opener ---------- */
+
+static bool path_has_control_chars(const char *s) {
+    if (!s || !*s) return true;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20u || *p == 0x7Fu) return true;
+    }
+    return false;
+}
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+static bool is_uri_path_unreserved(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') ||
+           c == '-' || c == '.' || c == '_' || c == '~' || c == '/';
+}
+
+/* Format a GVariant string array `['file://<RFC3986-encoded-path>']` safely for `gdbus call`.
+ * Percent-encoding everything outside RFC 3986 unreserved + `/` guarantees no `'`, `\`,
+ * whitespace, or control byte can ever break GVariant syntax. */
+static bool format_file_manager_uri_array(const char *abs_path, char *out, size_t cap) {
+    if (!abs_path || abs_path[0] != '/' || !out || cap < 24u) return false;
+    size_t pos = 0u;
+    const char *prefix = "['file://";
+    size_t plen = strlen(prefix);
+    if (plen + 4u >= cap) return false;
+    memcpy(out, prefix, plen);
+    pos = plen;
+
+    for (const unsigned char *p = (const unsigned char *)abs_path; *p; p++) {
+        unsigned char c = *p;
+        if (is_uri_path_unreserved(c)) {
+            if (pos + 4u >= cap) return false;
+            out[pos++] = (char)c;
+        } else {
+            if (pos + 6u >= cap) return false;
+            static const char kHex[] = "0123456789ABCDEF";
+            out[pos++] = '%';
+            out[pos++] = kHex[(c >> 4) & 0x0Fu];
+            out[pos++] = kHex[c & 0x0Fu];
+        }
+    }
+    if (pos + 3u >= cap) return false;
+    out[pos++] = '\'';
+    out[pos++] = ']';
+    out[pos]   = '\0';
+    return true;
+}
+#endif
+
+bool rosie_os_open_folder(const char *dir) {
+    if (!dir || !*dir || path_has_control_chars(dir)) return false;
+    if (strlen(dir) >= ROSIE_OS_CANON_CAP) return false;
+
+#ifdef _WIN32
+    wchar_t wdir[ROSIE_OS_CANON_CAP];
+    if (!win32_to_wide(dir, wdir, (int)ROSIE_ARRAY_LEN(wdir))) return false;
+    DWORD attrs = GetFileAttributesW(wdir);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        return false;
+    }
+    HMODULE h_shell = LoadLibraryA("shell32.dll");
+    if (!h_shell) return false;
+    FARPROC proc = GetProcAddress(h_shell, "ShellExecuteW");
+    bool ok = false;
+    if (proc) {
+        RosieShellExecuteWFn fn = NULL;
+        memcpy(&fn, &proc, sizeof(fn));
+        HINSTANCE r = fn(NULL, L"open", wdir, NULL, NULL, SW_SHOWNORMAL);
+        ok = ((INT_PTR)r > 32);
+    }
+    FreeLibrary(h_shell);
+    return ok;
+#else
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+
+    char canon[ROSIE_OS_CANON_CAP];
+    const char *target = dir;
+    char *rp = realpath(dir, NULL);
+    if (rp) {
+        if (strlen(rp) < sizeof(canon)) {
+            rosie_strlcpy(canon, rp, sizeof(canon));
+            target = canon;
+        }
+        free(rp);
+    }
+
+#ifdef __APPLE__
+    const char *argv[] = { "open", target, NULL };
+    return native_spawn_argv(NULL, NULL, argv, false, 0, NULL, NULL, 0u);
+#else
+    /* 1. Try freedesktop D-Bus FileManager1.ShowFolders (cleanly activates KDE/GNOME/etc. FM). */
+    if (target[0] == '/' &&
+        rosie_env("DBUS_SESSION_BUS_ADDRESS") &&
+        native_probe_exe(NULL, "gdbus")) {
+        char uri_arr[ROSIE_OS_CANON_CAP * 3u + 32u];
+        if (format_file_manager_uri_array(target, uri_arr, sizeof(uri_arr))) {
+            const char *gdbus_argv[] = {
+                "gdbus", "call", "--session",
+                "--timeout", "2",
+                "--dest", "org.freedesktop.FileManager1",
+                "--object-path", "/org/freedesktop/FileManager1",
+                "--method", "org.freedesktop.FileManager1.ShowFolders",
+                uri_arr, "",
+                NULL
+            };
+            int ec = -1;
+            if (native_spawn_argv(NULL, NULL, gdbus_argv, true, 2200, &ec, NULL, 0u) && ec == 0) {
+                return true;
+            }
+        }
+    }
+
+    /* 2. Probe standard GUI file managers in PATH (immune to broken kitty-open.desktop xdg-mime). */
+    static const char *const k_gui_fms[] = {
+        "dolphin",
+        "nautilus",
+        "thunar",
+        "nemo",
+        "pcmanfm-qt",
+        "pcmanfm",
+        "caja",
+        "cosmic-files",
+        "spacefm"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_gui_fms); i++) {
+        if (native_probe_exe(NULL, k_gui_fms[i])) {
+            const char *fm_argv[] = { k_gui_fms[i], target, NULL };
+            if (native_spawn_argv(NULL, NULL, fm_argv, false, 0, NULL, NULL, 0u)) {
+                return true;
+            }
+        }
+    }
+
+    /* 3. Fallback to gio open -> xdg-open. */
+    if (native_probe_exe(NULL, "gio")) {
+        const char *gio_argv[] = { "gio", "open", target, NULL };
+        if (native_spawn_argv(NULL, NULL, gio_argv, false, 0, NULL, NULL, 0u)) {
+            return true;
+        }
+    }
+    if (native_probe_exe(NULL, "xdg-open")) {
+        const char *xdg_argv[] = { "xdg-open", target, NULL };
+        if (native_spawn_argv(NULL, NULL, xdg_argv, false, 0, NULL, NULL, 0u)) {
+            return true;
+        }
+    }
+    return false;
+#endif
+#endif
+}

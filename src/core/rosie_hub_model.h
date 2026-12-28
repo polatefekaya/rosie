@@ -55,9 +55,7 @@ typedef enum {
     /* Chat */
     ROSIE_HUB_ACT_CHAT_START,
     ROSIE_HUB_ACT_CHAT_SCREEN,
-    ROSIE_HUB_ACT_CHAT_WORKFLOWS,
     ROSIE_HUB_ACT_CHAT_INCOGNITO,
-    ROSIE_HUB_ACT_CHAT_PANIC_LOCK,
 
     /* Meeting */
     ROSIE_HUB_ACT_MEETING_START,
@@ -69,18 +67,13 @@ typedef enum {
     ROSIE_HUB_ACT_VAULT_PRIVATE,
     ROSIE_HUB_ACT_VAULT_SHARED,
     ROSIE_HUB_ACT_VAULT_VERIFY_AUDIT,
-    ROSIE_HUB_ACT_VAULT_COPY_BRIDGE_TOKEN,
 
     /* Profiles */
     ROSIE_HUB_ACT_PROFILE_MANAGE,
     ROSIE_HUB_ACT_PROFILE_ENROLL,
-    ROSIE_HUB_ACT_PROFILE_CYCLE_ROLE,
-    ROSIE_HUB_ACT_PROFILE_CYCLE_LANG,
-    ROSIE_HUB_ACT_PROFILE_CYCLE_VOICE,
 
     /* Settings */
     ROSIE_HUB_ACT_SETTINGS_ROSIE,
-    ROSIE_HUB_ACT_SETTINGS_SYSTEM,
 
     ROSIE_HUB_ACT_COUNT
 } RosieHubActionId;
@@ -168,7 +161,7 @@ typedef struct {
     bool            quiet_hours;
     int             idle_lock_min;
 
-    /* Quiet 1-line status whisper (e.g. "You · Owner · 1 Profile · Vault Ready") */
+    /* Quiet 1-line status whisper (e.g. "You · Owner", "Incognito · You", "Audit Alert · You") */
     char            whisper[192];
 
     /* Internal mtime cache for fast repeat refreshes */

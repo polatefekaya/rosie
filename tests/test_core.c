@@ -14164,8 +14164,13 @@ static bool test_core_m73_hub_model_privacy_iot_and_self_aware_chat(void) {
     rosie_hub_nav_step_action(&nav, 1);
     ASSERT_EQ_INT((int)rosie_hub_nav_current_action(&nav), (int)ROSIE_HUB_ACT_CHAT_SCREEN);
 
-    /* Validate all 5 pillars & all 20 Level-2 actions metadata */
+    /* Validate all 5 pillars & all 13 lean Level-2 actions metadata */
     ASSERT_EQ_INT((int)rosie_hub_pillar_count(), 5);
+    ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_CHAT), 3);
+    ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_MEETING), 4);
+    ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_VAULT), 3);
+    ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_PROFILES), 2);
+    ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_SETTINGS), 1);
     size_t total_actions = 0u;
     for (int p = 0; p < (int)ROSIE_HUB_PILLAR_COUNT; p++) {
         const RosieHubPillarMeta *pm = rosie_hub_pillar_meta((RosieHubPillar)p);
@@ -14186,8 +14191,15 @@ static bool test_core_m73_hub_model_privacy_iot_and_self_aware_chat(void) {
         }
         total_actions += ac;
     }
-    ASSERT_EQ_INT((int)total_actions, 20);
+    ASSERT_EQ_INT((int)total_actions, 13);
     ASSERT_TRUE(rosie_hub_action_meta(ROSIE_HUB_ACT_NONE) == NULL);
+
+    /* Portable folder opener must safely reject NULL, empty, control chars, and missing paths */
+    ASSERT_TRUE(!rosie_os_open_folder(NULL));
+    ASSERT_TRUE(!rosie_os_open_folder(""));
+    ASSERT_TRUE(!rosie_os_open_folder("/tmp/rosie_bad\npath"));
+    ASSERT_TRUE(!rosie_os_open_folder("/tmp/rosie_bad\rpath"));
+    ASSERT_TRUE(!rosie_os_open_folder("/tmp/rosie_definitely_missing_dir_m74_999999"));
 
     /* 2. Portable Temp Root for Vault Dir, Hub Status, Config & IoT Persistence Tests */
     char tmp_root[256];
@@ -14372,9 +14384,21 @@ static bool test_core_m73_hub_model_privacy_iot_and_self_aware_chat(void) {
     ASSERT_TRUE(st.bridge_token_present);
     ASSERT_TRUE(st.iot_configured && st.iot_enabled && st.iot_device_count == 2u);
     ASSERT_TRUE(st.incognito && !st.auto_hush && st.quiet_hours && st.idle_lock_min == 25);
-    ASSERT_TRUE(st.whisper[0] != '\0');
-    ASSERT_TRUE(strstr(st.whisper, "Incognito") != NULL);
-    ASSERT_TRUE(strstr(st.whisper, "You") != NULL);
+    ASSERT_STR_EQ(st.whisper, "Incognito \xC2\xB7 You");
+
+    /* Normal (non-incognito) whisper stays quiet & minimal: ONLY "You · Owner" */
+    RosieConfig cfg_normal;
+    memset(&cfg_normal, 0, sizeof(cfg_normal));
+    rosie_config_clone(&cfg_normal, &cfg_cloned);
+    cfg_normal.privacy_incognito = false;
+    ASSERT_TRUE(rosie_hub_status_refresh(&st, &cfg_normal, tmp_root, iot_path));
+    ASSERT_STR_EQ(st.whisper, "You \xC2\xB7 Owner");
+    ASSERT_TRUE(strstr(st.whisper, "Vault Ready") == NULL);
+    ASSERT_TRUE(strstr(st.whisper, "Profile") == NULL);
+    rosie_config_clear(&cfg_normal);
+
+    /* Non-directory file path must also be rejected by rosie_os_open_folder() */
+    ASSERT_TRUE(!rosie_os_open_folder(cfg_path));
 
     /* Cached refresh & explicit invalidation both stay consistent */
     ASSERT_TRUE(rosie_hub_status_refresh(&st, &cfg_cloned, tmp_root, iot_path));

@@ -27,6 +27,7 @@
 #include "core/rosie_hw.h"
 #include "core/rosie_iot.h"
 #include "core/rosie_mascot.h"
+#include "core/rosie_os_actions.h"
 #include "core/rosie_pqc.h"
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
@@ -82,6 +83,7 @@
 #define SET_ROSIE_CATS           9
 #define SET_SYSTEM_CATS          6
 #define SET_CAT_COUNT            (SET_ROSIE_CATS + SET_SYSTEM_CATS)
+#define SET_CAT_PROFILES         7
 #define SET_MAX_OPTS             12
 #define SET_OPT_SPACING          152.0
 #define SET_CHOICE_SPACING       108.0
@@ -108,6 +110,7 @@ typedef enum {
     OPT_SLIDER,
     OPT_CHOICE,
     OPT_SHORTCUT,
+    OPT_ACTION,
 } OptKind;
 
 typedef enum {
@@ -299,7 +302,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_TTS_ASK,            "Speak Asks",   "Speak agent questions & confirmation prompts aloud",          OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_TTS_NOTIFY,         "Speak Alerts", "Speak agent stage updates & completion summaries aloud",      OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_TTS_AUTO_LISTEN,    "Auto-Listen",  "Hands-free conversation: auto-open mic right after asks",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_TTS_TEST,           "Test Voice",   "Play a live local neural speech sample right now",            OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_TTS_TEST,           "Test Voice",   "Play local speech sample",                                    OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_SOUND_FX,           "Tactile SFX",  "Subtle synthesized wood/glass micro-sounds on actions",       OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_SOUND_VOL,          "SFX Volume",   "Volume of tactile micro-sounds",                              OPT_SLIDER,   0.10,   1.0,  0.05, false },
         },
@@ -358,37 +361,35 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_MTG_NUDGE,          "Call Nudge",   "Show gentle corner toast when a Zoom/Meet/Discord call runs", OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_MTG_SUBTITLES,      "Subtitles",    "Live borderless system-audio captions or translation",        OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_MTG_DIARIZE,        "Diarize",      "Cluster remote voices into Speaker 1, Speaker 2, etc.",       OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_MTG_RUN_SUBS,       "Start Subs",   "Start System-Only Live Subtitles right now",                  OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_MTG_TRANSCRIBE,     "Transcribe",   "Pick a local audio or video file to transcribe into Vault",   OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_MTG_VAULT,          "Open Vault",   "Browse past meeting summaries, bookmarks & transcripts",      OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_MTG_RUN_SUBS,       "Start Subs",   "Start live subtitles now",                                    OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_MTG_TRANSCRIBE,     "Transcribe",   "Transcribe audio or video",                                   OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_MTG_VAULT,          "Meeting Vault","Browse saved meetings",                                       OPT_ACTION,   0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Privacy",
-        .opt_count = 10,
+        .opt_count = 8,
         .opts = {
-            { OID_PRIV_INCOGNITO,     "Incognito",     "Pause all local history, memory, and audit disk writes",       OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_PRIV_AUTO_HUSH,     "Auto-Hush",     "Silence voice capture over password managers & private tabs",  OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_PRIV_IDLE_LOCK,     "Idle Lock",     "Automatically lock Rosie session after inactivity",            OPT_CHOICE,   0.0,    4.0,   1.0, false },
-            { OID_PRIV_QUIET_HOURS,   "Quiet Hours",   "Attenuate spoken TTS replies during scheduled quiet hours",    OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_PRIV_QUIET_START,   "Quiet Start",   "Local hour when quiet-hours TTS attenuation begins",           OPT_SLIDER,   0.0,   23.0,   1.0, false },
-            { OID_PRIV_QUIET_END,     "Quiet End",     "Local hour when quiet-hours TTS attenuation ends",             OPT_SLIDER,   0.0,   23.0,   1.0, false },
-            { OID_PRIV_PANIC_LOCK,    "Panic Lock",    "Immediately lock Rosie and seal the active session",           OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_PRIV_VAULT_PRIV,    "Private Vault", "Open your owner-only local Drop-Vault folder",                 OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_PRIV_VAULT_SHARED,  "Shared Vault",  "Open the shared household/team Everyone Drop-Vault folder",    OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_PRIV_AUDIT_VERIFY,  "Audit Chain",   "Verify SHA-256 hash-chained tamper-evident audit log",         OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_PRIV_INCOGNITO,     "Incognito",     "Zero disk writes",                                           OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PRIV_AUTO_HUSH,     "Auto-Hush",     "Mute over private apps",                                     OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PRIV_IDLE_LOCK,     "Idle Lock",     "Auto-lock after idle",                                       OPT_CHOICE,   0.0,    4.0,   1.0, false },
+            { OID_PRIV_QUIET_HOURS,   "Quiet Hours",   "Softer TTS at night",                                        OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PRIV_PANIC_LOCK,    "Lock Now",      "Lock Rosie immediately",                                     OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_PRIV_VAULT_PRIV,    "Private Vault", "Open private folder",                                        OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_PRIV_VAULT_SHARED,  "Shared Vault",  "Open shared folder",                                         OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_PRIV_AUDIT_VERIFY,  "Audit Log",     "Verify audit hash chain",                                    OPT_ACTION,   0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Profiles",
         .opt_count = 6,
         .opts = {
-            { OID_PROF_MANAGE,        "Profiles",      "Select an enrolled speaker profile to inspect or configure",   OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_PROF_ENROLL,        "Enroll Voice",  "Record a 5-second voice sample to enroll a local voiceprint",  OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_PROF_ROLE,          "Active Role",   "RBAC role for the selected speaker (Owner/Trusted/Contact)",   OPT_CHOICE,   0.0,    3.0,   1.0, false },
-            { OID_PROF_LANG,          "Profile Lang",  "Preferred spoken language for the selected speaker profile",   OPT_CHOICE,   0.0,    5.0,   1.0, false },
-            { OID_PROF_VOICE,         "Profile Voice", "Preferred local neural TTS voice for the selected speaker",    OPT_CHOICE,   0.0,    5.0,   1.0, false },
-            { OID_PROF_REMOVE,        "Remove Profile","Delete the selected speaker profile from speakers.json",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_PROF_MANAGE,        "Profile",       "Switch active speaker",                                      OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_PROF_ENROLL,        "Enroll",        "5s live mic voiceprint",                                     OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_PROF_ROLE,          "Role",          "Speaker permission tier",                                    OPT_CHOICE,   0.0,    3.0,   1.0, false },
+            { OID_PROF_LANG,          "Language",      "Preferred spoken language",                                  OPT_CHOICE,   0.0,    5.0,   1.0, false },
+            { OID_PROF_VOICE,         "Voice",         "Preferred TTS voice",                                        OPT_CHOICE,   0.0,    5.0,   1.0, false },
+            { OID_PROF_REMOVE,        "Remove",        "Delete selected profile",                                    OPT_ACTION,   0.0,    1.0,   1.0, false },
         },
     },
     {
@@ -462,28 +463,28 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
         .name = "Smart Home",
         .opt_count = 6,
         .opts = {
-            { OID_IOT_BACKEND,        "Backend",      "Dormant local IoT transport (Off, MQTT 3.1.1, or Home Asst)", OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_IOT_HOST,           "Broker / URL", "Paste MQTT broker host or Home Assistant URL from clipboard", OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_IOT_PORT,           "MQTT Port",    "TCP port for local MQTT 3.1.1 broker (1883 or 8883)",         OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_IOT_SECRET,         "Auth Secret",  "Paste MQTT password or Home Assistant Bearer token (0600)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_IOT_DEVICES,        "Devices",      "Inspect registered IoT devices or add a sample device",       OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_IOT_TEST,           "Test Device",  "Verify active Smart Home route and selected device config",   OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_IOT_BACKEND,        "Backend",      "Off, MQTT, or Home Asst",                                     OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_IOT_HOST,           "Paste Host",   "Paste broker or HA URL",                                      OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_IOT_PORT,           "Port",         "MQTT TCP port",                                               OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_IOT_SECRET,         "Secret",       "Paste or clear auth token",                                   OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_IOT_DEVICES,        "Devices",      "Inspect or add devices",                                      OPT_CHOICE,   0.0,    1.0,   1.0, false },
+            { OID_IOT_TEST,           "Test",         "Verify active device route",                                  OPT_ACTION,   0.0,    1.0,   1.0, false },
         },
     },
     {
         .name = "Network",
         .opt_count = 10,
         .opts = {
-            { OID_SRV_ENABLED,        "Host Server",    "Serve TLS 1.3 binary WebSocket API to phones & desktops",   OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_PAIR_HOST,          "Pair Device",    "Display live scannable QR code & copyable pairing link",    OPT_CHOICE,   0.0,    3.0,   1.0, false },
-            { OID_PAIR_REMOTE,        "Connect Remote", "Paste a pairing link from clipboard & test TLS 1.3 link",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_SRV_PQ_PIN,         "PQ Pairing PIN", "View, copy, or rotate persistent PQ-E2EE pairing PIN",      OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_BRIDGE_TOKEN,       "Bridge Token",   "Copy local Semantic UI Bridge token (0600, --sensitive)",   OPT_CHOICE,   0.0,    1.0,   1.0, false },
-            { OID_SRV_PORT,           "Server Port",    "TCP port for Rosie TLS 1.3 WebSocket server",               OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
-            { OID_REM_CODEC,          "Remote Codec",   "Audio wire codec for thin-client mode (Auto/PCM16/Opus)",   OPT_CHOICE,   0.0,    2.0,   1.0, false },
-            { OID_SRV_WAKE,           "Remote Wake",    "Allow remote clients to wake an idle local model",          OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_SRV_GAME_PAUSE,     "Game Pause",     "Pause remote inference jobs while Game Mode is active",     OPT_BOOL,     0.0,    1.0,   1.0, false },
-            { OID_REM_FALLBACK,       "Auto Fallback",  "Fall back to local model if remote server is offline",      OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SRV_ENABLED,        "Host Server",  "Serve TLS 1.3 API",                                           OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PAIR_HOST,          "Pair Device",  "QR code & pairing link",                                      OPT_CHOICE,   0.0,    3.0,   1.0, false },
+            { OID_PAIR_REMOTE,        "Connect",      "Paste link & test TLS",                                       OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_SRV_PQ_PIN,         "PQ PIN",       "Copy, rotate, or clear",                                      OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_BRIDGE_TOKEN,       "Bridge Token", "Copy browser bridge token",                                   OPT_ACTION,   0.0,    1.0,   1.0, false },
+            { OID_SRV_PORT,           "Port",         "Server TCP port",                                             OPT_SLIDER, 7000.0, 9000.0,  10.0, false },
+            { OID_REM_CODEC,          "Codec",        "Remote audio wire codec",                                     OPT_CHOICE,   0.0,    2.0,   1.0, false },
+            { OID_SRV_WAKE,           "Remote Wake",  "Wake idle model remotely",                                    OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_SRV_GAME_PAUSE,     "Game Pause",   "Pause remote during games",                                   OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_REM_FALLBACK,       "Fallback",     "Use local if offline",                                        OPT_BOOL,     0.0,    1.0,   1.0, false },
         },
     },
 };
@@ -529,9 +530,6 @@ static const char *const kMtgTplNames[]      = { "general", "engineering", "stan
 static const char *const kMtgTplLabels[]     = { "General", "Engineering", "Standup", "1-on-1", "Client", "Lecture" };
 static const char *const kMtgSubNames[]      = { "off", "original", "translate" };
 static const char *const kMtgSubLabels[]     = { "Off", "Original", "Translate" };
-static const char *const kMtgRunLabels[]     = { "Ready", "Start Now" };
-static const char *const kMtgFileLabels[]    = { "Choose…", "Open Picker" };
-static const char *const kMtgVaultLabels[]   = { "Browse", "Open Now" };
 static const char *const kAgSafetyNames[]   = { "strict", "balanced", "auto" };
 static const char *const kAgSafetyLabels[]  = { "Strict", "Balanced", "Auto" };
 static const int         kAgStepVals[]      = { 10, 20, 40, 80, 0 };
@@ -547,17 +545,13 @@ static const char *const kTtsVoiceNames[]   = { "F1", "F2", "F3", "M1", "M2" };
 static const char *const kTtsVoiceLabels[]  = { "F1 · Rosie", "F2 · Aria", "F3 · Nova", "M1 · Atlas", "M2 · Leo" };
 static const int         kTtsStepVals[]     = { 3, 5, 8 };
 static const char *const kTtsStepLabels[]   = { "Fast (3)", "Crisp (5)", "Studio (8)" };
-static const char *const kTtsTestLabels[]   = { "Ready", "Speak Sample" };
 static const int         kRamVals[]       = { 0, 10, 20, 50, 100, 250, 500, 1000 };
 static const char *const kRamLabels[]     = { "Off", "10", "20", "50", "100", "250", "500", "1000" };
 static const int         kDiskVals[]      = { 0, 50, 100, 250, 500, 1000, 5000, 50000 };
 static const char *const kDiskLabels[]    = { "Off", "50", "100", "250", "500", "1000", "5000", "50k" };
 
 static const int         kIdleLockVals[]     = { 0, 5, 10, 30, 60 };
-static const char *const kIdleLockLabels[]   = { "Off", "5 min", "10 min", "30 min", "60 min" };
-static const char *const kPrivPanicLabels[]  = { "Ready", "Lock Now" };
-static const char *const kPrivVaultLabels[]  = { "Browse", "Open Folder" };
-static const char *const kPrivAuditLabels[]  = { "Status", "Verify Now" };
+static const char *const kIdleLockLabels[]   = { "Off", "5m", "10m", "30m", "60m" };
 
 static const RosieRole   kProfRoleVals[]     = { ROSIE_ROLE_OWNER, ROSIE_ROLE_TRUSTED, ROSIE_ROLE_CONTACT, ROSIE_ROLE_SANDBOX };
 static const char *const kProfRoleLabels[]   = { "Owner", "Trusted", "Contact", "Sandbox" };
@@ -565,17 +559,12 @@ static const char *const kProfLangCodes[]    = { "", "en", "tr", "de", "fr", "es
 static const char *const kProfLangLabels[]   = { "Auto", "EN", "TR", "DE", "FR", "ES" };
 static const char *const kProfVoiceCodes[]   = { "", "F1", "F2", "F3", "M1", "M2" };
 static const char *const kProfVoiceLabels[]  = { "Default", "F1", "F2", "F3", "M1", "M2" };
-static const char *const kProfEnrollLabels[] = { "5s Mic", "Start 5s" };
-static const char *const kProfRemoveLabels[] = { "Keep", "Remove" };
 
 static const char *const kIotBackendLabels[] = { "Off", "MQTT", "Home Asst" };
 static const int         kIotPortVals[]      = { 1883, 8883 };
 static const char *const kIotPortLabels[]    = { "1883", "8883" };
-static const char *const kIotHostLabels[]    = { "Keep", "Paste Clip" };
 static const char *const kIotSecretLabels[]  = { "Keep", "Paste Clip", "Clear" };
-static const char *const kIotTestLabels[]    = { "Ready", "Verify Route" };
 static const char *const kPqPinLabels[]      = { "Copy PIN", "Rotate PIN", "Clear PIN" };
-static const char *const kBridgeTokLabels[]  = { "Copy Token", "Check Status" };
 
 typedef enum {
     CLIP_PASTE_PAIR_REMOTE = 0,
@@ -625,6 +614,9 @@ typedef struct {
     int              last_edge_margin;
     int              last_pill_req_w;
     double           cat_slot_cx[SET_CAT_COUNT]; /* exact proportional centers for click hit-testing */
+    double           opt_slot_cx[SET_MAX_OPTS];  /* exact option centers for Browse click hit-testing */
+    int              opt_slot_cnt;
+    double           opt_slot_y;
 
     /* Dynamic model-agnostic scanners (zero hardcoded parameter labels or fixed model lists!) */
     char             main_model_ids[SET_MAX_SCAN_VLMS][256];
@@ -770,7 +762,6 @@ typedef struct {
     int              iot_dev_sel;
     ClipPasteMode    clip_paste_mode;
     int              pq_pin_idx;
-    int              bridge_tok_idx;
     char             bridge_token_path[512];
 
     /* Live 5s Mic Voice Enrollment inside the morphed pill (tracked joinable worker!) */
@@ -1180,6 +1171,8 @@ static void settings_scan_skills(SettingsApp *s) {
     if (s->skill_sel_idx > (int)cnt) s->skill_sel_idx = (int)cnt;
 }
 
+static void settings_open_folder_async(SettingsApp *s, const char *dir, const char *toast_msg);
+
 static void settings_exec_skill_action(SettingsApp *s) {
     if (!s || !s->skills_store) return;
     int cnt = (int)s->skills_store->count;
@@ -1198,11 +1191,7 @@ static void settings_exec_skill_action(SettingsApp *s) {
             s->toast_until = s->anim_time + 1.5;
         }
     } else if (s->skills_dir[0]) {
-        g_mkdir_with_parents(s->skills_dir, 0755);
-        char *argv[] = { "xdg-open", s->skills_dir, NULL };
-        g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
-        snprintf(s->toast, sizeof(s->toast), "Opened skills folder");
-        s->toast_until = s->anim_time + 1.5;
+        settings_open_folder_async(s, s->skills_dir, "Opened skills folder");
     }
 }
 
@@ -1380,7 +1369,6 @@ static void settings_scan_voices(SettingsApp *s) {
     g_ptr_array_free(found, TRUE);
 }
 
-static void settings_open_folder_async(SettingsApp *s, const char *dir, const char *toast_msg);
 static bool settings_copy_clipboard_ex(const char *text, bool sensitive);
 static void sync_mic_meter(SettingsApp *s);
 static void settings_close(SettingsApp *s);
@@ -1421,7 +1409,6 @@ static void settings_reload_speakers(SettingsApp *s) {
     } else if (s->spk_sel_idx < 0 || (size_t)s->spk_sel_idx >= s->spk_vault.count) {
         s->spk_sel_idx = 0;
     }
-    s->spk_remove_armed = false;
 }
 
 static const RosieSpeakerProfile *settings_selected_speaker(const SettingsApp *s) {
@@ -1531,20 +1518,6 @@ static void settings_exec_pq_pin(SettingsApp *s) {
             s->cfg.server_pq_pin = rosie_strdup("");
             settings_show_toast(s, "Cleared persistent PQ PIN", 1.8);
         }
-    }
-}
-
-static void settings_exec_bridge_token(SettingsApp *s) {
-    if (!s) return;
-    if (s->bridge_tok_idx == 0) {
-        settings_copy_bridge_token(s);
-    } else {
-        settings_refresh_hub_status(s, false);
-        settings_show_toast(s,
-                            s->hub_status.bridge_token_present
-                                ? "Bridge token ready (0600)"
-                                : "Bridge token missing (start daemon)",
-                            2.0);
     }
 }
 
@@ -1713,94 +1686,20 @@ static void settings_enroll_begin_encode(SettingsApp *s) {
     s->needs_redraw = true;
 }
 
-static void settings_profile_cycle_role(SettingsApp *s) {
-    settings_reload_speakers(s);
-    const RosieSpeakerProfile *p = settings_selected_speaker(s);
-    if (!p) {
-        settings_show_toast(s, "No profiles yet — Enroll Voice first", 2.0);
-        return;
-    }
-    int cur_i = 2;
-    for (int i = 0; i < 4; i++) {
-        if (kProfRoleVals[i] == p->role) { cur_i = i; break; }
-    }
-    int next_i = (cur_i + 1) % 4;
-    RosieRole next_r = kProfRoleVals[next_i];
-    if (p->role == ROSIE_ROLE_OWNER && next_r != ROSIE_ROLE_OWNER && settings_owner_count(s) <= 1u) {
-        settings_show_toast(s, "Cannot demote sole Owner profile", 2.0);
-        return;
-    }
-    char nm[64];
-    rosie_strlcpy(nm, p->name, sizeof(nm));
-    if (rosie_spk_vault_set_role(&s->spk_vault, nm, next_r) &&
-        rosie_spk_vault_save(&s->spk_vault, s->spk_vault_path)) {
-        settings_refresh_hub_status(s, false);
-        char msg[96];
-        snprintf(msg, sizeof(msg), "%s · Role -> %s", nm, kProfRoleLabels[next_i]);
-        settings_show_toast(s, msg, 1.8);
-    }
-}
-
-static void settings_profile_cycle_lang(SettingsApp *s) {
-    settings_reload_speakers(s);
-    const RosieSpeakerProfile *p = settings_selected_speaker(s);
-    if (!p) {
-        settings_show_toast(s, "No profiles yet — Enroll Voice first", 2.0);
-        return;
-    }
-    int cur_i = 0;
-    for (int i = 0; i < 6; i++) {
-        if (rosie_str_ieq(kProfLangCodes[i], p->preferred_lang)) { cur_i = i; break; }
-    }
-    int next_i = (cur_i + 1) % 6;
-    char nm[64], voice[48];
-    rosie_strlcpy(nm, p->name, sizeof(nm));
-    rosie_strlcpy(voice, p->tts_voice, sizeof(voice));
-    if (rosie_spk_vault_set_prefs(&s->spk_vault, nm, kProfLangCodes[next_i], voice) &&
-        rosie_spk_vault_save(&s->spk_vault, s->spk_vault_path)) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "%s · Language -> %s", nm, kProfLangLabels[next_i]);
-        settings_show_toast(s, msg, 1.8);
-    }
-}
-
-static void settings_profile_cycle_voice(SettingsApp *s) {
-    settings_reload_speakers(s);
-    const RosieSpeakerProfile *p = settings_selected_speaker(s);
-    if (!p) {
-        settings_show_toast(s, "No profiles yet — Enroll Voice first", 2.0);
-        return;
-    }
-    int cur_i = 0;
-    for (int i = 0; i < 6; i++) {
-        if (rosie_str_ieq(kProfVoiceCodes[i], p->tts_voice)) { cur_i = i; break; }
-    }
-    int next_i = (cur_i + 1) % 6;
-    char nm[64], lang[16];
-    rosie_strlcpy(nm, p->name, sizeof(nm));
-    rosie_strlcpy(lang, p->preferred_lang, sizeof(lang));
-    if (rosie_spk_vault_set_prefs(&s->spk_vault, nm, lang, kProfVoiceCodes[next_i]) &&
-        rosie_spk_vault_save(&s->spk_vault, s->spk_vault_path)) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "%s · Voice -> %s", nm, kProfVoiceLabels[next_i]);
-        settings_show_toast(s, msg, 1.8);
-        if (kProfVoiceCodes[next_i][0]) {
-            settings_schedule_tts_preview(s, "Hi, I am Rosie.", kProfVoiceCodes[next_i], 180);
-        }
-    }
-}
-
 static void settings_profile_remove_selected(SettingsApp *s) {
+    bool was_armed = s->spk_remove_armed;
     settings_reload_speakers(s);
     const RosieSpeakerProfile *p = settings_selected_speaker(s);
     if (!p) {
+        s->spk_remove_armed = false;
         settings_show_toast(s, "No speaker profile selected", 1.8);
         return;
     }
-    bool sole_owner = (p->role == ROSIE_ROLE_OWNER && settings_owner_count(s) <= 1u);
-    if (sole_owner && !s->spk_remove_armed) {
+    if (!was_armed) {
         s->spk_remove_armed = true;
-        settings_show_toast(s, "Sole Owner — confirm Remove again to delete", 2.6);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Press again to remove %.40s", p->name);
+        settings_show_toast(s, msg, 2.8);
         return;
     }
     char nm[64];
@@ -1811,7 +1710,7 @@ static void settings_profile_remove_selected(SettingsApp *s) {
         settings_reload_speakers(s);
         settings_refresh_hub_status(s, false);
         char msg[96];
-        snprintf(msg, sizeof(msg), "Removed profile · %s", nm);
+        snprintf(msg, sizeof(msg), "Removed · %s", nm);
         settings_show_toast(s, msg, 1.8);
     }
 }
@@ -1848,14 +1747,41 @@ static bool opt_uses_blur_list(OptId id) {
            id == OID_IOT_DEVICES;
 }
 
+static const char *settings_blur_list_pill_title(OptId id) {
+    switch (id) {
+        case OID_HW_TIER:     return "Main Model";
+        case OID_AG_VISION:   return "Visual Model";
+        case OID_TTS_ENGINE:  return "TTS Model";
+        case OID_TTS_VOICE:   return "Speaker";
+        case OID_AG_SKILLS:   return "Skills";
+        case OID_PROF_MANAGE: return "Profiles";
+        case OID_IOT_DEVICES: return "Devices";
+        default:              return "Select";
+    }
+}
+
+static const SettingOpt *find_opt_by_id(OptId id) {
+    for (int c = 0; c < SET_CAT_COUNT; c++) {
+        for (int i = 0; i < SET_MAX_OPTS; i++) {
+            if (kCategories[c].opts[i].label && kCategories[c].opts[i].id == id) {
+                return &kCategories[c].opts[i];
+            }
+        }
+    }
+    return NULL;
+}
+
 static void settings_open_folder_async(SettingsApp *s, const char *dir, const char *toast_msg) {
     if (!dir || !*dir) return;
     g_mkdir_with_parents(dir, 0755);
-    char *argv[] = { "xdg-open", (char *)dir, NULL };
-    g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
-    if (s && toast_msg) {
-        rosie_strlcpy(s->toast, toast_msg, sizeof(s->toast));
-        s->toast_until = s->anim_time + 1.5;
+    bool ok = rosie_os_open_folder(dir);
+    if (ok) {
+        if (s && toast_msg) {
+            settings_show_toast(s, toast_msg, 1.4);
+        }
+        if (s) settings_close(s);
+    } else if (s) {
+        settings_show_toast(s, "No file manager found", 2.0);
     }
 }
 
@@ -1960,15 +1886,15 @@ static void settings_populate_blur_list(SettingsApp *s, OptId id, bool preserve_
         active_idx = 0;
     } else if (id == OID_PROF_MANAGE) {
         settings_reload_speakers(s);
-        rosie_blur_list_set_chrome(&s->blur_list, "Enrolled Profiles", "+ Enroll Voice (5s Mic)",
+        rosie_blur_list_set_chrome(&s->blur_list, "Profiles", "+ Enroll Voice",
                                    "Enter select · Del remove");
         for (size_t i = 0u; i < s->spk_vault.count; i++) {
             const RosieSpeakerProfile *p = &s->spk_vault.items[i];
             bool act = ((int)i == s->spk_sel_idx);
             char badge[40];
-            snprintf(badge, sizeof(badge), "%s · %u", rosie_role_name(p->role), (unsigned)p->n_protos);
+            snprintf(badge, sizeof(badge), "%s", rosie_role_name(p->role));
             char sub[120];
-            snprintf(sub, sizeof(sub), "Lang: %s  ·  Voice: %s",
+            snprintf(sub, sizeof(sub), "%s · %s",
                      p->preferred_lang[0] ? p->preferred_lang : "auto",
                      p->tts_voice[0] ? p->tts_voice : "default");
             rosie_blur_list_add(&s->blur_list,
@@ -2082,6 +2008,7 @@ static void settings_blur_list_activate(SettingsApp *s, bool secondary_test, boo
     const RosieBlurListItem *it = &s->blur_list.items[idx];
 
     if (id == OID_PROF_MANAGE) {
+        if (s->spk_sel_idx != idx) s->spk_remove_armed = false;
         s->spk_sel_idx = idx;
         if (is_delete) {
             settings_profile_remove_selected(s);
@@ -2137,25 +2064,24 @@ static void settings_blur_list_activate(SettingsApp *s, bool secondary_test, boo
     }
 
     if (id == OID_AG_VISION) {
-        settings_save_and_apply(s, current_opt(s), (double)idx);
+        const SettingOpt *topt = find_opt_by_id(id);
+        if (topt) settings_save_and_apply(s, topt, (double)idx);
         if (s->cfg.audio_sound_effects) settings_play_sfx_throttled(s, ROSIE_SFX_START, s->cfg.audio_sound_volume);
         settings_populate_blur_list(s, id, true);
         return;
     }
 
     if (id == OID_TTS_ENGINE) {
-        if (secondary_test) {
-            /* Select & speak preview aloud */
-            settings_save_and_apply(s, current_opt(s), (double)idx);
-        } else {
-            settings_save_and_apply(s, current_opt(s), (double)idx);
-        }
+        const SettingOpt *topt = find_opt_by_id(id);
+        (void)secondary_test;
+        if (topt) settings_save_and_apply(s, topt, (double)idx);
         settings_populate_blur_list(s, id, true);
         return;
     }
 
     if (id == OID_TTS_VOICE) {
-        settings_save_and_apply(s, current_opt(s), (double)idx);
+        const SettingOpt *topt = find_opt_by_id(id);
+        if (topt) settings_save_and_apply(s, topt, (double)idx);
         settings_populate_blur_list(s, id, true);
         return;
     }
@@ -2217,7 +2143,7 @@ static void on_mic_meter_pcm(const float *samples, size_t count, void *userdata)
 
 static bool opt_uses_live_mic(const SettingsApp *s) {
     if (s->enroll_active && !s->enroll_saving) return true;
-    if (s->hub_nav.screen != ROSIE_HUB_SCREEN_SETTINGS || !s->editing) return false;
+    if (s->hub_nav.screen != ROSIE_HUB_SCREEN_SETTINGS || !s->editing || s->blur_list.active) return false;
     if (s->custom_studio) return true;
     const SettingOpt *opt = current_opt(s);
     return opt->uses_mic_meter ||
@@ -2353,9 +2279,6 @@ static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
         case OID_MTG_ARCHIVE:     return kMtgStoreLabels[CLAMP(idx, 0, 1)];
         case OID_MTG_TEMPLATE:    return kMtgTplLabels[CLAMP(idx, 0, 5)];
         case OID_MTG_SUBTITLES:   return kMtgSubLabels[CLAMP(idx, 0, 2)];
-        case OID_MTG_RUN_SUBS:    return kMtgRunLabels[CLAMP(idx, 0, 1)];
-        case OID_MTG_TRANSCRIBE:  return kMtgFileLabels[CLAMP(idx, 0, 1)];
-        case OID_MTG_VAULT:       return kMtgVaultLabels[CLAMP(idx, 0, 1)];
         case OID_AG_SKILLS: {
             int max_i = (s && s->skills_store) ? (int)s->skills_store->count : 0;
             return s ? s->skill_labels[CLAMP(idx, 0, max_i)] : "Open Folder";
@@ -2373,29 +2296,20 @@ static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
             if (s && s->tts_voice_count > 0) return s->tts_voice_labels[CLAMP(idx, 0, s->tts_voice_count - 1)];
             return kTtsVoiceLabels[CLAMP(idx, 0, 4)];
         case OID_TTS_STEPS:       return kTtsStepLabels[CLAMP(idx, 0, 2)];
-        case OID_TTS_TEST:        return kTtsTestLabels[CLAMP(idx, 0, 1)];
         case OID_PAIR_HOST:       return kPairHostLabels[CLAMP(idx, 0, 3)];
         case OID_PAIR_REMOTE:     return kPairRemoteLabels[CLAMP(idx, 0, 2)];
         case OID_SRV_PQ_PIN:      return kPqPinLabels[CLAMP(idx, 0, 2)];
-        case OID_BRIDGE_TOKEN:    return kBridgeTokLabels[CLAMP(idx, 0, 1)];
         case OID_REM_CODEC:       return kCodecLabels[CLAMP(idx, 0, 2)];
         case OID_PRIV_IDLE_LOCK:  return kIdleLockLabels[CLAMP(idx, 0, 4)];
-        case OID_PRIV_PANIC_LOCK: return kPrivPanicLabels[CLAMP(idx, 0, 1)];
-        case OID_PRIV_VAULT_PRIV:
-        case OID_PRIV_VAULT_SHARED: return kPrivVaultLabels[CLAMP(idx, 0, 1)];
-        case OID_PRIV_AUDIT_VERIFY: return kPrivAuditLabels[CLAMP(idx, 0, 1)];
         case OID_PROF_MANAGE:
             if (s && s->spk_vault.count > 0u) {
                 return s->spk_vault.items[CLAMP(idx, 0, (int)s->spk_vault.count - 1)].name;
             }
             return "None";
-        case OID_PROF_ENROLL:     return kProfEnrollLabels[CLAMP(idx, 0, 1)];
         case OID_PROF_ROLE:       return kProfRoleLabels[CLAMP(idx, 0, 3)];
         case OID_PROF_LANG:       return kProfLangLabels[CLAMP(idx, 0, 5)];
         case OID_PROF_VOICE:      return kProfVoiceLabels[CLAMP(idx, 0, 5)];
-        case OID_PROF_REMOVE:     return kProfRemoveLabels[CLAMP(idx, 0, 1)];
         case OID_IOT_BACKEND:     return kIotBackendLabels[CLAMP(idx, 0, 2)];
-        case OID_IOT_HOST:        return kIotHostLabels[CLAMP(idx, 0, 1)];
         case OID_IOT_PORT:        return kIotPortLabels[CLAMP(idx, 0, 1)];
         case OID_IOT_SECRET:      return kIotSecretLabels[CLAMP(idx, 0, 2)];
         case OID_IOT_DEVICES:
@@ -2404,7 +2318,6 @@ static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
                 return d->name[0] ? d->name : d->id;
             }
             return "0 devices";
-        case OID_IOT_TEST:        return kIotTestLabels[CLAMP(idx, 0, 1)];
         default:                  return idx ? "On" : "Off";
     }
 }
@@ -2588,7 +2501,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_PAIR_HOST:        return (double)CLAMP(s->pair_host_idx, 0, 3);
         case OID_PAIR_REMOTE:      return (double)CLAMP(s->pair_remote_idx, 0, 2);
         case OID_SRV_PQ_PIN:       return (double)CLAMP(s->pq_pin_idx, 0, 2);
-        case OID_BRIDGE_TOKEN:     return (double)CLAMP(s->bridge_tok_idx, 0, 1);
+        case OID_BRIDGE_TOKEN:     return 0.0;
         case OID_SRV_PORT:         return (double)(c->server_port > 0 ? c->server_port : 7878);
         case OID_REM_CODEC:        return (double)c->remote_codec;
         case OID_SRV_WAKE:         return c->server_allow_wake_from_idle ? 1.0 : 0.0;
@@ -2696,14 +2609,14 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
     if (opt->id == OID_PROF_MANAGE) {
         const RosieSpeakerProfile *sp = settings_selected_speaker(s);
         if (!sp) snprintf(buf, cap, "0 profiles");
-        else     snprintf(buf, cap, "%.14s (%zu)", sp->name, s->spk_vault.count);
+        else     snprintf(buf, cap, "%.14s · %s", sp->name, rosie_role_name(sp->role));
         return;
     }
     if (opt->id == OID_IOT_HOST) {
         const char *h = (s->iot_cfg.backend == ROSIE_IOT_BACKEND_HA)
             ? s->iot_cfg.ha_url
             : (s->iot_cfg.mqtt_host[0] ? s->iot_cfg.mqtt_host : s->iot_cfg.ha_url);
-        snprintf(buf, cap, "%s", (h && *h) ? h : "Unset");
+        rosie_strlcpy(buf, (h && *h) ? h : "Paste", cap);
         return;
     }
     if (opt->id == OID_IOT_SECRET) {
@@ -2727,7 +2640,23 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
         return;
     }
     if (opt->id == OID_BRIDGE_TOKEN) {
-        snprintf(buf, cap, "%s", s->hub_status.bridge_token_present ? "Ready" : "Missing");
+        snprintf(buf, cap, "%s", s->hub_status.bridge_token_present ? "Copy" : "Missing");
+        return;
+    }
+    if (opt->kind == OPT_ACTION) {
+        switch (opt->id) {
+            case OID_PRIV_VAULT_PRIV:
+            case OID_PRIV_VAULT_SHARED:
+            case OID_MTG_VAULT:        snprintf(buf, cap, "Open"); break;
+            case OID_PRIV_PANIC_LOCK:  snprintf(buf, cap, "Lock"); break;
+            case OID_PROF_ENROLL:      snprintf(buf, cap, "5s Mic"); break;
+            case OID_PROF_REMOVE:      snprintf(buf, cap, "%s", s->spk_remove_armed ? "Confirm" : "Delete"); break;
+            case OID_IOT_TEST:         snprintf(buf, cap, "Check"); break;
+            case OID_MTG_RUN_SUBS:     snprintf(buf, cap, "Start"); break;
+            case OID_MTG_TRANSCRIBE:   snprintf(buf, cap, "Pick"); break;
+            case OID_TTS_TEST:         snprintf(buf, cap, "Speak"); break;
+            default:                   snprintf(buf, cap, "Run"); break;
+        }
         return;
     }
     double v = opt_get_value(s, opt->id);
@@ -3220,6 +3149,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
 
         case OID_POSITION: {
+            if (s->hub_nav.screen != ROSIE_HUB_SCREEN_SETTINGS || s->blur_list.active) return;
             int idx = CLAMP((int)lrint(raw_val), 0, 6);
             s->cfg.position = (VoxPosition)idx;
             snprintf(tval, sizeof(tval), "\"%s\"", kPosNames[idx]);
@@ -3780,7 +3710,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->pq_pin_idx = CLAMP((int)lrint(raw_val), 0, 2);
             return;
         case OID_BRIDGE_TOKEN:
-            s->bridge_tok_idx = CLAMP((int)lrint(raw_val), 0, 1);
+            settings_copy_bridge_token(s);
             return;
         case OID_SRV_PORT:
             s->cfg.server_port = CLAMP((int)lrint(raw_val), 1024, 65535);
@@ -3991,6 +3921,79 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
     opt_format_value(s, opt, vdisp, sizeof(vdisp));
     snprintf(s->toast, sizeof(s->toast), "Saved · %s = %s", opt->label, vdisp);
     s->toast_until = s->anim_time + 1.5;
+}
+
+static void settings_step_value(SettingsApp *s, int dir);
+
+static void settings_exec_opt_action(SettingsApp *s, const SettingOpt *opt) {
+    if (!s || !opt) return;
+    switch (opt->id) {
+        case OID_PRIV_VAULT_PRIV:
+            settings_open_vault_dir(s, false);
+            break;
+        case OID_PRIV_VAULT_SHARED:
+            settings_open_vault_dir(s, true);
+            break;
+        case OID_PRIV_AUDIT_VERIFY:
+            settings_verify_audit_now(s);
+            break;
+        case OID_PRIV_PANIC_LOCK:
+            settings_send_agent_ipc(s, "panic-lock");
+            settings_show_toast(s, "Locked", 1.4);
+            settings_close(s);
+            break;
+        case OID_PROF_ENROLL:
+            settings_enroll_start(s);
+            break;
+        case OID_PROF_REMOVE:
+            settings_profile_remove_selected(s);
+            break;
+        case OID_IOT_HOST:
+            settings_paste_clip_for(s, CLIP_PASTE_IOT_HOST);
+            break;
+        case OID_IOT_TEST:
+            settings_save_and_apply(s, opt, 1.0);
+            break;
+        case OID_BRIDGE_TOKEN:
+            settings_copy_bridge_token(s);
+            break;
+        case OID_MTG_RUN_SUBS:
+        case OID_MTG_TRANSCRIBE:
+        case OID_MTG_VAULT:
+            settings_save_and_apply(s, opt, 1.0);
+            settings_close(s);
+            break;
+        case OID_TTS_TEST:
+            settings_save_and_apply(s, opt, 1.0);
+            break;
+        default:
+            settings_save_and_apply(s, opt, 1.0);
+            break;
+    }
+}
+
+static void settings_activate_current_opt(SettingsApp *s, bool is_enter_or_click) {
+    if (!s || s->hub_nav.screen != ROSIE_HUB_SCREEN_SETTINGS || s->blur_list.active) return;
+    const SettingOpt *opt = current_opt(s);
+    if (!opt) return;
+    if (opt->kind == OPT_ACTION) {
+        settings_exec_opt_action(s, opt);
+        return;
+    }
+    if (opt->kind == OPT_BOOL && is_enter_or_click) {
+        settings_step_value(s, +1);
+        return;
+    }
+    if (opt_uses_blur_list(opt->id)) {
+        settings_populate_blur_list(s, opt->id, false);
+        s->needs_redraw = true;
+        return;
+    }
+    s->editing = true;
+    if (opt->id == OID_CAPTIONS) s->cap_row = 0;
+    if (opt->id == OID_PAIR_HOST) { s->net_action_msg[0] = '\0'; settings_refresh_pair_qr(s); }
+    vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
+    sync_mic_meter(s);
 }
 
 static void settings_step_value(SettingsApp *s, int dir) {
@@ -4472,11 +4475,21 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
         return;
     }
 
+    /* 0A. FLOATING OPTICAL-BLUR LIST MODAL: Completely decoupled from s->editing & current_opt(s)! */
+    if (s->blur_list.active || s->blur_list.open_spring.value > 0.05) {
+        double ba = s->blur_list.active ? ep : (CLAMP(s->blur_list.open_spring.value, 0.0, 1.0) * ep);
+        const char *bl_lbl = settings_blur_list_pill_title(s->blur_list_opt);
+        paint_soft_aura(s, cr, (double)width * 0.5, cy, 72.0, 16.0, ac, ba * 0.50);
+        draw_text_smooth(s, cr, bl_lbl, (double)width * 0.5, cy, 0, 12, 600, 1.0,
+                         0.94, 0.97, 1.0, ba, false, false);
+        return;
+    }
+
     double hub_a = (1.0 - hs) * (1.0 - ed);
     double br    = hs * (1.0 - ed);
 
     bool ed_moving  = fabs(s->edit_spring.velocity) > 0.02 ||
-                      fabs((s->editing ? 1.0 : 0.0) - s->edit_spring.value) > 0.002;
+                      fabs(((s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && s->editing) ? 1.0 : 0.0) - s->edit_spring.value) > 0.002;
     bool hs_moving  = fabs(s->hub_spring.velocity) > 0.02 ||
                       fabs(((s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS) ? 1.0 : 0.0) - hs) > 0.002;
     bool ch_moving  = fabs(s->choice_spring.velocity) > 0.02;
@@ -4648,8 +4661,8 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
                          (s->scope == 1 ? 0.92 : 0.62) * br * ep, false, ed_moving);
     }
 
-    /* 2. EDIT MODE INSIDE THE MORPHED PILL (slider / live PipeWire mic bar / choice strip / Custom Studio!) */
-    if (ed > 0.01) {
+    /* 2. EDIT MODE INSIDE THE MORPHED PILL (ONLY when on Settings screen & BlurList is inactive!) */
+    if (ed > 0.01 && s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && !s->blur_list.active) {
         const SettingOpt *opt = current_opt(s);
         double st = CLAMP(s->custom_studio_spring.value, 0.0, 1.0);
         double ea = ed * ep;
@@ -4902,9 +4915,7 @@ static void on_draw_rail(GtkDrawingArea *area, cairo_t *cr, int width, int heigh
 
         } else if (ea_std > 0.01 && opt_uses_blur_list(opt->id)) {
             /* Pill shows ONLY the clean setting name — never duplicates the list item above it */
-            const char *bl_lbl = (s->blur_list.active && s->blur_list_opt == OID_PROF_MANAGE &&
-                                  s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME)
-                ? "Profiles" : opt->label;
+            const char *bl_lbl = settings_blur_list_pill_title(opt->id);
             paint_soft_aura(s, cr, (double)width * 0.5, cy, 72.0, 16.0, ac, ea_std * 0.50);
             draw_text_smooth(s, cr, bl_lbl, (double)width * 0.5, cy, 0, 12, 600, 1.0,
                              0.94, 0.97, 1.0, ea_std, false, ed_moving);
@@ -4957,17 +4968,23 @@ G_DEFINE_TYPE(SettingsGlowCanvas, settings_glow_canvas, GTK_TYPE_WIDGET)
 static void draw_option_row_pass(
     SettingsApp *s, cairo_t *cr, int cat_idx, double opt_val,
     double opt_cx, double wheel_y, bool above, VoxRgb ac,
-    double alpha, double x_shift, double extra_blur, double row_scale, double foc_a, bool is_moving
+    double alpha, double x_shift, double extra_blur, double row_scale, double foc_a,
+    bool is_moving, bool record_hit
 ) {
     if (alpha <= 0.01) return;
     const SettingCat *cat = &kCategories[cat_idx];
     int n_opts = cat_visible_opt_count(s, cat_idx);
+    if (record_hit) {
+        s->opt_slot_cnt = MIN(n_opts, SET_MAX_OPTS);
+        s->opt_slot_y   = wheel_y;
+    }
     for (int i = 0; i < n_opts; i++) {
         double rel = (double)i - opt_val;
         double d   = fabs(rel);
+        double ox  = opt_cx + rel * SET_OPT_SPACING + x_shift;
+        if (record_hit && i < SET_MAX_OPTS) s->opt_slot_cx[i] = ox;
         if (d > 3.2) continue;
 
-        double ox       = opt_cx + rel * SET_OPT_SPACING + x_shift;
         double focus_w  = exp(-d * d * 2.0);
         double sc       = (0.82 + 0.18 * focus_w) * row_scale;
         /* Delayed blur onset: center is razor-sharp, immediate left/right neighbors (~d=1) stay
@@ -5029,10 +5046,14 @@ static void draw_hub_action_row_pass(
                             alpha * focus_w * foc_a * (1.0 - extra_blur));
         }
 
-        double lr = am->destructive ? (0.98) : 0.98;
+        const char *lbl = am->label;
+        if (am->id == ROSIE_HUB_ACT_CHAT_INCOGNITO && s->cfg.privacy_incognito) {
+            lbl = "Incognito · On";
+        }
+        double lr = am->destructive ? 0.98 : 0.98;
         double lg = am->destructive ? (0.72 + 0.24 * (1.0 - focus_w)) : 0.99;
         double lb = am->destructive ? (0.74 + 0.22 * (1.0 - focus_w)) : 1.0;
-        draw_text_dof(s, cr, am->label, ox, wheel_y - (above ? 4.0 : -4.0),
+        draw_text_dof(s, cr, lbl, ox, wheel_y - (above ? 4.0 : -4.0),
                       0, 14, 600, sc, blur_mix, lr, lg, lb, fade, true, is_moving);
     }
 }
@@ -5069,8 +5090,17 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
         return;
     }
 
+    /* 0A. FLOATING OPTICAL-BLUR LIST MODAL: Checked FIRST — never leaks into OID_POSITION or current_opt! */
+    if (s->blur_list.open_spring.value > 0.01 && s->list_dock) {
+        rosie_blur_list_draw(&s->blur_list, s->list_dock, cr, opt_cx, pill_cy, above, cols, ep);
+        if (s->blur_list.active || s->blur_list.open_spring.value > 0.15) {
+            return;
+        }
+    }
+
     /* Smooth continuous readability mist ONLY when needed (Hub Home, Browse wheel, or non-list visual preview) */
-    bool has_visual_preview = !s->editing ||
+    bool in_settings_edit = (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && s->editing && !s->blur_list.active);
+    bool has_visual_preview = !in_settings_edit ||
         opt->id == OID_EDGE_MARGIN || opt->id == OID_SIDE_MARGIN ||
         opt->id == OID_POSITION || opt->id == OID_CAPTIONS ||
         opt->id == OID_THEME || opt->id == OID_GLOW_INTENSITY ||
@@ -5152,7 +5182,7 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             draw_option_row_pass(s, cr, s->prev_cat_idx, s->prev_opt_val,
                                  opt_cx, wheel_y, above, ac, out_a, out_x,
                                  fmax(foc_blur, CLAMP(swap_t * 1.15, 0.0, 1.0)),
-                                 row_scale, foc, true);
+                                 row_scale, foc, true, false);
         }
 
         double in_a    = (swap_moving ? pow(swap_t, 0.85) : 1.0) * row_alpha;
@@ -5160,15 +5190,13 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
         double in_blur = fmax(foc_blur, swap_moving ? CLAMP((1.0 - swap_t) * 1.10, 0.0, 1.0) : 0.0);
         draw_option_row_pass(s, cr, s->cat_idx, s->opt_spring.value,
                              opt_cx, wheel_y, above, ac, in_a, in_x, in_blur,
-                             row_scale, foc, opt_moving || ed_moving || swap_moving || foc_moving);
+                             row_scale, foc, opt_moving || ed_moving || swap_moving || foc_moving, true);
     }
 
-    /* 3. EDIT MODE: Floating Optical-Blur List for catalogs OR live visual previews! */
-    if (s->blur_list.open_spring.value > 0.01 && s->list_dock) {
-        rosie_blur_list_draw(&s->blur_list, s->list_dock, cr, opt_cx, pill_cy, above, cols, ep);
-    }
-
-    if (ea > 0.01 && !opt_uses_blur_list(opt->id)) {
+    /* 3. EDIT MODE: Live visual previews (ONLY on Settings screen when BlurList is NOT active!) */
+    if (ea > 0.01 && s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS &&
+        !s->blur_list.active && s->blur_list.open_spring.value < 0.05 &&
+        !opt_uses_blur_list(opt->id)) {
         double prev_y = pill_cy + dir * (66.0 - (1.0 - ed) * 14.0);
 
         if (opt->id == OID_EDGE_MARGIN) {
@@ -5509,7 +5537,9 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         : scope_browse_pill_w(s->scope);
     if (s->enroll_active) {
         target_pw = SET_PILL_ENROLL_W;
-    } else if (s->editing) {
+    } else if (s->blur_list.active) {
+        target_pw = SET_PILL_CHOICE_W;
+    } else if (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && s->editing) {
         if (s->custom_studio)             target_pw = SET_PILL_STUDIO_W;
         else if (opt->id == OID_CAPTIONS) target_pw = SET_PILL_STUDIO_W;
         else if (opt->id == OID_POSITION) target_pw = 248.0;
@@ -5662,14 +5692,14 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
     } else {
         animating = true;
     }
-    double target_ed = s->editing ? 1.0 : 0.0;
+    double target_ed = (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && s->editing && !s->blur_list.active) ? 1.0 : 0.0;
     vox_spring_step(&s->edit_spring, target_ed, dt);
     if (fabs(target_ed - s->edit_spring.value) < 0.002 && fabs(s->edit_spring.velocity) < 0.02) {
         vox_spring_reset(&s->edit_spring, target_ed);
     } else {
         animating = true;
     }
-    double target_st = (s->editing && s->custom_studio) ? 1.0 : 0.0;
+    double target_st = (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && s->editing && !s->blur_list.active && s->custom_studio) ? 1.0 : 0.0;
     vox_spring_step(&s->custom_studio_spring, target_st, dt);
     if (fabs(target_st - s->custom_studio_spring.value) < 0.002 && fabs(s->custom_studio_spring.velocity) < 0.02) {
         vox_spring_reset(&s->custom_studio_spring, target_st);
@@ -5722,7 +5752,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         }
     }
 
-    bool want_mascot_tick = s->editing && (
+    bool want_mascot_tick = (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && s->editing && !s->blur_list.active) && (
         opt->id == OID_DEBUG_MASCOT_COLOR ||
         (opt->id == OID_DEBUG_MASCOT && s->cfg.debug_mascot_hud != VOX_MASCOT_HUD_OFF) ||
         (s->cfg.debug_mascot_hud != VOX_MASCOT_HUD_OFF &&
@@ -5828,6 +5858,10 @@ static void settings_close(SettingsApp *s) {
  *   dx = -1 (Left) / +1 (Right), dy = -1 (Up) / +1 (Down)
  */
 static void settings_move_position_2d(SettingsApp *s, int dx, int dy) {
+    if (!s || s->hub_nav.screen != ROSIE_HUB_SCREEN_SETTINGS ||
+        !s->editing || s->blur_list.active || current_opt(s)->id != OID_POSITION) {
+        return;
+    }
     VoxPosition cur = s->cfg.position;
     VoxPosition nxt = cur;
 
@@ -5860,6 +5894,7 @@ static void settings_move_position_2d(SettingsApp *s, int dx, int dy) {
 
 static void settings_switch_category(SettingsApp *s, int next_idx, int dir) {
     if (next_idx < 0 || next_idx >= SET_CAT_COUNT || next_idx == s->cat_idx) return;
+    s->spk_remove_armed = false;
     s->prev_cat_idx = s->cat_idx;
     s->prev_opt_val = s->opt_spring.value;
     s->cat_swap_dir = (dir >= 0) ? +1 : -1;
@@ -5936,19 +5971,27 @@ static void settings_hub_switch_pillar(SettingsApp *s, RosieHubPillar next, int 
     s->needs_redraw = true;
 }
 
-static void settings_enter_settings_from_hub(SettingsApp *s, bool system_engine) {
+static void settings_enter_settings_cat(SettingsApp *s, int target_cat, bool keep_return_pillar) {
     if (!s) return;
+    bool system_engine = (target_cat >= SET_ROSIE_CATS);
+    RosieHubPillar prev_pillar = s->hub_nav.selected_pillar;
     rosie_hub_nav_enter_settings_tab(&s->hub_nav, system_engine);
+    if (keep_return_pillar) {
+        s->hub_nav.selected_pillar = prev_pillar;
+    }
     int next_scope = system_engine ? 1 : 0;
     int sc_start   = scope_cat_start(next_scope);
     int sc_count   = scope_cat_count(next_scope);
-    int next_cat   = s->scope_cat[next_scope];
+    int next_cat   = target_cat;
     if (next_cat < sc_start || next_cat >= sc_start + sc_count) next_cat = sc_start;
-    s->scope        = next_scope;
-    s->cat_idx      = next_cat;
-    s->prev_cat_idx = next_cat;
-    s->focus_rail   = false;
-    s->editing      = false;
+    s->scope             = next_scope;
+    s->cat_idx           = next_cat;
+    s->scope_cat[next_scope] = next_cat;
+    s->prev_cat_idx      = next_cat;
+    s->focus_rail        = false;
+    s->editing           = false;
+    s->spk_remove_armed  = false;
+    rosie_blur_list_close(&s->blur_list);
     vox_spring_reset(&s->cat_lens, (double)(next_cat - sc_start));
     vox_spring_reset(&s->opt_spring, (double)s->opt_idx[next_cat]);
     vox_spring_reset(&s->cat_swap_spring, 1.0);
@@ -5957,6 +6000,16 @@ static void settings_enter_settings_from_hub(SettingsApp *s, bool system_engine)
         settings_play_sfx_throttled(s, ROSIE_SFX_START, s->cfg.audio_sound_volume * 0.8);
     }
     s->needs_redraw = true;
+}
+
+static void settings_enter_settings_from_hub(SettingsApp *s, bool system_engine) {
+    if (!s) return;
+    int next_scope = system_engine ? 1 : 0;
+    int sc_start   = scope_cat_start(next_scope);
+    int sc_count   = scope_cat_count(next_scope);
+    int next_cat   = s->scope_cat[next_scope];
+    if (next_cat < sc_start || next_cat >= sc_start + sc_count) next_cat = sc_start;
+    settings_enter_settings_cat(s, next_cat, false);
 }
 
 static void settings_hub_exec_action(SettingsApp *s, RosieHubActionId act) {
@@ -5970,10 +6023,6 @@ static void settings_hub_exec_action(SettingsApp *s, RosieHubActionId act) {
             settings_send_agent_ipc(s, "look-screen");
             settings_close(s);
             break;
-        case ROSIE_HUB_ACT_CHAT_WORKFLOWS:
-            settings_send_agent_ipc(s, "workflows-list");
-            settings_close(s);
-            break;
         case ROSIE_HUB_ACT_CHAT_INCOGNITO:
             s->cfg.privacy_incognito = !s->cfg.privacy_incognito;
             rosie_config_write_key(s->config_path, "privacy", "incognito",
@@ -5984,12 +6033,7 @@ static void settings_hub_exec_action(SettingsApp *s, RosieHubActionId act) {
                 settings_play_sfx_throttled(s, s->cfg.privacy_incognito ? ROSIE_SFX_HIDE : ROSIE_SFX_START,
                                             s->cfg.audio_sound_volume);
             }
-            settings_show_toast(s, s->cfg.privacy_incognito ? "Incognito · On (0 disk writes)" : "Incognito · Off", 1.8);
-            break;
-        case ROSIE_HUB_ACT_CHAT_PANIC_LOCK:
-            settings_send_agent_ipc(s, "panic-lock");
-            settings_show_toast(s, "Panic Lock engaged", 1.5);
-            settings_close(s);
+            settings_show_toast(s, s->cfg.privacy_incognito ? "Incognito · On" : "Incognito · Off", 1.6);
             break;
 
         case ROSIE_HUB_ACT_MEETING_START:
@@ -6018,33 +6062,18 @@ static void settings_hub_exec_action(SettingsApp *s, RosieHubActionId act) {
         case ROSIE_HUB_ACT_VAULT_VERIFY_AUDIT:
             settings_verify_audit_now(s);
             break;
-        case ROSIE_HUB_ACT_VAULT_COPY_BRIDGE_TOKEN:
-            settings_copy_bridge_token(s);
-            break;
 
         case ROSIE_HUB_ACT_PROFILE_MANAGE:
-            s->editing = true;
-            settings_populate_blur_list(s, OID_PROF_MANAGE, false);
-            s->needs_redraw = true;
+            settings_reload_speakers(s);
+            s->opt_idx[SET_CAT_PROFILES] = 0;
+            settings_enter_settings_cat(s, SET_CAT_PROFILES, true);
             break;
         case ROSIE_HUB_ACT_PROFILE_ENROLL:
             settings_enroll_start(s);
             break;
-        case ROSIE_HUB_ACT_PROFILE_CYCLE_ROLE:
-            settings_profile_cycle_role(s);
-            break;
-        case ROSIE_HUB_ACT_PROFILE_CYCLE_LANG:
-            settings_profile_cycle_lang(s);
-            break;
-        case ROSIE_HUB_ACT_PROFILE_CYCLE_VOICE:
-            settings_profile_cycle_voice(s);
-            break;
 
         case ROSIE_HUB_ACT_SETTINGS_ROSIE:
             settings_enter_settings_from_hub(s, false);
-            break;
-        case ROSIE_HUB_ACT_SETTINGS_SYSTEM:
-            settings_enter_settings_from_hub(s, true);
             break;
         default:
             break;
@@ -6080,8 +6109,39 @@ static gboolean on_key_pressed(
         return TRUE;
     }
 
-    /* Hub Home keyboard controls (unless BlurList modal is open on top of Hub Home) */
-    if (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME && !s->blur_list.active) {
+    /* 1. FLOATING OPTICAL-BLUR LIST MODAL FIRST (completely decoupled from s->editing & current_opt!) */
+    if (s->blur_list.active) {
+        if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q) {
+            rosie_blur_list_close(&s->blur_list);
+            s->editing = false;
+            sync_mic_meter(s);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k || keyval == GDK_KEY_Left || keyval == GDK_KEY_h) {
+            rosie_blur_list_step(&s->blur_list, -1);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Down || keyval == GDK_KEY_j || keyval == GDK_KEY_Right || keyval == GDK_KEY_l) {
+            rosie_blur_list_step(&s->blur_list, +1);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+            settings_blur_list_activate(s, false, false);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_space) {
+            settings_blur_list_activate(s, true, false);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_BackSpace || keyval == GDK_KEY_Delete) {
+            settings_blur_list_activate(s, false, true);
+            return TRUE;
+        }
+        return TRUE;
+    }
+
+    /* 2. Hub Home keyboard controls */
+    if (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME) {
         if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q) {
             RosieHubBackAction ba = rosie_hub_nav_back(&s->hub_nav, false);
             if (ba == ROSIE_HUB_BACK_CLOSE) settings_close(s);
@@ -6112,7 +6172,9 @@ static gboolean on_key_pressed(
             return TRUE;
         }
         if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k) {
-            if (s->hub_focus_rail) {
+            if (s->hub_nav.selected_pillar == ROSIE_HUB_PILLAR_SETTINGS) {
+                settings_enter_settings_from_hub(s, false);
+            } else if (s->hub_focus_rail) {
                 s->hub_focus_rail = false;
             } else {
                 settings_hub_exec_action(s, rosie_hub_nav_current_action(&s->hub_nav));
@@ -6128,12 +6190,10 @@ static gboolean on_key_pressed(
             return TRUE;
         }
         if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_space) {
-            if (s->hub_focus_rail) {
-                if (s->hub_nav.selected_pillar == ROSIE_HUB_PILLAR_SETTINGS) {
-                    settings_enter_settings_from_hub(s, false);
-                } else {
-                    s->hub_focus_rail = false;
-                }
+            if (s->hub_nav.selected_pillar == ROSIE_HUB_PILLAR_SETTINGS) {
+                settings_enter_settings_from_hub(s, false);
+            } else if (s->hub_focus_rail) {
+                s->hub_focus_rail = false;
             } else {
                 settings_hub_exec_action(s, rosie_hub_nav_current_action(&s->hub_nav));
             }
@@ -6142,7 +6202,9 @@ static gboolean on_key_pressed(
         return FALSE;
     }
 
-    bool editing_pos = (s->editing && current_opt(s)->id == OID_POSITION);
+    bool editing_pos = (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS &&
+                        s->editing && !s->blur_list.active &&
+                        current_opt(s)->id == OID_POSITION);
     bool fine = ((state & GDK_SHIFT_MASK) != 0);
 
     /* Live Key-Chord Recorder inside Keys -> <Shortcut> (captures any Ctrl/Alt/Super/Shift + Key!) */
@@ -6278,37 +6340,6 @@ static gboolean on_key_pressed(
         return TRUE;
     }
 
-    /* Reusable Floating Optical-Blur List controls (↑/↓ glide, Enter select/toggle, Space test, Del remove, Esc back) */
-    if (s->editing && s->blur_list.active) {
-        if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q) {
-            rosie_blur_list_close(&s->blur_list);
-            s->editing = false;
-            sync_mic_meter(s);
-            return TRUE;
-        }
-        if (keyval == GDK_KEY_Up || keyval == GDK_KEY_k || keyval == GDK_KEY_Left || keyval == GDK_KEY_h) {
-            rosie_blur_list_step(&s->blur_list, -1);
-            return TRUE;
-        }
-        if (keyval == GDK_KEY_Down || keyval == GDK_KEY_j || keyval == GDK_KEY_Right || keyval == GDK_KEY_l) {
-            rosie_blur_list_step(&s->blur_list, +1);
-            return TRUE;
-        }
-        if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
-            settings_blur_list_activate(s, false, false);
-            return TRUE;
-        }
-        if (keyval == GDK_KEY_space) {
-            settings_blur_list_activate(s, true, false);
-            return TRUE;
-        }
-        if (keyval == GDK_KEY_BackSpace || keyval == GDK_KEY_Delete) {
-            settings_blur_list_activate(s, false, true);
-            return TRUE;
-        }
-        return TRUE;
-    }
-
     /* Interactive Voice-Mapping Tuner controls inside HUD -> Captions (↑/↓ rows, ←/→ live tune!) */
     if (s->editing && current_opt(s)->id == OID_CAPTIONS) {
         if (keyval == GDK_KEY_Escape || keyval == GDK_KEY_q ||
@@ -6380,6 +6411,7 @@ static gboolean on_key_pressed(
         } else {
             int n = cat_visible_opt_count(s, s->cat_idx);
             s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] - 1 + n) % n;
+            s->spk_remove_armed = false;
         }
         return TRUE;
     }
@@ -6397,6 +6429,7 @@ static gboolean on_key_pressed(
         } else {
             int n = cat_visible_opt_count(s, s->cat_idx);
             s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + 1) % n;
+            s->spk_remove_armed = false;
         }
         return TRUE;
     }
@@ -6418,13 +6451,7 @@ static gboolean on_key_pressed(
             s->focus_rail = false;
             return TRUE;
         }
-        const SettingOpt *opt = current_opt(s);
-        s->editing = true;
-        if (opt->id == OID_CAPTIONS) s->cap_row = 0;
-        if (opt_uses_blur_list(opt->id)) settings_populate_blur_list(s, opt->id, false);
-        if (opt->id == OID_PAIR_HOST) { s->net_action_msg[0] = '\0'; settings_refresh_pair_qr(s); }
-        vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
-        sync_mic_meter(s);
+        settings_activate_current_opt(s, false);
         return TRUE;
     }
 
@@ -6453,10 +6480,6 @@ static gboolean on_key_pressed(
                 settings_exec_pq_pin(s);
                 return TRUE;
             }
-            if (cid == OID_BRIDGE_TOKEN) {
-                settings_exec_bridge_token(s);
-                return TRUE;
-            }
             /* Pressing Enter on "Custom" inside HUD -> Theme launches the Real-Time Custom Theme Studio! */
             if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) &&
                 cid == OID_THEME &&
@@ -6475,32 +6498,7 @@ static gboolean on_key_pressed(
             s->focus_rail = false;
             return TRUE;
         }
-        const SettingOpt *opt = current_opt(s);
-        if (opt->id == OID_MTG_RUN_SUBS || opt->id == OID_MTG_TRANSCRIBE || opt->id == OID_MTG_VAULT) {
-            settings_save_and_apply(s, opt, 1.0);
-            settings_close(s);
-            return TRUE;
-        }
-        if (opt->id == OID_PRIV_PANIC_LOCK || opt->id == OID_PRIV_VAULT_PRIV ||
-            opt->id == OID_PRIV_VAULT_SHARED || opt->id == OID_PRIV_AUDIT_VERIFY ||
-            opt->id == OID_PROF_ENROLL || opt->id == OID_PROF_REMOVE ||
-            opt->id == OID_IOT_HOST || opt->id == OID_IOT_TEST) {
-            settings_save_and_apply(s, opt, 1.0);
-            return TRUE;
-        }
-        if (opt->id == OID_BRIDGE_TOKEN) {
-            settings_copy_bridge_token(s);
-            return TRUE;
-        }
-        if (opt->kind == OPT_BOOL) {
-            settings_step_value(s, +1);
-        } else {
-            s->editing = true;
-            if (opt->id == OID_CAPTIONS) s->cap_row = 0;
-            if (opt_uses_blur_list(opt->id)) settings_populate_blur_list(s, opt->id, false);
-            vox_spring_reset(&s->choice_spring, opt_get_value(s, opt->id));
-            sync_mic_meter(s);
-        }
+        settings_activate_current_opt(s, true);
         return TRUE;
     }
 
@@ -6537,7 +6535,7 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
     if (!s || s->enroll_active) return TRUE;
     s->needs_redraw = true;
     int dir = (dy > 0.0 || dx > 0.0) ? +1 : -1;
-    if (s->editing && s->blur_list.active) {
+    if (s->blur_list.active) {
         rosie_blur_list_step(&s->blur_list, dir);
     } else if (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME) {
         if (s->hub_focus_rail) {
@@ -6560,6 +6558,7 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
     } else {
         int n = cat_visible_opt_count(s, s->cat_idx);
         s->opt_idx[s->cat_idx] = (s->opt_idx[s->cat_idx] + dir + n) % n;
+        s->spk_remove_armed = false;
     }
     return TRUE;
 }
@@ -6569,7 +6568,7 @@ static void on_overlay_click(GtkGestureClick *g, int n_press, double x, double y
     SettingsApp *s = (SettingsApp *)ud;
     if (!s || s->enroll_active) return;
     s->needs_redraw = true;
-    if (s->editing && s->blur_list.active) {
+    if (s->blur_list.active) {
         int hit = rosie_blur_list_hit_test(&s->blur_list, x, y);
         if (hit >= 0) {
             s->blur_list.sel_idx = hit;
@@ -6577,43 +6576,69 @@ static void on_overlay_click(GtkGestureClick *g, int n_press, double x, double y
         }
         return;
     }
-    if (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME && s->hub_act_slot_cnt > 0 &&
-        fabs(y - s->hub_act_slot_y) <= 26.0) {
+    if (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME) {
+        if (s->hub_act_slot_cnt > 0 && fabs(y - s->hub_act_slot_y) <= 28.0) {
+            int best = -1;
+            double best_d = 92.0;
+            for (int i = 0; i < s->hub_act_slot_cnt; i++) {
+                double d = fabs(x - s->hub_act_slot_cx[i]);
+                if (d < best_d) { best_d = d; best = i; }
+            }
+            if (best >= 0) {
+                s->hub_nav.selected_action = best;
+                s->hub_focus_rail = false;
+                settings_hub_exec_action(s, rosie_hub_nav_current_action(&s->hub_nav));
+            }
+        }
+        return;
+    }
+    if (s->hub_nav.screen == ROSIE_HUB_SCREEN_SETTINGS && !s->editing &&
+        s->opt_slot_cnt > 0 && fabs(y - s->opt_slot_y) <= 32.0) {
         int best = -1;
-        double best_d = 92.0;
-        for (int i = 0; i < s->hub_act_slot_cnt; i++) {
-            double d = fabs(x - s->hub_act_slot_cx[i]);
+        double best_d = 82.0;
+        for (int i = 0; i < s->opt_slot_cnt; i++) {
+            double d = fabs(x - s->opt_slot_cx[i]);
             if (d < best_d) { best_d = d; best = i; }
         }
         if (best >= 0) {
-            s->hub_nav.selected_action = best;
-            s->hub_focus_rail = false;
-            settings_hub_exec_action(s, rosie_hub_nav_current_action(&s->hub_nav));
+            s->focus_rail = false;
+            if (best == s->opt_idx[s->cat_idx]) {
+                settings_activate_current_opt(s, true);
+            } else {
+                s->opt_idx[s->cat_idx] = best;
+                s->spk_remove_armed = false;
+            }
         }
     }
 }
 
 static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, gpointer ud) {
-    (void)g; (void)n_press; (void)y;
+    (void)n_press; (void)y;
     SettingsApp *s = (SettingsApp *)ud;
     if (!s) return;
+    gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
     s->needs_redraw = true;
     if (s->enroll_active) {
         settings_enroll_cancel(s, false);
         return;
     }
+    if (s->blur_list.active) {
+        rosie_blur_list_close(&s->blur_list);
+        s->editing = false;
+        sync_mic_meter(s);
+        return;
+    }
     int w = gtk_widget_get_width(s->rail_area);
     if (w <= 0) return;
 
-    if (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME && !s->editing) {
+    if (s->hub_nav.screen == ROSIE_HUB_SCREEN_HOME) {
         int best = 0;
         double best_d = 1e9;
         for (int i = 0; i < (int)ROSIE_HUB_PILLAR_COUNT; i++) {
             double d = fabs(x - s->hub_slot_cx[i]);
             if (d < best_d) { best_d = d; best = i; }
         }
-        if (best == (int)ROSIE_HUB_PILLAR_SETTINGS &&
-            s->hub_nav.selected_pillar == ROSIE_HUB_PILLAR_SETTINGS) {
+        if (best == (int)ROSIE_HUB_PILLAR_SETTINGS) {
             settings_enter_settings_from_hub(s, false);
         } else {
             int dir = (best >= (int)s->hub_nav.selected_pillar) ? +1 : -1;
@@ -6642,10 +6667,6 @@ static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, g
         int dir = (best >= s->cat_idx) ? +1 : -1;
         s->focus_rail = false;
         settings_switch_category(s, best, dir);
-    } else if (s->blur_list.active) {
-        rosie_blur_list_close(&s->blur_list);
-        s->editing = false;
-        sync_mic_meter(s);
     } else if (s->custom_studio) {
         double tx0 = 84.0, tw = (double)w - 178.0;
         if (x < tx0) {

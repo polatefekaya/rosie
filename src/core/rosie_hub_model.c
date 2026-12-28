@@ -23,37 +23,23 @@ static const RosieHubActionMeta kChatActions[] = {
     {
         ROSIE_HUB_ACT_CHAT_START,
         ROSIE_HUB_PILLAR_CHAT,
-        "Start Voice Chat",
-        "Talk with Rosie in a live local voice conversation",
+        "Voice Chat",
+        "Live voice chat",
         false
     },
     {
         ROSIE_HUB_ACT_CHAT_SCREEN,
         ROSIE_HUB_PILLAR_CHAT,
-        "Look at Screen",
-        "Ask Rosie about what is visible on your active display",
-        false
-    },
-    {
-        ROSIE_HUB_ACT_CHAT_WORKFLOWS,
-        ROSIE_HUB_PILLAR_CHAT,
-        "Workflows",
-        "Run or manage learned local desktop automations",
+        "Look",
+        "Inspect screen",
         false
     },
     {
         ROSIE_HUB_ACT_CHAT_INCOGNITO,
         ROSIE_HUB_PILLAR_CHAT,
-        "Toggle Incognito",
-        "Pause all local history, memory, and audit disk writes",
+        "Incognito",
+        "Zero disk writes",
         false
-    },
-    {
-        ROSIE_HUB_ACT_CHAT_PANIC_LOCK,
-        ROSIE_HUB_PILLAR_CHAT,
-        "Panic Lock",
-        "Immediately lock Rosie and seal the active session",
-        true
     }
 };
 
@@ -61,29 +47,29 @@ static const RosieHubActionMeta kMeetingActions[] = {
     {
         ROSIE_HUB_ACT_MEETING_START,
         ROSIE_HUB_PILLAR_MEETING,
-        "Start Meeting",
-        "Record mic and system audio with local diarization",
+        "Record",
+        "Mic and system audio",
         false
     },
     {
         ROSIE_HUB_ACT_MEETING_SYSTEM,
         ROSIE_HUB_PILLAR_MEETING,
-        "System Audio Meeting",
-        "Transcribe system playback only for lectures and calls",
+        "System Audio",
+        "Playback audio only",
         false
     },
     {
         ROSIE_HUB_ACT_MEETING_SUBTITLES,
         ROSIE_HUB_PILLAR_MEETING,
-        "Live Subtitles",
-        "Show real-time captions or live translation on screen",
+        "Subtitles",
+        "Live on-screen captions",
         false
     },
     {
         ROSIE_HUB_ACT_MEETING_VAULT,
         ROSIE_HUB_PILLAR_MEETING,
-        "Open Meeting Vault",
-        "Browse, search, and re-summarize saved meetings",
+        "Vault",
+        "Past meetings",
         false
     }
 };
@@ -92,29 +78,22 @@ static const RosieHubActionMeta kVaultActions[] = {
     {
         ROSIE_HUB_ACT_VAULT_PRIVATE,
         ROSIE_HUB_PILLAR_VAULT,
-        "Open Private Vault",
-        "Open your owner-only local Drop-Vault folder",
+        "Private",
+        "Open private folder",
         false
     },
     {
         ROSIE_HUB_ACT_VAULT_SHARED,
         ROSIE_HUB_PILLAR_VAULT,
-        "Open Shared Vault",
-        "Open the shared household/team Everyone vault folder",
+        "Shared",
+        "Open shared folder",
         false
     },
     {
         ROSIE_HUB_ACT_VAULT_VERIFY_AUDIT,
         ROSIE_HUB_PILLAR_VAULT,
-        "Verify Audit Log",
-        "Cryptographically verify the SHA-256 audit hash chain",
-        false
-    },
-    {
-        ROSIE_HUB_ACT_VAULT_COPY_BRIDGE_TOKEN,
-        ROSIE_HUB_PILLAR_VAULT,
-        "Copy Bridge Token",
-        "Copy the local browser bridge auth token to clipboard",
+        "Audit",
+        "Check audit chain",
         false
     }
 };
@@ -123,36 +102,15 @@ static const RosieHubActionMeta kProfileActions[] = {
     {
         ROSIE_HUB_ACT_PROFILE_MANAGE,
         ROSIE_HUB_PILLAR_PROFILES,
-        "Manage Profiles",
-        "Inspect enrolled speaker voiceprints, roles, and prefs",
+        "Manage",
+        "Edit speaker profiles",
         false
     },
     {
         ROSIE_HUB_ACT_PROFILE_ENROLL,
         ROSIE_HUB_PILLAR_PROFILES,
-        "Enroll Voice (5s Mic)",
-        "Record a 5-second voice sample to enroll a speaker",
-        false
-    },
-    {
-        ROSIE_HUB_ACT_PROFILE_CYCLE_ROLE,
-        ROSIE_HUB_PILLAR_PROFILES,
-        "Cycle Active Role",
-        "Switch speaker role between Owner, Trusted, and Contact",
-        false
-    },
-    {
-        ROSIE_HUB_ACT_PROFILE_CYCLE_LANG,
-        ROSIE_HUB_PILLAR_PROFILES,
-        "Cycle Language",
-        "Switch preferred spoken language for the active profile",
-        false
-    },
-    {
-        ROSIE_HUB_ACT_PROFILE_CYCLE_VOICE,
-        ROSIE_HUB_PILLAR_PROFILES,
-        "Cycle TTS Voice",
-        "Switch preferred local neural TTS voice for this profile",
+        "Enroll",
+        "5s mic voiceprint",
         false
     }
 };
@@ -161,15 +119,8 @@ static const RosieHubActionMeta kSettingsActions[] = {
     {
         ROSIE_HUB_ACT_SETTINGS_ROSIE,
         ROSIE_HUB_PILLAR_SETTINGS,
-        "Open Rosie Settings",
-        "Audio, HUD, Privacy, IoT, Wake, Language, and Pairing",
-        false
-    },
-    {
-        ROSIE_HUB_ACT_SETTINGS_SYSTEM,
-        ROSIE_HUB_PILLAR_SETTINGS,
-        "System Engine Settings",
-        "Local AI models, GPU layers, Agent, TTS, and Shortcuts",
+        "Settings",
+        "All Rosie settings",
         false
     }
 };
@@ -178,35 +129,35 @@ static const RosieHubPillarMeta kPillars[ROSIE_HUB_PILLAR_COUNT] = {
     {
         ROSIE_HUB_PILLAR_CHAT,
         "Chat",
-        "Voice chat, screen vision, workflows, and quick privacy",
+        "Voice and screen",
         kChatActions,
         ROSIE_ARRAY_LEN(kChatActions)
     },
     {
         ROSIE_HUB_PILLAR_MEETING,
         "Meeting",
-        "Dual or system-audio meetings, live subtitles, and vault",
+        "Record and captions",
         kMeetingActions,
         ROSIE_ARRAY_LEN(kMeetingActions)
     },
     {
         ROSIE_HUB_PILLAR_VAULT,
         "Vault",
-        "Private and shared Drop-Vault folders, audit, and bridge",
+        "Local drop folders",
         kVaultActions,
         ROSIE_ARRAY_LEN(kVaultActions)
     },
     {
         ROSIE_HUB_PILLAR_PROFILES,
         "Profiles",
-        "Voiceprint profiles, 5-second enrollment, roles, and voice",
+        "Speaker voiceprints",
         kProfileActions,
         ROSIE_ARRAY_LEN(kProfileActions)
     },
     {
         ROSIE_HUB_PILLAR_SETTINGS,
         "Settings",
-        "Configure Rosie experience and local AI engine",
+        "All Rosie settings",
         kSettingsActions,
         ROSIE_ARRAY_LEN(kSettingsActions)
     }
@@ -267,12 +218,14 @@ void rosie_hub_nav_enter_settings(RosieHubNavState *nav) {
     if (!nav) return;
     nav->screen          = ROSIE_HUB_SCREEN_SETTINGS;
     nav->selected_pillar = ROSIE_HUB_PILLAR_SETTINGS;
+    nav->selected_action = 0;
 }
 
 void rosie_hub_nav_enter_settings_tab(RosieHubNavState *nav, bool system_engine) {
     if (!nav) return;
     nav->screen              = ROSIE_HUB_SCREEN_SETTINGS;
     nav->selected_pillar     = ROSIE_HUB_PILLAR_SETTINGS;
+    nav->selected_action     = 0;
     nav->settings_system_tab = system_engine;
 }
 
@@ -282,9 +235,14 @@ RosieHubBackAction rosie_hub_nav_back(RosieHubNavState *nav, bool in_edit_mode) 
         return ROSIE_HUB_BACK_EXIT_EDIT;
     }
     if (nav->screen == ROSIE_HUB_SCREEN_SETTINGS) {
-        nav->screen          = ROSIE_HUB_SCREEN_HOME;
-        nav->selected_pillar = ROSIE_HUB_PILLAR_SETTINGS;
-        nav->selected_action = nav->settings_system_tab ? 1 : 0;
+        nav->screen = ROSIE_HUB_SCREEN_HOME;
+        if ((int)nav->selected_pillar < 0 || nav->selected_pillar >= ROSIE_HUB_PILLAR_COUNT) {
+            nav->selected_pillar = ROSIE_HUB_PILLAR_SETTINGS;
+        }
+        size_t cnt = rosie_hub_pillar_action_count(nav->selected_pillar);
+        if (cnt == 0u || nav->selected_action < 0 || (size_t)nav->selected_action >= cnt) {
+            nav->selected_action = 0;
+        }
         return ROSIE_HUB_BACK_TO_HOME;
     }
     return ROSIE_HUB_BACK_CLOSE;
@@ -365,26 +323,20 @@ static bool token_file_is_nonempty(const char *path) {
 static void format_status_whisper(RosieHubStatus *st) {
     const char *owner = st->owner_name[0] ? st->owner_name : "You";
     const char *role  = role_display_name(st->owner_role);
-    const char *health = "Vault Ready";
-    if (st->audit_present) {
-        health = st->audit_ok ? "Audit OK" : "Audit Alert";
-    }
+    bool audit_alert  = (st->audit_present && !st->audit_ok);
 
-    if (st->incognito) {
+    if (audit_alert && st->incognito) {
         snprintf(st->whisper, sizeof(st->whisper),
-                 "Incognito \xC2\xB7 %s \xC2\xB7 %s \xC2\xB7 %s",
-                 owner, role, health);
-    } else if (st->profile_count > 0u) {
+                 "Audit Alert \xC2\xB7 Incognito \xC2\xB7 %s", owner);
+    } else if (audit_alert) {
         snprintf(st->whisper, sizeof(st->whisper),
-                 "%s \xC2\xB7 %s \xC2\xB7 %zu %s \xC2\xB7 %s",
-                 owner, role,
-                 st->profile_count,
-                 (st->profile_count == 1u) ? "Profile" : "Profiles",
-                 health);
+                 "Audit Alert \xC2\xB7 %s", owner);
+    } else if (st->incognito) {
+        snprintf(st->whisper, sizeof(st->whisper),
+                 "Incognito \xC2\xB7 %s", owner);
     } else {
         snprintf(st->whisper, sizeof(st->whisper),
-                 "%s \xC2\xB7 %s \xC2\xB7 %s",
-                 owner, role, health);
+                 "%s \xC2\xB7 %s", owner, role);
     }
 }
 

@@ -69,6 +69,15 @@ typedef enum {
  * macOS: resolves `~/Desktop`, `~/Downloads`, etc. */
 bool rosie_os_known_dir(RosieKnownDir kind, char *out, size_t cap);
 
+/* Open an existing local directory in the user's native graphical file manager.
+ * Rejects NULL, empty strings, control characters, and non-existent or non-directory paths.
+ * Linux: tries freedesktop D-Bus `FileManager1.ShowFolders` (2s timeout), then probes standard
+ * GUI file managers in PATH (dolphin, nautilus, thunar, nemo, pcmanfm-qt, pcmanfm, caja,
+ * cosmic-files, spacefm), then falls back to `gio open` -> `xdg-open`.
+ * Win32: UTF-16 `ShellExecuteW(NULL, L"open", wdir, NULL, NULL, SW_SHOWNORMAL)`.
+ * macOS: detached `open <dir>`. */
+bool rosie_os_open_folder(const char *dir);
+
 /* ---------- 3. Pure-C17 Terminal Adapter (14 terminals, ZERO `sh -c`) ---------- */
 
 typedef struct {

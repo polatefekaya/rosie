@@ -1303,26 +1303,6 @@ static void on_win_hub_action(RosieHubActionId action, void *userdata) {
     }
 }
 
-static void open_local_dir_validated(const char *utf8_dir) {
-    if (!utf8_dir || !*utf8_dir || !rosie_fs_is_abs(utf8_dir)) return;
-    if (strstr(utf8_dir, "://") || strstr(utf8_dir, "..") ||
-        (utf8_dir[0] == '\\' && utf8_dir[1] == '\\') ||
-        (utf8_dir[0] == '/' && utf8_dir[1] == '/')) return;
-    int wl = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_dir, -1, NULL, 0);
-    if (wl <= 1) return;
-    wchar_t *wdir = (wchar_t *)malloc((size_t)wl * sizeof(wchar_t));
-    if (!wdir) return;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_dir, -1, wdir, wl) > 0) {
-        DWORD attrs = GetFileAttributesW(wdir);
-        if (attrs != INVALID_FILE_ATTRIBUTES &&
-            (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u &&
-            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0u) {
-            ShellExecuteW(NULL, L"explore", wdir, NULL, NULL, SW_SHOWNORMAL);
-        }
-    }
-    free(wdir);
-}
-
 static void open_quick_settings(bool start_in_settings) {
     if (rosie_win_settings_is_open()) {
         rosie_win_settings_request_close();
@@ -1452,28 +1432,6 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             rosie_win_hud_set_stage(g_app.hud, "Screen Vision");
                         }
                     }
-                    break;
-                case ROSIE_HUB_ACT_CHAT_WORKFLOWS: {
-                    char *dd = rosie_user_data_dir();
-                    char *wf = dd ? rosie_fs_join3(dd, "rosie", "workflows") : NULL;
-                    free(dd);
-                    if (wf) {
-                        (void)rosie_fs_mkdir_p(wf);
-                        open_local_dir_validated(wf);
-                        free(wf);
-                    }
-                    break;
-                }
-                case ROSIE_HUB_ACT_CHAT_PANIC_LOCK:
-                    g_app.panic_locked = true;
-                    rosie_win_settings_close_sync();
-                    if (rosie_win_picker_is_open()) rosie_win_picker_close();
-                    cancel_recording();
-                    if (g_app.wake) rosie_win_wake_stop(g_app.wake);
-                    unload_models_now();
-                    rosie_secure_zero(g_app.last_sentence, sizeof(g_app.last_sentence));
-                    update_tray_tooltip();
-                    rosie_win_log("privacy: panic lock engaged — session sealed, models unloaded");
                     break;
                 case ROSIE_HUB_ACT_MEETING_START:
                 case ROSIE_HUB_ACT_MEETING_SYSTEM:
