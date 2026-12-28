@@ -968,12 +968,22 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         }
     }
 
-    /* C-07: NEVER learn/adapt owner voiceprint or mutate speakers.json during Auto-Hush or incognito! */
+    /* M79: Cache THIS turn's raw PCM BEFORE `vox_deliver_process_transcript_ex` fires `chat-say`!
+     * Previously calling `done_cb` AFTER delivery caused every voice chat turn to be biometrically
+     * verified against the *previous* turn's stale PCM (e.g. a 0.4s "Chat" cue demoting a 12s
+     * owner desktop command to sandbox!). */
     bool incognito = vox_asr_common_is_incognito(&d->paths);
-    bool should_learn_owner = (!atomic_load(&d->cancel_requested) &&
-                               !hushed && !incognito &&
-                               combined && *combined &&
-                               job->pcm && job->pcm_len >= (size_t)(VOX_AUDIO_SAMPLE_RATE * 2));
+    if (!atomic_load(&d->cancel_requested) && combined && *combined &&
+        job->pcm && job->pcm_len > 0u) {
+        g_mutex_lock(&d->lock);
+        VoxAsrAudioDoneCb done_cb = d->audio_done_cb;
+        void             *done_ud = d->audio_done_userdata;
+        g_mutex_unlock(&d->lock);
+        if (done_cb) {
+            done_cb(job->pcm, job->pcm_len, done_ud);
+        }
+    }
+    (void)incognito;
 
     if (!atomic_load(&d->cancel_requested)) {
         if (tail_send) {
@@ -1004,17 +1014,6 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         }
     } else {
         vox_asr_common_unlink_ephemeral(&d->paths, true);
-    }
-
-    /* Post-delivery owner voiceprint hook: runs AFTER text is pasted (0 ms dictation latency!) */
-    if (should_learn_owner) {
-        g_mutex_lock(&d->lock);
-        VoxAsrAudioDoneCb done_cb = d->audio_done_cb;
-        void             *done_ud = d->audio_done_userdata;
-        g_mutex_unlock(&d->lock);
-        if (done_cb) {
-            done_cb(job->pcm, job->pcm_len, done_ud);
-        }
     }
 
     g_free(job->pcm);

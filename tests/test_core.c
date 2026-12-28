@@ -15236,6 +15236,86 @@ static bool test_core_m78_universal_os_control_plane(void) {
     return true;
 }
 
+/* =========================================================================
+ * Milestone 79: Startup Short-Cue Owner Continuity & Single-Speaker Calibration
+ * ========================================================================= */
+
+static bool test_core_m79_startup_short_cue_and_calibration(void) {
+    char root[256];
+#ifdef _WIN32
+    const char *tmp_base = getenv("TEMP");
+    if (!tmp_base || !*tmp_base) tmp_base = ".";
+#else
+    const char *tmp_base = "/tmp";
+#endif
+    snprintf(root, sizeof(root), "%s/rosie_m79_test_%llu",
+             tmp_base, (unsigned long long)(rosie_time_monotonic_us() & 0xFFFFFFFFULL));
+    ASSERT_TRUE(rosie_fs_mkdir_p(root));
+
+    /* 1. Fresh personal-desktop runtime MUST seed last_turn_speaker = session_owner
+     * so a <1.2s first utterance after boot stays OWNER (never drops to sandbox!) */
+    M78MockCtx m;
+    memset(&m, 0, sizeof(m));
+    RosieRuntimeHost rhost;
+    memset(&rhost, 0, sizeof(rhost));
+    rhost.ctx      = &m;
+    rhost.llm_chat = m78_llm_chat;
+
+    RosieRuntime rt;
+    ASSERT_TRUE(rosie_runtime_init(&rt, root, NULL, &rhost));
+    ASSERT_STR_EQ(rt.identity.session_owner, "You");
+    ASSERT_STR_EQ(rt.identity.last_turn_speaker, "You");
+    ASSERT_EQ_INT((int)rt.identity.last_turn_role, (int)ROSIE_ROLE_OWNER);
+
+    /* Simulate a 0.6s short voice cue right after boot (before any prior long turn!) */
+    RosieSpkIdResult short_spk;
+    memset(&short_spk, 0, sizeof(short_spk));
+    short_spk.duration_s = 0.6f;
+    short_spk.tier       = ROSIE_SPK_MATCH_NONE;
+    RosieTurnInput tin;
+    memset(&tin, 0, sizeof(tin));
+    tin.spk            = &short_spk;
+    tin.utterance_text = "How are you?";
+    tin.local_hour     = 14;
+    tin.now_ms         = rt.identity.last_turn_ms + 3000LL;
+    RosieTurnOutcome tout;
+    rosie_identity_eval_turn(&rt.identity, &tin, &tout);
+    ASSERT_EQ_INT((int)tout.effective_role, (int)ROSIE_ROLE_OWNER);
+    ASSERT_STR_EQ(tout.turn_speaker, "You");
+
+    /* 2. Single-speaker short-clip calibration: 1.5s owner clip MUST match HIGH (not double-bumped
+     * to 0.73), while a distinct stranger voice MUST still be rejected! */
+    RosieSpeakerEncoder *enc = rosie_spk_encoder_new(NULL);
+    ASSERT_TRUE(enc != NULL);
+    RosieSpeakerVault sv;
+    rosie_spk_vault_init(&sv);
+    const size_t sr = 16000u;
+    float *enroll = (float *)calloc(sr * 3u, sizeof(float));
+    float *short_owner = (float *)calloc(sr * 3u / 2u, sizeof(float));
+    float *stranger = (float *)calloc(sr * 2u, sizeof(float));
+    ASSERT_TRUE(enroll && short_owner && stranger);
+    m76_synth_voice(enroll, sr * 3u, 145.0f, 0.35f);
+    m76_synth_voice(short_owner, sr * 3u / 2u, 147.0f, 0.32f);
+    m76_synth_voice(stranger, sr * 2u, 275.0f, 0.35f);
+
+    ASSERT_TRUE(rosie_spk_enroll_pcm(enc, &sv, "Polat", enroll, sr * 3u) > 0u);
+    ASSERT_TRUE(rosie_spk_vault_set_role(&sv, "Polat", ROSIE_ROLE_OWNER));
+
+    RosieSpkIdResult r_own, r_str;
+    ASSERT_EQ_INT((int)rosie_spk_identify_pcm_ex(enc, &sv, short_owner, sr * 3u / 2u, NULL, NULL, &r_own),
+                  (int)ROSIE_SPK_MATCH_HIGH);
+    ASSERT_STR_EQ(r_own.name, "Polat");
+    ASSERT_TRUE(rosie_spk_identify_pcm_ex(enc, &sv, stranger, sr * 2u, NULL, NULL, &r_str) != ROSIE_SPK_MATCH_HIGH);
+
+    free(enroll);
+    free(short_owner);
+    free(stranger);
+    rosie_spk_vault_clear(&sv);
+    rosie_spk_encoder_free(enc);
+    rosie_runtime_clear(&rt);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -15330,6 +15410,7 @@ int main(void) {
     run_case("m73: Hub Nav/Status, Privacy/PQ Config, IoT JSON & Self-Aware Chat", test_core_m73_hub_model_privacy_iot_and_self_aware_chat);
     run_case("m76/m77: Real-Human VAD Trim, Renamed Vault, Dual IoT & RosieRuntime", test_core_m76_m77_real_human_vault_identity_iot_runtime);
     run_case("m78: Universal 10-Domain OS Control Plane, HAL, RBAC & Runtime E2E", test_core_m78_universal_os_control_plane);
+    run_case("m79: Startup Short-Cue Owner Continuity & Single-Speaker Calibration", test_core_m79_startup_short_cue_and_calibration);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

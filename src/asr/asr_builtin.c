@@ -475,17 +475,17 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         fflush(stderr);
     }
 
-    /* C-07: NEVER learn/adapt owner voiceprint or mutate speakers.json during Auto-Hush or incognito! */
-    g_mutex_lock(&d->lock);
-    bool rec_hushed = d->recording_hushed;
-    g_mutex_unlock(&d->lock);
-    bool hushed    = rec_hushed || vox_asr_common_check_auto_hush(NULL, 0u);
-    bool incognito = vox_asr_common_is_incognito(&d->paths);
-
-    bool should_learn_owner = (!atomic_load(&d->cancel_requested) &&
-                               !hushed && !incognito &&
-                               raw_text && *raw_text &&
-                               job->pcm && job->pcm_len >= (size_t)(VOX_AUDIO_SAMPLE_RATE * 2));
+    /* M79: Cache THIS turn's raw PCM BEFORE `vox_deliver_process_transcript` fires `chat-say`! */
+    if (!atomic_load(&d->cancel_requested) && raw_text && *raw_text &&
+        job->pcm && job->pcm_len > 0u) {
+        g_mutex_lock(&d->lock);
+        VoxAsrAudioDoneCb done_cb = d->audio_done_cb;
+        void             *done_ud = d->audio_done_userdata;
+        g_mutex_unlock(&d->lock);
+        if (done_cb) {
+            done_cb(job->pcm, job->pcm_len, done_ud);
+        }
+    }
 
     if (!atomic_load(&d->cancel_requested)) {
         bool auto_submit = false;
@@ -507,16 +507,6 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         }
     } else {
         vox_asr_common_unlink_ephemeral(&d->paths, true);
-    }
-
-    if (should_learn_owner) {
-        g_mutex_lock(&d->lock);
-        VoxAsrAudioDoneCb done_cb = d->audio_done_cb;
-        void             *done_ud = d->audio_done_userdata;
-        g_mutex_unlock(&d->lock);
-        if (done_cb) {
-            done_cb(job->pcm, job->pcm_len, done_ud);
-        }
     }
 
     /* Release session PCM buffer immediately -> 0 bytes idle audio memory! */

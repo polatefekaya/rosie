@@ -219,8 +219,10 @@ void rosie_identity_eval_turn(RosieSessionAuth     *a,
     }
 
     const RosieSpkIdResult *spk = in->spk;
-    bool contaminated = in->echo_bleed || a->playback_active ||
-                        (spk != NULL && (spk->overlap || spk->spoof_suspected));
+    /* Acoustic echo/playback/overlap/spoof guards apply ONLY to microphone voice turns (`spk != NULL`),
+     * never to typed keyboard/CLI chat turns (`spk == NULL`)! */
+    bool contaminated = (spk != NULL) &&
+                        (in->echo_bleed || a->playback_active || spk->overlap || spk->spoof_suspected);
 
     /* 3. Echo bleed / playback / overlap / spoof: ignore voice turn strictly as sandbox. */
     if (contaminated) {

@@ -237,7 +237,10 @@ static void chat_stop_ticking(RosieChatHud *h) {
 static void chat_show(RosieChatHud *h) {
     if (!h || !h->win) return;
     rosie_dock_open(&h->dock);
-    vox_compositor_set_chat_esc_bind(true);
+    bool global_esc = vox_compositor_set_chat_esc_bind(true);
+    if (!global_esc && !h->input_open) {
+        rosie_overlay_set_keyboard_on_demand(GTK_WINDOW(h->win));
+    }
     if (!h->visible) {
         h->last_edge_margin    = -999;
         h->last_opacity        = -1.0;

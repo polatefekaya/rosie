@@ -468,36 +468,58 @@ void vox_compositor_reset_submap(void) {
     vox_compositor_set_submap("reset");
 }
 
-void vox_compositor_set_chat_esc_bind(bool active) {
+bool vox_compositor_set_chat_esc_bind(bool active) {
 #if ROSIE_ENABLE_HYPRLAND
-    if (vox_compositor_is_x11()) return;
+    if (vox_compositor_is_x11()) return false;
     g_mutex_lock(&g_chat_esc_mu);
     if (active == g_chat_esc_bound) {
+        bool cur = g_chat_esc_bound;
         g_mutex_unlock(&g_chat_esc_mu);
-        return;
+        return cur;
     }
+    bool use_lua = hyprland_uses_lua();
     if (active) {
-        const char *argv[] = {
-            "hyprctl", "keyword", "bind", ",Escape,exec,rosie pause cancel", NULL
-        };
+        g_autofree char *out = NULL;
         int st = 0;
-        if (hyprland_spawn_sync(argv,
-                                G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                                NULL, &st) && st == 0) {
-            g_chat_esc_bound = true;
+        bool ok = false;
+        if (use_lua) {
+            const char *lua_argv[] = {
+                "hyprctl", "eval",
+                "hl.bind(\"Escape\", function() hl.exec_cmd(\"rosie pause cancel\") end, { desc = \"Rosie Chat ESC\" })",
+                NULL
+            };
+            ok = hyprland_spawn_sync(lua_argv, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, &out, &st) &&
+                 st == 0 && out && strstr(out, "unknown") == NULL && strstr(out, "error") == NULL;
         }
+        if (!ok) {
+            g_clear_pointer(&out, g_free);
+            const char *kw_argv[] = {
+                "hyprctl", "keyword", "bind", ",Escape,exec,rosie pause cancel", NULL
+            };
+            ok = hyprland_spawn_sync(kw_argv, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, &out, &st) &&
+                 st == 0 && out && strstr(out, "unknown") == NULL && strstr(out, "invalid") == NULL;
+        }
+        if (ok) g_chat_esc_bound = true;
     } else {
-        const char *argv[] = {
-            "hyprctl", "keyword", "unbind", ",Escape", NULL
-        };
-        (void)hyprland_spawn_sync(argv,
-                                  G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                                  NULL, NULL);
+        if (use_lua) {
+            const char *lua_argv[] = { "hyprctl", "eval", "hl.unbind(\"Escape\")", NULL };
+            (void)hyprland_spawn_sync(lua_argv,
+                                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                      NULL, NULL);
+        } else {
+            const char *kw_argv[] = { "hyprctl", "keyword", "unbind", ",Escape", NULL };
+            (void)hyprland_spawn_sync(kw_argv,
+                                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                      NULL, NULL);
+        }
         g_chat_esc_bound = false;
     }
+    bool cur = g_chat_esc_bound;
     g_mutex_unlock(&g_chat_esc_mu);
+    return cur;
 #else
     (void)active;
+    return false;
 #endif
 }
 

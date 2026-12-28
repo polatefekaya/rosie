@@ -38,6 +38,14 @@ void rosie_overlay_set_keyboard_exclusive(GtkWindow *win, bool exclusive) {
     }
 }
 
+void rosie_overlay_set_keyboard_on_demand(GtkWindow *win) {
+    if (!win) return;
+    if (rosie_overlay_layer_shell_supported()) {
+        gtk_layer_set_keyboard_mode(win, GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND);
+    }
+    gtk_widget_set_focusable(GTK_WIDGET(win), TRUE);
+}
+
 void rosie_overlay_set_anchor(GtkWindow *win, GtkLayerShellEdge edge, bool anchored) {
     if (!win || !rosie_overlay_layer_shell_supported()) return;
     gtk_layer_set_anchor(win, edge, anchored ? TRUE : FALSE);

@@ -17,6 +17,7 @@
 bool rosie_overlay_layer_shell_supported(void);
 void rosie_overlay_init(GtkWindow *win, const char *ns, bool exclusive_kbd);
 void rosie_overlay_set_keyboard_exclusive(GtkWindow *win, bool exclusive);
+void rosie_overlay_set_keyboard_on_demand(GtkWindow *win);
 void rosie_overlay_set_anchor(GtkWindow *win, GtkLayerShellEdge edge, bool anchored);
 void rosie_overlay_set_margin(GtkWindow *win, GtkLayerShellEdge edge, int margin);
 

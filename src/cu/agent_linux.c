@@ -3518,6 +3518,9 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
                           (init_own && init_own->name[0]) ? init_own->name : "You",
                           sizeof(la->identity.session_owner));
             la->identity.session_owner_role = ROSIE_ROLE_OWNER;
+            rosie_strlcpy(la->identity.last_turn_speaker, la->identity.session_owner,
+                          sizeof(la->identity.last_turn_speaker));
+            la->identity.last_turn_role     = ROSIE_ROLE_OWNER;
             la->identity.last_turn_ms       = rosie_time_monotonic_us() / 1000LL;
             rosie_os_actions_init(&la->os_actions, NULL, NULL);
             rosie_os_ctrl_init(&la->os_ctrl, NULL, NULL);
@@ -6066,6 +6069,27 @@ bool rosie_linux_agent_chat_turn_ex(RosieLinuxAgent  *la,
         memset(reply_out, 0, sizeof(*reply_out));
         pthread_mutex_unlock(&la->chat_turn_mu);
         return false;
+    }
+
+    /* M79 Anti-Lying Gate: NEVER speak "I'm switching to workspace 2..." while silently dropping
+     * `task`/`steer`/`queue_op` because desktop control was denied by RBAC/sandbox! */
+    if (!allow_desktop && (reply_out->task[0] || reply_out->steer[0] || reply_out->queue_op[0])) {
+        bool is_tr = (rosie_str_ieq(cur_lang, "tr") || strncmp(cur_lang, "tr-", 3) == 0);
+        reply_out->task[0]     = '\0';
+        reply_out->steer[0]    = '\0';
+        reply_out->queue_op[0] = '\0';
+        reply_out->streamed_spoken_len = 0u;
+        if (tout.needs_cold_voice_confirm) {
+            rosie_strlcpy(reply_out->say,
+                          is_tr ? "Sesini tam doğrulayamadım, lütfen bilgisayar kontrolü için bir cümle daha söyle."
+                                : "I couldn't fully verify your voice for desktop control. Please say a full sentence to confirm.",
+                          sizeof(reply_out->say));
+        } else {
+            rosie_strlcpy(reply_out->say,
+                          is_tr ? "Masaüstü kontrolü için sahip ses profili gerekiyor."
+                                : "Desktop control requires the verified owner profile.",
+                          sizeof(reply_out->say));
+        }
     }
 
     /* Apply C-06 silent/whisper output policy so HUD displays caption silently without TTS! */

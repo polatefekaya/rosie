@@ -575,6 +575,9 @@ bool rosie_runtime_init(RosieRuntime *rt,
                   (own && own->name[0]) ? own->name : "You",
                   sizeof(rt->identity.session_owner));
     rt->identity.session_owner_role = ROSIE_ROLE_OWNER;
+    rosie_strlcpy(rt->identity.last_turn_speaker, rt->identity.session_owner,
+                  sizeof(rt->identity.last_turn_speaker));
+    rt->identity.last_turn_role = ROSIE_ROLE_OWNER;
     rt->identity.last_turn_ms = rosie_time_monotonic_us() / 1000LL;
 
     rosie_chat_init(&rt->chat);

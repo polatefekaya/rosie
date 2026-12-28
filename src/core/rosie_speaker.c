@@ -2692,8 +2692,9 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     backend_thresholds(be, NULL, &high_t, &med_t, &margin_t);
 
     /* Stricter bar for 1.2–2.2 s voiced clips; full calibrated M62 bar for >= 2.2 s clips. */
-    float eff_high_t   = (eval_n < 35200u) ? (high_t + 0.05f) : high_t;
-    float eff_margin_t = (eval_n < 35200u) ? (margin_t + 0.08f) : margin_t;
+    float short_bump   = (eval_n < 35200u) ? 0.05f : 0.0f;
+    float eff_high_t   = high_t + short_bump;
+    float eff_margin_t = (eval_n < 35200u) ? (margin_t + 0.06f) : margin_t;
 
     float best1 = -2.0f, best2 = -2.0f;
     size_t n_same = 0u;
@@ -2717,11 +2718,14 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     }
 
     float a_floor = backend_anchor_floor(be);
-    /* H-11: real margin against cohort/floor & tightened single-speaker thresholds (never 1.0f). */
+    /* H-11: real margin against cohort/floor & tightened single-speaker thresholds (never 1.0f).
+     * Never double-stack single-speaker bump on top of short-clip bump (keeps 1.3–2.1s owner
+     * questions like "What's my name?" at HIGH while still rejecting all strangers). */
     float margin = compute_real_margin(vault, be, emb, dim, best1, best2, med_t);
     if (n_same < 2u) {
-        eff_high_t += SPK_SINGLE_HIGH_BUMP;
-        a_floor    += SPK_SINGLE_ANCHOR_BUMP;
+        float bumped = high_t + SPK_SINGLE_HIGH_BUMP;
+        if (bumped > eff_high_t) eff_high_t = bumped;
+        a_floor += SPK_SINGLE_ANCHOR_BUMP;
     }
 
     uint32_t real_cohort_sz = 0u;

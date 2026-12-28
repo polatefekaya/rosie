@@ -1937,6 +1937,9 @@ static void hud_cancel_active_chat(HudApp *h, bool stop_agent) {
     if (h->chat_hud) {
         rosie_chat_hud_force_hide(h->chat_hud);
     }
+    if (h->paths.chat_state) {
+        g_unlink(h->paths.chat_state);
+    }
 }
 
 static gboolean on_chat_stream_tts_main(gpointer data) {
@@ -2069,6 +2072,10 @@ static gpointer chat_worker_thread(gpointer data) {
 
 static void hud_spawn_chat_or_look_ex(HudApp *h, bool is_look_cursor, bool from_voice, const char *text) {
     if (!h || !h->agent || atomic_load_explicit(&h->shutting_down, memory_order_acquire)) return;
+    if (h->tts && rosie_tts_is_speaking(h->tts)) {
+        rosie_tts_stop(h->tts);
+        hud_note_tts_stopped(h);
+    }
     hud_sync_agent_live_flags(h);
     ChatWorkerTask *t = (ChatWorkerTask *)calloc(1, sizeof(ChatWorkerTask));
     if (!t) return;
@@ -2475,8 +2482,19 @@ static void on_asr_audio_done_learn_owner(const float *pcm, size_t n_samples, vo
             g_mutex_unlock(&h->voice_turn_mu);
         }
     }
-    if (h->meeting) {
-        vox_meeting_learn_owner_voice_async(h->meeting, pcm, n_samples);
+    /* C-07: Only learn/adapt owner voiceprint on >= 2s clips when neither incognito nor Auto-Hush! */
+    if (h->meeting && pcm && n_samples >= 32000u) {
+        bool incog = (h->agent && rosie_linux_agent_is_incognito(h->agent));
+        bool sens  = false;
+        if (!incog && h->cfg.privacy_auto_hush) {
+            VoxWindowContext wctx = {0};
+            vox_compositor_query_active(&wctx);
+            sens = rosie_privacy_is_sensitive_window(wctx.app_class, wctx.title, NULL, 0u);
+            vox_compositor_clear(&wctx);
+        }
+        if (!incog && !sens) {
+            vox_meeting_learn_owner_voice_async(h->meeting, pcm, n_samples);
+        }
     }
 }
 

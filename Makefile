@@ -741,6 +741,10 @@ win32-check:
 	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o -o build/win32/rosie.exe $(WIN_LIBS)
 	@echo "Cross-compiled Windows GPU+UIA binaries cleanly: build/win32/rosie.exe & build/win32/rosie_core_tests.exe"
 
+.PHONY: live-e2e-test
+live-e2e-test:
+	bash tests/test_live_human_e2e.sh
+
 info:
 	@echo "ASR_BACKEND     = $(ASR_BACKEND)"
 	@echo "LLM_BACKEND     = $(LLM_BACKEND)"
