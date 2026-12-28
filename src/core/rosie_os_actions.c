@@ -1409,6 +1409,12 @@ static bool native_spawn_argv(void *ctx,
 
 static bool native_open_uri(void *ctx, const char *uri) {
     if (!uri || !*uri) return false;
+    if (uri[0] == '/') {
+        struct stat st;
+        if (stat(uri, &st) == 0 && S_ISDIR(st.st_mode)) {
+            return rosie_os_open_folder(uri);
+        }
+    }
 #ifdef __APPLE__
     const char *argv[] = { "open", uri, NULL };
 #else
@@ -2959,6 +2965,18 @@ static CmdSafetyClass classify_command(const RosieAuthzCtx *authz,
 
 /* ---------- 8. Open File, Terminal & Direct Exec Operations ---------- */
 
+static const char *const k_linux_gui_fms[] = {
+    "dolphin",
+    "nautilus",
+    "thunar",
+    "nemo",
+    "pcmanfm-qt",
+    "pcmanfm",
+    "caja",
+    "cosmic-files",
+    "spacefm"
+};
+
 bool rosie_os_open_file(RosieOsActions *oa,
                         const RosieAuthzCtx *authz,
                         const char *path,
@@ -2993,6 +3011,60 @@ bool rosie_os_open_file(RosieOsActions *oa,
         set_err(r, is_exec ? "opening executable file requires Tier-2 confirmation" : reason);
         audit_action(oa, authz, "open_file", canon, cap_dec, r->error);
         return false;
+    }
+
+    /* Delegate directories to the native graphical file manager (`rosie_os_open_folder`)
+     * instead of `xdg-open` (which on Linux desktops can misfire into `kitty +open`). */
+    bool is_dir = false;
+#ifdef _WIN32
+    {
+        wchar_t wcanon[ROSIE_OS_CANON_CAP];
+        if (win32_to_wide(canon, wcanon, (int)ROSIE_ARRAY_LEN(wcanon))) {
+            DWORD attrs = GetFileAttributesW(wcanon);
+            is_dir = (attrs != INVALID_FILE_ATTRIBUTES &&
+                      (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u);
+        }
+    }
+#else
+    {
+        struct stat st;
+        if (stat(canon, &st) == 0 && S_ISDIR(st.st_mode)) {
+            is_dir = true;
+        }
+    }
+#endif
+
+    if (is_dir) {
+        if (oa->host == &k_native_host) {
+            bool opened = rosie_os_open_folder(canon);
+            rosie_strlcpy(r->resolved_target, canon, sizeof(r->resolved_target));
+            r->authz     = ROSIE_AUTHZ_ALLOW;
+            r->ok        = opened;
+            r->exit_code = opened ? 0 : -1;
+            if (!opened) set_err(r, "failed to open folder");
+            audit_action(oa, authz, "open_file", canon, ROSIE_AUTHZ_ALLOW,
+                         opened ? "ok_folder" : "open_folder_failed");
+            return opened;
+        }
+        if (oa->host->os_name && ascii_ieq(oa->host->os_name, "linux") &&
+            oa->host->probe_exe && oa->host->spawn_argv) {
+            for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_linux_gui_fms); i++) {
+                if (oa->host->probe_exe(oa->host_ctx, k_linux_gui_fms[i])) {
+                    const char *fm_argv[] = { k_linux_gui_fms[i], canon, NULL };
+                    int ec = -1;
+                    bool opened = oa->host->spawn_argv(oa->host_ctx, NULL, fm_argv,
+                                                       false, 0, &ec, NULL, 0u);
+                    rosie_strlcpy(r->resolved_target, canon, sizeof(r->resolved_target));
+                    r->authz     = ROSIE_AUTHZ_ALLOW;
+                    r->ok        = opened;
+                    r->exit_code = opened ? 0 : -1;
+                    if (!opened) set_err(r, "failed to open folder");
+                    audit_action(oa, authz, "open_file", canon, ROSIE_AUTHZ_ALLOW,
+                                 opened ? "ok_folder" : "open_folder_failed");
+                    return opened;
+                }
+            }
+        }
     }
 
     if (!oa->host->open_uri) {
@@ -4118,20 +4190,9 @@ bool rosie_os_open_folder(const char *dir) {
     }
 
     /* 2. Probe standard GUI file managers in PATH (immune to broken kitty-open.desktop xdg-mime). */
-    static const char *const k_gui_fms[] = {
-        "dolphin",
-        "nautilus",
-        "thunar",
-        "nemo",
-        "pcmanfm-qt",
-        "pcmanfm",
-        "caja",
-        "cosmic-files",
-        "spacefm"
-    };
-    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_gui_fms); i++) {
-        if (native_probe_exe(NULL, k_gui_fms[i])) {
-            const char *fm_argv[] = { k_gui_fms[i], target, NULL };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_linux_gui_fms); i++) {
+        if (native_probe_exe(NULL, k_linux_gui_fms[i])) {
+            const char *fm_argv[] = { k_linux_gui_fms[i], target, NULL };
             if (native_spawn_argv(NULL, NULL, fm_argv, false, 0, NULL, NULL, 0u)) {
                 return true;
             }

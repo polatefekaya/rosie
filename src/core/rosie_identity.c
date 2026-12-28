@@ -8,7 +8,7 @@
 #include <string.h>
 
 #define ROSIE_ID_DEFAULT_IDLE_MS     600000LL /* 10 minutes */
-#define ROSIE_ID_SHORT_CUE_GRACE_MS   20000LL /* 20 seconds */
+#define ROSIE_ID_SHORT_CUE_GRACE_MS  120000LL /* 2 minutes (covers long TTS replies + chained short answers) */
 #define ROSIE_ID_CO_OCCUPY_HOLD_MS    90000LL /* 90 seconds */
 #define ROSIE_ID_SWITCH_TTL_MS        30000LL /* 30 seconds */
 #define ROSIE_ID_TIER2_TTL_MS         45000LL /* 45 seconds */
@@ -264,14 +264,22 @@ void rosie_identity_eval_turn(RosieSessionAuth     *a,
         return;
     }
 
-    /* 5. Short cue (< 1.2 s): NEVER switch, elevate, or adapt; inherit owner ONLY when
-     *    the room is NOT co-occupied, the speaker is NOT a contact, the immediately preceding
-     *    turn belonged to the active session owner, and within the 20 s grace window.
-     *    Short-cue turns NEVER carry private-file, destructive, or Tier-2/privileged caps. */
+    /* 5. Short cue (< 1.2 s): NEVER switch, elevate, or adapt; inherit active session owner
+     *    ONLY when the room is NOT co-occupied, the speaker is NOT a contact (and does not name
+     *    a different speaker), the immediately preceding turn belonged to the active session
+     *    owner, and within the short-cue grace window (idle-TTL lock already ran at step 1).
+     *    Refreshes `last_turn_ms` so chained conversational replies ("Yes."/"No."/"Polat.") stay
+     *    attached to the active owner with read-only personal context caps intact, while STILL
+     *    stripping all destructive, write, execution, IoT, workflow, desktop-act, and admin caps. */
     if (spk->duration_s < 1.2f) {
+        bool spk_name_compatible = (spk->name[0] == '\0') ||
+                                   rosie_str_ieq(spk->name, a->session_owner);
         bool can_inherit_short = a->session_owner[0] != '\0' &&
+                                 (a->session_owner_role == ROSIE_ROLE_OWNER ||
+                                  a->session_owner_role == ROSIE_ROLE_TRUSTED) &&
                                  !rosie_privacy_is_co_occupied(&a->privacy, in->now_ms) &&
                                  spk->role != ROSIE_ROLE_CONTACT &&
+                                 spk_name_compatible &&
                                  a->last_turn_role != ROSIE_ROLE_CONTACT &&
                                  a->last_turn_speaker[0] != '\0' &&
                                  rosie_str_ieq(a->last_turn_speaker, a->session_owner) &&
@@ -282,15 +290,19 @@ void rosie_identity_eval_turn(RosieSessionAuth     *a,
             out->turn_role      = a->session_owner_role;
             out->effective_role = a->session_owner_role;
             rosie_authz_ctx_init(&out->authz, a->session_owner, a->session_owner_role, a->data_dir);
-            const uint32_t short_cue_strip = ROSIE_CAP_FILES_PRIVATE |
-                                             ROSIE_CAP_OS_WRITE |
+            const uint32_t short_cue_strip = ROSIE_CAP_OS_WRITE |
+                                             ROSIE_CAP_OS_EXEC |
                                              ROSIE_CAP_TERMINAL |
                                              ROSIE_CAP_DESKTOP_ACT |
                                              ROSIE_CAP_WORKFLOW |
                                              ROSIE_CAP_IOT |
+                                             ROSIE_CAP_IOT_CRITICAL |
                                              ROSIE_CAP_ADMIN;
             out->authz.caps_mask &= ~short_cue_strip;
             out->authz.tier2_confirmed = false;
+            rosie_strlcpy(a->last_turn_speaker, a->session_owner, sizeof(a->last_turn_speaker));
+            a->last_turn_role = a->session_owner_role;
+            a->last_turn_ms   = in->now_ms;
         }
         out->allow_voiceprint_adapt = false;
         out->should_offer_switch    = false;

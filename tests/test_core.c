@@ -12568,6 +12568,163 @@ static bool test_core_m64_copresence_identity_meeting_isolation_and_tier2(void) 
     rosie_identity_revoke(&sa, "You");
     ASSERT_STR_EQ(sa.session_owner, "");
 
+    /* 5. M75 Short-Reply (< 1.2s) Conversational Continuity & Fail-Closed Security Invariants */
+    {
+        RosieSessionAuth sa75;
+        rosie_identity_init(&sa75, "/tmp/rosie_m75_data", true);
+        int64_t t75 = 500000;
+
+        RosieSpkIdResult spk_short = {0};
+        spk_short.tier       = ROSIE_SPK_MATCH_NONE;
+        spk_short.role       = ROSIE_ROLE_SANDBOX;
+        spk_short.duration_s = 0.65f;
+
+        RosieSpkIdResult spk_short_claimed_owner = spk_you;
+        spk_short_claimed_owner.duration_s = 0.70f;
+
+        RosieTurnInput in75 = { .spk = &spk_short, .utterance_text = "Yes.", .mic_rms = 0.12f, .local_hour = 15, .now_ms = t75 };
+        RosieTurnOutcome out75 = {0};
+
+        /* Starting from sandbox: < 1.2s MUST stay SANDBOX (never elevates!) */
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+        ASSERT_STR_EQ(sa75.session_owner, "");
+        ASSERT_TRUE(!out75.allow_voiceprint_adapt && !out75.should_offer_switch);
+
+        t75 += 1000;
+        in75.spk = &spk_short_claimed_owner; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+        ASSERT_STR_EQ(sa75.session_owner, "");
+
+        /* Open active un-co-occupied OWNER session with clean >= 1.2s turn */
+        t75 += 2000;
+        in75.spk = &spk_you; in75.utterance_text = "Remember my name"; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_OWNER);
+        ASSERT_STR_EQ(sa75.session_owner, "You");
+
+        /* Chained < 1.2s replies ("Polat.", "Yes.", "No.") across 45s + 55s + 55s (= 155s total > 120s)
+         * MUST stay OWNER with CHAT | MEMORY_PRIVATE | FILES_PRIVATE intact and destructive/exec/admin stripped! */
+        const char *short_replies[3] = { "Polat.", "Yes.", "No." };
+        const int64_t reply_gaps[3]  = { 45000, 55000, 55000 };
+        const float reply_durs[3]    = { 0.72f, 0.55f, 0.48f };
+        for (int i = 0; i < 3; i++) {
+            t75 += reply_gaps[i];
+            spk_short.duration_s = reply_durs[i];
+            in75.spk = &spk_short; in75.utterance_text = short_replies[i]; in75.now_ms = t75;
+            rosie_identity_eval_turn(&sa75, &in75, &out75);
+            ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_OWNER);
+            ASSERT_EQ_INT((int)out75.authz.role,     (int)ROSIE_ROLE_OWNER);
+            ASSERT_STR_EQ(out75.turn_speaker, "You");
+            ASSERT_STR_EQ(sa75.session_owner, "You");
+            ASSERT_EQ_INT(sa75.last_turn_ms, t75);
+            ASSERT_TRUE(!out75.authz.tier2_confirmed);
+            ASSERT_TRUE(!out75.allow_voiceprint_adapt && !out75.should_offer_switch);
+            /* Read-only personal context caps MUST remain intact */
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_CHAT,            false, NULL, 0u), (int)ROSIE_AUTHZ_ALLOW);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_MEMORY_PRIVATE,  false, NULL, 0u), (int)ROSIE_AUTHZ_ALLOW);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_MEMORY_EVERYONE, false, NULL, 0u), (int)ROSIE_AUTHZ_ALLOW);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_FILES_PRIVATE,   false, NULL, 0u), (int)ROSIE_AUTHZ_ALLOW);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_FILES_EVERYONE,  false, NULL, 0u), (int)ROSIE_AUTHZ_ALLOW);
+            /* Destructive / write / exec / privileged caps MUST stay strictly stripped */
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_OS_WRITE,     false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_OS_EXEC,      false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_TERMINAL,     false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_DESKTOP_ACT,  false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_WORKFLOW,     false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_IOT,          false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_IOT_CRITICAL, false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+            ASSERT_EQ_INT((int)rosie_authz_check_cap(&out75.authz, ROSIE_CAP_ADMIN,        false, NULL, 0u), (int)ROSIE_AUTHZ_DENY);
+        }
+
+        /* Short-cue grace expiry (> 120 s gap): MUST fail closed to SANDBOX */
+        t75 += 125000;
+        spk_short.duration_s = 0.60f;
+        in75.spk = &spk_short; in75.utterance_text = "Yes."; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+        ASSERT_EQ_INT((int)out75.authz.role,     (int)ROSIE_ROLE_SANDBOX);
+
+        /* Idle-TTL expiry: MUST seal session and fail closed to SANDBOX on < 1.2s */
+        t75 += 2000;
+        in75.spk = &spk_you; in75.utterance_text = "Still here"; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_OWNER);
+        t75 += sa75.idle_lock_ms + 5000;
+        in75.spk = &spk_short; in75.utterance_text = "Yes."; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+        ASSERT_STR_EQ(sa75.session_owner, "");
+
+        /* Panic-locked and screen-locked: < 1.2s MUST fail closed to SANDBOX */
+        t75 += 2000;
+        in75.spk = &spk_you; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_OWNER);
+        rosie_identity_panic_lock(&sa75);
+        t75 += 1000;
+        in75.spk = &spk_short_claimed_owner; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+        ASSERT_TRUE(sa75.privacy.locked);
+
+        t75 += 2000;
+        in75.spk = &spk_you; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_OWNER);
+        rosie_identity_on_screen_lock(&sa75);
+        t75 += 1000;
+        in75.spk = &spk_short; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+        ASSERT_STR_EQ(sa75.session_owner, "");
+
+        /* Co-occupied room (after trusted co-speaker): < 1.2s MUST fail closed to SANDBOX */
+        t75 += 2000;
+        in75.spk = &spk_you; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_OWNER);
+        t75 += 2000;
+        in75.spk = &spk_furkan; in75.utterance_text = "Hey"; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        t75 += 2000;
+        in75.spk = &spk_you; in75.utterance_text = "Back to me"; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        t75 += 2000;
+        in75.spk = &spk_short; in75.utterance_text = "Yes."; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+
+        /* Wait past 90s co-occupancy, re-establish OWNER, then test contact-preceded + contact short clip */
+        t75 += 100000;
+        in75.spk = &spk_you; in75.utterance_text = "Alone again"; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_OWNER);
+
+        RosieSpkIdResult spk_short_contact = spk_alex;
+        spk_short_contact.duration_s = 0.65f;
+        t75 += 2000;
+        in75.spk = &spk_short_contact; in75.utterance_text = "Yes."; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+
+        RosieSpkIdResult spk_short_other = spk_furkan;
+        spk_short_other.duration_s = 0.65f;
+        t75 += 2000;
+        in75.spk = &spk_short_other; in75.utterance_text = "Yes."; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+
+        t75 += 2000;
+        in75.spk = &spk_alex; in75.utterance_text = "Meeting voice"; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        t75 += 2000;
+        in75.spk = &spk_short; in75.utterance_text = "Yes."; in75.now_ms = t75;
+        rosie_identity_eval_turn(&sa75, &in75, &out75);
+        ASSERT_EQ_INT((int)out75.effective_role, (int)ROSIE_ROLE_SANDBOX);
+    }
+
     rosie_spk_vault_clear(&v);
     rosie_spk_vault_clear(&v3);
     rosie_fs_unlink(v3_path);
@@ -12692,6 +12849,27 @@ static bool test_core_m65_action_bus_os_actions_deeplinks_chat_and_vault_rag(voi
     /* Executable open_file MUST require Tier-2! */
     ASSERT_TRUE(!rosie_os_open_file(&oa_lin, &owner_ctx, f_sh, &r));
     ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    /* M75: Directory open_file delegates to native GUI file manager (NEVER xdg-open/open_uri)! */
+    {
+        mock_lin.avail_exe   = "nautilus";
+        mock_lin.uri_calls   = 0;
+        mock_lin.spawn_calls = 0;
+        mock_lin.last_exe[0] = '\0';
+        ASSERT_TRUE(rosie_os_open_file(&oa_lin, &owner_ctx, owner_dir, &r));
+        ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_ALLOW);
+        ASSERT_STR_EQ(mock_lin.last_exe, "nautilus");
+        ASSERT_EQ_INT(mock_lin.spawn_calls, 1);
+        ASSERT_EQ_INT(mock_lin.uri_calls, 0);
+        /* Regular non-executable file still uses open_uri */
+        ASSERT_TRUE(rosie_os_open_file(&oa_lin, &owner_ctx, f_src, &r));
+        ASSERT_EQ_INT(mock_lin.uri_calls, 1);
+        /* Cross-identity private directory still hard-denied before folder dispatch */
+        ASSERT_TRUE(!rosie_os_open_file(&oa_lin, &furkan_ctx, owner_dir, &r));
+        ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_DENY);
+        ASSERT_EQ_INT(mock_lin.spawn_calls, 1);
+        ASSERT_EQ_INT(mock_lin.uri_calls, 1);
+        mock_lin.avail_exe = "blueman-manager";
+    }
     /* Catastrophic rm -rf / MUST be HARD-DENIED (Tier-3) even with tier2_confirmed! */
     owner_ctx.tier2_confirmed = true;
     const char *nuke_argv[] = { "rm", "-rf", "/", NULL };

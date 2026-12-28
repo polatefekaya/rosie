@@ -235,6 +235,7 @@ typedef struct {
     RosieLinuxAgent  *agent;
     VoxAgentHud      *agent_hud;
     RosieChatHud     *chat_hud;
+    _Atomic uint64_t  chat_turn_gen;
     bool              capture_veiled;
 
     /* Milestone 14: Local Neural Supertonic-3 TTS & Hands-Free Conversational Auto-Listen */
@@ -1901,6 +1902,7 @@ static void hud_on_privacy_policy(const RosieTurnOutcome *outcome, void *userdat
 
 typedef struct {
     HudApp          *h;
+    uint64_t         gen;
     bool             is_look_cursor;
     char             input[512];
     float           *voice_pcm;
@@ -1914,10 +1916,28 @@ typedef struct {
 } ChatWorkerTask;
 
 typedef struct {
-    HudApp *h;
-    char    sentence[384];
-    bool    is_cancel;
+    HudApp   *h;
+    uint64_t  gen;
+    char      sentence[384];
+    bool      is_cancel;
 } ChatStreamTtsMsg;
+
+static void hud_cancel_active_chat(HudApp *h, bool stop_agent) {
+    if (!h) return;
+    atomic_fetch_add_explicit(&h->chat_turn_gen, 1u, memory_order_acq_rel);
+    if (h->agent) {
+        if (stop_agent) rosie_linux_agent_stop(h->agent);
+        rosie_linux_agent_cancel_chat(h->agent);
+        rosie_linux_agent_chat_end(h->agent);
+    }
+    if (h->tts) {
+        rosie_tts_stop(h->tts);
+        hud_note_tts_stopped(h);
+    }
+    if (h->chat_hud) {
+        rosie_chat_hud_force_hide(h->chat_hud);
+    }
+}
 
 static gboolean on_chat_stream_tts_main(gpointer data) {
     ChatStreamTtsMsg *m = (ChatStreamTtsMsg *)data;
@@ -1926,7 +1946,8 @@ static gboolean on_chat_stream_tts_main(gpointer data) {
         if (m->is_cancel) {
             rosie_tts_stop(m->h->tts);
             hud_note_tts_stopped(m->h);
-        } else if (m->sentence[0]) {
+        } else if (m->sentence[0] &&
+                   m->gen == atomic_load_explicit(&m->h->chat_turn_gen, memory_order_acquire)) {
             (void)hud_tts_policy_enqueue(m->h, m->sentence, "auto", NULL);
         }
     }
@@ -1939,7 +1960,8 @@ static void on_chat_stream_tts(const char *sentence, void *userdata) {
     if (!h || atomic_load_explicit(&h->shutting_down, memory_order_acquire)) return;
     ChatStreamTtsMsg *m = (ChatStreamTtsMsg *)calloc(1u, sizeof(*m));
     if (!m) return;
-    m->h = h;
+    m->h   = h;
+    m->gen = atomic_load_explicit(&h->chat_turn_gen, memory_order_acquire);
     if (!sentence || !*sentence) {
         m->is_cancel = true;
     } else {
@@ -1954,6 +1976,15 @@ static gboolean on_chat_worker_done_main(gpointer data) {
     ChatWorkerTask *t = (ChatWorkerTask *)data;
     if (t && t->h && !atomic_load_explicit(&t->h->shutting_down, memory_order_acquire)) {
         HudApp *h = t->h;
+        hud_reap_finished_threads(h);
+        if (t->gen != atomic_load_explicit(&h->chat_turn_gen, memory_order_acquire)) {
+            if (t->voice_pcm) {
+                rosie_secure_zero(t->voice_pcm, t->voice_n_pcm * sizeof(float));
+                free(t->voice_pcm);
+            }
+            free(t);
+            return G_SOURCE_REMOVE;
+        }
         const RosieTurnOutcome *out_opt = t->has_outcome ? &t->outcome : NULL;
         bool policy_silent = false;
         hud_get_policy_tts_state(h, out_opt, NULL, &policy_silent);
@@ -2008,7 +2039,9 @@ static gboolean on_chat_worker_done_main(gpointer data) {
 
 static gpointer chat_worker_thread(gpointer data) {
     ChatWorkerTask *t = (ChatWorkerTask *)data;
-    if (t && t->h && !atomic_load_explicit(&t->h->shutting_down, memory_order_acquire) && t->h->agent) {
+    if (t && t->h && !atomic_load_explicit(&t->h->shutting_down, memory_order_acquire) &&
+        t->h->agent &&
+        t->gen == atomic_load_explicit(&t->h->chat_turn_gen, memory_order_acquire)) {
         if (t->is_look_cursor) {
             t->ok = rosie_linux_agent_look_cursor(t->h->agent, t->input,
                                                   t->reply.say, sizeof(t->reply.say));
@@ -2039,7 +2072,8 @@ static void hud_spawn_chat_or_look_ex(HudApp *h, bool is_look_cursor, bool from_
     hud_sync_agent_live_flags(h);
     ChatWorkerTask *t = (ChatWorkerTask *)calloc(1, sizeof(ChatWorkerTask));
     if (!t) return;
-    t->h = h;
+    t->h   = h;
+    t->gen = atomic_load_explicit(&h->chat_turn_gen, memory_order_acquire);
     t->is_look_cursor = is_look_cursor;
     rosie_strlcpy(t->input, text ? text : "", sizeof(t->input));
     if (from_voice && !is_look_cursor) {
@@ -2294,12 +2328,7 @@ static void on_runtime_dir_changed(
                 }
                 if (h->chat_hud) rosie_chat_hud_toggle_input(h->chat_hud);
             } else if (g_ascii_strcasecmp(cmd, "chat-end") == 0) {
-                rosie_linux_agent_chat_end(h->agent);
-                if (h->chat_hud) rosie_chat_hud_force_hide(h->chat_hud);
-                if (h->tts) {
-                    rosie_tts_stop(h->tts);
-                    hud_note_tts_stopped(h);
-                }
+                hud_cancel_active_chat(h, false);
                 if (h->asr_state == VOX_ASR_RECORDING || h->asr_state == VOX_ASR_TRANSCRIBING ||
                     h->mode == VOX_MODE_RECORDING || h->mode == VOX_MODE_TRANSCRIBING) {
                     h->auto_stop_active = false;
@@ -2333,12 +2362,7 @@ static void on_runtime_dir_changed(
                 hud_show_warning(h, "Rosie", on ? "Incognito mode ON" : "Incognito mode OFF");
             } else if (g_ascii_strcasecmp(cmd, "panic-lock") == 0) {
                 rosie_linux_agent_panic_lock(h->agent);
-                rosie_linux_agent_chat_end(h->agent);
-                if (h->chat_hud) rosie_chat_hud_force_hide(h->chat_hud);
-                if (h->tts) {
-                    rosie_tts_stop(h->tts);
-                    hud_note_tts_stopped(h);
-                }
+                hud_cancel_active_chat(h, false);
                 hud_show_warning(h, "Rosie", "Panic Lock engaged");
             } else if (g_ascii_strcasecmp(cmd, "unlock-clear") == 0) {
                 rosie_linux_agent_unlock_clear(h->agent);
@@ -2357,13 +2381,7 @@ static void on_runtime_dir_changed(
             } else if (g_ascii_strcasecmp(cmd, "resume") == 0) {
                 rosie_linux_agent_resume(h->agent);
             } else if (g_ascii_strcasecmp(cmd, "stop") == 0 || g_ascii_strcasecmp(cmd, "cancel") == 0) {
-                rosie_linux_agent_stop(h->agent);
-                rosie_linux_agent_chat_end(h->agent);
-                if (h->chat_hud) rosie_chat_hud_force_hide(h->chat_hud);
-                if (h->tts) {
-                    rosie_tts_stop(h->tts);
-                    hud_note_tts_stopped(h);
-                }
+                hud_cancel_active_chat(h, true);
                 if (h->asr_state == VOX_ASR_RECORDING || h->asr_state == VOX_ASR_TRANSCRIBING ||
                     h->mode == VOX_MODE_RECORDING || h->mode == VOX_MODE_TRANSCRIBING) {
                     h->auto_stop_active = false;
@@ -3102,13 +3120,10 @@ static void on_chat_hud_submit(const char *text, void *userdata) {
 static void on_chat_hud_close(void *userdata) {
     HudApp *h = (HudApp *)userdata;
     if (!h) return;
-    if (h->tts) {
-        rosie_tts_stop(h->tts);
-        hud_note_tts_stopped(h);
-    }
-    if (h->agent) rosie_linux_agent_chat_end(h->agent);
+    hud_cancel_active_chat(h, false);
     /* Always release the microphone if Chat closes mid-listen so recording never sticks invisibly! */
-    if (h->asr_state == VOX_ASR_RECORDING || h->mode == VOX_MODE_RECORDING) {
+    if (h->asr_state == VOX_ASR_RECORDING || h->asr_state == VOX_ASR_TRANSCRIBING ||
+        h->mode == VOX_MODE_RECORDING || h->mode == VOX_MODE_TRANSCRIBING) {
         h->auto_stop_active = false;
         h->auto_stop_fired  = true;
         g_unlink(h->paths.wake_session);
@@ -3708,6 +3723,7 @@ static gboolean on_call_nudge_timer(gpointer userdata) {
     if (!h || atomic_load_explicit(&h->shutting_down, memory_order_acquire)) {
         return G_SOURCE_CONTINUE;
     }
+    hud_reap_finished_threads(h);
     hud_sync_agent_live_flags(h);
     if (!h->cfg.meeting_call_nudge || h->call_nudge_inflight) {
         return G_SOURCE_CONTINUE;
@@ -3743,6 +3759,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     atomic_store_explicit(&h.agent_meeting_active, false, memory_order_relaxed);
     atomic_store_explicit(&h.agent_playback_active, false, memory_order_relaxed);
     atomic_store_explicit(&h.shutting_down, false, memory_order_relaxed);
+    atomic_store_explicit(&h.chat_turn_gen, 0u, memory_order_relaxed);
     h.config_path       = opts->config_path ? g_strdup(opts->config_path) : vox_config_default_path();
     h.position_override = g_strdup(opts->position_override);
     h.palette_override  = g_strdup(opts->palette_override);
@@ -3841,6 +3858,7 @@ int vox_hud_run(const VoxHudOptions *opts) {
     }
     if (h.agent) {
         rosie_linux_agent_stop(h.agent);
+        rosie_linux_agent_cancel_chat(h.agent);
         rosie_linux_agent_chat_end(h.agent);
     }
     if (h.tts) {

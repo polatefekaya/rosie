@@ -27,6 +27,10 @@ void vox_compositor_clear(VoxWindowContext *ctx);
 void vox_compositor_set_submap(const char *submap);
 void vox_compositor_reset_submap(void);
 
+/* Dynamically bind/unbind `,Escape -> rosie pause cancel` while Chat HUD is visible on screen
+ * (Hyprland only; guaranteed idempotent and safe no-op on other compositors). */
+void vox_compositor_set_chat_esc_bind(bool active);
+
 /* Return detected compositor/session name ("hyprland", "sway", "niri", "x11", or "wayland"). */
 const char *vox_compositor_name(void);
 

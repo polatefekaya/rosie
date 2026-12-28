@@ -64,6 +64,8 @@ const char *vox_compositor_name(void) {
 /* Thread-safe Hyprland instance signature discovery (NEVER calls g_setenv() from worker threads!). */
 static GMutex g_hypr_sig_mu;
 static char   g_hypr_sig_cache[128] = "";
+static GMutex g_chat_esc_mu;
+static bool   g_chat_esc_bound = false;
 
 static bool hyprland_get_sig(char *out, size_t cap, bool *from_env_out) {
     if (from_env_out) *from_env_out = false;
@@ -466,6 +468,39 @@ void vox_compositor_reset_submap(void) {
     vox_compositor_set_submap("reset");
 }
 
+void vox_compositor_set_chat_esc_bind(bool active) {
+#if ROSIE_ENABLE_HYPRLAND
+    if (vox_compositor_is_x11()) return;
+    g_mutex_lock(&g_chat_esc_mu);
+    if (active == g_chat_esc_bound) {
+        g_mutex_unlock(&g_chat_esc_mu);
+        return;
+    }
+    if (active) {
+        const char *argv[] = {
+            "hyprctl", "keyword", "bind", ",Escape,exec,rosie pause cancel", NULL
+        };
+        int st = 0;
+        if (hyprland_spawn_sync(argv,
+                                G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                NULL, &st) && st == 0) {
+            g_chat_esc_bound = true;
+        }
+    } else {
+        const char *argv[] = {
+            "hyprctl", "keyword", "unbind", ",Escape", NULL
+        };
+        (void)hyprland_spawn_sync(argv,
+                                  G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                  NULL, NULL);
+        g_chat_esc_bound = false;
+    }
+    g_mutex_unlock(&g_chat_esc_mu);
+#else
+    (void)active;
+#endif
+}
+
 /* ============================================================================
  * Cross-Distro Global Shortcut Backend Vtable
  *   1. Hyprland (Hyprlua `rosie-shortcuts.lua` or classic `rosie-shortcuts.conf`)
@@ -698,5 +733,6 @@ void vox_compositor_shortcuts_daemon_start(const VoxConfig *cfg) {
 }
 
 void vox_compositor_shortcuts_daemon_stop(void) {
+    vox_compositor_set_chat_esc_bind(false);
     rosie_shortcut_portal_stop();
 }

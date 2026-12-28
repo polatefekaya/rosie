@@ -3,6 +3,7 @@
 #include "ui_overlay.h"
 
 #include "caption.h"
+#include "compositor/compositor.h"
 #include "core/rosie_base.h"
 #include "core/rosie_dock.h"
 #include "core/rosie_mascot.h"
@@ -75,7 +76,7 @@ struct RosieChatHud {
     bool               capture_veiled;
     bool               want_kbd;
     bool               input_region_synced;
-    bool               last_interactive;
+    int                last_input_mode;
     double             last_opacity;
     int                last_edge_margin;
     guint              tick_id;
@@ -171,7 +172,8 @@ static void chat_sync_display_text(RosieChatHud *h) {
 static void chat_sync_input_mode(RosieChatHud *h) {
     if (!h || !h->win) return;
     bool interactive = h->input_open;
-    if (h->input_region_synced && interactive == h->last_interactive) {
+    int target_mode = interactive ? 2 : ((h->visible && !h->dock.closing) ? 1 : 0);
+    if (h->input_region_synced && target_mode == h->last_input_mode) {
         return; /* Skip redundant Wayland set_input_region IPC on streaming snapshots! */
     }
     if (interactive != h->want_kbd) {
@@ -181,15 +183,33 @@ static void chat_sync_input_mode(RosieChatHud *h) {
 
     GdkSurface *surf = gtk_native_get_surface(GTK_NATIVE(h->win));
     if (surf) {
-        if (!interactive) {
+        if (target_mode == 2) {
+            gdk_surface_set_input_region(surf, NULL);
+        } else if (target_mode == 1) {
+            int sw = gtk_widget_get_width(h->bg_area);
+            int sh = gtk_widget_get_height(h->bg_area);
+            if (sw <= 1) sw = VOX_DOCK_SURF_W;
+            if (sh <= 1) sh = CHAT_SURF_H;
+            bool above = vox_dock_places_above(h->cfg ? h->cfg->position : VOX_POS_BOTTOM_CENTER);
+            int margin = h->cfg ? h->cfg->edge_margin_px : 18;
+            int cx = sw / 2;
+            int cy = above ? (sh - margin - 28) : (margin + 28);
+            cairo_rectangle_int_t orb = {
+                .x      = (cx > 48) ? (cx - 48) : 0,
+                .y      = (cy > 38) ? (cy - 38) : 0,
+                .width  = 96,
+                .height = 76
+            };
+            cairo_region_t *hit = cairo_region_create_rectangle(&orb);
+            gdk_surface_set_input_region(surf, hit);
+            cairo_region_destroy(hit);
+        } else {
             cairo_region_t *empty = cairo_region_create();
             gdk_surface_set_input_region(surf, empty);
             cairo_region_destroy(empty);
-        } else {
-            gdk_surface_set_input_region(surf, NULL);
         }
         h->input_region_synced = true;
-        h->last_interactive    = interactive;
+        h->last_input_mode     = target_mode;
     }
 
     gtk_widget_set_visible(h->pill_box, interactive);
@@ -217,6 +237,7 @@ static void chat_stop_ticking(RosieChatHud *h) {
 static void chat_show(RosieChatHud *h) {
     if (!h || !h->win) return;
     rosie_dock_open(&h->dock);
+    vox_compositor_set_chat_esc_bind(true);
     if (!h->visible) {
         h->last_edge_margin    = -999;
         h->last_opacity        = -1.0;
@@ -234,7 +255,9 @@ static void chat_show(RosieChatHud *h) {
 static void chat_hide(RosieChatHud *h) {
     if (!h) return;
     h->input_open = false;
+    vox_compositor_set_chat_esc_bind(false);
     rosie_dock_close(&h->dock);
+    h->input_region_synced = false;
     chat_sync_input_mode(h);
     chat_ensure_ticking(h);
 }
@@ -482,6 +505,9 @@ static gboolean on_chat_tick(GtkWidget *w, GdkFrameClock *clock, gpointer userda
     rosie_mascot_step(&h->mascot, &minp, dt, &h->mascot_pose);
 
     double ep = CLAMP(h->dock.enter_spring.value, 0.0, 1.0);
+    if (h->visible && !h->input_region_synced) {
+        chat_sync_input_mode(h);
+    }
     double vis_op = h->capture_veiled ? 0.0 : ep;
     if (fabs(vis_op - h->last_opacity) > 0.002) {
         h->last_opacity = vis_op;
@@ -538,6 +564,16 @@ static void on_chat_input_activate(GtkEntry *entry, gpointer userdata) {
     chat_sync_input_mode(h);
     chat_play_sfx(h, ROSIE_SFX_START);
     if (h->on_submit) h->on_submit(copy, h->cb_userdata);
+}
+
+static void on_chat_pill_clicked(GtkGestureClick *gesture, int n_press,
+                                 double x, double y, gpointer userdata) {
+    (void)gesture; (void)n_press; (void)x; (void)y;
+    RosieChatHud *h = (RosieChatHud *)userdata;
+    if (!h || h->input_open || !h->visible || h->dock.closing) return;
+    if (h->tts) rosie_tts_stop(h->tts);
+    if (h->on_close) h->on_close(h->cb_userdata);
+    chat_hide(h);
 }
 
 /* ---------- Public API ---------- */
@@ -600,6 +636,16 @@ RosieChatHud *rosie_chat_hud_new(GtkApplication    *app,
     gtk_overlay_add_overlay(GTK_OVERLAY(h->overlay), h->wrapper);
     gtk_overlay_set_clip_overlay(GTK_OVERLAY(h->overlay), h->wrapper, FALSE);
 
+    GtkGesture *pill_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(pill_click), 0);
+    g_signal_connect(pill_click, "pressed", G_CALLBACK(on_chat_pill_clicked), h);
+    gtk_widget_add_controller(h->pill_box, GTK_EVENT_CONTROLLER(pill_click));
+
+    GtkGesture *orb_click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(orb_click), 0);
+    g_signal_connect(orb_click, "pressed", G_CALLBACK(on_chat_pill_clicked), h);
+    gtk_widget_add_controller(h->bg_area, GTK_EVENT_CONTROLLER(orb_click));
+
     GtkEventController *key = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
     g_signal_connect(key, "key-pressed", G_CALLBACK(on_chat_key), h);
@@ -621,6 +667,7 @@ RosieChatHud *rosie_chat_hud_new(GtkApplication    *app,
 
 void rosie_chat_hud_free(RosieChatHud *hud) {
     if (!hud) return;
+    vox_compositor_set_chat_esc_bind(false);
     chat_stop_ticking(hud);
     if (hud->css_provider) {
         gtk_style_context_remove_provider_for_display(
@@ -726,6 +773,7 @@ void rosie_chat_hud_toggle_input(RosieChatHud *hud) {
 
 void rosie_chat_hud_force_hide(RosieChatHud *hud) {
     if (!hud) return;
+    vox_compositor_set_chat_esc_bind(false);
     hud->snap.active  = false;
     hud->auto_hide_us = 0;
     hud->input_open   = false;

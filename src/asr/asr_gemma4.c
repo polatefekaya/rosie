@@ -427,6 +427,215 @@ static void on_gemma_stream_token(const char *partial_text, void *userdata) {
     }
 }
 
+/* Silent-tail speech gate: returns true ONLY if the uncommitted tail PCM actually contains
+ * vocal energy above the noise gate (>= 80 ms of active 20 ms frames). Prevents Gemma 4 Audio
+ * from echoing `prev_context` verbatim when the user sits silent after a sentence-pause chunk! */
+static bool gemma_tail_has_speech(const float *pcm, size_t n, int sample_rate, double noise_gate_db) {
+    if (!pcm || n == 0u || sample_rate <= 0) return false;
+    const size_t hop = (size_t)(sample_rate / 50); /* 20 ms frames */
+    if (hop == 0u) return false;
+    const size_t nf = n / hop;
+    if (nf < 4u) return false; /* < 80 ms total tail cannot contain a new spoken word */
+
+    double eff_gate_db = (noise_gate_db >= -70.0 && noise_gate_db <= -10.0) ? noise_gate_db : -36.0;
+    double thr = pow(10.0, eff_gate_db / 20.0) * 0.80; /* ~2 dB below HUD noise gate */
+    if (thr < 0.0025) thr = 0.0025; /* -52 dBFS absolute floor */
+
+    size_t active_frames = 0u;
+    for (size_t f = 0u; f < nf; f++) {
+        const float *fp = pcm + f * hop;
+        double sum_sq = 0.0;
+        for (size_t i = 0u; i < hop; i++) {
+            double v = (double)fp[i];
+            sum_sq += v * v;
+        }
+        double rms = sqrt(sum_sq / (double)hop);
+        if (rms >= thr) {
+            active_frames++;
+            if (active_frames >= 4u) return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    const char *orig_start;
+    char       *norm;
+} GemmaNormWord;
+
+static void gemma_free_norm_words(GemmaNormWord *words, size_t count) {
+    if (!words) return;
+    for (size_t i = 0u; i < count; i++) {
+        g_free(words[i].norm);
+    }
+    g_free(words);
+}
+
+static void gemma_extract_norm_words(const char *s,
+                                     GemmaNormWord **words_out,
+                                     size_t *count_out,
+                                     GString **flat_out) {
+    *words_out = NULL;
+    *count_out = 0u;
+    if (flat_out) *flat_out = g_string_new("");
+    if (!s || !*s) return;
+
+    size_t cap = 16u;
+    size_t cnt = 0u;
+    GemmaNormWord *arr = g_new0(GemmaNormWord, cap);
+
+    const char *p = s;
+    while (*p) {
+        while (*p) {
+            gunichar ch = g_utf8_get_char(p);
+            if (!g_unichar_isspace(ch)) break;
+            p = g_utf8_next_char(p);
+        }
+        if (!*p) break;
+
+        const char *tok_start = p;
+        GString *wbuf = g_string_new("");
+        while (*p) {
+            gunichar ch = g_utf8_get_char(p);
+            if (g_unichar_isspace(ch)) break;
+            if (g_unichar_isalnum(ch)) {
+                gunichar lo = g_unichar_tolower(ch);
+                char u8[8];
+                gint nbytes = g_unichar_to_utf8(lo, u8);
+                if (nbytes > 0) {
+                    g_string_append_len(wbuf, u8, nbytes);
+                    if (flat_out && *flat_out) {
+                        g_string_append_len(*flat_out, u8, nbytes);
+                    }
+                }
+            }
+            p = g_utf8_next_char(p);
+        }
+        if (wbuf->len > 0u) {
+            if (cnt >= cap) {
+                cap *= 2u;
+                arr = g_renew(GemmaNormWord, arr, cap);
+            }
+            arr[cnt].orig_start = tok_start;
+            arr[cnt].norm       = g_string_free(wbuf, FALSE);
+            cnt++;
+        } else {
+            g_string_free(wbuf, TRUE);
+        }
+    }
+
+    *words_out = arr;
+    *count_out = cnt;
+}
+
+/* Post-decode echo deduplicator: strips any echoed copy of `prefix` (exact match, suffix of
+ * `prefix`, or `prefix` / multi-word suffix of `prefix` followed by genuinely new words) from
+ * `tail_text`. Returns a newly malloc'd string (caller frees with free()), or NULL if empty. */
+static char *gemma_strip_prefix_echo(const char *prefix, const char *tail_text) {
+    if (!tail_text || !*tail_text) return NULL;
+    if (!prefix || !*prefix) return rosie_strdup(tail_text);
+
+    GemmaNormWord *pw = NULL, *tw = NULL;
+    size_t np = 0u, nt = 0u;
+    GString *pflat = NULL, *tflat = NULL;
+    gemma_extract_norm_words(prefix, &pw, &np, &pflat);
+    gemma_extract_norm_words(tail_text, &tw, &nt, &tflat);
+
+    char *result = NULL;
+    if (nt == 0u || !tflat || tflat->len == 0u) {
+        result = NULL;
+    } else if (np == 0u || !pflat || pflat->len == 0u) {
+        result = rosie_strdup(tail_text);
+    } else {
+        /* 1. Exact flat alphanumeric equality or flat suffix echo */
+        bool whole_echo = false;
+        if (strcmp(tflat->str, pflat->str) == 0) {
+            whole_echo = true;
+        } else if (tflat->len <= pflat->len &&
+                   strcmp(pflat->str + (pflat->len - tflat->len), tflat->str) == 0 &&
+                   (tflat->len >= 6u || nt == np)) {
+            whole_echo = true;
+        }
+
+        if (!whole_echo) {
+            /* 2. Word-aligned suffix(prefix) == prefix(tail) overlap check */
+            size_t max_k = (np < nt) ? np : nt;
+            size_t match_k = 0u;
+            for (size_t k = max_k; k >= 1u; k--) {
+                bool eq = true;
+                for (size_t i = 0u; i < k; i++) {
+                    if (strcmp(pw[np - k + i].norm, tw[i].norm) != 0) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    /* Strip when entire tail is a suffix of prefix, or tail starts with full prefix,
+                     * or tail repeats a >= 2-word suffix of prefix. */
+                    if (k == nt || k == np || k >= 2u) {
+                        match_k = k;
+                    }
+                    break;
+                }
+            }
+
+            if (match_k == nt) {
+                result = NULL;
+            } else if (match_k > 0u) {
+                const char *rem = tw[match_k].orig_start;
+                result = rosie_strdup(rem);
+                if (result) {
+                    rosie_str_trim_inplace(result);
+                    if (!result[0]) {
+                        free(result);
+                        result = NULL;
+                    }
+                }
+            } else if (tflat->len > pflat->len &&
+                       strncmp(tflat->str, pflat->str, pflat->len) == 0) {
+                /* 3. Flat-alphanumeric prefix match (handles spacing/punctuation splits like "file name" vs "filename") */
+                size_t need = pflat->len;
+                size_t seen = 0u;
+                const char *p = tail_text;
+                while (*p && seen < need) {
+                    gunichar ch = g_utf8_get_char(p);
+                    if (g_unichar_isalnum(ch)) {
+                        gunichar lo = g_unichar_tolower(ch);
+                        char u8[8];
+                        gint nb = g_unichar_to_utf8(lo, u8);
+                        if (nb > 0) seen += (size_t)nb;
+                    }
+                    p = g_utf8_next_char(p);
+                }
+                /* Advance past trailing punctuation / whitespace after the echoed prefix */
+                while (*p) {
+                    gunichar ch = g_utf8_get_char(p);
+                    if (g_unichar_isalnum(ch)) break;
+                    p = g_utf8_next_char(p);
+                }
+                if (*p) {
+                    result = rosie_strdup(p);
+                    if (result) {
+                        rosie_str_trim_inplace(result);
+                        if (!result[0]) {
+                            free(result);
+                            result = NULL;
+                        }
+                    }
+                }
+            } else {
+                result = rosie_strdup(tail_text);
+            }
+        }
+    }
+
+    gemma_free_norm_words(pw, np);
+    gemma_free_norm_words(tw, nt);
+    if (pflat) g_string_free(pflat, TRUE);
+    if (tflat) g_string_free(tflat, TRUE);
+    return result;
+}
+
 typedef struct {
     GemmaAsrDaemon *daemon;
     float          *pcm;
@@ -477,6 +686,13 @@ static gpointer chunk_worker_thread(gpointer arg) {
 
     bool trigger_send_stop = false;
     g_mutex_lock(&d->lock);
+    if (!atomic_load(&d->cancel_requested) && (text && *text)) {
+        if (d->committed_text && d->committed_text->len > 0) {
+            char *dedup = gemma_strip_prefix_echo(d->committed_text->str, text);
+            free(text);
+            text = dedup;
+        }
+    }
     if (!atomic_load(&d->cancel_requested) && (text && *text)) {
         if (!d->committed_text) {
             d->committed_text = g_string_new(text);
@@ -652,6 +868,12 @@ static gpointer transcribe_worker_thread(gpointer arg) {
 
     double enc_ms = 0.0, tot_ms = 0.0, polish_ms = 0.0;
     size_t tail_len = (job->pcm && job->pcm_len > job->tail_start) ? (job->pcm_len - job->tail_start) : 0;
+    bool has_bg_prefix = (prefix != NULL && *prefix != '\0');
+    bool decode_tail = (tail_len > 0u);
+    if (decode_tail && has_bg_prefix && !is_voice_edit) {
+        decode_tail = gemma_tail_has_speech(job->pcm + job->tail_start, tail_len,
+                                            VOX_AUDIO_SAMPLE_RATE, cfg.audio_noise_gate_db);
+    }
     RosieAudioTranscribeOpts topts = {
         .lang             = eff_lang,
         .app_profile      = wctx.profile,
@@ -663,7 +885,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         .is_voice_edit    = is_voice_edit,
         .max_tokens       = 512,
     };
-    char *tail_text = (tail_len > 0)
+    char *tail_text = decode_tail
         ? rosie_pipeline_transcribe_audio_opts(
             &cfg,
             job->pcm + job->tail_start,
@@ -677,8 +899,12 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         )
         : NULL;
     rosie_screen_image_clear(&job->screen_img);
+    if (has_bg_prefix && tail_text && *tail_text && !is_voice_edit) {
+        char *dedup = gemma_strip_prefix_echo(prefix, tail_text);
+        free(tail_text);
+        tail_text = dedup;
+    }
     bool tail_ran = (tail_text != NULL && *tail_text != '\0');
-    bool has_bg_prefix = (prefix != NULL && *prefix != '\0');
 
     /* If background chunks already ran, they are ALREADY polished! Polish ONLY the short tail here
      * so end-of-session latency stays constant (~250-400 ms) even after a 3-minute monologue!
@@ -694,6 +920,11 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         polish_ms = (double)(rosie_time_monotonic_us() - pt0) / 1000.0;
         free(tail_text);
         tail_text = tp;
+        if (tail_text && *tail_text) {
+            char *dedup2 = gemma_strip_prefix_echo(prefix, tail_text);
+            free(tail_text);
+            tail_text = dedup2;
+        }
     }
     vox_compositor_clear(&wctx);
 

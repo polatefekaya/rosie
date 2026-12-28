@@ -74,6 +74,7 @@ void rosie_linux_agent_set_stream_tts_cb(RosieLinuxAgent *la, RosieLinuxChatStre
 void rosie_linux_agent_set_capture_veil_cb(RosieLinuxAgent *la, RosieLinuxCaptureVeilCb cb, void *userdata);
 void rosie_linux_agent_chat_start(RosieLinuxAgent *la, const char *lang);
 void rosie_linux_agent_chat_end(RosieLinuxAgent *la);
+void rosie_linux_agent_cancel_chat(RosieLinuxAgent *la);
 bool rosie_linux_agent_is_chatting(RosieLinuxAgent *la);
 bool rosie_linux_agent_expire_stale_chat(RosieLinuxAgent *la, uint32_t idle_timeout_secs);
 void rosie_linux_agent_chat_set_phase(RosieLinuxAgent *la, RosieChatPhase phase);
