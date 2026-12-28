@@ -110,11 +110,17 @@ ifeq ($(WAKE_BACKEND),openwakeword)
 endif
 
 # Network stack: mbedTLS 3.x (TLS 1.3) + libopus (WAN voice codec)
+HAS_TLS    := 0
+TLS_CFLAGS :=
+TLS_LIBS   :=
 NET_CFLAGS :=
 NET_LIBS   :=
 ifeq ($(shell PKG_CONFIG_PATH=/usr/lib/mbedtls3/pkgconfig:$$PKG_CONFIG_PATH pkg-config --exists mbedtls && echo yes),yes)
-  NET_CFLAGS += -DROSIE_HAS_TLS=1 $(patsubst -I%,-isystem %,$(shell PKG_CONFIG_PATH=/usr/lib/mbedtls3/pkgconfig:$$PKG_CONFIG_PATH pkg-config --cflags mbedtls mbedx509 mbedcrypto))
-  NET_LIBS   += $(shell PKG_CONFIG_PATH=/usr/lib/mbedtls3/pkgconfig:$$PKG_CONFIG_PATH pkg-config --libs mbedtls mbedx509 mbedcrypto)
+  HAS_TLS    := 1
+  TLS_CFLAGS := -DROSIE_HAS_TLS=1 $(patsubst -I%,-isystem %,$(shell PKG_CONFIG_PATH=/usr/lib/mbedtls3/pkgconfig:$$PKG_CONFIG_PATH pkg-config --cflags mbedtls mbedx509 mbedcrypto))
+  TLS_LIBS   := $(shell PKG_CONFIG_PATH=/usr/lib/mbedtls3/pkgconfig:$$PKG_CONFIG_PATH pkg-config --libs mbedtls mbedx509 mbedcrypto)
+  NET_CFLAGS += $(TLS_CFLAGS)
+  NET_LIBS   += $(TLS_LIBS)
 endif
 ifeq ($(shell pkg-config --exists opus && echo yes),yes)
   NET_CFLAGS += -DROSIE_HAS_OPUS=1 $(patsubst -I%,-isystem %,$(shell pkg-config --cflags opus))
@@ -287,19 +293,28 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test satellite cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-marathon cu-vision-multi cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
+.PHONY: all clean install uninstall info test satellite chaos-test cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-marathon cu-vision-multi cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
 
 all: $(TARGET)
 
-# Standalone Zero-GTK, Zero-Wayland, Zero-GPU Pure-C17 Reference Satellite (~145 KB stripped!)
+SAT_SRCS := src/satellite/rosie_satellite.c \
+            src/core/rosie_base.c src/core/rosie_pqc.c src/core/rosie_vwp.c \
+            src/core/rosie_pq_session.c src/core/rosie_glow.c
+SAT_CFLAGS :=
+SAT_LIBS   :=
+ifeq ($(HAS_TLS),1)
+  SAT_SRCS   += src/core/rosie_tls.c src/core/rosie_ws.c
+  SAT_CFLAGS += $(TLS_CFLAGS)
+  SAT_LIBS   += $(TLS_LIBS)
+endif
+
+# Standalone Zero-GTK, Zero-Wayland, Zero-GPU Pure-C17 Reference Satellite
 satellite:
 	@mkdir -p build
 	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
-	      -Isrc -O2 -DNDEBUG src/satellite/rosie_satellite.c \
-	      src/core/rosie_base.c src/core/rosie_pqc.c src/core/rosie_vwp.c \
-	      src/core/rosie_pq_session.c src/core/rosie_glow.c \
-	      -o build/rosie-satellite -lm -lpthread
-	@echo "Built standalone zero-GTK satellite: build/rosie-satellite"
+	      -Isrc $(SAT_CFLAGS) -O2 -DNDEBUG $(SAT_SRCS) \
+	      -o build/rosie-satellite $(SAT_LIBS) -lm -lpthread
+	@echo "Built standalone zero-GTK satellite: build/rosie-satellite (HAS_TLS=$(HAS_TLS))"
 
 build/gen/ext-foreign-toplevel-list-v1-client-protocol.h: $(WL_PROTO_DIR)/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
 	@mkdir -p build/gen
@@ -572,6 +587,11 @@ test-stress:
 	@mkdir -p build
 	$(CC) $(CORE_TEST_CFLAGS) tests/test_stress.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o build/rosie-stress-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-stress-tests
+
+chaos-test:
+	@mkdir -p build
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_chaos_torture.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c -o build/rosie-chaos-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-chaos-tests
 
 # Continuous Coverage-Guided Clang libFuzzer + ASan + UBSan + LSan Suite (6 core attack surfaces)
 FUZZ_SECONDS ?= 5

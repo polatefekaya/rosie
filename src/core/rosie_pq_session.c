@@ -278,7 +278,13 @@ bool rosie_pq_session_wrap_frame(RosiePqSession *s,
 
     const size_t overhead = VWP_HDR_SIZE + 8u + VWP_PQ_TAG_BYTES;
     if (inner_len > VWP_MAX_FRAME_BYTES - overhead) return false;
-    if (s->tx_seq == UINT64_MAX) return false;
+    /* Hard AEAD safety ceiling: refuse encryption past safe frame/byte bounds until rekeyed. */
+    if (s->tx_seq >= (1ULL << 32)) return false;
+    const uint64_t hard_max_bytes = 2ULL * ROSIE_PQ_REKEY_MAX_BYTES;
+    if (s->bytes_encrypted > hard_max_bytes ||
+        (uint64_t)inner_len > hard_max_bytes - s->bytes_encrypted) {
+        return false;
+    }
 
     uint64_t counter = s->tx_seq;
     uint8_t nonce[ROSIE_GCM_NONCE_BYTES];

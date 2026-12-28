@@ -1,9 +1,13 @@
 /* Native Linux Live Hybrid Agent Controller Implementation. */
-#define _POSIX_C_SOURCE 200809L
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "cu/agent_linux.h"
 
 #include "compositor/compositor.h"
+#include "core/rosie_action_bus.h"
 #include "core/rosie_base.h"
+#include "core/rosie_chat_store.h"
 #include "core/rosie_cu_bridge.h"
 #include "core/rosie_cu_bridges.h"
 #include "core/rosie_cu_cdp.h"
@@ -18,14 +22,20 @@
 #include "core/rosie_cu_tools.h"
 #include "core/rosie_cu_tracker.h"
 #include "core/rosie_hw.h"
+#include "core/rosie_identity.h"
 #include "core/rosie_intent.h"
+#include "core/rosie_iot.h"
 #include "core/rosie_mcp.h"
 #include "core/rosie_meeting.h"
 #include "core/rosie_memory.h"
+#include "core/rosie_os_actions.h"
 #include "core/rosie_os_services.h"
 #include "core/rosie_platform_parse.h"
+#include "core/rosie_pqc.h"
+#include "core/rosie_privacy.h"
 #include "core/rosie_skills.h"
 #include "core/rosie_tts.h"
+#include "core/rosie_vault_rag.h"
 #include "core/rosie_workflow.h"
 #include "core/rosie_workflow_builder.h"
 #include "cu/vision_specialist.h"
@@ -46,6 +56,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -163,6 +174,14 @@ struct RosieLinuxAgent {
     RosieLinuxMeetingActiveFn   meeting_active_fn;
     RosieLinuxMeetingHostCb     meeting_action_cb;
     void                       *meeting_host_ud;
+
+    /* Milestone 64–67: Live Identity, OS Actions, Scoped Chat Store, Dormant IoT & ActionBus */
+    RosieSessionAuth            identity;
+    RosieOsActions              os_actions;
+    RosieChatStore              chat_store;
+    RosieIotHub                 iot_hub;
+    RosieActionBus              action_bus;
+    bool                        bus_ready;
 };
 
 /* ---------- Subprocess & JSON Helpers ---------- */
@@ -591,10 +610,50 @@ static bool lx_open_url(void *ctx, const char *url) {
     return ok == TRUE;
 }
 
+static bool agent_active_window_is_sensitive(char *reason_out, size_t reason_cap) {
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    bool sens = rosie_privacy_is_sensitive_window(wctx.app_class, wctx.title, reason_out, reason_cap);
+    vox_compositor_clear(&wctx);
+    return sens;
+}
+
+static bool agent_secure_runtime_dir(char *out, size_t cap) {
+    if (!out || cap < 32u) return false;
+    out[0] = '\0';
+    const char *rt = g_get_user_runtime_dir();
+    if (rt && *rt) {
+        snprintf(out, cap, "%s/rosie-agent", rt);
+    } else {
+        snprintf(out, cap, "/tmp/rosie-agent-%lu", (unsigned long)getuid());
+    }
+    (void)g_mkdir_with_parents(out, 0700);
+    struct stat st;
+    if (lstat(out, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+        out[0] = '\0';
+        return false;
+    }
+    (void)chmod(out, 0700);
+    return true;
+}
+
+static char *agent_default_data_dir(void) {
+    const char *xdg = g_getenv("XDG_DATA_HOME");
+    if (xdg && *xdg) return g_build_filename(xdg, "rosie", NULL);
+    const char *home = g_get_home_dir();
+    return g_build_filename(home ? home : ".", ".local", "share", "rosie", NULL);
+}
+
 static bool lx_read_clipboard(void *ctx, char *out, size_t cap) {
     (void)ctx;
     if (!out || cap == 0) return false;
     out[0] = '\0';
+    char hush_reason[64] = "";
+    if (agent_active_window_is_sensitive(hush_reason, sizeof(hush_reason))) {
+        fprintf(stderr, "rosie-privacy: auto-hush active (%s) — blocking clipboard read\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+        return false;
+    }
     g_autofree char *s = vox_deliver_read_selection();
     if (!s || !*s) return false;
     rosie_strlcpy(out, s, cap);
@@ -617,7 +676,7 @@ static bool lx_run_shell(void *ctx, const char *cmd, char *out, size_t cap, int 
      *     returns as soon as `/bin/sh` exits + buffered output flushes (~50 ms) instead of hanging!
      *   - Hard 8 s wall-clock timeout AND instant <50 ms cancel on `la->stop_watch` (`kill(-pid)`). */
     int pfd[2] = { -1, -1 };
-    if (pipe(pfd) != 0) return false;
+    if (pipe2(pfd, O_CLOEXEC) != 0) return false;
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -698,7 +757,10 @@ static bool lx_run_shell(void *ctx, const char *cmd, char *out, size_t cap, int 
         }
 
         if (!child_exited) {
-            pid_t wr = waitpid(pid, &status, WNOHANG);
+            pid_t wr;
+            do {
+                wr = waitpid(pid, &status, WNOHANG);
+            } while (wr < 0 && errno == EINTR);
             if (wr == pid) {
                 child_exited = true;
                 exit_drain_us = rosie_time_monotonic_us() + 60000LL; /* 60 ms flush for trailing bytes */
@@ -712,7 +774,7 @@ static bool lx_run_shell(void *ctx, const char *cmd, char *out, size_t cap, int 
     close(pfd[0]);
     if (timed_out || !child_exited) {
         (void)kill(-pid, SIGKILL);
-        (void)waitpid(pid, &status, 0);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         if (exit_code_out) *exit_code_out = 124;
         if (!out[0]) rosie_strlcpy(out, "(command timed out or cancelled)", cap);
         return false;
@@ -782,9 +844,16 @@ static bool capture_rgb_via_png_tools(const char *const *const *cmds, size_t n_c
 }
 
 static bool capture_rgb_via_grim(uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
-    const char *rt = g_get_user_runtime_dir();
+    char hush_reason[64] = "";
+    if (agent_active_window_is_sensitive(hush_reason, sizeof(hush_reason))) {
+        fprintf(stderr, "rosie-privacy: auto-hush active (%s) — blocking screen capture\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+        return false;
+    }
+    char rt_dir[256] = "";
+    if (!agent_secure_runtime_dir(rt_dir, sizeof(rt_dir))) return false;
     if (vox_compositor_is_x11()) {
-        g_autofree char *png_path = g_build_filename(rt ? rt : "/tmp", "rosie-agent-frame.png", NULL);
+        g_autofree char *png_path = g_build_filename(rt_dir, "rosie-agent-frame.png", NULL);
         const char *maim_cmd[]   = { "maim", png_path, NULL };
         const char *scrot_cmd[]  = { "scrot", "-o", png_path, NULL };
         const char *import_cmd[] = { "import", "-window", "root", png_path, NULL };
@@ -793,11 +862,11 @@ static bool capture_rgb_via_grim(uint8_t **rgb_out, int32_t *w_out, int32_t *h_o
     }
 
     /* Fast Wayland wlroots path: tmpfs PPM avoids PNG compression (~15 ms) */
-    g_autofree char *ppm_path = g_build_filename(rt ? rt : "/tmp", "rosie-agent-frame.ppm", NULL);
+    g_autofree char *ppm_path = g_build_filename(rt_dir, "rosie-agent-frame.ppm", NULL);
     const char *argv[] = { "grim", "-t", "ppm", ppm_path, NULL };
     if (!spawn_quiet_capture(argv)) {
         /* Fallback for KDE Plasma Wayland (`spectacle`) and GNOME Wayland (`gnome-screenshot`) */
-        g_autofree char *png_path = g_build_filename(rt ? rt : "/tmp", "rosie-agent-frame.png", NULL);
+        g_autofree char *png_path = g_build_filename(rt_dir, "rosie-agent-frame.png", NULL);
         const char *spec_cmd[]  = { "spectacle", "-b", "-n", "-o", png_path, NULL };
         const char *gnome_cmd[] = { "gnome-screenshot", "-f", png_path, NULL };
         const char *const *cmds[2] = { spec_cmd, gnome_cmd };
@@ -847,6 +916,12 @@ static bool capture_rgb_via_grim(uint8_t **rgb_out, int32_t *w_out, int32_t *h_o
  * zero Hyprland blur under ignore_alpha, zero focus loss), captures the full screen, and restores
  * them immediately. Zero black-box masking, zero cropped HUD strip, portable across compositors! */
 static bool capture_rgb_veiled(RosieLinuxAgent *la, uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
+    char hush_reason[64] = "";
+    if (agent_active_window_is_sensitive(hush_reason, sizeof(hush_reason))) {
+        fprintf(stderr, "rosie-privacy: auto-hush active (%s) — blocking veiled screen capture\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+        return false;
+    }
     RosieLinuxCaptureVeilCb veil_cb = NULL;
     void                   *veil_ud = NULL;
     if (la) {
@@ -882,6 +957,13 @@ static bool lx_capture_scene(void *ctx, RosieSceneGraph *scene_out, uint32_t *ch
     if (wctx.app_class) rosie_strlcpy(scene_out->app_id, wctx.app_class, sizeof(scene_out->app_id));
     if (wctx.title)     rosie_strlcpy(scene_out->title, wctx.title, sizeof(scene_out->title));
     vox_compositor_clear(&wctx);
+
+    char hush_reason[64] = "";
+    if (rosie_privacy_is_sensitive_window(scene_out->app_id, scene_out->title, hush_reason, sizeof(hush_reason))) {
+        fprintf(stderr, "rosie-privacy: auto-hush active (%s) — blocking scene capture\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+        return false;
+    }
 
     /* 2) Live AT-SPI2 focused window interactive controls */
     const RosieCuA11yBackend *a11y = rosie_cu_a11y_backend();
@@ -1391,7 +1473,7 @@ static bool lx_ask_multimodal_vision(RosieLinuxAgent *la, const VoxConfig *cfg_c
     }
 #ifdef ROSIE_HAS_MTMD
     if (!ok) {
-        RosieScreenImage simg = { .rgb = use_rgb, .width = dw, .height = dh };
+        RosieScreenImage simg = { .rgb = (uint8_t *)(uintptr_t)use_rgb, .width = dw, .height = dh };
         double enc_ms = 0.0, g_tot_ms = 0.0;
         char *resp = rosie_gemma_generate_vision(cfg_copy, sys_prompt, user_prompt,
                                                  &simg, temp, max_tok, &enc_ms, &g_tot_ms);
@@ -1767,6 +1849,80 @@ static void *presence_stream_thread(void *arg) {
     return NULL;
 }
 
+static char *spawn_curl_with_stdin_config(const char *const *argv,
+                                          const char *stdin_cfg,
+                                          int *exit_code_out) {
+    if (exit_code_out) *exit_code_out = -1;
+    int in_pipe[2] = { -1, -1 };
+    int out_pipe[2] = { -1, -1 };
+    if (pipe2(in_pipe, O_CLOEXEC) != 0) return NULL;
+    if (pipe2(out_pipe, O_CLOEXEC) != 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        return NULL;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        (void)dup2(in_pipe[0], STDIN_FILENO);
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+
+    if (stdin_cfg && *stdin_cfg) {
+        size_t len = strlen(stdin_cfg);
+        size_t off = 0u;
+        while (off < len) {
+            ssize_t nw = write(in_pipe[1], stdin_cfg + off, len - off);
+            if (nw > 0) {
+                off += (size_t)nw;
+            } else if (nw < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+    }
+    close(in_pipe[1]);
+
+    GString *acc = g_string_new(NULL);
+    char buf[1024];
+    for (;;) {
+        ssize_t nr = read(out_pipe[0], buf, sizeof(buf));
+        if (nr > 0) {
+            g_string_append_len(acc, buf, nr);
+            if (acc->len > 512u * 1024u) break;
+        } else if (nr == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(out_pipe[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (exit_code_out) *exit_code_out = WIFEXITED(status) ? WEXITSTATUS(status) : status;
+    return g_string_free(acc, FALSE);
+}
+
 /* Stuck-Only Tiered Planner Escalation (model-agnostic OpenAI-compatible endpoint).
  * Fires ONLY on a single stuck step (`unchanged_streak >= 2` or `backstep_count >= 1`). */
 static bool lx_decide_escalate(void *ctx, const char *sys_prompt, const char *user_prompt,
@@ -1782,42 +1938,102 @@ static bool lx_decide_escalate(void *ctx, const char *sys_prompt, const char *us
     if (la->cfg.agent_escalate_api_key) rosie_strlcpy(apikey, la->cfg.agent_escalate_api_key, sizeof(apikey));
     pthread_mutex_unlock(&la->cfg_mu);
 
-    if (!url[0] || !model[0]) return false;
+    if (!url[0] || !model[0]) {
+        rosie_secure_zero(apikey, sizeof(apikey));
+        return false;
+    }
+
+    /* Redact PII & secrets locally BEFORE sending any prompt off-box! */
+    size_t ulen = strlen(user_prompt);
+    size_t red_cap = ulen * 2u + 256u;
+    char *red_prompt = (char *)malloc(red_cap);
+    if (!red_prompt) {
+        rosie_secure_zero(apikey, sizeof(apikey));
+        return false;
+    }
+    uint32_t redacted_n = 0u;
+    (void)rosie_privacy_redact_text(user_prompt, red_prompt, red_cap, &redacted_n);
 
     RosieStr body;
-    rosie_str_init(&body, strlen(sys_prompt) + strlen(user_prompt) + 256u);
+    rosie_str_init(&body, strlen(sys_prompt) + strlen(red_prompt) + 256u);
     rosie_str_append(&body, "{\"model\":\"");
     rosie_json_append_escaped(&body, model);
     rosie_str_append(&body, "\",\"temperature\":0,\"max_tokens\":256,\"messages\":[{\"role\":\"system\",\"content\":\"");
     rosie_json_append_escaped(&body, sys_prompt);
     rosie_str_append(&body, "\"},{\"role\":\"user\",\"content\":\"");
-    rosie_json_append_escaped(&body, user_prompt);
+    rosie_json_append_escaped(&body, red_prompt);
     rosie_str_append(&body, "\"}]}");
+    free(red_prompt);
 
-    const char *rt = g_get_user_runtime_dir();
-    g_autofree char *req_path = g_build_filename(rt ? rt : "/tmp", "rosie-escalate-req.json", NULL);
-    bool wrote = rosie_fs_write_atomic(req_path, body.data ? body.data : "{}", body.len);
+    char rt_dir[256] = "";
+    if (!agent_secure_runtime_dir(rt_dir, sizeof(rt_dir))) {
+        rosie_str_clear(&body);
+        rosie_secure_zero(apikey, sizeof(apikey));
+        return false;
+    }
+    char req_path[320];
+    snprintf(req_path, sizeof(req_path), "%s/rosie-escalate-%ld.json", rt_dir, (long)getpid());
+    int rfd = open(req_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool wrote = false;
+    if (rfd >= 0) {
+        const char *bdata = body.data ? body.data : "{}";
+        size_t blen = body.data ? body.len : 2u;
+        size_t off = 0u;
+        wrote = true;
+        while (off < blen) {
+            ssize_t nw = write(rfd, bdata + off, blen - off);
+            if (nw > 0) off += (size_t)nw;
+            else if (nw < 0 && errno == EINTR) continue;
+            else { wrote = false; break; }
+        }
+        close(rfd);
+    }
     rosie_str_clear(&body);
-    if (!wrote) return false;
+    if (!wrote) {
+        (void)unlink(req_path);
+        rosie_secure_zero(apikey, sizeof(apikey));
+        return false;
+    }
 
-    char auth_hdr[300] = "";
-    if (apikey[0]) snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", apikey);
-
-    char data_arg[320];
+    char data_arg[340];
     snprintf(data_arg, sizeof(data_arg), "@%s", req_path);
 
-    const char *argv_auth[] = {
-        "curl", "-sS", "--max-time", "20", "-H", "Content-Type: application/json",
-        "-H", auth_hdr, "-d", data_arg, url, NULL
-    };
-    const char *argv_noauth[] = {
-        "curl", "-sS", "--max-time", "20", "-H", "Content-Type: application/json",
-        "-d", data_arg, url, NULL
-    };
-
     int rc = -1;
-    g_autofree char *resp = spawn_capture_stdout(apikey[0] ? argv_auth : argv_noauth, &rc);
-    unlink(req_path);
+    g_autofree char *resp = NULL;
+    if (apikey[0]) {
+        /* Pass Authorization header strictly via `curl --config -` stdin pipe (NEVER on argv!). */
+        char cfg_stdin[640];
+        size_t pos = 0u;
+        const char *pfx = "header = \"Authorization: Bearer ";
+        size_t pfx_len = strlen(pfx);
+        memcpy(cfg_stdin, pfx, pfx_len);
+        pos = pfx_len;
+        for (size_t i = 0u; apikey[i] && pos + 3u < sizeof(cfg_stdin); i++) {
+            unsigned char c = (unsigned char)apikey[i];
+            if (c < 0x20u || c == 0x7fu) continue;
+            if (c == '"' || c == '\\') cfg_stdin[pos++] = '\\';
+            cfg_stdin[pos++] = (char)c;
+        }
+        cfg_stdin[pos++] = '"';
+        cfg_stdin[pos++] = '\n';
+        cfg_stdin[pos]   = '\0';
+
+        const char *argv_auth[] = {
+            "curl", "-sS", "--max-time", "20", "--config", "-",
+            "-H", "Content-Type: application/json",
+            "-d", data_arg, url, NULL
+        };
+        resp = spawn_curl_with_stdin_config(argv_auth, cfg_stdin, &rc);
+        rosie_secure_zero(cfg_stdin, sizeof(cfg_stdin));
+    } else {
+        const char *argv_noauth[] = {
+            "curl", "-sS", "--max-time", "20", "-H", "Content-Type: application/json",
+            "-d", data_arg, url, NULL
+        };
+        resp = spawn_capture_stdout(argv_noauth, &rc);
+    }
+    rosie_secure_zero(apikey, sizeof(apikey));
+    (void)unlink(req_path);
     if (rc != 0 || !resp || !*resp) return false;
 
     g_autoptr(JsonParser) parser = json_parser_new();
@@ -2121,6 +2337,13 @@ static bool lx_look_screen(void *ctx, const char *question, const RosieCuRect *r
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !answer_out || answer_cap == 0u) return false;
     answer_out[0] = '\0';
+
+    char hush_reason[64] = "";
+    if (agent_active_window_is_sensitive(hush_reason, sizeof(hush_reason))) {
+        fprintf(stderr, "rosie-privacy: auto-hush active (%s) — blocking screen look\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+        return false;
+    }
 
     /* Capture fresh 100% unobstructed desktop without Rosie's own HUD overlays! */
     uint8_t *owned_rgb = NULL;
@@ -2800,6 +3023,32 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         }
     }
 
+    /* Milestone 64–67: Initialize live Identity, Portable OS Actions, Scoped Chat Store,
+     * 100% dormant IoT Hub (0 threads / 0 sockets unless configured), and Unified ActionBus. */
+    {
+        g_autofree char *ddir = agent_default_data_dir();
+        if (ddir && *ddir) {
+            g_mkdir_with_parents(ddir, 0700);
+            rosie_identity_init(&la->identity, ddir, true);
+            rosie_strlcpy(la->identity.session_owner, "You", sizeof(la->identity.session_owner));
+            la->identity.session_owner_role = ROSIE_ROLE_OWNER;
+            la->identity.last_turn_ms       = rosie_time_monotonic_us() / 1000LL;
+            rosie_os_actions_init(&la->os_actions, NULL, NULL);
+            (void)rosie_chat_store_init(&la->chat_store, ddir, NULL, NULL);
+            rosie_iot_init(&la->iot_hub, NULL, NULL);
+            rosie_action_bus_init(&la->action_bus);
+            la->action_bus.os_actions = &la->os_actions;
+            la->action_bus.chat_store = &la->chat_store;
+            la->action_bus.iot        = &la->iot_hub;
+            la->action_bus.bridges    = &la->bridges;
+            snprintf(la->action_bus.audit_path, sizeof(la->action_bus.audit_path),
+                     "%s/audit.jsonl", ddir);
+            rosie_strlcpy(la->os_actions.audit_path, la->action_bus.audit_path,
+                          sizeof(la->os_actions.audit_path));
+            la->bus_ready = true;
+        }
+    }
+
     RosieAgentHost host = {
         .name              = "linux-hyprland-atspi-vulkan-toolbelt-uijit",
         .list_windows      = lx_list_windows,
@@ -2920,6 +3169,10 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
     if (la->specialist) {
         rosie_vision_specialist_free(la->specialist);
         la->specialist = NULL;
+    }
+    if (la->bus_ready) {
+        rosie_chat_store_clear(&la->chat_store);
+        la->bus_ready = false;
     }
     lx_inhibit_sleep(la, false, NULL);
     free(la->tb_rgba);
@@ -3402,6 +3655,38 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
     bool pre_routed_micro = false;
     bool pre_routed_wf = false;
 
+    /* Milestone 64–67: Evaluate turn through Identity/Privacy guard (propagating active window Auto-Hush)
+     * and check deterministic Fast-Path ActionBus routing (<50 ms, 0 GPU vision wake, full RBAC + audit!). */
+    RosieTurnOutcome tout;
+    memset(&tout, 0, sizeof(tout));
+    if (la->bus_ready) {
+        VoxWindowContext hctx = {0};
+        vox_compositor_query_active(&hctx);
+        (void)rosie_privacy_update_window(&la->identity.privacy, hctx.app_class, hctx.title);
+        vox_compositor_clear(&hctx);
+
+        int64_t now_ms = rosie_time_monotonic_us() / 1000LL;
+        if (la->identity.personal_desktop_mode && !la->identity.privacy.locked &&
+            !la->identity.session_owner[0]) {
+            rosie_strlcpy(la->identity.session_owner, "You", sizeof(la->identity.session_owner));
+            la->identity.session_owner_role = ROSIE_ROLE_OWNER;
+            la->identity.last_turn_ms       = now_ms;
+        }
+        time_t now_t = time(NULL);
+        struct tm lt;
+        int local_hour = (localtime_r(&now_t, &lt) != NULL) ? lt.tm_hour : 12;
+
+        RosieTurnInput tin;
+        memset(&tin, 0, sizeof(tin));
+        tin.spk            = NULL;
+        tin.utterance_text = user_utterance;
+        tin.echo_bleed     = false;
+        tin.mic_rms        = 0.0f;
+        tin.local_hour     = local_hour;
+        tin.now_ms         = now_ms;
+        rosie_identity_eval_turn(&la->identity, &tin, &tout);
+    }
+
     /* Milestone 60: Language-agnostic Live Meeting Voice Control via unified `rosie_intent_meeting_schema()`.
      * Active ONLY while a meeting is live, so normal chat has 0 overhead when idle. */
     pthread_mutex_lock(&la->cfg_mu);
@@ -3454,6 +3739,26 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
             }
         }
     }
+    /* Milestone 65–67: Unified RosieActionBus Fast-Path dispatch (<50 ms, 0 Vision, full RBAC + audit!) */
+    if (!ok && la->bus_ready) {
+        RosieRouteDecision route;
+        rosie_action_bus_route(&la->action_bus, user_utterance, &route);
+        if (route.kind == ROSIE_ROUTE_FAST_PATH && route.verb[0]) {
+            RosieActionReq areq;
+            memset(&areq, 0, sizeof(areq));
+            rosie_strlcpy(areq.verb, route.verb, sizeof(areq.verb));
+            rosie_strlcpy(areq.arg1, route.arg1, sizeof(areq.arg1));
+            rosie_strlcpy(areq.arg2, route.arg2, sizeof(areq.arg2));
+            RosieActionRes ares;
+            memset(&ares, 0, sizeof(ares));
+            if (rosie_action_bus_dispatch(&la->action_bus, &tout.authz, &areq, &ares) &&
+                ares.ok && ares.output[0]) {
+                rosie_strlcpy(reply_out->say, ares.output, sizeof(reply_out->say));
+                ok = true;
+                pre_routed_micro = true;
+            }
+        }
+    }
     if (!ok && rcli && (rosie_remote_get_caps(rcli) & VWP_CAP_CHAT)) {
         ok = rosie_remote_chat_turn(rcli, cur_lang, user_utterance, reply_out, 30000);
     }
@@ -3484,6 +3789,22 @@ bool rosie_linux_agent_chat_turn(RosieLinuxAgent *la, const char *user_utterance
                     }
                 }
                 free(vdir);
+            }
+        }
+        /* Milestone 65: Personal Drop-Vault RAG (hard path-jail authz via tout.authz) */
+        if (la->bus_ready && !tout.authz.incognito) {
+            RosieRagHit vhits[4];
+            memset(vhits, 0, sizeof(vhits));
+            size_t vn = rosie_vault_rag_search(&tout.authz, NULL, NULL, user_utterance, vhits, 4u);
+            if (vn > 0u) {
+                char vrag[1024] = "";
+                if (rosie_vault_rag_format_prompt(vhits, vn, vrag, sizeof(vrag)) > 0u) {
+                    size_t ulen = strlen(user_mem_buf);
+                    if (ulen + 2u < sizeof(user_mem_buf)) {
+                        snprintf(user_mem_buf + ulen, sizeof(user_mem_buf) - ulen, "%s%s",
+                                 ulen > 0u ? "\n\n" : "", vrag);
+                    }
+                }
             }
         }
         const char *umem_opt = user_mem_buf[0] ? user_mem_buf : NULL;
@@ -4032,11 +4353,22 @@ static bool wf_diagnose_stuck_step(void *ctx, bool is_browser, int32_t tab_id,
     return ok && raw_json_out[0] != '\0';
 }
 
+static void wf_sleep_ms(void *ctx, uint32_t ms) {
+    uint32_t left = ms;
+    while (left > 0u) {
+        if (wf_is_cancelled(ctx)) break;
+        uint32_t step = left > 50u ? 50u : left;
+        rosie_sleep_ms((int)step);
+        left -= step;
+    }
+}
+
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t  cv;
     bool            answered;
     bool            approved;
+    bool            abandoned;
 } WfGateWait;
 
 static void on_wf_gate_notif(uint32_t notif_id, const char *action_id, void *user) {
@@ -4046,19 +4378,28 @@ static void on_wf_gate_notif(uint32_t notif_id, const char *action_id, void *use
     pthread_mutex_lock(&gw->mu);
     gw->approved = (strcmp(action_id, "wf_approve") == 0);
     gw->answered = true;
+    bool should_free = gw->abandoned;
     pthread_cond_broadcast(&gw->cv);
     pthread_mutex_unlock(&gw->mu);
+    if (should_free) {
+        pthread_cond_destroy(&gw->cv);
+        pthread_mutex_destroy(&gw->mu);
+        free(gw);
+    }
 }
 
 static bool wf_confirm_gate(void *ctx, const char *prompt) {
-    (void)ctx;
     const RosieOsServices *os = rosie_os_services();
     if (!os || !os->notify_send) return false;
 
-    WfGateWait gw;
-    memset(&gw, 0, sizeof(gw));
-    pthread_mutex_init(&gw.mu, NULL);
-    pthread_cond_init(&gw.cv, NULL);
+    WfGateWait *gw = (WfGateWait *)calloc(1u, sizeof(WfGateWait));
+    if (!gw) return false;
+    pthread_mutex_init(&gw->mu, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&gw->cv, &attr);
+    pthread_condattr_destroy(&attr);
 
     RosieNotifyAction acts[2] = {
         { .id = "wf_approve", .label = "Approve" },
@@ -4066,20 +4407,47 @@ static bool wf_confirm_gate(void *ctx, const char *prompt) {
     };
     uint32_t nid = os->notify_send("Rosie Workflow Approval",
                                    prompt ? prompt : "Approve workflow step?",
-                                   ROSIE_NOTIFY_CRITICAL, acts, 2u, on_wf_gate_notif, &gw);
-
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 60;
-    pthread_mutex_lock(&gw.mu);
-    while (!gw.answered) {
-        if (pthread_cond_timedwait(&gw.cv, &gw.mu, &ts) == ETIMEDOUT) break;
+                                   ROSIE_NOTIFY_CRITICAL, acts, 2u, on_wf_gate_notif, gw);
+    if (nid == 0u) {
+        pthread_cond_destroy(&gw->cv);
+        pthread_mutex_destroy(&gw->mu);
+        free(gw);
+        return false;
     }
-    bool ok = gw.answered && gw.approved;
-    pthread_mutex_unlock(&gw.mu);
+
+    struct timespec start_ts;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    int64_t end_ms = (int64_t)start_ts.tv_sec * 1000LL + (int64_t)(start_ts.tv_nsec / 1000000L) + 60000LL;
+
+    pthread_mutex_lock(&gw->mu);
+    while (!gw->answered) {
+        if (wf_is_cancelled(ctx)) break;
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        int64_t now_ms = (int64_t)now_ts.tv_sec * 1000LL + (int64_t)(now_ts.tv_nsec / 1000000L);
+        if (now_ms >= end_ms) break;
+        int64_t slice_ms = end_ms - now_ms;
+        if (slice_ms > 250LL) slice_ms = 250LL;
+        struct timespec wait_ts = now_ts;
+        wait_ts.tv_sec  += (time_t)(slice_ms / 1000LL);
+        wait_ts.tv_nsec += (long)((slice_ms % 1000LL) * 1000000LL);
+        if (wait_ts.tv_nsec >= 1000000000L) {
+            wait_ts.tv_sec += 1;
+            wait_ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&gw->cv, &gw->mu, &wait_ts);
+    }
+    bool ok = gw->answered && gw->approved;
+    bool free_now = gw->answered;
+    if (!free_now) gw->abandoned = true;
+    pthread_mutex_unlock(&gw->mu);
+
     if (nid && os->notify_close) os->notify_close(nid);
-    pthread_cond_destroy(&gw.cv);
-    pthread_mutex_destroy(&gw.mu);
+    if (free_now) {
+        pthread_cond_destroy(&gw->cv);
+        pthread_mutex_destroy(&gw->mu);
+        free(gw);
+    }
     return ok;
 }
 
@@ -4195,7 +4563,7 @@ static void *wf_runner_thread(void *arg) {
         .native_type         = wf_native_type,
         .native_key          = wf_native_key,
         .native_scroll       = wf_native_scroll,
-        .sleep_ms            = tb_host_sleep,
+        .sleep_ms            = wf_sleep_ms,
         .think_local         = wf_think_local,
         .diagnose_stuck_step = wf_diagnose_stuck_step,
         .confirm_gate        = wf_confirm_gate,

@@ -50,6 +50,7 @@ typedef struct {
     bool              tier2_active;
     char              tier2_code[8];
     int64_t           tier2_expires_ms;
+    uint8_t           tier2_attempts;
     char              tier2_desc[160];
     RosiePrivacyState privacy;
 } RosieSessionAuth;

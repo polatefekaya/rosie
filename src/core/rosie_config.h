@@ -16,6 +16,7 @@
 extern "C" {
 #endif
 
+#define ROSIE_DEFAULT_PORT      7878
 #define ROSIE_MAX_CUSTOM_COLORS 3
 #define ROSIE_MAX_VOCAB_ITEMS   128
 

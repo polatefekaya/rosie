@@ -23,6 +23,7 @@
 #include "core/rosie_gemma_ctx.h"
 #endif
 
+#include <errno.h>
 #include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <glib.h>
@@ -33,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define BOOKMARK_RING_SECS    28
@@ -51,6 +53,7 @@ typedef enum {
 
 typedef struct {
     MeetingJobKind    kind;
+    uint64_t          session_gen;
     RosieTrackId      track;
     float            *pcm;
     size_t            pcm_len;
@@ -84,6 +87,7 @@ struct VoxMeetingEngine {
     void                   *veil_ud;
 
     bool                    active;
+    uint64_t                session_gen;
     bool                    paused;
     bool                    dictation_duck;
     bool                    summarizing;
@@ -287,6 +291,7 @@ static void enqueue_job_locked(VoxMeetingEngine *eng, MeetingJob *j, bool high_p
         meeting_job_free(j);
         return;
     }
+    if (j->session_gen == 0u) j->session_gen = eng->session_gen;
     g_queue_push_tail(q, j);
     g_cond_signal(&eng->job_cond);
 }
@@ -669,15 +674,25 @@ static void *meeting_worker_main(void *arg) {
         MeetingJob *job = !g_queue_is_empty(eng->hi_jobs)
                         ? (MeetingJob *)g_queue_pop_head(eng->hi_jobs)
                         : (MeetingJob *)g_queue_pop_head(eng->jobs);
+        uint64_t cur_gen = eng->session_gen;
         WorkerCfgSnap snap;
         memset(&snap, 0, sizeof(snap));
         char prev_tail[160] = "";
+        bool stale_job = false;
         if (job) {
-            worker_cfg_snap_init(&snap, eng);
-            rosie_strlcpy(prev_tail, eng->asr_prev_tail, sizeof(prev_tail));
+            if (job->kind != MJOB_LEARN_OWNER && job->session_gen != cur_gen) {
+                stale_job = true;
+            } else {
+                worker_cfg_snap_init(&snap, eng);
+                rosie_strlcpy(prev_tail, eng->asr_prev_tail, sizeof(prev_tail));
+            }
             run_slide_probe = false;
         }
         g_mutex_unlock(&eng->lock);
+        if (stale_job) {
+            meeting_job_free(job);
+            continue;
+        }
 
         /* Autonomous zero-button slide-change probe (4s cadence, 0% CPU when idle, zero flicker!) */
         if (run_slide_probe) {
@@ -757,7 +772,7 @@ static void *meeting_worker_main(void *arg) {
                     float dur_s = (float)dur_ms / 1000.0f;
 
                     g_mutex_lock(&eng->lock);
-                    if (eng->record.id) {
+                    if (eng->record.id && job->session_gen == eng->session_gen) {
                         char speaker[64] = "Other";
                         size_t seg_idx = eng->record.segments.len;
                         if (job->track == ROSIE_TRACK_YOU) {
@@ -838,16 +853,19 @@ static void *meeting_worker_main(void *arg) {
             free(sys_p);
             if (txt && *txt) {
                 g_mutex_lock(&eng->lock);
-                rosie_strlcpy(eng->subtitle_text, txt, sizeof(eng->subtitle_text));
-                rosie_strlcpy(eng->subtitle_speaker, tgt ? tgt : "CC", sizeof(eng->subtitle_speaker));
-                eng->subtitle_updated_us = g_get_monotonic_time();
+                if (job->session_gen == eng->session_gen) {
+                    rosie_strlcpy(eng->subtitle_text, txt, sizeof(eng->subtitle_text));
+                    rosie_strlcpy(eng->subtitle_speaker, tgt ? tgt : "CC", sizeof(eng->subtitle_speaker));
+                    eng->subtitle_updated_us = g_get_monotonic_time();
+                }
                 g_mutex_unlock(&eng->lock);
             }
             free(txt);
         } else if (job->kind == MJOB_BOOKMARK) {
             char *img_rel = NULL;
             g_mutex_lock(&eng->lock);
-            char *mid = eng->record.id ? rosie_strdup(eng->record.id) : NULL;
+            bool gen_ok = (job->session_gen == eng->session_gen);
+            char *mid = (gen_ok && eng->record.id) ? rosie_strdup(eng->record.id) : NULL;
             g_mutex_unlock(&eng->lock);
 
             if (mid && job->screen_img.rgb) {
@@ -859,56 +877,72 @@ static void *meeting_worker_main(void *arg) {
                 }
                 free(abs_png);
             }
+
+            char *cap = NULL;
+            if (mid) {
+                char *sys_p = rosie_meeting_build_bookmark_system(&snap.cfg);
+                cap = infer_audio_vision_bookmark(&snap.cfg, sys_p, job->pcm, job->pcm_len,
+                                                  &job->screen_img, &eng->cancel_llm);
+                free(sys_p);
+                if (!cap || !*cap) {
+                    free(cap);
+                    cap = rosie_strdup(img_rel ? "Visual slide snapshot captured." : "Audio moment bookmarked.");
+                }
+            }
             free(mid);
 
-            char *sys_p = rosie_meeting_build_bookmark_system(&snap.cfg);
-            char *cap = infer_audio_vision_bookmark(&snap.cfg, sys_p, job->pcm, job->pcm_len,
-                                                    &job->screen_img, &eng->cancel_llm);
-            free(sys_p);
-            if (!cap || !*cap) {
-                free(cap);
-                cap = rosie_strdup(img_rel ? "Visual slide snapshot captured." : "Audio moment bookmarked.");
-            }
-
+            bool saved_bm = false;
             g_mutex_lock(&eng->lock);
-            if (eng->record.id) {
+            if (eng->record.id && job->session_gen == eng->session_gen && cap) {
                 rosie_meeting_append_bookmark(snap.vault_dir, &eng->record, job->offset_ms, img_rel, cap);
                 set_flash_locked(eng, "★ Highlight saved", 2400);
                 write_status_json_locked(eng);
+                saved_bm = true;
             }
-            eng->bookmarking = false;
+            if (job->session_gen == eng->session_gen) {
+                eng->bookmarking = false;
+            }
             g_mutex_unlock(&eng->lock);
-            fprintf(stderr, "rosie-meeting: bookmark saved at %lldms (img=%s)\n",
-                    (long long)job->offset_ms, img_rel ? img_rel : "none");
-            play_sfx(&snap.cfg, ROSIE_SFX_SENT);
+            if (saved_bm) {
+                fprintf(stderr, "rosie-meeting: bookmark saved at %lldms (img=%s)\n",
+                        (long long)job->offset_ms, img_rel ? img_rel : "none");
+                play_sfx(&snap.cfg, ROSIE_SFX_SENT);
+            }
             free(img_rel);
             free(cap);
         } else if (job->kind == MJOB_ASK) {
             g_mutex_lock(&eng->lock);
+            bool ask_ok = (job->session_gen == eng->session_gen && eng->record.id != NULL);
             int64_t live_ms = job->live_now_ms > 0 ? job->live_now_ms : elapsed_ms_locked(eng);
-            char *qa_sys  = rosie_meeting_build_qa_system();
-            char *qa_user = rosie_meeting_build_qa_user_at(&eng->record, job->text, job->recent_ms, live_ms);
+            char *qa_sys  = ask_ok ? rosie_meeting_build_qa_system() : NULL;
+            char *qa_user = ask_ok ? rosie_meeting_build_qa_user_at(&eng->record, job->text, job->recent_ms, live_ms) : NULL;
             g_mutex_unlock(&eng->lock);
 
-            char *ans = infer_text_smart(eng, &snap.cfg, qa_sys, qa_user, 384);
+            char *ans = (qa_sys && qa_user) ? infer_text_smart(eng, &snap.cfg, qa_sys, qa_user, 384) : NULL;
             free(qa_sys);
             free(qa_user);
 
             const char *q_txt = (job->text && *job->text) ? job->text : "What did I miss?";
             const char *a_txt = (ans && *ans) ? ans : "Not enough transcript yet to answer.";
 
+            bool applied_ask = false;
             g_mutex_lock(&eng->lock);
-            rosie_strlcpy(eng->last_question, q_txt, sizeof(eng->last_question));
-            rosie_strlcpy(eng->last_answer, a_txt, sizeof(eng->last_answer));
-            eng->answer_updated_us = g_get_monotonic_time();
-            eng->asking = false;
-            if (eng->record.id && ans && *ans) {
-                rosie_meeting_append_qa(snap.vault_dir, &eng->record, live_ms, q_txt, a_txt);
+            if (job->session_gen == eng->session_gen) {
+                rosie_strlcpy(eng->last_question, q_txt, sizeof(eng->last_question));
+                rosie_strlcpy(eng->last_answer, a_txt, sizeof(eng->last_answer));
+                eng->answer_updated_us = g_get_monotonic_time();
+                eng->asking = false;
+                if (eng->record.id && ans && *ans) {
+                    rosie_meeting_append_qa(snap.vault_dir, &eng->record, live_ms, q_txt, a_txt);
+                }
+                write_status_json_locked(eng);
+                applied_ask = true;
             }
-            write_status_json_locked(eng);
             g_mutex_unlock(&eng->lock);
-            fprintf(stderr, "rosie-meeting: ask(\"%.60s\") -> \"%.120s\"\n", q_txt, a_txt);
-            play_sfx(&snap.cfg, ROSIE_SFX_SENT);
+            if (applied_ask) {
+                fprintf(stderr, "rosie-meeting: ask(\"%.60s\") -> \"%.120s\"\n", q_txt, a_txt);
+                play_sfx(&snap.cfg, ROSIE_SFX_SENT);
+            }
             free(ans);
         } else if (job->kind == MJOB_LEARN_OWNER && job->pcm && job->pcm_len >= 32000u) {
             /* Silent background owner ("You") voiceprint learning from regular dictation (0 MB VRAM, 0 ms UX latency!) */
@@ -949,24 +983,29 @@ static void *meeting_worker_main(void *arg) {
 
             /* Final retroactive global AHC pass + continuous voiceprint adaptation before summary! */
             char *title = NULL, *summary = NULL, *actions = NULL;
+            size_t seg_n = 0u, note_n = 0u;
+            char *sum_sys = NULL, *sum_user = NULL;
             g_mutex_lock(&eng->lock);
-            if (snap.diarize_on) {
-                (void)apply_recluster_locked(eng, snap.vault_dir);
-                size_t adapted = rosie_spk_session_adapt_vault(&eng->spk_session,
-                                                               &eng->spk_vault,
-                                                               eng->spk_vault_path);
-                if (adapted > 0u) {
-                    fprintf(stderr,
-                            "rosie-speaker: auto-adapted %zu voiceprint prototype(s) from meeting\n",
-                            adapted);
+            bool fin_ok = (job->session_gen == eng->session_gen && eng->record.id != NULL);
+            if (fin_ok) {
+                if (snap.diarize_on) {
+                    (void)apply_recluster_locked(eng, snap.vault_dir);
+                    size_t adapted = rosie_spk_session_adapt_vault(&eng->spk_session,
+                                                                   &eng->spk_vault,
+                                                                   eng->spk_vault_path);
+                    if (adapted > 0u) {
+                        fprintf(stderr,
+                                "rosie-speaker: auto-adapted %zu voiceprint prototype(s) from meeting\n",
+                                adapted);
+                    }
                 }
+                seg_n  = eng->record.segments.len;
+                note_n = eng->record.notes.len;
+                sum_sys  = (!skip_llm && (seg_n > 0u || note_n > 0u))
+                         ? rosie_meeting_build_summary_system(&snap.cfg, tpl) : NULL;
+                sum_user = (!skip_llm && (seg_n > 0u || note_n > 0u))
+                         ? rosie_meeting_build_summary_user(&eng->record) : NULL;
             }
-            size_t seg_n  = eng->record.segments.len;
-            size_t note_n = eng->record.notes.len;
-            char *sum_sys  = (!skip_llm && (seg_n > 0u || note_n > 0u))
-                           ? rosie_meeting_build_summary_system(&snap.cfg, tpl) : NULL;
-            char *sum_user = (!skip_llm && (seg_n > 0u || note_n > 0u))
-                           ? rosie_meeting_build_summary_user(&eng->record) : NULL;
             g_mutex_unlock(&eng->lock);
 
             if (sum_sys && sum_user) {
@@ -981,38 +1020,44 @@ static void *meeting_worker_main(void *arg) {
 
             FinishDispatch *disp = NULL;
             char fin_id[64] = "";
+            bool finished_current = false;
             g_mutex_lock(&eng->lock);
-            if (eng->record.id) {
-                rosie_strlcpy(fin_id, eng->record.id, sizeof(fin_id));
-                if (title || summary || actions) {
-                    rosie_meeting_set_summary(snap.vault_dir, &eng->record, tpl, title, summary, actions);
-                } else {
-                    rosie_meeting_export_markdown(snap.vault_dir, &eng->record);
-                }
-                if (job->done_cb) {
-                    disp = (FinishDispatch *)calloc(1u, sizeof(FinishDispatch));
-                    if (disp) {
-                        disp->cb       = job->done_cb;
-                        disp->userdata = job->done_userdata;
-                        disp->id       = rosie_strdup(eng->record.id);
-                        disp->title    = rosie_strdup(eng->record.title ? eng->record.title : eng->record.id);
-                        disp->md_path  = rosie_meeting_md_path(snap.vault_dir, eng->record.id);
+            if (job->session_gen == eng->session_gen) {
+                finished_current = true;
+                if (eng->record.id) {
+                    rosie_strlcpy(fin_id, eng->record.id, sizeof(fin_id));
+                    if (title || summary || actions) {
+                        rosie_meeting_set_summary(snap.vault_dir, &eng->record, tpl, title, summary, actions);
+                    } else {
+                        rosie_meeting_export_markdown(snap.vault_dir, &eng->record);
+                    }
+                    if (job->done_cb) {
+                        disp = (FinishDispatch *)calloc(1u, sizeof(FinishDispatch));
+                        if (disp) {
+                            disp->cb       = job->done_cb;
+                            disp->userdata = job->done_userdata;
+                            disp->id       = rosie_strdup(eng->record.id);
+                            disp->title    = rosie_strdup(eng->record.title ? eng->record.title : eng->record.id);
+                            disp->md_path  = rosie_meeting_md_path(snap.vault_dir, eng->record.id);
+                        }
                     }
                 }
+                eng->active = false;
+                eng->paused = false;
+                eng->summarizing = false;
+                rosie_meeting_record_clear(&eng->record);
+                rosie_meeting_record_init(&eng->record);
+                rosie_spk_session_clear(&eng->spk_session);
+                write_status_json_locked(eng);
             }
-            eng->active = false;
-            eng->paused = false;
-            eng->summarizing = false;
-            rosie_meeting_record_clear(&eng->record);
-            rosie_meeting_record_init(&eng->record);
-            rosie_spk_session_clear(&eng->spk_session);
-            write_status_json_locked(eng);
             g_mutex_unlock(&eng->lock);
 
-            fprintf(stderr, "rosie-meeting: finished %s (%zu segs, tpl=%s, title=\"%s\")\n",
-                    fin_id, seg_n, tpl, title ? title : "(untitled)");
-            play_sfx(&snap.cfg, ROSIE_SFX_SENT);
-            if (disp) g_idle_add_full(G_PRIORITY_DEFAULT, finish_dispatch_main, disp, NULL);
+            if (finished_current) {
+                fprintf(stderr, "rosie-meeting: finished %s (%zu segs, tpl=%s, title=\"%s\")\n",
+                        fin_id, seg_n, tpl, title ? title : "(untitled)");
+                play_sfx(&snap.cfg, ROSIE_SFX_SENT);
+                if (disp) g_idle_add_full(G_PRIORITY_DEFAULT, finish_dispatch_main, disp, NULL);
+            }
             free(title);
             free(summary);
             free(actions);
@@ -1221,6 +1266,8 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
     eng->start_mono_us = g_get_monotonic_time();
     eng->you_level = 0.0f;
     eng->other_level = 0.0f;
+    eng->session_gen++;
+    uint64_t my_gen = eng->session_gen;
     eng->active = true;
     atomic_store(&eng->cancel_llm, false);
 
@@ -1248,18 +1295,27 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
         fprintf(stderr, "rosie-meeting: failed to open PipeWire audio streams (mode=%s)\n",
                 rosie_meeting_capture_name(mode));
         g_mutex_lock(&eng->lock);
-        if (eng->archive) { rosie_opus_archive_close(eng->archive); eng->archive = NULL; }
-        if (eng->record.id) rosie_meeting_delete(eng->vault_dir, eng->record.id);
-        rosie_meeting_record_clear(&eng->record);
-        rosie_meeting_record_init(&eng->record);
-        eng->active = false;
-        set_flash_locked(eng, "Audio capture failed", 3000);
-        write_status_json_locked(eng);
+        if (eng->active && eng->session_gen == my_gen) {
+            if (eng->archive) { rosie_opus_archive_close(eng->archive); eng->archive = NULL; }
+            if (eng->record.id) rosie_meeting_delete(eng->vault_dir, eng->record.id);
+            rosie_meeting_record_clear(&eng->record);
+            rosie_meeting_record_init(&eng->record);
+            eng->active = false;
+            set_flash_locked(eng, "Audio capture failed", 3000);
+            write_status_json_locked(eng);
+        }
         g_mutex_unlock(&eng->lock);
         return false;
     }
 
     g_mutex_lock(&eng->lock);
+    if (!eng->active || eng->session_gen != my_gen) {
+        /* Session was cancelled or restarted mid-start: stop newly opened streams to avoid leak! */
+        g_mutex_unlock(&eng->lock);
+        if (ss && rosie_loopback_backend()->stop) rosie_loopback_backend()->stop(ss);
+        if (ms && vox_audio_backend()->stop)      vox_audio_backend()->stop(ms);
+        return false;
+    }
     eng->sys_stream = ss;
     eng->mic_stream = ms;
     write_status_json_locked(eng);
@@ -1436,6 +1492,7 @@ static void trigger_bookmark_internal(VoxMeetingEngine *eng, bool is_auto) {
         g_mutex_unlock(&eng->lock);
         return;
     }
+    uint64_t my_gen = eng->session_gen;
     eng->bookmarking = true;
     int64_t ms = elapsed_ms_locked(eng);
     if (!is_auto) rosie_slide_watcher_note_manual(&eng->slide_watcher, ms);
@@ -1451,33 +1508,75 @@ static void trigger_bookmark_internal(VoxMeetingEngine *eng, bool is_auto) {
 
     if (sfx_on) rosie_synth_play(ROSIE_SFX_WAKE, sfx_vol);
 
-    /* Veil Rosie's own overlays before taking slide screenshot so Rosie NEVER screenshots herself! */
-    bool veiled = (vfn && vfn(true, vud));
-    if (veiled) rosie_sleep_ms(30);
-
+    /* Auto-Hush Privacy Gate BEFORE screen capture (for BOTH manual and auto bookmarks!) */
     RosieScreenImage img = {0};
-    const RosieScreenBackend *scr = rosie_screen_backend();
-    if (scr && scr->capture_active_window) {
-        scr->capture_active_window(800, &img);
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    char hush_reason[64] = "";
+    bool hushed_before = rosie_privacy_is_sensitive_window(
+        wctx.app_class, wctx.title, hush_reason, sizeof(hush_reason)
+    );
+    vox_compositor_clear(&wctx);
+
+    if (hushed_before) {
+        fprintf(stderr, "rosie-privacy: auto-hush active (%s) — skipping meeting bookmark screen capture\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+    } else {
+        /* Veil Rosie's own overlays before taking slide screenshot so Rosie NEVER screenshots herself! */
+        bool veiled = (vfn && vfn(true, vud));
+        if (veiled) rosie_sleep_ms(30);
+
+        const RosieScreenBackend *scr = rosie_screen_backend();
+        if (scr && scr->capture_active_window) {
+            scr->capture_active_window(800, &img);
+        }
+        if (veiled) (void)vfn(false, vud);
+
+        /* Re-verify Auto-Hush immediately AFTER capture (closes focus-change TOCTOU race!) */
+        VoxWindowContext after_ctx = {0};
+        vox_compositor_query_active(&after_ctx);
+        char after_reason[64] = "";
+        bool hushed_after = rosie_privacy_is_sensitive_window(
+            after_ctx.app_class, after_ctx.title, after_reason, sizeof(after_reason)
+        );
+        vox_compositor_clear(&after_ctx);
+        if (hushed_after) {
+            fprintf(stderr, "rosie-privacy: auto-hush triggered after capture (%s) — discarding frame\n",
+                    after_reason[0] ? after_reason : "sensitive window");
+            rosie_screen_image_clear(&img);
+        }
     }
-    if (veiled) (void)vfn(false, vud);
+
+    if (is_auto && !img.rgb) {
+        free(pcm);
+        g_mutex_lock(&eng->lock);
+        if (eng->session_gen == my_gen) eng->bookmarking = false;
+        g_mutex_unlock(&eng->lock);
+        return;
+    }
 
     MeetingJob *j = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
     if (!j) {
         free(pcm);
         rosie_screen_image_clear(&img);
         g_mutex_lock(&eng->lock);
-        eng->bookmarking = false;
+        if (eng->session_gen == my_gen) eng->bookmarking = false;
         g_mutex_unlock(&eng->lock);
         return;
     }
-    j->kind       = MJOB_BOOKMARK;
-    j->pcm        = pcm;
-    j->pcm_len    = pcm_len;
-    j->offset_ms  = ms;
-    j->screen_img = img;
+    j->kind        = MJOB_BOOKMARK;
+    j->session_gen = my_gen;
+    j->pcm         = pcm;
+    j->pcm_len     = pcm_len;
+    j->offset_ms   = ms;
+    j->screen_img  = img;
 
     g_mutex_lock(&eng->lock);
+    if (!eng->active || eng->session_gen != my_gen) {
+        g_mutex_unlock(&eng->lock);
+        meeting_job_free(j);
+        return;
+    }
     enqueue_job_locked(eng, j, true); /* High priority! */
     g_mutex_unlock(&eng->lock);
 }
@@ -1552,6 +1651,7 @@ void vox_meeting_cancel(VoxMeetingEngine *eng) {
     rosie_meeting_record_clear(&eng->record);
     rosie_meeting_record_init(&eng->record);
     rosie_spk_session_clear(&eng->spk_session);
+    eng->session_gen++;
     eng->active = false;
     eng->paused = false;
     eng->summarizing = false;
@@ -1924,11 +2024,35 @@ int vox_meeting_transcribe_file(const VoxConfig *cfg, const char *file_path, con
  * Warm Daemon RPC (CLI `transcribe` & Vault `Ask`/`Resummarize` reuse warm GPU!)
  * ========================================================================= */
 
-static char *meeting_rpc_out_path(void) {
+static char *meeting_rpc_dir(void) {
     char *rt = rosie_user_runtime_dir();
-    if (!rt) return rosie_strdup("/tmp/rosie_meeting_rpc_out.txt");
-    char *p = rosie_fs_join3(rt, "rosie", "meeting_rpc_out.txt");
+    if (rt && *rt) {
+        char *dir = rosie_fs_join(rt, "rosie");
+        free(rt);
+        if (dir) {
+            (void)rosie_fs_mkdir_p(dir);
+            (void)chmod(dir, 0700);
+        }
+        return dir;
+    }
     free(rt);
+    char *fb = rosie_asprintf("/tmp/rosie-%lu", (unsigned long)getuid());
+    if (!fb) return NULL;
+    (void)mkdir(fb, 0700);
+    struct stat st;
+    if (lstat(fb, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+        free(fb);
+        return NULL;
+    }
+    (void)chmod(fb, 0700);
+    return fb;
+}
+
+static char *meeting_rpc_out_path(void) {
+    char *dir = meeting_rpc_dir();
+    if (!dir) return NULL;
+    char *p = rosie_fs_join(dir, "meeting_rpc_out.txt");
+    free(dir);
     return p;
 }
 
@@ -1940,10 +2064,10 @@ static bool meeting_daemon_is_alive(void) {
 }
 
 static char *meeting_rpc_lock_path(void) {
-    char *rt = rosie_user_runtime_dir();
-    if (!rt) return rosie_strdup("/tmp/rosie_meeting_rpc.lock");
-    char *p = rosie_fs_join3(rt, "rosie", "meeting_rpc.lock");
-    free(rt);
+    char *dir = meeting_rpc_dir();
+    if (!dir) return NULL;
+    char *p = rosie_fs_join(dir, "meeting_rpc.lock");
+    free(dir);
     return p;
 }
 
@@ -1956,10 +2080,12 @@ static char *send_meeting_rpc_and_wait(const char *payload, int max_secs) {
     /* Serialize concurrent CLI/Vault RPC clients cleanly via flock() so parallel callers
      * NEVER overwrite each other's `meeting.cmd` or `meeting_rpc_out.txt`! */
     char *ldir = rosie_fs_dirname(lckp);
-    if (ldir) { (void)rosie_fs_mkdir_p(ldir); free(ldir); }
-    int lfd = open(lckp, O_CREAT | O_RDWR, 0600);
+    if (ldir) { (void)rosie_fs_mkdir_p(ldir); (void)chmod(ldir, 0700); free(ldir); }
+    int lfd = open(lckp, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
     free(lckp);
-    if (lfd >= 0) (void)flock(lfd, LOCK_EX);
+    if (lfd >= 0) {
+        while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
+    }
 
     (void)rosie_fs_unlink(outp);
 
@@ -1979,7 +2105,7 @@ static char *send_meeting_rpc_and_wait(const char *payload, int max_secs) {
         }
     }
     if (lfd >= 0) {
-        (void)flock(lfd, LOCK_UN);
+        while (flock(lfd, LOCK_UN) < 0 && errno == EINTR) {}
         close(lfd);
     }
     free(outp);

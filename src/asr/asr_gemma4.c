@@ -8,6 +8,9 @@
  *  - Voice Edit runs raw spoken-command transcription -> `llm->transform()` on the same resident model.
  *  - Incremental >26s quiet-valley background chunking keeps stop-to-paste instant even on 2-min rants.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "asr.h"
 
 #include "audio/audio.h"
@@ -26,6 +29,7 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <math.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,6 +100,7 @@ typedef struct {
     /* Symmetrical Thin-Client mode (`[remote] enabled = true` -> 0 MB local VRAM!) */
     RosieRemoteClient *remote;
     bool               remote_recording;
+    bool               recording_hushed;
     char               rem_host_bound[128];
     int                rem_port_bound;
     char               rem_token_bound[128];
@@ -203,6 +208,10 @@ static void on_remote_state_cb(bool connected, const VwpHelloMsg *hello, double 
 static void on_remote_preview_cb(const VwpPreviewMsg *pm, void *userdata) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
     if (!d || !pm || pm->word_count == 0) return;
+    g_mutex_lock(&d->lock);
+    bool hushed = d->recording_hushed;
+    g_mutex_unlock(&d->lock);
+    if (hushed) return;
     RosieStr js;
     rosie_str_init(&js, 256);
     rosie_str_append_char(&js, '[');
@@ -222,9 +231,12 @@ static void on_remote_preview_cb(const VwpPreviewMsg *pm, void *userdata) {
 
 static void on_remote_delta_cb(const char *partial_text, void *userdata) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
-    if (d && partial_text && *partial_text) {
-        vox_write_atomic(d->paths.stream_text, partial_text);
-    }
+    if (!d || !partial_text || !*partial_text) return;
+    g_mutex_lock(&d->lock);
+    bool hushed = d->recording_hushed;
+    g_mutex_unlock(&d->lock);
+    if (hushed) return;
+    vox_write_atomic(d->paths.stream_text, partial_text);
 }
 
 static void on_remote_lang_cb(const char *lang, void *userdata) {
@@ -250,11 +262,22 @@ static void on_remote_final_cb(const VwpFinalMsg *fm, void *userdata) {
         } else if (fm->action == ROSIE_PIPE_SEND_ONLY) {
             vox_deliver_send_return();
         } else if (fm->action == ROSIE_PIPE_DELIVER) {
+            g_mutex_lock(&d->lock);
+            bool hushed = d->recording_hushed;
+            g_mutex_unlock(&d->lock);
+            if (!hushed) {
+                VoxWindowContext wctx = {0};
+                vox_compositor_query_active(&wctx);
+                hushed = rosie_privacy_is_sensitive_window(wctx.app_class, wctx.title, NULL, 0u);
+                vox_compositor_clear(&wctx);
+            }
             const char *paste = (fm->paste_text && *fm->paste_text) ? fm->paste_text : fm->final_text;
-            if (fm->final_text && *fm->final_text) {
+            if (!hushed && fm->final_text && *fm->final_text) {
                 vox_write_atomic(d->paths.last_text, fm->final_text);
                 vox_history_append(&d->paths, &d->cfg, fm->final_text,
                                    fm->history_tag[0] ? fm->history_tag : "remote");
+            } else if (hushed) {
+                fprintf(stderr, "rosie-privacy: auto-hush active — skipping remote last_text/history write\n");
             }
             if (paste && *paste) {
                 vox_compositor_set_submap("rosie_suppress");
@@ -369,9 +392,14 @@ static void on_gemma_pcm(const float *samples, size_t count, void *userdata) {
     float rms = (float)sqrt(sum_sq / (double)count);
     float db  = (rms > 1e-6f) ? (float)(20.0 * log10((double)rms)) : -90.0f;
 
-    if (d->remote_recording && d->remote) {
+    g_mutex_lock(&d->lock);
+    bool rem_rec    = d->remote_recording;
+    bool rec_hushed = d->recording_hushed;
+    g_mutex_unlock(&d->lock);
+
+    if (rem_rec && d->remote) {
         rosie_remote_feed_pcm(d->remote, samples, count);
-    } else if (d->preview && vox_preview_backend()->feed_pcm) {
+    } else if (!rec_hushed && d->preview && vox_preview_backend()->feed_pcm) {
         vox_preview_backend()->feed_pcm(d->preview, samples, count);
     }
 
@@ -651,9 +679,8 @@ static gpointer transcribe_worker_thread(gpointer arg) {
     bool is_translate  = !is_voice_edit && g_file_test(d->paths.translate_mode, G_FILE_TEST_EXISTS);
 
     VoxWindowContext wctx = {0};
-    if (cfg.app_aware) {
-        vox_compositor_query_active(&wctx);
-    } else {
+    vox_compositor_query_active(&wctx);
+    if (!cfg.app_aware) {
         wctx.profile = "prose";
     }
     const RosieAppRule *app_rule = rosie_config_match_app_rule(&cfg, wctx.app_class, wctx.title);
@@ -662,10 +689,13 @@ static gpointer transcribe_worker_thread(gpointer arg) {
 
     /* Grab already-polished background chunks first so we can pass tail continuity context! */
     g_mutex_lock(&d->lock);
+    bool rec_hushed = d->recording_hushed;
     char *prefix = d->committed_text ? g_string_free(d->committed_text, FALSE) : NULL;
     d->committed_text    = NULL;
     d->committed_samples = 0;
     g_mutex_unlock(&d->lock);
+
+    bool hushed = rec_hushed || rosie_privacy_is_sensitive_window(wctx.app_class, wctx.title, NULL, 0u);
 
     const char *prev_ctx = NULL;
     if (prefix && *prefix) {
@@ -682,7 +712,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         .prev_context     = prev_ctx,
         .tone_hint        = app_rule ? app_rule->tone : NULL,
         .translate_target = translate_tgt,
-        .screen_img       = (!is_voice_edit && !is_translate && job->screen_img.rgb) ? &job->screen_img : NULL,
+        .screen_img       = (!hushed && !is_voice_edit && !is_translate && job->screen_img.rgb) ? &job->screen_img : NULL,
         .is_voice_edit    = is_voice_edit,
         .max_tokens       = 512,
     };
@@ -693,8 +723,8 @@ static gpointer transcribe_worker_thread(gpointer arg) {
             tail_len,
             &topts,
             &d->cancel_requested,
-            is_voice_edit ? NULL : on_gemma_stream_token,
-            is_voice_edit ? NULL : &d->paths,
+            (is_voice_edit || hushed) ? NULL : on_gemma_stream_token,
+            (is_voice_edit || hushed) ? NULL : &d->paths,
             &enc_ms,
             &tot_ms
         )
@@ -711,7 +741,8 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         int64_t pt0 = rosie_time_monotonic_us();
         char *tp = rosie_pipeline_polish_chunk(
             &cfg, tail_text, wctx.profile, rosie_pipeline_gemma_llm_ops(),
-            on_gemma_stream_token, &d->paths, &tail_send
+            hushed ? NULL : on_gemma_stream_token,
+            hushed ? NULL : &d->paths, &tail_send
         );
         polish_ms = (double)(rosie_time_monotonic_us() - pt0) / 1000.0;
         free(tail_text);
@@ -750,7 +781,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
                     strlen(combined));
         }
         fflush(stderr);
-        if (!is_voice_edit) {
+        if (!is_voice_edit && !hushed) {
             size_t cl = strlen(combined);
             const char *tail_p = (cl > 180) ? (combined + cl - 180) : combined;
             g_mutex_lock(&d->lock);
@@ -859,6 +890,26 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
     bool want_remote = d->cfg.remote_enabled && d->remote != NULL;
     g_mutex_unlock(&d->lock);
 
+    /* Check Auto-Hush on recording start before spawning preview / remote / screen capture. */
+    VoxWindowContext hctx = {0};
+    vox_compositor_query_active(&hctx);
+    char hush_reason[64] = "";
+    bool is_hushed = rosie_privacy_is_sensitive_window(
+        hctx.app_class, hctx.title, hush_reason, sizeof(hush_reason)
+    );
+    vox_compositor_clear(&hctx);
+    if (is_hushed) {
+        fprintf(stderr, "rosie-privacy: auto-hush active on recording start (%s) — suppressing live preview/stream/history\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+        g_unlink(d->paths.live_preview);
+        g_unlink(d->paths.live_preview_json);
+        g_unlink(d->paths.stream_text);
+    }
+
+    g_mutex_lock(&d->lock);
+    d->recording_hushed = is_hushed;
+    g_mutex_unlock(&d->lock);
+
     if (want_remote) {
         g_autofree char *lang = vox_active_language(&d->paths, &d->cfg);
         g_autofree char *edit_sel = vox_read_trimmed(d->paths.edit_selection);
@@ -868,7 +919,7 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
 
         RosieRemoteSessionOpts ropts = {
             .cleanup_mode     = d->cfg.cleanup_mode,
-            .preview_enabled  = d->cfg.preview_enabled,
+            .preview_enabled  = !is_hushed && d->cfg.preview_enabled,
             .commands_enabled = d->cfg.commands_enabled,
             .trailing_space   = d->cfg.asr_trailing_space,
             .trailing_send    = d->cfg.commands_trailing_send,
@@ -893,12 +944,12 @@ static bool gemma_start_recording_local(GemmaAsrDaemon *d) {
         }
     }
 
-    if (!d->remote_recording && d->preview && d->cfg.preview_enabled && vox_preview_backend()->start_external) {
+    if (!d->remote_recording && !is_hushed && d->preview && d->cfg.preview_enabled && vox_preview_backend()->start_external) {
         vox_preview_backend()->start_external(d->preview, &d->cfg, &d->paths);
     }
 
     /* Opt-in 0-VRAM active-window vision spelling: capture asynchronously right on recording start! */
-    if (!d->remote_recording && d->cfg.llm_screen_context &&
+    if (!d->remote_recording && !is_hushed && d->cfg.llm_screen_context &&
         !g_file_test(d->paths.edit_selection, G_FILE_TEST_EXISTS)) {
         g_mutex_lock(&d->lock);
         GThread *old_sw = d->screen_worker;
@@ -1037,16 +1088,23 @@ static gboolean on_ctl_socket_accept(GIOChannel *src, GIOCondition cond, gpointe
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)userdata;
 
     for (;;) {
-        int cfd = accept(d->srv_fd, NULL, NULL);
-        if (cfd < 0) break;
-        char buf[64] = {0};
-        ssize_t n = read(cfd, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            g_strstrip(buf);
-            if (g_strcmp0(buf, "start") == 0)       gemma_start_recording_local(d);
-            else if (g_strcmp0(buf, "stop") == 0)   gemma_stop_recording_local(d);
-            else if (g_strcmp0(buf, "toggle") == 0) gemma_toggle_recording_local(d);
-            else if (g_strcmp0(buf, "cancel") == 0) gemma_cancel_recording_local(d);
+        int cfd = accept4(d->srv_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        struct pollfd pfd = { .fd = cfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 150);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            char buf[64] = {0};
+            ssize_t n = read(cfd, buf, sizeof(buf) - 1);
+            if (n > 0) {
+                g_strstrip(buf);
+                if (g_strcmp0(buf, "start") == 0)       gemma_start_recording_local(d);
+                else if (g_strcmp0(buf, "stop") == 0)   gemma_stop_recording_local(d);
+                else if (g_strcmp0(buf, "toggle") == 0) gemma_toggle_recording_local(d);
+                else if (g_strcmp0(buf, "cancel") == 0) gemma_cancel_recording_local(d);
+            }
         }
         ssize_t ignored = write(cfd, "ok\n", 3);
         (void)ignored;

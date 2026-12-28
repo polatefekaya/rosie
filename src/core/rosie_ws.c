@@ -159,11 +159,25 @@ static bool ensure_cap(uint8_t **buf, size_t *cap, size_t need) {
 bool rosie_ws_reader_push(RosieWsReader *r, const uint8_t *data, size_t len) {
     if (!r || (!data && len > 0)) return false;
     if (len == 0) return true;
-    if (r->rx_len > VWP_MAX_FRAME_BYTES || len > VWP_MAX_FRAME_BYTES - r->rx_len) return false;
+    const size_t max_rx = VWP_MAX_FRAME_BYTES + 14u;
+    if (r->rx_len > max_rx || len > max_rx - r->rx_len) return false;
     if (!ensure_cap(&r->rx_buf, &r->rx_cap, r->rx_len + len)) return false;
     memcpy(r->rx_buf + r->rx_len, data, len);
     r->rx_len += len;
     return true;
+}
+
+/* Store per-message fragment count in the 2 unused tail bytes of ctrl_buf (RFC 6455 control
+ * payloads are <= 125 bytes), preventing zero-length CONT DoS without changing struct ABI. */
+#define ROSIE_WS_MAX_FRAGMENTS 1024u
+
+static uint16_t ws_frag_count_get(const RosieWsReader *r) {
+    return (uint16_t)((uint16_t)r->ctrl_buf[126] | ((uint16_t)r->ctrl_buf[127] << 8));
+}
+
+static void ws_frag_count_set(RosieWsReader *r, uint16_t v) {
+    r->ctrl_buf[126] = (uint8_t)(v & 0xFFu);
+    r->ctrl_buf[127] = (uint8_t)((v >> 8) & 0xFFu);
 }
 
 static void consume_rx(RosieWsReader *r, size_t n) {
@@ -234,12 +248,17 @@ RosieWsEvent rosie_ws_reader_next(RosieWsReader *r) {
             if (r->in_frag) return ROSIE_WS_MSG_ERR;
             r->msg_len = 0;
             r->frag_is_text = false;
+            ws_frag_count_set(r, 1u);
         } else if (opcode == ROSIE_WS_OP_TEXT && r->allow_text) {
             if (r->in_frag) return ROSIE_WS_MSG_ERR;
             r->msg_len = 0;
             r->frag_is_text = true;
+            ws_frag_count_set(r, 1u);
         } else if (opcode == ROSIE_WS_OP_CONT) {
             if (!r->in_frag) return ROSIE_WS_MSG_ERR;
+            uint16_t fc = ws_frag_count_get(r);
+            if (fc >= ROSIE_WS_MAX_FRAGMENTS) return ROSIE_WS_MSG_ERR;
+            ws_frag_count_set(r, (uint16_t)(fc + 1u));
         } else {
             return ROSIE_WS_MSG_ERR; /* Disallowed opcode */
         }
@@ -261,6 +280,7 @@ RosieWsEvent rosie_ws_reader_next(RosieWsReader *r) {
 
         if (fin) {
             r->in_frag = false;
+            ws_frag_count_set(r, 0u);
             return r->frag_is_text ? ROSIE_WS_MSG_TEXT : ROSIE_WS_MSG_BINARY;
         }
         r->in_frag = true;
@@ -326,8 +346,8 @@ size_t rosie_ws_encode_frame(
     }
 
     if (mask) {
-        uint8_t mk[4] = {0x37, 0xFA, 0x21, 0x3D};
-        (void)rosie_tls_random_bytes(mk, sizeof(mk));
+        uint8_t mk[4] = {0, 0, 0, 0};
+        if (!rosie_tls_random_bytes(mk, sizeof(mk))) return 0;
         memcpy(dst + pos, mk, 4);
         pos += 4;
         for (size_t i = 0; i < payload_len; i++) {
@@ -412,6 +432,16 @@ int rosie_ws_server_handshake_step(
             *end = '\0';
 
             if (!rosie_str_starts_with(hs->buf, "GET ")) return -1;
+            char upgrade[64] = "";
+            char version[32] = "";
+            if (!extract_http_header(hs->buf, "Upgrade", upgrade, sizeof(upgrade)) ||
+                !rosie_str_ieq(upgrade, "websocket")) {
+                return -1;
+            }
+            if (!extract_http_header(hs->buf, "Sec-WebSocket-Version", version, sizeof(version)) ||
+                !rosie_str_eq(version, "13")) {
+                return -1;
+            }
             char key[128] = "";
             if (!extract_http_header(hs->buf, "Sec-WebSocket-Key", key, sizeof(key))) {
                 return -1;
@@ -448,6 +478,14 @@ int rosie_ws_server_handshake_step(
     return -1; /* HTTP header > 2 KiB */
 }
 
+static bool ws_http_token_safe(const char *s) {
+    if (!s || !*s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20u || *p == 0x7Fu || *p == ' ') return false;
+    }
+    return true;
+}
+
 bool rosie_ws_client_handshake(
     RosieTlsConn  *conn,
     const char    *host,
@@ -459,6 +497,7 @@ bool rosie_ws_client_handshake(
     if (!conn || !host || !reader) return false;
     if (timeout_ms <= 0) timeout_ms = 5000;
     const char *req_path = (path && *path) ? path : "/v1";
+    if (!ws_http_token_safe(host) || !ws_http_token_safe(req_path)) return false;
 
     uint8_t nonce[16];
     if (!rosie_tls_random_bytes(nonce, sizeof(nonce))) return false;
@@ -509,7 +548,7 @@ bool rosie_ws_client_handshake(
 
     size_t header_bytes = (size_t)(end - resp) + 4u;
     *end = '\0';
-    if (!strstr(resp, " 101 ")) return false;
+    if (!rosie_str_starts_with(resp, "HTTP/1.1 101 ")) return false;
 
     char got_accept[64] = "";
     if (!extract_http_header(resp, "Sec-WebSocket-Accept", got_accept, sizeof(got_accept))) {

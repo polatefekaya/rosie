@@ -45,12 +45,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
+#include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
 #include <gtk4-layer-shell.h>
 #include <json-glib/json-glib.h>
 #include <math.h>
 #include <pango/pangocairo.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -1685,7 +1687,8 @@ static void on_runtime_dir_changed(
                 rosie_linux_agent_chat_end(h->agent);
                 if (h->chat_hud) rosie_chat_hud_force_hide(h->chat_hud);
                 if (h->tts) rosie_tts_stop(h->tts);
-                if (h->asr_state == VOX_ASR_RECORDING || h->mode == VOX_MODE_RECORDING) {
+                if (h->asr_state == VOX_ASR_RECORDING || h->asr_state == VOX_ASR_TRANSCRIBING ||
+                    h->mode == VOX_MODE_RECORDING || h->mode == VOX_MODE_TRANSCRIBING) {
                     h->auto_stop_active = false;
                     h->auto_stop_fired  = true;
                     g_unlink(h->paths.wake_session);
@@ -1706,7 +1709,8 @@ static void on_runtime_dir_changed(
                 rosie_linux_agent_chat_end(h->agent);
                 if (h->chat_hud) rosie_chat_hud_force_hide(h->chat_hud);
                 if (h->tts) rosie_tts_stop(h->tts);
-                if (h->asr_state == VOX_ASR_RECORDING || h->mode == VOX_MODE_RECORDING) {
+                if (h->asr_state == VOX_ASR_RECORDING || h->asr_state == VOX_ASR_TRANSCRIBING ||
+                    h->mode == VOX_MODE_RECORDING || h->mode == VOX_MODE_TRANSCRIBING) {
                     h->auto_stop_active = false;
                     h->auto_stop_fired  = true;
                     g_unlink(h->paths.wake_session);
@@ -2644,13 +2648,31 @@ static bool hud_apply_capture_veil_main(HudApp *h, bool veiled) {
 static gboolean on_capture_veil_main(gpointer data) {
     CaptureVeilReq *req = (CaptureVeilReq *)data;
     if (!req) return G_SOURCE_REMOVE;
-    bool any = hud_apply_capture_veil_main(req->h, req->veiled);
+    pthread_mutex_lock(&req->mu);
+    if (req->abandoned) {
+        req->done = true;
+        pthread_mutex_unlock(&req->mu);
+        pthread_cond_destroy(&req->cv);
+        pthread_mutex_destroy(&req->mu);
+        free(req);
+        return G_SOURCE_REMOVE;
+    }
+    HudApp *h = req->h;
+    bool veiled = req->veiled;
+    pthread_mutex_unlock(&req->mu);
+
+    bool any = hud_apply_capture_veil_main(h, veiled);
+
     pthread_mutex_lock(&req->mu);
     req->any_visible = any;
     req->done = true;
     bool should_free = req->abandoned;
     pthread_cond_signal(&req->cv);
     pthread_mutex_unlock(&req->mu);
+    /* If the caller timed out while we were veiling, restore HUD immediately so it never stays invisible! */
+    if (should_free && veiled) {
+        (void)hud_apply_capture_veil_main(h, false);
+    }
     if (should_free) {
         pthread_cond_destroy(&req->cv);
         pthread_mutex_destroy(&req->mu);
@@ -2670,12 +2692,16 @@ static bool hud_on_capture_veil(bool veiled, void *userdata) {
     req->h = h;
     req->veiled = veiled;
     pthread_mutex_init(&req->mu, NULL);
-    pthread_cond_init(&req->cv, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&req->cv, &attr);
+    pthread_condattr_destroy(&attr);
 
     g_idle_add_full(G_PRIORITY_HIGH, on_capture_veil_main, req, NULL);
 
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     ts.tv_nsec += 120000000L; /* 120 ms safety cap so shutdown can never block */
     if (ts.tv_nsec >= 1000000000L) {
         ts.tv_sec += 1;
@@ -2921,6 +2947,12 @@ static gboolean on_call_nudge_timer(gpointer userdata) {
     return G_SOURCE_CONTINUE;
 }
 
+static gboolean on_hud_unix_signal(gpointer userdata) {
+    GApplication *app = G_APPLICATION(userdata);
+    if (app) g_application_quit(app);
+    return G_SOURCE_CONTINUE;
+}
+
 int vox_hud_run(const VoxHudOptions *opts) {
     HudApp h = {0};
     h.config_path       = opts->config_path ? g_strdup(opts->config_path) : vox_config_default_path();
@@ -2961,8 +2993,15 @@ int vox_hud_run(const VoxHudOptions *opts) {
     GtkApplication *app = gtk_application_new(app_id, flags);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &h);
 
+    /* Register graceful SIGTERM / SIGINT handlers so systemd stop / Ctrl-C cleanly tears down. */
+    guint sigterm_id = g_unix_signal_add(SIGTERM, on_hud_unix_signal, app);
+    guint sigint_id  = g_unix_signal_add(SIGINT,  on_hud_unix_signal, app);
+
     /* Pass 0 args so GTK does not reject rosie CLI flags like --position. */
     int rc = g_application_run(G_APPLICATION(app), 0, NULL);
+
+    if (sigterm_id) g_source_remove(sigterm_id);
+    if (sigint_id)  g_source_remove(sigint_id);
 
     hud_stop_ticking(&h);
     hud_close_audio_socket(&h);
@@ -2971,6 +3010,48 @@ int vox_hud_run(const VoxHudOptions *opts) {
     if (h.call_nudge_timer_id) {
         g_source_remove(h.call_nudge_timer_id);
         h.call_nudge_timer_id = 0;
+    }
+    if (h.srv_status_timer_id) {
+        g_source_remove(h.srv_status_timer_id);
+        h.srv_status_timer_id = 0;
+    }
+    if (h.audio_reconnect_id) {
+        g_source_remove(h.audio_reconnect_id);
+        h.audio_reconnect_id = 0;
+    }
+    if (h.preview_timer_id) {
+        g_source_remove(h.preview_timer_id);
+        h.preview_timer_id = 0;
+    }
+    g_clear_object(&h.dir_monitor);
+    g_clear_object(&h.cfg_monitor);
+
+    /* Stop producers FIRST so no background callback can dereference freed consumers:
+     * wake -> asr_daemon -> preview -> net_server -> meeting -> agent -> tts -> remote_cli. */
+    if (h.wake) {
+        vox_wake_backend()->destroy(h.wake);
+        h.wake = NULL;
+        h.wake_running = false;
+    }
+    if (h.asr_daemon && vox_asr_backend()->daemon_stop) {
+        vox_asr_backend()->daemon_stop(h.asr_daemon);
+        h.asr_daemon = NULL;
+    }
+    if (h.preview) {
+        vox_preview_backend()->destroy(h.preview);
+        h.preview = NULL;
+    }
+    if (h.net_server) {
+        rosie_server_stop(h.net_server);
+        h.net_server = NULL;
+    }
+    if (h.meeting_hud) {
+        vox_meeting_hud_free(h.meeting_hud);
+        h.meeting_hud = NULL;
+    }
+    if (h.meeting) {
+        vox_meeting_engine_free(h.meeting);
+        h.meeting = NULL;
     }
     if (h.cu_radar) {
         rosie_cu_radar_destroy(h.cu_radar);
@@ -2998,45 +3079,12 @@ int vox_hud_run(const VoxHudOptions *opts) {
         rosie_remote_destroy(h.remote_cli);
         h.remote_cli = NULL;
     }
-    if (h.meeting_hud) {
-        vox_meeting_hud_free(h.meeting_hud);
-        h.meeting_hud = NULL;
-    }
-    if (h.meeting) {
-        vox_meeting_engine_free(h.meeting);
-        h.meeting = NULL;
-    }
-    if (h.srv_status_timer_id) {
-        g_source_remove(h.srv_status_timer_id);
-        h.srv_status_timer_id = 0;
-    }
-    if (h.net_server) {
-        rosie_server_stop(h.net_server);
-        h.net_server = NULL;
-    }
-    if (h.asr_daemon && vox_asr_backend()->daemon_stop) {
-        vox_asr_backend()->daemon_stop(h.asr_daemon);
-        h.asr_daemon = NULL;
-    }
-    if (h.preview) {
-        vox_preview_backend()->destroy(h.preview);
-        h.preview = NULL;
-    }
-    if (h.wake) {
-        vox_wake_backend()->destroy(h.wake);
-        h.wake = NULL;
-        h.wake_running = false;
-    }
     if (vox_llm_backend()->unload) {
         vox_llm_backend()->unload();
     }
     vox_caption_free(h.caption);
     h.caption = NULL;
     g_clear_pointer(&h.glow_rgba, g_free);
-    if (h.audio_reconnect_id) g_source_remove(h.audio_reconnect_id);
-    if (h.preview_timer_id)   g_source_remove(h.preview_timer_id);
-    g_clear_object(&h.dir_monitor);
-    g_clear_object(&h.cfg_monitor);
     g_clear_object(&h.css_provider);
     g_object_unref(app);
 

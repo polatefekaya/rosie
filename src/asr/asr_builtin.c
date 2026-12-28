@@ -8,10 +8,14 @@
  *  - Listens on a non-blocking Unix domain socket ($XDG_RUNTIME_DIR/voxtype/rosie-ctl.sock)
  *    inside GLib's main loop (0.00% idle CPU) so CLI keybinds dispatch in < 0.2 ms.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "asr.h"
 
 #include "audio/audio.h"
 #include "compositor/compositor.h"
+#include "core/rosie_privacy.h"
 #include "deliver.h"
 #include "llm/llm.h"
 #include "whisper_ctx.h"
@@ -21,6 +25,7 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <math.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +75,7 @@ typedef struct {
     int64_t            last_activity_us;
     bool               asr_unloaded_idle;
     bool               llm_unloaded_idle;
+    bool               recording_hushed;
 
     atomic_bool        cancel_requested;
     atomic_bool        level_pending;
@@ -175,8 +181,12 @@ static void on_builtin_pcm(const float *samples, size_t count, void *userdata) {
     float rms = (float)sqrt(sum_sq / (double)count);
     float db  = (rms > 1e-6f) ? (float)(20.0 * log10((double)rms)) : -90.0f;
 
-    /* Forward PCM directly to live kinetic caption preview (zero duplicate mic capture!). */
-    if (d->preview && vox_preview_backend()->feed_pcm) {
+    /* Forward PCM directly to live kinetic caption preview (zero duplicate mic capture!),
+     * suppressed strictly when Auto-Hush is active on a sensitive window. */
+    g_mutex_lock(&d->lock);
+    bool rec_hushed = d->recording_hushed;
+    g_mutex_unlock(&d->lock);
+    if (!rec_hushed && d->preview && vox_preview_backend()->feed_pcm) {
         vox_preview_backend()->feed_pcm(d->preview, samples, count);
     }
 
@@ -611,8 +621,27 @@ static bool builtin_start_recording_local(BuiltinDaemon *d) {
     atomic_store(&d->cancel_requested, false);
     g_mutex_unlock(&d->lock);
 
+    /* Check Auto-Hush on recording start before enabling live preview. */
+    VoxWindowContext hctx = {0};
+    vox_compositor_query_active(&hctx);
+    char hush_reason[64] = "";
+    bool is_hushed = rosie_privacy_is_sensitive_window(
+        hctx.app_class, hctx.title, hush_reason, sizeof(hush_reason)
+    );
+    vox_compositor_clear(&hctx);
+    if (is_hushed) {
+        fprintf(stderr, "rosie-privacy: auto-hush active on recording start (%s) — suppressing live preview/stream\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+        g_unlink(d->paths.live_preview);
+        g_unlink(d->paths.live_preview_json);
+        g_unlink(d->paths.stream_text);
+    }
+    g_mutex_lock(&d->lock);
+    d->recording_hushed = is_hushed;
+    g_mutex_unlock(&d->lock);
+
     /* Start live kinetic preview sharing our single mic capture stream (zero extra mic tap!). */
-    if (d->preview && d->cfg.preview_enabled && vox_preview_backend()->start_external) {
+    if (!is_hushed && d->preview && d->cfg.preview_enabled && vox_preview_backend()->start_external) {
         vox_preview_backend()->start_external(d->preview, &d->cfg, &d->paths);
     }
 
@@ -717,23 +746,28 @@ static gboolean on_ctl_socket_accept(GIOChannel *src, GIOCondition cond, gpointe
     BuiltinDaemon *d = (BuiltinDaemon *)userdata;
 
     for (;;) {
-        int cfd = accept(d->srv_fd, NULL, NULL);
+        int cfd = accept4(d->srv_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) {
+            if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             break;
         }
-        char buf[64] = {0};
-        ssize_t n = read(cfd, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            g_strstrip(buf);
-            if (g_strcmp0(buf, "start") == 0) {
-                builtin_start_recording_local(d);
-            } else if (g_strcmp0(buf, "stop") == 0) {
-                builtin_stop_recording_local(d);
-            } else if (g_strcmp0(buf, "toggle") == 0) {
-                builtin_toggle_recording_local(d);
-            } else if (g_strcmp0(buf, "cancel") == 0) {
-                builtin_cancel_recording_local(d);
+        struct pollfd pfd = { .fd = cfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 150);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            char buf[64] = {0};
+            ssize_t n = read(cfd, buf, sizeof(buf) - 1);
+            if (n > 0) {
+                g_strstrip(buf);
+                if (g_strcmp0(buf, "start") == 0) {
+                    builtin_start_recording_local(d);
+                } else if (g_strcmp0(buf, "stop") == 0) {
+                    builtin_stop_recording_local(d);
+                } else if (g_strcmp0(buf, "toggle") == 0) {
+                    builtin_toggle_recording_local(d);
+                } else if (g_strcmp0(buf, "cancel") == 0) {
+                    builtin_cancel_recording_local(d);
+                }
             }
         }
         ssize_t ignored = write(cfd, "ok\n", 3);

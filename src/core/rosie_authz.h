@@ -55,6 +55,8 @@ uint32_t    rosie_role_default_caps(RosieRole role);
 const char *rosie_role_name(RosieRole role);
 /* Parse case-insensitive role name; unknown inputs fail closed to ROSIE_ROLE_SANDBOX. */
 RosieRole   rosie_role_parse(const char *s);
+/* Canonicalize an identity ID for vault scoping (maps owner alias "You" -> "owner"). */
+const char *rosie_authz_canon_identity(const char *identity_id, RosieRole role);
 
 /* ---------- 2. Authorization Decisions, Operations & Context ---------- */
 
@@ -114,6 +116,9 @@ RosieAuthzDecision rosie_authz_check_path(const RosieAuthzCtx *ctx,
 
 /* Return true if `path` has an executable/launcher extension (case-insensitive). */
 bool rosie_authz_is_executable_path(const char *path);
+
+/* Return true if `path` matches the hard global sensitive-path deny-list. */
+bool rosie_authz_is_sensitive_path(const char *path);
 
 /* ---------- 4. SHA-256 Hash-Chained Tamper-Evident Audit Log ---------- */
 

@@ -18,6 +18,7 @@
 #include "core/rosie_authz.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,8 @@
 #ifdef _WIN32
   #include <windows.h>
 #else
+  #include <fcntl.h>
+  #include <sys/file.h>
   #include <sys/stat.h>
   #include <unistd.h>
 #endif
@@ -94,11 +97,23 @@ static bool is_valid_hex64(const char *s) {
 static bool identity_id_is_safe(const char *id) {
     if (!id || !*id) return false;
     if (strcmp(id, ".") == 0 || strcmp(id, "..") == 0) return false;
+    if (rosie_str_ieq(id, "everyone")) return false;
     for (const char *p = id; *p; p++) {
         if (*p == '/' || *p == '\\') return false;
         if (p[0] == '.' && p[1] == '.') return false;
     }
     return true;
+}
+
+const char *rosie_authz_canon_identity(const char *identity_id, RosieRole role) {
+    if (!identity_id || !*identity_id) {
+        return (role == ROSIE_ROLE_OWNER) ? "owner" : "";
+    }
+    if (role == ROSIE_ROLE_OWNER &&
+        (rosie_str_ieq(identity_id, "you") || rosie_str_ieq(identity_id, "owner"))) {
+        return "owner";
+    }
+    return identity_id;
 }
 
 /* Strip trailing separators while preserving root ("/" or "C:/"). */
@@ -197,18 +212,24 @@ void rosie_authz_apply_copresence_cap(RosieAuthzCtx *ctx, RosieRole co_speaker_r
     /* Intersect effective capabilities with the co-speaker's default capabilities. */
     ctx->caps_mask &= rosie_role_default_caps(co_speaker_role);
 
-    /* Always strip PRIVATE and OWNER-only capabilities whenever another speaker is co-present. */
+    /* Always strip PRIVATE, MEETINGS, and OWNER-only capabilities whenever another speaker is co-present. */
     const uint32_t strip_mask = ROSIE_CAP_MEMORY_PRIVATE |
                                 ROSIE_CAP_FILES_PRIVATE |
+                                ROSIE_CAP_MEETINGS |
                                 ROSIE_CAPS_OWNER_ONLY;
     ctx->caps_mask &= ~strip_mask;
 
-    /* CONTACT has zero caps and dominates; otherwise take min(session, co_speaker). */
+    /* CONTACT has zero caps and dominates; otherwise cap role at min(session, co_speaker, TRUSTED). */
     if (ctx->role == ROSIE_ROLE_CONTACT || co_speaker_role == ROSIE_ROLE_CONTACT) {
         ctx->role      = ROSIE_ROLE_CONTACT;
         ctx->caps_mask = 0u;
-    } else if (co_speaker_role < ctx->role) {
-        ctx->role = co_speaker_role;
+    } else {
+        if (co_speaker_role < ctx->role) {
+            ctx->role = co_speaker_role;
+        }
+        if (ctx->role > ROSIE_ROLE_TRUSTED) {
+            ctx->role = ROSIE_ROLE_TRUSTED;
+        }
     }
 }
 
@@ -539,29 +560,47 @@ static bool has_path_segment(const char *norm_lc, const char *seg) {
     return false;
 }
 
-static bool is_sensitive_path(const char *path) {
+bool rosie_authz_is_sensitive_path(const char *path) {
     if (!path || !*path) return false;
-    char norm[ROSIE_CANON_MAX];
-    normalize_slashes(path, norm, sizeof(norm), true);
+    size_t plen = strlen(path);
+    char stack_norm[ROSIE_CANON_MAX];
+    char *heap_norm = NULL;
+    char *norm = stack_norm;
+    size_t norm_cap = sizeof(stack_norm);
+    if (plen >= sizeof(stack_norm)) {
+        heap_norm = (char *)malloc(plen + 1u);
+        if (!heap_norm) return true; /* Fail closed on OOM */
+        norm = heap_norm;
+        norm_cap = plen + 1u;
+    }
+    normalize_slashes(path, norm, norm_cap, true);
+
+    bool sensitive = false;
 
     /* Directory / exact system path segments (never accessible even by owner). */
     static const char *const k_deny_segments[] = {
         ".ssh",
         ".gnupg",
         ".aws",
-        ".kube"
+        ".kube",
+        "keyrings"
     };
-    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_deny_segments); i++) {
-        if (has_path_segment(norm, k_deny_segments[i])) return true;
+    for (size_t i = 0u; !sensitive && i < ROSIE_ARRAY_LEN(k_deny_segments); i++) {
+        if (has_path_segment(norm, k_deny_segments[i])) sensitive = true;
     }
 
     /* Multi-segment / absolute system credential paths. */
-    if (strstr(norm, "/.docker/config.json") != NULL) return true;
-    if (strcmp(norm, "/etc/shadow") == 0 ||
-        rosie_str_starts_with(norm, "/etc/shadow-") ||
-        strcmp(norm, "/etc/sudoers") == 0 ||
-        rosie_str_starts_with(norm, "/etc/sudoers.")) {
-        return true;
+    if (!sensitive &&
+        (strstr(norm, "/.docker/config.json") != NULL ||
+         strcmp(norm, "/etc/shadow") == 0 ||
+         rosie_str_starts_with(norm, "/etc/shadow-") ||
+         strcmp(norm, "/etc/gshadow") == 0 ||
+         rosie_str_starts_with(norm, "/etc/gshadow-") ||
+         strcmp(norm, "/etc/sudoers") == 0 ||
+         rosie_str_starts_with(norm, "/etc/sudoers.") ||
+         strcmp(norm, "/proc/self/environ") == 0 ||
+         (rosie_str_starts_with(norm, "/proc/") && rosie_str_ends_with(norm, "/environ")))) {
+        sensitive = true;
     }
 
     /* Password manager / browser credential stores anywhere in path. */
@@ -570,32 +609,57 @@ static bool is_sensitive_path(const char *path) {
         "1password",
         "keepass"
     };
-    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_deny_substrings); i++) {
-        if (strstr(norm, k_deny_substrings[i]) != NULL) return true;
+    for (size_t i = 0u; !sensitive && i < ROSIE_ARRAY_LEN(k_deny_substrings); i++) {
+        if (strstr(norm, k_deny_substrings[i]) != NULL) sensitive = true;
     }
 
     /* Basename and suffix matches. */
-    const char *slash = strrchr(norm, '/');
-    const char *base  = slash ? (slash + 1) : norm;
+    if (!sensitive) {
+        const char *slash = strrchr(norm, '/');
+        const char *base  = slash ? (slash + 1) : norm;
 
-    if (strcmp(base, "login data") == 0 ||
-        strcmp(base, "logins.json") == 0 ||
-        strcmp(base, "key4.db") == 0 ||
-        strcmp(base, "credentials.json") == 0 ||
-        strcmp(base, ".env") == 0 ||
-        rosie_str_starts_with(base, ".env.") ||
-        strcmp(base, "id_rsa") == 0 ||
-        rosie_str_starts_with(base, "id_rsa.") ||
-        strcmp(base, "id_ed25519") == 0 ||
-        rosie_str_starts_with(base, "id_ed25519.")) {
-        return true;
+        if (strcmp(base, "login data") == 0 ||
+            strcmp(base, "logins.json") == 0 ||
+            strcmp(base, "key4.db") == 0 ||
+            strcmp(base, "credentials.json") == 0 ||
+            strcmp(base, ".env") == 0 ||
+            rosie_str_starts_with(base, ".env.") ||
+            strcmp(base, "id_rsa") == 0 ||
+            rosie_str_starts_with(base, "id_rsa.") ||
+            strcmp(base, "id_ed25519") == 0 ||
+            rosie_str_starts_with(base, "id_ed25519.") ||
+            strcmp(base, "id_ecdsa") == 0 ||
+            rosie_str_starts_with(base, "id_ecdsa.") ||
+            strcmp(base, "id_dsa") == 0 ||
+            rosie_str_starts_with(base, "id_dsa.") ||
+            strcmp(base, ".netrc") == 0 ||
+            strcmp(base, ".git-credentials") == 0 ||
+            strcmp(base, ".npmrc") == 0 ||
+            strcmp(base, ".pypirc") == 0 ||
+            strcmp(base, ".pgpass") == 0 ||
+            strcmp(base, ".my.cnf") == 0 ||
+            strcmp(base, "hosts.yml") == 0 ||
+            strcmp(base, "audit.jsonl") == 0 ||
+            strcmp(base, "speakers.json") == 0) {
+            sensitive = true;
+        }
+
+        if (!sensitive &&
+            (ascii_ends_with_ci(base, ".pem") ||
+             ascii_ends_with_ci(base, ".key") ||
+             ascii_ends_with_ci(base, ".p12") ||
+             ascii_ends_with_ci(base, ".pfx") ||
+             ascii_ends_with_ci(base, ".kdbx"))) {
+            sensitive = true;
+        }
     }
 
-    if (ascii_ends_with_ci(base, ".pem") || ascii_ends_with_ci(base, ".key")) {
-        return true;
-    }
+    free(heap_norm);
+    return sensitive;
+}
 
-    return false;
+static bool is_sensitive_path(const char *path) {
+    return rosie_authz_is_sensitive_path(path);
 }
 
 /* ---------- 4. `.access.toml` Directory Policy Walker ---------- */
@@ -732,7 +796,8 @@ static void add_vault_subroot(AllowedRoot *roots,
     if (!joined) return;
 
     char canon[ROSIE_CANON_MAX];
-    if (canonicalize_path(joined, canon, sizeof(canon))) {
+    if (canonicalize_path(joined, canon, sizeof(canon)) &&
+        path_is_within_root(canon, canon_data_dir)) {
         rosie_strlcpy(roots[*count].root, canon, sizeof(roots[*count].root));
         roots[*count].needed_cap  = needed_cap;
         roots[*count].is_everyone = is_everyone;
@@ -786,13 +851,25 @@ RosieAuthzDecision rosie_authz_check_path(const RosieAuthzCtx *ctx,
         return ROSIE_AUTHZ_DENY;
     }
 
-    AllowedRoot roots[8];
+    AllowedRoot roots[12];
     size_t root_count = 0u;
 
     if (identity_id_is_safe(ctx->identity_id)) {
         add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),
                           canon_data, "files", ctx->identity_id,
                           ROSIE_CAP_FILES_PRIVATE, false);
+        /* Map owner alias ("You" <-> "owner") cleanly for owner-role contexts. */
+        const char *canon_id = rosie_authz_canon_identity(ctx->identity_id, ctx->role);
+        if (canon_id[0] && !rosie_str_ieq(canon_id, ctx->identity_id) &&
+            identity_id_is_safe(canon_id)) {
+            add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),
+                              canon_data, "files", canon_id,
+                              ROSIE_CAP_FILES_PRIVATE, false);
+        } else if (ctx->role == ROSIE_ROLE_OWNER && rosie_str_ieq(ctx->identity_id, "owner")) {
+            add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),
+                              canon_data, "files", "You",
+                              ROSIE_CAP_FILES_PRIVATE, false);
+        }
     }
     add_vault_subroot(roots, &root_count, ROSIE_ARRAY_LEN(roots),
                       canon_data, "files", "everyone",
@@ -897,25 +974,40 @@ RosieAuthzDecision rosie_authz_check_path(const RosieAuthzCtx *ctx,
 bool rosie_authz_is_executable_path(const char *path) {
     if (!path || !*path) return false;
 
-    /* Copy and trim trailing slashes so macOS `.app/` bundles match cleanly. */
-    char buf[ROSIE_CANON_MAX];
-    rosie_strlcpy(buf, path, sizeof(buf));
-    strip_trailing_seps(buf);
-
-    const char *base = buf;
-    for (const char *p = buf; *p; p++) {
-        if (is_path_sep(*p)) base = p + 1;
+    /* Inspect basename directly from the end of `path` (immune to path-length truncation). */
+    size_t end = strlen(path);
+    while (end > 0u && is_path_sep(path[end - 1u])) {
+        end--;
     }
-    if (!*base) return false;
+    if (end == 0u) return false;
+
+    size_t start = end;
+    while (start > 0u && !is_path_sep(path[start - 1u])) {
+        start--;
+    }
+    const char *base = path + start;
+    size_t base_len  = end - start;
+    if (base_len == 0u) return false;
 
     static const char *const k_exec_exts[] = {
         ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".msi",
-        ".sh", ".appimage", ".desktop", ".command", ".app"
+        ".sh", ".appimage", ".desktop", ".command", ".app",
+        ".lnk", ".hta", ".wsf", ".wsh", ".js", ".jse",
+        ".scr", ".com", ".jar", ".reg", ".url", ".py"
     };
     for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_exec_exts); i++) {
-        if (ascii_ends_with_ci(base, k_exec_exts[i])) {
-            /* Reject dotfiles that are literally just the extension (e.g. ".sh"). */
-            if (strlen(base) > strlen(k_exec_exts[i])) return true;
+        size_t elen = strlen(k_exec_exts[i]);
+        /* Reject dotfiles that are literally just the extension (e.g. ".sh"). */
+        if (base_len > elen) {
+            const char *tail = base + (base_len - elen);
+            bool match = true;
+            for (size_t j = 0u; j < elen; j++) {
+                if (ascii_tolower(tail[j]) != k_exec_exts[i][j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
         }
     }
     return false;
@@ -1012,6 +1104,158 @@ bool rosie_audit_append(const char *audit_path,
     char prev_hash[65];
     rosie_strlcpy(prev_hash, ROSIE_GENESIS_HASH, sizeof(prev_hash));
 
+#ifndef _WIN32
+    int oflags = O_RDWR | O_CREAT | O_APPEND;
+#  ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+#  endif
+#  ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#  endif
+    int fd = -1;
+    do {
+        fd = open(audit_path, oflags, (mode_t)0600);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+#  ifndef O_CLOEXEC
+    {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#  endif
+
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return false;
+    }
+
+    RosieStr existing_buf;
+    rosie_str_init(&existing_buf, 1024u);
+    bool read_ok = true;
+    if (lseek(fd, 0, SEEK_SET) != (off_t)-1) {
+        char chunk[4096];
+        for (;;) {
+            ssize_t nr = read(fd, chunk, sizeof(chunk));
+            if (nr < 0) {
+                if (errno == EINTR) continue;
+                read_ok = false;
+                break;
+            }
+            if (nr == 0) break;
+            if (!rosie_str_append_len(&existing_buf, chunk, (size_t)nr)) {
+                read_ok = false;
+                break;
+            }
+        }
+    } else {
+        read_ok = false;
+    }
+
+    if (!read_ok) {
+        rosie_str_clear(&existing_buf);
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+        return false;
+    }
+
+    const char *existing = existing_buf.data;
+    size_t existing_len  = existing_buf.len;
+    if (existing && existing_len > 0u) {
+        /* Find last non-empty line to extract its `hash`. */
+        size_t end = existing_len;
+        while (end > 0u && (existing[end - 1u] == '\n' || existing[end - 1u] == '\r')) {
+            end--;
+        }
+        if (end > 0u) {
+            size_t start = end;
+            while (start > 0u && existing[start - 1u] != '\n') {
+                start--;
+            }
+            char dummy_prev[65];
+            char last_hash[65];
+            const char *dummy_pl = NULL;
+            size_t dummy_pl_len  = 0u;
+            if (!parse_audit_line(existing + start, end - start,
+                                  dummy_prev, last_hash, &dummy_pl, &dummy_pl_len)) {
+                rosie_str_clear(&existing_buf);
+                (void)flock(fd, LOCK_UN);
+                close(fd);
+                return false; /* Refuse to chain onto a corrupted log tail. */
+            }
+            rosie_strlcpy(prev_hash, last_hash, sizeof(prev_hash));
+        }
+    }
+
+    /* Build deterministic JSON payload. */
+    RosieStr payload;
+    rosie_str_init(&payload, 256u);
+    int64_t ts = rosie_time_wall_secs();
+    const char *id_str   = (ctx && ctx->identity_id[0]) ? ctx->identity_id : "anonymous";
+    const char *role_str = ctx ? rosie_role_name(ctx->role) : "sandbox";
+
+    bool ok = rosie_str_append_fmt(&payload, "{\"ts\":%lld,\"id\":\"", (long long)ts) &&
+              rosie_json_append_escaped(&payload, id_str) &&
+              rosie_str_append(&payload, "\",\"role\":\"") &&
+              rosie_json_append_escaped(&payload, role_str) &&
+              rosie_str_append(&payload, "\",\"action\":\"") &&
+              rosie_json_append_escaped(&payload, action ? action : "") &&
+              rosie_str_append(&payload, "\",\"target\":\"") &&
+              rosie_json_append_escaped(&payload, target ? target : "") &&
+              rosie_str_append(&payload, "\",\"decision\":\"") &&
+              rosie_json_append_escaped(&payload, decision_name(decision)) &&
+              rosie_str_append(&payload, "\",\"detail\":\"") &&
+              rosie_json_append_escaped(&payload, detail ? detail : "") &&
+              rosie_str_append(&payload, "\"}");
+
+    char entry_hash[65] = {0};
+    if (ok) {
+        ok = compute_entry_hash(prev_hash, payload.data, payload.len, entry_hash);
+    }
+
+    RosieStr line;
+    rosie_str_init(&line, payload.len + 200u);
+    if (ok && existing && existing_len > 0u && existing[existing_len - 1u] != '\n') {
+        ok = rosie_str_append_char(&line, '\n');
+    }
+    if (ok) {
+        ok = rosie_str_append(&line, "{\"prev_hash\":\"") &&
+             rosie_str_append_len(&line, prev_hash, 64u) &&
+             rosie_str_append(&line, "\",\"hash\":\"") &&
+             rosie_str_append_len(&line, entry_hash, 64u) &&
+             rosie_str_append(&line, "\",\"payload\":") &&
+             rosie_str_append_len(&line, payload.data, payload.len) &&
+             rosie_str_append(&line, "}\n");
+    }
+
+    bool wrote = ok;
+    if (wrote) {
+        size_t sent = 0u;
+        while (sent < line.len) {
+            ssize_t nw = write(fd, line.data + sent, line.len - sent);
+            if (nw < 0) {
+                if (errno == EINTR) continue;
+                wrote = false;
+                break;
+            }
+            if (nw == 0) {
+                wrote = false;
+                break;
+            }
+            sent += (size_t)nw;
+        }
+        if (wrote && fsync(fd) != 0 && errno != EINVAL && errno != EROFS) {
+            wrote = false;
+        }
+    }
+
+    rosie_str_clear(&line);
+    rosie_str_clear(&payload);
+    rosie_str_clear(&existing_buf);
+    (void)flock(fd, LOCK_UN);
+    if (close(fd) != 0) wrote = false;
+    return wrote;
+#else
     size_t existing_len = 0u;
     char *existing = rosie_fs_read_file(audit_path, &existing_len);
     if (existing && existing_len > 0u) {
@@ -1088,6 +1332,7 @@ bool rosie_audit_append(const char *audit_path,
     rosie_str_clear(&payload);
     free(existing);
     return wrote;
+#endif
 }
 
 bool rosie_audit_verify_file(const char *audit_path,

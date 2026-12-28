@@ -682,8 +682,12 @@ static bool parse_float_array(const char *p, float *out, uint32_t max_n, uint32_
     return n > 0u;
 }
 
+static bool is_reserved_owner_name(const char *name) {
+    return name && (rosie_str_ieq(name, "You") || rosie_str_ieq(name, "owner"));
+}
+
 static RosieRole default_role_for_name(const char *name) {
-    if (name && (rosie_str_ieq(name, "You") || rosie_str_ieq(name, "owner"))) {
+    if (is_reserved_owner_name(name)) {
         return ROSIE_ROLE_OWNER;
     }
     /* Non-owner profiles default strictly to transcript-only CONTACT (never auto-trusted!). */
@@ -712,8 +716,15 @@ bool rosie_spk_vault_load(RosieSpeakerVault *v, const char *path) {
         bool in_str = false;
         const char *end = p;
         while (*end) {
-            if (*end == '"' && (end == p || end[-1] != '\\')) in_str = !in_str;
-            else if (!in_str) {
+            if (*end == '"') {
+                size_t bs = 0u;
+                const char *bk = end;
+                while (bk > p && bk[-1] == '\\') {
+                    bs++;
+                    bk--;
+                }
+                if ((bs & 1u) == 0u) in_str = !in_str;
+            } else if (!in_str) {
                 if (*end == '{') depth++;
                 else if (*end == '}') {
                     depth--;
@@ -1054,15 +1065,35 @@ bool rosie_spk_vault_delete(RosieSpeakerVault *v, const char *name) {
 
 bool rosie_spk_vault_rename(RosieSpeakerVault *v, const char *old_name, const char *new_name) {
     if (!v || !old_name || !*old_name || !new_name || !*new_name) return false;
-    bool changed = false;
+    if (rosie_str_ieq(old_name, new_name)) return false;
+
+    bool to_reserved = is_reserved_owner_name(new_name);
+    bool found_any = false;
+    /* Pre-validate ALL matching profiles before mutating:
+     *  - Block renaming any non-owner profile to reserved owner names ("You", "owner").
+     *  - Block renaming onto an already-existing profile name of the same backend. */
+    for (size_t i = 0u; i < v->count; i++) {
+        if (!rosie_str_ieq(v->items[i].name, old_name)) continue;
+        found_any = true;
+        if (to_reserved && v->items[i].role != ROSIE_ROLE_OWNER) return false;
+        for (size_t j = 0u; j < v->count; j++) {
+            if (j == i) continue;
+            if (rosie_str_ieq(v->items[j].name, new_name) &&
+                rosie_str_ieq(v->items[j].backend, v->items[i].backend)) {
+                return false;
+            }
+        }
+    }
+    if (!found_any) return false;
+
+    int64_t now_ts = rosie_time_wall_secs();
     for (size_t i = 0u; i < v->count; i++) {
         if (rosie_str_ieq(v->items[i].name, old_name)) {
             rosie_strlcpy(v->items[i].name, new_name, sizeof(v->items[i].name));
-            v->items[i].updated_ts = rosie_time_wall_secs();
-            changed = true;
+            v->items[i].updated_ts = now_ts;
         }
     }
-    return changed;
+    return true;
 }
 
 bool rosie_spk_vault_set_role(RosieSpeakerVault *v, const char *name, RosieRole role) {
@@ -1148,9 +1179,12 @@ RosieSpkMatchTier rosie_spk_vault_match_ex(const RosieSpeakerVault *v,
     if (!win) return ROSIE_SPK_MATCH_NONE;
     if (sim_out) *sim_out = best1;
 
-    float margin = (best2 > -1.0f) ? (best1 - best2) : 1.0f;
+    float anchor_s = rosie_spk_cosine(win->protos[0], emb, dim);
+    float a_floor  = backend_anchor_floor(backend);
+    float margin   = (best2 > -1.0f) ? (best1 - best2) : 1.0f;
     if (margin_out) *margin_out = margin;
-    if (best1 >= high_t && margin >= margin_t) {
+    if (best1 >= high_t && margin >= margin_t &&
+        (!win->anchor_locked || anchor_s >= a_floor)) {
         if (name_out && name_cap > 0u) rosie_strlcpy(name_out, win->name, name_cap);
         return ROSIE_SPK_MATCH_HIGH;
     }
@@ -1520,6 +1554,30 @@ size_t rosie_spk_session_rename_and_enroll(RosieSpkSession   *s,
                                            RosieSpeakerVault *vault_opt,
                                            const char        *vault_path_opt) {
     if (!s || !old_label || !*old_label || !new_name || !*new_name) return 0u;
+
+    /* Block renaming any remote/non-owner speaker to reserved owner names ("You", "owner"). */
+    if (is_reserved_owner_name(new_name)) return 0u;
+
+    /* Strip optional trailing '?' from `old_label` to distinguish confirming a suggestion
+     * ("Alex?" -> "Alex") from renaming a different speaker onto an existing vault profile. */
+    char old_base[68];
+    rosie_strlcpy(old_base, old_label, sizeof(old_base));
+    size_t ob_len = strlen(old_base);
+    if (ob_len > 0u && old_base[ob_len - 1u] == '?') {
+        old_base[ob_len - 1u] = '\0';
+    }
+    bool same_identity_confirm = rosie_str_ieq(old_base, new_name);
+
+    if (vault_opt) {
+        const RosieSpeakerProfile *existing = rosie_spk_vault_find(vault_opt, new_name, s->backend);
+        if (existing) {
+            /* Never enroll remote observations into an OWNER profile, and block renaming
+             * a distinct speaker onto an already-existing profile name of the same backend. */
+            if (existing->role == ROSIE_ROLE_OWNER || !same_identity_confirm) {
+                return 0u;
+            }
+        }
+    }
 
     /* Find or allocate a locked Must-Link group for `new_name` */
     int lg = 0;
@@ -1919,7 +1977,7 @@ static bool extract_clean_query_emb_ex(RosieSpeakerEncoder *enc,
     if (!l2_normalize(emb_out, dim)) return false;
     *dim_out = dim;
     if (quality_out) *quality_out = (float)(wsum / (double)used);
-    if (overlap_out) *overlap_out = false;
+    if (overlap_out) *overlap_out = saw_overlap;
     return true;
 }
 
@@ -2060,13 +2118,15 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
         return ROSIE_SPK_MATCH_NONE;
     }
 
+    float a_floor = backend_anchor_floor(be);
     float margin = (best2 > -1.0f) ? (best1 - best2) : 1.0f;
     res.sim        = best1;
     res.margin     = margin;
     res.anchor_sim = rosie_spk_cosine(win->protos[0], emb, dim);
     res.asnorm_z   = compute_asnorm_z(emb, win->protos[0], dim, best1);
 
-    if (best1 >= eff_high_t && margin >= eff_margin_t) {
+    if (best1 >= eff_high_t && margin >= eff_margin_t &&
+        (!win->anchor_locked || res.anchor_sim >= a_floor)) {
         res.tier = ROSIE_SPK_MATCH_HIGH;
     } else if (best1 >= med_t) {
         res.tier = ROSIE_SPK_MATCH_MEDIUM;

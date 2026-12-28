@@ -1,7 +1,17 @@
 /* Pure C17 Local Neural Text-to-Speech Engine (`Supertone/supertonic-3` ONNX — Milestone 14).
  * ZERO GLib / ZERO GTK / ZERO espeak-ng / ZERO GPU VRAM — 100% locale-safe pure C17!
  */
-#define _POSIX_C_SOURCE 200809L
+#ifndef _WIN32
+#  ifdef __linux__
+#    ifndef _GNU_SOURCE
+#      define _GNU_SOURCE
+#    endif
+#  else
+#    ifndef _POSIX_C_SOURCE
+#      define _POSIX_C_SOURCE 200809L
+#    endif
+#  endif
+#endif
 #include "core/rosie_tts.h"
 
 #include "core/rosie_base.h"
@@ -13,6 +23,7 @@
 #endif
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -25,6 +36,9 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #endif
 
 #ifndef M_PI
@@ -965,6 +979,43 @@ cleanup:
 
 #endif /* ROSIE_HAS_ONNX */
 
+#ifndef _WIN32
+static void tts_child_close_fds(int min_fd) {
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, (unsigned int)min_fd, ~0u, 0u) == 0) return;
+#endif
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+    for (int fd = min_fd; fd < (int)max_fd; fd++) {
+        (void)close(fd);
+    }
+}
+
+static void tts_terminate_and_reap(pid_t pid, int *status_out) {
+    int st = 0;
+    (void)kill(pid, SIGTERM);
+    int64_t deadline = rosie_time_monotonic_us() + 500000LL;
+    for (;;) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            if (status_out) *status_out = st;
+            return;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (status_out) *status_out = st;
+            return;
+        }
+        if (rosie_time_monotonic_us() >= deadline) {
+            (void)kill(pid, SIGKILL);
+            break;
+        }
+        rosie_sleep_ms(10);
+    }
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (status_out) *status_out = st;
+}
+
 /* Portable WAV loader (PCM16 or IEEE Float32, mono/stereo, any sample rate -> 44100 Hz float32 mono). */
 static uint16_t rd_u16_le(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
 static uint32_t rd_u32_le(const uint8_t *p) {
@@ -1063,6 +1114,7 @@ static bool load_wav_resampled_44k(const char *path, float volume, float **pcm_o
     *n_out   = out_n;
     return true;
 }
+#endif /* !_WIN32 */
 
 /* Pluggable external TTS engine runner (`<models>/tts/<engine>/run_tts --text ... --out <tmp.wav>`).
  * Zero shell invocation (`fork`+`execv`), supports instant <20 ms `stop_req` cancellation!
@@ -1110,6 +1162,12 @@ static bool synthesize_external_engine(RosieTts *tts,
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        tts_child_close_fds(3);
         if (use_http) {
             /* Universal OpenAI-compatible `/v1/audio/speech` HTTP TTS bridge (Kokoro-FastAPI,
              * OpenedAI-Speech, Chatterbox-Server, Speaches, Piper, Orpheus, etc.!)
@@ -1154,11 +1212,13 @@ static bool synthesize_external_engine(RosieTts *tts,
     for (;;) {
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) break;
-        if (r < 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
         if (tts && atomic_load(&tts->stop_req)) {
             cancelled = true;
-            kill(pid, SIGTERM);
-            waitpid(pid, &status, 0);
+            tts_terminate_and_reap(pid, &status);
             break;
         }
         rosie_sleep_ms(15);
@@ -1632,18 +1692,19 @@ static void *tts_prewarm_thread(void *arg) {
     if (!pa) return NULL;
     pid_t pid = fork();
     if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
         }
+        tts_child_close_fds(3);
         char *argv[] = { pa->runner, "--prewarm", NULL };
         execv(pa->runner, argv);
         _exit(127);
     } else if (pid > 0) {
         int st = 0;
-        (void)waitpid(pid, &st, 0);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     }
     free(pa);
     return NULL;
@@ -1709,22 +1770,28 @@ void rosie_tts_release_gpu_memory(const RosieConfig *cfg) {
 
     pid_t pid = fork();
     if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
         }
+        tts_child_close_fds(3);
         char *argv[] = { runner, "--unload", NULL };
         execv(runner, argv);
         _exit(127);
     } else if (pid > 0) {
         int64_t deadline = rosie_time_monotonic_us() + 2500000LL;
         int st = 0;
-        while (waitpid(pid, &st, WNOHANG) == 0) {
+        for (;;) {
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid) break;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
             if (rosie_time_monotonic_us() >= deadline) {
-                kill(pid, SIGTERM);
-                (void)waitpid(pid, &st, 0);
+                tts_terminate_and_reap(pid, &st);
                 break;
             }
             rosie_sleep_ms(15);

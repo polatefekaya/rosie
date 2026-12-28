@@ -189,6 +189,26 @@ static bool get_str_u16_fixed(VwpReader *r, char *dst, size_t cap) {
     return get_u16(r, &n) && get_str_fixed(r, n, dst, cap);
 }
 
+static bool get_str_fixed_strict(VwpReader *r, size_t n, char *dst, size_t cap) {
+    if (r->len - r->pos < n) return false;
+    if (cap == 0u || n >= cap) return false;
+    if (n > 0u && memchr(r->p + r->pos, '\0', n) != NULL) return false;
+    if (n > 0u) memcpy(dst, r->p + r->pos, n);
+    dst[n] = '\0';
+    r->pos += n;
+    return true;
+}
+
+static bool get_str_u8_fixed_strict(VwpReader *r, char *dst, size_t cap) {
+    uint8_t n = 0;
+    return get_u8(r, &n) && get_str_fixed_strict(r, n, dst, cap);
+}
+
+static bool get_str_u16_fixed_strict(VwpReader *r, char *dst, size_t cap) {
+    uint16_t n = 0;
+    return get_u16(r, &n) && get_str_fixed_strict(r, n, dst, cap);
+}
+
 static bool get_str_u16_heap(VwpReader *r, char **out) {
     uint16_t n = 0;
     if (!get_u16(r, &n) || r->len - r->pos < n) return false;
@@ -203,7 +223,7 @@ static bool get_str_u16_heap(VwpReader *r, char **out) {
 
 static bool get_str_u32_heap(VwpReader *r, char **out, bool empty_as_null) {
     uint32_t n = 0;
-    if (!get_u32(r, &n) || r->len - r->pos < n) return false;
+    if (!get_u32(r, &n) || n > VWP_MAX_FRAME_BYTES || r->len - r->pos < n) return false;
     if (n == 0 && empty_as_null) {
         *out = NULL;
         return true;
@@ -655,7 +675,7 @@ bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out) {
     if (!out || (!payload && len > 0)) return false;
     memset(out, 0, sizeof(*out));
     VwpReader r = { .p = payload, .pos = 0, .len = len };
-    return get_str_u16_fixed(&r, out->token, sizeof(out->token)) &&
+    return get_str_u16_fixed_strict(&r, out->token, sizeof(out->token)) &&
            get_str_u16_fixed(&r, out->device_name, sizeof(out->device_name));
 }
 
@@ -800,7 +820,7 @@ bool vwp_decode_error(const uint8_t *payload, size_t len, VwpErrorMsg *out) {
 
 static bool get_bytes_u32_heap(VwpReader *r, uint8_t **out_buf, uint32_t *out_len) {
     uint32_t n = 0;
-    if (!get_u32(r, &n) || r->len - r->pos < n) return false;
+    if (!get_u32(r, &n) || n > VWP_MAX_FRAME_BYTES || r->len - r->pos < n) return false;
     *out_len = n;
     if (n == 0u) {
         *out_buf = NULL;
@@ -1057,7 +1077,7 @@ bool vwp_decode_approval_resp(const uint8_t *payload, size_t len, VwpApprovalRes
     uint8_t approved_u8 = 0;
     if (!get_u32(&r, &out->req_id) ||
         !get_u8(&r, &approved_u8) ||
-        !get_str_u8_fixed(&r, out->code, sizeof(out->code))) {
+        !get_str_u8_fixed_strict(&r, out->code, sizeof(out->code))) {
         return false;
     }
     out->approved = (approved_u8 != 0u);

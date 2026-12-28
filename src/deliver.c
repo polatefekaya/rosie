@@ -4,6 +4,7 @@
 #include "asr/asr.h"
 #include "compositor/compositor.h"
 #include "core/rosie_pipeline.h"
+#include "core/rosie_pqc.h"
 #include "core/rosie_privacy.h"
 #include "core/rosie_skills.h"
 #include "core/rosie_voice_cmd.h"
@@ -116,6 +117,7 @@ static gpointer restore_clipboard_thread(gpointer data) {
     g_usleep(220000); /* give focused app 220 ms to finish reading pasted text */
     if (saved) {
         vox_deliver_copy_wayland(saved);
+        rosie_secure_zero(saved, strlen(saved));
         g_free(saved);
     }
     return NULL;
@@ -154,7 +156,10 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
     vox_compositor_clear(&wctx);
 
     if (!vox_deliver_copy_wayland(text)) {
-        g_free(saved_clip);
+        if (saved_clip) {
+            rosie_secure_zero(saved_clip, strlen(saved_clip));
+            g_free(saved_clip);
+        }
         return false;
     }
 
@@ -182,7 +187,10 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
     if (saved_clip) {
         GThread *t = g_thread_new("rosie-clip-restore", restore_clipboard_thread, saved_clip);
         if (t) g_thread_unref(t);
-        else   g_free(saved_clip);
+        else {
+            rosie_secure_zero(saved_clip, strlen(saved_clip));
+            g_free(saved_clip);
+        }
     }
 
     return true;
@@ -232,13 +240,22 @@ char *vox_deliver_process_transcript_ex(
     VoxWindowContext wctx = {0};
     g_autofree char *cur_lang = vox_active_language(paths, cfg);
 
+    /* ALWAYS query active window upfront (even when app_aware == false or paused == true!)
+     * so Auto-Hush privacy protection can NEVER be bypassed. */
+    vox_compositor_query_active(&wctx);
+    if (!cfg->app_aware) {
+        wctx.profile = "prose";
+    }
+    char hush_reason[64] = "";
+    bool auto_hushed = rosie_privacy_is_sensitive_window(
+        wctx.app_class, wctx.title, hush_reason, sizeof(hush_reason)
+    );
+
     if (!paused) {
         submit_armed = g_file_test(paths->auto_submit, G_FILE_TEST_EXISTS);
         g_unlink(paths->auto_submit);
         is_translate = g_file_test(paths->translate_mode, G_FILE_TEST_EXISTS);
         g_unlink(paths->translate_mode);
-        if (cfg->app_aware) vox_compositor_query_active(&wctx);
-        else                wctx.profile = "prose";
         selection = vox_read_trimmed(paths->edit_selection);
         g_unlink(paths->edit_selection);
     }
@@ -246,8 +263,9 @@ char *vox_deliver_process_transcript_ex(
     /* Live Hybrid Agent voice command intercept (before normal dictation pasting!):
      * Handles "agent <goal>", "rosie do <goal>", "ajan <hedef>", live "approve"/"deny" on
      * Tier-2 confirmation, and automatic spoken replies when the agent is in ASKING state!
+     * Skipped strictly when auto_hushed so sensitive dictations never leak to agent_cmd.
      */
-    if (!paused && !selection && !is_translate && raw_transcript && *raw_transcript && paths->agent_cmd) {
+    if (!paused && !auto_hushed && !selection && !is_translate && raw_transcript && *raw_transcript && paths->agent_cmd) {
         g_autofree char *ag_state   = vox_read_trimmed(paths->agent_state);
         g_autofree char *chat_state = paths->chat_state ? vox_read_trimmed(paths->chat_state) : NULL;
         bool chat_active = (chat_state && strcmp(chat_state, "active") == 0);
@@ -338,17 +356,12 @@ char *vox_deliver_process_transcript_ex(
         .submit_armed     = submit_armed,
         .skip_llm_cleanup = already_cleaned || is_translate,
         .llm              = &kOps,
-        .on_partial       = on_llm_stream_token,
-        .userdata         = (void *)paths,
+        .on_partial       = auto_hushed ? NULL : on_llm_stream_token,
+        .userdata         = auto_hushed ? NULL : (void *)paths,
     };
 
     RosiePipelineResult res;
     rosie_pipeline_process_transcript(&pin, &res);
-
-    char hush_reason[64] = "";
-    bool auto_hushed = rosie_privacy_is_sensitive_window(
-        wctx.app_class, wctx.title, hush_reason, sizeof(hush_reason)
-    );
 
     g_unlink(paths->live_preview);
     g_unlink(paths->live_preview_json);
@@ -356,7 +369,7 @@ char *vox_deliver_process_transcript_ex(
     vox_compositor_clear(&wctx);
 
     if (res.action == ROSIE_PIPE_BUFFERED) {
-        if (res.new_pause_buffer && *res.new_pause_buffer) {
+        if (!auto_hushed && res.new_pause_buffer && *res.new_pause_buffer) {
             vox_write_atomic(paths->pause_buffer, res.new_pause_buffer);
         }
         rosie_pipeline_result_clear(&res);

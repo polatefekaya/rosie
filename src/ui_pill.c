@@ -329,7 +329,7 @@ void vox_dock_paint_soft_aura(
 }
 
 /* Fast O(w*h) 2-pass separable box blur on 1-byte CAIRO_FORMAT_A8 alpha masks (verbatim `settings.c`). */
-static void blur_a8_inplace(cairo_surface_t *surf, int radius) {
+void ui_pill_blur_a8_inplace(cairo_surface_t *surf, int radius) {
     if (!surf || radius <= 0) return;
     cairo_surface_flush(surf);
     int w = cairo_image_surface_get_width(surf);
@@ -421,7 +421,7 @@ static const DockCachedMask *get_cached_mask(
     cairo_set_source_rgba(bcr, 1.0, 1.0, 1.0, 1.0);
     pango_cairo_show_layout(bcr, ly);
     cairo_destroy(bcr);
-    blur_a8_inplace(cm->blur_mask, MAX(1, (int)lrint(1.6 * dev_scale)));
+    ui_pill_blur_a8_inplace(cm->blur_mask, MAX(1, (int)lrint(1.6 * dev_scale)));
 
     g_object_unref(ly);
     cairo_destroy(mcr);
@@ -429,7 +429,7 @@ static const DockCachedMask *get_cached_mask(
     return cm;
 }
 
-static void blit_mask_pass(
+void ui_pill_blit_mask_pass(
     cairo_t *cr, cairo_surface_t *surf, double x, double cy,
     double ox, double oy, double scale, double r, double g, double b, double a,
     bool shadow, bool use_bilinear
@@ -500,10 +500,10 @@ void vox_dock_draw_text_dof(
     double oy = -cm->h * 0.5;
 
     if (bm < 0.99) {
-        blit_mask_pass(cr, cm->mask, x, cy, ox, oy, scale, cr_r, cr_g, cr_b, alpha * (1.0 - bm), with_shadow, use_bilinear);
+        ui_pill_blit_mask_pass(cr, cm->mask, x, cy, ox, oy, scale, cr_r, cr_g, cr_b, alpha * (1.0 - bm), with_shadow, use_bilinear);
     }
     if (bm > 0.01 && cm->blur_mask) {
-        blit_mask_pass(cr, cm->blur_mask, x, cy, ox, oy, scale, cr_r, cr_g, cr_b, alpha * bm, with_shadow && bm < 0.7, true);
+        ui_pill_blit_mask_pass(cr, cm->blur_mask, x, cy, ox, oy, scale, cr_r, cr_g, cr_b, alpha * bm, with_shadow && bm < 0.7, true);
     }
 }
 

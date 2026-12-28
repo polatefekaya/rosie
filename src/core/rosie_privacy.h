@@ -73,9 +73,9 @@ RosiePrivacyHalo rosie_privacy_get_halo(const RosiePrivacyState *st,
                                         bool waiting_tier2);
 
 /* Compute TTS output gain and optional text-only mode from whisper RMS and quiet hours.
- * - Whisper (`0 <= mic_rms < 0.022`): sets `*text_only_out = true` and returns low gain.
+ * - Whisper (`0.0005 < mic_rms < 0.022`): sets `*text_only_out = true` and returns low gain.
  * - Quiet hours (`quiet_start_hour..quiet_end_hour`): returns `0.45f`.
- * - Normal: returns `1.0f`. */
+ * - Normal (including zero-RMS typed turns): returns `1.0f`. */
 float rosie_privacy_tts_gain(const RosiePrivacyState *st,
                              int local_hour,
                              float mic_rms,

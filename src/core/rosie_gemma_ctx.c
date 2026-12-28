@@ -564,7 +564,7 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
     if (text_matches && want_audio && mmproj && rosie_fs_exists(mmproj)) {
         if (g_mtmd) { mtmd_free(g_mtmd); g_mtmd = NULL; free(g_loaded_mmproj); g_loaded_mmproj = NULL; g_loaded_vmax_tok = 0; }
         struct mtmd_context_params mp;
-        configure_mtmd_params(&mp, g_model, cfg, want_gpu, g_loaded_n_ctx);
+        configure_mtmd_params(&mp, g_model, cfg, want_mmproj_gpu, g_loaded_n_ctx);
         mtmd_log_set(quiet_ggml_log, NULL);
         mtmd_helper_log_set(quiet_ggml_log, NULL);
         g_mtmd = mtmd_init_from_file(mmproj, g_model, mp);
@@ -625,7 +625,9 @@ static bool ensure_loaded_locked(const RosieConfig *cfg, bool want_audio) {
         return false;
     }
 
-    int want_batch = want_audio ? 1024 : 512;
+    /* Default to 1024 batch whenever multimodal audio/vision is requested OR mmproj is present
+     * so subsequent audio/vision calls sharing this context never hit a batch-size mismatch. */
+    int want_batch = (want_audio || (mmproj && rosie_fs_exists(mmproj))) ? 1024 : 512;
     struct llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = (uint32_t)want_ctx;
     cparams.n_batch         = (uint32_t)want_batch;
@@ -879,15 +881,14 @@ static char *sample_loop_speculative_locked(
     llama_token tok_cur = llama_sampler_sample(smpl_tgt, g_ctx, -1);
     const float *h0 = llama_get_embeddings_nextn_ith(g_ctx, -1);
 
-    if (llama_vocab_is_eog(vocab, tok_cur) || !h0) {
-        if (h0 && !llama_vocab_is_eog(vocab, tok_cur)) {
-            emit_token_piece(vocab, tok_cur, &accum, &last_emit_us, on_partial, userdata);
-            gen_n++;
-        }
+    if (llama_vocab_is_eog(vocab, tok_cur)) {
         goto done;
     }
 
-    memcpy(h_cur, h0, (size_t)n_embd * sizeof(float));
+    bool has_h = (h0 != NULL);
+    if (has_h) {
+        memcpy(h_cur, h0, (size_t)n_embd * sizeof(float));
+    }
     emit_token_piece(vocab, tok_cur, &accum, &last_emit_us, on_partial, userdata);
     hist[gen_n++] = tok_cur;
 
@@ -897,10 +898,11 @@ static char *sample_loop_speculative_locked(
             break;
         }
 
-        /* 1. Draft up to SPEC_DRAFT_MAX tokens using the 94 MB shared-KV Gemma 4 Assistant! */
+        /* 1. Draft up to SPEC_DRAFT_MAX tokens using the 94 MB shared-KV Gemma 4 Assistant
+         *    when NextN hidden state is available; otherwise fall back cleanly to 1-token greedy. */
         llama_token draft_toks[SPEC_DRAFT_MAX];
         int n_draft = 0;
-        int max_k   = SPEC_DRAFT_MAX;
+        int max_k   = has_h ? SPEC_DRAFT_MAX : 0;
         if ((int)gen_n + max_k >= max_gen) max_k = max_gen - (int)gen_n;
         if (max_k > SPEC_DRAFT_MAX) max_k = SPEC_DRAFT_MAX;
 
@@ -989,9 +991,14 @@ static char *sample_loop_speculative_locked(
             next_h_idx = n_draft;
         }
 
+        if (next_tok == LLAMA_TOKEN_NULL) break;
         const float *h_ver = llama_get_embeddings_nextn_ith(g_ctx, next_h_idx);
-        if (!h_ver || next_tok == LLAMA_TOKEN_NULL) break;
-        memcpy(h_cur, h_ver, (size_t)n_embd * sizeof(float));
+        if (h_ver) {
+            memcpy(h_cur, h_ver, (size_t)n_embd * sizeof(float));
+            has_h = true;
+        } else {
+            has_h = false;
+        }
         tok_cur = next_tok;
     }
 
@@ -1069,8 +1076,10 @@ static char *sample_loop_locked(
     void                   *userdata,
     bool                    record_vision_coords
 ) {
-    /* Fast lossless path: shared-KV Gemma 4 MTP speculative decoding when greedy! */
-    if (!record_vision_coords && g_draft_ctx && g_draft_mem_shared && temperature <= 0.01f && max_gen >= 4) {
+    /* Fast lossless path: shared-KV Gemma 4 MTP speculative decoding when greedy & NextN state present! */
+    if (!record_vision_coords && g_draft_ctx && g_draft_mem_shared &&
+        temperature <= 0.01f && max_gen >= 4 &&
+        llama_get_embeddings_nextn_ith(g_ctx, -1) != NULL) {
         return sample_loop_speculative_locked(
             batch, start_pos, max_gen, cancel, is_preview, on_partial, userdata
         );
@@ -1524,8 +1533,9 @@ char *rosie_gemma_generate_audio_vision(
 
     int64_t t_enc0 = rosie_time_monotonic_us();
     llama_pos new_n_past = start_past;
+    int32_t eval_batch = (g_loaded_n_batch > 0) ? g_loaded_n_batch : 512;
     int32_t eval_rc = mtmd_helper_eval_chunks(
-        g_mtmd, g_ctx, chunks, start_past, 0, 1024, true, &new_n_past
+        g_mtmd, g_ctx, chunks, start_past, 0, eval_batch, true, &new_n_past
     );
     double enc_ms = (double)(rosie_time_monotonic_us() - t_enc0) / 1000.0;
     g_last_stats.encode_ms = enc_ms;

@@ -51,6 +51,11 @@ bool   rosie_str_eq(const char *a, const char *b);
 bool   rosie_str_ieq(const char *a, const char *b);
 bool   rosie_str_starts_with(const char *s, const char *prefix);
 bool   rosie_str_ends_with(const char *s, const char *suffix);
+bool   rosie_str_contains_ci(const char *hay, const char *needle);
+bool   rosie_str_starts_with_ci(const char *s, const char *pfx);
+bool   rosie_str_ends_with_ci(const char *s, const char *sfx);
+uint64_t rosie_hash_fnv1a64(const void *data, size_t len);
+void     rosie_hex_encode(const uint8_t *in, size_t n, char *out);
 double rosie_parse_double_c(const char *s); /* locale-independent decimal '.' parser */
 
 /* ---------- Portable UTF-8 & Unicode helpers (Turkish İ-safe, zero U+0307) ---------- */
@@ -124,6 +129,7 @@ bool    rosie_fs_is_abs(const char *path);
 bool    rosie_fs_mkdir_p(const char *dir);
 char   *rosie_fs_read_file(const char *path, size_t *out_len);
 bool    rosie_fs_write_atomic(const char *path, const char *data, size_t len);
+bool    rosie_fs_write_atomic_mode(const char *path, const char *data, size_t len, unsigned int mode);
 bool    rosie_fs_unlink(const char *path);
 int64_t rosie_fs_mtime_us(const char *path);
 char   *rosie_fs_join(const char *a, const char *b);

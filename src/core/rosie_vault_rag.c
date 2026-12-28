@@ -19,6 +19,7 @@
 #include "core/rosie_vault_rag.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +29,9 @@
   #include <windows.h>
 #else
   #include <dirent.h>
+  #include <fcntl.h>
   #include <sys/stat.h>
+  #include <unistd.h>
 #endif
 
 #define ROSIE_RAG_CHUNK_WORDS    350u
@@ -283,7 +286,10 @@ typedef struct {
 static void rag_chunk_free(void *p) {
     RagChunk *c = (RagChunk *)p;
     if (!c) return;
-    free(c->text);
+    if (c->text) {
+        rosie_secure_zero(c->text, strlen(c->text));
+        free(c->text);
+    }
     rag_tokens_clear(&c->tokens);
     free(c);
 }
@@ -407,20 +413,77 @@ static char *read_authorized_file_text(const RosieAuthzCtx *authz,
     }
 
     size_t raw_len = 0u;
-    char *raw = rosie_fs_read_file(canon, &raw_len);
+    char *raw = NULL;
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(canon, GetFileExInfoStandard, &fad)) return NULL;
+    if ((fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) != 0u) {
+        return NULL;
+    }
+    uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    if (fsz == 0u || fsz > ROSIE_RAG_MAX_FILE_BYTES) return NULL;
+    raw = rosie_fs_read_file(canon, &raw_len);
     if (!raw) return NULL;
     if (raw_len == 0u || raw_len > ROSIE_RAG_MAX_FILE_BYTES) {
         free(raw);
         return NULL;
     }
+#else
+    /* Open non-blocking + CLOEXEC then fstat() to require S_ISREG and size <= cap
+     * (prevents FIFO open-hang and oversized OOM reads). */
+    int oflags = O_RDONLY | O_NONBLOCK;
+#  ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+#  endif
+    int fd = -1;
+    do {
+        fd = open(canon, oflags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return NULL;
+#  ifndef O_CLOEXEC
+    {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#  endif
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || (uint64_t)st.st_size > ROSIE_RAG_MAX_FILE_BYTES) {
+        close(fd);
+        return NULL;
+    }
+    size_t cap = (size_t)st.st_size;
+    raw = (char *)malloc(cap + 1u);
+    if (!raw) {
+        close(fd);
+        return NULL;
+    }
+    while (raw_len < cap) {
+        ssize_t nr = read(fd, raw + raw_len, cap - raw_len);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            free(raw);
+            close(fd);
+            return NULL;
+        }
+        if (nr == 0) break;
+        raw_len += (size_t)nr;
+    }
+    close(fd);
+    if (raw_len == 0u || raw_len > ROSIE_RAG_MAX_FILE_BYTES) {
+        free(raw);
+        return NULL;
+    }
+    raw[raw_len] = '\0';
+#endif
 
     if (is_enc) {
         uint8_t *pt = NULL;
         size_t pt_len = 0u;
-        /* Try standard empty AAD first, then path-bound AAD fallbacks (rel_path / basename). */
-        bool opened = rosie_pqc_open_envelope(enc_key_opt, NULL, 0u,
-                                              (const uint8_t *)raw, raw_len, &pt, &pt_len);
-        if (!opened && rel_path && *rel_path) {
+        /* Prefer path-bound AAD first (rel_path / basename), with legacy empty-AAD fallback
+         * for envelopes sealed without explicit AAD (e.g. m65 vault .enc test contract). */
+        bool opened = false;
+        if (rel_path && *rel_path) {
             opened = rosie_pqc_open_envelope(enc_key_opt,
                                              (const uint8_t *)rel_path, strlen(rel_path),
                                              (const uint8_t *)raw, raw_len, &pt, &pt_len);
@@ -430,19 +493,28 @@ static char *read_authorized_file_text(const RosieAuthzCtx *authz,
                                              (const uint8_t *)base, strlen(base),
                                              (const uint8_t *)raw, raw_len, &pt, &pt_len);
         }
+        if (!opened) {
+            opened = rosie_pqc_open_envelope(enc_key_opt, NULL, 0u,
+                                             (const uint8_t *)raw, raw_len, &pt, &pt_len);
+        }
         free(raw);
         if (!opened || !pt || pt_len == 0u || pt_len > ROSIE_RAG_MAX_FILE_BYTES ||
             !bytes_look_like_text(pt, pt_len)) {
-            free(pt);
+            if (pt) {
+                rosie_secure_zero(pt, pt_len);
+                free(pt);
+            }
             return NULL;
         }
         char *txt = (char *)malloc(pt_len + 1u);
         if (!txt) {
+            rosie_secure_zero(pt, pt_len);
             free(pt);
             return NULL;
         }
         memcpy(txt, pt, pt_len);
         txt[pt_len] = '\0';
+        rosie_secure_zero(pt, pt_len);
         free(pt);
         return txt;
     }
@@ -503,10 +575,11 @@ static void scan_dir_recursive(VaultScanCtx *sc,
                 scan_dir_recursive(sc, full, rel, depth + 1u);
             }
         } else if (sc->files_seen < ROSIE_RAG_MAX_FILES) {
-            sc->files_seen++;
             char *txt = read_authorized_file_text(sc->authz, full, rel, sc->enc_key_opt);
             if (txt) {
+                sc->files_seen++;
                 chunk_document(rel, sc->is_shared, txt, sc->chunks);
+                rosie_secure_zero(txt, strlen(txt));
                 free(txt);
             }
         }
@@ -543,10 +616,11 @@ static void scan_dir_recursive(VaultScanCtx *sc,
             } else {
                 /* Regular files AND file symlinks both go through rosie_authz_check_path
                  * inside read_authorized_file_text(), which enforces symlink jails! */
-                sc->files_seen++;
                 char *txt = read_authorized_file_text(sc->authz, full, rel, sc->enc_key_opt);
                 if (txt) {
+                    sc->files_seen++;
                     chunk_document(rel, sc->is_shared, txt, sc->chunks);
+                    rosie_secure_zero(txt, strlen(txt));
                     free(txt);
                 }
             }
@@ -651,19 +725,36 @@ size_t rosie_vault_rag_search(const RosieAuthzCtx *authz,
     rosie_vec_init(&chunks, rag_chunk_free);
 
     /* 1. Scan private personal vault (`files/<identity>/`) if permitted. */
-    if ((authz->caps_mask & ROSIE_CAP_FILES_PRIVATE) != 0u &&
-        is_safe_private_id(authz->identity_id)) {
-        char *priv_dir = rosie_fs_join3(authz->data_dir, "files", authz->identity_id);
-        if (priv_dir) {
-            VaultScanCtx sc = {
-                .authz       = authz,
-                .enc_key_opt = enc_key_opt,
-                .is_shared   = false,
-                .files_seen  = 0u,
-                .chunks      = &chunks
-            };
-            scan_dir_recursive(&sc, priv_dir, "", 0u);
-            free(priv_dir);
+    if ((authz->caps_mask & ROSIE_CAP_FILES_PRIVATE) != 0u) {
+        const char *canon_id = rosie_authz_canon_identity(authz->identity_id, authz->role);
+        if (is_safe_private_id(canon_id)) {
+            char *priv_dir = rosie_fs_join3(authz->data_dir, "files", canon_id);
+            if (priv_dir) {
+                VaultScanCtx sc = {
+                    .authz       = authz,
+                    .enc_key_opt = enc_key_opt,
+                    .is_shared   = false,
+                    .files_seen  = 0u,
+                    .chunks      = &chunks
+                };
+                scan_dir_recursive(&sc, priv_dir, "", 0u);
+                free(priv_dir);
+            }
+        }
+        if (!rosie_str_ieq(canon_id, authz->identity_id) &&
+            is_safe_private_id(authz->identity_id)) {
+            char *alias_dir = rosie_fs_join3(authz->data_dir, "files", authz->identity_id);
+            if (alias_dir) {
+                VaultScanCtx sc = {
+                    .authz       = authz,
+                    .enc_key_opt = enc_key_opt,
+                    .is_shared   = false,
+                    .files_seen  = 0u,
+                    .chunks      = &chunks
+                };
+                scan_dir_recursive(&sc, alias_dir, "", 0u);
+                free(alias_dir);
+            }
         }
     }
 

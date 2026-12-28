@@ -404,6 +404,11 @@ static bool mqtt_decode_publish_body(const uint8_t *body,
     if (tlen == 0u || 2u + (size_t)tlen > body_len) return false;
     if ((size_t)tlen >= sizeof(out->topic)) return false;
     if (!mqtt_utf8_valid(body + 2u, (size_t)tlen)) return false;
+    /* MQTT-3.3.2-2: PUBLISH topic name MUST NOT contain wildcard characters '+' or '#'. */
+    if (memchr(body + 2u, '+', (size_t)tlen) != NULL ||
+        memchr(body + 2u, '#', (size_t)tlen) != NULL) {
+        return false;
+    }
 
     memcpy(out->topic, body + 2u, (size_t)tlen);
     out->topic[tlen] = '\0';
@@ -934,6 +939,153 @@ static void format_single_kv_json(const char *key,
     if (jb.overflow && cap > 0u) out[0] = '\0';
 }
 
+/* Strict RFC 8259 single JSON object validator (prevents top-level key breakout & injection). */
+static bool is_hex_digit_ch(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static bool json_val_ws(const char **p, const char *end) {
+    while (*p < end && (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n')) (*p)++;
+    return true;
+}
+
+static bool json_val_string(const char **p, const char *end) {
+    if (*p >= end || **p != '"') return false;
+    (*p)++;
+    while (*p < end) {
+        unsigned char c = (unsigned char)**p;
+        if (c == '"') {
+            (*p)++;
+            return true;
+        }
+        if (c < 0x20u) return false; /* Unescaped control character forbidden */
+        if (c == '\\') {
+            (*p)++;
+            if (*p >= end) return false;
+            char e = **p;
+            if (e == '"' || e == '\\' || e == '/' || e == 'b' ||
+                e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                (*p)++;
+            } else if (e == 'u') {
+                (*p)++;
+                if (end - *p < 4) return false;
+                for (int i = 0; i < 4; i++) {
+                    if (!is_hex_digit_ch((*p)[i])) return false;
+                }
+                *p += 4;
+            } else {
+                return false;
+            }
+        } else {
+            (*p)++;
+        }
+    }
+    return false;
+}
+
+static bool json_val_number(const char **p, const char *end) {
+    if (*p < end && **p == '-') (*p)++;
+    if (*p >= end) return false;
+    if (**p == '0') {
+        (*p)++;
+    } else if (**p >= '1' && **p <= '9') {
+        while (*p < end && **p >= '0' && **p <= '9') (*p)++;
+    } else {
+        return false;
+    }
+    if (*p < end && **p == '.') {
+        (*p)++;
+        if (*p >= end || **p < '0' || **p > '9') return false;
+        while (*p < end && **p >= '0' && **p <= '9') (*p)++;
+    }
+    if (*p < end && (**p == 'e' || **p == 'E')) {
+        (*p)++;
+        if (*p < end && (**p == '+' || **p == '-')) (*p)++;
+        if (*p >= end || **p < '0' || **p > '9') return false;
+        while (*p < end && **p >= '0' && **p <= '9') (*p)++;
+    }
+    return true;
+}
+
+static bool json_val_value(const char **p, const char *end, int depth);
+
+static bool json_val_object_inner(const char **p, const char *end, int depth) {
+    if (depth > 16 || *p >= end || **p != '{') return false;
+    (*p)++;
+    json_val_ws(p, end);
+    if (*p < end && **p == '}') {
+        (*p)++;
+        return true;
+    }
+    for (;;) {
+        json_val_ws(p, end);
+        if (!json_val_string(p, end)) return false;
+        json_val_ws(p, end);
+        if (*p >= end || **p != ':') return false;
+        (*p)++;
+        json_val_ws(p, end);
+        if (!json_val_value(p, end, depth + 1)) return false;
+        json_val_ws(p, end);
+        if (*p >= end) return false;
+        if (**p == ',') {
+            (*p)++;
+            continue;
+        }
+        if (**p == '}') {
+            (*p)++;
+            return true;
+        }
+        return false;
+    }
+}
+
+static bool json_val_array_inner(const char **p, const char *end, int depth) {
+    if (depth > 16 || *p >= end || **p != '[') return false;
+    (*p)++;
+    json_val_ws(p, end);
+    if (*p < end && **p == ']') {
+        (*p)++;
+        return true;
+    }
+    for (;;) {
+        json_val_ws(p, end);
+        if (!json_val_value(p, end, depth + 1)) return false;
+        json_val_ws(p, end);
+        if (*p >= end) return false;
+        if (**p == ',') {
+            (*p)++;
+            continue;
+        }
+        if (**p == ']') {
+            (*p)++;
+            return true;
+        }
+        return false;
+    }
+}
+
+static bool json_val_value(const char **p, const char *end, int depth) {
+    if (depth > 16 || *p >= end) return false;
+    char c = **p;
+    if (c == '{') return json_val_object_inner(p, end, depth);
+    if (c == '[') return json_val_array_inner(p, end, depth);
+    if (c == '"') return json_val_string(p, end);
+    if (c == '-' || (c >= '0' && c <= '9')) return json_val_number(p, end);
+    if (end - *p >= 4 && memcmp(*p, "true", 4u) == 0) { *p += 4; return true; }
+    if (end - *p >= 5 && memcmp(*p, "false", 5u) == 0) { *p += 5; return true; }
+    if (end - *p >= 4 && memcmp(*p, "null", 4u) == 0) { *p += 4; return true; }
+    return false;
+}
+
+static bool is_valid_single_json_object(const char *s, size_t len) {
+    if (!s || len < 2u || s[0] != '{' || s[len - 1u] != '}') return false;
+    const char *p   = s;
+    const char *end = s + len;
+    if (!json_val_object_inner(&p, end, 0)) return false;
+    /* Must close at exact `len - 1` with zero trailing tokens or sibling objects. */
+    return p == end;
+}
+
 static void map_action_payloads(RosieIotDevKind kind,
                                 const char *act,
                                 const char *val_opt,
@@ -952,8 +1104,7 @@ static void map_action_payloads(RosieIotDevKind kind,
         copy_trimmed(val_opt, val_clean, sizeof(val_clean));
     }
     const bool has_val = (val_clean[0] != '\0');
-    const bool val_is_json = (has_val && val_clean[0] == '{' &&
-                              val_clean[strlen(val_clean) - 1u] == '}');
+    const bool val_is_json = has_val && is_valid_single_json_object(val_clean, strlen(val_clean));
 
     if (kind == ROSIE_IOT_DEV_LOCK) {
         if (ascii_ieq(act, "unlock") || ascii_ieq(act, "open")) {
@@ -1164,6 +1315,20 @@ bool rosie_iot_execute(RosieIotHub *hub,
         return false;
     }
 
+    /* Enforce ROSIE_CAP_IOT (+ taint check) BEFORE resolve_device_index() to block ID enumeration. */
+    {
+        char pre_reason[192] = {0};
+        RosieAuthzDecision pre_dec = rosie_authz_check_cap(authz, ROSIE_CAP_IOT, false,
+                                                           pre_reason, sizeof(pre_reason));
+        if (pre_dec != ROSIE_AUTHZ_ALLOW) {
+            if (res) {
+                res->authz = pre_dec;
+                rosie_strlcpy(res->detail, pre_reason, sizeof(res->detail));
+            }
+            return false;
+        }
+    }
+
     char act_clean[64];
     if (copy_trimmed(action, act_clean, sizeof(act_clean)) == 0u) {
         if (res) rosie_strlcpy(res->detail, "empty iot action", sizeof(res->detail));
@@ -1172,14 +1337,9 @@ bool rosie_iot_execute(RosieIotHub *hub,
 
     int dev_idx = resolve_device_index(hub, target_query, current_room_opt);
     if (dev_idx < 0) {
-        char reason[192] = {0};
-        RosieAuthzDecision dec = rosie_authz_check_cap(authz, ROSIE_CAP_IOT, false,
-                                                       reason, sizeof(reason));
         if (res) {
-            res->authz = dec;
-            rosie_strlcpy(res->detail,
-                          dec == ROSIE_AUTHZ_ALLOW ? "target device not found" : reason,
-                          sizeof(res->detail));
+            res->authz = ROSIE_AUTHZ_ALLOW;
+            rosie_strlcpy(res->detail, "target device not found", sizeof(res->detail));
         }
         return false;
     }
@@ -1303,8 +1463,12 @@ size_t rosie_iot_format_ha_ws_call(uint32_t msg_id,
                 ds[dlen - 1u] == '\r' || ds[dlen - 1u] == '\n')) {
             dlen--;
         }
-        /* Only splice validated JSON object literals `{...}` into `service_data`. */
-        if (dlen >= 2u && ds[0] == '{' && ds[dlen - 1u] == '}') {
+        if (dlen > 0u) {
+            /* Strictly validate single balanced JSON object to block top-level key injection. */
+            if (!is_valid_single_json_object(ds, dlen)) {
+                out[0] = '\0';
+                return 0u;
+            }
             jbuf_puts(&jb, ",\"service_data\":");
             for (size_t i = 0u; i < dlen; i++) {
                 jbuf_putc(&jb, ds[i]);

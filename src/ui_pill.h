@@ -197,4 +197,22 @@ double vox_dock_measure_ideal_width(
     double             max_w
 );
 
+/* Shared 2-pass separable A8 box blur & cached-mask blit primitives (reused by `settings.c`). */
+void ui_pill_blur_a8_inplace(cairo_surface_t *surf, int radius);
+void ui_pill_blit_mask_pass(
+    cairo_t         *cr,
+    cairo_surface_t *surf,
+    double           x,
+    double           cy,
+    double           ox,
+    double           oy,
+    double           scale,
+    double           r,
+    double           g,
+    double           b,
+    double           a,
+    bool             shadow,
+    bool             use_bilinear
+);
+
 #endif /* ROSIE_UI_PILL_H */

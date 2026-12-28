@@ -1,13 +1,40 @@
 /* Pure C17 Meeting Audio DSP, Acoustic Echo/Bleed Gate, Speaker Diarizer & Seekable Opus Archive. */
+#ifndef _WIN32
+#  ifdef __linux__
+#    ifndef _GNU_SOURCE
+#      define _GNU_SOURCE
+#    endif
+#  else
+#    ifndef _XOPEN_SOURCE
+#      define _XOPEN_SOURCE 700
+#    endif
+#  endif
+#endif
+
 #include "rosie_meeting_dsp.h"
 
 #include "rosie_base.h"
 #include "rosie_codec.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#endif
+
+#define ROSIE_MEETING_MAX_DECODE_SAMPLES ((size_t)ROSIE_MEETING_SR * 3600u * 4u) /* 4 hours @ 16 kHz */
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -195,9 +222,12 @@ bool rosie_track_chunker_feed(
             if (c->noise_floor > 0.015f)  c->noise_floor = 0.015f;
         }
         if (c->in_speech) {
-            /* Keep short silence inside utterance for natural phrasing */
-            if (!is_gated) chunker_append(c, pcm, n);
-            c->silence_frames += block_ms;
+            /* Keep short silence inside utterance for natural phrasing; do not count
+             * echo-gated frames as genuine user silence. */
+            if (!is_gated) {
+                chunker_append(c, pcm, n);
+                c->silence_frames += block_ms;
+            }
             int total_ms = (int)((c->len * 1000) / ROSIE_MEETING_SR);
             int need_pause = (total_ms >= 14000) ? (c->pause_flush_ms / 2) : c->pause_flush_ms;
             if (c->silence_frames >= need_pause && c->speech_frames >= c->min_chunk_ms) {
@@ -600,8 +630,9 @@ int64_t rosie_opus_archive_duration_ms(const char *path) {
     uint16_t sr = get_u16_le(hdr + 6);
     uint32_t frames = get_u32_le(hdr + 8);
     uint32_t frame_n = get_u32_le(hdr + 12);
-    if (sr == 0 || frame_n == 0) return 0;
-    return (int64_t)frames * (int64_t)frame_n * 1000 / (int64_t)sr;
+    if (sr < 8000u || frame_n == 0u || frame_n > 4800u || frames > 7200000u) return 0;
+    uint64_t ms = ((uint64_t)frames * (uint64_t)frame_n * 1000ULL) / (uint64_t)sr;
+    return (int64_t)ms;
 }
 
 bool rosie_opus_archive_read_range(
@@ -623,9 +654,10 @@ bool rosie_opus_archive_read_range(
         return false;
     }
 
-    VwpCodecId codec = (VwpCodecId)hdr[4];
-    uint16_t sr      = get_u16_le(hdr + 6);
-    uint32_t frame_n = get_u32_le(hdr + 12);
+    VwpCodecId codec   = (VwpCodecId)hdr[4];
+    uint16_t sr        = get_u16_le(hdr + 6);
+    uint32_t hdr_frames = get_u32_le(hdr + 8);
+    uint32_t frame_n   = get_u32_le(hdr + 12);
     if (sr == 0 || frame_n == 0 || frame_n > 1920) {
         fclose(fp);
         return false;
@@ -639,9 +671,19 @@ bool rosie_opus_archive_read_range(
 
     if (start_ms < 0) start_ms = 0;
     uint32_t start_frame = (uint32_t)((start_ms * (int64_t)sr) / ((int64_t)frame_n * 1000));
-    uint32_t max_frames  = (duration_ms > 0)
-        ? (uint32_t)((duration_ms * (int64_t)sr + (int64_t)frame_n * 1000 - 1) / ((int64_t)frame_n * 1000))
-        : 180000u; /* up to 1 hour */
+    uint32_t max_4h_frames = (uint32_t)(((uint64_t)sr * 3600u * 4u + (uint64_t)frame_n - 1u) / (uint64_t)frame_n);
+    uint32_t max_frames = 0u;
+    if (duration_ms > 0) {
+        uint64_t req = ((uint64_t)duration_ms * (uint64_t)sr + (uint64_t)frame_n * 1000u - 1u) /
+                       ((uint64_t)frame_n * 1000u);
+        max_frames = (req > (uint64_t)max_4h_frames) ? max_4h_frames : (uint32_t)req;
+    } else if (hdr_frames > start_frame) {
+        uint32_t avail = hdr_frames - start_frame;
+        max_frames = (avail > max_4h_frames) ? max_4h_frames : avail;
+    } else {
+        /* Fallback when header frame_count is 0 (e.g. crash-recovered unclosed archive). */
+        max_frames = max_4h_frames;
+    }
     /* Decode 2 warm-up frames before start_frame so Opus MDCT overlap is click-free */
     uint32_t warmup_from = (start_frame >= 2) ? (start_frame - 2) : 0;
 
@@ -667,7 +709,7 @@ bool rosie_opus_archive_read_range(
             fidx++;
             continue;
         }
-        if (fidx >= start_frame + max_frames) break;
+        if (fidx >= start_frame && (fidx - start_frame) >= max_frames) break;
         if (fread(pkt, 1, plen, fp) != plen) break;
 
         int decoded = rosie_audio_dec_frame(dec, pkt, plen, frame_out, ROSIE_ARRAY_LEN(frame_out));
@@ -714,7 +756,7 @@ static bool decode_wav_native(const uint8_t *buf, size_t sz, float **out_pcm, si
     size_t off = 12;
     while (off + 8 <= sz) {
         uint32_t csz = get_u32_le(buf + off + 4);
-        if (off + 8 + csz > sz) break;
+        if ((size_t)csz > sz - off - 8u) break;
         if (memcmp(buf + off, "fmt ", 4) == 0 && csz >= 16) {
             fmt_tag  = get_u16_le(buf + off + 8);
             channels = get_u16_le(buf + off + 10);
@@ -725,16 +767,23 @@ static bool decode_wav_native(const uint8_t *buf, size_t sz, float **out_pcm, si
             data_sz = csz;
             break;
         }
-        off += 8 + csz + (csz & 1u);
+        size_t pad = (size_t)(csz & 1u);
+        if (pad > sz - off - 8u - (size_t)csz) break;
+        off += 8u + (size_t)csz + pad;
     }
 
-    if (!data || data_sz == 0 || channels == 0 || sr == 0) return false;
+    if (!data || data_sz == 0 || channels == 0 || channels > 16u || sr < 8000u || sr > 384000u) {
+        return false;
+    }
     if (!(fmt_tag == 1 && (bps == 16 || bps == 24)) && !(fmt_tag == 3 && bps == 32)) return false;
 
     size_t bytes_per_sample = (size_t)bps / 8;
     size_t frame_bytes = bytes_per_sample * (size_t)channels;
     size_t in_frames = data_sz / frame_bytes;
     if (in_frames == 0) return false;
+    uint64_t est_out = ((uint64_t)in_frames * (uint64_t)ROSIE_MEETING_SR) / (uint64_t)sr;
+    if (est_out == 0u || est_out > (uint64_t)ROSIE_MEETING_MAX_DECODE_SAMPLES) return false;
+    if ((uint64_t)in_frames > (uint64_t)sr * 3600u * 4u) return false;
 
     float *mono = (float *)malloc(in_frames * sizeof(float));
     if (!mono) return false;
@@ -766,11 +815,12 @@ static bool decode_wav_native(const uint8_t *buf, size_t sz, float **out_pcm, si
     }
 
     /* Clean linear resample to 16 kHz */
-    size_t out_n = (size_t)(((uint64_t)in_frames * ROSIE_MEETING_SR) / sr);
-    if (out_n == 0) {
+    uint64_t out_n64 = ((uint64_t)in_frames * (uint64_t)ROSIE_MEETING_SR) / (uint64_t)sr;
+    if (out_n64 == 0u || out_n64 > (uint64_t)ROSIE_MEETING_MAX_DECODE_SAMPLES) {
         free(mono);
         return false;
     }
+    size_t out_n = (size_t)out_n64;
     float *resamp = (float *)malloc(out_n * sizeof(float));
     if (!resamp) {
         free(mono);
@@ -790,66 +840,110 @@ static bool decode_wav_native(const uint8_t *buf, size_t sz, float **out_pcm, si
     return true;
 }
 
+#ifndef _WIN32
+static void dsp_close_fds_from(int min_fd) {
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, (unsigned int)min_fd, ~0u, 0u) == 0) return;
+#endif
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+    for (int fd = min_fd; fd < (int)max_fd; fd++) {
+        (void)close(fd);
+    }
+}
+
+static void dsp_reap_child(pid_t pid, bool terminate_first) {
+    int status = 0;
+    if (terminate_first) {
+        (void)kill(pid, SIGTERM);
+        int64_t deadline = rosie_time_monotonic_us() + 500000LL;
+        for (;;) {
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r == pid) return;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return;
+            }
+            if (rosie_time_monotonic_us() >= deadline) {
+                (void)kill(pid, SIGKILL);
+                break;
+            }
+            rosie_sleep_ms(10);
+        }
+    }
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+#endif
+
 bool rosie_meeting_decode_audio_file(const char *path, float **out_pcm, size_t *out_len) {
     if (!path || !*path || !out_pcm || !out_len) return false;
     *out_pcm = NULL;
     *out_len = 0;
+
+    /* 0. Regular-file gate before any read/decode (blocks /dev/zero, FIFOs, and non-files!) */
+#ifndef _WIN32
+    struct stat pre_st;
+    if (stat(path, &pre_st) != 0 || !S_ISREG(pre_st.st_mode) || pre_st.st_size <= 0) {
+        return false;
+    }
+#endif
 
     /* 1. Try native .vma archive directly */
     if (rosie_str_ends_with(path, ".vma")) {
         return rosie_opus_archive_read_range(path, 0, 0, out_pcm, out_len);
     }
 
-    /* 2. Try native zero-dependency WAV reader first */
-    size_t fsz = 0;
-    char *raw = rosie_fs_read_file(path, &fsz);
-    if (raw) {
-        bool ok = decode_wav_native((const uint8_t *)raw, fsz, out_pcm, out_len);
-        free(raw);
-        if (ok) return true;
+    /* 2. Try native zero-dependency WAV reader first (capped at 256 MiB in-memory) */
+#ifndef _WIN32
+    if (pre_st.st_size >= 44 && pre_st.st_size <= (off_t)(256LL * 1024LL * 1024LL))
+#endif
+    {
+        size_t fsz = 0;
+        char *raw = rosie_fs_read_file(path, &fsz);
+        if (raw) {
+            bool ok = decode_wav_native((const uint8_t *)raw, fsz, out_pcm, out_len);
+            free(raw);
+            if (ok) return true;
+        }
     }
 
-    /* 3. Fallback to ffmpeg pipe for MP3 / M4A / OGG / OPUS / MP4 / MKV / WEBM */
-    RosieStr cmd;
-    rosie_str_init(&cmd, strlen(path) + 96);
+    /* 3. Fallback to ffmpeg for MP3 / M4A / OGG / OPUS / MP4 / MKV / WEBM */
 #ifdef _WIN32
-    rosie_str_append(&cmd, "ffmpeg -v error -i \"");
+    /* Reject cmd.exe shell metacharacters & newlines before spawning ffmpeg. */
     for (const char *p = path; *p; p++) {
-        if (*p == '"') rosie_str_append(&cmd, "\\\"");
-        else           rosie_str_append_char(&cmd, *p);
+        if (*p == '&' || *p == '|' || *p == '>' || *p == '<' ||
+            *p == '^' || *p == '%' || *p == '!' || *p == '"' ||
+            *p == '\r' || *p == '\n') {
+            return false;
+        }
     }
+    RosieStr cmd;
+    rosie_str_init(&cmd, strlen(path) + 128u);
+    rosie_str_append(&cmd, "ffmpeg -nostdin -v error -protocol_whitelist file -i \"file:");
+    rosie_str_append(&cmd, path);
     rosie_str_append(&cmd, "\" -f f32le -ac 1 -ar 16000 pipe:1");
     FILE *pipe = _popen(cmd.data, "rb");
-#else
-    rosie_str_append(&cmd, "ffmpeg -v error -i '");
-    for (const char *p = path; *p; p++) {
-        if (*p == '\'') rosie_str_append(&cmd, "'\\''");
-        else            rosie_str_append_char(&cmd, *p);
-    }
-    rosie_str_append(&cmd, "' -f f32le -ac 1 -ar 16000 pipe:1 2>/dev/null");
-    FILE *pipe = popen(cmd.data, "r");
-#endif
     rosie_str_clear(&cmd);
     if (!pipe) return false;
 
-    size_t cap = 65536;
-    size_t len = 0;
+    size_t cap = 65536u;
+    size_t len = 0u;
     float *pcm = (float *)malloc(cap * sizeof(float));
     if (!pcm) {
-#ifdef _WIN32
         _pclose(pipe);
-#else
-        pclose(pipe);
-#endif
         return false;
     }
 
     float tmp[4096];
-    size_t got = 0;
-    while ((got = fread(tmp, sizeof(float), ROSIE_ARRAY_LEN(tmp), pipe)) > 0) {
+    size_t got = 0u;
+    while (len < ROSIE_MEETING_MAX_DECODE_SAMPLES &&
+           (got = fread(tmp, sizeof(float), ROSIE_ARRAY_LEN(tmp), pipe)) > 0u) {
+        size_t avail = ROSIE_MEETING_MAX_DECODE_SAMPLES - len;
+        if (got > avail) got = avail;
         if (len + got > cap) {
-            size_t next = cap * 2;
-            while (next < len + got) next *= 2;
+            size_t next = cap * 2u;
+            while (next < len + got) next *= 2u;
+            if (next > ROSIE_MEETING_MAX_DECODE_SAMPLES) next = ROSIE_MEETING_MAX_DECODE_SAMPLES;
             float *grown = (float *)realloc(pcm, next * sizeof(float));
             if (!grown) break;
             pcm = grown;
@@ -858,11 +952,130 @@ bool rosie_meeting_decode_audio_file(const char *path, float **out_pcm, size_t *
         memcpy(pcm + len, tmp, got * sizeof(float));
         len += got;
     }
-
-#ifdef _WIN32
     _pclose(pipe);
 #else
-    pclose(pipe);
+    /* Direct fork()+execvp() — ZERO shell invocation, regular files only, file: protocol lock. */
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return false;
+
+    char *file_uri = rosie_asprintf("file:%s", resolved);
+    if (!file_uri) return false;
+
+    int pfd[2] = { -1, -1 };
+#ifdef __linux__
+    if (pipe2(pfd, O_CLOEXEC) != 0) {
+        free(file_uri);
+        return false;
+    }
+#else
+    if (pipe(pfd) != 0) {
+        free(file_uri);
+        return false;
+    }
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+#endif
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        free(file_uri);
+        return false;
+    }
+    if (pid == 0) {
+        int devnull_r = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (devnull_r >= 0) {
+            (void)dup2(devnull_r, STDIN_FILENO);
+            if (devnull_r > 2) close(devnull_r);
+        }
+        int devnull_w = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (devnull_w >= 0) {
+            (void)dup2(devnull_w, STDERR_FILENO);
+            if (devnull_w > 2) close(devnull_w);
+        }
+        (void)dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        dsp_close_fds_from(3);
+
+        char *argv[] = {
+            "ffmpeg",
+            "-nostdin",
+            "-v", "error",
+            "-protocol_whitelist", "file",
+            "-i", file_uri,
+            "-f", "f32le",
+            "-ac", "1",
+            "-ar", "16000",
+            "pipe:1",
+            NULL
+        };
+        execvp("ffmpeg", argv);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    free(file_uri);
+
+    size_t cap = 65536u;
+    size_t len = 0u;
+    float *pcm = (float *)malloc(cap * sizeof(float));
+    if (!pcm) {
+        close(pfd[0]);
+        dsp_reap_child(pid, true);
+        return false;
+    }
+
+    uint8_t rbuf[16384];
+    size_t rem = 0u;
+    bool hit_cap = false;
+    for (;;) {
+        ssize_t nrd = read(pfd[0], rbuf + rem, sizeof(rbuf) - rem);
+        if (nrd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (nrd == 0) break;
+        size_t total_b = rem + (size_t)nrd;
+        size_t got = total_b / sizeof(float);
+        rem = total_b % sizeof(float);
+
+        if (got > 0u) {
+            size_t avail = ROSIE_MEETING_MAX_DECODE_SAMPLES - len;
+            if (got > avail) {
+                got = avail;
+                hit_cap = true;
+            }
+            if (len + got > cap) {
+                size_t next = cap * 2u;
+                while (next < len + got) next *= 2u;
+                if (next > ROSIE_MEETING_MAX_DECODE_SAMPLES) next = ROSIE_MEETING_MAX_DECODE_SAMPLES;
+                float *grown = (float *)realloc(pcm, next * sizeof(float));
+                if (!grown) {
+                    hit_cap = true;
+                    break;
+                }
+                pcm = grown;
+                cap = next;
+            }
+            memcpy(pcm + len, rbuf, got * sizeof(float));
+            len += got;
+        }
+        if (rem > 0u && !hit_cap) {
+            memmove(rbuf, rbuf + (total_b - rem), rem);
+        }
+        if (hit_cap || len >= ROSIE_MEETING_MAX_DECODE_SAMPLES) {
+            hit_cap = true;
+            break;
+        }
+    }
+
+    close(pfd[0]);
+    dsp_reap_child(pid, hit_cap);
 #endif
 
     if (len == 0) {

@@ -126,6 +126,12 @@ char *rosie_wf_state_default_dir(void) {
 
 char *rosie_wf_state_path_for_slug(const char *slug) {
     if (!slug || !*slug) return NULL;
+    if (strcmp(slug, ".") == 0 || strcmp(slug, "..") == 0) return NULL;
+    for (const char *p = slug; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '/' || c == '\\' || c < 0x20u || c == 0x7Fu) return NULL;
+        if (p[0] == '.' && p[1] == '.') return NULL;
+    }
     char *sdir = rosie_wf_state_default_dir();
     if (!sdir) return NULL;
     char fname[96];

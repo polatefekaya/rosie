@@ -1,8 +1,16 @@
 /* Pure C17 Cross-Platform Sockets + mbedTLS 3.x TLS 1.3 Layer. */
+#ifdef __linux__
+#  ifndef _GNU_SOURCE
+#    define _GNU_SOURCE
+#  endif
+#endif
+
 #include "rosie_tls.h"
 #include "rosie_base.h"
+#include "rosie_pqc.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,19 +51,10 @@
 #include <psa/crypto.h>
 #endif
 
-static bool g_net_inited = false;
-
-static void bytes_to_hex(const uint8_t *in, size_t n, char *out) {
-    static const char kHex[] = "0123456789abcdef";
-    for (size_t i = 0; i < n; i++) {
-        out[i * 2u]      = kHex[(in[i] >> 4) & 0xFu];
-        out[i * 2u + 1u] = kHex[in[i] & 0xFu];
-    }
-    out[n * 2u] = '\0';
-}
+static _Atomic bool g_net_inited = false;
 
 bool rosie_net_init(void) {
-    if (g_net_inited) return true;
+    if (atomic_load_explicit(&g_net_inited, memory_order_acquire)) return true;
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
@@ -65,7 +64,7 @@ bool rosie_net_init(void) {
 #ifdef ROSIE_HAS_TLS
     if (psa_crypto_init() != PSA_SUCCESS) return false;
 #endif
-    g_net_inited = true;
+    atomic_store_explicit(&g_net_inited, true, memory_order_release);
     return true;
 }
 
@@ -89,11 +88,39 @@ bool rosie_tls_random_bytes(uint8_t *out, size_t len) {
     }
     return false;
 #else
-    FILE *f = fopen("/dev/urandom", "rb");
-    if (!f) return false;
-    size_t got = fread(out, 1, len, f);
-    fclose(f);
-    return got == len;
+    int flags = O_RDONLY;
+#  ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#  endif
+    int fd = -1;
+    do {
+        fd = open("/dev/urandom", flags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+#  ifndef O_CLOEXEC
+    {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#  endif
+    size_t got = 0u;
+    while (got < len) {
+        ssize_t n = read(fd, out + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            rosie_secure_zero(out, len);
+            return false;
+        }
+        if (n == 0) {
+            close(fd);
+            rosie_secure_zero(out, len);
+            return false;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    return true;
 #endif
 }
 
@@ -101,7 +128,8 @@ bool rosie_tls_generate_token(char out_hex[65]) {
     if (!out_hex) return false;
     uint8_t raw[32];
     if (!rosie_tls_random_bytes(raw, sizeof(raw))) return false;
-    bytes_to_hex(raw, sizeof(raw), out_hex);
+    rosie_hex_encode(raw, sizeof(raw), out_hex);
+    rosie_secure_zero(raw, sizeof(raw));
     return true;
 }
 
@@ -122,23 +150,25 @@ bool rosie_tls_const_time_eq(const char *a, const char *b) {
     return diff == 0 && la > 0;
 }
 
-static bool const_time_hex_eq(const char *a, const char *b) {
-    if (!a || !b) return false;
-    size_t la = strlen(a);
-    size_t lb = strlen(b);
-    size_t max_len = (la > lb) ? la : lb;
-    volatile uint8_t diff = (uint8_t)(la ^ lb);
-    for (size_t i = 0; i < max_len; i++) {
-        uint8_t ca = (i < la) ? (uint8_t)a[i] : 0u;
-        uint8_t cb = (i < lb) ? (uint8_t)b[i] : 0u;
-        if (ca >= 'A' && ca <= 'F') ca = (uint8_t)(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'F') cb = (uint8_t)(cb - 'A' + 'a');
-        diff |= (uint8_t)(ca ^ cb);
-    }
-    return diff == 0 && la > 0;
+/* ---------- Cross-platform socket primitives ---------- */
+
+#ifndef _WIN32
+static void posix_set_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
 }
 
-/* ---------- Cross-platform socket primitives ---------- */
+static int posix_socket_cloexec(int domain, int type, int proto) {
+#  ifdef SOCK_CLOEXEC
+    int s = socket(domain, type | SOCK_CLOEXEC, proto);
+    if (s >= 0) return s;
+    if (errno != EINVAL && errno != EPROTOTYPE) return -1;
+#  endif
+    int s2 = socket(domain, type, proto);
+    if (s2 >= 0) posix_set_cloexec(s2);
+    return s2;
+}
+#endif
 
 static void tune_tcp_socket(RosieSocket fd) {
     int one = 1;
@@ -188,8 +218,22 @@ bool rosie_sock_wait_io(RosieSocket fd, bool want_read, bool want_write, int tim
     memset(&pfd, 0, sizeof(pfd));
     pfd.fd     = fd;
     pfd.events = (short)((want_read ? POLLIN : 0) | (want_write ? POLLOUT : 0));
-    int rc = poll(&pfd, 1, timeout_ms);
-    return rc > 0;
+    int64_t deadline = (timeout_ms > 0)
+        ? (rosie_time_monotonic_us() + (int64_t)timeout_ms * 1000LL)
+        : 0;
+    int rem_ms = timeout_ms;
+    for (;;) {
+        int rc = poll(&pfd, 1, rem_ms);
+        if (rc < 0 && errno == EINTR) {
+            if (timeout_ms > 0) {
+                int64_t rem_us = deadline - rosie_time_monotonic_us();
+                if (rem_us <= 0) return false;
+                rem_ms = (int)((rem_us + 999LL) / 1000LL);
+            }
+            continue;
+        }
+        return rc > 0;
+    }
 #endif
 }
 
@@ -223,7 +267,7 @@ RosieSocket rosie_sock_listen(const char *bind_addr, int port, int *actual_port_
         }
         closesocket(s);
 #else
-        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        int s = posix_socket_cloexec(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s < 0) continue;
         int one = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -265,7 +309,16 @@ RosieSocket rosie_sock_accept(RosieSocket listen_fd, char *peer_ip_out, size_t p
     if (c == INVALID_SOCKET) return ROSIE_INVALID_SOCKET;
     RosieSocket fd = (RosieSocket)c;
 #else
+#  if defined(__linux__) && defined(SOCK_CLOEXEC)
+    int c = accept4(listen_fd, (struct sockaddr *)&ss, &sslen, SOCK_CLOEXEC);
+    if (c < 0 && errno == ENOSYS) {
+        c = accept(listen_fd, (struct sockaddr *)&ss, &sslen);
+        if (c >= 0) posix_set_cloexec(c);
+    }
+#  else
     int c = accept(listen_fd, (struct sockaddr *)&ss, &sslen);
+    if (c >= 0) posix_set_cloexec(c);
+#  endif
     if (c < 0) return ROSIE_INVALID_SOCKET;
     RosieSocket fd = c;
 #endif
@@ -306,7 +359,7 @@ RosieSocket rosie_sock_connect(const char *host, int port, int timeout_ms) {
         if (s == INVALID_SOCKET) continue;
         RosieSocket cand = (RosieSocket)s;
 #else
-        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        int s = posix_socket_cloexec(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s < 0) continue;
         RosieSocket cand = s;
 #endif
@@ -355,7 +408,7 @@ bool rosie_net_local_ipv4(char *out, size_t cap) {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s == INVALID_SOCKET) return false;
 #else
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    int s = posix_socket_cloexec(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return false;
 #endif
     struct sockaddr_in dst;
@@ -472,6 +525,22 @@ char *rosie_tls_default_cert_dir(void) {
 
 #ifdef ROSIE_HAS_TLS
 
+static bool const_time_hex_eq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    size_t max_len = (la > lb) ? la : lb;
+    volatile uint8_t diff = (uint8_t)(la ^ lb);
+    for (size_t i = 0; i < max_len; i++) {
+        uint8_t ca = (i < la) ? (uint8_t)a[i] : 0u;
+        uint8_t cb = (i < lb) ? (uint8_t)b[i] : 0u;
+        if (ca >= 'A' && ca <= 'F') ca = (uint8_t)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'F') cb = (uint8_t)(cb - 'A' + 'a');
+        diff |= (uint8_t)(ca ^ cb);
+    }
+    return diff == 0 && la > 0;
+}
+
 struct RosieTlsServerCtx {
     mbedtls_ssl_config       conf;
     mbedtls_x509_crt         srvcert;
@@ -546,7 +615,7 @@ static bool compute_crt_sha256_hex(const mbedtls_x509_crt *crt, char out_hex[65]
     if (!crt || !crt->raw.p || crt->raw.len == 0 || !out_hex) return false;
     uint8_t digest[32];
     if (mbedtls_sha256(crt->raw.p, crt->raw.len, digest, 0) != 0) return false;
-    bytes_to_hex(digest, sizeof(digest), out_hex);
+    rosie_hex_encode(digest, sizeof(digest), out_hex);
     return true;
 }
 
@@ -640,13 +709,12 @@ bool rosie_tls_ensure_server_cert(
         goto cleanup;
     }
 
-    if (!rosie_fs_write_atomic(key_path, (const char *)key_pem, strlen((const char *)key_pem))) {
+    if (!rosie_fs_write_atomic_mode(key_path, (const char *)key_pem,
+                                    strlen((const char *)key_pem), 0600u)) {
         goto cleanup;
     }
-#ifndef _WIN32
-    chmod(key_path, 0600);
-#endif
-    if (!rosie_fs_write_atomic(cert_path, (const char *)crt_pem, strlen((const char *)crt_pem))) {
+    if (!rosie_fs_write_atomic_mode(cert_path, (const char *)crt_pem,
+                                    strlen((const char *)crt_pem), 0644u)) {
         goto cleanup;
     }
 
@@ -662,7 +730,7 @@ bool rosie_tls_ensure_server_cert(
     }
 
 cleanup:
-    memset(key_pem, 0, sizeof(key_pem));
+    rosie_secure_zero(key_pem, sizeof(key_pem));
     mbedtls_x509write_crt_free(&crt);
     mbedtls_pk_free(&key);
     mbedtls_ctr_drbg_free(&ctr_drbg);

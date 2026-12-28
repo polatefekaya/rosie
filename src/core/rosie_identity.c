@@ -10,7 +10,9 @@
 #define ROSIE_ID_DEFAULT_IDLE_MS     600000LL /* 10 minutes */
 #define ROSIE_ID_SHORT_CUE_GRACE_MS   20000LL /* 20 seconds */
 #define ROSIE_ID_CO_OCCUPY_HOLD_MS    90000LL /* 90 seconds */
+#define ROSIE_ID_SWITCH_TTL_MS        30000LL /* 30 seconds */
 #define ROSIE_ID_TIER2_TTL_MS         45000LL /* 45 seconds */
+#define ROSIE_ID_TIER2_MAX_ATTEMPTS       3u
 
 /* ---------- Internal Helpers ---------- */
 
@@ -19,6 +21,7 @@ static void clear_tier2(RosieSessionAuth *a) {
     rosie_secure_zero(a->tier2_code, sizeof(a->tier2_code));
     a->tier2_active     = false;
     a->tier2_expires_ms = 0;
+    a->tier2_attempts   = 0u;
     a->tier2_desc[0]    = '\0';
 }
 
@@ -114,7 +117,12 @@ static void copy_spk_prefs(const RosieSpkIdResult *spk, RosieTurnOutcome *out) {
 static void finalize_outcome(const RosieSessionAuth *a,
                              const RosieTurnInput   *in,
                              RosieTurnOutcome       *out) {
-    out->authz.incognito = a->privacy.incognito;
+    /* Propagate incognito, Auto-Hush, and panic lock into authz.incognito (fail closed on disk writes). */
+    out->authz.incognito = !rosie_privacy_allows_disk_write(&a->privacy);
+    /* Honor guest sandbox disable setting: strip all capabilities on sandbox turns. */
+    if (!a->allow_guest_sandbox && out->effective_role == ROSIE_ROLE_SANDBOX) {
+        out->authz.caps_mask = 0u;
+    }
     out->tts_gain = rosie_privacy_tts_gain(&a->privacy,
                                            in->local_hour,
                                            in->mic_rms,
@@ -193,9 +201,15 @@ void rosie_identity_eval_turn(RosieSessionAuth     *a,
 
     rosie_authz_ctx_init(&out->authz, "sandbox", ROSIE_ROLE_SANDBOX, a->data_dir);
 
-    /* Expire stale Tier-2 challenge cleanly before evaluating the turn. */
+    /* Expire stale Tier-2 challenge and pending switch offers cleanly before evaluating the turn. */
     if (a->tier2_active && in->now_ms >= a->tier2_expires_ms) {
         clear_tier2(a);
+    }
+    if (a->pending_switch_target[0] != '\0' &&
+        (a->pending_switch_ts_ms <= 0 ||
+         in->now_ms < a->pending_switch_ts_ms ||
+         (in->now_ms - a->pending_switch_ts_ms) > ROSIE_ID_SWITCH_TTL_MS)) {
+        clear_pending_switch(a);
     }
 
     /* 1. Idle TTL check: drop expired session back to sandbox. */
@@ -250,18 +264,33 @@ void rosie_identity_eval_turn(RosieSessionAuth     *a,
         return;
     }
 
-    /* 5. Short cue (< 1.2 s): NEVER switch, elevate, or adapt; inherit owner only within 20 s. */
+    /* 5. Short cue (< 1.2 s): NEVER switch, elevate, or adapt; inherit owner ONLY when
+     *    the room is NOT co-occupied, the speaker is NOT a contact, the immediately preceding
+     *    turn belonged to the active session owner, and within the 20 s grace window.
+     *    Short-cue turns NEVER carry private-file, destructive, or Tier-2/privileged caps. */
     if (spk->duration_s < 1.2f) {
-        if (a->session_owner[0] &&
-            in->now_ms >= a->last_turn_ms &&
-            (in->now_ms - a->last_turn_ms) <= ROSIE_ID_SHORT_CUE_GRACE_MS) {
+        bool can_inherit_short = a->session_owner[0] != '\0' &&
+                                 !rosie_privacy_is_co_occupied(&a->privacy, in->now_ms) &&
+                                 spk->role != ROSIE_ROLE_CONTACT &&
+                                 a->last_turn_role != ROSIE_ROLE_CONTACT &&
+                                 a->last_turn_speaker[0] != '\0' &&
+                                 rosie_str_ieq(a->last_turn_speaker, a->session_owner) &&
+                                 in->now_ms >= a->last_turn_ms &&
+                                 (in->now_ms - a->last_turn_ms) <= ROSIE_ID_SHORT_CUE_GRACE_MS;
+        if (can_inherit_short) {
             rosie_strlcpy(out->turn_speaker, a->session_owner, sizeof(out->turn_speaker));
             out->turn_role      = a->session_owner_role;
             out->effective_role = a->session_owner_role;
             rosie_authz_ctx_init(&out->authz, a->session_owner, a->session_owner_role, a->data_dir);
-            if (rosie_privacy_is_co_occupied(&a->privacy, in->now_ms)) {
-                out->prefer_silent_display = true;
-            }
+            const uint32_t short_cue_strip = ROSIE_CAP_FILES_PRIVATE |
+                                             ROSIE_CAP_OS_WRITE |
+                                             ROSIE_CAP_TERMINAL |
+                                             ROSIE_CAP_DESKTOP_ACT |
+                                             ROSIE_CAP_WORKFLOW |
+                                             ROSIE_CAP_IOT |
+                                             ROSIE_CAP_ADMIN;
+            out->authz.caps_mask &= ~short_cue_strip;
+            out->authz.tier2_confirmed = false;
         }
         out->allow_voiceprint_adapt = false;
         out->should_offer_switch    = false;
@@ -368,7 +397,9 @@ void rosie_identity_eval_turn(RosieSessionAuth     *a,
 
         rosie_strlcpy(out->turn_speaker, spk->name, sizeof(out->turn_speaker));
         out->turn_role = spk->role;
-        rosie_authz_ctx_init(&out->authz, a->session_owner, a->session_owner_role, a->data_dir);
+        /* Bind authz identity to the co-speaker (`spk->name`), NEVER `a->session_owner`, so
+         * co-speakers can never read or mutate the Owner's private chats or scoped state. */
+        rosie_authz_ctx_init(&out->authz, spk->name, a->session_owner_role, a->data_dir);
         rosie_authz_apply_copresence_cap(&out->authz, spk->role);
         out->effective_role         = out->authz.role;
         out->is_co_speaker          = true;
@@ -444,6 +475,12 @@ bool rosie_identity_confirm_switch(RosieSessionAuth *a,
     if (!a || !confirmed_by_speaker || !*confirmed_by_speaker) return false;
     if (a->meeting_active || a->privacy.locked) return false;
     if (a->pending_switch_target[0] == '\0') return false;
+    if (a->pending_switch_ts_ms <= 0 ||
+        now_ms < a->pending_switch_ts_ms ||
+        (now_ms - a->pending_switch_ts_ms) > ROSIE_ID_SWITCH_TTL_MS) {
+        clear_pending_switch(a);
+        return false;
+    }
     if (!rosie_str_ieq(confirmed_by_speaker, a->pending_switch_target)) return false;
     if (a->pending_switch_role != ROSIE_ROLE_OWNER &&
         a->pending_switch_role != ROSIE_ROLE_TRUSTED) {
@@ -485,7 +522,7 @@ bool rosie_identity_start_tier2_challenge(RosieSessionAuth *a,
                                           int64_t           now_ms,
                                           char              code_out[8]) {
     if (code_out) code_out[0] = '\0';
-    if (!a) return false;
+    if (!a || a->privacy.locked || a->meeting_active || a->playback_active) return false;
 
     /* Unbiased rejection sampling in [0..59999] -> uniform 0000..9999 via CSPRNG. */
     uint16_t raw = 0u;
@@ -511,6 +548,7 @@ bool rosie_identity_start_tier2_challenge(RosieSessionAuth *a,
     snprintf(a->tier2_code, sizeof(a->tier2_code), "%04u", pin);
     a->tier2_active     = true;
     a->tier2_expires_ms = now_ms + ROSIE_ID_TIER2_TTL_MS;
+    a->tier2_attempts   = 0u;
     rosie_strlcpy(a->tier2_desc, action_desc ? action_desc : "", sizeof(a->tier2_desc));
     if (code_out) {
         rosie_strlcpy(code_out, a->tier2_code, 8u);
@@ -518,43 +556,46 @@ bool rosie_identity_start_tier2_challenge(RosieSessionAuth *a,
     return true;
 }
 
-static char match_spoken_digit_word(const char *tok) {
+static char match_spoken_digit_word(const char *tok, bool *is_ambiguous_out) {
+    if (is_ambiguous_out) *is_ambiguous_out = false;
     typedef struct {
         const char *word;
         char        digit;
+        bool        ambiguous;
     } DigitWord;
 
     static const DigitWord k_words[] = {
-        { "zero",             '0' },
-        { "oh",               '0' },
-        { "s\xc4\xb1""f\xc4\xb1r", '0' }, /* sıfır */
-        { "sifir",            '0' },
-        { "one",              '1' },
-        { "bir",              '1' },
-        { "two",              '2' },
-        { "iki",              '2' },
-        { "three",            '3' },
-        { "\xc3\xbc\xc3\xa7", '3' },      /* üç */
-        { "uc",               '3' },
-        { "four",             '4' },
-        { "d\xc3\xb6rt",      '4' },      /* dört */
-        { "dort",             '4' },
-        { "five",             '5' },
-        { "be\xc5\x9f",       '5' },      /* beş */
-        { "bes",              '5' },
-        { "six",              '6' },
-        { "alt\xc4\xb1",      '6' },      /* altı */
-        { "alti",             '6' },
-        { "seven",            '7' },
-        { "yedi",             '7' },
-        { "eight",            '8' },
-        { "sekiz",            '8' },
-        { "nine",             '9' },
-        { "dokuz",            '9' }
+        { "zero",             '0', false },
+        { "oh",               '0', true  },
+        { "s\xc4\xb1""f\xc4\xb1r", '0', false }, /* sıfır */
+        { "sifir",            '0', false },
+        { "one",              '1', false },
+        { "bir",              '1', true  },
+        { "two",              '2', false },
+        { "iki",              '2', false },
+        { "three",            '3', false },
+        { "\xc3\xbc\xc3\xa7", '3', false },      /* üç */
+        { "uc",               '3', false },
+        { "four",             '4', false },
+        { "d\xc3\xb6rt",      '4', false },      /* dört */
+        { "dort",             '4', false },
+        { "five",             '5', false },
+        { "be\xc5\x9f",       '5', false },      /* beş */
+        { "bes",              '5', false },
+        { "six",              '6', false },
+        { "alt\xc4\xb1",      '6', false },      /* altı */
+        { "alti",             '6', false },
+        { "seven",            '7', false },
+        { "yedi",             '7', false },
+        { "eight",            '8', false },
+        { "sekiz",            '8', false },
+        { "nine",             '9', false },
+        { "dokuz",            '9', false }
     };
 
     for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_words); i++) {
         if (strcmp(tok, k_words[i].word) == 0) {
+            if (is_ambiguous_out) *is_ambiguous_out = k_words[i].ambiguous;
             return k_words[i].digit;
         }
     }
@@ -562,13 +603,24 @@ static char match_spoken_digit_word(const char *tok) {
 }
 
 /* Extract ASCII digits and EN/TR spoken digit words into `digits_out[0..cap-1]`.
+ * Ambiguous spoken words ("bir", "oh") only map to digits when adjacent to another digit
+ * token (numeric context), preventing false matches on phrases like "bir saniye" or "oh no".
  * Returns exact total digit count encountered (may exceed `cap` to reject digit stuffing). */
 static size_t extract_challenge_digits(const char *input, char *digits_out, size_t cap) {
     if (!input || !*input) return 0u;
     char *lc = rosie_utf8_tolower(input);
     if (!lc) return 0u;
 
-    size_t total = 0u;
+    enum { TOK_OTHER = 0, TOK_HARD_DIGIT = 1, TOK_AMBIG_DIGIT = 2 };
+    typedef struct {
+        uint8_t kind;
+        char    digits[16];
+        size_t  ndigits;
+    } ChallengeTok;
+
+    ChallengeTok toks[64];
+    size_t ntok = 0u;
+    size_t overflow_digits = 0u;
     const char *p = lc;
     char tok[32];
 
@@ -599,22 +651,53 @@ static size_t extract_challenge_digits(const char *input, char *digits_out, size
         }
         tok[tlen] = '\0';
 
+        ChallengeTok ct;
+        memset(&ct, 0, sizeof(ct));
         if (has_ascii_digit) {
+            ct.kind = TOK_HARD_DIGIT;
             for (size_t i = 0u; i < tlen; i++) {
                 if (tok[i] >= '0' && tok[i] <= '9') {
-                    if (total < cap) digits_out[total] = tok[i];
-                    total++;
+                    if (ct.ndigits < sizeof(ct.digits)) ct.digits[ct.ndigits] = tok[i];
+                    ct.ndigits++;
                 }
             }
         } else {
-            char d = match_spoken_digit_word(tok);
+            bool ambig = false;
+            char d = match_spoken_digit_word(tok, &ambig);
             if (d != '\0') {
-                if (total < cap) digits_out[total] = d;
-                total++;
+                ct.kind = ambig ? TOK_AMBIG_DIGIT : TOK_HARD_DIGIT;
+                ct.digits[0] = d;
+                ct.ndigits   = 1u;
             }
+        }
+
+        if (ntok < ROSIE_ARRAY_LEN(toks)) {
+            toks[ntok++] = ct;
+        } else if (ct.kind == TOK_HARD_DIGIT) {
+            overflow_digits += ct.ndigits;
         }
     }
 
+    size_t total = 0u;
+    for (size_t i = 0u; i < ntok; i++) {
+        if (toks[i].kind == TOK_OTHER) continue;
+        if (toks[i].kind == TOK_AMBIG_DIGIT) {
+            bool left_num  = (i > 0u && toks[i - 1u].kind != TOK_OTHER);
+            bool right_num = (i + 1u < ntok && toks[i + 1u].kind != TOK_OTHER);
+            if (!left_num && !right_num) continue;
+        }
+        size_t stored = toks[i].ndigits < sizeof(toks[i].digits) ? toks[i].ndigits : sizeof(toks[i].digits);
+        for (size_t j = 0u; j < stored; j++) {
+            if (total < cap) digits_out[total] = toks[i].digits[j];
+            total++;
+        }
+        if (toks[i].ndigits > stored) {
+            total += (toks[i].ndigits - stored);
+        }
+    }
+    total += overflow_digits;
+
+    rosie_secure_zero(toks, sizeof(toks));
     rosie_secure_zero(lc, strlen(lc));
     free(lc);
     return total;
@@ -626,6 +709,7 @@ bool rosie_identity_verify_tier2_challenge(RosieSessionAuth *a,
                                            bool              physical_or_mobile_confirm,
                                            int64_t           now_ms) {
     if (!a || !a->tier2_active) return false;
+    if (a->privacy.locked || a->meeting_active || a->playback_active) return false;
 
     /* Enforce 45 s TTL strictly and wipe expired codes immediately. */
     if (now_ms >= a->tier2_expires_ms) {
@@ -646,7 +730,13 @@ bool rosie_identity_verify_tier2_challenge(RosieSessionAuth *a,
     bool match = (got == 4u) && rosie_ct_memeq(digits, a->tier2_code, 4u);
     rosie_secure_zero(digits, sizeof(digits));
 
-    if (!match) return false;
+    if (!match) {
+        a->tier2_attempts++;
+        if (a->tier2_attempts >= ROSIE_ID_TIER2_MAX_ATTEMPTS) {
+            clear_tier2(a);
+        }
+        return false;
+    }
 
     /* Single-use: consume and wipe the challenge immediately upon verification. */
     clear_tier2(a);

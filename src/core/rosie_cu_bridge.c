@@ -521,17 +521,16 @@ static void close_client(BrClient *c) {
     c->fd = ROSIE_INVALID_SOCKET;
 }
 
-static bool extract_ws_key_header(const char *headers, char *out, size_t cap) {
+static bool extract_http_header_ci(const char *headers, const char *name_lc, char *out, size_t cap) {
     const char *p = headers;
-    static const char k_name[] = "sec-websocket-key";
-    size_t nlen = sizeof(k_name) - 1u;
+    size_t nlen = strlen(name_lc);
     while (p && *p) {
         const char *eol = strstr(p, "\r\n");
         size_t llen = eol ? (size_t)(eol - p) : strlen(p);
-        if (llen > nlen + 1u) {
+        if (llen >= nlen + 1u) {
             bool match = true;
             for (size_t i = 0u; i < nlen; i++) {
-                if (tolower((unsigned char)p[i]) != k_name[i]) { match = false; break; }
+                if (tolower((unsigned char)p[i]) != name_lc[i]) { match = false; break; }
             }
             if (match && p[nlen] == ':') {
                 const char *val = p + nlen + 1u;
@@ -539,15 +538,19 @@ static bool extract_ws_key_header(const char *headers, char *out, size_t cap) {
                 while (rem > 0u && (*val == ' ' || *val == '\t')) { val++; rem--; }
                 while (rem > 0u && (val[rem - 1u] == ' ' || val[rem - 1u] == '\t')) rem--;
                 size_t cp = (rem < cap - 1u) ? rem : (cap - 1u);
-                memcpy(out, val, cp);
+                if (cp > 0u) memcpy(out, val, cp);
                 out[cp] = '\0';
-                return cp > 0u;
+                return true;
             }
         }
         if (!eol) break;
         p = eol + 2;
     }
     return false;
+}
+
+static bool extract_ws_key_header(const char *headers, char *out, size_t cap) {
+    return extract_http_header_ci(headers, "sec-websocket-key", out, cap) && out[0] != '\0';
 }
 
 static bool step_client_handshake(BrClient *c) {
@@ -591,6 +594,21 @@ static bool step_client_handshake(BrClient *c) {
             fprintf(stderr, "rosie-bridge: handshake non-GET (fd=%d head=\"%.60s\")\n", (int)c->fd, c->hs_buf);
             fflush(stderr);
             return false;
+        }
+
+        /* CSWSH defense: if a browser Origin header is present, ONLY allow extension / IDE origins. */
+        char origin[256] = "";
+        if (extract_http_header_ci(c->hs_buf, "origin", origin, sizeof(origin))) {
+            bool origin_ok = rosie_str_starts_with_ci(origin, "chrome-extension://") ||
+                             rosie_str_starts_with_ci(origin, "moz-extension://") ||
+                             rosie_str_starts_with_ci(origin, "safari-web-extension://") ||
+                             rosie_str_starts_with_ci(origin, "vscode-webview://");
+            if (!origin_ok) {
+                fprintf(stderr, "rosie-bridge: rejected disallowed Origin=\"%.80s\" (fd=%d)\n",
+                        origin, (int)c->fd);
+                fflush(stderr);
+                return false;
+            }
         }
 
         char key[128] = "";

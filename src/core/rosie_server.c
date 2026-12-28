@@ -4,6 +4,9 @@
 #include "rosie_base.h"
 #include "rosie_codec.h"
 #include "rosie_history.h"
+#include "rosie_pq_session.h"
+#include "rosie_pqc.h"
+#include "rosie_privacy.h"
 #include "rosie_prompt.h"
 #include "rosie_tls.h"
 #include "rosie_vwp.h"
@@ -110,6 +113,33 @@ static void srv_thread_join(SrvThread *t) {
 
 /* ---------- Server Client & Session Structures ---------- */
 
+#define ROSIE_SERVER_AUTH_DEADLINE_US  (10LL * 1000LL * 1000LL)
+#define ROSIE_SERVER_MAX_PENDING_JOBS  32u
+
+typedef struct {
+    atomic_bool cancelled;
+    atomic_int  refcount;
+} JobCancelToken;
+
+static JobCancelToken *cancel_tok_create(void) {
+    JobCancelToken *t = (JobCancelToken *)calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    atomic_store(&t->cancelled, false);
+    atomic_store(&t->refcount, 1);
+    return t;
+}
+
+static JobCancelToken *cancel_tok_ref(JobCancelToken *t) {
+    if (t) atomic_fetch_add(&t->refcount, 1);
+    return t;
+}
+
+static void cancel_tok_unref(JobCancelToken *t) {
+    if (t && atomic_fetch_sub(&t->refcount, 1) == 1) {
+        free(t);
+    }
+}
+
 typedef enum {
     CLI_STATE_TLS_HS = 0,
     CLI_STATE_WS_HS,
@@ -169,6 +199,7 @@ typedef struct {
 
     int64_t            last_preview_us;
     atomic_bool        cancel;
+    JobCancelToken    *cancel_tok;
     atomic_bool        preview_inflight;
 } RemoteSession;
 
@@ -184,6 +215,11 @@ typedef struct {
     char                   device_name[64];
     char                   active_lang[16];
     int64_t                connected_us;
+    RosiePqSession         pq;
+    bool                   pq_active;
+    uint32_t               pq_outer_seq;
+    bool                   is_satellite;
+    char                   sat_room[48];
     RemoteSession          sess;
 } ServerClient;
 
@@ -231,6 +267,7 @@ typedef struct ServerJob {
     bool               commit_phrase;
     float              peak_db_ref;
     float              floor_db_ref;
+    JobCancelToken    *cancel_tok;
     struct ServerJob  *next;
 } ServerJob;
 
@@ -253,6 +290,7 @@ struct RosieServer {
     RosieMutex         job_mu;
     ServerJob         *job_head;
     ServerJob         *job_tail;
+    size_t             job_count;
 
     atomic_bool        stop_flag;
     SrvThread          io_thread;
@@ -328,6 +366,11 @@ static void session_clear_all(RemoteSession *s) {
     atomic_store(&s->bg_inflight, false);
     free(s->pause_buffer);
     s->pause_buffer = NULL;
+    if (s->cancel_tok) {
+        atomic_store(&s->cancel_tok->cancelled, true);
+        cancel_tok_unref(s->cancel_tok);
+        s->cancel_tok = NULL;
+    }
 }
 
 static void job_free(ServerJob *j) {
@@ -339,7 +382,24 @@ static void job_free(ServerJob *j) {
     free(j->llm_user);
     free(j->llm_img);
     free(j->pcm);
+    cancel_tok_unref(j->cancel_tok);
     free(j);
+}
+
+/* Caller MUST hold cli->send_mu. */
+static bool client_send_vwp_locked(ServerClient *cli, const VwpBuf *frame, bool allow_pq_wrap) {
+    if (!cli || !cli->tls || !frame || frame->len == 0) return false;
+    if (allow_pq_wrap && cli->pq_active) {
+        VwpBuf wrapped;
+        vwp_buf_init(&wrapped, frame->len + 64u);
+        uint32_t oseq = ++cli->pq_outer_seq;
+        bool ok = rosie_pq_session_wrap_frame(&cli->pq, oseq, frame->data, frame->len, &wrapped) &&
+                  rosie_ws_send_frame(cli->tls, ROSIE_WS_OP_BINARY, false,
+                                      wrapped.data, wrapped.len, 2500);
+        vwp_buf_clear(&wrapped);
+        return ok;
+    }
+    return rosie_ws_send_frame(cli->tls, ROSIE_WS_OP_BINARY, false, frame->data, frame->len, 2500);
 }
 
 static bool client_send_vwp(RosieServer *srv, uint64_t conn_id, const VwpBuf *frame) {
@@ -357,21 +417,33 @@ static bool client_send_vwp(RosieServer *srv, uint64_t conn_id, const VwpBuf *fr
         return false;
     }
     rosie_mutex_lock(&cli->send_mu);
-    bool ok = rosie_ws_send_frame(cli->tls, ROSIE_WS_OP_BINARY, false, frame->data, frame->len, 2500);
+    bool ok = client_send_vwp_locked(cli, frame, true);
     rosie_mutex_unlock(&cli->send_mu);
     rosie_mutex_unlock(&srv->mu);
     return ok;
 }
 
 static void client_send_vwp_direct(ServerClient *cli, const VwpBuf *frame) {
-    if (!cli || !cli->tls || !frame || frame->len == 0) return;
+    if (!cli || !frame || frame->len == 0) return;
     rosie_mutex_lock(&cli->send_mu);
-    (void)rosie_ws_send_frame(cli->tls, ROSIE_WS_OP_BINARY, false, frame->data, frame->len, 2500);
+    (void)client_send_vwp_locked(cli, frame, true);
     rosie_mutex_unlock(&cli->send_mu);
 }
 
-static void job_enqueue(RosieServer *srv, ServerJob *j) {
+static void client_send_vwp_raw_direct(ServerClient *cli, const VwpBuf *frame) {
+    if (!cli || !frame || frame->len == 0) return;
+    rosie_mutex_lock(&cli->send_mu);
+    (void)client_send_vwp_locked(cli, frame, false);
+    rosie_mutex_unlock(&cli->send_mu);
+}
+
+static bool job_enqueue(RosieServer *srv, ServerJob *j) {
+    if (!srv || !j) return false;
     rosie_mutex_lock(&srv->job_mu);
+    if (srv->job_count >= ROSIE_SERVER_MAX_PENDING_JOBS) {
+        rosie_mutex_unlock(&srv->job_mu);
+        return false;
+    }
     if (j->kind != JOB_PREVIEW) {
         /* Priority: FINAL & BG_CHUNK stay in strict FIFO order ahead of any queued PREVIEW jobs! */
         if (!srv->job_head || srv->job_head->kind == JOB_PREVIEW) {
@@ -391,7 +463,9 @@ static void job_enqueue(RosieServer *srv, ServerJob *j) {
         else srv->job_head = j;
         srv->job_tail = j;
     }
+    srv->job_count++;
     rosie_mutex_unlock(&srv->job_mu);
+    return true;
 }
 
 static ServerJob *job_dequeue(RosieServer *srv) {
@@ -401,6 +475,7 @@ static ServerJob *job_dequeue(RosieServer *srv) {
         srv->job_head = j->next;
         if (!srv->job_head) srv->job_tail = NULL;
         j->next = NULL;
+        if (srv->job_count > 0u) srv->job_count--;
     }
     rosie_mutex_unlock(&srv->job_mu);
     return j;
@@ -847,14 +922,15 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         }
         rosie_mutex_unlock(&srv->mu);
 
-        if (still_active) {
+        atomic_bool fallback_cancel = false;
+        const atomic_bool *cancel_ptr = j->cancel_tok ? &j->cancel_tok->cancelled : &fallback_cancel;
+        if (still_active && !atomic_load(cancel_ptr)) {
             double ms = 0.0;
-            atomic_bool dummy_cancel = false;
             char *raw = srv->hooks.transcribe_audio
                 ? run_transcribe(srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile, NULL, j->is_edit,
-                                 72, &dummy_cancel, NULL, NULL)
-                : rosie_pipeline_transcribe_preview(&cfg, j->pcm, j->pcm_len, j->lang, &dummy_cancel, &ms);
-            if (raw && *raw) {
+                                 72, cancel_ptr, NULL, NULL)
+                : rosie_pipeline_transcribe_preview(&cfg, j->pcm, j->pcm_len, j->lang, cancel_ptr, &ms);
+            if (raw && *raw && !atomic_load(cancel_ptr)) {
                 apply_and_send_expressive_preview(srv, j, raw);
                 if (!srv->hooks.transcribe_audio) {
                     fprintf(stderr, "rosie: net preview done in %.0f ms (phrase=%.1fs, commit=%d, peak=%.1fdB)\n",
@@ -901,16 +977,18 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         }
         rosie_mutex_unlock(&srv->mu);
 
-        atomic_bool dummy_cancel = false;
+        atomic_bool fallback_cancel = false;
+        const atomic_bool *cancel_ptr = j->cancel_tok ? &j->cancel_tok->cancelled : &fallback_cancel;
         char *chunk_raw = NULL;
         char *chunk_clean = NULL;
         double polish_ms = 0.0;
-        if (j->pcm && j->pcm_len > 0 && rosie_pipeline_has_speech(j->pcm, j->pcm_len, 16000, &cfg)) {
+        if (!atomic_load(cancel_ptr) && j->pcm && j->pcm_len > 0 &&
+            rosie_pipeline_has_speech(j->pcm, j->pcm_len, 16000, &cfg)) {
             chunk_raw = run_transcribe(
                 srv, &cfg, j->pcm, j->pcm_len, j->lang, j->app_profile,
-                prev_ctx[0] ? prev_ctx : NULL, false, 384, &dummy_cancel, NULL, NULL
+                prev_ctx[0] ? prev_ctx : NULL, false, 384, cancel_ptr, NULL, NULL
             );
-            if (chunk_raw && *chunk_raw) {
+            if (chunk_raw && *chunk_raw && !atomic_load(cancel_ptr)) {
                 int64_t pt0 = rosie_time_monotonic_us();
                 const RosiePipelineLlmOps *llm_ops = srv->hooks.llm_ops ? srv->hooks.llm_ops
                                                                         : rosie_pipeline_gemma_llm_ops();
@@ -976,6 +1054,14 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         return;
     }
 
+    atomic_bool fallback_cancel = false;
+    const atomic_bool *cancel_ptr = j->cancel_tok ? &j->cancel_tok->cancelled : &fallback_cancel;
+    if (atomic_load(cancel_ptr)) {
+        vwp_buf_clear(&frame);
+        rosie_config_clear(&cfg);
+        return;
+    }
+
     /* Harvest any completed background-chunked prefix & committed_samples from this session */
     size_t committed_off = 0;
     char *bg_prefix = j->committed_prefix;
@@ -1005,7 +1091,6 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
     if (cfg.audio_noise_gate_db > -44.0) cfg.audio_noise_gate_db = -44.0;
 
     StreamDeltaCtx dctx = { .srv = srv, .conn_id = j->conn_id, .session_seq = j->session_seq };
-    atomic_bool cancel = false;
     char *raw = NULL;
     float final_rms = 0.0f, final_pk = 0.0f;
     if (committed_off > j->pcm_len) committed_off = j->pcm_len;
@@ -1021,14 +1106,22 @@ static void execute_job(RosieServer *srv, ServerJob *j) {
         prev_ctx = j->cursor_context;
     }
 
-    if (tail_pcm && tail_len > 0) {
+    if (tail_pcm && tail_len > 0 && !atomic_load(cancel_ptr)) {
         pcm_chunk_rms_peak(tail_pcm, tail_len, &final_rms, &final_pk);
         if (rosie_pipeline_has_speech(tail_pcm, tail_len, 16000, &cfg)) {
             raw = run_transcribe(
                 srv, &cfg, tail_pcm, tail_len, j->lang, j->app_profile, prev_ctx, j->is_edit,
-                512, &cancel, on_pipeline_delta, &dctx
+                512, cancel_ptr, on_pipeline_delta, &dctx
             );
         }
+    }
+
+    if (atomic_load(cancel_ptr)) {
+        free(raw);
+        free(bg_prefix);
+        vwp_buf_clear(&frame);
+        rosie_config_clear(&cfg);
+        return;
     }
 
     const RosiePipelineLlmOps *llm = srv->hooks.llm_ops ? srv->hooks.llm_ops
@@ -1203,7 +1296,13 @@ static void close_client_slot(RosieServer *srv, int idx) {
     rosie_mutex_lock(&c->send_mu);
     RosieTlsConn *tls = c->tls;
     c->tls = NULL;
+    c->pq_active = false;
+    rosie_pq_session_clear(&c->pq);
     rosie_mutex_unlock(&c->send_mu);
+    atomic_store(&c->sess.cancel, true);
+    session_clear_all(&c->sess);
+    c->is_satellite = false;
+    c->sat_room[0]  = '\0';
     c->in_use = false;
     rosie_mutex_unlock(&srv->mu);
 
@@ -1213,7 +1312,6 @@ static void close_client_slot(RosieServer *srv, int idx) {
     }
     if (tls) rosie_tls_close(tls);
     rosie_ws_reader_clear(&c->ws_rx);
-    session_clear_all(&c->sess);
     rosie_mutex_destroy(&c->send_mu);
 }
 
@@ -1276,7 +1374,8 @@ static bool append_session_pcm(RemoteSession *s, const float *samples, size_t n)
     return true;
 }
 
-static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_t *msg, size_t len) {
+static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
+                                  const uint8_t *msg, size_t len, bool from_pq) {
     VwpHeader hdr;
     if (!vwp_decode_header(msg, len, &hdr)) return false;
     const uint8_t *payload = msg + VWP_HDR_SIZE;
@@ -1287,11 +1386,15 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
 
     /* Unauthenticated clients may ONLY send AUTH or PING */
     if (cli->state == CLI_STATE_AUTH_WAIT) {
+        if (from_pq) {
+            vwp_buf_clear(&out);
+            return false;
+        }
         if (hdr.type == VWP_MSG_PING) {
             int64_t cus = 0;
             if (vwp_decode_ping(payload, plen, &cus) &&
                 vwp_encode_pong(&out, hdr.seq, cus, rosie_time_wall_secs() * 1000)) {
-                client_send_vwp_direct(cli, &out);
+                client_send_vwp_raw_direct(cli, &out);
             }
             vwp_buf_clear(&out);
             return true;
@@ -1302,6 +1405,7 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
         }
         VwpAuthMsg am;
         if (!vwp_decode_auth(payload, plen, &am)) {
+            rosie_secure_zero(&am, sizeof(am));
             vwp_buf_clear(&out);
             return false;
         }
@@ -1310,12 +1414,28 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
         bool token_ok = rosie_tls_const_time_eq(am.token, srv->auth_token);
         rosie_mutex_unlock(&srv->mu);
 
+        char dev_name_copy[64];
+        rosie_strlcpy(dev_name_copy, am.device_name, sizeof(dev_name_copy));
+        rosie_secure_zero(&am, sizeof(am));
+
+        if (!token_ok) {
+            /* Minimal pre-auth rejection: zeroed caps/model/langs to prevent info leak. */
+            VwpHelloMsg hm;
+            memset(&hm, 0, sizeof(hm));
+            hm.status = VWP_AUTH_BAD_TOKEN;
+            if (vwp_encode_hello(&out, hdr.seq, &hm)) {
+                client_send_vwp_raw_direct(cli, &out);
+            }
+            vwp_buf_clear(&out);
+            return false; /* Close unauthenticated peer immediately */
+        }
+
         RosieConfig cfg;
         fetch_host_config(srv, &cfg);
 
         VwpHelloMsg hm;
         memset(&hm, 0, sizeof(hm));
-        hm.status       = token_ok ? VWP_AUTH_OK : VWP_AUTH_BAD_TOKEN;
+        hm.status       = VWP_AUTH_OK;
         hm.caps         = (uint8_t)(VWP_CAP_PCM16 | (rosie_codec_has_opus() ? VWP_CAP_OPUS : 0u) |
                                     VWP_CAP_EDIT | VWP_CAP_HIST |
                                     ((srv->hooks.llm_generate || srv->hooks.llm_ops ||
@@ -1333,18 +1453,20 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
             srv->hooks.get_active_lang(hm.active_lang, sizeof(hm.active_lang), srv->hooks.userdata);
         }
         if (!hm.active_lang[0]) rosie_strlcpy(hm.active_lang, hm.primary_lang, sizeof(hm.active_lang));
+
+        rosie_mutex_lock(&srv->mu);
         rosie_strlcpy(cli->active_lang, hm.active_lang, sizeof(cli->active_lang));
+        rosie_strlcpy(cli->device_name, dev_name_copy[0] ? dev_name_copy : cli->peer_ip,
+                      sizeof(cli->device_name));
+        cli->state = CLI_STATE_READY;
+        rosie_mutex_unlock(&srv->mu);
 
         if (vwp_encode_hello(&out, hdr.seq, &hm)) {
-            client_send_vwp_direct(cli, &out);
+            client_send_vwp_raw_direct(cli, &out);
         }
         rosie_config_clear(&cfg);
         vwp_buf_clear(&out);
 
-        if (!token_ok) return false; /* Close unauthenticated peer immediately */
-        rosie_strlcpy(cli->device_name, am.device_name[0] ? am.device_name : cli->peer_ip,
-                      sizeof(cli->device_name));
-        cli->state = CLI_STATE_READY;
         if (!srv->hooks.transcribe_audio) {
             fprintf(stderr, "rosie: net client connected (%s @ %s, lang=%s)\n",
                     cli->device_name, cli->peer_ip, cli->active_lang);
@@ -1353,8 +1475,124 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
         return true;
     }
 
+    /* Once PQ-E2EE is active, reject plaintext downgrade frames (allow PQ_ENC and rekey PQ_INIT). */
+    if (!from_pq && cli->pq_active &&
+        hdr.type != VWP_MSG_PQ_ENC && hdr.type != VWP_MSG_PQ_INIT) {
+        vwp_buf_clear(&out);
+        return false;
+    }
+
     /* Authenticated message dispatch */
     switch ((VwpMsgType)hdr.type) {
+        case VWP_MSG_PQ_INIT: {
+            if (from_pq) {
+                vwp_buf_clear(&out);
+                return false;
+            }
+            if (plen == 0u) {
+                /* Client requests server ephemeral X25519 + ML-KEM-768 public key & nonce */
+                uint8_t srv_pk[ROSIE_HYBRID_PK_BYTES];
+                uint8_t srv_nonce[ROSIE_PQ_NONCE_BYTES];
+                rosie_mutex_lock(&cli->send_mu);
+                cli->pq_active = false;
+                bool init_ok = rosie_pq_session_server_init(&cli->pq, srv_pk, srv_nonce);
+                rosie_mutex_unlock(&cli->send_mu);
+                if (!init_ok || !vwp_encode_pq_init_server(&out, hdr.seq, srv_pk, srv_nonce)) {
+                    vwp_buf_clear(&out);
+                    return false;
+                }
+                client_send_vwp_raw_direct(cli, &out);
+                break;
+            }
+            VwpPqInitMsg pq_msg;
+            if (!vwp_decode_pq_init(payload, plen, &pq_msg) ||
+                pq_msg.kind != (uint8_t)VWP_PQ_INIT_CLIENT ||
+                pq_msg.data_len != VWP_PQ_CT_BYTES) {
+                vwp_buf_clear(&out);
+                return false;
+            }
+            char tok_copy[128];
+            rosie_mutex_lock(&srv->mu);
+            rosie_strlcpy(tok_copy, srv->auth_token, sizeof(tok_copy));
+            rosie_mutex_unlock(&srv->mu);
+
+            rosie_mutex_lock(&cli->send_mu);
+            bool fin_ok = rosie_pq_session_server_finish(&cli->pq, pq_msg.data, pq_msg.nonce, tok_copy);
+            cli->pq_active = fin_ok;
+            rosie_mutex_unlock(&cli->send_mu);
+            rosie_secure_zero(tok_copy, sizeof(tok_copy));
+            if (!fin_ok) {
+                vwp_buf_clear(&out);
+                return false;
+            }
+            break;
+        }
+
+        case VWP_MSG_PQ_ENC: {
+            if (from_pq) {
+                vwp_buf_clear(&out);
+                return false;
+            }
+            VwpBuf inner;
+            vwp_buf_init(&inner, len);
+            rosie_mutex_lock(&cli->send_mu);
+            bool unwrap_ok = cli->pq_active &&
+                             rosie_pq_session_unwrap_frame(&cli->pq, msg, len, &inner);
+            rosie_mutex_unlock(&cli->send_mu);
+            if (!unwrap_ok || inner.len < VWP_HDR_SIZE) {
+                if (inner.data && inner.len > 0u) rosie_secure_zero(inner.data, inner.len);
+                vwp_buf_clear(&inner);
+                vwp_buf_clear(&out);
+                return false;
+            }
+            bool inner_ok = handle_vwp_message_ex(srv, cli, inner.data, inner.len, true);
+            if (inner.data && inner.len > 0u) rosie_secure_zero(inner.data, inner.len);
+            vwp_buf_clear(&inner);
+            vwp_buf_clear(&out);
+            return inner_ok;
+        }
+
+        case VWP_MSG_SAT_HELLO: {
+            VwpSatHelloMsg sh;
+            if (!vwp_decode_sat_hello(payload, plen, &sh)) break;
+            rosie_mutex_lock(&srv->mu);
+            cli->is_satellite = true;
+            rosie_strlcpy(cli->sat_room, sh.room[0] ? sh.room : "default", sizeof(cli->sat_room));
+            if (sh.room[0]) {
+                rosie_strlcpy(cli->device_name, sh.room, sizeof(cli->device_name));
+            }
+            char room_log[48];
+            rosie_strlcpy(room_log, cli->sat_room, sizeof(room_log));
+            rosie_mutex_unlock(&srv->mu);
+
+            fprintf(stderr, "rosie-satellite: paired room=%s hw=%s (pq=%d)\n",
+                    room_log, sh.hw_class[0] ? sh.hw_class : "unknown",
+                    cli->pq_active ? 1 : 0);
+            fflush(stderr);
+
+            VwpOrbStateMsg orb;
+            memset(&orb, 0, sizeof(orb));
+            orb.phase     = 0u; /* IDLE */
+            orb.halo      = (uint8_t)ROSIE_HALO_OWNER;
+            orb.rms_lo_u8 = 0u;
+            orb.rms_hi_u8 = 0u;
+            rosie_strlcpy(orb.caption, "Ready", sizeof(orb.caption));
+            if (vwp_encode_orb_state(&out, hdr.seq, &orb)) {
+                client_send_vwp_direct(cli, &out);
+            }
+            break;
+        }
+
+        case VWP_MSG_APPROVAL_RESP: {
+            VwpApprovalRespMsg aresp;
+            if (!vwp_decode_approval_resp(payload, plen, &aresp)) break;
+            if (srv->hooks.agent_cmd) {
+                (void)srv->hooks.agent_cmd(aresp.approved ? "approve" : "deny",
+                                           aresp.code, srv->hooks.userdata);
+            }
+            break;
+        }
+
         case VWP_MSG_PING: {
             int64_t cus = 0;
             if (vwp_decode_ping(payload, plen, &cus) &&
@@ -1370,7 +1608,6 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
                 vwp_buf_clear(&out);
                 return false;
             }
-            session_reset_audio(&cli->sess);
             VwpCodecId cid = (sm.codec == VWP_CODEC_OPUS) ? VWP_CODEC_OPUS : VWP_CODEC_PCM16;
             RosieAudioDecoder *dec = rosie_audio_dec_create(cid, sm.sample_rate ? sm.sample_rate : 16000);
             if (!dec) {
@@ -1380,6 +1617,17 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
                 }
                 break;
             }
+            RosieConfig fresh_cfg;
+            fetch_host_config(srv, &fresh_cfg);
+            JobCancelToken *new_tok = cancel_tok_create();
+
+            rosie_mutex_lock(&srv->mu);
+            session_reset_audio(&cli->sess);
+            if (cli->sess.cancel_tok) {
+                cancel_tok_unref(cli->sess.cancel_tok);
+                cli->sess.cancel_tok = NULL;
+            }
+            cli->sess.cancel_tok       = new_tok;
             cli->sess.active           = true;
             cli->sess.session_seq      = hdr.seq;
             cli->sess.codec            = cid;
@@ -1400,19 +1648,18 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
             rosie_strlcpy(cli->sess.cursor_context, sm.cursor_context, sizeof(cli->sess.cursor_context));
             cli->sess.edit_selection   = sm.edit_selection; /* take ownership */
             sm.edit_selection          = NULL;
-            rosie_mutex_lock(&srv->mu);
             free(cli->sess.committed_text);
             cli->sess.committed_text        = NULL;
             cli->sess.committed_samples     = 0;
             cli->sess.bg_dispatched_samples = 0;
             cli->sess.bg_owner_seq          = hdr.seq;
             atomic_store(&cli->sess.bg_inflight, false);
-            rosie_mutex_unlock(&srv->mu);
             cli->sess.decoder          = dec;
             cli->sess.last_preview_us  = rosie_time_monotonic_us();
-            fetch_host_config(srv, &cli->sess.sess_cfg);
+            cli->sess.sess_cfg         = fresh_cfg;
             cli->sess.has_sess_cfg     = true;
             atomic_store(&cli->sess.cancel, false);
+            rosie_mutex_unlock(&srv->mu);
 #if defined(ROSIE_HAS_MTMD) || defined(ROSIE_HAS_LLAMA)
             rosie_gemma_set_preempt_preview(false);
 #endif
@@ -1459,6 +1706,7 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
                         bj->trailing_send    = cli->sess.trailing_send;
                         bj->chunk_end        = cd.split_sample;
                         bj->chunk_reason     = cd.reason;
+                        bj->cancel_tok       = cancel_tok_ref(cli->sess.cancel_tok);
                         rosie_strlcpy(bj->lang, cli->sess.lang, sizeof(bj->lang));
                         rosie_strlcpy(bj->app_profile, cli->sess.app_profile, sizeof(bj->app_profile));
                         rosie_strlcpy(bj->cursor_context, cli->sess.cursor_context, sizeof(bj->cursor_context));
@@ -1466,8 +1714,12 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
                         if (bj->pcm) {
                             memcpy(bj->pcm, cli->sess.pcm + cstart, clen * sizeof(float));
                             bj->pcm_len = clen;
-                            cli->sess.bg_dispatched_samples = cd.split_sample;
-                            job_enqueue(srv, bj);
+                            if (job_enqueue(srv, bj)) {
+                                cli->sess.bg_dispatched_samples = cd.split_sample;
+                            } else {
+                                job_free(bj);
+                                atomic_store(&cli->sess.bg_inflight, false);
+                            }
                         } else {
                             job_free(bj);
                             atomic_store(&cli->sess.bg_inflight, false);
@@ -1528,13 +1780,17 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
                     pj->commit_phrase = want_commit;
                     pj->peak_db_ref   = cli->sess.adaptive_peak_db;
                     pj->floor_db_ref  = cli->sess.adaptive_floor_db;
+                    pj->cancel_tok    = cancel_tok_ref(cli->sess.cancel_tok);
                     rosie_strlcpy(pj->lang, cli->sess.lang, sizeof(pj->lang));
                     rosie_strlcpy(pj->app_profile, cli->sess.app_profile, sizeof(pj->app_profile));
                     pj->pcm = (float *)malloc(snap_len * sizeof(float));
                     if (pj->pcm) {
                         memcpy(pj->pcm, cli->sess.pcm + snap_off, snap_len * sizeof(float));
                         pj->pcm_len = snap_len;
-                        job_enqueue(srv, pj);
+                        if (!job_enqueue(srv, pj)) {
+                            job_free(pj);
+                            atomic_store(&cli->sess.preview_inflight, false);
+                        }
                     } else {
                         job_free(pj);
                         atomic_store(&cli->sess.preview_inflight, false);
@@ -1547,59 +1803,76 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
         }
 
         case VWP_MSG_STOP: {
-            if (!cli->sess.active) break;
+            ServerJob *fj = (ServerJob *)calloc(1, sizeof(*fj));
+            bool was_active = false;
+            rosie_mutex_lock(&srv->mu);
+            was_active = cli->sess.active;
+            if (was_active) {
+                if (fj) {
+                    fj->kind             = JOB_FINAL;
+                    fj->conn_id          = cli->conn_id;
+                    fj->session_seq      = cli->sess.session_seq;
+                    fj->cleanup_mode     = cli->sess.cleanup_mode;
+                    fj->commands_enabled = cli->sess.commands_enabled;
+                    fj->trailing_space   = cli->sess.trailing_space;
+                    fj->trailing_send    = cli->sess.trailing_send;
+                    fj->submit_armed     = cli->sess.submit_armed || ((hdr.flags & VWP_FLAG_SUBMIT_ARMED) != 0);
+                    fj->is_paused        = (hdr.flags & VWP_FLAG_PAUSED) != 0;
+                    fj->is_edit          = cli->sess.is_edit;
+                    fj->desktop_mic      = cli->sess.desktop_mic;
+                    fj->cancel_tok       = cancel_tok_ref(cli->sess.cancel_tok);
+                    rosie_strlcpy(fj->lang, cli->sess.lang, sizeof(fj->lang));
+                    rosie_strlcpy(fj->app_profile, cli->sess.app_profile, sizeof(fj->app_profile));
+                    rosie_strlcpy(fj->cursor_context, cli->sess.cursor_context, sizeof(fj->cursor_context));
+
+                    /* Transfer ownership of audio & strings directly (ZERO copy!) */
+                    fj->pcm              = cli->sess.pcm;
+                    fj->pcm_len          = cli->sess.pcm_len;
+                    cli->sess.pcm        = NULL;
+                    cli->sess.pcm_len    = 0;
+                    cli->sess.pcm_cap    = 0;
+
+                    fj->edit_selection   = cli->sess.edit_selection;
+                    cli->sess.edit_selection = NULL;
+
+                    /* Leave cli->sess.committed_text / committed_samples intact so any in-flight
+                     * JOB_BG_CHUNK finishes cleanly BEFORE JOB_FINAL harvests them on the worker!
+                     */
+                    fj->committed_prefix = NULL;
+
+                    fj->pause_buffer     = cli->sess.pause_buffer;
+                    cli->sess.pause_buffer = NULL;
+                }
+                session_reset_audio(&cli->sess);
+            }
+            rosie_mutex_unlock(&srv->mu);
+
+            if (!was_active) {
+                job_free(fj);
+                break;
+            }
 #if defined(ROSIE_HAS_MTMD) || defined(ROSIE_HAS_LLAMA)
             rosie_gemma_set_preempt_preview(true); /* Abort any inflight preview in < 8 ms! */
 #endif
-            ServerJob *fj = (ServerJob *)calloc(1, sizeof(*fj));
             if (fj) {
-                fj->kind             = JOB_FINAL;
-                fj->conn_id          = cli->conn_id;
-                fj->session_seq      = cli->sess.session_seq;
-                fj->cleanup_mode     = cli->sess.cleanup_mode;
-                fj->commands_enabled = cli->sess.commands_enabled;
-                fj->trailing_space   = cli->sess.trailing_space;
-                fj->trailing_send    = cli->sess.trailing_send;
-                fj->submit_armed     = cli->sess.submit_armed || ((hdr.flags & VWP_FLAG_SUBMIT_ARMED) != 0);
-                fj->is_paused        = (hdr.flags & VWP_FLAG_PAUSED) != 0;
-                fj->is_edit          = cli->sess.is_edit;
-                fj->desktop_mic      = cli->sess.desktop_mic;
-                rosie_strlcpy(fj->lang, cli->sess.lang, sizeof(fj->lang));
-                rosie_strlcpy(fj->app_profile, cli->sess.app_profile, sizeof(fj->app_profile));
-                rosie_strlcpy(fj->cursor_context, cli->sess.cursor_context, sizeof(fj->cursor_context));
-
-                /* Transfer ownership of audio & strings directly (ZERO copy!) */
-                fj->pcm              = cli->sess.pcm;
-                fj->pcm_len          = cli->sess.pcm_len;
-                cli->sess.pcm        = NULL;
-                cli->sess.pcm_len    = 0;
-                cli->sess.pcm_cap    = 0;
-
-                fj->edit_selection   = cli->sess.edit_selection;
-                cli->sess.edit_selection = NULL;
-
-                /* Leave cli->sess.committed_text / committed_samples intact so any in-flight
-                 * JOB_BG_CHUNK finishes cleanly BEFORE JOB_FINAL harvests them on the worker!
-                 */
-                fj->committed_prefix = NULL;
-
-                fj->pause_buffer     = cli->sess.pause_buffer;
-                cli->sess.pause_buffer = NULL;
-
-                session_reset_audio(&cli->sess);
-                job_enqueue(srv, fj);
-            } else {
-                session_reset_audio(&cli->sess);
+                if (!job_enqueue(srv, fj)) {
+                    job_free(fj);
+                    if (vwp_encode_error(&out, hdr.seq, VWP_AUTH_BUSY, "Server busy (job queue full)")) {
+                        client_send_vwp_direct(cli, &out);
+                    }
+                }
             }
             break;
         }
 
         case VWP_MSG_CANCEL: {
+            rosie_mutex_lock(&srv->mu);
             atomic_store(&cli->sess.cancel, true);
+            session_clear_all(&cli->sess);
+            rosie_mutex_unlock(&srv->mu);
 #if defined(ROSIE_HAS_MTMD) || defined(ROSIE_HAS_LLAMA)
             rosie_gemma_set_preempt_preview(true);
 #endif
-            session_clear_all(&cli->sess);
             if (vwp_encode_stage(&out, hdr.seq, VWP_STAGE_IDLE, 0, "Cancelled")) {
                 client_send_vwp_direct(cli, &out);
             }
@@ -1694,7 +1967,12 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
                 lj->llm_user    = lreq.user_prompt; lreq.user_prompt = NULL;
                 lj->llm_img     = lreq.image_bytes; lreq.image_bytes = NULL;
                 lj->llm_img_len = lreq.image_len;   lreq.image_len   = 0;
-                job_enqueue(srv, lj);
+                if (!job_enqueue(srv, lj)) {
+                    job_free(lj);
+                    if (vwp_encode_llm_resp(&out, hdr.seq, lreq.req_id, false, "")) {
+                        client_send_vwp_direct(cli, &out);
+                    }
+                }
             }
             vwp_llm_req_clear(&lreq);
             break;
@@ -1713,7 +1991,16 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
                 rosie_strlcpy(tj->lang, treq.lang, sizeof(tj->lang));
                 rosie_strlcpy(tj->voice, treq.voice, sizeof(tj->voice));
                 tj->llm_user    = treq.text; treq.text = NULL;
-                job_enqueue(srv, tj);
+                if (!job_enqueue(srv, tj)) {
+                    job_free(tj);
+                    VwpTtsAudioMsg empty_am;
+                    memset(&empty_am, 0, sizeof(empty_am));
+                    empty_am.req_id = treq.req_id;
+                    empty_am.ok     = false;
+                    if (vwp_encode_tts_audio(&out, hdr.seq, &empty_am)) {
+                        client_send_vwp_direct(cli, &out);
+                    }
+                }
             }
             vwp_tts_req_clear(&treq);
             break;
@@ -1743,7 +2030,16 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
                 cj->chat_op     = creq.op;
                 rosie_strlcpy(cj->lang, creq.lang[0] ? creq.lang : cli->active_lang, sizeof(cj->lang));
                 cj->llm_user    = creq.text; creq.text = NULL;
-                job_enqueue(srv, cj);
+                if (!job_enqueue(srv, cj)) {
+                    job_free(cj);
+                    VwpChatRespMsg empty_cr;
+                    memset(&empty_cr, 0, sizeof(empty_cr));
+                    empty_cr.req_id = creq.req_id;
+                    empty_cr.ok     = false;
+                    if (vwp_encode_chat_resp(&out, hdr.seq, &empty_cr)) {
+                        client_send_vwp_direct(cli, &out);
+                    }
+                }
             }
             vwp_chat_req_clear(&creq);
             break;
@@ -1755,6 +2051,10 @@ static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_
 
     vwp_buf_clear(&out);
     return true;
+}
+
+static bool handle_vwp_message(RosieServer *srv, ServerClient *cli, const uint8_t *msg, size_t len) {
+    return handle_vwp_message_ex(srv, cli, msg, len, false);
 }
 
 /* ---------- I/O Event Loop Thread (poll() / WSAPoll()) ---------- */
@@ -1797,7 +2097,9 @@ static void pump_client(RosieServer *srv, int idx) {
     if (c->state == CLI_STATE_TLS_HS) {
         int rc = rosie_tls_handshake_step(c->tls);
         if (rc == ROSIE_TLS_OK) {
+            rosie_mutex_lock(&srv->mu);
             c->state = CLI_STATE_WS_HS;
+            rosie_mutex_unlock(&srv->mu);
         } else if (rc == ROSIE_TLS_WANT_READ || rc == ROSIE_TLS_WANT_WRITE) {
             return;
         } else {
@@ -1809,7 +2111,9 @@ static void pump_client(RosieServer *srv, int idx) {
     if (c->state == CLI_STATE_WS_HS) {
         int rc = rosie_ws_server_handshake_step(c->tls, &c->ws_hs, &c->ws_rx);
         if (rc == 1) {
+            rosie_mutex_lock(&srv->mu);
             c->state = CLI_STATE_AUTH_WAIT;
+            rosie_mutex_unlock(&srv->mu);
         } else if (rc == 0) {
             return;
         } else {
@@ -1868,8 +2172,15 @@ static void server_io_main(void *arg) {
         slot_map[0] = -1;
         nfds = 1;
 
+        int64_t now_us = rosie_time_monotonic_us();
         for (int i = 0; i < ROSIE_SERVER_MAX_CLIENTS; i++) {
             if (!srv->clients[i].in_use || !srv->clients[i].tls) continue;
+            /* Enforce 10-second handshake/auth deadline to prevent Slowloris slot exhaustion. */
+            if (srv->clients[i].state != CLI_STATE_READY &&
+                (now_us - srv->clients[i].connected_us) >= ROSIE_SERVER_AUTH_DEADLINE_US) {
+                close_client_slot(srv, i);
+                continue;
+            }
             if (srv->clients[i].sess.active) any_active = true;
             /* If mbedTLS already decrypted bytes sitting in its internal buffer, pump immediately! */
             if (rosie_tls_has_pending(srv->clients[i].tls)) {
@@ -1957,7 +2268,13 @@ RosieServer *rosie_server_start(
     if (auth_token && *auth_token) {
         rosie_strlcpy(srv->auth_token, auth_token, sizeof(srv->auth_token));
     } else {
-        rosie_tls_generate_token(srv->auth_token);
+        if (!rosie_tls_generate_token(srv->auth_token)) {
+            rosie_secure_zero(srv->auth_token, sizeof(srv->auth_token));
+            rosie_sock_close(listen_fd);
+            rosie_tls_server_ctx_destroy(tls_ctx);
+            free(srv);
+            return NULL;
+        }
     }
 
     rosie_mutex_init(&srv->mu);
@@ -2060,5 +2377,6 @@ void rosie_server_stop(RosieServer *srv) {
     rosie_tls_server_ctx_destroy(srv->tls_ctx);
     rosie_mutex_destroy(&srv->job_mu);
     rosie_mutex_destroy(&srv->mu);
+    rosie_secure_zero(srv->auth_token, sizeof(srv->auth_token));
     free(srv);
 }

@@ -11,6 +11,7 @@
 #include "preview/preview.h"
 #include "wake/wake.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -70,6 +71,9 @@ static void print_help(void) {
 }
 
 int main(int argc, char **argv) {
+    /* Never die on broken client sockets/pipes (control socket, WebSockets, bridges, wl-copy). */
+    signal(SIGPIPE, SIG_IGN);
+
     /* Zero-overhead Native Messaging host mode (invoked by Firefox/Chromium via symlink
      * `rosie-native-bridge` or `rosie bridge-stdio` — skips GTK/Vulkan/Gemma init!). */
     if (argc > 0 && argv[0]) {
@@ -140,6 +144,8 @@ int main(int argc, char **argv) {
         bool        m_all = false;
         char joined[1024] = "";
         size_t jpos = 0u;
+        char joined_rest[1024] = "";
+        size_t rpos = 0u;
         int pos_idx = 0;
 
         for (int i = arg_start; i < argc; i++) {
@@ -173,11 +179,22 @@ int main(int argc, char **argv) {
                 memcpy(joined + jpos, argv[i], alen);
                 jpos += alen;
                 joined[jpos] = '\0';
+                if (pos_idx >= 2) {
+                    if (rpos > 0u && rpos + 1u < sizeof(joined_rest)) joined_rest[rpos++] = ' ';
+                    size_t rlen = strlen(argv[i]);
+                    if (rpos + rlen >= sizeof(joined_rest)) rlen = sizeof(joined_rest) - 1u - rpos;
+                    memcpy(joined_rest + rpos, argv[i], rlen);
+                    rpos += rlen;
+                    joined_rest[rpos] = '\0';
+                }
             }
             pos_idx++;
         }
 
-        if (m_act && (strcmp(m_act, "note") == 0 || strcmp(m_act, "ask") == 0 || strcmp(m_act, "search") == 0)) {
+        if (m_act && strcmp(m_act, "ask") == 0) {
+            return vox_cmd_meeting(cfg_path, m_act, m_a1, joined_rest[0] ? joined_rest : NULL, NULL);
+        }
+        if (m_act && (strcmp(m_act, "note") == 0 || strcmp(m_act, "search") == 0)) {
             return vox_cmd_meeting(cfg_path, m_act, joined[0] ? joined : m_a1, NULL, NULL);
         }
         if (m_act && strcmp(m_act, "transcribe") == 0) {

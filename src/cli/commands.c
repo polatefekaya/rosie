@@ -654,6 +654,20 @@ int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
         }
     } else if (g_strcmp0(act, "setup") == 0) {
         const char *model = (arg && *arg) ? arg : (cfg.wake_model ? cfg.wake_model : "hey_rosie");
+        size_t mlen = strlen(model);
+        bool model_valid = (mlen > 0u && mlen <= 64u && model[0] != '.' && strstr(model, "..") == NULL);
+        for (size_t i = 0u; model_valid && i < mlen; i++) {
+            unsigned char c = (unsigned char)model[i];
+            if (!(g_ascii_isalnum(c) || c == '.' || c == '_' || c == '-')) {
+                model_valid = false;
+            }
+        }
+        if (!model_valid) {
+            fprintf(stderr, "rosie: invalid wake model name '%s' (allowed: [A-Za-z0-9._-]+, no path separators or '..')\n", model);
+            vox_config_clear(&cfg);
+            vox_paths_clear(&paths);
+            return 1;
+        }
         g_autofree char *dir = vox_wake_models_dir();
         g_mkdir_with_parents(dir, 0755);
 
@@ -937,6 +951,21 @@ int vox_cmd_pair(const char *config_path, const char *action, const char *arg) {
         int port = 7878;
         if (!rosie_remote_parse_pair_uri(arg, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin))) {
             fprintf(stderr, "rosie: invalid pairing URI. Expected rosie://<host>:<port>?t=<token>&fp=<pin>\n");
+            vox_config_clear(&cfg);
+            return 1;
+        }
+        const char *fields[3] = { host, tok, pin };
+        bool fields_ok = (port > 0 && port <= 65535);
+        for (size_t fi = 0u; fields_ok && fi < 3u; fi++) {
+            for (const unsigned char *p = (const unsigned char *)fields[fi]; *p; p++) {
+                if (*p < 0x20u || *p == 0x7fu || *p == '"' || *p == '\\') {
+                    fields_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!fields_ok) {
+            fprintf(stderr, "rosie: pairing URI contains unsafe characters or invalid port\n");
             vox_config_clear(&cfg);
             return 1;
         }
@@ -1712,6 +1741,93 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
         return rc;
     }
 
+    if (g_ascii_strcasecmp(act, "ask") == 0) {
+        if (!arg1 || !*arg1) {
+            fprintf(stderr, "Usage: rosie meeting ask [<id|latest>] <question>\n");
+            return 1;
+        }
+        char *spath = vox_meeting_status_path();
+        char *sraw  = spath ? rosie_fs_read_file(spath, NULL) : NULL;
+        bool live_active = (sraw && strstr(sraw, "\"active\":true") != NULL);
+        free(sraw);
+        free(spath);
+
+        bool looks_like_id = (g_ascii_strcasecmp(arg1, "latest") == 0 ||
+                              (strlen(arg1) >= 8u && strncmp(arg1, "20", 2) == 0 &&
+                               g_ascii_isdigit((unsigned char)arg1[2]) &&
+                               g_ascii_isdigit((unsigned char)arg1[3])));
+
+        if (live_active && !looks_like_id) {
+            VoxPaths p = {0};
+            vox_paths_init(&p);
+            g_autofree char *full_q = (arg2 && *arg2)
+                ? g_strdup_printf("%s %s", arg1, arg2)
+                : g_strdup(arg1);
+            g_autofree char *payload = g_strdup_printf("ask %s", full_q);
+            bool ok = vox_write_atomic(p.meeting_cmd, payload);
+            vox_paths_clear(&p);
+            return ok ? 0 : 1;
+        }
+
+        VoxConfig cfg = {0};
+        vox_config_load(&cfg, cfg_file, NULL, NULL);
+        char *vdir = rosie_meeting_vault_dir(&cfg);
+
+        const char *id_spec = "latest";
+        g_autofree char *question = NULL;
+        if (looks_like_id && arg2 && *arg2) {
+            id_spec  = arg1;
+            question = g_strdup(arg2);
+        } else if (looks_like_id && (!arg2 || !*arg2)) {
+            fprintf(stderr, "Usage: rosie meeting ask [<id|latest>] <question>\n");
+            free(vdir);
+            vox_config_clear(&cfg);
+            return 1;
+        } else {
+            /* Check if arg1 explicitly matches an existing vault meeting ID when arg2 is present. */
+            char *maybe_jp = (arg2 && *arg2) ? rosie_meeting_jsonl_path(vdir, arg1) : NULL;
+            if (maybe_jp && rosie_fs_exists(maybe_jp)) {
+                id_spec  = arg1;
+                question = g_strdup(arg2);
+            } else {
+                id_spec  = "latest";
+                question = (arg2 && *arg2) ? g_strdup_printf("%s %s", arg1, arg2) : g_strdup(arg1);
+            }
+            free(maybe_jp);
+        }
+
+        char *id = resolve_meeting_id_alloc(vdir, id_spec);
+        int rc = 1;
+        if (id) {
+            char *ans = vox_meeting_rpc_vault_ask_via_daemon(id, question);
+            if (!ans || !*ans) {
+                free(ans);
+                ans = NULL;
+                RosieMeetingRecord rec;
+                rosie_meeting_record_init(&rec);
+                if (rosie_meeting_load(vdir, id, &rec)) {
+                    ans = vox_meeting_vault_ask(&cfg, &rec, question);
+                } else {
+                    fprintf(stderr, "rosie-meeting: meeting '%s' not found in %s\n", id, vdir);
+                }
+                rosie_meeting_record_clear(&rec);
+            }
+            if (ans && *ans) {
+                printf("%s\n", ans);
+                rc = 0;
+            } else {
+                fprintf(stderr, "rosie-meeting: could not answer question for meeting '%s'\n", id);
+            }
+            free(ans);
+            free(id);
+        } else {
+            fprintf(stderr, "rosie-meeting: no meetings in %s\n", vdir);
+        }
+        free(vdir);
+        vox_config_clear(&cfg);
+        return rc;
+    }
+
     if (g_ascii_strcasecmp(act, "transcribe") == 0) {
         if (!arg1 || !*arg1) {
             /* No file argument -> open native GTK4 File Chooser via running daemon! */
@@ -2353,7 +2469,8 @@ int vox_cmd_vault(const char *action, const char *arg1) {
     g_autofree char *ddir = rosie_default_data_dir();
     g_autofree char *audit_path = g_build_filename(ddir, "audit.jsonl", NULL);
     RosieAuthzCtx owner_ctx;
-    rosie_authz_ctx_init(&owner_ctx, "owner", ROSIE_ROLE_OWNER, ddir);
+    /* Use canonical owner alias "You" so Drop-Vault RAG searches files/You/, files/owner/, AND files/everyone/. */
+    rosie_authz_ctx_init(&owner_ctx, "You", ROSIE_ROLE_OWNER, ddir);
 
     RosieRagHit hits[8];
     memset(hits, 0, sizeof(hits));

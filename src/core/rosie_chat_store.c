@@ -314,64 +314,101 @@ void rosie_chat_store_clear(RosieChatStore *st) {
     memset(st, 0, sizeof(*st));
 }
 
+/* Tri-state read result so encrypted stores NEVER silently downgrade or overwrite on read error. */
+typedef enum {
+    STORE_READ_OK = 0,
+    STORE_READ_NOT_FOUND,
+    STORE_READ_ERR
+} StoreReadStatus;
+
 /* Read a text blob via `RosieStoreOps`, transparently opening `RSE1` AES-256-GCM envelopes
- * authenticated with `rel_key` as AAD. Fail-closed if encrypted blob cannot be authenticated. */
-static bool store_read_text(RosieChatStore *st,
-                            const char *rel_key,
-                            char **out_text,
-                            size_t *out_len) {
+ * authenticated with `rel_key` as AAD. Fail-closed if encrypted blob cannot be authenticated
+ * or if an existing blob is truncated/unencrypted while encryption is enabled. */
+static StoreReadStatus store_read_text(RosieChatStore *st,
+                                       const char *rel_key,
+                                       char **out_text,
+                                       size_t *out_len) {
     if (out_text) *out_text = NULL;
     if (out_len)  *out_len  = 0u;
-    if (!st || !st->ops.read_blob || !is_safe_rel_key(rel_key)) return false;
+    if (!st || !st->ops.read_blob || !is_safe_rel_key(rel_key)) return STORE_READ_ERR;
 
     uint8_t *raw = NULL;
     size_t raw_len = 0u;
     if (!st->ops.read_blob(st->ops_ctx, rel_key, &raw, &raw_len)) {
-        return false;
+        if (st->ops.exists && !st->ops.exists(st->ops_ctx, rel_key)) {
+            return STORE_READ_NOT_FOUND;
+        }
+        return STORE_READ_ERR;
     }
 
-    bool is_rse1 = (raw_len >= ROSIE_ENV_OVERHEAD_BYTES &&
-                    raw != NULL &&
+    bool has_rse1_magic = (raw != NULL && raw_len >= 4u && memcmp(raw, "RSE1", 4u) == 0);
+    bool is_rse1 = (raw != NULL &&
+                    raw_len >= ROSIE_ENV_OVERHEAD_BYTES &&
                     memcmp(raw, "RSE1", 4u) == 0);
-    if (is_rse1) {
-        if (!st->has_enc_key) {
+
+    if (st->has_enc_key) {
+        /* Fail closed: never downgrade truncated or non-RSE1 files to plaintext when key is set. */
+        if (!is_rse1) {
+            if (raw && raw_len > 0u) rosie_secure_zero(raw, raw_len);
             free(raw);
-            return false; /* Refuse to expose ciphertext when key is absent. */
+            return STORE_READ_ERR;
         }
         uint8_t *pt = NULL;
         size_t pt_len = 0u;
         bool ok = rosie_pqc_open_envelope(st->enc_key,
                                           (const uint8_t *)rel_key, strlen(rel_key),
                                           raw, raw_len, &pt, &pt_len);
+        rosie_secure_zero(raw, raw_len);
         free(raw);
-        if (!ok) return false;
+        if (!ok) {
+            if (pt && pt_len > 0u) rosie_secure_zero(pt, pt_len);
+            free(pt);
+            return STORE_READ_ERR;
+        }
 
         char *txt = (char *)malloc(pt_len + 1u);
         if (!txt) {
+            if (pt && pt_len > 0u) rosie_secure_zero(pt, pt_len);
             free(pt);
-            return false;
+            return STORE_READ_ERR;
         }
-        if (pt_len > 0u) memcpy(txt, pt, pt_len);
+        if (pt_len > 0u && pt) memcpy(txt, pt, pt_len);
         txt[pt_len] = '\0';
+        if (pt && pt_len > 0u) rosie_secure_zero(pt, pt_len);
         free(pt);
         if (out_text) *out_text = txt;
-        else          free(txt);
-        if (out_len)  *out_len = pt_len;
-        return true;
+        else {
+            if (pt_len > 0u) rosie_secure_zero(txt, pt_len);
+            free(txt);
+        }
+        if (out_len) *out_len = pt_len;
+        return STORE_READ_OK;
+    }
+
+    /* No encryption key configured: refuse to expose RSE1 ciphertext (complete or truncated). */
+    if (has_rse1_magic) {
+        if (raw && raw_len > 0u) rosie_secure_zero(raw, raw_len);
+        free(raw);
+        return STORE_READ_ERR;
     }
 
     char *txt = (char *)malloc(raw_len + 1u);
     if (!txt) {
+        if (raw && raw_len > 0u) rosie_secure_zero(raw, raw_len);
         free(raw);
-        return false;
+        return STORE_READ_ERR;
     }
     if (raw_len > 0u && raw) memcpy(txt, raw, raw_len);
     txt[raw_len] = '\0';
+    if (raw && raw_len > 0u) rosie_secure_zero(raw, raw_len);
     free(raw);
     if (out_text) *out_text = txt;
-    else          free(txt);
-    if (out_len)  *out_len = raw_len;
-    return true;
+    else {
+        if (raw_len > 0u) rosie_secure_zero(txt, raw_len);
+        free(txt);
+    }
+    if (out_len) *out_len = raw_len;
+    return STORE_READ_OK;
 }
 
 /* Write a text blob via `RosieStoreOps`, sealing into an `RSE1` AES-256-GCM envelope
@@ -465,6 +502,7 @@ static bool mem_write_jsonl(RosieChatStore *st,
                                   scope_str, (long long)entries[i].ts);
     }
     bool wrote = ok && store_write_text(st, rel_key, out.data ? out.data : "", out.len);
+    if (out.data && out.len > 0u) rosie_secure_zero(out.data, out.len);
     rosie_str_clear(&out);
     return wrote;
 }
@@ -507,8 +545,15 @@ bool rosie_chat_store_mem_remember(RosieChatStore *st,
 
     size_t count = 0u;
     char *raw = NULL;
-    if (store_read_text(st, rel_key, &raw, NULL) && raw) {
+    StoreReadStatus rstat = store_read_text(st, rel_key, &raw, NULL);
+    if (rstat == STORE_READ_ERR) {
+        free(entries);
+        rosie_mutex_unlock(&st->mu);
+        return false;
+    }
+    if (rstat == STORE_READ_OK && raw) {
         count = mem_parse_jsonl(raw, entries, ROSIE_MEM_MAX_ENTRIES);
+        rosie_secure_zero(raw, strlen(raw));
         free(raw);
     }
 
@@ -577,7 +622,7 @@ size_t rosie_chat_store_mem_forget(RosieChatStore *st,
 
     rosie_mutex_lock(&st->mu);
     char *raw = NULL;
-    if (!store_read_text(st, rel_key, &raw, NULL) || !raw) {
+    if (store_read_text(st, rel_key, &raw, NULL) != STORE_READ_OK || !raw) {
         rosie_mutex_unlock(&st->mu);
         free(qf);
         return 0u;
@@ -585,6 +630,7 @@ size_t rosie_chat_store_mem_forget(RosieChatStore *st,
 
     MemEntry *entries = (MemEntry *)calloc(ROSIE_MEM_MAX_ENTRIES, sizeof(MemEntry));
     if (!entries) {
+        rosie_secure_zero(raw, strlen(raw));
         free(raw);
         rosie_mutex_unlock(&st->mu);
         free(qf);
@@ -592,6 +638,7 @@ size_t rosie_chat_store_mem_forget(RosieChatStore *st,
     }
 
     size_t count = mem_parse_jsonl(raw, entries, ROSIE_MEM_MAX_ENTRIES);
+    rosie_secure_zero(raw, strlen(raw));
     free(raw);
 
     size_t removed = 0u;
@@ -662,8 +709,9 @@ size_t rosie_chat_store_mem_format_prompt(RosieChatStore *st,
         char rel_key[128];
         if (mem_build_rel_key(authz, ROSIE_SCOPE_PRIVATE, rel_key)) {
             char *raw = NULL;
-            if (store_read_text(st, rel_key, &raw, NULL) && raw) {
+            if (store_read_text(st, rel_key, &raw, NULL) == STORE_READ_OK && raw) {
                 size_t n = mem_parse_jsonl(raw, entries, ROSIE_MEM_MAX_ENTRIES);
+                rosie_secure_zero(raw, strlen(raw));
                 free(raw);
                 if (n > 0u) {
                     char hdr[128];
@@ -676,8 +724,9 @@ size_t rosie_chat_store_mem_format_prompt(RosieChatStore *st,
 
     if (allow_all) {
         char *raw = NULL;
-        if (store_read_text(st, "memory/everyone.jsonl", &raw, NULL) && raw) {
+        if (store_read_text(st, "memory/everyone.jsonl", &raw, NULL) == STORE_READ_OK && raw) {
             size_t n = mem_parse_jsonl(raw, entries, ROSIE_MEM_MAX_ENTRIES);
+            rosie_secure_zero(raw, strlen(raw));
             free(raw);
             if (n > 0u) {
                 append_mem_section(&buf, "MEMORY (shared - everyone):\n", entries, n, out_cap);
@@ -787,8 +836,15 @@ static bool session_doc_parse(const char *raw, ChatSessionDoc *doc) {
                 char type_buf[16] = {0};
                 (void)rosie_json_get_str(line, "type", type_buf, sizeof(type_buf));
                 if (strcmp(type_buf, "meta") == 0) {
-                    (void)rosie_json_get_str(line, "id", doc->id, sizeof(doc->id));
-                    (void)rosie_json_get_str(line, "identity", doc->identity, sizeof(doc->identity));
+                    char id_tmp[64] = {0};
+                    char ident_tmp[64] = {0};
+                    if (rosie_json_get_str(line, "id", id_tmp, sizeof(id_tmp)) && is_safe_id(id_tmp)) {
+                        rosie_strlcpy(doc->id, id_tmp, sizeof(doc->id));
+                    }
+                    if (rosie_json_get_str(line, "identity", ident_tmp, sizeof(ident_tmp)) &&
+                        is_safe_private_id(ident_tmp)) {
+                        rosie_strlcpy(doc->identity, ident_tmp, sizeof(doc->identity));
+                    }
                     (void)rosie_json_get_str(line, "title", doc->title, sizeof(doc->title));
                     free(doc->summary);
                     doc->summary = json_get_str_alloc(line, "summary");
@@ -854,13 +910,15 @@ static bool session_doc_write(RosieChatStore *st,
     }
 
     bool wrote = ok && store_write_text(st, rel_key, out.data ? out.data : "", out.len);
+    if (out.data && out.len > 0u) rosie_secure_zero(out.data, out.len);
     rosie_str_clear(&out);
     return wrote;
 }
 
-static void index_load(RosieChatStore *st, const char *idx_key, RosieVec *rows) {
+static StoreReadStatus index_load(RosieChatStore *st, const char *idx_key, RosieVec *rows) {
     char *raw = NULL;
-    if (!store_read_text(st, idx_key, &raw, NULL) || !raw) return;
+    StoreReadStatus rstat = store_read_text(st, idx_key, &raw, NULL);
+    if (rstat != STORE_READ_OK || !raw) return rstat;
     const char *p = raw;
     while (*p) {
         const char *nl = strchr(p, '\n');
@@ -890,7 +948,9 @@ static void index_load(RosieChatStore *st, const char *idx_key, RosieVec *rows) 
         if (!nl) break;
         p = nl + 1;
     }
+    rosie_secure_zero(raw, strlen(raw));
     free(raw);
+    return STORE_READ_OK;
 }
 
 static bool index_save(RosieChatStore *st, const char *idx_key, const RosieVec *rows) {
@@ -911,6 +971,7 @@ static bool index_save(RosieChatStore *st, const char *idx_key, const RosieVec *
                                   (unsigned long long)r->msg_count);
     }
     bool wrote = ok && store_write_text(st, idx_key, out.data ? out.data : "", out.len);
+    if (out.data && out.len > 0u) rosie_secure_zero(out.data, out.len);
     rosie_str_clear(&out);
     return wrote;
 }
@@ -923,7 +984,10 @@ static bool index_upsert_from_doc(RosieChatStore *st,
 
     RosieVec rows;
     rosie_vec_init(&rows, index_row_free);
-    index_load(st, idx_key, &rows);
+    if (index_load(st, idx_key, &rows) == STORE_READ_ERR) {
+        rosie_vec_clear(&rows);
+        return false;
+    }
 
     SessionIndexRow *found = NULL;
     for (size_t i = 0u; i < rows.len; i++) {
@@ -1016,9 +1080,21 @@ bool rosie_chat_store_append_msg(RosieChatStore *st,
     session_doc_init(&doc);
 
     char *raw = NULL;
-    if (store_read_text(st, sess_key, &raw, NULL) && raw) {
-        (void)session_doc_parse(raw, &doc);
+    StoreReadStatus rstat = store_read_text(st, sess_key, &raw, NULL);
+    if (rstat == STORE_READ_ERR) {
+        session_doc_clear(&doc);
+        rosie_mutex_unlock(&st->mu);
+        return false;
+    }
+    if (rstat == STORE_READ_OK && raw) {
+        bool parsed = session_doc_parse(raw, &doc);
+        rosie_secure_zero(raw, strlen(raw));
         free(raw);
+        if (!parsed) {
+            session_doc_clear(&doc);
+            rosie_mutex_unlock(&st->mu);
+            return false;
+        }
     }
 
     int64_t now_s = rosie_time_wall_secs();
@@ -1072,7 +1148,7 @@ bool rosie_chat_store_forget_last(RosieChatStore *st,
     rosie_mutex_lock(&st->mu);
 
     char *raw = NULL;
-    if (!store_read_text(st, sess_key, &raw, NULL) || !raw) {
+    if (store_read_text(st, sess_key, &raw, NULL) != STORE_READ_OK || !raw) {
         rosie_mutex_unlock(&st->mu);
         return false;
     }
@@ -1080,6 +1156,7 @@ bool rosie_chat_store_forget_last(RosieChatStore *st,
     ChatSessionDoc doc;
     session_doc_init(&doc);
     (void)session_doc_parse(raw, &doc);
+    rosie_secure_zero(raw, strlen(raw));
     free(raw);
 
     if (doc.msgs.len == 0u) {
@@ -1091,17 +1168,25 @@ bool rosie_chat_store_forget_last(RosieChatStore *st,
     /* Pop the last complete turn:
      * - If the last entry is a user message, pop just that message.
      * - If the last entry is assistant/tool, pop trailing non-user entries plus their
-     *   immediately preceding user prompt so "Forget that" leaves zero trace of the turn. */
+     *   immediately preceding user prompt; if NO user message exists, pop at most 1 trailing
+     *   message so we never wipe an entire session! */
     const ChatMsg *last = (const ChatMsg *)doc.msgs.items[doc.msgs.len - 1u];
     if (rosie_str_ieq(last->role, "user")) {
         chat_msg_free(doc.msgs.items[--doc.msgs.len]);
     } else {
-        while (doc.msgs.len > 0u) {
-            const ChatMsg *cur = (const ChatMsg *)doc.msgs.items[doc.msgs.len - 1u];
+        size_t user_idx = doc.msgs.len;
+        for (size_t i = doc.msgs.len; i > 0u; i--) {
+            const ChatMsg *cur = (const ChatMsg *)doc.msgs.items[i - 1u];
             if (rosie_str_ieq(cur->role, "user")) {
-                chat_msg_free(doc.msgs.items[--doc.msgs.len]);
+                user_idx = i - 1u;
                 break;
             }
+        }
+        if (user_idx < doc.msgs.len) {
+            while (doc.msgs.len > user_idx) {
+                chat_msg_free(doc.msgs.items[--doc.msgs.len]);
+            }
+        } else {
             chat_msg_free(doc.msgs.items[--doc.msgs.len]);
         }
     }
@@ -1131,7 +1216,7 @@ bool rosie_chat_store_set_summary(RosieChatStore *st,
     rosie_mutex_lock(&st->mu);
 
     char *raw = NULL;
-    if (!store_read_text(st, sess_key, &raw, NULL) || !raw) {
+    if (store_read_text(st, sess_key, &raw, NULL) != STORE_READ_OK || !raw) {
         rosie_mutex_unlock(&st->mu);
         return false;
     }
@@ -1139,6 +1224,7 @@ bool rosie_chat_store_set_summary(RosieChatStore *st,
     ChatSessionDoc doc;
     session_doc_init(&doc);
     bool parsed = session_doc_parse(raw, &doc);
+    rosie_secure_zero(raw, strlen(raw));
     free(raw);
     if (!parsed) {
         session_doc_clear(&doc);
@@ -1367,7 +1453,13 @@ size_t rosie_chat_store_search(RosieChatStore *st,
     /* Read ONLY `authz->identity_id`'s index and sessions (zero cross-identity access). */
     RosieVec rows;
     rosie_vec_init(&rows, index_row_free);
-    index_load(st, idx_key, &rows);
+    if (index_load(st, idx_key, &rows) != STORE_READ_OK) {
+        rosie_vec_clear(&rows);
+        rosie_mutex_unlock(&st->mu);
+        rosie_vec_clear(&docs);
+        token_list_clear(&q_terms);
+        return 0u;
+    }
 
     for (size_t i = 0u; i < rows.len && docs.len < ROSIE_SEARCH_MAX_DOCS; i++) {
         const SessionIndexRow *row = (const SessionIndexRow *)rows.items[i];
@@ -1375,11 +1467,12 @@ size_t rosie_chat_store_search(RosieChatStore *st,
         if (!chat_session_rel_key(authz->identity_id, row->id, sess_key)) continue;
 
         char *raw = NULL;
-        if (!store_read_text(st, sess_key, &raw, NULL) || !raw) continue;
+        if (store_read_text(st, sess_key, &raw, NULL) != STORE_READ_OK || !raw) continue;
 
         ChatSessionDoc sdoc;
         session_doc_init(&sdoc);
         (void)session_doc_parse(raw, &sdoc);
+        rosie_secure_zero(raw, strlen(raw));
         free(raw);
 
         const char *title = sdoc.title[0] ? sdoc.title : row->title;
@@ -1526,10 +1619,10 @@ bool rosie_chat_store_export(RosieChatStore *st,
 
     rosie_mutex_lock(&st->mu);
     char *raw = NULL;
-    bool ok = store_read_text(st, sess_key, &raw, NULL);
+    StoreReadStatus rstat = store_read_text(st, sess_key, &raw, NULL);
     rosie_mutex_unlock(&st->mu);
 
-    if (!ok || !raw) return false;
+    if (rstat != STORE_READ_OK || !raw) return false;
 
     if (!markdown_format) {
         *out_text = raw;
@@ -1539,6 +1632,7 @@ bool rosie_chat_store_export(RosieChatStore *st,
     ChatSessionDoc doc;
     session_doc_init(&doc);
     (void)session_doc_parse(raw, &doc);
+    rosie_secure_zero(raw, strlen(raw));
     free(raw);
 
     RosieStr md;

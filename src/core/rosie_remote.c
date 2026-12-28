@@ -2,8 +2,11 @@
 #include "rosie_remote.h"
 #include "rosie_base.h"
 #include "rosie_codec.h"
+#include "rosie_pqc.h"
 #include "rosie_tls.h"
 #include "rosie_ws.h"
+
+#include <ctype.h>
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -313,6 +316,43 @@ static void dispatch_server_msg(RosieRemoteClient *cli, const uint8_t *msg, size
     }
 }
 
+static bool remote_is_loopback_host(const char *host) {
+    if (!host || !*host) return false;
+    return strcmp(host, "127.0.0.1") == 0 ||
+           strcmp(host, "localhost") == 0 ||
+           strcmp(host, "::1") == 0 ||
+           strcmp(host, "[::1]") == 0;
+}
+
+static bool remote_is_hex_str(const char *s, size_t len) {
+    if (!s || len == 0u) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (!isxdigit((unsigned char)s[i])) return false;
+    }
+    return true;
+}
+
+static bool remote_validate_pin_for_connect(const char *host, const char *cert_pin,
+                                            char *err_out, size_t err_cap) {
+    if (cert_pin && cert_pin[0] != '\0') {
+        size_t plen = strlen(cert_pin);
+        if (plen != 64u || !remote_is_hex_str(cert_pin, plen)) {
+            if (err_out && err_cap > 0u) {
+                rosie_strlcpy(err_out, "Invalid certificate pin (expected 64 hex chars)", err_cap);
+            }
+            return false;
+        }
+        return true;
+    }
+    if (!remote_is_loopback_host(host)) {
+        if (err_out && err_cap > 0u) {
+            rosie_strlcpy(err_out, "Certificate pin required for remote host", err_cap);
+        }
+        return false;
+    }
+    return true;
+}
+
 static bool connect_once(RosieRemoteClient *cli) {
     if (!cli || !cli->params.host[0] || cli->params.port <= 0) {
         if (cli) {
@@ -320,6 +360,14 @@ static bool connect_once(RosieRemoteClient *cli) {
             rosie_strlcpy(cli->last_error, "Remote host not configured", sizeof(cli->last_error));
             rosie_mutex_unlock(&cli->mu);
         }
+        return false;
+    }
+    char pin_err[128] = "";
+    if (!remote_validate_pin_for_connect(cli->params.host, cli->params.cert_pin, pin_err, sizeof(pin_err))) {
+        rosie_mutex_lock(&cli->mu);
+        rosie_strlcpy(cli->last_error, pin_err, sizeof(cli->last_error));
+        rosie_mutex_unlock(&cli->mu);
+        if (cli->cbs.on_state) cli->cbs.on_state(false, NULL, 0.0, pin_err, cli->cbs.userdata);
         return false;
     }
 
@@ -508,6 +556,7 @@ void rosie_remote_destroy(RosieRemoteClient *cli) {
     rosie_tls_client_ctx_destroy(cli->tls_ctx);
     rosie_mutex_destroy(&cli->send_mu);
     rosie_mutex_destroy(&cli->mu);
+    rosie_secure_zero(cli->params.token, sizeof(cli->params.token));
     free(cli);
 }
 
@@ -1114,7 +1163,7 @@ bool rosie_remote_parse_pair_uri(
     memcpy(host_out, p, hlen);
     host_out[hlen] = '\0';
 
-    int port = 7878;
+    int port = ROSIE_DEFAULT_PORT;
     if (colon && colon + 1 < q) {
         char *endp = NULL;
         long pv = strtol(colon + 1, &endp, 10);
@@ -1127,25 +1176,40 @@ bool rosie_remote_parse_pair_uri(
     if (token_out && token_cap > 0) token_out[0] = '\0';
     if (pin_out && pin_cap > 0)     pin_out[0]   = '\0';
 
+    bool saw_tok = false;
+    bool saw_fp  = false;
     const char *cur = q + 1;
     while (*cur) {
         const char *amp = strchr(cur, '&');
         size_t kvlen = amp ? (size_t)(amp - cur) : strlen(cur);
-        if (kvlen > 2 && cur[0] == 't' && cur[1] == '=' && token_out && token_cap > 0) {
+        if (kvlen >= 2 && cur[0] == 't' && cur[1] == '=') {
             size_t vlen = kvlen - 2;
-            if (vlen >= token_cap) vlen = token_cap - 1;
-            memcpy(token_out, cur + 2, vlen);
-            token_out[vlen] = '\0';
-        } else if (kvlen > 3 && cur[0] == 'f' && cur[1] == 'p' && cur[2] == '=' && pin_out && pin_cap > 0) {
+            if (vlen == 0u) return false;
+            saw_tok = true;
+            if (token_out && token_cap > 0) {
+                if (vlen >= token_cap) return false;
+                memcpy(token_out, cur + 2, vlen);
+                token_out[vlen] = '\0';
+            }
+        } else if (kvlen >= 3 && cur[0] == 'f' && cur[1] == 'p' && cur[2] == '=') {
             size_t vlen = kvlen - 3;
-            if (vlen >= pin_cap) vlen = pin_cap - 1;
-            memcpy(pin_out, cur + 3, vlen);
-            pin_out[vlen] = '\0';
+            /* Reject empty, overlong (>64 hex), or non-hex fingerprints! */
+            if (vlen == 0u || vlen > 64u || !remote_is_hex_str(cur + 3, vlen)) {
+                return false;
+            }
+            saw_fp = true;
+            if (pin_out && pin_cap > 0) {
+                if (vlen >= pin_cap) return false;
+                memcpy(pin_out, cur + 3, vlen);
+                pin_out[vlen] = '\0';
+            }
         }
         if (!amp) break;
         cur = amp + 1;
     }
-    return host_out[0] != '\0' && (!token_out || token_out[0] != '\0');
+    if (!saw_tok || host_out[0] == '\0') return false;
+    if (!saw_fp && !remote_is_loopback_host(host_out)) return false;
+    return true;
 }
 
 bool rosie_remote_probe(
@@ -1157,6 +1221,9 @@ bool rosie_remote_probe(
     memset(out, 0, sizeof(*out));
     if (!params || !params->host[0] || params->port <= 0) {
         rosie_strlcpy(out->error, "Remote host not configured", sizeof(out->error));
+        return false;
+    }
+    if (!remote_validate_pin_for_connect(params->host, params->cert_pin, out->error, sizeof(out->error))) {
         return false;
     }
     if (!rosie_tls_available() || !rosie_net_init()) {

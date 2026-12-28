@@ -1,13 +1,16 @@
 /* Pure-C17 On-Demand Vision Grounding Specialist (`UI-Venus-1.5-8B` / `Qwen3-VL-8B`)
  * implementing Rosie Tool-Cortex v5.3 (`VISION2` Context-Preserving Zoom + 3-Scale Parallax).
  */
-#define _POSIX_C_SOURCE 200809L
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "cu/vision_specialist.h"
 
 #include "core/rosie_base.h"
 #include "core/rosie_cu_ground.h"
 #include "core/rosie_hw.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <glib.h>
 #include <json-glib/json-glib.h>
@@ -322,6 +325,22 @@ static void resolve_paths(RosieVisionSpecialist *vs) {
     resolve_paths_with_spec(vs, "auto");
 }
 
+static void vspec_cleanup_ipc_files_locked(const RosieVisionSpecialist *vs) {
+    if (!vs || !vs->tmp_dir[0]) return;
+    static const char *const k_ipc_files[] = {
+        "sys_txt.txt", "usr_txt.txt",
+        "img1.rgb", "img2.rgb", "sys.txt", "usr.txt", "sys2.txt", "usr2.txt",
+        "img_cont.rgb", "usr_cont.txt",
+        "brain_sys.txt", "brain_usr.txt",
+        "brain_img.rgb", "brain_vsys.txt", "brain_vusr.txt",
+    };
+    char path[320];
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_ipc_files); i++) {
+        snprintf(path, sizeof(path), "%s/%s", vs->tmp_dir, k_ipc_files[i]);
+        (void)unlink(path);
+    }
+}
+
 static void stop_worker_locked(RosieVisionSpecialist *vs) {
     if (vs->to_child) {
         fprintf(vs->to_child, "QUIT\n");
@@ -335,18 +354,19 @@ static void stop_worker_locked(RosieVisionSpecialist *vs) {
     }
     if (vs->pid > 0) {
         int status = 0;
-        waitpid(vs->pid, &status, 0);
+        while (waitpid(vs->pid, &status, 0) < 0 && errno == EINTR) {}
         vs->pid = -1;
     }
+    vspec_cleanup_ipc_files_locked(vs);
 }
 
 static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
     if (vs->pid > 0 && vs->to_child && vs->from_child) return true;
-    if (!vs->available) return false;
+    if (!vs->available || !vs->tmp_dir[0]) return false;
 
     int in_pipe[2], out_pipe[2];
-    if (pipe(in_pipe) != 0) return false;
-    if (pipe(out_pipe) != 0) { close(in_pipe[0]); close(in_pipe[1]); return false; }
+    if (pipe2(in_pipe, O_CLOEXEC) != 0) return false;
+    if (pipe2(out_pipe, O_CLOEXEC) != 0) { close(in_pipe[0]); close(in_pipe[1]); return false; }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -355,15 +375,20 @@ static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
         return false;
     }
     if (pid == 0) {
-        dup2(in_pipe[0], STDIN_FILENO);
-        dup2(out_pipe[1], STDOUT_FILENO);
-        int devnull = open("/dev/null", O_WRONLY);
+        (void)dup2(in_pipe[0], STDIN_FILENO);
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
             close(devnull);
         }
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 3 || max_fd > 4096) max_fd = 1024;
+        for (int fd = 3; fd < (int)max_fd; fd++) {
+            close(fd);
+        }
         char vmax_str[32] = "", gl_str[32] = "", res_str[32] = "", ro_str[8] = "", ctx_str[32] = "";
         snprintf(gl_str, sizeof(gl_str), "%d", vs->vision_gpu_layers);
         snprintf(res_str, sizeof(res_str), "%d", vs->vram_reserve_mb > 0 ? vs->vram_reserve_mb : 1024);
@@ -425,10 +450,15 @@ static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
 }
 
 static bool write_bin_file(const char *path, const void *data, size_t len) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return false;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        return false;
+    }
     bool ok = (len == 0u || fwrite(data, 1u, len, f) == len);
-    fclose(f);
+    if (fclose(f) != 0) ok = false;
     return ok;
 }
 
@@ -476,13 +506,18 @@ static bool worker_ask_text_locked(RosieVisionSpecialist *vs,
     snprintf(p_usr, sizeof(p_usr), "%s/usr_txt.txt", vs->tmp_dir);
     if (!write_bin_file(p_sys, sys_p, strlen(sys_p)) ||
         !write_bin_file(p_usr, usr_p, strlen(usr_p))) {
+        (void)unlink(p_sys);
+        (void)unlink(p_usr);
         return false;
     }
     fprintf(vs->to_child, "TEXT %d %s %s\n", max_tok, p_sys, p_usr);
     fflush(vs->to_child);
 
     char line[2048] = "";
-    if (!fgets(line, sizeof(line), vs->from_child)) {
+    bool got = (fgets(line, sizeof(line), vs->from_child) != NULL);
+    (void)unlink(p_sys);
+    (void)unlink(p_usr);
+    if (!got) {
         stop_worker_locked(vs);
         return false;
     }
@@ -501,13 +536,20 @@ static bool worker_ask1_locked(RosieVisionSpecialist *vs,
     if (!write_bin_file(p_img, rgb, (size_t)w * (size_t)h * 3u) ||
         !write_bin_file(p_sys, sys_p, strlen(sys_p)) ||
         !write_bin_file(p_usr, usr_p, strlen(usr_p))) {
+        (void)unlink(p_img);
+        (void)unlink(p_sys);
+        (void)unlink(p_usr);
         return false;
     }
     fprintf(vs->to_child, "VISION %d %d %d %s %s %s\n", w, h, max_tok, p_img, p_sys, p_usr);
     fflush(vs->to_child);
 
     char line[2048] = "";
-    if (!fgets(line, sizeof(line), vs->from_child)) {
+    bool got = (fgets(line, sizeof(line), vs->from_child) != NULL);
+    (void)unlink(p_img);
+    (void)unlink(p_sys);
+    (void)unlink(p_usr);
+    if (!got) {
         stop_worker_locked(vs);
         return false;
     }
@@ -528,6 +570,10 @@ static bool worker_ask2_locked(RosieVisionSpecialist *vs,
         !write_bin_file(p_i2, rgb2, (size_t)w2 * (size_t)h2 * 3u) ||
         !write_bin_file(p_sys, sys_p, strlen(sys_p)) ||
         !write_bin_file(p_usr, usr_p, strlen(usr_p))) {
+        (void)unlink(p_i1);
+        (void)unlink(p_i2);
+        (void)unlink(p_sys);
+        (void)unlink(p_usr);
         return false;
     }
     fprintf(vs->to_child, "VISION2 %d %d %s %d %d %s %d %s %s\n",
@@ -535,7 +581,12 @@ static bool worker_ask2_locked(RosieVisionSpecialist *vs,
     fflush(vs->to_child);
 
     char line[2048] = "";
-    if (!fgets(line, sizeof(line), vs->from_child)) {
+    bool got = (fgets(line, sizeof(line), vs->from_child) != NULL);
+    (void)unlink(p_i1);
+    (void)unlink(p_i2);
+    (void)unlink(p_sys);
+    (void)unlink(p_usr);
+    if (!got) {
         stop_worker_locked(vs);
         return false;
     }
@@ -551,13 +602,18 @@ static bool worker_ask_cont_locked(RosieVisionSpecialist *vs,
     snprintf(p_usr, sizeof(p_usr), "%s/usr_cont.txt", vs->tmp_dir);
     if (!write_bin_file(p_img, rgb, (size_t)w * (size_t)h * 3u) ||
         !write_bin_file(p_usr, usr_p, strlen(usr_p))) {
+        (void)unlink(p_img);
+        (void)unlink(p_usr);
         return false;
     }
     fprintf(vs->to_child, "VISION_CONT %d %d %d %s %s\n", w, h, max_tok, p_img, p_usr);
     fflush(vs->to_child);
 
     char line[2048] = "";
-    if (!fgets(line, sizeof(line), vs->from_child)) {
+    bool got = (fgets(line, sizeof(line), vs->from_child) != NULL);
+    (void)unlink(p_img);
+    (void)unlink(p_usr);
+    if (!got) {
         stop_worker_locked(vs);
         return false;
     }
@@ -739,9 +795,21 @@ RosieVisionSpecialist *rosie_vision_specialist_new_for_role(const char *role_tag
     vs->enable_prior_expand = true;
     pthread_mutex_init(&vs->mu, NULL);
     const char *rt = g_get_user_runtime_dir();
-    snprintf(vs->tmp_dir, sizeof(vs->tmp_dir), "%s/rosie-%s", rt ? rt : "/tmp", vs->role_tag);
-    g_mkdir_with_parents(vs->tmp_dir, 0700);
-    if (require_mmproj) resolve_paths(vs);
+    if (rt && *rt) {
+        snprintf(vs->tmp_dir, sizeof(vs->tmp_dir), "%s/rosie-%s", rt, vs->role_tag);
+    } else {
+        snprintf(vs->tmp_dir, sizeof(vs->tmp_dir), "/tmp/rosie-%s-%lu",
+                 vs->role_tag, (unsigned long)getuid());
+    }
+    (void)g_mkdir_with_parents(vs->tmp_dir, 0700);
+    struct stat dst;
+    if (lstat(vs->tmp_dir, &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != getuid()) {
+        vs->tmp_dir[0] = '\0';
+        vs->available = false;
+    } else {
+        (void)chmod(vs->tmp_dir, 0700);
+        if (require_mmproj) resolve_paths(vs);
+    }
     return vs;
 }
 
@@ -847,6 +915,7 @@ void rosie_vision_specialist_free(RosieVisionSpecialist *vs) {
     if (!vs) return;
     pthread_mutex_lock(&vs->mu);
     stop_worker_locked(vs);
+    vspec_cleanup_ipc_files_locked(vs);
     pthread_mutex_unlock(&vs->mu);
     pthread_mutex_destroy(&vs->mu);
     free(vs);
@@ -913,6 +982,8 @@ bool rosie_vision_specialist_ask_text_stream(RosieVisionSpecialist *vs,
     snprintf(p_usr, sizeof(p_usr), "%s/brain_usr.txt", vs->tmp_dir);
     if (!write_bin_file(p_sys, sys_prompt, strlen(sys_prompt)) ||
         !write_bin_file(p_usr, user_prompt, strlen(user_prompt))) {
+        (void)unlink(p_sys);
+        (void)unlink(p_usr);
         pthread_mutex_unlock(&vs->mu);
         return false;
     }
@@ -940,6 +1011,8 @@ bool rosie_vision_specialist_ask_text_stream(RosieVisionSpecialist *vs,
         ok = parse_worker_text_json(NULL, line, out_buf, out_cap) && out_buf[0] != '\0';
         break;
     }
+    (void)unlink(p_sys);
+    (void)unlink(p_usr);
     free(line);
     pthread_mutex_unlock(&vs->mu);
     return ok;
@@ -986,6 +1059,9 @@ bool rosie_vision_specialist_ask_vision(RosieVisionSpecialist *vs,
     if (!write_bin_file(p_img, rgb, (size_t)w * (size_t)h * 3u) ||
         !write_bin_file(p_sys, sys_prompt, strlen(sys_prompt)) ||
         !write_bin_file(p_usr, user_prompt, strlen(user_prompt))) {
+        (void)unlink(p_img);
+        (void)unlink(p_sys);
+        (void)unlink(p_usr);
         pthread_mutex_unlock(&vs->mu);
         return false;
     }
@@ -998,6 +1074,9 @@ bool rosie_vision_specialist_ask_vision(RosieVisionSpecialist *vs,
     char *line = NULL;
     size_t lcap = 0u;
     ssize_t n = getline(&line, &lcap, vs->from_child);
+    (void)unlink(p_img);
+    (void)unlink(p_sys);
+    (void)unlink(p_usr);
     bool ok = false;
     if (n <= 0 || !line) {
         stop_worker_locked(vs);

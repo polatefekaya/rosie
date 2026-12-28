@@ -70,9 +70,10 @@ bool rosie_privacy_is_sensitive_window(const char *app_id,
     bool  sensitive = false;
 
     static const char *const k_pw_managers[] = {
-        "bitwarden", "1password", "keepass", "proton pass", "protonpass",
+        "bitwarden", "vaultwarden", "1password", "keepass", "proton pass", "protonpass",
         "enpass", "dashlane", "lastpass", "nordpass", "roboform",
-        "passbolt", "seahorse", "kwallet"
+        "passbolt", "seahorse", "kwallet", "gopass", "authy",
+        "ente auth", "authenticator", "metamask", "ledger", "trezor"
     };
     static const char *const k_auth_prompts[] = {
         "polkit", "pinentry", "ssh-askpass", "gcr-prompter", "ksshaskpass",
@@ -80,7 +81,7 @@ bool rosie_privacy_is_sensitive_window(const char *app_id,
         "enter password"
     };
     static const char *const k_private_browser[] = {
-        "private browsing", "inprivate", "incognito", "tor browser",
+        "private browsing", "private window", "inprivate", "incognito", "tor browser",
         "gizli pencere", "gizli mod"
     };
     static const char *const k_banking_titles[] = {
@@ -95,7 +96,9 @@ bool rosie_privacy_is_sensitive_window(const char *app_id,
     } else if (contains_any_substr(app_lc, k_auth_prompts, ROSIE_ARRAY_LEN(k_auth_prompts)) ||
                contains_any_substr(title_lc, k_auth_prompts, ROSIE_ARRAY_LEN(k_auth_prompts)) ||
                contains_word(app_lc, "sudo") ||
-               contains_word(title_lc, "sudo")) {
+               contains_word(title_lc, "sudo") ||
+               contains_word(app_lc, "2fa") ||
+               contains_word(title_lc, "2fa")) {
         set_priv_reason(reason_out, reason_cap, "auth prompt");
         sensitive = true;
     } else if (contains_any_substr(app_lc, k_private_browser, ROSIE_ARRAY_LEN(k_private_browser)) ||
@@ -176,8 +179,9 @@ float rosie_privacy_tts_gain(const RosiePrivacyState *st,
         return 0.0f;
     }
 
-    /* Whisper detection: very low positive RMS switches to text-only with low gain. */
-    if (mic_rms >= 0.0f && mic_rms < 0.022f) {
+    /* Whisper detection: very low positive RMS switches to text-only with low gain.
+     * Typed turns pass `mic_rms == 0.0f` and must NOT trigger whisper mode. */
+    if (mic_rms > 0.0005f && mic_rms < 0.022f) {
         if (text_only_out) *text_only_out = true;
         return 0.25f;
     }
@@ -276,21 +280,40 @@ static size_t match_api_secret(const char *in, size_t idx, const char **repl_out
         }
     }
 
+    typedef enum {
+        KEY_MODE_TOKEN = 0,
+        KEY_MODE_UPPER_ALNUM,
+        KEY_MODE_DOT_TOKEN,
+        KEY_MODE_JWT
+    } KeyCharMode;
+
     typedef struct {
-        const char *prefix;
-        size_t      min_tail;
-        bool        upper_alnum_only;
+        const char  *prefix;
+        size_t       min_tail;
+        KeyCharMode  mode;
     } KeySpec;
 
     static const KeySpec k_specs[] = {
-        { "github_pat_", 20u, false },
-        { "ghp_",        20u, false },
-        { "gho_",        20u, false },
-        { "sk-",         16u, false },
-        { "AKIA",        16u, true  },
-        { "AIza",        20u, false },
-        { "xoxb-",       12u, false },
-        { "xoxp-",       12u, false }
+        { "github_pat_", 20u, KEY_MODE_TOKEN       },
+        { "ghp_",        20u, KEY_MODE_TOKEN       },
+        { "gho_",        20u, KEY_MODE_TOKEN       },
+        { "ghs_",        20u, KEY_MODE_TOKEN       },
+        { "ghu_",        20u, KEY_MODE_TOKEN       },
+        { "ghr_",        20u, KEY_MODE_TOKEN       },
+        { "glpat-",      16u, KEY_MODE_TOKEN       },
+        { "sk_live_",    16u, KEY_MODE_TOKEN       },
+        { "rk_live_",    16u, KEY_MODE_TOKEN       },
+        { "sk-",         16u, KEY_MODE_TOKEN       },
+        { "AKIA",        16u, KEY_MODE_UPPER_ALNUM },
+        { "ASIA",        16u, KEY_MODE_UPPER_ALNUM },
+        { "AIza",        20u, KEY_MODE_TOKEN       },
+        { "ya29.",       16u, KEY_MODE_DOT_TOKEN   },
+        { "eyJ",         20u, KEY_MODE_JWT         },
+        { "npm_",        16u, KEY_MODE_TOKEN       },
+        { "pypi-",       16u, KEY_MODE_TOKEN       },
+        { "hf_",         16u, KEY_MODE_TOKEN       },
+        { "xoxb-",       12u, KEY_MODE_TOKEN       },
+        { "xoxp-",       12u, KEY_MODE_TOKEN       }
     };
 
     for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_specs); i++) {
@@ -298,10 +321,23 @@ static size_t match_api_secret(const char *in, size_t idx, const char **repl_out
         if (strncmp(p, k_specs[i].prefix, plen) != 0) continue;
 
         size_t j = plen;
-        if (k_specs[i].upper_alnum_only) {
+        size_t dots = 0u;
+        if (k_specs[i].mode == KEY_MODE_UPPER_ALNUM) {
             while (is_ascii_upper(p[j]) || is_ascii_digit(p[j])) j++;
+        } else if (k_specs[i].mode == KEY_MODE_DOT_TOKEN || k_specs[i].mode == KEY_MODE_JWT) {
+            while (is_token_char(p[j]) || p[j] == '.') {
+                if (p[j] == '.') dots++;
+                j++;
+            }
+            while (j > plen && p[j - 1u] == '.') {
+                j--;
+                if (dots > 0u) dots--;
+            }
         } else {
             while (is_token_char(p[j])) j++;
+        }
+        if (k_specs[i].mode == KEY_MODE_JWT && dots < 1u) {
+            continue;
         }
         if (j - plen >= k_specs[i].min_tail) {
             *repl_out = "[REDACTED_SECRET]";

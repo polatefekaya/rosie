@@ -1,7 +1,16 @@
 /* Pure C17 Cross-Platform Universal PTY / ConPTY Bridge & Event-Driven Job Watcher. */
 #ifndef _WIN32
-#define _XOPEN_SOURCE 600
-#define _POSIX_C_SOURCE 200809L
+#  ifdef __linux__
+#    ifndef _GNU_SOURCE
+#      define _GNU_SOURCE
+#    endif
+#  endif
+#  ifndef _XOPEN_SOURCE
+#    define _XOPEN_SOURCE 600
+#  endif
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
 #endif
 
 #include "core/rosie_cu_pty.h"
@@ -21,6 +30,9 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#ifdef __linux__
+#  include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -195,17 +207,36 @@ RosiePtySession *rosie_pty_spawn(const char *name, const char *cmd_opt, const ch
     if (cmd_opt && *cmd_opt) s->osc.state = ROSIE_PTY_STATE_RUNNING_CMD;
     return s;
 #else
-    int mfd = posix_openpt(O_RDWR | O_NOCTTY);
+    int pt_flags = O_RDWR | O_NOCTTY;
+#ifdef O_CLOEXEC
+    pt_flags |= O_CLOEXEC;
+#endif
+    int mfd = posix_openpt(pt_flags);
+    if (mfd < 0) {
+        mfd = posix_openpt(O_RDWR | O_NOCTTY);
+    }
     if (mfd < 0) { free(s); return NULL; }
+    {
+        int fdfl = fcntl(mfd, F_GETFD);
+        if (fdfl >= 0) (void)fcntl(mfd, F_SETFD, fdfl | FD_CLOEXEC);
+    }
     if (grantpt(mfd) != 0 || unlockpt(mfd) != 0) {
         close(mfd);
         free(s);
         return NULL;
     }
+    char slave_path[128];
+#ifdef __linux__
+    if (ptsname_r(mfd, slave_path, sizeof(slave_path)) != 0) {
+        close(mfd);
+        free(s);
+        return NULL;
+    }
+#else
     char *sname = ptsname(mfd);
     if (!sname) { close(mfd); free(s); return NULL; }
-    char slave_path[128];
     rosie_strlcpy(slave_path, sname, sizeof(slave_path));
+#endif
 
     /* Set a clean wide PTY size so lines don't wrap awkwardly */
     struct winsize ws;
@@ -238,6 +269,16 @@ RosiePtySession *rosie_pty_spawn(const char *name, const char *cmd_opt, const ch
         (void)dup2(sfd, STDOUT_FILENO);
         (void)dup2(sfd, STDERR_FILENO);
         if (sfd > 2) close(sfd);
+#if defined(__linux__) && defined(__NR_close_range)
+        if (syscall(__NR_close_range, 3u, ~0u, 0u) != 0)
+#endif
+        {
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 4096L) max_fd = 4096L;
+            for (int fd = 3; fd < (int)max_fd; fd++) {
+                close(fd);
+            }
+        }
         if (cwd_opt && *cwd_opt) {
             if (chdir(cwd_opt) != 0) { /* continue in inherited cwd */ }
         }

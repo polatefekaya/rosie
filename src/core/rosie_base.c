@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,11 +13,13 @@
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
   #include <direct.h>
+  #include <fcntl.h>
   #include <io.h>
   #include <sys/stat.h>
   #include <windows.h>
   #define ROSIE_PATH_SEP '\\'
 #else
+  #include <fcntl.h>
   #include <pthread.h>
   #include <sys/stat.h>
   #include <time.h>
@@ -209,6 +212,64 @@ bool rosie_str_ends_with(const char *s, const char *suffix) {
     size_t tlen = strlen(suffix);
     if (tlen > slen) return false;
     return memcmp(s + (slen - tlen), suffix, tlen) == 0;
+}
+
+bool rosie_str_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0u;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+bool rosie_str_starts_with_ci(const char *s, const char *pfx) {
+    if (!s || !pfx) return false;
+    while (*pfx) {
+        if (!*s) return false;
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*pfx)) return false;
+        s++;
+        pfx++;
+    }
+    return true;
+}
+
+bool rosie_str_ends_with_ci(const char *s, const char *sfx) {
+    if (!s || !sfx) return false;
+    size_t slen = strlen(s);
+    size_t nlen = strlen(sfx);
+    if (nlen > slen) return false;
+    return rosie_str_ieq(s + (slen - nlen), sfx);
+}
+
+uint64_t rosie_hash_fnv1a64(const void *data, size_t len) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (!data || len == 0u) return h;
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+void rosie_hex_encode(const uint8_t *in, size_t n, char *out) {
+    if (!out) return;
+    static const char kHex[] = "0123456789abcdef";
+    if (!in && n > 0u) {
+        out[0] = '\0';
+        return;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        out[i * 2u]      = kHex[(in[i] >> 4) & 0x0Fu];
+        out[i * 2u + 1u] = kHex[in[i] & 0x0Fu];
+    }
+    out[n * 2u] = '\0';
 }
 
 /* Locale-independent C decimal parser (never breaks when LC_NUMERIC uses ','). */
@@ -409,11 +470,7 @@ bool rosie_vec_push(RosieVec *v, void *item) {
 /* ---------- RosieMap (FNV-1a 64-bit open addressing) ---------- */
 
 static uint64_t fnv1a_hash(const char *s) {
-    uint64_t h = 14695981039346656037ULL;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        h ^= (uint64_t)*p;
-        h *= 1099511628211ULL;
-    }
+    uint64_t h = rosie_hash_fnv1a64(s, strlen(s));
     return h ? h : 1ULL;
 }
 
@@ -645,7 +702,7 @@ bool rosie_fs_mkdir_p(const char *dir) {
 #ifdef _WIN32
             (void)_mkdir(copy);
 #else
-            (void)mkdir(copy, 0755);
+            (void)mkdir(copy, 0700);
 #endif
             *p = saved;
         }
@@ -653,7 +710,7 @@ bool rosie_fs_mkdir_p(const char *dir) {
 #ifdef _WIN32
     int rc = _mkdir(copy);
 #else
-    int rc = mkdir(copy, 0755);
+    int rc = mkdir(copy, 0700);
 #endif
     bool ok = (rc == 0 || errno == EEXIST);
     free(copy);
@@ -663,6 +720,7 @@ bool rosie_fs_mkdir_p(const char *dir) {
 char *rosie_fs_read_file(const char *path, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!path || !*path) return NULL;
+#ifdef _WIN32
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
 
@@ -680,46 +738,171 @@ char *rosie_fs_read_file(const char *path, size_t *out_len) {
     fclose(f);
     if (out_len) *out_len = buf.len;
     return rosie_str_take(&buf);
+#else
+    int oflags = O_RDONLY;
+#  ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+#  endif
+    int fd = -1;
+    do {
+        fd = open(path, oflags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return NULL;
+#  ifndef O_CLOEXEC
+    {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#  endif
+
+    RosieStr buf;
+    rosie_str_init(&buf, 4096);
+    char chunk[4096];
+    for (;;) {
+        ssize_t nr = read(fd, chunk, sizeof(chunk));
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            rosie_str_clear(&buf);
+            return NULL;
+        }
+        if (nr == 0) break;
+        if (!rosie_str_append_len(&buf, chunk, (size_t)nr)) {
+            close(fd);
+            rosie_str_clear(&buf);
+            return NULL;
+        }
+    }
+    close(fd);
+    if (out_len) *out_len = buf.len;
+    return rosie_str_take(&buf);
+#endif
 }
 
-bool rosie_fs_write_atomic(const char *path, const char *data, size_t len) {
+static _Atomic uint64_t g_atomic_write_seq = 0u;
+
+bool rosie_fs_write_atomic_mode(const char *path, const char *data, size_t len, unsigned int mode) {
     if (!path || !data) return false;
 #ifdef _WIN32
+    (void)mode;
     unsigned long pid = (unsigned long)GetCurrentProcessId();
-#else
-    unsigned long pid = (unsigned long)getpid();
-#endif
-    char *tmp = rosie_asprintf("%s.tmp.%lu", path, pid);
-    if (!tmp) return false;
-
-    FILE *f = fopen(tmp, "wb");
-    if (!f) {
+    uint64_t mono = (uint64_t)rosie_time_monotonic_us();
+    char *tmp = NULL;
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_atomic_write_seq, 1u, memory_order_relaxed) + 1u;
+        tmp = rosie_asprintf("%s.tmp.%lu.%llu.%llu", path, pid,
+                             (unsigned long long)seq, (unsigned long long)mono);
+        if (!tmp) return false;
+        fd = _open(tmp, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd >= 0) break;
+        int err = errno;
         free(tmp);
-        return false;
+        tmp = NULL;
+        if (err != EEXIST) return false;
     }
-    bool wrote = (len == 0 || fwrite(data, 1, len, f) == len);
-    int closed = fclose(f);
-    if (!wrote || closed != 0) {
+    if (fd < 0 || !tmp) return false;
+
+    size_t written = 0u;
+    bool ok = true;
+    while (written < len) {
+        size_t rem = len - written;
+        unsigned int chunk = (rem > 0x40000000u) ? 0x40000000u : (unsigned int)rem;
+        int w = _write(fd, data + written, chunk);
+        if (w <= 0) {
+            ok = false;
+            break;
+        }
+        written += (size_t)w;
+    }
+    if (ok) (void)_commit(fd);
+    if (_close(fd) != 0) ok = false;
+    if (!ok) {
         remove(tmp);
         free(tmp);
         return false;
     }
-#ifdef _WIN32
     BOOL moved = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);
     if (!moved) {
         remove(tmp);
         free(tmp);
         return false;
     }
+    free(tmp);
+    return true;
 #else
-    if (rename(tmp, path) != 0) {
-        remove(tmp);
+    unsigned long pid = (unsigned long)getpid();
+    uint64_t mono = (uint64_t)rosie_time_monotonic_us();
+    int oflags = O_WRONLY | O_CREAT | O_EXCL;
+#  ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#  endif
+#  ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+#  endif
+    mode_t fmode = (mode_t)(mode & 0777u);
+    if (fmode == 0) fmode = (mode_t)0600;
+
+    char *tmp = NULL;
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_atomic_write_seq, 1u, memory_order_relaxed) + 1u;
+        tmp = rosie_asprintf("%s.tmp.%lu.%llu.%llu", path, pid,
+                             (unsigned long long)seq, (unsigned long long)mono);
+        if (!tmp) return false;
+        do {
+            fd = open(tmp, oflags, fmode);
+        } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) break;
+        int err = errno;
+        free(tmp);
+        tmp = NULL;
+        if (err != EEXIST) return false;
+    }
+    if (fd < 0 || !tmp) return false;
+#  ifndef O_CLOEXEC
+    {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#  endif
+
+    size_t written = 0u;
+    bool ok = true;
+    while (written < len) {
+        ssize_t w = write(fd, data + written, len - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (w == 0) {
+            ok = false;
+            break;
+        }
+        written += (size_t)w;
+    }
+    if (ok && fsync(fd) != 0 && errno != EINVAL && errno != EROFS) {
+        ok = false;
+    }
+    if (close(fd) != 0) ok = false;
+    if (!ok) {
+        (void)unlink(tmp);
         free(tmp);
         return false;
     }
-#endif
+    if (rename(tmp, path) != 0) {
+        (void)unlink(tmp);
+        free(tmp);
+        return false;
+    }
     free(tmp);
     return true;
+#endif
+}
+
+bool rosie_fs_write_atomic(const char *path, const char *data, size_t len) {
+    return rosie_fs_write_atomic_mode(path, data, len, 0600u);
 }
 
 bool rosie_fs_unlink(const char *path) {

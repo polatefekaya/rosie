@@ -4,6 +4,11 @@
  * Portable across Linux GCC, Windows MinGW (`x86_64-w64-mingw32-gcc`), and macOS.
  */
 #ifndef _WIN32
+  #ifdef __linux__
+    #ifndef _GNU_SOURCE
+      #define _GNU_SOURCE
+    #endif
+  #endif
   #ifndef _XOPEN_SOURCE
     #define _XOPEN_SOURCE 700
   #endif
@@ -20,6 +25,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +39,9 @@
   #include <poll.h>
   #include <signal.h>
   #include <sys/stat.h>
+  #ifdef __linux__
+    #include <sys/syscall.h>
+  #endif
   #include <sys/types.h>
   #include <sys/wait.h>
   #include <unistd.h>
@@ -1043,12 +1052,8 @@ static bool native_probe_exe(void *ctx, const char *exe_name) {
         const char *colon = strchr(p, ':');
         size_t dir_len    = colon ? (size_t)(colon - p) : strlen(p);
         char candidate[ROSIE_OS_CANON_CAP];
-        if (dir_len == 0u) {
-            int n = snprintf(candidate, sizeof(candidate), "./%s", exe_name);
-            if (n > 0 && (size_t)n < sizeof(candidate) && posix_is_exec_file(candidate)) {
-                return true;
-            }
-        } else if (dir_len + 1u + strlen(exe_name) < sizeof(candidate)) {
+        /* Ignore empty PATH segments to prevent CWD `./<exe>` hijack. */
+        if (dir_len > 0u && dir_len + 1u + strlen(exe_name) < sizeof(candidate)) {
             memcpy(candidate, p, dir_len);
             candidate[dir_len] = '/';
             rosie_strlcpy(candidate + dir_len + 1u, exe_name, sizeof(candidate) - dir_len - 1u);
@@ -1060,6 +1065,19 @@ static bool native_probe_exe(void *ctx, const char *exe_name) {
         p = colon + 1;
     }
     return false;
+}
+
+static void posix_close_fds_from(int min_fd) {
+#if defined(__linux__) && defined(__NR_close_range)
+    if (syscall(__NR_close_range, (unsigned int)min_fd, ~0u, 0u) == 0) {
+        return;
+    }
+#endif
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 4096L) max_fd = 4096L;
+    for (int fd = min_fd; fd < (int)max_fd; fd++) {
+        close(fd);
+    }
 }
 
 static bool native_spawn_argv(void *ctx,
@@ -1075,16 +1093,42 @@ static bool native_spawn_argv(void *ctx,
     if (stdout_out && stdout_cap > 0u) stdout_out[0] = '\0';
     if (!argv || !argv[0] || !argv[0][0]) return false;
 
+    /* Prepare exec_argv BEFORE fork() so child executes strictly async-signal-safe calls. */
+    char *exec_argv[65];
+    size_t argc_n = 0u;
+    while (argc_n < 64u && argv[argc_n] != NULL) {
+        exec_argv[argc_n] = rosie_strdup(argv[argc_n]);
+        if (!exec_argv[argc_n]) {
+            for (size_t k = 0u; k < argc_n; k++) free(exec_argv[k]);
+            return false;
+        }
+        argc_n++;
+    }
+    exec_argv[argc_n] = NULL;
+
     int pipefd[2] = { -1, -1 };
     bool capture  = wait_exit && stdout_out && stdout_cap > 0u;
     if (capture) {
-        if (pipe(pipefd) != 0) return false;
+#ifdef __linux__
+        if (pipe2(pipefd, O_CLOEXEC) != 0) {
+            for (size_t k = 0u; k < argc_n; k++) free(exec_argv[k]);
+            return false;
+        }
+#else
+        if (pipe(pipefd) != 0) {
+            for (size_t k = 0u; k < argc_n; k++) free(exec_argv[k]);
+            return false;
+        }
+        (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+#endif
         int fl = fcntl(pipefd[0], F_GETFL, 0);
         if (fl >= 0) (void)fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
     }
 
     pid_t pid = fork();
     if (pid < 0) {
+        for (size_t k = 0u; k < argc_n; k++) free(exec_argv[k]);
         if (capture) {
             close(pipefd[0]);
             close(pipefd[1]);
@@ -1093,13 +1137,15 @@ static bool native_spawn_argv(void *ctx,
     }
 
     if (pid == 0) {
-        /* Child process */
+        /* Child process (strictly async-signal-safe; no malloc/strdup). */
         if (!wait_exit) {
             /* Double-fork so detached GUI apps/terminals never leave zombies. */
             (void)setsid();
             pid_t grand = fork();
             if (grand < 0) _exit(127);
             if (grand > 0) _exit(0);
+        } else {
+            (void)setpgid(0, 0);
         }
 
         if (work_dir && *work_dir) {
@@ -1122,21 +1168,15 @@ static bool native_spawn_argv(void *ctx,
             close(pipefd[1]);
         }
 
-        /* execvp requires `char *const *`; POSIX guarantees it does not mutate strings. */
-        char *exec_argv[65];
-        size_t n = 0u;
-        while (n < 64u && argv[n] != NULL) {
-            /* Duplicate into child heap (replaced immediately on execvp). */
-            exec_argv[n] = rosie_strdup(argv[n]);
-            if (!exec_argv[n]) _exit(127);
-            n++;
-        }
-        exec_argv[n] = NULL;
+        posix_close_fds_from(3);
+
         execvp(exec_argv[0], exec_argv);
         _exit(127);
     }
 
     /* Parent process */
+    for (size_t k = 0u; k < argc_n; k++) free(exec_argv[k]);
+
     if (!wait_exit) {
         int st = 0;
         (void)waitpid(pid, &st, 0);
@@ -1144,6 +1184,7 @@ static bool native_spawn_argv(void *ctx,
         return true;
     }
 
+    (void)setpgid(pid, pid);
     if (capture) close(pipefd[1]);
 
     int64_t deadline_us = rosie_time_monotonic_us() +
@@ -1187,6 +1228,7 @@ static bool native_spawn_argv(void *ctx,
                 exited = true;
             } else if (rosie_time_monotonic_us() >= deadline_us) {
                 timed_out = true;
+                (void)kill(-pid, SIGKILL);
                 (void)kill(pid, SIGKILL);
                 (void)waitpid(pid, &status, 0);
                 exited   = true;
@@ -1343,15 +1385,28 @@ static bool native_move_to_trash(void *ctx, const char *canon_path) {
 
     bool ok = false;
     if (dst_file && info_path) {
-        char *meta = rosie_asprintf("[Trash Info]\nPath=%s\n", canon_path);
-        if (meta && rosie_fs_write_atomic(info_path, meta, strlen(meta))) {
+        /* Percent-encode '%', '\n', '\r', and control chars in .trashinfo Path= field. */
+        RosieStr meta;
+        rosie_str_init(&meta, strlen(canon_path) + 64u);
+        bool built = rosie_str_append(&meta, "[Trash Info]\nPath=");
+        for (const unsigned char *p = (const unsigned char *)canon_path; built && *p; p++) {
+            unsigned char c = *p;
+            if (c == '%' || c == '\n' || c == '\r' || c < 0x20u || c == 0x7Fu) {
+                built = rosie_str_append_fmt(&meta, "%%%02X", (unsigned int)c);
+            } else {
+                built = rosie_str_append_char(&meta, (char)c);
+            }
+        }
+        if (built) built = rosie_str_append_char(&meta, '\n');
+
+        if (built && meta.data && rosie_fs_write_atomic(info_path, meta.data, meta.len)) {
             if (rename(canon_path, dst_file) == 0) {
                 ok = true;
             } else {
                 (void)rosie_fs_unlink(info_path);
             }
         }
-        free(meta);
+        rosie_str_clear(&meta);
     }
     free(dst_file);
     free(info_path);
@@ -1438,9 +1493,11 @@ void rosie_os_actions_init(RosieOsActions *oa,
 static bool file_stat_info(const char *path,
                            bool *exists_out,
                            bool *is_dir_out,
+                           bool *is_reg_out,
                            uint64_t *size_out) {
     if (exists_out) *exists_out = false;
     if (is_dir_out) *is_dir_out = false;
+    if (is_reg_out) *is_reg_out = false;
     if (size_out)   *size_out   = 0u;
     if (!path || !*path) return false;
 
@@ -1451,6 +1508,9 @@ static bool file_stat_info(const char *path,
     if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) return false;
     if (exists_out) *exists_out = true;
     if (is_dir_out) *is_dir_out = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+    if (is_reg_out) {
+        *is_reg_out = (fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) == 0u;
+    }
     if (size_out) {
         *size_out = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
     }
@@ -1460,26 +1520,27 @@ static bool file_stat_info(const char *path,
     if (stat(path, &st) != 0) return false;
     if (exists_out) *exists_out = true;
     if (is_dir_out) *is_dir_out = S_ISDIR(st.st_mode);
+    if (is_reg_out) *is_reg_out = S_ISREG(st.st_mode);
     if (size_out)   *size_out   = (st.st_size >= 0) ? (uint64_t)st.st_size : 0u;
     return true;
 #endif
 }
 
+static _Atomic uint64_t s_copy_tmp_seq = 0u;
+
 static bool copy_file_atomic(const char *canon_src,
                              const char *canon_dst,
+                             uint64_t max_bytes,
                              uint64_t *copied_bytes_out) {
-    static uint32_t s_tmp_seq = 0u;
     if (copied_bytes_out) *copied_bytes_out = 0u;
 
+#ifdef _WIN32
     FILE *in = fopen(canon_src, "rb");
     if (!in) return false;
 
-#ifdef _WIN32
     unsigned long pid = (unsigned long)GetCurrentProcessId();
-#else
-    unsigned long pid = (unsigned long)getpid();
-#endif
-    char *tmp = rosie_asprintf("%s.rosie_tmp.%lu.%u", canon_dst, pid, ++s_tmp_seq);
+    uint64_t seq = atomic_fetch_add_explicit(&s_copy_tmp_seq, 1u, memory_order_relaxed) + 1u;
+    char *tmp = rosie_asprintf("%s.rosie_tmp.%lu.%llu", canon_dst, pid, (unsigned long long)seq);
     if (!tmp) {
         fclose(in);
         return false;
@@ -1506,6 +1567,10 @@ static bool copy_file_atomic(const char *canon_src,
     for (;;) {
         size_t nr = fread(buf, 1u, ROSIE_OS_COPY_CHUNK_BYTES, in);
         if (nr > 0u) {
+            if (max_bytes > 0u && (nr > max_bytes || total > max_bytes - nr)) {
+                io_ok = false;
+                break;
+            }
             if (fwrite(buf, 1u, nr, out) != nr) {
                 io_ok = false;
                 break;
@@ -1530,16 +1595,12 @@ static bool copy_file_atomic(const char *canon_src,
     }
 
     bool moved = false;
-#ifdef _WIN32
     wchar_t wtmp[MAX_PATH * 2];
     wchar_t wdst[MAX_PATH * 2];
     if (win32_to_wide(tmp, wtmp, (int)ROSIE_ARRAY_LEN(wtmp)) &&
         win32_to_wide(canon_dst, wdst, (int)ROSIE_ARRAY_LEN(wdst))) {
         moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING) != 0;
     }
-#else
-    moved = (rename(tmp, canon_dst) == 0);
-#endif
 
     if (!moved) {
         (void)remove(tmp);
@@ -1550,6 +1611,131 @@ static bool copy_file_atomic(const char *canon_src,
     free(tmp);
     if (copied_bytes_out) *copied_bytes_out = total;
     return true;
+#else
+    int in_flags = O_RDONLY | O_NONBLOCK;
+#  ifdef O_CLOEXEC
+    in_flags |= O_CLOEXEC;
+#  endif
+    int in_fd = -1;
+    do {
+        in_fd = open(canon_src, in_flags);
+    } while (in_fd < 0 && errno == EINTR);
+    if (in_fd < 0) return false;
+#  ifndef O_CLOEXEC
+    {
+        int fl = fcntl(in_fd, F_GETFD);
+        if (fl >= 0) (void)fcntl(in_fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#  endif
+    struct stat ist;
+    if (fstat(in_fd, &ist) != 0 || !S_ISREG(ist.st_mode)) {
+        close(in_fd);
+        return false;
+    }
+
+    int out_flags = O_WRONLY | O_CREAT | O_EXCL;
+#  ifdef O_NOFOLLOW
+    out_flags |= O_NOFOLLOW;
+#  endif
+#  ifdef O_CLOEXEC
+    out_flags |= O_CLOEXEC;
+#  endif
+    unsigned long pid = (unsigned long)getpid();
+    char *tmp = NULL;
+    int out_fd = -1;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&s_copy_tmp_seq, 1u, memory_order_relaxed) + 1u;
+        tmp = rosie_asprintf("%s.rosie_tmp.%lu.%llu", canon_dst, pid, (unsigned long long)seq);
+        if (!tmp) {
+            close(in_fd);
+            return false;
+        }
+        do {
+            out_fd = open(tmp, out_flags, (mode_t)0600);
+        } while (out_fd < 0 && errno == EINTR);
+        if (out_fd >= 0) break;
+        int err = errno;
+        free(tmp);
+        tmp = NULL;
+        if (err != EEXIST) {
+            close(in_fd);
+            return false;
+        }
+    }
+    if (out_fd < 0 || !tmp) {
+        close(in_fd);
+        return false;
+    }
+#  ifndef O_CLOEXEC
+    {
+        int fl = fcntl(out_fd, F_GETFD);
+        if (fl >= 0) (void)fcntl(out_fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+#  endif
+
+    uint8_t *buf = (uint8_t *)malloc(ROSIE_OS_COPY_CHUNK_BYTES);
+    if (!buf) {
+        close(in_fd);
+        close(out_fd);
+        (void)unlink(tmp);
+        free(tmp);
+        return false;
+    }
+
+    uint64_t total = 0u;
+    bool io_ok     = true;
+    for (;;) {
+        ssize_t nr = read(in_fd, buf, ROSIE_OS_COPY_CHUNK_BYTES);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            io_ok = false;
+            break;
+        }
+        if (nr == 0) break;
+        size_t chunk = (size_t)nr;
+        if (max_bytes > 0u && ((uint64_t)chunk > max_bytes || total > max_bytes - (uint64_t)chunk)) {
+            io_ok = false;
+            break;
+        }
+        size_t written = 0u;
+        while (written < chunk) {
+            ssize_t nw = write(out_fd, buf + written, chunk - written);
+            if (nw < 0) {
+                if (errno == EINTR) continue;
+                io_ok = false;
+                break;
+            }
+            if (nw == 0) {
+                io_ok = false;
+                break;
+            }
+            written += (size_t)nw;
+        }
+        if (!io_ok) break;
+        total += (uint64_t)chunk;
+    }
+
+    free(buf);
+    if (io_ok && fsync(out_fd) != 0 && errno != EINVAL && errno != EROFS) io_ok = false;
+    if (close(out_fd) != 0) io_ok = false;
+    (void)close(in_fd);
+
+    if (!io_ok) {
+        (void)unlink(tmp);
+        free(tmp);
+        return false;
+    }
+
+    if (rename(tmp, canon_dst) != 0) {
+        (void)unlink(tmp);
+        free(tmp);
+        return false;
+    }
+
+    free(tmp);
+    if (copied_bytes_out) *copied_bytes_out = total;
+    return true;
+#endif
 }
 
 static int cmp_str_ptrs(const void *a, const void *b) {
@@ -1616,6 +1802,11 @@ bool rosie_os_fs_list(RosieOsActions *oa,
         char name[512];
         if (!win32_from_wide(fd.cFileName, name, (int)sizeof(name))) continue;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        char *child = rosie_fs_join(canon, name);
+        bool sens = rosie_authz_is_sensitive_path(name) ||
+                    (child && rosie_authz_is_sensitive_path(child));
+        free(child);
+        if (sens) continue;
         bool is_d = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u;
         char *entry = is_d ? rosie_asprintf("%s/", name) : rosie_strdup(name);
         if (entry && !rosie_vec_push(&entries, entry)) free(entry);
@@ -1632,9 +1823,14 @@ bool rosie_os_fs_list(RosieOsActions *oa,
     while ((de = readdir(dp)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char *child = rosie_fs_join(canon, de->d_name);
+        if (rosie_authz_is_sensitive_path(de->d_name) ||
+            (child && rosie_authz_is_sensitive_path(child))) {
+            free(child);
+            continue;
+        }
         bool is_d   = false;
         if (child) {
-            (void)file_stat_info(child, NULL, &is_d, NULL);
+            (void)file_stat_info(child, NULL, &is_d, NULL, NULL);
             free(child);
         }
         char *entry = is_d ? rosie_asprintf("%s/", de->d_name) : rosie_strdup(de->d_name);
@@ -1715,13 +1911,14 @@ bool rosie_os_fs_copy(RosieOsActions *oa,
 
     bool src_exists = false;
     bool src_is_dir = false;
+    bool src_is_reg = false;
     uint64_t src_sz = 0u;
-    if (!file_stat_info(canon_src, &src_exists, &src_is_dir, &src_sz) || !src_exists) {
+    if (!file_stat_info(canon_src, &src_exists, &src_is_dir, &src_is_reg, &src_sz) || !src_exists) {
         r->authz = ROSIE_AUTHZ_ALLOW;
         set_err(r, "source file does not exist");
         return false;
     }
-    if (src_is_dir) {
+    if (src_is_dir || !src_is_reg) {
         r->authz = ROSIE_AUTHZ_DENY;
         set_err(r, "fs_copy only supports regular files");
         return false;
@@ -1736,7 +1933,7 @@ bool rosie_os_fs_copy(RosieOsActions *oa,
 
     bool dst_exists = false;
     bool dst_is_dir = false;
-    (void)file_stat_info(canon_dst, &dst_exists, &dst_is_dir, NULL);
+    (void)file_stat_info(canon_dst, &dst_exists, &dst_is_dir, NULL, NULL);
     if (dst_exists) {
         if (dst_is_dir) {
             r->authz = ROSIE_AUTHZ_DENY;
@@ -1762,8 +1959,9 @@ bool rosie_os_fs_copy(RosieOsActions *oa,
         free(parent);
     }
 
+    uint64_t copy_cap = authz->tier2_confirmed ? 0u : ROSIE_OS_MAX_COPY_TIER1_BYTES;
     uint64_t copied = 0u;
-    if (!copy_file_atomic(canon_src, canon_dst, &copied)) {
+    if (!copy_file_atomic(canon_src, canon_dst, copy_cap, &copied)) {
         r->authz = ROSIE_AUTHZ_ALLOW;
         set_err(r, "atomic file copy failed");
         return false;
@@ -1818,8 +2016,9 @@ bool rosie_os_fs_move(RosieOsActions *oa,
 
     bool src_exists = false;
     bool src_is_dir = false;
+    bool src_is_reg = false;
     uint64_t src_sz = 0u;
-    if (!file_stat_info(canon_src, &src_exists, &src_is_dir, &src_sz) || !src_exists) {
+    if (!file_stat_info(canon_src, &src_exists, &src_is_dir, &src_is_reg, &src_sz) || !src_exists) {
         r->authz = ROSIE_AUTHZ_ALLOW;
         set_err(r, "source path does not exist");
         return false;
@@ -1834,7 +2033,7 @@ bool rosie_os_fs_move(RosieOsActions *oa,
     }
 
     bool dst_exists = false;
-    (void)file_stat_info(canon_dst, &dst_exists, NULL, NULL);
+    (void)file_stat_info(canon_dst, &dst_exists, NULL, NULL, NULL);
     if (dst_exists) {
         if (!overwrite) {
             r->authz = ROSIE_AUTHZ_DENY;
@@ -1877,9 +2076,9 @@ bool rosie_os_fs_move(RosieOsActions *oa,
 #endif
 
     if (!renamed && exdev) {
-        if (src_is_dir) {
+        if (src_is_dir || !src_is_reg) {
             r->authz = ROSIE_AUTHZ_ALLOW;
-            set_err(r, "cross-filesystem directory move not supported");
+            set_err(r, "cross-filesystem non-regular move not supported");
             return false;
         }
         if (src_sz > ROSIE_OS_MAX_COPY_TIER1_BYTES && !authz->tier2_confirmed) {
@@ -1887,14 +2086,15 @@ bool rosie_os_fs_move(RosieOsActions *oa,
             set_err(r, "cross-filesystem move >250 MB requires Tier-2 confirmation");
             return false;
         }
+        uint64_t copy_cap = authz->tier2_confirmed ? 0u : ROSIE_OS_MAX_COPY_TIER1_BYTES;
         uint64_t copied = 0u;
-        if (!copy_file_atomic(canon_src, canon_dst, &copied)) {
+        if (!copy_file_atomic(canon_src, canon_dst, copy_cap, &copied)) {
             r->authz = ROSIE_AUTHZ_ALLOW;
             set_err(r, "cross-filesystem copy fallback failed");
             return false;
         }
         uint64_t dst_sz = 0u;
-        bool dst_ok = file_stat_info(canon_dst, NULL, NULL, &dst_sz) &&
+        bool dst_ok = file_stat_info(canon_dst, NULL, NULL, NULL, &dst_sz) &&
                       copied == src_sz && dst_sz == src_sz;
         if (!dst_ok) {
             (void)rosie_fs_unlink(canon_dst);
@@ -1995,7 +2195,7 @@ bool rosie_os_fs_delete(RosieOsActions *oa,
 
     bool exists = false;
     bool is_dir = false;
-    if (!file_stat_info(canon, &exists, &is_dir, NULL) || !exists) {
+    if (!file_stat_info(canon, &exists, &is_dir, NULL, NULL) || !exists) {
         set_err(r, "target path does not exist");
         return false;
     }
@@ -2105,7 +2305,9 @@ static bool arg_mentions_sensitive_path(const char *arg) {
     return false;
 }
 
-static CmdSafetyClass classify_command(const char *const *argv,
+static CmdSafetyClass classify_command(const RosieAuthzCtx *authz,
+                                       const char *work_dir,
+                                       const char *const *argv,
                                        size_t argc,
                                        char *reason_out,
                                        size_t reason_cap) {
@@ -2201,16 +2403,70 @@ static CmdSafetyClass classify_command(const char *const *argv,
     /* 2. Strict Read-Only Tier-1 Allowlist (no `cat`, no shells, no arbitrary file readers). */
     if (strcmp(cmd, "pwd") == 0 || strcmp(cmd, "uname") == 0 ||
         strcmp(cmd, "whoami") == 0 || strcmp(cmd, "hostname") == 0 ||
-        strcmp(cmd, "date") == 0 || strcmp(cmd, "uptime") == 0 ||
-        strcmp(cmd, "id") == 0 || strcmp(cmd, "nproc") == 0 ||
-        strcmp(cmd, "arch") == 0 || strcmp(cmd, "df") == 0) {
+        strcmp(cmd, "uptime") == 0 || strcmp(cmd, "id") == 0 ||
+        strcmp(cmd, "nproc") == 0 || strcmp(cmd, "arch") == 0 ||
+        strcmp(cmd, "df") == 0) {
+        return CMD_CLASS_ALLOW_TIER1;
+    }
+
+    if (strcmp(cmd, "date") == 0) {
+        /* Block file-read (-f/--file) and clock-set (-s/--set) flags on Tier-1 `date`. */
+        for (size_t i = 1u; i < argc; i++) {
+            const char *a = argv[i];
+            if (!a) continue;
+            if (strcmp(a, "-f") == 0 || strncmp(a, "-f", 2) == 0 ||
+                strcmp(a, "-s") == 0 || strncmp(a, "-s", 2) == 0 ||
+                strcmp(a, "--file") == 0 || strncmp(a, "--file=", 7) == 0 ||
+                strcmp(a, "--set") == 0 || strncmp(a, "--set=", 6) == 0 ||
+                (a[0] == '-' && a[1] != '-' &&
+                 (strchr(a + 1, 'f') != NULL || strchr(a + 1, 's') != NULL))) {
+                rosie_strlcpy(reason_out, "date file/set option requires Tier-2 confirmation", reason_cap);
+                return CMD_CLASS_NEEDS_TIER2;
+            }
+        }
         return CMD_CLASS_ALLOW_TIER1;
     }
 
     if (strcmp(cmd, "ls") == 0) {
+        bool end_of_flags = false;
         for (size_t i = 1u; i < argc; i++) {
-            if (argv[i] && strstr(argv[i], "..") != NULL) {
+            const char *a = argv[i];
+            if (!a || !*a) continue;
+            if (strstr(a, "..") != NULL) {
                 rosie_strlcpy(reason_out, "path traversal in ls requires Tier-2", reason_cap);
+                return CMD_CLASS_NEEDS_TIER2;
+            }
+            if (!end_of_flags && strcmp(a, "--") == 0) {
+                end_of_flags = true;
+                continue;
+            }
+            if (!end_of_flags && a[0] == '-') {
+                continue;
+            }
+            /* Validate every non-flag path argument against the C17 path jail. */
+            if (!authz) {
+                rosie_strlcpy(reason_out, "ls path requires authz context", reason_cap);
+                return CMD_CLASS_DENY_TIER3;
+            }
+            char joined_p[ROSIE_OS_CANON_CAP];
+            const char *target_p = a;
+            if (!rosie_fs_is_abs(a) && work_dir && *work_dir) {
+                int pn = snprintf(joined_p, sizeof(joined_p), "%s/%s", work_dir, a);
+                if (pn < 0 || (size_t)pn >= sizeof(joined_p)) {
+                    rosie_strlcpy(reason_out, "ls path too long", reason_cap);
+                    return CMD_CLASS_DENY_TIER3;
+                }
+                target_p = joined_p;
+            }
+            char p_rsn[128] = {0};
+            RosieAuthzDecision pdec = rosie_authz_check_path(authz, target_p, ROSIE_OP_READ,
+                                                             NULL, 0u, p_rsn, sizeof(p_rsn));
+            if (pdec == ROSIE_AUTHZ_DENY) {
+                rosie_strlcpy(reason_out, p_rsn[0] ? p_rsn : "ls target denied by path jail", reason_cap);
+                return CMD_CLASS_DENY_TIER3;
+            }
+            if (pdec == ROSIE_AUTHZ_NEEDS_TIER2) {
+                rosie_strlcpy(reason_out, p_rsn[0] ? p_rsn : "ls target requires Tier-2", reason_cap);
                 return CMD_CLASS_NEEDS_TIER2;
             }
         }
@@ -2218,7 +2474,7 @@ static CmdSafetyClass classify_command(const char *const *argv,
     }
 
     if (strcmp(cmd, "git") == 0 && argc >= 2u) {
-        /* Reject git flags that can execute arbitrary commands or write files. */
+        /* Reject git flags that can execute arbitrary commands, escape repo, or mutate/read files. */
         for (size_t i = 1u; i < argc; i++) {
             const char *a = argv[i];
             if (!a) continue;
@@ -2228,7 +2484,17 @@ static CmdSafetyClass classify_command(const char *const *argv,
                 strncmp(a, "--upload-pack", 13) == 0 ||
                 strncmp(a, "--ext-diff", 10) == 0 ||
                 strncmp(a, "--output", 8) == 0 ||
-                strcmp(a, "-o") == 0) {
+                strcmp(a, "-o") == 0 ||
+                strcmp(a, "--no-index") == 0 ||
+                strcmp(a, "-O") == 0 || strncmp(a, "-O", 2) == 0 ||
+                strcmp(a, "--edit-description") == 0 || strncmp(a, "--edit-description=", 19) == 0 ||
+                strcmp(a, "-C") == 0 || strncmp(a, "-C", 2) == 0 ||
+                strcmp(a, "--move") == 0 || strncmp(a, "--move=", 7) == 0 ||
+                strcmp(a, "--force") == 0 ||
+                strcmp(a, "--set-upstream-to") == 0 || strncmp(a, "--set-upstream-to=", 18) == 0 ||
+                strcmp(a, "-D") == 0 || strcmp(a, "-d") == 0 ||
+                strncmp(a, "--git-dir", 9) == 0 ||
+                strncmp(a, "--work-tree", 11) == 0) {
                 rosie_strlcpy(reason_out, "git option requires Tier-2 confirmation", reason_cap);
                 return CMD_CLASS_NEEDS_TIER2;
             }
@@ -2333,7 +2599,7 @@ bool rosie_os_open_terminal(RosieOsActions *oa,
 
     /* Enforce command safety even when launching inside a terminal window. */
     if (cmd_argc > 0u) {
-        CmdSafetyClass cls = classify_command(cmd_argv, cmd_argc, reason, sizeof(reason));
+        CmdSafetyClass cls = classify_command(authz, dir, cmd_argv, cmd_argc, reason, sizeof(reason));
         if (cls == CMD_CLASS_DENY_TIER3) {
             r->authz = ROSIE_AUTHZ_DENY;
             set_err(r, reason);
@@ -2461,11 +2727,17 @@ bool rosie_os_run_argv(RosieOsActions *oa,
 
     size_t argc = 0u;
     while (argc < 64u && argv[argc] != NULL) argc++;
+    if (argc >= 64u) {
+        r->authz = ROSIE_AUTHZ_DENY;
+        set_err(r, "too many command arguments (max 63)");
+        audit_action(oa, authz, "run_argv", argv[0], ROSIE_AUTHZ_DENY, r->error);
+        return false;
+    }
 
     char reason[256] = {0};
 
     /* 1. Hard Tier-3 catastrophic blocklist runs BEFORE everything (never bypassable). */
-    CmdSafetyClass cls = classify_command(argv, argc, reason, sizeof(reason));
+    CmdSafetyClass cls = classify_command(authz, dir, argv, argc, reason, sizeof(reason));
     if (cls == CMD_CLASS_DENY_TIER3) {
         r->authz = ROSIE_AUTHZ_DENY;
         set_err(r, reason);
@@ -2821,6 +3093,9 @@ static bool launch_editor_open_line(const RosieOsActions *oa,
         }
     }
 
+    if (rosie_authz_is_executable_path(canon_file)) {
+        return false;
+    }
     if (oa->host->open_uri && oa->host->open_uri(oa->host_ctx, canon_file)) {
         rosie_strlcpy(resolved_out, canon_file, resolved_cap);
         return true;

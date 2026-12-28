@@ -2827,43 +2827,6 @@ static void clear_text_cache(SettingsApp *s) {
     s->text_cache_count = 0;
 }
 
-/* Fast O(w*h) 2-pass separable box blur on 1-byte CAIRO_FORMAT_A8 alpha masks (run ONCE on cache!). */
-static void blur_a8_inplace(cairo_surface_t *surf, int radius) {
-    if (!surf || radius <= 0) return;
-    cairo_surface_flush(surf);
-    int w = cairo_image_surface_get_width(surf);
-    int h = cairo_image_surface_get_height(surf);
-    int stride = cairo_image_surface_get_stride(surf);
-    uint8_t *data = cairo_image_surface_get_data(surf);
-    if (!data || w <= 2 || h <= 2) return;
-
-    g_autofree uint8_t *tmp = g_malloc0((size_t)stride * (size_t)h);
-    int diam = radius * 2 + 1;
-
-    for (int pass = 0; pass < 2; pass++) {
-        for (int y = 0; y < h; y++) {
-            const uint8_t *src = data + (size_t)y * (size_t)stride;
-            uint8_t       *dst = tmp  + (size_t)y * (size_t)stride;
-            int sum = 0;
-            for (int k = -radius; k <= radius; k++) sum += src[CLAMP(k, 0, w - 1)];
-            for (int x = 0; x < w; x++) {
-                dst[x] = (uint8_t)(sum / diam);
-                sum += (int)src[CLAMP(x + radius + 1, 0, w - 1)] - (int)src[CLAMP(x - radius, 0, w - 1)];
-            }
-        }
-        for (int x = 0; x < w; x++) {
-            int sum = 0;
-            for (int k = -radius; k <= radius; k++) sum += tmp[(size_t)CLAMP(k, 0, h - 1) * (size_t)stride + (size_t)x];
-            for (int y = 0; y < h; y++) {
-                data[(size_t)y * (size_t)stride + (size_t)x] = (uint8_t)(sum / diam);
-                sum += (int)tmp[(size_t)CLAMP(y + radius + 1, 0, h - 1) * (size_t)stride + (size_t)x]
-                     - (int)tmp[(size_t)CLAMP(y - radius,     0, h - 1) * (size_t)stride + (size_t)x];
-            }
-        }
-    }
-    cairo_surface_mark_dirty(surf);
-}
-
 static const CachedMask *get_cached_mask(
     SettingsApp *s, const char *text, int size_pt, int weight, double dev_scale
 ) {
@@ -2920,50 +2883,12 @@ static const CachedMask *get_cached_mask(
     cairo_set_source_rgba(bcr, 1.0, 1.0, 1.0, 1.0);
     pango_cairo_show_layout(bcr, ly);
     cairo_destroy(bcr);
-    blur_a8_inplace(cm->blur_mask, MAX(1, (int)lrint(1.6 * dev_scale)));
+    ui_pill_blur_a8_inplace(cm->blur_mask, MAX(1, (int)lrint(1.6 * dev_scale)));
 
     g_object_unref(ly);
     cairo_destroy(mcr);
     cairo_surface_destroy(meas);
     return cm;
-}
-
-static void blit_mask_pass(
-    cairo_t *cr, cairo_surface_t *surf, double x, double cy,
-    double ox, double oy, double scale, double r, double g, double b, double a,
-    bool shadow, bool use_bilinear
-) {
-    if (!surf || a <= 0.008) return;
-    const double pad = TEXT_CACHE_PAD + 4.0;
-    cairo_pattern_t *pat = cairo_pattern_create_for_surface(surf);
-    cairo_pattern_set_filter(pat, use_bilinear ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_NEAREST);
-
-    if (shadow) {
-        cairo_save(cr);
-        if (use_bilinear) {
-            cairo_translate(cr, x, cy + 1.8);
-            cairo_scale(cr, scale, scale);
-            cairo_translate(cr, ox - pad, oy - pad);
-        } else {
-            cairo_translate(cr, round(x + ox) - pad, round(cy + oy + 1.8) - pad);
-        }
-        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.72 * a);
-        cairo_mask(cr, pat);
-        cairo_restore(cr);
-    }
-
-    cairo_save(cr);
-    if (use_bilinear) {
-        cairo_translate(cr, x, cy);
-        cairo_scale(cr, scale, scale);
-        cairo_translate(cr, ox - pad, oy - pad);
-    } else {
-        cairo_translate(cr, round(x + ox) - pad, round(cy + oy) - pad);
-    }
-    cairo_set_source_rgba(cr, r, g, b, a);
-    cairo_mask(cr, pat);
-    cairo_restore(cr);
-    cairo_pattern_destroy(pat);
 }
 
 /* Subpixel-smooth cached-bitmap text blit with optional horizontal depth-of-field blur (`blur_mix` 0..1)! */
@@ -2989,10 +2914,10 @@ static void draw_text_dof(
     double oy = -cm->h * 0.5;
 
     if (bm < 0.99) {
-        blit_mask_pass(cr, cm->mask, x, cy, ox, oy, scale, r, g, b, a * (1.0 - bm), shadow, use_bilinear);
+        ui_pill_blit_mask_pass(cr, cm->mask, x, cy, ox, oy, scale, r, g, b, a * (1.0 - bm), shadow, use_bilinear);
     }
     if (bm > 0.01 && cm->blur_mask) {
-        blit_mask_pass(cr, cm->blur_mask, x, cy, ox, oy, scale, r, g, b, a * bm, shadow && bm < 0.7, true);
+        ui_pill_blit_mask_pass(cr, cm->blur_mask, x, cy, ox, oy, scale, r, g, b, a * bm, shadow && bm < 0.7, true);
     }
 }
 

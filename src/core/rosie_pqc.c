@@ -20,6 +20,9 @@
 #else
 #  include <errno.h>
 #  include <fcntl.h>
+#  ifdef __linux__
+#    include <sys/random.h>
+#  endif
 #  include <unistd.h>
 #endif
 
@@ -161,6 +164,34 @@ bool rosie_csprng(uint8_t *out, size_t len) {
     }
     return true;
 #else
+#  ifdef __linux__
+    {
+        size_t done = 0;
+        bool fallback = false;
+        while (done < len) {
+            ssize_t n = getrandom(out + done, len - done, 0u);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == ENOSYS) {
+                    fallback = true;
+                    break;
+                }
+                rosie_secure_zero(out, len);
+                return false;
+            }
+            if (n == 0) {
+                fallback = true;
+                break;
+            }
+            done += (size_t)n;
+        }
+        if (!fallback) {
+            return true;
+        }
+    }
+#  endif
     int flags = O_RDONLY;
 #  ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
@@ -722,6 +753,8 @@ static void fe_pack(uint8_t out[32], const Fe25519 n) {
         out[2u * i]      = (uint8_t)((uint64_t)t[i] & 0xFFu);
         out[2u * i + 1u] = (uint8_t)(((uint64_t)t[i] >> 8) & 0xFFu);
     }
+    rosie_secure_zero(t, sizeof(t));
+    rosie_secure_zero(m, sizeof(m));
 }
 
 /* Compute a^(p-2) = a^(2^255 - 21) mod p via Fermat's Little Theorem. */
@@ -796,10 +829,20 @@ void rosie_x25519_scalarmult(uint8_t out[32], const uint8_t scalar[32], const ui
     fe_pack(out, x2);
 
     rosie_secure_zero(e, sizeof(e));
+    rosie_secure_zero(x1, sizeof(x1));
     rosie_secure_zero(x2, sizeof(x2));
     rosie_secure_zero(z2, sizeof(z2));
     rosie_secure_zero(x3, sizeof(x3));
     rosie_secure_zero(z3, sizeof(z3));
+    rosie_secure_zero(a, sizeof(a));
+    rosie_secure_zero(aa, sizeof(aa));
+    rosie_secure_zero(b, sizeof(b));
+    rosie_secure_zero(bb, sizeof(bb));
+    rosie_secure_zero(ee, sizeof(ee));
+    rosie_secure_zero(c, sizeof(c));
+    rosie_secure_zero(d, sizeof(d));
+    rosie_secure_zero(da, sizeof(da));
+    rosie_secure_zero(cb, sizeof(cb));
     rosie_secure_zero(tmp, sizeof(tmp));
 }
 
@@ -1387,7 +1430,8 @@ bool rosie_mlkem768_decaps(uint8_t ss_out[ROSIE_MLKEM768_SS_BYTES],
     for (size_t i = 0; i < ROSIE_MLKEM768_CT_BYTES; i++) {
         diff |= (uint8_t)(ct[i] ^ c_prime[i]);
     }
-    uint32_t d32 = (uint32_t)diff;
+    volatile uint32_t vdiff = (uint32_t)diff;
+    uint32_t d32 = vdiff;
     uint32_t nz = (d32 | (0u - d32)) >> 31; /* 1 if mismatch, 0 if match */
     uint8_t mask = (uint8_t)(0u - nz);      /* 0xFF if mismatch, 0x00 if match */
     for (size_t i = 0; i < ROSIE_MLKEM768_SS_BYTES; i++) {
