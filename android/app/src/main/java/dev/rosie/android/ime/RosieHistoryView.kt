@@ -43,7 +43,7 @@ class RosieHistoryView(
     private var ellipsizedCache: Array<String> = emptyArray()
     private var cachedMaxW: Float = 0f
     private var loading = false
-    private var paletteName = "gemini"
+    private var paletteName = "rose"
     private var glowIntensity = 1.15f
 
     private var scrollPos = 0f

@@ -7,19 +7,22 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
+import kotlin.math.min
 
 /**
- * Persistent warm TLS 1.3 binary WebSocket client speaking VWP1 to any Rosie desktop server.
- * Zero JSON on the wire, constant-time SHA-256 cert pinning, automatic reconnect, live RTT tracking.
+ * Persistent warm TLS 1.3 binary WebSocket client speaking VWP1.2 to any Rosie desktop server.
+ * Zero JSON on the wire, constant-time SHA-256 cert pinning, exponential-backoff auto-reconnect,
+ * live RTT tracking, and full Chat / Agent / TTS / Vault / Approval / Orb / Speaker frame support.
  */
 class RosieClient(
     private val deviceName: String = "rosie-android",
-    private val listener: Listener? = null,
+    listener: Listener? = null,
 ) {
     interface Listener {
         fun onStateChanged(connected: Boolean, hello: VwpProtocol.HelloMsg?, rttMs: Double, error: String?) {}
@@ -30,6 +33,15 @@ class RosieClient(
         fun onLangSync(lang: String) {}
         fun onHistory(items: List<VwpProtocol.HistItem>) {}
         fun onError(code: Int, message: String) {}
+        fun onLlmResp(msg: VwpProtocol.LlmRespMsg) {}
+        fun onTtsAudio(msg: VwpProtocol.TtsAudioMsg) {}
+        fun onAgentSnap(msg: VwpProtocol.AgentSnapMsg) {}
+        fun onChatResp(msg: VwpProtocol.ChatRespMsg) {}
+        fun onChatSnap(msg: VwpProtocol.ChatSnapMsg) {}
+        fun onSpeakerCtx(msg: VwpProtocol.SpeakerCtxMsg) {}
+        fun onOrbState(msg: VwpProtocol.OrbStateMsg) {}
+        fun onApprovalReq(msg: VwpProtocol.ApprovalReqMsg) {}
+        fun onVaultResp(msg: VwpProtocol.VaultRespMsg) {}
     }
 
     data class ProbeResult(
@@ -38,11 +50,14 @@ class RosieClient(
         val tlsVersion: String = "",
         val serverModel: String = "",
         val serverLang: String = "",
+        val serverCaps: Int = 0,
         val error: String = "",
     )
 
     private val lock = Any()
+    private val listeners = CopyOnWriteArrayList<Listener>()
     private val seqGen = AtomicInteger(0)
+    private val reqIdGen = AtomicInteger(100)
     private val closed = AtomicBoolean(false)
 
     @Volatile private var cfg: RosieConfigData? = null
@@ -64,15 +79,30 @@ class RosieClient(
     private var accum = ShortArray(RosieAudioEncoder.FRAME_SAMPLES)
     private var accumLen = 0
     private var reconnectThread: Thread? = null
+    private var pingThread: Thread? = null
+    private var reconnectAttempt: Int = 0
+
+    init {
+        if (listener != null) listeners.add(listener)
+    }
+
+    fun addListener(l: Listener) {
+        listeners.addIfAbsent(l)
+    }
+
+    fun removeListener(l: Listener) {
+        listeners.remove(l)
+    }
 
     fun connect(config: RosieConfigData) {
         synchronized(lock) {
             closed.set(false)
             cfg = config
+            reconnectAttempt = 0
             disconnectInternal(clearCfg = false)
             if (!config.isConfigured) {
                 lastError = "Server not paired"
-                listener?.onStateChanged(false, null, 0.0, lastError)
+                notifyState(false, null, 0.0, lastError)
                 return
             }
             openSocketLocked(config)
@@ -88,8 +118,12 @@ class RosieClient(
             ws = client.newWebSocket(req, WsCallbacks(config))
         } catch (t: Throwable) {
             lastError = t.message ?: "TLS init failed"
-            listener?.onStateChanged(false, null, 0.0, lastError)
+            notifyState(false, null, 0.0, lastError)
         }
+    }
+
+    private fun notifyState(connected: Boolean, hello: VwpProtocol.HelloMsg?, rtt: Double, err: String?) {
+        for (l in listeners) l.onStateChanged(connected, hello, rtt, err)
     }
 
     private inner class WsCallbacks(private val targetCfg: RosieConfigData) : WebSocketListener() {
@@ -101,7 +135,7 @@ class RosieClient(
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-            handleBinary(bytes.toByteArray())
+            dispatchBinaryFrame(bytes.toByteArray())
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -128,18 +162,22 @@ class RosieClient(
             encoder = null
             accumLen = 0
             lastError = reason
+            pingThread?.interrupt()
+            pingThread = null
             shouldSchedule = !closed.get() && (cfg?.isConfigured == true)
         }
-        listener?.onStateChanged(false, null, 0.0, reason)
+        notifyState(false, null, 0.0, reason)
         if (shouldSchedule) scheduleReconnect()
     }
 
     private fun scheduleReconnect() {
         synchronized(lock) {
             if (reconnectThread?.isAlive == true || closed.get()) return
+            val attempt = reconnectAttempt++
+            val backoffMs = min(15_000L, (1200L * (1L shl min(attempt, 4))))
             reconnectThread = Thread {
                 try {
-                    Thread.sleep(1500)
+                    Thread.sleep(backoffMs)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
@@ -153,25 +191,48 @@ class RosieClient(
         }
     }
 
-    private fun handleBinary(frame: ByteArray) {
+    private fun startKeepaliveLocked() {
+        pingThread?.interrupt()
+        pingThread = Thread {
+            while (!closed.get() && authenticated) {
+                try {
+                    Thread.sleep(20_000L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (authenticated) sendPing(ws)
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
+     * Decodes and dispatches a single raw VWP1.2 binary frame to registered listeners.
+     * Exposed as `internal` so unit tests can verify every frame dispatch cleanly.
+     */
+    internal fun dispatchBinaryFrame(frame: ByteArray) {
         val hdr = VwpProtocol.decodeHeader(frame) ?: return
         when (hdr.type) {
             VwpProtocol.MSG_HELLO -> {
                 val hm = VwpProtocol.decodeHello(frame) ?: return
                 if (hm.status != VwpProtocol.AUTH_OK) {
-                    lastError = if (hm.status == VwpProtocol.AUTH_BAD_TOKEN) {
-                        "Authentication failed (bad token)"
-                    } else {
-                        "Server rejected connection (${hm.status})"
+                    lastError = when (hm.status) {
+                        VwpProtocol.AUTH_BAD_TOKEN -> "Authentication failed (bad token)"
+                        VwpProtocol.AUTH_GAME_PAUSED -> "Desktop in Game Mode"
+                        VwpProtocol.AUTH_BUSY -> "Server busy"
+                        else -> "Server rejected connection (${hm.status})"
                     }
                     ws?.close(1008, lastError)
-                    listener?.onStateChanged(false, hm, 0.0, lastError)
+                    notifyState(false, hm, 0.0, lastError)
                     return
                 }
-                authenticated = true
-                lastHello = hm
-                lastError = ""
-                listener?.onStateChanged(true, hm, rttMs, null)
+                synchronized(lock) {
+                    authenticated = true
+                    reconnectAttempt = 0
+                    lastHello = hm
+                    lastError = ""
+                    if (ws != null) startKeepaliveLocked()
+                }
+                notifyState(true, hm, rttMs, null)
             }
 
             VwpProtocol.MSG_PONG -> {
@@ -179,44 +240,83 @@ class RosieClient(
                 val dtUs = (System.nanoTime() / 1000L) - pm.clientUs
                 if (dtUs in 0L..60_000_000L) {
                     rttMs = dtUs / 1000.0
+                    if (authenticated) notifyState(true, lastHello, rttMs, null)
                 }
             }
 
             VwpProtocol.MSG_PREVIEW -> {
-                VwpProtocol.decodePreview(frame)?.let { listener?.onPreview(it) }
+                VwpProtocol.decodePreview(frame)?.let { msg -> for (l in listeners) l.onPreview(msg) }
             }
 
             VwpProtocol.MSG_STAGE -> {
-                VwpProtocol.decodeStage(frame)?.let { listener?.onStage(it) }
+                VwpProtocol.decodeStage(frame)?.let { msg -> for (l in listeners) l.onStage(msg) }
             }
 
             VwpProtocol.MSG_DELTA -> {
                 val txt = VwpProtocol.decodeDelta(frame)
-                if (txt.isNotEmpty()) listener?.onDelta(txt)
+                if (txt.isNotEmpty()) for (l in listeners) l.onDelta(txt)
             }
 
             VwpProtocol.MSG_FINAL -> {
-                VwpProtocol.decodeFinal(hdr.flags, frame)?.let { listener?.onFinal(it) }
+                VwpProtocol.decodeFinal(hdr.flags, frame)?.let { msg -> for (l in listeners) l.onFinal(msg) }
             }
 
             VwpProtocol.MSG_LANG -> {
                 VwpProtocol.decodeLang(frame)?.let {
-                    if (it.lang.isNotEmpty()) listener?.onLangSync(it.lang)
+                    if (it.lang.isNotEmpty()) for (l in listeners) l.onLangSync(it.lang)
                 }
             }
 
             VwpProtocol.MSG_HIST_DATA -> {
-                VwpProtocol.decodeHistData(frame)?.let { listener?.onHistory(it) }
+                VwpProtocol.decodeHistData(frame)?.let { items -> for (l in listeners) l.onHistory(items) }
             }
 
             VwpProtocol.MSG_ERROR -> {
-                VwpProtocol.decodeError(frame)?.let {
-                    lastError = it.message
-                    listener?.onError(it.code, it.message)
+                VwpProtocol.decodeError(frame)?.let { err ->
+                    lastError = err.message
+                    for (l in listeners) l.onError(err.code, err.message)
                 }
+            }
+
+            VwpProtocol.MSG_LLM_RESP -> {
+                VwpProtocol.decodeLlmResp(frame)?.let { msg -> for (l in listeners) l.onLlmResp(msg) }
+            }
+
+            VwpProtocol.MSG_TTS_AUDIO -> {
+                VwpProtocol.decodeTtsAudio(frame)?.let { msg -> for (l in listeners) l.onTtsAudio(msg) }
+            }
+
+            VwpProtocol.MSG_AGENT_SNAP -> {
+                VwpProtocol.decodeAgentSnap(frame)?.let { msg -> for (l in listeners) l.onAgentSnap(msg) }
+            }
+
+            VwpProtocol.MSG_CHAT_RESP -> {
+                VwpProtocol.decodeChatResp(frame)?.let { msg -> for (l in listeners) l.onChatResp(msg) }
+            }
+
+            VwpProtocol.MSG_CHAT_SNAP -> {
+                VwpProtocol.decodeChatSnap(frame)?.let { msg -> for (l in listeners) l.onChatSnap(msg) }
+            }
+
+            VwpProtocol.MSG_SPEAKER_CTX -> {
+                VwpProtocol.decodeSpeakerCtx(frame)?.let { msg -> for (l in listeners) l.onSpeakerCtx(msg) }
+            }
+
+            VwpProtocol.MSG_ORB_STATE -> {
+                VwpProtocol.decodeOrbState(frame)?.let { msg -> for (l in listeners) l.onOrbState(msg) }
+            }
+
+            VwpProtocol.MSG_APPROVAL_REQ -> {
+                VwpProtocol.decodeApprovalReq(frame)?.let { msg -> for (l in listeners) l.onApprovalReq(msg) }
+            }
+
+            VwpProtocol.MSG_VAULT_RESP -> {
+                VwpProtocol.decodeVaultResp(frame)?.let { msg -> for (l in listeners) l.onVaultResp(msg) }
             }
         }
     }
+
+    private fun sendRaw(frame: ByteArray): Boolean = ws?.send(frame.toByteString()) == true
 
     fun startSession(
         config: RosieConfigData,
@@ -225,6 +325,7 @@ class RosieClient(
         cursorContext: String? = null,
         desktopMic: Boolean = false,
         submitArmed: Boolean = false,
+        incognito: Boolean = config.incognito,
     ): Int {
         val socket: WebSocket
         val seq: Int
@@ -260,6 +361,7 @@ class RosieClient(
                 submitArmed = submitArmed,
                 trailingSpace = config.trailingSpace,
                 trailingSend = config.trailingSend,
+                incognito = incognito,
             )
         )
         return if (socket.send(startFrame.toByteString())) seq else 0
@@ -338,19 +440,74 @@ class RosieClient(
         return socket?.send(frame.toByteString()) == true
     }
 
-    fun sendLangToggle(): Boolean {
-        val frame = VwpProtocol.encodeLang(seqGen.incrementAndGet(), VwpProtocol.LANG_TOGGLE)
-        return ws?.send(frame.toByteString()) == true
+    fun sendLangToggle(): Boolean =
+        sendRaw(VwpProtocol.encodeLang(seqGen.incrementAndGet(), VwpProtocol.LANG_TOGGLE))
+
+    fun sendLangSet(lang: String): Boolean =
+        sendRaw(VwpProtocol.encodeLang(seqGen.incrementAndGet(), VwpProtocol.LANG_SET, lang))
+
+    fun requestHistory(sinceTs: Long = 0L, limit: Int = 35): Boolean =
+        sendRaw(VwpProtocol.encodeHistReq(seqGen.incrementAndGet(), sinceTs, limit))
+
+    fun sendChatReq(op: Int, text: String = "", lang: String = "en"): Int {
+        val id = reqIdGen.incrementAndGet()
+        val frame = VwpProtocol.encodeChatReq(
+            seqGen.incrementAndGet(),
+            VwpProtocol.ChatReqMsg(reqId = id, op = op, lang = lang, text = text),
+        )
+        return if (sendRaw(frame)) id else 0
     }
 
-    fun sendLangSet(lang: String): Boolean {
-        val frame = VwpProtocol.encodeLang(seqGen.incrementAndGet(), VwpProtocol.LANG_SET, lang)
-        return ws?.send(frame.toByteString()) == true
+    fun sendTtsReq(text: String, lang: String = "en", voice: String = "F1", speedX100: Int = 108): Int {
+        val id = reqIdGen.incrementAndGet()
+        val frame = VwpProtocol.encodeTtsReq(
+            seqGen.incrementAndGet(),
+            VwpProtocol.TtsReqMsg(reqId = id, speedX100 = speedX100, lang = lang, voice = voice, text = text),
+        )
+        return if (sendRaw(frame)) id else 0
     }
 
-    fun requestHistory(sinceTs: Long = 0L, limit: Int = 25): Boolean {
-        val frame = VwpProtocol.encodeHistReq(seqGen.incrementAndGet(), sinceTs, limit)
-        return ws?.send(frame.toByteString()) == true
+    fun sendAgentCmd(cmd: String, arg: String = ""): Int {
+        val id = reqIdGen.incrementAndGet()
+        val frame = VwpProtocol.encodeAgentCmd(seqGen.incrementAndGet(), id, cmd, arg)
+        return if (sendRaw(frame)) id else 0
+    }
+
+    fun sendApprovalResp(reqId: Int, approved: Boolean, code: String = ""): Boolean {
+        val frame = VwpProtocol.encodeApprovalResp(
+            seqGen.incrementAndGet(),
+            VwpProtocol.ApprovalRespMsg(reqId = reqId, approved = approved, code = code),
+        )
+        return sendRaw(frame)
+    }
+
+    fun sendVaultQuery(query: String): Int {
+        val id = reqIdGen.incrementAndGet()
+        val frame = VwpProtocol.encodeVaultQuery(
+            seqGen.incrementAndGet(),
+            VwpProtocol.VaultQueryMsg(reqId = id, query = query),
+        )
+        return if (sendRaw(frame)) id else 0
+    }
+
+    fun sendLlmReq(
+        sysPrompt: String,
+        userPrompt: String,
+        maxTokens: Int = 512,
+        imageBytes: ByteArray = ByteArray(0),
+    ): Int {
+        val id = reqIdGen.incrementAndGet()
+        val frame = VwpProtocol.encodeLlmReq(
+            seqGen.incrementAndGet(),
+            VwpProtocol.LlmReqMsg(
+                reqId = id,
+                maxTokens = maxTokens,
+                sysPrompt = sysPrompt,
+                userPrompt = userPrompt,
+                imageBytes = imageBytes,
+            ),
+        )
+        return if (sendRaw(frame)) id else 0
     }
 
     fun ping(): Boolean = sendPing(ws)
@@ -362,6 +519,8 @@ class RosieClient(
     }
 
     private fun disconnectInternal(clearCfg: Boolean) {
+        pingThread?.interrupt()
+        pingThread = null
         ws?.close(1000, "client closing")
         ws = null
         authenticated = false
@@ -384,9 +543,7 @@ class RosieClient(
     }
 
     companion object {
-        /**
-         * Fast synchronous one-shot TLS 1.3 + SHA-256 cert-pin + AUTH + PING probe.
-         */
+        /** Fast synchronous one-shot TLS 1.3 + SHA-256 cert-pin + AUTH + PING probe. */
         fun probe(config: RosieConfigData, timeoutMs: Long = 3000L): ProbeResult {
             if (!config.isConfigured) {
                 return ProbeResult(ok = false, error = "Server not configured")
@@ -412,6 +569,7 @@ class RosieClient(
                                 tlsVersion = probeClient?.tlsVersion ?: "TLSv1.3",
                                 serverModel = hello.model,
                                 serverLang = hello.activeLang,
+                                serverCaps = hello.caps,
                             )
                         } else {
                             result = ProbeResult(ok = false, error = error ?: "Connection failed")

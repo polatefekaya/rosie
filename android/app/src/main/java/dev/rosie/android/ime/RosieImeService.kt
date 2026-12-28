@@ -185,11 +185,24 @@ class RosieImeService : InputMethodService() {
             )
             holdToTalk = cfg.holdToTalk
             setLanguage(cfg.lang)
-            setTheme(cfg.palette, cfg.glowIntensity)
+            setTheme(cfg.palette, cfg.glowIntensity, cfg.mascotPersonality)
+            setIncognito(cfg.incognito)
+            if (cfg.desktopMicDefault) setPillMode(RosieHudView.PillMode.DESKTOP_MIC)
             onPillTap = { toggleRecording() }
             onPillPressDown = { if (!recording && !processing) startRecording() }
             onPillReleaseUp = { if (recording) stopRecording(submitArmed = false) }
             onPillModeChanged = { hapticTick() }
+            onIncognitoToggle = {
+                hapticTick()
+                val next = !cfg.incognito
+                cfg = cfg.copy(incognito = next)
+                prefs.setIncognito(next)
+                setIncognito(next)
+            }
+            onOpenVoiceChat = {
+                hapticTick()
+                openCompanionTab(MainActivity.Tab.CHAT.key, startVoice = true)
+            }
             onActionTap = { act ->
                 when (act) {
                     RosieHudView.Action.KEYBOARD -> switchBackToOtherKeyboard()
@@ -250,7 +263,8 @@ class RosieImeService : InputMethodService() {
         activeAppProfile = classifyAppProfile(info)
         hudView?.holdToTalk = cfg.holdToTalk
         hudView?.setLanguage(cfg.lang)
-        hudView?.setTheme(cfg.palette, cfg.glowIntensity)
+        hudView?.setTheme(cfg.palette, cfg.glowIntensity, cfg.mascotPersonality)
+        hudView?.setIncognito(cfg.incognito)
         historyView?.setTheme(cfg.palette, cfg.glowIntensity)
 
         if (hostChanged || (cfg.isConfigured && client?.authenticated != true)) {
@@ -352,6 +366,7 @@ class RosieImeService : InputMethodService() {
             editSelection = selected,
             cursorContext = cursorCtx,
             desktopMic = isDesktopMic,
+            incognito = cfg.incognito,
         )
         if (seq <= 0) {
             hudView?.setConnectionState(false, 0.0, "Not connected")
@@ -360,7 +375,7 @@ class RosieImeService : InputMethodService() {
 
         val recorder = RosieMicRecorder { samples, count, level ->
             cli.feedPcm(samples, count)
-            hudView?.updateLiveLevel(level)
+            hudView?.updateAudioSamples(samples, count, level)
         }
         if (!recorder.start()) {
             cli.cancelSession()
@@ -491,8 +506,14 @@ class RosieImeService : InputMethodService() {
     }
 
     private fun openSettingsApp() {
+        openCompanionTab(MainActivity.Tab.SETTINGS.key, startVoice = false)
+    }
+
+    private fun openCompanionTab(tabKey: String, startVoice: Boolean) {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(MainActivity.EXTRA_OPEN_TAB, tabKey)
+            putExtra(MainActivity.EXTRA_START_VOICE, startVoice)
         }
         startActivity(intent)
     }

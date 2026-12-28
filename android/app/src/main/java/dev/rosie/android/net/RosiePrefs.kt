@@ -4,8 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
- * Persisted server destination + per-session client preferences.
- * Works identically for any destination (LAN IP, Tailscale hostname, WireGuard IP, or domain).
+ * Persisted server destination + Companion App + Keyboard IME client preferences.
+ * Works identically across LAN IP, Tailscale hostname, WireGuard IP, or domain.
  */
 data class RosieConfigData(
     val host: String = "",
@@ -22,11 +22,23 @@ data class RosieConfigData(
     val holdToTalk: Boolean = false,
     val autoListen: Boolean = false,
     val haptics: Boolean = true,
-    val palette: String = "gemini", // "gemini" | "aurora" | "sunset" | "crimson" | "custom"
+    val palette: String = "rose", // "rose" | "gemini" | "aurora" | "sunset" | "crimson" | "custom"
     val glowIntensity: Float = 1.15f,
-    val customColor0: Int = 0xFF3D85FF.toInt(),
-    val customColor1: Int = 0xFF995CFF.toInt(),
-    val customColor2: Int = 0xFF14E0D6.toInt(),
+    val customColor0: Int = 0xFFE3576E.toInt(),
+    val customColor1: Int = 0xFFC23870.toInt(),
+    val customColor2: Int = 0xFFF58094.toInt(),
+    // Companion App & Mascot preferences
+    val mascotPersonality: String = "playful", // "playful" | "calm"
+    val ttsEnabled: Boolean = true,
+    val ttsSpeed: Float = 1.08f,
+    val ttsVoice: String = "F1",
+    val incognito: Boolean = false,
+    val desktopMicDefault: Boolean = false,
+    // Smart Home unified broker settings (synced to server via commands)
+    val iotMqttHost: String = "",
+    val iotMqttPort: Int = 1883,
+    val iotHaUrl: String = "",
+    val iotHaToken: String = "",
 ) {
     val isConfigured: Boolean
         get() = host.isNotBlank() && port in 1..65535 && token.isNotBlank()
@@ -109,11 +121,21 @@ class RosiePrefs(context: Context) {
         holdToTalk = sp.getBoolean("hold_to_talk", false),
         autoListen = sp.getBoolean("auto_listen", false),
         haptics = sp.getBoolean("haptics", true),
-        palette = sp.getString("palette", "gemini") ?: "gemini",
+        palette = sp.getString("palette", "rose") ?: "rose",
         glowIntensity = sp.getFloat("glow_intensity", 1.15f),
-        customColor0 = sp.getInt("custom_c0", 0xFF3D85FF.toInt()),
-        customColor1 = sp.getInt("custom_c1", 0xFF995CFF.toInt()),
-        customColor2 = sp.getInt("custom_c2", 0xFF14E0D6.toInt()),
+        customColor0 = sp.getInt("custom_c0", 0xFFE3576E.toInt()),
+        customColor1 = sp.getInt("custom_c1", 0xFFC23870.toInt()),
+        customColor2 = sp.getInt("custom_c2", 0xFFF58094.toInt()),
+        mascotPersonality = sp.getString("mascot_personality", "playful") ?: "playful",
+        ttsEnabled = sp.getBoolean("tts_enabled", true),
+        ttsSpeed = sp.getFloat("tts_speed", 1.08f),
+        ttsVoice = sp.getString("tts_voice", "F1") ?: "F1",
+        incognito = sp.getBoolean("incognito", false),
+        desktopMicDefault = sp.getBoolean("desktop_mic_default", false),
+        iotMqttHost = sp.getString("iot_mqtt_host", "") ?: "",
+        iotMqttPort = sp.getInt("iot_mqtt_port", 1883),
+        iotHaUrl = sp.getString("iot_ha_url", "") ?: "",
+        iotHaToken = sp.getString("iot_ha_token", "") ?: "",
     )
 
     fun save(cfg: RosieConfigData) {
@@ -137,6 +159,16 @@ class RosiePrefs(context: Context) {
             .putInt("custom_c0", cfg.customColor0)
             .putInt("custom_c1", cfg.customColor1)
             .putInt("custom_c2", cfg.customColor2)
+            .putString("mascot_personality", cfg.mascotPersonality)
+            .putBoolean("tts_enabled", cfg.ttsEnabled)
+            .putFloat("tts_speed", cfg.ttsSpeed.coerceIn(0.75f, 1.50f))
+            .putString("tts_voice", cfg.ttsVoice)
+            .putBoolean("incognito", cfg.incognito)
+            .putBoolean("desktop_mic_default", cfg.desktopMicDefault)
+            .putString("iot_mqtt_host", cfg.iotMqttHost.trim())
+            .putInt("iot_mqtt_port", cfg.iotMqttPort.coerceIn(1, 65535))
+            .putString("iot_ha_url", cfg.iotHaUrl.trim())
+            .putString("iot_ha_token", cfg.iotHaToken.trim())
             .apply()
     }
 
@@ -153,5 +185,9 @@ class RosiePrefs(context: Context) {
 
     fun setLang(lang: String) {
         sp.edit().putString("lang", lang).apply()
+    }
+
+    fun setIncognito(enabled: Boolean) {
+        sp.edit().putBoolean("incognito", enabled).apply()
     }
 }

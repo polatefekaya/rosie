@@ -17,9 +17,19 @@ import android.os.SystemClock
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import dev.rosie.android.mascot.MascotAudioFrame
+import dev.rosie.android.mascot.MascotInput
+import dev.rosie.android.mascot.MascotPersonality
+import dev.rosie.android.mascot.MascotPose
+import dev.rosie.android.mascot.MascotState
+import dev.rosie.android.mascot.RosieMascotEngine
+import dev.rosie.android.mascot.RosieMascotMath
+import dev.rosie.android.mascot.RosieMascotRenderer
+import dev.rosie.android.net.RosieAudioEncoder
 import dev.rosie.android.net.VwpProtocol
 import dev.rosie.android.ui.RosieCairoGlow
 import dev.rosie.android.ui.RosiePalettes
+import dev.rosie.android.ui.RosieUiKit
 import kotlin.math.abs
 import kotlin.math.ln1p
 import kotlin.math.max
@@ -28,13 +38,10 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * Unified 60/120 Hz Floating Rosie Voice HUD — 1:1 Linux Rosie parity (`src/render.c` + `src/caption.c`).
- *
- * Layout:
- *  - Top: Floating kinetic expressive captions with rich feathered dark mist + soft text drop shadow
- *  - Bottom: Low-profile single row -> [Keyboard | EN | History]  [ Borderless Smoked-Obsidian Pill ]  [Settings | Backspace | Send]
- *  - Glow: Wide dual-layer flowing Linux Cairo 3-color wash fanning generously out behind the pill & controls
- *  - Processing: Feathered single flowing ribbon (halo + core) + feathered radial center cushion + smooth Sent state
+ * Upgraded 60/120 Hz Floating Rosie Voice IME HUD with living spring-physics Wild-Rose mascot:
+ *  - Top: Floating kinetic expressive captions + unobtrusive Incognito & 1-tap Voice Chat chips when idle
+ *  - Center Pill: Living 5-petal Wild-Rose Aperture alongside kinetic waveform / flowing ribbon
+ *  - Bottom Row: [Keyboard | Lang | History]  [ Smoked-Obsidian Wild-Rose Pill ]  [Settings | Backspace | Send]
  */
 class RosieHudView(
     context: Context,
@@ -54,6 +61,8 @@ class RosieHudView(
     var onActionTap: ((Action) -> Unit)? = null
     var onBackspaceDown: (() -> Unit)? = null
     var onBackspaceUp: (() -> Unit)? = null
+    var onIncognitoToggle: (() -> Unit)? = null
+    var onOpenVoiceChat: (() -> Unit)? = null
     var holdToTalk: Boolean = false
 
     private val dp = resources.displayMetrics.density
@@ -65,9 +74,10 @@ class RosieHudView(
     private var mode: Mode = Mode.IDLE
     private var pillMode: PillMode = PillMode.DICTATE
     private var editMode: Boolean = false
+    private var incognito: Boolean = false
     private var connected: Boolean = false
     private var activeLang: String = "en"
-    private var paletteName: String = "gemini"
+    private var paletteName: String = "rose"
     private var glowIntensity: Float = 1.15f
     private var stageText: String = "Polishing"
     private var statusHint: String = "Tap to speak"
@@ -79,8 +89,18 @@ class RosieHudView(
 
     @Volatile private var latestMicLevel: Float = 0f
 
+    // --- Living Wild-Rose Mascot Engine (zero per-frame allocs) ---
+    private val mascotEngine = RosieMascotEngine(0x524F5349L)
+    private val mascotRenderer = RosieMascotRenderer()
+    private val mascotInput = MascotInput(MascotState.IDLE, MascotPersonality.PLAYFUL)
+    private val mascotPose = MascotPose()
+    private val mascotAudioLock = Any()
+    private val mascotAudioBuf = MascotAudioFrame()
+    private val mascotAudioScratch = MascotAudioFrame()
+    private var hasMascotAudio = false
+
     // --- Overdamped Waveform & Transition Physics ---
-    private val barCount = 24
+    private val barCount = 20
     private val rawLevels = FloatArray(barCount)
     private val barVals = FloatArray(barCount) { 0.08f }
     private val barVels = FloatArray(barCount)
@@ -98,9 +118,13 @@ class RosieHudView(
     // --- Touch tracking ---
     private var pressedAction: Action? = null
     private var pillPressed = false
+    private var incogPressed = false
+    private var chatChipPressed = false
     private val actionRects = Array(Action.entries.size) { RectF() }
+    private val incogChipRect = RectF()
+    private val chatChipRect = RectF()
 
-    // --- Kinetic Caption Engine (mirrors Linux src/caption.c!) ---
+    // --- Kinetic Caption Engine (mirrors Linux src/caption.c) ---
     private class Spring(
         var value: Float,
         val stiffness: Float,
@@ -153,7 +177,7 @@ class RosieHudView(
     private var captionBoundsCy = 0f
     private var captionLineCount = 0
 
-    // --- Shared Cairo Glow + Reusable Shaders, Paints & Paths (ZERO per-frame allocs!) ---
+    // --- Shared Cairo Glow + Reusable Shaders, Paints & Paths ---
     private val cairoGlow = RosieCairoGlow()
     private val pillRect = RectF()
     private val iconPath = Path()
@@ -170,12 +194,17 @@ class RosieHudView(
     private var cachedPalKey: String = ""
     private var cachedW: Int = 0
     private var cachedH: Int = 0
-    private var cachedPal: IntArray = RosiePalettes.colors("gemini")
-    private var cachedAccent: Int = RosiePalettes.accentColor("gemini")
+    private var cachedPal: IntArray = RosiePalettes.colors("rose")
+    private var cachedAccent: Int = RosiePalettes.accentColor("rose")
     private var lastTimerSec: Long = -1L
     private var cachedTimerText: String = "0:00"
 
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val chipPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val chipStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 0.85f * dp
+    }
     private val pressGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
     private val ribbonHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -238,15 +267,13 @@ class RosieHudView(
         cachedPal = RosiePalettes.colors(activeVisualPalette(), isEditVisual())
         cachedAccent = RosiePalettes.accentColor(activeVisualPalette(), isEditVisual())
 
-        // Single sleek bottom row: [3 Left Controls] [ Borderless Pill ] [3 Right Controls]
-        // Raised cleanly above Android's bottom gesture handle (~18dp clearance)!
         val compact = w < 440f * dp
         val pillH = 44f * dp
         val pillCy = h - 40f * dp
         val cellW = if (compact) max(30f * dp, (w - 178f * dp) / 6.4f) else min(46f * dp, (w - 280f * dp) / 6.5f)
         val sideGap = if (compact) 4f * dp else 12f * dp
         val maxPillW = w - (cellW * 6f + sideGap * 2f + 16f * dp)
-        val pillW = min(max(152f * dp, maxPillW), if (compact) 186f * dp else 248f * dp)
+        val pillW = min(max(158f * dp, maxPillW), if (compact) 196f * dp else 258f * dp)
 
         pillRect.set(
             (w - pillW) * 0.5f,
@@ -256,31 +283,34 @@ class RosieHudView(
         )
 
         val cellH = 42f * dp
-        // Left 3: KEYBOARD (0), LANG (1), HISTORY (2)
         val leftStart = pillRect.left - sideGap - cellW * 3f
         for (i in 0..2) {
             val cx = leftStart + (i + 0.5f) * cellW
             actionRects[i].set(cx - cellW * 0.5f, pillCy - cellH * 0.5f, cx + cellW * 0.5f, pillCy + cellH * 0.5f)
         }
-        // Right 3: SETTINGS (3), BACKSPACE (4), SEND (5)
         val rightStart = pillRect.right + sideGap
         for (i in 0..2) {
             val cx = rightStart + (i + 0.5f) * cellW
             actionRects[3 + i].set(cx - cellW * 0.5f, pillCy - cellH * 0.5f, cx + cellW * 0.5f, pillCy + cellH * 0.5f)
         }
 
-        // Waveform horizontal gradient inside pill
-        val waveLeft = pillRect.left + 56f * dp
-        val waveRight = pillRect.right - 16f * dp
+        // Top subtle quick-action chips (Incognito toggle on left, 1-tap Voice Chat jump on right)
+        val chipH = 26f * dp
+        val chipY = 12f * dp
+        val marginX = max(14f * dp, leftStart + 4f * dp)
+        incogChipRect.set(marginX, chipY, marginX + 86f * dp, chipY + chipH)
+        chatChipRect.set(w - marginX - 88f * dp, chipY, w - marginX, chipY + chipH)
+
+        // Waveform horizontal gradient inside pill (leaving space for Wild-Rose + timer)
+        val waveLeft = pillRect.left + 76f * dp
+        val waveRight = pillRect.right - 14f * dp
         waveBarShader = LinearGradient(
             waveLeft, pillRect.top, waveRight, pillRect.bottom,
             cachedPal, null, Shader.TileMode.CLAMP,
         )
         barPaint.shader = waveBarShader
 
-        // Exact Linux `VOX_MODE_TRANSCRIBING` feathered ribbon shader:
-        // 13-stop cyclic 3-color LinearGradient masked by 7-stop horizontal alpha feather!
-        val rLeft = pillRect.left + 10f * dp
+        val rLeft = pillRect.left + 38f * dp
         val rRight = pillRect.right - 10f * dp
         val rSpan = max(24f, rRight - rLeft)
         val stops = IntArray(13)
@@ -309,7 +339,6 @@ class RosieHudView(
         ribbonHaloPaint.shader = ribbonShader
         ribbonCorePaint.shader = ribbonShader
 
-        // Feathered radial cushion behind "Polishing"/"Transcribing" (exact Linux render.c:403!)
         cushionShader = RadialGradient(
             0f, 0f, 1f,
             intArrayOf(
@@ -325,13 +354,25 @@ class RosieHudView(
         layoutDirty = true
     }
 
-    fun setTheme(palette: String, intensity: Float) {
+    fun setTheme(palette: String, intensity: Float, personality: String = "playful") {
         val norm = palette.lowercase()
         val clamped = intensity.coerceIn(0f, 1.6f)
+        mascotInput.personality = if (personality.equals("calm", ignoreCase = true)) {
+            MascotPersonality.CALM
+        } else {
+            MascotPersonality.PLAYFUL
+        }
         if (paletteName != norm || abs(glowIntensity - clamped) > 0.01f) {
             paletteName = norm
             glowIntensity = clamped
             cachedPalKey = ""
+            invalidate()
+        }
+    }
+
+    fun setIncognito(enabled: Boolean) {
+        if (incognito != enabled) {
+            incognito = enabled
             invalidate()
         }
     }
@@ -354,6 +395,7 @@ class RosieHudView(
         statusHint = idlePromptForMode()
         pillContentAlpha = 0f
         pillSwipeSlideX = slideDir * 24f * dp
+        mascotEngine.jiggleKick(0.65)
         startAnim()
     }
 
@@ -363,7 +405,12 @@ class RosieHudView(
             !isConnected && !err.isNullOrBlank() -> err
             else -> idlePromptForMode()
         }
-        invalidate()
+        if (!isConnected && !err.isNullOrBlank()) {
+            mascotInput.state = MascotState.ALERT
+        } else if (mode == Mode.IDLE) {
+            mascotInput.state = if (isEditVisual()) MascotState.EDITING else MascotState.IDLE
+        }
+        startAnim()
     }
 
     fun setLanguage(lang: String) {
@@ -394,26 +441,34 @@ class RosieHudView(
                 smoothVol = 0f
                 barScrollAccum = 0f
                 rawLevels.fill(0f)
+                mascotInput.state = if (isEdit) MascotState.EDITING else MascotState.LISTENING
+                mascotInput.wakePulse = !isEdit
                 startAnim()
             }
             Mode.PROCESSING -> {
                 latestMicLevel = 0f
+                clearMascotAudio()
+                mascotInput.state = MascotState.POLISHING
                 startAnim()
             }
             Mode.DONE -> {
                 latestMicLevel = 0f
+                clearMascotAudio()
                 kineticWords.clear()
                 streamText = ""
                 captionLineCount = 0
-                doneUntilMs = SystemClock.elapsedRealtime() + 720L
+                doneUntilMs = SystemClock.elapsedRealtime() + 820L
+                mascotInput.state = MascotState.SENT
                 startAnim()
             }
             Mode.IDLE -> {
                 latestMicLevel = 0f
+                clearMascotAudio()
                 kineticWords.clear()
                 streamText = ""
                 captionLineCount = 0
                 statusHint = idlePromptForMode()
+                mascotInput.state = if (isEditVisual()) MascotState.EDITING else MascotState.IDLE
                 startAnim()
             }
         }
@@ -427,14 +482,32 @@ class RosieHudView(
                 pillMode = wantPm
                 editMode = hasSelection
                 cachedPalKey = ""
+                mascotInput.state = if (hasSelection) MascotState.EDITING else MascotState.IDLE
             }
             if (connected) statusHint = idlePromptForMode()
-            invalidate()
+            startAnim()
         }
     }
 
     fun updateLiveLevel(level01: Float) {
         latestMicLevel = level01.coerceIn(0f, 1f)
+    }
+
+    /** Real-time 16 kHz PCM16 chunk feed for 5-band Wild-Rose Goertzel reactivity! */
+    fun updateAudioSamples(samples: ShortArray, count: Int, level01: Float) {
+        latestMicLevel = level01.coerceIn(0f, 1f)
+        RosieMascotMath.analyzePcm16(samples, count, RosieAudioEncoder.SAMPLE_RATE, 1.0, mascotAudioScratch)
+        synchronized(mascotAudioLock) {
+            mascotAudioBuf.copyFrom(mascotAudioScratch)
+            hasMascotAudio = true
+        }
+    }
+
+    private fun clearMascotAudio() {
+        synchronized(mascotAudioLock) {
+            mascotAudioBuf.reset()
+            hasMascotAudio = true
+        }
     }
 
     fun setPreview(msg: VwpProtocol.PreviewMsg) {
@@ -572,7 +645,6 @@ class RosieHudView(
                     kw.yPos.snap(y)
                     kw.posInit = true
                 } else if (abs(y - prevY) > 10f * dp) {
-                    // Word wrapped to a different line: snap X so it never glides diagonally over other words!
                     kw.xPos.snap(x)
                 }
                 x += kw.measuredW + spaceW
@@ -588,6 +660,16 @@ class RosieHudView(
             lastFrameMs = SystemClock.elapsedRealtime()
             postInvalidateOnAnimation()
         }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        startAnim()
+    }
+
+    override fun onDetachedFromWindow() {
+        animating = false
+        super.onDetachedFromWindow()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -610,11 +692,26 @@ class RosieHudView(
             y >= pillRect.top - pad && y <= pillRect.bottom + pad
     }
 
+    private fun showTopChips(): Boolean =
+        mode == Mode.IDLE && captionLineCount == 0 && streamText.isBlank()
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val x = event.x
         val y = event.y
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (showTopChips()) {
+                    if (incogChipRect.contains(x, y)) {
+                        incogPressed = true
+                        invalidate()
+                        return true
+                    }
+                    if (chatChipRect.contains(x, y)) {
+                        chatChipPressed = true
+                        invalidate()
+                        return true
+                    }
+                }
                 val act = hitAction(x, y)
                 if (act != null) {
                     pressedAction = act
@@ -647,6 +744,18 @@ class RosieHudView(
                 }
             }
             MotionEvent.ACTION_UP -> {
+                if (incogPressed) {
+                    incogPressed = false
+                    invalidate()
+                    if (incogChipRect.contains(x, y)) onIncognitoToggle?.invoke()
+                    return true
+                }
+                if (chatChipPressed) {
+                    chatChipPressed = false
+                    invalidate()
+                    if (chatChipRect.contains(x, y)) onOpenVoiceChat?.invoke()
+                    return true
+                }
                 val act = pressedAction
                 if (act != null) {
                     pressedAction = null
@@ -672,6 +781,8 @@ class RosieHudView(
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
+                incogPressed = false
+                chatChipPressed = false
                 if (pressedAction == Action.BACKSPACE) onBackspaceUp?.invoke()
                 pressedAction = null
                 if (pillPressed && holdToTalk) onPillReleaseUp?.invoke()
@@ -696,14 +807,22 @@ class RosieHudView(
         lastFrameMs = now
         animTime += dt
 
-        // Auto-settle DONE ("Sent") smoothly back to IDLE
         if (mode == Mode.DONE && now >= doneUntilMs) {
             mode = Mode.IDLE
             pillContentAlpha = 0f
             statusHint = idlePromptForMode()
+            mascotInput.state = if (isEditVisual()) MascotState.EDITING else MascotState.IDLE
         }
 
-        // 1. Sample lock-free mic level & step overdamped springs
+        // Step Wild-Rose spring physics
+        synchronized(mascotAudioLock) {
+            if (hasMascotAudio) {
+                mascotInput.applyAudio(mascotAudioBuf)
+                hasMascotAudio = false
+            }
+        }
+        mascotEngine.step(mascotInput, dt.toDouble(), mascotPose)
+
         val targetVol = if (mode == Mode.RECORDING) latestMicLevel else 0f
         smoothVol += (targetVol - smoothVol) * min(1f, dt * 16f)
         if (mode == Mode.RECORDING) {
@@ -715,14 +834,12 @@ class RosieHudView(
             }
         }
 
-        var anyMoving = false
         if (pillContentAlpha < 1f) {
             pillContentAlpha = min(1f, pillContentAlpha + dt * 7.5f)
-            if (pillContentAlpha < 0.995f) anyMoving = true
         }
         if (abs(pillSwipeSlideX) > 0.25f) {
             pillSwipeSlideX *= 0.002.pow(dt.toDouble()).toFloat()
-            if (abs(pillSwipeSlideX) <= 0.25f) pillSwipeSlideX = 0f else anyMoving = true
+            if (abs(pillSwipeSlideX) <= 0.25f) pillSwipeSlideX = 0f
         }
 
         for (i in 0 until barCount) {
@@ -730,16 +847,15 @@ class RosieHudView(
             val acc = 220f * (tgt - barVals[i]) - 30f * barVels[i]
             barVels[i] += acc * dt
             barVals[i] = (barVals[i] + barVels[i] * dt).coerceIn(0.06f, 1f)
-            if (abs(barVels[i]) > 0.01f || abs(tgt - barVals[i]) > 0.005f) anyMoving = true
         }
 
         for (kw in kineticWords) {
             if (!kw.visible) continue
-            if (kw.alpha.step(1f, dt)) anyMoving = true
-            if (kw.yOff.step(0f, dt)) anyMoving = true
-            if (kw.pop.step(1f, dt)) anyMoving = true
-            if (kw.xPos.step(kw.targetX, dt)) anyMoving = true
-            if (kw.yPos.step(kw.targetY, dt)) anyMoving = true
+            kw.alpha.step(1f, dt)
+            kw.yOff.step(0f, dt)
+            kw.pop.step(1f, dt)
+            kw.xPos.step(kw.targetX, dt)
+            kw.yPos.step(kw.targetY, dt)
         }
 
         val targetGlow = when (mode) {
@@ -749,9 +865,8 @@ class RosieHudView(
             Mode.IDLE -> if (editMode) 0.78f else 0.64f
         }
         glowAlpha += (targetGlow - glowAlpha) * min(1f, dt * 7f)
-        if (abs(targetGlow - glowAlpha) > 0.008f) anyMoving = true
 
-        // 2. Wide feathered dark contrast scrim anchored at bottom edge
+        // 1. Dark contrast scrim
         val ox = w * 0.5f
         val oy = h
         val dockSpan = max(pillRect.width() + 260f * dp, 380f * dp)
@@ -759,7 +874,6 @@ class RosieHudView(
         val scrimRy = h * 0.98f
         cairoGlow.drawDarkScrim(canvas, ox, oy, scrimRx, scrimRy, 0.90f)
 
-        // Stronger soft feathered readability mist directly behind floating live captions!
         if (captionLineCount > 0 || streamText.isNotBlank()) {
             val mistRx = min(w * 0.50f, max(captionBoundsW * 0.68f + 76f * dp, 210f * dp))
             val mistRy = if (captionLineCount >= 2) 54f * dp else 40f * dp
@@ -767,7 +881,7 @@ class RosieHudView(
             cairoGlow.drawDarkScrim(canvas, ox, mistCy, mistRx, mistRy, 0.88f)
         }
 
-        // 3. Bigger, wider vibrant dual-layer Linux Cairo 3-color wash fanning out to both sides!
+        // 2. Dual-layer flowing Cairo ambient wash
         val k = glowIntensity * glowAlpha
         if (k > 0.01f) {
             val speed = when (mode) {
@@ -786,8 +900,6 @@ class RosieHudView(
                 ox, oy, wideRx, wideRy,
                 phase, min(0.76f, 0.58f * k),
             )
-
-            // Intense vibrant bottom rim wash hugging the pill & all 6 side controls
             val rimRx = min(max(dockSpan * 0.88f, w * 0.48f), w * 0.62f)
             val rimRy = h * 0.58f
             cairoGlow.drawUnifiedWash(
@@ -797,16 +909,40 @@ class RosieHudView(
             )
         }
 
-        // 4. Floating Kinetic Expressive Captions (above the pill)
-        drawKineticCaptions(canvas, w)
+        // 3. Floating Kinetic Captions OR Subtle Top Chips (Incognito + Voice Chat)
+        if (showTopChips()) {
+            drawTopQuickChips(canvas)
+        } else {
+            drawKineticCaptions(canvas, w)
+        }
 
-        // 5. Left 3 + Right 3 Borderless Vector Controls flanking the pill
+        // 4. Side Vector Controls
         drawSideControls(canvas)
 
-        // 6. Borderless Smoked-Obsidian Rosie Pill (ZERO borders, ZERO green dot!)
+        // 5. Borderless Smoked-Obsidian Pill + Living Wild-Rose Mascot
         val radius = pillRect.height() * 0.5f
-        pillPaint.color = if (pillPressed) Color.argb(236, 20, 26, 38) else Color.argb(226, 10, 14, 21)
+        pillPaint.color = if (pillPressed) Color.argb(236, 20, 26, 38) else Color.argb(228, 10, 14, 21)
         canvas.drawRoundRect(pillRect, radius, radius, pillPaint)
+
+        // Draw living spring-physics Wild-Rose on left edge of pill!
+        val roseCx = pillRect.left + 22f * dp
+        val roseCy = pillRect.centerY()
+        val roseRadius = 12.2f * dp
+        val rosePrimary = when {
+            incognito -> RosieUiKit.COLOR_INCOGNITO
+            else -> RosiePalettes.primaryMascotColor(activeVisualPalette(), isEditVisual())
+        }
+        mascotRenderer.draw(
+            canvas = canvas,
+            cx = roseCx,
+            cy = roseCy,
+            radius = roseRadius,
+            pose = mascotPose,
+            accentColorOpt = rosePrimary,
+            useAccent = true,
+            drawHalo = mode == Mode.RECORDING || mode == Mode.PROCESSING,
+            haloAlpha = 0.25f,
+        )
 
         when (mode) {
             Mode.IDLE -> drawIdlePill(canvas, pillRect)
@@ -815,12 +951,41 @@ class RosieHudView(
             Mode.DONE -> drawDonePill(canvas, pillRect)
         }
 
-        val keepRunning = (mode != Mode.IDLE) || anyMoving
-        if (keepRunning) {
+        if (isAttachedToWindow) {
             postInvalidateOnAnimation()
         } else {
             animating = false
         }
+    }
+
+    private fun drawTopQuickChips(canvas: Canvas) {
+        // Left chip: Incognito indicator / toggle
+        val incCol = if (incognito) RosieUiKit.COLOR_INCOGNITO else Color.argb(175, 194, 208, 232)
+        chipPaint.color = when {
+            incogPressed -> Color.argb(210, 28, 34, 50)
+            incognito -> RosieUiKit.tintedFill(RosieUiKit.COLOR_INCOGNITO, 42)
+            else -> Color.argb(150, 12, 16, 26)
+        }
+        chipStrokePaint.color = if (incognito) RosieUiKit.tintedFill(RosieUiKit.COLOR_INCOGNITO, 120) else Color.argb(38, 200, 214, 240)
+        val r = incogChipRect.height() * 0.5f
+        canvas.drawRoundRect(incogChipRect, r, r, chipPaint)
+        canvas.drawRoundRect(incogChipRect, r, r, chipStrokePaint)
+
+        textPaint.typeface = medTypeface
+        textPaint.textSize = spPx(11.5f)
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = incCol
+        val fm = textPaint.fontMetrics
+        val ty = incogChipRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(if (incognito) "Incognito" else "Private", incogChipRect.centerX(), ty, textPaint)
+
+        // Right chip: 1-tap Voice Chat / Companion jump
+        chipPaint.color = if (chatChipPressed) Color.argb(215, 28, 34, 50) else Color.argb(165, 12, 16, 26)
+        chipStrokePaint.color = RosieUiKit.tintedFill(cachedAccent, 95)
+        canvas.drawRoundRect(chatChipRect, r, r, chipPaint)
+        canvas.drawRoundRect(chatChipRect, r, r, chipStrokePaint)
+        textPaint.color = cachedAccent
+        canvas.drawText("Voice Chat", chatChipRect.centerX(), ty, textPaint)
     }
 
     private fun drawKineticCaptions(canvas: Canvas, w: Float) {
@@ -871,9 +1036,10 @@ class RosieHudView(
     private fun drawIdlePill(canvas: Canvas, r: RectF) {
         val alpha = (pillContentAlpha * 238f).toInt().coerceIn(0, 255)
         textPaint.typeface = medTypeface
-        textPaint.textSize = spPx(14f)
+        textPaint.textSize = spPx(13.5f)
         textPaint.color = when {
             !connected -> Color.argb(alpha, 251, 191, 36)
+            incognito -> Color.argb(alpha, Color.red(RosieUiKit.COLOR_INCOGNITO), Color.green(RosieUiKit.COLOR_INCOGNITO), Color.blue(RosieUiKit.COLOR_INCOGNITO))
             pillMode != PillMode.DICTATE -> Color.argb(
                 alpha, Color.red(cachedAccent), Color.green(cachedAccent), Color.blue(cachedAccent),
             )
@@ -882,18 +1048,19 @@ class RosieHudView(
         textPaint.textAlign = Paint.Align.CENTER
         val fm = textPaint.fontMetrics
         val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(statusHint, r.centerX() + pillSwipeSlideX, ty, textPaint)
+        val textCenterX = r.centerX() + 12f * dp + pillSwipeSlideX
+        canvas.drawText(statusHint, textCenterX, ty, textPaint)
     }
 
     private fun drawDonePill(canvas: Canvas, r: RectF) {
         val alpha = (pillContentAlpha * 245f).toInt().coerceIn(0, 255)
         textPaint.typeface = medTypeface
-        textPaint.textSize = spPx(14f)
-        textPaint.color = Color.argb(alpha, Color.red(cachedAccent), Color.green(cachedAccent), Color.blue(cachedAccent))
+        textPaint.textSize = spPx(13.5f)
+        textPaint.color = Color.argb(alpha, Color.red(RosieUiKit.COLOR_SAGE), Color.green(RosieUiKit.COLOR_SAGE), Color.blue(RosieUiKit.COLOR_SAGE))
         textPaint.textAlign = Paint.Align.CENTER
         val fm = textPaint.fontMetrics
         val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(stageText, r.centerX(), ty, textPaint)
+        canvas.drawText(stageText, r.centerX() + 12f * dp, ty, textPaint)
     }
 
     private fun drawRecordingPill(canvas: Canvas, r: RectF, nowMs: Long) {
@@ -907,20 +1074,20 @@ class RosieHudView(
 
         val alpha = (pillContentAlpha * 235f).toInt().coerceIn(0, 255)
         textPaint.typeface = medTypeface
-        textPaint.textSize = spPx(12.5f)
+        textPaint.textSize = spPx(12f)
         textPaint.color = Color.argb(alpha, 232, 240, 250)
         textPaint.textAlign = Paint.Align.LEFT
         val fm = textPaint.fontMetrics
         val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(cachedTimerText, r.left + 16f * dp, ty, textPaint)
+        canvas.drawText(cachedTimerText, r.left + 40f * dp, ty, textPaint)
 
-        val waveLeft = r.left + 56f * dp
-        val waveRight = r.right - 16f * dp
+        val waveLeft = r.left + 76f * dp
+        val waveRight = r.right - 14f * dp
         val step = max(2f, (waveRight - waveLeft) / (barCount - 1).toFloat())
-        barPaint.strokeWidth = max(2.1f * dp, step * 0.48f)
+        barPaint.strokeWidth = max(2.0f * dp, step * 0.48f)
         barPaint.alpha = (pillContentAlpha * 255f).toInt().coerceIn(0, 255)
 
-        val maxHalfH = r.height() * 0.34f
+        val maxHalfH = r.height() * 0.33f
         for (i in 0 until barCount) {
             val halfH = max(2.2f * dp, barVals[i] * maxHalfH * (0.45f + 0.55f * barEnv[i]))
             val x = waveLeft + i * step
@@ -928,55 +1095,51 @@ class RosieHudView(
         }
     }
 
-    /** Exact Linux `VOX_MODE_TRANSCRIBING`: single edge-feathered flowing ribbon + radial cushion! */
     private fun drawProcessingPill(canvas: Canvas, r: RectF) {
-        val left = r.left + 10f * dp
+        val left = r.left + 38f * dp
         val right = r.right - 10f * dp
         val span = max(24f, right - left)
         val midY = r.centerY()
+        val labelCx = (left + right) * 0.5f
 
-        // Scroll spectrum phase smoothly along the feathered ribbon
         val phase = (animTime * 0.52f) % 1f
         ribbonMatrix.setTranslate(phase * span, 0f)
         ribbonSpectrum?.setLocalMatrix(ribbonMatrix)
 
         ribbonPath.reset()
-        val pts = 64
+        val pts = 56
         for (i in 0..pts) {
             val u = i.toFloat() / pts.toFloat()
             val x = left + u * span
             val env = sin(u * Math.PI).toFloat()
             val envSmooth = env * env
-            val y = midY + sin(u * 13.5f - animTime * 5.2f) * 6.5f * dp * (0.25f + 0.75f * envSmooth)
+            val y = midY + sin(u * 13.5f - animTime * 5.2f) * 6.0f * dp * (0.25f + 0.75f * envSmooth)
             if (i == 0) ribbonPath.moveTo(x, y) else ribbonPath.lineTo(x, y)
         }
 
-        // Dual stroke: wide soft feathered halo + crisp 2.5dp luminous core
         ribbonHaloPaint.alpha = (pillContentAlpha * 64f).toInt().coerceIn(0, 255)
         canvas.drawPath(ribbonPath, ribbonHaloPaint)
         ribbonCorePaint.alpha = (pillContentAlpha * 255f).toInt().coerceIn(0, 255)
         canvas.drawPath(ribbonPath, ribbonCorePaint)
 
-        // Tight feathered radial center cushion (ZERO hard pill box!) behind stage label
-        val crx = min(span * 0.30f, 64f * dp)
+        val crx = min(span * 0.34f, 58f * dp)
         val cry = max(r.height() * 0.44f, 14f * dp)
         cushionPaint.alpha = (pillContentAlpha * 255f).toInt().coerceIn(0, 255)
         canvas.save()
-        canvas.translate(r.centerX(), midY)
+        canvas.translate(labelCx, midY)
         canvas.scale(crx, cry)
         canvas.drawRect(-1f, -1f, 1f, 1f, cushionPaint)
         canvas.restore()
 
         textPaint.typeface = medTypeface
-        textPaint.textSize = spPx(13.5f)
+        textPaint.textSize = spPx(13f)
         textPaint.color = Color.argb((pillContentAlpha * 246f).toInt().coerceIn(0, 255), 246, 250, 255)
         textPaint.textAlign = Paint.Align.CENTER
         val fm = textPaint.fontMetrics
         val ty = midY - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(stageText, r.centerX(), ty, textPaint)
+        canvas.drawText(stageText, labelCx, ty, textPaint)
     }
 
-    /** Crisp custom-vector controls flanking the pill (3 left, 3 right, zero borders!). */
     private fun drawSideControls(canvas: Canvas) {
         val baseCol = Color.argb(215, 226, 236, 250)
         val hiCol = Color.argb(255, 255, 255, 255)

@@ -5,12 +5,13 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 
 /**
- * Pure-Kotlin mirror of Rosie Wire Protocol v1 (`src/core/rosie_vwp.h`).
+ * Pure-Kotlin 1:1 mirror of Rosie Wire Protocol v1.2 (`src/core/rosie_vwp.{h,c}`).
  * Zero JSON on the wire — fixed 8-byte little-endian header + packed binary payloads.
  */
 object VwpProtocol {
     const val VERSION: Int = 1
     const val HDR_SIZE: Int = 8
+    const val MAX_FRAME_BYTES: Int = 4 * 1024 * 1024
 
     // Codec IDs
     const val CODEC_PCM16: Int = 1
@@ -21,6 +22,16 @@ object VwpProtocol {
     const val CAP_OPUS: Int = 1 shl 1
     const val CAP_EDIT: Int = 1 shl 2
     const val CAP_HIST: Int = 1 shl 3
+    const val CAP_LLM: Int = 1 shl 4
+    const val CAP_TTS: Int = 1 shl 5
+    const val CAP_AGENT: Int = 1 shl 6
+    const val CAP_CHAT: Int = 1 shl 7
+
+    // Satellite hardware capabilities (SAT_HELLO)
+    const val SAT_CAP_MIC: Int = 1 shl 0
+    const val SAT_CAP_SPEAKER: Int = 1 shl 1
+    const val SAT_CAP_DISPLAY: Int = 1 shl 2
+    const val SAT_CAP_WAKE: Int = 1 shl 3
 
     // Header flags
     const val FLAG_EDIT: Int = 1 shl 0
@@ -29,9 +40,10 @@ object VwpProtocol {
     const val FLAG_TRAILING_SEND: Int = 1 shl 3
     const val FLAG_PAUSED: Int = 1 shl 4
     const val FLAG_DESKTOP_MIC: Int = 1 shl 5
+    const val FLAG_INCOGNITO: Int = 1 shl 6
     const val FLAG_SUBMIT: Int = 1 shl 0 // FINAL
 
-    // Message types
+    // Message types (0x01..0x22)
     const val MSG_AUTH: Int = 0x01
     const val MSG_HELLO: Int = 0x02
     const val MSG_START: Int = 0x03
@@ -48,6 +60,75 @@ object VwpProtocol {
     const val MSG_PING: Int = 0x0E
     const val MSG_PONG: Int = 0x0F
     const val MSG_ERROR: Int = 0x10
+    const val MSG_LLM_REQ: Int = 0x11
+    const val MSG_LLM_RESP: Int = 0x12
+    const val MSG_TTS_REQ: Int = 0x13
+    const val MSG_TTS_AUDIO: Int = 0x14
+    const val MSG_AGENT_CMD: Int = 0x15
+    const val MSG_AGENT_SNAP: Int = 0x16
+    const val MSG_CHAT_REQ: Int = 0x17
+    const val MSG_CHAT_RESP: Int = 0x18
+    const val MSG_CHAT_SNAP: Int = 0x19
+    const val MSG_PQ_INIT: Int = 0x1A
+    const val MSG_PQ_ENC: Int = 0x1B
+    const val MSG_SAT_HELLO: Int = 0x1C
+    const val MSG_SPEAKER_CTX: Int = 0x1D
+    const val MSG_ORB_STATE: Int = 0x1E
+    const val MSG_APPROVAL_REQ: Int = 0x1F
+    const val MSG_APPROVAL_RESP: Int = 0x20
+    const val MSG_VAULT_QUERY: Int = 0x21
+    const val MSG_VAULT_RESP: Int = 0x22
+
+    // Chat ops & flags
+    const val CHAT_OP_START: Int = 1
+    const val CHAT_OP_TURN: Int = 2
+    const val CHAT_OP_END: Int = 3
+    const val CHAT_OP_SYNC: Int = 4
+    const val CHAT_RESP_END_CHAT: Int = 1 shl 0
+    const val CHAT_RESP_LOOK_CURSOR: Int = 1 shl 1
+
+    // Chat phases (mirrors RosieChatPhase)
+    const val CHAT_PHASE_IDLE: Int = 0
+    const val CHAT_PHASE_LISTENING: Int = 1
+    const val CHAT_PHASE_THINKING: Int = 2
+    const val CHAT_PHASE_LOOKING: Int = 3
+    const val CHAT_PHASE_SPEAKING: Int = 4
+    const val CHAT_PHASE_ENDING: Int = 5
+
+    // Agent states & phases (mirrors RosieAgentState / RosieAgentPhase)
+    const val AGENT_IDLE: Int = 0
+    const val AGENT_RUNNING: Int = 1
+    const val AGENT_WATCHING: Int = 2
+    const val AGENT_PAUSED: Int = 3
+    const val AGENT_CONFIRMING: Int = 4
+    const val AGENT_ASKING: Int = 5
+    const val AGENT_DONE: Int = 6
+    const val AGENT_STOPPED: Int = 7
+    const val AGENT_FAILED: Int = 8
+
+    const val APHASE_IDLE: Int = 0
+    const val APHASE_PLANNING: Int = 1
+    const val APHASE_THINKING: Int = 2
+    const val APHASE_LOOKING: Int = 3
+    const val APHASE_ACTING: Int = 4
+    const val APHASE_WATCHING: Int = 5
+    const val APHASE_ASKING: Int = 6
+    const val APHASE_DONE: Int = 7
+    const val APHASE_STOPPED: Int = 8
+    const val APHASE_FAILED: Int = 9
+
+    // RBAC roles (mirrors RosieRole)
+    const val ROLE_SANDBOX: Int = 0
+    const val ROLE_CONTACT: Int = 1
+    const val ROLE_TRUSTED: Int = 2
+    const val ROLE_OWNER: Int = 3
+
+    // Privacy halo (mirrors RosiePrivacyHalo)
+    const val HALO_OWNER: Int = 0
+    const val HALO_TRUSTED: Int = 1
+    const val HALO_INCOGNITO: Int = 2
+    const val HALO_APPROVAL: Int = 3
+    const val HALO_LOCKED: Int = 4
 
     // Auth statuses
     const val AUTH_OK: Int = 0
@@ -83,6 +164,34 @@ object VwpProtocol {
     const val CLEANUP_OFF: Int = 2
     const val CLEANUP_POLISHED: Int = 3
 
+    fun roleName(role: Int): String = when (role) {
+        ROLE_OWNER -> "Owner"
+        ROLE_TRUSTED -> "Trusted"
+        ROLE_CONTACT -> "Contact"
+        else -> "Guest"
+    }
+
+    fun haloName(halo: Int): String = when (halo) {
+        HALO_OWNER -> "Owner"
+        HALO_TRUSTED -> "Trusted"
+        HALO_INCOGNITO -> "Incognito"
+        HALO_APPROVAL -> "Approval"
+        HALO_LOCKED -> "Locked"
+        else -> "Ready"
+    }
+
+    fun agentStateName(state: Int): String = when (state) {
+        AGENT_RUNNING -> "Running"
+        AGENT_WATCHING -> "Watching"
+        AGENT_PAUSED -> "Paused"
+        AGENT_CONFIRMING -> "Confirm"
+        AGENT_ASKING -> "Asking"
+        AGENT_DONE -> "Done"
+        AGENT_STOPPED -> "Stopped"
+        AGENT_FAILED -> "Needs Attention"
+        else -> "Idle"
+    }
+
     data class Header(val version: Int, val type: Int, val flags: Int, val seq: Int)
 
     data class HelloMsg(
@@ -93,7 +202,9 @@ object VwpProtocol {
         val primaryLang: String,
         val secondaryLang: String,
         val activeLang: String,
-    )
+    ) {
+        fun hasCap(cap: Int): Boolean = (caps and cap) != 0
+    }
 
     data class StartParams(
         val codec: Int,
@@ -109,6 +220,7 @@ object VwpProtocol {
         val submitArmed: Boolean = false,
         val trailingSpace: Boolean = true,
         val trailingSend: Boolean = true,
+        val incognito: Boolean = false,
     )
 
     data class PreviewWord(val loudness: Float, val text: String)
@@ -128,7 +240,136 @@ object VwpProtocol {
     data class PongMsg(val clientUs: Long, val serverWallMs: Long)
     data class ErrorMsg(val code: Int, val message: String)
 
+    data class LlmReqMsg(
+        val reqId: Int,
+        val maxTokens: Int,
+        val sysPrompt: String,
+        val userPrompt: String,
+        val imageBytes: ByteArray = ByteArray(0),
+    )
+
+    data class LlmRespMsg(
+        val reqId: Int,
+        val ok: Boolean,
+        val text: String,
+    )
+
+    data class TtsReqMsg(
+        val reqId: Int,
+        val speedX100: Int = 108,
+        val lang: String = "en",
+        val voice: String = "F1",
+        val text: String,
+    )
+
+    data class TtsAudioMsg(
+        val reqId: Int,
+        val ok: Boolean,
+        val codec: Int,
+        val sampleRate: Int,
+        val audioBytes: ByteArray,
+    )
+
+    data class AgentCmdMsg(
+        val reqId: Int,
+        val cmd: String,
+        val arg: String = "",
+    )
+
+    data class AgentSnapMsg(
+        val state: Int = AGENT_IDLE,
+        val phase: Int = APHASE_IDLE,
+        val step: Int = 0,
+        val maxSteps: Int = 0,
+        val channel: String = "",
+        val statusLine: String = "",
+        val promptText: String = "",
+        val lastNotice: String = "",
+    )
+
+    data class ChatReqMsg(
+        val reqId: Int,
+        val op: Int,
+        val lang: String = "en",
+        val text: String = "",
+    )
+
+    data class ChatRespMsg(
+        val reqId: Int,
+        val ok: Boolean,
+        val endChat: Boolean = false,
+        val lookCursor: Boolean = false,
+        val say: String = "",
+        val task: String = "",
+        val steer: String = "",
+    )
+
+    data class ChatSnapMsg(
+        val active: Boolean = false,
+        val phase: Int = CHAT_PHASE_IDLE,
+        val taskRunning: Boolean = false,
+        val seq: Int = 0,
+        val turnCount: Int = 0,
+        val lastUser: String = "",
+        val lastRosie: String = "",
+        val activeTask: String = "",
+    )
+
+    data class SatHelloMsg(
+        val room: String,
+        val hwClass: String,
+        val satCaps: Int,
+        val displayW: Int,
+        val displayH: Int,
+    )
+
+    data class SpeakerCtxMsg(
+        val speakerName: String = "",
+        val role: Int = ROLE_OWNER,
+        val halo: Int = HALO_OWNER,
+        val isCoSpeaker: Boolean = false,
+        val lang: String = "en",
+    )
+
+    data class OrbStateMsg(
+        val phase: Int = 0,
+        val halo: Int = HALO_OWNER,
+        val rmsLoU8: Int = 0,
+        val rmsHiU8: Int = 0,
+        val caption: String = "",
+    )
+
+    data class ApprovalReqMsg(
+        val reqId: Int,
+        val action: String,
+        val target: String,
+        val detail: String,
+        val tier2Code: String,
+    )
+
+    data class ApprovalRespMsg(
+        val reqId: Int,
+        val approved: Boolean,
+        val code: String = "",
+    )
+
+    data class VaultQueryMsg(
+        val reqId: Int,
+        val query: String,
+    )
+
+    data class VaultRespMsg(
+        val reqId: Int,
+        val ok: Boolean,
+        val results: String,
+    )
+
     private fun utf8(s: String?): ByteArray = (s ?: "").toByteArray(StandardCharsets.UTF_8)
+
+    private fun utf8Max(s: String?, maxBytes: Int): ByteArray {
+        val raw = utf8(s)
+        return if (raw.size <= maxBytes) raw else raw.copyOf(maxBytes)
+    }
 
     private fun alloc(type: Int, flags: Int, seq: Int, payloadSize: Int): ByteBuffer {
         val bb = ByteBuffer.allocate(HDR_SIZE + payloadSize).order(ByteOrder.LITTLE_ENDIAN)
@@ -139,26 +380,46 @@ object VwpProtocol {
         return bb
     }
 
+    // ---------- Encoders ----------
+
     fun encodeAuth(seq: Int, token: String, deviceName: String): ByteArray {
-        val tb = utf8(token)
-        val db = utf8(deviceName)
+        val tb = utf8Max(token, 65535)
+        val db = utf8Max(deviceName, 65535)
         val bb = alloc(MSG_AUTH, 0, seq, 2 + tb.size + 2 + db.size)
         bb.putShort(tb.size.toShort()).put(tb)
         bb.putShort(db.size.toShort()).put(db)
         return bb.array()
     }
 
+    fun encodeHello(seq: Int, m: HelloMsg): ByteArray {
+        val mb = utf8Max(m.model, 65535)
+        val pb = utf8Max(m.primaryLang, 255)
+        val sb = utf8Max(m.secondaryLang, 255)
+        val ab = utf8Max(m.activeLang, 255)
+        val bb = alloc(MSG_HELLO, 0, seq, 4 + 2 + mb.size + 1 + pb.size + 1 + sb.size + 1 + ab.size)
+        bb.put(m.status.toByte())
+        bb.put(m.caps.toByte())
+        bb.put(m.cleanupMode.toByte())
+        bb.put(0.toByte())
+        bb.putShort(mb.size.toShort()).put(mb)
+        bb.put(pb.size.toByte()).put(pb)
+        bb.put(sb.size.toByte()).put(sb)
+        bb.put(ab.size.toByte()).put(ab)
+        return bb.array()
+    }
+
     fun encodeStart(seq: Int, p: StartParams): ByteArray {
-        val lb = utf8(p.lang).take(255).toByteArray()
-        val pb = utf8(p.appProfile).take(255).toByteArray()
+        val lb = utf8Max(p.lang, 255)
+        val pb = utf8Max(p.appProfile, 255)
         val eb = utf8(p.editSelection)
-        val cb = utf8(p.cursorContext).take(190).toByteArray()
+        val cb = utf8Max(p.cursorContext, 190)
         var flags = 0
         if (!p.editSelection.isNullOrEmpty()) flags = flags or FLAG_EDIT
         if (p.desktopMic) flags = flags or FLAG_DESKTOP_MIC
         if (p.submitArmed) flags = flags or FLAG_SUBMIT_ARMED
         if (p.trailingSpace) flags = flags or FLAG_TRAILING_SPACE
         if (p.trailingSend) flags = flags or FLAG_TRAILING_SEND
+        if (p.incognito) flags = flags or FLAG_INCOGNITO
 
         val extraCursor = if (cb.isNotEmpty()) (2 + cb.size) else 0
         val bb = alloc(MSG_START, flags, seq, 6 + 1 + lb.size + 1 + pb.size + 4 + eb.size + extraCursor)
@@ -192,7 +453,7 @@ object VwpProtocol {
     fun encodeCancel(seq: Int): ByteArray = alloc(MSG_CANCEL, 0, seq, 0).array()
 
     fun encodeLang(seq: Int, op: Int, lang: String = ""): ByteArray {
-        val lb = utf8(lang).take(255).toByteArray()
+        val lb = utf8Max(lang, 255)
         val bb = alloc(MSG_LANG, 0, seq, 1 + 1 + lb.size)
         bb.put(op.toByte())
         bb.put(lb.size.toByte()).put(lb)
@@ -209,6 +470,202 @@ object VwpProtocol {
     fun encodePing(seq: Int, clientUs: Long): ByteArray {
         val bb = alloc(MSG_PING, 0, seq, 8)
         bb.putLong(clientUs)
+        return bb.array()
+    }
+
+    fun encodeLlmReq(seq: Int, m: LlmReqMsg): ByteArray {
+        val sb = utf8(m.sysPrompt)
+        val ub = utf8(m.userPrompt)
+        val ib = m.imageBytes
+        val bb = alloc(MSG_LLM_REQ, 0, seq, 4 + 2 + 4 + sb.size + 4 + ub.size + 4 + ib.size)
+        bb.putInt(m.reqId)
+        bb.putShort(m.maxTokens.toShort())
+        bb.putInt(sb.size).put(sb)
+        bb.putInt(ub.size).put(ub)
+        bb.putInt(ib.size)
+        if (ib.isNotEmpty()) bb.put(ib)
+        return bb.array()
+    }
+
+    fun encodeLlmResp(seq: Int, reqId: Int, ok: Boolean, text: String): ByteArray {
+        val tb = utf8(text)
+        val bb = alloc(MSG_LLM_RESP, 0, seq, 4 + 1 + 4 + tb.size)
+        bb.putInt(reqId)
+        bb.put((if (ok) 1 else 0).toByte())
+        bb.putInt(tb.size).put(tb)
+        return bb.array()
+    }
+
+    fun encodeTtsReq(seq: Int, m: TtsReqMsg): ByteArray {
+        val lb = utf8Max(m.lang, 255)
+        val vb = utf8Max(m.voice, 255)
+        val tb = utf8(m.text)
+        val speed = if (m.speedX100 > 0) m.speedX100 else 100
+        val bb = alloc(MSG_TTS_REQ, 0, seq, 4 + 2 + 1 + lb.size + 1 + vb.size + 4 + tb.size)
+        bb.putInt(m.reqId)
+        bb.putShort(speed.toShort())
+        bb.put(lb.size.toByte()).put(lb)
+        bb.put(vb.size.toByte()).put(vb)
+        bb.putInt(tb.size).put(tb)
+        return bb.array()
+    }
+
+    fun encodeTtsAudio(seq: Int, m: TtsAudioMsg): ByteArray {
+        val ab = m.audioBytes
+        val codec = if (m.codec != 0) m.codec else CODEC_PCM16
+        val bb = alloc(MSG_TTS_AUDIO, 0, seq, 4 + 1 + 1 + 4 + 4 + ab.size)
+        bb.putInt(m.reqId)
+        bb.put((if (m.ok) 1 else 0).toByte())
+        bb.put(codec.toByte())
+        bb.putInt(m.sampleRate)
+        bb.putInt(ab.size)
+        if (ab.isNotEmpty()) bb.put(ab)
+        return bb.array()
+    }
+
+    fun encodeAgentCmd(seq: Int, reqId: Int, cmd: String, arg: String = ""): ByteArray {
+        val cb = utf8Max(cmd, 255)
+        val ab = utf8(arg)
+        val bb = alloc(MSG_AGENT_CMD, 0, seq, 4 + 1 + cb.size + 4 + ab.size)
+        bb.putInt(reqId)
+        bb.put(cb.size.toByte()).put(cb)
+        bb.putInt(ab.size).put(ab)
+        return bb.array()
+    }
+
+    fun encodeAgentSnap(seq: Int, m: AgentSnapMsg): ByteArray {
+        val ch = utf8Max(m.channel, 255)
+        val st = utf8Max(m.statusLine, 65535)
+        val pr = utf8Max(m.promptText, 65535)
+        val nt = utf8Max(m.lastNotice, 65535)
+        val bb = alloc(MSG_AGENT_SNAP, 0, seq, 6 + 1 + ch.size + 2 + st.size + 2 + pr.size + 2 + nt.size)
+        bb.put(m.state.toByte())
+        bb.put(m.phase.toByte())
+        bb.putShort(m.step.toShort())
+        bb.putShort(m.maxSteps.toShort())
+        bb.put(ch.size.toByte()).put(ch)
+        bb.putShort(st.size.toShort()).put(st)
+        bb.putShort(pr.size.toShort()).put(pr)
+        bb.putShort(nt.size.toShort()).put(nt)
+        return bb.array()
+    }
+
+    fun encodeChatReq(seq: Int, m: ChatReqMsg): ByteArray {
+        val lb = utf8Max(m.lang, 255)
+        val tb = utf8(m.text)
+        val bb = alloc(MSG_CHAT_REQ, 0, seq, 4 + 1 + 1 + lb.size + 4 + tb.size)
+        bb.putInt(m.reqId)
+        bb.put(m.op.toByte())
+        bb.put(lb.size.toByte()).put(lb)
+        bb.putInt(tb.size).put(tb)
+        return bb.array()
+    }
+
+    fun encodeChatResp(seq: Int, m: ChatRespMsg): ByteArray {
+        val sayB = utf8(m.say)
+        val taskB = utf8Max(m.task, 65535)
+        val steerB = utf8Max(m.steer, 65535)
+        var flags = 0
+        if (m.endChat) flags = flags or CHAT_RESP_END_CHAT
+        if (m.lookCursor) flags = flags or CHAT_RESP_LOOK_CURSOR
+        val bb = alloc(MSG_CHAT_RESP, 0, seq, 4 + 1 + 1 + 4 + sayB.size + 2 + taskB.size + 2 + steerB.size)
+        bb.putInt(m.reqId)
+        bb.put((if (m.ok) 1 else 0).toByte())
+        bb.put(flags.toByte())
+        bb.putInt(sayB.size).put(sayB)
+        bb.putShort(taskB.size.toShort()).put(taskB)
+        bb.putShort(steerB.size.toShort()).put(steerB)
+        return bb.array()
+    }
+
+    fun encodeChatSnap(seq: Int, m: ChatSnapMsg): ByteArray {
+        val uB = utf8Max(m.lastUser, 65535)
+        val rB = utf8Max(m.lastRosie, 65535)
+        val tB = utf8Max(m.activeTask, 65535)
+        val bb = alloc(MSG_CHAT_SNAP, 0, seq, 9 + 2 + uB.size + 2 + rB.size + 2 + tB.size)
+        bb.put((if (m.active) 1 else 0).toByte())
+        bb.put(m.phase.toByte())
+        bb.put((if (m.taskRunning) 1 else 0).toByte())
+        bb.putInt(m.seq)
+        bb.putShort(m.turnCount.toShort())
+        bb.putShort(uB.size.toShort()).put(uB)
+        bb.putShort(rB.size.toShort()).put(rB)
+        bb.putShort(tB.size.toShort()).put(tB)
+        return bb.array()
+    }
+
+    fun encodeSatHello(seq: Int, m: SatHelloMsg): ByteArray {
+        val rb = utf8Max(m.room, 255)
+        val hb = utf8Max(m.hwClass, 255)
+        val bb = alloc(MSG_SAT_HELLO, 0, seq, 1 + rb.size + 1 + hb.size + 8)
+        bb.put(rb.size.toByte()).put(rb)
+        bb.put(hb.size.toByte()).put(hb)
+        bb.putInt(m.satCaps)
+        bb.putShort(m.displayW.toShort())
+        bb.putShort(m.displayH.toShort())
+        return bb.array()
+    }
+
+    fun encodeSpeakerCtx(seq: Int, m: SpeakerCtxMsg): ByteArray {
+        val nb = utf8Max(m.speakerName, 255)
+        val lb = utf8Max(m.lang, 255)
+        val bb = alloc(MSG_SPEAKER_CTX, 0, seq, 1 + nb.size + 3 + 1 + lb.size)
+        bb.put(nb.size.toByte()).put(nb)
+        bb.put(m.role.toByte())
+        bb.put(m.halo.toByte())
+        bb.put((if (m.isCoSpeaker) 1 else 0).toByte())
+        bb.put(lb.size.toByte()).put(lb)
+        return bb.array()
+    }
+
+    fun encodeOrbState(seq: Int, m: OrbStateMsg): ByteArray {
+        val cb = utf8Max(m.caption, 255)
+        val bb = alloc(MSG_ORB_STATE, 0, seq, 4 + 1 + cb.size)
+        bb.put(m.phase.toByte())
+        bb.put(m.halo.toByte())
+        bb.put(m.rmsLoU8.toByte())
+        bb.put(m.rmsHiU8.toByte())
+        bb.put(cb.size.toByte()).put(cb)
+        return bb.array()
+    }
+
+    fun encodeApprovalReq(seq: Int, m: ApprovalReqMsg): ByteArray {
+        val ab = utf8Max(m.action, 255)
+        val tb = utf8Max(m.target, 65535)
+        val db = utf8Max(m.detail, 65535)
+        val cb = utf8Max(m.tier2Code, 255)
+        val bb = alloc(MSG_APPROVAL_REQ, 0, seq, 4 + 1 + ab.size + 2 + tb.size + 2 + db.size + 1 + cb.size)
+        bb.putInt(m.reqId)
+        bb.put(ab.size.toByte()).put(ab)
+        bb.putShort(tb.size.toShort()).put(tb)
+        bb.putShort(db.size.toShort()).put(db)
+        bb.put(cb.size.toByte()).put(cb)
+        return bb.array()
+    }
+
+    fun encodeApprovalResp(seq: Int, m: ApprovalRespMsg): ByteArray {
+        val cb = utf8Max(m.code, 255)
+        val bb = alloc(MSG_APPROVAL_RESP, 0, seq, 4 + 1 + 1 + cb.size)
+        bb.putInt(m.reqId)
+        bb.put((if (m.approved) 1 else 0).toByte())
+        bb.put(cb.size.toByte()).put(cb)
+        return bb.array()
+    }
+
+    fun encodeVaultQuery(seq: Int, m: VaultQueryMsg): ByteArray {
+        val qb = utf8Max(m.query, 65535)
+        val bb = alloc(MSG_VAULT_QUERY, 0, seq, 4 + 2 + qb.size)
+        bb.putInt(m.reqId)
+        bb.putShort(qb.size.toShort()).put(qb)
+        return bb.array()
+    }
+
+    fun encodeVaultResp(seq: Int, m: VaultRespMsg): ByteArray {
+        val rb = utf8(m.results)
+        val bb = alloc(MSG_VAULT_RESP, 0, seq, 4 + 1 + 4 + rb.size)
+        bb.putInt(m.reqId)
+        bb.put((if (m.ok) 1 else 0).toByte())
+        bb.putInt(rb.size).put(rb)
         return bb.array()
     }
 
@@ -246,17 +703,28 @@ object VwpProtocol {
     private fun readStrU32(bb: ByteBuffer): String? {
         if (bb.remaining() < 4) return null
         val n = bb.int
-        if (n < 0 || bb.remaining() < n) return null
+        if (n < 0 || n > MAX_FRAME_BYTES || bb.remaining() < n) return null
         val b = ByteArray(n)
         bb.get(b)
         return String(b, StandardCharsets.UTF_8)
     }
 
-    private fun payloadBuf(frame: ByteArray): ByteBuffer =
-        ByteBuffer.wrap(frame, HDR_SIZE, frame.size - HDR_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+    private fun readBytesU32(bb: ByteBuffer): ByteArray? {
+        if (bb.remaining() < 4) return null
+        val n = bb.int
+        if (n < 0 || n > MAX_FRAME_BYTES || bb.remaining() < n) return null
+        val b = ByteArray(n)
+        if (n > 0) bb.get(b)
+        return b
+    }
+
+    private fun payloadBuf(frame: ByteArray): ByteBuffer? {
+        if (frame.size < HDR_SIZE) return null
+        return ByteBuffer.wrap(frame, HDR_SIZE, frame.size - HDR_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+    }
 
     fun decodeHello(frame: ByteArray): HelloMsg? {
-        val bb = payloadBuf(frame)
+        val bb = payloadBuf(frame) ?: return null
         if (bb.remaining() < 4) return null
         val status = bb.get().toInt() and 0xFF
         val caps = bb.get().toInt() and 0xFF
@@ -270,7 +738,7 @@ object VwpProtocol {
     }
 
     fun decodePreview(frame: ByteArray): PreviewMsg? {
-        val bb = payloadBuf(frame)
+        val bb = payloadBuf(frame) ?: return null
         if (bb.remaining() < 4) return null
         val committed = bb.short.toInt() and 0xFFFF
         val count = bb.short.toInt() and 0xFFFF
@@ -286,7 +754,7 @@ object VwpProtocol {
     }
 
     fun decodeStage(frame: ByteArray): StageMsg? {
-        val bb = payloadBuf(frame)
+        val bb = payloadBuf(frame) ?: return null
         if (bb.remaining() < 2) return null
         val stage = bb.get().toInt() and 0xFF
         val level = bb.get().toInt() and 0xFF
@@ -300,7 +768,7 @@ object VwpProtocol {
     }
 
     fun decodeFinal(flags: Int, frame: ByteArray): FinalMsg? {
-        val bb = payloadBuf(frame)
+        val bb = payloadBuf(frame) ?: return null
         if (bb.remaining() < 1) return null
         val action = bb.get().toInt() and 0xFF
         val tag = readStrU8(bb) ?: return null
@@ -308,18 +776,18 @@ object VwpProtocol {
         val finalText = readStrU32(bb) ?: return null
         val pasteText = readStrU32(bb) ?: return null
         return FinalMsg(
-            action,
-            (flags and FLAG_SUBMIT) != 0,
-            tag,
-            lang,
-            finalText,
-            pasteText,
+            action = action,
+            autoSubmit = (flags and FLAG_SUBMIT) != 0,
+            historyTag = tag,
+            nextLang = lang,
+            finalText = finalText,
+            pasteText = pasteText,
             desktopDelivered = (flags and FLAG_DESKTOP_MIC) != 0,
         )
     }
 
     fun decodeLang(frame: ByteArray): LangMsg? {
-        val bb = payloadBuf(frame)
+        val bb = payloadBuf(frame) ?: return null
         if (bb.remaining() < 1) return null
         val op = bb.get().toInt() and 0xFF
         val lang = readStrU8(bb) ?: return null
@@ -327,7 +795,7 @@ object VwpProtocol {
     }
 
     fun decodeHistData(frame: ByteArray): List<HistItem>? {
-        val bb = payloadBuf(frame)
+        val bb = payloadBuf(frame) ?: return null
         if (bb.remaining() < 2) return null
         val count = bb.short.toInt() and 0xFFFF
         if (count > 1000) return null
@@ -343,16 +811,195 @@ object VwpProtocol {
     }
 
     fun decodePong(frame: ByteArray): PongMsg? {
-        val bb = payloadBuf(frame)
+        val bb = payloadBuf(frame) ?: return null
         if (bb.remaining() < 16) return null
         return PongMsg(bb.long, bb.long)
     }
 
     fun decodeError(frame: ByteArray): ErrorMsg? {
-        val bb = payloadBuf(frame)
+        val bb = payloadBuf(frame) ?: return null
         if (bb.remaining() < 2) return null
         val code = bb.short.toInt() and 0xFFFF
         val msg = readStrU16(bb) ?: return null
         return ErrorMsg(code, msg)
+    }
+
+    fun decodeLlmReq(frame: ByteArray): LlmReqMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 6) return null
+        val reqId = bb.int
+        val maxTokens = bb.short.toInt() and 0xFFFF
+        val sys = readStrU32(bb) ?: return null
+        val usr = readStrU32(bb) ?: return null
+        val img = readBytesU32(bb) ?: return null
+        return LlmReqMsg(reqId, maxTokens, sys, usr, img)
+    }
+
+    fun decodeLlmResp(frame: ByteArray): LlmRespMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 5) return null
+        val reqId = bb.int
+        val ok = (bb.get().toInt() and 0xFF) != 0
+        val text = readStrU32(bb) ?: return null
+        return LlmRespMsg(reqId, ok, text)
+    }
+
+    fun decodeTtsReq(frame: ByteArray): TtsReqMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 6) return null
+        val reqId = bb.int
+        val speedX100 = bb.short.toInt() and 0xFFFF
+        val lang = readStrU8(bb) ?: return null
+        val voice = readStrU8(bb) ?: return null
+        val text = readStrU32(bb) ?: return null
+        return TtsReqMsg(reqId, speedX100, lang, voice, text)
+    }
+
+    fun decodeTtsAudio(frame: ByteArray): TtsAudioMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 10) return null
+        val reqId = bb.int
+        val ok = (bb.get().toInt() and 0xFF) != 0
+        val codec = bb.get().toInt() and 0xFF
+        val sampleRate = bb.int
+        val audio = readBytesU32(bb) ?: return null
+        return TtsAudioMsg(reqId, ok, codec, sampleRate, audio)
+    }
+
+    fun decodeAgentCmd(frame: ByteArray): AgentCmdMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 4) return null
+        val reqId = bb.int
+        val cmd = readStrU8(bb) ?: return null
+        val arg = readStrU32(bb) ?: return null
+        return AgentCmdMsg(reqId, cmd, arg)
+    }
+
+    fun decodeAgentSnap(frame: ByteArray): AgentSnapMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 6) return null
+        val state = bb.get().toInt() and 0xFF
+        val phase = bb.get().toInt() and 0xFF
+        val step = bb.short.toInt() and 0xFFFF
+        val maxSteps = bb.short.toInt() and 0xFFFF
+        val channel = readStrU8(bb) ?: return null
+        val statusLine = readStrU16(bb) ?: return null
+        val promptText = readStrU16(bb) ?: return null
+        val lastNotice = readStrU16(bb) ?: return null
+        return AgentSnapMsg(state, phase, step, maxSteps, channel, statusLine, promptText, lastNotice)
+    }
+
+    fun decodeChatReq(frame: ByteArray): ChatReqMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 5) return null
+        val reqId = bb.int
+        val op = bb.get().toInt() and 0xFF
+        val lang = readStrU8(bb) ?: return null
+        val text = readStrU32(bb) ?: return null
+        return ChatReqMsg(reqId, op, lang, text)
+    }
+
+    fun decodeChatResp(frame: ByteArray): ChatRespMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 6) return null
+        val reqId = bb.int
+        val ok = (bb.get().toInt() and 0xFF) != 0
+        val flags = bb.get().toInt() and 0xFF
+        val say = readStrU32(bb) ?: return null
+        val task = readStrU16(bb) ?: return null
+        val steer = readStrU16(bb) ?: return null
+        return ChatRespMsg(
+            reqId = reqId,
+            ok = ok,
+            endChat = (flags and CHAT_RESP_END_CHAT) != 0,
+            lookCursor = (flags and CHAT_RESP_LOOK_CURSOR) != 0,
+            say = say,
+            task = task,
+            steer = steer,
+        )
+    }
+
+    fun decodeChatSnap(frame: ByteArray): ChatSnapMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 9) return null
+        val active = (bb.get().toInt() and 0xFF) != 0
+        val phase = bb.get().toInt() and 0xFF
+        val taskRunning = (bb.get().toInt() and 0xFF) != 0
+        val seq = bb.int
+        val turnCount = bb.short.toInt() and 0xFFFF
+        val lastUser = readStrU16(bb) ?: return null
+        val lastRosie = readStrU16(bb) ?: return null
+        val activeTask = readStrU16(bb) ?: return null
+        return ChatSnapMsg(active, phase, taskRunning, seq, turnCount, lastUser, lastRosie, activeTask)
+    }
+
+    fun decodeSatHello(frame: ByteArray): SatHelloMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        val room = readStrU8(bb) ?: return null
+        val hw = readStrU8(bb) ?: return null
+        if (bb.remaining() < 8) return null
+        val caps = bb.int
+        val dw = bb.short.toInt() and 0xFFFF
+        val dh = bb.short.toInt() and 0xFFFF
+        return SatHelloMsg(room, hw, caps, dw, dh)
+    }
+
+    fun decodeSpeakerCtx(frame: ByteArray): SpeakerCtxMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        val name = readStrU8(bb) ?: return null
+        if (bb.remaining() < 3) return null
+        val role = bb.get().toInt() and 0xFF
+        val halo = bb.get().toInt() and 0xFF
+        val isCo = (bb.get().toInt() and 0xFF) != 0
+        val lang = readStrU8(bb) ?: return null
+        return SpeakerCtxMsg(name, role, halo, isCo, lang)
+    }
+
+    fun decodeOrbState(frame: ByteArray): OrbStateMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 4) return null
+        val phase = bb.get().toInt() and 0xFF
+        val halo = bb.get().toInt() and 0xFF
+        val lo = bb.get().toInt() and 0xFF
+        val hi = bb.get().toInt() and 0xFF
+        val caption = readStrU8(bb) ?: return null
+        return OrbStateMsg(phase, halo, lo, hi, caption)
+    }
+
+    fun decodeApprovalReq(frame: ByteArray): ApprovalReqMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 4) return null
+        val reqId = bb.int
+        val action = readStrU8(bb) ?: return null
+        val target = readStrU16(bb) ?: return null
+        val detail = readStrU16(bb) ?: return null
+        val code = readStrU8(bb) ?: return null
+        return ApprovalReqMsg(reqId, action, target, detail, code)
+    }
+
+    fun decodeApprovalResp(frame: ByteArray): ApprovalRespMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 5) return null
+        val reqId = bb.int
+        val approved = (bb.get().toInt() and 0xFF) != 0
+        val code = readStrU8(bb) ?: return null
+        return ApprovalRespMsg(reqId, approved, code)
+    }
+
+    fun decodeVaultQuery(frame: ByteArray): VaultQueryMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 4) return null
+        val reqId = bb.int
+        val query = readStrU16(bb) ?: return null
+        return VaultQueryMsg(reqId, query)
+    }
+
+    fun decodeVaultResp(frame: ByteArray): VaultRespMsg? {
+        val bb = payloadBuf(frame) ?: return null
+        if (bb.remaining() < 5) return null
+        val reqId = bb.int
+        val ok = (bb.get().toInt() and 0xFF) != 0
+        val results = readStrU32(bb) ?: return null
+        return VaultRespMsg(reqId, ok, results)
     }
 }
