@@ -32,6 +32,57 @@ static void record_bus_audit(const RosieActionBus *bus,
                              res->authz, detail);
 }
 
+static bool extract_workspace_target(const char *low, char *out, size_t out_cap) {
+    if (!low || !out || out_cap < 8u) return false;
+    /* Never intercept multi-step utterances like "switch to workspace 2 and open firefox" */
+    if (strstr(low, " and ") || strstr(low, " then ") ||
+        strstr(low, " ve ")  || strstr(low, " sonra ") ||
+        strstr(low, "open ") || strstr(low, "click") ||
+        strstr(low, "move ") || strstr(low, "taşı")) {
+        return false;
+    }
+    const char *p = strstr(low, "workspace");
+    if (!p) p = strstr(low, "çalışma alanı");
+    if (!p) p = strstr(low, "masaüstü");
+    if (!p) return false;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    while (*p == ' ' || *p == '\t' || *p == '#') p++;
+    if (!*p) return false;
+
+    if (p[0] >= '1' && p[0] <= '9') {
+        if (p[0] == '1' && p[1] == '0') {
+            rosie_strlcpy(out, "10", out_cap);
+            return true;
+        }
+        out[0] = p[0];
+        out[1] = '\0';
+        return true;
+    }
+    static const struct { const char *word; const char *num; } kWords[] = {
+        { "one",   "1" }, { "first",  "1" }, { "bir",  "1" },
+        { "two",   "2" }, { "second", "2" }, { "iki",  "2" },
+        { "three", "3" }, { "third",  "3" }, { "üç",   "3" },
+        { "four",  "4" }, { "fourth", "4" }, { "dört", "4" },
+        { "five",  "5" }, { "fifth",  "5" }, { "beş",  "5" },
+        { "six",   "6" }, { "sixth",  "6" }, { "altı", "6" },
+        { "seven", "7" }, { "yedi",   "7" },
+        { "eight", "8" }, { "sekiz",  "8" },
+        { "nine",  "9" }, { "dokuz",  "9" },
+        { "ten",   "10" }, { "on",    "10" },
+        { "next",  "next" }, { "sonraki", "next" },
+        { "previous", "prev" }, { "prev", "prev" }, { "önceki", "prev" },
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(kWords); i++) {
+        size_t wl = strlen(kWords[i].word);
+        if (strncmp(p, kWords[i].word, wl) == 0 &&
+            (p[wl] == '\0' || p[wl] == ' ' || p[wl] == '.' || p[wl] == '?' || p[wl] == '!')) {
+            rosie_strlcpy(out, kWords[i].num, out_cap);
+            return true;
+        }
+    }
+    return false;
+}
+
 void rosie_action_bus_route(const RosieActionBus *bus,
                             const char           *utterance,
                             RosieRouteDecision   *out) {
@@ -156,6 +207,17 @@ void rosie_action_bus_route(const RosieActionBus *bus,
             rosie_strlcpy(out->reason, "direct OS DND disable", sizeof(out->reason));
             free(low);
             return;
+        }
+        {
+            char ws_tgt[16] = "";
+            if (extract_workspace_target(low, ws_tgt, sizeof(ws_tgt))) {
+                out->kind = ROSIE_ROUTE_FAST_PATH;
+                rosie_strlcpy(out->verb, "sys.win.workspace", sizeof(out->verb));
+                rosie_strlcpy(out->arg1, ws_tgt, sizeof(out->arg1));
+                rosie_strlcpy(out->reason, "direct OS workspace switch", sizeof(out->reason));
+                free(low);
+                return;
+            }
         }
     }
 

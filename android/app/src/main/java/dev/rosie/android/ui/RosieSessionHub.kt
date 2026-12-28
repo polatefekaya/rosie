@@ -3,6 +3,7 @@ package dev.rosie.android.ui
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.PrefsBacking
 import dev.rosie.android.data.SmartHomeStore
@@ -24,6 +25,14 @@ import java.util.concurrent.CopyOnWriteArrayList
 /**
  * Central Companion App session coordinator bridging VWP1.2 networking, audio capture/TTS playback,
  * real-time 5-band Wild-Rose spectral analysis, and all local/synced stores.
+ *
+ * Strict Client/Server Isolation:
+ *  - Normal phone chat (`VOICE_CHAT` / `sendChatMessage`) runs 100% headlessly on the desktop
+ *    server (`desktopMic = false`, isolated server `remote_chat` session) -> ZERO desktop HUD
+ *    popups and ZERO desktop speaker playback!
+ *  - Explicit **Remote Dictate to Desktop** (`REMOTE_DICTATE`, `startRemoteDictate()`) sets
+ *    `desktopMic = true` ONLY when deliberately triggered from the Control -> Dictate surface,
+ *    and NEVER echoes dictated desktop text into the phone's chat stream.
  */
 class RosieSessionHub(context: Context) {
 
@@ -38,10 +47,11 @@ class RosieSessionHub(context: Context) {
         fun onVaultUpdated(ok: Boolean, status: String) {}
         fun onHistoryUpdated() {}
         fun onSpeakerUpdated(ctx: VwpProtocol.SpeakerCtxMsg) {}
+        fun onRemoteDictationResult(text: String) {}
         fun onToast(message: String) {}
     }
 
-    enum class MicTarget { NONE, VOICE_CHAT, ENROLL_VOICE }
+    enum class MicTarget { NONE, VOICE_CHAT, REMOTE_DICTATE, ENROLL_VOICE }
 
     val prefs = RosiePrefs(context)
     val chatStore = ChatSessionStore(PrefsBacking(context, "rosie_chat_store"))
@@ -53,6 +63,10 @@ class RosieSessionHub(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val observers = CopyOnWriteArrayList<Observer>()
     private val micAudioFrame = MascotAudioFrame()
+    private val uiAudioFrameA = MascotAudioFrame()
+    private val uiAudioFrameB = MascotAudioFrame()
+    @Volatile private var useFrameA = true
+    @Volatile private var lastAudioBroadcastMs = 0L
 
     var cfg: RosieConfigData = prefs.load()
         private set
@@ -77,13 +91,28 @@ class RosieSessionHub(context: Context) {
         private set
     var mascotWhisper: String = "Ready"
         private set
+    var lastRemoteDictationText: String = ""
+        private set
 
     var micTarget: MicTarget = MicTarget.NONE
         private set
+    private var activeSessionTarget: MicTarget = MicTarget.NONE
     private var enrollProfileId: String? = null
     private var pendingVaultQuery: String = ""
     private var chatInFlight: Boolean = false
     private var mic: RosieMicRecorder? = null
+
+    private fun dispatchAudioFrameThrottled(src: MascotAudioFrame) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastAudioBroadcastMs < 22L) return // ~45 Hz cap -> silky smooth, zero UI queue bloat
+        lastAudioBroadcastMs = now
+        val target = if (useFrameA) uiAudioFrameA else uiAudioFrameB
+        useFrameA = !useFrameA
+        target.copyFrom(src)
+        mainHandler.post {
+            for (o in observers) o.onAudioFrame(target)
+        }
+    }
 
     val ttsPlayer = RosieTtsPlayer(
         onSpeakingChanged = { speaking ->
@@ -96,10 +125,7 @@ class RosieSessionHub(context: Context) {
             }
         },
         onAudioFrame = { frame ->
-            val snap = MascotAudioFrame().also { it.copyFrom(frame) }
-            mainHandler.post {
-                for (o in observers) o.onAudioFrame(snap)
-            }
+            dispatchAudioFrameThrottled(frame)
         },
     )
 
@@ -126,11 +152,9 @@ class RosieSessionHub(context: Context) {
                     if (micTarget == MicTarget.NONE && !chatInFlight && !ttsPlayer.isSpeaking) {
                         setMascot(MascotState.IDLE, defaultIdleWhisper())
                     }
-                    // Sync desktop history & chat state right on connect
                     client.requestHistory(0L, 40)
-                    client.sendChatReq(VwpProtocol.CHAT_OP_SYNC, "", cfg.lang)
                 } else if (!connected) {
-                    if (gameModePaused) setMascot(MascotState.PAUSED, "Game Mode")
+                    if (gameModePaused) setMascot(MascotState.PAUSED, "Game mode")
                     else if (cfg.isConfigured) setMascot(MascotState.IDLE, "Offline")
                 }
                 for (o in observers) o.onConnectionChanged(connected, hello, rttMs, error)
@@ -139,9 +163,16 @@ class RosieSessionHub(context: Context) {
 
         override fun onStage(msg: VwpProtocol.StageMsg) {
             mainHandler.post {
+                val isDictate = (micTarget == MicTarget.REMOTE_DICTATE || activeSessionTarget == MicTarget.REMOTE_DICTATE)
                 when (msg.stage) {
-                    VwpProtocol.STAGE_LISTENING -> setMascot(MascotState.LISTENING, "Listening")
-                    VwpProtocol.STAGE_TRANSCRIBING -> setMascot(MascotState.POLISHING, "Transcribing")
+                    VwpProtocol.STAGE_LISTENING -> setMascot(
+                        MascotState.LISTENING,
+                        if (isDictate) "Dictating to desktop" else "Listening",
+                    )
+                    VwpProtocol.STAGE_TRANSCRIBING -> setMascot(
+                        MascotState.POLISHING,
+                        if (isDictate) "Typing on desktop" else "Transcribing",
+                    )
                     VwpProtocol.STAGE_POLISHING -> setMascot(MascotState.POLISHING, "Thinking")
                     VwpProtocol.STAGE_PAUSED -> setMascot(MascotState.PAUSED, "Paused")
                     VwpProtocol.STAGE_ERROR -> setMascot(MascotState.ALERT, msg.detail.ifBlank { "Error" })
@@ -151,12 +182,25 @@ class RosieSessionHub(context: Context) {
 
         override fun onFinal(msg: VwpProtocol.FinalMsg) {
             mainHandler.post {
+                val target = activeSessionTarget
+                activeSessionTarget = MicTarget.NONE
                 val spoken = msg.finalText.ifBlank { msg.pasteText }.trim()
                 if (spoken.isEmpty()) {
                     setMascot(MascotState.IDLE, defaultIdleWhisper())
                     return@post
                 }
-                sendChatMessage(spoken)
+                if (target == MicTarget.REMOTE_DICTATE) {
+                    lastRemoteDictationText = spoken
+                    setMascot(MascotState.SENT, "Typed on desktop")
+                    for (o in observers) o.onRemoteDictationResult(spoken)
+                    mainHandler.postDelayed({
+                        if (micTarget == MicTarget.NONE && !chatInFlight && !ttsPlayer.isSpeaking) {
+                            setMascot(MascotState.IDLE, defaultIdleWhisper())
+                        }
+                    }, 1100L)
+                } else {
+                    sendChatMessage(spoken)
+                }
             }
         }
 
@@ -206,7 +250,7 @@ class RosieSessionHub(context: Context) {
                         if (micTarget == MicTarget.NONE && !chatInFlight && !ttsPlayer.isSpeaking) {
                             setMascot(MascotState.IDLE, defaultIdleWhisper())
                         }
-                    }, 900L)
+                    }, 850L)
                 }
             }
         }
@@ -214,21 +258,7 @@ class RosieSessionHub(context: Context) {
         override fun onChatSnap(msg: VwpProtocol.ChatSnapMsg) {
             mainHandler.post {
                 chatSnap = msg
-                val phaseState = when (msg.phase) {
-                    VwpProtocol.CHAT_PHASE_LISTENING -> MascotState.LISTENING
-                    VwpProtocol.CHAT_PHASE_THINKING, VwpProtocol.CHAT_PHASE_LOOKING -> MascotState.POLISHING
-                    VwpProtocol.CHAT_PHASE_SPEAKING -> MascotState.LISTENING
-                    else -> if (micTarget == MicTarget.NONE && !chatInFlight) MascotState.IDLE else mascotState
-                }
-                if (micTarget == MicTarget.NONE && !ttsPlayer.isSpeaking) {
-                    val whisper = when (msg.phase) {
-                        VwpProtocol.CHAT_PHASE_THINKING -> "Thinking"
-                        VwpProtocol.CHAT_PHASE_LOOKING -> "Looking"
-                        VwpProtocol.CHAT_PHASE_SPEAKING -> "Speaking"
-                        else -> defaultIdleWhisper()
-                    }
-                    setMascot(phaseState, whisper)
-                }
+                // Never let desktop chat HUD snapshots override phone client's local session state
             }
         }
 
@@ -253,17 +283,7 @@ class RosieSessionHub(context: Context) {
         }
 
         override fun onOrbState(msg: VwpProtocol.OrbStateMsg) {
-            mainHandler.post {
-                if (micTarget == MicTarget.NONE && !ttsPlayer.isSpeaking) {
-                    val level = maxOf(msg.rmsLoU8, msg.rmsHiU8) / 255.0
-                    val f = MascotAudioFrame().apply {
-                        voiceLevel = level
-                        voicePeak = level
-                        for (i in 0 until RosieMascotMath.ROSE_PETALS) bandEnergy[i] = level
-                    }
-                    for (o in observers) o.onAudioFrame(f)
-                }
-            }
+            // Ignored when idle/disconnected to prevent desktop mic chatter waking phone orb
         }
 
         override fun onApprovalReq(msg: VwpProtocol.ApprovalReqMsg) {
@@ -289,6 +309,7 @@ class RosieSessionHub(context: Context) {
         override fun onError(code: Int, message: String) {
             mainHandler.post {
                 chatInFlight = false
+                activeSessionTarget = MicTarget.NONE
                 if (micTarget != MicTarget.NONE) stopMicCapture(cancel = true)
                 setMascot(MascotState.ALERT, message.take(32))
                 for (o in observers) o.onToast(message)
@@ -324,7 +345,7 @@ class RosieSessionHub(context: Context) {
         }
     }
 
-    fun updateConfig(transform: (RosieConfigData) -> RosieConfigData, reconnect: Boolean = false) {
+    fun updateConfig(reconnect: Boolean = false, transform: (RosieConfigData) -> RosieConfigData) {
         val next = transform(cfg)
         cfg = next
         prefs.save(next)
@@ -336,11 +357,11 @@ class RosieSessionHub(context: Context) {
     }
 
     fun defaultIdleWhisper(): String = when {
-        !cfg.isConfigured -> "Pair desktop to begin"
-        gameModePaused -> "Game Mode active"
+        !cfg.isConfigured -> "Pair your desktop to begin"
+        gameModePaused -> "Game mode active"
         !connected -> "Reconnecting"
-        cfg.incognito || chatStore.activeWindow().incognito -> "Incognito · Ready"
-        else -> "${voiceProfileStore.activeSpeaker.speakerName.ifBlank { "You" }} · Ready"
+        cfg.incognito || chatStore.activeWindow().incognito -> "Incognito"
+        else -> "Ready"
     }
 
     fun currentPrivacyHalo(): Int = when {
@@ -355,7 +376,7 @@ class RosieSessionHub(context: Context) {
         for (o in observers) o.onMascotStateChanged(state, whisper)
     }
 
-    // ---------- Chat & Voice-to-Chat ----------
+    // ---------- Headless Phone Chat & Voice-to-Chat (NEVER wakes desktop HUD/speakers) ----------
 
     fun sendChatMessage(rawText: String) {
         val text = rawText.trim()
@@ -382,6 +403,20 @@ class RosieSessionHub(context: Context) {
         }
     }
 
+    fun replayReply(text: String) {
+        if (!connected) {
+            for (o in observers) o.onToast("Desktop server offline")
+            return
+        }
+        ttsPlayer.stop()
+        client.sendTtsReq(
+            text = ChatSessionStore.cleanProse(text),
+            lang = cfg.lang,
+            voice = cfg.ttsVoice,
+            speedX100 = (cfg.ttsSpeed * 100f).toInt().coerceIn(75, 150),
+        )
+    }
+
     fun startVoiceChatCapture(): Boolean {
         if (!connected) {
             for (o in observers) o.onToast("Connect to desktop server first")
@@ -393,6 +428,7 @@ class RosieSessionHub(context: Context) {
             return true
         }
         val winIncog = cfg.incognito || chatStore.activeWindow().incognito
+        // Strictly phone-local: desktopMic = false so desktop NEVER pastes or speaks!
         val seq = client.startSession(
             config = cfg,
             appProfile = "chat",
@@ -406,10 +442,7 @@ class RosieSessionHub(context: Context) {
         val recorder = RosieMicRecorder { samples, count, _ ->
             client.feedPcm(samples, count)
             RosieMascotMath.analyzePcm16(samples, count, RosieAudioEncoder.SAMPLE_RATE, 1.0, micAudioFrame)
-            val snap = MascotAudioFrame().also { it.copyFrom(micAudioFrame) }
-            mainHandler.post {
-                for (o in observers) o.onAudioFrame(snap)
-            }
+            dispatchAudioFrameThrottled(micAudioFrame)
         }
         if (!recorder.start()) {
             client.cancelSession()
@@ -418,7 +451,50 @@ class RosieSessionHub(context: Context) {
         }
         mic = recorder
         micTarget = MicTarget.VOICE_CHAT
+        activeSessionTarget = MicTarget.VOICE_CHAT
         setMascot(MascotState.LISTENING, "Listening")
+        return true
+    }
+
+    // ---------- Explicit Opt-In Remote Dictate to Desktop (`VWP_FLAG_DESKTOP_MIC`) ----------
+
+    fun startRemoteDictate(): Boolean {
+        if (!connected) {
+            for (o in observers) o.onToast("Connect to desktop server first")
+            return false
+        }
+        ttsPlayer.stop()
+        if (micTarget == MicTarget.REMOTE_DICTATE) {
+            stopMicCapture(cancel = false)
+            return true
+        }
+        if (micTarget != MicTarget.NONE) {
+            stopMicCapture(cancel = true)
+        }
+        val seq = client.startSession(
+            config = cfg,
+            appProfile = "prose",
+            desktopMic = true,
+            incognito = cfg.incognito,
+        )
+        if (seq <= 0) {
+            for (o in observers) o.onToast("Server unavailable")
+            return false
+        }
+        val recorder = RosieMicRecorder { samples, count, _ ->
+            client.feedPcm(samples, count)
+            RosieMascotMath.analyzePcm16(samples, count, RosieAudioEncoder.SAMPLE_RATE, 1.0, micAudioFrame)
+            dispatchAudioFrameThrottled(micAudioFrame)
+        }
+        if (!recorder.start()) {
+            client.cancelSession()
+            for (o in observers) o.onToast("Microphone unavailable")
+            return false
+        }
+        mic = recorder
+        micTarget = MicTarget.REMOTE_DICTATE
+        activeSessionTarget = MicTarget.REMOTE_DICTATE
+        setMascot(MascotState.LISTENING, "Dictating to desktop")
         return true
     }
 
@@ -428,10 +504,7 @@ class RosieSessionHub(context: Context) {
         enrollProfileId = profileId
         val recorder = RosieMicRecorder { samples, count, _ ->
             RosieMascotMath.analyzePcm16(samples, count, RosieAudioEncoder.SAMPLE_RATE, 1.0, micAudioFrame)
-            val snap = MascotAudioFrame().also { it.copyFrom(micAudioFrame) }
-            mainHandler.post {
-                for (o in observers) o.onAudioFrame(snap)
-            }
+            dispatchAudioFrameThrottled(micAudioFrame)
         }
         if (!recorder.start()) {
             enrollProfileId = null
@@ -455,11 +528,22 @@ class RosieSessionHub(context: Context) {
         when (target) {
             MicTarget.VOICE_CHAT -> {
                 if (cancel) {
+                    activeSessionTarget = MicTarget.NONE
                     client.cancelSession()
                     setMascot(MascotState.CANCELLED, "Cancelled")
                 } else {
                     client.stopSession()
                     setMascot(MascotState.POLISHING, "Transcribing")
+                }
+            }
+            MicTarget.REMOTE_DICTATE -> {
+                if (cancel) {
+                    activeSessionTarget = MicTarget.NONE
+                    client.cancelSession()
+                    setMascot(MascotState.CANCELLED, "Cancelled")
+                } else {
+                    client.stopSession()
+                    setMascot(MascotState.POLISHING, "Typing on desktop")
                 }
             }
             MicTarget.ENROLL_VOICE -> {
@@ -519,17 +603,17 @@ class RosieSessionHub(context: Context) {
     fun triggerPanicLock() {
         ttsPlayer.stop()
         if (micTarget != MicTarget.NONE) stopMicCapture(cancel = true)
-        updateConfig({ it.copy(incognito = true) })
+        updateConfig { it.copy(incognito = true) }
         if (connected) {
             client.sendAgentCmd("stop", "panic-lock")
             client.sendChatReq(VwpProtocol.CHAT_OP_END, "", cfg.lang)
         }
-        setMascot(MascotState.ALERT, "Panic locked")
-        for (o in observers) o.onToast("Panic Lock active · Incognito on")
+        setMascot(MascotState.ALERT, "Panic lock active")
+        for (o in observers) o.onToast("Panic lock active · Incognito on")
     }
 
     fun syncLanguageToServer(lang: String) {
-        updateConfig({ it.copy(lang = lang) })
+        updateConfig { it.copy(lang = lang) }
         if (connected) client.sendLangSet(lang)
     }
 

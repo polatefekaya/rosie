@@ -946,15 +946,15 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
 
 static void backend_thresholds(const char *backend, float *merge_t, float *high_t, float *med_t, float *margin_t) {
     bool is_neural = (backend && rosie_str_ieq(backend, "onnx"));
-    if (merge_t)  *merge_t  = is_neural ? 0.63f : 0.78f;
-    if (high_t)   *high_t   = is_neural ? 0.64f : 0.85f;
-    if (med_t)    *med_t    = is_neural ? 0.52f : 0.76f;
-    if (margin_t) *margin_t = is_neural ? 0.06f : 0.05f;
+    if (merge_t)  *merge_t  = is_neural ? 0.60f : 0.78f;
+    if (high_t)   *high_t   = is_neural ? 0.58f : 0.85f;
+    if (med_t)    *med_t    = is_neural ? 0.48f : 0.76f;
+    if (margin_t) *margin_t = is_neural ? 0.05f : 0.05f;
 }
 
 static float backend_anchor_floor(const char *backend) {
     bool is_neural = (backend && rosie_str_ieq(backend, "onnx"));
-    return is_neural ? 0.54f : 0.74f;
+    return is_neural ? 0.48f : 0.74f;
 }
 
 const RosieSpeakerProfile *rosie_spk_vault_find(const RosieSpeakerVault *v,
@@ -1304,13 +1304,13 @@ static float profile_best_sim(const RosieSpeakerProfile *pr, const float *emb, u
         else if (s > best2) { best2 = s; }
     }
     /* Top-2 + anchor-corroborated score: rewards diverse learned slots while preventing drift! */
-    if (best2 > -1.0f) return best1 * 0.72f + best2 * 0.18f + anchor_s * 0.10f;
+    if (best2 > -1.0f) return best1 * 0.80f + best2 * 0.12f + anchor_s * 0.08f;
     return best1;
 }
 
 /* Single-speaker hardening: stricter HIGH + anchor bars when no runner-up profile exists. */
-#define SPK_SINGLE_HIGH_BUMP   0.04f
-#define SPK_SINGLE_ANCHOR_BUMP 0.04f
+#define SPK_SINGLE_HIGH_BUMP   0.02f
+#define SPK_SINGLE_ANCHOR_BUMP 0.02f
 
 /* Highest similarity of `emb` against real background/imposter cohort entries (-2 when none). */
 static float cohort_best_sim(const RosieSpeakerVault *v, const char *backend,
@@ -2692,9 +2692,9 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     backend_thresholds(be, NULL, &high_t, &med_t, &margin_t);
 
     /* Stricter bar for 1.2–2.2 s voiced clips; full calibrated M62 bar for >= 2.2 s clips. */
-    float short_bump   = (eval_n < 35200u) ? 0.05f : 0.0f;
+    float short_bump   = (eval_n < 35200u) ? 0.03f : 0.0f;
     float eff_high_t   = high_t + short_bump;
-    float eff_margin_t = (eval_n < 35200u) ? (margin_t + 0.06f) : margin_t;
+    float eff_margin_t = (eval_n < 35200u) ? (margin_t + 0.03f) : margin_t;
 
     float best1 = -2.0f, best2 = -2.0f;
     size_t n_same = 0u;

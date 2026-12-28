@@ -11,13 +11,7 @@ import android.graphics.PorterDuff
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.ViewGroup
-import android.widget.LinearLayout
-import android.widget.TextView
+import dev.rosie.android.design.RosieTokens
 import kotlin.math.cos
 import kotlin.math.floor
 
@@ -25,8 +19,7 @@ import kotlin.math.floor
  * Shared 1:1 port of Linux Rosie's Cairo flowing 3-color ambient glow & palettes (`src/render.c`).
  *
  * Supports all Rosie themes: Rose (signature Wild Rose Crimson), Gemini, Aurora, Sunset, Crimson, Custom HSL.
- * Uses GPU-native `ComposeShader(LinearGradient(REPEAT), RadialGradient(Gaussian), DST_IN)`
- * animated exclusively via `Shader.setLocalMatrix()` -> ZERO heap allocations per frame at 120 Hz!
+ * Shared cleanly across both the Companion App and Keyboard IME.
  */
 object RosiePalettes {
     val NAMES = arrayOf("rose", "gemini", "aurora", "sunset", "crimson", "custom")
@@ -234,106 +227,23 @@ class RosieCairoGlow {
 }
 
 /**
- * Cohesive Smoked-Obsidian dark-glass visual kit for the Rosie Companion App.
- * Lean typography, zero borders/slop, spring-driven touch micro-interactions.
+ * Lightweight token shim forwarding to `RosieTokens` (zero legacy card-box or uppercase helpers).
  */
 object RosieUiKit {
-    val BG_OBSIDIAN = Color.rgb(7, 9, 13)
-    val SURFACE_GLASS = Color.argb(198, 14, 18, 28)
-    val SURFACE_ELEVATED = Color.argb(226, 20, 26, 40)
-    val SURFACE_SUBTLE = Color.argb(140, 18, 24, 36)
-    val STROKE_HAIRLINE = Color.argb(34, 210, 224, 250)
+    const val BG_OBSIDIAN: Int = RosieTokens.CANVAS
+    const val TEXT_PRIMARY: Int = RosieTokens.INK_PRIMARY
+    const val TEXT_SECONDARY: Int = RosieTokens.INK_SECONDARY
+    const val TEXT_MUTED: Int = RosieTokens.INK_MUTED
+    const val COLOR_SAGE: Int = RosieTokens.SAGE
+    const val COLOR_AMBER: Int = RosieTokens.AMBER
+    const val COLOR_CORAL: Int = RosieTokens.CORAL
+    const val COLOR_INCOGNITO: Int = RosieTokens.INCOGNITO
 
-    val TEXT_PRIMARY = Color.rgb(244, 247, 252)
-    val TEXT_SECONDARY = Color.argb(190, 194, 208, 232)
-    val TEXT_MUTED = Color.argb(132, 162, 178, 204)
+    val FONT_MEDIUM: Typeface get() = RosieTokens.Type.MEDIUM
+    val FONT_REGULAR: Typeface get() = RosieTokens.Type.REGULAR
+    val FONT_MONO: Typeface get() = RosieTokens.Type.MONO
 
-    val COLOR_SAGE = Color.rgb(92, 199, 158)
-    val COLOR_AMBER = Color.rgb(242, 162, 66)
-    val COLOR_CORAL = Color.rgb(242, 108, 118)
-    val COLOR_INCOGNITO = Color.rgb(164, 134, 248)
-
-    val FONT_MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-    val FONT_REGULAR: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-    val FONT_MONO: Typeface = Typeface.create("monospace", Typeface.NORMAL)
-
-    fun dp(ctx: Context, v: Float): Int = (v * ctx.resources.displayMetrics.density).toInt()
-    fun dpf(ctx: Context, v: Float): Float = v * ctx.resources.displayMetrics.density
-
-    fun glassBg(
-        ctx: Context,
-        fillColor: Int = SURFACE_GLASS,
-        radiusDp: Float = 18f,
-        strokeColor: Int = STROKE_HAIRLINE,
-        strokeDp: Float = 0.75f,
-    ): GradientDrawable = GradientDrawable().apply {
-        setColor(fillColor)
-        cornerRadius = dpf(ctx, radiusDp)
-        if (strokeColor != 0 && strokeDp > 0f) {
-            setStroke(dp(ctx, strokeDp).coerceAtLeast(1), strokeColor)
-        }
-    }
-
-    fun pillBg(ctx: Context, fillColor: Int, radiusDp: Float = 20f): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(fillColor)
-            cornerRadius = dpf(ctx, radiusDp)
-        }
-
-    fun tintedFill(color: Int, alpha: Int): Int =
-        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
-
-    /** Subtle tactile spring scale-down on press, smooth settle on release. */
-    fun attachSpringTouch(view: View) {
-        view.setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(85L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
-            }
-            false
-        }
-    }
-
-    fun sectionLabel(ctx: Context, title: String): TextView = TextView(ctx).apply {
-        text = title.uppercase()
-        textSize = 11f
-        letterSpacing = 0.12f
-        typeface = FONT_MEDIUM
-        setTextColor(TEXT_MUTED)
-        setPadding(dp(ctx, 4f), dp(ctx, 16f), dp(ctx, 4f), dp(ctx, 8f))
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        )
-    }
-
-    fun actionPill(
-        ctx: Context,
-        label: String,
-        accent: Int? = null,
-        filled: Boolean = false,
-        onClick: () -> Unit,
-    ): TextView = TextView(ctx).apply {
-        text = label
-        textSize = 13f
-        gravity = Gravity.CENTER
-        typeface = FONT_MEDIUM
-        setPadding(dp(ctx, 14f), dp(ctx, 8f), dp(ctx, 14f), dp(ctx, 8f))
-        val col = accent ?: TEXT_PRIMARY
-        if (filled && accent != null) {
-            setTextColor(Color.rgb(12, 14, 20))
-            background = pillBg(ctx, accent, 18f)
-        } else {
-            setTextColor(col)
-            background = glassBg(
-                ctx,
-                fillColor = if (accent != null) tintedFill(accent, 34) else SURFACE_ELEVATED,
-                radiusDp = 18f,
-                strokeColor = if (accent != null) tintedFill(accent, 90) else STROKE_HAIRLINE,
-            )
-        }
-        attachSpringTouch(this)
-        setOnClickListener { onClick() }
-    }
+    fun dp(ctx: Context, v: Float): Int = RosieTokens.dp(ctx, v)
+    fun dpf(ctx: Context, v: Float): Float = RosieTokens.dpf(ctx, v)
+    fun tintedFill(color: Int, alpha: Int): Int = RosieTokens.withAlphaByte(color, alpha)
 }

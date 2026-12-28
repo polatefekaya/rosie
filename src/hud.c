@@ -661,17 +661,19 @@ static bool hud_srv_chat_op(
 ) {
     HudApp *h = (HudApp *)userdata;
     if (!h || !h->agent) return false;
+    /* Headless client-scoped chat: phone/satellite chats NEVER pop up the desktop Chat HUD
+     * or play TTS on the desktop speakers! */
     if (op == VWP_CHAT_OP_START) {
-        rosie_linux_agent_chat_start(h->agent, lang);
+        rosie_linux_agent_remote_chat_start(h->agent, lang);
         return true;
     }
     if (op == VWP_CHAT_OP_END) {
-        rosie_linux_agent_chat_end(h->agent);
+        rosie_linux_agent_remote_chat_end(h->agent);
         return true;
     }
     if (op == VWP_CHAT_OP_SYNC) {
         RosieChatSnapshot cs;
-        rosie_linux_agent_chat_get_snapshot(h->agent, &cs);
+        rosie_linux_agent_remote_chat_get_snapshot(h->agent, &cs);
         if (h->net_server) {
             VwpChatSnapMsg vs;
             memset(&vs, 0, sizeof(vs));
@@ -688,8 +690,7 @@ static bool hud_srv_chat_op(
         return true;
     }
     if (op == VWP_CHAT_OP_TURN && text && *text && reply_out) {
-        hud_sync_agent_live_flags(h);
-        return rosie_linux_agent_chat_turn_ex(h->agent, text, NULL, 0u, 0.0f, false, reply_out, NULL);
+        return rosie_linux_agent_chat_turn_remote(h->agent, text, lang, reply_out);
     }
     return false;
 }

@@ -1027,7 +1027,9 @@ static bool lx_exec_verb(void *ctx,
                     return true;
                 }
             } else if (rosie_str_ieq(verb, "sys.win.workspace") && arg1[0]) {
-                const char *argv[] = { "hyprctl", "dispatch", "workspace", arg1, NULL };
+                const char *harg = rosie_str_ieq(arg1, "next") ? "+1"
+                                 : (rosie_str_ieq(arg1, "prev") ? "-1" : arg1);
+                const char *argv[] = { "hyprctl", "dispatch", "workspace", harg, NULL };
                 if (ctrl_run_argv(argv, 2000, &ec, out, sizeof(out)) && ec == 0) {
                     snprintf(res->summary, sizeof(res->summary), "Switched to workspace %s.", arg1);
                     res->ok = true;

@@ -1,362 +1,269 @@
 package dev.rosie.android.ui
 
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.graphics.Color
 import android.view.Gravity
-import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import dev.rosie.android.data.VaultCacheStore
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import dev.rosie.android.design.RosieComponents
+import dev.rosie.android.design.RosieRow
+import dev.rosie.android.design.RosieTokens
+import dev.rosie.android.net.VwpProtocol
 
 /**
- * Personal Drop-Vault & Synced Dictation History workspace.
- * Queries desktop Drop-Vault over `VWP_MSG_VAULT_QUERY`/`RESP` and dictation history over `VWP_MSG_HIST_REQ`/`DATA`.
+ * Borderless Personal Drop-Vault & Dictation History surface.
+ * Zero card wrappers — clean hairline-separated rows directly on obsidian canvas,
+ * with a full-bleed `RosieBottomSheet` reader for reading, copying, or asking Rosie.
  */
 class VaultCompanionView(
     context: Context,
     private val hub: RosieSessionHub,
-    private val onSendToChat: (String) -> Unit,
+    private val onAskInChat: (String) -> Unit,
 ) : LinearLayout(context) {
 
-    private var showingHistory = false
-    private var scopeFilter = "All" // "All" | "Private" | "Shared"
-    private var statusMessage = "Search your personal Drop-Vault"
-
-    private val tabDocsBtn: TextView
-    private val tabHistBtn: TextView
-    private val searchBarWrap: LinearLayout
     private val searchInput: EditText
     private val searchBtn: TextView
-    private val scopeRow: LinearLayout
-    private val scopeChips = ArrayList<TextView>(3)
     private val statusLine: TextView
-    private val listContainer: LinearLayout
-    private val timeFmt = SimpleDateFormat("HH:mm · MMM d", Locale.getDefault())
+    private val scopeButtons = ArrayList<TextView>(4)
+    private val listBox: LinearLayout
+
+    private var activeScope: Int = 0 // 0=All, 1=Private, 2=Shared, 3=History
 
     init {
-        orientation = VERTICAL
+        orientation = LinearLayout.VERTICAL
         layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        setPadding(
-            RosieUiKit.dp(context, 16f),
-            RosieUiKit.dp(context, 8f),
-            RosieUiKit.dp(context, 16f),
-            0,
-        )
 
-        // 1. Segmented Switcher: Documents | History
-        val segRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            setPadding(RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 4f))
-            background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_GLASS, 20f)
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = RosieUiKit.dp(context, 12f)
-            }
-        }
-        tabDocsBtn = makeSegTab("Documents") {
-            showingHistory = false
-            render()
-        }
-        tabHistBtn = makeSegTab("History") {
-            showingHistory = true
-            hub.refreshHistory()
-            render()
-        }
-        segRow.addView(tabDocsBtn)
-        segRow.addView(tabHistBtn)
-        addView(segRow)
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
 
-        // 2. Drop-Vault Search Bar
-        searchBarWrap = LinearLayout(context).apply {
-            orientation = HORIZONTAL
+        // Minimal borderless search row
+        val searchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 6f), RosieUiKit.dp(context, 4f))
-            background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_ELEVATED, 20f)
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = RosieUiKit.dp(context, 10f)
-            }
+            setPadding(g, RosieTokens.dp(context, 10f), g, RosieTokens.dp(context, 8f))
         }
         searchInput = EditText(context).apply {
-            hint = "Search vault documents"
-            setHintTextColor(RosieUiKit.TEXT_MUTED)
-            setTextColor(RosieUiKit.TEXT_PRIMARY)
-            textSize = 14f
-            isSingleLine = true
+            hint = "Search vault notes"
+            textSize = RosieTokens.Type.BODY_SP
+            typeface = RosieTokens.Type.REGULAR
+            setTextColor(RosieTokens.INK_PRIMARY)
+            setHintTextColor(RosieTokens.INK_MUTED)
             background = null
+            isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(0, RosieTokens.dp(context, 8f), RosieTokens.dp(context, 8f), RosieTokens.dp(context, 8f))
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                     runSearch()
                     true
-                } else {
-                    false
-                }
+                } else false
             }
         }
-        searchBtn = RosieUiKit.actionPill(context, "Search", RosiePalettes.accentColor(hub.cfg.palette), filled = true) {
+        searchBtn = RosieComponents.textAction(context, "Search", RosiePalettes.accentColor(hub.cfg.palette)) {
             runSearch()
         }
-        searchBarWrap.addView(searchInput)
-        searchBarWrap.addView(searchBtn)
-        addView(searchBarWrap)
+        searchRow.addView(searchInput)
+        searchRow.addView(searchBtn)
+        addView(searchRow)
+        addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
 
-        // 3. Scope Filter Row (All · Private · Shared)
-        scopeRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.START
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = RosieUiKit.dp(context, 8f)
-            }
+        // Quiet inline scope filter strip (zero boxed chips!)
+        val scopeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(g, RosieTokens.dp(context, 6f), g, RosieTokens.dp(context, 6f))
         }
-        for (sc in arrayOf("All", "Private", "Shared")) {
-            val chip = TextView(context).apply {
-                text = sc
-                textSize = 12f
-                typeface = RosieUiKit.FONT_MEDIUM
-                setPadding(RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 6f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 6f))
-                layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = RosieUiKit.dp(context, 8f)
-                }
-                RosieUiKit.attachSpringTouch(this)
+        val scopes = listOf("All", "Private", "Shared", "History")
+        for ((idx, label) in scopes.withIndex()) {
+            val tv = TextView(context).apply {
+                text = label
+                textSize = 13f
+                typeface = RosieTokens.Type.MEDIUM
+                setPadding(
+                    if (idx == 0) 0 else RosieTokens.dp(context, 12f),
+                    RosieTokens.dp(context, 6f),
+                    RosieTokens.dp(context, 12f),
+                    RosieTokens.dp(context, 6f),
+                )
+                background = RosieComponents.borderlessRipple(context)
                 setOnClickListener {
-                    scopeFilter = sc
+                    activeScope = idx
+                    if (idx == 3) hub.refreshHistory()
+                    refreshScopeStyles()
                     render()
                 }
             }
-            scopeChips.add(chip)
-            scopeRow.addView(chip)
+            scopeButtons.add(tv)
+            scopeRow.addView(tv)
         }
         addView(scopeRow)
 
         statusLine = TextView(context).apply {
-            text = statusMessage
-            textSize = 12.5f
-            setTextColor(RosieUiKit.TEXT_MUTED)
-            setPadding(RosieUiKit.dp(context, 2f), 0, 0, RosieUiKit.dp(context, 8f))
+            text = "Search your encrypted Drop-Vault or browse synced dictations"
+            textSize = RosieTokens.Type.CAPTION_SP
+            typeface = RosieTokens.Type.REGULAR
+            setTextColor(RosieTokens.INK_MUTED)
+            setPadding(g, RosieTokens.dp(context, 2f), g, RosieTokens.dp(context, 8f))
         }
         addView(statusLine)
 
-        // 4. Scrollable Content Area
         val scroll = ScrollView(context).apply {
-            isFillViewport = true
             isVerticalScrollBarEnabled = false
             layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        listContainer = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(0, 0, 0, RosieUiKit.dp(context, 24f))
+        listBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, RosieTokens.dp(context, 24f))
         }
-        scroll.addView(listContainer)
+        scroll.addView(listBox)
         addView(scroll)
 
+        refreshTheme()
         render()
-    }
-
-    private fun makeSegTab(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
-        text = label
-        textSize = 13.5f
-        gravity = Gravity.CENTER
-        typeface = RosieUiKit.FONT_MEDIUM
-        setPadding(0, RosieUiKit.dp(context, 8f), 0, RosieUiKit.dp(context, 8f))
-        layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        setOnClickListener { onClick() }
     }
 
     private fun runSearch() {
         val q = searchInput.text.toString().trim()
-        statusMessage = if (q.isEmpty()) "Listing vault…" else "Searching \"$q\"…"
-        statusLine.text = statusMessage
+        if (q.isEmpty()) {
+            statusLine.text = "Enter a keyword to search your Drop-Vault"
+            return
+        }
+        statusLine.text = "Searching…"
         hub.queryVault(q)
     }
 
     fun onVaultResult(ok: Boolean, status: String) {
-        statusMessage = status
+        statusLine.text = status
+        statusLine.setTextColor(if (ok) RosieTokens.INK_SECONDARY else RosieTokens.CORAL)
         render()
     }
 
     fun refreshTheme() {
-        render()
+        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        searchBtn.setTextColor(accent)
+        refreshScopeStyles()
+    }
+
+    private fun refreshScopeStyles() {
+        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        for (i in scopeButtons.indices) {
+            scopeButtons[i].setTextColor(if (i == activeScope) accent else RosieTokens.INK_MUTED)
+        }
     }
 
     fun render() {
-        val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        searchBtn.background = RosieUiKit.pillBg(context, accent, 18f)
-
-        tabDocsBtn.setTextColor(if (!showingHistory) Color.rgb(12, 14, 20) else RosieUiKit.TEXT_SECONDARY)
-        tabDocsBtn.background = if (!showingHistory) RosieUiKit.pillBg(context, accent, 16f) else null
-        tabHistBtn.setTextColor(if (showingHistory) Color.rgb(12, 14, 20) else RosieUiKit.TEXT_SECONDARY)
-        tabHistBtn.background = if (showingHistory) RosieUiKit.pillBg(context, accent, 16f) else null
-
-        searchBarWrap.visibility = if (showingHistory) View.GONE else View.VISIBLE
-        scopeRow.visibility = if (showingHistory) View.GONE else View.VISIBLE
-
-        val scopes = arrayOf("All", "Private", "Shared")
-        for (i in scopes.indices) {
-            val sel = scopeFilter == scopes[i]
-            scopeChips[i].setTextColor(if (sel) accent else RosieUiKit.TEXT_MUTED)
-            scopeChips[i].background = RosieUiKit.glassBg(
-                context,
-                fillColor = if (sel) RosieUiKit.tintedFill(accent, 34) else RosieUiKit.SURFACE_SUBTLE,
-                radiusDp = 14f,
-                strokeColor = if (sel) RosieUiKit.tintedFill(accent, 95) else RosieUiKit.STROKE_HAIRLINE,
-            )
+        listBox.removeAllViews()
+        if (activeScope == 3) {
+            renderHistoryList(hub.vaultStore.history)
+            return
         }
-
-        listContainer.removeAllViews()
-        if (showingHistory) {
-            renderHistoryList(accent)
-        } else {
-            renderVaultDocs(accent)
+        val docs = hub.vaultStore.documents.filter { doc ->
+            when (activeScope) {
+                1 -> doc.scope.equals("Private", ignoreCase = true)
+                2 -> doc.scope.equals("Shared", ignoreCase = true)
+                else -> true
+            }
         }
-    }
-
-    private fun renderVaultDocs(accent: Int) {
-        val docs = hub.vaultStore.documents.filter {
-            scopeFilter == "All" || it.scope.equals(scopeFilter, ignoreCase = true)
-        }
-        statusLine.text = if (docs.isEmpty()) statusMessage else "${docs.size} document${if (docs.size == 1) "" else "s"}"
-
         if (docs.isEmpty()) {
-            listContainer.addView(TextView(context).apply {
-                text = if (hub.connected) "Tap Search to query desktop Drop-Vault." else "Connect to desktop server to browse your vault."
-                textSize = 13.5f
-                setTextColor(RosieUiKit.TEXT_MUTED)
-                setPadding(RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 18f), 0, 0)
+            val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
+            listBox.addView(TextView(context).apply {
+                setPadding(g, RosieTokens.dp(context, 24f), g, 0)
+                text = if (hub.vaultStore.lastQuery.isBlank()) {
+                    "Search your personal Drop-Vault above, or switch to History for recent dictations."
+                } else {
+                    "No matching documents for \"${hub.vaultStore.lastQuery}\"."
+                }
+                textSize = RosieTokens.Type.BODY_SP
+                setTextColor(RosieTokens.INK_MUTED)
+                setLineSpacing(0f, 1.35f)
             })
             return
         }
-
-        for (doc in docs) {
-            val card = LinearLayout(context).apply {
-                orientation = VERTICAL
-                setPadding(RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 12f))
-                background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_GLASS, 18f)
-                layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = RosieUiKit.dp(context, 10f)
-                }
-                RosieUiKit.attachSpringTouch(this)
-                setOnClickListener { showDocumentSheet(doc) }
+        for ((i, doc) in docs.withIndex()) {
+            if (i > 0) listBox.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
+            val r = RosieRow(
+                context,
+                title = doc.title,
+                subtitle = doc.excerpt,
+                trailingText = doc.scope,
+                showChevron = true,
+            ).apply {
+                setOnClickListener { openDocumentSheet(doc) }
             }
-
-            val head = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            head.addView(TextView(context).apply {
-                text = doc.title
-                textSize = 14.5f
-                typeface = RosieUiKit.FONT_MEDIUM
-                setTextColor(RosieUiKit.TEXT_PRIMARY)
-                layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            head.addView(TextView(context).apply {
-                text = doc.scope
-                textSize = 11.5f
-                typeface = RosieUiKit.FONT_MEDIUM
-                setTextColor(if (doc.scope == "Shared") RosieUiKit.COLOR_SAGE else accent)
-            })
-            card.addView(head)
-
-            if (doc.excerpt.isNotBlank()) {
-                card.addView(TextView(context).apply {
-                    text = doc.excerpt
-                    textSize = 13f
-                    maxLines = 3
-                    setTextColor(RosieUiKit.TEXT_SECONDARY)
-                    setPadding(0, RosieUiKit.dp(context, 5f), 0, 0)
-                })
-            }
-            listContainer.addView(card)
+            listBox.addView(r)
         }
     }
 
-    private fun renderHistoryList(accent: Int) {
-        val items = hub.vaultStore.history
-        statusLine.text = if (items.isEmpty()) "No synced dictations yet" else "${items.size} recent dictations"
+    private fun renderHistoryList(items: List<VwpProtocol.HistItem>) {
         if (items.isEmpty()) {
-            listContainer.addView(RosieUiKit.actionPill(context, "Sync History", accent) {
-                hub.refreshHistory()
-            }.apply {
-                layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = RosieUiKit.dp(context, 10f)
-                }
+            val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
+            listBox.addView(TextView(context).apply {
+                setPadding(g, RosieTokens.dp(context, 24f), g, 0)
+                text = "No recent dictations synced from desktop yet."
+                textSize = RosieTokens.Type.BODY_SP
+                setTextColor(RosieTokens.INK_MUTED)
             })
             return
         }
-
-        for (item in items) {
-            val card = LinearLayout(context).apply {
-                orientation = VERTICAL
-                setPadding(RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 12f))
-                background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_GLASS, 18f)
-                layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = RosieUiKit.dp(context, 10f)
-                }
-                RosieUiKit.attachSpringTouch(this)
+        for ((i, item) in items.withIndex()) {
+            if (i > 0) listBox.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
+            val profileLabel = RosieTokens.sentenceCase(item.profile.ifBlank { "prose" })
+            val r = RosieRow(
+                context,
+                title = item.text,
+                subtitle = profileLabel,
+            ).apply {
                 setOnClickListener {
                     copyText(item.text)
                 }
+                setOnLongClickListener {
+                    onAskInChat(item.text)
+                    true
+                }
             }
-            val meta = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            meta.addView(TextView(context).apply {
-                text = item.profile.ifBlank { "prose" }.uppercase()
-                textSize = 11f
-                typeface = RosieUiKit.FONT_MEDIUM
-                setTextColor(accent)
-                layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            if (item.ts > 0L) {
-                meta.addView(TextView(context).apply {
-                    text = timeFmt.format(Date(item.ts * 1000L))
-                    textSize = 11.5f
-                    setTextColor(RosieUiKit.TEXT_MUTED)
-                })
-            }
-            card.addView(meta)
-            card.addView(TextView(context).apply {
-                text = item.text
-                textSize = 14f
-                setTextColor(RosieUiKit.TEXT_PRIMARY)
-                setPadding(0, RosieUiKit.dp(context, 5f), 0, 0)
-            })
-            listContainer.addView(card)
+            listBox.addView(r)
         }
     }
 
-    private fun showDocumentSheet(doc: VaultCacheStore.VaultDoc) {
-        val body = TextView(context).apply {
-            text = doc.fullText
-            textSize = 14f
-            setTextColor(RosieUiKit.TEXT_PRIMARY)
-            setPadding(RosieUiKit.dp(context, 20f), RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 20f), RosieUiKit.dp(context, 14f))
-        }
-        val scroll = ScrollView(context).apply { addView(body) }
-        AlertDialog.Builder(context)
-            .setTitle(doc.title)
-            .setView(scroll)
-            .setPositiveButton("Ask Rosie") { _, _ ->
-                onSendToChat("Summarize '${doc.title}': ${doc.fullText.take(400)}")
+    private fun openDocumentSheet(doc: VaultCacheStore.VaultDoc) {
+        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        RosieComponents.showBottomSheet(context, doc.title, doc.path.ifBlank { doc.scope }) { body, dismiss ->
+            body.addView(TextView(context).apply {
+                text = doc.fullText
+                textSize = RosieTokens.Type.BODY_SP
+                setTextColor(RosieTokens.INK_PRIMARY)
+                setLineSpacing(0f, 1.4f)
+                setTextIsSelectable(true)
+                setPadding(0, 0, 0, RosieTokens.dp(context, 16f))
+            })
+            body.addView(RosieComponents.hairline(context))
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, RosieTokens.dp(context, 14f), 0, 0)
             }
-            .setNeutralButton("Copy") { _, _ -> copyText(doc.fullText) }
-            .setNegativeButton("Close", null)
-            .show()
+            row.addView(RosieComponents.textAction(context, "Copy", RosieTokens.INK_SECONDARY) {
+                copyText(doc.fullText)
+                dismiss()
+            })
+            row.addView(RosieComponents.accentButton(context, "Ask Rosie", accent, solid = true) {
+                dismiss()
+                onAskInChat("Summarize my vault note '${doc.title}': ${doc.excerpt}")
+            })
+            body.addView(row)
+        }
     }
 
     private fun copyText(text: String) {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText("Rosie", text))
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Rosie", text))
+        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
     }
 }

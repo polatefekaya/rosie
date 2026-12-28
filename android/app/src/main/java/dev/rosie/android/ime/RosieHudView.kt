@@ -1180,7 +1180,8 @@ class RosieHudView(
                     textPaint.textAlign = Paint.Align.CENTER
                     val fm = textPaint.fontMetrics
                     val ty = cy - (fm.ascent + fm.descent) * 0.5f
-                    canvas.drawText(activeLang.uppercase(), cx, ty, textPaint)
+                    val langDisp = activeLang.trim().lowercase().replaceFirstChar { it.titlecase() }.ifEmpty { "En" }
+                    canvas.drawText(langDisp, cx, ty, textPaint)
                 }
                 Action.HISTORY -> {
                     tmpRect.set(cx - 7.2f * dp, cy - 7.2f * dp, cx + 7.2f * dp, cy + 7.2f * dp)

@@ -1,275 +1,390 @@
 package dev.rosie.android.ui
 
-import android.app.AlertDialog
 import android.content.Context
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import dev.rosie.android.data.WorkflowStore
+import dev.rosie.android.design.RosieComponents
+import dev.rosie.android.design.RosieRow
+import dev.rosie.android.design.RosieSegmentedBar
+import dev.rosie.android.design.RosieTokens
+import dev.rosie.android.mascot.MascotAudioFrame
 import dev.rosie.android.mascot.MascotState
 import dev.rosie.android.mascot.RosieMascotView
 import dev.rosie.android.net.VwpProtocol
 
 /**
- * Agent & Workflows Studio:
- *  - Live desktop agent monitor (Wild-Rose state orb, calm status summary, Pause/Resume/Steer/Stop)
- *  - Interactive Tier-2 Security Approval banner (`VWP_MSG_APPROVAL_REQ` / `RESP`)
- *  - Workflow Manager (create, edit, run, dry-run, stop, delete)
+ * Borderless Desktop Control Surface:
+ *  - Segmented cleanly into `Agent` · `Workflows` · `Dictate` (zero card-in-card clutter!)
+ *  - `Agent`: live Wild-Rose desktop mirror, steer/launch input, Pause / Resume / Stop, Tier-2 review
+ *  - `Workflows`: clean hairline-separated list + bottom-sheet editor & run actions
+ *  - `Dictate`: explicit opt-in **Remote Dictate to Desktop** (`VWP_FLAG_DESKTOP_MIC = true`),
+ *    strictly separated from phone chat so desktop only receives typed dictation when chosen here!
  */
 class AgentStudioView(
     context: Context,
     private val hub: RosieSessionHub,
-) : ScrollView(context) {
+    private val hasMicPermission: () -> Boolean,
+    private val requestMicPermission: () -> Unit,
+) : LinearLayout(context) {
 
     val mascotView: RosieMascotView
-    private val agentStateText: TextView
-    private val agentStatusText: TextView
-    private val agentStepText: TextView
-    private val pauseResumeBtn: TextView
-    private val steerBtn: TextView
-    private val stopBtn: TextView
-    private val goalInput: EditText
-    private val runGoalBtn: TextView
+    val dictateMascot: RosieMascotView
 
-    private val approvalCard: LinearLayout
-    private val approvalTitle: TextView
-    private val approvalDetail: TextView
-    private val approvalCodeInput: EditText
+    private val segBar: RosieSegmentedBar
+    private val agentPane: LinearLayout
+    private val workflowsPane: LinearLayout
+    private val dictatePane: LinearLayout
+
+    // Agent live controls
+    private val approvalBanner: LinearLayout
+    private val approvalSummary: TextView
+    private val agentStateText: TextView
+    private val agentGoalText: TextView
+    private val agentMetaText: TextView
+    private val taskInputWrap: LinearLayout
+    private val pauseBtn: TextView
+    private val resumeBtn: TextView
+    private val stopBtn: TextView
+    private val runBtn: TextView
+
+    // Workflows
     private val workflowsList: LinearLayout
 
+    // Remote Dictate
+    private val dictateStatusLabel: TextView
+    private val dictateActionBtn: TextView
+    private val dictateLastText: TextView
+
+    private var activeSegment: Int = 0
+    private var parentActive: Boolean = false
+
     init {
-        isFillViewport = true
-        isVerticalScrollBarEnabled = false
+        orientation = LinearLayout.VERTICAL
         layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
 
-        val root = LinearLayout(context).apply {
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
+
+        segBar = RosieSegmentedBar(context, listOf("Agent", "Workflows", "Dictate")) { idx ->
+            switchSegment(idx)
+        }
+        addView(segBar)
+
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            isFillViewport = true
+            layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val stack = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(
-                RosieUiKit.dp(context, 16f),
-                RosieUiKit.dp(context, 8f),
-                RosieUiKit.dp(context, 16f),
-                RosieUiKit.dp(context, 24f),
-            )
         }
 
-        // 1. Interactive Tier-2 Approval Card (shown whenever server requests approval)
-        approvalCard = LinearLayout(context).apply {
+        // ==================== 1. AGENT PANE ====================
+        agentPane = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(RosieUiKit.dp(context, 16f), RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 16f), RosieUiKit.dp(context, 14f))
-            background = RosieUiKit.glassBg(
-                context,
-                fillColor = RosieUiKit.tintedFill(RosieUiKit.COLOR_AMBER, 32),
-                radiusDp = 20f,
-                strokeColor = RosieUiKit.tintedFill(RosieUiKit.COLOR_AMBER, 130),
-            )
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = RosieUiKit.dp(context, 14f) }
-        }
-        approvalTitle = TextView(context).apply {
-            textSize = 14.5f
-            typeface = RosieUiKit.FONT_MEDIUM
-            setTextColor(RosieUiKit.COLOR_AMBER)
-        }
-        approvalDetail = TextView(context).apply {
-            textSize = 13f
-            setTextColor(RosieUiKit.TEXT_PRIMARY)
-            setPadding(0, RosieUiKit.dp(context, 4f), 0, RosieUiKit.dp(context, 10f))
-        }
-        approvalCodeInput = EditText(context).apply {
-            hint = "Confirmation code"
-            setHintTextColor(RosieUiKit.TEXT_MUTED)
-            setTextColor(RosieUiKit.TEXT_PRIMARY)
-            typeface = RosieUiKit.FONT_MONO
-            textSize = 14f
-            isSingleLine = true
-            setPadding(RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 8f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 8f))
-            background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_ELEVATED, 12f)
-        }
-        val approvalBtns = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, RosieUiKit.dp(context, 10f), 0, 0)
-        }
-        approvalBtns.addView(RosieUiKit.actionPill(context, "Approve", RosieUiKit.COLOR_SAGE, filled = true) {
-            hub.submitApproval(true, approvalCodeInput.text.toString())
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = RosieUiKit.dp(context, 8f)
-            }
-        })
-        approvalBtns.addView(RosieUiKit.actionPill(context, "Deny", RosieUiKit.COLOR_CORAL) {
-            hub.submitApproval(false, "")
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        approvalCard.addView(approvalTitle)
-        approvalCard.addView(approvalDetail)
-        approvalCard.addView(approvalCodeInput)
-        approvalCard.addView(approvalBtns)
-        root.addView(approvalCard)
-
-        // 2. Live Desktop Agent Monitor Card
-        val monitorCard = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(RosieUiKit.dp(context, 16f), RosieUiKit.dp(context, 16f), RosieUiKit.dp(context, 16f), RosieUiKit.dp(context, 16f))
-            background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_GLASS, 22f)
+            setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 24f))
         }
 
-        val headerRow = LinearLayout(context).apply {
+        approvalBanner = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(g, RosieTokens.dp(context, 10f), g, RosieTokens.dp(context, 10f))
+            visibility = GONE
+        }
+        approvalSummary = TextView(context).apply {
+            textSize = 14f
+            typeface = RosieTokens.Type.MEDIUM
+            setTextColor(RosieTokens.AMBER)
+            layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        approvalBanner.addView(approvalSummary)
+        approvalBanner.addView(RosieComponents.textAction(context, "Review", RosieTokens.AMBER) {
+            hub.pendingApproval?.let { openApprovalSheet(it) }
+        })
+        agentPane.addView(approvalBanner)
+
+        // Live Wild-Rose desktop mirror in open obsidian space
+        val hero = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(g, RosieTokens.dp(context, 12f), g, RosieTokens.dp(context, 14f))
         }
         mascotView = RosieMascotView(context).apply {
-            radiusFraction = 0.38f
+            radiusFraction = 0.36f
             haloAlpha = 0.28f
-            layoutParams = LinearLayout.LayoutParams(RosieUiKit.dp(context, 52f), RosieUiKit.dp(context, 52f)).apply {
-                marginEnd = RosieUiKit.dp(context, 12f)
-            }
-        }
-        val titleCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         agentStateText = TextView(context).apply {
             text = "Idle"
-            textSize = 16f
-            typeface = RosieUiKit.FONT_MEDIUM
-            setTextColor(RosieUiKit.TEXT_PRIMARY)
+            textSize = RosieTokens.Type.TITLE_SP
+            typeface = RosieTokens.Type.MEDIUM
+            setTextColor(RosieTokens.INK_PRIMARY)
+            gravity = Gravity.CENTER
+            setPadding(0, RosieTokens.dp(context, 6f), 0, RosieTokens.dp(context, 2f))
         }
-        agentStatusText = TextView(context).apply {
-            text = "Ready for desktop goals"
-            textSize = 13f
-            setTextColor(RosieUiKit.TEXT_SECONDARY)
-            setPadding(0, RosieUiKit.dp(context, 2f), 0, 0)
+        agentGoalText = TextView(context).apply {
+            text = "No active desktop task"
+            textSize = RosieTokens.Type.SUBTITLE_SP
+            typeface = RosieTokens.Type.REGULAR
+            setTextColor(RosieTokens.INK_SECONDARY)
+            gravity = Gravity.CENTER
         }
-        titleCol.addView(agentStateText)
-        titleCol.addView(agentStatusText)
-
-        agentStepText = TextView(context).apply {
+        agentMetaText = TextView(context).apply {
             text = ""
-            textSize = 12f
-            typeface = RosieUiKit.FONT_MONO
-            setTextColor(RosieUiKit.TEXT_MUTED)
+            textSize = RosieTokens.Type.CAPTION_SP
+            typeface = RosieTokens.Type.MONO
+            setTextColor(RosieTokens.INK_MUTED)
+            gravity = Gravity.CENTER
+            setPadding(0, RosieTokens.dp(context, 4f), 0, 0)
+            visibility = GONE
         }
-        headerRow.addView(mascotView)
-        headerRow.addView(titleCol)
-        headerRow.addView(agentStepText)
-        monitorCard.addView(headerRow)
+        hero.addView(mascotView, LayoutParams(RosieTokens.dp(context, 84f), RosieTokens.dp(context, 84f)))
+        hero.addView(agentStateText)
+        hero.addView(agentGoalText)
+        hero.addView(agentMetaText)
+        agentPane.addView(hero)
 
-        // Agent controls: Pause/Resume, Steer, Stop
+        // Quiet inline transport actions
         val controlsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, RosieUiKit.dp(context, 14f), 0, RosieUiKit.dp(context, 12f))
+            gravity = Gravity.CENTER
+            setPadding(g, RosieTokens.dp(context, 4f), g, RosieTokens.dp(context, 16f))
         }
-        pauseResumeBtn = RosieUiKit.actionPill(context, "Pause") {
-            val isPaused = hub.agentSnap.state == VwpProtocol.AGENT_PAUSED
-            hub.sendAgentCommand(if (isPaused) "resume" else "pause")
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = RosieUiKit.dp(context, 8f)
-            }
+        pauseBtn = RosieComponents.textAction(context, "Pause", RosieTokens.INK_SECONDARY) {
+            hub.sendAgentCommand("pause")
         }
-        steerBtn = RosieUiKit.actionPill(context, "Steer") { showSteerDialog() }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = RosieUiKit.dp(context, 8f)
-            }
+        resumeBtn = RosieComponents.textAction(context, "Resume", RosieTokens.SAGE) {
+            hub.sendAgentCommand("resume")
         }
-        stopBtn = RosieUiKit.actionPill(context, "Stop", RosieUiKit.COLOR_CORAL) {
+        stopBtn = RosieComponents.textAction(context, "Stop", RosieTokens.CORAL) {
             hub.sendAgentCommand("stop")
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        controlsRow.addView(pauseResumeBtn)
-        controlsRow.addView(steerBtn)
+        controlsRow.addView(pauseBtn)
+        controlsRow.addView(resumeBtn)
         controlsRow.addView(stopBtn)
-        monitorCard.addView(controlsRow)
+        agentPane.addView(controlsRow)
+        agentPane.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
 
-        // Quick Mission Launcher
-        val launchRow = LinearLayout(context).apply {
+        // Direct task / steer composer
+        agentPane.addView(RosieComponents.sectionHeader(context, "Run or steer on desktop"))
+        val inputArea = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(g, 0, g, RosieTokens.dp(context, 12f))
+        }
+        taskInputWrap = RosieComponents.underlineInput(
+            context,
+            hintText = "Describe a desktop goal or steering note",
+            accentColor = RosiePalettes.accentColor(hub.cfg.palette),
+            singleLine = false,
+        )
+        inputArea.addView(taskInputWrap)
+        val submitRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(RosieUiKit.dp(context, 10f), RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 6f), RosieUiKit.dp(context, 4f))
-            background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_ELEVATED, 18f)
+            gravity = Gravity.END
+            setPadding(0, RosieTokens.dp(context, 12f), 0, 0)
         }
-        goalInput = EditText(context).apply {
-            hint = "Run desktop goal"
-            setHintTextColor(RosieUiKit.TEXT_MUTED)
-            setTextColor(RosieUiKit.TEXT_PRIMARY)
-            textSize = 14f
-            isSingleLine = true
-            background = null
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        runGoalBtn = RosieUiKit.actionPill(context, "Run", RosiePalettes.accentColor(hub.cfg.palette), filled = true) {
-            val g = goalInput.text.toString().trim()
-            if (g.isNotEmpty()) {
-                goalInput.setText("")
-                hub.sendAgentCommand("run", g)
+        runBtn = RosieComponents.accentButton(
+            context,
+            label = "Run on desktop",
+            accentColor = RosiePalettes.accentColor(hub.cfg.palette),
+            solid = true,
+        ) {
+            val edit = RosieComponents.extractInput(taskInputWrap)
+            val txt = edit.text.toString().trim()
+            if (txt.isEmpty()) return@accentButton
+            val busy = hub.agentSnap.state == VwpProtocol.AGENT_RUNNING || hub.agentSnap.state == VwpProtocol.AGENT_PAUSED
+            val cmd = if (busy) "steer" else "run"
+            if (hub.sendAgentCommand(cmd, txt)) {
+                edit.setText("")
+                mascotView.jiggle(0.65)
+                Toast.makeText(context, if (busy) "Steered desktop agent" else "Started on desktop", Toast.LENGTH_SHORT).show()
             }
         }
-        launchRow.addView(goalInput)
-        launchRow.addView(runGoalBtn)
-        monitorCard.addView(launchRow)
-        root.addView(monitorCard)
+        submitRow.addView(runBtn)
+        inputArea.addView(submitRow)
+        agentPane.addView(inputArea)
 
-        // 3. Workflows Section Header + New Button
-        val wfHeader = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, RosieUiKit.dp(context, 14f), 0, RosieUiKit.dp(context, 6f))
+        // ==================== 2. WORKFLOWS PANE ====================
+        workflowsPane = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = GONE
+            setPadding(0, RosieTokens.dp(context, 6f), 0, RosieTokens.dp(context, 24f))
         }
-        wfHeader.addView(TextView(context).apply {
-            text = "WORKFLOWS"
-            textSize = 11f
-            letterSpacing = 0.12f
-            typeface = RosieUiKit.FONT_MEDIUM
-            setTextColor(RosieUiKit.TEXT_MUTED)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        wfHeader.addView(RosieUiKit.actionPill(context, "+ New") { showWorkflowEditor(null) })
-        root.addView(wfHeader)
-
+        workflowsPane.addView(
+            RosieComponents.sectionHeader(
+                context,
+                title = "Saved workflows",
+                actionLabel = "New",
+                accentColor = RosiePalettes.accentColor(hub.cfg.palette),
+                topPaddingDp = 14f,
+            ) { openWorkflowEditor(null) },
+        )
         workflowsList = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
-        root.addView(workflowsList)
+        workflowsPane.addView(workflowsList)
 
-        addView(root)
+        // ==================== 3. EXPLICIT REMOTE DICTATE PANE ====================
+        dictatePane = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = GONE
+            setPadding(g, RosieTokens.dp(context, 26f), g, RosieTokens.dp(context, 24f))
+        }
+        dictateMascot = RosieMascotView(context).apply {
+            radiusFraction = 0.38f
+            haloAlpha = 0.34f
+            onMascotTap = { toggleRemoteDictate() }
+        }
+        dictateStatusLabel = TextView(context).apply {
+            text = "Dictate directly into your desktop cursor"
+            textSize = RosieTokens.Type.BODY_SP
+            typeface = RosieTokens.Type.REGULAR
+            setTextColor(RosieTokens.INK_SECONDARY)
+            gravity = Gravity.CENTER
+            setPadding(0, RosieTokens.dp(context, 10f), 0, RosieTokens.dp(context, 18f))
+        }
+        dictateActionBtn = RosieComponents.accentButton(
+            context,
+            label = "Start desktop dictation",
+            accentColor = RosiePalettes.accentColor(hub.cfg.palette),
+            solid = true,
+        ) { toggleRemoteDictate() }
+        dictatePane.addView(dictateMascot, LayoutParams(RosieTokens.dp(context, 124f), RosieTokens.dp(context, 124f)))
+        dictatePane.addView(dictateStatusLabel)
+        dictatePane.addView(dictateActionBtn)
+
+        dictatePane.addView(View(context).apply {
+            layoutParams = LayoutParams(1, RosieTokens.dp(context, 26f))
+        })
+        dictatePane.addView(RosieComponents.hairline(context))
+
+        dictateLastText = TextView(context).apply {
+            text = "Spoken text here types straight into your active desktop window without entering phone chat."
+            textSize = RosieTokens.Type.SUBTITLE_SP
+            typeface = RosieTokens.Type.REGULAR
+            setTextColor(RosieTokens.INK_MUTED)
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.35f)
+            setPadding(0, RosieTokens.dp(context, 16f), 0, 0)
+        }
+        dictatePane.addView(dictateLastText)
+
+        stack.addView(agentPane)
+        stack.addView(workflowsPane)
+        stack.addView(dictatePane)
+        scroll.addView(stack)
+        addView(scroll)
+
         refreshTheme()
         renderAgentSnap(hub.agentSnap)
-        renderApproval(hub.pendingApproval)
         renderWorkflows()
+    }
+
+    fun setSurfaceActive(active: Boolean) {
+        parentActive = active
+        syncMascotActivity()
+    }
+
+    private fun syncMascotActivity() {
+        mascotView.setActive(parentActive && activeSegment == 0)
+        dictateMascot.setActive(parentActive && activeSegment == 2)
+    }
+
+    private fun switchSegment(idx: Int) {
+        activeSegment = idx
+        agentPane.visibility = if (idx == 0) VISIBLE else GONE
+        workflowsPane.visibility = if (idx == 1) VISIBLE else GONE
+        dictatePane.visibility = if (idx == 2) VISIBLE else GONE
+        syncMascotActivity()
+    }
+
+    fun feedAudio(frame: MascotAudioFrame) {
+        if (activeSegment == 2) dictateMascot.feedAudio(frame)
+    }
+
+    fun onMascotUpdate(state: MascotState, whisper: String) {
+        if (hub.micTarget == RosieSessionHub.MicTarget.REMOTE_DICTATE || activeSegment == 2) {
+            dictateMascot.setState(state)
+            refreshDictateUi(whisper)
+        }
+    }
+
+    fun onRemoteDictationResult(text: String) {
+        dictateLastText.text = "Typed on desktop:\n\"$text\""
+        dictateLastText.setTextColor(RosieTokens.INK_PRIMARY)
+        refreshDictateUi("Typed on desktop")
+    }
+
+    private fun toggleRemoteDictate() {
+        if (!hasMicPermission()) {
+            requestMicPermission()
+            return
+        }
+        if (hub.micTarget == RosieSessionHub.MicTarget.REMOTE_DICTATE) {
+            hub.stopMicCapture(cancel = false)
+        } else {
+            dictateMascot.triggerWake()
+            hub.startRemoteDictate()
+        }
+        refreshDictateUi(null)
+    }
+
+    private fun refreshDictateUi(overrideHint: String?) {
+        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        val live = hub.micTarget == RosieSessionHub.MicTarget.REMOTE_DICTATE
+        dictateActionBtn.text = if (live) "Stop & type on desktop" else "Start desktop dictation"
+        dictateActionBtn.background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(if (live) RosieTokens.CORAL else accent)
+            cornerRadius = RosieTokens.dpf(context, 20f)
+        }
+        dictateStatusLabel.text = overrideHint ?: if (live) "Listening — typing to desktop" else "Dictate directly into your desktop cursor"
     }
 
     fun refreshTheme() {
         val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        segBar.setAccentColor(accent)
         mascotView.setTheme(hub.cfg.palette)
         mascotView.setPersonalityName(hub.cfg.mascotPersonality)
-        runGoalBtn.background = RosieUiKit.pillBg(context, accent, 18f)
+        dictateMascot.setTheme(hub.cfg.palette)
+        dictateMascot.setPersonalityName(hub.cfg.mascotPersonality)
+        runBtn.background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(accent)
+            cornerRadius = RosieTokens.dpf(context, 20f)
+        }
+        refreshDictateUi(null)
         renderWorkflows()
     }
 
     fun renderAgentSnap(snap: VwpProtocol.AgentSnapMsg) {
-        agentStateText.text = VwpProtocol.agentStateName(snap.state)
-        agentStatusText.text = snap.statusLine.ifBlank {
-            snap.promptText.ifBlank { snap.lastNotice.ifBlank { "Ready for desktop goals" } }
+        val stateName = VwpProtocol.agentStateName(snap.state)
+        agentStateText.text = stateName
+        agentGoalText.text = snap.statusLine.ifBlank { "No active desktop task" }
+        val meta = buildString {
+            if (snap.step > 0) append("Step ${snap.step}/${snap.maxSteps.coerceAtLeast(snap.step)}")
+            if (snap.channel.isNotBlank()) {
+                if (isNotEmpty()) append(" · ")
+                append(snap.channel)
+            }
         }
-        agentStepText.text = if (snap.maxSteps > 0 && snap.step > 0) "${snap.step}/${snap.maxSteps}" else ""
-        pauseResumeBtn.text = if (snap.state == VwpProtocol.AGENT_PAUSED) "Resume" else "Pause"
+        agentMetaText.text = meta
+        agentMetaText.visibility = if (meta.isEmpty()) GONE else VISIBLE
+
+        val busy = snap.state == VwpProtocol.AGENT_RUNNING || snap.state == VwpProtocol.AGENT_PAUSED
+        runBtn.text = if (busy) "Steer agent" else "Run on desktop"
+        pauseBtn.visibility = if (snap.state == VwpProtocol.AGENT_RUNNING) VISIBLE else GONE
+        resumeBtn.visibility = if (snap.state == VwpProtocol.AGENT_PAUSED) VISIBLE else GONE
+        stopBtn.visibility = if (busy || snap.state == VwpProtocol.AGENT_CONFIRMING) VISIBLE else GONE
 
         val mState = when (snap.state) {
-            VwpProtocol.AGENT_RUNNING, VwpProtocol.AGENT_WATCHING -> MascotState.POLISHING
+            VwpProtocol.AGENT_RUNNING -> MascotState.POLISHING
             VwpProtocol.AGENT_PAUSED -> MascotState.PAUSED
             VwpProtocol.AGENT_CONFIRMING, VwpProtocol.AGENT_FAILED -> MascotState.ALERT
-            VwpProtocol.AGENT_ASKING -> MascotState.LISTENING
             VwpProtocol.AGENT_DONE -> MascotState.SENT
-            VwpProtocol.AGENT_STOPPED -> MascotState.CANCELLED
             else -> MascotState.IDLE
         }
         mascotView.setState(mState)
@@ -277,168 +392,167 @@ class AgentStudioView(
 
     fun renderApproval(req: VwpProtocol.ApprovalReqMsg?) {
         if (req == null) {
-            approvalCard.visibility = View.GONE
+            approvalBanner.visibility = GONE
             return
         }
-        approvalCard.visibility = View.VISIBLE
-        approvalTitle.text = "Tier-2 Approval · ${req.action}"
-        approvalDetail.text = buildString {
-            if (req.target.isNotBlank()) append(req.target)
-            if (req.detail.isNotBlank()) {
-                if (isNotEmpty()) append("\n")
-                append(req.detail)
+        approvalSummary.text = "Approval needed · ${req.action}"
+        approvalBanner.visibility = VISIBLE
+    }
+
+    private fun openApprovalSheet(req: VwpProtocol.ApprovalReqMsg) {
+        RosieComponents.showBottomSheet(context, "Tier-2 approval", req.action) { body, dismiss ->
+            if (req.target.isNotBlank() || req.detail.isNotBlank()) {
+                body.addView(TextView(context).apply {
+                    text = listOf(req.target, req.detail).filter { it.isNotBlank() }.joinToString("\n")
+                    textSize = RosieTokens.Type.SUBTITLE_SP
+                    setTextColor(RosieTokens.INK_SECONDARY)
+                    setPadding(0, 0, 0, RosieTokens.dp(context, 12f))
+                })
             }
-            if (req.tier2Code.isNotBlank()) {
-                append("\nCode: ${req.tier2Code}")
+            val codeWrap = RosieComponents.underlineInput(
+                context,
+                hintText = "Confirmation code",
+                initial = req.tier2Code,
+                accentColor = RosieTokens.AMBER,
+            )
+            body.addView(codeWrap)
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, RosieTokens.dp(context, 18f), 0, 0)
             }
+            row.addView(RosieComponents.textAction(context, "Deny", RosieTokens.CORAL) {
+                hub.submitApproval(false, "")
+                dismiss()
+            })
+            row.addView(RosieComponents.accentButton(context, "Approve", RosieTokens.SAGE, solid = true) {
+                hub.submitApproval(true, RosieComponents.extractInput(codeWrap).text.toString())
+                dismiss()
+            })
+            body.addView(row)
         }
-        approvalCodeInput.setText(req.tier2Code)
     }
 
     fun renderWorkflows() {
         workflowsList.removeAllViews()
+        val items = hub.workflowStore.list()
+        if (items.isEmpty()) {
+            workflowsList.addView(TextView(context).apply {
+                val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
+                setPadding(g, RosieTokens.dp(context, 24f), g, 0)
+                text = "No workflows saved yet."
+                textSize = RosieTokens.Type.BODY_SP
+                setTextColor(RosieTokens.INK_MUTED)
+            })
+            return
+        }
+        for ((i, wf) in items.withIndex()) {
+            if (i > 0) workflowsList.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
+            val r = RosieRow(
+                context,
+                title = wf.name,
+                subtitle = wf.steps,
+                trailingText = wf.schedule,
+                showChevron = true,
+            ).apply {
+                setOnClickListener { openWorkflowActions(wf) }
+            }
+            workflowsList.addView(r)
+        }
+    }
+
+    private fun openWorkflowActions(wf: WorkflowStore.WorkflowItem) {
         val accent = RosiePalettes.accentColor(hub.cfg.palette)
-        for (wf in hub.workflowStore.list()) {
-            val card = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 12f))
-                background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_GLASS, 18f)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = RosieUiKit.dp(context, 10f) }
-            }
-
-            val top = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            top.addView(TextView(context).apply {
-                text = wf.name
-                textSize = 15f
-                typeface = RosieUiKit.FONT_MEDIUM
-                setTextColor(RosieUiKit.TEXT_PRIMARY)
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            top.addView(TextView(context).apply {
-                text = wf.schedule
-                textSize = 12f
-                setTextColor(RosieUiKit.TEXT_MUTED)
-            })
-            card.addView(top)
-
-            card.addView(TextView(context).apply {
+        RosieComponents.showBottomSheet(context, wf.name, wf.schedule) { body, dismiss ->
+            body.addView(TextView(context).apply {
                 text = wf.steps
-                textSize = 13f
-                setTextColor(RosieUiKit.TEXT_SECONDARY)
-                setPadding(0, RosieUiKit.dp(context, 4f), 0, RosieUiKit.dp(context, 10f))
+                textSize = RosieTokens.Type.BODY_SP
+                setTextColor(RosieTokens.INK_SECONDARY)
+                setLineSpacing(0f, 1.32f)
+                setPadding(0, 0, 0, RosieTokens.dp(context, 14f))
             })
+            body.addView(RosieComponents.hairline(context))
+            body.addView(RosieRow(context, "Run on desktop", "Execute live via Rosie server").apply {
+                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
+                titleView.setTextColor(accent)
+                setOnClickListener {
+                    if (hub.sendAgentCommand("run", hub.workflowStore.buildGoal(wf, dryRun = false))) {
+                        hub.workflowStore.markStatus(wf.id, "Running")
+                        renderWorkflows()
+                        Toast.makeText(context, "Started ${wf.name}", Toast.LENGTH_SHORT).show()
+                    }
+                    dismiss()
+                }
+            })
+            body.addView(RosieComponents.hairline(context))
+            body.addView(RosieRow(context, "Dry run", "Preview steps without clicking").apply {
+                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
+                setOnClickListener {
+                    if (hub.sendAgentCommand("run", hub.workflowStore.buildGoal(wf, dryRun = true))) {
+                        hub.workflowStore.markStatus(wf.id, "Dry run")
+                        renderWorkflows()
+                    }
+                    dismiss()
+                }
+            })
+            body.addView(RosieComponents.hairline(context))
+            body.addView(RosieRow(context, "Edit workflow").apply {
+                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
+                setOnClickListener {
+                    dismiss()
+                    openWorkflowEditor(wf)
+                }
+            })
+            body.addView(RosieComponents.hairline(context))
+            body.addView(RosieRow(context, "Delete").apply {
+                setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
+                titleView.setTextColor(RosieTokens.CORAL)
+                setOnClickListener {
+                    hub.workflowStore.delete(wf.id)
+                    renderWorkflows()
+                    dismiss()
+                }
+            })
+        }
+    }
 
-            val actions = LinearLayout(context).apply {
+    private fun openWorkflowEditor(existing: WorkflowStore.WorkflowItem?) {
+        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        RosieComponents.showBottomSheet(
+            context,
+            title = if (existing == null) "New workflow" else "Edit workflow",
+        ) { body, dismiss ->
+            val nameWrap = RosieComponents.underlineInput(context, "Name", existing?.name ?: "", accent)
+            val stepsWrap = RosieComponents.underlineInput(context, "Steps to run", existing?.steps ?: "", accent, singleLine = false)
+            val schedWrap = RosieComponents.underlineInput(context, "Schedule (e.g. Manual or 08:00 Daily)", existing?.schedule ?: "Manual", accent)
+            body.addView(nameWrap)
+            body.addView(stepsWrap)
+            body.addView(schedWrap)
+            val btns = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                gravity = Gravity.END
+                setPadding(0, RosieTokens.dp(context, 18f), 0, 0)
             }
-            actions.addView(RosieUiKit.actionPill(context, "Run", accent) {
-                val goal = hub.workflowStore.buildGoal(wf, dryRun = false)
-                hub.workflowStore.markStatus(wf.id, "Running")
-                hub.sendAgentCommand("run", goal)
-                renderWorkflows()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = RosieUiKit.dp(context, 8f)
-                }
-            })
-            actions.addView(RosieUiKit.actionPill(context, "Dry Run") {
-                val goal = hub.workflowStore.buildGoal(wf, dryRun = true)
-                hub.workflowStore.markStatus(wf.id, "Dry Run")
-                hub.sendAgentCommand("run", goal)
-                renderWorkflows()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = RosieUiKit.dp(context, 8f)
-                }
-            })
-            actions.addView(RosieUiKit.actionPill(context, "Edit") {
-                showWorkflowEditor(wf)
-            })
-            val sp = View(context).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
-            actions.addView(sp)
-            actions.addView(TextView(context).apply {
-                text = wf.lastStatus
-                textSize = 11.5f
-                setTextColor(RosieUiKit.TEXT_MUTED)
-            })
-            card.addView(actions)
-            workflowsList.addView(card)
-        }
-    }
-
-    private fun showSteerDialog() {
-        val edit = EditText(context).apply { hint = "Steering instruction" }
-        AlertDialog.Builder(context)
-            .setTitle("Steer Agent")
-            .setView(edit)
-            .setPositiveButton("Send") { _, _ ->
-                val s = edit.text.toString().trim()
-                if (s.isNotEmpty()) hub.sendAgentCommand("steer", s)
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showWorkflowEditor(existing: WorkflowStore.WorkflowItem?) {
-        val wrap = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(RosieUiKit.dp(context, 18f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 18f), 0)
-        }
-        val nameIn = EditText(context).apply {
-            hint = "Name"
-            setText(existing?.name ?: "")
-        }
-        val trigIn = EditText(context).apply {
-            hint = "Voice trigger"
-            setText(existing?.trigger ?: "")
-        }
-        val schedIn = EditText(context).apply {
-            hint = "Schedule (e.g. Manual, 08:00 Daily)"
-            setText(existing?.schedule ?: "Manual")
-        }
-        val stepsIn = EditText(context).apply {
-            hint = "Steps"
-            minLines = 2
-            setText(existing?.steps ?: "")
-        }
-        wrap.addView(nameIn)
-        wrap.addView(trigIn)
-        wrap.addView(schedIn)
-        wrap.addView(stepsIn)
-
-        val dlg = AlertDialog.Builder(context)
-            .setTitle(if (existing == null) "New Workflow" else "Edit Workflow")
-            .setView(wrap)
-            .setPositiveButton("Save") { _, _ ->
-                val name = nameIn.text.toString().trim()
-                val steps = stepsIn.text.toString().trim()
-                if (name.isNotEmpty() && steps.isNotEmpty()) {
+            btns.addView(RosieComponents.textAction(context, "Cancel", RosieTokens.INK_SECONDARY) { dismiss() })
+            btns.addView(RosieComponents.accentButton(context, "Save", accent, solid = true) {
+                val nm = RosieComponents.extractInput(nameWrap).text.toString().trim()
+                val st = RosieComponents.extractInput(stepsWrap).text.toString().trim()
+                val sc = RosieComponents.extractInput(schedWrap).text.toString().trim().ifEmpty { "Manual" }
+                if (nm.isNotEmpty() && st.isNotEmpty()) {
                     hub.workflowStore.upsert(
                         WorkflowStore.WorkflowItem(
                             id = existing?.id ?: "",
-                            name = name,
-                            trigger = trigIn.text.toString().trim(),
-                            steps = steps,
-                            schedule = schedIn.text.toString().trim().ifEmpty { "Manual" },
-                        )
+                            name = nm,
+                            trigger = existing?.trigger ?: nm,
+                            steps = st,
+                            schedule = sc,
+                        ),
                     )
                     renderWorkflows()
+                    dismiss()
                 }
-            }
-            .setNegativeButton("Cancel", null)
-        if (existing != null) {
-            dlg.setNeutralButton("Delete") { _, _ ->
-                hub.workflowStore.delete(existing.id)
-                renderWorkflows()
-            }
+            })
+            body.addView(btns)
         }
-        dlg.show()
     }
 }

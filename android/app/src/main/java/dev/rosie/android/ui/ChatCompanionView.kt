@@ -1,26 +1,38 @@
 package dev.rosie.android.ui
 
-import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import dev.rosie.android.data.ChatSessionStore
+import dev.rosie.android.design.RosieComponents
+import dev.rosie.android.design.RosieRow
+import dev.rosie.android.design.RosieStatusDot
+import dev.rosie.android.design.RosieTokens
+import dev.rosie.android.design.RosieToggle
 import dev.rosie.android.mascot.MascotAudioFrame
 import dev.rosie.android.mascot.MascotState
 import dev.rosie.android.mascot.RosieMascotView
-import dev.rosie.android.net.VwpProtocol
 
 /**
- * Multi-window Voice & Text Chat workspace centered on the living Wild-Rose mascot.
- * Zero raw markdown clutter, instant window switching, voice-to-chat, and TTS replay.
+ * Borderless, cardless, mascot-first Chat surface.
+ *
+ *  - Living Wild-Rose mascot breathing directly on obsidian canvas (expands in empty state,
+ *    gracefully compacts to a quiet live header presence once conversation begins)
+ *  - Zero bubbles-in-cards or nested gray containers: user messages float cleanly right-aligned,
+ *    Rosie replies render as calm editorial prose directly on obsidian with 1-tap TTS replay
+ *  - Incremental DOM diffing (only appends newly arrived messages unless thread switches/clears)
+ *  - Voice-to-chat strictly phone-local (`desktopMic = false`) — desktop NEVER wakes or repeats!
  */
 class ChatCompanionView(
     context: Context,
@@ -29,244 +41,175 @@ class ChatCompanionView(
     private val hasMicPermission: () -> Boolean,
 ) : LinearLayout(context) {
 
-    private val windowPill: TextView
-    private val incognitoPill: TextView
-    private val newWindowBtn: TextView
     val mascotView: RosieMascotView
+
+    private val threadTitleBtn: TextView
+    private val incognitoDot: RosieStatusDot
+    private val heroWrap: LinearLayout
     private val whisperLabel: TextView
-    private val quickChipsRow: LinearLayout
-    private val messagesScroll: ScrollView
-    private val messagesContainer: LinearLayout
-    private val inputField: EditText
+    private val scrollView: ScrollView
+    private val messageList: LinearLayout
+    private val composerInput: EditText
     private val micBtn: TextView
     private val sendBtn: TextView
 
-    private val quickPrompts = listOf(
-        "Summarize" to "Summarize my latest notes",
-        "Screen" to "Look at my desktop screen and tell me what is open",
-        "Home" to "Check my smart home lights",
-        "Vault" to "Search my vault for recent items",
-    )
+    private var renderedWindowId: String = ""
+    private var renderedMessageCount: Int = -1
+    private var lastCompactMode: Boolean? = null
 
     init {
-        orientation = VERTICAL
+        orientation = LinearLayout.VERTICAL
         layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
 
-        // 1. Slim Window Switcher & Incognito Bar
-        val topRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
+
+        // Quiet borderless thread selector bar
+        val topStrip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(RosieUiKit.dp(context, 16f), RosieUiKit.dp(context, 6f), RosieUiKit.dp(context, 16f), RosieUiKit.dp(context, 6f))
+            setPadding(g, RosieTokens.dp(context, 4f), g, RosieTokens.dp(context, 6f))
         }
-
-        windowPill = TextView(context).apply {
-            textSize = 13.5f
-            typeface = RosieUiKit.FONT_MEDIUM
-            setTextColor(RosieUiKit.TEXT_PRIMARY)
-            setPadding(RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 7f), RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 7f))
-            background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_ELEVATED, 18f)
-            RosieUiKit.attachSpringTouch(this)
-            setOnClickListener { showWindowManagerDialog() }
+        incognitoDot = RosieStatusDot(context).apply {
+            setColor(RosieTokens.INCOGNITO)
+            visibility = GONE
+            (layoutParams as LayoutParams).rightMargin = RosieTokens.dp(context, 6f)
         }
-
-        newWindowBtn = TextView(context).apply {
-            text = "+"
-            textSize = 16f
-            gravity = Gravity.CENTER
-            typeface = RosieUiKit.FONT_MEDIUM
-            setTextColor(RosieUiKit.TEXT_SECONDARY)
-            setPadding(RosieUiKit.dp(context, 11f), RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 11f), RosieUiKit.dp(context, 4f))
-            background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_SUBTLE, 18f)
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = RosieUiKit.dp(context, 8f)
-            }
-            RosieUiKit.attachSpringTouch(this)
-            setOnClickListener {
-                hub.chatStore.createWindow()
-                renderMessages()
-            }
+        threadTitleBtn = TextView(context).apply {
+            text = "Rosie  ▾"
+            textSize = 14f
+            typeface = RosieTokens.Type.MEDIUM
+            setTextColor(RosieTokens.INK_SECONDARY)
+            setPadding(0, RosieTokens.dp(context, 6f), RosieTokens.dp(context, 10f), RosieTokens.dp(context, 6f))
+            background = RosieComponents.borderlessRipple(context)
+            setOnClickListener { openThreadsSheet() }
         }
-
-        val spacer = View(context).apply {
+        topStrip.addView(incognitoDot)
+        topStrip.addView(threadTitleBtn)
+        topStrip.addView(View(context).apply {
             layoutParams = LayoutParams(0, 1, 1f)
-        }
+        })
+        topStrip.addView(RosieComponents.textAction(context, "New", RosieTokens.INK_SECONDARY) {
+            hub.chatStore.createWindow(incognito = hub.cfg.incognito)
+            renderMessages(forceRebuild = true)
+        })
+        addView(topStrip)
 
-        incognitoPill = TextView(context).apply {
-            textSize = 12f
-            typeface = RosieUiKit.FONT_MEDIUM
-            setPadding(RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 6f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 6f))
-            RosieUiKit.attachSpringTouch(this)
-            setOnClickListener {
-                val cur = hub.chatStore.activeWindow()
-                val next = !cur.incognito
-                hub.chatStore.setWindowIncognito(cur.id, next)
-                hub.updateConfig({ it.copy(incognito = next) })
-                renderMessages()
-            }
-        }
-
-        topRow.addView(windowPill)
-        topRow.addView(newWindowBtn)
-        topRow.addView(spacer)
-        topRow.addView(incognitoPill)
-        addView(topRow)
-
-        // 2. Interactive Wild-Rose Hero Header (adapts smoothly to empty vs active conversation)
-        val heroBox = LinearLayout(context).apply {
-            orientation = VERTICAL
+        // Adaptive Wild-Rose living centerpiece (free in negative space — ZERO card backdrop!)
+        heroWrap = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(RosieUiKit.dp(context, 16f), RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 16f), RosieUiKit.dp(context, 6f))
+            setPadding(g, RosieTokens.dp(context, 6f), g, RosieTokens.dp(context, 8f))
         }
-
         mascotView = RosieMascotView(context).apply {
-            radiusFraction = 0.36f
-            haloAlpha = 0.36f
-            layoutParams = LayoutParams(RosieUiKit.dp(context, 108f), RosieUiKit.dp(context, 108f))
-            onMascotTap = {
-                if (hub.ttsPlayer.isSpeaking) {
-                    hub.ttsPlayer.stop()
-                } else {
-                    toggleVoiceCapture()
-                }
-            }
+            radiusFraction = 0.38f
+            haloAlpha = 0.32f
+            onMascotTap = { toggleVoiceCapture() }
         }
-
         whisperLabel = TextView(context).apply {
-            text = hub.mascotWhisper
-            textSize = 12.5f
+            text = hub.defaultIdleWhisper()
+            textSize = RosieTokens.Type.SUBTITLE_SP
+            typeface = RosieTokens.Type.REGULAR
+            setTextColor(RosieTokens.INK_MUTED)
             gravity = Gravity.CENTER
-            typeface = RosieUiKit.FONT_REGULAR
-            setTextColor(RosieUiKit.TEXT_SECONDARY)
-            setPadding(0, RosieUiKit.dp(context, 2f), 0, RosieUiKit.dp(context, 4f))
+            setPadding(0, RosieTokens.dp(context, 2f), 0, RosieTokens.dp(context, 2f))
         }
+        heroWrap.addView(mascotView, LayoutParams(RosieTokens.dp(context, 116f), RosieTokens.dp(context, 116f)))
+        heroWrap.addView(whisperLabel)
+        addView(heroWrap)
 
-        heroBox.addView(mascotView)
-        heroBox.addView(whisperLabel)
-        addView(heroBox)
-
-        // 3. Clean Conversation Stream
-        messagesScroll = ScrollView(context).apply {
-            isFillViewport = true
+        // Borderless conversation stream directly on obsidian canvas
+        scrollView = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
+            isFillViewport = true
             layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        messagesContainer = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(
-                RosieUiKit.dp(context, 16f),
-                RosieUiKit.dp(context, 6f),
-                RosieUiKit.dp(context, 16f),
-                RosieUiKit.dp(context, 12f),
-            )
+        messageList = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(g, RosieTokens.dp(context, 8f), g, RosieTokens.dp(context, 18f))
         }
-        messagesScroll.addView(messagesContainer)
-        addView(messagesScroll)
+        scrollView.addView(messageList)
+        addView(scrollView)
 
-        // 4. Quick Context Chips (visible only on empty window)
-        quickChipsRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 8f))
-        }
-        for ((label, prompt) in quickPrompts) {
-            val chip = TextView(context).apply {
-                text = label
-                textSize = 12.5f
-                typeface = RosieUiKit.FONT_MEDIUM
-                setTextColor(RosieUiKit.TEXT_SECONDARY)
-                setPadding(RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 6f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 6f))
-                background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_SUBTLE, 16f)
-                layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginStart = RosieUiKit.dp(context, 4f)
-                    marginEnd = RosieUiKit.dp(context, 4f)
-                }
-                RosieUiKit.attachSpringTouch(this)
-                setOnClickListener { hub.sendChatMessage(prompt) }
-            }
-            quickChipsRow.addView(chip)
-        }
-        addView(quickChipsRow)
+        // Single hairline separating stream from composer
+        addView(RosieComponents.hairline(context))
 
-        // 5. Floating Smoked-Obsidian Composer (Mic + Text + Send)
-        val composerWrap = FrameLayout(context).apply {
-            setPadding(RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 4f), RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 10f))
-        }
+        // Edge-to-edge borderless bottom composer (zero box-in-box!)
         val composer = LinearLayout(context).apply {
-            orientation = HORIZONTAL
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(RosieUiKit.dp(context, 8f), RosieUiKit.dp(context, 6f), RosieUiKit.dp(context, 8f), RosieUiKit.dp(context, 6f))
-            background = RosieUiKit.glassBg(context, RosieUiKit.SURFACE_ELEVATED, 26f)
+            setPadding(g, RosieTokens.dp(context, 8f), RosieTokens.dp(context, 14f), RosieTokens.dp(context, 10f))
         }
-
-        micBtn = TextView(context).apply {
-            text = "Mic"
-            textSize = 13f
-            gravity = Gravity.CENTER
-            typeface = RosieUiKit.FONT_MEDIUM
-            setPadding(RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 8f), RosieUiKit.dp(context, 12f), RosieUiKit.dp(context, 8f))
-            RosieUiKit.attachSpringTouch(this)
-            setOnClickListener { toggleVoiceCapture() }
-        }
-
-        inputField = EditText(context).apply {
+        composerInput = EditText(context).apply {
             hint = "Message Rosie"
-            setHintTextColor(RosieUiKit.TEXT_MUTED)
-            setTextColor(RosieUiKit.TEXT_PRIMARY)
-            textSize = 14.5f
-            maxLines = 4
+            textSize = RosieTokens.Type.BODY_SP
+            typeface = RosieTokens.Type.REGULAR
+            setTextColor(RosieTokens.INK_PRIMARY)
+            setHintTextColor(RosieTokens.INK_MUTED)
             background = null
+            maxLines = 4
             imeOptions = EditorInfo.IME_ACTION_SEND
-            setPadding(RosieUiKit.dp(context, 10f), RosieUiKit.dp(context, 6f), RosieUiKit.dp(context, 8f), RosieUiKit.dp(context, 6f))
+            setPadding(0, RosieTokens.dp(context, 8f), RosieTokens.dp(context, 10f), RosieTokens.dp(context, 8f))
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEND) {
-                    submitInput()
+                    submitText()
                     true
-                } else {
-                    false
-                }
+                } else false
             }
         }
-
-        sendBtn = TextView(context).apply {
-            text = "Send"
-            textSize = 13f
+        micBtn = TextView(context).apply {
+            text = "Voice"
+            textSize = 13.5f
+            typeface = RosieTokens.Type.MEDIUM
             gravity = Gravity.CENTER
-            typeface = RosieUiKit.FONT_MEDIUM
-            setPadding(RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 8f), RosieUiKit.dp(context, 14f), RosieUiKit.dp(context, 8f))
-            RosieUiKit.attachSpringTouch(this)
-            setOnClickListener { submitInput() }
+            setPadding(RosieTokens.dp(context, 12f), RosieTokens.dp(context, 9f), RosieTokens.dp(context, 12f), RosieTokens.dp(context, 9f))
+            background = RosieComponents.borderlessRipple(context)
+            setOnClickListener { toggleVoiceCapture() }
         }
-
+        sendBtn = TextView(context).apply {
+            text = "↑"
+            textSize = 18f
+            typeface = RosieTokens.Type.MEDIUM
+            gravity = Gravity.CENTER
+            val sz = RosieTokens.dp(context, 38f)
+            layoutParams = LayoutParams(sz, sz).apply {
+                leftMargin = RosieTokens.dp(context, 6f)
+            }
+            RosieComponents.attachPressScale(this)
+            setOnClickListener { submitText() }
+        }
+        composer.addView(composerInput)
         composer.addView(micBtn)
-        composer.addView(inputField)
         composer.addView(sendBtn)
-        composerWrap.addView(composer)
-        addView(composerWrap)
+        addView(composer)
 
         refreshTheme()
-        renderMessages()
+        renderMessages(forceRebuild = true)
     }
 
     fun toggleVoiceCapture() {
-        if (hub.micTarget == RosieSessionHub.MicTarget.VOICE_CHAT) {
-            hub.stopMicCapture(cancel = false)
-            refreshComposerState()
-            return
-        }
         if (!hasMicPermission()) {
             requestMicPermission()
             return
         }
-        hub.startVoiceChatCapture()
-        refreshComposerState()
+        if (hub.micTarget == RosieSessionHub.MicTarget.VOICE_CHAT) {
+            hub.stopMicCapture(cancel = false)
+        } else {
+            mascotView.triggerWake()
+            hub.startVoiceChatCapture()
+        }
+        refreshMicControl()
     }
 
-    private fun submitInput() {
-        val text = inputField.text.toString().trim()
-        if (text.isEmpty()) return
-        inputField.setText("")
-        hub.sendChatMessage(text)
+    fun feedAudio(frame: MascotAudioFrame) {
+        mascotView.feedAudio(frame)
+    }
+
+    fun updateMascot(state: MascotState, whisper: String) {
+        mascotView.setState(state)
+        mascotView.setPrivacyHalo(hub.currentPrivacyHalo())
+        whisperLabel.text = whisper
+        refreshMicControl()
     }
 
     fun refreshTheme() {
@@ -274,183 +217,268 @@ class ChatCompanionView(
         mascotView.setTheme(hub.cfg.palette)
         mascotView.setPersonalityName(hub.cfg.mascotPersonality)
         mascotView.setPrivacyHalo(hub.currentPrivacyHalo())
-        sendBtn.setTextColor(Color.rgb(12, 14, 20))
-        sendBtn.background = RosieUiKit.pillBg(context, accent, 18f)
-        refreshComposerState()
-        renderMessages()
+        sendBtn.setTextColor(RosieTokens.INK_ON_ACCENT)
+        sendBtn.background = GradientDrawable().apply {
+            setColor(accent)
+            shape = GradientDrawable.OVAL
+        }
+        refreshMicControl()
+        renderMessages(forceRebuild = true)
     }
 
-    fun updateMascot(state: MascotState, whisper: String) {
-        mascotView.setState(state)
-        mascotView.setPrivacyHalo(hub.currentPrivacyHalo())
-        whisperLabel.text = whisper
-        refreshComposerState()
-    }
-
-    fun feedAudio(frame: MascotAudioFrame) {
-        mascotView.feedAudio(frame)
-    }
-
-    private fun refreshComposerState() {
+    private fun refreshMicControl() {
         val accent = RosiePalettes.accentColor(hub.cfg.palette)
         val listening = hub.micTarget == RosieSessionHub.MicTarget.VOICE_CHAT
-        micBtn.text = if (listening) "Stop" else "Mic"
-        micBtn.setTextColor(if (listening) Color.rgb(12, 14, 20) else accent)
-        micBtn.background = if (listening) {
-            RosieUiKit.pillBg(context, RosieUiKit.COLOR_CORAL, 18f)
-        } else {
-            RosieUiKit.pillBg(context, RosieUiKit.tintedFill(accent, 34), 18f)
-        }
+        micBtn.text = if (listening) "Send" else "Voice"
+        micBtn.setTextColor(if (listening) accent else RosieTokens.INK_SECONDARY)
     }
 
-    fun renderMessages() {
-        val win = hub.chatStore.activeWindow()
-        val count = hub.chatStore.listWindows().size
-        windowPill.text = if (count > 1) "${win.title}  ·  $count" else win.title
+    private fun submitText() {
+        val txt = composerInput.text.toString().trim()
+        if (txt.isEmpty()) return
+        composerInput.setText("")
+        mascotView.jiggle(0.55)
+        hub.sendChatMessage(txt)
+    }
 
-        val isIncog = win.incognito || hub.cfg.incognito
-        incognitoPill.text = if (isIncog) "Incognito" else "Private"
-        incognitoPill.setTextColor(if (isIncog) RosieUiKit.COLOR_INCOGNITO else RosieUiKit.TEXT_MUTED)
-        incognitoPill.background = RosieUiKit.glassBg(
-            context,
-            fillColor = if (isIncog) RosieUiKit.tintedFill(RosieUiKit.COLOR_INCOGNITO, 36) else RosieUiKit.SURFACE_SUBTLE,
-            radiusDp = 16f,
-            strokeColor = if (isIncog) RosieUiKit.tintedFill(RosieUiKit.COLOR_INCOGNITO, 110) else RosieUiKit.STROKE_HAIRLINE,
-        )
+    fun renderMessages(forceRebuild: Boolean = false) {
+        val active = hub.chatStore.activeWindow()
+        val incog = active.incognito || hub.cfg.incognito
+        threadTitleBtn.text = "${active.title}  ▾"
+        incognitoDot.visibility = if (incog) VISIBLE else GONE
         mascotView.setPrivacyHalo(hub.currentPrivacyHalo())
 
-        val empty = win.messages.isEmpty()
-        quickChipsRow.visibility = if (empty) VISIBLE else GONE
-        val heroSize = RosieUiKit.dp(context, if (empty) 128f else 74f)
-        if (mascotView.layoutParams.width != heroSize) {
-            mascotView.layoutParams = LayoutParams(heroSize, heroSize)
+        val compact = active.messages.isNotEmpty()
+        if (lastCompactMode != compact) {
+            lastCompactMode = compact
+            val sz = RosieTokens.dp(context, if (compact) 54f else 120f)
+            mascotView.layoutParams = LayoutParams(sz, sz)
+            val topPad = RosieTokens.dp(context, if (compact) 2f else 22f)
+            val botPad = RosieTokens.dp(context, if (compact) 6f else 12f)
+            heroWrap.setPadding(
+                RosieTokens.dp(context, RosieTokens.Space.GUTTER),
+                topPad,
+                RosieTokens.dp(context, RosieTokens.Space.GUTTER),
+                botPad,
+            )
+            mascotView.requestLayout()
         }
 
-        messagesContainer.removeAllViews()
-        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        val canAppendOnly = !forceRebuild &&
+            renderedWindowId == active.id &&
+            renderedMessageCount > 0 &&
+            active.messages.size >= renderedMessageCount
 
-        for (m in win.messages) {
-            val isUser = m.role == ChatSessionStore.Role.USER
-            val row = LinearLayout(context).apply {
-                orientation = VERTICAL
-                gravity = if (isUser) Gravity.END else Gravity.START
-                layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = RosieUiKit.dp(context, 10f)
-                }
+        if (canAppendOnly) {
+            for (i in renderedMessageCount until active.messages.size) {
+                messageList.addView(buildMessageRow(active.messages[i], i > 0))
             }
+            renderedMessageCount = active.messages.size
+            scrollView.post { scrollView.fullScroll(FOCUS_DOWN) }
+            return
+        }
 
-            val bubble = LinearLayout(context).apply {
-                orientation = VERTICAL
-                setPadding(
-                    RosieUiKit.dp(context, 14f),
-                    RosieUiKit.dp(context, 10f),
-                    RosieUiKit.dp(context, 14f),
-                    RosieUiKit.dp(context, 10f),
-                )
-                background = if (isUser) {
-                    RosieUiKit.glassBg(
-                        context,
-                        fillColor = RosieUiKit.tintedFill(accent, 44),
-                        radiusDp = 18f,
-                        strokeColor = RosieUiKit.tintedFill(accent, 96),
-                    )
-                } else {
-                    RosieUiKit.glassBg(context, RosieUiKit.SURFACE_GLASS, 18f)
-                }
-                layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    if (isUser) marginStart = RosieUiKit.dp(context, 44f)
-                    else marginEnd = RosieUiKit.dp(context, 32f)
-                }
-            }
+        renderedWindowId = active.id
+        renderedMessageCount = active.messages.size
+        messageList.removeAllViews()
 
-            val body = TextView(context).apply {
-                text = m.text
+        if (active.messages.isEmpty()) {
+            messageList.addView(buildEmptySuggestions())
+            return
+        }
+
+        for ((idx, msg) in active.messages.withIndex()) {
+            messageList.addView(buildMessageRow(msg, idx > 0))
+        }
+        scrollView.post { scrollView.fullScroll(FOCUS_DOWN) }
+    }
+
+    private fun buildEmptySuggestions(): View {
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, RosieTokens.dp(context, 18f), 0, RosieTokens.dp(context, 8f))
+        }
+        val prompts = listOf(
+            "What's in my notes about today's plan?",
+            "Check my system health and memory",
+            "Summarize my recent voice dictations",
+        )
+        for ((i, prompt) in prompts.withIndex()) {
+            if (i > 0) box.addView(RosieComponents.hairline(context))
+            box.addView(TextView(context).apply {
+                text = prompt
                 textSize = 14.5f
-                setLineSpacing(RosieUiKit.dpf(context, 2.5f), 1.0f)
-                typeface = RosieUiKit.FONT_REGULAR
-                setTextColor(RosieUiKit.TEXT_PRIMARY)
-            }
-            bubble.addView(body)
+                typeface = RosieTokens.Type.REGULAR
+                setTextColor(RosieTokens.INK_SECONDARY)
+                setPadding(0, RosieTokens.dp(context, 14f), 0, RosieTokens.dp(context, 14f))
+                background = RosieComponents.borderlessRipple(context)
+                setOnClickListener { hub.sendChatMessage(prompt) }
+            })
+        }
+        return box
+    }
 
-            if (!isUser && m.taskTag.isNotEmpty()) {
-                val badge = TextView(context).apply {
-                    text = "Task · ${m.taskTag}"
-                    textSize = 11.5f
-                    typeface = RosieUiKit.FONT_MEDIUM
-                    setTextColor(accent)
-                    setPadding(0, RosieUiKit.dp(context, 6f), 0, 0)
+    private fun buildMessageRow(msg: ChatSessionStore.Message, showTopSpace: Boolean): View {
+        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        val isUser = msg.role == ChatSessionStore.Role.USER
+
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            val top = RosieTokens.dp(context, if (showTopSpace) 18f else 6f)
+            setPadding(
+                if (isUser) RosieTokens.dp(context, 44f) else 0,
+                top,
+                if (isUser) 0 else RosieTokens.dp(context, 10f),
+                RosieTokens.dp(context, 4f),
+            )
+        }
+
+        if (isUser) {
+            row.addView(TextView(context).apply {
+                text = msg.text
+                textSize = RosieTokens.Type.PROSE_SP
+                typeface = RosieTokens.Type.REGULAR
+                setTextColor(RosieTokens.INK_SECONDARY)
+                setLineSpacing(0f, 1.32f)
+                gravity = Gravity.END
+                layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                setOnLongClickListener {
+                    copyText(msg.text)
+                    true
                 }
-                bubble.addView(badge)
+            })
+        } else {
+            val header = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, RosieTokens.dp(context, 4f))
             }
+            header.addView(TextView(context).apply {
+                text = "Rosie"
+                textSize = RosieTokens.Type.CAPTION_SP
+                typeface = RosieTokens.Type.MEDIUM
+                setTextColor(accent)
+                layoutParams = LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            header.addView(TextView(context).apply {
+                text = "Listen"
+                textSize = RosieTokens.Type.CAPTION_SP
+                typeface = RosieTokens.Type.MEDIUM
+                setTextColor(RosieTokens.INK_MUTED)
+                setPadding(RosieTokens.dp(context, 8f), RosieTokens.dp(context, 2f), 0, RosieTokens.dp(context, 2f))
+                background = RosieComponents.borderlessRipple(context)
+                setOnClickListener { hub.replayReply(msg.text) }
+            })
+            row.addView(header)
 
-            if (!isUser && hub.connected) {
-                val speakBtn = TextView(context).apply {
-                    text = "Listen"
-                    textSize = 11.5f
-                    typeface = RosieUiKit.FONT_MEDIUM
-                    setTextColor(RosieUiKit.TEXT_MUTED)
-                    setPadding(0, RosieUiKit.dp(context, 6f), RosieUiKit.dp(context, 8f), 0)
+            row.addView(TextView(context).apply {
+                text = msg.text
+                textSize = RosieTokens.Type.PROSE_SP
+                typeface = RosieTokens.Type.REGULAR
+                setTextColor(RosieTokens.INK_PRIMARY)
+                setLineSpacing(0f, 1.38f)
+                setTextIsSelectable(true)
+                setOnLongClickListener {
+                    copyText(msg.text)
+                    true
+                }
+            })
+
+            if (msg.taskTag.isNotBlank()) {
+                row.addView(TextView(context).apply {
+                    text = "→ ${msg.taskTag}"
+                    textSize = RosieTokens.Type.SUBTITLE_SP
+                    typeface = RosieTokens.Type.MEDIUM
+                    setTextColor(RosieTokens.SAGE)
+                    setPadding(0, RosieTokens.dp(context, 6f), 0, 0)
+                })
+            }
+        }
+        return row
+    }
+
+    private fun copyText(text: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Rosie", text))
+        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openThreadsSheet() {
+        val accent = RosiePalettes.accentColor(hub.cfg.palette)
+        val active = hub.chatStore.activeWindow()
+        RosieComponents.showBottomSheet(context, "Conversations", "Switch, create, or manage threads") { body, dismiss ->
+            // Incognito toggle for active window
+            val incogToggle = RosieToggle(context).apply {
+                setAccentColor(RosieTokens.INCOGNITO)
+                setChecked(active.incognito)
+                onCheckedChanged = { checked ->
+                    hub.chatStore.setWindowIncognito(active.id, checked)
+                    renderMessages(forceRebuild = true)
+                }
+            }
+            val incogRow = RosieRow(context, "Incognito thread", "Keep this conversation off disk").apply {
+                setPadding(0, RosieTokens.dp(context, 10f), 0, RosieTokens.dp(context, 10f))
+                setAccessory(incogToggle)
+            }
+            body.addView(incogRow)
+            body.addView(RosieComponents.hairline(context))
+
+            val windows = hub.chatStore.listWindows()
+            for (win in windows) {
+                val selected = win.id == active.id
+                val sub = buildString {
+                    append("${win.messages.size} message${if (win.messages.size == 1) "" else "s"}")
+                    if (win.incognito) append(" · Incognito")
+                }
+                val r = RosieRow(
+                    context,
+                    title = win.title,
+                    subtitle = sub,
+                    trailingText = if (selected) "Active" else null,
+                ).apply {
+                    setPadding(0, RosieTokens.dp(context, 12f), 0, RosieTokens.dp(context, 12f))
+                    if (selected) setTrailing("Active", accent)
                     setOnClickListener {
-                        hub.client.sendTtsReq(
-                            text = m.text,
-                            lang = hub.cfg.lang,
-                            voice = hub.cfg.ttsVoice,
-                            speedX100 = (hub.cfg.ttsSpeed * 100f).toInt().coerceIn(75, 150),
-                        )
+                        hub.chatStore.selectWindow(win.id)
+                        renderMessages(forceRebuild = true)
+                        dismiss()
                     }
                 }
-                bubble.addView(speakBtn)
+                body.addView(r)
+                body.addView(RosieComponents.hairline(context))
             }
 
-            row.addView(bubble)
-            messagesContainer.addView(row)
+            // Bottom inline actions
+            val actions = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, RosieTokens.dp(context, 14f), 0, 0)
+            }
+            if (active.messages.isNotEmpty()) {
+                actions.addView(RosieComponents.textAction(context, "Clear", RosieTokens.INK_SECONDARY) {
+                    hub.chatStore.clearWindow(active.id)
+                    renderMessages(forceRebuild = true)
+                    dismiss()
+                })
+            }
+            if (windows.size > 1) {
+                actions.addView(RosieComponents.textAction(context, "Delete", RosieTokens.CORAL) {
+                    hub.chatStore.deleteWindow(active.id)
+                    renderMessages(forceRebuild = true)
+                    dismiss()
+                })
+            }
+            actions.addView(RosieComponents.textAction(context, "New incognito", RosieTokens.INCOGNITO) {
+                hub.chatStore.createWindow(incognito = true)
+                renderMessages(forceRebuild = true)
+                dismiss()
+            })
+            actions.addView(RosieComponents.textAction(context, "New chat", accent) {
+                hub.chatStore.createWindow(incognito = false)
+                renderMessages(forceRebuild = true)
+                dismiss()
+            })
+            body.addView(actions)
         }
-
-        messagesScroll.post { messagesScroll.fullScroll(View.FOCUS_DOWN) }
-    }
-
-    private fun showWindowManagerDialog() {
-        val wins = hub.chatStore.listWindows()
-        val active = hub.chatStore.activeWindow()
-        val labels = wins.map { w ->
-            val prefix = if (w.id == active.id) "● " else "   "
-            val inc = if (w.incognito) " (Incognito)" else ""
-            "$prefix${w.title}$inc"
-        }.toTypedArray()
-
-        AlertDialog.Builder(context)
-            .setTitle("Chat Windows")
-            .setItems(labels) { _, which ->
-                hub.chatStore.selectWindow(wins[which].id)
-                renderMessages()
-            }
-            .setPositiveButton("New") { _, _ ->
-                hub.chatStore.createWindow()
-                renderMessages()
-            }
-            .setNeutralButton("Rename") { _, _ ->
-                showRenameWindowDialog(active)
-            }
-            .setNegativeButton("Delete") { _, _ ->
-                hub.chatStore.deleteWindow(active.id)
-                renderMessages()
-            }
-            .show()
-    }
-
-    private fun showRenameWindowDialog(win: ChatSessionStore.Window) {
-        val edit = EditText(context).apply {
-            setText(win.title)
-            setSelection(win.title.length)
-        }
-        AlertDialog.Builder(context)
-            .setTitle("Rename Window")
-            .setView(edit)
-            .setPositiveButton("Save") { _, _ ->
-                hub.chatStore.renameWindow(win.id, edit.text.toString())
-                renderMessages()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
     }
 }

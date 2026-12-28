@@ -116,6 +116,15 @@ bool rosie_linux_agent_chat_turn_ex(RosieLinuxAgent  *la,
                                     bool              echo_bleed,
                                     RosieChatReply   *reply_out,
                                     RosieTurnOutcome *outcome_out_opt);
+/* Headless remote-client chat API (VWP1.2 phone/satellite): runs strictly on the server GPU
+ * using an isolated `remote_chat` session and NEVER wakes the desktop Chat HUD or speakers! */
+void rosie_linux_agent_remote_chat_start(RosieLinuxAgent *la, const char *lang);
+void rosie_linux_agent_remote_chat_end(RosieLinuxAgent *la);
+void rosie_linux_agent_remote_chat_get_snapshot(RosieLinuxAgent *la, RosieChatSnapshot *out);
+bool rosie_linux_agent_chat_turn_remote(RosieLinuxAgent *la,
+                                        const char      *user_utterance,
+                                        const char      *lang_opt,
+                                        RosieChatReply  *reply_out);
 bool rosie_linux_agent_get_last_turn_outcome(RosieLinuxAgent *la, RosieTurnOutcome *out);
 void rosie_linux_agent_on_screen_lock(RosieLinuxAgent *la);
 void rosie_linux_agent_panic_lock(RosieLinuxAgent *la);
