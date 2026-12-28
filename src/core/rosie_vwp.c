@@ -66,13 +66,16 @@ static bool put_u32(VwpBuf *b, uint32_t v) {
     return true;
 }
 
-static bool put_i64(VwpBuf *b, int64_t sv) {
-    uint64_t v = (uint64_t)sv;
+static bool put_u64(VwpBuf *b, uint64_t v) {
     if (!buf_reserve(b, 8)) return false;
     for (int i = 0; i < 8; i++) {
         b->data[b->len++] = (uint8_t)((v >> (i * 8)) & 0xFFu);
     }
     return true;
+}
+
+static bool put_i64(VwpBuf *b, int64_t sv) {
+    return put_u64(b, (uint64_t)sv);
 }
 
 static bool put_bytes(VwpBuf *b, const void *src, size_t n) {
@@ -140,14 +143,28 @@ static bool get_u32(VwpReader *r, uint32_t *out) {
     return true;
 }
 
-static bool get_i64(VwpReader *r, int64_t *out) {
+static bool get_u64(VwpReader *r, uint64_t *out) {
     if (r->len - r->pos < 8) return false;
     uint64_t v = 0;
     for (int i = 0; i < 8; i++) {
         v |= ((uint64_t)r->p[r->pos + (size_t)i]) << (i * 8);
     }
     r->pos += 8;
+    *out = v;
+    return true;
+}
+
+static bool get_i64(VwpReader *r, int64_t *out) {
+    uint64_t v = 0;
+    if (!get_u64(r, &v)) return false;
     *out = (int64_t)v;
+    return true;
+}
+
+static bool get_bytes_fixed(VwpReader *r, uint8_t *dst, size_t n) {
+    if (r->len - r->pos < n) return false;
+    if (n > 0) memcpy(dst, r->p + r->pos, n);
+    r->pos += n;
     return true;
 }
 
@@ -284,6 +301,11 @@ void vwp_chat_req_clear(VwpChatReqMsg *m) {
 void vwp_chat_resp_clear(VwpChatRespMsg *m) {
     if (!m) return;
     free(m->say); m->say = NULL;
+}
+
+void vwp_vault_resp_clear(VwpVaultRespMsg *m) {
+    if (!m) return;
+    free(m->results); m->results = NULL;
 }
 
 /* ---------- Encoders ---------- */
@@ -507,6 +529,124 @@ bool vwp_encode_chat_snap(VwpBuf *out, uint32_t seq, const VwpChatSnapMsg *m) {
            put_str_u16(out, m->last_user) &&
            put_str_u16(out, m->last_rosie) &&
            put_str_u16(out, m->active_task);
+}
+
+/* ---------- Milestone 66 (VWP1.2): PQ-E2EE & Satellite/Mobile encoders ---------- */
+
+bool vwp_encode_pq_init(VwpBuf *out, uint32_t seq, const VwpPqInitMsg *m) {
+    if (!m) return false;
+    uint16_t expected_len = 0;
+    if (m->kind == (uint8_t)VWP_PQ_INIT_SERVER) {
+        expected_len = (uint16_t)VWP_PQ_PK_BYTES;
+    } else if (m->kind == (uint8_t)VWP_PQ_INIT_CLIENT) {
+        expected_len = (uint16_t)VWP_PQ_CT_BYTES;
+    } else {
+        return false;
+    }
+    if (m->data_len != expected_len) return false;
+    return put_header(out, VWP_MSG_PQ_INIT, 0, seq) &&
+           put_u8(out, m->kind) &&
+           put_u8(out, 0u) &&
+           put_u16(out, expected_len) &&
+           put_bytes(out, m->nonce, VWP_PQ_NONCE_BYTES) &&
+           put_bytes(out, m->data, expected_len);
+}
+
+bool vwp_encode_pq_init_server(VwpBuf *out, uint32_t seq,
+                               const uint8_t pk[VWP_PQ_PK_BYTES],
+                               const uint8_t server_nonce[VWP_PQ_NONCE_BYTES]) {
+    if (!pk || !server_nonce) return false;
+    return put_header(out, VWP_MSG_PQ_INIT, 0, seq) &&
+           put_u8(out, (uint8_t)VWP_PQ_INIT_SERVER) &&
+           put_u8(out, 0u) &&
+           put_u16(out, (uint16_t)VWP_PQ_PK_BYTES) &&
+           put_bytes(out, server_nonce, VWP_PQ_NONCE_BYTES) &&
+           put_bytes(out, pk, VWP_PQ_PK_BYTES);
+}
+
+bool vwp_encode_pq_init_client(VwpBuf *out, uint32_t seq,
+                               const uint8_t ct[VWP_PQ_CT_BYTES],
+                               const uint8_t client_nonce[VWP_PQ_NONCE_BYTES]) {
+    if (!ct || !client_nonce) return false;
+    return put_header(out, VWP_MSG_PQ_INIT, 0, seq) &&
+           put_u8(out, (uint8_t)VWP_PQ_INIT_CLIENT) &&
+           put_u8(out, 0u) &&
+           put_u16(out, (uint16_t)VWP_PQ_CT_BYTES) &&
+           put_bytes(out, client_nonce, VWP_PQ_NONCE_BYTES) &&
+           put_bytes(out, ct, VWP_PQ_CT_BYTES);
+}
+
+bool vwp_encode_pq_enc(VwpBuf *out, uint32_t seq, uint64_t counter,
+                       const uint8_t *ciphertext, size_t ciphertext_len,
+                       const uint8_t tag[VWP_PQ_TAG_BYTES]) {
+    if (!tag || (ciphertext_len > 0u && !ciphertext)) return false;
+    return put_header(out, VWP_MSG_PQ_ENC, 0, seq) &&
+           put_u64(out, counter) &&
+           put_bytes(out, ciphertext, ciphertext_len) &&
+           put_bytes(out, tag, VWP_PQ_TAG_BYTES);
+}
+
+bool vwp_encode_sat_hello(VwpBuf *out, uint32_t seq, const VwpSatHelloMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_SAT_HELLO, 0, seq) &&
+           put_str_u8(out, m->room) &&
+           put_str_u8(out, m->hw_class) &&
+           put_u32(out, m->sat_caps) &&
+           put_u16(out, m->display_w) &&
+           put_u16(out, m->display_h);
+}
+
+bool vwp_encode_speaker_ctx(VwpBuf *out, uint32_t seq, const VwpSpeakerCtxMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_SPEAKER_CTX, 0, seq) &&
+           put_str_u8(out, m->speaker_name) &&
+           put_u8(out, m->role) &&
+           put_u8(out, m->halo) &&
+           put_u8(out, m->is_co_speaker ? 1u : 0u) &&
+           put_str_u8(out, m->lang);
+}
+
+bool vwp_encode_orb_state(VwpBuf *out, uint32_t seq, const VwpOrbStateMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_ORB_STATE, 0, seq) &&
+           put_u8(out, m->phase) &&
+           put_u8(out, m->halo) &&
+           put_u8(out, m->rms_lo_u8) &&
+           put_u8(out, m->rms_hi_u8) &&
+           put_str_u8(out, m->caption);
+}
+
+bool vwp_encode_approval_req(VwpBuf *out, uint32_t seq, const VwpApprovalReqMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_APPROVAL_REQ, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_str_u8(out, m->action) &&
+           put_str_u16(out, m->target) &&
+           put_str_u16(out, m->detail) &&
+           put_str_u8(out, m->tier2_code);
+}
+
+bool vwp_encode_approval_resp(VwpBuf *out, uint32_t seq, const VwpApprovalRespMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_APPROVAL_RESP, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u8(out, m->approved ? 1u : 0u) &&
+           put_str_u8(out, m->code);
+}
+
+bool vwp_encode_vault_query(VwpBuf *out, uint32_t seq, const VwpVaultQueryMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_VAULT_QUERY, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_str_u16(out, m->query);
+}
+
+bool vwp_encode_vault_resp(VwpBuf *out, uint32_t seq, const VwpVaultRespMsg *m) {
+    if (!m) return false;
+    return put_header(out, VWP_MSG_VAULT_RESP, 0, seq) &&
+           put_u32(out, m->req_id) &&
+           put_u8(out, m->ok ? 1u : 0u) &&
+           put_str_u32(out, m->results ? m->results : "");
 }
 
 /* ---------- Decoders ---------- */
@@ -814,5 +954,135 @@ bool vwp_decode_chat_snap(const uint8_t *payload, size_t len, VwpChatSnapMsg *ou
     }
     out->active       = (act_u8 != 0u);
     out->task_running = (task_u8 != 0u);
+    return true;
+}
+
+/* ---------- Milestone 66 (VWP1.2): PQ-E2EE & Satellite/Mobile decoders ---------- */
+
+bool vwp_decode_pq_init(const uint8_t *payload, size_t len, VwpPqInitMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t reserved = 0;
+    uint16_t dlen = 0;
+    if (!get_u8(&r, &out->kind) ||
+        !get_u8(&r, &reserved) ||
+        !get_u16(&r, &dlen)) {
+        return false;
+    }
+    uint16_t expected_len = 0;
+    if (out->kind == (uint8_t)VWP_PQ_INIT_SERVER) {
+        expected_len = (uint16_t)VWP_PQ_PK_BYTES;
+    } else if (out->kind == (uint8_t)VWP_PQ_INIT_CLIENT) {
+        expected_len = (uint16_t)VWP_PQ_CT_BYTES;
+    } else {
+        return false;
+    }
+    if (dlen != expected_len) return false;
+    if (!get_bytes_fixed(&r, out->nonce, VWP_PQ_NONCE_BYTES) ||
+        !get_bytes_fixed(&r, out->data, expected_len) ||
+        r.pos != r.len) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    out->data_len = expected_len;
+    return true;
+}
+
+bool vwp_decode_pq_enc(const uint8_t *payload, size_t len, VwpPqEncMsg *out) {
+    if (!out || !payload || len < 8u + VWP_PQ_TAG_BYTES) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    if (!get_u64(&r, &out->counter)) return false;
+    size_t ct_len = (len - 8u) - VWP_PQ_TAG_BYTES;
+    out->ciphertext     = (ct_len > 0u) ? (payload + r.pos) : NULL;
+    out->ciphertext_len = ct_len;
+    r.pos += ct_len;
+    return get_bytes_fixed(&r, out->tag, VWP_PQ_TAG_BYTES);
+}
+
+bool vwp_decode_sat_hello(const uint8_t *payload, size_t len, VwpSatHelloMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_str_u8_fixed(&r, out->room, sizeof(out->room)) &&
+           get_str_u8_fixed(&r, out->hw_class, sizeof(out->hw_class)) &&
+           get_u32(&r, &out->sat_caps) &&
+           get_u16(&r, &out->display_w) &&
+           get_u16(&r, &out->display_h);
+}
+
+bool vwp_decode_speaker_ctx(const uint8_t *payload, size_t len, VwpSpeakerCtxMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t co_u8 = 0;
+    if (!get_str_u8_fixed(&r, out->speaker_name, sizeof(out->speaker_name)) ||
+        !get_u8(&r, &out->role) ||
+        !get_u8(&r, &out->halo) ||
+        !get_u8(&r, &co_u8) ||
+        !get_str_u8_fixed(&r, out->lang, sizeof(out->lang))) {
+        return false;
+    }
+    out->is_co_speaker = (co_u8 != 0u);
+    return true;
+}
+
+bool vwp_decode_orb_state(const uint8_t *payload, size_t len, VwpOrbStateMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_u8(&r, &out->phase) &&
+           get_u8(&r, &out->halo) &&
+           get_u8(&r, &out->rms_lo_u8) &&
+           get_u8(&r, &out->rms_hi_u8) &&
+           get_str_u8_fixed(&r, out->caption, sizeof(out->caption));
+}
+
+bool vwp_decode_approval_req(const uint8_t *payload, size_t len, VwpApprovalReqMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_u32(&r, &out->req_id) &&
+           get_str_u8_fixed(&r, out->action, sizeof(out->action)) &&
+           get_str_u16_fixed(&r, out->target, sizeof(out->target)) &&
+           get_str_u16_fixed(&r, out->detail, sizeof(out->detail)) &&
+           get_str_u8_fixed(&r, out->tier2_code, sizeof(out->tier2_code));
+}
+
+bool vwp_decode_approval_resp(const uint8_t *payload, size_t len, VwpApprovalRespMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t approved_u8 = 0;
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u8(&r, &approved_u8) ||
+        !get_str_u8_fixed(&r, out->code, sizeof(out->code))) {
+        return false;
+    }
+    out->approved = (approved_u8 != 0u);
+    return true;
+}
+
+bool vwp_decode_vault_query(const uint8_t *payload, size_t len, VwpVaultQueryMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    return get_u32(&r, &out->req_id) &&
+           get_str_u16_fixed(&r, out->query, sizeof(out->query));
+}
+
+bool vwp_decode_vault_resp(const uint8_t *payload, size_t len, VwpVaultRespMsg *out) {
+    if (!out || (!payload && len > 0u)) return false;
+    memset(out, 0, sizeof(*out));
+    VwpReader r = { .p = payload, .pos = 0, .len = len };
+    uint8_t ok_u8 = 0;
+    if (!get_u32(&r, &out->req_id) ||
+        !get_u8(&r, &ok_u8) ||
+        !get_str_u32_heap(&r, &out->results, false)) {
+        vwp_vault_resp_clear(out);
+        return false;
+    }
+    out->ok = (ok_u8 != 0u);
     return true;
 }

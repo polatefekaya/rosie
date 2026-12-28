@@ -60,9 +60,15 @@
 #include "core/rosie_workflow_state.h"
 #include "core/rosie_platform_parse.h"
 #include "core/rosie_pqc.h"
+#include "core/rosie_pq_session.h"
 #include "core/rosie_authz.h"
 #include "core/rosie_privacy.h"
 #include "core/rosie_identity.h"
+#include "core/rosie_os_actions.h"
+#include "core/rosie_chat_store.h"
+#include "core/rosie_vault_rag.h"
+#include "core/rosie_iot.h"
+#include "core/rosie_action_bus.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_synth.h"
@@ -12546,6 +12552,402 @@ static bool test_core_m64_copresence_identity_meeting_isolation_and_tier2(void) 
     return true;
 }
 
+typedef struct {
+    const char *os_name;
+    const char *avail_exe;
+    char        last_uri[160];
+    char        last_exe[64];
+    char        win_title_after[128];
+    int         uri_calls;
+    int         spawn_calls;
+    int         trash_calls;
+    bool        win_changed;
+} M65MockOsCtx;
+
+static bool m65_mock_probe(void *ctx, const char *exe) {
+    M65MockOsCtx *m = (M65MockOsCtx *)ctx;
+    return m && m->avail_exe && exe && rosie_str_ieq(m->avail_exe, exe);
+}
+static bool m65_mock_spawn(void *ctx, const char *wd, const char *const *argv, bool wait_exit,
+                           int timeout_ms, int *exit_code, char *out, size_t out_cap) {
+    (void)wd; (void)wait_exit; (void)timeout_ms;
+    M65MockOsCtx *m = (M65MockOsCtx *)ctx;
+    if (m && argv && argv[0]) rosie_strlcpy(m->last_exe, argv[0], sizeof(m->last_exe));
+    if (m) { m->spawn_calls++; m->win_changed = true; }
+    if (exit_code) *exit_code = 0;
+    if (out && out_cap > 0u) rosie_strlcpy(out, "mock-ok", out_cap);
+    return true;
+}
+static bool m65_mock_open_uri(void *ctx, const char *uri) {
+    M65MockOsCtx *m = (M65MockOsCtx *)ctx;
+    if (m && uri) { rosie_strlcpy(m->last_uri, uri, sizeof(m->last_uri)); m->uri_calls++; m->win_changed = true; }
+    return true;
+}
+static bool m65_mock_active_win(void *ctx, char *app, size_t acap, char *title, size_t tcap) {
+    M65MockOsCtx *m = (M65MockOsCtx *)ctx;
+    if (app && acap > 0u) rosie_strlcpy(app, m && m->win_changed ? "settings" : "desktop", acap);
+    if (title && tcap > 0u) rosie_strlcpy(title, (m && m->win_changed) ? m->win_title_after : "Desktop", tcap);
+    return true;
+}
+static bool m65_mock_trash(void *ctx, const char *canon_path) {
+    M65MockOsCtx *m = (M65MockOsCtx *)ctx;
+    if (m) m->trash_calls++;
+    return rosie_fs_unlink(canon_path);
+}
+static void m65_mock_sleep(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+
+static bool test_core_m65_action_bus_os_actions_deeplinks_chat_and_vault_rag(void) {
+    /* 1. Terminal Adapter (14 terminals, ZERO sh -c, literal argv[] with hostile injection payload!) */
+    RosieTerminalPlan tp = {0};
+    const char *evil_cmd[] = { "echo", "$(rm -rf /); Şifre" };
+    ASSERT_TRUE(rosie_os_build_terminal_plan("kitty", "/tmp/proj dir", evil_cmd, 2u, false, &tp));
+    ASSERT_STR_EQ(tp.exe, "kitty");
+    ASSERT_TRUE(tp.argc >= 5u);
+    ASSERT_STR_EQ(tp.argv[tp.argc - 1u], "$(rm -rf /); Şifre"); /* 100% literal, zero shell expansion! */
+    ASSERT_TRUE(rosie_os_build_terminal_plan("wt.exe", "C:\\Work", evil_cmd, 2u, false, &tp));
+    ASSERT_STR_EQ(tp.exe, "wt.exe");
+
+    /* 2. Cross-Platform Verified Deep-Link Registry (Win32 bounce detection + Linux DE probe) */
+    M65MockOsCtx mock_win = { .os_name = "win32", .win_title_after = "Settings" }; /* Generic home -> bounce! */
+    RosieOsActionsHost host_win = {
+        .os_name = "win32", .probe_exe = m65_mock_probe, .spawn_argv = m65_mock_spawn,
+        .open_uri = m65_mock_open_uri, .get_active_window = m65_mock_active_win,
+        .move_to_trash = m65_mock_trash, .sleep_ms = m65_mock_sleep
+    };
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+    char root_dir[256];
+    snprintf(root_dir, sizeof(root_dir), "%s/rosie_test_m65", base_tmp);
+    char owner_dir[320], furkan_dir[320], shared_dir[320];
+    snprintf(owner_dir,  sizeof(owner_dir),  "%s/files/owner", root_dir);
+    snprintf(furkan_dir, sizeof(furkan_dir), "%s/files/furkan", root_dir);
+    snprintf(shared_dir, sizeof(shared_dir), "%s/files/everyone", root_dir);
+    rosie_fs_mkdir_p(owner_dir); rosie_fs_mkdir_p(furkan_dir); rosie_fs_mkdir_p(shared_dir);
+
+    RosieAuthzCtx owner_ctx, furkan_ctx;
+    rosie_authz_ctx_init(&owner_ctx,  "owner",  ROSIE_ROLE_OWNER,   root_dir);
+    rosie_authz_ctx_init(&furkan_ctx, "furkan", ROSIE_ROLE_TRUSTED, root_dir);
+
+    RosieOsActions oa_win;
+    rosie_os_actions_init(&oa_win, &host_win, &mock_win);
+    RosieOsActionResult r = {0};
+    /* Generic "Settings" home bounce -> returns false AND flags needs_vision_fallback cleanly! */
+    ASSERT_TRUE(!rosie_os_open_deeplink(&oa_win, &owner_ctx, ROSIE_DL_SETTINGS_BLUETOOTH, NULL, &r));
+    ASSERT_STR_EQ(mock_win.last_uri, "ms-settings:bluetooth");
+    ASSERT_TRUE(r.needs_vision_fallback);
+
+    /* Now land on actual Bluetooth page -> verified landing, NO vision fallback needed! */
+    mock_win.win_changed = false;
+    rosie_strlcpy(mock_win.win_title_after, "Bluetooth & devices - Settings", sizeof(mock_win.win_title_after));
+    ASSERT_TRUE(rosie_os_open_deeplink(&oa_win, &owner_ctx, ROSIE_DL_SETTINGS_BLUETOOTH, NULL, &r));
+    ASSERT_TRUE(!r.needs_vision_fallback);
+
+    /* Linux runtime DE probe: chooses installed blueman-manager on Hyprland/Sway! */
+    M65MockOsCtx mock_lin = { .os_name = "linux", .avail_exe = "blueman-manager", .win_title_after = "Bluetooth Devices" };
+    RosieOsActionsHost host_lin = host_win;
+    host_lin.os_name = "linux";
+    RosieOsActions oa_lin;
+    rosie_os_actions_init(&oa_lin, &host_lin, &mock_lin);
+    ASSERT_TRUE(rosie_os_open_deeplink(&oa_lin, &owner_ctx, ROSIE_DL_SETTINGS_BLUETOOTH, NULL, &r));
+    ASSERT_STR_EQ(mock_lin.last_exe, "blueman-manager");
+    ASSERT_TRUE(!r.needs_vision_fallback);
+
+    /* 3. Structured OS File Ops, Overwrite Guard, Trash Delete, Exec Open Guard & Tier-3 Blocklist */
+    char f_src[384], f_dst[384], f_sh[384];
+    snprintf(f_src, sizeof(f_src), "%s/report.md", owner_dir);
+    snprintf(f_dst, sizeof(f_dst), "%s/report_copy.md", owner_dir);
+    snprintf(f_sh,  sizeof(f_sh),  "%s/run.sh", owner_dir);
+    rosie_fs_unlink(f_dst);
+    ASSERT_TRUE(rosie_fs_write_atomic(f_src, "Vulkan shader benchmark passed with 0 leaks!", 44u));
+    ASSERT_TRUE(rosie_fs_write_atomic(f_sh,  "#!/bin/sh\necho hi\n", 18u));
+
+    ASSERT_TRUE(rosie_os_fs_copy(&oa_lin, &owner_ctx, f_src, f_dst, false, &r));
+    ASSERT_TRUE(rosie_fs_exists(f_dst));
+    /* Overwrite existing file without Tier-2 MUST pause for Tier-2! */
+    ASSERT_TRUE(!rosie_os_fs_copy(&oa_lin, &owner_ctx, f_src, f_dst, true, &r));
+    ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    /* Executable open_file MUST require Tier-2! */
+    ASSERT_TRUE(!rosie_os_open_file(&oa_lin, &owner_ctx, f_sh, &r));
+    ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    /* Catastrophic rm -rf / MUST be HARD-DENIED (Tier-3) even with tier2_confirmed! */
+    owner_ctx.tier2_confirmed = true;
+    const char *nuke_argv[] = { "rm", "-rf", "/", NULL };
+    ASSERT_TRUE(!rosie_os_run_argv(&oa_lin, &owner_ctx, owner_dir, nuke_argv, 1000, &r));
+    ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_DENY);
+    /* Trash delete succeeds once Tier-2 confirmed! */
+    ASSERT_TRUE(rosie_os_fs_delete(&oa_lin, &owner_ctx, f_dst, true, &r));
+    ASSERT_EQ_INT(mock_lin.trash_calls, 1);
+    owner_ctx.tier2_confirmed = false;
+
+    /* 4. Scoped Persistent Chat Store (Encrypted at Rest + Cross-Chat Search + Forget Last + Export) */
+    uint8_t store_key[32];
+    for (int i = 0; i < 32; i++) store_key[i] = (uint8_t)(0xA5 + i);
+    RosieChatStore cs;
+    ASSERT_TRUE(rosie_chat_store_init(&cs, root_dir, NULL, NULL));
+    rosie_chat_store_set_enc_key(&cs, store_key);
+
+    ASSERT_TRUE(rosie_chat_store_mem_remember(&cs, &owner_ctx,  ROSIE_SCOPE_PRIVATE,  "editor", "Neovim on Hyprland"));
+    ASSERT_TRUE(rosie_chat_store_mem_remember(&cs, &owner_ctx,  ROSIE_SCOPE_EVERYONE, "wifi",   "Studio5G"));
+    ASSERT_TRUE(rosie_chat_store_mem_remember(&cs, &furkan_ctx, ROSIE_SCOPE_PRIVATE,  "editor", "VS Code"));
+
+    char mem_buf[512] = "";
+    (void)rosie_chat_store_mem_format_prompt(&cs, &furkan_ctx, mem_buf, sizeof(mem_buf));
+    ASSERT_TRUE(strstr(mem_buf, "VS Code") != NULL && strstr(mem_buf, "Studio5G") != NULL);
+    ASSERT_TRUE(strstr(mem_buf, "Neovim") == NULL); /* Zero cross-identity private memory leak! */
+
+    char sid[64] = "";
+    ASSERT_TRUE(rosie_chat_store_create_session(&cs, &owner_ctx, "Vulkan Debug", sid));
+    ASSERT_TRUE(rosie_chat_store_append_msg(&cs, &owner_ctx, sid, "user", "You", "Şifre yönetimini ve Vulkan belleğini inceleyelim", NULL));
+    ASSERT_TRUE(rosie_chat_store_append_msg(&cs, &owner_ctx, sid, "assistant", "Rosie", "Vulkan bellek havuzu temiz.", NULL));
+    ASSERT_TRUE(rosie_chat_store_append_msg(&cs, &owner_ctx, sid, "user", "You", "Forget me temporary line", NULL));
+    ASSERT_TRUE(rosie_chat_store_forget_last(&cs, &owner_ctx, sid));
+
+    RosieChatSearchHit chits[4];
+    ASSERT_TRUE(rosie_chat_store_search(&cs, &owner_ctx, "sifre vulkan", chits, 4u) >= 1u);
+    ASSERT_EQ_INT((int)rosie_chat_store_search(&cs, &furkan_ctx, "sifre vulkan", chits, 4u), 0); /* Isolated! */
+    ASSERT_EQ_INT((int)rosie_chat_store_search(&cs, &owner_ctx, "temporary line", chits, 4u), 0); /* Forgotten! */
+
+    char *md_exp = NULL;
+    ASSERT_TRUE(rosie_chat_store_export(&cs, &owner_ctx, sid, true, &md_exp) && md_exp != NULL);
+    ASSERT_TRUE(strstr(md_exp, "Vulkan Debug") != NULL);
+    free(md_exp);
+
+    /* 5. Per-Identity Personal File Vault Hybrid RAG (Cross-Identity Isolation + Encrypted .enc File!) */
+    char f_secret[384], f_shared[384], f_enc[384];
+    snprintf(f_secret, sizeof(f_secret), "%s/router_guide.md", owner_dir);
+    snprintf(f_shared, sizeof(f_shared), "%s/team_handbook.md", shared_dir);
+    snprintf(f_enc,    sizeof(f_enc),    "%s/private_keys_note.md.enc", owner_dir);
+    ASSERT_TRUE(rosie_fs_write_atomic(f_secret, "MikroTik WireGuard endpoint runs on port 51820.", 47u));
+    ASSERT_TRUE(rosie_fs_write_atomic(f_shared, "Shared printer IP is 192.168.1.50 in studio.", 44u));
+    uint8_t *ebuf = NULL; size_t elen = 0u;
+    const char *enc_pt = "Quantum vault backup passphrase hint is WildRose.";
+    ASSERT_TRUE(rosie_pqc_seal_envelope(store_key, NULL, 0u, (const uint8_t *)enc_pt, strlen(enc_pt), &ebuf, &elen));
+    ASSERT_TRUE(rosie_fs_write_atomic(f_enc, (const char *)ebuf, elen));
+    free(ebuf);
+
+    RosieRagHit rhits[4];
+    ASSERT_TRUE(rosie_vault_rag_search(&owner_ctx, NULL, store_key, "WireGuard 51820", rhits, 4u) >= 1u);
+    ASSERT_TRUE(strstr(rhits[0].citation, "router_guide.md") != NULL);
+    ASSERT_TRUE(rosie_vault_rag_search(&owner_ctx, NULL, store_key, "WildRose quantum", rhits, 4u) >= 1u);
+    /* Furkan MUST see shared file, MUST get 0 hits on owner's private & encrypted files! */
+    ASSERT_EQ_INT((int)rosie_vault_rag_search(&furkan_ctx, NULL, store_key, "WireGuard 51820", rhits, 4u), 0);
+    ASSERT_EQ_INT((int)rosie_vault_rag_search(&furkan_ctx, NULL, store_key, "WildRose quantum", rhits, 4u), 0);
+    ASSERT_TRUE(rosie_vault_rag_search(&furkan_ctx, NULL, store_key, "printer 192.168.1.50", rhits, 4u) >= 1u);
+
+    /* 6. Unified RosieActionBus: 4-Way Router + Dispatch + Hash-Chained Audit Verification! */
+    char audit_p[384];
+    snprintf(audit_p, sizeof(audit_p), "%s/bus_audit.jsonl", root_dir);
+    rosie_fs_unlink(audit_p);
+    RosieActionBus bus;
+    rosie_action_bus_init(&bus);
+    bus.os_actions    = &oa_lin;
+    bus.chat_store    = &cs;
+    bus.vault_enc_key = store_key;
+    rosie_strlcpy(bus.audit_path, audit_p, sizeof(bus.audit_path));
+
+    RosieRouteDecision rd = {0};
+    rosie_action_bus_route(&bus, "Open Bluetooth settings", &rd);
+    ASSERT_EQ_INT((int)rd.kind, (int)ROSIE_ROUTE_FAST_PATH);
+    ASSERT_STR_EQ(rd.verb, "os.deep_link");
+    ASSERT_STR_EQ(rd.arg1, "settings.bluetooth");
+
+    rosie_action_bus_route(&bus, "Check my notes for WireGuard", &rd);
+    ASSERT_EQ_INT((int)rd.kind, (int)ROSIE_ROUTE_FAST_PATH);
+    ASSERT_STR_EQ(rd.verb, "vault.search");
+
+    RosieActionReq areq = {0};
+    RosieActionRes ares = {0};
+    rosie_strlcpy(areq.verb, "vault.search", sizeof(areq.verb));
+    rosie_strlcpy(areq.arg1, "WireGuard 51820", sizeof(areq.arg1));
+    ASSERT_TRUE(rosie_action_bus_dispatch(&bus, &owner_ctx, &areq, &ares));
+    ASSERT_TRUE(strstr(ares.output, "router_guide.md") != NULL);
+
+    size_t a_cnt = 0u, a_bad = 0u;
+    ASSERT_TRUE(rosie_audit_verify_file(audit_p, &a_cnt, &a_bad) && a_cnt == 1u);
+
+    rosie_chat_store_clear(&cs);
+    rosie_fs_unlink(f_src); rosie_fs_unlink(f_sh); rosie_fs_unlink(f_secret);
+    rosie_fs_unlink(f_shared); rosie_fs_unlink(f_enc); rosie_fs_unlink(audit_p);
+    return true;
+}
+
+typedef struct {
+    char last_topic[160];
+    char last_payload[160];
+    char last_domain[48];
+    char last_service[48];
+    char last_entity[96];
+    int  calls;
+} M67MockIotCtx;
+
+static bool m67_mock_pub(void *ctx, const char *topic, const char *payload, bool retain) {
+    (void)retain;
+    M67MockIotCtx *m = (M67MockIotCtx *)ctx;
+    rosie_strlcpy(m->last_topic, topic, sizeof(m->last_topic));
+    rosie_strlcpy(m->last_payload, payload, sizeof(m->last_payload));
+    m->calls++;
+    return true;
+}
+static bool m67_mock_ha(void *ctx, const char *domain, const char *service, const char *entity, const char *data) {
+    (void)data;
+    M67MockIotCtx *m = (M67MockIotCtx *)ctx;
+    rosie_strlcpy(m->last_domain, domain, sizeof(m->last_domain));
+    rosie_strlcpy(m->last_service, service, sizeof(m->last_service));
+    rosie_strlcpy(m->last_entity, entity, sizeof(m->last_entity));
+    m->calls++;
+    return true;
+}
+
+static bool test_core_m67_local_iot_mqtt_ha_and_lock_security(void) {
+    /* 1. Pure-C17 MQTT 3.1.1 Encode/Decode + Adversarial Malformed Packet Rejection */
+    uint8_t buf[512];
+    size_t n = rosie_mqtt_encode_publish("rosie/office/light/set", (const uint8_t *)"ON", 2u, false, buf, sizeof(buf));
+    ASSERT_TRUE(n > 0u);
+    RosieMqttPacket pkt = {0};
+    ASSERT_EQ_INT(rosie_mqtt_decode(buf, n, &pkt), 1);
+    ASSERT_EQ_INT((int)pkt.packet_type, (int)ROSIE_MQTT_PUBLISH);
+    ASSERT_STR_EQ(pkt.topic, "rosie/office/light/set");
+    ASSERT_EQ_INT((int)pkt.payload_len, 2);
+    /* Partial buffer -> 0 (need more bytes); malformed 5-byte varint -> -1! */
+    ASSERT_EQ_INT(rosie_mqtt_decode(buf, 2u, &pkt), 0);
+    const uint8_t bad_varint[6] = { 0x30, 0x80, 0x80, 0x80, 0x80, 0x01 };
+    ASSERT_EQ_INT(rosie_mqtt_decode(bad_varint, sizeof(bad_varint), &pkt), -1);
+
+    /* 2. Dormant invariant + Room-Aware Device Resolution + RBAC / Tier-2 Lock Security */
+    RosieIotHub dormant;
+    rosie_iot_init(&dormant, NULL, NULL);
+    ASSERT_TRUE(!dormant.enabled);
+
+    M67MockIotCtx mctx = {0};
+    RosieIotTransport tr = { .name = "mock", .ctx = &mctx, .mqtt_publish = m67_mock_pub, .ha_call_service = m67_mock_ha };
+    RosieIotHub hub;
+    rosie_iot_init(&hub, &tr, &mctx);
+    ASSERT_TRUE(hub.enabled);
+
+    RosieIotDevice d1 = { .id = "office_light",  .name = "Office Light",  .room = "office",  .mqtt_cmd_topic = "zigbee/office_light/set", .ha_entity_id = "light.office",  .kind = ROSIE_IOT_DEV_LIGHT };
+    RosieIotDevice d2 = { .id = "kitchen_light", .name = "Kitchen Light", .room = "kitchen", .mqtt_cmd_topic = "zigbee/kitchen_light/set", .ha_entity_id = "light.kitchen", .kind = ROSIE_IOT_DEV_LIGHT };
+    RosieIotDevice d3 = { .id = "front_lock",    .name = "Front Door",    .room = "entry",   .mqtt_cmd_topic = "zigbee/front_lock/set",    .ha_entity_id = "lock.front",    .kind = ROSIE_IOT_DEV_LOCK };
+    ASSERT_TRUE(rosie_iot_register_device(&hub, &d1));
+    ASSERT_TRUE(rosie_iot_register_device(&hub, &d2));
+    ASSERT_TRUE(rosie_iot_register_device(&hub, &d3));
+
+    /* Room-aware tie-breaker: "lights" in "office" -> office_light! */
+    const RosieIotDevice *hit = rosie_iot_resolve(&hub, "lights", "office");
+    ASSERT_TRUE(hit != NULL && rosie_str_eq(hit->id, "office_light"));
+
+    RosieAuthzCtx owner, trusted, contact;
+    rosie_authz_ctx_init(&owner,   "owner",  ROSIE_ROLE_OWNER,   "/tmp");
+    rosie_authz_ctx_init(&trusted, "furkan", ROSIE_ROLE_TRUSTED, "/tmp");
+    rosie_authz_ctx_init(&contact, "alex",   ROSIE_ROLE_CONTACT, "/tmp");
+
+    RosieIotResult ir = {0};
+    /* CONTACT hard-denied even for lights! */
+    ASSERT_TRUE(!rosie_iot_execute(&hub, &contact, "lights", "office", "turn_on", NULL, &ir));
+    ASSERT_EQ_INT((int)ir.authz, (int)ROSIE_AUTHZ_DENY);
+    /* TRUSTED without explicit ROSIE_CAP_IOT denied (least-privilege!); once granted, lights allowed! */
+    ASSERT_TRUE(!rosie_iot_execute(&hub, &trusted, "lights", "office", "turn_on", NULL, &ir));
+    ASSERT_EQ_INT((int)ir.authz, (int)ROSIE_AUTHZ_DENY);
+    trusted.caps_mask |= ROSIE_CAP_IOT;
+    ASSERT_TRUE(rosie_iot_execute(&hub, &trusted, "lights", "office", "turn_on", NULL, &ir));
+    ASSERT_STR_EQ(mctx.last_entity, "light.office");
+    /* TRUSTED even with ROSIE_CAP_IOT is STILL HARD-DENIED from unlocking Front Door! */
+    ASSERT_TRUE(!rosie_iot_execute(&hub, &trusted, "front door", "entry", "unlock", NULL, &ir));
+    ASSERT_EQ_INT((int)ir.authz, (int)ROSIE_AUTHZ_DENY);
+    /* OWNER requires Tier-2 liveness to unlock Front Door! */
+    ASSERT_TRUE(!rosie_iot_execute(&hub, &owner, "front door", "entry", "unlock", NULL, &ir));
+    ASSERT_EQ_INT((int)ir.authz, (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    owner.tier2_confirmed = true;
+    ASSERT_TRUE(rosie_iot_execute(&hub, &owner, "front door", "entry", "unlock", NULL, &ir));
+    ASSERT_STR_EQ(mctx.last_domain, "lock");
+    ASSERT_STR_EQ(mctx.last_service, "unlock");
+
+    /* Home Assistant WS JSON formatting & state ingestion */
+    char ws_json[256] = "";
+    ASSERT_TRUE(rosie_iot_format_ha_ws_call(7u, "light", "turn_off", "light.office", NULL, ws_json, sizeof(ws_json)) > 0u);
+    ASSERT_TRUE(strstr(ws_json, "\"call_service\"") != NULL && strstr(ws_json, "light.office") != NULL);
+    ASSERT_TRUE(rosie_iot_ingest_ha_state_json(&hub, "{\"entity_id\":\"light.office\",\"state\":\"on\"}"));
+    ASSERT_TRUE(hub.devices[0].state_on);
+    return true;
+}
+
+static bool test_core_m66_vwp12_pq_e2ee_replay_mitm_and_satellite_frames(void) {
+    /* 1. 1-RTT Hybrid X25519 + ML-KEM-768 VWP1.2 Handshake + Forward-Secrecy Wipe */
+    RosiePqSession *srv = (RosiePqSession *)calloc(1u, sizeof(RosiePqSession));
+    RosiePqSession *cli = (RosiePqSession *)calloc(1u, sizeof(RosiePqSession));
+    RosiePqSession *mitm = (RosiePqSession *)calloc(1u, sizeof(RosiePqSession));
+    ASSERT_TRUE(srv && cli && mitm);
+
+    uint8_t *srv_pk = (uint8_t *)malloc(ROSIE_HYBRID_PK_BYTES);
+    uint8_t *cli_ct = (uint8_t *)malloc(ROSIE_HYBRID_CT_BYTES);
+    ASSERT_TRUE(srv_pk && cli_ct);
+    uint8_t srv_nonce[ROSIE_PQ_NONCE_BYTES] = {0};
+    uint8_t cli_nonce[ROSIE_PQ_NONCE_BYTES] = {0};
+
+    ASSERT_TRUE(rosie_pq_session_server_init(srv, srv_pk, srv_nonce));
+    ASSERT_TRUE(rosie_pq_session_client_finish(cli, srv_pk, srv_nonce, cli_ct, cli_nonce, "pin-4242"));
+    /* Wrong device PIN (MITM!) produces incompatible keys */
+    *mitm = *srv;
+    ASSERT_TRUE(rosie_pq_session_server_finish(mitm, cli_ct, cli_nonce, "wrong-pin"));
+    ASSERT_TRUE(rosie_pq_session_server_finish(srv,  cli_ct, cli_nonce, "pin-4242"));
+    ASSERT_TRUE(rosie_ct_memeq(srv->session_id, cli->session_id, ROSIE_SHA256_BYTES));
+    ASSERT_TRUE(!rosie_ct_memeq(srv->session_id, mitm->session_id, ROSIE_SHA256_BYTES));
+
+    /* Forward secrecy: server_sk MUST be zeroed immediately after server_finish! */
+    uint8_t all_zero[32] = {0};
+    ASSERT_TRUE(rosie_ct_memeq(srv->server_sk, all_zero, 32u));
+
+    /* 2. Encode VWP1.2 Satellite/Mobile Frames (SAT_HELLO, SPEAKER_CTX, ORB_STATE, APPROVAL_REQ/RESP) inside PQ_ENC! */
+    VwpBuf inner, pq_frame, unwrapped;
+    vwp_buf_init(&inner, 256u);
+    vwp_buf_init(&pq_frame, 512u);
+    vwp_buf_init(&unwrapped, 256u);
+
+    VwpSatHelloMsg sh = { .sat_caps = VWP_SAT_CAP_MIC | VWP_SAT_CAP_SPEAKER | VWP_SAT_CAP_DISPLAY, .display_w = 240, .display_h = 240 };
+    rosie_strlcpy(sh.room, "office", sizeof(sh.room));
+    rosie_strlcpy(sh.hw_class, "pi-zero-2w", sizeof(sh.hw_class));
+    ASSERT_TRUE(vwp_encode_sat_hello(&inner, 1u, &sh));
+    ASSERT_TRUE(rosie_pq_session_wrap_frame(cli, 1u, inner.data, inner.len, &pq_frame));
+
+    /* MITM server MUST fail to decrypt; reflection back to sender MUST fail! */
+    ASSERT_TRUE(!rosie_pq_session_unwrap_frame(mitm, pq_frame.data, pq_frame.len, &unwrapped));
+    ASSERT_TRUE(!rosie_pq_session_unwrap_frame(cli,  pq_frame.data, pq_frame.len, &unwrapped));
+
+    /* Real server decrypts cleanly & decodes exact SAT_HELLO */
+    ASSERT_TRUE(rosie_pq_session_unwrap_frame(srv, pq_frame.data, pq_frame.len, &unwrapped));
+    VwpHeader ih = {0};
+    ASSERT_TRUE(vwp_decode_header(unwrapped.data, unwrapped.len, &ih));
+    ASSERT_EQ_INT((int)ih.type, (int)VWP_MSG_SAT_HELLO);
+    VwpSatHelloMsg sh_dec = {0};
+    ASSERT_TRUE(vwp_decode_sat_hello(unwrapped.data + VWP_HDR_SIZE, unwrapped.len - VWP_HDR_SIZE, &sh_dec));
+    ASSERT_STR_EQ(sh_dec.room, "office");
+    ASSERT_EQ_INT((int)sh_dec.display_w, 240);
+
+    /* ADVERSARIAL: Replaying the exact valid PQ frame MUST be rejected by sliding replay window! */
+    ASSERT_TRUE(!rosie_pq_session_unwrap_frame(srv, pq_frame.data, pq_frame.len, &unwrapped));
+
+    /* ADVERSARIAL: 1-bit ciphertext flip MUST be rejected! */
+    VwpApprovalReqMsg areq = { .req_id = 77u };
+    rosie_strlcpy(areq.action, "os.fs_delete", sizeof(areq.action));
+    rosie_strlcpy(areq.target, "archive.tar", sizeof(areq.target));
+    rosie_strlcpy(areq.detail, "Move archive to Trash?", sizeof(areq.detail));
+    rosie_strlcpy(areq.tier2_code, "4829", sizeof(areq.tier2_code));
+    ASSERT_TRUE(vwp_encode_approval_req(&inner, 2u, &areq));
+    ASSERT_TRUE(rosie_pq_session_wrap_frame(srv, 2u, inner.data, inner.len, &pq_frame));
+    pq_frame.data[pq_frame.len - 5u] ^= 0x01u;
+    ASSERT_TRUE(!rosie_pq_session_unwrap_frame(cli, pq_frame.data, pq_frame.len, &unwrapped));
+    pq_frame.data[pq_frame.len - 5u] ^= 0x01u;
+    ASSERT_TRUE(rosie_pq_session_unwrap_frame(cli, pq_frame.data, pq_frame.len, &unwrapped));
+
+    /* Rekey threshold check (30 min OR 64 MiB) */
+    ASSERT_TRUE(!rosie_pq_session_needs_rekey(srv, srv->established_ms + 1000));
+    ASSERT_TRUE(rosie_pq_session_needs_rekey(srv, srv->established_ms + ROSIE_PQ_REKEY_MAX_MS + 1));
+
+    vwp_buf_clear(&inner); vwp_buf_clear(&pq_frame); vwp_buf_clear(&unwrapped);
+    rosie_pq_session_clear(srv); rosie_pq_session_clear(cli); rosie_pq_session_clear(mitm);
+    free(srv_pk); free(cli_ct); free(srv); free(cli); free(mitm);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -12629,6 +13031,9 @@ int main(void) {
     run_case("m62: Anchor-Protected Continuous Adaptation & Owner Verification",       test_core_m62_continuous_adaptation_anchor_guard_and_owner_verify);
     run_case("m63: PQC ML-KEM-768/X25519/Argon2id, RBAC Jail, Audit & Privacy",     test_core_m63_pqc_authz_jail_and_privacy_guard);
     run_case("m64: Co-Presence Voice Identity, Contact Isolation, AS-Norm & Tier2", test_core_m64_copresence_identity_meeting_isolation_and_tier2);
+    run_case("m65: Unified ActionBus, OS Actions/DeepLinks, ChatStore & Vault RAG",  test_core_m65_action_bus_os_actions_deeplinks_chat_and_vault_rag);
+    run_case("m66: VWP1.2 Hybrid PQ-E2EE, Replay Window, MITM & Satellite Frames",  test_core_m66_vwp12_pq_e2ee_replay_mitm_and_satellite_frames);
+    run_case("m67: Zero-Bloat Local IoT (MQTT 3.1.1, HA WS, Room & Lock Tier2)",    test_core_m67_local_iot_mqtt_ha_and_lock_security);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

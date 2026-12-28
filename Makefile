@@ -215,9 +215,15 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_workflow_builder.c \
              src/core/rosie_platform_parse.c \
              src/core/rosie_pqc.c \
+             src/core/rosie_pq_session.c \
              src/core/rosie_authz.c \
              src/core/rosie_privacy.c \
              src/core/rosie_identity.c \
+             src/core/rosie_os_actions.c \
+             src/core/rosie_chat_store.c \
+             src/core/rosie_vault_rag.c \
+             src/core/rosie_iot.c \
+             src/core/rosie_action_bus.c \
              src/core/rosie_chat.c \
              src/core/rosie_agent_parse.c \
              src/core/rosie_agent.c \
@@ -281,9 +287,19 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-marathon cu-vision-multi cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
+.PHONY: all clean install uninstall info test satellite cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-marathon cu-vision-multi cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
 
 all: $(TARGET)
+
+# Standalone Zero-GTK, Zero-Wayland, Zero-GPU Pure-C17 Reference Satellite (~145 KB stripped!)
+satellite:
+	@mkdir -p build
+	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
+	      -Isrc -O2 -DNDEBUG src/satellite/rosie_satellite.c \
+	      src/core/rosie_base.c src/core/rosie_pqc.c src/core/rosie_vwp.c \
+	      src/core/rosie_pq_session.c src/core/rosie_glow.c \
+	      -o build/rosie-satellite -lm -lpthread
+	@echo "Built standalone zero-GTK satellite: build/rosie-satellite"
 
 build/gen/ext-foreign-toplevel-list-v1-client-protocol.h: $(WL_PROTO_DIR)/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
 	@mkdir -p build/gen

@@ -49,6 +49,18 @@ typedef enum {
 #define VWP_CAP_AGENT (1u << 6)
 #define VWP_CAP_CHAT  (1u << 7)
 
+/* Milestone 66: VWP1.2 Hybrid PQ-E2EE wire sizes (matches rosie_pqc.h) */
+#define VWP_PQ_PK_BYTES      1216u /* X25519 (32) + ML-KEM-768 ek (1184) */
+#define VWP_PQ_CT_BYTES      1120u /* X25519 (32) + ML-KEM-768 ct (1088) */
+#define VWP_PQ_NONCE_BYTES   32u
+#define VWP_PQ_TAG_BYTES     16u
+
+/* Satellite hardware capability bitmask in VWP_MSG_SAT_HELLO */
+#define VWP_SAT_CAP_MIC      (1u << 0)
+#define VWP_SAT_CAP_SPEAKER  (1u << 1)
+#define VWP_SAT_CAP_DISPLAY  (1u << 2)
+#define VWP_SAT_CAP_WAKE     (1u << 3)
+
 /* Header flags */
 #define VWP_FLAG_EDIT           (1u << 0) /* START: Voice Edit mode (selection attached) */
 #define VWP_FLAG_SUBMIT_ARMED   (1u << 1) /* START/STOP: auto-submit armed */
@@ -83,10 +95,25 @@ typedef enum {
     VWP_MSG_AGENT_CMD  = 0x15,
     VWP_MSG_AGENT_SNAP = 0x16,
     /* Milestone 16.5: First-Class Remote Continuous Chat & Multi-Device Sync */
-    VWP_MSG_CHAT_REQ   = 0x17,
-    VWP_MSG_CHAT_RESP  = 0x18,
-    VWP_MSG_CHAT_SNAP  = 0x19,
+    VWP_MSG_CHAT_REQ      = 0x17,
+    VWP_MSG_CHAT_RESP     = 0x18,
+    VWP_MSG_CHAT_SNAP     = 0x19,
+    /* Milestone 66: VWP1.2 Hybrid PQ-E2EE Session & Mobile/Satellite Frames */
+    VWP_MSG_PQ_INIT       = 0x1A,
+    VWP_MSG_PQ_ENC        = 0x1B,
+    VWP_MSG_SAT_HELLO     = 0x1C,
+    VWP_MSG_SPEAKER_CTX   = 0x1D,
+    VWP_MSG_ORB_STATE     = 0x1E,
+    VWP_MSG_APPROVAL_REQ  = 0x1F,
+    VWP_MSG_APPROVAL_RESP = 0x20,
+    VWP_MSG_VAULT_QUERY   = 0x21,
+    VWP_MSG_VAULT_RESP    = 0x22,
 } VwpMsgType;
+
+typedef enum {
+    VWP_PQ_INIT_SERVER = 0, /* Server -> Client: pk[1216] + server_nonce[32] */
+    VWP_PQ_INIT_CLIENT = 1, /* Client -> Server: ct[1120] + client_nonce[32] */
+} VwpPqInitKind;
 
 typedef enum {
     VWP_CHAT_OP_START = 1,
@@ -306,6 +333,71 @@ typedef struct {
     char     active_task[180];
 } VwpChatSnapMsg;
 
+/* ---------- Milestone 66 (VWP1.2): PQ-E2EE & Satellite/Mobile messages ---------- */
+
+typedef struct {
+    uint8_t  kind;                       /* VwpPqInitKind */
+    uint8_t  nonce[VWP_PQ_NONCE_BYTES];  /* server_nonce or client_nonce (32 B) */
+    uint16_t data_len;                   /* 1216 (server pk) or 1120 (client ct) */
+    uint8_t  data[VWP_PQ_PK_BYTES];      /* pk[1216] or ct[1120] */
+} VwpPqInitMsg;
+
+typedef struct {
+    uint64_t       counter;              /* monotonic 64-bit per-direction frame counter */
+    const uint8_t *ciphertext;           /* borrowed view into decoded payload buffer */
+    size_t         ciphertext_len;
+    uint8_t        tag[VWP_PQ_TAG_BYTES];/* 16-byte AES-256-GCM authentication tag */
+} VwpPqEncMsg;
+
+typedef struct {
+    char     room[48];
+    char     hw_class[32];
+    uint32_t sat_caps;                   /* VWP_SAT_CAP_* bitmask */
+    uint16_t display_w;
+    uint16_t display_h;
+} VwpSatHelloMsg;
+
+typedef struct {
+    char    speaker_name[64];
+    uint8_t role;                        /* RosieRole */
+    uint8_t halo;                        /* RosiePrivacyHalo */
+    bool    is_co_speaker;
+    char    lang[16];
+} VwpSpeakerCtxMsg;
+
+typedef struct {
+    uint8_t phase;                       /* orb / chat / glow phase */
+    uint8_t halo;                        /* RosiePrivacyHalo */
+    uint8_t rms_lo_u8;                   /* 0..255 low-band / mic audio level */
+    uint8_t rms_hi_u8;                   /* 0..255 high-band / TTS audio level */
+    char    caption[128];
+} VwpOrbStateMsg;
+
+typedef struct {
+    uint32_t req_id;
+    char     action[64];
+    char     target[160];
+    char     detail[160];
+    char     tier2_code[8];
+} VwpApprovalReqMsg;
+
+typedef struct {
+    uint32_t req_id;
+    bool     approved;
+    char     code[8];
+} VwpApprovalRespMsg;
+
+typedef struct {
+    uint32_t req_id;
+    char     query[256];
+} VwpVaultQueryMsg;
+
+typedef struct {
+    uint32_t req_id;
+    bool     ok;
+    char    *results;                    /* heap-allocated (freed by vwp_vault_resp_clear) */
+} VwpVaultRespMsg;
+
 /* Clear heap fields of decoded messages */
 void vwp_start_clear(VwpStartMsg *m);
 void vwp_preview_clear(VwpPreviewMsg *m);
@@ -318,6 +410,7 @@ void vwp_tts_audio_clear(VwpTtsAudioMsg *m);
 void vwp_agent_cmd_clear(VwpAgentCmdMsg *m);
 void vwp_chat_req_clear(VwpChatReqMsg *m);
 void vwp_chat_resp_clear(VwpChatRespMsg *m);
+void vwp_vault_resp_clear(VwpVaultRespMsg *m);
 
 /* ---------- Encoders (each resets `out` and writes a complete VWP1 frame) ---------- */
 bool vwp_encode_auth(VwpBuf *out, uint32_t seq, const char *token, const char *device_name);
@@ -345,6 +438,23 @@ bool vwp_encode_agent_snap(VwpBuf *out, uint32_t seq, const VwpAgentSnapMsg *m);
 bool vwp_encode_chat_req(VwpBuf *out, uint32_t seq, const VwpChatReqMsg *m);
 bool vwp_encode_chat_resp(VwpBuf *out, uint32_t seq, const VwpChatRespMsg *m);
 bool vwp_encode_chat_snap(VwpBuf *out, uint32_t seq, const VwpChatSnapMsg *m);
+bool vwp_encode_pq_init(VwpBuf *out, uint32_t seq, const VwpPqInitMsg *m);
+bool vwp_encode_pq_init_server(VwpBuf *out, uint32_t seq,
+                               const uint8_t pk[VWP_PQ_PK_BYTES],
+                               const uint8_t server_nonce[VWP_PQ_NONCE_BYTES]);
+bool vwp_encode_pq_init_client(VwpBuf *out, uint32_t seq,
+                               const uint8_t ct[VWP_PQ_CT_BYTES],
+                               const uint8_t client_nonce[VWP_PQ_NONCE_BYTES]);
+bool vwp_encode_pq_enc(VwpBuf *out, uint32_t seq, uint64_t counter,
+                       const uint8_t *ciphertext, size_t ciphertext_len,
+                       const uint8_t tag[VWP_PQ_TAG_BYTES]);
+bool vwp_encode_sat_hello(VwpBuf *out, uint32_t seq, const VwpSatHelloMsg *m);
+bool vwp_encode_speaker_ctx(VwpBuf *out, uint32_t seq, const VwpSpeakerCtxMsg *m);
+bool vwp_encode_orb_state(VwpBuf *out, uint32_t seq, const VwpOrbStateMsg *m);
+bool vwp_encode_approval_req(VwpBuf *out, uint32_t seq, const VwpApprovalReqMsg *m);
+bool vwp_encode_approval_resp(VwpBuf *out, uint32_t seq, const VwpApprovalRespMsg *m);
+bool vwp_encode_vault_query(VwpBuf *out, uint32_t seq, const VwpVaultQueryMsg *m);
+bool vwp_encode_vault_resp(VwpBuf *out, uint32_t seq, const VwpVaultRespMsg *m);
 
 /* ---------- Decoders (accept payload after 8-byte header, or full frame for FINAL) ---------- */
 bool vwp_decode_auth(const uint8_t *payload, size_t len, VwpAuthMsg *out);
@@ -368,6 +478,15 @@ bool vwp_decode_agent_snap(const uint8_t *payload, size_t len, VwpAgentSnapMsg *
 bool vwp_decode_chat_req(const uint8_t *payload, size_t len, VwpChatReqMsg *out);
 bool vwp_decode_chat_resp(const uint8_t *payload, size_t len, VwpChatRespMsg *out);
 bool vwp_decode_chat_snap(const uint8_t *payload, size_t len, VwpChatSnapMsg *out);
+bool vwp_decode_pq_init(const uint8_t *payload, size_t len, VwpPqInitMsg *out);
+bool vwp_decode_pq_enc(const uint8_t *payload, size_t len, VwpPqEncMsg *out);
+bool vwp_decode_sat_hello(const uint8_t *payload, size_t len, VwpSatHelloMsg *out);
+bool vwp_decode_speaker_ctx(const uint8_t *payload, size_t len, VwpSpeakerCtxMsg *out);
+bool vwp_decode_orb_state(const uint8_t *payload, size_t len, VwpOrbStateMsg *out);
+bool vwp_decode_approval_req(const uint8_t *payload, size_t len, VwpApprovalReqMsg *out);
+bool vwp_decode_approval_resp(const uint8_t *payload, size_t len, VwpApprovalRespMsg *out);
+bool vwp_decode_vault_query(const uint8_t *payload, size_t len, VwpVaultQueryMsg *out);
+bool vwp_decode_vault_resp(const uint8_t *payload, size_t len, VwpVaultRespMsg *out);
 
 #ifdef __cplusplus
 }

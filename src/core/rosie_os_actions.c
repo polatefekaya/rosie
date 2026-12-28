@@ -1,0 +1,3152 @@
+/* Pure C17 Portable 3-Layer Cross-Platform OS Actions & Verified Deep-Link Registry.
+ *
+ * ZERO GLib / GTK / Wayland / extra link dependencies.
+ * Portable across Linux GCC, Windows MinGW (`x86_64-w64-mingw32-gcc`), and macOS.
+ */
+#ifndef _WIN32
+  #ifndef _XOPEN_SOURCE
+    #define _XOPEN_SOURCE 700
+  #endif
+#else
+  #ifndef _WIN32_WINNT
+    #define _WIN32_WINNT 0x0600
+  #endif
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+#endif
+
+#include "core/rosie_os_actions.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+  #include <windows.h>
+  #include <shellapi.h>
+#else
+  #include <dirent.h>
+  #include <fcntl.h>
+  #include <poll.h>
+  #include <signal.h>
+  #include <sys/stat.h>
+  #include <sys/types.h>
+  #include <sys/wait.h>
+  #include <unistd.h>
+#endif
+
+#define ROSIE_OS_MAX_COPY_TIER1_BYTES (250ULL * 1024ULL * 1024ULL)
+#define ROSIE_OS_COPY_CHUNK_BYTES     65536u
+#define ROSIE_OS_DEFAULT_TIMEOUT_MS   15000
+#define ROSIE_OS_VERIFY_POLLS         3
+#define ROSIE_OS_VERIFY_POLL_MS       500u
+#define ROSIE_OS_CANON_CAP            1024u
+
+/* ---------- Small Portable String & Path Helpers ---------- */
+
+static char ascii_tolower_ch(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static bool ascii_ieq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (ascii_tolower_ch(*a) != ascii_tolower_ch(*b)) return false;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool ascii_icontains(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0u;
+        while (i < nlen && p[i] &&
+               ascii_tolower_ch(p[i]) == ascii_tolower_ch(needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static bool is_sep_ch(char c) {
+    return c == '/' || c == '\\';
+}
+
+static const char *path_basename_ptr(const char *path) {
+    if (!path) return "";
+    const char *base = path;
+    for (const char *p = path; *p; p++) {
+        if (is_sep_ch(*p) && p[1] != '\0') {
+            base = p + 1;
+        }
+    }
+    return base;
+}
+
+static void strip_trailing_seps_buf(char *p) {
+    if (!p || !*p) return;
+    size_t len = strlen(p);
+    while (len > 1u && is_sep_ch(p[len - 1u])) {
+#ifdef _WIN32
+        if (len == 3u && p[1] == ':') break;
+#endif
+        p[--len] = '\0';
+    }
+}
+
+static bool paths_same_canon(const char *a, const char *b) {
+    if (!a || !b) return false;
+#ifdef _WIN32
+    while (*a && *b) {
+        char ca = (*a == '\\') ? '/' : ascii_tolower_ch(*a);
+        char cb = (*b == '\\') ? '/' : ascii_tolower_ch(*b);
+        if (ca != cb) return false;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+#else
+    return strcmp(a, b) == 0;
+#endif
+}
+
+static void result_init(RosieOsActionResult *res) {
+    if (!res) return;
+    memset(res, 0, sizeof(*res));
+    res->ok        = false;
+    res->authz     = ROSIE_AUTHZ_DENY;
+    res->exit_code = -1;
+}
+
+static void set_err(RosieOsActionResult *res, const char *msg) {
+    if (!res) return;
+    rosie_strlcpy(res->error, msg ? msg : "", sizeof(res->error));
+}
+
+static void host_sleep(const RosieOsActions *oa, uint32_t ms) {
+    if (oa && oa->host && oa->host->sleep_ms) {
+        oa->host->sleep_ms(oa->host_ctx, ms);
+    } else {
+        rosie_sleep_ms(ms);
+    }
+}
+
+static void audit_action(const RosieOsActions *oa,
+                         const RosieAuthzCtx *authz,
+                         const char *action,
+                         const char *target,
+                         RosieAuthzDecision dec,
+                         const char *detail) {
+    if (!oa || oa->audit_path[0] == '\0') return;
+    (void)rosie_audit_append(oa->audit_path, authz, action, target, dec, detail);
+}
+
+#ifdef _WIN32
+static bool win32_to_wide(const char *utf8, wchar_t *out, int out_cap) {
+    if (!utf8 || !out || out_cap <= 0) return false;
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, out_cap);
+    return n > 0 && n <= out_cap;
+}
+
+static bool win32_from_wide(const wchar_t *wide, char *out, int out_cap) {
+    if (!wide || !out || out_cap <= 0) return false;
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, out_cap, NULL, NULL);
+    return n > 0 && n <= out_cap;
+}
+#endif
+
+/* ---------- 1. Semantic Deep-Link Enum ---------- */
+
+typedef struct {
+    RosieDeepLinkId id;
+    const char     *canonical;
+    const char     *alias;
+} DeepLinkNameEntry;
+
+static const DeepLinkNameEntry k_deeplink_names[] = {
+    { ROSIE_DL_SETTINGS_WIFI,      "settings.wifi",      "settings.wi-fi"    },
+    { ROSIE_DL_SETTINGS_BLUETOOTH, "settings.bluetooth", NULL                },
+    { ROSIE_DL_SETTINGS_SOUND,     "settings.sound",     "settings.audio"    },
+    { ROSIE_DL_SETTINGS_DISPLAY,   "settings.display",   "settings.displays" },
+    { ROSIE_DL_SETTINGS_POWER,     "settings.power",     "settings.battery"  },
+    { ROSIE_DL_SETTINGS_STORAGE,   "settings.storage",   NULL                },
+    { ROSIE_DL_SETTINGS_APPS,      "settings.apps",      NULL                },
+    { ROSIE_DL_SETTINGS_PRIVACY,   "settings.privacy",   NULL                },
+    { ROSIE_DL_SETTINGS_UPDATES,   "settings.updates",   "settings.update"   },
+    { ROSIE_DL_SETTINGS_KEYBOARD,  "settings.keyboard",  NULL                },
+    { ROSIE_DL_EDITOR_OPEN_LINE,   "editor.open_line",   "editor.open-line"  }
+};
+
+RosieDeepLinkId rosie_os_parse_deeplink(const char *semantic_id) {
+    if (!semantic_id || !*semantic_id) return ROSIE_DL_NONE;
+    char buf[96];
+    rosie_strlcpy(buf, semantic_id, sizeof(buf));
+    char *trimmed = rosie_str_trim_inplace(buf);
+    if (!*trimmed) return ROSIE_DL_NONE;
+
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_deeplink_names); i++) {
+        if (ascii_ieq(trimmed, k_deeplink_names[i].canonical) ||
+            (k_deeplink_names[i].alias && ascii_ieq(trimmed, k_deeplink_names[i].alias))) {
+            return k_deeplink_names[i].id;
+        }
+    }
+    return ROSIE_DL_NONE;
+}
+
+const char *rosie_os_deeplink_name(RosieDeepLinkId id) {
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_deeplink_names); i++) {
+        if (k_deeplink_names[i].id == id) {
+            return k_deeplink_names[i].canonical;
+        }
+    }
+    return "none";
+}
+
+/* ---------- 2. Localized Known Folders ---------- */
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+/* Parse ~/.config/user-dirs.dirs (or $XDG_CONFIG_HOME/user-dirs.dirs) for `xdg_key`.
+ * Expands leading `$HOME` or `${HOME}` and preserves UTF-8 folder names verbatim. */
+static bool linux_parse_user_dirs(const char *home,
+                                  const char *xdg_key,
+                                  char *out,
+                                  size_t cap) {
+    if (!home || !*home || !xdg_key || !out || cap == 0u) return false;
+
+    const char *xdg_cfg = rosie_env("XDG_CONFIG_HOME");
+    char *dirs_path = (xdg_cfg && *xdg_cfg)
+        ? rosie_fs_join(xdg_cfg, "user-dirs.dirs")
+        : rosie_fs_join3(home, ".config", "user-dirs.dirs");
+    if (!dirs_path) return false;
+
+    size_t len = 0u;
+    char *raw = rosie_fs_read_file(dirs_path, &len);
+    free(dirs_path);
+    if (!raw) return false;
+
+    size_t key_len = strlen(xdg_key);
+    bool found = false;
+    char *line = raw;
+
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+
+        char *p = rosie_str_trim_inplace(line);
+        if (*p != '#' && strncmp(p, xdg_key, key_len) == 0 && p[key_len] == '=') {
+            char *val = p + key_len + 1;
+            char unquoted[ROSIE_OS_CANON_CAP];
+            size_t u = 0u;
+
+            if (*val == '"') {
+                val++;
+                while (*val && *val != '"' && u + 1u < sizeof(unquoted)) {
+                    if (*val == '\\' && val[1] != '\0') {
+                        val++;
+                    }
+                    unquoted[u++] = *val++;
+                }
+            } else {
+                while (*val && u + 1u < sizeof(unquoted)) {
+                    unquoted[u++] = *val++;
+                }
+            }
+            unquoted[u] = '\0';
+
+            /* Expand leading $HOME or ${HOME} while preserving localized UTF-8 tail. */
+            const char *rest = NULL;
+            if (strncmp(unquoted, "$HOME", 5) == 0 &&
+                (unquoted[5] == '\0' || unquoted[5] == '/')) {
+                rest = unquoted + 5;
+            } else if (strncmp(unquoted, "${HOME}", 7) == 0 &&
+                       (unquoted[7] == '\0' || unquoted[7] == '/')) {
+                rest = unquoted + 7;
+            }
+
+            if (rest) {
+                char hbuf[ROSIE_OS_CANON_CAP];
+                rosie_strlcpy(hbuf, home, sizeof(hbuf));
+                strip_trailing_seps_buf(hbuf);
+                int n = snprintf(out, cap, "%s%s", hbuf, rest);
+                if (n > 0 && (size_t)n < cap) {
+                    strip_trailing_seps_buf(out);
+                    found = true;
+                }
+            } else if (unquoted[0] == '/') {
+                if (strlen(unquoted) < cap) {
+                    rosie_strlcpy(out, unquoted, cap);
+                    strip_trailing_seps_buf(out);
+                    found = true;
+                }
+            }
+            if (found) break;
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+
+    free(raw);
+    return found;
+}
+#endif
+
+#ifdef _WIN32
+/* Dynamic shell32/ole32 KnownFolder lookup with zero extra linker flags required. */
+typedef struct {
+    unsigned long  Data1;
+    unsigned short Data2;
+    unsigned short Data3;
+    unsigned char  Data4[8];
+} RosieWinGuid;
+
+typedef HRESULT (WINAPI *RosieSHGetKnownFolderPathFn)(const RosieWinGuid *rfid,
+                                                      DWORD dwFlags,
+                                                      HANDLE hToken,
+                                                      PWSTR *ppszPath);
+typedef void (WINAPI *RosieCoTaskMemFreeFn)(void *pv);
+
+static bool win32_known_folder(RosieKnownDir kind, char *out, size_t cap) {
+    static const RosieWinGuid k_guids[] = {
+        /* HOME / Profile:   {5E6C858F-0E22-4760-9AFE-EA3317B67173} */
+        { 0x5E6C858Fu, 0x0E22u, 0x4760u, { 0x9Au, 0xFEu, 0xEAu, 0x33u, 0x17u, 0xB6u, 0x71u, 0x73u } },
+        /* Desktop:          {B4BFCC3A-DB2C-424C-B029-7FE99A87C641} */
+        { 0xB4BFCC3Au, 0xDB2Cu, 0x424Cu, { 0xB0u, 0x29u, 0x7Fu, 0xE9u, 0x9Au, 0x87u, 0xC6u, 0x41u } },
+        /* Downloads:        {374DE290-123F-4565-9164-39C4925E467B} */
+        { 0x374DE290u, 0x123Fu, 0x4565u, { 0x91u, 0x64u, 0x39u, 0xC4u, 0x92u, 0x5Eu, 0x46u, 0x7Bu } },
+        /* Documents:        {FDD39AD0-238F-46AF-ADB4-6C85480369C7} */
+        { 0xFDD39AD0u, 0x238Fu, 0x46AFu, { 0xADu, 0xB4u, 0x6Cu, 0x85u, 0x48u, 0x03u, 0x69u, 0xC7u } },
+        /* Pictures:         {33E28130-4E1E-4676-835A-98395C3BC3BB} */
+        { 0x33E28130u, 0x4E1Eu, 0x4676u, { 0x83u, 0x5Au, 0x98u, 0x39u, 0x5Cu, 0x3Bu, 0xC3u, 0xBBu } },
+        /* Music:            {4BD8D571-6D19-48D3-BE97-422220080E43} */
+        { 0x4BD8D571u, 0x6D19u, 0x48D3u, { 0xBEu, 0x97u, 0x42u, 0x22u, 0x20u, 0x08u, 0x0Eu, 0x43u } }
+    };
+
+    size_t idx = (size_t)kind;
+    if (idx >= ROSIE_ARRAY_LEN(k_guids)) return false;
+
+    HMODULE h_shell = LoadLibraryA("shell32.dll");
+    HMODULE h_ole   = LoadLibraryA("ole32.dll");
+    bool ok = false;
+
+    if (h_shell && h_ole) {
+        FARPROC p_get  = GetProcAddress(h_shell, "SHGetKnownFolderPath");
+        FARPROC p_free = GetProcAddress(h_ole, "CoTaskMemFree");
+        if (p_get && p_free) {
+            RosieSHGetKnownFolderPathFn fn_get  = NULL;
+            RosieCoTaskMemFreeFn        fn_free = NULL;
+            memcpy(&fn_get, &p_get, sizeof(fn_get));
+            memcpy(&fn_free, &p_free, sizeof(fn_free));
+
+            PWSTR wpath = NULL;
+            if (SUCCEEDED(fn_get(&k_guids[idx], 0u, NULL, &wpath)) && wpath) {
+                ok = win32_from_wide(wpath, out, (int)cap);
+                fn_free(wpath);
+            }
+        }
+    }
+    if (h_ole)   FreeLibrary(h_ole);
+    if (h_shell) FreeLibrary(h_shell);
+    return ok;
+}
+#endif
+
+bool rosie_os_known_dir(RosieKnownDir kind, char *out, size_t cap) {
+    if (!out || cap == 0u) return false;
+    out[0] = '\0';
+
+    static const char *const k_defaults[] = {
+        "",
+        "Desktop",
+        "Downloads",
+        "Documents",
+        "Pictures",
+        "Music"
+    };
+    size_t idx = (size_t)kind;
+    if (idx >= ROSIE_ARRAY_LEN(k_defaults)) return false;
+
+#ifdef _WIN32
+    if (win32_known_folder(kind, out, cap)) {
+        strip_trailing_seps_buf(out);
+        return true;
+    }
+    const char *home = rosie_env("USERPROFILE");
+    if (!home || !*home) home = rosie_env("HOME");
+    if (!home || !*home) return false;
+    if (kind == ROSIE_KDIR_HOME) {
+        if (strlen(home) >= cap) return false;
+        rosie_strlcpy(out, home, cap);
+        strip_trailing_seps_buf(out);
+        return true;
+    }
+    char *joined = rosie_fs_join(home, k_defaults[idx]);
+    if (!joined) return false;
+    bool fit = strlen(joined) < cap;
+    if (fit) rosie_strlcpy(out, joined, cap);
+    free(joined);
+    return fit;
+#elif defined(__APPLE__)
+    const char *home = rosie_env("HOME");
+    if (!home || !*home) return false;
+    if (kind == ROSIE_KDIR_HOME) {
+        if (strlen(home) >= cap) return false;
+        rosie_strlcpy(out, home, cap);
+        strip_trailing_seps_buf(out);
+        return true;
+    }
+    char *joined = rosie_fs_join(home, k_defaults[idx]);
+    if (!joined) return false;
+    bool fit = strlen(joined) < cap;
+    if (fit) rosie_strlcpy(out, joined, cap);
+    free(joined);
+    return fit;
+#else
+    static const char *const k_xdg_keys[] = {
+        NULL,
+        "XDG_DESKTOP_DIR",
+        "XDG_DOWNLOAD_DIR",
+        "XDG_DOCUMENTS_DIR",
+        "XDG_PICTURES_DIR",
+        "XDG_MUSIC_DIR"
+    };
+    const char *home = rosie_env("HOME");
+    if (!home || !*home) return false;
+    if (kind == ROSIE_KDIR_HOME) {
+        if (strlen(home) >= cap) return false;
+        rosie_strlcpy(out, home, cap);
+        strip_trailing_seps_buf(out);
+        return true;
+    }
+    if (k_xdg_keys[idx] && linux_parse_user_dirs(home, k_xdg_keys[idx], out, cap)) {
+        return true;
+    }
+    char *joined = rosie_fs_join(home, k_defaults[idx]);
+    if (!joined) return false;
+    bool fit = strlen(joined) < cap;
+    if (fit) rosie_strlcpy(out, joined, cap);
+    free(joined);
+    return fit;
+#endif
+}
+
+/* ---------- 3. Pure-C17 Terminal Adapter (14 terminals, ZERO `sh -c`) ---------- */
+
+static bool term_push(RosieTerminalPlan *plan, const char *arg) {
+    if (!plan || !arg) return false;
+    if (plan->argc >= ROSIE_ARRAY_LEN(plan->argv_storage)) return false;
+    if (strlen(arg) >= sizeof(plan->argv_storage[0])) return false;
+
+    size_t idx = plan->argc++;
+    rosie_strlcpy(plan->argv_storage[idx], arg, sizeof(plan->argv_storage[idx]));
+    plan->argv[idx]        = plan->argv_storage[idx];
+    plan->argv[plan->argc] = NULL;
+    return true;
+}
+
+static bool term_push_kv(RosieTerminalPlan *plan, const char *prefix, const char *val) {
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf), "%s%s", prefix, val);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return false;
+    return term_push(plan, buf);
+}
+
+static bool term_push_cmd(RosieTerminalPlan *plan,
+                          const char *const *cmd_argv,
+                          size_t cmd_argc) {
+    for (size_t i = 0u; i < cmd_argc; i++) {
+        if (!cmd_argv || !cmd_argv[i]) return false;
+        if (!term_push(plan, cmd_argv[i])) return false;
+    }
+    return true;
+}
+
+typedef enum {
+    TERM_UNKNOWN = 0,
+    TERM_KITTY,
+    TERM_GHOSTTY,
+    TERM_ALACRITTY,
+    TERM_FOOT,
+    TERM_WEZTERM,
+    TERM_KONSOLE,
+    TERM_GNOME_TERMINAL,
+    TERM_XFCE4_TERMINAL,
+    TERM_XTERM,
+    TERM_TILIX,
+    TERM_WT,
+    TERM_PWSH,
+    TERM_CMD,
+    TERM_MACOS_TERMINAL,
+    TERM_MACOS_ITERM
+} TerminalKind;
+
+static TerminalKind identify_terminal(const char *term_name) {
+    if (!term_name || !*term_name) return TERM_UNKNOWN;
+    const char *base = path_basename_ptr(term_name);
+
+    if (ascii_ieq(base, "kitty"))          return TERM_KITTY;
+    if (ascii_ieq(base, "ghostty"))        return TERM_GHOSTTY;
+    if (ascii_ieq(base, "alacritty"))      return TERM_ALACRITTY;
+    if (ascii_ieq(base, "foot"))           return TERM_FOOT;
+    if (ascii_ieq(base, "wezterm") || ascii_ieq(base, "wezterm-gui")) return TERM_WEZTERM;
+    if (ascii_ieq(base, "konsole"))        return TERM_KONSOLE;
+    if (ascii_ieq(base, "gnome-terminal")) return TERM_GNOME_TERMINAL;
+    if (ascii_ieq(base, "xfce4-terminal")) return TERM_XFCE4_TERMINAL;
+    if (ascii_ieq(base, "xterm"))          return TERM_XTERM;
+    if (ascii_ieq(base, "tilix"))          return TERM_TILIX;
+    if (ascii_ieq(base, "wt.exe") || ascii_ieq(base, "wt")) return TERM_WT;
+    if (ascii_ieq(base, "pwsh.exe") || ascii_ieq(base, "pwsh") ||
+        ascii_ieq(base, "powershell.exe") || ascii_ieq(base, "powershell")) {
+        return TERM_PWSH;
+    }
+    if (ascii_ieq(base, "cmd.exe") || ascii_ieq(base, "cmd")) return TERM_CMD;
+    if (ascii_ieq(base, "Terminal.app") || ascii_ieq(base, "Terminal") ||
+        ascii_ieq(base, "open")) {
+        return TERM_MACOS_TERMINAL;
+    }
+    if (ascii_ieq(base, "iTerm.app") || ascii_ieq(base, "iTerm2") ||
+        ascii_ieq(base, "iTerm")) {
+        return TERM_MACOS_ITERM;
+    }
+    return TERM_UNKNOWN;
+}
+
+bool rosie_os_build_terminal_plan(const char *preferred_term_opt,
+                                  const char *work_dir,
+                                  const char *const *cmd_argv,
+                                  size_t cmd_argc,
+                                  bool keep_open,
+                                  RosieTerminalPlan *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (cmd_argc > 0u && !cmd_argv) return false;
+
+    const char *chosen = preferred_term_opt;
+    if (!chosen || !*chosen) {
+        const char *env_term = rosie_env("TERMINAL");
+        if (env_term && *env_term && identify_terminal(env_term) != TERM_UNKNOWN) {
+            chosen = env_term;
+        } else {
+#ifdef _WIN32
+            chosen = "wt.exe";
+#elif defined(__APPLE__)
+            chosen = "Terminal.app";
+#else
+            chosen = "kitty";
+#endif
+        }
+    }
+
+    TerminalKind kind = identify_terminal(chosen);
+    if (kind == TERM_UNKNOWN) return false;
+
+    bool has_dir = (work_dir && *work_dir);
+    bool has_cmd = (cmd_argc > 0u);
+    bool ok      = true;
+
+    switch (kind) {
+    case TERM_KITTY:
+        rosie_strlcpy(out->exe, "kitty", sizeof(out->exe));
+        ok = term_push(out, "kitty");
+        if (ok && keep_open) ok = term_push(out, "--hold");
+        if (ok && has_dir)   ok = term_push(out, "--directory") && term_push(out, work_dir);
+        if (ok && has_cmd)   ok = term_push(out, "--") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_GHOSTTY:
+        rosie_strlcpy(out->exe, "ghostty", sizeof(out->exe));
+        ok = term_push(out, "ghostty");
+        if (ok && keep_open) ok = term_push(out, "--wait-after-command=true");
+        if (ok && has_dir)   ok = term_push_kv(out, "--working-directory=", work_dir);
+        if (ok && has_cmd)   ok = term_push(out, "-e") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_ALACRITTY:
+        rosie_strlcpy(out->exe, "alacritty", sizeof(out->exe));
+        ok = term_push(out, "alacritty");
+        if (ok && keep_open) ok = term_push(out, "--hold");
+        if (ok && has_dir)   ok = term_push(out, "--working-directory") && term_push(out, work_dir);
+        if (ok && has_cmd)   ok = term_push(out, "-e") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_FOOT:
+        rosie_strlcpy(out->exe, "foot", sizeof(out->exe));
+        ok = term_push(out, "foot");
+        if (ok && keep_open) ok = term_push(out, "--hold");
+        if (ok && has_dir)   ok = term_push(out, "-D") && term_push(out, work_dir);
+        if (ok && has_cmd)   ok = term_push(out, "--") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_WEZTERM:
+        rosie_strlcpy(out->exe, "wezterm", sizeof(out->exe));
+        ok = term_push(out, "wezterm") && term_push(out, "start");
+        if (ok && has_dir) ok = term_push(out, "--cwd") && term_push(out, work_dir);
+        if (ok && has_cmd) ok = term_push(out, "--") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_KONSOLE:
+        rosie_strlcpy(out->exe, "konsole", sizeof(out->exe));
+        ok = term_push(out, "konsole");
+        if (ok && keep_open) ok = term_push(out, "--hold");
+        if (ok && has_dir)   ok = term_push(out, "--workdir") && term_push(out, work_dir);
+        if (ok && has_cmd)   ok = term_push(out, "-e") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_GNOME_TERMINAL:
+        rosie_strlcpy(out->exe, "gnome-terminal", sizeof(out->exe));
+        ok = term_push(out, "gnome-terminal");
+        if (ok && has_dir) ok = term_push_kv(out, "--working-directory=", work_dir);
+        if (ok && has_cmd) ok = term_push(out, "--") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_XFCE4_TERMINAL:
+        rosie_strlcpy(out->exe, "xfce4-terminal", sizeof(out->exe));
+        ok = term_push(out, "xfce4-terminal");
+        if (ok && keep_open) ok = term_push(out, "--hold");
+        if (ok && has_dir)   ok = term_push_kv(out, "--working-directory=", work_dir);
+        /* Use `-x` (direct exec argv) instead of `-e` (single-string shell parse). */
+        if (ok && has_cmd)   ok = term_push(out, "-x") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_XTERM:
+        rosie_strlcpy(out->exe, "xterm", sizeof(out->exe));
+        ok = term_push(out, "xterm");
+        if (ok && keep_open) ok = term_push(out, "-hold");
+        if (ok && has_cmd)   ok = term_push(out, "-e") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_TILIX:
+        rosie_strlcpy(out->exe, "tilix", sizeof(out->exe));
+        ok = term_push(out, "tilix");
+        if (ok && has_dir) ok = term_push_kv(out, "--working-directory=", work_dir);
+        if (ok && has_cmd) ok = term_push(out, "-e") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_WT:
+        rosie_strlcpy(out->exe, "wt.exe", sizeof(out->exe));
+        ok = term_push(out, "wt.exe");
+        if (ok && has_dir) ok = term_push(out, "-d") && term_push(out, work_dir);
+        if (ok && has_cmd) ok = term_push(out, "--") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+
+    case TERM_PWSH: {
+        const char *exe = ascii_icontains(chosen, "powershell") ? "powershell.exe" : "pwsh.exe";
+        rosie_strlcpy(out->exe, exe, sizeof(out->exe));
+        ok = term_push(out, exe) && term_push(out, "-NoProfile");
+        if (ok && keep_open) ok = term_push(out, "-NoExit");
+        if (ok && has_cmd)   ok = term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+    }
+
+    case TERM_CMD:
+        rosie_strlcpy(out->exe, "cmd.exe", sizeof(out->exe));
+        ok = term_push(out, "cmd.exe");
+        if (ok && has_cmd) {
+            ok = term_push(out, keep_open ? "/K" : "/C") &&
+                 term_push_cmd(out, cmd_argv, cmd_argc);
+        }
+        break;
+
+    case TERM_MACOS_TERMINAL:
+    case TERM_MACOS_ITERM: {
+        const char *app = (kind == TERM_MACOS_ITERM) ? "iTerm" : "Terminal";
+        rosie_strlcpy(out->exe, "open", sizeof(out->exe));
+        ok = term_push(out, "open") && term_push(out, "-a") && term_push(out, app);
+        if (ok && has_dir && !has_cmd) ok = term_push(out, work_dir);
+        if (ok && has_cmd) ok = term_push(out, "--args") && term_push_cmd(out, cmd_argv, cmd_argc);
+        break;
+    }
+
+    default:
+        ok = false;
+        break;
+    }
+
+    if (!ok) {
+        memset(out, 0, sizeof(*out));
+    }
+    return ok;
+}
+
+/* ---------- 4. Built-In Native Platform Host Implementation ---------- */
+
+#ifdef _WIN32
+
+static bool native_probe_exe(void *ctx, const char *exe_name) {
+    (void)ctx;
+    if (!exe_name || !*exe_name) return false;
+    wchar_t wexe[260];
+    if (!win32_to_wide(exe_name, wexe, (int)ROSIE_ARRAY_LEN(wexe))) return false;
+    wchar_t found[MAX_PATH * 2];
+    DWORD n = SearchPathW(NULL, wexe, L".exe", (DWORD)ROSIE_ARRAY_LEN(found), found, NULL);
+    return n > 0u && n < (DWORD)ROSIE_ARRAY_LEN(found);
+}
+
+/* Append one argv token using Microsoft CommandLineToArgvW escaping (zero shell parsing). */
+static bool win32_append_quoted_arg(RosieStr *cmd, const char *arg) {
+    if (cmd->len > 0u && !rosie_str_append_char(cmd, ' ')) return false;
+    bool need_quotes = (*arg == '\0');
+    for (const char *p = arg; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '"') {
+            need_quotes = true;
+            break;
+        }
+    }
+    if (!need_quotes) return rosie_str_append(cmd, arg);
+    if (!rosie_str_append_char(cmd, '"')) return false;
+
+    size_t bs = 0u;
+    for (const char *p = arg; *p; p++) {
+        if (*p == '\\') {
+            bs++;
+        } else if (*p == '"') {
+            for (size_t i = 0u; i < bs * 2u + 1u; i++) {
+                if (!rosie_str_append_char(cmd, '\\')) return false;
+            }
+            if (!rosie_str_append_char(cmd, '"')) return false;
+            bs = 0u;
+        } else {
+            for (size_t i = 0u; i < bs; i++) {
+                if (!rosie_str_append_char(cmd, '\\')) return false;
+            }
+            bs = 0u;
+            if (!rosie_str_append_char(cmd, *p)) return false;
+        }
+    }
+    for (size_t i = 0u; i < bs * 2u; i++) {
+        if (!rosie_str_append_char(cmd, '\\')) return false;
+    }
+    return rosie_str_append_char(cmd, '"');
+}
+
+static bool native_spawn_argv(void *ctx,
+                              const char *work_dir,
+                              const char *const *argv,
+                              bool wait_exit,
+                              int timeout_ms,
+                              int *exit_code_out,
+                              char *stdout_out,
+                              size_t stdout_cap) {
+    (void)ctx;
+    if (exit_code_out) *exit_code_out = -1;
+    if (stdout_out && stdout_cap > 0u) stdout_out[0] = '\0';
+    if (!argv || !argv[0] || !argv[0][0]) return false;
+
+    RosieStr cmd;
+    rosie_str_init(&cmd, 256u);
+    for (size_t i = 0u; argv[i]; i++) {
+        if (!win32_append_quoted_arg(&cmd, argv[i])) {
+            rosie_str_clear(&cmd);
+            return false;
+        }
+    }
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd.data, -1, NULL, 0);
+    if (wlen <= 0) {
+        rosie_str_clear(&cmd);
+        return false;
+    }
+    wchar_t *wcmd = (wchar_t *)calloc((size_t)wlen, sizeof(wchar_t));
+    if (!wcmd) {
+        rosie_str_clear(&cmd);
+        return false;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, cmd.data, -1, wcmd, wlen);
+    rosie_str_clear(&cmd);
+
+    wchar_t wdir_buf[MAX_PATH * 2];
+    const wchar_t *wdir = NULL;
+    if (work_dir && *work_dir) {
+        if (!win32_to_wide(work_dir, wdir_buf, (int)ROSIE_ARRAY_LEN(wdir_buf))) {
+            free(wcmd);
+            return false;
+        }
+        wdir = wdir_buf;
+    }
+
+    HANDLE h_rd = NULL;
+    HANDLE h_wr = NULL;
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = (DWORD)sizeof(si);
+
+    BOOL inherit = FALSE;
+    if (wait_exit && stdout_out && stdout_cap > 0u) {
+        SECURITY_ATTRIBUTES sa;
+        sa.nLength              = (DWORD)sizeof(sa);
+        sa.lpSecurityDescriptor = NULL;
+        sa.bInheritHandle       = TRUE;
+        if (CreatePipe(&h_rd, &h_wr, &sa, 0u)) {
+            SetHandleInformation(h_rd, HANDLE_FLAG_INHERIT, 0u);
+            si.dwFlags    = STARTF_USESTDHANDLES;
+            si.hStdOutput = h_wr;
+            si.hStdError  = GetStdHandle(STD_ERROR_HANDLE);
+            si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+            inherit       = TRUE;
+        }
+    }
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    DWORD flags = wait_exit ? CREATE_NO_WINDOW : CREATE_NEW_PROCESS_GROUP;
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, inherit, flags, NULL, wdir, &si, &pi);
+    free(wcmd);
+    if (h_wr) CloseHandle(h_wr);
+
+    if (!ok) {
+        if (h_rd) CloseHandle(h_rd);
+        return false;
+    }
+
+    if (!wait_exit) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (h_rd) CloseHandle(h_rd);
+        if (exit_code_out) *exit_code_out = 0;
+        return true;
+    }
+
+    int64_t deadline_us = rosie_time_monotonic_us() +
+        (int64_t)(timeout_ms > 0 ? timeout_ms : ROSIE_OS_DEFAULT_TIMEOUT_MS) * 1000LL;
+    size_t out_len = 0u;
+    bool timed_out = false;
+
+    for (;;) {
+        if (h_rd) {
+            DWORD avail = 0u;
+            while (PeekNamedPipe(h_rd, NULL, 0u, NULL, &avail, NULL) && avail > 0u) {
+                char chunk[512];
+                DWORD want = avail < sizeof(chunk) ? avail : (DWORD)sizeof(chunk);
+                DWORD got  = 0u;
+                if (!ReadFile(h_rd, chunk, want, &got, NULL) || got == 0u) break;
+                if (stdout_out && out_len + 1u < stdout_cap) {
+                    size_t copy_n = (size_t)got;
+                    if (copy_n > stdout_cap - 1u - out_len) {
+                        copy_n = stdout_cap - 1u - out_len;
+                    }
+                    memcpy(stdout_out + out_len, chunk, copy_n);
+                    out_len += copy_n;
+                    stdout_out[out_len] = '\0';
+                }
+            }
+        }
+        DWORD wr = WaitForSingleObject(pi.hProcess, 20u);
+        if (wr == WAIT_OBJECT_0) break;
+        if (rosie_time_monotonic_us() >= deadline_us) {
+            timed_out = true;
+            TerminateProcess(pi.hProcess, 1u);
+            WaitForSingleObject(pi.hProcess, 500u);
+            break;
+        }
+    }
+
+    if (h_rd) {
+        DWORD avail = 0u;
+        while (PeekNamedPipe(h_rd, NULL, 0u, NULL, &avail, NULL) && avail > 0u) {
+            char chunk[512];
+            DWORD want = avail < sizeof(chunk) ? avail : (DWORD)sizeof(chunk);
+            DWORD got  = 0u;
+            if (!ReadFile(h_rd, chunk, want, &got, NULL) || got == 0u) break;
+            if (stdout_out && out_len + 1u < stdout_cap) {
+                size_t copy_n = (size_t)got;
+                if (copy_n > stdout_cap - 1u - out_len) {
+                    copy_n = stdout_cap - 1u - out_len;
+                }
+                memcpy(stdout_out + out_len, chunk, copy_n);
+                out_len += copy_n;
+                stdout_out[out_len] = '\0';
+            }
+        }
+        CloseHandle(h_rd);
+    }
+
+    DWORD code = 1u;
+    if (!timed_out && GetExitCodeProcess(pi.hProcess, &code)) {
+        if (exit_code_out) *exit_code_out = (int)code;
+    } else if (exit_code_out) {
+        *exit_code_out = -1;
+    }
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return !timed_out;
+}
+
+typedef HINSTANCE (WINAPI *RosieShellExecuteWFn)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+
+static bool native_open_uri(void *ctx, const char *uri) {
+    (void)ctx;
+    if (!uri || !*uri) return false;
+    wchar_t wuri[1024];
+    if (!win32_to_wide(uri, wuri, (int)ROSIE_ARRAY_LEN(wuri))) return false;
+
+    HMODULE h_shell = LoadLibraryA("shell32.dll");
+    if (!h_shell) return false;
+    FARPROC proc = GetProcAddress(h_shell, "ShellExecuteW");
+    bool ok = false;
+    if (proc) {
+        RosieShellExecuteWFn fn = NULL;
+        memcpy(&fn, &proc, sizeof(fn));
+        HINSTANCE r = fn(NULL, L"open", wuri, NULL, NULL, SW_SHOWNORMAL);
+        ok = ((INT_PTR)r > 32);
+    }
+    FreeLibrary(h_shell);
+    return ok;
+}
+
+typedef HWND  (WINAPI *RosieGetForegroundWindowFn)(void);
+typedef int   (WINAPI *RosieGetWindowTextWFn)(HWND, LPWSTR, int);
+typedef DWORD (WINAPI *RosieGetWindowThreadProcessIdFn)(HWND, LPDWORD);
+
+static bool native_get_active_window(void *ctx,
+                                     char *app_out,
+                                     size_t app_cap,
+                                     char *title_out,
+                                     size_t title_cap) {
+    (void)ctx;
+    if (app_out && app_cap > 0u)     app_out[0]   = '\0';
+    if (title_out && title_cap > 0u) title_out[0] = '\0';
+
+    HMODULE h_user = LoadLibraryA("user32.dll");
+    if (!h_user) return false;
+
+    FARPROC p_fg  = GetProcAddress(h_user, "GetForegroundWindow");
+    FARPROC p_txt = GetProcAddress(h_user, "GetWindowTextW");
+    FARPROC p_pid = GetProcAddress(h_user, "GetWindowThreadProcessId");
+    if (!p_fg || !p_txt || !p_pid) {
+        FreeLibrary(h_user);
+        return false;
+    }
+
+    RosieGetForegroundWindowFn     fn_fg  = NULL;
+    RosieGetWindowTextWFn          fn_txt = NULL;
+    RosieGetWindowThreadProcessIdFn fn_pid = NULL;
+    memcpy(&fn_fg,  &p_fg,  sizeof(fn_fg));
+    memcpy(&fn_txt, &p_txt, sizeof(fn_txt));
+    memcpy(&fn_pid, &p_pid, sizeof(fn_pid));
+
+    HWND hwnd = fn_fg();
+    if (!hwnd) {
+        FreeLibrary(h_user);
+        return false;
+    }
+
+    if (title_out && title_cap > 0u) {
+        wchar_t wtitle[512];
+        int n = fn_txt(hwnd, wtitle, (int)ROSIE_ARRAY_LEN(wtitle));
+        if (n > 0) {
+            win32_from_wide(wtitle, title_out, (int)title_cap);
+        }
+    }
+
+    if (app_out && app_cap > 0u) {
+        DWORD pid = 0u;
+        fn_pid(hwnd, &pid);
+        if (pid != 0u) {
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hp) {
+                wchar_t wimg[MAX_PATH * 2];
+                DWORD sz = (DWORD)ROSIE_ARRAY_LEN(wimg);
+                if (QueryFullProcessImageNameW(hp, 0u, wimg, &sz)) {
+                    char utf8_img[512];
+                    if (win32_from_wide(wimg, utf8_img, (int)sizeof(utf8_img))) {
+                        rosie_strlcpy(app_out, path_basename_ptr(utf8_img), app_cap);
+                    }
+                }
+                CloseHandle(hp);
+            }
+        }
+    }
+
+    FreeLibrary(h_user);
+    return true;
+}
+
+typedef int (WINAPI *RosieSHFileOperationWFn)(LPSHFILEOPSTRUCTW);
+
+static bool native_move_to_trash(void *ctx, const char *canon_path) {
+    (void)ctx;
+    if (!canon_path || !*canon_path) return false;
+
+    wchar_t wpath[MAX_PATH * 2 + 2];
+    memset(wpath, 0, sizeof(wpath));
+    if (!win32_to_wide(canon_path, wpath, (int)(MAX_PATH * 2))) return false;
+    /* SHFileOperationW requires double-NUL terminated path list (calloc/memset guarantees it). */
+
+    HMODULE h_shell = LoadLibraryA("shell32.dll");
+    if (!h_shell) return false;
+    FARPROC proc = GetProcAddress(h_shell, "SHFileOperationW");
+    bool ok = false;
+    if (proc) {
+        RosieSHFileOperationWFn fn = NULL;
+        memcpy(&fn, &proc, sizeof(fn));
+        SHFILEOPSTRUCTW op;
+        memset(&op, 0, sizeof(op));
+        op.wFunc  = FO_DELETE;
+        op.pFrom  = wpath;
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+        ok = (fn(&op) == 0 && !op.fAnyOperationsAborted);
+    }
+    FreeLibrary(h_shell);
+    return ok;
+}
+
+static bool native_check_permissions(void *ctx, char *missing_out, size_t missing_cap) {
+    (void)ctx;
+    if (missing_out && missing_cap > 0u) missing_out[0] = '\0';
+    return true;
+}
+
+#else /* POSIX (Linux & macOS) */
+
+static bool posix_is_exec_file(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    return access(path, X_OK) == 0;
+}
+
+static bool native_probe_exe(void *ctx, const char *exe_name) {
+    (void)ctx;
+    if (!exe_name || !*exe_name) return false;
+
+    if (strchr(exe_name, '/') != NULL) {
+        return posix_is_exec_file(exe_name);
+    }
+
+#ifdef __APPLE__
+    if (rosie_str_ends_with(exe_name, ".app")) {
+        static const char *const k_app_dirs[] = {
+            "/System/Applications/Utilities",
+            "/System/Applications",
+            "/Applications"
+        };
+        for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_app_dirs); i++) {
+            char *p = rosie_fs_join(k_app_dirs[i], exe_name);
+            bool ex = p && rosie_fs_exists(p);
+            free(p);
+            if (ex) return true;
+        }
+    }
+#endif
+
+    const char *path_env = rosie_env("PATH");
+    if (!path_env || !*path_env) return false;
+
+    const char *p = path_env;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dir_len    = colon ? (size_t)(colon - p) : strlen(p);
+        char candidate[ROSIE_OS_CANON_CAP];
+        if (dir_len == 0u) {
+            int n = snprintf(candidate, sizeof(candidate), "./%s", exe_name);
+            if (n > 0 && (size_t)n < sizeof(candidate) && posix_is_exec_file(candidate)) {
+                return true;
+            }
+        } else if (dir_len + 1u + strlen(exe_name) < sizeof(candidate)) {
+            memcpy(candidate, p, dir_len);
+            candidate[dir_len] = '/';
+            rosie_strlcpy(candidate + dir_len + 1u, exe_name, sizeof(candidate) - dir_len - 1u);
+            if (posix_is_exec_file(candidate)) {
+                return true;
+            }
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return false;
+}
+
+static bool native_spawn_argv(void *ctx,
+                              const char *work_dir,
+                              const char *const *argv,
+                              bool wait_exit,
+                              int timeout_ms,
+                              int *exit_code_out,
+                              char *stdout_out,
+                              size_t stdout_cap) {
+    (void)ctx;
+    if (exit_code_out) *exit_code_out = -1;
+    if (stdout_out && stdout_cap > 0u) stdout_out[0] = '\0';
+    if (!argv || !argv[0] || !argv[0][0]) return false;
+
+    int pipefd[2] = { -1, -1 };
+    bool capture  = wait_exit && stdout_out && stdout_cap > 0u;
+    if (capture) {
+        if (pipe(pipefd) != 0) return false;
+        int fl = fcntl(pipefd[0], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (capture) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+        }
+        return false;
+    }
+
+    if (pid == 0) {
+        /* Child process */
+        if (!wait_exit) {
+            /* Double-fork so detached GUI apps/terminals never leave zombies. */
+            (void)setsid();
+            pid_t grand = fork();
+            if (grand < 0) _exit(127);
+            if (grand > 0) _exit(0);
+        }
+
+        if (work_dir && *work_dir) {
+            if (chdir(work_dir) != 0) _exit(127);
+        }
+
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (!capture) {
+                (void)dup2(devnull, STDOUT_FILENO);
+                (void)dup2(devnull, STDERR_FILENO);
+            }
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+
+        if (capture) {
+            close(pipefd[0]);
+            (void)dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+        }
+
+        /* execvp requires `char *const *`; POSIX guarantees it does not mutate strings. */
+        char *exec_argv[65];
+        size_t n = 0u;
+        while (n < 64u && argv[n] != NULL) {
+            /* Duplicate into child heap (replaced immediately on execvp). */
+            exec_argv[n] = rosie_strdup(argv[n]);
+            if (!exec_argv[n]) _exit(127);
+            n++;
+        }
+        exec_argv[n] = NULL;
+        execvp(exec_argv[0], exec_argv);
+        _exit(127);
+    }
+
+    /* Parent process */
+    if (!wait_exit) {
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+        if (exit_code_out) *exit_code_out = 0;
+        return true;
+    }
+
+    if (capture) close(pipefd[1]);
+
+    int64_t deadline_us = rosie_time_monotonic_us() +
+        (int64_t)(timeout_ms > 0 ? timeout_ms : ROSIE_OS_DEFAULT_TIMEOUT_MS) * 1000LL;
+    size_t out_len = 0u;
+    int status     = 0;
+    bool exited    = false;
+    bool timed_out = false;
+    bool pipe_eof  = !capture;
+
+    while (!exited || !pipe_eof) {
+        if (capture && !pipe_eof) {
+            struct pollfd pfd;
+            pfd.fd      = pipefd[0];
+            pfd.events  = POLLIN;
+            pfd.revents = 0;
+            (void)poll(&pfd, 1u, 20);
+
+            char chunk[512];
+            ssize_t nr = read(pipefd[0], chunk, sizeof(chunk));
+            if (nr > 0) {
+                if (out_len + 1u < stdout_cap) {
+                    size_t copy_n = (size_t)nr;
+                    if (copy_n > stdout_cap - 1u - out_len) {
+                        copy_n = stdout_cap - 1u - out_len;
+                    }
+                    memcpy(stdout_out + out_len, chunk, copy_n);
+                    out_len += copy_n;
+                    stdout_out[out_len] = '\0';
+                }
+            } else if (nr == 0) {
+                pipe_eof = true;
+            }
+        } else if (!exited) {
+            rosie_sleep_ms(10u);
+        }
+
+        if (!exited) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) {
+                exited = true;
+            } else if (rosie_time_monotonic_us() >= deadline_us) {
+                timed_out = true;
+                (void)kill(pid, SIGKILL);
+                (void)waitpid(pid, &status, 0);
+                exited   = true;
+                pipe_eof = true;
+            }
+        }
+    }
+
+    if (capture) close(pipefd[0]);
+
+    if (timed_out) {
+        if (exit_code_out) *exit_code_out = -1;
+        return false;
+    }
+    if (exit_code_out) {
+        *exit_code_out = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+    return true;
+}
+
+static bool native_open_uri(void *ctx, const char *uri) {
+    if (!uri || !*uri) return false;
+#ifdef __APPLE__
+    const char *argv[] = { "open", uri, NULL };
+#else
+    const char *argv[] = { "xdg-open", uri, NULL };
+#endif
+    int ec = 0;
+    return native_spawn_argv(ctx, NULL, argv, false, 0, &ec, NULL, 0u);
+}
+
+static bool native_get_active_window(void *ctx,
+                                     char *app_out,
+                                     size_t app_cap,
+                                     char *title_out,
+                                     size_t title_cap) {
+    if (app_out && app_cap > 0u)     app_out[0]   = '\0';
+    if (title_out && title_cap > 0u) title_out[0] = '\0';
+
+#ifdef __APPLE__
+    const char *argv[] = {
+        "osascript", "-e",
+        "tell application \"System Events\" to get name of first process whose frontmost is true",
+        NULL
+    };
+    char buf[256] = {0};
+    int ec = -1;
+    if (native_probe_exe(ctx, "osascript") &&
+        native_spawn_argv(ctx, NULL, argv, true, 500, &ec, buf, sizeof(buf)) && ec == 0) {
+        char *t = rosie_str_trim_inplace(buf);
+        if (app_out && app_cap > 0u)     rosie_strlcpy(app_out, t, app_cap);
+        if (title_out && title_cap > 0u) rosie_strlcpy(title_out, t, title_cap);
+        return *t != '\0';
+    }
+    return false;
+#else
+    /* Hyprland fast path via `hyprctl activewindow -j`. */
+    if (rosie_env("HYPRLAND_INSTANCE_SIGNATURE") && native_probe_exe(ctx, "hyprctl")) {
+        const char *argv[] = { "hyprctl", "activewindow", "-j", NULL };
+        char json[2048] = {0};
+        int ec = -1;
+        if (native_spawn_argv(ctx, NULL, argv, true, 400, &ec, json, sizeof(json)) &&
+            ec == 0 && json[0] == '{') {
+            bool got_a = app_out && app_cap > 0u &&
+                         rosie_json_get_str(json, "class", app_out, app_cap);
+            bool got_t = title_out && title_cap > 0u &&
+                         rosie_json_get_str(json, "title", title_out, title_cap);
+            return got_a || got_t;
+        }
+    }
+    /* X11 fallback via `xdotool`. */
+    if (rosie_env("DISPLAY") && native_probe_exe(ctx, "xdotool")) {
+        const char *argv[] = { "xdotool", "getactivewindow", "getwindowname", NULL };
+        char out[256] = {0};
+        int ec = -1;
+        if (native_spawn_argv(ctx, NULL, argv, true, 400, &ec, out, sizeof(out)) && ec == 0) {
+            char *t = rosie_str_trim_inplace(out);
+            if (title_out && title_cap > 0u) rosie_strlcpy(title_out, t, title_cap);
+            return *t != '\0';
+        }
+    }
+    return false;
+#endif
+}
+
+static bool native_move_to_trash(void *ctx, const char *canon_path) {
+    if (!canon_path || !*canon_path) return false;
+#ifdef __APPLE__
+    (void)ctx;
+    const char *home = rosie_env("HOME");
+    if (!home || !*home) return false;
+    char *trash_dir = rosie_fs_join(home, ".Trash");
+    if (!trash_dir) return false;
+    rosie_fs_mkdir_p(trash_dir);
+    const char *base = path_basename_ptr(canon_path);
+    char *dst = rosie_fs_join(trash_dir, base);
+    if (dst && rosie_fs_exists(dst)) {
+        free(dst);
+        char *stamped = rosie_asprintf("%s.%lld", base, (long long)rosie_time_wall_secs());
+        dst = stamped ? rosie_fs_join(trash_dir, stamped) : NULL;
+        free(stamped);
+    }
+    free(trash_dir);
+    if (!dst) return false;
+    bool ok = (rename(canon_path, dst) == 0);
+    free(dst);
+    return ok;
+#else
+    if (native_probe_exe(ctx, "gio")) {
+        const char *argv[] = { "gio", "trash", canon_path, NULL };
+        int ec = -1;
+        if (native_spawn_argv(ctx, NULL, argv, true, 5000, &ec, NULL, 0u) && ec == 0) {
+            return true;
+        }
+    }
+    if (native_probe_exe(ctx, "trash-put")) {
+        const char *argv[] = { "trash-put", canon_path, NULL };
+        int ec = -1;
+        if (native_spawn_argv(ctx, NULL, argv, true, 5000, &ec, NULL, 0u) && ec == 0) {
+            return true;
+        }
+    }
+
+    /* Pure-C17 FreeDesktop.org Trash v1.0 fallback ($XDG_DATA_HOME/Trash/{files,info}). */
+    char *data_dir  = rosie_user_data_dir();
+    if (!data_dir) return false;
+    char *files_dir = rosie_fs_join3(data_dir, "Trash", "files");
+    char *info_dir  = rosie_fs_join3(data_dir, "Trash", "info");
+    free(data_dir);
+    if (!files_dir || !info_dir) {
+        free(files_dir);
+        free(info_dir);
+        return false;
+    }
+    (void)rosie_fs_mkdir_p(files_dir);
+    (void)rosie_fs_mkdir_p(info_dir);
+
+    const char *base = path_basename_ptr(canon_path);
+    char name_buf[300];
+    rosie_strlcpy(name_buf, base, sizeof(name_buf));
+    char *dst_file = rosie_fs_join(files_dir, name_buf);
+    if (dst_file && rosie_fs_exists(dst_file)) {
+        free(dst_file);
+        (void)snprintf(name_buf, sizeof(name_buf), "%s.%lld",
+                       base, (long long)rosie_time_wall_secs());
+        dst_file = rosie_fs_join(files_dir, name_buf);
+    }
+
+    char *info_name = rosie_asprintf("%s.trashinfo", name_buf);
+    char *info_path = info_name ? rosie_fs_join(info_dir, info_name) : NULL;
+    free(info_name);
+    free(files_dir);
+    free(info_dir);
+
+    bool ok = false;
+    if (dst_file && info_path) {
+        char *meta = rosie_asprintf("[Trash Info]\nPath=%s\n", canon_path);
+        if (meta && rosie_fs_write_atomic(info_path, meta, strlen(meta))) {
+            if (rename(canon_path, dst_file) == 0) {
+                ok = true;
+            } else {
+                (void)rosie_fs_unlink(info_path);
+            }
+        }
+        free(meta);
+    }
+    free(dst_file);
+    free(info_path);
+    return ok;
+#endif
+}
+
+static bool native_check_permissions(void *ctx, char *missing_out, size_t missing_cap) {
+    if (missing_out && missing_cap > 0u) missing_out[0] = '\0';
+
+    RosieStr missing;
+    rosie_str_init(&missing, 64u);
+
+#ifdef __APPLE__
+    if (!native_probe_exe(ctx, "open")) {
+        rosie_str_append(&missing, "open");
+    }
+    /* Probe Accessibility/Automation readiness only when osascript exists. */
+    if (!native_probe_exe(ctx, "osascript")) {
+        if (missing.len > 0u) rosie_str_append(&missing, ",");
+        rosie_str_append(&missing, "osascript");
+    }
+#else
+    if (!rosie_env("WAYLAND_DISPLAY") && !rosie_env("DISPLAY")) {
+        rosie_str_append(&missing, "display_session");
+    }
+    if (!native_probe_exe(ctx, "xdg-open")) {
+        if (missing.len > 0u) rosie_str_append(&missing, ",");
+        rosie_str_append(&missing, "xdg-open");
+    }
+    if (!rosie_env("DBUS_SESSION_BUS_ADDRESS")) {
+        if (missing.len > 0u) rosie_str_append(&missing, ",");
+        rosie_str_append(&missing, "dbus_session");
+    }
+#endif
+
+    bool ready = (missing.len == 0u);
+    if (!ready && missing_out && missing_cap > 0u) {
+        rosie_strlcpy(missing_out, missing.data, missing_cap);
+    }
+    rosie_str_clear(&missing);
+    return ready;
+}
+
+#endif /* _WIN32 vs POSIX */
+
+static void native_sleep_ms(void *ctx, uint32_t ms) {
+    (void)ctx;
+    rosie_sleep_ms(ms);
+}
+
+static const RosieOsActionsHost k_native_host = {
+#ifdef _WIN32
+    .os_name           = "win32",
+#elif defined(__APPLE__)
+    .os_name           = "macos",
+#else
+    .os_name           = "linux",
+#endif
+    .probe_exe         = native_probe_exe,
+    .spawn_argv        = native_spawn_argv,
+    .open_uri          = native_open_uri,
+    .get_active_window = native_get_active_window,
+    .move_to_trash     = native_move_to_trash,
+    .check_permissions = native_check_permissions,
+    .sleep_ms          = native_sleep_ms
+};
+
+const RosieOsActionsHost *rosie_os_actions_native_host(void) {
+    return &k_native_host;
+}
+
+void rosie_os_actions_init(RosieOsActions *oa,
+                           const RosieOsActionsHost *host_opt,
+                           void *host_ctx) {
+    if (!oa) return;
+    memset(oa, 0, sizeof(*oa));
+    oa->host     = host_opt ? host_opt : rosie_os_actions_native_host();
+    oa->host_ctx = host_opt ? host_ctx : NULL;
+}
+
+/* ---------- 5. Portable File Stat & Atomic Copy Helpers ---------- */
+
+static bool file_stat_info(const char *path,
+                           bool *exists_out,
+                           bool *is_dir_out,
+                           uint64_t *size_out) {
+    if (exists_out) *exists_out = false;
+    if (is_dir_out) *is_dir_out = false;
+    if (size_out)   *size_out   = 0u;
+    if (!path || !*path) return false;
+
+#ifdef _WIN32
+    wchar_t wpath[MAX_PATH * 2];
+    if (!win32_to_wide(path, wpath, (int)ROSIE_ARRAY_LEN(wpath))) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) return false;
+    if (exists_out) *exists_out = true;
+    if (is_dir_out) *is_dir_out = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+    if (size_out) {
+        *size_out = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    }
+    return true;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    if (exists_out) *exists_out = true;
+    if (is_dir_out) *is_dir_out = S_ISDIR(st.st_mode);
+    if (size_out)   *size_out   = (st.st_size >= 0) ? (uint64_t)st.st_size : 0u;
+    return true;
+#endif
+}
+
+static bool copy_file_atomic(const char *canon_src,
+                             const char *canon_dst,
+                             uint64_t *copied_bytes_out) {
+    static uint32_t s_tmp_seq = 0u;
+    if (copied_bytes_out) *copied_bytes_out = 0u;
+
+    FILE *in = fopen(canon_src, "rb");
+    if (!in) return false;
+
+#ifdef _WIN32
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    char *tmp = rosie_asprintf("%s.rosie_tmp.%lu.%u", canon_dst, pid, ++s_tmp_seq);
+    if (!tmp) {
+        fclose(in);
+        return false;
+    }
+
+    FILE *out = fopen(tmp, "wb");
+    if (!out) {
+        fclose(in);
+        free(tmp);
+        return false;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(ROSIE_OS_COPY_CHUNK_BYTES);
+    if (!buf) {
+        fclose(in);
+        fclose(out);
+        (void)remove(tmp);
+        free(tmp);
+        return false;
+    }
+
+    uint64_t total = 0u;
+    bool io_ok     = true;
+    for (;;) {
+        size_t nr = fread(buf, 1u, ROSIE_OS_COPY_CHUNK_BYTES, in);
+        if (nr > 0u) {
+            if (fwrite(buf, 1u, nr, out) != nr) {
+                io_ok = false;
+                break;
+            }
+            total += (uint64_t)nr;
+        }
+        if (nr < ROSIE_OS_COPY_CHUNK_BYTES) {
+            if (ferror(in)) io_ok = false;
+            break;
+        }
+    }
+
+    free(buf);
+    if (fflush(out) != 0) io_ok = false;
+    if (fclose(out) != 0) io_ok = false;
+    (void)fclose(in);
+
+    if (!io_ok) {
+        (void)remove(tmp);
+        free(tmp);
+        return false;
+    }
+
+    bool moved = false;
+#ifdef _WIN32
+    wchar_t wtmp[MAX_PATH * 2];
+    wchar_t wdst[MAX_PATH * 2];
+    if (win32_to_wide(tmp, wtmp, (int)ROSIE_ARRAY_LEN(wtmp)) &&
+        win32_to_wide(canon_dst, wdst, (int)ROSIE_ARRAY_LEN(wdst))) {
+        moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING) != 0;
+    }
+#else
+    moved = (rename(tmp, canon_dst) == 0);
+#endif
+
+    if (!moved) {
+        (void)remove(tmp);
+        free(tmp);
+        return false;
+    }
+
+    free(tmp);
+    if (copied_bytes_out) *copied_bytes_out = total;
+    return true;
+}
+
+static int cmp_str_ptrs(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+/* ---------- 6. Authz-Enforced Filesystem Operations ---------- */
+
+bool rosie_os_fs_list(RosieOsActions *oa,
+                      const RosieAuthzCtx *authz,
+                      const char *dir,
+                      char *out,
+                      size_t out_cap,
+                      RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    RosieOsActionResult *r = res ? res : &local;
+    result_init(r);
+    if (out && out_cap > 0u) out[0] = '\0';
+
+    if (!oa || !oa->host || !authz || !dir || !*dir) {
+        set_err(r, "invalid arguments to fs_list");
+        return false;
+    }
+
+    char canon[ROSIE_OS_CANON_CAP] = {0};
+    char reason[256]               = {0};
+    RosieAuthzDecision dec = rosie_authz_check_path(authz, dir, ROSIE_OP_READ,
+                                                    canon, sizeof(canon),
+                                                    reason, sizeof(reason));
+    r->authz = dec;
+    if (dec != ROSIE_AUTHZ_ALLOW) {
+        set_err(r, reason);
+        audit_action(oa, authz, "fs_list", dir, dec, reason);
+        return false;
+    }
+
+    RosieVec entries;
+    rosie_vec_init(&entries, free);
+
+#ifdef _WIN32
+    char pattern[ROSIE_OS_CANON_CAP];
+    int pn = snprintf(pattern, sizeof(pattern), "%s\\*", canon);
+    if (pn < 0 || (size_t)pn >= sizeof(pattern)) {
+        rosie_vec_clear(&entries);
+        set_err(r, "directory path too long");
+        return false;
+    }
+    wchar_t wpat[MAX_PATH * 2];
+    if (!win32_to_wide(pattern, wpat, (int)ROSIE_ARRAY_LEN(wpat))) {
+        rosie_vec_clear(&entries);
+        set_err(r, "utf-8 conversion failed");
+        return false;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(wpat, &fd);
+    if (hf == INVALID_HANDLE_VALUE) {
+        rosie_vec_clear(&entries);
+        set_err(r, "failed to open directory");
+        return false;
+    }
+    do {
+        char name[512];
+        if (!win32_from_wide(fd.cFileName, name, (int)sizeof(name))) continue;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        bool is_d = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+        char *entry = is_d ? rosie_asprintf("%s/", name) : rosie_strdup(name);
+        if (entry && !rosie_vec_push(&entries, entry)) free(entry);
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+#else
+    DIR *dp = opendir(canon);
+    if (!dp) {
+        rosie_vec_clear(&entries);
+        set_err(r, "failed to open directory");
+        return false;
+    }
+    struct dirent *de = NULL;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char *child = rosie_fs_join(canon, de->d_name);
+        bool is_d   = false;
+        if (child) {
+            (void)file_stat_info(child, NULL, &is_d, NULL);
+            free(child);
+        }
+        char *entry = is_d ? rosie_asprintf("%s/", de->d_name) : rosie_strdup(de->d_name);
+        if (entry && !rosie_vec_push(&entries, entry)) free(entry);
+    }
+    closedir(dp);
+#endif
+
+    if (entries.len > 1u) {
+        qsort(entries.items, entries.len, sizeof(entries.items[0]), cmp_str_ptrs);
+    }
+
+    RosieStr listing;
+    rosie_str_init(&listing, 256u);
+    for (size_t i = 0u; i < entries.len; i++) {
+        (void)rosie_str_append(&listing, (const char *)entries.items[i]);
+        (void)rosie_str_append_char(&listing, '\n');
+    }
+    rosie_vec_clear(&entries);
+
+    if (out && out_cap > 0u) {
+        rosie_strlcpy(out, listing.data ? listing.data : "", out_cap);
+    }
+    rosie_strlcpy(r->output, listing.data ? listing.data : "", sizeof(r->output));
+    rosie_strlcpy(r->resolved_target, canon, sizeof(r->resolved_target));
+    rosie_str_clear(&listing);
+
+    r->ok        = true;
+    r->exit_code = 0;
+    audit_action(oa, authz, "fs_list", canon, ROSIE_AUTHZ_ALLOW, "ok");
+    return true;
+}
+
+bool rosie_os_fs_copy(RosieOsActions *oa,
+                      const RosieAuthzCtx *authz,
+                      const char *src,
+                      const char *dst,
+                      bool overwrite,
+                      RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    RosieOsActionResult *r = res ? res : &local;
+    result_init(r);
+
+    if (!oa || !oa->host || !authz || !src || !*src || !dst || !*dst) {
+        set_err(r, "invalid arguments to fs_copy");
+        return false;
+    }
+
+    char canon_src[ROSIE_OS_CANON_CAP] = {0};
+    char canon_dst[ROSIE_OS_CANON_CAP] = {0};
+    char reason[256]                   = {0};
+
+    RosieAuthzDecision dec_src = rosie_authz_check_path(authz, src, ROSIE_OP_READ,
+                                                        canon_src, sizeof(canon_src),
+                                                        reason, sizeof(reason));
+    if (dec_src != ROSIE_AUTHZ_ALLOW) {
+        r->authz = dec_src;
+        set_err(r, reason);
+        audit_action(oa, authz, "fs_copy", src, dec_src, reason);
+        return false;
+    }
+
+    RosieAuthzDecision dec_dst = rosie_authz_check_path(authz, dst, ROSIE_OP_WRITE,
+                                                        canon_dst, sizeof(canon_dst),
+                                                        reason, sizeof(reason));
+    if (dec_dst != ROSIE_AUTHZ_ALLOW) {
+        r->authz = dec_dst;
+        set_err(r, reason);
+        audit_action(oa, authz, "fs_copy", dst, dec_dst, reason);
+        return false;
+    }
+
+    if (paths_same_canon(canon_src, canon_dst)) {
+        r->authz = ROSIE_AUTHZ_DENY;
+        set_err(r, "source and destination are identical");
+        return false;
+    }
+
+    bool src_exists = false;
+    bool src_is_dir = false;
+    uint64_t src_sz = 0u;
+    if (!file_stat_info(canon_src, &src_exists, &src_is_dir, &src_sz) || !src_exists) {
+        r->authz = ROSIE_AUTHZ_ALLOW;
+        set_err(r, "source file does not exist");
+        return false;
+    }
+    if (src_is_dir) {
+        r->authz = ROSIE_AUTHZ_DENY;
+        set_err(r, "fs_copy only supports regular files");
+        return false;
+    }
+
+    if (src_sz > ROSIE_OS_MAX_COPY_TIER1_BYTES && !authz->tier2_confirmed) {
+        r->authz = ROSIE_AUTHZ_NEEDS_TIER2;
+        set_err(r, "file exceeds 250 MB limit; Tier-2 confirmation required");
+        audit_action(oa, authz, "fs_copy", canon_src, ROSIE_AUTHZ_NEEDS_TIER2, r->error);
+        return false;
+    }
+
+    bool dst_exists = false;
+    bool dst_is_dir = false;
+    (void)file_stat_info(canon_dst, &dst_exists, &dst_is_dir, NULL);
+    if (dst_exists) {
+        if (dst_is_dir) {
+            r->authz = ROSIE_AUTHZ_DENY;
+            set_err(r, "destination is a directory");
+            return false;
+        }
+        if (!overwrite) {
+            r->authz = ROSIE_AUTHZ_DENY;
+            set_err(r, "destination exists and overwrite is false");
+            return false;
+        }
+        if (!authz->tier2_confirmed) {
+            r->authz = ROSIE_AUTHZ_NEEDS_TIER2;
+            set_err(r, "overwriting existing file requires Tier-2 confirmation");
+            audit_action(oa, authz, "fs_copy", canon_dst, ROSIE_AUTHZ_NEEDS_TIER2, r->error);
+            return false;
+        }
+    }
+
+    char *parent = rosie_fs_dirname(canon_dst);
+    if (parent) {
+        (void)rosie_fs_mkdir_p(parent);
+        free(parent);
+    }
+
+    uint64_t copied = 0u;
+    if (!copy_file_atomic(canon_src, canon_dst, &copied)) {
+        r->authz = ROSIE_AUTHZ_ALLOW;
+        set_err(r, "atomic file copy failed");
+        return false;
+    }
+
+    rosie_strlcpy(r->resolved_target, canon_dst, sizeof(r->resolved_target));
+    r->authz     = ROSIE_AUTHZ_ALLOW;
+    r->ok        = true;
+    r->exit_code = 0;
+    audit_action(oa, authz, "fs_copy", canon_dst, ROSIE_AUTHZ_ALLOW, "ok");
+    return true;
+}
+
+bool rosie_os_fs_move(RosieOsActions *oa,
+                      const RosieAuthzCtx *authz,
+                      const char *src,
+                      const char *dst,
+                      bool overwrite,
+                      RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    RosieOsActionResult *r = res ? res : &local;
+    result_init(r);
+
+    if (!oa || !oa->host || !authz || !src || !*src || !dst || !*dst) {
+        set_err(r, "invalid arguments to fs_move");
+        return false;
+    }
+
+    char canon_src[ROSIE_OS_CANON_CAP] = {0};
+    char canon_dst[ROSIE_OS_CANON_CAP] = {0};
+    char reason[256]                   = {0};
+
+    RosieAuthzDecision dec_src = rosie_authz_check_path(authz, src, ROSIE_OP_WRITE,
+                                                        canon_src, sizeof(canon_src),
+                                                        reason, sizeof(reason));
+    if (dec_src != ROSIE_AUTHZ_ALLOW) {
+        r->authz = dec_src;
+        set_err(r, reason);
+        audit_action(oa, authz, "fs_move", src, dec_src, reason);
+        return false;
+    }
+
+    RosieAuthzDecision dec_dst = rosie_authz_check_path(authz, dst, ROSIE_OP_WRITE,
+                                                        canon_dst, sizeof(canon_dst),
+                                                        reason, sizeof(reason));
+    if (dec_dst != ROSIE_AUTHZ_ALLOW) {
+        r->authz = dec_dst;
+        set_err(r, reason);
+        audit_action(oa, authz, "fs_move", dst, dec_dst, reason);
+        return false;
+    }
+
+    bool src_exists = false;
+    bool src_is_dir = false;
+    uint64_t src_sz = 0u;
+    if (!file_stat_info(canon_src, &src_exists, &src_is_dir, &src_sz) || !src_exists) {
+        r->authz = ROSIE_AUTHZ_ALLOW;
+        set_err(r, "source path does not exist");
+        return false;
+    }
+
+    if (paths_same_canon(canon_src, canon_dst)) {
+        rosie_strlcpy(r->resolved_target, canon_dst, sizeof(r->resolved_target));
+        r->authz     = ROSIE_AUTHZ_ALLOW;
+        r->ok        = true;
+        r->exit_code = 0;
+        return true;
+    }
+
+    bool dst_exists = false;
+    (void)file_stat_info(canon_dst, &dst_exists, NULL, NULL);
+    if (dst_exists) {
+        if (!overwrite) {
+            r->authz = ROSIE_AUTHZ_DENY;
+            set_err(r, "destination exists and overwrite is false");
+            return false;
+        }
+        if (!authz->tier2_confirmed) {
+            r->authz = ROSIE_AUTHZ_NEEDS_TIER2;
+            set_err(r, "overwriting existing destination requires Tier-2 confirmation");
+            audit_action(oa, authz, "fs_move", canon_dst, ROSIE_AUTHZ_NEEDS_TIER2, r->error);
+            return false;
+        }
+    }
+
+    char *parent = rosie_fs_dirname(canon_dst);
+    if (parent) {
+        (void)rosie_fs_mkdir_p(parent);
+        free(parent);
+    }
+
+    bool renamed = false;
+    bool exdev   = false;
+#ifdef _WIN32
+    wchar_t wsrc[MAX_PATH * 2];
+    wchar_t wdst[MAX_PATH * 2];
+    if (win32_to_wide(canon_src, wsrc, (int)ROSIE_ARRAY_LEN(wsrc)) &&
+        win32_to_wide(canon_dst, wdst, (int)ROSIE_ARRAY_LEN(wdst))) {
+        DWORD flags = overwrite ? MOVEFILE_REPLACE_EXISTING : 0u;
+        renamed = MoveFileExW(wsrc, wdst, flags) != 0;
+        if (!renamed && GetLastError() == ERROR_NOT_SAME_DEVICE) {
+            exdev = true;
+        }
+    }
+#else
+    if (rename(canon_src, canon_dst) == 0) {
+        renamed = true;
+    } else if (errno == EXDEV) {
+        exdev = true;
+    }
+#endif
+
+    if (!renamed && exdev) {
+        if (src_is_dir) {
+            r->authz = ROSIE_AUTHZ_ALLOW;
+            set_err(r, "cross-filesystem directory move not supported");
+            return false;
+        }
+        if (src_sz > ROSIE_OS_MAX_COPY_TIER1_BYTES && !authz->tier2_confirmed) {
+            r->authz = ROSIE_AUTHZ_NEEDS_TIER2;
+            set_err(r, "cross-filesystem move >250 MB requires Tier-2 confirmation");
+            return false;
+        }
+        uint64_t copied = 0u;
+        if (!copy_file_atomic(canon_src, canon_dst, &copied)) {
+            r->authz = ROSIE_AUTHZ_ALLOW;
+            set_err(r, "cross-filesystem copy fallback failed");
+            return false;
+        }
+        uint64_t dst_sz = 0u;
+        bool dst_ok = file_stat_info(canon_dst, NULL, NULL, &dst_sz) &&
+                      copied == src_sz && dst_sz == src_sz;
+        if (!dst_ok) {
+            (void)rosie_fs_unlink(canon_dst);
+            r->authz = ROSIE_AUTHZ_ALLOW;
+            set_err(r, "cross-filesystem copy verification mismatch");
+            return false;
+        }
+        if (!rosie_fs_unlink(canon_src)) {
+            r->authz = ROSIE_AUTHZ_ALLOW;
+            set_err(r, "cross-filesystem unlink of source failed");
+            return false;
+        }
+        renamed = true;
+    }
+
+    if (!renamed) {
+        r->authz = ROSIE_AUTHZ_ALLOW;
+        set_err(r, "file move failed");
+        return false;
+    }
+
+    rosie_strlcpy(r->resolved_target, canon_dst, sizeof(r->resolved_target));
+    r->authz     = ROSIE_AUTHZ_ALLOW;
+    r->ok        = true;
+    r->exit_code = 0;
+    audit_action(oa, authz, "fs_move", canon_dst, ROSIE_AUTHZ_ALLOW, "ok");
+    return true;
+}
+
+bool rosie_os_fs_mkdir(RosieOsActions *oa,
+                       const RosieAuthzCtx *authz,
+                       const char *dir,
+                       RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    RosieOsActionResult *r = res ? res : &local;
+    result_init(r);
+
+    if (!oa || !oa->host || !authz || !dir || !*dir) {
+        set_err(r, "invalid arguments to fs_mkdir");
+        return false;
+    }
+
+    char canon[ROSIE_OS_CANON_CAP] = {0};
+    char reason[256]               = {0};
+    RosieAuthzDecision dec = rosie_authz_check_path(authz, dir, ROSIE_OP_WRITE,
+                                                    canon, sizeof(canon),
+                                                    reason, sizeof(reason));
+    r->authz = dec;
+    if (dec != ROSIE_AUTHZ_ALLOW) {
+        set_err(r, reason);
+        audit_action(oa, authz, "fs_mkdir", dir, dec, reason);
+        return false;
+    }
+
+    if (!rosie_fs_mkdir_p(canon)) {
+        set_err(r, "failed to create directory");
+        return false;
+    }
+
+    rosie_strlcpy(r->resolved_target, canon, sizeof(r->resolved_target));
+    r->ok        = true;
+    r->exit_code = 0;
+    audit_action(oa, authz, "fs_mkdir", canon, ROSIE_AUTHZ_ALLOW, "ok");
+    return true;
+}
+
+bool rosie_os_fs_delete(RosieOsActions *oa,
+                        const RosieAuthzCtx *authz,
+                        const char *path,
+                        bool to_trash,
+                        RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    RosieOsActionResult *r = res ? res : &local;
+    result_init(r);
+
+    if (!oa || !oa->host || !authz || !path || !*path) {
+        set_err(r, "invalid arguments to fs_delete");
+        return false;
+    }
+
+    char canon[ROSIE_OS_CANON_CAP] = {0};
+    char reason[256]               = {0};
+    /* ROSIE_OP_DELETE enforces jail + sensitive deny + ALWAYS Tier-2 gate. */
+    RosieAuthzDecision dec = rosie_authz_check_path(authz, path, ROSIE_OP_DELETE,
+                                                    canon, sizeof(canon),
+                                                    reason, sizeof(reason));
+    r->authz = dec;
+    if (dec != ROSIE_AUTHZ_ALLOW) {
+        set_err(r, reason);
+        audit_action(oa, authz, "fs_delete", path, dec, reason);
+        return false;
+    }
+    if (!authz->tier2_confirmed) {
+        r->authz = ROSIE_AUTHZ_NEEDS_TIER2;
+        set_err(r, "file deletion always requires Tier-2 confirmation");
+        return false;
+    }
+
+    bool exists = false;
+    bool is_dir = false;
+    if (!file_stat_info(canon, &exists, &is_dir, NULL) || !exists) {
+        set_err(r, "target path does not exist");
+        return false;
+    }
+
+    bool removed = false;
+    if (to_trash) {
+        if (!oa->host->move_to_trash) {
+            set_err(r, "host does not support move_to_trash");
+            return false;
+        }
+        removed = oa->host->move_to_trash(oa->host_ctx, canon);
+    } else {
+#ifdef _WIN32
+        wchar_t wpath[MAX_PATH * 2];
+        if (win32_to_wide(canon, wpath, (int)ROSIE_ARRAY_LEN(wpath))) {
+            removed = is_dir ? (RemoveDirectoryW(wpath) != 0) : (DeleteFileW(wpath) != 0);
+        }
+#else
+        removed = is_dir ? (rmdir(canon) == 0) : (remove(canon) == 0);
+#endif
+    }
+
+    if (!removed) {
+        set_err(r, to_trash ? "failed to move target to trash" : "failed to delete target");
+        return false;
+    }
+
+    rosie_strlcpy(r->resolved_target, canon, sizeof(r->resolved_target));
+    r->ok        = true;
+    r->exit_code = 0;
+    audit_action(oa, authz, to_trash ? "fs_trash" : "fs_delete", canon, ROSIE_AUTHZ_ALLOW, "ok");
+    return true;
+}
+
+/* ---------- 7. Command Safety Classifier (Tier-3 Blocklist + Tier-1 Allowlist) ---------- */
+
+typedef enum {
+    CMD_CLASS_DENY_TIER3 = 0,
+    CMD_CLASS_ALLOW_TIER1,
+    CMD_CLASS_NEEDS_TIER2
+} CmdSafetyClass;
+
+/* Strip optional `.exe` suffix into `out` (lowercased basename). */
+static void normalize_cmd_name(const char *argv0, char *out, size_t cap) {
+    const char *base = path_basename_ptr(argv0);
+    size_t o = 0u;
+    for (const char *p = base; *p && o + 1u < cap; p++) {
+        out[o++] = ascii_tolower_ch(*p);
+    }
+    out[o] = '\0';
+    if (o > 4u && strcmp(out + o - 4u, ".exe") == 0) {
+        out[o - 4u] = '\0';
+    }
+}
+
+static bool arg_is_catastrophic_target(const char *arg) {
+    if (!arg || !*arg) return false;
+    char norm[256];
+    size_t o = 0u;
+    for (const char *p = arg; *p && o + 1u < sizeof(norm); p++) {
+        norm[o++] = (*p == '\\') ? '/' : ascii_tolower_ch(*p);
+    }
+    norm[o] = '\0';
+    while (o > 1u && norm[o - 1u] == '/') norm[--o] = '\0';
+
+    static const char *const k_critical[] = {
+        "/", "/*", "~", "~/*", "$home", "${home}",
+        "/etc", "/usr", "/boot", "/sys", "/proc", "/dev", "/var", "/bin", "/lib", "/home",
+        "c:", "c:/", "c:/*", "c:/windows", "c:/users", "c:/program files"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_critical); i++) {
+        if (strcmp(norm, k_critical[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool arg_contains_shell_rce_pattern(const char *arg) {
+    if (!arg || !*arg) return false;
+    if (strstr(arg, ":(){") != NULL) return true; /* fork bomb */
+    if (ascii_icontains(arg, "rm -rf /") || ascii_icontains(arg, "rm -fr /") ||
+        ascii_icontains(arg, "--no-preserve-root") ||
+        ascii_icontains(arg, "mkfs.") ||
+        ascii_icontains(arg, "of=/dev/")) {
+        return true;
+    }
+    if ((ascii_icontains(arg, "curl") || ascii_icontains(arg, "wget")) &&
+        (ascii_icontains(arg, "|sh") || ascii_icontains(arg, "| sh") ||
+         ascii_icontains(arg, "|bash") || ascii_icontains(arg, "| bash") ||
+         ascii_icontains(arg, "|zsh") || ascii_icontains(arg, "| zsh") ||
+         ascii_icontains(arg, "| iex") || ascii_icontains(arg, "|iex") ||
+         ascii_icontains(arg, "invoke-expression"))) {
+        return true;
+    }
+    return false;
+}
+
+static bool arg_mentions_sensitive_path(const char *arg) {
+    if (!arg || !*arg) return false;
+    static const char *const k_sens[] = {
+        ".ssh", ".gnupg", ".aws", ".kube", "/etc/shadow", "/etc/sudoers",
+        ".env", "id_rsa", "id_ed25519", ".pem", ".key",
+        "bitwarden", "1password", "keepass", "login data", "key4.db", "credentials.json"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_sens); i++) {
+        if (ascii_icontains(arg, k_sens[i])) return true;
+    }
+    return false;
+}
+
+static CmdSafetyClass classify_command(const char *const *argv,
+                                       size_t argc,
+                                       char *reason_out,
+                                       size_t reason_cap) {
+    if (!argv || argc == 0u || !argv[0] || !argv[0][0]) {
+        rosie_strlcpy(reason_out, "empty command", reason_cap);
+        return CMD_CLASS_DENY_TIER3;
+    }
+
+    char cmd[64];
+    normalize_cmd_name(argv[0], cmd, sizeof(cmd));
+
+    /* 1. Hard Tier-3 Catastrophic Blocklist (ALWAYS DENY, even with Tier-2). */
+    static const char *const k_tier3_cmds[] = {
+        "mkfs", "fdisk", "parted", "gdisk", "sfdisk", "wipefs", "blkdiscard",
+        "format", "diskpart", "bcdedit",
+        "shutdown", "reboot", "poweroff", "halt", "init", "telinit",
+        "insmod", "rmmod", "modprobe",
+        "sudo", "su", "doas", "pkexec", "runas"
+    };
+    if (strncmp(cmd, "mkfs.", 5) == 0) {
+        rosie_strlcpy(reason_out, "Tier-3 hard block: filesystem formatting forbidden", reason_cap);
+        return CMD_CLASS_DENY_TIER3;
+    }
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_tier3_cmds); i++) {
+        if (strcmp(cmd, k_tier3_cmds[i]) == 0) {
+            rosie_strlcpy(reason_out, "Tier-3 hard block: catastrophic/privileged command", reason_cap);
+            return CMD_CLASS_DENY_TIER3;
+        }
+    }
+
+    /* Check `dd` targeting raw block devices. */
+    if (strcmp(cmd, "dd") == 0) {
+        for (size_t i = 1u; i < argc; i++) {
+            if (ascii_icontains(argv[i], "of=/dev/") ||
+                ascii_icontains(argv[i], "/dev/sd") ||
+                ascii_icontains(argv[i], "/dev/nvme") ||
+                ascii_icontains(argv[i], "/dev/vd") ||
+                ascii_icontains(argv[i], "/dev/hd") ||
+                ascii_icontains(argv[i], "/dev/mmcblk") ||
+                ascii_icontains(argv[i], "/dev/disk") ||
+                ascii_icontains(argv[i], "physicaldrive")) {
+                rosie_strlcpy(reason_out, "Tier-3 hard block: dd to block device forbidden", reason_cap);
+                return CMD_CLASS_DENY_TIER3;
+            }
+        }
+    }
+
+    /* Check `rm` / `rmdir` / `del` / `shred` / recursive `chmod`/`chown` on root/system dirs. */
+    bool is_rm = (strcmp(cmd, "rm") == 0 || strcmp(cmd, "rmdir") == 0 ||
+                  strcmp(cmd, "del") == 0 || strcmp(cmd, "erase") == 0 ||
+                  strcmp(cmd, "remove-item") == 0);
+    bool is_perm = (strcmp(cmd, "chmod") == 0 || strcmp(cmd, "chown") == 0);
+    bool has_recursive = false;
+    for (size_t i = 1u; i < argc; i++) {
+        const char *a = argv[i];
+        if (!a) continue;
+        if (arg_contains_shell_rce_pattern(a)) {
+            rosie_strlcpy(reason_out, "Tier-3 hard block: catastrophic/RCE pattern in arguments", reason_cap);
+            return CMD_CLASS_DENY_TIER3;
+        }
+        if (a[0] == '-' && a[1] != '-' && (strchr(a, 'r') || strchr(a, 'R'))) {
+            has_recursive = true;
+        }
+        if (strcmp(a, "--recursive") == 0 || ascii_ieq(a, "/s") || ascii_ieq(a, "-recurse")) {
+            has_recursive = true;
+        }
+        if (is_rm && arg_is_catastrophic_target(a)) {
+            rosie_strlcpy(reason_out, "Tier-3 hard block: destructive deletion on critical path", reason_cap);
+            return CMD_CLASS_DENY_TIER3;
+        }
+        if (strcmp(cmd, "shred") == 0 && (ascii_icontains(a, "/dev/") || arg_is_catastrophic_target(a))) {
+            rosie_strlcpy(reason_out, "Tier-3 hard block: shred on device or critical path", reason_cap);
+            return CMD_CLASS_DENY_TIER3;
+        }
+    }
+    if (is_perm && has_recursive) {
+        for (size_t i = 1u; i < argc; i++) {
+            if (arg_is_catastrophic_target(argv[i])) {
+                rosie_strlcpy(reason_out, "Tier-3 hard block: recursive chmod/chown on critical path", reason_cap);
+                return CMD_CLASS_DENY_TIER3;
+            }
+        }
+    }
+
+    /* Reject sensitive path tokens in command args outright. */
+    for (size_t i = 1u; i < argc; i++) {
+        if (arg_mentions_sensitive_path(argv[i])) {
+            rosie_strlcpy(reason_out, "sensitive credential path denied in command args", reason_cap);
+            return CMD_CLASS_DENY_TIER3;
+        }
+    }
+
+    /* 2. Strict Read-Only Tier-1 Allowlist (no `cat`, no shells, no arbitrary file readers). */
+    if (strcmp(cmd, "pwd") == 0 || strcmp(cmd, "uname") == 0 ||
+        strcmp(cmd, "whoami") == 0 || strcmp(cmd, "hostname") == 0 ||
+        strcmp(cmd, "date") == 0 || strcmp(cmd, "uptime") == 0 ||
+        strcmp(cmd, "id") == 0 || strcmp(cmd, "nproc") == 0 ||
+        strcmp(cmd, "arch") == 0 || strcmp(cmd, "df") == 0) {
+        return CMD_CLASS_ALLOW_TIER1;
+    }
+
+    if (strcmp(cmd, "ls") == 0) {
+        for (size_t i = 1u; i < argc; i++) {
+            if (argv[i] && strstr(argv[i], "..") != NULL) {
+                rosie_strlcpy(reason_out, "path traversal in ls requires Tier-2", reason_cap);
+                return CMD_CLASS_NEEDS_TIER2;
+            }
+        }
+        return CMD_CLASS_ALLOW_TIER1;
+    }
+
+    if (strcmp(cmd, "git") == 0 && argc >= 2u) {
+        /* Reject git flags that can execute arbitrary commands or write files. */
+        for (size_t i = 1u; i < argc; i++) {
+            const char *a = argv[i];
+            if (!a) continue;
+            if (strcmp(a, "-c") == 0 ||
+                strncmp(a, "--config", 8) == 0 ||
+                strncmp(a, "--exec", 6) == 0 ||
+                strncmp(a, "--upload-pack", 13) == 0 ||
+                strncmp(a, "--ext-diff", 10) == 0 ||
+                strncmp(a, "--output", 8) == 0 ||
+                strcmp(a, "-o") == 0) {
+                rosie_strlcpy(reason_out, "git option requires Tier-2 confirmation", reason_cap);
+                return CMD_CLASS_NEEDS_TIER2;
+            }
+        }
+        const char *sub = argv[1];
+        if (strcmp(sub, "status") == 0 || strcmp(sub, "log") == 0 ||
+            strcmp(sub, "diff") == 0 || strcmp(sub, "rev-parse") == 0 ||
+            strcmp(sub, "show") == 0 || strcmp(sub, "describe") == 0) {
+            return CMD_CLASS_ALLOW_TIER1;
+        }
+        if (strcmp(sub, "branch") == 0) {
+            bool mutating = false;
+            for (size_t i = 2u; i < argc; i++) {
+                if (argv[i] && (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "-D") == 0 ||
+                                strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "-M") == 0 ||
+                                strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--delete") == 0 ||
+                                argv[i][0] != '-')) {
+                    mutating = true;
+                    break;
+                }
+            }
+            if (!mutating) return CMD_CLASS_ALLOW_TIER1;
+        }
+    }
+
+    /* Everything else (`cat`, compilers, scripts, shells, curl, etc.) requires Tier-2! */
+    rosie_strlcpy(reason_out, "non-allowlisted command requires Tier-2 confirmation", reason_cap);
+    return CMD_CLASS_NEEDS_TIER2;
+}
+
+/* ---------- 8. Open File, Terminal & Direct Exec Operations ---------- */
+
+bool rosie_os_open_file(RosieOsActions *oa,
+                        const RosieAuthzCtx *authz,
+                        const char *path,
+                        RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    RosieOsActionResult *r = res ? res : &local;
+    result_init(r);
+
+    if (!oa || !oa->host || !authz || !path || !*path) {
+        set_err(r, "invalid arguments to open_file");
+        return false;
+    }
+
+    char canon[ROSIE_OS_CANON_CAP] = {0};
+    char reason[256]               = {0};
+    RosieAuthzDecision dec = rosie_authz_check_path(authz, path, ROSIE_OP_READ,
+                                                    canon, sizeof(canon),
+                                                    reason, sizeof(reason));
+    if (dec != ROSIE_AUTHZ_ALLOW) {
+        r->authz = dec;
+        set_err(r, reason);
+        audit_action(oa, authz, "open_file", path, dec, reason);
+        return false;
+    }
+
+    bool is_exec = rosie_authz_is_executable_path(canon) ||
+                   rosie_authz_is_executable_path(path);
+    RosieAuthzDecision cap_dec = rosie_authz_check_cap(authz, ROSIE_CAP_DESKTOP_ACT,
+                                                       is_exec, reason, sizeof(reason));
+    if (cap_dec != ROSIE_AUTHZ_ALLOW) {
+        r->authz = cap_dec;
+        set_err(r, is_exec ? "opening executable file requires Tier-2 confirmation" : reason);
+        audit_action(oa, authz, "open_file", canon, cap_dec, r->error);
+        return false;
+    }
+
+    if (!oa->host->open_uri) {
+        r->authz = ROSIE_AUTHZ_ALLOW;
+        set_err(r, "host does not implement open_uri");
+        return false;
+    }
+
+    bool opened = oa->host->open_uri(oa->host_ctx, canon);
+    rosie_strlcpy(r->resolved_target, canon, sizeof(r->resolved_target));
+    r->authz     = ROSIE_AUTHZ_ALLOW;
+    r->ok        = opened;
+    r->exit_code = opened ? 0 : -1;
+    if (!opened) set_err(r, "host failed to open file");
+    audit_action(oa, authz, "open_file", canon, ROSIE_AUTHZ_ALLOW, opened ? "ok" : "open_failed");
+    return opened;
+}
+
+bool rosie_os_open_terminal(RosieOsActions *oa,
+                            const RosieAuthzCtx *authz,
+                            const char *dir,
+                            const char *const *cmd_argv,
+                            size_t cmd_argc,
+                            bool keep_open,
+                            RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    RosieOsActionResult *r = res ? res : &local;
+    result_init(r);
+
+    if (!oa || !oa->host || !authz) {
+        set_err(r, "invalid arguments to open_terminal");
+        return false;
+    }
+
+    char reason[256] = {0};
+
+    /* Enforce command safety even when launching inside a terminal window. */
+    if (cmd_argc > 0u) {
+        CmdSafetyClass cls = classify_command(cmd_argv, cmd_argc, reason, sizeof(reason));
+        if (cls == CMD_CLASS_DENY_TIER3) {
+            r->authz = ROSIE_AUTHZ_DENY;
+            set_err(r, reason);
+            audit_action(oa, authz, "open_terminal", cmd_argv[0], ROSIE_AUTHZ_DENY, reason);
+            return false;
+        }
+        if (cls == CMD_CLASS_NEEDS_TIER2 && !authz->tier2_confirmed) {
+            r->authz = ROSIE_AUTHZ_NEEDS_TIER2;
+            set_err(r, reason);
+            audit_action(oa, authz, "open_terminal", cmd_argv[0], ROSIE_AUTHZ_NEEDS_TIER2, reason);
+            return false;
+        }
+    }
+
+    RosieAuthzDecision cap_dec = rosie_authz_check_cap(authz, ROSIE_CAP_TERMINAL,
+                                                       false, reason, sizeof(reason));
+    if (cap_dec != ROSIE_AUTHZ_ALLOW) {
+        r->authz = cap_dec;
+        set_err(r, reason);
+        audit_action(oa, authz, "open_terminal", dir ? dir : "", cap_dec, reason);
+        return false;
+    }
+
+    char canon_dir[ROSIE_OS_CANON_CAP] = {0};
+    const char *work_dir = NULL;
+    if (dir && *dir) {
+        RosieAuthzDecision pdec = rosie_authz_check_path(authz, dir, ROSIE_OP_READ,
+                                                         canon_dir, sizeof(canon_dir),
+                                                         reason, sizeof(reason));
+        if (pdec != ROSIE_AUTHZ_ALLOW) {
+            r->authz = pdec;
+            set_err(r, reason);
+            audit_action(oa, authz, "open_terminal", dir, pdec, reason);
+            return false;
+        }
+        work_dir = canon_dir;
+    }
+
+    const char *chosen_term = NULL;
+    if (oa->preferred_terminal[0] != '\0') {
+        chosen_term = oa->preferred_terminal;
+    } else if (oa->host->probe_exe) {
+        const char *os = oa->host->os_name ? oa->host->os_name : "linux";
+        if (ascii_ieq(os, "win32")) {
+            static const char *const k_win_terms[] = { "wt.exe", "pwsh.exe", "cmd.exe" };
+            for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_win_terms); i++) {
+                if (oa->host->probe_exe(oa->host_ctx, k_win_terms[i])) {
+                    chosen_term = k_win_terms[i];
+                    break;
+                }
+            }
+        } else if (ascii_ieq(os, "macos")) {
+            if (oa->host->probe_exe(oa->host_ctx, "open")) {
+                chosen_term = "Terminal.app";
+            }
+        } else {
+            const char *env_term = rosie_env("TERMINAL");
+            if (env_term && *env_term &&
+                identify_terminal(env_term) != TERM_UNKNOWN &&
+                oa->host->probe_exe(oa->host_ctx, env_term)) {
+                chosen_term = env_term;
+            }
+            if (!chosen_term) {
+                static const char *const k_linux_terms[] = {
+                    "kitty", "ghostty", "alacritty", "foot", "wezterm",
+                    "konsole", "gnome-terminal", "xfce4-terminal", "xterm", "tilix"
+                };
+                for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_linux_terms); i++) {
+                    if (oa->host->probe_exe(oa->host_ctx, k_linux_terms[i])) {
+                        chosen_term = k_linux_terms[i];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!chosen_term) {
+        r->authz = ROSIE_AUTHZ_ALLOW;
+        set_err(r, "no supported terminal emulator found");
+        return false;
+    }
+
+    RosieTerminalPlan plan;
+    if (!rosie_os_build_terminal_plan(chosen_term, work_dir, cmd_argv, cmd_argc,
+                                      keep_open, &plan)) {
+        r->authz = ROSIE_AUTHZ_ALLOW;
+        set_err(r, "failed to construct terminal launch plan");
+        return false;
+    }
+
+    if (!oa->host->spawn_argv) {
+        r->authz = ROSIE_AUTHZ_ALLOW;
+        set_err(r, "host does not implement spawn_argv");
+        return false;
+    }
+
+    int ec = -1;
+    bool spawned = oa->host->spawn_argv(oa->host_ctx, work_dir, plan.argv,
+                                        false, 0, &ec, NULL, 0u);
+    rosie_strlcpy(r->resolved_target, plan.exe, sizeof(r->resolved_target));
+    r->authz     = ROSIE_AUTHZ_ALLOW;
+    r->ok        = spawned;
+    r->exit_code = spawned ? ec : -1;
+    if (!spawned) set_err(r, "failed to spawn terminal emulator");
+    audit_action(oa, authz, "open_terminal", plan.exe, ROSIE_AUTHZ_ALLOW,
+                 spawned ? "ok" : "spawn_failed");
+    return spawned;
+}
+
+bool rosie_os_run_argv(RosieOsActions *oa,
+                       const RosieAuthzCtx *authz,
+                       const char *dir,
+                       const char *const *argv,
+                       int timeout_ms,
+                       RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    RosieOsActionResult *r = res ? res : &local;
+    result_init(r);
+
+    if (!oa || !oa->host || !authz || !argv || !argv[0] || !argv[0][0]) {
+        set_err(r, "invalid arguments to run_argv");
+        return false;
+    }
+
+    size_t argc = 0u;
+    while (argc < 64u && argv[argc] != NULL) argc++;
+
+    char reason[256] = {0};
+
+    /* 1. Hard Tier-3 catastrophic blocklist runs BEFORE everything (never bypassable). */
+    CmdSafetyClass cls = classify_command(argv, argc, reason, sizeof(reason));
+    if (cls == CMD_CLASS_DENY_TIER3) {
+        r->authz = ROSIE_AUTHZ_DENY;
+        set_err(r, reason);
+        audit_action(oa, authz, "run_argv", argv[0], ROSIE_AUTHZ_DENY, reason);
+        return false;
+    }
+
+    /* 2. Check TERMINAL capability + Rule-of-Two taint gate. */
+    RosieAuthzDecision cap_dec = rosie_authz_check_cap(authz, ROSIE_CAP_TERMINAL,
+                                                       false, reason, sizeof(reason));
+    if (cap_dec != ROSIE_AUTHZ_ALLOW) {
+        r->authz = cap_dec;
+        set_err(r, reason);
+        audit_action(oa, authz, "run_argv", argv[0], cap_dec, reason);
+        return false;
+    }
+
+    /* 3. Non-allowlisted commands require Tier-2 confirmation. */
+    if (cls == CMD_CLASS_NEEDS_TIER2 && !authz->tier2_confirmed) {
+        r->authz = ROSIE_AUTHZ_NEEDS_TIER2;
+        set_err(r, reason);
+        audit_action(oa, authz, "run_argv", argv[0], ROSIE_AUTHZ_NEEDS_TIER2, reason);
+        return false;
+    }
+
+    /* 4. Validate optional working directory through path jail. */
+    char canon_dir[ROSIE_OS_CANON_CAP] = {0};
+    const char *work_dir = NULL;
+    if (dir && *dir) {
+        RosieAuthzDecision pdec = rosie_authz_check_path(authz, dir, ROSIE_OP_READ,
+                                                         canon_dir, sizeof(canon_dir),
+                                                         reason, sizeof(reason));
+        if (pdec != ROSIE_AUTHZ_ALLOW) {
+            r->authz = pdec;
+            set_err(r, reason);
+            audit_action(oa, authz, "run_argv", dir, pdec, reason);
+            return false;
+        }
+        work_dir = canon_dir;
+    }
+
+    if (!oa->host->spawn_argv) {
+        r->authz = ROSIE_AUTHZ_ALLOW;
+        set_err(r, "host does not implement spawn_argv");
+        return false;
+    }
+
+    int effective_timeout = (timeout_ms > 0) ? timeout_ms : ROSIE_OS_DEFAULT_TIMEOUT_MS;
+    int ec = -1;
+    bool spawned = oa->host->spawn_argv(oa->host_ctx, work_dir, argv,
+                                        true, effective_timeout, &ec,
+                                        r->output, sizeof(r->output));
+
+    rosie_strlcpy(r->resolved_target, argv[0], sizeof(r->resolved_target));
+    r->authz     = ROSIE_AUTHZ_ALLOW;
+    r->exit_code = ec;
+    r->ok        = spawned && (ec == 0);
+    if (!spawned) {
+        set_err(r, "command execution failed or timed out");
+    } else if (ec != 0) {
+        set_err(r, "command exited with non-zero status");
+    }
+    audit_action(oa, authz, "run_argv", argv[0], ROSIE_AUTHZ_ALLOW,
+                 r->ok ? "ok" : r->error);
+    return r->ok;
+}
+
+/* ---------- 9. Verified Deep-Link Registry & Closed-Loop Verification ---------- */
+
+/* Parse `path[:line[:col]]` cleanly, preserving Windows drive letters like `C:\foo.c:42`. */
+static bool parse_editor_arg(const char *arg,
+                             char *file_out,
+                             size_t file_cap,
+                             uint32_t *line_out) {
+    if (file_out && file_cap > 0u) file_out[0] = '\0';
+    if (line_out) *line_out = 1u;
+    if (!arg || !*arg) return false;
+
+    char buf[ROSIE_OS_CANON_CAP];
+    rosie_strlcpy(buf, arg, sizeof(buf));
+    char *trimmed = rosie_str_trim_inplace(buf);
+    if (!*trimmed) return false;
+
+    /* Check up to two trailing `:<digits>` segments (e.g. `:line:col` or `:line`). */
+    uint32_t nums[2] = { 0u, 0u };
+    size_t   n_nums  = 0u;
+
+    for (int pass = 0; pass < 2; pass++) {
+        char *colon = strrchr(trimmed, ':');
+        /* Do not treat Windows drive colon `C:` (index 1) as a line separator. */
+        if (!colon || colon <= trimmed + 1) break;
+
+        const char *p = colon + 1;
+        if (!*p) break;
+        bool all_digits = true;
+        uint32_t val    = 0u;
+        while (*p) {
+            if (*p < '0' || *p > '9') {
+                all_digits = false;
+                break;
+            }
+            val = val * 10u + (uint32_t)(*p - '0');
+            p++;
+        }
+        if (!all_digits) break;
+        nums[n_nums++] = val;
+        *colon = '\0';
+    }
+
+    if (n_nums == 1u && nums[0] > 0u) {
+        if (line_out) *line_out = nums[0];
+    } else if (n_nums == 2u && nums[1] > 0u) {
+        /* nums[0] was col, nums[1] was line */
+        if (line_out) *line_out = nums[1];
+    }
+
+    if (strlen(trimmed) >= file_cap) return false;
+    rosie_strlcpy(file_out, trimmed, file_cap);
+    return file_out[0] != '\0';
+}
+
+static bool is_generic_settings_home(RosieDeepLinkId id,
+                                     const char *app,
+                                     const char *title) {
+    if (id == ROSIE_DL_EDITOR_OPEN_LINE || id == ROSIE_DL_NONE) return false;
+
+    char tbuf[256];
+    rosie_strlcpy(tbuf, title ? title : "", sizeof(tbuf));
+    char *t = rosie_str_trim_inplace(tbuf);
+
+    if (*t == '\0') {
+        /* Empty title on a settings app indicates generic or uninitialized page. */
+        return !app || *app == '\0' ||
+               ascii_icontains(app, "setting") ||
+               ascii_icontains(app, "control-center") ||
+               ascii_icontains(app, "preferences");
+    }
+
+    static const char *const k_generic_titles[] = {
+        "settings",
+        "system settings",
+        "system preferences",
+        "control panel",
+        "home",
+        "settings home",
+        "settings - home",
+        "home - settings",
+        "all settings",
+        "gnome-control-center",
+        "ayarlar",
+        "sistem ayarlari",
+        "einstellungen",
+        "systemeinstellungen",
+        "parametres"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_generic_titles); i++) {
+        if (ascii_ieq(t, k_generic_titles[i])) return true;
+    }
+    return false;
+}
+
+static bool window_matches_deeplink(RosieDeepLinkId id,
+                                    const char *app,
+                                    const char *title) {
+    const char *a = app ? app : "";
+    const char *t = title ? title : "";
+
+    switch (id) {
+    case ROSIE_DL_SETTINGS_WIFI:
+        return ascii_icontains(t, "wi-fi") || ascii_icontains(t, "wifi") ||
+               ascii_icontains(t, "network") || ascii_icontains(a, "nm-connection");
+    case ROSIE_DL_SETTINGS_BLUETOOTH:
+        return ascii_icontains(t, "bluetooth") || ascii_icontains(a, "blueman") ||
+               ascii_icontains(a, "blueberry");
+    case ROSIE_DL_SETTINGS_SOUND:
+        return ascii_icontains(t, "sound") || ascii_icontains(t, "audio") ||
+               ascii_icontains(t, "volume") || ascii_icontains(a, "pavucontrol") ||
+               ascii_icontains(a, "pwvucontrol");
+    case ROSIE_DL_SETTINGS_DISPLAY:
+        return ascii_icontains(t, "display") || ascii_icontains(t, "monitor") ||
+               ascii_icontains(t, "screen") || ascii_icontains(a, "arandr") ||
+               ascii_icontains(a, "nwg-displays");
+    case ROSIE_DL_SETTINGS_POWER:
+        return ascii_icontains(t, "power") || ascii_icontains(t, "battery") ||
+               ascii_icontains(t, "sleep");
+    case ROSIE_DL_SETTINGS_STORAGE:
+        return ascii_icontains(t, "storage") || ascii_icontains(t, "disk") ||
+               ascii_icontains(a, "baobab") || ascii_icontains(a, "filelight");
+    case ROSIE_DL_SETTINGS_APPS:
+        return ascii_icontains(t, "app") || ascii_icontains(t, "program") ||
+               ascii_icontains(a, "discover") || ascii_icontains(a, "software");
+    case ROSIE_DL_SETTINGS_PRIVACY:
+        return ascii_icontains(t, "privacy") || ascii_icontains(t, "security");
+    case ROSIE_DL_SETTINGS_UPDATES:
+        return ascii_icontains(t, "update") || ascii_icontains(a, "discover") ||
+               ascii_icontains(a, "pamac");
+    case ROSIE_DL_SETTINGS_KEYBOARD:
+        return ascii_icontains(t, "keyboard") || ascii_icontains(t, "typing") ||
+               ascii_icontains(t, "input");
+    case ROSIE_DL_EDITOR_OPEN_LINE:
+        return ascii_icontains(a, "code") || ascii_icontains(a, "cursor") ||
+               ascii_icontains(a, "zed") || ascii_icontains(a, "subl") ||
+               ascii_icontains(a, "kate") || ascii_icontains(a, "gedit") ||
+               ascii_icontains(a, "notepad");
+    default:
+        return false;
+    }
+}
+
+/* Try an ordered NULL-terminated list of URIs via `host->open_uri`. */
+static bool try_uri_chain(const RosieOsActions *oa,
+                          const char *const *uris,
+                          char *resolved_out,
+                          size_t resolved_cap) {
+    if (!oa->host->open_uri) return false;
+    for (size_t i = 0u; uris[i] != NULL; i++) {
+        if (oa->host->open_uri(oa->host_ctx, uris[i])) {
+            rosie_strlcpy(resolved_out, uris[i], resolved_cap);
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    const char *exe;
+    const char *arg1;
+    const char *arg2;
+} LinuxDlCandidate;
+
+static bool try_linux_cmd_chain(const RosieOsActions *oa,
+                                const LinuxDlCandidate *cands,
+                                size_t count,
+                                char *resolved_out,
+                                size_t resolved_cap) {
+    if (!oa->host->probe_exe || !oa->host->spawn_argv) return false;
+    for (size_t i = 0u; i < count; i++) {
+        if (!oa->host->probe_exe(oa->host_ctx, cands[i].exe)) continue;
+        const char *argv[4] = { cands[i].exe, cands[i].arg1, cands[i].arg2, NULL };
+        int ec = 0;
+        if (oa->host->spawn_argv(oa->host_ctx, NULL, argv, false, 0, &ec, NULL, 0u)) {
+            if (cands[i].arg1) {
+                (void)snprintf(resolved_out, resolved_cap, "%s %s",
+                               cands[i].exe, cands[i].arg1);
+            } else {
+                rosie_strlcpy(resolved_out, cands[i].exe, resolved_cap);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Join up to 4 non-NULL pieces into `out` safely (truncates cleanly without -Wformat-truncation). */
+static void format_resolved_parts(char *out,
+                                  size_t cap,
+                                  const char *a,
+                                  const char *b,
+                                  const char *c,
+                                  const char *d) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    const char *parts[4] = { a, b, c, d };
+    size_t pos = 0u;
+    for (size_t i = 0u; i < 4u; i++) {
+        if (!parts[i] || !*parts[i]) continue;
+        if (pos + 1u >= cap) break;
+        size_t n = rosie_strlcpy(out + pos, parts[i], cap - pos);
+        pos += (n < cap - pos) ? n : (cap - pos - 1u);
+    }
+}
+
+static bool launch_editor_open_line(const RosieOsActions *oa,
+                                    const char *os_name,
+                                    const char *canon_file,
+                                    uint32_t line_no,
+                                    char *resolved_out,
+                                    size_t resolved_cap) {
+    char file_line[ROSIE_OS_CANON_CAP + 24u];
+    char line_str[20];
+    char plus_line[24];
+    char npp_line[24];
+    (void)snprintf(file_line, sizeof(file_line), "%s:%u", canon_file, line_no);
+    (void)snprintf(line_str,  sizeof(line_str),  "%u",    line_no);
+    (void)snprintf(plus_line, sizeof(plus_line), "+%u",   line_no);
+    (void)snprintf(npp_line,  sizeof(npp_line),  "-n%u",  line_no);
+
+    if (oa->host->probe_exe && oa->host->spawn_argv) {
+        const char *vs_exe = ascii_ieq(os_name, "win32") ? "code.cmd" : "code";
+        if (oa->host->probe_exe(oa->host_ctx, vs_exe)) {
+            const char *argv[] = { vs_exe, "--goto", file_line, NULL };
+            int ec = 0;
+            if (oa->host->spawn_argv(oa->host_ctx, NULL, argv, false, 0, &ec, NULL, 0u)) {
+                format_resolved_parts(resolved_out, resolved_cap, vs_exe, " --goto ", file_line, NULL);
+                return true;
+            }
+        }
+        if (ascii_ieq(os_name, "win32") && oa->host->probe_exe(oa->host_ctx, "code")) {
+            const char *argv[] = { "code", "--goto", file_line, NULL };
+            int ec = 0;
+            if (oa->host->spawn_argv(oa->host_ctx, NULL, argv, false, 0, &ec, NULL, 0u)) {
+                format_resolved_parts(resolved_out, resolved_cap, "code --goto ", file_line, NULL, NULL);
+                return true;
+            }
+        }
+        if (oa->host->probe_exe(oa->host_ctx, "cursor")) {
+            const char *argv[] = { "cursor", "--goto", file_line, NULL };
+            int ec = 0;
+            if (oa->host->spawn_argv(oa->host_ctx, NULL, argv, false, 0, &ec, NULL, 0u)) {
+                format_resolved_parts(resolved_out, resolved_cap, "cursor --goto ", file_line, NULL, NULL);
+                return true;
+            }
+        }
+        if (oa->host->probe_exe(oa->host_ctx, "zed")) {
+            const char *argv[] = { "zed", file_line, NULL };
+            int ec = 0;
+            if (oa->host->spawn_argv(oa->host_ctx, NULL, argv, false, 0, &ec, NULL, 0u)) {
+                format_resolved_parts(resolved_out, resolved_cap, "zed ", file_line, NULL, NULL);
+                return true;
+            }
+        }
+        if (oa->host->probe_exe(oa->host_ctx, "subl")) {
+            const char *argv[] = { "subl", file_line, NULL };
+            int ec = 0;
+            if (oa->host->spawn_argv(oa->host_ctx, NULL, argv, false, 0, &ec, NULL, 0u)) {
+                format_resolved_parts(resolved_out, resolved_cap, "subl ", file_line, NULL, NULL);
+                return true;
+            }
+        }
+        if (ascii_ieq(os_name, "win32") && oa->host->probe_exe(oa->host_ctx, "notepad++")) {
+            const char *argv[] = { "notepad++", npp_line, canon_file, NULL };
+            int ec = 0;
+            if (oa->host->spawn_argv(oa->host_ctx, NULL, argv, false, 0, &ec, NULL, 0u)) {
+                format_resolved_parts(resolved_out, resolved_cap, "notepad++ ", npp_line, " ", canon_file);
+                return true;
+            }
+        }
+        if (oa->host->probe_exe(oa->host_ctx, "kate")) {
+            const char *argv[] = { "kate", "--line", line_str, canon_file, NULL };
+            int ec = 0;
+            if (oa->host->spawn_argv(oa->host_ctx, NULL, argv, false, 0, &ec, NULL, 0u)) {
+                format_resolved_parts(resolved_out, resolved_cap, "kate --line ", line_str, " ", canon_file);
+                return true;
+            }
+        }
+        if (oa->host->probe_exe(oa->host_ctx, "gedit")) {
+            const char *argv[] = { "gedit", plus_line, canon_file, NULL };
+            int ec = 0;
+            if (oa->host->spawn_argv(oa->host_ctx, NULL, argv, false, 0, &ec, NULL, 0u)) {
+                format_resolved_parts(resolved_out, resolved_cap, "gedit ", plus_line, " ", canon_file);
+                return true;
+            }
+        }
+    }
+
+    if (oa->host->open_uri && oa->host->open_uri(oa->host_ctx, canon_file)) {
+        rosie_strlcpy(resolved_out, canon_file, resolved_cap);
+        return true;
+    }
+    return false;
+}
+
+static bool launch_win32_settings_deeplink(const RosieOsActions *oa,
+                                           RosieDeepLinkId id,
+                                           char *resolved_out,
+                                           size_t resolved_cap) {
+    static const char *const k_wifi[]      = { "ms-settings:network-wifi", "ms-settings:network-status", "ms-settings:network", NULL };
+    static const char *const k_bluetooth[] = { "ms-settings:bluetooth", "ms-settings:connecteddevices", NULL };
+    static const char *const k_sound[]     = { "ms-settings:sound", "ms-settings:sound-devices", NULL };
+    static const char *const k_display[]   = { "ms-settings:display", "ms-settings:screenrotation", NULL };
+    static const char *const k_power[]     = { "ms-settings:powersleep", "ms-settings:batterysaver", NULL };
+    static const char *const k_storage[]   = { "ms-settings:storagesense", "ms-settings:storagepolicies", NULL };
+    static const char *const k_apps[]      = { "ms-settings:appsfeatures", "ms-settings:defaultapps", NULL };
+    static const char *const k_privacy[]   = { "ms-settings:privacy", "ms-settings:privacy-general", NULL };
+    static const char *const k_updates[]   = { "ms-settings:windowsupdate", "ms-settings:windowsupdate-action", NULL };
+    static const char *const k_keyboard[]  = { "ms-settings:typing", "ms-settings:easeofaccess-keyboard", NULL };
+
+    switch (id) {
+    case ROSIE_DL_SETTINGS_WIFI:      return try_uri_chain(oa, k_wifi, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_BLUETOOTH: return try_uri_chain(oa, k_bluetooth, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_SOUND:     return try_uri_chain(oa, k_sound, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_DISPLAY:   return try_uri_chain(oa, k_display, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_POWER:     return try_uri_chain(oa, k_power, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_STORAGE:   return try_uri_chain(oa, k_storage, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_APPS:      return try_uri_chain(oa, k_apps, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_PRIVACY:   return try_uri_chain(oa, k_privacy, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_UPDATES:   return try_uri_chain(oa, k_updates, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_KEYBOARD:  return try_uri_chain(oa, k_keyboard, resolved_out, resolved_cap);
+    default:                          return false;
+    }
+}
+
+static bool launch_macos_settings_deeplink(const RosieOsActions *oa,
+                                           RosieDeepLinkId id,
+                                           char *resolved_out,
+                                           size_t resolved_cap) {
+    /* Ventura+ `.extension` URIs first, then legacy macOS `.prefPane` fallback. */
+    static const char *const k_wifi[] = {
+        "x-apple.systempreferences:com.apple.wifi-settings-extension",
+        "x-apple.systempreferences:com.apple.preference.network?Wi-Fi",
+        NULL
+    };
+    static const char *const k_bluetooth[] = {
+        "x-apple.systempreferences:com.apple.BluetoothSettings",
+        "x-apple.systempreferences:com.apple.preferences.Bluetooth",
+        NULL
+    };
+    static const char *const k_sound[] = {
+        "x-apple.systempreferences:com.apple.Sound-Settings.extension",
+        "x-apple.systempreferences:com.apple.preference.sound",
+        NULL
+    };
+    static const char *const k_display[] = {
+        "x-apple.systempreferences:com.apple.Displays-Settings.extension",
+        "x-apple.systempreferences:com.apple.preference.displays",
+        NULL
+    };
+    static const char *const k_power[] = {
+        "x-apple.systempreferences:com.apple.Battery-Settings.extension",
+        "x-apple.systempreferences:com.apple.preference.battery",
+        NULL
+    };
+    static const char *const k_storage[] = {
+        "x-apple.systempreferences:com.apple.settings.Storage",
+        "x-apple.systempreferences:com.apple.preferences.storage",
+        NULL
+    };
+    static const char *const k_apps[] = {
+        "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+        "x-apple.systempreferences:com.apple.preference.universalaccess",
+        NULL
+    };
+    static const char *const k_privacy[] = {
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy",
+        NULL
+    };
+    static const char *const k_updates[] = {
+        "x-apple.systempreferences:com.apple.Software-Update-Settings.extension",
+        "x-apple.systempreferences:com.apple.preferences.softwareupdate",
+        NULL
+    };
+    static const char *const k_keyboard[] = {
+        "x-apple.systempreferences:com.apple.Keyboard-Settings.extension",
+        "x-apple.systempreferences:com.apple.preference.keyboard",
+        NULL
+    };
+
+    switch (id) {
+    case ROSIE_DL_SETTINGS_WIFI:      return try_uri_chain(oa, k_wifi, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_BLUETOOTH: return try_uri_chain(oa, k_bluetooth, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_SOUND:     return try_uri_chain(oa, k_sound, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_DISPLAY:   return try_uri_chain(oa, k_display, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_POWER:     return try_uri_chain(oa, k_power, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_STORAGE:   return try_uri_chain(oa, k_storage, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_APPS:      return try_uri_chain(oa, k_apps, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_PRIVACY:   return try_uri_chain(oa, k_privacy, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_UPDATES:   return try_uri_chain(oa, k_updates, resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_KEYBOARD:  return try_uri_chain(oa, k_keyboard, resolved_out, resolved_cap);
+    default:                          return false;
+    }
+}
+
+static bool launch_linux_settings_deeplink(const RosieOsActions *oa,
+                                           RosieDeepLinkId id,
+                                           char *resolved_out,
+                                           size_t resolved_cap) {
+    static const LinuxDlCandidate k_wifi[] = {
+        { "gnome-control-center", "wifi", NULL },
+        { "systemsettings", "kcm_networkmanagement", NULL },
+        { "kcmshell6", "kcm_networkmanagement", NULL },
+        { "nm-connection-editor", NULL, NULL },
+        { "iwgtk", NULL, NULL }
+    };
+    static const LinuxDlCandidate k_bluetooth[] = {
+        { "gnome-control-center", "bluetooth", NULL },
+        { "systemsettings", "kcm_bluetooth", NULL },
+        { "kcmshell6", "kcm_bluetooth", NULL },
+        { "blueman-manager", NULL, NULL },
+        { "blueberry", NULL, NULL }
+    };
+    static const LinuxDlCandidate k_sound[] = {
+        { "gnome-control-center", "sound", NULL },
+        { "systemsettings", "kcm_pulseaudio", NULL },
+        { "kcmshell6", "kcm_pulseaudio", NULL },
+        { "pavucontrol", NULL, NULL },
+        { "pwvucontrol", NULL, NULL }
+    };
+    static const LinuxDlCandidate k_display[] = {
+        { "gnome-control-center", "display", NULL },
+        { "systemsettings", "kcm_kscreen", NULL },
+        { "kcmshell6", "kcm_kscreen", NULL },
+        { "nwg-displays", NULL, NULL },
+        { "arandr", NULL, NULL },
+        { "xfce4-display-settings", NULL, NULL }
+    };
+    static const LinuxDlCandidate k_power[] = {
+        { "gnome-control-center", "power", NULL },
+        { "systemsettings", "kcm_powerdevilprofilesconfig", NULL },
+        { "kcmshell6", "kcm_powerdevilprofilesconfig", NULL },
+        { "xfce4-power-manager-settings", NULL, NULL }
+    };
+    static const LinuxDlCandidate k_storage[] = {
+        { "gnome-control-center", "system", NULL },
+        { "baobab", NULL, NULL },
+        { "filelight", NULL, NULL },
+        { "gnome-disks", NULL, NULL }
+    };
+    static const LinuxDlCandidate k_apps[] = {
+        { "gnome-control-center", "applications", NULL },
+        { "systemsettings", "kcm_componentchooser", NULL },
+        { "plasma-discover", NULL, NULL },
+        { "gnome-software", NULL, NULL }
+    };
+    static const LinuxDlCandidate k_privacy[] = {
+        { "gnome-control-center", "privacy", NULL },
+        { "systemsettings", "kcm_kwallet5", NULL },
+        { "xfce4-settings-manager", NULL, NULL }
+    };
+    static const LinuxDlCandidate k_updates[] = {
+        { "gnome-software", "--mode=updates", NULL },
+        { "plasma-discover", "--mode", "update" },
+        { "discover", "--mode", "update" },
+        { "update-manager", NULL, NULL },
+        { "pamac-manager", "--updates", NULL }
+    };
+    static const LinuxDlCandidate k_keyboard[] = {
+        { "gnome-control-center", "keyboard", NULL },
+        { "systemsettings", "kcm_keyboard", NULL },
+        { "kcmshell6", "kcm_keyboard", NULL },
+        { "xfce4-keyboard-settings", NULL, NULL }
+    };
+
+    switch (id) {
+    case ROSIE_DL_SETTINGS_WIFI:
+        return try_linux_cmd_chain(oa, k_wifi, ROSIE_ARRAY_LEN(k_wifi), resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_BLUETOOTH:
+        return try_linux_cmd_chain(oa, k_bluetooth, ROSIE_ARRAY_LEN(k_bluetooth), resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_SOUND:
+        return try_linux_cmd_chain(oa, k_sound, ROSIE_ARRAY_LEN(k_sound), resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_DISPLAY:
+        return try_linux_cmd_chain(oa, k_display, ROSIE_ARRAY_LEN(k_display), resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_POWER:
+        return try_linux_cmd_chain(oa, k_power, ROSIE_ARRAY_LEN(k_power), resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_STORAGE:
+        return try_linux_cmd_chain(oa, k_storage, ROSIE_ARRAY_LEN(k_storage), resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_APPS:
+        return try_linux_cmd_chain(oa, k_apps, ROSIE_ARRAY_LEN(k_apps), resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_PRIVACY:
+        return try_linux_cmd_chain(oa, k_privacy, ROSIE_ARRAY_LEN(k_privacy), resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_UPDATES:
+        return try_linux_cmd_chain(oa, k_updates, ROSIE_ARRAY_LEN(k_updates), resolved_out, resolved_cap);
+    case ROSIE_DL_SETTINGS_KEYBOARD:
+        return try_linux_cmd_chain(oa, k_keyboard, ROSIE_ARRAY_LEN(k_keyboard), resolved_out, resolved_cap);
+    default:
+        return false;
+    }
+}
+
+bool rosie_os_open_deeplink(RosieOsActions *oa,
+                            const RosieAuthzCtx *authz,
+                            RosieDeepLinkId id,
+                            const char *arg_opt,
+                            RosieOsActionResult *res) {
+    RosieOsActionResult local;
+    RosieOsActionResult *r = res ? res : &local;
+    result_init(r);
+
+    if (!oa || !oa->host || !authz || id == ROSIE_DL_NONE) {
+        set_err(r, "invalid arguments or unknown deeplink id");
+        return false;
+    }
+
+    char reason[256] = {0};
+    RosieAuthzDecision cap_dec = rosie_authz_check_cap(authz, ROSIE_CAP_DESKTOP_ACT,
+                                                       false, reason, sizeof(reason));
+    if (cap_dec != ROSIE_AUTHZ_ALLOW) {
+        r->authz = cap_dec;
+        set_err(r, reason);
+        audit_action(oa, authz, "open_deeplink", rosie_os_deeplink_name(id), cap_dec, reason);
+        return false;
+    }
+
+    char canon_file[ROSIE_OS_CANON_CAP] = {0};
+    uint32_t line_no = 1u;
+    if (id == ROSIE_DL_EDITOR_OPEN_LINE) {
+        char raw_file[ROSIE_OS_CANON_CAP] = {0};
+        if (!parse_editor_arg(arg_opt, raw_file, sizeof(raw_file), &line_no)) {
+            r->authz = ROSIE_AUTHZ_DENY;
+            set_err(r, "editor.open_line requires a valid path[:line] argument");
+            return false;
+        }
+        RosieAuthzDecision pdec = rosie_authz_check_path(authz, raw_file, ROSIE_OP_READ,
+                                                         canon_file, sizeof(canon_file),
+                                                         reason, sizeof(reason));
+        if (pdec != ROSIE_AUTHZ_ALLOW) {
+            r->authz = pdec;
+            set_err(r, reason);
+            audit_action(oa, authz, "open_deeplink", raw_file, pdec, reason);
+            return false;
+        }
+    }
+
+    /* Snapshot active window before launching for closed-loop verification. */
+    char before_app[128]   = {0};
+    char before_title[256] = {0};
+    bool has_before = false;
+    if (oa->host->get_active_window) {
+        has_before = oa->host->get_active_window(oa->host_ctx,
+                                                 before_app, sizeof(before_app),
+                                                 before_title, sizeof(before_title));
+    }
+
+    const char *os_name = oa->host->os_name ? oa->host->os_name : "linux";
+    bool launched = false;
+    if (id == ROSIE_DL_EDITOR_OPEN_LINE) {
+        launched = launch_editor_open_line(oa, os_name, canon_file, line_no,
+                                           r->resolved_target, sizeof(r->resolved_target));
+    } else if (ascii_ieq(os_name, "win32")) {
+        launched = launch_win32_settings_deeplink(oa, id,
+                                                  r->resolved_target, sizeof(r->resolved_target));
+    } else if (ascii_ieq(os_name, "macos")) {
+        launched = launch_macos_settings_deeplink(oa, id,
+                                                  r->resolved_target, sizeof(r->resolved_target));
+    } else {
+        launched = launch_linux_settings_deeplink(oa, id,
+                                                  r->resolved_target, sizeof(r->resolved_target));
+    }
+
+    r->authz = ROSIE_AUTHZ_ALLOW;
+
+    if (!launched) {
+        r->ok                    = false;
+        r->needs_vision_fallback = true;
+        set_err(r, "no deeplink handler available; vision fallback required");
+        audit_action(oa, authz, "open_deeplink", rosie_os_deeplink_name(id),
+                     ROSIE_AUTHZ_ALLOW, "vision_fallback_no_handler");
+        return false;
+    }
+
+    /* Closed-loop active-window verification (up to 3 polls x 500 ms = 1.5 s). */
+    if (oa->host->get_active_window) {
+        bool verified = false;
+        for (int attempt = 0; attempt < ROSIE_OS_VERIFY_POLLS; attempt++) {
+            host_sleep(oa, ROSIE_OS_VERIFY_POLL_MS);
+
+            char cur_app[128]   = {0};
+            char cur_title[256] = {0};
+            if (!oa->host->get_active_window(oa->host_ctx,
+                                             cur_app, sizeof(cur_app),
+                                             cur_title, sizeof(cur_title))) {
+                continue;
+            }
+
+            bool changed = !has_before
+                ? (cur_app[0] != '\0' || cur_title[0] != '\0')
+                : (strcmp(cur_app, before_app) != 0 || strcmp(cur_title, before_title) != 0);
+
+            bool generic_home = is_generic_settings_home(id, cur_app, cur_title);
+            bool matched      = window_matches_deeplink(id, cur_app, cur_title);
+
+            if (matched || (changed && !generic_home)) {
+                verified = true;
+                (void)snprintf(r->output, sizeof(r->output), "%s: %s", cur_app, cur_title);
+                break;
+            }
+        }
+
+        if (!verified) {
+            r->ok                    = false;
+            r->needs_vision_fallback = true;
+            set_err(r, "target window not verified (unchanged or generic home); vision fallback required");
+            audit_action(oa, authz, "open_deeplink", r->resolved_target,
+                         ROSIE_AUTHZ_ALLOW, "vision_fallback_unverified");
+            return false;
+        }
+    }
+
+    r->ok                    = true;
+    r->exit_code             = 0;
+    r->needs_vision_fallback = false;
+    audit_action(oa, authz, "open_deeplink", r->resolved_target, ROSIE_AUTHZ_ALLOW, "ok");
+    return true;
+}
