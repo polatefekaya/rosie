@@ -41,6 +41,20 @@
 #define BOOKMARK_RING_SAMPLES (ROSIE_MEETING_SR * BOOKMARK_RING_SECS)
 #define SUBTITLE_RING_SECS    4
 #define SUBTITLE_RING_SAMPLES (ROSIE_MEETING_SR * SUBTITLE_RING_SECS)
+#define RT_SPSC_CAP           65536u /* ~4.096 s @ 16 kHz, power-of-2 lock-free SPSC ring */
+#define RT_SPSC_MASK          (RT_SPSC_CAP - 1u)
+
+typedef struct {
+    float                buf[RT_SPSC_CAP];
+    atomic_size_t        write_idx;
+    atomic_size_t        read_idx;
+    atomic_uint_fast64_t dropped_samples;
+} MeetingRtSpsc;
+
+typedef struct {
+    GThread    *thread;
+    atomic_bool done;
+} AuxThreadEntry;
 
 typedef enum {
     MJOB_CHUNK = 0,
@@ -99,6 +113,19 @@ struct VoxMeetingEngine {
     int64_t                 paused_accum_ms;
     int64_t                 pause_started_us;
 
+    /* H-12: Dual-stream startup barrier + lock-free RT SPSC rings + dedicated non-RT audio ingest thread.
+     * PipeWire RT callbacks touch ONLY atomics + `sys_spsc`/`mic_spsc` (zero locks, zero heap, zero disk I/O). */
+    atomic_bool             streams_ready;
+    atomic_bool             has_sys_stream;
+    atomic_bool             paused_atomic;
+    atomic_int              chunker_fast_cc;
+    MeetingRtSpsc          *sys_spsc;
+    MeetingRtSpsc          *mic_spsc;
+    GMutex                  ingest_mu;
+    GCond                   ingest_cond;
+    pthread_t               ingest_thread;
+    bool                    ingest_running;
+
     VoxAudioStream         *mic_stream;
     RosieLoopbackStream    *sys_stream;
     RosieEchoGate           echo_gate;
@@ -106,6 +133,15 @@ struct VoxMeetingEngine {
     RosieTrackChunker       mic_chunker;
     RosieTrackChunker       sys_chunker;
     RosieOpusArchive       *archive;
+
+    /* PV-18: Chunk queue overflow telemetry & rate-limited gap markers */
+    size_t                  dropped_chunks;
+    int64_t                 dropped_ms_accum;
+    int64_t                 last_drop_warn_us;
+
+    /* C-12: Track & join ALL auxiliary RPC / file-transcribe worker threads on teardown */
+    GMutex                  aux_mu;
+    GPtrArray              *aux_threads; /* owns AuxThreadEntry* */
 
     /* Unified Neural ONNX + Pure-C17 Retroactive AHC Speaker Identity */
     RosieSpeakerEncoder    *spk_enc;
@@ -170,23 +206,8 @@ static void meeting_job_free(MeetingJob *j) {
 
 static void worker_cfg_snap_init(WorkerCfgSnap *sn, const VoxMeetingEngine *eng) {
     memset(sn, 0, sizeof(*sn));
-    char *cpath = rosie_config_default_path();
-    rosie_config_load(&sn->cfg, cpath, NULL, NULL);
-    free(cpath);
-    sn->cfg.meeting_capture_mode  = eng->cfg.meeting_capture_mode;
-    sn->cfg.meeting_archive_audio = eng->cfg.meeting_archive_audio;
-    sn->cfg.meeting_call_nudge    = eng->cfg.meeting_call_nudge;
-    sn->cfg.meeting_diarize       = eng->cfg.meeting_diarize;
-    sn->cfg.audio_sound_effects   = eng->cfg.audio_sound_effects;
-    sn->cfg.audio_sound_volume    = eng->cfg.audio_sound_volume;
-    if (eng->cfg.meeting_template) {
-        free(sn->cfg.meeting_template);
-        sn->cfg.meeting_template = rosie_strdup(eng->cfg.meeting_template);
-    }
-    if (eng->cfg.meeting_export_dir) {
-        free(sn->cfg.meeting_export_dir);
-        sn->cfg.meeting_export_dir = rosie_strdup(eng->cfg.meeting_export_dir);
-    }
+    /* C-12 / C-10: deep-clone owned config under lock (zero shallow pointers, zero disk re-read). */
+    vox_config_clone(&sn->cfg, &eng->cfg);
     sn->vault_dir  = rosie_strdup(eng->vault_dir ? eng->vault_dir : "");
     sn->diarize_on = eng->cfg.meeting_diarize;
     sn->sub_mode   = eng->subtitle_mode;
@@ -215,31 +236,62 @@ static void set_flash_locked(VoxMeetingEngine *eng, const char *msg, int duratio
     eng->flash_until_us = g_get_monotonic_time() + (int64_t)duration_ms * 1000;
 }
 
+static char *meeting_rpc_dir(void);
+
 char *vox_meeting_status_path(void) {
-    char *rt = rosie_user_runtime_dir();
-    if (!rt) return rosie_strdup("/tmp/rosie_meeting_status.json");
-    char *p = rosie_fs_join3(rt, "rosie", "meeting_status.json");
-    free(rt);
+    /* H-10 / PV-10: always place meeting_status.json inside the 0700 user-private runtime dir
+     * (never a predictable world-writable /tmp/rosie_meeting_status.json fallback!). */
+    char *dir = meeting_rpc_dir();
+    if (!dir) return NULL;
+    char *p = rosie_fs_join(dir, "meeting_status.json");
+    free(dir);
     return p;
+}
+
+static bool meeting_active_window_is_hushed(void) {
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    char reason[64] = "";
+    bool hushed = rosie_privacy_is_sensitive_window(
+        wctx.app_class, wctx.title, reason, sizeof(reason)
+    );
+    vox_compositor_clear(&wctx);
+    return hushed;
 }
 
 static void write_status_json_locked(const VoxMeetingEngine *eng) {
     char *spath = vox_meeting_status_path();
     if (!spath) return;
     char *dir = rosie_fs_dirname(spath);
-    if (dir) { (void)rosie_fs_mkdir_p(dir); free(dir); }
+    if (dir) { (void)rosie_fs_mkdir_p(dir); (void)chmod(dir, 0700); free(dir); }
+
+    /* H-10: Redact raw transcript & answer fields from status JSON on disk by default.
+     * Opt-in `ROSIE_UNREDACTED_STATUS=1` still applies `rosie_privacy_redact_text()`. */
+    const char *unred = getenv("ROSIE_UNREDACTED_STATUS");
+    bool allow_text = (unred && strcmp(unred, "1") == 0);
+    char safe_transcript[256] = "";
+    char safe_answer[512]     = "";
+    if (allow_text) {
+        if (eng->last_transcript[0]) {
+            (void)rosie_privacy_redact_text(eng->last_transcript, safe_transcript, sizeof(safe_transcript), NULL);
+        }
+        if (eng->last_answer[0]) {
+            (void)rosie_privacy_redact_text(eng->last_answer, safe_answer, sizeof(safe_answer), NULL);
+        }
+    }
 
     RosieStr js;
     rosie_str_init(&js, 512u);
     rosie_str_append_fmt(
         &js,
         "{\"active\":%s,\"paused\":%s,\"summarizing\":%s,\"asking\":%s,\"bookmarking\":%s,"
-        "\"id\":\"",
+        "\"redacted\":%s,\"id\":\"",
         eng->active ? "true" : "false",
         eng->paused ? "true" : "false",
         eng->summarizing ? "true" : "false",
         eng->asking ? "true" : "false",
-        eng->bookmarking ? "true" : "false"
+        eng->bookmarking ? "true" : "false",
+        allow_text ? "false" : "true"
     );
     rosie_json_append_escaped(&js, eng->record.id ? eng->record.id : "");
     rosie_str_append(&js, "\",\"capture\":\"");
@@ -249,26 +301,33 @@ static void write_status_json_locked(const VoxMeetingEngine *eng) {
     rosie_str_append_fmt(
         &js,
         "\",\"elapsed_ms\":%lld,\"segments\":%zu,\"notes\":%zu,\"bookmarks\":%zu,\"qas\":%zu,"
-        "\"last_transcript\":\"",
+        "\"dropped_chunks\":%zu,\"last_transcript\":\"",
         (long long)elapsed_ms_locked(eng),
         eng->record.segments.len,
         eng->record.notes.len,
         eng->record.bookmarks.len,
-        eng->record.qas.len
+        eng->record.qas.len,
+        eng->dropped_chunks
     );
-    rosie_json_append_escaped(&js, eng->last_transcript);
+    rosie_json_append_escaped(&js, safe_transcript);
     rosie_str_append(&js, "\",\"last_answer\":\"");
-    rosie_json_append_escaped(&js, eng->last_answer);
+    rosie_json_append_escaped(&js, safe_answer);
     rosie_str_append(&js, "\"}\n");
 
-    (void)rosie_fs_write_atomic(spath, js.data ? js.data : "", js.len);
+    (void)rosie_fs_write_atomic_mode(spath, js.data ? js.data : "", js.len, 0600u);
     rosie_str_clear(&js);
     free(spath);
 }
 
-/* Tune chunker responsiveness: snappy single-pass chunks when live Original Subtitles are on! */
+/* Tune chunker responsiveness atomically (applied by audio ingest thread under `ingest_mu`). */
 static void tune_chunkers_locked(VoxMeetingEngine *eng) {
-    bool fast_cc = (eng->subtitle_mode == ROSIE_SUB_ORIGINAL);
+    atomic_store_explicit(&eng->chunker_fast_cc,
+                          (eng->subtitle_mode == ROSIE_SUB_ORIGINAL) ? 1 : 0,
+                          memory_order_relaxed);
+}
+
+static void apply_chunker_tuning_ingest_locked(VoxMeetingEngine *eng) {
+    bool fast_cc = (atomic_load_explicit(&eng->chunker_fast_cc, memory_order_relaxed) != 0);
     eng->sys_chunker.min_chunk_ms   = fast_cc ? 1300 : 2400;
     eng->sys_chunker.pause_flush_ms = fast_cc ? 550  : 900;
     eng->sys_chunker.max_chunk_ms   = fast_cc ? 8000 : 22000;
@@ -288,6 +347,31 @@ static void enqueue_job_locked(VoxMeetingEngine *eng, MeetingJob *j, bool high_p
         return;
     }
     if (!high_prio && j->kind == MJOB_CHUNK && g_queue_get_length(q) > 16) {
+        /* PV-18: Surface queue saturation instead of silently dropping speech chunks! */
+        int64_t drop_ms = (int64_t)((j->pcm_len * 1000u) / ROSIE_MEETING_SR);
+        if (drop_ms < 500) drop_ms = 500;
+        eng->dropped_chunks++;
+        eng->dropped_ms_accum += drop_ms;
+
+        int64_t now_us = g_get_monotonic_time();
+        if (now_us - eng->last_drop_warn_us >= 5000000LL) {
+            eng->last_drop_warn_us = now_us;
+            int dropped_s = (int)((eng->dropped_ms_accum + 500) / 1000);
+            if (dropped_s < 1) dropped_s = 1;
+            fprintf(stderr,
+                    "rosie-meeting: ASR chunk queue saturated (>16) — dropped %zu chunk(s) (~%ds audio)\n",
+                    eng->dropped_chunks, dropped_s);
+            set_flash_locked(eng, "⚠ ASR backlog — speech chunk dropped", 3500);
+            if (eng->active && eng->record.id && eng->vault_dir) {
+                char gap[96];
+                snprintf(gap, sizeof(gap), "[audio gap — %d s dropped]", dropped_s);
+                (void)rosie_meeting_append_segment(eng->vault_dir, &eng->record,
+                                                   j->offset_ms, eng->dropped_ms_accum,
+                                                   "System", gap);
+                eng->dropped_ms_accum = 0;
+            }
+            write_status_json_locked(eng);
+        }
         meeting_job_free(j);
         return;
     }
@@ -337,66 +421,210 @@ static float rms_to_visual(float rms) {
     return ROSIE_CLAMP(norm, 0.0f, 1.0f);
 }
 
-static void flush_chunkers_to_queue_locked(VoxMeetingEngine *eng) {
-    float *pcm = NULL;
-    size_t len = 0u;
-    int64_t ms = 0;
-    if (rosie_track_chunker_flush(&eng->sys_chunker, &pcm, &len, &ms)) {
-        MeetingJob *cj = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
-        if (cj) {
-            cj->kind = MJOB_CHUNK; cj->track = ROSIE_TRACK_OTHER;
-            cj->pcm = pcm; cj->pcm_len = len; cj->offset_ms = ms;
-            enqueue_job_locked(eng, cj, false);
-        } else free(pcm);
+static void rt_spsc_reset(MeetingRtSpsc *r) {
+    if (!r) return;
+    atomic_store_explicit(&r->write_idx, 0u, memory_order_relaxed);
+    atomic_store_explicit(&r->read_idx, 0u, memory_order_relaxed);
+    atomic_store_explicit(&r->dropped_samples, 0u, memory_order_relaxed);
+}
+
+/* Lock-free, wait-free SPSC producer (called on PipeWire RT thread: ZERO locks, ZERO alloc, ZERO I/O). */
+static void rt_spsc_push(MeetingRtSpsc *r, const float *pcm, size_t n) {
+    if (!r || !pcm || n == 0u) return;
+    size_t w  = atomic_load_explicit(&r->write_idx, memory_order_relaxed);
+    size_t rd = atomic_load_explicit(&r->read_idx, memory_order_acquire);
+    size_t used  = w - rd;
+    size_t avail = (used < RT_SPSC_CAP) ? (RT_SPSC_CAP - used) : 0u;
+    size_t take  = (n < avail) ? n : avail;
+    if (take > 0u) {
+        size_t pos   = w & RT_SPSC_MASK;
+        size_t first = RT_SPSC_CAP - pos;
+        if (first > take) first = take;
+        memcpy(r->buf + pos, pcm, first * sizeof(float));
+        if (take > first) {
+            memcpy(r->buf, pcm + first, (take - first) * sizeof(float));
+        }
+        atomic_store_explicit(&r->write_idx, w + take, memory_order_release);
     }
-    if (rosie_track_chunker_flush(&eng->mic_chunker, &pcm, &len, &ms)) {
-        MeetingJob *cj = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
-        if (cj) {
-            cj->kind = MJOB_CHUNK; cj->track = ROSIE_TRACK_YOU;
-            cj->pcm = pcm; cj->pcm_len = len; cj->offset_ms = ms;
-            enqueue_job_locked(eng, cj, false);
-        } else free(pcm);
+    if (take < n) {
+        atomic_fetch_add_explicit(&r->dropped_samples, (uint64_t)(n - take), memory_order_relaxed);
     }
 }
 
+/* Lock-free SPSC consumer (called exclusively by non-RT audio ingest thread). */
+static size_t rt_spsc_pop(MeetingRtSpsc *r, float *dst, size_t max_n) {
+    if (!r || !dst || max_n == 0u) return 0u;
+    size_t rd = atomic_load_explicit(&r->read_idx, memory_order_relaxed);
+    size_t w  = atomic_load_explicit(&r->write_idx, memory_order_acquire);
+    size_t avail = w - rd;
+    size_t take  = (avail < max_n) ? avail : max_n;
+    if (take > 0u) {
+        size_t pos   = rd & RT_SPSC_MASK;
+        size_t first = RT_SPSC_CAP - pos;
+        if (first > take) first = take;
+        memcpy(dst, r->buf + pos, first * sizeof(float));
+        if (take > first) {
+            memcpy(dst + first, r->buf, (take - first) * sizeof(float));
+        }
+        atomic_store_explicit(&r->read_idx, rd + take, memory_order_release);
+    }
+    return take;
+}
+
+static size_t rt_spsc_avail(const MeetingRtSpsc *r) {
+    if (!r) return 0u;
+    size_t w  = atomic_load_explicit(&r->write_idx, memory_order_acquire);
+    size_t rd = atomic_load_explicit(&r->read_idx, memory_order_acquire);
+    return w - rd;
+}
+
+/* Flush chunkers under `ingest_mu` (caller MUST NOT hold `eng->lock`) and enqueue emitted chunks. */
+static void flush_chunkers_to_queue_unlocked(VoxMeetingEngine *eng) {
+    float *sys_pcm = NULL, *mic_pcm = NULL;
+    size_t sys_len = 0u, mic_len = 0u;
+    int64_t sys_ms = 0, mic_ms = 0;
+
+    g_mutex_lock(&eng->ingest_mu);
+    bool got_sys = rosie_track_chunker_flush(&eng->sys_chunker, &sys_pcm, &sys_len, &sys_ms);
+    bool got_mic = rosie_track_chunker_flush(&eng->mic_chunker, &mic_pcm, &mic_len, &mic_ms);
+    g_mutex_unlock(&eng->ingest_mu);
+
+    if (!got_sys && !got_mic) return;
+    g_mutex_lock(&eng->lock);
+    if (got_sys) {
+        MeetingJob *cj = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
+        if (cj) {
+            cj->kind = MJOB_CHUNK; cj->track = ROSIE_TRACK_OTHER;
+            cj->pcm = sys_pcm; cj->pcm_len = sys_len; cj->offset_ms = sys_ms;
+            enqueue_job_locked(eng, cj, false);
+        } else free(sys_pcm);
+    }
+    if (got_mic) {
+        MeetingJob *cj = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
+        if (cj) {
+            cj->kind = MJOB_CHUNK; cj->track = ROSIE_TRACK_YOU;
+            cj->pcm = mic_pcm; cj->pcm_len = mic_len; cj->offset_ms = mic_ms;
+            enqueue_job_locked(eng, cj, false);
+        } else free(mic_pcm);
+    }
+    g_mutex_unlock(&eng->lock);
+}
+
 /* =========================================================================
- * Real-Time Audio Capture Callbacks (PipeWire RT threads)
+ * Real-Time Audio Capture Callbacks (PipeWire RT threads — 100% Lock-Free!)
  * ========================================================================= */
 
 static void on_sys_samples(const float *pcm, size_t n, void *userdata) {
     VoxMeetingEngine *eng = (VoxMeetingEngine *)userdata;
     if (!eng || !pcm || n == 0u) return;
+    /* H-12: Drop pre-ready frames until BOTH streams are assigned (`streams_ready`). */
+    if (!atomic_load_explicit(&eng->streams_ready, memory_order_acquire)) return;
+    if (atomic_load_explicit(&eng->paused_atomic, memory_order_relaxed)) return;
+    rt_spsc_push(eng->sys_spsc, pcm, n);
+}
 
+static void on_mic_samples(const float *pcm, size_t n, void *userdata) {
+    VoxMeetingEngine *eng = (VoxMeetingEngine *)userdata;
+    if (!eng || !pcm || n == 0u) return;
+    if (!atomic_load_explicit(&eng->streams_ready, memory_order_acquire)) return;
+    if (atomic_load_explicit(&eng->paused_atomic, memory_order_relaxed)) return;
+    rt_spsc_push(eng->mic_spsc, pcm, n);
+}
+
+/* Process one drained audio step (mic + sys) cleanly on the non-RT audio ingest thread.
+ * Runs echo gate, dual-track mixer, synchronous Opus disk archive writes, and VAD chunkers
+ * under `ingest_mu` WITHOUT holding `eng->lock` (never blocks PipeWire RT or 144 Hz HUD!). */
+static void ingest_drain_step(VoxMeetingEngine *eng, bool force_drain) {
     g_mutex_lock(&eng->lock);
-    if (!eng->active || eng->paused) {
+    bool active = eng->active;
+    bool paused = eng->paused;
+    bool duck   = eng->dictation_duck;
+    RosieMeetingCaptureMode cap_mode = eng->capture_mode;
+    RosieSubtitleMode sub_mode = eng->subtitle_mode;
+    int64_t now_ms = elapsed_ms_locked(eng);
+    g_mutex_unlock(&eng->lock);
+
+    bool has_sys = atomic_load_explicit(&eng->has_sys_stream, memory_order_acquire);
+    float mic_blk[1600];
+    float sys_blk[1600];
+    float mixed_blk[1600];
+    float *mic_chunk = NULL, *sys_chunk = NULL;
+    size_t mic_clen = 0u, sys_clen = 0u;
+    int64_t mic_cms = 0, sys_cms = 0;
+    bool got_mic_chunk = false, got_sys_chunk = false;
+    bool have_mixed = false;
+    bool have_mic_direct_bm = false;
+    float mic_vis = -1.0f, sys_vis = -1.0f;
+    float sys_env = 0.0f;
+
+    /* Serialize SPSC pops + DSP + .vma archive writes under `ingest_mu` (never nests with `eng->lock`). */
+    g_mutex_lock(&eng->ingest_mu);
+    size_t n_mic = rt_spsc_pop(eng->mic_spsc, mic_blk, ROSIE_ARRAY_LEN(mic_blk));
+    size_t n_sys = rt_spsc_pop(eng->sys_spsc, sys_blk, ROSIE_ARRAY_LEN(sys_blk));
+    if (n_mic == 0u && n_sys == 0u) {
+        g_mutex_unlock(&eng->ingest_mu);
+        return;
+    }
+    if (!force_drain && (!active || paused)) {
+        g_mutex_unlock(&eng->ingest_mu);
+        g_mutex_lock(&eng->lock);
+        eng->you_level *= 0.85f;
         eng->other_level *= 0.85f;
         g_mutex_unlock(&eng->lock);
         return;
     }
 
-    float env = rosie_echo_gate_feed_sys(&eng->echo_gate, pcm, n);
-    eng->other_level = eng->other_level * 0.65f + rms_to_visual(env) * 0.35f;
+    apply_chunker_tuning_ingest_locked(eng);
 
-    /* Sample-aligned You + Other soft-clip mix into BOTH .vma archive AND 28s bookmark ring! */
-    float stack_mix[2048];
-    float *mixed = (n <= ROSIE_ARRAY_LEN(stack_mix)) ? stack_mix : (float *)malloc(n * sizeof(float));
-    if (mixed) {
-        rosie_dual_mixer_mix_sys(&eng->mixer, pcm, n, mixed);
-        if (eng->archive) rosie_opus_archive_write(eng->archive, mixed, n);
-        push_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES, &eng->bm_ring_pos, &eng->bm_ring_filled, mixed, n);
-        if (mixed != stack_mix) free(mixed);
+    if (n_mic > 0u && cap_mode == ROSIE_MEETING_DUAL) {
+        float mic_env = 0.0f;
+        bool bleed = duck || rosie_echo_gate_is_bleed(&eng->echo_gate, mic_blk, n_mic, &mic_env);
+        mic_vis = bleed ? -2.0f : rms_to_visual(mic_env);
+        if (!bleed) {
+            if (has_sys) {
+                rosie_dual_mixer_push_mic(&eng->mixer, mic_blk, n_mic);
+            } else {
+                if (eng->archive) (void)rosie_opus_archive_write(eng->archive, mic_blk, n_mic);
+                have_mic_direct_bm = true;
+            }
+        }
+        got_mic_chunk = rosie_track_chunker_feed(&eng->mic_chunker, mic_blk, n_mic, now_ms, bleed,
+                                                 &mic_chunk, &mic_clen, &mic_cms);
     }
 
-    int64_t now_ms = elapsed_ms_locked(eng);
+    if (n_sys > 0u) {
+        sys_env = rosie_echo_gate_feed_sys(&eng->echo_gate, sys_blk, n_sys);
+        sys_vis = rms_to_visual(sys_env);
+        rosie_dual_mixer_mix_sys(&eng->mixer, sys_blk, n_sys, mixed_blk);
+        if (eng->archive) (void)rosie_opus_archive_write(eng->archive, mixed_blk, n_sys);
+        have_mixed = true;
+        got_sys_chunk = rosie_track_chunker_feed(&eng->sys_chunker, sys_blk, n_sys, now_ms, false,
+                                                 &sys_chunk, &sys_clen, &sys_cms);
+    }
+    g_mutex_unlock(&eng->ingest_mu);
 
-    /* Only fire separate `MJOB_SUBTITLE` for live TRANSLATION (Original CC reuses single-pass chunks!) */
-    if (eng->subtitle_mode == ROSIE_SUB_TRANSLATE) {
-        push_ring(eng->sub_ring, SUBTITLE_RING_SAMPLES, &eng->sub_ring_pos, NULL, pcm, n);
-        eng->sub_ring_new += n;
+    g_mutex_lock(&eng->lock);
+    if (mic_vis == -2.0f) {
+        eng->you_level *= 0.80f;
+    } else if (mic_vis >= 0.0f) {
+        eng->you_level = eng->you_level * 0.65f + mic_vis * 0.35f;
+    }
+    if (sys_vis >= 0.0f) {
+        eng->other_level = eng->other_level * 0.65f + sys_vis * 0.35f;
+    }
+    if (have_mic_direct_bm) {
+        push_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES, &eng->bm_ring_pos, &eng->bm_ring_filled, mic_blk, n_mic);
+    }
+    if (have_mixed) {
+        push_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES, &eng->bm_ring_pos, &eng->bm_ring_filled, mixed_blk, n_sys);
+    }
+    if (n_sys > 0u && sub_mode == ROSIE_SUB_TRANSLATE && !force_drain) {
+        push_ring(eng->sub_ring, SUBTITLE_RING_SAMPLES, &eng->sub_ring_pos, NULL, sys_blk, n_sys);
+        eng->sub_ring_new += n_sys;
         int64_t now_us = g_get_monotonic_time();
         if (eng->sub_ring_new >= (size_t)(ROSIE_MEETING_SR * 24 / 10) &&
             now_us - eng->last_sub_job_us >= 2100000 &&
-            env >= 0.012f) {
+            sys_env >= 0.012f) {
             size_t snap_n = 0u;
             float *snap = snapshot_ring(eng->sub_ring, SUBTITLE_RING_SAMPLES,
                                         eng->sub_ring_pos,
@@ -416,68 +644,51 @@ static void on_sys_samples(const float *pcm, size_t n, void *userdata) {
             } else free(snap);
         }
     }
-
-    float *chunk_pcm = NULL;
-    size_t chunk_len = 0u;
-    int64_t chunk_ms = 0;
-    if (rosie_track_chunker_feed(&eng->sys_chunker, pcm, n, now_ms, false,
-                                 &chunk_pcm, &chunk_len, &chunk_ms)) {
-        MeetingJob *j = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
-        if (j) {
-            j->kind      = MJOB_CHUNK;
-            j->track     = ROSIE_TRACK_OTHER;
-            j->pcm       = chunk_pcm;
-            j->pcm_len   = chunk_len;
-            j->offset_ms = chunk_ms;
-            enqueue_job_locked(eng, j, false);
-        } else free(chunk_pcm);
-    }
-    g_mutex_unlock(&eng->lock);
-}
-
-static void on_mic_samples(const float *pcm, size_t n, void *userdata) {
-    VoxMeetingEngine *eng = (VoxMeetingEngine *)userdata;
-    if (!eng || !pcm || n == 0u) return;
-
-    g_mutex_lock(&eng->lock);
-    if (!eng->active || eng->paused || eng->capture_mode != ROSIE_MEETING_DUAL) {
-        eng->you_level *= 0.85f;
-        g_mutex_unlock(&eng->lock);
-        return;
-    }
-
-    float mic_env = 0.0f;
-    bool bleed = eng->dictation_duck || rosie_echo_gate_is_bleed(&eng->echo_gate, pcm, n, &mic_env);
-    eng->you_level = bleed ? (eng->you_level * 0.80f)
-                           : (eng->you_level * 0.65f + rms_to_visual(mic_env) * 0.35f);
-
-    /* Feed clean mic samples into sample-aligned mixer (or directly archive if sys stream unavailable) */
-    if (!bleed) {
-        if (eng->sys_stream) {
-            rosie_dual_mixer_push_mic(&eng->mixer, pcm, n);
-        } else {
-            if (eng->archive) rosie_opus_archive_write(eng->archive, pcm, n);
-            push_ring(eng->bm_ring, BOOKMARK_RING_SAMPLES, &eng->bm_ring_pos, &eng->bm_ring_filled, pcm, n);
-        }
-    }
-
-    int64_t now_ms = elapsed_ms_locked(eng);
-    float *chunk_pcm = NULL;
-    size_t chunk_len = 0u;
-    int64_t chunk_ms = 0;
-    if (rosie_track_chunker_feed(&eng->mic_chunker, pcm, n, now_ms, bleed,
-                                 &chunk_pcm, &chunk_len, &chunk_ms)) {
+    if (got_mic_chunk) {
         MeetingJob *j = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
         if (j) {
             j->kind      = MJOB_CHUNK;
             j->track     = ROSIE_TRACK_YOU;
-            j->pcm       = chunk_pcm;
-            j->pcm_len   = chunk_len;
-            j->offset_ms = chunk_ms;
+            j->pcm       = mic_chunk;
+            j->pcm_len   = mic_clen;
+            j->offset_ms = mic_cms;
             enqueue_job_locked(eng, j, false);
-        } else free(chunk_pcm);
+        } else free(mic_chunk);
+    }
+    if (got_sys_chunk) {
+        MeetingJob *j = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
+        if (j) {
+            j->kind      = MJOB_CHUNK;
+            j->track     = ROSIE_TRACK_OTHER;
+            j->pcm       = sys_chunk;
+            j->pcm_len   = sys_clen;
+            j->offset_ms = sys_cms;
+            enqueue_job_locked(eng, j, false);
+        } else free(sys_chunk);
     }
     g_mutex_unlock(&eng->lock);
+}
+
+static void *meeting_ingest_thread_main(void *arg) {
+    VoxMeetingEngine *eng = (VoxMeetingEngine *)arg;
+    while (!atomic_load(&eng->stop_worker)) {
+        if (rt_spsc_avail(eng->sys_spsc) > 0u || rt_spsc_avail(eng->mic_spsc) > 0u) {
+            ingest_drain_step(eng, false);
+            continue;
+        }
+        g_mutex_lock(&eng->ingest_mu);
+        if (!atomic_load(&eng->stop_worker)) {
+            if (atomic_load_explicit(&eng->streams_ready, memory_order_acquire)) {
+                gint64 until = g_get_monotonic_time() + 10000LL; /* 10 ms active cadence */
+                (void)g_cond_wait_until(&eng->ingest_cond, &eng->ingest_mu, until);
+            } else {
+                /* 0.0% idle CPU when no meeting is recording */
+                g_cond_wait(&eng->ingest_cond, &eng->ingest_mu);
+            }
+        }
+        g_mutex_unlock(&eng->ingest_mu);
+    }
+    return NULL;
 }
 
 /* =========================================================================
@@ -590,7 +801,7 @@ static char *infer_text_smart(
 static bool save_rgb_png(const RosieScreenImage *img, const char *path) {
     if (!img || !img->rgb || img->width <= 0 || img->height <= 0 || !path) return false;
     char *dir = rosie_fs_dirname(path);
-    if (dir) { rosie_fs_mkdir_p(dir); free(dir); }
+    if (dir) { rosie_fs_mkdir_p(dir); (void)chmod(dir, 0700); free(dir); }
     GdkPixbuf *pb = gdk_pixbuf_new_from_data(
         img->rgb, GDK_COLORSPACE_RGB, FALSE, 8,
         img->width, img->height, img->width * 3, NULL, NULL
@@ -600,6 +811,7 @@ static bool save_rgb_png(const RosieScreenImage *img, const char *path) {
     gboolean ok = gdk_pixbuf_save(pb, path, "png", &err, NULL);
     if (err) g_error_free(err);
     g_object_unref(pb);
+    if (ok == TRUE) (void)chmod(path, 0600);
     return ok == TRUE;
 }
 
@@ -770,6 +982,11 @@ static void *meeting_worker_main(void *arg) {
                 if (txt && *txt) {
                     int64_t dur_ms = (int64_t)((sub_len * 1000u) / ROSIE_MEETING_SR);
                     float dur_s = (float)dur_ms / 1000.0f;
+                    /* Query Auto-Hush OUTSIDE `eng->lock` so compositor IPC never stalls the HUD! */
+                    bool chunk_hushed = (job->track == ROSIE_TRACK_YOU && has_emb && !overlap &&
+                                         quality >= 0.60f && sub_len >= 32000u)
+                                      ? meeting_active_window_is_hushed()
+                                      : false;
 
                     g_mutex_lock(&eng->lock);
                     if (eng->record.id && job->session_gen == eng->session_gen) {
@@ -781,13 +998,15 @@ static void *meeting_worker_main(void *arg) {
                                                       dur_s, has_emb ? quality : 1.0f,
                                                       true, overlap, &eng->spk_vault,
                                                       speaker, sizeof(speaker), NULL);
-                            /* Automatic silent anchor-protected self-enrollment/adaptation of "You" from Dual-Call mic! */
-                            if (has_emb && !overlap && quality >= 0.60f && sub_len >= 32000u &&
+                            /* C-07: Passive adaptation of "You" ONLY when an explicit owner anchor ALREADY exists
+                             * AND Auto-Hush is NOT active! Never silently auto-create/lock slot 0 from passive audio. */
+                            if (has_emb && !overlap && !chunk_hushed && quality >= 0.60f && sub_len >= 32000u &&
                                 eng->you_self_enrolled < ROSIE_SPK_MAX_PROTOS) {
                                 const char *be = rosie_spk_encoder_backend_name(eng->spk_enc);
-                                bool has_you = (rosie_spk_vault_find(&eng->spk_vault, "You", be) != NULL);
-                                if (rosie_spk_vault_adapt(&eng->spk_vault, "You", be,
-                                                          emb, emb_dim, !has_you)) {
+                                const RosieSpeakerProfile *you_pr = rosie_spk_vault_find(&eng->spk_vault, "You", be);
+                                if (you_pr && you_pr->n_protos > 0u &&
+                                    rosie_spk_vault_adapt(&eng->spk_vault, "You", be,
+                                                          emb, emb_dim, false)) {
                                     eng->you_self_enrolled++;
                                     if (eng->spk_vault_path) {
                                         (void)rosie_spk_vault_save(&eng->spk_vault, eng->spk_vault_path);
@@ -940,12 +1159,20 @@ static void *meeting_worker_main(void *arg) {
             }
             g_mutex_unlock(&eng->lock);
             if (applied_ask) {
-                fprintf(stderr, "rosie-meeting: ask(\"%.60s\") -> \"%.120s\"\n", q_txt, a_txt);
+                /* H-10: Never log raw meeting questions or answers to stderr/journalctl. */
+                fprintf(stderr, "rosie-meeting: ask completed (q_len=%zu, a_len=%zu)\n",
+                        strlen(q_txt), strlen(a_txt));
                 play_sfx(&snap.cfg, ROSIE_SFX_SENT);
             }
             free(ans);
         } else if (job->kind == MJOB_LEARN_OWNER && job->pcm && job->pcm_len >= 32000u) {
-            /* Silent background owner ("You") voiceprint learning from regular dictation (0 MB VRAM, 0 ms UX latency!) */
+            /* C-07: Passive owner adaptation ONLY when an explicit owner anchor ALREADY exists
+             * AND Auto-Hush is NOT active (never auto-creates/locks OWNER from passive dictation!). */
+            if (meeting_active_window_is_hushed()) {
+                meeting_job_free(job);
+                worker_cfg_snap_clear(&snap);
+                continue;
+            }
             float emb[ROSIE_SPK_MAX_DIM];
             uint32_t emb_dim = 0u;
             float quality = 0.0f;
@@ -959,17 +1186,15 @@ static void *meeting_worker_main(void *arg) {
                     (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
                 }
                 const RosieSpeakerProfile *existing = rosie_spk_vault_find(&eng->spk_vault, "You", be);
-                bool can_init = (!existing && job->pcm_len >= 40000u && quality >= 0.65f);
-                if ((existing || can_init) &&
-                    rosie_spk_vault_adapt(&eng->spk_vault, "You", be, emb, emb_dim, !existing)) {
+                if (existing && existing->n_protos > 0u &&
+                    rosie_spk_vault_adapt(&eng->spk_vault, "You", be, emb, emb_dim, false)) {
                     if (eng->spk_vault_path) {
                         (void)rosie_spk_vault_save(&eng->spk_vault, eng->spk_vault_path);
                     }
                     const RosieSpeakerProfile *updated = rosie_spk_vault_find(&eng->spk_vault, "You", be);
                     if (updated) {
                         fprintf(stderr,
-                                "rosie-speaker: %s owner voiceprint 'You' (%u/%u prototypes, %u samples, q=%.2f)\n",
-                                existing ? "auto-adapted" : "enrolled initial",
+                                "rosie-speaker: auto-adapted owner voiceprint 'You' (%u/%u prototypes, %u samples, q=%.2f)\n",
                                 updated->n_protos, (unsigned)ROSIE_SPK_MAX_PROTOS,
                                 updated->total_samples, (double)quality);
                     }
@@ -1053,8 +1278,9 @@ static void *meeting_worker_main(void *arg) {
             g_mutex_unlock(&eng->lock);
 
             if (finished_current) {
-                fprintf(stderr, "rosie-meeting: finished %s (%zu segs, tpl=%s, title=\"%s\")\n",
-                        fin_id, seg_n, tpl, title ? title : "(untitled)");
+                /* H-10: Omit raw meeting title from default stderr/journalctl logs. */
+                fprintf(stderr, "rosie-meeting: finished %s (%zu segs, tpl=%s)\n",
+                        fin_id, seg_n, tpl);
                 play_sfx(&snap.cfg, ROSIE_SFX_SENT);
                 if (disp) g_idle_add_full(G_PRIORITY_DEFAULT, finish_dispatch_main, disp, NULL);
             }
@@ -1073,11 +1299,35 @@ static void *meeting_worker_main(void *arg) {
  * Public Engine Lifecycle & Controls
  * ========================================================================= */
 
+static void prune_aux_threads_locked(VoxMeetingEngine *eng) {
+    if (!eng || !eng->aux_threads) return;
+    for (guint i = eng->aux_threads->len; i > 0u; i--) {
+        AuxThreadEntry *e = (AuxThreadEntry *)g_ptr_array_index(eng->aux_threads, i - 1u);
+        if (e && atomic_load_explicit(&e->done, memory_order_acquire)) {
+            g_ptr_array_remove_index_fast(eng->aux_threads, i - 1u);
+            if (e->thread) g_thread_join(e->thread);
+            free(e);
+        }
+    }
+}
+
 VoxMeetingEngine *vox_meeting_engine_new(const VoxConfig *cfg, const VoxPaths *paths) {
     VoxMeetingEngine *eng = (VoxMeetingEngine *)calloc(1u, sizeof(VoxMeetingEngine));
     if (!eng) return NULL;
     g_mutex_init(&eng->lock);
     g_cond_init(&eng->job_cond);
+    g_mutex_init(&eng->ingest_mu);
+    g_cond_init(&eng->ingest_cond);
+    g_mutex_init(&eng->aux_mu);
+    eng->aux_threads = g_ptr_array_new();
+
+    atomic_init(&eng->streams_ready, false);
+    atomic_init(&eng->has_sys_stream, false);
+    atomic_init(&eng->paused_atomic, false);
+    atomic_init(&eng->chunker_fast_cc, 0);
+    eng->sys_spsc = (MeetingRtSpsc *)calloc(1u, sizeof(MeetingRtSpsc));
+    eng->mic_spsc = (MeetingRtSpsc *)calloc(1u, sizeof(MeetingRtSpsc));
+
     rosie_meeting_record_init(&eng->record);
     rosie_echo_gate_init(&eng->echo_gate);
     rosie_dual_mixer_init(&eng->mixer);
@@ -1097,22 +1347,20 @@ VoxMeetingEngine *vox_meeting_engine_new(const VoxConfig *cfg, const VoxPaths *p
     atomic_init(&eng->cancel_llm, false);
 
     if (cfg) {
+        vox_config_clone(&eng->cfg, cfg);
+        eng->subtitle_mode = cfg->meeting_subtitles;
+    } else {
         char *cpath = rosie_config_default_path();
         rosie_config_load(&eng->cfg, cpath, NULL, NULL);
         free(cpath);
-        eng->cfg.meeting_capture_mode  = cfg->meeting_capture_mode;
-        eng->cfg.meeting_archive_audio = cfg->meeting_archive_audio;
-        eng->cfg.meeting_call_nudge    = cfg->meeting_call_nudge;
-        eng->cfg.meeting_subtitles     = cfg->meeting_subtitles;
-        eng->cfg.meeting_diarize       = cfg->meeting_diarize;
-        eng->cfg.audio_sound_effects   = cfg->audio_sound_effects;
-        eng->cfg.audio_sound_volume    = cfg->audio_sound_volume;
-        eng->subtitle_mode             = cfg->meeting_subtitles;
     }
     if (paths) vox_paths_init(&eng->paths);
     eng->vault_dir = rosie_meeting_vault_dir(&eng->cfg);
     write_status_json_locked(eng);
 
+    if (pthread_create(&eng->ingest_thread, NULL, meeting_ingest_thread_main, eng) == 0) {
+        eng->ingest_running = true;
+    }
     if (pthread_create(&eng->worker, NULL, meeting_worker_main, eng) == 0) {
         eng->worker_running = true;
     }
@@ -1120,16 +1368,28 @@ VoxMeetingEngine *vox_meeting_engine_new(const VoxConfig *cfg, const VoxPaths *p
 }
 
 static void stop_streams_locked(VoxMeetingEngine *eng) {
+    /* H-12: Drop `streams_ready` BEFORE stopping PipeWire callbacks so no new RT frames push. */
+    atomic_store_explicit(&eng->streams_ready, false, memory_order_release);
+
     VoxAudioStream *ms = eng->mic_stream;
     RosieLoopbackStream *ss = eng->sys_stream;
     eng->mic_stream = NULL;
     eng->sys_stream = NULL;
-    RosieOpusArchive *ar = eng->archive;
-    eng->archive = NULL;
     g_mutex_unlock(&eng->lock);
 
     if (ms && vox_audio_backend()->stop) vox_audio_backend()->stop(ms);
     if (ss && rosie_loopback_backend()->stop) rosie_loopback_backend()->stop(ss);
+
+    /* Drain any buffered SPSC samples into chunkers & Opus archive before closing archive! */
+    while (rt_spsc_avail(eng->sys_spsc) > 0u || rt_spsc_avail(eng->mic_spsc) > 0u) {
+        ingest_drain_step(eng, true);
+    }
+    atomic_store_explicit(&eng->has_sys_stream, false, memory_order_release);
+    g_mutex_lock(&eng->ingest_mu);
+    RosieOpusArchive *ar = eng->archive;
+    eng->archive = NULL;
+    g_cond_broadcast(&eng->ingest_cond);
+    g_mutex_unlock(&eng->ingest_mu);
     if (ar) rosie_opus_archive_close(ar);
 
     g_mutex_lock(&eng->lock);
@@ -1145,9 +1405,33 @@ void vox_meeting_engine_free(VoxMeetingEngine *eng) {
     g_cond_broadcast(&eng->job_cond);
     g_mutex_unlock(&eng->lock);
 
+    g_mutex_lock(&eng->ingest_mu);
+    g_cond_broadcast(&eng->ingest_cond);
+    g_mutex_unlock(&eng->ingest_mu);
+
+    if (eng->ingest_running) {
+        pthread_join(eng->ingest_thread, NULL);
+        eng->ingest_running = false;
+    }
     if (eng->worker_running) {
         pthread_join(eng->worker, NULL);
         eng->worker_running = false;
+    }
+
+    /* C-12: Join ALL tracked RPC & file-transcribe threads BEFORE destroying mutexes or freeing eng! */
+    g_mutex_lock(&eng->aux_mu);
+    GPtrArray *to_join = eng->aux_threads;
+    eng->aux_threads = NULL;
+    g_mutex_unlock(&eng->aux_mu);
+    if (to_join) {
+        for (guint i = 0u; i < to_join->len; i++) {
+            AuxThreadEntry *e = (AuxThreadEntry *)g_ptr_array_index(to_join, i);
+            if (e) {
+                if (e->thread) g_thread_join(e->thread);
+                free(e);
+            }
+        }
+        g_ptr_array_free(to_join, TRUE);
     }
 
     if (eng->hi_jobs) {
@@ -1170,6 +1454,11 @@ void vox_meeting_engine_free(VoxMeetingEngine *eng) {
     free(eng->vault_dir);
     free(eng->bm_ring);
     free(eng->sub_ring);
+    free(eng->sys_spsc);
+    free(eng->mic_spsc);
+    g_mutex_clear(&eng->aux_mu);
+    g_cond_clear(&eng->ingest_cond);
+    g_mutex_clear(&eng->ingest_mu);
     g_cond_clear(&eng->job_cond);
     g_mutex_clear(&eng->lock);
     free(eng);
@@ -1194,16 +1483,8 @@ void vox_meeting_engine_set_veil(VoxMeetingEngine *eng, VoxMeetingVeilFn fn, voi
 void vox_meeting_engine_reload_config(VoxMeetingEngine *eng, const VoxConfig *cfg) {
     if (!eng || !cfg) return;
     g_mutex_lock(&eng->lock);
-    eng->cfg.meeting_capture_mode  = cfg->meeting_capture_mode;
-    eng->cfg.meeting_archive_audio = cfg->meeting_archive_audio;
-    eng->cfg.meeting_call_nudge    = cfg->meeting_call_nudge;
-    eng->cfg.meeting_diarize       = cfg->meeting_diarize;
-    eng->cfg.audio_sound_effects   = cfg->audio_sound_effects;
-    eng->cfg.audio_sound_volume    = cfg->audio_sound_volume;
-    free(eng->cfg.meeting_template);
-    eng->cfg.meeting_template = rosie_strdup(cfg->meeting_template ? cfg->meeting_template : "general");
-    free(eng->cfg.meeting_export_dir);
-    eng->cfg.meeting_export_dir = cfg->meeting_export_dir ? rosie_strdup(cfg->meeting_export_dir) : NULL;
+    rosie_config_clear(&eng->cfg);
+    vox_config_clone(&eng->cfg, cfg);
     free(eng->vault_dir);
     eng->vault_dir = rosie_meeting_vault_dir(&eng->cfg);
     if (!eng->active) eng->subtitle_mode = cfg->meeting_subtitles;
@@ -1228,12 +1509,10 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
         return false;
     }
 
-    rosie_echo_gate_init(&eng->echo_gate);
-    rosie_dual_mixer_init(&eng->mixer);
-    rosie_track_chunker_clear(&eng->mic_chunker);
-    rosie_track_chunker_init(&eng->mic_chunker);
-    rosie_track_chunker_clear(&eng->sys_chunker);
-    rosie_track_chunker_init(&eng->sys_chunker);
+    /* H-12: Keep `streams_ready = false` until BOTH streams are assigned below! */
+    atomic_store_explicit(&eng->streams_ready, false, memory_order_release);
+    atomic_store_explicit(&eng->has_sys_stream, false, memory_order_release);
+    atomic_store_explicit(&eng->paused_atomic, false, memory_order_release);
 
     /* Reload latest voiceprint vault & init fresh two-phase AHC session */
     if (eng->spk_vault_path) (void)rosie_spk_vault_load(&eng->spk_vault, eng->spk_vault_path);
@@ -1244,6 +1523,9 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
                            "You");
     eng->segs_since_recluster = 0u;
     eng->you_self_enrolled = 0;
+    eng->dropped_chunks = 0u;
+    eng->dropped_ms_accum = 0;
+    eng->last_drop_warn_us = 0;
     rosie_slide_watcher_init(&eng->slide_watcher);
     rosie_moment_watcher_init(&eng->moment_watcher);
     eng->next_slide_probe_us = g_get_monotonic_time() + 5000000LL;
@@ -1271,20 +1553,39 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
     eng->active = true;
     atomic_store(&eng->cancel_llm, false);
 
-    if (archive && eng->record.audio_rel) {
-        char *apath = rosie_meeting_audio_path(eng->vault_dir, &eng->record);
-        eng->archive = apath ? rosie_opus_archive_create(apath) : NULL;
-        free(apath);
-    }
+    char *apath = (archive && eng->record.audio_rel)
+                ? rosie_meeting_audio_path(eng->vault_dir, &eng->record) : NULL;
 
     set_flash_locked(eng, mode == ROSIE_MEETING_DUAL ? "Meeting live · Dual" : "System capture live", 2200);
     bool sfx_on = eng->cfg.audio_sound_effects;
     float sfx_vol = eng->cfg.audio_sound_volume;
     char rec_id[64] = "";
     rosie_strlcpy(rec_id, eng->record.id ? eng->record.id : "", sizeof(rec_id));
+    size_t n_profiles = eng->spk_vault.count;
     g_mutex_unlock(&eng->lock);
 
-    /* Start PipeWire streams outside the mutex so RT callbacks never deadlock */
+    /* Reset audio DSP, SPSC rings, and open .vma archive under `ingest_mu` (outside `eng->lock`!). */
+    g_mutex_lock(&eng->ingest_mu);
+    rt_spsc_reset(eng->sys_spsc);
+    rt_spsc_reset(eng->mic_spsc);
+    rosie_echo_gate_init(&eng->echo_gate);
+    rosie_dual_mixer_init(&eng->mixer);
+    rosie_track_chunker_clear(&eng->mic_chunker);
+    rosie_track_chunker_init(&eng->mic_chunker);
+    rosie_track_chunker_clear(&eng->sys_chunker);
+    rosie_track_chunker_init(&eng->sys_chunker);
+    apply_chunker_tuning_ingest_locked(eng);
+    if (eng->archive) {
+        rosie_opus_archive_close(eng->archive);
+        eng->archive = NULL;
+    }
+    if (apath) {
+        eng->archive = rosie_opus_archive_create(apath);
+        free(apath);
+    }
+    g_mutex_unlock(&eng->ingest_mu);
+
+    /* Start PipeWire streams outside BOTH locks so RT callbacks never deadlock */
     RosieLoopbackStream *ss = rosie_loopback_backend()->start
         ? rosie_loopback_backend()->start(on_sys_samples, eng) : NULL;
     VoxAudioStream *ms = (mode == ROSIE_MEETING_DUAL && vox_audio_backend()->start)
@@ -1294,9 +1595,12 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
     if (!ss && !ms) {
         fprintf(stderr, "rosie-meeting: failed to open PipeWire audio streams (mode=%s)\n",
                 rosie_meeting_capture_name(mode));
+        g_mutex_lock(&eng->ingest_mu);
+        if (eng->archive) { rosie_opus_archive_close(eng->archive); eng->archive = NULL; }
+        g_mutex_unlock(&eng->ingest_mu);
+
         g_mutex_lock(&eng->lock);
         if (eng->active && eng->session_gen == my_gen) {
-            if (eng->archive) { rosie_opus_archive_close(eng->archive); eng->archive = NULL; }
             if (eng->record.id) rosie_meeting_delete(eng->vault_dir, eng->record.id);
             rosie_meeting_record_clear(&eng->record);
             rosie_meeting_record_init(&eng->record);
@@ -1318,13 +1622,20 @@ bool vox_meeting_start(VoxMeetingEngine *eng, RosieMeetingCaptureMode mode_overr
     }
     eng->sys_stream = ss;
     eng->mic_stream = ms;
+    /* H-12: Release barrier ONLY after BOTH `sys_stream` and `mic_stream` are assigned! */
+    atomic_store_explicit(&eng->has_sys_stream, ss != NULL, memory_order_release);
+    atomic_store_explicit(&eng->streams_ready, true, memory_order_release);
     write_status_json_locked(eng);
     g_cond_signal(&eng->job_cond); /* wake worker so autonomous slide watcher begins its 4s cycle */
     g_mutex_unlock(&eng->lock);
 
+    g_mutex_lock(&eng->ingest_mu);
+    g_cond_signal(&eng->ingest_cond); /* wake audio ingest thread from idle */
+    g_mutex_unlock(&eng->ingest_mu);
+
     fprintf(stderr, "rosie-meeting: started %s (mode=%s, sys=%d, mic=%d, speaker=%s, profiles=%zu)\n",
             rec_id, rosie_meeting_capture_name(mode), ss != NULL, ms != NULL,
-            rosie_spk_encoder_backend_name(eng->spk_enc), eng->spk_vault.count);
+            rosie_spk_encoder_backend_name(eng->spk_enc), n_profiles);
     if (sfx_on) rosie_synth_play(ROSIE_SFX_START, sfx_vol);
     return true;
 }
@@ -1348,27 +1659,34 @@ bool vox_meeting_start_subtitles(VoxMeetingEngine *eng) {
 
 void vox_meeting_toggle_pause(VoxMeetingEngine *eng) {
     if (!eng) return;
+    bool flush_now = false;
     g_mutex_lock(&eng->lock);
     if (!eng->active || eng->summarizing) { g_mutex_unlock(&eng->lock); return; }
     if (!eng->paused) {
-        /* Flush any buffered in-flight speech cleanly BEFORE pausing so resuming never stitches
-         * pre-pause + post-pause audio into a corrupted/hallucinated segment! */
-        flush_chunkers_to_queue_locked(eng);
         eng->paused = true;
+        atomic_store_explicit(&eng->paused_atomic, true, memory_order_release);
         eng->pause_started_us = g_get_monotonic_time();
         set_flash_locked(eng, "Meeting paused", 1800);
+        flush_now = true;
     } else {
         if (eng->pause_started_us > 0) {
             eng->paused_accum_ms += (g_get_monotonic_time() - eng->pause_started_us) / 1000;
             eng->pause_started_us = 0;
         }
         eng->paused = false;
+        atomic_store_explicit(&eng->paused_atomic, false, memory_order_release);
         set_flash_locked(eng, "Meeting resumed", 1800);
     }
     write_status_json_locked(eng);
     bool sfx_on = eng->cfg.audio_sound_effects;
     float sfx_vol = eng->cfg.audio_sound_volume;
     g_mutex_unlock(&eng->lock);
+
+    if (flush_now) {
+        /* Flush any buffered in-flight speech cleanly BEFORE pausing so resuming never stitches
+         * pre-pause + post-pause audio into a corrupted/hallucinated segment! */
+        flush_chunkers_to_queue_unlocked(eng);
+    }
     if (sfx_on) rosie_synth_play(ROSIE_SFX_PAUSE, sfx_vol);
 }
 
@@ -1412,7 +1730,8 @@ void vox_meeting_add_note(VoxMeetingEngine *eng, const char *note_text) {
     bool sfx_on = eng->cfg.audio_sound_effects;
     float sfx_vol = eng->cfg.audio_sound_volume;
     g_mutex_unlock(&eng->lock);
-    fprintf(stderr, "rosie-meeting: note at %lldms: \"%.80s\"\n", (long long)ms, note_text);
+    /* H-10: Never log raw Quick Note text to stderr/journalctl. */
+    fprintf(stderr, "rosie-meeting: note saved at %lldms (len=%zu)\n", (long long)ms, strlen(note_text));
     if (sfx_on) rosie_synth_play(ROSIE_SFX_SENT, sfx_vol);
 }
 
@@ -1437,6 +1756,8 @@ size_t vox_meeting_rename_speaker(VoxMeetingEngine *eng, const char *old_name, c
 
 void vox_meeting_learn_owner_voice_async(VoxMeetingEngine *eng, const float *pcm, size_t n_samples) {
     if (!eng || !pcm || n_samples < 32000u) return;
+    /* C-07: Never learn owner voiceprint while Auto-Hush is active! */
+    if (meeting_active_window_is_hushed()) return;
     g_mutex_lock(&eng->lock);
     bool skip = (eng->active || !eng->cfg.meeting_diarize || g_queue_get_length(eng->jobs) > 4u);
     g_mutex_unlock(&eng->lock);
@@ -1624,8 +1945,11 @@ void vox_meeting_finish(VoxMeetingEngine *eng, const char *template_name, VoxMee
     write_status_json_locked(eng);
 
     stop_streams_locked(eng);
-    flush_chunkers_to_queue_locked(eng);
+    g_mutex_unlock(&eng->lock);
 
+    flush_chunkers_to_queue_unlocked(eng);
+
+    g_mutex_lock(&eng->lock);
     /* Finish runs AFTER all pending chunks drain (enqueue on normal queue tail!) */
     MeetingJob *fj = (MeetingJob *)calloc(1u, sizeof(MeetingJob));
     if (fj) {
@@ -1654,6 +1978,10 @@ void vox_meeting_cancel(VoxMeetingEngine *eng) {
     eng->session_gen++;
     eng->active = false;
     eng->paused = false;
+    atomic_store_explicit(&eng->paused_atomic, false, memory_order_release);
+    eng->dropped_chunks = 0u;
+    eng->dropped_ms_accum = 0;
+    eng->last_drop_warn_us = 0;
     eng->summarizing = false;
     eng->asking = false;
     eng->bookmarking = false;
@@ -1911,7 +2239,8 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
     rosie_spk_session_init(&spk_sess, rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc), "You");
 
     char *sys_p = rosie_llm_build_audio_dictation_prompt(cfg, "auto", "prose");
-    atomic_bool never_cancel = ATOMIC_VAR_INIT(false);
+    atomic_bool local_cancel = ATOMIC_VAR_INIT(false);
+    atomic_bool *cancel_ptr = eng_opt ? &eng_opt->cancel_llm : &local_cancel;
     char prev_tail[160] = "";
 
     const size_t step = 1600u; /* 100 ms blocks */
@@ -1923,7 +2252,7 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
 
     RosieMomentWatcher file_mw;
     rosie_moment_watcher_init(&file_mw);
-    for (size_t off = 0u; off < total; off += step) {
+    for (size_t off = 0u; off < total && !atomic_load(cancel_ptr); off += step) {
         size_t take = (total - off < step) ? (total - off) : step;
         int64_t cur_ms = (int64_t)((off * 1000u) / ROSIE_MEETING_SR);
         float *cpcm = NULL;
@@ -1932,7 +2261,7 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
         if (rosie_track_chunker_feed(&chunker, pcm + off, take, cur_ms, false, &cpcm, &clen, &cms)) {
             process_file_chunk_subturns(cfg, vault_dir, &rec, enc, &spk_sess, &vault, &file_mw,
                                         sys_p, prev_tail, sizeof(prev_tail), cpcm, clen, cms,
-                                        eng_opt != NULL, &never_cancel);
+                                        eng_opt != NULL, cancel_ptr);
             free(cpcm);
         }
     }
@@ -1940,10 +2269,10 @@ static int transcribe_file_internal(VoxMeetingEngine *eng_opt,
     float *tail = NULL;
     size_t tlen = 0u;
     int64_t tms = 0;
-    if (rosie_track_chunker_flush(&chunker, &tail, &tlen, &tms)) {
+    if (!atomic_load(cancel_ptr) && rosie_track_chunker_flush(&chunker, &tail, &tlen, &tms)) {
         process_file_chunk_subturns(cfg, vault_dir, &rec, enc, &spk_sess, &vault, &file_mw,
                                     sys_p, prev_tail, sizeof(prev_tail), tail, tlen, tms,
-                                    eng_opt != NULL, &never_cancel);
+                                    eng_opt != NULL, cancel_ptr);
         free(tail);
     }
 
@@ -2167,6 +2496,7 @@ bool vox_meeting_rpc_vault_resummarize_via_daemon(const char *meeting_id, const 
 
 typedef struct {
     VoxMeetingEngine *eng;
+    AuxThreadEntry   *slot;
     char             *cmd;
     char             *arg;
 } RpcJob;
@@ -2174,6 +2504,7 @@ typedef struct {
 static gpointer rpc_worker_thread(gpointer data) {
     RpcJob *rj = (RpcJob *)data;
     VoxMeetingEngine *eng = rj->eng;
+    AuxThreadEntry *slot = rj->slot;
     WorkerCfgSnap snap;
     g_mutex_lock(&eng->lock);
     worker_cfg_snap_init(&snap, eng);
@@ -2182,7 +2513,9 @@ static gpointer rpc_worker_thread(gpointer data) {
     char *outp = meeting_rpc_out_path();
     char *reply = NULL;
 
-    if (rosie_str_ieq(rj->cmd, "rpc-transcribe") && rj->arg) {
+    if (atomic_load(&eng->stop_worker)) {
+        reply = rosie_strdup("ERR shutting down");
+    } else if (rosie_str_ieq(rj->cmd, "rpc-transcribe") && rj->arg) {
         const char *bar = strchr(rj->arg, '|');
         char tpl[64] = "";
         const char *fpath = rj->arg;
@@ -2260,7 +2593,7 @@ static gpointer rpc_worker_thread(gpointer data) {
 
     if (outp) {
         const char *out_txt = reply ? reply : "ERR invalid rpc";
-        (void)rosie_fs_write_atomic(outp, out_txt, strlen(out_txt));
+        (void)rosie_fs_write_atomic_mode(outp, out_txt, strlen(out_txt), 0600u);
         free(outp);
     }
     free(reply);
@@ -2268,21 +2601,41 @@ static gpointer rpc_worker_thread(gpointer data) {
     free(rj->cmd);
     free(rj->arg);
     free(rj);
+    if (slot) atomic_store_explicit(&slot->done, true, memory_order_release);
     return NULL;
 }
 
 void vox_meeting_handle_rpc(VoxMeetingEngine *eng, const char *rpc_cmd, const char *arg) {
-    if (!eng || !rpc_cmd || !*rpc_cmd) return;
+    if (!eng || !rpc_cmd || !*rpc_cmd || atomic_load(&eng->stop_worker)) return;
     RpcJob *rj = (RpcJob *)calloc(1u, sizeof(RpcJob));
-    if (!rj) return;
-    rj->eng = eng;
-    rj->cmd = rosie_strdup(rpc_cmd);
-    rj->arg = arg ? rosie_strdup(arg) : NULL;
-    g_thread_unref(g_thread_new("rosie-mtg-rpc", rpc_worker_thread, rj));
+    AuxThreadEntry *slot = (AuxThreadEntry *)calloc(1u, sizeof(AuxThreadEntry));
+    if (!rj || !slot) { free(rj); free(slot); return; }
+    atomic_init(&slot->done, false);
+    rj->eng  = eng;
+    rj->slot = slot;
+    rj->cmd  = rosie_strdup(rpc_cmd);
+    rj->arg  = arg ? rosie_strdup(arg) : NULL;
+
+    /* C-12: Track joinable thread in `eng->aux_threads` (zero detached UAF threads!). */
+    g_mutex_lock(&eng->aux_mu);
+    prune_aux_threads_locked(eng);
+    if (!eng->aux_threads || atomic_load(&eng->stop_worker)) {
+        g_mutex_unlock(&eng->aux_mu);
+        free(rj->cmd); free(rj->arg); free(rj); free(slot);
+        return;
+    }
+    slot->thread = g_thread_new("rosie-mtg-rpc", rpc_worker_thread, rj);
+    if (slot->thread) {
+        g_ptr_array_add(eng->aux_threads, slot);
+    } else {
+        free(rj->cmd); free(rj->arg); free(rj); free(slot);
+    }
+    g_mutex_unlock(&eng->aux_mu);
 }
 
 typedef struct {
     VoxMeetingEngine *eng;
+    AuxThreadEntry   *slot;
     char             *file_path;
     char             *template_name;
     VoxMeetingDoneCb  done_cb;
@@ -2292,6 +2645,7 @@ typedef struct {
 static gpointer async_file_transcribe_thread(gpointer data) {
     AsyncFileJob *fj = (AsyncFileJob *)data;
     VoxMeetingEngine *eng = fj->eng;
+    AuxThreadEntry *slot = fj->slot;
 
     WorkerCfgSnap snap;
     g_mutex_lock(&eng->lock);
@@ -2303,10 +2657,12 @@ static gpointer async_file_transcribe_thread(gpointer data) {
     const char *tpl = (fj->template_name && *fj->template_name) ? fj->template_name
                       : (snap.cfg.meeting_template ? snap.cfg.meeting_template : "lecture");
     char new_id[64] = "";
-    int rc = transcribe_file_internal(eng, &snap.cfg, fj->file_path, tpl, new_id, sizeof(new_id));
+    int rc = atomic_load(&eng->stop_worker)
+           ? 1
+           : transcribe_file_internal(eng, &snap.cfg, fj->file_path, tpl, new_id, sizeof(new_id));
 
     FinishDispatch *disp = NULL;
-    if (rc == 0 && fj->done_cb && new_id[0]) {
+    if (rc == 0 && !atomic_load(&eng->stop_worker) && fj->done_cb && new_id[0]) {
         RosieMeetingRecord rec;
         rosie_meeting_record_init(&rec);
         (void)rosie_meeting_load(snap.vault_dir, new_id, &rec);
@@ -2327,13 +2683,18 @@ static gpointer async_file_transcribe_thread(gpointer data) {
     write_status_json_locked(eng);
     g_mutex_unlock(&eng->lock);
 
-    play_sfx(&snap.cfg, rc == 0 ? ROSIE_SFX_SENT : ROSIE_SFX_CANCEL);
-    if (disp) g_idle_add_full(G_PRIORITY_DEFAULT, finish_dispatch_main, disp, NULL);
+    if (!atomic_load(&eng->stop_worker)) {
+        play_sfx(&snap.cfg, rc == 0 ? ROSIE_SFX_SENT : ROSIE_SFX_CANCEL);
+        if (disp) g_idle_add_full(G_PRIORITY_DEFAULT, finish_dispatch_main, disp, NULL);
+    } else if (disp) {
+        free(disp->id); free(disp->title); free(disp->md_path); free(disp);
+    }
 
     worker_cfg_snap_clear(&snap);
     free(fj->file_path);
     free(fj->template_name);
     free(fj);
+    if (slot) atomic_store_explicit(&slot->done, true, memory_order_release);
     return NULL;
 }
 
@@ -2344,13 +2705,31 @@ void vox_meeting_transcribe_file_async(
     VoxMeetingDoneCb  on_done,
     void             *userdata
 ) {
-    if (!eng || !file_path || !*file_path) return;
+    if (!eng || !file_path || !*file_path || atomic_load(&eng->stop_worker)) return;
     AsyncFileJob *fj = (AsyncFileJob *)calloc(1u, sizeof(AsyncFileJob));
-    if (!fj) return;
+    AuxThreadEntry *slot = (AuxThreadEntry *)calloc(1u, sizeof(AuxThreadEntry));
+    if (!fj || !slot) { free(fj); free(slot); return; }
+    atomic_init(&slot->done, false);
     fj->eng           = eng;
+    fj->slot          = slot;
     fj->file_path     = rosie_strdup(file_path);
     fj->template_name = template_name ? rosie_strdup(template_name) : NULL;
     fj->done_cb       = on_done;
     fj->done_userdata = userdata;
-    g_thread_unref(g_thread_new("rosie-file-asr", async_file_transcribe_thread, fj));
+
+    /* C-12: Track joinable thread in `eng->aux_threads` (zero detached UAF threads!). */
+    g_mutex_lock(&eng->aux_mu);
+    prune_aux_threads_locked(eng);
+    if (!eng->aux_threads || atomic_load(&eng->stop_worker)) {
+        g_mutex_unlock(&eng->aux_mu);
+        free(fj->file_path); free(fj->template_name); free(fj); free(slot);
+        return;
+    }
+    slot->thread = g_thread_new("rosie-file-asr", async_file_transcribe_thread, fj);
+    if (slot->thread) {
+        g_ptr_array_add(eng->aux_threads, slot);
+    } else {
+        free(fj->file_path); free(fj->template_name); free(fj); free(slot);
+    }
+    g_mutex_unlock(&eng->aux_mu);
 }

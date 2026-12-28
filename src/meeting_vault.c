@@ -72,12 +72,16 @@ typedef struct VaultState {
 
     atomic_bool      audio_cancel;
     atomic_bool      audio_playing;
+    atomic_bool      shutting_down;
 
     GMutex           mu;
     bool             busy;
     char            *pending_answer;
     char            *pending_status;
     bool             need_reload;
+    GThread         *busy_thread;   /* joined on teardown (never detached) */
+    GThread         *audio_thread;  /* joined on teardown (never detached) */
+    GCancellable    *dialog_cancel; /* cancelled on teardown so portal cb never UAFs */
 
     GtkApplication  *app;
     GtkWidget       *win;
@@ -305,6 +309,8 @@ typedef struct {
     int         kind; /* 0 = Ask, 1 = Re-summarize, 2 = Import file, 3 = Play audio */
     char       *arg;
     char       *rec_id;
+    char       *vault_dir;
+    VoxConfig   cfg_snap;
     int64_t     start_ms;
 } VaultJob;
 
@@ -312,14 +318,25 @@ static gpointer vault_worker_fn(gpointer data) {
     VaultJob *j = (VaultJob *)data;
     VaultState *v = j->v;
 
+    if (atomic_load(&v->shutting_down)) {
+        if (j->kind == 3) {
+            atomic_store(&v->audio_playing, false);
+        } else {
+            g_mutex_lock(&v->mu);
+            v->busy = false;
+            g_mutex_unlock(&v->mu);
+        }
+        goto done;
+    }
+
     if (j->kind == 0) {
         /* Prefer warm Daemon RPC (0 duplicate VRAM, ~1 s!); fall back to standalone if daemon offline */
         char *ans = j->rec_id ? vox_meeting_rpc_vault_ask_via_daemon(j->rec_id, j->arg) : NULL;
-        if (!ans && j->rec_id) {
+        if (!ans && j->rec_id && !atomic_load(&v->shutting_down)) {
             RosieMeetingRecord rec;
             rosie_meeting_record_init(&rec);
-            if (rosie_meeting_load(v->vault_dir, j->rec_id, &rec)) {
-                ans = vox_meeting_vault_ask(v->cfg, &rec, j->arg);
+            if (rosie_meeting_load(j->vault_dir, j->rec_id, &rec)) {
+                ans = vox_meeting_vault_ask(&j->cfg_snap, &rec, j->arg);
             }
             rosie_meeting_record_clear(&rec);
         }
@@ -331,11 +348,11 @@ static gpointer vault_worker_fn(gpointer data) {
         free(ans);
     } else if (j->kind == 1) {
         bool ok = j->rec_id ? vox_meeting_rpc_vault_resummarize_via_daemon(j->rec_id, j->arg) : false;
-        if (!ok && j->rec_id) {
+        if (!ok && j->rec_id && !atomic_load(&v->shutting_down)) {
             RosieMeetingRecord rec;
             rosie_meeting_record_init(&rec);
-            if (rosie_meeting_load(v->vault_dir, j->rec_id, &rec)) {
-                ok = vox_meeting_vault_resummarize(v->cfg, v->vault_dir, &rec, j->arg);
+            if (rosie_meeting_load(j->vault_dir, j->rec_id, &rec)) {
+                ok = vox_meeting_vault_resummarize(&j->cfg_snap, j->vault_dir, &rec, j->arg);
             }
             rosie_meeting_record_clear(&rec);
         }
@@ -348,7 +365,8 @@ static gpointer vault_worker_fn(gpointer data) {
     } else if (j->kind == 2) {
         char rpc_out[256] = "";
         int rrc = vox_meeting_rpc_transcribe_via_daemon(j->arg, NULL, rpc_out, sizeof(rpc_out));
-        int rc = (rrc > 0) ? 0 : ((rrc < 0) ? 1 : vox_meeting_transcribe_file(v->cfg, j->arg, NULL));
+        int rc = (rrc > 0) ? 0
+               : ((rrc < 0 || atomic_load(&v->shutting_down)) ? 1 : vox_meeting_transcribe_file(&j->cfg_snap, j->arg, NULL));
         g_mutex_lock(&v->mu);
         g_free(v->pending_status);
         v->pending_status = g_strdup(rc == 0 ? "File imported to Vault" : "Import failed");
@@ -359,12 +377,12 @@ static gpointer vault_worker_fn(gpointer data) {
         RosieMeetingRecord rec;
         rosie_meeting_record_init(&rec);
         bool ok = false;
-        if (j->rec_id && rosie_meeting_load(v->vault_dir, j->rec_id, &rec)) {
-            ok = vox_meeting_vault_play_slice_cancellable(v->vault_dir, &rec, j->start_ms, 0, &v->audio_cancel);
+        if (j->rec_id && rosie_meeting_load(j->vault_dir, j->rec_id, &rec)) {
+            ok = vox_meeting_vault_play_slice_cancellable(j->vault_dir, &rec, j->start_ms, 0, &v->audio_cancel);
         }
         rosie_meeting_record_clear(&rec);
         atomic_store(&v->audio_playing, false);
-        if (!ok && !atomic_load(&v->audio_cancel)) {
+        if (!ok && !atomic_load(&v->audio_cancel) && !atomic_load(&v->shutting_down)) {
             g_mutex_lock(&v->mu);
             g_free(v->pending_status);
             v->pending_status = g_strdup("Text-only meeting (no audio file)");
@@ -372,17 +390,45 @@ static gpointer vault_worker_fn(gpointer data) {
         }
     }
 
+done:
+    vox_config_clear(&j->cfg_snap);
+    g_free(j->vault_dir);
     g_free(j->arg);
     g_free(j->rec_id);
     g_free(j);
     return NULL;
 }
 
+static bool vault_spawn_worker(VaultState *v, const char *tname, VaultJob *j, bool is_audio) {
+    if (!v || !j || atomic_load(&v->shutting_down)) {
+        if (j) {
+            vox_config_clear(&j->cfg_snap);
+            g_free(j->vault_dir);
+            g_free(j->arg);
+            g_free(j->rec_id);
+            g_free(j);
+        }
+        return false;
+    }
+    j->vault_dir = g_strdup(v->vault_dir);
+    if (v->cfg) vox_config_clone(&j->cfg_snap, v->cfg);
+
+    GThread **slot = is_audio ? &v->audio_thread : &v->busy_thread;
+    if (*slot) {
+        GThread *old = *slot;
+        *slot = NULL;
+        g_thread_join(old);
+    }
+    *slot = g_thread_new(tname, vault_worker_fn, j);
+    return (*slot != NULL);
+}
+
 static void on_import_picked(GObject *src, GAsyncResult *res, gpointer ud) {
     VaultState *v = (VaultState *)ud;
     g_autoptr(GError) err = NULL;
     g_autoptr(GFile) file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, &err);
-    if (!file) return;
+    if (g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) return;
+    if (!file || !v || atomic_load(&v->shutting_down)) return;
     g_autofree char *path = g_file_get_path(file);
     if (!path || !*path) return;
 
@@ -397,7 +443,11 @@ static void on_import_picked(GObject *src, GAsyncResult *res, gpointer ud) {
     j->v = v;
     j->kind = 2;
     j->arg = g_strdup(path);
-    g_thread_unref(g_thread_new("rosie-vault-import", vault_worker_fn, j));
+    if (!vault_spawn_worker(v, "rosie-vault-import", j, false)) {
+        g_mutex_lock(&v->mu);
+        v->busy = false;
+        g_mutex_unlock(&v->mu);
+    }
 }
 
 static void vault_execute_dock_action(VaultState *v, int idx) {
@@ -483,8 +533,12 @@ static void vault_execute_dock_action(VaultState *v, int idx) {
                     g_free(v->status_msg);
                     v->status_msg = g_strdup_printf("Playing from %s", tb);
                 }
-                g_thread_unref(g_thread_new("rosie-vault-play", vault_worker_fn, j));
-                vault_play_sfx(v, ROSIE_SFX_START);
+                if (!vault_spawn_worker(v, "rosie-vault-play", j, true)) {
+                    atomic_store(&v->audio_playing, false);
+                    v->ui.playing_audio = false;
+                } else {
+                    vault_play_sfx(v, ROSIE_SFX_START);
+                }
             }
             break;
         case ROSIE_VACT_OPEN_MD: {
@@ -500,7 +554,7 @@ static void vault_execute_dock_action(VaultState *v, int idx) {
         case ROSIE_VACT_IMPORT_FILE: {
             GtkFileDialog *dlg = gtk_file_dialog_new();
             gtk_file_dialog_set_title(dlg, "Rosie — Import Audio or Video to Vault");
-            gtk_file_dialog_open(dlg, GTK_WINDOW(v->win), NULL, on_import_picked, v);
+            gtk_file_dialog_open(dlg, GTK_WINDOW(v->win), v->dialog_cancel, on_import_picked, v);
             g_object_unref(dlg);
             break;
         }
@@ -766,19 +820,24 @@ static void on_entry_activate(GtkEntry *entry, gpointer ud) {
         const char *q = gtk_editable_get_text(GTK_EDITABLE(entry));
         const RosieMeetingRecord *r = vault_selected_rec(v);
         if (q && *q && r && r->id) {
+            VaultJob *j = NULL;
             g_mutex_lock(&v->mu);
             if (!v->busy) {
                 v->busy = true;
                 g_free(v->status_msg);
                 v->status_msg = g_strdup("Thinking...");
-                VaultJob *j = g_new0(VaultJob, 1);
+                j = g_new0(VaultJob, 1);
                 j->v = v;
                 j->kind = 0;
                 j->arg = g_strdup(q);
                 j->rec_id = g_strdup(r->id);
-                g_thread_unref(g_thread_new("rosie-vault-ask", vault_worker_fn, j));
             }
             g_mutex_unlock(&v->mu);
+            if (j && !vault_spawn_worker(v, "rosie-vault-ask", j, false)) {
+                g_mutex_lock(&v->mu);
+                v->busy = false;
+                g_mutex_unlock(&v->mu);
+            }
         }
         v->ui.mode = ROSIE_VUI_INSPECT;
         vault_sync_pill_widgets(v);
@@ -972,19 +1031,24 @@ static gboolean on_key_pressed(
         if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
             const RosieMeetingRecord *r = vault_selected_rec(v);
             if (r && r->id) {
+                VaultJob *j = NULL;
                 g_mutex_lock(&v->mu);
                 if (!v->busy) {
                     v->busy = true;
                     g_free(v->status_msg);
                     v->status_msg = g_strdup("Re-summarizing...");
-                    VaultJob *j = g_new0(VaultJob, 1);
+                    j = g_new0(VaultJob, 1);
                     j->v = v;
                     j->kind = 1;
                     j->arg = g_strdup(rosie_meeting_builtin_template_name((size_t)v->ui.template_idx));
                     j->rec_id = g_strdup(r->id);
-                    g_thread_unref(g_thread_new("rosie-vault-tpl", vault_worker_fn, j));
                 }
                 g_mutex_unlock(&v->mu);
+                if (j && !vault_spawn_worker(v, "rosie-vault-tpl", j, false)) {
+                    g_mutex_lock(&v->mu);
+                    v->busy = false;
+                    g_mutex_unlock(&v->mu);
+                }
             }
             v->ui.mode = ROSIE_VUI_INSPECT;
             vault_sync_pill_widgets(v);
@@ -1167,6 +1231,7 @@ VoxVaultResult vox_meeting_vault_open(const VoxConfig *cfg, char **copied_text_o
     VaultState v;
     memset(&v, 0, sizeof(v));
     g_mutex_init(&v.mu);
+    v.dialog_cancel = g_cancellable_new();
     v.cfg = cfg;
 
     g_autofree char *colors = vox_theme_colors_path();
@@ -1187,9 +1252,33 @@ VoxVaultResult vox_meeting_vault_open(const VoxConfig *cfg, char **copied_text_o
     g_application_run(G_APPLICATION(app), 0, NULL);
     g_object_unref(app);
 
+    /* Cancel portal dialogs and join ALL worker threads before freeing VaultState or unwinding stack! */
+    atomic_store(&v.shutting_down, true);
+    atomic_store(&v.audio_cancel, true);
+    if (v.dialog_cancel) {
+        g_cancellable_cancel(v.dialog_cancel);
+        g_clear_object(&v.dialog_cancel);
+    }
+    if (v.audio_thread) {
+        g_thread_join(v.audio_thread);
+        v.audio_thread = NULL;
+    }
+    if (v.busy_thread) {
+        g_thread_join(v.busy_thread);
+        v.busy_thread = NULL;
+    }
+
     if (copied_text_out && v.result == VOX_VAULT_COPIED && v.copied_text) {
         *copied_text_out = v.copied_text;
         v.copied_text = NULL;
+    }
+
+    if (v.css_provider) {
+        GdkDisplay *disp = gdk_display_get_default();
+        if (disp) {
+            gtk_style_context_remove_provider_for_display(disp, GTK_STYLE_PROVIDER(v.css_provider));
+        }
+        g_clear_object(&v.css_provider);
     }
 
     rosie_vec_clear(&v.all_recs);
@@ -1204,7 +1293,6 @@ VoxVaultResult vox_meeting_vault_open(const VoxConfig *cfg, char **copied_text_o
     g_free(v.pending_answer);
     g_free(v.pending_status);
     g_free(v.copied_text);
-    g_clear_object(&v.css_provider);
     vox_dock_renderer_free(v.dock_r);
     g_mutex_clear(&v.mu);
     return v.result;

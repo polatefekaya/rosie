@@ -2,10 +2,15 @@
 Description=Rosie — Native C17 Local Voice Dictation & Ambient-Glow Wayland HUD
 PartOf=graphical-session.target
 After=graphical-session.target pipewire.service pipewire-pulse.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/rosie daemon
+KillMode=process
+UMask=0077
+TimeoutStopSec=5
 Restart=on-failure
 RestartSec=2
 

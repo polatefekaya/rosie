@@ -101,24 +101,93 @@ static bool pipe_text_to_cmd(const char *const *argv, const char *text) {
     return (off == len);
 }
 
-bool vox_deliver_copy_wayland(const char *text) {
+static bool wl_copy_supports_sensitive(void) {
+    static gsize inited = 0;
+    static bool supported = false;
+    if (g_once_init_enter(&inited)) {
+        static const char *const kHelp[] = {"wl-copy", "--help", NULL};
+        g_autofree char *out = NULL;
+        g_autofree char *err = NULL;
+        gint st = 0;
+        if (g_spawn_sync(NULL, (char **)kHelp, NULL, G_SPAWN_SEARCH_PATH,
+                         NULL, NULL, &out, &err, &st, NULL)) {
+            if ((out && strstr(out, "--sensitive")) || (err && strstr(err, "--sensitive"))) {
+                supported = true;
+            }
+        }
+        g_once_init_leave(&inited, 1);
+    }
+    return supported;
+}
+
+static bool copy_clipboard_internal(const char *text, bool sensitive, bool paste_once) {
     if (!text) return false;
     if (vox_compositor_is_x11()) {
         static const char *const kXclip[] = {"xclip", "-i", "-selection", "clipboard", NULL};
         static const char *const kXsel[]  = {"xsel", "-ib", NULL};
         return pipe_text_to_cmd(kXclip, text) || pipe_text_to_cmd(kXsel, text);
     }
+    if (sensitive && wl_copy_supports_sensitive()) {
+        /* wl-copy --sensitive advertises x-kde-passwordManagerHint ("secret") so KDE Klipper,
+         * cliphist, and Wayland clipboard managers skip archiving sensitive/transient text. */
+        if (paste_once) {
+            static const char *const kWlSensOnce[] = {
+                "wl-copy", "--sensitive", "--paste-once", "--type", "text/plain;charset=utf-8", NULL
+            };
+            if (pipe_text_to_cmd(kWlSensOnce, text)) return true;
+        }
+        static const char *const kWlSens[] = {
+            "wl-copy", "--sensitive", "--type", "text/plain;charset=utf-8", NULL
+        };
+        if (pipe_text_to_cmd(kWlSens, text)) return true;
+    }
+    if (paste_once) {
+        static const char *const kWlOnce[] = {
+            "wl-copy", "--paste-once", "--type", "text/plain;charset=utf-8", NULL
+        };
+        if (pipe_text_to_cmd(kWlOnce, text)) return true;
+    }
     static const char *const kWlCopy[] = {"wl-copy", "--type", "text/plain;charset=utf-8", NULL};
     return pipe_text_to_cmd(kWlCopy, text);
+}
+
+static void clear_clipboard_now(void) {
+    if (vox_compositor_is_x11()) {
+        static const char *const kXclip[] = {"xclip", "-i", "-selection", "clipboard", NULL};
+        static const char *const kXsel[]  = {"xsel", "-bc", NULL};
+        if (!pipe_text_to_cmd(kXclip, "")) {
+            gint st = 0;
+            (void)g_spawn_sync(NULL, (char **)kXsel, NULL,
+                               G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                               NULL, NULL, NULL, NULL, &st, NULL);
+        }
+        return;
+    }
+    static const char *const kWlClear[] = {"wl-copy", "--clear", NULL};
+    gint st = 0;
+    (void)g_spawn_sync(NULL, (char **)kWlClear, NULL,
+                       G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                       NULL, NULL, NULL, NULL, &st, NULL);
+}
+
+bool vox_deliver_copy_wayland(const char *text) {
+    if (!text) return false;
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    bool sensitive = rosie_privacy_is_sensitive_window(wctx.app_class, wctx.title, NULL, 0u);
+    vox_compositor_clear(&wctx);
+    return copy_clipboard_internal(text, sensitive, false);
 }
 
 static gpointer restore_clipboard_thread(gpointer data) {
     char *saved = (char *)data;
     g_usleep(220000); /* give focused app 220 ms to finish reading pasted text */
     if (saved) {
-        vox_deliver_copy_wayland(saved);
+        copy_clipboard_internal(saved, true, false);
         rosie_secure_zero(saved, strlen(saved));
         g_free(saved);
+    } else {
+        clear_clipboard_now();
     }
     return NULL;
 }
@@ -130,6 +199,26 @@ static bool spawn_key_cmd(const char *const *argv) {
         G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
         NULL, NULL, NULL, NULL, &status, NULL
     ) && status == 0;
+}
+
+/* Direct keystroke injection without touching the system clipboard (used for Auto-Hush).
+ * Only used for single-line printable text without control chars so terminals/editors stay clean. */
+static bool try_direct_type_no_clipboard(const char *text) {
+    if (!text || !*text) return false;
+    size_t len = strlen(text);
+    if (len > 4096u) return false;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x20u || c == 0x7fu) return false; /* fallback to concealed paste for newlines/tabs */
+    }
+    if (vox_compositor_is_x11()) {
+        const char *argv[] = {"xdotool", "type", "--clearmodifiers", "--delay", "1", "--", text, NULL};
+        return spawn_key_cmd(argv);
+    }
+    const char *wl_argv[] = {"wtype", "--", text, NULL};
+    if (spawn_key_cmd(wl_argv)) return true;
+    const char *yd_argv[] = {"ydotool", "type", "--key-delay", "1", "--", text, NULL};
+    return spawn_key_cmd(yd_argv);
 }
 
 void vox_deliver_send_return(void) {
@@ -148,14 +237,24 @@ void vox_deliver_send_return(void) {
 bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool auto_submit) {
     if (!text || !*text) return false;
 
-    char *saved_clip = restore_clipboard ? read_clipboard_exact() : NULL;
-
     VoxWindowContext wctx = {0};
     vox_compositor_query_active(&wctx);
-    bool is_term = (g_strcmp0(wctx.profile, "terminal") == 0);
+    bool is_term     = (g_strcmp0(wctx.profile, "terminal") == 0);
+    bool auto_hushed = rosie_privacy_is_sensitive_window(wctx.app_class, wctx.title, NULL, 0u);
     vox_compositor_clear(&wctx);
 
-    if (!vox_deliver_copy_wayland(text)) {
+    /* Auto-Hush privacy protection (H-09): inject directly via keystrokes without touching
+     * the system clipboard so clipboard history managers (cliphist, Klipper, CopyQ) never see it. */
+    if (auto_hushed && try_direct_type_no_clipboard(text)) {
+        if (auto_submit) vox_deliver_send_return();
+        return true;
+    }
+
+    char *saved_clip = restore_clipboard ? read_clipboard_exact() : NULL;
+
+    /* Always mark transient paste buffers as sensitive (`--sensitive` -> x-kde-passwordManagerHint)
+     * so clipboard history managers do not archive temporary pastes or Auto-Hushed fallback pastes. */
+    if (!copy_clipboard_internal(text, true, auto_hushed)) {
         if (saved_clip) {
             rosie_secure_zero(saved_clip, strlen(saved_clip));
             g_free(saved_clip);
@@ -184,12 +283,16 @@ bool vox_deliver_paste_wayland(const char *text, bool restore_clipboard, bool au
         vox_deliver_send_return();
     }
 
-    if (saved_clip) {
+    if (saved_clip || auto_hushed) {
         GThread *t = g_thread_new("rosie-clip-restore", restore_clipboard_thread, saved_clip);
         if (t) g_thread_unref(t);
         else {
-            rosie_secure_zero(saved_clip, strlen(saved_clip));
-            g_free(saved_clip);
+            if (saved_clip) {
+                rosie_secure_zero(saved_clip, strlen(saved_clip));
+                g_free(saved_clip);
+            } else {
+                clear_clipboard_now();
+            }
         }
     }
 
@@ -251,12 +354,18 @@ char *vox_deliver_process_transcript_ex(
         wctx.app_class, wctx.title, hush_reason, sizeof(hush_reason)
     );
 
+    if (auto_hushed) {
+        /* Never keep or consume edit_selection.txt when Auto-Hush is active (even if paused). */
+        g_unlink(paths->edit_selection);
+    }
     if (!paused) {
         submit_armed = g_file_test(paths->auto_submit, G_FILE_TEST_EXISTS);
         g_unlink(paths->auto_submit);
         is_translate = g_file_test(paths->translate_mode, G_FILE_TEST_EXISTS);
         g_unlink(paths->translate_mode);
-        selection = vox_read_trimmed(paths->edit_selection);
+        if (!auto_hushed) {
+            selection = vox_read_trimmed(paths->edit_selection);
+        }
         g_unlink(paths->edit_selection);
     }
 
@@ -385,13 +494,17 @@ char *vox_deliver_process_transcript_ex(
     }
 
     if (res.action == ROSIE_PIPE_REMEMBER_WORD && res.final_text && *res.final_text) {
-        g_autofree char *cfg_p = vox_config_default_path();
-        if (rosie_config_add_vocab(cfg_p, res.final_text)) {
-            g_autofree char *njson = g_strdup_printf(
-                "{\"summary\":\"Remembered\",\"body\":\"Added \\\"%s\\\" to vocabulary\",\"urgency\":\"normal\"}",
-                res.final_text
-            );
-            vox_write_atomic(paths->last_notice, njson);
+        if (!auto_hushed) {
+            g_autofree char *cfg_p = vox_config_default_path();
+            if (rosie_config_add_vocab(cfg_p, res.final_text)) {
+                RosieStr js;
+                rosie_str_init(&js, 192u);
+                rosie_str_append(&js, "{\"summary\":\"Remembered\",\"body\":\"Added \\\"");
+                rosie_json_append_escaped(&js, res.final_text);
+                rosie_str_append(&js, "\\\" to vocabulary\",\"urgency\":\"normal\"}");
+                vox_write_atomic(paths->last_notice, js.data ? js.data : "{}");
+                rosie_str_clear(&js);
+            }
         }
         rosie_pipeline_result_clear(&res);
         return NULL;

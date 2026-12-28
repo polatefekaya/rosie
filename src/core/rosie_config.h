@@ -314,6 +314,11 @@ void rosie_config_load(
 /* Release all heap memory inside cfg (safe to call on zero-initialized struct). */
 void rosie_config_clear(RosieConfig *cfg);
 
+/* Deep-copy every scalar, string, array, and map field from `src` into `dst`.
+ * Clears any existing contents of `dst` first (`dst` must be zero-initialized or previously loaded).
+ * Owned snapshot is immune to hot-reload and freed with `rosie_config_clear(dst)`. */
+void rosie_config_clone(RosieConfig *dst, const RosieConfig *src);
+
 /* Resolve default config path (~/.config/rosie/config.toml). Caller frees with free(). */
 char *rosie_config_default_path(void);
 

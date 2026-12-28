@@ -6,12 +6,15 @@
 #include "core/rosie_base.h"
 #include "core/rosie_cu_bridge.h"
 #include "core/rosie_memory.h"
+#include "core/rosie_privacy.h"
 #include "core/rosie_workflow_state.h"
 #include "win_crop.h"
+#include "win_deliver.h"
 #include "win_game_guard.h"
 #include "win_input.h"
 #include "win_uia.h"
 
+#include <ctype.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +26,7 @@ typedef struct {
     bool          active;
     char          slug[64];
     volatile LONG cancel_req;
+    HANDLE        thread;
 } WinWfSlot;
 
 struct RosieWinAgent {
@@ -33,6 +37,7 @@ struct RosieWinAgent {
     RosieAgent        *agent;
     RosieUserMemory    user_mem;
     CRITICAL_SECTION   mu;
+    volatile LONG      shutting_down;
     WinWfSlot          active_wfs[WIN_WF_MAX_SLOTS];
 };
 
@@ -44,7 +49,7 @@ typedef struct {
 static void copy_cfg_snapshot(RosieWinAgent *wa, RosieConfig *dst) {
     memset(dst, 0, sizeof(*dst));
     EnterCriticalSection(&wa->mu);
-    *dst = wa->cfg;
+    rosie_config_clone(dst, &wa->cfg);
     LeaveCriticalSection(&wa->mu);
 }
 
@@ -119,7 +124,60 @@ static bool win_focus_window_query(const char *query) {
     return true;
 }
 
-static bool win_shell_launch(const char *target) {
+static bool win_is_safe_http_url(const char *url) {
+    if (!url || !*url) return false;
+    if (!(rosie_str_starts_with_ci(url, "https://") || rosie_str_starts_with_ci(url, "http://"))) {
+        return false;
+    }
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p <= 0x20u || *p == 0x7fu || *p == '\\' || *p == '"' || *p == '<' || *p == '>') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool win_is_safe_app_target(const char *target) {
+    if (!target || !*target) return false;
+    /* Block UNC SMB paths (`\\host\share` / `//host/share`) that leak NTLM hashes or execute remote binaries. */
+    if ((target[0] == '\\' && target[1] == '\\') || (target[0] == '/' && target[1] == '/')) {
+        return false;
+    }
+    /* Block control chars, shell metacharacters, and directory traversal. */
+    if (strstr(target, "..") != NULL) return false;
+    for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
+        if (*p < 0x20u || *p == 0x7fu || *p == '"' || *p == '|' || *p == '&' || *p == ';' ||
+            *p == '>' || *p == '<' || *p == '^' || *p == '%' || *p == '`') {
+            return false;
+        }
+    }
+    /* If a colon is present, ONLY allow a local drive letter (`C:\...` or `C:/...`), NEVER arbitrary URI schemes
+     * such as `file:`, `ms-msdt:`, `search-ms:`, `javascript:`, `smb:`, etc. */
+    const char *colon = strchr(target, ':');
+    if (colon) {
+        if (colon != target + 1 || !isalpha((unsigned char)target[0]) ||
+            (target[2] != '\\' && target[2] != '/')) {
+            return false;
+        }
+        /* Reject second colon (NTFS Alternate Data Streams `file.exe:ads`). */
+        if (strchr(colon + 1, ':') != NULL) return false;
+    }
+    /* Block dangerous script/installer extensions on ShellExecuteW. */
+    static const char *const kBlockedExts[] = {
+        ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+        ".ps1", ".hta", ".scr", ".pif", ".cpl", ".reg", ".msi", ".lnk", ".url", ".inf"
+    };
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(kBlockedExts); i++) {
+        if (rosie_str_ends_with_ci(target, kBlockedExts[i])) return false;
+    }
+    /* When an explicit path with directory separators is given, require an `.exe` target. */
+    if (strchr(target, '\\') || strchr(target, '/')) {
+        if (!rosie_str_ends_with_ci(target, ".exe")) return false;
+    }
+    return true;
+}
+
+static bool win_shell_launch_raw(const char *target) {
     if (!target || !*target) return false;
     int wlen = MultiByteToWideChar(CP_UTF8, 0, target, -1, NULL, 0);
     if (wlen <= 1) return false;
@@ -129,6 +187,16 @@ static bool win_shell_launch(const char *target) {
     HINSTANCE res = ShellExecuteW(NULL, L"open", wtarget, NULL, NULL, SW_SHOWNORMAL);
     free(wtarget);
     return ((INT_PTR)res > 32);
+}
+
+static bool win_shell_launch_url(const char *url) {
+    if (!win_is_safe_http_url(url)) return false;
+    return win_shell_launch_raw(url);
+}
+
+static bool win_shell_launch_app(const char *app) {
+    if (!win_is_safe_app_target(app)) return false;
+    return win_shell_launch_raw(app);
 }
 
 static bool win_read_clipboard_utf8(char *out, size_t cap) {
@@ -162,6 +230,7 @@ static bool win_wf_is_user_busy(void *ctx) {
     RosieConfig snap;
     copy_cfg_snapshot(wa, &snap);
     RosieGameGuardStatus gs = rosie_win_game_guard_check(&snap);
+    rosie_config_clear(&snap);
     return gs.active;
 }
 
@@ -226,13 +295,24 @@ static bool win_wf_focus_or_open(void *ctx, const char *app_id, const char *cmd_
         Sleep(160);
         return true;
     }
-    if (cmd_opt && *cmd_opt && win_shell_launch(cmd_opt)) {
+    if (cmd_opt && *cmd_opt && win_shell_launch_app(cmd_opt)) {
         Sleep(800);
         return true;
     }
     return false;
 }
 
+static void win_virtual_origin(int32_t *vx, int32_t *vy) {
+    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    if (GetSystemMetrics(SM_CXVIRTUALSCREEN) <= 0 || GetSystemMetrics(SM_CYVIRTUALSCREEN) <= 0) {
+        x = 0; y = 0;
+    }
+    if (vx) *vx = (int32_t)x;
+    if (vy) *vy = (int32_t)y;
+}
+
+/* Window rect returned in capture-image space (virtual desktop origin = 0,0) to match capture_rgb. */
 static bool win_wf_get_window_rect(void *ctx, const char *app_id_opt, RosieCuRect *rect_out) {
     (void)ctx; (void)app_id_opt;
     if (!rect_out) return false;
@@ -241,8 +321,10 @@ static bool win_wf_get_window_rect(void *ctx, const char *app_id_opt, RosieCuRec
     if (!fg) return false;
     RECT wr;
     if (!GetWindowRect(fg, &wr) || wr.right <= wr.left || wr.bottom <= wr.top) return false;
-    rect_out->x = (int32_t)wr.left;
-    rect_out->y = (int32_t)wr.top;
+    int32_t vx = 0, vy = 0;
+    win_virtual_origin(&vx, &vy);
+    rect_out->x = (int32_t)wr.left - vx;
+    rect_out->y = (int32_t)wr.top - vy;
     rect_out->w = (int32_t)(wr.right - wr.left);
     rect_out->h = (int32_t)(wr.bottom - wr.top);
     return true;
@@ -250,13 +332,16 @@ static bool win_wf_get_window_rect(void *ctx, const char *app_id_opt, RosieCuRec
 
 static bool win_wf_capture_rgb(void *ctx, uint8_t **rgb_out, int32_t *w_out, int32_t *h_out) {
     (void)ctx;
+    if (rosie_win_is_sensitive_foreground(NULL, 0)) return false;
     return rosie_win_capture_screen_rgb(rgb_out, w_out, h_out);
 }
 
 static bool win_wf_native_click(void *ctx, int32_t x, int32_t y) {
     (void)ctx;
     const RosieCuInputBackend *in = rosie_win_input_backend();
-    return in && in->click && in->click(x, y, 1, false);
+    int32_t vx = 0, vy = 0;
+    win_virtual_origin(&vx, &vy);
+    return in && in->click && in->click(x + vx, y + vy, 1, false);
 }
 
 static bool win_wf_native_type(void *ctx, const char *text, bool submit) {
@@ -345,24 +430,33 @@ static bool win_wf_confirm_gate(void *ctx, const char *prompt) {
 /* ---------- Portable `RosieAgentHost` Bridge Callbacks for Windows 10/11 ---------- */
 
 static bool win_ag_focus_window(void *ctx, const char *q) { (void)ctx; return win_focus_window_query(q); }
-static bool win_ag_open_app(void *ctx, const char *cmd)   { (void)ctx; return win_shell_launch(cmd); }
+static bool win_ag_open_app(void *ctx, const char *cmd)   { (void)ctx; return win_shell_launch_app(cmd); }
 static bool win_ag_open_url(void *ctx, const char *url) {
     RosieWinAgent *wa = (RosieWinAgent *)ctx;
-    if (!url || !*url) return false;
+    if (!win_is_safe_http_url(url)) return false;
     if (wa && wa->bridge && rosie_cu_bridge_connected(wa->bridge) &&
         rosie_cu_bridge_new_tab(wa->bridge, url, 1500)) {
         return true;
     }
-    return win_shell_launch(url);
+    return win_shell_launch_url(url);
 }
 static bool win_ag_read_clip(void *ctx, char *out, size_t cap) {
     (void)ctx;
+    if (rosie_win_is_sensitive_foreground(NULL, 0)) {
+        if (out && cap > 0u) out[0] = '\0';
+        return false;
+    }
     return win_read_clipboard_utf8(out, cap);
 }
 static bool win_ag_capture_scene(void *ctx, RosieSceneGraph *sc, uint32_t *changed) {
     RosieWinAgent *wa = (RosieWinAgent *)ctx;
     if (!wa || !sc) return false;
     if (changed) *changed = 0u;
+    if (rosie_win_is_sensitive_foreground(NULL, 0)) {
+        sc->app_id[0] = '\0';
+        sc->title[0]  = '\0';
+        return false;
+    }
     HWND fg = GetForegroundWindow();
     if (fg) {
         wchar_t wt[192] = L"", wc[96] = L"";
@@ -370,6 +464,11 @@ static bool win_ag_capture_scene(void *ctx, RosieSceneGraph *sc, uint32_t *chang
         GetClassNameW(fg, wc, (int)(sizeof(wc) / sizeof(wc[0])));
         WideCharToMultiByte(CP_UTF8, 0, wc, -1, sc->app_id, (int)sizeof(sc->app_id), NULL, NULL);
         WideCharToMultiByte(CP_UTF8, 0, wt, -1, sc->title,  (int)sizeof(sc->title),  NULL, NULL);
+        if (rosie_privacy_is_sensitive_window(sc->app_id, sc->title, NULL, 0)) {
+            sc->app_id[0] = '\0';
+            sc->title[0]  = '\0';
+            return false;
+        }
     }
     const RosieCuA11yBackend *uia = rosie_win_uia_backend();
     if (uia && uia->snapshot_focused) (void)uia->snapshot_focused(sc, 96u);
@@ -410,6 +509,10 @@ static bool win_ag_bridge_nav(void *ctx, const char *url) {
 }
 static bool win_ag_bridge_read(void *ctx, char *out, size_t cap) {
     RosieWinAgent *wa = (RosieWinAgent *)ctx;
+    if (rosie_win_is_sensitive_foreground(NULL, 0)) {
+        if (out && cap > 0u) out[0] = '\0';
+        return false;
+    }
     return wa && wa->bridge && rosie_cu_bridge_read_text(wa->bridge, out, cap, 1500);
 }
 static bool win_ag_bridge_back(void *ctx) {
@@ -436,7 +539,14 @@ static bool win_ag_decide(void *ctx, const char *sys, const char *usr, char *out
 
 static int win_wf_acquire_slot(RosieWinAgent *wa, const char *slug) {
     if (!wa || !slug || !*slug) return -1;
+    if (InterlockedCompareExchange(&wa->shutting_down, 0, 0) != 0) return -1;
     EnterCriticalSection(&wa->mu);
+    if (InterlockedCompareExchange(&wa->shutting_down, 0, 0) != 0) {
+        LeaveCriticalSection(&wa->mu);
+        return -1;
+    }
+    HANDLE stale_handles[WIN_WF_MAX_SLOTS];
+    int n_stale = 0;
     int free_idx = -1;
     for (int i = 0; i < WIN_WF_MAX_SLOTS; i++) {
         if (wa->active_wfs[i].active) {
@@ -444,8 +554,16 @@ static int win_wf_acquire_slot(RosieWinAgent *wa, const char *slug) {
                 LeaveCriticalSection(&wa->mu);
                 return -2;
             }
-        } else if (free_idx < 0) {
-            free_idx = i;
+        } else {
+            /* Reap any completed thread handle from a prior run in this slot. */
+            if (wa->active_wfs[i].thread &&
+                WaitForSingleObject(wa->active_wfs[i].thread, 0) == WAIT_OBJECT_0) {
+                stale_handles[n_stale++] = wa->active_wfs[i].thread;
+                wa->active_wfs[i].thread = NULL;
+            }
+            if (free_idx < 0 && wa->active_wfs[i].thread == NULL) {
+                free_idx = i;
+            }
         }
     }
     if (free_idx >= 0) {
@@ -454,6 +572,7 @@ static int win_wf_acquire_slot(RosieWinAgent *wa, const char *slug) {
         InterlockedExchange(&wa->active_wfs[free_idx].cancel_req, 0);
     }
     LeaveCriticalSection(&wa->mu);
+    for (int i = 0; i < n_stale; i++) CloseHandle(stale_handles[i]);
     return free_idx;
 }
 
@@ -580,13 +699,16 @@ static bool spawn_win_wf(RosieWinAgent *wa, const char *name_or_slug,
     job->resume_from_checkpoint = resume_from_checkpoint;
     free(store);
 
-    HANDLE th = CreateThread(NULL, 0, win_wf_thread, job, 0, NULL);
+    HANDLE th = CreateThread(NULL, 0, win_wf_thread, job, CREATE_SUSPENDED, NULL);
     if (!th) {
         win_wf_release_slot(wa, slot);
         free(job);
         return false;
     }
-    CloseHandle(th);
+    EnterCriticalSection(&wa->mu);
+    wa->active_wfs[slot].thread = th;
+    LeaveCriticalSection(&wa->mu);
+    ResumeThread(th);
     return true;
 }
 
@@ -596,7 +718,7 @@ RosieWinAgent *rosie_win_agent_new(HINSTANCE hinst, const RosieConfig *cfg) {
     RosieWinAgent *wa = (RosieWinAgent *)calloc(1u, sizeof(RosieWinAgent));
     if (!wa) return NULL;
     wa->hinst = hinst;
-    if (cfg) wa->cfg = *cfg;
+    if (cfg) rosie_config_clone(&wa->cfg, cfg);
     InitializeCriticalSection(&wa->mu);
 
     char *data_dir = rosie_user_data_dir();
@@ -644,18 +766,42 @@ RosieWinAgent *rosie_win_agent_new(HINSTANCE hinst, const RosieConfig *cfg) {
 
 void rosie_win_agent_free(RosieWinAgent *wa) {
     if (!wa) return;
+    InterlockedExchange(&wa->shutting_down, 1);
     (void)rosie_win_agent_stop_workflow(wa, NULL);
+
+    HANDLE handles[WIN_WF_MAX_SLOTS];
+    DWORD nh = 0u;
+    EnterCriticalSection(&wa->mu);
+    for (int i = 0; i < WIN_WF_MAX_SLOTS; i++) {
+        if (wa->active_wfs[i].thread) {
+            handles[nh++] = wa->active_wfs[i].thread;
+            wa->active_wfs[i].thread = NULL;
+        }
+    }
+    LeaveCriticalSection(&wa->mu);
+
+    if (nh > 0u) {
+        WaitForMultipleObjects(nh, handles, TRUE, INFINITE);
+        for (DWORD i = 0u; i < nh; i++) CloseHandle(handles[i]);
+    }
+
     if (wa->agent)  { rosie_agent_free(wa->agent); wa->agent = NULL; }
     if (wa->bridge) { rosie_cu_bridge_stop(wa->bridge); wa->bridge = NULL; }
+    rosie_config_clear(&wa->cfg);
     DeleteCriticalSection(&wa->mu);
     free(wa);
 }
 
 void rosie_win_agent_update_config(RosieWinAgent *wa, const RosieConfig *cfg) {
     if (!wa || !cfg) return;
+    RosieConfig next;
+    memset(&next, 0, sizeof(next));
+    rosie_config_clone(&next, cfg);
     EnterCriticalSection(&wa->mu);
-    wa->cfg = *cfg;
+    RosieConfig old = wa->cfg;
+    wa->cfg = next;
     LeaveCriticalSection(&wa->mu);
+    rosie_config_clear(&old);
 }
 
 void rosie_win_agent_set_remote(RosieWinAgent *wa, RosieRemoteClient *remote_cli) {

@@ -46,7 +46,20 @@ void rosie_cu_bridge_stop(RosieCuBridge *b);
 /* Actual bound TCP port (useful when started with port == 0). */
 uint16_t rosie_cu_bridge_port(const RosieCuBridge *b);
 
-/* True when at least one local Semantic UI Bridge client is currently connected & upgraded. */
+/* Copy the bridge's active 64-char lowercase hex auth token into `out_hex`.
+ * Returns false if `b` is NULL or no token is initialized. */
+bool rosie_cu_bridge_get_token(const RosieCuBridge *b, char out_hex[65]);
+
+/* Resolve default path for the 0600 bridge auth token file (`<data_dir>/rosie/bridge.token`,
+ * or `ROSIE_BRIDGE_TOKEN_PATH` if set). Caller frees with free(). */
+char *rosie_cu_bridge_default_token_path(void);
+
+/* Configure an explicit comma-separated allowlist of pinned extension origins
+ * (e.g. "moz-extension://<uuid>,chrome-extension://<32-char-id>").
+ * Pass NULL or "" to clear the override and restore default origin rules. */
+bool rosie_cu_bridge_set_allowed_origins(RosieCuBridge *b, const char *csv_origins);
+
+/* True when at least one authenticated local Semantic UI Bridge client is connected. */
 bool     rosie_cu_bridge_connected(const RosieCuBridge *b);
 uint32_t rosie_cu_bridge_client_count(const RosieCuBridge *b);
 

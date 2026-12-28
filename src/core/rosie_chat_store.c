@@ -1,14 +1,42 @@
 /* Pure C17 Persistent Scoped Chat Store & Cross-Chat Memory implementation.
  *
- * ZERO GLib / ZERO GTK / ZERO OS-specific headers beyond standard C17.
+ * ZERO GLib / ZERO GTK / ZERO OS-specific headers in public API.
  */
+#ifndef _WIN32
+#  ifdef __linux__
+#    ifndef _GNU_SOURCE
+#      define _GNU_SOURCE
+#    endif
+#  else
+#    ifndef _POSIX_C_SOURCE
+#      define _POSIX_C_SOURCE 200809L
+#    endif
+#  endif
+#endif
 #include "core/rosie_chat_store.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <signal.h>
+#  include <sys/stat.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#  ifdef __linux__
+#    include <sys/syscall.h>
+#  endif
+#endif
 
 #define ROSIE_MEM_MAX_ENTRIES   256u
 #define ROSIE_MAX_QUERY_TERMS   32u
@@ -314,6 +342,520 @@ void rosie_chat_store_clear(RosieChatStore *st) {
     memset(st, 0, sizeof(*st));
 }
 
+/* ---------- 4b. Persistent Master Key Provisioning (OS Keyring / DPAPI / 0600 HKDF Keyfile) ---------- */
+
+static int cs_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool cs_hex_decode_32(const char *hex, size_t hex_len, uint8_t out[32]) {
+    if (!hex || !out) return false;
+    while (hex_len > 0u && (hex[hex_len - 1u] == '\n' || hex[hex_len - 1u] == '\r' ||
+                            hex[hex_len - 1u] == ' '  || hex[hex_len - 1u] == '\t')) {
+        hex_len--;
+    }
+    if (hex_len != 64u) return false;
+    for (size_t i = 0u; i < 32u; i++) {
+        int hi = cs_hex_nibble(hex[i * 2u]);
+        int lo = cs_hex_nibble(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+#ifndef _WIN32
+static void cs_close_fds_from(int min_fd) {
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, (unsigned int)min_fd, ~0u, 0u) == 0) return;
+#endif
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+    for (int fd = min_fd; fd < (int)max_fd; fd++) (void)close(fd);
+}
+
+static bool cs_reap_timed(pid_t pid, int timeout_ms, int *status_out) {
+    int st = 0;
+    int64_t deadline = rosie_time_monotonic_us() + (int64_t)timeout_ms * 1000LL;
+    for (;;) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            if (status_out) *status_out = st;
+            return true;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (rosie_time_monotonic_us() >= deadline) {
+            (void)kill(pid, SIGTERM);
+            rosie_sleep_ms(30);
+            if (waitpid(pid, &st, WNOHANG) != pid) {
+                (void)kill(pid, SIGKILL);
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            }
+            if (status_out) *status_out = st;
+            return false;
+        }
+        rosie_sleep_ms(10);
+    }
+}
+
+static bool cs_is_temp_dir(const char *dir) {
+    if (!dir) return false;
+    if (rosie_str_starts_with(dir, "/tmp/") || strcmp(dir, "/tmp") == 0) return true;
+    const char *td = rosie_env("TMPDIR");
+    if (td && *td && rosie_str_starts_with(dir, td)) return true;
+    return false;
+}
+
+static bool cs_keyring_lookup_posix(uint8_t seed_out[32]) {
+    const char *dbus = rosie_env("DBUS_SESSION_BUS_ADDRESS");
+    if (!dbus || !*dbus) return false;
+
+    int pfd[2] = { -1, -1 };
+#ifdef __linux__
+    if (pipe2(pfd, O_CLOEXEC) != 0) return false;
+#else
+    if (pipe(pfd) != 0) return false;
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+#endif
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (dn >= 0) {
+            (void)dup2(dn, STDIN_FILENO);
+            (void)dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        (void)dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        cs_close_fds_from(3);
+        char *argv[] = {
+            "secret-tool", "lookup",
+            "service", "rosie",
+            "key", "master_enc_v1",
+            NULL
+        };
+        execvp("secret-tool", argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+
+    char buf[128];
+    size_t got = 0u;
+    int flags = fcntl(pfd[0], F_GETFL);
+    if (flags >= 0) (void)fcntl(pfd[0], F_SETFL, flags | O_NONBLOCK);
+
+    int st = 0;
+    int64_t deadline = rosie_time_monotonic_us() + 800000LL;
+    bool exited = false;
+    for (;;) {
+        ssize_t n = read(pfd[0], buf + got, sizeof(buf) - 1u - got);
+        if (n > 0) {
+            got += (size_t)n;
+            if (got >= sizeof(buf) - 1u) break;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            break;
+        }
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            exited = true;
+            /* Drain any buffered bytes left in pipe */
+            while (got < sizeof(buf) - 1u) {
+                ssize_t m = read(pfd[0], buf + got, sizeof(buf) - 1u - got);
+                if (m <= 0) break;
+                got += (size_t)m;
+            }
+            break;
+        }
+        if (rosie_time_monotonic_us() >= deadline) break;
+        rosie_sleep_ms(10);
+    }
+    close(pfd[0]);
+    if (!exited) exited = cs_reap_timed(pid, 200, &st);
+    buf[got] = '\0';
+
+    bool ok = exited && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+              cs_hex_decode_32(buf, got, seed_out);
+    rosie_secure_zero(buf, sizeof(buf));
+    return ok;
+}
+
+static bool cs_keyring_store_posix(const uint8_t seed[32]) {
+    const char *dbus = rosie_env("DBUS_SESSION_BUS_ADDRESS");
+    if (!dbus || !*dbus) return false;
+
+    int pfd[2] = { -1, -1 };
+#ifdef __linux__
+    if (pipe2(pfd, O_CLOEXEC) != 0) return false;
+#else
+    if (pipe(pfd) != 0) return false;
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+#endif
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        int dn = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (dn >= 0) {
+            (void)dup2(dn, STDOUT_FILENO);
+            (void)dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        (void)dup2(pfd[0], STDIN_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        cs_close_fds_from(3);
+        char *argv[] = {
+            "secret-tool", "store",
+            "--label=Rosie Master Encryption Key",
+            "service", "rosie",
+            "key", "master_enc_v1",
+            NULL
+        };
+        execvp("secret-tool", argv);
+        _exit(127);
+    }
+    close(pfd[0]);
+
+    char hex[66];
+    rosie_hex_encode(seed, 32u, hex);
+    hex[64] = '\n';
+    size_t sent = 0u;
+    while (sent < 65u) {
+        ssize_t w = write(pfd[1], hex + sent, 65u - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
+        sent += (size_t)w;
+    }
+    rosie_secure_zero(hex, sizeof(hex));
+    close(pfd[1]);
+
+    int st = 0;
+    bool exited = cs_reap_timed(pid, 1000, &st);
+    return exited && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static bool cs_read_keyfile_posix(const char *path, uint8_t seed_out[32]) {
+    int flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = -1;
+    do { fd = open(path, flags); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    uint8_t buf[96];
+    size_t total = 0u;
+    while (total < sizeof(buf)) {
+        ssize_t n = read(fd, buf + total, sizeof(buf) - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+
+    bool ok = false;
+    if (total == 32u) {
+        memcpy(seed_out, buf, 32u);
+        ok = true;
+    } else if (total >= 64u) {
+        ok = cs_hex_decode_32((const char *)buf, total, seed_out);
+    }
+    rosie_secure_zero(buf, sizeof(buf));
+    return ok;
+}
+
+static bool cs_create_keyfile_posix(const char *path, uint8_t seed_inout[32]) {
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = -1;
+    do { fd = open(path, flags, (mode_t)0600); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        if (errno == EEXIST) {
+            /* Concurrent startup race: load the already-created keyfile cleanly. */
+            return cs_read_keyfile_posix(path, seed_inout);
+        }
+        return false;
+    }
+    (void)fchmod(fd, (mode_t)0600);
+
+    size_t written = 0u;
+    bool ok = true;
+    while (written < 32u) {
+        ssize_t w = write(fd, seed_inout + written, 32u - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (w == 0) { ok = false; break; }
+        written += (size_t)w;
+    }
+    if (ok) (void)fsync(fd);
+    if (close(fd) != 0) ok = false;
+    if (!ok) (void)unlink(path);
+    return ok;
+}
+#else
+/* Dynamic Win32 DPAPI loader (avoids hard -lcrypt32 dependency while using real DPAPI at runtime). */
+typedef struct {
+    DWORD cbData;
+    BYTE *pbData;
+} CsDpapiBlob;
+
+typedef BOOL (WINAPI *CsCryptProtectFn)(CsDpapiBlob *, LPCWSTR, CsDpapiBlob *, PVOID, PVOID, DWORD, CsDpapiBlob *);
+typedef BOOL (WINAPI *CsCryptUnprotectFn)(CsDpapiBlob *, LPWSTR *, CsDpapiBlob *, PVOID, PVOID, DWORD, CsDpapiBlob *);
+
+static bool cs_win32_dpapi_unprotect(const uint8_t *blob, size_t blob_len, uint8_t seed_out[32]) {
+    HMODULE mod = LoadLibraryA("crypt32.dll");
+    if (!mod) return false;
+    union {
+        FARPROC fp;
+        CsCryptUnprotectFn fn;
+    } proc;
+    proc.fp = GetProcAddress(mod, "CryptUnprotectData");
+    if (!proc.fn) { FreeLibrary(mod); return false; }
+
+    CsDpapiBlob in_b;
+    CsDpapiBlob out_b;
+    in_b.cbData = (DWORD)blob_len;
+    in_b.pbData = (BYTE *)(uintptr_t)blob;
+    memset(&out_b, 0, sizeof(out_b));
+
+    bool ok = false;
+    if (proc.fn(&in_b, NULL, NULL, NULL, NULL, 0x1u /* CRYPTPROTECT_UI_FORBIDDEN */, &out_b)) {
+        if (out_b.pbData && out_b.cbData == 32u) {
+            memcpy(seed_out, out_b.pbData, 32u);
+            ok = true;
+        }
+        if (out_b.pbData) {
+            rosie_secure_zero(out_b.pbData, out_b.cbData);
+            LocalFree(out_b.pbData);
+        }
+    }
+    FreeLibrary(mod);
+    return ok;
+}
+
+static bool cs_win32_dpapi_protect(const uint8_t seed[32], uint8_t **out_buf, size_t *out_len) {
+    HMODULE mod = LoadLibraryA("crypt32.dll");
+    if (!mod) return false;
+    union {
+        FARPROC fp;
+        CsCryptProtectFn fn;
+    } proc;
+    proc.fp = GetProcAddress(mod, "CryptProtectData");
+    if (!proc.fn) { FreeLibrary(mod); return false; }
+
+    CsDpapiBlob in_b;
+    CsDpapiBlob out_b;
+    in_b.cbData = 32u;
+    in_b.pbData = (BYTE *)(uintptr_t)seed;
+    memset(&out_b, 0, sizeof(out_b));
+
+    bool ok = false;
+    if (proc.fn(&in_b, L"Rosie Master Encryption Key", NULL, NULL, NULL, 0x1u /* CRYPTPROTECT_UI_FORBIDDEN */, &out_b)) {
+        if (out_b.pbData && out_b.cbData > 0u) {
+            size_t total = 4u + (size_t)out_b.cbData;
+            uint8_t *buf = (uint8_t *)malloc(total);
+            if (buf) {
+                memcpy(buf, "RDP1", 4u);
+                memcpy(buf + 4u, out_b.pbData, out_b.cbData);
+                *out_buf = buf;
+                *out_len = total;
+                ok = true;
+            }
+        }
+        if (out_b.pbData) LocalFree(out_b.pbData);
+    }
+    FreeLibrary(mod);
+    return ok;
+}
+#endif
+
+int rosie_chat_store_load_or_create_key(const char *data_dir, uint8_t key_out[32]) {
+    if (!key_out) return -1;
+    rosie_secure_zero(key_out, 32u);
+
+    char *owned_dir = NULL;
+    const char *dir = data_dir;
+    if (!dir || !*dir) {
+        char *ud = rosie_user_data_dir();
+        if (!ud) return -1;
+        owned_dir = rosie_fs_join(ud, "rosie");
+        free(ud);
+        if (!owned_dir) return -1;
+        dir = owned_dir;
+    }
+
+    if (!rosie_fs_mkdir_p(dir)) {
+        free(owned_dir);
+        return -1;
+    }
+#ifndef _WIN32
+    if (owned_dir) (void)chmod(dir, (mode_t)0700);
+#endif
+
+    char *key_path = rosie_fs_join(dir, ".rosie_master.key");
+    if (!key_path) {
+        free(owned_dir);
+        return -1;
+    }
+
+    uint8_t raw_seed[32];
+    memset(raw_seed, 0, sizeof(raw_seed));
+    bool have_seed = false;
+
+#ifndef _WIN32
+    bool allow_keyring = !cs_is_temp_dir(dir);
+    if (allow_keyring && cs_keyring_lookup_posix(raw_seed)) {
+        have_seed = true;
+    }
+    if (!have_seed && cs_read_keyfile_posix(key_path, raw_seed)) {
+        have_seed = true;
+    }
+    if (!have_seed) {
+        if (!rosie_csprng(raw_seed, sizeof(raw_seed))) {
+            free(key_path);
+            free(owned_dir);
+            return -1;
+        }
+        bool stored_keyring = allow_keyring && cs_keyring_store_posix(raw_seed);
+        bool stored_file = cs_create_keyfile_posix(key_path, raw_seed);
+        if (stored_keyring || stored_file) {
+            have_seed = true;
+        }
+    }
+#else
+    {
+        size_t flen = 0u;
+        char *fraw = rosie_fs_read_file(key_path, &flen);
+        if (fraw) {
+            if (flen > 4u && memcmp(fraw, "RDP1", 4u) == 0) {
+                have_seed = cs_win32_dpapi_unprotect((const uint8_t *)fraw + 4u, flen - 4u, raw_seed);
+            } else if (flen == 32u) {
+                memcpy(raw_seed, fraw, 32u);
+                have_seed = true;
+            } else if (flen >= 64u) {
+                have_seed = cs_hex_decode_32(fraw, flen, raw_seed);
+            }
+            if (flen > 0u) rosie_secure_zero(fraw, flen);
+            free(fraw);
+        }
+        if (!have_seed) {
+            if (!rosie_csprng(raw_seed, sizeof(raw_seed))) {
+                free(key_path);
+                free(owned_dir);
+                return -1;
+            }
+            uint8_t *dpapi_blob = NULL;
+            size_t dpapi_len = 0u;
+            bool wrote = false;
+            if (cs_win32_dpapi_protect(raw_seed, &dpapi_blob, &dpapi_len)) {
+                wrote = rosie_fs_write_atomic_mode(key_path, (const char *)dpapi_blob, dpapi_len, 0600u);
+                rosie_secure_zero(dpapi_blob, dpapi_len);
+                free(dpapi_blob);
+            } else {
+                wrote = rosie_fs_write_atomic_mode(key_path, (const char *)raw_seed, sizeof(raw_seed), 0600u);
+            }
+            if (wrote) have_seed = true;
+        }
+    }
+#endif
+
+    free(key_path);
+    free(owned_dir);
+
+    if (!have_seed) {
+        rosie_secure_zero(raw_seed, sizeof(raw_seed));
+        return -1;
+    }
+
+    static const uint8_t k_salt[] = "rosie-master-key-salt-v1";
+    static const uint8_t k_info[] = "rosie-chat-store-aes256gcm-v1";
+    bool ok = rosie_hkdf_sha256(k_salt, sizeof(k_salt) - 1u,
+                                raw_seed, sizeof(raw_seed),
+                                k_info, sizeof(k_info) - 1u,
+                                key_out, 32u);
+    rosie_secure_zero(raw_seed, sizeof(raw_seed));
+    if (!ok) {
+        rosie_secure_zero(key_out, 32u);
+        return -1;
+    }
+    return 0;
+}
+
+/* Validate whether a non-RSE1 blob is legitimate legacy plaintext JSONL (for transparent
+ * migration when encryption is newly enabled). Rejects truncated RSE1 headers ("R", "RS",
+ * "RSE"), bit-flipped RSE1 envelopes, and binary garbage so encrypted stores still fail closed. */
+static bool is_legacy_plaintext_jsonl(const uint8_t *raw, size_t len) {
+    if (!raw || len < 2u) return false;
+    if (len >= 4u && memcmp(raw, "RSE1", 4u) == 0) return false;
+
+    size_t non_empty_lines = 0u;
+    size_t i = 0u;
+    while (i < len) {
+        size_t line_start = i;
+        while (i < len && raw[i] != '\n') {
+            uint8_t c = raw[i];
+            if (c == 0u || (c < 0x20u && c != '\r' && c != '\t')) return false;
+            i++;
+        }
+        size_t line_end = i;
+        if (i < len && raw[i] == '\n') i++;
+
+        while (line_start < line_end &&
+               (raw[line_start] == ' ' || raw[line_start] == '\t' || raw[line_start] == '\r')) {
+            line_start++;
+        }
+        while (line_end > line_start &&
+               (raw[line_end - 1u] == ' ' || raw[line_end - 1u] == '\t' || raw[line_end - 1u] == '\r')) {
+            line_end--;
+        }
+        if (line_start == line_end) continue;
+        if (raw[line_start] != '{' || raw[line_end - 1u] != '}') return false;
+        non_empty_lines++;
+    }
+    return non_empty_lines > 0u;
+}
+
 /* Tri-state read result so encrypted stores NEVER silently downgrade or overwrite on read error. */
 typedef enum {
     STORE_READ_OK = 0,
@@ -347,7 +889,28 @@ static StoreReadStatus store_read_text(RosieChatStore *st,
                     memcmp(raw, "RSE1", 4u) == 0);
 
     if (st->has_enc_key) {
-        /* Fail closed: never downgrade truncated or non-RSE1 files to plaintext when key is set. */
+        /* Transparent legacy plaintext JSONL read-compat: existing unencrypted user histories
+         * remain readable while all new writes are sealed with AES-256-GCM (`RSE1`).
+         * Truncated/corrupted `RSE1` envelopes and non-JSONL blobs ALWAYS fail closed! */
+        if (!has_rse1_magic && is_legacy_plaintext_jsonl(raw, raw_len)) {
+            char *txt = (char *)malloc(raw_len + 1u);
+            if (!txt) {
+                rosie_secure_zero(raw, raw_len);
+                free(raw);
+                return STORE_READ_ERR;
+            }
+            memcpy(txt, raw, raw_len);
+            txt[raw_len] = '\0';
+            rosie_secure_zero(raw, raw_len);
+            free(raw);
+            if (out_text) *out_text = txt;
+            else {
+                rosie_secure_zero(txt, raw_len);
+                free(txt);
+            }
+            if (out_len) *out_len = raw_len;
+            return STORE_READ_OK;
+        }
         if (!is_rse1) {
             if (raw && raw_len > 0u) rosie_secure_zero(raw, raw_len);
             free(raw);

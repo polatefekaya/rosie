@@ -28,6 +28,7 @@ bool rosie_win_settings_open(
 
 bool rosie_win_settings_is_open(void);
 void rosie_win_settings_request_close(void);
+void rosie_win_settings_close_sync(void);
 bool rosie_win_settings_tick(void);
 
 #ifdef __cplusplus

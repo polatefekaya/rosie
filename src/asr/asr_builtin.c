@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #endif
 #include "asr.h"
+#include "asr_daemon_common.h"
 
 #include "audio/audio.h"
 #include "compositor/compositor.h"
@@ -85,6 +86,7 @@ typedef struct {
 
     GThread           *worker;
     GThread           *preloader;
+    GThread           *unload_worker; /* off-main-thread idle VRAM unload (joined on teardown) */
 } BuiltinDaemon;
 
 /* Set while running inside `rosie daemon` so in-process calls (wake-word, auto-stop)
@@ -93,39 +95,7 @@ typedef struct {
 static BuiltinDaemon *g_local_daemon = NULL;
 
 VoxAsrState vox_asr_parse_state(const char *s) {
-    if (!s) return VOX_ASR_IDLE;
-    if (g_ascii_strcasecmp(s, "recording") == 0)    return VOX_ASR_RECORDING;
-    if (g_ascii_strcasecmp(s, "transcribing") == 0) return VOX_ASR_TRANSCRIBING;
-    if (g_ascii_strcasecmp(s, "stopped") == 0)      return VOX_ASR_STOPPED;
-    return VOX_ASR_IDLE;
-}
-
-static const char *state_to_str(VoxAsrState st) {
-    switch (st) {
-        case VOX_ASR_RECORDING:    return "recording";
-        case VOX_ASR_TRANSCRIBING: return "transcribing";
-        case VOX_ASR_STOPPED:      return "stopped";
-        case VOX_ASR_IDLE:
-        default:                   return "idle";
-    }
-}
-
-static void clone_config_into(VoxConfig *dst, const VoxConfig *src) {
-    vox_config_clear(dst);
-    g_autofree char *cfg_path = vox_config_default_path();
-    vox_config_load(dst, cfg_path, NULL, NULL);
-    if (!src) return;
-    dst->asr_max_duration_secs = src->asr_max_duration_secs;
-    dst->asr_threads           = src->asr_threads;
-    dst->asr_idle_unload_secs  = src->asr_idle_unload_secs;
-    dst->llm_idle_unload_secs  = src->llm_idle_unload_secs;
-    dst->asr_use_gpu           = src->asr_use_gpu;
-    dst->asr_on_demand_loading = src->asr_on_demand_loading;
-    dst->asr_restore_clipboard = src->asr_restore_clipboard;
-    if (src->asr_model) {
-        g_free(dst->asr_model);
-        dst->asr_model = g_strdup(src->asr_model);
-    }
+    return vox_asr_common_parse_state(s);
 }
 
 static void daemon_set_state(BuiltinDaemon *d, VoxAsrState next) {
@@ -135,7 +105,7 @@ static void daemon_set_state(BuiltinDaemon *d, VoxAsrState next) {
         d->last_activity_us = g_get_monotonic_time();
     }
     g_mutex_unlock(&d->lock);
-    vox_write_atomic(d->paths.state_file, state_to_str(next));
+    vox_write_atomic(d->paths.state_file, vox_asr_common_state_to_str(next));
 }
 
 static gboolean deliver_audio_level_main(gpointer userdata) {
@@ -144,13 +114,8 @@ static gboolean deliver_audio_level_main(gpointer userdata) {
     atomic_store(&d->level_pending, false);
 
     if (d->level_cb) {
-        int lo_b = atomic_load(&d->level_lo_bits);
-        int hi_b = atomic_load(&d->level_hi_bits);
-        int db_b = atomic_load(&d->level_db_bits);
         float lo = 0.0f, hi = 0.0f, db = -90.0f;
-        memcpy(&lo, &lo_b, sizeof(float));
-        memcpy(&hi, &hi_b, sizeof(float));
-        memcpy(&db, &db_b, sizeof(float));
+        vox_asr_common_load_level_bits(&d->level_lo_bits, &d->level_hi_bits, &d->level_db_bits, &lo, &hi, &db);
         d->level_cb(lo, hi, db, d->level_userdata);
     }
     return G_SOURCE_REMOVE;
@@ -170,16 +135,9 @@ static void on_builtin_pcm(const float *samples, size_t count, void *userdata) {
     BuiltinDaemon *d = (BuiltinDaemon *)userdata;
     if (!d || !samples || count == 0) return;
 
-    float lo = 0.0f, hi = 0.0f;
-    double sum_sq = 0.0;
-    for (size_t i = 0; i < count; i++) {
-        float s = samples[i];
-        if (s < lo) lo = s;
-        if (s > hi) hi = s;
-        sum_sq += (double)s * (double)s;
-    }
-    float rms = (float)sqrt(sum_sq / (double)count);
-    float db  = (rms > 1e-6f) ? (float)(20.0 * log10((double)rms)) : -90.0f;
+    float lo = 0.0f, hi = 0.0f, rms = 0.0f, db = -90.0f;
+    vox_asr_common_pcm_levels(samples, count, &lo, &hi, &rms, &db);
+    (void)rms;
 
     /* Forward PCM directly to live kinetic caption preview (zero duplicate mic capture!),
      * suppressed strictly when Auto-Hush is active on a sensitive window. */
@@ -192,13 +150,7 @@ static void on_builtin_pcm(const float *samples, size_t count, void *userdata) {
 
     /* Push waveform level to GTK main thread without overflowing the event queue. */
     if (d->level_cb) {
-        int lo_b = 0, hi_b = 0, db_b = 0;
-        memcpy(&lo_b, &lo, sizeof(float));
-        memcpy(&hi_b, &hi, sizeof(float));
-        memcpy(&db_b, &db, sizeof(float));
-        atomic_store(&d->level_lo_bits, lo_b);
-        atomic_store(&d->level_hi_bits, hi_b);
-        atomic_store(&d->level_db_bits, db_b);
+        vox_asr_common_store_level_bits(&d->level_lo_bits, &d->level_hi_bits, &d->level_db_bits, lo, hi, db);
         if (!atomic_exchange(&d->level_pending, true)) {
             g_idle_add_full(G_PRIORITY_DEFAULT, deliver_audio_level_main, d, NULL);
         }
@@ -209,19 +161,8 @@ static void on_builtin_pcm(const float *samples, size_t count, void *userdata) {
     bool trigger_chunk = false;
     g_mutex_lock(&d->lock);
     if (d->state == VOX_ASR_RECORDING) {
-        size_t avail = (d->pcm_len < d->max_samples) ? (d->max_samples - d->pcm_len) : 0;
-        size_t take  = MIN(count, avail);
-        if (take > 0) {
-            if (d->pcm_len + take > d->pcm_cap) {
-                size_t new_cap = d->pcm_cap ? d->pcm_cap * 2 : (size_t)(VOX_AUDIO_SAMPLE_RATE * BUILTIN_INIT_SECS);
-                while (new_cap < d->pcm_len + take) new_cap *= 2;
-                if (new_cap > d->max_samples) new_cap = d->max_samples;
-                d->pcm = g_renew(float, d->pcm, new_cap);
-                d->pcm_cap = new_cap;
-            }
-            memcpy(d->pcm + d->pcm_len, samples, take * sizeof(float));
-            d->pcm_len += take;
-        }
+        vox_asr_common_append_pcm(&d->pcm, &d->pcm_len, &d->pcm_cap,
+                                  d->max_samples, BUILTIN_INIT_SECS, samples, count);
         const size_t chunk_trig = (size_t)VOX_AUDIO_SAMPLE_RATE * BUILTIN_CHUNK_TRIGGER_SECS;
         if (!d->chunk_running && !d->chunk_queued &&
             d->pcm_len > d->committed_samples &&
@@ -534,7 +475,15 @@ static gpointer transcribe_worker_thread(gpointer arg) {
         fflush(stderr);
     }
 
+    /* C-07: NEVER learn/adapt owner voiceprint or mutate speakers.json during Auto-Hush or incognito! */
+    g_mutex_lock(&d->lock);
+    bool rec_hushed = d->recording_hushed;
+    g_mutex_unlock(&d->lock);
+    bool hushed    = rec_hushed || vox_asr_common_check_auto_hush(NULL, 0u);
+    bool incognito = vox_asr_common_is_incognito(&d->paths);
+
     bool should_learn_owner = (!atomic_load(&d->cancel_requested) &&
+                               !hushed && !incognito &&
                                raw_text && *raw_text &&
                                job->pcm && job->pcm_len >= (size_t)(VOX_AUDIO_SAMPLE_RATE * 2));
 
@@ -557,10 +506,7 @@ static gpointer transcribe_worker_thread(gpointer arg) {
             }
         }
     } else {
-        g_unlink(d->paths.live_preview);
-        g_unlink(d->paths.live_preview_json);
-        g_unlink(d->paths.stream_text);
-        g_unlink(d->paths.auto_submit);
+        vox_asr_common_unlink_ephemeral(&d->paths, true);
     }
 
     if (should_learn_owner) {
@@ -621,27 +567,21 @@ static bool builtin_start_recording_local(BuiltinDaemon *d) {
     atomic_store(&d->cancel_requested, false);
     g_mutex_unlock(&d->lock);
 
-    /* Check Auto-Hush on recording start before enabling live preview. */
-    VoxWindowContext hctx = {0};
-    vox_compositor_query_active(&hctx);
+    /* Check Auto-Hush & incognito on recording start before enabling live preview. */
     char hush_reason[64] = "";
-    bool is_hushed = rosie_privacy_is_sensitive_window(
-        hctx.app_class, hctx.title, hush_reason, sizeof(hush_reason)
-    );
-    vox_compositor_clear(&hctx);
-    if (is_hushed) {
-        fprintf(stderr, "rosie-privacy: auto-hush active on recording start (%s) — suppressing live preview/stream\n",
-                hush_reason[0] ? hush_reason : "sensitive window");
-        g_unlink(d->paths.live_preview);
-        g_unlink(d->paths.live_preview_json);
-        g_unlink(d->paths.stream_text);
+    bool is_hushed    = vox_asr_common_check_auto_hush(hush_reason, sizeof(hush_reason));
+    bool is_incognito = vox_asr_common_is_incognito(&d->paths);
+    if (is_hushed || is_incognito) {
+        fprintf(stderr, "rosie-privacy: auto-hush/incognito active on recording start (%s) — suppressing live preview/stream\n",
+                hush_reason[0] ? hush_reason : (is_incognito ? "incognito" : "sensitive window"));
+        vox_asr_common_unlink_ephemeral(&d->paths, is_hushed);
     }
     g_mutex_lock(&d->lock);
-    d->recording_hushed = is_hushed;
+    d->recording_hushed = is_hushed || is_incognito;
     g_mutex_unlock(&d->lock);
 
     /* Start live kinetic preview sharing our single mic capture stream (zero extra mic tap!). */
-    if (!is_hushed && d->preview && d->cfg.preview_enabled && vox_preview_backend()->start_external) {
+    if (!(is_hushed || is_incognito) && d->preview && d->cfg.preview_enabled && vox_preview_backend()->start_external) {
         vox_preview_backend()->start_external(d->preview, &d->cfg, &d->paths);
     }
 
@@ -723,6 +663,7 @@ static void builtin_cancel_recording_local(BuiltinDaemon *d) {
         d->last_activity_us = g_get_monotonic_time();
         g_mutex_unlock(&d->lock);
         if (cw) g_thread_join(cw);
+        vox_asr_common_unlink_ephemeral(&d->paths, true);
         vox_write_atomic(d->paths.state_file, "idle");
     }
 }
@@ -740,60 +681,50 @@ static void builtin_toggle_recording_local(BuiltinDaemon *d) {
     }
 }
 
+static void ctl_on_start(void *ctx)  { (void)builtin_start_recording_local((BuiltinDaemon *)ctx); }
+static void ctl_on_stop(void *ctx)   { builtin_stop_recording_local((BuiltinDaemon *)ctx); }
+static void ctl_on_toggle(void *ctx) { builtin_toggle_recording_local((BuiltinDaemon *)ctx); }
+static void ctl_on_cancel(void *ctx) { builtin_cancel_recording_local((BuiltinDaemon *)ctx); }
+
 static gboolean on_ctl_socket_accept(GIOChannel *src, GIOCondition cond, gpointer userdata) {
     (void)src;
     if (cond & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) return G_SOURCE_REMOVE;
     BuiltinDaemon *d = (BuiltinDaemon *)userdata;
-
-    for (;;) {
-        int cfd = accept4(d->srv_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            break;
-        }
-        struct pollfd pfd = { .fd = cfd, .events = POLLIN };
-        int pr = poll(&pfd, 1, 150);
-        if (pr > 0 && (pfd.revents & POLLIN)) {
-            char buf[64] = {0};
-            ssize_t n = read(cfd, buf, sizeof(buf) - 1);
-            if (n > 0) {
-                g_strstrip(buf);
-                if (g_strcmp0(buf, "start") == 0) {
-                    builtin_start_recording_local(d);
-                } else if (g_strcmp0(buf, "stop") == 0) {
-                    builtin_stop_recording_local(d);
-                } else if (g_strcmp0(buf, "toggle") == 0) {
-                    builtin_toggle_recording_local(d);
-                } else if (g_strcmp0(buf, "cancel") == 0) {
-                    builtin_cancel_recording_local(d);
-                }
-            }
-        }
-        ssize_t ignored = write(cfd, "ok\n", 3);
-        (void)ignored;
-        close(cfd);
-    }
+    static const VoxAsrCtlOps kOps = {
+        .on_start  = ctl_on_start,
+        .on_stop   = ctl_on_stop,
+        .on_toggle = ctl_on_toggle,
+        .on_cancel = ctl_on_cancel,
+    };
+    vox_asr_common_accept_ctl(d->srv_fd, &kOps, d);
     return G_SOURCE_CONTINUE;
 }
 
 static gpointer preloader_thread(gpointer arg) {
     BuiltinDaemon *d = (BuiltinDaemon *)arg;
-    if (!d || d->cfg.asr_on_demand_loading) return NULL;
-    g_autofree char *mpath = vox_whisper_resolve_model(d->cfg.asr_model);
-    if (!mpath || !g_file_test(mpath, G_FILE_TEST_EXISTS)) return NULL;
-    struct whisper_context *ctx = vox_whisper_ctx_lock_and_get(mpath, d->cfg.asr_use_gpu);
-    if (ctx) {
-        fprintf(stderr, "rosie: builtin ASR model preloaded (%s, gpu=%s)\n",
-                d->cfg.asr_model ? d->cfg.asr_model : "default",
-                d->cfg.asr_use_gpu ? "on" : "off");
-        fflush(stderr);
-        vox_whisper_ctx_unlock();
+    if (!d) return NULL;
+    VoxConfig snap = {0};
+    g_mutex_lock(&d->lock);
+    vox_config_clone(&snap, &d->cfg);
+    g_mutex_unlock(&d->lock);
+    if (!snap.asr_on_demand_loading) {
+        g_autofree char *mpath = vox_whisper_resolve_model(snap.asr_model);
+        if (mpath && g_file_test(mpath, G_FILE_TEST_EXISTS)) {
+            struct whisper_context *ctx = vox_whisper_ctx_lock_and_get(mpath, snap.asr_use_gpu);
+            if (ctx) {
+                fprintf(stderr, "rosie: builtin ASR model preloaded (%s, gpu=%s)\n",
+                        snap.asr_model ? snap.asr_model : "default",
+                        snap.asr_use_gpu ? "on" : "off");
+                fflush(stderr);
+                vox_whisper_ctx_unlock();
+            }
+            /* Also pre-warm built-in llama.cpp Gemma 4 asynchronously so even Dictation #1 is ~85-115 ms! */
+            if (!snap.llm_on_demand_loading && vox_llm_backend()->warmup) {
+                vox_llm_backend()->warmup(&snap);
+            }
+        }
     }
-    /* Also pre-warm built-in llama.cpp Gemma 4 asynchronously so even Dictation #1 is ~85-115 ms! */
-    if (!d->cfg.llm_on_demand_loading && vox_llm_backend()->warmup) {
-        vox_llm_backend()->warmup(&d->cfg);
-    }
+    vox_config_clear(&snap);
     return NULL;
 }
 
@@ -810,7 +741,7 @@ static void *builtin_daemon_start(
     g_mutex_init(&d->lock);
     vox_paths_init(&d->paths);
     (void)paths;
-    clone_config_into(&d->cfg, cfg);
+    vox_asr_common_clone_config(&d->cfg, cfg);
     d->preview          = preview;
     d->level_cb         = level_cb;
     d->level_userdata   = level_userdata;
@@ -818,22 +749,8 @@ static void *builtin_daemon_start(
     d->srv_fd           = -1;
     d->last_activity_us = g_get_monotonic_time();
 
-    g_unlink(d->paths.ctl_sock);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd >= 0) {
-        struct sockaddr_un addr = {0};
-        addr.sun_family = AF_UNIX;
-        g_strlcpy(addr.sun_path, d->paths.ctl_sock, sizeof(addr.sun_path));
-        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(fd, 16) == 0) {
-            chmod(d->paths.ctl_sock, 0600);
-            d->srv_fd = fd;
-            d->srv_chan = g_io_channel_unix_new(fd);
-            g_io_channel_set_close_on_unref(d->srv_chan, TRUE);
-            d->srv_watch_id = g_io_add_watch(d->srv_chan, G_IO_IN, on_ctl_socket_accept, d);
-        } else {
-            close(fd);
-        }
-    }
+    vox_asr_common_open_ctl_socket(d->paths.ctl_sock, on_ctl_socket_accept, d,
+                                   &d->srv_fd, &d->srv_chan, &d->srv_watch_id);
 
     vox_write_atomic(d->paths.state_file, "idle");
     g_local_daemon = d;
@@ -846,6 +763,25 @@ static void *builtin_daemon_start(
     return d;
 }
 
+typedef struct {
+    bool unload_asr;
+    bool unload_llm;
+} BuiltinUnloadJob;
+
+static gpointer builtin_idle_unload_thread(gpointer arg) {
+    BuiltinUnloadJob *uj = (BuiltinUnloadJob *)arg;
+    if (uj->unload_asr) {
+        vox_whisper_ctx_unload();
+        fprintf(stderr, "rosie: idle VRAM auto-unload freed Whisper model\n");
+    }
+    if (uj->unload_llm && vox_llm_backend()->unload) {
+        vox_llm_backend()->unload();
+        fprintf(stderr, "rosie: idle VRAM auto-unload freed LLM model\n");
+    }
+    g_free(uj);
+    return NULL;
+}
+
 /* Optional idle VRAM eviction timer (runs ONLY when idle_unload_secs > 0 in config.toml). */
 static gboolean on_idle_unload_tick(gpointer userdata) {
     BuiltinDaemon *d = (BuiltinDaemon *)userdata;
@@ -854,6 +790,7 @@ static gboolean on_idle_unload_tick(gpointer userdata) {
     int64_t now = g_get_monotonic_time();
     bool unload_asr = false;
     bool unload_llm = false;
+    GThread *old_uw = NULL;
 
     g_mutex_lock(&d->lock);
     if (d->state == VOX_ASR_IDLE && d->last_activity_us > 0) {
@@ -868,16 +805,19 @@ static gboolean on_idle_unload_tick(gpointer userdata) {
             d->llm_unloaded_idle = true;
             unload_llm = true;
         }
+        if (unload_asr || unload_llm) {
+            old_uw = d->unload_worker;
+            d->unload_worker = NULL;
+        }
     }
     g_mutex_unlock(&d->lock);
 
-    if (unload_asr) {
-        vox_whisper_ctx_unload();
-        fprintf(stderr, "rosie: idle VRAM auto-unload freed Whisper model\n");
-    }
-    if (unload_llm && vox_llm_backend()->unload) {
-        vox_llm_backend()->unload();
-        fprintf(stderr, "rosie: idle VRAM auto-unload freed LLM model\n");
+    if (old_uw) g_thread_join(old_uw);
+    if (unload_asr || unload_llm) {
+        BuiltinUnloadJob *uj = g_new0(BuiltinUnloadJob, 1);
+        uj->unload_asr = unload_asr;
+        uj->unload_llm = unload_llm;
+        d->unload_worker = g_thread_new("rosie-asr-unload", builtin_idle_unload_thread, uj);
     }
     return G_SOURCE_CONTINUE;
 }
@@ -895,9 +835,13 @@ static void sync_idle_unload_timer(BuiltinDaemon *d) {
 static void builtin_daemon_reload(void *handle, const VoxConfig *cfg) {
     BuiltinDaemon *d = (BuiltinDaemon *)handle;
     if (!d || !cfg) return;
+    VoxConfig next = {0};
+    vox_asr_common_clone_config(&next, cfg);
     g_mutex_lock(&d->lock);
-    clone_config_into(&d->cfg, cfg);
+    VoxConfig old = d->cfg;
+    d->cfg = next;
     g_mutex_unlock(&d->lock);
+    vox_config_clear(&old);
     sync_idle_unload_timer(d);
 }
 
@@ -913,20 +857,15 @@ static void builtin_daemon_stop(void *handle) {
 
     builtin_cancel_recording_local(d);
 
-    if (d->srv_watch_id) {
-        g_source_remove(d->srv_watch_id);
-        d->srv_watch_id = 0;
-    }
-    if (d->srv_chan) {
-        g_io_channel_shutdown(d->srv_chan, FALSE, NULL);
-        g_io_channel_unref(d->srv_chan);
-        d->srv_chan = NULL;
-    }
-    g_unlink(d->paths.ctl_sock);
+    vox_asr_common_close_ctl_socket(d->paths.ctl_sock, &d->srv_chan, &d->srv_watch_id);
 
     if (d->preloader) {
         g_thread_join(d->preloader);
         d->preloader = NULL;
+    }
+    if (d->unload_worker) {
+        g_thread_join(d->unload_worker);
+        d->unload_worker = NULL;
     }
     if (d->chunk_worker) {
         g_thread_join(d->chunk_worker);
@@ -951,32 +890,7 @@ static void builtin_daemon_stop(void *handle) {
 
 /* Client RPC helper used by CLI subcommands (`rosie pause`, `rosie edit`) -> ~0.1 ms! */
 static bool send_ctl_cmd(const char *cmd) {
-    VoxPaths p = {0};
-    vox_paths_init(&p);
-
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        vox_paths_clear(&p);
-        return false;
-    }
-
-    struct sockaddr_un addr = {0};
-    addr.sun_family = AF_UNIX;
-    g_strlcpy(addr.sun_path, p.ctl_sock, sizeof(addr.sun_path));
-    vox_paths_clear(&p);
-
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return false;
-    }
-
-    g_autofree char *msg = g_strdup_printf("%s\n", cmd);
-    ssize_t nw = write(fd, msg, strlen(msg));
-    char ack[16] = {0};
-    ssize_t nr = read(fd, ack, sizeof(ack) - 1);
-    (void)nr;
-    close(fd);
-    return nw > 0;
+    return vox_asr_common_send_ctl_cmd(cmd);
 }
 
 static VoxAsrState builtin_get_state(const VoxPaths *paths) {

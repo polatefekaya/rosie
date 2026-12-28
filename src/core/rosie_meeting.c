@@ -7,6 +7,7 @@
 #include "rosie_meeting.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,9 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 /* =========================================================================
@@ -178,6 +182,12 @@ char *rosie_meeting_vault_dir(const RosieConfig *cfg) {
     char *data = rosie_user_data_dir();
     char *dir = rosie_fs_join3(data, "rosie", "meetings");
     free(data);
+#ifndef _WIN32
+    if (dir) {
+        (void)rosie_fs_mkdir_p(dir);
+        (void)chmod(dir, (mode_t)0700);
+    }
+#endif
     return dir;
 }
 
@@ -254,7 +264,27 @@ static bool append_jsonl_line(const char *vault_dir, const char *id, const char 
     rosie_fs_mkdir_p(vault_dir);
     char *path = rosie_meeting_jsonl_path(vault_dir, id);
     if (!path) return false;
-    FILE *fp = fopen(path, "ab");
+    FILE *fp = NULL;
+#ifndef _WIN32
+    {
+        int oflags = O_WRONLY | O_CREAT | O_APPEND;
+#  ifdef O_NOFOLLOW
+        oflags |= O_NOFOLLOW;
+#  endif
+#  ifdef O_CLOEXEC
+        oflags |= O_CLOEXEC;
+#  endif
+        int fd = -1;
+        do { fd = open(path, oflags, (mode_t)0600); } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) {
+            (void)fchmod(fd, (mode_t)0600);
+            fp = fdopen(fd, "ab");
+            if (!fp) close(fd);
+        }
+    }
+#else
+    fp = fopen(path, "ab");
+#endif
     free(path);
     if (!fp) return false;
     size_t len = strlen(line);
@@ -262,6 +292,107 @@ static bool append_jsonl_line(const char *vault_dir, const char *id, const char 
     fflush(fp);
     fclose(fp);
     return ok;
+}
+
+typedef struct {
+    char  *norm;
+    size_t start_off;
+    size_t end_off;
+} OverlapTok;
+
+static size_t split_overlap_tokens(const char *s, OverlapTok *out, size_t max_tok) {
+    if (!s || !out || max_tok == 0u) return 0u;
+    size_t n = 0u;
+    const char *p = s;
+    while (*p && n < max_tok) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *ws = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        const char *we = p;
+
+        /* Normalize UTF-8 lowercase alphanumeric core of token (strips punctuation). */
+        char *raw = rosie_strndup(ws, (size_t)(we - ws));
+        char *low = raw ? rosie_utf8_tolower(raw) : NULL;
+        free(raw);
+        if (!low) continue;
+
+        RosieStr norm;
+        rosie_str_init(&norm, strlen(low) + 4u);
+        const char *q = low;
+        uint32_t cp = 0u;
+        while ((cp = rosie_utf8_next(&q)) != 0u) {
+            if (rosie_unichar_is_alnum(cp)) rosie_str_append_utf8(&norm, cp);
+        }
+        free(low);
+
+        char *nt = rosie_str_take(&norm);
+        if (nt && nt[0]) {
+            out[n].norm      = nt;
+            out[n].start_off = (size_t)(ws - s);
+            out[n].end_off   = (size_t)(we - s);
+            n++;
+        } else {
+            free(nt);
+        }
+    }
+    return n;
+}
+
+/* H-13: Deduplicate 1..12 repeated boundary words caused by 1.2 s chunker pre-roll. */
+char *rosie_meeting_strip_overlap_prefix(
+    const char *prev_text,
+    const char *next_text,
+    bool        temporal_overlap
+) {
+    if (!next_text) return rosie_strdup("");
+    if (!prev_text || !*prev_text || !*next_text) return rosie_strdup(next_text);
+
+    OverlapTok prev_toks[128];
+    OverlapTok next_toks[128];
+    size_t np = split_overlap_tokens(prev_text, prev_toks, ROSIE_ARRAY_LEN(prev_toks));
+    size_t nn = split_overlap_tokens(next_text, next_toks, ROSIE_ARRAY_LEN(next_toks));
+
+    size_t max_k = 12u;
+    if (np < max_k) max_k = np;
+    if (nn < max_k) max_k = nn;
+
+    size_t best_k = 0u;
+    for (size_t k = max_k; k >= 1u; k--) {
+        if (k == 1u) {
+            /* Single-word dedup requires genuine temporal overlap AND a >= 4-byte word
+             * so intentional short replies ("Yes. Yes.") are never stripped. */
+            if (!temporal_overlap || strlen(next_toks[0].norm) < 4u) break;
+        }
+        bool match = true;
+        for (size_t i = 0u; i < k; i++) {
+            if (strcmp(prev_toks[np - k + i].norm, next_toks[i].norm) != 0) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            best_k = k;
+            break;
+        }
+    }
+
+    char *result = NULL;
+    if (best_k == 0u) {
+        result = rosie_strdup(next_text);
+    } else if (best_k >= nn) {
+        result = rosie_strdup("");
+    } else {
+        const char *rem = next_text + next_toks[best_k - 1u].end_off;
+        while (*rem && (isspace((unsigned char)*rem) || *rem == ',' || *rem == ';' || *rem == '-')) {
+            rem++;
+        }
+        result = rosie_strdup(rem);
+    }
+
+    for (size_t i = 0u; i < np; i++) free(prev_toks[i].norm);
+    for (size_t i = 0u; i < nn; i++) free(next_toks[i].norm);
+    return result;
 }
 
 bool rosie_meeting_create(
@@ -339,19 +470,57 @@ bool rosie_meeting_append_segment(
     const char         *text
 ) {
     if (!vault_dir || !r || !r->id || !text || !*text) return false;
+
+    const char *eff_speaker = (speaker && *speaker) ? speaker : "Other";
+    int64_t eff_off = offset_ms < 0 ? 0 : offset_ms;
+    int64_t eff_dur = duration_ms < 0 ? 0 : duration_ms;
+
+    /* H-13: Deduplicate repeated boundary words against the immediately preceding same-speaker
+     * segment when chunks overlap (1.2 s pre-roll) or abut cleanly (< 2.5 s gap). */
+    char *deduped = NULL;
+    const char *use_text = text;
+    if (r->segments.len > 0u) {
+        const RosieMeetingSegment *prev = NULL;
+        for (size_t i = r->segments.len; i > 0u; i--) {
+            const RosieMeetingSegment *cand = (const RosieMeetingSegment *)r->segments.items[i - 1u];
+            if (!cand || !cand->text || !cand->speaker) continue;
+            if (rosie_str_ieq(cand->speaker, eff_speaker)) {
+                prev = cand;
+                break;
+            }
+            if (r->segments.len - i >= 2u) break;
+        }
+        if (prev) {
+            int64_t prev_end = prev->offset_ms + prev->duration_ms;
+            bool temporal_overlap = (eff_off < prev_end + 300);
+            bool adjacent = (eff_off >= prev->offset_ms - 500 && eff_off <= prev_end + 2500);
+            if (adjacent) {
+                deduped = rosie_meeting_strip_overlap_prefix(prev->text, text, temporal_overlap);
+                if (deduped) {
+                    rosie_str_trim_inplace(deduped);
+                    if (!deduped[0]) {
+                        free(deduped);
+                        return true; /* Entire chunk was duplicate overlap pre-roll */
+                    }
+                    use_text = deduped;
+                }
+            }
+        }
+    }
+
     RosieMeetingSegment *seg = (RosieMeetingSegment *)calloc(1, sizeof(RosieMeetingSegment));
-    if (!seg) return false;
-    seg->offset_ms   = offset_ms < 0 ? 0 : offset_ms;
-    seg->duration_ms = duration_ms < 0 ? 0 : duration_ms;
-    seg->speaker     = rosie_strdup((speaker && *speaker) ? speaker : "Other");
-    seg->text        = rosie_strdup(text);
+    if (!seg) { free(deduped); return false; }
+    seg->offset_ms   = eff_off;
+    seg->duration_ms = eff_dur;
+    seg->speaker     = rosie_strdup(eff_speaker);
+    seg->text        = deduped ? deduped : rosie_strdup(use_text);
     rosie_vec_push(&r->segments, seg);
     if (seg->offset_ms + seg->duration_ms > r->duration_ms) {
         r->duration_ms = seg->offset_ms + seg->duration_ms;
     }
 
     RosieStr line;
-    rosie_str_init(&line, strlen(text) + 128);
+    rosie_str_init(&line, strlen(seg->text) + 128);
     rosie_str_append_fmt(&line, "{\"type\":\"seg\",\"ms\":%lld,\"dur\":%lld,\"speaker\":",
                          (long long)seg->offset_ms, (long long)seg->duration_ms);
     append_json_str(&line, seg->speaker);
@@ -1154,27 +1323,100 @@ char *rosie_meeting_build_summary_user(const RosieMeetingRecord *r) {
     }
 
     rosie_str_append(&s, "=== TRANSCRIPT ===\n");
-    /* Keep within ~24 KB (~6K tokens) so Gemma 4 E4B fits comfortably in local context */
-    size_t budget = 24000;
-    size_t start_idx = 0;
-    size_t total_chars = 0;
-    for (size_t i = r->segments.len; i > 0; i--) {
-        const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i - 1];
-        size_t need = strlen(seg->text) + 28;
-        if (total_chars + need > budget) {
-            start_idx = i;
-            break;
-        }
-        total_chars += need;
-    }
-    if (start_idx > 0) {
-        rosie_str_append(&s, "[...earlier segments omitted for context length...]\n");
-    }
-    for (size_t i = start_idx; i < r->segments.len; i++) {
+    /* H-13: Keep within ~24 KB (~6K tokens) WITHOUT silently dropping meeting openings!
+     * For short/medium meetings (<= 24 KB), include every segment chronologically.
+     * For long meetings (> 24 KB), allocate Head (25% opening) + Middle (40% key moments &
+     * evenly spaced chronological anchors) + Tail (35% closing decisions/actions). */
+    const size_t budget = 24000u;
+    size_t nseg = r->segments.len;
+    size_t total_all = 0u;
+    for (size_t i = 0u; i < nseg; i++) {
         const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
-        char tb[24];
-        rosie_meeting_fmt_time(seg->offset_ms, tb, sizeof(tb));
-        rosie_str_append_fmt(&s, "[%s] %s: %s\n", tb, seg->speaker, seg->text);
+        total_all += strlen(seg->text) + 28u;
+    }
+
+    if (total_all <= budget || nseg == 0u) {
+        for (size_t i = 0u; i < nseg; i++) {
+            const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+            char tb[24];
+            rosie_meeting_fmt_time(seg->offset_ms, tb, sizeof(tb));
+            rosie_str_append_fmt(&s, "[%s] %s: %s\n", tb, seg->speaker, seg->text);
+        }
+    } else {
+        bool *sel = (bool *)calloc(nseg, sizeof(bool));
+        if (sel) {
+            const size_t head_budget = (budget * 25u) / 100u; /* ~6,000 B opening context */
+            const size_t tail_budget = (budget * 35u) / 100u; /* ~8,400 B closing wrap-up */
+            const size_t mid_budget  = budget - head_budget - tail_budget; /* ~9,600 B middle */
+
+            size_t head_used = 0u;
+            size_t head_end = 0u;
+            for (size_t i = 0u; i < nseg; i++) {
+                const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                size_t need = strlen(seg->text) + 28u;
+                if (head_used > 0u && head_used + need > head_budget) break;
+                sel[i] = true;
+                head_used += need;
+                head_end = i + 1u;
+            }
+
+            size_t tail_used = 0u;
+            size_t tail_start = nseg;
+            for (size_t i = nseg; i > head_end; i--) {
+                const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i - 1u];
+                size_t need = strlen(seg->text) + 28u;
+                if (tail_used > 0u && tail_used + need > tail_budget) break;
+                sel[i - 1u] = true;
+                tail_used += need;
+                tail_start = i - 1u;
+            }
+
+            /* Middle pass 1: prioritize high-signal key moments (decisions, deadlines, commitments) */
+            size_t mid_used = 0u;
+            for (size_t i = head_end; i < tail_start; i++) {
+                const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                if (!rosie_meeting_detect_key_moment(seg->text)) continue;
+                size_t need = strlen(seg->text) + 28u;
+                if (mid_used + need > mid_budget) continue;
+                sel[i] = true;
+                mid_used += need;
+            }
+
+            /* Middle pass 2: evenly spaced chronological anchors across remaining middle budget */
+            size_t mid_span = (tail_start > head_end) ? (tail_start - head_end) : 0u;
+            if (mid_span > 0u && mid_used + 80u < mid_budget) {
+                size_t stride = mid_span / 24u;
+                if (stride < 1u) stride = 1u;
+                for (size_t i = head_end; i < tail_start; i += stride) {
+                    if (sel[i]) continue;
+                    const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                    size_t need = strlen(seg->text) + 28u;
+                    if (mid_used + need > mid_budget) break;
+                    sel[i] = true;
+                    mid_used += need;
+                }
+            }
+
+            size_t omitted = 0u;
+            for (size_t i = 0u; i < nseg; i++) {
+                if (!sel[i]) {
+                    omitted++;
+                    continue;
+                }
+                if (omitted > 0u) {
+                    rosie_str_append_fmt(&s, "[...%zu middle segments omitted for context length...]\n", omitted);
+                    omitted = 0u;
+                }
+                const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                char tb[24];
+                rosie_meeting_fmt_time(seg->offset_ms, tb, sizeof(tb));
+                rosie_str_append_fmt(&s, "[%s] %s: %s\n", tb, seg->speaker, seg->text);
+            }
+            if (omitted > 0u) {
+                rosie_str_append_fmt(&s, "[...%zu segments omitted for context length...]\n", omitted);
+            }
+            free(sel);
+        }
     }
     return rosie_str_take(&s);
 }
@@ -1458,27 +1700,146 @@ char *rosie_meeting_build_qa_user_at(
     }
     rosie_str_append(&s, "=== TRANSCRIPT ===\n");
     if (r && r->segments.len > 0) {
-        /* Cap transcript portion at 20 KB newest-first so 1-hour calls never overflow local LLM ctx! */
         const size_t budget = 20000u;
-        size_t start_idx = r->segments.len;
-        size_t acc = 0u;
-        for (size_t i = r->segments.len; i > 0; i--) {
-            const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i - 1];
-            if (seg->offset_ms + seg->duration_ms < cutoff) break;
-            size_t need = strlen(seg->text) + 32u;
-            if (acc + need > budget && start_idx < r->segments.len) break;
-            acc += need;
-            start_idx = i - 1;
-        }
-        if (start_idx > 0 && cutoff == 0) {
-            rosie_str_append(&s, "[...earlier segments omitted for context length...]\n");
-        }
-        for (size_t i = start_idx; i < r->segments.len; i++) {
-            const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
-            if (seg->offset_ms + seg->duration_ms < cutoff) continue;
-            char tb[24];
-            rosie_meeting_fmt_time(seg->offset_ms, tb, sizeof(tb));
-            rosie_str_append_fmt(&s, "[%s] %s: %s\n", tb, seg->speaker, seg->text);
+        size_t nseg = r->segments.len;
+        if (cutoff > 0) {
+            /* Recent-window Q&A ("What did I miss?"): keep trailing segments since cutoff up to 20 KB */
+            size_t start_idx = nseg;
+            size_t acc = 0u;
+            for (size_t i = nseg; i > 0u; i--) {
+                const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i - 1u];
+                if (seg->offset_ms + seg->duration_ms < cutoff) break;
+                size_t need = strlen(seg->text) + 32u;
+                if (acc + need > budget && start_idx < nseg) break;
+                acc += need;
+                start_idx = i - 1u;
+            }
+            for (size_t i = start_idx; i < nseg; i++) {
+                const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                if (seg->offset_ms + seg->duration_ms < cutoff) continue;
+                char tb[24];
+                rosie_meeting_fmt_time(seg->offset_ms, tb, sizeof(tb));
+                rosie_str_append_fmt(&s, "[%s] %s: %s\n", tb, seg->speaker, seg->text);
+            }
+        } else {
+            /* H-13: Full-meeting Vault Q&A preserves opening context + keyword-retrieved matches
+             * across the ENTIRE timeline + closing context when transcript > 20 KB! */
+            size_t total_all = 0u;
+            for (size_t i = 0u; i < nseg; i++) {
+                const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                total_all += strlen(seg->text) + 32u;
+            }
+            if (total_all <= budget) {
+                for (size_t i = 0u; i < nseg; i++) {
+                    const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                    char tb[24];
+                    rosie_meeting_fmt_time(seg->offset_ms, tb, sizeof(tb));
+                    rosie_str_append_fmt(&s, "[%s] %s: %s\n", tb, seg->speaker, seg->text);
+                }
+            } else {
+                bool *sel = (bool *)calloc(nseg, sizeof(bool));
+                int  *scores = (int *)calloc(nseg, sizeof(int));
+                if (sel && scores) {
+                    size_t used = 0u;
+                    /* 1. Opening context (~3.5 KB from segment 0 forward) */
+                    const size_t head_cap = 3500u;
+                    for (size_t i = 0u; i < nseg; i++) {
+                        const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                        size_t need = strlen(seg->text) + 32u;
+                        if (used > 0u && used + need > head_cap) break;
+                        sel[i] = true;
+                        used += need;
+                    }
+                    /* 2. Closing context (~5.5 KB from the end backwards) */
+                    const size_t tail_cap = 5500u;
+                    size_t tail_used = 0u;
+                    for (size_t i = nseg; i > 0u; i--) {
+                        if (sel[i - 1u]) break;
+                        const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i - 1u];
+                        size_t need = strlen(seg->text) + 32u;
+                        if (tail_used > 0u && tail_used + need > tail_cap) break;
+                        sel[i - 1u] = true;
+                        tail_used += need;
+                        used += need;
+                    }
+                    /* 3. Query-relevant retrieval across the full timeline (~11 KB remaining) */
+                    char *qlow = (question && *question) ? rosie_utf8_tolower(question) : NULL;
+                    char *qtoks[16];
+                    size_t n_qt = 0u;
+                    if (qlow) {
+                        char *qp = qlow;
+                        while (*qp && n_qt < 16u) {
+                            while (*qp && (isspace((unsigned char)*qp) || ispunct((unsigned char)*qp))) qp++;
+                            if (!*qp) break;
+                            char *ts = qp;
+                            while (*qp && !isspace((unsigned char)*qp) && !ispunct((unsigned char)*qp)) qp++;
+                            if (*qp) *qp++ = '\0';
+                            if (strlen(ts) >= 3u) qtoks[n_qt++] = ts;
+                        }
+                    }
+                    for (size_t i = 0u; i < nseg; i++) {
+                        if (sel[i]) continue;
+                        const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                        int sc = 0;
+                        for (size_t t = 0u; t < n_qt; t++) {
+                            if (haystack_contains_ci(seg->text, qtoks[t])) sc += 3;
+                            if (haystack_contains_ci(seg->speaker, qtoks[t])) sc += 2;
+                        }
+                        if (rosie_meeting_detect_key_moment(seg->text)) sc += 1;
+                        scores[i] = sc;
+                    }
+                    free(qlow);
+
+                    /* Greedily pick highest-scoring remaining segments (plus +/-1 neighbor context) */
+                    while (used + 64u < budget) {
+                        size_t best_i = nseg;
+                        int best_sc = 0;
+                        for (size_t i = 0u; i < nseg; i++) {
+                            if (!sel[i] && scores[i] > best_sc) {
+                                best_sc = scores[i];
+                                best_i = i;
+                            }
+                        }
+                        if (best_i >= nseg) break;
+                        const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[best_i];
+                        size_t need = strlen(seg->text) + 32u;
+                        scores[best_i] = -1;
+                        if (used + need > budget) continue;
+                        sel[best_i] = true;
+                        used += need;
+                        /* Pull immediate next segment as reply context if room allows */
+                        if (best_i + 1u < nseg && !sel[best_i + 1u]) {
+                            const RosieMeetingSegment *nxt = (const RosieMeetingSegment *)r->segments.items[best_i + 1u];
+                            size_t nneed = strlen(nxt->text) + 32u;
+                            if (used + nneed <= budget) {
+                                sel[best_i + 1u] = true;
+                                used += nneed;
+                            }
+                        }
+                    }
+
+                    size_t omitted = 0u;
+                    for (size_t i = 0u; i < nseg; i++) {
+                        if (!sel[i]) {
+                            omitted++;
+                            continue;
+                        }
+                        if (omitted > 0u) {
+                            rosie_str_append_fmt(&s, "[...%zu segments omitted for context length...]\n", omitted);
+                            omitted = 0u;
+                        }
+                        const RosieMeetingSegment *seg = (const RosieMeetingSegment *)r->segments.items[i];
+                        char tb[24];
+                        rosie_meeting_fmt_time(seg->offset_ms, tb, sizeof(tb));
+                        rosie_str_append_fmt(&s, "[%s] %s: %s\n", tb, seg->speaker, seg->text);
+                    }
+                    if (omitted > 0u) {
+                        rosie_str_append_fmt(&s, "[...%zu segments omitted for context length...]\n", omitted);
+                    }
+                }
+                free(sel);
+                free(scores);
+            }
         }
     }
     rosie_str_append(&s, "\nQUESTION: ");

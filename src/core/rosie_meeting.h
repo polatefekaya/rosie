@@ -75,6 +75,15 @@ bool rosie_meeting_create(
     RosieMeetingRecord     *out
 );
 
+/* Strip 1..12 overlapping words repeated at the boundary between `prev_text` and `next_text`
+ * (caused by the 1.2 s chunker pre-roll on hard-cut monologue boundaries).
+ * Returns a newly allocated deduplicated string (caller frees with `free()`, may be empty ""). */
+char *rosie_meeting_strip_overlap_prefix(
+    const char *prev_text,
+    const char *next_text,
+    bool        temporal_overlap
+);
+
 /* Crash-safe incremental append helpers (append 1 JSONL line + sync Obsidian .md atomically). */
 bool rosie_meeting_append_segment(
     const char         *vault_dir,

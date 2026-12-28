@@ -31,6 +31,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -51,22 +52,51 @@
 #include <psa/crypto.h>
 #endif
 
-static _Atomic bool g_net_inited = false;
+static _Atomic bool g_net_init_ok = false;
+
+#ifdef _WIN32
+static INIT_ONCE g_net_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK win_net_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        atomic_store_explicit(&g_net_init_ok, false, memory_order_release);
+        return TRUE;
+    }
+#ifdef ROSIE_HAS_TLS
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        atomic_store_explicit(&g_net_init_ok, false, memory_order_release);
+        return TRUE;
+    }
+#endif
+    atomic_store_explicit(&g_net_init_ok, true, memory_order_release);
+    return TRUE;
+}
 
 bool rosie_net_init(void) {
-    if (atomic_load_explicit(&g_net_inited, memory_order_acquire)) return true;
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
-#else
-    signal(SIGPIPE, SIG_IGN);
-#endif
-#ifdef ROSIE_HAS_TLS
-    if (psa_crypto_init() != PSA_SUCCESS) return false;
-#endif
-    atomic_store_explicit(&g_net_inited, true, memory_order_release);
-    return true;
+    (void)InitOnceExecuteOnce(&g_net_once, win_net_init_once, NULL, NULL);
+    return atomic_load_explicit(&g_net_init_ok, memory_order_acquire);
 }
+#else
+static pthread_once_t g_net_once = PTHREAD_ONCE_INIT;
+
+static void posix_net_init_once(void) {
+    signal(SIGPIPE, SIG_IGN);
+#ifdef ROSIE_HAS_TLS
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        atomic_store_explicit(&g_net_init_ok, false, memory_order_release);
+        return;
+    }
+#endif
+    atomic_store_explicit(&g_net_init_ok, true, memory_order_release);
+}
+
+bool rosie_net_init(void) {
+    (void)pthread_once(&g_net_once, posix_net_init_once);
+    return atomic_load_explicit(&g_net_init_ok, memory_order_acquire);
+}
+#endif
 
 bool rosie_tls_available(void) {
 #ifdef ROSIE_HAS_TLS
@@ -137,17 +167,16 @@ bool rosie_tls_const_time_eq(const char *a, const char *b) {
     if (!a || !b) return false;
     size_t la = strlen(a);
     size_t lb = strlen(b);
-    size_t max_len = (la > lb) ? la : lb;
-    volatile uint8_t diff = (uint8_t)(la ^ lb);
-    for (size_t i = 0; i < max_len; i++) {
-        uint8_t ca = (i < la) ? (uint8_t)a[i] : 0u;
-        uint8_t cb = (i < lb) ? (uint8_t)b[i] : 0u;
-        /* Case-insensitive hex-safe compare for ASCII A-F vs a-f? Keep exact for tokens;
-         * pins are normalized to lowercase before comparison.
-         */
-        diff |= (uint8_t)(ca ^ cb);
-    }
-    return diff == 0 && la > 0;
+    /* Hash both strings with SHA-256 and compare fixed 32-byte digests in constant time so
+     * probing varying lengths never creates a max(la, lb) timing inflection leaking secret length. */
+    uint8_t da[ROSIE_SHA256_BYTES];
+    uint8_t db[ROSIE_SHA256_BYTES];
+    rosie_sha256((const uint8_t *)a, la, da);
+    rosie_sha256((const uint8_t *)b, lb, db);
+    bool eq = rosie_ct_memeq(da, db, ROSIE_SHA256_BYTES);
+    rosie_secure_zero(da, sizeof(da));
+    rosie_secure_zero(db, sizeof(db));
+    return eq && (la > 0u) && (lb > 0u);
 }
 
 /* ---------- Cross-platform socket primitives ---------- */
@@ -201,6 +230,15 @@ void rosie_sock_close(RosieSocket fd) {
     closesocket((SOCKET)fd);
 #else
     close(fd);
+#endif
+}
+
+void rosie_sock_shutdown(RosieSocket fd) {
+    if (fd == ROSIE_INVALID_SOCKET) return;
+#ifdef _WIN32
+    (void)shutdown((SOCKET)fd, SD_BOTH);
+#else
+    (void)shutdown(fd, SHUT_RDWR);
 #endif
 }
 
@@ -525,20 +563,43 @@ char *rosie_tls_default_cert_dir(void) {
 
 #ifdef ROSIE_HAS_TLS
 
+/* Branchless ASCII hex lowercase normalization + SHA-256 digest compare (no length/branch leak). */
+static uint8_t ct_ascii_hex_lower(uint8_t c) {
+    uint32_t ge_a = (~((uint32_t)c - (uint32_t)'A') >> 31) & 1u;
+    uint32_t le_f = (~((uint32_t)'F' - (uint32_t)c) >> 31) & 1u;
+    uint8_t  mask = (uint8_t)(0u - (uint8_t)(ge_a & le_f));
+    return (uint8_t)(c | (mask & 0x20u));
+}
+
 static bool const_time_hex_eq(const char *a, const char *b) {
     if (!a || !b) return false;
     size_t la = strlen(a);
     size_t lb = strlen(b);
-    size_t max_len = (la > lb) ? la : lb;
-    volatile uint8_t diff = (uint8_t)(la ^ lb);
-    for (size_t i = 0; i < max_len; i++) {
-        uint8_t ca = (i < la) ? (uint8_t)a[i] : 0u;
-        uint8_t cb = (i < lb) ? (uint8_t)b[i] : 0u;
-        if (ca >= 'A' && ca <= 'F') ca = (uint8_t)(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'F') cb = (uint8_t)(cb - 'A' + 'a');
-        diff |= (uint8_t)(ca ^ cb);
+    uint8_t norm_a[128];
+    uint8_t norm_b[128];
+    uint8_t *pa = (la <= sizeof(norm_a)) ? norm_a : (uint8_t *)malloc(la);
+    uint8_t *pb = (lb <= sizeof(norm_b)) ? norm_b : (uint8_t *)malloc(lb);
+    if (!pa || !pb) {
+        if (pa && pa != norm_a) free(pa);
+        if (pb && pb != norm_b) free(pb);
+        return false;
     }
-    return diff == 0 && la > 0;
+    for (size_t i = 0; i < la; i++) pa[i] = ct_ascii_hex_lower((uint8_t)a[i]);
+    for (size_t i = 0; i < lb; i++) pb[i] = ct_ascii_hex_lower((uint8_t)b[i]);
+
+    uint8_t da[ROSIE_SHA256_BYTES];
+    uint8_t db[ROSIE_SHA256_BYTES];
+    rosie_sha256(pa, la, da);
+    rosie_sha256(pb, lb, db);
+    bool eq = rosie_ct_memeq(da, db, ROSIE_SHA256_BYTES);
+
+    rosie_secure_zero(da, sizeof(da));
+    rosie_secure_zero(db, sizeof(db));
+    rosie_secure_zero(pa, la);
+    rosie_secure_zero(pb, lb);
+    if (pa != norm_a) free(pa);
+    if (pb != norm_b) free(pb);
+    return eq && (la > 0u) && (lb > 0u);
 }
 
 struct RosieTlsServerCtx {
@@ -558,9 +619,11 @@ struct RosieTlsClientCtx {
 
 struct RosieTlsConn {
     mbedtls_ssl_context ssl;
+    RosieMutex          io_mu; /* serializes all mbedtls_ssl_* calls across threads */
     RosieSocket         fd;
     bool                is_server;
-    bool                handshake_done;
+    atomic_bool         handshake_done;
+    char                tls_version[32];
     char                expected_pin[65];
     char                peer_pin[65];
 };
@@ -827,7 +890,11 @@ void rosie_tls_client_ctx_destroy(RosieTlsClientCtx *ctx) {
 }
 
 RosieTlsConn *rosie_tls_accept_new(RosieTlsServerCtx *ctx, RosieSocket fd) {
-    if (!ctx || fd == ROSIE_INVALID_SOCKET) return NULL;
+    if (fd == ROSIE_INVALID_SOCKET) return NULL;
+    if (!ctx) {
+        rosie_sock_close(fd);
+        return NULL;
+    }
     RosieTlsConn *c = (RosieTlsConn *)calloc(1, sizeof(RosieTlsConn));
     if (!c) {
         rosie_sock_close(fd);
@@ -835,6 +902,8 @@ RosieTlsConn *rosie_tls_accept_new(RosieTlsServerCtx *ctx, RosieSocket fd) {
     }
     c->fd        = fd;
     c->is_server = true;
+    atomic_store_explicit(&c->handshake_done, false, memory_order_relaxed);
+    rosie_mutex_init(&c->io_mu);
     mbedtls_ssl_init(&c->ssl);
     if (mbedtls_ssl_setup(&c->ssl, &ctx->conf) != 0) {
         rosie_tls_close(c);
@@ -851,7 +920,11 @@ RosieTlsConn *rosie_tls_connect_new(
     const char        *sni_host,
     const char        *expected_pin_hex
 ) {
-    if (!ctx || fd == ROSIE_INVALID_SOCKET) return NULL;
+    if (fd == ROSIE_INVALID_SOCKET) return NULL;
+    if (!ctx) {
+        rosie_sock_close(fd);
+        return NULL;
+    }
     RosieTlsConn *c = (RosieTlsConn *)calloc(1, sizeof(RosieTlsConn));
     if (!c) {
         rosie_sock_close(fd);
@@ -859,6 +932,8 @@ RosieTlsConn *rosie_tls_connect_new(
     }
     c->fd        = fd;
     c->is_server = false;
+    atomic_store_explicit(&c->handshake_done, false, memory_order_relaxed);
+    rosie_mutex_init(&c->io_mu);
     if (expected_pin_hex && *expected_pin_hex) {
         rosie_strlcpy(c->expected_pin, expected_pin_hex, sizeof(c->expected_pin));
     }
@@ -877,22 +952,33 @@ RosieTlsConn *rosie_tls_connect_new(
 
 int rosie_tls_handshake_step(RosieTlsConn *conn) {
     if (!conn) return ROSIE_TLS_ERR;
-    if (conn->handshake_done) return ROSIE_TLS_OK;
+    if (atomic_load_explicit(&conn->handshake_done, memory_order_acquire)) return ROSIE_TLS_OK;
 
+    rosie_mutex_lock(&conn->io_mu);
+    if (atomic_load_explicit(&conn->handshake_done, memory_order_relaxed)) {
+        rosie_mutex_unlock(&conn->io_mu);
+        return ROSIE_TLS_OK;
+    }
     int rc = mbedtls_ssl_handshake(&conn->ssl);
     if (rc == 0) {
         if (!conn->is_server) {
             const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&conn->ssl);
             if (!peer || !compute_crt_sha256_hex(peer, conn->peer_pin)) {
+                rosie_mutex_unlock(&conn->io_mu);
                 return ROSIE_TLS_PIN_FAIL;
             }
             if (conn->expected_pin[0] != '\0' && !const_time_hex_eq(conn->peer_pin, conn->expected_pin)) {
+                rosie_mutex_unlock(&conn->io_mu);
                 return ROSIE_TLS_PIN_FAIL;
             }
         }
-        conn->handshake_done = true;
+        const char *ver = mbedtls_ssl_get_version(&conn->ssl);
+        rosie_strlcpy(conn->tls_version, ver ? ver : "", sizeof(conn->tls_version));
+        atomic_store_explicit(&conn->handshake_done, true, memory_order_release);
+        rosie_mutex_unlock(&conn->io_mu);
         return ROSIE_TLS_OK;
     }
+    rosie_mutex_unlock(&conn->io_mu);
     if (rc == MBEDTLS_ERR_SSL_WANT_READ)  return ROSIE_TLS_WANT_READ;
     if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) return ROSIE_TLS_WANT_WRITE;
     return ROSIE_TLS_ERR;
@@ -915,7 +1001,9 @@ int rosie_tls_handshake_blocking(RosieTlsConn *conn, int timeout_ms) {
 
 int rosie_tls_read(RosieTlsConn *conn, uint8_t *buf, size_t len) {
     if (!conn || !buf || len == 0) return ROSIE_TLS_ERR;
+    rosie_mutex_lock(&conn->io_mu);
     int rc = mbedtls_ssl_read(&conn->ssl, buf, len);
+    rosie_mutex_unlock(&conn->io_mu);
     if (rc > 0) return rc;
     if (rc == 0 || rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
     if (rc == MBEDTLS_ERR_SSL_WANT_READ)  return ROSIE_TLS_WANT_READ;
@@ -925,7 +1013,9 @@ int rosie_tls_read(RosieTlsConn *conn, uint8_t *buf, size_t len) {
 
 int rosie_tls_write(RosieTlsConn *conn, const uint8_t *buf, size_t len) {
     if (!conn || !buf || len == 0) return ROSIE_TLS_ERR;
+    rosie_mutex_lock(&conn->io_mu);
     int rc = mbedtls_ssl_write(&conn->ssl, buf, len);
+    rosie_mutex_unlock(&conn->io_mu);
     if (rc > 0) return rc;
     if (rc == MBEDTLS_ERR_SSL_WANT_READ)  return ROSIE_TLS_WANT_READ;
     if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) return ROSIE_TLS_WANT_WRITE;
@@ -957,11 +1047,16 @@ bool rosie_tls_write_all(RosieTlsConn *conn, const uint8_t *buf, size_t len, int
 }
 
 bool rosie_tls_handshake_done(const RosieTlsConn *conn) {
-    return conn && conn->handshake_done;
+    return conn && atomic_load_explicit(&((RosieTlsConn *)conn)->handshake_done, memory_order_acquire);
 }
 
 bool rosie_tls_has_pending(const RosieTlsConn *conn) {
-    return conn && mbedtls_ssl_get_bytes_avail(&conn->ssl) > 0;
+    if (!conn) return false;
+    RosieTlsConn *m = (RosieTlsConn *)conn;
+    rosie_mutex_lock(&m->io_mu);
+    bool avail = mbedtls_ssl_get_bytes_avail(&m->ssl) > 0;
+    rosie_mutex_unlock(&m->io_mu);
+    return avail;
 }
 
 RosieSocket rosie_tls_fd(const RosieTlsConn *conn) {
@@ -969,24 +1064,34 @@ RosieSocket rosie_tls_fd(const RosieTlsConn *conn) {
 }
 
 const char *rosie_tls_conn_version(const RosieTlsConn *conn) {
-    if (!conn || !conn->handshake_done) return "";
-    const char *v = mbedtls_ssl_get_version(&conn->ssl);
-    return v ? v : "";
+    if (!conn || !atomic_load_explicit(&((RosieTlsConn *)conn)->handshake_done, memory_order_acquire)) {
+        return "";
+    }
+    return conn->tls_version;
 }
 
 bool rosie_tls_conn_peer_fingerprint(const RosieTlsConn *conn, char out_hex[65]) {
-    if (!conn || !out_hex || conn->peer_pin[0] == '\0') return false;
+    if (!conn || !out_hex) return false;
+    if (!atomic_load_explicit(&((RosieTlsConn *)conn)->handshake_done, memory_order_acquire)) {
+        return false;
+    }
+    if (conn->peer_pin[0] == '\0') return false;
     memcpy(out_hex, conn->peer_pin, 65);
     return true;
 }
 
 void rosie_tls_close(RosieTlsConn *conn) {
     if (!conn) return;
-    if (conn->handshake_done && conn->fd != ROSIE_INVALID_SOCKET) {
+    rosie_mutex_lock(&conn->io_mu);
+    if (atomic_load_explicit(&conn->handshake_done, memory_order_relaxed) &&
+        conn->fd != ROSIE_INVALID_SOCKET) {
         (void)mbedtls_ssl_close_notify(&conn->ssl);
     }
     mbedtls_ssl_free(&conn->ssl);
     rosie_sock_close(conn->fd);
+    conn->fd = ROSIE_INVALID_SOCKET;
+    rosie_mutex_unlock(&conn->io_mu);
+    rosie_mutex_destroy(&conn->io_mu);
     free(conn);
 }
 

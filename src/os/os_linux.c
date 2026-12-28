@@ -10,6 +10,7 @@
 #include "core/rosie_os_services.h"
 #include "core/rosie_workflow.h"
 
+#include <ctype.h>
 #include <gio/gio.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -26,6 +27,7 @@
 
 typedef struct {
     RosieTimerId id;
+    uint32_t     gen;
     int          tfd;
     RosieTimerCb cb;
     void        *user;
@@ -40,6 +42,7 @@ static pthread_t       g_tm_thread;
 static bool            g_tm_started = false;
 static atomic_bool     g_tm_stop = false;
 static RosieTimerId    g_next_tid = 1u;
+static uint32_t        g_next_gen = 1u;
 
 static int             g_inhibit_fds[MAX_INHIBITORS];
 static uint32_t        g_inhibit_cookies[MAX_INHIBITORS];
@@ -52,28 +55,33 @@ static void *timer_epoll_loop(void *arg) {
         int n = epoll_wait(g_epfd, evs, 16, 250);
         if (n <= 0) continue;
         for (int i = 0; i < n; i++) {
-            int fd = evs[i].data.fd;
-            uint64_t expirations = 0;
-            ssize_t rd = read(fd, &expirations, sizeof(expirations));
-            (void)rd;
+            /* epoll tag = (generation << 32) | slot: never trust a raw (possibly reused) FD number. */
+            uint64_t tag  = evs[i].data.u64;
+            uint32_t slot = (uint32_t)(tag & 0xFFFFFFFFu);
+            uint32_t gen  = (uint32_t)(tag >> 32);
 
             RosieTimerCb cb = NULL;
             void *user = NULL;
             RosieTimerId tid = 0;
 
+            /* Lock g_tm_mu BEFORE touching tfd so linux_timer_cancel() cannot close/reuse it. */
             pthread_mutex_lock(&g_tm_mu);
-            for (int s = 0; s < MAX_LINUX_TIMERS; s++) {
-                if (g_timers[s].active && g_timers[s].tfd == fd) {
-                    cb = g_timers[s].cb;
-                    user = g_timers[s].user;
-                    tid = g_timers[s].id;
-                    if (!g_timers[s].periodic) {
+            if (slot < MAX_LINUX_TIMERS && g_timers[slot].active &&
+                g_timers[slot].gen == gen && g_timers[slot].tfd >= 0) {
+                int fd = g_timers[slot].tfd;
+                uint64_t expirations = 0;
+                ssize_t rd = read(fd, &expirations, sizeof(expirations));
+                if (rd == (ssize_t)sizeof(expirations)) {
+                    cb   = g_timers[slot].cb;
+                    user = g_timers[slot].user;
+                    tid  = g_timers[slot].id;
+                    if (!g_timers[slot].periodic) {
                         epoll_ctl(g_epfd, EPOLL_CTL_DEL, fd, NULL);
                         close(fd);
-                        g_timers[s].tfd = -1;
-                        g_timers[s].active = false;
+                        g_timers[slot].tfd = -1;
+                        g_timers[slot].active = false;
+                        g_timers[slot].gen++;
                     }
-                    break;
                 }
             }
             pthread_mutex_unlock(&g_tm_mu);
@@ -138,10 +146,13 @@ static RosieTimerId linux_timer_arm(uint32_t delay_ms, uint32_t interval_ms,
         return 0u;
     }
 
+    uint32_t gen = g_next_gen++;
+    if (gen == 0u) gen = g_next_gen++;
+
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
-    ev.data.fd = tfd;
+    ev.data.u64 = ((uint64_t)gen << 32) | (uint64_t)(uint32_t)slot;
     if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, tfd, &ev) < 0) {
         close(tfd);
         pthread_mutex_unlock(&g_tm_mu);
@@ -150,6 +161,7 @@ static RosieTimerId linux_timer_arm(uint32_t delay_ms, uint32_t interval_ms,
 
     RosieTimerId tid = g_next_tid++;
     g_timers[slot].id = tid;
+    g_timers[slot].gen = gen;
     g_timers[slot].tfd = tfd;
     g_timers[slot].cb = cb;
     g_timers[slot].user = user;
@@ -171,15 +183,85 @@ static void linux_timer_cancel(RosieTimerId id) {
             if (g_timers[i].tfd >= 0) close(g_timers[i].tfd);
             g_timers[i].tfd = -1;
             g_timers[i].active = false;
+            g_timers[i].gen++;
             break;
         }
     }
     pthread_mutex_unlock(&g_tm_mu);
 }
 
+static bool sched_job_id_valid(const char *job_id) {
+    if (!job_id || !*job_id) return false;
+    size_t len = strlen(job_id);
+    if (len > 64u || job_id[0] == '-' || job_id[0] == '.') return false;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)job_id[i];
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) return false;
+        if (c == '.' && i + 1u < len && job_id[i + 1u] == '.') return false;
+    }
+    return true;
+}
+
+/* Reject shell interpreters / privilege escalation / generic exec wrappers as scheduled argv[0]. */
+static bool sched_exe_is_forbidden(const char *exe) {
+    if (!exe || !*exe) return true;
+    const char *base = strrchr(exe, '/');
+    base = base ? (base + 1) : exe;
+    static const char *const k_deny[] = {
+        "sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "csh", "tcsh", "ash", "busybox",
+        "sudo", "su", "doas", "pkexec", "run0", "env", "eval", "exec", "xargs", "nohup",
+        "setsid", "python", "python3", "perl", "ruby", "node", "php", "lua", "awk", "gawk",
+        "curl", "wget", "nc", "ncat", "socat", "systemd-run", "systemctl", "rm", "dd", "mkfs"
+    };
+    for (size_t i = 0u; i < sizeof(k_deny) / sizeof(k_deny[0]); i++) {
+        if (g_ascii_strcasecmp(base, k_deny[i]) == 0) return true;
+    }
+    if (g_ascii_strncasecmp(base, "python", 6) == 0 || g_ascii_strncasecmp(base, "mkfs.", 5) == 0) return true;
+    return false;
+}
+
+/* Tokenize `command` into a literal argv[] (NO /bin/sh -c), rejecting all shell metacharacters. */
+static int sched_tokenize_argv(const char *command, char tok_bufs[24][256], const char *argv_out[25]) {
+    if (!command || !*command) return -1;
+    for (const char *c = command; *c; c++) {
+        unsigned char uc = (unsigned char)*c;
+        if (*c == '|' || *c == ';' || *c == '&' || *c == '>' || *c == '<' || *c == '`' ||
+            *c == '$' || *c == '(' || *c == ')' || *c == '{' || *c == '}' || *c == '*' ||
+            *c == '?' || *c == '[' || *c == ']' || *c == '~' || *c == '\\' || *c == '!' ||
+            (uc < 0x20u && *c != '\t') || uc == 0x7Fu) {
+            return -1;
+        }
+    }
+    int argc = 0;
+    const char *p = command;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        if (argc >= 24) return -1;
+        size_t o = 0u;
+        char quote = 0;
+        while (*p) {
+            if (quote) {
+                if (*p == quote) { quote = 0; p++; continue; }
+            } else {
+                if (isspace((unsigned char)*p)) break;
+                if (*p == '\'' || *p == '"') { quote = *p++; continue; }
+            }
+            if (o + 1u >= 256u) return -1;
+            tok_bufs[argc][o++] = *p++;
+        }
+        if (quote != 0) return -1;
+        tok_bufs[argc][o] = '\0';
+        argv_out[argc] = tok_bufs[argc];
+        argc++;
+    }
+    argv_out[argc] = NULL;
+    return argc;
+}
+
 /* Persistent/transient scheduling via `systemd --user` timers (synchronous exit verification). */
 static bool linux_schedule_remove(const char *job_id) {
-    if (!job_id || !*job_id) return false;
+    if (!sched_job_id_valid(job_id)) return false;
     char unit[144];
     snprintf(unit, sizeof(unit), "rosie-job-%s.timer", job_id);
     const char *argv[] = { "systemctl", "--user", "stop", unit, NULL };
@@ -194,19 +276,32 @@ static bool linux_schedule_remove(const char *job_id) {
 }
 
 static bool linux_schedule_add(const char *job_id, const char *spec, const char *command) {
-    if (!job_id || !*job_id || !spec || !*spec || !command || !*command) return false;
+    if (!sched_job_id_valid(job_id) || !spec || !*spec || !command || !*command) return false;
     char norm[128];
     if (!rosie_workflow_normalize_schedule(spec, norm, sizeof(norm))) return false;
+
+    /* Direct tokenized argv — never `/bin/sh -c <untrusted>`. */
+    char tok_bufs[24][256];
+    const char *cmd_argv[25];
+    int cmd_argc = sched_tokenize_argv(command, tok_bufs, cmd_argv);
+    if (cmd_argc <= 0 || sched_exe_is_forbidden(cmd_argv[0])) return false;
 
     /* Replace any existing timer for this job_id cleanly so re-scheduling is idempotent */
     (void)linux_schedule_remove(job_id);
 
     char unit[128];
     snprintf(unit, sizeof(unit), "rosie-job-%s", job_id);
-    const char *argv[] = {
-        "systemd-run", "--user", "--unit", unit, "--on-calendar", norm,
-        "/bin/sh", "-c", command, NULL
-    };
+    const char *argv[40];
+    int ac = 0;
+    argv[ac++] = "systemd-run";
+    argv[ac++] = "--user";
+    argv[ac++] = "--unit";
+    argv[ac++] = unit;
+    argv[ac++] = "--on-calendar";
+    argv[ac++] = norm;
+    argv[ac++] = "--";
+    for (int i = 0; i < cmd_argc && ac < 39; i++) argv[ac++] = cmd_argv[i];
+    argv[ac] = NULL;
     gint status = 0;
     GError *err = NULL;
     gboolean ok = g_spawn_sync(NULL, (char **)argv, NULL,
@@ -223,8 +318,22 @@ typedef struct {
     RosieNotifyActionCb cb;
     void               *user;
     guint               sig_sub;
+    guint               closed_sub;
     GDBusConnection    *conn;
 } NotifyHook;
+
+static void notify_hook_free(NotifyHook *h) {
+    if (!h) return;
+    if (h->conn) {
+        if (h->sig_sub)    g_dbus_connection_signal_unsubscribe(h->conn, h->sig_sub);
+        if (h->closed_sub) g_dbus_connection_signal_unsubscribe(h->conn, h->closed_sub);
+        g_object_unref(h->conn);
+    }
+    h->sig_sub = 0u;
+    h->closed_sub = 0u;
+    h->conn = NULL;
+    free(h);
+}
 
 static void on_dbus_action_invoked(GDBusConnection *conn, const gchar *sender,
                                    const gchar *path, const gchar *iface,
@@ -232,18 +341,32 @@ static void on_dbus_action_invoked(GDBusConnection *conn, const gchar *sender,
                                    gpointer userdata) {
     (void)conn; (void)sender; (void)path; (void)iface; (void)signal_name;
     NotifyHook *h = (NotifyHook *)userdata;
-    if (!h || !params) return;
+    if (!h || !params || !g_variant_is_of_type(params, G_VARIANT_TYPE("(us)"))) return;
     guint32 nid = 0;
     const gchar *act = NULL;
     g_variant_get(params, "(u&s)", &nid, &act);
-    if (nid == h->notif_id && h->cb) {
-        h->cb(nid, act ? act : "", h->user);
-        if (h->sig_sub && h->conn) {
-            g_dbus_connection_signal_unsubscribe(h->conn, h->sig_sub);
-            g_object_unref(h->conn);
-        }
-        free(h);
+    if (nid == h->notif_id) {
+        RosieNotifyActionCb cb = h->cb;
+        void *user = h->user;
+        char act_copy[128];
+        g_strlcpy(act_copy, act ? act : "", sizeof(act_copy));
+        notify_hook_free(h);
+        if (cb) cb(nid, act_copy, user);
     }
+}
+
+/* Free NotifyHook + GDBusConnection ref when notification is dismissed/expired/closed. */
+static void on_dbus_notification_closed(GDBusConnection *conn, const gchar *sender,
+                                        const gchar *path, const gchar *iface,
+                                        const gchar *signal_name, GVariant *params,
+                                        gpointer userdata) {
+    (void)conn; (void)sender; (void)path; (void)iface; (void)signal_name;
+    NotifyHook *h = (NotifyHook *)userdata;
+    if (!h || !params || !g_variant_is_of_type(params, G_VARIANT_TYPE("(uu)"))) return;
+    guint32 nid = 0, reason = 0;
+    g_variant_get(params, "(uu)", &nid, &reason);
+    (void)reason;
+    if (nid == h->notif_id) notify_hook_free(h);
 }
 
 static uint32_t linux_notify_send(const char *title, const char *body,
@@ -303,6 +426,12 @@ static uint32_t linux_notify_send(const char *title, const char *body,
                 "org.freedesktop.Notifications", "ActionInvoked",
                 "/org/freedesktop/Notifications", NULL,
                 G_DBUS_SIGNAL_FLAGS_NONE, on_dbus_action_invoked, h, NULL);
+            h->closed_sub = g_dbus_connection_signal_subscribe(
+                conn, "org.freedesktop.Notifications",
+                "org.freedesktop.Notifications", "NotificationClosed",
+                "/org/freedesktop/Notifications", NULL,
+                G_DBUS_SIGNAL_FLAGS_NONE, on_dbus_notification_closed, h, NULL);
+            if (!h->sig_sub) notify_hook_free(h);
         }
     }
 

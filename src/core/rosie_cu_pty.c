@@ -15,6 +15,7 @@
 
 #include "core/rosie_cu_pty.h"
 #include "core/rosie_base.h"
+#include "core/rosie_cu_memory.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -37,6 +38,119 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+extern char **environ;
+#endif
+
+/* ---------- Defense-in-depth: Bank-1 / sudo / dangerous-shell gate inside PTY execution ---------- */
+
+static bool pty_cmd_is_blocked(const char *cmd) {
+    if (!cmd || !*cmd) return false;
+
+    /* Bank-1 default immutable safety constraints (rm -rf, curl|sh, dd, exfil, ...). */
+    RosieCuMemory *mem = (RosieCuMemory *)calloc(1u, sizeof(RosieCuMemory));
+    if (!mem) return true; /* fail closed on OOM */
+    rosie_cu_mem_init(mem);
+    const char *why = NULL;
+    bool blocked = (rosie_cu_mem_check_gate(mem, 0u, "pty", cmd, &why) == ROSIE_GATE_BLOCKED);
+    free(mem);
+    if (blocked) return true;
+
+    char low[640];
+    size_t n = strlen(cmd);
+    if (n >= sizeof(low)) n = sizeof(low) - 1u;
+    for (size_t i = 0u; i < n; i++) low[i] = (char)tolower((unsigned char)cmd[i]);
+    low[n] = '\0';
+
+    if (strstr(low, ":(){") || strstr(low, "rm -rf /") || strstr(low, "rm -fr /") ||
+        strstr(low, "--no-preserve-root") || strstr(low, "mkfs") || strstr(low, "of=/dev/")) {
+        return true;
+    }
+    if ((strstr(low, "curl") || strstr(low, "wget")) &&
+        (strstr(low, "|sh") || strstr(low, "| sh") || strstr(low, "|bash") || strstr(low, "| bash") ||
+         strstr(low, "|zsh") || strstr(low, "| zsh") || strstr(low, "|iex") || strstr(low, "| iex") ||
+         strstr(low, "invoke-expression"))) {
+        return true;
+    }
+
+    /* Privilege escalation at any command boundary. */
+    static const char *const k_priv[] = { "sudo", "doas", "pkexec", "su", "runas" };
+    const char *p = low;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ';' || *p == '|' || *p == '&' ||
+                      *p == '(' || *p == '`' || *p == '"' || *p == '\'' || *p == '{')) {
+            p++;
+        }
+        if (!*p) break;
+        const char *ts = p;
+        while (*p && !isspace((unsigned char)*p) && *p != ';' && *p != '|' && *p != '&' &&
+               *p != '(' && *p != ')' && *p != '`' && *p != '"' && *p != '\'') {
+            p++;
+        }
+        const char *base = ts;
+        for (const char *q = ts; q < p; q++) {
+            if (*q == '/' || *q == '\\') base = q + 1;
+        }
+        size_t blen = (size_t)(p - base);
+        if (blen > 4u && memcmp(base + blen - 4u, ".exe", 4) == 0) blen -= 4u;
+        for (size_t k = 0u; k < ROSIE_ARRAY_LEN(k_priv); k++) {
+            size_t klen = strlen(k_priv[k]);
+            if (blen == klen && memcmp(base, k_priv[k], klen) == 0) return true;
+        }
+        if ((blen == 3u && memcmp(base, "env", 3) == 0) ||
+            (blen == 5u && memcmp(base, "xargs", 5) == 0) ||
+            (blen == 4u && memcmp(base, "exec", 4) == 0) ||
+            (blen == 4u && memcmp(base, "nice", 4) == 0) ||
+            (blen == 7u && memcmp(base, "command", 7) == 0) ||
+            (blen == 7u && memcmp(base, "timeout", 7) == 0)) {
+            continue;
+        }
+        while (*p && *p != ';' && *p != '|' && *p != '&' && *p != '\n' && *p != '\r' &&
+               *p != '`' && !(*p == '$' && p[1] == '(')) {
+            p++;
+        }
+        if (*p == '$' && p[1] == '(') p += 2;
+    }
+    return false;
+}
+
+#ifndef _WIN32
+/* Build child envp in the parent BEFORE fork() so the child never calls async-signal-unsafe
+ * setenv()/malloc between fork() and execve(). */
+static char **pty_build_child_envp(bool include_ps1) {
+    size_t count = 0u;
+    if (environ) {
+        while (environ[count]) count++;
+    }
+    char **envp = (char **)calloc(count + 4u, sizeof(char *));
+    if (!envp) return NULL;
+    size_t o = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        const char *e = environ[i];
+        if (!e) continue;
+        if (strncmp(e, "TERM=", 5) == 0 || strncmp(e, "ROSIE_PTY_BRIDGE=", 17) == 0 ||
+            (include_ps1 && strncmp(e, "PS1=", 4) == 0)) {
+            continue;
+        }
+        char *d = rosie_strdup(e);
+        if (d) envp[o++] = d;
+    }
+    char *t1 = rosie_strdup("TERM=xterm-256color");
+    if (t1) envp[o++] = t1;
+    char *t2 = rosie_strdup("ROSIE_PTY_BRIDGE=1");
+    if (t2) envp[o++] = t2;
+    if (include_ps1) {
+        char *t3 = rosie_strdup("PS1=\033]133;A\007rosie$ \033]133;B\007");
+        if (t3) envp[o++] = t3;
+    }
+    envp[o] = NULL;
+    return envp;
+}
+
+static void pty_free_child_envp(char **envp) {
+    if (!envp) return;
+    for (size_t i = 0u; envp[i]; i++) free(envp[i]);
+    free(envp);
+}
 #endif
 
 /* ---------- Pure OSC 133 Shell Prompt Mark Parser (100% OS-Independent) ---------- */
@@ -153,6 +267,7 @@ typedef void    (WINAPI *PfnClosePseudoConsole)(void *);
 #endif
 
 RosiePtySession *rosie_pty_spawn(const char *name, const char *cmd_opt, const char *cwd_opt) {
+    if (cmd_opt && *cmd_opt && pty_cmd_is_blocked(cmd_opt)) return NULL;
     RosiePtySession *s = (RosiePtySession *)calloc(1u, sizeof(RosiePtySession));
     if (!s) return NULL;
     rosie_strlcpy(s->name, (name && *name) ? name : "term", sizeof(s->name));
@@ -245,8 +360,16 @@ RosiePtySession *rosie_pty_spawn(const char *name, const char *cmd_opt, const ch
     ws.ws_row = 40;
     (void)ioctl(mfd, TIOCSWINSZ, &ws);
 
+    char **child_envp = pty_build_child_envp(!(cmd_opt && *cmd_opt));
+    if (!child_envp) {
+        close(mfd);
+        free(s);
+        return NULL;
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
+        pty_free_child_envp(child_envp);
         close(mfd);
         free(s);
         return NULL;
@@ -282,17 +405,17 @@ RosiePtySession *rosie_pty_spawn(const char *name, const char *cmd_opt, const ch
         if (cwd_opt && *cwd_opt) {
             if (chdir(cwd_opt) != 0) { /* continue in inherited cwd */ }
         }
-        setenv("TERM", "xterm-256color", 1);
-        setenv("ROSIE_PTY_BRIDGE", "1", 1);
         if (cmd_opt && *cmd_opt) {
-            execl("/bin/sh", "sh", "-c", cmd_opt, (char *)NULL);
+            char *const cargv[] = { (char *)"sh", (char *)"-c", (char *)cmd_opt, NULL };
+            execve("/bin/sh", cargv, child_envp);
         } else {
-            /* Interactive POSIX sh with deterministic OSC 133 prompt marks! */
-            setenv("PS1", "\033]133;A\007rosie$ \033]133;B\007", 1);
-            execl("/bin/sh", "sh", "+m", (char *)NULL);
+            /* Interactive POSIX sh with deterministic OSC 133 prompt marks (PS1 set in envp)! */
+            char *const iargv[] = { (char *)"sh", (char *)"+m", NULL };
+            execve("/bin/sh", iargv, child_envp);
         }
         _exit(127);
     }
+    pty_free_child_envp(child_envp);
 
     int flags = fcntl(mfd, F_GETFL, 0);
     if (flags >= 0) (void)fcntl(mfd, F_SETFL, flags | O_NONBLOCK);
@@ -414,6 +537,7 @@ bool rosie_pty_write(RosiePtySession *s, const char *data, size_t len) {
 
 bool rosie_pty_send_line(RosiePtySession *s, const char *line) {
     if (!s || !line) return false;
+    if (pty_cmd_is_blocked(line)) return false;
     /* Wrap non-empty commands on POSIX interactive shells with deterministic OSC 133 C/D markers
      * ONLY when sending raw shell commands; for plain send_line we append '\n' transparently. */
     size_t len = strlen(line);
@@ -595,6 +719,13 @@ bool rosie_pty_mgr_close(RosiePtyManager *m, const char *name) {
     return false;
 }
 
+static int pty_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
 static bool pty_json_get_str(const char *json, const char *key, char *out, size_t cap) {
     if (!json || !key || !out || cap == 0u) return false;
     out[0] = '\0';
@@ -608,8 +739,32 @@ static bool pty_json_get_str(const char *json, const char *key, char *out, size_
     p++;
     size_t k = 0u;
     while (*p && *p != '"' && k + 1u < cap) {
-        if (*p == '\\' && p[1]) p++;
-        out[k++] = *p++;
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+                int h0 = pty_hex_nibble(p[1]), h1 = pty_hex_nibble(p[2]);
+                int h2 = pty_hex_nibble(p[3]), h3 = pty_hex_nibble(p[4]);
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    uint32_t cp = ((uint32_t)h0 << 12) | ((uint32_t)h1 << 8) |
+                                  ((uint32_t)h2 << 4) | (uint32_t)h3;
+                    p += 5;
+                    char u8[4];
+                    size_t ulen = (cp == 0u) ? 0u : rosie_utf8_encode(cp, u8);
+                    if (ulen > 0u && k + ulen < cap) {
+                        memcpy(out + k, u8, ulen);
+                        k += ulen;
+                    }
+                    continue;
+                }
+            }
+            char c = *p++;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 't') c = '\t';
+            out[k++] = c;
+        } else {
+            out[k++] = *p++;
+        }
     }
     out[k] = '\0';
     return true;
@@ -650,6 +805,10 @@ static bool pty_prov_call_tool(void *ctx, const char *tool_name, const char *arg
             (void)pty_json_get_str(args_json, "command", cmd, sizeof(cmd));
         }
         if (!cmd[0]) return false;
+        if (pty_cmd_is_blocked(cmd)) {
+            rosie_strlcpy(out, "[pty blocked: forbidden command]", out_cap);
+            return false;
+        }
         RosiePtySession *s = rosie_pty_mgr_spawn(m, sess, cmd, NULL);
         if (!s) return false;
         int ec = 0;
@@ -664,6 +823,10 @@ static bool pty_prov_call_tool(void *ctx, const char *tool_name, const char *arg
             (void)pty_json_get_str(args_json, "cmd", inp, sizeof(inp));
         }
         if (!inp[0]) return false;
+        if (pty_cmd_is_blocked(inp)) {
+            rosie_strlcpy(out, "[pty blocked: forbidden command]", out_cap);
+            return false;
+        }
         RosiePtySession *s = rosie_pty_mgr_find(m, sess);
         if (!s) s = rosie_pty_mgr_spawn(m, sess, NULL, NULL);
         if (!s) return false;

@@ -248,7 +248,9 @@ static bool run_stage_mel(VoxWakeEngine *e, const float frame[OWW_FRAME_SAMPLES]
 
 static bool run_stage_embedding(VoxWakeEngine *e) {
     if (e->mel_frames < OWW_MEL_WINDOW) return false;
-    float *win = e->mel_buf + (e->mel_frames - OWW_MEL_WINDOW) * OWW_MEL_BINS;
+    size_t avail = e->mel_frames - OWW_MEL_WINDOW;
+    size_t back  = (e->mel_since_emb <= avail) ? e->mel_since_emb : avail;
+    float *win   = e->mel_buf + (avail - back) * OWW_MEL_BINS;
     int64_t dims[4] = {1, OWW_MEL_WINDOW, OWW_MEL_BINS, 1};
     OrtValue *in_val = NULL;
     OrtStatus *st = e->ort->CreateTensorWithDataAsOrtValue(
@@ -408,18 +410,23 @@ static gpointer wake_worker_thread(gpointer arg) {
                     &e->cfg_copy, e->wake_model_name, snap_2s, snap_n, heard, sizeof(heard), &v_ms
                 );
                 if (vr == ROSIE_WAKE_VERIFY_REJECTED) {
-                    fprintf(stderr, "rosie: wake-word rejected by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)\n",
-                            (double)score, heard, v_ms);
+                    fprintf(stderr, "rosie: wake-word rejected by Gemma 4 gate (oww=%.2f, %.0f ms)\n",
+                            (double)score, v_ms);
                     fflush(stderr);
                     e->last_reject_us = g_get_monotonic_time();
                     e->hit_streak     = 0;
                     e->mel_frames     = 0;
                     e->mel_since_emb  = 0;
                     e->emb_frames     = 0;
+                    g_mutex_lock(&e->lock);
+                    e->pcm_len        = 0;
+                    e->hist_head      = 0;
+                    e->hist_filled    = 0;
+                    g_mutex_unlock(&e->lock);
                     confirmed         = false;
                 } else if (vr == ROSIE_WAKE_VERIFY_CONFIRMED) {
-                    fprintf(stderr, "rosie: wake-word CONFIRMED by Gemma 4 gate (oww=%.2f, heard=\"%s\", %.0f ms)\n",
-                            (double)score, heard, v_ms);
+                    fprintf(stderr, "rosie: wake-word CONFIRMED by Gemma 4 gate (oww=%.2f, %.0f ms)\n",
+                            (double)score, v_ms);
                     fflush(stderr);
                 } else {
                     /* Model unloaded (idle/Game Mode): require stricter 3-frame high-confidence Stage 1 */
@@ -437,6 +444,11 @@ static gpointer wake_worker_thread(gpointer arg) {
             e->mel_frames      = 0;
             e->mel_since_emb   = 0;
             e->emb_frames      = 0;
+            g_mutex_lock(&e->lock);
+            e->pcm_len         = 0;
+            e->hist_head       = 0;
+            e->hist_filled     = 0;
+            g_mutex_unlock(&e->lock);
             if (e->on_wake) {
                 e->on_wake(score, e->userdata);
             }

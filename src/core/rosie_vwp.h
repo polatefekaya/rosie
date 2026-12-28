@@ -68,6 +68,7 @@ typedef enum {
 #define VWP_FLAG_TRAILING_SEND  (1u << 3) /* START: recognize trailing "send it" */
 #define VWP_FLAG_PAUSED         (1u << 4) /* STOP: double-tap pause segment */
 #define VWP_FLAG_DESKTOP_MIC    (1u << 5) /* START/FINAL: type straight into desktop cursor */
+#define VWP_FLAG_INCOGNITO      (1u << 6) /* START: Auto-Hush / incognito (skip history & redact logs) */
 #define VWP_FLAG_SUBMIT         (1u << 0) /* FINAL: trigger instant submit (Enter) */
 
 typedef enum {

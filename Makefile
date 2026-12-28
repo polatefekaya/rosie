@@ -293,7 +293,7 @@ endif
 OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(SRCS)) $(patsubst build/gen/%.c,$(OBJDIR)/gen/%.o,$(CU_WL_GEN_C))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean install uninstall info test satellite chaos-test cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-marathon cu-vision-multi cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
+.PHONY: all clean install install-native-hosts uninstall info test satellite chaos-test cu-gym cu-bench cu-live-bench cu-e2e cu-real-agent-e2e cu-long-horizon cu-marathon cu-bridges-e2e cu-presence-e2e cu-vision-multi cu-regression cu-screenspot cu-vision-cli cu-lab-official cu-lab-adversarial
 
 all: $(TARGET)
 
@@ -358,7 +358,7 @@ $(OBJDIR)/gen/%.o: build/gen/%.c | $(CU_GEN_DEPS)
 	@mkdir -p $(dir $@)
 	$(CC) -std=c17 -O2 -Ibuild/gen $(patsubst -I%,-isystem %,$(shell pkg-config --cflags wayland-client)) -c $< -o $@
 
-$(OBJDIR)/%.o: src/%.c | $(CU_GEN_DEPS)
+$(OBJDIR)/%.o: src/%.c $(wildcard build.conf) Makefile | $(CU_GEN_DEPS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -493,7 +493,7 @@ cu-screenspot: $(CU_GEN_DEPS)
 	      $(shell pkg-config --libs $(if $(CU_VK_SPV_H),vulkan,)) -lm -lpthread
 	python3 scripts/bench_screenspot_pro.py --limit 18
 
-build/rosie-cu-vision-cli: tests/cu_vision_cli.c src/core/rosie_gemma_ctx.c src/core/rosie_hw.c src/core/rosie_base.c src/core/rosie_config.c
+build/rosie-cu-vision-cli: tests/cu_vision_cli.c src/core/rosie_gemma_ctx.c src/core/rosie_hw.c src/core/rosie_base.c src/core/rosie_config.c src/core/rosie_shortcuts.c src/core/rosie_audio_dsp.c src/core/rosie_prompt.c
 	@mkdir -p build
 	$(CC) -std=c17 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Wshadow -O2 \
 	      -Isrc -DROSIE_HAS_MTMD=1 \
@@ -512,17 +512,51 @@ cu-lab-official: cu-vision-cli
 cu-lab-adversarial: cu-vision-cli
 	./build/bench-venv/bin/python scripts/bench_adversarial_cu.py
 
-install: $(TARGET) satellite $(if $(filter 1,$(NEED_MTMD)),build/rosie-cu-vision-cli,)
+# Native Messaging host manifests (Firefox + Chromium/Chrome/Brave/Edge; override ROSIE_CHROME_EXT_ID to pin)
+ROSIE_CHROME_EXT_ID ?=
+NATIVE_MANIFEST_DIR := extensions/rosie-browser-bridge/native-manifests
+CHROMIUM_NM_DIRS    := $(HOME)/.config/google-chrome/NativeMessagingHosts \
+                       $(HOME)/.config/chromium/NativeMessagingHosts \
+                       $(HOME)/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts \
+                       $(HOME)/.config/microsoft-edge/NativeMessagingHosts
+
+install-native-hosts:
+	@set -e; \
+	BRIDGE_BIN="$(PREFIX)/bin/rosie-native-bridge"; \
+	TMP_FF="$$(mktemp)"; \
+	TMP_CR="$$(mktemp)"; \
+	trap 'rm -f "$$TMP_FF" "$$TMP_CR"' EXIT; \
+	sed "s|/usr/local/bin/rosie-native-bridge|$$BRIDGE_BIN|g" \
+	  "$(NATIVE_MANIFEST_DIR)/rosie_bridge.firefox.json" > "$$TMP_FF"; \
+	install -d -m 755 "$(HOME)/.mozilla/native-messaging-hosts"; \
+	install -m 644 "$$TMP_FF" "$(HOME)/.mozilla/native-messaging-hosts/rosie_bridge.json"; \
+	if [ -n "$(ROSIE_CHROME_EXT_ID)" ]; then \
+	  sed -e "s|/usr/local/bin/rosie-native-bridge|$$BRIDGE_BIN|g" \
+	      -e "s|<PINNED_EXTENSION_ID>|$(ROSIE_CHROME_EXT_ID)|g" \
+	    "$(NATIVE_MANIFEST_DIR)/rosie_bridge.chromium.json" > "$$TMP_CR"; \
+	else \
+	  sed "s|/usr/local/bin/rosie-native-bridge|$$BRIDGE_BIN|g" \
+	    "$(NATIVE_MANIFEST_DIR)/rosie_bridge.chromium.json" > "$$TMP_CR"; \
+	fi; \
+	for d in $(CHROMIUM_NM_DIRS); do \
+	  install -d -m 755 "$$d"; \
+	  install -m 644 "$$TMP_CR" "$$d/rosie_bridge.json"; \
+	done; \
+	echo "Installed Firefox + Chromium/Chrome/Brave/Edge native messaging host manifests"
+
+install: $(TARGET) satellite $(if $(filter 1,$(NEED_MTMD)),build/rosie-cu-vision-cli,) install-native-hosts
 	install -Dm755 $(TARGET) $(PREFIX)/bin/rosie
 	install -Dm755 build/rosie-satellite $(PREFIX)/bin/rosie-satellite
 	ln -sf rosie $(PREFIX)/bin/rosie-native-bridge
-	@mkdir -p $(HOME)/.mozilla/native-messaging-hosts
-	@printf '{\n  "name": "rosie_bridge",\n  "description": "Rosie Universal Semantic UI Bridge Native Host",\n  "path": "%s/bin/rosie-native-bridge",\n  "type": "stdio",\n  "allowed_extensions": ["rosie-bridge@localhost"]\n}\n' "$(PREFIX)" > $(HOME)/.mozilla/native-messaging-hosts/rosie_bridge.json
 	@if [ -f build/rosie-cu-vision-cli ]; then \
 		install -Dm755 build/rosie-cu-vision-cli $(PREFIX)/bin/rosie-cu-vision-cli; \
 		echo "Installed rosie-cu-vision-cli to $(PREFIX)/bin/rosie-cu-vision-cli"; \
 	fi
-	install -Dm644 systemd/rosie.service $(HOME)/.config/systemd/user/rosie.service
+	@set -e; \
+	TMP_SVC="$$(mktemp)"; \
+	trap 'rm -f "$$TMP_SVC"' EXIT; \
+	sed "s|%h/.local/bin/rosie|$(PREFIX)/bin/rosie|g" systemd/rosie.service > "$$TMP_SVC"; \
+	install -Dm644 "$$TMP_SVC" "$(HOME)/.config/systemd/user/rosie.service"
 	@if [ -f assets/icons/rosie.svg ]; then \
 		install -Dm644 assets/icons/rosie.svg $(HOME)/.local/share/icons/hicolor/scalable/apps/rosie.svg; \
 		install -Dm644 assets/icons/rosie-symbolic.svg $(HOME)/.local/share/icons/hicolor/symbolic/apps/rosie-symbolic.svg; \
@@ -535,7 +569,9 @@ install: $(TARGET) satellite $(if $(filter 1,$(NEED_MTMD)),build/rosie-cu-vision
 	@echo "Installed rosie to $(PREFIX)/bin/rosie"
 
 uninstall:
-	rm -f $(PREFIX)/bin/rosie $(PREFIX)/bin/rosie-satellite $(PREFIX)/bin/rosie-cu-vision-cli
+	rm -f $(PREFIX)/bin/rosie $(PREFIX)/bin/rosie-satellite $(PREFIX)/bin/rosie-cu-vision-cli $(PREFIX)/bin/rosie-native-bridge
+	rm -f $(HOME)/.mozilla/native-messaging-hosts/rosie_bridge.json $(HOME)/.config/systemd/user/rosie.service
+	@for d in $(CHROMIUM_NM_DIRS); do rm -f "$$d/rosie_bridge.json"; done
 
 clean:
 	rm -rf build
@@ -683,7 +719,7 @@ WIN_NET_CFLAGS := $(if $(wildcard build/win32-deps/include/mbedtls/ssl.h),-DROSI
                   $(if $(wildcard build/win32-deps/include/opus/opus.h),-DROSIE_HAS_OPUS=1 -isystem build/win32-deps/include/opus,)
 WIN_NET_LIBS   := $(if $(wildcard build/win32-deps/lib/libmbedtls.a),-Lbuild/win32-deps/lib -lmbedtls -lmbedx509 -lmbedcrypto,) \
                   $(if $(wildcard build/win32-deps/lib/libopus.a),-Lbuild/win32-deps/lib -lopus,) \
-                  -lws2_32 -lbcrypt
+                  -lws2_32 -lbcrypt -ladvapi32 -lcrypt32
 WIN_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
               -Isrc $(WIN_ORT_INC) $(WIN_NET_CFLAGS) -O2 -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
               -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \

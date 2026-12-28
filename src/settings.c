@@ -39,6 +39,7 @@
 #include "ui_pill.h"
 
 #include <cairo.h>
+#include <errno.h>
 #include <glib.h>
 #include <glib-unix.h>
 #include <gtk/gtk.h>
@@ -588,6 +589,20 @@ typedef struct {
     GMutex           probe_mu;
     bool             probe_inflight;
     char             probe_status[160];
+    bool             probe_dirty;
+    GThread         *probe_thread;          /* joined on teardown (never detached) */
+    GThread         *models_thread;         /* off-UI-thread disk scan & removal */
+    bool             models_busy;
+    bool             models_valid;
+    int              models_cnt;
+    uint64_t         models_bytes;
+    int64_t          models_scan_us;
+    char             models_msg[128];
+    GCancellable    *cancellable;           /* cancels async clipboard reads on teardown */
+    atomic_bool      shutting_down;
+    atomic_int       audio_gain_milli;      /* atomic audio_gain*1000 for RT PipeWire cb */
+    atomic_bool      mascot_analyze_active; /* atomic debug_unlocked || debug_mascot_hud != OFF */
+    bool             needs_redraw;
 
     /* 144 Hz overdamped springs */
     guint            tick_id;
@@ -1459,19 +1474,28 @@ static const SettingOpt *current_opt(const SettingsApp *s) {
     return &c->opts[oi];
 }
 
+static void settings_sync_rt_atomics(SettingsApp *s) {
+    if (!s) return;
+    atomic_store(&s->audio_gain_milli, (int)lrint(CLAMP(s->cfg.audio_gain, 0.1, 10.0) * 1000.0));
+    atomic_store(&s->mascot_analyze_active,
+                 s->debug_unlocked || (s->cfg.debug_mascot_hud != VOX_MASCOT_HUD_OFF));
+}
+
 static void on_mic_meter_pcm(const float *samples, size_t count, void *userdata) {
     SettingsApp *s = (SettingsApp *)userdata;
     if (!s || !samples || count == 0) return;
+    double gain = (double)atomic_load(&s->audio_gain_milli) / 1000.0;
+    if (gain < 0.1) gain = 1.0;
     double sum = 0.0;
     for (size_t i = 0; i < count; i++) sum += (double)samples[i] * (double)samples[i];
     double rms = sqrt(sum / (double)count);
-    double db  = (rms > 1e-6) ? (20.0 * log10(rms * s->cfg.audio_gain)) : -72.0;
+    double db  = (rms > 1e-6) ? (20.0 * log10(rms * gain)) : -72.0;
     db = CLAMP(db, -72.0, 0.0);
     atomic_store(&s->mic_db_milli, (int)lrint(db * 100.0));
 
-    if (s->debug_unlocked || s->cfg.debug_mascot_hud != VOX_MASCOT_HUD_OFF) {
+    if (atomic_load(&s->mascot_analyze_active)) {
         RosieMascotAudioFrame af;
-        rosie_mascot_analyze_pcm(samples, count, 16000, s->cfg.audio_gain, &af);
+        rosie_mascot_analyze_pcm(samples, count, 16000, gain, &af);
         g_mutex_lock(&s->mascot_mu);
         s->mascot_af    = af;
         s->mascot_af_us = g_get_monotonic_time();
@@ -1938,27 +1962,22 @@ static bool settings_copy_clipboard(const char *text) {
         gint stdin_fd = -1;
         if (g_spawn_async_with_pipes(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL,
                                      NULL, &stdin_fd, NULL, NULL, NULL) && stdin_fd >= 0) {
-            ssize_t ignored = write(stdin_fd, text, strlen(text));
-            (void)ignored;
+            size_t len = strlen(text);
+            size_t off = 0u;
+            while (off < len) {
+                ssize_t nw = write(stdin_fd, text + off, len - off);
+                if (nw < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (nw == 0) break;
+                off += (size_t)nw;
+            }
             close(stdin_fd);
-            return true;
+            return (off == len);
         }
     }
     return disp != NULL;
-}
-
-static char *settings_read_clipboard(void) {
-    g_autofree char *wlpaste = g_find_program_in_path("wl-paste");
-    if (!wlpaste) return NULL;
-    char *argv[] = { wlpaste, "--no-newline", NULL };
-    char *out = NULL;
-    int status = 0;
-    if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &out, NULL, &status, NULL) &&
-        status == 0 && out && *out) {
-        return out;
-    }
-    g_free(out);
-    return NULL;
 }
 
 typedef struct {
@@ -1983,15 +2002,89 @@ static gpointer settings_probe_thread(gpointer arg) {
                  "Offline  ·  %s", res.error[0] ? res.error : "Cannot reach server");
     }
     pj->s->probe_inflight = false;
+    pj->s->probe_dirty    = true;
     g_mutex_unlock(&pj->s->probe_mu);
     free(pj);
     return NULL;
 }
 
+typedef struct {
+    SettingsApp *s;
+    bool         remove;
+} ModelsJob;
+
+static gpointer settings_models_thread(gpointer arg) {
+    ModelsJob *mj = (ModelsJob *)arg;
+    SettingsApp *s = mj->s;
+    char msg[128] = "";
+    if (mj->remove && !atomic_load(&s->shutting_down)) {
+        uint64_t freed = 0;
+        int n = rosie_hw_models_remove_local(&freed);
+        snprintf(msg, sizeof(msg),
+                 n > 0 ? "Removed %d file(s)  ·  Freed %.2f GB" : "No local cached GGUFs found",
+                 n, (double)freed / (1024.0 * 1024.0 * 1024.0));
+    }
+    int cnt = 0;
+    uint64_t bytes = atomic_load(&s->shutting_down) ? 0u : rosie_hw_models_disk_bytes(&cnt);
+
+    g_mutex_lock(&s->probe_mu);
+    s->models_cnt     = cnt;
+    s->models_bytes   = bytes;
+    s->models_valid   = true;
+    s->models_scan_us = g_get_monotonic_time();
+    if (mj->remove) rosie_strlcpy(s->models_msg, msg, sizeof(s->models_msg));
+    s->models_busy    = false;
+    s->probe_dirty    = true;
+    g_mutex_unlock(&s->probe_mu);
+    free(mj);
+    return NULL;
+}
+
+/* Run blocking GGUF disk walk / deletion off the 144 Hz GTK main thread on a joined worker. */
+static void settings_start_models_job(SettingsApp *s, bool remove) {
+    if (!s || s->closing || atomic_load(&s->shutting_down)) return;
+    g_mutex_lock(&s->probe_mu);
+    if (s->models_busy) {
+        g_mutex_unlock(&s->probe_mu);
+        return;
+    }
+    s->models_busy = true;
+    if (remove) {
+        rosie_strlcpy(s->models_msg, "Removing cached GGUFs…", sizeof(s->models_msg));
+        s->probe_dirty = true;
+    }
+    g_mutex_unlock(&s->probe_mu);
+
+    if (s->models_thread) {
+        GThread *old = s->models_thread;
+        s->models_thread = NULL;
+        g_thread_join(old);
+    }
+
+    ModelsJob *mj = (ModelsJob *)calloc(1u, sizeof(*mj));
+    if (!mj) {
+        g_mutex_lock(&s->probe_mu);
+        s->models_busy = false;
+        g_mutex_unlock(&s->probe_mu);
+        return;
+    }
+    mj->s = s;
+    mj->remove = remove;
+    s->models_thread = g_thread_new("rosie-models-io", settings_models_thread, mj);
+    if (!s->models_thread) {
+        free(mj);
+        g_mutex_lock(&s->probe_mu);
+        s->models_busy = false;
+        g_mutex_unlock(&s->probe_mu);
+    }
+}
+
 static void settings_start_remote_probe(SettingsApp *s) {
-    if (!s || !s->cfg.remote_host || !*s->cfg.remote_host) {
+    if (!s || atomic_load(&s->shutting_down)) return;
+    if (!s->cfg.remote_host || !*s->cfg.remote_host) {
         g_mutex_lock(&s->probe_mu);
         snprintf(s->probe_status, sizeof(s->probe_status), "Not paired yet  ·  Select Paste & Pair (or Ctrl+V)");
+        s->probe_dirty = true;
         g_mutex_unlock(&s->probe_mu);
         return;
     }
@@ -2003,10 +2096,23 @@ static void settings_start_remote_probe(SettingsApp *s) {
     s->probe_inflight = true;
     snprintf(s->probe_status, sizeof(s->probe_status), "Testing TLS 1.3 -> %s:%d ...",
              s->cfg.remote_host, s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878);
+    s->probe_dirty = true;
     g_mutex_unlock(&s->probe_mu);
 
+    /* Prior probe finished (probe_inflight was false) — join its handle before spawning next. */
+    if (s->probe_thread) {
+        GThread *old = s->probe_thread;
+        s->probe_thread = NULL;
+        g_thread_join(old);
+    }
+
     ProbeJob *pj = (ProbeJob *)calloc(1, sizeof(*pj));
-    if (!pj) return;
+    if (!pj) {
+        g_mutex_lock(&s->probe_mu);
+        s->probe_inflight = false;
+        g_mutex_unlock(&s->probe_mu);
+        return;
+    }
     pj->s = s;
     rosie_strlcpy(pj->params.host, s->cfg.remote_host, sizeof(pj->params.host));
     pj->params.port = s->cfg.remote_port > 0 ? s->cfg.remote_port : 7878;
@@ -2015,16 +2121,21 @@ static void settings_start_remote_probe(SettingsApp *s) {
     rosie_strlcpy(pj->params.device_name, "rosie-settings", sizeof(pj->params.device_name));
     pj->params.codec_pref = s->cfg.remote_codec;
 
-    GThread *th = g_thread_new("rosie-probe", settings_probe_thread, pj);
-    if (th) g_thread_unref(th);
+    s->probe_thread = g_thread_new("rosie-probe", settings_probe_thread, pj);
+    if (!s->probe_thread) {
+        free(pj);
+        g_mutex_lock(&s->probe_mu);
+        s->probe_inflight = false;
+        g_mutex_unlock(&s->probe_mu);
+    }
 }
 
-static void settings_paste_and_pair(SettingsApp *s) {
-    if (!s) return;
-    g_autofree char *clip = settings_read_clipboard();
+static void settings_apply_pair_clip(SettingsApp *s, const char *clip) {
+    if (!s || atomic_load(&s->shutting_down)) return;
     if (!clip || !*clip) {
         g_mutex_lock(&s->probe_mu);
         snprintf(s->probe_status, sizeof(s->probe_status), "Clipboard is empty — copy pairing link on host first");
+        s->probe_dirty = true;
         g_mutex_unlock(&s->probe_mu);
         return;
     }
@@ -2033,6 +2144,7 @@ static void settings_paste_and_pair(SettingsApp *s) {
     if (!rosie_remote_parse_pair_uri(clip, host, sizeof(host), &port, tok, sizeof(tok), pin, sizeof(pin))) {
         g_mutex_lock(&s->probe_mu);
         snprintf(s->probe_status, sizeof(s->probe_status), "Clipboard has no valid rosie:// pairing link");
+        s->probe_dirty = true;
         g_mutex_unlock(&s->probe_mu);
         return;
     }
@@ -2054,7 +2166,29 @@ static void settings_paste_and_pair(SettingsApp *s) {
     snprintf(qbuf, sizeof(qbuf), "\"%s\"", pin);
     rosie_config_write_key(s->config_path, "remote", "cert_pin", qbuf);
 
+    s->needs_redraw = true;
     settings_start_remote_probe(s);
+}
+
+static void on_pair_clip_ready(GObject *src, GAsyncResult *res, gpointer ud) {
+    g_autoptr(GError) err = NULL;
+    g_autofree char *clip = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(src), res, &err);
+    if (g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) return;
+    SettingsApp *s = (SettingsApp *)ud;
+    if (!s || atomic_load(&s->shutting_down)) return;
+    settings_apply_pair_clip(s, clip);
+}
+
+static void settings_paste_and_pair(SettingsApp *s) {
+    if (!s || atomic_load(&s->shutting_down)) return;
+    GdkDisplay *disp = gdk_display_get_default();
+    GdkClipboard *cb = disp ? gdk_display_get_clipboard(disp) : NULL;
+    if (!cb) {
+        settings_apply_pair_clip(s, NULL);
+        return;
+    }
+    /* Non-blocking GTK4 async clipboard read (cancelled cleanly on teardown via s->cancellable). */
+    gdk_clipboard_read_text_async(cb, s->cancellable, on_pair_clip_ready, s);
 }
 
 static void settings_exec_pair_host(SettingsApp *s) {
@@ -2124,6 +2258,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             break;
         case OID_MIC_GAIN:
             s->cfg.audio_gain = CLAMP(raw_val, 0.5, 3.0);
+            settings_sync_rt_atomics(s);
             fmt_toml_double(tval, sizeof(tval), "%.2f", s->cfg.audio_gain);
             rosie_config_write_key(p, "audio", "gain", tval);
             break;
@@ -2236,6 +2371,7 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_DEBUG_MASCOT: {
             int idx = CLAMP((int)lrint(raw_val), 0, 2);
             s->cfg.debug_mascot_hud = (VoxMascotHudMode)idx;
+            settings_sync_rt_atomics(s);
             snprintf(tval, sizeof(tval), "\"%s\"", kMascotNames[idx]);
             rosie_config_write_key(p, "debug", "mascot_hud", tval);
             break;
@@ -2309,11 +2445,8 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_REMOVE_MODELS: {
             int idx = CLAMP((int)lrint(raw_val), 0, 1);
             if (idx == 1) {
-                uint64_t freed = 0;
-                int n = rosie_hw_models_remove_local(&freed);
-                snprintf(s->net_action_msg, sizeof(s->net_action_msg),
-                         n > 0 ? "Removed %d file(s)  ·  Freed %.2f GB" : "No local cached GGUFs found",
-                         n, (double)freed / (1024.0 * 1024.0 * 1024.0));
+                /* Run blocking multi-GB GGUF removal off the GTK main thread on a joined worker. */
+                settings_start_models_job(s, true);
             }
             break;
         }
@@ -3759,14 +3892,21 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
             }
 
         } else if (opt->id == OID_REMOVE_MODELS) {
-            char spec[64];
-            if (s->net_action_msg[0]) {
-                rosie_strlcpy(spec, s->net_action_msg, sizeof(spec));
+            char spec[128];
+            bool need_scan = false;
+            g_mutex_lock(&s->probe_mu);
+            if (s->models_msg[0]) {
+                rosie_strlcpy(spec, s->models_msg, sizeof(spec));
+            } else if (s->models_valid) {
+                snprintf(spec, sizeof(spec), "%.2f GB", (double)s->models_bytes / (1024.0 * 1024.0 * 1024.0));
             } else {
-                int cnt = 0;
-                uint64_t bytes = rosie_hw_models_disk_bytes(&cnt);
-                snprintf(spec, sizeof(spec), "%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+                rosie_strlcpy(spec, "Scanning…", sizeof(spec));
             }
+            /* Cache disk stats (refreshed off-thread every 5 s) instead of a 144 Hz filesystem walk. */
+            need_scan = !s->models_busy &&
+                        (!s->models_valid || (g_get_monotonic_time() - s->models_scan_us) > 5000000LL);
+            g_mutex_unlock(&s->probe_mu);
+            if (need_scan) settings_start_models_job(s, false);
             draw_text_smooth(s, cr, spec, opt_cx, prev_y, 0, 13, 600, 1.0, 0.94, 0.97, 0.99, ea, true, ed_moving);
 
         } else if (opt->id == OID_PAIR_HOST) {
@@ -4018,10 +4158,15 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         cap_tuner_flush_save(s);
     }
 
+    bool animating = s->closing || s->needs_redraw || s->custom_dirty || s->cap_dirty;
+    s->needs_redraw = false;
+
     double target_ep = s->closing ? 0.0 : 1.0;
     vox_spring_step(&s->enter_spring, target_ep, dt);
     if (fabs(target_ep - s->enter_spring.value) < 0.002 && fabs(s->enter_spring.velocity) < 0.02) {
         vox_spring_reset(&s->enter_spring, target_ep);
+    } else {
+        animating = true;
     }
 
     if (s->closing && s->enter_spring.value <= 0.008) {
@@ -4034,57 +4179,82 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         vox_spring_step(&s->cat_glow[i], tg, dt);
         if (fabs(tg - s->cat_glow[i].value) < 0.001 && fabs(s->cat_glow[i].velocity) < 0.01) {
             vox_spring_reset(&s->cat_glow[i], tg);
+        } else {
+            animating = true;
         }
     }
     double target_lens = (double)(s->cat_idx - scope_cat_start(s->scope));
     vox_spring_step(&s->cat_lens, target_lens, dt);
     if (fabs(target_lens - s->cat_lens.value) < 0.001 && fabs(s->cat_lens.velocity) < 0.008) {
         vox_spring_reset(&s->cat_lens, target_lens);
+    } else {
+        animating = true;
     }
     vox_spring_step(&s->pill_kick, 0.0, dt);
     if (fabs(s->pill_kick.value) < 0.12 && fabs(s->pill_kick.velocity) < 1.0) {
         vox_spring_reset(&s->pill_kick, 0.0);
+    } else {
+        animating = true;
     }
     vox_spring_step(&s->cat_swap_spring, 1.0, dt);
     if (fabs(1.0 - s->cat_swap_spring.value) < 0.003 && fabs(s->cat_swap_spring.velocity) < 0.02) {
         vox_spring_reset(&s->cat_swap_spring, 1.0);
         s->prev_cat_idx = s->cat_idx;
+    } else {
+        animating = true;
     }
     double target_foc = s->focus_rail ? 0.0 : 1.0;
     vox_spring_step(&s->focus_spring, target_foc, dt);
     if (fabs(target_foc - s->focus_spring.value) < 0.002 && fabs(s->focus_spring.velocity) < 0.02) {
         vox_spring_reset(&s->focus_spring, target_foc);
+    } else {
+        animating = true;
     }
     vox_spring_step(&s->opt_spring, (double)s->opt_idx[s->cat_idx], dt);
     if (fabs((double)s->opt_idx[s->cat_idx] - s->opt_spring.value) < 0.002 && fabs(s->opt_spring.velocity) < 0.02) {
         vox_spring_reset(&s->opt_spring, (double)s->opt_idx[s->cat_idx]);
+    } else {
+        animating = true;
     }
     double target_ed = s->editing ? 1.0 : 0.0;
     vox_spring_step(&s->edit_spring, target_ed, dt);
     if (fabs(target_ed - s->edit_spring.value) < 0.002 && fabs(s->edit_spring.velocity) < 0.02) {
         vox_spring_reset(&s->edit_spring, target_ed);
+    } else {
+        animating = true;
     }
     double target_st = (s->editing && s->custom_studio) ? 1.0 : 0.0;
     vox_spring_step(&s->custom_studio_spring, target_st, dt);
     if (fabs(target_st - s->custom_studio_spring.value) < 0.002 && fabs(s->custom_studio_spring.velocity) < 0.02) {
         vox_spring_reset(&s->custom_studio_spring, target_st);
+    } else {
+        animating = true;
     }
     vox_spring_step(&s->custom_stop_lens, (double)s->custom_stop, dt);
     if (fabs((double)s->custom_stop - s->custom_stop_lens.value) < 0.001 && fabs(s->custom_stop_lens.velocity) < 0.008) {
         vox_spring_reset(&s->custom_stop_lens, (double)s->custom_stop);
+    } else {
+        animating = true;
     }
     vox_spring_step(&s->pill_w_spring, target_pw, dt);
     if (fabs(target_pw - s->pill_w_spring.value) < 0.6 && fabs(s->pill_w_spring.velocity) < 4.0) {
         vox_spring_reset(&s->pill_w_spring, target_pw);
+    } else {
+        animating = true;
     }
     double target_ch = opt_get_value(s, opt->id);
     vox_spring_step(&s->choice_spring, target_ch, dt);
     if (fabs(target_ch - s->choice_spring.value) < 0.002 && fabs(s->choice_spring.velocity) < 0.02) {
         vox_spring_reset(&s->choice_spring, target_ch);
+    } else {
+        animating = true;
     }
-    rosie_blur_list_tick(&s->blur_list, dt);
+    if (rosie_blur_list_tick(&s->blur_list, dt)) {
+        animating = true;
+    }
 
     if (s->mic_stream) {
+        animating = true;
         double live_db = (double)atomic_load(&s->mic_db_milli) / 100.0;
         double norm = CLAMP((live_db - s->cfg.audio_noise_gate_db) /
                             fmax(10.0, s->cfg.audio_ceiling_db - s->cfg.audio_noise_gate_db), 0.0, 1.0);
@@ -4099,6 +4269,11 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         }
     } else {
         vox_spring_step(&s->meter_spring, 0.0, dt);
+        if (fabs(s->meter_spring.value) < 0.002 && fabs(s->meter_spring.velocity) < 0.02) {
+            vox_spring_reset(&s->meter_spring, 0.0);
+        } else {
+            animating = true;
+        }
     }
 
     bool want_mascot_tick = s->editing && (
@@ -4109,6 +4284,7 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
           opt->id == OID_PRIMARY_THEME || opt->id == OID_SECONDARY_THEME))
     );
     if (want_mascot_tick) {
+        animating = true;
         RosieMascotInput minp;
         memset(&minp, 0, sizeof(minp));
         minp.state = ROSIE_MASCOT_LISTENING;
@@ -4129,21 +4305,34 @@ static gboolean on_settings_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) 
         rosie_mascot_step(&s->debug_mascot, &minp, dt, &s->debug_mascot_pose);
     }
 
+    if (s->toast[0] && s->anim_time <= s->toast_until + 0.35) {
+        animating = true;
+    }
+    g_mutex_lock(&s->probe_mu);
+    if (s->probe_dirty) {
+        s->probe_dirty = false;
+        animating = true;
+    }
+    g_mutex_unlock(&s->probe_mu);
+
     int req_w = (((int)lrint(s->pill_w_spring.value + s->pill_kick.value)) / 2) * 2;
     if (req_w < 220) req_w = 220;
     if (req_w != s->last_pill_req_w) {
         s->last_pill_req_w = req_w;
         gtk_widget_set_size_request(s->rail_pill, req_w, SET_PILL_H);
+        animating = true;
     }
 
     double ep = CLAMP(s->enter_spring.value, 0.0, 1.0);
-    gtk_widget_set_opacity(s->rail_pill, ep);
+    if (animating) {
+        gtk_widget_set_opacity(s->rail_pill, ep);
 
-    int em = (int)lrint((double)s->cfg.edge_margin_px - 20.0 * (1.0 - ep));
-    settings_apply_edge_margin(s, MAX(4, em));
+        int em = (int)lrint((double)s->cfg.edge_margin_px - 20.0 * (1.0 - ep));
+        settings_apply_edge_margin(s, MAX(4, em));
 
-    gtk_widget_queue_draw(s->bg_area);
-    gtk_widget_queue_draw(s->rail_area);
+        gtk_widget_queue_draw(s->bg_area);
+        gtk_widget_queue_draw(s->rail_area);
+    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -4293,18 +4482,22 @@ static gboolean on_key_pressed(
     (void)ctrl; (void)keycode;
     SettingsApp *s = (SettingsApp *)ud;
     if (s->closing) return TRUE;
+    s->needs_redraw = true;
 
     bool editing_pos = (s->editing && current_opt(s)->id == OID_POSITION);
     bool fine = ((state & GDK_SHIFT_MASK) != 0);
 
     /* Live Key-Chord Recorder inside Keys -> <Shortcut> (captures any Ctrl/Alt/Super/Shift + Key!) */
     if (s->editing && current_opt(s)->kind == OPT_SHORTCUT) {
-        if (keyval == GDK_KEY_Control_L || keyval == GDK_KEY_Control_R ||
-            keyval == GDK_KEY_Alt_L     || keyval == GDK_KEY_Alt_R ||
-            keyval == GDK_KEY_Shift_L   || keyval == GDK_KEY_Shift_R ||
-            keyval == GDK_KEY_Super_L   || keyval == GDK_KEY_Super_R ||
-            keyval == GDK_KEY_Meta_L    || keyval == GDK_KEY_Meta_R ||
-            keyval == GDK_KEY_ISO_Level3_Shift || keyval == GDK_KEY_Caps_Lock) {
+        if (keyval == GDK_KEY_Control_R) { s->sc_rctrl = true; return TRUE; }
+        if (keyval == GDK_KEY_Control_L) { s->sc_rctrl = false; return TRUE; }
+        if (keyval == GDK_KEY_Alt_R || keyval == GDK_KEY_ISO_Level3_Shift) { s->sc_ralt = true; return TRUE; }
+        if (keyval == GDK_KEY_Alt_L) { s->sc_ralt = false; return TRUE; }
+        if (keyval == GDK_KEY_Shift_R) { s->sc_rshift = true; return TRUE; }
+        if (keyval == GDK_KEY_Shift_L) { s->sc_rshift = false; return TRUE; }
+        if (keyval == GDK_KEY_Super_L || keyval == GDK_KEY_Super_R ||
+            keyval == GDK_KEY_Meta_L  || keyval == GDK_KEY_Meta_R ||
+            keyval == GDK_KEY_Caps_Lock) {
             return TRUE;
         }
         RosieShortcutId sid = opt_to_shortcut_id(current_opt(s)->id);
@@ -4320,17 +4513,6 @@ static gboolean on_key_pressed(
             rosie_config_write_key(s->config_path, "shortcuts", meta->config_key, "\"\"");
             if (s->cfg.audio_sound_effects) rosie_synth_play(ROSIE_SFX_HIDE, s->cfg.audio_sound_volume);
             s->editing = false;
-            return TRUE;
-        }
-
-        if (keyval == GDK_KEY_Control_R) { s->sc_rctrl = true; return TRUE; }
-        if (keyval == GDK_KEY_Control_L) { s->sc_rctrl = false; return TRUE; }
-        if (keyval == GDK_KEY_Alt_R || keyval == GDK_KEY_ISO_Level3_Shift) { s->sc_ralt = true; return TRUE; }
-        if (keyval == GDK_KEY_Alt_L) { s->sc_ralt = false; return TRUE; }
-        if (keyval == GDK_KEY_Shift_R) { s->sc_rshift = true; return TRUE; }
-        if (keyval == GDK_KEY_Shift_L) { s->sc_rshift = false; return TRUE; }
-        if (keyval == GDK_KEY_Super_L || keyval == GDK_KEY_Super_R ||
-            keyval == GDK_KEY_Meta_L  || keyval == GDK_KEY_Meta_R) {
             return TRUE;
         }
 
@@ -4365,6 +4547,7 @@ static gboolean on_key_pressed(
     if ((state & GDK_CONTROL_MASK) != 0) {
         if ((state & GDK_SHIFT_MASK) != 0 && (keyval == GDK_KEY_d || keyval == GDK_KEY_D)) {
             s->debug_unlocked = !s->debug_unlocked;
+            settings_sync_rt_atomics(s);
             s->custom_studio  = false;
             s->editing        = false;
             if (s->debug_unlocked) {
@@ -4652,6 +4835,7 @@ static gboolean on_key_pressed(
 static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer ud) {
     (void)ctrl;
     SettingsApp *s = (SettingsApp *)ud;
+    if (s) s->needs_redraw = true;
     int dir = (dy > 0.0 || dx > 0.0) ? +1 : -1;
     if (s->editing && s->blur_list.active) {
         rosie_blur_list_step(&s->blur_list, dir);
@@ -4676,6 +4860,7 @@ static gboolean on_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, 
 static void on_overlay_click(GtkGestureClick *g, int n_press, double x, double y, gpointer ud) {
     (void)g; (void)n_press;
     SettingsApp *s = (SettingsApp *)ud;
+    if (s) s->needs_redraw = true;
     if (!s || !s->editing || !s->blur_list.active) return;
     int hit = rosie_blur_list_hit_test(&s->blur_list, x, y);
     if (hit >= 0) {
@@ -4687,6 +4872,7 @@ static void on_overlay_click(GtkGestureClick *g, int n_press, double x, double y
 static void on_rail_click(GtkGestureClick *g, int n_press, double x, double y, gpointer ud) {
     (void)g; (void)n_press; (void)y;
     SettingsApp *s = (SettingsApp *)ud;
+    if (s) s->needs_redraw = true;
     int w = gtk_widget_get_width(s->rail_area);
     if (w <= 0) return;
 
@@ -4876,6 +5062,8 @@ int vox_settings_run(const char *config_path) {
             kill(old_pid, SIGTERM);
             g_free(s.config_path);
             vox_paths_clear(&s.paths);
+            g_mutex_clear(&s.mascot_mu);
+            g_mutex_clear(&s.probe_mu);
             return 0;
         }
     }
@@ -4884,6 +5072,9 @@ int vox_settings_run(const char *config_path) {
     vox_write_atomic(pid_file, my_pid);
 
     vox_config_load(&s.cfg, s.config_path, NULL, NULL);
+    s.cancellable  = g_cancellable_new();
+    s.needs_redraw = true;
+    settings_sync_rt_atomics(&s);
     settings_scan_main_models(&s);
     settings_scan_vlms(&s);
     settings_scan_tts_engines(&s);
@@ -4933,6 +5124,21 @@ int vox_settings_run(const char *config_path) {
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &s);
     int status = g_application_run(G_APPLICATION(app), 0, NULL);
 
+    /* Cancel async clipboard reads and join ALL worker threads before freeing SettingsApp / stack! */
+    atomic_store(&s.shutting_down, true);
+    if (s.cancellable) {
+        g_cancellable_cancel(s.cancellable);
+        g_clear_object(&s.cancellable);
+    }
+    if (s.probe_thread) {
+        g_thread_join(s.probe_thread);
+        s.probe_thread = NULL;
+    }
+    if (s.models_thread) {
+        g_thread_join(s.models_thread);
+        s.models_thread = NULL;
+    }
+
     settings_cancel_tts_preview(&s);
     if (sig_id) g_source_remove(sig_id);
     unlink(pid_file);
@@ -4941,7 +5147,13 @@ int vox_settings_run(const char *config_path) {
     g_clear_pointer(&s.mist_surf, cairo_surface_destroy);
     g_clear_pointer(&s.aura_mask, cairo_surface_destroy);
     g_clear_pointer(&s.glow_rgba, g_free);
-    g_clear_object(&s.css_provider);
+    if (s.css_provider) {
+        GdkDisplay *disp = gdk_display_get_default();
+        if (disp) {
+            gtk_style_context_remove_provider_for_display(disp, GTK_STYLE_PROVIDER(s.css_provider));
+        }
+        g_clear_object(&s.css_provider);
+    }
     g_object_unref(app);
     g_free(s.active_lang);
     g_free(s.config_path);

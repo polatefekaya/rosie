@@ -46,7 +46,9 @@ typedef enum {
     ROSIE_CAP_DESKTOP_ACT     = (1u << 9),
     ROSIE_CAP_WORKFLOW        = (1u << 10),
     ROSIE_CAP_IOT             = (1u << 11),
-    ROSIE_CAP_ADMIN           = (1u << 12)
+    ROSIE_CAP_ADMIN           = (1u << 12),
+    ROSIE_CAP_OS_EXEC         = (1u << 13),
+    ROSIE_CAP_IOT_CRITICAL    = (1u << 14)
 } RosieCap;
 
 /* Return default capability bitmask for `role` (ROSIE_ROLE_CONTACT -> 0). */

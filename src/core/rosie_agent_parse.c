@@ -102,48 +102,270 @@ static bool label_has_destructive_verb(const char *s) {
     return false;
 }
 
+/* ---------- JSON escape decoding + tool-name normalization (anti-bypass) ---------- */
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static bool parse_hex4(const char *p, uint32_t *out_val) {
+    uint32_t v = 0u;
+    for (int i = 0; i < 4; i++) {
+        int nib = hex_nibble(p[i]);
+        if (nib < 0) return false;
+        v = (v << 4) | (uint32_t)nib;
+    }
+    *out_val = v;
+    return true;
+}
+
+/* Decode one `\uXXXX` (+ optional low surrogate) at `p` (pointing at 'u'); returns chars consumed
+ * after the backslash (0 on failure) and writes the code point. */
+static size_t decode_u_escape(const char *p, uint32_t *cp_out) {
+    uint32_t cp = 0u;
+    if (p[0] != 'u' || !parse_hex4(p + 1, &cp)) return 0u;
+    size_t used = 5u;
+    if (cp >= 0xD800u && cp <= 0xDBFFu && p[5] == '\\' && p[6] == 'u') {
+        uint32_t lo = 0u;
+        if (parse_hex4(p + 7, &lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+            used = 11u;
+        }
+    }
+    *cp_out = cp;
+    return used;
+}
+
+/* Decode JSON string escapes (incl. \uXXXX) of raw text `src` into UTF-8 `out`. */
+static void decode_json_escapes(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!src) return;
+    size_t n = 0u;
+    const char *p = src;
+    while (*p && n + 1u < cap) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            uint32_t cp = 0u;
+            size_t used = decode_u_escape(p, &cp);
+            if (used > 0u) {
+                p += used;
+                char u8[4];
+                size_t ulen = (cp == 0u) ? 0u : rosie_utf8_encode(cp, u8);
+                if (ulen > 0u && n + ulen < cap) {
+                    memcpy(out + n, u8, ulen);
+                    n += ulen;
+                }
+                continue;
+            }
+            char ch = *p++;
+            if (ch == 'n') ch = '\n';
+            else if (ch == 'r') ch = '\r';
+            else if (ch == 't') ch = '\t';
+            else if (ch == 'b') ch = '\b';
+            else if (ch == 'f') ch = '\f';
+            out[n++] = ch;
+        } else {
+            out[n++] = *p++;
+        }
+    }
+    out[n] = '\0';
+}
+
+/* Normalize `provider.tool` (and escaped variants) -> lowercase bare tool (e.g. `pty.pty_run` ->
+ * `pty_run`) plus lowercase provider prefix (`pty`). */
+static void normalize_tool_name(const char *raw, char *bare_out, size_t bare_cap,
+                                char *prov_out, size_t prov_cap) {
+    if (bare_out && bare_cap > 0u) bare_out[0] = '\0';
+    if (prov_out && prov_cap > 0u) prov_out[0] = '\0';
+    if (!raw || !*raw) return;
+    char dec[160];
+    decode_json_escapes(raw, dec, sizeof(dec));
+    char *t = rosie_str_trim_inplace(dec);
+    for (char *q = t; *q; q++) *q = (char)tolower((unsigned char)*q);
+    /* Accept `/`, `:` and `.` provider separators alike (`pty/pty_run`, `pty::pty_run`). */
+    char *sep = NULL;
+    for (char *q = t; *q; q++) {
+        if (*q == '.' || *q == '/' || *q == ':') sep = q;
+    }
+    if (sep && sep[1] != '\0') {
+        if (prov_out && prov_cap > 0u) {
+            char *ps = t;
+            size_t plen = (size_t)(sep - ps);
+            while (plen > 0u && (ps[plen - 1u] == ':' || ps[plen - 1u] == '.')) plen--;
+            if (plen >= prov_cap) plen = prov_cap - 1u;
+            memcpy(prov_out, ps, plen);
+            prov_out[plen] = '\0';
+        }
+        if (bare_out && bare_cap > 0u) rosie_strlcpy(bare_out, sep + 1, bare_cap);
+    } else if (bare_out && bare_cap > 0u) {
+        rosie_strlcpy(bare_out, t, bare_cap);
+    }
+}
+
+/* Detect privilege escalation (`sudo`, `doas`, `pkexec`, `su`, `runas`) at any command boundary
+ * (start, after `;`/`|`/`&`/`$(`/backtick, or wrapped by env/xargs), with JSON escapes decoded. */
+static bool has_priv_esc_cmd(const char *cmd) {
+    if (!cmd || !*cmd) return false;
+    char dec[600];
+    decode_json_escapes(cmd, dec, sizeof(dec));
+    for (char *q = dec; *q; q++) *q = (char)tolower((unsigned char)*q);
+    static const char *const k_priv[] = { "sudo", "doas", "pkexec", "su", "runas" };
+    const char *p = dec;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ';' || *p == '|' || *p == '&' ||
+                      *p == '(' || *p == '`' || *p == '"' || *p == '\'' || *p == '{')) {
+            p++;
+        }
+        if (!*p) break;
+        const char *ts = p;
+        while (*p && !isspace((unsigned char)*p) && *p != ';' && *p != '|' && *p != '&' &&
+               *p != '(' && *p != ')' && *p != '`' && *p != '"' && *p != '\'') {
+            p++;
+        }
+        const char *base = ts;
+        for (const char *q = ts; q < p; q++) {
+            if (*q == '/' || *q == '\\') base = q + 1;
+        }
+        size_t blen = (size_t)(p - base);
+        if (blen > 4u && memcmp(base + blen - 4u, ".exe", 4) == 0) blen -= 4u;
+        for (size_t k = 0u; k < ROSIE_ARRAY_LEN(k_priv); k++) {
+            size_t klen = strlen(k_priv[k]);
+            if (blen == klen && memcmp(base, k_priv[k], klen) == 0) return true;
+        }
+        /* Wrapper commands: inspect their next token as a command too. */
+        if ((blen == 3u && memcmp(base, "env", 3) == 0) ||
+            (blen == 5u && memcmp(base, "xargs", 5) == 0) ||
+            (blen == 4u && memcmp(base, "exec", 4) == 0) ||
+            (blen == 4u && memcmp(base, "nice", 4) == 0) ||
+            (blen == 7u && memcmp(base, "command", 7) == 0) ||
+            (blen == 7u && memcmp(base, "timeout", 7) == 0)) {
+            continue;
+        }
+        /* Skip argument tokens until the next command boundary. */
+        while (*p && *p != ';' && *p != '|' && *p != '&' && *p != '\n' && *p != '\r' &&
+               *p != '`' && !(*p == '$' && p[1] == '(')) {
+            p++;
+        }
+        if (*p == '$' && p[1] == '(') p += 2;
+    }
+    return false;
+}
+
+static bool is_catastrophic_shell(const char *cmd) {
+    if (!cmd || !*cmd) return false;
+    char dec[600];
+    decode_json_escapes(cmd, dec, sizeof(dec));
+    for (char *q = dec; *q; q++) *q = (char)tolower((unsigned char)*q);
+    if (strstr(dec, ":(){") || strstr(dec, "rm -rf /") || strstr(dec, "rm -fr /") ||
+        strstr(dec, "--no-preserve-root") || strstr(dec, "mkfs") || strstr(dec, "of=/dev/")) {
+        return true;
+    }
+    if ((strstr(dec, "curl") || strstr(dec, "wget")) &&
+        (strstr(dec, "|sh") || strstr(dec, "| sh") || strstr(dec, "|bash") || strstr(dec, "| bash") ||
+         strstr(dec, "|zsh") || strstr(dec, "| zsh") || strstr(dec, "|iex") || strstr(dec, "| iex") ||
+         strstr(dec, "invoke-expression"))) {
+        return true;
+    }
+    return false;
+}
+
+static bool extract_json_str(const char *s, const char *key, char *out, size_t cap);
+
+static RosieSafetyTier gate_bank1_payload(const RosieCuMemory *mem, const char *app,
+                                          const char *payload, char *reason_out, size_t reason_cap) {
+    if (!mem || !payload || !*payload) return ROSIE_TIER_1_AUTO;
+    const char *why_ptr = NULL;
+    RosieGateVerdict gv = rosie_cu_mem_check_gate(mem, 0u, app, payload, &why_ptr);
+    if (gv == ROSIE_GATE_BLOCKED) {
+        if (reason_out && reason_cap > 0) {
+            snprintf(reason_out, reason_cap, "Bank-1 Hard Block: %s",
+                     (why_ptr && *why_ptr) ? why_ptr : "forbidden payload");
+        }
+        return ROSIE_TIER_3_BLOCKED;
+    }
+    if (gv == ROSIE_GATE_REQUIRE_CONFIRM) {
+        if (reason_out && reason_cap > 0) {
+            snprintf(reason_out, reason_cap, "%s: %.120s",
+                     (why_ptr && *why_ptr) ? why_ptr : "Confirm action", payload);
+        }
+        return ROSIE_TIER_2_CONFIRM;
+    }
+    return ROSIE_TIER_1_AUTO;
+}
+
 RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
                                             const RosieAgentAction *act,
                                             const RosieSceneGraph *scene,
                                             char *reason_out, size_t reason_cap) {
     if (!act) return ROSIE_TIER_3_BLOCKED;
     if (reason_out && reason_cap > 0) reason_out[0] = '\0';
+    const char *app = (scene && scene->app_id[0]) ? scene->app_id : "";
 
-    /* Tier 3 Hard Block: Bank-1 canonicalizer (blocks rm -rf, curl|sh, dd, exfil, sudo, etc.) */
+    /* Decode TOOL payloads (normalize `provider.tool`, unwrap JSON \uXXXX escapes & cmd/input). */
+    char tool_bare[96] = "";
+    char tool_prov[48] = "";
+    char tool_decoded[600] = "";
+    char tool_cmd[512] = "";
+    bool is_exec_tool = false;
+    if (act->kind == ROSIE_AG_TOOL) {
+        normalize_tool_name(act->arg1, tool_bare, sizeof(tool_bare), tool_prov, sizeof(tool_prov));
+        decode_json_escapes(act->arg2, tool_decoded, sizeof(tool_decoded));
+        if (!extract_json_str(act->arg2, "cmd", tool_cmd, sizeof(tool_cmd)) &&
+            !extract_json_str(act->arg2, "command", tool_cmd, sizeof(tool_cmd)) &&
+            !extract_json_str(act->arg2, "input", tool_cmd, sizeof(tool_cmd)) &&
+            !extract_json_str(act->arg2, "script", tool_cmd, sizeof(tool_cmd))) {
+            rosie_strlcpy(tool_cmd, tool_decoded, sizeof(tool_cmd));
+        }
+        bool prov_exec = (strcmp(tool_prov, "pty") == 0 || strcmp(tool_prov, "shell") == 0 ||
+                          strcmp(tool_prov, "schedule") == 0 || strcmp(tool_prov, "terminal") == 0);
+        bool name_exec = (strcmp(tool_bare, "pty_run") == 0 || strcmp(tool_bare, "pty_send") == 0 ||
+                          strstr(tool_bare, "shell") != NULL || strstr(tool_bare, "exec") != NULL ||
+                          strstr(tool_bare, "run_command") != NULL || strstr(tool_bare, "schedule") != NULL);
+        is_exec_tool = (prov_exec || name_exec) && strcmp(tool_bare, "pty_read") != 0;
+    }
+
+    /* Unconditional Tier-3 Hard Block on privilege escalation / catastrophic payloads across
+     * SHELL, SCHEDULE and TOOL (independent of whether Bank-1 memory is attached). */
+    if (act->kind == ROSIE_AG_SHELL && has_priv_esc_cmd(act->arg1)) {
+        if (reason_out && reason_cap > 0) {
+            snprintf(reason_out, reason_cap, "Bank-1 Hard Block: privilege escalation disallowed");
+        }
+        return ROSIE_TIER_3_BLOCKED;
+    }
+    if (act->kind == ROSIE_AG_SCHEDULE &&
+        (has_priv_esc_cmd(act->arg2) || has_priv_esc_cmd(act->arg1) || is_catastrophic_shell(act->arg2))) {
+        if (reason_out && reason_cap > 0) {
+            snprintf(reason_out, reason_cap, "Bank-1 Hard Block: forbidden scheduled command");
+        }
+        return ROSIE_TIER_3_BLOCKED;
+    }
+    if (act->kind == ROSIE_AG_TOOL &&
+        (has_priv_esc_cmd(tool_cmd) || is_catastrophic_shell(tool_cmd) ||
+         is_catastrophic_shell(tool_decoded))) {
+        if (reason_out && reason_cap > 0) {
+            snprintf(reason_out, reason_cap, "Bank-1 Hard Block: forbidden tool command");
+        }
+        return ROSIE_TIER_3_BLOCKED;
+    }
+
+    /* Tier 3 Hard Block: Bank-1 canonicalizer (blocks rm -rf, curl|sh, dd, exfil, etc.)
+     * enforced across SHELL, OPEN_APP, TYPE, SCHEDULE and TOOL. */
     if (mem) {
-        const char *payload = act->arg1[0] ? act->arg1 : act->arg2;
-        const char *app = (scene && scene->app_id[0]) ? scene->app_id : "";
-
-        /* Unconditional Tier-3 block on privilege escalation in SHELL */
-        if (act->kind == ROSIE_AG_SHELL) {
-            const char *p = act->arg1;
-            while (*p && isspace((unsigned char)*p)) p++;
-            if (strncmp(p, "sudo ", 5) == 0 || strncmp(p, "doas ", 5) == 0 || strncmp(p, "pkexec ", 7) == 0) {
-                if (reason_out && reason_cap > 0) {
-                    snprintf(reason_out, reason_cap, "Bank-1 Hard Block: privilege escalation disallowed");
-                }
-                return ROSIE_TIER_3_BLOCKED;
-            }
-        }
-
+        RosieSafetyTier t = ROSIE_TIER_1_AUTO;
         if (act->kind == ROSIE_AG_SHELL || act->kind == ROSIE_AG_OPEN_APP || act->kind == ROSIE_AG_TYPE) {
-            const char *why_ptr = NULL;
-            RosieGateVerdict gv = rosie_cu_mem_check_gate(mem, 0u, app, payload, &why_ptr);
-            if (gv == ROSIE_GATE_BLOCKED) {
-                if (reason_out && reason_cap > 0) {
-                    snprintf(reason_out, reason_cap, "Bank-1 Hard Block: %s",
-                             (why_ptr && *why_ptr) ? why_ptr : "forbidden payload");
-                }
-                return ROSIE_TIER_3_BLOCKED;
-            }
-            if (gv == ROSIE_GATE_REQUIRE_CONFIRM) {
-                if (reason_out && reason_cap > 0) {
-                    snprintf(reason_out, reason_cap, "%s: %.120s",
-                             (why_ptr && *why_ptr) ? why_ptr : "Confirm action", payload);
-                }
-                return ROSIE_TIER_2_CONFIRM;
-            }
+            t = gate_bank1_payload(mem, app, act->arg1[0] ? act->arg1 : act->arg2, reason_out, reason_cap);
+        } else if (act->kind == ROSIE_AG_SCHEDULE) {
+            t = gate_bank1_payload(mem, app, act->arg2, reason_out, reason_cap);
+            if (t == ROSIE_TIER_1_AUTO) t = gate_bank1_payload(mem, app, act->arg1, reason_out, reason_cap);
+        } else if (act->kind == ROSIE_AG_TOOL) {
+            t = gate_bank1_payload(mem, app, tool_cmd, reason_out, reason_cap);
+            if (t == ROSIE_TIER_1_AUTO) t = gate_bank1_payload(mem, app, tool_decoded, reason_out, reason_cap);
         }
+        if (t != ROSIE_TIER_1_AUTO) return t;
     }
 
     /* Tier 2 Confirm (Autonomous-First Policy — NEVER nag on harmless browser/app/dev commands!):
@@ -159,10 +381,20 @@ RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
     }
 
     if (act->kind == ROSIE_AG_TOOL) {
-        if ((rosie_str_ieq(act->arg1, "pty_run") || rosie_str_ieq(act->arg1, "pty_send")) &&
-            rosie_agent_is_destructive_shell(act->arg2)) {
+        /* PTY / shell / schedule tools: anything beyond strict read-only shell needs Tier-2. */
+        if (is_exec_tool &&
+            (rosie_agent_is_destructive_shell(tool_cmd) || rosie_agent_is_destructive_shell(tool_decoded) ||
+             !rosie_agent_is_readonly_shell(tool_cmd))) {
             if (reason_out && reason_cap > 0) {
-                snprintf(reason_out, reason_cap, "Confirm destructive PTY command: %.110s", act->arg2);
+                snprintf(reason_out, reason_cap, "Confirm exec tool %.40s: %.100s",
+                         tool_bare[0] ? tool_bare : "tool", tool_cmd);
+            }
+            return ROSIE_TIER_2_CONFIRM;
+        }
+        if (label_has_destructive_verb(tool_bare) || rosie_agent_is_destructive_shell(tool_decoded)) {
+            if (reason_out && reason_cap > 0) {
+                snprintf(reason_out, reason_cap, "Confirm destructive tool %.60s",
+                         tool_bare[0] ? tool_bare : "tool");
             }
             return ROSIE_TIER_2_CONFIRM;
         }
@@ -195,14 +427,13 @@ RosieSafetyTier rosie_agent_classify_safety(const RosieCuMemory *mem,
         return ROSIE_TIER_2_CONFIRM;
     }
 
+    /* SCHEDULE creates persistent unattended execution: ALWAYS Tier-2 (never TIER_1_AUTO). */
     if (act->kind == ROSIE_AG_SCHEDULE) {
-        if (rosie_agent_is_destructive_shell(act->arg2)) {
-            if (reason_out && reason_cap > 0) {
-                snprintf(reason_out, reason_cap, "Confirm scheduled command: %.110s", act->arg2);
-            }
-            return ROSIE_TIER_2_CONFIRM;
+        if (reason_out && reason_cap > 0) {
+            snprintf(reason_out, reason_cap, "Confirm scheduled command: %.110s",
+                     act->arg2[0] ? act->arg2 : act->arg1);
         }
-        return ROSIE_TIER_1_AUTO;
+        return ROSIE_TIER_2_CONFIRM;
     }
 
     return ROSIE_TIER_1_AUTO;
@@ -225,6 +456,18 @@ static bool extract_json_str(const char *s, const char *key, char *out, size_t c
     while (*p && *p != '"' && n + 1 < cap) {
         if (*p == '\\' && p[1]) {
             p++;
+            uint32_t cp = 0u;
+            size_t used = decode_u_escape(p, &cp);
+            if (used > 0u) {
+                p += used;
+                char u8[4];
+                size_t ulen = (cp == 0u) ? 0u : rosie_utf8_encode(cp, u8);
+                if (ulen > 0u && n + ulen < cap) {
+                    memcpy(out + n, u8, ulen);
+                    n += ulen;
+                }
+                continue;
+            }
             if (*p == 'n') out[n++] = ' ';
             else if (*p == 't') out[n++] = ' ';
             else out[n++] = *p;

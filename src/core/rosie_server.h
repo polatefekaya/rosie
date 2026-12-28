@@ -102,7 +102,10 @@ typedef struct {
         void       *userdata
     );
 
-    /* Optional (Milestone 16): remote desktop agent control (`VWP_MSG_AGENT_CMD`). */
+    /* Optional (Milestone 16): remote desktop agent control (`VWP_MSG_AGENT_CMD`).
+     * M70: only invoked for privileged (owner, PQ-E2EE, non-satellite) clients; "approve"/"deny"
+     * are only forwarded from a `VWP_MSG_APPROVAL_RESP` matching a pending request issued via
+     * `rosie_server_send_approval_req()` (arg = decimal req_id). */
     bool (*agent_cmd)(const char *cmd, const char *arg, void *userdata);
 
     /* Optional (Milestone 16.5): first-class remote continuous chat (`VWP_MSG_CHAT_REQ`). */
@@ -118,6 +121,15 @@ typedef struct {
     const char *cert_dir_override;
 
     void *userdata;
+
+    /* Optional (M70): dedicated PQ-E2EE pairing PIN (copied at start). NULL/"" -> the auth token
+     * doubles as the PQ PIN. The PIN is Argon2id-stretched and bound to the server cert identity. */
+    const char *pq_pairing_pin;
+
+    /* Optional (M70): reject plaintext (non-PQ-E2EE) AUTH and application frames entirely.
+     * When false, legacy plaintext-over-TLS clients remain accepted, but a session that has
+     * activated PQ-E2EE can NEVER be downgraded back to plaintext. */
+    bool require_pq;
 } RosieServerHooks;
 
 typedef struct {
@@ -144,6 +156,14 @@ RosieServer *rosie_server_start(
 
 /* Hot-update the auth token without restarting the server (for instant token rotation). */
 void rosie_server_set_token(RosieServer *srv, const char *new_token);
+
+/* Hot-update the dedicated PQ-E2EE pairing PIN (NULL/"" -> fall back to the auth token). */
+void rosie_server_set_pq_pin(RosieServer *srv, const char *pin);
+
+/* Issue a remote approval prompt: records a pending {req_id, tier2_code} (single-use, 120 s TTL)
+ * and sends `VWP_MSG_APPROVAL_REQ` to privileged clients. Only a matching `VWP_MSG_APPROVAL_RESP`
+ * (same req_id + constant-time code match) is forwarded to `hooks.agent_cmd`. */
+bool rosie_server_send_approval_req(RosieServer *srv, const VwpApprovalReqMsg *req);
 
 /* Broadcast live host agent snapshot to all authenticated remote clients (Milestone 16). */
 void rosie_server_broadcast_agent_snap(RosieServer *srv, const VwpAgentSnapMsg *snap);

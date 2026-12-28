@@ -74,6 +74,13 @@ bool rosie_chat_store_init(RosieChatStore *st,
 void rosie_chat_store_set_enc_key(RosieChatStore *st,
                                   const uint8_t enc_key_opt[ROSIE_AES256_KEY_BYTES]);
 
+/* Load or create a persistent 32-byte master encryption key for RosieChatStore & Vault RAG.
+ * Uses OS keyring (`secret-tool` on Linux desktop, DPAPI on Win32) when available, falling
+ * back cleanly to a `0600` HKDF-stretched keyfile `<data_dir>/.rosie_master.key`
+ * (`O_CREAT|O_NOFOLLOW|O_CLOEXEC`). Zeroes all temporary secrets with `rosie_secure_zero()`.
+ * Returns 0 on success, -1 on failure. */
+int rosie_chat_store_load_or_create_key(const char *data_dir, uint8_t key_out[32]);
+
 /* Release store resources and securely wipe any encryption key material. Safe on zeroed structs. */
 void rosie_chat_store_clear(RosieChatStore *st);
 

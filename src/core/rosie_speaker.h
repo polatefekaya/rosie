@@ -54,9 +54,24 @@ typedef struct {
 } RosieSpeakerProfile;
 
 typedef struct {
+    char      backend[16]; /* Must match querying encoder backend ("onnx" / "dsp32") */
+    uint32_t  dim;
+    float     emb[ROSIE_SPK_MAX_DIM];
+} RosieSpkCohortEntry;
+
+#define ROSIE_SPK_MAX_COHORT     128 /* Real observed background/imposter embeddings kept for AS-Norm */
+#define ROSIE_SPK_COHORT_MIN_GATE 8  /* Minimum cohort size before `asnorm_z` gates HIGH matches */
+
+typedef struct {
     RosieSpeakerProfile *items;
     size_t               count;
     size_t               cap;
+    /* Real negative/background cohort (non-enrolled meeting speakers) persisted as optional
+     * `"cohort"` array in speakers.json (fully backward compatible with v1/v2/v3 files). */
+    RosieSpkCohortEntry *cohort;
+    size_t               cohort_count;
+    size_t               cohort_cap;
+    size_t               cohort_next; /* Ring-buffer replacement cursor once full */
 } RosieSpeakerVault;
 
 typedef struct {
@@ -124,6 +139,9 @@ bool  rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path);
  * - Slot 0 is the immutable confirmed anchor (never overwritten by unsupervised adaptation).
  * - Unsupervised updates (`user_confirmed == false`) require strict anchor consistency to prevent
  *   centroid drift across sessions.
+ * - NEVER creates a reserved OWNER profile ("You"/"owner") — passive audio can never lock the owner
+ *   slot-0 anchor, even with `user_confirmed == true`. Use `rosie_spk_vault_enroll()` /
+ *   `rosie_spk_enroll_pcm()` from an explicit user-driven enrollment flow instead.
  * - Diverse conditions fill up to `ROSIE_SPK_MAX_PROTOS` (8) slots; when full, the two most
  *   redundant non-anchor slots merge together so rare acoustic conditions are preserved! */
 bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
@@ -133,12 +151,24 @@ bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
                            uint32_t           dim,
                            bool               user_confirmed);
 
-/* User-confirmed enrollment (delegates to `rosie_spk_vault_adapt(..., true)`). */
+/* Explicit user-confirmed enrollment (CLI `rosie meeting speakers enroll` / UI confirmation).
+ * The ONLY path allowed to create a reserved OWNER ("You") profile. */
 bool rosie_spk_vault_enroll(RosieSpeakerVault *v,
                             const char        *name,
                             const char        *backend,
                             const float       *emb,
                             uint32_t           dim);
+
+/* Add a real background/imposter embedding (e.g. an unmatched remote meeting speaker centroid)
+ * to the AS-Norm cohort. Rejects embeddings that match an enrolled profile or duplicate an existing
+ * cohort entry. Returns true if added. */
+bool rosie_spk_vault_add_cohort(RosieSpeakerVault *v,
+                                const char        *backend,
+                                const float       *emb,
+                                uint32_t           dim);
+
+/* Count enrolled profiles with prototypes for `backend` (all backends when NULL). */
+size_t rosie_spk_vault_backend_count(const RosieSpeakerVault *v, const char *backend_opt);
 
 /* Lookup a profile by name (and optional backend filter). */
 const RosieSpeakerProfile *rosie_spk_vault_find(const RosieSpeakerVault *v,
@@ -246,6 +276,12 @@ size_t rosie_spk_enroll_pcm(RosieSpeakerEncoder *enc,
  * Returns spoof probability in [0..1]; values > 0.65f flag `spoof_suspected` and force NONE. */
 typedef float (*RosieSpkAntispoofFn)(const float *pcm, size_t n, void *userdata);
 
+/* Built-in lightweight pure-C17 acoustic liveness / replay heuristic (`RosieSpkAntispoofFn`):
+ * scores hard clipping, digital-silence gating, DC offset, band-limited (telephone/loudspeaker
+ * replay) spectra and unnaturally flat spectral envelopes. Conservative by design (single weak
+ * cues never exceed the 0.65 threshold). Pass as `antispoof_opt` to `rosie_spk_identify_pcm_ex()`. */
+float rosie_spk_antispoof_heuristic(const float *pcm, size_t n, void *userdata);
+
 typedef struct {
     RosieSpkMatchTier tier;
     char              name[64];
@@ -254,11 +290,14 @@ typedef struct {
     char              tts_voice[48];
     float             sim;
     float             asnorm_z;
+    bool              asnorm_gated;   /* true when a real cohort (>= ROSIE_SPK_COHORT_MIN_GATE) gated HIGH */
+    uint32_t          cohort_size;
     float             margin;
     float             anchor_sim;
     float             quality;
     bool              overlap;
     bool              spoof_suspected;
+    float             spoof_prob;
     float             duration_s;
     uint32_t          emb_dim;
     float             emb[ROSIE_SPK_MAX_DIM];

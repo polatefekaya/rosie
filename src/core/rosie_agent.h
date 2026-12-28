@@ -290,6 +290,8 @@ typedef struct {
 
     /* ---- Milestone 29: Cross-Session Persistent User Memory (optional, read-only during steps) ---- */
     const RosieUserMemory *user_memory;
+    /* Preferred thread-safe callback that formats user_memory under the host's mutex (avoids C-13 race). */
+    size_t (*format_user_memory)(void *ctx, char *out, size_t cap);
 } RosieAgentHost;
 
 typedef struct RosieAgent RosieAgent;

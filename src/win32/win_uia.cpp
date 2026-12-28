@@ -18,18 +18,75 @@
 
 namespace {
 
-static IUIAutomation *get_uia(void) {
-    static bool com_inited = false;
-    static IUIAutomation *uia = NULL;
-    if (!com_inited) {
+/* Per-call MTA COM apartment guard.
+ * Never clobbers an existing STA apartment (e.g. Win32 UI thread): when CoInitializeEx
+ * returns RPC_E_CHANGED_MODE, should_uninit stays false and callers marshal onto a
+ * dedicated MTA worker thread so IUIAutomation always runs in a clean MTA apartment. */
+struct MtaGuard {
+    bool is_mta;
+    bool should_uninit;
+
+    MtaGuard() : is_mta(false), should_uninit(false) {
         HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-        if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) com_inited = true;
+        if (SUCCEEDED(hr)) {
+            is_mta = true;
+            should_uninit = true;
+        }
     }
-    if (!uia && com_inited) {
-        CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
-                         IID_IUIAutomation, (void **)&uia);
+    ~MtaGuard() {
+        if (should_uninit) {
+            CoUninitialize();
+        }
+    }
+};
+
+static IUIAutomation *create_local_uia(void) {
+    IUIAutomation *uia = NULL;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+                                IID_IUIAutomation, (void **)&uia))) {
+        return NULL;
     }
     return uia;
+}
+
+typedef bool (*UiaMtaFn)(IUIAutomation *uia, void *arg);
+
+struct UiaThreadCall {
+    UiaMtaFn fn;
+    void    *arg;
+    bool     ok;
+};
+
+static DWORD WINAPI uia_mta_worker_proc(LPVOID lp) {
+    UiaThreadCall *call = (UiaThreadCall *)lp;
+    if (!call || !call->fn) return 0;
+    MtaGuard com;
+    if (!com.is_mta) return 0;
+    IUIAutomation *uia = create_local_uia();
+    if (!uia) return 0;
+    call->ok = call->fn(uia, call->arg);
+    uia->Release();
+    return 0;
+}
+
+static bool run_in_mta(UiaMtaFn fn, void *arg) {
+    if (!fn) return false;
+    MtaGuard com;
+    if (com.is_mta) {
+        IUIAutomation *uia = create_local_uia();
+        if (!uia) return false;
+        bool ok = fn(uia, arg);
+        uia->Release();
+        return ok;
+    }
+    /* Current thread is STA (e.g. Win32 UI thread): dispatch to a dedicated MTA thread
+     * so we never clobber the caller's COM apartment or deadlock UIA callbacks. */
+    UiaThreadCall call = { fn, arg, false };
+    HANDLE th = CreateThread(NULL, 0, uia_mta_worker_proc, &call, 0, NULL);
+    if (!th) return false;
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    return call.ok;
 }
 
 static void bstr_to_utf8(BSTR b, char *out, size_t cap) {
@@ -114,6 +171,8 @@ static void walk_uia_tree(IUIAutomationTreeWalker *walker, IUIAutomationElement 
             }
 
             IUIAutomationValuePattern *vp = NULL;
+            BOOL is_password = FALSE;
+            (void)el->get_CurrentIsPassword(&is_password);
             if (SUCCEEDED(el->GetCurrentPatternAs(UIA_ValuePatternId, IID_IUIAutomationValuePattern, (void **)&vp)) && vp) {
                 BOOL readonly = FALSE;
                 (void)vp->get_CurrentIsReadOnly(&readonly);
@@ -121,8 +180,9 @@ static void walk_uia_tree(IUIAutomationTreeWalker *walker, IUIAutomationElement 
                     node.state_flags |= ROSIE_UI_STATE_EDITABLE;
                     if (focused) g->active_editable = true;
                 }
+                /* Never read or transmit password field contents into the scene graph. */
                 BSTR bval = NULL;
-                if (SUCCEEDED(vp->get_CurrentValue(&bval)) && bval) {
+                if (!is_password && SUCCEEDED(vp->get_CurrentValue(&bval)) && bval) {
                     bstr_to_utf8(bval, node.value, sizeof(node.value));
                     SysFreeString(bval);
                 }
@@ -238,15 +298,30 @@ static bool uia_walk_and_act(IUIAutomationTreeWalker *walker, IUIAutomationEleme
     return false;
 }
 
-static bool win_uia_snapshot_focused(RosieSceneGraph *g, uint32_t max_nodes) {
-    if (!g) return false;
-    IUIAutomation *uia = get_uia();
-    if (!uia) return false;
-    HWND hwnd = GetForegroundWindow();
-    if (!hwnd) return false;
+static bool uia_snapshot_impl(IUIAutomation *uia, void *arg);
+static bool uia_invoke_impl(IUIAutomation *uia, void *arg);
+static bool uia_set_text_impl(IUIAutomation *uia, void *arg);
+
+struct UiaSnapshotArgs {
+    RosieSceneGraph *g;
+    uint32_t         max_nodes;
+    HWND             hwnd;
+};
+
+struct UiaActArgs {
+    const char *label_hint;
+    RosieCuRect rect_hint;
+    const char *text;
+    HWND        hwnd;
+};
+
+static bool uia_snapshot_impl(IUIAutomation *uia, void *arg) {
+    UiaSnapshotArgs *a = (UiaSnapshotArgs *)arg;
+    if (!uia || !a || !a->g || !a->hwnd) return false;
+    RosieSceneGraph *g = a->g;
 
     IUIAutomationElement *root = NULL;
-    if (FAILED(uia->ElementFromHandle(hwnd, &root)) || !root) return false;
+    if (FAILED(uia->ElementFromHandle(a->hwnd, &root)) || !root) return false;
 
     BSTR btitle = NULL;
     if (SUCCEEDED(root->get_CurrentName(&btitle)) && btitle) {
@@ -255,46 +330,58 @@ static bool win_uia_snapshot_focused(RosieSceneGraph *g, uint32_t max_nodes) {
     }
     IUIAutomationTreeWalker *walker = NULL;
     if (SUCCEEDED(uia->get_ControlViewWalker(&walker)) && walker) {
-        walk_uia_tree(walker, root, g, max_nodes ? max_nodes : 128u, 0);
+        walk_uia_tree(walker, root, g, a->max_nodes ? a->max_nodes : 128u, 0);
         walker->Release();
     }
     root->Release();
     return true;
 }
 
-static bool win_uia_invoke_action(const char *label_hint, RosieCuRect rect_hint) {
-    IUIAutomation *uia = get_uia();
-    HWND hwnd = GetForegroundWindow();
-    if (!uia || !hwnd) return false;
+static bool uia_act_common(IUIAutomation *uia, UiaActArgs *a, const char *set_text_val) {
+    if (!uia || !a || !a->hwnd) return false;
     IUIAutomationElement *root = NULL;
-    if (FAILED(uia->ElementFromHandle(hwnd, &root)) || !root) return false;
+    if (FAILED(uia->ElementFromHandle(a->hwnd, &root)) || !root) return false;
     IUIAutomationTreeWalker *walker = NULL;
     bool ok = false;
     if (SUCCEEDED(uia->get_ControlViewWalker(&walker)) && walker) {
         int visited = 0;
-        ok = uia_walk_and_act(walker, root, label_hint, rect_hint, NULL, 0, &visited);
+        ok = uia_walk_and_act(walker, root, a->label_hint, a->rect_hint, set_text_val, 0, &visited);
         walker->Release();
     }
     root->Release();
     return ok;
 }
 
+static bool uia_invoke_impl(IUIAutomation *uia, void *arg) {
+    return uia_act_common(uia, (UiaActArgs *)arg, NULL);
+}
+
+static bool uia_set_text_impl(IUIAutomation *uia, void *arg) {
+    UiaActArgs *a = (UiaActArgs *)arg;
+    return a && a->text && uia_act_common(uia, a, a->text);
+}
+
+static bool win_uia_snapshot_focused(RosieSceneGraph *g, uint32_t max_nodes) {
+    if (!g) return false;
+    HWND hwnd = GetForegroundWindow();
+    if (!hwnd) return false;
+    UiaSnapshotArgs a = { g, max_nodes, hwnd };
+    return run_in_mta(uia_snapshot_impl, &a);
+}
+
+static bool win_uia_invoke_action(const char *label_hint, RosieCuRect rect_hint) {
+    HWND hwnd = GetForegroundWindow();
+    if (!hwnd) return false;
+    UiaActArgs a = { label_hint, rect_hint, NULL, hwnd };
+    return run_in_mta(uia_invoke_impl, &a);
+}
+
 static bool win_uia_set_text(const char *label_hint, RosieCuRect rect_hint, const char *text) {
     if (!text) return false;
-    IUIAutomation *uia = get_uia();
     HWND hwnd = GetForegroundWindow();
-    if (!uia || !hwnd) return false;
-    IUIAutomationElement *root = NULL;
-    if (FAILED(uia->ElementFromHandle(hwnd, &root)) || !root) return false;
-    IUIAutomationTreeWalker *walker = NULL;
-    bool ok = false;
-    if (SUCCEEDED(uia->get_ControlViewWalker(&walker)) && walker) {
-        int visited = 0;
-        ok = uia_walk_and_act(walker, root, label_hint, rect_hint, text, 0, &visited);
-        walker->Release();
-    }
-    root->Release();
-    return ok;
+    if (!hwnd) return false;
+    UiaActArgs a = { label_hint, rect_hint, text, hwnd };
+    return run_in_mta(uia_set_text_impl, &a);
 }
 
 static const RosieCuA11yBackend k_win_uia_backend = {

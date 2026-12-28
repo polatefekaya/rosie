@@ -75,6 +75,9 @@ class MockEl {
     if (s === "*") return true;
     const tag = this.tagName.toLowerCase();
     if (s === "input:not([type='hidden'])") return tag === "input" && this.type !== "hidden";
+    if (s === "input:not([type='hidden']):not([type='password'])") {
+      return tag === "input" && this.type !== "hidden" && this.type !== "password";
+    }
     if (s === "a[href]") return tag === "a" && this.hasAttribute("href");
     if (s === "div[dir='auto']") return tag === "div" && this.getAttribute("dir") === "auto";
     const attrM = s.match(/^\[([a-z0-9_-]+)(?:='([^']*)')?\]$/i);
@@ -436,4 +439,285 @@ assert.equal(tabActivated, 0, "background workflow MUST NEVER steal active tab!"
   assert.equal(w4.ok, true, "wait_calm must match document.title!");
 }
 
-console.log("PASS: MV3 Extension v3 E2E (Rotating CSS Anchors + Wild-Rose Picker + Silent BG Tab Lane + M58 W3C Hardening)");
+/* ---------- Test 4 (C-04): Password, Credit Card & OTP Inputs Strictly Excluded & Never Read ---------- */
+{
+  const doc = { title: "Secure Sign In & Checkout", activeElement: null };
+  const bind = (el) => { el._doc = doc; return el; };
+  const body = bind(new MockEl("body"));
+  const form = bind(new MockEl("form"));
+  body.appendChild(form);
+
+  const userInput = bind(new MockEl("input", {
+    type: "text",
+    name: "username",
+    "aria-label": "Username",
+    value: "alice@example.com",
+  }));
+  const pwInput = bind(new MockEl("input", {
+    type: "password",
+    name: "password",
+    "aria-label": "Password",
+    "data-testid": "login-pass",
+  }));
+  const acPwInput = bind(new MockEl("input", {
+    type: "text",
+    autocomplete: "section-auth current-password",
+    "aria-label": "Account Secret Phrase",
+    "data-testid": "ac-pass",
+  }));
+  const ccNumInput = bind(new MockEl("input", {
+    type: "text",
+    autocomplete: "section-pay cc-number",
+    "aria-label": "Card Number",
+    "data-testid": "cc-num",
+  }));
+  const ccCscInput = bind(new MockEl("input", {
+    type: "text",
+    autocomplete: "cc-csc",
+    "aria-label": "Security Code",
+    "data-testid": "cc-csc",
+  }));
+  const otpInput = bind(new MockEl("input", {
+    type: "text",
+    autocomplete: "one-time-code",
+    "aria-label": "Verification Code",
+    "data-testid": "otp-code",
+  }));
+  const submitBtn = bind(new MockEl("button", {}, "Sign In"));
+
+  let secretValueReads = 0;
+  const secrets = [
+    [pwInput, "Hunter2!TopSecret"],
+    [acPwInput, "MyCurrentPassphrase99"],
+    [ccNumInput, "4111-2222-3333-4444"],
+    [ccCscInput, "987"],
+    [otpInput, "654321"],
+  ];
+  for (const [el, secretVal] of secrets) {
+    Object.defineProperty(el, "value", {
+      configurable: true,
+      get() {
+        secretValueReads++;
+        return secretVal;
+      },
+      set() {
+        throw new Error("MUST NEVER mutate sensitive input value!");
+      },
+    });
+  }
+
+  form.appendChild(userInput);
+  form.appendChild(pwInput);
+  form.appendChild(acPwInput);
+  form.appendChild(ccNumInput);
+  form.appendChild(ccCscInput);
+  form.appendChild(otpInput);
+  form.appendChild(submitBtn);
+
+  doc.body = body;
+  doc.documentElement = body;
+  doc.querySelectorAll = (s) => body.querySelectorAll(s);
+  doc.querySelector = (s) => body.querySelector(s);
+  doc.createElement = (t) => bind(new MockEl(t));
+  doc.elementFromPoint = () => pwInput;
+
+  const cs = runContentScript({ doc });
+
+  /* Focus the password input: observeDom MUST report active_editable=false, redacted=true,
+   * exclude ALL sensitive inputs from elements[], and NEVER read any sensitive .value! */
+  doc.activeElement = pwInput;
+  const obs = await cs.send({ op: "observe" });
+  assert.equal(obs.ok, true);
+  assert.equal(obs.active_editable, false, "focused password input MUST NOT report active_editable=true!");
+  assert.equal(obs.redacted, true, "focused password input MUST report redacted=true!");
+  assert.equal(obs.elements.length, 2, "only Username + Sign In should be observed!");
+  assert.equal(obs.elements[0].label, "Username");
+  assert.equal(obs.elements[0].value, "alice@example.com");
+  assert.equal(obs.elements[1].label, "Sign In");
+
+  const obsJson = JSON.stringify(obs);
+  for (const [, secretVal] of secrets) {
+    assert.equal(obsJson.includes(secretVal), false, `observeDom leaked secret: ${secretVal}`);
+  }
+
+  /* type on focused password input MUST fail with redacted=true (isEditableEl=false) */
+  const typePw = await cs.send({ op: "type", elem: 0, text: "overwrite", submit: false });
+  assert.equal(typePw.ok, false, "typing into focused password input must be rejected!");
+  assert.equal(typePw.redacted, true);
+
+  /* anchor_extract on every sensitive input MUST fail, emit redacted=true / empty text, and NEVER read .value */
+  for (const anchor of [
+    { role: "textbox", aria_label: "Password" },
+    { test_id: "login-pass" },
+    { test_id: "ac-pass" },
+    { aria_label: "Card Number" },
+    { test_id: "cc-csc" },
+    { test_id: "otp-code" },
+  ]) {
+    const ext = await cs.send({ op: "anchor_extract", anchor });
+    assert.equal(ext.ok, false, `anchor_extract must fail for sensitive anchor ${JSON.stringify(anchor)}`);
+    assert.equal(ext.redacted, true, `anchor_extract must emit redacted=true for ${JSON.stringify(anchor)}`);
+    assert.equal(ext.text, "", `anchor_extract must emit empty text for ${JSON.stringify(anchor)}`);
+  }
+
+  /* anchor_type on sensitive input MUST also fail */
+  const atPw = await cs.send({ op: "anchor_type", anchor: { test_id: "cc-num" }, text: "0000" });
+  assert.equal(atPw.ok, false, "anchor_type must refuse sensitive credit-card input");
+
+  /* Wild-Rose picker on password input MUST refuse to anchor it */
+  const pickPw = cs.send({ op: "pick_element", prompt: "Pick", timeout_ms: 5000 });
+  cs.listeners.get("click")({ clientX: 30, clientY: 30, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
+  const pickedPw = await pickPw;
+  assert.equal(pickedPw.ok, false, "element picker must refuse password inputs!");
+
+  assert.equal(secretValueReads, 0, "sensitive input .value getter MUST NEVER be read even once!");
+}
+
+/* ---------- Test 5 (C-01): WS Fallback Requires Auth Token & Native Host Provisioning ---------- */
+{
+  function createBgHarness({ nativeFails = false, initialStorage = {} } = {}) {
+    const store = { ...initialStorage };
+    const wsConnections = [];
+    const storageListeners = [];
+    let runtimeOnMsg = null;
+    let nativeDisconnect = null;
+    let nativeOnMsg = null;
+    const nativeOutbox = [];
+
+    class FakeWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      constructor(url) {
+        this.url = url;
+        this.readyState = FakeWebSocket.OPEN;
+        this.sent = [];
+        this.closed = false;
+        this.listeners = new Map();
+        wsConnections.push(this);
+      }
+      addEventListener(ev, fn) { this.listeners.set(ev, fn); }
+      send(data) { this.sent.push(data); }
+      close() {
+        this.closed = true;
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+      emit(ev, payload) {
+        const fn = this.listeners.get(ev);
+        if (fn) return fn(payload);
+      }
+    }
+
+    const ctx = vm.createContext({
+      console,
+      URL,
+      encodeURIComponent,
+      WebSocket: FakeWebSocket,
+      setTimeout,
+      clearTimeout,
+      navigator: { userAgent: "Mozilla/5.0 Chrome/135.0.0.0" },
+      chrome: {
+        storage: {
+          local: {
+            get: async (k) => (typeof k === "string" ? { [k]: store[k] } : { ...store }),
+            set: async (obj) => {
+              const changes = {};
+              for (const [k, v] of Object.entries(obj)) {
+                changes[k] = { oldValue: store[k], newValue: v };
+                store[k] = v;
+              }
+              for (const fn of storageListeners) fn(changes, "local");
+            },
+            remove: async (k) => {
+              delete store[k];
+            },
+          },
+          onChanged: { addListener: (fn) => storageListeners.push(fn) },
+        },
+        runtime: {
+          connectNative: () => {
+            if (nativeFails) throw new Error("native host not installed");
+            return {
+              postMessage: (m) => nativeOutbox.push(m),
+              onMessage: { addListener: (fn) => { nativeOnMsg = fn; } },
+              onDisconnect: { addListener: (fn) => { nativeDisconnect = fn; } },
+            };
+          },
+          onMessage: { addListener: (fn) => { runtimeOnMsg = fn; } },
+          onInstalled: { addListener: () => {} },
+          onStartup: { addListener: () => {} },
+        },
+        alarms: { create() {}, onAlarm: { addListener() {} } },
+        tabs: {
+          query: async () => [],
+          onUpdated: { addListener() {}, removeListener() {} },
+        },
+        scripting: { executeScript: async () => {} },
+      },
+    });
+    vm.runInContext(bgCode, ctx);
+    return {
+      store,
+      wsConnections,
+      nativeOutbox,
+      triggerNativeDisconnect: () => nativeDisconnect && nativeDisconnect(),
+      emitNativeMessage: (m) => nativeOnMsg && nativeOnMsg(m),
+      sendPopupMessage: (msg, sender = {}) => new Promise((resolve) => {
+        const handled = runtimeOnMsg(msg, sender, resolve);
+        if (!handled) resolve({ unhandled: true });
+      }),
+    };
+  }
+
+  /* 5a) Native messaging unavailable & NO stored pairing token -> MUST NEVER open unauthenticated WS! */
+  const hNoTok = createBgHarness({ nativeFails: true, initialStorage: {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hNoTok.wsConnections.length, 0, "WS fallback MUST NEVER connect without a pairing token!");
+
+  /* Content script MUST NOT be able to invoke popup pairing handlers */
+  const fromTab = await hNoTok.sendPopupMessage(
+    { type: "rosie_pair_set", token: "a".repeat(64) },
+    { tab: { id: 99 } }
+  );
+  assert.equal(fromTab.unhandled, true, "content script must not be allowed to set pairing token!");
+  assert.equal(hNoTok.wsConnections.length, 0);
+
+  /* 5b) User pastes valid 64-char hex token in popup -> WS connects WITH ?token= and hello token! */
+  const tokHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const pairRes = await hNoTok.sendPopupMessage({ type: "rosie_pair_set", token: tokHex });
+  assert.equal(pairRes.ok, true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(hNoTok.wsConnections.length >= 1, "WS fallback must connect once valid token is stored");
+  const sock = hNoTok.wsConnections[hNoTok.wsConnections.length - 1];
+  assert.equal(sock.url, `ws://127.0.0.1:7879/bridge?token=${tokHex}`);
+  await sock.emit("open");
+  assert.equal(sock.sent.length, 1);
+  const hello = JSON.parse(sock.sent[0]);
+  assert.equal(hello.event, "hello");
+  assert.equal(hello.token, tokHex);
+
+  /* Clearing token via popup removes stored token and closes WS socket */
+  const clrRes = await hNoTok.sendPopupMessage({ type: "rosie_pair_clear" });
+  assert.equal(clrRes.ok, true);
+  assert.equal(hNoTok.store.rosieBridgeToken, undefined);
+  assert.equal(sock.closed, true);
+
+  /* 5c) Native host provisions pairing token over stdio -> persisted in storage, used ONLY if native drops */
+  const hNat = createBgHarness({ nativeFails: false, initialStorage: {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hNat.wsConnections.length, 0, "native messaging active -> must not open WS fallback");
+  const provTok = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+  hNat.emitNativeMessage({ event: "pair_token", token: provTok });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hNat.store.rosieBridgeToken, provTok);
+  assert.equal(hNat.wsConnections.length, 0, "WS must remain closed while nativePort is active");
+
+  /* Once native disconnects, WS fallback reconnects using the native-provisioned token */
+  hNat.triggerNativeDisconnect();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hNat.wsConnections.length, 1);
+  assert.equal(hNat.wsConnections[0].url, `ws://127.0.0.1:7879/bridge?token=${provTok}`);
+}
+
+console.log("PASS: MV3 Extension v3 E2E (Rotating CSS Anchors + Wild-Rose Picker + Silent BG Tab Lane + M58 W3C + C-01 Auth + C-04 Password Redaction)");

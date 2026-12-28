@@ -6,6 +6,7 @@
 #include "compositor/compositor.h"
 #include "config.h"
 #include "core/rosie_authz.h"
+#include "core/rosie_chat_store.h"
 #include "core/rosie_codec.h"
 #include "core/rosie_cu_bridges.h"
 #include "core/rosie_cu_pty.h"
@@ -47,6 +48,57 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static bool cli_unredacted_enabled(void) {
+    const char *v = g_getenv("ROSIE_UNREDACTED_CLI");
+    return v && strcmp(v, "1") == 0;
+}
+
+static void cli_print_status_safe(const char *raw, bool trailing_nl) {
+    if (!raw) return;
+    if (cli_unredacted_enabled()) {
+        fputs(raw, stdout);
+        if (trailing_nl) fputc('\n', stdout);
+        return;
+    }
+    size_t cap = strlen(raw) + 256u;
+    char *red = (char *)malloc(cap);
+    if (red) {
+        rosie_privacy_redact_text(raw, red, cap, NULL);
+        fputs(red, stdout);
+        if (trailing_nl) fputc('\n', stdout);
+        free(red);
+    } else {
+        fputs("{\"redacted\":true}", stdout);
+        if (trailing_nl) fputc('\n', stdout);
+    }
+}
+
+static void scrub_and_unlink_file(const char *path) {
+    if (!path || !*path) return;
+    if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+        FILE *f = fopen(path, "r+b");
+        if (f) {
+            if (fseek(f, 0, SEEK_END) == 0) {
+                long sz = ftell(f);
+                if (sz > 0 && sz <= 1048576L) {
+                    rewind(f);
+                    unsigned char z[256];
+                    memset(z, 0, sizeof(z));
+                    long rem = sz;
+                    while (rem > 0) {
+                        size_t chunk = (size_t)(rem > (long)sizeof(z) ? (long)sizeof(z) : rem);
+                        if (fwrite(z, 1u, chunk, f) != chunk) break;
+                        rem -= (long)chunk;
+                    }
+                    fflush(f);
+                }
+            }
+            fclose(f);
+        }
+        g_unlink(path);
+    }
+}
 
 static char *read_all_stdin(void) {
     g_autoptr(GString) buf = g_string_new(NULL);
@@ -115,7 +167,7 @@ int vox_cmd_edit(const char *config_path, const char *action) {
     const VoxAsrBackend *asr = vox_asr_backend();
 
     if (g_strcmp0(act, "cancel") == 0) {
-        g_unlink(paths.edit_selection);
+        scrub_and_unlink_file(paths.edit_selection);
         g_unlink(paths.live_preview);
         g_unlink(paths.live_preview_json);
         g_unlink(paths.stream_text);
@@ -135,6 +187,18 @@ int vox_cmd_edit(const char *config_path, const char *action) {
     }
 
     if (g_strcmp0(act, "toggle") == 0 || g_strcmp0(act, "start") == 0) {
+        VoxWindowContext wctx = {0};
+        vox_compositor_query_active(&wctx);
+        char hush_reason[64] = "";
+        bool sensitive = rosie_privacy_is_sensitive_window(wctx.app_class, wctx.title,
+                                                           hush_reason, sizeof(hush_reason));
+        vox_compositor_clear(&wctx);
+        if (sensitive) {
+            scrub_and_unlink_file(paths.edit_selection);
+            vox_cmd_notice("Auto-Hush Active", "Voice Edit is blocked in sensitive windows", "Normal");
+            vox_paths_clear(&paths);
+            return 1;
+        }
         g_autofree char *sel = vox_deliver_read_selection();
         if (!sel) {
             vox_cmd_notice("Voice Edit", "Highlight text first, then press Voice Edit", "Normal");
@@ -606,27 +670,116 @@ int vox_cmd_history(const char *config_path, const char *action, const char *arg
     return 0;
 }
 
-static bool download_wake_asset(const char *url, const char *dest_path) {
-    if (g_file_test(dest_path, G_FILE_TEST_EXISTS)) {
-        printf("  [exists] %s\n", dest_path);
-        return true;
+typedef struct {
+    const char *filename;
+    const char *sha256_hex;
+} RosiePinnedOnnxAsset;
+
+/* Pinned SHA-256 digests for official remote ONNX model downloads (verified before install).
+ * Override or pin custom wake-word models via `ROSIE_MODEL_SHA256=<64-hex-chars>`. */
+static const RosiePinnedOnnxAsset kPinnedOnnxAssets[] = {
+    { "melspectrogram.onnx",  "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f" },
+    { "embedding_model.onnx", "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f" },
+    { "campplus.onnx",        "b50810498b5bcf5773d086f6993d344476bd0c88b566a41e8d801aaf8461efad" },
+};
+
+static bool is_valid_sha256_hex(const char *s) {
+    if (!s || strlen(s) != 64u) return false;
+    for (size_t i = 0u; i < 64u; i++) {
+        if (!g_ascii_isxdigit(s[i])) return false;
     }
-    printf("  [fetch]  %s -> %s\n", url, dest_path);
+    return true;
+}
+
+static const char *lookup_pinned_onnx_sha256(const char *filename) {
+    const char *env_pin = g_getenv("ROSIE_MODEL_SHA256");
+    if (env_pin && is_valid_sha256_hex(env_pin)) return env_pin;
+    if (!filename) return NULL;
+    const char *base = strrchr(filename, '/');
+    base = base ? (base + 1) : filename;
+    for (size_t i = 0u; i < ROSIE_ARRAY_LEN(kPinnedOnnxAssets); i++) {
+        if (strcmp(base, kPinnedOnnxAssets[i].filename) == 0) {
+            return kPinnedOnnxAssets[i].sha256_hex;
+        }
+    }
+    return NULL;
+}
+
+static bool verify_file_sha256(const char *path, const char *expected_hex, char actual_out[65]) {
+    if (actual_out) actual_out[0] = '\0';
+    if (!path || !expected_hex || !is_valid_sha256_hex(expected_hex)) return false;
+    size_t flen = 0u;
+    char *raw = rosie_fs_read_file(path, &flen);
+    if (!raw || flen == 0u) {
+        free(raw);
+        return false;
+    }
+    char actual[65];
+    rosie_sha256_hex((const uint8_t *)raw, flen, actual);
+    free(raw);
+    if (actual_out) rosie_strlcpy(actual_out, actual, 65u);
+
+    char exp_low[65];
+    for (size_t i = 0u; i < 64u; i++) {
+        exp_low[i] = g_ascii_tolower(expected_hex[i]);
+    }
+    exp_low[64] = '\0';
+    return rosie_ct_memeq(actual, exp_low, 64u);
+}
+
+static bool download_verified_onnx_asset(const char *url, const char *dest_path, const char *pin_name) {
+    const char *expected = lookup_pinned_onnx_sha256(pin_name ? pin_name : dest_path);
+    if (!expected) {
+        fprintf(stderr,
+                "rosie: refusing unpinned ONNX download for '%s' (set ROSIE_MODEL_SHA256=<64-hex> to pin custom models)\n",
+                pin_name ? pin_name : dest_path);
+        return false;
+    }
+    if (g_file_test(dest_path, G_FILE_TEST_EXISTS)) {
+        char actual[65] = "";
+        if (verify_file_sha256(dest_path, expected, actual)) {
+            printf("  [verified] %s (sha256 OK)\n", dest_path);
+            return true;
+        }
+        fprintf(stderr, "rosie: existing asset '%s' failed SHA-256 verification (expected %.16s..., got %.16s...)\n",
+                dest_path, expected, actual[0] ? actual : "<unreadable>");
+        return false;
+    }
+    if (!rosie_str_starts_with(url, "https://")) {
+        fprintf(stderr, "rosie: refusing non-HTTPS model URL\n");
+        return false;
+    }
+    printf("  [fetch]    %s -> %s\n", url, dest_path);
     fflush(stdout);
     g_autofree char *tmp = g_strdup_printf("%s.tmp", dest_path);
-    const char *argv[] = {"curl", "-fsSL", "-o", tmp, url, NULL};
+    const char *argv[] = {"curl", "-fsSL", "--proto", "=https", "-o", tmp, "--", url, NULL};
     int status = 0;
     if (!g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH,
                       NULL, NULL, NULL, NULL, &status, NULL) || status != 0) {
         g_unlink(tmp);
-        fprintf(stderr, "rosie: failed to download %s\n", url);
+        fprintf(stderr, "rosie: failed to download %s\n", dest_path);
+        return false;
+    }
+    char actual[65] = "";
+    if (!verify_file_sha256(tmp, expected, actual)) {
+        g_unlink(tmp);
+        fprintf(stderr,
+                "rosie: SHA-256 MISMATCH for '%s' — deleted downloaded file!\n"
+                "  expected: %s\n"
+                "  actual  : %s\n",
+                dest_path, expected, actual[0] ? actual : "<read-error>");
         return false;
     }
     if (g_rename(tmp, dest_path) != 0) {
         g_unlink(tmp);
         return false;
     }
+    printf("  [verified] %s (sha256=%.16s...)\n", dest_path, actual);
     return true;
+}
+
+static bool download_wake_asset(const char *url, const char *dest_path) {
+    return download_verified_onnx_asset(url, dest_path, dest_path);
 }
 
 int vox_cmd_wake(const char *config_path, const char *action, const char *arg) {
@@ -1233,7 +1386,7 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
     if (g_ascii_strcasecmp(act, "status") == 0) {
         char *spath = vox_meeting_status_path();
         char *raw = spath ? rosie_fs_read_file(spath, NULL) : NULL;
-        printf("%s\n", (raw && *raw) ? raw : "{\"active\":false}");
+        cli_print_status_safe((raw && *raw) ? raw : "{\"active\":false}", true);
         free(raw);
         free(spath);
         return 0;
@@ -1452,13 +1605,7 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
             rosie_fs_mkdir_p(mdir);
             printf("Downloading WeSpeaker CAM++ ONNX speaker encoder (~28 MB, Apache-2.0, 0 MB VRAM) -> %s\n", mpath);
             const char *url = "https://huggingface.co/Wespeaker/wespeaker-voxceleb-campplus/resolve/main/voxceleb_CAM%2B%2B.onnx";
-            const char *argv[] = {"curl", "-fSL", "-o", mpath, url, NULL};
-            int st = 0;
-            GError *err = NULL;
-            bool ok = g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &st, &err);
-            if (!ok || st != 0) {
-                fprintf(stderr, "Failed to download CAM++ ONNX speaker model: %s\n", err ? err->message : "curl failed");
-                if (err) g_error_free(err);
+            if (!download_verified_onnx_asset(url, mpath, "campplus.onnx")) {
                 rosie_spk_vault_clear(&sv);
                 free(sp_path);
                 return 1;
@@ -1874,7 +2021,7 @@ int vox_cmd_agent(const char *config_path, const char *action, const char *arg) 
 
     if (g_ascii_strcasecmp(act, "status") == 0) {
         g_autofree char *st = vox_read_trimmed(p.agent_status_json);
-        printf("%s\n", (st && *st) ? st : "{\"state\":\"idle\"}");
+        cli_print_status_safe((st && *st) ? st : "{\"state\":\"idle\"}", true);
         vox_paths_clear(&p);
         return 0;
     }
@@ -2107,7 +2254,7 @@ int vox_cmd_workflow(const char *config_path, const char *action, const char *ar
             printf("{\"status\":\"idle\"}\n");
             return 0;
         }
-        printf("%s", txt);
+        cli_print_status_safe(txt, false);
         free(txt);
         return 0;
     }
@@ -2474,14 +2621,28 @@ int vox_cmd_vault(const char *action, const char *arg1) {
 
     RosieRagHit hits[8];
     memset(hits, 0, sizeof(hits));
-    size_t n = rosie_vault_rag_search(&owner_ctx, NULL, NULL, arg1, hits, 8u);
-    rosie_audit_append(audit_path, &owner_ctx, "vault.search", arg1, ROSIE_AUTHZ_ALLOW, "cli");
+    uint8_t vault_key[ROSIE_AES256_KEY_BYTES];
+    memset(vault_key, 0, sizeof(vault_key));
+    const uint8_t *key_ptr = (rosie_chat_store_load_or_create_key(ddir, vault_key) == 0)
+                             ? vault_key : NULL;
+    size_t n = rosie_vault_rag_search(&owner_ctx, NULL, key_ptr, arg1, hits, 8u);
+    rosie_secure_zero(vault_key, sizeof(vault_key));
 
-    printf("Rosie Vault Search (%zu hit%s for \"%s\"):\n", n, n == 1u ? "" : "s", arg1);
+    char redacted_query[256] = "";
+    rosie_privacy_redact_text(arg1, redacted_query, sizeof(redacted_query), NULL);
+    rosie_audit_append(audit_path, &owner_ctx, "vault.search", redacted_query, ROSIE_AUTHZ_ALLOW, "cli");
+
+    printf("Rosie Vault Search (%zu hit%s for \"%s\"):\n", n, n == 1u ? "" : "s", redacted_query);
     for (size_t i = 0u; i < n; i++) {
+        char red_ex[384] = "";
+        if (cli_unredacted_enabled()) {
+            rosie_strlcpy(red_ex, hits[i].excerpt, sizeof(red_ex));
+        } else {
+            rosie_privacy_redact_text(hits[i].excerpt, red_ex, sizeof(red_ex), NULL);
+        }
         printf("  %zu. %s  [score=%.3f · %s]\n     %s\n",
                i + 1u, hits[i].citation, (double)hits[i].score,
-               hits[i].is_shared ? "everyone" : "private", hits[i].excerpt);
+               hits[i].is_shared ? "everyone" : "private", red_ex);
     }
     return 0;
 }

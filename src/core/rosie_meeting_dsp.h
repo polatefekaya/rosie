@@ -66,6 +66,10 @@ typedef struct {
     int      max_chunk_ms;    /* Hard upper cap (default 22000 ms) */
     int      overlap_ms;      /* Pre-roll overlap retained on max_chunk_ms slice (default 1200 ms) */
     float    speech_thresh;   /* RMS floor (default 0.012) */
+    bool     last_chunk_overlapped; /* True when the chunk JUST emitted begins with `overlap_ms` pre-roll
+                                     * duplicated from the previous chunk's tail (caller should strip
+                                     * duplicated boundary words, see `rosie_meeting_strip_overlap_prefix`). */
+    bool     pending_overlap;       /* Internal: buffered chunk currently starts with retained pre-roll */
 } RosieTrackChunker;
 
 void rosie_track_chunker_init(RosieTrackChunker *c);

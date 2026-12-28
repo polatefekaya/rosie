@@ -6,6 +6,7 @@
  */
 #include "rosie_pq_session.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,8 +17,10 @@ _Static_assert(VWP_PQ_NONCE_BYTES == ROSIE_PQ_NONCE_BYTES,  "VWP_PQ_NONCE_BYTES 
 _Static_assert(VWP_PQ_TAG_BYTES   == ROSIE_GCM_TAG_BYTES,   "VWP_PQ_TAG_BYTES mismatch");
 _Static_assert(ROSIE_PQ_IV_SALT_BYTES + 8u == ROSIE_GCM_NONCE_BYTES, "GCM nonce size mismatch");
 
-static const uint8_t PQ_CTX_DOMAIN[]     = "rosie-vwp1.2-pq-ctx-v1";
+static const uint8_t PQ_CTX_DOMAIN[]     = "rosie-vwp1.2-pq-ctx-v2";
 static const uint8_t PQ_TRAFFIC_INFO[]   = "rosie-vwp1.2-pq-traffic-v1";
+static const uint8_t PQ_PIN_SALT_DOMAIN[] = "rosie-vwp1.2-pin-salt-v2";
+static const uint8_t PQ_PIN_CACHE_DOMAIN[] = "rosie-vwp1.2-pin-cache-v2";
 
 /* Derive 104 bytes of directional session material from the hybrid shared secret:
  *   [0..31]   client->server AES-256-GCM key
@@ -50,35 +53,143 @@ static int64_t monotonic_ms_now(void) {
     return rosie_time_monotonic_us() / 1000LL;
 }
 
-/* Compute SHA-256(domain || srv_nonce[32] || cli_nonce[32] || le32(pin_len) || pin_bytes)
- * so every handshake key is cryptographically bound to both nonces and optional device PIN. */
+/* ---------- Argon2id PIN stretching with a tiny lock-free-guarded memo cache ---------- */
+
+#define PQ_PIN_CACHE_SLOTS 8u
+
+typedef struct {
+    bool    used;
+    uint8_t id[ROSIE_SHA256_BYTES];
+    uint8_t key[ROSIE_PQ_PIN_KEY_BYTES];
+} PqPinCacheEnt;
+
+static PqPinCacheEnt g_pin_cache[PQ_PIN_CACHE_SLOTS];
+static unsigned      g_pin_cache_next = 0u;
+static atomic_flag   g_pin_cache_lock = ATOMIC_FLAG_INIT;
+
+static void pin_cache_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_pin_cache_lock, memory_order_acquire)) {
+        /* spin: critical sections are a handful of memcpy/memcmp */
+    }
+}
+
+static void pin_cache_unlock(void) {
+    atomic_flag_clear_explicit(&g_pin_cache_lock, memory_order_release);
+}
+
+static void sha256_parts(const uint8_t *p1, size_t l1,
+                         const uint8_t *p2, size_t l2,
+                         const uint8_t *p3, size_t l3,
+                         uint8_t out[ROSIE_SHA256_BYTES]) {
+    size_t total = l1 + l2 + l3;
+    uint8_t stack_buf[512];
+    uint8_t *buf = (total <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(total ? total : 1u);
+    if (!buf) {
+        memset(out, 0, ROSIE_SHA256_BYTES);
+        return;
+    }
+    size_t off = 0u;
+    if (l1) { memcpy(buf + off, p1, l1); off += l1; }
+    if (l2) { memcpy(buf + off, p2, l2); off += l2; }
+    if (l3) { memcpy(buf + off, p3, l3); off += l3; }
+    rosie_sha256(buf, total, out);
+    rosie_secure_zero(buf, total);
+    if (buf != stack_buf) free(buf);
+}
+
+bool rosie_pq_pin_stretch(const char    *pin,
+                          const uint8_t *binding,
+                          size_t         binding_len,
+                          uint8_t        out_key[ROSIE_PQ_PIN_KEY_BYTES]) {
+    if (!pin || !out_key) return false;
+    if (binding_len > ROSIE_PQ_MAX_BINDING_BYTES || (binding_len > 0u && !binding)) return false;
+    size_t pin_len = strlen(pin);
+    if (pin_len == 0u || pin_len > 65536u) return false;
+
+    /* salt = SHA-256(domain || le32(binding_len) || binding) */
+    uint8_t le[4];
+    store32_le(le, (uint32_t)binding_len);
+    uint8_t salt[ROSIE_SHA256_BYTES];
+    sha256_parts(PQ_PIN_SALT_DOMAIN, sizeof(PQ_PIN_SALT_DOMAIN) - 1u, le, 4u,
+                 binding, binding_len, salt);
+
+    /* cache id = SHA-256(cache_domain || salt || pin) */
+    uint8_t id[ROSIE_SHA256_BYTES];
+    sha256_parts(PQ_PIN_CACHE_DOMAIN, sizeof(PQ_PIN_CACHE_DOMAIN) - 1u, salt, sizeof(salt),
+                 (const uint8_t *)pin, pin_len, id);
+
+    bool hit = false;
+    pin_cache_lock();
+    for (unsigned i = 0; i < PQ_PIN_CACHE_SLOTS; i++) {
+        if (g_pin_cache[i].used && rosie_ct_memeq(g_pin_cache[i].id, id, sizeof(id))) {
+            memcpy(out_key, g_pin_cache[i].key, ROSIE_PQ_PIN_KEY_BYTES);
+            hit = true;
+            break;
+        }
+    }
+    pin_cache_unlock();
+    if (hit) {
+        rosie_secure_zero(id, sizeof(id));
+        rosie_secure_zero(salt, sizeof(salt));
+        return true;
+    }
+
+    bool ok = rosie_argon2id_derive((const uint8_t *)pin, pin_len, salt, sizeof(salt),
+                                    ROSIE_PQ_PIN_ARGON2_T, ROSIE_PQ_PIN_ARGON2_M_KIB,
+                                    ROSIE_PQ_PIN_ARGON2_LANES, out_key, ROSIE_PQ_PIN_KEY_BYTES);
+    if (ok) {
+        pin_cache_lock();
+        unsigned slot = g_pin_cache_next % PQ_PIN_CACHE_SLOTS;
+        g_pin_cache_next = (g_pin_cache_next + 1u) % PQ_PIN_CACHE_SLOTS;
+        g_pin_cache[slot].used = true;
+        memcpy(g_pin_cache[slot].id, id, sizeof(id));
+        memcpy(g_pin_cache[slot].key, out_key, ROSIE_PQ_PIN_KEY_BYTES);
+        pin_cache_unlock();
+    } else {
+        rosie_secure_zero(out_key, ROSIE_PQ_PIN_KEY_BYTES);
+    }
+    rosie_secure_zero(id, sizeof(id));
+    rosie_secure_zero(salt, sizeof(salt));
+    return ok;
+}
+
+/* Compute SHA-256(domain || srv_nonce[32] || cli_nonce[32] || has_pin(1) || pin_key[32]
+ *                 || le32(binding_len) || binding) so every handshake key is bound to both
+ * nonces, the Argon2id-stretched device PIN, and the server identity binding.
+ * (server_pk || client_ct are additionally bound through the hybrid KEM HKDF salt.) */
 static bool compute_handshake_context(const uint8_t srv_nonce[ROSIE_PQ_NONCE_BYTES],
                                       const uint8_t cli_nonce[ROSIE_PQ_NONCE_BYTES],
                                       const char   *device_pin_opt,
+                                      const uint8_t *binding,
+                                      size_t         binding_len,
                                       uint8_t       ctx_out[ROSIE_SHA256_BYTES]) {
+    if (binding_len > ROSIE_PQ_MAX_BINDING_BYTES || (binding_len > 0u && !binding)) return false;
+    uint8_t pin_key[ROSIE_PQ_PIN_KEY_BYTES];
+    memset(pin_key, 0, sizeof(pin_key));
+    uint8_t has_pin = 0u;
+    if (device_pin_opt && device_pin_opt[0]) {
+        if (!rosie_pq_pin_stretch(device_pin_opt, binding, binding_len, pin_key)) return false;
+        has_pin = 1u;
+    }
+
     size_t dom_len = sizeof(PQ_CTX_DOMAIN) - 1u;
-    size_t pin_len = device_pin_opt ? strlen(device_pin_opt) : 0u;
-    if (pin_len > 65536u) return false;
-
-    size_t total = dom_len + ROSIE_PQ_NONCE_BYTES + ROSIE_PQ_NONCE_BYTES + 4u + pin_len;
-    uint8_t stack_buf[256];
-    uint8_t *buf = (total <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(total);
-    if (!buf) return false;
-
+    uint8_t buf[sizeof(PQ_CTX_DOMAIN) + 2u * ROSIE_PQ_NONCE_BYTES + 1u + ROSIE_PQ_PIN_KEY_BYTES +
+                4u + ROSIE_PQ_MAX_BINDING_BYTES];
     size_t off = 0u;
     memcpy(buf + off, PQ_CTX_DOMAIN, dom_len); off += dom_len;
     memcpy(buf + off, srv_nonce, ROSIE_PQ_NONCE_BYTES); off += ROSIE_PQ_NONCE_BYTES;
     memcpy(buf + off, cli_nonce, ROSIE_PQ_NONCE_BYTES); off += ROSIE_PQ_NONCE_BYTES;
-    store32_le(buf + off, (uint32_t)pin_len); off += 4u;
-    if (pin_len > 0u) {
-        memcpy(buf + off, device_pin_opt, pin_len);
+    buf[off++] = has_pin;
+    memcpy(buf + off, pin_key, sizeof(pin_key)); off += sizeof(pin_key);
+    store32_le(buf + off, (uint32_t)binding_len); off += 4u;
+    if (binding_len > 0u) {
+        memcpy(buf + off, binding, binding_len);
+        off += binding_len;
     }
 
-    rosie_sha256(buf, total, ctx_out);
-    rosie_secure_zero(buf, total);
-    if (buf != stack_buf) {
-        free(buf);
-    }
+    rosie_sha256(buf, off, ctx_out);
+    rosie_secure_zero(buf, sizeof(buf));
+    rosie_secure_zero(pin_key, sizeof(pin_key));
     return true;
 }
 
@@ -124,7 +235,8 @@ static bool derive_session_keys(RosiePqSession *s,
     s->rx_high_water   = 0u;
     s->rx_replay_mask  = 0u;
     s->rx_seen_any     = false;
-    s->bytes_encrypted = 0u;
+    s->bytes_tx        = 0u;
+    s->bytes_rx        = 0u;
     s->established_ms  = monotonic_ms_now();
     return true;
 }
@@ -205,6 +317,18 @@ bool rosie_pq_session_client_finish(RosiePqSession *cli,
                                     uint8_t         ct_out[ROSIE_HYBRID_CT_BYTES],
                                     uint8_t         cli_nonce_out[ROSIE_PQ_NONCE_BYTES],
                                     const char     *device_pin_opt) {
+    return rosie_pq_session_client_finish_ex(cli, srv_pk, srv_nonce, ct_out, cli_nonce_out,
+                                             device_pin_opt, NULL, 0u);
+}
+
+bool rosie_pq_session_client_finish_ex(RosiePqSession *cli,
+                                       const uint8_t   srv_pk[ROSIE_HYBRID_PK_BYTES],
+                                       const uint8_t   srv_nonce[ROSIE_PQ_NONCE_BYTES],
+                                       uint8_t         ct_out[ROSIE_HYBRID_CT_BYTES],
+                                       uint8_t         cli_nonce_out[ROSIE_PQ_NONCE_BYTES],
+                                       const char     *device_pin_opt,
+                                       const uint8_t  *binding,
+                                       size_t          binding_len) {
     if (!cli || !srv_pk || !srv_nonce || !ct_out || !cli_nonce_out) return false;
     rosie_pq_session_clear(cli);
 
@@ -215,7 +339,8 @@ bool rosie_pq_session_client_finish(RosiePqSession *cli,
     if (!rosie_csprng(cli_nonce_out, ROSIE_PQ_NONCE_BYTES)) {
         goto cleanup;
     }
-    if (!compute_handshake_context(srv_nonce, cli_nonce_out, device_pin_opt, ctx_hash)) {
+    if (!compute_handshake_context(srv_nonce, cli_nonce_out, device_pin_opt,
+                                   binding, binding_len, ctx_hash)) {
         goto cleanup;
     }
     if (!rosie_pq_hybrid_encaps(ct_out, shared_secret, srv_pk, ctx_hash, sizeof(ctx_hash))) {
@@ -236,6 +361,15 @@ bool rosie_pq_session_server_finish(RosiePqSession *srv,
                                     const uint8_t   ct[ROSIE_HYBRID_CT_BYTES],
                                     const uint8_t   cli_nonce[ROSIE_PQ_NONCE_BYTES],
                                     const char     *device_pin_opt) {
+    return rosie_pq_session_server_finish_ex(srv, ct, cli_nonce, device_pin_opt, NULL, 0u);
+}
+
+bool rosie_pq_session_server_finish_ex(RosiePqSession *srv,
+                                       const uint8_t   ct[ROSIE_HYBRID_CT_BYTES],
+                                       const uint8_t   cli_nonce[ROSIE_PQ_NONCE_BYTES],
+                                       const char     *device_pin_opt,
+                                       const uint8_t  *binding,
+                                       size_t          binding_len) {
     if (!srv || !ct || !cli_nonce) return false;
     if (srv->role != ROSIE_PQ_ROLE_SERVER || !srv->server_init_pending) return false;
 
@@ -243,7 +377,8 @@ bool rosie_pq_session_server_finish(RosiePqSession *srv,
     uint8_t shared_secret[ROSIE_HYBRID_SS_BYTES];
     bool ok = false;
 
-    if (!compute_handshake_context(srv->server_nonce, cli_nonce, device_pin_opt, ctx_hash)) {
+    if (!compute_handshake_context(srv->server_nonce, cli_nonce, device_pin_opt,
+                                   binding, binding_len, ctx_hash)) {
         goto cleanup;
     }
     if (!rosie_pq_hybrid_decaps(shared_secret, ct, srv->server_sk, ctx_hash, sizeof(ctx_hash))) {
@@ -278,11 +413,11 @@ bool rosie_pq_session_wrap_frame(RosiePqSession *s,
 
     const size_t overhead = VWP_HDR_SIZE + 8u + VWP_PQ_TAG_BYTES;
     if (inner_len > VWP_MAX_FRAME_BYTES - overhead) return false;
-    /* Hard AEAD safety ceiling: refuse encryption past safe frame/byte bounds until rekeyed. */
-    if (s->tx_seq >= (1ULL << 32)) return false;
-    const uint64_t hard_max_bytes = 2ULL * ROSIE_PQ_REKEY_MAX_BYTES;
-    if (s->bytes_encrypted > hard_max_bytes ||
-        (uint64_t)inner_len > hard_max_bytes - s->bytes_encrypted) {
+    /* Hard AEAD safety ceiling: refuse encryption past safe frame/byte bounds until rekeyed.
+     * The TX ceiling only counts TX bytes, so inbound traffic can never lock out sending. */
+    if (s->tx_seq >= ROSIE_PQ_HARD_MAX_FRAMES) return false;
+    if (s->bytes_tx > ROSIE_PQ_HARD_MAX_BYTES ||
+        (uint64_t)inner_len > ROSIE_PQ_HARD_MAX_BYTES - s->bytes_tx) {
         return false;
     }
 
@@ -321,7 +456,7 @@ bool rosie_pq_session_wrap_frame(RosiePqSession *s,
     }
 
     s->tx_seq++;
-    s->bytes_encrypted += (uint64_t)inner_len;
+    s->bytes_tx += (uint64_t)inner_len;
     return true;
 }
 
@@ -343,6 +478,12 @@ bool rosie_pq_session_unwrap_frame(RosiePqSession *s,
 
     /* Fast replay pre-check; window is only mutated AFTER GCM tag verification succeeds. */
     if (!replay_window_allows(s, enc.counter)) return false;
+    /* Symmetric hard RX ceiling (frames + bytes): peer must rekey before exceeding it. */
+    if (enc.counter >= ROSIE_PQ_HARD_MAX_FRAMES) return false;
+    if (s->bytes_rx > ROSIE_PQ_HARD_MAX_BYTES ||
+        (uint64_t)enc.ciphertext_len > ROSIE_PQ_HARD_MAX_BYTES - s->bytes_rx) {
+        return false;
+    }
 
     uint8_t nonce[ROSIE_GCM_NONCE_BYTES];
     build_gcm_nonce(s->rx_iv_salt, enc.counter, nonce);
@@ -391,14 +532,16 @@ bool rosie_pq_session_unwrap_frame(RosiePqSession *s,
     }
 
     replay_window_commit(s, enc.counter);
-    s->bytes_encrypted += (uint64_t)enc.ciphertext_len;
+    s->bytes_rx += (uint64_t)enc.ciphertext_len;
     return true;
 }
 
 bool rosie_pq_session_needs_rekey(const RosiePqSession *s, int64_t now_ms) {
     if (!s || !s->established) return false;
-    if (s->bytes_encrypted >= ROSIE_PQ_REKEY_MAX_BYTES) return true;
-    if (s->tx_seq >= (1ULL << 32)) return true;
+    if (s->bytes_tx >= ROSIE_PQ_REKEY_MAX_BYTES) return true;
+    if (s->bytes_rx >= ROSIE_PQ_REKEY_MAX_BYTES) return true;
+    if (s->tx_seq >= (ROSIE_PQ_HARD_MAX_FRAMES >> 1)) return true;
+    if (s->rx_seen_any && s->rx_high_water >= (ROSIE_PQ_HARD_MAX_FRAMES >> 1)) return true;
     int64_t t = (now_ms > 0) ? now_ms : monotonic_ms_now();
     if (t >= s->established_ms && (t - s->established_ms) >= ROSIE_PQ_REKEY_MAX_MS) {
         return true;

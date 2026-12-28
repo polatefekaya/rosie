@@ -394,7 +394,7 @@ void rosie_win_audio_stop(RosieWinAudio *aud) {
     atomic_store(&aud->running, false);
     if (aud->stop_event) SetEvent(aud->stop_event);
     if (aud->thread) {
-        WaitForSingleObject(aud->thread, 3000);
+        WaitForSingleObject(aud->thread, INFINITE);
         CloseHandle(aud->thread);
     }
     if (aud->stop_event) CloseHandle(aud->stop_event);

@@ -5,6 +5,7 @@
 #include "win_hotkeys.h"
 
 #include "core/rosie_base.h"
+#include "core/rosie_privacy.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -103,18 +104,32 @@ bool rosie_win_active_window_title(char *out, size_t cap) {
     return out[0] != '\0';
 }
 
+bool rosie_win_is_sensitive_foreground(char *reason_out, size_t reason_cap) {
+    char exe[128] = {0};
+    char title[256] = {0};
+    (void)get_foreground_exe_lower(exe, sizeof(exe));
+    (void)rosie_win_active_window_title(title, sizeof(title));
+    return rosie_privacy_is_sensitive_window(exe, title, reason_out, reason_cap);
+}
+
 static wchar_t *read_clipboard_wide(void) {
     if (!OpenClipboard(NULL)) return NULL;
     wchar_t *copy = NULL;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     if (h) {
+        size_t max_chars = GlobalSize(h) / sizeof(wchar_t);
         const wchar_t *src = (const wchar_t *)GlobalLock(h);
-        if (src) {
-            size_t len = wcslen(src);
-            if (len < 512 * 1024) {
-                copy = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
-                if (copy) memcpy(copy, src, (len + 1) * sizeof(wchar_t));
+        if (src && max_chars > 0u) {
+            size_t len = wcsnlen(src, max_chars);
+            if (len < 512u * 1024u) {
+                copy = (wchar_t *)malloc((len + 1u) * sizeof(wchar_t));
+                if (copy) {
+                    memcpy(copy, src, len * sizeof(wchar_t));
+                    copy[len] = L'\0';
+                }
             }
+            GlobalUnlock(h);
+        } else if (src) {
             GlobalUnlock(h);
         }
     }
@@ -122,7 +137,23 @@ static wchar_t *read_clipboard_wide(void) {
     return copy;
 }
 
-static bool write_clipboard_wide(const wchar_t *wtext) {
+static void set_clipboard_dword_format(UINT fmt, DWORD val) {
+    if (fmt == 0u) return;
+    HGLOBAL hm = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (!hm) return;
+    DWORD *p = (DWORD *)GlobalLock(hm);
+    if (!p) {
+        GlobalFree(hm);
+        return;
+    }
+    *p = val;
+    GlobalUnlock(hm);
+    if (SetClipboardData(fmt, hm) == NULL) {
+        GlobalFree(hm);
+    }
+}
+
+static bool write_clipboard_wide_ex(const wchar_t *wtext, bool exclude_history) {
     if (!wtext) return false;
     size_t bytes = (wcslen(wtext) + 1) * sizeof(wchar_t);
     HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -136,12 +167,30 @@ static bool write_clipboard_wide(const wchar_t *wtext) {
     memcpy(dst, wtext, bytes);
     GlobalUnlock(hmem);
 
+    static UINT cf_exclude_monitor   = 0u;
+    static UINT cf_can_include_hist  = 0u;
+    static UINT cf_can_upload_cloud  = 0u;
+    if (exclude_history && cf_exclude_monitor == 0u) {
+        cf_exclude_monitor  = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+        cf_can_include_hist = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+        cf_can_upload_cloud = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+    }
+
     bool ok = false;
     for (int tries = 0; tries < 5; tries++) {
         if (OpenClipboard(NULL)) {
             EmptyClipboard();
             if (SetClipboardData(CF_UNICODETEXT, hmem) != NULL) {
                 ok = true;
+                if (exclude_history) {
+                    /* Windows 10/11 Clipboard History & Cloud Clipboard privacy exclusion hints:
+                     * CanIncludeInClipboardHistory = 0,
+                     * ExcludeClipboardContentFromMonitorProcessing = 0,
+                     * CanUploadToCloudClipboard = 0. */
+                    set_clipboard_dword_format(cf_can_include_hist, 0u);
+                    set_clipboard_dword_format(cf_exclude_monitor,  0u);
+                    set_clipboard_dword_format(cf_can_upload_cloud, 0u);
+                }
             }
             CloseClipboard();
             break;
@@ -150,6 +199,10 @@ static bool write_clipboard_wide(const wchar_t *wtext) {
     }
     if (!ok) GlobalFree(hmem);
     return ok;
+}
+
+static bool write_clipboard_wide(const wchar_t *wtext) {
+    return write_clipboard_wide_ex(wtext, true);
 }
 
 static void send_key_combo(WORD mod1, WORD mod2, WORD key) {
@@ -178,9 +231,16 @@ static DWORD WINAPI restore_clip_thread(LPVOID arg) {
     wchar_t *saved = (wchar_t *)arg;
     Sleep(220);
     if (saved) {
-        write_clipboard_wide(saved);
+        write_clipboard_wide_ex(saved, true);
         free(saved);
     }
+    return 0;
+}
+
+static DWORD WINAPI clear_clip_thread(LPVOID arg) {
+    (void)arg;
+    Sleep(220);
+    write_clipboard_wide_ex(L"", true);
     return 0;
 }
 
@@ -188,12 +248,13 @@ bool rosie_win_copy_text(const char *utf8_text) {
     if (!utf8_text || !*utf8_text) return false;
     wchar_t *wtext = utf8_to_wide(utf8_text);
     if (!wtext) return false;
-    bool ok = write_clipboard_wide(wtext);
+    bool hushed = rosie_win_is_sensitive_foreground(NULL, 0);
+    bool ok = write_clipboard_wide_ex(wtext, hushed);
     free(wtext);
     return ok;
 }
 
-bool rosie_win_paste_text(const char *utf8_text, bool restore_clipboard, bool auto_submit) {
+bool rosie_win_paste_text_ex(const char *utf8_text, bool restore_clipboard, bool auto_submit, bool hushed) {
     if (!utf8_text || !*utf8_text) return false;
 
     wchar_t *saved = restore_clipboard ? read_clipboard_wide() : NULL;
@@ -203,7 +264,8 @@ bool rosie_win_paste_text(const char *utf8_text, bool restore_clipboard, bool au
         return false;
     }
 
-    if (!write_clipboard_wide(wtext)) {
+    /* Always set Clipboard History / Cloud Clipboard / Monitor exclusion formats on transient paste. */
+    if (!write_clipboard_wide_ex(wtext, true)) {
         free(wtext);
         free(saved);
         return false;
@@ -226,8 +288,17 @@ bool rosie_win_paste_text(const char *utf8_text, bool restore_clipboard, bool au
         HANDLE h = CreateThread(NULL, 0, restore_clip_thread, saved, 0, NULL);
         if (h) CloseHandle(h);
         else   free(saved);
+    } else if (hushed) {
+        /* When Auto-Hushed and restore_clipboard is disabled, scrub clipboard after paste completes. */
+        HANDLE h = CreateThread(NULL, 0, clear_clip_thread, NULL, 0, NULL);
+        if (h) CloseHandle(h);
     }
     return true;
+}
+
+bool rosie_win_paste_text(const char *utf8_text, bool restore_clipboard, bool auto_submit) {
+    bool hushed = rosie_win_is_sensitive_foreground(NULL, 0);
+    return rosie_win_paste_text_ex(utf8_text, restore_clipboard, auto_submit, hushed);
 }
 
 char *rosie_win_capture_selection(void) {

@@ -297,17 +297,26 @@ bool rosie_action_bus_dispatch(RosieActionBus       *bus,
         return ok;
     }
 
-    /* ---------- L3: Unified Multi-Bridge Tool Call (Browser / IDE / PTY / MCP) ---------- */
-    if (rosie_str_ieq(req->verb, "bridge.tool")) {
+    /* ---------- L3: Unified Multi-Bridge / PTY / Schedule Tool Call ---------- */
+    if (rosie_str_ieq(req->verb, "bridge.tool") ||
+        strncmp(req->verb, "pty.", 4) == 0 ||
+        strncmp(req->verb, "schedule.", 9) == 0) {
         rosie_strlcpy(res->layer, "L3-Bridge", sizeof(res->layer));
-        res->authz = rosie_authz_check_cap(authz, ROSIE_CAP_DESKTOP_ACT, false, res->error, sizeof(res->error));
+        /* Always require ROSIE_CAP_OS_EXEC + destructive Tier-2 gate for bridge.tool / pty.* / schedule.* */
+        res->authz = rosie_authz_check_cap(authz, ROSIE_CAP_OS_EXEC, true, res->error, sizeof(res->error));
         if (res->authz != ROSIE_AUTHZ_ALLOW) { record_bus_audit(bus, authz, req, res); return false; }
+        if (strncmp(req->verb, "schedule.", 9) == 0) {
+            rosie_strlcpy(res->error, "schedule.* dispatch not attached on bus", sizeof(res->error));
+            record_bus_audit(bus, authz, req, res);
+            return false;
+        }
         if (!bus->bridges) {
             rosie_strlcpy(res->error, "bridge registry not attached", sizeof(res->error));
             record_bus_audit(bus, authz, req, res);
             return false;
         }
-        res->ok = rosie_bridges_call_tool(bus->bridges, req->arg1, req->arg2,
+        const char *tool_name = (strncmp(req->verb, "pty.", 4) == 0) ? req->verb : req->arg1;
+        res->ok = rosie_bridges_call_tool(bus->bridges, tool_name, req->arg2,
                                           res->output, sizeof(res->output),
                                           req->timeout_ms > 0 ? req->timeout_ms : 5000);
         if (!res->ok && !res->error[0]) rosie_strlcpy(res->error, "bridge tool failed", sizeof(res->error));

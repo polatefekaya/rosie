@@ -1,14 +1,19 @@
 {
   "manifest_version": 3,
   "name": "Rosie Semantic UI Bridge",
-  "version": "1.1.0",
-  "description": "Local-only Semantic UI Bridge v3 (Silent Background Workflow Lane + Semantic Anchor Picker + DOM Executor) for Rosie.",
+  "version": "1.2.0",
+  "description": "Local-only authenticated Semantic UI Bridge v3 (Silent Background Workflow Lane + Semantic Anchor Picker + DOM Executor) for Rosie.",
   "permissions": [
     "tabs",
     "scripting",
     "alarms",
+    "storage",
     "nativeMessaging"
   ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Rosie Semantic UI Bridge"
+  },
   "host_permissions": [
     "<all_urls>"
   ],

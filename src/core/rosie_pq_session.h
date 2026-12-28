@@ -6,12 +6,18 @@
  * Cryptography & Protocol guarantees:
  *  - 1-RTT Hybrid Key Exchange: X25519 (RFC 7748) || ML-KEM-768 (NIST FIPS 203)
  *  - Transcript binding: SHA-256 over domain tag, server_nonce[32], client_nonce[32],
- *    optional device_pin, server_pk[1216], and client_ct[1120]
+ *    Argon2id-stretched device PIN key, and optional server identity binding (e.g. the pinned
+ *    TLS certificate SHA-256 fingerprint), with server_pk[1216] || client_ct[1120] bound into
+ *    the hybrid KEM salt. A MITM substituting keys or terminating TLS with a different server
+ *    identity derives divergent traffic keys and fails AEAD key confirmation.
+ *  - PIN stretching: Argon2id (RFC 9106, t=2, m=19 MiB, p=1) salted with the identity binding
+ *    so offline PIN brute force costs a full memory-hard evaluation per guess
  *  - Directional traffic keys (c2s / s2c) + 4-byte implicit IV salts via HKDF-SHA-256
  *  - Per-frame AES-256-GCM AEAD (`VWP_MSG_PQ_ENC`) with AAD = outer 8B header || 8B counter
  *  - 64-bit sliding replay-window bitmask (blocks duplicate/replayed/expired frames;
  *    updated ONLY after AEAD tag verification succeeds)
- *  - Auto-rekey threshold: 30 minutes OR 64 MiB encrypted payload
+ *  - Auto-rekey threshold: 30 minutes OR 64 MiB per direction (independent TX / RX counters,
+ *    each with a hard 128 MiB AEAD ceiling so heavy inbound traffic never locks out TX)
  *  - Forward secrecy & secure wipe: ephemeral handshake secrets wiped immediately on finish,
  *    and `rosie_pq_session_clear()` zeroes every key with `rosie_secure_zero()`
  *
@@ -38,7 +44,16 @@ extern "C" {
 #define ROSIE_PQ_IV_SALT_BYTES   4u
 #define ROSIE_PQ_REPLAY_WINDOW   64u
 #define ROSIE_PQ_REKEY_MAX_MS    (30LL * 60LL * 1000LL)      /* 30 minutes */
-#define ROSIE_PQ_REKEY_MAX_BYTES (64ULL * 1024ULL * 1024ULL) /* 64 MiB */
+#define ROSIE_PQ_REKEY_MAX_BYTES (64ULL * 1024ULL * 1024ULL) /* 64 MiB (per direction) */
+#define ROSIE_PQ_HARD_MAX_BYTES  (2ULL * ROSIE_PQ_REKEY_MAX_BYTES) /* hard AEAD ceiling per direction */
+#define ROSIE_PQ_HARD_MAX_FRAMES (1ULL << 32)
+
+/* Argon2id PIN-stretching parameters (OWASP 2023 minimum profile; Pi Zero 2 W friendly). */
+#define ROSIE_PQ_PIN_KEY_BYTES      32u
+#define ROSIE_PQ_PIN_ARGON2_T       2u
+#define ROSIE_PQ_PIN_ARGON2_M_KIB   19456u
+#define ROSIE_PQ_PIN_ARGON2_LANES   1u
+#define ROSIE_PQ_MAX_BINDING_BYTES  256u
 
 typedef enum {
     ROSIE_PQ_ROLE_NONE   = 0,
@@ -71,8 +86,12 @@ typedef struct {
     uint64_t rx_replay_mask; /* bit 0 = rx_high_water; bit k = rx_high_water - k */
     bool     rx_seen_any;
 
-    /* Auto-rekey accounting */
-    uint64_t bytes_encrypted;
+    /* Auto-rekey accounting (independent per-direction counters) */
+    union {
+        uint64_t bytes_tx;        /* plaintext bytes sealed by wrap_frame (TX direction) */
+        uint64_t bytes_encrypted; /* DEPRECATED alias of bytes_tx (kept for source compatibility) */
+    };
+    uint64_t bytes_rx;            /* plaintext bytes opened by unwrap_frame (RX direction) */
     int64_t  established_ms;
 } RosiePqSession;
 
@@ -101,6 +120,33 @@ bool rosie_pq_session_server_finish(RosiePqSession *srv,
                                     const uint8_t   cli_nonce[ROSIE_PQ_NONCE_BYTES],
                                     const char     *device_pin_opt);
 
+/* Identity-bound variants: `binding` (<= ROSIE_PQ_MAX_BINDING_BYTES, may be NULL/0) is mixed into
+ * the transcript context and the Argon2id PIN salt. Pass the server's long-term identity on both
+ * sides (e.g. the server's 64-char TLS certificate SHA-256 fingerprint: the server uses its own,
+ * the client uses the pinned/observed peer fingerprint) so a MITM cannot substitute keys. */
+bool rosie_pq_session_client_finish_ex(RosiePqSession *cli,
+                                       const uint8_t   srv_pk[ROSIE_HYBRID_PK_BYTES],
+                                       const uint8_t   srv_nonce[ROSIE_PQ_NONCE_BYTES],
+                                       uint8_t         ct_out[ROSIE_HYBRID_CT_BYTES],
+                                       uint8_t         cli_nonce_out[ROSIE_PQ_NONCE_BYTES],
+                                       const char     *device_pin_opt,
+                                       const uint8_t  *binding,
+                                       size_t          binding_len);
+
+bool rosie_pq_session_server_finish_ex(RosiePqSession *srv,
+                                       const uint8_t   ct[ROSIE_HYBRID_CT_BYTES],
+                                       const uint8_t   cli_nonce[ROSIE_PQ_NONCE_BYTES],
+                                       const char     *device_pin_opt,
+                                       const uint8_t  *binding,
+                                       size_t          binding_len);
+
+/* Derive the 32-byte Argon2id-stretched PIN key for `pin` salted by `binding` (memoized in a small
+ * process-wide cache so reconnects/rekeys do not repeat the memory-hard computation). */
+bool rosie_pq_pin_stretch(const char    *pin,
+                          const uint8_t *binding,
+                          size_t         binding_len,
+                          uint8_t        out_key[ROSIE_PQ_PIN_KEY_BYTES]);
+
 /* ---------- VWP_MSG_PQ_ENC Frame Wrap & Unwrap ---------- */
 
 /* Encrypt an inner VWP frame into an authenticated `VWP_MSG_PQ_ENC` outer frame in `out_pq_frame`.
@@ -118,7 +164,7 @@ bool rosie_pq_session_unwrap_frame(RosiePqSession *s,
                                    size_t          pq_len,
                                    VwpBuf         *out_inner_frame);
 
-/* Return true if session has reached the 30-minute or 64 MiB rekey threshold.
+/* Return true if session has reached the 30-minute or 64 MiB (either direction) rekey threshold.
  * Pass `now_ms <= 0` to sample the monotonic clock automatically. */
 bool rosie_pq_session_needs_rekey(const RosiePqSession *s, int64_t now_ms);
 

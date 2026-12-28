@@ -16,10 +16,12 @@
 #include "config.h"
 #include "core/rosie_agent.h"
 #include "core/rosie_chat.h"
+#include "core/rosie_identity.h"
 #include "core/rosie_remote.h"
 #include "state.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 
 typedef struct RosieLinuxAgent RosieLinuxAgent;
 typedef void (*RosieLinuxAgentUiCb)(const RosieAgentSnapshot *snap, void *userdata);
@@ -29,6 +31,9 @@ typedef void (*RosieLinuxChatStreamTtsCb)(const char *sentence, void *userdata);
  * and restores them immediately after so Rosie sees 100% unobstructed pixels behind her HUD.
  * Returns true if any Rosie overlay was visible and veiled. */
 typedef bool (*RosieLinuxCaptureVeilCb)(bool veiled, void *userdata);
+/* Optional output-policy callback invoked with the evaluated M64–M67 turn outcome
+ * (propagates `tts_gain`, `tts_text_only`, `halo`, and `prefer_silent_display` to the UI/TTS). */
+typedef void (*RosieLinuxPrivacyPolicyCb)(const RosieTurnOutcome *outcome, void *userdata);
 
 RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
                                        const VoxPaths  *paths,
@@ -97,5 +102,32 @@ void rosie_linux_agent_set_meeting_host(RosieLinuxAgent *la,
                                         RosieLinuxMeetingActiveFn is_active_fn,
                                         RosieLinuxMeetingHostCb   action_cb,
                                         void                     *userdata);
+
+/* Milestone 64–67: Live Identity, Biometric Verification, Idle-Lock & Output Policy Hooks. */
+void rosie_linux_agent_set_privacy_policy_cb(RosieLinuxAgent *la,
+                                             RosieLinuxPrivacyPolicyCb cb,
+                                             void *userdata);
+bool rosie_linux_agent_chat_turn_ex(RosieLinuxAgent  *la,
+                                    const char       *user_utterance,
+                                    const float      *pcm_opt,
+                                    size_t            n_pcm,
+                                    float             mic_rms,
+                                    bool              echo_bleed,
+                                    RosieChatReply   *reply_out,
+                                    RosieTurnOutcome *outcome_out_opt);
+bool rosie_linux_agent_get_last_turn_outcome(RosieLinuxAgent *la, RosieTurnOutcome *out);
+void rosie_linux_agent_on_screen_lock(RosieLinuxAgent *la);
+void rosie_linux_agent_panic_lock(RosieLinuxAgent *la);
+void rosie_linux_agent_set_incognito(RosieLinuxAgent *la, bool on);
+void rosie_linux_agent_set_meeting_active(RosieLinuxAgent *la, bool active);
+void rosie_linux_agent_set_playback_active(RosieLinuxAgent *la, bool active);
+void rosie_linux_agent_revoke(RosieLinuxAgent *la, const char *identity_name);
+bool rosie_linux_agent_start_tier2_challenge(RosieLinuxAgent *la,
+                                             const char      *action_desc,
+                                             char             code_out[8]);
+bool rosie_linux_agent_verify_tier2_challenge(RosieLinuxAgent *la,
+                                              const char      *spoken_or_typed,
+                                              const char      *speaker_name_opt,
+                                              bool             physical_or_mobile_confirm);
 
 #endif /* ROSIE_CU_AGENT_LINUX_H */

@@ -1031,6 +1031,162 @@ void rosie_config_clear(RosieConfig *cfg) {
     rosie_map_clear(&cfg->snippets);
 }
 
+static char *cfg_dup_opt_str(const char *s) {
+    return s ? rosie_strdup(s) : NULL;
+}
+
+static void cfg_clone_str_vec(RosieVec *dst, const RosieVec *src) {
+    rosie_vec_init(dst, free);
+    if (!src || !src->items) return;
+    for (size_t i = 0; i < src->len; i++) {
+        const char *item = (const char *)src->items[i];
+        if (item) rosie_vec_push(dst, rosie_strdup(item));
+    }
+}
+
+static void cfg_clone_str_map(RosieMap *dst, const RosieMap *src) {
+    rosie_map_init(dst, free);
+    if (!src || !src->slots) return;
+    for (size_t i = 0; i < src->cap; i++) {
+        if (src->slots[i].state != 1 || !src->slots[i].key) continue;
+        const char *val = (const char *)src->slots[i].val;
+        rosie_map_set(dst, src->slots[i].key, val ? rosie_strdup(val) : NULL);
+    }
+}
+
+static void cfg_clone_named_themes(RosieMap *dst, const RosieMap *src) {
+    rosie_map_init(dst, named_theme_free);
+    if (!src || !src->slots) return;
+    for (size_t i = 0; i < src->cap; i++) {
+        if (src->slots[i].state != 1 || !src->slots[i].key) continue;
+        const RosieNamedTheme *snt = (const RosieNamedTheme *)src->slots[i].val;
+        if (!snt) continue;
+        RosieNamedTheme *dnt = (RosieNamedTheme *)calloc(1u, sizeof(RosieNamedTheme));
+        if (!dnt) continue;
+        dnt->count = snt->count;
+        for (size_t c = 0; c < ROSIE_MAX_CUSTOM_COLORS; c++) {
+            dnt->colors[c] = cfg_dup_opt_str(snt->colors[c]);
+        }
+        rosie_map_set(dst, src->slots[i].key, dnt);
+    }
+}
+
+static void cfg_clone_app_rules(RosieMap *dst, const RosieMap *src) {
+    rosie_map_init(dst, app_rule_free);
+    if (!src || !src->slots) return;
+    for (size_t i = 0; i < src->cap; i++) {
+        if (src->slots[i].state != 1 || !src->slots[i].key) continue;
+        const RosieAppRule *sr = (const RosieAppRule *)src->slots[i].val;
+        if (!sr) continue;
+        RosieAppRule *dr = (RosieAppRule *)calloc(1u, sizeof(RosieAppRule));
+        if (!dr) continue;
+        dr->cleanup_mode    = sr->cleanup_mode;
+        dr->trailing_space  = sr->trailing_space;
+        dr->drop_end_period = sr->drop_end_period;
+        dr->tone            = cfg_dup_opt_str(sr->tone);
+        dr->language        = cfg_dup_opt_str(sr->language);
+        rosie_map_set(dst, src->slots[i].key, dr);
+    }
+}
+
+void rosie_config_clone(RosieConfig *dst, const RosieConfig *src) {
+    if (!dst || dst == src) return;
+    rosie_config_clear(dst);
+    memset(dst, 0, sizeof(*dst));
+    if (!src) return;
+
+    /* Copy all scalar/enum/bool/numeric fields first. */
+    *dst = *src;
+
+    /* Immediately zero every pointer & collection slot so zero shallow pointers can survive. */
+    for (size_t i = 0; i < ROSIE_MAX_CUSTOM_COLORS; i++) dst->custom_colors[i] = NULL;
+    dst->llm_provider           = NULL;
+    dst->llm_url                = NULL;
+    dst->llm_model              = NULL;
+    dst->llm_gguf_path          = NULL;
+    dst->llm_mmproj_path        = NULL;
+    dst->llm_kv_cache           = NULL;
+    dst->audio_device           = NULL;
+    dst->asr_model              = NULL;
+    dst->preview_model          = NULL;
+    dst->preview_language       = NULL;
+    dst->primary_language       = NULL;
+    dst->secondary_language     = NULL;
+    dst->translate_target_lang  = NULL;
+    memset(&dst->app_rules,           0, sizeof(dst->app_rules));
+    memset(&dst->named_themes,        0, sizeof(dst->named_themes));
+    memset(&dst->lang_themes,         0, sizeof(dst->lang_themes));
+    dst->wake_model             = NULL;
+    memset(&dst->game_mode_processes, 0, sizeof(dst->game_mode_processes));
+    memset(&dst->vocabulary,          0, sizeof(dst->vocabulary));
+    memset(&dst->snippets,            0, sizeof(dst->snippets));
+    dst->server_bind            = NULL;
+    dst->server_public_host     = NULL;
+    dst->server_token           = NULL;
+    dst->remote_host            = NULL;
+    dst->remote_token           = NULL;
+    dst->remote_cert_pin        = NULL;
+    dst->meeting_template       = NULL;
+    dst->meeting_export_dir     = NULL;
+    memset(&dst->meeting_templates,   0, sizeof(dst->meeting_templates));
+    for (int i = 0; i < ROSIE_SC_COUNT; i++) dst->shortcuts[i] = NULL;
+    dst->agent_vision_model     = NULL;
+    dst->agent_brain_model      = NULL;
+    dst->agent_safety_tier      = NULL;
+    dst->agent_escalate_model   = NULL;
+    dst->agent_escalate_url     = NULL;
+    dst->agent_escalate_api_key = NULL;
+    dst->tts_engine             = NULL;
+    dst->tts_model_dir          = NULL;
+    dst->tts_voice              = NULL;
+
+    /* Deep-copy every heap string, array, vector, and map field. */
+    for (size_t i = 0; i < ROSIE_MAX_CUSTOM_COLORS; i++) {
+        dst->custom_colors[i] = cfg_dup_opt_str(src->custom_colors[i]);
+    }
+    dst->llm_provider           = cfg_dup_opt_str(src->llm_provider);
+    dst->llm_url                = cfg_dup_opt_str(src->llm_url);
+    dst->llm_model              = cfg_dup_opt_str(src->llm_model);
+    dst->llm_gguf_path          = cfg_dup_opt_str(src->llm_gguf_path);
+    dst->llm_mmproj_path        = cfg_dup_opt_str(src->llm_mmproj_path);
+    dst->llm_kv_cache           = cfg_dup_opt_str(src->llm_kv_cache);
+    dst->audio_device           = cfg_dup_opt_str(src->audio_device);
+    dst->asr_model              = cfg_dup_opt_str(src->asr_model);
+    dst->preview_model          = cfg_dup_opt_str(src->preview_model);
+    dst->preview_language       = cfg_dup_opt_str(src->preview_language);
+    dst->primary_language       = cfg_dup_opt_str(src->primary_language);
+    dst->secondary_language     = cfg_dup_opt_str(src->secondary_language);
+    dst->translate_target_lang  = cfg_dup_opt_str(src->translate_target_lang);
+    cfg_clone_app_rules(&dst->app_rules, &src->app_rules);
+    cfg_clone_named_themes(&dst->named_themes, &src->named_themes);
+    cfg_clone_str_map(&dst->lang_themes, &src->lang_themes);
+    dst->wake_model             = cfg_dup_opt_str(src->wake_model);
+    cfg_clone_str_vec(&dst->game_mode_processes, &src->game_mode_processes);
+    cfg_clone_str_vec(&dst->vocabulary, &src->vocabulary);
+    cfg_clone_str_map(&dst->snippets, &src->snippets);
+    dst->server_bind            = cfg_dup_opt_str(src->server_bind);
+    dst->server_public_host     = cfg_dup_opt_str(src->server_public_host);
+    dst->server_token           = cfg_dup_opt_str(src->server_token);
+    dst->remote_host            = cfg_dup_opt_str(src->remote_host);
+    dst->remote_token           = cfg_dup_opt_str(src->remote_token);
+    dst->remote_cert_pin        = cfg_dup_opt_str(src->remote_cert_pin);
+    dst->meeting_template       = cfg_dup_opt_str(src->meeting_template);
+    dst->meeting_export_dir     = cfg_dup_opt_str(src->meeting_export_dir);
+    cfg_clone_str_map(&dst->meeting_templates, &src->meeting_templates);
+    for (int i = 0; i < ROSIE_SC_COUNT; i++) {
+        dst->shortcuts[i] = cfg_dup_opt_str(src->shortcuts[i]);
+    }
+    dst->agent_vision_model     = cfg_dup_opt_str(src->agent_vision_model);
+    dst->agent_brain_model      = cfg_dup_opt_str(src->agent_brain_model);
+    dst->agent_safety_tier      = cfg_dup_opt_str(src->agent_safety_tier);
+    dst->agent_escalate_model   = cfg_dup_opt_str(src->agent_escalate_model);
+    dst->agent_escalate_url     = cfg_dup_opt_str(src->agent_escalate_url);
+    dst->agent_escalate_api_key = cfg_dup_opt_str(src->agent_escalate_api_key);
+    dst->tts_engine             = cfg_dup_opt_str(src->tts_engine);
+    dst->tts_model_dir          = cfg_dup_opt_str(src->tts_model_dir);
+    dst->tts_voice              = cfg_dup_opt_str(src->tts_voice);
+}
+
 void rosie_config_load(
     RosieConfig *cfg,
     const char  *config_path,

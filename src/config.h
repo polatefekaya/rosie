@@ -49,6 +49,7 @@ typedef RosieConfig          VoxConfig;
 
 #define vox_config_load          rosie_config_load
 #define vox_config_clear         rosie_config_clear
+#define vox_config_clone         rosie_config_clone
 #define vox_config_default_path  rosie_config_default_path
 #define vox_config_match_snippet rosie_config_match_snippet
 #define vox_position_parse       rosie_position_parse

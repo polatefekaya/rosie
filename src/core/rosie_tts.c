@@ -25,20 +25,111 @@
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#ifndef _WIN32
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#ifdef __linux__
-#include <sys/syscall.h>
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <pthread.h>
+#  include <signal.h>
+#  include <sys/stat.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#  ifdef __linux__
+#    include <sys/syscall.h>
+#  endif
 #endif
+
+/* H-19: Portable C17 synchronization & thread primitives (MSVC/MinGW Win32 + POSIX pthreads). */
+#ifdef _WIN32
+typedef CRITICAL_SECTION   TtsMutex;
+typedef CONDITION_VARIABLE TtsCond;
+typedef HANDLE             TtsThread;
+
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+} TtsWinThreadStart;
+
+static DWORD WINAPI tts_win_thread_trampoline(LPVOID p) {
+    TtsWinThreadStart *st = (TtsWinThreadStart *)p;
+    void *(*fn)(void *) = st->fn;
+    void *arg = st->arg;
+    free(st);
+    (void)fn(arg);
+    return 0u;
+}
+
+static inline void tts_mutex_init(TtsMutex *m)    { InitializeCriticalSection(m); }
+static inline void tts_mutex_lock(TtsMutex *m)    { EnterCriticalSection(m); }
+static inline void tts_mutex_unlock(TtsMutex *m)  { LeaveCriticalSection(m); }
+static inline void tts_mutex_destroy(TtsMutex *m) { DeleteCriticalSection(m); }
+static inline void tts_cond_init(TtsCond *c)      { InitializeConditionVariable(c); }
+static inline void tts_cond_signal(TtsCond *c)    { WakeConditionVariable(c); }
+static inline void tts_cond_broadcast(TtsCond *c) { WakeAllConditionVariable(c); }
+static inline void tts_cond_destroy(TtsCond *c)   { (void)c; }
+static inline void tts_cond_wait(TtsCond *c, TtsMutex *m) {
+    (void)SleepConditionVariableCS(c, m, INFINITE);
+}
+static inline void tts_cond_timedwait_ms(TtsCond *c, TtsMutex *m, uint32_t ms) {
+    (void)SleepConditionVariableCS(c, m, (DWORD)ms);
+}
+static inline bool tts_thread_create(TtsThread *th, void *(*fn)(void *), void *arg) {
+    TtsWinThreadStart *st = (TtsWinThreadStart *)malloc(sizeof(*st));
+    if (!st) return false;
+    st->fn = fn;
+    st->arg = arg;
+    HANDLE h = CreateThread(NULL, 0u, tts_win_thread_trampoline, st, 0u, NULL);
+    if (!h) { free(st); return false; }
+    *th = h;
+    return true;
+}
+static inline void tts_thread_join(TtsThread th) {
+    if (th) {
+        (void)WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+    }
+}
+#else
+typedef pthread_mutex_t TtsMutex;
+typedef pthread_cond_t  TtsCond;
+typedef pthread_t       TtsThread;
+
+static inline void tts_mutex_init(TtsMutex *m)    { pthread_mutex_init(m, NULL); }
+static inline void tts_mutex_lock(TtsMutex *m)    { pthread_mutex_lock(m); }
+static inline void tts_mutex_unlock(TtsMutex *m)  { pthread_mutex_unlock(m); }
+static inline void tts_mutex_destroy(TtsMutex *m) { pthread_mutex_destroy(m); }
+static inline void tts_cond_init(TtsCond *c)      { pthread_cond_init(c, NULL); }
+static inline void tts_cond_signal(TtsCond *c)    { pthread_cond_signal(c); }
+static inline void tts_cond_broadcast(TtsCond *c) { pthread_cond_broadcast(c); }
+static inline void tts_cond_destroy(TtsCond *c)   { pthread_cond_destroy(c); }
+static inline void tts_cond_wait(TtsCond *c, TtsMutex *m) {
+    (void)pthread_cond_wait(c, m);
+}
+static inline void tts_cond_timedwait_ms(TtsCond *c, TtsMutex *m, uint32_t ms) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    ts.tv_sec  += (time_t)(ms / 1000u);
+    ts.tv_nsec += (long)((ms % 1000u) * 1000000u);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    (void)pthread_cond_timedwait(c, m, &ts);
+}
+static inline bool tts_thread_create(TtsThread *th, void *(*fn)(void *), void *arg) {
+    return pthread_create(th, NULL, fn, arg) == 0;
+}
+static inline void tts_thread_join(TtsThread th) {
+    (void)pthread_join(th, NULL);
+}
 #endif
 
 #ifndef M_PI
@@ -89,9 +180,12 @@ struct RosieTts {
     OrtSession     *voc_sess;
 #endif
 
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    pthread_t       worker;
+    /* H-16: `mu` protects fast queue/config/remote fields ONLY (never held across ONNX loads!).
+     * `synth_mu` serializes slow ONNX model loading & inference so GTK UI queries never stall. */
+    TtsMutex        mu;
+    TtsMutex        synth_mu;
+    TtsCond         cv;
+    TtsThread       worker;
     bool            worker_alive;
     bool            shutdown_req;
     bool            prewarm_req;
@@ -101,6 +195,8 @@ struct RosieTts {
     atomic_int_fast64_t last_spoke_end_us;
     RosieTtsRemoteFn remote_fn;
     void            *remote_ud;
+    RosieTtsRefFn    remote_ref;
+    RosieTtsUnrefFn  remote_unref;
     TtsJob          queue[TTS_QUEUE_CAP];
     size_t          q_head;
     size_t          q_count;
@@ -198,9 +294,9 @@ bool rosie_tts_engine_probe(const char *engine_name, RosieTtsEngineInfo *out) {
 
 void rosie_tts_set_engine(RosieTts *tts, const char *engine_name) {
     if (!tts) return;
-    pthread_mutex_lock(&tts->mu);
+    tts_mutex_lock(&tts->mu);
     rosie_strlcpy(tts->engine, (engine_name && *engine_name) ? engine_name : "supertonic3", sizeof(tts->engine));
-    pthread_mutex_unlock(&tts->mu);
+    tts_mutex_unlock(&tts->mu);
 }
 
 static void resolve_default_dir(const char *override_dir, char *out, size_t cap) {
@@ -849,7 +945,8 @@ static bool synthesize_chunk_locked(RosieTts *t, const char *chunk, const char *
     if (st || !dur_ptr) goto cleanup;
     float spd = (speed >= 0.6f && speed <= 1.8f) ? speed : 1.08f;
     float dur_sec = dur_ptr[0] / spd;
-    if (dur_sec < 0.15f) dur_sec = 0.15f;
+    /* PV-20: guard against NaN/Inf from model output before casting to size_t! */
+    if (!isfinite(dur_sec) || dur_sec < 0.15f) dur_sec = 0.15f;
     if (dur_sec > 25.0f) dur_sec = 25.0f;
 
     /* 2) Text Encoder */
@@ -1116,8 +1213,63 @@ static bool load_wav_resampled_44k(const char *path, float volume, float **pcm_o
 }
 #endif /* !_WIN32 */
 
-/* Pluggable external TTS engine runner (`<models>/tts/<engine>/run_tts --text ... --out <tmp.wav>`).
- * Zero shell invocation (`fork`+`execv`), supports instant <20 ms `stop_req` cancellation!
+#ifndef _WIN32
+/* PV-16: validate HTTP(S) URL strictly (no control chars, whitespace, or non-http schemes). */
+static bool tts_is_valid_http_url(const char *url) {
+    if (!url || !*url) return false;
+    if (!rosie_str_starts_with(url, "http://") && !rosie_str_starts_with(url, "https://")) {
+        return false;
+    }
+    const char *host = strstr(url, "://") + 3;
+    if (!*host || *host == '/' || *host == '-') return false;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p <= 0x20u || *p == 0x7Fu) return false;
+    }
+    return true;
+}
+
+/* PV-16: create/verify a 0700 user-private temp directory and pre-create a 0600 WAV file. */
+static bool tts_create_private_wav_path(char *wav_path, size_t cap) {
+    char *rt = rosie_user_runtime_dir();
+    if (!rt) return false;
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/rosie-tts-%lu", rt, (unsigned long)getuid());
+    free(rt);
+
+    if (mkdir(dir, (mode_t)0700) != 0 && errno != EEXIST) return false;
+    struct stat st;
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return false;
+    (void)chmod(dir, (mode_t)0700);
+
+    int oflags = O_RDWR | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+#endif
+    static atomic_uint_fast64_t g_wav_seq = 0;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint64_t seq = atomic_fetch_add(&g_wav_seq, 1u) + 1u;
+        snprintf(wav_path, cap, "%s/tts_%ld_%llu_%llu.wav",
+                 dir, (long)getpid(), (unsigned long long)seq,
+                 (unsigned long long)rosie_time_monotonic_us());
+        int fd = open(wav_path, oflags, (mode_t)0600);
+        if (fd >= 0) {
+            (void)fchmod(fd, (mode_t)0600);
+            close(fd);
+            return true;
+        }
+        if (errno != EEXIST) return false;
+    }
+    return false;
+}
+#endif
+
+/* Pluggable external TTS engine runner (`<models>/tts/<engine>/run_tts` or HTTP `/v1/audio/speech`).
+ * PV-16: passes spoken text / JSON payload strictly via stdin pipe (NEVER on argv/cmdline!),
+ * JSON-escapes every field, validates `http://`/`https://` URLs with `--`, and uses a 0600 WAV
+ * inside a 0700 user-private directory. Zero shell invocation (`fork`+`execv`/`execvp`).
  */
 static bool synthesize_external_engine(RosieTts *tts,
                                        const char *engine_name,
@@ -1141,13 +1293,10 @@ static bool synthesize_external_engine(RosieTts *tts,
     bool has_manifest = rosie_tts_engine_probe(engine_name, &einfo);
     bool use_http = (access(runner, X_OK) != 0 && has_manifest && einfo.http_url[0] != '\0');
     if (access(runner, X_OK) != 0 && !use_http) return false;
+    if (use_http && !tts_is_valid_http_url(einfo.http_url)) return false;
 
-    char *rt = rosie_user_runtime_dir();
-    if (!rt) return false;
     char wav_path[576];
-    snprintf(wav_path, sizeof(wav_path), "%s/rosie_tts_%ld_%llu.wav",
-             rt, (long)getpid(), (unsigned long long)rosie_time_monotonic_us());
-    free(rt);
+    if (!tts_create_private_wav_path(wav_path, sizeof(wav_path))) return false;
 
     char sp_str[32];
     snprintf(sp_str, sizeof(sp_str), "%.2f", (double)((speed >= 0.5f && speed <= 2.0f) ? speed : 1.0f));
@@ -1159,35 +1308,61 @@ static bool synthesize_external_engine(RosieTts *tts,
     const char *eff_lang  = (lang && *lang) ? lang : "en";
     const char *eff_voice = (voice && *voice) ? voice : "default";
 
+    /* Build stdin payload before fork() (async-signal-safe child, zero spoken text on argv!). */
+    RosieStr payload;
+    rosie_str_init(&payload, strlen(text) + 256u);
+    if (use_http) {
+        rosie_str_append(&payload, "{\"model\":\"");
+        rosie_json_append_escaped(&payload, einfo.http_model[0] ? einfo.http_model : "tts-1");
+        rosie_str_append(&payload, "\",\"input\":\"");
+        rosie_json_append_escaped(&payload, text);
+        rosie_str_append(&payload, "\",\"voice\":\"");
+        rosie_json_append_escaped(&payload, eff_voice);
+        rosie_str_append(&payload, "\",\"response_format\":\"wav\",\"speed\":");
+        rosie_str_append(&payload, sp_str);
+        rosie_str_append_char(&payload, '}');
+    } else {
+        rosie_str_append(&payload, text);
+    }
+
+    int in_pipe[2] = { -1, -1 };
+#ifdef __linux__
+    if (pipe2(in_pipe, O_CLOEXEC) != 0) {
+        rosie_str_clear(&payload);
+        rosie_fs_unlink(wav_path);
+        return false;
+    }
+#else
+    if (pipe(in_pipe) != 0) {
+        rosie_str_clear(&payload);
+        rosie_fs_unlink(wav_path);
+        return false;
+    }
+    (void)fcntl(in_pipe[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
+#endif
+
     pid_t pid = fork();
-    if (pid < 0) return false;
+    if (pid < 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        rosie_str_clear(&payload);
+        rosie_fs_unlink(wav_path);
+        return false;
+    }
     if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
-        if (devnull >= 0) {
-            (void)dup2(devnull, STDIN_FILENO);
-            if (devnull > 2) close(devnull);
-        }
+        (void)dup2(in_pipe[0], STDIN_FILENO);
+        close(in_pipe[0]);
+        close(in_pipe[1]);
         tts_child_close_fds(3);
         if (use_http) {
-            /* Universal OpenAI-compatible `/v1/audio/speech` HTTP TTS bridge (Kokoro-FastAPI,
-             * OpenedAI-Speech, Chatterbox-Server, Speaches, Piper, Orpheus, etc.!)
-             */
-            char jbody[1600];
-            char esc_txt[1024];
-            size_t ew = 0u;
-            for (const char *p = text; *p && ew + 2u < sizeof(esc_txt); p++) {
-                if (*p == '"' || *p == '\\') esc_txt[ew++] = '\\';
-                if ((unsigned char)*p >= 0x20u) esc_txt[ew++] = *p;
-            }
-            esc_txt[ew] = '\0';
-            snprintf(jbody, sizeof(jbody),
-                     "{\"model\":\"%s\",\"input\":\"%s\",\"voice\":\"%s\",\"response_format\":\"wav\",\"speed\":%s}",
-                     einfo.http_model[0] ? einfo.http_model : "tts-1", esc_txt, eff_voice, sp_str);
+            /* Universal OpenAI-compatible `/v1/audio/speech` HTTP TTS bridge via stdin (`@-`) + `--`. */
             char *argv[] = {
                 "curl", "-sS", "-f", "--max-time", "45",
                 "-H", "Content-Type: application/json",
-                "-d", jbody,
+                "--data-binary", "@-",
                 "-o", wav_path,
+                "--",
                 einfo.http_url,
                 NULL
             };
@@ -1196,7 +1371,7 @@ static bool synthesize_external_engine(RosieTts *tts,
         }
         char *argv[] = {
             runner,
-            "--text",  (char *)text,
+            "--text-stdin",
             "--lang",  (char *)eff_lang,
             "--voice", (char *)eff_voice,
             "--speed", sp_str,
@@ -1206,6 +1381,22 @@ static bool synthesize_external_engine(RosieTts *tts,
         execv(runner, argv);
         _exit(127);
     }
+
+    close(in_pipe[0]);
+    if (payload.data && payload.len > 0u) {
+        size_t sent = 0u;
+        while (sent < payload.len) {
+            ssize_t w = write(in_pipe[1], payload.data + sent, payload.len - sent);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (w == 0) break;
+            sent += (size_t)w;
+        }
+    }
+    close(in_pipe[1]);
+    rosie_str_clear(&payload);
 
     int status = 0;
     bool cancelled = false;
@@ -1247,7 +1438,22 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
     *pcm_out = NULL;
     *n_samples_out = 0u;
 
-    const char *eng = (engine_name && *engine_name) ? engine_name : tts->engine;
+    /* PV-20 & C-11: snapshot engine & remote client (acquiring ref under lock) cleanly under `mu`. */
+    char eng_buf[64];
+    tts_mutex_lock(&tts->mu);
+    if (engine_name && *engine_name) {
+        rosie_strlcpy(eng_buf, engine_name, sizeof(eng_buf));
+    } else {
+        rosie_strlcpy(eng_buf, tts->engine, sizeof(eng_buf));
+    }
+    RosieTtsRemoteFn rfn   = tts->remote_fn;
+    void            *rud   = tts->remote_ud;
+    RosieTtsUnrefFn  runref = tts->remote_unref;
+    if (rfn && rud && tts->remote_ref) {
+        rud = tts->remote_ref(rud);
+    }
+    tts_mutex_unlock(&tts->mu);
+
     const char *eff_lang = (lang && strcmp(lang, "auto") != 0 && strlen(lang) == 2u)
         ? lang : rosie_tts_detect_lang(text, "en");
 
@@ -1256,17 +1462,17 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
     const char *eff_text = norm_buf[0] ? norm_buf : text;
 
     /* Optional VWP1 thin-client remote TTS offload (0 MB local VRAM!) */
-    pthread_mutex_lock(&tts->mu);
-    RosieTtsRemoteFn rfn = tts->remote_fn;
-    void *rud = tts->remote_ud;
-    pthread_mutex_unlock(&tts->mu);
-    if (rfn && rfn(eff_text, eff_lang, voice, speed, volume, pcm_out, n_samples_out, rud)) {
-        return true;
+    if (rfn) {
+        bool rok = rfn(eff_text, eff_lang, voice, speed, volume, pcm_out, n_samples_out, rud);
+        if (rud && runref) runref(rud);
+        if (rok) return true;
+    } else if (rud && runref) {
+        runref(rud);
     }
     if (atomic_load(&tts->stop_req)) return false;
 
-    if (eng && *eng && !rosie_str_ieq(eng, "supertonic3")) {
-        if (synthesize_external_engine(tts, eng, eff_text, eff_lang, voice, speed, volume, pcm_out, n_samples_out)) {
+    if (eng_buf[0] && !rosie_str_ieq(eng_buf, "supertonic3")) {
+        if (synthesize_external_engine(tts, eng_buf, eff_text, eff_lang, voice, speed, volume, pcm_out, n_samples_out)) {
             return true;
         }
         if (atomic_load(&tts->stop_req)) return false;
@@ -1274,13 +1480,14 @@ bool rosie_tts_synthesize_with_engine(RosieTts *tts,
     }
 
 #ifdef ROSIE_HAS_ONNX
-    pthread_mutex_lock(&tts->mu);
+    /* H-16: hold `synth_mu` (NOT `mu`) across ONNX loading & inference so GTK UI never stalls! */
+    tts_mutex_lock(&tts->synth_mu);
     if (!ensure_loaded_locked(tts, voice)) {
-        pthread_mutex_unlock(&tts->mu);
+        tts_mutex_unlock(&tts->synth_mu);
         return false;
     }
     bool ok = synthesize_chunk_locked(tts, eff_text, eff_lang, speed, steps, volume, pcm_out, n_samples_out);
-    pthread_mutex_unlock(&tts->mu);
+    tts_mutex_unlock(&tts->synth_mu);
     return ok;
 #else
     (void)eff_lang; (void)voice; (void)speed; (void)steps; (void)volume;
@@ -1297,7 +1504,8 @@ bool rosie_tts_synthesize(RosieTts *tts,
                           float volume,
                           float **pcm_out,
                           size_t *n_samples_out) {
-    return rosie_tts_synthesize_with_engine(tts, tts ? tts->engine : "supertonic3",
+    /* PV-20: pass NULL so `rosie_tts_synthesize_with_engine` snapshots `tts->engine` under `tts->mu`. */
+    return rosie_tts_synthesize_with_engine(tts, NULL,
                                             text, lang, voice, speed, steps, volume,
                                             pcm_out, n_samples_out);
 }
@@ -1366,6 +1574,19 @@ const char *rosie_tts_next_chunk(const char *p, char *out, size_t cap, bool firs
         }
     }
     if (cut >= cap) cut = cap - 1u;
+    /* PV-20: UTF-8 multibyte safety — never split mid-codepoint (back up past continuation bytes). */
+    if (cut < len) {
+        size_t safe = cut;
+        while (safe > 0u && (((unsigned char)p[safe] & 0xC0u) == 0x80u)) {
+            safe--;
+        }
+        if (safe > 0u) {
+            cut = safe;
+        } else {
+            /* Edge case: cap smaller than one codepoint — copy at most cap - 1 bytes to guarantee progress. */
+            if (cut == 0u) cut = 1u;
+        }
+    }
     memcpy(out, p, cut);
     out[cut] = '\0';
     return p + cut;
@@ -1392,12 +1613,12 @@ static void *tts_prefetch_thread(void *arg) {
 static void *tts_worker_main(void *arg) {
     RosieTts *t = (RosieTts *)arg;
     for (;;) {
-        pthread_mutex_lock(&t->mu);
+        tts_mutex_lock(&t->mu);
         while (t->q_count == 0u && !t->stream_done_pending && !t->prewarm_req && !t->shutdown_req) {
-            pthread_cond_wait(&t->cv, &t->mu);
+            tts_cond_wait(&t->cv, &t->mu);
         }
         if (t->shutdown_req) {
-            pthread_mutex_unlock(&t->mu);
+            tts_mutex_unlock(&t->mu);
             break;
         }
         if (t->q_count == 0u && t->stream_done_pending) {
@@ -1408,7 +1629,7 @@ static void *tts_worker_main(void *arg) {
             t->stream_done_pending = false;
             t->stream_active       = false;
             bool ok_done = !atomic_load(&t->stop_req);
-            pthread_mutex_unlock(&t->mu);
+            tts_mutex_unlock(&t->mu);
             if (done_cb) {
                 if (ok_done) rosie_sleep_ms(45);
                 done_cb(ok_done, done_ud);
@@ -1417,12 +1638,17 @@ static void *tts_worker_main(void *arg) {
         }
         if (t->prewarm_req && t->q_count == 0u) {
             t->prewarm_req = false;
-#ifdef ROSIE_HAS_ONNX
             char pv[64];
             rosie_strlcpy(pv, t->prewarm_voice[0] ? t->prewarm_voice : "F1", sizeof(pv));
+            /* H-16: unlock `mu` BEFORE slow ONNX prewarm load so UI queries never block! */
+            tts_mutex_unlock(&t->mu);
+#ifdef ROSIE_HAS_ONNX
+            tts_mutex_lock(&t->synth_mu);
             (void)ensure_loaded_locked(t, pv);
+            tts_mutex_unlock(&t->synth_mu);
+#else
+            (void)pv;
 #endif
-            pthread_mutex_unlock(&t->mu);
             continue;
         }
         TtsJob job = t->queue[t->q_head];
@@ -1430,7 +1656,7 @@ static void *tts_worker_main(void *arg) {
         t->q_count--;
         atomic_store(&t->stop_req, false);
         atomic_store(&t->speaking, true);
-        pthread_mutex_unlock(&t->mu);
+        tts_mutex_unlock(&t->mu);
 
         bool all_ok = true;
         const RosieSoundBackend *snd = rosie_sound_backend();
@@ -1467,6 +1693,9 @@ static void *tts_worker_main(void *arg) {
                         } else {
                             all_ok = false;
                         }
+                    } else if (!atomic_load(&t->stop_req)) {
+                        /* PV-20: propagate synthesis failure so callers/UI never see false success! */
+                        all_ok = false;
                     }
                     free(pcm);
                     if (!all_ok || atomic_load(&t->stop_req)) break;
@@ -1477,18 +1706,11 @@ static void *tts_worker_main(void *arg) {
                 /* While current sentence plays out of the ring buffer, wait briefly for the next
                  * streamed sentence from the LLM so we can synthesize & append it GAPLESSLY! */
                 bool got_next = false;
-                pthread_mutex_lock(&t->mu);
+                tts_mutex_lock(&t->mu);
                 int waited_ms = 0;
                 while (t->q_count == 0u && t->stream_active && !t->stream_done_pending &&
                        !t->shutdown_req && !atomic_load(&t->stop_req) && waited_ms < 4000) {
-                    struct timespec ts;
-                    timespec_get(&ts, TIME_UTC);
-                    ts.tv_nsec += 50000000L; /* 50 ms slice */
-                    if (ts.tv_nsec >= 1000000000L) {
-                        ts.tv_sec += 1;
-                        ts.tv_nsec -= 1000000000L;
-                    }
-                    (void)pthread_cond_timedwait(&t->cv, &t->mu, &ts);
+                    tts_cond_timedwait_ms(&t->cv, &t->mu, 50u);
                     waited_ms += 50;
                 }
                 if (t->q_count > 0u && !t->shutdown_req && !atomic_load(&t->stop_req)) {
@@ -1497,7 +1719,7 @@ static void *tts_worker_main(void *arg) {
                     t->q_count--;
                     got_next = true;
                 }
-                pthread_mutex_unlock(&t->mu);
+                tts_mutex_unlock(&t->mu);
                 if (!got_next) break;
             }
 
@@ -1522,20 +1744,21 @@ static void *tts_worker_main(void *arg) {
             if (cursor && !atomic_load(&t->stop_req)) {
                 cur_ok = rosie_tts_synthesize_with_engine(t, job.engine, chunk, job.lang, job.voice,
                                                           job.speed, job.steps, job.volume, &cur_pcm, &cur_n);
+                if (!cur_ok && !atomic_load(&t->stop_req)) all_ok = false;
             }
 
             while (cur_ok && cur_pcm && cur_n > 0u && !atomic_load(&t->stop_req)) {
                 char next_chunk[260];
                 const char *next_cursor = rosie_tts_next_chunk(cursor, next_chunk, sizeof(next_chunk), false, fast_split);
                 TtsPrefetchArg pf;
-                pthread_t pf_th;
+                TtsThread pf_th;
                 bool pf_spawned = false;
                 if (next_cursor && !atomic_load(&t->stop_req)) {
                     memset(&pf, 0, sizeof(pf));
                     pf.tts = t;
                     pf.job = job;
                     rosie_strlcpy(pf.chunk, next_chunk, sizeof(pf.chunk));
-                    if (pthread_create(&pf_th, NULL, tts_prefetch_thread, &pf) == 0) {
+                    if (tts_thread_create(&pf_th, tts_prefetch_thread, &pf)) {
                         pf_spawned = true;
                     }
                 }
@@ -1555,11 +1778,12 @@ static void *tts_worker_main(void *arg) {
                 cur_ok  = false;
 
                 if (pf_spawned) {
-                    pthread_join(pf_th, NULL);
+                    tts_thread_join(pf_th);
                     cur_pcm = pf.pcm;
                     cur_n   = pf.n_pcm;
                     cur_ok  = pf.ok;
                     cursor  = next_cursor;
+                    if (!cur_ok && !atomic_load(&t->stop_req)) all_ok = false;
                 } else {
                     cursor = NULL;
                 }
@@ -1568,10 +1792,10 @@ static void *tts_worker_main(void *arg) {
         }
 
         bool completed = all_ok && !atomic_load(&t->stop_req);
-        pthread_mutex_lock(&t->mu);
+        tts_mutex_lock(&t->mu);
         if (completed && t->q_count > 0u && !job.on_done) {
             /* Seamless sentence-to-sentence streaming: keep `speaking = true` and drain next! */
-            pthread_mutex_unlock(&t->mu);
+            tts_mutex_unlock(&t->mu);
             continue;
         }
         atomic_store(&t->last_spoke_end_us, rosie_time_monotonic_us());
@@ -1586,7 +1810,7 @@ static void *tts_worker_main(void *arg) {
             t->stream_done_pending = false;
             t->stream_active       = false;
         }
-        pthread_mutex_unlock(&t->mu);
+        tts_mutex_unlock(&t->mu);
 
         if (done_cb) {
             /* Crisp ~45 ms settle (combined with ~115 ms PipeWire drain + 40 ms pad -> ~180 ms
@@ -1604,12 +1828,13 @@ RosieTts *rosie_tts_new(const char *model_dir) {
     resolve_default_dir(model_dir, t->model_dir, sizeof(t->model_dir));
     rosie_strlcpy(t->engine, "supertonic3", sizeof(t->engine));
     t->rng_state = 0x9E3779B97F4A7C15ULL;
-    pthread_mutex_init(&t->mu, NULL);
-    pthread_cond_init(&t->cv, NULL);
+    tts_mutex_init(&t->mu);
+    tts_mutex_init(&t->synth_mu);
+    tts_cond_init(&t->cv);
     atomic_init(&t->stop_req, false);
     atomic_init(&t->speaking, false);
     atomic_init(&t->last_spoke_end_us, 0);
-    if (pthread_create(&t->worker, NULL, tts_worker_main, t) == 0) {
+    if (tts_thread_create(&t->worker, tts_worker_main, t)) {
         t->worker_alive = true;
     }
     return t;
@@ -1618,7 +1843,7 @@ RosieTts *rosie_tts_new(const char *model_dir) {
 void rosie_tts_free(RosieTts *tts) {
     if (!tts) return;
     atomic_store(&tts->stop_req, true);
-    pthread_mutex_lock(&tts->mu);
+    tts_mutex_lock(&tts->mu);
     tts->shutdown_req = true;
     tts->q_head = 0u;
     tts->q_count = 0u;
@@ -1626,9 +1851,15 @@ void rosie_tts_free(RosieTts *tts) {
     tts->stream_done_ud = NULL;
     tts->stream_done_pending = false;
     tts->stream_active = false;
-    pthread_cond_broadcast(&tts->cv);
-    pthread_mutex_unlock(&tts->mu);
-    if (tts->worker_alive) pthread_join(tts->worker, NULL);
+    tts_cond_broadcast(&tts->cv);
+    tts_mutex_unlock(&tts->mu);
+    if (tts->worker_alive) tts_thread_join(tts->worker);
+
+    /* Release any refcounted remote userdata held by TTS. */
+    if (tts->remote_ud && tts->remote_unref) {
+        tts->remote_unref(tts->remote_ud);
+        tts->remote_ud = NULL;
+    }
 
 #ifdef ROSIE_HAS_ONNX
     if (tts->api) {
@@ -1643,8 +1874,9 @@ void rosie_tts_free(RosieTts *tts) {
     free(tts->indexer);
     free(tts->style_ttl);
     free(tts->style_dp);
-    pthread_cond_destroy(&tts->cv);
-    pthread_mutex_destroy(&tts->mu);
+    tts_cond_destroy(&tts->cv);
+    tts_mutex_destroy(&tts->synth_mu);
+    tts_mutex_destroy(&tts->mu);
     free(tts);
 }
 
@@ -1661,25 +1893,42 @@ bool rosie_tts_in_echo_guard(const RosieTts *tts, int cooldown_ms) {
     return (now_us >= end_us) && ((now_us - end_us) < (int64_t)cooldown_ms * 1000LL);
 }
 
-void rosie_tts_set_remote_fn(RosieTts *tts, RosieTtsRemoteFn fn, void *userdata) {
+void rosie_tts_set_remote_fn_ex(RosieTts *tts,
+                                RosieTtsRemoteFn fn,
+                                void *userdata,
+                                RosieTtsRefFn ref_fn,
+                                RosieTtsUnrefFn unref_fn) {
     if (!tts) return;
-    pthread_mutex_lock(&tts->mu);
-    tts->remote_fn = fn;
-    tts->remote_ud = userdata;
-    pthread_mutex_unlock(&tts->mu);
+    void *new_ud = userdata;
+    if (new_ud && ref_fn) new_ud = ref_fn(new_ud);
+
+    tts_mutex_lock(&tts->mu);
+    void           *old_ud    = tts->remote_ud;
+    RosieTtsUnrefFn old_unref = tts->remote_unref;
+    tts->remote_fn    = fn;
+    tts->remote_ud    = new_ud;
+    tts->remote_ref   = ref_fn;
+    tts->remote_unref = unref_fn;
+    tts_mutex_unlock(&tts->mu);
+
+    if (old_ud && old_unref) old_unref(old_ud);
+}
+
+void rosie_tts_set_remote_fn(RosieTts *tts, RosieTtsRemoteFn fn, void *userdata) {
+    rosie_tts_set_remote_fn_ex(tts, fn, userdata, NULL, NULL);
 }
 
 void rosie_tts_stop(RosieTts *tts) {
     if (!tts) return;
     atomic_store(&tts->stop_req, true);
-    pthread_mutex_lock(&tts->mu);
+    tts_mutex_lock(&tts->mu);
     tts->q_head = 0u;
     tts->q_count = 0u;
     tts->stream_done_cb = NULL;
     tts->stream_done_ud = NULL;
     tts->stream_done_pending = false;
     tts->stream_active = false;
-    pthread_mutex_unlock(&tts->mu);
+    tts_mutex_unlock(&tts->mu);
 }
 
 #ifndef _WIN32
@@ -1716,15 +1965,15 @@ void rosie_tts_prewarm_async(RosieTts *tts, const RosieConfig *cfg) {
     const char *eng = (cfg->tts_engine && *cfg->tts_engine) ? cfg->tts_engine : "supertonic3";
     if (rosie_str_ieq(eng, "supertonic3")) {
 #ifdef ROSIE_HAS_ONNX
-        pthread_mutex_lock(&tts->mu);
+        tts_mutex_lock(&tts->mu);
         if (!tts->loaded && !tts->load_failed && tts->worker_alive) {
             tts->prewarm_req = true;
             rosie_strlcpy(tts->prewarm_voice,
                           (cfg->tts_voice && *cfg->tts_voice) ? cfg->tts_voice : "F1",
                           sizeof(tts->prewarm_voice));
-            pthread_cond_signal(&tts->cv);
+            tts_cond_signal(&tts->cv);
         }
-        pthread_mutex_unlock(&tts->mu);
+        tts_mutex_unlock(&tts->mu);
 #endif
         return;
     }
@@ -1839,7 +2088,7 @@ bool rosie_tts_speak_async(RosieTts *tts,
 
     /* Interrupt any prior utterance cleanly so latest question/update speaks right away */
     atomic_store(&tts->stop_req, true);
-    pthread_mutex_lock(&tts->mu);
+    tts_mutex_lock(&tts->mu);
     tts->q_head              = 0u;
     tts->q_count             = 0u;
     tts->stream_done_cb      = NULL;
@@ -1848,8 +2097,8 @@ bool rosie_tts_speak_async(RosieTts *tts,
     tts->stream_active       = false;
     tts_fill_job(&tts->queue[0], cfg, text, lang, on_done, userdata);
     tts->q_count             = 1u;
-    pthread_cond_signal(&tts->cv);
-    pthread_mutex_unlock(&tts->mu);
+    tts_cond_signal(&tts->cv);
+    tts_mutex_unlock(&tts->mu);
     return true;
 }
 
@@ -1860,9 +2109,11 @@ bool rosie_tts_enqueue_async(RosieTts *tts,
     if (!tts || !text || !*text || !tts->worker_alive) return false;
     if (cfg && !cfg->tts_enabled) return false;
 
-    pthread_mutex_lock(&tts->mu);
+    tts_mutex_lock(&tts->mu);
     if (tts->q_count >= TTS_QUEUE_CAP) {
-        pthread_mutex_unlock(&tts->mu);
+        tts_mutex_unlock(&tts->mu);
+        fprintf(stderr, "rosie-tts: speech queue saturated (%u/%u) — dropping queued utterance\n",
+                (unsigned)TTS_QUEUE_CAP, (unsigned)TTS_QUEUE_CAP);
         return false;
     }
     size_t idx = (tts->q_head + tts->q_count) % TTS_QUEUE_CAP;
@@ -1870,8 +2121,8 @@ bool rosie_tts_enqueue_async(RosieTts *tts,
     tts->q_count++;
     tts->stream_active       = true;
     tts->stream_done_pending = false;
-    pthread_cond_signal(&tts->cv);
-    pthread_mutex_unlock(&tts->mu);
+    tts_cond_signal(&tts->cv);
+    tts_mutex_unlock(&tts->mu);
     return true;
 }
 
@@ -1879,14 +2130,14 @@ void rosie_tts_finish_stream(RosieTts *tts,
                              RosieTtsDoneCb on_done,
                              void *userdata) {
     if (!tts || !tts->worker_alive) return;
-    pthread_mutex_lock(&tts->mu);
+    tts_mutex_lock(&tts->mu);
     if (!tts->stream_active) {
-        pthread_mutex_unlock(&tts->mu);
+        tts_mutex_unlock(&tts->mu);
         return;
     }
     tts->stream_done_cb      = on_done;
     tts->stream_done_ud      = userdata;
     tts->stream_done_pending = true;
-    pthread_cond_signal(&tts->cv);
-    pthread_mutex_unlock(&tts->mu);
+    tts_cond_signal(&tts->cv);
+    tts_mutex_unlock(&tts->mu);
 }

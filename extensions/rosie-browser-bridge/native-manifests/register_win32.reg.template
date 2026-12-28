@@ -1,0 +1,19 @@
+Windows Registry Editor Version 5.00
+
+; Replace C:\\Program Files\\Rosie\\rosie_bridge.win32.json with your installed manifest path.
+; Register for whichever browser(s) you use (current user only — no admin privileges required).
+
+[HKEY_CURRENT_USER\Software\Google\Chrome\NativeMessagingHosts\rosie_bridge]
+@="C:\\Program Files\\Rosie\\rosie_bridge.win32.json"
+
+[HKEY_CURRENT_USER\Software\Chromium\NativeMessagingHosts\rosie_bridge]
+@="C:\\Program Files\\Rosie\\rosie_bridge.win32.json"
+
+[HKEY_CURRENT_USER\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\rosie_bridge]
+@="C:\\Program Files\\Rosie\\rosie_bridge.win32.json"
+
+[HKEY_CURRENT_USER\Software\Microsoft\Edge\NativeMessagingHosts\rosie_bridge]
+@="C:\\Program Files\\Rosie\\rosie_bridge.win32.json"
+
+[HKEY_CURRENT_USER\Software\Mozilla\NativeMessagingHosts\rosie_bridge]
+@="C:\\Program Files\\Rosie\\rosie_bridge.firefox.json"

@@ -69,7 +69,18 @@ bool rosie_tts_in_echo_guard(const RosieTts *tts, int cooldown_ms);
 typedef bool (*RosieTtsRemoteFn)(const char *text, const char *lang, const char *voice,
                                  float speed, float volume, float **pcm_out, size_t *n_out,
                                  void *userdata);
+typedef void *(*RosieTtsRefFn)(void *userdata);
+typedef void (*RosieTtsUnrefFn)(void *userdata);
+
 void rosie_tts_set_remote_fn(RosieTts *tts, RosieTtsRemoteFn fn, void *userdata);
+/* Refcount-safe variant (C-11): acquires `ref_fn(userdata)` under `tts->mu` before invoking
+ * blocking remote synthesis and releases `unref_fn(userdata)` afterward so hot-reload can never
+ * free a `RosieRemoteClient` while an RPC is in flight. */
+void rosie_tts_set_remote_fn_ex(RosieTts *tts,
+                                RosieTtsRemoteFn fn,
+                                void *userdata,
+                                RosieTtsRefFn ref_fn,
+                                RosieTtsUnrefFn unref_fn);
 
 /* Instant <20 ms barge-in stop (cancels active PipeWire playback & clears pending queue). */
 void rosie_tts_stop(RosieTts *tts);

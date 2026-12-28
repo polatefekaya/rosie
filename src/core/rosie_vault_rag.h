@@ -73,6 +73,27 @@ size_t rosie_vault_rag_format_prompt(const RosieRagHit *hits,
                                      char *out,
                                      size_t out_cap);
 
+/* ---------- 3. RSE2 Vault Envelope (HKDF-SHA256 Per-File Subkey + Mandatory AAD) ---------- */
+
+#define ROSIE_RSE2_SALT_BYTES     16u
+#define ROSIE_RSE2_HDR_BYTES      36u /* "RSE2"(4) + flags(4) + salt(16) + nonce(12) */
+#define ROSIE_RSE2_OVERHEAD_BYTES (ROSIE_RSE2_HDR_BYTES + ROSIE_GCM_TAG_BYTES) /* 52 B */
+
+/* Seal `pt` into an `RSE2` envelope using HKDF-SHA256(master_key, random 16B salt) -> per-file
+ * AES-256-GCM key, with mandatory non-empty `aad` (e.g. vault rel_path) bound to the header.
+ * Rejects NULL or 0-length `aad`. Caller frees `*out_buf` with `free()`. */
+bool rosie_vault_rag_seal_rse2(const uint8_t master_key[ROSIE_AES256_KEY_BYTES],
+                               const uint8_t *aad, size_t aad_len,
+                               const uint8_t *pt, size_t pt_len,
+                               uint8_t **out_buf, size_t *out_len);
+
+/* Open an `RSE2` envelope using HKDF-SHA256(master_key, salt) with mandatory non-empty `aad`.
+ * Rejects NULL or 0-length `aad`. Caller wipes and frees `*out_pt` with `free()`. */
+bool rosie_vault_rag_open_rse2(const uint8_t master_key[ROSIE_AES256_KEY_BYTES],
+                               const uint8_t *aad, size_t aad_len,
+                               const uint8_t *env, size_t env_len,
+                               uint8_t **out_pt, size_t *out_pt_len);
+
 #ifdef __cplusplus
 }
 #endif

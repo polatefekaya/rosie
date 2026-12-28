@@ -2,7 +2,11 @@
  *
  * Zero GLib / GTK / Wayland dependencies — compiles cleanly on Linux, Windows, and macOS.
  */
-#define _POSIX_C_SOURCE 200809L
+#ifndef _WIN32
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
 #include "core/rosie_agent.h"
 
 #include "core/rosie_base.h"
@@ -11,11 +15,84 @@
 #include "core/rosie_skills.h"
 
 #include <ctype.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Portable POSIX / Win32 thread + mutex + condvar primitives (builds cleanly on MSVC, MinGW & Linux). */
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+
+typedef CRITICAL_SECTION   AgMutex;
+typedef CONDITION_VARIABLE AgCond;
+typedef HANDLE             AgThread;
+typedef void *(*AgThreadFn)(void *);
+
+typedef struct {
+    AgThreadFn fn;
+    void      *arg;
+} AgWinThreadStart;
+
+static DWORD WINAPI ag_win_thread_trampoline(LPVOID p) {
+    AgWinThreadStart *st = (AgWinThreadStart *)p;
+    AgThreadFn fn = st->fn;
+    void *arg = st->arg;
+    free(st);
+    (void)fn(arg);
+    return 0u;
+}
+
+static inline void ag_mutex_init(AgMutex *m)            { InitializeCriticalSection(m); }
+static inline void ag_mutex_destroy(AgMutex *m)         { DeleteCriticalSection(m); }
+static inline void ag_mutex_lock(AgMutex *m)            { EnterCriticalSection(m); }
+static inline void ag_mutex_unlock(AgMutex *m)          { LeaveCriticalSection(m); }
+static inline void ag_cond_init(AgCond *c)              { InitializeConditionVariable(c); }
+static inline void ag_cond_destroy(AgCond *c)           { (void)c; }
+static inline void ag_cond_wait(AgCond *c, AgMutex *m)  { (void)SleepConditionVariableCS(c, m, INFINITE); }
+static inline void ag_cond_broadcast(AgCond *c)         { WakeAllConditionVariable(c); }
+static inline bool ag_thread_create(AgThread *t, AgThreadFn fn, void *arg) {
+    AgWinThreadStart *st = (AgWinThreadStart *)malloc(sizeof(*st));
+    if (!st) return false;
+    st->fn  = fn;
+    st->arg = arg;
+    HANDLE h = CreateThread(NULL, 0u, ag_win_thread_trampoline, st, 0u, NULL);
+    if (!h) { free(st); return false; }
+    *t = h;
+    return true;
+}
+static inline void ag_thread_join(AgThread t) {
+    if (t) {
+        (void)WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
+}
+#else
+#  include <pthread.h>
+
+typedef pthread_mutex_t AgMutex;
+typedef pthread_cond_t  AgCond;
+typedef pthread_t       AgThread;
+typedef void *(*AgThreadFn)(void *);
+
+static inline void ag_mutex_init(AgMutex *m)            { (void)pthread_mutex_init(m, NULL); }
+static inline void ag_mutex_destroy(AgMutex *m)         { (void)pthread_mutex_destroy(m); }
+static inline void ag_mutex_lock(AgMutex *m)            { (void)pthread_mutex_lock(m); }
+static inline void ag_mutex_unlock(AgMutex *m)          { (void)pthread_mutex_unlock(m); }
+static inline void ag_cond_init(AgCond *c)              { (void)pthread_cond_init(c, NULL); }
+static inline void ag_cond_destroy(AgCond *c)           { (void)pthread_cond_destroy(c); }
+static inline void ag_cond_wait(AgCond *c, AgMutex *m)  { (void)pthread_cond_wait(c, m); }
+static inline void ag_cond_broadcast(AgCond *c)         { (void)pthread_cond_broadcast(c); }
+static inline bool ag_thread_create(AgThread *t, AgThreadFn fn, void *arg) {
+    return pthread_create(t, NULL, fn, arg) == 0;
+}
+static inline void ag_thread_join(AgThread t) {
+    (void)pthread_join(t, NULL);
+}
+#endif
 
 static const char *const k_agent_plan_prompt =
     "You are Rosie's concise desktop task planner. Break the user's goal into an ordered list of 1 to 12 short, concrete atomic substeps.\n"
@@ -75,10 +152,11 @@ struct RosieAgent {
     char               last_completed_goal[512];
     char               last_completed_trail[512];
 
-    pthread_mutex_t    mu;
-    pthread_cond_t     cv;
-    pthread_t          thread;
+    AgMutex            mu;
+    AgCond             cv;
+    AgThread           thread;
     bool               thread_alive;
+    bool               starting; /* serializes start/resume/skill_job transitions (no TOCTOU double-spawn!) */
 
     atomic_bool        stop_req;
     bool               pause_req;
@@ -290,11 +368,11 @@ static bool is_meta_done_boilerplate(const char *s) {
 static void agent_emit_snapshot_locked(RosieAgent *a) {
     a->snap.updated_us = (uint64_t)rosie_time_monotonic_us();
     RosieAgentSnapshot copy = a->snap;
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     if (a->host.on_snapshot) {
         a->host.on_snapshot(a->host_ctx, &copy);
     }
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
 }
 
 static void agent_push_trail_locked(RosieAgent *a, uint32_t step, const char *channel,
@@ -377,7 +455,12 @@ static void build_step_prompt(const RosieAgent *a,
     if (a->recovery_hint[0]) {
         rosie_str_append_fmt(&s, "RECOVERY_HINT: %s\n", a->recovery_hint);
     }
-    if (a->host.user_memory && a->host.user_memory->count > 0u) {
+    if (a->host.format_user_memory) {
+        char umem[480] = "";
+        if (a->host.format_user_memory(a->host_ctx, umem, sizeof(umem)) > 0u && umem[0]) {
+            rosie_str_append(&s, umem);
+        }
+    } else if (a->host.user_memory && a->host.user_memory->count > 0u) {
         char umem[480] = "";
         if (rosie_usermem_format_prompt(a->host.user_memory, umem, sizeof(umem)) > 0u && umem[0]) {
             rosie_str_append(&s, umem);
@@ -773,12 +856,12 @@ static void *agent_skill_author_main(RosieAgent *a) {
                 snprintf(msg, sizeof(msg), "I could not find a skill matching %.80s.",
                          a->skill_req_arg[0] ? a->skill_req_arg : "that");
             }
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             a->snap.state = ROSIE_AGENT_DONE;
             a->snap.phase = ROSIE_APHASE_DONE;
             rosie_strlcpy(a->snap.status_line, msg, sizeof(a->snap.status_line));
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             if (a->host.notify_user) a->host.notify_user(a->host_ctx, "Rosie Skills", msg, false, false);
             free(store);
             return NULL;
@@ -796,7 +879,7 @@ static void *agent_skill_author_main(RosieAgent *a) {
         rosie_strlcpy(ask_q, "What should I name this skill, and what phrase should trigger it?", sizeof(ask_q));
     }
 
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     a->snap.state = ROSIE_AGENT_ASKING;
     a->snap.phase = ROSIE_APHASE_ASKING;
     rosie_strlcpy(a->snap.channel, "Skills", sizeof(a->snap.channel));
@@ -804,16 +887,16 @@ static void *agent_skill_author_main(RosieAgent *a) {
     rosie_strlcpy(a->snap.status_line, ask_q, sizeof(a->snap.status_line));
     a->reply_pending = false;
     agent_emit_snapshot_locked(a);
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
 
     if (a->host.notify_user) {
         a->host.notify_user(a->host_ctx, "Rosie Skills", ask_q, true, false);
     }
 
     char user_ans[256] = "";
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     while (!a->reply_pending && !atomic_load(&a->stop_req)) {
-        pthread_cond_wait(&a->cv, &a->mu);
+        ag_cond_wait(&a->cv, &a->mu);
     }
     bool cancelled = atomic_load(&a->stop_req);
     if (!cancelled && a->reply_pending) {
@@ -826,7 +909,7 @@ static void *agent_skill_author_main(RosieAgent *a) {
         a->snap.phase = ROSIE_APHASE_STOPPED;
         rosie_strlcpy(a->snap.status_line, "Skill cancelled", sizeof(a->snap.status_line));
         agent_emit_snapshot_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         free(store);
         return NULL;
     }
@@ -834,7 +917,7 @@ static void *agent_skill_author_main(RosieAgent *a) {
     a->snap.phase = ROSIE_APHASE_THINKING;
     rosie_strlcpy(a->snap.status_line, is_refine ? "Updating skill" : "Saving skill", sizeof(a->snap.status_line));
     agent_emit_snapshot_locked(a);
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
 
     /* Distill / refine into clean coordinate-free Markdown via resident LLM */
     char *uprompt = (char *)calloc(1u, 3600u);
@@ -890,13 +973,13 @@ static void *agent_skill_author_main(RosieAgent *a) {
         rosie_strlcpy(done_msg, "Could not save the skill right now.", sizeof(done_msg));
     }
 
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     a->snap.state = saved ? ROSIE_AGENT_DONE : ROSIE_AGENT_FAILED;
     a->snap.phase = saved ? ROSIE_APHASE_DONE : ROSIE_APHASE_FAILED;
     rosie_strlcpy(a->snap.channel, "Skills", sizeof(a->snap.channel));
     rosie_strlcpy(a->snap.status_line, done_msg, sizeof(a->snap.status_line));
     agent_emit_snapshot_locked(a);
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     if (a->host.notify_user) a->host.notify_user(a->host_ctx, "Rosie Skills", done_msg, false, false);
     return NULL;
 }
@@ -948,16 +1031,16 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
     char msg[384] = "";
     char sprompt[1400] = "";
 
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     if (!a->steer_pending) {
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         return 0;
     }
     rosie_strlcpy(msg, a->pending_steer_msg, sizeof(msg));
     a->steer_pending = false;
     a->pending_steer_msg[0] = '\0';
     (void)rosie_cu_queue_build_steer_prompt(&a->queue, msg, sprompt, sizeof(sprompt));
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
 
     char raw[384] = "";
     if (a->host.decide_next) {
@@ -967,7 +1050,7 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
     RosieSteerIntent si;
     (void)rosie_cu_queue_parse_steer_intent(raw, msg, &si);
 
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     switch (si.kind) {
         case ROSIE_STEER_ADD_PHASE: {
             a->steer_notes[0] = '\0';
@@ -987,13 +1070,13 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
                 rosie_strlcpy(a->snap.last_notice, notice, sizeof(a->snap.last_notice));
                 agent_push_trail_locked(a, cur_step, "Queue", notice, "added", true);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (a->host.notify_user) {
                     a->host.notify_user(a->host_ctx, "Rosie Queue", notice, false, false);
                 }
                 return 0;
             }
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             return 0;
         }
 
@@ -1003,14 +1086,14 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
             const char *new_dir = si.arg[0] ? si.arg : msg;
             char rprompt[1600] = "";
             (void)rosie_cu_queue_build_replan_prompt(&a->queue, new_dir, rprompt, sizeof(rprompt));
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
 
             char rraw[1536] = "";
             bool got_rp = a->host.decide_next &&
                           a->host.decide_next(a->host_ctx, rosie_cu_queue_splitter_prompt(),
                                               rprompt, rraw, sizeof(rraw));
 
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             uint32_t repl_n = got_rp ? rosie_cu_queue_replan_tail(&a->queue, rraw) : 0u;
             if (repl_n == 0u) {
                 uint32_t keep = (a->queue.active_idx < a->queue.n_tasks) ? a->queue.active_idx : a->queue.n_tasks;
@@ -1035,7 +1118,7 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
             rosie_strlcpy(a->snap.status_line, notice, sizeof(a->snap.status_line));
             agent_push_trail_locked(a, cur_step, "Queue", notice, "replan", true);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             if (a->host.notify_user) {
                 a->host.notify_user(a->host_ctx, "Rosie Plan Updated", notice, false, false);
             }
@@ -1052,7 +1135,7 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
             agent_persist_queue_locked(a);
             agent_push_trail_locked(a, cur_step, "Queue", "Skipped phase", "skipped", true);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             return 1;
         }
 
@@ -1064,14 +1147,14 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
             agent_persist_queue_locked(a);
             agent_push_trail_locked(a, cur_step, "Queue", "Retrying phase", "retry", true);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             return 1;
         }
 
         case ROSIE_STEER_PAUSE:
             a->steer_notes[0] = '\0';
             a->pause_req = true;
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             return 0;
 
         case ROSIE_STEER_RESUME:
@@ -1080,7 +1163,7 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
             a->pause_req = false;
             a->confirm_approved = true;
             a->confirm_answered = true;
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             return 0;
 
         case ROSIE_STEER_STOP:
@@ -1090,7 +1173,7 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
             rosie_strlcpy(a->snap.status_line, "Stopped by user", sizeof(a->snap.status_line));
             agent_persist_queue_locked(a);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             if (mission_finished_or_aborted) *mission_finished_or_aborted = true;
             return 2;
 
@@ -1105,7 +1188,7 @@ static int agent_process_pending_steer(RosieAgent *a, uint32_t cur_step,
             a->recovery_hint[0]    = '\0';
             agent_push_trail_locked(a, cur_step, "Steer", a->steer_notes, "adjusted", true);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             return 0;
     }
 }
@@ -1135,10 +1218,10 @@ static void *agent_worker_main(void *arg) {
                 if (rosie_skills_match_trigger(store, a->snap.goal, &sm)) {
                     const RosieSkill *sk = &store->items[sm.skill_idx];
                     rosie_skills_render_playbook(sk, &sm, a->active_skill_playbook, sizeof(a->active_skill_playbook));
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Using %.64s", sk->name);
                     agent_emit_snapshot_locked(a);
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 } else {
                     rosie_skills_format_catalog(store, skill_catalog, sizeof(skill_catalog));
                 }
@@ -1150,20 +1233,20 @@ static void *agent_worker_main(void *arg) {
     /* Milestone 19: Hierarchical Mission Splitting into Manageable Sub-Tasks (`RosieTaskQueue`)!
      * Short single-phase goals bypass the splitter at 0 ms overhead; complex/explicit goals split cleanly! */
     if (a->job_kind == 0) {
-        pthread_mutex_lock(&a->mu);
+        ag_mutex_lock(&a->mu);
         rosie_cu_queue_init(&a->queue, a->snap.goal, a->checkpoint_mode_req);
         uint32_t exp_n = rosie_cu_queue_parse_explicit(&a->queue, a->snap.goal);
         bool want_llm_split = (exp_n == 0u) && !a->active_skill_playbook[0] &&
                               (a->force_split_req ||
                                (a->host.task_auto_split && rosie_cu_queue_should_split(a->snap.goal)));
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
 
         if (want_llm_split && a->host.decide_next && !atomic_load(&a->stop_req)) {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             a->snap.phase = ROSIE_APHASE_PLANNING;
             rosie_strlcpy(a->snap.status_line, "Splitting mission into manageable phases", sizeof(a->snap.status_line));
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
 
             char split_raw[1536] = "";
             if (a->host.decide_next(a->host_ctx, rosie_cu_queue_splitter_prompt(),
@@ -1171,7 +1254,7 @@ static void *agent_worker_main(void *arg) {
                 RosieTaskQueue tmp_q;
                 rosie_cu_queue_init(&tmp_q, a->snap.goal, a->checkpoint_mode_req);
                 if (rosie_cu_queue_parse_llm_phases(&tmp_q, split_raw) > 0u) {
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     /* Preserve any tasks dynamically appended via rosie_agent_add_subtask() during splitting! */
                     for (uint32_t di = 0u; di < a->queue.n_tasks; di++) {
                         (void)rosie_cu_queue_add_task(&tmp_q, a->queue.tasks[di].title,
@@ -1180,12 +1263,12 @@ static void *agent_worker_main(void *arg) {
                                                       a->queue.tasks[di].step_budget);
                     }
                     a->queue = tmp_q;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 }
             }
         }
 
-        pthread_mutex_lock(&a->mu);
+        ag_mutex_lock(&a->mu);
         if (a->queue.n_tasks == 0u) {
             (void)rosie_cu_queue_add_task(&a->queue, NULL, a->snap.goal, NULL, a->snap.max_steps);
         } else if (a->queue.n_tasks > 1u) {
@@ -1197,10 +1280,10 @@ static void *agent_worker_main(void *arg) {
         }
         agent_sync_queue_snap_locked(a);
         agent_persist_queue_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
     } else {
         /* Resuming persisted queue: ensure max_steps accommodates remaining phase budgets */
-        pthread_mutex_lock(&a->mu);
+        ag_mutex_lock(&a->mu);
         uint32_t rem_budget = 0u;
         for (uint32_t i = a->queue.active_idx; i < a->queue.n_tasks; i++) {
             if (a->queue.tasks[i].status != ROSIE_TASK_DONE &&
@@ -1212,20 +1295,20 @@ static void *agent_worker_main(void *arg) {
             a->snap.max_steps = (rem_budget <= ROSIE_AGENT_MAX_STEPS) ? rem_budget : ROSIE_AGENT_MAX_STEPS;
         }
         agent_sync_queue_snap_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
     }
 
     char last_phase_done_msg[220] = "All phases completed.";
 
     /* Outer Hierarchical Phase Supervisor Loop (runs 1 iteration for single-phase goals, N for split missions!) */
     for (;;) {
-        pthread_mutex_lock(&a->mu);
+        ag_mutex_lock(&a->mu);
         if (atomic_load(&a->stop_req)) {
             a->snap.state = ROSIE_AGENT_STOPPED;
             rosie_strlcpy(a->snap.status_line, "Stopped by user", sizeof(a->snap.status_line));
             agent_persist_queue_locked(a);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             break;
         }
         while (a->queue.active_idx < a->queue.n_tasks &&
@@ -1243,7 +1326,7 @@ static void *agent_worker_main(void *arg) {
             rosie_strlcpy(a->snap.channel, "Done", sizeof(a->snap.channel));
             rosie_strlcpy(a->snap.status_line, last_phase_done_msg, sizeof(a->snap.status_line));
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             if (a->host.notify_user) {
                 a->host.notify_user(a->host_ctx, "Rosie Finished", last_phase_done_msg, false, false);
             }
@@ -1299,24 +1382,24 @@ static void *agent_worker_main(void *arg) {
         }
         agent_persist_queue_locked(a);
         agent_emit_snapshot_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
 
         /* Step 0 (Per-Phase): Fast 1-shot Goal-to-Checklist Decomposition (skipped on simple 1-clause goals!) */
         if (!a->active_skill_playbook[0] && goal_is_single_clause(phase_goal)) {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             rosie_strlcpy(a->plan_steps[0], phase_goal, sizeof(a->plan_steps[0]));
             a->n_plan_steps = 1u;
             a->plan_idx     = 0u;
             rosie_cu_ledger_add_milestone(&a->ledger, a->plan_steps[0]);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
         } else if (a->host.decide_next && !atomic_load(&a->stop_req)) {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             a->snap.phase = ROSIE_APHASE_PLANNING;
             if (!a->active_skill_playbook[0]) {
                 rosie_strlcpy(a->snap.status_line, "Planning steps", sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
             }
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
 
             char plan_prompt[2400];
             if (a->active_skill_playbook[0]) {
@@ -1325,9 +1408,9 @@ static void *agent_worker_main(void *arg) {
                          phase_goal, a->active_skill_playbook);
             } else if (is_multi_phase) {
                 char qh[700] = "";
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 (void)rosie_cu_queue_format_handoff(&a->queue, qh, sizeof(qh));
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 snprintf(plan_prompt, sizeof(plan_prompt),
                          "USER GOAL: %.480s\n\n%.700s", phase_goal, qh);
             } else if (skill_catalog[0]) {
@@ -1339,28 +1422,28 @@ static void *agent_worker_main(void *arg) {
             }
             char plan_raw[1536] = "";
             if (a->host.decide_next(a->host_ctx, k_agent_plan_prompt, plan_prompt, plan_raw, sizeof(plan_raw))) {
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 parse_plan_lines(a, plan_raw);
                 for (uint32_t mi = 0u; mi < a->n_plan_steps; mi++) {
                     rosie_cu_ledger_add_milestone(&a->ledger, a->plan_steps[mi]);
                 }
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
             }
         }
 
         bool mission_finished_or_aborted = false;
 
         for (;;) {
-        pthread_mutex_lock(&a->mu);
+        ag_mutex_lock(&a->mu);
         while (a->pause_req && !a->steer_pending && !atomic_load(&a->stop_req)) {
             a->snap.state = ROSIE_AGENT_PAUSED;
             rosie_strlcpy(a->snap.status_line, "Paused — say 'resume agent' or press Enter", sizeof(a->snap.status_line));
             agent_emit_snapshot_locked(a);
-            pthread_cond_wait(&a->cv, &a->mu);
+            ag_cond_wait(&a->cv, &a->mu);
         }
         if (a->steer_pending && !atomic_load(&a->stop_req)) {
             uint32_t st_step = a->snap.step;
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             int sr = agent_process_pending_steer(a, st_step, &mission_finished_or_aborted);
             if (sr == 2 || sr == 1) break;
             continue;
@@ -1370,7 +1453,7 @@ static void *agent_worker_main(void *arg) {
             rosie_strlcpy(a->snap.status_line, "Stopped by user", sizeof(a->snap.status_line));
             agent_persist_queue_locked(a);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             mission_finished_or_aborted = true;
             break;
         }
@@ -1383,7 +1466,7 @@ static void *agent_worker_main(void *arg) {
             agent_persist_queue_locked(a);
             agent_push_trail_locked(a, a->snap.step, "Queue", "Skipped phase", "skipped", true);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             break;
         }
         if (a->phase_retry_req) {
@@ -1393,7 +1476,7 @@ static void *agent_worker_main(void *arg) {
             agent_persist_queue_locked(a);
             agent_push_trail_locked(a, a->snap.step, "Queue", "Retrying phase", "retry", true);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             break;
         }
         if (phase_steps_taken >= phase_budget || a->snap.step >= ROSIE_AGENT_MAX_STEPS) {
@@ -1408,7 +1491,7 @@ static void *agent_worker_main(void *arg) {
                 agent_persist_queue_locked(a);
                 agent_push_trail_locked(a, a->snap.step, "Queue", "Auto-retrying phase", "retry", false);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 break;
             }
             rosie_cu_queue_fail_current(&a->queue, "Reached step cap", phase_steps_taken);
@@ -1417,7 +1500,7 @@ static void *agent_worker_main(void *arg) {
             snprintf(a->snap.status_line, sizeof(a->snap.status_line),
                      "Reached step cap (%u) — use 'rosie agent resume-queue' or 'retry'", a->snap.max_steps);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             if (a->host.notify_user) {
                 a->host.notify_user(a->host_ctx, "Rosie Agent Paused", a->snap.status_line, false, false);
             }
@@ -1432,7 +1515,7 @@ static void *agent_worker_main(void *arg) {
         rosie_strlcpy(a->snap.channel, "Observe", sizeof(a->snap.channel));
         snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Reading desktop & A11y tree...");
         agent_emit_snapshot_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
 
         /* 1) Observe desktop (Open Windows + A11y Tree + Tile Diff + Clipboard) */
         char win_list[768] = "";
@@ -1446,7 +1529,7 @@ static void *agent_worker_main(void *arg) {
         /* Automatic Perception Invalidation: whenever the live URL or active window changes,
          * wipe stale LOOK/READ_SCREEN text so old error pages NEVER haunt new navigations! */
         {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             bool url_changed = (a->last_obs_url[0] && scene->url[0] &&
                                 strcmp(a->last_obs_url, scene->url) != 0);
             bool win_changed = (a->last_obs_win != 0u && scene->win_id != 0u &&
@@ -1463,7 +1546,7 @@ static void *agent_worker_main(void *arg) {
                                    !rosie_cu_app_is_terminal(scene->app_id) &&
                                    (scene->page_restricted ||
                                     (scene->n_nodes == 0u && (scene->app_id[0] != '\0' || scene->url[0] != '\0'))));
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
 
             /* Universal Auto-Visual Fallback on restricted browser pages OR any 0-A11y native desktop app
              * (Blender, GIMP, games, Electron/Qt/Vulkan canvases): one crisp 1440px+OCR look so the
@@ -1474,26 +1557,26 @@ static void *agent_worker_main(void *arg) {
                     ? "Briefly state what page, error, or canvas content is shown on screen."
                     : "Briefly describe the active application window, main panels, toolbars, and visible text on screen.";
                 if (a->host.look_screen(a->host_ctx, auto_q, NULL, auto_ans, sizeof(auto_ans)) && auto_ans[0]) {
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     rosie_strlcpy(a->last_look_answer, auto_ans, sizeof(a->last_look_answer));
                     rosie_strlcpy(a->last_read_text, auto_ans, sizeof(a->last_read_text));
                     rosie_strlcpy(a->last_look_url, scene->url, sizeof(a->last_look_url));
                     a->last_look_hash = scene->structural_hash;
                     a->last_look_win  = scene->win_id;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 }
             }
         }
         if (a->host.bridges) {
             RosieBridgeEvent bev;
             if (rosie_bridges_poll_event(a->host.bridges, &bev) && bev.summary[0]) {
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 (void)rosie_cu_ledger_ingest_text(&a->ledger, bev.provider[0] ? bev.provider : "bridge", bev.summary);
                 a->snap.ledger_facts = a->ledger.n_facts;
                 rosie_strlcpy(a->snap.last_notice, bev.summary, sizeof(a->snap.last_notice));
                 agent_push_trail_locked(a, cur_step, "Event", bev.summary, "event", true);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (a->host.notify_user) {
                     a->host.notify_user(a->host_ctx, "Rosie Bridge Event", bev.summary, false, false);
                 }
@@ -1506,13 +1589,13 @@ static void *agent_worker_main(void *arg) {
         RosieAaptDecision aapt_dec = rosie_aapt_evaluate(&a->aapt, scene, NULL, now_us);
         if (aapt_dec.matched) {
             if (aapt_dec.act_kind == ROSIE_AAPT_ACT_HUD_NOTIFY) {
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 rosie_strlcpy(a->snap.last_notice, aapt_dec.message, sizeof(a->snap.last_notice));
                 rosie_strlcpy(a->snap.status_line, aapt_dec.message, sizeof(a->snap.status_line));
                 a->snap.tool_hits++;
                 agent_push_trail_locked(a, cur_step, "AAPT", aapt_dec.message, "notified", true);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (a->host.notify_user) {
                     a->host.notify_user(a->host_ctx, "Rosie Milestone", aapt_dec.message, false, false);
                 }
@@ -1520,11 +1603,11 @@ static void *agent_worker_main(void *arg) {
             }
             if (aapt_dec.act_kind == ROSIE_AAPT_ACT_KEY_COMBO && a->host.input && a->host.input->key_combo) {
                 bool kok = a->host.input->key_combo(aapt_dec.action.text);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.tool_hits++;
                 agent_push_trail_locked(a, cur_step, "AAPT", aapt_dec.action.text, kok ? "ok" : "err", kok);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
         }
@@ -1561,7 +1644,7 @@ static void *agent_worker_main(void *arg) {
         }
 
         if (!from_uijit) {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             rosie_strlcpy(a->snap.active_app, scene->app_id[0] ? scene->app_id : "desktop", sizeof(a->snap.active_app));
             char prompt_buf[6144];
             build_step_prompt(a, win_list, clip_buf, scene, prompt_buf, sizeof(prompt_buf));
@@ -1575,7 +1658,7 @@ static void *agent_worker_main(void *arg) {
             rosie_strlcpy(a->snap.status_line, should_escalate ? "Escalating stuck step" : "Thinking",
                           sizeof(a->snap.status_line));
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
 
             if (atomic_load(&a->stop_req)) continue;
 
@@ -1587,35 +1670,35 @@ static void *agent_worker_main(void *arg) {
                 got_dec = a->host.decide_escalate(a->host_ctx, k_agent_sys_prompt, prompt_buf,
                                                   raw_resp, sizeof(raw_resp));
                 if (got_dec) {
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.escalate_hits++;
                     a->escalated_last_step = true;
                     a->cycle_triggered = false;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 }
             }
             if (!got_dec) {
                 got_dec = a->host.decide_next &&
                           a->host.decide_next(a->host_ctx, k_agent_sys_prompt, prompt_buf,
                                               raw_resp, sizeof(raw_resp));
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->escalated_last_step = false;
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
             }
             if (a->host.set_llm_busy) a->host.set_llm_busy(a->host_ctx, false);
             if (!got_dec || !rosie_agent_parse_action(raw_resp, &act)) {
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 agent_push_trail_locked(a, cur_step, should_escalate ? "Escalate" : "Gemma 4",
                                         "Unparseable action reply", "retry", false);
                 a->unchanged_streak++;
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 agent_sleep(a, 150u);
                 continue;
             }
         } else {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             a->snap.jit_hits++;
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
         }
 
         if (atomic_load(&a->stop_req)) continue;
@@ -1626,7 +1709,7 @@ static void *agent_worker_main(void *arg) {
         if (act.kind != ROSIE_AG_DONE && act.kind != ROSIE_AG_ABORT && act.kind != ROSIE_AG_GUIDE &&
             act.kind != ROSIE_AG_READ_SCREEN && act.kind != ROSIE_AG_LOOK &&
             a->host.poll_user_takeover && a->host.poll_user_takeover(a->host_ctx)) {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             a->pause_req            = true;
             a->snap.yielded_to_user = true;
             a->snap.state           = ROSIE_AGENT_PAUSED;
@@ -1635,7 +1718,7 @@ static void *agent_worker_main(void *arg) {
                           sizeof(a->snap.status_line));
             agent_push_trail_locked(a, cur_step, "Yield", "User took control", "paused", true);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             if (a->host.notify_user) {
                 a->host.notify_user(a->host_ctx, "Rosie Paused", "You have the cursor — tell me whenever to continue.", false, false);
             }
@@ -1664,17 +1747,17 @@ static void *agent_worker_main(void *arg) {
         }
 
         /* Prevent nagging ASK loop right after the user ALREADY answered a question! */
-        pthread_mutex_lock(&a->mu);
+        ag_mutex_lock(&a->mu);
         bool repeat_ask_blocked = (act.kind == ROSIE_AG_ASK && a->asked_once);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         if (repeat_ask_blocked) {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             rosie_strlcpy(
                 a->recovery_hint,
                 "You ALREADY asked the user and received USER_ALREADY_ANSWERED above! Do NOT call ASK again — execute the next concrete action (WORKSPACE/FOCUS_WIN/OPEN_URL/FIND_CLICK/SHELL/DONE) immediately!",
                 sizeof(a->recovery_hint)
             );
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             continue;
         }
 
@@ -1695,7 +1778,7 @@ static void *agent_worker_main(void *arg) {
         bool force_ask_stuck = false;
         bool force_done_idempotent = false;
         bool skip_banned_retry = false;
-        pthread_mutex_lock(&a->mu);
+        ag_mutex_lock(&a->mu);
         /* Hard C17 repetition & oscillation enforcer (catches reload loops, duplicate LOOKs, and scroll ping-pong!) */
         {
             bool abort_loop = false;
@@ -1792,11 +1875,11 @@ static void *agent_worker_main(void *arg) {
                 mission_finished_or_aborted = true;
             }
             if (abort_loop) {
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 break;
             }
             if (skip_banned_retry) {
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
         }
@@ -1839,7 +1922,7 @@ static void *agent_worker_main(void *arg) {
                 }
             }
         }
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         if (skip_banned_retry) {
             continue;
         }
@@ -1861,12 +1944,12 @@ static void *agent_worker_main(void *arg) {
         char safety_reason[192] = "";
         RosieSafetyTier tier = rosie_agent_classify_safety(&a->mem, &act, scene, safety_reason, sizeof(safety_reason));
         if (tier == ROSIE_TIER_3_BLOCKED) {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             agent_push_trail_locked(a, cur_step, "Safety", safety_reason, "blocked", false);
             rosie_strlcpy(a->snap.status_line, safety_reason, sizeof(a->snap.status_line));
             a->unchanged_streak++;
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             if (a->host.notify_user) {
                 a->host.notify_user(a->host_ctx, "Rosie Safety Blocked Action", safety_reason, true, false);
             }
@@ -1874,7 +1957,7 @@ static void *agent_worker_main(void *arg) {
         }
 
         if (tier == ROSIE_TIER_2_CONFIRM) {
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             a->confirm_answered = false;
             a->confirm_approved = false;
             a->snap.state = ROSIE_AGENT_CONFIRMING;
@@ -1882,15 +1965,15 @@ static void *agent_worker_main(void *arg) {
             rosie_strlcpy(a->snap.prompt_text, safety_reason[0] ? safety_reason : act.arg1, sizeof(a->snap.prompt_text));
             snprintf(a->snap.status_line, sizeof(a->snap.status_line), "Approve? %.195s", a->snap.prompt_text);
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
 
             if (a->host.notify_user) {
                 a->host.notify_user(a->host_ctx, "Rosie Needs Approval", a->snap.prompt_text, true, true);
             }
 
-            pthread_mutex_lock(&a->mu);
+            ag_mutex_lock(&a->mu);
             while (!a->confirm_answered && !atomic_load(&a->stop_req)) {
-                pthread_cond_wait(&a->cv, &a->mu);
+                ag_cond_wait(&a->cv, &a->mu);
             }
             bool approved = a->confirm_approved && !atomic_load(&a->stop_req);
             a->snap.prompt_text[0] = '\0';
@@ -1899,12 +1982,12 @@ static void *agent_worker_main(void *arg) {
                 rosie_strlcpy(a->snap.status_line, "Action denied by user — adapting plan", sizeof(a->snap.status_line));
                 a->unchanged_streak++;
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
             a->snap.state = ROSIE_AGENT_RUNNING;
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             agent_sleep(a, 160u); /* let Wayland return focus from Rosie HUD to target window */
         }
 
@@ -1922,7 +2005,7 @@ static void *agent_worker_main(void *arg) {
                 chan = "Backstep";
                 const char *why = act.arg1[0] ? act.arg1 : (act.thought[0] ? act.thought : "Previous step missed target");
                 char inv_key[64] = "";
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 const RosieEpisodeNode *undone = rosie_cu_mem_pop_undo(&a->mem);
                 if (undone && undone->inverse_hint[0]) {
                     rosie_strlcpy(inv_key, undone->inverse_hint, sizeof(inv_key));
@@ -1949,7 +2032,7 @@ static void *agent_worker_main(void *arg) {
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (inv_key[0] && a->host.input && a->host.input->key_combo) {
                     (void)a->host.input->key_combo(inv_key);
                     agent_sleep(a, 140u);
@@ -1962,7 +2045,7 @@ static void *agent_worker_main(void *arg) {
                  * step failed / had 0 verified effect, unless forced by idempotent completion!
                  */
                 if (!force_done_idempotent) {
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     RosieContractVerdict dv = rosie_cu_contract_pre_done(
                         a->had_mutating_action, a->last_mutating_ok,
                         a->plan_idx, a->n_plan_steps, act.arg1, a->done_reject_count
@@ -1975,10 +2058,10 @@ static void *agent_worker_main(void *arg) {
                         rosie_strlcpy(a->snap.channel, "Contract", sizeof(a->snap.channel));
                         rosie_strlcpy(a->snap.status_line, "Verifying completion", sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         continue;
                     }
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 }
 
                 /* Contract 3b (Universal Read-Before-Done Invariant):
@@ -1987,7 +2070,7 @@ static void *agent_worker_main(void *arg) {
                 if (!force_done_idempotent) {
                     const char *eff_g = (a->queue.n_tasks > 1u && a->active_phase_goal[0])
                                         ? a->active_phase_goal : a->snap.goal;
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     bool missing_read = (!a->read_nudge_sent &&
                                          rosie_agent_goal_requires_reading(eff_g) &&
                                          a->last_read_text[0] == '\0' &&
@@ -2005,10 +2088,10 @@ static void *agent_worker_main(void *arg) {
                         rosie_strlcpy(a->snap.channel, "Contract", sizeof(a->snap.channel));
                         rosie_strlcpy(a->snap.status_line, "Reading results", sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         continue;
                     }
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 }
 
                 /* Spoken-Answer Discipline: NEVER speak internal chain-of-thought boilerplate!
@@ -2030,7 +2113,7 @@ static void *agent_worker_main(void *arg) {
                 }
 
                 /* Milestone 19: Absorb phase facts & advance hierarchical queue (or checkpoint pause!) */
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 (void)rosie_cu_ledger_ingest_text(&a->ledger, "phase", msg);
                 rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
                 a->snap.ledger_facts = a->queue.n_facts > a->ledger.n_facts ? a->queue.n_facts : a->ledger.n_facts;
@@ -2062,23 +2145,23 @@ static void *agent_worker_main(void *arg) {
                                  a->queue.active_idx + 1u, nxt ? nxt->title : "next");
                         rosie_strlcpy(a->snap.status_line, a->snap.prompt_text, sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
 
                         if (a->host.notify_user) {
                             a->host.notify_user(a->host_ctx, "Rosie Phase Checkpoint", a->snap.prompt_text, false, true);
                         }
 
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         for (;;) {
                             while (!a->confirm_answered && !a->phase_skip_req && !a->phase_retry_req &&
                                    !a->steer_pending && !atomic_load(&a->stop_req)) {
-                                pthread_cond_wait(&a->cv, &a->mu);
+                                ag_cond_wait(&a->cv, &a->mu);
                             }
                             if (a->steer_pending && !atomic_load(&a->stop_req)) {
-                                pthread_mutex_unlock(&a->mu);
+                                ag_mutex_unlock(&a->mu);
                                 int sr = agent_process_pending_steer(a, cur_step, &mission_finished_or_aborted);
                                 if (sr == 2 || sr == 1) goto exit_phase_inner;
-                                pthread_mutex_lock(&a->mu);
+                                ag_mutex_lock(&a->mu);
                                 if (a->confirm_answered || a->phase_skip_req || a->phase_retry_req ||
                                     atomic_load(&a->stop_req)) {
                                     break;
@@ -2094,7 +2177,7 @@ static void *agent_worker_main(void *arg) {
                             a->snap.state = ROSIE_AGENT_STOPPED;
                             rosie_strlcpy(a->snap.status_line, "Paused at checkpoint — saved for resume", sizeof(a->snap.status_line));
                             agent_emit_snapshot_locked(a);
-                            pthread_mutex_unlock(&a->mu);
+                            ag_mutex_unlock(&a->mu);
                             mission_finished_or_aborted = true;
                             goto exit_phase_inner;
                         }
@@ -2117,12 +2200,12 @@ static void *agent_worker_main(void *arg) {
                         }
                         a->snap.state = ROSIE_AGENT_RUNNING;
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         goto exit_phase_inner;
                     }
                     agent_persist_queue_locked(a);
                     agent_emit_snapshot_locked(a);
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     if (a->host.notify_user) {
                         a->host.notify_user(a->host_ctx, "Rosie Phase Complete", psum, false, false);
                     }
@@ -2137,7 +2220,7 @@ static void *agent_worker_main(void *arg) {
                 rosie_strlcpy(a->snap.channel, "Done", sizeof(a->snap.channel));
                 rosie_strlcpy(a->snap.status_line, msg, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (a->host.notify_user) {
                     a->host.notify_user(a->host_ctx, "Rosie Finished", msg, false, false);
                 }
@@ -2147,7 +2230,7 @@ static void *agent_worker_main(void *arg) {
 
             case ROSIE_AG_ABORT: {
                 const char *msg = act.arg1[0] ? act.arg1 : "Aborted.";
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 rosie_cu_queue_absorb_ledger(&a->queue, &a->ledger);
                 RosieSubTask *pt = rosie_cu_queue_current(&a->queue);
                 if (a->queue.n_tasks > 1u && pt && pt->retries < pt->max_retries) {
@@ -2157,7 +2240,7 @@ static void *agent_worker_main(void *arg) {
                     agent_persist_queue_locked(a);
                     agent_push_trail_locked(a, cur_step, "Queue", "Retrying aborted phase", "retry", false);
                     agent_emit_snapshot_locked(a);
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     goto exit_phase_inner;
                 }
                 rosie_cu_queue_fail_current(&a->queue, msg, phase_steps_taken);
@@ -2166,7 +2249,7 @@ static void *agent_worker_main(void *arg) {
                 a->snap.state = ROSIE_AGENT_FAILED;
                 rosie_strlcpy(a->snap.status_line, msg, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 free(scene);
                 return NULL;
             }
@@ -2175,7 +2258,7 @@ static void *agent_worker_main(void *arg) {
                 chan = "Notify";
                 const char *msg = act.arg1[0] ? act.arg1 : act.thought;
                 snprintf(step_desc, sizeof(step_desc), "%.110s", msg);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 char nsig[128];
                 snprintf(nsig, sizeof(nsig), "NF:%.80s", msg);
                 bool same_nf = (strcmp(nsig, a->last_act_sig) == 0);
@@ -2200,7 +2283,7 @@ static void *agent_worker_main(void *arg) {
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc, "sent", true);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (!same_nf && a->host.notify_user) {
                     a->host.notify_user(a->host_ctx, "Rosie Update", msg, false, false);
                 }
@@ -2209,7 +2292,7 @@ static void *agent_worker_main(void *arg) {
 
             case ROSIE_AG_ASK: {
                 const char *q = act.arg1[0] ? act.arg1 : "How would you like me to proceed?";
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->reply_pending = false;
                 a->reply_buf[0] = '\0';
                 a->snap.state = ROSIE_AGENT_ASKING;
@@ -2217,15 +2300,15 @@ static void *agent_worker_main(void *arg) {
                 rosie_strlcpy(a->snap.prompt_text, q, sizeof(a->snap.prompt_text));
                 rosie_strlcpy(a->snap.status_line, q, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
 
                 if (a->host.notify_user) {
                     a->host.notify_user(a->host_ctx, "Rosie Asks", q, true, false);
                 }
 
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 while (!a->reply_pending && !atomic_load(&a->stop_req)) {
-                    pthread_cond_wait(&a->cv, &a->mu);
+                    ag_cond_wait(&a->cv, &a->mu);
                 }
                 if (!atomic_load(&a->stop_req) && a->reply_buf[0]) {
                     rosie_strlcpy(a->steer_notes, a->reply_buf, sizeof(a->steer_notes));
@@ -2242,7 +2325,7 @@ static void *agent_worker_main(void *arg) {
                 a->snap.prompt_text[0] = '\0';
                 a->snap.state = ROSIE_AGENT_RUNNING;
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 agent_sleep(a, 160u); /* let Wayland return focus from Rosie HUD */
                 continue;
             }
@@ -2250,7 +2333,7 @@ static void *agent_worker_main(void *arg) {
             case ROSIE_AG_WATCH: {
                 /* Prevent infinite WATCH loops when nothing new is arriving! */
                 if (a->watch_streak >= 2u) {
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     rosie_strlcpy(
                         a->recovery_hint,
                         "You ALREADY watched twice in a row with no new reply! Do NOT call WATCH again — call LOOK to inspect the screen, BACKSTEP if a previous step failed, or DONE to tell the user.",
@@ -2259,20 +2342,20 @@ static void *agent_worker_main(void *arg) {
                     agent_push_trail_locked(a, cur_step, "Watch", "Finished waiting", "capped", true);
                     rosie_strlcpy(a->snap.status_line, "Checking screen", sizeof(a->snap.status_line));
                     agent_emit_snapshot_locked(a);
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     continue;
                 }
                 a->watch_streak++;
                 /* Drop A: Real 32-frame Cycle-Filtered Watcher + Sleep Inhibit + WeaveMem Delta! */
                 chan = "Watch";
                 uint32_t secs = act.watch_secs > 0u ? act.watch_secs : 8u;
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.state = ROSIE_AGENT_WATCHING;
                 a->snap.phase = ROSIE_APHASE_WATCHING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
                 rosie_strlcpy(a->snap.status_line, "Waiting for a reply", sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
 
                 if (a->host.inhibit_sleep) a->host.inhibit_sleep(a->host_ctx, true, "Rosie watching task");
                 char delta_txt[512] = "";
@@ -2305,7 +2388,7 @@ static void *agent_worker_main(void *arg) {
                     rosie_strlcpy(step_desc, "Still updating", sizeof(step_desc));
                 }
 
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.tool_hits++;
                 a->last_watch_roi = wres.changed_roi;
                 if (delta_txt[0]) {
@@ -2332,7 +2415,7 @@ static void *agent_worker_main(void *arg) {
                     rosie_cu_ledger_complete_active(&a->ledger, delta_txt[0] ? delta_txt : "settled", scene);
                 }
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
 
                 if (delta_txt[0] && a->host.notify_user) {
                     a->host.notify_user(a->host_ctx, "Rosie Watch Update", delta_txt, false, false);
@@ -2346,12 +2429,12 @@ static void *agent_worker_main(void *arg) {
                  */
                 chan = "Vision";
                 const char *q = act.arg1[0] ? act.arg1 : (a->snap.goal[0] ? a->snap.goal : "Describe what is currently shown on screen.");
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_LOOKING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
                 rosie_strlcpy(a->snap.status_line, "Looking at the screen", sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
 
                 char ans[512] = "";
                 bool looked = a->host.look_screen &&
@@ -2372,7 +2455,7 @@ static void *agent_worker_main(void *arg) {
                     }
                 }
                 uint64_t lts = (uint64_t)rosie_time_monotonic_us();
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 if (looked) {
                     rosie_strlcpy(a->last_look_answer, ans, sizeof(a->last_look_answer));
                     rosie_strlcpy(a->last_read_text, ans, sizeof(a->last_read_text));
@@ -2402,7 +2485,7 @@ static void *agent_worker_main(void *arg) {
                     a->unchanged_streak++;
                 }
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
 
@@ -2414,7 +2497,7 @@ static void *agent_worker_main(void *arg) {
                     char ans[512] = "";
                     if (a->host.look_screen(a->host_ctx, act.arg1, NULL, ans, sizeof(ans)) && ans[0]) {
                         uint64_t lts = (uint64_t)rosie_time_monotonic_us();
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         rosie_strlcpy(a->last_look_answer, ans, sizeof(a->last_look_answer));
                         rosie_strlcpy(a->last_read_text, ans, sizeof(a->last_read_text));
                         rosie_cu_mem_set_reg(&a->mem, "visual_answer", ans, ROSIE_REG_NEEDED_NOW,
@@ -2431,7 +2514,7 @@ static void *agent_worker_main(void *arg) {
                             sizeof(a->recovery_hint)
                         );
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         continue;
                     }
                 }
@@ -2449,9 +2532,9 @@ static void *agent_worker_main(void *arg) {
                            rbuf[0]) {
                     chan = "Bridge";
                     snprintf(step_desc, sizeof(step_desc), "Read page (%zu chars)", strlen(rbuf));
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     ok = true;
                 } else {
                     RosieSceneGraph rsc = *scene;
@@ -2462,7 +2545,7 @@ static void *agent_worker_main(void *arg) {
                     ok = (rbuf[0] != '\0');
                 }
                 uint64_t rts = (uint64_t)rosie_time_monotonic_us();
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 char rs_sig[128];
                 snprintf(rs_sig, sizeof(rs_sig), "RS:%.48s:%.48s", scene->app_id, scene->url);
                 bool same_rs = (strcmp(rs_sig, a->last_act_sig) == 0);
@@ -2501,7 +2584,7 @@ static void *agent_worker_main(void *arg) {
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? (same_rs ? "already-read" : "ok") : "empty", ok);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
 
@@ -2510,7 +2593,7 @@ static void *agent_worker_main(void *arg) {
                 const char *k = act.arg1[0] ? act.arg1 : "note";
                 const char *v = act.arg2[0] ? act.arg2 : act.thought;
                 snprintf(step_desc, sizeof(step_desc), "Remember %.32s = %.64s", k, v);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 ok = rosie_cu_mem_set_reg(&a->mem, k, v, ROSIE_REG_NEEDED_NOW, scene->win_id,
                                           (RosieCuRect){ 0, 0, 0, 0 }, (uint64_t)rosie_time_monotonic_us());
                 rosie_cu_ledger_set_fact(&a->ledger, k, v, "remember");
@@ -2522,7 +2605,7 @@ static void *agent_worker_main(void *arg) {
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "saved" : "full", ok);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
 
@@ -2534,12 +2617,12 @@ static void *agent_worker_main(void *arg) {
                 snprintf(jid, sizeof(jid), "ag-%u", cur_step);
                 snprintf(step_desc, sizeof(step_desc), "Schedule [%.24s] %.72s", when, cmd);
                 ok = a->host.schedule_task && a->host.schedule_task(a->host_ctx, jid, when, cmd);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.tool_hits++;
                 if (ok && a->plan_idx < a->n_plan_steps) a->plan_idx++;
                 agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "armed" : "err", ok);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
 
@@ -2554,13 +2637,13 @@ static void *agent_worker_main(void *arg) {
                     snprintf(step_desc, sizeof(step_desc), "ScrollUntil \"%.50s\" (%u steps)",
                              act.arg1, sres.steps_taken);
                     if (sres.found) {
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         snprintf(a->last_read_text, sizeof(a->last_read_text),
                                  "FOUND \"%s\" at (%d,%d %dx%d)", sres.matched_text,
                                  sres.target_rect.x, sres.target_rect.y,
                                  sres.target_rect.w, sres.target_rect.h);
                         a->snap.tool_hits++;
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         mutates_ui = true;
                     }
                 } else {
@@ -2585,14 +2668,14 @@ static void *agent_worker_main(void *arg) {
                     snprintf(step_desc, sizeof(step_desc), "Hover (%d,%d) -> \"%.60s\"%s",
                              hx, hy, hres.tooltip, hres.from_atlas_cache ? " [atlas]" : "");
                     if (hres.found) {
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         snprintf(a->last_read_text, sizeof(a->last_read_text),
                                  "TOOLTIP@(%d,%d): %s", hx, hy, hres.tooltip);
                         rosie_cu_mem_set_reg(&a->mem, "last_tooltip", hres.tooltip,
                                              ROSIE_REG_NEEDED_NOW, scene->win_id, hres.popup_rect,
                                              (uint64_t)rosie_time_monotonic_us());
                         a->snap.tool_hits++;
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                     }
                 } else {
                     snprintf(step_desc, sizeof(step_desc), "HoverProbe (%d,%d)", hx, hy);
@@ -2605,56 +2688,72 @@ static void *agent_worker_main(void *arg) {
                 if (rosie_str_ieq(act.arg1, "next"))      rosie_strlcpy(step_desc, "Next workspace", sizeof(step_desc));
                 else if (rosie_str_ieq(act.arg1, "prev")) rosie_strlcpy(step_desc, "Previous workspace", sizeof(step_desc));
                 else snprintf(step_desc, sizeof(step_desc), "Switching to workspace %.24s", act.arg1);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 ok = a->host.switch_workspace && a->host.switch_workspace(a->host_ctx, act.arg1);
-                if (ok) { a->snap.wm_hits++; mutates_ui = true; }
+                if (ok) {
+                    ag_mutex_lock(&a->mu);
+                    a->snap.wm_hits++;
+                    ag_mutex_unlock(&a->mu);
+                    mutates_ui = true;
+                }
                 break;
 
             case ROSIE_AG_FOCUS_WIN:
                 chan = "WM";
                 snprintf(step_desc, sizeof(step_desc), "Switching to %.64s", act.arg1);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 ok = a->host.focus_window && a->host.focus_window(a->host_ctx, act.arg1);
-                if (ok) { a->snap.wm_hits++; mutates_ui = true; }
+                if (ok) {
+                    ag_mutex_lock(&a->mu);
+                    a->snap.wm_hits++;
+                    ag_mutex_unlock(&a->mu);
+                    mutates_ui = true;
+                }
                 break;
 
             case ROSIE_AG_OPEN_APP:
                 chan = "WM";
                 snprintf(step_desc, sizeof(step_desc), "Opening %.64s", act.arg1);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 ok = a->host.open_app && a->host.open_app(a->host_ctx, act.arg1);
-                if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 500u); }
+                if (ok) {
+                    ag_mutex_lock(&a->mu);
+                    a->snap.wm_hits++;
+                    ag_mutex_unlock(&a->mu);
+                    mutates_ui = true;
+                    agent_sleep(a, 500u);
+                }
                 break;
 
             case ROSIE_AG_SWITCH_TAB: {
                 chan = "Bridge";
                 snprintf(step_desc, sizeof(step_desc), "Switching tab to %.56s", act.arg1);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (a->host.bridge_switch_tab && a->host.bridge_switch_tab(a->host_ctx, act.arg1)) {
                     ok = true;
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     mutates_ui = true;
                     agent_sleep(a, 280u);
                 }
@@ -2664,17 +2763,17 @@ static void *agent_worker_main(void *arg) {
             case ROSIE_AG_NEW_TAB: {
                 chan = "Bridge";
                 snprintf(step_desc, sizeof(step_desc), "Opening new tab %.52s", act.arg1);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (a->host.bridge_new_tab && a->host.bridge_new_tab(a->host_ctx, act.arg1)) {
                     ok = true;
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     mutates_ui = true;
                     agent_sleep(a, act.arg1[0] ? 1200u : 250u);
                 } else if (act.arg1[0] && a->host.open_url && a->host.open_url(a->host_ctx, act.arg1)) {
@@ -2698,7 +2797,7 @@ static void *agent_worker_main(void *arg) {
                 if (!close_ok) {
                     chan = "Guard";
                     snprintf(step_desc, sizeof(step_desc), "Blocked unrequested CLOSE_TAB");
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->unchanged_streak++;
                     rosie_strlcpy(
                         a->recovery_hint,
@@ -2707,22 +2806,22 @@ static void *agent_worker_main(void *arg) {
                     );
                     agent_push_trail_locked(a, cur_step, chan, step_desc, "blocked", false);
                     agent_emit_snapshot_locked(a);
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     continue;
                 }
                 chan = "Bridge";
                 snprintf(step_desc, sizeof(step_desc), "Closing tab %.56s", act.arg1);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (a->host.bridge_close_tab && a->host.bridge_close_tab(a->host_ctx, act.arg1)) {
                     ok = true;
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     mutates_ui = true;
                     agent_sleep(a, 220u);
                 } else if (a->host.input && a->host.input->key_combo && a->host.input->key_combo("Ctrl+w")) {
@@ -2756,7 +2855,7 @@ static void *agent_worker_main(void *arg) {
                 if (tx >= 0 && ty >= 0 && a->host.input && a->host.input->click) {
                     ok = a->host.input->click(tx, ty, is_right ? 3 : 1, !is_right);
                     if (ok) {
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         if (strcmp(chan, "Vision") == 0) a->snap.vision_hits++;
                         else a->snap.a11y_hits++;
                         a->snap.phase = ROSIE_APHASE_ACTING;
@@ -2766,7 +2865,7 @@ static void *agent_worker_main(void *arg) {
                         a->snap.click_seq++;
                         rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         mutates_ui = true;
                     }
                 }
@@ -2792,7 +2891,7 @@ static void *agent_worker_main(void *arg) {
                         ok = a->host.input->drag_ex(x1, y1, x2, y2, dbtn, dmod[0] ? dmod : NULL, 260u);
                     }
                     if (ok) {
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         a->snap.vision_hits++;
                         a->snap.phase = ROSIE_APHASE_ACTING;
                         a->snap.last_click_x = x2;
@@ -2801,7 +2900,7 @@ static void *agent_worker_main(void *arg) {
                         a->snap.click_seq++;
                         rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         mutates_ui = true;
                     }
                 }
@@ -2822,19 +2921,19 @@ static void *agent_worker_main(void *arg) {
                 }
                 clean_u[ul] = '\0';
                 snprintf(step_desc, sizeof(step_desc), "Opening %.56s", clean_u[0] ? clean_u : act.arg1);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (a->host.bridge_available && a->host.bridge_available(a->host_ctx) &&
                     a->host.bridge_navigate && a->host.bridge_navigate(a->host_ctx, act.arg1)) {
                     chan = "Bridge";
                     ok = true;
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     mutates_ui = true;
                     /* Wait up to 2.0s (in 250ms polls) for browser navigation URL to actually change
                      * so slow sites like Instagram/Reddit never fail post-verification & open 3 tabs! */
@@ -2855,7 +2954,13 @@ static void *agent_worker_main(void *arg) {
                     }
                 } else {
                     ok = a->host.open_url && a->host.open_url(a->host_ctx, act.arg1);
-                    if (ok) { a->snap.wm_hits++; mutates_ui = true; agent_sleep(a, 2200u); }
+                    if (ok) {
+                        ag_mutex_lock(&a->mu);
+                        a->snap.wm_hits++;
+                        ag_mutex_unlock(&a->mu);
+                        mutates_ui = true;
+                        agent_sleep(a, 2200u);
+                    }
                 }
                 break;
             }
@@ -2866,7 +2971,7 @@ static void *agent_worker_main(void *arg) {
                 char sout[960] = "";
                 int rc = -1;
                 ok = a->host.run_shell && a->host.run_shell(a->host_ctx, act.arg1, sout, sizeof(sout), &rc);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 char sh_sig[128];
                 snprintf(sh_sig, sizeof(sh_sig), "SH:%.120s", act.arg1);
                 bool same_sh = (strcmp(sh_sig, a->last_act_sig) == 0);
@@ -2889,7 +2994,7 @@ static void *agent_worker_main(void *arg) {
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "ok" : "err", ok);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
 
@@ -2918,7 +3023,7 @@ static void *agent_worker_main(void *arg) {
                         via_os_ptr = ok;
                     }
                     if (ok) {
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         if (via_bridge) a->snap.bridge_hits++;
                         else            a->snap.a11y_hits++;
                         a->snap.phase = ROSIE_APHASE_ACTING;
@@ -2928,13 +3033,13 @@ static void *agent_worker_main(void *arg) {
                         a->snap.click_seq++;
                         rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         mutates_ui = true;
                     }
                 } else if (rosie_agent_is_terminal_focus_click(scene->app_id, act.arg1)) {
                     chan = "Term";
                     rosie_strlcpy(step_desc, "Terminal already focused", sizeof(step_desc));
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.wm_hits++;
                     a->unchanged_streak = 0u;
                     if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
@@ -2945,7 +3050,7 @@ static void *agent_worker_main(void *arg) {
                     );
                     agent_push_trail_locked(a, cur_step, chan, step_desc, "focused", true);
                     agent_emit_snapshot_locked(a);
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     continue;
                 } else {
                     snprintf(step_desc, sizeof(step_desc), "Could not find element");
@@ -2956,7 +3061,7 @@ static void *agent_worker_main(void *arg) {
                 if (rosie_agent_is_terminal_focus_click(scene->app_id, act.arg1)) {
                     chan = "Term";
                     rosie_strlcpy(step_desc, "Terminal already focused", sizeof(step_desc));
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.wm_hits++;
                     a->unchanged_streak = 0u;
                     if (a->plan_idx < a->n_plan_steps) a->plan_idx++;
@@ -2967,7 +3072,7 @@ static void *agent_worker_main(void *arg) {
                     );
                     agent_push_trail_locked(a, cur_step, chan, step_desc, "focused", true);
                     agent_emit_snapshot_locked(a);
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     continue;
                 }
                 chan = "Vision";
@@ -3015,7 +3120,7 @@ static void *agent_worker_main(void *arg) {
                         via_os_ptr = ok;
                     }
                     if (ok) {
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         if (via_br) a->snap.bridge_hits++;
                         else        a->snap.a11y_hits++;
                         a->snap.phase = ROSIE_APHASE_ACTING;
@@ -3025,19 +3130,19 @@ static void *agent_worker_main(void *arg) {
                         a->snap.click_seq++;
                         rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         mutates_ui = true;
                         break;
                     }
                 }
 
                 /* Do NOT mirror literal query text on screen during capture (avoids self-OCR!). */
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_LOOKING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
                 rosie_strlcpy(a->snap.status_line, "Looking on screen", sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
 
                 int32_t vx = -1, vy = -1;
                 if (a->host.visual_ground && a->host.visual_ground(a->host_ctx, act.arg1, &vx, &vy) &&
@@ -3055,7 +3160,7 @@ static void *agent_worker_main(void *arg) {
                         }
                     }
                     if (ok) {
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         a->snap.vision_hits++;
                         a->snap.phase = ROSIE_APHASE_ACTING;
                         a->snap.last_click_x = vx;
@@ -3064,7 +3169,7 @@ static void *agent_worker_main(void *arg) {
                         a->snap.click_seq++;
                         rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         mutates_ui = true;
                     }
                 }
@@ -3088,7 +3193,7 @@ static void *agent_worker_main(void *arg) {
                     a->last_typed_win == scene->win_id &&
                     cur_step > a->last_typed_step && (cur_step - a->last_typed_step) <= 6u &&
                     type_payloads_similar(txt, a->last_typed_text))) {
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     rosie_strlcpy(
                         a->recovery_hint,
                         "That message was ALREADY typed and submitted into this window! Do NOT call TYPE again — call WATCH to wait for a reply, LOOK to read what appeared, or DONE.",
@@ -3098,14 +3203,14 @@ static void *agent_worker_main(void *arg) {
                     agent_push_trail_locked(a, cur_step, "Guard", "Already sent", "skipped", true);
                     rosie_strlcpy(a->snap.status_line, "Waiting for a reply", sizeof(a->snap.status_line));
                     agent_emit_snapshot_locked(a);
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     continue;
                 }
                 /* Contract 1 (Pre-Type Focus Guard): never blind-type into thin air! */
                 {
                     RosieContractVerdict ptv = rosie_cu_contract_pre_type(scene, act.a11y_id);
                     if (ptv.status == ROSIE_CONTRACT_REJECT) {
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         a->snap.contract_blocks++;
                         a->unchanged_streak++;
                         a->had_mutating_action = true;
@@ -3115,7 +3220,7 @@ static void *agent_worker_main(void *arg) {
                         rosie_strlcpy(a->snap.channel, "Contract", sizeof(a->snap.channel));
                         rosie_strlcpy(a->snap.status_line, "Focusing input first", sizeof(a->snap.status_line));
                         agent_emit_snapshot_locked(a);
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         continue;
                     }
                     if (ptv.status == ROSIE_CONTRACT_AUTO_FIX && act.a11y_id == 0u) {
@@ -3125,12 +3230,12 @@ static void *agent_worker_main(void *arg) {
 
                 if (strlen(txt) > 36u) rosie_strlcpy(step_desc, "Typing your message", sizeof(step_desc));
                 else                   snprintf(step_desc, sizeof(step_desc), "Typing %.36s", txt);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
 
                 bool typed_via_bridge = false;
                 if (a->host.bridge_type) {
@@ -3146,9 +3251,9 @@ static void *agent_worker_main(void *arg) {
                 if (typed_via_bridge) {
                     chan = "Bridge";
                     ok = true;
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 } else {
                     bool typed_via_a11y = false;
                     if (!act.submit && act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes &&
@@ -3197,9 +3302,9 @@ static void *agent_worker_main(void *arg) {
                 if (scene->url[0] && a->host.bridge_scroll && a->host.bridge_scroll(a->host_ctx, act.scroll_dy)) {
                     chan = "Bridge";
                     ok = true;
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 } else {
                     ok = a->host.input && a->host.input->scroll && a->host.input->scroll(640, 400, 0, act.scroll_dy);
                 }
@@ -3224,11 +3329,11 @@ static void *agent_worker_main(void *arg) {
                 if (sx >= 0 && sy >= 0 && a->host.input && a->host.input->scroll) {
                     ok = a->host.input->scroll(sx, sy, 0, dy);
                     if (ok) {
-                        pthread_mutex_lock(&a->mu);
+                        ag_mutex_lock(&a->mu);
                         if (strcmp(chan, "Vision") == 0) a->snap.vision_hits++;
                         a->snap.last_click_x = sx;
                         a->snap.last_click_y = sy;
-                        pthread_mutex_unlock(&a->mu);
+                        ag_mutex_unlock(&a->mu);
                         mutates_ui = true;
                     }
                 }
@@ -3238,19 +3343,19 @@ static void *agent_worker_main(void *arg) {
             case ROSIE_AG_GO_BACK: {
                 chan = "Nav";
                 rosie_strlcpy(step_desc, "Going back", sizeof(step_desc));
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_invalidate_page_perception_locked(a);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if ((scene->url[0] || (a->host.bridge_available && a->host.bridge_available(a->host_ctx))) &&
                     a->host.bridge_back && a->host.bridge_back(a->host_ctx)) {
                     chan = "Bridge";
                     ok = true;
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 } else if (a->host.input && a->host.input->key_combo) {
                     chan = "Key";
                     ok = a->host.input->key_combo("Alt+Left");
@@ -3262,18 +3367,18 @@ static void *agent_worker_main(void *arg) {
             case ROSIE_AG_WAIT_TEXT: {
                 chan = "Wait";
                 snprintf(step_desc, sizeof(step_desc), "Waiting for \"%.64s\"", act.arg1);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_WATCHING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 if (a->host.bridge_wait_text && a->host.bridge_wait_text(a->host_ctx, act.arg1, 4000)) {
                     chan = "Bridge";
                     ok = true;
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.bridge_hits++;
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                 } else {
                     agent_sleep(a, 450u);
                     char rbuf[512] = "";
@@ -3287,7 +3392,7 @@ static void *agent_worker_main(void *arg) {
                         ok = true;
                     }
                 }
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.tool_hits++;
                 if (ok) {
                     if (act.arg1[0]) {
@@ -3308,7 +3413,7 @@ static void *agent_worker_main(void *arg) {
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "appeared" : "timeout", ok);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
 
@@ -3317,17 +3422,17 @@ static void *agent_worker_main(void *arg) {
                 const char *tname = act.arg1[0] ? act.arg1 : "";
                 const char *targs = act.arg2[0] ? act.arg2 : "{}";
                 snprintf(step_desc, sizeof(step_desc), "Tool %.64s", tname);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->snap.phase = ROSIE_APHASE_ACTING;
                 rosie_strlcpy(a->snap.channel, chan, sizeof(a->snap.channel));
                 rosie_strlcpy(a->snap.status_line, step_desc, sizeof(a->snap.status_line));
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
 
                 char tout[960] = "";
                 ok = a->host.bridges && tname[0] &&
                      rosie_bridges_call_tool(a->host.bridges, tname, targs, tout, sizeof(tout), 6000);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 if (ok) {
                     a->snap.tool_hits++;
                     a->snap.bridge_hits++;
@@ -3349,7 +3454,7 @@ static void *agent_worker_main(void *arg) {
                 }
                 agent_push_trail_locked(a, cur_step, chan, step_desc, ok ? "ok" : "err", ok);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
 
@@ -3382,7 +3487,7 @@ static void *agent_worker_main(void *arg) {
                     if (a->host.show_guide) {
                         a->host.show_guide(a->host_ctx, grect, glabel, ROSIE_GUIDE_DEFAULT_MS);
                     }
-                    pthread_mutex_lock(&a->mu);
+                    ag_mutex_lock(&a->mu);
                     a->snap.guide_rect        = grect;
                     rosie_strlcpy(a->snap.guide_label, glabel, sizeof(a->snap.guide_label));
                     a->snap.guide_duration_ms = ROSIE_GUIDE_DEFAULT_MS;
@@ -3395,20 +3500,20 @@ static void *agent_worker_main(void *arg) {
                     agent_push_trail_locked(a, cur_step, chan, step_desc, "guided", true);
                     agent_snapshot_completed_mission_locked(a);
                     agent_emit_snapshot_locked(a);
-                    pthread_mutex_unlock(&a->mu);
+                    ag_mutex_unlock(&a->mu);
                     if (a->host.notify_user) {
                         a->host.notify_user(a->host_ctx, "Rosie Guide", step_desc, false, false);
                     }
                     free(scene);
                     return NULL;
                 }
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 a->unchanged_streak++;
                 rosie_strlcpy(a->recovery_hint, "Could not locate element to highlight — pick an exact A11Y_ELEMENTS id.",
                               sizeof(a->recovery_hint));
                 agent_push_trail_locked(a, cur_step, chan, step_desc, "not-found", false);
                 agent_emit_snapshot_locked(a);
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 continue;
             }
 
@@ -3455,7 +3560,7 @@ static void *agent_worker_main(void *arg) {
         uint64_t node_hash_after = post_sc.app_id[0] ? rosie_uijit_fingerprint_node(&post_sc) : node_hash_before;
         uint64_t post_us = (uint64_t)rosie_time_monotonic_us();
 
-        pthread_mutex_lock(&a->mu);
+        ag_mutex_lock(&a->mu);
         char sig[128];
         snprintf(sig, sizeof(sig), "%d:%u:%.48s", (int)act.kind, act.a11y_id, act.arg1);
         rosie_strlcpy(a->last_act_sig, sig, sizeof(a->last_act_sig));
@@ -3507,7 +3612,7 @@ static void *agent_worker_main(void *arg) {
                 step_ok = false;
                 outcome = "drift-recovered";
                 drift_rolled_back = true;
-                pthread_mutex_unlock(&a->mu);
+                ag_mutex_unlock(&a->mu);
                 bool went_back = false;
                 if (a->host.bridge_back) {
                     went_back = a->host.bridge_back(a->host_ctx);
@@ -3515,7 +3620,7 @@ static void *agent_worker_main(void *arg) {
                     went_back = a->host.input->key_combo("Alt+Left");
                 }
                 if (went_back) agent_sleep(a, 50u);
-                pthread_mutex_lock(&a->mu);
+                ag_mutex_lock(&a->mu);
                 if (went_back) {
                     snprintf(a->recovery_hint, sizeof(a->recovery_hint),
                              "DRIFT GUARD: %.110s — automatically navigated back! Do NOT click that link again; pick the right element on this page.",
@@ -3581,7 +3686,7 @@ static void *agent_worker_main(void *arg) {
             a->snap.state = ROSIE_AGENT_FAILED;
             a->snap.phase = ROSIE_APHASE_DONE;
             agent_emit_snapshot_locked(a);
-            pthread_mutex_unlock(&a->mu);
+            ag_mutex_unlock(&a->mu);
             break;
         }
 
@@ -3625,7 +3730,7 @@ static void *agent_worker_main(void *arg) {
         rosie_strlcpy(a->snap.status_line, act.thought[0] ? act.thought : step_desc, sizeof(a->snap.status_line));
         agent_push_trail_locked(a, cur_step, from_uijit ? "JIT" : chan, step_desc, outcome, step_ok);
         agent_emit_snapshot_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         } /* end inner phase step loop */
 
     exit_phase_inner:
@@ -3660,8 +3765,8 @@ RosieAgent *rosie_agent_new(const RosieAgentHost *host, void *host_ctx) {
     if (host->queue_path && host->queue_path[0]) {
         rosie_strlcpy(a->queue_path, host->queue_path, sizeof(a->queue_path));
     }
-    pthread_mutex_init(&a->mu, NULL);
-    pthread_cond_init(&a->cv, NULL);
+    ag_mutex_init(&a->mu);
+    ag_cond_init(&a->cv);
     a->snap.state = ROSIE_AGENT_IDLE;
     return a;
 }
@@ -3669,14 +3774,14 @@ RosieAgent *rosie_agent_new(const RosieAgentHost *host, void *host_ctx) {
 void rosie_agent_free(RosieAgent *a) {
     if (!a) return;
     rosie_agent_stop(a);
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     bool alive = a->thread_alive;
-    pthread_t th = a->thread;
+    AgThread th = a->thread;
     a->thread_alive = false;
-    pthread_mutex_unlock(&a->mu);
-    if (alive) pthread_join(th, NULL);
-    pthread_cond_destroy(&a->cv);
-    pthread_mutex_destroy(&a->mu);
+    ag_mutex_unlock(&a->mu);
+    if (alive) ag_thread_join(th);
+    ag_cond_destroy(&a->cv);
+    ag_mutex_destroy(&a->mu);
     free(a);
 }
 
@@ -3684,28 +3789,28 @@ bool rosie_agent_start_managed(RosieAgent *a, const char *goal, uint32_t max_ste
                                bool force_split, bool checkpoint_mode) {
     if (!a || !goal || !*goal) return false;
     /* Cleanly join any previously finished or abandoned (PAUSED / ASKING / CONFIRMING) mission
-     * before starting a brand-new user goal — never silently drop a new task because an old
-     * takeover-paused task is sitting idle! */
-    pthread_mutex_lock(&a->mu);
-    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING) {
-        pthread_mutex_unlock(&a->mu);
+     * before starting a brand-new user goal — serialized via `a->starting` to prevent TOCTOU double-spawn! */
+    ag_mutex_lock(&a->mu);
+    if (a->starting || a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING) {
+        ag_mutex_unlock(&a->mu);
         return false;
     }
+    a->starting = true;
     if (a->snap.state == ROSIE_AGENT_PAUSED || a->snap.state == ROSIE_AGENT_ASKING ||
         a->snap.state == ROSIE_AGENT_CONFIRMING) {
         atomic_store(&a->stop_req, true);
         a->pause_req = false;
         a->confirm_answered = true;
         a->confirm_approved = false;
-        pthread_cond_broadcast(&a->cv);
+        ag_cond_broadcast(&a->cv);
     }
     bool old_alive = a->thread_alive;
-    pthread_t old_th = a->thread;
+    AgThread old_th = a->thread;
     a->thread_alive = false;
-    pthread_mutex_unlock(&a->mu);
-    if (old_alive) pthread_join(old_th, NULL);
+    ag_mutex_unlock(&a->mu);
+    if (old_alive) ag_thread_join(old_th);
 
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     memset(&a->snap, 0, sizeof(a->snap));
     a->snap.state = ROSIE_AGENT_RUNNING;
     a->snap.max_steps = (max_steps > 0u && max_steps <= ROSIE_AGENT_MAX_STEPS) ? max_steps : 12u;
@@ -3763,14 +3868,16 @@ bool rosie_agent_start_managed(RosieAgent *a, const char *goal, uint32_t max_ste
     rosie_cu_mem_set_reg(&a->mem, "goal", goal, ROSIE_REG_NEEDED_NOW, 0u,
                          (RosieCuRect){ 0, 0, 0, 0 }, (uint64_t)rosie_time_monotonic_us());
 
-    if (pthread_create(&a->thread, NULL, agent_worker_main, a) == 0) {
+    if (ag_thread_create(&a->thread, agent_worker_main, a)) {
         a->thread_alive = true;
+        a->starting = false;
         agent_emit_snapshot_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         return true;
     }
     a->snap.state = ROSIE_AGENT_FAILED;
-    pthread_mutex_unlock(&a->mu);
+    a->starting = false;
+    ag_mutex_unlock(&a->mu);
     return false;
 }
 
@@ -3781,25 +3888,29 @@ bool rosie_agent_start(RosieAgent *a, const char *goal, uint32_t max_steps) {
 
 bool rosie_agent_resume_queue(RosieAgent *a) {
     if (!a || !a->queue_path[0]) return false;
-    pthread_mutex_lock(&a->mu);
-    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
+    ag_mutex_lock(&a->mu);
+    if (a->starting || a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
         a->snap.state == ROSIE_AGENT_CONFIRMING || a->snap.state == ROSIE_AGENT_ASKING ||
         a->snap.state == ROSIE_AGENT_PAUSED) {
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         return false;
     }
+    a->starting = true;
     bool old_alive = a->thread_alive;
-    pthread_t old_th = a->thread;
+    AgThread old_th = a->thread;
     a->thread_alive = false;
-    pthread_mutex_unlock(&a->mu);
-    if (old_alive) pthread_join(old_th, NULL);
+    ag_mutex_unlock(&a->mu);
+    if (old_alive) ag_thread_join(old_th);
 
     RosieTaskQueue loaded;
     if (!rosie_cu_queue_load(&loaded, a->queue_path) || !rosie_cu_queue_has_remaining(&loaded)) {
+        ag_mutex_lock(&a->mu);
+        a->starting = false;
+        ag_mutex_unlock(&a->mu);
         return false;
     }
 
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     a->queue = loaded;
     memset(&a->snap, 0, sizeof(a->snap));
     a->snap.state = ROSIE_AGENT_RUNNING;
@@ -3829,50 +3940,52 @@ bool rosie_agent_resume_queue(RosieAgent *a) {
     rosie_cu_queue_seed_ledger(&a->queue, &a->ledger);
     agent_sync_queue_snap_locked(a);
 
-    if (pthread_create(&a->thread, NULL, agent_worker_main, a) == 0) {
+    if (ag_thread_create(&a->thread, agent_worker_main, a)) {
         a->thread_alive = true;
+        a->starting = false;
         agent_emit_snapshot_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         return true;
     }
     a->snap.state = ROSIE_AGENT_FAILED;
-    pthread_mutex_unlock(&a->mu);
+    a->starting = false;
+    ag_mutex_unlock(&a->mu);
     return false;
 }
 
 bool rosie_agent_skip_phase(RosieAgent *a) {
     if (!a) return false;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
         a->snap.state == ROSIE_AGENT_CONFIRMING || a->snap.state == ROSIE_AGENT_PAUSED) {
         a->phase_skip_req = true;
         a->pause_req      = false;
-        pthread_cond_broadcast(&a->cv);
-        pthread_mutex_unlock(&a->mu);
+        ag_cond_broadcast(&a->cv);
+        ag_mutex_unlock(&a->mu);
         return true;
     }
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     return false;
 }
 
 bool rosie_agent_retry_phase(RosieAgent *a) {
     if (!a) return false;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
         a->snap.state == ROSIE_AGENT_CONFIRMING || a->snap.state == ROSIE_AGENT_PAUSED) {
         a->phase_retry_req = true;
         a->pause_req       = false;
-        pthread_cond_broadcast(&a->cv);
-        pthread_mutex_unlock(&a->mu);
+        ag_cond_broadcast(&a->cv);
+        ag_mutex_unlock(&a->mu);
         return true;
     }
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     return false;
 }
 
 bool rosie_agent_add_subtask(RosieAgent *a, const char *title, const char *goal) {
     if (!a || !goal || !*goal) return false;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     bool ok = rosie_cu_queue_add_task(&a->queue, title, goal, NULL, ROSIE_QUEUE_DEFAULT_BUDGET);
     if (ok) {
         a->snap.phase_total = a->queue.n_tasks;
@@ -3882,26 +3995,27 @@ bool rosie_agent_add_subtask(RosieAgent *a, const char *title, const char *goal)
         agent_persist_queue_locked(a);
         agent_emit_snapshot_locked(a);
     }
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     return ok;
 }
 
 static bool agent_start_skill_job(RosieAgent *a, int kind, const char *arg) {
     if (!a) return false;
-    pthread_mutex_lock(&a->mu);
-    if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
+    ag_mutex_lock(&a->mu);
+    if (a->starting || a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
         a->snap.state == ROSIE_AGENT_CONFIRMING || a->snap.state == ROSIE_AGENT_ASKING ||
         a->snap.state == ROSIE_AGENT_PAUSED) {
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         return false;
     }
+    a->starting = true;
     bool old_alive = a->thread_alive;
-    pthread_t old_th = a->thread;
+    AgThread old_th = a->thread;
     a->thread_alive = false;
-    pthread_mutex_unlock(&a->mu);
-    if (old_alive) pthread_join(old_th, NULL);
+    ag_mutex_unlock(&a->mu);
+    if (old_alive) ag_thread_join(old_th);
 
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     memset(&a->snap, 0, sizeof(a->snap));
     a->job_kind = kind;
     rosie_strlcpy(a->skill_req_arg, arg ? arg : "", sizeof(a->skill_req_arg));
@@ -3914,14 +4028,16 @@ static bool agent_start_skill_job(RosieAgent *a, int kind, const char *arg) {
     a->reply_buf[0] = '\0';
     atomic_store(&a->stop_req, false);
 
-    if (pthread_create(&a->thread, NULL, agent_worker_main, a) == 0) {
+    if (ag_thread_create(&a->thread, agent_worker_main, a)) {
         a->thread_alive = true;
+        a->starting = false;
         agent_emit_snapshot_locked(a);
-        pthread_mutex_unlock(&a->mu);
+        ag_mutex_unlock(&a->mu);
         return true;
     }
     a->snap.state = ROSIE_AGENT_FAILED;
-    pthread_mutex_unlock(&a->mu);
+    a->starting = false;
+    ag_mutex_unlock(&a->mu);
     return false;
 }
 
@@ -3940,61 +4056,61 @@ void rosie_agent_stop(RosieAgent *a) {
     if (a->host.input && a->host.input->release_all) {
         a->host.input->release_all();
     }
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     a->pause_req = false;
     a->confirm_answered = true;
     a->confirm_approved = false;
     a->reply_pending = true;
-    pthread_cond_broadcast(&a->cv);
-    pthread_mutex_unlock(&a->mu);
+    ag_cond_broadcast(&a->cv);
+    ag_mutex_unlock(&a->mu);
 }
 
 void rosie_agent_pause(RosieAgent *a) {
     if (!a) return;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     a->pause_req = true;
-    pthread_cond_broadcast(&a->cv);
-    pthread_mutex_unlock(&a->mu);
+    ag_cond_broadcast(&a->cv);
+    ag_mutex_unlock(&a->mu);
 }
 
 void rosie_agent_resume(RosieAgent *a) {
     if (!a) return;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     a->pause_req = false;
     a->snap.yielded_to_user = false;
-    pthread_cond_broadcast(&a->cv);
-    pthread_mutex_unlock(&a->mu);
+    ag_cond_broadcast(&a->cv);
+    ag_mutex_unlock(&a->mu);
 }
 
 bool rosie_agent_approve(RosieAgent *a) {
     if (!a) return false;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     bool waiting = (a->snap.state == ROSIE_AGENT_CONFIRMING);
     if (waiting) {
         a->confirm_approved = true;
         a->confirm_answered = true;
-        pthread_cond_broadcast(&a->cv);
+        ag_cond_broadcast(&a->cv);
     }
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     return waiting;
 }
 
 bool rosie_agent_deny(RosieAgent *a) {
     if (!a) return false;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     bool waiting = (a->snap.state == ROSIE_AGENT_CONFIRMING);
     if (waiting) {
         a->confirm_approved = false;
         a->confirm_answered = true;
-        pthread_cond_broadcast(&a->cv);
+        ag_cond_broadcast(&a->cv);
     }
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     return waiting;
 }
 
 bool rosie_agent_steer(RosieAgent *a, const char *note) {
     if (!a || !note || !*note) return false;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     if (a->snap.state == ROSIE_AGENT_RUNNING || a->snap.state == ROSIE_AGENT_WATCHING ||
         a->snap.state == ROSIE_AGENT_PAUSED  || a->snap.state == ROSIE_AGENT_CONFIRMING) {
         rosie_strlcpy(a->steer_notes, note, sizeof(a->steer_notes));
@@ -4006,25 +4122,25 @@ bool rosie_agent_steer(RosieAgent *a, const char *note) {
         a->recovery_hint[0]    = '\0';
         snprintf(a->snap.last_notice, sizeof(a->snap.last_notice), "Steering: %.160s", note);
         agent_emit_snapshot_locked(a);
-        pthread_cond_broadcast(&a->cv);
-        pthread_mutex_unlock(&a->mu);
+        ag_cond_broadcast(&a->cv);
+        ag_mutex_unlock(&a->mu);
         return true;
     }
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     return false;
 }
 
 bool rosie_agent_reply(RosieAgent *a, const char *text) {
     if (!a || !text || !*text) return false;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     if (a->snap.state == ROSIE_AGENT_ASKING) {
         rosie_strlcpy(a->reply_buf, text, sizeof(a->reply_buf));
         a->reply_pending = true;
-        pthread_cond_broadcast(&a->cv);
-        pthread_mutex_unlock(&a->mu);
+        ag_cond_broadcast(&a->cv);
+        ag_mutex_unlock(&a->mu);
         return true;
     }
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     /* Mid-flight live steering while RUNNING / WATCHING / PAUSED! */
     return rosie_agent_steer(a, text);
 }
@@ -4075,16 +4191,16 @@ void rosie_agent_get_snapshot(RosieAgent *a, RosieAgentSnapshot *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!a) return;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     *out = a->snap;
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
 }
 
 bool rosie_agent_get_last_perception(RosieAgent *a, char *out, size_t cap) {
     if (!out || cap == 0u) return false;
     out[0] = '\0';
     if (!a) return false;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     RosieStr s;
     rosie_str_init(&s, 256u);
     if (a->last_look_answer[0]) {
@@ -4098,7 +4214,7 @@ bool rosie_agent_get_last_perception(RosieAgent *a, char *out, size_t cap) {
                              s.len > 0u ? " | " : "",
                              last->step_num, last->channel, last->summary, last->outcome);
     }
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     if (s.len == 0u) {
         rosie_str_clear(&s);
         return false;
@@ -4110,9 +4226,9 @@ bool rosie_agent_get_last_perception(RosieAgent *a, char *out, size_t cap) {
 
 RosieAgentState rosie_agent_get_state(RosieAgent *a) {
     if (!a) return ROSIE_AGENT_IDLE;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     RosieAgentState st = a->snap.state;
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     return st;
 }
 
@@ -4132,16 +4248,16 @@ void rosie_agent_copy_queue(RosieAgent *a, RosieTaskQueue *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!a) return;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     *out = a->queue;
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
 }
 
 bool rosie_agent_add_aapt_rules(RosieAgent *a, const char *spec_text) {
     if (!a || !spec_text || !*spec_text) return false;
-    pthread_mutex_lock(&a->mu);
+    ag_mutex_lock(&a->mu);
     uint32_t added = rosie_aapt_compile_text(&a->aapt, spec_text,
                                              (uint64_t)rosie_time_monotonic_us(), 300000u);
-    pthread_mutex_unlock(&a->mu);
+    ag_mutex_unlock(&a->mu);
     return added > 0u;
 }

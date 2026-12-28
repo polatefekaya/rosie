@@ -382,7 +382,217 @@ static void chunk_document(const char *rel_path,
     free(words);
 }
 
-/* ---------- 4. Authorized File Reading (Plain + AES-256-GCM `.enc` Envelopes) ---------- */
+/* ---------- 4. RSE2 Per-File HKDF-SHA256 Envelope & Authorized TOCTOU-Safe File Reading ---------- */
+
+static bool rse2_build_bound_aad(const uint8_t hdr[ROSIE_RSE2_HDR_BYTES],
+                                 const uint8_t *aad, size_t aad_len,
+                                 uint8_t **buf_out, size_t *len_out) {
+    if (!hdr || !aad || aad_len == 0u || !buf_out || !len_out) return false;
+    if (aad_len > 65536u) return false;
+    size_t total = ROSIE_RSE2_HDR_BYTES + aad_len;
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) return false;
+    memcpy(buf, hdr, ROSIE_RSE2_HDR_BYTES);
+    memcpy(buf + ROSIE_RSE2_HDR_BYTES, aad, aad_len);
+    *buf_out = buf;
+    *len_out = total;
+    return true;
+}
+
+bool rosie_vault_rag_seal_rse2(const uint8_t master_key[ROSIE_AES256_KEY_BYTES],
+                               const uint8_t *aad, size_t aad_len,
+                               const uint8_t *pt, size_t pt_len,
+                               uint8_t **out_buf, size_t *out_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0u;
+    /* Mandatory non-empty AAD bound to header + relpath! */
+    if (!master_key || !aad || aad_len == 0u || (!pt && pt_len > 0u) || !out_buf || !out_len) {
+        return false;
+    }
+    if (pt_len > SIZE_MAX - ROSIE_RSE2_OVERHEAD_BYTES) return false;
+
+    uint8_t hdr[ROSIE_RSE2_HDR_BYTES];
+    hdr[0] = 'R'; hdr[1] = 'S'; hdr[2] = 'E'; hdr[3] = '2';
+    hdr[4] = 0u;  hdr[5] = 0u;  hdr[6] = 0u;  hdr[7] = 0u; /* reserved flags */
+    uint8_t *salt  = hdr + 8u;
+    uint8_t *nonce = hdr + 24u;
+    if (!rosie_csprng(salt, ROSIE_RSE2_SALT_BYTES) ||
+        !rosie_csprng(nonce, ROSIE_GCM_NONCE_BYTES)) {
+        return false;
+    }
+
+    static const uint8_t k_info[] = "rosie-rse2-vault";
+    uint8_t file_key[ROSIE_AES256_KEY_BYTES];
+    if (!rosie_hkdf_sha256(salt, ROSIE_RSE2_SALT_BYTES,
+                           master_key, ROSIE_AES256_KEY_BYTES,
+                           k_info, sizeof(k_info) - 1u,
+                           file_key, sizeof(file_key))) {
+        rosie_secure_zero(file_key, sizeof(file_key));
+        return false;
+    }
+
+    uint8_t *bound_aad = NULL;
+    size_t bound_aad_len = 0u;
+    if (!rse2_build_bound_aad(hdr, aad, aad_len, &bound_aad, &bound_aad_len)) {
+        rosie_secure_zero(file_key, sizeof(file_key));
+        return false;
+    }
+
+    size_t env_len = ROSIE_RSE2_OVERHEAD_BYTES + pt_len;
+    uint8_t *env = (uint8_t *)malloc(env_len);
+    if (!env) {
+        free(bound_aad);
+        rosie_secure_zero(file_key, sizeof(file_key));
+        return false;
+    }
+    memcpy(env, hdr, ROSIE_RSE2_HDR_BYTES);
+    uint8_t *ct  = env + ROSIE_RSE2_HDR_BYTES;
+    uint8_t *tag = ct + pt_len;
+    bool ok = rosie_aes256_gcm_encrypt(file_key, nonce,
+                                       bound_aad, bound_aad_len,
+                                       pt, pt_len, ct, tag);
+    rosie_secure_zero(file_key, sizeof(file_key));
+    free(bound_aad);
+    if (!ok) {
+        rosie_secure_zero(env, env_len);
+        free(env);
+        return false;
+    }
+    *out_buf = env;
+    *out_len = env_len;
+    return true;
+}
+
+bool rosie_vault_rag_open_rse2(const uint8_t master_key[ROSIE_AES256_KEY_BYTES],
+                               const uint8_t *aad, size_t aad_len,
+                               const uint8_t *env, size_t env_len,
+                               uint8_t **out_pt, size_t *out_pt_len) {
+    if (out_pt)     *out_pt     = NULL;
+    if (out_pt_len) *out_pt_len = 0u;
+    /* Reject empty AAD on RSE2 strictly! */
+    if (!master_key || !aad || aad_len == 0u || !env || env_len < ROSIE_RSE2_OVERHEAD_BYTES ||
+        !out_pt || !out_pt_len) {
+        return false;
+    }
+    if (memcmp(env, "RSE2", 4) != 0) return false;
+    if (env[4] != 0u || env[5] != 0u || env[6] != 0u || env[7] != 0u) return false;
+
+    const uint8_t *salt  = env + 8u;
+    const uint8_t *nonce = env + 24u;
+    size_t ct_len        = env_len - ROSIE_RSE2_OVERHEAD_BYTES;
+    const uint8_t *ct    = env + ROSIE_RSE2_HDR_BYTES;
+    const uint8_t *tag   = ct + ct_len;
+
+    static const uint8_t k_info[] = "rosie-rse2-vault";
+    uint8_t file_key[ROSIE_AES256_KEY_BYTES];
+    if (!rosie_hkdf_sha256(salt, ROSIE_RSE2_SALT_BYTES,
+                           master_key, ROSIE_AES256_KEY_BYTES,
+                           k_info, sizeof(k_info) - 1u,
+                           file_key, sizeof(file_key))) {
+        rosie_secure_zero(file_key, sizeof(file_key));
+        return false;
+    }
+
+    uint8_t *bound_aad = NULL;
+    size_t bound_aad_len = 0u;
+    if (!rse2_build_bound_aad(env, aad, aad_len, &bound_aad, &bound_aad_len)) {
+        rosie_secure_zero(file_key, sizeof(file_key));
+        return false;
+    }
+
+    uint8_t *pt = (uint8_t *)malloc(ct_len + 1u);
+    if (!pt) {
+        free(bound_aad);
+        rosie_secure_zero(file_key, sizeof(file_key));
+        return false;
+    }
+    bool ok = rosie_aes256_gcm_decrypt(file_key, nonce,
+                                       bound_aad, bound_aad_len,
+                                       ct, ct_len, tag, pt);
+    rosie_secure_zero(file_key, sizeof(file_key));
+    free(bound_aad);
+    if (!ok) {
+        rosie_secure_zero(pt, ct_len + 1u);
+        free(pt);
+        return false;
+    }
+    pt[ct_len] = 0u;
+    *out_pt     = pt;
+    *out_pt_len = ct_len;
+    return true;
+}
+
+#ifndef _WIN32
+/* TOCTOU-safe component-by-component O_NOFOLLOW openat walk from `/` so symlink swaps
+ * between rosie_authz_check_path() and open() can never escape the vault jail. */
+static int rag_open_nofollow_walk(const char *canon_path) {
+    if (!canon_path || canon_path[0] != '/') return -1;
+    int dir_flags = O_RDONLY | O_DIRECTORY;
+#  ifdef O_CLOEXEC
+    dir_flags |= O_CLOEXEC;
+#  endif
+#  ifdef O_NOFOLLOW
+    dir_flags |= O_NOFOLLOW;
+#  endif
+    int dirfd = -1;
+    do {
+        dirfd = open("/", dir_flags);
+    } while (dirfd < 0 && errno == EINTR);
+    if (dirfd < 0) return -1;
+
+    const char *p = canon_path + 1;
+    while (*p == '/') p++;
+    if (!*p) { close(dirfd); return -1; }
+
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        if (slash) {
+            const char *rest = slash;
+            while (*rest == '/') rest++;
+            if (*rest == '\0') slash = NULL;
+        }
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        while (clen > 0u && p[clen - 1u] == '/') clen--;
+        if (clen == 0u || clen >= 256u ||
+            (clen == 1u && p[0] == '.') ||
+            (clen == 2u && p[0] == '.' && p[1] == '.')) {
+            close(dirfd);
+            return -1;
+        }
+        char comp[256];
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+
+        if (slash) {
+            int next_fd = -1;
+            do {
+                next_fd = openat(dirfd, comp, dir_flags);
+            } while (next_fd < 0 && errno == EINTR);
+            close(dirfd);
+            if (next_fd < 0) return -1;
+            dirfd = next_fd;
+            p = slash + 1;
+            while (*p == '/') p++;
+        } else {
+            int lflags = O_RDONLY | O_NONBLOCK;
+#  ifdef O_NOFOLLOW
+            lflags |= O_NOFOLLOW;
+#  endif
+#  ifdef O_CLOEXEC
+            lflags |= O_CLOEXEC;
+#  endif
+            int fd = -1;
+            do {
+                fd = openat(dirfd, comp, lflags);
+            } while (fd < 0 && errno == EINTR);
+            close(dirfd);
+            return fd;
+        }
+    }
+    close(dirfd);
+    return -1;
+}
+#endif
 
 static bool bytes_look_like_text(const uint8_t *buf, size_t len) {
     if (!buf) return false;
@@ -415,30 +625,49 @@ static char *read_authorized_file_text(const RosieAuthzCtx *authz,
     size_t raw_len = 0u;
     char *raw = NULL;
 #ifdef _WIN32
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExA(canon, GetFileExInfoStandard, &fad)) return NULL;
-    if ((fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) != 0u) {
+    wchar_t wpath[MAX_PATH * 2];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, canon, -1, wpath, (int)ROSIE_ARRAY_LEN(wpath));
+    if (wn <= 0 || wn > (int)ROSIE_ARRAY_LEN(wpath)) return NULL;
+    /* Open with FILE_FLAG_OPEN_REPARSE_POINT and reject reparse points (symlink TOCTOU guard). */
+    HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (!GetFileInformationByHandle(h, &fi) ||
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        CloseHandle(h);
         return NULL;
     }
-    uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
-    if (fsz == 0u || fsz > ROSIE_RAG_MAX_FILE_BYTES) return NULL;
-    raw = rosie_fs_read_file(canon, &raw_len);
-    if (!raw) return NULL;
+    uint64_t fsz = ((uint64_t)fi.nFileSizeHigh << 32) | (uint64_t)fi.nFileSizeLow;
+    if (fsz == 0u || fsz > ROSIE_RAG_MAX_FILE_BYTES) {
+        CloseHandle(h);
+        return NULL;
+    }
+    size_t cap = (size_t)fsz;
+    raw = (char *)malloc(cap + 1u);
+    if (!raw) {
+        CloseHandle(h);
+        return NULL;
+    }
+    while (raw_len < cap) {
+        DWORD nr = 0u;
+        if (!ReadFile(h, raw + raw_len, (DWORD)(cap - raw_len), &nr, NULL)) {
+            free(raw);
+            CloseHandle(h);
+            return NULL;
+        }
+        if (nr == 0u) break;
+        raw_len += (size_t)nr;
+    }
+    CloseHandle(h);
     if (raw_len == 0u || raw_len > ROSIE_RAG_MAX_FILE_BYTES) {
         free(raw);
         return NULL;
     }
+    raw[raw_len] = '\0';
 #else
-    /* Open non-blocking + CLOEXEC then fstat() to require S_ISREG and size <= cap
-     * (prevents FIFO open-hang and oversized OOM reads). */
-    int oflags = O_RDONLY | O_NONBLOCK;
-#  ifdef O_CLOEXEC
-    oflags |= O_CLOEXEC;
-#  endif
-    int fd = -1;
-    do {
-        fd = open(canon, oflags);
-    } while (fd < 0 && errno == EINTR);
+    /* TOCTOU-safe openat + O_NOFOLLOW walk + fstat() requiring S_ISREG and size <= cap. */
+    int fd = rag_open_nofollow_walk(canon);
     if (fd < 0) return NULL;
 #  ifndef O_CLOEXEC
     {
@@ -480,22 +709,35 @@ static char *read_authorized_file_text(const RosieAuthzCtx *authz,
     if (is_enc) {
         uint8_t *pt = NULL;
         size_t pt_len = 0u;
-        /* Prefer path-bound AAD first (rel_path / basename), with legacy empty-AAD fallback
-         * for envelopes sealed without explicit AAD (e.g. m65 vault .enc test contract). */
         bool opened = false;
-        if (rel_path && *rel_path) {
-            opened = rosie_pqc_open_envelope(enc_key_opt,
-                                             (const uint8_t *)rel_path, strlen(rel_path),
-                                             (const uint8_t *)raw, raw_len, &pt, &pt_len);
-        }
-        if (!opened && base && *base) {
-            opened = rosie_pqc_open_envelope(enc_key_opt,
-                                             (const uint8_t *)base, strlen(base),
-                                             (const uint8_t *)raw, raw_len, &pt, &pt_len);
-        }
-        if (!opened) {
-            opened = rosie_pqc_open_envelope(enc_key_opt, NULL, 0u,
-                                             (const uint8_t *)raw, raw_len, &pt, &pt_len);
+        if (raw_len >= 4u && memcmp(raw, "RSE2", 4) == 0) {
+            /* RSE2: per-file HKDF-SHA256 subkey + MANDATORY non-empty AAD (NEVER empty-AAD fallback!). */
+            if (rel_path && *rel_path) {
+                opened = rosie_vault_rag_open_rse2(enc_key_opt,
+                                                   (const uint8_t *)rel_path, strlen(rel_path),
+                                                   (const uint8_t *)raw, raw_len, &pt, &pt_len);
+            }
+            if (!opened && base && *base) {
+                opened = rosie_vault_rag_open_rse2(enc_key_opt,
+                                                   (const uint8_t *)base, strlen(base),
+                                                   (const uint8_t *)raw, raw_len, &pt, &pt_len);
+            }
+        } else if (raw_len >= 4u && memcmp(raw, "RSE1", 4) == 0) {
+            /* Legacy RSE1 read-compat: prefer path-bound AAD first, then legacy empty-AAD fallback. */
+            if (rel_path && *rel_path) {
+                opened = rosie_pqc_open_envelope(enc_key_opt,
+                                                 (const uint8_t *)rel_path, strlen(rel_path),
+                                                 (const uint8_t *)raw, raw_len, &pt, &pt_len);
+            }
+            if (!opened && base && *base) {
+                opened = rosie_pqc_open_envelope(enc_key_opt,
+                                                 (const uint8_t *)base, strlen(base),
+                                                 (const uint8_t *)raw, raw_len, &pt, &pt_len);
+            }
+            if (!opened) {
+                opened = rosie_pqc_open_envelope(enc_key_opt, NULL, 0u,
+                                                 (const uint8_t *)raw, raw_len, &pt, &pt_len);
+            }
         }
         free(raw);
         if (!opened || !pt || pt_len == 0u || pt_len > ROSIE_RAG_MAX_FILE_BYTES ||

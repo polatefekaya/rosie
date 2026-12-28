@@ -15,7 +15,9 @@
 #include <glib.h>
 #include <json-glib/json-glib.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,7 +71,9 @@ struct RosieVisionSpecialist {
 
     pid_t           pid;
     FILE           *to_child;
-    FILE           *from_child;
+    int             from_fd;
+    char            rx_buf[16384];
+    size_t          rx_len;
     pthread_mutex_t mu;
 };
 
@@ -341,6 +345,84 @@ static void vspec_cleanup_ipc_files_locked(const RosieVisionSpecialist *vs) {
     }
 }
 
+/* Bounded, EINTR-safe line reader over `vs->from_fd` using `poll()` with wall-clock deadline.
+ * Never blocks forever on a wedged child process and avoids FILE* buffering vs poll() hazards. */
+static bool vspec_read_line_timeout(RosieVisionSpecialist *vs,
+                                    char *out_buf, size_t out_cap,
+                                    int timeout_ms) {
+    if (!vs || !out_buf || out_cap == 0u || vs->from_fd < 0) return false;
+    out_buf[0] = '\0';
+    int64_t deadline = rosie_time_monotonic_us() +
+                       (int64_t)(timeout_ms > 0 ? timeout_ms : 60000) * 1000LL;
+
+    for (;;) {
+        char *nl = (char *)memchr(vs->rx_buf, '\n', vs->rx_len);
+        if (nl) {
+            size_t llen = (size_t)(nl - vs->rx_buf);
+            size_t cp = (llen < out_cap - 1u) ? llen : (out_cap - 1u);
+            memcpy(out_buf, vs->rx_buf, cp);
+            out_buf[cp] = '\0';
+            size_t rem = vs->rx_len - (llen + 1u);
+            if (rem > 0u) memmove(vs->rx_buf, nl + 1, rem);
+            vs->rx_len = rem;
+            return true;
+        }
+        int64_t now = rosie_time_monotonic_us();
+        if (now >= deadline) return false;
+        int rem_ms = (int)((deadline - now + 999LL) / 1000LL);
+        if (rem_ms > 500) rem_ms = 500;
+
+        struct pollfd pfd;
+        pfd.fd = vs->from_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, rem_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) continue;
+        if (pfd.revents & (POLLIN | POLLHUP)) {
+            if (vs->rx_len + 1u >= sizeof(vs->rx_buf)) {
+                /* Overlong line without newline -> copy what we have and fail cleanly */
+                vs->rx_len = 0u;
+                return false;
+            }
+            ssize_t nr = read(vs->from_fd, vs->rx_buf + vs->rx_len,
+                              sizeof(vs->rx_buf) - 1u - vs->rx_len);
+            if (nr < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (nr == 0) {
+                if (vs->rx_len > 0u) {
+                    size_t cp = (vs->rx_len < out_cap - 1u) ? vs->rx_len : (out_cap - 1u);
+                    memcpy(out_buf, vs->rx_buf, cp);
+                    out_buf[cp] = '\0';
+                    vs->rx_len = 0u;
+                    return true;
+                }
+                return false;
+            }
+            vs->rx_len += (size_t)nr;
+        } else if (pfd.revents & (POLLERR | POLLNVAL)) {
+            return false;
+        }
+    }
+}
+
+static bool vspec_waitpid_bounded(pid_t pid, int max_ms) {
+    int64_t deadline = rosie_time_monotonic_us() + (int64_t)max_ms * 1000LL;
+    for (;;) {
+        int status = 0;
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) return true;
+        if (r < 0 && errno == EINTR) continue;
+        if (rosie_time_monotonic_us() >= deadline) return false;
+        rosie_sleep_ms(10u);
+    }
+}
+
 static void stop_worker_locked(RosieVisionSpecialist *vs) {
     if (vs->to_child) {
         fprintf(vs->to_child, "QUIT\n");
@@ -348,21 +430,57 @@ static void stop_worker_locked(RosieVisionSpecialist *vs) {
         fclose(vs->to_child);
         vs->to_child = NULL;
     }
-    if (vs->from_child) {
-        fclose(vs->from_child);
-        vs->from_child = NULL;
+    if (vs->from_fd >= 0) {
+        close(vs->from_fd);
+        vs->from_fd = -1;
     }
+    vs->rx_len = 0u;
     if (vs->pid > 0) {
-        int status = 0;
-        while (waitpid(vs->pid, &status, 0) < 0 && errno == EINTR) {}
+        /* Bounded graceful exit -> SIGTERM -> SIGKILL escalation (never hangs shutdown!). */
+        if (!vspec_waitpid_bounded(vs->pid, 500)) {
+            (void)kill(vs->pid, SIGTERM);
+            if (!vspec_waitpid_bounded(vs->pid, 1000)) {
+                (void)kill(vs->pid, SIGKILL);
+                (void)vspec_waitpid_bounded(vs->pid, 1000);
+            }
+        }
         vs->pid = -1;
     }
     vspec_cleanup_ipc_files_locked(vs);
 }
 
 static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
-    if (vs->pid > 0 && vs->to_child && vs->from_child) return true;
+    if (vs->pid > 0 && vs->to_child && vs->from_fd >= 0) return true;
     if (!vs->available || !vs->tmp_dir[0]) return false;
+
+    /* Format all argv strings BEFORE fork() — ZERO non-async-signal-safe snprintf() in child! */
+    char vmax_str[32] = "", gl_str[32] = "", res_str[32] = "", ro_str[8] = "", ctx_str[32] = "";
+    snprintf(gl_str,  sizeof(gl_str),  "%d", vs->vision_gpu_layers);
+    snprintf(res_str, sizeof(res_str), "%d", vs->vram_reserve_mb > 0 ? vs->vram_reserve_mb : 1024);
+    snprintf(ro_str,  sizeof(ro_str),  "%d", vs->ram_offload ? 1 : 0);
+    snprintf(ctx_str, sizeof(ctx_str), "%d", vs->n_ctx >= 2048 ? vs->n_ctx : 6144);
+
+    const char *argv[20];
+    int ac = 0;
+    argv[ac++] = vs->cli_path;
+    argv[ac++] = "--model";
+    argv[ac++] = vs->model_path;
+    argv[ac++] = "--mmproj";
+    argv[ac++] = vs->mmproj_path[0] ? vs->mmproj_path : "";
+    argv[ac++] = "--ctx";
+    argv[ac++] = ctx_str;
+    argv[ac++] = "--gpu-layers";
+    argv[ac++] = gl_str;
+    argv[ac++] = "--ram-offload";
+    argv[ac++] = ro_str;
+    argv[ac++] = "--vram-reserve-mb";
+    argv[ac++] = res_str;
+    if (vs->vision_max_tokens > 0) {
+        snprintf(vmax_str, sizeof(vmax_str), "%d", vs->vision_max_tokens);
+        argv[ac++] = "--vision-max-tokens";
+        argv[ac++] = vmax_str;
+    }
+    argv[ac] = NULL;
 
     int in_pipe[2], out_pipe[2];
     if (pipe2(in_pipe, O_CLOEXEC) != 0) return false;
@@ -380,7 +498,7 @@ static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
         int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) {
             (void)dup2(devnull, STDERR_FILENO);
-            close(devnull);
+            if (devnull > 2) close(devnull);
         }
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
@@ -389,53 +507,26 @@ static bool ensure_worker_locked(RosieVisionSpecialist *vs) {
         for (int fd = 3; fd < (int)max_fd; fd++) {
             close(fd);
         }
-        char vmax_str[32] = "", gl_str[32] = "", res_str[32] = "", ro_str[8] = "", ctx_str[32] = "";
-        snprintf(gl_str, sizeof(gl_str), "%d", vs->vision_gpu_layers);
-        snprintf(res_str, sizeof(res_str), "%d", vs->vram_reserve_mb > 0 ? vs->vram_reserve_mb : 1024);
-        snprintf(ro_str, sizeof(ro_str), "%d", vs->ram_offload ? 1 : 0);
-        snprintf(ctx_str, sizeof(ctx_str), "%d", vs->n_ctx >= 2048 ? vs->n_ctx : 6144);
-        const char *argv[20];
-        int ac = 0;
-        argv[ac++] = vs->cli_path;
-        argv[ac++] = "--model";
-        argv[ac++] = vs->model_path;
-        if (vs->mmproj_path[0]) {
-            argv[ac++] = "--mmproj";
-            argv[ac++] = vs->mmproj_path;
-        } else {
-            argv[ac++] = "--mmproj";
-            argv[ac++] = "";
-        }
-        argv[ac++] = "--ctx";
-        argv[ac++] = ctx_str;
-        argv[ac++] = "--gpu-layers";
-        argv[ac++] = gl_str;
-        argv[ac++] = "--ram-offload";
-        argv[ac++] = ro_str;
-        argv[ac++] = "--vram-reserve-mb";
-        argv[ac++] = res_str;
-        if (vs->vision_max_tokens > 0) {
-            snprintf(vmax_str, sizeof(vmax_str), "%d", vs->vision_max_tokens);
-            argv[ac++] = "--vision-max-tokens";
-            argv[ac++] = vmax_str;
-        }
-        argv[ac] = NULL;
         execv(vs->cli_path, (char *const *)argv);
         _exit(127);
     }
 
     close(in_pipe[0]);
     close(out_pipe[1]);
-    vs->pid = pid;
+    vs->pid     = pid;
+    vs->from_fd = out_pipe[0];
+    vs->rx_len  = 0u;
     vs->to_child = fdopen(in_pipe[1], "w");
-    vs->from_child = fdopen(out_pipe[0], "r");
-    if (!vs->to_child || !vs->from_child) {
+    if (!vs->to_child) {
+        /* Close raw in_pipe[1] explicitly on fdopen failure so it never leaks! */
+        close(in_pipe[1]);
         stop_worker_locked(vs);
         return false;
     }
 
     char line[512] = "";
-    if (!fgets(line, sizeof(line), vs->from_child) || strstr(line, "\"ready\":true") == NULL) {
+    if (!vspec_read_line_timeout(vs, line, sizeof(line), 60000) ||
+        strstr(line, "\"ready\":true") == NULL) {
         fprintf(stderr, "rosie-%s: worker failed to start (%s)\n",
                 vs->role_tag[0] ? vs->role_tag : "vision", line);
         fflush(stderr);
@@ -514,7 +605,7 @@ static bool worker_ask_text_locked(RosieVisionSpecialist *vs,
     fflush(vs->to_child);
 
     char line[2048] = "";
-    bool got = (fgets(line, sizeof(line), vs->from_child) != NULL);
+    bool got = vspec_read_line_timeout(vs, line, sizeof(line), 60000);
     (void)unlink(p_sys);
     (void)unlink(p_usr);
     if (!got) {
@@ -545,7 +636,7 @@ static bool worker_ask1_locked(RosieVisionSpecialist *vs,
     fflush(vs->to_child);
 
     char line[2048] = "";
-    bool got = (fgets(line, sizeof(line), vs->from_child) != NULL);
+    bool got = vspec_read_line_timeout(vs, line, sizeof(line), 60000);
     (void)unlink(p_img);
     (void)unlink(p_sys);
     (void)unlink(p_usr);
@@ -581,7 +672,7 @@ static bool worker_ask2_locked(RosieVisionSpecialist *vs,
     fflush(vs->to_child);
 
     char line[2048] = "";
-    bool got = (fgets(line, sizeof(line), vs->from_child) != NULL);
+    bool got = vspec_read_line_timeout(vs, line, sizeof(line), 60000);
     (void)unlink(p_i1);
     (void)unlink(p_i2);
     (void)unlink(p_sys);
@@ -610,7 +701,7 @@ static bool worker_ask_cont_locked(RosieVisionSpecialist *vs,
     fflush(vs->to_child);
 
     char line[2048] = "";
-    bool got = (fgets(line, sizeof(line), vs->from_child) != NULL);
+    bool got = vspec_read_line_timeout(vs, line, sizeof(line), 60000);
     (void)unlink(p_img);
     (void)unlink(p_usr);
     if (!got) {
@@ -623,12 +714,12 @@ static bool worker_ask_cont_locked(RosieVisionSpecialist *vs,
 static size_t worker_propose_locked(RosieVisionSpecialist *vs,
                                     size_t max_proposals, int max_tok,
                                     char (*out_bufs)[256]) {
-    if (!vs || !out_bufs || max_proposals == 0u || !vs->to_child || !vs->from_child) return 0u;
+    if (!vs || !out_bufs || max_proposals == 0u || !vs->to_child || vs->from_fd < 0) return 0u;
     fprintf(vs->to_child, "VISION_PROPOSE %zu %d\n", max_proposals, max_tok);
     fflush(vs->to_child);
 
     char line[4096] = "";
-    if (!fgets(line, sizeof(line), vs->from_child)) {
+    if (!vspec_read_line_timeout(vs, line, sizeof(line), 60000)) {
         stop_worker_locked(vs);
         return 0u;
     }
@@ -774,6 +865,7 @@ RosieVisionSpecialist *rosie_vision_specialist_new_for_role(const char *role_tag
     RosieVisionSpecialist *vs = (RosieVisionSpecialist *)calloc(1u, sizeof(*vs));
     if (!vs) return NULL;
     vs->pid                 = -1;
+    vs->from_fd             = -1;
     vs->require_mmproj      = require_mmproj;
     vs->n_ctx               = (n_ctx >= 2048) ? n_ctx : 6144;
     rosie_strlcpy(vs->role_tag, (role_tag && *role_tag) ? role_tag : "vspec", sizeof(vs->role_tag));
@@ -922,23 +1014,45 @@ void rosie_vision_specialist_free(RosieVisionSpecialist *vs) {
 }
 
 bool rosie_vision_specialist_available(const RosieVisionSpecialist *vs) {
-    return vs && vs->available;
+    if (!vs) return false;
+    pthread_mutex_lock((pthread_mutex_t *)&vs->mu);
+    bool avail = vs->available;
+    pthread_mutex_unlock((pthread_mutex_t *)&vs->mu);
+    return avail;
 }
 
 bool rosie_vision_specialist_is_loaded(const RosieVisionSpecialist *vs) {
-    return vs && vs->pid > 0 && vs->to_child != NULL && vs->from_child != NULL;
+    if (!vs) return false;
+    pthread_mutex_lock((pthread_mutex_t *)&vs->mu);
+    bool loaded = (vs->pid > 0 && vs->to_child != NULL && vs->from_fd >= 0);
+    pthread_mutex_unlock((pthread_mutex_t *)&vs->mu);
+    return loaded;
 }
 
 bool rosie_vision_specialist_has_vision(const RosieVisionSpecialist *vs) {
-    return vs && vs->available && vs->mmproj_path[0] != '\0';
+    if (!vs) return false;
+    pthread_mutex_lock((pthread_mutex_t *)&vs->mu);
+    bool has_vis = (vs->available && vs->mmproj_path[0] != '\0');
+    pthread_mutex_unlock((pthread_mutex_t *)&vs->mu);
+    return has_vis;
 }
 
 uint64_t rosie_vision_specialist_est_vram_mb(const RosieVisionSpecialist *vs) {
-    return (vs && vs->available) ? vs->est_vram_mb : 0u;
+    if (!vs) return 0u;
+    pthread_mutex_lock((pthread_mutex_t *)&vs->mu);
+    uint64_t mb = vs->available ? vs->est_vram_mb : 0u;
+    pthread_mutex_unlock((pthread_mutex_t *)&vs->mu);
+    return mb;
 }
 
 const char *rosie_vision_specialist_model_name(const RosieVisionSpecialist *vs) {
-    return (vs && vs->model_name[0]) ? vs->model_name : "";
+    static _Thread_local char tl_name[128];
+    tl_name[0] = '\0';
+    if (!vs) return "";
+    pthread_mutex_lock((pthread_mutex_t *)&vs->mu);
+    rosie_strlcpy(tl_name, vs->model_name, sizeof(tl_name));
+    pthread_mutex_unlock((pthread_mutex_t *)&vs->mu);
+    return tl_name;
 }
 
 static bool parse_worker_partial_json(const char *json_line, char *text_out, size_t text_cap) {
@@ -994,22 +1108,22 @@ bool rosie_vision_specialist_ask_text_stream(RosieVisionSpecialist *vs,
             mt, tx100, allow_thinking ? 1 : 0, p_sys, p_usr);
     fflush(vs->to_child);
 
-    char *line = NULL;
-    size_t lcap = 0u;
+    char *line = (char *)malloc(16384u);
     bool ok = false;
     char pbuf[2048];
-    for (;;) {
-        ssize_t n = getline(&line, &lcap, vs->from_child);
-        if (n <= 0 || !line) {
-            stop_worker_locked(vs);
+    if (line) {
+        for (;;) {
+            if (!vspec_read_line_timeout(vs, line, 16384u, 120000)) {
+                stop_worker_locked(vs);
+                break;
+            }
+            if (on_partial && parse_worker_partial_json(line, pbuf, sizeof(pbuf))) {
+                on_partial(pbuf, userdata);
+                continue;
+            }
+            ok = parse_worker_text_json(NULL, line, out_buf, out_cap) && out_buf[0] != '\0';
             break;
         }
-        if (on_partial && parse_worker_partial_json(line, pbuf, sizeof(pbuf))) {
-            on_partial(pbuf, userdata);
-            continue;
-        }
-        ok = parse_worker_text_json(NULL, line, out_buf, out_cap) && out_buf[0] != '\0';
-        break;
     }
     (void)unlink(p_sys);
     (void)unlink(p_usr);
@@ -1071,14 +1185,13 @@ bool rosie_vision_specialist_ask_vision(RosieVisionSpecialist *vs,
             w, h, mt, tx100, allow_thinking ? 1 : 0, p_img, p_sys, p_usr);
     fflush(vs->to_child);
 
-    char *line = NULL;
-    size_t lcap = 0u;
-    ssize_t n = getline(&line, &lcap, vs->from_child);
+    char *line = (char *)malloc(16384u);
+    bool got = (line != NULL && vspec_read_line_timeout(vs, line, 16384u, 120000));
     (void)unlink(p_img);
     (void)unlink(p_sys);
     (void)unlink(p_usr);
     bool ok = false;
-    if (n <= 0 || !line) {
+    if (!got) {
         stop_worker_locked(vs);
     } else {
         ok = parse_worker_text_json(NULL, line, out_buf, out_cap) && out_buf[0] != '\0';

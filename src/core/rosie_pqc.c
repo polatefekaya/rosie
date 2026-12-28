@@ -1575,34 +1575,105 @@ cleanup:
  *  7. NIST SP 800-38D AES-256-GCM & Authenticated `RSE1` Envelope           *
  * ========================================================================= */
 
-static const uint8_t AES_SBOX[256] = {
-    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
-};
+/* Constant-time bitsliced GF(2^8) AES S-Box (zero table lookups, zero secret-dependent branches).
+ * Computes x^254 in GF(2^8) = GF(2)[x]/(x^8 + x^4 + x^3 + x + 1) across 16 bytes in parallel
+ * using uint16_t bit-planes, followed by the FIPS 197 affine transformation (+ 0x63). */
+static void aes_gf256_sq_bs(uint16_t out[8], const uint16_t a[8]) {
+    uint16_t t0 = (uint16_t)(a[0] ^ a[4] ^ a[6]);
+    uint16_t t1 = (uint16_t)(a[4] ^ a[6] ^ a[7]);
+    uint16_t t2 = (uint16_t)(a[1] ^ a[5]);
+    uint16_t t3 = (uint16_t)(a[4] ^ a[5] ^ a[6] ^ a[7]);
+    uint16_t t4 = (uint16_t)(a[2] ^ a[4] ^ a[7]);
+    uint16_t t5 = (uint16_t)(a[5] ^ a[6]);
+    uint16_t t6 = (uint16_t)(a[3] ^ a[5]);
+    uint16_t t7 = (uint16_t)(a[6] ^ a[7]);
+    out[0] = t0; out[1] = t1; out[2] = t2; out[3] = t3;
+    out[4] = t4; out[5] = t5; out[6] = t6; out[7] = t7;
+}
+
+static void aes_gf256_mul_bs(uint16_t out[8], const uint16_t a[8], const uint16_t b[8]) {
+    uint16_t p[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint16_t cur[8];
+    memcpy(cur, a, sizeof(cur));
+    for (size_t i = 0; i < 8u; i++) {
+        uint16_t bi = b[i];
+        for (size_t j = 0; j < 8u; j++) {
+            p[j] ^= (uint16_t)(cur[j] & bi);
+        }
+        uint16_t hi = cur[7];
+        cur[7] = cur[6];
+        cur[6] = cur[5];
+        cur[5] = cur[4];
+        cur[4] = (uint16_t)(cur[3] ^ hi);
+        cur[3] = (uint16_t)(cur[2] ^ hi);
+        cur[2] = cur[1];
+        cur[1] = (uint16_t)(cur[0] ^ hi);
+        cur[0] = hi;
+    }
+    memcpy(out, p, sizeof(p));
+}
+
+static void aes_sub_bytes_ct(uint8_t st[16]) {
+    uint16_t x[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (size_t i = 0; i < 16u; i++) {
+        uint8_t v = st[i];
+        uint16_t bit = (uint16_t)(1u << i);
+        for (size_t k = 0; k < 8u; k++) {
+            x[k] |= (uint16_t)((0u - (uint16_t)((v >> k) & 1u)) & bit);
+        }
+    }
+
+    /* Addition chain for x^254 (0^254 = 0, a^254 = a^-1 for all nonzero a in GF(2^8)) */
+    uint16_t x2[8], x3[8], x6[8], x12[8], x15[8], x30[8], x60[8], x120[8], x240[8], x252[8], y[8];
+    aes_gf256_sq_bs(x2, x);
+    aes_gf256_mul_bs(x3, x2, x);
+    aes_gf256_sq_bs(x6, x3);
+    aes_gf256_sq_bs(x12, x6);
+    aes_gf256_mul_bs(x15, x12, x3);
+    aes_gf256_sq_bs(x30, x15);
+    aes_gf256_sq_bs(x60, x30);
+    aes_gf256_sq_bs(x120, x60);
+    aes_gf256_sq_bs(x240, x120);
+    aes_gf256_mul_bs(x252, x240, x12);
+    aes_gf256_mul_bs(y, x252, x2);
+
+    /* FIPS 197 affine transformation: s[k] = y[k] ^ y[k+4] ^ y[k+5] ^ y[k+6] ^ y[k+7] ^ c[k] */
+    static const uint16_t AFF_C[8] = {
+        0xFFFFu, 0xFFFFu, 0x0000u, 0x0000u, 0x0000u, 0xFFFFu, 0xFFFFu, 0x0000u
+    };
+    uint16_t s[8];
+    for (size_t k = 0; k < 8u; k++) {
+        s[k] = (uint16_t)(y[k] ^ y[(k + 4u) & 7u] ^ y[(k + 5u) & 7u] ^
+                          y[(k + 6u) & 7u] ^ y[(k + 7u) & 7u] ^ AFF_C[k]);
+    }
+
+    for (size_t i = 0; i < 16u; i++) {
+        uint8_t out_b = 0u;
+        for (size_t k = 0; k < 8u; k++) {
+            out_b |= (uint8_t)(((s[k] >> i) & 1u) << k);
+        }
+        st[i] = out_b;
+    }
+}
 
 typedef struct {
     uint32_t rk[60]; /* 15 round keys (14 rounds + initial) for AES-256 */
 } Aes256Ctx;
 
 static uint32_t aes_sub_word(uint32_t w) {
-    return ((uint32_t)AES_SBOX[(w >> 24) & 0xFFu] << 24) |
-           ((uint32_t)AES_SBOX[(w >> 16) & 0xFFu] << 16) |
-           ((uint32_t)AES_SBOX[(w >>  8) & 0xFFu] <<  8) |
-            (uint32_t)AES_SBOX[ w        & 0xFFu];
+    uint8_t blk[16];
+    memset(blk, 0, sizeof(blk));
+    blk[0] = (uint8_t)((w >> 24) & 0xFFu);
+    blk[1] = (uint8_t)((w >> 16) & 0xFFu);
+    blk[2] = (uint8_t)((w >>  8) & 0xFFu);
+    blk[3] = (uint8_t)( w        & 0xFFu);
+    aes_sub_bytes_ct(blk);
+    uint32_t res = ((uint32_t)blk[0] << 24) |
+                   ((uint32_t)blk[1] << 16) |
+                   ((uint32_t)blk[2] <<  8) |
+                    (uint32_t)blk[3];
+    rosie_secure_zero(blk, sizeof(blk));
+    return res;
 }
 
 static void aes256_init(Aes256Ctx *ctx, const uint8_t key[ROSIE_AES256_KEY_BYTES]) {
@@ -1641,10 +1712,8 @@ static void aes256_encrypt_block(const Aes256Ctx *ctx, const uint8_t in[16], uin
     aes_add_round_key(st, &ctx->rk[0]);
 
     for (size_t round = 1; round <= 14; round++) {
-        /* SubBytes */
-        for (size_t i = 0; i < 16; i++) {
-            st[i] = AES_SBOX[st[i]];
-        }
+        /* Constant-time bitsliced SubBytes */
+        aes_sub_bytes_ct(st);
         /* ShiftRows (column-major layout: st[4*col + row]) */
         uint8_t t;
         t = st[1];  st[1]  = st[5];  st[5]  = st[9];  st[9]  = st[13]; st[13] = t;

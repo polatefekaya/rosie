@@ -1,0 +1,9 @@
+{
+  "name": "rosie_bridge",
+  "description": "Rosie Universal Semantic UI Bridge Native Host",
+  "path": "C:\\Program Files\\Rosie\\rosie-native-bridge.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://<PINNED_EXTENSION_ID>/"
+  ]
+}

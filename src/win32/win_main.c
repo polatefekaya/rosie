@@ -96,6 +96,7 @@ typedef struct {
     bool             voice_edit_active;
     bool             auto_submit_armed;
     bool             wake_session;
+    bool             recording_hushed; /* Auto-Hush: foreground was sensitive at record start */
     char            *edit_selection;
     char            *pause_buffer;
     char             last_sentence[200];
@@ -184,7 +185,8 @@ static void win_srv_set_lang(const char *lang, void *ud) {
 static void win_srv_deliver_to_desktop(const char *text, bool auto_submit, void *ud) {
     (void)ud;
     if (text && *text) {
-        rosie_win_paste_text(text, g_app.cfg.asr_restore_clipboard, auto_submit);
+        bool hushed = rosie_win_is_sensitive_foreground(NULL, 0);
+        rosie_win_paste_text_ex(text, g_app.cfg.asr_restore_clipboard, auto_submit, hushed);
     } else if (auto_submit) {
         rosie_win_send_return();
     }
@@ -274,10 +276,13 @@ static void on_win_remote_final(const VwpFinalMsg *fm, void *ud) {
         } else if (fm->action == ROSIE_PIPE_SEND_ONLY) {
             rosie_win_send_return();
         } else if (fm->action == ROSIE_PIPE_DELIVER && fm->final_text && *fm->final_text) {
-            rosie_history_append(g_app.ram_hist_path, g_app.disk_hist_path, &g_app.cfg,
-                                 fm->final_text, fm->history_tag[0] ? fm->history_tag : "remote");
-            rosie_win_paste_text(fm->paste_text ? fm->paste_text : fm->final_text,
-                                 g_app.cfg.asr_restore_clipboard, fm->auto_submit);
+            bool hushed = g_app.recording_hushed || rosie_win_is_sensitive_foreground(NULL, 0);
+            if (!hushed) {
+                rosie_history_append(g_app.ram_hist_path, g_app.disk_hist_path, &g_app.cfg,
+                                     fm->final_text, fm->history_tag[0] ? fm->history_tag : "remote");
+            }
+            rosie_win_paste_text_ex(fm->paste_text ? fm->paste_text : fm->final_text,
+                                    g_app.cfg.asr_restore_clipboard, fm->auto_submit, hushed);
         }
     }
     if (g_app.msg_hwnd) PostMessageW(g_app.msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
@@ -653,6 +658,7 @@ static DWORD WINAPI win_preview_worker(LPVOID arg) {
     while (atomic_load(&a->preview_active)) {
         Sleep((DWORD)(a->cfg.preview_interval_ms >= 250 ? a->cfg.preview_interval_ms : 450));
         if (!atomic_load(&a->preview_active)) break;
+        if (rosie_win_is_sensitive_foreground(NULL, 0)) continue;
 
         size_t n = 0;
         size_t total_len = 0;
@@ -808,6 +814,7 @@ typedef struct {
     bool   voice_edit;
     bool   paused_seg;
     bool   auto_submit;
+    bool   hushed;
     char  *selection;
     char   lang[16];
 } WinJob;
@@ -920,6 +927,7 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     rosie_pipeline_process_transcript(&pin, &pres);
     free(combined);
     free(job->selection);
+    bool job_hushed = job->hushed || rosie_win_is_sensitive_foreground(NULL, 0);
     free(job);
 
     if (pres.action == ROSIE_PIPE_BUFFERED) {
@@ -939,10 +947,15 @@ static DWORD WINAPI win_transcribe_worker(LPVOID arg) {
     } else if (pres.action == ROSIE_PIPE_SEND_ONLY) {
         rosie_win_send_return();
     } else if (pres.action == ROSIE_PIPE_DELIVER && pres.final_text && *pres.final_text) {
-        size_t fl = strlen(pres.final_text);
-        rosie_strlcpy(a->last_sentence, (fl > 180) ? (pres.final_text + fl - 180) : pres.final_text, sizeof(a->last_sentence));
-        rosie_history_append(a->ram_hist_path, a->disk_hist_path, &a->cfg, pres.final_text, pres.history_tag);
-        rosie_win_paste_text(pres.paste_text ? pres.paste_text : pres.final_text, a->cfg.asr_restore_clipboard, pres.auto_submit);
+        if (!job_hushed) {
+            size_t fl = strlen(pres.final_text);
+            rosie_strlcpy(a->last_sentence, (fl > 180) ? (pres.final_text + fl - 180) : pres.final_text, sizeof(a->last_sentence));
+            rosie_history_append(a->ram_hist_path, a->disk_hist_path, &a->cfg, pres.final_text, pres.history_tag);
+        } else {
+            a->last_sentence[0] = '\0';
+        }
+        rosie_win_paste_text_ex(pres.paste_text ? pres.paste_text : pres.final_text,
+                                a->cfg.asr_restore_clipboard, pres.auto_submit, job_hushed);
     }
     rosie_pipeline_result_clear(&pres);
 
@@ -969,7 +982,13 @@ static void start_recording(bool voice_edit, bool from_wake) {
     }
 
     free(g_app.edit_selection);
-    g_app.edit_selection    = voice_edit ? rosie_win_capture_selection() : NULL;
+    char hush_reason[64] = "";
+    g_app.recording_hushed  = rosie_win_is_sensitive_foreground(hush_reason, sizeof(hush_reason));
+    if (g_app.recording_hushed) {
+        rosie_win_log("auto-hush: sensitive foreground (%s) -> no history, preview, or selection capture",
+                      hush_reason[0] ? hush_reason : "sensitive");
+    }
+    g_app.edit_selection    = (voice_edit && !g_app.recording_hushed) ? rosie_win_capture_selection() : NULL;
     g_app.voice_edit_active = (g_app.edit_selection != NULL);
     g_app.auto_submit_armed = false;
     g_app.paused            = false;
@@ -1042,7 +1061,7 @@ static void start_recording(bool voice_edit, bool from_wake) {
     update_tray_tooltip();
 
 #ifdef ROSIE_HAS_LLAMA
-    if (!g_app.remote_recording && g_app.cfg.preview_enabled) {
+    if (!g_app.remote_recording && g_app.cfg.preview_enabled && !g_app.recording_hushed) {
         rosie_gemma_set_preempt_preview(false);
         atomic_store(&g_app.preview_active, true);
         g_app.preview_thread = CreateThread(NULL, 0, win_preview_worker, &g_app, 0, NULL);
@@ -1112,6 +1131,7 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
     job->voice_edit  = g_app.voice_edit_active;
     job->paused_seg  = paused_seg;
     job->auto_submit = auto_submit;
+    job->hushed      = g_app.recording_hushed;
     job->selection   = g_app.edit_selection;
     g_app.edit_selection = NULL;
     rosie_strlcpy(job->lang, g_app.active_lang, sizeof(job->lang));
@@ -1121,6 +1141,13 @@ static void stop_recording(bool paused_seg, bool auto_submit) {
     update_tray_tooltip();
 
     g_app.worker_thread = CreateThread(NULL, 0, win_transcribe_worker, job, 0, NULL);
+    if (!g_app.worker_thread) {
+        rosie_win_log("transcribe: CreateThread failed (err=%lu)", (unsigned long)GetLastError());
+        free(job->pcm);
+        free(job->selection);
+        free(job);
+        PostMessageW(g_app.msg_hwnd, WM_ROSIE_JOB_DONE, 0, 0);
+    }
 }
 
 static void cancel_recording(void) {
@@ -1490,7 +1517,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     break;
                 case ROSIE_TRAY_CMD_OPEN_CONFIG:
                     if (g_app.cfg_path) {
-                        ShellExecuteA(NULL, "open", g_app.cfg_path, NULL, NULL, SW_SHOWNORMAL);
+                        /* UTF-16 ShellExecuteW so non-ASCII %APPDATA% user paths resolve correctly. */
+                        int wl = MultiByteToWideChar(CP_UTF8, 0, g_app.cfg_path, -1, NULL, 0);
+                        wchar_t *wpath = (wl > 1) ? (wchar_t *)malloc((size_t)wl * sizeof(wchar_t)) : NULL;
+                        if (wpath && MultiByteToWideChar(CP_UTF8, 0, g_app.cfg_path, -1, wpath, wl) > 0) {
+                            ShellExecuteW(NULL, L"open", wpath, NULL, NULL, SW_SHOWNORMAL);
+                        }
+                        free(wpath);
                     }
                     break;
                 case ROSIE_TRAY_CMD_QUIT:
@@ -1634,8 +1667,15 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
 
     char *rt_dir   = rosie_user_runtime_dir();
     char *data_dir = rosie_user_data_dir();
-    g_app.ram_hist_path  = rosie_fs_join(rt_dir, "history.jsonl");
+    /* Keep volatile RAM history in a private per-user `%TEMP%\Rosie\` subdirectory (never the shared
+     * top-level `%TEMP%`), and scrub the legacy `%TEMP%\history.jsonl` left by older builds. */
+    char *rt_rosie = rt_dir ? rosie_fs_join(rt_dir, "Rosie") : NULL;
+    if (rt_rosie) (void)rosie_fs_mkdir_p(rt_rosie);
+    char *legacy_ram = rt_dir ? rosie_fs_join(rt_dir, "history.jsonl") : NULL;
+    if (legacy_ram) { (void)rosie_fs_unlink(legacy_ram); free(legacy_ram); }
+    g_app.ram_hist_path  = rt_rosie ? rosie_fs_join(rt_rosie, "history.jsonl") : rosie_fs_join(rt_dir, "history.jsonl");
     g_app.disk_hist_path = rosie_fs_join3(data_dir, "rosie", "history.jsonl");
+    free(rt_rosie);
     free(rt_dir);
     free(data_dir);
     g_app.last_activity_us = rosie_time_monotonic_us();
@@ -1699,7 +1739,7 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     }
 
     KillTimer(g_app.msg_hwnd, GUARD_TIMER_ID);
-    if (rosie_win_settings_is_open()) rosie_win_settings_request_close();
+    rosie_win_settings_close_sync();
     if (rosie_win_picker_is_open())   rosie_win_picker_close();
     cancel_recording();
     if (g_app.win_agent) { rosie_win_agent_free(g_app.win_agent); g_app.win_agent = NULL; }
@@ -1709,8 +1749,9 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE hprev, LPSTR cmdline, int show) {
     g_app.wake = NULL;
     rosie_media_reset();
     if (g_app.worker_thread) {
-        WaitForSingleObject(g_app.worker_thread, 3000);
+        WaitForSingleObject(g_app.worker_thread, INFINITE);
         CloseHandle(g_app.worker_thread);
+        g_app.worker_thread = NULL;
     }
     rosie_win_hotkeys_uninstall();
     rosie_win_tray_destroy();

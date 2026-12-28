@@ -51,6 +51,7 @@ typedef struct {
     char                room[48];
     char                server[128];
     char                token[128];
+    char                pq_pin[128];
     char                cert_pin[65];
     char                hw_class[32];
     char                bgra_out_path[256];
@@ -527,17 +528,36 @@ static void sat_on_signal(int sig) {
 
 static bool parse_host_port(const char *spec, char *host_out, size_t host_cap, int *port_out) {
     if (!spec || !spec[0] || !host_out || host_cap < 2u || !port_out) return false;
-    const char *colon = strrchr(spec, ':');
-    if (!colon || colon == spec) {
+    if (spec[0] == '[') {
+        const char *rb = strchr(spec + 1, ']');
+        if (!rb || rb == spec + 1) return false;
+        size_t hlen = (size_t)(rb - (spec + 1));
+        if (hlen >= host_cap) hlen = host_cap - 1u;
+        memcpy(host_out, spec + 1, hlen);
+        host_out[hlen] = '\0';
+        if (rb[1] == '\0') {
+            *port_out = ROSIE_DEFAULT_PORT;
+            return true;
+        }
+        if (rb[1] != ':' || !rb[2]) return false;
+        int p = atoi(rb + 2);
+        if (p <= 0 || p > 65535) return false;
+        *port_out = p;
+        return true;
+    }
+    const char *first_colon = strchr(spec, ':');
+    const char *last_colon  = strrchr(spec, ':');
+    /* Bare IPv6 literal with multiple colons and no brackets: treat whole string as host */
+    if (!last_colon || last_colon == spec || first_colon != last_colon) {
         rosie_strlcpy(host_out, spec, host_cap);
         *port_out = ROSIE_DEFAULT_PORT;
         return true;
     }
-    size_t hlen = (size_t)(colon - spec);
+    size_t hlen = (size_t)(last_colon - spec);
     if (hlen >= host_cap) hlen = host_cap - 1u;
     memcpy(host_out, spec, hlen);
     host_out[hlen] = '\0';
-    int p = atoi(colon + 1);
+    int p = atoi(last_colon + 1);
     if (p <= 0 || p > 65535) return false;
     *port_out = p;
     return true;
@@ -620,8 +640,8 @@ static int run_live_client(const SatConfig *cfg) {
     const char *pin = cfg->cert_pin[0] ? cfg->cert_pin : NULL;
     RosieTlsConn *conn = rosie_tls_connect_new(tctx, fd, host, pin);
     if (!conn) {
+        /* rosie_tls_connect_new() unconditionally takes ownership of fd and closes it on failure. */
         fprintf(stderr, "rosie-satellite: TLS connection setup failed\n");
-        rosie_sock_close(fd);
         rosie_tls_client_ctx_destroy(tctx);
         return 1;
     }
@@ -634,10 +654,16 @@ static int run_live_client(const SatConfig *cfg) {
         return 1;
     }
     const char *tls_ver = rosie_tls_conn_version(conn);
+    char peer_fp[65] = "";
+    (void)rosie_tls_conn_peer_fingerprint(conn, peer_fp);
+    const char *pq_pin = cfg->pq_pin[0] ? cfg->pq_pin : (cfg->token[0] ? cfg->token : NULL);
 
     RosieWsReader wsr = {0};
     rosie_ws_reader_init(&wsr, false);
     RosiePqSession pq = {0};
+    RosiePqSession pq_prev = {0};
+    bool pq_prev_valid = false;
+    bool rekey_inflight = false;
     VwpBuf plain = {0}, wire = {0}, dec = {0};
     uint8_t *bgra = NULL;
     vwp_buf_init(&plain, 512u);
@@ -652,32 +678,10 @@ static int run_live_client(const SatConfig *cfg) {
            host, port, tls_ver && tls_ver[0] ? tls_ver : "TLS",
            pin ? "pinned" : "insecure-dev");
 
-    /* 2. Authenticate via VWP_MSG_AUTH -> verify VWP_MSG_HELLO (VWP_AUTH_OK) */
+    /* 2. H-01: Live 1-RTT Hybrid X25519 + ML-KEM-768 PQ-E2EE Handshake BEFORE VWP_MSG_AUTH,
+     *    channel-bound to the server's TLS certificate SHA-256 fingerprint. */
     uint32_t seq = 1u;
-    if (!vwp_encode_auth(&wire, seq++, cfg->token, cfg->room) ||
-        !rosie_ws_send_frame(conn, ROSIE_WS_OP_BINARY, true, wire.data, wire.len, 3000)) {
-        fprintf(stderr, "rosie-satellite: failed to send VWP_MSG_AUTH\n");
-        goto cleanup;
-    }
-    if (sat_ws_recv_binary(conn, &wsr, 5000) != 1) {
-        fprintf(stderr, "rosie-satellite: timed out waiting for VWP_MSG_HELLO\n");
-        goto cleanup;
-    }
     VwpHeader hdr = {0};
-    VwpHelloMsg hm = {0};
-    if (!vwp_decode_header(wsr.msg_buf, wsr.msg_len, &hdr) ||
-        hdr.type != VWP_MSG_HELLO ||
-        !vwp_decode_hello(wsr.msg_buf + VWP_HDR_SIZE, wsr.msg_len - VWP_HDR_SIZE, &hm)) {
-        fprintf(stderr, "rosie-satellite: malformed VWP_MSG_HELLO\n");
-        goto cleanup;
-    }
-    if (hm.status != VWP_AUTH_OK) {
-        fprintf(stderr, "rosie-satellite: auth rejected (status=%u)\n", (unsigned)hm.status);
-        goto cleanup;
-    }
-    printf("  [OK] VWP_MSG_AUTH verified (model=\"%s\" lang=\"%s\")\n", hm.model, hm.active_lang);
-
-    /* 3. Live 1-RTT Hybrid X25519 + NIST FIPS 203 ML-KEM-768 PQ-E2EE Handshake */
     if (!vwp_encode_simple(&wire, VWP_MSG_PQ_INIT, 0u, seq++) ||
         !rosie_ws_send_frame(conn, ROSIE_WS_OP_BINARY, true, wire.data, wire.len, 3000)) {
         fprintf(stderr, "rosie-satellite: failed to send VWP_MSG_PQ_INIT request\n");
@@ -699,18 +703,53 @@ static int run_live_client(const SatConfig *cfg) {
 
     uint8_t cli_ct[ROSIE_HYBRID_CT_BYTES];
     uint8_t cli_nonce[ROSIE_PQ_NONCE_BYTES];
-    if (!rosie_pq_session_client_finish(&pq, pq_srv.data, pq_srv.nonce,
-                                        cli_ct, cli_nonce, cfg->token)) {
+    if (!rosie_pq_session_client_finish_ex(&pq, pq_srv.data, pq_srv.nonce,
+                                           cli_ct, cli_nonce, pq_pin,
+                                           (const uint8_t *)peer_fp, strlen(peer_fp))) {
         fprintf(stderr, "rosie-satellite: PQ client_finish failed\n");
         goto cleanup;
     }
     if (!vwp_encode_pq_init_client(&wire, seq++, cli_ct, cli_nonce) ||
         !rosie_ws_send_frame(conn, ROSIE_WS_OP_BINARY, true, wire.data, wire.len, 3000)) {
+        rosie_secure_zero(cli_ct, sizeof(cli_ct));
+        rosie_secure_zero(cli_nonce, sizeof(cli_nonce));
         fprintf(stderr, "rosie-satellite: failed to send client VWP_MSG_PQ_INIT\n");
         goto cleanup;
     }
+    rosie_secure_zero(cli_ct, sizeof(cli_ct));
+    rosie_secure_zero(cli_nonce, sizeof(cli_nonce));
     printf("  [OK] Live 1-RTT Hybrid X25519+ML-KEM-768 PQ-E2EE established (pk=%uB ct=%uB)\n",
            VWP_PQ_PK_BYTES, VWP_PQ_CT_BYTES);
+
+    /* 3. Authenticate via PQ-encrypted VWP_MSG_AUTH -> verify PQ-encrypted VWP_MSG_HELLO */
+    uint32_t auth_seq = seq++;
+    if (!vwp_encode_auth(&plain, auth_seq, cfg->token, cfg->room) ||
+        !sat_send_pq_wrapped(conn, &pq, auth_seq, &plain, &wire)) {
+        fprintf(stderr, "rosie-satellite: failed to send PQ-encrypted VWP_MSG_AUTH\n");
+        goto cleanup;
+    }
+    if (plain.data && plain.len > 0u) rosie_secure_zero(plain.data, plain.len);
+    if (sat_ws_recv_binary(conn, &wsr, 5000) != 1) {
+        fprintf(stderr, "rosie-satellite: timed out waiting for VWP_MSG_HELLO\n");
+        goto cleanup;
+    }
+    if (!rosie_pq_session_unwrap_frame(&pq, wsr.msg_buf, wsr.msg_len, &dec)) {
+        fprintf(stderr, "rosie-satellite: PQ-E2EE unwrap failed on VWP_MSG_HELLO\n");
+        goto cleanup;
+    }
+    VwpHelloMsg hm = {0};
+    if (!vwp_decode_header(dec.data, dec.len, &hdr) ||
+        hdr.type != VWP_MSG_HELLO ||
+        !vwp_decode_hello(dec.data + VWP_HDR_SIZE, dec.len - VWP_HDR_SIZE, &hm)) {
+        fprintf(stderr, "rosie-satellite: malformed VWP_MSG_HELLO\n");
+        goto cleanup;
+    }
+    if (hm.status != VWP_AUTH_OK) {
+        fprintf(stderr, "rosie-satellite: auth rejected (status=%u)\n", (unsigned)hm.status);
+        goto cleanup;
+    }
+    printf("  [OK] PQ-encrypted VWP_MSG_AUTH verified (model=\"%s\" lang=\"%s\")\n",
+           hm.model, hm.active_lang);
 
     /* 4. Send PQ-encrypted VWP_MSG_SAT_HELLO, receive & decrypt VWP_MSG_ORB_STATE, render live orb */
     VwpSatHelloMsg sh = {0};
@@ -813,19 +852,79 @@ static int run_live_client(const SatConfig *cfg) {
     int64_t last_ping_us = rosie_time_monotonic_us();
     double anim_t = 0.5;
     while (!g_sat_stop) {
+        /* M69 #2: Poll rosie_pq_session_needs_rekey() and initiate encrypted in-band rekey. */
+        if (!rekey_inflight && rosie_pq_session_needs_rekey(&pq, 0)) {
+            uint32_t rk_seq = seq++;
+            if (!vwp_encode_simple(&plain, VWP_MSG_PQ_INIT, 0u, rk_seq) ||
+                !sat_send_pq_wrapped(conn, &pq, rk_seq, &plain, &wire)) {
+                fprintf(stderr, "rosie-satellite: failed to send encrypted PQ rekey request\n");
+                goto cleanup;
+            }
+            rekey_inflight = true;
+        }
+
         int r = sat_ws_recv_binary(conn, &wsr, 250);
         if (r < 0) break;
         if (r == 1) {
-            if (!rosie_pq_session_unwrap_frame(&pq, wsr.msg_buf, wsr.msg_len, &dec)) {
+            bool unwrapped = rosie_pq_session_unwrap_frame(&pq, wsr.msg_buf, wsr.msg_len, &dec);
+            if (unwrapped) {
+                if (pq_prev_valid) {
+                    rosie_pq_session_clear(&pq_prev);
+                    pq_prev_valid = false;
+                }
+            } else if (pq_prev_valid) {
+                unwrapped = rosie_pq_session_unwrap_frame(&pq_prev, wsr.msg_buf, wsr.msg_len, &dec);
+            }
+            if (!unwrapped) {
                 fprintf(stderr, "rosie-satellite: PQ-E2EE unwrap error in live loop\n");
                 goto cleanup;
             }
-            if (vwp_decode_header(dec.data, dec.len, &hdr) && hdr.type == VWP_MSG_ORB_STATE) {
-                VwpOrbStateMsg next_orb = {0};
-                if (vwp_decode_orb_state(dec.data + VWP_HDR_SIZE, dec.len - VWP_HDR_SIZE, &next_orb)) {
-                    anim_t += 0.25;
-                    if (bgra && sat_render_orb_bgra(&next_orb, anim_t, bgra, rw, rh) && cfg->display_hook) {
-                        cfg->display_hook(bgra, rw, rh, &next_orb, cfg->display_user);
+            if (vwp_decode_header(dec.data, dec.len, &hdr)) {
+                if (hdr.type == VWP_MSG_PQ_INIT) {
+                    size_t plen = dec.len - VWP_HDR_SIZE;
+                    if (plen > 0u && rekey_inflight) {
+                        VwpPqInitMsg rk_srv = {0};
+                        if (!vwp_decode_pq_init(dec.data + VWP_HDR_SIZE, plen, &rk_srv) ||
+                            rk_srv.kind != (uint8_t)VWP_PQ_INIT_SERVER ||
+                            rk_srv.data_len != VWP_PQ_PK_BYTES) {
+                            fprintf(stderr, "rosie-satellite: invalid encrypted PQ rekey challenge\n");
+                            goto cleanup;
+                        }
+                        RosiePqSession next_pq = {0};
+                        uint8_t rk_ct[ROSIE_HYBRID_CT_BYTES];
+                        uint8_t rk_nonce[ROSIE_PQ_NONCE_BYTES];
+                        if (!rosie_pq_session_client_finish_ex(&next_pq, rk_srv.data, rk_srv.nonce,
+                                                               rk_ct, rk_nonce, pq_pin,
+                                                               (const uint8_t *)peer_fp, strlen(peer_fp))) {
+                            rosie_pq_session_clear(&next_pq);
+                            fprintf(stderr, "rosie-satellite: PQ rekey client_finish failed\n");
+                            goto cleanup;
+                        }
+                        uint32_t rk_cseq = seq++;
+                        bool rk_sent = vwp_encode_pq_init_client(&plain, rk_cseq, rk_ct, rk_nonce) &&
+                                       sat_send_pq_wrapped(conn, &pq, rk_cseq, &plain, &wire);
+                        rosie_secure_zero(rk_ct, sizeof(rk_ct));
+                        rosie_secure_zero(rk_nonce, sizeof(rk_nonce));
+                        if (!rk_sent) {
+                            rosie_pq_session_clear(&next_pq);
+                            fprintf(stderr, "rosie-satellite: failed to send encrypted PQ rekey response\n");
+                            goto cleanup;
+                        }
+                        rosie_pq_session_clear(&pq_prev);
+                        pq_prev       = pq;
+                        pq_prev_valid = true;
+                        pq            = next_pq;
+                        rosie_pq_session_clear(&next_pq);
+                        rekey_inflight = false;
+                        printf("  [OK] Encrypted in-band PQ-E2EE rekey completed\n");
+                    }
+                } else if (hdr.type == VWP_MSG_ORB_STATE) {
+                    VwpOrbStateMsg next_orb = {0};
+                    if (vwp_decode_orb_state(dec.data + VWP_HDR_SIZE, dec.len - VWP_HDR_SIZE, &next_orb)) {
+                        anim_t += 0.25;
+                        if (bgra && sat_render_orb_bgra(&next_orb, anim_t, bgra, rw, rh) && cfg->display_hook) {
+                            cfg->display_hook(bgra, rw, rh, &next_orb, cfg->display_user);
+                        }
                     }
                 }
             }
@@ -845,6 +944,7 @@ static int run_live_client(const SatConfig *cfg) {
 cleanup:
     free(bgra);
     rosie_pq_session_clear(&pq);
+    rosie_pq_session_clear(&pq_prev);
     vwp_buf_clear(&plain);
     vwp_buf_clear(&wire);
     vwp_buf_clear(&dec);
@@ -861,7 +961,8 @@ static void print_usage(const char *prog) {
     printf("Usage: %s [options]\n"
            "  --room <name>       Satellite room name (default: living-room)\n"
            "  --server <h:p>      Rosie server host:port (default: 127.0.0.1:%d)\n"
-           "  --token <tok>       Pairing / auth token (also binds PQ-E2EE handshake)\n"
+           "  --token <tok>       Auth token (or set ROSIE_TOKEN env var)\n"
+           "  --pq-pin <pin>      Optional dedicated PQ-E2EE pairing PIN (or ROSIE_PQ_PIN env var)\n"
            "  --cert-pin <64-hex> Server TLS SHA-256 cert fingerprint (required for live TLS)\n"
            "  --insecure-dev      Allow unpinned TLS for local development only\n"
            "  --once              Exit 0 after verified live PQ-E2EE handshake & PING/PONG\n"
@@ -918,6 +1019,8 @@ int main(int argc, char **argv) {
             rosie_strlcpy(cfg.server, argv[++i], sizeof(cfg.server));
         } else if (strcmp(arg, "--token") == 0 && i + 1 < argc) {
             rosie_strlcpy(cfg.token, argv[++i], sizeof(cfg.token));
+        } else if (strcmp(arg, "--pq-pin") == 0 && i + 1 < argc) {
+            rosie_strlcpy(cfg.pq_pin, argv[++i], sizeof(cfg.pq_pin));
         } else if (strcmp(arg, "--cert-pin") == 0 && i + 1 < argc) {
             const char *pin_arg = argv[++i];
             if (!is_valid_hex64(pin_arg)) {
@@ -941,6 +1044,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!cfg.token[0]) {
+        const char *env_tok = rosie_env("ROSIE_TOKEN");
+        if (env_tok && *env_tok) rosie_strlcpy(cfg.token, env_tok, sizeof(cfg.token));
+    }
+    if (!cfg.pq_pin[0]) {
+        const char *env_pin = rosie_env("ROSIE_PQ_PIN");
+        if (env_pin && *env_pin) rosie_strlcpy(cfg.pq_pin, env_pin, sizeof(cfg.pq_pin));
+    }
+
     int rc = 0;
     if (cfg.self_test) {
         rc = run_self_test(&cfg);
@@ -957,5 +1069,6 @@ int main(int argc, char **argv) {
 #endif
     }
     rosie_secure_zero(cfg.token, sizeof(cfg.token));
+    rosie_secure_zero(cfg.pq_pin, sizeof(cfg.pq_pin));
     return rc;
 }

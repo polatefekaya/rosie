@@ -59,6 +59,8 @@ RosieSocket rosie_sock_connect(const char *host, int port, int timeout_ms);
 bool        rosie_sock_set_nonblocking(RosieSocket fd, bool nonblocking);
 bool        rosie_sock_wait_io(RosieSocket fd, bool want_read, bool want_write, int timeout_ms);
 void        rosie_sock_close(RosieSocket fd);
+/* Half/full shutdown without closing the descriptor (unblocks peers' in-flight send/recv). */
+void        rosie_sock_shutdown(RosieSocket fd);
 
 /* Detect the machine's primary non-loopback LAN IPv4 address. */
 bool rosie_net_local_ipv4(char *out, size_t cap);
@@ -93,10 +95,15 @@ const char        *rosie_tls_server_ctx_fingerprint(const RosieTlsServerCtx *ctx
 RosieTlsClientCtx *rosie_tls_client_ctx_create(void);
 void               rosie_tls_client_ctx_destroy(RosieTlsClientCtx *ctx);
 
-/* Wrap an accepted TCP socket in a server-side TLS 1.3 connection (takes ownership of `fd`). */
+/* Wrap an accepted TCP socket in a server-side TLS 1.3 connection.
+ * FD OWNERSHIP: Always takes ownership of `fd` unconditionally; on ANY failure (including
+ * `ctx == NULL`), `fd` is closed if valid. Callers MUST NOT close `fd` after calling this.
+ */
 RosieTlsConn *rosie_tls_accept_new(RosieTlsServerCtx *ctx, RosieSocket fd);
 
-/* Wrap a connected TCP socket in a client-side TLS 1.3 connection (takes ownership of `fd`).
+/* Wrap a connected TCP socket in a client-side TLS 1.3 connection.
+ * FD OWNERSHIP: Always takes ownership of `fd` unconditionally; on ANY failure (including
+ * `ctx == NULL`), `fd` is closed if valid. Callers MUST NOT close `fd` after calling this.
  * `expected_pin_hex`: 64-char SHA-256 hex cert pin (NULL/"" skips pin check ONLY for local tools).
  */
 RosieTlsConn *rosie_tls_connect_new(

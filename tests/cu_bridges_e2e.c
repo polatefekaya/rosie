@@ -225,6 +225,7 @@ static void *live_cdp_thread(void *arg) {
 
 typedef struct {
     uint16_t      port;
+    char          token[65];
     volatile bool stop;
 } LiveIdeClient;
 
@@ -232,10 +233,20 @@ static void *live_ide_client_thread(void *arg) {
     LiveIdeClient *ic = (LiveIdeClient *)arg;
     RosieSocket fd = rosie_sock_connect("127.0.0.1", (int)ic->port, 2000);
     if (fd == ROSIE_INVALID_SOCKET) return NULL;
-    const char *hs =
-        "GET /bridge HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-    (void)send(fd, hs, strlen(hs), MSG_NOSIGNAL);
+    char hs[512];
+    int hslen = snprintf(
+        hs, sizeof(hs),
+        "GET /bridge HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "X-Rosie-Token: %s\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n",
+        ic->token
+    );
+    if (hslen <= 0 || (size_t)hslen >= sizeof(hs)) { rosie_sock_close(fd); return NULL; }
+    (void)send(fd, hs, (size_t)hslen, MSG_NOSIGNAL);
 
     char rbuf[1024]; size_t rlen = 0u; char *hend = NULL;
     while (!hend && rlen + 1u < sizeof(rbuf) && rosie_sock_wait_io(fd, true, false, 1500)) {
@@ -538,6 +549,7 @@ int main(void) {
     {
         RosieCuBridge *ws_br = rosie_cu_bridge_start(0u);
         LiveIdeClient ide = { .port = rosie_cu_bridge_port(ws_br), .stop = false };
+        (void)rosie_cu_bridge_get_token(ws_br, ide.token);
         pthread_t th;
         pthread_create(&th, NULL, live_ide_client_thread, &ide);
         for (int i = 0; i < 200 && !rosie_cu_bridge_connected(ws_br); i++) rosie_sleep_ms(10);

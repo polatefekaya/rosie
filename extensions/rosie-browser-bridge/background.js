@@ -1,21 +1,29 @@
 /* Rosie Universal Semantic UI Bridge v2 — MV3 Background Client (Firefox + Chromium).
  *
- * Dual-transport localhost bridge to Rosie's 9-verb Universal Semantic UI Protocol v2
- * (`observe`, `click`, `type`, `scroll`, `navigate`, `read`, `back`, `wait`, `fill_form`):
- *   1) Preferred: Native Messaging (`connectNative("rosie_bridge")`) — completely immune to
- *      Firefox 162+ HTTPS-First / Mixed-Content / Local-Network-Access restrictions!
- *   2) Automatic fallback: direct localhost WebSocket (`ws://127.0.0.1:7879/bridge`) when
- *      running without the native messaging host manifest installed.
+ * Dual-transport localhost bridge to Rosie's Universal Semantic UI Protocol:
+ *   1) Preferred: Native Messaging (`connectNative("rosie_bridge")`) — authenticated by the
+ *      browser itself (only the pinned extension ID listed in the native host manifest can
+ *      launch the host). The native host also provisions the WS pairing token into
+ *      `chrome.storage.local` (`event: "pair_token"`).
+ *   2) Fallback: direct localhost WebSocket (`ws://127.0.0.1:7879/bridge?token=...`) — ONLY
+ *      when a pairing token is stored in `chrome.storage.local` (provisioned by the native host
+ *      or pasted in the popup). NEVER connects unauthenticated.
+ *
+ * MV3: connection objects are per-worker-lifetime only; all durable state (pairing token)
+ * lives in `chrome.storage.local` and is re-read on every connection attempt.
  */
 const NATIVE_HOST = "rosie_bridge";
 const BRIDGE_URL = "ws://127.0.0.1:7879/bridge";
 const ALARM_NAME = "rosie-bridge-keepalive";
+const TOKEN_KEY = "rosieBridgeToken";
+const TOKEN_RE = /^[A-Za-z0-9._~-]{16,64}$/;
 const api = typeof browser !== "undefined" ? browser : chrome;
 
 let nativePort = null;
 let ws = null;
 let reconnectTimer = null;
 let bridgeHost = "";
+let wsConnecting = false;
 
 async function detectBridgeHost() {
   if (bridgeHost) return bridgeHost;
@@ -382,17 +390,70 @@ function scheduleReconnect(delayMs) {
   }, delayMs);
 }
 
-function connectWebSocket() {
+function isValidToken(tok) {
+  return typeof tok === "string" && TOKEN_RE.test(tok);
+}
+
+async function loadPairingToken() {
+  try {
+    if (!api.storage || !api.storage.local) return "";
+    const got = await api.storage.local.get(TOKEN_KEY);
+    const tok = got ? got[TOKEN_KEY] : "";
+    return isValidToken(tok) ? tok : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+async function storePairingToken(tok) {
+  if (!isValidToken(tok)) return false;
+  try {
+    if (!api.storage || !api.storage.local) return false;
+    await api.storage.local.set({ [TOKEN_KEY]: tok });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/* Messages originating from the native host itself (not RPCs from Rosie). */
+function handleNativeControl(msg) {
+  if (msg && msg.event === "pair_token") {
+    storePairingToken(String(msg.token || ""));
+    return true;
+  }
+  return false;
+}
+
+async function connectWebSocket() {
+  if (nativePort) return;
+  if (wsConnecting) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  wsConnecting = true;
+  let token = "";
+  try {
+    token = await loadPairingToken();
+  } finally {
+    wsConnecting = false;
+  }
+  /* C-01: NEVER connect unauthenticated. Without a stored pairing token, stay idle until the
+   * native host provisions one or the user pastes it in the popup (storage.onChanged). */
+  if (!token) return;
+  if (nativePort) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
   try {
-    const sock = new WebSocket(BRIDGE_URL);
+    const sock = new WebSocket(BRIDGE_URL + "?token=" + encodeURIComponent(token));
     ws = sock;
 
     sock.addEventListener("open", async () => {
       const host = await detectBridgeHost();
-      sendJson({ event: "hello", client: "rosie-mv3-bridge", host });
+      if (ws === sock && sock.readyState === WebSocket.OPEN) {
+        sock.send(JSON.stringify({ event: "hello", client: "rosie-mv3-bridge", client_id: "rosie-mv3-bridge", host, token }));
+      }
     });
 
     sock.addEventListener("message", (ev) => {
@@ -417,26 +478,41 @@ function connectWebSocket() {
   }
 }
 
+function closeWebSocket() {
+  if (!ws) return;
+  const sock = ws;
+  ws = null;
+  try { sock.close(); } catch (_) {}
+}
+
 function connect() {
   if (nativePort) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
 
-  /* 1) Preferred: Native Messaging (bypasses Firefox 162+ HTTPS-First / Mixed-Content ws:// upgrade!) */
+  /* 1) Preferred: authenticated Native Messaging host */
   if (api.runtime && typeof api.runtime.connectNative === "function") {
     try {
       const port = api.runtime.connectNative(NATIVE_HOST);
       nativePort = port;
-      detectBridgeHost().then((host) => {
-        if (nativePort === port) sendJson({ event: "hello", client: "rosie-mv3-bridge", host });
-      });
+      closeWebSocket();
+      (async () => {
+        const host = await detectBridgeHost();
+        if (nativePort === port) {
+          sendJson({ event: "hello", client: "rosie-mv3-bridge", client_id: "rosie-mv3-bridge", host });
+        }
+      })();
       port.onMessage.addListener((msg) => {
-        if (msg && typeof msg === "object") handleRpc(msg);
+        if (!msg || typeof msg !== "object") return;
+        if (handleNativeControl(msg)) return;
+        /* Native transport is authenticated: drop any parallel WS fallback socket. */
+        if (ws) closeWebSocket();
+        handleRpc(msg);
       });
       port.onDisconnect.addListener(() => {
         if (nativePort === port) nativePort = null;
-        /* If native host failed to launch (not installed), fall back to direct WebSocket */
+        /* Native host unavailable: fall back to WS ONLY if a pairing token is stored. */
         connectWebSocket();
       });
       return;
@@ -445,8 +521,57 @@ function connect() {
     }
   }
 
-  /* 2) Fallback: Direct localhost WebSocket */
+  /* 2) Fallback: token-authenticated localhost WebSocket */
   connectWebSocket();
+}
+
+/* Popup (`popup.js`) pairing: store a pasted token & report status. */
+if (api.runtime && api.runtime.onMessage && typeof api.runtime.onMessage.addListener === "function") {
+  api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!message || typeof message !== "object") return false;
+    if (sender && sender.tab) return false; /* only extension pages, never content scripts */
+    if (message.type === "rosie_pair_set") {
+      (async () => {
+        const ok = await storePairingToken(String(message.token || "").trim());
+        if (ok) {
+          closeWebSocket();
+          connect();
+        }
+        sendResponse({ ok });
+      })();
+      return true;
+    }
+    if (message.type === "rosie_pair_clear") {
+      (async () => {
+        try { if (api.storage && api.storage.local) await api.storage.local.remove(TOKEN_KEY); } catch (_) {}
+        closeWebSocket();
+        sendResponse({ ok: true });
+      })();
+      return true;
+    }
+    if (message.type === "rosie_pair_status") {
+      (async () => {
+        const tok = await loadPairingToken();
+        sendResponse({
+          ok: true,
+          paired: Boolean(tok),
+          transport: nativePort ? "native" : ((ws && ws.readyState === WebSocket.OPEN) ? "websocket" : "none"),
+        });
+      })();
+      return true;
+    }
+    return false;
+  });
+}
+
+/* Reconnect as soon as a pairing token is provisioned / changed. */
+if (api.storage && api.storage.onChanged && typeof api.storage.onChanged.addListener === "function") {
+  api.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes && changes[TOKEN_KEY]) {
+      closeWebSocket();
+      connect();
+    }
+  });
 }
 
 /* Keep MV3 worker awake and auto-reconnect cleanly when Rosie daemon starts/restarts */

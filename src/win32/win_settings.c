@@ -204,6 +204,16 @@ typedef struct {
     RosieMutex                probe_mu;
     bool                      probe_inflight;
     char                      probe_status[160];
+    HANDLE                    probe_thread;   /* joined on teardown (never detached) */
+    /* Off-UI-thread cached-model disk scan / removal (guarded by probe_mu). */
+    HANDLE                    models_thread;
+    bool                      models_busy;
+    bool                      models_valid;
+    int                       models_cnt;
+    uint64_t                  models_bytes;
+    int64_t                   models_scan_us;
+    char                      models_msg[128];
+    char                      cached_local_ip[64];
     RosieWinSettingsChangedFn on_changed;
     void                     *on_changed_ud;
 
@@ -692,23 +702,97 @@ static DWORD WINAPI win_probe_thread(LPVOID arg) {
     RosieRemoteProbeResult res;
     rosie_remote_probe(&pj->params, 2500, &res);
 
-    if (g_settings == pj->s) {
-        rosie_mutex_lock(&pj->s->probe_mu);
-        if (res.ok) {
-            snprintf(pj->s->probe_status, sizeof(pj->s->probe_status),
-                     "Connected  \xC2\xB7  %s  \xC2\xB7  %.1f ms  \xC2\xB7  %s",
-                     res.tls_version[0] ? res.tls_version : "TLSv1.3",
-                     res.rtt_ms,
-                     res.server_model[0] ? res.server_model : "Rosie");
-        } else {
-            snprintf(pj->s->probe_status, sizeof(pj->s->probe_status),
-                     "Offline  \xC2\xB7  %s", res.error[0] ? res.error : "Cannot reach server");
-        }
-        pj->s->probe_inflight = false;
-        rosie_mutex_unlock(&pj->s->probe_mu);
+    /* `pj->s` stays alive until settings_finish_destroy() joins this thread. */
+    rosie_mutex_lock(&pj->s->probe_mu);
+    if (res.ok) {
+        snprintf(pj->s->probe_status, sizeof(pj->s->probe_status),
+                 "Connected  \xC2\xB7  %s  \xC2\xB7  %.1f ms  \xC2\xB7  %s",
+                 res.tls_version[0] ? res.tls_version : "TLSv1.3",
+                 res.rtt_ms,
+                 res.server_model[0] ? res.server_model : "Rosie");
+    } else {
+        snprintf(pj->s->probe_status, sizeof(pj->s->probe_status),
+                 "Offline  \xC2\xB7  %s", res.error[0] ? res.error : "Cannot reach server");
     }
+    pj->s->probe_inflight = false;
+    rosie_mutex_unlock(&pj->s->probe_mu);
     free(pj);
     return 0;
+}
+
+/* Close a finished worker handle (non-blocking). Returns true if the slot is free. */
+static bool reap_finished_thread(HANDLE *th) {
+    if (!th || !*th) return true;
+    if (WaitForSingleObject(*th, 0) == WAIT_OBJECT_0) {
+        CloseHandle(*th);
+        *th = NULL;
+        return true;
+    }
+    return false;
+}
+
+static void join_thread(HANDLE *th) {
+    if (!th || !*th) return;
+    WaitForSingleObject(*th, INFINITE);
+    CloseHandle(*th);
+    *th = NULL;
+}
+
+typedef struct {
+    WinSettings *s;
+    bool         remove;
+} WinModelsJob;
+
+static DWORD WINAPI win_models_thread(LPVOID arg) {
+    WinModelsJob *mj = (WinModelsJob *)arg;
+    WinSettings *s = mj->s;
+    char msg[128] = "";
+    if (mj->remove) {
+        uint64_t freed = 0;
+        int n = rosie_hw_models_remove_local(&freed);
+        snprintf(msg, sizeof(msg),
+                 n > 0 ? "Removed %d file(s)  \xC2\xB7  Freed %.2f GB" : "No local cached GGUFs found",
+                 n, (double)freed / (1024.0 * 1024.0 * 1024.0));
+    }
+    int cnt = 0;
+    uint64_t bytes = rosie_hw_models_disk_bytes(&cnt);
+
+    rosie_mutex_lock(&s->probe_mu);
+    s->models_cnt     = cnt;
+    s->models_bytes   = bytes;
+    s->models_valid   = true;
+    s->models_scan_us = rosie_time_monotonic_us();
+    if (mj->remove) rosie_strlcpy(s->models_msg, msg, sizeof(s->models_msg));
+    s->models_busy    = false;
+    rosie_mutex_unlock(&s->probe_mu);
+    free(mj);
+    return 0;
+}
+
+/* Launch blocking filesystem scan / VRAM-model removal OFF the Win32 UI thread. */
+static void win_start_models_job(WinSettings *s, bool remove) {
+    if (!s || s->closing) return;
+    rosie_mutex_lock(&s->probe_mu);
+    bool busy = s->models_busy;
+    rosie_mutex_unlock(&s->probe_mu);
+    if (busy || !reap_finished_thread(&s->models_thread)) return;
+
+    WinModelsJob *mj = (WinModelsJob *)calloc(1, sizeof(*mj));
+    if (!mj) return;
+    mj->s = s;
+    mj->remove = remove;
+    rosie_mutex_lock(&s->probe_mu);
+    s->models_busy = true;
+    if (remove) rosie_strlcpy(s->models_msg, "Removing cached GGUFs\xE2\x80\xA6", sizeof(s->models_msg));
+    rosie_mutex_unlock(&s->probe_mu);
+
+    s->models_thread = CreateThread(NULL, 0, win_models_thread, mj, 0, NULL);
+    if (!s->models_thread) {
+        free(mj);
+        rosie_mutex_lock(&s->probe_mu);
+        s->models_busy = false;
+        rosie_mutex_unlock(&s->probe_mu);
+    }
 }
 
 static void win_start_remote_probe(WinSettings *s) {
@@ -721,14 +805,21 @@ static void win_start_remote_probe(WinSettings *s) {
         return;
     }
     rosie_mutex_lock(&s->probe_mu);
-    if (s->probe_inflight) { rosie_mutex_unlock(&s->probe_mu); return; }
+    if (s->probe_inflight || s->closing) { rosie_mutex_unlock(&s->probe_mu); return; }
     s->probe_inflight = true;
     snprintf(s->probe_status, sizeof(s->probe_status), "Testing TLS 1.3 -> %s:%d ...",
              s->cfg->remote_host, s->cfg->remote_port > 0 ? s->cfg->remote_port : 7878);
     rosie_mutex_unlock(&s->probe_mu);
+    /* Previous probe finished (probe_inflight == false) -> its handle is safe to close. */
+    join_thread(&s->probe_thread);
 
     WinProbeJob *pj = (WinProbeJob *)calloc(1, sizeof(*pj));
-    if (!pj) return;
+    if (!pj) {
+        rosie_mutex_lock(&s->probe_mu);
+        s->probe_inflight = false;
+        rosie_mutex_unlock(&s->probe_mu);
+        return;
+    }
     pj->s = s;
     rosie_strlcpy(pj->params.host, s->cfg->remote_host, sizeof(pj->params.host));
     pj->params.port = s->cfg->remote_port > 0 ? s->cfg->remote_port : 7878;
@@ -738,8 +829,14 @@ static void win_start_remote_probe(WinSettings *s) {
     pj->params.codec_pref = s->cfg->remote_codec;
 
     HANDLE th = CreateThread(NULL, 0, win_probe_thread, pj, 0, NULL);
-    if (th) CloseHandle(th);
-    else free(pj);
+    if (th) {
+        s->probe_thread = th;
+    } else {
+        free(pj);
+        rosie_mutex_lock(&s->probe_mu);
+        s->probe_inflight = false;
+        rosie_mutex_unlock(&s->probe_mu);
+    }
 }
 
 static void win_paste_and_pair(WinSettings *s) {
@@ -982,11 +1079,8 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
         case WOID_REMOVE_MODELS: {
             int idx = iclamp((int)lrint(raw_val), 0, 1);
             if (idx == 1) {
-                uint64_t freed = 0;
-                int n = rosie_hw_models_remove_local(&freed);
-                snprintf(s->net_action_msg, sizeof(s->net_action_msg),
-                         n > 0 ? "Removed %d file(s)  \xC2\xB7  Freed %.2f GB" : "No local cached GGUFs found",
-                         n, (double)freed / (1024.0 * 1024.0 * 1024.0));
+                /* Blocking multi-GB unlink walk runs on a joined worker, never the UI thread. */
+                win_start_models_job(s, true);
             }
             break;
         }
@@ -1521,14 +1615,21 @@ static void settings_render_frame(WinSettings *s) {
             rosie_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
         } else if (opt->id == WOID_REMOVE_MODELS) {
             char sp[128];
-            if (s->net_action_msg[0]) {
-                rosie_strlcpy(sp, s->net_action_msg, sizeof(sp));
-            } else {
-                int cnt = 0;
-                uint64_t bytes = rosie_hw_models_disk_bytes(&cnt);
+            bool need_scan = false;
+            rosie_mutex_lock(&s->probe_mu);
+            if (s->models_msg[0]) {
+                rosie_strlcpy(sp, s->models_msg, sizeof(sp));
+            } else if (s->models_valid) {
                 snprintf(sp, sizeof(sp), "%d cached GGUF(s)  \xC2\xB7  %.2f GB",
-                         cnt, (double)bytes / (1024.0 * 1024.0 * 1024.0));
+                         s->models_cnt, (double)s->models_bytes / (1024.0 * 1024.0 * 1024.0));
+            } else {
+                rosie_strlcpy(sp, "Scanning cached GGUFs\xE2\x80\xA6", sizeof(sp));
             }
+            /* Cached result (refreshed every 5 s off-thread) instead of a 144 Hz filesystem walk. */
+            need_scan = !s->models_busy &&
+                        (!s->models_valid || (rosie_time_monotonic_us() - s->models_scan_us) > 5000000LL);
+            rosie_mutex_unlock(&s->probe_mu);
+            if (need_scan) win_start_models_job(s, false);
             rosie_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f, 0.94f, 0.97f, 0.99f, ea, true);
         } else if (opt->id == WOID_PAIR_HOST) {
             if (!s->pair_qr_valid) win_settings_refresh_pair_qr(s);
@@ -1575,8 +1676,7 @@ static void settings_render_frame(WinSettings *s) {
             rosie_gpu_draw_text(s->gpu, line, opt_cx, prev_y, 0, 16.0f, 600, 1.0f, 0.0f,
                                 has_p ? (float)ac.r : 0.94f, has_p ? (float)ac.g : 0.97f, has_p ? (float)ac.b : 0.99f, ea, true);
         } else if (opt->id == WOID_SRV_ENABLED || opt->id == WOID_SRV_PORT) {
-            char ip[64] = "127.0.0.1";
-            rosie_net_local_ipv4(ip, sizeof(ip));
+            const char *ip = s->cached_local_ip[0] ? s->cached_local_ip : "127.0.0.1";
             char sp[160];
             bool en = s->cfg && s->cfg->server_enabled;
             if (en) {
@@ -1863,9 +1963,13 @@ static void settings_reposition(WinSettings *s) {
 static void settings_finish_destroy(WinSettings *s) {
     if (!s) return;
     if (g_settings == s) g_settings = NULL;
+    s->closing = true;
     custom_theme_flush_save(s);
     cap_tuner_flush_save(s);
     if (s->mic_stream) { rosie_win_audio_stop(s->mic_stream); s->mic_stream = NULL; }
+    /* Join every worker that holds `s` (zero detached threads outliving teardown). */
+    join_thread(&s->probe_thread);
+    join_thread(&s->models_thread);
     HWND prev_fg = s->prev_fg;
     RosieWinSettingsChangedFn on_changed = s->on_changed;
     void *on_changed_ud = s->on_changed_ud;
@@ -2221,6 +2325,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
 bool rosie_win_settings_is_open(void) { return g_settings != NULL; }
 void rosie_win_settings_request_close(void) { if (g_settings) settings_begin_close(g_settings); }
+void rosie_win_settings_close_sync(void) { if (g_settings) settings_finish_destroy(g_settings); }
 
 bool rosie_win_settings_open(
     HINSTANCE hinst, RosieConfig *cfg, const char *config_path,
@@ -2242,6 +2347,8 @@ bool rosie_win_settings_open(
     s->on_changed_ud = userdata;
     rosie_strlcpy(s->active_lang, (active_lang && *active_lang) ? active_lang : "en", sizeof(s->active_lang));
     rosie_strlcpy(s->active_mic,  (active_mic  && *active_mic)  ? active_mic  : "",   sizeof(s->active_mic));
+    rosie_strlcpy(s->cached_local_ip, "127.0.0.1", sizeof(s->cached_local_ip));
+    rosie_net_local_ipv4(s->cached_local_ip, sizeof(s->cached_local_ip));
 
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -2255,7 +2362,7 @@ bool rosie_win_settings_open(
     s->hwnd = CreateWindowExW(ex, L"RosieWinGpuSettingsClass", L"Rosie Settings",
                               WS_POPUP, 0, 0, SET_SURF_W, SET_SURF_H,
                               NULL, NULL, hinst, NULL);
-    if (!s->hwnd) { free(s); return false; }
+    if (!s->hwnd) { rosie_mutex_destroy(&s->probe_mu); free(s); return false; }
     SetWindowLongPtrW(s->hwnd, GWLP_USERDATA, (LONG_PTR)s);
 
     s->logical_w = SET_SURF_W;

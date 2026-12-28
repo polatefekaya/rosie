@@ -1,6 +1,13 @@
 /* Pure C17 Native Model Context Protocol (MCP) Client Implementation. */
 #ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
+#  ifdef __linux__
+#    ifndef _GNU_SOURCE
+#      define _GNU_SOURCE
+#    endif
+#  endif
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
 #endif
 
 #include "core/rosie_mcp.h"
@@ -19,6 +26,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#ifdef __linux__
+#  include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -45,24 +55,224 @@ struct RosieMcpClient {
 
 /* ---------- Pure JSON Helpers for MCP JSON-RPC 2.0 ---------- */
 
-static const char *mcp_find_key_in(const char *s, const char *end, const char *key) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    size_t plen = strlen(pat);
-    const char *p = s;
-    while (p && (!end || p < end)) {
-        const char *hit = strstr(p, pat);
-        if (!hit || (end && hit >= end)) return NULL;
-        const char *q = hit + plen;
-        while (*q && (!end || q < end) && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
-        if (*q == ':') {
-            q++;
-            while (*q && (!end || q < end) && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
-            return q;
+/* Skip a JSON string starting at `*p == '"'`, handling backslash escapes safely.
+ * Returns pointer to closing '"' or NULL if unterminated. */
+static const char *mcp_skip_json_str(const char *p, const char *end) {
+    if (!p || *p != '"') return NULL;
+    p++;
+    while (*p && (!end || p < end)) {
+        if (*p == '\\') {
+            p++;
+            if (!*p || (end && p >= end)) return NULL;
+            p++;
+            continue;
         }
-        p = hit + 1;
+        if (*p == '"') return p;
+        p++;
     }
     return NULL;
+}
+
+/* Structural key finder that respects JSON string boundaries (never matches keys inside string values). */
+static const char *mcp_find_key_in(const char *s, const char *end, const char *key) {
+    if (!s || !key || !*key) return NULL;
+    size_t klen = strlen(key);
+    const char *p = s;
+    while (*p && (!end || p < end)) {
+        if (*p == '"') {
+            const char *q_end = mcp_skip_json_str(p, end);
+            if (!q_end) return NULL;
+            const char *after = q_end + 1;
+            while (*after && (!end || after < end) &&
+                   (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n')) {
+                after++;
+            }
+            if ((!end || after < end) && *after == ':') {
+                size_t slen = (size_t)(q_end - (p + 1));
+                if (slen == klen && memcmp(p + 1, key, klen) == 0) {
+                    after++;
+                    while (*after && (!end || after < end) &&
+                           (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n')) {
+                        after++;
+                    }
+                    return after;
+                }
+            }
+            p = q_end + 1;
+            continue;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+/* Strict RFC 8259 validator for a single JSON object with ZERO unescaped control chars / newlines
+ * (prevents JSON-RPC newline/object injection onto MCP stdio transport). */
+static const char *mcp_validate_json_value(const char *p, int depth);
+
+static const char *mcp_skip_ws_no_nl(const char *p) {
+    while (*p == ' ' || *p == '\t') p++;
+    return p;
+}
+
+static const char *mcp_validate_json_string(const char *p) {
+    if (*p != '"') return NULL;
+    p++;
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20u) return NULL; /* Reject raw control chars incl. \r and \n */
+        if (c == '"') return p + 1;
+        if (c == '\\') {
+            p++;
+            switch (*p) {
+            case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't':
+                p++;
+                break;
+            case 'u':
+                for (int i = 1; i <= 4; i++) {
+                    if (!isxdigit((unsigned char)p[i])) return NULL;
+                }
+                p += 5;
+                break;
+            default:
+                return NULL;
+            }
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+
+static const char *mcp_validate_json_value(const char *p, int depth) {
+    if (!p || depth > 32) return NULL;
+    p = mcp_skip_ws_no_nl(p);
+    if (*p == '"') return mcp_validate_json_string(p);
+    if (*p == '{') {
+        p = mcp_skip_ws_no_nl(p + 1);
+        if (*p == '}') return p + 1;
+        for (;;) {
+            p = mcp_skip_ws_no_nl(p);
+            p = mcp_validate_json_string(p);
+            if (!p) return NULL;
+            p = mcp_skip_ws_no_nl(p);
+            if (*p != ':') return NULL;
+            p = mcp_validate_json_value(p + 1, depth + 1);
+            if (!p) return NULL;
+            p = mcp_skip_ws_no_nl(p);
+            if (*p == '}') return p + 1;
+            if (*p != ',') return NULL;
+            p++;
+        }
+    }
+    if (*p == '[') {
+        p = mcp_skip_ws_no_nl(p + 1);
+        if (*p == ']') return p + 1;
+        for (;;) {
+            p = mcp_validate_json_value(p, depth + 1);
+            if (!p) return NULL;
+            p = mcp_skip_ws_no_nl(p);
+            if (*p == ']') return p + 1;
+            if (*p != ',') return NULL;
+            p++;
+        }
+    }
+    if (strncmp(p, "true", 4) == 0)  return p + 4;
+    if (strncmp(p, "false", 5) == 0) return p + 5;
+    if (strncmp(p, "null", 4) == 0)  return p + 4;
+    if (*p == '-' || isdigit((unsigned char)*p)) {
+        if (*p == '-') p++;
+        if (*p == '0') {
+            p++;
+        } else if (*p >= '1' && *p <= '9') {
+            while (isdigit((unsigned char)*p)) p++;
+        } else {
+            return NULL;
+        }
+        if (*p == '.') {
+            p++;
+            if (!isdigit((unsigned char)*p)) return NULL;
+            while (isdigit((unsigned char)*p)) p++;
+        }
+        if (*p == 'e' || *p == 'E') {
+            p++;
+            if (*p == '+' || *p == '-') p++;
+            if (!isdigit((unsigned char)*p)) return NULL;
+            while (isdigit((unsigned char)*p)) p++;
+        }
+        return p;
+    }
+    return NULL;
+}
+
+static bool mcp_validate_single_json_object(const char *s) {
+    if (!s) return false;
+    /* Reject any raw control characters (especially \r, \n) anywhere in args_json. */
+    for (const char *c = s; *c; c++) {
+        unsigned char uc = (unsigned char)*c;
+        if (uc < 0x20u && uc != '\t') return false;
+    }
+    const char *p = mcp_skip_ws_no_nl(s);
+    if (*p != '{') return false;
+    const char *end = mcp_validate_json_value(p, 0);
+    if (!end) return false;
+    end = mcp_skip_ws_no_nl(end);
+    return *end == '\0';
+}
+
+/* Structurally match top-level JSON-RPC 2.0 `"id"` (exact integer or string equality,
+ * NEVER substring matching like `strstr(..., "\"id\":1")` which false-matches `10` or body text!). */
+static bool mcp_json_top_level_id_matches(const char *line, uint32_t expected_id) {
+    if (!line) return false;
+    const char *p = line;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '{') return false;
+    p++;
+    int depth = 1;
+    while (*p && depth > 0) {
+        if (*p == '"') {
+            const char *q_end = mcp_skip_json_str(p, NULL);
+            if (!q_end) return false;
+            if (depth == 1) {
+                const char *after = q_end + 1;
+                while (*after && isspace((unsigned char)*after)) after++;
+                if (*after == ':') {
+                    size_t klen = (size_t)(q_end - (p + 1));
+                    after++;
+                    while (*after && isspace((unsigned char)*after)) after++;
+                    if (klen == 2u && memcmp(p + 1, "id", 2) == 0) {
+                        char want[32];
+                        int wn = snprintf(want, sizeof(want), "%u", expected_id);
+                        if (wn <= 0) return false;
+                        size_t wlen = (size_t)wn;
+                        if (*after == '"') {
+                            /* Quoted string id: exact match `"<expected_id>"` */
+                            const char *v_end = mcp_skip_json_str(after, NULL);
+                            if (!v_end) return false;
+                            return (size_t)(v_end - (after + 1)) == wlen &&
+                                   memcmp(after + 1, want, wlen) == 0;
+                        }
+                        if (isdigit((unsigned char)*after)) {
+                            /* Integer id: exact match followed by delimiter (not another digit!) */
+                            if (strncmp(after, want, wlen) != 0) return false;
+                            char next = after[wlen];
+                            return next == ',' || next == '}' || next == ' ' ||
+                                   next == '\t' || next == '\r' || next == '\n' || next == '\0';
+                        }
+                        return false;
+                    }
+                    p = after;
+                    continue;
+                }
+            }
+            p = q_end + 1;
+            continue;
+        }
+        if (*p == '{' || *p == '[') depth++;
+        else if (*p == '}' || *p == ']') depth--;
+        p++;
+    }
+    return false;
 }
 
 static bool mcp_read_json_str(const char *val, const char *end, char *out, size_t cap) {
@@ -152,19 +362,18 @@ uint32_t rosie_mcp_parse_tools_list_json(const char *json, RosieMcpTool *out, ui
                         if (*q == '}' || *q == ']') { if (depth > 0) depth--; q++; continue; }
                         if (*q == '"' && depth == 0) {
                             char pname[48] = "";
-                            if (mcp_read_json_str(q, pend, pname, sizeof(pname)) && pname[0]) {
-                                const char *after = strchr(q + 1, '"');
-                                if (after) {
-                                    const char *col = after + 1;
-                                    while (col < pend && isspace((unsigned char)*col)) col++;
-                                    if (col < pend && *col == ':') {
-                                        if (hint.len > 0u) rosie_str_append(&hint, ", ");
-                                        rosie_str_append(&hint, pname);
-                                    }
-                                    q = after + 1;
-                                    continue;
+                            const char *after = mcp_skip_json_str(q, pend);
+                            if (after && mcp_read_json_str(q, pend, pname, sizeof(pname)) && pname[0]) {
+                                const char *col = after + 1;
+                                while (col < pend && isspace((unsigned char)*col)) col++;
+                                if (col < pend && *col == ':') {
+                                    if (hint.len > 0u) rosie_str_append(&hint, ", ");
+                                    rosie_str_append(&hint, pname);
                                 }
+                                q = after + 1;
+                                continue;
                             }
+                            if (after) { q = after + 1; continue; }
                         }
                         q++;
                     }
@@ -263,9 +472,6 @@ static bool mcp_read_response_id(RosieMcpClient *c, uint32_t expected_id,
     out[0] = '\0';
     if (timeout_ms <= 0) timeout_ms = 3000;
     int64_t deadline = rosie_time_monotonic_us() + (int64_t)timeout_ms * 1000LL;
-    char id_pat1[32], id_pat2[32];
-    snprintf(id_pat1, sizeof(id_pat1), "\"id\":%u", expected_id);
-    snprintf(id_pat2, sizeof(id_pat2), "\"id\": %u", expected_id);
 
     while (rosie_time_monotonic_us() < deadline) {
         /* Scan already buffered lines first */
@@ -281,7 +487,7 @@ static bool mcp_read_response_id(RosieMcpClient *c, uint32_t expected_id,
             c->rx_len = rem;
             c->rx_buf[c->rx_len] = '\0';
 
-            if (strstr(line, id_pat1) || strstr(line, id_pat2)) {
+            if (mcp_json_top_level_id_matches(line, expected_id)) {
                 rosie_strlcpy(out, line, out_cap);
                 return true;
             }
@@ -329,6 +535,44 @@ static bool mcp_read_response_id(RosieMcpClient *c, uint32_t expected_id,
     return false;
 }
 
+#ifdef _WIN32
+/* Proper Microsoft CommandLineToArgvW-compatible argv quoting (handles spaces, tabs, quotes, backslashes). */
+static bool mcp_win32_append_quoted_arg(RosieStr *cmd, const char *arg) {
+    if (cmd->len > 0u && !rosie_str_append_char(cmd, ' ')) return false;
+    bool need_quotes = (*arg == '\0');
+    for (const char *p = arg; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '"' || *p == '\n' || *p == '\v') {
+            need_quotes = true;
+            break;
+        }
+    }
+    if (!need_quotes) return rosie_str_append(cmd, arg);
+    if (!rosie_str_append_char(cmd, '"')) return false;
+    size_t bs = 0u;
+    for (const char *p = arg; *p; p++) {
+        if (*p == '\\') {
+            bs++;
+        } else if (*p == '"') {
+            for (size_t i = 0u; i < bs * 2u + 1u; i++) {
+                if (!rosie_str_append_char(cmd, '\\')) return false;
+            }
+            if (!rosie_str_append_char(cmd, '"')) return false;
+            bs = 0u;
+        } else {
+            for (size_t i = 0u; i < bs; i++) {
+                if (!rosie_str_append_char(cmd, '\\')) return false;
+            }
+            bs = 0u;
+            if (!rosie_str_append_char(cmd, *p)) return false;
+        }
+    }
+    for (size_t i = 0u; i < bs * 2u; i++) {
+        if (!rosie_str_append_char(cmd, '\\')) return false;
+    }
+    return rosie_str_append_char(cmd, '"');
+}
+#endif
+
 RosieMcpClient *rosie_mcp_connect_stdio(const char *server_name,
                                         const char *const *argv,
                                         int timeout_ms) {
@@ -360,11 +604,13 @@ RosieMcpClient *rosie_mcp_connect_stdio(const char *server_name,
     RosieStr cmd;
     rosie_str_init(&cmd, 256u);
     for (int i = 0; argv[i]; i++) {
-        if (i > 0) rosie_str_append_char(&cmd, ' ');
-        bool has_sp = (strchr(argv[i], ' ') != NULL);
-        if (has_sp) rosie_str_append_char(&cmd, '"');
-        rosie_str_append(&cmd, argv[i]);
-        if (has_sp) rosie_str_append_char(&cmd, '"');
+        if (!mcp_win32_append_quoted_arg(&cmd, argv[i])) {
+            rosie_str_clear(&cmd);
+            CloseHandle(in_rd); CloseHandle(in_wr);
+            CloseHandle(out_rd); CloseHandle(out_wr);
+            free(c);
+            return NULL;
+        }
     }
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
@@ -393,11 +639,25 @@ RosieMcpClient *rosie_mcp_connect_stdio(const char *server_name,
     c->h_out_rd = out_rd;
 #else
     int p_in[2] = { -1, -1 }, p_out[2] = { -1, -1 };
-    if (pipe(p_in) != 0 || pipe(p_out) != 0) {
+#if defined(__linux__) && defined(O_CLOEXEC)
+    if (pipe2(p_in, O_CLOEXEC) != 0 || pipe2(p_out, O_CLOEXEC) != 0)
+#else
+    if (pipe(p_in) != 0 || pipe(p_out) != 0)
+#endif
+    {
         if (p_in[0] >= 0) { close(p_in[0]); close(p_in[1]); }
+        if (p_out[0] >= 0) { close(p_out[0]); close(p_out[1]); }
         free(c);
         return NULL;
     }
+#if !(defined(__linux__) && defined(O_CLOEXEC))
+    for (int i = 0; i < 2; i++) {
+        int fl1 = fcntl(p_in[i], F_GETFD);
+        if (fl1 >= 0) (void)fcntl(p_in[i], F_SETFD, fl1 | FD_CLOEXEC);
+        int fl2 = fcntl(p_out[i], F_GETFD);
+        if (fl2 >= 0) (void)fcntl(p_out[i], F_SETFD, fl2 | FD_CLOEXEC);
+    }
+#endif
     pid_t pid = fork();
     if (pid < 0) {
         close(p_in[0]); close(p_in[1]);
@@ -406,14 +666,22 @@ RosieMcpClient *rosie_mcp_connect_stdio(const char *server_name,
         return NULL;
     }
     if (pid == 0) {
-        close(p_in[1]);
-        close(p_out[0]);
         (void)dup2(p_in[0], STDIN_FILENO);
         (void)dup2(p_out[1], STDOUT_FILENO);
-        close(p_in[0]);
-        close(p_out[1]);
         int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { (void)dup2(devnull, STDERR_FILENO); close(devnull); }
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        /* Close all inherited FDs >= 3 (incl. pipes, TLS sockets, audit FDs) before execvp(). */
+#if defined(__linux__) && defined(__NR_close_range)
+        if (syscall(__NR_close_range, 3u, ~0u, 0u) != 0)
+#endif
+        {
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 3L || max_fd > 4096L) max_fd = 4096L;
+            for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+        }
         char *args[32];
         int n = 0;
         while (argv[n] && n < 31) { args[n] = (char *)argv[n]; n++; }
@@ -497,18 +765,29 @@ bool rosie_mcp_call_tool(RosieMcpClient *c, const char *tool_name, const char *a
                          char *out, size_t out_cap, int timeout_ms) {
     if (!c || !c->connected || !tool_name || !*tool_name || !out || out_cap == 0u) return false;
     out[0] = '\0';
-    const char *args = (args_json && *args_json) ? args_json : "{}";
-    while (*args && isspace((unsigned char)*args)) args++;
-    if (*args != '{') args = "{}";
+    /* Reject control characters/newlines in tool_name (JSON-RPC framing safety). */
+    for (const char *p = tool_name; *p; p++) {
+        if ((unsigned char)*p < 0x20u) return false;
+    }
+    const char *args = "{}";
+    if (args_json && *args_json) {
+        if (!mcp_validate_single_json_object(args_json)) {
+            return false; /* Reject malformed or newline/object-injected arguments! */
+        }
+        args = args_json;
+    }
 
     uint32_t id = c->next_id++;
     RosieStr req;
     rosie_str_init(&req, 256u);
-    rosie_str_append_fmt(&req, "{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"tools/call\",\"params\":{\"name\":\"", id);
-    rosie_json_append_escaped(&req, tool_name);
-    rosie_str_append(&req, "\",\"arguments\":");
-    rosie_str_append(&req, args);
-    rosie_str_append(&req, "}}");
+    if (!rosie_str_append_fmt(&req, "{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"tools/call\",\"params\":{\"name\":\"", id) ||
+        !rosie_json_append_escaped(&req, tool_name) ||
+        !rosie_str_append(&req, "\",\"arguments\":") ||
+        !rosie_str_append(&req, args) ||
+        !rosie_str_append(&req, "}}")) {
+        rosie_str_clear(&req);
+        return false;
+    }
 
     char resp[8192] = "";
     bool ok = mcp_write_line(c, req.data) &&

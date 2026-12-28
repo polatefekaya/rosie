@@ -27,8 +27,11 @@ typedef struct {
     const char            *node_name;
 } PwSoundJob;
 
-static pthread_mutex_t g_pw_init_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool            g_pw_sfx_init = false;
+static pthread_once_t g_pw_init_once = PTHREAD_ONCE_INIT;
+
+static void pw_init_once_cb(void) {
+    pw_init(NULL, NULL);
+}
 
 static void on_sfx_process(void *userdata) {
     PwSoundJob *job = (PwSoundJob *)userdata;
@@ -39,8 +42,16 @@ static void on_sfx_process(void *userdata) {
     if (buf && buf->n_datas > 0 && buf->datas[0].data != NULL) {
         float *dst = (float *)buf->datas[0].data;
         uint32_t max_frames = buf->datas[0].maxsize / (uint32_t)sizeof(float);
-        if (max_frames > 1024) max_frames = 1024;
-        if (max_frames == 0)   max_frames = 256;
+        if (max_frames == 0u) {
+            if (buf->datas[0].chunk) {
+                buf->datas[0].chunk->offset = 0;
+                buf->datas[0].chunk->stride = (int32_t)sizeof(float);
+                buf->datas[0].chunk->size   = 0;
+            }
+            pw_stream_queue_buffer(job->stream, b);
+            return;
+        }
+        if (max_frames > 1024u) max_frames = 1024u;
 
         bool cancelled = (job->cancel && atomic_load(job->cancel));
         size_t rem  = (!cancelled && job->pos < job->total) ? (job->total - job->pos) : 0u;
@@ -73,12 +84,7 @@ static const struct pw_stream_events kSfxEvents = {
 };
 
 static bool pw_run_job_sync(PwSoundJob *job) {
-    pthread_mutex_lock(&g_pw_init_mu);
-    if (!g_pw_sfx_init) {
-        pw_init(NULL, NULL);
-        g_pw_sfx_init = true;
-    }
-    pthread_mutex_unlock(&g_pw_init_mu);
+    (void)pthread_once(&g_pw_init_once, pw_init_once_cb);
 
     job->loop = pw_thread_loop_new(job->node_name ? job->node_name : "rosie-audio", NULL);
     if (!job->loop) return false;
@@ -225,8 +231,16 @@ static void on_speech_stream_process(void *userdata) {
     if (buf && buf->n_datas > 0 && buf->datas[0].data != NULL) {
         float *dst = (float *)buf->datas[0].data;
         uint32_t max_frames = buf->datas[0].maxsize / (uint32_t)sizeof(float);
-        if (max_frames > 1024) max_frames = 1024;
-        if (max_frames == 0)   max_frames = 256;
+        if (max_frames == 0u) {
+            if (buf->datas[0].chunk) {
+                buf->datas[0].chunk->offset = 0;
+                buf->datas[0].chunk->stride = (int32_t)sizeof(float);
+                buf->datas[0].chunk->size   = 0;
+            }
+            pw_stream_queue_buffer(st->stream, b);
+            return;
+        }
+        if (max_frames > 1024u) max_frames = 1024u;
 
         bool cancelled = (st->cancel && atomic_load(st->cancel));
         size_t take = 0u;
@@ -273,12 +287,7 @@ static const struct pw_stream_events kSpeechStreamEvents = {
 
 static RosieSoundStream *pw_speech_stream_open(int sample_rate, const atomic_bool *cancel) {
     if (sample_rate < 8000) return NULL;
-    pthread_mutex_lock(&g_pw_init_mu);
-    if (!g_pw_sfx_init) {
-        pw_init(NULL, NULL);
-        g_pw_sfx_init = true;
-    }
-    pthread_mutex_unlock(&g_pw_init_mu);
+    (void)pthread_once(&g_pw_init_once, pw_init_once_cb);
 
     RosieSoundStream *st = (RosieSoundStream *)calloc(1u, sizeof(*st));
     if (!st) return NULL;

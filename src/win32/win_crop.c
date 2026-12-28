@@ -19,8 +19,15 @@ bool rosie_win_capture_screen_rgb(uint8_t **rgb_out, int32_t *w_out, int32_t *h_
     *w_out = 0;
     *h_out = 0;
 
-    int w = GetSystemMetrics(SM_CXSCREEN);
-    int h = GetSystemMetrics(SM_CYSCREEN);
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int w  = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int h  = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (w <= 0 || h <= 0) {
+        vx = 0; vy = 0;
+        w = GetSystemMetrics(SM_CXSCREEN);
+        h = GetSystemMetrics(SM_CYSCREEN);
+    }
     if (w <= 0 || h <= 0) return false;
 
     HDC scr = GetDC(NULL);
@@ -47,7 +54,7 @@ bool rosie_win_capture_screen_rgb(uint8_t **rgb_out, int32_t *w_out, int32_t *h_
     }
 
     HGDIOBJ old = SelectObject(mem, bmp);
-    BOOL ok = BitBlt(mem, 0, 0, w, h, scr, 0, 0, SRCCOPY);
+    BOOL ok = BitBlt(mem, 0, 0, w, h, scr, vx, vy, SRCCOPY);
     SelectObject(mem, old);
 
     uint8_t *rgb = NULL;
@@ -192,11 +199,17 @@ bool rosie_win_pick_native_crop(HINSTANCE hinst,
     wc.lpszClassName = L"RosieWinCropOverlayClass";
     RegisterClassExW(&wc);
 
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    if (GetSystemMetrics(SM_CXVIRTUALSCREEN) <= 0 || GetSystemMetrics(SM_CYVIRTUALSCREEN) <= 0) {
+        vx = 0; vy = 0;
+    }
+
     WinCropState st;
     memset(&st, 0, sizeof(st));
     DWORD ex = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
     HWND hwnd = CreateWindowExW(ex, L"RosieWinCropOverlayClass", L"Rosie Crop",
-                                WS_POPUP, 0, 0, W, H, NULL, NULL, hinst, NULL);
+                                WS_POPUP, vx, vy, W, H, NULL, NULL, hinst, NULL);
     if (!hwnd) { free(rgb); return false; }
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)&st);
     SetLayeredWindowAttributes(hwnd, 0, 72, LWA_ALPHA);
@@ -218,12 +231,14 @@ bool rosie_win_pick_native_crop(HINSTANCE hinst,
         int32_t y1 = st.p0.y > st.p1.y ? (int32_t)st.p0.y : (int32_t)st.p1.y;
         RosieCuRect r = { x0, y0, x1 - x0, y1 - y0 };
         if (r.w >= 4 && r.h >= 4) {
+            /* Convert win_rect from virtual desktop coords into RGB image space (origin = vx, vy). */
+            RosieCuRect win_img = { win_rect.x - vx, win_rect.y - vy, win_rect.w, win_rect.h };
             int32_t rcx = r.x + r.w / 2;
             int32_t rcy = r.y + r.h / 2;
             bool in_win = has_win_rect &&
-                          rcx >= win_rect.x && rcx < win_rect.x + win_rect.w &&
-                          rcy >= win_rect.y && rcy < win_rect.y + win_rect.h;
-            RosieCuRect frame = in_win ? win_rect : (RosieCuRect){ 0, 0, W, H };
+                          rcx >= win_img.x && rcx < win_img.x + win_img.w &&
+                          rcy >= win_img.y && rcy < win_img.y + win_img.h;
+            RosieCuRect frame = in_win ? win_img : (RosieCuRect){ 0, 0, W, H };
             ok = rosie_wf_visual_build_anchor_in_frame(rgb, W, H, frame, r, in_win,
                                                        "win32", title_utf8, NULL, intent, anchor_out);
         }

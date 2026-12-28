@@ -573,6 +573,7 @@ void rosie_spk_vault_init(RosieSpeakerVault *v) {
 void rosie_spk_vault_clear(RosieSpeakerVault *v) {
     if (!v) return;
     free(v->items);
+    free(v->cohort);
     memset(v, 0, sizeof(*v));
 }
 
@@ -593,10 +594,22 @@ static bool vault_reserve(RosieSpeakerVault *v, size_t need) {
 bool rosie_spk_vault_copy(RosieSpeakerVault *dst, const RosieSpeakerVault *src) {
     if (!dst || !src) return false;
     rosie_spk_vault_clear(dst);
-    if (src->count == 0u) return true;
-    if (!vault_reserve(dst, src->count)) return false;
-    memcpy(dst->items, src->items, src->count * sizeof(RosieSpeakerProfile));
-    dst->count = src->count;
+    if (src->count > 0u) {
+        if (!vault_reserve(dst, src->count)) return false;
+        memcpy(dst->items, src->items, src->count * sizeof(RosieSpeakerProfile));
+        dst->count = src->count;
+    }
+    if (src->cohort_count > 0u && src->cohort) {
+        dst->cohort = (RosieSpkCohortEntry *)malloc(src->cohort_count * sizeof(RosieSpkCohortEntry));
+        if (!dst->cohort) {
+            rosie_spk_vault_clear(dst);
+            return false;
+        }
+        memcpy(dst->cohort, src->cohort, src->cohort_count * sizeof(RosieSpkCohortEntry));
+        dst->cohort_count = src->cohort_count;
+        dst->cohort_cap   = src->cohort_count;
+        dst->cohort_next  = src->cohort_next;
+    }
     return true;
 }
 
@@ -807,6 +820,50 @@ bool rosie_spk_vault_load(RosieSpeakerVault *v, const char *path) {
         p = end + 1;
     }
 
+    /* Optional v4 `"cohort":[{"backend":..,"dim":..,"emb":[..]}]` real background/imposter set */
+    const char *ch = strstr(raw, "\"cohort\"");
+    if (ch) ch = strchr(ch, '[');
+    if (ch) {
+        ch++;
+        while (*ch) {
+            while (*ch && (*ch == ' ' || *ch == '\t' || *ch == '\n' || *ch == '\r' || *ch == ',')) ch++;
+            if (*ch != '{') break;
+            const char *ce = strchr(ch, '}');
+            if (!ce) break;
+            char *slice = rosie_strndup(ch, (size_t)(ce - ch + 1));
+            if (slice) {
+                char be[16] = "";
+                int64_t d64 = 0;
+                if (rosie_json_get_str(slice, "backend", be, sizeof(be)) && be[0] &&
+                    rosie_json_get_int(slice, "dim", &d64) && d64 >= 8 && d64 <= ROSIE_SPK_MAX_DIM) {
+                    const char *ea = rosie_json_find_key_shallow(slice, "emb");
+                    float tmp[ROSIE_SPK_MAX_DIM];
+                    uint32_t got = 0u;
+                    if (ea && parse_float_array(ea, tmp, (uint32_t)d64, &got) && got == (uint32_t)d64 &&
+                        l2_normalize(tmp, (uint32_t)d64) && v->cohort_count < ROSIE_SPK_MAX_COHORT) {
+                        if (v->cohort_count >= v->cohort_cap) {
+                            size_t ncap = v->cohort_cap ? v->cohort_cap * 2u : 16u;
+                            if (ncap > ROSIE_SPK_MAX_COHORT) ncap = ROSIE_SPK_MAX_COHORT;
+                            RosieSpkCohortEntry *g = (RosieSpkCohortEntry *)realloc(
+                                v->cohort, ncap * sizeof(RosieSpkCohortEntry));
+                            if (g) { v->cohort = g; v->cohort_cap = ncap; }
+                        }
+                        if (v->cohort_count < v->cohort_cap) {
+                            RosieSpkCohortEntry *e = &v->cohort[v->cohort_count++];
+                            memset(e, 0, sizeof(*e));
+                            rosie_strlcpy(e->backend, be, sizeof(e->backend));
+                            e->dim = (uint32_t)d64;
+                            memcpy(e->emb, tmp, (size_t)d64 * sizeof(float));
+                        }
+                    }
+                }
+                free(slice);
+            }
+            ch = ce + 1;
+        }
+        v->cohort_next = v->cohort_count % ROSIE_SPK_MAX_COHORT;
+    }
+
     free(raw);
     return true;
 }
@@ -862,7 +919,25 @@ bool rosie_spk_vault_save(const RosieSpeakerVault *v, const char *path) {
         if (i + 1u < v->count) rosie_str_append_char(&sb, ',');
         rosie_str_append_char(&sb, '\n');
     }
-    rosie_str_append(&sb, "  ]\n}\n");
+    rosie_str_append(&sb, "  ]");
+    if (v->cohort_count > 0u && v->cohort) {
+        rosie_str_append(&sb, ",\n  \"cohort\": [\n");
+        for (size_t i = 0u; i < v->cohort_count; i++) {
+            const RosieSpkCohortEntry *e = &v->cohort[i];
+            rosie_str_append(&sb, "    {\"backend\":\"");
+            rosie_json_append_escaped(&sb, e->backend);
+            rosie_str_append_fmt(&sb, "\",\"dim\":%u,\"emb\":[", e->dim);
+            for (uint32_t d = 0u; d < e->dim; d++) {
+                if (d > 0u) rosie_str_append_char(&sb, ',');
+                append_json_float5_c(&sb, e->emb[d]);
+            }
+            rosie_str_append(&sb, "]}");
+            if (i + 1u < v->cohort_count) rosie_str_append_char(&sb, ',');
+            rosie_str_append_char(&sb, '\n');
+        }
+        rosie_str_append(&sb, "  ]");
+    }
+    rosie_str_append(&sb, "\n}\n");
 
     bool ok = rosie_fs_write_atomic(path, sb.data ? sb.data : "", sb.len);
     rosie_str_clear(&sb);
@@ -894,12 +969,13 @@ const RosieSpeakerProfile *rosie_spk_vault_find(const RosieSpeakerVault *v,
     return NULL;
 }
 
-bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
-                           const char        *name,
-                           const char        *backend,
-                           const float       *emb,
-                           uint32_t           dim,
-                           bool               user_confirmed) {
+static bool vault_adapt_impl(RosieSpeakerVault *v,
+                             const char        *name,
+                             const char        *backend,
+                             const float       *emb,
+                             uint32_t           dim,
+                             bool               user_confirmed,
+                             bool               explicit_enroll) {
     if (!v || !name || !*name || !backend || !*backend || !emb || dim < 8u || dim > ROSIE_SPK_MAX_DIM) {
         return false;
     }
@@ -921,6 +997,8 @@ bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
     if (!target) {
         /* Unsupervised adaptation NEVER invents a new speaker profile! */
         if (!user_confirmed) return false;
+        /* C-07: passive/unverified audio can NEVER create & lock a reserved OWNER slot-0 anchor. */
+        if (is_reserved_owner_name(name) && !explicit_enroll) return false;
         if (v->count >= ROSIE_SPK_MAX_PROFILES || !vault_reserve(v, v->count + 1u)) return false;
         target = &v->items[v->count++];
         memset(target, 0, sizeof(*target));
@@ -940,6 +1018,7 @@ bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
 
     if (target->n_protos == 0u) {
         if (!user_confirmed) return false;
+        if (is_reserved_owner_name(name) && !explicit_enroll) return false;
         memcpy(target->protos[0], unit, dim * sizeof(float));
         target->counts[0]     = 1u;
         target->n_protos      = 1u;
@@ -1039,12 +1118,82 @@ bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
     return true;
 }
 
+bool rosie_spk_vault_adapt(RosieSpeakerVault *v,
+                           const char        *name,
+                           const char        *backend,
+                           const float       *emb,
+                           uint32_t           dim,
+                           bool               user_confirmed) {
+    return vault_adapt_impl(v, name, backend, emb, dim, user_confirmed, false);
+}
+
 bool rosie_spk_vault_enroll(RosieSpeakerVault *v,
                             const char        *name,
                             const char        *backend,
                             const float       *emb,
                             uint32_t           dim) {
-    return rosie_spk_vault_adapt(v, name, backend, emb, dim, true);
+    return vault_adapt_impl(v, name, backend, emb, dim, true, true);
+}
+
+size_t rosie_spk_vault_backend_count(const RosieSpeakerVault *v, const char *backend_opt) {
+    if (!v) return 0u;
+    size_t n = 0u;
+    for (size_t i = 0u; i < v->count; i++) {
+        if (v->items[i].n_protos == 0u) continue;
+        if (backend_opt && *backend_opt && !rosie_str_ieq(v->items[i].backend, backend_opt)) continue;
+        n++;
+    }
+    return n;
+}
+
+bool rosie_spk_vault_add_cohort(RosieSpeakerVault *v,
+                                const char        *backend,
+                                const float       *emb,
+                                uint32_t           dim) {
+    if (!v || !backend || !*backend || !emb || dim < 8u || dim > ROSIE_SPK_MAX_DIM) return false;
+    float unit[ROSIE_SPK_MAX_DIM];
+    memcpy(unit, emb, dim * sizeof(float));
+    if (!l2_normalize(unit, dim)) return false;
+
+    float med_t = 0.52f;
+    backend_thresholds(backend, NULL, NULL, &med_t, NULL);
+    /* Never treat an enrolled speaker (incl. the owner) as an imposter/background voice. */
+    for (size_t i = 0u; i < v->count; i++) {
+        const RosieSpeakerProfile *pr = &v->items[i];
+        if (pr->dim != dim || !rosie_str_ieq(pr->backend, backend)) continue;
+        for (uint32_t k = 0u; k < pr->n_protos; k++) {
+            if (rosie_spk_cosine(pr->protos[k], unit, dim) >= med_t) return false;
+        }
+    }
+    /* Skip near-duplicates of existing cohort members (keeps the background set diverse). */
+    for (size_t i = 0u; i < v->cohort_count; i++) {
+        const RosieSpkCohortEntry *e = &v->cohort[i];
+        if (e->dim == dim && rosie_str_ieq(e->backend, backend) &&
+            rosie_spk_cosine(e->emb, unit, dim) >= 0.97f) {
+            return false;
+        }
+    }
+
+    RosieSpkCohortEntry *slot = NULL;
+    if (v->cohort_count < ROSIE_SPK_MAX_COHORT) {
+        if (v->cohort_count >= v->cohort_cap) {
+            size_t ncap = v->cohort_cap ? v->cohort_cap * 2u : 16u;
+            if (ncap > ROSIE_SPK_MAX_COHORT) ncap = ROSIE_SPK_MAX_COHORT;
+            RosieSpkCohortEntry *g = (RosieSpkCohortEntry *)realloc(v->cohort, ncap * sizeof(RosieSpkCohortEntry));
+            if (!g) return false;
+            v->cohort = g;
+            v->cohort_cap = ncap;
+        }
+        slot = &v->cohort[v->cohort_count++];
+    } else {
+        slot = &v->cohort[v->cohort_next % ROSIE_SPK_MAX_COHORT];
+        v->cohort_next = (v->cohort_next + 1u) % ROSIE_SPK_MAX_COHORT;
+    }
+    memset(slot, 0, sizeof(*slot));
+    rosie_strlcpy(slot->backend, backend, sizeof(slot->backend));
+    slot->dim = dim;
+    memcpy(slot->emb, unit, dim * sizeof(float));
+    return true;
 }
 
 bool rosie_spk_vault_delete(RosieSpeakerVault *v, const char *name) {
@@ -1146,6 +1295,36 @@ static float profile_best_sim(const RosieSpeakerProfile *pr, const float *emb, u
     return best1;
 }
 
+/* Single-speaker hardening: stricter HIGH + anchor bars when no runner-up profile exists. */
+#define SPK_SINGLE_HIGH_BUMP   0.04f
+#define SPK_SINGLE_ANCHOR_BUMP 0.04f
+
+/* Highest similarity of `emb` against real background/imposter cohort entries (-2 when none). */
+static float cohort_best_sim(const RosieSpeakerVault *v, const char *backend,
+                             const float *emb, uint32_t dim) {
+    float best = -2.0f;
+    if (!v || !v->cohort) return best;
+    for (size_t i = 0u; i < v->cohort_count; i++) {
+        const RosieSpkCohortEntry *e = &v->cohort[i];
+        if (e->dim != dim || !rosie_str_ieq(e->backend, backend)) continue;
+        float s = rosie_spk_cosine(e->emb, emb, dim);
+        if (s > best) best = s;
+    }
+    return best;
+}
+
+/* Real runner-up margin: best enrolled runner-up OR best background-cohort imposter, falling back
+ * to the calibrated medium/unknown floor when neither exists (never a fabricated 1.0f!). */
+static float compute_real_margin(const RosieSpeakerVault *v, const char *backend,
+                                 const float *emb, uint32_t dim,
+                                 float best1, float best2, float floor_t) {
+    float runner = best2;
+    float coh = cohort_best_sim(v, backend, emb, dim);
+    if (coh > runner) runner = coh;
+    if (runner <= -1.0f) runner = floor_t;
+    return best1 - runner;
+}
+
 RosieSpkMatchTier rosie_spk_vault_match_ex(const RosieSpeakerVault *v,
                                            const char              *backend,
                                            const float             *emb,
@@ -1163,10 +1342,12 @@ RosieSpkMatchTier rosie_spk_vault_match_ex(const RosieSpeakerVault *v,
     backend_thresholds(backend, NULL, &high_t, &med_t, &margin_t);
 
     float best1 = -2.0f, best2 = -2.0f;
+    size_t n_same = 0u;
     const RosieSpeakerProfile *win = NULL;
     for (size_t i = 0u; i < v->count; i++) {
         const RosieSpeakerProfile *pr = &v->items[i];
         if (pr->dim != dim || !rosie_str_ieq(pr->backend, backend) || pr->n_protos == 0u) continue;
+        n_same++;
         float s = profile_best_sim(pr, emb, dim);
         if (s > best1) {
             best2 = best1;
@@ -1181,9 +1362,16 @@ RosieSpkMatchTier rosie_spk_vault_match_ex(const RosieSpeakerVault *v,
 
     float anchor_s = rosie_spk_cosine(win->protos[0], emb, dim);
     float a_floor  = backend_anchor_floor(backend);
-    float margin   = (best2 > -1.0f) ? (best1 - best2) : 1.0f;
+    float eff_high_t = high_t;
+    /* H-11: never fabricate `margin = 1.0f` for single-speaker vaults — measure against the real
+     * background cohort (or the calibrated medium/imposter floor) and tighten the HIGH bar. */
+    float margin = compute_real_margin(v, backend, emb, dim, best1, best2, med_t);
+    if (n_same < 2u) {
+        eff_high_t += SPK_SINGLE_HIGH_BUMP;
+        a_floor    += SPK_SINGLE_ANCHOR_BUMP;
+    }
     if (margin_out) *margin_out = margin;
-    if (best1 >= high_t && margin >= margin_t &&
+    if (best1 >= eff_high_t && margin >= margin_t &&
         (!win->anchor_locked || anchor_s >= a_floor)) {
         if (name_out && name_cap > 0u) rosie_strlcpy(name_out, win->name, name_cap);
         return ROSIE_SPK_MATCH_HIGH;
@@ -1380,69 +1568,130 @@ size_t rosie_spk_session_recluster(RosieSpkSession *s, const RosieSpeakerVault *
     float merge_t = 0.58f;
     backend_thresholds(s->backend, &merge_t, NULL, NULL, NULL);
 
-    /* Iteratively merge closest pair of distinct clusters using Bridge-Resistant Average-Linkage:
-     * requires BOTH high weighted average similarity AND minimum pairwise guard (`min_sim >= merge_t - 0.10`)
-     * so an unflagged overlapping crosstalk segment can NEVER act as a bridge gluing two speakers together! */
-    for (;;) {
-        int uniq[ROSIE_SPK_MAX_CLUSTERS * 16];
-        size_t nu = 0u;
-        for (size_t i = 0u; i < n && nu < ROSIE_ARRAY_LEN(uniq); i++) {
-            bool seen = false;
-            for (size_t u = 0u; u < nu; u++) { if (uniq[u] == cid[i]) { seen = true; break; } }
-            if (!seen) uniq[nu++] = cid[i];
+    /* H-20: O(n^3) Lance-Williams cached cluster-pair AHC (replaces O(nu^3 * n^2) inner scan).
+     * Maintains exact weighted average-linkage sums AND min-pair bridge guard in O(k) per merge! */
+    int    *c_id    = (int *)malloc(n * sizeof(int));
+    bool   *c_alive = (bool *)calloc(n, sizeof(bool));
+    double *c_wsum  = (double *)calloc(n, sizeof(double));
+    size_t *obs_c   = (size_t *)malloc(n * sizeof(size_t));
+    if (!c_id || !c_alive || !c_wsum || !obs_c) {
+        free(c_id); free(c_alive); free(c_wsum); free(obs_c);
+        free(sim_mat); free(idx); free(cid);
+        return 0u;
+    }
+
+    size_t nc = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        size_t found_c = nc;
+        if (cid[i] < 0) {
+            for (size_t u = 0u; u < nc; u++) {
+                if (c_id[u] == cid[i]) { found_c = u; break; }
+            }
         }
-        if (nu <= 1u) break;
+        if (found_c == nc) {
+            c_id[nc]    = cid[i];
+            c_alive[nc] = true;
+            c_wsum[nc]  = 0.0;
+            nc++;
+        }
+        obs_c[i] = found_c;
+        c_wsum[found_c] += (double)s->obs[idx[i]].weight;
+    }
 
-        int best_a = 0, best_b = 0;
+    double *pair_wsim = (double *)calloc(nc * nc, sizeof(double));
+    float  *pair_min  = (float *)malloc(nc * nc * sizeof(float));
+    if (!pair_wsim || !pair_min) {
+        free(pair_wsim); free(pair_min);
+        free(c_id); free(c_alive); free(c_wsum); free(obs_c);
+        free(sim_mat); free(idx); free(cid);
+        return 0u;
+    }
+    for (size_t k = 0u; k < nc * nc; k++) pair_min[k] = 2.0f;
+
+    /* Populate initial cluster-pair matrices in a single O(n^2) pass */
+    for (size_t i = 0u; i < n; i++) {
+        size_t ci = obs_c[i];
+        double wi = (double)s->obs[idx[i]].weight;
+        for (size_t j = i + 1u; j < n; j++) {
+            size_t cj = obs_c[j];
+            if (ci == cj) continue;
+            float pij = sim_mat[i * n + j];
+            double ws = (double)pij * wi * (double)s->obs[idx[j]].weight;
+            pair_wsim[ci * nc + cj] += ws;
+            pair_wsim[cj * nc + ci] += ws;
+            if (pij < pair_min[ci * nc + cj]) {
+                pair_min[ci * nc + cj] = pij;
+                pair_min[cj * nc + ci] = pij;
+            }
+        }
+    }
+
+    size_t nu_alive = nc;
+    float min_guard = merge_t - 0.10f;
+    while (nu_alive > 1u) {
+        size_t best_a = nc, best_b = nc;
         float best_avg = -2.0f;
-        float min_guard = merge_t - 0.10f;
-        for (size_t a = 0u; a < nu; a++) {
-            for (size_t b = a + 1u; b < nu; b++) {
+        for (size_t a = 0u; a < nc; a++) {
+            if (!c_alive[a]) continue;
+            double wa = c_wsum[a];
+            if (wa <= 0.0) continue;
+            for (size_t b = a + 1u; b < nc; b++) {
+                if (!c_alive[b]) continue;
                 /* Cannot-Link: two DIFFERENT user-locked groups NEVER merge! */
-                if (uniq[a] < 0 && uniq[b] < 0) continue;
-
-                double w_sim = 0.0, w_tot = 0.0;
-                float min_pair = 2.0f;
-                for (size_t i = 0u; i < n; i++) {
-                    if (cid[i] != uniq[a]) continue;
-                    double wi = (double)s->obs[idx[i]].weight;
-                    for (size_t j = 0u; j < n; j++) {
-                        if (cid[j] != uniq[b]) continue;
-                        float pij = sim_mat[i * n + j];
-                        if (pij < min_pair) min_pair = pij;
-                        double w = wi * (double)s->obs[idx[j]].weight;
-                        w_sim += (double)pij * w;
-                        w_tot += w;
-                    }
-                }
-                if (w_tot > 0.0) {
-                    float avg = (float)(w_sim / w_tot);
-                    /* Reject bridge merges unless forced over hard cluster cap */
-                    if (nu <= ROSIE_SPK_MAX_CLUSTERS && min_pair < min_guard) continue;
-                    if (avg > best_avg) {
-                        best_avg = avg;
-                        best_a = uniq[a];
-                        best_b = uniq[b];
-                    }
+                if (c_id[a] < 0 && c_id[b] < 0) continue;
+                double w_tot = wa * c_wsum[b];
+                if (w_tot <= 0.0) continue;
+                float min_pair = pair_min[a * nc + b];
+                /* Reject bridge merges unless forced over hard cluster cap */
+                if (nu_alive <= ROSIE_SPK_MAX_CLUSTERS && min_pair < min_guard) continue;
+                float avg = (float)(pair_wsim[a * nc + b] / w_tot);
+                if (avg > best_avg) {
+                    best_avg = avg;
+                    best_a = a;
+                    best_b = b;
                 }
             }
         }
 
-        /* Stop once best pair falls below merge threshold (unless above max clusters cap) */
-        if (best_avg < merge_t && nu <= ROSIE_SPK_MAX_CLUSTERS) break;
-        if (best_a == 0 && best_b == 0) break;
+        if (best_a >= nc || best_b >= nc) break;
+        if (best_avg < merge_t && nu_alive <= ROSIE_SPK_MAX_CLUSTERS) break;
 
         /* Preserve locked group ID (negative) if either cluster was user-locked */
-        int keep = (best_a < 0) ? best_a : ((best_b < 0) ? best_b : best_a);
-        int drop = (keep == best_a) ? best_b : best_a;
+        size_t keep = (c_id[best_a] < 0) ? best_a : ((c_id[best_b] < 0) ? best_b : best_a);
+        size_t drop = (keep == best_a) ? best_b : best_a;
+
+        for (size_t x = 0u; x < nc; x++) {
+            if (!c_alive[x] || x == keep || x == drop) continue;
+            double nw = pair_wsim[keep * nc + x] + pair_wsim[drop * nc + x];
+            float  nm = (pair_min[drop * nc + x] < pair_min[keep * nc + x])
+                      ? pair_min[drop * nc + x] : pair_min[keep * nc + x];
+            pair_wsim[keep * nc + x] = nw;
+            pair_wsim[x * nc + keep] = nw;
+            pair_min[keep * nc + x]  = nm;
+            pair_min[x * nc + keep]  = nm;
+        }
+        c_wsum[keep] += c_wsum[drop];
+        c_alive[drop] = false;
+        nu_alive--;
+
+        int keep_id = c_id[keep];
+        int drop_id = c_id[drop];
         for (size_t i = 0u; i < n; i++) {
-            if (cid[i] == drop) cid[i] = keep;
+            if (cid[i] == drop_id) cid[i] = keep_id;
         }
     }
+
+    free(pair_wsim);
+    free(pair_min);
+    free(c_id);
+    free(c_alive);
+    free(c_wsum);
+    free(obs_c);
 
     /* Canonicalize cluster IDs in chronological order of first appearance (1..K) */
     int raw_map[ROSIE_SPK_MAX_CLUSTERS * 4];
     int locked_for_cid[ROSIE_SPK_MAX_CLUSTERS * 4];
+    memset(locked_for_cid, 0, sizeof(locked_for_cid));
     int k_clusters = 0;
     for (size_t i = 0u; i < n; i++) {
         int found = 0;
@@ -1455,8 +1704,14 @@ size_t rosie_spk_session_recluster(RosieSpkSession *s, const RosieSpeakerVault *
             k_clusters++;
             found = k_clusters;
         }
+        /* H-20 bounds guard: never index locked_for_cid[-1] if > 48 clusters remain unmerged. */
+        if (found <= 0) {
+            found = (k_clusters > 0) ? k_clusters : 1;
+        }
         s->obs[idx[i]].cluster_id = found;
-        if (locked_for_cid[found - 1] > 0) s->obs[idx[i]].locked_group = locked_for_cid[found - 1];
+        if (found > 0 && found <= (int)ROSIE_ARRAY_LEN(locked_for_cid) && locked_for_cid[found - 1] > 0) {
+            s->obs[idx[i]].locked_group = locked_for_cid[found - 1];
+        }
     }
 
     /* Compute clean quality-weighted centroid for each canonical cluster 1..k_clusters */
@@ -1491,7 +1746,9 @@ size_t rosie_spk_session_recluster(RosieSpkSession *s, const RosieSpeakerVault *
         int lg = locked_for_cid[k];
         if (lg > 0 && lg <= ROSIE_SPK_MAX_CLUSTERS && s->locked_names[lg - 1][0]) {
             rosie_strlcpy(final_lbl[k], s->locked_names[lg - 1], sizeof(final_lbl[k]));
-            rosie_strlcpy(claimed_profiles[n_claimed++], final_lbl[k], sizeof(claimed_profiles[0]));
+            if (n_claimed < (int)ROSIE_ARRAY_LEN(claimed_profiles)) {
+                rosie_strlcpy(claimed_profiles[n_claimed++], final_lbl[k], sizeof(claimed_profiles[0]));
+            }
         }
     }
     if (vault_opt) {
@@ -1524,7 +1781,9 @@ size_t rosie_spk_session_recluster(RosieSpkSession *s, const RosieSpeakerVault *
             } else {
                 snprintf(final_lbl[best_k], sizeof(final_lbl[best_k]), "%.60s?", best_name);
             }
-            rosie_strlcpy(claimed_profiles[n_claimed++], best_name, sizeof(claimed_profiles[0]));
+            if (n_claimed < (int)ROSIE_ARRAY_LEN(claimed_profiles)) {
+                rosie_strlcpy(claimed_profiles[n_claimed++], best_name, sizeof(claimed_profiles[0]));
+            }
         }
     }
     for (int k = 0; k < k_clusters; k++) {
@@ -1626,19 +1885,23 @@ size_t rosie_spk_session_adapt_vault(const RosieSpkSession *s,
     float adapt_margin_t = margin_t + 0.04f;
 
     size_t adapted = 0u;
+    bool cohort_grew = false;
 
-    /* 1. Continuously adapt "You" from clean non-overlap Dual-Call mic observations */
-    for (size_t i = 0u; i < s->count; i++) {
-        const RosieSpkObs *o = &s->obs[i];
-        if (!o->is_you || o->is_overlap || o->dim != s->dim || o->weight < 1.2f) continue;
-        bool exists = (rosie_spk_vault_find(vault, s->self_name, s->backend) != NULL);
-        if (!exists && o->weight < 1.8f) continue; /* Need >=2s clean speech for initial anchor */
-        if (rosie_spk_vault_adapt(vault, s->self_name, s->backend, o->emb, o->dim, !exists)) {
-            adapted++;
+    /* 1. C-07: Continuously adapt "You" ONLY when an explicit owner anchor ALREADY exists!
+     * Passive audio MUST NEVER create or lock a new ROSIE_ROLE_OWNER slot-0 anchor. */
+    const RosieSpeakerProfile *self_pr = rosie_spk_vault_find(vault, s->self_name, s->backend);
+    if (self_pr && self_pr->n_protos > 0u) {
+        for (size_t i = 0u; i < s->count; i++) {
+            const RosieSpkObs *o = &s->obs[i];
+            if (!o->is_you || o->is_overlap || o->dim != s->dim || o->weight < 1.2f) continue;
+            if (rosie_spk_vault_adapt(vault, s->self_name, s->backend, o->emb, o->dim, false)) {
+                adapted++;
+            }
         }
     }
 
     /* 2. Continuously adapt high-confidence or user-confirmed remote speaker clusters */
+    size_t n_be_profiles = rosie_spk_vault_backend_count(vault, s->backend);
     int max_cid = 0;
     for (size_t i = 0u; i < s->count; i++) {
         if (!s->obs[i].is_you && s->obs[i].cluster_id > max_cid) max_cid = s->obs[i].cluster_id;
@@ -1668,9 +1931,15 @@ size_t rosie_spk_session_adapt_vault(const RosieSpkSession *s,
             RosieSpkMatchTier tr = rosie_spk_vault_match_ex(vault, s->backend, cent, s->dim,
                                                             target_name, sizeof(target_name),
                                                             &sim, &margin);
+            /* H-11: disable wide_margin fast-adapt when < 2 profiles exist in the vault! */
             bool strong_adapt = (sim >= adapt_sim_t && margin >= adapt_margin_t);
-            bool wide_margin  = (sim >= high_t && margin >= (margin_t + 0.10f));
+            bool wide_margin  = (n_be_profiles >= 2u) && (sim >= high_t && margin >= (margin_t + 0.10f));
             if (tr != ROSIE_SPK_MATCH_HIGH || !target_name[0] || !(strong_adapt || wide_margin)) {
+                /* Harvest truly unknown remote speakers as real background AS-Norm cohort vectors. */
+                if (tr == ROSIE_SPK_MATCH_NONE &&
+                    rosie_spk_vault_add_cohort(vault, s->backend, cent, s->dim)) {
+                    cohort_grew = true;
+                }
                 continue;
             }
         }
@@ -1710,7 +1979,7 @@ size_t rosie_spk_session_adapt_vault(const RosieSpkSession *s,
         }
     }
 
-    if (adapted > 0u && vault_path_opt && *vault_path_opt) {
+    if ((adapted > 0u || cohort_grew) && vault_path_opt && *vault_path_opt) {
         (void)rosie_spk_vault_save(vault, vault_path_opt);
     }
     return adapted;
@@ -1996,50 +2265,240 @@ static uint64_t spk_splitmix64(uint64_t *state) {
     return z ^ (z >> 31);
 }
 
-/* Deterministic pure-C17 symmetric AS-Norm z-score against a 64-vector isotropic unit cohort
- * seeded solely by `dim` (zero external files, zero heap, < 0.05 ms CPU, 100% thread-safe). */
-static float compute_asnorm_z(const float *q_emb, const float *m_emb, uint32_t dim, float raw_sim) {
+/* Lightweight pure-C17 acoustic liveness / replay heuristic (`RosieSpkAntispoofFn`).
+ * Conservative by design: real live microphones (and clean synthetic unit-test voices) score
+ * well below 0.65, while hard-clipped loudspeaker replays, looped digital buffers, or broadband
+ * flat-noise spoofs exceed 0.65 and trigger `spoof_suspected`. */
+float rosie_spk_antispoof_heuristic(const float *pcm, size_t n, void *userdata) {
+    (void)userdata;
+    if (!pcm || n < 4800u) return 0.0f;
+
+    size_t clipped = 0u;
+    size_t active_samples = 0u;
+    double dc_sum = 0.0;
+    double sq_sum = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        float x = pcm[i];
+        float ax = fabsf(x);
+        dc_sum += (double)x;
+        sq_sum += (double)x * (double)x;
+        if (ax >= 0.01f) {
+            active_samples++;
+            if (ax >= 0.992f) clipped++;
+        }
+    }
+    double rms = sqrt(sq_sum / (double)n);
+    if (rms < 1e-4) return 0.0f;
+    double dc = fabs(dc_sum / (double)n);
+
+    float score = 0.0f;
+
+    /* 1. Severe loudspeaker/DAC saturation clipping (>18% of active samples pinned at rail) */
+    if (active_samples >= 1600u) {
+        double clip_ratio = (double)clipped / (double)active_samples;
+        if (clip_ratio > 0.18) score += 0.55f;
+        else if (clip_ratio > 0.10) score += 0.25f;
+    }
+
+    /* 2. Severe DC bias (broken playback/loopback line-in injection) */
+    if (dc > 0.25 * rms && dc > 0.04) {
+        score += 0.35f;
+    }
+
+    /* 3. Exact digital buffer-loop replay check (identical 200 ms windows separated by >= 0.5 s) */
+    const size_t blk = 3200u; /* 200 ms */
+    if (n >= blk * 4u) {
+        size_t exact_matches = 0u;
+        for (size_t a = 0u; a + blk <= n / 2u; a += blk) {
+            double ae = 0.0;
+            for (size_t k = 0u; k < blk; k += 8u) ae += (double)pcm[a + k] * (double)pcm[a + k];
+            if (ae < 0.02) continue;
+            for (size_t b = a + blk * 2u; b + blk <= n; b += blk) {
+                double diff = 0.0;
+                for (size_t k = 0u; k < blk; k += 8u) {
+                    double d = (double)pcm[a + k] - (double)pcm[b + k];
+                    diff += d * d;
+                }
+                if (diff < 1e-8 * ae) {
+                    exact_matches++;
+                    break;
+                }
+            }
+        }
+        if (exact_matches >= 1u) score += 0.75f;
+    }
+
+    /* 4. Broadband spectral flatness check (white/pink noise or heavy metallic vocoder artifacts) */
+    float re[SPK_FFT_N], im[SPK_FFT_N];
+    double sfm_sum = 0.0;
+    int sfm_cnt = 0;
+    size_t step = (n > SPK_FFT_N * 16u) ? ((n - SPK_FFT_N) / 12u) : SPK_FFT_N;
+    if (step < SPK_FFT_N) step = SPK_FFT_N;
+    for (size_t off = 0u; off + SPK_FFT_N <= n && sfm_cnt < 12; off += step) {
+        double fe = 0.0;
+        for (size_t k = 0u; k < SPK_FFT_N; k++) {
+            float v = pcm[off + k];
+            fe += (double)v * (double)v;
+            re[k] = v * (0.54f - 0.46f * (float)cos(2.0 * M_PI * (double)k / (double)(SPK_FFT_N - 1u)));
+            im[k] = 0.0f;
+        }
+        if (sqrt(fe / (double)SPK_FFT_N) < 0.015) continue;
+        fft_radix2(re, im, SPK_FFT_N);
+        double log_sum = 0.0, arith_sum = 0.0;
+        int bins = 0;
+        for (size_t k = 4u; k < SPK_FFT_N / 2u; k++) {
+            double p = (double)re[k] * (double)re[k] + (double)im[k] * (double)im[k] + 1e-12;
+            log_sum += log(p);
+            arith_sum += p;
+            bins++;
+        }
+        if (bins > 0 && arith_sum > 0.0) {
+            double geo = exp(log_sum / (double)bins);
+            double arith = arith_sum / (double)bins;
+            sfm_sum += geo / arith;
+            sfm_cnt++;
+        }
+    }
+    if (sfm_cnt >= 4) {
+        double mean_sfm = sfm_sum / (double)sfm_cnt;
+        if (mean_sfm > 0.65) score += 0.55f;
+        else if (mean_sfm > 0.50) score += 0.25f;
+    }
+
+    return ROSIE_CLAMP(score, 0.0f, 1.0f);
+}
+
+/* Helper: keep top-K largest cosine scores for adaptive s-norm (AS-Norm). */
+static void asnorm_insert_topk(float *arr, size_t *cnt, size_t cap, float val) {
+    if (*cnt < cap) {
+        arr[(*cnt)++] = val;
+        return;
+    }
+    size_t min_i = 0u;
+    for (size_t i = 1u; i < cap; i++) {
+        if (arr[i] < arr[min_i]) min_i = i;
+    }
+    if (val > arr[min_i]) arr[min_i] = val;
+}
+
+/* H-11: Real stored-profile + vault-cohort + structured speech-band AS-Norm z-score.
+ * Replaces isotropic Gaussian noise with:
+ *   1. Real negative/background embeddings persisted in `vault->cohort` (matching backend & dim).
+ *   2. Real non-target enrolled speaker prototypes in `vault->items` (pr != win).
+ *   3. When real cohort count < 16, supplements with deterministic speech-band structured cohort
+ *      vectors (non-isotropic formant/cepstral decay for dsp32; speech-cone subspace for onnx).
+ * Sets `*real_cohort_out` to the count of genuine (non-synthetic) cohort embeddings used so
+ * callers can gate HIGH matches on calibrated `asnorm_z` whenever a real cohort is populated. */
+static float compute_asnorm_z(const RosieSpeakerVault   *vault,
+                              const char                *backend,
+                              const RosieSpeakerProfile *win,
+                              const float               *q_emb,
+                              const float               *m_emb,
+                              uint32_t                   dim,
+                              float                      raw_sim,
+                              uint32_t                  *real_cohort_out) {
+    if (real_cohort_out) *real_cohort_out = 0u;
     if (!q_emb || !m_emb || dim < 8u || dim > ROSIE_SPK_MAX_DIM) return 0.0f;
-    const uint32_t k_cohort = 64u;
-    uint64_t rng = 0x524F53494541534EULL ^ ((uint64_t)dim * 0x9E3779B97F4A7C15ULL);
+
+    const size_t k_top = 24u;
+    float top_q[24], top_m[24];
+    size_t nq = 0u, nm = 0u;
+    uint32_t real_cnt = 0u;
+
+    /* 1. Real background/imposter cohort stored in vault */
+    if (vault && vault->cohort) {
+        for (size_t i = 0u; i < vault->cohort_count; i++) {
+            const RosieSpkCohortEntry *e = &vault->cohort[i];
+            if (e->dim != dim || !rosie_str_ieq(e->backend, backend)) continue;
+            float dq = rosie_spk_cosine(q_emb, e->emb, dim);
+            float dm = rosie_spk_cosine(m_emb, e->emb, dim);
+            asnorm_insert_topk(top_q, &nq, k_top, dq);
+            asnorm_insert_topk(top_m, &nm, k_top, dm);
+            real_cnt++;
+        }
+    }
+
+    /* 2. Real non-target enrolled profiles in vault (anchor + up to 2 diverse slots each) */
+    if (vault && vault->items) {
+        for (size_t i = 0u; i < vault->count; i++) {
+            const RosieSpeakerProfile *pr = &vault->items[i];
+            if (pr == win || pr->dim != dim || !rosie_str_ieq(pr->backend, backend) || pr->n_protos == 0u) {
+                continue;
+            }
+            uint32_t lim = pr->n_protos < 3u ? pr->n_protos : 3u;
+            for (uint32_t k = 0u; k < lim; k++) {
+                float dq = rosie_spk_cosine(q_emb, pr->protos[k], dim);
+                float dm = rosie_spk_cosine(m_emb, pr->protos[k], dim);
+                asnorm_insert_topk(top_q, &nq, k_top, dq);
+                asnorm_insert_topk(top_m, &nm, k_top, dm);
+                real_cnt++;
+            }
+        }
+    }
+    if (real_cohort_out) *real_cohort_out = real_cnt;
+
+    /* 3. Structured speech-band cohort supplement when real cohort has < 16 vectors
+     * (never isotropic white noise: models realistic cepstral decay for dsp32 or a
+     * non-zero speech-cone subspace for neural embeddings). */
+    if (nq < 16u) {
+        uint64_t rng = 0x524F53494553504BULL ^ ((uint64_t)dim * 0x9E3779B97F4A7C15ULL);
+        bool is_dsp = (dim == ROSIE_SPK_DSP_DIM);
+        float cone[ROSIE_SPK_MAX_DIM];
+        if (!is_dsp) {
+            for (uint32_t d = 0u; d < dim; d++) {
+                uint64_t r = spk_splitmix64(&rng);
+                int32_t u = (int32_t)(r & 0xFFFFu) - 32768;
+                cone[d] = (float)u;
+            }
+            (void)l2_normalize(cone, dim);
+        }
+
+        uint32_t need = (uint32_t)(24u - nq);
+        float c[ROSIE_SPK_MAX_DIM];
+        for (uint32_t k = 0u; k < need; k++) {
+            for (uint32_t d = 0u; d < dim; d++) {
+                uint64_t r = spk_splitmix64(&rng);
+                int32_t u0 = (int32_t)((r >>  0) & 0xFFFFu) - 32768;
+                int32_t u1 = (int32_t)((r >> 16) & 0xFFFFu) - 32768;
+                int32_t u2 = (int32_t)((r >> 32) & 0xFFFFu) - 32768;
+                int32_t u3 = (int32_t)((r >> 48) & 0xFFFFu) - 32768;
+                float g = (float)(u0 + u1 + u2 + u3) / 65536.0f;
+                if (is_dsp) {
+                    /* Match extract_dsp32_and_quality() feature energy distribution:
+                     * DCT cepstra [0..15] decay with order, std [16..23] smaller, F0 [24] strong. */
+                    float w = 0.35f;
+                    if (d < 16u)      w = 1.0f / (1.0f + 0.28f * (float)d);
+                    else if (d < 24u) w = 0.28f;
+                    else if (d == 24u) w = 1.65f;
+                    else if (d < 28u) w = 0.45f;
+                    else              w = 0.38f;
+                    c[d] = g * w;
+                } else {
+                    /* Neural speech embeddings occupy a shared speech cone (mean cos ~0.18). */
+                    c[d] = 0.42f * cone[d] + g * (1.0f / sqrtf((float)dim));
+                }
+            }
+            if (!l2_normalize(c, dim)) continue;
+            float dq = rosie_spk_cosine(q_emb, c, dim);
+            float dm = rosie_spk_cosine(m_emb, c, dim);
+            asnorm_insert_topk(top_q, &nq, k_top, dq);
+            asnorm_insert_topk(top_m, &nm, k_top, dm);
+        }
+    }
+
+    if (nq == 0u || nm == 0u) return 0.0f;
 
     double sq = 0.0, sq2 = 0.0;
+    for (size_t i = 0u; i < nq; i++) { sq += (double)top_q[i]; sq2 += (double)top_q[i] * (double)top_q[i]; }
+    double mu_q  = sq / (double)nq;
+    double var_q = sq2 / (double)nq - mu_q * mu_q;
+    double sd_q  = (var_q > 1e-4) ? sqrt(var_q) : 0.08;
+
     double sm = 0.0, sm2 = 0.0;
-    float  c[ROSIE_SPK_MAX_DIM];
-    uint32_t valid = 0u;
-
-    for (uint32_t k = 0u; k < k_cohort; k++) {
-        for (uint32_t d = 0u; d < dim; d++) {
-            /* Sum of 4 centered uniforms approximates a Gaussian coordinate with zero trig/log. */
-            uint64_t r = spk_splitmix64(&rng);
-            int32_t u0 = (int32_t)((r >>  0) & 0xFFFFu) - 32768;
-            int32_t u1 = (int32_t)((r >> 16) & 0xFFFFu) - 32768;
-            int32_t u2 = (int32_t)((r >> 32) & 0xFFFFu) - 32768;
-            int32_t u3 = (int32_t)((r >> 48) & 0xFFFFu) - 32768;
-            c[d] = (float)(u0 + u1 + u2 + u3);
-        }
-        if (!l2_normalize(c, dim)) continue;
-
-        double dq = 0.0, dm = 0.0;
-        for (uint32_t d = 0u; d < dim; d++) {
-            dq += (double)q_emb[d] * (double)c[d];
-            dm += (double)m_emb[d] * (double)c[d];
-        }
-        sq  += dq;
-        sq2 += dq * dq;
-        sm  += dm;
-        sm2 += dm * dm;
-        valid++;
-    }
-    if (valid == 0u) return 0.0f;
-
-    double mu_q  = sq / (double)valid;
-    double var_q = sq2 / (double)valid - mu_q * mu_q;
-    double sd_q  = (var_q > 1e-8) ? sqrt(var_q) : 1e-4;
-
-    double mu_m  = sm / (double)valid;
-    double var_m = sm2 / (double)valid - mu_m * mu_m;
-    double sd_m  = (var_m > 1e-8) ? sqrt(var_m) : 1e-4;
+    for (size_t i = 0u; i < nm; i++) { sm += (double)top_m[i]; sm2 += (double)top_m[i] * (double)top_m[i]; }
+    double mu_m  = sm / (double)nm;
+    double var_m = sm2 / (double)nm - mu_m * mu_m;
+    double sd_m  = (var_m > 1e-4) ? sqrt(var_m) : 0.08;
 
     double z_q = ((double)raw_sim - mu_q) / sd_q;
     double z_m = ((double)raw_sim - mu_m) / sd_m;
@@ -2059,9 +2518,11 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     res.role       = ROSIE_ROLE_SANDBOX;
     res.duration_s = (float)n / (float)SPK_SR;
 
-    /* Pluggable anti-spoof hook runs before biometric matching so spoofed clips are always flagged. */
-    if (antispoof_opt && pcm && n > 0u) {
-        float spoof_prob = antispoof_opt(pcm, n, antispoof_ud);
+    /* Pluggable anti-spoof hook (falls back to built-in pure-C17 liveness heuristic when NULL). */
+    if (pcm && n > 0u) {
+        RosieSpkAntispoofFn spoof_fn = antispoof_opt ? antispoof_opt : rosie_spk_antispoof_heuristic;
+        float spoof_prob = spoof_fn(pcm, n, antispoof_opt ? antispoof_ud : NULL);
+        res.spoof_prob = spoof_prob;
         if (spoof_prob > 0.65f) {
             res.spoof_suspected = true;
             res.tier = ROSIE_SPK_MATCH_NONE;
@@ -2100,10 +2561,12 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     float eff_margin_t = (n < 35200u) ? (margin_t + 0.08f) : margin_t;
 
     float best1 = -2.0f, best2 = -2.0f;
+    size_t n_same = 0u;
     const RosieSpeakerProfile *win = NULL;
     for (size_t i = 0u; i < vault->count; i++) {
         const RosieSpeakerProfile *pr = &vault->items[i];
         if (pr->dim != dim || !rosie_str_ieq(pr->backend, be) || pr->n_protos == 0u) continue;
+        n_same++;
         float s = profile_best_sim(pr, emb, dim);
         if (s > best1) {
             best2 = best1;
@@ -2119,13 +2582,29 @@ RosieSpkMatchTier rosie_spk_identify_pcm_ex(RosieSpeakerEncoder     *enc,
     }
 
     float a_floor = backend_anchor_floor(be);
-    float margin = (best2 > -1.0f) ? (best1 - best2) : 1.0f;
-    res.sim        = best1;
-    res.margin     = margin;
-    res.anchor_sim = rosie_spk_cosine(win->protos[0], emb, dim);
-    res.asnorm_z   = compute_asnorm_z(emb, win->protos[0], dim, best1);
+    /* H-11: real margin against cohort/floor & tightened single-speaker thresholds (never 1.0f). */
+    float margin = compute_real_margin(vault, be, emb, dim, best1, best2, med_t);
+    if (n_same < 2u) {
+        eff_high_t += SPK_SINGLE_HIGH_BUMP;
+        a_floor    += SPK_SINGLE_ANCHOR_BUMP;
+    }
 
-    if (best1 >= eff_high_t && margin >= eff_margin_t &&
+    uint32_t real_cohort_sz = 0u;
+    res.sim         = best1;
+    res.margin      = margin;
+    res.anchor_sim  = rosie_spk_cosine(win->protos[0], emb, dim);
+    res.asnorm_z    = compute_asnorm_z(vault, be, win, emb, win->protos[0], dim, best1, &real_cohort_sz);
+    res.cohort_size = real_cohort_sz;
+
+    /* H-11: Gate HIGH on calibrated `asnorm_z` when real cohort is populated (>= 8 vectors). */
+    bool asnorm_pass = true;
+    if (real_cohort_sz >= ROSIE_SPK_COHORT_MIN_GATE) {
+        res.asnorm_gated = true;
+        float z_min = (n < 35200u) ? 2.0f : 1.5f;
+        asnorm_pass = (res.asnorm_z >= z_min);
+    }
+
+    if (best1 >= eff_high_t && margin >= eff_margin_t && asnorm_pass &&
         (!win->anchor_locked || res.anchor_sim >= a_floor)) {
         res.tier = ROSIE_SPK_MATCH_HIGH;
     } else if (best1 >= med_t) {
@@ -2189,24 +2668,34 @@ bool rosie_spk_verify_speaker(RosieSpeakerEncoder     *enc,
     float anchor_sim = rosie_spk_cosine(target->protos[0], emb, dim);
 
     float best_other = -2.0f;
+    size_t n_other = 0u;
     for (size_t i = 0u; i < vault->count; i++) {
         const RosieSpeakerProfile *pr = &vault->items[i];
         if (pr == target || pr->dim != dim || !rosie_str_ieq(pr->backend, be) || pr->n_protos == 0u) {
             continue;
         }
+        n_other++;
         float os = profile_best_sim(pr, emb, dim);
         if (os > best_other) best_other = os;
     }
 
-    float margin = (best_other > -1.0f) ? (target_sim - best_other) : 1.0f;
+    float high_t = 0.66f, med_t = 0.52f, margin_t = 0.06f;
+    backend_thresholds(be, NULL, &high_t, &med_t, &margin_t);
+    float a_floor = backend_anchor_floor(be);
+    float margin = compute_real_margin(vault, be, emb, dim, target_sim, best_other, med_t);
+    if (n_other == 0u) {
+        high_t  += SPK_SINGLE_HIGH_BUMP;
+        a_floor += SPK_SINGLE_ANCHOR_BUMP;
+    }
     if (sim_out) *sim_out = target_sim;
     if (margin_out) *margin_out = margin;
 
-    float high_t = 0.66f, margin_t = 0.06f;
-    backend_thresholds(be, NULL, &high_t, NULL, &margin_t);
-    float a_floor = backend_anchor_floor(be);
+    uint32_t real_cohort_sz = 0u;
+    float z = compute_asnorm_z(vault, be, target, emb, target->protos[0], dim, target_sim, &real_cohort_sz);
+    bool asnorm_pass = (real_cohort_sz < ROSIE_SPK_COHORT_MIN_GATE) || (z >= 1.5f);
 
     return (target_sim >= high_t) &&
            (!target->anchor_locked || anchor_sim >= a_floor) &&
-           (margin >= margin_t);
+           (margin >= margin_t) &&
+           asnorm_pass;
 }

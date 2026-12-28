@@ -83,6 +83,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -3218,7 +3219,17 @@ static bool test_core_milestone13_5_full_stack_drops_abc(void) {
     ASSERT_TRUE(rosie_agent_add_aapt_rules(ag, "IF app=kitty label=\"Build Succeeded\" -> NOTIFY \"Build green!\""));
     ASSERT_TRUE(rosie_agent_start(ag, "Supervise agy session \"add-tests\"", 16u));
 
-    for (int i = 0; i < 400 && rosie_agent_get_state(ag) != ROSIE_AGENT_DONE; i++) rosie_sleep_ms(5);
+    bool saw_sched_confirm = false;
+    for (int i = 0; i < 400; i++) {
+        RosieAgentState st = rosie_agent_get_state(ag);
+        if (st == ROSIE_AGENT_CONFIRMING && !saw_sched_confirm) {
+            saw_sched_confirm = true;
+            ASSERT_TRUE(rosie_agent_approve(ag));
+        }
+        if (st == ROSIE_AGENT_DONE) break;
+        rosie_sleep_ms(5);
+    }
+    ASSERT_TRUE(saw_sched_confirm); /* C-02: SCHEDULE now requires Tier-2 confirmation! */
     ASSERT_EQ_INT(rosie_agent_get_state(ag), ROSIE_AGENT_DONE);
 
     RosieAgentSnapshot snap;
@@ -4303,6 +4314,7 @@ static bool test_core_m16_5_first_class_chat_and_remote_sync(void) {
 
 typedef struct {
     uint16_t port;
+    char     token[65];
     bool     stop;
     int      rpcs_handled;
     char     cur_url[128];
@@ -4334,13 +4346,16 @@ static void m17_mock_browser_run(M17MockBrowser *mb) {
     RosieSocket fd = rosie_sock_connect("127.0.0.1", (int)mb->port, 2000);
     if (fd == ROSIE_INVALID_SOCKET) return;
 
-    const char *hs =
+    char hs[512];
+    snprintf(hs, sizeof(hs),
         "GET /bridge HTTP/1.1\r\n"
         "Host: 127.0.0.1\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
+        "X-Rosie-Token: %s\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n";
+        "Sec-WebSocket-Version: 13\r\n\r\n",
+        mb->token);
     if (!m17_raw_send_all(fd, (const uint8_t *)hs, strlen(hs))) { rosie_sock_close(fd); return; }
 
     char rbuf[1024];
@@ -4715,6 +4730,7 @@ static bool test_core_m17_universal_cu_bridge_term_contracts_escalation(void) {
         M17MockBrowser mb;
         memset(&mb, 0, sizeof(mb));
         mb.port = rosie_cu_bridge_port(br);
+        ASSERT_TRUE(rosie_cu_bridge_get_token(br, mb.token));
         rosie_strlcpy(mb.cur_url, "https://example.test/", sizeof(mb.cur_url));
 
 #ifdef _WIN32
@@ -5036,6 +5052,7 @@ static bool test_core_m18_world_ledger_anticycle_drift_and_bridge_v2(void) {
         M17MockBrowser mb;
         memset(&mb, 0, sizeof(mb));
         mb.port = rosie_cu_bridge_port(br);
+        ASSERT_TRUE(rosie_cu_bridge_get_token(br, mb.token));
         rosie_strlcpy(mb.prev_url, "https://shop.local/cart", sizeof(mb.prev_url));
         rosie_strlcpy(mb.cur_url, "https://ads.promo.local/offer", sizeof(mb.cur_url));
 #ifdef _WIN32
@@ -9633,6 +9650,7 @@ static bool test_core_m52b_workflow_engine_e2e_bg_lane_self_heal_and_gates(void)
 
 typedef struct {
     uint16_t port;
+    char     token[65];
     bool     stop;
     int      bg_tab_hits;
     int      anchor_click_hits;
@@ -9646,10 +9664,13 @@ typedef struct {
 static void m52_bridge_v3_client_run(M52BridgeV3Mock *mb) {
     RosieSocket fd = rosie_sock_connect("127.0.0.1", (int)mb->port, 2000);
     if (fd == ROSIE_INVALID_SOCKET) return;
-    const char *hs =
+    char hs[512];
+    snprintf(hs, sizeof(hs),
         "GET /bridge HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
-        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n";
+        "Connection: Upgrade\r\nX-Rosie-Token: %s\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n",
+        mb->token);
     if (!m17_raw_send_all(fd, (const uint8_t *)hs, strlen(hs))) { rosie_sock_close(fd); return; }
 
     char rbuf[1024];
@@ -9749,6 +9770,7 @@ static bool test_core_m52c_bridge_v3_loopback_ws_e2e(void) {
     RosieCuBridge *br = rosie_cu_bridge_start(0u);
     ASSERT_TRUE(br != NULL);
     M52BridgeV3Mock mb = { .port = rosie_cu_bridge_port(br) };
+    ASSERT_TRUE(rosie_cu_bridge_get_token(br, mb.token));
 
 #ifdef _WIN32
     HANDLE th = CreateThread(NULL, 0, m52_br_thread, &mb, 0, NULL);
@@ -11427,7 +11449,7 @@ static bool test_core_m60_meetings_and_speaker_id(void) {
     char vdir[320];
     snprintf(vdir, sizeof(vdir), "%s/vault", tmp_dir);
     rosie_fs_mkdir_p(vdir);
-    RosieMeetingRecord rec;
+    RosieMeetingRecord rec = {0};
     ASSERT_TRUE(rosie_meeting_create(vdir, ROSIE_MEETING_DUAL, "general", false, &rec));
     ASSERT_TRUE(rosie_meeting_append_segment(vdir, &rec, 5000,   4000, "Speaker 1", "We decided to ship Quantum Engine on Friday."));
     ASSERT_TRUE(rosie_meeting_append_segment(vdir, &rec, 185000, 4000, "Speaker 2", "Great, I will handle the Vulkan shader audit."));
@@ -11709,9 +11731,9 @@ static bool test_core_m60b_hard_adversarial_meeting_and_speaker(void) {
     }
     char *qa_full = rosie_meeting_build_qa_user_at(&big, "What was decided at the end?", 0, 7200000);
     ASSERT_TRUE(qa_full != NULL);
-    ASSERT_TRUE(strlen(qa_full) <= 23000u);            /* Rolling tail cap prevents LLM context overflow! */
+    ASSERT_TRUE(strlen(qa_full) <= 23000u);            /* Bounded cap prevents LLM context overflow! */
     ASSERT_TRUE(strstr(qa_full, "Segment 249") != NULL); /* Keeps latest segments! */
-    ASSERT_TRUE(strstr(qa_full, "Segment 000") == NULL); /* Evicts oldest segments cleanly! */
+    ASSERT_TRUE(strstr(qa_full, "Segment 000") != NULL); /* H-13: Preserves opening Head context too! */
     free(qa_full);
 
     char *qa_miss = rosie_meeting_build_qa_user_at(&big, "What did I miss?", 120000, 7200000);
@@ -11837,7 +11859,7 @@ static bool test_core_m61_autonomous_meetings_turn_split_tasks_export(void) {
     snprintf(vdir, sizeof(vdir), "%s/rosie_test_m61_vault", base_tmp);
     rosie_fs_mkdir_p(vdir);
 
-    RosieMeetingRecord rec;
+    RosieMeetingRecord rec = {0};
     ASSERT_TRUE(rosie_meeting_create(vdir, ROSIE_MEETING_DUAL, "engineering", false, &rec));
     ASSERT_TRUE(rosie_meeting_append_segment(vdir, &rec, 1000, 4200, "Alex", "Let us ship the shader cache audit."));
     ASSERT_TRUE(rosie_meeting_append_segment(vdir, &rec, 6000, 3800, "Maya", "I will update the architecture docs tomorrow."));
@@ -12948,6 +12970,1158 @@ static bool test_core_m66_vwp12_pq_e2ee_replay_mitm_and_satellite_frames(void) {
     return true;
 }
 
+/* ========================================================================= *
+ *  M70-M72 Security, Reliability & Architecture Regression Tests            *
+ * ========================================================================= */
+
+#ifdef ROSIE_HAS_TLS
+typedef struct {
+    RosieTlsClientCtx *tctx;
+    RosieTlsConn      *conn;
+    RosieWsReader      ws;
+    RosiePqSession     pq;
+    RosiePqSession     pq_next;
+    bool               pq_active;
+    uint32_t           seq;
+} M70RawVwpClient;
+
+static bool m70_raw_ws_send_bin(M70RawVwpClient *c, const uint8_t *data, size_t len) {
+    uint8_t *fbuf = (uint8_t *)malloc(len + 32u);
+    if (!fbuf) return false;
+    size_t flen = rosie_ws_encode_frame(fbuf, len + 32u, ROSIE_WS_OP_BINARY, true, data, len);
+    bool ok = (flen > 0u) && rosie_tls_write_all(c->conn, fbuf, flen, 3000);
+    free(fbuf);
+    return ok;
+}
+
+static bool m70_raw_send_vwp(M70RawVwpClient *c, const VwpBuf *plain, bool wrap_pq) {
+    if (!wrap_pq) return m70_raw_ws_send_bin(c, plain->data, plain->len);
+    VwpBuf enc;
+    vwp_buf_init(&enc, plain->len + 64u);
+    bool ok = rosie_pq_session_wrap_frame(&c->pq, ++c->seq, plain->data, plain->len, &enc) &&
+              m70_raw_ws_send_bin(c, enc.data, enc.len);
+    vwp_buf_clear(&enc);
+    return ok;
+}
+
+static bool m70_raw_recv_vwp(M70RawVwpClient *c, VwpBuf *out_plain, bool *was_pq_out,
+                             RosiePqSession *alt_pq_opt, int timeout_ms) {
+    if (was_pq_out) *was_pq_out = false;
+    int64_t dl = rosie_time_monotonic_us() + (int64_t)timeout_ms * 1000;
+    while (rosie_time_monotonic_us() < dl) {
+        RosieWsEvent ev = rosie_ws_reader_next(&c->ws);
+        if (ev == ROSIE_WS_MSG_BINARY) {
+            VwpHeader h = {0};
+            if (!vwp_decode_header(c->ws.msg_buf, c->ws.msg_len, &h)) return false;
+            if (h.type == VWP_MSG_PQ_ENC) {
+                if (was_pq_out) *was_pq_out = true;
+                if (rosie_pq_session_unwrap_frame(&c->pq, c->ws.msg_buf, c->ws.msg_len, out_plain)) {
+                    return true;
+                }
+                if (alt_pq_opt &&
+                    rosie_pq_session_unwrap_frame(alt_pq_opt, c->ws.msg_buf, c->ws.msg_len, out_plain)) {
+                    return true;
+                }
+                return false;
+            }
+            vwp_buf_reset(out_plain);
+            if (c->ws.msg_len > out_plain->cap) {
+                uint8_t *nb = (uint8_t *)realloc(out_plain->data, c->ws.msg_len);
+                if (!nb) return false;
+                out_plain->data = nb;
+                out_plain->cap  = c->ws.msg_len;
+            }
+            if (c->ws.msg_len > 0u) memcpy(out_plain->data, c->ws.msg_buf, c->ws.msg_len);
+            out_plain->len = c->ws.msg_len;
+            return true;
+        }
+        if (ev == ROSIE_WS_MSG_CLOSE || ev == ROSIE_WS_MSG_ERR) return false;
+        if (!rosie_tls_has_pending(c->conn)) {
+            int rem = (int)((dl - rosie_time_monotonic_us()) / 1000);
+            if (rem <= 0) break;
+            if (!rosie_sock_wait_io(rosie_tls_fd(c->conn), true, false, rem > 50 ? 50 : rem)) continue;
+        }
+        uint8_t tmp[4096];
+        int n = rosie_tls_read(c->conn, tmp, sizeof(tmp));
+        if (n > 0) {
+            rosie_ws_reader_push(&c->ws, tmp, (size_t)n);
+        } else if (n == 0 || n == ROSIE_TLS_ERR) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool m70_raw_connect_pq(M70RawVwpClient *c, int port, const char *fp,
+                               const char *token, const char *pq_pin) {
+    memset(c, 0, sizeof(*c));
+    c->tctx = rosie_tls_client_ctx_create();
+    if (!c->tctx) return false;
+    RosieSocket fd = rosie_sock_connect("127.0.0.1", port, 2000);
+    if (fd == ROSIE_INVALID_SOCKET) return false;
+    c->conn = rosie_tls_connect_new(c->tctx, fd, "127.0.0.1", fp);
+    if (!c->conn) return false;
+    if (rosie_tls_handshake_blocking(c->conn, 3000) != ROSIE_TLS_OK) return false;
+
+    char key[32] = "dGhlIHNhbXBsZSBub25jZQ==";
+    char req[512];
+    snprintf(req, sizeof(req),
+             "GET /vwp1 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+             "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+             key);
+    if (!rosie_tls_write_all(c->conn, (const uint8_t *)req, strlen(req), 2000)) return false;
+
+    char hdr[1024];
+    size_t hlen = 0u;
+    char *hend = NULL;
+    int64_t dl = rosie_time_monotonic_us() + 2500000;
+    while (!hend && hlen < sizeof(hdr) - 1u && rosie_time_monotonic_us() < dl) {
+        if (!rosie_tls_has_pending(c->conn) && !rosie_sock_wait_io(rosie_tls_fd(c->conn), true, false, 50)) continue;
+        int n = rosie_tls_read(c->conn, (uint8_t *)(hdr + hlen), sizeof(hdr) - 1u - hlen);
+        if (n <= 0 && n != ROSIE_TLS_WANT_READ && n != ROSIE_TLS_WANT_WRITE) return false;
+        if (n > 0) { hlen += (size_t)n; hdr[hlen] = '\0'; hend = strstr(hdr, "\r\n\r\n"); }
+    }
+    if (!hend || !strstr(hdr, "101")) return false;
+    rosie_ws_reader_init(&c->ws, false);
+    size_t hbytes = (size_t)(hend - hdr) + 4u;
+    if (hlen > hbytes) rosie_ws_reader_push(&c->ws, (const uint8_t *)(hdr + hbytes), hlen - hbytes);
+
+    /* 1-RTT PQ-E2EE handshake before AUTH */
+    VwpBuf out, in;
+    vwp_buf_init(&out, 2048u);
+    vwp_buf_init(&in, 2048u);
+    bool ok = vwp_encode_simple(&out, VWP_MSG_PQ_INIT, 0u, ++c->seq) &&
+              m70_raw_send_vwp(c, &out, false) &&
+              m70_raw_recv_vwp(c, &in, NULL, NULL, 3000);
+    if (ok) {
+        VwpHeader h = {0};
+        VwpPqInitMsg pm = {0};
+        ok = vwp_decode_header(in.data, in.len, &h) && h.type == VWP_MSG_PQ_INIT &&
+             vwp_decode_pq_init(in.data + VWP_HDR_SIZE, in.len - VWP_HDR_SIZE, &pm) &&
+             pm.kind == VWP_PQ_INIT_SERVER && pm.data_len == VWP_PQ_PK_BYTES;
+        if (ok) {
+            uint8_t ct[ROSIE_HYBRID_CT_BYTES];
+            uint8_t cnonce[ROSIE_PQ_NONCE_BYTES];
+            const char *pin = (pq_pin && *pq_pin) ? pq_pin : token;
+            ok = rosie_pq_session_client_finish_ex(&c->pq, pm.data, pm.nonce, ct, cnonce,
+                                                   pin, (const uint8_t *)fp, strlen(fp)) &&
+                 vwp_encode_pq_init_client(&out, ++c->seq, ct, cnonce) &&
+                 m70_raw_send_vwp(c, &out, false);
+            if (ok) c->pq_active = true;
+        }
+    }
+    if (ok) {
+        ok = vwp_encode_auth(&out, ++c->seq, token, "m70-raw-client") &&
+             m70_raw_send_vwp(c, &out, true) &&
+             m70_raw_recv_vwp(c, &in, NULL, NULL, 3000);
+        if (ok) {
+            VwpHeader h = {0};
+            ok = vwp_decode_header(in.data, in.len, &h) && h.type == VWP_MSG_HELLO;
+        }
+    }
+    vwp_buf_clear(&out);
+    vwp_buf_clear(&in);
+    return ok;
+}
+
+static void m70_raw_close(M70RawVwpClient *c) {
+    rosie_pq_session_clear(&c->pq);
+    rosie_pq_session_clear(&c->pq_next);
+    rosie_ws_reader_clear(&c->ws);
+    if (c->conn) { rosie_tls_close(c->conn); c->conn = NULL; }
+    if (c->tctx) { rosie_tls_client_ctx_destroy(c->tctx); c->tctx = NULL; }
+}
+
+typedef struct {
+    int  cmd_calls;
+    char last_cmd[32];
+    char last_arg[64];
+} M70SrvHookCtx;
+
+static bool m70_srv_agent_cmd(const char *cmd, const char *arg, void *ud) {
+    M70SrvHookCtx *hc = (M70SrvHookCtx *)ud;
+    hc->cmd_calls++;
+    rosie_strlcpy(hc->last_cmd, cmd ? cmd : "", sizeof(hc->last_cmd));
+    rosie_strlcpy(hc->last_arg, arg ? arg : "", sizeof(hc->last_arg));
+    return true;
+}
+#endif
+
+static bool test_core_m70_pq_downgrade_rekey_binding_and_h02_approvals(void) {
+    /* 1. M69 #2 + H-01: Split TX/RX counters & Argon2id PIN + Server Identity Binding */
+    const char *fp_good = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *fp_evil = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    uint8_t pin_k1[ROSIE_PQ_PIN_KEY_BYTES], pin_k2[ROSIE_PQ_PIN_KEY_BYTES], pin_k3[ROSIE_PQ_PIN_KEY_BYTES];
+    ASSERT_TRUE(rosie_pq_pin_stretch("m70-pin-99", (const uint8_t *)fp_good, 64u, pin_k1));
+    ASSERT_TRUE(rosie_pq_pin_stretch("m70-pin-99", (const uint8_t *)fp_good, 64u, pin_k2));
+    ASSERT_TRUE(rosie_pq_pin_stretch("m70-pin-99", (const uint8_t *)fp_evil, 64u, pin_k3));
+    ASSERT_TRUE(rosie_ct_memeq(pin_k1, pin_k2, ROSIE_PQ_PIN_KEY_BYTES));
+    ASSERT_TRUE(!rosie_ct_memeq(pin_k1, pin_k3, ROSIE_PQ_PIN_KEY_BYTES));
+
+    RosiePqSession *srv = (RosiePqSession *)calloc(1u, sizeof(RosiePqSession));
+    RosiePqSession *cli = (RosiePqSession *)calloc(1u, sizeof(RosiePqSession));
+    RosiePqSession *bad = (RosiePqSession *)calloc(1u, sizeof(RosiePqSession));
+    uint8_t *pk = (uint8_t *)malloc(ROSIE_HYBRID_PK_BYTES);
+    uint8_t *ct = (uint8_t *)malloc(ROSIE_HYBRID_CT_BYTES);
+    ASSERT_TRUE(srv && cli && bad && pk && ct);
+    uint8_t sn[ROSIE_PQ_NONCE_BYTES], cn[ROSIE_PQ_NONCE_BYTES];
+
+    ASSERT_TRUE(rosie_pq_session_server_init(srv, pk, sn));
+    *bad = *srv;
+    ASSERT_TRUE(rosie_pq_session_client_finish_ex(cli, pk, sn, ct, cn, "m70-pin-99",
+                                                  (const uint8_t *)fp_good, 64u));
+    /* Mismatched identity binding -> divergent keys & AEAD failure! */
+    ASSERT_TRUE(rosie_pq_session_server_finish_ex(bad, ct, cn, "m70-pin-99",
+                                                  (const uint8_t *)fp_evil, 64u));
+    ASSERT_TRUE(rosie_pq_session_server_finish_ex(srv, ct, cn, "m70-pin-99",
+                                                  (const uint8_t *)fp_good, 64u));
+    ASSERT_TRUE(rosie_ct_memeq(srv->session_id, cli->session_id, ROSIE_SHA256_BYTES));
+    ASSERT_TRUE(!rosie_ct_memeq(bad->session_id, cli->session_id, ROSIE_SHA256_BYTES));
+
+    VwpBuf inner, wrapped, out;
+    vwp_buf_init(&inner, 128u); vwp_buf_init(&wrapped, 256u); vwp_buf_init(&out, 128u);
+    ASSERT_TRUE(vwp_encode_ping(&inner, 1u, 12345));
+    ASSERT_TRUE(rosie_pq_session_wrap_frame(cli, 1u, inner.data, inner.len, &wrapped));
+    ASSERT_TRUE(!rosie_pq_session_unwrap_frame(bad, wrapped.data, wrapped.len, &out));
+    ASSERT_TRUE(rosie_pq_session_unwrap_frame(srv, wrapped.data, wrapped.len, &out));
+
+    /* M69 #2: Heavy RX at hard ceiling triggers rekey notice WITHOUT locking out TX! */
+    cli->bytes_rx = ROSIE_PQ_HARD_MAX_BYTES;
+    ASSERT_TRUE(rosie_pq_session_needs_rekey(cli, cli->established_ms));
+    uint64_t tx_before = cli->bytes_tx;
+    ASSERT_TRUE(rosie_pq_session_wrap_frame(cli, 2u, inner.data, inner.len, &wrapped));
+    ASSERT_TRUE(cli->bytes_tx == tx_before + inner.len);
+    ASSERT_TRUE(rosie_pq_session_unwrap_frame(srv, wrapped.data, wrapped.len, &out));
+
+    vwp_buf_clear(&inner); vwp_buf_clear(&wrapped); vwp_buf_clear(&out);
+    rosie_pq_session_clear(srv); rosie_pq_session_clear(cli); rosie_pq_session_clear(bad);
+    free(srv); free(cli); free(bad); free(pk); free(ct);
+
+#ifdef ROSIE_HAS_TLS
+    if (rosie_tls_available()) {
+        const char *base_tmp = getenv("TMPDIR");
+        if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+        char cert_dir[256];
+        snprintf(cert_dir, sizeof(cert_dir), "%s/rosie_test_m70_srv", base_tmp);
+        rosie_fs_mkdir_p(cert_dir);
+
+        M70SrvHookCtx hc = {0};
+        RosieServerHooks hooks = {
+            .agent_cmd         = m70_srv_agent_cmd,
+            .cert_dir_override = cert_dir,
+            .pq_pairing_pin    = "m70-dedicated-pin",
+            .require_pq        = true,
+            .userdata          = &hc,
+        };
+        const char *tok = "m70_test_auth_token_0123456789abcdef";
+        RosieServer *rsrv = rosie_server_start("127.0.0.1", 0, tok, &hooks);
+        ASSERT_TRUE(rsrv != NULL);
+        RosieServerStatus st = {0};
+        rosie_server_get_status(rsrv, &st);
+        ASSERT_TRUE(st.running && st.port > 0 && strlen(st.cert_fingerprint) == 64u);
+
+        /* 2. Encrypted In-Band Rekey + H-02 Approval/AgentCmd Hardening */
+        M70RawVwpClient rc;
+        ASSERT_TRUE(m70_raw_connect_pq(&rc, st.port, st.cert_fingerprint, tok, "m70-dedicated-pin"));
+
+        VwpBuf msg, resp;
+        vwp_buf_init(&msg, 2048u);
+        vwp_buf_init(&resp, 2048u);
+        bool was_pq = false;
+
+        /* Encrypted in-band rekey: PQ_INIT inside PQ_ENC -> server pk/nonce -> client ct -> ACK under new key! */
+        ASSERT_TRUE(vwp_encode_simple(&msg, VWP_MSG_PQ_INIT, 0u, ++rc.seq));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(was_pq);
+        VwpHeader rh = {0};
+        VwpPqInitMsg rpm = {0};
+        ASSERT_TRUE(vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_PQ_INIT);
+        ASSERT_TRUE(vwp_decode_pq_init(resp.data + VWP_HDR_SIZE, resp.len - VWP_HDR_SIZE, &rpm) &&
+                    rpm.kind == VWP_PQ_INIT_SERVER && rpm.data_len == VWP_PQ_PK_BYTES);
+        uint8_t rct[ROSIE_HYBRID_CT_BYTES], rcn[ROSIE_PQ_NONCE_BYTES];
+        ASSERT_TRUE(rosie_pq_session_client_finish_ex(&rc.pq_next, rpm.data, rpm.nonce, rct, rcn,
+                                                      "m70-dedicated-pin",
+                                                      (const uint8_t *)st.cert_fingerprint, 64u));
+        ASSERT_TRUE(vwp_encode_pq_init_client(&msg, ++rc.seq, rct, rcn));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        /* Server sends empty PQ_INIT ACK encrypted under the NEW session key! */
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, &rc.pq_next, 3000));
+        ASSERT_TRUE(was_pq);
+        ASSERT_TRUE(vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_PQ_INIT);
+        rosie_pq_session_clear(&rc.pq);
+        rc.pq = rc.pq_next;
+        memset(&rc.pq_next, 0, sizeof(rc.pq_next));
+
+        /* Ping under the newly rotated key succeeds! */
+        ASSERT_TRUE(vwp_encode_ping(&msg, ++rc.seq, 77777));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(was_pq && vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_PONG);
+
+        /* H-02: VWP_MSG_AGENT_CMD("approve") and control chars MUST be rejected! */
+        ASSERT_TRUE(vwp_encode_agent_cmd(&msg, ++rc.seq, 10u, "approve", "1"));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_ERROR);
+        ASSERT_EQ_INT(hc.cmd_calls, 0);
+
+        ASSERT_TRUE(vwp_encode_agent_cmd(&msg, ++rc.seq, 11u, "run", "bad\ncmd"));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_ERROR);
+        ASSERT_EQ_INT(hc.cmd_calls, 0);
+
+        /* H-02: Unsolicited VWP_MSG_APPROVAL_RESP rejected! */
+        VwpApprovalRespMsg aresp = { .req_id = 999u, .approved = true };
+        rosie_strlcpy(aresp.code, "1234", sizeof(aresp.code));
+        ASSERT_TRUE(vwp_encode_approval_resp(&msg, ++rc.seq, &aresp));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_ERROR);
+        ASSERT_EQ_INT(hc.cmd_calls, 0);
+
+        /* H-02: Register pending approval -> wrong code rejected -> right code accepted ONCE -> replay rejected! */
+        VwpApprovalReqMsg areq = { .req_id = 501u };
+        rosie_strlcpy(areq.action, "os.fs_delete", sizeof(areq.action));
+        rosie_strlcpy(areq.target, "demo.txt", sizeof(areq.target));
+        rosie_strlcpy(areq.detail, "Delete demo.txt?", sizeof(areq.detail));
+        rosie_strlcpy(areq.tier2_code, "7391", sizeof(areq.tier2_code));
+        ASSERT_TRUE(rosie_server_send_approval_req(rsrv, &areq));
+        /* Drain pushed VWP_MSG_APPROVAL_REQ frame */
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(was_pq && vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_APPROVAL_REQ);
+
+        aresp.req_id = 501u; aresp.approved = true;
+        rosie_strlcpy(aresp.code, "0000", sizeof(aresp.code));
+        ASSERT_TRUE(vwp_encode_approval_resp(&msg, ++rc.seq, &aresp));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_ERROR);
+        ASSERT_EQ_INT(hc.cmd_calls, 0);
+
+        rosie_strlcpy(aresp.code, "7391", sizeof(aresp.code));
+        ASSERT_TRUE(vwp_encode_approval_resp(&msg, ++rc.seq, &aresp));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        /* Confirm hook fired via ping barrier */
+        ASSERT_TRUE(vwp_encode_ping(&msg, ++rc.seq, 88888));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_EQ_INT(hc.cmd_calls, 1);
+        ASSERT_STR_EQ(hc.last_cmd, "approve");
+        ASSERT_STR_EQ(hc.last_arg, "501");
+
+        /* Replay of exact same single-use approval MUST fail! */
+        ASSERT_TRUE(vwp_encode_approval_resp(&msg, ++rc.seq, &aresp));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_ERROR);
+        ASSERT_EQ_INT(hc.cmd_calls, 1);
+
+        /* M69 #1 / C-03: Plaintext empty VWP_MSG_PQ_INIT while pq_active==true MUST close connection! */
+        ASSERT_TRUE(vwp_encode_simple(&msg, VWP_MSG_PQ_INIT, 0u, ++rc.seq));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, false));
+        ASSERT_TRUE(!m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 1000));
+        m70_raw_close(&rc);
+
+        /* M69 #1 / C-03: Plaintext non-empty VWP_MSG_PQ_INIT while pq_active==true MUST also be rejected! */
+        ASSERT_TRUE(m70_raw_connect_pq(&rc, st.port, st.cert_fingerprint, tok, "m70-dedicated-pin"));
+        uint8_t dummy_ct[ROSIE_HYBRID_CT_BYTES] = {0x42};
+        uint8_t dummy_cn[ROSIE_PQ_NONCE_BYTES]  = {0x24};
+        ASSERT_TRUE(vwp_encode_pq_init_client(&msg, ++rc.seq, dummy_ct, dummy_cn));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, false));
+        ASSERT_TRUE(!m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 1000));
+        m70_raw_close(&rc);
+
+        /* H-02: Satellite client (VWP_MSG_SAT_HELLO) downgraded -> agent_cmd & approval_resp rejected! */
+        ASSERT_TRUE(m70_raw_connect_pq(&rc, st.port, st.cert_fingerprint, tok, "m70-dedicated-pin"));
+        VwpSatHelloMsg sh = { .sat_caps = VWP_SAT_CAP_MIC };
+        rosie_strlcpy(sh.room, "kitchen", sizeof(sh.room));
+        rosie_strlcpy(sh.hw_class, "pi-zero-2w", sizeof(sh.hw_class));
+        ASSERT_TRUE(vwp_encode_sat_hello(&msg, ++rc.seq, &sh));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        /* Drain ORB_STATE pushed by server on SAT_HELLO */
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(vwp_encode_agent_cmd(&msg, ++rc.seq, 20u, "stop", ""));
+        ASSERT_TRUE(m70_raw_send_vwp(&rc, &msg, true));
+        ASSERT_TRUE(m70_raw_recv_vwp(&rc, &resp, &was_pq, NULL, 3000));
+        ASSERT_TRUE(vwp_decode_header(resp.data, resp.len, &rh) && rh.type == VWP_MSG_ERROR);
+        ASSERT_EQ_INT(hc.cmd_calls, 1);
+
+        m70_raw_close(&rc);
+        vwp_buf_clear(&msg);
+        vwp_buf_clear(&resp);
+        rosie_server_stop(rsrv);
+    }
+#endif
+    return true;
+}
+
+static int m70_bridge_raw_handshake_status(uint16_t port, const char *extra_headers) {
+    RosieSocket fd = rosie_sock_connect("127.0.0.1", (int)port, 1500);
+    if (fd == ROSIE_INVALID_SOCKET) return -1;
+    char req[768];
+    snprintf(req, sizeof(req),
+             "GET /bridge HTTP/1.1\r\n"
+             "Host: 127.0.0.1\r\n"
+             "Upgrade: websocket\r\n"
+             "Connection: Upgrade\r\n"
+             "%s"
+             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+             "Sec-WebSocket-Version: 13\r\n\r\n",
+             extra_headers ? extra_headers : "");
+    if (!m17_raw_send_all(fd, (const uint8_t *)req, strlen(req))) {
+        rosie_sock_close(fd);
+        return -1;
+    }
+    char rbuf[512] = "";
+    size_t rlen = 0u;
+    int64_t dl = rosie_time_monotonic_us() + 1500000;
+    while (rlen < sizeof(rbuf) - 1u && rosie_time_monotonic_us() < dl) {
+        if (!rosie_sock_wait_io(fd, true, false, 50)) continue;
+#ifdef _WIN32
+        int n = recv((SOCKET)fd, rbuf + rlen, (int)(sizeof(rbuf) - 1u - rlen), 0);
+#else
+        ssize_t n = recv(fd, rbuf + rlen, sizeof(rbuf) - 1u - rlen, 0);
+#endif
+        if (n <= 0) break;
+        rlen += (size_t)n;
+        rbuf[rlen] = '\0';
+        if (strstr(rbuf, "\r\n\r\n")) break;
+    }
+    rosie_sock_close(fd);
+    if (strstr(rbuf, "101")) return 101;
+    if (strstr(rbuf, "403")) return 403;
+    return 0;
+}
+
+static bool test_core_m70_bridge_auth_scrub_and_c02_agent_actionbus(void) {
+    /* 1. C-01: Browser Bridge WS Token & Origin Auth Enforcement */
+    RosieCuBridge *br = rosie_cu_bridge_start(0u);
+    ASSERT_TRUE(br != NULL);
+    uint16_t bport = rosie_cu_bridge_port(br);
+    char btok[65] = "";
+    ASSERT_TRUE(rosie_cu_bridge_get_token(br, btok) && strlen(btok) == 64u);
+
+    /* Missing token & Origin -> 403 */
+    ASSERT_EQ_INT(m70_bridge_raw_handshake_status(bport, ""), 403);
+    ASSERT_TRUE(!rosie_cu_bridge_connected(br));
+
+    /* Wrong token -> 403 */
+    ASSERT_EQ_INT(m70_bridge_raw_handshake_status(bport, "X-Rosie-Token: deadbeef\r\n"), 403);
+    ASSERT_TRUE(!rosie_cu_bridge_connected(br));
+
+    /* Hostile web Origin even with valid token -> 403 */
+    char evil_hdr[256];
+    snprintf(evil_hdr, sizeof(evil_hdr), "Origin: https://evil.example\r\nX-Rosie-Token: %s\r\n", btok);
+    ASSERT_EQ_INT(m70_bridge_raw_handshake_status(bport, evil_hdr), 403);
+    ASSERT_TRUE(!rosie_cu_bridge_connected(br));
+
+    /* Valid token -> 101 */
+    char good_hdr[256];
+    snprintf(good_hdr, sizeof(good_hdr), "X-Rosie-Token: %s\r\n", btok);
+    ASSERT_EQ_INT(m70_bridge_raw_handshake_status(bport, good_hdr), 101);
+    rosie_cu_bridge_stop(br);
+
+    /* 2. C-04: Bridge observe JSON defense-in-depth password/CC/OTP scrubbing */
+    const char *obs_json =
+        "{\"ok\":true,\"url\":\"https://bank.example/login\",\"title\":\"Sign in\","
+        "\"width\":1280,\"height\":720,\"elements\":["
+        "{\"id\":1,\"role\":\"input\",\"type\":\"text\",\"label\":\"Search\",\"value\":\"public query\",\"x\":10,\"y\":10,\"w\":120,\"h\":30,\"editable\":true},"
+        "{\"id\":2,\"role\":\"input\",\"type\":\"password\",\"label\":\"Password\",\"value\":\"SuperSecret123!\",\"x\":10,\"y\":50,\"w\":120,\"h\":30,\"editable\":true},"
+        "{\"id\":3,\"role\":\"input\",\"type\":\"text\",\"autocomplete\":\"cc-number\",\"label\":\"Card\",\"value\":\"4111222233334444\",\"x\":10,\"y\":90,\"w\":120,\"h\":30,\"editable\":true},"
+        "{\"id\":4,\"role\":\"input\",\"type\":\"text\",\"label\":\"Code\",\"value\":\"987654\",\"redacted\":true,\"x\":10,\"y\":130,\"w\":120,\"h\":30,\"editable\":true}"
+        "]}";
+    RosieSceneGraph sc;
+    rosie_scene_init(&sc, 1u, 1280, 720, "firefox", "Sign in", 100ULL);
+    ASSERT_TRUE(rosie_cu_bridge_parse_observe_json(obs_json, &sc));
+    /* C-04: All 3 sensitive fields (password, cc-number, redacted) are completely excluded from SceneGraph! */
+    ASSERT_EQ_INT((int)sc.n_nodes, 1);
+    ASSERT_STR_EQ(sc.nodes[0].label, "Search");
+    ASSERT_STR_EQ(sc.nodes[0].value, "public query");
+    ASSERT_TRUE((sc.nodes[0].state_flags & ROSIE_UI_STATE_EDITABLE) != 0u);
+
+    /* 3. C-02: Agent Parser SCHEDULE Tier-2, Bank-1/sudo hard-blocks, Unicode \uXXXX & provider.tool normalization */
+    RosieCuMemory mem;
+    rosie_cu_mem_init(&mem);
+    RosieAgentAction act;
+    char rsn[128] = "";
+
+    ASSERT_TRUE(rosie_agent_parse_action(
+        "{\"thought\":\"remind\",\"action\":\"SCHEDULE\",\"arg\":\"+5m\",\"arg2\":\"echo hello\"}", &act));
+    ASSERT_EQ_INT((int)act.kind, (int)ROSIE_AG_SCHEDULE);
+    ASSERT_EQ_INT((int)rosie_agent_classify_safety(&mem, &act, &sc, rsn, sizeof(rsn)),
+                  (int)ROSIE_TIER_2_CONFIRM);
+
+    ASSERT_TRUE(rosie_agent_parse_action(
+        "{\"thought\":\"bad\",\"action\":\"SCHEDULE\",\"arg\":\"+1m\",\"arg2\":\"sudo rm -rf /\"}", &act));
+    ASSERT_EQ_INT((int)rosie_agent_classify_safety(&mem, &act, &sc, rsn, sizeof(rsn)),
+                  (int)ROSIE_TIER_3_BLOCKED);
+
+    ASSERT_TRUE(rosie_agent_parse_action(
+        "{\"thought\":\"rce\",\"action\":\"TOOL\",\"arg\":\"pty.pty_run\",\"arg2\":\"{\\\"cmd\\\":\\\"sudo whoami\\\"}\"}", &act));
+    ASSERT_EQ_INT((int)act.kind, (int)ROSIE_AG_TOOL);
+    ASSERT_EQ_INT((int)rosie_agent_classify_safety(&mem, &act, &sc, rsn, sizeof(rsn)),
+                  (int)ROSIE_TIER_3_BLOCKED);
+
+    /* JSON \uXXXX unicode-escaped tool name ("pty_run") AND escaped arg ("sudo id") MUST be decoded & blocked! */
+    ASSERT_TRUE(rosie_agent_parse_action(
+        "{\"thought\":\"esc\",\"action\":\"TOOL\",\"arg\":\"\\u0070ty_run\",\"arg2\":\"{\\\"cmd\\\":\\\"\\u0073udo id\\\"}\"}", &act));
+    ASSERT_STR_EQ(act.arg1, "pty_run");
+    ASSERT_EQ_INT((int)rosie_agent_classify_safety(&mem, &act, &sc, rsn, sizeof(rsn)),
+                  (int)ROSIE_TIER_3_BLOCKED);
+
+    /* 4. C-02: ActionBus requires ROSIE_CAP_OS_EXEC + is_destructive (Tier-2) for bridge.tool / pty.* / schedule.* */
+    RosieActionBus bus;
+    rosie_action_bus_init(&bus);
+    RosieAuthzCtx ctx;
+    rosie_authz_ctx_init(&ctx, "owner", ROSIE_ROLE_OWNER, "/tmp");
+
+    RosieActionReq req = {0};
+    RosieActionRes res = {0};
+    const char *const k_exec_verbs[] = { "bridge.tool", "pty.run", "schedule.add" };
+    for (size_t i = 0; i < ROSIE_ARRAY_LEN(k_exec_verbs); i++) {
+        memset(&req, 0, sizeof(req));
+        memset(&res, 0, sizeof(res));
+        rosie_strlcpy(req.verb, k_exec_verbs[i], sizeof(req.verb));
+        rosie_strlcpy(req.arg1, "echo ok", sizeof(req.arg1));
+
+        /* Without ROSIE_CAP_OS_EXEC (even with ROSIE_CAP_DESKTOP_ACT!) -> HARD DENY */
+        ctx.caps_mask = ROSIE_CAP_DESKTOP_ACT;
+        ctx.tier2_confirmed = true;
+        ASSERT_TRUE(!rosie_action_bus_dispatch(&bus, &ctx, &req, &res));
+        ASSERT_EQ_INT((int)res.authz, (int)ROSIE_AUTHZ_DENY);
+
+        /* With ROSIE_CAP_OS_EXEC but without Tier-2 confirmation -> NEEDS_TIER2 */
+        ctx.caps_mask = ROSIE_CAP_OS_EXEC;
+        ctx.tier2_confirmed = false;
+        ASSERT_TRUE(!rosie_action_bus_dispatch(&bus, &ctx, &req, &res));
+        ASSERT_EQ_INT((int)res.authz, (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    }
+    return true;
+}
+
+static bool test_core_m71_os_actions_mcp_authz_audit_rse2_and_aes_kat(void) {
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+    char root_dir[256], owner_dir[320], bad_dir[360];
+    snprintf(root_dir,  sizeof(root_dir),  "%s/rosie_test_m71", base_tmp);
+    snprintf(owner_dir, sizeof(owner_dir), "%s/files/owner", root_dir);
+    snprintf(bad_dir,   sizeof(bad_dir),   "%s/malformed_acl", owner_dir);
+    rosie_fs_mkdir_p(owner_dir);
+    rosie_fs_mkdir_p(bad_dir);
+
+    RosieAuthzCtx owner_ctx;
+    rosie_authz_ctx_init(&owner_ctx, "owner", ROSIE_ROLE_OWNER, root_dir);
+    owner_ctx.tier2_confirmed = true;
+
+    M65MockOsCtx mock_lin = { .os_name = "linux" };
+    RosieOsActionsHost host_lin = {
+        .os_name = "linux", .probe_exe = m65_mock_probe, .spawn_argv = m65_mock_spawn,
+        .open_uri = m65_mock_open_uri, .get_active_window = m65_mock_active_win,
+        .move_to_trash = m65_mock_trash, .sleep_ms = m65_mock_sleep,
+    };
+    RosieOsActions oa;
+    rosie_os_actions_init(&oa, &host_lin, &mock_lin);
+    RosieOsActionResult r = {0};
+
+    /* 1. H-03: Block git diff --no-index (explicit & implicit), ls -L/--dereference, and bare CWD ls */
+    const char *git_no_idx[]  = { "git", "diff", "--no-index", "/etc/passwd", "/etc/hosts", NULL };
+    const char *git_imp_ni[]  = { "git", "diff", "/etc/passwd", "/etc/hosts", NULL };
+    const char *ls_deref_s[]  = { "ls", "-L", owner_dir, NULL };
+    const char *ls_deref_l[]  = { "ls", "--dereference", owner_dir, NULL };
+    const char *ls_bare[]     = { "ls", NULL };
+    ASSERT_TRUE(!rosie_os_run_argv(&oa, &owner_ctx, owner_dir, git_no_idx, 1000, &r));
+    ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_DENY);
+    ASSERT_TRUE(!rosie_os_run_argv(&oa, &owner_ctx, owner_dir, git_imp_ni, 1000, &r));
+    ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_DENY);
+    ASSERT_TRUE(!rosie_os_run_argv(&oa, &owner_ctx, owner_dir, ls_deref_s, 1000, &r));
+    ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_DENY);
+    ASSERT_TRUE(!rosie_os_run_argv(&oa, &owner_ctx, owner_dir, ls_deref_l, 1000, &r));
+    ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_DENY);
+    ASSERT_TRUE(!rosie_os_run_argv(&oa, &owner_ctx, NULL,      ls_bare,    1000, &r));
+    ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_DENY);
+    ASSERT_EQ_INT(mock_lin.spawn_calls, 0);
+
+    /* 2. H-04: Non-clobbering move + O_NOFOLLOW symlink escape rejection */
+    char f_a[384], f_b[384];
+    snprintf(f_a, sizeof(f_a), "%s/move_src.txt", owner_dir);
+    snprintf(f_b, sizeof(f_b), "%s/move_dst.txt", owner_dir);
+    ASSERT_TRUE(rosie_fs_write_atomic(f_a, "SRC_DATA", 8u));
+    ASSERT_TRUE(rosie_fs_write_atomic(f_b, "DST_KEEP", 8u));
+    ASSERT_TRUE(!rosie_os_fs_move(&oa, &owner_ctx, f_a, f_b, false, &r));
+    size_t blen = 0u;
+    char *bdata = rosie_fs_read_file(f_b, &blen);
+    ASSERT_TRUE(bdata != NULL && strcmp(bdata, "DST_KEEP") == 0);
+    free(bdata);
+
+#ifndef _WIN32
+    char sym_esc[384];
+    snprintf(sym_esc, sizeof(sym_esc), "%s/sym_passwd.md", owner_dir);
+    rosie_fs_unlink(sym_esc);
+    if (symlink("/etc/passwd", sym_esc) == 0) {
+        char f_out[384];
+        snprintf(f_out, sizeof(f_out), "%s/sym_copy.md", owner_dir);
+        rosie_fs_unlink(f_out);
+        ASSERT_TRUE(!rosie_os_fs_copy(&oa, &owner_ctx, sym_esc, f_out, false, &r));
+        ASSERT_EQ_INT((int)r.authz, (int)ROSIE_AUTHZ_DENY);
+        RosieRagHit rh[2];
+        ASSERT_EQ_INT((int)rosie_vault_rag_search(&owner_ctx, NULL, NULL, "root:x:0:0", rh, 2u), 0);
+        rosie_fs_unlink(sym_esc);
+    }
+#endif
+
+    /* 3. H-05: MCP JSON-RPC control-char/newline rejection & structural id matching */
+    {
+        const char *esc_tools =
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":["
+            "{\"name\":\"search\",\"description\":\"Find \\\"quoted\\\" items\","
+            "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}"
+            "]}}";
+        RosieMcpTool tools[4];
+        ASSERT_EQ_INT((int)rosie_mcp_parse_tools_list_json(esc_tools, tools, 4u), 1);
+        ASSERT_STR_EQ(tools[0].name, "search");
+        ASSERT_TRUE(strstr(tools[0].description, "quoted") != NULL);
+
+#ifndef _WIN32
+        /* Real stdio mock MCP server that emits a decoy id:999 containing "\"id\":3" in text before real id:3! */
+        char mcp_sh[384];
+        snprintf(mcp_sh, sizeof(mcp_sh), "%s/mock_mcp.sh", root_dir);
+        const char *script =
+            "#!/bin/sh\n"
+            "while IFS= read -r line; do\n"
+            "  case \"$line\" in\n"
+            "    *initialize*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\\n'\n"
+            "      ;;\n"
+            "    *tools/list*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"ok\"}]}}\\n'\n"
+            "      ;;\n"
+            "    *tools/call*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"DECOY \\\\\\\"id\\\\\\\":3\"}]}}\\n'\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"REAL_STRUCTURAL_ID_3\"}]}}\\n'\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n";
+        ASSERT_TRUE(rosie_fs_write_atomic(mcp_sh, script, strlen(script)));
+        (void)chmod(mcp_sh, 0700);
+        const char *mcp_argv[] = { "/bin/sh", mcp_sh, NULL };
+        RosieMcpClient *mc = rosie_mcp_connect_stdio("mock", mcp_argv, 3000);
+        ASSERT_TRUE(mc != NULL && rosie_mcp_is_connected(mc));
+        ASSERT_EQ_INT((int)rosie_mcp_tool_count(mc), 1);
+
+        char mout[256] = "";
+        /* Control chars / newlines / trailing tokens MUST be rejected before send! */
+        ASSERT_TRUE(!rosie_mcp_call_tool(mc, "ping\n", "{}", mout, sizeof(mout), 1000));
+        ASSERT_TRUE(!rosie_mcp_call_tool(mc, "ping", "{\"a\":\"b\"\n}", mout, sizeof(mout), 1000));
+        ASSERT_TRUE(!rosie_mcp_call_tool(mc, "ping", "{\"a\":1} {\"b\":2}", mout, sizeof(mout), 1000));
+        /* Clean call MUST ignore decoy id:999 and match structural top-level id:3! */
+        ASSERT_TRUE(rosie_mcp_call_tool(mc, "ping", "{\"a\":1}", mout, sizeof(mout), 3000));
+        ASSERT_STR_EQ(mout, "REAL_STRUCTURAL_ID_3");
+        rosie_mcp_close(mc);
+        rosie_fs_unlink(mcp_sh);
+#endif
+    }
+
+    /* 4. H-06: Sensitive paths, Win32 trailing dot/space & ADS, .access.toml fail-closed, POSIX +x, Rule-of-Two read */
+    owner_ctx.tier2_confirmed = false;
+    ASSERT_TRUE(rosie_authz_is_sensitive_path("/home/u/.config/rosie/config.toml"));
+    ASSERT_TRUE(rosie_authz_is_sensitive_path("/tmp/audit.jsonl.hmac.key"));
+    ASSERT_TRUE(rosie_authz_is_sensitive_path("/tmp/.env"));
+    ASSERT_TRUE(rosie_authz_is_sensitive_path("/home/u/.ssh/id_ed25519"));
+    ASSERT_TRUE(rosie_authz_is_sensitive_path("/home/u/.gnupg/private-keys-v1.d/x.key"));
+
+    char canon[512] = "", rsn[128] = "";
+    char p_ads[384], p_dot[384], p_spc[384];
+    snprintf(p_ads, sizeof(p_ads), "%s/move_src.txt:secret", owner_dir);
+    snprintf(p_dot, sizeof(p_dot), "%s/move_src.txt.", owner_dir);
+    snprintf(p_spc, sizeof(p_spc), "%s/move_src.txt ", owner_dir);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_ads, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_dot, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_spc, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+
+    /* Fail-closed .access.toml on parse error (missing '=' and unterminated quote) */
+    char p_bad_acl[400], p_bad_file[400];
+    snprintf(p_bad_acl,  sizeof(p_bad_acl),  "%s/.access.toml", bad_dir);
+    snprintf(p_bad_file, sizeof(p_bad_file), "%s/doc.md", bad_dir);
+    ASSERT_TRUE(rosie_fs_write_atomic(p_bad_acl,  "corrupt_policy_without_equals\n", 30u));
+    ASSERT_TRUE(rosie_fs_write_atomic(p_bad_file, "hello", 5u));
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_bad_file, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+    ASSERT_TRUE(rosie_fs_write_atomic(p_bad_acl,  "locked = \"unterminated\n", 23u));
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_bad_file, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+
+    /* Rule-of-Two read gap closed: tainted owner reading private file requires Tier-2 */
+    owner_ctx.taint_untrusted = true;
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, f_a, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    owner_ctx.taint_untrusted = false;
+
+#ifndef _WIN32
+    char p_exec[384];
+    snprintf(p_exec, sizeof(p_exec), "%s/plain_bin_no_ext", owner_dir);
+    ASSERT_TRUE(rosie_fs_write_atomic(p_exec, "#!/bin/sh\n", 10u));
+    (void)chmod(p_exec, 0755);
+    ASSERT_TRUE(rosie_authz_is_executable_path(p_exec));
+    rosie_fs_unlink(p_exec);
+#endif
+
+    /* 5. H-07: HMAC-SHA256 audit.jsonl rejects 0-byte truncation & tampering */
+    char audit_p[384], key_p[416];
+    snprintf(audit_p, sizeof(audit_p), "%s/h07_audit.jsonl", root_dir);
+    snprintf(key_p,   sizeof(key_p),   "%s.hmac.key", audit_p);
+    rosie_fs_unlink(audit_p);
+    rosie_fs_unlink(key_p);
+    ASSERT_TRUE(rosie_audit_append(audit_p, &owner_ctx, "os.fs_read", f_a, ROSIE_AUTHZ_ALLOW, "ok1"));
+    ASSERT_TRUE(rosie_audit_append(audit_p, &owner_ctx, "os.fs_read", f_b, ROSIE_AUTHZ_ALLOW, "ok2"));
+    ASSERT_TRUE(rosie_audit_append(audit_p, &owner_ctx, "os.fs_move", f_a, ROSIE_AUTHZ_DENY,  "no_clobber"));
+    ASSERT_TRUE(rosie_fs_exists(key_p));
+    size_t n_ent = 0u, bad_ln = 0u;
+    ASSERT_TRUE(rosie_audit_verify_file(audit_p, &n_ent, &bad_ln) && n_ent == 3u);
+
+    /* Truncate audit.jsonl to 0 bytes -> MUST fail verification! */
+    ASSERT_TRUE(rosie_fs_write_atomic(audit_p, "", 0u));
+    ASSERT_TRUE(!rosie_audit_verify_file(audit_p, &n_ent, &bad_ln));
+    rosie_fs_unlink(audit_p);
+    rosie_fs_unlink(key_p);
+
+    /* 6. H-08: RSE2 HKDF + mandatory non-empty AAD + Vault RAG search + NIST AES-256-GCM KATs + const-time eq */
+    uint8_t mk[32];
+    for (int i = 0; i < 32; i++) mk[i] = (uint8_t)(0x31 + i);
+    const char *pt = "Top secret RSE2 vault note: Falcon-99 launch code.";
+    const char *aad = "rse2_note.md.enc";
+    uint8_t *env1 = NULL, *env2 = NULL, *dec = NULL;
+    size_t elen1 = 0u, elen2 = 0u, dlen = 0u;
+
+    /* Empty AAD MUST be rejected on RSE2 seal & open! */
+    ASSERT_TRUE(!rosie_vault_rag_seal_rse2(mk, NULL, 0u, (const uint8_t *)pt, strlen(pt), &env1, &elen1));
+    ASSERT_TRUE(!rosie_vault_rag_seal_rse2(mk, (const uint8_t *)"", 0u, (const uint8_t *)pt, strlen(pt), &env1, &elen1));
+
+    ASSERT_TRUE(rosie_vault_rag_seal_rse2(mk, (const uint8_t *)aad, strlen(aad),
+                                          (const uint8_t *)pt, strlen(pt), &env1, &elen1));
+    ASSERT_TRUE(rosie_vault_rag_seal_rse2(mk, (const uint8_t *)aad, strlen(aad),
+                                          (const uint8_t *)pt, strlen(pt), &env2, &elen2));
+    ASSERT_TRUE(elen1 == elen2 && elen1 > 50u && memcmp(env1, "RSE2", 4u) == 0);
+    /* Independent random per-file salts -> distinct envelopes! */
+    ASSERT_TRUE(memcmp(env1, env2, elen1) != 0);
+
+    ASSERT_TRUE(!rosie_vault_rag_open_rse2(mk, NULL, 0u, env1, elen1, &dec, &dlen));
+    ASSERT_TRUE(!rosie_vault_rag_open_rse2(mk, (const uint8_t *)"wrong/aad", 9u, env1, elen1, &dec, &dlen));
+    ASSERT_TRUE(rosie_vault_rag_open_rse2(mk, (const uint8_t *)aad, strlen(aad), env1, elen1, &dec, &dlen));
+    ASSERT_TRUE(dlen == strlen(pt) && memcmp(dec, pt, dlen) == 0);
+    free(dec); dec = NULL;
+
+    /* Tamper 1 bit in RSE2 salt -> MUST fail! */
+    env1[10] ^= 0x01u;
+    ASSERT_TRUE(!rosie_vault_rag_open_rse2(mk, (const uint8_t *)aad, strlen(aad), env1, elen1, &dec, &dlen));
+    env1[10] ^= 0x01u;
+
+    /* Live Vault RAG search over RSE2 .enc file! */
+    char f_rse2[384];
+    snprintf(f_rse2, sizeof(f_rse2), "%s/rse2_note.md.enc", owner_dir);
+    ASSERT_TRUE(rosie_fs_write_atomic(f_rse2, (const char *)env1, elen1));
+    RosieRagHit rhits[4];
+    ASSERT_TRUE(rosie_vault_rag_search(&owner_ctx, NULL, mk, "Falcon-99 RSE2", rhits, 4u) >= 1u);
+    ASSERT_TRUE(strstr(rhits[0].citation, "rse2_note.md.enc") != NULL);
+    free(env1); free(env2);
+    rosie_fs_unlink(f_rse2);
+
+    /* NIST SP 800-38D AES-256-GCM Test Cases 13, 14 & 16 (constant-time bitsliced S-Box) */
+    {
+        uint8_t zkey[32] = {0}, ziv[12] = {0}, zpt[16] = {0}, ct_out[64] = {0}, pt_out[64] = {0}, tag[16] = {0};
+        const uint8_t tc13_tag[16] = {
+            0x53,0x0f,0x8a,0xfb,0xc7,0x45,0x36,0xb9,0xa9,0x63,0xb4,0xf1,0xc4,0xcb,0x73,0x8b
+        };
+        ASSERT_TRUE(rosie_aes256_gcm_encrypt(zkey, ziv, NULL, 0u, NULL, 0u, NULL, tag));
+        ASSERT_TRUE(rosie_ct_memeq(tag, tc13_tag, 16u));
+        ASSERT_TRUE(rosie_aes256_gcm_decrypt(zkey, ziv, NULL, 0u, NULL, 0u, tc13_tag, NULL));
+
+        const uint8_t tc14_ct[16] = {
+            0xce,0xa7,0x40,0x3d,0x4d,0x60,0x6b,0x6e,0x07,0x4e,0xc5,0xd3,0xba,0xf3,0x9d,0x18
+        };
+        const uint8_t tc14_tag[16] = {
+            0xd0,0xd1,0xc8,0xa7,0x99,0x99,0x6b,0xf0,0x26,0x5b,0x98,0xb5,0xd4,0x8a,0xb9,0x19
+        };
+        ASSERT_TRUE(rosie_aes256_gcm_encrypt(zkey, ziv, NULL, 0u, zpt, 16u, ct_out, tag));
+        ASSERT_TRUE(rosie_ct_memeq(ct_out, tc14_ct, 16u) && rosie_ct_memeq(tag, tc14_tag, 16u));
+        ASSERT_TRUE(rosie_aes256_gcm_decrypt(zkey, ziv, NULL, 0u, tc14_ct, 16u, tc14_tag, pt_out));
+        ASSERT_TRUE(rosie_ct_memeq(pt_out, zpt, 16u));
+
+        const uint8_t tc16_k[32] = {
+            0xfe,0xff,0xe9,0x92,0x86,0x65,0x73,0x1c,0x6d,0x6a,0x8f,0x94,0x67,0x30,0x83,0x08,
+            0xfe,0xff,0xe9,0x92,0x86,0x65,0x73,0x1c,0x6d,0x6a,0x8f,0x94,0x67,0x30,0x83,0x08
+        };
+        const uint8_t tc16_iv[12] = {
+            0xca,0xfe,0xba,0xbe,0xfa,0xce,0xdb,0xad,0xde,0xca,0xf8,0x88
+        };
+        const uint8_t tc16_aad[20] = {
+            0xfe,0xed,0xfa,0xce,0xde,0xad,0xbe,0xef,0xfe,0xed,0xfa,0xce,0xde,0xad,0xbe,0xef,
+            0xab,0xad,0xda,0xd2
+        };
+        const uint8_t tc16_pt[60] = {
+            0xd9,0x31,0x32,0x25,0xf8,0x84,0x06,0xe5,0xa5,0x59,0x09,0xc5,0xaf,0xf5,0x26,0x9a,
+            0x86,0xa7,0xa9,0x53,0x15,0x34,0xf7,0xda,0x2e,0x4c,0x30,0x3d,0x8a,0x31,0x8a,0x72,
+            0x1c,0x3c,0x0c,0x95,0x95,0x68,0x09,0x53,0x2f,0xcf,0x0e,0x24,0x49,0xa6,0xb5,0x25,
+            0xb1,0x6a,0xed,0xf5,0xaa,0x0d,0xe6,0x57,0xba,0x63,0x7b,0x39
+        };
+        const uint8_t tc16_ct[60] = {
+            0x52,0x2d,0xc1,0xf0,0x99,0x56,0x7d,0x07,0xf4,0x7f,0x37,0xa3,0x2a,0x84,0x42,0x7d,
+            0x64,0x3a,0x8c,0xdc,0xbf,0xe5,0xc0,0xc9,0x75,0x98,0xa2,0xbd,0x25,0x55,0xd1,0xaa,
+            0x8c,0xb0,0x8e,0x48,0x59,0x0d,0xbb,0x3d,0xa7,0xb0,0x8b,0x10,0x56,0x82,0x88,0x38,
+            0xc5,0xf6,0x1e,0x63,0x93,0xba,0x7a,0x0a,0xbc,0xc9,0xf6,0x62
+        };
+        const uint8_t tc16_tag[16] = {
+            0x76,0xfc,0x6e,0xce,0x0f,0x4e,0x17,0x68,0xcd,0xdf,0x88,0x53,0xbb,0x2d,0x55,0x1b
+        };
+        ASSERT_TRUE(rosie_aes256_gcm_encrypt(tc16_k, tc16_iv, tc16_aad, 20u, tc16_pt, 60u, ct_out, tag));
+        ASSERT_TRUE(rosie_ct_memeq(ct_out, tc16_ct, 60u) && rosie_ct_memeq(tag, tc16_tag, 16u));
+        ASSERT_TRUE(rosie_aes256_gcm_decrypt(tc16_k, tc16_iv, tc16_aad, 20u, tc16_ct, 60u, tc16_tag, pt_out));
+        ASSERT_TRUE(rosie_ct_memeq(pt_out, tc16_pt, 60u));
+    }
+
+    /* H-08: rosie_tls_const_time_eq length-independent & exact */
+    ASSERT_TRUE(rosie_tls_const_time_eq("secret-token-abc", "secret-token-abc"));
+    ASSERT_TRUE(!rosie_tls_const_time_eq("secret-token-abc", "secret-token-abd"));
+    ASSERT_TRUE(!rosie_tls_const_time_eq("short", "much-longer-secret-token"));
+    ASSERT_TRUE(!rosie_tls_const_time_eq(NULL, "a"));
+
+    rosie_fs_unlink(f_a); rosie_fs_unlink(f_b);
+    rosie_fs_unlink(p_bad_acl); rosie_fs_unlink(p_bad_file);
+    return true;
+}
+
+static bool test_core_m71_speaker_chatstore_meeting_and_tts_hardening(void) {
+    /* 1. C-07 / H-11 / H-20: Passive OWNER slot-0 block, real single-speaker margin, AS-Norm cohort, antispoof, AHC */
+    const uint32_t D = 32u;
+    float anchor[32] = {0};
+    anchor[0] = 1.0f;
+
+    RosieSpeakerVault v;
+    rosie_spk_vault_init(&v);
+    /* Passive adapt MUST NEVER create reserved OWNER ("You" / "owner") even when user_confirmed==true! */
+    ASSERT_TRUE(!rosie_spk_vault_adapt(&v, "You",   "onnx", anchor, D, false));
+    ASSERT_TRUE(!rosie_spk_vault_adapt(&v, "You",   "onnx", anchor, D, true));
+    ASSERT_TRUE(!rosie_spk_vault_adapt(&v, "owner", "onnx", anchor, D, true));
+    ASSERT_EQ_INT((int)v.count, 0);
+
+    /* Explicit enroll creates OWNER; single-speaker margin MUST NOT be fabricated as 1.0f! */
+    ASSERT_TRUE(rosie_spk_vault_enroll(&v, "You", "onnx", anchor, D));
+    char mname[64] = "";
+    float msim = 0.0f, mmarg = 0.0f;
+    ASSERT_EQ_INT((int)rosie_spk_vault_match_ex(&v, "onnx", anchor, D, mname, sizeof(mname), &msim, &mmarg),
+                  (int)ROSIE_SPK_MATCH_HIGH);
+    ASSERT_TRUE(mmarg < 0.99f && mmarg > 0.0f);
+
+    /* AS-Norm real cohort (>= 8 entries) + antispoof heuristic */
+    const size_t N3S = 48000u;
+    float *pcm_you = (float *)calloc(N3S, sizeof(float));
+    float *pcm_bad = (float *)calloc(N3S, sizeof(float));
+    ASSERT_TRUE(pcm_you && pcm_bad);
+    m60_synth_voice(pcm_you, N3S, 128.0f, 480.0f, 1240.0f, 0.35f);
+    /* Clipped + heavy DC offset + exact loop replay -> high spoof score */
+    for (size_t i = 0; i < N3S; i++) {
+        float s = 0.45f + 1.8f * sinf(2.0f * 3.14159265f * 300.0f * (float)(i % 8000u) / 16000.0f);
+        if (s > 1.0f) s = 1.0f;
+        if (s < -1.0f) s = -1.0f;
+        pcm_bad[i] = s;
+    }
+    ASSERT_TRUE(rosie_spk_antispoof_heuristic(pcm_you, N3S, NULL) < 0.65f);
+    ASSERT_TRUE(rosie_spk_antispoof_heuristic(pcm_bad, N3S, NULL) > 0.65f);
+
+    RosieSpeakerVault vc;
+    rosie_spk_vault_init(&vc);
+    ASSERT_TRUE(rosie_spk_enroll_pcm(NULL, &vc, "You", pcm_you, N3S) >= 1u);
+    for (int k = 0; k < 10; k++) {
+        float bg[32] = {0};
+        bg[(uint32_t)(k + 1)] = 0.8f;
+        bg[(uint32_t)((k * 3 + 5) % 32)] = 0.6f;
+        float inv = 1.0f / sqrtf(0.64f + 0.36f);
+        for (uint32_t j = 0; j < 32u; j++) bg[j] *= inv;
+        (void)rosie_spk_vault_add_cohort(&vc, "dsp32", bg, 32u);
+    }
+    ASSERT_TRUE(vc.cohort_count >= ROSIE_SPK_COHORT_MIN_GATE);
+    RosieSpkIdResult idr = {0};
+    (void)rosie_spk_identify_pcm_ex(NULL, &vc, pcm_you, N3S, NULL, NULL, &idr);
+    ASSERT_TRUE(idr.cohort_size >= ROSIE_SPK_COHORT_MIN_GATE);
+    ASSERT_TRUE(idr.asnorm_gated);
+
+    /* Lance-Williams AHC + locked_for_cid bounds guard */
+    RosieSpkSession sess;
+    rosie_spk_session_init(&sess, "onnx", D, "You");
+    for (int i = 0; i < 24; i++) {
+        float ev[32] = {0};
+        int grp = i % 3;
+        ev[grp * 4]     = 0.96f;
+        ev[grp * 4 + 1] = 0.28f;
+        char lbl[64] = "";
+        ASSERT_TRUE(rosie_spk_session_add_obs(&sess, (size_t)i, ev, D, 2.5f, 0.9f, false, false,
+                                              NULL, lbl, sizeof(lbl), NULL));
+        if (i < 3) sess.obs[i].locked_group = i + 1;
+    }
+    (void)rosie_spk_session_recluster(&sess, NULL);
+    rosie_spk_session_clear(&sess);
+    rosie_spk_vault_clear(&vc);
+    rosie_spk_vault_clear(&v);
+    free(pcm_you); free(pcm_bad);
+
+    /* 2. C-08: rosie_chat_store_load_or_create_key + encrypted round-trip + legacy plaintext read-compat */
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+    char cs_dir[256];
+    snprintf(cs_dir, sizeof(cs_dir), "%s/rosie_test_m71_cs", base_tmp);
+    rosie_fs_mkdir_p(cs_dir);
+    uint8_t k1[32] = {0}, k2[32] = {0};
+    ASSERT_EQ_INT(rosie_chat_store_load_or_create_key(cs_dir, k1), 0);
+    ASSERT_EQ_INT(rosie_chat_store_load_or_create_key(cs_dir, k2), 0);
+    ASSERT_TRUE(rosie_ct_memeq(k1, k2, 32u));
+
+    RosieAuthzCtx owner;
+    rosie_authz_ctx_init(&owner, "owner", ROSIE_ROLE_OWNER, cs_dir);
+    RosieChatStore cs;
+    ASSERT_TRUE(rosie_chat_store_init(&cs, cs_dir, NULL, NULL));
+    rosie_chat_store_set_enc_key(&cs, k1);
+    ASSERT_TRUE(rosie_chat_store_mem_remember(&cs, &owner, ROSIE_SCOPE_PRIVATE, "gpu", "RadeonRX9070XT"));
+    char raw_mem_path[384];
+    snprintf(raw_mem_path, sizeof(raw_mem_path), "%s/memory/owner.jsonl", cs_dir);
+    size_t rlen = 0u;
+    char *raw = rosie_fs_read_file(raw_mem_path, &rlen);
+    ASSERT_TRUE(raw != NULL && rlen > 36u && memcmp(raw, "RSE1", 4u) == 0);
+    ASSERT_TRUE(strstr(raw, "RadeonRX9070XT") == NULL); /* Truly encrypted on disk! */
+    free(raw);
+
+    /* Legacy plaintext read-compat when enc_key is enabled! */
+    char legacy_path[384];
+    snprintf(legacy_path, sizeof(legacy_path), "%s/memory/everyone.jsonl", cs_dir);
+    const char *leg = "{\"k\":\"studio\",\"v\":\"LegacyPlaintextNote\",\"ts\":1700000000}\n";
+    ASSERT_TRUE(rosie_fs_write_atomic(legacy_path, leg, strlen(leg)));
+    char prompt_out[512] = "";
+    (void)rosie_chat_store_mem_format_prompt(&cs, &owner, prompt_out, sizeof(prompt_out));
+    ASSERT_TRUE(strstr(prompt_out, "RadeonRX9070XT") != NULL);
+    ASSERT_TRUE(strstr(prompt_out, "LegacyPlaintextNote") != NULL);
+    rosie_chat_store_clear(&cs);
+    rosie_fs_unlink(raw_mem_path);
+    rosie_fs_unlink(legacy_path);
+
+    /* 3. H-13: Chunk overlap word dedup & long-meeting summary opening preservation */
+    char *dedup = rosie_meeting_strip_overlap_prefix(
+        "we need to deploy the vulkan shader cache",
+        "Vulkan shader cache before Friday release.",
+        true
+    );
+    ASSERT_TRUE(dedup != NULL);
+    ASSERT_STR_EQ(dedup, "before Friday release.");
+    free(dedup);
+
+    char *no_dedup = rosie_meeting_strip_overlap_prefix(
+        "we should deploy vulkan",
+        "vulkan shader cache",
+        false
+    );
+    ASSERT_TRUE(no_dedup != NULL);
+    ASSERT_STR_EQ(no_dedup, "vulkan shader cache");
+    free(no_dedup);
+
+    char *single_dedup = rosie_meeting_strip_overlap_prefix(
+        "we should deploy vulkan",
+        "vulkan shader cache",
+        true
+    );
+    ASSERT_TRUE(single_dedup != NULL);
+    ASSERT_STR_EQ(single_dedup, "shader cache");
+    free(single_dedup);
+
+    RosieMeetingRecord big;
+    rosie_meeting_record_init(&big);
+    big.id    = rosie_strdup("2026-12-28_m71_sum");
+    big.title = rosie_strdup("Long Architecture Review");
+    for (int i = 0; i < 250; i++) {
+        RosieMeetingSegment *seg = (RosieMeetingSegment *)calloc(1u, sizeof(RosieMeetingSegment));
+        ASSERT_TRUE(seg != NULL);
+        seg->offset_ms = (int64_t)i * 25000;
+        seg->duration_ms = 4000;
+        seg->speaker = rosie_strdup("Alex");
+        char txt[180];
+        snprintf(txt, sizeof(txt),
+                 "Segment %03d reviewing distributed Vulkan pipeline budgets and latency invariants.", i);
+        seg->text = rosie_strdup(txt);
+        rosie_vec_push(&big.segments, seg);
+    }
+    char *sum_u = rosie_meeting_build_summary_user(&big);
+    ASSERT_TRUE(sum_u != NULL);
+    ASSERT_TRUE(strstr(sum_u, "Segment 000") != NULL); /* Opening preserved! */
+    ASSERT_TRUE(strstr(sum_u, "Segment 249") != NULL); /* Closing preserved! */
+    free(sum_u);
+    rosie_meeting_record_clear(&big);
+
+    /* 4. PV-20: UTF-8 multibyte-safe rosie_tts_next_chunk() */
+    const char *tr_utf8 = "Şekerli çiğköfte ve ılık üzüm suyu içtik, çok güzeldi!";
+    const char *p = tr_utf8;
+    char cbuf[18];
+    int chunks = 0;
+    while (p && *p) {
+        const char *next = rosie_tts_next_chunk(p, cbuf, sizeof(cbuf), chunks == 0, true);
+        ASSERT_TRUE(cbuf[0] != '\0');
+        /* Must NEVER start with a UTF-8 continuation byte (0x80..0xBF) or split a multibyte sequence! */
+        size_t clen = strlen(cbuf);
+        for (size_t i = 0; i < clen; ) {
+            unsigned char b0 = (unsigned char)cbuf[i];
+            if ((b0 & 0x80u) == 0u) { i += 1u; continue; }
+            size_t seq = ((b0 & 0xE0u) == 0xC0u) ? 2u :
+                         ((b0 & 0xF0u) == 0xE0u) ? 3u :
+                         ((b0 & 0xF8u) == 0xF0u) ? 4u : 0u;
+            ASSERT_TRUE(seq >= 2u && i + seq <= clen);
+            for (size_t k = 1u; k < seq; k++) {
+                ASSERT_TRUE(((unsigned char)cbuf[i + k] & 0xC0u) == 0x80u);
+            }
+            i += seq;
+        }
+        ASSERT_TRUE(next > p);
+        p = next;
+        chunks++;
+        ASSERT_TRUE(chunks < 64);
+    }
+    ASSERT_TRUE(chunks >= 3);
+    return true;
+}
+
+#ifdef ROSIE_HAS_TLS
+static bool m72_srv_llm_hook(const char *sys, const char *usr, const uint8_t *img, uint32_t ilen,
+                             uint16_t max_tok, char *out, size_t cap, void *ud) {
+    (void)sys; (void)img; (void)ilen; (void)max_tok; (void)ud;
+    if (usr && strstr(usr, "ALPHA")) {
+        rosie_sleep_ms(35);
+        snprintf(out, cap, "REPLY_ALPHA");
+    } else {
+        rosie_sleep_ms(5);
+        snprintf(out, cap, "REPLY_BETA");
+    }
+    return true;
+}
+
+typedef struct {
+    RosieRemoteClient *cli;
+    const char        *tag;
+    char               reply[64];
+    bool               ok;
+} M72RpcWorkerArgs;
+
+#ifdef _WIN32
+static DWORD WINAPI m72_rpc_worker(LPVOID arg) {
+#else
+static void *m72_rpc_worker(void *arg) {
+#endif
+    M72RpcWorkerArgs *a = (M72RpcWorkerArgs *)arg;
+    a->ok = rosie_remote_llm_request(a->cli, "sys", a->tag, NULL, 0u, 32u,
+                                     a->reply, sizeof(a->reply), 5000);
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+#endif
+
+static bool test_core_m72_config_clone_and_remote_refcount_multislot(void) {
+    /* 1. C-10: rosie_config_clone() deep-copies every string, vector & map and survives rosie_config_clear(src) */
+    RosieConfig src, dst;
+    memset(&src, 0, sizeof(src));
+    memset(&dst, 0, sizeof(dst));
+    rosie_config_load(&src, "/nonexistent/m72_test_cfg.toml", "top-center", "ocean");
+    free(src.server_token);     src.server_token     = rosie_strdup("tok_clone_verify_99");
+    free(src.remote_host);      src.remote_host      = rosie_strdup("192.168.1.99");
+    free(src.primary_language); src.primary_language = rosie_strdup("tr");
+    rosie_vec_push(&src.vocabulary, rosie_strdup("VulkanRT"));
+    rosie_vec_push(&src.game_mode_processes, rosie_strdup("cyberpunk.exe"));
+    rosie_map_set(&src.snippets, "addr", rosie_strdup("Istanbul"));
+    rosie_map_set(&src.meeting_templates, "audit", rosie_strdup("List all risks"));
+    rosie_map_set(&src.lang_themes, "tr", rosie_strdup("rose"));
+    RosieAppRule *rule = (RosieAppRule *)calloc(1u, sizeof(RosieAppRule));
+    ASSERT_TRUE(rule != NULL);
+    rule->cleanup_mode = ROSIE_CLEANUP_POLISHED;
+    rule->tone = rosie_strdup("concise");
+    rule->language = rosie_strdup("en");
+    rosie_map_set(&src.app_rules, "kitty", rule);
+
+    rosie_config_clone(&dst, &src);
+    /* Destroy src immediately -> ASan immediately catches any shallow pointer alias! */
+    rosie_config_clear(&src);
+
+    ASSERT_STR_EQ(dst.server_token, "tok_clone_verify_99");
+    ASSERT_STR_EQ(dst.remote_host, "192.168.1.99");
+    ASSERT_STR_EQ(dst.primary_language, "tr");
+    ASSERT_TRUE(dst.vocabulary.len >= 1u && strcmp((const char *)dst.vocabulary.items[dst.vocabulary.len - 1u], "VulkanRT") == 0);
+    ASSERT_TRUE(dst.game_mode_processes.len >= 1u &&
+                strcmp((const char *)dst.game_mode_processes.items[dst.game_mode_processes.len - 1u], "cyberpunk.exe") == 0);
+    ASSERT_STR_EQ((const char *)rosie_map_get(&dst.snippets, "addr"), "Istanbul");
+    ASSERT_STR_EQ((const char *)rosie_map_get(&dst.meeting_templates, "audit"), "List all risks");
+    ASSERT_STR_EQ((const char *)rosie_map_get(&dst.lang_themes, "tr"), "rose");
+    const RosieAppRule *cr = (const RosieAppRule *)rosie_map_get(&dst.app_rules, "kitty");
+    ASSERT_TRUE(cr != NULL && cr->tone != NULL && strcmp(cr->tone, "concise") == 0 &&
+                cr->language != NULL && strcmp(cr->language, "en") == 0);
+    rosie_config_clear(&dst);
+
+    /* 2. C-11 + H-15: rosie_remote_ref/unref + concurrent multi-slot out-of-order RPC table */
+#ifdef ROSIE_HAS_TLS
+    if (rosie_tls_available()) {
+        const char *base_tmp = getenv("TMPDIR");
+        if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+        char cert_dir[256];
+        snprintf(cert_dir, sizeof(cert_dir), "%s/rosie_test_m72_srv", base_tmp);
+        rosie_fs_mkdir_p(cert_dir);
+
+        RosieServerHooks hooks = {
+            .llm_generate      = m72_srv_llm_hook,
+            .cert_dir_override = cert_dir,
+        };
+        const char *tok = "m72_concurrent_rpc_token";
+        RosieServer *srv = rosie_server_start("127.0.0.1", 0, tok, &hooks);
+        ASSERT_TRUE(srv != NULL);
+        RosieServerStatus sst = {0};
+        rosie_server_get_status(srv, &sst);
+
+        RosieRemoteParams rp = {0};
+        rosie_strlcpy(rp.host, "127.0.0.1", sizeof(rp.host));
+        rp.port = sst.port;
+        rosie_strlcpy(rp.token, tok, sizeof(rp.token));
+        rosie_strlcpy(rp.cert_pin, sst.cert_fingerprint, sizeof(rp.cert_pin));
+        rosie_strlcpy(rp.device_name, "m72-client", sizeof(rp.device_name));
+
+        RosieRemoteClient *cli = rosie_remote_create(&rp, NULL);
+        ASSERT_TRUE(cli != NULL);
+        ASSERT_TRUE(rosie_remote_wait_ready(cli, 3000));
+
+        /* Take an extra ref to verify destroy + concurrent status read has zero UAF! */
+        RosieRemoteClient *held = rosie_remote_ref(cli);
+        ASSERT_TRUE(held == cli);
+
+        M72RpcWorkerArgs wa = { .cli = cli, .tag = "REQ_ALPHA" };
+        M72RpcWorkerArgs wb = { .cli = cli, .tag = "REQ_BETA"  };
+#ifdef _WIN32
+        HANDLE ta = CreateThread(NULL, 0, m72_rpc_worker, &wa, 0, NULL);
+        HANDLE tb = CreateThread(NULL, 0, m72_rpc_worker, &wb, 0, NULL);
+        ASSERT_TRUE(ta != NULL && tb != NULL);
+        WaitForSingleObject(ta, INFINITE); WaitForSingleObject(tb, INFINITE);
+        CloseHandle(ta); CloseHandle(tb);
+#else
+        pthread_t ta, tb;
+        ASSERT_EQ_INT(pthread_create(&ta, NULL, m72_rpc_worker, &wa), 0);
+        ASSERT_EQ_INT(pthread_create(&tb, NULL, m72_rpc_worker, &wb), 0);
+        pthread_join(ta, NULL);
+        pthread_join(tb, NULL);
+#endif
+        ASSERT_TRUE(wa.ok && wb.ok);
+        ASSERT_STR_EQ(wa.reply, "REPLY_ALPHA");
+        ASSERT_STR_EQ(wb.reply, "REPLY_BETA");
+
+        /* Drop primary ref via destroy while `held` still lives -> no UAF on get_status! */
+        rosie_remote_destroy(cli);
+        RosieRemoteStatus rst = {0};
+        rosie_remote_get_status(held, &rst);
+        rosie_remote_unref(held);
+        rosie_server_stop(srv);
+    }
+#endif
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -13034,6 +14208,11 @@ int main(void) {
     run_case("m65: Unified ActionBus, OS Actions/DeepLinks, ChatStore & Vault RAG",  test_core_m65_action_bus_os_actions_deeplinks_chat_and_vault_rag);
     run_case("m66: VWP1.2 Hybrid PQ-E2EE, Replay Window, MITM & Satellite Frames",  test_core_m66_vwp12_pq_e2ee_replay_mitm_and_satellite_frames);
     run_case("m67: Zero-Bloat Local IoT (MQTT 3.1.1, HA WS, Room & Lock Tier2)",    test_core_m67_local_iot_mqtt_ha_and_lock_security);
+    run_case("m70a: PQ Downgrade Block, In-Band Rekey, Split TX/RX, H-01 & H-02",  test_core_m70_pq_downgrade_rekey_binding_and_h02_approvals);
+    run_case("m70b: Bridge Token/Origin Auth, C-04 Scrub & C-02 Agent/ActionBus",  test_core_m70_bridge_auth_scrub_and_c02_agent_actionbus);
+    run_case("m71a: OS Jail H-03/04, MCP H-05, Authz/Audit H-06/07, RSE2 & KAT",   test_core_m71_os_actions_mcp_authz_audit_rse2_and_aes_kat);
+    run_case("m71b: Speaker C-07/H-11, ChatStore C-08, Meeting H-13 & TTS PV-20",  test_core_m71_speaker_chatstore_meeting_and_tts_hardening);
+    run_case("m72: Config Deep-Clone C-10 & Remote Refcount/Multi-Slot C-11/H-15", test_core_m72_config_clone_and_remote_refcount_multislot);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

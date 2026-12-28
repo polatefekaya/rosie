@@ -61,36 +61,118 @@ const char *vox_compositor_name(void) {
 }
 
 #if ROSIE_ENABLE_HYPRLAND
-static bool hyprland_ensure_sig(void) {
-    if (g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return true;
+/* Thread-safe Hyprland instance signature discovery (NEVER calls g_setenv() from worker threads!). */
+static GMutex g_hypr_sig_mu;
+static char   g_hypr_sig_cache[128] = "";
+
+static bool hyprland_get_sig(char *out, size_t cap, bool *from_env_out) {
+    if (from_env_out) *from_env_out = false;
+    const char *env = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (env && *env) {
+        if (out && cap > 0u) rosie_strlcpy(out, env, cap);
+        if (from_env_out) *from_env_out = true;
+        return true;
+    }
+
     const char *rt = g_get_user_runtime_dir();
     if (!rt || !*rt) return false;
+
+    g_mutex_lock(&g_hypr_sig_mu);
+    if (g_hypr_sig_cache[0]) {
+        g_autofree char *cached_sock = g_build_filename(rt, "hypr", g_hypr_sig_cache, ".socket.sock", NULL);
+        if (g_file_test(cached_sock, G_FILE_TEST_EXISTS)) {
+            if (out && cap > 0u) rosie_strlcpy(out, g_hypr_sig_cache, cap);
+            g_mutex_unlock(&g_hypr_sig_mu);
+            return true;
+        }
+        g_hypr_sig_cache[0] = '\0';
+    }
+    g_mutex_unlock(&g_hypr_sig_mu);
+
     g_autofree char *hdir = g_build_filename(rt, "hypr", NULL);
     GDir *d = g_dir_open(hdir, 0, NULL);
     if (!d) return false;
     const char *ent = NULL;
     bool found = false;
+    char discovered[128] = "";
     while ((ent = g_dir_read_name(d)) != NULL) {
         if (ent[0] == '.') continue;
         g_autofree char *sock = g_build_filename(hdir, ent, ".socket.sock", NULL);
         if (g_file_test(sock, G_FILE_TEST_EXISTS)) {
-            g_setenv("HYPRLAND_INSTANCE_SIGNATURE", ent, FALSE);
+            rosie_strlcpy(discovered, ent, sizeof(discovered));
             found = true;
             break;
         }
     }
     g_dir_close(d);
+    if (found) {
+        g_mutex_lock(&g_hypr_sig_mu);
+        rosie_strlcpy(g_hypr_sig_cache, discovered, sizeof(g_hypr_sig_cache));
+        g_mutex_unlock(&g_hypr_sig_mu);
+        if (out && cap > 0u) rosie_strlcpy(out, discovered, cap);
+    }
     return found;
 }
 
+static bool hyprland_spawn_sync(const char *const *argv, GSpawnFlags flags, char **stdout_out, int *status_out) {
+    char sig[128] = "";
+    bool from_env = false;
+    if (!hyprland_get_sig(sig, sizeof(sig), &from_env)) return false;
+
+    char **envp = NULL;
+    if (!from_env) {
+        envp = g_get_environ();
+        envp = g_environ_setenv(envp, "HYPRLAND_INSTANCE_SIGNATURE", sig, TRUE);
+    }
+    bool ok = g_spawn_sync(NULL, (char **)argv, envp, flags,
+                           NULL, NULL, stdout_out, NULL, status_out, NULL);
+    if (envp) g_strfreev(envp);
+    return ok;
+}
+
+static bool hyprland_uses_lua(void) {
+    const char *home = g_get_home_dir();
+    if (!home || !*home) return false;
+    g_autofree char *lua_main = g_build_filename(home, ".config", "hypr", "hyprland.lua", NULL);
+    return g_file_test(lua_main, G_FILE_TEST_EXISTS);
+}
+
+static bool hyprland_submap_is_defined(const char *submap) {
+    if (!submap || !*submap) return false;
+    if (strcmp(submap, "reset") == 0) return true;
+    const char *argv[] = {"hyprctl", "binds", "-j", NULL};
+    g_autofree char *out = NULL;
+    int status = 0;
+    if (!hyprland_spawn_sync(argv, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, &out, &status) ||
+        status != 0 || !out) {
+        return false;
+    }
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, out, -1, NULL)) return false;
+    JsonNode *root = json_parser_get_root(parser);
+    if (!root || !JSON_NODE_HOLDS_ARRAY(root)) return false;
+    JsonArray *arr = json_node_get_array(root);
+    if (!arr) return false;
+    guint n = json_array_get_length(arr);
+    for (guint i = 0u; i < n; i++) {
+        JsonNode *elem = json_array_get_element(arr, i);
+        if (!elem || !JSON_NODE_HOLDS_OBJECT(elem)) continue;
+        JsonObject *bo = json_node_get_object(elem);
+        if (!bo || !json_object_has_member(bo, "submap") || json_object_get_null_member(bo, "submap")) continue;
+        JsonNode *sn = json_object_get_member(bo, "submap");
+        if (!sn || !JSON_NODE_HOLDS_VALUE(sn) || json_node_get_value_type(sn) != G_TYPE_STRING) continue;
+        const char *sm = json_node_get_string(sn);
+        if (sm && strcmp(sm, submap) == 0) return true;
+    }
+    return false;
+}
+
 static bool query_hyprland(VoxWindowContext *ctx) {
-    if (!hyprland_ensure_sig()) return false;
     const char *argv[] = {"hyprctl", "activewindow", "-j", NULL};
     g_autofree char *out = NULL;
     int status = 0;
-    if (!g_spawn_sync(NULL, (char **)argv, NULL,
-                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
-                      NULL, NULL, &out, NULL, &status, NULL) || status != 0 || !out) {
+    if (!hyprland_spawn_sync(argv, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, &out, &status) ||
+        status != 0 || !out) {
         return false;
     }
     g_autoptr(JsonParser) parser = json_parser_new();
@@ -98,23 +180,34 @@ static bool query_hyprland(VoxWindowContext *ctx) {
     JsonNode *root = json_parser_get_root(parser);
     if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return false;
     JsonObject *obj = json_node_get_object(root);
-    if (json_object_has_member(obj, "class")) {
-        ctx->app_class = g_strdup(json_object_get_string_member(obj, "class"));
+    if (json_object_has_member(obj, "class") && !json_object_get_null_member(obj, "class")) {
+        JsonNode *cn = json_object_get_member(obj, "class");
+        if (cn && JSON_NODE_HOLDS_VALUE(cn) && json_node_get_value_type(cn) == G_TYPE_STRING) {
+            ctx->app_class = g_strdup(json_node_get_string(cn));
+        }
     }
-    if (json_object_has_member(obj, "title")) {
-        ctx->title = g_strdup(json_object_get_string_member(obj, "title"));
+    if (json_object_has_member(obj, "title") && !json_object_get_null_member(obj, "title")) {
+        JsonNode *tn = json_object_get_member(obj, "title");
+        if (tn && JSON_NODE_HOLDS_VALUE(tn) && json_node_get_value_type(tn) == G_TYPE_STRING) {
+            ctx->title = g_strdup(json_node_get_string(tn));
+        }
     }
-    if (json_object_has_member(obj, "at") && json_object_has_member(obj, "size")) {
-        JsonArray *at = json_object_get_array_member(obj, "at");
-        JsonArray *sz = json_object_get_array_member(obj, "size");
-        if (at && sz && json_array_get_length(at) >= 2u && json_array_get_length(sz) >= 2u) {
-            int32_t x = (int32_t)json_array_get_int_element(at, 0u);
-            int32_t y = (int32_t)json_array_get_int_element(at, 1u);
-            int32_t w = (int32_t)json_array_get_int_element(sz, 0u);
-            int32_t h = (int32_t)json_array_get_int_element(sz, 1u);
-            if (w > 0 && h > 0) {
-                ctx->has_rect = true;
-                ctx->x = x; ctx->y = y; ctx->w = w; ctx->h = h;
+    if (json_object_has_member(obj, "at") && !json_object_get_null_member(obj, "at") &&
+        json_object_has_member(obj, "size") && !json_object_get_null_member(obj, "size")) {
+        JsonNode *atn = json_object_get_member(obj, "at");
+        JsonNode *szn = json_object_get_member(obj, "size");
+        if (atn && JSON_NODE_HOLDS_ARRAY(atn) && szn && JSON_NODE_HOLDS_ARRAY(szn)) {
+            JsonArray *at = json_node_get_array(atn);
+            JsonArray *sz = json_node_get_array(szn);
+            if (at && sz && json_array_get_length(at) >= 2u && json_array_get_length(sz) >= 2u) {
+                int32_t x = (int32_t)json_array_get_int_element(at, 0u);
+                int32_t y = (int32_t)json_array_get_int_element(at, 1u);
+                int32_t w = (int32_t)json_array_get_int_element(sz, 0u);
+                int32_t h = (int32_t)json_array_get_int_element(sz, 1u);
+                if (w > 0 && h > 0) {
+                    ctx->has_rect = true;
+                    ctx->x = x; ctx->y = y; ctx->w = w; ctx->h = h;
+                }
             }
         }
     }
@@ -210,24 +303,39 @@ static bool query_niri(VoxWindowContext *ctx) {
     JsonNode *root = json_parser_get_root(parser);
     if (!root || !JSON_NODE_HOLDS_OBJECT(root)) return false;
     JsonObject *obj = json_node_get_object(root);
-    if (json_object_has_member(obj, "app_id")) {
-        ctx->app_class = g_strdup(json_object_get_string_member(obj, "app_id"));
+    if (json_object_has_member(obj, "app_id") && !json_object_get_null_member(obj, "app_id")) {
+        JsonNode *an = json_object_get_member(obj, "app_id");
+        if (an && JSON_NODE_HOLDS_VALUE(an) && json_node_get_value_type(an) == G_TYPE_STRING) {
+            ctx->app_class = g_strdup(json_node_get_string(an));
+        }
     }
-    if (json_object_has_member(obj, "title")) {
-        ctx->title = g_strdup(json_object_get_string_member(obj, "title"));
+    if (json_object_has_member(obj, "title") && !json_object_get_null_member(obj, "title")) {
+        JsonNode *tn = json_object_get_member(obj, "title");
+        if (tn && JSON_NODE_HOLDS_VALUE(tn) && json_node_get_value_type(tn) == G_TYPE_STRING) {
+            ctx->title = g_strdup(json_node_get_string(tn));
+        }
     }
-    if (json_object_has_member(obj, "is_fullscreen")) {
-        ctx->fullscreen = json_object_get_boolean_member(obj, "is_fullscreen");
+    if (json_object_has_member(obj, "is_fullscreen") && !json_object_get_null_member(obj, "is_fullscreen")) {
+        JsonNode *fn = json_object_get_member(obj, "is_fullscreen");
+        if (fn && JSON_NODE_HOLDS_VALUE(fn) && json_node_get_value_type(fn) == G_TYPE_BOOLEAN) {
+            ctx->fullscreen = json_node_get_boolean(fn);
+        }
     }
-    if (json_object_has_member(obj, "layout")) {
-        JsonObject *lay = json_object_get_object_member(obj, "layout");
-        if (lay && json_object_has_member(lay, "window_size") &&
-            json_object_has_member(lay, "tile_pos_in_workspace_view")) {
+    if (json_object_has_member(obj, "layout") && !json_object_get_null_member(obj, "layout")) {
+        JsonNode *layn = json_object_get_member(obj, "layout");
+        JsonObject *lay = (layn && JSON_NODE_HOLDS_OBJECT(layn)) ? json_node_get_object(layn) : NULL;
+        if (lay &&
+            json_object_has_member(lay, "window_size") && !json_object_get_null_member(lay, "window_size") &&
+            json_object_has_member(lay, "tile_pos_in_workspace_view") &&
+            !json_object_get_null_member(lay, "tile_pos_in_workspace_view")) {
             JsonNode *posn = json_object_get_member(lay, "tile_pos_in_workspace_view");
-            JsonArray *sz  = json_object_get_array_member(lay, "window_size");
-            if (posn && JSON_NODE_HOLDS_ARRAY(posn) && sz && json_array_get_length(sz) >= 2u) {
+            JsonNode *szn  = json_object_get_member(lay, "window_size");
+            if (posn && JSON_NODE_HOLDS_ARRAY(posn) && szn && JSON_NODE_HOLDS_ARRAY(szn)) {
                 JsonArray *pos = json_node_get_array(posn);
-                if (pos && json_array_get_length(pos) >= 2u) {
+                JsonArray *sz  = json_node_get_array(szn);
+                if (pos && sz && json_array_get_length(pos) >= 2u && json_array_get_length(sz) >= 2u &&
+                    !json_array_get_null_element(pos, 0u) && !json_array_get_null_element(pos, 1u) &&
+                    !json_array_get_null_element(sz, 0u) && !json_array_get_null_element(sz, 1u)) {
                     int32_t x = (int32_t)json_array_get_double_element(pos, 0u);
                     int32_t y = (int32_t)json_array_get_double_element(pos, 1u);
                     int32_t w = (int32_t)json_array_get_int_element(sz, 0u);
@@ -329,12 +437,26 @@ void vox_compositor_clear(VoxWindowContext *ctx) {
 
 void vox_compositor_set_submap(const char *submap) {
 #if ROSIE_ENABLE_HYPRLAND
-    if (!submap || !*submap || !g_getenv("HYPRLAND_INSTANCE_SIGNATURE")) return;
-    g_autofree char *expr = g_strdup_printf("hl.dsp.submap(\"%s\")", submap);
-    const char *argv[] = {"hyprctl", "dispatch", expr, NULL};
-    g_spawn_sync(NULL, (char **)argv, NULL,
-                 G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
-                 NULL, NULL, NULL, NULL, NULL, NULL);
+    if (!submap || !*submap) return;
+    /* Never enter an undefined submap — on standard hyprland.conf, dispatching an undefined
+     * submap traps keyboard input with no escape bind. Always allow "reset". */
+    bool is_reset = (strcmp(submap, "reset") == 0);
+    if (!is_reset && !hyprland_submap_is_defined(submap)) return;
+
+    if (hyprland_uses_lua()) {
+        g_autofree char *expr = g_strdup_printf("hl.dsp.submap(\"%s\")", submap);
+        const char *lua_argv[] = {"hyprctl", "dispatch", expr, NULL};
+        int st = 0;
+        if (hyprland_spawn_sync(lua_argv,
+                                G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                NULL, &st) && st == 0) {
+            return;
+        }
+    }
+    const char *std_argv[] = {"hyprctl", "dispatch", "submap", submap, NULL};
+    (void)hyprland_spawn_sync(std_argv,
+                              G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                              NULL, NULL);
 #else
     (void)submap;
 #endif

@@ -1,0 +1,9 @@
+{
+  "name": "rosie_bridge",
+  "description": "Rosie Universal Semantic UI Bridge Native Host",
+  "path": "/usr/local/bin/rosie-native-bridge",
+  "type": "stdio",
+  "allowed_extensions": [
+    "rosie-bridge@localhost"
+  ]
+}

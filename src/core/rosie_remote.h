@@ -30,6 +30,7 @@ typedef struct {
     char          cert_pin[65];   /* 64-char SHA-256 hex cert pin (fails closed on mismatch!) */
     char          device_name[64];
     RosieNetCodec codec_pref;     /* AUTO | PCM16 | OPUS */
+    char          pq_pin[128];    /* optional dedicated PQ pairing PIN (empty -> falls back to token) */
 } RosieRemoteParams;
 
 typedef struct {
@@ -57,6 +58,7 @@ typedef struct {
     const char      *lang;
     const char      *app_profile;
     const char      *edit_selection; /* non-NULL activates Remote Voice Edit */
+    bool             incognito;      /* M70: set VWP_FLAG_INCOGNITO (skip server history & logs) */
 } RosieRemoteSessionOpts;
 
 typedef struct {
@@ -70,13 +72,17 @@ typedef struct {
     char       last_error[128];
 } RosieRemoteStatus;
 
-/* Create and start background persistent connection manager. */
+/* Create and start background persistent connection manager (returns with refcount == 1). */
 RosieRemoteClient *rosie_remote_create(
     const RosieRemoteParams    *params,
     const RosieRemoteCallbacks *callbacks
 );
 
-/* Cleanly disconnect, stop thread, and free client. */
+/* Atomic reference counting for safe concurrent RPC use across config hot-reloads. */
+RosieRemoteClient *rosie_remote_ref(RosieRemoteClient *c);
+void               rosie_remote_unref(RosieRemoteClient *c);
+
+/* Signal disconnect, abort in-flight RPC waiters, and drop the caller's reference (calls unref). */
 void rosie_remote_destroy(RosieRemoteClient *cli);
 
 /* Block up to `timeout_ms` until authenticated (handy for tests & startup checks). */

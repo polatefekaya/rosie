@@ -13,7 +13,7 @@
   let nextElemId = 1;
 
   const INTERACTIVE_SELECTOR = [
-    "input:not([type='hidden'])",
+    "input:not([type='hidden']):not([type='password'])",
     "textarea",
     "[contenteditable='true']",
     "[contenteditable='']",
@@ -30,13 +30,49 @@
     "[role='menuitem']"
   ].join(",");
 
+  /* C-04: Credential / payment / OTP inputs whose values must NEVER be read or transmitted. */
+  const SENSITIVE_AUTOCOMPLETE_RE = /(^|\s)(current-password|new-password|password|cc-number|cc-csc|cc-exp|cc-exp-month|cc-exp-year|one-time-code|webauthn)(\s|$)/i;
+  const SENSITIVE_NAME_RE = /(^|[^a-z])(pass(word|wd|code|phrase)?|pwd|cvv|cvc|csc|otp|totp|2fa|mfa|ssn|secret|card[-_ ]?number|cc[-_]?(num|number|csc)|security[-_ ]?code|one[-_ ]?time[-_ ]?code)([^a-z]|$)/i;
+
+  function isSensitiveInput(el) {
+    if (!el || el.nodeType !== 1 || typeof el.getAttribute !== "function") return false;
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "input") {
+      const t = String(el.type || el.getAttribute("type") || "").toLowerCase();
+      if (t === "password") return true;
+    }
+    const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+    if (ac && SENSITIVE_AUTOCOMPLETE_RE.test(ac)) return true;
+    if (tag === "input" || tag === "textarea" || el.isContentEditable ||
+        (el.getAttribute("role") || "").toLowerCase() === "textbox") {
+      const hints = [
+        el.getAttribute("name"),
+        el.getAttribute("id"),
+        el.getAttribute("aria-label"),
+        el.getAttribute("placeholder"),
+        el.getAttribute("data-testid"),
+      ].filter(Boolean).join(" ");
+      if (hints && SENSITIVE_NAME_RE.test(hints)) return true;
+    }
+    return false;
+  }
+
+  /* True when `el` itself is a sensitive credential/payment input (or a host whose own value
+   * is sensitive). Container `innerText` never includes form-control values, so only the
+   * element's own value channel needs redaction. */
+  function isSensitiveContext(el) {
+    return isSensitiveInput(el);
+  }
+
   function isEditableEl(el) {
     if (!el || el.nodeType !== 1) return false;
+    /* C-04: password / payment / OTP inputs are NEVER treated as editable or readable. */
+    if (isSensitiveInput(el)) return false;
     const tag = (el.tagName || "").toLowerCase();
     if (tag === "textarea") return !el.disabled && !el.readOnly;
     if (tag === "input") {
       const t = (el.type || "text").toLowerCase();
-      const nonText = ["button", "submit", "reset", "checkbox", "radio", "hidden", "image", "file", "range", "color"];
+      const nonText = ["password", "button", "submit", "reset", "checkbox", "radio", "hidden", "image", "file", "range", "color"];
       return !nonText.includes(t) && !el.disabled && !el.readOnly;
     }
     if (el.isContentEditable) return true;
@@ -144,6 +180,7 @@
       if (out.length >= 512) break;
       if (seen.has(el)) continue;
       seen.add(el);
+      if (isSensitiveInput(el)) continue; /* C-04: never surface credential inputs */
       const rect = isVisibleRect(el, offX, offY);
       if (!rect) continue;
       out.push({ el, offX, offY, rect });
@@ -179,7 +216,8 @@
     nextElemId = 1;
 
     const active = deepActiveElement();
-    const activeEditable = isEditableEl(active);
+    const activeSensitive = isSensitiveInput(active);
+    const activeEditable = !activeSensitive && isEditableEl(active);
     let focusedElemId = 0;
 
     const candidates = [];
@@ -196,6 +234,7 @@
       if (!rect) continue;
 
       const el = item.el;
+      if (isSensitiveInput(el)) continue; /* C-04 defense-in-depth */
       const id = nextElemId++;
       const focused = (el === active);
       const editable = isEditableEl(el);
@@ -226,6 +265,7 @@
       width: window.innerWidth,
       height: window.innerHeight,
       active_editable: activeEditable,
+      redacted: activeSensitive,
       focused_elem: focusedElemId,
       elements
     };
@@ -308,6 +348,7 @@
 
   function typeElement(elemId, text, submit) {
     const el = elemId ? resolveElement(elemId, "") : deepActiveElement();
+    if (isSensitiveInput(el)) return { ok: false, redacted: true, error: "sensitive input redacted" };
     if (!isEditableEl(el)) return { ok: false, error: "target is not editable" };
     el.scrollIntoView({ block: "center", inline: "nearest" });
     el.focus();
@@ -534,7 +575,7 @@
 
   function buildSemanticAnchor(rawEl) {
     const el = promoteSemanticTarget(rawEl);
-    if (!el || el.nodeType !== 1) return null;
+    if (!el || el.nodeType !== 1 || isSensitiveInput(el)) return null;
     const ariaRole = (el.getAttribute("role") || "").trim().toLowerCase();
     const tag = (el.tagName || "").toLowerCase();
     const role = ariaRole || (isEditableEl(el) ? "textbox" : (tag === "a" ? "link" : (tag === "button" ? "button" : tag)));
@@ -566,6 +607,7 @@
       if (out.length >= 1500) break;
       if (seen.has(el)) continue;
       seen.add(el);
+      if (isSensitiveInput(el)) continue; /* C-04: anchors never resolve to credential inputs */
       if (!isSemanticNodeVisible(el)) continue;
       out.push(el);
     }
@@ -705,7 +747,11 @@
   }
 
   function anchorType(anchor, text, submit) {
+    if (matchesSensitiveAnchor(anchor)) {
+      return { ok: false, redacted: true, error: "sensitive input redacted" };
+    }
     const el = resolveSemanticAnchor(anchor);
+    if (isSensitiveInput(el)) return { ok: false, redacted: true, error: "sensitive input redacted" };
     if (!el || !isEditableEl(el)) return { ok: false, error: "semantic input anchor not found" };
     try { el.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) {}
     el.focus();
@@ -722,12 +768,48 @@
     return { ok: true, value: String(text || "").slice(0, 96) };
   }
 
+  function matchesSensitiveAnchor(anchor) {
+    if (!anchor || typeof anchor !== "object") return false;
+    const labelWant = String(anchor.aria_label || "").trim().toLowerCase();
+    const tidWant = String(anchor.test_id || "").trim().toLowerCase();
+    const txtWant = String(anchor.text_hint || "").trim().toLowerCase();
+    if ((labelWant && SENSITIVE_NAME_RE.test(labelWant)) ||
+        (tidWant && SENSITIVE_NAME_RE.test(tidWant)) ||
+        (txtWant && SENSITIVE_NAME_RE.test(txtWant))) {
+      return true;
+    }
+    let list = [];
+    try {
+      list = document.querySelectorAll("input, textarea, [contenteditable='true'], [role='textbox']");
+    } catch (_) {
+      list = [];
+    }
+    for (const el of list) {
+      if (!isSensitiveInput(el)) continue;
+      if (tidWant && elementTestId(el).toLowerCase() === tidWant) return true;
+      if (labelWant) {
+        const lbl = elementLabel(el).toLowerCase();
+        if (lbl && (lbl === labelWant || lbl.includes(labelWant))) return true;
+      }
+    }
+    return false;
+  }
+
   function anchorExtract(anchor) {
     if (!anchor || (!anchor.role && !anchor.aria_label && !anchor.test_id && !anchor.text_hint && !anchor.landmark)) {
       return readVisibleText();
     }
+    if (matchesSensitiveAnchor(anchor)) {
+      return { ok: false, redacted: true, text: "", error: "sensitive field redacted", url: location.href, title: document.title || "" };
+    }
     const el = resolveSemanticAnchor(anchor);
-    if (!el) return { ok: false, error: "extract anchor not found" };
+    if (!el) {
+      return { ok: false, error: "extract anchor not found" };
+    }
+    /* C-04: never read `el.value` (or nested values) of password / payment / OTP inputs. */
+    if (isSensitiveContext(el)) {
+      return { ok: false, redacted: true, text: "", error: "sensitive field redacted", url: location.href, title: document.title || "" };
+    }
     const raw = (el.value !== undefined && isEditableEl(el))
       ? String(el.value)
       : String(el.innerText || el.textContent || "");
@@ -840,25 +922,21 @@
     });
   }
 
-  function dispatchMessage(msg) {
+  async function dispatchMessage(msg) {
     const op = msg && msg.op;
-    if (op === "wait") {
-      return waitForText(msg.text, msg.timeout_ms).catch((err) => ({
-        ok: false,
-        error: String(err || "wait error"),
-      }));
-    }
-    if (op === "wait_calm") {
-      const q = String(msg.text || "").trim();
-      const tmo = Math.max(500, Math.min(Number(msg.timeout_ms) || 15000, 60000));
-      const quiet = Math.max(150, Math.min(Number(msg.quiet_ms) || 1200, 10000));
-      const p = q ? waitForText(q, tmo) : waitDomSettle(tmo, quiet);
-      return p.catch((err) => ({ ok: false, error: String(err || "wait_calm error") }));
-    }
-    if (op === "pick_element") {
-      return startWildRoseElementPicker(msg.prompt, msg.timeout_ms);
-    }
     try {
+      if (op === "wait") {
+        return await waitForText(msg.text, msg.timeout_ms);
+      }
+      if (op === "wait_calm") {
+        const q = String(msg.text || "").trim();
+        const tmo = Math.max(500, Math.min(Number(msg.timeout_ms) || 15000, 60000));
+        const quiet = Math.max(150, Math.min(Number(msg.quiet_ms) || 1200, 10000));
+        return q ? await waitForText(q, tmo) : await waitDomSettle(tmo, quiet);
+      }
+      if (op === "pick_element") {
+        return await startWildRoseElementPicker(msg.prompt, msg.timeout_ms);
+      }
       if (op === "observe") return observeDom();
       if (op === "click") return clickElement(msg.elem, msg.label);
       if (op === "type") return typeElement(msg.elem, msg.text, Boolean(msg.submit));
@@ -891,16 +969,17 @@
 
   /* Firefox MV3 (`browser.*`) expects a returned Promise; Chromium (`chrome.*`) uses sendResponse(). */
   if (typeof browser !== "undefined" && browser.runtime && browser.runtime.onMessage) {
-    browser.runtime.onMessage.addListener((msg) => Promise.resolve(dispatchMessage(msg)));
+    browser.runtime.onMessage.addListener((msg) => dispatchMessage(msg));
   } else {
     api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-      const out = dispatchMessage(msg);
-      if (out && typeof out.then === "function") {
-        out.then((res) => sendResponse(res)).catch((err) => sendResponse({ ok: false, error: String(err) }));
-        return true;
-      }
-      sendResponse(out);
-      return false;
+      (async () => {
+        try {
+          sendResponse(await dispatchMessage(msg));
+        } catch (err) {
+          sendResponse({ ok: false, error: String(err) });
+        }
+      })();
+      return true;
     });
   }
 })();

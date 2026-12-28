@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Rosie Semantic UI Bridge</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 310px;
+      background: #121318;
+      color: #f2f3f7;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 14px;
+      font-weight: 600;
+      color: #ff8fa3;
+    }
+    .status {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #1b1d25;
+      border: 1px solid #2b2f3c;
+      margin-bottom: 12px;
+      font-size: 12px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: #b9bfd1;
+      margin-bottom: 4px;
+    }
+    input[type="password"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid #353a4a;
+      background: #181a22;
+      color: #f2f3f7;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 12px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    button {
+      flex: 1;
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid #3c4254;
+      background: #222531;
+      color: #f2f3f7;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #e3576d;
+      border-color: #e3576d;
+      color: #ffffff;
+    }
+    .hint {
+      margin-top: 10px;
+      font-size: 11px;
+      color: #8f96aa;
+    }
+    .msg {
+      margin-top: 8px;
+      font-size: 12px;
+      min-height: 16px;
+      color: #a9e3b8;
+    }
+    .msg.err {
+      color: #ff8fa3;
+    }
+  </style>
+</head>
+<body>
+  <h1>Rosie Browser Bridge</h1>
+  <div id="status" class="status">Checking bridge status...</div>
+
+  <label for="token">WebSocket Fallback Pairing Token</label>
+  <input id="token" type="password" autocomplete="off" spellcheck="false"
+         placeholder="Paste 64-char hex token from bridge.token">
+
+  <div class="row">
+    <button id="saveBtn" class="primary" type="button">Save &amp; Pair</button>
+    <button id="clearBtn" type="button">Clear Token</button>
+  </div>
+
+  <div id="msg" class="msg"></div>
+  <div class="hint">
+    Native Messaging pairs automatically. For WebSocket fallback, copy the 0600 token from
+    <code>~/.local/share/rosie/bridge.token</code> (Linux) or
+    <code>%LOCALAPPDATA%\rosie\bridge.token</code> (Windows).
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

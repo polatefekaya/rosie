@@ -140,30 +140,46 @@ extern "C" void rosie_win_get_monitor_work_area(HWND ref_hwnd, RECT *out_work_ph
     if (out_dpi_scale) *out_dpi_scale = rosie_win_get_dpi_scale(ref_hwnd);
 }
 
-extern "C" void rosie_win_log(const char *fmt, ...) {
-    static char s_log_path[320] = "";
-    if (!s_log_path[0]) {
-        char *dd  = rosie_user_data_dir();
-        char *dir = rosie_fs_join(dd, "Rosie");
-        rosie_fs_mkdir_p(dir);
-        char *lp  = rosie_fs_join(dir, "rosie.log");
-        if (lp) rosie_strlcpy(s_log_path, lp, sizeof(s_log_path));
-        free(lp);
-        free(dir);
-        free(dd);
+static INIT_ONCE        g_win_log_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_win_log_cs;
+static wchar_t          g_win_log_wpath[MAX_PATH] = L"";
+
+static BOOL CALLBACK init_win_log_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_win_log_cs);
+    char *dd  = rosie_user_data_dir();
+    char *dir = dd ? rosie_fs_join(dd, "Rosie") : NULL;
+    if (dir) rosie_fs_mkdir_p(dir);
+    char *lp  = dir ? rosie_fs_join(dir, "rosie.log") : NULL;
+    if (lp && lp[0]) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, lp, -1, g_win_log_wpath, MAX_PATH);
+        if (n <= 0) g_win_log_wpath[0] = L'\0';
     }
-    if (!s_log_path[0]) return;
-    FILE *f = fopen(s_log_path, "ab");
-    if (!f) return;
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    fprintf(f, "[%02u:%02u:%02u.%03u] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
-    fputc('\n', f);
-    fclose(f);
+    free(lp);
+    free(dir);
+    free(dd);
+    return TRUE;
+}
+
+extern "C" void rosie_win_log(const char *fmt, ...) {
+    if (!fmt) return;
+    InitOnceExecuteOnce(&g_win_log_once, init_win_log_once, NULL, NULL);
+    if (!g_win_log_wpath[0]) return;
+
+    EnterCriticalSection(&g_win_log_cs);
+    FILE *f = _wfopen(g_win_log_wpath, L"ab");
+    if (f) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        fprintf(f, "[%02u:%02u:%02u.%03u] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+        fputc('\n', f);
+        fclose(f);
+    }
+    LeaveCriticalSection(&g_win_log_cs);
 }
 
 /* ---------- GPU State & Helpers ---------- */
