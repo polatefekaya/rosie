@@ -6,10 +6,12 @@
 #include "meeting.h"
 
 #include "audio/audio.h"
+#include "compositor/compositor.h"
 #include "core/rosie_base.h"
 #include "core/rosie_loopback.h"
 #include "core/rosie_meeting_auto.h"
 #include "core/rosie_meeting_dsp.h"
+#include "core/rosie_privacy.h"
 #include "core/rosie_prompt.h"
 #include "core/rosie_screen.h"
 #include "core/rosie_sound.h"
@@ -679,6 +681,16 @@ static void *meeting_worker_main(void *arg) {
 
         /* Autonomous zero-button slide-change probe (4s cadence, 0% CPU when idle, zero flicker!) */
         if (run_slide_probe) {
+            VoxWindowContext wctx = {0};
+            vox_compositor_query_active(&wctx);
+            char hush_reason[64] = "";
+            bool hushed = rosie_privacy_is_sensitive_window(
+                wctx.app_class, wctx.title, hush_reason, sizeof(hush_reason)
+            );
+            vox_compositor_clear(&wctx);
+            if (hushed) {
+                continue;
+            }
             const RosieScreenBackend *scr = rosie_screen_backend();
             if (scr && scr->capture_active_window) {
                 RosieScreenImage thumb = {0};

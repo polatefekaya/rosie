@@ -44,6 +44,12 @@ static void print_help(void) {
         "  skill [list|show|toggle|rm|dir|save|refine]  Manage Semantic Markdown voice skills\n"
         "  workflow [list|show|new|run|dry-run|resume|stop|pick-web|pick-native|schedule|status|rm]\n"
         "                          Deterministic hybrid browser/desktop workflows & voice studio\n"
+        "  identity [list|role <name> <owner|trusted|contact>|prefs <name> <lang> [voice]]\n"
+        "                          Manage speaker RBAC roles & personal voice preferences\n"
+        "  vault search <query>    Search personal & shared Drop-Vault with hard path-jail authz\n"
+        "  os [known-dir|terminal-plan|deeplink]  Cross-platform OS folders, terminals & deep-links\n"
+        "  audit [verify]          Verify SHA-256 hash-chained tamper-evident audit log\n"
+        "  pqc self-test           Run live FIPS 203 ML-KEM-768, X25519, AES-256-GCM & Argon2id test\n"
         "  wake [status|toggle|on|off|setup]      Manage opt-in local wake-word listener\n"
         "  pair [connect <uri>|rotate]            Show TLS 1.3 server pairing URI/QR or connect client\n"
         "  models [status|remove]                 Inspect or remove local cached GGUF models\n"
@@ -295,6 +301,59 @@ int main(int argc, char **argv) {
                                 arg2_buf[0] ? arg2_buf : NULL);
     }
     if (strcmp(subcmd, "speak") == 0)      return vox_cmd_speak(cfg_path, extra1, extra2);
+    if (strcmp(subcmd, "identity") == 0) {
+        const char *id_args[4] = {NULL, NULL, NULL, NULL};
+        int n_id = 0;
+        for (int i = arg_start; i < argc && n_id < 4; i++) {
+            if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--position") == 0 ||
+                strcmp(argv[i], "--palette") == 0) {
+                i++;
+                continue;
+            }
+            if (argv[i][0] == '-') continue;
+            id_args[n_id++] = argv[i];
+        }
+        return vox_cmd_identity(id_args[0], id_args[1], id_args[2], id_args[3]);
+    }
+    if (strcmp(subcmd, "vault") == 0) {
+        char joined[512] = "";
+        size_t pos = 0;
+        for (int i = arg_start + 1; i < argc; i++) {
+            if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--position") == 0 ||
+                strcmp(argv[i], "--palette") == 0) {
+                i++;
+                continue;
+            }
+            if (argv[i][0] == '-') continue;
+            if (pos > 0 && pos + 1 < sizeof(joined)) joined[pos++] = ' ';
+            size_t alen = strlen(argv[i]);
+            if (pos + alen >= sizeof(joined)) alen = sizeof(joined) - 1 - pos;
+            memcpy(joined + pos, argv[i], alen);
+            pos += alen;
+            joined[pos] = '\0';
+        }
+        return vox_cmd_vault(extra1, joined[0] ? joined : extra2);
+    }
+    if (strcmp(subcmd, "os") == 0) {
+        const char *os_pos[16];
+        int n_os = 0;
+        for (int i = arg_start; i < argc && n_os < 16; i++) {
+            if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--position") == 0 ||
+                strcmp(argv[i], "--palette") == 0) {
+                i++;
+                continue;
+            }
+            if (argv[i][0] == '-' && n_os < 3) continue;
+            os_pos[n_os++] = argv[i];
+        }
+        return vox_cmd_os(n_os > 0 ? os_pos[0] : NULL,
+                          n_os > 1 ? os_pos[1] : NULL,
+                          n_os > 2 ? os_pos[2] : NULL,
+                          n_os > 3 ? &os_pos[3] : NULL,
+                          n_os > 3 ? (size_t)(n_os - 3) : 0u);
+    }
+    if (strcmp(subcmd, "audit") == 0)      return vox_cmd_audit(extra1);
+    if (strcmp(subcmd, "pqc") == 0)        return vox_cmd_pqc(extra1);
     if (strcmp(subcmd, "vocab") == 0)       return vox_cmd_vocab(cfg_path, extra1, extra2);
     if (strcmp(subcmd, "snippet") == 0)     return vox_cmd_snippet(cfg_path, extra1, extra2, extra3);
     if (strcmp(subcmd, "pause") == 0)       return vox_cmd_pause(cfg_path, extra1);

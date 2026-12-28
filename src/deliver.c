@@ -4,6 +4,7 @@
 #include "asr/asr.h"
 #include "compositor/compositor.h"
 #include "core/rosie_pipeline.h"
+#include "core/rosie_privacy.h"
 #include "core/rosie_skills.h"
 #include "core/rosie_voice_cmd.h"
 #include "llm/llm.h"
@@ -344,6 +345,11 @@ char *vox_deliver_process_transcript_ex(
     RosiePipelineResult res;
     rosie_pipeline_process_transcript(&pin, &res);
 
+    char hush_reason[64] = "";
+    bool auto_hushed = rosie_privacy_is_sensitive_window(
+        wctx.app_class, wctx.title, hush_reason, sizeof(hush_reason)
+    );
+
     g_unlink(paths->live_preview);
     g_unlink(paths->live_preview_json);
     g_unlink(paths->stream_text);
@@ -389,8 +395,13 @@ char *vox_deliver_process_transcript_ex(
         return NULL;
     }
 
-    vox_write_atomic(paths->last_text, res.final_text);
-    vox_history_append(paths, cfg, res.final_text, res.history_tag);
+    if (!auto_hushed) {
+        vox_write_atomic(paths->last_text, res.final_text);
+        vox_history_append(paths, cfg, res.final_text, res.history_tag);
+    } else {
+        fprintf(stderr, "rosie-privacy: auto-hush active (%s) — skipping history/last_text disk write\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+    }
 
     if (auto_submit_out) *auto_submit_out = res.auto_submit;
     char *paste_out = g_strdup(res.paste_text ? res.paste_text : res.final_text);

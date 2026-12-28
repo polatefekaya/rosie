@@ -2,6 +2,8 @@
 #ifndef ROSIE_COMMANDS_H
 #define ROSIE_COMMANDS_H
 
+#include <stddef.h>
+
 /* Read raw transcript from stdin, handle pause buffer, Voice Edit, snippets, or faithful LLM cleanup. */
 int vox_cmd_postprocess(const char *config_path);
 
@@ -68,5 +70,20 @@ int vox_cmd_workflow(const char *config_path, const char *action, const char *ar
 
 /* Speak text aloud locally via pure-C17 Supertonic-3 ONNX TTS (`rosie speak "<text>"`). */
 int vox_cmd_speak(const char *config_path, const char *text, const char *voice_override);
+
+/* Manage speaker RBAC roles & preferences (`list|role <name> <owner|trusted|contact>|prefs <name> <lang> [voice]`). */
+int vox_cmd_identity(const char *action, const char *arg1, const char *arg2, const char *arg3);
+
+/* Search per-identity Drop-Vault with hard path-jail authz (`rosie vault search <query>`). */
+int vox_cmd_vault(const char *action, const char *arg1);
+
+/* Cross-platform OS actions helper (`known-dir <kind>|terminal-plan <term> <dir> [cmd...]|deeplink <id>`). */
+int vox_cmd_os(const char *action, const char *arg1, const char *arg2, const char *const *extra_argv, size_t extra_argc);
+
+/* Verify SHA-256 hash-chained tamper-evident audit log (`rosie audit [verify]`). */
+int vox_cmd_audit(const char *action);
+
+/* Run live cryptographic self-test of NIST FIPS 203 ML-KEM-768, X25519, AES-256-GCM & Argon2id. */
+int vox_cmd_pqc(const char *action);
 
 #endif /* ROSIE_COMMANDS_H */

@@ -15,6 +15,7 @@
 #include "core/rosie_audio_dsp.h"
 #include "core/rosie_gemma_ctx.h"
 #include "core/rosie_pipeline.h"
+#include "core/rosie_privacy.h"
 #include "core/rosie_prompt.h"
 #include "core/rosie_remote.h"
 #include "core/rosie_screen.h"
@@ -591,6 +592,19 @@ typedef struct {
 
 static gpointer screen_capture_thread(gpointer arg) {
     GemmaAsrDaemon *d = (GemmaAsrDaemon *)arg;
+    VoxWindowContext wctx = {0};
+    vox_compositor_query_active(&wctx);
+    char hush_reason[64] = "";
+    bool hushed = rosie_privacy_is_sensitive_window(
+        wctx.app_class, wctx.title, hush_reason, sizeof(hush_reason)
+    );
+    vox_compositor_clear(&wctx);
+    if (hushed) {
+        fprintf(stderr, "rosie-privacy: auto-hush active (%s) — skipping screen context capture\n",
+                hush_reason[0] ? hush_reason : "sensitive window");
+        return NULL;
+    }
+
     RosieScreenImage img = {0};
     if (rosie_screen_backend()->capture_active_window(448, &img)) {
         g_mutex_lock(&d->lock);

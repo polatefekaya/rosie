@@ -5,15 +5,20 @@
 #include "audio/audio.h"
 #include "compositor/compositor.h"
 #include "config.h"
+#include "core/rosie_authz.h"
 #include "core/rosie_codec.h"
 #include "core/rosie_cu_bridges.h"
 #include "core/rosie_cu_pty.h"
 #include "core/rosie_cu_queue.h"
 #include "core/rosie_mcp.h"
 #include "core/rosie_hw.h"
+#include "core/rosie_os_actions.h"
+#include "core/rosie_pqc.h"
+#include "core/rosie_privacy.h"
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
 #include "core/rosie_skills.h"
+#include "core/rosie_vault_rag.h"
 #include "core/rosie_workflow.h"
 #include "core/rosie_workflow_state.h"
 #include "core/rosie_os_services.h"
@@ -1602,11 +1607,13 @@ int vox_cmd_meeting(const char *config_path, const char *action, const char *arg
                rosie_spk_encoder_backend_name(enc), rosie_spk_encoder_dim(enc));
         for (size_t i = 0u; i < sv.count; i++) {
             const RosieSpeakerProfile *pr = &sv.items[i];
-            printf("  %2zu. %-22s  [%s · %u-dim · %u/%u prototypes · %u samples%s]\n",
-                   i + 1u, pr->name, pr->backend, pr->dim,
+            printf("  %2zu. %-22s  [role=%-7s · %s · %u-dim · %u/%u prototypes · %u samples%s%s%s]\n",
+                   i + 1u, pr->name, rosie_role_name(pr->role), pr->backend, pr->dim,
                    pr->n_protos, (unsigned)ROSIE_SPK_MAX_PROTOS,
                    pr->total_samples ? pr->total_samples : pr->n_protos,
-                   pr->anchor_locked ? " · anchored" : "");
+                   pr->anchor_locked ? " · anchored" : "",
+                   pr->preferred_lang[0] ? " · lang=" : "",
+                   pr->preferred_lang[0] ? pr->preferred_lang : "");
         }
         rosie_spk_encoder_free(enc);
         rosie_spk_vault_clear(&sv);
@@ -2265,4 +2272,259 @@ int vox_cmd_speak(const char *config_path, const char *text, const char *voice_o
     rosie_tts_free(tts);
     vox_config_clear(&cfg);
     return ok ? 0 : 1;
+}
+
+static char *rosie_default_data_dir(void) {
+    const char *xdg = g_getenv("XDG_DATA_HOME");
+    if (xdg && *xdg) return g_build_filename(xdg, "rosie", NULL);
+    const char *home = g_get_home_dir();
+    return g_build_filename(home ? home : ".", ".local", "share", "rosie", NULL);
+}
+
+int vox_cmd_identity(const char *action, const char *arg1, const char *arg2, const char *arg3) {
+    const char *act = (action && *action) ? action : "list";
+    char *sp_path = rosie_spk_vault_default_path();
+    RosieSpeakerVault sv;
+    rosie_spk_vault_init(&sv);
+    if (sp_path) rosie_spk_vault_load(&sv, sp_path);
+
+    g_autofree char *ddir = rosie_default_data_dir();
+    g_autofree char *audit_path = g_build_filename(ddir, "audit.jsonl", NULL);
+    RosieAuthzCtx owner_ctx;
+    rosie_authz_ctx_init(&owner_ctx, "owner", ROSIE_ROLE_OWNER, ddir);
+
+    int rc = 0;
+    if (g_ascii_strcasecmp(act, "list") == 0) {
+        printf("Rosie Voice Identities (%zu profile%s):\n", sv.count, sv.count == 1u ? "" : "s");
+        for (size_t i = 0u; i < sv.count; i++) {
+            const RosieSpeakerProfile *pr = &sv.items[i];
+            printf("  %2zu. %-20s  role=%-7s  lang=%-4s  voice=%-6s  [%s %u-dim · %u/%u protos%s]\n",
+                   i + 1u, pr->name, rosie_role_name(pr->role),
+                   pr->preferred_lang[0] ? pr->preferred_lang : "-",
+                   pr->tts_voice[0] ? pr->tts_voice : "-",
+                   pr->backend, pr->dim, pr->n_protos, (unsigned)ROSIE_SPK_MAX_PROTOS,
+                   pr->anchor_locked ? " · anchored" : "");
+        }
+    } else if (g_ascii_strcasecmp(act, "role") == 0) {
+        if (!arg1 || !*arg1 || !arg2 || !*arg2) {
+            fprintf(stderr, "Usage: rosie identity role <name> <owner|trusted|contact|sandbox>\n");
+            rc = 1;
+        } else {
+            RosieRole role = rosie_role_parse(arg2);
+            if (g_ascii_strcasecmp(arg2, rosie_role_name(role)) != 0) {
+                fprintf(stderr, "Unknown role '%s' (expected: owner, trusted, contact, sandbox)\n", arg2);
+                rc = 1;
+            } else if (!rosie_spk_vault_set_role(&sv, arg1, role) || !sp_path || !rosie_spk_vault_save(&sv, sp_path)) {
+                fprintf(stderr, "Identity '%s' not found in voiceprint vault\n", arg1);
+                rc = 1;
+            } else {
+                rosie_audit_append(audit_path, &owner_ctx, "identity.set_role", arg1,
+                                   ROSIE_AUTHZ_ALLOW, rosie_role_name(role));
+                printf("Updated '%s' role -> %s\n", arg1, rosie_role_name(role));
+            }
+        }
+    } else if (g_ascii_strcasecmp(act, "prefs") == 0) {
+        if (!arg1 || !*arg1 || !arg2 || !*arg2) {
+            fprintf(stderr, "Usage: rosie identity prefs <name> <lang> [tts_voice]\n");
+            rc = 1;
+        } else if (!rosie_spk_vault_set_prefs(&sv, arg1, arg2, arg3) || !sp_path || !rosie_spk_vault_save(&sv, sp_path)) {
+            fprintf(stderr, "Identity '%s' not found in voiceprint vault\n", arg1);
+            rc = 1;
+        } else {
+            printf("Updated '%s' prefs -> lang=%s%s%s\n", arg1, arg2,
+                   (arg3 && *arg3) ? " voice=" : "", (arg3 && *arg3) ? arg3 : "");
+        }
+    } else {
+        fprintf(stderr, "Usage: rosie identity [list|role <name> <owner|trusted|contact>|prefs <name> <lang> [voice]]\n");
+        rc = 1;
+    }
+
+    rosie_spk_vault_clear(&sv);
+    free(sp_path);
+    return rc;
+}
+
+int vox_cmd_vault(const char *action, const char *arg1) {
+    const char *act = (action && *action) ? action : "search";
+    if (g_ascii_strcasecmp(act, "search") != 0 || !arg1 || !*arg1) {
+        fprintf(stderr, "Usage: rosie vault search <query>\n");
+        return 1;
+    }
+    g_autofree char *ddir = rosie_default_data_dir();
+    g_autofree char *audit_path = g_build_filename(ddir, "audit.jsonl", NULL);
+    RosieAuthzCtx owner_ctx;
+    rosie_authz_ctx_init(&owner_ctx, "owner", ROSIE_ROLE_OWNER, ddir);
+
+    RosieRagHit hits[8];
+    memset(hits, 0, sizeof(hits));
+    size_t n = rosie_vault_rag_search(&owner_ctx, NULL, NULL, arg1, hits, 8u);
+    rosie_audit_append(audit_path, &owner_ctx, "vault.search", arg1, ROSIE_AUTHZ_ALLOW, "cli");
+
+    printf("Rosie Vault Search (%zu hit%s for \"%s\"):\n", n, n == 1u ? "" : "s", arg1);
+    for (size_t i = 0u; i < n; i++) {
+        printf("  %zu. %s  [score=%.3f · %s]\n     %s\n",
+               i + 1u, hits[i].citation, (double)hits[i].score,
+               hits[i].is_shared ? "everyone" : "private", hits[i].excerpt);
+    }
+    return 0;
+}
+
+int vox_cmd_os(const char *action, const char *arg1, const char *arg2, const char *const *extra_argv, size_t extra_argc) {
+    const char *act = (action && *action) ? action : "help";
+    if (g_ascii_strcasecmp(act, "known-dir") == 0) {
+        if (!arg1 || !*arg1) {
+            fprintf(stderr, "Usage: rosie os known-dir <home|desktop|downloads|documents|pictures|music>\n");
+            return 1;
+        }
+        RosieKnownDir kind = ROSIE_KDIR_HOME;
+        if (g_ascii_strcasecmp(arg1, "home") == 0)           kind = ROSIE_KDIR_HOME;
+        else if (g_ascii_strcasecmp(arg1, "desktop") == 0)   kind = ROSIE_KDIR_DESKTOP;
+        else if (g_ascii_strcasecmp(arg1, "downloads") == 0) kind = ROSIE_KDIR_DOWNLOADS;
+        else if (g_ascii_strcasecmp(arg1, "documents") == 0) kind = ROSIE_KDIR_DOCUMENTS;
+        else if (g_ascii_strcasecmp(arg1, "pictures") == 0)  kind = ROSIE_KDIR_PICTURES;
+        else if (g_ascii_strcasecmp(arg1, "music") == 0)     kind = ROSIE_KDIR_MUSIC;
+        else {
+            fprintf(stderr, "Unknown known-dir '%s'\n", arg1);
+            return 1;
+        }
+        char out[512] = "";
+        if (!rosie_os_known_dir(kind, out, sizeof(out))) {
+            fprintf(stderr, "Failed to resolve known-dir '%s'\n", arg1);
+            return 1;
+        }
+        printf("%s\n", out);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "terminal-plan") == 0) {
+        if (!arg1 || !*arg1 || !arg2 || !*arg2) {
+            fprintf(stderr, "Usage: rosie os terminal-plan <terminal> <work_dir> [cmd...]\n");
+            return 1;
+        }
+        RosieTerminalPlan plan;
+        memset(&plan, 0, sizeof(plan));
+        if (!rosie_os_build_terminal_plan(arg1, arg2, extra_argv, extra_argc, true, &plan)) {
+            fprintf(stderr, "Failed to build terminal plan for '%s'\n", arg1);
+            return 1;
+        }
+        printf("exe=%s argc=%zu\n", plan.exe, plan.argc);
+        for (size_t i = 0u; i < plan.argc; i++) {
+            printf("  argv[%zu] = %s\n", i, plan.argv[i]);
+        }
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "deeplink") == 0) {
+        RosieDeepLinkId id = rosie_os_parse_deeplink(arg1);
+        if (id == ROSIE_DL_NONE) {
+            fprintf(stderr, "Usage: rosie os deeplink <settings.wifi|settings.bluetooth|settings.sound|settings.display|settings.power|settings.storage|settings.apps|settings.privacy|settings.updates|settings.keyboard>\n");
+            return 1;
+        }
+        g_autofree char *ddir = rosie_default_data_dir();
+        g_autofree char *audit_path = g_build_filename(ddir, "audit.jsonl", NULL);
+        RosieAuthzCtx owner_ctx;
+        rosie_authz_ctx_init(&owner_ctx, "owner", ROSIE_ROLE_OWNER, ddir);
+        RosieOsActions oa;
+        rosie_os_actions_init(&oa, NULL, NULL);
+        rosie_strlcpy(oa.audit_path, audit_path, sizeof(oa.audit_path));
+
+        RosieOsActionResult res;
+        memset(&res, 0, sizeof(res));
+        bool ok = rosie_os_open_deeplink(&oa, &owner_ctx, id, arg2, &res);
+        printf("deeplink=%s ok=%s target=%s vision_fallback=%s%s%s\n",
+               rosie_os_deeplink_name(id), ok ? "true" : "false",
+               res.resolved_target[0] ? res.resolved_target : "-",
+               res.needs_vision_fallback ? "true" : "false",
+               res.error[0] ? " err=" : "", res.error);
+        return ok ? 0 : 1;
+    }
+
+    fprintf(stderr, "Usage: rosie os [known-dir <kind>|terminal-plan <term> <dir> [cmd...]|deeplink <semantic-id>]\n");
+    return 1;
+}
+
+int vox_cmd_audit(const char *action) {
+    if (action && *action && g_ascii_strcasecmp(action, "verify") != 0) {
+        fprintf(stderr, "Usage: rosie audit [verify]\n");
+        return 1;
+    }
+    g_autofree char *ddir = rosie_default_data_dir();
+    g_autofree char *audit_path = g_build_filename(ddir, "audit.jsonl", NULL);
+    if (!g_file_test(audit_path, G_FILE_TEST_EXISTS)) {
+        printf("Audit log not created yet (%s) — 0 entries, clean.\n", audit_path);
+        return 0;
+    }
+    size_t entries = 0u, bad_line = 0u;
+    bool ok = rosie_audit_verify_file(audit_path, &entries, &bad_line);
+    if (ok) {
+        printf("AUDIT OK: %zu hash-chained entr%s verified (%s)\n",
+               entries, entries == 1u ? "y" : "ies", audit_path);
+        return 0;
+    }
+    fprintf(stderr, "AUDIT TAMPER DETECTED at line %zu (%s)\n", bad_line, audit_path);
+    return 1;
+}
+
+int vox_cmd_pqc(const char *action) {
+    if (action && *action && g_ascii_strcasecmp(action, "self-test") != 0) {
+        fprintf(stderr, "Usage: rosie pqc self-test\n");
+        return 1;
+    }
+    int64_t t0 = g_get_monotonic_time();
+    uint8_t pk[ROSIE_HYBRID_PK_BYTES], sk[ROSIE_HYBRID_SK_BYTES];
+    uint8_t ct[ROSIE_HYBRID_CT_BYTES], ss_enc[ROSIE_HYBRID_SS_BYTES], ss_dec[ROSIE_HYBRID_SS_BYTES];
+    const uint8_t ctx_info[] = "rosie-pqc-cli-selftest";
+    if (!rosie_pq_hybrid_keygen(pk, sk) ||
+        !rosie_pq_hybrid_encaps(ct, ss_enc, pk, ctx_info, sizeof(ctx_info) - 1u) ||
+        !rosie_pq_hybrid_decaps(ss_dec, ct, sk, ctx_info, sizeof(ctx_info) - 1u) ||
+        !rosie_ct_memeq(ss_enc, ss_dec, sizeof(ss_enc))) {
+        fprintf(stderr, "PQC self-test FAILED: Hybrid X25519 + ML-KEM-768 mismatch\n");
+        return 1;
+    }
+    double kem_ms = (double)(g_get_monotonic_time() - t0) / 1000.0;
+
+    int64_t t1 = g_get_monotonic_time();
+    const char *msg = "Rosie Post-Quantum RSE1 envelope live verification";
+    const uint8_t aad[] = "vault/selftest";
+    uint8_t *env = NULL, *pt = NULL;
+    size_t env_len = 0u, pt_len = 0u;
+    bool gcm_ok = rosie_pqc_seal_envelope(ss_enc, aad, sizeof(aad) - 1u,
+                                          (const uint8_t *)msg, strlen(msg), &env, &env_len) &&
+                  rosie_pqc_open_envelope(ss_dec, aad, sizeof(aad) - 1u, env, env_len, &pt, &pt_len) &&
+                  pt_len == strlen(msg) && memcmp(pt, msg, pt_len) == 0;
+    if (gcm_ok && env_len > 24u) {
+        env[env_len - 1u] ^= 0x01u; /* tamper test */
+        uint8_t *bad = NULL;
+        size_t bad_len = 0u;
+        if (rosie_pqc_open_envelope(ss_dec, aad, sizeof(aad) - 1u, env, env_len, &bad, &bad_len)) {
+            gcm_ok = false;
+        }
+        free(bad);
+    }
+    free(env);
+    free(pt);
+    double gcm_ms = (double)(g_get_monotonic_time() - t1) / 1000.0;
+
+    int64_t t2 = g_get_monotonic_time();
+    uint8_t salt[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint8_t dk[32] = {0};
+    bool kdf_ok = rosie_argon2id_derive((const uint8_t *)"rosie-selftest", 14u,
+                                        salt, sizeof(salt), 2u, 16384u, 1u, dk, sizeof(dk));
+    double kdf_ms = (double)(g_get_monotonic_time() - t2) / 1000.0;
+
+    rosie_secure_zero(sk, sizeof(sk));
+    rosie_secure_zero(ss_enc, sizeof(ss_enc));
+    rosie_secure_zero(ss_dec, sizeof(ss_dec));
+    rosie_secure_zero(dk, sizeof(dk));
+
+    if (!gcm_ok || !kdf_ok) {
+        fprintf(stderr, "PQC self-test FAILED (gcm=%d kdf=%d)\n", gcm_ok ? 1 : 0, kdf_ok ? 1 : 0);
+        return 1;
+    }
+    printf("PQC SELF-TEST OK:\n"
+           "  Hybrid X25519 + NIST FIPS 203 ML-KEM-768 (keygen+encaps+decaps): %.2f ms\n"
+           "  AES-256-GCM RSE1 envelope (seal+open+tamper-reject):             %.2f ms\n"
+           "  RFC 9106 Argon2id (16 MiB, t=2):                                 %.2f ms\n",
+           kem_ms, gcm_ms, kdf_ms);
+    return 0;
 }

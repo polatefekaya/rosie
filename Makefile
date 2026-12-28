@@ -497,8 +497,9 @@ cu-lab-official: cu-vision-cli
 cu-lab-adversarial: cu-vision-cli
 	./build/bench-venv/bin/python scripts/bench_adversarial_cu.py
 
-install: $(TARGET) $(if $(filter 1,$(NEED_MTMD)),build/rosie-cu-vision-cli,)
+install: $(TARGET) satellite $(if $(filter 1,$(NEED_MTMD)),build/rosie-cu-vision-cli,)
 	install -Dm755 $(TARGET) $(PREFIX)/bin/rosie
+	install -Dm755 build/rosie-satellite $(PREFIX)/bin/rosie-satellite
 	ln -sf rosie $(PREFIX)/bin/rosie-native-bridge
 	@mkdir -p $(HOME)/.mozilla/native-messaging-hosts
 	@printf '{\n  "name": "rosie_bridge",\n  "description": "Rosie Universal Semantic UI Bridge Native Host",\n  "path": "%s/bin/rosie-native-bridge",\n  "type": "stdio",\n  "allowed_extensions": ["rosie-bridge@localhost"]\n}\n' "$(PREFIX)" > $(HOME)/.mozilla/native-messaging-hosts/rosie_bridge.json
@@ -519,7 +520,7 @@ install: $(TARGET) $(if $(filter 1,$(NEED_MTMD)),build/rosie-cu-vision-cli,)
 	@echo "Installed rosie to $(PREFIX)/bin/rosie"
 
 uninstall:
-	rm -f $(PREFIX)/bin/rosie $(PREFIX)/bin/rosie-cu-vision-cli
+	rm -f $(PREFIX)/bin/rosie $(PREFIX)/bin/rosie-satellite $(PREFIX)/bin/rosie-cu-vision-cli
 
 clean:
 	rm -rf build
