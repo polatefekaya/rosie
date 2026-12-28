@@ -23,6 +23,10 @@ typedef enum {
     ROSIE_SFX_CANCEL,    /* Muted low wooden thud (Cancelled ×) */
     ROSIE_SFX_TRANSLATE, /* Airy two-tone crystalline shimmer (Translate mode start) */
     ROSIE_SFX_HIDE,      /* Ultra-subtle soft descending wooden breath (Overlay dismiss / Esc) */
+    ROSIE_SFX_UNLOCK,    /* Warm rising wild-rose triad (Owner recognized / unlocked) */
+    ROSIE_SFX_LOCK,      /* Crisp tactile mechanical latch click (Incognito / Panic Lock) */
+    ROSIE_SFX_COSPEAKER, /* Soft neutral wooden blip (Co-speaker chime-in detected) */
+    ROSIE_SFX_APPROVAL,  /* Gentle expectant two-note glass chime (Tier-2 confirmation needed) */
 } RosieSfxKind;
 
 /* Render `kind` into `out_pcm[0..cap)` at `sample_rate` Hz scaled by `volume` in [0..1].

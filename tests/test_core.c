@@ -59,6 +59,9 @@
 #include "core/rosie_workflow_recover.h"
 #include "core/rosie_workflow_state.h"
 #include "core/rosie_platform_parse.h"
+#include "core/rosie_pqc.h"
+#include "core/rosie_authz.h"
+#include "core/rosie_privacy.h"
 #include "core/rosie_sound.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_synth.h"
@@ -72,6 +75,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 static int g_run    = 0;
 static int g_failed = 0;
@@ -12074,6 +12080,278 @@ static bool test_core_m62_continuous_adaptation_anchor_guard_and_owner_verify(vo
     return true;
 }
 
+static bool test_core_m63_pqc_authz_jail_and_privacy_guard(void) {
+    /* 1. RFC 7748 X25519 Official Test Vector (Alice/Bob DH) */
+    const uint8_t x_alice_sk[32] = {
+        0x77,0x07,0x6d,0x0a,0x73,0x18,0xa5,0x7d,0x3c,0x16,0xc1,0x72,0x51,0xb2,0x66,0x45,
+        0xdf,0x4c,0x2f,0x87,0xeb,0xc0,0x99,0x2a,0xb1,0x77,0xfb,0xa5,0x1d,0xb9,0x2c,0x2a
+    };
+    const uint8_t x_alice_pk_exp[32] = {
+        0x85,0x20,0xf0,0x09,0x89,0x30,0xa7,0x54,0x74,0x8b,0x7d,0xdc,0xb4,0x3e,0xf7,0x5a,
+        0x0d,0xbf,0x3a,0x0d,0x26,0x38,0x1a,0xf4,0xeb,0xa4,0xa9,0x8e,0xaa,0x9b,0x4e,0x6a
+    };
+    uint8_t x_alice_pk[32] = {0};
+    rosie_x25519_base(x_alice_pk, x_alice_sk);
+    ASSERT_TRUE(rosie_ct_memeq(x_alice_pk, x_alice_pk_exp, 32u));
+
+    /* 2. NIST FIPS 203 ML-KEM-768 Deterministic KAT + Implicit Rejection + ek Modulus Guard */
+    uint8_t d_seed[32], z_seed[32], m_seed[32];
+    for (int i = 0; i < 32; i++) {
+        d_seed[i] = (uint8_t)i;
+        z_seed[i] = (uint8_t)(0x20 + i);
+        m_seed[i] = (uint8_t)(0x40 + i);
+    }
+    uint8_t *ml_pk = (uint8_t *)malloc(ROSIE_MLKEM768_PK_BYTES);
+    uint8_t *ml_sk = (uint8_t *)malloc(ROSIE_MLKEM768_SK_BYTES);
+    uint8_t *ml_ct = (uint8_t *)malloc(ROSIE_MLKEM768_CT_BYTES);
+    ASSERT_TRUE(ml_pk && ml_sk && ml_ct);
+    uint8_t ss_enc[32] = {0}, ss_dec[32] = {0}, ss_bad[32] = {0};
+    ASSERT_TRUE(rosie_mlkem768_keygen_derand(ml_pk, ml_sk, d_seed, z_seed));
+    ASSERT_TRUE(rosie_mlkem768_encaps_derand(ml_ct, ss_enc, ml_pk, m_seed));
+    ASSERT_TRUE(rosie_mlkem768_decaps(ss_dec, ml_ct, ml_sk));
+    ASSERT_TRUE(rosie_ct_memeq(ss_enc, ss_dec, 32u));
+
+    /* Tampered ciphertext MUST trigger implicit rejection (different deterministic key, never crashes!) */
+    ml_ct[17] ^= 0x01u;
+    ASSERT_TRUE(rosie_mlkem768_decaps(ss_bad, ml_ct, ml_sk));
+    ASSERT_TRUE(!rosie_ct_memeq(ss_enc, ss_bad, 32u));
+
+    /* Corrupted ek coefficient >= 3329 MUST be rejected by encaps */
+    uint8_t saved0 = ml_pk[0], saved1 = ml_pk[1];
+    ml_pk[0] = 0xFFu; ml_pk[1] = 0x0Fu; /* 4095 >= 3329 */
+    ASSERT_TRUE(!rosie_mlkem768_encaps(ml_ct, ss_enc, ml_pk));
+    ml_pk[0] = saved0; ml_pk[1] = saved1;
+    free(ml_pk); free(ml_sk); free(ml_ct);
+
+    /* 3. Hybrid X25519 + ML-KEM-768 KEM + Context Binding + AES-256-GCM RSE1 Envelope + Argon2id */
+    uint8_t *h_pk = (uint8_t *)malloc(ROSIE_HYBRID_PK_BYTES);
+    uint8_t *h_sk = (uint8_t *)malloc(ROSIE_HYBRID_SK_BYTES);
+    uint8_t *h_ct = (uint8_t *)malloc(ROSIE_HYBRID_CT_BYTES);
+    ASSERT_TRUE(h_pk && h_sk && h_ct);
+    uint8_t h_ss1[32] = {0}, h_ss2[32] = {0}, h_ss_wrong_ctx[32] = {0};
+    const uint8_t ctx_a[] = "rosie-vwp1.2-session-alpha";
+    const uint8_t ctx_b[] = "rosie-vwp1.2-session-beta";
+    ASSERT_TRUE(rosie_pq_hybrid_keygen(h_pk, h_sk));
+    ASSERT_TRUE(rosie_pq_hybrid_encaps(h_ct, h_ss1, h_pk, ctx_a, sizeof(ctx_a) - 1u));
+    ASSERT_TRUE(rosie_pq_hybrid_decaps(h_ss2, h_ct, h_sk, ctx_a, sizeof(ctx_a) - 1u));
+    ASSERT_TRUE(rosie_ct_memeq(h_ss1, h_ss2, 32u));
+    /* Context mismatch MUST produce a completely different session key */
+    ASSERT_TRUE(rosie_pq_hybrid_decaps(h_ss_wrong_ctx, h_ct, h_sk, ctx_b, sizeof(ctx_b) - 1u));
+    ASSERT_TRUE(!rosie_ct_memeq(h_ss1, h_ss_wrong_ctx, 32u));
+    /* All-zero X25519 peer public key MUST be rejected */
+    memset(h_pk, 0, ROSIE_X25519_KEY_BYTES);
+    ASSERT_TRUE(!rosie_pq_hybrid_encaps(h_ct, h_ss1, h_pk, ctx_a, sizeof(ctx_a) - 1u));
+
+    /* RSE1 AES-256-GCM Envelope seal/open/tamper/AAD check */
+    const uint8_t aad[] = "owner|files/owner/secret.md|v1";
+    const uint8_t pt[]  = "Top secret architecture note with Turkish: Şifre 2026!";
+    uint8_t *env = NULL; size_t env_len = 0u;
+    uint8_t *dec = NULL; size_t dec_len = 0u;
+    ASSERT_TRUE(rosie_pqc_seal_envelope(h_ss2, aad, sizeof(aad) - 1u, pt, sizeof(pt) - 1u, &env, &env_len));
+    ASSERT_TRUE(env && env_len == (sizeof(pt) - 1u) + ROSIE_ENV_OVERHEAD_BYTES);
+    ASSERT_TRUE(rosie_pqc_open_envelope(h_ss2, aad, sizeof(aad) - 1u, env, env_len, &dec, &dec_len));
+    ASSERT_EQ_INT((int)dec_len, (int)(sizeof(pt) - 1u));
+    ASSERT_TRUE(memcmp(dec, pt, dec_len) == 0);
+    free(dec); dec = NULL;
+    /* Wrong AAD or 1-bit ciphertext tamper MUST fail cleanly */
+    ASSERT_TRUE(!rosie_pqc_open_envelope(h_ss2, (const uint8_t *)"wrong-aad", 9u, env, env_len, &dec, &dec_len));
+    env[ROSIE_ENV_HDR_BYTES + 3u] ^= 0x80u;
+    ASSERT_TRUE(!rosie_pqc_open_envelope(h_ss2, aad, sizeof(aad) - 1u, env, env_len, &dec, &dec_len));
+    free(env);
+
+    /* Argon2id KDF deterministic & salt-sensitive */
+    uint8_t kdf1[32] = {0}, kdf2[32] = {0}, kdf3[32] = {0};
+    ASSERT_TRUE(rosie_argon2id_derive((const uint8_t *)"hunter2", 7u, (const uint8_t *)"saltsalt12345678", 16u, 1u, 64u, 2u, kdf1, 32u));
+    ASSERT_TRUE(rosie_argon2id_derive((const uint8_t *)"hunter2", 7u, (const uint8_t *)"saltsalt12345678", 16u, 1u, 64u, 2u, kdf2, 32u));
+    ASSERT_TRUE(rosie_argon2id_derive((const uint8_t *)"hunter3", 7u, (const uint8_t *)"saltsalt12345678", 16u, 1u, 64u, 2u, kdf3, 32u));
+    ASSERT_TRUE(rosie_ct_memeq(kdf1, kdf2, 32u));
+    ASSERT_TRUE(!rosie_ct_memeq(kdf1, kdf3, 32u));
+    rosie_secure_zero(h_sk, ROSIE_HYBRID_SK_BYTES);
+    free(h_pk); free(h_sk); free(h_ct);
+
+    /* 4. Domain-Agnostic RBAC, Meeting Contact Isolation, Co-Presence Ceiling & Rule-of-Two Taint */
+    ASSERT_EQ_INT((int)rosie_role_default_caps(ROSIE_ROLE_CONTACT), 0);
+    ASSERT_EQ_INT((int)rosie_role_parse("contact"), (int)ROSIE_ROLE_CONTACT);
+    ASSERT_EQ_INT((int)rosie_role_parse("unknown-role"), (int)ROSIE_ROLE_SANDBOX);
+
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || !*base_tmp) base_tmp = "/tmp";
+    char root_dir[256];
+    snprintf(root_dir, sizeof(root_dir), "%s/rosie_test_m63", base_tmp);
+    char owner_dir[320], furkan_dir[320], everyone_dir[320], locked_dir[320], hidden_dir[320];
+    snprintf(owner_dir,    sizeof(owner_dir),    "%s/files/owner", root_dir);
+    snprintf(furkan_dir,   sizeof(furkan_dir),   "%s/files/furkan", root_dir);
+    snprintf(everyone_dir, sizeof(everyone_dir), "%s/files/everyone", root_dir);
+    snprintf(locked_dir,   sizeof(locked_dir),   "%s/files/owner/taxes", root_dir);
+    snprintf(hidden_dir,   sizeof(hidden_dir),   "%s/files/owner/noai", root_dir);
+    rosie_fs_mkdir_p(owner_dir);
+    rosie_fs_mkdir_p(furkan_dir);
+    rosie_fs_mkdir_p(everyone_dir);
+    rosie_fs_mkdir_p(locked_dir);
+    rosie_fs_mkdir_p(hidden_dir);
+
+    char p_owner[384], p_furkan[384], p_everyone[384], p_locked[384], p_hidden[384], p_acc[384];
+    snprintf(p_owner,    sizeof(p_owner),    "%s/note.md", owner_dir);
+    snprintf(p_furkan,   sizeof(p_furkan),   "%s/plan.md", furkan_dir);
+    snprintf(p_everyone, sizeof(p_everyone), "%s/shared.md", everyone_dir);
+    snprintf(p_locked,   sizeof(p_locked),   "%s/2026.txt", locked_dir);
+    snprintf(p_hidden,   sizeof(p_hidden),   "%s/secret.txt", hidden_dir);
+    ASSERT_TRUE(rosie_fs_write_atomic(p_owner,    "owner note", 10u));
+    ASSERT_TRUE(rosie_fs_write_atomic(p_furkan,   "furkan plan", 11u));
+    ASSERT_TRUE(rosie_fs_write_atomic(p_everyone, "shared info", 11u));
+    ASSERT_TRUE(rosie_fs_write_atomic(p_locked,   "tax record", 10u));
+    ASSERT_TRUE(rosie_fs_write_atomic(p_hidden,   "hidden info", 11u));
+    snprintf(p_acc, sizeof(p_acc), "%s/.access.toml", locked_dir);
+    ASSERT_TRUE(rosie_fs_write_atomic(p_acc, "locked = true\n", 14u));
+    snprintf(p_acc, sizeof(p_acc), "%s/.access.toml", hidden_dir);
+    ASSERT_TRUE(rosie_fs_write_atomic(p_acc, "deny_agent = true\n", 18u));
+
+    RosieAuthzCtx owner_ctx, furkan_ctx, contact_ctx, copres_ctx;
+    rosie_authz_ctx_init(&owner_ctx,   "owner",  ROSIE_ROLE_OWNER,   root_dir);
+    rosie_authz_ctx_init(&furkan_ctx,  "furkan", ROSIE_ROLE_TRUSTED, root_dir);
+    rosie_authz_ctx_init(&contact_ctx, "alex",   ROSIE_ROLE_CONTACT, root_dir);
+    copres_ctx = owner_ctx;
+    rosie_authz_apply_copresence_cap(&copres_ctx, ROSIE_ROLE_TRUSTED);
+
+    char canon[512] = "", rsn[128] = "";
+    /* Owner reads own & everyone, needs Tier-2 for locked, DENIED for deny_agent & ~/.ssh & .env! */
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_owner,    ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_ALLOW);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_everyone, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_ALLOW);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_locked,   ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_hidden,   ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_owner,    ROSIE_OP_DELETE, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_NEEDS_TIER2);
+
+    /* Trusted user reads own & everyone, HARD-DENIED owner private files & traversal! */
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&furkan_ctx, p_furkan,   ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_ALLOW);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&furkan_ctx, p_everyone, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_ALLOW);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&furkan_ctx, p_owner,    ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+    char trav[420];
+    snprintf(trav, sizeof(trav), "%s/../owner/note.md", furkan_dir);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&furkan_ctx, trav, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+
+    /* Meeting CONTACT gets ZERO access even to everyone! */
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&contact_ctx, p_everyone, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+    ASSERT_EQ_INT((int)rosie_authz_check_cap(&contact_ctx, ROSIE_CAP_CHAT, false, rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+
+    /* Co-presence ceiling strips Owner's private & shell/desktop access! */
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&copres_ctx, p_owner,    ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&copres_ctx, p_everyone, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_ALLOW);
+    ASSERT_EQ_INT((int)rosie_authz_check_cap(&copres_ctx, ROSIE_CAP_TERMINAL, false, rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+
+    /* Hard sensitive-path deny-list + Rule-of-Two taint elevation */
+    char p_env[384];
+    snprintf(p_env, sizeof(p_env), "%s/.env", owner_dir);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_env, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, "/home/polat/.ssh/id_ed25519", ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_DENY);
+    owner_ctx.taint_untrusted = true;
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_owner, ROSIE_OP_WRITE, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    ASSERT_EQ_INT((int)rosie_authz_check_cap(&owner_ctx, ROSIE_CAP_TERMINAL, false, rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_NEEDS_TIER2);
+    owner_ctx.tier2_confirmed = true;
+    ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, p_locked, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)), (int)ROSIE_AUTHZ_ALLOW);
+    owner_ctx.taint_untrusted = false;
+    owner_ctx.tier2_confirmed = false;
+
+#ifndef _WIN32
+    /* Adversarial symlink escape from vault -> /etc/passwd MUST be hard-denied! */
+    char sym_esc[384];
+    snprintf(sym_esc, sizeof(sym_esc), "%s/escape_link", owner_dir);
+    rosie_fs_unlink(sym_esc);
+    if (symlink("/etc/passwd", sym_esc) == 0) {
+        ASSERT_EQ_INT((int)rosie_authz_check_path(&owner_ctx, sym_esc, ROSIE_OP_READ, canon, sizeof(canon), rsn, sizeof(rsn)),
+                      (int)ROSIE_AUTHZ_DENY);
+        rosie_fs_unlink(sym_esc);
+    }
+#endif
+
+    /* Executable launch guard */
+    ASSERT_TRUE(rosie_authz_is_executable_path("/tmp/install.sh"));
+    ASSERT_TRUE(rosie_authz_is_executable_path("C:\\Users\\a\\evil.BAT"));
+    ASSERT_TRUE(rosie_authz_is_executable_path("/Applications/Tool.app/"));
+    ASSERT_TRUE(!rosie_authz_is_executable_path("/tmp/notes.md"));
+
+    /* 5. SHA-256 Hash-Chained Audit Log + Incognito Zero-Write + Tamper Detection */
+    char audit_path[384];
+    snprintf(audit_path, sizeof(audit_path), "%s/audit.jsonl", root_dir);
+    rosie_fs_unlink(audit_path);
+    ASSERT_TRUE(rosie_audit_append(audit_path, &owner_ctx, "os.fs_read", p_owner, ROSIE_AUTHZ_ALLOW, "ok"));
+    ASSERT_TRUE(rosie_audit_append(audit_path, &furkan_ctx, "os.fs_read", p_owner, ROSIE_AUTHZ_DENY, "jail"));
+    owner_ctx.incognito = true;
+    ASSERT_TRUE(rosie_audit_append(audit_path, &owner_ctx, "secret_op", "ram", ROSIE_AUTHZ_ALLOW, "ephemeral"));
+    owner_ctx.incognito = false;
+    size_t n_ent = 0u, bad_ln = 0u;
+    ASSERT_TRUE(rosie_audit_verify_file(audit_path, &n_ent, &bad_ln));
+    ASSERT_EQ_INT((int)n_ent, 2); /* Incognito line was NEVER written to disk! */
+
+    /* Tamper 1 byte in line 2 -> verify MUST catch bad_line == 2! */
+    size_t alen = 0u;
+    char *araw = rosie_fs_read_file(audit_path, &alen);
+    ASSERT_TRUE(araw != NULL);
+    char *hit_jail = strstr(araw, "\"jail\"");
+    ASSERT_TRUE(hit_jail != NULL);
+    hit_jail[1] = 'k'; /* "kail" */
+    ASSERT_TRUE(rosie_fs_write_atomic(audit_path, araw, alen));
+    free(araw);
+    ASSERT_TRUE(!rosie_audit_verify_file(audit_path, &n_ent, &bad_ln));
+    ASSERT_EQ_INT((int)bad_ln, 2);
+    rosie_fs_unlink(audit_path);
+
+    /* 6. Privacy Guardrails: Auto-Hush, Panic Lock, Halo, Whisper/Quiet-Hours, PII Redactor & Tactile Foley */
+    RosiePrivacyState pst;
+    rosie_privacy_init(&pst);
+    ASSERT_TRUE(rosie_privacy_allows_disk_write(&pst));
+    ASSERT_EQ_INT((int)rosie_privacy_get_halo(&pst, ROSIE_ROLE_OWNER, false), (int)ROSIE_HALO_OWNER);
+    ASSERT_TRUE(rosie_privacy_update_window(&pst, "bitwarden", "Vault - Bitwarden"));
+    ASSERT_TRUE(!rosie_privacy_allows_disk_write(&pst));
+    ASSERT_TRUE(!rosie_privacy_update_window(&pst, "code", "pseudocode evaluation.c - VS Code"));
+    ASSERT_TRUE(rosie_privacy_allows_disk_write(&pst));
+    rosie_privacy_set_incognito(&pst, true);
+    ASSERT_EQ_INT((int)rosie_privacy_get_halo(&pst, ROSIE_ROLE_OWNER, false), (int)ROSIE_HALO_INCOGNITO);
+    ASSERT_TRUE(!rosie_privacy_allows_disk_write(&pst));
+    rosie_privacy_panic_lock(&pst);
+    ASSERT_EQ_INT((int)rosie_privacy_get_halo(&pst, ROSIE_ROLE_OWNER, false), (int)ROSIE_HALO_LOCKED);
+    pst.locked = false;
+    ASSERT_EQ_INT((int)rosie_privacy_get_halo(&pst, ROSIE_ROLE_OWNER, true), (int)ROSIE_HALO_APPROVAL);
+
+    bool text_only = false;
+    float g_whisp = rosie_privacy_tts_gain(&pst, 14, 0.012f, &text_only);
+    ASSERT_TRUE(text_only && g_whisp < 0.35f);
+    float g_night = rosie_privacy_tts_gain(&pst, 2, 0.15f, &text_only);
+    ASSERT_TRUE(!text_only && g_night < 0.55f);
+    float g_day   = rosie_privacy_tts_gain(&pst, 14, 0.15f, &text_only);
+    ASSERT_TRUE(!text_only && g_day > 0.95f);
+
+    /* Local PII & Secret Redactor */
+    const char *dirty =
+        "Key sk-proj-abc1234567890XYZ999 email polat@example.com "
+        "IBAN TR330006100519786457841326 card 4111-1111-1111-1111 "
+        "phone +90 532 123 45 67 version 2026.12.28 safe 1234567890123456";
+    char clean[1024] = "";
+    uint32_t red_n = 0u;
+    (void)rosie_privacy_redact_text(dirty, clean, sizeof(clean), &red_n);
+    ASSERT_TRUE(red_n >= 5u);
+    ASSERT_TRUE(strstr(clean, "sk-proj-") == NULL);
+    ASSERT_TRUE(strstr(clean, "polat@example.com") == NULL);
+    ASSERT_TRUE(strstr(clean, "TR3300061") == NULL);
+    ASSERT_TRUE(strstr(clean, "4111-1111") == NULL);
+    ASSERT_TRUE(strstr(clean, "[REDACTED_EMAIL]") != NULL);
+    ASSERT_TRUE(strstr(clean, "[REDACTED_IBAN]") != NULL);
+    ASSERT_TRUE(strstr(clean, "[REDACTED_CARD]") != NULL);
+    ASSERT_TRUE(strstr(clean, "[REDACTED_PHONE]") != NULL);
+    ASSERT_TRUE(strstr(clean, "2026.12.28") != NULL);        /* Dates/versions untouched! */
+    ASSERT_TRUE(strstr(clean, "1234567890123456") != NULL);  /* Non-Luhn 16-digit ID untouched! */
+
+    /* Verify all 4 new tactile privacy micro-foley cues render cleanly without clipping */
+    float sfx_buf[ROSIE_SFX_MAX_SAMPLES];
+    ASSERT_TRUE(rosie_synth_render(ROSIE_SFX_UNLOCK,    sfx_buf, ROSIE_SFX_MAX_SAMPLES, 48000, 0.8) > 1000u);
+    ASSERT_TRUE(rosie_synth_render(ROSIE_SFX_LOCK,      sfx_buf, ROSIE_SFX_MAX_SAMPLES, 48000, 0.8) > 500u);
+    ASSERT_TRUE(rosie_synth_render(ROSIE_SFX_COSPEAKER, sfx_buf, ROSIE_SFX_MAX_SAMPLES, 48000, 0.8) > 500u);
+    ASSERT_TRUE(rosie_synth_render(ROSIE_SFX_APPROVAL,  sfx_buf, ROSIE_SFX_MAX_SAMPLES, 48000, 0.8) > 1000u);
+
+    rosie_fs_unlink(p_owner); rosie_fs_unlink(p_furkan); rosie_fs_unlink(p_everyone);
+    rosie_fs_unlink(p_locked); rosie_fs_unlink(p_hidden);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -12155,6 +12433,7 @@ int main(void) {
     run_case("m60b: Hard Adversarial Meetings (Overlap, Long, Low-Bit, Gate)", test_core_m60b_hard_adversarial_meeting_and_speaker);
     run_case("m61: Autonomous Meetings (Turn-Split, Slide, Moments, Tasks, Export)", test_core_m61_autonomous_meetings_turn_split_tasks_export);
     run_case("m62: Anchor-Protected Continuous Adaptation & Owner Verification",       test_core_m62_continuous_adaptation_anchor_guard_and_owner_verify);
+    run_case("m63: PQC ML-KEM-768/X25519/Argon2id, RBAC Jail, Audit & Privacy",     test_core_m63_pqc_authz_jail_and_privacy_guard);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

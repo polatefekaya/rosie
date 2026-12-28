@@ -77,6 +77,10 @@ size_t rosie_synth_render(
         case ROSIE_SFX_CANCEL:    dur_s = 0.042; break;
         case ROSIE_SFX_TRANSLATE: dur_s = 0.068; break;
         case ROSIE_SFX_HIDE:      dur_s = 0.030; break;
+        case ROSIE_SFX_UNLOCK:    dur_s = 0.064; break;
+        case ROSIE_SFX_LOCK:      dur_s = 0.028; break;
+        case ROSIE_SFX_COSPEAKER: dur_s = 0.034; break;
+        case ROSIE_SFX_APPROVAL:  dur_s = 0.070; break;
     }
 
     size_t n = (size_t)(dur_s * (double)sample_rate);
@@ -112,6 +116,26 @@ size_t rosie_synth_render(
         case ROSIE_SFX_HIDE:
             /* Feather-light descending wooden tuck — calm & unobtrusive on Esc dismiss */
             add_modal_note(out_pcm, n, sample_rate, 0.000, 350.0,  235.0, 0.009, g * 0.56, 0.08);
+            break;
+        case ROSIE_SFX_UNLOCK:
+            /* Warm rising wild-rose triad — subtle personal recognition cue */
+            add_modal_note(out_pcm, n, sample_rate, 0.000, 523.25, 540.0, 0.015, g * 0.58, 0.22);
+            add_modal_note(out_pcm, n, sample_rate, 0.014, 659.25, 675.0, 0.018, g * 0.66, 0.25);
+            add_modal_note(out_pcm, n, sample_rate, 0.028, 783.99, 800.0, 0.022, g * 0.72, 0.28);
+            break;
+        case ROSIE_SFX_LOCK:
+            /* Crisp tactile double-latch click — Incognito / Panic Lock seal */
+            add_modal_note(out_pcm, n, sample_rate, 0.000, 620.0,  310.0, 0.006, g * 0.64, 0.14);
+            add_modal_note(out_pcm, n, sample_rate, 0.011, 380.0,  210.0, 0.008, g * 0.72, 0.10);
+            break;
+        case ROSIE_SFX_COSPEAKER:
+            /* Neutral soft wooden tap — polite cue when a co-speaker chimes in */
+            add_modal_note(out_pcm, n, sample_rate, 0.000, 480.0,  510.0, 0.011, g * 0.50, 0.16);
+            break;
+        case ROSIE_SFX_APPROVAL:
+            /* Expectant rising glass fifth — Tier-2 confirmation needed */
+            add_modal_note(out_pcm, n, sample_rate, 0.000, 587.33, 587.33, 0.016, g * 0.64, 0.28);
+            add_modal_note(out_pcm, n, sample_rate, 0.024, 880.00, 910.00, 0.026, g * 0.78, 0.34);
             break;
     }
 
