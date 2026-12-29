@@ -2368,6 +2368,14 @@ static bool lx_poll_user_takeover(void *ctx) {
     return trig;
 }
 
+static void lx_note_synthetic_pointer(void *ctx, int32_t x, int32_t y) {
+    RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
+    if (!la) return;
+    pthread_mutex_lock(&la->presence_mu);
+    rosie_yield_note_synthetic(&la->yield_guard, x, y, rosie_time_monotonic_us());
+    pthread_mutex_unlock(&la->presence_mu);
+}
+
 static void lx_set_llm_busy(void *ctx, bool busy) {
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la) return;
@@ -2776,15 +2784,19 @@ static bool tb_host_capture(void *ctx, const uint8_t **rgba_out, int32_t *w_out,
 }
 
 static bool tb_host_move(void *ctx, int32_t x, int32_t y) {
-    (void)ctx;
+    lx_note_synthetic_pointer(ctx, x, y);
     const RosieCuInputBackend *in = rosie_cu_input_backend();
-    return in && in->click && in->click(x, y, 0, false);
+    bool ok = in && in->click && in->click(x, y, 0, false);
+    if (ok) lx_note_synthetic_pointer(ctx, x, y);
+    return ok;
 }
 
 static bool tb_host_scroll(void *ctx, int32_t x, int32_t y, int32_t dy) {
-    (void)ctx;
+    lx_note_synthetic_pointer(ctx, x, y);
     const RosieCuInputBackend *in = rosie_cu_input_backend();
-    return in && in->scroll && in->scroll(x, y, 0, dy);
+    bool ok = in && in->scroll && in->scroll(x, y, 0, dy);
+    if (ok) lx_note_synthetic_pointer(ctx, x, y);
+    return ok;
 }
 
 static uint32_t tb_host_ocr_roi(void *ctx, const uint8_t *rgba, int32_t fw, int32_t fh,
@@ -3892,8 +3904,9 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
         .a11y_invoke        = lx_a11y_invoke,
         .a11y_set_text      = lx_a11y_set_text,
         .show_guide         = lx_show_guide,
-        .poll_user_takeover = lx_poll_user_takeover,
-        .set_llm_busy       = lx_set_llm_busy,
+        .poll_user_takeover     = lx_poll_user_takeover,
+        .set_llm_busy           = lx_set_llm_busy,
+        .note_synthetic_pointer = lx_note_synthetic_pointer,
         .user_memory        = NULL,
         .format_user_memory = lx_format_user_memory,
     };
@@ -5101,6 +5114,16 @@ static void agent_summarize_vault_filenames(const char *vault_ctx, bool is_tr, c
 }
 
 /* Execute M73 self-aware structured intents (`privacy|profile|vault|os|iot`) with full RBAC + audit! */
+static bool os_op_is_sys_shorthand(const char *op) {
+    if (!op || !*op) return false;
+    char v[64];
+    size_t l = strcspn(op, "|: ");
+    if (l == 0u || l >= sizeof(v)) return false;
+    memcpy(v, op, l);
+    v[l] = '\0';
+    return rosie_os_ctrl_is_valid_verb(v);
+}
+
 static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
                                                   RosieTurnOutcome *tout,
                                                   const char *cur_lang,
@@ -5729,7 +5752,8 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
                               sizeof(reply_out->say));
             }
         } else if (strncmp(op, "sys:", 4) == 0 || strncmp(op, "sys.", 4) == 0 ||
-                   strncmp(op, "workspace:", 10) == 0 || strncmp(op, "workspace|", 10) == 0) {
+                   strncmp(op, "workspace:", 10) == 0 || strncmp(op, "workspace|", 10) == 0 ||
+                   os_op_is_sys_shorthand(op)) {
             char spec[256];
             if (strncmp(op, "workspace:", 10) == 0 || strncmp(op, "workspace|", 10) == 0) {
                 const char *ws_arg = op + 10;
@@ -5743,16 +5767,24 @@ static void agent_execute_chat_structured_intents(RosieLinuxAgent *la,
                 } else {
                     snprintf(spec, sizeof(spec), "sys.%s", rest);
                 }
-            } else {
+            } else if (strncmp(op, "sys.", 4) == 0) {
                 rosie_strlcpy(spec, op, sizeof(spec));
+            } else {
+                snprintf(spec, sizeof(spec), "sys.%s", op);
             }
             rosie_str_trim_inplace(spec);
             char *p1 = strchr(spec, '|');
+            if (!p1) p1 = strchr(spec, ':');
+            if (!p1) p1 = strchr(spec, ' ');
             char *p2 = NULL;
             if (p1) {
+                char delim = *p1;
                 *p1++ = '\0';
-                p2 = strchr(p1, '|');
-                if (p2) *p2++ = '\0';
+                while (*p1 == ' ') p1++;
+                if (delim == '|') {
+                    p2 = strchr(p1, '|');
+                    if (p2) *p2++ = '\0';
+                }
             }
             RosieActionReq areq;
             RosieActionRes ares;

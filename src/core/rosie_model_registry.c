@@ -1694,8 +1694,14 @@ bool rosie_model_registry_load(RosieModelRegistry *reg, const char *path_opt) {
                 (void)rosie_json_get_str(obj, "last_probe_note", m.last_probe_note, sizeof(m.last_probe_note));
                 (void)rosie_json_get_bool(obj, "builtin", &m.builtin);
 
-                if (m.model_id[0] && m.provider_id[0]) {
-                    (void)rosie_model_registry_upsert_model(reg, &m);
+                if (m.model_id[0] && m.provider_id[0] && m.id[0]) {
+                    /* Preserve exact user-saved fields on disk reload without family-default clobbering */
+                    RosieModelSpec *ex = rosie_model_registry_find_model(reg, m.id);
+                    if (ex) {
+                        *ex = m;
+                    } else if (reg->model_count < ROSIE_MAX_MODELS) {
+                        reg->models[reg->model_count++] = m;
+                    }
                 }
                 free(obj);
                 p = end;

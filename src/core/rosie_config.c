@@ -828,6 +828,8 @@ static void apply_kv(RosieConfig *cfg, const char *section, const char *key, con
             free(s);
         } else if (rosie_str_eq(key, "diarize")) {
             cfg->meeting_diarize = rosie_str_ieq(val, "true");
+        } else if (rosie_str_eq(key, "live_indicator")) {
+            cfg->meeting_indicator = rosie_str_ieq(val, "true");
         } else if (rosie_str_eq(key, "export_dir")) {
             free(cfg->meeting_export_dir);
             char *s = unquote_string(val);
@@ -1329,6 +1331,7 @@ void rosie_config_load(
         .meeting_call_nudge          = false,
         .meeting_subtitles           = ROSIE_SUB_OFF,
         .meeting_diarize             = true,
+        .meeting_indicator           = true,
         .meeting_export_dir          = NULL,
         .agent_enabled               = true,
         .agent_max_steps             = 20,

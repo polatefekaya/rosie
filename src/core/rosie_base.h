@@ -63,6 +63,8 @@ double rosie_parse_double_c(const char *s); /* locale-independent decimal '.' pa
 uint32_t rosie_utf8_next(const char **p);
 size_t   rosie_utf8_encode(uint32_t cp, char out[4]);
 size_t   rosie_utf8_strlen(const char *s);
+/* Truncate UTF-8 string in place to at most `max_bytes` without ever slicing a multibyte codepoint. */
+size_t   rosie_utf8_truncate_inplace(char *s, size_t max_bytes);
 uint32_t rosie_unichar_tolower(uint32_t cp);
 bool     rosie_unichar_is_alnum(uint32_t cp);
 bool     rosie_unichar_is_space(uint32_t cp);

@@ -793,6 +793,14 @@ static bool hud_srv_vault_query(
         } else if (strcmp(key, "wake_enabled") == 0) {
             bool on = (strcmp(val, "1") == 0 || g_ascii_strcasecmp(val, "true") == 0);
             if (cfg_path) ok = rosie_config_write_key(cfg_path, "wake", "enabled", on ? "true" : "false");
+        } else if (strcmp(key, "meeting_indicator") == 0) {
+            bool on = (strcmp(val, "1") == 0 || g_ascii_strcasecmp(val, "true") == 0);
+            if (cfg_path) ok = rosie_config_write_key(cfg_path, "meeting", "live_indicator", on ? "true" : "false");
+        } else if (strcmp(key, "open_settings") == 0) {
+            const char *argv_set[] = { "/proc/self/exe", "settings", NULL };
+            GError *serr = NULL;
+            ok = g_spawn_async(NULL, (char **)argv_set, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, &serr);
+            if (serr) g_error_free(serr);
         }
         rosie_linux_agent_companion_rpc(h->agent, "@sync:all", results_out, results_cap);
         return ok;
@@ -1183,7 +1191,8 @@ static void on_wake_triggered(float score, void *userdata) {
 static void hud_sync_wake_listener(HudApp *h) {
     if (!h || h->preview_mode || !h->wake) return;
     bool muted = g_file_test(h->paths.wake_muted, G_FILE_TEST_EXISTS);
-    bool should_run = h->cfg.wake_enabled && !muted &&
+    bool mtg_active = (h->meeting != NULL && vox_meeting_is_active(h->meeting));
+    bool should_run = h->cfg.wake_enabled && !muted && !mtg_active &&
                       h->asr_state == VOX_ASR_IDLE && !vox_is_paused(&h->paths);
     if (should_run && !h->wake_running) {
         h->wake_running = vox_wake_backend()->start(h->wake, &h->cfg, on_wake_triggered, h);
@@ -1854,6 +1863,8 @@ static void hud_sync_agent_live_flags(HudApp *h) {
     bool prev_mtg = atomic_exchange_explicit(&h->agent_meeting_active, mtg_now, memory_order_acq_rel);
     if (mtg_now != prev_mtg) {
         rosie_linux_agent_set_meeting_active(h->agent, mtg_now);
+        hud_sync_wake_listener(h);
+        if (h->meeting_hud) vox_meeting_hud_tick(h->meeting_hud);
     }
     bool play_now = (h->tts != NULL && rosie_tts_is_speaking(h->tts));
     bool prev_play = atomic_exchange_explicit(&h->agent_playback_active, play_now, memory_order_acq_rel);
@@ -2303,15 +2314,21 @@ static void on_runtime_dir_changed(
                 while (*arg == ' ') arg++;
                 if (!*arg) arg = NULL;
             }
-            if (g_ascii_strcasecmp(cmd, "hub") == 0 || g_ascii_strcasecmp(cmd, "toggle") == 0) {
+            if (g_ascii_strcasecmp(cmd, "hub-from-hub") == 0) {
+                vox_meeting_hud_open_from_hub(h->meeting_hud);
+            } else if (g_ascii_strcasecmp(cmd, "hub") == 0 || g_ascii_strcasecmp(cmd, "toggle") == 0) {
                 vox_meeting_hud_toggle_hub(h->meeting_hud);
             } else if (g_ascii_strcasecmp(cmd, "start") == 0) {
                 bool is_sys = (arg && g_ascii_strcasecmp(arg, "system") == 0);
                 vox_meeting_start(h->meeting, is_sys ? ROSIE_MEETING_SYSTEM : ROSIE_MEETING_DUAL, arg != NULL);
                 hud_sync_agent_live_flags(h);
+                hud_sync_wake_listener(h);
+                if (h->meeting_hud) vox_meeting_hud_tick(h->meeting_hud);
             } else if (g_ascii_strcasecmp(cmd, "system") == 0) {
                 vox_meeting_start(h->meeting, ROSIE_MEETING_SYSTEM, true);
                 hud_sync_agent_live_flags(h);
+                hud_sync_wake_listener(h);
+                if (h->meeting_hud) vox_meeting_hud_tick(h->meeting_hud);
             } else if (g_ascii_strcasecmp(cmd, "pause") == 0) {
                 vox_meeting_toggle_pause(h->meeting);
             } else if (g_ascii_strcasecmp(cmd, "bookmark") == 0) {

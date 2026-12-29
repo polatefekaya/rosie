@@ -14,10 +14,12 @@
 
 #include "core/rosie_base.h"
 #include "core/rosie_dock.h"
+#include "core/rosie_mascot.h"
 #include "core/rosie_meeting.h"
 #include "core/rosie_meeting_ui.h"
 #include "core/rosie_synth.h"
 #include "deliver.h"
+#include "mascot_render.h"
 #include "render.h"
 #include "ui_pill.h"
 
@@ -28,10 +30,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define MTG_PILL_COLLAPSED_W 236.0
 #define MTG_PILL_INPUT_W     520.0
 #define MTG_PILL_NUDGE_W     380.0
+#define MTG_BADGE_SIZE        52
 
 typedef struct _MeetingGlowCanvas {
     GtkWidget      parent_instance;
@@ -66,10 +70,21 @@ struct VoxMeetingHud {
     bool               visible;
     bool               capture_veiled;
     bool               want_kbd;
+    bool               return_to_hub;
     int                last_pill_w;
     int                last_edge_margin;
     guint              tick_id;
     int64_t            last_tick_us;
+
+    /* Optional subtle top-right Wild Rose mascot indicator while recording (`[meeting] live_indicator`) */
+    GtkWidget         *badge_win;
+    GtkWidget         *badge_area;
+    guint              badge_tick_id;
+    int64_t            badge_last_tick_us;
+    bool               badge_visible;
+    double             badge_opacity;
+    RosieMascotEngine  badge_mascot;
+    RosieMascotPose    badge_pose;
 
     VoxMeetingSnapshot snap;
     char              *nudge_app;
@@ -197,6 +212,142 @@ static double hud_target_pill_width(VoxMeetingHud *h) {
     return MTG_PILL_COLLAPSED_W;
 }
 
+static void hud_reopen_rosie_hub(void) {
+    char exe[512] = "";
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
+    if (n <= 0) return;
+    exe[n] = '\0';
+    const char *argv[] = { exe, "settings", NULL };
+    gchar **envp = g_get_environ();
+    envp = g_environ_setenv(envp, "ROSIE_HUB_PILLAR", "meeting", TRUE);
+    (void)g_spawn_async(NULL, (gchar **)argv, envp, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL);
+    g_strfreev(envp);
+}
+
+static bool hud_wants_corner_badge(const VoxMeetingHud *h) {
+    if (!h || !hud_is_recording(h)) return false;
+    bool enabled = (!h->cfg) || h->cfg->meeting_indicator;
+    return enabled && (h->ui.mode == ROSIE_MHUB_COLLAPSED);
+}
+
+static bool hud_wants_main_pill(const VoxMeetingHud *h) {
+    if (!h) return false;
+    if (rosie_mhub_ui_wants_keyboard(&h->ui)) return true;
+    if (hud_nudge_active(h)) return true;
+    if (!hud_is_recording(h)) return false;
+    int64_t now = g_get_monotonic_time();
+    if (h->snap.subtitle_mode != ROSIE_SUB_OFF && h->snap.subtitle_text[0] &&
+        (now - h->snap.subtitle_updated_us) < 8000000LL) {
+        return true;
+    }
+    if (h->snap.flash_msg[0] && now < h->snap.flash_until_us) {
+        return true;
+    }
+    /* When collapsed & quiet, keep the screen clean (the optional top-right mascot indicates recording). */
+    return false;
+}
+
+static void on_badge_draw(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer ud) {
+    (void)area;
+    VoxMeetingHud *h = (VoxMeetingHud *)ud;
+    if (!h || width <= 4 || height <= 4) return;
+    double alpha = h->capture_veiled ? 0.0 : CLAMP(h->badge_opacity, 0.0, 1.0);
+    if (alpha <= 0.01) return;
+
+    VoxRgb cols[3];
+    if (h->cfg) {
+        vox_render_resolve_palette_for_lang(h->cfg, &h->theme, h->cfg->primary_language, cols);
+    } else {
+        cols[0] = (VoxRgb){ 0.94, 0.36, 0.48 };
+        cols[1] = cols[0];
+        cols[2] = cols[0];
+    }
+    VoxRgb accent = h->snap.paused
+        ? (VoxRgb){ 0.85, 0.72, 0.42 }
+        : (VoxRgb){
+            CLAMP(cols[0].r * 0.82 + 0.18, 0.0, 1.0),
+            CLAMP(cols[0].g * 0.82 + 0.10, 0.0, 1.0),
+            CLAMP(cols[0].b * 0.82 + 0.14, 0.0, 1.0),
+          };
+
+    double cx = (double)width * 0.5;
+    double cy = (double)height * 0.5;
+    double r  = fmin((double)width, (double)height) * 0.34;
+
+    /* Subtle dark backing mist so the monoline rose reads crisply on bright or dark windows */
+    cairo_pattern_t *pat = cairo_pattern_create_radial(cx, cy, 1.0, cx, cy, r * 1.48);
+    cairo_pattern_add_color_stop_rgba(pat, 0.0, 0.05, 0.06, 0.09, 0.52 * alpha);
+    cairo_pattern_add_color_stop_rgba(pat, 0.7, 0.05, 0.06, 0.09, 0.22 * alpha);
+    cairo_pattern_add_color_stop_rgba(pat, 1.0, 0.05, 0.06, 0.09, 0.0);
+    cairo_set_source(cr, pat);
+    cairo_arc(cr, cx, cy, r * 1.48, 0.0, 2.0 * G_PI);
+    cairo_fill(cr);
+    cairo_pattern_destroy(pat);
+
+    cairo_save(cr);
+    cairo_push_group(cr);
+    vox_render_mascot_rose(cr, cx, cy, r, &h->badge_pose, &accent, true);
+    cairo_pop_group_to_source(cr);
+    cairo_paint_with_alpha(cr, (h->snap.paused ? 0.68 : 0.94) * alpha);
+    cairo_restore(cr);
+}
+
+static void hud_begin_show(VoxMeetingHud *h);
+
+static void on_badge_click(GtkGestureClick *g, int n_press, double x, double y, gpointer ud) {
+    (void)g; (void)n_press; (void)x; (void)y;
+    VoxMeetingHud *h = (VoxMeetingHud *)ud;
+    if (!h) return;
+    h->return_to_hub = false;
+    vox_meeting_hud_toggle_hub(h);
+}
+
+static gboolean on_badge_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) {
+    (void)w; (void)clk;
+    VoxMeetingHud *h = (VoxMeetingHud *)ud;
+    if (!h) return G_SOURCE_REMOVE;
+    int64_t now = g_get_monotonic_time();
+    double dt = (h->badge_last_tick_us > 0) ? (double)(now - h->badge_last_tick_us) / 1e6 : (1.0 / 60.0);
+    h->badge_last_tick_us = now;
+    dt = CLAMP(dt, 0.001, 0.05);
+
+    vox_meeting_snapshot(h->engine, &h->snap);
+    if (h->snap.answer_updated_us > h->last_seen_answer_us && h->snap.last_answer[0]) {
+        h->last_seen_answer_us = h->snap.answer_updated_us;
+        h->answer_scroll = 0.0;
+        h->answer_scroll_target = 0.0;
+        h->ui.mode = ROSIE_MHUB_ANSWER;
+        hud_begin_show(h);
+    } else if (hud_wants_main_pill(h) && !h->visible) {
+        hud_begin_show(h);
+    }
+
+    bool wb = hud_wants_corner_badge(h);
+    double target_ba = wb ? 1.0 : 0.0;
+    h->badge_opacity += (target_ba - h->badge_opacity) * fmin(1.0, dt * 10.0);
+    if (!wb && h->badge_opacity < 0.02) {
+        h->badge_opacity = 0.0;
+        h->badge_visible = false;
+        gtk_widget_set_visible(h->badge_win, FALSE);
+        return G_SOURCE_CONTINUE;
+    }
+
+    h->dock.anim_time += dt;
+    double lvl = fmax((double)h->snap.you_level, (double)h->snap.other_level);
+    RosieMascotInput mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.state = h->snap.summarizing ? ROSIE_MASCOT_POLISHING
+             : (h->snap.paused     ? ROSIE_MASCOT_PAUSED : ROSIE_MASCOT_LISTENING);
+    mi.voice_level = h->snap.paused ? 0.0 : CLAMP(0.10 + 0.55 * lvl, 0.0, 0.72);
+    mi.voice_peak  = mi.voice_level;
+    for (int bi = 0; bi < ROSIE_ROSE_PETALS; bi++) {
+        mi.band_energy[bi] = mi.voice_level * (0.75 + 0.25 * sin(h->dock.anim_time * 3.0 + (double)bi));
+    }
+    rosie_mascot_step(&h->badge_mascot, &mi, dt, &h->badge_pose);
+    if (h->badge_area) gtk_widget_queue_draw(h->badge_area);
+    return G_SOURCE_CONTINUE;
+}
+
 static void hud_begin_show(VoxMeetingHud *h) {
     if (!h || !h->win) return;
     hud_refresh_dock_items(h);
@@ -322,12 +473,17 @@ static void hud_execute_cmd(VoxMeetingHud *h, RosieMeetingUiCommand cmd) {
             hud_refresh_dock_items(h);
             hud_sync_input_mode(h);
             break;
-        case ROSIE_MACT_CANCEL_MEETING:
+        case ROSIE_MACT_CANCEL_MEETING: {
+            bool ret = h->return_to_hub;
+            h->return_to_hub = false;
             vox_meeting_cancel(h->engine);
             hud_play_sfx(h, ROSIE_SFX_CANCEL);
             hud_begin_hide(h);
+            if (ret) hud_reopen_rosie_hub();
             break;
+        }
         case ROSIE_MACT_FINISH_TEMPLATE: {
+            h->return_to_hub = false;
             size_t bc = rosie_meeting_builtin_template_count();
             const char *tpl = ((size_t)h->ui.template_idx < bc)
                 ? rosie_meeting_builtin_template_name((size_t)h->ui.template_idx)
@@ -357,16 +513,20 @@ static void hud_execute_cmd(VoxMeetingHud *h, RosieMeetingUiCommand cmd) {
             hud_refresh_dock_items(h);
             hud_sync_input_mode(h);
             break;
-        case ROSIE_MACT_DISMISS:
+        case ROSIE_MACT_DISMISS: {
+            bool ret = h->return_to_hub && (h->ui.mode == ROSIE_MHUB_COLLAPSED);
+            if (ret) h->return_to_hub = false;
             hud_play_sfx(h, ROSIE_SFX_HIDE);
             if (h->snap.last_answer[0]) vox_meeting_clear_answer(h->engine);
-            if (hud_is_recording(h)) {
+            if (hud_wants_main_pill(h)) {
                 hud_refresh_dock_items(h);
                 hud_sync_input_mode(h);
             } else {
                 hud_begin_hide(h);
             }
+            if (ret) hud_reopen_rosie_hub();
             break;
+        }
     }
 }
 
@@ -772,9 +932,36 @@ static gboolean on_meeting_tick(GtkWidget *w, GdkFrameClock *clk, gpointer ud) {
     }
     h->answer_scroll += (h->answer_scroll_target - h->answer_scroll) * fmin(1.0, dt * 14.0);
 
-    bool rec   = hud_is_recording(h);
-    bool nudge = hud_nudge_active(h);
-    bool want_vis = rec || nudge || rosie_mhub_ui_wants_keyboard(&h->ui);
+    bool want_vis   = hud_wants_main_pill(h);
+    bool want_badge = hud_wants_corner_badge(h);
+
+    /* Step optional subtle top-right Wild Rose corner indicator */
+    if (h->badge_win) {
+        double target_ba = want_badge ? 1.0 : 0.0;
+        h->badge_opacity += (target_ba - h->badge_opacity) * fmin(1.0, dt * 10.0);
+        if (want_badge && !h->badge_visible) {
+            h->badge_visible = true;
+            gtk_widget_set_visible(h->badge_win, TRUE);
+        } else if (!want_badge && h->badge_visible && h->badge_opacity < 0.02) {
+            h->badge_opacity = 0.0;
+            h->badge_visible = false;
+            gtk_widget_set_visible(h->badge_win, FALSE);
+        }
+        if (h->badge_visible) {
+            double lvl = fmax((double)h->snap.you_level, (double)h->snap.other_level);
+            RosieMascotInput mi;
+            memset(&mi, 0, sizeof(mi));
+            mi.state = h->snap.summarizing ? ROSIE_MASCOT_POLISHING
+                     : (h->snap.paused     ? ROSIE_MASCOT_PAUSED : ROSIE_MASCOT_LISTENING);
+            mi.voice_level = h->snap.paused ? 0.0 : CLAMP(0.10 + 0.55 * lvl, 0.0, 0.72);
+            mi.voice_peak  = mi.voice_level;
+            for (int bi = 0; bi < ROSIE_ROSE_PETALS; bi++) {
+                mi.band_energy[bi] = mi.voice_level * (0.75 + 0.25 * sin(h->dock.anim_time * 3.0 + (double)bi));
+            }
+            rosie_mascot_step(&h->badge_mascot, &mi, CLAMP(dt, 0.001, 0.05), &h->badge_pose);
+            if (h->badge_area) gtk_widget_queue_draw(h->badge_area);
+        }
+    }
 
     if (want_vis && !h->visible) {
         hud_begin_show(h);
@@ -901,6 +1088,35 @@ VoxMeetingHud *vox_meeting_hud_new(
     if (h->cfg) {
         vox_dock_apply_position(GTK_WINDOW(h->win), h->overlay, h->bg_area, h->wrapper, h->cfg);
     }
+
+    /* Optional subtle top-right Wild Rose mascot indicator (`[meeting] live_indicator`) */
+    rosie_mascot_init(&h->badge_mascot, 0x524F5345u);
+    h->badge_win = gtk_application_window_new(app);
+    gtk_window_set_title(GTK_WINDOW(h->badge_win), "rosie-meeting-badge");
+    gtk_window_set_decorated(GTK_WINDOW(h->badge_win), FALSE);
+    gtk_window_set_resizable(GTK_WINDOW(h->badge_win), FALSE);
+    gtk_window_set_default_size(GTK_WINDOW(h->badge_win), MTG_BADGE_SIZE, MTG_BADGE_SIZE);
+    gtk_widget_add_css_class(h->badge_win, "rosie-transparent");
+    gtk_layer_init_for_window(GTK_WINDOW(h->badge_win));
+    gtk_layer_set_namespace(GTK_WINDOW(h->badge_win), "rosie-meeting-badge");
+    gtk_layer_set_layer(GTK_WINDOW(h->badge_win), GTK_LAYER_SHELL_LAYER_OVERLAY);
+    gtk_layer_set_keyboard_mode(GTK_WINDOW(h->badge_win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+    gtk_layer_set_exclusive_zone(GTK_WINDOW(h->badge_win), -1);
+    gtk_layer_set_anchor(GTK_WINDOW(h->badge_win), GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+    gtk_layer_set_anchor(GTK_WINDOW(h->badge_win), GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+    gtk_layer_set_margin(GTK_WINDOW(h->badge_win), GTK_LAYER_SHELL_EDGE_TOP, 16);
+    gtk_layer_set_margin(GTK_WINDOW(h->badge_win), GTK_LAYER_SHELL_EDGE_RIGHT, 18);
+
+    h->badge_area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(h->badge_area, MTG_BADGE_SIZE, MTG_BADGE_SIZE);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(h->badge_area), on_badge_draw, h, NULL);
+    GtkGesture *bclick = gtk_gesture_click_new();
+    g_signal_connect(bclick, "pressed", G_CALLBACK(on_badge_click), h);
+    gtk_widget_add_controller(h->badge_area, GTK_EVENT_CONTROLLER(bclick));
+    gtk_window_set_child(GTK_WINDOW(h->badge_win), h->badge_area);
+    h->badge_tick_id = gtk_widget_add_tick_callback(h->badge_win, on_badge_tick, h, NULL);
+    gtk_widget_set_visible(h->badge_win, FALSE);
+
     h->tick_id = gtk_widget_add_tick_callback(h->win, on_meeting_tick, h, NULL);
     gtk_widget_set_visible(h->win, FALSE);
     return h;
@@ -908,12 +1124,20 @@ VoxMeetingHud *vox_meeting_hud_new(
 
 void vox_meeting_hud_free(VoxMeetingHud *h) {
     if (!h) return;
+    if (h->badge_tick_id && h->badge_win) {
+        gtk_widget_remove_tick_callback(h->badge_win, h->badge_tick_id);
+        h->badge_tick_id = 0;
+    }
     if (h->tick_id && h->win) {
         gtk_widget_remove_tick_callback(h->win, h->tick_id);
         h->tick_id = 0;
     }
     g_clear_pointer(&h->nudge_app, g_free);
     g_clear_object(&h->css_provider);
+    if (h->badge_win) {
+        gtk_window_destroy(GTK_WINDOW(h->badge_win));
+        h->badge_win = NULL;
+    }
     if (h->win) {
         gtk_window_destroy(GTK_WINDOW(h->win));
         h->win = NULL;
@@ -934,6 +1158,7 @@ void vox_meeting_hud_reload_theme(VoxMeetingHud *h, const VoxConfig *cfg, const 
         h->theme = *theme;
         hud_apply_css(h);
     }
+    vox_meeting_hud_tick(h);
 }
 
 void vox_meeting_hud_toggle_hub(VoxMeetingHud *h) {
@@ -948,14 +1173,29 @@ void vox_meeting_hud_toggle_hub(VoxMeetingHud *h) {
         hud_play_sfx(h, ROSIE_SFX_START);
         hud_begin_show(h);
     } else {
+        h->return_to_hub = false;
         hud_play_sfx(h, ROSIE_SFX_HIDE);
-        if (rec) {
+        if (hud_wants_main_pill(h)) {
             hud_refresh_dock_items(h);
             hud_sync_input_mode(h);
         } else {
             hud_begin_hide(h);
         }
     }
+}
+
+void vox_meeting_hud_open_from_hub(VoxMeetingHud *h) {
+    if (!h) return;
+    vox_meeting_snapshot(h->engine, &h->snap);
+    bool rec = hud_is_recording(h);
+    RosieMeetingCaptureMode cap = rec ? h->snap.capture_mode
+                                      : (h->cfg ? h->cfg->meeting_capture_mode : ROSIE_MEETING_DUAL);
+    h->return_to_hub = true;
+    h->ui.mode = rec ? ROSIE_MHUB_ACTIONS : ROSIE_MHUB_LAUNCHER;
+    h->ui.selected_idx = 0;
+    if (!rec) h->ui.selected_idx = (cap == ROSIE_MEETING_SYSTEM) ? 1 : 0;
+    hud_play_sfx(h, ROSIE_SFX_START);
+    hud_begin_show(h);
 }
 
 void vox_meeting_hud_open_note(VoxMeetingHud *h) {
@@ -1002,18 +1242,59 @@ void vox_meeting_hud_show_call_nudge(VoxMeetingHud *h, const char *app_name) {
 }
 
 void vox_meeting_hud_tick(VoxMeetingHud *h) {
-    if (!h || !h->win || h->visible) return;
-    if (vox_meeting_is_active(h->engine)) {
-        vox_meeting_snapshot(h->engine, &h->snap);
+    if (!h) return;
+    vox_meeting_snapshot(h->engine, &h->snap);
+    if (hud_wants_main_pill(h) && !h->visible) {
         hud_begin_show(h);
+    }
+    if (h->badge_win) {
+        bool wb = hud_wants_corner_badge(h);
+        if (wb && !h->badge_visible) {
+            h->badge_visible = true;
+            h->badge_opacity = 0.05;
+            gtk_widget_set_visible(h->badge_win, TRUE);
+        }
+        /* Drive corner badge animation even when main pill window is hidden (GTK tick only fires on visible windows!) */
+        if (h->badge_visible && !h->visible) {
+            double dt = 1.0 / 30.0;
+            double target_ba = wb ? 1.0 : 0.0;
+            h->badge_opacity += (target_ba - h->badge_opacity) * fmin(1.0, dt * 10.0);
+            if (!wb && h->badge_opacity < 0.02) {
+                h->badge_opacity = 0.0;
+                h->badge_visible = false;
+                gtk_widget_set_visible(h->badge_win, FALSE);
+            } else {
+                h->dock.anim_time += dt;
+                double lvl = fmax((double)h->snap.you_level, (double)h->snap.other_level);
+                RosieMascotInput mi;
+                memset(&mi, 0, sizeof(mi));
+                mi.state = h->snap.summarizing ? ROSIE_MASCOT_POLISHING
+                         : (h->snap.paused     ? ROSIE_MASCOT_PAUSED : ROSIE_MASCOT_LISTENING);
+                mi.voice_level = h->snap.paused ? 0.0 : CLAMP(0.10 + 0.55 * lvl, 0.0, 0.72);
+                mi.voice_peak  = mi.voice_level;
+                for (int bi = 0; bi < ROSIE_ROSE_PETALS; bi++) {
+                    mi.band_energy[bi] = mi.voice_level * (0.75 + 0.25 * sin(h->dock.anim_time * 3.0 + (double)bi));
+                }
+                rosie_mascot_step(&h->badge_mascot, &mi, dt, &h->badge_pose);
+                if (h->badge_area) gtk_widget_queue_draw(h->badge_area);
+            }
+        }
     }
 }
 
 bool vox_meeting_hud_set_capture_veil(VoxMeetingHud *h, bool veiled) {
-    if (!h || !h->win) return false;
+    if (!h) return false;
     h->capture_veiled = veiled;
-    if (!h->visible && !gtk_widget_get_visible(h->win)) return false;
-    gtk_widget_set_opacity(h->win, veiled ? 0.0 : 1.0);
-    if (h->bg_area) gtk_widget_queue_draw(h->bg_area);
-    return true;
+    bool touched = false;
+    if (h->win && (h->visible || gtk_widget_get_visible(h->win))) {
+        gtk_widget_set_opacity(h->win, veiled ? 0.0 : 1.0);
+        if (h->bg_area) gtk_widget_queue_draw(h->bg_area);
+        touched = true;
+    }
+    if (h->badge_win && (h->badge_visible || gtk_widget_get_visible(h->badge_win))) {
+        gtk_widget_set_opacity(h->badge_win, veiled ? 0.0 : 1.0);
+        if (h->badge_area) gtk_widget_queue_draw(h->badge_area);
+        touched = true;
+    }
+    return touched;
 }

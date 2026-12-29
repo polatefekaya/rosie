@@ -250,6 +250,7 @@ typedef struct {
     bool                    meeting_call_nudge;    /* gentle toast when active Zoom/Meet/Discord call detected */
     RosieSubtitleMode       meeting_subtitles;     /* "off" | "original" | "translate" */
     bool                    meeting_diarize;       /* local Speaker 1/2/3 clustering on Other track (default true) */
+    bool                    meeting_indicator;     /* optional subtle top-right mascot while recording (default true) */
     char                   *meeting_export_dir;    /* default ~/.local/share/rosie/meetings (or Obsidian vault) */
     RosieMap                meeting_templates;     /* lowercase template name -> char* prompt instructions */
 

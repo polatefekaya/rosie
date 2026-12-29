@@ -1818,6 +1818,10 @@ static void win_exec_hub_action(WinSettings *s, RosieHubActionId act) {
                 win_set_toast(s, s->cfg->privacy_incognito ? "Incognito \xC2\xB7 On" : "Incognito \xC2\xB7 Off");
             }
             break;
+        case ROSIE_HUB_ACT_MEETING_LIVE:
+            if (s->on_hub_action) s->on_hub_action(act, s->on_changed_ud);
+            settings_begin_close(s);
+            break;
         case ROSIE_HUB_ACT_MEETING_START:
         case ROSIE_HUB_ACT_MEETING_SYSTEM:
             if (s->cfg) {
@@ -2804,13 +2808,13 @@ static void draw_hub_action_row_pass(
     bool record_hit
 ) {
     if (alpha <= 0.01f) return;
-    size_t cnt = rosie_hub_pillar_action_count(pillar);
+    size_t cnt = rosie_hub_pillar_action_count_for(&s->hub_nav, pillar);
     if (record_hit) {
         s->hub_act_slot_cnt = (int)(cnt < 8u ? cnt : 8u);
         s->hub_act_slot_y   = (double)wheel_y;
     }
     for (size_t idx = 0u; idx < cnt; idx++) {
-        const RosieHubActionMeta *am = rosie_hub_pillar_action(pillar, idx);
+        const RosieHubActionMeta *am = rosie_hub_pillar_action_for(&s->hub_nav, pillar, idx);
         if (!am) continue;
         double rel = (double)idx - act_val;
         double d   = fabs(rel);
@@ -3001,8 +3005,8 @@ static void settings_render_frame(WinSettings *s) {
         draw_hub_action_row_pass(s, s->hub_nav.selected_pillar, s->hub_act_spring.value,
                                  opt_cx, hwheel_y, above, ac, in_a, in_x, in_b, hrow_sc, hfoc, true);
 
-        const RosieHubActionMeta *cam = rosie_hub_pillar_action(
-            s->hub_nav.selected_pillar, (size_t)iclamp(s->hub_nav.selected_action, 0, 16));
+        const RosieHubActionMeta *cam = rosie_hub_pillar_action_for(
+            &s->hub_nav, s->hub_nav.selected_pillar, (size_t)iclamp(s->hub_nav.selected_action, 0, 16));
         if (cam && cam->description && cam->description[0]) {
             rosie_gpu_draw_text(s->gpu, cam->description, opt_cx, hwheel_y + dir * 36.0f,
                                 0, 13.5f, 500, 1.0f, 0.0f,
@@ -3788,6 +3792,7 @@ static void win_drain_io_results(WinSettings *s) {
     }
     if (s->io_status_dirty) {
         s->hub_status = s->io_status_out;
+        rosie_hub_nav_set_meeting_active(&s->hub_nav, s->hub_status.meeting_active);
         s->io_status_dirty = false;
     }
     if (s->io_vault_dirty) {

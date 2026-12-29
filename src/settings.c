@@ -181,6 +181,7 @@ typedef enum {
     OID_MTG_NUDGE,
     OID_MTG_SUBTITLES,
     OID_MTG_DIARIZE,
+    OID_MTG_INDICATOR,
     OID_MTG_RUN_SUBS,
     OID_MTG_TRANSCRIBE,
     OID_MTG_VAULT,
@@ -359,7 +360,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Meeting",
-        .opt_count = 9,
+        .opt_count = 10,
         .opts = {
             { OID_MTG_CAPTURE,        "Capture",      "Dual (Mic + System) for calls or System Only for videos",     OPT_CHOICE,   0.0,    1.0,   1.0, false },
             { OID_MTG_ARCHIVE,        "Audio Store",  "Text-Only (private) or seekable Opus archive (~11 MB/hr)",    OPT_CHOICE,   0.0,    1.0,   1.0, false },
@@ -367,6 +368,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_MTG_NUDGE,          "Call Nudge",   "Show gentle corner toast when a Zoom/Meet/Discord call runs", OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_MTG_SUBTITLES,      "Subtitles",    "Live borderless system-audio captions or translation",        OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_MTG_DIARIZE,        "Diarize",      "Cluster remote voices into Speaker 1, Speaker 2, etc.",       OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_MTG_INDICATOR,      "Live Mascot",  "Subtle top-right corner mascot while a meeting is recording", OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_MTG_RUN_SUBS,       "Start Subs",   "Start live subtitles now",                                    OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_MTG_TRANSCRIBE,     "Transcribe",   "Transcribe audio or video",                                   OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_MTG_VAULT,          "Meeting Vault","Browse saved meetings",                                       OPT_ACTION,   0.0,    1.0,   1.0, false },
@@ -1421,6 +1423,7 @@ static void settings_refresh_hub_status(SettingsApp *s, bool force_audit) {
     if (!s) return;
     if (force_audit) rosie_hub_status_invalidate_cache(&s->hub_status);
     rosie_hub_status_refresh(&s->hub_status, &s->cfg, s->data_dir, s->iot_path);
+    rosie_hub_nav_set_meeting_active(&s->hub_nav, s->hub_status.meeting_active);
     s->needs_redraw = true;
 }
 
@@ -2568,6 +2571,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_MTG_NUDGE:        return c->meeting_call_nudge ? 1.0 : 0.0;
         case OID_MTG_SUBTITLES:    return (double)c->meeting_subtitles;
         case OID_MTG_DIARIZE:      return c->meeting_diarize ? 1.0 : 0.0;
+        case OID_MTG_INDICATOR:    return c->meeting_indicator ? 1.0 : 0.0;
         case OID_MTG_RUN_SUBS:     return 0.0;
         case OID_MTG_TRANSCRIBE:   return 0.0;
         case OID_MTG_VAULT:        return 0.0;
@@ -3668,6 +3672,10 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             s->cfg.meeting_diarize = (raw_val > 0.5);
             rosie_config_write_key(p, "meeting", "diarize", s->cfg.meeting_diarize ? "true" : "false");
             break;
+        case OID_MTG_INDICATOR:
+            s->cfg.meeting_indicator = (raw_val > 0.5);
+            rosie_config_write_key(p, "meeting", "live_indicator", s->cfg.meeting_indicator ? "true" : "false");
+            break;
         case OID_MTG_RUN_SUBS: {
             int idx = CLAMP((int)lrint(raw_val), 0, 1);
             if (idx == 1) {
@@ -4058,7 +4066,6 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             return;
         }
         case OID_MODEL_STUDIO:
-            if ((int)lrint(raw_val) == 1) rosie_model_studio_open(GTK_WINDOW(s->win), &s->cfg);
             return;
         case OID_IOT_DISCOVER:
             if ((int)lrint(raw_val) == 1) settings_iot_discover_start(s);
@@ -4076,7 +4083,29 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
     s->toast_until = s->anim_time + 1.5;
 }
 
+static void settings_open_model_studio(SettingsApp *s);
+
 static void settings_step_value(SettingsApp *s, int dir);
+
+static void on_model_studio_closed(void *ud) {
+    SettingsApp *s = (SettingsApp *)ud;
+    if (!s || !s->win || s->closing) return;
+    gtk_widget_set_visible(s->win, TRUE);
+    gtk_layer_set_keyboard_mode(GTK_WINDOW(s->win), GTK_LAYER_SHELL_KEYBOARD_MODE_EXCLUSIVE);
+    gtk_widget_queue_draw(s->win);
+}
+
+static void settings_open_model_studio(SettingsApp *s) {
+    if (!s) return;
+    GtkApplication *app = s->win ? gtk_window_get_application(GTK_WINDOW(s->win)) : NULL;
+    /* Open and attach Model Studio to GtkApplication FIRST so hiding s->win never exits the app! */
+    rosie_model_studio_open(app, &s->cfg, on_model_studio_closed, s);
+    if (s->win) {
+        /* Release Wayland OVERLAY exclusive keyboard grab & hide overlay so Model Studio gets focus! */
+        gtk_layer_set_keyboard_mode(GTK_WINDOW(s->win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+        gtk_widget_set_visible(s->win, FALSE);
+    }
+}
 
 static void settings_exec_opt_action(SettingsApp *s, const SettingOpt *opt) {
     if (!s || !opt) return;
@@ -4111,7 +4140,7 @@ static void settings_exec_opt_action(SettingsApp *s, const SettingOpt *opt) {
             settings_paste_clip_for(s, CLIP_PASTE_IOT_HA_URL);
             break;
         case OID_MODEL_STUDIO:
-            rosie_model_studio_open(GTK_WINDOW(s->win), &s->cfg);
+            settings_open_model_studio(s);
             break;
         case OID_IOT_DISCOVER:
             settings_iot_discover_start(s);
@@ -5207,14 +5236,14 @@ static void draw_hub_action_row_pass(
     bool is_moving, bool record_hit
 ) {
     if (alpha <= 0.01) return;
-    size_t n_acts = rosie_hub_pillar_action_count(pillar);
+    size_t n_acts = rosie_hub_pillar_action_count_for(&s->hub_nav, pillar);
     if (record_hit) {
         s->hub_act_slot_cnt = (int)MIN(n_acts, (size_t)8);
         s->hub_act_slot_y   = wheel_y;
     }
     const double spacing = 166.0;
     for (size_t i = 0u; i < n_acts; i++) {
-        const RosieHubActionMeta *am = rosie_hub_pillar_action(pillar, i);
+        const RosieHubActionMeta *am = rosie_hub_pillar_action_for(&s->hub_nav, pillar, i);
         if (!am) continue;
         double rel = (double)i - act_val;
         double d   = fabs(rel);
@@ -5228,7 +5257,8 @@ static void draw_hub_action_row_pass(
         double blur_mix  = CLAMP(fmax(dist_blur, extra_blur), 0.0, 1.0);
         double fade      = exp(-d * 0.34) * alpha;
 
-        VoxRgb tint = am->destructive ? (VoxRgb){ 0.96, 0.38, 0.44 } : ac;
+        VoxRgb tint = am->destructive ? (VoxRgb){ 0.96, 0.38, 0.44 }
+                    : (am->id == ROSIE_HUB_ACT_MEETING_LIVE ? (VoxRgb){ 0.96, 0.42, 0.52 } : ac);
         if (focus_w > 0.25 && foc_a > 0.05 && extra_blur < 0.35) {
             paint_soft_aura(s, cr, ox, wheel_y, 74.0, 20.0, tint,
                             alpha * focus_w * foc_a * (1.0 - extra_blur));
@@ -5237,6 +5267,8 @@ static void draw_hub_action_row_pass(
         const char *lbl = am->label;
         if (am->id == ROSIE_HUB_ACT_CHAT_INCOGNITO && s->cfg.privacy_incognito) {
             lbl = "Incognito · On";
+        } else if (am->id == ROSIE_HUB_ACT_MEETING_LIVE) {
+            lbl = s->hub_status.meeting_paused ? "❚❚ Meeting Paused" : "● Live Meeting";
         }
         double lr = am->destructive ? 0.98 : 0.98;
         double lg = am->destructive ? (0.72 + 0.24 * (1.0 - focus_w)) : 0.99;
@@ -5339,7 +5371,25 @@ static void draw_settings_floating_layer(SettingsApp *s, cairo_t *cr, int width,
         /* Crisp 1-line description beneath/above the active action */
         const RosieHubActionMeta *cur_am = rosie_hub_action_meta(rosie_hub_nav_current_action(&s->hub_nav));
         if (cur_am && cur_am->description) {
-            draw_text_smooth(s, cr, cur_am->description, opt_cx,
+            char dyn_desc[128] = "";
+            const char *desc_txt = cur_am->description;
+            if (cur_am->id == ROSIE_HUB_ACT_MEETING_LIVE && s->hub_status.meeting_active) {
+                int64_t total_s = s->hub_status.meeting_elapsed_ms / 1000;
+                int64_t hrs = total_s / 3600;
+                int64_t mins = (total_s % 3600) / 60;
+                int64_t secs = total_s % 60;
+                if (hrs > 0) {
+                    snprintf(dyn_desc, sizeof(dyn_desc), "%s · %lld:%02lld:%02lld · Open meeting controls",
+                             s->hub_status.meeting_paused ? "Paused" : "Recording",
+                             (long long)hrs, (long long)mins, (long long)secs);
+                } else {
+                    snprintf(dyn_desc, sizeof(dyn_desc), "%s · %02lld:%02lld · Open meeting controls",
+                             s->hub_status.meeting_paused ? "Paused" : "Recording",
+                             (long long)mins, (long long)secs);
+                }
+                desc_txt = dyn_desc;
+            }
+            draw_text_smooth(s, cr, desc_txt, opt_cx,
                              pill_cy + dir * (35.0 + 4.0 * foc), 0, 10, 500, 1.0,
                              0.84, 0.88, 0.93, 0.72 * hub_br, true, hswap_mov);
         }
@@ -6258,6 +6308,10 @@ static void settings_hub_exec_action(SettingsApp *s, RosieHubActionId act) {
             settings_show_toast(s, s->cfg.privacy_incognito ? "Incognito · On" : "Incognito · Off", 1.6);
             break;
 
+        case ROSIE_HUB_ACT_MEETING_LIVE:
+            settings_send_meeting_ipc(s, "hub-from-hub");
+            settings_close(s);
+            break;
         case ROSIE_HUB_ACT_MEETING_START:
             settings_send_meeting_ipc(s, "start");
             settings_close(s);
@@ -7139,6 +7193,12 @@ int vox_settings_run_ex(const char *config_path, bool start_in_settings) {
     rosie_hub_nav_init(&s.hub_nav, start_in_settings);
     rosie_hub_status_init(&s.hub_status);
     settings_refresh_hub_status(&s, false);
+    if (!start_in_settings) {
+        const char *env_pillar = getenv("ROSIE_HUB_PILLAR");
+        if (env_pillar && rosie_str_ieq(env_pillar, "meeting")) {
+            rosie_hub_nav_select_pillar(&s.hub_nav, ROSIE_HUB_PILLAR_MEETING);
+        }
+    }
 
     settings_scan_main_models(&s);
     settings_scan_vlms(&s);

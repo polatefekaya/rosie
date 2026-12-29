@@ -287,6 +287,8 @@ typedef struct {
     void (*show_guide)(void *ctx, RosieCuRect rect, const char *label, uint32_t duration_ms);
     bool (*poll_user_takeover)(void *ctx);
     void (*set_llm_busy)(void *ctx, bool busy);
+    /* Notify host BEFORE/AFTER moving the OS pointer so Human-Priority Yield never self-pauses on Rosie's own clicks. */
+    void (*note_synthetic_pointer)(void *ctx, int32_t x, int32_t y);
 
     /* ---- Milestone 29: Cross-Session Persistent User Memory (optional, read-only during steps) ---- */
     const RosieUserMemory *user_memory;

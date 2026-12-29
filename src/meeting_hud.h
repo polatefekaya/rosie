@@ -29,6 +29,7 @@ void vox_meeting_hud_reload_theme(VoxMeetingHud *hud, const VoxConfig *cfg, cons
 
 /* External command triggers (called from daemon control loop / CLI `rosie meeting ...`) */
 void vox_meeting_hud_toggle_hub(VoxMeetingHud *hud);
+void vox_meeting_hud_open_from_hub(VoxMeetingHud *hud);
 void vox_meeting_hud_open_note(VoxMeetingHud *hud);
 void vox_meeting_hud_open_ask(VoxMeetingHud *hud);
 void vox_meeting_hud_open_finish(VoxMeetingHud *hud);

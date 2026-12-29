@@ -38,10 +38,29 @@ typedef struct {
     GtkWidget        *prov_detail;
     char              sel_prov_id[48];
 
-    RosieInferRouter  rt;
-    VoxConfig         cfg;
-    bool              rebuilding;
+    RosieInferRouter        rt;
+    VoxConfig               cfg;
+    bool                    rebuilding;
+    bool                    busy_net;
+    RosieModelStudioCloseCb on_close;
+    void                   *on_close_ud;
+    gint                    ref_cnt;
+    bool                    destroyed;
 } ModelStudio;
+
+static ModelStudio *studio_ref(ModelStudio *st) {
+    if (st) g_atomic_int_inc(&st->ref_cnt);
+    return st;
+}
+
+static void studio_unref(ModelStudio *st) {
+    if (!st) return;
+    if (g_atomic_int_dec_and_test(&st->ref_cnt)) {
+        rosie_infer_router_clear(&st->rt);
+        vox_config_clear(&st->cfg);
+        g_free(st);
+    }
+}
 
 static void studio_rebuild_all(ModelStudio *st);
 static void studio_rebuild_models(ModelStudio *st);
@@ -313,14 +332,60 @@ static void on_model_header_save(GtkButton *btn, gpointer ud) {
     studio_rebuild_all(hc->st);
 }
 
+typedef struct {
+    ModelStudio     *st;
+    char             model_id[64];
+    bool             ok;
+    RosieProbeResult pr;
+    RosieModelRegistry snap_reg;
+} StudioProbeJob;
+
+static gboolean on_probe_done_main(gpointer ud) {
+    StudioProbeJob *job = (StudioProbeJob *)ud;
+    ModelStudio *st = job->st;
+    if (st && !st->destroyed) {
+        st->busy_net = false;
+        RosieModelSpec *m = rosie_model_registry_find_model(&st->rt.reg, job->model_id);
+        const RosieModelSpec *sm = rosie_model_registry_find_model_c(&job->snap_reg, job->model_id);
+        if (m && sm) {
+            m->probed             = sm->probed;
+            m->last_probe_ok      = sm->last_probe_ok;
+            m->last_ttft_ms       = sm->last_ttft_ms;
+            m->unsupported_params = sm->unsupported_params;
+            rosie_strlcpy(m->last_probe_note, sm->last_probe_note, sizeof(m->last_probe_note));
+        }
+        studio_save(st, job->ok ? job->pr.note : (job->pr.note[0] ? job->pr.note : "Probe failed."));
+        studio_rebuild_models(st);
+    }
+    studio_unref(st);
+    g_free(job);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer probe_worker_thread(gpointer ud) {
+    StudioProbeJob *job = (StudioProbeJob *)ud;
+    RosieInferRouter tmp;
+    rosie_infer_router_init(&tmp, NULL, NULL, NULL);
+    tmp.reg = job->snap_reg;
+    job->ok = rosie_infer_probe_model(&tmp, job->model_id, false, &job->pr);
+    job->snap_reg = tmp.reg;
+    rosie_infer_router_clear(&tmp);
+    g_idle_add(on_probe_done_main, job);
+    return NULL;
+}
+
 static void on_model_probe_clicked(GtkButton *btn, gpointer ud) {
     (void)btn;
     ModelStudio *st = (ModelStudio *)ud;
-    if (!st || !st->sel_model_id[0]) return;
-    RosieProbeResult pr;
-    bool ok = rosie_infer_probe_model(&st->rt, st->sel_model_id, false, &pr);
-    studio_save(st, ok ? pr.note : (pr.note[0] ? pr.note : "Probe failed."));
-    studio_rebuild_models(st);
+    if (!st || !st->sel_model_id[0] || st->busy_net) return;
+    st->busy_net = true;
+    studio_set_status(st, "Probing model…");
+    StudioProbeJob *job = g_new0(StudioProbeJob, 1);
+    job->st = studio_ref(st);
+    rosie_strlcpy(job->model_id, st->sel_model_id, sizeof(job->model_id));
+    job->snap_reg = st->rt.reg;
+    GThread *th = g_thread_new("rosie-ms-probe", probe_worker_thread, job);
+    if (th) g_thread_unref(th);
 }
 
 static void on_model_delete_clicked(GtkButton *btn, gpointer ud) {
@@ -542,27 +607,63 @@ static void on_prov_save_clicked(GtkButton *btn, gpointer ud) {
     }
 }
 
+typedef struct {
+    ModelStudio        *st;
+    char                prov_id[48];
+    RosieModelRegistry  snap_reg;
+    RosieModelSpec      found[16];
+    size_t              count;
+    char                err[128];
+} StudioFetchJob;
+
+static gboolean on_fetch_done_main(gpointer ud) {
+    StudioFetchJob *job = (StudioFetchJob *)ud;
+    ModelStudio *st = job->st;
+    if (st && !st->destroyed) {
+        st->busy_net = false;
+        if (job->count == 0u) {
+            studio_set_status(st, job->err[0] ? job->err : "No models returned by provider.");
+        } else {
+            size_t added = 0u;
+            for (size_t i = 0u; i < job->count && added < 8u; i++) {
+                if (!rosie_model_registry_find_model(&st->rt.reg, job->found[i].id)) {
+                    if (rosie_model_registry_upsert_model(&st->rt.reg, &job->found[i])) added++;
+                }
+            }
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Fetched %zu models (%zu imported).", job->count, added);
+            studio_save(st, msg);
+            studio_rebuild_all(st);
+        }
+    }
+    studio_unref(st);
+    g_free(job);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer fetch_worker_thread(gpointer ud) {
+    StudioFetchJob *job = (StudioFetchJob *)ud;
+    RosieInferRouter tmp;
+    rosie_infer_router_init(&tmp, NULL, NULL, NULL);
+    tmp.reg = job->snap_reg;
+    job->count = rosie_infer_list_provider_models(&tmp, job->prov_id, job->found, 16u, job->err, sizeof(job->err));
+    rosie_infer_router_clear(&tmp);
+    g_idle_add(on_fetch_done_main, job);
+    return NULL;
+}
+
 static void on_prov_fetch_clicked(GtkButton *btn, gpointer ud) {
     (void)btn;
     ModelStudio *st = (ModelStudio *)ud;
-    if (!st || !st->sel_prov_id[0]) return;
-    RosieModelSpec found[16];
-    char err[128] = "";
-    size_t n = rosie_infer_list_provider_models(&st->rt, st->sel_prov_id, found, 16u, err, sizeof(err));
-    if (n == 0u) {
-        studio_set_status(st, err[0] ? err : "No models returned by provider.");
-        return;
-    }
-    size_t added = 0u;
-    for (size_t i = 0u; i < n && added < 8u; i++) {
-        if (!rosie_model_registry_find_model(&st->rt.reg, found[i].id)) {
-            if (rosie_model_registry_upsert_model(&st->rt.reg, &found[i])) added++;
-        }
-    }
-    char msg[128];
-    snprintf(msg, sizeof(msg), "Fetched %zu models (%zu imported).", n, added);
-    studio_save(st, msg);
-    studio_rebuild_all(st);
+    if (!st || !st->sel_prov_id[0] || st->busy_net) return;
+    st->busy_net = true;
+    studio_set_status(st, "Fetching models from provider…");
+    StudioFetchJob *job = g_new0(StudioFetchJob, 1);
+    job->st = studio_ref(st);
+    rosie_strlcpy(job->prov_id, st->sel_prov_id, sizeof(job->prov_id));
+    job->snap_reg = st->rt.reg;
+    GThread *th = g_thread_new("rosie-ms-fetch", fetch_worker_thread, job);
+    if (th) g_thread_unref(th);
 }
 
 static void on_prov_delete_clicked(GtkButton *btn, gpointer ud) {
@@ -736,12 +837,17 @@ static void on_studio_destroy(GtkWidget *w, gpointer ud) {
     (void)w;
     ModelStudio *st = (ModelStudio *)ud;
     if (!st) return;
-    rosie_infer_router_clear(&st->rt);
-    vox_config_clear(&st->cfg);
-    g_free(st);
+    st->destroyed = true;
+    st->win = NULL;
+    RosieModelStudioCloseCb cb = st->on_close;
+    void *cud = st->on_close_ud;
+    st->on_close = NULL;
+    studio_unref(st);
+    if (cb) cb(cud);
 }
 
-void rosie_model_studio_open(GtkWindow *parent, const VoxConfig *cfg) {
+void rosie_model_studio_open(GtkApplication *app, const VoxConfig *cfg,
+                             RosieModelStudioCloseCb on_close, void *on_close_ud) {
     static bool css_loaded = false;
     if (!css_loaded) {
         css_loaded = true;
@@ -768,6 +874,9 @@ void rosie_model_studio_open(GtkWindow *parent, const VoxConfig *cfg) {
     }
 
     ModelStudio *st = g_new0(ModelStudio, 1);
+    st->ref_cnt     = 1;
+    st->on_close    = on_close;
+    st->on_close_ud = on_close_ud;
     if (cfg) vox_config_clone(&st->cfg, cfg);
     rosie_infer_router_init(&st->rt, NULL, NULL, NULL);
     (void)rosie_model_registry_load(&st->rt.reg, NULL);
@@ -776,11 +885,10 @@ void rosie_model_studio_open(GtkWindow *parent, const VoxConfig *cfg) {
         (void)rosie_model_registry_save(&st->rt.reg, NULL);
     }
 
-    GtkWidget *win = gtk_window_new();
+    GtkWidget *win = app ? gtk_application_window_new(app) : gtk_window_new();
     st->win = GTK_WINDOW(win);
     gtk_window_set_title(st->win, "Rosie Models");
     gtk_window_set_default_size(st->win, 820, 560);
-    if (parent) gtk_window_set_transient_for(st->win, parent);
     gtk_widget_add_css_class(win, "ms-win");
 
     GtkEventController *kc = gtk_event_controller_key_new();

@@ -15669,6 +15669,12 @@ static bool test_core_m84_pluggable_providers_models_and_infer_router(void) {
     RosieRoleBinding rb_vis = { .primary_model_id = "grok-vis", .override_thinking = -1, .override_temp = -1.0f };
     ASSERT_TRUE(rosie_model_registry_set_binding(&reg, ROSIE_MROLE_VISION, &rb_vis, berr, sizeof(berr)));
 
+    /* Custom coord_space & image_max_dim MUST survive save -> load without family-default clobber! */
+    RosieModelSpec *mv_mut = rosie_model_registry_find_model(&reg, "grok-vis");
+    ASSERT_TRUE(mv_mut != NULL);
+    mv_mut->coord_space = ROSIE_COORD_PIXELS;
+    mv_mut->image_max_dim = 1024;
+
     /* Save (0600) + Reload + Masked public JSON check (ZERO raw secret leakage!) */
     ASSERT_TRUE(rosie_model_registry_save(&reg, reg_p));
     RosieStr pub;
@@ -15682,6 +15688,10 @@ static bool test_core_m84_pluggable_providers_models_and_infer_router(void) {
     ASSERT_TRUE(rosie_model_registry_load(&reloaded, reg_p));
     ASSERT_TRUE(rosie_model_registry_find_provider(&reloaded, "cerebras") != NULL);
     ASSERT_STR_EQ(reloaded.bindings[ROSIE_MROLE_VISION].primary_model_id, "grok-vis");
+    const RosieModelSpec *mv_rel = rosie_model_registry_find_model_c(&reloaded, "grok-vis");
+    ASSERT_TRUE(mv_rel != NULL);
+    ASSERT_EQ_INT((int)mv_rel->coord_space, (int)ROSIE_COORD_PIXELS);
+    ASSERT_EQ_INT(mv_rel->image_max_dim, 1024);
 
     /* 4. Layer 1 Rich `/models` JSON parser (OpenRouter supported_parameters + input_modalities) */
     const char *or_json =
@@ -15758,22 +15768,48 @@ static bool test_core_m84_pluggable_providers_models_and_infer_router(void) {
     ASSERT_TRUE(strstr(mock.last_body, "\"temperature\"") == NULL); /* Forbidden when Claude thinking is on! */
     rosie_infer_result_clear(&ires);
 
-    /* 6c. Gemini SSE (x-goog-api-key header — NEVER in URL! + thought:true filtering + Vision inlineData) */
+    /* 6c. Gemini SSE (x-goog-api-key header — NEVER in URL! + thought:true filtering + Vision inlineData + nested JSON in text!) */
     mock.call_count = 0;
     mock.scripted_status[0] = 200;
     mock.scripted_body[0] =
-        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\"},{\"text\":\"Gemini Vision OK\"}]}}]}\n";
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\"},{\"text\":\"{\\\"say\\\":\\\"Gemini Vision OK\\\",\\\"n\\\":1}\"}]}}]}\n";
     RosieInferImage im = { .rgb = rgb, .width = 32, .height = 24 };
     ireq.image = &im;
     rosie_infer_result_init(&ires);
     ASSERT_TRUE(rosie_infer_run_model(&rt, "gem-flash", &ireq, &ires));
-    ASSERT_STR_EQ(ires.text.data, "Gemini Vision OK");
+    ASSERT_STR_EQ(ires.text.data, "{\"say\":\"Gemini Vision OK\",\"n\":1}");
     ASSERT_STR_EQ(ires.thinking.data, "hmm");
     ASSERT_TRUE(strstr(mock.last_url, "AIzaSy") == NULL); /* Key MUST NOT be in URL! */
     ASSERT_TRUE(strstr(mock.last_auth, "x-goog-api-key=AIzaSy") != NULL);
     ASSERT_TRUE(strstr(mock.last_body, "\"inlineData\"") != NULL);
     ireq.image = NULL;
     rosie_infer_result_clear(&ires);
+
+    /* 6c2. Local model probe without wired local_fn returns clean local readiness! */
+    {
+        RosieInferRouter rt_nolocal;
+        rosie_infer_router_init(&rt_nolocal, &mock_http, NULL, NULL);
+        rt_nolocal.reg = reg;
+        RosieProbeResult pr;
+        ASSERT_TRUE(rosie_infer_probe_model(&rt_nolocal, "local-brain", false, &pr));
+        ASSERT_TRUE(pr.ok && strstr(pr.note, "Local ready") != NULL);
+        rosie_infer_router_clear(&rt_nolocal);
+    }
+
+    /* 6c3. OS Control shorthand normalization (`svc.status` & `sys.service.status` -> `sys.svc.status`) */
+    {
+        RosieOsControl oc;
+        rosie_os_ctrl_init(&oc, NULL, NULL);
+        RosieAuthzCtx own_a;
+        rosie_authz_ctx_init(&own_a, "Polat", ROSIE_ROLE_OWNER, "/tmp");
+        ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("svc.status"));
+        ASSERT_TRUE(rosie_os_ctrl_is_valid_verb("sys.service.status"));
+        RosieOsCtrlResult or1, or2;
+        (void)rosie_os_ctrl_exec(&oc, &own_a, "svc.status", "rosie", NULL, &or1);
+        ASSERT_TRUE(strstr(or1.summary, "unknown sys") == NULL && strstr(or1.error, "unknown sys") == NULL);
+        (void)rosie_os_ctrl_exec(&oc, &own_a, "sys.service.status", "rosie", NULL, &or2);
+        ASSERT_TRUE(strstr(or2.summary, "unknown sys") == NULL && strstr(or2.error, "unknown sys") == NULL);
+    }
 
     /* 6d. HTTP 400 Parameter Self-Healing: server rejects `reasoning_effort` -> auto-downgrades & succeeds! */
     mock.call_count = 0;
@@ -15823,6 +15859,160 @@ static bool test_core_m84_pluggable_providers_models_and_infer_router(void) {
     rosie_fs_unlink(gguf_p);
     rosie_fs_unlink(mmproj_p);
     rosie_fs_unlink(reg_p);
+    return true;
+}
+
+static bool test_utf8_is_strictly_valid(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (*p < 0x80u) { p++; continue; }
+        size_t clen = 0u;
+        if ((*p & 0xE0u) == 0xC0u) clen = 2u;
+        else if ((*p & 0xF0u) == 0xE0u) clen = 3u;
+        else if ((*p & 0xF8u) == 0xF0u) clen = 4u;
+        else return false;
+        for (size_t k = 1u; k < clen; k++) {
+            if ((p[k] & 0xC0u) != 0x80u) return false;
+        }
+        p += clen;
+    }
+    return true;
+}
+
+static bool test_core_m85_long_meeting_utf8_sort_orphans_and_live_hub(void) {
+    /* 1. UTF-8 boundary-safe truncation across every byte cut of Turkish multi-byte text */
+    const char *tr_long =
+        "Aynen, tamamen zaten öyle yapacağım. Türkiye'de ilk önce uygulanabilirliğini "
+        "üniversiteler üzerinden deneyip sonrasında da Türkiye'ye direkt rafa kaldırmayı düşünüyorum.";
+    for (size_t cut = 0u; cut <= strlen(tr_long) + 4u; cut++) {
+        char buf[300];
+        rosie_strlcpy(buf, tr_long, sizeof(buf));
+        size_t kept = rosie_utf8_truncate_inplace(buf, cut);
+        ASSERT_TRUE(kept <= cut);
+        ASSERT_TRUE(test_utf8_is_strictly_valid(buf));
+    }
+
+    /* 2. Autonomous moment highlighter on long Turkish Action text MUST output strictly valid UTF-8 */
+    RosieMomentWatcher mw;
+    rosie_moment_watcher_init(&mw);
+    char mlbl[256] = "";
+    RosieMomentKind mk = rosie_moment_watcher_eval(&mw, 1844347, "Speaker 1", tr_long, mlbl, sizeof(mlbl));
+    ASSERT_EQ_INT((int)mk, (int)ROSIE_MOMENT_ACTION);
+    ASSERT_TRUE(test_utf8_is_strictly_valid(mlbl));
+    ASSERT_TRUE(strstr(mlbl, "…") != NULL);
+
+    /* 3. Long-meeting auto-slide cap raised from 12 to 48 */
+    RosieSlideWatcher sw;
+    rosie_slide_watcher_init(&sw);
+    ASSERT_EQ_INT(sw.max_auto_slides, 48);
+
+    /* 4. Chronological Markdown transcript sorting when Mic & System finish out-of-order */
+    {
+        char *rt_tmp = rosie_user_runtime_dir();
+        char *tdir = rosie_fs_join(rt_tmp ? rt_tmp : "/tmp", "rosie_m85_sort");
+        free(rt_tmp);
+        ASSERT_TRUE(tdir != NULL && rosie_fs_mkdir_p(tdir));
+        RosieMeetingRecord rec;
+        rosie_meeting_record_init(&rec);
+        rec.id = rosie_strdup("m85_chron");
+        rec.title = rosie_strdup("Chrono Test");
+        rec.created_ts = 1798538651;
+        rec.duration_ms = 20000;
+        ASSERT_TRUE(rosie_meeting_append_segment(tdir, &rec, 10000, 3000, "Speaker 1", "Second turn"));
+        ASSERT_TRUE(rosie_meeting_append_segment(tdir, &rec,  4000, 2000, "Polat",     "First turn"));
+        ASSERT_TRUE(rosie_meeting_append_segment(tdir, &rec, 15000, 2000, "Speaker 1", "Third turn"));
+        ASSERT_TRUE(rosie_meeting_export_markdown(tdir, &rec));
+
+        char *mdp = rosie_fs_join(tdir, "m85_chron.md");
+        char *md = rosie_fs_read_file(mdp, NULL);
+        ASSERT_TRUE(md != NULL);
+        const char *p1 = strstr(md, "First turn");
+        const char *p2 = strstr(md, "Second turn");
+        const char *p3 = strstr(md, "Third turn");
+        ASSERT_TRUE(p1 != NULL && p2 != NULL && p3 != NULL && p1 < p2 && p2 < p3);
+        free(md);
+
+        char *exp = rosie_meeting_export_format(&rec, ROSIE_EXPORT_MD);
+        ASSERT_TRUE(exp != NULL);
+        const char *e1 = strstr(exp, "First turn");
+        const char *e2 = strstr(exp, "Second turn");
+        const char *e3 = strstr(exp, "Third turn");
+        ASSERT_TRUE(e1 != NULL && e2 != NULL && e3 != NULL && e1 < e2 && e2 < e3);
+        free(exp);
+
+        rosie_fs_unlink(mdp);
+        free(mdp);
+        char *jlp = rosie_fs_join(tdir, "m85_chron.jsonl");
+        rosie_fs_unlink(jlp);
+        free(jlp);
+        rosie_meeting_record_clear(&rec);
+        free(tdir);
+    }
+
+    /* 5. Post-AHC micro-cluster consolidation absorbs noisy 1-turn remote outliers into dominant Speaker 1 */
+    {
+        RosieSpkSession ss;
+        rosie_spk_session_init(&ss, "onnx", 16u, "Polat");
+        float base[16] = { 1.0f, 0.0f };
+        /* 18 clean observations of Speaker 1 */
+        for (int i = 0; i < 18; i++) {
+            float v[16] = { 0.99f, (float)(i % 3) * 0.04f, 0.02f };
+            char lbl[32] = "";
+            RosieSpkMatchTier tier = ROSIE_SPK_MATCH_NONE;
+            (void)rosie_spk_session_add_obs(&ss, (size_t)i, v, 16u, 3.0f, 0.90f, false, false, NULL, lbl, sizeof(lbl), &tier);
+        }
+        /* 1 short noisy outlier (cosine ~0.35 to base, below 0.58 AHC threshold but >= 0.24 dominant-orphan floor) */
+        float noisy[16] = { 0.35f, 0.9367f };
+        char nlbl[32] = "";
+        RosieSpkMatchTier ntier = ROSIE_SPK_MATCH_NONE;
+        (void)rosie_spk_session_add_obs(&ss, 18u, noisy, 16u, 1.0f, 0.80f, false, false, NULL, nlbl, sizeof(nlbl), &ntier);
+        (void)rosie_spk_session_recluster(&ss, NULL);
+        /* Every single observation should now consolidate cleanly into Speaker 1! */
+        for (size_t i = 0u; i < ss.count; i++) {
+            ASSERT_STR_EQ(ss.obs[i].label, "Speaker 1");
+        }
+        rosie_spk_session_clear(&ss);
+        (void)base;
+    }
+
+    /* 6. Meeting-Aware Rosie Hub navigation & `[meeting] live_indicator` config roundtrip */
+    {
+        RosieHubNavState nav;
+        rosie_hub_nav_init(&nav, false);
+        rosie_hub_nav_select_pillar(&nav, ROSIE_HUB_PILLAR_MEETING);
+        ASSERT_EQ_INT((int)rosie_hub_pillar_action_count_for(&nav, ROSIE_HUB_PILLAR_MEETING), 4);
+        ASSERT_EQ_INT((int)rosie_hub_nav_current_action(&nav), (int)ROSIE_HUB_ACT_MEETING_START);
+
+        /* When a meeting is active, Hub MUST hide Start/Record & promote Live Meeting first! */
+        rosie_hub_nav_set_meeting_active(&nav, true);
+        ASSERT_EQ_INT((int)rosie_hub_pillar_action_count_for(&nav, ROSIE_HUB_PILLAR_MEETING), 3);
+        ASSERT_EQ_INT((int)rosie_hub_nav_current_action(&nav), (int)ROSIE_HUB_ACT_MEETING_LIVE);
+        for (size_t i = 0u; i < rosie_hub_pillar_action_count_for(&nav, ROSIE_HUB_PILLAR_MEETING); i++) {
+            const RosieHubActionMeta *am = rosie_hub_pillar_action_for(&nav, ROSIE_HUB_PILLAR_MEETING, i);
+            ASSERT_TRUE(am != NULL && am->id != ROSIE_HUB_ACT_MEETING_START && am->id != ROSIE_HUB_ACT_MEETING_SYSTEM);
+        }
+
+        /* Ending meeting restores Record / System Audio cleanly */
+        rosie_hub_nav_set_meeting_active(&nav, false);
+        ASSERT_EQ_INT((int)rosie_hub_pillar_action_count_for(&nav, ROSIE_HUB_PILLAR_MEETING), 4);
+        ASSERT_EQ_INT((int)rosie_hub_nav_current_action(&nav), (int)ROSIE_HUB_ACT_MEETING_START);
+
+        /* Config default `meeting_indicator == true`, TOML `live_indicator = false` roundtrip */
+        RosieConfig cfg;
+        rosie_config_load(&cfg, NULL, NULL, NULL);
+        ASSERT_TRUE(cfg.meeting_indicator);
+        rosie_config_clear(&cfg);
+
+        char *rt_tmp2 = rosie_user_runtime_dir();
+        char *cp = rosie_fs_join(rt_tmp2 ? rt_tmp2 : "/tmp", "rosie_m85_cfg.toml");
+        free(rt_tmp2);
+        ASSERT_TRUE(rosie_fs_write_atomic(cp, "[meeting]\nlive_indicator = false\n", 33u));
+        rosie_config_load(&cfg, cp, NULL, NULL);
+        ASSERT_TRUE(!cfg.meeting_indicator);
+        rosie_config_clear(&cfg);
+        rosie_fs_unlink(cp);
+        free(cp);
+    }
     return true;
 }
 
@@ -15923,6 +16113,7 @@ int main(void) {
     run_case("m79: Startup Short-Cue Owner Continuity & Single-Speaker Calibration", test_core_m79_startup_short_cue_and_calibration);
     run_case("m83: GPU/VRAM Aliases, Natural sys.top Summary & RAM Reclaim",          test_core_m83_os_gpu_spoken_top_and_ram_reclaim);
     run_case("m84: Pluggable Providers, Models, Adaptive Controls & Infer Router",   test_core_m84_pluggable_providers_models_and_infer_router);
+    run_case("m85: Long-Meeting UTF-8, Chrono Sort, Orphan Merge & Live Hub",      test_core_m85_long_meeting_utf8_sort_orphans_and_live_hub);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

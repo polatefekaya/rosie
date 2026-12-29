@@ -43,6 +43,30 @@ static const RosieHubActionMeta kChatActions[] = {
     }
 };
 
+static const RosieHubActionMeta kMeetingLiveActions[] = {
+    {
+        ROSIE_HUB_ACT_MEETING_LIVE,
+        ROSIE_HUB_PILLAR_MEETING,
+        "Live Meeting",
+        "Open active meeting controls",
+        false
+    },
+    {
+        ROSIE_HUB_ACT_MEETING_SUBTITLES,
+        ROSIE_HUB_PILLAR_MEETING,
+        "Subtitles",
+        "Live on-screen captions",
+        false
+    },
+    {
+        ROSIE_HUB_ACT_MEETING_VAULT,
+        ROSIE_HUB_PILLAR_MEETING,
+        "Vault",
+        "Past meetings",
+        false
+    }
+};
+
 static const RosieHubActionMeta kMeetingActions[] = {
     {
         ROSIE_HUB_ACT_MEETING_START,
@@ -184,6 +208,23 @@ const RosieHubActionMeta *rosie_hub_pillar_action(RosieHubPillar pillar, size_t 
     return &pm->actions[idx];
 }
 
+size_t rosie_hub_pillar_action_count_for(const RosieHubNavState *nav, RosieHubPillar pillar) {
+    if (pillar == ROSIE_HUB_PILLAR_MEETING && nav && nav->meeting_active) {
+        return ROSIE_ARRAY_LEN(kMeetingLiveActions);
+    }
+    return rosie_hub_pillar_action_count(pillar);
+}
+
+const RosieHubActionMeta *rosie_hub_pillar_action_for(const RosieHubNavState *nav,
+                                                      RosieHubPillar pillar,
+                                                      size_t idx) {
+    if (pillar == ROSIE_HUB_PILLAR_MEETING && nav && nav->meeting_active) {
+        if (idx >= ROSIE_ARRAY_LEN(kMeetingLiveActions)) return NULL;
+        return &kMeetingLiveActions[idx];
+    }
+    return rosie_hub_pillar_action(pillar, idx);
+}
+
 const RosieHubActionMeta *rosie_hub_action_meta(RosieHubActionId id) {
     for (size_t p = 0u; p < (size_t)ROSIE_HUB_PILLAR_COUNT; p++) {
         for (size_t a = 0u; a < kPillars[p].action_count; a++) {
@@ -191,6 +232,9 @@ const RosieHubActionMeta *rosie_hub_action_meta(RosieHubActionId id) {
                 return &kPillars[p].actions[a];
             }
         }
+    }
+    for (size_t a = 0u; a < ROSIE_ARRAY_LEN(kMeetingLiveActions); a++) {
+        if (kMeetingLiveActions[a].id == id) return &kMeetingLiveActions[a];
     }
     return NULL;
 }
@@ -239,7 +283,7 @@ RosieHubBackAction rosie_hub_nav_back(RosieHubNavState *nav, bool in_edit_mode) 
         if ((int)nav->selected_pillar < 0 || nav->selected_pillar >= ROSIE_HUB_PILLAR_COUNT) {
             nav->selected_pillar = ROSIE_HUB_PILLAR_SETTINGS;
         }
-        size_t cnt = rosie_hub_pillar_action_count(nav->selected_pillar);
+        size_t cnt = rosie_hub_pillar_action_count_for(nav, nav->selected_pillar);
         if (cnt == 0u || nav->selected_action < 0 || (size_t)nav->selected_action >= cnt) {
             nav->selected_action = 0;
         }
@@ -257,7 +301,7 @@ void rosie_hub_nav_select_pillar(RosieHubNavState *nav, RosieHubPillar pillar) {
         nav->selected_pillar = pillar;
         nav->selected_action = 0;
     } else {
-        size_t cnt = rosie_hub_pillar_action_count(pillar);
+        size_t cnt = rosie_hub_pillar_action_count_for(nav, pillar);
         if (cnt == 0u || nav->selected_action < 0 || (size_t)nav->selected_action >= cnt) {
             nav->selected_action = 0;
         }
@@ -272,7 +316,7 @@ void rosie_hub_nav_step_pillar(RosieHubNavState *nav, int delta) {
 
 void rosie_hub_nav_step_action(RosieHubNavState *nav, int delta) {
     if (!nav) return;
-    size_t cnt = rosie_hub_pillar_action_count(nav->selected_pillar);
+    size_t cnt = rosie_hub_pillar_action_count_for(nav, nav->selected_pillar);
     if (cnt == 0u) {
         nav->selected_action = 0;
         return;
@@ -280,10 +324,22 @@ void rosie_hub_nav_step_action(RosieHubNavState *nav, int delta) {
     nav->selected_action = wrap_index(nav->selected_action, delta, (int)cnt);
 }
 
+void rosie_hub_nav_set_meeting_active(RosieHubNavState *nav, bool active) {
+    if (!nav) return;
+    bool changed = (nav->meeting_active != active);
+    nav->meeting_active = active;
+    if (changed && nav->selected_pillar == ROSIE_HUB_PILLAR_MEETING) {
+        size_t cnt = rosie_hub_pillar_action_count_for(nav, ROSIE_HUB_PILLAR_MEETING);
+        if (cnt == 0u || nav->selected_action < 0 || (size_t)nav->selected_action >= cnt) {
+            nav->selected_action = 0;
+        }
+    }
+}
+
 RosieHubActionId rosie_hub_nav_current_action(const RosieHubNavState *nav) {
     if (!nav || nav->selected_action < 0) return ROSIE_HUB_ACT_NONE;
-    const RosieHubActionMeta *am = rosie_hub_pillar_action(nav->selected_pillar,
-                                                           (size_t)nav->selected_action);
+    const RosieHubActionMeta *am = rosie_hub_pillar_action_for(nav, nav->selected_pillar,
+                                                               (size_t)nav->selected_action);
     return am ? am->id : ROSIE_HUB_ACT_NONE;
 }
 
@@ -472,6 +528,35 @@ bool rosie_hub_status_refresh(RosieHubStatus    *st,
         st->iot_device_count = iot_cfg.device_count;
     }
     rosie_iot_config_clear(&iot_cfg);
+
+    /* 3b. Inspect live meeting runtime status (`meeting_status.json`). */
+    {
+        char *rdir = rosie_user_runtime_dir();
+        if (rdir && *rdir) {
+            char *ms_path = rosie_fs_join3(rdir, "rosie", "meeting_status.json");
+            if (ms_path && rosie_fs_exists(ms_path)) {
+                char *ms_raw = rosie_fs_read_file(ms_path, NULL);
+                if (ms_raw) {
+                    bool act = (strstr(ms_raw, "\"active\":true") != NULL ||
+                                strstr(ms_raw, "\"active\": true") != NULL);
+                    bool sum = (strstr(ms_raw, "\"summarizing\":true") != NULL ||
+                                strstr(ms_raw, "\"summarizing\": true") != NULL);
+                    bool pzd = (strstr(ms_raw, "\"paused\":true") != NULL ||
+                                strstr(ms_raw, "\"paused\": true") != NULL);
+                    int64_t el = 0, segs = 0;
+                    (void)rosie_json_extract_int64(ms_raw, "elapsed_ms", &el);
+                    (void)rosie_json_extract_int64(ms_raw, "segments", &segs);
+                    st->meeting_active     = act || sum;
+                    st->meeting_paused     = pzd;
+                    st->meeting_elapsed_ms = el > 0 ? el : 0;
+                    st->meeting_segments   = segs > 0 ? (size_t)segs : 0u;
+                    free(ms_raw);
+                }
+            }
+            free(ms_path);
+        }
+        free(rdir);
+    }
 
     /* 4. Format quiet 1-line status whisper. */
     format_status_whisper(st);

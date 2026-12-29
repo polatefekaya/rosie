@@ -381,6 +381,52 @@ size_t rosie_utf8_strlen(const char *s) {
     return count;
 }
 
+size_t rosie_utf8_truncate_inplace(char *s, size_t max_bytes) {
+    if (!s) return 0u;
+    size_t len = strlen(s);
+    if (len <= max_bytes) {
+        /* Even when within max_bytes, trim any trailing truncated lead/continuation sequence. */
+        size_t pos = 0u;
+        while (pos < len) {
+            unsigned char b = (unsigned char)s[pos];
+            size_t clen = 1u;
+            if (b < 0x80u) clen = 1u;
+            else if ((b & 0xE0u) == 0xC0u) clen = 2u;
+            else if ((b & 0xF0u) == 0xE0u) clen = 3u;
+            else if ((b & 0xF8u) == 0xF0u) clen = 4u;
+            else break;
+            if (pos + clen > len) break;
+            bool ok = true;
+            for (size_t k = 1u; k < clen; k++) {
+                if (((unsigned char)s[pos + k] & 0xC0u) != 0x80u) { ok = false; break; }
+            }
+            if (!ok) break;
+            pos += clen;
+        }
+        s[pos] = '\0';
+        return pos;
+    }
+    size_t pos = 0u;
+    while (pos < max_bytes) {
+        unsigned char b = (unsigned char)s[pos];
+        size_t clen = 1u;
+        if (b < 0x80u) clen = 1u;
+        else if ((b & 0xE0u) == 0xC0u) clen = 2u;
+        else if ((b & 0xF0u) == 0xE0u) clen = 3u;
+        else if ((b & 0xF8u) == 0xF0u) clen = 4u;
+        else break;
+        if (pos + clen > max_bytes) break;
+        bool ok = true;
+        for (size_t k = 1u; k < clen; k++) {
+            if (((unsigned char)s[pos + k] & 0xC0u) != 0x80u) { ok = false; break; }
+        }
+        if (!ok) break;
+        pos += clen;
+    }
+    s[pos] = '\0';
+    return pos;
+}
+
 /* Locale-independent Unicode lowercase covering ASCII, Latin-1, Turkish, Central European, Cyrillic. */
 uint32_t rosie_unichar_tolower(uint32_t cp) {
     if (cp >= 'A' && cp <= 'Z') return cp + 32;

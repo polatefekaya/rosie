@@ -106,7 +106,12 @@ static const RosieOsVerbSpec k_os_verbs[] = {
 
 static const RosieOsVerbSpec *find_verb_spec(const char *verb) {
     if (!verb || !*verb) return NULL;
-    /* Universal natural telemetry aliases (prevents LLM verb-name guesses from failing!) */
+    char prefixed[64];
+    if (strncmp(verb, "sys.", 4u) != 0) {
+        snprintf(prefixed, sizeof(prefixed), "sys.%.58s", verb);
+        verb = prefixed;
+    }
+    /* Universal natural telemetry & service aliases (prevents LLM verb-name guesses from failing!) */
     if (rosie_str_ieq(verb, "sys.vram") || rosie_str_ieq(verb, "sys.gpu.vram") ||
         rosie_str_ieq(verb, "sys.gpu.status") || rosie_str_ieq(verb, "sys.gpu_vram") ||
         rosie_str_ieq(verb, "sys.gpu.memory") || rosie_str_ieq(verb, "sys.gpu.info")) {
@@ -115,6 +120,12 @@ static const RosieOsVerbSpec *find_verb_spec(const char *verb) {
                rosie_str_ieq(verb, "sys.mem") || rosie_str_ieq(verb, "sys.cpu") ||
                rosie_str_ieq(verb, "sys.status")) {
         verb = "sys.health";
+    } else if (rosie_str_ieq(verb, "sys.service.status") || rosie_str_ieq(verb, "sys.services.status")) {
+        verb = "sys.svc.status";
+    } else if (rosie_str_ieq(verb, "sys.service.list") || rosie_str_ieq(verb, "sys.services.list")) {
+        verb = "sys.svc.list";
+    } else if (rosie_str_ieq(verb, "sys.service.logs")) {
+        verb = "sys.svc.logs";
     }
     for (size_t i = 0u; i < ROSIE_ARRAY_LEN(k_os_verbs); i++) {
         if (rosie_str_ieq(verb, k_os_verbs[i].verb)) return &k_os_verbs[i];
@@ -1020,19 +1031,25 @@ static bool lx_exec_verb(void *ctx,
                     return true;
                 }
             } else if (rosie_str_ieq(verb, "sys.win.focus") && arg1[0]) {
-                char sel[160];
+                char sel[160], lua[220];
                 snprintf(sel, sizeof(sel), "class:^(?i).*%s.*$", arg1);
-                const char *argv[] = { "hyprctl", "dispatch", "focuswindow", sel, NULL };
-                if (ctrl_run_argv(argv, 2000, &ec, out, sizeof(out)) && ec == 0) {
+                snprintf(lua, sizeof(lua), "hl.dsp.focus({ window = \"class:%s\" })", arg1);
+                const char *argv_lua[] = { "hyprctl", "dispatch", lua, NULL };
+                const char *argv_leg[] = { "hyprctl", "dispatch", "focuswindow", sel, NULL };
+                if ((ctrl_run_argv(argv_lua, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error")) ||
+                    (ctrl_run_argv(argv_leg, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error"))) {
                     snprintf(res->summary, sizeof(res->summary), "Focused %s.", arg1);
                     res->ok = true;
                     return true;
                 }
             } else if (rosie_str_ieq(verb, "sys.win.close") && arg1[0]) {
-                char sel[160];
+                char sel[160], lua[220];
                 snprintf(sel, sizeof(sel), "class:^(?i).*%s.*$", arg1);
-                const char *argv[] = { "hyprctl", "dispatch", "closewindow", sel, NULL };
-                if (ctrl_run_argv(argv, 2000, &ec, out, sizeof(out)) && ec == 0) {
+                snprintf(lua, sizeof(lua), "hl.dsp.close({ window = \"class:%s\" })", arg1);
+                const char *argv_lua[] = { "hyprctl", "dispatch", lua, NULL };
+                const char *argv_leg[] = { "hyprctl", "dispatch", "closewindow", sel, NULL };
+                if ((ctrl_run_argv(argv_lua, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error")) ||
+                    (ctrl_run_argv(argv_leg, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error"))) {
                     snprintf(res->summary, sizeof(res->summary), "Closed %s.", arg1);
                     res->ok = true;
                     return true;
@@ -1040,22 +1057,37 @@ static bool lx_exec_verb(void *ctx,
             } else if (rosie_str_ieq(verb, "sys.win.workspace") && arg1[0]) {
                 const char *harg = rosie_str_ieq(arg1, "next") ? "+1"
                                  : (rosie_str_ieq(arg1, "prev") ? "-1" : arg1);
-                const char *argv[] = { "hyprctl", "dispatch", "workspace", harg, NULL };
-                if (ctrl_run_argv(argv, 2000, &ec, out, sizeof(out)) && ec == 0) {
+                char lua[96];
+                int wnum = atoi(arg1);
+                if (wnum > 0) snprintf(lua, sizeof(lua), "hl.dsp.focus({ workspace = %d })", wnum);
+                else snprintf(lua, sizeof(lua), "hl.dsp.focus({ workspace = \"%s\" })",
+                              rosie_str_ieq(arg1, "next") ? "m+1" : (rosie_str_ieq(arg1, "prev") ? "m-1" : harg));
+                const char *argv_lua[] = { "hyprctl", "dispatch", lua, NULL };
+                const char *argv_leg[] = { "hyprctl", "dispatch", "workspace", harg, NULL };
+                if ((ctrl_run_argv(argv_lua, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error")) ||
+                    (ctrl_run_argv(argv_leg, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error"))) {
                     snprintf(res->summary, sizeof(res->summary), "Switched to workspace %s.", arg1);
                     res->ok = true;
                     return true;
                 }
             } else if (rosie_str_ieq(verb, "sys.win.move_workspace") && arg1[0]) {
-                const char *argv[] = { "hyprctl", "dispatch", "movetoworkspace", arg1, NULL };
-                if (ctrl_run_argv(argv, 2000, &ec, out, sizeof(out)) && ec == 0) {
+                char lua[96];
+                int wnum = atoi(arg1);
+                if (wnum > 0) snprintf(lua, sizeof(lua), "hl.dsp.move_to_workspace(%d)", wnum);
+                else snprintf(lua, sizeof(lua), "hl.dsp.move_to_workspace(\"%s\")", arg1);
+                const char *argv_lua[] = { "hyprctl", "dispatch", lua, NULL };
+                const char *argv_leg[] = { "hyprctl", "dispatch", "movetoworkspace", arg1, NULL };
+                if ((ctrl_run_argv(argv_lua, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error")) ||
+                    (ctrl_run_argv(argv_leg, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error"))) {
                     snprintf(res->summary, sizeof(res->summary), "Moved window to workspace %s.", arg1);
                     res->ok = true;
                     return true;
                 }
             } else if (rosie_str_ieq(verb, "sys.win.fullscreen")) {
-                const char *argv[] = { "hyprctl", "dispatch", "fullscreen", "1", NULL };
-                if (ctrl_run_argv(argv, 2000, &ec, out, sizeof(out)) && ec == 0) {
+                const char *argv_lua[] = { "hyprctl", "dispatch", "hl.dsp.fullscreen(1)", NULL };
+                const char *argv_leg[] = { "hyprctl", "dispatch", "fullscreen", "1", NULL };
+                if ((ctrl_run_argv(argv_lua, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error")) ||
+                    (ctrl_run_argv(argv_leg, 2000, &ec, out, sizeof(out)) && ec == 0 && !strstr(out, "error"))) {
                     rosie_strlcpy(res->summary, "Toggled fullscreen.", sizeof(res->summary));
                     res->ok = true;
                     return true;

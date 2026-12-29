@@ -1748,8 +1748,80 @@ size_t rosie_spk_session_recluster(RosieSpkSession *s, const RosieSpeakerVault *
     /* Compute clean quality-weighted centroid for each canonical cluster 1..k_clusters */
     float cents[ROSIE_SPK_MAX_CLUSTERS * 4][ROSIE_SPK_MAX_DIM];
     bool  has_cent[ROSIE_SPK_MAX_CLUSTERS * 4] = {0};
+    size_t c_counts[ROSIE_SPK_MAX_CLUSTERS * 4] = {0};
     for (int k = 0; k < k_clusters; k++) {
         has_cent[k] = compute_cluster_centroid(s, k + 1, cents[k]);
+    }
+    for (size_t i = 0u; i < n; i++) {
+        int c = s->obs[idx[i]].cluster_id;
+        if (c >= 1 && c <= k_clusters) c_counts[c - 1]++;
+    }
+
+    /* Post-AHC micro-cluster consolidation: absorb tiny unlocked noisy remote fragments
+     * (<= 3 turns AND < 3% of clean remote turns) into their closest major cluster (>= 8 turns)
+     * so 1.5h calls don't leave stray 1-word "Speaker 2..12" shards while preserving real speakers! */
+    if (n >= 16u && k_clusters > 1) {
+        size_t major_count = 0u;
+        size_t major_obs = 0u;
+        for (int k = 0; k < k_clusters; k++) {
+            if (has_cent[k] && c_counts[k] >= 8u) {
+                major_count++;
+                major_obs += c_counts[k];
+            }
+        }
+        if (major_count > 0u) {
+            bool single_dom = (major_count == 1u && (double)major_obs >= 0.85 * (double)n);
+            float orphan_min_sim = single_dom ? 0.24f : 0.34f;
+            int remap[ROSIE_SPK_MAX_CLUSTERS * 4];
+            bool any_absorbed = false;
+            for (int k = 0; k < k_clusters; k++) remap[k] = k + 1;
+
+            for (int k = 0; k < k_clusters; k++) {
+                if (!has_cent[k] || locked_for_cid[k] > 0) continue;
+                bool is_orphan = (c_counts[k] == 1u) ||
+                                 (c_counts[k] >= 2u && c_counts[k] <= 3u && (double)c_counts[k] < 0.05 * (double)n);
+                if (!is_orphan) continue;
+
+                int best_maj = -1;
+                float best_sim = -2.0f;
+                for (int m = 0; m < k_clusters; m++) {
+                    if (m == k || !has_cent[m] || c_counts[m] < 8u) continue;
+                    float sv = rosie_spk_cosine(cents[k], cents[m], s->dim);
+                    if (sv > best_sim) { best_sim = sv; best_maj = m; }
+                }
+                if (best_maj >= 0 && best_sim >= orphan_min_sim) {
+                    remap[k] = best_maj + 1;
+                    any_absorbed = true;
+                }
+            }
+            if (any_absorbed) {
+                /* Re-compact surviving cluster IDs in chronological order of first appearance (1..K') */
+                int compact[ROSIE_SPK_MAX_CLUSTERS * 4];
+                int new_locked[ROSIE_SPK_MAX_CLUSTERS * 4];
+                memset(compact, 0, sizeof(compact));
+                memset(new_locked, 0, sizeof(new_locked));
+                int new_k = 0;
+                for (size_t i = 0u; i < n; i++) {
+                    int old_c = s->obs[idx[i]].cluster_id;
+                    int dst_c = (old_c >= 1 && old_c <= k_clusters) ? remap[old_c - 1] : old_c;
+                    if (dst_c < 1 || dst_c > k_clusters) dst_c = 1;
+                    if (compact[dst_c - 1] == 0) {
+                        new_k++;
+                        compact[dst_c - 1] = new_k;
+                        new_locked[new_k - 1] = locked_for_cid[dst_c - 1];
+                    }
+                    s->obs[idx[i]].cluster_id = compact[dst_c - 1];
+                    if (new_locked[compact[dst_c - 1] - 1] > 0) {
+                        s->obs[idx[i]].locked_group = new_locked[compact[dst_c - 1] - 1];
+                    }
+                }
+                k_clusters = new_k;
+                memcpy(locked_for_cid, new_locked, sizeof(locked_for_cid));
+                for (int k = 0; k < k_clusters; k++) {
+                    has_cent[k] = compute_cluster_centroid(s, k + 1, cents[k]);
+                }
+            }
+        }
     }
 
     /* Assign overlap/short observations to their nearest canonical cluster */

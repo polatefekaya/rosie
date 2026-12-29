@@ -947,26 +947,52 @@ static void sse_handle_anthropic_json(SseParserState *sp, const char *json) {
     }
 }
 
+static const char *infer_skip_json_obj(const char *p) {
+    if (!p || *p != '{') return p;
+    int depth = 0;
+    bool in_str = false;
+    for (; *p; p++) {
+        if (*p == '"') {
+            int bs = 0;
+            for (const char *b = p - 1; b >= p - 64 && *b == '\\'; b--) bs++;
+            if ((bs & 1) == 0) in_str = !in_str;
+        } else if (!in_str) {
+            if (*p == '{') depth++;
+            else if (*p == '}') {
+                depth--;
+                if (depth == 0) return p + 1;
+            }
+        }
+    }
+    return p;
+}
+
 static void sse_handle_gemini_json(SseParserState *sp, const char *json) {
     const char *parts = strstr(json, "\"parts\"");
     if (!parts) return;
     const char *p = strchr(parts, '[');
     if (!p) return;
     p++;
-    while (*p) {
-        const char *obj = strchr(p, '{');
-        if (!obj) break;
+    while (*p && *p != ']') {
+        while (*p && *p != '{' && *p != ']') p++;
+        if (*p != '{') break;
+        const char *obj = p;
+        const char *end = infer_skip_json_obj(obj);
+        size_t olen = (size_t)(end - obj);
+        if (olen < 2u || olen > 65536u) { p = end; continue; }
+        char *slice = (char *)malloc(olen + 1u);
+        if (!slice) break;
+        memcpy(slice, obj, olen);
+        slice[olen] = '\0';
         bool is_thought = false;
-        (void)rosie_json_get_bool(obj, "thought", &is_thought);
+        (void)rosie_json_get_bool(slice, "thought", &is_thought);
         char tbuf[8192];
-        if (rosie_json_get_str(obj, "text", tbuf, sizeof(tbuf)) && tbuf[0]) {
+        if (rosie_json_get_str(slice, "text", tbuf, sizeof(tbuf)) && tbuf[0]) {
             if (is_thought) ts_emit_think(&sp->ts, tbuf, strlen(tbuf));
             else rosie_think_stream_feed(&sp->ts, tbuf, strlen(tbuf));
         }
-        /* Advance past this part object safely */
-        const char *next = strchr(obj + 1, '}');
-        if (!next) break;
-        p = next + 1;
+        free(slice);
+        p = end;
     }
 }
 
@@ -1483,6 +1509,21 @@ bool rosie_infer_probe_model(RosieInferRouter *rt,
     if (!m) {
         rosie_strlcpy(out->note, "model not found", sizeof(out->note));
         return false;
+    }
+    const RosieProvider *pr = rosie_model_registry_find_provider_c(&rt->reg, m->provider_id);
+    if (pr && pr->driver == ROSIE_DRV_LOCAL_LLAMACPP && !rt->local_fn) {
+        out->ok           = true;
+        out->streaming_ok = true;
+        out->vision_ok    = (rosie_model_effective_caps(m) & ROSIE_MCAP_VISION) != 0u;
+        out->thinking_ok  = (rosie_model_effective_caps(m) & ROSIE_MCAP_THINKING) != 0u;
+        snprintf(out->note, sizeof(out->note), "Local ready · %.110s%s",
+                 m->model_id[0] ? m->model_id : "auto",
+                 out->vision_ok ? " · Vision" : "");
+        m->probed        = true;
+        m->last_probe_ok = true;
+        m->last_ttft_ms  = 0;
+        rosie_strlcpy(m->last_probe_note, out->note, sizeof(m->last_probe_note));
+        return true;
     }
 
     RosieInferRequest req;

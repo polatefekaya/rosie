@@ -2854,7 +2854,9 @@ static void *agent_worker_main(void *arg) {
                     }
                 }
                 if (tx >= 0 && ty >= 0 && a->host.input && a->host.input->click) {
+                    if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, tx, ty);
                     ok = a->host.input->click(tx, ty, is_right ? 3 : 1, !is_right);
+                    if (ok && a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, tx, ty);
                     if (ok) {
                         ag_mutex_lock(&a->mu);
                         if (strcmp(chan, "Vision") == 0) a->snap.vision_hits++;
@@ -2884,6 +2886,7 @@ static void *agent_worker_main(void *arg) {
                 if (resolve_point_or_vision(a, scene, from_spec, &x1, &y1) &&
                     resolve_point_or_vision(a, scene, act.arg2, &x2, &y2) &&
                     a->host.input && (a->host.input->drag_ex || a->host.input->drag)) {
+                    if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, x1, y1);
                     if (a->host.input->drag_ex && (dbtn != 1 || dmod[0] != '\0')) {
                         ok = a->host.input->drag_ex(x1, y1, x2, y2, dbtn, dmod[0] ? dmod : NULL, 280u);
                     } else if (a->host.input->drag) {
@@ -2891,6 +2894,7 @@ static void *agent_worker_main(void *arg) {
                     } else {
                         ok = a->host.input->drag_ex(x1, y1, x2, y2, dbtn, dmod[0] ? dmod : NULL, 260u);
                     }
+                    if (ok && a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, x2, y2);
                     if (ok) {
                         ag_mutex_lock(&a->mu);
                         a->snap.vision_hits++;
@@ -3020,7 +3024,9 @@ static void *agent_worker_main(void *arg) {
                         chan = "A11y";
                         ok = true;
                     } else if (a->host.input && a->host.input->click) {
+                        if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, cx, cy);
                         ok = a->host.input->click(cx, cy, 1, false);
+                        if (ok && a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, cx, cy);
                         via_os_ptr = ok;
                     }
                     if (ok) {
@@ -3117,7 +3123,9 @@ static void *agent_worker_main(void *arg) {
                         ok = true;
                     } else if (a->host.input && a->host.input->click) {
                         chan = "A11y";
+                        if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, cx, cy);
                         ok = a->host.input->click(cx, cy, 1, false);
+                        if (ok && a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, cx, cy);
                         via_os_ptr = ok;
                     }
                     if (ok) {
@@ -3148,15 +3156,19 @@ static void *agent_worker_main(void *arg) {
                 int32_t vx = -1, vy = -1;
                 if (a->host.visual_ground && a->host.visual_ground(a->host_ctx, act.arg1, &vx, &vy) &&
                     vx >= 0 && vy >= 0 && a->host.input && a->host.input->click) {
+                    if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, vx, vy);
                     ok = a->host.input->click(vx, vy, 1, false);
+                    if (ok && a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, vx, vy);
                     /* Milestone 25: Live post-click visual effect check + safe single runner-up retry */
                     if (ok && a->host.verify_visual_click && tier == ROSIE_TIER_1_AUTO) {
                         int32_t rx = -1, ry = -1;
                         if (!a->host.verify_visual_click(a->host_ctx, vx, vy, &rx, &ry) &&
                             rx >= 0 && ry >= 0 && (rx != vx || ry != vy)) {
+                            if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, rx, ry);
                             if (a->host.input->click(rx, ry, 1, false)) {
                                 vx = rx;
                                 vy = ry;
+                                if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, vx, vy);
                             }
                         }
                     }
@@ -3270,7 +3282,11 @@ static void *agent_worker_main(void *arg) {
                     } else {
                         if (act.a11y_id >= 1u && act.a11y_id <= scene->n_nodes && a->host.input && a->host.input->click) {
                             const RosieSceneNode *n = &scene->nodes[act.a11y_id - 1u];
-                            a->host.input->click(n->rect.x + n->rect.w / 2, n->rect.y + n->rect.h / 2, 1, false);
+                            int32_t tx_c = n->rect.x + n->rect.w / 2;
+                            int32_t ty_c = n->rect.y + n->rect.h / 2;
+                            if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, tx_c, ty_c);
+                            a->host.input->click(tx_c, ty_c, 1, false);
+                            if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, tx_c, ty_c);
                             agent_sleep(a, 80u);
                         }
                         ok = a->host.input && a->host.input->type_utf8 && a->host.input->type_utf8(txt);
@@ -3307,7 +3323,9 @@ static void *agent_worker_main(void *arg) {
                     a->snap.bridge_hits++;
                     ag_mutex_unlock(&a->mu);
                 } else {
+                    if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, 640, 400);
                     ok = a->host.input && a->host.input->scroll && a->host.input->scroll(640, 400, 0, act.scroll_dy);
+                    if (ok && a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, 640, 400);
                 }
                 if (ok) mutates_ui = true;
                 break;
@@ -3328,7 +3346,9 @@ static void *agent_worker_main(void *arg) {
                 snprintf(step_desc, sizeof(step_desc), "Scroll %s at %.44s (%d,%d)",
                          dy < 0 ? "up" : "down", act.arg1[0] ? act.arg1 : "pane", sx, sy);
                 if (sx >= 0 && sy >= 0 && a->host.input && a->host.input->scroll) {
+                    if (a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, sx, sy);
                     ok = a->host.input->scroll(sx, sy, 0, dy);
+                    if (ok && a->host.note_synthetic_pointer) a->host.note_synthetic_pointer(a->host_ctx, sx, sy);
                     if (ok) {
                         ag_mutex_lock(&a->mu);
                         if (strcmp(chan, "Vision") == 0) a->snap.vision_hits++;

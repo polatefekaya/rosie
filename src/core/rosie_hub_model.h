@@ -58,6 +58,7 @@ typedef enum {
     ROSIE_HUB_ACT_CHAT_INCOGNITO,
 
     /* Meeting */
+    ROSIE_HUB_ACT_MEETING_LIVE,
     ROSIE_HUB_ACT_MEETING_START,
     ROSIE_HUB_ACT_MEETING_SYSTEM,
     ROSIE_HUB_ACT_MEETING_SUBTITLES,
@@ -100,6 +101,7 @@ typedef struct {
     int            selected_action;
     bool           started_in_settings;
     bool           settings_system_tab; /* false = Rosie Settings, true = System Engine Settings */
+    bool           meeting_active;      /* live meeting ongoing -> Meeting pillar shows Live Meeting */
 } RosieHubNavState;
 
 /* Initialize Game-UI navigation state (`start_in_settings == false` opens on Hub Home). */
@@ -121,6 +123,7 @@ RosieHubBackAction rosie_hub_nav_back(RosieHubNavState *nav, bool in_edit_mode);
 void             rosie_hub_nav_select_pillar(RosieHubNavState *nav, RosieHubPillar pillar);
 void             rosie_hub_nav_step_pillar(RosieHubNavState *nav, int delta);
 void             rosie_hub_nav_step_action(RosieHubNavState *nav, int delta);
+void             rosie_hub_nav_set_meeting_active(RosieHubNavState *nav, bool active);
 RosieHubActionId rosie_hub_nav_current_action(const RosieHubNavState *nav);
 
 /* ---------- 2. Home Menu Pillar & Action Metadata Registry ---------- */
@@ -129,6 +132,8 @@ size_t                    rosie_hub_pillar_count(void);
 const RosieHubPillarMeta *rosie_hub_pillar_meta(RosieHubPillar pillar);
 size_t                    rosie_hub_pillar_action_count(RosieHubPillar pillar);
 const RosieHubActionMeta *rosie_hub_pillar_action(RosieHubPillar pillar, size_t idx);
+size_t                    rosie_hub_pillar_action_count_for(const RosieHubNavState *nav, RosieHubPillar pillar);
+const RosieHubActionMeta *rosie_hub_pillar_action_for(const RosieHubNavState *nav, RosieHubPillar pillar, size_t idx);
 const RosieHubActionMeta *rosie_hub_action_meta(RosieHubActionId id);
 
 /* ---------- 3. Fast Cached Hub Status & Quiet 1-Line Whisper ---------- */
@@ -160,6 +165,12 @@ typedef struct {
     bool            auto_hush;
     bool            quiet_hours;
     int             idle_lock_min;
+
+    /* Live meeting runtime status (from meeting_status.json) */
+    bool            meeting_active;
+    bool            meeting_paused;
+    int64_t         meeting_elapsed_ms;
+    size_t          meeting_segments;
 
     /* Quiet 1-line status whisper (e.g. "You · Owner", "Incognito · You", "Audit Alert · You") */
     char            whisper[192];

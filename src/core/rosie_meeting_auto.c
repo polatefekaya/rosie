@@ -29,7 +29,7 @@ void rosie_slide_watcher_init(RosieSlideWatcher *w) {
     if (!w) return;
     memset(w, 0, sizeof(*w));
     w->last_fire_ms    = -1000000;
-    w->max_auto_slides = 12;
+    w->max_auto_slides = 48;
     w->cooldown_ms     = 25000;
 }
 
@@ -259,6 +259,7 @@ RosieMomentKind rosie_moment_watcher_eval(RosieMomentWatcher *mw,
     /* Prefix dedupe guard so repeated re-transcriptions never fire twice */
     char sig[64];
     rosie_strlcpy(sig, text, sizeof(sig));
+    rosie_utf8_truncate_inplace(sig, sizeof(sig) - 1u);
     if (mw->last_sig[0] && strcmp(mw->last_sig, sig) == 0) return ROSIE_MOMENT_NONE;
 
     mw->last_moment_ms = offset_ms;
@@ -266,10 +267,17 @@ RosieMomentKind rosie_moment_watcher_eval(RosieMomentWatcher *mw,
     rosie_strlcpy(mw->last_sig, sig, sizeof(mw->last_sig));
 
     if (label_out && label_cap > 0u) {
-        snprintf(label_out, label_cap, "★ %s (%s): %.180s",
+        char snippet[192];
+        size_t tlen = strlen(text);
+        rosie_strlcpy(snippet, text, sizeof(snippet));
+        size_t kept = rosie_utf8_truncate_inplace(snippet, 180u);
+        bool trimmed = (kept < tlen);
+        snprintf(label_out, label_cap, "★ %s (%s): %s%s",
                  rosie_moment_kind_name(kind),
                  (speaker && *speaker) ? speaker : "Speaker",
-                 text);
+                 snippet,
+                 trimmed ? "…" : "");
+        rosie_utf8_truncate_inplace(label_out, label_cap - 1u);
     }
     return kind;
 }

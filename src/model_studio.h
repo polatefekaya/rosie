@@ -11,6 +11,9 @@
 
 #include <gtk/gtk.h>
 
-void rosie_model_studio_open(GtkWindow *parent, const VoxConfig *cfg);
+typedef void (*RosieModelStudioCloseCb)(void *userdata);
+
+void rosie_model_studio_open(GtkApplication *app, const VoxConfig *cfg,
+                             RosieModelStudioCloseCb on_close, void *on_close_ud);
 
 #endif /* ROSIE_MODEL_STUDIO_H */
