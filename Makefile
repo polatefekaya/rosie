@@ -52,8 +52,9 @@ CU_WL_GEN_C  := build/gen/ext-foreign-toplevel-list-v1-protocol.c \
 CU_GEN_DEPS  := $(CU_WL_GEN_H) $(CU_WL_GEN_C) $(CU_VK_SPV_H)
 EXTRA_CFLAGS += -Ibuild/gen
 
-ifeq ($(LLM_BACKEND),openai)
-  PKGS += libcurl
+ifeq ($(shell pkg-config --exists libcurl && echo yes),yes)
+  PKGS         += libcurl
+  EXTRA_CFLAGS += -DROSIE_HAS_CURL=1
 endif
 
 NEED_LLAMA := 0
@@ -231,6 +232,9 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_vault_rag.c \
              src/core/rosie_iot.c \
              src/core/rosie_action_bus.c \
+             src/core/rosie_http.c \
+             src/core/rosie_model_registry.c \
+             src/core/rosie_infer.c \
              src/core/rosie_hub_model.c \
              src/core/rosie_runtime.c \
              src/core/rosie_chat.c \
@@ -256,6 +260,7 @@ SRCS := $(CORE_SRCS) \
         src/mascot_lab.c \
         src/picker.c \
         src/settings.c \
+        src/model_studio.c \
         src/meeting.c \
         src/meeting_hud.c \
         src/meeting_vault.c \
@@ -722,7 +727,7 @@ WIN_NET_CFLAGS := $(if $(wildcard build/win32-deps/include/mbedtls/ssl.h),-DROSI
                   $(if $(wildcard build/win32-deps/include/opus/opus.h),-DROSIE_HAS_OPUS=1 -isystem build/win32-deps/include/opus,)
 WIN_NET_LIBS   := $(if $(wildcard build/win32-deps/lib/libmbedtls.a),-Lbuild/win32-deps/lib -lmbedtls -lmbedx509 -lmbedcrypto,) \
                   $(if $(wildcard build/win32-deps/lib/libopus.a),-Lbuild/win32-deps/lib -lopus,) \
-                  -lws2_32 -lbcrypt -ladvapi32 -lcrypt32
+                  -lwinhttp -lws2_32 -lbcrypt -ladvapi32 -lcrypt32
 WIN_CFLAGS := -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Werror=implicit-function-declaration \
               -Isrc $(WIN_ORT_INC) $(WIN_NET_CFLAGS) -O2 -DROSIE_DEFAULT_POSITION=\"$(DEFAULT_POSITION)\" \
               -DROSIE_DEFAULT_PALETTE=\"$(DEFAULT_PALETTE)\" \

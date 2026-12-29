@@ -6,6 +6,7 @@ import android.os.Looper
 import android.os.SystemClock
 import dev.rosie.android.data.ChatSessionStore
 import dev.rosie.android.data.CompanionSyncParser
+import dev.rosie.android.data.ModelRegistrySnap
 import dev.rosie.android.data.PrefsBacking
 import dev.rosie.android.data.ServerSettingsSnap
 import dev.rosie.android.data.SmartHomeStore
@@ -84,6 +85,8 @@ class RosieSessionHub(context: Context) {
     var cfg: RosieConfigData = prefs.load()
         private set
     var serverSettings: ServerSettingsSnap = ServerSettingsSnap()
+        private set
+    var modelRegistry: ModelRegistrySnap = ModelRegistrySnap()
         private set
     var connected: Boolean = false
         private set
@@ -395,6 +398,7 @@ class RosieSessionHub(context: Context) {
         smartHomeStore.syncFromServer(bundle.iotBridge, bundle.iotDevices)
         voiceProfileStore.syncFromServer(bundle.profiles, bundle.activeSpeaker)
         serverSettings = bundle.settings
+        modelRegistry = bundle.modelRegistry
 
         // Keep local vault overview populated when user hasn't run a specific search yet
         if (vaultStore.lastQuery.isBlank() && bundle.vaultOverview.isNotBlank()) {
@@ -869,6 +873,57 @@ class RosieSessionHub(context: Context) {
         setMascot(MascotState.ALERT, "Panic lock active")
         for (o in observers) o.onToast("Panic lock active")
     }
+
+    fun addProviderTemplate(templateId: String, name: String, apiKey: String) {
+        if (!connected) return
+        val id = client.sendVaultQuery("@op:provider_template|${cleanPipe(templateId)}|${cleanPipe(name)}|${cleanPipe(apiKey)}")
+        if (id > 0) pendingRpc[id] = RpcKind.OP
+    }
+
+    fun saveModelSpec(id: String, displayName: String, providerId: String, wireModelId: String) {
+        if (!connected) return
+        val rid = client.sendVaultQuery("@op:model_save|${cleanPipe(id)}|${cleanPipe(displayName)}|${cleanPipe(providerId)}|${cleanPipe(wireModelId)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.OP
+    }
+
+    fun rebindModelProvider(modelId: String, newProviderId: String) {
+        if (!connected) return
+        val rid = client.sendVaultQuery("@op:model_rebind|${cleanPipe(modelId)}|${cleanPipe(newProviderId)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.OP
+    }
+
+    fun updateModelControl(modelId: String, key: String, value: String) {
+        if (!connected) return
+        val rid = client.sendVaultQuery("@op:model_ctrl|${cleanPipe(modelId)}|${cleanPipe(key)}|${cleanPipe(value)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.OP
+    }
+
+    fun probeModel(modelId: String, testVision: Boolean = false) {
+        if (!connected) return
+        val rid = client.sendVaultQuery("@op:model_probe|${cleanPipe(modelId)}|${if (testVision) "1" else "0"}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.OP
+    }
+
+    fun deleteModelSpec(modelId: String) {
+        if (!connected) return
+        val rid = client.sendVaultQuery("@op:model_delete|${cleanPipe(modelId)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.OP
+    }
+
+    fun deleteProvider(providerId: String) {
+        if (!connected) return
+        val rid = client.sendVaultQuery("@op:provider_delete|${cleanPipe(providerId)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.OP
+    }
+
+    fun setRoleBinding(role: String, primaryModelId: String, fallbackIds: List<String> = emptyList(), overrideThinking: String = "inherit") {
+        if (!connected) return
+        val fb = fallbackIds.joinToString(",") { cleanPipe(it) }
+        val rid = client.sendVaultQuery("@op:bind_set|${cleanPipe(role)}|${cleanPipe(primaryModelId)}|$fb|${cleanPipe(overrideThinking)}")
+        if (rid > 0) pendingRpc[rid] = RpcKind.OP
+    }
+
+    private fun cleanPipe(s: String): String = s.replace("|", "").replace("\n", " ").trim()
 
     fun syncLanguageToServer(lang: String) {
         updateConfig { it.copy(lang = lang) }

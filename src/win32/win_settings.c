@@ -25,6 +25,7 @@
 #include "core/rosie_hub_model.h"
 #include "core/rosie_hw.h"
 #include "core/rosie_iot.h"
+#include "core/rosie_model_registry.h"
 #include "core/rosie_os_actions.h"
 #include "core/rosie_physics.h"
 #include "core/rosie_pqc.h"
@@ -91,7 +92,8 @@ enum {
     WIO_OPEN_MEETING_VAULT = (1u << 8),
     WIO_OPEN_IOT_CFG       = (1u << 9),
     WIO_ENROLL_PCM         = (1u << 10),
-    WIO_DISCOVER_IOT       = (1u << 11)
+    WIO_DISCOVER_IOT       = (1u << 11),
+    WIO_OPEN_MODELS_CFG    = (1u << 12)
 };
 
 typedef enum { WOPT_BOOL = 0, WOPT_SLIDER, WOPT_CHOICE, WOPT_ACTION } WinOptKind;
@@ -104,7 +106,7 @@ typedef enum {
     WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_TRAILING_SPACE, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
     WOID_PRIV_INCOGNITO, WOID_PRIV_AUTO_HUSH, WOID_PRIV_IDLE_LOCK, WOID_PRIV_QUIET_HOURS, WOID_PRIV_VAULT_PRIV, WOID_PRIV_VAULT_SHARED, WOID_PRIV_AUDIT_VERIFY,
     WOID_PROF_SELECT, WOID_PROF_RENAME, WOID_PROF_ENROLL, WOID_PROF_ROLE, WOID_PROF_LANG, WOID_PROF_VOICE, WOID_PROF_REMOVE,
-    WOID_HW_TIER, WOID_REMOVE_MODELS, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
+    WOID_MODEL_REGISTRY, WOID_HW_TIER, WOID_REMOVE_MODELS, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
     WOID_SRV_ENABLED, WOID_PAIR_HOST, WOID_PAIR_REMOTE, WOID_PQ_PIN, WOID_BRIDGE_TOKEN, WOID_SRV_PORT, WOID_REM_CODEC, WOID_SRV_WAKE, WOID_SRV_GAME_PAUSE, WOID_REM_FALLBACK,
     WOID_IOT_MQTT_ON, WOID_IOT_MQTT_HOST, WOID_IOT_MQTT_PORT, WOID_IOT_MQTT_PASS, WOID_IOT_HA_ON, WOID_IOT_HA_URL, WOID_IOT_HA_TOKEN, WOID_IOT_DISCOVER, WOID_IOT_DEVICES, WOID_IOT_OPEN_CFG,
 } WinOptId;
@@ -188,6 +190,7 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
     }, 7 },
     /* ---- Scope 1: System Engine Settings (indices 7..9) ---- */
     { "Model", {
+        { WOID_MODEL_REGISTRY,    "Model Studio",  WOPT_ACTION,   0.0,    0.0,   1.0, false },
         { WOID_HW_TIER,           "Model",         WOPT_CHOICE,   0.0,    3.0,   1.0, false },
         { WOID_REMOVE_MODELS,     "Remove Models", WOPT_CHOICE,   0.0,    1.0,   1.0, false },
         { WOID_CLEANUP_MODE,      "Cleanup",       WOPT_CHOICE,   0.0,    3.0,   1.0, false },
@@ -197,7 +200,7 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_IDLE_UNLOAD,       "Idle Unload",   WOPT_CHOICE,   0.0,    4.0,   1.0, false },
         { WOID_ON_DEMAND,         "On-Demand",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_GAME_MODE,         "Game Mode",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
-    }, 9 },
+    }, 10 },
     { "Network", {
         { WOID_SRV_ENABLED,       "Host Server",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
         { WOID_PAIR_HOST,         "Pair Device",   WOPT_CHOICE,   0.0,    3.0,   1.0, false },
@@ -728,7 +731,7 @@ static int opt_choice_count(const WinSettings *s, WinOptId id) {
         case WOID_IOT_HA_URL: case WOID_IOT_HA_TOKEN: return 2;
         case WOID_PRIV_VAULT_PRIV: case WOID_PRIV_VAULT_SHARED: case WOID_PRIV_AUDIT_VERIFY:
         case WOID_PROF_RENAME: case WOID_PROF_ENROLL: case WOID_PROF_REMOVE:
-        case WOID_BRIDGE_TOKEN: case WOID_IOT_DISCOVER: case WOID_IOT_OPEN_CFG: return 1;
+        case WOID_BRIDGE_TOKEN: case WOID_IOT_DISCOVER: case WOID_IOT_OPEN_CFG: case WOID_MODEL_REGISTRY: return 1;
         case WOID_PROF_SELECT:
             return (s && s->spk_vault.count > 0u) ? (int)s->spk_vault.count : 1;
         case WOID_IOT_DEVICES:
@@ -792,6 +795,7 @@ static void opt_choice_label(const WinSettings *s, WinOptId id, int idx, char *b
             }
             return;
         case WOID_IOT_OPEN_CFG: rosie_strlcpy(buf, "Open iot.json", cap); return;
+        case WOID_MODEL_REGISTRY: rosie_strlcpy(buf, "Open models.json", cap); return;
         default: rosie_strlcpy(buf, idx ? "On" : "Off", cap); return;
     }
 }
@@ -925,6 +929,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_IOT_DEVICES:
             return (s->iot_cfg.device_count > 0u) ? (double)iclamp(s->iot_dev_idx, 0, (int)s->iot_cfg.device_count - 1) : 0.0;
         case WOID_IOT_OPEN_CFG:     return 0.0;
+        case WOID_MODEL_REGISTRY:   return 0.0;
     }
     return 0.0;
 }
@@ -985,7 +990,8 @@ static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, cha
         switch (opt->id) {
             case WOID_PRIV_VAULT_PRIV:
             case WOID_PRIV_VAULT_SHARED:
-            case WOID_IOT_OPEN_CFG: rosie_strlcpy(buf, "Open", cap); break;
+            case WOID_IOT_OPEN_CFG:
+            case WOID_MODEL_REGISTRY: rosie_strlcpy(buf, "Open", cap); break;
             case WOID_PROF_ENROLL:  rosie_strlcpy(buf, "5s Mic", cap); break;
             case WOID_PROF_REMOVE:  rosie_strlcpy(buf, s->prof_rm_armed ? "Confirm" : "Delete", cap); break;
             default:                rosie_strlcpy(buf, "Run", cap); break;
@@ -1428,6 +1434,23 @@ static DWORD WINAPI win_io_worker(LPVOID arg) {
                 rosie_mutex_unlock(&s->probe_mu);
             }
 
+            if (jobs & WIO_OPEN_MODELS_CFG) {
+                char *mp = rosie_model_registry_default_path();
+                if (mp) {
+                    if (!rosie_fs_exists(mp)) {
+                        RosieModelRegistry defr;
+                        rosie_model_registry_init(&defr);
+                        rosie_model_registry_sync_from_config(&defr, &snap_cfg);
+                        (void)rosie_model_registry_save(&defr, mp);
+                    }
+                    rosie_mutex_lock(&s->probe_mu);
+                    rosie_strlcpy(s->pending_open_file, mp, sizeof(s->pending_open_file));
+                    rosie_strlcpy(s->pending_open_file_toast, "Opened models.json", sizeof(s->pending_open_file_toast));
+                    s->pending_open_file_ready = true;
+                    rosie_mutex_unlock(&s->probe_mu);
+                    free(mp);
+                }
+            }
             if (jobs & WIO_OPEN_IOT_CFG) {
                 char *ip = rosie_iot_config_default_path();
                 if (ip) {
@@ -1772,6 +1795,7 @@ static bool win_exec_single_action_opt(WinSettings *s, WinOptId id) {
             win_io_post(s, WIO_DISCOVER_IOT);
             return true;
         case WOID_IOT_OPEN_CFG:      win_io_post(s, WIO_OPEN_IOT_CFG);      return true;
+        case WOID_MODEL_REGISTRY:    win_io_post(s, WIO_OPEN_MODELS_CFG);   return true;
         default:                     return false;
     }
 }
@@ -2482,6 +2506,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
         case WOID_BRIDGE_TOKEN:
         case WOID_IOT_DISCOVER:
         case WOID_IOT_OPEN_CFG:
+        case WOID_MODEL_REGISTRY:
             break;
         case WOID_PROF_SELECT:
             if (s->spk_vault.count > 0u) {

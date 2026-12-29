@@ -12,7 +12,10 @@
 #include "core/rosie_mascot.h"
 #include "core/rosie_hallucination.h"
 #include "core/rosie_history.h"
+#include "core/rosie_http.h"
 #include "core/rosie_hw.h"
+#include "core/rosie_infer.h"
+#include "core/rosie_model_registry.h"
 #include "core/rosie_loopback.h"
 #include "core/rosie_meeting.h"
 #include "core/rosie_meeting_auto.h"
@@ -15429,6 +15432,400 @@ static bool test_core_m83_os_gpu_spoken_top_and_ram_reclaim(void) {
     return true;
 }
 
+/* ---------- Milestone 84: Pluggable Providers, Models, Adaptive Controls & Router E2E ---------- */
+
+typedef struct {
+    int  call_count;
+    int  scripted_status[8];
+    const char *scripted_body[8];
+    int  scripted_retry_after[8];
+    char last_url[512];
+    char last_auth[256];
+    char last_body[8192];
+    int  local_calls;
+} M84MockHttp;
+
+static bool m84_mock_send(RosieHttpTransport *self, const RosieHttpRequest *req, RosieHttpResponse *res) {
+    M84MockHttp *m = (M84MockHttp *)self->ctx;
+    rosie_http_response_clear(res);
+    rosie_http_response_init(res);
+    int idx = m->call_count < 8 ? m->call_count : 7;
+    m->call_count++;
+
+    rosie_strlcpy(m->last_url, req->url ? req->url : "", sizeof(m->last_url));
+    m->last_auth[0] = '\0';
+    for (size_t i = 0u; i < req->header_count; i++) {
+        if (rosie_str_ieq(req->headers[i].name, "Authorization") ||
+            rosie_str_ieq(req->headers[i].name, "x-api-key") ||
+            rosie_str_ieq(req->headers[i].name, "x-goog-api-key")) {
+            snprintf(m->last_auth, sizeof(m->last_auth), "%s=%s", req->headers[i].name, req->headers[i].value);
+        }
+    }
+    if (req->body && req->body_len > 0u) {
+        size_t cp = req->body_len < sizeof(m->last_body) - 1u ? req->body_len : sizeof(m->last_body) - 1u;
+        memcpy(m->last_body, req->body, cp);
+        m->last_body[cp] = '\0';
+    } else {
+        m->last_body[0] = '\0';
+    }
+
+    res->status_code    = m->scripted_status[idx] ? m->scripted_status[idx] : 200;
+    res->retry_after_ms = m->scripted_retry_after[idx];
+    res->ttft_ms        = 42;
+    res->total_ms       = 88;
+    const char *b = m->scripted_body[idx] ? m->scripted_body[idx] : "";
+    if (res->status_code >= 400 || !req->on_chunk) {
+        rosie_str_append(&res->body, b);
+    } else {
+        /* Split into small chunks to prove arbitrary chunk-boundary SSE & <think> parsing! */
+        size_t blen = strlen(b);
+        for (size_t off = 0u; off < blen; off += 11u) {
+            size_t take = (blen - off < 11u) ? (blen - off) : 11u;
+            if (!req->on_chunk(b + off, take, req->chunk_ud)) break;
+        }
+    }
+    return true;
+}
+
+static bool m84_mock_local_fn(const RosieModelSpec *model, const RosieInferRequest *req,
+                              RosieInferResult *res, void *ud) {
+    (void)req;
+    M84MockHttp *m = (M84MockHttp *)ud;
+    m->local_calls++;
+    rosie_str_append_fmt(&res->text, "LOCAL_FALLBACK:%s", model ? model->id : "none");
+    return true;
+}
+
+static void m84_write_u32(FILE *f, uint32_t v) {
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    fwrite(b, 1u, 4u, f);
+}
+static void m84_write_u64(FILE *f, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+    fwrite(b, 1u, 8u, f);
+}
+static void m84_write_str(FILE *f, const char *s) {
+    uint64_t n = (uint64_t)strlen(s);
+    m84_write_u64(f, n);
+    fwrite(s, 1u, (size_t)n, f);
+}
+
+static bool test_core_m84_pluggable_providers_models_and_infer_router(void) {
+    /* 1. Layer 1: Zero-VRAM pure-C17 GGUF v3 header introspector (model + companion mmproj) */
+    char *tdir = rosie_user_runtime_dir();
+    ASSERT_TRUE(tdir != NULL);
+    char gguf_p[512], mmproj_p[512], reg_p[512];
+    snprintf(gguf_p, sizeof(gguf_p), "%s/rosie_test_m84.gguf", tdir);
+    snprintf(mmproj_p, sizeof(mmproj_p), "%s/rosie_test_m84_mmproj.gguf", tdir);
+    snprintf(reg_p, sizeof(reg_p), "%s/rosie_test_m84_models.json", tdir);
+    free(tdir);
+
+    FILE *fg = fopen(gguf_p, "wb");
+    ASSERT_TRUE(fg != NULL);
+    fwrite("GGUF", 1u, 4u, fg);
+    m84_write_u32(fg, 3u);
+    m84_write_u64(fg, 0u);
+    m84_write_u64(fg, 3u);
+    m84_write_str(fg, "general.architecture"); m84_write_u32(fg, 8u); m84_write_str(fg, "qwen3");
+    m84_write_str(fg, "qwen3.context_length"); m84_write_u32(fg, 4u); m84_write_u32(fg, 32768u);
+    m84_write_str(fg, "tokenizer.chat_template"); m84_write_u32(fg, 8u); m84_write_str(fg, "{% if enable_thinking %}<think>{% endif %}");
+    fclose(fg);
+
+    FILE *fm = fopen(mmproj_p, "wb");
+    ASSERT_TRUE(fm != NULL);
+    fwrite("GGUF", 1u, 4u, fm);
+    m84_write_u32(fm, 3u);
+    m84_write_u64(fm, 0u);
+    m84_write_u64(fm, 1u);
+    m84_write_str(fm, "clip.has_vision_encoder"); m84_write_u32(fm, 7u);
+    { uint8_t one = 1u; fwrite(&one, 1u, 1u, fm); }
+    fclose(fm);
+
+    RosieGgufInfo gi;
+    ASSERT_TRUE(rosie_gguf_introspect_file(gguf_p, mmproj_p, &gi));
+    ASSERT_STR_EQ(gi.architecture, "qwen3");
+    ASSERT_EQ_INT(gi.context_length, 32768);
+    ASSERT_TRUE(gi.has_thinking_template);
+    ASSERT_TRUE(gi.has_vision_encoder);
+    ASSERT_TRUE(!gi.has_audio_encoder);
+
+    /* 2. Providers, Templates, Secret Masking & Model Re-Binding */
+    RosieModelRegistry reg;
+    rosie_model_registry_init(&reg);
+    rosie_model_registry_sync_from_config(&reg, NULL);
+    ASSERT_TRUE(rosie_model_registry_find_provider(&reg, "local") != NULL);
+    ASSERT_TRUE(!rosie_model_registry_delete_provider(&reg, "local"));
+
+    RosieProvider p_cer, p_groq, p_ant, p_gem;
+    ASSERT_TRUE(rosie_provider_template_apply(&p_cer, "cerebras"));
+    rosie_strlcpy(p_cer.api_key, "csk-supersecret1234567890abcd", sizeof(p_cer.api_key));
+    ASSERT_TRUE(rosie_model_registry_upsert_provider(&reg, &p_cer));
+
+    ASSERT_TRUE(rosie_provider_template_apply(&p_groq, "groq"));
+    rosie_strlcpy(p_groq.api_key, "gsk-groqsecret9999xyz1", sizeof(p_groq.api_key));
+    ASSERT_TRUE(rosie_model_registry_upsert_provider(&reg, &p_groq));
+
+    ASSERT_TRUE(rosie_provider_template_apply(&p_ant, "anthropic"));
+    rosie_strlcpy(p_ant.api_key, "sk-ant-secret-key-8888", sizeof(p_ant.api_key));
+    ASSERT_TRUE(rosie_model_registry_upsert_provider(&reg, &p_ant));
+
+    ASSERT_TRUE(rosie_provider_template_apply(&p_gem, "gemini"));
+    rosie_strlcpy(p_gem.api_key, "AIzaSySecretKey9999", sizeof(p_gem.api_key));
+    ASSERT_TRUE(rosie_model_registry_upsert_provider(&reg, &p_gem));
+
+    char masked[64] = "";
+    rosie_provider_mask_api_key(p_cer.api_key, masked, sizeof(masked));
+    ASSERT_TRUE(strstr(masked, "csk-") != NULL && strstr(masked, "abcd") != NULL && strstr(masked, "supersecret") == NULL);
+
+    /* Add custom models (text-only Cerebras Qwen, Vision Grok/Gemini, o3 reasoning) */
+    RosieModelSpec m_qwen, m_o3, m_vis, m_claude, m_gem;
+    rosie_model_spec_init_defaults(&m_qwen);
+    rosie_strlcpy(m_qwen.id, "cer-qwen", sizeof(m_qwen.id));
+    rosie_strlcpy(m_qwen.display_name, "Cerebras Qwen 235B", sizeof(m_qwen.display_name));
+    rosie_strlcpy(m_qwen.provider_id, "cerebras", sizeof(m_qwen.provider_id));
+    rosie_strlcpy(m_qwen.model_id, "qwen-3-235b-a22b-instruct-2507", sizeof(m_qwen.model_id));
+    ASSERT_TRUE(rosie_model_apply_control(&m_qwen, "extra_params_json", "{\"service_tier\":\"auto\"}"));
+    ASSERT_TRUE(!rosie_model_apply_control(&m_qwen, "extra_params_json", "not-a-json-object"));
+    ASSERT_TRUE(rosie_model_registry_upsert_model(&reg, &m_qwen));
+
+    rosie_model_spec_init_defaults(&m_o3);
+    rosie_strlcpy(m_o3.id, "o3-mini", sizeof(m_o3.id));
+    rosie_strlcpy(m_o3.display_name, "o3 Reasoning", sizeof(m_o3.display_name));
+    rosie_strlcpy(m_o3.provider_id, "cerebras", sizeof(m_o3.provider_id));
+    rosie_strlcpy(m_o3.model_id, "o3-mini", sizeof(m_o3.model_id));
+    m_o3.thinking_mode = ROSIE_THINK_HIGH;
+    ASSERT_TRUE(rosie_model_registry_upsert_model(&reg, &m_o3));
+
+    rosie_model_spec_init_defaults(&m_vis);
+    rosie_strlcpy(m_vis.id, "grok-vis", sizeof(m_vis.id));
+    rosie_strlcpy(m_vis.display_name, "Grok Vision", sizeof(m_vis.display_name));
+    rosie_strlcpy(m_vis.provider_id, "groq", sizeof(m_vis.provider_id));
+    rosie_strlcpy(m_vis.model_id, "grok-2-vision-1212", sizeof(m_vis.model_id));
+    ASSERT_TRUE(rosie_model_registry_upsert_model(&reg, &m_vis));
+
+    rosie_model_spec_init_defaults(&m_claude);
+    rosie_strlcpy(m_claude.id, "claude-sonnet", sizeof(m_claude.id));
+    rosie_strlcpy(m_claude.provider_id, "anthropic", sizeof(m_claude.provider_id));
+    rosie_strlcpy(m_claude.model_id, "claude-sonnet-4-20250514", sizeof(m_claude.model_id));
+    m_claude.thinking_mode = ROSIE_THINK_MEDIUM;
+    ASSERT_TRUE(rosie_model_registry_upsert_model(&reg, &m_claude));
+
+    rosie_model_spec_init_defaults(&m_gem);
+    rosie_strlcpy(m_gem.id, "gem-flash", sizeof(m_gem.id));
+    rosie_strlcpy(m_gem.provider_id, "gemini", sizeof(m_gem.provider_id));
+    rosie_strlcpy(m_gem.model_id, "gemini-2.5-flash", sizeof(m_gem.model_id));
+    m_gem.thinking_mode = ROSIE_THINK_LOW;
+    ASSERT_TRUE(rosie_model_registry_upsert_model(&reg, &m_gem));
+
+    /* 3. Layer 4: Adaptive Control Builder invariants (STRICTLY ZERO "Text" button!) */
+    RosieModelControl ctrls[ROSIE_MAX_MODEL_CONTROLS];
+    const RosieModelSpec *mq_ptr = rosie_model_registry_find_model_c(&reg, "cer-qwen");
+    size_t nc_q = rosie_model_build_controls(&reg, mq_ptr, true, ctrls, ROSIE_MAX_MODEL_CONTROLS);
+    bool has_text_btn = false, has_gpu_ctrl = false, has_vis_ctrl = false, has_think_ctrl = false;
+    for (size_t i = 0u; i < nc_q; i++) {
+        if (strcmp(ctrls[i].key, "cap_text") == 0 || rosie_str_ieq(ctrls[i].label, "Text") ||
+            rosie_str_ieq(ctrls[i].label, "Text Input")) has_text_btn = true;
+        if (strcmp(ctrls[i].key, "gpu_layers") == 0) has_gpu_ctrl = true;
+        if (strcmp(ctrls[i].key, "image_max_dim") == 0) has_vis_ctrl = true;
+        if (strcmp(ctrls[i].key, "thinking_mode") == 0) has_think_ctrl = true;
+    }
+    ASSERT_TRUE(!has_text_btn);
+    ASSERT_TRUE(!has_gpu_ctrl);   /* Cloud model hides local GGUF knobs */
+    ASSERT_TRUE(!has_vis_ctrl);   /* Text-only model hides vision knobs */
+    ASSERT_TRUE(has_think_ctrl);  /* Qwen3 auto-discovers Thinking */
+
+    /* o3 with thinking=high MUST auto-hide temperature; switching to thinking=off MUST reveal temperature! */
+    RosieModelSpec *mo3_ptr = rosie_model_registry_find_model(&reg, "o3-mini");
+    size_t nc_o3 = rosie_model_build_controls(&reg, mo3_ptr, false, ctrls, ROSIE_MAX_MODEL_CONTROLS);
+    bool o3_has_temp = false;
+    for (size_t i = 0u; i < nc_o3; i++) if (strcmp(ctrls[i].key, "temperature") == 0) o3_has_temp = true;
+    ASSERT_TRUE(!o3_has_temp);
+    ASSERT_TRUE(rosie_model_apply_control(mo3_ptr, "thinking_mode", "off"));
+    nc_o3 = rosie_model_build_controls(&reg, mo3_ptr, false, ctrls, ROSIE_MAX_MODEL_CONTROLS);
+    for (size_t i = 0u; i < nc_o3; i++) if (strcmp(ctrls[i].key, "temperature") == 0) o3_has_temp = true;
+    ASSERT_TRUE(o3_has_temp);
+
+    /* Vision model MUST show image_max_dim & coord_space */
+    const RosieModelSpec *mv_ptr = rosie_model_registry_find_model_c(&reg, "grok-vis");
+    size_t nc_v = rosie_model_build_controls(&reg, mv_ptr, false, ctrls, ROSIE_MAX_MODEL_CONTROLS);
+    bool v_has_edge = false, v_has_coord = false;
+    for (size_t i = 0u; i < nc_v; i++) {
+        if (strcmp(ctrls[i].key, "image_max_dim") == 0) v_has_edge = true;
+        if (strcmp(ctrls[i].key, "coord_space") == 0) v_has_coord = true;
+    }
+    ASSERT_TRUE(v_has_edge && v_has_coord);
+
+    /* Re-bind model freely between providers (cerebras -> groq) */
+    ASSERT_TRUE(rosie_model_registry_rebind_model_provider(&reg, "o3-mini", "groq"));
+    ASSERT_STR_EQ(rosie_model_registry_find_model_c(&reg, "o3-mini")->provider_id, "groq");
+
+    /* Role binding validation: text-only model rejected for Vision role; Vision model accepted! */
+    RosieRoleBinding rb_bad = { .primary_model_id = "cer-qwen", .override_thinking = -1, .override_temp = -1.0f };
+    char berr[128] = "";
+    ASSERT_TRUE(!rosie_model_registry_set_binding(&reg, ROSIE_MROLE_VISION, &rb_bad, berr, sizeof(berr)));
+    ASSERT_TRUE(strstr(berr, "Vision") != NULL);
+
+    RosieRoleBinding rb_vis = { .primary_model_id = "grok-vis", .override_thinking = -1, .override_temp = -1.0f };
+    ASSERT_TRUE(rosie_model_registry_set_binding(&reg, ROSIE_MROLE_VISION, &rb_vis, berr, sizeof(berr)));
+
+    /* Save (0600) + Reload + Masked public JSON check (ZERO raw secret leakage!) */
+    ASSERT_TRUE(rosie_model_registry_save(&reg, reg_p));
+    RosieStr pub;
+    rosie_str_init(&pub, 1024u);
+    rosie_model_registry_to_public_json(&reg, &pub);
+    ASSERT_TRUE(strstr(pub.data, "csk-supersecret") == NULL);
+    ASSERT_TRUE(strstr(pub.data, "cap_text") == NULL);
+    rosie_str_clear(&pub);
+
+    RosieModelRegistry reloaded;
+    ASSERT_TRUE(rosie_model_registry_load(&reloaded, reg_p));
+    ASSERT_TRUE(rosie_model_registry_find_provider(&reloaded, "cerebras") != NULL);
+    ASSERT_STR_EQ(reloaded.bindings[ROSIE_MROLE_VISION].primary_model_id, "grok-vis");
+
+    /* 4. Layer 1 Rich `/models` JSON parser (OpenRouter supported_parameters + input_modalities) */
+    const char *or_json =
+        "{\"data\":[{\"id\":\"x-ai/grok-2-vision-1212\",\"name\":\"Grok 2 Vision\",\"context_length\":32768,"
+        "\"architecture\":{\"input_modalities\":[\"text\",\"image\"]},"
+        "\"supported_parameters\":[\"temperature\",\"reasoning\",\"structured_outputs\",\"tools\"]}]}";
+    RosieModelSpec parsed_or[4];
+    size_t nor = rosie_model_parse_provider_models_json(ROSIE_DRV_OPENAI_COMPAT, "openrouter", or_json, parsed_or, 4u);
+    ASSERT_EQ_INT((int)nor, 1);
+    ASSERT_EQ_INT(parsed_or[0].context_window, 32768);
+    ASSERT_TRUE((rosie_model_effective_caps(&parsed_or[0]) & ROSIE_MCAP_VISION) != 0u);
+    ASSERT_TRUE((rosie_model_effective_caps(&parsed_or[0]) & ROSIE_MCAP_THINKING) != 0u);
+    ASSERT_TRUE((rosie_model_effective_caps(&parsed_or[0]) & ROSIE_MCAP_JSON_MODE) != 0u);
+
+    /* 5. Pure-C17 Baseline JPEG encoder + Coordinate Space Normalization */
+    uint8_t rgb[32 * 24 * 3];
+    for (size_t i = 0u; i < sizeof(rgb); i++) rgb[i] = (uint8_t)((i * 37u) & 0xFFu);
+    uint8_t *jpg = NULL;
+    size_t jlen = 0u;
+    ASSERT_TRUE(rosie_jpeg_encode_rgb(rgb, 32, 24, 80, &jpg, &jlen));
+    ASSERT_TRUE(jpg != NULL && jlen > 100u && jpg[0] == 0xFFu && jpg[1] == 0xD8u &&
+                jpg[jlen - 2u] == 0xFFu && jpg[jlen - 1u] == 0xD9u);
+    free(jpg);
+
+    int nx = 0, ny = 0;
+    rosie_infer_to_norm1000(ROSIE_COORD_NORM_1000, 500.0, 250.0, 1920, 1080, &nx, &ny);
+    ASSERT_EQ_INT(nx, 500); ASSERT_EQ_INT(ny, 250);
+    rosie_infer_to_norm1000(ROSIE_COORD_NORM_1, 0.5, 0.25, 1920, 1080, &nx, &ny);
+    ASSERT_EQ_INT(nx, 500); ASSERT_EQ_INT(ny, 250);
+    rosie_infer_to_norm1000(ROSIE_COORD_PIXELS, 960.0, 270.0, 1920, 1080, &nx, &ny);
+    ASSERT_EQ_INT(nx, 500); ASSERT_EQ_INT(ny, 250);
+
+    /* 6. Unified Inference Router Wire Tests: OpenAI SSE + Anthropic + Gemini + Self-Heal + Privacy + Fallback */
+    M84MockHttp mock;
+    memset(&mock, 0, sizeof(mock));
+    RosieHttpTransport mock_http = { .name = "mock", .send = m84_mock_send, .destroy = NULL, .ctx = &mock };
+    RosieInferRouter rt;
+    rosie_infer_router_init(&rt, &mock_http, m84_mock_local_fn, &mock);
+    rt.reg = reg;
+
+    /* 6a. OpenAI-compat SSE with split <think> + reasoning_content + extra_params_json merge */
+    mock.call_count = 0;
+    mock.scripted_status[0] = 200;
+    mock.scripted_body[0] =
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan step \"}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"nk>hidden</think> Hello\"}}]}\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\" Cerebras!\"}}]}\n"
+        "data: [DONE]\n";
+    RosieRoleBinding rb_chat = { .primary_model_id = "cer-qwen", .fallback_ids = { "local-brain" }, .fallback_count = 1u, .override_thinking = -1, .override_temp = -1.0f };
+    ASSERT_TRUE(rosie_model_registry_set_binding(&rt.reg, ROSIE_MROLE_CHAT, &rb_chat, NULL, 0u));
+
+    RosieInferRequest ireq = { .system_prompt = "Be brief.", .user_prompt = "Hi", .default_temp = 0.2f, .default_max_tokens = 64, .stream = true };
+    RosieInferResult ires;
+    rosie_infer_result_init(&ires);
+    ASSERT_TRUE(rosie_infer_run_role(&rt, ROSIE_MROLE_CHAT, &ireq, &ires));
+    ASSERT_STR_EQ(ires.text.data, "Hello Cerebras!");
+    ASSERT_TRUE(strstr(ires.thinking.data, "plan step") != NULL && strstr(ires.thinking.data, "hidden") != NULL);
+    ASSERT_TRUE(strstr(mock.last_body, "\"service_tier\":\"auto\"") != NULL);
+    ASSERT_TRUE(strstr(mock.last_auth, "Bearer csk-supersecret") != NULL);
+    rosie_infer_result_clear(&ires);
+
+    /* 6b. Anthropic SSE (x-api-key + thinking_delta vs text_delta) */
+    mock.call_count = 0;
+    mock.scripted_status[0] = 200;
+    mock.scripted_body[0] =
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"deep\"}}\n"
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Claude OK\"}}\n";
+    rosie_infer_result_init(&ires);
+    ASSERT_TRUE(rosie_infer_run_model(&rt, "claude-sonnet", &ireq, &ires));
+    ASSERT_STR_EQ(ires.text.data, "Claude OK");
+    ASSERT_STR_EQ(ires.thinking.data, "deep");
+    ASSERT_TRUE(strstr(mock.last_auth, "x-api-key=sk-ant-secret") != NULL);
+    ASSERT_TRUE(strstr(mock.last_body, "\"temperature\"") == NULL); /* Forbidden when Claude thinking is on! */
+    rosie_infer_result_clear(&ires);
+
+    /* 6c. Gemini SSE (x-goog-api-key header — NEVER in URL! + thought:true filtering + Vision inlineData) */
+    mock.call_count = 0;
+    mock.scripted_status[0] = 200;
+    mock.scripted_body[0] =
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hmm\"},{\"text\":\"Gemini Vision OK\"}]}}]}\n";
+    RosieInferImage im = { .rgb = rgb, .width = 32, .height = 24 };
+    ireq.image = &im;
+    rosie_infer_result_init(&ires);
+    ASSERT_TRUE(rosie_infer_run_model(&rt, "gem-flash", &ireq, &ires));
+    ASSERT_STR_EQ(ires.text.data, "Gemini Vision OK");
+    ASSERT_STR_EQ(ires.thinking.data, "hmm");
+    ASSERT_TRUE(strstr(mock.last_url, "AIzaSy") == NULL); /* Key MUST NOT be in URL! */
+    ASSERT_TRUE(strstr(mock.last_auth, "x-goog-api-key=AIzaSy") != NULL);
+    ASSERT_TRUE(strstr(mock.last_body, "\"inlineData\"") != NULL);
+    ireq.image = NULL;
+    rosie_infer_result_clear(&ires);
+
+    /* 6d. HTTP 400 Parameter Self-Healing: server rejects `reasoning_effort` -> auto-downgrades & succeeds! */
+    mock.call_count = 0;
+    mock.scripted_status[0] = 400;
+    mock.scripted_body[0]   = "{\"error\":{\"message\":\"Unsupported parameter: reasoning_effort\"}}";
+    mock.scripted_status[1] = 200;
+    mock.scripted_body[1]   = "data: {\"choices\":[{\"delta\":{\"content\":\"Healed!\"}}]}\n";
+    RosieModelSpec *cer_m = rosie_model_registry_find_model(&rt.reg, "cer-qwen");
+    cer_m->thinking_mode = ROSIE_THINK_LOW;
+    cer_m->thinking_wire = ROSIE_TWIRE_OPENAI_EFFORT;
+    rosie_infer_result_init(&ires);
+    ASSERT_TRUE(rosie_infer_run_role(&rt, ROSIE_MROLE_CHAT, &ireq, &ires));
+    ASSERT_STR_EQ(ires.text.data, "Healed!");
+    ASSERT_TRUE((cer_m->unsupported_params & ROSIE_UPARAM_REASONING_EFFORT) != 0u);
+    ASSERT_TRUE(strstr(mock.last_body, "reasoning_effort") == NULL);
+    rosie_infer_result_clear(&ires);
+
+    /* 6e. HTTP 503 failover -> seamlessly falls over to `local-brain` fallback! */
+    mock.call_count = 0; mock.local_calls = 0;
+    for (int k = 0; k < 4; k++) { mock.scripted_status[k] = 503; mock.scripted_body[k] = "overloaded"; }
+    rosie_infer_result_init(&ires);
+    ASSERT_TRUE(rosie_infer_run_role(&rt, ROSIE_MROLE_CHAT, &ireq, &ires));
+    ASSERT_TRUE(ires.used_fallback);
+    ASSERT_STR_EQ(ires.used_provider_id, "local");
+    ASSERT_STR_EQ(ires.text.data, "LOCAL_FALLBACK:local-brain");
+    rosie_infer_result_clear(&ires);
+
+    /* 6f. Hard Privacy Gate: Incognito & Vault Data MUST block cloud provider (0 HTTP calls!) & hit local! */
+    mock.call_count = 0; mock.local_calls = 0;
+    ireq.incognito = true;
+    rosie_infer_result_init(&ires);
+    ASSERT_TRUE(rosie_infer_run_role(&rt, ROSIE_MROLE_CHAT, &ireq, &ires));
+    ASSERT_EQ_INT(mock.call_count, 0);
+    ASSERT_TRUE(ires.blocked_by_privacy && ires.used_fallback);
+    ASSERT_STR_EQ(ires.used_provider_id, "local");
+    rosie_infer_result_clear(&ires);
+
+    ireq.incognito = false; ireq.has_vault_data = true;
+    mock.call_count = 0; mock.local_calls = 0;
+    rosie_infer_result_init(&ires);
+    ASSERT_TRUE(rosie_infer_run_role(&rt, ROSIE_MROLE_CHAT, &ireq, &ires));
+    ASSERT_EQ_INT(mock.call_count, 0);
+    ASSERT_TRUE(ires.blocked_by_privacy && ires.used_fallback);
+    rosie_infer_result_clear(&ires);
+
+    rosie_infer_router_clear(&rt);
+    rosie_fs_unlink(gguf_p);
+    rosie_fs_unlink(mmproj_p);
+    rosie_fs_unlink(reg_p);
+    return true;
+}
+
 int main(void) {
     printf("Rosie Pure C17 Core Test Suite (ZERO GLib / ZERO GTK)\n");
     printf("=====================================================\n");
@@ -15525,6 +15922,7 @@ int main(void) {
     run_case("m78: Universal 10-Domain OS Control Plane, HAL, RBAC & Runtime E2E", test_core_m78_universal_os_control_plane);
     run_case("m79: Startup Short-Cue Owner Continuity & Single-Speaker Calibration", test_core_m79_startup_short_cue_and_calibration);
     run_case("m83: GPU/VRAM Aliases, Natural sys.top Summary & RAM Reclaim",          test_core_m83_os_gpu_spoken_top_and_ram_reclaim);
+    run_case("m84: Pluggable Providers, Models, Adaptive Controls & Infer Router",   test_core_m84_pluggable_providers_models_and_infer_router);
     printf("-----------------------------------------------------\n");
     printf("Result: %d/%d passed\n", g_run - g_failed, g_run);
     return (g_failed == 0) ? 0 : 1;

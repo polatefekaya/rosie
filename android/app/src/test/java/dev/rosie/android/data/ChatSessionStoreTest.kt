@@ -166,4 +166,47 @@ class ChatSessionStoreTest {
         assertEquals("wifi.txt", docs[1].title)
         assertEquals("Shared", docs[1].scope)
     }
+
+    @Test
+    fun companionSyncParserHydratesPluggableModelRegistryWithoutTextToggle() {
+        val json = """
+            {
+              "agent":{"state":0,"stateName":"idle","step":0,"maxSteps":0,"channel":"","statusLine":"","promptText":"","lastNotice":""},
+              "workflows":[],
+              "iot":{"enabled":false,"mqttEnabled":false,"haEnabled":false,"devices":[]},
+              "profiles":[],
+              "activeSpeaker":"Polat",
+              "settings":{"lang":"en","secondaryLang":"tr","palette":"rose","ttsVoice":"F1","ttsSpeedX100":108,"incognito":false,"locked":false,"wakeEnabled":true},
+              "vaultOverview":"",
+              "modelRegistry":{
+                "version":1,
+                "providers":[
+                  {"id":"local","name":"Local (llama.cpp)","driver":"local_llamacpp","base_url":"","api_key_masked":"","has_api_key":false,"privacy_zone":"local","allow_vault_to_cloud":false,"builtin":true},
+                  {"id":"cerebras","name":"Cerebras","driver":"openai_compat","base_url":"https://api.cerebras.ai/v1","api_key_masked":"csk-••••4f9a","has_api_key":true,"privacy_zone":"cloud","allow_vault_to_cloud":false,"builtin":false}
+                ],
+                "models":[
+                  {"id":"cer-qwen","display_name":"Cerebras Qwen","provider_id":"cerebras","model_id":"qwen-3-235b","family":"qwen3","effective_caps":44,"thinking_mode":"low","probed":true,"last_probe_ok":true,"last_ttft_ms":85,"last_probe_note":"OK · 85 ms TTFT","builtin":false,"controls":[{"key":"thinking_mode","label":"Thinking","hint":"Reasoning depth","widget":1,"tier":0,"value":"low","options":"off|low|medium|high|auto"},{"key":"temperature","label":"Temperature","hint":"Sampling","widget":2,"tier":0,"value":"0.30","options":""}]}
+                ],
+                "bindings":{
+                  "chat":{"primary_model_id":"cer-qwen","override_thinking":-1,"fallback_ids":["local-brain"]},
+                  "vision":{"primary_model_id":"local-vision","override_thinking":-1,"fallback_ids":[]}
+                }
+              }
+            }
+        """.trimIndent()
+
+        val bundle = CompanionSyncParser.parse(json)
+        assertNotNull(bundle)
+        val reg = bundle!!.modelRegistry
+        assertEquals(2, reg.providers.size)
+        assertEquals("csk-••••4f9a", reg.providers[1].apiKeyMasked)
+        assertEquals(1, reg.models.size)
+        assertTrue(reg.models[0].hasThinking)
+        assertFalse(reg.models[0].hasVision)
+        assertEquals(85, reg.models[0].lastTtftMs)
+        assertFalse("UI controls must never contain a Text capability toggle",
+            reg.models[0].controls.any { it.key.contains("text", ignoreCase = true) || it.label.equals("Text", ignoreCase = true) })
+        assertEquals("cer-qwen", reg.bindings["chat"]?.primaryModelId)
+        assertEquals(listOf("local-brain"), reg.bindings["chat"]?.fallbackIds)
+    }
 }

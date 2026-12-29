@@ -8,10 +8,12 @@
 
 #include "core/rosie_base.h"
 #include "core/rosie_gemma_ctx.h"
+#include "core/rosie_infer.h"
 #include "core/rosie_prompt.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
@@ -19,6 +21,80 @@
 #else
   #include <pthread.h>
 #endif
+
+typedef struct {
+    RosieStr       accum;
+    VoxLlmStreamCb on_partial;
+    void          *ud;
+} DictInferStream;
+
+static void dict_infer_on_text(const char *delta, void *ud) {
+    DictInferStream *ds = (DictInferStream *)ud;
+    if (!ds || !delta || !*delta) return;
+    rosie_str_append(&ds->accum, delta);
+    if (ds->on_partial && ds->accum.data) ds->on_partial(ds->accum.data, ds->ud);
+}
+
+static char *try_remote_dictation_role(const VoxConfig *cfg,
+                                       const char      *sys_prompt,
+                                       const char      *user_prompt,
+                                       float            temp,
+                                       VoxLlmStreamCb   on_partial,
+                                       void            *userdata) {
+    static RosieMutex       g_dict_mu;
+    static bool             g_dict_inited = false;
+    static RosieInferRouter g_dict_rt;
+#ifndef _WIN32
+    static pthread_mutex_t  g_init_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&g_init_mu);
+#endif
+    if (!g_dict_inited) {
+        rosie_mutex_init(&g_dict_mu);
+        rosie_infer_router_init(&g_dict_rt, NULL, NULL, NULL);
+        (void)rosie_model_registry_load(&g_dict_rt.reg, NULL);
+        rosie_model_registry_sync_from_config(&g_dict_rt.reg, cfg);
+        g_dict_inited = true;
+    }
+#ifndef _WIN32
+    pthread_mutex_unlock(&g_init_mu);
+#endif
+
+    rosie_mutex_lock(&g_dict_mu);
+    (void)rosie_model_registry_reload_if_changed(&g_dict_rt.reg);
+    if (!rosie_infer_role_uses_remote(&g_dict_rt, ROSIE_MROLE_DICTATION)) {
+        rosie_mutex_unlock(&g_dict_mu);
+        return NULL;
+    }
+
+    DictInferStream ds;
+    rosie_str_init(&ds.accum, 256u);
+    ds.on_partial = on_partial;
+    ds.ud         = userdata;
+
+    RosieInferRequest ireq;
+    memset(&ireq, 0, sizeof(ireq));
+    ireq.system_prompt      = sys_prompt;
+    ireq.user_prompt        = user_prompt;
+    ireq.default_temp       = temp;
+    ireq.default_max_tokens = 512;
+    ireq.stream             = (on_partial != NULL);
+    ireq.incognito          = (cfg && cfg->privacy_incognito);
+    ireq.on_text            = on_partial ? dict_infer_on_text : NULL;
+    ireq.cb_ud              = &ds;
+
+    RosieInferResult ires;
+    rosie_infer_result_init(&ires);
+    bool ok = rosie_infer_run_role(&g_dict_rt, ROSIE_MROLE_DICTATION, &ireq, &ires);
+    rosie_mutex_unlock(&g_dict_mu);
+    rosie_str_clear(&ds.accum);
+
+    char *out = NULL;
+    if (ok && ires.text.data && ires.text.data[0]) {
+        out = rosie_llm_sanitize_output(ires.text.data);
+    }
+    rosie_infer_result_clear(&ires);
+    return out;
+}
 
 static char *llamacpp_cleanup(
     const VoxConfig *cfg,
@@ -34,7 +110,10 @@ static char *llamacpp_cleanup(
     }
     char *prompt  = rosie_llm_build_cleanup_prompt(cfg, app_profile);
     char *wrapped = rosie_asprintf("<transcript>\n%s\n</transcript>", raw_text);
-    char *out     = rosie_gemma_generate_text(cfg, prompt, wrapped, 0.0f, 512, on_partial, userdata);
+    char *out     = try_remote_dictation_role(cfg, prompt, wrapped, 0.0f, on_partial, userdata);
+    if (!out) {
+        out = rosie_gemma_generate_text(cfg, prompt, wrapped, 0.0f, 512, on_partial, userdata);
+    }
     free(prompt);
     free(wrapped);
     return out;
@@ -51,7 +130,10 @@ static char *llamacpp_transform(
     if (!cfg || !selection || !*selection || !instruction || !*instruction) return NULL;
     char *sys  = rosie_llm_build_edit_prompt(cfg, app_profile);
     char *user = rosie_asprintf("Instruction: %s\n\nDraft text:\n%s", instruction, selection);
-    char *out  = rosie_gemma_generate_text(cfg, sys, user, 0.1f, 512, on_partial, userdata);
+    char *out  = try_remote_dictation_role(cfg, sys, user, 0.1f, on_partial, userdata);
+    if (!out) {
+        out = rosie_gemma_generate_text(cfg, sys, user, 0.1f, 512, on_partial, userdata);
+    }
     free(sys);
     free(user);
     return out;

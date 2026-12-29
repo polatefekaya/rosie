@@ -15,6 +15,7 @@
  *                   comparison, before->after cleanup demo, detected GPU/VRAM specs!).
  */
 #include "settings.h"
+#include "model_studio.h"
 
 #include "asr/asr.h"
 #include "audio/audio.h"
@@ -135,6 +136,7 @@ typedef enum {
     OID_DEBUG_MASCOT_COLOR, /* hidden developer-only mascot color style (Theme / Rose / Ink) */
     OID_DEBUG_CU_RADAR,     /* hidden developer-only live CU tile/tracker visual radar HUD */
     /* Model & Compute (System Scope) */
+    OID_MODEL_STUDIO,
     OID_LLM_PROVIDER,
     OID_HW_TIER,
     OID_LLM_N_CTX,
@@ -416,8 +418,9 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     /* ==================== SCOPE 1: SYSTEM (Engine, Models & Compute) ==================== */
     {
         .name = "Models",
-        .opt_count = 5,
+        .opt_count = 6,
         .opts = {
+            { OID_MODEL_STUDIO,       "Model Studio", "External providers, custom models, adaptive controls & bindings", OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_LLM_PROVIDER,       "Provider",     "Local built-in engine, OpenAI-compatible API, or Remote PC",  OPT_CHOICE,   0.0,    2.0,   1.0, false },
             { OID_HW_TIER,            "Main Model",   "Active local model profile or Remote Server thin-client",     OPT_CHOICE,   0.0,    3.0,   1.0, false },
             { OID_AG_VISION,          "Visual Model", "On-demand VLM grounder (Auto / Off / any local GGUF+mmproj)", OPT_CHOICE,   0.0,    1.0,   1.0, false },
@@ -2317,6 +2320,7 @@ static int opt_choice_count(const SettingsApp *s, OptId id) {
         case OID_CAPTIONS:           return 3;
         case OID_DEBUG_MASCOT:       return 3;
         case OID_DEBUG_MASCOT_COLOR: return 3;
+        case OID_MODEL_STUDIO:       return 2;
         case OID_LLM_PROVIDER:       return 3;
         case OID_HW_TIER:            return (s && s->main_model_count > 0) ? s->main_model_count : 4;
         case OID_LLM_N_CTX:          return 5;
@@ -2386,6 +2390,7 @@ static const char *opt_choice_label(const SettingsApp *s, OptId id, int idx) {
         case OID_CAPTIONS:           return kCapLabels[CLAMP(idx, 0, 2)];
         case OID_DEBUG_MASCOT:       return kMascotLabels[CLAMP(idx, 0, 2)];
         case OID_DEBUG_MASCOT_COLOR: return kMascotColorLabels[CLAMP(idx, 0, 2)];
+        case OID_MODEL_STUDIO:       return idx ? "Open" : "Manage";
         case OID_LLM_PROVIDER:       return kLlmProvLabels[CLAMP(idx, 0, 2)];
         case OID_HW_TIER:
             if (s && s->main_model_count > 0) return s->main_model_labels[CLAMP(idx, 0, s->main_model_count - 1)];
@@ -2474,6 +2479,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_DEBUG_MASCOT_COLOR: return (double)c->debug_mascot_color;
         case OID_DEBUG_CU_RADAR:     return c->debug_cu_radar ? 1.0 : 0.0;
 
+        case OID_MODEL_STUDIO:     return 0.0;
         case OID_LLM_PROVIDER:
             if (c->remote_enabled) return 2.0;
             return (double)find_str_idx(kLlmProvNames, 3, c->llm_provider);
@@ -4051,6 +4057,9 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
             }
             return;
         }
+        case OID_MODEL_STUDIO:
+            if ((int)lrint(raw_val) == 1) rosie_model_studio_open(GTK_WINDOW(s->win), &s->cfg);
+            return;
         case OID_IOT_DISCOVER:
             if ((int)lrint(raw_val) == 1) settings_iot_discover_start(s);
             return;
@@ -4100,6 +4109,9 @@ static void settings_exec_opt_action(SettingsApp *s, const SettingOpt *opt) {
             break;
         case OID_IOT_HA_URL:
             settings_paste_clip_for(s, CLIP_PASTE_IOT_HA_URL);
+            break;
+        case OID_MODEL_STUDIO:
+            rosie_model_studio_open(GTK_WINDOW(s->win), &s->cfg);
             break;
         case OID_IOT_DISCOVER:
             settings_iot_discover_start(s);

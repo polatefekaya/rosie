@@ -30,7 +30,9 @@
 #include "core/rosie_config.h"
 #include "core/rosie_cu_bridge.h"
 #include "core/rosie_identity.h"
+#include "core/rosie_infer.h"
 #include "core/rosie_iot.h"
+#include "core/rosie_model_registry.h"
 #include "core/rosie_meeting.h"
 #include "core/rosie_meeting_dsp.h"
 #include "core/rosie_os_actions.h"
@@ -72,7 +74,7 @@
  * ========================================================================= */
 
 #define CHAOS_DEFAULT_SEED UINT64_C(0xC0FFEE1234567890)
-#define CHAOS_NUM_ARENAS   12
+#define CHAOS_NUM_ARENAS   13
 
 typedef struct {
     uint64_t state;
@@ -4461,6 +4463,116 @@ static void arena12_m78_os_control_plane_torture(ChaosRng *rng) {
     }
 }
 
+/* =========================================================================
+ * ARENA 13: M84 Pluggable Providers, Adaptive Controls, SSE, GGUF & JPEG Chaos
+ * ========================================================================= */
+static void arena13_m84_pluggable_models_and_infer_chaos(ChaosRng *rng) {
+    /* 1. 450 randomized chunk-split <think> stream splitter vectors */
+    for (int i = 0; i < 450; i++) {
+        RosieStr txt, thk;
+        rosie_str_init(&txt, 64u);
+        rosie_str_init(&thk, 64u);
+        RosieThinkStream ts;
+        rosie_think_stream_init(&ts, &txt, &thk, NULL, NULL, NULL);
+        const char *sample = (i % 3 == 0) ? "<think>secret plan</think>Visible answer 42."
+                           : (i % 3 == 1) ? "Plain <notathink> text <think>inner"
+                           : "<THINK>Upper case</THINK> Clean output!";
+        size_t slen = strlen(sample);
+        size_t off = 0u;
+        while (off < slen) {
+            size_t step = 1u + (size_t)(rng_u32(rng) % 7u);
+            if (off + step > slen) step = slen - off;
+            rosie_think_stream_feed(&ts, sample + off, step);
+            off += step;
+        }
+        rosie_think_stream_flush(&ts);
+        if (i % 3 == 0) {
+            CHAOS_CHECK(txt.data && strcmp(txt.data, "Visible answer 42.") == 0);
+            CHAOS_CHECK(thk.data && strcmp(thk.data, "secret plan") == 0);
+        } else if (i % 3 == 2) {
+            CHAOS_CHECK(txt.data && strcmp(txt.data, "Clean output!") == 0);
+        } else {
+            CHAOS_CHECK(txt.data && strstr(txt.data, "<notathink>") != NULL);
+        }
+        rosie_str_clear(&txt);
+        rosie_str_clear(&thk);
+    }
+
+    /* 2. 300 malformed / truncated provider `/models` JSON payloads */
+    for (int i = 0; i < 300; i++) {
+        char fuzz[256];
+        size_t flen = 1u + (size_t)(rng_u32(rng) % 240u);
+        rng_bytes(rng, (uint8_t *)fuzz, flen);
+        for (size_t k = 0u; k < flen; k++) if (fuzz[k] == '\0') fuzz[k] = '{';
+        fuzz[flen] = '\0';
+        RosieModelSpec out[8];
+        size_t n = rosie_model_parse_provider_models_json((RosieProviderDriver)(i % 4), "fuzz", fuzz, out, 8u);
+        CHAOS_CHECK(n <= 8u);
+    }
+
+    /* 3. 200 corrupted / truncated GGUF binary headers */
+    for (int i = 0; i < 200; i++) {
+        char gp[512];
+        snprintf(gp, sizeof(gp), "%s/fuzz_%d.gguf", g_tmp_root, i);
+        FILE *f = fopen(gp, "wb");
+        if (f) {
+            uint8_t raw[128];
+            size_t rlen = 4u + (size_t)(rng_u32(rng) % 120u);
+            rng_bytes(rng, raw, rlen);
+            if (i % 2 == 0) memcpy(raw, "GGUF", 4u);
+            fwrite(raw, 1u, rlen, f);
+            fclose(f);
+        }
+        RosieGgufInfo gi;
+        (void)rosie_gguf_introspect_file(gp, NULL, &gi);
+        CHAOS_CHECK(gi.context_length >= 0 && gi.context_length <= 2000000);
+        rosie_fs_unlink(gp);
+    }
+
+    /* 4. 250 randomized model configurations -> NEVER emit a "Text" control button! */
+    RosieModelRegistry reg;
+    rosie_model_registry_init(&reg);
+    RosieProvider tp;
+    rosie_provider_template_apply(&tp, "cerebras");
+    rosie_model_registry_upsert_provider(&reg, &tp);
+    for (int i = 0; i < 250; i++) {
+        RosieModelSpec m;
+        rosie_model_spec_init_defaults(&m);
+        snprintf(m.id, sizeof(m.id), "fm-%d", i);
+        rosie_strlcpy(m.provider_id, (i % 2 == 0) ? "cerebras" : "local", sizeof(m.provider_id));
+        rosie_strlcpy(m.model_id, (i % 3 == 0) ? "o3-mini" : (i % 3 == 1 ? "grok-2-vision" : "qwen3-32b"), sizeof(m.model_id));
+        m.caps = rng_u32(rng) & 0x7Fu;
+        m.thinking_mode = (RosieThinkingMode)(i % 5);
+        rosie_model_apply_family_defaults(&m, rosie_model_registry_find_provider_c(&reg, m.provider_id));
+        RosieModelControl ctrls[ROSIE_MAX_MODEL_CONTROLS];
+        size_t nc = rosie_model_build_controls(&reg, &m, (i & 1) != 0, ctrls, ROSIE_MAX_MODEL_CONTROLS);
+        bool clean = true;
+        for (size_t k = 0u; k < nc; k++) {
+            if (strcmp(ctrls[k].key, "cap_text") == 0 || rosie_str_ieq(ctrls[k].label, "Text") ||
+                rosie_str_ieq(ctrls[k].label, "Text Input")) clean = false;
+        }
+        CHAOS_CHECK(clean && nc <= ROSIE_MAX_MODEL_CONTROLS);
+    }
+
+    /* 5. Odd-dimension JPEG encoding torture (non-multiple-of-8 widths & heights) */
+    static const int k_dims[][2] = { {1,1}, {7,9}, {13,29}, {17,15}, {63,47}, {128,72} };
+    for (size_t d = 0u; d < ROSIE_ARRAY_LEN(k_dims); d++) {
+        int w = k_dims[d][0], h = k_dims[d][1];
+        uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3u);
+        CHAOS_CHECK(rgb != NULL);
+        if (rgb) {
+            rng_bytes(rng, rgb, (size_t)w * (size_t)h * 3u);
+            uint8_t *jpg = NULL;
+            size_t jlen = 0u;
+            bool ok = rosie_jpeg_encode_rgb(rgb, w, h, 35 + (int)d * 10, &jpg, &jlen);
+            CHAOS_CHECK(ok && jpg && jlen > 64u && jpg[0] == 0xFFu && jpg[1] == 0xD8u &&
+                        jpg[jlen - 2u] == 0xFFu && jpg[jlen - 1u] == 0xD9u);
+            free(jpg);
+            free(rgb);
+        }
+    }
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -4494,7 +4606,8 @@ int main(void) {
         "Arena 9: M70-72 MT Concurrency, PQ-E2EE, AES-GCM & RSE2",
         "Arena 10: M70-72 Parsers, Jail, Bridge, Speaker & UTF-8",
         "Arena 11: M76-77 Real-Human IoT/Fact/App/VAD Torture",
-        "Arena 12: M78 Universal OS Control Plane Injection & RBAC"
+        "Arena 12: M78 Universal OS Control Plane Injection & RBAC",
+        "Arena 13: M84 Pluggable Models, SSE, GGUF & JPEG Chaos"
     };
     static const ArenaFn k_fns[CHAOS_NUM_ARENAS] = {
         arena1_wire_protocol_fuzz,
@@ -4508,7 +4621,8 @@ int main(void) {
         arena9_m70_concurrency_pqc_crypto_chaos,
         arena10_m70_parsers_bridge_spk_text_fuzz,
         arena11_m76_m77_real_human_adversarial_torture,
-        arena12_m78_os_control_plane_torture
+        arena12_m78_os_control_plane_torture,
+        arena13_m84_pluggable_models_and_infer_chaos
     };
 
     printf("================================================================================\n");

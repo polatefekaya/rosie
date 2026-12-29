@@ -66,6 +66,12 @@ class SettingsCompanionView(
     private val incognitoToggle: RosieToggle
     private val wakeToggle: RosieToggle
 
+    // Pluggable Models, Providers & Role Bindings (synced live from desktop)
+    private val modelsContainer: LinearLayout
+    private var expandedModelId: String? = null
+    private var addProvOpen = false
+    private var addModelOpen = false
+
     // Keyboard IME
     private val micPermRow: RosieRow
     private val holdTalkToggle: RosieToggle
@@ -340,6 +346,13 @@ class SettingsCompanionView(
             setOnClickListener { openPanicConfirmSheet() }
         })
 
+        // ==================== 4b. MODELS, PROVIDERS & BINDINGS ====================
+        list.addView(RosieComponents.sectionHeader(context, "Models & providers", topPaddingDp = 24f))
+        modelsContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        list.addView(modelsContainer)
+
         // ==================== 5. KEYBOARD IME ====================
         list.addView(RosieComponents.sectionHeader(context, "Rosie keyboard", topPaddingDp = 24f))
 
@@ -405,6 +418,189 @@ class SettingsCompanionView(
         scroll.addView(list)
         addView(scroll)
         refresh()
+    }
+
+    private fun rebuildModelsSection(accent: Int) {
+        modelsContainer.removeAllViews()
+        val g = RosieTokens.dp(context, RosieTokens.Space.GUTTER)
+        val reg = hub.modelRegistry
+        if (!hub.connected && reg.models.isEmpty()) {
+            modelsContainer.addView(RosieRow(context, "Offline", "Connect to desktop to manage providers & models"))
+            return
+        }
+
+        // 1. Role Bindings (tap any role to cycle compatible models cleanly)
+        val roleMeta = listOf(
+            "chat" to "Chat brain",
+            "agent" to "Agent planner",
+            "vision" to "Vision & grounder",
+            "escalate" to "Stuck escalation",
+            "dictation" to "Dictation cleanup",
+            "meeting" to "Meetings",
+        )
+        for ((roleKey, roleLabel) in roleMeta) {
+            val cur = reg.bindings[roleKey]
+            val compatible = if (roleKey == "vision") reg.models.filter { it.hasVision } else reg.models
+            val curModel = reg.models.firstOrNull { it.id == cur?.primaryModelId }
+            val sub = if (cur?.fallbackIds?.isNotEmpty() == true) {
+                "Fallback: ${cur.fallbackIds.first()}"
+            } else {
+                "Tap to switch model"
+            }
+            modelsContainer.addView(RosieRow(context, roleLabel, sub).apply {
+                setTrailing(curModel?.displayName ?: "None", accent)
+                setOnClickListener {
+                    if (compatible.isEmpty()) return@setOnClickListener
+                    val idx = compatible.indexOfFirst { it.id == cur?.primaryModelId }
+                    val next = compatible[(idx + 1) % compatible.size]
+                    val fb = if (next.providerId != "local") {
+                        listOf(if (roleKey == "vision") "local-vision" else "local-brain")
+                    } else emptyList()
+                    hub.setRoleBinding(roleKey, next.id, fb)
+                }
+            })
+            modelsContainer.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
+        }
+
+        // 2. Registered Models (inline expandable adaptive controls — ZERO "Text" capability button!)
+        for (m in reg.models) {
+            val provName = reg.providers.firstOrNull { it.id == m.providerId }?.name ?: m.providerId
+            val tags = buildString {
+                append(provName)
+                if (m.hasVision) append(" · Vision")
+                if (m.hasThinking) append(" · Thinking")
+                if (m.probed && m.lastProbeOk && m.lastTtftMs > 0) append(" · ${m.lastTtftMs}ms")
+            }
+            val expanded = expandedModelId == m.id
+            modelsContainer.addView(RosieRow(context, m.displayName, tags, showChevron = true).apply {
+                setTrailing(if (expanded) "Hide" else "Tune", accent)
+                setOnClickListener {
+                    expandedModelId = if (expanded) null else m.id
+                    rebuildModelsSection(accent)
+                }
+            })
+            if (expanded) {
+                val panel = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(g, RosieTokens.dp(context, 4f), g, RosieTokens.dp(context, 10f))
+                }
+                for (ctrl in m.controls.filter { it.tier == 0 }) {
+                    val row = RosieRow(context, ctrl.label, ctrl.hint).apply {
+                        setTrailing(ctrl.value.ifBlank { "default" }, accent)
+                        setOnClickListener {
+                            if (ctrl.widget == 0) {
+                                val nv = if (ctrl.value.equals("true", true)) "false" else "true"
+                                hub.updateModelControl(m.id, ctrl.key, nv)
+                            } else if (ctrl.widget == 1 && ctrl.options.isNotEmpty()) {
+                                val ci = ctrl.options.indexOfFirst { it.equals(ctrl.value, true) }.coerceAtLeast(0)
+                                val nv = ctrl.options[(ci + 1) % ctrl.options.size]
+                                hub.updateModelControl(m.id, ctrl.key, nv)
+                            }
+                        }
+                    }
+                    panel.addView(row)
+                }
+                val actionLine = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, RosieTokens.dp(context, 6f), 0, 0)
+                }
+                actionLine.addView(RosieComponents.textAction(context, "Probe", accent) {
+                    hub.probeModel(m.id, testVision = m.hasVision)
+                })
+                if (!m.builtin && reg.providers.size > 1) {
+                    actionLine.addView(RosieComponents.textAction(context, "Switch provider", RosieTokens.INK_SECONDARY) {
+                        val pi = reg.providers.indexOfFirst { it.id == m.providerId }.coerceAtLeast(0)
+                        val np = reg.providers[(pi + 1) % reg.providers.size]
+                        hub.rebindModelProvider(m.id, np.id)
+                    })
+                    actionLine.addView(RosieComponents.textAction(context, "Remove", RosieTokens.CORAL) {
+                        hub.deleteModelSpec(m.id)
+                        expandedModelId = null
+                    })
+                }
+                panel.addView(actionLine)
+                modelsContainer.addView(panel)
+            }
+            modelsContainer.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
+        }
+
+        // 3. Inline Add Provider / Add Model actions (clean borderless forms)
+        modelsContainer.addView(RosieRow(context, "Add external provider", "Cerebras, Groq, xAI, OpenRouter, Anthropic, Gemini").apply {
+            setTrailing(if (addProvOpen) "Close" else "Add", accent)
+            setOnClickListener {
+                addProvOpen = !addProvOpen
+                rebuildModelsSection(accent)
+            }
+        })
+        if (addProvOpen) {
+            val form = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(g, RosieTokens.dp(context, 6f), g, RosieTokens.dp(context, 12f))
+            }
+            var selectedTpl = "cerebras"
+            val nameWrap = RosieComponents.underlineInput(context, "Provider name (e.g. My Cerebras)", "", accent)
+            val keyWrap = RosieComponents.underlineInput(context, "API token or env:CEREBRAS_API_KEY", "", accent)
+            val nameIn = RosieComponents.extractInput(nameWrap)
+            val keyIn = RosieComponents.extractInput(keyWrap)
+            val tplRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            for (tpl in listOf("cerebras", "groq", "xai", "openrouter", "gemini")) {
+                tplRow.addView(RosieComponents.textAction(context, RosieTokens.sentenceCase(tpl), accent) {
+                    selectedTpl = tpl
+                    nameIn.setText(RosieTokens.sentenceCase(tpl))
+                })
+            }
+            form.addView(tplRow)
+            form.addView(nameWrap)
+            form.addView(keyWrap)
+            form.addView(RosieComponents.textAction(context, "Save provider", accent) {
+                val nm = nameIn.text?.toString()?.trim().orEmpty().ifBlank { RosieTokens.sentenceCase(selectedTpl) }
+                val ky = keyIn.text?.toString()?.trim().orEmpty()
+                hub.addProviderTemplate(selectedTpl, nm, ky)
+                addProvOpen = false
+                rebuildModelsSection(accent)
+            })
+            modelsContainer.addView(form)
+        }
+        modelsContainer.addView(RosieComponents.hairline(context, RosieTokens.Space.GUTTER))
+
+        modelsContainer.addView(RosieRow(context, "Add custom model", "Bind any API model ID to a provider").apply {
+            setTrailing(if (addModelOpen) "Close" else "Add", accent)
+            setOnClickListener {
+                addModelOpen = !addModelOpen
+                rebuildModelsSection(accent)
+            }
+        })
+        if (addModelOpen) {
+            val form = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(g, RosieTokens.dp(context, 6f), g, RosieTokens.dp(context, 12f))
+            }
+            val nonLocal = reg.providers.firstOrNull { !it.builtin } ?: reg.providers.firstOrNull()
+            var pickedProv = nonLocal?.id ?: "local"
+            val aliasWrap = RosieComponents.underlineInput(context, "Friendly name (e.g. Fast Qwen 235B)", "", accent)
+            val wireWrap = RosieComponents.underlineInput(context, "Wire model ID (e.g. qwen-3-235b-a22b-instruct-2507)", "", accent)
+            val aliasIn = RosieComponents.extractInput(aliasWrap)
+            val wireIn = RosieComponents.extractInput(wireWrap)
+            val provRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            for (p in reg.providers.take(4)) {
+                provRow.addView(RosieComponents.textAction(context, p.name, accent) {
+                    pickedProv = p.id
+                })
+            }
+            form.addView(provRow)
+            form.addView(aliasWrap)
+            form.addView(wireWrap)
+            form.addView(RosieComponents.textAction(context, "Save model", accent) {
+                val wire = wireIn.text?.toString()?.trim().orEmpty()
+                if (wire.isNotBlank()) {
+                    val alias = aliasIn.text?.toString()?.trim().orEmpty().ifBlank { wire }
+                    hub.saveModelSpec("", alias, pickedProv, wire)
+                    addModelOpen = false
+                    rebuildModelsSection(accent)
+                }
+            })
+            modelsContainer.addView(form)
+        }
     }
 
     private fun sliderLabel(text: String): TextView = TextView(context).apply {
@@ -497,6 +693,7 @@ class SettingsCompanionView(
         incognitoToggle.setChecked(cfg.incognito)
         wakeToggle.setAccentColor(accent)
         wakeToggle.setChecked(hub.serverSettings.wakeEnabled)
+        rebuildModelsSection(accent)
 
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         micPermRow.setDotColor(if (hasMic) RosieTokens.SAGE else RosieTokens.AMBER)

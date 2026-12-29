@@ -24,8 +24,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -505,7 +507,7 @@ def main() -> int:
     nrestarts_start = service_nrestarts()
 
     print("================================================================================", flush=True)
-    print("  ROSIE ZERO-CLI LIVE HUMAN-SIMULATION E2E SUITE (80 REAL UI + VOICE + VWP CASES)", flush=True)
+    print("  ROSIE ZERO-CLI LIVE HUMAN-SIMULATION E2E SUITE (86 REAL UI + VOICE + VWP CASES)", flush=True)
     print("================================================================================", flush=True)
 
     try:
@@ -988,11 +990,157 @@ def main() -> int:
             f"say={say_vlist[:90]!r}",
         )
 
+        # ==================== ARENA 11: LIVE PLUGGABLE CLOUD API ROUTER, SSE, PRIVACY GATE & FAILOVER ====================
+        S.set_arena("Arena 11: Pluggable Cloud Providers, Live SSE Streaming, Incognito Cloud-Block & 503 Failover")
+
+        mock_state = {"calls": 0, "fail_503": False, "last_auth": "", "models_hits": 0}
+
+        class _MockOpenAiHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                mock_state["models_hits"] += 1
+                mock_state["last_auth"] = self.headers.get("Authorization", "")
+                payload = json.dumps({
+                    "data": [{
+                        "id": "e2e-cerebras-qwen3",
+                        "name": "E2E Cerebras Qwen3",
+                        "context_length": 65536,
+                        "supported_parameters": ["temperature", "reasoning"],
+                    }]
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                raw_req = self.rfile.read(n).decode("utf-8", errors="replace")
+                mock_state["calls"] += 1
+                mock_state["last_auth"] = self.headers.get("Authorization", "")
+                if mock_state["fail_503"]:
+                    err = b'{"error":{"message":"mock overloaded"}}'
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+
+                is_stream = '"stream":true' in raw_req
+                if is_stream:
+                    chunks = [
+                        'data: {"choices":[{"delta":{"reasoning_content":"secret cloud thought"}}]}\n\n',
+                        'data: {"choices":[{"delta":{"content":"<think>hidden</think>{\\"say\\":\\"Cloud sentinel ALPHA-9000 online.\\"}"}}]}\n\n',
+                        'data: [DONE]\n\n',
+                    ]
+                    body = "".join(chunks).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = json.dumps({
+                        "choices": [{"message": {"content": '{"say":"Cloud sentinel ALPHA-9000 online."}'}}]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenAiHandler)
+        mock_port = mock_srv.server_address[1]
+        mock_thr = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thr.start()
+        try:
+            mock_url = f"http://127.0.0.1:{mock_port}/v1"
+            ok_ps, raw_ps = cli.vault_query(f"@op:provider_save|e2e-mock|E2E Mock Cloud|openai_compat|{mock_url}|csk-e2e-secret-9999|cloud|0")
+            ok_pf, raw_pf = cli.vault_query("@op:provider_fetch|e2e-mock")
+            ok_ms, raw_ms = cli.vault_query("@op:model_save|e2e-cloud-qwen|E2E Cloud Qwen|e2e-mock|e2e-cerebras-qwen3||low")
+            ok_pr, raw_pr = cli.vault_query("@op:model_probe|e2e-cloud-qwen|0")
+            ok_bs, raw_bs = cli.vault_query("@op:bind_set|chat|e2e-cloud-qwen|local-brain|inherit")
+
+            reg_bundle = json.loads(raw_bs) if raw_bs.startswith("{") else {}
+            mreg = reg_bundle.get("modelRegistry", {})
+            e2e_m = next((m for m in mreg.get("models", []) if m.get("id") == "e2e-cloud-qwen"), None)
+            e2e_p = next((p for p in mreg.get("providers", []) if p.get("id") == "e2e-mock"), None)
+            no_text_btn = (e2e_m is not None) and all(
+                c.get("key", "").lower() != "cap_text" and c.get("label", "").lower() not in ("text", "text input")
+                for c in e2e_m.get("controls", [])
+            )
+            masked_ok = (e2e_p is not None) and ("csk-e2e-secret-9999" not in raw_bs) and bool(e2e_p.get("has_api_key"))
+            S.check(
+                "C79",
+                "Live @op provider/fetch/model/probe/bind CRUD succeeds with masked key & ZERO Text capability toggle",
+                ok_ps and ok_pf and ok_ms and ok_pr and ok_bs and mock_state["models_hits"] >= 1 and no_text_btn and masked_ok,
+                f"models_hits={mock_state['models_hits']}, probed={e2e_m.get('last_probe_ok') if e2e_m else None}",
+            )
+
+            # C80: Real cloud SSE streaming chat via live rosie.service (strips <think> & streams MSG_DELTA!)
+            calls_before = mock_state["calls"]
+            ok_cl, say_cl, deltas_cl, _ = cli.chat_req(CHAT_OP_TURN, "Say hello from the cloud router.", lang="en")
+            S.check(
+                "C80",
+                "Live phone chat routes to plugged external SSE provider & strips <think> cleanly",
+                ok_cl and mock_state["calls"] > calls_before and "alpha-9000" in say_cl.lower() and "hidden" not in say_cl.lower() and "Bearer csk-e2e-secret-9999" in mock_state["last_auth"],
+                f"say={say_cl[:80]!r}, deltas={len(deltas_cl)}",
+            )
+
+            # C81: HARD PRIVACY GATE — Incognito MUST block cloud provider (0 HTTP calls) & fail over to local!
+            cli.vault_query("@op:settings|incognito|1")
+            calls_incog = mock_state["calls"]
+            ok_inc, say_inc, _, _ = cli.chat_req(CHAT_OP_TURN, "Compute 5 plus 4 and reply with the number.", lang="en")
+            cli.vault_query("@op:settings|incognito|0")
+            S.check(
+                "C81",
+                "Incognito hard-blocks cloud provider (0 external HTTP calls) & answers locally",
+                ok_inc and mock_state["calls"] == calls_incog and ("9" in say_inc or "nine" in say_inc.lower()),
+                f"cloud_calls_delta={mock_state['calls'] - calls_incog}, say={say_inc[:70]!r}",
+            )
+
+            # C82: AUTOMATIC 503 FAILOVER — External provider returns 503 -> seamless local fallback!
+            mock_state["fail_503"] = True
+            calls_503 = mock_state["calls"]
+            ok_fo, say_fo, _, _ = cli.chat_req(CHAT_OP_TURN, "Compute 8 plus 3 and reply with the number.", lang="en")
+            S.check(
+                "C82",
+                "External HTTP 503 seamlessly fails over to local-brain fallback without crashing",
+                ok_fo and mock_state["calls"] > calls_503 and ("11" in say_fo or "eleven" in say_fo.lower()),
+                f"say={say_fo[:70]!r}",
+            )
+
+            # C83: Text-only model MUST be strictly rejected when attempting to bind to Vision role!
+            ok_badv, raw_badv = cli.vault_query("@op:bind_set|vision|e2e-cloud-qwen||inherit")
+            S.check(
+                "C83",
+                "Text-only cloud model strictly rejected from Vision role binding",
+                (not ok_badv) and ("vision" in raw_badv.lower()),
+                f"resp={raw_badv[:80]!r}",
+            )
+
+            # C84: Clean restoration of chat binding & removal of temporary E2E provider/model
+            ok_rb, _ = cli.vault_query("@op:bind_set|chat|local-brain||inherit")
+            ok_dm, _ = cli.vault_query("@op:model_delete|e2e-cloud-qwen")
+            ok_dp, raw_dp = cli.vault_query("@op:provider_delete|e2e-mock")
+            S.check(
+                "C84",
+                "Restored chat -> local-brain and cleanly removed temporary E2E provider/model",
+                ok_rb and ok_dm and ok_dp and "e2e-mock" not in raw_dp,
+            )
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
         rc_act2, out_act2, _ = run_cmd(["systemctl", "--user", "is-active", "rosie.service"])
         nrestarts_end = service_nrestarts()
         S.check(
-            "C79",
-            "rosie.service stayed continuously active across all 78 live cases (0 restarts, 0 leaked overlays)",
+            "C85",
+            "rosie.service stayed continuously active across all 84 live cases (0 restarts, 0 leaked overlays)",
             rc_act2 == 0 and out_act2.strip() == "active" and nrestarts_end == nrestarts_start and len(rosie_layers()) == 0,
             f"restarts={nrestarts_end - nrestarts_start}",
         )
@@ -1003,7 +1151,7 @@ def main() -> int:
         runbook_path = rb_named if rb_named.exists() else rb_owner
         spk_ok = spk_path.exists() and (owner_name in spk_path.read_text(encoding="utf-8"))
         rb_ok = runbook_path.exists() and runbook_path.stat().st_size > 10000
-        S.check("C80", "User real speakers.json & neaslator-runbook.md 100% intact", spk_ok and rb_ok)
+        S.check("C86", "User real speakers.json & neaslator-runbook.md 100% intact", spk_ok and rb_ok)
 
     finally:
         # Guaranteed clean restoration even on unexpected failure
@@ -1012,6 +1160,10 @@ def main() -> int:
         if cli:
             try:
                 cli.vault_query("@op:settings|incognito|0")
+                cli.vault_query("@op:bind_set|chat|local-brain||inherit")
+                cli.vault_query("@op:bind_set|vision|local-vision||inherit")
+                cli.vault_query("@op:model_delete|e2e-cloud-qwen")
+                cli.vault_query("@op:provider_delete|e2e-mock")
                 cli.vault_query("@op:iot_remove|E2E Desk Accent")
                 cli.vault_query("@op:wf_delete|e2e-smoke-flow")
                 cli.vault_query("@op:agent|chat-end|")

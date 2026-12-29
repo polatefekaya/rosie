@@ -23,6 +23,7 @@
 #include "core/rosie_cu_tracker.h"
 #include "core/rosie_hw.h"
 #include "core/rosie_identity.h"
+#include "core/rosie_infer.h"
 #include "core/rosie_intent.h"
 #include "core/rosie_iot.h"
 #include "core/rosie_mcp.h"
@@ -129,6 +130,8 @@ struct RosieLinuxAgent {
     int64_t                     ocr_last_used_us;
     RosieVisionSpecialist      *specialist;
     RosieVisionSpecialist      *brain;
+    pthread_mutex_t             infer_mu;
+    RosieInferRouter            infer;
     pthread_mutex_t             vram_slot_mu;
     guint                       brain_idle_timer;
 
@@ -1567,6 +1570,60 @@ static bool lx_visual_ground(void *ctx, const char *visual_query, int32_t *x_out
             }
         }
 
+        /* Milestone 84: Pluggable Cloud/Remote Vision Grounder when ROSIE_MROLE_VISION is bound! */
+        pthread_mutex_lock(&la->infer_mu);
+        (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+        bool remote_vis = rosie_infer_role_uses_remote(&la->infer, ROSIE_MROLE_VISION);
+        pthread_mutex_unlock(&la->infer_mu);
+        if (remote_vis) {
+            RosieInferImage im = { .rgb = vis_rgb, .width = vis_w, .height = vis_h };
+            char gprompt[512];
+            snprintf(gprompt, sizeof(gprompt),
+                     "Locate the UI element: \"%s\". Reply ONLY with JSON {\"x\": <number>, \"y\": <number>} "
+                     "marking the center of the element in 0..1000 normalized coordinates.",
+                     visual_query);
+            RosieInferRequest ireq;
+            memset(&ireq, 0, sizeof(ireq));
+            ireq.system_prompt      = "You are a precise UI coordinate grounder. Reply strictly with JSON {\"x\":N,\"y\":N}.";
+            ireq.user_prompt        = gprompt;
+            ireq.image              = &im;
+            ireq.default_temp       = 0.0f;
+            ireq.default_max_tokens = 64;
+            ireq.stream             = false;
+            ireq.want_json          = true;
+            ireq.incognito          = rosie_linux_agent_is_incognito(la);
+            ireq.auto_hush          = agent_privacy_is_hushed_or_incognito(la);
+
+            RosieInferResult ires;
+            rosie_infer_result_init(&ires);
+            pthread_mutex_lock(&la->infer_mu);
+            bool gok = rosie_infer_run_role(&la->infer, ROSIE_MROLE_VISION, &ireq, &ires);
+            pthread_mutex_unlock(&la->infer_mu);
+            if (gok && ires.text.data) {
+                const char *obj = rosie_json_find_llm_object(ires.text.data);
+                int64_t rx = -1, ry = -1;
+                if (obj && rosie_json_get_int(obj, "x", &rx) && rosie_json_get_int(obj, "y", &ry) &&
+                    rx >= 0 && ry >= 0) {
+                    int nx = 0, ny = 0;
+                    rosie_infer_to_norm1000(ires.coord_space, (double)rx, (double)ry,
+                                            ires.sent_img_w > 0 ? ires.sent_img_w : vis_w,
+                                            ires.sent_img_h > 0 ? ires.sent_img_h : vis_h,
+                                            &nx, &ny);
+                    *x_out = (int32_t)(((int64_t)nx * vis_w) / 1000);
+                    *y_out = (int32_t)(((int64_t)ny * vis_h) / 1000);
+                    fprintf(stderr, "rosie-agent: visual_ground [remote:%s/%s] -> ok=1 pos=(%d,%d) ttft=%lldms\n",
+                            ires.used_provider_id, ires.used_wire_model, *x_out, *y_out,
+                            (long long)ires.ttft_ms);
+                    fflush(stderr);
+                    rosie_infer_result_clear(&ires);
+                    vox_config_clear(&cfg_copy);
+                    free(vis_rgb);
+                    return true;
+                }
+            }
+            rosie_infer_result_clear(&ires);
+        }
+
         char smode[32] = "";
         RosieGroundResult sres;
         memset(&sres, 0, sizeof(sres));
@@ -1796,7 +1853,42 @@ static bool lx_ask_multimodal_vision(RosieLinuxAgent *la, const VoxConfig *cfg_c
 
     int64_t t0 = rosie_time_monotonic_us();
     bool ok = false;
-    if (la->brain && rosie_vision_specialist_has_vision(la->brain)) {
+
+    /* Milestone 84: Pluggable Vision Role (Cerebras/Groq/xAI/OpenRouter/Gemini/Anthropic/Custom) */
+    pthread_mutex_lock(&la->infer_mu);
+    (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+    bool remote_vis_ask = rosie_infer_role_uses_remote(&la->infer, ROSIE_MROLE_VISION);
+    pthread_mutex_unlock(&la->infer_mu);
+    if (remote_vis_ask) {
+        RosieInferImage im = { .rgb = use_rgb, .width = dw, .height = dh };
+        RosieInferRequest ireq;
+        memset(&ireq, 0, sizeof(ireq));
+        ireq.system_prompt      = sys_prompt;
+        ireq.user_prompt        = user_prompt;
+        ireq.image              = &im;
+        ireq.default_temp       = temp;
+        ireq.default_max_tokens = max_tok;
+        ireq.stream             = false;
+        ireq.incognito          = rosie_linux_agent_is_incognito(la);
+        ireq.auto_hush          = agent_privacy_is_hushed_or_incognito(la);
+
+        RosieInferResult ires;
+        rosie_infer_result_init(&ires);
+        pthread_mutex_lock(&la->infer_mu);
+        bool rok = rosie_infer_run_role(&la->infer, ROSIE_MROLE_VISION, &ireq, &ires);
+        pthread_mutex_unlock(&la->infer_mu);
+        if (rok && ires.text.data && ires.text.data[0]) {
+            rosie_strlcpy(out, ires.text.data, out_cap);
+            if (tot_ms_out) *tot_ms_out = (double)(rosie_time_monotonic_us() - t0) / 1000.0;
+            ok = true;
+            fprintf(stderr, "rosie-agent: vision_ask [remote:%s/%s] -> %zuB (%lldms)\n",
+                    ires.used_provider_id, ires.used_wire_model, ires.text.len, (long long)ires.total_ms);
+            fflush(stderr);
+        }
+        rosie_infer_result_clear(&ires);
+    }
+
+    if (!ok && la->brain && rosie_vision_specialist_has_vision(la->brain)) {
         pthread_mutex_lock(&la->vram_slot_mu);
         lx_prepare_vram_for_brain(la, cfg_copy);
         ok = rosie_vision_specialist_ask_vision(la->brain, use_rgb, dw, dh, sys_prompt,
@@ -1827,12 +1919,28 @@ static bool lx_ask_multimodal_vision(RosieLinuxAgent *la, const VoxConfig *cfg_c
     return ok && out[0] != '\0';
 }
 
+typedef struct {
+    RosieStr            accum;
+    RosieVisionStreamCb on_partial;
+    void               *ud;
+} AgentInferStreamBridge;
+
+static void agent_infer_on_text(const char *delta, void *ud) {
+    AgentInferStreamBridge *sb = (AgentInferStreamBridge *)ud;
+    if (!sb || !delta || !*delta) return;
+    rosie_str_append(&sb->accum, delta);
+    if (sb->on_partial && sb->accum.data) {
+        sb->on_partial(sb->accum.data, sb->ud);
+    }
+}
+
 /* Unified explicit-mode LLM dispatcher (never guesses vision attachment via prompt substrings!). */
-static bool lx_llm_dispatch(RosieLinuxAgent *la, const char *sys_prompt, const char *user_prompt,
-                            bool attach_screen, bool is_chat, bool use_chat_think,
-                            float temp, int max_tok,
-                            RosieVisionStreamCb on_partial, void *stream_ud,
-                            char *raw_out, size_t raw_cap) {
+static bool lx_llm_dispatch_role(RosieLinuxAgent *la, RosieModelRole role,
+                                 const char *sys_prompt, const char *user_prompt,
+                                 bool attach_screen, bool is_chat, bool use_chat_think,
+                                 float temp, int max_tok,
+                                 RosieVisionStreamCb on_partial, void *stream_ud,
+                                 char *raw_out, size_t raw_cap) {
     if (!la || !sys_prompt || !user_prompt || !raw_out || raw_cap == 0u) return false;
     raw_out[0] = '\0';
 
@@ -1921,7 +2029,63 @@ static bool lx_llm_dispatch(RosieLinuxAgent *la, const char *sys_prompt, const c
         }
     }
 
-    /* Text-only path: Dynamic Brain slot -> resident Gemma 4 E4B -> fallback LLM backend */
+    /* Text-only path: Milestone 84 Pluggable Router (Cerebras/Groq/xAI/OpenRouter/Anthropic/Gemini)
+     * -> Local Dynamic Brain slot -> resident Gemma 4 E4B -> fallback LLM backend */
+    pthread_mutex_lock(&la->infer_mu);
+    (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+    bool use_remote_role = rosie_infer_role_uses_remote(&la->infer, role);
+    pthread_mutex_unlock(&la->infer_mu);
+
+    if (use_remote_role) {
+        AgentInferStreamBridge sbridge;
+        rosie_str_init(&sbridge.accum, 256u);
+        sbridge.on_partial = on_partial;
+        sbridge.ud         = stream_ud;
+
+        RosieInferRequest ireq;
+        memset(&ireq, 0, sizeof(ireq));
+        ireq.system_prompt      = sys_prompt;
+        ireq.user_prompt        = user_prompt;
+        ireq.default_temp       = temp;
+        ireq.default_max_tokens = max_tok;
+        ireq.stream             = (on_partial != NULL);
+        ireq.want_json          = (role == ROSIE_MROLE_AGENT);
+        ireq.incognito          = rosie_linux_agent_is_incognito(la);
+        ireq.auto_hush          = agent_privacy_is_hushed_or_incognito(la);
+        ireq.has_vault_data     = (strstr(user_prompt, "RETRIEVED_VAULT_NOTES") != NULL);
+        ireq.cancel             = &la->shutting_down;
+        ireq.on_text            = on_partial ? agent_infer_on_text : NULL;
+        ireq.cb_ud              = &sbridge;
+
+        RosieInferResult ires;
+        rosie_infer_result_init(&ires);
+        pthread_mutex_lock(&la->infer_mu);
+        bool rok = rosie_infer_run_role(&la->infer, role, &ireq, &ires);
+        pthread_mutex_unlock(&la->infer_mu);
+        rosie_str_clear(&sbridge.accum);
+
+        if (rok && ires.text.data && ires.text.data[0]) {
+            rosie_strlcpy(raw_out, ires.text.data, raw_cap);
+            fprintf(stderr, "rosie-agent: decide [remote:%s/%s%s] -> %zuB (ttft=%lldms, tot=%lldms)\n",
+                    ires.used_provider_id, ires.used_wire_model,
+                    ires.used_fallback ? " fallback" : "",
+                    ires.text.len, (long long)ires.ttft_ms, (long long)ires.total_ms);
+            fflush(stderr);
+            rosie_infer_result_clear(&ires);
+            vox_config_clear(&cfg_copy);
+            return true;
+        }
+        if (ires.blocked_by_privacy) {
+            fprintf(stderr, "rosie-agent: privacy gate blocked cloud role=%s — failing over to local model\n",
+                    rosie_model_role_name(role));
+        } else if (ires.error[0]) {
+            fprintf(stderr, "rosie-agent: remote role=%s failed (%s) — failing over to local model\n",
+                    rosie_model_role_name(role), ires.error);
+        }
+        fflush(stderr);
+        rosie_infer_result_clear(&ires);
+    }
+
     if (la->brain && rosie_vision_specialist_available(la->brain)) {
         pthread_mutex_lock(&la->vram_slot_mu);
         lx_prepare_vram_for_brain(la, &cfg_copy);
@@ -1972,6 +2136,16 @@ static bool lx_llm_dispatch(RosieLinuxAgent *la, const char *sys_prompt, const c
     return true;
 }
 
+static bool lx_llm_dispatch(RosieLinuxAgent *la, const char *sys_prompt, const char *user_prompt,
+                            bool attach_screen, bool is_chat, bool use_chat_think,
+                            float temp, int max_tok,
+                            RosieVisionStreamCb on_partial, void *stream_ud,
+                            char *raw_out, size_t raw_cap) {
+    return lx_llm_dispatch_role(la, is_chat ? ROSIE_MROLE_CHAT : ROSIE_MROLE_AGENT,
+                                sys_prompt, user_prompt, attach_screen, is_chat, use_chat_think,
+                                temp, max_tok, on_partial, stream_ud, raw_out, raw_cap);
+}
+
 /* Explicit zero-vision text call for background workflows, DOM healing, and browser diagnosis. */
 static bool lx_ask_text_only(RosieLinuxAgent *la, const char *sys_prompt, const char *user_prompt,
                              int max_tok, char *raw_out, size_t raw_cap) {
@@ -1983,8 +2157,8 @@ bool rosie_linux_agent_think_text(RosieLinuxAgent *la, const char *sys_prompt,
                                   const char *user_prompt, int max_tokens,
                                   char *out, size_t out_cap) {
     if (!la || !sys_prompt || !user_prompt || !out || out_cap == 0u) return false;
-    return lx_llm_dispatch(la, sys_prompt, user_prompt, false, false, false,
-                           0.15f, max_tokens > 0 ? max_tokens : 768, NULL, NULL, out, out_cap);
+    return lx_llm_dispatch_role(la, ROSIE_MROLE_MEETING, sys_prompt, user_prompt, false, false, false,
+                                0.15f, max_tokens > 0 ? max_tokens : 768, NULL, NULL, out, out_cap);
 }
 
 void rosie_linux_agent_set_meeting_host(RosieLinuxAgent *la,
@@ -2270,6 +2444,46 @@ static bool lx_decide_escalate(void *ctx, const char *sys_prompt, const char *us
     RosieLinuxAgent *la = (RosieLinuxAgent *)ctx;
     if (!la || !sys_prompt || !user_prompt || !raw_out || raw_cap == 0u) return false;
     raw_out[0] = '\0';
+
+    /* Milestone 84: First try pluggable ROSIE_MROLE_ESCALATE via persistent keep-alive router! */
+    pthread_mutex_lock(&la->infer_mu);
+    (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+    bool has_esc_role = rosie_infer_role_uses_remote(&la->infer, ROSIE_MROLE_ESCALATE);
+    pthread_mutex_unlock(&la->infer_mu);
+    if (has_esc_role) {
+        size_t ulen = strlen(user_prompt);
+        size_t red_cap = ulen * 2u + 256u;
+        char *red_prompt = (char *)malloc(red_cap);
+        if (red_prompt) {
+            uint32_t redacted_n = 0u;
+            (void)rosie_privacy_redact_text(user_prompt, red_prompt, red_cap, &redacted_n);
+            RosieInferRequest ireq;
+            memset(&ireq, 0, sizeof(ireq));
+            ireq.system_prompt      = sys_prompt;
+            ireq.user_prompt        = red_prompt;
+            ireq.default_temp       = 0.0f;
+            ireq.default_max_tokens = 256;
+            ireq.stream             = false;
+            ireq.want_json          = true;
+            ireq.incognito          = rosie_linux_agent_is_incognito(la);
+            ireq.auto_hush          = agent_privacy_is_hushed_or_incognito(la);
+            RosieInferResult ires;
+            rosie_infer_result_init(&ires);
+            pthread_mutex_lock(&la->infer_mu);
+            bool eok = rosie_infer_run_role(&la->infer, ROSIE_MROLE_ESCALATE, &ireq, &ires);
+            pthread_mutex_unlock(&la->infer_mu);
+            free(red_prompt);
+            if (eok && ires.text.data && ires.text.data[0]) {
+                rosie_strlcpy(raw_out, ires.text.data, raw_cap);
+                fprintf(stderr, "rosie-agent: decide_escalate [remote:%s/%s] -> %zuB\n",
+                        ires.used_provider_id, ires.used_wire_model, ires.text.len);
+                fflush(stderr);
+                rosie_infer_result_clear(&ires);
+                return true;
+            }
+            rosie_infer_result_clear(&ires);
+        }
+    }
 
     pthread_mutex_lock(&la->cfg_mu);
     char url[256] = "", model[128] = "", apikey[256] = "";
@@ -3521,6 +3735,14 @@ RosieLinuxAgent *rosie_linux_agent_new(const VoxConfig *cfg,
             rosie_vision_specialist_select(la->specialist, la->cfg.agent_vision_model);
         }
     }
+    pthread_mutex_init(&la->infer_mu, NULL);
+    rosie_infer_router_init(&la->infer, NULL, NULL, NULL);
+    (void)rosie_model_registry_load(&la->infer.reg, NULL);
+    rosie_model_registry_sync_from_config(&la->infer.reg, &la->cfg);
+    if (!rosie_fs_exists(la->infer.reg.file_path)) {
+        (void)rosie_model_registry_save(&la->infer.reg, NULL);
+    }
+
     la->brain = rosie_vision_specialist_new_for_role("brain", la->cfg.agent_brain_ctx, false);
     if (la->brain) {
         rosie_vision_specialist_configure_brain(la->brain, &la->cfg);
@@ -3769,6 +3991,10 @@ void rosie_linux_agent_free(RosieLinuxAgent *la) {
         rosie_vision_specialist_free(la->specialist);
         la->specialist = NULL;
     }
+    pthread_mutex_lock(&la->infer_mu);
+    rosie_infer_router_clear(&la->infer);
+    pthread_mutex_unlock(&la->infer_mu);
+    pthread_mutex_destroy(&la->infer_mu);
     if (la->remote_cli) {
         rosie_remote_unref(la->remote_cli);
         la->remote_cli = NULL;
@@ -6630,6 +6856,13 @@ static void rpc_build_sync_json(RosieLinuxAgent *la, char *out, size_t out_cap) 
     rosie_json_append_escaped(&sb, vbuf);
     rosie_str_append_char(&sb, '"');
 
+    /* 7) Milestone 84: Pluggable Providers, Models, Adaptive Controls & Role Bindings (masked keys!) */
+    pthread_mutex_lock(&la->infer_mu);
+    (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+    rosie_str_append(&sb, ",\"modelRegistry\":");
+    rosie_model_registry_to_public_json(&la->infer.reg, &sb);
+    pthread_mutex_unlock(&la->infer_mu);
+
     rosie_str_append_char(&sb, '}');
     rosie_strlcpy(out, sb.data ? sb.data : "{}", out_cap);
     rosie_str_clear(&sb);
@@ -6888,6 +7121,174 @@ bool rosie_linux_agent_companion_rpc(RosieLinuxAgent *la,
                       rosie_spk_vault_save(&la->spk_vault, la->spk_vault_path);
             if (ok) la->spk_vault_mtime_us = rosie_fs_mtime_us(la->spk_vault_path);
             pthread_mutex_unlock(&la->identity_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+
+        /* Milestone 84: Pluggable Provider, Model & Role-Binding Companion CRUD */
+        if (strcmp(op, "provider_template") == 0 && np >= 2u && parts[1][0]) {
+            RosieProvider pr;
+            bool ok = rosie_provider_template_apply(&pr, parts[1]);
+            if (ok) {
+                if (np >= 3u && parts[2][0]) rosie_strlcpy(pr.name, parts[2], sizeof(pr.name));
+                if (np >= 4u && parts[3][0]) rosie_strlcpy(pr.api_key, parts[3], sizeof(pr.api_key));
+                pthread_mutex_lock(&la->infer_mu);
+                (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+                ok = rosie_model_registry_upsert_provider(&la->infer.reg, &pr) &&
+                     rosie_model_registry_save(&la->infer.reg, NULL);
+                pthread_mutex_unlock(&la->infer_mu);
+            }
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "provider_save") == 0 && np >= 5u && parts[2][0]) {
+            RosieProvider pr;
+            rosie_provider_init_defaults(&pr);
+            rosie_strlcpy(pr.id, parts[1], sizeof(pr.id));
+            rosie_strlcpy(pr.name, parts[2], sizeof(pr.name));
+            pr.driver = rosie_provider_driver_parse(parts[3]);
+            rosie_strlcpy(pr.base_url, parts[4], sizeof(pr.base_url));
+            if (np >= 6u) rosie_strlcpy(pr.api_key, parts[5], sizeof(pr.api_key));
+            if (np >= 7u && parts[6][0]) pr.privacy_zone = rosie_privacy_zone_parse(parts[6]);
+            if (np >= 8u && parts[7][0]) pr.allow_vault_to_cloud = (strcmp(parts[7], "1") == 0 || rosie_str_ieq(parts[7], "true"));
+            pthread_mutex_lock(&la->infer_mu);
+            (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+            bool ok = rosie_model_registry_upsert_provider(&la->infer.reg, &pr) &&
+                      rosie_model_registry_save(&la->infer.reg, NULL);
+            pthread_mutex_unlock(&la->infer_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "provider_delete") == 0 && np >= 2u && parts[1][0]) {
+            pthread_mutex_lock(&la->infer_mu);
+            (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+            bool ok = rosie_model_registry_delete_provider(&la->infer.reg, parts[1]) &&
+                      rosie_model_registry_save(&la->infer.reg, NULL);
+            pthread_mutex_unlock(&la->infer_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "provider_fetch") == 0 && np >= 2u && parts[1][0]) {
+            RosieModelSpec discovered[32];
+            char err[128] = "";
+            pthread_mutex_lock(&la->infer_mu);
+            (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+            size_t nd = rosie_infer_list_provider_models(&la->infer, parts[1], discovered, 32u, err, sizeof(err));
+            pthread_mutex_unlock(&la->infer_mu);
+            RosieStr js;
+            rosie_str_init(&js, 1024u);
+            rosie_str_append_fmt(&js, "{\"ok\":%s,\"count\":%zu,\"error\":\"", nd > 0u ? "true" : "false", nd);
+            rosie_json_append_escaped(&js, err);
+            rosie_str_append(&js, "\",\"models\":[");
+            for (size_t i = 0u; i < nd; i++) {
+                if (i > 0u) rosie_str_append_char(&js, ',');
+                rosie_str_append(&js, "{\"id\":\"");
+                rosie_json_append_escaped(&js, discovered[i].model_id);
+                rosie_str_append(&js, "\",\"name\":\"");
+                rosie_json_append_escaped(&js, discovered[i].display_name);
+                rosie_str_append_fmt(&js, "\",\"caps\":%u,\"ctx\":%d}",
+                                     (unsigned)rosie_model_effective_caps(&discovered[i]),
+                                     discovered[i].context_window);
+            }
+            rosie_str_append(&js, "]}");
+            rosie_strlcpy(out, js.data ? js.data : "{}", out_cap);
+            rosie_str_clear(&js);
+            return nd > 0u;
+        }
+        if (strcmp(op, "model_save") == 0 && np >= 5u && parts[3][0] && parts[4][0]) {
+            RosieModelSpec m;
+            rosie_model_spec_init_defaults(&m);
+            rosie_strlcpy(m.id, parts[1], sizeof(m.id));
+            rosie_strlcpy(m.display_name, parts[2][0] ? parts[2] : parts[4], sizeof(m.display_name));
+            rosie_strlcpy(m.provider_id, parts[3], sizeof(m.provider_id));
+            rosie_strlcpy(m.model_id, parts[4], sizeof(m.model_id));
+            if (np >= 6u && parts[5][0]) (void)rosie_model_apply_control(&m, "cap_vision", parts[5]);
+            if (np >= 7u && parts[6][0]) (void)rosie_model_apply_control(&m, "thinking_mode", parts[6]);
+            pthread_mutex_lock(&la->infer_mu);
+            (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+            bool ok = rosie_model_registry_upsert_model(&la->infer.reg, &m) &&
+                      rosie_model_registry_save(&la->infer.reg, NULL);
+            pthread_mutex_unlock(&la->infer_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "model_rebind") == 0 && np >= 3u && parts[1][0] && parts[2][0]) {
+            pthread_mutex_lock(&la->infer_mu);
+            (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+            bool ok = rosie_model_registry_rebind_model_provider(&la->infer.reg, parts[1], parts[2]) &&
+                      rosie_model_registry_save(&la->infer.reg, NULL);
+            pthread_mutex_unlock(&la->infer_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "model_ctrl") == 0 && np >= 4u && parts[1][0] && parts[2][0]) {
+            pthread_mutex_lock(&la->infer_mu);
+            (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+            RosieModelSpec *m = rosie_model_registry_find_model(&la->infer.reg, parts[1]);
+            bool ok = m && rosie_model_apply_control(m, parts[2], parts[3]) &&
+                      rosie_model_registry_save(&la->infer.reg, NULL);
+            pthread_mutex_unlock(&la->infer_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "model_delete") == 0 && np >= 2u && parts[1][0]) {
+            pthread_mutex_lock(&la->infer_mu);
+            (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+            bool ok = rosie_model_registry_delete_model(&la->infer.reg, parts[1]) &&
+                      rosie_model_registry_save(&la->infer.reg, NULL);
+            pthread_mutex_unlock(&la->infer_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "model_probe") == 0 && np >= 2u && parts[1][0]) {
+            bool test_v = (np >= 3u && (strcmp(parts[2], "1") == 0 || rosie_str_ieq(parts[2], "true")));
+            RosieProbeResult pr;
+            pthread_mutex_lock(&la->infer_mu);
+            (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+            bool ok = rosie_infer_probe_model(&la->infer, parts[1], test_v, &pr);
+            (void)rosie_model_registry_save(&la->infer.reg, NULL);
+            pthread_mutex_unlock(&la->infer_mu);
+            rpc_build_sync_json(la, out, out_cap);
+            return ok;
+        }
+        if (strcmp(op, "bind_set") == 0 && np >= 3u && parts[1][0]) {
+            RosieModelRole role = ROSIE_MROLE_CHAT;
+            bool ok = rosie_model_role_parse(parts[1], &role);
+            char err[128] = "";
+            if (ok) {
+                RosieRoleBinding rb;
+                memset(&rb, 0, sizeof(rb));
+                rb.override_thinking = -1;
+                rb.override_temp     = -1.0f;
+                rosie_strlcpy(rb.primary_model_id, parts[2], sizeof(rb.primary_model_id));
+                if (np >= 4u && parts[3][0]) {
+                    const char *fp = parts[3];
+                    while (*fp && rb.fallback_count < ROSIE_MAX_FALLBACKS) {
+                        const char *cm = strchr(fp, ',');
+                        size_t fl = cm ? (size_t)(cm - fp) : strlen(fp);
+                        if (fl > 0u) {
+                            if (fl >= 64u) fl = 63u;
+                            memcpy(rb.fallback_ids[rb.fallback_count], fp, fl);
+                            rb.fallback_ids[rb.fallback_count][fl] = '\0';
+                            rb.fallback_count++;
+                        }
+                        if (!cm) break;
+                        fp = cm + 1;
+                    }
+                }
+                if (np >= 5u && parts[4][0] && !rosie_str_ieq(parts[4], "inherit")) {
+                    rb.override_thinking = (int)rosie_thinking_mode_parse(parts[4]);
+                }
+                pthread_mutex_lock(&la->infer_mu);
+                (void)rosie_model_registry_reload_if_changed(&la->infer.reg);
+                ok = rosie_model_registry_set_binding(&la->infer.reg, role, &rb, err, sizeof(err)) &&
+                     rosie_model_registry_save(&la->infer.reg, NULL);
+                pthread_mutex_unlock(&la->infer_mu);
+            }
+            if (!ok && err[0]) {
+                snprintf(out, out_cap, "{\"ok\":false,\"error\":\"%.120s\"}", err);
+                return false;
+            }
             rpc_build_sync_json(la, out, out_cap);
             return ok;
         }

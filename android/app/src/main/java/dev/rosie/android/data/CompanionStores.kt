@@ -429,6 +429,60 @@ class VoiceProfileStore(private val backing: KeyValueBacking = InMemoryBacking()
 
 // ==================== Master Server Sync Payload Parser ====================
 
+data class ModelProviderItem(
+    val id: String,
+    val name: String,
+    val driver: String,
+    val baseUrl: String,
+    val apiKeyMasked: String,
+    val hasApiKey: Boolean,
+    val privacyZone: String,
+    val allowVaultToCloud: Boolean,
+    val builtin: Boolean,
+)
+
+data class ModelControlItem(
+    val key: String,
+    val label: String,
+    val hint: String,
+    val widget: Int, // 0=toggle, 1=enum, 2=float, 3=int, 4=text, 5=json
+    val tier: Int,   // 0=basic, 1=advanced
+    val value: String,
+    val options: List<String>,
+)
+
+data class ModelSpecItem(
+    val id: String,
+    val displayName: String,
+    val providerId: String,
+    val modelId: String,
+    val family: String,
+    val effectiveCaps: Int,
+    val thinkingMode: String,
+    val probed: Boolean,
+    val lastProbeOk: Boolean,
+    val lastTtftMs: Int,
+    val lastProbeNote: String,
+    val builtin: Boolean,
+    val controls: List<ModelControlItem>,
+) {
+    val hasVision: Boolean get() = (effectiveCaps and 1) != 0
+    val hasThinking: Boolean get() = (effectiveCaps and 32) != 0
+}
+
+data class RoleBindingItem(
+    val role: String,
+    val primaryModelId: String,
+    val fallbackIds: List<String>,
+    val overrideThinking: Int,
+)
+
+data class ModelRegistrySnap(
+    val providers: List<ModelProviderItem> = emptyList(),
+    val models: List<ModelSpecItem> = emptyList(),
+    val bindings: Map<String, RoleBindingItem> = emptyMap(),
+)
+
 data class CompanionSyncBundle(
     val agentSnap: VwpProtocol.AgentSnapMsg,
     val workflows: List<WorkflowStore.WorkflowItem>,
@@ -438,6 +492,7 @@ data class CompanionSyncBundle(
     val activeSpeaker: String,
     val settings: ServerSettingsSnap,
     val vaultOverview: String,
+    val modelRegistry: ModelRegistrySnap = ModelRegistrySnap(),
 )
 
 object CompanionSyncParser {
@@ -541,6 +596,63 @@ object CompanionSyncParser {
             wakeEnabled = RosieJson.bool(sObj, "wakeEnabled", true),
         )
 
+        val mrObj = RosieJson.obj(root, "modelRegistry")
+        val mrProviders = RosieJson.arr(mrObj, "providers").map { p ->
+            ModelProviderItem(
+                id = RosieJson.str(p, "id"),
+                name = RosieJson.str(p, "name"),
+                driver = RosieJson.str(p, "driver", "openai_compat"),
+                baseUrl = RosieJson.str(p, "base_url"),
+                apiKeyMasked = RosieJson.str(p, "api_key_masked"),
+                hasApiKey = RosieJson.bool(p, "has_api_key", false),
+                privacyZone = RosieJson.str(p, "privacy_zone", "cloud"),
+                allowVaultToCloud = RosieJson.bool(p, "allow_vault_to_cloud", false),
+                builtin = RosieJson.bool(p, "builtin", false),
+            )
+        }
+        val mrModels = RosieJson.arr(mrObj, "models").map { m ->
+            val ctrls = RosieJson.arr(m, "controls").map { c ->
+                val optStr = RosieJson.str(c, "options")
+                ModelControlItem(
+                    key = RosieJson.str(c, "key"),
+                    label = RosieJson.str(c, "label"),
+                    hint = RosieJson.str(c, "hint"),
+                    widget = RosieJson.int(c, "widget", 4),
+                    tier = RosieJson.int(c, "tier", 0),
+                    value = RosieJson.str(c, "value"),
+                    options = if (optStr.isBlank()) emptyList() else optStr.split('|'),
+                )
+            }
+            ModelSpecItem(
+                id = RosieJson.str(m, "id"),
+                displayName = RosieJson.str(m, "display_name"),
+                providerId = RosieJson.str(m, "provider_id"),
+                modelId = RosieJson.str(m, "model_id"),
+                family = RosieJson.str(m, "family"),
+                effectiveCaps = RosieJson.int(m, "effective_caps", 0),
+                thinkingMode = RosieJson.str(m, "thinking_mode", "auto"),
+                probed = RosieJson.bool(m, "probed", false),
+                lastProbeOk = RosieJson.bool(m, "last_probe_ok", false),
+                lastTtftMs = RosieJson.int(m, "last_ttft_ms", 0),
+                lastProbeNote = RosieJson.str(m, "last_probe_note"),
+                builtin = RosieJson.bool(m, "builtin", false),
+                controls = ctrls,
+            )
+        }
+        val bObj = RosieJson.obj(mrObj, "bindings")
+        val mrBindings = LinkedHashMap<String, RoleBindingItem>()
+        for (roleName in listOf("chat", "agent", "vision", "escalate", "dictation", "meeting")) {
+            val rObj = RosieJson.obj(bObj, roleName) ?: continue
+            val rawFb = (rObj["fallback_ids"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+            mrBindings[roleName] = RoleBindingItem(
+                role = roleName,
+                primaryModelId = RosieJson.str(rObj, "primary_model_id"),
+                fallbackIds = rawFb,
+                overrideThinking = RosieJson.int(rObj, "override_thinking", -1),
+            )
+        }
+        val modelRegistry = ModelRegistrySnap(mrProviders, mrModels, mrBindings)
+
         return CompanionSyncBundle(
             agentSnap = agentSnap,
             workflows = workflows,
@@ -550,6 +662,7 @@ object CompanionSyncParser {
             activeSpeaker = RosieJson.str(root, "activeSpeaker"),
             settings = settings,
             vaultOverview = RosieJson.str(root, "vaultOverview"),
+            modelRegistry = modelRegistry,
         )
     }
 }
