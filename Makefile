@@ -131,6 +131,15 @@ ifeq ($(shell pkg-config --exists libturbojpeg && echo yes),yes)
   NET_CFLAGS += -DROSIE_HAS_TURBOJPEG=1 $(patsubst -I%,-isystem %,$(shell pkg-config --cflags libturbojpeg))
   NET_LIBS   += $(shell pkg-config --libs libturbojpeg)
 endif
+SCREEN_CODEC ?= auto
+VIDEO_ENC_SRC := src/video/video_none.c
+ifneq ($(SCREEN_CODEC),builtin)
+  ifeq ($(shell pkg-config --exists libavcodec libavutil libswscale && echo yes),yes)
+    NET_CFLAGS    += -DROSIE_HAS_FFMPEG=1 $(patsubst -I%,-isystem %,$(shell pkg-config --cflags libavcodec libavutil libswscale))
+    NET_LIBS      += $(shell pkg-config --libs libavcodec libavutil libswscale)
+    VIDEO_ENC_SRC := src/video/video_ffmpeg.c
+  endif
+endif
 EXTRA_CFLAGS += $(NET_CFLAGS)
 EXTRA_LIBS   += $(NET_LIBS)
 
@@ -251,6 +260,7 @@ CORE_SRCS := src/core/rosie_base.c \
              src/core/rosie_embedder.c \
              src/core/rosie_kg_extract.c \
              src/core/rosie_jpeg.c \
+             src/core/rosie_video_enc.c \
              src/core/rosie_screen_stream.c \
              src/core/rosie_iot.c \
              src/core/rosie_action_bus.c \
@@ -298,6 +308,7 @@ SRCS := $(CORE_SRCS) \
         src/audio/audio_$(AUDIO_BACKEND).c \
         $(SOUND_SRC) \
         $(LOOPBACK_SRC) \
+        $(VIDEO_ENC_SRC) \
         src/screen/screen_wayland.c \
         src/cu/retina_vk.c \
         src/cu/retina_wayland.c \
@@ -638,6 +649,7 @@ TEST_SRCS := tests/test_main.c \
              src/audio/sound_none.c \
              src/audio/loopback_none.c \
              src/screen/screen_none.c \
+             src/video/video_none.c \
              src/state.c \
              src/theme.c \
              src/caption.c \
@@ -656,15 +668,15 @@ TEST_LIBS := -fsanitize=address,undefined $(shell pkg-config --libs $(TEST_PKGS)
 
 test: $(TP_LIB)
 	@mkdir -p build
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o $(CORE_TEST_BIN) -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_LIB) -o $(CORE_TEST_BIN) -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./$(CORE_TEST_BIN)
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_vault_store.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-vault-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_vault_store.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_LIB) -o build/rosie-vault-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-vault-tests
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_unified_db.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-unified-db-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_unified_db.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_LIB) -o build/rosie-unified-db-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-unified-db-tests
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_slice2_semantic.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-slice2-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_slice2_semantic.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_LIB) -o build/rosie-slice2-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-slice2-tests
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-screen-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(VIDEO_ENC_SRC) $(TP_LIB) -o build/rosie-screen-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-screen-tests
 	$(CC) $(TEST_CFLAGS) $(TEST_SRCS) $(TP_LIB) -o $(TEST_BIN) $(TEST_LIBS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN)
@@ -675,16 +687,16 @@ check-ci: test test-stress test-eval-audit win32-check
 	$(MAKE) fuzz FUZZ_SECONDS=3
 test-screen: $(TP_LIB)
 	@mkdir -p build
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-screen-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(VIDEO_ENC_SRC) $(TP_LIB) -o build/rosie-screen-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=1 ./build/rosie-screen-tests
 test-stress: $(TP_LIB)
 	@mkdir -p build
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_stress.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-stress-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_stress.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_LIB) -o build/rosie-stress-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-stress-tests
 
 chaos-test: $(TP_LIB)
 	@mkdir -p build
-	$(CC) $(CORE_TEST_CFLAGS) tests/test_chaos_torture.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_LIB) -o build/rosie-chaos-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
+	$(CC) $(CORE_TEST_CFLAGS) tests/test_chaos_torture.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_LIB) -o build/rosie-chaos-tests -fsanitize=address,undefined $(NET_LIBS) -lm -lpthread
 	ASAN_OPTIONS=detect_leaks=0 ./build/rosie-chaos-tests
 
 # Continuous Coverage-Guided Clang libFuzzer + ASan + UBSan + LSan Suite (6 core attack surfaces)
@@ -759,6 +771,7 @@ WIN_SRCS := $(CORE_SRCS) \
             src/audio/sound_none.c \
             src/audio/loopback_none.c \
             src/screen/screen_none.c \
+            src/video/video_none.c \
             src/win32/win_audio.c \
             src/win32/win_media.c \
             src/win32/win_hotkeys.c \
@@ -790,11 +803,11 @@ WIN_LIBS := -mwindows -static-libgcc $(WIN_NET_LIBS) -luser32 -lgdi32 -lshell32 
 .PHONY: win32-check
 win32-check: $(TP_WIN_LIB)
 	@mkdir -p build/win32
-	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
-	$(MINGW_CC) $(WIN_CFLAGS) tests/test_vault_store.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_vault_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
-	$(MINGW_CC) $(WIN_CFLAGS) tests/test_unified_db.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_unified_db_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
-	$(MINGW_CC) $(WIN_CFLAGS) tests/test_slice2_semantic.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_slice2_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
-	$(MINGW_CC) $(WIN_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c $(TP_WIN_LIB) -o build/win32/rosie_screen_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_core.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_WIN_LIB) -o build/win32/rosie_core_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_vault_store.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_WIN_LIB) -o build/win32/rosie_vault_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_unified_db.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_WIN_LIB) -o build/win32/rosie_unified_db_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_slice2_semantic.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_WIN_LIB) -o build/win32/rosie_slice2_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
+	$(MINGW_CC) $(WIN_CFLAGS) tests/test_screen_stream.c $(CORE_SRCS) src/audio/sound_none.c src/audio/loopback_none.c src/screen/screen_none.c src/video/video_none.c $(TP_WIN_LIB) -o build/win32/rosie_screen_tests.exe -static-libgcc $(WIN_NET_LIBS) -lm
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_gpu.cpp -o build/win32/win_gpu.o
 	$(MINGW_CXX) $(WIN_CXXFLAGS) -c src/win32/win_uia.cpp -o build/win32/win_uia.o
 	$(MINGW_CC) $(WIN_CFLAGS) $(WIN_SRCS) build/win32/win_gpu.o build/win32/win_uia.o $(TP_WIN_LIB) -o build/win32/rosie.exe $(WIN_LIBS)

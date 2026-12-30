@@ -66,25 +66,67 @@ void rosie_screen_calc_dims(int32_t src_w, int32_t src_h, uint16_t max_dim,
     *out_h = dh;
 }
 
+static uint64_t hash_frame_sampled_rgba(const uint8_t *rgba, int32_t w, int32_t h, int32_t stride) {
+    /* Ultra-fast sampled 64-bit FNV-1a over every 4th row for static-frame skip during HW video encode. */
+    uint64_t hval = 14695981039346656037ULL ^ ((uint64_t)(uint32_t)w << 32) ^ (uint64_t)(uint32_t)h;
+    int32_t step_y = (h >= 256) ? 4 : 1;
+    int32_t step_x = (w >= 256) ? 4 : 1;
+    for (int32_t y = 0; y < h; y += step_y) {
+        const uint8_t *row = rgba + (size_t)y * (size_t)stride;
+        for (int32_t x = 0; x + 1 < w; x += step_x) {
+            uint64_t pair = 0u;
+            memcpy(&pair, row + (size_t)x * 4u, 8u);
+            hval ^= pair;
+            hval *= 1099511628211ULL;
+        }
+    }
+    return hval;
+}
+
+static void destroy_video_enc(RosieScreenStream *st) {
+    if (!st || !st->video_enc) return;
+    const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+    if (vbe && vbe->destroy) vbe->destroy(st->video_enc);
+    st->video_enc       = NULL;
+    st->video_enc_w     = 0;
+    st->video_enc_h     = 0;
+    st->video_enc_codec = VWP_SCODEC_JPEG;
+    st->video_impl[0]   = '\0';
+}
+
 void rosie_screen_stream_init(RosieScreenStream *st, const RosieScreenEncoder *encoder_opt) {
     if (!st) return;
     memset(st, 0, sizeof(*st));
-    st->encoder        = encoder_opt ? encoder_opt : rosie_screen_encoder_fast();
-    st->max_dim        = ROSIE_SSTREAM_DEFAULT_DIM;
-    st->target_fps     = ROSIE_SSTREAM_DEFAULT_FPS;
-    st->target_quality = ROSIE_SSTREAM_DEFAULT_QUAL;
-    st->active_quality = ROSIE_SSTREAM_DEFAULT_QUAL;
-    st->auto_quality   = true;
-    st->force_keyframe = true;
-    st->next_seq       = 1u;
+    st->encoder            = encoder_opt ? encoder_opt : rosie_screen_encoder_fast();
+    st->active_codec       = VWP_SCODEC_JPEG;
+    st->video_bitrate_kbps = 4500;
+    st->max_dim            = ROSIE_SSTREAM_DEFAULT_DIM;
+    st->target_fps         = ROSIE_SSTREAM_DEFAULT_FPS;
+    st->target_quality     = ROSIE_SSTREAM_DEFAULT_QUAL;
+    st->active_quality     = ROSIE_SSTREAM_DEFAULT_QUAL;
+    st->auto_quality       = true;
+    st->force_keyframe     = true;
+    st->next_seq           = 1u;
 }
 
 void rosie_screen_stream_clear(RosieScreenStream *st) {
     if (!st) return;
+    destroy_video_enc(st);
     free(st->scaled_rgba);
     free(st->tile_hashes);
     free(st->patch_rgba);
     memset(st, 0, sizeof(*st));
+}
+
+void rosie_screen_stream_set_codec(RosieScreenStream *st, VwpScreenCodec codec) {
+    if (!st) return;
+    if (codec == VWP_SCODEC_AUTO) codec = VWP_SCODEC_JPEG;
+    if (st->active_codec != codec) {
+        destroy_video_enc(st);
+        st->active_codec    = codec;
+        st->last_video_hash = 0u;
+        st->force_keyframe  = true;
+    }
 }
 
 void rosie_screen_stream_configure(RosieScreenStream *st,
@@ -160,7 +202,7 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
         st->stats.ewma_rtt_us = (st->stats.ewma_rtt_us <= 0.0)
                               ? rtt : (0.60 * st->stats.ewma_rtt_us + 0.40 * rtt);
 
-        /* Smooth latency-driven adaptive quality (keeps glass-to-glass snappy on Wi-Fi) */
+        /* Smooth latency-driven adaptive quality & video bitrate (keeps glass-to-glass snappy) */
         if (st->auto_quality) {
             if (st->stats.ewma_rtt_us > 55000.0 && st->active_quality > 45u) {
                 uint8_t step = (st->stats.ewma_rtt_us > 100000.0) ? 8u : 4u;
@@ -168,6 +210,21 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
             } else if (st->stats.ewma_rtt_us < 30000.0 && st->active_quality < st->target_quality) {
                 uint8_t next_q = (uint8_t)(st->active_quality + 3u);
                 st->active_quality = next_q > st->target_quality ? st->target_quality : next_q;
+            }
+            if (st->video_enc) {
+                int32_t next_br = st->video_bitrate_kbps;
+                if (st->stats.ewma_rtt_us > 60000.0 && next_br > 1500) {
+                    next_br -= 400;
+                    if (next_br < 1500) next_br = 1500;
+                } else if (st->stats.ewma_rtt_us < 28000.0 && next_br < 8000) {
+                    next_br += 250;
+                    if (next_br > 8000) next_br = 8000;
+                }
+                if (next_br != st->video_bitrate_kbps) {
+                    st->video_bitrate_kbps = next_br;
+                    const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+                    if (vbe && vbe->set_bitrate) vbe->set_bitrate(st->video_enc, next_br);
+                }
             }
         }
     }
@@ -199,6 +256,91 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
     int32_t dw = 0, dh = 0;
     rosie_screen_calc_dims(src_w, src_h, st->max_dim, &dw, &dh);
     if (dw <= 0 || dh <= 0) return ROSIE_SFRAME_ERROR;
+
+    /* Hardware/FFmpeg Video Codec Fast Path (AV1 / H.265 / H.264) */
+    if (st->active_codec != VWP_SCODEC_JPEG) {
+        const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+        uint64_t fhash = hash_frame_sampled_rgba(src_rgba, src_w, src_h, src_stride);
+        if (!st->force_keyframe && st->stats.keyframes_sent > 0u &&
+            st->video_enc && st->video_enc_w == dw && st->video_enc_h == dh &&
+            fhash == st->last_video_hash) {
+            st->stats.frames_skipped_static++;
+            return ROSIE_SFRAME_UNCHANGED;
+        }
+
+        if (!st->video_enc || st->video_enc_w != dw || st->video_enc_h != dh ||
+            st->video_enc_codec != st->active_codec) {
+            destroy_video_enc(st);
+            if (vbe && vbe->create) {
+                int32_t br = st->target_quality >= 80u ? 7000 :
+                             (st->target_quality <= 60u ? 2600 : 4500);
+                st->video_bitrate_kbps = br;
+                st->video_enc = vbe->create(st->active_codec, dw, dh,
+                                            (int32_t)(st->target_fps ? st->target_fps : 30u),
+                                            br, st->video_impl, sizeof(st->video_impl));
+                if (st->video_enc) {
+                    st->video_enc_w     = dw;
+                    st->video_enc_h     = dh;
+                    st->video_enc_codec = st->active_codec;
+                    st->force_keyframe  = true;
+                }
+            }
+        }
+
+        if (st->video_enc && vbe && vbe->encode_rgba) {
+            uint64_t t0 = (uint64_t)rosie_time_monotonic_us();
+            uint8_t *encoded = NULL;
+            size_t   enc_len = 0u;
+            bool     is_idr  = false;
+            bool     want_idr = st->force_keyframe || st->stats.keyframes_sent == 0u;
+            if (vbe->encode_rgba(st->video_enc, src_rgba, src_w, src_h, src_stride,
+                                 want_idr, &encoded, &enc_len, &is_idr) &&
+                encoded && enc_len > 0u && enc_len <= VWP_MAX_FRAME_BYTES - 128u) {
+                uint64_t t1 = (uint64_t)rosie_time_monotonic_us();
+                uint32_t enc_us = (t1 >= t0) ? (uint32_t)(t1 - t0) : 0u;
+
+                uint32_t fseq = st->next_seq++;
+                st->last_sent_seq   = fseq;
+                st->last_sent_us    = now_us;
+                st->last_video_hash = fhash;
+                st->sent_ts_ring[fseq & 7u] = now_us;
+                st->force_keyframe  = false;
+
+                st->stats.frames_encoded++;
+                if (is_idr) st->stats.keyframes_sent++;
+                else        st->stats.deltas_sent++;
+                st->stats.total_bytes_sent += (uint64_t)enc_len;
+                st->stats.ewma_encode_us = (st->stats.ewma_encode_us <= 0.0)
+                                         ? (double)enc_us
+                                         : (0.75 * st->stats.ewma_encode_us + 0.25 * (double)enc_us);
+
+                frame_out->frame_seq     = fseq;
+                frame_out->flags         = (uint8_t)((is_idr ? VWP_SFRAME_FLAG_KEYFRAME : VWP_SFRAME_FLAG_DELTA) |
+                                                     (has_cursor ? VWP_SFRAME_FLAG_HAS_CURSOR : 0u));
+                frame_out->codec         = (uint8_t)st->active_codec;
+                frame_out->src_w         = (uint16_t)(src_w > 65535 ? 65535 : src_w);
+                frame_out->src_h         = (uint16_t)(src_h > 65535 ? 65535 : src_h);
+                frame_out->stream_w      = (uint16_t)dw;
+                frame_out->stream_h      = (uint16_t)dh;
+                frame_out->rect_x        = 0u;
+                frame_out->rect_y        = 0u;
+                frame_out->rect_w        = (uint16_t)dw;
+                frame_out->rect_h        = (uint16_t)dh;
+                frame_out->cursor_x      = cursor_x_norm > 10000u ? 10000u : cursor_x_norm;
+                frame_out->cursor_y      = cursor_y_norm > 10000u ? 10000u : cursor_y_norm;
+                frame_out->capture_ts_us = now_us;
+                frame_out->encode_us     = enc_us;
+                frame_out->data          = encoded;
+                frame_out->data_len      = (uint32_t)enc_len;
+                return is_idr ? ROSIE_SFRAME_KEYFRAME : ROSIE_SFRAME_DELTA;
+            }
+            free(encoded);
+        }
+        /* Hardware video unavailable/failed -> seamless automatic fallback to built-in JPEG+Delta! */
+        destroy_video_enc(st);
+        st->active_codec   = VWP_SCODEC_JPEG;
+        st->force_keyframe = true;
+    }
 
     int32_t cols = (dw + ROSIE_SSTREAM_TILE_PX - 1) / ROSIE_SSTREAM_TILE_PX;
     int32_t rows = (dh + ROSIE_SSTREAM_TILE_PX - 1) / ROSIE_SSTREAM_TILE_PX;

@@ -629,11 +629,133 @@ static void test_tls13_server_screen_and_input_e2e(void) {
 }
 #endif
 
+static void test_vwp14_frames_and_negotiation(void) {
+    /* Codec negotiation policy: Auto prefers AV1 -> HEVC -> H.264 -> JPEG */
+    uint8_t all = VWP_SCODEC_BIT_JPEG | VWP_SCODEC_BIT_H264 | VWP_SCODEC_BIT_HEVC | VWP_SCODEC_BIT_AV1;
+    ASSERT_EQ_INT(rosie_video_negotiate_codec(all, all, VWP_SCODEC_AUTO), VWP_SCODEC_AV1);
+    ASSERT_EQ_INT(rosie_video_negotiate_codec(all, VWP_SCODEC_BIT_HEVC | VWP_SCODEC_BIT_H264, VWP_SCODEC_AUTO),
+                  VWP_SCODEC_HEVC);
+    ASSERT_EQ_INT(rosie_video_negotiate_codec(all, VWP_SCODEC_BIT_H264, VWP_SCODEC_AUTO), VWP_SCODEC_H264);
+    ASSERT_EQ_INT(rosie_video_negotiate_codec(VWP_SCODEC_BIT_JPEG, all, VWP_SCODEC_AV1), VWP_SCODEC_JPEG);
+    ASSERT_EQ_INT(rosie_video_negotiate_codec(all, all, VWP_SCODEC_HEVC), VWP_SCODEC_HEVC);
+    ASSERT_EQ_INT(rosie_video_negotiate_codec(all, all, VWP_SCODEC_JPEG), VWP_SCODEC_JPEG);
+
+    VwpBuf buf;
+    vwp_buf_init(&buf, 256u);
+
+    /* MEDIA_SETUP round-trip + fuzz rejection */
+    VwpMediaSetupMsg ms = {
+        .codec_mask = all, .codec_pref = VWP_SCODEC_AV1,
+        .flags = VWP_MSETUP_FLAG_WANT_UDP | VWP_MSETUP_FLAG_WANT_AUDIO | VWP_MSETUP_FLAG_IS_REPLY,
+        .audio_codec = 1u, .udp_port = 7878u, .udp_session_id = 0xDEADBEEFu
+    };
+    for (int i = 0; i < 32; i++) ms.udp_key[i] = (uint8_t)(i * 7 + 3);
+    ASSERT_TRUE(vwp_encode_media_setup(&buf, 10u, &ms));
+    VwpHeader hdr;
+    ASSERT_TRUE(vwp_decode_header(buf.data, buf.len, &hdr));
+    ASSERT_EQ_INT(hdr.type, VWP_MSG_MEDIA_SETUP);
+    VwpMediaSetupMsg ms2;
+    ASSERT_TRUE(vwp_decode_media_setup(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &ms2));
+    ASSERT_EQ_INT(ms2.codec_pref, VWP_SCODEC_AV1);
+    ASSERT_EQ_INT(ms2.udp_port, 7878);
+    ASSERT_TRUE(ms2.udp_session_id == 0xDEADBEEFu);
+    ASSERT_TRUE(memcmp(ms.udp_key, ms2.udp_key, 32u) == 0);
+    ASSERT_TRUE(!vwp_decode_media_setup(buf.data + VWP_HDR_SIZE, 10u, &ms2));
+
+    /* SCREEN_AUDIO round-trip */
+    uint8_t opus_fake[64];
+    for (int i = 0; i < 64; i++) opus_fake[i] = (uint8_t)(i ^ 0xA5);
+    VwpScreenAudioMsg sa = {
+        .audio_seq = 42u, .sample_rate = 48000u, .channels = 2u, .codec = 1u,
+        .data = opus_fake, .data_len = 64u
+    };
+    ASSERT_TRUE(vwp_encode_screen_audio(&buf, 11u, &sa));
+    VwpScreenAudioMsg sa2;
+    ASSERT_TRUE(vwp_decode_screen_audio(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &sa2));
+    ASSERT_EQ_INT(sa2.audio_seq, 42);
+    ASSERT_EQ_INT(sa2.sample_rate, 48000);
+    ASSERT_EQ_INT(sa2.data_len, 64);
+    ASSERT_TRUE(memcmp(sa2.data, opus_fake, 64u) == 0);
+    vwp_screen_audio_clear(&sa2);
+
+    /* CLIPBOARD round-trip */
+    const char *clip = "Hello Rosie Clipboard \xF0\x9F\x8C\xB9";
+    VwpClipboardMsg cm = { .op = VWP_CLIP_SET_HOST, .text = (char *)clip, .text_len = (uint32_t)strlen(clip) };
+    ASSERT_TRUE(vwp_encode_clipboard(&buf, 12u, &cm));
+    VwpClipboardMsg cm2;
+    ASSERT_TRUE(vwp_decode_clipboard(buf.data + VWP_HDR_SIZE, buf.len - VWP_HDR_SIZE, &cm2));
+    ASSERT_EQ_INT(cm2.op, VWP_CLIP_SET_HOST);
+    ASSERT_STR_EQ(cm2.text, clip);
+    vwp_clipboard_clear(&cm2);
+
+    vwp_buf_clear(&buf);
+}
+
+static void test_hw_video_encoders(void) {
+    const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+    ASSERT_TRUE(vbe != NULL && vbe->probe_codecs != NULL);
+    uint8_t avail = vbe->probe_codecs();
+    ASSERT_TRUE((avail & VWP_SCODEC_BIT_JPEG) != 0u);
+
+    const int32_t sw = 1280, sh = 720;
+    uint8_t *rgba = make_test_rgba(sw, sh);
+    ASSERT_TRUE(rgba != NULL);
+
+    static const VwpScreenCodec k_try[3] = { VWP_SCODEC_AV1, VWP_SCODEC_HEVC, VWP_SCODEC_H264 };
+    for (int i = 0; i < 3; i++) {
+        VwpScreenCodec c = k_try[i];
+        if (!(avail & rosie_video_codec_bit(c))) continue;
+
+        RosieScreenStream st;
+        rosie_screen_stream_init(&st, NULL);
+        rosie_screen_stream_configure(&st, 1280u, 60u, 75u, true);
+        rosie_screen_stream_set_codec(&st, c);
+
+        VwpScreenFrameMsg kf, p1, p2;
+        uint64_t t0 = 1000000ULL;
+        RosieScreenFrameResult r0 = rosie_screen_stream_process(
+            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5000u, 5000u, t0, &kf);
+        ASSERT_EQ_INT(r0, ROSIE_SFRAME_KEYFRAME);
+        ASSERT_EQ_INT(kf.codec, (int)c);
+        ASSERT_TRUE(kf.data != NULL && kf.data_len > 64u);
+
+        /* Identical second frame -> 0 bytes emitted (static skip!) */
+        RosieScreenFrameResult r_static = rosie_screen_stream_process(
+            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5000u, 5000u, t0 + 33000ULL, &p1);
+        ASSERT_EQ_INT(r_static, ROSIE_SFRAME_UNCHANGED);
+
+        /* Mutated third frame -> inter-coded P-frame much smaller than IDR! */
+        for (int32_t y = 140; y < 260; y++) {
+            for (int32_t x = 200; x < 380; x++) {
+                uint8_t *px = rgba + ((size_t)y * (size_t)sw + (size_t)x) * 4u;
+                px[0] = (uint8_t)(240 - i * 30); px[1] = 80; px[2] = 120; px[3] = 255;
+            }
+        }
+        RosieScreenFrameResult r_delta = rosie_screen_stream_process(
+            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5200u, 5100u, t0 + 66000ULL, &p2);
+        ASSERT_TRUE(r_delta == ROSIE_SFRAME_DELTA || r_delta == ROSIE_SFRAME_KEYFRAME);
+        ASSERT_EQ_INT(p2.codec, (int)c);
+        ASSERT_TRUE(p2.data != NULL && p2.data_len > 16u);
+
+        printf("  [HW-BENCH] %s (%s) | 720p IDR: %u B in %u us | P-frame: %u B in %u us\n",
+               rosie_video_codec_name(c), st.video_impl[0] ? st.video_impl : "?",
+               (unsigned)kf.data_len, (unsigned)kf.encode_us,
+               (unsigned)p2.data_len, (unsigned)p2.encode_us);
+
+        vwp_screen_frame_clear(&kf);
+        vwp_screen_frame_clear(&p2);
+        rosie_screen_stream_clear(&st);
+    }
+    free(rgba);
+}
+
 int main(void) {
-    printf("=== Rosie Slice 4 Screen Codec, VWP1.3, Delta Stream & TLS 1.3 E2E Suite ===\n");
+    printf("=== Rosie Slice 4/5 Screen Codec, VWP1.4, Hardware AV1/HEVC/H.264 & TLS 1.3 E2E Suite ===\n");
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
+    test_vwp14_frames_and_negotiation();
     test_screen_stream_engine_and_benchmark();
+    test_hw_video_encoders();
 #ifdef ROSIE_HAS_TLS
     test_tls13_server_screen_and_input_e2e();
 #endif

@@ -17,6 +17,7 @@
 
 #include "core/rosie_base.h"
 #include "core/rosie_jpeg.h"
+#include "core/rosie_video_enc.h"
 #include "core/rosie_vwp.h"
 
 #include <stdbool.h>
@@ -72,6 +73,15 @@ typedef struct {
 
 typedef struct {
     const RosieScreenEncoder *encoder;
+    VwpScreenCodec            active_codec;
+    RosieVideoEnc            *video_enc;
+    int32_t                   video_enc_w;
+    int32_t                   video_enc_h;
+    VwpScreenCodec            video_enc_codec;
+    int32_t                   video_bitrate_kbps;
+    uint64_t                  last_video_hash;
+    char                      video_impl[32];
+
     uint16_t max_dim;        /* target longest edge in px (640..1920) */
     uint8_t  target_fps;     /* requested ceiling FPS (5..60) */
     uint8_t  target_quality; /* requested ceiling JPEG quality (35..90) */
@@ -121,6 +131,10 @@ void rosie_screen_stream_configure(RosieScreenStream *st,
 
 /* Request immediate keyframe on next encode (e.g. client reconnect / window switch). */
 void rosie_screen_stream_request_keyframe(RosieScreenStream *st);
+
+/* Switch active video codec (`VWP_SCODEC_JPEG`, `H264`, `HEVC`, or `AV1`).
+ * Destroys any prior hardware encoder immediately and forces a fresh IDR keyframe. */
+void rosie_screen_stream_set_codec(RosieScreenStream *st, VwpScreenCodec codec);
 
 /* Credit & FPS pacing check: returns true iff sliding window has open credit AND min frame interval passed. */
 bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us);

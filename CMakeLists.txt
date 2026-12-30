@@ -88,6 +88,7 @@ set(ROSIE_CORE_SRCS
     src/core/rosie_embedder.c
     src/core/rosie_kg_extract.c
     src/core/rosie_jpeg.c
+    src/core/rosie_video_enc.c
     src/core/rosie_screen_stream.c
     src/core/rosie_iot.c
     src/core/rosie_action_bus.c
@@ -191,6 +192,7 @@ add_executable(rosie_core_tests
     src/audio/sound_none.c
     src/audio/loopback_none.c
     src/screen/screen_none.c
+    src/video/video_none.c
 )
 target_link_libraries(rosie_core_tests PRIVATE rosie_core)
 add_test(NAME rosie_core_tests COMMAND rosie_core_tests)
@@ -261,6 +263,7 @@ if(WIN32)
         src/audio/sound_none.c
         src/audio/loopback_none.c
         src/screen/screen_none.c
+    src/video/video_none.c
     )
 
     add_executable(rosie WIN32 ${ROSIE_WIN_SRCS})
