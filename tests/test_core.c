@@ -14346,11 +14346,11 @@ static bool test_core_m73_hub_model_privacy_iot_and_self_aware_chat(void) {
     rosie_hub_nav_step_action(&nav, 1);
     ASSERT_EQ_INT((int)rosie_hub_nav_current_action(&nav), (int)ROSIE_HUB_ACT_CHAT_SCREEN);
 
-    /* Validate all 5 pillars & all 13 lean Level-2 actions metadata */
+    /* Validate all 5 pillars & all 14 lean Level-2 actions metadata */
     ASSERT_EQ_INT((int)rosie_hub_pillar_count(), 5);
     ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_CHAT), 3);
     ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_MEETING), 4);
-    ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_VAULT), 3);
+    ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_VAULT), 4);
     ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_PROFILES), 2);
     ASSERT_EQ_INT((int)rosie_hub_pillar_action_count(ROSIE_HUB_PILLAR_SETTINGS), 1);
     size_t total_actions = 0u;
@@ -14373,7 +14373,7 @@ static bool test_core_m73_hub_model_privacy_iot_and_self_aware_chat(void) {
         }
         total_actions += ac;
     }
-    ASSERT_EQ_INT((int)total_actions, 13);
+    ASSERT_EQ_INT((int)total_actions, 14);
     ASSERT_TRUE(rosie_hub_action_meta(ROSIE_HUB_ACT_NONE) == NULL);
 
     /* Portable folder opener must safely reject NULL, empty, control chars, and missing paths */

@@ -11,6 +11,8 @@
 #include "core/rosie_cu_bridges.h"
 #include "core/rosie_cu_pty.h"
 #include "core/rosie_cu_queue.h"
+#include "core/rosie_db.h"
+#include "core/rosie_embedder.h"
 #include "core/rosie_mcp.h"
 #include "core/rosie_hw.h"
 #include "core/rosie_os_actions.h"
@@ -20,7 +22,10 @@
 #include "core/rosie_qr.h"
 #include "core/rosie_remote.h"
 #include "core/rosie_skills.h"
+#include "core/rosie_sqlite_stores.h"
 #include "core/rosie_vault_rag.h"
+#include "core/rosie_vault_store.h"
+#include "core/rosie_vault_ui.h"
 #include "core/rosie_workflow.h"
 #include "core/rosie_workflow_state.h"
 #include "core/rosie_os_services.h"
@@ -2644,55 +2649,147 @@ int vox_cmd_vault(const char *action, const char *arg1) {
     RosieAuthzCtx owner_ctx;
     rosie_authz_ctx_init(&owner_ctx, owner_nm, ROSIE_ROLE_OWNER, ddir);
 
-    if (g_ascii_strcasecmp(act, "list") == 0) {
-        uint8_t vkey[ROSIE_AES256_KEY_BYTES];
-        memset(vkey, 0, sizeof(vkey));
-        const uint8_t *kp = (rosie_chat_store_load_or_create_key(ddir, vkey) == 0) ? vkey : NULL;
-        RosieVaultFileInfo files[32];
-        memset(files, 0, sizeof(files));
-        size_t n = rosie_vault_rag_list_files(&owner_ctx, kp, files, 32u);
-        rosie_secure_zero(vkey, sizeof(vkey));
-        printf("Rosie Personal Vault (%zu file%s accessible to %s):\n", n, n == 1u ? "" : "s", owner_nm);
-        for (size_t i = 0u; i < n; i++) {
-            printf("  %2zu. %-32s  [%s · %llu bytes]%s%s\n",
-                   i + 1u, files[i].rel_path,
-                   files[i].is_shared ? "shared" : "private",
-                   (unsigned long long)files[i].size_bytes,
-                   files[i].preview[0] ? "  " : "",
-                   files[i].preview);
+    VoxConfig cfg = {0};
+    g_autofree char *cfg_file = vox_config_default_path();
+    vox_config_load(&cfg, cfg_file, NULL, NULL);
+    bool enc_def = cfg.vault_encrypt_default;
+    vox_config_clear(&cfg);
+
+    char *dbp = rosie_db_default_path(ddir);
+    RosieDb db;
+    memset(&db, 0, sizeof(db));
+    bool db_ok = dbp && rosie_db_open(&db, dbp);
+    free(dbp);
+    if (!db_ok) {
+        fprintf(stderr, "rosie vault: failed to open unified SQLite database\n");
+        return 1;
+    }
+
+    RosieEmbedder emb;
+    rosie_embedder_spectral_init(&emb);
+
+    if (g_ascii_strcasecmp(act, "status") == 0) {
+        RosieDbStats st = {0};
+        (void)rosie_db_get_stats(&db, &st);
+        char badge[128] = "";
+        rosie_dv_ui_format_db_status(&st, badge, sizeof(badge));
+        printf("Rosie Unified SQLite Vault (%s):\n"
+               "  Files: %u (Trash: %u) · Meetings: %u (Open tasks: %u)\n"
+               "  Memory facts: %u · KG edges: %u · Chats: %u (%u msgs) · Dictations: %u\n",
+               badge, st.vault_files, st.vault_trash, st.meetings, st.open_tasks,
+               st.memory_facts, st.kg_edges, st.chat_sessions, st.chat_messages, st.history_entries);
+        rosie_db_close(&db);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "reconcile") == 0 || g_ascii_strcasecmp(act, "sync") == 0) {
+        RosieVaultReconcileStats rs = {0};
+        uint32_t jdone = 0u;
+        bool ok = rosie_vault_sync_and_index(&db, ddir, enc_def, &owner_ctx, &rs, &jdone);
+        printf("Rosie Vault Sync: %s (adopted=%u updated=%u missing=%u jobs=%u)\n",
+               ok ? "OK" : "FAILED", rs.adopted, rs.updated, rs.missing, jdone);
+        rosie_db_close(&db);
+        return ok ? 0 : 1;
+    }
+
+    if (g_ascii_strcasecmp(act, "ingest") == 0) {
+        if (!arg1 || !*arg1) {
+            fprintf(stderr, "Usage: rosie vault ingest <file_path>\n");
+            rosie_db_close(&db);
+            return 1;
         }
+        RosieVaultStore vs;
+        memset(&vs, 0, sizeof(vs));
+        bool ok = rosie_vault_store_open_shared(&vs, ddir, &db);
+        char fid[40] = "", err[192] = "";
+        if (ok) {
+            uint8_t vkey[ROSIE_AES256_KEY_BYTES];
+            memset(vkey, 0, sizeof(vkey));
+            if (rosie_chat_store_load_or_create_key(ddir, vkey) == 0) rosie_vault_store_set_enc_key(&vs, vkey);
+            rosie_secure_zero(vkey, sizeof(vkey));
+            rosie_vault_store_set_encrypt_default(&vs, enc_def);
+            rosie_vault_store_set_embedder(&vs, &emb);
+            rosie_vault_store_set_context_summarizer(&vs, rosie_vault_default_context_prefix, NULL);
+            ok = rosie_vault_ingest_local_file(&vs, &owner_ctx, arg1, "private", NULL, NULL, fid, err);
+            rosie_vault_store_close(&vs);
+        }
+        rosie_db_close(&db);
+        if (!ok) {
+            fprintf(stderr, "rosie vault ingest failed: %s\n", err[0] ? err : "error");
+            return 1;
+        }
+        printf("Ingested into Drop-Vault: %s (id=%s)\n", arg1, fid);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "memory") == 0 || g_ascii_strcasecmp(act, "kg") == 0) {
+        RosieKnowledgeSnap ks;
+        memset(&ks, 0, sizeof(ks));
+        (void)rosie_dv_ui_load_knowledge(&db, &owner_ctx, &ks);
+        printf("Rosie Personal Memory (%zu facts, %zu KG edges):\n", ks.fact_count, ks.edge_count);
+        for (size_t i = 0u; i < ks.fact_count; i++) {
+            printf("  [fact #%lld] (%s · %s) %s = %s\n",
+                   (long long)ks.facts[i].fact_id, ks.facts[i].scope,
+                   ks.facts[i].category, ks.facts[i].norm_key, ks.facts[i].value);
+        }
+        for (size_t i = 0u; i < ks.edge_count; i++) {
+            printf("  [kg   #%lld] %s (%s) --%s--> %s (%s)\n",
+                   (long long)ks.edges[i].edge_id,
+                   ks.edges[i].src_name, ks.edges[i].src_kind,
+                   ks.edges[i].relation,
+                   ks.edges[i].dst_name, ks.edges[i].dst_kind);
+        }
+        rosie_db_close(&db);
+        return 0;
+    }
+
+    if (g_ascii_strcasecmp(act, "list") == 0) {
+        RosieVaultStore vs;
+        memset(&vs, 0, sizeof(vs));
+        RosieVaultFileRecord files[64];
+        size_t n = 0u;
+        if (rosie_vault_store_open_shared(&vs, ddir, &db)) {
+            n = rosie_vault_list_files(&vs, &owner_ctx, "all", false, files, 64u);
+            rosie_vault_store_close(&vs);
+        }
+        printf("Rosie Drop-Vault (%zu file%s accessible to %s):\n", n, n == 1u ? "" : "s", owner_nm);
+        for (size_t i = 0u; i < n; i++) {
+            char sz[32];
+            rosie_dv_ui_format_size(files[i].size_bytes, sz);
+            printf("  %2zu. %-32s  [%s · %s · %s%s]\n",
+                   i + 1u, files[i].rel_path, files[i].scope, sz,
+                   rosie_dv_ui_index_label(files[i].index_state),
+                   files[i].is_encrypted ? " · RSE2" : "");
+        }
+        rosie_db_close(&db);
         return 0;
     }
 
     if (g_ascii_strcasecmp(act, "search") != 0 || !arg1 || !*arg1) {
-        fprintf(stderr, "Usage: rosie vault [list|search <query>]\n");
+        fprintf(stderr, "Usage: rosie vault [status|list|reconcile|ingest <path>|memory|kg|search <query>]\n");
+        rosie_db_close(&db);
         return 1;
     }
 
-    RosieRagHit hits[8];
-    memset(hits, 0, sizeof(hits));
-    uint8_t vault_key[ROSIE_AES256_KEY_BYTES];
-    memset(vault_key, 0, sizeof(vault_key));
-    const uint8_t *key_ptr = (rosie_chat_store_load_or_create_key(ddir, vault_key) == 0)
-                             ? vault_key : NULL;
-    size_t n = rosie_vault_rag_search(&owner_ctx, NULL, key_ptr, arg1, hits, 8u);
-    rosie_secure_zero(vault_key, sizeof(vault_key));
+    RosieUnifiedHit uhits[12];
+    size_t n = rosie_unified_search_hybrid(&db, &owner_ctx, &emb, arg1, uhits, 12u);
+    rosie_db_close(&db);
 
     char redacted_query[256] = "";
     rosie_privacy_redact_text(arg1, redacted_query, sizeof(redacted_query), NULL);
     rosie_audit_append(audit_path, &owner_ctx, "vault.search", redacted_query, ROSIE_AUTHZ_ALLOW, "cli");
 
-    printf("Rosie Vault Search (%zu hit%s for \"%s\"):\n", n, n == 1u ? "" : "s", redacted_query);
+    printf("Rosie Unified Hybrid Search (%zu hit%s for \"%s\"):\n", n, n == 1u ? "" : "s", redacted_query);
     for (size_t i = 0u; i < n; i++) {
         char red_ex[384] = "";
         if (cli_unredacted_enabled()) {
-            rosie_strlcpy(red_ex, hits[i].excerpt, sizeof(red_ex));
+            rosie_strlcpy(red_ex, uhits[i].snippet, sizeof(red_ex));
         } else {
-            rosie_privacy_redact_text(hits[i].excerpt, red_ex, sizeof(red_ex), NULL);
+            rosie_privacy_redact_text(uhits[i].snippet, red_ex, sizeof(red_ex), NULL);
         }
-        printf("  %zu. %s  [score=%.3f · %s]\n     %s\n",
-               i + 1u, hits[i].citation, (double)hits[i].score,
-               hits[i].is_shared ? "everyone" : "private", red_ex);
+        printf("  %zu. [%s] %s (%s)\n     %s\n",
+               i + 1u, uhits[i].kind, uhits[i].title[0] ? uhits[i].title : uhits[i].id,
+               uhits[i].scope, red_ex);
     }
     return 0;
 }

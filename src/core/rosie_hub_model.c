@@ -4,8 +4,10 @@
  */
 #include "core/rosie_hub_model.h"
 
+#include "core/rosie_db.h"
 #include "core/rosie_pqc.h"
 #include "core/rosie_speaker.h"
+#include "core/rosie_sqlite_stores.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,6 +113,13 @@ static const RosieHubActionMeta kVaultActions[] = {
         ROSIE_HUB_PILLAR_VAULT,
         "Shared",
         "Open shared folder",
+        false
+    },
+    {
+        ROSIE_HUB_ACT_VAULT_RECONCILE,
+        ROSIE_HUB_PILLAR_VAULT,
+        "Sync & Index",
+        "Reconcile vault & embeddings",
         false
     },
     {
@@ -515,6 +524,33 @@ bool rosie_hub_status_refresh(RosieHubStatus    *st,
         }
         st->bridge_token_present = token_file_is_nonempty(tok_path);
         free(tok_path);
+
+        /* Unified SQLite v3 knowledge & vault stats (fast read from shared or on-disk DB) */
+        RosieDb *sdb = rosie_db_shared();
+        RosieDbStats dbs;
+        memset(&dbs, 0, sizeof(dbs));
+        bool got_dbs = false;
+        if (sdb && sdb->handle) {
+            got_dbs = rosie_db_get_stats(sdb, &dbs);
+        } else {
+            char *dbp = rosie_db_default_path(ddir);
+            if (dbp && rosie_fs_exists(dbp)) {
+                RosieDb tmp_db;
+                memset(&tmp_db, 0, sizeof(tmp_db));
+                if (rosie_db_open(&tmp_db, dbp)) {
+                    got_dbs = rosie_db_get_stats(&tmp_db, &dbs);
+                    rosie_db_close(&tmp_db);
+                }
+            }
+            free(dbp);
+        }
+        if (got_dbs) {
+            st->db_ok           = dbs.healthy;
+            st->db_schema_ver   = dbs.schema_version;
+            st->db_vault_files  = dbs.vault_files;
+            st->db_memory_facts = dbs.memory_facts;
+            st->db_kg_edges     = dbs.kg_edges;
+        }
     }
     free(ddir);
 

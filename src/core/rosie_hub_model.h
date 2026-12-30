@@ -67,6 +67,7 @@ typedef enum {
     /* Vault */
     ROSIE_HUB_ACT_VAULT_PRIVATE,
     ROSIE_HUB_ACT_VAULT_SHARED,
+    ROSIE_HUB_ACT_VAULT_RECONCILE,
     ROSIE_HUB_ACT_VAULT_VERIFY_AUDIT,
 
     /* Profiles */
@@ -171,6 +172,13 @@ typedef struct {
     bool            meeting_paused;
     int64_t         meeting_elapsed_ms;
     size_t          meeting_segments;
+
+    /* Unified SQLite v3 Knowledge & Drop-Vault summary (from rosie.sqlite) */
+    bool            db_ok;
+    uint32_t        db_schema_ver;
+    uint32_t        db_vault_files;
+    uint32_t        db_memory_facts;
+    uint32_t        db_kg_edges;
 
     /* Quiet 1-line status whisper (e.g. "You · Owner", "Incognito · You", "Audit Alert · You") */
     char            whisper[192];

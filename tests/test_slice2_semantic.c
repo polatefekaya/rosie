@@ -17,10 +17,12 @@
 #include "core/rosie_base.h"
 #include "core/rosie_db.h"
 #include "core/rosie_embedder.h"
+#include "core/rosie_hub_model.h"
 #include "core/rosie_kg_extract.h"
 #include "core/rosie_meeting.h"
 #include "core/rosie_sqlite_stores.h"
 #include "core/rosie_vault_store.h"
+#include "core/rosie_vault_ui.h"
 
 #include <math.h>
 #include <sqlite3.h>
@@ -326,11 +328,97 @@ static void test_kg_and_episode_extraction(void) {
     rosie_db_close(&db);
 }
 
+static void test_slice3_portable_ui_ingest_and_hub_parity(void) {
+    char dir[256];
+    make_tmp_dir(dir, sizeof(dir), "s3");
+
+    /* Write a real local source file outside Drop-Vault to test lossless CLI/Desktop ingest */
+    char src_path[320];
+    snprintf(src_path, sizeof(src_path), "%s/roadtrip_notes.md", dir);
+    FILE *fp = fopen(src_path, "wb");
+    ASSERT_TRUE(fp != NULL);
+    const char *body = "# Roadtrip\nMy automobile vehicle needs fresh engine coolant before winter.\n";
+    ASSERT_TRUE(fwrite(body, 1u, strlen(body), fp) == strlen(body));
+    fclose(fp);
+
+    /* Create a real on-disk rosie.sqlite inside `dir` so Hub status & sync_and_index test real WAL I/O */
+    char *dbp = rosie_db_default_path(dir);
+    ASSERT_TRUE(dbp != NULL);
+    RosieDb db;
+    ASSERT_TRUE(rosie_db_open(&db, dbp));
+    free(dbp);
+
+    RosieAuthzCtx owner;
+    rosie_authz_ctx_init(&owner, "Polat", ROSIE_ROLE_OWNER, dir);
+
+    RosieVaultStore vs;
+    ASSERT_TRUE(rosie_vault_store_open_shared(&vs, dir, &db));
+    RosieEmbedder neural = {
+        .name = "mock-neural-s3",
+        .dim = 4u,
+        .ctx = NULL,
+        .embed = mock_neural_embed
+    };
+    rosie_vault_store_set_embedder(&vs, &neural);
+    rosie_vault_store_set_context_summarizer(&vs, rosie_vault_default_context_prefix, NULL);
+
+    char fid[40] = "", err[192] = "";
+    ASSERT_TRUE(rosie_vault_ingest_local_file(&vs, &owner, src_path, "private", NULL, NULL, fid, err));
+    ASSERT_TRUE(fid[0] != '\0');
+
+    /* Hybrid ViewModel refresh finds roadtrip_notes.md on 0-FTS semantic query "car" */
+    RosieVaultUiModel vm;
+    rosie_dv_ui_init(&vm);
+    rosie_strlcpy(vm.search_query, "car", sizeof(vm.search_query));
+    rosie_dv_ui_refresh_hybrid(&vm, &vs, &owner, &neural);
+    ASSERT_EQ_INT(vm.file_count, 1);
+    ASSERT_STR_EQ(vm.files[0].file_id, fid);
+
+    /* Add a fact & KG edge and verify portable Knowledge Snapshot + status badge formatter */
+    ASSERT_TRUE(rosie_memdb_upsert_fact(&db, &owner, ROSIE_SCOPE_PRIVATE, "preference",
+                                        "distro", "CachyOS Arch Linux", "chat", "s3", true));
+    ASSERT_TRUE(rosie_memdb_kg_upsert_edge(&db, &owner, "person", "Polat", "runs",
+                                           "os", "CachyOS", "chat", "s3", 0.95f));
+    RosieKnowledgeSnap ks;
+    ASSERT_TRUE(rosie_dv_ui_load_knowledge(&db, &owner, &ks));
+    ASSERT_TRUE(ks.stats.healthy);
+    ASSERT_EQ_INT(ks.stats.schema_version, ROSIE_DB_SCHEMA_VERSION);
+    ASSERT_EQ_INT(ks.stats.vault_files, 1);
+    ASSERT_EQ_INT(ks.fact_count, 1);
+    ASSERT_EQ_INT(ks.edge_count, 1);
+
+    char badge[96] = "";
+    rosie_dv_ui_format_db_status(&ks.stats, badge, sizeof(badge));
+    ASSERT_TRUE(strstr(badge, "v3") != NULL);
+    ASSERT_TRUE(strstr(badge, "1 files") != NULL);
+    ASSERT_TRUE(strstr(badge, "1 facts") != NULL);
+
+    rosie_vault_store_close(&vs);
+    rosie_db_close(&db);
+
+    /* Universal 1-call reconcile + Stage 1/2 sync (standalone DB open/close, zero leaks) */
+    RosieVaultReconcileStats rstats = {0};
+    uint32_t jdone = 0u;
+    ASSERT_TRUE(rosie_vault_sync_and_index(NULL, dir, false, &owner, &rstats, &jdone));
+
+    /* Hub Status reads live SQLite v3 metrics cleanly on Linux & Win32 */
+    RosieHubStatus hst;
+    rosie_hub_status_init(&hst);
+    ASSERT_TRUE(rosie_hub_status_refresh(&hst, NULL, dir, NULL));
+    ASSERT_TRUE(hst.db_ok);
+    ASSERT_EQ_INT(hst.db_schema_ver, ROSIE_DB_SCHEMA_VERSION);
+    ASSERT_EQ_INT(hst.db_vault_files, 1);
+    ASSERT_EQ_INT(hst.db_memory_facts, 1);
+    ASSERT_EQ_INT(hst.db_kg_edges, 1);
+    ASSERT_TRUE(rosie_hub_action_meta(ROSIE_HUB_ACT_VAULT_RECONCILE) != NULL);
+}
+
 int main(void) {
-    printf("=== Rosie Slice 2 Semantic Search, Contextual Indexing & KG Test Suite ===\n");
+    printf("=== Rosie Slice 2+3 Semantic Search, Contextual Indexing, KG & Parity Suite ===\n");
     test_schema_v2_to_v3_and_vector_math();
     test_stage2_contextual_semantic_and_rrf_rbac();
     test_kg_and_episode_extraction();
+    test_slice3_portable_ui_ingest_and_hub_parity();
     printf("Passed: %d | Failed: %d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

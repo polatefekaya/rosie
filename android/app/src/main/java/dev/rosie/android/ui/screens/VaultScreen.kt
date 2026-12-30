@@ -265,47 +265,103 @@ fun VaultScreen(
             }
 
             VaultFilter.MEMORY -> {
-                if (state.memories.isEmpty()) {
+                if (state.memories.isEmpty() && state.kgEdges.isEmpty() && state.episodes.isEmpty()) {
                     RosieEmptyState(
                         icon = RosieIconId.BRAIN,
                         title = "No saved memories yet",
-                        subtitle = "Durable personal facts stored in your server's SQLite database appear here and enrich Rosie's replies privately.",
+                        subtitle = "Durable personal facts, automatic knowledge links, and meeting episodes stored in rosie.sqlite appear here.",
                         actionText = "Add memory",
                         onAction = { showAddMemory = true },
                     )
                 } else {
                     LazyColumn(
                         contentPadding = PaddingValues(horizontal = RosieDimens.Gutter, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
                         modifier = Modifier
                             .widthIn(max = RosieDimens.MaxReadingWidth)
                             .fillMaxSize(),
                     ) {
-                        item(key = "memory_facts") {
-                            RosieGroupedSection(
-                                title = "Personal memory (${state.memories.size})",
-                                footer = "Stored in rosie.sqlite with per-speaker RBAC. Private facts never leak to guests.",
-                            ) {
-                                state.memories.forEachIndexed { idx, mem ->
-                                    if (idx > 0) RosieRowDivider(startIndent = 50.dp)
-                                    RosieSettingsRow(
-                                        title = mem.value,
-                                        subtitle = "${mem.key} · ${mem.category} · ${if (mem.isPrivate) "Private" else "Shared"}",
-                                        leadingIcon = RosieIconId.BRAIN,
-                                        leadingTint = if (mem.isPrivate) c.accent else c.sage,
-                                        trailing = {
-                                            RosieIconCircleButton(
-                                                icon = RosieIconId.TRASH,
-                                                contentDescription = "Forget memory",
-                                                tint = c.coral,
-                                                size = 34.dp,
-                                                iconSize = 15.dp,
-                                                onClick = {
-                                                    controller.hub.forgetMemoryFact(mem.id.toString())
-                                                    controller.showToast("Forgot memory")
-                                                },
-                                            )
-                                        },
-                                    )
+                        if (state.memories.isNotEmpty()) {
+                            item(key = "memory_facts") {
+                                RosieGroupedSection(
+                                    title = "Personal memory (${state.memories.size})",
+                                    footer = "Stored in rosie.sqlite with per-speaker RBAC. Private facts never leak to guests.",
+                                ) {
+                                    state.memories.forEachIndexed { idx, mem ->
+                                        if (idx > 0) RosieRowDivider(startIndent = 50.dp)
+                                        RosieSettingsRow(
+                                            title = mem.value,
+                                            subtitle = "${mem.key} · ${mem.category} · ${if (mem.isPrivate) "Private" else "Shared"}",
+                                            leadingIcon = RosieIconId.BRAIN,
+                                            leadingTint = if (mem.isPrivate) c.accent else c.sage,
+                                            trailing = {
+                                                RosieIconCircleButton(
+                                                    icon = RosieIconId.TRASH,
+                                                    contentDescription = "Forget memory",
+                                                    tint = c.coral,
+                                                    size = 34.dp,
+                                                    iconSize = 15.dp,
+                                                    onClick = {
+                                                        controller.hub.forgetMemoryFact(mem.id.toString())
+                                                        controller.showToast("Forgot memory")
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.kgEdges.isNotEmpty()) {
+                            item(key = "memory_kg") {
+                                RosieGroupedSection(
+                                    title = "Knowledge graph (${state.kgEdges.size})",
+                                    footer = "Structured entities and relationships distilled automatically from chats and meetings.",
+                                ) {
+                                    state.kgEdges.forEachIndexed { idx, edge ->
+                                        if (idx > 0) RosieRowDivider(startIndent = 50.dp)
+                                        val relPretty = edge.rel.replace('_', ' ')
+                                        val srcLabel = edge.sourceKind.ifBlank { "memory" }
+                                        RosieSettingsRow(
+                                            title = "${edge.src} $relPretty ${edge.dst}",
+                                            subtitle = "${edge.srcKind} -> ${edge.dstKind} · $srcLabel",
+                                            leadingIcon = RosieIconId.WORKFLOW,
+                                            leadingTint = c.sage,
+                                            trailing = {
+                                                RosieIconCircleButton(
+                                                    icon = RosieIconId.TRASH,
+                                                    contentDescription = "Forget relationship",
+                                                    tint = c.coral,
+                                                    size = 34.dp,
+                                                    iconSize = 15.dp,
+                                                    onClick = {
+                                                        controller.hub.forgetKgEdge(edge.id)
+                                                        controller.showToast("Removed graph link")
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.episodes.isNotEmpty()) {
+                            item(key = "memory_episodes") {
+                                RosieGroupedSection(
+                                    title = "Recent episodes (${state.episodes.size})",
+                                    footer = "Episodic timeline captured from completed meetings and key turns.",
+                                ) {
+                                    state.episodes.forEachIndexed { idx, ep ->
+                                        if (idx > 0) RosieRowDivider(startIndent = 50.dp)
+                                        RosieSettingsRow(
+                                            title = ep.summary,
+                                            subtitle = ep.sourceKind.replaceFirstChar { it.uppercase() },
+                                            leadingIcon = if (ep.sourceKind == "meeting") RosieIconId.MEETINGS else RosieIconId.COMPOSE,
+                                            leadingTint = c.inkSecondary,
+                                        )
+                                    }
                                 }
                             }
                         }

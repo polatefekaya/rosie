@@ -1,6 +1,9 @@
 /* Pure C17 Shared Drop-Vault Desktop ViewModel & VWP Blob RPC Dispatcher implementation. */
 #include "core/rosie_vault_ui.h"
 
+#include "core/rosie_chat_store.h"
+#include "core/rosie_embedder.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,9 +37,10 @@ void rosie_dv_ui_format_size(uint64_t bytes, char out[32]) {
     }
 }
 
-void rosie_dv_ui_refresh(RosieVaultUiModel *m,
-                         RosieVaultStore *vs,
-                         const RosieAuthzCtx *authz) {
+void rosie_dv_ui_refresh_hybrid(RosieVaultUiModel *m,
+                                RosieVaultStore *vs,
+                                const RosieAuthzCtx *authz,
+                                const RosieEmbedder *embedder_opt) {
     if (!m || !vs || !authz) return;
     bool trashed = (m->active_tab == ROSIE_VUI_TAB_TRASH);
     const char *scope = (m->active_tab == ROSIE_VUI_TAB_PRIVATE) ? "private"
@@ -44,9 +48,9 @@ void rosie_dv_ui_refresh(RosieVaultUiModel *m,
 
     m->file_count = rosie_vault_list_files(vs, authz, scope, trashed, m->files, ROSIE_ARRAY_LEN(m->files));
     if (m->search_query[0] && !trashed) {
-        /* Keep only files matching filename/rel_path or FTS5 search hits. */
+        /* Keep only files matching filename/rel_path or Hybrid FTS5+Semantic search hits. */
         RosieVaultSearchHit hits[32];
-        size_t nh = rosie_vault_search(vs, authz, NULL, m->search_query, scope, NULL, hits, 32u);
+        size_t nh = rosie_vault_search(vs, authz, embedder_opt, m->search_query, scope, NULL, hits, 32u);
         size_t w = 0u;
         for (size_t i = 0u; i < m->file_count; i++) {
             bool match = rosie_str_contains_ci(m->files[i].title, m->search_query) ||
@@ -71,6 +75,150 @@ void rosie_dv_ui_refresh(RosieVaultUiModel *m,
         snprintf(m->status_line, sizeof(m->status_line), "%zu %s",
                  m->file_count, m->file_count == 1u ? "file" : "files");
     }
+}
+
+void rosie_dv_ui_refresh(RosieVaultUiModel *m,
+                         RosieVaultStore *vs,
+                         const RosieAuthzCtx *authz) {
+    rosie_dv_ui_refresh_hybrid(m, vs, authz, NULL);
+}
+
+void rosie_dv_ui_format_db_status(const RosieDbStats *st, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (!st || !st->healthy) {
+        rosie_strlcpy(out, "SQLite offline", cap);
+        return;
+    }
+    snprintf(out, cap, "v%u \xC2\xB7 %u files \xC2\xB7 %u facts \xC2\xB7 %u links",
+             st->schema_version, st->vault_files, st->memory_facts, st->kg_edges);
+}
+
+bool rosie_dv_ui_load_knowledge(RosieDb *db,
+                                const RosieAuthzCtx *authz,
+                                RosieKnowledgeSnap *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!db || !db->handle || !authz) return false;
+    if (!rosie_db_get_stats(db, &out->stats)) return false;
+    out->fact_count = rosie_memdb_list_facts(db, authz, out->facts, ROSIE_ARRAY_LEN(out->facts));
+    out->edge_count = rosie_memdb_kg_query(db, authz, NULL, out->edges, ROSIE_ARRAY_LEN(out->edges));
+    return true;
+}
+
+bool rosie_vault_ingest_local_file(RosieVaultStore *vs,
+                                   const RosieAuthzCtx *authz,
+                                   const char *src_path,
+                                   const char *scope,
+                                   const char *link_kind_opt,
+                                   const char *link_id_opt,
+                                   char file_id_out[40],
+                                   char err_out[192]) {
+    if (file_id_out) file_id_out[0] = '\0';
+    if (err_out) err_out[0] = '\0';
+    if (!vs || !authz || !src_path || !*src_path) {
+        if (err_out) rosie_strlcpy(err_out, "Invalid source path", 192u);
+        return false;
+    }
+    FILE *fp = fopen(src_path, "rb");
+    if (!fp) {
+        if (err_out) rosie_strlcpy(err_out, "Unable to open source file", 192u);
+        return false;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        if (err_out) rosie_strlcpy(err_out, "Unable to seek source file", 192u);
+        return false;
+    }
+    long fsz = ftell(fp);
+    const uint64_t k_max_local_bytes = 128ull * 1024ull * 1024ull;
+    if (fsz < 0 || (uint64_t)fsz > k_max_local_bytes) {
+        fclose(fp);
+        if (err_out) rosie_strlcpy(err_out, "File exceeds Drop-Vault size limit", 192u);
+        return false;
+    }
+    rewind(fp);
+
+    size_t len = (size_t)fsz;
+    uint8_t *buf = (uint8_t *)malloc(len > 0u ? len : 1u);
+    if (!buf) {
+        fclose(fp);
+        if (err_out) rosie_strlcpy(err_out, "Out of memory", 192u);
+        return false;
+    }
+    if (len > 0u && fread(buf, 1u, len, fp) != len) {
+        free(buf);
+        fclose(fp);
+        if (err_out) rosie_strlcpy(err_out, "Short read on source file", 192u);
+        return false;
+    }
+    fclose(fp);
+
+    const char *base = src_path;
+    for (const char *p = src_path; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    if (!*base) base = "document.bin";
+
+    bool ok = rosie_vault_ingest_bytes(vs, authz,
+                                       (scope && *scope) ? scope : "private",
+                                       base, NULL, buf, len, -1,
+                                       link_kind_opt, link_id_opt,
+                                       file_id_out, err_out);
+    free(buf);
+    if (ok) (void)rosie_vault_drain_jobs(vs, authz, 8u);
+    return ok;
+}
+
+bool rosie_vault_sync_and_index(RosieDb *shared_db_opt,
+                                const char *data_dir,
+                                bool encrypt_default,
+                                const RosieAuthzCtx *authz,
+                                RosieVaultReconcileStats *rec_out,
+                                uint32_t *jobs_done_out) {
+    if (rec_out) memset(rec_out, 0, sizeof(*rec_out));
+    if (jobs_done_out) *jobs_done_out = 0u;
+    if (!data_dir || !*data_dir || !authz) return false;
+
+    RosieDb local_db;
+    memset(&local_db, 0, sizeof(local_db));
+    RosieDb *use_db = shared_db_opt;
+    bool own_db = false;
+    if (!use_db || !use_db->handle) {
+        char *dbp = rosie_db_default_path(data_dir);
+        if (!dbp || !rosie_db_open(&local_db, dbp)) {
+            free(dbp);
+            return false;
+        }
+        free(dbp);
+        use_db = &local_db;
+        own_db = true;
+    }
+
+    RosieVaultStore vs;
+    memset(&vs, 0, sizeof(vs));
+    bool ok = rosie_vault_store_open_shared(&vs, data_dir, use_db);
+    if (ok) {
+        uint8_t vkey[ROSIE_AES256_KEY_BYTES];
+        memset(vkey, 0, sizeof(vkey));
+        if (rosie_chat_store_load_or_create_key(data_dir, vkey) == 0) {
+            rosie_vault_store_set_enc_key(&vs, vkey);
+        }
+        rosie_secure_zero(vkey, sizeof(vkey));
+        rosie_vault_store_set_encrypt_default(&vs, encrypt_default);
+
+        RosieEmbedder emb;
+        rosie_embedder_spectral_init(&emb);
+        rosie_vault_store_set_embedder(&vs, &emb);
+        rosie_vault_store_set_context_summarizer(&vs, rosie_vault_default_context_prefix, NULL);
+
+        ok = rosie_vault_reconcile(&vs, authz, rec_out);
+        uint32_t done = rosie_vault_drain_jobs(&vs, authz, 32u);
+        if (jobs_done_out) *jobs_done_out = done;
+        rosie_vault_store_close(&vs);
+    }
+
+    if (own_db) rosie_db_close(&local_db);
+    return ok;
 }
 
 bool rosie_vault_handle_vwp_blob(RosieVaultStore *vs,

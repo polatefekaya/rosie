@@ -4,11 +4,15 @@
 
 #include "core/rosie_agent.h"
 #include "core/rosie_base.h"
+#include "core/rosie_chat_store.h"
 #include "core/rosie_cu_bridge.h"
 #include "core/rosie_db.h"
+#include "core/rosie_embedder.h"
+#include "core/rosie_kg_extract.h"
 #include "core/rosie_memory.h"
 #include "core/rosie_privacy.h"
 #include "core/rosie_sqlite_stores.h"
+#include "core/rosie_vault_store.h"
 #include "core/rosie_workflow_state.h"
 #include "win_crop.h"
 #include "win_deliver.h"
@@ -39,6 +43,9 @@ struct RosieWinAgent {
     RosieAgent        *agent;
     RosieDb            db;
     bool               db_ready;
+    RosieVaultStore    vault_store;
+    bool               vault_ready;
+    RosieEmbedder      embedder;
     RosieUserMemory    user_mem;
     CRITICAL_SECTION   mu;
     volatile LONG      shutting_down;
@@ -744,6 +751,23 @@ RosieWinAgent *rosie_win_agent_new(HINSTANCE hinst, const RosieConfig *cfg) {
             free(mvdir);
             free(wfdir);
             free(hpath);
+
+            rosie_embedder_spectral_init(&wa->embedder);
+            if (rdir && rosie_vault_store_open_shared(&wa->vault_store, rdir, &wa->db)) {
+                uint8_t vkey[ROSIE_AES256_KEY_BYTES];
+                memset(vkey, 0, sizeof(vkey));
+                if (rosie_chat_store_load_or_create_key(rdir, vkey) == 0) {
+                    rosie_vault_store_set_enc_key(&wa->vault_store, vkey);
+                }
+                rosie_secure_zero(vkey, sizeof(vkey));
+                rosie_vault_store_set_encrypt_default(&wa->vault_store, wa->cfg.vault_encrypt_default);
+                rosie_vault_store_set_embedder(&wa->vault_store, &wa->embedder);
+                rosie_vault_store_set_context_summarizer(&wa->vault_store,
+                                                         rosie_vault_default_context_prefix, NULL);
+                wa->vault_ready = true;
+                (void)rosie_vault_reconcile(&wa->vault_store, &owner_az, NULL);
+                (void)rosie_vault_drain_jobs(&wa->vault_store, &owner_az, 16u);
+            }
         }
         free(dbp);
         free(rdir);
@@ -810,6 +834,10 @@ void rosie_win_agent_free(RosieWinAgent *wa) {
 
     if (wa->agent)  { rosie_agent_free(wa->agent); wa->agent = NULL; }
     if (wa->bridge) { rosie_cu_bridge_stop(wa->bridge); wa->bridge = NULL; }
+    if (wa->vault_ready) {
+        rosie_vault_store_close(&wa->vault_store);
+        wa->vault_ready = false;
+    }
     if (wa->db_ready) {
         rosie_db_set_shared(NULL);
         rosie_db_close(&wa->db);

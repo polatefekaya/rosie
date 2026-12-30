@@ -38,6 +38,7 @@
 #include "core/rosie_synth.h"
 #include "core/rosie_tls.h"
 #include "core/rosie_tts.h"
+#include "core/rosie_vault_ui.h"
 #include "mascot_render.h"
 #include "physics.h"
 #include "render.h"
@@ -227,6 +228,7 @@ typedef enum {
     OID_PRIV_VAULT_PRIV,
     OID_PRIV_VAULT_SHARED,
     OID_PRIV_VAULT_ENCRYPT,
+    OID_PRIV_VAULT_RECONCILE,
     OID_PRIV_AUDIT_VERIFY,
     /* Profiles (M62 / M65 / M73 / M76) */
     OID_PROF_MANAGE,
@@ -378,7 +380,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
     },
     {
         .name = "Privacy",
-        .opt_count = 9,
+        .opt_count = 10,
         .opts = {
             { OID_PRIV_INCOGNITO,     "Incognito",     "Zero disk writes",                                           OPT_BOOL,     0.0,    1.0,   1.0, false },
             { OID_PRIV_AUTO_HUSH,     "Auto-Hush",     "Mute over private apps",                                     OPT_BOOL,     0.0,    1.0,   1.0, false },
@@ -388,6 +390,7 @@ static const SettingCat kCategories[SET_CAT_COUNT] = {
             { OID_PRIV_VAULT_PRIV,    "Private Vault", "Open private folder",                                        OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_PRIV_VAULT_SHARED,  "Shared Vault",  "Open shared folder",                                         OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_PRIV_VAULT_ENCRYPT, "Encrypt Vault", "Opt-in RSE2 encryption for new Drop-Vault uploads",          OPT_BOOL,     0.0,    1.0,   1.0, false },
+            { OID_PRIV_VAULT_RECONCILE,"Sync Vault",   "Reconcile Drop-Vault files & semantic SQLite index",         OPT_ACTION,   0.0,    1.0,   1.0, false },
             { OID_PRIV_AUDIT_VERIFY,  "Audit Log",     "Verify audit hash chain",                                    OPT_ACTION,   0.0,    1.0,   1.0, false },
         },
     },
@@ -1471,6 +1474,27 @@ static void settings_open_vault_dir(SettingsApp *s, bool shared) {
     }
 }
 
+static void settings_reconcile_vault_now(SettingsApp *s) {
+    if (!s) return;
+    RosieAuthzCtx az;
+    const char *owner = s->hub_status.owner_name[0] ? s->hub_status.owner_name : "You";
+    rosie_authz_ctx_init(&az, owner, ROSIE_ROLE_OWNER, s->data_dir);
+    RosieVaultReconcileStats rs = {0};
+    uint32_t jobs_done = 0u;
+    bool ok = rosie_vault_sync_and_index(rosie_db_shared(), s->data_dir,
+                                         s->cfg.vault_encrypt_default, &az, &rs, &jobs_done);
+    settings_refresh_hub_status(s, false);
+    char msg[128];
+    if (ok) {
+        snprintf(msg, sizeof(msg), "Vault v%u \xC2\xB7 %u files \xC2\xB7 %u indexed",
+                 s->hub_status.db_schema_ver ? s->hub_status.db_schema_ver : ROSIE_DB_SCHEMA_VERSION,
+                 s->hub_status.db_vault_files, jobs_done);
+    } else {
+        rosie_strlcpy(msg, "Vault sync failed", sizeof(msg));
+    }
+    settings_show_toast(s, msg, 2.4);
+}
+
 static void settings_verify_audit_now(SettingsApp *s) {
     if (!s) return;
     settings_refresh_hub_status(s, true);
@@ -2371,6 +2395,7 @@ static int opt_choice_count(const SettingsApp *s, OptId id) {
         case OID_PRIV_VAULT_PRIV: return 2;
         case OID_PRIV_VAULT_SHARED: return 2;
         case OID_PRIV_VAULT_ENCRYPT: return 2;
+        case OID_PRIV_VAULT_RECONCILE: return 2;
         case OID_PRIV_AUDIT_VERIFY: return 2;
         case OID_PROF_MANAGE:     return (s && s->spk_vault.count > 0u) ? (int)s->spk_vault.count : 1;
         case OID_PROF_RENAME:     return 2;
@@ -2673,6 +2698,7 @@ static double opt_get_value(const SettingsApp *s, OptId id) {
         case OID_PRIV_VAULT_PRIV:
         case OID_PRIV_VAULT_SHARED:
         case OID_PRIV_AUDIT_VERIFY: return 0.0;
+        case OID_PRIV_VAULT_RECONCILE: return 0.0;
         case OID_PRIV_VAULT_ENCRYPT: return c->vault_encrypt_default ? 1.0 : 0.0;
 
         case OID_PROF_MANAGE:      return (double)s->spk_sel_idx;
@@ -2750,6 +2776,15 @@ static void opt_format_value(const SettingsApp *s, const SettingOpt *opt, char *
         if (total == 0u)        snprintf(buf, cap, "0 skills");
         else if (on_cnt == total) snprintf(buf, cap, "%u %s", total, total == 1u ? "skill" : "skills");
         else                    snprintf(buf, cap, "%u/%u on", on_cnt, total);
+        return;
+    }
+    if (opt->id == OID_PRIV_VAULT_RECONCILE) {
+        if (s->hub_status.db_ok) {
+            snprintf(buf, cap, "v%u \xC2\xB7 %u files",
+                     s->hub_status.db_schema_ver, s->hub_status.db_vault_files);
+        } else {
+            snprintf(buf, cap, "Sync");
+        }
         return;
     }
     if (opt->id == OID_PRIV_AUDIT_VERIFY) {
@@ -3977,6 +4012,9 @@ static void settings_save_and_apply(SettingsApp *s, const SettingOpt *opt, doubl
         case OID_PRIV_VAULT_SHARED:
             if ((int)lrint(raw_val) == 1) settings_open_vault_dir(s, true);
             return;
+        case OID_PRIV_VAULT_RECONCILE:
+            if ((int)lrint(raw_val) == 1) settings_reconcile_vault_now(s);
+            return;
         case OID_PRIV_AUDIT_VERIFY:
             if ((int)lrint(raw_val) == 1) settings_verify_audit_now(s);
             return;
@@ -4151,6 +4189,9 @@ static void settings_exec_opt_action(SettingsApp *s, const SettingOpt *opt) {
             break;
         case OID_PRIV_VAULT_SHARED:
             settings_open_vault_dir(s, true);
+            break;
+        case OID_PRIV_VAULT_RECONCILE:
+            settings_reconcile_vault_now(s);
             break;
         case OID_PRIV_AUDIT_VERIFY:
             settings_verify_audit_now(s);
@@ -6373,6 +6414,9 @@ static void settings_hub_exec_action(SettingsApp *s, RosieHubActionId act) {
             break;
         case ROSIE_HUB_ACT_VAULT_SHARED:
             settings_open_vault_dir(s, true);
+            break;
+        case ROSIE_HUB_ACT_VAULT_RECONCILE:
+            settings_reconcile_vault_now(s);
             break;
         case ROSIE_HUB_ACT_VAULT_VERIFY_AUDIT:
             settings_verify_audit_now(s);

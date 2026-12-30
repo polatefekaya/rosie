@@ -33,6 +33,7 @@
 #include "core/rosie_remote.h"
 #include "core/rosie_speaker.h"
 #include "core/rosie_tls.h"
+#include "core/rosie_vault_ui.h"
 
 #include <math.h>
 #include <mmsystem.h>
@@ -93,7 +94,8 @@ enum {
     WIO_OPEN_IOT_CFG       = (1u << 9),
     WIO_ENROLL_PCM         = (1u << 10),
     WIO_DISCOVER_IOT       = (1u << 11),
-    WIO_OPEN_MODELS_CFG    = (1u << 12)
+    WIO_OPEN_MODELS_CFG    = (1u << 12),
+    WIO_RECONCILE_VAULT    = (1u << 13)
 };
 
 typedef enum { WOPT_BOOL = 0, WOPT_SLIDER, WOPT_CHOICE, WOPT_ACTION } WinOptKind;
@@ -104,7 +106,7 @@ typedef enum {
     WOID_PRIMARY_LANG, WOID_SECONDARY_LANG, WOID_PRIMARY_THEME, WOID_SECONDARY_THEME,
     WOID_WAKE_ENABLED, WOID_WAKE_THRESHOLD, WOID_WAKE_VERIFY, WOID_WAKE_COOLDOWN, WOID_AUTO_STOP, WOID_SILENCE_MS, WOID_MAX_WAIT_MS, WOID_AUTO_STOP_TOGGLE,
     WOID_VOICE_CMDS, WOID_TRAILING_SEND, WOID_TRAILING_SPACE, WOID_RESTORE_CLIP, WOID_MAX_RECORD, WOID_DOUBLE_TAP, WOID_HIST_RAM, WOID_HIST_DISK,
-    WOID_PRIV_INCOGNITO, WOID_PRIV_AUTO_HUSH, WOID_PRIV_IDLE_LOCK, WOID_PRIV_QUIET_HOURS, WOID_PRIV_VAULT_PRIV, WOID_PRIV_VAULT_SHARED, WOID_PRIV_VAULT_ENCRYPT, WOID_PRIV_AUDIT_VERIFY,
+    WOID_PRIV_INCOGNITO, WOID_PRIV_AUTO_HUSH, WOID_PRIV_IDLE_LOCK, WOID_PRIV_QUIET_HOURS, WOID_PRIV_VAULT_PRIV, WOID_PRIV_VAULT_SHARED, WOID_PRIV_VAULT_ENCRYPT, WOID_PRIV_VAULT_RECONCILE, WOID_PRIV_AUDIT_VERIFY,
     WOID_PROF_SELECT, WOID_PROF_RENAME, WOID_PROF_ENROLL, WOID_PROF_ROLE, WOID_PROF_LANG, WOID_PROF_VOICE, WOID_PROF_AGENT_PROMPT, WOID_PROF_REMOVE,
     WOID_MODEL_REGISTRY, WOID_HW_TIER, WOID_REMOVE_MODELS, WOID_CLEANUP_MODE, WOID_SPECULATIVE, WOID_KV_CACHE, WOID_APP_AWARE, WOID_IDLE_UNLOAD, WOID_ON_DEMAND, WOID_GAME_MODE,
     WOID_SRV_ENABLED, WOID_PAIR_HOST, WOID_PAIR_REMOTE, WOID_PQ_PIN, WOID_BRIDGE_TOKEN, WOID_SRV_PORT, WOID_REM_CODEC, WOID_SRV_WAKE, WOID_SRV_GAME_PAUSE, WOID_REM_FALLBACK,
@@ -171,15 +173,16 @@ static const WinSettingCat kCats[SET_CAT_COUNT] = {
         { WOID_HIST_DISK,         "Disk History",  WOPT_CHOICE,   0.0,    7.0,   1.0, false },
     }, 8 },
     { "Privacy", {
-        { WOID_PRIV_INCOGNITO,    "Incognito",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_PRIV_AUTO_HUSH,    "Auto-Hush",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_PRIV_IDLE_LOCK,    "Idle Lock",     WOPT_CHOICE,   0.0,    4.0,   1.0, false },
-        { WOID_PRIV_QUIET_HOURS,  "Quiet Hours",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_PRIV_VAULT_PRIV,   "Private Vault", WOPT_ACTION,   0.0,    0.0,   1.0, false },
-        { WOID_PRIV_VAULT_SHARED, "Shared Vault",  WOPT_ACTION,   0.0,    0.0,   1.0, false },
-        { WOID_PRIV_VAULT_ENCRYPT,"Encrypt Vault", WOPT_BOOL,     0.0,    1.0,   1.0, false },
-        { WOID_PRIV_AUDIT_VERIFY, "Audit Log",     WOPT_ACTION,   0.0,    0.0,   1.0, false },
-    }, 8 },
+        { WOID_PRIV_INCOGNITO,      "Incognito",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_PRIV_AUTO_HUSH,      "Auto-Hush",     WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_PRIV_IDLE_LOCK,      "Idle Lock",     WOPT_CHOICE,   0.0,    4.0,   1.0, false },
+        { WOID_PRIV_QUIET_HOURS,    "Quiet Hours",   WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_PRIV_VAULT_PRIV,     "Private Vault", WOPT_ACTION,   0.0,    0.0,   1.0, false },
+        { WOID_PRIV_VAULT_SHARED,   "Shared Vault",  WOPT_ACTION,   0.0,    0.0,   1.0, false },
+        { WOID_PRIV_VAULT_ENCRYPT,  "Encrypt Vault", WOPT_BOOL,     0.0,    1.0,   1.0, false },
+        { WOID_PRIV_VAULT_RECONCILE,"Sync Vault",    WOPT_ACTION,   0.0,    0.0,   1.0, false },
+        { WOID_PRIV_AUDIT_VERIFY,   "Audit Log",     WOPT_ACTION,   0.0,    0.0,   1.0, false },
+    }, 9 },
     { "Profiles", {
         { WOID_PROF_SELECT,       "Profile",       WOPT_CHOICE,   0.0,    0.0,   1.0, false },
         { WOID_PROF_RENAME,       "Rename",        WOPT_ACTION,   0.0,    0.0,   1.0, false },
@@ -732,7 +735,7 @@ static int opt_choice_count(const WinSettings *s, WinOptId id) {
         case WOID_HIST_RAM: case WOID_HIST_DISK: return 8;
         case WOID_REMOVE_MODELS: case WOID_IOT_MQTT_HOST: case WOID_IOT_MQTT_PASS:
         case WOID_IOT_HA_URL: case WOID_IOT_HA_TOKEN: return 2;
-        case WOID_PRIV_VAULT_PRIV: case WOID_PRIV_VAULT_SHARED: case WOID_PRIV_AUDIT_VERIFY:
+        case WOID_PRIV_VAULT_PRIV: case WOID_PRIV_VAULT_SHARED: case WOID_PRIV_VAULT_RECONCILE: case WOID_PRIV_AUDIT_VERIFY:
         case WOID_PROF_RENAME: case WOID_PROF_ENROLL: case WOID_PROF_AGENT_PROMPT: case WOID_PROF_REMOVE:
         case WOID_BRIDGE_TOKEN: case WOID_IOT_DISCOVER: case WOID_IOT_OPEN_CFG: case WOID_MODEL_REGISTRY: return 1;
         case WOID_PROF_SELECT:
@@ -765,6 +768,7 @@ static void opt_choice_label(const WinSettings *s, WinOptId id, int idx, char *b
         case WOID_PRIV_IDLE_LOCK: rosie_strlcpy(buf, kIdleLockLabels[iclamp(idx, 0, 4)], cap); return;
         case WOID_PRIV_VAULT_PRIV:
         case WOID_PRIV_VAULT_SHARED: rosie_strlcpy(buf, "Open Folder", cap); return;
+        case WOID_PRIV_VAULT_RECONCILE: rosie_strlcpy(buf, "Sync & Index", cap); return;
         case WOID_PRIV_AUDIT_VERIFY: rosie_strlcpy(buf, "Verify Chain", cap); return;
         case WOID_PROF_SELECT:
             if (s && s->spk_vault.count > 0u) {
@@ -886,6 +890,7 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
         case WOID_PRIV_QUIET_HOURS: return c->privacy_quiet_hours ? 1.0 : 0.0;
         case WOID_PRIV_VAULT_PRIV:
         case WOID_PRIV_VAULT_SHARED:
+        case WOID_PRIV_VAULT_RECONCILE:
         case WOID_PRIV_AUDIT_VERIFY: return 0.0;
         case WOID_PROF_SELECT:
             return (s->spk_vault.count > 0u) ? (double)iclamp(s->prof_idx, 0, (int)s->spk_vault.count - 1) : 0.0;
@@ -941,6 +946,15 @@ static double opt_get_value(const WinSettings *s, WinOptId id) {
 }
 
 static void opt_format_value(const WinSettings *s, const WinSettingOpt *opt, char *buf, size_t cap) {
+    if (opt->id == WOID_PRIV_VAULT_RECONCILE) {
+        if (s->hub_status.db_ok) {
+            snprintf(buf, cap, "v%u \xC2\xB7 %u files",
+                     s->hub_status.db_schema_ver, s->hub_status.db_vault_files);
+        } else {
+            rosie_strlcpy(buf, "Sync", cap);
+        }
+        return;
+    }
     if (opt->id == WOID_PRIV_AUDIT_VERIFY) {
         if (!s->hub_status.audit_present) rosie_strlcpy(buf, "Clean", cap);
         else if (s->hub_status.audit_ok)  snprintf(buf, cap, "OK (%zu)", s->hub_status.audit_entries);
@@ -1343,6 +1357,34 @@ static DWORD WINAPI win_io_worker(LPVOID arg) {
                     rosie_spk_vault_clear(&ev);
                 }
                 free(enroll_pcm);
+                rosie_mutex_lock(&s->probe_mu);
+                rosie_strlcpy(s->io_toast_out, msg, sizeof(s->io_toast_out));
+                s->io_toast_dirty = true;
+                rosie_mutex_unlock(&s->probe_mu);
+                need_status = true;
+            }
+
+            if (jobs & WIO_RECONCILE_VAULT) {
+                char *dd = rosie_user_data_dir();
+                char *rdir = dd ? rosie_fs_join(dd, "rosie") : NULL;
+                free(dd);
+                RosieAuthzCtx az;
+                const char *own = cached_st.owner_name[0] ? cached_st.owner_name : "You";
+                rosie_authz_ctx_init(&az, own, ROSIE_ROLE_OWNER, rdir ? rdir : "");
+                bool enc_def = s->cfg ? s->cfg->vault_encrypt_default : false;
+                RosieVaultReconcileStats rs = {0};
+                uint32_t jdone = 0u;
+                bool ok = rdir && rosie_vault_sync_and_index(rosie_db_shared(), rdir,
+                                                             enc_def, &az, &rs, &jdone);
+                free(rdir);
+                char msg[192];
+                if (ok) {
+                    snprintf(msg, sizeof(msg),
+                             "Vault Synced  \xC2\xB7  %u adopted, %u updated, %u jobs indexed",
+                             rs.adopted, rs.updated, jdone);
+                } else {
+                    rosie_strlcpy(msg, "Vault Sync Failed", sizeof(msg));
+                }
                 rosie_mutex_lock(&s->probe_mu);
                 rosie_strlcpy(s->io_toast_out, msg, sizeof(s->io_toast_out));
                 s->io_toast_dirty = true;
@@ -1813,9 +1855,10 @@ static void win_exec_iot_ha_token(WinSettings *s) {
 
 static bool win_exec_single_action_opt(WinSettings *s, WinOptId id) {
     switch (id) {
-        case WOID_PRIV_VAULT_PRIV:   win_io_post(s, WIO_OPEN_VAULT_PRIV);   return true;
-        case WOID_PRIV_VAULT_SHARED: win_io_post(s, WIO_OPEN_VAULT_SHARED); return true;
-        case WOID_PRIV_AUDIT_VERIFY: win_io_post(s, WIO_VERIFY_AUDIT);      return true;
+        case WOID_PRIV_VAULT_PRIV:      win_io_post(s, WIO_OPEN_VAULT_PRIV);   return true;
+        case WOID_PRIV_VAULT_SHARED:    win_io_post(s, WIO_OPEN_VAULT_SHARED); return true;
+        case WOID_PRIV_VAULT_RECONCILE: win_io_post(s, WIO_RECONCILE_VAULT);   return true;
+        case WOID_PRIV_AUDIT_VERIFY:    win_io_post(s, WIO_VERIFY_AUDIT);      return true;
         case WOID_PROF_RENAME:       win_exec_prof_rename(s);               return true;
         case WOID_PROF_AGENT_PROMPT: win_exec_prof_agent_prompt(s);         return true;
         case WOID_PROF_ENROLL:       win_start_enroll(s);                   return true;
@@ -1886,6 +1929,9 @@ static void win_exec_hub_action(WinSettings *s, RosieHubActionId act) {
             break;
         case ROSIE_HUB_ACT_VAULT_SHARED:
             win_io_post(s, WIO_OPEN_VAULT_SHARED);
+            break;
+        case ROSIE_HUB_ACT_VAULT_RECONCILE:
+            win_io_post(s, WIO_RECONCILE_VAULT);
             break;
         case ROSIE_HUB_ACT_VAULT_VERIFY_AUDIT:
             win_io_post(s, WIO_VERIFY_AUDIT);
@@ -2539,6 +2585,7 @@ static void settings_save_and_apply(WinSettings *s, const WinSettingOpt *opt, do
             break;
         case WOID_PRIV_VAULT_PRIV:
         case WOID_PRIV_VAULT_SHARED:
+        case WOID_PRIV_VAULT_RECONCILE:
         case WOID_PRIV_AUDIT_VERIFY:
         case WOID_PROF_RENAME:
         case WOID_PROF_AGENT_PROMPT:
@@ -2828,6 +2875,14 @@ static void hub_action_badge(const WinSettings *s, RosieHubActionId id, char *bu
     switch (id) {
         case ROSIE_HUB_ACT_MEETING_SUBTITLES:
             rosie_strlcpy(buf, s->cfg ? rosie_subtitle_mode_name(s->cfg->meeting_subtitles) : "off", cap);
+            break;
+        case ROSIE_HUB_ACT_VAULT_RECONCILE:
+            if (s->hub_status.db_ok) {
+                snprintf(buf, cap, "v%u \xC2\xB7 %u files",
+                         s->hub_status.db_schema_ver, s->hub_status.db_vault_files);
+            } else {
+                rosie_strlcpy(buf, "Sync", cap);
+            }
             break;
         case ROSIE_HUB_ACT_VAULT_VERIFY_AUDIT:
             if (!s->hub_status.audit_present) rosie_strlcpy(buf, "Clean", cap);
@@ -3279,6 +3334,20 @@ static void settings_render_frame(WinSettings *s) {
                 : (s->hub_status.bridge_token_present
                     ? "Local Browser Bridge Token Ready  \xC2\xB7  Enter to copy (history excluded)"
                     : "No bridge.token found yet  \xC2\xB7  Start Agent Bridge to generate");
+            rosie_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 15.5f, 600, 1.0f, 0.0f,
+                                (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
+        } else if (opt->id == WOID_PRIV_VAULT_RECONCILE) {
+            char sp[192];
+            if (toast_live) {
+                rosie_strlcpy(sp, s->toast_msg, sizeof(sp));
+            } else if (s->hub_status.db_ok) {
+                snprintf(sp, sizeof(sp),
+                         "SQLite v%u  \xC2\xB7  %u files  \xC2\xB7  %u facts  \xC2\xB7  %u KG links  \xC2\xB7  Enter to sync",
+                         s->hub_status.db_schema_ver, s->hub_status.db_vault_files,
+                         s->hub_status.db_memory_facts, s->hub_status.db_kg_edges);
+            } else {
+                rosie_strlcpy(sp, "Unified SQLite Vault  \xC2\xB7  Enter to scan folders & build semantic index", sizeof(sp));
+            }
             rosie_gpu_draw_text(s->gpu, sp, opt_cx, prev_y, 0, 15.5f, 600, 1.0f, 0.0f,
                                 (float)ac.r, (float)ac.g, (float)ac.b, ea, true);
         } else if (opt->id == WOID_PRIV_AUDIT_VERIFY) {
