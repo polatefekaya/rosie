@@ -931,4 +931,87 @@ class RosieScreenStreamTest {
         assertArrayEquals(orig100, completed[0].data)
         assertArrayEquals(orig101, completed[1].data)
     }
+
+    @Test
+    fun `UdpVideoReassembler fires sub-frame ARQ NACK on burst loss and completes with ZERO drops when retx arrives`() {
+        val completed = mutableListOf<VwpProtocol.ScreenFrameMsg>()
+        val losses = mutableListOf<Int>()
+        val nacked = mutableListOf<Pair<Int, List<Int>>>()
+        var fakeMs = 5000L
+
+        val reasm = UdpVideoReassembler(
+            onFrameComplete = { completed.add(it) },
+            onPacketLoss = { losses.add(it) },
+            onRequestFragRetx = { fseq, _, missing, count ->
+                nacked.add(fseq to (0 until count).map { missing[it] })
+            },
+            clockMs = { fakeMs },
+            outOfOrderGraceMs = 28L,
+        )
+
+        val maxChunk = 1360
+        val orig = ByteArray(maxChunk * 10 + 400) { ((it * 19 + 3) and 0xFF).toByte() }
+        val frags = Array(11) { idx ->
+            val off = idx * maxChunk
+            val len = minOf(maxChunk, orig.size - off)
+            orig.copyOfRange(off, off + len)
+        }
+        fun makeFrag(seq: Int, idx: Int, fcnt: Int, chunk: ByteArray): ByteArray {
+            val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_FRAG_HDR + chunk.size).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq); bb.putShort(idx.toShort()); bb.putShort(fcnt.toShort())
+            bb.put(VwpProtocol.SFRAME_FLAG_DELTA.toByte()); bb.put(VwpProtocol.SCODEC_HEVC.toByte())
+            bb.putShort(2560); bb.putShort(1440); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(0); bb.putShort(0); bb.putShort(2560); bb.putShort(1440)
+            bb.putShort(5000); bb.putShort(5000); bb.putInt(1800)
+            bb.put(chunk)
+            return bb.array()
+        }
+
+        // Drop fragments [2, 3, 4] of frame 200 (no FEC arrives), then frame 201 arrives 3 ms later
+        for (i in 0 until 11) {
+            if (i in 2..4) continue
+            reasm.feedFragment(makeFrag(200, i, 11, frags[i]))
+        }
+        fakeMs += 3L
+        val nextFrame = ByteArray(300) { 0x44 }
+        reasm.feedFragment(makeFrag(201, 0, 1, nextFrame))
+
+        assertEquals("Sub-frame NACK must fire immediately when superseded!", 1, nacked.size)
+        assertEquals(200, nacked[0].first)
+        assertEquals(listOf(2, 3, 4), nacked[0].second)
+        assertTrue("No drop should fire before grace window!", losses.isEmpty())
+
+        // Server retransmits [2, 3, 4] within 2 ms on LAN -> BOTH frame 200 & 201 emit cleanly with 0 drops!
+        fakeMs += 2L
+        for (idx in listOf(2, 3, 4)) {
+            reasm.feedFragment(makeFrag(200, idx, 11, frags[idx]))
+        }
+        assertTrue("ZERO drops expected after ARQ retx!", losses.isEmpty())
+        assertEquals(2, completed.size)
+        assertEquals(200, completed[0].frameSeq)
+        assertEquals(201, completed[1].frameSeq)
+        assertArrayEquals(orig, completed[0].data)
+        assertArrayEquals(nextFrame, completed[1].data)
+    }
+
+    @Test
+    fun `RemoteInputMath 240Hz pinch lock and Fill mode zoom-out preserve exact cursor mapping`() {
+        // Sampling-rate-independent cumulative span lock (ignores tiny 2px jitter, locks on 6% / 22px pinch)
+        assertFalse(RemoteInputMath.shouldLockPinch(400f, 402f))
+        assertTrue(RemoteInputMath.shouldLockPinch(400f, 430f))
+        assertTrue(RemoteInputMath.shouldLockPinch(400f, 370f))
+
+        // 16:9 desktop (2560x1440) inside 16:10 tablet (2560x1600): Fill minZoom = 0.9f so pinch-out reveals full width!
+        assertEquals(1.0f, RemoteInputMath.minZoomFor(2560f, 1600f, 2560, 1440, fillMode = false), 0.001f)
+        val minFillZ = RemoteInputMath.minZoomFor(2560f, 1600f, 2560, 1440, fillMode = true)
+        assertEquals(0.9f, minFillZ, 0.001f)
+
+        // Pinched out all the way in Fill mode -> exact 2560x1440 centered rect with exact inverse touch mapping!
+        val outRect = RemoteInputMath.fittedRect(2560f, 1600f, 2560, 1440, zoom = minFillZ, fillMode = true)!!
+        assertEquals(2560f, outRect.width, 0.5f)
+        assertEquals(1440f, outRect.height, 0.5f)
+        val pt = RemoteInputMath.viewToNorm(0f, 800f, 2560f, 1600f, 2560, 1440, zoom = minFillZ, fillMode = true)!!
+        assertEquals(0, pt.x)
+        assertEquals(5000, pt.y)
+    }
 }

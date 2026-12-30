@@ -184,6 +184,13 @@ fun LiveScreenWorkspace(
     val hwKeyFocusRequester = remember { FocusRequester() }
     val fillMode = state.liveStreamConfig.scaleMode == StreamScaleMode.FILL
 
+    // Reset zoom & pan cleanly whenever switching between Fit (Desktop) and Fill (Tablet)
+    LaunchedEffect(fillMode) {
+        zoom = 1f
+        panX = 0f
+        panY = 0f
+    }
+
     LaunchedEffect(isScreenActive, hasLiveVideo, showKeyboardBar, showWindowPicker, showStreamSettings) {
         if (isScreenActive && hasLiveVideo && !showKeyboardBar && !showWindowPicker && !showStreamSettings) {
             try {
@@ -1018,6 +1025,8 @@ private fun LiveScreenCanvas(
                 var didSlide = false
                 var multiTouch = false
                 var multiMovedDist = 0f
+                var twoFingerInitSpan = 0f
+                var pinchLocked = false
                 var didZoomOrScroll = false
                 var longPressFired = false
                 var liveDragging = false
@@ -1107,19 +1116,33 @@ private fun LiveScreenCanvas(
                         }
                         multiTouch = true
                         trackpadGliding = false
+                        val p0 = pressed[0].position
+                        val p1 = pressed[1].position
+                        val curSpan = hypot((p0.x - p1.x).toDouble(), (p0.y - p1.y).toDouble()).toFloat()
+                        if (twoFingerInitSpan <= 1f && curSpan > 1f) {
+                            twoFingerInitSpan = curSpan
+                        }
                         val zFactor = event.calculateZoom()
                         val pan = event.calculatePan()
                         multiMovedDist += hypot(pan.x.toDouble(), pan.y.toDouble()).toFloat()
-                        val pinching = abs(zFactor - 1f) > 0.02f
-                        if (pinching || (latestState.zoom > 1.05f && multiMovedDist > 10f)) {
+                        if (!pinchLocked && RemoteInputMath.shouldLockPinch(twoFingerInitSpan, curSpan)) {
+                            pinchLocked = true
+                        }
+                        val minZ = RemoteInputMath.minZoomFor(
+                            vw, vh, latestState.streamW, latestState.streamH, latestState.fillMode,
+                        )
+                        if (pinchLocked || (latestState.zoom > 1.04f && multiMovedDist > 10f)) {
                             didZoomOrScroll = true
-                            val nextZoom = (latestState.zoom * zFactor).coerceIn(1f, 3.5f)
+                            val nextZoom = (latestState.zoom * zFactor).coerceIn(minZ, 3.5f)
                             val (cpx, cpy) = RemoteInputMath.clampPan(
                                 latestState.panX + pan.x,
                                 latestState.panY + pan.y,
                                 vw, vh, latestState.streamW, latestState.streamH, nextZoom,
                                 fillMode = latestState.fillMode,
                             )
+                            latestState.zoom = nextZoom
+                            latestState.panX = cpx
+                            latestState.panY = cpy
                             onZoomPanChanged(nextZoom, cpx, cpy)
                         } else if (multiMovedDist > 14f) {
                             scrollAccumX += pan.x
@@ -1230,13 +1253,15 @@ private fun LiveScreenCanvas(
     ) {
         // Layer 1: Direct Hardware Composer SurfaceView (full-screen 0-extra-VSync!) or TextureView (Mini PiP)
         if (isHwCodec && attachHwSurface) {
-            val baseRect = if (viewW > 0 && viewH > 0 && streamW > 0 && streamH > 0) {
-                RemoteInputMath.fittedRect(viewW.toFloat(), viewH.toFloat(), streamW, streamH, 1f, 0f, 0f, fillMode)
+            // Apply pinch zoom directly to the SurfaceView layout rect (not View.scaleX/Y, which Android
+            // Hardware Composer ignores on separate SurfaceControl video layers!).
+            val zoomedRect = if (viewW > 0 && viewH > 0 && streamW > 0 && streamH > 0) {
+                RemoteInputMath.fittedRect(viewW.toFloat(), viewH.toFloat(), streamW, streamH, zoom, 0f, 0f, fillMode)
             } else {
                 null
             }
-            val tvWidthDp = with(density) { (baseRect?.width ?: viewW.toFloat()).coerceAtLeast(1f).toDp() }
-            val tvHeightDp = with(density) { (baseRect?.height ?: viewH.toFloat()).coerceAtLeast(1f).toDp() }
+            val tvWidthDp = with(density) { (zoomedRect?.width ?: viewW.toFloat()).coerceAtLeast(1f).toDp() }
+            val tvHeightDp = with(density) { (zoomedRect?.height ?: viewH.toFloat()).coerceAtLeast(1f).toDp() }
 
             if (useDirectSurfaceView) {
                 DisposableEffect(hwDecoder, attachHwSurface) {
@@ -1267,13 +1292,13 @@ private fun LiveScreenCanvas(
                             }
                         },
                         update = { sv ->
-                            sv.scaleX = zoom
-                            sv.scaleY = zoom
+                            sv.scaleX = 1f
+                            sv.scaleY = 1f
                             sv.translationX = panX
                             sv.translationY = panY
                         },
-                        // requiredSize prevents Compose from clamping Fill-mode oversized video back to 100%
-                        // (which stretched 16:9 -> 16:10 and offset touch/cursor math horizontally!)
+                        // requiredSize prevents Compose from clamping Fill/zoomed video back to 100%
+                        // and physically resizes the Hardware Composer SurfaceControl at 120/144 Hz!
                         modifier = Modifier.requiredSize(tvWidthDp, tvHeightDp),
                     )
                 }
@@ -1554,9 +1579,10 @@ private fun LivePerformanceDebugHud(
         val capShort = BitrateSliderCurve.formatMbps(liveConfig.maxBitrateMbps).replace(" Mbps", "M")
         val brTag = if (liveConfig.autoBitrate) "${"%.1f".format(liveMbps)}M (Auto≤$capShort)" else "${"%.1f".format(liveMbps)}M (Fix $capShort)"
         val decShort = HardwareVideoDecoder.shortDecoderLabel(hwSnap.decoderName)
+        val retxTag = if (udpStats.retxRequestedCount > 0L) " · ARQ +${udpStats.retxRequestedCount}" else ""
         line1 = "$cname($bitTag) · ${hwSnap.streamW}×${hwSnap.streamH} · ${hwSnap.fps.roundToInt()}/${liveConfig.targetFps} fps · $brTag"
         line2 = "Enc ${"%.1f".format(hwSnap.encodeMs)}ms · Net ${"%.1f".format(oneWayNetMs)}ms (±${"%.1f".format(udpStats.udpJitterMs)}) · Dec ${"%.1f".format(hwSnap.decodeMs)}ms · Est ${"%.1f".format(estTotalMs)}ms"
-        line3 = "$decShort · FEC +${udpStats.fecRecoveredCount} · Drop ${udpStats.droppedFramesCount} · IDR ${hwSnap.idrCount} · Frm ${"%.0f".format(hwSnap.avgFrameKb)}/${"%.0f".format(hwSnap.peakFrameKb)}KB · Q ${hwSnap.queueDepth}"
+        line3 = "$decShort · FEC +${udpStats.fecRecoveredCount}$retxTag · Drop ${udpStats.droppedFramesCount} · IDR ${hwSnap.idrCount} · Frm ${"%.0f".format(hwSnap.avgFrameKb)}/${"%.0f".format(hwSnap.peakFrameKb)}KB · Q ${hwSnap.queueDepth}"
     } else if (jpegSnap != null) {
         val liveMbps = (jpegSnap.kbPerSec * 8f) / 1000f
         val estTotalMs = jpegSnap.encodeMs + oneWayNetMs + jpegSnap.decodeMs
@@ -1767,6 +1793,15 @@ private fun LiveStreamSettingsDialog(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(text = "Display Scaling", style = RosieType.RowTitleMedium, color = c.inkPrimary)
+                Text(
+                    text = if (scaleMode == StreamScaleMode.FIT) {
+                        "Shows the full desktop aspect ratio with zero cropping"
+                    } else {
+                        "Fills your tablet screen edge-to-edge (pinch out anytime to see edges)"
+                    },
+                    style = RosieType.Caption,
+                    color = c.inkSecondary,
+                )
                 RosieSegmentedPill(
                     labels = scaleChoices.map { it.label },
                     selectedIndex = scaleChoices.indexOf(scaleMode).coerceAtLeast(0),

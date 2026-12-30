@@ -52,6 +52,8 @@ object RosieUdpCrypto {
     const val PKT_VIDEO_FEC_BLK: Int = 7
     const val PKT_INPUT_REL: Int = 8
     const val PKT_VIDEO_RS: Int = 9
+    const val PKT_VIDEO_NACK: Int = 10
+    const val NACK_MAX_INDICES: Int = 32
 
     /** Discover active RFC 1918 local Wi-Fi/Ethernet IPv4 (excludes loopback & Tailscale 100.64/10). */
     fun detectLocalLanIpv4(): String {
@@ -324,6 +326,7 @@ object RosieUdpCrypto {
 
 data class UdpMediaTelemetry(
     val fecRecoveredCount: Long = 0L,
+    val retxRequestedCount: Long = 0L,
     val droppedFramesCount: Long = 0L,
     val udpRttMs: Float = 0f,
     val udpJitterMs: Float = 0f,
@@ -331,18 +334,20 @@ data class UdpMediaTelemetry(
 
 /**
  * Pure-JVM 4-slot jitter-aware video fragment reassembler with Systematic Cauchy Reed-Solomon
- * `GF(2^8)` FEC (`PKT_VIDEO_RS` — recovers up to 4 consecutive Wi-Fi burst drops per 16-frag block!)
- * plus backward-compatible Block-XOR & Legacy-XOR FEC.
+ * `GF(2^8)` FEC (`PKT_VIDEO_RS`), sub-frame per-packet NACK/ARQ (`PKT_VIDEO_NACK`), and
+ * backward-compatible Block-XOR & Legacy-XOR FEC.
  *
- * Out-of-order packets or trailing parity shards from frame `N` are NEVER murdered by frame `N+1`
- * arriving early: incomplete frames stay alive for a `14 ms` grace window (or until evicted by `N+4`).
+ * Out-of-order packets or trailing parity/retransmitted shards from frame `N` are NEVER murdered
+ * by frame `N+1` arriving early: incomplete frames stay alive for a `28 ms` grace window (or until
+ * evicted by `N+4`), requesting sub-frame ARQ retransmission within ~2 ms on LAN!
  */
 class UdpVideoReassembler(
     private val onFrameComplete: (VwpProtocol.ScreenFrameMsg) -> Unit,
     private val onPacketLoss: (droppedFrameSeq: Int) -> Unit = {},
     private val onFecRecovered: () -> Unit = {},
+    private val onRequestFragRetx: (frameSeq: Int, fragCount: Int, missing: IntArray, count: Int) -> Unit = { _, _, _, _ -> },
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
-    private val outOfOrderGraceMs: Long = 22L,
+    private val outOfOrderGraceMs: Long = 28L,
 ) {
     private class RsBlockState(val start: Int, val k: Int, val m: Int, val lastLen: Int) {
         val parity: Array<ByteArray?> = arrayOfNulls(m)
@@ -369,7 +374,10 @@ class UdpVideoReassembler(
     ) {
         val frags: Array<ByteArray?> = arrayOfNulls(fragCount)
         var receivedCount: Int = 0
+        var highestFragIdx: Int = -1
         var supersededAtMs: Long = 0L
+        var lastNackMs: Long = 0L
+        var nackAttempts: Int = 0
 
         // Legacy single-block XOR FEC
         var fecParity: ByteArray? = null
@@ -387,6 +395,7 @@ class UdpVideoReassembler(
     }
 
     private val slots: Array<FrameSlot?> = arrayOfNulls(4)
+    private val nackScratch = IntArray(RosieUdpCrypto.NACK_MAX_INDICES)
     private var highestSeenSeq: Int = -1
     private var lastCompletedSeq: Int = -1
 
@@ -394,6 +403,27 @@ class UdpVideoReassembler(
         for (i in slots.indices) slots[i] = null
         highestSeenSeq = -1
         lastCompletedSeq = -1
+    }
+
+    private fun maybeRequestMissingFrags(s: FrameSlot, nowMs: Long, superseded: Boolean) {
+        if (s.receivedCount >= s.fragCount || s.nackAttempts >= 2) return
+        if (s.lastNackMs > 0L && (nowMs - s.lastNackMs) < 7L) return
+        // When superseded by the next frame, scan all frag indices; while in-flight, only scan
+        // indices strictly behind (highestFragIdx - 5) so normal Wi-Fi reordering / RS-FEC aren't NACKed early!
+        val scanEnd = if (superseded) s.fragCount else (s.highestFragIdx - 5)
+        if (scanEnd <= 0) return
+        var mcnt = 0
+        for (i in 0 until scanEnd) {
+            if (s.frags[i] == null) {
+                nackScratch[mcnt++] = i
+                if (mcnt >= RosieUdpCrypto.NACK_MAX_INDICES) break
+            }
+        }
+        if (mcnt > 0) {
+            s.lastNackMs = nowMs
+            s.nackAttempts++
+            onRequestFragRetx(s.seq, s.fragCount, nackScratch, mcnt)
+        }
     }
 
     private fun getOrCreateSlot(
@@ -433,13 +463,17 @@ class UdpVideoReassembler(
             }
         }
 
-        // Mark any older incomplete frames as superseded so their grace window begins
+        // Mark any older incomplete frames as superseded so their grace window begins AND fire an
+        // immediate sub-frame ARQ NACK for any missing fragments (~2 ms LAN recovery before drop!).
         if (fseq > highestSeenSeq) {
             highestSeenSeq = fseq
             for (i in slots.indices) {
                 val other = slots[i] ?: continue
-                if (other.seq < fseq && other.supersededAtMs == 0L) {
-                    other.supersededAtMs = nowMs
+                if (other.seq < fseq) {
+                    if (other.supersededAtMs == 0L) {
+                        other.supersededAtMs = nowMs
+                    }
+                    maybeRequestMissingFrags(other, nowMs, superseded = true)
                 }
             }
         }
@@ -687,8 +721,15 @@ class UdpVideoReassembler(
             System.arraycopy(payload, RosieUdpCrypto.VIDEO_FRAG_HDR, chunk, 0, chunkLen)
             slot.frags[fidx] = chunk
             slot.receivedCount++
+            if (fidx > slot.highestFragIdx) slot.highestFragIdx = fidx
         }
         tryCompleteSlot(slot)
+        if (slot.receivedCount < slot.fragCount && slot.fragCount >= 8 &&
+            (slot.highestFragIdx + 1 - slot.receivedCount) >= 5
+        ) {
+            // Burst exceeded 4-shard RS-FEC inside an in-flight frame: request fast ARQ immediately!
+            maybeRequestMissingFrags(slot, clockMs(), superseded = false)
+        }
     }
 
     fun feedFecParity(payload: ByteArray, payloadLen: Int = payload.size) {
@@ -862,6 +903,7 @@ class RosieUdpMediaClient(
 
     // Live atomic telemetry for the Performance Debug HUD
     private val fecRecoveredCounter = AtomicLong(0L)
+    private val retxRequestedCounter = AtomicLong(0L)
     private val droppedFramesCounter = AtomicLong(0L)
     @Volatile private var smoothUdpRttMs: Float = 0f
     @Volatile private var smoothUdpJitterMs: Float = 0f
@@ -892,6 +934,11 @@ class RosieUdpMediaClient(
         onFecRecovered = {
             fecRecoveredCounter.incrementAndGet()
         },
+        onRequestFragRetx = { fseq, fcnt, missing, count ->
+            if (sendVideoFragNack(fseq, fcnt, missing, count)) {
+                retxRequestedCounter.addAndGet(count.toLong())
+            }
+        },
     )
 
     val isReady: Boolean get() = readyFlag.get()
@@ -899,6 +946,7 @@ class RosieUdpMediaClient(
 
     fun telemetry(): UdpMediaTelemetry = UdpMediaTelemetry(
         fecRecoveredCount = fecRecoveredCounter.get(),
+        retxRequestedCount = retxRequestedCounter.get(),
         droppedFramesCount = droppedFramesCounter.get(),
         udpRttMs = smoothUdpRttMs,
         udpJitterMs = smoothUdpJitterMs,
@@ -1150,6 +1198,28 @@ class RosieUdpMediaClient(
             bb.putInt(decodeUs.coerceAtLeast(0))
             bb.put((if (requestIdr) 1 else 0).toByte())
             return sendSealedToLocked(addr, RosieUdpCrypto.PKT_IDR_NACK, 9)
+        }
+    }
+
+    /**
+     * Sub-frame per-packet ARQ NACK (`PKT_VIDEO_NACK`): requests ONLY the missing 1360 B fragments
+     * of an in-flight frame so a ~2 ms LAN retransmission completes it with ZERO Drop and ZERO IDR!
+     */
+    fun sendVideoFragNack(frameSeq: Int, fragCount: Int, missing: IntArray, count: Int): Boolean {
+        if (!readyFlag.get() || count <= 0 || fragCount <= 0) return false
+        val addr = activePeerAddr ?: return false
+        val lim = count.coerceAtMost(RosieUdpCrypto.NACK_MAX_INDICES).coerceAtMost(missing.size)
+        if (lim <= 0) return false
+        val totalLen = 8 + lim * 2
+        synchronized(sendLock) {
+            val bb = ByteBuffer.wrap(txPlainBuf, 0, totalLen).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(frameSeq)
+            bb.putShort(fragCount.toShort())
+            bb.putShort(lim.toShort())
+            for (i in 0 until lim) {
+                bb.putShort(missing[i].toShort())
+            }
+            return sendSealedToLocked(addr, RosieUdpCrypto.PKT_VIDEO_NACK, totalLen)
         }
     }
 

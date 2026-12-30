@@ -62,7 +62,32 @@ typedef enum {
     ROSIE_UDP_PKT_VIDEO_FEC_BLK = 7, /* Server -> Client block-interleaved XOR parity */
     ROSIE_UDP_PKT_INPUT_REL     = 8, /* Client -> Server 2x redundant click/key/scroll with seq dedup */
     ROSIE_UDP_PKT_VIDEO_RS      = 9, /* Server -> Client systematic Cauchy Reed-Solomon GF(2^8) parity shard */
+    ROSIE_UDP_PKT_VIDEO_NACK    = 10, /* Client -> Server sub-frame missing-fragment NACK for 2ms LAN ARQ */
 } RosieUdpPktType;
+
+#define ROSIE_UDP_NACK_MAX_INDICES 32u /* Max missing fragment indices per sub-frame NACK */
+#define ROSIE_UDP_RETX_SLOTS        4u /* Last 4 sent video frames retained for sub-frame ARQ */
+
+/* Adaptive RS-FEC parity controller (pure C17, zero-alloc):
+ * Baseline extra_parity = 0; bumps +1/+2 on Wi-Fi NACK or IDR loss and decays after clean air. */
+typedef struct {
+    uint32_t extra_parity;
+    int64_t  last_loss_us;
+    int64_t  last_decay_us;
+} RosieUdpFecAdapt;
+
+/* Fixed-capacity 4-frame retransmission ring owned by UDP TX thread (zero-copy ownership transfer). */
+typedef struct {
+    bool              valid;
+    uint32_t          session_id;
+    uint32_t          chunk_size;
+    VwpScreenFrameMsg frame;
+} RosieUdpRetxEntry;
+
+typedef struct {
+    RosieUdpRetxEntry entries[ROSIE_UDP_RETX_SLOTS];
+    uint32_t          cursor;
+} RosieUdpRetxCache;
 
 /* 64-packet sliding anti-replay window (one per authenticated client session). */
 typedef struct {
@@ -146,9 +171,43 @@ bool rosie_udp_addr_is_lan(const RosieUdpAddr *addr);
 /* Fragment and transmit a complete `VwpScreenFrameMsg` over AEAD-UDP with burst-resilient RS-FEC.
  * Increments `*tx_seq_io` once per emitted datagram. Returns number of datagrams sent (0 on err). */
 uint32_t rosie_udp_rs_parity_count(uint32_t blk_k, bool is_idr);
+uint32_t rosie_udp_rs_parity_count_ex(uint32_t blk_k, bool is_idr, uint32_t extra_parity);
 uint32_t rosie_udp_video_packet_count(uint32_t data_len);
 uint32_t rosie_udp_video_packet_count_ex(uint32_t data_len, uint32_t chunk_size, uint32_t fec_group);
 uint32_t rosie_udp_video_packet_count_rs(uint32_t data_len, uint32_t chunk_size, uint32_t fec_group, bool is_idr);
+uint32_t rosie_udp_video_packet_count_rs_ex(uint32_t data_len,
+                                            uint32_t chunk_size,
+                                            uint32_t fec_group,
+                                            bool     is_idr,
+                                            uint32_t extra_parity);
+
+/* Adaptive RS-FEC controller lifecycle & queries. */
+void     rosie_udp_fec_adapt_init(RosieUdpFecAdapt *a);
+void     rosie_udp_fec_adapt_on_loss(RosieUdpFecAdapt *a, int64_t now_us);
+uint32_t rosie_udp_fec_adapt_extra(RosieUdpFecAdapt *a, int64_t now_us);
+
+/* Sub-frame ARQ retransmission cache (single-writer, takes ownership of `frame_take`). */
+void     rosie_udp_retx_cache_init(RosieUdpRetxCache *c);
+void     rosie_udp_retx_cache_clear(RosieUdpRetxCache *c);
+void     rosie_udp_retx_cache_put(RosieUdpRetxCache *c,
+                                  uint32_t           session_id,
+                                  uint32_t           chunk_size,
+                                  VwpScreenFrameMsg *frame_take);
+bool     rosie_udp_decode_video_nack(const uint8_t *pt,
+                                     size_t         pt_len,
+                                     uint32_t      *frame_seq_out,
+                                     uint16_t      *frag_count_out,
+                                     uint16_t       missing_out[ROSIE_UDP_NACK_MAX_INDICES],
+                                     uint32_t      *missing_count_out);
+uint32_t rosie_udp_retx_send_missing(const RosieUdpRetxCache *c,
+                                     RosieSocket              fd,
+                                     const RosieUdpAddr      *peer,
+                                     const uint8_t            key[ROSIE_AES256_KEY_BYTES],
+                                     uint32_t                 session_id,
+                                     uint64_t                *tx_seq_io,
+                                     uint32_t                 frame_seq,
+                                     const uint16_t          *missing_idx,
+                                     uint32_t                 missing_count);
 
 uint32_t rosie_udp_send_video_frame(RosieSocket              fd,
                                     const RosieUdpAddr      *peer,
@@ -166,6 +225,17 @@ uint32_t rosie_udp_send_video_frame_ex(RosieSocket              fd,
                                        uint32_t                 chunk_size,
                                        uint32_t                 fec_group,
                                        uint32_t                 target_kbps);
+
+uint32_t rosie_udp_send_video_frame_ex2(RosieSocket              fd,
+                                        const RosieUdpAddr      *peer,
+                                        const uint8_t            key[ROSIE_AES256_KEY_BYTES],
+                                        uint32_t                 session_id,
+                                        uint64_t                *tx_seq_io,
+                                        const VwpScreenFrameMsg *frame,
+                                        uint32_t                 chunk_size,
+                                        uint32_t                 fec_group,
+                                        uint32_t                 target_kbps,
+                                        uint32_t                 extra_parity);
 
 /* Compute XOR parity over `data[0..data_len)` segmented into `chunk_size` blocks. */
 uint32_t rosie_udp_compute_xor_fec(const uint8_t *data,

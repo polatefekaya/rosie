@@ -125,11 +125,11 @@ fun DesktopControlScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
-    val shouldStream = isScreenActive && appInForeground && state.connected &&
+    val wantsStream = isScreenActive && appInForeground &&
         (tab == DesktopTab.LIVE_SCREEN || (tab == DesktopTab.AGENT && agentPipEnabled))
 
-    DisposableEffect(shouldStream, state.connected) {
-        if (shouldStream) {
+    DisposableEffect(wantsStream) {
+        if (wantsStream) {
             controller.hub.startScreenStream()
         } else {
             controller.hub.stopScreenStream()

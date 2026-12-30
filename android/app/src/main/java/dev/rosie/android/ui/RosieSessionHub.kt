@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -203,6 +205,12 @@ class RosieSessionHub(context: Context) {
         private set
     private val clientHwCodecMask: Int by lazy { HardwareVideoDecoder.probeHardwareCodecMask() }
     @Volatile private var udpClient: RosieUdpMediaClient? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wantScreenStream: Boolean = false
+    private var lastStreamConnEpoch: Long = -1L
+    @Volatile private var lastVideoFrameRxMs: Long = 0L
+    private var streamWatchdog1: Runnable? = null
+    private var streamWatchdog2: Runnable? = null
     private val desktopAudio = DesktopAudioPlayer()
     var chatSnap: VwpProtocol.ChatSnapMsg = VwpProtocol.ChatSnapMsg()
         private set
@@ -297,6 +305,7 @@ class RosieSessionHub(context: Context) {
     )
 
     private fun routeIncomingScreenFrame(msg: VwpProtocol.ScreenFrameMsg) {
+        lastVideoFrameRxMs = SystemClock.uptimeMillis()
         if (msg.codec == VwpProtocol.SCODEC_JPEG) {
             screenCompositor.onIncomingFrame(msg)
         } else {
@@ -354,15 +363,21 @@ class RosieSessionHub(context: Context) {
                         client.requestHistory(0L, 45)
                         vaultTransfer.flushQueue()
                     }
+                    // Auto-resume live desktop stream seamlessly whenever a fresh TLS connection comes up!
+                    if (wantScreenStream && (!isScreenStreaming || client.connectionEpoch != lastStreamConnEpoch)) {
+                        startScreenStream(screenPreset, activeScreenWinId)
+                    }
                 } else if (!connected) {
                     chatInFlight = false
                     clearStreamingReply()
                     clearLivePreview()
+                    cancelStreamWatchdogs()
                     if (isScreenStreaming) {
                         isScreenStreaming = false
                         screenCompositor.setActive(false)
                         hwVideoDecoder.setActive(false)
                         closeUdpClient()
+                        releaseLowLatencyWifiLock()
                         desktopAudio.setEnabled(false)
                         desktopAudioEnabled = false
                         for (o in observers) o.onScreenStreamChanged()
@@ -1456,18 +1471,59 @@ class RosieSessionHub(context: Context) {
         return f
     }
 
+    private fun acquireLowLatencyWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) return
+            val wm = appContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val mode = if (Build.VERSION.SDK_INT >= 29) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val lock = wm.createWifiLock(mode, "Rosie:LiveScreen")
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            wifiLock = lock
+        }
+    }
+
+    private fun releaseLowLatencyWifiLock() {
+        runCatching {
+            val lock = wifiLock
+            wifiLock = null
+            if (lock != null && lock.isHeld) lock.release()
+        }
+    }
+
+    private fun cancelStreamWatchdogs() {
+        streamWatchdog1?.let { mainHandler.removeCallbacks(it) }
+        streamWatchdog2?.let { mainHandler.removeCallbacks(it) }
+        streamWatchdog1 = null
+        streamWatchdog2 = null
+    }
+
     fun startScreenStream(preset: ScreenPreset = screenPreset, winId: Long = activeScreenWinId): Boolean {
         screenPreset = preset
         activeScreenWinId = winId
+        wantScreenStream = true
+        cancelStreamWatchdogs()
         if (!connected) {
             isScreenStreaming = false
             screenCompositor.setActive(false)
             hwVideoDecoder.setActive(false)
             closeUdpClient()
+            releaseLowLatencyWifiLock()
+            if (cfg.isConfigured) {
+                client.connect(cfg)
+            }
             for (o in observers) o.onScreenStreamChanged()
             return false
         }
         val sc = liveStreamConfig.normalized()
+        acquireLowLatencyWifiLock()
+        lastStreamConnEpoch = client.connectionEpoch
+        lastVideoFrameRxMs = 0L
         screenCompositor.setActive(true)
         hwVideoDecoder.setTargetFps(sc.targetFps)
         hwVideoDecoder.setActive(true)
@@ -1486,21 +1542,47 @@ class RosieSessionHub(context: Context) {
         )
         if (ok) {
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_LIST_WINDOWS)
-            // Belt-and-suspenders post-resume recovery: if SurfaceView recreated slightly after
-            // SCTRL_START or UDP probe was still completing, guarantee a fresh IDR at +260ms!
-            mainHandler.postDelayed(
-                {
-                    if (isScreenStreaming && connected && hwVideoDecoder.current() == null) {
-                        client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
-                    }
-                },
-                260L,
-            )
+            // Self-healing post-resume watchdogs: guarantee fast IDR if SurfaceView/UDP finished
+            // slightly late, and automatically bounce a silent/half-open TLS socket after 2s!
+            val startEpoch = lastStreamConnEpoch
+            val w1 = Runnable {
+                if (wantScreenStream && isScreenStreaming && connected &&
+                    lastStreamConnEpoch == startEpoch && lastVideoFrameRxMs == 0L
+                ) {
+                    client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+                }
+            }
+            val w2 = Runnable {
+                if (wantScreenStream && isScreenStreaming && connected &&
+                    lastStreamConnEpoch == startEpoch && lastVideoFrameRxMs == 0L
+                ) {
+                    client.verifyAliveOrReconnect(cfg, timeoutMs = 800L)
+                    sendMediaSetupLocked()
+                    client.sendScreenCtrl(
+                        op = VwpProtocol.SCTRL_START,
+                        targetFps = sc.targetFps,
+                        quality = sc.jpegQuality,
+                        flags = streamCtrlFlags(sc),
+                        maxDim = sc.resCap.maxDim,
+                        winId = activeScreenWinId,
+                        minBitrateKbps = sc.minBitrateKbps,
+                        maxBitrateKbps = sc.maxBitrateKbps,
+                    )
+                }
+            }
+            streamWatchdog1 = w1
+            streamWatchdog2 = w2
+            mainHandler.postDelayed(w1, 600L)
+            mainHandler.postDelayed(w2, 2000L)
         } else {
             isScreenStreaming = false
             screenCompositor.setActive(false)
             hwVideoDecoder.setActive(false)
             closeUdpClient()
+            releaseLowLatencyWifiLock()
+            if (cfg.isConfigured) {
+                client.connect(cfg)
+            }
         }
         for (o in observers) o.onScreenStreamChanged()
         return ok
@@ -1508,10 +1590,13 @@ class RosieSessionHub(context: Context) {
 
     fun stopScreenStream() {
         val wasStreaming = isScreenStreaming
+        wantScreenStream = false
         isScreenStreaming = false
+        cancelStreamWatchdogs()
         screenCompositor.setActive(false)
         hwVideoDecoder.setActive(false)
         closeUdpClient()
+        releaseLowLatencyWifiLock()
         desktopAudio.setEnabled(false)
         desktopAudioEnabled = false
         if (connected && wasStreaming) {

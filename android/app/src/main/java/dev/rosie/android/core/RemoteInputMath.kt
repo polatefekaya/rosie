@@ -17,8 +17,8 @@ enum class StreamResCap(val label: String, val maxDim: Int) {
 }
 
 enum class StreamScaleMode(val label: String) {
-    FIT("Fit"),
-    FILL("Fill"),
+    FIT("Fit (Desktop)"),
+    FILL("Fill (Tablet)"),
 }
 
 /**
@@ -268,9 +268,41 @@ object HardwareKeyMapper {
 object RemoteInputMath {
 
     /**
+     * Minimum allowed pinch zoom for the active scaling mode:
+     *  - `Fit` mode: `1.0f` (entire desktop already visible)
+     *  - `Fill` mode: `min(sx, sy) / max(sx, sy)` (e.g. `~0.90f` for 16:9 on 16:10 tablet) so users
+     *    can smoothly pinch-zoom out from edge-to-edge Fill to inspect cropped edges anytime!
+     */
+    fun minZoomFor(
+        viewW: Float,
+        viewH: Float,
+        streamW: Int,
+        streamH: Int,
+        fillMode: Boolean,
+    ): Float {
+        if (!fillMode || viewW <= 1f || viewH <= 1f || streamW <= 0 || streamH <= 0) return 1f
+        val sx = viewW / streamW.toFloat()
+        val sy = viewH / streamH.toFloat()
+        val hi = max(sx, sy)
+        if (hi <= 0f) return 1f
+        return (min(sx, sy) / hi).coerceIn(0.5f, 1f)
+    }
+
+    /**
+     * Sampling-rate-independent two-finger pinch lock detector (works identically at 60/120/240 Hz
+     * unbuffered touch dispatch where per-event `calculateZoom()` deltas are < 0.005!).
+     */
+    fun shouldLockPinch(initialSpanPx: Float, currentSpanPx: Float): Boolean {
+        if (initialSpanPx <= 1f || currentSpanPx <= 1f) return false
+        val ratioDelta = kotlin.math.abs((currentSpanPx / initialSpanPx) - 1f)
+        val pxDelta = kotlin.math.abs(currentSpanPx - initialSpanPx)
+        return ratioDelta > 0.055f || pxDelta > 20f
+    }
+
+    /**
      * Compute the exact aspect-fit (`fillMode = false`) or edge-to-edge fill (`fillMode = true`)
      * rectangle of a `streamW x streamH` video inside a `viewW x viewH` viewport, accounting for
-     * local pinch `zoom >= 1f` and `panX/panY`.
+     * local pinch `zoom` and `panX/panY`.
      */
     fun fittedRect(
         viewW: Float,
@@ -283,7 +315,8 @@ object RemoteInputMath {
         fillMode: Boolean = false,
     ): FittedRect? {
         if (viewW <= 1f || viewH <= 1f || streamW <= 0 || streamH <= 0) return null
-        val z = zoom.coerceIn(1f, 4f)
+        val minZ = minZoomFor(viewW, viewH, streamW, streamH, fillMode)
+        val z = zoom.coerceIn(minZ, 4f)
         val sx = viewW / streamW.toFloat()
         val sy = viewH / streamH.toFloat()
         val scale = (if (fillMode) max(sx, sy) else min(sx, sy)) * z

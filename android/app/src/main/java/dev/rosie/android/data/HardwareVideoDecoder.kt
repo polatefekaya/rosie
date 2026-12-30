@@ -194,9 +194,11 @@ class HardwareVideoDecoder(
             if (cur != null) {
                 try {
                     cur.setOutputSurface(newSurface)
+                    lastIdrRequestMs = 0L
                     requestIdrThrottled(0)
                 } catch (_: Throwable) {
                     releaseCodecOnWorker()
+                    lastIdrRequestMs = 0L
                     requestIdrThrottled(0)
                 }
             } else if (active.get()) {
@@ -206,6 +208,7 @@ class HardwareVideoDecoder(
                 if (cached != null) {
                     enqueueFrameOnWorker(cached)
                 }
+                lastIdrRequestMs = 0L
                 requestIdrThrottled(0)
             }
         }

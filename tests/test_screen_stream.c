@@ -856,7 +856,7 @@ static void test_udp_aead_crypto_replay_and_frag(void) {
     uint8_t orig[4508];
     for (size_t i = 0; i < sizeof(orig); i++) orig[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
     ASSERT_EQ_INT(rosie_udp_video_packet_count(sizeof(orig)), 6); /* 4 data frags + 2 RS-FEC shards */
-    ASSERT_EQ_INT(rosie_udp_video_packet_count(500u), 1);         /* 1 data frag -> no FEC needed */
+    ASSERT_EQ_INT(rosie_udp_video_packet_count(500u), 2);         /* 1 data frag -> 2x redundant copy */
 
     uint8_t parity[ROSIE_UDP_VIDEO_MAX_CHUNK];
     uint16_t plen_fec = 0u, last_len = 0u;
@@ -1706,10 +1706,150 @@ static void test_virtual_display_core(void) {
     rosie_vdisplay_mgr_clear(&mgr);
 }
 
+static void test_udp_reliability_1pkt_adaptive_fec_and_arq(void) {
+    /* 1. Single-packet P-frame 2x redundancy count */
+    ASSERT_EQ_INT((int)rosie_udp_video_packet_count_rs(640u, 1360u, 16u, false), 2);
+    ASSERT_EQ_INT((int)rosie_udp_video_packet_count_rs(1360u, 1360u, 16u, false), 2);
+
+    /* 2. Adaptive RS-FEC controller ramps 0 -> 1 -> 2 and decays smoothly after clean air */
+    RosieUdpFecAdapt adapt;
+    rosie_udp_fec_adapt_init(&adapt);
+    ASSERT_EQ_INT((int)rosie_udp_fec_adapt_extra(&adapt, 1000000LL), 0);
+    ASSERT_EQ_INT((int)rosie_udp_rs_parity_count_ex(16u, true, 0u), 4);
+    rosie_udp_fec_adapt_on_loss(&adapt, 1000000LL);
+    ASSERT_EQ_INT((int)rosie_udp_fec_adapt_extra(&adapt, 2000000LL), 1);
+    ASSERT_EQ_INT((int)rosie_udp_rs_parity_count_ex(16u, true, 1u), 5);
+    rosie_udp_fec_adapt_on_loss(&adapt, 2000000LL);
+    rosie_udp_fec_adapt_on_loss(&adapt, 2100000LL); /* capped at +2 */
+    ASSERT_EQ_INT((int)rosie_udp_fec_adapt_extra(&adapt, 4000000LL), 2);
+    ASSERT_EQ_INT((int)rosie_udp_rs_parity_count_ex(16u, true, 2u), 6);
+    ASSERT_EQ_INT((int)rosie_udp_rs_parity_count_ex(16u, true, 99u), 6);
+    /* After 3.0s clean air -> decays 2 -> 1; after another 2.5s -> decays 1 -> 0 */
+    ASSERT_EQ_INT((int)rosie_udp_fec_adapt_extra(&adapt, 5200000LL), 1);
+    ASSERT_EQ_INT((int)rosie_udp_fec_adapt_extra(&adapt, 7800000LL), 0);
+
+    /* 3. Sub-frame NACK parser validates bounds & rejects malformed payloads */
+    uint8_t nack_pt[14];
+    nack_pt[0] = 42u; nack_pt[1] = 0u; nack_pt[2] = 0u; nack_pt[3] = 0u; /* frame_seq = 42 */
+    nack_pt[4] = 10u; nack_pt[5] = 0u; /* frag_count = 10 */
+    nack_pt[6] = 3u;  nack_pt[7] = 0u; /* missing_count = 3 */
+    nack_pt[8] = 2u;  nack_pt[9] = 0u;
+    nack_pt[10] = 5u; nack_pt[11] = 0u;
+    nack_pt[12] = 9u; nack_pt[13] = 0u;
+    uint32_t out_fseq = 0u, out_mcnt = 0u;
+    uint16_t out_fcnt = 0u;
+    uint16_t out_idx[ROSIE_UDP_NACK_MAX_INDICES];
+    ASSERT_TRUE(rosie_udp_decode_video_nack(nack_pt, sizeof(nack_pt), &out_fseq, &out_fcnt, out_idx, &out_mcnt));
+    ASSERT_EQ_INT((int)out_fseq, 42);
+    ASSERT_EQ_INT((int)out_fcnt, 10);
+    ASSERT_EQ_INT((int)out_mcnt, 3);
+    ASSERT_EQ_INT((int)out_idx[0], 2);
+    ASSERT_EQ_INT((int)out_idx[1], 5);
+    ASSERT_EQ_INT((int)out_idx[2], 9);
+    /* Truncated & out-of-range index must fail closed */
+    ASSERT_TRUE(!rosie_udp_decode_video_nack(nack_pt, sizeof(nack_pt) - 1u, &out_fseq, &out_fcnt, out_idx, &out_mcnt));
+    nack_pt[12] = 10u; /* >= frag_count */
+    ASSERT_TRUE(!rosie_udp_decode_video_nack(nack_pt, sizeof(nack_pt), &out_fseq, &out_fcnt, out_idx, &out_mcnt));
+
+    /* 4. Loopback E2E: 1-pkt 2x redundancy + 4-slot ARQ RetxCache eviction & byte-exact retransmission */
+    uint16_t rx_port = 0u, tx_port = 0u;
+    RosieSocket rx_fd = rosie_udp_bind("127.0.0.1", 0u, &rx_port);
+    RosieSocket tx_fd = rosie_udp_bind("127.0.0.1", 0u, &tx_port);
+    ASSERT_TRUE(rx_fd != ROSIE_INVALID_SOCKET && tx_fd != ROSIE_INVALID_SOCKET);
+    RosieUdpAddr rx_addr;
+    ASSERT_TRUE(rosie_udp_make_addr("127.0.0.1", rx_port, &rx_addr));
+
+    uint8_t key[ROSIE_AES256_KEY_BYTES];
+    for (size_t i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(i * 11u + 5u);
+    uint64_t tx_seq = 0u;
+
+    /* Send 1-packet P-frame -> must deliver 2 sealed copies */
+    uint8_t tiny_payload[500];
+    for (size_t i = 0; i < sizeof(tiny_payload); i++) tiny_payload[i] = (uint8_t)(i ^ 0x5Au);
+    VwpScreenFrameMsg tiny;
+    memset(&tiny, 0, sizeof(tiny));
+    tiny.frame_seq = 7u;
+    tiny.flags     = VWP_SFRAME_FLAG_DELTA;
+    tiny.codec     = VWP_SCODEC_HEVC;
+    tiny.data      = tiny_payload;
+    tiny.data_len  = sizeof(tiny_payload);
+    ASSERT_EQ_INT((int)rosie_udp_send_video_frame_ex2(tx_fd, &rx_addr, key, 99u, &tx_seq,
+                                                      &tiny, 1360u, 16u, 20000u, 0u), 2);
+    ASSERT_EQ_INT((int)tx_seq, 2);
+
+    RosieUdpReplayWin rwin;
+    rosie_udp_replay_reset(&rwin);
+    int copies_rx = 0;
+    for (int k = 0; k < 4; k++) {
+        uint8_t pkt[ROSIE_UDP_MAX_PACKET], pt[ROSIE_UDP_MAX_PAYLOAD];
+        RosieUdpAddr from;
+        int n = rosie_udp_recvfrom(rx_fd, pkt, sizeof(pkt), &from);
+        if (n <= 0) break;
+        RosieUdpHeader hdr;
+        size_t plen = 0u;
+        ASSERT_TRUE(rosie_udp_open(key, ROSIE_UDP_DIR_S2C, &rwin, pkt, (size_t)n, &hdr, pt, sizeof(pt), &plen));
+        ASSERT_EQ_INT((int)hdr.pkt_type, (int)ROSIE_UDP_PKT_VIDEO_FRAG);
+        ASSERT_EQ_INT((int)plen, (int)(ROSIE_UDP_VIDEO_FRAG_HDR + sizeof(tiny_payload)));
+        ASSERT_TRUE(memcmp(pt + ROSIE_UDP_VIDEO_FRAG_HDR, tiny_payload, sizeof(tiny_payload)) == 0);
+        copies_rx++;
+    }
+    ASSERT_EQ_INT(copies_rx, 2);
+
+    /* RetxCache: insert 5 frames (proving 4-slot eviction & leak-free cleanup) and retransmit frags [1, 4] of frame 105 */
+    RosieUdpRetxCache cache;
+    rosie_udp_retx_cache_init(&cache);
+    uint8_t ref_frame105[1360u * 5u + 222u];
+    for (size_t i = 0; i < sizeof(ref_frame105); i++) ref_frame105[i] = (uint8_t)((i * 31u + 7u) & 0xFFu);
+
+    for (uint32_t seq = 101u; seq <= 105u; seq++) {
+        VwpScreenFrameMsg fm;
+        memset(&fm, 0, sizeof(fm));
+        fm.frame_seq = seq;
+        fm.flags     = VWP_SFRAME_FLAG_KEYFRAME;
+        fm.codec     = VWP_SCODEC_HEVC;
+        fm.data_len  = sizeof(ref_frame105);
+        fm.data      = (uint8_t *)malloc(fm.data_len);
+        ASSERT_TRUE(fm.data != NULL);
+        memcpy(fm.data, ref_frame105, fm.data_len);
+        rosie_udp_retx_cache_put(&cache, 99u, 1360u, &fm);
+        ASSERT_TRUE(fm.data == NULL); /* ownership transferred */
+    }
+    /* Evicted frame 101 must return 0 */
+    uint16_t ask_evicted[1] = { 0u };
+    ASSERT_EQ_INT((int)rosie_udp_retx_send_missing(&cache, tx_fd, &rx_addr, key, 99u, &tx_seq,
+                                                   101u, ask_evicted, 1u), 0);
+    /* Frame 105 frags [1, 5] must retransmit byte-exact */
+    uint16_t ask_105[2] = { 1u, 5u };
+    ASSERT_EQ_INT((int)rosie_udp_retx_send_missing(&cache, tx_fd, &rx_addr, key, 99u, &tx_seq,
+                                                   105u, ask_105, 2u), 2);
+    int retx_rx = 0;
+    for (int k = 0; k < 4; k++) {
+        uint8_t pkt[ROSIE_UDP_MAX_PACKET], pt[ROSIE_UDP_MAX_PAYLOAD];
+        RosieUdpAddr from;
+        int n = rosie_udp_recvfrom(rx_fd, pkt, sizeof(pkt), &from);
+        if (n <= 0) break;
+        RosieUdpHeader hdr;
+        size_t plen = 0u;
+        ASSERT_TRUE(rosie_udp_open(key, ROSIE_UDP_DIR_S2C, &rwin, pkt, (size_t)n, &hdr, pt, sizeof(pt), &plen));
+        uint16_t fidx = (uint16_t)((uint16_t)pt[4] | ((uint16_t)pt[5] << 8));
+        size_t off = (size_t)fidx * 1360u;
+        size_t exp_len = (fidx == 5u) ? 222u : 1360u;
+        ASSERT_EQ_INT((int)(plen - ROSIE_UDP_VIDEO_FRAG_HDR), (int)exp_len);
+        ASSERT_TRUE(memcmp(pt + ROSIE_UDP_VIDEO_FRAG_HDR, ref_frame105 + off, exp_len) == 0);
+        retx_rx++;
+    }
+    ASSERT_EQ_INT(retx_rx, 2);
+
+    rosie_udp_retx_cache_clear(&cache);
+    rosie_sock_close(rx_fd);
+    rosie_sock_close(tx_fd);
+}
+
 int main(void) {
     printf("=== Rosie Slice 4/5/6/7/8/9 Screen Codec, DMA-BUF Zero-Copy, Cauchy RS-FEC, HW-AEAD, VWP1.5 & TLS 1.3 Suite ===\n");
     test_universal_keymap();
     test_virtual_display_core();
+    test_udp_reliability_1pkt_adaptive_fec_and_arq();
     test_jpeg_codec_and_downscaler();
     test_vwp13_wire_and_fuzz();
     test_vwp14_frames_and_negotiation();

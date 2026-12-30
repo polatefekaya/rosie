@@ -64,7 +64,10 @@ class RosieClient(
     private val listeners = CopyOnWriteArrayList<Listener>()
     private val seqGen = AtomicInteger(0)
     private val reqIdGen = AtomicInteger(100)
+    private val connEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private val closed = AtomicBoolean(false)
+
+    val connectionEpoch: Long get() = connEpoch.get()
 
     @Volatile private var cfg: RosieConfigData? = null
     @Volatile private var httpClient: OkHttpClient? = null
@@ -101,17 +104,26 @@ class RosieClient(
     }
 
     fun connect(config: RosieConfigData) {
+        var wasAuth = false
         synchronized(lock) {
             closed.set(false)
             cfg = config
             reconnectAttempt = 0
+            wasAuth = authenticated
             disconnectInternal(clearCfg = false)
             if (!config.isConfigured) {
                 lastError = "Server not paired"
                 notifyState(false, null, 0.0, lastError)
                 return
             }
-            openSocketLocked(config)
+        }
+        if (wasAuth) {
+            notifyState(false, null, 0.0, "Reconnecting…")
+        }
+        synchronized(lock) {
+            if (!closed.get() && cfg != null && cfg!!.isConfigured) {
+                openSocketLocked(cfg!!)
+            }
         }
     }
 
@@ -228,7 +240,7 @@ class RosieClient(
      * left the socket half-open (no PONG/frame within `timeoutMs`), cancels the zombie socket
      * and reconnects cleanly with zero backoff so the user never has to force-close the app!
      */
-    fun verifyAliveOrReconnect(config: RosieConfigData, timeoutMs: Long = 2500L) {
+    fun verifyAliveOrReconnect(config: RosieConfigData, timeoutMs: Long = 1200L) {
         val curWs: WebSocket?
         val wasAuth: Boolean
         synchronized(lock) {
@@ -280,6 +292,7 @@ class RosieClient(
                 }
                 synchronized(lock) {
                     authenticated = true
+                    connEpoch.incrementAndGet()
                     reconnectAttempt = 0
                     lastHello = hm
                     lastError = ""
