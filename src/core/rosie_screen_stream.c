@@ -168,8 +168,22 @@ void rosie_screen_stream_configure_ext(RosieScreenStream *st,
         if (hi < lo)     hi = lo;
         st->min_bitrate_kbps = lo;
         st->max_bitrate_kbps = hi;
-        int32_t next_br = auto_quality ? hi : hi;
-        if (next_br < lo) next_br = lo;
+        /* In Adaptive mode, start at a rock-stable 24 Mbps sweet spot (clamped to [lo, hi]) and let
+         * AIMD smoothly ramp up ONLY on clean zero-loss windows — NEVER blast 500 Mbps on frame 1! */
+        int32_t next_br = hi;
+        if (auto_quality) {
+            int32_t safe_start = 24000;
+            if (safe_start > hi) safe_start = hi;
+            if (safe_start < lo) safe_start = lo;
+            /* Keep current adapted bitrate if stream is already running within [lo, hi]; on fresh start use safe_start */
+            if (st->video_enc != NULL &&
+                st->video_bitrate_kbps >= lo && st->video_bitrate_kbps <= hi &&
+                st->video_bitrate_kbps <= safe_start * 2) {
+                next_br = st->video_bitrate_kbps;
+            } else {
+                next_br = safe_start;
+            }
+        }
         if (next_br != st->video_bitrate_kbps) {
             st->video_bitrate_kbps = next_br;
             if (st->video_enc) {
@@ -214,7 +228,7 @@ uint64_t rosie_screen_stream_next_wait_us(const RosieScreenStream *st, uint64_t 
     if (!st) return 16000ULL;
     uint8_t fps = st->target_fps ? st->target_fps : (uint8_t)ROSIE_SSTREAM_DEFAULT_FPS;
     uint64_t min_interval_us = st->udp_mode
-        ? ((1000000ULL * 85ULL) / ((uint64_t)fps * 100ULL))
+        ? ((1000000ULL * 95ULL) / ((uint64_t)fps * 100ULL))
         : (1000000ULL / (uint64_t)fps);
     if (st->last_sent_us == 0u || now_us <= st->last_sent_us) return 0ULL;
     uint64_t elapsed = now_us - st->last_sent_us;
@@ -225,10 +239,10 @@ uint64_t rosie_screen_stream_next_wait_us(const RosieScreenStream *st, uint64_t 
 bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us) {
     if (!st) return false;
     uint8_t fps = st->target_fps ? st->target_fps : (uint8_t)ROSIE_SSTREAM_DEFAULT_FPS;
-    /* In VBlank-pushed UDP mode, allow 15% cadence jitter tolerance so compositor frames arriving
-     * 0.5-1 ms early encode immediately without sleeping an entire extra frame! */
+    /* Tight 5% VBlank cadence tolerance: locks cleanly to exact target_fps (120/120) without
+     * overshooting to 128+ fps and piling up frames in the tablet VPU decoder queue! */
     uint64_t min_interval_us = st->udp_mode
-        ? ((1000000ULL * 85ULL) / ((uint64_t)fps * 100ULL))
+        ? ((1000000ULL * 95ULL) / ((uint64_t)fps * 100ULL))
         : (1000000ULL / (uint64_t)fps);
     if (st->last_sent_us > 0u && now_us >= st->last_sent_us &&
         (now_us - st->last_sent_us) < min_interval_us) {
@@ -266,6 +280,20 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
 
     if (ack->flags & 1u) {
         st->force_keyframe = true;
+        /* AIMD Congestion Control: on packet-loss NACK, back off immediately (x 0.65) with 800ms guard
+         * so an oversubscribed Wi-Fi/Tailscale link stabilizes cleanly instead of freeze-looping! */
+        if (st->auto_quality && st->video_enc &&
+            (st->last_nack_us == 0u || now_us >= st->last_nack_us + 800000ULL)) {
+            int32_t lo = st->min_bitrate_kbps >= 500 ? st->min_bitrate_kbps : 1500;
+            int32_t next_br = (int32_t)(((int64_t)st->video_bitrate_kbps * 65LL) / 100LL);
+            if (next_br < lo) next_br = lo;
+            if (next_br < st->video_bitrate_kbps) {
+                st->video_bitrate_kbps = next_br;
+                const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
+                if (vbe && vbe->set_bitrate) vbe->set_bitrate(st->video_enc, next_br);
+            }
+        }
+        st->last_nack_us = now_us;
     }
 
     /* Update EWMA decode & RTT telemetry */
@@ -281,7 +309,7 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
         st->stats.ewma_rtt_us = (st->stats.ewma_rtt_us <= 0.0)
                               ? rtt : (0.60 * st->stats.ewma_rtt_us + 0.40 * rtt);
 
-        /* Smooth latency-driven adaptive quality & video bitrate (keeps glass-to-glass snappy) */
+        /* Smooth AIMD adaptive quality & bitrate: ramp up ONLY after 2s loss-free & low RTT! */
         if (st->auto_quality) {
             if (st->stats.ewma_rtt_us > 55000.0 && st->active_quality > 45u) {
                 uint8_t step = (st->stats.ewma_rtt_us > 100000.0) ? 8u : 4u;
@@ -290,21 +318,24 @@ void rosie_screen_stream_on_ack(RosieScreenStream *st, const VwpScreenAckMsg *ac
                 uint8_t next_q = (uint8_t)(st->active_quality + 3u);
                 st->active_quality = next_q > st->target_quality ? st->target_quality : next_q;
             }
-            if (st->video_enc) {
+            if (st->video_enc &&
+                (st->last_br_step_us == 0u || now_us >= st->last_br_step_us + 1000000ULL)) {
                 int32_t lo = st->min_bitrate_kbps >= 500 ? st->min_bitrate_kbps : 1500;
-                int32_t hi = st->max_bitrate_kbps >= lo  ? st->max_bitrate_kbps : 14000;
-                int32_t span = hi - lo;
-                int32_t dn_step = span > 12000 ? (span / 12) : 800;
-                int32_t up_step = span > 16000 ? (span / 16) : 600;
+                int32_t hi = st->max_bitrate_kbps >= lo  ? st->max_bitrate_kbps : 24000;
                 int32_t next_br = st->video_bitrate_kbps;
-                if (st->stats.ewma_rtt_us > 60000.0 && next_br > lo) {
-                    next_br -= dn_step;
+                bool loss_free_2s = (st->last_nack_us == 0u || now_us >= st->last_nack_us + 2000000ULL);
+                if (st->stats.ewma_rtt_us > 45000.0 && next_br > lo) {
+                    next_br = (int32_t)(((int64_t)next_br * 80LL) / 100LL);
                     if (next_br < lo) next_br = lo;
-                } else if (st->stats.ewma_rtt_us < 28000.0 && next_br < hi) {
-                    next_br += up_step;
+                } else if (loss_free_2s && st->stats.ewma_rtt_us < 20000.0 && next_br < hi) {
+                    int32_t bump = next_br / 10;
+                    if (bump < 1000) bump = 1000;
+                    if (bump > 15000) bump = 15000;
+                    next_br += bump;
                     if (next_br > hi) next_br = hi;
                 }
                 if (next_br != st->video_bitrate_kbps) {
+                    st->last_br_step_us    = now_us;
                     st->video_bitrate_kbps = next_br;
                     const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
                     if (vbe && vbe->set_bitrate) vbe->set_bitrate(st->video_enc, next_br);

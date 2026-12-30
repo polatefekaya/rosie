@@ -1317,12 +1317,16 @@ static void test_slice8_block_fec_and_vwp15_lan_opus(void) {
     ASSERT_EQ_INT((int)sc_dec.min_bitrate_kbps, 25000);
     ASSERT_EQ_INT((int)sc_dec.max_bitrate_kbps, 500000);
 
-    /* Verify RosieScreenStream honors 500 Mbps ceiling without clamping to 50 Mbps */
+    /* Verify RosieScreenStream honors 500 Mbps ceiling, starts adaptive mode safely at 24 Mbps
+     * (never blasting 500 Mbps on frame 1!), and starts fixed mode at requested ceiling */
     RosieScreenStream st500;
     rosie_screen_stream_init(&st500, NULL);
-    rosie_screen_stream_configure_ext(&st500, 0u, true, 120u, 88u, true, 25000u, 500000u);
-    ASSERT_EQ_INT(st500.min_bitrate_kbps, 25000);
+    rosie_screen_stream_configure_ext(&st500, 0u, true, 120u, 88u, true, 2500u, 500000u);
+    ASSERT_EQ_INT(st500.min_bitrate_kbps, 2500);
     ASSERT_EQ_INT(st500.max_bitrate_kbps, 500000);
+    ASSERT_EQ_INT(st500.video_bitrate_kbps, 24000); /* safe adaptive start, NOT 500 Mbps bomb! */
+    rosie_screen_stream_configure_ext(&st500, 0u, true, 120u, 88u, false, 2500u, 150000u);
+    ASSERT_EQ_INT(st500.video_bitrate_kbps, 150000); /* fixed mode honors exact target */
     rosie_screen_stream_clear(&st500);
     vwp_buf_clear(&buf);
 }

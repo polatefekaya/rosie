@@ -716,7 +716,9 @@ class RosieUdpMediaClient(
                 socket = ds
 
                 startProbeLoop()
-                sendProbes()
+                // LAN-first: probe direct LAN IP FIRST for 180ms so home Wi-Fi locks directly onto
+                // LAN-UDP without a Tailscale probe ever racing or overwriting the peer!
+                sendProbes(allowPrimaryFallback = (lAddr == null))
 
                 val rxWireBuf = ByteArray(1600)
                 val rxPlainBuf = ByteArray(RosieUdpCrypto.MAX_PAYLOAD + 32)
@@ -808,14 +810,13 @@ class RosieUdpMediaClient(
             var probes = 0
             while (running.get()) {
                 try {
-                    // Probe every 1.2s once ready to keep live UDP RTT & jitter fresh for Debug HUD
-                    Thread.sleep(if (!readyFlag.get() && probes < 6) 220L else 1200L)
+                    Thread.sleep(if (!readyFlag.get() && probes < 8) 180L else 1200L)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
                 if (!running.get()) break
                 probes++
-                sendProbes()
+                sendProbes(allowPrimaryFallback = (probes >= 2 || readyFlag.get()))
             }
         }, "rosie-udp-probe").apply { isDaemon = true; start() }
     }
@@ -841,7 +842,7 @@ class RosieUdpMediaClient(
         }
     }
 
-    private fun sendProbes() {
+    private fun sendProbes(allowPrimaryFallback: Boolean = true) {
         val nowNs = System.nanoTime()
         val lAddr = lanAddr
         val pAddr = primaryAddr
@@ -857,7 +858,7 @@ class RosieUdpMediaClient(
                     .putLong(nowNs).put(1.toByte())
                 sendSealedToLocked(lAddr, RosieUdpCrypto.PKT_PROBE, 9)
             }
-            if (pAddr != null) {
+            if (allowPrimaryFallback && pAddr != null) {
                 ByteBuffer.wrap(txPlainBuf, 0, 9).order(ByteOrder.LITTLE_ENDIAN)
                     .putLong(nowNs).put(0.toByte())
                 sendSealedToLocked(pAddr, RosieUdpCrypto.PKT_PROBE, 9)

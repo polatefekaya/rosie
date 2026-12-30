@@ -223,13 +223,14 @@ static bool try_open_encoder(RosieVideoEnc *e,
         }
         ctx->pix_fmt        = AV_PIX_FMT_VAAPI;
         ctx->hw_frames_ctx  = av_buffer_ref(hw_frames);
-        /* True hardware VBR rate control with tight VBV buffer (~2 frames):
-         * honors 0.5..500 Mbps targets AND live bitrate updates with ZERO mid-stream teardowns! */
+        /* True hardware VBR with STRICT bounded HRD VBV (~1.5 frames, capped <= 3.2 Mbit = 400 KB)
+         * so high bitrate caps (100-500 Mbps) NEVER emit 1+ MB single-frame Wi-Fi bombs! */
         int64_t br_bps      = (int64_t)bitrate_kbps * 1000LL;
-        int64_t max_bps     = (br_bps * 5LL) / 4LL;
-        int64_t vbv_bits    = (br_bps / (int64_t)(fps > 0 ? fps : 60)) * 2LL;
-        if (vbv_bits < 250000LL) vbv_bits = 250000LL;
-        if (vbv_bits > 64000000LL) vbv_bits = 64000000LL;
+        int64_t max_bps     = (br_bps * 115LL) / 100LL;
+        int64_t frame_bits  = br_bps / (int64_t)(fps > 0 ? fps : 60);
+        int64_t vbv_bits    = (frame_bits * 3LL) / 2LL;
+        if (vbv_bits < 300000LL)  vbv_bits = 300000LL;  /* >= 37 KB */
+        if (vbv_bits > 3200000LL) vbv_bits = 3200000LL; /* <= 400 KB hard single-frame VBV cap! */
         ctx->bit_rate       = br_bps;
         ctx->rc_max_rate    = max_bps;
         ctx->rc_buffer_size = (int)vbv_bits;
@@ -558,12 +559,30 @@ static void ff_set_bitrate(RosieVideoEnc *e, int32_t bitrate_kbps) {
     if (!e || !e->ctx) return;
     if (bitrate_kbps < 500) bitrate_kbps = 500;
     if (bitrate_kbps > 500000) bitrate_kbps = 500000;
+    int32_t prev = e->bitrate_kbps > 0 ? e->bitrate_kbps : bitrate_kbps;
     e->bitrate_kbps = bitrate_kbps;
-    /* Update live VBR bitrate in-place with ZERO mid-stream encoder teardown! */
+    /* Update live VBR bitrate in-place with tight VBV; never tear down VA-API on minor nudges! */
     if (e->ctx->bit_rate > 0 || !e->use_vaapi) {
         int64_t br_bps = (int64_t)bitrate_kbps * 1000LL;
-        e->ctx->bit_rate    = br_bps;
-        e->ctx->rc_max_rate = (br_bps * 5LL) / 4LL;
+        int64_t frame_bits = br_bps / (int64_t)(e->fps > 0 ? e->fps : 60);
+        int64_t vbv_bits = (frame_bits * 3LL) / 2LL;
+        if (vbv_bits < 300000LL)  vbv_bits = 300000LL;
+        if (vbv_bits > 3200000LL) vbv_bits = 3200000LL;
+        e->ctx->bit_rate       = br_bps;
+        e->ctx->rc_max_rate    = (br_bps * 115LL) / 100LL;
+        e->ctx->rc_buffer_size = (int)vbv_bits;
+    }
+    /* On VA-API, only re-init hardware RC if bitrate changed dramatically (>= 35% step, e.g. AIMD backoff
+     * or explicit user slider jump) so normal fluctuations NEVER stutter while AIMD actually takes effect! */
+    if (e->use_vaapi && e->enc_name[0] != '\0') {
+        int32_t diff = bitrate_kbps > prev ? (bitrate_kbps - prev) : (prev - bitrate_kbps);
+        if (diff * 100 >= prev * 35) {
+            char saved_name[32];
+            rosie_strlcpy(saved_name, e->enc_name, sizeof(saved_name));
+            int32_t sw = e->width, sh = e->height, sfps = e->fps;
+            ff_release_codec_only(e);
+            (void)try_open_encoder(e, saved_name, true, sw, sh, sfps, bitrate_kbps);
+        }
     }
 }
 

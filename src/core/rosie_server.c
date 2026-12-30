@@ -333,6 +333,8 @@ typedef struct {
     RosieUdpReplayWin      udp_rx_replay;
     RosieUdpReplayWin      udp_input_dedup;
     RosieUdpAddr           udp_peer;
+    bool                   udp_peer_is_lan;
+    int64_t                udp_last_lan_us;
     /* Lock-free atomic bridge so UDP mouse input & IDR NACKs NEVER stall on video encoding! */
     atomic_int             screen_src_x;
     atomic_int             screen_src_y;
@@ -2664,8 +2666,10 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     rosie_screen_stream_clear(&cli->screen_stream);
                     cli->screen_initialized = false;
                 }
-                cli->udp_peer_ready = false;
-                cli->udp_configured = false;
+                cli->udp_peer_ready  = false;
+                cli->udp_peer_is_lan = false;
+                cli->udp_last_lan_us = 0;
+                cli->udp_configured  = false;
                 cli->udp_session_id = 0u;
                 cli->udp_tx_seq     = 0u;
                 rosie_udp_replay_reset(&cli->udp_rx_replay);
@@ -2800,8 +2804,10 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     uint32_t sid = ++srv->next_udp_sid;
                     if (sid == 0u) sid = ++srv->next_udp_sid;
                     cli->udp_session_id = sid;
-                    cli->udp_tx_seq     = 0u;
-                    cli->udp_peer_ready = false;
+                    cli->udp_tx_seq      = 0u;
+                    cli->udp_peer_ready  = false;
+                    cli->udp_peer_is_lan = false;
+                    cli->udp_last_lan_us = 0;
                     rosie_udp_replay_reset(&cli->udp_rx_replay);
                     rosie_udp_replay_reset(&cli->udp_input_dedup);
                     cli->udp_configured = true;
@@ -2815,8 +2821,10 @@ static bool handle_vwp_message_ex(RosieServer *srv, ServerClient *cli,
                     }
                 }
             } else {
-                cli->udp_peer_ready = false;
-                cli->udp_configured = false;
+                cli->udp_peer_ready  = false;
+                cli->udp_peer_is_lan = false;
+                cli->udp_last_lan_us = 0;
+                cli->udp_configured  = false;
             }
             if (want_audio && !cli->screen_audio_active) {
                 cli->screen_audio_active = true;
@@ -3085,7 +3093,19 @@ static void pump_udp_rx(RosieServer *srv) {
                 break;
             }
             matched = true;
-            c->udp_peer = from;
+            /* Sticky LAN-UDP upgrade: NEVER downgrade a live direct-LAN peer back to Tailscale
+             * when parallel probes arrive out of order (only fall back if LAN silent > 3s)! */
+            bool from_is_lan = rosie_udp_addr_is_lan(&from);
+            int64_t rx_now = rosie_time_monotonic_us();
+            if (from_is_lan) {
+                c->udp_peer        = from;
+                c->udp_peer_is_lan = true;
+                c->udp_last_lan_us = rx_now;
+            } else if (!c->udp_peer_ready || !c->udp_peer_is_lan ||
+                       (rx_now - c->udp_last_lan_us) > 3000000LL) {
+                c->udp_peer        = from;
+                c->udp_peer_is_lan = false;
+            }
             c->udp_peer_ready = true;
 
             if (auth_h.pkt_type == (uint8_t)ROSIE_UDP_PKT_PROBE) {

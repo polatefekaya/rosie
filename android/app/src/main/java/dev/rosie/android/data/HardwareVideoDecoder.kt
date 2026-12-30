@@ -250,7 +250,7 @@ class HardwareVideoDecoder(
 
         if (msg.isKeyframe) {
             pendingFrames.clear()
-        } else if (pendingFrames.size >= 3) {
+        } else if (pendingFrames.size >= 2) {
             pendingFrames.clear()
             continuity.markPacketLoss()
             requestIdrThrottled(msg.frameSeq)
@@ -395,9 +395,16 @@ class HardwareVideoDecoder(
                 if (Build.VERSION.SDK_INT >= 23) {
                     setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
                 if (Build.VERSION.SDK_INT >= 30) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
+                // Vendor zero-DPB-reorder hints (Qualcomm/MediaTek/Exynos — silently ignored if unsupported)
+                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                setInteger("vendor.low-latency.enable", 1)
             }
             mc.setCallback(
                 object : MediaCodec.Callback() {
