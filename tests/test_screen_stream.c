@@ -737,12 +737,20 @@ static void test_hw_video_encoders(void) {
         ASSERT_EQ_INT(kf.codec, (int)c);
         ASSERT_TRUE(kf.data != NULL && kf.data_len > 64u);
 
-        /* Identical second frame -> 0 bytes emitted (static skip!) */
+        /* Frame right after IDR emits 1 tiny flush P-frame to flush mobile VPU AU boundaries
+         * even on a 100% static desktop; the following identical frame is 0-byte static-skipped. */
+        VwpScreenFrameMsg p_flush;
+        RosieScreenFrameResult r_flush = rosie_screen_stream_process(
+            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5000u, 5000u, t0 + 33000ULL, &p_flush);
+        ASSERT_EQ_INT(r_flush, ROSIE_SFRAME_DELTA);
+        ASSERT_TRUE(p_flush.data != NULL && p_flush.data_len > 0u);
+        vwp_screen_frame_clear(&p_flush);
+
         RosieScreenFrameResult r_static = rosie_screen_stream_process(
-            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5000u, 5000u, t0 + 33000ULL, &p1);
+            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5000u, 5000u, t0 + 66000ULL, &p1);
         ASSERT_EQ_INT(r_static, ROSIE_SFRAME_UNCHANGED);
 
-        /* Mutated third frame -> inter-coded P-frame much smaller than IDR! */
+        /* Mutated frame -> inter-coded P-frame much smaller than IDR! */
         for (int32_t y = 140; y < 260; y++) {
             for (int32_t x = 200; x < 380; x++) {
                 uint8_t *px = rgba + ((size_t)y * (size_t)sw + (size_t)x) * 4u;
@@ -750,7 +758,7 @@ static void test_hw_video_encoders(void) {
             }
         }
         RosieScreenFrameResult r_delta = rosie_screen_stream_process(
-            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5200u, 5100u, t0 + 66000ULL, &p2);
+            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5200u, 5100u, t0 + 99000ULL, &p2);
         ASSERT_TRUE(r_delta == ROSIE_SFRAME_DELTA || r_delta == ROSIE_SFRAME_KEYFRAME);
         ASSERT_EQ_INT(p2.codec, (int)c);
         ASSERT_TRUE(p2.data != NULL && p2.data_len > 16u);
@@ -765,7 +773,7 @@ static void test_hw_video_encoders(void) {
         rosie_screen_stream_request_keyframe(&st);
         VwpScreenFrameMsg kf2;
         RosieScreenFrameResult r_idr = rosie_screen_stream_process(
-            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5200u, 5100u, t0 + 99000ULL, &kf2);
+            &st, rgba, sw, sh, sw * 4, 0, 0, true, 5200u, 5100u, t0 + 132000ULL, &kf2);
         ASSERT_EQ_INT(r_idr, ROSIE_SFRAME_KEYFRAME);
         ASSERT_TRUE((kf2.flags & VWP_SFRAME_FLAG_KEYFRAME) != 0u);
         ASSERT_TRUE(kf2.data != NULL && kf2.data_len > 64u);
@@ -1066,13 +1074,13 @@ static void test_real_hw_dmabuf_zero_copy(void) {
         rosie_screen_stream_set_codec(&st, c);
 
         /* Helper lambda-style block: build fresh owned dup of the real DMA-BUF FD for each frame */
-        for (int step = 0; step < 4; step++) {
+        for (int step = 0; step < 5; step++) {
             RosieGpuFrame gf;
             memset(&gf, 0, sizeof(gf));
             gf.kind          = ROSIE_GPU_FRAME_DMABUF;
             gf.width         = 1920;
             gf.height        = 1080;
-            gf.frame_seq     = (step == 1) ? 1u : (uint64_t)(step + 1);
+            gf.frame_seq     = (step <= 2) ? 1u : (uint64_t)(step);
             gf.dmabuf_fd     = fcntl(desc->objects[0].fd, F_DUPFD_CLOEXEC, 0);
             gf.drm_fourcc    = desc->layers[0].format;
             gf.drm_modifier  = desc->objects[0].format_modifier;
@@ -1081,7 +1089,7 @@ static void test_real_hw_dmabuf_zero_copy(void) {
             gf.release       = test_dmabuf_release_fd;
             ASSERT_TRUE(gf.dmabuf_fd >= 0);
 
-            if (step == 3) rosie_screen_stream_request_keyframe(&st);
+            if (step == 4) rosie_screen_stream_request_keyframe(&st);
 
             VwpScreenFrameMsg out;
             RosieScreenFrameResult res = rosie_screen_stream_process_gpu(
@@ -1098,14 +1106,18 @@ static void test_real_hw_dmabuf_zero_copy(void) {
                        rosie_video_codec_name(c), st.video_impl, (unsigned)out.data_len, (unsigned)out.encode_us);
                 vwp_screen_frame_clear(&out);
             } else if (step == 1) {
-                /* Same compositor frame_seq -> 0 ns static skip! */
-                ASSERT_EQ_INT(res, ROSIE_SFRAME_UNCHANGED);
+                /* 1 tiny skip P-frame right after IDR flushes mobile VPU AU boundary on static screens! */
+                ASSERT_TRUE(res == ROSIE_SFRAME_DELTA || res == ROSIE_SFRAME_KEYFRAME);
+                vwp_screen_frame_clear(&out);
             } else if (step == 2) {
+                /* Subsequent identical frame_seq -> 0 ns static skip! */
+                ASSERT_EQ_INT(res, ROSIE_SFRAME_UNCHANGED);
+            } else if (step == 3) {
                 ASSERT_TRUE(res == ROSIE_SFRAME_DELTA || res == ROSIE_SFRAME_KEYFRAME);
                 ASSERT_TRUE(out.data != NULL && out.data_len > 16u);
                 printf(" | P: %u B in %u us", (unsigned)out.data_len, (unsigned)out.encode_us);
                 vwp_screen_frame_clear(&out);
-            } else if (step == 3) {
+            } else if (step == 4) {
                 ASSERT_EQ_INT(res, ROSIE_SFRAME_KEYFRAME);
                 ASSERT_TRUE((out.flags & VWP_SFRAME_FLAG_KEYFRAME) != 0u);
                 ASSERT_TRUE(out.data != NULL && out.data_len > 64u);

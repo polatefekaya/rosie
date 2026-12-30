@@ -26,7 +26,7 @@ struct RosieLinuxCapture {
     char                      active_name[32];
 
     RosiePortalPwCapture     *portal;
-    bool                      portal_tried;
+    int64_t                   portal_retry_after_us;
 
     RosieCuRetina            *wl_retina;
     bool                      wl_tried;
@@ -66,7 +66,13 @@ static bool try_wayland_capture_locked(RosieLinuxCapture *c,
     if (!c->wl_retina) return false;
 
     if (c->wl_bound_win != win_id) {
-        if (!rbe->bind_target(c->wl_retina, win_id)) return false;
+        if (!rbe->bind_target(c->wl_retina, win_id)) {
+            /* Monitor hotplug / DPMS wake can invalidate old output handle -> recreate once cleanly! */
+            if (rbe->destroy) rbe->destroy(c->wl_retina);
+            c->wl_retina    = rbe->create();
+            c->wl_bound_win = UINT64_MAX;
+            if (!c->wl_retina || !rbe->bind_target(c->wl_retina, win_id)) return false;
+        }
         c->wl_bound_win = win_id;
     }
 
@@ -74,8 +80,18 @@ static bool try_wayland_capture_locked(RosieLinuxCapture *c,
         const uint8_t *borrowed = NULL;
         int32_t bw = 0, bh = 0, bstride = 0;
         bool changed = false;
-        if (rbe->acquire_rgba_fast(c->wl_retina, 25u, &borrowed, &bw, &bh, &bstride, &changed) &&
-            borrowed && bw > 0 && bh > 0 && bstride >= bw * 4) {
+        bool got = rbe->acquire_rgba_fast(c->wl_retina, 25u, &borrowed, &bw, &bh, &bstride, &changed);
+        if (!got && rbe->destroy) {
+            /* Output session stopped (e.g. DPMS off/on or monitor unplug) -> rebind live output once! */
+            rbe->destroy(c->wl_retina);
+            c->wl_retina    = rbe->create();
+            c->wl_bound_win = UINT64_MAX;
+            if (c->wl_retina && rbe->bind_target(c->wl_retina, win_id)) {
+                c->wl_bound_win = win_id;
+                got = rbe->acquire_rgba_fast(c->wl_retina, 50u, &borrowed, &bw, &bh, &bstride, &changed);
+            }
+        }
+        if (got && borrowed && bw > 0 && bh > 0 && bstride >= bw * 4) {
             size_t bytes = (size_t)bstride * (size_t)bh;
             uint8_t *copy = (uint8_t *)malloc(bytes);
             if (copy) {
@@ -130,11 +146,14 @@ static bool lcap_capture_rgba(void     *ctx,
     bool allow_portal = (c->mode == LCAP_MODE_PORTAL) ||
                         (c->mode == LCAP_MODE_AUTO && getenv("WAYLAND_DISPLAY") != NULL);
     if (allow_portal && win_id == 0u) {
-        if (!c->portal_tried) {
-            c->portal_tried = true;
+        int64_t now_us = rosie_time_monotonic_us();
+        if (!c->portal && now_us >= c->portal_retry_after_us) {
             c->portal = rosie_portal_pw_capture_create();
             if (c->portal && c->notify_cb) {
                 rosie_portal_pw_capture_set_notify(c->portal, c->notify_cb, c->notify_ud);
+            }
+            if (!c->portal) {
+                c->portal_retry_after_us = rosie_time_monotonic_us() + 15000000LL; /* retry after 15s (e.g. monitor wake) */
             }
         }
         if (c->portal) {
@@ -143,9 +162,10 @@ static bool lcap_capture_rgba(void     *ctx,
                 pthread_mutex_unlock(&c->mu);
                 return true;
             }
-            /* Portal stream closed (e.g. user stopped sharing) -> cleanly drop and fall through */
+            /* Portal stream closed (e.g. monitor sleep / user stopped sharing) -> cleanly drop & schedule retry */
             rosie_portal_pw_capture_destroy(c->portal);
             c->portal = NULL;
+            c->portal_retry_after_us = rosie_time_monotonic_us() + 15000000LL;
         }
     }
 
@@ -233,11 +253,14 @@ static bool lcap_capture_gpu(void          *ctx,
     if (!allow_portal) return false;
 
     pthread_mutex_lock(&c->mu);
-    if (!c->portal_tried) {
-        c->portal_tried = true;
+    int64_t now_us = rosie_time_monotonic_us();
+    if (!c->portal && now_us >= c->portal_retry_after_us) {
         c->portal = rosie_portal_pw_capture_create();
         if (c->portal && c->notify_cb) {
             rosie_portal_pw_capture_set_notify(c->portal, c->notify_cb, c->notify_ud);
+        }
+        if (!c->portal) {
+            c->portal_retry_after_us = rosie_time_monotonic_us() + 15000000LL;
         }
     }
     bool ok = false;

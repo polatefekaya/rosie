@@ -106,6 +106,7 @@ typedef struct {
     bool     hdr10_p010;     /* true -> request 10-bit P010 hardware encode (AV1/HEVC Main10) */
     bool     auto_quality;
     bool     force_keyframe;
+    uint8_t  idr_flush_pframes; /* send 1 tiny skip P-frame after an IDR so mobile VPUs flush static screens! */
     bool     udp_mode; /* true when streaming over AEAD-UDP: never stall 500ms on a dropped ACK! */
 
     /* Last scaled frame state for 32x32 tile delta diffing */

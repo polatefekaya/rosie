@@ -43,6 +43,7 @@ struct RosieCuRetina {
     struct wl_registry *registry;
     struct wl_shm *shm;
     struct wl_output *primary_output;
+    uint32_t primary_output_name;
 
     struct ext_foreign_toplevel_list_v1 *toplevel_list;
     struct ext_output_image_capture_source_manager_v1 *out_src_mgr;
@@ -166,6 +167,7 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
     } else if (strcmp(iface, wl_output_interface.name) == 0 && !r->primary_output) {
         r->primary_output = wl_registry_bind(reg, name, &wl_output_interface,
                                              version < 4u ? version : 4u);
+        r->primary_output_name = name;
     } else if (strcmp(iface, ext_foreign_toplevel_list_v1_interface.name) == 0) {
         r->toplevel_list = wl_registry_bind(reg, name, &ext_foreign_toplevel_list_v1_interface, 1u);
         ext_foreign_toplevel_list_v1_add_listener(r->toplevel_list, &k_tl_list_listener, r);
@@ -181,7 +183,14 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
 }
 
 static void reg_global_remove(void *data, struct wl_registry *reg, uint32_t name) {
-    (void)data; (void)reg; (void)name;
+    RosieCuRetina *r = (RosieCuRetina *)data;
+    (void)reg;
+    if (r && r->primary_output && name == r->primary_output_name) {
+        wl_output_destroy(r->primary_output);
+        r->primary_output = NULL;
+        r->primary_output_name = 0u;
+        r->session_stopped = true;
+    }
 }
 
 static const struct wl_registry_listener k_reg_listener = {
@@ -722,7 +731,7 @@ static bool wl_retina_acquire_rgba_fast(RosieCuRetina *r, uint32_t timeout_ms,
         return true;
     }
 
-    if (r->frame_seq > 0u && r->rgba_cache && r->rgba_w > 0 && r->rgba_h > 0) {
+    if (!r->session_stopped && r->frame_seq > 0u && r->rgba_cache && r->rgba_w > 0 && r->rgba_h > 0) {
         *rgba_out   = r->rgba_cache;
         *w_out      = r->rgba_w;
         *h_out      = r->rgba_h;

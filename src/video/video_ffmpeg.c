@@ -252,9 +252,10 @@ static bool try_open_encoder(RosieVideoEnc *e,
         (void)av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
         if (strcmp(enc_name, "h264_vaapi") == 0) {
             (void)av_opt_set(ctx->priv_data, "profile", "constrained_baseline", 0);
-            (void)av_opt_set_int(ctx->priv_data, "aud", 0, 0);
+            (void)av_opt_set_int(ctx->priv_data, "aud", 1, 0);
         } else if (strcmp(enc_name, "hevc_vaapi") == 0) {
             (void)av_opt_set(ctx->priv_data, "profile", want_10 ? "main10" : "main", 0);
+            (void)av_opt_set_int(ctx->priv_data, "aud", 1, 0);
         } else if (strcmp(enc_name, "av1_vaapi") == 0) {
             (void)av_opt_set(ctx->priv_data, "profile", "main", 0);
         }

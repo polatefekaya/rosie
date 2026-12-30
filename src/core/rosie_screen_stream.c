@@ -380,8 +380,9 @@ RosieScreenFrameResult rosie_screen_stream_process_gpu(RosieScreenStream   *st,
     rosie_screen_calc_dims(gpu->width, gpu->height, st->max_dim, &dw, &dh);
     if (dw <= 0 || dh <= 0) return ROSIE_SFRAME_ERROR;
 
-    /* Zero-cost compositor-sequence skip when screen has not changed at all! */
-    if (!st->force_keyframe && st->stats.keyframes_sent > 0u &&
+    /* Zero-cost compositor-sequence skip when screen has not changed at all!
+     * Exception: allow 1 tiny ~25 B skip P-frame right after an IDR so mobile VPUs flush AU immediately. */
+    if (!st->force_keyframe && st->idr_flush_pframes == 0u && st->stats.keyframes_sent > 0u &&
         gpu->frame_seq != 0u && gpu->frame_seq == st->last_gpu_seq &&
         st->video_enc && st->video_enc_w == dw && st->video_enc_h == dh &&
         st->video_enc_codec == st->active_codec) {
@@ -425,6 +426,8 @@ RosieScreenFrameResult rosie_screen_stream_process_gpu(RosieScreenStream   *st,
     st->last_gpu_seq  = gpu->frame_seq;
     st->sent_ts_ring[fseq & 31u] = now_us;
     st->force_keyframe = false;
+    if (is_idr) st->idr_flush_pframes = 1u;
+    else if (st->idr_flush_pframes > 0u) st->idr_flush_pframes--;
 
     st->stats.frames_encoded++;
     if (is_idr) st->stats.keyframes_sent++;
@@ -486,7 +489,7 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
     if (st->active_codec != VWP_SCODEC_JPEG) {
         const RosieVideoEncBackend *vbe = rosie_video_enc_backend();
         uint64_t fhash = hash_frame_sampled_rgba(src_rgba, src_w, src_h, src_stride);
-        if (!st->force_keyframe && st->stats.keyframes_sent > 0u &&
+        if (!st->force_keyframe && st->idr_flush_pframes == 0u && st->stats.keyframes_sent > 0u &&
             st->video_enc && st->video_enc_w == dw && st->video_enc_h == dh &&
             fhash == st->last_video_hash) {
             st->stats.frames_skipped_static++;
@@ -531,6 +534,8 @@ RosieScreenFrameResult rosie_screen_stream_process(RosieScreenStream *st,
                 st->last_video_hash = fhash;
                 st->sent_ts_ring[fseq & 31u] = now_us;
                 st->force_keyframe  = false;
+                if (is_idr) st->idr_flush_pframes = 1u;
+                else if (st->idr_flush_pframes > 0u) st->idr_flush_pframes--;
 
                 st->stats.frames_encoded++;
                 if (is_idr) st->stats.keyframes_sent++;

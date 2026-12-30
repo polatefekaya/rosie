@@ -409,9 +409,6 @@ class HardwareVideoDecoder(
             val fmt = MediaFormat.createVideoFormat(mime, w, h).apply {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 if (Build.VERSION.SDK_INT >= 23) {
                     setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 }
@@ -444,15 +441,27 @@ class HardwareVideoDecoder(
                         val outNs = SystemClock.elapsedRealtimeNanos()
                         val decUs = lookupDecodeUs(info.presentationTimeUs, outNs)
                         val decMs = decUs / 1000f
-                        smoothDecodeMs = if (smoothDecodeMs <= 0.05f) decMs else smoothDecodeMs * 0.7f + decMs * 0.3f
+                        val wasZeroDec = smoothDecodeMs <= 0.05f
+                        smoothDecodeMs = if (wasZeroDec) decMs else smoothDecodeMs * 0.7f + decMs * 0.3f
                         try {
-                            // Immediate presentation (1 ms in the past -> SurfaceFlinger latches next scanout!)
+                            // Immediate timed presentation (spec-compliant across all Android SurfaceFlinger HALs!)
                             if (Build.VERSION.SDK_INT >= 21) {
-                                c.releaseOutputBuffer(index, System.nanoTime() - 1_000_000L)
+                                c.releaseOutputBuffer(index, System.nanoTime())
                             } else {
                                 c.releaseOutputBuffer(index, true)
                             }
                         } catch (_: Throwable) {
+                        }
+                        if (wasZeroDec) {
+                            val cur = latest.get()
+                            if (cur != null) {
+                                val updated = cur.copy(
+                                    decodeMs = smoothDecodeMs,
+                                    queueDepth = pendingFrames.size + inFlightVpu,
+                                )
+                                latest.set(updated)
+                                for (l in listeners) l(updated)
+                            }
                         }
                     }
 
