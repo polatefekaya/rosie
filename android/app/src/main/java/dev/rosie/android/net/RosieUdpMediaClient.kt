@@ -316,7 +316,7 @@ class UdpVideoReassembler(
     private val onPacketLoss: (droppedFrameSeq: Int) -> Unit = {},
     private val onFecRecovered: () -> Unit = {},
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
-    private val outOfOrderGraceMs: Long = 14L,
+    private val outOfOrderGraceMs: Long = 22L,
 ) {
     private class RsBlockState(val start: Int, val k: Int, val m: Int, val lastLen: Int) {
         val parity: Array<ByteArray?> = arrayOfNulls(m)

@@ -118,6 +118,7 @@ class HardwareVideoDecoder(
     // Async MediaCodec queues & exact input->output VPU timing ring (confined to `handlerThread`)
     private val availInputs = ArrayDeque<Int>(8)
     private val pendingFrames = ArrayDeque<VwpProtocol.ScreenFrameMsg>(8)
+    private var deferredKeyframe: VwpProtocol.ScreenFrameMsg? = null
     private val ptsRingKeys = LongArray(16)
     private val ptsRingEnqueueNs = LongArray(16)
     private var ptsRingCursor: Int = 0
@@ -162,10 +163,20 @@ class HardwareVideoDecoder(
         active.set(enabled)
         if (!enabled) {
             handler.post {
+                deferredKeyframe = null
                 releaseCodecOnWorker()
                 resetStatsOnWorker()
                 latest.set(null)
                 for (l in listeners) l(null)
+            }
+        } else {
+            handler.post {
+                continuity.reset()
+                val s = surface
+                if (s != null && s.isValid) {
+                    applySurfaceFrameRateOnWorker(s, targetFps)
+                    requestIdrThrottled(0)
+                }
             }
         }
     }
@@ -190,6 +201,11 @@ class HardwareVideoDecoder(
                 }
             } else if (active.get()) {
                 continuity.reset()
+                val cached = deferredKeyframe
+                deferredKeyframe = null
+                if (cached != null) {
+                    enqueueFrameOnWorker(cached)
+                }
                 requestIdrThrottled(0)
             }
         }
@@ -199,7 +215,13 @@ class HardwareVideoDecoder(
         if (!active.get()) return
         handler.post {
             continuity.markPacketLoss()
-            if (sendNack) requestIdrThrottled(droppedSeq)
+            if (sendNack) {
+                requestIdrThrottled(droppedSeq)
+            } else {
+                // Transport layer (UDP reassembler) already sent an immediate NACK for this drop:
+                // stamp the throttle clock so in-flight P-frames don't trigger duplicate IDR storms!
+                lastIdrRequestMs = SystemClock.uptimeMillis()
+            }
         }
     }
 
@@ -229,7 +251,12 @@ class HardwareVideoDecoder(
 
     private fun enqueueFrameOnWorker(msg: VwpProtocol.ScreenFrameMsg) {
         val outSurface = surface
-        if (outSurface == null || !outSurface.isValid) return
+        if (outSurface == null || !outSurface.isValid) {
+            // SurfaceView isn't ready yet (e.g. app just resumed): cache latest IDR so it renders
+            // the exact millisecond `surfaceCreated` fires instead of sitting on a blank screen!
+            if (msg.isKeyframe) deferredKeyframe = msg
+            return
+        }
 
         val needReconfig = codec == null ||
             activeWireCodec != msg.codec ||

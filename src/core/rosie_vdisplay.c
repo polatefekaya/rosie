@@ -3,6 +3,7 @@
 #include "core/rosie_base.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -407,4 +408,206 @@ bool rosie_vdisplay_parse_sway_outputs_json(const char              *json,
         out->state = ROSIE_DISPLAY_HEADLESS;
     }
     return true;
+}
+
+static bool ascii_contains_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0u;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+RosieDisplayState rosie_vdisplay_classify_drm_connectors(const RosieDrmConnector *conns,
+                                                         size_t                   count) {
+    if (!conns || count == 0u) return ROSIE_DISPLAY_AWAKE;
+    bool has_physical_awake = false;
+    bool has_virtual_active = false;
+    for (size_t i = 0u; i < count; i++) {
+        bool virt = conns[i].is_virtual ||
+                    ascii_contains_ci(conns[i].name, "Writeback") ||
+                    ascii_contains_ci(conns[i].name, "Virtual") ||
+                    ascii_contains_ci(conns[i].name, "VKMS");
+        if (virt) {
+            if (conns[i].connected && conns[i].dpms_on) has_virtual_active = true;
+            continue;
+        }
+        if (conns[i].connected && conns[i].dpms_on) {
+            has_physical_awake = true;
+        }
+    }
+    if (has_physical_awake) return ROSIE_DISPLAY_AWAKE;
+    if (has_virtual_active) return ROSIE_DISPLAY_VIRTUAL;
+    return ROSIE_DISPLAY_HEADLESS;
+}
+
+bool rosie_vdisplay_parse_xrandr_query(const char              *xrandr_text,
+                                       const char              *owned_virtual_name,
+                                       bool                     dpms_awake,
+                                       RosieMonitorProbeResult *out,
+                                       char                    *virtual_candidate_out,
+                                       size_t                   candidate_cap) {
+    if (virtual_candidate_out && candidate_cap > 0u) virtual_candidate_out[0] = '\0';
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    out->state = ROSIE_DISPLAY_AWAKE;
+    if (!xrandr_text || !*xrandr_text) return false;
+
+    bool has_awake_physical = false;
+    bool has_owned_virtual  = false;
+    bool saw_any_output     = false;
+    char fallback_disc[64]  = "";
+    char virt_cand[64]      = "";
+
+    const char *p = xrandr_text;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+
+        if (len > 0u && !isspace((unsigned char)p[0]) && strncmp(p, "Screen ", 7) != 0) {
+            char line[256];
+            size_t cp = len < sizeof(line) - 1u ? len : sizeof(line) - 1u;
+            memcpy(line, p, cp);
+            line[cp] = '\0';
+
+            char name[64] = "";
+            size_t ni = 0u;
+            while (ni < cp && !isspace((unsigned char)line[ni]) && ni + 1u < sizeof(name)) {
+                name[ni] = line[ni];
+                ni++;
+            }
+            name[ni] = '\0';
+
+            const char *rest = line + ni;
+            while (*rest && isspace((unsigned char)*rest)) rest++;
+
+            bool is_conn = (strncmp(rest, "connected", 9) == 0);
+            bool is_disc = (strncmp(rest, "disconnected", 12) == 0);
+            if (is_conn || is_disc) {
+                saw_any_output = true;
+                bool is_virt_out = (strncmp(name, "VIRTUAL", 7) == 0) ||
+                                   (strncmp(name, "Virtual", 7) == 0) ||
+                                   (strncmp(name, "HEADLESS", 8) == 0) ||
+                                   (strncmp(name, "DVI-I-1-1", 9) == 0);
+
+                int32_t mw = 0, mh = 0;
+                bool has_active_mode = false;
+                for (const char *q = rest; *q; q++) {
+                    if (isdigit((unsigned char)*q)) {
+                        char *e1 = NULL, *e2 = NULL;
+                        long wv = strtol(q, &e1, 10);
+                        if (e1 && *e1 == 'x' && isdigit((unsigned char)e1[1])) {
+                            long hv = strtol(e1 + 1, &e2, 10);
+                            if (e2 && (*e2 == '+' || *e2 == '-') &&
+                                wv >= ROSIE_VDISPLAY_MIN_W && hv >= ROSIE_VDISPLAY_MIN_H) {
+                                mw = (int32_t)wv;
+                                mh = (int32_t)hv;
+                                has_active_mode = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (owned_virtual_name && *owned_virtual_name &&
+                    strcmp(name, owned_virtual_name) == 0 && has_active_mode) {
+                    has_owned_virtual = true;
+                }
+                if (is_virt_out && !virt_cand[0]) {
+                    rosie_strlcpy(virt_cand, name, sizeof(virt_cand));
+                }
+                if (is_disc && !is_virt_out && !fallback_disc[0]) {
+                    rosie_strlcpy(fallback_disc, name, sizeof(fallback_disc));
+                }
+                if (!is_virt_out && is_conn) {
+                    if (has_active_mode && out->phys_w == 0) {
+                        out->phys_w = mw;
+                        out->phys_h = mh;
+                    }
+                    if (has_active_mode && dpms_awake) {
+                        has_awake_physical = true;
+                        if (!out->awake_physical[0]) {
+                            rosie_strlcpy(out->awake_physical, name, sizeof(out->awake_physical));
+                        }
+                    }
+                }
+                if (is_virt_out && has_active_mode && !out->existing_headless[0]) {
+                    rosie_strlcpy(out->existing_headless, name, sizeof(out->existing_headless));
+                }
+            }
+        }
+        p = eol ? (eol + 1) : (p + len);
+    }
+
+    if (!saw_any_output) return false;
+    if (virtual_candidate_out && candidate_cap > 0u) {
+        const char *pick = virt_cand[0] ? virt_cand : fallback_disc;
+        rosie_strlcpy(virtual_candidate_out, pick, candidate_cap);
+    }
+    if (has_awake_physical) {
+        out->state = ROSIE_DISPLAY_AWAKE;
+    } else if (has_owned_virtual) {
+        out->state = ROSIE_DISPLAY_VIRTUAL;
+    } else {
+        out->state = ROSIE_DISPLAY_HEADLESS;
+    }
+    return true;
+}
+
+bool rosie_vdisplay_build_x11_modeline(int32_t width,
+                                       int32_t height,
+                                       int32_t refresh_hz,
+                                       char   *mode_name_out,
+                                       size_t  mode_name_cap,
+                                       char   *timings_out,
+                                       size_t  timings_cap) {
+    if (!mode_name_out || mode_name_cap < 16u || !timings_out || timings_cap < 48u) return false;
+    if (width < ROSIE_VDISPLAY_MIN_W || width > ROSIE_VDISPLAY_MAX_W ||
+        height < ROSIE_VDISPLAY_MIN_H || height > ROSIE_VDISPLAY_MAX_H ||
+        refresh_hz < ROSIE_VDISPLAY_MIN_HZ || refresh_hz > ROSIE_VDISPLAY_MAX_HZ) {
+        return false;
+    }
+    int32_t w = width & ~7;
+    int32_t h = height & ~1;
+    int32_t h_sync_start = w + 48;
+    int32_t h_sync_end   = h_sync_start + 32;
+    int32_t h_total      = w + 160;
+    int32_t v_sync_start = h + 3;
+    int32_t v_sync_end   = v_sync_start + 5;
+    int32_t v_total      = h + 32;
+    double  pclk_mhz     = ((double)h_total * (double)v_total * (double)refresh_hz) / 1000000.0;
+
+    snprintf(mode_name_out, mode_name_cap, "rosie_%dx%d_%d", (int)w, (int)h, (int)refresh_hz);
+    snprintf(timings_out, timings_cap, "%.2f %d %d %d %d %d %d %d %d +hsync -vsync",
+             pclk_mhz, (int)w, (int)h_sync_start, (int)h_sync_end, (int)h_total,
+             (int)h, (int)v_sync_start, (int)v_sync_end, (int)v_total);
+    return true;
+}
+
+bool rosie_vdisplay_is_win_virtual_adapter(const char *adapter_desc) {
+    if (!adapter_desc || !*adapter_desc) return false;
+    static const char *const k_patterns[] = {
+        "Virtual Display",
+        "Indirect Display",
+        "IddSampleDriver",
+        "SudoVDA",
+        "SudoMaker",
+        "Parsec Virtual",
+        "MttVDD",
+        "MikeTheTech",
+        "Amyuni",
+        "LuminonCore",
+        "Rosie Virtual",
+        "Spacedesk",
+    };
+    for (size_t i = 0u; i < sizeof(k_patterns) / sizeof(k_patterns[0]); i++) {
+        if (ascii_contains_ci(adapter_desc, k_patterns[i])) return true;
+    }
+    return false;
 }

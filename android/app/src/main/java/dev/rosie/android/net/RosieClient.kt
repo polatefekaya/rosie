@@ -197,8 +197,11 @@ class RosieClient(
         }
     }
 
+    @Volatile private var lastRxMs: Long = 0L
+
     private fun startKeepaliveLocked() {
         pingThread?.interrupt()
+        lastRxMs = System.nanoTime() / 1_000_000L
         pingThread = Thread {
             while (!closed.get() && authenticated) {
                 try {
@@ -206,7 +209,50 @@ class RosieClient(
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
-                if (authenticated) sendPing(ws)
+                val curWs = ws
+                val nowMs = System.nanoTime() / 1_000_000L
+                if (authenticated && curWs != null) {
+                    if (lastRxMs > 0L && (nowMs - lastRxMs) > 45_000L) {
+                        curWs.cancel()
+                        handleDrop(curWs, "Connection timed out (reconnecting)")
+                        return@Thread
+                    }
+                    sendPing(curWs)
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /**
+     * Immediately probes an existing TLS WebSocket on app foreground resume. If Android Doze
+     * left the socket half-open (no PONG/frame within `timeoutMs`), cancels the zombie socket
+     * and reconnects cleanly with zero backoff so the user never has to force-close the app!
+     */
+    fun verifyAliveOrReconnect(config: RosieConfigData, timeoutMs: Long = 2500L) {
+        val curWs: WebSocket?
+        val wasAuth: Boolean
+        synchronized(lock) {
+            curWs = ws
+            wasAuth = authenticated
+        }
+        if (curWs == null || !wasAuth) {
+            connect(config)
+            return
+        }
+        val beforeRx = lastRxMs
+        if (!sendPing(curWs)) {
+            connect(config)
+            return
+        }
+        Thread {
+            try {
+                Thread.sleep(timeoutMs)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            if (!closed.get() && ws === curWs && lastRxMs == beforeRx) {
+                curWs.cancel()
+                connect(config)
             }
         }.apply { isDaemon = true; start() }
     }
@@ -216,6 +262,7 @@ class RosieClient(
      * Exposed as `internal` so unit tests can verify every frame dispatch cleanly.
      */
     internal fun dispatchBinaryFrame(frame: ByteArray) {
+        lastRxMs = System.nanoTime() / 1_000_000L
         val hdr = VwpProtocol.decodeHeader(frame) ?: return
         when (hdr.type) {
             VwpProtocol.MSG_HELLO -> {

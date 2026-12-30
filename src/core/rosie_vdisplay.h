@@ -129,6 +129,42 @@ bool rosie_vdisplay_parse_sway_outputs_json(const char              *json,
                                             const char              *owned_virtual_name,
                                             RosieMonitorProbeResult *out);
 
+/* Universal Linux DRM connector state descriptor (read from `/sys/class/drm/card*-*`). */
+typedef struct {
+    char name[64];      /* e.g. "card1-DP-1", "card0-Virtual-1", "card0-Writeback-1" */
+    bool connected;     /* status == "connected" */
+    bool dpms_on;       /* dpms == "On" (false for "Off", "Standby", "Suspend") */
+    bool is_virtual;    /* true for Writeback / Virtual / VKMS / EVDI connectors */
+} RosieDrmConnector;
+
+/* Classify Linux kernel DRM connectors (compositor-agnostic across GNOME, KDE, X11, wlroots). */
+RosieDisplayState rosie_vdisplay_classify_drm_connectors(const RosieDrmConnector *conns,
+                                                         size_t                   count);
+
+/* Parse `xrandr --query` text output into a deterministic `RosieMonitorProbeResult`.
+ * Also populates `virtual_candidate_out` with the best reusable X11 virtual/disconnected output
+ * (preferring `VIRTUAL*`, then disconnected outputs) for headless X11 virtual mode creation. */
+bool rosie_vdisplay_parse_xrandr_query(const char              *xrandr_text,
+                                       const char              *owned_virtual_name,
+                                       bool                     dpms_awake,
+                                       RosieMonitorProbeResult *out,
+                                       char                    *virtual_candidate_out,
+                                       size_t                   candidate_cap);
+
+/* Build a deterministic reduced-blanking CVT-style X11 modeline name + args for `xrandr --newmode`.
+ * Pure C17 math (no external `cvt` binary required!). Returns false on invalid dimensions/Hz. */
+bool rosie_vdisplay_build_x11_modeline(int32_t width,
+                                       int32_t height,
+                                       int32_t refresh_hz,
+                                       char   *mode_name_out,
+                                       size_t  mode_name_cap,
+                                       char   *timings_out,
+                                       size_t  timings_cap);
+
+/* Classify whether a Windows display adapter description (`DISPLAY_DEVICE.DeviceString`)
+ * belongs to a known Windows Indirect Display / Virtual Display Driver (VDD / SudoVDA / Parsec / IDD). */
+bool rosie_vdisplay_is_win_virtual_adapter(const char *adapter_desc);
+
 #ifdef __cplusplus
 }
 #endif

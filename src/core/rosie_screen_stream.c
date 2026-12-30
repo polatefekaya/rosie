@@ -227,8 +227,11 @@ void rosie_screen_stream_request_keyframe(RosieScreenStream *st) {
 uint64_t rosie_screen_stream_next_wait_us(const RosieScreenStream *st, uint64_t now_us) {
     if (!st) return 16000ULL;
     uint8_t fps = st->target_fps ? st->target_fps : (uint8_t)ROSIE_SSTREAM_DEFAULT_FPS;
+    /* In UDP mode, capture backends (Wayland ext-image-copy-capture, PipeWire, DXGI) are already
+     * VBlank-synchronized by the compositor/GPU! Keep pacing floor at 70% of 1/fps (~11.6ms@60,
+     * ~5.8ms@120) so capture is ALWAYS re-armed before the next VBlank (never dropping to 1/2 Hz!). */
     uint64_t min_interval_us = st->udp_mode
-        ? ((1000000ULL * 95ULL) / ((uint64_t)fps * 100ULL))
+        ? ((1000000ULL * 70ULL) / ((uint64_t)fps * 100ULL))
         : (1000000ULL / (uint64_t)fps);
     if (st->last_sent_us == 0u || now_us <= st->last_sent_us) return 0ULL;
     uint64_t elapsed = now_us - st->last_sent_us;
@@ -239,10 +242,8 @@ uint64_t rosie_screen_stream_next_wait_us(const RosieScreenStream *st, uint64_t 
 bool rosie_screen_stream_can_send(RosieScreenStream *st, uint64_t now_us) {
     if (!st) return false;
     uint8_t fps = st->target_fps ? st->target_fps : (uint8_t)ROSIE_SSTREAM_DEFAULT_FPS;
-    /* Tight 5% VBlank cadence tolerance: locks cleanly to exact target_fps (120/120) without
-     * overshooting to 128+ fps and piling up frames in the tablet VPU decoder queue! */
     uint64_t min_interval_us = st->udp_mode
-        ? ((1000000ULL * 95ULL) / ((uint64_t)fps * 100ULL))
+        ? ((1000000ULL * 70ULL) / ((uint64_t)fps * 100ULL))
         : (1000000ULL / (uint64_t)fps);
     if (st->last_sent_us > 0u && now_us >= st->last_sent_us &&
         (now_us - st->last_sent_us) < min_interval_us) {

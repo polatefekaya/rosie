@@ -52,8 +52,40 @@ bool rosie_portal_pw_available(void) {
 #endif
 }
 
+bool rosie_portal_pw_supports_virtual(void) {
+#ifndef ROSIE_HAS_PIPEWIRE
+    return false;
+#else
+    if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY")) return false;
+    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    if (!bus) return false;
+    g_autoptr(GVariant) res = g_dbus_connection_call_sync(
+        bus, SC_PORTAL_BUS, SC_PORTAL_PATH,
+        "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", SC_PORTAL_IFACE, "AvailableSourceTypes"),
+        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 250, NULL, NULL
+    );
+    if (!res) return false;
+    GVariant *inner = NULL;
+    g_variant_get(res, "(v)", &inner);
+    bool has_virt = false;
+    if (inner) {
+        if (g_variant_is_of_type(inner, G_VARIANT_TYPE_UINT32)) {
+            has_virt = (g_variant_get_uint32(inner) & 4u) != 0u;
+        }
+        g_variant_unref(inner);
+    }
+    return has_virt;
+#endif
+}
+
 #ifndef ROSIE_HAS_PIPEWIRE
 
+RosiePortalPwCapture *rosie_portal_pw_capture_create_ex(bool prefer_virtual, int32_t pref_w,
+                                                        int32_t pref_h, int32_t pref_hz) {
+    (void)prefer_virtual; (void)pref_w; (void)pref_h; (void)pref_hz;
+    return NULL;
+}
 RosiePortalPwCapture *rosie_portal_pw_capture_create(void) { return NULL; }
 bool rosie_portal_pw_capture_grab_gpu(RosiePortalPwCapture *c, uint32_t timeout_ms,
                                       RosieGpuFrame *out) {
@@ -441,7 +473,15 @@ static const struct pw_stream_events k_pw_vid_events = {
 };
 
 RosiePortalPwCapture *rosie_portal_pw_capture_create(void) {
+    return rosie_portal_pw_capture_create_ex(false, 0, 0, 0);
+}
+
+RosiePortalPwCapture *rosie_portal_pw_capture_create_ex(bool    prefer_virtual,
+                                                        int32_t pref_w,
+                                                        int32_t pref_h,
+                                                        int32_t pref_hz) {
     if (!rosie_portal_pw_available()) return NULL;
+    bool use_virtual = prefer_virtual && rosie_portal_pw_supports_virtual();
 
     GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
     if (!bus) return NULL;
@@ -480,11 +520,12 @@ RosiePortalPwCapture *rosie_portal_pw_capture_create(void) {
     GVariantBuilder opt2;
     g_variant_builder_init(&opt2, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&opt2, "{sv}", "handle_token", g_variant_new_string(tok_sel));
-    g_variant_builder_add(&opt2, "{sv}", "types", g_variant_new_uint32(1u));       /* MONITOR */
+    /* SourceType: 4 = VIRTUAL (GNOME Mutter / KDE Plasma 6 headless virtual monitor), 1 = MONITOR */
+    g_variant_builder_add(&opt2, "{sv}", "types", g_variant_new_uint32(use_virtual ? 4u : 1u));
     g_variant_builder_add(&opt2, "{sv}", "multiple", g_variant_new_boolean(FALSE));
     g_variant_builder_add(&opt2, "{sv}", "cursor_mode", g_variant_new_uint32(2u)); /* EMBEDDED */
     g_variant_builder_add(&opt2, "{sv}", "persist_mode", g_variant_new_uint32(2u));
-    if (had_tok) {
+    if (had_tok && !use_virtual) {
         g_variant_builder_add(&opt2, "{sv}", "restore_token", g_variant_new_string(saved_tok));
     }
     GVariant *res2 = NULL;
@@ -616,10 +657,13 @@ RosiePortalPwCapture *rosie_portal_pw_capture_create(void) {
 
     uint8_t pod_buf[1536];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
-    struct spa_rectangle def_size = SPA_RECTANGLE(1920, 1080);
+    uint32_t want_w  = (pref_w >= 640 && pref_w <= 3840) ? (uint32_t)pref_w : 2560u;
+    uint32_t want_h  = (pref_h >= 480 && pref_h <= 2160) ? (uint32_t)pref_h : 1440u;
+    uint32_t want_hz = (pref_hz >= 30 && pref_hz <= 144) ? (uint32_t)pref_hz : 60u;
+    struct spa_rectangle def_size = SPA_RECTANGLE(want_w, want_h);
     struct spa_rectangle min_size = SPA_RECTANGLE(64, 64);
     struct spa_rectangle max_size = SPA_RECTANGLE(8192, 8192);
-    struct spa_fraction  def_fps  = SPA_FRACTION(60, 1);
+    struct spa_fraction  def_fps  = SPA_FRACTION(want_hz, 1);
     struct spa_fraction  min_fps  = SPA_FRACTION(0, 1);
     struct spa_fraction  max_fps  = SPA_FRACTION(144, 1);
 

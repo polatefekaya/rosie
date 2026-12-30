@@ -811,6 +811,7 @@ WIN_SRCS := $(CORE_SRCS) \
             src/win32/win_crop.c \
             src/win32/win_input.c \
             src/win32/win_agent.c \
+            src/win32/win_vdisplay.c \
             src/win32/win_settings.c \
             src/win32/win_main.c
 WIN_NET_CFLAGS := $(if $(wildcard build/win32-deps/include/mbedtls/ssl.h),-DROSIE_HAS_TLS=1 -isystem build/win32-deps/include,) \

@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -1242,7 +1243,9 @@ private fun LiveScreenCanvas(
                     onDispose { hwDecoder.attachSurface(null) }
                 }
                 Box(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clipToBounds(),
                     contentAlignment = Alignment.Center,
                 ) {
                     AndroidView(
@@ -1269,7 +1272,9 @@ private fun LiveScreenCanvas(
                             sv.translationX = panX
                             sv.translationY = panY
                         },
-                        modifier = Modifier.size(tvWidthDp, tvHeightDp),
+                        // requiredSize prevents Compose from clamping Fill-mode oversized video back to 100%
+                        // (which stretched 16:9 -> 16:10 and offset touch/cursor math horizontally!)
+                        modifier = Modifier.requiredSize(tvWidthDp, tvHeightDp),
                     )
                 }
             } else {
@@ -1282,7 +1287,9 @@ private fun LiveScreenCanvas(
                     }
                 }
                 Box(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clipToBounds(),
                     contentAlignment = Alignment.Center,
                 ) {
                     AndroidView(
@@ -1311,7 +1318,7 @@ private fun LiveScreenCanvas(
                             }
                         },
                         modifier = Modifier
-                            .size(tvWidthDp, tvHeightDp)
+                            .requiredSize(tvWidthDp, tvHeightDp)
                             .graphicsLayer {
                                 scaleX = zoom
                                 scaleY = zoom

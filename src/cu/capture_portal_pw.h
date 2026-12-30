@@ -23,8 +23,18 @@ typedef struct RosiePortalPwCapture RosiePortalPwCapture;
 /* Fast (<200 ms) D-Bus probe for `org.freedesktop.portal.ScreenCast` availability. */
 bool rosie_portal_pw_available(void);
 
+/* Probe whether the active desktop portal (GNOME Mutter / KDE Plasma 6 KWin) advertises
+ * ScreenCast `AvailableSourceTypes & 4` (native headless `VIRTUAL` monitor creation). */
+bool rosie_portal_pw_supports_virtual(void);
+
 /* Create and start a Portal + PipeWire capture session. Returns NULL if unavailable or cancelled. */
 RosiePortalPwCapture *rosie_portal_pw_capture_create(void);
+
+/* Extended creator allowing headless GNOME/KDE `SourceType = VIRTUAL (4)` with preferred WxH@Hz. */
+RosiePortalPwCapture *rosie_portal_pw_capture_create_ex(bool    prefer_virtual,
+                                                        int32_t pref_w,
+                                                        int32_t pref_h,
+                                                        int32_t pref_hz);
 
 /* Zero-copy GPU DMA-BUF grab when compositor delivers `SPA_DATA_DmaBuf`.
  * Caller releases `*out` with `rosie_gpu_frame_release(out)`. Returns false if the compositor

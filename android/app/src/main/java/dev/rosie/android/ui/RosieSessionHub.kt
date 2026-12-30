@@ -820,6 +820,25 @@ class RosieSessionHub(context: Context) {
         }
     }
 
+    fun onAppResumed() {
+        val next = prefs.load()
+        val destChanged = next.host != cfg.host || next.port != cfg.port ||
+            next.token != cfg.token || next.certPin != cfg.certPin
+        cfg = next
+        RosiePalettes.setCustomColors(cfg.customColor0, cfg.customColor1, cfg.customColor2)
+        for (o in observers) o.onConfigChanged(cfg)
+        if (!cfg.isConfigured) return
+        if (!connected || destChanged) {
+            // Immediate zero-backoff reconnect whenever returning from another app/tab!
+            client.connect(cfg)
+            return
+        }
+        // Probe existing TLS socket immediately: if Android Doze left it half-open in background,
+        // verifyAliveOrReconnect() detects the missing PONG within 2.5s and auto-reconnects cleanly!
+        client.verifyAliveOrReconnect(cfg)
+        syncFromServer()
+    }
+
     fun reloadConfig(reconnectIfNeeded: Boolean = false) {
         val next = prefs.load()
         val destChanged = next.host != cfg.host || next.port != cfg.port ||
@@ -1467,6 +1486,16 @@ class RosieSessionHub(context: Context) {
         )
         if (ok) {
             client.sendScreenCtrl(op = VwpProtocol.SCTRL_LIST_WINDOWS)
+            // Belt-and-suspenders post-resume recovery: if SurfaceView recreated slightly after
+            // SCTRL_START or UDP probe was still completing, guarantee a fresh IDR at +260ms!
+            mainHandler.postDelayed(
+                {
+                    if (isScreenStreaming && connected && hwVideoDecoder.current() == null) {
+                        client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+                    }
+                },
+                260L,
+            )
         } else {
             isScreenStreaming = false
             screenCompositor.setActive(false)

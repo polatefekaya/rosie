@@ -1588,6 +1588,69 @@ static void test_virtual_display_core(void) {
     ASSERT_EQ_INT((int)pr.state, (int)ROSIE_DISPLAY_HEADLESS);
     ASSERT_EQ_INT(pr.phys_w, 2560);
 
+    /* 3b. Universal Linux kernel DRM connector classifier (GNOME / KDE / X11 / wlroots) */
+    RosieDrmConnector drm_asleep[2] = {
+        { .name = "card1-DP-1", .connected = true, .dpms_on = false, .is_virtual = false },
+        { .name = "card1-Writeback-1", .connected = true, .dpms_on = true, .is_virtual = true },
+    };
+    ASSERT_EQ_INT((int)rosie_vdisplay_classify_drm_connectors(drm_asleep, 2u), (int)ROSIE_DISPLAY_VIRTUAL);
+    RosieDrmConnector drm_off[1] = {
+        { .name = "card1-DP-1", .connected = true, .dpms_on = false, .is_virtual = false },
+    };
+    ASSERT_EQ_INT((int)rosie_vdisplay_classify_drm_connectors(drm_off, 1u), (int)ROSIE_DISPLAY_HEADLESS);
+    RosieDrmConnector drm_on[1] = {
+        { .name = "card1-HDMI-A-1", .connected = true, .dpms_on = true, .is_virtual = false },
+    };
+    ASSERT_EQ_INT((int)rosie_vdisplay_classify_drm_connectors(drm_on, 1u), (int)ROSIE_DISPLAY_AWAKE);
+
+    /* 3c. X11 xrandr --query parser & CVT-RB modeline generator (XFCE / i3 / Cinnamon / MATE) */
+    const char *xr_headless =
+        "Screen 0: minimum 320 x 200, current 2560 x 1440, maximum 16384 x 16384\n"
+        "DP-1 connected primary 2560x1440+0+0 (normal left) 597mm x 336mm\n"
+        "   2560x1440     144.00*+\n"
+        "VIRTUAL1 disconnected (normal left)\n"
+        "HDMI-1 disconnected (normal left)\n";
+    char cand[64] = "";
+    ASSERT_TRUE(rosie_vdisplay_parse_xrandr_query(xr_headless, NULL, false, &pr, cand, sizeof(cand)));
+    ASSERT_EQ_INT((int)pr.state, (int)ROSIE_DISPLAY_HEADLESS);
+    ASSERT_EQ_INT(pr.phys_w, 2560); ASSERT_EQ_INT(pr.phys_h, 1440);
+    ASSERT_TRUE(strcmp(cand, "VIRTUAL1") == 0);
+
+    ASSERT_TRUE(rosie_vdisplay_parse_xrandr_query(xr_headless, NULL, true, &pr, cand, sizeof(cand)));
+    ASSERT_EQ_INT((int)pr.state, (int)ROSIE_DISPLAY_AWAKE);
+    ASSERT_TRUE(strcmp(pr.awake_physical, "DP-1") == 0);
+
+    char mname[64] = "", mtimings[128] = "";
+    ASSERT_TRUE(rosie_vdisplay_build_x11_modeline(2560, 1440, 120, mname, sizeof(mname), mtimings, sizeof(mtimings)));
+    ASSERT_TRUE(strcmp(mname, "rosie_2560x1440_120") == 0);
+    ASSERT_TRUE(strstr(mtimings, "2560") != NULL && strstr(mtimings, "1440") != NULL);
+    ASSERT_TRUE(!rosie_vdisplay_build_x11_modeline(100, 100, 60, mname, sizeof(mname), mtimings, sizeof(mtimings)));
+
+    /* 3d. Windows IDD/VDD virtual display adapter classifier */
+    ASSERT_TRUE(rosie_vdisplay_is_win_virtual_adapter("Virtual Display Driver (HDR)"));
+    ASSERT_TRUE(rosie_vdisplay_is_win_virtual_adapter("SudoMaker Virtual Display Adapter"));
+    ASSERT_TRUE(rosie_vdisplay_is_win_virtual_adapter("Parsec Virtual Display Adapter"));
+    ASSERT_TRUE(rosie_vdisplay_is_win_virtual_adapter("IddSampleDriver Device HDR"));
+    ASSERT_TRUE(!rosie_vdisplay_is_win_virtual_adapter("AMD Radeon RX 9070 XT"));
+    ASSERT_TRUE(!rosie_vdisplay_is_win_virtual_adapter("NVIDIA GeForce RTX 4090"));
+
+    /* 3e. VBlank-safe UDP pacing: 60 fps & 120 fps MUST re-arm BEFORE next VBlank (never 1/2 Hz!) */
+    {
+        RosieScreenStream pst;
+        rosie_screen_stream_init(&pst, NULL);
+        rosie_screen_stream_configure(&pst, 2560u, 60u, 75u, true);
+        rosie_screen_stream_set_udp(&pst, true);
+        pst.last_sent_us = 1000000ULL;
+        /* At +12.5 ms (well before 16.67 ms VBlank #2), can_send MUST already be true! */
+        ASSERT_TRUE(rosie_screen_stream_can_send(&pst, 1012500ULL));
+        /* At +5 ms (too soon), can_send MUST be false */
+        ASSERT_TRUE(!rosie_screen_stream_can_send(&pst, 1005000ULL));
+        rosie_screen_stream_configure(&pst, 2560u, 120u, 75u, true);
+        /* At +6.2 ms (before 8.33 ms 120Hz VBlank #2), can_send MUST already be true! */
+        ASSERT_TRUE(rosie_screen_stream_can_send(&pst, 1006200ULL));
+        rosie_screen_stream_clear(&pst);
+    }
+
     /* 4. Refcounted VirtualDisplayManager lifecycle (awake -> headless -> multi-viewer -> resize -> wake) */
     MockVdCtx m = { .state = ROSIE_DISPLAY_AWAKE, .phys_w = 2560, .phys_h = 1440 };
     RosieVirtualDisplayBackend be = {

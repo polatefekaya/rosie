@@ -173,7 +173,12 @@ static bool try_portal_init_locked(RosieLinuxCapture *c) {
     if (c->portal) return true;
     if (c->portal_tried) return false;
     c->portal_tried = true;
-    c->portal = rosie_portal_pw_capture_create();
+    bool want_virt = (strncmp(c->target_output, "portal-virtual", 14) == 0);
+    int32_t pw = 0, ph = 0, phz = 0;
+    if (want_virt) {
+        (void)sscanf(c->target_output, "portal-virtual:%dx%d@%d", &pw, &ph, &phz);
+    }
+    c->portal = rosie_portal_pw_capture_create_ex(want_virt, pw, ph, phz);
     if (c->portal && c->notify_cb) {
         rosie_portal_pw_capture_set_notify(c->portal, c->notify_cb, c->notify_ud);
     }
@@ -350,6 +355,14 @@ static void lcap_set_target_output(void *ctx, const char *output_name) {
     pthread_mutex_lock(&c->mu);
     bool changed = (strcmp(c->target_output, want) != 0);
     rosie_strlcpy(c->target_output, want, sizeof(c->target_output));
+    if (changed && strncmp(want, "portal-virtual", 14) == 0) {
+        /* Headless GNOME/KDE Portal virtual display activated or resized -> reopen PipeWire virtual node */
+        if (c->portal) {
+            rosie_portal_pw_capture_destroy(c->portal);
+            c->portal = NULL;
+        }
+        c->portal_tried = false;
+    }
     if (c->wl_retina && (changed || want[0] != '\0')) {
         const RosieCuRetinaBackend *rbe = rosie_cu_retina_backend();
         if (rbe && rbe->set_preferred_output) {

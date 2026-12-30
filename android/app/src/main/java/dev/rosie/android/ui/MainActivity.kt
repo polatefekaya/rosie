@@ -125,8 +125,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        hub.reloadConfig(reconnectIfNeeded = false)
-        if (hub.connected) hub.syncFromServer()
+        hub.onAppResumed()
         controller.refresh()
     }
 

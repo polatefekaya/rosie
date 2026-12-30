@@ -3605,9 +3605,9 @@ static void server_screen_main(void *ud) {
         rosie_mutex_unlock(&srv->mu);
 
         if (n_subs == 0) {
-            uint32_t wait_ms = (uint32_t)((min_wait_us + 999ULL) / 1000ULL);
+            uint32_t wait_ms = (uint32_t)(min_wait_us / 1000ULL);
             if (wait_ms < 1u) wait_ms = 1u;
-            if (wait_ms > 16u) wait_ms = 16u;
+            if (wait_ms > 12u) wait_ms = 12u;
             srv_event_wait_ms(&srv->screen_ev, wait_ms);
             continue;
         }
