@@ -244,8 +244,14 @@ class RosieSessionHub(context: Context) {
     private fun sendScreenAckFast(frameSeq: Int, decodeUs: Int, requestKeyframe: Boolean) {
         if (!connected) return
         val udp = udpClient
-        if (udp != null && udp.isReady && udp.sendAckOrNack(frameSeq, decodeUs, requestKeyframe)) {
-            return
+        if (udp != null && udp.isReady) {
+            val ok = udp.sendAckOrNack(frameSeq, decodeUs, requestKeyframe)
+            if (requestKeyframe) {
+                // Belt-and-suspenders: also send reliable TCP keyframe request on loss so a dropped
+                // UDP NACK can NEVER delay visual recovery!
+                client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
+            }
+            if (ok) return
         }
         client.sendScreenAck(
             ackedSeq = frameSeq,
@@ -1293,6 +1299,10 @@ class RosieSessionHub(context: Context) {
                     isUdpMediaActive = ready
                     for (o in observers) o.onScreenStreamChanged()
                 }
+            },
+            onUnrecoverableVideoLoss = { droppedSeq ->
+                hwVideoDecoder.notifyPacketLoss(droppedSeq)
+                if (connected) client.sendScreenCtrl(op = VwpProtocol.SCTRL_KEYFRAME)
             },
         )
         udpClient = next

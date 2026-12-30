@@ -27,6 +27,8 @@ object RosieUdpCrypto {
     const val TAG_BYTES: Int = 16
     const val MAX_PAYLOAD: Int = 1200
     const val VIDEO_FRAG_HDR: Int = 34
+    const val VIDEO_FEC_HDR: Int = 36
+    const val VIDEO_MAX_CHUNK: Int = 1024
     const val DIR_S2C: Int = 0
     const val DIR_C2S: Int = 1
 
@@ -35,6 +37,7 @@ object RosieUdpCrypto {
     const val PKT_AUDIO_PCM: Int = 3
     const val PKT_INPUT_MOVE: Int = 4
     const val PKT_IDR_NACK: Int = 5
+    const val PKT_VIDEO_FEC: Int = 6
 
     data class OpenedPacket(
         val pktType: Int,
@@ -177,7 +180,8 @@ class UdpVideoReassembler(
     private var curFragCount: Int = 0
     private var receivedCount: Int = 0
     private var frags: Array<ByteArray?> = emptyArray()
-    private var totalBytes: Int = 0
+    private var fecParity: ByteArray? = null
+    private var fecLastChunkLen: Int = 0
 
     private var flags: Int = 0
     private var codec: Int = 0
@@ -199,8 +203,123 @@ class UdpVideoReassembler(
         curFragCount = 0
         receivedCount = 0
         frags = emptyArray()
-        totalBytes = 0
+        fecParity = null
+        fecLastChunkLen = 0
         lastCompletedSeq = -1
+    }
+
+    private fun startNewFrame(
+        fseq: Int,
+        fcnt: Int,
+        fFlags: Int,
+        fCodec: Int,
+        fSrcW: Int,
+        fSrcH: Int,
+        fStreamW: Int,
+        fStreamH: Int,
+        fRectX: Int,
+        fRectY: Int,
+        fRectW: Int,
+        fRectH: Int,
+        fCursorX: Int,
+        fCursorY: Int,
+        fEncUs: Int,
+    ) {
+        if (curSeq >= 0 && receivedCount < curFragCount) {
+            val dropped = curSeq
+            curSeq = -1
+            onPacketLoss(dropped)
+        }
+        curSeq = fseq
+        curFragCount = fcnt
+        receivedCount = 0
+        frags = arrayOfNulls(fcnt)
+        fecParity = null
+        fecLastChunkLen = 0
+        flags = fFlags
+        codec = fCodec
+        srcW = fSrcW
+        srcH = fSrcH
+        streamW = fStreamW
+        streamH = fStreamH
+        rectX = fRectX
+        rectY = fRectY
+        rectW = fRectW
+        rectH = fRectH
+        cursorX = fCursorX
+        cursorY = fCursorY
+        encodeUs = fEncUs
+    }
+
+    private fun tryCompleteFrame() {
+        if (curSeq < 0 || curFragCount <= 0) return
+        if (receivedCount == curFragCount - 1 && fecParity != null && curFragCount >= 2) {
+            // 0-RTT XOR FEC single-drop recovery! Reconstruct the exact missing fragment.
+            var missingIdx = -1
+            for (i in 0 until curFragCount) {
+                if (frags[i] == null) {
+                    missingIdx = i
+                    break
+                }
+            }
+            if (missingIdx >= 0) {
+                val par = fecParity!!
+                val recovered = par.copyOf()
+                for (i in 0 until curFragCount) {
+                    val c = frags[i] ?: continue
+                    val n = minOf(c.size, recovered.size)
+                    for (b in 0 until n) {
+                        recovered[b] = (recovered[b].toInt() xor c[b].toInt()).toByte()
+                    }
+                }
+                val exactLen = if (missingIdx == curFragCount - 1) {
+                    fecLastChunkLen.coerceIn(1, recovered.size)
+                } else {
+                    recovered.size
+                }
+                frags[missingIdx] = if (exactLen == recovered.size) recovered else recovered.copyOf(exactLen)
+                receivedCount++
+            }
+        }
+
+        if (receivedCount != curFragCount) return
+
+        var totalBytes = 0
+        for (i in 0 until curFragCount) {
+            totalBytes += frags[i]?.size ?: return
+        }
+        val full = ByteArray(totalBytes)
+        var pos = 0
+        for (i in 0 until curFragCount) {
+            val c = frags[i] ?: return
+            System.arraycopy(c, 0, full, pos, c.size)
+            pos += c.size
+        }
+        val msg = VwpProtocol.ScreenFrameMsg(
+            frameSeq = curSeq,
+            flags = flags,
+            codec = codec,
+            srcW = srcW,
+            srcH = srcH,
+            streamW = streamW,
+            streamH = streamH,
+            rectX = rectX,
+            rectY = rectY,
+            rectW = rectW,
+            rectH = rectH,
+            cursorX = cursorX,
+            cursorY = cursorY,
+            captureTsUs = 0L,
+            encodeUs = encodeUs,
+            data = full,
+        )
+        lastCompletedSeq = curSeq
+        curSeq = -1
+        frags = emptyArray()
+        fecParity = null
+        fecLastChunkLen = 0
+        receivedCount = 0
+        onFrameComplete(msg)
     }
 
     fun feedFragment(payload: ByteArray) {
@@ -209,7 +328,7 @@ class UdpVideoReassembler(
         val fseq = bb.int
         val fidx = bb.short.toInt() and 0xFFFF
         val fcnt = bb.short.toInt() and 0xFFFF
-        if (fcnt <= 0 || fcnt > 256 || fidx >= fcnt) return
+        if (fcnt <= 0 || fcnt > 255 || fidx >= fcnt) return
         if (lastCompletedSeq >= 0 && fseq <= lastCompletedSeq) return
 
         val fFlags = bb.get().toInt() and 0xFF
@@ -232,69 +351,59 @@ class UdpVideoReassembler(
 
         if (fseq < curSeq) return
         if (fseq != curSeq) {
-            if (curSeq >= 0 && receivedCount < curFragCount) {
-                val dropped = curSeq
-                curSeq = -1
-                onPacketLoss(dropped)
-            }
-            curSeq = fseq
-            curFragCount = fcnt
-            receivedCount = 0
-            totalBytes = 0
-            frags = arrayOfNulls(fcnt)
-            flags = fFlags
-            codec = fCodec
-            srcW = fSrcW
-            srcH = fSrcH
-            streamW = fStreamW
-            streamH = fStreamH
-            rectX = fRectX
-            rectY = fRectY
-            rectW = fRectW
-            rectH = fRectH
-            cursorX = fCursorX
-            cursorY = fCursorY
-            encodeUs = fEncUs
+            startNewFrame(
+                fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
+                fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
+            )
         }
 
         if (fidx < frags.size && frags[fidx] == null) {
             frags[fidx] = chunk
             receivedCount++
-            totalBytes += chunkLen
+        }
+        tryCompleteFrame()
+    }
+
+    fun feedFecParity(payload: ByteArray) {
+        if (payload.size <= RosieUdpCrypto.VIDEO_FEC_HDR) return
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val fseq = bb.int
+        val fidx = bb.short.toInt() and 0xFFFF
+        val fcnt = bb.short.toInt() and 0xFFFF
+        if (fcnt < 2 || fcnt > 255 || fidx != fcnt) return
+        if (lastCompletedSeq >= 0 && fseq <= lastCompletedSeq) return
+
+        val fFlags = bb.get().toInt() and 0xFF
+        val fCodec = bb.get().toInt() and 0xFF
+        val fSrcW = bb.short.toInt() and 0xFFFF
+        val fSrcH = bb.short.toInt() and 0xFFFF
+        val fStreamW = bb.short.toInt() and 0xFFFF
+        val fStreamH = bb.short.toInt() and 0xFFFF
+        val fRectX = bb.short.toInt() and 0xFFFF
+        val fRectY = bb.short.toInt() and 0xFFFF
+        val fRectW = bb.short.toInt() and 0xFFFF
+        val fRectH = bb.short.toInt() and 0xFFFF
+        val fCursorX = bb.short.toInt() and 0xFFFF
+        val fCursorY = bb.short.toInt() and 0xFFFF
+        val fEncUs = bb.int
+        val lastLen = bb.short.toInt() and 0xFFFF
+
+        val parLen = payload.size - RosieUdpCrypto.VIDEO_FEC_HDR
+        if (parLen <= 0 || lastLen <= 0 || lastLen > parLen) return
+        val parity = ByteArray(parLen)
+        System.arraycopy(payload, RosieUdpCrypto.VIDEO_FEC_HDR, parity, 0, parLen)
+
+        if (fseq < curSeq) return
+        if (fseq != curSeq) {
+            startNewFrame(
+                fseq, fcnt, fFlags, fCodec, fSrcW, fSrcH, fStreamW, fStreamH,
+                fRectX, fRectY, fRectW, fRectH, fCursorX, fCursorY, fEncUs,
+            )
         }
 
-        if (receivedCount == curFragCount) {
-            val full = ByteArray(totalBytes)
-            var pos = 0
-            for (i in 0 until curFragCount) {
-                val c = frags[i] ?: return
-                System.arraycopy(c, 0, full, pos, c.size)
-                pos += c.size
-            }
-            val msg = VwpProtocol.ScreenFrameMsg(
-                frameSeq = curSeq,
-                flags = flags,
-                codec = codec,
-                srcW = srcW,
-                srcH = srcH,
-                streamW = streamW,
-                streamH = streamH,
-                rectX = rectX,
-                rectY = rectY,
-                rectW = rectW,
-                rectH = rectH,
-                cursorX = cursorX,
-                cursorY = cursorY,
-                captureTsUs = 0L,
-                encodeUs = encodeUs,
-                data = full,
-            )
-            lastCompletedSeq = curSeq
-            curSeq = -1
-            frags = emptyArray()
-            receivedCount = 0
-            onFrameComplete(msg)
-        }
+        fecParity = parity
+        fecLastChunkLen = lastLen
+        tryCompleteFrame()
     }
 }
 
@@ -311,6 +420,7 @@ class RosieUdpMediaClient(
     private val onVideoFrame: (VwpProtocol.ScreenFrameMsg) -> Unit,
     private val onAudioPacket: (VwpProtocol.ScreenAudioMsg) -> Unit,
     private val onUdpStateChanged: (ready: Boolean) -> Unit,
+    private val onUnrecoverableVideoLoss: (droppedSeq: Int) -> Unit = {},
 ) {
     private val udpKey: ByteArray = key.copyOf()
     private val txSeq = AtomicLong(0L)
@@ -328,8 +438,9 @@ class RosieUdpMediaClient(
     private val reassembler = UdpVideoReassembler(
         onFrameComplete = { msg -> onVideoFrame(msg) },
         onPacketLoss = { droppedSeq ->
+            onUnrecoverableVideoLoss(droppedSeq)
             val now = System.currentTimeMillis()
-            if (now - lastNackMs >= 160L) {
+            if (now - lastNackMs >= 100L) {
                 lastNackMs = now
                 sendAckOrNack(ackedSeq = droppedSeq, decodeUs = 0, requestIdr = true)
             }
@@ -384,6 +495,9 @@ class RosieUdpMediaClient(
                     when (opened.pktType) {
                         RosieUdpCrypto.PKT_VIDEO_FRAG -> {
                             reassembler.feedFragment(opened.payload)
+                        }
+                        RosieUdpCrypto.PKT_VIDEO_FEC -> {
+                            reassembler.feedFecParity(opened.payload)
                         }
                         RosieUdpCrypto.PKT_AUDIO_PCM -> {
                             if (opened.payload.size > 8) {

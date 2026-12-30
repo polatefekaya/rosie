@@ -1,5 +1,6 @@
 package dev.rosie.android.core
 
+import dev.rosie.android.data.VideoContinuityGate
 import dev.rosie.android.net.RosieUdpCrypto
 import dev.rosie.android.net.UdpVideoReassembler
 import dev.rosie.android.net.VwpProtocol
@@ -475,5 +476,93 @@ class RosieScreenStreamTest {
         assertEquals(2, completed.size)
         assertEquals(12, completed[1].frameSeq)
         assertArrayEquals(c1, completed[1].data)
+    }
+
+    @Test
+    fun `UdpVideoReassembler 1-packet XOR FEC recovers any single dropped fragment in 0 ms`() {
+        // 3500-byte payload split into 4 fragments (3x 1024 + 428) + 1 XOR parity packet
+        val orig = ByteArray(3500) { i -> ((i * 73 + 19) and 0xFF).toByte() }
+        val maxChunk = RosieUdpCrypto.VIDEO_MAX_CHUNK
+        val nfrags = (orig.size + maxChunk - 1) / maxChunk
+        assertEquals(4, nfrags)
+        val lastLen = orig.size - (nfrags - 1) * maxChunk
+        val parity = ByteArray(maxChunk)
+        val chunks = Array(nfrags) { idx ->
+            val off = idx * maxChunk
+            val len = minOf(maxChunk, orig.size - off)
+            val c = orig.copyOfRange(off, off + len)
+            for (b in 0 until len) parity[b] = (parity[b].toInt() xor c[b].toInt()).toByte()
+            c
+        }
+
+        fun makeFrag(seq: Int, idx: Int, chunk: ByteArray): ByteArray {
+            val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_FRAG_HDR + chunk.size).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq); bb.putShort(idx.toShort()); bb.putShort(nfrags.toShort())
+            bb.put(VwpProtocol.SFRAME_FLAG_KEYFRAME.toByte()); bb.put(VwpProtocol.SCODEC_AV1.toByte())
+            bb.putShort(1920); bb.putShort(1080); bb.putShort(1280); bb.putShort(720)
+            bb.putShort(0); bb.putShort(0); bb.putShort(1280); bb.putShort(720)
+            bb.putShort(5000); bb.putShort(5000); bb.putInt(2000)
+            bb.put(chunk)
+            return bb.array()
+        }
+
+        fun makeFec(seq: Int): ByteArray {
+            val bb = ByteBuffer.allocate(RosieUdpCrypto.VIDEO_FEC_HDR + parity.size).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(seq); bb.putShort(nfrags.toShort()); bb.putShort(nfrags.toShort())
+            bb.put(VwpProtocol.SFRAME_FLAG_KEYFRAME.toByte()); bb.put(VwpProtocol.SCODEC_AV1.toByte())
+            bb.putShort(1920); bb.putShort(1080); bb.putShort(1280); bb.putShort(720)
+            bb.putShort(0); bb.putShort(0); bb.putShort(1280); bb.putShort(720)
+            bb.putShort(5000); bb.putShort(5000); bb.putInt(2000)
+            bb.putShort(lastLen.toShort())
+            bb.put(parity)
+            return bb.array()
+        }
+
+        // Test dropping EVERY fragment position (0, 1, 2, uneven last=3) AND arriving FEC first!
+        for (drop in 0 until nfrags) {
+            val completed = mutableListOf<VwpProtocol.ScreenFrameMsg>()
+            val losses = mutableListOf<Int>()
+            val reasm = UdpVideoReassembler(
+                onFrameComplete = { completed.add(it) },
+                onPacketLoss = { losses.add(it) },
+            )
+            val seq = 100 + drop
+            if (drop == 0) reasm.feedFecParity(makeFec(seq)) // FEC arrives BEFORE any data fragment!
+            for (idx in 0 until nfrags) {
+                if (idx != drop) reasm.feedFragment(makeFrag(seq, idx, chunks[idx]))
+            }
+            if (drop != 0) reasm.feedFecParity(makeFec(seq))
+            assertEquals("drop=$drop must recover complete frame", 1, completed.size)
+            assertTrue("drop=$drop must report zero packet loss", losses.isEmpty())
+            assertArrayEquals("drop=$drop exact payload mismatch", orig, completed[0].data)
+        }
+    }
+
+    @Test
+    fun `VideoContinuityGate blocks P-frames after any gap until verified IDR arrives`() {
+        val gate = VideoContinuityGate()
+        // Before first IDR, P-frames are rejected
+        assertFalse(gate.shouldDecode(frameSeq = 1, isKeyframe = false))
+        assertTrue(gate.waitingForIdr)
+
+        // IDR opens the chain
+        assertTrue(gate.shouldDecode(frameSeq = 2, isKeyframe = true))
+        assertFalse(gate.waitingForIdr)
+        assertTrue(gate.shouldDecode(frameSeq = 3, isKeyframe = false))
+        assertTrue(gate.shouldDecode(frameSeq = 4, isKeyframe = false))
+
+        // Frame 5 dropped -> frame 6 P-frame MUST be rejected (prevents grey/green block corruption!)
+        assertFalse(gate.shouldDecode(frameSeq = 6, isKeyframe = false))
+        assertTrue(gate.waitingForIdr)
+        // Frame 7 P-frame still rejected while waiting for IDR
+        assertFalse(gate.shouldDecode(frameSeq = 7, isKeyframe = false))
+        // Frame 8 real IDR immediately recovers cleanly!
+        assertTrue(gate.shouldDecode(frameSeq = 8, isKeyframe = true))
+        assertTrue(gate.shouldDecode(frameSeq = 9, isKeyframe = false))
+
+        // Explicit packet-loss notification also locks gate until next IDR
+        gate.markPacketLoss()
+        assertFalse(gate.shouldDecode(frameSeq = 10, isKeyframe = false))
+        assertTrue(gate.shouldDecode(frameSeq = 11, isKeyframe = true))
     }
 }

@@ -38,6 +38,43 @@ data class HwVideoTelemetry(
     val isKeyframe: Boolean,
 )
 
+/**
+ * Pure-JVM reference-chain continuity gate ensuring `MediaCodec` NEVER decodes an inter-frame
+ * (P-frame) after a missing predecessor! Eliminates grey/green AV1/HEVC/H.264 macroblock
+ * corruption completely by freezing the last clean frame until a verified IDR arrives.
+ */
+class VideoContinuityGate {
+    var waitingForIdr: Boolean = true
+        private set
+    var lastDecodedSeq: Int = -1
+        private set
+
+    fun reset() {
+        waitingForIdr = true
+        lastDecodedSeq = -1
+    }
+
+    fun markPacketLoss() {
+        waitingForIdr = true
+    }
+
+    /** Returns `true` iff this frame is safe to feed into `MediaCodec`; `false` means request IDR! */
+    fun shouldDecode(frameSeq: Int, isKeyframe: Boolean): Boolean {
+        if (isKeyframe) {
+            waitingForIdr = false
+            lastDecodedSeq = frameSeq
+            return true
+        }
+        if (waitingForIdr || lastDecodedSeq < 0) return false
+        if (frameSeq != lastDecodedSeq + 1) {
+            waitingForIdr = true
+            return false
+        }
+        lastDecodedSeq = frameSeq
+        return true
+    }
+}
+
 class HardwareVideoDecoder(
     private val onAck: (frameSeq: Int, decodeUs: Int, requestIdr: Boolean) -> Unit,
     private val onFatalCodecFallback: (failedCodec: Int) -> Unit = {},
@@ -56,7 +93,7 @@ class HardwareVideoDecoder(
     private var activeWireCodec: Int = 0
     private var configuredW: Int = 0
     private var configuredH: Int = 0
-    private var waitingForIdr: Boolean = true
+    private val continuity = VideoContinuityGate()
     private var lastIdrRequestMs: Long = 0L
     private var consecutiveErrors: Int = 0
 
@@ -108,9 +145,17 @@ class HardwareVideoDecoder(
                     requestIdrThrottled(0)
                 }
             } else if (active.get()) {
-                waitingForIdr = true
+                continuity.reset()
                 requestIdrThrottled(0)
             }
+        }
+    }
+
+    fun notifyPacketLoss(droppedSeq: Int) {
+        if (!active.get()) return
+        executor.execute {
+            continuity.markPacketLoss()
+            requestIdrThrottled(droppedSeq)
         }
     }
 
@@ -156,14 +201,14 @@ class HardwareVideoDecoder(
                 }
                 return
             }
-            waitingForIdr = false
+            continuity.reset()
         }
 
-        if (waitingForIdr && !msg.isKeyframe) {
+        // Strict reference-chain continuity gate: NEVER feed a P-frame after a dropped predecessor!
+        if (!continuity.shouldDecode(msg.frameSeq, msg.isKeyframe)) {
             requestIdrThrottled(msg.frameSeq)
             return
         }
-        if (msg.isKeyframe) waitingForIdr = false
 
         val mc = codec ?: return
         val t0 = SystemClock.elapsedRealtimeNanos()
@@ -239,7 +284,7 @@ class HardwareVideoDecoder(
             for (l in listeners) l(snap)
         } catch (_: Throwable) {
             releaseCodecOnWorker()
-            waitingForIdr = true
+            continuity.reset()
             consecutiveErrors++
             if (consecutiveErrors >= 3) {
                 onFatalCodecFallback(msg.codec)
@@ -291,7 +336,7 @@ class HardwareVideoDecoder(
         activeWireCodec = 0
         configuredW = 0
         configuredH = 0
-        waitingForIdr = true
+        continuity.reset()
         if (mc != null) {
             try {
                 mc.stop()
